@@ -107,7 +107,13 @@ mod macos {
             opacity,
             dialog,
             // 只在 tag 对得上时读 union：别的效果的字节当 bool 读是 UB。
-            id: if e.tag == EFFECT_DISMISS_DIALOG || e.tag == EFFECT_BEGIN_TAB_RENAME {
+            id: if [
+                EFFECT_DISMISS_DIALOG,
+                EFFECT_BEGIN_TAB_RENAME,
+                EFFECT_NEW_WINDOW,
+            ]
+            .contains(&e.tag)
+            {
                 Some(unsafe { e.data.id })
             } else {
                 None
@@ -249,14 +255,14 @@ mod macos {
             std::fs::create_dir_all(dir).unwrap();
         }
         let out = root.join("tab-env.txt");
-        // 先记下 HISTFILE 再 unset。busy：sh 在自己的进程组里、拿到终端以后才写 ready，然后换成
+        // 先记下 HISTFILE 再 unset。idle：ready 里是 shell 的工作目录。busy：sh 在自己的进程组里、拿到终端以后才写 ready，然后换成
         // sleep。
         std::fs::write(
             zsh.join(".zshrc"),
             r#"print -r -- "$HISTFILE" > "$KELP_FFI_TEST_HISTFILE"
 unset HISTFILE
 case "$(cat "$KELP_FFI_TEST_MODE" 2>/dev/null)" in
-idle) : > "$KELP_FFI_TEST_READY" ;;
+idle) pwd > "$KELP_FFI_TEST_READY" ;;
 busy) set -m; /bin/sh -c ': > "$1"; exec sleep 30' sh "$KELP_FFI_TEST_READY" ;;
 *) env > "$KELP_FFI_TEST_OUT.part" && mv "$KELP_FFI_TEST_OUT.part" "$KELP_FFI_TEST_OUT"; exit ;;
 esac
@@ -370,6 +376,7 @@ esac
             height: 500.0,
             scale: 2.0,
             chrome,
+            seed: 0,
         };
         let win = unsafe { kelp_window_new(app, &cfg, ud as *mut c_void) };
         assert!(!win.is_null());
@@ -410,6 +417,7 @@ esac
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        a_second_window_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
         entry_rejects_a_held_terminal_lock();
@@ -420,6 +428,130 @@ esac
         assert!(!home.join(".config").exists(), "wrote under ~/.config");
         assert!(!home.join(".local").exists(), "wrote under ~/.local");
         println!("ffi: ok");
+    }
+
+    /// 这个测试进程直接起的 login 有几个（每个 tab 的 shell 一个）。
+    fn our_logins() -> usize {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-axo", "ppid=,comm="])
+            .output()
+            .unwrap();
+        let me = std::process::id().to_string();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter(|(ppid, comm)| *ppid == me && comm.trim().ends_with("login"))
+            .count()
+    }
+
+    /// 第 4b 阶段第 2 步：New Window 发 NEW_WINDOW，带着 seed 建的第二个窗口开一个 tab，工作
+    /// 目录是第一个窗口的；关第二个窗口（没有任务在跑，不问）发 CLOSE_WINDOW，在效果回调里释放，
+    /// 它的 shell 退出，第一个窗口不受影响。kelp_window_new 返回 NULL 时 seed 丢掉：同一个
+    /// seed 再建的窗口开在主目录。
+    fn a_second_window_through_the_c_abi(env: &Env) {
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x5C);
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        let bar = commands(&spec);
+        let new_window = id_of(&bar, "New Window");
+        let close = id_of(&bar, "Close");
+        assert_eq!(our_logins(), 1);
+
+        let dir = env.root.join("second window");
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = env.root.join("cd-done");
+        let line = format!("cd '{}' && : > '{}'\n", dir.display(), marker.display());
+        let line = CString::new(line).unwrap();
+        unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
+        tick_until(app, "the cd", || marker.exists());
+        assert!(unsafe { kelp_window_validate_command(win, new_window, null_mut()) });
+
+        // New Window：等 NEW_WINDOW，交回 seed。
+        let request = || {
+            take_seen();
+            assert_eq!(
+                unsafe { kelp_window_command(win, new_window, false) },
+                COMMAND_DONE
+            );
+            let seen = wait_for(app, EFFECT_NEW_WINDOW);
+            let asked = seen.iter().find(|s| s.tag == EFFECT_NEW_WINDOW).unwrap();
+            assert_eq!(asked.win_ud, 0, "an app effect");
+            let seed = asked.id.unwrap();
+            assert_ne!(seed, 0);
+            seed
+        };
+        let config = |layer: &CAMetalLayer, seed: u64, chrome: u32| KelpWindowConfig {
+            surface_kind: SURFACE_CA_METAL_LAYER,
+            surface: layer as *const CAMetalLayer as *mut c_void,
+            width: 800.0,
+            height: 500.0,
+            scale: 2.0,
+            chrome,
+            seed,
+        };
+        // 按 seed 建窗口，等它的 shell 起来，交回 shell 的工作目录；然后关窗口，在 CLOSE_WINDOW
+        // 的效果回调里释放，等 login 退出。
+        let open_and_close = |seed: u64| {
+            env.set_mode("idle");
+            let layer2 = CAMetalLayer::new();
+            let cfg = config(&layer2, seed, CHROME_DRAWN);
+            let win2 = unsafe { kelp_window_new(app, &cfg, 0x5D as *mut c_void) };
+            assert!(!win2.is_null());
+            titlebar(win2);
+            let ready = env.ready();
+            tick_until(app, "the new window's shell", || ready.exists());
+            env.assert_history_is_ours();
+            let pwd = std::fs::read_to_string(&ready).unwrap();
+            assert_eq!(our_logins(), 2);
+
+            take_seen();
+            let handle = win2 as usize;
+            let freed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let flag = freed.clone();
+            set_hook(move |seen| {
+                if seen.tag == EFFECT_CLOSE_WINDOW && !flag.get() {
+                    assert_eq!(seen.win_ud, 0x5D);
+                    flag.set(true);
+                    unsafe { kelp_window_free(handle as *mut Window) };
+                }
+            });
+            unsafe { kelp_window_close_requested(win2) };
+            tick_until(app, "CLOSE_WINDOW", || freed.get());
+            clear_hook();
+            let seen = take_seen();
+            assert!(
+                seen.iter()
+                    .all(|s| s.tag != EFFECT_QUIT && s.tag != EFFECT_SHOW_DIALOG),
+                "{seen:?}"
+            );
+            drop(layer2);
+            tick_until(app, "the new window's login to exit", || our_logins() == 1);
+            std::fs::canonicalize(pwd.trim_end()).unwrap()
+        };
+
+        let seed = request();
+        assert_eq!(open_and_close(seed), std::fs::canonicalize(&dir).unwrap());
+
+        // 建窗口失败（不认识的 chrome）：seed 丢掉，Swift 再拿它建的窗口开在主目录。
+        let seed = request();
+        let bad_layer = CAMetalLayer::new();
+        let bad = config(&bad_layer, seed, 7);
+        assert!(unsafe { kelp_window_new(app, &bad, null_mut()) }.is_null());
+        assert_eq!(
+            open_and_close(seed),
+            std::fs::canonicalize(env.home()).unwrap()
+        );
+
+        // 第一个窗口照常。
+        assert!(unsafe { kelp_window_validate_command(win, close, null_mut()) });
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
     }
 
     /// 取回 kelp_config_* 返回的 JSON 并释放。{NULL, 0} 是 None。
@@ -608,6 +740,7 @@ esac
             height: 500.0,
             scale: 2.0,
             chrome: 7,
+            seed: 0,
         };
         assert!(unsafe { kelp_window_new(app, &bad, null_mut()) }.is_null());
         let win = layer_window_with(app, &layer, 0x5C, CHROME_NATIVE);
@@ -875,13 +1008,15 @@ esac
             height: 200.0,
             scale: 2.0,
             chrome: CHROME_DRAWN,
+            seed: 0,
         };
         let win = unsafe { kelp_window_new(app, &cfg, 0x53 as *mut c_void) };
         assert!(!win.is_null());
         assert_eq!(unsafe { kelp_window_userdata(win) } as usize, 0x53);
-        // 只支持一个窗口。
+        // 同一个 view 上再建一个窗口也行（第 4b 阶段起不限一个），释放掉不影响第一个。
         let second = unsafe { kelp_window_new(app, &cfg, null_mut()) };
-        assert!(second.is_null());
+        assert!(!second.is_null());
+        unsafe { kelp_window_free(second) };
         titlebar(win);
         view.setFrameSize(CGSize::new(400.0, 250.0));
         unsafe { kelp_window_resize(win, 400.0, 250.0, 2.0) };
@@ -1150,8 +1285,8 @@ esac
             "{seen:?}"
         );
 
-        // 关窗：问。在 SHOW_DIALOG 的效果回调里当场确认（挂不上时就这样回报），下一次 tick
-        // 收到 QUIT。之后的 applicationShouldTerminate: 不再问。
+        // 关窗：问的是关窗口。在 SHOW_DIALOG 的效果回调里当场确认（挂不上时就这样回报），下一次
+        // tick 收到 QUIT（最后一个窗口，不再问一次退出）。之后的 applicationShouldTerminate: 不再问。
         let handle = app as usize;
         set_hook(move |seen| {
             if let Some((id, _)) = &seen.dialog {
@@ -1163,9 +1298,17 @@ esac
         let seen = take_seen();
         let dialogs: Vec<_> = seen.iter().filter_map(|s| s.dialog.clone()).collect();
         assert_eq!(dialogs.len(), 1, "{seen:?}");
-        assert_eq!(dialogs[0].1, quit_dialog());
+        let mut close_window = quit_dialog();
+        close_window["title"] = "Close window?".into();
+        close_window["confirm"] = "Close".into();
+        assert_eq!(dialogs[0].1, close_window);
         assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
-        wait_for(app, EFFECT_QUIT);
+        let seen = wait_for(app, EFFECT_QUIT);
+        assert!(
+            seen.iter()
+                .all(|s| s.tag != EFFECT_SHOW_DIALOG && s.tag != EFFECT_CLOSE_WINDOW),
+            "{seen:?}"
+        );
         assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
         unsafe {
             kelp_window_free(win);
@@ -1360,8 +1503,8 @@ esac
         drop(layer);
     }
 
-    /// 菜单的 Quit（⌘Q）走 kelp_app_command：按住时的自动重复不执行（key window 在不在终端都
-    /// 一样）；按下时有任务在跑先问，确认以后发 QUIT，不发 REPLY_TERMINATE（不是系统问的）；
+    /// 菜单的 Quit（⌘Q）走 kelp_window_command 或 kelp_app_command：按住时的自动重复不执行
+    /// （从哪条路来都一样）；按下时有任务在跑先问，确认以后发 QUIT，不发 REPLY_TERMINATE（不是系统问的）；
     /// 之后 applicationShouldTerminate: 不再问。
     fn quit_from_the_menu_asks_once(env: &Env) {
         env.set_mode("busy");
@@ -1381,8 +1524,8 @@ esac
 
         take_seen();
         unsafe {
+            assert_eq!(kelp_window_command(win, quit, true), COMMAND_DONE);
             assert_eq!(kelp_app_command(app, quit, true, false), COMMAND_DONE);
-            assert_eq!(kelp_app_command(app, quit, true, true), COMMAND_DONE);
         }
         for _ in 0..5 {
             unsafe { kelp_app_tick(app, null_mut()) };
@@ -1391,7 +1534,7 @@ esac
         let seen = take_seen();
         assert!(!asked(&seen), "an auto-repeated Quit ran: {seen:?}");
 
-        unsafe { kelp_app_command(app, quit, false, false) };
+        unsafe { kelp_window_command(win, quit, false) };
         let (id, json) = wait_dialog(app);
         assert_eq!(json, quit_dialog());
         unsafe { kelp_dialog_result(app, id, ANSWER_CONFIRM) };
@@ -1418,7 +1561,7 @@ esac
                 .unwrap();
         let split = id_of(&commands(&menu), "Split Right");
         env.set_mode("idle");
-        unsafe { kelp_app_command(app, split, false, false) };
+        unsafe { kelp_window_command(win, split, false) };
         let ready = env.ready();
         tick_until(app, "the second pane's shell", || ready.exists());
         let (x, y) = (600.0, 300.0);
@@ -1549,13 +1692,14 @@ esac
         let bar = commands(&spec);
         let select_all = id_of(&bar, "Select All");
         let close = id_of(&bar, "Close");
+        let new_window = id_of(&bar, "New Window");
         unsafe { kelp_string_free(KelpString::NULL) };
 
         // validate：随状态变的标题是借用的，当场拷走；不认识的 id 是 false 和 {NULL, 0}。
         let mut changing = Vec::new();
         for (id, _) in &bar {
             let mut title = KelpString::NULL;
-            unsafe { kelp_app_validate_command(app, *id, false, &mut title) };
+            unsafe { kelp_window_validate_command(win, *id, &mut title) };
             if !title.ptr.is_null() {
                 let t = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
                 changing.push(String::from_utf8(t.to_vec()).unwrap());
@@ -1569,22 +1713,32 @@ esac
             ptr: c"x".as_ptr().cast(),
             len: 1,
         };
-        assert!(!unsafe { kelp_app_validate_command(app, 0xFFFF, false, &mut title) });
+        assert!(!unsafe { kelp_window_validate_command(win, 0xFFFF, &mut title) });
         assert!(title.ptr.is_null() && title.len == 0);
-        assert!(unsafe { kelp_app_validate_command(app, select_all, false, std::ptr::null_mut()) });
+        assert!(unsafe { kelp_window_validate_command(win, select_all, std::ptr::null_mut()) });
+        assert!(unsafe { kelp_window_validate_command(win, new_window, std::ptr::null_mut()) });
 
-        // key window 是设置窗口：Close 交给 Swift 关那个窗口，Select All 不执行。
-        unsafe {
-            assert_eq!(
-                kelp_app_command(app, close, false, true),
-                COMMAND_CLOSE_KEY_WINDOW
-            );
-            assert!(!kelp_app_validate_command(
-                app,
-                select_all,
-                true,
-                std::ptr::null_mut()
-            ));
+        // 不带窗口（key window 是设置窗口、Dock 菜单）：Close 交给 Swift 关 key window，
+        // Select All 不执行，New Window 照常。key_window_elsewhere 传什么都一样（ABI 11）。
+        for elsewhere in [false, true] {
+            unsafe {
+                assert_eq!(
+                    kelp_app_command(app, close, false, elsewhere),
+                    COMMAND_CLOSE_KEY_WINDOW
+                );
+                assert!(!kelp_app_validate_command(
+                    app,
+                    select_all,
+                    elsewhere,
+                    std::ptr::null_mut()
+                ));
+                assert!(kelp_app_validate_command(
+                    app,
+                    new_window,
+                    elsewhere,
+                    std::ptr::null_mut()
+                ));
+            }
         }
 
         // 屏幕上的文字是上一帧画的，所以每轮 tick 之后画一帧。
@@ -1600,10 +1754,7 @@ esac
         unsafe {
             assert!(!kelp_window_has_selection(win));
             assert!(take_string(kelp_window_selection_text(win)).is_none());
-            assert_eq!(
-                kelp_app_command(app, select_all, false, false),
-                COMMAND_DONE
-            );
+            assert_eq!(kelp_window_command(win, select_all, false), COMMAND_DONE);
         }
         // has_selection 也读上一帧画的快照：画了这一帧才看得到选区。
         tick_until(app, "Select All", || unsafe {

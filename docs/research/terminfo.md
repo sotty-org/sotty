@@ -46,7 +46,7 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 | `Ss` `Se` | DECSCUSR 光标形状 | **有**（`Se=\E[2 q`） | 支持 0–6 | 有（`Se=\E[0 q`） |
 | `Cs` `Cr` | 光标颜色 OSC 12/112 | **有** | 支持 | 无 |
 | `E3` | 清回滚 `CSI 3 J` | **有** | 支持 | 有 |
-| `Enmg` `Dsmg` `Clmg` `Cmg` | 左右边距 DECSLRM（69） | 无 | **不支持**：模式 69 只记录，`CSI s` 一律当作保存光标 | 有 |
+| `Enmg` `Dsmg` `Clmg` `Cmg` | 左右边距 DECSLRM（69） | 无 | 支持，XTGETTCAP 也答 | 有 |
 | `fullkbd` / kitty 键盘 | kitty 键盘协议 | 无 | 支持 `CSI > u`、`< u`、`= u`、`? u` | 有 `fullkbd` |
 
 ### 2.2 一处不一致：退格键
@@ -63,11 +63,10 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 - 每个认识的名字单独回一条 `DCS 1 + r 名字 = 值 ST`，名字和值都是十六进制；布尔能力不带 `= 值`。不认识的名字不回，和 libghostty 一样。
 - 回答的名字：
   - xterm-256color 里也有的，值和它一样：`TN`（`xterm-256color`，和 TERM 一致）、`Co` / `colors`（256）、`Ms`、`indn`、`hpa`。
-  - xterm-256color 里没有的，按 kelp-vt 的实际行为写：`RGB`、`Tc`（布尔）、`setrgbf` / `setrgbb`（`38:2::r:g:b` 写法）、`Smulx`、`Setulc`、`Sync`。
+  - xterm-256color 里没有的，按 kelp-vt 的实际行为写：`RGB`、`Tc`（布尔）、`setrgbf` / `setrgbb`（`38:2::r:g:b` 写法）、`Smulx`、`Setulc`、`Sync`、`Enmg` / `Dsmg` / `Clmg` / `Cmg`。
 - 故意不回答的：
   - `Ss` / `Se`：xterm-256color 里 `Se` 是 `CSI 2 SP q`，而 kelp-vt 的 `CSI 0 SP q` 是回到默认形状，两边对不上。
   - `kbs`：见 §2.2。terminfo 写的是 `^H`，kelp-vt 实际发 `^?`，回哪个都会和另一边矛盾。
-  - `Enmg` 一组：DECSLRM 没实现。
 
 【未复核】哪些程序会发 XTGETTCAP、查什么。这一段是子 agent 读各项目源码得出的，我没有逐个核对：
 - Neovim 只在 `COLORTERM` 为空时，一次查 `Tc;RGB;setrgbf;setrgbb`；DA1 里没有 52 时查 `Ms`。没收到回答会等 1 s 超时。
@@ -120,7 +119,6 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 
 - 条目的写法可以参考 Ghostty 的 `ghostty.zig`。它是 MIT 许可，移植要按 AGENTS.md 的许可规则处理，并登记进 `scripts/third-party-licenses.sh`。
 - 只写 kelp-vt 真正支持的能力：
-  - 不写 `Enmg`、`Dsmg`、`Clmg`、`Cmg`（DECSLRM 没实现）；
   - `kbs=^?`；
   - `Se` 按 kelp-vt 的语义写：`CSI 0 SP q` 回到用户配置的形状。
 - 名字照 Ghostty 的做法用 `xterm-kelp` 作主名、`kelp` 作别名。【未验证】tcell 要求主名等于 TERM 的问题现在还在不在。

@@ -208,31 +208,56 @@ final class RuntimeTests: XCTestCase {
                 return draw($0)
             }
             runtime.start()
-            // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒；再跑半秒，
-            // 让提示符之后可能紧跟着的帧画完。
+            // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒。
             let promptBy = Date(timeIntervalSinceNow: 15)
             while lastVisibleLine(controller) != Self.prompt && Date() < promptBy {
                 _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
             }
             XCTAssertEqual(
                 lastVisibleLine(controller), Self.prompt, "display link \(link): no prompt on screen")
-            _ = CFRunLoopRunInMode(.defaultMode, 0.5, false)
+            XCTAssertGreaterThan(runtime.ticks, 0, "display link \(link): ticks are not counted")
+            // 再等 Rust 1.2 秒没有 tick，最多 10 秒：提示符之后还有推迟的进程探测（同一个 pane 每秒
+            // 最多一次），落进下面的测量里约 0.3 ms。
+            let quietBy = Date(timeIntervalSinceNow: 10)
+            var quietSince = Date()
+            var seen = runtime.ticks
+            while Date().timeIntervalSince(quietSince) < 1.2 && Date() < quietBy {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+                if runtime.ticks != seen {
+                    (seen, quietSince) = (runtime.ticks, Date())
+                }
+            }
+            XCTAssertGreaterThanOrEqual(
+                Date().timeIntervalSince(quietSince), 1.2,
+                "display link \(link): Rust kept ticking after the prompt")
             let fellThrough = dir.appendingPathComponent("fell-through").path
             XCTAssertFalse(
                 FileManager.default.fileExists(atPath: fellThrough), "zsh read the fallback rc")
             try assertHistoryIsOurs()
 
+            // 最多量 3 个 3 秒的窗口，有一个 CPU 低于 3 ms、tick 不超过 1 次就算过：前面的测试留下的
+            // AppKit 延时工作（输入法、手势的 timer 等）偶尔落进第一个窗口。以前提示符后只等 0.5 秒、
+            // 只量一个窗口，配前缀跑实测 0.1–3.9 ms，下一个窗口回到 0.65–0.93 ms。真在空转的话每个
+            // 窗口都超；CPU 不超的周期性醒来（每 1.5 秒一次时实测每个窗口 0.3 ms），tick 次数照样多。
             frames = 0
-            let cpu = threadCPU()
-            let start = Date()
-            while Date().timeIntervalSince(start) < 3 {
-                _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
-            }
-            let ms = threadCPU() - cpu
-            NSLog("idle 3 s, display link \(link): \(frames) frames, main thread CPU \(ms) ms")
+            var windows: [(ms: Double, ticks: Int)] = []
+            repeat {
+                let (cpu, ticks) = (threadCPU(), runtime.ticks)
+                let start = Date()
+                while Date().timeIntervalSince(start) < 3 {
+                    _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
+                }
+                windows.append((threadCPU() - cpu, runtime.ticks - ticks))
+            } while windows.count < 3 && !windows.contains { $0.ms < 3 && $0.ticks <= 1 }
+            // 显示器睡着时 display link 那一轮跳过，配前缀的数字差得多：只和同一状态的比。
+            let report = windows.map { String(format: "%.2f ms %d ticks", $0.ms, $0.ticks) }
+                .joined(separator: ", ") + "; display asleep \(displayIsAsleep(screen))"
+            NSLog("idle 3 s, display link \(link): \(frames) frames, main thread \(report)")
             XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
-            // 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
-            XCTAssertLessThan(ms, 3, "display link \(link): main thread CPU while idle")
+            // CPU 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
+            XCTAssertTrue(
+                windows.contains { $0.ms < 3 && $0.ticks <= 1 },
+                "display link \(link): main thread busy while idle (\(report))")
 
             // 上面的 0 帧要有意义：要一帧时真的画得出来，画完又停下。
             frames = 0
@@ -251,13 +276,18 @@ final class RuntimeTests: XCTestCase {
         }
     }
 
+    /// 只读，不唤醒显示器。没有屏幕时看主显示器。
+    func displayIsAsleep(_ screen: NSScreen?) -> Bool {
+        let display = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .uint32Value ?? CGMainDisplayID()
+        return CGDisplayIsAsleep(display) != 0
+    }
+
     /// 屏幕没有 vsync 时 XCTSkip（原因见 FrameLinkTests.noVsyncReason）。
     func requireVsync(on screen: NSScreen?) throws {
         guard let screen else { throw XCTSkip("no screen to drive a display link") }
-        let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
-            .uint32Value ?? CGMainDisplayID()
         if let reason = FrameLinkTests.noVsyncReason(
-            displayAsleep: CGDisplayIsAsleep(display) != 0,
+            displayAsleep: displayIsAsleep(screen),
             session: CGSessionCopyCurrentDictionary() as NSDictionary?)
         {
             throw XCTSkip(reason)
@@ -377,9 +407,13 @@ final class RuntimeTests: XCTestCase {
 
     // MARK: 菜单
 
-    /// 菜单栏的 JSON 来自真库：Swift 解得开、建得出来。⌘Q 走命令：Rust 在下一次 tick 执行，没有
-    /// 任务时直接发 QUIT，terminate 在之后的一轮调；按住 ⌘Q 的自动重复不执行。
+    /// 菜单栏的 JSON 来自真库：Swift 解得开、建得出来。终端窗口是 key 时命令走这个窗口
+    /// （kelp_window_*），没有 key window 时走 app：窗口的命令灰掉，app 的照常。⌘Q 走命令：Rust 在
+    /// 下一次 tick 执行，没有任务时直接发 QUIT，terminate 在之后的一轮调；按住 ⌘Q 的自动重复不执行。
+    /// 窗口不真的成为 key window：换掉 MenuKeys.keyWindow。
     func testTheMenuBarComesFromTheLibrary() throws {
+        let restore = try isolateShell()
+        defer { restore() }
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
         controller.pushGeometry()
@@ -389,14 +423,49 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(appMenu.items.last?.title, "Quit \(spec.appName)")
         XCTAssertEqual(appMenu.items.last?.tag, Int(spec.quit.id))
         XCTAssertTrue(spec.menus.contains { $0.role == .window })
-        // 每一项都问得出来，随状态变的标题拷得出来；不认识的编号不能用、没有标题。
+        var ids: [String: UInt32] = [:]
+        for case let .command(id, title, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+            ids[title] = id
+        }
+        let newTab = try XCTUnwrap(ids["New Tab"])
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+
+        // app：有终端窗口但它不是 key，窗口的命令灰掉，app 的照常。
+        MenuKeys.keyWindow = { nil }
+        XCTAssertNil(runtime.keyTerminal())
+        XCTAssertFalse(runtime.validate(newTab).enabled)
+        XCTAssertTrue(runtime.validate(spec.quit.id).enabled)
+
+        // 窗口：每一项都问得出来，随状态变的标题拷得出来；不认识的编号不能用、没有标题。
+        MenuKeys.keyWindow = { controller.window }
+        XCTAssertTrue(runtime.keyTerminal() === controller)
+        XCTAssertTrue(runtime.validate(newTab).enabled)
         var titles: [String] = []
-        for case let .command(id, _, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+        for id in ids.values {
             if let title = runtime.validate(id).title { titles.append(title) }
         }
         XCTAssertTrue(titles.contains("Enter Full Screen"), "\(titles)")
         XCTAssertFalse(runtime.validate(.max).enabled)
         XCTAssertNil(runtime.validate(.max).title)
+
+        // 选中的命令也作用在这个窗口上：New Tab 开出第二个 tab，Show Previous Tab 才能用。
+        let previous = try XCTUnwrap(ids["Show Previous Tab"])
+        let split = try XCTUnwrap(ids["Split Right"])
+        func settle(until done: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 10)
+            while !done() && Date() < deadline {
+                runtime.tick()
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+        }
+        runtime.start()
+        settle { runtime.validate(split).enabled }
+        XCTAssertTrue(runtime.validate(split).enabled, "the first tab")
+        XCTAssertFalse(runtime.validate(previous).enabled, "one tab")
+        runtime.perform(newTab, isRepeat: false)
+        settle { runtime.validate(previous).enabled }
+        XCTAssertTrue(runtime.validate(previous).enabled, "New Tab went to the window")
 
         var quits = 0
         runtime.terminate = { quits += 1 }
@@ -417,13 +486,38 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(quits, 1)
     }
 
-    /// 在前面的是终端窗口以外的窗口时，菜单命令告诉 Rust。没有 key window 不算。
-    func testOnlyOtherWindowsAreElsewhere() {
-        let terminal = NSWindow()
+    /// 挂在别的窗口上的 sheet：不真的挂上（挂 sheet 要显示窗口），改 sheetParent。
+    final class SheetForTest: NSWindow {
+        var parentForTest: NSWindow?
+        override var sheetParent: NSWindow? { parentForTest }
+    }
+
+    /// 菜单命令作用的终端窗口是 key window，终端窗口上挂的 sheet 算它的；别的窗口是 key、没有 key
+    /// window 时没有（命令走 app）。
+    func testMenuCommandsGoToTheKeyTerminal() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
         let other = NSWindow()
-        XCTAssertFalse(Runtime.isElsewhere(nil, terminals: [terminal]))
-        XCTAssertFalse(Runtime.isElsewhere(terminal, terminals: [terminal]))
-        XCTAssertTrue(Runtime.isElsewhere(other, terminals: [terminal]))
+        let sheet = SheetForTest()
+        sheet.parentForTest = controller.window
+        XCTAssertTrue(Runtime.terminal(for: controller.window, in: runtime.windows) === controller)
+        XCTAssertTrue(Runtime.terminal(for: sheet, in: runtime.windows) === controller)
+        XCTAssertNil(Runtime.terminal(for: other, in: runtime.windows))
+        XCTAssertNil(Runtime.terminal(for: nil, in: runtime.windows))
+
+        // sheet 是 key 时校验走窗口：有终端窗口时 New Tab 只在窗口那条路上能用。
+        let spec = try XCTUnwrap(runtime.menuSpec())
+        var newTab: UInt32?
+        for case let .command(id, title, _, _) in spec.menus.flatMap(\.items) where title == "New Tab" {
+            newTab = id
+        }
+        let id = try XCTUnwrap(newTab)
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { sheet }
+        XCTAssertTrue(runtime.validate(id).enabled)
+        MenuKeys.keyWindow = { other }
+        XCTAssertFalse(runtime.validate(id).enabled)
     }
 
     // MARK: Native chrome

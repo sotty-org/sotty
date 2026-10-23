@@ -369,6 +369,29 @@ pub unsafe extern "C" fn kelp_window_new(
             error!("kelp_window_new: the config is NULL");
             return std::ptr::null_mut();
         };
+        // SAFETY: 调用方保证。
+        let win = unsafe { window_new(a, app, cfg, win_ud) };
+        // 返回 NULL 时丢掉 seed（kelp.h）：Swift 不会再用这个 id 建窗口。panic 被接住时走不到这里，
+        // 在同步回调里调用时 drop_seed 拿不到 Session，这两种 seed 都等 SEED_TTL 过期。
+        if win.is_null() {
+            a.drop_seed(cfg.seed);
+        }
+        win
+    })
+}
+
+/// [`kelp_window_new`] 拿到 app 和 config 以后的部分。
+///
+/// # Safety
+///
+/// 同 [`kelp_window_new`]。
+unsafe fn window_new(
+    a: &App,
+    app: *mut App,
+    cfg: &KelpWindowConfig,
+    win_ud: *mut c_void,
+) -> *mut Window {
+    {
         if !finite(&[cfg.width, cfg.height, cfg.scale]) || cfg.scale <= 0.0 {
             error!("kelp_window_new: bad size or scale {cfg:?}");
             return std::ptr::null_mut();
@@ -385,7 +408,8 @@ pub unsafe extern "C" fn kelp_window_new(
             }
         };
         // SAFETY: 调用方保证视图或 layer 活到 kelp_window_free（那里 detach）。
-        match unsafe { a.attach_window(target, (cfg.width, cfg.height), cfg.scale, mode, win_ud) } {
+        let size = (cfg.width, cfg.height);
+        match unsafe { a.attach_window(target, size, cfg.scale, mode, cfg.seed, win_ud) } {
             Some(id) => Box::into_raw(Box::new(Window {
                 app,
                 id,
@@ -393,7 +417,7 @@ pub unsafe extern "C" fn kelp_window_new(
             })),
             None => std::ptr::null_mut(),
         }
-    })
+    }
 }
 
 /// Swift 给的视图或 layer → wgpu 的绘制目标。NSView 要带上 display handle（§3.5）。
@@ -1109,12 +1133,12 @@ pub unsafe extern "C" fn kelp_app_command(
     app: *mut App,
     id: u32,
     repeat: bool,
-    key_window_elsewhere: bool,
+    _key_window_elsewhere: bool,
 ) -> u8 {
     entry("kelp_app_command", abi::COMMAND_DONE, || {
         // SAFETY: 调用方保证。
         match unsafe { app_ref(app, "kelp_app_command") } {
-            Some(a) => a.command(id, repeat, key_window_elsewhere),
+            Some(a) => a.command(None, id, repeat),
             None => abi::COMMAND_DONE,
         }
     })
@@ -1127,7 +1151,7 @@ pub unsafe extern "C" fn kelp_app_command(
 pub unsafe extern "C" fn kelp_app_validate_command(
     app: *mut App,
     id: u32,
-    key_window_elsewhere: bool,
+    _key_window_elsewhere: bool,
     title: *mut KelpString,
 ) -> bool {
     entry("kelp_app_validate_command", false, || {
@@ -1135,13 +1159,58 @@ pub unsafe extern "C" fn kelp_app_validate_command(
         let Some(a) = (unsafe { app_ref(app, "kelp_app_validate_command") }) else {
             return false;
         };
-        let (enabled, changed) = a.validate_command(id, key_window_elsewhere);
-        // SAFETY: 调用方保证；标题是静态的，比约定的"下一次调用 kelp_* 之前"活得久。
-        if let Some(title) = unsafe { title.as_mut() } {
-            *title = changed.map_or(KelpString::NULL, |t| KelpString::borrow(t.as_bytes()));
-        }
-        enabled
+        // SAFETY: 调用方保证。
+        unsafe { validated(a.validate_command(None, id), title) }
     })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_command(win: *mut Window, id: u32, repeat: bool) -> u8 {
+    entry("kelp_window_command", abi::COMMAND_DONE, || {
+        // SAFETY: 调用方保证。
+        match unsafe { window_ref(win, "kelp_window_command") } {
+            Some((a, win)) => a.command(Some(win), id, repeat),
+            None => abi::COMMAND_DONE,
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`title` 指着一个可写的 `kelp_string_s`，或者是 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_validate_command(
+    win: *mut Window,
+    id: u32,
+    title: *mut KelpString,
+) -> bool {
+    entry("kelp_window_validate_command", false, || {
+        // SAFETY: 调用方保证。
+        let Some((a, win)) = (unsafe { window_ref(win, "kelp_window_validate_command") }) else {
+            return false;
+        };
+        // SAFETY: 调用方保证。
+        unsafe { validated(a.validate_command(Some(win), id), title) }
+    })
+}
+
+/// 菜单校验的结果交给 Swift：随状态变的标题写进 `*title`（`{NULL, 0}` 是用 JSON 里的）。
+///
+/// # Safety
+///
+/// `title` 指着一个可写的 `kelp_string_s`，或者是 NULL。
+unsafe fn validated(
+    (enabled, changed): (bool, Option<&'static str>),
+    title: *mut KelpString,
+) -> bool {
+    // SAFETY: 调用方保证；标题是静态的，比约定的"下一次调用 kelp_* 之前"活得久。
+    if let Some(title) = unsafe { title.as_mut() } {
+        *title = changed.map_or(KelpString::NULL, |t| KelpString::borrow(t.as_bytes()));
+    }
+    enabled
 }
 
 /// # Safety
@@ -1175,15 +1244,15 @@ pub unsafe extern "C" fn kelp_inline_edit_ended(app: *mut App, id: u64, text: *c
     })
 }
 
-/// 窗口所在 App 的文字来源。
+/// 窗口的文字来源。
 ///
 /// # Safety
 ///
 /// 同 [`kelp_window_free`]。
 unsafe fn view_text(win: *mut Window, name: &str) -> Option<std::rc::Rc<ViewText>> {
     // SAFETY: 调用方保证。
-    let (a, _) = unsafe { window_ref(win, name) }?;
-    a.view_text()
+    let (a, id) = unsafe { window_ref(win, name) }?;
+    a.view_text(id)
 }
 
 /// # Safety
@@ -1289,6 +1358,8 @@ mod tests {
             kelp_app_command: fn(*mut App, u32, bool, bool) -> u8;
             kelp_app_validate_command: fn(*mut App, u32, bool, *mut KelpString) -> bool;
             kelp_app_context_command: fn(*mut App, u32) -> ();
+            kelp_window_command: fn(*mut Window, u32, bool) -> u8;
+            kelp_window_validate_command: fn(*mut Window, u32, *mut KelpString) -> bool;
             kelp_inline_edit_ended: fn(*mut App, u64, *const c_char) -> ();
             kelp_window_has_selection: fn(*mut Window) -> bool;
             kelp_window_selection_text: fn(*mut Window) -> KelpString;

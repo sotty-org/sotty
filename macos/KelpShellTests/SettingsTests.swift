@@ -157,8 +157,9 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(found(), ["Otty", "Ghostty"])
     }
 
-    /// 设置窗口在前面（key window 不是终端窗口）时：作用在终端上的命令灰掉，Settings… 和 Quit
-    /// 照常，⌘W 关掉的是设置窗口。窗口不真的成为 key window：换掉 MenuKeys.keyWindow。
+    /// 设置窗口在前面（key window 不是终端窗口）时命令走 app：作用在终端上的命令灰掉，Settings…、
+    /// Quit、字号照常，没有终端窗口时 New Tab 开新窗口，⌘W 关掉的是设置窗口。窗口不真的成为 key
+    /// window：换掉 MenuKeys.keyWindow。
     func testMenuCommandsWhileSettingsIsKey() throws {
         let runtime = try runtime()
         defer { runtime.shutdown() }
@@ -170,20 +171,17 @@ final class SettingsTests: XCTestCase {
         for case let .command(id, title, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
             ids[title] = id
         }
-        let terminal = ["New Tab", "Clear to Start", "Increase Font Size"]
-        let app = ["Settings…": ids["Settings…"], "Quit": spec.quit.id]
+        let terminal = ["Clear to Start", "Split Right"]
+        let app = [
+            "Settings…": ids["Settings…"], "Quit": spec.quit.id,
+            "Increase Font Size": ids["Increase Font Size"], "New Tab": ids["New Tab"],
+        ]
         let close = try XCTUnwrap(ids["Close"])
 
         let keyWindow = MenuKeys.keyWindow
         defer { MenuKeys.keyWindow = keyWindow }
-        // 对照：没有 key window 时 New Tab 和 Increase Font Size 是能用的，下面变灰是因为设置窗口。
-        MenuKeys.keyWindow = { nil }
-        XCTAssertFalse(runtime.keyWindowIsElsewhere())
-        XCTAssertTrue(runtime.validate(try XCTUnwrap(ids["New Tab"])).enabled)
-        XCTAssertTrue(runtime.validate(try XCTUnwrap(ids["Increase Font Size"])).enabled)
-
         MenuKeys.keyWindow = { window }
-        XCTAssertTrue(runtime.keyWindowIsElsewhere())
+        XCTAssertNil(runtime.keyTerminal())
         for title in terminal {
             XCTAssertFalse(runtime.validate(try XCTUnwrap(ids[title], title)).enabled, title)
         }

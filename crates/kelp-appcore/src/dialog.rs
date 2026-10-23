@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::closing::CloseMany;
 use crate::pane_tree::PaneId;
 use crate::tabs::TabId;
+use crate::window::WindowId;
 
 /// 确认以后要做的事，也就是确认的种类和目标。结果回来时调用方要重新校验前提（tab 还在不在等）。
 pub enum Pending {
@@ -33,6 +34,8 @@ pub enum Pending {
         ids: Vec<TabId>,
         kind: CloseMany,
     },
+    /// 关一个窗口（红灯、Close Window）：窗口里有任务在跑的 tab 时问。
+    CloseWindow(WindowId),
     /// `reply_terminate`：要答复系统发起的退出（Dock 的 Quit、注销、关机）。
     Quit {
         reply_terminate: bool,
@@ -61,6 +64,7 @@ impl fmt::Debug for Pending {
                 .field("ids", ids)
                 .field("kind", kind)
                 .finish(),
+            Pending::CloseWindow(win) => f.debug_tuple("CloseWindow").field(win).finish(),
             Pending::Quit { reply_terminate } => f
                 .debug_struct("Quit")
                 .field("reply_terminate", reply_terminate)
@@ -88,6 +92,7 @@ impl Pending {
             (Pending::CloseTabs { ids: a, kind: ka }, Pending::CloseTabs { ids: b, kind: kb }) => {
                 ka == kb && a == b
             }
+            (Pending::CloseWindow(a), Pending::CloseWindow(b)) => a == b,
             (Pending::Quit { .. }, Pending::Quit { .. }) => true,
             (Pending::OpenLink(a), Pending::OpenLink(b)) => a == b,
             (Pending::Paste { pane: a, .. }, Pending::Paste { pane: b, .. }) => a == b,
@@ -120,6 +125,7 @@ impl Pending {
             Pending::CloseTab(_)
             | Pending::ClosePane { .. }
             | Pending::CloseTabs { .. }
+            | Pending::CloseWindow(_)
             | Pending::Quit { .. } => Answer::Confirm,
             Pending::OpenLink(_) | Pending::Paste { .. } => Answer::Cancel,
         }
@@ -357,7 +363,7 @@ impl Sheets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabs::TabList;
+    use crate::tabs::TabIds;
 
     fn spec(title: &str) -> DialogSpec {
         DialogSpec {
@@ -391,8 +397,8 @@ mod tests {
     }
 
     fn two_tabs() -> (TabId, TabId) {
-        let mut tabs = TabList::default();
-        (tabs.open(), tabs.open())
+        let mut tabs = TabIds::default();
+        (tabs.alloc(), tabs.alloc())
     }
 
     #[test]

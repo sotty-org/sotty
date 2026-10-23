@@ -71,7 +71,9 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            chrome: controller.chrome.cValue)
+            chrome: controller.chrome.cValue,
+            // NEW_WINDOW 开的窗口还没接（4b 第 2 步的 Swift 侧）：都是 Swift 自己开的。
+            seed: 0)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
         guard
@@ -91,8 +93,12 @@ final class Runtime {
         kelp_app_start(app)
     }
 
+    /// tick 跑过的次数。测试用来等 Rust 安静下来、数空闲时醒了几次。
+    private(set) var ticks = 0
+
     func tick() {
         guard let app else { return }
+        ticks += 1
         var delay = 0.0
         let again = kelp_app_tick(app, &delay)
         context.driver?.schedule(after: again ? delay : nil)
@@ -126,16 +132,19 @@ final class Runtime {
         return MenuBarSpec(json: Clipboard.data(json))
     }
 
-    /// key window 是终端窗口以外的窗口（设置窗口、About）。终端窗口上挂的 sheet 不算，没有 key
-    /// window（app 不在前台时点菜单栏）也不算（kelp.h 的 kelp_app_command）。
-    func keyWindowIsElsewhere() -> Bool {
-        Self.isElsewhere(MenuKeys.keyWindow(), terminals: windows.map(\.window))
+    /// 菜单命令作用的终端窗口：key window，终端窗口上挂的 sheet 算它的。key window 是别的窗口
+    /// （设置窗口、About），或者没有 key window（app 不在前台时点菜单栏）时是 nil，命令走 app
+    /// （kelp.h 的 kelp_app_command）。
+    func keyTerminal() -> TerminalWindowController? {
+        Self.terminal(for: MenuKeys.keyWindow(), in: windows)
     }
 
-    static func isElsewhere(_ key: NSWindow?, terminals: [NSWindow]) -> Bool {
-        guard let key else { return false }
+    static func terminal(
+        for key: NSWindow?, in windows: [TerminalWindowController]
+    ) -> TerminalWindowController? {
+        guard let key else { return nil }
         let owner = key.sheetParent ?? key
-        return !terminals.contains { $0 === owner }
+        return windows.first { $0.window === owner }
     }
 
     // MARK: app 效果
@@ -238,7 +247,12 @@ final class Runtime {
 extension Runtime: MenuCommands {
     func perform(_ id: UInt32, isRepeat: Bool) {
         guard let app else { return }
-        let reply = kelp_app_command(app, id, isRepeat, keyWindowIsElsewhere())
+        if let terminal = keyTerminal() {
+            // 已经 detach 的窗口（关窗途中）不再发命令。
+            if let handle = terminal.handle { _ = kelp_window_command(handle, id, isRepeat) }
+            return
+        }
+        let reply = kelp_app_command(app, id, isRepeat, false)
         if kelp_command_e(rawValue: UInt32(reply)) == KELP_COMMAND_CLOSE_KEY_WINDOW {
             // ⌘W 关在前面的那个窗口（设置窗口、About）。
             MenuKeys.keyWindow()?.performClose(nil)
@@ -248,7 +262,13 @@ extension Runtime: MenuCommands {
     func validate(_ id: UInt32) -> (enabled: Bool, title: String?) {
         guard let app else { return (false, nil) }
         var title = kelp_string_s(ptr: nil, len: 0)
-        let enabled = kelp_app_validate_command(app, id, keyWindowIsElsewhere(), &title)
+        let enabled: Bool
+        if let terminal = keyTerminal() {
+            guard let handle = terminal.handle else { return (false, nil) }
+            enabled = kelp_window_validate_command(handle, id, &title)
+        } else {
+            enabled = kelp_app_validate_command(app, id, false, &title)
+        }
         // 借用的，只到下一次调 kelp_* 之前有效：当场拷下来，不 kelp_string_free。
         return (enabled, title.ptr == nil ? nil : Clipboard.string(title))
     }

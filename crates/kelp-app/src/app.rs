@@ -287,6 +287,19 @@ impl CommandState for MenuState {
         self.full_screen.get()
     }
 
+    /// winit 前端只有一个窗口（macos-shell.md 第 4b 阶段第 6 节）。
+    fn can_open_windows(&self) -> bool {
+        false
+    }
+
+    fn has_window(&self) -> bool {
+        true
+    }
+
+    fn can_open_tab(&self) -> bool {
+        true
+    }
+
     fn has_selection(&self) -> bool {
         // 同步时正借着（理论上不会和菜单回调重叠）就当作有，宁可多一次空操作，也不让 Cmd+C 变灰。
         self.active_core.try_borrow().map_or(true, |core| {
@@ -361,23 +374,6 @@ impl App {
                     self.session.note_problem(problem);
                 }
             }
-            // 视图换成 kelp-platform 的子类：Services、无障碍（§3.6）和输入法的修补（§3.7）都靠它。
-            // 要在开始收键盘事件之前。
-            if let Ok(handle) = window.window_handle()
-                && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-                // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
-                && let Err(err) = unsafe {
-                    let content = crate::view_content::Content(self.session.view_text());
-                    kelp_platform::extend_view(handle.ns_view, Rc::new(content))
-                }
-            {
-                let problem =
-                    format!("Services, accessibility and input method fixes are off: {err}");
-                warn!("{problem}");
-                if cfg!(debug_assertions) {
-                    self.session.note_problem(problem);
-                }
-            }
             // Dock 的 Quit、关机、注销也要先问（kelp-shell.md §7）。放在这里是为了和上面一样，
             // 失败时赶得上下面的启动提示。
             let main_tx = self.session.main_tx();
@@ -406,7 +402,26 @@ impl App {
                 (size.width, size.height),
                 window.scale_factor(),
                 ChromeMode::Drawn,
+                0,
             )?;
+        }
+        // 视图换成 kelp-platform 的子类：Services、无障碍（§3.6）和输入法的修补（§3.7）都靠它。
+        // 要在开始收键盘事件之前；文字来源是窗口的，attach_window 之后才有。
+        #[cfg(target_os = "macos")]
+        if let Some(text) = self.session.view_text(id)
+            && let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+            // SAFETY: ns_view 来自活着的窗口，在主线程上调用；退出前在 exiting 里 forget_view。
+            && let Err(err) = unsafe {
+                let content = crate::view_content::Content(text);
+                kelp_platform::extend_view(handle.ns_view, Rc::new(content))
+            }
+        {
+            let problem = format!("Services, accessibility and input method fixes are off: {err}");
+            warn!("{problem}");
+            if cfg!(debug_assertions) {
+                self.session.note_problem(problem);
+            }
         }
         self.window = Some(FrontWindow {
             id,
@@ -517,18 +532,13 @@ impl App {
     /// 把菜单回调要用的状态抄过去（见 [`MenuState`]）。
     #[cfg(target_os = "macos")]
     fn sync_menu_state(&self) {
-        self.menu_state
-            .tab_count
-            .set(CommandState::tab_count(&*self.session));
-        self.menu_state
-            .tabs_on_side
-            .set(CommandState::tabs_on_side(&*self.session));
-        self.menu_state
-            .sidebar_shown
-            .set(CommandState::sidebar_shown(&*self.session));
-        self.menu_state
-            .full_screen
-            .set(CommandState::is_full_screen(&*self.session));
+        let state = self
+            .session
+            .command_state(self.window.as_ref().map(|w| w.id));
+        self.menu_state.tab_count.set(state.tab_count());
+        self.menu_state.tabs_on_side.set(state.tabs_on_side());
+        self.menu_state.sidebar_shown.set(state.sidebar_shown());
+        self.menu_state.full_screen.set(state.is_full_screen());
         if let Ok(mut core) = self.menu_state.active_core.try_borrow_mut() {
             *core = self.session.active_core();
         }
@@ -634,6 +644,8 @@ impl App {
                 let _ = ok;
             }
             AppEffect::Quit => event_loop.exit(),
+            // winit 前端只有一个窗口（`set_can_open_windows` 没调），Session 不发。
+            AppEffect::NewWindow(seed) => debug!("new window {seed} ignored"),
         }
     }
 
@@ -824,6 +836,8 @@ impl App {
             WindowEffect::TabsChanged { .. }
             | WindowEffect::TabLayoutChanged(_)
             | WindowEffect::BeginTabRename(_) => {}
+            // 只有一个窗口时 Session 发 Quit，不发这个。
+            WindowEffect::Close => debug!("close window ignored"),
         }
     }
 
@@ -850,6 +864,7 @@ impl App {
             let main_tx = self.session.main_tx();
             let state = self.menu_state.clone();
             let view = self.ns_view();
+            let win = self.window.as_ref().map(|w| w.id);
             self.menu_bar = kelp_platform::MenuBar::install(
                 &commands::menu_bar(),
                 move |id, repeat| {
@@ -858,7 +873,7 @@ impl App {
                     if let Some(action) = commands::action(id)
                         && view.is_some_and(kelp_platform::key_window_is_elsewhere)
                     {
-                        match commands::elsewhere(action) {
+                        match elsewhere(action) {
                             commands::Elsewhere::Run => {}
                             commands::Elsewhere::CloseKeyWindow => {
                                 if commands::runs_on(action, repeat) {
@@ -869,13 +884,13 @@ impl App {
                             commands::Elsewhere::Ignore => return,
                         }
                     }
-                    main_tx.send(MainMsg::Command(id, repeat));
+                    main_tx.send(MainMsg::Command(win, id, repeat));
                 },
                 {
                     let state = state.clone();
                     move |id| {
                         let elsewhere = view.is_some_and(kelp_platform::key_window_is_elsewhere);
-                        commands::menu_item_enabled(id, &*state, elsewhere)
+                        menu_item_enabled(id, &*state, elsewhere)
                     }
                 },
                 move |id| commands::menu_item_title(id, &*state),
@@ -1194,6 +1209,34 @@ fn titlebar_of(_window: &Window) -> TitlebarMetrics {
     TitlebarMetrics::default()
 }
 
+/// 别的窗口（设置窗口）在前面时，菜单命令怎么处理。按 [`commands::elsewhere`]，只有 New Tab
+/// 不同：Swift 前端在没有终端窗口时用它开新窗口、有窗口时由 `CanOpenTab` 变灰；winit 前端只有
+/// 一个窗口，也开不了新窗口，照常执行就会在后面的终端窗口里开 tab，所以不执行、变灰。
+#[cfg(target_os = "macos")]
+fn elsewhere(action: commands::Action) -> commands::Elsewhere {
+    match action {
+        commands::Action::NewTab => commands::Elsewhere::Ignore,
+        action => commands::elsewhere(action),
+    }
+}
+
+/// [`commands::menu_item_enabled`]，按 [`elsewhere`] 的规则。
+#[cfg(target_os = "macos")]
+fn menu_item_enabled(
+    id: kelp_appcore::spec::CommandId,
+    state: &dyn CommandState,
+    key_window_elsewhere: bool,
+) -> bool {
+    match commands::action(id) {
+        Some(action)
+            if key_window_elsewhere && elsewhere(action) == commands::Elsewhere::Ignore =>
+        {
+            false
+        }
+        _ => commands::menu_item_enabled(id, state, key_window_elsewhere),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,5 +1299,41 @@ mod tests {
         assert_eq!(steps[..5], [const { ImeStep::Ignore }; 5]);
         assert_eq!(steps[5], ImeStep::Commit("x".into()));
         assert!(!suppressed);
+    }
+
+    /// 设置窗口在前面时 ⌘T 不在后面的终端窗口里开 tab，菜单项变灰；终端窗口在前面时照常。
+    /// 别的命令和 Swift 前端一样。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn new_tab_waits_for_the_terminal_window() {
+        let id = |action| {
+            commands::COMMANDS
+                .iter()
+                .position(|c| c.action == action)
+                .unwrap() as kelp_appcore::spec::CommandId
+        };
+        let state = MenuState::default();
+        let new_tab = id(commands::Action::NewTab);
+        assert_eq!(
+            elsewhere(commands::Action::NewTab),
+            commands::Elsewhere::Ignore
+        );
+        assert!(!menu_item_enabled(new_tab, &state, true));
+        assert!(menu_item_enabled(new_tab, &state, false));
+        for command in commands::COMMANDS {
+            if command.action != commands::Action::NewTab {
+                let i = id(command.action);
+                assert_eq!(
+                    elsewhere(command.action),
+                    commands::elsewhere(command.action)
+                );
+                assert_eq!(
+                    menu_item_enabled(i, &state, true),
+                    commands::menu_item_enabled(i, &state, true),
+                    "{:?}",
+                    command.action
+                );
+            }
+        }
     }
 }

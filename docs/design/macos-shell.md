@@ -1097,7 +1097,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 分工和顺序：kelp-99 那份（快照和去重、两个效果、tab 操作和反方向回调的 ABI、chrome 模式、appcore 测试）【推断】约 1 周，包含在 4a 的 2–2.5 周里，ABI 先定好就可以和 kelp-e2 的 Swift 部分并行。4a 开工前由 kelp-99 先把 ABI 草案写进 §3.6，排在分屏第 3 阶段之后（orchestrator 定）。
 - 4b 依赖 4a：每个窗口都用 4a 的 tab 栏。
 
-#### 第 4b 阶段：多窗口的模型（kelp-99 起草，kelp-f6 定，2026-10-22；还没写代码）
+#### 第 4b 阶段：多窗口的模型（kelp-99 起草，kelp-f6 定，2026-10-22；第 1 步在 dev/kelp-4b-vec）
 
 现状【事实，main d256f808】：
 - Session 只有一个窗口：`window: Option<WindowState>`。非测试代码里 `self.window` 出现约 110 次，分在约 85 个函数里。
@@ -1150,15 +1150,28 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 
 做法：先做一步行为不变的重构，`Option` → `Vec`，`self.window` 的用处改成按 id 取，入口方法用自己的 `win`；单窗口的测试全部照过。之后再放开第二个窗口。
 
+【已做，第 1 步】分两层：
+- `WindowState` 是窗口自己的模型，就是上面列的 tab、侧栏、指针和手势、闪烁、`view_text`；
+- 里面的 `view: Option<View>` 是接上的视图，即原来的 `WindowState`：渲染器、布局、sheet、画帧用的缓存。
+- 生产代码里 `view` 总是 Some（`attach_window` 建）。没有视图的窗口只能用 cfg(test) 的 `headless_window` 建，不开窗口也能测 tab 和 pane。生产代码取视图只走 `Windows::view`、`view_mut`，None 时按"没有这个窗口"返回，不 unwrap。
+- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。【第 2 步已改】菜单命令和校验带窗口；退出确认挂 key window；提示挂 key window 或第一个不在关的窗口；`held_keys` 按窗口记。仍取第一个窗口的：`start`、winit 的 `active_core`、帧测量；没有 key window 时的退出确认挂在第一个不在关的窗口上。
+- `detach_window` 把窗口连同它的 tab 列表一起去掉，pane 留到 `shutdown`（现在接着就是退出）。
+- 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）。【第 2 步已补】下面四项都有了测试：
+  - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
+  - `tick` 里拖选区自动滚动的到点判断（`autoscroll_at` 和 `now` 比），改成反向比较测试照过。
+  - 窗口失焦时清掉拖到一半的 tab（`tab_drag`），去掉测试照过（a5b 复查）；
+  - `timers()` 算进各窗口的 `blink_wake_at`，漏掉测试照过（a5b 复查）。
+- 第 2 步允许单独关一个窗口以后，`busy_tab_count` 要重新看：现在只数还在窗口里的 tab，窗口 detach 以后它的 tab 不算进退出确认（a5b 复查）。现在没有影响：Swift 只在 applicationWillTerminate 里释放窗口。【第 2 步已改】`detach_window` 兜底关掉窗口剩下的 tab 和 pane，脱离窗口的 tab 不会漏数。
+
 **2. 新建窗口：`NEW_WINDOW`**
 
 - 加 `Action::NewWindow`，菜单 File 里的 New Window，⌘N。【事实】现在 ⌘N 没绑定，会交给焦点 pane 编码。
 - Rust 执行时发 app 效果 `NEW_WINDOW = 29`，ABI 版本加 1。
   - Swift 收到后建 NSWindow 和 view，调 `kelp_window_new`（chrome 按配置填），显示，`set_titlebar`。
   - Rust 在这个窗口第一次 `set_titlebar`（定下网格时）发现它没有 tab，就开一个 tab。第一个窗口仍由 `kelp_app_start` 开 tab，两条路不重复。
-- 新窗口第一个 tab 的工作目录：和 New Tab 用同一套规则，从 key window 的焦点 pane 取。没有 key window 时用 home。
+- 新窗口第一个 tab 的工作目录：和 New Tab 用同一套规则，从发出 New Window 的那个窗口的焦点 pane 取；没有窗口时用 home。经 seed 传给新窗口，见第 9 节（原来写的是从 key window 取，第 9 节改了）。
 - `kelp_window_new` 不再拒绝第二个窗口。窗口大小沿用 Swift 的默认值；状态文件里没有窗口尺寸，4b 不加。
-- `CLOSE_WINDOW = 25` 已经预留，4b 开始用：Rust 判定一个窗口要关时发它。Swift 收到后关窗，再调 `kelp_window_free`。
+- `CLOSE_WINDOW = 25` 已经预留，4b 开始用：Rust 判定一个窗口要关时发它。Swift 在效果回调里先调 `kelp_window_free`，再 `close()`（surface 要活到 free 返回；`close()` 不再走 windowShouldClose），然后把 controller 拿掉（kelp-e2 提，kelp-f6 同意）。
 
 **3. 每个窗口的 tab 和焦点**
 
@@ -1182,7 +1195,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - Swift 的终端窗口在 responder chain 上接住菜单命令，调 `kelp_window_*`。
   - responder chain 上没有终端窗口时（Settings 或 About 是 key、没有窗口、Dock 菜单），由 app delegate 调 `kelp_app_*`。
 - 命令表给每个命令标上范围：
-  - app 的：New Window、Settings…、Reload Configuration、Quit；
+  - app 的：New Window、Settings…、Reload Configuration、Quit，以及字号的三项（字号整个 app 一个，4b-vec 起）。代码里只有 `commands::is_app` 这一份名单；
   - 其余都是窗口的。
 - `kelp_app_*` 遇到窗口的命令照现在 `key_window_elsewhere` 的规则：不执行，校验返回 false，Close 返回 `CLOSE_KEY_WINDOW`。
 - `kelp_window_*` 遇到 app 的命令照常执行。这样 Swift 的窗口可以把所有命令都转过来，不用自己分。
@@ -1237,6 +1250,76 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
    - kelp-ffi：ffi.rs 端到端开两个窗口、关一个。
    - Swift：kelp-e2 写进程内测试。
 4. kelp-e2 的 Swift 部分：处理 `NEW_WINDOW` 和 `CLOSE_WINDOW`，管多个 window controller，Window 菜单。ABI 定了就能并行。
+
+**9. 第 2 步的细化**（kelp-d9 起草，kelp-f6 定，2026-10-22；代码等第 1 步合进 main 再动）
+
+- **seed：新窗口一开始放什么**
+  - Session 记 `window_seeds: HashMap<u64, (Seed, Instant)>`。`Seed` 有两种：
+    - `Cwd(Option<PathBuf>)`：开一个 tab，工作目录是这个，None 时用 home；
+    - `Tab(TabId)`：把这个 tab 挪过来，不另开 tab（4a-6 拖出窗口开新窗口时用，见下面"窗口之间移动 tab"）。
+  - 发 `NEW_WINDOW` 时分配一个 seed id，从 1 开始递增，0 表示没有。效果数据用 `data.id`。
+  - `kelp_window_config_s` 末尾加 `uint64_t seed`：size 56，seed 在 48。Swift 建窗口时把收到的 id 原样传回来；Swift 自己开的窗口传 0，开一个工作目录在 home 的 tab。
+  - attach 成功时按 id 取走 seed，id 不在表里时按 0 处理。attach 失败时 Rust 按 id 丢掉那个 seed，Swift 关掉那个 NSWindow。不依赖"收到效果就当场建窗口"这个顺序（kelp-f6 定）。
+  - 上限：同时最多 8 个；超过 10 s 没取走的，在下次分配时丢掉，记 warn。建窗口一直失败时，表不会一直涨。
+  - `Seed::Tab` 的 tab 在被取走之前一直留在原来的窗口里，不会悬空。
+    - seed 过期：tab 不动。
+    - 原来的窗口先关了：tab 跟着它一起关。新窗口 attach 时找不到这个 tab，就开一个工作目录在 home 的 tab。
+  - seed 在新窗口第一次定下网格时生效（`laid_out` 从 false 变成 true，这时还没有 tab）。第一个窗口仍由 `Session::start` 开 tab，两条路不重复。
+- **`Action::NewWindow`**
+  - 范围是 app，Shell 菜单里 New Tab 前面的 "New Window"，⌘N（Kelp 没有 File 菜单，Shell 菜单的位置相当于它）。
+  - 用 `perform_app` 执行：
+    - 从窗口来的命令：`Seed::Cwd(那个窗口焦点 pane 的工作目录)`，取法照 `new_tab_cwd`；
+    - 没有窗口时：`Seed::Cwd(None)`。
+  - 前端说明能不能开新窗口，菜单校验用：Swift 能，winit 不能，在 winit 下这一项灰掉。
+  - 效果号 29（`KELP_EFFECT_NEW_WINDOW`）：4a-6 的 `BEGIN_PANE_DRAG` 还没合，29 给了 NEW_WINDOW，`BEGIN_PANE_DRAG` 用下一个空号（kelp-f6 定）。和 `kelp_window_command`、`kelp_window_validate_command`、`kelp_window_config_s.seed` 放在同一个 ABI 版本里。
+- **关单个窗口**
+  - `close_requested(win)` 只数这个窗口里忙着的 tab（`busy_tab_count_in(win)`）：
+    - 是 0 就直接 `close_window(win)`；
+    - 不是 0 就在这个窗口上挂 `Pending::CloseWindow(win)`：标题 "Close window?"，正文 `running_tabs(这个窗口里在跑的 tab 数)`，按钮 "Close"，和 `closing.rs` 的 "Close tab?"、"Quit Kelp?" 一致（kelp-e2 提，kelp-f6 定）。
+  - `close_window(win)`：
+    - 关掉这个窗口的所有 tab 和 pane（drop 时 PTY 线程挂断子进程，主线程不等）；
+    - 撤掉这个窗口上挂着的其他确认，按取消回答。例外是退出确认（`Pending::Quit`）：它是整个 app 的，按取消回答会让系统发起的退出被答复不退（Kelp 拦下注销、关机）。还有别的窗口时在那里重新问（这个窗口的 tab 已经关了，不算进去）；没有别的窗口时按确认回答（afb 复查提出）；
+    - 不是最后一个窗口：发 `CLOSE_WINDOW`；
+    - 是最后一个窗口：直接按"已确认退出"处理，不再问一次。
+  - 关掉一个窗口的最后一个 tab：还有别的窗口时 `close_window(win)`，不用确认；只剩它时照旧退出。【事实】现在发 Quit 的有两处：开 tab 失败、关 tab。
+  - ⌘Q 和系统发起的退出：数所有窗口（`busy_tab_count` 已经是这样）。确认挂在 key window 上，没有 key window 时挂在第一个窗口上（`quit_asking` 现在用的是 `first_id()`）。
+  - `detach_window` 兜底：关掉这个窗口还剩的 tab 和 pane。这样已经脱离窗口的 tab 就不会被 `busy_tab_count` 漏掉。
+  - `held_keys` 按窗口记，失焦时只松开那个窗口的键。
+- **窗口之间移动 tab**（为 4a-6 跨窗口拖放做准备，第 2 步只做 Session 这一层）
+  - `Session::move_tab(tab, dst, index)`：
+    - index 是插在哪一格（0..=n），和 `kelp_pane_move_to_tab` 的含义一样；
+    - pane 和树按全局的 TabId、PaneId 存，只是换一个 TabList，PTY 不重启。
+  - 源窗口里跟这个 tab 有关的状态要清掉：
+    - `pressed_close`、`tab_presses`、`tab_drag`；
+    - 这个 tab 的就地改名：结束编辑；
+    - 属于它的 `Pending::CloseTab`、`ClosePane`：撤掉，按取消回答；
+    - `split_drag`、选区拖动、`autoscroll_at`、`scroll_seen`；
+    - 被移走的是活动 tab、而且有预编辑时，取消预编辑；
+    - 指着它的 `context_target` 清掉。
+  - 源窗口空了：`close_window(src)`。这时什么都没关，不用确认。
+  - 目标窗口：relayout，pane 按目标窗口的网格 resize；新来的 tab 成为活动 tab；两个窗口各自发 `TABS_CHANGED`。
+  - 内嵌图片：【读源码】每帧的 `ImagePlacement` 都带着 `Arc<ImageData>`，目标窗口的 renderer 第一次画时自己解码，不用迁移纹理。【推断】移过去的第一帧图片可能空一下。
+  - ABI（`kelp_tab_move_to_window`、拖出窗口开新窗口）放到 4a-6 再加（kelp-f6 定）。`kelp_pane_move_to_tab` 按全局的 PaneId 找 pane，到时候放开跨窗口就行，签名不用改。
+- **第 2 步新增的测试**（第 8 节的照做）：
+  - seed：
+    - 取到对的工作目录；
+    - id 为 0 和未知 id 都开 home；
+    - attach 失败时丢掉 seed；
+    - 上限和过期；
+    - `Seed::Tab` 把 tab 挪过来；tab 已经关了时开 home。
+  - 关窗口：
+    - 只数这个窗口的 tab；
+    - 取消以后什么都不关；
+    - 关最后一个 tab 时只关这个窗口，或者退出；
+    - detach 兜底。
+  - 退出：确认挂在 key window 上。
+  - `move_tab`：
+    - PaneId 和进程不变；
+    - 源窗口的状态被清掉，空了就关掉；
+    - index 的换算；
+    - 两个窗口都发 `TABS_CHANGED`。
+  - kelp-ffi 的 ffi.rs 端到端开两个窗口、关一个，跑完用 ps 对比 login 的数量。
+  - 每一项都做变异核对。【推断】Rust 部分 2.5–3 天。
 
 **第 0 阶段的 7 步**（kelp-99 定，每步单独合进 main）：
 
@@ -1311,6 +1394,16 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 【推断】约 2.5 人天：kelp-vt 1 天（kelp-7e），kelp-core 0.5 小时，appcore 0.5 天（kelp-99），kelp-render 0.5 天（kelp-b1）。
 
 【推断】合计约 12–16 人周，其中第 4 阶段（4a 加 4b）占的比例最大；4a 是原生 tab 栏和侧栏，约 2–2.5 周，4b 多窗口约 1–1.5 周。kelp-7e（vt）基本不受影响，只有第 2 阶段要配合：预编辑的宽度改由内核给出（`measure_text`，见上），约 1 天。
+
+**10. 第 2 步的 Swift 侧，最小的一批**（kelp-e2，dev/kelp-4b-swift，和 dev/kelp-4b-windows 一起合；kelp-f6 定）
+
+- `kelp_window_config_s.seed` 先一律传 0：`NEW_WINDOW` 还没接。
+- 菜单命令分流：key window（终端窗口上挂的 sheet 算它的，看 `sheetParent`）是终端窗口时调 `kelp_window_command`、`kelp_window_validate_command`；别的窗口是 key（Settings、About），或者没有 key window 时调 `kelp_app_*`。没有 key window 时不退回第一个窗口，照第 4 节走 app：【推断】app 不在前台时点菜单栏会先激活，key window 跟着回来，实际碰不到。窗口已经 detach（关窗途中）时不发命令。
+- `NEW_WINDOW`、`CLOSE_WINDOW` 先不处理：回调返回 false，Rust 记 debug（"the host did not handle"）。所以 New Window（⌘N）现在选了没反应。
+- 测试：`RuntimeTests` 两条路各覆盖一次（没有 key window 时 New Tab 灰掉、Quit 能用；终端窗口是 key 时 New Tab 能用、标题随状态变，New Tab 开出第二个 tab 以后 Show Previous Tab 才能用）；`SettingsTests` 改成 ABI 11 的规则（设置窗口在前面时字号是 app 的命令，没有终端窗口时 New Tab 开新窗口）。
+- 【实测】变异 bar69 共 5 处，各自都有测试失败：选中的命令总走 app、校验总走 app、没有 key window 时退回第一个窗口、别的窗口当成终端窗口、不看 `sheetParent`。最后这一处是复查（ac9）指出的：sheet 不真的挂上，用改了 `sheetParent` 的 NSWindow 子类当 key window。
+- New Window（⌘N）在 `NEW_WINDOW` 接上之前能点、点了没反应。没灰掉：Swift 只拿得到命令的 id 和标题，要灰掉得按标题认，或者改 Rust（kelp-ffi 建 app 时 `set_can_open_windows(true)`，改成 false 还会让"没有窗口时 New Tab 开新窗口"一起灰掉）。等接上 `NEW_WINDOW` 那一步一起解决。
+- 留到接 `NEW_WINDOW`、`CLOSE_WINDOW` 那一步（复查 ac9，【推断】）：窗口 detach 以后如果还是 key window，校验在 `handle` 为 nil 时返回 false，Quit、Settings… 也跟着灰掉，多窗口关窗途中会碰到。改法是 `handle` 为 nil 时退回 app 那条路，关窗以后把控制器从 `windows` 里拿掉。
 
 ### 5.1 现有功能对照清单（迁完不能丢）
 

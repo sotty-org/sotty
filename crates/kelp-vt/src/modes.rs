@@ -18,7 +18,7 @@ pub(crate) enum Mode {
     CursorVisible,     // DECTCEM 25
     AltScreenLegacy,   // 47
     KeypadNumeric,     // DECNKM 66
-    LeftRightMargins,  // DECLRMM 69（P1：只记录）
+    LeftRightMargins,  // DECLRMM 69
     MouseClick,        // 1000
     MouseDrag,         // 1002
     MouseMotion,       // 1003

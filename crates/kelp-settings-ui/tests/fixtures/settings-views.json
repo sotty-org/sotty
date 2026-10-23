@@ -352,6 +352,11 @@
             "items": [
               {
                 "kind": "shortcut",
+                "title": "New Window",
+                "value": "⌘N"
+              },
+              {
+                "kind": "shortcut",
                 "title": "New Tab",
                 "value": "⌘T"
               },
@@ -947,6 +952,11 @@
             "items": [
               {
                 "kind": "shortcut",
+                "title": "New Window",
+                "value": "⌘N"
+              },
+              {
+                "kind": "shortcut",
                 "title": "New Tab",
                 "value": "⌘T"
               },
@@ -1527,6 +1537,11 @@
             "items": [
               {
                 "kind": "shortcut",
+                "title": "New Window",
+                "value": "⌘N"
+              },
+              {
+                "kind": "shortcut",
                 "title": "New Tab",
                 "value": "⌘T"
               },
@@ -2105,6 +2120,11 @@
           },
           {
             "items": [
+              {
+                "kind": "shortcut",
+                "title": "New Window",
+                "value": "⌘N"
+              },
               {
                 "kind": "shortcut",
                 "title": "New Tab",
