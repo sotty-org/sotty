@@ -327,6 +327,17 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(recorder.visibleAsked, 2)
     }
 
+    /// 按范围取的文字从同一份缓存截（UTF-16 的范围），越界的部分截掉。
+    func testVoiceOverReadsARange() {
+        recorder.visible = "kelp>\n你好 ok"
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 6, length: 2)), "你好")
+        XCTAssertEqual(view.accessibilityAttributedString(for: NSRange(location: 0, length: 4))?.string, "kelp")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 9, length: 10)), "ok")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 11, length: 0)), "")
+        XCTAssertNil(view.accessibilityString(for: NSRange(location: 12, length: 1)))
+        XCTAssertEqual(recorder.visibleAsked, 1)
+    }
+
     /// 选区的文字只在有选区时取（取要拿内核锁）。
     func testVoiceOverReadsTheSelection() {
         recorder.selection = "secret"

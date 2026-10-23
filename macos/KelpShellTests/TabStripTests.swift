@@ -378,7 +378,8 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(second.accessibilitySubrole(), .tabButtonSubrole)
         XCTAssertEqual(first.accessibilityLabel(), "zsh")
         XCTAssertEqual(second.accessibilityLabel(), "claude, Working")
-        XCTAssertNil(second.accessibilityValue() as? String)
+        XCTAssertEqual(first.accessibilityValue() as? NSNumber, true, "a radio's value is whether it is on")
+        XCTAssertEqual(second.accessibilityValue() as? NSNumber, false)
         XCTAssertTrue(first.isAccessibilitySelected())
         XCTAssertFalse(second.isAccessibilitySelected())
         XCTAssertFalse(second.title.isAccessibilityElement())
@@ -390,7 +391,7 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(calls, ["select 2", "close 2"])
     }
 
-    /// 状态变了 label 跟着变，发 .titleChanged；只有选中变了时不发。
+    /// 状态变了 label 跟着变，发 .titleChanged；只有选中变了时不发，发的是 .valueChanged（第一次设不发）。
     func testAStatusChangeRetitlesTheTab() {
         let posts = Posts()
         defer { posts.restore() }
@@ -404,5 +405,13 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(second.accessibilityLabel(), "claude, Waiting for you")
         XCTAssertEqual(posts.titleChanges(second), 1)
         XCTAssertEqual(posts.titleChanges(strip.cells[0]), 0)
+        XCTAssertEqual(second.accessibilityValue() as? NSNumber, true)
+        XCTAssertEqual(strip.cells[0].accessibilityValue() as? NSNumber, false)
+        XCTAssertEqual(posts.valueChanges(second), 1)
+        XCTAssertEqual(posts.valueChanges(strip.cells[0]), 1)
+        show(
+            [TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude", status: .blocked, tooltip: "Waiting for you")],
+            active: 2)
+        XCTAssertEqual(posts.valueChanges(second), 1, "nothing changed")
     }
 }

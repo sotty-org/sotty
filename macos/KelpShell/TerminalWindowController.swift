@@ -169,6 +169,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             kelp_window_free(handle)
         }
         dialogs.dismissAll()
+        announcer.cancel()
         // Rust 那边窗口已经没了，不回报。
         inlineEdit?.field.abandon()
         inlineEdit = nil
@@ -291,6 +292,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     func visibleText() -> String {
         guard let handle else { return "" }
+        // NULL（正在画，或者没有活动 pane，不是空屏）由 Clipboard.string 给成空串，见协议的注释。
         let text = kelp_window_visible_text(handle)
         defer { kelp_string_free(text) }
         return Clipboard.string(text)

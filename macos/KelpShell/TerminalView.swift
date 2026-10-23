@@ -34,8 +34,9 @@ protocol TerminalInput: AnyObject {
     var hasSelection: Bool { get }
     /// 选区的文字，没有时 nil。可能有密码之类，不要写进日志。
     func selectionText() -> String?
-    /// 上一帧画出来的屏幕文字（活动 pane 的视口，行间 \n，行尾空白去掉），VoiceOver 用。正在画、
-    /// 没有活动 pane 时是空串。可能有密码之类，不要写进日志。
+    /// 上一帧画出来的屏幕文字（活动 pane 的视口，行间 \n，行尾空白去掉），VoiceOver 用。空屏是几个 \n，
+    /// 不是空串。Rust 返回 NULL 时给空串：NULL 表示正在画，或者没有活动 pane，不是空屏（A2 再区分）。
+    /// 可能有密码之类，不要写进日志。
     func visibleText() -> String
     /// 拖放（Drop.swift）：文件或文字在 point 松开。返回粘了没有（挂上了确认也算）。
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool

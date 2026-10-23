@@ -1734,9 +1734,10 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 字号是整个 app 的：在一个窗口里按 ⌘+，两个窗口的字一起变大；⌘0 一起恢复。
     - 改 config.toml 的主题并保存，或者菜单的 Reload Configuration：两个窗口一起换。
 - VoiceOver 第一批（A1，`macos-accessibility.md` §4.2 里这一批能验的几步）。开 VoiceOver（⌘F5），用 `-KelpNativeChrome YES` 打开：
-  - 终端区：VO 移进去读出 "Terminal" 和 text area（第 1 步），VO-A 从头读出屏幕上的文字；有选区时 VO 读得到选中的文字。打字、新输出不会自动播（A3 做），回滚读不到（只暴露视口）。
-  - 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出标题加 "Done"。同一个 tab 很快地来回变，2 秒内只读一次（第 8 步）。
-  - 顶部 tab 条、侧栏（第 9、10 步）：见上面 4a-3 和 4a-2 两节的 VoiceOver 那一条。状态变了的时候 VO 光标正停在那一格上：记下 VoiceOver 有没有重读（【待验证】`.titleChanged` 的效果）。
+  - 终端区：VO 移进去读出 "Terminal" 和 text area（第 1 步），VO-A 从头读出屏幕上的文字（A1 实现了按范围取文字，没有按行的查询；读不出来就记下，A2 做）；有选区时 VO 读得到选中的文字。打字、新输出不会自动播（A3 做），回滚读不到（只暴露视口）。
+  - 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出标题加 "Done"。同一个 tab 很快地来回变，2 秒内只读一次，最后的状态到 2 秒时补读（第 8 步）。
+  - 同一步，但 Kelp 不在前台（切到浏览器）：后台 tab 的 agent 停下来等你时，VoiceOver 播不播。这是最主要的用法，记下原话。
+  - 顶部 tab 条、侧栏（第 9、10 步）：见上面 4a-3 和 4a-2 两节的 VoiceOver 那一条。状态变了的时候 VO 光标正停在那一格上：记下 VoiceOver 有没有重读（【待验证】`.titleChanged` 的效果），以及会不会既重读 label 又播一次状态，同一件事听到两遍。活动 tab 那一格读出 "selected"。
   - 双击 tab 改名：输入框读 "Tab Name"（第 11 步）。
   - 每一步记下实际读出的原话，和预期不一样的告诉 kelp-ac。
 - 就地改名（第四组）：

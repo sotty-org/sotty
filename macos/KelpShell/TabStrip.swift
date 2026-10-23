@@ -207,7 +207,7 @@ final class TabStripContent: NSView {
 }
 
 /// tab 条上的一格：× 在左边（悬停和活动时显示），状态图标加标题居中，Idle 时没有图标、标题用那块
-/// 地方。VoiceOver 读整格：label 是标题，value 是状态的 tooltip。
+/// 地方。VoiceOver 读整格：label 是标题加状态（TabAccessibility.swift），value 是选没选中。
 @MainActor
 final class TabStripCell: NSView {
     static let closeSide: CGFloat = 16
@@ -282,9 +282,16 @@ final class TabStripCell: NSView {
         icon.status = tab.status
         icon.tooltip = tab.tooltip
         icon.isHidden = tab.status == nil
-        // 状态接在 label 后面（TabAccessibility.swift）；value 留给 radio 的选中状态。
+        // 状态接在 label 后面（TabAccessibility.swift）；value 是 radio 的选中状态，NSNumber 的 YES、NO
+        // （NSAccessibilityRadioButton 要求的），变了发 .valueChanged，第一次设不发。
         Accessibility.setLabel(tab.accessibilityLabel, of: self)
         setAccessibilitySelected(active)
+        let selected = NSNumber(value: active)
+        let old = accessibilityValue() as? NSNumber
+        if old != selected {
+            setAccessibilityValue(selected)
+            if old != nil { Accessibility.post(self, .valueChanged, nil) }
+        }
         refresh()
     }
 

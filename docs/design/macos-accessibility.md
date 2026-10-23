@@ -54,7 +54,7 @@ VoiceOver 不会自己读 value 的变化。新输出要用 `NSAccessibility.pos
 - 合并：距上次播报不到 500 ms 时攒着；一次最多 500 个字符，多出来的只播前几行再加一句 "42 more lines"（CLI 的输出照普通句子写，这里是播报文案，sentence-style，英文）。`cat` 一个大文件时，每 500 ms 最多一条，内容是截断后的。
 - 回显：用户打的字 VoiceOver 自己会读（键盘回显）。【推断】光标所在行、在按键之后 300 ms 内出现的字不播，避免读两遍；换行结束的行、提示符（静下来 300 ms 以后的最后一行）照常播。这是猜的，要手动验收（§4.2）。
 - 备用屏（vim、htop、全屏 TUI）：不播流水，【推断】只在退出备用屏时播一句当前行。全屏程序要靠用户自己用 VoiceOver 读屏。
-- tab 状态（Kelp 独有，价值最高）：Swift 比较前后两份 `TABS_CHANGED`，状态变成 blocked 或 error 时用 High 播 "claude, Waiting for you"（标题加逗号加 tooltip，和 §3 的 label 同一种写法），变成 done 时用 Medium。同一个 tab 2 秒内最多一条。不用改 ABI。
+- tab 状态（Kelp 独有，价值最高）：Swift 比较前后两份 `TABS_CHANGED`，状态变成 blocked 或 error 时用 High 播 "claude, Waiting for you"（标题加逗号加 tooltip，和 §3 的 label 同一种写法），变成 done 时用 Medium。同一个 tab 2 秒内最多一条，窗口内来的排着、只留最新的，窗口到了再播（kelp-f6 定，2026-10-23）。不用改 ABI。
 
 收集的两种做法：
 
@@ -179,7 +179,7 @@ KELP_EFFECT_ANNOUNCE
 
 AI 状态：
 
-8. 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出 "Done"。同一个 tab 很快地来回变，2 秒内只读一次。
+8. 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出 "Done"。同一个 tab 很快地来回变，2 秒内只读一次，最后的状态到 2 秒时补读；变回刚读过的状态就不再读。
 
 原生控件：
 
@@ -210,11 +210,17 @@ A1 做了什么（dev/kelp-a11y-1）：
 - 侧栏的格子：role 从 button 改成 cell，加了 "Close Tab" 自定义动作。
 - 播报（`TabAnnouncer`，每个窗口一个，TWC 收到 TABS_CHANGED 时先交给它）：
   - 状态变成 blocked、error 时用 High，变成 done 时用 Medium，文字就是上面的 label。
-  - 同一个 tab 2 秒内最多一条，多出来的丢掉，不攒到后面再播。【推断】blocked 以后 2 秒内就 done 的话，"Done" 听不到。
+  - 同一个 tab 2 秒内最多一条。窗口内来的不丢，排着，只留最新的一条（last wins），窗口到了再播：blocked 以后 1 秒就 done，2 秒时播 "Done"。排着的和上一条播过的状态一样（blocked → working → blocked）就不播。到点时按当时的状态再看一次，已经变回 working、Idle 的不播。tab 关掉了、VoiceOver 关掉了、窗口关了（TWC.detach 取消定时器），排着的都不播。定时器只在确实排着东西时建，VoiceOver 关着时不建。kelp-f6 定（2026-10-23），原来是多出来的直接丢掉，"Done" 会被吞掉。
+  - 定时器加在 main run loop 的 common modes，开着菜单的时候也会播。
   - VoiceOver 关着时不播，但照样记状态。
   - 第一份快照、新出现的 tab 都不播。
   - 通知都经过 `Accessibility.post`，测试里换成记录的闭包。
 - InlineField 的 label 是 "Tab Name"。
+- 顶部 tab 条的格子是 radio button：value 是 NSNumber 的 YES、NO（选中没有），变了发 `.valueChanged`。ac9 复查时指出 SDK 要求 radio 有 value（`NSAccessibilityProtocols.h`）。
+- 按范围取文字（`accessibilityString(for:)`、`accessibilityAttributedString(for:)`）在缓存的屏幕文字上截。按行的查询还是 A2。
+- 局限：
+  - 【事实】窗口完全被挡住或最小化时 Rust 不画帧（`kelp_window_set_occluded`，`frame.rs` 的 `wake_plan`），VoiceOver 读到的是最后画出来的那一帧，不是现在的输出。
+  - 【事实】Drawn 模式的窗口不发 TABS_CHANGED（`session.rs` 的 `sync_native_chrome_of` 只管 Native），所以没有状态播报。Drawn 只修 bug，不补。
 - 手动验收的步骤在 macos-shell.md §5.2 的"VoiceOver 第一批"。
 
 ## 6. 已定（kelp-f6，2026-10-23）
