@@ -37,9 +37,8 @@ impl PtyListener for Exit {
     }
 }
 
-#[test]
-fn every_hold_is_recorded_with_its_bytes() {
-    let _ = lock_stats::take();
+/// 跑一个输出约 1 MB 的子进程直到退出，返回 handler 解析的字节数。
+fn run_child() -> usize {
     let options = Options {
         // 约 1 MB 输出，跨好几次 64 KB 一块的持锁。
         shell: Some(Shell::new(
@@ -62,8 +61,15 @@ fn every_hold_is_recorded_with_its_bytes() {
     rx.recv_timeout(Duration::from_secs(30))
         .expect("child exited");
     thread.join().expect("io thread");
+    handler.lock().0
+}
 
-    let parsed = handler.lock().0;
+/// 两种 lease 写在一个测试里：记录和开关都是进程级的，并行跑的测试会互相串。
+#[test]
+fn every_hold_is_recorded_with_its_bytes() {
+    let _ = lock_stats::take();
+    let _ = lock_stats::take_leases();
+    let parsed = run_child();
     let (holds, dropped) = lock_stats::take();
     assert_eq!(dropped, 0);
     assert!(holds.len() > 1, "{} holds", holds.len());
@@ -75,5 +81,25 @@ fn every_hold_is_recorded_with_its_bytes() {
     );
     let summary = Summary::of(&holds).unwrap();
     assert!(summary.bytes_max <= 0x10_0000, "{summary}");
-    println!("{summary}");
+    println!("data: {summary}");
+
+    // 默认每次读、解析循环都占 lease，包括什么也没读到的那次（最后读到 EOF）。
+    let (leases, dropped) = lock_stats::take_leases();
+    assert_eq!(dropped, 0);
+    assert_eq!(leases.iter().map(|h| h.bytes).sum::<usize>(), parsed);
+    assert!(leases.len() > holds.len(), "{} leases", leases.len());
+    assert!(leases.iter().any(|h| h.bytes == 0));
+    println!("lease: {}", Summary::of(&leases).unwrap());
+
+    // narrow：只在要拿数据锁时占 lease，一次 lease 对一次持锁，没有空的。
+    lock_stats::set_narrow_lease(true);
+    let parsed = run_child();
+    lock_stats::set_narrow_lease(false);
+    let (holds, _) = lock_stats::take();
+    let (leases, _) = lock_stats::take_leases();
+    assert_eq!(holds.iter().map(|h| h.bytes).sum::<usize>(), parsed);
+    assert_eq!(leases.iter().map(|h| h.bytes).sum::<usize>(), parsed);
+    assert_eq!(leases.len(), holds.len());
+    assert!(leases.iter().all(|h| h.bytes > 0));
+    println!("narrow lease: {}", Summary::of(&leases).unwrap());
 }

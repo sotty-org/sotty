@@ -27,6 +27,13 @@ lock=/private/tmp/claude-501/-Users-henrylo-Documents-myproject-hjdm-labs-kelp/b
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
+# 主仓库的 target 里的 xcode/Release/Kelp.app 是用户日常用的那个：build 会覆盖它，run 会拿它来量。
+# 只能在 worktree 里、用自己的 target 跑。
+main_target=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target
+if [ -d "$target" ] && [ -d "$main_target" ] && [ "$(cd "$target" && pwd -P)" = "$(cd "$main_target" && pwd -P)" ]; then
+    echo "$target is the main repository's target, where the everyday Kelp.app lives; run this from a worktree with its own target" >&2
+    exit 2
+fi
 
 # 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 101 秒（kelp-appcore frame_bench.rs，
 # 单元测试读这一行，确认留够了余量）。
