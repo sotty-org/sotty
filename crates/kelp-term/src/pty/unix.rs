@@ -392,8 +392,12 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
 /// Kelp: 挂断之后等子进程自己退出的时间，过了就记一条 warn 再接着等。
 const HANGUP_GRACE: Duration = Duration::from_secs(1);
 
-/// Kelp: 关掉 master 以后过了这么久子进程还在，就对进程组再发一次 SIGHUP，见 `Drop for Pty`。
+/// Kelp: 关掉 master 以后子进程还在，宽限期里每隔这么久对进程组再发一次 SIGHUP，见
+/// `Drop for Pty`。
 const HANGUP_RESEND: Duration = Duration::from_millis(100);
+
+/// Kelp: 宽限期过了以后补发的间隔从 `HANGUP_RESEND` 起每次翻倍，最长这么久。
+const HANGUP_RESEND_MAX: Duration = Duration::from_secs(1);
 
 // Kelp: drop 会先对子进程的进程组发 SIGHUP、关掉 master，再阻塞 `wait()` 到子进程退出。子进程
 // 忽略 SIGHUP、又不读写 tty 时会一直卡住，所以 `Pty` 只能在 PTY 线程里 drop，绝不能在主线程（见
@@ -406,6 +410,19 @@ const HANGUP_RESEND: Duration = Duration::from_millis(100);
 // 发，给 login 时 24 次、给进程组时 22 次留下 login 和 zsh；过 `HANGUP_RESEND` 再发一次，0 次。
 // 补发只给 login 也是 0 次（【推断】login 把 SIGHUP 转给了 zsh），这里仍发给进程组（setsid 之后
 // 组号就是子进程的 pid），不靠 login 的这个行为；组里的进程本来也会收到挂断的 SIGHUP。
+//
+// 只补发一次不够：机器忙的时候 login 可能过了 100 ms 才 fork 出 zsh，两次 SIGHUP 都早于 zsh
+// 出生（2026-10-23 测试留下的孤儿：zsh 停在 `zsh -fc exec …`，还在 login 的进程组里，状态 S）。
+// 所以子进程还活着就一直补发：宽限期里每 `HANGUP_RESEND` 一次，之后间隔翻倍到
+// `HANGUP_RESEND_MAX`。zsh 什么时候出生都会收到。login 是 root，对组发信号时它那份是 EPERM，
+// 组里的 zsh 照样收到。子进程正常几毫秒就退出，第一轮 `try_wait` 就返回，关 tab 不会变慢；忽略
+// SIGHUP 的程序重复收到也没有作用，不发 SIGKILL。只在 `try_wait` 说子进程还活着时发：没收尸之前
+// 它的 pid 和组号都占着，不会发给别人。
+//
+// app 退出时，kelp-appcore 的 `Session::shutdown` 用 `crate::io::PtyTracker` 等 PTY 线程，最多
+// `PTY_EXIT_WAIT`（300 ms），到期不杀。还在补发的线程跟着进程一起没了，那之后才出生的 zsh 仍会
+// 成为孤儿。【推断】补发在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了等待的期限，
+// 所以退出时大约只能盖住关 master 之后 200 ms 内出生的 zsh。
 impl Drop for Pty {
     fn drop(&mut self) {
         // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。
@@ -429,26 +446,40 @@ impl Drop for Pty {
         // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
         unsafe { ManuallyDrop::drop(&mut self.file) };
 
+        // Kelp: 子进程还活着就一直补发 SIGHUP（见上面 `HANGUP_RESEND` 那段注释），不再阻塞
+        // `wait()`：晚出生的 zsh 在宽限期以后也能收到。不发 SIGKILL：忽略 SIGHUP 是子进程自己的
+        // 选择（比如 `trap '' HUP`）。
         let closed = Instant::now();
-        let mut resent = false;
-        while closed.elapsed() < HANGUP_GRACE {
+        let mut next_hangup = HANGUP_RESEND;
+        let mut every = HANGUP_RESEND;
+        let mut warned = false;
+        loop {
             match self.child.try_wait() {
-                Ok(None) => {
-                    if !resent && closed.elapsed() >= HANGUP_RESEND {
-                        resent = true;
-                        hang_up();
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                },
+                Ok(None) => {},
                 _ => return,
             }
+            let waited = closed.elapsed();
+            if waited >= next_hangup {
+                hang_up();
+                if waited >= HANGUP_GRACE {
+                    every = (every * 2).min(HANGUP_RESEND_MAX);
+                }
+                next_hangup = waited + every;
+            }
+            if !warned && waited >= HANGUP_GRACE {
+                warned = true;
+                warn!(
+                    "child {} ignored the hangup; its PTY thread waits until it exits",
+                    self.child.id()
+                );
+            }
+            let nap = if waited < HANGUP_GRACE {
+                Duration::from_millis(10)
+            } else {
+                next_hangup.saturating_sub(waited)
+            };
+            std::thread::sleep(nap);
         }
-        // 不发 SIGKILL：忽略 SIGHUP 是子进程自己的选择（比如 `trap '' HUP`）。
-        warn!(
-            "child {} ignored the hangup; its PTY thread waits until it exits",
-            self.child.id()
-        );
-        let _ = self.child.wait();
     }
 }
 

@@ -17,16 +17,17 @@
 //!   和 listener（子进程不理挂断时 drop 可能一直不返回）；
 //! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
 //!   不开时这部分代码不编译；
-//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）。
+//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）；
+//! - [`PtyTracker`] 数着还没收完尸的 PTY 线程，退出前可以等它们。
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
 use std::process::ExitStatus;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{Builder, JoinHandle};
 use std::time::Instant;
 
 use kelp_core::{TermEvent, TerminalCore};
@@ -151,7 +152,76 @@ impl PtySender {
     }
 }
 
-/// 启动 PTY 线程。`pty` 的所有权交给新线程，在那里 drop。
+/// Kelp: 数还没收完尸的 PTY：PTY 线程和 [`drop_in_background_tracked`] 的线程起来之前加一，
+/// `Pty` 的 drop 返回、线程结束时减一。线程起不来、宁可泄漏的不算。
+///
+/// 退出前用 [`PtyTracker::wait`] 等它们：`Pty` 的 drop 在子进程退出之前一直补发 SIGHUP（见
+/// `pty::unix` 的 Drop），进程一退出这些线程就没了，之后才出生的 shell 收不到挂断，会留成孤儿。
+#[derive(Clone, Debug, Default)]
+pub struct PtyTracker(Arc<(Mutex<usize>, Condvar)>);
+
+impl PtyTracker {
+    /// 现在还有几个。
+    pub fn live(&self) -> usize {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 等到全部收完或者到 `deadline`，返回还剩几个。到期不杀子进程，剩下的随进程一起结束。
+    pub fn wait(&self, deadline: Instant) -> usize {
+        let (count, done) = &*self.0;
+        let mut n = count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *n > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            n = done
+                .wait_timeout(n, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *n
+    }
+
+    fn enter(&self) -> Live {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Live(self.clone())
+    }
+}
+
+/// 一个算进 [`PtyTracker`] 的线程，drop 时减一。
+struct Live(PtyTracker);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let (count, done) = &*self.0.0;
+        let mut n = count.lock().unwrap_or_else(PoisonError::into_inner);
+        *n -= 1;
+        if *n == 0 {
+            done.notify_all();
+        }
+    }
+}
+
+/// 起一个算进 `tracker` 的线程：`f` 返回（它拿走的东西都 drop 完）之后才减一，panic 展开时也是。
+/// 线程起不来时闭包连同计数在这里就 drop 了，不会让 [`PtyTracker::wait`] 白等。
+fn spawn_tracked_thread<F>(
+    builder: Builder,
+    tracker: &PtyTracker,
+    f: F,
+) -> io::Result<JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let live = tracker.enter();
+    builder.spawn(move || {
+        let _live = live;
+        f();
+    })
+}
+
+/// 启动 PTY 线程。`pty` 的所有权交给新线程，在那里 drop。不算进任何 [`PtyTracker`]，见
+/// [`spawn_tracked`]。
 pub fn spawn<T, H, L>(
     pty: T,
     handler: Arc<FairMutex<H>>,
@@ -163,11 +233,33 @@ where
     H: PtyHandler,
     L: PtyListener,
 {
+    spawn_tracked(
+        pty,
+        handler,
+        listener,
+        drain_on_exit,
+        &PtyTracker::default(),
+    )
+}
+
+/// 同 [`spawn`]，线程（起不来时是替它 drop `pty` 的线程）算进 `tracker`。
+pub fn spawn_tracked<T, H, L>(
+    pty: T,
+    handler: Arc<FairMutex<H>>,
+    listener: L,
+    drain_on_exit: bool,
+    tracker: &PtyTracker,
+) -> io::Result<(PtySender, JoinHandle<()>)>
+where
+    T: EventedPty + OnResize + Send + 'static,
+    H: PtyHandler,
+    L: PtyListener,
+{
     let poll = match Poller::new() {
         Ok(poll) => Arc::new(poll),
         Err(err) => {
             // 比如 fd 用完了（EMFILE）。`Pty` 的 drop 会阻塞 wait 子进程，不能留在调用方线程上。
-            drop_in_background(pty);
+            drop_in_background_tracked(pty, tracker);
             return Err(err);
         }
     };
@@ -187,13 +279,15 @@ where
     // 先起线程、再把 io 交过去：线程起不来时 io（含 Pty）还在手里，可以交给后台 drop，
     // 而不是在 `spawn` 失败时由标准库在调用方线程上 drop 掉。
     let (job_tx, job_rx) = mpsc::channel::<PtyIo<T, H, L>>();
-    let spawned = std::thread::Builder::new()
-        .name("kelp-pty-io".into())
-        .spawn(move || {
+    let spawned = spawn_tracked_thread(
+        Builder::new().name("kelp-pty-io".into()),
+        tracker,
+        move || {
             if let Ok(io) = job_rx.recv() {
                 io.run();
             }
-        });
+        },
+    );
     match spawned {
         Ok(handle) => {
             // 线程活着、channel 刚建好，send 不会失败。
@@ -201,7 +295,7 @@ where
             Ok((sender, handle))
         }
         Err(err) => {
-            drop_in_background(io);
+            drop_in_background_tracked(io, tracker);
             Err(err)
         }
     }
@@ -209,12 +303,26 @@ where
 
 /// 在后台线程上 drop `value`。用于 `Pty` 这类 drop 会阻塞的值（发 SIGHUP 后 wait 子进程），
 /// 保证调用方（通常是主线程）不会卡住。连线程都起不来时宁可泄漏，也不在调用方线程上 drop。
+/// 不算进任何 [`PtyTracker`]，见 [`drop_in_background_tracked`]。
 pub fn drop_in_background<T: Send + 'static>(value: T) {
+    drop_in_background_tracked(value, &PtyTracker::default());
+}
+
+/// 同 [`drop_in_background`]，drop 它的线程算进 `tracker`；泄漏掉的不算。
+pub fn drop_in_background_tracked<T: Send + 'static>(value: T, tracker: &PtyTracker) {
+    reap(
+        Builder::new().name("kelp-pty-reaper".into()),
+        tracker,
+        value,
+    );
+}
+
+fn reap<T: Send + 'static>(builder: Builder, tracker: &PtyTracker, value: T) {
     let slot = Arc::new(std::sync::Mutex::new(Some(value)));
     let moved = slot.clone();
-    let spawned = std::thread::Builder::new()
-        .name("kelp-pty-reaper".into())
-        .spawn(move || drop(moved.lock().ok().and_then(|mut v| v.take())));
+    let spawned = spawn_tracked_thread(builder, tracker, move || {
+        drop(moved.lock().ok().and_then(|mut v| v.take()));
+    });
     if spawned.is_err() {
         error!("could not start a thread to release a PTY; leaking it");
         if let Some(value) = slot.lock().ok().and_then(|mut v| v.take()) {
@@ -813,5 +921,71 @@ mod tests {
         // `ESC ] 52 ; c ;`、base64、`ESC \`。
         let reply = 7 + max.div_ceil(3) * 4 + 2;
         assert!(reply <= MAX_REPLY_BATCH, "{reply}");
+    }
+
+    /// 起不来的线程：栈大到分配不出来（1 PiB，超过 macOS 用户态的地址空间）。
+    fn unstartable() -> Builder {
+        Builder::new().stack_size(1 << 50)
+    }
+
+    /// 线程起不来、值泄漏掉时不算数，`wait` 不白等。
+    #[test]
+    fn a_leaked_value_is_not_waited_for() {
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let tracker = PtyTracker::default();
+        assert!(spawn_tracked_thread(unstartable(), &tracker, || ()).is_err());
+        assert_eq!(tracker.live(), 0);
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        reap(unstartable(), &tracker, Flag(dropped.clone()));
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "leaked, not dropped"
+        );
+        assert_eq!(tracker.live(), 0);
+        let started = Instant::now();
+        assert_eq!(tracker.wait(started + std::time::Duration::from_secs(5)), 0);
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    /// 计数在值 drop 完之后才减：`wait` 返回时 drop 已经做完；到期时报还剩几个。
+    #[test]
+    fn the_count_drops_once_the_value_is_dropped() {
+        struct Slow(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let tracker = PtyTracker::default();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop_in_background_tracked(Slow(dropped.clone()), &tracker);
+        assert_eq!(tracker.live(), 1);
+        assert_eq!(tracker.wait(Instant::now()), 1, "already due");
+        // 收完就醒，不等到期。
+        let started = Instant::now();
+        assert_eq!(
+            tracker.wait(started + std::time::Duration::from_secs(10)),
+            0
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(tracker.live(), 0);
+    }
+
+    /// panic 的线程也减。
+    #[test]
+    fn a_panicking_thread_is_not_counted_after_it_ends() {
+        let tracker = PtyTracker::default();
+        let thread =
+            spawn_tracked_thread(Builder::new(), &tracker, || panic!("test panic")).unwrap();
+        assert!(thread.join().is_err());
+        assert_eq!(tracker.live(), 0);
     }
 }
