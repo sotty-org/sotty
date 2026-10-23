@@ -942,7 +942,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 玻璃侧栏（`has_glass`）不做。【事实】Swift 外壳不推 `set_glass_supported`，Rust 发的 `has_glass` 恒为 false；Native 下侧栏是系统的 sidebar。
   - Native 下终端上面那一条（`TitlebarStrip`）和 `sidebar_glass = false` 时的纯色侧栏不在 Metal 里，按 `SET_BACKGROUND` 画主题背景色，alpha 是终端的不透明度。原来用的是窗口背景色，透明时它几乎全透明（`setBackground`），那一条会露出没有颜色的桌面。纯色侧栏不透明度小于 1 时，下面系统 sidebar 的材质会透出来一些。那一条的 `mouseDownCanMoveWindow` 返回 YES，拖动和双击照旧交给系统。
   - "减少透明度"：见上面的"减少透明度（ABI 版本 8）"一条。
-  - 全屏：在 `windowWillEnterFullScreen` 里推 `set_titlebar`，`fullscreen` 填 true，进全屏的动画一开始就退回不透明；退出照旧在 `DidExit` 之后推，所以退出时要等动画结束才恢复透明。和进入不对称是有意的：【推断】退出动画期间窗口还在全屏 Space 里，后面没有桌面，提前变透明只会让画面变暗。进出全屏失败时（`windowDidFailToEnterFullScreen`、`windowDidFailToExitFullScreen`）按 styleMask 重推一次，否则 WillEnter 报的全屏会一直留着（ac9 复查发现）。Drawn 照旧在 `DidEnter` 之后推，因为标题栏几何要等进了全屏才对。【待验证】动画期间看不看得出两者的差别，等用户实际用的时候再看（§5.2 的"减少透明度（ABI 8）"一条）。
+  - 全屏：在 `windowWillEnterFullScreen` 里推 `set_titlebar`，`fullscreen` 填 true，进全屏的动画一开始就退回不透明；退出照旧在 `DidExit` 之后推，所以退出时要等动画结束才恢复透明。和进入不对称是有意的：【推断】退出动画期间窗口还在全屏 Space 里，后面没有桌面，提前变透明只会让画面变暗。进出全屏失败时（`windowDidFailToEnterFullScreen`、`windowDidFailToExitFullScreen`）按 styleMask 重推一次，否则 WillEnter 报的全屏会一直留着（ac9 复查发现）。【待验证】动画期间看不看得出两者的差别，等用户实际用的时候再看（§5.2 的"减少透明度（ABI 8）"一条）。
   - kelp-platform 的 `in_native_fullscreen` 删掉了：规则搬进 appcore 以后没有调用方。
   - 【实测】合进 ac9 复查后的 4a-1 以后 123 passed。
     - `NativeChromeTests` 加了 2 个：模糊在终端下面、铺满终端那一栏、改尺寸后跟着变、不接点击、不能拖窗口、只建一次（原来 Drawn 也测一遍，G6 删了）；终端上面那一条和纯色侧栏的颜色带终端的不透明度，新建的侧栏也是，那一条正好在终端上面、能拖窗口。
