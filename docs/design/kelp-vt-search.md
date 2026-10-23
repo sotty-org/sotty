@@ -17,7 +17,7 @@
 
 - `search_space` 多一个 `&SearchQuery` 参数，`active_top` 改名 `live_from`。"哪些匹配还可能被新输出改到"和查询串的长度有关：活动区一变，起点在历史里、跨进活动区的匹配也会变，要往回退几行取决于查询串够得着几行（§5）。
 - 匹配可以重叠（"aaa" 里有两处 "aa"），和 Ghostty 一样。不重叠的话，一处匹配算不算要看它前面整条逻辑行上的匹配怎么排，分块扫就得从逻辑行的开头扫起，压缩过的 JSON 这种几万行的长行每块都要从头扫。
-- 每次调用的工作量由内核按预算限住，不再由调用方按"每块 2000 行"切。实测每块 2000 行时，ASCII 最多 2.3 ms，每格都是多码点的簇时最多 77 ms（§4）：同样的行数，内容不同，耗时差 30 多倍（77 / 2.3），调用方估不准。预算到了就扫完当前行、返回 `next`，和匹配数上限走同一个出口，接口不用改。查询串超过 4096 个字符时什么都不匹配，因为往后多读的行数和 KMP 表都正比于它。
+- 每次调用的工作量由内核按预算限住，不再由调用方按"每块 2000 行"切。实测每块 2000 行时，ASCII 最多 2.3 ms，每格都是多码点的簇时最多 77 ms（§4）：同样的行数，内容不同，耗时差 30 多倍（77 / 2.3），调用方估不准。预算到了就扫完当前行、返回 `next`，和匹配数上限走同一个出口，接口不用改。查询串超过 4096 个字符（折过大小写以后数）时什么都不匹配，因为往后多读的行数和 KMP 表都正比于它；先按字节数和边折边数拒绝，粘贴进来几 MB 的文字也不会在持锁时整个折一遍。
 
 ## 1. 参照：Ghostty 怎么做
 
@@ -47,7 +47,7 @@ pub enum FindOutcome { Done { next: Option<u64> }, Stale }
 trait TerminalCore {
     fn search_space(&self, query: &SearchQuery) -> Option<SearchSpace> { None }
     fn find(&self, query: &SearchQuery, layout: u64, rows: Range<u64>,
-            max_matches: usize, out: &mut Vec<SearchMatch>) -> FindOutcome { FindOutcome::Stale }
+            max_matches: usize, out: &mut Vec<SearchMatch>) -> FindOutcome { FindOutcome::Done { next: None } }
 }
 ```
 
@@ -73,11 +73,11 @@ trait TerminalCore {
 - 实现：现在是逐格出字符的流式 KMP，加正则要改成按块拼 `String` 加"字节偏移 → 格"的表，`span_rows` 那样的跨行上限也没有了（`.*` 能吃掉整条逻辑行）。
 - 风险：【推断，据 regex crate 的文档，没查】regex crate 保证线性时间，但 `.*` 这类模式会让整条长逻辑行都是匹配，高亮整片铺满；用户每输入一个字符都要重新编译。
 
-## 4. 锁和每块的行数
+## 4. 锁和每次调用的上限
 
 - 在锁内调用，内核不拷数据，也不起线程，每次调用只分配查询串大小的 KMP 表和环形缓冲，加上往 `out` 里追加。每次调用的工作量由 `rows` 的长度和 `max_matches` 限定，不按时间限定，结果确定，测试能复现。
 - 目标：每次持锁不超过 5 ms。内核按工作量预算停（`FIND_BUDGET` = 100 万单位：普通格子算 1，非 ASCII 码点加 6，多码点的簇再加 30），权重来自下面第一轮的实测：ASCII 格子约 1.4 ns，宽字符（非 ASCII，要查大小写表）约 12 ns 一个，多码点的簇约 60 ns 一格。【推断】簇慢在 grapheme 旁表的哈希查找，表项多了以后每次都是 cache miss。
-- 【实测】`examples/search_bench.rs`，release，300x50，scrollback 20000 行，每个负载把整个屏幕扫完。持旧锁（scratchpad 里的 `take_lock.sh`）`KELP_LOCK_ALL`，1、2 号槽都占；等 1 分钟 loadavg 低于 8 才开始，开始时 loadavg 5.13 / 6.61 / 8.90；跑 3 遍。每次调用的耗时（三遍里的最小到最大）：
+- 【实测】`examples/search_bench.rs`，release，95bab8a7 的代码（二进制 shasum 99a243dd），Mac17,2（Apple M5，10 核，其中 4 个性能核），从 bash 直接起，没有设 QoS。300x50，scrollback 20000 行，每个负载把整个屏幕扫完。持旧锁（scratchpad 里的 `take_lock.sh`）`KELP_LOCK_ALL`，1、2 号槽都占；等 1 分钟 loadavg 低于 8 才开始，开始时 loadavg 5.13 / 6.61 / 8.90；跑 3 遍。每次调用的耗时（三遍里的最小到最大）：
 
 | 负载 | p50 | p99 | max |
 |---|---|---|---|
@@ -89,7 +89,9 @@ trait TerminalCore {
 | 每格多码点簇，每次最多 256 个匹配（实际用法） | 18 µs | 28–29 µs | 0.16–0.20 ms |
 | 一条折成 20000 行的长行 | 31–33 µs | 36–39 µs | 0.17–0.20 ms |
 
-  门槛"每次调用 ≤5 ms"按 p99 判断：最大 4.33 ms，通过；max 最大 4.73 ms。同一个负载只有一遍出现 4 ms 级的值，【推断】是调度造成的。之前在 loadavg 9.5–11 时跑的三遍（不合测量条件），p50 在 1.4–2.3 ms，但 p99 到过 15 ms、max 到过 35 ms：机器忙的时候，持锁的线程被抢占，锁也就一直拿着。appcore 让搜索线程跑在哪个 QoS 上，会直接影响持锁的时间：【推断】utility 级的线程会落到能效核上，持锁时间变长。
+  "error" 那组每遍只调 30 次，它的 p99 就是 max。
+
+  门槛"每次调用 ≤5 ms"按 p99 判断：最大 4.33 ms，通过；max 最大 4.73 ms。复查员 ac7 在 loadavg 5.42 下另外跑了 3 遍：p99 最大 2.53 ms，max 最大 4.57 ms（复查员报）。同一个负载只有一遍出现 4 ms 级的值，【推断】是调度造成的。之前在 loadavg 9.5–11 时跑的三遍（不合测量条件），p50 在 1.4–2.3 ms，但 p99 到过 15 ms、max 到过 35 ms：机器忙的时候，持锁的线程被抢占，锁也就一直拿着。appcore 让搜索线程跑在哪个 QoS 上，会直接影响持锁的时间：【推断】utility 级的线程会落到能效核上，持锁时间变长。
 - 对照，第一轮（调用方每块 2000 行，没有预算，loadavg 7–13）：ASCII max 2.3 ms，宽字符 max 4.5 ms，每格多码点簇 max 77 ms。同样的行数，耗时能差 30 多倍，所以改成内核按工作量限。
 
 - appcore 在两块之间放锁，不在主线程上搜。放在哪个线程，由 kelp-d9 定。
@@ -109,7 +111,7 @@ trait TerminalCore {
 
 【事实，查过代码】历史行里会被新输出改到的只有最后一行：它软换行到活动区时，行尾的 spacer head 会被清成空格（`clear_spacer_head_above`、`split_wrapped_wide`，经 `row_above_mut(0)`）。改到那一格的匹配要么伸进了活动区，要么整行都在匹配里、起点比伸进活动区的还晚，都落在 `live_from` 之后，不用另外处理。其余改格子的路径都只动活动区；resize 里清提示符（`clear_prompt_for_redraw`）会动历史行，但 resize 本来就让 `layout` 加一。
 
-【事实，测过】性质测试 `incremental_rescan_from_live_from_equals_full_rescan`：随机输出（含 ED、EL、ECH、DCH、ICH、IL、DL、DECSTBM、SU、SD、RI、ED 3、DECAWM、IRM、宽字符、组合符），每步按上面的规则增量重搜，结果和整个重搜的一样。随机测试碰不到的两种边界（短查询串在宽行上跨进活动区、长查询串跨几行进活动区），由 `live_from_covers_matches_reaching_into_the_screen` 覆盖。变异检查：去掉往回退、少退一行、`span_rows` 少算一行，都有测试失败。
+【事实，测过】性质测试 `incremental_rescan_from_live_from_equals_full_rescan`：随机输出（含 ED、EL、ECH、DCH、ICH、IL、DL、DECSTBM、SU、SD、RI、ED 3、DECAWM、IRM、宽字符、组合符），每步按上面的规则增量重搜，结果和整个重搜的一样。随机测试碰不到的两种边界（短查询串在宽行上跨进活动区、长查询串跨几行进活动区），由 `live_from_covers_matches_reaching_into_the_screen` 覆盖。变异检查：去掉往回退、少退一行、`span_rows` 少算一行、`span_rows` 按 `cols` 而不是 `cols / 2` 算（复查员 ac7 发现原来的测试抓不到，补了宽字符的查询串和探针 `wide_rows_bound_the_span`），都有测试失败。
 
 【推断】只改行数、不改列数的 resize 不会重新编号，以后可以不让 `layout` 加一。v1 先保守处理，每次 resize 都加一。
 
@@ -118,13 +120,15 @@ trait TerminalCore {
 kelp-core 另外的三处改动：
 
 1. `Viewport.top: u64`：视口第一行的稳定行号。appcore 用它把匹配换成视口坐标（`ViewPoint`），交给渲染器画高亮。高亮怎么画（kelp-render.md:360 里留着、还没实现的动态浮层段），由 appcore 和渲染的负责人定。不支持搜索的内核填 0。
-2. `ViewportScroll::Reveal(u64)`：那一行已经在视口里就不动，否则把它滚到视口中间，到头就停在头上；活动区里的行回到底部。alt screen 上不动（alt screen 没有 scrollback）。
+2. `ViewportScroll::Reveal(u64)`：那一行已经在视口里就不动。否则，历史里的行滚到视口中间（到顶就停在顶上）；活动区里的行（不管在上半截还是下半截）回到底部，跟着新输出走。alt screen 上不动（alt screen 没有 scrollback）。
 3. `SelectOp::Span { start, end, layout }`：按稳定坐标设一个按字选的选区，关掉查找栏时把当前匹配设成选区用。`layout` 不是当前的、或者行已经修剪掉时什么都不做。
 
-appcore 存的东西：`layout`、上次的 `live_from`、匹配列表（按位置排序）、当前项、扫到哪里了。给 Swift 查找栏的：匹配总数（还在扫时显示"至少 N"，到上限时显示 "1,000+"）、当前是第几个、是否还在搜。Swift 发给 appcore 的：查询串、大小写开关、上一个、下一个、关闭。上一个、下一个到头时循环。查询串超过 4096 个字符时内核什么都不匹配，查找栏要提示查询串太长，不能只显示没有匹配（Swift 侧做）。
+appcore 存的东西：`layout`、上次的 `live_from`、匹配列表（按位置排序）、当前项、扫到哪里了。给 Swift 查找栏的：匹配总数（还在扫时显示"至少 N"，到上限时显示 "1,000+"）、当前是第几个、是否还在搜。Swift 发给 appcore 的：查询串、大小写开关、上一个、下一个、关闭。上一个、下一个到头时循环。查询串超过 4096 个字符时内核什么都不匹配，查找栏要提示查询串太长，不能只显示没有匹配（Swift 侧做）。字符数按折过大小写以后算（不区分大小写时 `'İ'` 算 2 个），Swift 要按同一个口径数。
+
+【待处理，留给 appcore 和 Swift】只含空白的查询串（比如两个空格）能匹配到行中间的空白，但用 `SelectOp::Span` 把它设成选区以后，`selection_text` 返回空串：`selection_text` 会去掉选区最后一行末尾的空白（`trim_end`），只有空白的一段就整个没了。关查找栏时要不要把这种匹配设成选区、复制出来是什么，由那一步定。
 
 ## 7. 测试
 
-- `crates/kelp-vt/src/terminal/search.rs` 的单元测试：软换行跨行、硬换行不跨、大小写（含非 ASCII）、宽字符（含折行的 spacer head）、组合符和 ZWJ 序列的簇边界、空白、重叠、空查询、匹配数上限、`Stale`（resize、切屏、RIS）、修剪过的行、`Reveal`、`Span`。
+- `crates/kelp-vt/src/terminal/search.rs` 的 17 个单元测试：软换行跨行、硬换行不跨、大小写（含非 ASCII）、宽字符（含折行的 spacer head）、宽字符行决定的跨行上限、组合符和 ZWJ 序列的簇边界、空白、重叠、空查询、查询串上限（按折过大小写以后的字符数）、匹配数上限、工作量预算、`Stale`（resize、切屏、RIS）、修剪过的行、`Reveal`（含活动区上半截和历史最后一行）、`Span`。
 - 性质测试：分块等价、增量重搜等价（§5）。
 - 和 libghostty 做差分：它的 C API 没有暴露搜索【推断】，不做。

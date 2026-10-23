@@ -266,9 +266,11 @@ pub trait TerminalCore: Send {
     /// （"aaa" 里有两处 "aa"），这样怎么分块结果都一样。
     ///
     /// 持锁调用。每次调用的工作量由内核限住：报满 `max_matches` 个匹配，或者扫过的内容到了内核的工作量
-    /// 预算（kelp-vt 实测每次 p50 约 1.4–2.3 ms），扫完当前这一行就停，返回 `Done { next: Some(下一行) }`，调用方放锁以后
-    /// 从那里接着调。所以可以直接把整个要扫的范围传进来，最多多报一行里的匹配。`layout` 和当前的
-    /// 不一样时什么都不做，返回 `Stale`。
+    /// 预算，扫完当前这一行就停，返回 `Done { next: Some(下一行) }`，调用方放锁以后从那里接着调。所以
+    /// 可以直接把整个要扫的范围传进来，最多多报一行里的匹配。kelp-vt 每次持锁的实测见
+    /// `docs/design/kelp-vt-search.md` §4。`layout` 和当前的不一样时什么都不做，返回 `Stale`。
+    ///
+    /// 默认实现（不支持搜索的内核）什么都不报，返回 `Done { next: None }`，调用方不会因此反复重试。
     fn find(
         &self,
         _query: &SearchQuery<'_>,
@@ -277,7 +279,7 @@ pub trait TerminalCore: Send {
         _max_matches: usize,
         _out: &mut Vec<SearchMatch>,
     ) -> FindOutcome {
-        FindOutcome::Stale
+        FindOutcome::Done { next: None }
     }
     /// 有没有选区，约定和 `selection_text().is_some()` 一致：只选了空白也算有。菜单校验（Copy
     /// 能不能点）这类频繁调用的地方用它，不必把整段选区拼成字符串。默认实现按 `selection_text`

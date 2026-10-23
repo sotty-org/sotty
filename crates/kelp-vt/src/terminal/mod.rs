@@ -377,8 +377,9 @@ impl State {
         }
     }
 
-    /// `ViewportScroll::Reveal`：第 `row` 行（稳定编号）不在视口里时把它滚到视口中间，到头就停在头上。
-    /// 已经修剪掉、或者还没有的行不动。只在主屏上调（alt screen 的视口不动）。
+    /// `ViewportScroll::Reveal`：第 `row` 行（稳定编号）不在视口里时，历史里的行滚到视口中间（到顶就停在
+    /// 顶上），活动区里的行回到底部（跟随输出，不把视口 pin 在活动区附近）。已经修剪掉、或者还没有的行
+    /// 不动。只在主屏上调（alt screen 的视口不动）。
     fn reveal(&mut self, row: u64) {
         let pages = &self.primary.pages;
         let (first, history) = (pages.first_stable(), pages.history());
@@ -390,10 +391,12 @@ impl State {
         if i >= history + rows || (top..top + rows).contains(&i) {
             return;
         }
-        let t = i.saturating_sub(rows / 2);
-        if t >= history {
+        if i >= history {
             self.viewport = Viewport::Active;
-        } else if t == 0 {
+            return;
+        }
+        let t = i.saturating_sub(rows / 2);
+        if t == 0 {
             self.viewport = Viewport::Top;
         } else {
             self.primary.viewport_pin = Tracked {

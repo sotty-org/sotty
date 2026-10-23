@@ -25,8 +25,8 @@ const FIND_BUDGET: usize = 1_000_000;
 const NON_ASCII_COST: usize = 6;
 const GRAPHEME_COST: usize = 30;
 
-/// 查询串最多这么多个字符（折过大小写以后），更长的什么都不匹配。往后多读的行数和 KMP 表都正比于
-/// 它，限住它才能限住每次调用的工作量。
+/// 查询串最多这么多个字符（折过大小写以后，`'İ'` 折成 2 个），更长的什么都不匹配。往后多读的行数和
+/// KMP 表都正比于它，限住它才能限住每次调用的工作量。
 const MAX_QUERY_CHARS: usize = 4096;
 
 /// 查询串按大小写开关折好、带 KMP 失配表。
@@ -48,11 +48,20 @@ fn fold(c: char, fold: bool, mut f: impl FnMut(char)) {
 }
 
 impl Needle {
-    fn new(q: &SearchQuery<'_>) -> Needle {
+    /// 空的、或者折过大小写以后超过 `MAX_QUERY_CHARS` 个字符的查询串返回 None。粘贴进来几 MB 的
+    /// 文字也只看长度、最多折 `MAX_QUERY_CHARS` 个字符，每次持锁的工作量不跟着它涨。
+    fn new(q: &SearchQuery<'_>) -> Option<Needle> {
+        // 一个字符最多 4 个字节，字节数超过这么多，字符数一定超过上限；折大小写只会变多。
+        if q.text.is_empty() || q.text.len() > 4 * MAX_QUERY_CHARS {
+            return None;
+        }
         let fold_case = !q.case_sensitive;
         let mut chars = Vec::new();
         for c in q.text.chars() {
             fold(c, fold_case, |c| chars.push(c));
+            if chars.len() > MAX_QUERY_CHARS {
+                return None;
+            }
         }
         let mut fail = vec![0; chars.len()];
         let mut k = 0;
@@ -65,11 +74,11 @@ impl Needle {
             }
             fail[i] = k;
         }
-        Needle {
+        Some(Needle {
             chars,
             fail,
             fold: fold_case,
-        }
+        })
     }
 }
 
@@ -228,7 +237,7 @@ impl State {
         // 历史行里只有最后一行会被新输出改到：它软换行到活动区时，行尾的 spacer head 会被清掉
         // （`clear_spacer_head_above`、`split_wrapped_wide`）。碰到那一格的匹配要么伸进了活动区，要么
         // 整行都在匹配里、起点比伸进活动区的还晚，所以这里不用再多退一行。
-        let span = span_rows(Needle::new(q).chars.len(), self.cols) as usize;
+        let span = Needle::new(q).map_or(0, |n| span_rows(n.chars.len(), self.cols) as usize);
         let back = pages
             .rows_back_from(top)
             .skip(1)
@@ -255,14 +264,13 @@ impl State {
         if layout != self.layout {
             return FindOutcome::Stale;
         }
-        let needle = Needle::new(q);
         let pages = &self.screen().pages;
         let first = pages.first_stable();
         let end = first + (pages.history() + self.rows as usize) as u64;
         let (start, stop) = (rows.start.max(first), rows.end.min(end));
-        if needle.chars.is_empty() || needle.chars.len() > MAX_QUERY_CHARS || start >= stop {
+        let Some(needle) = Needle::new(q).filter(|_| start < stop) else {
             return FindOutcome::Done { next: None };
-        }
+        };
         let span = span_rows(needle.chars.len(), self.cols);
         let mut scan = Scan {
             needle: &needle,
@@ -531,6 +539,44 @@ mod tests {
         assert!(find_all(&t, &long, false).is_empty());
     }
 
+    /// 查询串的上限按折过大小写以后的字符数算：`'İ'` 折成 `i` 加 U+0307 两个字符。
+    #[test]
+    fn query_limit_counts_folded_chars() {
+        let max = super::MAX_QUERY_CHARS;
+        let mut c = super::super::tests::config();
+        c.scrollback_bytes = 1 << 30;
+        let mut t = Terminal::new(c);
+        feed(&mut t, &"a".repeat(max + 100));
+        assert_eq!(find_all(&t, &"a".repeat(max), true).len(), 101);
+        assert!(find_all(&t, &"a".repeat(max + 1), true).is_empty());
+        // 几 MB 的查询串：只看长度就拒绝。
+        assert!(find_all(&t, &"a".repeat(4 << 20), true).is_empty());
+        let mut t = Terminal::new(super::super::tests::config());
+        feed(&mut t, &"İ".repeat(max / 2 + 1));
+        assert_eq!(find_all(&t, &"İ".repeat(max / 2), true).len(), 2);
+        assert_eq!(find_all(&t, &"İ".repeat(max / 2), false).len(), 2);
+        assert_eq!(find_all(&t, &"İ".repeat(max / 2 + 1), true).len(), 1);
+        assert!(find_all(&t, &"İ".repeat(max / 2 + 1), false).is_empty());
+    }
+
+    /// 宽字符的行只出 `cols / 2` 个字符，往后多读和往回退的行数都要按它算（复查员 ac7 的探针）。
+    #[test]
+    fn wide_rows_bound_the_span() {
+        let mut t = term(4, 2);
+        feed(&mut t, "xxxa中中中中b\r\nq");
+        let q = SearchQuery::new("a中中中中b", true);
+        let all = find_all(&t, "a中中中中b", true);
+        assert_eq!(all, [at((0, 3), (3, 0))]);
+        let s = t.search_space(&q).unwrap();
+        let mut by_row = Vec::new();
+        for row in s.first..s.end {
+            t.find(&q, s.layout, row..row + 1, usize::MAX, &mut by_row);
+        }
+        assert_eq!(by_row, all);
+        // 匹配伸进了活动区（第 3、4 行），起点要落在 `live_from` 之后。
+        assert_eq!((s.live_from, s.end), (0, 5));
+    }
+
     #[test]
     fn reveal_scrolls_the_row_to_the_middle() {
         let mut t = term(10, 5);
@@ -557,6 +603,20 @@ mod tests {
         t.scroll_viewport(ViewportScroll::Reveal(99));
         assert_eq!(top(&mut t, &mut snap), 96);
         assert_eq!(snap.viewport.display_offset, 0);
+        // 活动区上半截的行也回到底部（复查发现：原来会 pin 在历史里、离底部 2 行），之后跟着新输出走。
+        for active in [96, 97, 100] {
+            t.scroll_viewport(ViewportScroll::Top);
+            t.scroll_viewport(ViewportScroll::Reveal(active));
+            assert_eq!(top(&mut t, &mut snap), 96, "Reveal({active})");
+            assert_eq!(snap.viewport.display_offset, 0, "Reveal({active})");
+        }
+        feed(&mut t, "x\r\n");
+        assert_eq!(top(&mut t, &mut snap), 97, "回到底部以后跟着输出走");
+        // 历史的最后一行：滚到中间，不回到底部。
+        t.scroll_viewport(ViewportScroll::Top);
+        t.scroll_viewport(ViewportScroll::Reveal(96));
+        assert_eq!(top(&mut t, &mut snap), 94);
+        assert_eq!(snap.viewport.display_offset, 3);
     }
 
     #[test]
@@ -616,6 +676,8 @@ mod tests {
 
     const PIECES: &[&str] = &[
         "ab",
+        "中中中中",
+        "b中中中中a",
         "a",
         "b",
         "A",
@@ -647,7 +709,20 @@ mod tests {
         "\x1b[4l",
     ];
     const QUERIES: &[&str] = &[
-        "a", "ab", "b a", "aa", "中a", "AB", "e\u{301}", "  ", "ba中b", "a b a",
+        "a",
+        "ab",
+        "b a",
+        "aa",
+        "中a",
+        "AB",
+        "e\u{301}",
+        "  ",
+        "ba中b",
+        "a b a",
+        // 能跨过 2 行以上宽字符的查询串（复查发现 `span_rows` 按 `cols` 算时随机测试抓不到）。
+        "中中中中中",
+        "b中中中中a",
+        "中中中中中中中中中",
     ];
 
     fn random_output(rng: &mut Rng, n: usize) -> String {
