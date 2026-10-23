@@ -225,9 +225,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private func pushNativeTitlebar(fullscreen: Bool) {
         guard let handle else { return }
         nativeTitlebarPushed = true
-        var titlebar = kelp_titlebar_s(
-            height: 0, has_buttons: false, fullscreen: fullscreen,
-            buttons: kelp_rect_s(x: 0, y: 0, w: 0, h: 0))
+        Self.setTitlebar(
+            handle,
+            kelp_titlebar_s(
+                height: 0, has_buttons: false, fullscreen: fullscreen,
+                buttons: kelp_rect_s(x: 0, y: 0, w: 0, h: 0)))
+    }
+
+    /// kelp_window_set_titlebar。测试换成先记录再调真的闭包：推了几次、什么时候推的，Rust 那边读不回。
+    static var setTitlebar: (kelp_window_t, kelp_titlebar_s) -> Void = { handle, titlebar in
+        var titlebar = titlebar
         kelp_window_set_titlebar(handle, &titlebar)
     }
 

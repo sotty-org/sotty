@@ -1316,6 +1316,29 @@ final class RuntimeTests: XCTestCase {
         }
     }
 
+    /// 标题栏（只报全屏）在第一次 resize 之前补推一次（kelp.h：第一次 set_titlebar 在 resize 之前，它
+    /// 定下网格），之后的 resize 不再推；pushGeometry 和进全屏的动画开始时推。
+    func testTheTitlebarIsPushedBeforeTheFirstResizeOnly() throws {
+        let saved = TerminalWindowController.setTitlebar
+        defer { TerminalWindowController.setTitlebar = saved }
+        var pushes: [Bool] = []
+        TerminalWindowController.setTitlebar = {
+            pushes.append($1.fullscreen)
+            saved($0, $1)
+        }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertLessThanOrEqual(pushes.count, 1, "at most the push before a resize while opening")
+        controller.resize(size: NSSize(width: 500, height: 300), scale: 2)
+        XCTAssertEqual(pushes, [false], "pushed before the first resize")
+        controller.resize(size: NSSize(width: 520, height: 300), scale: 2)
+        XCTAssertEqual(pushes, [false], "not again")
+        controller.pushGeometry()
+        controller.windowWillEnterFullScreen(
+            Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
+        XCTAssertEqual(pushes, [false, false, true])
+    }
+
     /// 透明背景加模糊：进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回不透明、
     /// 撤掉模糊。进出全屏失败时按 styleMask 重推。
     func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {
