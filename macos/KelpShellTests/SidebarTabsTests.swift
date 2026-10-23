@@ -80,6 +80,7 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(claude.accessibilityLabel(), "claude")
         XCTAssertEqual(claude.accessibilityValue() as? String, "Working\nPermissions bypassed")
         XCTAssertEqual(claude.close.accessibilityLabel(), "Close Tab")
+        XCTAssertEqual(claude.close.toolTip, "Close Tab")
 
         let old = try XCTUnwrap(cell(2))
         XCTAssertEqual(old.title.textColor, .tertiaryLabelColor)
@@ -121,18 +122,14 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(calls, ["select 9"])
     }
 
-    /// × 和中键：kelp_tab_close。
-    func testCloseButtonAndMiddleClick() throws {
-        show(three)
-        try XCTUnwrap(cell(0)).close.performClick(nil)
-        XCTAssertEqual(calls, ["close 5"])
-
+    /// 中键在第 row 行的中间按下或者松开。
+    func middle(_ type: NSEvent.EventType, row: Int) throws -> NSEvent {
         let table = sidebar.table
-        let rect = table.rect(ofRow: 2)
+        let rect = table.rect(ofRow: row)
         let point = table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
         let other = try XCTUnwrap(
             NSEvent.mouseEvent(
-                with: .otherMouseDown, location: point, modifierFlags: [], timestamp: 0,
+                with: type, location: point, modifierFlags: [], timestamp: 0,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                 pressure: 1))
         // mouseEvent 给不了按键号（总是 0）：经 CGEvent 改成中键再转回来。只在进程里建，不投递。
@@ -140,9 +137,92 @@ final class SidebarTabsTests: XCTestCase {
         cg.setIntegerValueField(.mouseEventButtonNumber, value: 2)
         let event = try XCTUnwrap(NSEvent(cgEvent: cg))
         XCTAssertEqual(event.buttonNumber, 2)
-        table.otherMouseDown(with: event)
+        return event
+    }
+
+    /// × 和中键：kelp_tab_close。中键松开时还在按下的那一行才关，和顶部 tab 条一样。
+    func testCloseButtonAndMiddleClick() throws {
+        show(three)
+        try XCTUnwrap(cell(0)).close.performClick(nil)
+        XCTAssertEqual(calls, ["close 5"])
+
+        let table = sidebar.table
+        table.otherMouseDown(with: try middle(.otherMouseDown, row: 2))
+        XCTAssertEqual(calls, ["close 5"], "nothing closes on the press")
+        table.otherMouseUp(with: try middle(.otherMouseUp, row: 2))
         XCTAssertEqual(calls, ["close 5", "close 9"])
         XCTAssertEqual(table.selectedRow, 1, "a middle click does not select")
+
+        // 按下以后移到别的行再松开：不关。
+        table.otherMouseDown(with: try middle(.otherMouseDown, row: 2))
+        table.otherMouseUp(with: try middle(.otherMouseUp, row: 0))
+        XCTAssertEqual(calls, ["close 5", "close 9"])
+    }
+
+    /// 40 个 tab，一屏放不下。
+    func many(active: UInt64) -> TabSnapshot {
+        TabSnapshot(active: active, tabs: (0..<40).map { TabItem(id: UInt64($0), title: "tab \($0)") })
+    }
+
+    func isVisible(_ row: Int) -> Bool {
+        sidebar.table.visibleRect.intersects(sidebar.table.rect(ofRow: row))
+    }
+
+    /// 用户手动滚开以后，只改了标题、状态的快照不把列表拽回活动 tab（Claude Code 干活时状态一直在变）。
+    func testATitleChangeKeepsTheScrollPosition() {
+        show(many(active: 0))
+        XCTAssertTrue(isVisible(0))
+        sidebar.table.scrollRowToVisible(39)
+        let scrolled = sidebar.table.visibleRect.origin.y
+        XCTAssertFalse(isVisible(0), "the list is scrolled away from the active tab")
+
+        var renamed = many(active: 0)
+        renamed.tabs[0].title = "vim"
+        renamed.tabs[1].status = .working
+        show(renamed)
+        XCTAssertEqual(sidebar.table.visibleRect.origin.y, scrolled)
+        XCTAssertEqual(calls, [])
+    }
+
+    /// 活动 tab 前面的 tab 关掉以后，活动 tab 换了位置：滚过去，还在视野里。
+    func testClosingTabsBeforeTheActiveOneKeepsItInView() {
+        show(many(active: 20))
+        XCTAssertTrue(isVisible(20))
+        XCTAssertFalse(isVisible(5), "row 5 starts out of view")
+
+        var closed = many(active: 20)
+        closed.tabs.removeFirst(15)
+        show(closed)
+        XCTAssertEqual(sidebar.table.selectedRow, 5)
+        XCTAssertTrue(isVisible(5))
+    }
+
+    /// 选中行被清掉（⌘ 点选中的那一行）：回到活动 tab，不调 select。
+    func testClearingTheSelectionGoesBackToTheActiveTab() {
+        show(three)
+        sidebar.table.deselectAll(nil)
+        XCTAssertEqual(sidebar.table.selectedRow, 1)
+        XCTAssertEqual(calls, [])
+    }
+
+    /// select 返回时活动 tab 没变（Rust 没切过去，没回发快照）：选中行回到活动 tab。切过去了就停在
+    /// 点的那一行。
+    func testASelectionRustDidNotTakeGoesBack() {
+        show(three)
+        sidebar.table.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: false)
+        XCTAssertEqual(calls, ["select 9"])
+        XCTAssertEqual(sidebar.table.selectedRow, 1)
+
+        sidebar.actions.select = { [unowned self] id in
+            calls.append("select \(id)")
+            var switched = three
+            switched.active = id
+            sidebar.show(switched)
+        }
+        sidebar.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        XCTAssertEqual(calls, ["select 9", "select 5"])
+        XCTAssertEqual(sidebar.table.selectedRow, 0)
+        XCTAssertEqual(sidebar.snapshot.active, 5)
     }
 
     /// × 只在悬停和活动 tab 上显示。

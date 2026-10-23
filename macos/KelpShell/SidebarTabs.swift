@@ -14,6 +14,8 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
     var actions = TabActions()
     /// 正在按快照设选中行：这时的 selectionDidChange 不是用户选的，不调 select。
     private var applying = false
+    /// 活动 tab 在快照里的位置。
+    private var activeIndex: Int?
 
     init(background: SidebarBackground) {
         self.background = background
@@ -54,10 +56,15 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
     }
 
     /// TABS_CHANGED：整份替换。id 和顺序都没变时只重载变了的行，working 的 spinner 不会每次重来。
+    /// 活动 tab 换了、或者它的位置变了（前面的 tab 关了）时滚进视野；只改了标题、状态时不动，用户
+    /// 手动滚开的视野留着（和顶部 tab 条一样）。
     func show(_ new: TabSnapshot) {
         loadViewIfNeeded()
         let old = snapshot
         snapshot = new
+        let active = new.active.flatMap { id in new.tabs.firstIndex { $0.id == id } }
+        let activeMoved = new.active != old.active || active != activeIndex
+        activeIndex = active
         applying = true
         defer { applying = false }
         if old.tabs.map(\.id) == new.tabs.map(\.id) {
@@ -68,16 +75,22 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         } else {
             table.reloadData()
         }
-        let active = new.active.flatMap { id in new.tabs.firstIndex { $0.id == id } }
-        let rows = active.map { IndexSet(integer: $0) } ?? IndexSet()
-        if table.selectedRowIndexes != rows {
-            table.selectRowIndexes(rows, byExtendingSelection: false)
-        }
+        selectActive()
         for row in 0..<table.numberOfRows {
             (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarTabCell)?
                 .isActive = row == active
         }
-        if let active { table.scrollRowToVisible(active) }
+        if activeMoved, let active { table.scrollRowToVisible(active) }
+    }
+
+    /// 选中行设回快照里的活动 tab（没有时清空），不算用户选的。
+    private func selectActive() {
+        let rows = activeIndex.map { IndexSet(integer: $0) } ?? IndexSet()
+        guard table.selectedRowIndexes != rows else { return }
+        let was = applying
+        applying = true
+        defer { applying = was }
+        table.selectRowIndexes(rows, byExtendingSelection: false)
     }
 
     private func close(row: Int) {
@@ -100,19 +113,27 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         return cell
     }
 
-    /// 点了一行：交给 Rust，Rust 回发的快照里 active 就是它。
+    /// 点了一行：交给 Rust，Rust 在 select 返回前回发快照，active 就是它。活动 tab 没变（Rust 没切
+    /// 过去）、或者选中行被清掉了（⌘ 点选中的那一行）时，选中行回到活动 tab。
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !applying else { return }
         let row = table.selectedRow
-        guard snapshot.tabs.indices.contains(row) else { return }
-        actions.select(snapshot.tabs[row].id)
+        if snapshot.tabs.indices.contains(row) {
+            let id = snapshot.tabs[row].id
+            actions.select(id)
+            if snapshot.active == id { return }
+        }
+        selectActive()
     }
 }
 
-/// 侧栏的表格：中键点一行关闭那个 tab。和 Drawn 模式的 tab 栏（在 TerminalView 里）一样：不当第一
-/// 响应者，点一行切 tab 以后键盘还在终端里；窗口不在前面时第一下就切。
+/// 侧栏的表格：中键点一行关闭那个 tab，松开时还在按下的那一行才算（和顶部 tab 条一样）。和 Drawn
+/// 模式的 tab 栏（在 TerminalView 里）一样：不当第一响应者，点一行切 tab 以后键盘还在终端里；窗口不在
+/// 前面时第一下就切。
 final class SidebarTable: NSTableView {
     var middleClicked: (Int) -> Void = { _ in }
+    /// 中键按下时的那一行。
+    private var middlePressed: Int?
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -120,7 +141,15 @@ final class SidebarTable: NSTableView {
     override func otherMouseDown(with event: NSEvent) {
         guard event.buttonNumber == 2 else { return super.otherMouseDown(with: event) }
         let row = row(at: convert(event.locationInWindow, from: nil))
-        if row >= 0 { middleClicked(row) }
+        middlePressed = row >= 0 ? row : nil
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2 else { return super.otherMouseUp(with: event) }
+        defer { middlePressed = nil }
+        if let row = middlePressed, row == self.row(at: convert(event.locationInWindow, from: nil)) {
+            middleClicked(row)
+        }
     }
 }
 
@@ -168,6 +197,7 @@ final class SidebarTabCell: NSTableCellView {
         close.imagePosition = .imageOnly
         close.contentTintColor = .secondaryLabelColor
         close.setAccessibilityLabel("Close Tab")
+        close.toolTip = "Close Tab"
         close.target = self
         close.action = #selector(closePressed)
 
