@@ -62,3 +62,32 @@ cargo run --release -- --compare results/kelp results/alacritty
   - 第一轮认出来的测试名个数要和 esctest 最后一行的计数（passed + known bugs + failed，跳过的算在 known bugs 里）对上，对不上就报错退出，免得漏掉测试。
   - DECRQCRA：运行器在 esctest 的输出里找 `CSI … * y`，找到就在日志里记一行。
 - 没开的 esctest 选项：`--options`（xtermWinopsEnabled、disableWideChars、allowC2Controls）都没给；`--max-vt-level` 用默认的 5。
+
+## kelp 的预期失败
+
+kelp 引擎在 cd859123（dev/kelp-vt-xtsave）上逐测试跑的结果：567 个测试，passed 376、failed 148、known-bug 43、should-have-failed 0、unfinished 0。148 个失败都在下表里，按组列出，每组写清不修的理由。理由分四种：
+
+- **跟 libghostty**：libghostty 也没实现或者做法一样，按默认规矩跟它；
+- **不做**：定了不做；
+- **有意不同**：故意和 xterm 不一样；
+- **P2**：以后再说。
+
+以后跑出来的失败和这张表对一下：表里没有的组，或者某组的个数变了，就是新问题。和 libghostty 的逐条差异在 `crates/kelp-vt-difftest/divergences.toml`。
+
+| 组 | 个数 | 理由 |
+|---|---|---|
+| XtermWinopsTests | 28 | 不做。改窗口尺寸和位置、最大化、全屏、图标化这类操作内核不管。标题栈本身实现了，但 esctest 要用 CSI 20 t、21 t 把标题读回来，kelp 不答（读标题能往前台程序的输入里注入文字，libghostty 的 title-report 默认也是关的）。DECSLPP（`CSI 24..n t` 改行数）也归在这组 |
+| RISTests.test_RIS_ResetTitleMode | 1 | 同上：靠 CSI 21 t 读标题 |
+| ChangeColor、ChangeDynamicColor、ChangeSpecialColor 的 CIE*、TekHVC、RGBI、Hash3、Hash9、Hash12 | 30 | 跟 libghostty（差异清单 color-spec-formats）。X11 的 Xcms 颜色空间不支持；`#RGB` 这类短写法按等比放大解读，esctest 按 xterm 的高位解读（`#fff` 读成 f0f0） |
+| ChangeSpecialColor 的 RGB、Hash6、Multiple、Multiple2，ResetSpecialColorTests | 8 | 跟 libghostty：OSC 5、105 和 OSC 4 的 256 以上（粗体、下划线等的颜色）libghostty 解析了但忽略，kelp 也不设、不答 |
+| DECCRA、DECSERA、DECFRA、DECERA | 24 | 不做：矩形区操作，libghostty 也没有（kelp-vt.md 支持表） |
+| DECRQMTests | 10 | 按规矩不修（差异清单 decrqm-unimplemented-modes）：没实现、或者只记录不起作用的模式报 0。这 10 个是 KAM、SRM、DECBKM、DECCOLM、DECHCCM、DECHEBM、DECNRCM、DECPEX、DECPFF、DECSCLM |
+| DECICTests、DECDCTests | 12 | 不做：插入、删除列，常用程序不用，libghostty 也没有 |
+| DECBITests、DECFITests | 8 | 不做：back index、forward index，常用程序不用，libghostty 也没有 |
+| DECDSRTests | 9 | 跟 libghostty：打印机、UDK、键盘、locator、数据完整性、多会话这些状态查询不答。DSR 5、6、?6、?996 照常答 |
+| DECRQSSTests | 7 | 跟 libghostty：DECRQSS 只认 `m`、`r`、` q`、`s`，DECSACE、DECSASD、DECSCA、DECSCL、DECSLPP、DECSNLS、DECSSDT 回"不认识" |
+| DECSCLTests | 3 | 不做：DECSCL（设 VT 级别）没实现，libghostty 也没有 |
+| DECSETTests（Allow80To132、DECCOLM、MoreFix），RISTests.test_RIS_ResetDECCOLM | 4 | P2：DECCOLM（80/132 列切换）只记录不起作用，等有程序真的需要再做 |
+| DATests、DA2Tests | 4 | 有意不同：身份应答。DA1 报 `?62;22;52`（和 libghostty 一样），esctest 按 xterm 期望更多参数；DA2 报 `>1;版本;0`，esctest 期望 xterm 的 41 或 64 |
+
+known-bug 的 43 个是 esctest 自己的已知问题清单里记着 xterm 会失败的，运行器照 esctest 的判定记，不在这张表里。
