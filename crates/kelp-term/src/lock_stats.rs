@@ -157,6 +157,7 @@ pub struct Summary {
     pub off_cpu_p99: Duration,
     pub off_cpu_max: Duration,
     pub bytes_p50: usize,
+    pub bytes_p99: usize,
     pub bytes_max: usize,
 }
 
@@ -187,6 +188,7 @@ impl Summary {
             off_cpu_p99: percentile(&off, 99),
             off_cpu_max: *off.last().unwrap(),
             bytes_p50: percentile(&bytes, 50),
+            bytes_p99: percentile(&bytes, 99),
             bytes_max: *bytes.last().unwrap(),
         })
     }
@@ -198,7 +200,7 @@ impl std::fmt::Display for Summary {
         write!(
             f,
             "{} holds; wall p50/p99/max {:.3}/{:.3}/{:.3} ms; cpu p50/p99/max {:.3}/{:.3}/{:.3} ms; \
-             off-cpu p99/max {:.3}/{:.3} ms; bytes p50/max {}/{}",
+             off-cpu p99/max {:.3}/{:.3} ms; bytes p50/p99/max {}/{}/{}",
             self.count,
             ms(self.wall_p50),
             ms(self.wall_p99),
@@ -209,6 +211,7 @@ impl std::fmt::Display for Summary {
             ms(self.off_cpu_p99),
             ms(self.off_cpu_max),
             self.bytes_p50,
+            self.bytes_p99,
             self.bytes_max,
         )
     }
