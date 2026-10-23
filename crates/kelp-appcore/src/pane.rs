@@ -42,6 +42,8 @@ pub struct SpawnOptions {
     pub cwd: Option<PathBuf>,
     /// 额外的环境变量，会覆盖 [`child_env`] 的默认值。
     pub env: Vec<(String, String)>,
+    /// PTY 线程算进这里，退出前等它们收完尸（[`crate::session::Session::shutdown`]）。
+    pub ptys: pty_io::PtyTracker,
 }
 
 pub struct Pane {
@@ -115,6 +117,7 @@ impl Pane {
         let pane_id = random_uuid();
         let token = random_hex();
 
+        let ptys = options.ptys;
         let mut env = child_env(&pane_id, &token);
         env.extend(options.env);
         // kelp-term 的 pty 在没指定 shell 时，macOS 上用 login 启动默认 shell。
@@ -133,13 +136,13 @@ impl Pane {
             Ok(probe) => probe,
             Err(err) => {
                 // drop 会阻塞 wait 子进程，不能在主线程上做（review #4）。
-                pty_io::drop_in_background(pty);
+                pty_io::drop_in_background_tracked(pty, &ptys);
                 return Err(err);
             }
         };
 
         let core: SharedCore = Arc::new(FairMutex::new(core));
-        let (sender, _thread) = pty_io::spawn(pty, core.clone(), listener, true)?;
+        let (sender, _thread) = pty_io::spawn_tracked(pty, core.clone(), listener, true, &ptys)?;
         // 不 join：PTY 线程退出前要 drop Pty（会阻塞 wait 子进程），让它自己结束。
 
         Ok(Self {
@@ -1606,8 +1609,10 @@ mod tests {
             "unset HISTFILE\nprint kelp-zdotdir-rc\n",
         )
         .unwrap();
+        let ptys = pty_io::PtyTracker::default();
         let options = SpawnOptions {
             env: vec![("ZDOTDIR".to_owned(), zdotdir.path().display().to_string())],
+            ptys: ptys.clone(),
             ..SpawnOptions::default()
         };
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
@@ -1647,6 +1652,11 @@ mod tests {
             &|| pane.running_process().as_deref() == Some("sleep"),
         );
         assert!(pane.is_running());
+        // 等 login 和 zsh 挂断、收完尸：测试进程可能紧接着退出，PTY 线程一没，晚出生的 shell
+        // 就留成孤儿（[`crate::session::Session::shutdown`]）。
+        drop(pane);
+        let left = ptys.wait(std::time::Instant::now() + Duration::from_secs(5));
+        assert_eq!(left, 0, "the login shell was not reaped");
     }
 
     struct NullSink;

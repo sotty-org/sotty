@@ -673,6 +673,15 @@ enum Seed {
 const MAX_SEEDS: usize = 8;
 const SEED_TTL: Duration = Duration::from_secs(10);
 
+/// 退出时最多等多久让 PTY 线程挂断子进程、收完尸（[`Session::shutdown`]）。实测（经 C ABI 量
+/// `kelp_app_free` 的耗时，各 10 次）：停在提示符的 p50 13.1 ms，刚 start 就 free 的 p50 14.2 ms，
+/// 不等时都是 0.3–0.4 ms；多出来的大部分是 PTY 线程 drop 里 10 ms 一次的轮询（afb 实测：改成
+/// 1 ms，drop 的 p50 从 14.6 ms 降到 1.57 ms）。直接子进程不理挂断时等满（300–310 ms）。
+///
+/// 【推断】补发 SIGHUP 在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了期限，所以
+/// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。
+const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
+
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpaqueHold {
@@ -793,6 +802,8 @@ pub struct Session {
     image_pastes: Vec<ImagePaste>,
     #[cfg(unix)]
     next_image_paste: u64,
+    /// 所有 pane 的 PTY 线程，退出时等它们收完尸（[`Session::shutdown`]）。
+    ptys: kelp_term::io::PtyTracker,
 }
 
 /// 对一个窗口求值的命令状态（按键分发、菜单校验）：tab 数、选区、侧栏、全屏都读这个窗口的。
@@ -938,6 +949,7 @@ impl Session {
             image_pastes: Vec::new(),
             #[cfg(unix)]
             next_image_paste: 0,
+            ptys: Default::default(),
             #[cfg(unix)]
             image_worker: None,
         }
@@ -1149,6 +1161,7 @@ impl Session {
         let options = SpawnOptions {
             env,
             cwd,
+            ptys: self.ptys.clone(),
             ..Default::default()
         };
         match Pane::spawn(core, grid, options, gate, listener) {
@@ -5957,7 +5970,13 @@ impl Session {
     }
 
     /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件、
-    /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程）。
+    /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程），最多等 [`PTY_EXIT_WAIT`] 让
+    /// PTY 线程收完尸。
+    ///
+    /// 等是在调用方的线程上：winit 前端的 `exiting` 和 Swift 的 `kelp_app_free` 都在主线程。
+    /// Swift 调之前已经关掉了全部窗口，用户看不到这段等待，只是进程多活这么久。不等的话，进程
+    /// 一退出，还在补发 SIGHUP 的 PTY 线程跟着没了，之后才出生的 shell 收不到挂断，留成孤儿
+    /// （kelp-term `pty::unix` 的 Drop）。到期不杀，剩下的随进程结束。
     pub fn shutdown(&mut self) {
         for w in self.windows.iter_mut() {
             w.sidebar_anim = None;
@@ -5978,8 +5997,21 @@ impl Session {
             warn!("could not remove pasted images: {err}");
         }
         self.panes.clear();
+        self.wait_for_ptys(PTY_EXIT_WAIT);
         #[cfg(feature = "frame-stats")]
         self.stats.flush();
+    }
+
+    /// 等放掉的 pane 的 PTY 线程收完尸，最多等 `limit`，返回还剩几个。
+    pub fn wait_for_ptys(&self, limit: Duration) -> usize {
+        let started = Instant::now();
+        let left = self.ptys.wait(started + limit);
+        if left > 0 {
+            warn!("{left} PTYs still hanging up after {limit:?}, not waiting for them");
+        } else {
+            debug!("PTYs released in {:?}", started.elapsed());
+        }
+        left
     }
 
     /// 开始记帧的统计（[`crate::frame_stats`]），写到 state 目录下。`frontend` 是 `winit` 或
@@ -9379,6 +9411,7 @@ mod tests {
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             cwd,
+            ptys: app.ptys.clone(),
             ..Default::default()
         };
         let grid = GridSize {
@@ -12266,6 +12299,42 @@ mod tests {
         assert!(next.is_some_and(|t| t <= at), "{next:?} {at:?}");
     }
 
+    /// 退出时等 PTY 线程收完尸再返回：子进程 150 ms 内不理挂断，shutdown 等到它被挂断为止。
+    ///
+    /// 时间从 ready 文件的 mtime 算，不从测试线程看到它的时刻算：机器忙的时候测试线程可能晚
+    /// 很久才看到，从那时算，正确的实现也会显得"没等"。子进程最早在 mtime 之后 150 ms 才能被
+    /// 挂断，所以 shutdown 返回时离 mtime 至少这么久。代价是测试线程晚到 150 ms 以后，不等的
+    /// 实现也能过，这种情况只在机器很忙时出现。
+    #[test]
+    #[cfg(unix)]
+    fn shutdown_waits_for_the_ptys() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        open_fake_tab(
+            &mut app,
+            "trap '' HUP; : > ready; sleep 0.15; trap - HUP; exec sleep 30",
+            Some(dir.path().to_owned()),
+        );
+        let ready = dir.path().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the shell never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ready_at = std::fs::metadata(&ready).unwrap().modified().unwrap();
+        app.shutdown();
+        let took = std::time::SystemTime::now()
+            .duration_since(ready_at)
+            .unwrap_or_default();
+        assert_eq!(app.ptys.live(), 0, "returned {took:?} after ready");
+        // 留 10 ms 给文件时间戳和时钟的误差。
+        assert!(
+            took >= Duration::from_millis(140),
+            "returned {took:?} after ready"
+        );
+    }
+
     /// 退出时视图的文字来源放掉 pane：之后 Services 问不到已经关掉的内核。
     #[test]
     #[cfg(target_os = "macos")]
@@ -14072,6 +14141,7 @@ mod tests {
         };
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ptys: app.ptys.clone(),
             ..Default::default()
         };
         let core = Box::new(kelp_vt::Terminal::new(config));
