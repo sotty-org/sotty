@@ -146,8 +146,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 建窗口时读一次。测试直接改它，不写 defaults。
-    static var usesDisplayLink =
-        UserDefaults.standard.object(forKey: "KelpDisplayLink") as? Bool ?? true
+    static var usesDisplayLink = displayLinkSetting(UserDefaults.standard)
+
+    /// defaults 里的 KelpDisplayLink，没写时开。启动参数（`-KelpDisplayLink NO`）进来的是字符串，
+    /// `as? Bool` 转不过来、落到默认的开（2026-10-23 的测量因此作废），所以用 bool(forKey:)：
+    /// 它也认 "NO"、"0"、"false"。
+    static func displayLinkSetting(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: "KelpDisplayLink") == nil || defaults.bool(forKey: "KelpDisplayLink")
+    }
 
     /// 建 display link：view 的（隐藏时系统不回调）。测试换成 NSScreen 的，窗口不显示也有 vsync。
     static var makeDisplayLink: (NSView, Any, Selector) -> CADisplayLink = {
