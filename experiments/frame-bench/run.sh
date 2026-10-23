@@ -1,9 +1,12 @@
 #!/bin/bash
 # 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：跑 kelp-appcore frame_bench 的时间表（约 51 秒：
 # 空闲 25 秒、提示符上打 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后
-# summarize.py 汇总。winit 跑一遍作参照；Swift 的 display link 和第 1 阶段的"下一轮 run loop"各跑两遍，
-# 顺序交错（link、runloop、runloop、link），抵消机器状态随时间的漂移。每遍开始时把电源和屏幕刷新率
-# 记进 runs.txt：没接电源或者开了 Low Power Mode 的那一遍不进判据。
+# summarize.py 汇总。winit 跑一遍作参照；Swift 的 display link 和第 1 阶段的"下一轮 run loop"，各配
+# desired_maximum_frame_latency 1 和 2（KELP_BENCH_FRAME_LATENCY，只有 frame-stats 构建读），四种配置
+# 各跑三遍，三轮里顺序轮换，抵消机器状态随时间的漂移：同一配置的 cat 段遍与遍之间差得很多（README.md）。
+# 每遍开始时把电源和屏幕刷新率记进 runs.txt：没接电源或者开了 Low Power Mode 的那一遍不进判据。每遍
+# Swift 跑完核对两个开关真的生效了（display link 的帧带 slack，run loop 的不带；日志里有这一遍的 frame
+# latency），对不上就停，不再开下一个窗口。
 #
 #   experiments/frame-bench/run.sh build   只构建 release（不开窗口）
 #   experiments/frame-bench/run.sh check   无窗口自检（kelp-ffi tests/frame_bench.rs）。跑起来约 10 秒，
@@ -82,6 +85,21 @@ pri_sample() {
     ps -M -p "$1" | sed 's/^/        /' >>"$out/runs.txt" || true
 }
 
+# 这一遍的帧有没有 display link 的目标时刻（slack）：kelp_window_frame 只在 display link 给了时刻时记。
+# 参数：jsonl、want（link 要有，runloop 不能有）。2026-10-23 那次启动参数没关掉 display link，
+# runloop 的两遍其实也在跟 vsync，结果作废。
+expect_slack() {
+    python3 -I -c '
+import json, sys
+frames = [r for r in map(json.loads, open(sys.argv[1])) if r.get("ev") == "frame"]
+with_slack = sum("slack" in r for r in frames)
+want = sys.argv[2] == "link"
+ok = frames and (with_slack == len(frames) if want else with_slack == 0)
+print(f"{sys.argv[1]}: {with_slack} of {len(frames)} frames carry slack")
+sys.exit(0 if ok else 1)
+' "$1" "$2"
+}
+
 # 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
 # kelp-ffi 这条路，winit 的 kelp-app 不在内。调用前先 take_lock：编译也算在锁里。
 check() {
@@ -130,7 +148,8 @@ run)
         env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin USER="$USER" LOGNAME="$LOGNAME" LANG=en_US.UTF-8 \
             HOME="$tmp/home" ZDOTDIR="$tmp/zdot" SHELL=/bin/zsh TMPDIR="$tmp/tmp/" \
             XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state-$name" \
-            KELP_FRAME_BENCH="$file" RUST_LOG=info "$@" >"$out/$name.log" 2>&1 &
+            KELP_FRAME_BENCH="$file" KELP_BENCH_FRAME_LATENCY="${latency-}" RUST_LOG=info \
+            "$@" >"$out/$name.log" 2>&1 &
         # 时间按 $SECONDS（墙钟）算：循环里每次不止 0.1 秒
         local pid=$! start=$SECONDS t i idle_done= cat_seen= cat_done= seen= scanned=-1
         for i in $(seq $((limit * 10))); do
@@ -165,6 +184,20 @@ run)
         fi
         wait "$pid" || echo "$name: exit status $?" | tee -a "$out/runs.txt"
         cp "$tmp/state-$name"/kelp/frame-stats/*.jsonl "$out/$name.jsonl"
+        local want
+        case $name in
+        swift-link-*) want=link ;;
+        swift-runloop-*) want=runloop ;;
+        *) want= ;;
+        esac
+        if [ -n "$want" ] && ! expect_slack "$out/$name.jsonl" "$want" | tee -a "$out/runs.txt"; then
+            echo "$name: the display link switch did not take effect, stopping" | tee -a "$out/runs.txt"
+            exit 1
+        fi
+        if [ -n "${latency-}" ] && ! grep -q "frame-bench: frame latency $latency\$" "$out/$name.log"; then
+            echo "$name: frame latency $latency did not take effect, stopping" | tee -a "$out/runs.txt"
+            exit 1
+        fi
         # 跑的时候见过的子孙进程，还有活着的就是残留。用 ps 查，不用 kill -0：login 是 root 的，
         # kill -0 对它返回 EPERM，会被当成已经退出。
         sleep 1
@@ -178,11 +211,21 @@ run)
             exit 1
         fi
     }
+    latency=
     run_one winit "$winit"
-    run_one swift-link-1 "$swift"
-    run_one swift-runloop-1 "$swift" -KelpDisplayLink NO
-    run_one swift-runloop-2 "$swift" -KelpDisplayLink NO
-    run_one swift-link-2 "$swift"
+    # 一遍 Swift：画法（runloop、link）、frame latency、第几轮。
+    swift_one() {
+        latency=$2
+        if [ "$1" = runloop ]; then
+            run_one "swift-runloop-fl$2-$3" "$swift" -KelpDisplayLink NO
+        else
+            run_one "swift-link-fl$2-$3" "$swift"
+        fi
+    }
+    # runloop 放在第一个：开关没生效的话，第一个 Swift 窗口就停下
+    swift_one runloop 2 1; swift_one link 2 1; swift_one link 1 1; swift_one runloop 1 1
+    swift_one link 1 2; swift_one runloop 1 2; swift_one runloop 2 2; swift_one link 2 2
+    swift_one runloop 1 3; swift_one link 2 3; swift_one link 1 3; swift_one runloop 2 3
     rm -rf "$tmp"
     tmp=
     library_kelp >"$out/library-after.txt"
