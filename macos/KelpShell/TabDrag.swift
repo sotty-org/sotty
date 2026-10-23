@@ -1,0 +1,175 @@
+// 拖 tab（4a-6 续，ABI 13；docs/design/macos-shell.md "4a-6 续"）：有多个 tab 时，在顶部 tab 条的格子
+// 或侧栏的一行上按下再拖动就开拖动会话。松在 tab 条、侧栏上（这个窗口的或别的窗口的）调
+// kelp_tab_move_to_window，同一个窗口里就是排序；松在所有终端窗口外面时开新窗口放它
+// （kelp_tab_move_to_new_window），摆在松手的地方。pasteboard 里只有 tab 的编号，只收本进程的拖动。
+
+import AppKit
+import CKelp
+
+/// 拖 tab 的 pasteboard。
+enum TabDrag {
+    /// 内容是 tab 编号的十进制文字。不带 .string：带了的话落在终端上会被当成文字粘进去（和 pane 一样）。
+    static let type = NSPasteboard.PasteboardType("com.kelp.tab")
+
+    static func pasteboardItem(_ tab: UInt64) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setString(String(tab), forType: type)
+        return item
+    }
+
+    static func tab(on board: NSPasteboard) -> UInt64? {
+        board.string(forType: type).flatMap { UInt64($0) }
+    }
+
+    /// 本进程拖出来的 tab。别的进程的拖动没有来源（draggingSource 是 nil）。
+    static func tab(in info: NSDraggingInfo) -> UInt64? {
+        guard info.draggingSource != nil else { return nil }
+        return tab(on: info.draggingPasteboard)
+    }
+
+    /// 拖动结束（tab 条、侧栏是来源）：交给窗口控制器，它决定要不要开新窗口。
+    @MainActor
+    static func ended(
+        _ board: NSPasteboard, at screenPoint: NSPoint, operation: NSDragOperation, _ actions: TabActions
+    ) {
+        guard let tab = tab(on: board) else { return }
+        actions.tabDragEnded(tab, screenPoint, operation != [])
+    }
+}
+
+/// 拖到 tab 条、侧栏上的东西：本进程拖出来的 pane 或 tab。
+enum TabBarDrop {
+    case pane(UInt64, from: NSWindow)
+    case tab(UInt64)
+
+    @MainActor
+    init?(_ info: NSDraggingInfo) {
+        if let (pane, from) = PaneDrag.pane(in: info) {
+            self = .pane(pane, from: from)
+        } else if let tab = TabDrag.tab(in: info) {
+            self = .tab(tab)
+        } else {
+            return nil
+        }
+    }
+
+    /// 插在第 index 格前面（按最后一份快照，0...n）。
+    @MainActor
+    func perform(_ actions: TabActions, at index: Int) {
+        switch self {
+        case .pane(let pane, let from): actions.movePane(pane, index, from)
+        case .tab(let tab): actions.moveTab(tab, index)
+        }
+    }
+}
+
+// MARK: 顶部 tab 条是来源
+
+extension TabStrip: NSDraggingSource {
+    /// 在格子上按下再拖动（过了阈值），event 是按下的那次：有多个 tab 时拖这个 tab，图像是写着标题、
+    /// 格子那么宽的一块，中间在指针下面；只有一个 tab 时拖窗口。
+    func drag(_ id: UInt64, from event: NSEvent) {
+        guard cells.count > 1, let cell = cells.first(where: { $0.id == id }), let window else {
+            dragWindow(event)
+            return
+        }
+        let image = PaneDrag.image(title: cell.title.stringValue, width: cell.bounds.width)
+        let at = cell.convert(event.locationInWindow, from: nil)
+        let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(id))
+        item.setDraggingFrame(
+            NSRect(
+                x: at.x - image.size.width / 2, y: at.y - image.size.height / 2, width: image.size.width,
+                height: image.size.height),
+            contents: image)
+        if TerminalWindowController.beginDraggingSession(cell, [item], event, self) {
+            actions.tabDragBegan(window.convertPoint(toScreen: event.locationInWindow))
+        }
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        TerminalWindowController.dragOperations(context)
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
+    ) {
+        TabDrag.ended(session.draggingPasteboard, at: screenPoint, operation: operation, actions)
+    }
+}
+
+// MARK: 侧栏是来源
+
+extension SidebarTabsController {
+    /// 拖一行：有多个 tab 时拖这个 tab；只有一行时不拖（侧栏不拖窗口）。拖动会话由 NSTableView 开，
+    /// 图像是这一行，能放的操作按 loadView 里设的（app 里 .move，app 外不能放）。
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+        guard snapshot.tabs.count > 1, snapshot.tabs.indices.contains(row) else { return nil }
+        return TabDrag.pasteboardItem(snapshot.tabs[row].id)
+    }
+
+    func tableView(
+        _ tableView: NSTableView, draggingSession session: NSDraggingSession,
+        willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet
+    ) {
+        actions.tabDragBegan(screenPoint)
+    }
+
+    func tableView(
+        _ tableView: NSTableView, draggingSession session: NSDraggingSession,
+        endedAt screenPoint: NSPoint, operation: NSDragOperation
+    ) {
+        TabDrag.ended(session.draggingPasteboard, at: screenPoint, operation: operation, actions)
+    }
+}
+
+// MARK: 窗口控制器
+
+extension TerminalWindowController {
+    /// 落点在不在显示着的窗口上。测试换掉：测试的窗口都不显示。
+    static var isOnScreen: (NSWindow) -> Bool = { $0.isVisible }
+
+    /// 这个窗口的 tab 条或侧栏开始拖 tab：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能
+    /// 把这个窗口拆空关掉，AppKit 没说会不会留着来源），记下按下那一点离窗口左上角多远。
+    func tabDragBegan(at screenPoint: NSPoint) {
+        runtime?.dragSource = self
+        let frame = window.frame
+        tabGrab = NSSize(width: screenPoint.x - frame.minX, height: frame.maxY - screenPoint.y)
+    }
+
+    /// 拖 tab 结束。没放下、是松开鼠标（按 Esc 取消时 operation 也是 none，当前事件是 keyDown）、
+    /// 落点又不在任何显示着的终端窗口里（含标题栏）时，开新窗口放这个 tab：大小照这个窗口，摆成按下
+    /// 的那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、又不在 tab 条和侧栏上：算取消，
+    /// 滑回原处。最后照 pane 那样按落点补报指针。窗口已经关了时 handle 是 nil，什么也不开。
+    func tabDragEnded(_ tab: UInt64, at screenPoint: NSPoint, dropped: Bool) {
+        defer { dragEnded(at: screenPoint) }
+        let grab = tabGrab ?? NSSize(width: window.frame.width / 2, height: 0)
+        tabGrab = nil
+        guard !dropped, let handle, let runtime, Self.currentEvent()?.type == .leftMouseUp,
+            !runtime.windows.contains(where: {
+                Self.isOnScreen($0.window) && $0.window.frame.contains(screenPoint)
+            })
+        else { return }
+        let frame = Self.tornOffFrame(size: window.frame.size, grab: grab, drop: screenPoint)
+        let screen = NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? window.screen
+        runtime.newWindowFrame = screen.map { Self.fit(frame, in: $0.visibleFrame) } ?? frame
+        kelp_tab_move_to_new_window(handle, tab)
+        runtime.newWindowFrame = nil
+    }
+
+    /// 拖出去的 tab 开的新窗口（收进屏幕之前）：大小 size，按下的那一点（离左上角 grab）落在 drop。
+    static func tornOffFrame(size: NSSize, grab: NSSize, drop: NSPoint) -> NSRect {
+        NSRect(
+            x: drop.x - grab.width, y: drop.y + grab.height - size.height, width: size.width,
+            height: size.height)
+    }
+
+    /// frame 挪进 visible 里，大小不变；比 visible 宽、高时左边、顶边对齐。
+    static func fit(_ frame: NSRect, in visible: NSRect) -> NSRect {
+        var fitted = frame
+        fitted.origin.x = max(min(frame.minX, visible.maxX - frame.width), visible.minX)
+        fitted.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        return fitted
+    }
+}

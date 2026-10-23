@@ -941,7 +941,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 顶部 tab 条（`TabStrip`）注册 `com.kelp.pane`：落点插在中线在它左边的格子后面（0...n，按最后一份快照），插入的位置画一条 2 pt 的竖线（强调色），离开、松手时藏起来。松手调 `TabActions.movePane(pane, index, 来源窗口)`，TWC 调 `kelp_pane_move_to_tab`；来源是别的窗口时把这个窗口设成 key（`Runtime.present`，`makeKeyAndOrderFront`），焦点跟着 pane 走（kelp-f6 定，Rust 不改 key window）。同一个窗口里不用再设。
     - `KELP_CURSOR_OPEN_HAND` 换成 `NSCursor.openHand`。
     - 侧栏（`SidebarTabsController`，dataSource 的两个方法写在 `PaneDrag.swift` 里）注册 `com.kelp.pane`，同样只收本进程开的拖动。只插在两行之间（`.above`，行号 0...n，和 tab 条的格子号一样），行号和 tab 条一样按落点算：中线在落点上面的行有几个（`dropIndex(at:)`）。NSTableView 提议的行和 `.on`、`.above` 都不用（对整张表提议 `.on` 时 row 是 -1，ac9 指出），validate 时按落点改成 `setDropRow(_:dropOperation: .above)`，插入线由 NSTableView 画在那里。松手时按落点再算一次，不用 acceptDrop 的 row：最后一次 validate 之后可能来了新快照（ac9 指出）。【实测】假拖动里 validate 之后列表重载，交给 acceptDrop 的 row 变成 0，用它会插到最前面。最后一行下面的空白、空列表都插在最后。松手调同一个 `TabActions.movePane`，后面和 tab 条一样。
-    - 拖动期间 `Runtime.paneDragSource` 留着来源窗口的控制器，拖动结束时放掉：SDK 头文件没写拖动会话会不会留着来源（ac9 查的），而拖动途中窗口可能关掉。走得到的路径：拖动途中同一个 tab 里别的 pane 退出了，被拖的 pane 成了唯一的一个，松手时整个 tab 挪走，源窗口空了收到 `CLOSE_WINDOW`。窗口关了以后 handle 是 nil，拖动结束时不再报移动和离开。
+    - 拖动期间 `Runtime.dragSource` 留着来源窗口的控制器，拖动结束时放掉：SDK 头文件没写拖动会话会不会留着来源（ac9 查的），而拖动途中窗口可能关掉。走得到的路径：拖动途中同一个 tab 里别的 pane 退出了，被拖的 pane 成了唯一的一个，松手时整个 tab 挪走，源窗口空了收到 `CLOSE_WINDOW`。窗口关了以后 handle 是 nil，拖动结束时不再报移动和离开。
     - 拖动结束时按落点上最上面的窗口补报（`NSWindow.windowNumber(at:belowWindowWithWindowNumber:)`）：是自己，在 view 里报移动、在外面报离开；是别的终端窗口，自己报离开，再让那个窗口按落点报一次（它的分隔线、抓手、链接上的光标当场就对，不用等用户动鼠标）；都不是，只报离开。两个窗口叠着、松在盖住它的窗口上时，自己报移动会让 Rust 按被盖住的抓手、分隔线改全局光标（ac9 指出的）。
     - 限制：tab 多到放不下时，拖到 tab 条两端不会自动滚动，要先滚到想放的地方。和 4a-4 的拖动排序一起做。
     - pasteboard 只放 `com.kelp.pane`（内容是 pane id），不顺带放 `.string`：【事实，kelp-d9】终端 view 注册了 `.fileURL` 和 `.string` 的拖放，带了 `.string` 落在终端上会把 pane id 当文字粘进去。
@@ -954,7 +954,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
       - `RuntimeTests.testAPaneDraggedOntoATabStripBecomesATab`（真库、真 zsh、Native）：分屏以后指针移到 pane 顶边，光标是张开的手；按下时开拖动会话（换掉了 `beginDraggingSession` 和 `currentEvent`，不真的拖），pasteboard 里是 pane 编号，来源是这个窗口，图像在指针下面，拖动期间 Runtime 留着这个窗口、结束时放掉；当前事件不是这个窗口里的左键按下（别的窗口的、右键的）时不开；只在 app 里能放；拖动结束时在 view 里报移动（落在分隔线上，光标变成左右拖的），在 view 外报离开（光标回到箭头），在顶边上面 2 pt 也算外面（抓手的命中区伸出顶边 3 pt，报移动的话光标会停在张开的手上），被别的窗口盖住的地方也报离开，盖着的是另一个终端窗口时由那个窗口报移动（落在它的分隔线上，光标当场是左右拖的）；放到同一个窗口的 tab 条上变成第二个 tab，窗口不用再设成 key；放到另一个窗口，那个窗口设成 key；两个 pane 都挪走以后原来的窗口收到 `CLOSE_WINDOW` 关掉，之后拖动才结束也不出事。
     - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
-- 4a-6 续：tab 挪到别的窗口、拖出窗口开新窗口（计划和 ABI 13，kelp-d9 起草，kelp-e2 对齐过，kelp-f6 定了（2026-10-23）。Rust 侧先合，Swift 侧后合）。
+- 4a-6 续：tab 挪到别的窗口、拖出窗口开新窗口（计划和 ABI 13，kelp-d9 起草，kelp-e2 对齐过，kelp-f6 定了（2026-10-23）。Rust 侧【已做】，cbab29d7；Swift 侧【已做】，kelp-e2，dev/kelp-abi13-swift）。
   - 已经有的（【读源码】4b 第 2 步，`session.rs`）：`Session::move_tab(tab, dst, index)` 跨窗口挪 tab，清掉源窗口里跟它有关的状态，源窗口空了走 `close_window`；`Seed::Tab(tab)` 和 `Session::move_tab_to_new_window(tab)` 登记 seed、发 `NEW_WINDOW`，新窗口第一次定下网格时（`fill_new_window`）把 tab 挪过去。缺的是 ABI、Native 和正在关的窗口的检查，以及下面两个漏洞。
   - ABI 13：
     ```c
@@ -998,6 +998,30 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 源窗口在拖动中途关掉：tab 拖进别的窗口、源窗口拆空时，`CLOSE_WINDOW` 在 drop 的那次调用里派发，之后 AppKit 才把 endedAt 交给来源（源窗口的 tab 条）。Swift 那边 handle 是 nil 就跳过，pane 已经这样做了。Rust 不用改。
     - 唯一的 tab：Swift 这时拖 tab 格子就是拖窗口（4a-3），侧栏只有一行时也不发起拖动；Rust 再挡一道。
     - 拖动结束照 pane 那样补一次 `kelp_window_mouse_move` 或 `kelp_window_mouse_exit`。
+  - Swift 侧的做法（【已做】，`macos/KelpShell/TabDrag.swift`）：
+    - 顶部 tab 条：在格子上按下再拖过阈值，有多个 tab 时开拖动会话（`TabStrip.drag(_:from:)`，来源是 tab 条），只有一个时照旧拖窗口。图像和 pane 的一样，是写着标题的圆角块，宽度是格子的宽（夹到 80–240 pt），中间在指针下面。按下仍然选中 tab，所以拖的总是活动 tab；同一个窗口里排序时活动 tab 不变，松手后还是它。
+    - 侧栏：NSTableView 自己开会话。`pasteboardWriterForRow` 只在有多个 tab 时给，只有一行时拖不动；图像是那一行。能放的操作在 loadView 里设：app 里 `.move`，app 外 `[]`。
+    - 接收：顶部 tab 条和侧栏共用 `TabBarDrop`（本进程的 pane 或 tab），落点的算法和 pane 一样。tab 走 `TabActions.moveTab` → `kelp_tab_move_to_window`。只认本进程开的拖动（draggingSource 不是 nil），不看来源是什么类型：NSTableView 拖动时来源是不是表格本身，SDK 头文件里没写。是不是从别的窗口拖来的，挪之前按 Swift 这边的快照判断：tab 不在这个窗口的快照里，就是别的窗口拖来的，挪完把这个窗口设成 key（`Runtime.present`）。
+    - 开始拖（`TabActions.tabDragBegan`）：`Runtime.dragSource`（原来的 `paneDragSource`）留着源窗口的控制器，到拖动结束为止；同时记下按下的点离窗口左上角多远。侧栏用的是 `willBeginAt` 给的点，【待验证】这个点是不是按下的位置，Apple 的文档没写清楚。
+    - 拖动结束（`TabActions.tabDragEnded` → `TerminalWindowController.tabDragEnded`）：三个条件都满足才开新窗口：没放下（operation 是 none）；当前事件是 leftMouseUp；落点不在任何显示着的终端窗口的 frame 里。新窗口的 frame：大小照源窗口，摆成按下的那一点正好落在松手的地方，再收进落点所在那块屏幕的 visibleFrame（`fit`），在 `kelp_tab_move_to_new_window` 这次调用期间放在 `Runtime.newWindowFrame` 里。`NEW_WINDOW` 在调用里同步派发，取走这个 frame 带到下一轮；`openNewWindow(seed:frame:)` 照它摆，不错开，再照常 present。最后照 pane 那样按落点补报指针（`dragEnded(at:)`，原来的 `paneDragEnded`）。源窗口已经关了时 handle 是 nil，什么也不开。
+    - 限制：
+      - 拖到 tab 条两端不会自动滚动，和 pane 一样。
+      - 松手到新窗口出来之间（几十毫秒）tab 还显示在原窗口里，按定稿不藏。
+      - 只剩一个 tab 的窗口，从 tab 栏上拖不出它，所以没法靠拖 tab 把两个窗口合并。Rust 支持这样做，`RuntimeTests` 直接调 `moveTab` 测过。
+    - 测试：
+      - `TabDragTests`：
+        - 多个 tab 时拖格子开会话：来源、按下的事件、pasteboard 里只有 `com.kelp.tab`、图像在指针下面、告诉窗口控制器按下的屏幕坐标、一次按下只开一次；会话没开时不报开始拖。
+        - 拖动结束交给窗口控制器：带上 tab、松手的点、放下了没有；pasteboard 里没有 tab 时不交。
+        - 侧栏：多行时能拖，只有一行、行号不对时不拖。
+        - tab 条和侧栏收本进程的 tab，插在落点，别的进程的不收，pane 照旧。
+        - `fit` 的几种情况。
+      - `TabStripTests.testDraggingTheOnlyCellMovesTheWindow`：只有一个 tab 时拖格子拖窗口。
+      - `RuntimeTests.testATabMovesBetweenWindowsAndOutToANewOne`（真库、真 zsh、Native），依次是：
+        - 同一个窗口里排序：活动 tab 不变，不设 key；
+        - 拖进另一个窗口：成为那里的活动 tab，那个窗口设成 key；
+        - 不开新窗口的三种情况：Esc（currentEvent 是合成的 keyDown）、放下了、落在显示着的终端窗口里；
+        - 拖出所有窗口：开新窗口，frame 按落点、大小照源窗口，设成 key，tab 挪进去；
+        - 源窗口被拖空收到 `CLOSE_WINDOW`，之后拖动才结束：不出事，不开窗口。
   - 测试计划：
     - appcore：tab 在两个窗口之间挪，index 的各种落点；同一个窗口里等于排序；目标窗口正在关、Drawn、tab 不认识时不动；拖出窗口发 `NEW_WINDOW`，新窗口 attach 后 tab 过去、原窗口空了发 `CLOSE_WINDOW`；`drop_seed` 和过期后 tab 不动；同一个 tab 拖两次只开一个窗口；新窗口出来之前 tab 被拖进第三个窗口，新窗口开 home 的 tab、不抢；唯一的 tab 不开窗口；挪过去以后焦点上报各一次。
     - kelp-ffi：经 C ABI 走一遍跨窗口挪 tab 和拖出开新窗口（窗口在 `NEW_WINDOW` 之后由测试自己 `kelp_window_new`，带回 seed），在 `CLOSE_WINDOW` 的回调里 free 源窗口，之后不再有带它的 ud 的效果。
@@ -1723,6 +1747,17 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 另开一个 tab 跑 `sleep 3; exit`，在它退出之前开始拖 pane，停在侧栏的两行之间不动；它退出、列表少一行以后再松手：pane 落在按新列表算的位置（指针下面那两行之间），不是按旧列表差一格的地方。记下插入线在列表变了以后、动鼠标之前画在哪。
   - 拖到侧栏第一行上面那段空白（红绿灯下面、列表上面）：记下收不收、有没有插入线；收的话 pane 变成第一个 tab。
   - pane 的抓手在 Drawn 模式下（不加 `-KelpNativeChrome YES`）不出现；Shell 菜单的 Move Pane to New Tab 两种模式都能用。
+- 拖 tab（4a-6 续，ABI 13，Native）：
+  - 一个窗口开三个 tab（顶部 tab 条）。把第一个 tab 拖到最后一个后面再松手：拖动时竖线跟着走，松手后顺序变了。被拖的 tab 按下时已经选中，松手后还是活动 tab，键盘在它里面。
+  - 只剩一个 tab 时按住格子拖：拖的是窗口，和以前一样。
+  - 开两个窗口，在 A 的一个 tab 里跑 `top`，把这个 tab 拖到 B 的 tab 条上：tab 插到 B 的那个位置，成为活动 tab；B 到前面、成为 key，直接能打字；`top` 一直在跑，没有重启；A 剩下的 tab 照常。
+  - 把一个 tab 拖到所有窗口外面（桌面上）再松手：开出一个新窗口，按下的那一点（tab 上抓住的地方）落在松手的位置附近，大小和原窗口一样。新窗口成为 key，tab 在里面，程序没中断；原窗口少了这个 tab。
+  - 拖到屏幕边上、一半在屏幕外的地方松手：新窗口整个在屏幕里。两块屏时拖到另一块屏上：新窗口开在那块屏上。
+  - 拖到别的 app 的窗口上松手：也开新窗口，和 Safari 一样。
+  - 拖到窗口外面时按 Esc：取消，图像滑回去，不开窗口。【待验证】Esc 取消时 NSApp.currentEvent 是不是 keyDown：要是开出了新窗口，说明不是，记下来。
+  - 拖到 Kelp 窗口的终端区上松手：滑回原处，不开窗口，tab 不动。
+  - 在配置里把 tab 放到左边，把上面的排序、拖进别的窗口（侧栏或顶部 tab 条都试）、拖出去开新窗口在侧栏上再做一遍；侧栏只有一行时拖不动。拖出去开的新窗口，抓住的那一行落在松手的位置附近（【待验证】侧栏用的是 `willBeginAt` 的点，偏了的话记下偏了多少）。
+  - 拖完不动鼠标：光标和所在位置相符，不停在张开的手或左右箭头上。
 - 多窗口（第 4b 阶段第 3 步）：
   - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window。原来窗口的活动 pane 在 home 时，新窗口的 tab 也在 home。
   - 在第一个窗口里 `cd /tmp` 以后按 ⌘N：新窗口的 tab 在 /tmp（`pwd` 可能显示 `/private/tmp`，记下实际显示的）。工作目录从发出命令的那个窗口的活动 pane 取（第 2 节；【复查 ac9 读源码】`session.rs:1998-2006`，取不到时用 HOME）。

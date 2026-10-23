@@ -46,9 +46,11 @@ struct PaneDrag: Equatable {
     }
 
     /// 拖动图像：tab 那么大的一块，写着 pane 的标题，中间在指针下面。
-    var image: NSImage {
-        let size = NSSize(width: min(max(rect.width, 80), 240), height: 28)
-        let title = self.title
+    var image: NSImage { Self.image(title: title, width: rect.width) }
+
+    /// 拖动图像：宽 width（夹到 80–240 pt）、高 28 pt 的圆角块，写着 title。拖 tab 也用它。
+    static func image(title: String, width: CGFloat) -> NSImage {
+        let size = NSSize(width: min(max(width, 80), 240), height: 28)
         return NSImage(size: size, flipped: false) { bounds in
             NSColor.windowBackgroundColor.withAlphaComponent(0.9).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
@@ -72,8 +74,11 @@ struct PaneDrag: Equatable {
 extension TerminalWindowController: NSDraggingSource {
     /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
     static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    /// 开拖动会话，开了返回 true。测试换成记录调用：真的拖动要等真的鼠标松开。
+    /// 开拖动会话，开了返回 true。测试换成记录调用：真的拖动要等真的鼠标松开。窗口不显示时不开：
+    /// 用户只能在显示着的窗口里拖；测试的窗口都不显示，忘了换掉时也开不出真的会话（【实测】开出来
+    /// 以后 xctest 停在 NSCoreDragManager 里等真的鼠标松开）。
     static var beginDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Bool = {
+        guard $0.window?.isVisible == true else { return false }
         let session = $0.beginDraggingSession(with: $1, event: $2, source: $3)
         session.animatesToStartingPositionsOnCancelOrFail = true
         return true
@@ -86,11 +91,11 @@ extension TerminalWindowController: NSDraggingSource {
     func draggingSession(
         _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
-        Self.paneDragOperations(context)
+        Self.dragOperations(context)
     }
 
-    /// 只在 app 里能放：拖到 Finder、别的 app 上不行，松手就取消。
-    static func paneDragOperations(_ context: NSDraggingContext) -> NSDragOperation {
+    /// 只在 app 里能放：拖到 Finder、别的 app 上不行，松手就取消（pane）或开新窗口（tab，TabDrag.swift）。
+    static func dragOperations(_ context: NSDraggingContext) -> NSDragOperation {
         context == .withinApplication ? .move : []
     }
 
@@ -102,11 +107,11 @@ extension TerminalWindowController: NSDraggingSource {
     func draggingSession(
         _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
     ) {
-        paneDragEnded(at: screenPoint)
+        dragEnded(at: screenPoint)
     }
 
-    func paneDragEnded(at screenPoint: NSPoint) {
-        if runtime?.paneDragSource === self { runtime?.paneDragSource = nil }
+    func dragEnded(at screenPoint: NSPoint) {
+        if runtime?.dragSource === self { runtime?.dragSource = nil }
         let number = Self.windowNumberAt(screenPoint)
         let top =
             number == window.windowNumber
@@ -139,7 +144,7 @@ extension TerminalWindowController: NSDraggingSource {
             width: image.size.width, height: image.size.height)
         let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         item.setDraggingFrame(frame, contents: image)
-        if Self.beginDraggingSession(view, [item], event, self) { runtime?.paneDragSource = self }
+        if Self.beginDraggingSession(view, [item], event, self) { runtime?.dragSource = self }
     }
 }
 
@@ -156,13 +161,13 @@ extension SidebarTabsController {
         dropIndex(at: table.convert(info.draggingLocation, from: nil).y)
     }
 
-    /// 只收本进程拖出来的 pane。NSTableView 提议的行和 .on、.above 都不用（整张表的 .on 是 -1），
-    /// 按落点重算，插入线画在那里。
+    /// 只收本进程拖出来的 pane 和 tab（TabBarDrop）。NSTableView 提议的行和 .on、.above 都不用（整张
+    /// 表的 .on 是 -1），按落点重算，插入线画在那里。
     func tableView(
         _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
         proposedDropOperation dropOperation: NSTableView.DropOperation
     ) -> NSDragOperation {
-        guard PaneDrag.pane(in: info) != nil else { return [] }
+        guard TabBarDrop(info) != nil else { return [] }
         tableView.setDropRow(dropIndex(info), dropOperation: .above)
         return .move
     }
@@ -172,8 +177,8 @@ extension SidebarTabsController {
         _ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
         dropOperation: NSTableView.DropOperation
     ) -> Bool {
-        guard let (pane, from) = PaneDrag.pane(in: info) else { return false }
-        actions.movePane(pane, dropIndex(info), from)
+        guard let drop = TabBarDrop(info) else { return false }
+        drop.perform(actions, at: dropIndex(info))
         return true
     }
 }

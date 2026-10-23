@@ -1,7 +1,7 @@
 // 侧栏里的 tab 列表（第 4a-2 批，docs/design/macos-shell.md §3.6 第 4a 阶段）：按 TABS_CHANGED 的快照
 // 整份替换，点 tab 选中，× 和中键关闭。拖动排序、改名、右键菜单是 4a-4；+ 在 toolbar 里（4a-3）。
-// 拖放：收本进程拖出来的 pane（4a-6，PaneDrag.swift），插在两行之间变成新 tab。以后还要收拖进来的 tab，
-// 注册拖动类型时别写死成只有 pane 的。
+// 拖放（4a-6）：收本进程拖出来的 pane 和 tab，插在两行之间（PaneDrag.swift）；有多个 tab 时一行能
+// 拖出去（排序、拖进别的窗口、拖出窗口开新窗口，TabDrag.swift）。
 // 一行的排法照 kelp-app.md §6.4：标题从左边开始，状态图标在 × 左边、位置固定。
 
 import AppKit
@@ -42,7 +42,9 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
             return tabs[row].id
         }
         table.middleClicked = { [weak self] id in self?.actions.close(id) }
-        table.registerForDraggedTypes([PaneDrag.type])
+        table.registerForDraggedTypes([PaneDrag.type, TabDrag.type])
+        table.setDraggingSourceOperationMask(.move, forLocal: true)
+        table.setDraggingSourceOperationMask([], forLocal: false)
         table.setAccessibilityLabel("Tabs")
 
         let scroll = NSScrollView()

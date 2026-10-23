@@ -79,7 +79,7 @@ struct TabSnapshot: Equatable {
 }
 
 /// Swift 调回 Rust 的 tab 操作（kelp_tab_*，都在主线程）。TerminalWindowController 接到它的窗口上，
-/// 测试换成记录调用的闭包。4a-4 再加 move、rename、contextMenu、barContextMenu。
+/// 测试换成记录调用的闭包。4a-4 再加 rename、contextMenu、barContextMenu。
 struct TabActions {
     /// 点了 tab：kelp_tab_select。
     var select: @MainActor (UInt64) -> Void = { _ in }
@@ -90,4 +90,12 @@ struct TabActions {
     /// pane 拖到 tab 栏上松手：kelp_pane_move_to_tab。参数是 pane、插到哪一格（按最后一份快照，
     /// 0...n）、从哪个窗口拖来的。
     var movePane: @MainActor (UInt64, Int, NSWindow) -> Void = { _, _, _ in }
+    /// tab 拖到 tab 栏上松手：kelp_tab_move_to_window。参数是 tab、插到哪一格（按最后一份快照，
+    /// 0...n）。tab 可以在别的窗口里，同一个窗口里就是排序。
+    var moveTab: @MainActor (UInt64, Int) -> Void = { _, _ in }
+    /// 开始拖 tab：参数是按下那一点的屏幕坐标。
+    var tabDragBegan: @MainActor (NSPoint) -> Void = { _ in }
+    /// 拖 tab 结束：参数是 tab、松手的屏幕坐标、放下了没有（operation 不是 none）。没放下时可能开
+    /// 新窗口放它（kelp_tab_move_to_new_window，TabDrag.swift）。
+    var tabDragEnded: @MainActor (UInt64, NSPoint, Bool) -> Void = { _, _, _ in }
 }
