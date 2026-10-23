@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use kelp_core::{ClearOutcome, GridSize, KeyEvent, RenderSnapshot, TerminalCore};
 use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
@@ -19,19 +19,36 @@ use log::warn;
 
 pub type SharedCore = Arc<FairMutex<Box<dyn TerminalCore>>>;
 
-/// 合并 PTY 线程的重复唤醒：主线程处理之前，同一个 pane 只发一次（设计草案 §1.3）。
+/// 合并 PTY 线程的重复唤醒：主线程 [`reset`](Self::reset) 之前，同一个 pane 只发一次（设计草案
+/// §1.3）。主线程要画这个 pane 时一直拿到那一帧开画（`Session` 的 `hold_wakeup`），期间的输出
+/// 那一帧会一起取到，不用再唤醒；这期间有没有新输出也记下来，`reset` 时返回。
 #[derive(Clone, Debug, Default)]
-pub struct WakeupGate(Arc<AtomicBool>);
+pub struct WakeupGate(Arc<AtomicU8>);
+
+/// [`WakeupGate`] 的状态：没发唤醒；发了；发了以后又有新内容。
+const GATE_CLEAR: u8 = 0;
+const GATE_SENT: u8 = 1;
+const GATE_MORE: u8 = 2;
 
 impl WakeupGate {
     /// PTY 线程调用：返回 true 表示这次需要真的发出唤醒。
     pub fn arm(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+        // 闭包总是返回 Some，结果总是 Ok(之前的状态)
+        let prev = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                Some(if s == GATE_CLEAR {
+                    GATE_SENT
+                } else {
+                    GATE_MORE
+                })
+            });
+        prev == Ok(GATE_CLEAR)
     }
 
-    /// 主线程处理唤醒时调用，之后的新内容会再次唤醒。
-    pub fn reset(&self) {
-        self.0.store(false, Ordering::Release);
+    /// 主线程调用，之后的新内容会再次唤醒。返回发出唤醒以后、放开之前有没有过新内容。
+    pub fn reset(&self) -> bool {
+        self.0.swap(GATE_CLEAR, Ordering::AcqRel) == GATE_MORE
     }
 }
 
@@ -757,6 +774,17 @@ impl Pane {
         self.prepare_draw(blink_on);
         self.view.set_text_blink_on(text_on);
         frame.pane(&mut self.view, &mut self.snapshot.borrow_mut(), rect);
+    }
+
+    /// pane 换到别的窗口以后调。每个窗口有自己的渲染器和 GpuContext（各是一个 device），
+    /// `view` 里的 GPU 缓冲是原来窗口的 device 建的，新窗口拿去用 wgpu 会 panic。`view` 只在
+    /// 行列数变了时重建缓冲（渲染器的代际变了只重写内容），挡不住。换一个空的 view，下一帧在
+    /// 新窗口里整个重建。悬停的链接照原样交给新的 view（Session 的 `set_hover` 只在变了时设）；
+    /// 组字在挪之前已经取消，焦点和闪烁每一帧都会重新设。
+    pub fn moved_to_window(&mut self) {
+        self.view = kelp_render::PaneView::default();
+        self.view
+            .set_hovered_link(self.hovered_link.as_ref().map(|l| l.id));
     }
 
     /// 先刷新快照，再按这一帧的快照决定光标亮灭：反过来的话程序刚打开或关掉闪烁的那一帧
@@ -3512,8 +3540,11 @@ mod tests {
     fn wakeup_gate_coalesces_until_reset() {
         let gate = WakeupGate::default();
         assert!(gate.arm());
+        assert!(!gate.reset(), "nothing came after the wakeup");
+        assert!(gate.arm());
         assert!(!gate.clone().arm());
-        gate.reset();
+        assert!(!gate.arm());
+        assert!(gate.reset(), "more output while held");
         assert!(gate.arm());
     }
 }

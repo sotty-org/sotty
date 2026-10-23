@@ -4,6 +4,7 @@
 
 import AppKit
 import CKelp
+import UserNotifications
 import XCTest
 
 @testable import KelpShell
@@ -1114,6 +1115,104 @@ final class RuntimeTests: XCTestCase {
         strip.cells[1].closeButton.performClick(nil)
         wait("back to one tab") { strip.cells.count == 1 }
         XCTAssertTrue(strip.cells[0] === first)
+    }
+
+    /// AGENT_NOTIFY 效果：发一条通知，带 tab、kind 和 tab 标题。标题在回调里拷下来
+    /// （回调以后改掉原来的字节，通知不变）；kind 不认识的值当 blocked（kelp.h）。
+    func testAnAgentNotifyEffectPostsANotice() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var added: [UNNotificationRequest] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.add = { added.append($0) }
+        func notify(tab: UInt64, kind: UInt8, title: String) {
+            var bytes = Array(title.utf8)
+            bytes.withUnsafeBufferPointer { buf in
+                var effect = kelp_effect_s()
+                effect.tag = KELP_EFFECT_AGENT_NOTIFY.rawValue
+                effect.data.agent_notify = kelp_agent_notify_s(
+                    tab: tab, kind: kind, title: kelp_string_s(ptr: buf.baseAddress, len: buf.count))
+                XCTAssertTrue(controller.handle(effect: effect))
+            }
+            for i in bytes.indices { bytes[i] = UInt8(ascii: "x") }
+        }
+        notify(tab: 7, kind: UInt8(KELP_AGENT_NOTIFY_BLOCKED.rawValue), title: "claude ~/src")
+        notify(tab: 8, kind: UInt8(KELP_AGENT_NOTIFY_DONE.rawValue), title: "codex")
+        notify(tab: 9, kind: 200, title: "")
+
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8", "agent-9"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "codex", "Kelp"])
+        XCTAssertEqual(
+            added.map(\.content.body),
+            ["The agent is waiting for you.", "The agent finished.", "The agent is waiting for you."])
+        XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8, 9])
+    }
+
+    /// 通知跟着 tab 走（真库）。点通知（openNotice）：Kelp 到
+    /// 前台，到各个窗口里找那个 tab 现在在哪，切过去，把那个窗口带到前面；tab 挪到别的窗口以后也找得到。
+    /// tab 挪窗口时不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个 tab，Rust 只发
+    /// CLOSE_WINDOW），关了以后点只到前台。
+    func testNoticesFollowTheirTab() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        var calls: [String] = []
+        runtime.activate = { calls.append("activate") }
+        runtime.present = { window in
+            calls.append("present \(runtime.windows.firstIndex { $0.window === window } ?? -1)")
+        }
+        var removed: [[String]] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.removeDelivered = { removed.append($0) }
+        let chrome = try XCTUnwrap(controller.chromeController)
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", chrome.tabs.tabs.count) { $0 == 1 }
+        let first = try XCTUnwrap(chrome.tabs.tabs.first).id
+        controller.tabActions.new()
+        waitUntil("a second tab, active", (chrome.tabs.tabs.count, chrome.tabs.active)) {
+            $0.0 == 2 && $0.1 != first
+        }
+        let second = try XCTUnwrap(chrome.tabs.active)
+
+        runtime.notifyAgent(tab: first, kind: .blocked, title: "first")
+        runtime.notifyAgent(tab: second, kind: .done, title: "second")
+        runtime.openNotice(tab: first)
+        waitUntil("the first tab active", chrome.tabs.active) { $0 == first }
+        XCTAssertEqual(calls, ["activate", "present 0"])
+
+        // 开第二个窗口，把第一个 tab 挪过去。
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        runtime.perform(try commandID(runtime, "New Window"), isRepeat: false)
+        runtime.tick()
+        waitUntil("the new window", runtime.windows.count, timeout: 5) { $0 == 2 }
+        let other = try XCTUnwrap(runtime.windows.last)
+        let otherChrome = try XCTUnwrap(other.chromeController)
+        other.pushGeometry()
+        waitUntil("a tab in the new window", otherChrome.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        other.tabActions.moveTab(first, 0)
+        waitUntil("the first tab moved", (chrome.tabs.tabs.map(\.id), otherChrome.tabs.tabs.map(\.id))) {
+            !$0.0.contains(first) && $0.1.contains(first)
+        }
+        // 清不清在下一轮才定：等的是什么都没发生，转满这段时间。
+        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [], "a moved tab keeps its notice")
+
+        calls = []
+        runtime.openNotice(tab: first)
+        waitUntil("the moved tab active", otherChrome.tabs.active) { $0 == first }
+        XCTAssertEqual(calls, ["activate", "present 1"])
+
+        controller.tabActions.close(second)
+        waitUntil("the closed tab's notice cleared", removed) { $0 == [[AgentNotice.identifier(second)]] }
+        XCTAssertEqual(runtime.windows.count, 1, "closing the last tab closed its window")
+        calls = []
+        runtime.openNotice(tab: second)
+        XCTAssertEqual(calls, ["activate"], "a closed tab only brings Kelp forward")
     }
 
     /// 原生 tab 栏的右键菜单和改名接上真库：右键 tab，Rust 发 anchor 为 SAVED 的 POPUP_MENU，下一轮
