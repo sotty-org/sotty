@@ -1056,6 +1056,49 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(strip.cells[0] === first)
     }
 
+    /// 点 agent 通知（openNotice）：Kelp 到前台，切到那个 tab，窗口带到前面。窗口号对不上（窗口关了）
+    /// 时只到前台。真库，Native（kelp_tab_select 只管原生 tab 栏）。
+    func testOpeningANoticeSelectsItsTab() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        var calls: [String] = []
+        runtime.activate = { calls.append("activate") }
+        runtime.present = { calls.append("present \($0 === controller.window)") }
+        let chrome = try XCTUnwrap(controller.chromeController)
+        controller.pushGeometry()
+        runtime.start()
+        // 超时就失败，报在等什么、最后看到的值。
+        func wait(_ what: String, _ value: () -> Any, until done: () -> Bool) {
+            let by = Date(timeIntervalSinceNow: 10)
+            while !done() && Date() < by {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+            if !done() { XCTFail("timed out waiting for \(what); last seen: \(value())") }
+        }
+        wait("the first tab", { chrome.tabs.tabs.count }) { chrome.tabs.tabs.count == 1 }
+        let first = try XCTUnwrap(chrome.tabs.tabs.first).id
+        controller.tabActions.new()
+        wait("a second tab, active", { chrome.tabs.active as Any }) {
+            chrome.tabs.tabs.count == 2 && chrome.tabs.active != first
+        }
+
+        let number = controller.window.windowNumber
+        XCTAssertGreaterThan(number, 0)
+        runtime.openNotice(window: number, tab: first)
+        wait("the first tab active", { chrome.tabs.active as Any }) { chrome.tabs.active == first }
+        XCTAssertEqual(calls, ["activate", "present true"])
+
+        calls = []
+        runtime.openNotice(window: number + 1_000_000, tab: first)
+        XCTAssertEqual(calls, ["activate"])
+    }
+
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回
     /// 不透明、撤掉模糊；Drawn 要等进去以后。进出全屏失败时按 styleMask 重推。
     func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {

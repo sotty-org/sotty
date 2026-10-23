@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         self.runtime = runtime
+        // 点通知启动或激活时 delegate 要已经在了：在启动完成前设。
+        runtime.notifications.install()
         guard let spec = runtime.menuSpec() else {
             launchFailure = "The core library gave a menu bar Kelp can't read."
             return

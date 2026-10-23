@@ -7,7 +7,7 @@ import XCTest
 @testable import KelpShell
 
 extension Runtime {
-    /// 测试里建的 Runtime 都调：present、activate、requestAttention、openTextEditor 换成什么也不做，
+    /// 测试里建的 Runtime 都调：present、activate、requestAttention、openTextEditor、系统通知换成什么也不做，
     /// 设置窗口不显示，host 的剪贴板回调改用测试自己的剪贴板。要断言调用的用例在这之后再换成记录的。
     /// terminate 不换：退出的是 xctest 自己，不碰用户，用例也会当场失败。
     func silenceForTests() {
@@ -15,6 +15,9 @@ extension Runtime {
         activate = {}
         requestAttention = {}
         openTextEditor = { _ in }
+        notifications.authorization = { _ in }
+        notifications.requestAuthorization = { _ in }
+        notifications.add = { _ in }
         settings.showsWindow = false
         Clipboard.host = TestPasteboard.shared.board
     }

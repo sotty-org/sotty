@@ -39,6 +39,8 @@ final class Runtime {
         workspace.open(
             [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
     }
+    /// agent 的系统通知（AgentNotifications.swift）。点通知走 openNotice。
+    let notifications = AgentNotifications()
     /// 正在拖 pane 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag）。
     var paneDragSource: TerminalWindowController?
     /// kelp_window_new。测试换成返回 NULL 的，走建窗口失败那条路。
@@ -61,6 +63,7 @@ final class Runtime {
             MainActor.assumeIsolated { self?.tick() }
         }
         context.runtime = self
+        notifications.open = { [weak self] in self?.openNotice(window: $0, tab: $1) }
 
         var host = Self.host
         let app = argvJSON.withCString { argv in
@@ -260,6 +263,25 @@ final class Runtime {
         case KELP_TERMINATE_LATER: return .terminateLater
         default: return .terminateNow
         }
+    }
+
+    // MARK: agent 通知
+
+    /// agent 等人或做完了（AGENT_NOTIFY，Rust 已经按 attention 规则判断过）：发系统通知。
+    func notifyAgent(in controller: TerminalWindowController, tab: UInt64, kind: AgentNotice.Kind, title: String) {
+        notifications.post(
+            AgentNotice(window: controller.window.windowNumber, tab: tab, kind: kind, title: title))
+    }
+
+    /// 点了通知：Kelp 到前台，切到那个 tab，窗口带到前面。窗口已经关了时只到前台；tab 已经关了时
+    /// kelp_tab_select 什么也不做（kelp.h），窗口照样带到前面。
+    func openNotice(window number: Int, tab: UInt64) {
+        activate()
+        guard let controller = windows.first(where: { $0.window.windowNumber == number }),
+            let handle = controller.handle
+        else { return }
+        kelp_tab_select(handle, tab)
+        present(controller.window)
     }
 
     /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。
