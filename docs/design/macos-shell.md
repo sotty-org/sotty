@@ -940,9 +940,9 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 拖动期间 Rust 照常画这个 pane，第一版不变暗。
     - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
-- 4a-6 续：tab 挪到别的窗口、拖出窗口开新窗口（计划和 ABI 13 草案，kelp-d9 起草，kelp-e2 对齐过，2026-10-23；【待定】等 kelp-f6 定。不写代码）。
+- 4a-6 续：tab 挪到别的窗口、拖出窗口开新窗口（计划和 ABI 13，kelp-d9 起草，kelp-e2 对齐过，kelp-f6 定了（2026-10-23）。Rust 侧先合，Swift 侧后合）。
   - 已经有的（【读源码】4b 第 2 步，`session.rs`）：`Session::move_tab(tab, dst, index)` 跨窗口挪 tab，清掉源窗口里跟它有关的状态，源窗口空了走 `close_window`；`Seed::Tab(tab)` 和 `Session::move_tab_to_new_window(tab)` 登记 seed、发 `NEW_WINDOW`，新窗口第一次定下网格时（`fill_new_window`）把 tab 挪过去。缺的是 ABI、Native 和正在关的窗口的检查，以及下面两个漏洞。
-  - ABI 13 草案：
+  - ABI 13：
     ```c
     /* 把 tab 挪到 win 的第 index 格。tab 可以在别的窗口里（TabId 全局唯一）。index 和
      * kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，插在第 index 个 tab
