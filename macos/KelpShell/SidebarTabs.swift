@@ -36,7 +36,11 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.dataSource = self
         table.delegate = self
-        table.middleClicked = { [weak self] row in self?.close(row: row) }
+        table.tabAt = { [weak self] row in
+            guard let tabs = self?.snapshot.tabs, tabs.indices.contains(row) else { return nil }
+            return tabs[row].id
+        }
+        table.middleClicked = { [weak self] id in self?.actions.close(id) }
         table.setAccessibilityLabel("Tabs")
 
         let scroll = NSScrollView()
@@ -93,11 +97,6 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         table.selectRowIndexes(rows, byExtendingSelection: false)
     }
 
-    private func close(row: Int) {
-        guard snapshot.tabs.indices.contains(row) else { return }
-        actions.close(snapshot.tabs[row].id)
-    }
-
     // MARK: NSTableViewDataSource, NSTableViewDelegate
 
     func numberOfRows(in tableView: NSTableView) -> Int { snapshot.tabs.count }
@@ -131,25 +130,26 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
 /// 模式的 tab 栏（在 TerminalView 里）一样：不当第一响应者，点一行切 tab 以后键盘还在终端里；窗口不在
 /// 前面时第一下就切。
 final class SidebarTable: NSTableView {
-    var middleClicked: (Int) -> Void = { _ in }
-    /// 中键按下时的那一行。
-    private var middlePressed: Int?
+    /// 第几行是哪个 tab，行号不对时 nil。
+    var tabAt: (Int) -> UInt64? = { _ in nil }
+    var middleClicked: (UInt64) -> Void = { _ in }
+    /// 中键按下时那一行的 tab。记 id 不记行号：按下和松开之间列表可能变了（比如别的 tab 退出关掉了），
+    /// 行号会指到另一个 tab 上（同 Drawn 模式 session.rs 的 release_click）。
+    private var middlePressed: UInt64?
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func otherMouseDown(with event: NSEvent) {
         guard event.buttonNumber == 2 else { return super.otherMouseDown(with: event) }
-        let row = row(at: convert(event.locationInWindow, from: nil))
-        middlePressed = row >= 0 ? row : nil
+        middlePressed = tabAt(row(at: convert(event.locationInWindow, from: nil)))
     }
 
     override func otherMouseUp(with event: NSEvent) {
         guard event.buttonNumber == 2 else { return super.otherMouseUp(with: event) }
         defer { middlePressed = nil }
-        if let row = middlePressed, row == self.row(at: convert(event.locationInWindow, from: nil)) {
-            middleClicked(row)
-        }
+        let released = tabAt(row(at: convert(event.locationInWindow, from: nil)))
+        if let id = middlePressed, id == released { middleClicked(id) }
     }
 }
 

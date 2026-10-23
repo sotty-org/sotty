@@ -159,6 +159,28 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(calls, ["close 5", "close 9"])
     }
 
+    /// 中键按下以后、松开之前列表变了：按 tab 算，不按行号。在第 2 行（id 3）按下，前面的 id 1 关掉了：
+    /// 在原来的位置松开是 id 4 那一行，不关；移到 id 3 现在的那一行松开，关的是 id 3。
+    func testMiddleClickAcrossASnapshotClosesThePressedTab() throws {
+        let four = TabSnapshot(
+            active: 2, tabs: (1...4).map { TabItem(id: UInt64($0), title: "tab \($0)") })
+        var closed = four
+        closed.tabs.removeFirst()
+        let table = sidebar.table
+
+        show(four)
+        table.otherMouseDown(with: try middle(.otherMouseDown, row: 2))
+        show(closed)
+        table.otherMouseUp(with: try middle(.otherMouseUp, row: 2))
+        XCTAssertEqual(calls, [], "the row under the pointer is another tab now")
+
+        show(four)
+        table.otherMouseDown(with: try middle(.otherMouseDown, row: 2))
+        show(closed)
+        table.otherMouseUp(with: try middle(.otherMouseUp, row: 1))
+        XCTAssertEqual(calls, ["close 3"])
+    }
+
     /// 40 个 tab，一屏放不下。
     func many(active: UInt64) -> TabSnapshot {
         TabSnapshot(active: active, tabs: (0..<40).map { TabItem(id: UInt64($0), title: "tab \($0)") })
