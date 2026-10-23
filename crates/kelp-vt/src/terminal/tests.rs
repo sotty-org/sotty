@@ -2035,6 +2035,19 @@ fn link_gc_keeps_the_link_open_on_the_other_screens_cursor() {
     assert_eq!(link.map(|l| l.uri.to_string()).as_deref(), Some("http://a"));
 }
 
+/// 同上，alt screen 那一侧：在 alt screen 里开着链接用 1049 退出，alt screen 的光标留着它；在主屏登记
+/// 一批新链接触发回收，它也要留着。用户看不到（再进 alt screen 时光标从主屏拷过去），但内部约定要成立。
+#[test]
+fn link_gc_keeps_the_link_open_on_the_alt_screens_cursor() {
+    let mut t = link_term();
+    let mut b = String::from("\x1b[?1049h\x1b]8;;http://alt\x1b\\\x1b[?1049l");
+    for i in 0..5000 {
+        b.push_str(&format!("\x1b]8;;http://p/{i}\x1b\\"));
+    }
+    t.advance(b.as_bytes(), Instant::now());
+    t.check_invariants(true);
+}
+
 /// 回归（M2 修复复查，审查方的 steady 探针）：表被 scrollback 里还在用的链接占满时，放弃最老的那一半
 /// 的可点性，屏幕上的新链接马上能点。
 #[test]
@@ -5079,7 +5092,7 @@ fn margin_split_wide_link_keeps_side_tables_consistent() {
     // 切开的两半成了空的窄格，链接也去掉（差异清单 margin-split-wide-drops-link）。
     let link = |t: &Terminal, row, col| t.hit_test(ViewPoint { row, col }).hyperlink.is_some();
     assert!(link(&t, 0, 0));
-    for (row, col) in [(0, 2), (0, 7), (1, 3)] {
+    for (row, col) in [(0, 2), (0, 7), (1, 3), (1, 6)] {
         assert!(!link(&t, row, col), "({row}, {col}) 还有链接");
     }
 }
