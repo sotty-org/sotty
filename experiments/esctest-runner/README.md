@@ -57,7 +57,7 @@ cargo run --release -- --compare results/kelp results/alacritty
 - **alacritty 引擎**：用 alacritty_terminal 0.26（Apache-2.0，普通依赖）。宿主该答的照 Alacritty app 的做法答：PtyWrite 写回，窗口尺寸按 80×25、格子 10×20 像素答，颜色查询用和 kelp 一样的颜色答；剪贴板读取两边都不答。alacritty 没有 DECRQCRA，靠校验和读屏幕的测试都会超时失败。
 - **结果怎么认**：从 esctest 的日志里读。
   - esctest 报失败、traceback 是 "Should have failed" 的记成 should-have-failed：esctest 的已知问题清单里记着 xterm 这里会失败，被测内核却通过了。不算内核的错，分诊时单独看。
-  - 记成 unfinished 的：esctest 没写结果就退出了（`--one-process` 时一个测试都没跑到，summary.tsv 是空的）；超过 `--test-timeout`（默认 60 s）被 kill；应答写不进 PTY（多半是 EIO，esctest 那一侧已经关了）；`--deadline`（默认 3600 s）到了还没轮到。原因写在 esctest.log 里以 `esctest-runner: ` 开头的行上。有测试没跑完（被 kill、没写结果就退出）或者总时限到了，也先写出 summary.tsv，第三列写 `-`，再以失败退出；只有列测试名的第一轮没跑完时，没有结果可写，直接报错。
+  - 记成 unfinished 的：esctest 没写结果就退出了（`--one-process` 时，如果 esctest 一个测试都没跑到就退出，summary.tsv 是空的）；超过 `--test-timeout`（默认 60 s）被 kill；应答写不进 PTY（多半是 EIO，esctest 那一侧已经关了）；`--deadline`（默认 3600 s）到了还没轮到。原因写在 esctest.log 里以 `esctest-runner: ` 开头的行上。有测试没跑完（被 kill、没写结果就退出）、`--one-process` 时 esctest 没写最后的计数行就退出（后面的测试一行都没有），或者总时限到了，也先写出 summary.tsv，第三列写 `-`，再以失败退出；只有列测试名的第一轮没跑完时，没有结果可写，直接报错。
   - 第一轮认出来的测试名个数要和 esctest 最后一行的计数（passed + known bugs + failed，跳过的算在 known bugs 里）对上，对不上就报错退出，免得漏掉测试。
   - DECRQCRA：运行器在 esctest 的输出里找 `CSI … * y`，找到就在日志里记一行。
 - 没开的 esctest 选项：`--options`（xtermWinopsEnabled、disableWideChars、allowC2Controls）都没给；`--max-vt-level` 用默认的 5。
