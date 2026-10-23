@@ -673,8 +673,13 @@ enum Seed {
 const MAX_SEEDS: usize = 8;
 const SEED_TTL: Duration = Duration::from_secs(10);
 
-/// 退出时最多等多久让 PTY 线程挂断子进程、收完尸（[`Session::shutdown`]）。实测正常 15–19 ms，
-/// 刚开就关的约 130 ms（要等 100 ms 那次补发的 SIGHUP）；子进程不理挂断时等满。
+/// 退出时最多等多久让 PTY 线程挂断子进程、收完尸（[`Session::shutdown`]）。实测（经 C ABI 量
+/// `kelp_app_free` 的耗时，各 10 次）：停在提示符的 p50 13.1 ms，刚 start 就 free 的 p50 14.2 ms，
+/// 不等时都是 0.3–0.4 ms；多出来的大部分是 PTY 线程 drop 里 10 ms 一次的轮询（afb 实测：改成
+/// 1 ms，drop 的 p50 从 14.6 ms 降到 1.57 ms）。直接子进程不理挂断时等满（300–310 ms）。
+///
+/// 【推断】补发 SIGHUP 在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了期限，所以
+/// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。
 const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
 
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
@@ -12295,6 +12300,11 @@ mod tests {
     }
 
     /// 退出时等 PTY 线程收完尸再返回：子进程 150 ms 内不理挂断，shutdown 等到它被挂断为止。
+    ///
+    /// 时间从 ready 文件的 mtime 算，不从测试线程看到它的时刻算：机器忙的时候测试线程可能晚
+    /// 很久才看到，从那时算，正确的实现也会显得"没等"。子进程最早在 mtime 之后 150 ms 才能被
+    /// 挂断，所以 shutdown 返回时离 mtime 至少这么久。代价是测试线程晚到 150 ms 以后，不等的
+    /// 实现也能过，这种情况只在机器很忙时出现。
     #[test]
     #[cfg(unix)]
     fn shutdown_waits_for_the_ptys() {
@@ -12306,18 +12316,22 @@ mod tests {
             "trap '' HUP; : > ready; sleep 0.15; trap - HUP; exec sleep 30",
             Some(dir.path().to_owned()),
         );
+        let ready = dir.path().join("ready");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !dir.path().join("ready").exists() {
+        while !ready.exists() {
             assert!(Instant::now() < deadline, "the shell never started");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let started = Instant::now();
+        let ready_at = std::fs::metadata(&ready).unwrap().modified().unwrap();
         app.shutdown();
-        let took = started.elapsed();
-        assert_eq!(app.ptys.live(), 0, "returned after {took:?}");
+        let took = std::time::SystemTime::now()
+            .duration_since(ready_at)
+            .unwrap_or_default();
+        assert_eq!(app.ptys.live(), 0, "returned {took:?} after ready");
+        // 留 10 ms 给文件时间戳和时钟的误差。
         assert!(
-            took >= Duration::from_millis(100),
-            "returned after {took:?}"
+            took >= Duration::from_millis(140),
+            "returned {took:?} after ready"
         );
     }
 

@@ -419,8 +419,10 @@ const HANGUP_RESEND_MAX: Duration = Duration::from_secs(1);
 // SIGHUP 的程序重复收到也没有作用，不发 SIGKILL。只在 `try_wait` 说子进程还活着时发：没收尸之前
 // 它的 pid 和组号都占着，不会发给别人。
 //
-// 已知限制：app 退出时不等 PTY 线程（`Pane` 的 drop 只发 `Shutdown`，不 join），还在补发的线程
-// 跟着进程一起没了，那之后才出生的 zsh 仍会成为孤儿。
+// app 退出时，kelp-appcore 的 `Session::shutdown` 用 `crate::io::PtyTracker` 等 PTY 线程，最多
+// `PTY_EXIT_WAIT`（300 ms），到期不杀。还在补发的线程跟着进程一起没了，那之后才出生的 zsh 仍会
+// 成为孤儿。【推断】补发在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了等待的期限，
+// 所以退出时大约只能盖住关 master 之后 200 ms 内出生的 zsh。
 impl Drop for Pty {
     fn drop(&mut self) {
         // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。

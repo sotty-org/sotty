@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kelp_term::pty::{self, Options, PtySize};
@@ -17,6 +18,9 @@ const SIZE: PtySize = PtySize {
 
 /// 进程组清空的期限：正常是几十 ms，补发 SIGHUP 的那种约 100 ms。
 const GONE_WITHIN: Duration = Duration::from_secs(3);
+
+/// 进程组 SIGKILL 以后，drop 的线程要在这么久里结束。
+const KILLED_DROP_RETURNS_WITHIN: Duration = Duration::from_secs(5);
 
 /// 进程组里还有没有进程。login 是 setuid 的，kill 0 可能返回 EPERM，也算还在。
 fn group_alive(pgid: i32) -> bool {
@@ -42,6 +46,16 @@ fn env(root: &Path) -> HashMap<String, String> {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_str().unwrap().to_owned()))
     .collect()
+}
+
+/// 线程在 `limit` 内结束了没有。没结束的不 join：drop 改坏了（变异核对）可能永远不返回，
+/// 测试要报失败而不是卡住；线程随测试进程一起结束。
+fn joins_within(thread: &JoinHandle<()>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread.is_finished()
 }
 
 fn temp_root() -> PathBuf {
@@ -79,6 +93,10 @@ fn a_pty_dropped_right_after_spawn_leaves_no_processes() {
             // SAFETY: 只杀这个测试自己起的进程组。
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
+        assert!(
+            joins_within(&dropper, KILLED_DROP_RETURNS_WITHIN),
+            "the drop after {delay_ms} ms did not return"
+        );
         dropper.join().unwrap();
         assert!(!group_alive(pgid), "process group {pgid} survived SIGKILL");
     }
@@ -110,15 +128,15 @@ fn a_child_that_can_only_be_hung_up_late_still_is() {
         let pgid = pty.child().id() as i32;
         // 等 sh 设好 trap：太早 drop 的话，挂断在 trap 之前就到了，测不到补发。
         std::thread::sleep(Duration::from_millis(100));
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let dropper = std::thread::spawn(move || {
-            drop(pty);
-            let _ = done_tx.send(());
-        });
-        let returned = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let dropper = std::thread::spawn(move || drop(pty));
+        let returned = joins_within(&dropper, Duration::from_secs(5));
         if !returned {
             // SAFETY: 只杀这个测试自己起的进程组。
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            assert!(
+                joins_within(&dropper, KILLED_DROP_RETURNS_WITHIN),
+                "the drop did not return after {after_ms} ms, nor after SIGKILL"
+            );
         }
         dropper.join().unwrap();
         assert!(
