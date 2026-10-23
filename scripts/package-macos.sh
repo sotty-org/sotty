@@ -99,8 +99,8 @@ packaged cargo build --release -p kelp-cli
 version=$(cargo pkgid -p kelp-ffi | sed 's/.*[#@]//')
 
 # xcodebuild 每次从头编（只留模块缓存），产物不和 macos-dev.sh 的 target/xcode 混。
-# DEPLOYMENT_POSTPROCESSING：Xcode 先生成 dSYM，再按产品类型去掉符号表（app 全去，framework 留
-# 导出的符号），然后签名。OBJROOT、SYMROOT 显式给的原因见 macos-dev.sh（脚本沙盒和 /private/tmp）。
+# DEPLOYMENT_POSTPROCESSING：Xcode 先生成 dSYM，再去掉 app 主程序的符号表，然后签名；framework
+# 的在下面自己去。OBJROOT、SYMROOT 显式给的原因见 macos-dev.sh（脚本沙盒和 /private/tmp）。
 xbuild="$target/xcode-package"
 rm -rf "$xbuild/Products" "$xbuild/Intermediates"
 xcodebuild -quiet \
@@ -140,6 +140,9 @@ cli="$app/Contents/MacOS/kelp-cli"
 dsymutil "$cli" -o "$tmp/kelp-cli.dSYM" 2>"$tmp/dsymutil.log" ||
     { cat "$tmp/dsymutil.log" >&2; exit 1; }
 strip "$cli"
+# KelpShell.framework：Xcode 不去它的符号表（【推断】它设了 SKIP_INSTALL，不做安装后处理），
+# 这里只去局部符号（-x），导出的符号 app 要用。dSYM 是 Xcode 在这之前生成的，UUID 不变。
+strip -x "$shell"
 
 # dSYM 要和包里的可执行文件对得上（UUID 一样），否则还原不了崩溃的函数名。
 uuid() { dwarfdump --uuid "$1" | awk '{ print $2 }' | sort; }
@@ -187,11 +190,12 @@ done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 
-# ad-hoc 签名。kelp-cli 去了符号表、Resources 里加了许可，所以重签：先签 kelp-cli（标识用固定的
-# bundle id 式名字），再重签整个包（不加 --deep，KelpShell.framework 保留 Xcode 签的名）。不用
-# 证书，不是 Developer ID 签名，也不公证。
+# ad-hoc 签名。kelp-cli 和 framework 去了符号表、Resources 里加了许可，所以重签：由里到外，先签
+# kelp-cli（标识用固定的 bundle id 式名字）和 framework，再签整个包（不加 --deep）。不用证书，
+# 不是 Developer ID 签名，也不公证。
 # 【待 kelp-e2 核对】这里重签以后的签名和 Xcode 直接签的是否等价（entitlements、hardened runtime）。
 codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$cli"
+codesign --force --sign - "$app/Contents/Frameworks/KelpShell.framework"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 
