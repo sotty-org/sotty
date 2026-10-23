@@ -317,7 +317,7 @@ final class TabStripTests: XCTestCase {
         XCTAssertTrue(strip.registeredDraggedTypes.contains(PaneDrag.type))
         show(tabs(3), active: 1)
         let source = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         defer { source.detach() }
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -350,7 +350,7 @@ final class TabStripTests: XCTestCase {
         show(tabs(3), active: 1)
         XCTAssertEqual(strip.cells.map(\.frame.width), [200, 200, 200])
         let source = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         defer { source.detach() }
         source.window.title = "source"
         let board = NSPasteboard.withUniqueName()

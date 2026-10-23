@@ -211,6 +211,7 @@ mod tests {
         Viewport {
             display_offset,
             history,
+            top: 0,
         }
     }
 
