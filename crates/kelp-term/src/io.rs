@@ -44,8 +44,9 @@ pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 /// 每次持锁最多解析的字节数，之后放锁让主线程有机会取快照。
 ///
 /// Kelp: 主线程拿着锁时攒下的积压（最多 [`READ_BUFFER_SIZE`]）也按它分几次持锁解析，每次之间
-/// 公平地放锁。上游一次解析完，一次持锁最多约 1.06 MiB：主线程卡顿 30 ms 之后，那一帧要等
-/// 3.2 ms（render-bench `lock --stall-ms 30`，中位数）；分开以后 0.18 ms（kelp-render.md §9.2）。
+/// 公平地放锁。上游一次解析完，一次持锁最多约 1.06 MiB：主线程卡顿 30 ms 之后那一帧拿锁要等
+/// 约 3 ms，分开以后约 0.2 ms（离屏 render-bench `lock --stall-ms 30`，每次运行里的最大值取 5 次的
+/// 中位数，3.16 → 0.18 ms；测量条件见 kelp-render.md §9.2）。
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 
 /// Kelp: 排着队、还没写进 PTY 的应答最多这么多字节，再来的整批丢掉。
@@ -517,6 +518,9 @@ where
 
     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
         let mut unprocessed = 0;
+        // Kelp: 手上还有没解析的字节时读出了错（Linux 上子进程退出以后读到 EIO）：不再读，把手上的
+        // 解析完再返回这个错误，不丢输出的尾巴。
+        let mut failed = None;
         // Kelp: 一次持锁解析不完的积压（见 [`MAX_LOCKED_READ`]）：放锁让主线程插进来，挪到 buf
         // 开头，下一轮持锁接着解析。
         loop {
@@ -557,6 +561,7 @@ where
                     };
                     let end = (unprocessed + room).min(buf.len());
                     let read = match handler {
+                        _ if failed.is_some() => Ok(0),
                         None if backlog => Ok(0),
                         _ => self.pty.reader().read(&mut buf[unprocessed..end]),
                     };
@@ -570,7 +575,8 @@ where
                                     break;
                                 }
                             }
-                            _ => return Err(err),
+                            _ if unprocessed == 0 => return Err(err),
+                            _ => failed = Some(err),
                         },
                     }
 
@@ -586,7 +592,10 @@ where
                             }
                             let locked = match self.handler.try_lock_unfair() {
                                 // 积压到上限了，或者是上一轮剩下的积压：强制加锁。
-                                None if backlog || unprocessed >= READ_BUFFER_SIZE => {
+                                None if backlog
+                                    || failed.is_some()
+                                    || unprocessed >= READ_BUFFER_SIZE =>
+                                {
                                     self.handler.lock_unfair()
                                 }
                                 None => continue,
@@ -623,6 +632,11 @@ where
                     state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
                 }
                 // Kelp: 还有积压时公平地放掉 lease：排队的主线程直接拿到，不会被我们马上抢回去。
+                // 普通的放锁只唤醒它，我们接着搬积压、再要 lease，可能在它醒来之前就抢到，它再等
+                // 一块。证据是 kelp-render.md §9.2 的 stall30（卡顿之后那一帧最多等 0.18 ms）。
+                // 没有测试：parking_lot 离上一次公平放锁超过一个随机的期限（0–1 ms）时，普通的放锁
+                // 也直接交接（eventual fairness），两者只在亚毫秒的尺度上有区别，测试只能靠调度来
+                // 分，会偶发失败（试过：公平放锁时排队的线程在机器忙时也会漏掉块边界）。
                 drop(handler);
                 if let Some(lease) = lease.filter(|_| !left.is_empty()) {
                     parking_lot::MutexGuard::unlock_fair(lease);
@@ -631,7 +645,7 @@ where
 
             self.dispatch(state);
             if left.is_empty() {
-                return Ok(());
+                return failed.map_or(Ok(()), Err);
             }
             buf.copy_within(left.clone(), 0);
             unprocessed = left.len();
