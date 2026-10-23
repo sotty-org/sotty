@@ -84,7 +84,7 @@ kelp 引擎在 cd859123（dev/kelp-vt-xtsave）上逐测试跑的结果：567 �
 | DECRQMTests | 10 | 按规矩不修（差异清单 decrqm-unimplemented-modes）：没实现、或者只记录不起作用的模式报 0。这 10 个是 KAM、SRM、DECBKM、DECCOLM、DECHCCM、DECHEBM、DECNRCM、DECPEX、DECPFF、DECSCLM |
 | DECICTests、DECDCTests | 12 | 不做：插入、删除列，常用程序不用，libghostty 也没有 |
 | DECBITests、DECFITests | 8 | 不做：back index、forward index，常用程序不用，libghostty 也没有 |
-| DECDSRTests | 9 | 跟 libghostty：打印机、UDK、键盘、locator、数据完整性、多会话这些状态查询不答。DSR 5、6、?6、?996 照常答 |
+| DECDSRTests | 9 | 跟 libghostty：打印机、UDK、键盘、locator、数据完整性、多会话、宏空间（DECMSR）、宏校验和（DECCKSR）这些状态查询不答。DSR 5、6、?6、?996 照常答 |
 | DECRQSSTests | 7 | 跟 libghostty：DECRQSS 只认 `m`、`r`、` q`、`s`，DECSACE、DECSASD、DECSCA、DECSCL、DECSLPP、DECSNLS、DECSSDT 回"不认识" |
 | DECSCLTests | 3 | 不做：DECSCL（设 VT 级别）没实现，libghostty 也没有 |
 | DECSETTests（Allow80To132、DECCOLM、MoreFix），RISTests.test_RIS_ResetDECCOLM | 4 | P2：DECCOLM（80/132 列切换）只记录不起作用，等有程序真的需要再做 |

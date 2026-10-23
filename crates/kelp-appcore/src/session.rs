@@ -387,6 +387,8 @@ struct View {
     status: Option<(Option<String>, Rect, UiColors)>,
     /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
     scroll_ui: UiList,
+    /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
+    handle_ui: UiList,
     /// 上一帧活动 tab 的布局（每帧重算，复用分配），和按它生成的分隔线、失焦变暗
     /// （`split_chrome`，每帧重建）。
     split_layout: Layout,
@@ -472,6 +474,8 @@ struct WindowState {
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
     scrollbar: crate::scrollbar::Scrollbar,
+    /// 显示着抓手的 pane，和指针在不在它的命中区里（[`Session::handle_under`]）。
+    handle: Option<(PaneId, bool)>,
     /// 上一帧的焦点 pane 是哪个、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(PaneId, usize)>,
     /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
@@ -515,6 +519,7 @@ impl WindowState {
             clicks: Default::default(),
             autoscroll_at: None,
             scrollbar: Default::default(),
+            handle: None,
             scroll_seen: None,
             blink: crate::blink::Blink::new(config.cursor.blink, Instant::now()),
             blink_wake_at: None,
@@ -841,6 +846,13 @@ impl CommandState for WindowCommands<'_> {
     fn can_open_tab(&self) -> bool {
         self.win.is_some() || self.session.opens_window_for_new_tab()
     }
+
+    fn pane_count(&self) -> usize {
+        self.win
+            .and_then(|win| self.session.active_tab(win))
+            .and_then(|tab| self.session.panes.tree(tab))
+            .map_or(0, PaneTree::len)
+    }
 }
 
 impl Session {
@@ -947,10 +959,15 @@ impl Session {
         )
     }
 
-    /// 对 `win` 求值的菜单状态（`None` 或者窗口已经不在：没有窗口）。
+    /// 对 `win` 求值的菜单状态（`None`、窗口已经不在或者正在关：没有窗口）。
     pub fn command_state(&self, win: Option<WindowId>) -> impl CommandState + '_ {
-        let win = win.filter(|&win| self.windows.get(win).is_some());
+        let win = win.filter(|&win| self.windows.get(win).is_some_and(|w| !w.closing));
         WindowCommands { session: self, win }
+    }
+
+    /// `win` 正在关（[`Session::close_window`] 之后、前端释放之前）。
+    fn closing(&self, win: WindowId) -> bool {
+        self.windows.get(win).is_some_and(|w| w.closing)
     }
 
     /// 不带窗口的 New Tab 开新窗口：一个终端窗口都没有（都在关也算），前端又能开。
@@ -1033,6 +1050,10 @@ impl Session {
         after: Option<TabId>,
         cwd: Option<std::path::PathBuf>,
     ) {
+        if self.closing(win) {
+            debug!("no tab opened: {win:?} is closing");
+            return;
+        }
         // 生产代码里窗口都有视图（[`WindowState`]），走到这里是调用方给错了窗口。
         let Some(grid) = self.windows.view(win).map(|w| w.grid.current()) else {
             warn!("no tab opened: {win:?} has no view");
@@ -1493,6 +1514,98 @@ impl Session {
         }
     }
 
+    /// Move Pane to New Tab：把焦点 pane 拆出来，插在当前 tab 后面。tab 只有一个 pane 时什么也
+    /// 不做（菜单项灰着，快捷键也走这里）。
+    fn move_pane_out(&mut self, win: WindowId) {
+        let Some(tab) = self.active_tab(win) else {
+            return;
+        };
+        if self.panes.tree(tab).is_none_or(|tree| tree.len() <= 1) {
+            return;
+        }
+        let Some(pane) = self.panes.focused_id(tab) else {
+            return;
+        };
+        let after = self
+            .windows
+            .get(win)
+            .map_or(0, |w| w.tabs.active_index() + 1);
+        self.move_pane_to_tab(win, pane, after);
+    }
+
+    /// 把 `pane` 从它的 tab 里拆出来，成为 `dst` 里的新 tab：插在第 `index` 个 tab 前面，超出时
+    /// 放到最后；新 tab 成为活动 tab，焦点在这个 pane 上（kelp.h 的 kelp_pane_move_to_tab）。
+    /// 它是它的 tab 里唯一的 pane 时，整个 tab 挪过去（[`Session::move_tab`]，index 的算法一样）。
+    /// 拆出来的 pane 不带走 tab 起的名字（两个 tab 同名容易认错），新 tab 用自动标题；整个 tab
+    /// 挪过去时还是同一个 tab，名字留着。
+    ///
+    /// PTY 不重启：[`Panes::close`] 把 pane 交回来，再放进新 tab。原来的 tab 照关 pane 的规矩
+    /// 处理：焦点交给相邻的 pane，组字、手势、针对它的确认、拖着的分隔线结束掉。
+    fn move_pane_to_tab(&mut self, dst: WindowId, pane: PaneId, index: usize) {
+        let Some(tab) = self.panes.tab_of(pane) else {
+            debug!("{pane:?} is not in any tab; not moved");
+            return;
+        };
+        if self.panes.tree(tab).is_none_or(|tree| tree.len() <= 1) {
+            self.move_tab(tab, dst, index);
+            return;
+        }
+        let Some(src) = self.windows.of_tab(tab) else {
+            debug!("{tab:?} is not in any window; {pane:?} not moved");
+            return;
+        };
+        if self.windows.view(dst).is_none() {
+            debug!("{dst:?} has no view; {pane:?} not moved");
+            return;
+        }
+        let previous = self.panes.focused_id(tab);
+        let was_active = self.active_tab(src) == Some(tab);
+        self.cancel_composition_of(pane);
+        if previous == Some(pane) && was_active {
+            self.end_mouse_gesture(src, Some(pane));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.windows.view_mut(src) {
+            let (dropped, effects) = w.sheets.pane_closed(pane);
+            self.effects.push_sheets(w.id, effects);
+            if let Some(pending) = dropped {
+                debug!("dropped {pending:?}: its pane moved to a new tab");
+            }
+        }
+        if self
+            .windows
+            .get(src)
+            .is_some_and(|w| w.split_drag.is_some_and(|d| d.tab == tab))
+        {
+            self.end_split_drag(src);
+        }
+        let (_, Some(mut moved)) = self.panes.close(pane) else {
+            return;
+        };
+        moved.set_custom_title(None);
+        // 同一个窗口里从活动 tab 拆出来时，原来的 tab 接着就退到后面：不给接过焦点的 pane 报
+        // 获得焦点（Pane::focus 每次都报给程序，不看状态），切 tab 时也不报它失去焦点。
+        let stays_in_front = src != dst || !was_active;
+        if stays_in_front {
+            self.pane_focus_changed(tab, previous);
+        }
+        self.panes_relaid(src);
+        let new_tab = self.tab_ids.alloc();
+        let Some(ws) = self.windows.get_mut(dst) else {
+            return;
+        };
+        let before = if !stays_in_front && previous == Some(pane) {
+            None
+        } else {
+            ws.tabs.active()
+        };
+        ws.tabs.insert(index, new_tab);
+        self.panes.add_tab(new_tab, pane, moved);
+        info!("moved {pane:?} from {tab:?} in {src:?} to a new {new_tab:?} in {dst:?}");
+        self.panes_relaid(dst);
+        self.tab_switched(dst, before);
+    }
+
     /// 改 `win` 的 tab 列表（选中、轮换），然后照切换 tab 处理。
     fn switch_tab(&mut self, win: WindowId, f: impl FnOnce(&mut TabList)) {
         let Some(ws) = self.windows.get_mut(win) else {
@@ -1895,8 +2008,21 @@ impl Session {
             .push_window(w.id, WindowEffect::SetTitle(title));
     }
 
-    /// 在 `win` 上执行一条命令（菜单、快捷键）。
+    /// 在 `win` 上执行一条命令（菜单、快捷键、右键菜单）。正在关的窗口（发了 CLOSE_WINDOW、
+    /// 前端还没释放）不再接窗口的命令，不能在它里面开出 tab；和窗口无关的命令（退出、字号、
+    /// Settings、New Window）照常执行，当作没有窗口发的（New Window 不从它取工作目录）。
     fn perform(&mut self, win: WindowId, action: Action) {
+        if self.closing(win) {
+            if commands::is_app(action) {
+                self.perform_app(None, action);
+            } else {
+                debug!(
+                    "command {} for a closing window; dropped",
+                    commands::id(action)
+                );
+            }
+            return;
+        }
         debug!("command {}", commands::id(action));
         // 命令（菜单、快捷键）来了，就地改名先提交：编辑时的复制粘贴不经过这里（菜单直接发给
         // 输入框）。
@@ -1945,6 +2071,7 @@ impl Session {
             }
             Action::EqualizePanes => self.with_active_tree(win, |tree, p| tree.equalize(p)),
             Action::ZoomPane => self.with_active_tree(win, |tree, _| tree.toggle_zoom()),
+            Action::MovePaneToNewTab => self.move_pane_out(win),
             Action::CloseTab => {
                 if let Some(id) = previous {
                     self.close_tab_asking(id);
@@ -2149,6 +2276,10 @@ impl Session {
         let (x, y) = Self::logical(w, pos);
         if w.chrome.in_grip(x, y) {
             return Some(CursorShape::ColResize);
+        }
+        // 抓手的命中区伸进分隔线里，那一小段归抓手。
+        if ws.handle.is_some_and(|(_, hot)| hot) {
+            return Some(CursorShape::OpenHand);
         }
         if !ws.mouse.idle() {
             return None;
@@ -3151,6 +3282,7 @@ impl Session {
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid(win);
+        self.refresh_handle(win);
         // 每一帧先过 GPU 这一关：设备丢了就不再画（网格照样应用，子进程照样拿到新尺寸）。
         // kelp-render 在设备丢失后上传字形会 panic，所以碰 GPU 的事都在 paint 里。
         let Some(w) = self.windows.view_mut(win) else {
@@ -3380,6 +3512,16 @@ impl Session {
         crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
         // 画在网格之上。
         frame.ui(&mut w.scroll_ui);
+        let handle = ws
+            .handle
+            .and_then(|(id, hot)| Some((w.split_layout.rect_of(id)?, hot)));
+        crate::pane_handle::build(
+            &mut w.handle_ui,
+            handle.map(|(rect, _)| rect),
+            handle.is_some_and(|(_, hot)| hot),
+            &colors,
+        );
+        frame.ui(&mut w.handle_ui);
         frame.ui(&mut w.status_ui);
         // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
         // 网格不重叠。玻璃侧栏先把那块挖空，侧栏的内容再画在上面。
@@ -3612,6 +3754,18 @@ impl Session {
         }
     }
 
+    /// pane 拖到原生 tab 栏或侧栏上松手（`kelp_pane_move_to_tab`）：拆成 `win` 里的新 tab，
+    /// 见 [`Session::move_pane_to_tab`]。pane 可以在别的窗口里。
+    pub fn pane_move_to_tab(&mut self, win: WindowId, pane: PaneId, index: usize) {
+        if self.closing(win) {
+            debug!("{pane:?} dropped on {win:?}, which is closing; not moved");
+            return;
+        }
+        if self.native_call(win, "move a pane") {
+            self.move_pane_to_tab(win, pane, index);
+        }
+    }
+
     /// 原生 tab 栏上就地改名提交（`kelp_tab_rename`）。`prefill` 是开始编辑时预填的标题：原样提交、
     /// 原来又没起过名字时不算起名字；`title` 是空的或只有空白时清掉起的名字。
     pub fn tab_renamed(&mut self, win: WindowId, tab: TabId, title: &str, prefill: &str) {
@@ -3765,6 +3919,7 @@ impl Session {
             self.link_under(win, pos)
         };
         self.set_hover(win, link);
+        self.update_handle(win, Some(pos));
         self.update_grip_cursor(win);
         let Some(ws) = self.windows.get_mut(win) else {
             return;
@@ -3942,6 +4097,89 @@ impl Session {
         if gone {
             self.sidebar_went_away(win);
         }
+    }
+
+    /// 指针在 `pos`（物理像素）时要显示的抓手：哪个 pane 的，指针在不在命中区里。只在原生 tab
+    /// 栏、看得到两个以上 pane（放大时只看得到一个）、没有在拖东西时有（`pane_handle`）。
+    fn handle_under(&self, win: WindowId, pos: (f64, f64)) -> Option<(PaneId, bool)> {
+        let ws = self.windows.get(win)?;
+        let w = ws.view.as_ref()?;
+        if w.chrome_mode != ChromeMode::Native
+            || !ws.mouse.idle()
+            || ws.split_drag.is_some()
+            || ws.scrollbar.drag.is_some()
+        {
+            return None;
+        }
+        let (x, y) = Self::logical(w, pos);
+        if w.chrome.in_chrome(x, y) {
+            return None;
+        }
+        let layout = self.active_layout(win);
+        if layout.panes.len() < 2 {
+            return None;
+        }
+        layout
+            .panes
+            .iter()
+            .find(|&&(_, rect)| crate::pane_handle::shows(rect, x, y))
+            .map(|&(id, rect)| (id, crate::pane_handle::hit(rect, x, y)))
+    }
+
+    /// 指针移动、离开后更新抓手，变了就重画。`pos` 为 None：指针离开了 view。
+    fn update_handle(&mut self, win: WindowId, pos: Option<(f64, f64)>) {
+        let want = pos.and_then(|pos| self.handle_under(win, pos));
+        if let Some(ws) = self.windows.get_mut(win)
+            && ws.handle != want
+        {
+            ws.handle = want;
+            self.redraw(win);
+        }
+    }
+
+    /// 每帧画之前按指针现在的位置重算抓手：布局变了（放大、关 pane、调分隔线、切 tab、窗口
+    /// 变大小）而指针没动时，不画过期的抓手，指针形状也跟着改。这一帧本来就要画，不另要帧。
+    fn refresh_handle(&mut self, win: WindowId) {
+        let pos = self.windows.get(win).and_then(|w| w.pointer);
+        let want = pos.and_then(|pos| self.handle_under(win, pos));
+        if let Some(ws) = self.windows.get_mut(win)
+            && ws.handle != want
+        {
+            ws.handle = want;
+            self.update_grip_cursor(win);
+        }
+    }
+
+    /// 在抓手上按下左键：发 BEGIN_PANE_DRAG，前端当场开始拖动，松手时调 kelp_pane_move_to_tab。
+    /// 和 `titlebar_press` 一样不记要等松开才清的状态（拖动开始后这次按下的 mouseUp 会被拖动
+    /// 会话吃掉）；不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
+    /// 按指针现在的位置重新算，不信缓存的 `handle`：指针没动时布局也可能变了（放大、关掉旁边的
+    /// pane、用键盘调分隔线）。
+    fn handle_press(&mut self, win: WindowId) -> bool {
+        if self.mods.contains(kelp_core::Modifiers::CTRL) {
+            return false;
+        }
+        let pos = self.windows.get(win).and_then(|w| w.pointer);
+        let Some((pane, true)) = pos.and_then(|pos| self.handle_under(win, pos)) else {
+            return false;
+        };
+        let Some(rect) = self.active_layout(win).rect_of(pane) else {
+            return false;
+        };
+        let title = self
+            .panes
+            .get(pane)
+            .map(|p| crate::tabbar::display_title(&p.title))
+            .unwrap_or_default();
+        let Some(ws) = self.windows.get_mut(win) else {
+            return false;
+        };
+        ws.tab_presses.interrupt();
+        ws.divider_presses.interrupt();
+        ws.clicks = Default::default();
+        self.effects
+            .push_window(win, WindowEffect::BeginPaneDrag { pane, rect, title });
+        true
     }
 
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
@@ -4202,6 +4440,10 @@ impl Session {
                     && click_count.is_none_or(|n| n >= 2) => {}
                 None => self.titlebar_press(win, pos),
             }
+            return;
+        }
+        // 抓手的命中区伸进分隔线里，先看抓手。
+        if self.handle_press(win) {
             return;
         }
         if self.split_press(win, kelp_core::MouseButton::Left, click_count) {
@@ -4841,6 +5083,7 @@ impl Session {
             has_selection: false,
             others: ws.tabs.len() > 1,
             after: !ws.tabs.after(tab).is_empty(),
+            splits: false,
         };
         let items = context_menu::tab_menu(self.tab_placement(win));
         self.pop_up_context_menu(win, ContextTarget::Tab(tab), &items, facts, pos)
@@ -4869,7 +5112,8 @@ impl Session {
         self.tab_context_menu(win, pos) || self.bar_context_menu(win, pos)
     }
 
-    /// 在终端区域右键：弹 Copy / Paste / Select All，指针下有链接时加上链接的两项。
+    /// 在终端区域右键：弹 Copy / Paste / Select All 和 Move Pane to New Tab，指针下有链接时加上
+    /// 链接的两项。右键先把焦点切到按下的 pane（`split_press`），菜单里的项都作用在它上面。
     fn grid_context_menu(&mut self, win: WindowId, pos: (f64, f64), has_selection: bool) -> bool {
         let Some(tab) = self.active_tab(win) else {
             return false;
@@ -4878,6 +5122,7 @@ impl Session {
         let items = context_menu::grid_menu(link.is_some());
         let facts = Facts {
             has_selection,
+            splits: self.panes.tree(tab).is_some_and(|tree| tree.len() > 1),
             ..Facts::default()
         };
         self.pop_up_context_menu(
@@ -4979,6 +5224,7 @@ impl Session {
                     (Item::Copy, _) => self.perform(win, Action::Copy),
                     (Item::Paste, _) => self.perform(win, Action::Paste),
                     (Item::SelectAll, _) => self.perform(win, Action::SelectAll),
+                    (Item::MovePaneToNewTab, _) => self.perform(win, Action::MovePaneToNewTab),
                     (Item::OpenLink, Some(uri)) => self.open_link(win, &uri),
                     (Item::CopyLink, Some(uri)) => {
                         self.host.clipboard_write(uri.to_string());
@@ -5607,6 +5853,7 @@ impl Session {
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
+        let handle_ui = UiList::new(renderer.text_measurer());
         let split_ui = UiList::new(renderer.text_measurer());
         ws.view = Some(View {
             id,
@@ -5639,6 +5886,7 @@ impl Session {
             status_ui,
             status: None,
             scroll_ui,
+            handle_ui,
             split_layout: Layout::default(),
             split_ui,
             gpu: Default::default(),
@@ -6470,6 +6718,7 @@ impl Session {
             ws.pointer = None;
         }
         self.set_hover(win, None);
+        self.update_handle(win, None);
         self.update_grip_cursor(win);
         if self
             .windows
@@ -7130,7 +7379,8 @@ fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
         | Item::CopyLink
         | Item::MoveTabsTop
         | Item::MoveTabsLeft
-        | Item::MoveTabsRight => {
+        | Item::MoveTabsRight
+        | Item::MovePaneToNewTab => {
             return None;
         }
     })
@@ -9081,6 +9331,12 @@ mod tests {
     /// 按窗口的布局分，没有时按 800×600 的区域。
     #[cfg(unix)]
     fn split_fake(app: &mut Session, tab: TabId, script: &str) -> FakeTab {
+        split_fake_to(app, tab, script, SplitDir::Right)
+    }
+
+    /// 同 [`split_fake`]，往 `dir` 那边分。
+    #[cfg(unix)]
+    fn split_fake_to(app: &mut Session, tab: TabId, script: &str, dir: SplitDir) -> FakeTab {
         let (pane, fake) = spawn_fake(app, tab, script, None);
         let params = app.windows.view(WIN).map_or(
             LayoutParams {
@@ -9092,7 +9348,7 @@ mod tests {
             layout_params,
         );
         let previous = app.panes.focused_id(tab);
-        assert!(app.panes.split(tab, SplitDir::Right, fake.pane, &params));
+        assert!(app.panes.split(tab, dir, fake.pane, &params));
         app.panes.insert(fake.pane, pane);
         app.pane_focus_changed(tab, previous);
         app.panes_relaid(WIN);
@@ -15000,5 +15256,577 @@ mod tests {
             .filter(|e| e.starts_with("App("))
             .collect();
         assert_eq!(seen, ["App(ReplyTerminate(true))"]);
+    }
+
+    // ---- 4a-6：把 pane 拆成 tab ----
+
+    /// WIN 里两个 tab：A 有 a、b 两个 pane（焦点在 b），后面是 C（一个 pane）。A 是活动 tab。
+    #[cfg(target_os = "macos")]
+    fn split_tab_then_another(h: &mut Offscreen) -> (FakeTab, FakeTab, FakeTab) {
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        h.app.switch_tab(WIN, |tabs| {
+            tabs.select_index(0);
+        });
+        (a, b, c)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn move_pane_enabled(app: &Session, win: WindowId) -> bool {
+        let id = command_id(Action::MovePaneToNewTab);
+        commands::menu_item_enabled(id, &app.command_state(Some(win)), false)
+    }
+
+    /// Move Pane to New Tab：焦点 pane 拆出来，插在当前 tab 后面，成为活动 tab；PTY 不重启。
+    /// 原来的 tab 焦点交给剩下的 pane。只剩一个 pane 的 tab 上菜单项变灰，执行了也不动。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_focused_pane_moves_into_a_tab_after_the_current_one() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (a, b, c) = split_tab_then_another(&mut h);
+        let pid = h.app.panes.get(b.pane).unwrap().child_pid();
+        assert!(move_pane_enabled(&h.app, WIN));
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        let tabs = h.tabs(WIN);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!((tabs[0], tabs[2]), (a.tab, c.tab));
+        let new = tabs[1];
+        assert_eq!(h.app.active_tab(WIN), Some(new));
+        assert_eq!(h.app.panes.tab_of(b.pane), Some(new));
+        assert_eq!(h.app.panes.focused_id(new), Some(b.pane));
+        assert_eq!(h.app.panes.tree(a.tab).unwrap().panes(), [a.pane]);
+        assert_eq!(h.app.panes.focused_id(a.tab), Some(a.pane));
+        assert_eq!(h.app.panes.get(b.pane).unwrap().child_pid(), pid);
+
+        assert!(!move_pane_enabled(&h.app, WIN));
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        assert_eq!(h.tabs(WIN), tabs);
+    }
+
+    /// index 是插到哪一格：插在第 index 个 tab 前面，超出时放到最后。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_split_pane_lands_in_the_given_slot() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (a, b, c) = split_tab_then_another(&mut h);
+        h.app.move_pane_to_tab(WIN, b.pane, 0);
+        let first = h.app.panes.tab_of(b.pane).unwrap();
+        assert_eq!(h.tabs(WIN), [first, a.tab, c.tab]);
+        assert_eq!(h.app.active_tab(WIN), Some(first));
+
+        let d = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        h.app.move_pane_to_tab(WIN, d.pane, 99);
+        let last = h.app.panes.tab_of(d.pane).unwrap();
+        assert_eq!(h.tabs(WIN), [first, a.tab, c.tab, last]);
+        assert_eq!(h.app.active_tab(WIN), Some(last));
+    }
+
+    /// 唯一的 pane 挪的是整个 tab，index 也按挪之前的列表算：落在它自己前面或后面那一格就是
+    /// 不动（kelp.h 的 kelp_pane_move_to_tab，Swift 照落点直接传）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_lone_pane_moves_its_whole_tab() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        for index in [0, 1] {
+            h.app.move_pane_to_tab(WIN, a.pane, index);
+            assert_eq!(h.tabs(WIN), [a.tab, b.tab, c.tab], "slot {index}");
+        }
+        h.app.move_pane_to_tab(WIN, a.pane, 2);
+        assert_eq!(h.tabs(WIN), [b.tab, a.tab, c.tab]);
+        h.app.move_pane_to_tab(WIN, a.pane, 99);
+        assert_eq!(h.tabs(WIN), [b.tab, c.tab, a.tab]);
+        assert_eq!(
+            h.app.panes.tab_of(a.pane),
+            Some(a.tab),
+            "the tab itself moved"
+        );
+    }
+
+    /// 同一个窗口里拆出焦点 pane：原来的 tab 马上退到后面，接过焦点的 pane 不报获得焦点再
+    /// 报失去焦点；拆出来的 pane 报获得焦点。拆的不是焦点 pane 时，原来的焦点 pane 照切 tab
+    /// 报失去焦点。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_reports_focus_once() {
+        use crate::fake_core::Call;
+        let focus = |t: &FakeTab| -> Vec<bool> {
+            let calls = std::mem::take(&mut *t.calls.lock().unwrap());
+            calls
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Focus(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        };
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (a, b, _) = split_tab_then_another(&mut h);
+        h.app.focus_changed(WIN, true);
+        drain(&mut h.app, |_| {});
+        let _ = (focus(&a), focus(&b));
+        h.app.move_pane_to_tab(WIN, b.pane, 1);
+        assert_eq!(focus(&a), Vec::<bool>::new());
+        assert_eq!(focus(&b), [true]);
+
+        // 回到 A 再分一个 pane d（焦点在 d），拆 a：a 不是焦点 pane，d 照切 tab 报失去焦点。
+        h.app.switch_tab(WIN, |tabs| {
+            tabs.select_index(0);
+        });
+        let d = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        let _ = (focus(&a), focus(&d));
+        h.app.move_pane_to_tab(WIN, a.pane, 1);
+        assert_eq!(focus(&d), [false]);
+        assert_eq!(focus(&a), [true]);
+    }
+
+    /// pane 可以在别的窗口里：拆出来放进目标窗口，原来的窗口留下剩下的 pane。原来的窗口被
+    /// 挪空时关掉它（CLOSE_WINDOW），目标窗口还在，不会是退出。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_pane_moves_to_another_window() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        drain(&mut h.app, |_| {});
+        h.app.move_pane_to_tab(WIN2, b.pane, 0);
+        let moved = h.app.panes.tab_of(b.pane).unwrap();
+        assert_eq!(h.tabs(WIN2), [moved]);
+        assert_eq!(h.app.active_tab(WIN2), Some(moved));
+        assert_eq!(h.tabs(WIN), [a.tab]);
+        assert_eq!(h.app.panes.tree(a.tab).unwrap().panes(), [a.pane]);
+        let seen = effects(&mut h.app);
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.contains("Close") || e.contains("Quit")),
+            "{seen:?}"
+        );
+
+        h.app.move_pane_to_tab(WIN2, a.pane, 99);
+        assert_eq!(h.tabs(WIN2), [moved, a.tab]);
+        let seen = effects(&mut h.app);
+        assert!(
+            seen.contains(&format!("Window({WIN:?}, Close)")),
+            "{seen:?}"
+        );
+        assert!(!seen.iter().any(|e| e.contains("Quit")), "{seen:?}");
+    }
+
+    /// 终端区的右键菜单：tab 有两个以上 pane 时 Move Pane to New Tab 可用，选了拆焦点 pane。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_grid_menu_moves_the_pane() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (a, b, c) = split_tab_then_another(&mut h);
+        drain(&mut h.app, |_| {});
+        assert!(h.app.grid_context_menu(WIN, (200.0, 200.0), false));
+        let mut facts = None;
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(_, WindowEffect::PopupMenu { facts: f, .. }) = effect {
+                facts = Some(f);
+            }
+        });
+        assert!(facts.unwrap().splits);
+        h.app
+            .context_command(context_menu::id(Item::MovePaneToNewTab));
+        let new = h.app.panes.tab_of(b.pane).unwrap();
+        assert_eq!(h.tabs(WIN), [a.tab, new, c.tab]);
+
+        assert!(h.app.grid_context_menu(WIN, (200.0, 200.0), false));
+        let mut facts = None;
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(_, WindowEffect::PopupMenu { facts: f, .. }) = effect {
+                facts = Some(f);
+            }
+        });
+        assert!(!facts.unwrap().splits);
+    }
+
+    // ---- 4a-6：pane 的抓手 ----
+
+    /// 原生 tab 栏的窗口，一个 tab 上下分成 a（上）、b（下），焦点在 b。返回两个 pane 的矩形
+    /// （逻辑 pt）。
+    #[cfg(target_os = "macos")]
+    fn stacked_panes(mode: ChromeMode) -> (Offscreen, FakeTab, FakeTab, Rect, Rect) {
+        let clip = clipboard();
+        let mut h = offscreen_with(session(&clip, Arc::new(NoWake)), (800, 500), 2.0, mode);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake_to(&mut h.app, a.tab, "exec sleep 30", SplitDir::Down);
+        let layout = h.app.active_layout(WIN);
+        let (ra, rb) = (
+            layout.rect_of(a.pane).unwrap(),
+            layout.rect_of(b.pane).unwrap(),
+        );
+        drain(&mut h.app, |_| {});
+        (h, a, b, ra, rb)
+    }
+
+    /// 逻辑 pt 换成这个窗口（scale 2）的物理像素。
+    fn px(x: f32, y: f32) -> (f64, f64) {
+        (f64::from(x) * 2.0, f64::from(y) * 2.0)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shapes(app: &mut Session) -> Vec<CursorShape> {
+        let mut out = Vec::new();
+        drain(app, |effect| {
+            if let Effect::Window(_, WindowEffect::SetCursor(shape)) = effect {
+                out.push(shape);
+            }
+        });
+        out
+    }
+
+    /// 指针靠近 pane 顶边时显示抓手，到命中区里换成张开的手；离开 view 时收起。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_handle_shows_near_the_top_edge() {
+        let (mut h, a, b, _, rb) = stacked_panes(ChromeMode::Native);
+        let mid = rb.x + rb.w / 2.0;
+        h.app.pointer_moved(WIN, px(mid, rb.y + 20.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, false)));
+        assert_eq!(shapes(&mut h.app), Vec::<CursorShape>::new());
+        h.app.pointer_moved(WIN, px(mid, rb.y + 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+        assert_eq!(shapes(&mut h.app), [CursorShape::OpenHand]);
+        h.app.pointer_moved(WIN, px(mid, rb.y + 40.0));
+        assert_eq!(ws_mut(&mut h.app).handle, None);
+        h.app.pointer_moved(WIN, px(mid, 5.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, true)));
+        h.app.pointer_left(WIN);
+        assert_eq!(ws_mut(&mut h.app).handle, None);
+    }
+
+    /// 只有一个 pane、放大时（只看得到一个）、Drawn 时都没有抓手。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn no_handle_without_a_second_visible_pane() {
+        // 放大后那个 pane 铺满 view：指针在它的顶边上（没放大时那里是上面 pane 的抓手）。
+        let (mut h, a, b, ra, _) = stacked_panes(ChromeMode::Native);
+        let at = px(ra.x + ra.w / 2.0, ra.y + 2.0);
+        h.app.pointer_moved(WIN, at);
+        assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, true)));
+        h.app.perform(WIN, Action::ZoomPane);
+        let zoomed = h.app.active_layout(WIN).rect_of(b.pane).unwrap();
+        assert_eq!((zoomed.x, zoomed.y, zoomed.w), (ra.x, ra.y, ra.w));
+        h.app.pointer_moved(WIN, at);
+        assert_eq!(ws_mut(&mut h.app).handle, None);
+
+        let (mut h, _, _, _, rb) = stacked_panes(ChromeMode::Drawn);
+        h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, None);
+    }
+
+    /// 在抓手上按下：发 BEGIN_PANE_DRAG（pane、整个 pane 的矩形、标题），不开始选区、不切焦点、
+    /// 不拖分隔线。命中区往上伸进分隔线的那一段也归抓手；40 pt 以外照常拖分隔线。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn pressing_the_handle_starts_a_pane_drag() {
+        let (mut h, a, b, ra, rb) = stacked_panes(ChromeMode::Native);
+        let mid = rb.x + rb.w / 2.0;
+        // 焦点在 b；按 a 的抓手，焦点不动。
+        h.app.pointer_moved(WIN, px(mid, ra.y + 1.0));
+        drain(&mut h.app, |_| {});
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+        let mut drags = Vec::new();
+        drain(&mut h.app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::BeginPaneDrag { pane, rect, title }) = effect {
+                drags.push((pane, rect, title));
+            }
+        });
+        assert_eq!(drags.len(), 1);
+        assert_eq!((drags[0].0, drags[0].1), (a.pane, ra));
+        assert_eq!(
+            drags[0].2,
+            crate::tabbar::display_title(&h.app.panes.get(a.pane).unwrap().title)
+        );
+        assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+        assert!(ws_mut(&mut h.app).mouse.idle(), "no selection started");
+
+        // b 的顶边往上 2 pt 在分隔线上，中间 40 pt 归抓手。
+        h.app.pointer_moved(WIN, px(mid, rb.y - 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+        assert!(ws_mut(&mut h.app).split_drag.is_none());
+        let seen = effects(&mut h.app);
+        assert!(seen.iter().any(|e| e.contains("BeginPaneDrag")), "{seen:?}");
+
+        // 40 pt 以外：抓手还显示着，但按下去拖的是分隔线。
+        h.app.pointer_moved(WIN, px(rb.x + 10.0, rb.y - 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, false)));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+        assert!(ws_mut(&mut h.app).split_drag.is_some());
+    }
+
+    /// kelp_pane_move_to_tab 只在原生 tab 栏的窗口上算数（拖放只在那里有），Drawn 时什么也不
+    /// 做；菜单命令两种都能用。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn dropping_a_pane_needs_native_tabs() {
+        let (mut h, a, b, _, _) = stacked_panes(ChromeMode::Drawn);
+        h.app.pane_move_to_tab(WIN, b.pane, 0);
+        assert_eq!(h.tabs(WIN), [a.tab]);
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        assert_eq!(h.tabs(WIN).len(), 2);
+
+        let (mut h, a, b, _, _) = stacked_panes(ChromeMode::Native);
+        h.app.pane_move_to_tab(WIN, b.pane, 0);
+        let moved = h.app.panes.tab_of(b.pane).unwrap();
+        assert_eq!(h.tabs(WIN), [moved, a.tab]);
+    }
+
+    /// Ctrl+点击抓手是右键，不开始拖；按抓手会打断网格上的连击计数（下一下不算双击）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_handle_takes_plain_left_presses_only() {
+        let (mut h, _, b, _, rb) = stacked_panes(ChromeMode::Native);
+        let mid = rb.x + rb.w / 2.0;
+        h.app.pointer_moved(WIN, px(mid, rb.y + 40.0));
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        assert!(format!("{:?}", ws_mut(&mut h.app).clicks).contains("Some"));
+        h.app.pointer_moved(WIN, px(mid, rb.y + 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+        drain(&mut h.app, |_| {});
+        h.app.set_modifiers(kelp_core::Modifiers::CTRL);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        let seen = effects(&mut h.app);
+        assert!(
+            !seen.iter().any(|e| e.contains("BeginPaneDrag")),
+            "{seen:?}"
+        );
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+        h.app.set_modifiers(kelp_core::Modifiers::empty());
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+        let seen = effects(&mut h.app);
+        assert!(seen.iter().any(|e| e.contains("BeginPaneDrag")), "{seen:?}");
+        assert!(format!("{:?}", ws_mut(&mut h.app).clicks).contains("None"));
+    }
+
+    /// 拆出来的 pane 不带走 tab 起的名字，留下的 pane 还叫原来的名字；整个 tab 挪过去时名字
+    /// 留着。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_pane_moved_out_drops_the_tab_name() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (a, b, c) = split_tab_then_another(&mut h);
+        h.app.rename_tab(a.tab, Some("work"));
+        h.app.rename_tab(c.tab, Some("logs"));
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        let title = |h: &Offscreen, pane| {
+            h.app
+                .panes
+                .get(pane)
+                .unwrap()
+                .custom_title()
+                .map(str::to_owned)
+        };
+        assert_eq!(title(&h, b.pane), None);
+        assert_eq!(title(&h, a.pane).as_deref(), Some("work"));
+
+        h.app.move_pane_to_tab(WIN, c.pane, 0);
+        assert_eq!(h.app.panes.tab_of(c.pane), Some(c.tab));
+        assert_eq!(title(&h, c.pane).as_deref(), Some("logs"));
+    }
+
+    /// 指针停在 b 的抓手上不动，放大 b：抓手不再画也按不到（afb 实测的情况），指针形状也换回来。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn zooming_under_a_still_pointer_drops_the_handle() {
+        let (mut h, _, b, _, rb) = stacked_panes(ChromeMode::Native);
+        h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+        drain(&mut h.app, |_| {});
+        h.app.perform(WIN, Action::ZoomPane);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+        let seen = effects(&mut h.app);
+        assert!(
+            !seen.iter().any(|e| e.contains("BeginPaneDrag")),
+            "{seen:?}"
+        );
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, Some(1));
+        drain(&mut h.app, |_| {});
+        h.app.render(WIN);
+        assert_eq!(ws_mut(&mut h.app).handle, None);
+        assert_eq!(shapes(&mut h.app), [CursorShape::Default]);
+    }
+
+    /// 窗口发了 CLOSE_WINDOW、前端还没释放时不再接窗口的命令：快捷键、菜单、tab 栏的 +、拖进来
+    /// 的 pane 都丢掉，菜单按没有窗口算。和窗口无关的命令照常执行。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_closing_window_takes_only_app_commands() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        let new_tab = command_id(Action::NewTab);
+        let enabled = |app: &Session, win| {
+            commands::menu_item_enabled(new_tab, &app.command_state(Some(win)), false)
+        };
+        assert!(enabled(&h.app, WIN2));
+        h.app.close_window(WIN2);
+        assert!(!enabled(&h.app, WIN2));
+        h.app.perform(WIN2, Action::NewTab);
+        h.app
+            .main_message(MainMsg::Command(Some(WIN2), new_tab, false));
+        h.app.tab_new(WIN2);
+        h.app.pane_move_to_tab(WIN2, b.pane, 0);
+        assert!(h.tabs(WIN2).is_empty());
+        assert_eq!(h.app.panes.tab_of(b.pane), Some(a.tab));
+        h.app.set_can_open_windows(true);
+        drain(&mut h.app, |_| {});
+        h.app.perform(WIN2, Action::NewWindow);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+        let size = h.app.font_size;
+        h.app.perform(WIN2, Action::IncreaseFontSize);
+        assert!(h.app.font_size > size);
+        // 窗口的命令不用 tab 也能起作用的：侧栏开关（tab 在侧边时；状态文件写到临时目录）。
+        let dir = tempfile::tempdir().unwrap();
+        h.app.state_path = Some(dir.path().join("state.toml"));
+        h.app.config.window.tab_position = TabPlacement::Left;
+        let collapsed = |app: &Session, win| app.windows.get(win).unwrap().sidebar.collapsed;
+        let (win, win2) = (collapsed(&h.app, WIN), collapsed(&h.app, WIN2));
+        h.app.perform(WIN2, Action::ToggleSidebar);
+        assert_eq!(collapsed(&h.app, WIN2), win2);
+        h.app.perform(WIN, Action::ToggleSidebar);
+        assert_eq!(collapsed(&h.app, WIN), !win);
+    }
+
+    /// 拆出正在组字的 pane：组字取消，不带到新 tab 里。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_cancels_its_composition() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (_, b, _) = split_tab_then_another(&mut h);
+        h.app.preedit(
+            WIN,
+            Some(Preedit {
+                text: "你".into(),
+                cursor: Some((3, 3)),
+                clusters: Vec::new(),
+            }),
+        );
+        let composing = |app: &Session| {
+            let pane = app.panes.get(b.pane).unwrap();
+            (pane.composing, pane.view.preedit().is_some())
+        };
+        assert_eq!(composing(&h.app), (true, true));
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        assert_eq!(composing(&h.app), (false, false));
+    }
+
+    /// pane 上挂着粘贴确认时把它拆到别的窗口：确认撤掉，迟到的回答不往里粘。同一个窗口里
+    /// 切 tab 本来就撤掉粘贴确认；挪到别的窗口时原来的 tab 还在前面，只有这一处管。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_drops_a_paste_waiting_on_it() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let (_, b, _) = split_tab_then_another(&mut h);
+        drain(&mut h.app, |_| {});
+        h.app.paste_text(WIN, "ls\nrm x\n".to_owned());
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        h.app.move_pane_to_tab(WIN2, b.pane, 0);
+        let mut dismissed = false;
+        drain(&mut h.app, |effect| {
+            dismissed |= matches!(effect, Effect::Window(WIN, WindowEffect::DismissSheet(id)) if id == asked[0].0);
+        });
+        assert!(dismissed);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(b.pasted(), Vec::<String>::new());
+    }
+
+    /// 拖着分隔线时把它旁边的 pane 拆出去：拖动结束。拆的是焦点 pane、或者在同一个窗口里时，
+    /// 结束手势、切 tab 也会结束它；这里拆的是另一个 pane，挪到别的窗口，只有这一处管。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_ends_a_divider_drag() {
+        use kelp_core::MouseButton::Left;
+        let (mut h, left, right) = split_window();
+        h.attach(WIN2, 0, ChromeMode::Native);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
+        let divider = h.app.active_layout(WIN).dividers[0].rect;
+        let at = (
+            f64::from(divider.x + divider.w / 2.0),
+            f64::from(divider.y + divider.h / 2.0),
+        );
+        h.app.pointer_moved(WIN, at);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.pointer_moved(WIN, (at.0 + 30.0, at.1));
+        assert!(ws(&h.app).split_drag.is_some());
+        h.app.move_pane_to_tab(WIN2, left.pane, 0);
+        assert!(ws(&h.app).split_drag.is_none());
+    }
+
+    /// pane 挪到别的窗口：原来的窗口按剩下的 pane 重排（下一帧 resize）。焦点：拆出来的 pane
+    /// 在没有焦点的目标窗口里报失去焦点，留下的 pane 接过焦点；前端随后把目标窗口设成 key，
+    /// 两边各报一次。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_pane_moved_to_another_window_relays_both_and_hands_focus_over() {
+        use crate::fake_core::Call;
+        let focus = |t: &FakeTab| -> Vec<bool> {
+            let calls = std::mem::take(&mut *t.calls.lock().unwrap());
+            calls
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Focus(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        };
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        // WIN 是 key 窗口；WIN2 建出来时当作有焦点，这里让它交出去。
+        h.app.focus_changed(WIN2, false);
+        h.app.focus_changed(WIN, true);
+        h.app.render(WIN);
+        drain(&mut h.app, |_| {});
+        let half = h.app.panes.get(a.pane).unwrap().size().cols;
+        let _ = (focus(&a), focus(&b));
+
+        h.app.move_pane_to_tab(WIN2, b.pane, 0);
+        h.app.render(WIN);
+        assert!(h.app.panes.get(a.pane).unwrap().size().cols > half);
+        assert_eq!(focus(&a), [true]);
+        assert_eq!(focus(&b), [false]);
+
+        h.app.focus_changed(WIN, false);
+        h.app.focus_changed(WIN2, true);
+        assert_eq!(focus(&a), [false]);
+        assert_eq!(focus(&b), [true]);
     }
 }

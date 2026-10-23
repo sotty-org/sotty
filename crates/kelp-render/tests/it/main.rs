@@ -7,6 +7,7 @@ mod contrast;
 mod cursor_blink;
 mod golden;
 mod gpu_errors;
+mod gpu_timing;
 mod image;
 mod image_vt;
 mod nerd_icons;

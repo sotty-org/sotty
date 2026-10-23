@@ -22,6 +22,8 @@ kelp-term = { path = "../kelp-term", optional = true, features = ["lock-stats"] 
 [features]
 # cargo run --release -p kelp-render --features lock-stats --example render-bench -- lock
 lock-stats = ["dep:kelp-term"]
+# 只给 render-bench 用：整帧 pass 的 GPU 时间戳，只画某几段、挤掉空槽的对照（src/gpu_timing.rs，§8）
+gpu-timing = []
 
 [dev-dependencies]
 kelp-vt = { path = "../kelp-vt" }

@@ -4,6 +4,8 @@ pub mod atlas;
 pub mod font;
 pub mod glyph;
 mod gpu;
+#[cfg(feature = "gpu-timing")]
+pub mod gpu_timing;
 mod grid;
 mod image;
 mod opacity;

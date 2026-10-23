@@ -784,7 +784,10 @@ impl RowMut<'_> {
         }
     }
 
-    /// 同 [`RowMut::fill`]，但跳过受保护的格子（libghostty 的 `clearUnprotectedCells`）。
+    /// 同 [`RowMut::fill`]，但跳过受保护的格子（libghostty 的 `clearUnprotectedCells`）。很少走到，不内联：
+    /// 内联进 EL、ED 会把不看保护的快路径撑大（ED 微基准多 2.5% 指令）。
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fill_unprotected(&mut self, from: usize, to: usize, fill: Cell) {
         let to = to.min(self.cells.len());
         let mut x = from;

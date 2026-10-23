@@ -120,6 +120,144 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertEqual(reported, [])
     }
 
+    // MARK: toolbar
+
+    /// toolbar 跟着位置换 item，位置没变时不重建；样式是 unifiedCompact。
+    func testTheToolbarFollowsThePosition() throws {
+        let window = controller.window
+        let toolbar = try XCTUnwrap(window.toolbar)
+        XCTAssertTrue(toolbar === chrome.toolbar.toolbar)
+        XCTAssertEqual(window.toolbarStyle, .unifiedCompact)
+        let ids = { toolbar.items.map(\.itemIdentifier) }
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertEqual(ids(), [.tabStrip, .newTab])
+        let strip = toolbar.items[0]
+        layout(KELP_TAB_POSITION_TOP, width: 300)
+        XCTAssertTrue(toolbar.items[0] === strip, "same position, same items")
+        layout(KELP_TAB_POSITION_LEFT)
+        XCTAssertEqual(ids(), [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, .newTab])
+        layout(KELP_TAB_POSITION_RIGHT)
+        XCTAssertEqual(ids(), [.flexibleSpace, .newTab, .inspectorTrackingSeparator, .toggleInspector])
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertEqual(ids(), [.tabStrip, .newTab])
+    }
+
+    /// 两个窗口的 toolbar 互不影响：identifier 一样时 AppKit 会互相同步，插 item 时抛异常。
+    func testTwoWindowsHaveTheirOwnToolbars() throws {
+        let other = TerminalWindowController(
+            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+        defer { other.detach() }
+        let otherChrome = try XCTUnwrap(other.chromeController)
+        layout(KELP_TAB_POSITION_TOP)
+        otherChrome.apply(TabLayout(position: .left), animate: false)
+        XCTAssertEqual(controller.window.toolbar?.items.map(\.itemIdentifier), [.tabStrip, .newTab])
+        XCTAssertEqual(other.window.toolbar?.items.count, 4)
+        XCTAssertNotEqual(controller.window.toolbar?.identifier, other.window.toolbar?.identifier)
+    }
+
+    /// 【实测，macOS 27.0.1】tab 条不在玻璃胶囊里：靠的是 isBordered = false 对自定义 view 也起作用，
+    /// 头文件里没写（Toolbar.swift）。系统改了这里就会失败；26.x 待验证。tab 条填满红绿灯和
+    /// New Tab 之间，跟着窗口伸缩。
+    func testTheTabStripIsNotInAGlassCapsule() {
+        layout(KELP_TAB_POSITION_TOP)
+        let strip = chrome.toolbar.tabStrip
+        XCTAssertTrue(strip.window === controller.window)
+        var ancestors: [String] = []
+        var view = strip.superview
+        while let v = view {
+            ancestors.append(String(describing: type(of: v)))
+            view = v.superview
+        }
+        XCTAssertTrue(ancestors.contains("NSToolbarView"), "\(ancestors)")
+        XCTAssertFalse(ancestors.contains("NSGlassEffectView"), "\(ancestors)")
+        XCTAssertFalse(ancestors.contains("NSToolbarPlatterView"), "\(ancestors)")
+        XCTAssertGreaterThan(strip.frame.width, 500, "fills the toolbar of an 800 pt window")
+        controller.window.setContentSize(NSSize(width: 500, height: 400))
+        controller.window.layoutIfNeeded()
+        XCTAssertLessThan(strip.frame.width, 400)
+        XCTAssertGreaterThanOrEqual(strip.frame.width, 120)
+    }
+
+    /// 哪个位置都有 New Tab，点了调 kelp_tab_new。
+    func testNewTabIsInEveryPosition() throws {
+        var taps = 0
+        controller.tabActions.new = { taps += 1 }
+        for position in [KELP_TAB_POSITION_TOP, KELP_TAB_POSITION_LEFT, KELP_TAB_POSITION_RIGHT] {
+            layout(position)
+            let item = try XCTUnwrap(chrome.toolbar.toolbar.items.first { $0.itemIdentifier == .newTab })
+            XCTAssertEqual(item.label, "New Tab")
+            XCTAssertNotNil(item.image)
+            NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
+        }
+        XCTAssertEqual(taps, 3)
+    }
+
+    /// 经窗口控制器派发 TABS_CHANGED，JSON 和 Rust 发的一样。
+    @discardableResult
+    func tabsChanged(_ json: String) -> Bool {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_TABS_CHANGED.rawValue
+        let bytes = Array(json.utf8)
+        return bytes.withUnsafeBufferPointer {
+            effect.data.string = kelp_string_s(ptr: $0.baseAddress, len: $0.count)
+            return controller.handle(effect: effect)
+        }
+    }
+
+    /// TABS_CHANGED 到了顶部的 tab 条；坏的 JSON 留着旧的。点 tab、点 ×、pane 拖进来松手走窗口控制器
+    /// 的 tabActions，键盘还在终端里。
+    func testTabsReachTheTopStrip() throws {
+        var calls: [String] = []
+        controller.tabActions = TabActions(
+            select: { calls.append("select \($0)") }, close: { calls.append("close \($0)") },
+            new: { calls.append("new") },
+            movePane: { calls.append("move \($0) \($1) \($2 === self.controller.window)") })
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertTrue(
+            tabsChanged(
+                #"{"active":7,"tabs":[{"id":4,"title":"zsh","exited":false},"#
+                    + #"{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting","exited":false}]}"#))
+        controller.window.layoutIfNeeded()
+        let strip = chrome.toolbar.tabStrip
+        XCTAssertEqual(strip.cells.map(\.title.stringValue), ["zsh", "claude"])
+        XCTAssertEqual(strip.cells.map(\.active), [false, true])
+        XCTAssertEqual(strip.cells[1].icon.status, .blocked)
+        XCTAssertEqual(chrome.tabs.active, 7)
+        XCTAssertTrue(tabsChanged("not json"))
+        XCTAssertEqual(strip.cells.count, 2, "keeps the old list")
+        controller.window.makeFirstResponder(controller.view)
+        let press = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+            pressure: 1)!
+        strip.cells[0].mouseDown(with: press)
+        strip.cells[1].closeButton.performClick(nil)
+        let item = try XCTUnwrap(chrome.toolbar.toolbar.items.first { $0.itemIdentifier == .newTab })
+        NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
+        strip.actions.movePane(9, 1, controller.window)
+        XCTAssertEqual(calls, ["select 4", "close 7", "new", "move 9 1 true"])
+        XCTAssertTrue(controller.window.firstResponder === controller.view)
+    }
+
+    /// TABS_CHANGED 也交给播报：状态变成 blocked 时 VoiceOver 读 "标题, tooltip"；窗口关掉时排着的取消。
+    func testTabsChangedReachesTheAnnouncer() {
+        let posts = Posts()
+        defer { posts.restore() }
+        layout(KELP_TAB_POSITION_TOP)
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"working","tooltip":"Working","exited":false}]}"#)
+        tabsChanged(
+            #"{"active":7,"tabs":[{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting for you","exited":false}]}"#)
+        XCTAssertEqual(
+            posts.announcements, ["\(NSAccessibilityPriorityLevel.high.rawValue) claude, Waiting for you"])
+        // 2 秒内又变了：排着等定时器。窗口关掉时定时器取消（tearDown 再 detach 一次也没事）。
+        var cancelled = 0
+        controller.announcer.schedule = { _, _ in { cancelled += 1 } }
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"done","tooltip":"Done","exited":false}]}"#)
+        XCTAssertEqual(cancelled, 0)
+        controller.detach()
+        XCTAssertEqual(cancelled, 1, "detach cancels the queued announcement")
+    }
+
     func backdrop(_ controller: TerminalWindowController, blur: Bool) {
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue
@@ -226,10 +364,16 @@ final class NativeChromeTests: XCTestCase {
 
     func testDraggingTheDividerIsReportedOnRelease() {
         layout(KELP_TAB_POSITION_LEFT)
+        // 拖动途中网格贴着左上角，和拖窗口边缘一样：AppKit 给终端 view 发 live resize，view 转给
+        // input（这里没有 Rust，换成记录的）。
+        let recorder = Recorder()
+        controller.view.input = recorder
         let x = chrome.sidebarWidth + chrome.splitView.dividerThickness / 2
         press(chrome.splitView, at: x, dragTo: [x + 30, x + 60])
         XCTAssertEqual(chrome.sidebarWidth, 280, accuracy: 0.5)
         XCTAssertEqual(reported, ["280 expanded"])
+        XCTAssertEqual(recorder.liveResizes, [true, false])
+        XCTAssertFalse(recorder.resizes.isEmpty, "the terminal resized while dragging")
         // 拖到最窄以下折叠：报拖之前展开的宽度。
         press(chrome.splitView, at: 280, dragTo: [200, 100, 20])
         XCTAssertEqual(chrome.sidebarItem?.isCollapsed, true)
@@ -285,6 +429,7 @@ final class NativeChromeTests: XCTestCase {
             contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
         defer { drawn.detach() }
         XCTAssertNil(drawn.chromeController)
+        XCTAssertNil(drawn.window.toolbar)
         XCTAssertTrue(drawn.window.contentView === drawn.container)
         XCTAssertTrue(drawn.view.superview === drawn.container)
         drawn.window.setContentSize(NSSize(width: 640, height: 300))

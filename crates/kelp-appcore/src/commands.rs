@@ -32,6 +32,8 @@ pub enum Action {
     EqualizePanes,
     /// ⌘⇧↩：放大焦点 pane / 还原。
     ZoomPane,
+    /// 把焦点 pane 拆出来，成为当前 tab 后面的新 tab（macos-shell.md 4a-6）。
+    MovePaneToNewTab,
     /// 0 起的位置；`SelectLastTab` 对应 Cmd+9。
     SelectTab(usize),
     SelectLastTab,
@@ -114,6 +116,8 @@ pub enum When {
     HasWindow,
     /// New Tab：在窗口里开 tab；一个终端窗口都没有时开新窗口（[`CommandState::can_open_tab`]）。
     CanOpenTab,
+    /// 活动 tab 里有两个以上 pane。
+    MultiplePanes,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
@@ -132,6 +136,8 @@ pub trait CommandState {
     fn has_window(&self) -> bool;
     /// New Tab 有地方开：命令落在窗口上，或者一个终端窗口都没有、前端能开新窗口。
     fn can_open_tab(&self) -> bool;
+    /// 活动 tab 里的 pane 数，没有 tab 时是 0。
+    fn pane_count(&self) -> usize;
 }
 
 impl When {
@@ -146,6 +152,7 @@ impl When {
             When::CanOpenWindows => state.can_open_windows(),
             When::HasWindow => state.has_window(),
             When::CanOpenTab => state.can_open_tab(),
+            When::MultiplePanes => state.pane_count() > 1,
         }
     }
 }
@@ -324,6 +331,18 @@ pub static COMMANDS: &[Command] = &[
             A::Split(SplitDir::Up),
             "split_up",
             "Split Up",
+            Some(M::Shell),
+            &[],
+            &[],
+        ),
+    ),
+    // 只有一个 pane 时就是这个 tab 自己，没有可拆的，变灰。
+    when(
+        When::MultiplePanes,
+        cmd(
+            A::MovePaneToNewTab,
+            "move_pane_to_new_tab",
+            "Move Pane to New Tab",
             Some(M::Shell),
             &[],
             &[],
@@ -1358,6 +1377,10 @@ mod tests {
         fn can_open_tab(&self) -> bool {
             true
         }
+        /// pane 数和 tab 数用同一个数：没有 tab 时也没有 pane。
+        fn pane_count(&self) -> usize {
+            self.0
+        }
     }
 
     /// tab 在不在侧栏里。
@@ -1387,6 +1410,9 @@ mod tests {
         }
         fn can_open_tab(&self) -> bool {
             true
+        }
+        fn pane_count(&self) -> usize {
+            1
         }
     }
 
@@ -1420,6 +1446,9 @@ mod tests {
         }
         fn can_open_tab(&self) -> bool {
             true
+        }
+        fn pane_count(&self) -> usize {
+            1
         }
     }
 

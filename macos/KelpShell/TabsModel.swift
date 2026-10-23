@@ -1,7 +1,7 @@
 // 原生 tab 栏的数据（KELP_CHROME_NATIVE，docs/design/macos-shell.md §3.6 第 4a 阶段第 2、3 节）：
 // TABS_CHANGED 的快照，和 Swift 调回 Rust 的 kelp_tab_*。侧栏（4a-2）和顶部 tab 条（4a-3）共用。
 
-import Foundation
+import AppKit
 
 /// tab 上的状态图标（kelp-app.md §6.4）。nil 是 Idle，不显示图标。
 enum TabStatus: String {
@@ -87,4 +87,7 @@ struct TabActions {
     var close: @MainActor (UInt64) -> Void = { _ in }
     /// +：kelp_tab_new。
     var new: @MainActor () -> Void = {}
+    /// pane 拖到 tab 栏上松手：kelp_pane_move_to_tab。参数是 pane、插到哪一格（按最后一份快照，
+    /// 0...n）、从哪个窗口拖来的。
+    var movePane: @MainActor (UInt64, Int, NSWindow) -> Void = { _, _, _ in }
 }

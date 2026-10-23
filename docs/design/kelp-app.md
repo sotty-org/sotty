@@ -290,6 +290,13 @@ app 负责的手势：
 - **OSC 52**：内核解析后发 `CoreEvent::ClipboardStore { selection, data }` 或 `ClipboardLoad`。app 的策略：
   - 【决策】**写入**：v1 默认允许，单次最大 1 MiB，写入后在 tab 栏或状态区显示一条提示，文案用 "Copied to clipboard"。依据：Claude Code 复制选区时会回退到 OSC 52（agent-cli-integration.md §2.2），默认禁用会让它在 fullscreen 模式下复制不了。
   - **读取**：默认拒绝，不应答。调研文档要求"读取默认关闭"。
+    - 应答长度现在不受 `max_bytes` 限制（2026-10-23 查，【读源码】）：kelp-vt 的 `clipboard_reply`（`terminal/osc.rs`）把 app 给的内容整个 base64 后写进应答，不看 `ClipboardPolicy::max_bytes`；alacritty 后端的 `reply_clipboard` 也一样。写入那条路是查上限的。
+    - 现在走不到，三处挡着：`ClipboardPolicy::default()` 的 `allow_read` 是 false；Session 一直用默认策略，没有配置能打开；`allow_read` 为 false 时 kelp-vt 不排读取请求、不发 `ClipboardLoad`，appcore 收到了也只记 debug，产品代码里没有地方调 `reply_clipboard`。
+    - 【待做】打开读取时一起补：
+      - kelp-vt：`clipboard_reply` 的内容超过 `max_bytes` 时回一个空应答（`ESC ] 52 ; c ; ST`），程序不用等到超时，挂着的请求照常出队。【待验证】xterm 是不是这样约定的，做之前查 xterm 的源码。这一条交给 kelp-7e。
+      - appcore：应答之前先看剪贴板内容的长度，超过上限就不读全文。
+    - 【推断】不补的话：PTY 线程一批应答超过 `MAX_REPLY_BATCH`（4 MiB）就整批丢掉，剪贴板大于约 3 MiB 时程序收不到应答、要等超时，但主线程已经读了一份完整的剪贴板，kelp-vt 里又分配了约 1.33 倍的 base64。
+    - kelp-term `io.rs` 里"4 MiB 放得下一整条应答"这个不变式，只按默认的 1 MiB 核过（测试 `a_full_clipboard_reply_fits_in_a_batch`）。`max_bytes` 改成可配置以后，它要靠 `clipboard_reply` 自己限长来保证。
 
 ### 3.6 实验：给 winit 视图补 Services 和无障碍，会不会破坏输入法（2026-10-20）
 

@@ -526,7 +526,7 @@ sequence = '\e[?1049h\e[?47$p（47、1047、1049 任一个进 alt screen，查�
 ghostty = "47、1047、1049 各有一位，只有进入时用的那个号报 1，另外两个报 2"
 alacritty = "未比较"
 kelp = "own"
-reason = "照 xterm：三个号都按当前在不在 alt screen 报（misc.c 的 do_dec_rqm，srm_ALTBUF、srm_OPT_ALTBUF、srm_OPT_ALTBUF_CURSOR 都看 screen->whichBuf）。程序用哪个号查都能知道现在是不是 alt screen，不用猜进入时用的是哪个号。查进入用的那个号时两边一样（tests/decrqm.rs 的 decrqm_alt_screen_numbers）。XTSAVE 存这三个号时也存在不在 alt screen（xterm 三个号共用 DP_X_ALTBUF 一个槽，存 whichBuf）：用 1047 进、存 1049、出来再恢复 1049，kelp 回到 alt screen，libghostty 存的是 1049 自己那一位，留在主屏（tests/decrqm.rs 的 xtsave_alt_screen_numbers）"
+reason = "照 xterm：三个号都按当前在不在 alt screen 报（misc.c 的 do_dec_rqm，srm_ALTBUF、srm_OPT_ALTBUF、srm_OPT_ALTBUF_CURSOR 都看 screen->whichBuf）。程序用哪个号查都能知道现在是不是 alt screen，不用猜进入时用的是哪个号。查进入用的那个号时两边一样（tests/decrqm.rs 的 decrqm_alt_screen_numbers）。XTSAVE 存这三个号时也存在不在 alt screen（xterm 三个号共用 DP_X_ALTBUF 一个槽，存 whichBuf）：用 1047 进、存 1049、出来再恢复 1049，kelp 回到 alt screen，libghostty 存的是 1049 自己那一位，留在主屏（tests/decrqm.rs 的 xtsave_alt_screen_numbers）。跟 xterm 的只是存的那个值；恢复时的副作用跟 libghostty：kelp 当成一次 DECSET/DECRST 执行（set_dec_mode），恢复 1049 照样存光标、清屏；xterm 恢复这三个号调的是 ToAlternate/FromAlternate(xw, False)（charproc.c restoremodes），不存光标、不清屏"
 status = "decided"
 found_by = "ac7 的 DECRQM 探针（review54）"
 
