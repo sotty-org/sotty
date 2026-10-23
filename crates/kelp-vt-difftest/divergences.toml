@@ -629,3 +629,13 @@ kelp = "own"
 reason = "选区和被搬的格子有交集时清掉（ops.rs shift_cols 调 clip_selection），免得选中的已经不是用户选的那些字。整行宽的滚动区仍然让选区跟着行走。差分测试不比选区"
 status = "decided"
 found_by = "DECSLRM 实现"
+
+[[divergence]]
+id = "dsr-998-visibility"
+sequence = '\e[?998n'
+ghostty = "答窗口可见性（device_status.zig 的 visibility，值来自 terminal.flags.visible，由宿主设）。和 ?2033（report_visibility）配套：开 ?2033 时也答一次"
+alacritty = "未比较"
+kelp = "own"
+reason = "不答：要宿主提供窗口可见性，kelp-core 没有这个接口；?2033 也没实现，DECRQM 报 0（decrqm-unimplemented-modes）。esctest 不测它。暂不做，以后做窗口可见性上报时和 ?2033 一起做（kelp-f6 定）"
+status = "open"
+found_by = "kelp-7e 在 esctest 分诊时读 libghostty 的 device_status.zig"
