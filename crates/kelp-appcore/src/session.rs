@@ -2009,13 +2009,18 @@ impl Session {
     }
 
     /// 在 `win` 上执行一条命令（菜单、快捷键、右键菜单）。正在关的窗口（发了 CLOSE_WINDOW、
-    /// 前端还没释放）不再接命令：不能在它里面开出 tab，New Window 也不从它取工作目录。
+    /// 前端还没释放）不再接窗口的命令，不能在它里面开出 tab；和窗口无关的命令（退出、字号、
+    /// Settings、New Window）照常执行，当作没有窗口发的（New Window 不从它取工作目录）。
     fn perform(&mut self, win: WindowId, action: Action) {
         if self.closing(win) {
-            debug!(
-                "command {} for a closing window; dropped",
-                commands::id(action)
-            );
+            if commands::is_app(action) {
+                self.perform_app(None, action);
+            } else {
+                debug!(
+                    "command {} for a closing window; dropped",
+                    commands::id(action)
+                );
+            }
             return;
         }
         debug!("command {}", commands::id(action));
@@ -15668,11 +15673,11 @@ mod tests {
         assert_eq!(shapes(&mut h.app), [CursorShape::Default]);
     }
 
-    /// 窗口发了 CLOSE_WINDOW、前端还没释放时不再接命令：快捷键、菜单、tab 栏的 +、拖进来的
-    /// pane 都丢掉，菜单按没有窗口算。
+    /// 窗口发了 CLOSE_WINDOW、前端还没释放时不再接窗口的命令：快捷键、菜单、tab 栏的 +、拖进来
+    /// 的 pane 都丢掉，菜单按没有窗口算。和窗口无关的命令照常执行。
     #[test]
     #[cfg(target_os = "macos")]
-    fn a_closing_window_takes_no_commands() {
+    fn a_closing_window_takes_only_app_commands() {
         let clip = clipboard();
         let mut h = offscreen(session(&clip, Arc::new(NoWake)));
         h.attach(WIN2, 0, ChromeMode::Native);
@@ -15695,9 +15700,20 @@ mod tests {
         h.app.set_can_open_windows(true);
         drain(&mut h.app, |_| {});
         h.app.perform(WIN2, Action::NewWindow);
-        assert_eq!(effects(&mut h.app), Vec::<String>::new());
-        h.app.perform(WIN, Action::NewWindow);
         assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+        let size = h.app.font_size;
+        h.app.perform(WIN2, Action::IncreaseFontSize);
+        assert!(h.app.font_size > size);
+        // 窗口的命令不用 tab 也能起作用的：侧栏开关（tab 在侧边时；状态文件写到临时目录）。
+        let dir = tempfile::tempdir().unwrap();
+        h.app.state_path = Some(dir.path().join("state.toml"));
+        h.app.config.window.tab_position = TabPlacement::Left;
+        let collapsed = |app: &Session, win| app.windows.get(win).unwrap().sidebar.collapsed;
+        let (win, win2) = (collapsed(&h.app, WIN), collapsed(&h.app, WIN2));
+        h.app.perform(WIN2, Action::ToggleSidebar);
+        assert_eq!(collapsed(&h.app, WIN2), win2);
+        h.app.perform(WIN, Action::ToggleSidebar);
+        assert_eq!(collapsed(&h.app, WIN), !win);
     }
 
     /// 拆出正在组字的 pane：组字取消，不带到新 tab 里。
