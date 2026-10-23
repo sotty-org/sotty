@@ -220,7 +220,7 @@ final class TabDragTests: XCTestCase {
     }
 
     /// 最上面窗口的主人：别的进程在拖动层（500）以上的窗口、查不到的窗口跳过，往下找；本进程的不跳。
-    /// 跳完下面没有窗口是 nothing；看满 maxDepth 层或者兜圈是 unknown。
+    /// 跳完下面没有窗口是 nothing，跳过过查不到的窗口时是 unknown；看满 maxDepth 层或者兜圈是 unknown。
     func testTheTopWindowOwnerSkipsAnotherProcesssDragImage() {
         let saved = (TerminalWindowController.windowBelow, TerminalWindowController.windowInfo)
         defer { (TerminalWindowController.windowBelow, TerminalWindowController.windowInfo) = saved }
@@ -263,7 +263,9 @@ final class TabDragTests: XCTestCase {
         stack = [(nil, 0), (me, 0)]
         XCTAssertEqual(top(), .kelp, "a window that went away")
         stack = [(nil, 0)]
-        XCTAssertEqual(top(), .nothing, "only a window that went away")
+        XCTAssertEqual(top(), .unknown, "only a window that went away: what is below it is not known")
+        stack = [(nil, 0), (other, dragging)]
+        XCTAssertEqual(top(), .unknown, "a window that went away over a drag image")
         stack = Array(repeating: (other, dragging), count: 7) + [(me, 0)]
         XCTAssertEqual(top(), .kelp, "the eighth window")
         stack = Array(repeating: (other, dragging), count: 9)
