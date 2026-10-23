@@ -140,8 +140,9 @@ final class SettingsUITests: XCTestCase {
     // MARK: 灰掉的行
 
     /// 按 SettingsPages.swift 的 isDisabled 的规则，这份状态里该灰掉的行（`页/节/项`）。照 JSON 另算
-    /// 一遍，不调 isDisabled。结构上的字段（problem、pages、页的 id 和 sections、节的 title 和 items、
-    /// 项的 title）缺了就失败，不当成空的；项的 key、disabled、requires_class 本来就可以不写。
+    /// 一遍，不调 isDisabled。结构上的字段（pages、页的 id 和 sections、节的 title 和 items、项的 title）
+    /// 缺了就失败，不当成空的；problem 和项的 key、disabled、requires_class 本来就可以不写（Swift 侧
+    /// 都是可选的）。
     static func disabledRows(_ view: JSONValue, file: StaticString = #filePath, line: UInt = #line) throws
         -> [String]
     {
@@ -158,7 +159,7 @@ final class SettingsUITests: XCTestCase {
             try XCTUnwrap(field(object, name).string, "\(name) is not a string", file: file, line: line)
         }
         let view = try object(view)
-        let problem = try field(view, "problem") != .null
+        let problem = view["problem"].map { $0 != .null } ?? false
         var rows: [String] = []
         for page in try array(view, "pages") {
             let page = try object(page)

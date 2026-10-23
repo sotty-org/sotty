@@ -1226,11 +1226,32 @@ final class RuntimeTests: XCTestCase {
         waitUntil("the moved tab active", otherChrome.tabs.active) { $0 == first }
         XCTAssertEqual(calls, ["activate", "present 1"])
 
-        // 拖出来开新窗口：新窗口下一轮才建。【实测】通知照样留着：检查的时候 tab 一直在某个窗口的列表里。
-        kelp_tab_move_to_new_window(try XCTUnwrap(other.handle), first)
+        // 拖出来开新窗口：走拖 tab 结束的处理（tabDragEnded），和 testATabMovesBetweenWindowsAndOutToANewOne
+        // 一样换掉当前事件和落点上的窗口：松开鼠标、落在桌面上、没有显示着的终端窗口。新窗口下一轮才建。
+        // 【实测】通知照样留着：检查的时候 tab 一直在某个窗口的列表里。
+        let screen = try XCTUnwrap(NSScreen.screens.first, "needs a screen to place the new window")
+        let saved = (
+            TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
+            TerminalWindowController.isOnScreen, TerminalWindowController.topWindowOwner
+        )
+        defer {
+            (
+                TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
+                TerminalWindowController.isOnScreen, TerminalWindowController.topWindowOwner
+            ) = saved
+        }
+        let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+        TerminalWindowController.currentEvent = { up }
+        TerminalWindowController.windowNumberAt = { _ in 0 }
+        TerminalWindowController.isOnScreen = { _ in false }
+        TerminalWindowController.topWindowOwner = { _ in .nothing }
+        let drop = NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
+        other.tabDragBegan(at: NSPoint(x: other.window.frame.minX + 40, y: other.window.frame.maxY - 20))
+        other.tabDragEnded(first, at: drop, dropped: false)
         waitUntil("the torn-off window", runtime.windows.count, timeout: 5) { $0 == 3 }
         let torn = try XCTUnwrap(runtime.windows.last)
-        torn.pushGeometry()
         waitUntil("the tab in the torn-off window", torn.chromeController?.tabs.tabs.map(\.id) ?? [],
             tick: { runtime.tick() }) { $0 == [first] }
         // 等的是什么都没发生，转满这段时间。
