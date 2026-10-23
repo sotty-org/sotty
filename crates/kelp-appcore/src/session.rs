@@ -13230,6 +13230,7 @@ mod tests {
         *fake.viewport.lock().unwrap() = kelp_core::Viewport {
             display_offset: 50,
             history: 100,
+            top: 0,
         };
         h.app.render(WIN);
         let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
@@ -13310,6 +13311,7 @@ mod tests {
         *fake.viewport.lock().unwrap() = kelp_core::Viewport {
             display_offset: 50,
             history: 100,
+            top: 0,
         };
         h.app.render(WIN);
         let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
@@ -13465,6 +13467,7 @@ mod tests {
         *left.viewport.lock().unwrap() = kelp_core::Viewport {
             display_offset: 50,
             history: 100,
+            top: 0,
         };
         h.app.render(WIN);
         let layout = h.app.active_layout(WIN);
