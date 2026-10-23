@@ -258,6 +258,11 @@ fn reply(cmd: &Command, image_id: u32, message: &str) -> Option<Vec<u8>> {
 }
 
 impl Graphics {
+    /// 仓库里图片解出来的字节数，见 `Terminal::memory_stats`。
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.images.bytes
+    }
+
     pub(crate) fn set_policy(&mut self, policy: ImagePolicy) {
         self.policy = policy;
         self.evict(0, 0);

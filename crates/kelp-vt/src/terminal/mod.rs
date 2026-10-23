@@ -8,6 +8,7 @@ mod dispatch;
 mod keys;
 mod links;
 mod measure;
+mod memory;
 mod mouse;
 mod ops;
 mod osc;
@@ -31,6 +32,7 @@ use kelp_core::{
 use crate::modes::{Mode, ModeSet};
 use crate::parser::Parser;
 use crate::storage::{Cell, FxHashMap, PageList, Semantic, Tracked};
+pub use memory::MemoryStats;
 use screen::{Cursor, Screen};
 
 /// 解析器之外的全部状态。

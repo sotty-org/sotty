@@ -53,6 +53,22 @@ fn under(id: &str, parent: &str) -> bool {
 }
 
 impl StatusStore {
+    /// 记录占的字节（按容量，字符串按长度），见 `Terminal::memory_stats`。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.records.capacity() * size_of::<ProgramStatus>()
+            + self
+                .records
+                .iter()
+                .map(|r| {
+                    r.id.len()
+                        + [&r.app, &r.title, &r.msg]
+                            .iter()
+                            .map(|f| f.as_ref().map_or(0, String::len))
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
     pub(crate) fn records(&self) -> &[ProgramStatus] {
         &self.records
     }

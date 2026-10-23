@@ -52,6 +52,16 @@ pub(crate) struct Links {
     pub(crate) collections: u32,
 }
 
+impl Links {
+    /// 表本身的占用（URI 和 id 的字节、各个表的容量），见 `Terminal::memory_stats`。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.bytes
+            + self.uris.capacity() * size_of::<Option<Key>>()
+            + self.index.capacity() * (size_of::<(Key, u32)>() + 1)
+            + self.free.capacity() * size_of::<u32>()
+    }
+}
+
 impl Default for Links {
     fn default() -> Self {
         Links {
