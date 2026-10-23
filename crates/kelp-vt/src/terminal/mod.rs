@@ -12,6 +12,7 @@ mod mouse;
 mod ops;
 mod osc;
 mod screen;
+mod search;
 mod selection;
 mod snapshot;
 mod status;
@@ -23,9 +24,10 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes,
-    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionKind,
-    TermConfig, TermEvent, TerminalCore, TextCluster, ViewPoint, ViewportScroll,
+    ClearOutcome, ClipboardKind, CursorShape, FindOutcome, GridSize, HitInfo, Identity, KeyEvent,
+    Modes, MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SearchMatch,
+    SearchQuery, SearchSpace, SelectOp, SelectionKind, TermConfig, TermEvent, TerminalCore,
+    TextCluster, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -124,6 +126,9 @@ pub(crate) struct State {
     checksum: checksum::Flags,
     /// RIS、DECSTR 恢复成的算法，见 [`Terminal::set_checksum_default`]。
     checksum_default: checksum::Flags,
+    /// 搜索用的布局代号（`SearchSpace::layout`）：行的稳定编号重新排过、或者换了一套（resize、切屏、
+    /// RIS）时加一。
+    layout: u64,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -303,6 +308,10 @@ impl State {
                 self.viewport = Viewport::Active;
                 return;
             }
+            ViewportScroll::Reveal(row) => {
+                self.reveal(row);
+                return;
+            }
             ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => {
                 let dir = if scroll == ViewportScroll::PrevPrompt {
                     -1
@@ -365,6 +374,33 @@ impl State {
                     self.viewport = Viewport::Pin;
                 }
             }
+        }
+    }
+
+    /// `ViewportScroll::Reveal`：第 `row` 行（稳定编号）不在视口里时把它滚到视口中间，到头就停在头上。
+    /// 已经修剪掉、或者还没有的行不动。只在主屏上调（alt screen 的视口不动）。
+    fn reveal(&mut self, row: u64) {
+        let pages = &self.primary.pages;
+        let (first, history) = (pages.first_stable(), pages.history());
+        let rows = self.rows as usize;
+        let Some(i) = row.checked_sub(first).map(|i| i as usize) else {
+            return;
+        };
+        let top = history - self.viewport_offset();
+        if i >= history + rows || (top..top + rows).contains(&i) {
+            return;
+        }
+        let t = i.saturating_sub(rows / 2);
+        if t >= history {
+            self.viewport = Viewport::Active;
+        } else if t == 0 {
+            self.viewport = Viewport::Top;
+        } else {
+            self.primary.viewport_pin = Tracked {
+                row: first + t as u64,
+                col: 0,
+            };
+            self.viewport = Viewport::Pin;
         }
     }
 
@@ -487,6 +523,7 @@ impl Terminal {
                 checksum_reports: false,
                 checksum: Default::default(),
                 checksum_default: Default::default(),
+                layout: 0,
             },
         }
     }
@@ -766,6 +803,7 @@ impl TerminalCore for Terminal {
             return;
         }
         let st = &mut self.st;
+        st.layout += 1;
         // 只有主屏、并且 DECAWM 开着才 reflow（libghostty 相同）。
         let reflow = st.modes.get(Mode::Autowrap);
         for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
@@ -972,6 +1010,21 @@ impl TerminalCore for Terminal {
 
     fn selection_text(&self) -> Option<String> {
         self.st.selection_text()
+    }
+
+    fn search_space(&self, query: &SearchQuery<'_>) -> Option<SearchSpace> {
+        Some(self.st.search_space(query))
+    }
+
+    fn find(
+        &self,
+        query: &SearchQuery<'_>,
+        layout: u64,
+        rows: Range<u64>,
+        max_matches: usize,
+        out: &mut Vec<SearchMatch>,
+    ) -> FindOutcome {
+        self.st.find(query, layout, rows, max_matches, out)
     }
 
     fn has_selection(&self) -> bool {

@@ -1241,6 +1241,7 @@ mod tests {
         run.pane.snapshot.borrow_mut().viewport = Viewport {
             display_offset: 0,
             history: 50,
+            top: 0,
         };
         assert!(run.pane.wheel(3, at, (40, 50), Modifiers::empty()));
         assert_eq!(take(&run), [Call::Scroll(ViewportScroll::Lines(3))]);

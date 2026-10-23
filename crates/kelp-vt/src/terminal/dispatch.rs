@@ -692,6 +692,8 @@ impl State {
         if self.selection.is_some_and(|s| s.alt == on) {
             self.selection = None;
         }
+        // 两个屏的行各编各的号。
+        self.layout += 1;
         if on {
             if mode == Mode::AltScreenSave {
                 self.save_cursor();
@@ -762,6 +764,8 @@ impl State {
     /// RIS。
     fn full_reset(&mut self) {
         let (cols, rows, bytes) = (self.cols, self.rows, self.scrollback_bytes);
+        // 新的屏幕从 0 重新编号。
+        self.layout += 1;
         self.primary = super::Screen::new(cols, rows, bytes);
         self.alt = super::Screen::new(cols, rows, 0);
         self.alt_active = false;
