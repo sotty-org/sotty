@@ -390,13 +390,25 @@ where
 
         {
             // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
-            // `_lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
+            // `lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
             // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
             // 中途 `return Err` 时也照样记下。
             #[cfg(feature = "lock-stats")]
             let mut hold = crate::lock_stats::HoldGuard::default();
+            // Kelp: lock-stats 下也记占着 lease 的时长，和 `hold` 一样先声明、最后 drop。
+            #[cfg(feature = "lock-stats")]
+            let mut lease_hold = crate::lock_stats::HoldGuard::lease();
+            // Kelp: lock-stats 的实验开关 narrow：先不占 lease，要拿数据锁时再占（见 lock_stats）。
+            #[cfg(feature = "lock-stats")]
+            let narrow = crate::lock_stats::narrow_lease();
+            #[cfg(not(feature = "lock-stats"))]
+            let narrow = false;
             // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
-            let _lease = self.handler.lease();
+            let mut lease = (!narrow).then(|| self.handler.lease());
+            #[cfg(feature = "lock-stats")]
+            if lease.is_some() {
+                lease_hold.start();
+            }
             let mut handler = None;
 
             loop {
@@ -418,6 +430,12 @@ where
                     Some(handler) => handler,
                     // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
                     None => {
+                        // Kelp: narrow 时到这里才占 lease。
+                        if lease.is_none() {
+                            lease = Some(self.handler.lease());
+                            #[cfg(feature = "lock-stats")]
+                            lease_hold.start();
+                        }
                         let locked = match self.handler.try_lock_unfair() {
                             // 积压到上限了，强制加锁。
                             None if unprocessed >= READ_BUFFER_SIZE => self.handler.lock_unfair(),
@@ -438,6 +456,7 @@ where
                 #[cfg(feature = "lock-stats")]
                 {
                     hold.bytes = processed;
+                    lease_hold.bytes = processed;
                 }
 
                 if processed >= MAX_LOCKED_READ {

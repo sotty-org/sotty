@@ -6,9 +6,14 @@
 //! CPU 时间就是被挤下了 CPU。
 //!
 //! 记录放在进程级的缓冲里（基准程序在一个进程里跑），[`take`] 取走，[`Summary`] 汇总。
+//!
+//! 另外单独记 PTY 线程每次占着 lease（[`crate::sync::FairMutex::lease`]）的时长（[`take_leases`]）：
+//! lease 从一次读、解析循环的开头一直占到结尾，比数据锁长，主线程的 `lock()` 先排在它上面。
+//! [`set_narrow_lease`] 是只给基准程序用的实验开关：打开以后 PTY 线程等到要拿数据锁时才占
+//! lease，读 PTY 不在 lease 里（kelp-render 设计文档 §9.1）。
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// 一次持锁。
@@ -25,23 +30,58 @@ pub struct Hold {
 /// 最多攒这么多条，再多就只计数不记（256 MB 的日志按 64 KB 一块约 4000 条）。
 const MAX_RECORDS: usize = 1 << 20;
 
-static RECORDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-
-/// 取走目前攒下的记录，以及因为超过上限没记下的条数。
-pub fn take() -> (Vec<Hold>, u64) {
-    let records = std::mem::take(&mut *RECORDS.lock().unwrap_or_else(|e| e.into_inner()));
-    let dropped = DROPPED.swap(0, Ordering::Relaxed);
-    (records, dropped)
+/// 一种记录的缓冲和超过上限没记下的条数。
+struct Records {
+    holds: Mutex<Vec<Hold>>,
+    dropped: AtomicU64,
 }
 
-pub(crate) fn record(hold: Hold) {
-    let mut records = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
-    if records.len() < MAX_RECORDS {
-        records.push(hold);
-    } else {
-        DROPPED.fetch_add(1, Ordering::Relaxed);
+impl Records {
+    const fn new() -> Records {
+        Records {
+            holds: Mutex::new(Vec::new()),
+            dropped: AtomicU64::new(0),
+        }
     }
+
+    fn take(&self) -> (Vec<Hold>, u64) {
+        let holds = std::mem::take(&mut *self.holds.lock().unwrap_or_else(|e| e.into_inner()));
+        (holds, self.dropped.swap(0, Ordering::Relaxed))
+    }
+
+    fn record(&self, hold: Hold) {
+        let mut holds = self.holds.lock().unwrap_or_else(|e| e.into_inner());
+        if holds.len() < MAX_RECORDS {
+            holds.push(hold);
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 数据锁。
+static DATA: Records = Records::new();
+/// lease。`bytes` 是这次循环一共解析的字节数。
+static LEASES: Records = Records::new();
+static NARROW_LEASE: AtomicBool = AtomicBool::new(false);
+
+/// 取走目前攒下的持数据锁记录，以及因为超过上限没记下的条数。
+pub fn take() -> (Vec<Hold>, u64) {
+    DATA.take()
+}
+
+/// 同 [`take`]，取的是占着 lease 的记录。
+pub fn take_leases() -> (Vec<Hold>, u64) {
+    LEASES.take()
+}
+
+/// 实验开关，只给基准程序用：`true` 时 PTY 线程要拿数据锁时才占 lease，之前的读不占。
+pub fn set_narrow_lease(on: bool) {
+    NARROW_LEASE.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn narrow_lease() -> bool {
+    NARROW_LEASE.load(Ordering::Relaxed)
 }
 
 /// 本线程到目前为止用掉的 CPU 时间。
@@ -66,14 +106,23 @@ pub(crate) fn thread_cpu() -> Duration {
 
 /// 一次持锁的计时：拿到锁时 [`start`](Self::start)，drop 时记录（没 start 过就不记）。
 /// 调用方让它比锁晚 drop（先声明），记录就发生在放锁之后；提前返回时也会记。
+/// `default()` 记数据锁，[`lease`](Self::lease) 记 lease。
 #[derive(Default)]
 pub(crate) struct HoldGuard {
     started: Option<(Instant, Duration)>,
     /// 到目前为止解析的字节数，调用方边解析边更新。
     pub(crate) bytes: usize,
+    lease: bool,
 }
 
 impl HoldGuard {
+    pub(crate) fn lease() -> HoldGuard {
+        HoldGuard {
+            lease: true,
+            ..HoldGuard::default()
+        }
+    }
+
     pub(crate) fn start(&mut self) {
         self.started = Some((Instant::now(), thread_cpu()));
     }
@@ -82,11 +131,12 @@ impl HoldGuard {
 impl Drop for HoldGuard {
     fn drop(&mut self) {
         if let Some((wall, cpu)) = self.started.take() {
-            record(Hold {
+            let hold = Hold {
                 wall: wall.elapsed(),
                 cpu: thread_cpu().saturating_sub(cpu),
                 bytes: self.bytes,
-            });
+            };
+            if self.lease { &LEASES } else { &DATA }.record(hold);
         }
     }
 }
