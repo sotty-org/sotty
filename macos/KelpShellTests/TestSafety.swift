@@ -92,7 +92,7 @@ final class TestSafetyTests: XCTestCase {
     func testAHiddenWindowNeverPopsUpAMenu() {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let controller = TerminalWindowController(
-            contentSize: NSSize(width: 200, height: 100), runtime: nil, chrome: .native)
+            contentSize: NSSize(width: 200, height: 100), runtime: nil)
         defer { controller.detach() }
         XCTAssertFalse(controller.window.isVisible)
         let menu = RecordingMenu(title: "")

@@ -97,7 +97,7 @@ final class Runtime {
     func openWindow(contentSize: NSSize, seed: UInt64 = 0) -> TerminalWindowController? {
         guard let app else { return nil }
         let controller = TerminalWindowController(
-            contentSize: contentSize, runtime: self, chrome: WindowChrome.preferred)
+            contentSize: contentSize, runtime: self)
         let view = controller.view
         var config = kelp_window_config_s(
             surface_kind: UInt32(KELP_SURFACE_CA_METAL_LAYER.rawValue),
@@ -105,7 +105,8 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            chrome: controller.chrome.cValue,
+            // Swift 外壳只用原生的 tab 栏和侧栏（Drawn 已删，macos-shell.md §3.6）。
+            chrome: UInt32(KELP_CHROME_NATIVE.rawValue),
             seed: seed)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
@@ -280,12 +281,11 @@ final class Runtime {
     }
 
     /// 点了通知：Kelp 到前台；到各个窗口的 tab 列表里找那个 tab 现在在哪（可能挪过窗口），切过去，
-    /// 把窗口带到前面。找不到（tab 关了，或者在 Drawn 窗口里：Drawn 不发 TABS_CHANGED，不知道它有
-    /// 哪些 tab）时只到前台。
+    /// 把窗口带到前面。找不到（tab 关了）时只到前台。
     func openNotice(tab: UInt64) {
         activate()
         let holder = windows.first { controller in
-            controller.chromeController?.tabs.tabs.contains { $0.id == tab } == true
+            controller.chromeController.tabs.tabs.contains { $0.id == tab }
         }
         guard let controller = holder, let handle = controller.handle else { return }
         kelp_tab_select(handle, tab)
@@ -304,13 +304,12 @@ final class Runtime {
 
     private var noticeCheckQueued = false
 
-    /// 清掉不在任何窗口里的 tab 的通知。有 Drawn 窗口时不清：不知道它有哪些 tab。
+    /// 清掉不在任何窗口里的 tab 的通知。
     private func clearClosedNotices() {
         noticeCheckQueued = false
         var open = Set<UInt64>()
         for controller in windows {
-            guard let chrome = controller.chromeController else { return }
-            open.formUnion(chrome.tabs.tabs.map(\.id))
+            open.formUnion(controller.chromeController.tabs.tabs.map(\.id))
         }
         notifications.clear(notifications.posted.subtracting(open))
     }
