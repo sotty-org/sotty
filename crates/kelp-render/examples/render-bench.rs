@@ -4,7 +4,7 @@
 //!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll [--secs 4] [--panes 1|2|4] [--opacity 1]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
-//!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64]
+//!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64] [--load 0] [--pty-qos default|initiated|interactive] [--lease wide|narrow] [--role app|cli]
 //!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12] [--language zh-Hans]
 //!
 //! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
@@ -22,6 +22,20 @@
 //! 主线程不取快照的基线，比较两轮的吞吐量。带 `--features lock-stats` 编译时，再输出 PTY 线程每次
 //! 持锁的墙钟时长、CPU 时间和被挤下 CPU 的时间（kelp-term 的 `lock_stats`），两轮各一组（`base_hold_*`、
 //! `run_hold_*`）。
+//!
+//! 优先级反转（§9.1）：主线程设成 user-interactive，和 app 的主线程一样。`--load N` 另起 N 个 default
+//! QoS 的忙循环线程，两轮都开着，人为把 CPU 占满。`--pty-qos` 在 PTY 线程起来以后把它的 QoS 抬到
+//! user-initiated 或 user-interactive（`pthread_override_qos_class_start_np`，只抬不降），不改
+//! kelp-term。主线程拿锁拆成两步记：先等 lease（PTY 线程整个读、解析的循环都占着它），再等数据锁。
+//! 另外记主线程每帧醒来晚了多少（`main_late_*`），以及取快照加画一帧期间被挤下 CPU 的时间
+//! （墙钟减本线程 CPU 时间，`main_off_cpu_*`）。每轮开头记 loadavg。`lock-stats` 下还输出 PTY 线程
+//! 每次占着 lease 的时长（`{base,run}_lease_*`）；`--lease narrow` 打开 kelp-term 的实验开关，PTY 线程
+//! 要拿数据锁时才占 lease（`lock_stats::set_narrow_lease`，只有 `lock-stats` 下能用）。
+//!
+//! `--role app`（默认）先把进程的 task role 设成前台 app。从终端起的进程 role 是 unspecified，
+//! user-initiated、user-interactive 都被压在 default 的优先级 31 上，上面这些 QoS 都不生效；
+//! `--role cli` 就是这种情形（从终端 `cargo run` 起 Kelp 时一样）。JSON 里的 `main_pri`、`pty_pri`、
+//! `load_pri` 是三类线程实际的调度优先级。
 //!
 //! 内容生成与原型相同：xorshift64* 同一个种子，ASCII 随机字符、随机 truecolor 前景、背景取 1/3 亮度、随机粗斜体。
 
@@ -49,6 +63,10 @@ struct Args {
     language: Option<String>,
     panes: usize,
     opacity: f32,
+    load: usize,
+    pty_qos: String,
+    lease: String,
+    role: String,
 }
 
 fn args() -> Args {
@@ -67,6 +85,10 @@ fn args() -> Args {
         language: Some("zh-Hans".into()),
         panes: 1,
         opacity: 1.0,
+        load: 0,
+        pty_qos: "default".into(),
+        lease: "wide".into(),
+        role: "app".into(),
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "steady".into());
@@ -82,6 +104,10 @@ fn args() -> Args {
             "--panes" => a.panes = v().parse().unwrap(),
             "--opacity" => a.opacity = v().parse().unwrap(),
             "--mb" => a.mb = v().parse().unwrap(),
+            "--load" => a.load = v().parse().unwrap(),
+            "--pty-qos" => a.pty_qos = v(),
+            "--lease" => a.lease = v(),
+            "--role" => a.role = v(),
             "--family" => a.family = v(),
             // 逗号分隔，空的项去掉（`--fallback ''` 是不要回退字体）
             "--fallback" => {
@@ -490,11 +516,135 @@ impl kelp_term::io::PtyListener for LockListener {
 
 type Shared = Arc<kelp_term::sync::FairMutex<Box<dyn kelp_core::TerminalCore>>>;
 
+/// QoS 的几档（`sys/qos.h`）。
+#[cfg(target_os = "macos")]
+mod qos {
+    pub const USER_INTERACTIVE: u32 = 0x21;
+    pub const USER_INITIATED: u32 = 0x19;
+
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
+        fn pthread_override_qos_class_start_np(
+            thread: Pthread,
+            qos: u32,
+            rel: i32,
+        ) -> *mut std::ffi::c_void;
+        fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+        static mach_task_self_: u32;
+        fn task_policy_set(task: u32, flavor: u32, info: *const i32, count: u32) -> i32;
+        fn pthread_mach_thread_np(thread: Pthread) -> u32;
+        fn pthread_self() -> Pthread;
+        fn thread_info(thread: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+    }
+
+    /// 把进程的 task role 设成前台 app（`TASK_CATEGORY_POLICY` = 1，`TASK_FOREGROUND_APPLICATION` = 1）。
+    /// 从终端或 agent 起的进程 role 是 unspecified，user-initiated、user-interactive 都被压在
+    /// default 的优先级 31 上（实测）；由 LaunchServices 起的 app 是前台 role，user-interactive 是 47。
+    /// 不设的话量出来的是同优先级的时间片轮转，不是 app 里的情形。
+    pub fn set_foreground_role() {
+        // SAFETY: 只改本进程的 task policy；role 是一个 i32。
+        let rc = unsafe { task_policy_set(mach_task_self_, 1, &1, 1) };
+        assert_eq!(rc, 0, "task_policy_set");
+    }
+
+    /// 线程现在的调度优先级（`THREAD_EXTENDED_INFO` 的 `pth_curpri`），`None` 是当前线程。
+    pub fn cur_pri(thread: Option<Pthread>) -> i32 {
+        // thread_extended_info：两个 u64、八个 i32、64 字节的名字，共 28 个 natural_t；
+        // pth_curpri 是第 10 个 i32（下标 9）。
+        let mut info = [0i32; 28];
+        let mut count = 28u32;
+        // SAFETY: pthread_mach_thread_np 不加引用；info 是 28 个 natural_t 的缓冲。
+        let rc = unsafe {
+            let port = pthread_mach_thread_np(thread.unwrap_or_else(|| pthread_self()));
+            thread_info(port, 5, info.as_mut_ptr(), &mut count)
+        };
+        if rc == 0 { info[9] } else { -1 }
+    }
+
+    type Pthread = std::os::unix::thread::RawPthread;
+
+    #[repr(C)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+
+    /// 本线程的 QoS。
+    pub fn set_self(qos: u32) {
+        // SAFETY: 只改本线程的 QoS。
+        let rc = unsafe { pthread_set_qos_class_self_np(qos, 0) };
+        assert_eq!(rc, 0, "pthread_set_qos_class_self_np");
+    }
+
+    /// 把别的线程的 QoS 抬到 `qos`，直到进程结束（override 不撤）。
+    pub fn raise(thread: Pthread, qos: u32) {
+        // SAFETY: thread 是活着的线程（JoinHandle 还在调用方手里）。
+        let o = unsafe { pthread_override_qos_class_start_np(thread, qos, 0) };
+        assert!(!o.is_null(), "pthread_override_qos_class_start_np");
+    }
+
+    /// 本线程到目前为止用掉的 CPU 时间（`CLOCK_THREAD_CPUTIME_ID` 是 16）。
+    pub fn thread_cpu() -> std::time::Duration {
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: 只写 ts。
+        unsafe { clock_gettime(16, &mut ts) };
+        std::time::Duration::new(ts.sec as u64, ts.nsec as u32)
+    }
+}
+
+/// 本线程到目前为止用掉的 CPU 时间。只在 macOS 上量，别处是 0（被挤下 CPU 的时间就等于墙钟）。
+fn thread_cpu() -> Duration {
+    #[cfg(target_os = "macos")]
+    return qos::thread_cpu();
+    #[cfg(not(target_os = "macos"))]
+    Duration::ZERO
+}
+
+/// `--pty-qos` 的值换成 QoS 档，default 是不抬。
+#[cfg(target_os = "macos")]
+fn pty_qos(name: &str) -> Option<u32> {
+    match name {
+        "default" => None,
+        "initiated" => Some(qos::USER_INITIATED),
+        "interactive" => Some(qos::USER_INTERACTIVE),
+        other => panic!("--pty-qos 只认 default、initiated、interactive，收到 {other}"),
+    }
+}
+
+/// N 个忙循环线程，`stop` 置位时退出。
+fn start_load(
+    n: usize,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    (0..n)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    std::hint::black_box(x);
+                }
+            })
+        })
+        .collect()
+}
+
+fn loadavg() -> String {
+    std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default()
+}
+
 /// 起一个 kelp-vt 内核和 PTY 线程，子进程 `cat path`
+/// 返回值的第三项是 PTY 线程起来、抬完 QoS 以后的调度优先级（macOS 以外是 -1）。
 fn spawn_cat(
+    a: &Args,
     grid: kelp_core::GridSize,
     path: &std::path::Path,
-) -> (Shared, Arc<std::sync::atomic::AtomicBool>) {
+) -> (Shared, Arc<std::sync::atomic::AtomicBool>, i32) {
     use kelp_term::pty;
     let config = kelp_core::TermConfig {
         size: grid,
@@ -526,10 +676,23 @@ fn spawn_cat(
     };
     let p = pty::new(&options, size).expect("pty");
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (_sender, _thread) =
+    let (_sender, thread) =
         kelp_term::io::spawn(p, shared.clone(), LockListener(done.clone()), true)
             .expect("pty 线程");
-    (shared, done)
+    #[cfg(target_os = "macos")]
+    let pri = {
+        use std::os::unix::thread::JoinHandleExt;
+        if let Some(q) = pty_qos(&a.pty_qos) {
+            qos::raise(thread.as_pthread_t(), q);
+        }
+        qos::cur_pri(Some(thread.as_pthread_t()))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let pri = {
+        let _ = (a, thread);
+        -1
+    };
+    (shared, done, pri)
 }
 
 fn lock(a: &Args) {
@@ -547,11 +710,36 @@ fn lock(a: &Args) {
     let mut grid = r.grid_size();
     grid.cols = a.cols;
     grid.rows = a.rows;
+    // `--role app`（默认）：和 LaunchServices 起的 app 一样是前台 role，QoS 才真的分出高低；
+    // `--role cli` 保持终端里起的样子（见 `qos::set_foreground_role`）。
+    #[cfg(target_os = "macos")]
+    match a.role.as_str() {
+        "app" => qos::set_foreground_role(),
+        "cli" => {}
+        other => panic!("--role 只认 app、cli，收到 {other}"),
+    }
+    #[cfg(target_os = "macos")]
+    qos::set_self(qos::USER_INTERACTIVE);
+    set_lease(&a.lease);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loaders = start_load(a.load, &stop);
+    // 主线程和一个忙线程实际的调度优先级，写进 JSON，证明 QoS 生效了。
+    #[cfg(target_os = "macos")]
+    let (main_pri, load_pri) = {
+        use std::os::unix::thread::JoinHandleExt;
+        let load = loaders
+            .first()
+            .map_or(-1, |l| qos::cur_pri(Some(l.as_pthread_t())));
+        (qos::cur_pri(None), load)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (main_pri, load_pri) = (-1, -1);
 
     // 基线：主线程不碰内核，只等 cat 结束
     let _ = holds("base");
+    let base_loadavg = loadavg();
     let t = Instant::now();
-    let (_core, done) = spawn_cat(grid, &path);
+    let (_core, done, _) = spawn_cat(a, grid, &path);
     while !done.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -559,19 +747,31 @@ fn lock(a: &Args) {
     let base_holds = holds("base");
 
     // 正常出帧：120 Hz 拿锁、取快照、画一帧
-    let (core, done) = spawn_cat(grid, &path);
+    let run_loadavg = loadavg();
+    let (core, done, pty_pri) = spawn_cat(a, grid, &path);
     let mut snap = RenderSnapshot::default();
     let mut pane = PaneView::default();
     let period = Duration::from_micros(8333);
-    let (mut wait, mut snapshot, mut draw) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut wait, mut lease_wait, mut snapshot, mut draw) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut late, mut off_cpu) = (Vec::new(), Vec::new());
     let t = Instant::now();
+    let mut due = t;
     while !done.load(Ordering::SeqCst) {
         let tick = Instant::now();
+        late.push(ms(tick.saturating_duration_since(due)));
+        due = tick + period;
         let t0 = Instant::now();
+        let (t1, cpu1);
         {
-            let mut k = core.lock();
+            // 和 `FairMutex::lock` 一样先 lease 再数据锁，只是两段分开计时。
+            let lease = core.lease();
+            lease_wait.push(ms(t0.elapsed()));
+            let mut k = core.lock_unfair();
+            drop(lease);
             wait.push(ms(t0.elapsed()));
-            let t1 = Instant::now();
+            t1 = Instant::now();
+            cpu1 = thread_cpu();
             k.snapshot(&mut snap);
             snapshot.push(ms(t1.elapsed()));
         }
@@ -579,24 +779,49 @@ fn lock(a: &Args) {
         let _ = r.render(&mut pane, &mut snap);
         snap.damage.clear();
         draw.push(ms(t2.elapsed()));
+        // 拿到锁以后到画完：墙钟减去本线程的 CPU 时间，是这段里被挤下 CPU 的时间。
+        off_cpu.push(ms(t1
+            .elapsed()
+            .saturating_sub(thread_cpu().saturating_sub(cpu1))));
         if let Some(rest) = period.checked_sub(tick.elapsed()) {
             std::thread::sleep(rest);
         }
     }
     let run_secs = t.elapsed().as_secs_f64();
     let run_holds = holds("run");
+    stop.store(true, Ordering::Relaxed);
+    for l in loaders {
+        let _ = l.join();
+    }
     let frames = wait.len();
     let max = |v: &[f64]| v.iter().cloned().fold(0.0, f64::max);
-    let wait_max = max(&wait);
+    let (wait_max, lease_max, late_max) = (max(&wait), max(&lease_wait), max(&late));
+    let off_max = max(&off_cpu);
+    let off_p99 = pct(&mut off_cpu, 0.99);
     println!(
-        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}{}{}}}",
+        "JSON {{\"cmd\":\"lock\",\"cols\":{},\"rows\":{},\"mb\":{:.1},\"load\":{},\"pty_qos\":\"{}\",\"lease\":\"{}\",\"role\":\"{}\",\"main_pri\":{},\"pty_pri\":{},\"load_pri\":{},\"base_loadavg\":\"{}\",\"run_loadavg\":\"{}\",\"frames\":{},\"lock_wait_p50\":{:.3},\"lock_wait_p99\":{:.3},\"lock_wait_max\":{:.3},\"lease_wait_p99\":{:.3},\"lease_wait_max\":{:.3},\"main_late_p99\":{:.3},\"main_late_max\":{:.3},\"main_off_cpu_p99\":{:.3},\"main_off_cpu_max\":{:.3},\"snapshot_p50\":{:.3},\"snapshot_p99\":{:.3},\"draw_p50\":{:.3},\"draw_p99\":{:.3},\"base_mb_s\":{:.1},\"run_mb_s\":{:.1}{}{}}}",
         a.cols,
         a.rows,
         bytes / 1048576.0,
+        a.load,
+        a.pty_qos,
+        a.lease,
+        a.role,
+        main_pri,
+        pty_pri,
+        load_pri,
+        base_loadavg,
+        run_loadavg,
         frames,
         pct(&mut wait, 0.5),
         pct(&mut wait, 0.99),
         wait_max,
+        pct(&mut lease_wait, 0.99),
+        lease_max,
+        pct(&mut late, 0.99),
+        late_max,
+        off_p99,
+        off_max,
         pct(&mut snapshot, 0.5),
         pct(&mut snapshot, 0.99),
         pct(&mut draw, 0.5),
@@ -608,18 +833,26 @@ fn lock(a: &Args) {
     );
 }
 
-/// 取走 PTY 线程到目前为止的持锁记录，返回接在 JSON 后面的字段（以逗号开头），同时在 stderr 打一行
-/// 给人看。没开 `lock-stats` feature 时返回空串
+/// 取走 PTY 线程到目前为止的持数据锁和占 lease 的记录，返回接在 JSON 后面的字段（以逗号开头），
+/// 同时在 stderr 打两行给人看。没开 `lock-stats` feature 时返回空串
 #[cfg(feature = "lock-stats")]
 fn holds(round: &str) -> String {
-    let (records, dropped) = kelp_term::lock_stats::take();
-    let Some(s) = kelp_term::lock_stats::Summary::of(&records) else {
-        return format!(",\"{round}_hold_count\":0");
+    use kelp_term::lock_stats::{take, take_leases};
+    let (data, dropped) = take();
+    let (leases, leases_dropped) = take_leases();
+    summary(&format!("{round}_hold"), &data, dropped)
+        + &summary(&format!("{round}_lease"), &leases, leases_dropped)
+}
+
+#[cfg(feature = "lock-stats")]
+fn summary(key: &str, records: &[kelp_term::lock_stats::Hold], dropped: u64) -> String {
+    let Some(s) = kelp_term::lock_stats::Summary::of(records) else {
+        return format!(",\"{key}_count\":0");
     };
-    eprintln!("{round}: {s}; dropped {dropped}");
+    eprintln!("{key}: {s}; dropped {dropped}");
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     format!(
-        ",\"{round}_hold_count\":{},\"{round}_hold_dropped\":{dropped},\"{round}_hold_wall_p50\":{:.3},\"{round}_hold_wall_p99\":{:.3},\"{round}_hold_wall_max\":{:.3},\"{round}_hold_cpu_p99\":{:.3},\"{round}_hold_cpu_max\":{:.3},\"{round}_hold_off_cpu_p99\":{:.3},\"{round}_hold_off_cpu_max\":{:.3},\"{round}_hold_bytes_p50\":{}",
+        ",\"{key}_count\":{},\"{key}_dropped\":{dropped},\"{key}_wall_p50\":{:.3},\"{key}_wall_p99\":{:.3},\"{key}_wall_max\":{:.3},\"{key}_cpu_p99\":{:.3},\"{key}_cpu_max\":{:.3},\"{key}_off_cpu_p99\":{:.3},\"{key}_off_cpu_max\":{:.3},\"{key}_bytes_p50\":{}",
         s.count,
         ms(s.wall_p50),
         ms(s.wall_p99),
@@ -630,6 +863,23 @@ fn holds(round: &str) -> String {
         ms(s.off_cpu_max),
         s.bytes_p50,
     )
+}
+
+#[cfg(feature = "lock-stats")]
+fn set_lease(lease: &str) {
+    match lease {
+        "wide" => kelp_term::lock_stats::set_narrow_lease(false),
+        "narrow" => kelp_term::lock_stats::set_narrow_lease(true),
+        other => panic!("--lease {other}：只认 wide、narrow"),
+    }
+}
+
+#[cfg(not(feature = "lock-stats"))]
+fn set_lease(lease: &str) {
+    assert_eq!(
+        lease, "wide",
+        "--lease narrow 要带 --features lock-stats 编译"
+    );
 }
 
 #[cfg(not(feature = "lock-stats"))]
