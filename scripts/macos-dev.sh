@@ -5,6 +5,8 @@
 #   --run          构建后运行 Kelp.app
 #   --test         跑 Swift 单元测试（只有 debug：测试要 @testable import）
 #   --update-libs  libkelp_ffi.a 依赖的系统库变了时，改写 macos/Config/RustLibs.xcconfig
+# --test 时环境变量 KELP_XCTEST_ONLY 只跑这些测试（xcodebuild 的 -only-testing，空格分隔），例如
+# KELP_XCTEST_ONLY=KelpShellTests/RuntimeTests/testKeyLatencyFromSendEventToTheTerminal。
 # 产物在 cargo 的 target 目录下：xcode/{Debug,Release}/Kelp.app，DerivedData（含模块缓存）在
 # xcode/DerivedData，不写到 ~/Library/Developer/Xcode。
 set -euo pipefail
@@ -112,7 +114,9 @@ case $action in
         rm -rf "$results"
         status=0
         # xctest 跑过 KELP_XCTEST_LIMIT 秒（默认 10 分钟）就 sample 主线程再停掉（xctest-watchdog.sh）。
-        "${xcode[@]}" -resultBundlePath "$results" test &
+        only=()
+        for t in ${KELP_XCTEST_ONLY:-}; do only+=("-only-testing:$t"); done
+        "${xcode[@]}" -resultBundlePath "$results" ${only[@]+"${only[@]}"} test &
         tests=$!
         scripts/xctest-watchdog.sh "$tests" "${KELP_XCTEST_LIMIT:-600}" "$target/xcode/xctest-sample.txt" &
         watchdog=$!

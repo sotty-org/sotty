@@ -282,6 +282,7 @@ impl Terminal {
             } else {
                 st.primary.pages.history()
             },
+            top: st.stable_row(0),
         };
     }
 }

@@ -1,30 +1,10 @@
-// 原生的 tab 栏和侧栏（KELP_CHROME_NATIVE，docs/design/macos-shell.md §3.6 第 4a 阶段）：窗口内容换成
+// 原生的 tab 栏和侧栏（KELP_CHROME_NATIVE，docs/design/macos-shell.md §3.6 第 4a 阶段）：窗口内容是
 // NSSplitViewController，终端一栏加上左边的 sidebar 或右边的 inspector。tab 在顶部时没有侧栏。
 // 侧栏的宽度和折叠以 Rust 的状态文件为准：按 TAB_LAYOUT_CHANGED 设，用户改了才回报
 // （kelp_window_sidebar_changed），不设 autosaveName。
 
 import AppKit
 import CKelp
-
-/// tab 栏、侧栏和标题栏由谁画（kelp_chrome_e）。建窗口时定，之后不变。
-enum WindowChrome {
-    /// Rust 画在 TerminalView 里（第 4a 阶段之前）。
-    case drawn
-    /// Swift 用原生控件画，TerminalView 里只有终端区。
-    case native
-
-    var cValue: UInt32 {
-        switch self {
-        case .drawn: UInt32(KELP_CHROME_DRAWN.rawValue)
-        case .native: UInt32(KELP_CHROME_NATIVE.rawValue)
-        }
-    }
-
-    /// 开发期间默认 Rust 画（第 4a 阶段分几批合进来）。`defaults write <bundle id> KelpNativeChrome
-    /// -bool YES` 或启动参数 `-KelpNativeChrome YES` 换成原生。建窗口时读；测试直接改它。
-    static var preferred: WindowChrome =
-        UserDefaults.standard.bool(forKey: "KelpNativeChrome") ? .native : .drawn
-}
 
 /// TAB_LAYOUT_CHANGED 的数据（kelp_tab_layout_s）。
 struct TabLayout: Equatable {
@@ -208,7 +188,7 @@ final class ChromeController: NSSplitViewController {
     }
 
     /// BEGIN_TAB_RENAME：在 tab 现在所在的那一栏（顶部 tab 条或侧栏）开始就地改名。侧栏收起时
-    /// 不开始：输入框看不见（和 Drawn 模式 Rust 的 begin_rename 一样）。
+    /// 不开始：输入框看不见。
     func beginRename(_ id: UInt64) {
         if let sidebarTabs {
             guard sidebarItem?.isCollapsed == false else { return }
