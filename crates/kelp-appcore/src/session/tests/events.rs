@@ -731,6 +731,7 @@ fn scrolling_mid_drag_moves_the_selection_head_to_the_pointer() {
     *fake.viewport.lock().unwrap() = kelp_core::Viewport {
         display_offset: 50,
         history: 100,
+        top: 0,
     };
     h.app.render(WIN);
     let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
@@ -811,6 +812,7 @@ fn scrolling_before_the_drag_starts_leaves_the_click_alone() {
     *fake.viewport.lock().unwrap() = kelp_core::Viewport {
         display_offset: 50,
         history: 100,
+        top: 0,
     };
     h.app.render(WIN);
     let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
@@ -923,6 +925,7 @@ fn the_wheel_over_another_pane_mid_drag_leaves_the_selection() {
     *left.viewport.lock().unwrap() = kelp_core::Viewport {
         display_offset: 50,
         history: 100,
+        top: 0,
     };
     h.app.render(WIN);
     let layout = h.app.active_layout(WIN);

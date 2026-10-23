@@ -1,6 +1,6 @@
 // 设置窗口在 Swift 外壳里的接线（SettingsWindowController，kelp.h 的"设置窗口"）。链接真的
 // libkelp_ffi.a，配置和状态都在临时目录，窗口只建不显示。界面本身（各页排版、搜索、事件的
-// JSON）由 kelp-settings-ui 的 macos_settings 测试覆盖：它编的是同一份 Settings*.swift。
+// JSON）由 SettingsUITests 覆盖。
 // 不测 Open Settings File：它会真的用文本编辑器打开文件，Rust 一侧由 kelp-ffi 的 ffi.rs 覆盖。
 
 import AppKit

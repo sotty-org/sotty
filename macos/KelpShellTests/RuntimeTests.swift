@@ -357,6 +357,66 @@ final class RuntimeTests: XCTestCase {
         try FileManager.default.removeItem(at: url)
     }
 
+    /// 等屏幕上最后一行非空的文字变成 line，最多 seconds 秒。
+    func waitForLine(_ controller: TerminalWindowController, _ line: String, seconds: TimeInterval)
+        -> Bool
+    {
+        let by = Date(timeIntervalSinceNow: seconds)
+        while lastVisibleLine(controller) != line && Date() < by {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        return lastVisibleLine(controller) == line
+    }
+
+    // MARK: 按键延迟
+
+    /// 按键延迟的输入那一半（G11 B，量法和不包括的部分见 KeyLatency.swift）。默认跳过。tab 里是真的
+    /// zsh（isolateShell），先等提示符；量完再按一次 ⌃U 和 asdf，等它画到提示符后面，证明键真的到了
+    /// shell。结果写进日志（NSLog），设了 KELP_KEYLAT_OUT 时另写一份 JSON。
+    /// 出帧：默认和产品一样走 display link，换成 NSScreen 的（窗口隐藏时 view 的不回调，同空闲测试），
+    /// 没有 vsync 时跳过；KELP_KEYLAT_FRAMES=runloop 走下一轮 run loop 画。
+    func testKeyLatencyFromSendEventToTheTerminal() throws {
+        try XCTSkipUnless(
+            KeyLatency.enabled, "set KELP_KEYLAT=1 (TEST_RUNNER_KELP_KEYLAT=1 through xcodebuild)")
+        let link = KeyLatency.env["KELP_KEYLAT_FRAMES"] != "runloop"
+        let screen = NSScreen.main
+        if link { try requireVsync(on: screen) }
+        let saved = (TerminalWindowController.usesDisplayLink, TerminalWindowController.makeDisplayLink)
+        defer {
+            (TerminalWindowController.usesDisplayLink, TerminalWindowController.makeDisplayLink) = saved
+        }
+        TerminalWindowController.usesDisplayLink = link
+        TerminalWindowController.makeDisplayLink = { view, target, selector in
+            screen?.displayLink(target: target, selector: selector)
+                ?? view.displayLink(target: target, selector: selector)
+        }
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        runtime.start()
+        XCTAssertTrue(waitForLine(controller, Self.prompt, seconds: 15), "no prompt on screen")
+        let count = max(1, Int(KeyLatency.env["KELP_KEYLAT_N"] ?? "") ?? 1000)
+        let gap = (Double(KeyLatency.env["KELP_KEYLAT_GAP_MS"] ?? "") ?? 10) / 1e3
+        let (samples, hadInputContext) = KeyLatency.run(controller, count: count, gap: gap)
+        XCTAssertFalse(controller.window.isVisible, "the window stays hidden")
+        XCTAssertFalse(controller.window.isKeyWindow, "the window never becomes key")
+        XCTAssertEqual(samples.filter { $0.keyCalls != 1 }.count, 0, "each key reaches Rust once")
+        _ = KeyLatency.run(controller, count: 4, gap: gap)
+        XCTAssertTrue(
+            waitForLine(controller, Self.prompt + " asdf", seconds: 5), "the keys did not reach zsh")
+        var report = KeyLatency.report(samples, hadInputContext: hadInputContext, gap: gap)
+        report["frames"] = link ? "display link (NSScreen)" : "next run loop turn"
+        let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+        NSLog("keylat %@", String(decoding: json, as: UTF8.self))
+        if let out = KeyLatency.env["KELP_KEYLAT_OUT"] {
+            try json.write(to: URL(fileURLWithPath: out))
+        }
+        try assertHistoryIsOurs()
+    }
+
     /// REPLY_TERMINATE 的答复也在下一轮做（ok 时 AppKit 接着调 applicationWillTerminate），而且
     /// 要在 modalPanel mode 里跑得到：返回 later 以后 AppKit 在这个 mode 里等答复。
     func testTheTerminateReplyComesOnTheNextTurn() throws {
