@@ -531,12 +531,22 @@ status = "decided"
 found_by = "ac7 的 DECRQM 探针（review54）"
 
 [[divergence]]
+id = "xtsave-xtrestore"
+sequence = '\e[?66h\e[?66s\e[?66l\e[?66r\e[?66$p（任何 DEC 模式：CSI ? Pm s 保存，CSI ? Pm r 恢复）'
+ghostty = "实现了 XTSAVE、XTRESTORE（stream_terminal.zig 的 save_mode、restore_mode）：恢复成保存时的值，上面的例子报 1（?7、?1、?25 也一样）"
+alacritty = "未比较"
+kelp = "own"
+reason = "kelp-vt 没实现，CSI ? Pm s 和 CSI ? Pm r 带 ? 中间字节，整条忽略（不会当成 DECSLRM、SCOSC 或 DECSTBM），上面的例子报 2。esctest 没有这一组测试。排进 esctest 分诊的待办"
+status = "open"
+found_by = "ac7 复查 decstr-modes（推断），kelp-7e 用 difftest 探针核对"
+
+[[divergence]]
 id = "cursor-blink-mode-12"
 sequence = '\e[?12h、\e[?12l，之后 \eP$q q\e\\'
 ghostty = "?12h/l 打开、关掉光标闪烁，DECRQSS 的 ' q' 跟着变"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp-vt 的模式 12 只记录（DECRQM 能查到），闪烁只由 DECSCUSR 决定。没有程序因此出问题的报告，以后需要再改"
+reason = "kelp-vt 的模式 12 只记录（DECRQM 能查到），闪烁只由 DECSCUSR 决定。没有程序因此出问题的报告，以后需要再改。DECRQM ?12 对照的是 libghostty 的默认配置（default_blink 默认 false），DECSTR 之后两边都报 2；嵌入方把 default_blink 设成 true 或 null（null 按 true 算）时，libghostty 在 DECSTR 之后报 1（softReset 调 setCursorStyle(.default)，?12 取 default_blink orelse true）"
 status = "decided"
 found_by = "A1（读 libghostty Terminal.zig 的 setCursorStyle 时发现）"
 

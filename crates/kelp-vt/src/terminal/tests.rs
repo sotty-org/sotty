@@ -4871,3 +4871,16 @@ fn keypad_application_is_one_state() {
     replies(&mut t, "\x1b=\x1bc");
     assert!(!t.key_modes().keypad_app, "RIS");
 }
+
+/// DECSTR 复位 ?12；?1048 记下开关，DECRQM 照它报。都和 libghostty 一样（kelp-vt-difftest 的
+/// decrqm.rs 也比，但那要开 ghostty feature）。
+#[test]
+fn decstr_resets_12_and_1048_reports_its_state() {
+    let mut t = term();
+    assert_eq!(
+        replies(&mut t, "\x1b[?12h\x1b[!p\x1b[?12$p"),
+        "\x1b[?12;2$y"
+    );
+    assert_eq!(replies(&mut t, "\x1b[?1048h\x1b[?1048$p"), "\x1b[?1048;1$y");
+    assert_eq!(replies(&mut t, "\x1b[?1048l\x1b[?1048$p"), "\x1b[?1048;2$y");
+}
