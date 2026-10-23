@@ -151,6 +151,42 @@ enum Viewport {
 }
 
 impl State {
+    /// 见 [`Terminal::check_invariants`]。
+    #[cfg(any(test, feature = "invariants"))]
+    fn check(&self, free_slots: bool) {
+        for (name, s) in [("主屏", &self.primary), ("alt screen", &self.alt)] {
+            s.pages.check_with(free_slots);
+            assert_eq!(s.pages.cols(), self.cols, "{name}：页的列数不对");
+            let c = s.cursor;
+            assert!(c.x < self.cols && c.y < self.rows, "{name}：光标出界 {c:?}");
+            // 超链接表回收时只留两个屏幕的页和光标里出现过的 id（retain_used_links），反过来这些 id
+            // 必须都还在表里。
+            s.pages.for_each_page(|p| {
+                for id in p.link_ids() {
+                    assert!(
+                        self.links.uri(id).is_some(),
+                        "{name}：页里的超链接 {id} 不在表里"
+                    );
+                }
+            });
+            if let Some(id) = c.link {
+                assert!(
+                    self.links.uri(id).is_some(),
+                    "{name}：光标的超链接 {id} 不在表里"
+                );
+            }
+        }
+        assert!(
+            self.top <= self.bottom && self.bottom < self.rows,
+            "滚动区不对"
+        );
+        assert!(
+            self.left <= self.right && self.right < self.cols,
+            "左右边距不对"
+        );
+        assert_eq!(self.tabs.len(), self.cols as usize, "tab 位个数不对");
+    }
+
     /// 视口底部离最新一行有多少行；0 表示跟随输出。
     fn viewport_offset(&self) -> usize {
         if self.alt_active {
@@ -470,6 +506,18 @@ impl Terminal {
     /// 光标在不在提示符上，⌘K 据此决定要不要让 shell 重画提示符（`clear_to_start`）。差分测试用。
     pub fn cursor_at_prompt(&self) -> bool {
         self.st.cursor_at_prompt()
+    }
+
+    /// 检查内部约定，不对就 panic：两个屏幕的页（槽位、旁表和格子的标记一一对应、宽字符成对、样式表）
+    /// 和 scrollback 的账，页里和光标上的超链接 id 都还在超链接表里，光标、滚动区、左右边距在屏内，
+    /// tab 位和列数一样多。看不见的错（旁表里的孤儿项、丢了行标志）只有这样才查得出来。
+    ///
+    /// `free_slots` 为 true 时还扫每页的空闲槽位是不是空白：这一项要扫几乎整页，差分测试默认不开
+    /// （kelp-vt-difftest 的 README）。
+    #[cfg(any(test, feature = "invariants"))]
+    #[doc(hidden)]
+    pub fn check_invariants(&self, free_slots: bool) {
+        self.st.check(free_slots);
     }
 
     /// 整个屏幕（scrollback 加活动区）第 `i` 行哪些格子受保护（DECSCA、SPA），行号同

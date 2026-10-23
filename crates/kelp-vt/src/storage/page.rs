@@ -618,21 +618,35 @@ impl Page {
         self.style_epoch += 1;
     }
 
-    /// 检查内部约定，测试和 fuzz 用。
+    /// 检查内部约定，测试和差分测试用（[`crate::Terminal::check_invariants`]）。
     #[cfg(test)]
     pub(crate) fn check(&self) {
+        self.check_with(true);
+    }
+
+    /// 同 [`Page::check`]；`free_slots` 为 false 时不扫空闲槽位是不是空白。这一项要扫几乎整页（每页
+    /// 预分配约 6 万格），差分测试每次比较都扫的话 reflow 套件慢 10 倍，所以差分测试默认不扫。
+    #[cfg(any(test, feature = "invariants"))]
+    pub(crate) fn check_with(&self, free_slots: bool) {
         self.styles.check();
         let cols = self.cols as usize;
-        let mut slots: Vec<u32> = self
+        // 行和空闲表合起来正好占满 cap 个槽位：每个偏移都是整槽、不越界、不重复，个数等于 cap。
+        let mut seen = vec![false; self.cap as usize];
+        for off in self
             .rows
             .iter()
             .map(|r| r.off)
             .chain(self.free.iter().copied())
-            .collect();
-        slots.sort_unstable();
-        let expected: Vec<u32> = (0..self.cap as u32).map(|i| i * cols as u32).collect();
-        assert_eq!(slots, expected, "槽位重复或丢失");
-        for &off in &self.free {
+        {
+            let slot = off as usize / cols;
+            assert!(
+                (off as usize).is_multiple_of(cols) && slot < seen.len() && !seen[slot],
+                "槽位 {off} 重复或不对齐"
+            );
+            seen[slot] = true;
+        }
+        assert_eq!(self.rows.len() + self.free.len(), seen.len(), "槽位丢失");
+        for &off in self.free.iter().filter(|_| free_slots) {
             assert!(
                 self.cells[off as usize..off as usize + cols]
                     .iter()
@@ -643,29 +657,36 @@ impl Page {
         let mut graphemes = 0;
         let mut links = 0;
         for row in &self.rows {
+            assert!(row.len() <= cols, "len 超过列数");
             let cells = self.cells(row);
             assert!(
                 cells[row.len()..].iter().all(|c| c.is_blank()),
                 "len 之后有非空格子"
             );
-            for (col, cell) in cells.iter().enumerate() {
+            // len 之后全是 0，没有标记，只看 len 以内。只查带标记的格子在表里有项，再比项数：每个带标记
+            // 的格子对应表里不同的项，项数相等就说明表里没有别的项（孤儿）。比逐格查两次哈希表快得多，
+            // 差分测试每次比较都要查一遍。
+            for (col, cell) in cells[..row.len()].iter().enumerate() {
                 assert!((cell.style() as usize) <= self.styles.len(), "样式 id 越界");
                 let off = row.off + col as u32;
-                let has = self.side.graphemes.contains_key(&off);
-                assert_eq!(
-                    cell.tag() == ContentTag::Grapheme,
-                    has,
-                    "grapheme 标记和表不一致"
-                );
-                if has {
+                if cell.tag() == ContentTag::Grapheme {
+                    let extra = self.side.graphemes.get(&off);
+                    let n = extra.map_or(0, |e| e.as_str().chars().count());
+                    assert!(n > 0, "grapheme 标记的格子在表里没有项");
+                    assert!(n < MAX_GRAPHEME_CODEPOINTS, "grapheme 项有 {n} 个码点");
                     graphemes += 1;
-                    assert!(row.flags.contains(RowFlags::GRAPHEME));
+                    assert!(
+                        row.flags.contains(RowFlags::GRAPHEME),
+                        "有 grapheme 的行没有标志"
+                    );
                 }
-                let has = self.side.links.contains_key(&off);
-                assert_eq!(cell.has_link(), has, "超链接标记和表不一致");
-                if has {
+                if cell.has_link() {
+                    assert!(
+                        self.side.links.contains_key(&off),
+                        "超链接标记的格子在表里没有项"
+                    );
                     links += 1;
-                    assert!(row.flags.contains(RowFlags::LINK));
+                    assert!(row.flags.contains(RowFlags::LINK), "有超链接的行没有标志");
                 }
                 match cell.wide() {
                     super::Wide::Wide => assert!(

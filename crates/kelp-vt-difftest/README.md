@@ -22,6 +22,12 @@ cargo test -p kelp-vt-difftest --features ghostty # 加上 libghostty-vt
 
 vt-bench 负载的对比测试需要 `experiments/vt-bench/data/`（用 `experiments/vt-bench` 的 `gen` 生成，或设环境变量 `KELP_VT_BENCH_DATA`）；找不到时测试会跳过并打印提示。
 
+每次比较（dump）和每次 resize 之后，kelp 这一侧还会检查 kelp-vt 的内部约定（`Terminal::check_invariants`，kelp-vt 的 `invariants` feature）：旁表和格子的标记一一对应、行标志、超链接 id 还在表里、宽字符成对、光标和边距在屏内等。屏幕内容看不出来的错（旁表里的孤儿项、丢了行标志）靠它查。每页空闲槽位是不是空白这一项默认不扫，太慢（整个 difftest 慢一倍多）；要扫的时候设环境变量：
+
+```bash
+KELP_DIFFTEST_FREE_SLOTS=1 cargo test -p kelp-vt-difftest --features ghostty
+```
+
 ## 比较什么
 
 `Dump` 是归一化后的屏幕：每个格子的文本（整个 grapheme cluster）、宽字符标记、样式（前景、背景、下划线颜色、属性），每行的软换行标记，光标位置、pending wrap、可见性，主屏还是 alt screen，scrollback 行数。

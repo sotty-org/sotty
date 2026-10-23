@@ -5015,3 +5015,15 @@ fn xtsave_xtrestore() {
         assert_eq!(replies(&mut t, input), reply, "{why}: {input:?}");
     }
 }
+
+/// 左右边距切开带超链接的宽字符：两半改成空的窄格，链接位和旁表里的项一起去掉（empty_half）。屏幕上
+/// 看不出链接位有没有清掉，只有内部约定检查（格子的链接位和旁表一一对应）查得出来。
+#[test]
+fn margin_split_wide_link_keeps_side_tables_consistent() {
+    let mut t = term();
+    replies(
+        &mut t,
+        "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L",
+    );
+    t.check_invariants(true);
+}
