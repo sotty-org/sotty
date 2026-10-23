@@ -647,6 +647,76 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.windows.count, 1)
     }
 
+    /// 关掉的窗口（红灯一路走到 CLOSE_WINDOW）连同它的 NSWindow 都放掉了，没有谁还拿着。
+    func testAClosedWindowIsReleased() throws {
+        let (runtime, _) = try open()
+        defer { runtime.shutdown() }
+        weak var closed: TerminalWindowController?
+        weak var closedWindow: NSWindow?
+        try autoreleasepool {
+            let second = try XCTUnwrap(
+                runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+            (closed, closedWindow) = (second, second.window)
+            XCTAssertFalse(second.windowShouldClose(second.window))
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+        XCTAssertEqual(runtime.windows.count, 1)
+        XCTAssertNil(closed)
+        XCTAssertNil(closedWindow)
+    }
+
+    /// NEW_WINDOW 排到下一轮以后 app 先 shutdown 了：下一轮不建窗口。
+    func testANewWindowQueuedBeforeShutdownIsNotOpened() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var presented: [NSWindow] = []
+        runtime.present = { presented.append($0) }
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        runtime.perform(try commandID(runtime, "New Window"), isRepeat: false)
+        runtime.tick()
+        runtime.shutdown()
+        _ = CFRunLoopRunInMode(.defaultMode, 0.3, false)
+        XCTAssertEqual(runtime.windows.count, 0)
+        XCTAssertEqual(presented, [])
+    }
+
+    /// 发出 New Window 的窗口在下一轮之前关了：照样建出新窗口，错开摆在剩下那个窗口的右下方
+    /// （从哪个窗口错开在下一轮才定）。
+    func testANewWindowFromAWindowThatClosesFirstStillOpens() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var presented: [NSWindow] = []
+        runtime.present = { presented.append($0) }
+        let second = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        controller.window.setFrameTopLeftPoint(NSPoint(x: 200, y: 700))
+        second.window.setFrameTopLeftPoint(NSPoint(x: 400, y: 600))
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { second.window }
+        runtime.perform(try commandID(runtime, "New Window"), isRepeat: false)
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 2, "not during the dispatch")
+        XCTAssertFalse(second.windowShouldClose(second.window))
+        XCTAssertEqual(runtime.windows.count, 1)
+        MenuKeys.keyWindow = { nil }
+        let openBy = Date(timeIntervalSinceNow: 5)
+        while runtime.windows.count == 1 && Date() < openBy {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+        }
+        XCTAssertEqual(runtime.windows.count, 2)
+        let opened = try XCTUnwrap(runtime.windows.last)
+        XCTAssertFalse(opened === controller)
+        XCTAssertNotNil(opened.handle)
+        XCTAssertEqual(presented, [opened.window])
+        XCTAssertGreaterThan(opened.window.frame.minX, controller.window.frame.minX)
+        XCTAssertLessThan(opened.window.frame.minX, 400, "cascaded from the window that is left")
+        XCTAssertLessThan(opened.window.frame.maxY, controller.window.frame.maxY)
+    }
+
     // MARK: Native chrome
 
     /// Native 的窗口：kelp_window_new 返回前 Rust 已经发了布局，Swift 按它摆好 split view；推标题栏
