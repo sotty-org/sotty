@@ -768,6 +768,12 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **文件监视用 `notify` 8.2**，不在 kelp-platform 里自己封装 FSEvents：
   - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.1.0（Cargo.lock 里的版本）是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
   - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码。WezTerm 也用它（theming §8）。
+  - **建 watcher 时主线程要等一下**（2026-10-24 查 Swift 测试里的 QoS 警告时发现）：
+    - 【实测】Xcode 的 Thread Performance Checker 报 "Thread running at User-interactive quality-of-service class waiting on a lower QoS thread running at Default quality-of-service class"。回溯是 `Session::start` → `Session::watch_config` → `reload::watch` → notify 的 `FsEventWatcher::watch` → `run` → mpsc `recv`。测试输出里只有一行的 "[Internal] Thread running at User-interactive…" 是同一条；它落在哪个测试里，取决于 test host 启动 Runtime 时正在跑哪个测试，跟那个测试本身无关。
+    - 【读源码】notify 8.2.0 的 `src/fsevent.rs`：每次 `watch` 都先停掉旧的 FSEvents 线程（join），再新起一个 "notify-rs fsevents loop" 线程（Default QoS），然后阻塞在 `rl_rx.recv()`，一直等到那个线程做完 `FSEventStreamScheduleWithRunLoop` 和 `FSEventStreamStart`。`reload::watch` 每个目录调一次 `watch`。
+    - 【读源码】只在两处发生：启动时；重载以后，要盯的路径（`reload::Targets`）变了的时候。路径没变时 `watch_config` 直接返回。
+    - 【实测】单独的小程序（notify =8.2.0，调用线程设成 user-interactive，盯 2 个目录，30 次）：一次建好 p50 0.38–0.40 ms，p90 0.4–0.5 ms，max 1.1 ms；第一次冷启动那一轮的 max 是 15 ms。是从终端启动的（QoS 被压到 31），当时负载约 7，**不代表 app 里的实际耗时**。
+    - 现在不改（kelp-f6 定）。以后在后台线程建 watcher、建好再交回主线程，排在 kelp-d9 的队列里。冷启动的那 15 ms 在 G11 真窗口测量时顺带量一下 app 里的实际耗时，再定优先级。
 - **监视哪些路径**（都不递归）：
   - 配置文件所在的目录：编辑器保存时常是"写临时文件再改名"，只盯文件本身会丢事件；
   - `themes/` 目录；
