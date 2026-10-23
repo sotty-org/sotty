@@ -1404,6 +1404,19 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - New Window（⌘N）在 `NEW_WINDOW` 接上之前能点、点了没反应。没灰掉：Swift 只拿得到命令的 id 和标题，要灰掉得按标题认，或者改 Rust（kelp-ffi 建 app 时 `set_can_open_windows(true)`，改成 false 还会让"没有窗口时 New Tab 开新窗口"一起灰掉）。等接上 `NEW_WINDOW` 那一步一起解决。
 - 留到接 `NEW_WINDOW`、`CLOSE_WINDOW` 那一步（复查 ac9，【推断】）：窗口 detach 以后如果还是 key window，校验在 `handle` 为 nil 时返回 false，Quit、Settings… 也跟着灰掉，多窗口关窗途中会碰到。改法是 `handle` 为 nil 时退回 app 那条路，关窗以后把控制器从 `windows` 里拿掉。
 
+**11. 第 3 步的 Swift 侧：`NEW_WINDOW` 和 `CLOSE_WINDOW`**（kelp-e2，dev/kelp-4b-window-effects；调用顺序照 kelp-d9 按 main f529f30d 的 kelp.h、kelp-ffi 的 `app.rs` 和 ffi 测试 `a_second_window_through_the_c_abi` 写的）
+
+- `NEW_WINDOW`（app 效果，`data.id` 是 seed）：回调里只拷下 seed，`Runtime.nextTurn` 推到下一轮 run loop 再建，回调返回 true。不在回调里调 `kelp_window_new`：派发中被调回时外观效果要等它返回以后才发。
+- 下一轮 `Runtime.openNewWindow(seed:)`：照第一个窗口的顺序（AppDelegate）建，先不显示，`kelp_window_config_s.seed` 填这个 seed，内容区尺寸和第一个窗口一样（`Runtime.defaultContentSize`）；错开摆在 key 终端窗口（没有时是最后一个窗口）的右下方：`cascadeTopLeft(from:)` 先放到它的左上角，再错开一格，第二次也把窗口挪回可见的屏幕里；没有别的窗口时居中。然后显示（`makeKeyAndOrderFront`），推标题栏几何和尺寸，Rust 在第一次 `set_titlebar` 时按 seed 开 tab。不再调 `kelp_app_start`。
+- `kelp_window_new` 返回 NULL：从 `windows` 里拿掉，`detach()` 关掉那个还没显示的 NSWindow，记一行日志，不重试。Rust 已经丢掉了 seed，也不会再有带这个 win_ud 的回调。
+- `CLOSE_WINDOW`（已经问过了）：`Runtime.closeWindow` 先 `detach()`（`kelp_window_free`，再 `close()`；`detach` 先把 delegate 清掉，`windowWillClose` 不会再来，不会 free 两次），再从 `windows` 里拿掉。可能在别的窗口的调用里派发（4a-6 以后 pane 被挪走、窗口拆空了），照样当场关。
+- 红灯走 `windowShouldClose`：调 `kelp_window_close_requested`，返回 NO。Rust 有任务在跑时先在这个窗口上问（"Close window?"），确认后发 `CLOSE_WINDOW`；没有任务时在这次派发里直接发；最后一个窗口发 `QUIT`。
+- 第 10 节留下的两件一起解决：New Window（⌘N）现在开新窗口；菜单命令分流时，key window 是已经 detach 的终端窗口（关窗途中），或者关掉以后已经不在 `windows` 里，命令和校验都走 app，Quit、Settings… 不会灰掉。
+- 测试（`RuntimeTests`，接真的 Rust）：
+  - New Window：tick 里收到 `NEW_WINDOW` 时窗口数还是 1，下一轮才变成 2；新窗口带着句柄，经 `present` 显示（测试换成记录调用，不真的显示），尺寸是默认的，在第一个窗口的右下方；新窗口是 key 时 Split Right 能用，也就是 seed 开出了 tab。
+  - `kelp_window_new` 返回 NULL（换掉 `Runtime.windowNew`）：seed 原样传进去，那个窗口 detach 了，不在列表里，没有显示。
+  - 两个窗口关一个：只关它，句柄清掉，从列表里拿掉；它还是 key window 时 Quit 能用；再关最后一个窗口发 `QUIT`。
+
 ### 5.1 现有功能对照清单（迁完不能丢）
 
 依据 main 9a450ce4 的 kelp-app 和 kelp-platform 逐项列出。"阶段"指它在 Swift 外壳里最晚哪个阶段可用。
@@ -1528,6 +1541,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
   - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
   - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条，Native 和 Drawn 各一次。
+- 多窗口（第 4b 阶段第 3 步）：
+  - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window；里面的 tab 在 home。在第一个窗口里 `cd /tmp` 以后再 ⌘N：记下新窗口的工作目录（按第 2 节的规则从发出命令的窗口取）。
+  - 原来的窗口贴着屏幕右下角时 ⌘N：新窗口还在屏幕里，没有跑出去。
+  - 两个窗口都在时点其中一个的红灯：只关它，另一个照常；Window 菜单的窗口列表里只剩一个。
+  - 在第二个窗口里跑 `sleep 600` 再点它的红灯：先问 "Close window?"，Close 以后只关这个窗口；Cancel 以后什么也不变。
+  - 第二个窗口只有一个 tab 时在里面 ⌘W：关掉这个窗口，不问。只剩一个窗口时再 ⌘W：退出。
+  - 关掉一个窗口以后马上看菜单栏：Quit、Settings… 能用，没有灰掉。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。
