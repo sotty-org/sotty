@@ -678,7 +678,7 @@ const SEED_TTL: Duration = Duration::from_secs(10);
 /// `kelp_app_free` 的耗时，各 10 次）：停在提示符的 p50 13.1 ms，刚 start 就 free 的 p50 14.2 ms，
 /// 不等时都是 0.3–0.4 ms。这是 PTY 线程的 drop 还按 10 ms 轮询时量的；改用 kqueue 等子进程退出
 /// 以后，drop 本身的 p50 从 14.3–14.9 ms 降到 1.0–1.5 ms（kelp-term `pty_hangup` 的
-/// `drop_timing`），`kelp_app_free` 没有重量。直接子进程不理挂断时等满（300–310 ms）。
+/// `drop_timing`），`kelp_app_free` 没有重新量。直接子进程不理挂断时等满（300–310 ms）。
 ///
 /// 【推断】补发 SIGHUP 在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了期限，所以
 /// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。

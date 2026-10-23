@@ -24,8 +24,11 @@ use std::time::{Duration, Instant};
 use std::{env, ptr};
 
 use libc::{F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY, c_int, fcntl};
-// Kelp: `warn` for children that ignore the hangup, `debug` for `ExitWatch`.
-use log::{debug, error, warn};
+// Kelp: `warn` for children that ignore the hangup.
+use log::{error, warn};
+// Kelp: for `ExitWatch`, whose kqueue code is macOS only.
+#[cfg(target_os = "macos")]
+use log::debug;
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::openpty;
 use rustix_openpty::rustix::termios::Winsize;
@@ -402,14 +405,20 @@ const HANGUP_RESEND_MAX: Duration = Duration::from_secs(1);
 /// Kelp: [`ExitWatch`] 用不了 kqueue 时，宽限期里按这个间隔看子进程退出没有。
 const HANGUP_POLL: Duration = Duration::from_millis(10);
 
+/// Kelp: 子进程开始退出以后，[`ExitWatch`] 按 1 ms 轮询最多这么久，之后退回调用方给的间隔。
+/// 正常 1–2 ms 就能收尸；卡在退出途中的（比如等 tty 的输出排空）不能让 PTY 线程每秒空转
+/// 1000 次。
+const EXITING_FAST_POLL: Duration = Duration::from_millis(50);
+
 /// Kelp: 等子进程退出。macOS 上用 kqueue 的 `EVFILT_PROC`/`NOTE_EXIT`，子进程一退出就醒；原来
 /// 按 [`HANGUP_POLL`] 轮询，每次 drop 平均多等 10 ms 左右。login 是 root 的 setuid 程序，实测
 /// 照样能注册。注册不了（建不出 kqueue、子进程已经退出）时退回轮询。
 struct ExitWatch {
     #[cfg(target_os = "macos")]
     kq: Option<OwnedFd>,
-    /// 收到过退出事件，或者登记时子进程已经在退出。之后还收不到尸的话按 1 ms 轮询。
-    exited: bool,
+    /// 什么时候知道子进程在退出：收到退出事件，或者登记时它已经在退出。之后还收不到尸的话
+    /// 按 1 ms 轮询，最多 [`EXITING_FAST_POLL`]。
+    exited: Option<Instant>,
 }
 
 impl ExitWatch {
@@ -417,7 +426,7 @@ impl ExitWatch {
         Self {
             #[cfg(target_os = "macos")]
             kq: None,
-            exited: false,
+            exited: None,
         }
     }
 
@@ -453,12 +462,12 @@ impl ExitWatch {
             }
             return Self {
                 kq: None,
-                exited: exiting,
+                exited: exiting.then(Instant::now),
             };
         }
         Self {
             kq: Some(kq),
-            exited: false,
+            exited: None,
         }
     }
 
@@ -482,7 +491,7 @@ impl ExitWatch {
             };
             if n > 0 {
                 self.kq = None;
-                self.exited = true;
+                self.exited = Some(Instant::now());
             } else if n < 0 && Error::last_os_error().kind() != ErrorKind::Interrupted {
                 // 别的错误每次都会立刻返回，调用方会空转；改成轮询。
                 debug!("kevent failed ({}); polling", Error::last_os_error());
@@ -490,7 +499,10 @@ impl ExitWatch {
             }
             return;
         }
-        let nap = if self.exited { Duration::from_millis(1) } else { poll };
+        let nap = match self.exited {
+            Some(at) if at.elapsed() < EXITING_FAST_POLL => Duration::from_millis(1),
+            _ => poll,
+        };
         std::thread::sleep(limit.min(nap));
     }
 }
@@ -730,7 +742,9 @@ fn exit_watch_wakes_when_the_child_exits() {
     assert!(took < Duration::from_secs(2), "woke after {took:?}");
 }
 
-// Kelp: 登记时子进程已经不在了（ESRCH）：不按传进来的间隔睡，按 1 ms 轮询。
+// Kelp: 登记时子进程已经不在了（ESRCH）：不按传进来的间隔睡，按 1 ms 轮询。这里用的是已经
+// 收过尸的 pid（它一定不在了），代替"挂断以后正在退出、还收不到尸"的那一刻：那一刻很短，测试
+// 里抓不稳，两种情况登记时都是 ESRCH。之后过了 `EXITING_FAST_POLL` 退回传进来的间隔。
 #[cfg(target_os = "macos")]
 #[test]
 fn exit_watch_polls_quickly_for_a_child_that_is_gone() {
@@ -738,9 +752,32 @@ fn exit_watch_polls_quickly_for_a_child_that_is_gone() {
     child.kill().unwrap();
     child.wait().unwrap();
     let mut exit = ExitWatch::new(child.id());
-    assert!(exit.kq.is_none() && exit.exited);
+    assert!(exit.kq.is_none() && exit.exited.is_some());
     let started = Instant::now();
     exit.wait(Duration::from_secs(5), Duration::from_secs(5));
     let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "slept {took:?}");
+
+    exit.exited = Some(Instant::now() - EXITING_FAST_POLL - Duration::from_millis(10));
+    let started = Instant::now();
+    exit.wait(Duration::from_secs(5), Duration::from_millis(300));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(250), "still polling fast after {took:?}");
+}
+
+// Kelp: 收到退出事件以后还收不到尸（这里故意不收）：不再等 kqueue（事件只来一次，再等就睡满
+// `limit`），按 1 ms 轮询。
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_watch_polls_quickly_after_the_exit_event() {
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut exit = ExitWatch::new(child.id());
+    child.kill().unwrap();
+    exit.wait(Duration::from_secs(5), Duration::from_secs(5));
+    assert!(exit.exited.is_some(), "no exit event");
+    let started = Instant::now();
+    exit.wait(Duration::from_secs(5), Duration::from_secs(5));
+    let took = started.elapsed();
+    child.wait().unwrap();
     assert!(took < Duration::from_secs(2), "slept {took:?}");
 }
