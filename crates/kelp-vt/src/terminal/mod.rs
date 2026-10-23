@@ -514,6 +514,17 @@ impl Terminal {
     ///
     /// `free_slots` 为 true 时还扫每页的空闲槽位是不是空白：这一项要扫几乎整页，差分测试默认不开
     /// （kelp-vt-difftest 的 README）。
+    ///
+    /// 故意不查的（允许的松弛，以后要收紧先看这里）：
+    /// - GRAPHEME、LINK 行标志可以多置（本行已经没有项）：`RowMut::set`、`move_cells` 的源行、
+    ///   `drop_side` 都不清标志。标志只决定走不走慢路径，多置只会慢。
+    /// - `len` 以内可以有空白格子：`len` 是"可能非空"的上界（`Row` 的文档）。
+    /// - 超链接表里可以有没人用的 id：回收是摊还的，表长到存活数的 2 倍才回收。
+    /// - DECSC 存的光标可以在屏外：resize 不收缩它，`restore_cursor` 恢复时按当前尺寸夹。
+    /// - WRAP_CONT 不一定和上一行的 WRAPPED 成对：清屏、IL、DL 只清本行的标记（`RowFlags::WRAP_CONT`
+    ///   的文档，libghostty 相同）。
+    /// - PLACEHOLDER 行标志是"写过"，不是"现在有"，可以多置。
+    /// - `pending_wrap` 为 true 时不要求光标在右边距或最后一列：没核实过 resize 之后是不是总成立。
     #[cfg(any(test, feature = "invariants"))]
     #[doc(hidden)]
     pub fn check_invariants(&self, free_slots: bool) {

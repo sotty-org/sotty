@@ -697,6 +697,13 @@ impl Page {
                         col > 0 && cells[col - 1].wide() == super::Wide::Wide,
                         "孤立的 spacer"
                     ),
+                    // 宽字符在最后一列放不下、折到下一行时才写 spacer head。没有证明过各条路径（resize、
+                    // 边距、reflow）都守住这一条，靠断言兜底：触发了要么是那条路径有 bug，要么是这条约定
+                    // 写错了。
+                    super::Wide::SpacerHead => assert!(
+                        col == cols - 1 && row.flags.contains(RowFlags::WRAPPED),
+                        "spacer head 不在软换行行的最后一列（第 {col} 列）"
+                    ),
                     _ => {}
                 }
             }
