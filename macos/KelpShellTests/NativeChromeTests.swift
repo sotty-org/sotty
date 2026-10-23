@@ -343,10 +343,16 @@ final class NativeChromeTests: XCTestCase {
 
     func testDraggingTheDividerIsReportedOnRelease() {
         layout(KELP_TAB_POSITION_LEFT)
+        // 拖动途中网格贴着左上角，和拖窗口边缘一样：AppKit 给终端 view 发 live resize，view 转给
+        // input（这里没有 Rust，换成记录的）。
+        let recorder = Recorder()
+        controller.view.input = recorder
         let x = chrome.sidebarWidth + chrome.splitView.dividerThickness / 2
         press(chrome.splitView, at: x, dragTo: [x + 30, x + 60])
         XCTAssertEqual(chrome.sidebarWidth, 280, accuracy: 0.5)
         XCTAssertEqual(reported, ["280 expanded"])
+        XCTAssertEqual(recorder.liveResizes, [true, false])
+        XCTAssertFalse(recorder.resizes.isEmpty, "the terminal resized while dragging")
         // 拖到最窄以下折叠：报拖之前展开的宽度。
         press(chrome.splitView, at: 280, dragTo: [200, 100, 20])
         XCTAssertEqual(chrome.sidebarItem?.isCollapsed, true)

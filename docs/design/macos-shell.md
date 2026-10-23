@@ -847,6 +847,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - `toggleSidebar:`（左）；
     - `toggleInspector:`（右）。
     - 报的宽度是展开时的实际宽度（被 min、max 夹过的），折叠着时也一样。这个宽度只在按布局设好、用户拖完分隔条时记；折叠动画途中、窗口变窄挤小侧栏、程序挪分隔条都不记（ac9 复查发现原来每次 resize 都记）。拖到折叠时报的是拖之前展开的宽度。
+    - 拖分隔条途中终端区跟着变宽变窄，网格要像拖窗口边缘时一样贴着左上角、松手再居中（`kelp_window_live_resize`）。【实测】这不用另外接：进程内合成的拖动里，AppKit 给终端那一栏的 TerminalView 发了 `viewWillStartLiveResize` 和 `viewDidEndLiveResize`，view 照常转给 Rust（true、false 各一次），两次 resize 时 `inLiveResize` 都是 true（`NativeChromeTests.testDraggingTheDividerIsReportedOnRelease`）。所以原定在 ChromeController 上加的 `liveResize` 没加：加了 Rust 会收到两遍 true 和两遍 false，虽然重复的调用什么也不做。【限制】真的鼠标拖动是不是也这样，进程内测不到，放进 §5.2。
     - 【推断】toggle 的折叠有动画。动画还没结束时又收到要求展开的 `TAB_LAYOUT_CHANGED`，`setPosition` 不生效，宽度停在原来的值。只有回报的宽度被 Rust 夹过、Rust 回发布局时才会碰上，第一版不处理。
   - `SET_MIN_SIZE` 变成终端 view 的最小宽高约束，窗口的 `contentMinSize` 不设。约束的优先级是 999，不用 required：【推断】全屏时窗口尺寸固定，字号很大时满足不了，required 会报 unsatisfiable（ac9 提出）。999 仍高于拖窗口边缘的 510，照样挡住用户把窗口拖小。【实测】AppKit 按约束把窗口夹到侧栏的 `minimumThickness` 加终端的最小宽度，高度加上标题栏；thin 的分隔条不占宽度（`dividerThickness` 却报 1）。
   - `kelp_window_new` 按 view 的尺寸定网格。ac9 提出布局之前 view 可能还包括标题栏的高度。【实测】`ChromeController` 建好、窗口 `setContentSize` 以后终端已经布局好、顶在标题栏下面，不用另调 `layoutIfNeeded`（加了这一调用的变异没有测试失败；去掉以后两条断言照样通过）。`testTheTerminalSitsBelowTheTitlebar` 守着这一点。
@@ -1647,6 +1648,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 原生侧栏的窗口结构（第 4a 阶段 4a-1 起）。用启动参数 `-KelpNativeChrome YES` 打开（例如 `open Kelp.app --args -KelpNativeChrome YES`）：
   - tab 在顶部（默认）：终端顶到标题栏下面，标题栏那一条是 tab 条（4a-3）。拖窗口和双击见下面 tab 条那几条。
   - 在配置里把 tab 放到左边，或者用 Drawn 模式下 tab 栏的右键菜单 Move Tabs to Left：侧栏出现在左边，铺满窗口高度，红绿灯在侧栏上；宽度和 Drawn 模式下的一样。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边慢慢拖侧栏的分隔条：拖动中网格贴着终端区的左上角，不左右晃；松手以后回到居中。
   - 拖侧栏的分隔条，松手后退出再打开 Kelp：宽度保持。拖到最窄以下：侧栏折叠；退出再打开：还是折叠的。
   - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
   - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
@@ -1672,6 +1674,19 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
   - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
   - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条，Native 和 Drawn 各一次。
+- 原生侧栏的 tab 列表（第 4a 阶段 4a-2）。同样用 `-KelpNativeChrome YES`，tab 放到左边：
+  - 侧栏里一行一个 tab，标题和 Drawn 模式的一样，活动 tab 是选中行。⌘T、⌘W、⌃Tab 以后侧栏跟着变。
+  - 点另一行：切到那个 tab；接着直接打字，字进终端（侧栏不抢键盘）。先切到别的 app，再点 Kelp 侧栏里的另一行：第一下就切 tab，和 Drawn 模式下点 tab 一样。
+  - × 只在指针悬停的那一行和活动 tab 上显示，点了关掉那个 tab；指针停在 × 上显示 "Close Tab"。在一行上按中键、在同一行松开也关掉它，不切 tab；按下以后移到别的行再松开，不关。
+  - ⌘ 点已经选中的那一行：选中行还在活动 tab 上，不会变成没有选中。
+  - 开 30 个以上的 tab，让侧栏放不下：在其中一个 tab 里跑起 Claude Code，切到第一个 tab，再手动把列表滚到底：Claude Code 的状态变化时，列表不跳回第一个 tab。再切到列表下半部分的一个 tab，用 × 关掉它前面的几个 tab：列表跟着滚，它一直看得见。
+  - 在一个 tab 里跑 Claude Code：干活时那一行是转圈的 spinner，停下等你时是强调色的圆点，做完是灰色的圆点，切过去看过以后是淡色的勾，出错是红色三角。指针停在图标上显示 tooltip，停在标题上不显示。
+  - 打开系统设置里的"减弱动态效果"：spinner 换成静态的虚线圆，关掉后又转起来。
+  - 标题很长时截断：有图标的那一行截到图标左边，没有图标的那一行一直到 × 左边；图标和 × 的位置不跟着动。
+  - 某个 tab 的 shell 退出后（没关 tab 的话）标题变淡。
+  - VoiceOver：读一行时读的是标题，再读状态（tooltip 的文字）；× 读作 "Close Tab"。
+  - 侧栏放到右边：上面这些照样成立。放回顶部再回到左边：列表还在，选中的还是活动 tab。
+  - 一个 tab 在干活（spinner 在转）时，把侧栏收起，或者把窗口最小化、用别的窗口挡住：在活动监视器里看 Kelp 的 CPU，和收起前比。【待验证】AppKit 会不会在看不见时自己停掉 spinner；自动测试只量过不显示的窗口，那里转不转都一样（2 秒约 0.04 ms）。
 - 多窗口（第 4b 阶段第 3 步）：
   - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window。原来窗口的活动 pane 在 home 时，新窗口的 tab 也在 home。
   - 在第一个窗口里 `cd /tmp` 以后按 ⌘N：新窗口的 tab 在 /tmp（`pwd` 可能显示 `/private/tmp`，记下实际显示的）。工作目录从发出命令的那个窗口的活动 pane 取（第 2 节；【复查 ac9 读源码】`session.rs:1998-2006`，取不到时用 HOME）。
