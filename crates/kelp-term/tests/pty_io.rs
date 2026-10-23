@@ -491,20 +491,28 @@ fn a_child_that_outlives_the_hangup_does_not_hold_the_core() {
 
 /// 经 `/usr/bin/login` 起用户的登录 shell（`shell: None` 的默认路径），确认注入的环境变量
 /// 没有被 login 丢掉。login 是 setuid 程序，`ps eww` 读不到它后代的环境，所以让 shell
-/// 自己把环境写进临时文件。会加载用户的 shell 配置，所以默认不跑：
+/// 自己把环境写进临时文件。会跑真实的 login 和 /etc 下的 zsh 配置，所以默认不跑：
 /// `cargo test -p kelp-term --test pty_io -- --ignored login_shell`
+///
+/// 不读用户的 rc，也不写用户的历史。login 会把 HOME 改回用户的真实目录，所以隔离只靠
+/// ZDOTDIR：zsh 读这里的 rc；/etc/zshrc 把 HISTFILE 设成 `$ZDOTDIR/.zsh_history`，这里的 rc
+/// 再 unset 掉。TERM_PROGRAM 用测试值，/etc/zshrc 不会 source 哪个终端自己的 rc。
 #[test]
-#[ignore = "启动用户的登录 shell，依赖本机配置"]
+#[ignore = "启动真实的登录 shell，依赖本机配置"]
 fn login_shell_keeps_injected_env() {
-    let out = std::env::temp_dir().join(format!("kelp-login-env-{}", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let root = tempfile_path("login-env");
+    let zdot = root.join("zdot");
+    std::fs::create_dir_all(&zdot).unwrap();
+    std::fs::write(zdot.join(".zshrc"), "unset HISTFILE\n").unwrap();
+    let out = root.join("env");
     let options = Options {
         shell: None,
         drain_on_exit: true,
         env: HashMap::from([
             ("KELP_PANE_ID".to_owned(), "pane-login".to_owned()),
             ("KELP_TOKEN".to_owned(), "token-login".to_owned()),
-            ("TERM_PROGRAM".to_owned(), "Kelp".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "kelp-test".to_owned()),
+            ("ZDOTDIR".to_owned(), zdot.to_str().unwrap().to_owned()),
         ]),
         ..Default::default()
     };
@@ -514,7 +522,7 @@ fn login_shell_keeps_injected_env() {
     let (sender, thread) = io::spawn(pty, handler.clone(), Listener(tx), true).unwrap();
     let command = format!(
         // macOS 的 printenv 只认一个变量名，所以用 printf。
-        "printf '%s\\n' \"${{KELP_PANE_ID-<unset>}}\" \"${{KELP_TOKEN-<unset>}}\" \"${{TERM_PROGRAM-<unset>}}\" > '{}'; exit\n",
+        "printf '%s\\n' \"${{KELP_PANE_ID-<unset>}}\" \"${{KELP_TOKEN-<unset>}}\" \"${{TERM_PROGRAM-<unset>}}\" \"${{HISTFILE-<unset>}}\" > '{}'; exit\n",
         out.display()
     );
     sender
@@ -533,11 +541,14 @@ fn login_shell_keeps_injected_env() {
         let output = String::from_utf8_lossy(&handler.lock().output).into_owned();
         panic!("no env file ({err}); shell output: {output:?}")
     });
-    let _ = std::fs::remove_file(&out);
+    let zdot_hist = zdot.join(".zsh_history").exists();
+    let _ = std::fs::remove_dir_all(&root);
+    // HISTFILE 没设，说明读了这里的 rc（不然 /etc/zshrc 会设成 ZDOTDIR 下的文件），退出时哪里都不写。
     assert_eq!(
         env.lines().collect::<Vec<_>>(),
-        ["pane-login", "token-login", "Kelp"]
+        ["pane-login", "token-login", "kelp-test", "<unset>"]
     );
+    assert!(!zdot_hist, "the shell wrote a history file under ZDOTDIR");
 }
 
 /// review #4：drop 会阻塞的值交给后台线程，调用方立刻返回，drop 稍后在别的线程上完成。
