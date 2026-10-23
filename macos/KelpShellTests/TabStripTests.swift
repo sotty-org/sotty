@@ -275,9 +275,70 @@ final class TabStripTests: XCTestCase {
             [TabItem(id: 1, title: "a"), TabItem(id: 1, title: "b"), TabItem(id: 2, title: "c")],
             active: 1)
         let content = try XCTUnwrap(strip.scrollView.documentView)
-        XCTAssertEqual(content.subviews.count, 3)
+        func cellViews() -> Int { content.subviews.filter { $0 is TabStripCell }.count }
+        XCTAssertEqual(cellViews(), 3)
         show([], active: nil)
-        XCTAssertEqual(content.subviews.count, 0)
+        XCTAssertEqual(cellViews(), 0)
+    }
+
+    // MARK: pane 拖进来（4a-6）
+
+    /// 只收本进程终端窗口开的、带 pane 编号的拖动：别的进程的（来源是 nil）、没有编号的都不收。
+    /// pasteboard 是私有的，不碰通用剪贴板。
+    func testOnlyPanesDraggedFromThisAppAreAccepted() throws {
+        XCTAssertTrue(strip.registeredDraggedTypes.contains(PaneDrag.type))
+        show(tabs(3), active: 1)
+        let source = TerminalWindowController(
+            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+        defer { source.detach() }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([PaneDrag(pane: 7, rect: .zero, title: "zsh").pasteboardItem])
+        let at = window.contentView!.convert(NSPoint(x: 150, y: 30), to: nil)
+        let foreign = TerminalViewTests.Drag(board, at: at)
+        XCTAssertEqual(strip.draggingEntered(foreign), [])
+        XCTAssertFalse(strip.performDragOperation(foreign))
+        let other = NSPasteboard.withUniqueName()
+        defer { other.releaseGlobally() }
+        other.clearContents()
+        other.setString("7", forType: .string)
+        let text = TerminalViewTests.Drag(other, at: at, source: source)
+        XCTAssertEqual(strip.draggingEntered(text), [])
+        XCTAssertFalse(strip.performDragOperation(text))
+        XCTAssertEqual(calls, [])
+
+        let pane = TerminalViewTests.Drag(board, at: at, source: source)
+        XCTAssertEqual(strip.draggingEntered(pane), .move)
+        XCTAssertFalse(strip.dropIndicator.isHidden)
+        strip.draggingExited(pane)
+        XCTAssertTrue(strip.dropIndicator.isHidden)
+    }
+
+    /// 落点插在中线左边的格子后面（0...n），竖线画在那里；松手交出 pane、格子号和来源窗口，竖线藏起来。
+    func testAPaneDropsBetweenTheTabs() throws {
+        var moves: [String] = []
+        strip.actions.movePane = { moves.append("move \($0) \($1) \($2.title)") }
+        show(tabs(3), active: 1)
+        XCTAssertEqual(strip.cells.map(\.frame.width), [200, 200, 200])
+        let source = TerminalWindowController(
+            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+        defer { source.detach() }
+        source.window.title = "source"
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([PaneDrag(pane: 7, rect: .zero, title: "zsh").pasteboardItem])
+        let drag = TerminalViewTests.Drag(board, at: .zero, source: source)
+        let content = try XCTUnwrap(strip.scrollView.documentView)
+        for (x, index, line) in [(50.0, 0, 0.0), (150.0, 1, 200.0), (450.0, 2, 400.0), (590.0, 3, 600.0)] {
+            drag.draggingLocation = content.convert(NSPoint(x: x, y: 10), to: nil)
+            XCTAssertEqual(strip.draggingUpdated(drag), .move)
+            XCTAssertEqual(strip.dropIndicator.frame.midX, line, "x \(x)")
+            XCTAssertTrue(strip.performDragOperation(drag))
+            XCTAssertTrue(strip.dropIndicator.isHidden)
+            XCTAssertEqual(moves.last, "move 7 \(index) source")
+        }
     }
 
     /// 点 tab、点 × 都不抢键盘：键盘还在终端里。

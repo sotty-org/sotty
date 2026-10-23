@@ -1,0 +1,125 @@
+// 把 pane 拖进 tab 栏变成 tab（kelp.h 的 BEGIN_PANE_DRAG、kelp_pane_move_to_tab；
+// docs/design/macos-shell.md 4a-6）：在 Rust 画的抓手上按下时，Rust 在这次 kelp_window_mouse_button
+// 里发 BEGIN_PANE_DRAG，Swift 当场用这次 mouseDown 开拖动会话。pasteboard 里只有 pane 的编号；
+// 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处。
+
+import AppKit
+import CKelp
+
+/// BEGIN_PANE_DRAG 的数据，拷出来的（指针只在效果回调期间有效）。
+struct PaneDrag: Equatable {
+    var pane: UInt64
+    /// 整个 pane，pt，原点在 view 左上角。
+    var rect: CGRect
+    /// 拖动图像上的字。不写进日志（kelp.h）。
+    var title: String
+
+    init(pane: UInt64, rect: CGRect, title: String) {
+        self.pane = pane
+        self.rect = rect
+        self.title = title
+    }
+
+    init(_ c: kelp_pane_drag_s) {
+        self.init(
+            pane: c.pane, rect: CGRect(x: c.rect.x, y: c.rect.y, width: c.rect.w, height: c.rect.h),
+            title: Clipboard.string(c.title))
+    }
+
+    /// pasteboard 的类型，内容是 pane 编号的十进制文字。
+    static let type = NSPasteboard.PasteboardType("com.kelp.pane")
+
+    var pasteboardItem: NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setString(String(pane), forType: Self.type)
+        return item
+    }
+
+    /// 拖到 tab 栏上的是本进程的哪个 pane、从哪个窗口拖出来的。别的进程的拖动（draggingSource 是
+    /// nil）、别的东西都返回 nil。
+    static func pane(in info: NSDraggingInfo) -> (pane: UInt64, from: NSWindow)? {
+        guard let source = info.draggingSource as? TerminalWindowController,
+            let text = info.draggingPasteboard.string(forType: type),
+            let pane = UInt64(text)
+        else { return nil }
+        return (pane, source.window)
+    }
+
+    /// 拖动图像：tab 那么大的一块，写着 pane 的标题，中间在指针下面。
+    var image: NSImage {
+        let size = NSSize(width: min(max(rect.width, 80), 240), height: 28)
+        let title = self.title
+        return NSImage(size: size, flipped: false) { bounds in
+            NSColor.windowBackgroundColor.withAlphaComponent(0.9).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
+            NSColor.separatorColor.setStroke()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).stroke()
+            let font = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .small))
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            style.lineBreakMode = .byTruncatingTail
+            let text = NSAttributedString(
+                string: title,
+                attributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
+            let height = text.size().height
+            text.draw(
+                in: NSRect(x: 8, y: (bounds.height - height) / 2, width: bounds.width - 16, height: height))
+            return true
+        }
+    }
+}
+
+extension TerminalWindowController: NSDraggingSource {
+    /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
+    static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
+    /// 开拖动会话。测试换成记录调用：真的拖动要等真的鼠标松开。
+    static var beginDraggingSession:
+        (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> NSDraggingSession? = {
+            $0.beginDraggingSession(with: $1, event: $2, source: $3)
+        }
+
+    func draggingSession(
+        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        Self.paneDragOperations(context)
+    }
+
+    /// 只在 app 里能放：拖到 Finder、别的 app 上不行，松手就取消。
+    static func paneDragOperations(_ context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+
+    /// 拖动期间 view 收不到移动事件：Rust 还当指针停在抓手上（光标是张开的手）。松手时还在 view
+    /// 里就按那一点报一次移动，不在了就报离开。窗口已经关了（pane 挪走以后拆空了）时 handle 是
+    /// nil，mouseMove、mouseExit 什么也不做。
+    func draggingSession(
+        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
+    ) {
+        paneDragEnded(at: screenPoint)
+    }
+
+    func paneDragEnded(at screenPoint: NSPoint) {
+        let point = view.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+        if view.bounds.contains(point) {
+            mouseMove(at: view.topLeft(point), mods: 0)
+        } else {
+            mouseExit()
+        }
+    }
+
+    /// BEGIN_PANE_DRAG：还在 mouseDown 的处理里（kelp_window_mouse_button 的派发），
+    /// NSApp.currentEvent 就是这次按下。拖动会话开了就返回，拖动在之后的事件里进行。
+    func beginPaneDrag(_ drag: PaneDrag) {
+        guard let event = Self.currentEvent(), event.type == .leftMouseDown, event.window === window
+        else { return }
+        let image = drag.image
+        let at = view.convert(event.locationInWindow, from: nil)
+        let frame = NSRect(
+            x: at.x - image.size.width / 2, y: at.y - image.size.height / 2,
+            width: image.size.width, height: image.size.height)
+        let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
+        item.setDraggingFrame(frame, contents: image)
+        let session = Self.beginDraggingSession(view, [item], event, self)
+        session?.animatesToStartingPositionsOnCancelOrFail = true
+    }
+}

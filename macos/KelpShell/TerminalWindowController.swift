@@ -63,6 +63,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         new: { [unowned self] in
             guard let handle = self.handle else { return }
             kelp_tab_new(handle)
+        },
+        movePane: { [unowned self] pane, index, from in
+            guard let handle = self.handle else { return }
+            kelp_pane_move_to_tab(handle, pane, index)
+            // 从别的窗口拖来的：焦点跟着 pane 走。Rust 不改 key window（kelp-f6 定）。
+            if from !== self.window { self.runtime?.present(self.window) }
         })
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
@@ -97,7 +103,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             controller.tabActions = TabActions(
                 select: { [unowned self] in self.tabActions.select($0) },
                 close: { [unowned self] in self.tabActions.close($0) },
-                new: { [unowned self] in self.tabActions.new() })
+                new: { [unowned self] in self.tabActions.new() },
+                movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) })
             chromeController = controller
             // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
             window.toolbar = controller.toolbar.toolbar
@@ -436,6 +443,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_BEGIN_TAB_RENAME:
             // 就地改名在第 4a-4 批接上。
             break
+        case KELP_EFFECT_BEGIN_PANE_DRAG:
+            // 指向的结构和 title 只在这次回调期间有效：先拷下来。
+            if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
         case KELP_EFFECT_CLOSE_WINDOW:
             if let runtime { runtime.closeWindow(self) } else { detach() }
         default:
@@ -548,6 +558,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_CURSOR_POINTER: return .pointingHand
         case KELP_CURSOR_COL_RESIZE: return .resizeLeftRight
         case KELP_CURSOR_ROW_RESIZE: return .resizeUpDown
+        case KELP_CURSOR_OPEN_HAND: return .openHand
         default: return .arrow
         }
     }

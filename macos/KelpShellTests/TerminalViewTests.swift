@@ -200,16 +200,18 @@ final class TerminalViewTests: XCTestCase {
     /// 只实现用得到的两样：pasteboard 和位置（窗口坐标）。
     final class Drag: NSObject, NSDraggingInfo {
         let draggingPasteboard: NSPasteboard
-        let draggingLocation: NSPoint
-        @MainActor init(_ board: NSPasteboard, at location: NSPoint) {
+        var draggingLocation: NSPoint
+        /// 拖动的来源：本进程开的拖动才有，别的进程的是 nil。
+        let draggingSource: Any?
+        @MainActor init(_ board: NSPasteboard, at location: NSPoint, source: Any? = nil) {
             draggingPasteboard = board
             draggingLocation = location
+            draggingSource = source
         }
         var draggingDestinationWindow: NSWindow? { nil }
         var draggingSourceOperationMask: NSDragOperation { .every }
         var draggedImageLocation: NSPoint { .zero }
         var draggedImage: NSImage? { nil }
-        var draggingSource: Any? { nil }
         var draggingSequenceNumber: Int { 1 }
         func slideDraggedImage(to screenPoint: NSPoint) {}
         var draggingFormation: NSDraggingFormation = .default

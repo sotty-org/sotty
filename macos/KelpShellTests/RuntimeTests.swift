@@ -717,6 +717,127 @@ final class RuntimeTests: XCTestCase {
         XCTAssertLessThan(opened.window.frame.maxY, controller.window.frame.maxY)
     }
 
+    // MARK: pane 拖进 tab（4a-6）
+
+    /// 真库，Native：分屏以后指针移到 pane 顶边的抓手上，光标变成张开的手；按下时 Rust 发
+    /// BEGIN_PANE_DRAG，Swift 用这次按下开拖动会话（换掉了，不真的拖）：pasteboard 里是 pane 编号，
+    /// 来源是这个窗口，图像在指针下面。拖动结束时报一次移动，光标回到箭头。放到同一个窗口的 tab
+    /// 条上：pane 变成新 tab，窗口不用再成为 key；放到另一个窗口：那个窗口成为 key。最后一个 pane
+    /// 也挪走以后原来的窗口空了，收到 CLOSE_WINDOW 关掉；这之后拖动才结束也不出事。
+    func testAPaneDraggedOntoATabStripBecomesATab() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let (runtime, a) = try open()
+        defer { runtime.shutdown() }
+        var presented: [NSWindow] = []
+        runtime.present = { presented.append($0) }
+        let saved = (
+            TerminalWindowController.currentEvent, TerminalWindowController.beginDraggingSession
+        )
+        defer {
+            (TerminalWindowController.currentEvent, TerminalWindowController.beginDraggingSession) =
+                saved
+        }
+        var press: NSEvent?
+        var stray: NSEvent?
+        TerminalWindowController.currentEvent = { stray ?? press }
+        var drags: [(items: [NSDraggingItem], event: NSEvent, source: NSDraggingSource)] = []
+        TerminalWindowController.beginDraggingSession = { _, items, event, source in
+            drags.append((items, event, source))
+            return nil
+        }
+        a.pushGeometry()
+        runtime.start()
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { a.window }
+        func settle(_ done: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 10)
+            while !done() && Date() < deadline {
+                runtime.tick()
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+        }
+        let split = try commandID(runtime, "Split Right")
+        settle { runtime.validate(split).enabled }
+        runtime.perform(split, isRepeat: false)
+
+        // 在 x 处 pane 顶边的抓手上按下再松开，返回拖动会话里的 pane 编号。
+        let size = a.view.bounds.size
+        func grab(_ x: CGFloat) -> UInt64? {
+            drags = []
+            a.mouseMove(at: CGPoint(x: x, y: size.height / 2), mods: 0)
+            a.mouseMove(at: CGPoint(x: x, y: 2), mods: 0)
+            press = NSEvent.mouseEvent(
+                with: .leftMouseDown, location: a.view.convert(NSPoint(x: x, y: size.height - 2), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: a.window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1)
+            a.mouseButton(press: true, button: 0, mods: 0, at: CGPoint(x: x, y: 2), clickCount: 1)
+            a.mouseButton(press: false, button: 0, mods: 0, at: CGPoint(x: x, y: 2), clickCount: 1)
+            let item = drags.first?.items.first?.item as? NSPasteboardItem
+            return item?.string(forType: PaneDrag.type).flatMap { UInt64($0) }
+        }
+        settle { grab(size.width * 3 / 4) != nil }
+        let right = try XCTUnwrap(grab(size.width * 3 / 4), "no grip on the right pane")
+        XCTAssertEqual(NSCursor.current, NSCursor.openHand)
+        let drag = try XCTUnwrap(drags.first)
+        XCTAssertEqual(drag.items.count, 1)
+        XCTAssertTrue(drag.event === press)
+        XCTAssertTrue(drag.source === a)
+        XCTAssertEqual(
+            drag.items[0].draggingFrame.midX, size.width * 3 / 4, accuracy: 0.5, "under the pointer")
+        // 当前事件不是这个窗口里的左键按下：不开拖动会话。
+        for (type, number) in [
+            (NSEvent.EventType.leftMouseDown, 0), (.rightMouseDown, a.window.windowNumber),
+        ] {
+            stray = NSEvent.mouseEvent(
+                with: type, location: press?.locationInWindow ?? .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: number, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: 1)
+            XCTAssertNil(grab(size.width * 3 / 4), "\(type) in window \(number)")
+        }
+        stray = nil
+        let left = try XCTUnwrap(grab(size.width / 4), "no grip on the left pane")
+        XCTAssertNotEqual(left, right)
+        XCTAssertEqual(TerminalWindowController.paneDragOperations(.withinApplication), .move)
+        XCTAssertEqual(TerminalWindowController.paneDragOperations(.outsideApplication), [])
+        // 拖动结束时在 view 里：按那一点报移动。落在分隔线上，光标是左右拖的。
+        func screen(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            a.window.convertPoint(toScreen: a.view.convert(NSPoint(x: x, y: y), to: nil))
+        }
+        a.paneDragEnded(at: screen(size.width / 2, size.height / 2))
+        XCTAssertEqual(NSCursor.current, NSCursor.resizeLeftRight, "a move to the divider")
+        // 不在 view 里：报离开，光标回到箭头。
+        _ = grab(size.width / 4)
+        XCTAssertEqual(NSCursor.current, NSCursor.openHand)
+        a.paneDragEnded(at: screen(-50, size.height / 2))
+        XCTAssertEqual(NSCursor.current, NSCursor.arrow, "an exit")
+        let middle = screen(size.width / 4, size.height / 2)
+
+        // 同一个窗口：右边的 pane 放到 tab 条最后，变成第二个 tab。
+        let chrome = try XCTUnwrap(a.chromeController)
+        XCTAssertEqual(chrome.tabs.tabs.count, 1)
+        a.tabActions.movePane(right, 1, a.window)
+        XCTAssertEqual(chrome.tabs.tabs.count, 2)
+        XCTAssertEqual(presented, [])
+
+        // 别的窗口：b 成为 key。a 的两个 pane 都挪走以后 a 空了，关掉。
+        let b = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        b.pushGeometry()
+        b.tabActions.movePane(left, 0, a.window)
+        XCTAssertEqual(presented, [b.window])
+        XCTAssertNotNil(a.handle)
+        b.tabActions.movePane(right, 99, a.window)
+        XCTAssertEqual(presented, [b.window, b.window])
+        XCTAssertNil(a.handle, "a got CLOSE_WINDOW")
+        XCTAssertFalse(runtime.windows.contains { $0 === a })
+        XCTAssertGreaterThanOrEqual(b.chromeController?.tabs.tabs.count ?? 0, 2, "both panes are tabs in b")
+        a.paneDragEnded(at: middle)
+    }
+
     // MARK: Native chrome
 
     /// Native 的窗口：kelp_window_new 返回前 Rust 已经发了布局，Swift 按它摆好 split view；推标题栏
