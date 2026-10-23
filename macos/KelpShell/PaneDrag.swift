@@ -94,10 +94,11 @@ extension TerminalWindowController: NSDraggingSource {
         context == .withinApplication ? .move : []
     }
 
-    /// 拖动期间 view 收不到移动事件：Rust 还当指针停在抓手上（光标是张开的手）。松手时指针在 view
-    /// 里、而且那里最上面的是这个窗口，就按那一点报一次移动；不然报离开（落在盖住它的别的窗口上
-    /// 时报移动，Rust 会按这个窗口的抓手改全局光标）。窗口已经关了（pane 挪走以后拆空了）时
-    /// handle 是 nil，mouseMove、mouseExit 什么也不做。
+    /// 拖动期间 view 收不到移动事件：Rust 还当指针停在抓手上（光标是张开的手）。松手时按落点上最上面
+    /// 的终端窗口补一次：是这个窗口，就在 view 里报移动、在外面报离开；是别的终端窗口，这个窗口报
+    /// 离开，那个窗口按那一点报（它的分隔线、抓手、链接上的光标当场就对）；不是终端窗口，只报离开。
+    /// 不能按这个窗口报移动：Rust 会按被盖住的抓手、分隔线改全局光标。窗口已经关了（pane 挪走以后
+    /// 拆空了）时 handle 是 nil，mouseMove、mouseExit 什么也不做。
     func draggingSession(
         _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
     ) {
@@ -106,8 +107,18 @@ extension TerminalWindowController: NSDraggingSource {
 
     func paneDragEnded(at screenPoint: NSPoint) {
         if runtime?.paneDragSource === self { runtime?.paneDragSource = nil }
+        let number = Self.windowNumberAt(screenPoint)
+        let top =
+            number == window.windowNumber
+            ? self : runtime?.windows.first { $0.window.windowNumber == number }
+        if top !== self { mouseExit() }
+        top?.pointerMoved(toScreen: screenPoint)
+    }
+
+    /// 指针在屏幕上的 screenPoint：在 view 里报移动，不在报离开。
+    private func pointerMoved(toScreen screenPoint: NSPoint) {
         let point = view.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
-        if view.bounds.contains(point), Self.windowNumberAt(screenPoint) == window.windowNumber {
+        if view.bounds.contains(point) {
             mouseMove(at: view.topLeft(point), mods: 0)
         } else {
             mouseExit()

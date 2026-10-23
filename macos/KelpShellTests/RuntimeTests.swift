@@ -829,6 +829,26 @@ final class RuntimeTests: XCTestCase {
         a.paneDragEnded(at: screen(size.width / 2, size.height / 2))
         XCTAssertEqual(NSCursor.current, NSCursor.arrow, "covered by another window")
         top = nil
+        // 盖着的是另一个终端窗口 b：a 报离开，b 按那一点报移动。落在 b 的分隔线上，光标当场是
+        // 左右拖的。
+        let b = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        b.pushGeometry()
+        MenuKeys.keyWindow = { b.window }
+        settle { runtime.validate(split).enabled }
+        runtime.perform(split, isRepeat: false)
+        MenuKeys.keyWindow = { a.window }
+        let bDivider = CGPoint(x: b.view.bounds.midX, y: b.view.bounds.midY)
+        settle {
+            b.mouseMove(at: bDivider, mods: 0)
+            return NSCursor.current == NSCursor.resizeLeftRight
+        }
+        b.mouseExit()
+        _ = grab(size.width / 4)
+        top = b.window.windowNumber
+        a.paneDragEnded(
+            at: b.window.convertPoint(toScreen: b.view.convert(bDivider, to: nil)))
+        XCTAssertEqual(NSCursor.current, NSCursor.resizeLeftRight, "the move goes to b")
+        top = nil
         // 在 view 顶边上面 2 pt 结束：在 view 外，报离开。报移动的话 Rust 还算在抓手上（命中区
         // 伸出顶边 3 pt），光标停在张开的手上。
         _ = grab(size.width / 4)
@@ -840,6 +860,8 @@ final class RuntimeTests: XCTestCase {
         a.paneDragEnded(at: screen(-50, size.height / 2))
         XCTAssertEqual(NSCursor.current, NSCursor.arrow, "an exit")
         let middle = screen(size.width / 4, size.height / 2)
+        // 拖着左边的 pane 时，窗口被拆空关掉（见最后）。
+        _ = grab(size.width / 4)
 
         // 同一个窗口：右边的 pane 放到 tab 条最后，变成第二个 tab。
         let chrome = try XCTUnwrap(a.chromeController)
@@ -849,8 +871,6 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(presented, [])
 
         // 别的窗口：b 成为 key。a 的两个 pane 都挪走以后 a 空了，关掉。
-        let b = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
-        b.pushGeometry()
         b.tabActions.movePane(left, 0, a.window)
         XCTAssertEqual(presented, [b.window])
         XCTAssertNotNil(a.handle)
@@ -859,7 +879,9 @@ final class RuntimeTests: XCTestCase {
         XCTAssertNil(a.handle, "a got CLOSE_WINDOW")
         XCTAssertFalse(runtime.windows.contains { $0 === a })
         XCTAssertGreaterThanOrEqual(b.chromeController?.tabs.tabs.count ?? 0, 2, "both panes are tabs in b")
+        XCTAssertTrue(runtime.paneDragSource === a, "kept after its window closed")
         a.paneDragEnded(at: middle)
+        XCTAssertNil(runtime.paneDragSource)
     }
 
     // MARK: Native chrome

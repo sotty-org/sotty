@@ -151,6 +151,7 @@ final class Runtime {
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
         settings.shutdown()
+        paneDragSource = nil
         for window in windows {
             window.detach()
         }

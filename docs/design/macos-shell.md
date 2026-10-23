@@ -941,7 +941,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - `KELP_CURSOR_OPEN_HAND` 换成 `NSCursor.openHand`。
     - 侧栏的接收等 kelp-ac 的侧栏（dev/kelp-4a-sidebar）进 main 以后再接：NSTableView 只收插在两行之间（`.above`），同样调 `movePane`。
     - 拖动期间 `Runtime.paneDragSource` 留着来源窗口的控制器，拖动结束时放掉：SDK 头文件没写拖动会话会不会留着来源（ac9 查的），而拖动途中窗口可能关掉。走得到的路径：拖动途中同一个 tab 里别的 pane 退出了，被拖的 pane 成了唯一的一个，松手时整个 tab 挪走，源窗口空了收到 `CLOSE_WINDOW`。窗口关了以后 handle 是 nil，拖动结束时不再报移动和离开。
-    - 拖动结束时落点在 view 里、而且落点上最上面的窗口是自己（`NSWindow.windowNumber(at:belowWindowWithWindowNumber:)`），才报移动；不然报离开。两个窗口叠着、松在盖住它的窗口上时，报移动会让 Rust 按这个窗口的抓手、分隔线改全局光标（ac9 指出的）。
+    - 拖动结束时按落点上最上面的窗口补报（`NSWindow.windowNumber(at:belowWindowWithWindowNumber:)`）：是自己，在 view 里报移动、在外面报离开；是别的终端窗口，自己报离开，再让那个窗口按落点报一次（它的分隔线、抓手、链接上的光标当场就对，不用等用户动鼠标）；都不是，只报离开。两个窗口叠着、松在盖住它的窗口上时，自己报移动会让 Rust 按被盖住的抓手、分隔线改全局光标（ac9 指出的）。
     - 限制：tab 多到放不下时，拖到 tab 条两端不会自动滚动，要先滚到想放的地方。和 4a-4 的拖动排序一起做。
     - pasteboard 只放 `com.kelp.pane`（内容是 pane id），不顺带放 `.string`：【事实，kelp-d9】终端 view 注册了 `.fileURL` 和 `.string` 的拖放，带了 `.string` 落在终端上会把 pane id 当文字粘进去。
     - 拖动结束（`draggingSession(_:endedAt:operation:)`）时，指针在 view 里补一次 `kelp_window_mouse_move`，在 view 外补 `kelp_window_mouse_exit`：拖动期间 view 收不到移动，抓手、光标、链接下划线靠这一下更新（和 `POPUP_MENU` 关掉以后补 mouse_move 一样）。不补 mouseUp。
@@ -949,7 +949,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 测试：
       - `TabStripTests`：只收本进程、带 pane 编号的拖动（别的进程的、只有文字的不收）；落点算格子号、竖线的位置，松手交出 pane、格子号和来源窗口，竖线藏起来；tab 条滚开以后落点按格子的坐标算。
       - `NativeChromeTests`：tab 条上松手经 ChromeController 转到窗口控制器的 `tabActions.movePane`。
-      - `RuntimeTests.testAPaneDraggedOntoATabStripBecomesATab`（真库、真 zsh、Native）：分屏以后指针移到 pane 顶边，光标是张开的手；按下时开拖动会话（换掉了 `beginDraggingSession` 和 `currentEvent`，不真的拖），pasteboard 里是 pane 编号，来源是这个窗口，图像在指针下面，拖动期间 Runtime 留着这个窗口、结束时放掉；当前事件不是这个窗口里的左键按下（别的窗口的、右键的）时不开；只在 app 里能放；拖动结束时在 view 里报移动（落在分隔线上，光标变成左右拖的），在 view 外报离开（光标回到箭头），在顶边上面 2 pt 也算外面（抓手的命中区伸出顶边 3 pt，报移动的话光标会停在张开的手上），被别的窗口盖住的地方也报离开；放到同一个窗口的 tab 条上变成第二个 tab，窗口不用再设成 key；放到另一个窗口，那个窗口设成 key；两个 pane 都挪走以后原来的窗口收到 `CLOSE_WINDOW` 关掉，之后拖动才结束也不出事。
+      - `RuntimeTests.testAPaneDraggedOntoATabStripBecomesATab`（真库、真 zsh、Native）：分屏以后指针移到 pane 顶边，光标是张开的手；按下时开拖动会话（换掉了 `beginDraggingSession` 和 `currentEvent`，不真的拖），pasteboard 里是 pane 编号，来源是这个窗口，图像在指针下面，拖动期间 Runtime 留着这个窗口、结束时放掉；当前事件不是这个窗口里的左键按下（别的窗口的、右键的）时不开；只在 app 里能放；拖动结束时在 view 里报移动（落在分隔线上，光标变成左右拖的），在 view 外报离开（光标回到箭头），在顶边上面 2 pt 也算外面（抓手的命中区伸出顶边 3 pt，报移动的话光标会停在张开的手上），被别的窗口盖住的地方也报离开，盖着的是另一个终端窗口时由那个窗口报移动（落在它的分隔线上，光标当场是左右拖的）；放到同一个窗口的 tab 条上变成第二个 tab，窗口不用再设成 key；放到另一个窗口，那个窗口设成 key；两个 pane 都挪走以后原来的窗口收到 `CLOSE_WINDOW` 关掉，之后拖动才结束也不出事。
     - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
 
@@ -1649,7 +1649,8 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 拖动中按 Esc：取消，图像滑回原处。
   - 在抓手上只点一下不拖：什么都不变，不开始选区，不切焦点；之后移开鼠标，光标照常变回来。
   - 落在第一格前面、最后一格后面：竖线分别在最左边和最右边，pane 变成第一个、最后一个 tab。落在自己所在的 tab 两边的空隙：照样拆出来，新 tab 在那个位置。
-  - 两个窗口叠着，从下面窗口拖 pane 到上面窗口的 tab 条上；再试一次松在上面窗口的终端区（不放）：松手以后光标是上面窗口那一点该有的样子，不停在张开的手上，也不是下面窗口分隔线的左右箭头。
+  - 拖一个 pane，在它自己窗口的分隔线上松手（那里不收 pane，图像滑回去）：松手以后不动鼠标，光标是左右箭头。用来查落点上最上面的窗口算得对：要是拖动图像的窗口松手时还盖在落点上，这里会一直报离开，光标是箭头。
+  - 两个窗口叠着，从下面窗口拖 pane 到上面窗口的 tab 条上；再试几次松在上面窗口里（不放）：松在终端区，光标是箭头；上面窗口分了屏、松在它的分隔线上，不动鼠标就是左右箭头；松在它的抓手旁边（顶边中间）是张开的手。都不停在下面窗口那一点的光标上。
   - 窗口在后台（别的窗口是 key）时，直接在它的胶囊上按住拖：照样能拖，不用先点一下窗口。
   - 拖到侧栏或 toolbar（tab 条以外的地方）上松手：滑回原处，什么都不变。
   - pane 的抓手在 Drawn 模式下（不加 `-KelpNativeChrome YES`）不出现；Shell 菜单的 Move Pane to New Tab 两种模式都能用。
