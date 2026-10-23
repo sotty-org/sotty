@@ -12,6 +12,25 @@ use crate::parser::{Params, Perform};
 /// DA1 的应答：VT220、ANSI 颜色、剪贴板。
 const DA1: &[u8] = b"\x1b[?62;22;52c";
 
+/// DECRQM 报 4（永久重置）的模式，(序号, 是不是 DEC 模式)，和 libghostty 一样：ECMA-48 里 kelp 永远
+/// 不会实现的 GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM，和 DECECM（`?117`，
+/// kelp 擦除时一直用当前背景色）。
+const PERMANENTLY_RESET: [(u16, bool); 13] = [
+    (1, false),
+    (5, false),
+    (7, false),
+    (10, false),
+    (11, false),
+    (13, false),
+    (14, false),
+    (15, false),
+    (16, false),
+    (17, false),
+    (18, false),
+    (19, false),
+    (117, true),
+];
+
 /// 第 `i` 个参数（只看第一级），缺省或为 0 时取 `default`。
 fn param(params: &Params, i: usize, default: u16) -> u16 {
     match params.iter().nth(i).and_then(|p| p.first().copied()) {
@@ -511,6 +530,7 @@ impl State {
     fn report_mode(&mut self, n: u16, dec: bool) {
         let mode = if dec { Mode::dec(n) } else { Mode::ansi(n) };
         let state = match mode {
+            None if PERMANENTLY_RESET.contains(&(n, dec)) => 4,
             // 只记录、行为还没实现的模式报"不认识"，免得程序以为功能可用（M1 审查 11）。
             None | Some(Mode::Columns132 | Mode::InBandResize) => 0,
             Some(Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy) => {
