@@ -30,7 +30,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
     private var dialogs: DialogPresenter!
-    private weak var runtime: Runtime?
+    private(set) weak var runtime: Runtime?
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
     private var inlineEdit: (id: UInt64, field: InlineField)?
     /// 就地编辑结束了：提交时带文字，取消时 nil（kelp_inline_edit_ended）。测试换成记录的闭包。

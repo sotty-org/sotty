@@ -72,11 +72,16 @@ struct PaneDrag: Equatable {
 extension TerminalWindowController: NSDraggingSource {
     /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
     static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    /// 开拖动会话。测试换成记录调用：真的拖动要等真的鼠标松开。
-    static var beginDraggingSession:
-        (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> NSDraggingSession? = {
-            $0.beginDraggingSession(with: $1, event: $2, source: $3)
-        }
+    /// 开拖动会话，开了返回 true。测试换成记录调用：真的拖动要等真的鼠标松开。
+    static var beginDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Bool = {
+        let session = $0.beginDraggingSession(with: $1, event: $2, source: $3)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        return true
+    }
+    /// 屏幕上这一点最上面的窗口号。测试换掉：不显示的窗口不在屏幕上。
+    static var windowNumberAt: (NSPoint) -> Int = {
+        NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0)
+    }
 
     func draggingSession(
         _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
@@ -89,9 +94,10 @@ extension TerminalWindowController: NSDraggingSource {
         context == .withinApplication ? .move : []
     }
 
-    /// 拖动期间 view 收不到移动事件：Rust 还当指针停在抓手上（光标是张开的手）。松手时还在 view
-    /// 里就按那一点报一次移动，不在了就报离开。窗口已经关了（pane 挪走以后拆空了）时 handle 是
-    /// nil，mouseMove、mouseExit 什么也不做。
+    /// 拖动期间 view 收不到移动事件：Rust 还当指针停在抓手上（光标是张开的手）。松手时指针在 view
+    /// 里、而且那里最上面的是这个窗口，就按那一点报一次移动；不然报离开（落在盖住它的别的窗口上
+    /// 时报移动，Rust 会按这个窗口的抓手改全局光标）。窗口已经关了（pane 挪走以后拆空了）时
+    /// handle 是 nil，mouseMove、mouseExit 什么也不做。
     func draggingSession(
         _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
     ) {
@@ -99,8 +105,9 @@ extension TerminalWindowController: NSDraggingSource {
     }
 
     func paneDragEnded(at screenPoint: NSPoint) {
+        if runtime?.paneDragSource === self { runtime?.paneDragSource = nil }
         let point = view.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
-        if view.bounds.contains(point) {
+        if view.bounds.contains(point), Self.windowNumberAt(screenPoint) == window.windowNumber {
             mouseMove(at: view.topLeft(point), mods: 0)
         } else {
             mouseExit()
@@ -108,7 +115,9 @@ extension TerminalWindowController: NSDraggingSource {
     }
 
     /// BEGIN_PANE_DRAG：还在 mouseDown 的处理里（kelp_window_mouse_button 的派发），
-    /// NSApp.currentEvent 就是这次按下。拖动会话开了就返回，拖动在之后的事件里进行。
+    /// NSApp.currentEvent 就是这次按下。拖动会话开了就返回，拖动在之后的事件里进行。拖动期间
+    /// Runtime 留着自己：AppKit 没说会不会留着来源，而拖动途中窗口可能关掉（别的 pane 退出了，
+    /// 被拖的 pane 成了 tab 里唯一的一个，整个 tab 挪走，窗口空了）。
     func beginPaneDrag(_ drag: PaneDrag) {
         guard let event = Self.currentEvent(), event.type == .leftMouseDown, event.window === window
         else { return }
@@ -119,7 +128,6 @@ extension TerminalWindowController: NSDraggingSource {
             width: image.size.width, height: image.size.height)
         let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         item.setDraggingFrame(frame, contents: image)
-        let session = Self.beginDraggingSession(view, [item], event, self)
-        session?.animatesToStartingPositionsOnCancelOrFail = true
+        if Self.beginDraggingSession(view, [item], event, self) { runtime?.paneDragSource = self }
     }
 }

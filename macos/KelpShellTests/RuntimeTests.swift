@@ -735,19 +735,25 @@ final class RuntimeTests: XCTestCase {
         var presented: [NSWindow] = []
         runtime.present = { presented.append($0) }
         let saved = (
-            TerminalWindowController.currentEvent, TerminalWindowController.beginDraggingSession
+            TerminalWindowController.currentEvent, TerminalWindowController.beginDraggingSession,
+            TerminalWindowController.windowNumberAt
         )
         defer {
-            (TerminalWindowController.currentEvent, TerminalWindowController.beginDraggingSession) =
-                saved
+            (
+                TerminalWindowController.currentEvent, TerminalWindowController.beginDraggingSession,
+                TerminalWindowController.windowNumberAt
+            ) = saved
         }
+        // 落点最上面的窗口：默认是 a，测试盖住它的情况时换成别的号。
+        var top: Int?
+        TerminalWindowController.windowNumberAt = { _ in top ?? a.window.windowNumber }
         var press: NSEvent?
         var stray: NSEvent?
         TerminalWindowController.currentEvent = { stray ?? press }
         var drags: [(items: [NSDraggingItem], event: NSEvent, source: NSDraggingSource)] = []
         TerminalWindowController.beginDraggingSession = { _, items, event, source in
             drags.append((items, event, source))
-            return nil
+            return true
         }
         a.pushGeometry()
         runtime.start()
@@ -782,6 +788,7 @@ final class RuntimeTests: XCTestCase {
         }
         settle { grab(size.width * 3 / 4) != nil }
         let right = try XCTUnwrap(grab(size.width * 3 / 4), "no grip on the right pane")
+        XCTAssertTrue(runtime.paneDragSource === a, "kept until the drag ends")
         XCTAssertEqual(NSCursor.current, NSCursor.openHand)
         let drag = try XCTUnwrap(drags.first)
         XCTAssertEqual(drag.items.count, 1)
@@ -790,6 +797,7 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(
             drag.items[0].draggingFrame.midX, size.width * 3 / 4, accuracy: 0.5, "under the pointer")
         // 当前事件不是这个窗口里的左键按下：不开拖动会话。
+        runtime.paneDragSource = nil
         for (type, number) in [
             (NSEvent.EventType.leftMouseDown, 0), (.rightMouseDown, a.window.windowNumber),
         ] {
@@ -800,16 +808,32 @@ final class RuntimeTests: XCTestCase {
             XCTAssertNil(grab(size.width * 3 / 4), "\(type) in window \(number)")
         }
         stray = nil
+        XCTAssertNil(runtime.paneDragSource)
         let left = try XCTUnwrap(grab(size.width / 4), "no grip on the left pane")
         XCTAssertNotEqual(left, right)
         XCTAssertEqual(TerminalWindowController.paneDragOperations(.withinApplication), .move)
         XCTAssertEqual(TerminalWindowController.paneDragOperations(.outsideApplication), [])
         // 拖动结束时在 view 里：按那一点报移动。落在分隔线上，光标是左右拖的。
+        // view 里 (x, y) 的屏幕坐标，y 从顶边往下量。按现在的 bounds 翻：Native 的标题栏布好以后
+        // view 比开头量的 size 矮。
         func screen(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-            a.window.convertPoint(toScreen: a.view.convert(NSPoint(x: x, y: y), to: nil))
+            let point = NSPoint(x: x, y: a.view.bounds.height - y)
+            return a.window.convertPoint(toScreen: a.view.convert(point, to: nil))
         }
         a.paneDragEnded(at: screen(size.width / 2, size.height / 2))
         XCTAssertEqual(NSCursor.current, NSCursor.resizeLeftRight, "a move to the divider")
+        XCTAssertNil(runtime.paneDragSource, "let go when the drag ends")
+        // 同一点上面盖着别的窗口：报离开，不按 a 的分隔线改光标。
+        _ = grab(size.width / 4)
+        top = a.window.windowNumber + 1
+        a.paneDragEnded(at: screen(size.width / 2, size.height / 2))
+        XCTAssertEqual(NSCursor.current, NSCursor.arrow, "covered by another window")
+        top = nil
+        // 在 view 顶边上面 2 pt 结束：在 view 外，报离开。报移动的话 Rust 还算在抓手上（命中区
+        // 伸出顶边 3 pt），光标停在张开的手上。
+        _ = grab(size.width / 4)
+        a.paneDragEnded(at: screen(size.width / 4, -2))
+        XCTAssertEqual(NSCursor.current, NSCursor.arrow, "an exit just above the grip")
         // 不在 view 里：报离开，光标回到箭头。
         _ = grab(size.width / 4)
         XCTAssertEqual(NSCursor.current, NSCursor.openHand)

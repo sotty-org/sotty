@@ -26,6 +26,8 @@ final class Runtime {
     /// 把窗口带到前面、成为 key：NEW_WINDOW 开的窗口建好、摆好以后，pane 从别的窗口拖进来以后
     /// （焦点跟着 pane 走）。测试换成记录调用的闭包：自动测试不弹真窗口。
     var present: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }
+    /// 正在拖 pane 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag）。
+    var paneDragSource: TerminalWindowController?
     /// kelp_window_new。测试换成返回 NULL 的，走建窗口失败那条路。
     static var windowNew:
         (kelp_app_t, UnsafePointer<kelp_window_config_s>, UnsafeMutableRawPointer) -> kelp_window_t? = {

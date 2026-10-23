@@ -339,6 +339,18 @@ final class TabStripTests: XCTestCase {
             XCTAssertTrue(strip.dropIndicator.isHidden)
             XCTAssertEqual(moves.last, "move 7 \(index) source")
         }
+        // 滚开以后：落点按格子所在的 content 坐标算，不按 tab 条的坐标。
+        show(tabs(20), active: 20)
+        let clip = strip.scrollView.contentView
+        XCTAssertGreaterThan(clip.bounds.minX, 1000)
+        let x = clip.bounds.minX + 10
+        let index = strip.cells.filter { $0.frame.midX < x }.count
+        XCTAssertGreaterThan(index, 10)
+        drag.draggingLocation = strip.convert(NSPoint(x: 10, y: 10), to: nil)
+        XCTAssertEqual(strip.draggingUpdated(drag), .move)
+        XCTAssertEqual(strip.dropIndicator.frame.midX, strip.cells[index].frame.minX, "scrolled")
+        XCTAssertTrue(strip.performDragOperation(drag))
+        XCTAssertEqual(moves.last, "move 7 \(index) source")
     }
 
     /// 点 tab、点 × 都不抢键盘：键盘还在终端里。
