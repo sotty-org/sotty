@@ -230,6 +230,11 @@ pub struct Renderer {
     belt: wgpu::util::StagingBelt,
     /// 本帧 pane 底色矩形的 GPU 缓冲（`Frame::pane`），帧与帧之间复用
     fills: UiBuffer,
+    /// render-bench 的 GPU 计时和空槽对照（gpu_timing.rs）
+    #[cfg(feature = "gpu-timing")]
+    probe: crate::gpu_timing::Probe,
+    #[cfg(feature = "gpu-timing")]
+    timing: Option<crate::gpu_timing::Timing>,
 }
 
 /// StagingBelt 每块的大小：打字时一帧的上传只占一小块；整屏重建时一次拷贝更大，belt 按需分配更大的块，
@@ -574,6 +579,10 @@ impl Renderer {
             image_pipeline,
             belt,
             fills: UiBuffer::default(),
+            #[cfg(feature = "gpu-timing")]
+            probe: Default::default(),
+            #[cfg(feature = "gpu-timing")]
+            timing: None,
         };
         r.ensure_fill_pipeline();
         r.write_globals();
@@ -1235,7 +1244,11 @@ impl Frame<'_> {
             let iy1 = clamp(gy1, th).min(scissor[1] + scissor[3]);
             [ix0, iy0, ix1.saturating_sub(ix0), iy1.saturating_sub(iy0)]
         };
-        if let Some(grid) = pane.draw_info() {
+        #[cfg(feature = "gpu-timing")]
+        let grid = pane.draw_info().map(|grid| self.r.probe_grid(pane, grid));
+        #[cfg(not(feature = "gpu-timing"))]
+        let grid = pane.draw_info();
+        if let Some(grid) = grid {
             self.draws.push(Draw::Grid {
                 grid,
                 scissor,
@@ -1458,11 +1471,16 @@ impl Frame<'_> {
                     },
                 })],
                 depth_stencil_attachment: None,
+                #[cfg(feature = "gpu-timing")]
+                timestamp_writes: r.timing.as_ref().and_then(|t| t.writes()),
+                #[cfg(not(feature = "gpu-timing"))]
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &r.bind_group, &[]);
+            #[cfg(feature = "gpu-timing")]
+            let segments = r.probe.segments;
             let (tw, th) = r.target_size();
             for draw in &self.draws {
                 match draw {
@@ -1505,10 +1523,22 @@ impl Frame<'_> {
                                     pass.draw(0..4, range.clone());
                                 }
                             };
+                        #[cfg(feature = "gpu-timing")]
+                        let (bg, text): (&[_], &[_]) = match segments {
+                            crate::gpu_timing::Segments::All => {
+                                (std::slice::from_ref(&grid.bg), &grid.text)
+                            }
+                            crate::gpu_timing::Segments::Bg => {
+                                (std::slice::from_ref(&grid.bg), &[])
+                            }
+                            crate::gpu_timing::Segments::Text => (&[], &grid.text),
+                        };
+                        #[cfg(not(feature = "gpu-timing"))]
+                        let (bg, text) = (std::slice::from_ref(&grid.bg), &grid.text);
                         draw_images(&mut pass, &images[0]);
-                        draw_grid(&mut pass, std::slice::from_ref(&grid.bg));
+                        draw_grid(&mut pass, bg);
                         draw_images(&mut pass, &images[1]);
-                        draw_grid(&mut pass, &grid.text);
+                        draw_grid(&mut pass, text);
                         draw_images(&mut pass, &images[2]);
                         draw_grid(&mut pass, std::slice::from_ref(&grid.overlay));
                     }
@@ -1532,6 +1562,10 @@ impl Frame<'_> {
                     }
                 }
             }
+        }
+        #[cfg(feature = "gpu-timing")]
+        if let Some(t) = r.timing.as_mut() {
+            t.recorded();
         }
         r.ctx.queue.submit([encoder.finish()]);
         if let Some(frame) = frame {
@@ -1625,6 +1659,56 @@ impl Drop for Frame<'_> {
         if let Some(mut encoder) = self.encoder.take() {
             self.r.finish_glyphs(&mut encoder);
             self.r.ctx.queue.submit([encoder.finish()]);
+        }
+    }
+}
+
+/// render-bench 的 GPU 计时和空槽对照，见 gpu_timing.rs
+#[cfg(feature = "gpu-timing")]
+impl Renderer {
+    /// 设定画哪几段、要不要挤掉空槽，并打开整帧 pass 的时间戳。设备不支持时间戳时返回 false（这时
+    /// 段和空槽的设定照样生效，只是读不到时间）。
+    pub fn set_gpu_probe(&mut self, probe: crate::gpu_timing::Probe) -> bool {
+        self.probe = probe;
+        if self.timing.is_none() {
+            self.timing = crate::gpu_timing::Timing::new(&self.ctx.device);
+        }
+        self.timing.is_some()
+    }
+
+    /// 上一次 `present` 的整帧 pass 在 GPU 上用的毫秒数（会等 GPU 做完）。
+    pub fn last_pass_gpu_ms(&mut self) -> Option<f64> {
+        let ctx = self.ctx.clone();
+        self.timing.as_mut()?.read(&ctx.device, &ctx.queue)
+    }
+
+    /// `compact` 时把网格换成挤掉空槽的一份（每帧新建缓冲，只看 GPU 时间时用）
+    fn probe_grid(&self, pane: &PaneView, grid: crate::grid::GridDraw) -> crate::grid::GridDraw {
+        use wgpu::util::DeviceExt;
+        if !self.probe.compact {
+            return grid;
+        }
+        let (instances, bg, text) = pane.compacted();
+        let c = pane.slot_counts();
+        debug_assert_eq!(
+            (bg as usize, text as usize),
+            (c.bg - c.bg_empty, c.text - c.text_empty),
+            "空槽要挤干净，非空的一个不少"
+        );
+        let buffer = self
+            .ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("compacted pane instances"),
+                contents: bytemuck::cast_slice(&instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        crate::grid::GridDraw {
+            buffer,
+            rows: grid.rows,
+            bg: 0..bg,
+            text: std::iter::once(bg..bg + text).collect(),
+            overlay: bg + text..instances.len() as u32,
         }
     }
 }
