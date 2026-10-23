@@ -113,6 +113,13 @@ fn decrqm() {
     );
     assert_eq!(replies(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
+    // 永远不实现的 ECMA-48 模式和 DECECM 报永久重置；同号的另一类模式不受影响。
+    assert_eq!(replies(&mut t, "\x1b[1$p"), "\x1b[1;4$y");
+    assert_eq!(replies(&mut t, "\x1b[19$p"), "\x1b[19;4$y");
+    assert_eq!(replies(&mut t, "\x1b[?117$p"), "\x1b[?117;4$y");
+    assert_eq!(replies(&mut t, "\x1b[?1$p"), "\x1b[?1;2$y");
+    assert_eq!(replies(&mut t, "\x1b[117$p"), "\x1b[117;0$y");
+    assert_eq!(replies(&mut t, "\x1b[9$p"), "\x1b[9;0$y");
 }
 
 fn hex(s: &str) -> String {

@@ -329,7 +329,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。DECID（`ESC Z`）是它的旧写法，答法一样，和 xterm、libghostty 相同。【事实】这和 Ghostty 的 `Primary` 编码格式相同，Ghostty 默认只报 `62;22` |
 | DA2 `CSI > c` | P0 | `CSI > 1 ; <版本号> ; 0 c` |
 | XTVERSION `CSI > q` | P0 | `DCS > \| Kelp <版本> ST` |
-| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确 |
+| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确。ECMA-48 里永远不实现的 12 个模式（GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM）和 DECECM（`?117`）报 4（永久重置），和 libghostty 一样。和 libghostty 不同的模式见 `kelp-vt-difftest/tests/decrqm.rs` 的 `KNOWN` |
 | kitty `CSI ? u` | P0 | `CSI ? <flags> u` |
 | OSC 7501;? | P0 | 见 §4.3 |
 | OSC 10/11/12 | P0 | `rgb:rrrr/gggg/bbbb`，终止符与查询一致 |
