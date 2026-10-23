@@ -2024,7 +2024,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - Native 的 tab 条：Ctrl+点击 × 是弹菜单还是直接关掉 tab（× 是 NSButton，不经格子的 mouseDown）。
 - agent 通知（S3）的权限询问：第一次有 agent 在 Kelp 后台时变成 blocked 或 done，系统弹一次询问；选 Don't Allow 以后不再问、不再发；到系统设置里打开以后，下一次照常发。
 - agent 通知的样子：标题是 tab 标题，说明是 "The agent is waiting for you." 或 "The agent finished."；同一个 tab 的新通知替换旧的；Kelp 在前台时不显示。
-- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失。【限制】把 tab 拖出来开新窗口时，它要到再下一轮才进新窗口的 tab 列表，它的通知会被清掉（这时用户正在用 Kelp，通知本来也过时了）。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
+- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失；把 tab 拖出来开新窗口、或者拖进别的窗口，它的通知留着。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
 - 【待验证】ad hoc 签名的 Kelp.app 通知中心认不认（能不能弹询问、能不能显示）。
 
 ## 6. 风险和要先做的小验证

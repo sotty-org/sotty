@@ -1166,8 +1166,8 @@ final class RuntimeTests: XCTestCase {
 
     /// 通知跟着 tab 走（真库，Native：只有原生 tab 栏发 TABS_CHANGED）。点通知（openNotice）：Kelp 到
     /// 前台，到各个窗口里找那个 tab 现在在哪，切过去，把那个窗口带到前面；tab 挪到别的窗口以后也找得到。
-    /// tab 挪窗口时不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个 tab，Rust 只发
-    /// CLOSE_WINDOW），关了以后点只到前台。
+    /// tab 挪到别的窗口、拖出来开新窗口都不清它的通知；关了才清（下一轮；这里关的是窗口里最后一个
+    /// tab，Rust 只发 CLOSE_WINDOW），关了以后点只到前台。
     func testNoticesFollowTheirTab() throws {
         let preferred = WindowChrome.preferred
         defer { WindowChrome.preferred = preferred }
@@ -1226,9 +1226,24 @@ final class RuntimeTests: XCTestCase {
         waitUntil("the moved tab active", otherChrome.tabs.active) { $0 == first }
         XCTAssertEqual(calls, ["activate", "present 1"])
 
+        // 拖出来开新窗口：新窗口下一轮才建。【实测】通知照样留着：检查的时候 tab 一直在某个窗口的列表里。
+        kelp_tab_move_to_new_window(try XCTUnwrap(other.handle), first)
+        waitUntil("the torn-off window", runtime.windows.count, timeout: 5) { $0 == 3 }
+        let torn = try XCTUnwrap(runtime.windows.last)
+        torn.pushGeometry()
+        waitUntil("the tab in the torn-off window", torn.chromeController?.tabs.tabs.map(\.id) ?? [],
+            tick: { runtime.tick() }) { $0 == [first] }
+        // 等的是什么都没发生，转满这段时间。
+        let quiet = Date(timeIntervalSinceNow: 1)
+        while Date() < quiet { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
+        XCTAssertEqual(removed, [], "a torn-off tab keeps its notice")
+        calls = []
+        runtime.openNotice(tab: first)
+        XCTAssertEqual(calls, ["activate", "present 2"])
+
         controller.tabActions.close(second)
         waitUntil("the closed tab's notice cleared", removed) { $0 == [[AgentNotice.identifier(second)]] }
-        XCTAssertEqual(runtime.windows.count, 1, "closing the last tab closed its window")
+        XCTAssertFalse(runtime.windows.contains { $0 === controller }, "closing the last tab closed its window")
         calls = []
         runtime.openNotice(tab: second)
         XCTAssertEqual(calls, ["activate"], "a closed tab only brings Kelp forward")
