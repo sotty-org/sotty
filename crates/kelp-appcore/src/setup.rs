@@ -109,21 +109,28 @@ mod tests {
     fn the_bench_frame_latency_is_read_only_with_frame_stats() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "setup::tests::bench_frame_latency_in_child"])
-            .args(["--ignored", "--test-threads=1"])
+            .args(["--ignored", "--test-threads=1", "--nocapture"])
             .env("KELP_BENCH_FRAME_LATENCY", "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            out.status.success() && stdout.contains("1 passed"),
+            out.status.success() && stdout.contains("1 passed") && stdout.contains(CHECKED),
             "{stdout}{}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
+    /// 子进程真的查过才打印：变量没带进去的话它直接返回，父测试照样看到 "1 passed"
+    const CHECKED: &str = "bench frame latency checked";
+
     #[test]
     #[ignore = "the_bench_frame_latency_is_read_only_with_frame_stats 在子进程里跑它"]
     fn bench_frame_latency_in_child() {
+        // 手动跑 `--ignored` 时没有这个变量，不是父测试起的，什么也不查
+        if std::env::var_os("KELP_BENCH_FRAME_LATENCY").is_none() {
+            return;
+        }
         let want = if cfg!(feature = "frame-stats") {
             1
         } else {
@@ -135,5 +142,6 @@ mod tests {
             "默认值要和测试用的 1 不同"
         );
         assert_eq!(render_config(&Config::default()).frame_latency, want);
+        println!("{CHECKED}");
     }
 }

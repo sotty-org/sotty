@@ -1056,6 +1056,27 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(strip.cells[0] === first)
     }
 
+    /// wgpu 画的就是 makeBackingLayer 建的那个 CAMetalLayer：不透明背景时它是 opaque（合成器可以跳过
+    /// 混合），透明背景时不是。Rust 侧 surface_layer.rs 测了各种切换，这里只看 Swift 交过去的 layer。
+    func testTheMetalLayerIsOpaqueOnlyWithAnOpaqueBackground() throws {
+        let config = dir.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        // CAMetalLayer 的 isOpaque 默认就是 true（SDK 的 CAMetalLayer.h），起区分作用的是 0.8 那一半，
+        // 不能删。
+        for (opacity, opaque) in [("1.0", true), ("0.8", false)] {
+            try "[window]\nbackground_opacity = \(opacity)\n"
+                .write(to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+            let (runtime, controller) = try open()
+            defer { runtime.shutdown() }
+            controller.pushGeometry()
+            for _ in 0..<3 {
+                _ = controller.drawFrame(0)
+                runtime.tick()
+            }
+            XCTAssertEqual(controller.view.metalLayer.isOpaque, opaque, "background_opacity = \(opacity)")
+        }
+    }
+
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回
     /// 不透明、撤掉模糊；Drawn 要等进去以后。进出全屏失败时按 styleMask 重推。
     func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {

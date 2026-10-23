@@ -1,7 +1,7 @@
 #!/bin/bash
 # 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：跑 kelp-appcore frame_bench 的时间表（约 51 秒：
 # 空闲 25 秒、提示符上打 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后
-# summarize.py 汇总。winit 跑一遍作参照；Swift 的 display link 和第 1 阶段的"下一轮 run loop"，各配
+# summarize.py 汇总。Swift 的 display link 和第 1 阶段的"下一轮 run loop"，各配
 # desired_maximum_frame_latency 1 和 2（KELP_BENCH_FRAME_LATENCY，只有 frame-stats 构建读），四种配置
 # 各跑三遍，三轮里顺序轮换，抵消机器状态随时间的漂移：同一配置的 cat 段遍与遍之间差得很多（README.md）。
 # 每遍开始时把电源和屏幕刷新率记进 runs.txt：没接电源或者开了 Low Power Mode 的那一遍不进判据。每遍
@@ -26,7 +26,6 @@ here=experiments/frame-bench
 lock=/private/tmp/claude-501/-Users-henrylo-Documents-myproject-hjdm-labs-kelp/bf5b946f-a595-44da-b2de-feb6f7356505/scratchpad/review-target.lock
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-winit=$target/release/kelp-app
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
 
 # 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 101 秒（kelp-appcore frame_bench.rs，
@@ -35,10 +34,34 @@ limit=120
 
 # 临时目录（run 才建）。提前退出时和锁一起清掉。
 tmp=
+# 共享锁（两个槽）：测量两个都拿，和 scratchpad 里 take_lock.sh 的 KELP_LOCK_ALL 同一种写法：先占 1 号
+# 并标 all（新来的人不再进 2 号），再等 2 号空出来。目录里写持有者的 pid：只 mkdir、不写 pid 的话，
+# 别人分不清这是谁的锁，2026-10-23 一遍测量跑到一半，锁被别的会话当成自己留下的删了。查残留、建
+# 目录、写 pid 在 "<锁>.acq" 的 flock 里做；只清 pid 已经不在的锁；放锁时只删 pid 是自己的。
+lock2=${lock%.lock}-2.lock
+take_one() {
+    (
+        python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit 1
+        p=$(cat "$1/pid" 2>/dev/null || true)
+        if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -f "$1/pid" "$1/all"; rmdir "$1" 2>/dev/null || true; fi
+        mkdir "$1" 2>/dev/null || exit 1
+        echo $$ >"$1/pid"
+        [ -z "${2-}" ] || : >"$1/all"
+    ) 9>"$1.acq"
+}
+release_one() {
+    if [ "$(cat "$1/pid" 2>/dev/null)" = "$$" ]; then
+        rm -f "$1/pid" "$1/all"
+        rmdir "$1" || true
+    fi
+}
 take_lock() {
-    until mkdir "$lock" 2>/dev/null; do sleep 5; done
-    trap 'rmdir "$lock"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+    # 锁所在的目录是某个会话的 scratchpad，换了会话可能已经没了：那样会一直等下去，直接报错。
+    [ -d "$(dirname "$lock")" ] || { echo "lock directory $(dirname "$lock") does not exist" >&2; exit 2; }
+    trap 'release_one "$lock"; release_one "$lock2"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
     trap 'exit 1' INT TERM
+    until take_one "$lock" all; do sleep 5; done
+    until take_one "$lock2"; do sleep 5; done
 }
 
 # 直接用二进制路径启动的 Kelp.app 可能往真实的 ~/Library 写自己 bundle 域的东西：跑完列出新出现的
@@ -101,7 +124,7 @@ sys.exit(0 if ok else 1)
 }
 
 # 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
-# kelp-ffi 这条路，winit 的 kelp-app 不在内。调用前先 take_lock：编译也算在锁里。
+# kelp-ffi 这条路。调用前先 take_lock：编译也算在锁里。
 check() {
     cargo test -p kelp-ffi --features frame-stats --test frame_bench
 }
@@ -113,21 +136,16 @@ check)
     ;;
 build)
     take_lock
-    cargo build -p kelp-app --release --features frame-stats
     KELP_FFI_FEATURES=frame-stats scripts/macos-dev.sh release
-    ls -l "$winit" "$swift"
+    ls -l "$swift"
     ;;
 run)
     out=${FRAME_BENCH_OUT:?set FRAME_BENCH_OUT to an empty directory}
     mkdir -p "$out"
     [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }
-    [ -x "$winit" ] && [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
+    [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
     take_lock
     check || { echo "the windowless check failed, not opening any window" >&2; exit 1; }
-    until awk '{ exit !($2 < 4) }' <<<"$(sysctl -n vm.loadavg)"; do
-        echo "waiting for loadavg < 4: $(sysctl -n vm.loadavg)"
-        sleep 10
-    done
     library_kelp >"$out/library-before.txt"
     tmp=$(mktemp -d)
     mkdir -p "$tmp"/{home,zdot,config,tmp}
@@ -143,6 +161,11 @@ run)
         local name=$1
         shift
         mkdir -p "$tmp/state-$name"
+        # 每一遍开跑前都等：前一遍 cat 段留下的负载要先降下来（README.md 的待定规则）。
+        until awk '{ exit !($2 < 4) }' <<<"$(sysctl -n vm.loadavg)"; do
+            echo "waiting for loadavg < 4: $(sysctl -n vm.loadavg)"
+            sleep 10
+        done
         echo "$(date +%T) $name: loadavg $(sysctl -n vm.loadavg)" | tee -a "$out/runs.txt"
         machine_state | sed 's/^ */    /' | tee -a "$out/runs.txt"
         env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin USER="$USER" LOGNAME="$LOGNAME" LANG=en_US.UTF-8 \
@@ -211,15 +234,13 @@ run)
             exit 1
         fi
     }
-    latency=
-    run_one winit "$winit"
     # 一遍 Swift：画法（runloop、link）、frame latency、第几轮。
     swift_one() {
         latency=$2
         if [ "$1" = runloop ]; then
             run_one "swift-runloop-fl$2-$3" "$swift" -KelpDisplayLink NO
         else
-            run_one "swift-link-fl$2-$3" "$swift"
+            run_one "swift-link-fl$2-$3" "$swift" -KelpDisplayLink YES
         fi
     }
     # runloop 放在第一个：开关没生效的话，第一个 Swift 窗口就停下
