@@ -3338,6 +3338,10 @@ impl Session {
     /// 布局画（换进 `w.chrome`，画完换回来，点击照旧按终点的布局算），再要下一帧：Fifo 的
     /// present 按显示器的刷新放行，所以动画跟着刷新率走，不用自己定时。
     fn paint(&mut self, win: WindowId) {
+        debug_assert!(
+            self.windows.view(win).is_none_or(|w| w.held.is_empty()),
+            "wakeup gates are released before the snapshot (see render)"
+        );
         let Some(sliding) = self.sliding_chrome(win, Instant::now()) else {
             self.paint_frame(win);
             return;
@@ -5635,26 +5639,48 @@ impl Session {
     /// 放掉这个窗口拿着的唤醒闸，之后的新输出会再唤醒。
     ///
     /// pane 拿着闸被挪到别的窗口（`move_pane_to_tab`、`tab_move_to_window`）时还记在原窗口这里，
-    /// 要等原窗口下一帧开画或者兜底才放，最多耽误 [`WAKEUP_HOLD_MAX`]，不另外处理。
+    /// 要等原窗口下一帧开画或者兜底（[`WAKEUP_HOLD_MAX`]）才放。这期间来的输出不再唤醒，新窗口
+    /// 的帧也许已经画过了：放的时候给现在显示它的窗口再要一帧（ac7 复查）。
     fn release_wakeups(&mut self, win: WindowId) {
         let Some(w) = self.windows.view_mut(win) else {
             return;
         };
         w.held_since = None;
-        for id in w.held.drain(..) {
+        let mut moved = Vec::new();
+        for id in std::mem::take(&mut w.held) {
             let Some(pane) = self.panes.get(id) else {
                 continue;
             };
-            let more = pane.wakeup.reset();
+            if !pane.wakeup.reset() {
+                continue;
+            }
             // 拿着期间又有输出：没有再唤醒，frame-stats 在这里补记，按键才对得上这次输出
             // 之后画的帧。
             #[cfg(feature = "frame-stats")]
-            if more {
-                self.stats.output(Instant::now());
-            }
-            #[cfg(not(feature = "frame-stats"))]
-            let _ = more;
+            self.stats.output(Instant::now());
+            moved.push(id);
         }
+        // 还在这个窗口里的，这一帧（或者兜底要的那一帧）就画；挪走了的，给它现在的窗口要帧。
+        for id in moved {
+            if let Some(shown) = self.shown_window(id)
+                && shown != win
+            {
+                self.redraw(shown);
+            }
+        }
+    }
+
+    /// 活动 tab 里有这个 pane 的窗口（后台 tab 里的 pane 不算显示）。
+    fn shown_window(&self, pane: PaneId) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .find(|w| {
+                w.tabs
+                    .active()
+                    .and_then(|tab| self.panes.tree(tab))
+                    .is_some_and(|tree| tree.contains(pane))
+            })
+            .map(|w| w.id)
     }
 
     /// 所有窗口都重画（换主题、改配置这类全局的变化）。
@@ -12478,6 +12504,57 @@ mod tests {
         wake(&mut h.app);
         h.app.detach_window(WIN);
         assert!(fg.arm(), "released when the window goes away");
+    }
+
+    /// pane 拿着闸被挪到别的窗口：新窗口的帧画过以后又来了输出（不再唤醒），原窗口开画放闸时
+    /// 给新窗口要一帧，不然这段输出一直画不出来（ac7 复查）。兜底放闸也一样。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_held_pane_moved_to_another_window_is_redrawn_there() {
+        let (from, to) = (WIN, WIN2);
+        let mut h = native_window(TabPlacement::Top);
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let _stays = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let moved = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let gate = h.app.panes.get(moved.pane).unwrap().wakeup.clone();
+        drain(&mut h.app, |_| {});
+        h.app.frame(WIN);
+        h.app.frame(WIN2);
+
+        for fallback in [false, true] {
+            if fallback {
+                // 挪回 WIN 再来一遍，这次靠兜底放
+                h.app.tab_move_to_window(from, moved.tab, 0);
+                drain(&mut h.app, |_| {});
+                take_frames(&h.app);
+            }
+            assert!(gate.arm());
+            h.app.main_message(MainMsg::Wakeup(moved.pane));
+            assert!(
+                !h.app.windows.view(from).unwrap().held.is_empty(),
+                "held in {from:?}"
+            );
+            h.app.tab_move_to_window(to, moved.tab, 0);
+            drain(&mut h.app, |_| {});
+            // 新窗口要的帧前端已经取走了。不真的画：挪过窗口的 pane 现在画会碰上 PaneView 还拿着
+            // 原窗口 GPU 设备的缓冲（main 上另一个问题，kelp-d9 在修），这里只看要不要帧。
+            take_frames(&h.app);
+            assert!(!gate.arm(), "more output, no wakeup");
+            if fallback {
+                let since = h.app.windows.view(from).unwrap().held_since.unwrap();
+                h.app.tick(since + WAKEUP_HOLD_MAX);
+            } else {
+                h.app.frame(from);
+            }
+            assert!(
+                take_frames(&h.app).contains(&to),
+                "the window now showing the pane draws the held output (fallback {fallback})"
+            );
+            assert!(gate.arm(), "released");
+            assert!(!gate.reset());
+        }
     }
 
     /// tick 里各窗口自己的定时：滚动条到时间藏起来要重画；被遮挡时不为闪烁定时；失败帧退避后
