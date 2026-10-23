@@ -2,7 +2,7 @@
 
 真窗口的帧测量（docs/design/macos-shell.md §1.2.1）：Swift 外壳跑一份时间表，比空闲、提示符上打字、持续输出时打字三段的帧和按键延迟。分 display link 和"下一轮 run loop"两种画法，各配 `desired_maximum_frame_latency` 1 和 2。以前还有一遍 winit（kelp-app）作参照，winit 版退休（2026-10-23 用户定）以后删了；对照组改成同一台机器上的 Ghostty，还没加（docs/design/direction.md §4）。
 
-- `run.sh`：构建、无窗口自检、开窗口量。用法见文件开头。开窗口要事先得到用户授权。
+- `run.sh`：构建、无窗口自检、开窗口量。用法见文件开头。开窗口要事先得到用户授权。只能在 worktree 里用自己的 target 跑：主仓库 target 里的 `xcode/Release/Kelp.app` 是用户日常用的，`run.sh` 发现 target 是它（含经符号链接指过去的）就报错退出。
 - `summarize.py`：把每遍的 jsonl（kelp-appcore 的 `frame-stats`）汇总成表。
 - `wakeups.py`：读一个进程的中断唤醒、空闲唤醒（`proc_pid_rusage`），手动检查空闲时用。
 
