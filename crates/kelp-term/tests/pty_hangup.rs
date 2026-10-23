@@ -88,3 +88,43 @@ fn a_pty_dropped_right_after_spawn_leaves_no_processes() {
         "processes left behind when dropped after {stuck:?} ms"
     );
 }
+
+/// 子进程过一阵子才能被 SIGHUP 杀掉（模拟 login 很晚才 fork 出 zsh，前几次挂断都早于它出生）：
+/// 先忽略 SIGHUP，过 `after_ms` 恢复默认，再 exec 一个不碰 tty 的 sleep。drop 要一直补发，
+/// 宽限期里（0.5 s）和宽限期以后（1.5 s）都能挂断它，不能一直等到 sleep 结束。
+#[test]
+fn a_child_that_can_only_be_hung_up_late_still_is() {
+    for after_ms in [500, 1500] {
+        let script = format!(
+            "trap '' HUP; sleep {}; trap - HUP; exec sleep 30",
+            after_ms as f64 / 1000.0
+        );
+        let options = Options {
+            shell: Some(pty::Shell::new(
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), script],
+            )),
+            ..Options::default()
+        };
+        let pty = pty::new(&options, SIZE).unwrap();
+        let pgid = pty.child().id() as i32;
+        // 等 sh 设好 trap：太早 drop 的话，挂断在 trap 之前就到了，测不到补发。
+        std::thread::sleep(Duration::from_millis(100));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(pty);
+            let _ = done_tx.send(());
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !returned {
+            // SAFETY: 只杀这个测试自己起的进程组。
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        dropper.join().unwrap();
+        assert!(
+            returned,
+            "the drop kept waiting for a child that became hangable after {after_ms} ms"
+        );
+        assert!(!group_alive(pgid));
+    }
+}
