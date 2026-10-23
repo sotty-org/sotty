@@ -6,7 +6,7 @@
 //
 // Kelp: rewritten against Kelp's page storage; the rectangle is kept as active-area rows and
 // columns instead of a Selection, and the tests feed escape sequences instead of calling the
-// functions directly. Kelp has no DECSCA, so the protected attribute (0x04) is never added.
+// functions directly.
 
 //! DECRQCRA（矩形区域的校验和）和 XTCHECKSUM（选校验和的算法）。算法照 xterm 的 `xtermCheckRect`。
 //!
@@ -171,6 +171,10 @@ fn compute(screen: &Screen, rect: Option<Rect>, flags: Flags) -> u16 {
             let style = page.styles.get(cell.style());
             if !flags.has(Flags::NO_ATTRIBUTES) {
                 ch = ch.wrapping_add(attributes(&style));
+                // 受保护（DECSCA、SPA）的格子加 0x04。
+                if cell.is_protected() {
+                    ch = ch.wrapping_add(0x04);
+                }
             }
             if no_trim {
                 sum = sum.wrapping_add(ch);
@@ -505,6 +509,17 @@ mod tests {
         assert_eq!(
             sum(&mut t, POSITIVE | FULL, "0;0;0;0"),
             (0xffffu32 * 50 % 0x10000) as u16
+        );
+    }
+
+    #[test]
+    fn protected_cells_add_4() {
+        let mut t = term();
+        feed(&mut t, "a\x1b[1\"qb\x1b[0\"q\x1bVc\x1bW");
+        assert_eq!(sum(&mut t, POSITIVE, "1;1;1;3"), chars("abc") + 8);
+        assert_eq!(
+            sum(&mut t, POSITIVE | NO_ATTRIBUTES, "1;1;1;3"),
+            chars("abc")
         );
     }
 }

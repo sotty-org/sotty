@@ -4884,3 +4884,69 @@ fn decstr_resets_12_and_1048_reports_its_state() {
     assert_eq!(replies(&mut t, "\x1b[?1048h\x1b[?1048$p"), "\x1b[?1048;1$y");
     assert_eq!(replies(&mut t, "\x1b[?1048l\x1b[?1048$p"), "\x1b[?1048;2$y");
 }
+
+/// 活动区第 0 行的文字，没写过的格子算空格，去掉行尾空格。
+fn row0_line(t: &mut Terminal) -> String {
+    let s = snap(t);
+    let line: String = s.rows[0]
+        .cells
+        .iter()
+        .map(|c| if c.ch == '\0' { ' ' } else { c.ch })
+        .collect();
+    line.trim_end().to_owned()
+}
+
+/// 字符保护（DECSCA、SPA）：哪些擦除跳过受保护的格子，保护什么时候失效。屏幕内容由 difftest 对照
+/// libghostty，这里不开 ghostty feature 也能跑。
+#[test]
+fn character_protection() {
+    for (input, line, why) in [
+        (
+            "ab\x1b[1\"qcd\x1b[0\"qef\x1b[?2J",
+            "  cd",
+            "DECSED 跳过 DECSCA 保护的格子",
+        ),
+        ("ab\x1b[1\"qcd\x1b[0\"qef\x1b[2J", "", "ED 不看 DECSCA"),
+        ("\x1b[1\"qab\x1b[0\"qcdef\x1b[1;2H\x1b[?K", "ab", "DECSEL"),
+        (
+            "ab\x1b[1\"qcd\x1b[0\"qef\x1b[H\x1b[9X",
+            "",
+            "ECH 不看 DECSCA",
+        ),
+        ("ab\x1bVcd\x1bWef\x1b[2J", "  cd", "SPA 之后 ED 也跳过"),
+        (
+            "ab\x1bVcd\x1bWef\x1b[1;2H\x1b[K",
+            "a cd",
+            "SPA 之后 EL 也跳过",
+        ),
+        (
+            "ab\x1bVcd\x1bWef\x1b[H\x1b[9X",
+            "  cd",
+            "SPA 之后 ECH 也跳过",
+        ),
+        ("\x1bVab\x1bW\x1b[!p\x1b[2J", "", "DECSTR 关掉 SPA 的模式"),
+        ("\x1b[1\"q\x1b[!pab\x1b[?2J", "", "DECSTR 关掉 DECSCA"),
+        (
+            "\x1bVab\x1bW\x1b[1\"qcd\x1b[0\"q\x1b[2J",
+            "",
+            "DECSCA 把模式换回 DEC，ED 不再跳过",
+        ),
+        (
+            "\x1b[1\"q\x1b7\x1b[0\"q\x1b8ab\x1b[?2K",
+            "ab",
+            "DECSC 存保护属性",
+        ),
+        (
+            "\x1b[3\"qab\x1b[1;1\"qcd\x1b[?2J",
+            "",
+            "DECSCA 的参数无效时忽略",
+        ),
+    ] {
+        let mut t = term();
+        replies(&mut t, input);
+        assert_eq!(row0_line(&mut t), line, "{why}: {input:?}");
+    }
+    let mut t = term();
+    replies(&mut t, "a\x1b[1\"qb\x1b[0\"qc\x1bVd\x1bWe");
+    assert_eq!(t.row_protected(0)[..5], [false, true, false, true, false]);
+}

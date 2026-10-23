@@ -17,6 +17,8 @@ pub(crate) struct Cursor {
     pub(crate) semantic: Semantic,
     /// 133;I 开始的输入区：到行尾（下一次换行）就结束，回到输出。
     pub(crate) input_ends_at_eol: bool,
+    /// 之后写的字符受保护（DECSCA 1 或 SPA 打开，DECSCA 0/2 或 EPA 关掉）。DECSC 跟着保存。
+    pub(crate) protected: bool,
 }
 
 impl Cursor {
@@ -70,6 +72,18 @@ impl KittyKeyboard {
     }
 }
 
+/// 最近一次打开字符保护用的是哪种（libghostty 的 `ProtectedMode`）。关掉保护（DECSCA 0、EPA）不改它，
+/// 只有 DECSTR、RIS 改回 `Off`：ED、EL、ECH 是否跳过受保护的格子看的是它。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Protection {
+    #[default]
+    Off,
+    /// SPA（ESC V）：ED、EL、ECH 也跳过受保护的格子。
+    Iso,
+    /// DECSCA 1：只有 DECSED、DECSEL 跳过。
+    Dec,
+}
+
 /// DECSC / 1048 保存的状态。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Saved {
@@ -88,6 +102,7 @@ pub(crate) struct Screen {
     /// 自上次快照以来整屏上滚的行数（快照据此报告 scroll）。
     pub(crate) scrolled: i32,
     pub(crate) kitty: KittyKeyboard,
+    pub(crate) protection: Protection,
     /// 视口 pin（libghostty 的 `viewport_pin`）：视口停在中间时是视口顶行；滚到顶或回到底部时留在
     /// 原处。resize 时当作跟踪点，reflow 时它所在的行至少写一格。所在的行被修剪掉时按第一行第 0 列算
     /// （[`Screen::viewport_pin`]）。alt screen 没有 scrollback，它的一直是第一行。
@@ -104,6 +119,7 @@ impl Screen {
             pen_cache: None,
             scrolled: 0,
             kitty: KittyKeyboard::default(),
+            protection: Protection::Off,
             viewport_pin: Tracked { row: 0, col: 0 },
         }
     }
@@ -145,11 +161,23 @@ impl Screen {
         id
     }
 
-    /// 写字符用的模板：当前样式和语义区。
+    /// 写字符用的模板：当前样式、语义区和受保护标记。
     #[inline]
     pub(crate) fn template(&mut self) -> Cell {
         let id = self.pen_id();
-        Cell::template(id, self.cursor.semantic)
+        let t = Cell::template(id, self.cursor.semantic);
+        if self.cursor.protected {
+            t.protected()
+        } else {
+            t
+        }
+    }
+
+    /// ED、EL 要不要跳过受保护的格子：DECSED、DECSEL（`selective`）总是跳过；ED、EL 只在最近一次打开
+    /// 保护用的是 SPA 时跳过（libghostty 的 eraseLine、eraseDisplay）。
+    #[inline]
+    pub(crate) fn erase_skips_protected(&self, selective: bool) -> bool {
+        selective || self.protection == Protection::Iso
     }
 
     /// 活动区第 `y` 行，顺带标脏。
