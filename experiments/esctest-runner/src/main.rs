@@ -178,7 +178,10 @@ fn run(args: &Args) -> io::Result<()> {
         if let Some(why) = &run.killed {
             // 正在跑的测试日志里只有开头，本来就记成没跑完；这一行只是留下原因。
             writeln!(
-                fs::OpenOptions::new().append(true).open(&log)?,
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)?,
                 "{MARK}{why}"
             )?;
         }
@@ -215,7 +218,7 @@ fn run(args: &Args) -> io::Result<()> {
     }
     let one = out.join("one.log");
     let mut all = fs::File::create(&log)?;
-    let mut ran = 0;
+    let (mut ran, mut killed) = (0, 0);
     for name in &names {
         if Instant::now() >= deadline {
             writeln!(
@@ -240,6 +243,7 @@ fn run(args: &Args) -> io::Result<()> {
             writeln!(all, "{MARK}sent DECRQCRA")?;
         }
         if let Some(why) = run.killed {
+            killed += 1;
             writeln!(all, "{MARK}unfinished: {why}")?;
         }
     }
@@ -253,6 +257,12 @@ fn run(args: &Args) -> io::Result<()> {
     summarize(&log, &summary, false)?;
     if ran < names.len() {
         return Err(past_deadline());
+    }
+    if killed > 0 {
+        return Err(io::Error::other(format!(
+            "{killed} tests were killed; the reasons are in {}",
+            log.display()
+        )));
     }
     Ok(())
 }
@@ -280,7 +290,6 @@ fn run_esctest(engine: &str, esc_args: &[OsString], log: &Path, limit: Instant) 
 
     // 主端不阻塞：esctest 不读应答时（例如内核答了它没在等的东西），阻塞的 write 会和 esctest 自己
     // 阻塞的 write 互相卡住。没写出去的应答留在 pending 里，能写时再写。
-    set_nonblocking(&master)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending: Vec<u8> = Vec::new();
     let mut checksum = ChecksumScan::default();
@@ -293,12 +302,22 @@ fn run_esctest(engine: &str, esc_args: &[OsString], log: &Path, limit: Instant) 
             checksum: checksum.seen,
         })
     };
+    if let Err(e) = set_nonblocking(&master) {
+        return stop(
+            &mut child,
+            format!("setting up the pty failed: {e}"),
+            &checksum,
+        );
+    }
     loop {
         if Instant::now() > limit {
             let why = format!("killed after {:.0} s", started.elapsed().as_secs_f64());
             return stop(&mut child, why, &checksum);
         }
-        let (readable, writable) = wait(&master, !pending.is_empty(), 100)?;
+        let (readable, writable) = match wait(&master, !pending.is_empty(), 100) {
+            Ok(w) => w,
+            Err(e) => return stop(&mut child, format!("poll failed: {e}"), &checksum),
+        };
         if writable {
             // SAFETY: pending 是有效的切片。
             let n =
@@ -312,8 +331,16 @@ fn run_esctest(engine: &str, esc_args: &[OsString], log: &Path, limit: Instant) 
             }
         }
         if !readable {
-            if !writable && child.try_wait()?.is_some() {
-                break;
+            match child.try_wait() {
+                Ok(Some(_)) if !writable => break,
+                Ok(_) => {}
+                Err(e) => {
+                    return stop(
+                        &mut child,
+                        format!("waiting for esctest failed: {e}"),
+                        &checksum,
+                    );
+                }
             }
             continue;
         }
@@ -327,7 +354,13 @@ fn run_esctest(engine: &str, esc_args: &[OsString], log: &Path, limit: Instant) 
             break;
         }
     }
-    child.wait()?;
+    if let Err(e) = child.wait() {
+        return stop(
+            &mut child,
+            format!("waiting for esctest failed: {e}"),
+            &checksum,
+        );
+    }
     Ok(Run {
         killed: None,
         checksum: checksum.seen,
@@ -507,15 +540,17 @@ impl Outcome {
 }
 
 /// 从日志里按顺序读出每个测试的结果，写成 TSV（测试名、结果、发没发 DECRQCRA），并打印各类的个数。
-/// `one_process` 时日志是一个 esctest 写的：分不清 DECRQCRA 是哪个测试发的，第三列写 `-`；测试个数
-/// 要和 esctest 最后一行的计数对上。
+/// 不知道发没发 DECRQCRA 的，第三列写 `-`：`one_process` 时日志是一个 esctest 写的，分不清是哪个测试
+/// 发的；被运行器停掉或者没跑的测试，没看到它全部的输出。`one_process` 时测试个数还要和 esctest 最后
+/// 一行的计数对上。
 fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
     let text = fs::read_to_string(log)?;
-    // (测试名, 结果, 发过 DECRQCRA)
-    let mut results: Vec<(String, Outcome, bool)> = Vec::new();
+    // (测试名, 结果, 发没发 DECRQCRA；None 是不知道)
+    let mut results: Vec<(String, Outcome, Option<bool>)> = Vec::new();
     for line in text.lines() {
         if let Some(name) = line.strip_prefix("Run test: ") {
-            results.push((name.to_string(), Outcome::Unfinished, false));
+            let checksum = (!one_process).then_some(false);
+            results.push((name.to_string(), Outcome::Unfinished, checksum));
             continue;
         }
         let Some(last) = results.last_mut() else {
@@ -523,9 +558,10 @@ fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
         };
         if let Some(note) = line.strip_prefix(MARK) {
             if note == "sent DECRQCRA" {
-                last.2 = true;
+                last.2 = last.2.map(|_| true);
             } else if note.starts_with("unfinished: ") {
                 last.1 = Outcome::Unfinished;
+                last.2 = None;
             }
             continue;
         }
@@ -552,15 +588,15 @@ fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
     }
     let mut tsv = String::new();
     for (name, outcome, checksum) in &results {
-        let checksum = match (one_process, checksum) {
-            (true, _) => "-",
-            (false, true) => "yes",
-            (false, false) => "no",
+        let checksum = match checksum {
+            None => "-",
+            Some(true) => "yes",
+            Some(false) => "no",
         };
         tsv.push_str(&format!("{name}\t{}\t{checksum}\n", outcome.name()));
     }
     fs::write(out, tsv)?;
-    let count = |o, rs: &[&(String, Outcome, bool)]| rs.iter().filter(|r| r.1 == o).count();
+    let count = |o, rs: &[&(String, Outcome, Option<bool>)]| rs.iter().filter(|r| r.1 == o).count();
     let all: Vec<_> = results.iter().collect();
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{} tests", results.len())?;
@@ -568,7 +604,7 @@ fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
         writeln!(stdout, "  {:<18} {}", o.name(), count(o, &all))?;
     }
     if !one_process {
-        let plain: Vec<_> = results.iter().filter(|r| !r.2).collect();
+        let plain: Vec<_> = results.iter().filter(|r| r.2 == Some(false)).collect();
         writeln!(
             stdout,
             "{} tests send no DECRQCRA, {} of them passed",
@@ -595,7 +631,7 @@ fn summarize(log: &Path, out: &Path, one_process: bool) -> io::Result<()> {
 
 /// 比较两个引擎的 summary.tsv：全部测试上、和两边都没发 DECRQCRA 的测试上各通过几个，再列出 `b`
 /// 通过而 `a` 没通过的测试。alacritty 没有 DECRQCRA，靠校验和读屏幕的测试它都超时失败，所以只看
-/// 全部测试时它的基线偏低。
+/// 全部测试时它的基线偏低。第三列是 `-`（不知道）的测试不算进子集。
 fn compare(a: &Path, b: &Path) -> io::Result<()> {
     // (测试名, 结果, 发没发 DECRQCRA)
     type Row = (String, String, String);
@@ -606,9 +642,11 @@ fn compare(a: &Path, b: &Path) -> io::Result<()> {
             .map(|l| {
                 let mut f = l.split('\t').map(str::to_string);
                 match (f.next(), f.next(), f.next()) {
-                    (Some(n), Some(o), Some(c)) if c != "-" => Ok((n, o, c)),
+                    (Some(n), Some(o), Some(c)) if matches!(c.as_str(), "yes" | "no" | "-") => {
+                        Ok((n, o, c))
+                    }
                     _ => Err(io::Error::other(format!(
-                        "{}: expected name, result and yes/no per line (not --one-process): {l:?}",
+                        "{}: expected name, result and yes, no or - per line: {l:?}",
                         path.display()
                     ))),
                 }
