@@ -1,7 +1,7 @@
 #!/bin/bash
 # 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：跑 kelp-appcore frame_bench 的时间表（约 51 秒：
 # 空闲 25 秒、提示符上打 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后
-# summarize.py 汇总。winit 跑一遍作参照；Swift 的 display link 和第 1 阶段的"下一轮 run loop"，各配
+# summarize.py 汇总。Swift 的 display link 和第 1 阶段的"下一轮 run loop"，各配
 # desired_maximum_frame_latency 1 和 2（KELP_BENCH_FRAME_LATENCY，只有 frame-stats 构建读），四种配置
 # 各跑三遍，三轮里顺序轮换，抵消机器状态随时间的漂移：同一配置的 cat 段遍与遍之间差得很多（README.md）。
 # 每遍开始时把电源和屏幕刷新率记进 runs.txt：没接电源或者开了 Low Power Mode 的那一遍不进判据。每遍
@@ -26,7 +26,6 @@ here=experiments/frame-bench
 lock=/private/tmp/claude-501/-Users-henrylo-Documents-myproject-hjdm-labs-kelp/bf5b946f-a595-44da-b2de-feb6f7356505/scratchpad/review-target.lock
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-winit=$target/release/kelp-app
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
 
 # 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 101 秒（kelp-appcore frame_bench.rs，
@@ -123,7 +122,7 @@ sys.exit(0 if ok else 1)
 }
 
 # 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
-# kelp-ffi 这条路，winit 的 kelp-app 不在内。调用前先 take_lock：编译也算在锁里。
+# kelp-ffi 这条路。调用前先 take_lock：编译也算在锁里。
 check() {
     cargo test -p kelp-ffi --features frame-stats --test frame_bench
 }
@@ -135,15 +134,14 @@ check)
     ;;
 build)
     take_lock
-    cargo build -p kelp-app --release --features frame-stats
     KELP_FFI_FEATURES=frame-stats scripts/macos-dev.sh release
-    ls -l "$winit" "$swift"
+    ls -l "$swift"
     ;;
 run)
     out=${FRAME_BENCH_OUT:?set FRAME_BENCH_OUT to an empty directory}
     mkdir -p "$out"
     [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }
-    [ -x "$winit" ] && [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
+    [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
     take_lock
     check || { echo "the windowless check failed, not opening any window" >&2; exit 1; }
     until awk '{ exit !($2 < 4) }' <<<"$(sysctl -n vm.loadavg)"; do
@@ -233,8 +231,6 @@ run)
             exit 1
         fi
     }
-    latency=
-    run_one winit "$winit"
     # 一遍 Swift：画法（runloop、link）、frame latency、第几轮。
     swift_one() {
         latency=$2

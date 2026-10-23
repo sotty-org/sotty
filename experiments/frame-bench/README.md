@@ -1,6 +1,6 @@
 # frame-bench
 
-真窗口的帧测量（docs/design/macos-shell.md §1.2.1）：winit 和 Swift 两个前端跑同一份时间表，比空闲、提示符上打字、持续输出时打字三段的帧和按键延迟。Swift 又分 display link 和"下一轮 run loop"两种画法，各配 `desired_maximum_frame_latency` 1 和 2。
+真窗口的帧测量（docs/design/macos-shell.md §1.2.1）：Swift 外壳跑一份时间表，比空闲、提示符上打字、持续输出时打字三段的帧和按键延迟。分 display link 和"下一轮 run loop"两种画法，各配 `desired_maximum_frame_latency` 1 和 2。以前还有一遍 winit（kelp-app）作参照，winit 版退休（2026-10-23 用户定）以后删了；对照组改成同一台机器上的 Ghostty，还没加（docs/design/direction.md §4）。
 
 - `run.sh`：构建、无窗口自检、开窗口量。用法见文件开头。开窗口要事先得到用户授权。
 - `summarize.py`：把每遍的 jsonl（kelp-appcore 的 `frame-stats`）汇总成表。

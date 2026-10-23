@@ -161,7 +161,7 @@
 - 空闲 CPU（显示器亮着和睡着分开比，加一个对照组）；
 - 内存：每遍的 phys_footprint，frame latency 1 和 2 差的那块 drawable；
 - GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（ghostty #14068 的教训：每次唤醒画一帧比跟 vsync 费 GPU）；
-- cat 段 Swift 和 winit 的差距（winit 只跑了 1 遍）；
+- 和 Ghostty 并排比：同一台机器、同一份时间表，Ghostty 作对照组（docs/design/direction.md §4）。winit 版已经退休（2026-10-23 用户定），下面表里 winit 那一遍只是历史记录；
 - link 模式每秒上万次 tick 修掉以后再量一次（下面的推断）。
 
 【实测】`experiments/frame-bench/run.sh run`，main 3817aab1，release 带 `frame-stats`，17:40–17:51。
@@ -197,7 +197,7 @@ cat 期间打字，按键到上屏 p50 / p90（ms），以及 cat 段的 CPU 和
 | link，fl 1 | 7.54 / 16.65 | 11.47 / 13.26 | 16.61 / 42.59 | 97–103% | 6172–18092 |
 | winit（参照，1 遍） | 5.75 / 8.75 | | | 93% | 116 |
 
-- 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】，下次补 3 遍 winit 和 3 遍 runloop fl 2。
+- 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】。winit 退休以后不再补，下次改成 3 遍 Ghostty 和 3 遍 runloop fl 2。
 - link 的 tick 每秒上万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。要修（kelp-b1，排在 PTY 持锁测量之后）。
 
 ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
