@@ -246,7 +246,7 @@ ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
 |---|---|---|
 | 剪贴板 | 原生（Swift 的 `NSPasteboard`） | 【事实】现在用 arboard，它在 macOS 上底层也是 NSPasteboard。放到 Swift 是为了和 Services、拖放共用一套类型处理（文件 URL、富文本）。OSC 52 的读写策略仍由 Rust 定（`clipboard_policy`）。winit 前端的写继续用 arboard；读（粘贴文件、文本、图片）改用 kelp-platform 的 NSPasteboard 实现，接口和 §3.6 的 Host 查询一一对应 |
 | 拖放 | 原生（`NSDraggingDestination`） | 【事实】winit 只给文件路径：winit 前端把转义后的路径粘进焦点 pane（`Session::file_dropped`）。Swift 外壳交文件路径或文字（`kelp_window_drop_files`、`drop_text`，ABI 6，见 §3 开头和草案的差异列表里"【已做】拖放"那一条），Rust 按落点选 pane，走粘贴的路径，文字按不可信粘贴处理 |
-| 系统通知 | 原生（`UNUserNotificationCenter`） | 【事实】现在没有。以后用于 agent 完成、bell 等，Rust 发 `NOTIFY` 效果 |
+| 系统通知 | 原生（`UNUserNotificationCenter`） | 【事实】agent 的通知已经接上：Rust 发 `AGENT_NOTIFY`（ABI 14），Swift 发通知、点通知切 tab（`AgentNotifications.swift`）。bell 等以后走 `NOTIFY` |
 | 滚动 | 惯性和相位用原生事件；滚动模型保留 Rust 的 | 【事实】NSEvent 本身带 `phase` 和 `momentumPhase`，系统已经算好了惯性，Swift 原样传给 Rust（§3.4）。【推断】NSScrollView 的弹性回弹要求一个和内容一样高的文档视图，套不上 GPU 画的 scrollback；要做回弹，可以由 Rust 按相位自己算 |
 | 滚动条 | 先保留自绘；之后可以评估 `NSScroller` overlay | 【推断】原生 overlay 滚动条的外观和隐藏规则跟系统一致，但要和网格像素对齐，优先级低 |
 | 选区高亮 | 保留 GPU 绘制 | 选区是网格的一部分，必须和文字同一帧画出来 |
@@ -1267,6 +1267,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
     | `requestUserAttention`（REQUEST_ATTENTION） | `Runtime.requestAttention` | `silenceForTests` 换掉 |
     | 用文本编辑器打开文件（OPEN_TEXT_EDITOR） | `Runtime.openTextEditor` | `silenceForTests` 换掉 |
     | 设置窗口 `makeKeyAndOrderFront` | `SettingsWindowController.showsWindow` | `silenceForTests` 设成 false |
+    | `UNUserNotificationCenter`（问权限、发 agent 通知、设 delegate） | `AgentNotifications` 的 `authorization`、`requestAuthorization`、`add`、`install` | 默认实现在不是 .app 的进程里（xctest）什么也不做；`silenceForTests` 再换掉一次；要断言的用例换成记录的 |
     | `NSApp.terminate`（QUIT） | `Runtime.terminate` | 不换：退出的是 xctest 自己，不碰用户；用到的用例换成记录的 |
     | 切全屏 `toggleFullScreen`（TOGGLE_FULLSCREEN） | `TerminalWindowController.handle(effect:)` | 窗口不显示时不切（会把窗口显示出来、进全屏 Space）；不做变异，去掉就会真的切 |
     | 用户的剪贴板（`NSPasteboard.general`，host 的剪贴板回调） | `Clipboard.host` | `silenceForTests` 换成整个测试 bundle 共用的一块唯一名字的剪贴板，bundle 跑完 `releaseGlobally`（`RuntimeTests.testCopyingInATestLeavesTheUsersClipboardAlone` 经真库复制，断言 general 的 changeCount 不变） |
@@ -2013,6 +2014,10 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 系统发起的退出：有任务在跑时注销，Kelp 弹确认；点 Cancel 以后注销取消，Kelp 还在。
 - Native：窗口失焦时 tab 条和侧栏的样子（G5）。
 - 已退出的 pane（`exit` 以后）里按 dead key，例如 US International 的 `'`：看 tab 关不关（G12）。
+- agent 通知（S3）的权限询问：第一次有 agent 在 Kelp 后台时变成 blocked 或 done，系统弹一次询问；选 Don't Allow 以后不再问、不再发；到系统设置里打开以后，下一次照常发。
+- agent 通知的样子：标题是 tab 标题，说明是 "The agent is waiting for you." 或 "The agent finished."；同一个 tab 的新通知替换旧的；Kelp 在前台时不显示。
+- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；窗口已经关了时只到前台。
+- 【待验证】ad hoc 签名的 Kelp.app 通知中心认不认（能不能弹询问、能不能显示）。
 
 ## 6. 风险和要先做的小验证
 

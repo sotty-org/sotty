@@ -4,6 +4,7 @@
 
 import AppKit
 import CKelp
+import UserNotifications
 import XCTest
 
 @testable import KelpShell
@@ -1131,6 +1132,40 @@ final class RuntimeTests: XCTestCase {
         strip.cells[1].closeButton.performClick(nil)
         wait("back to one tab") { strip.cells.count == 1 }
         XCTAssertTrue(strip.cells[0] === first)
+    }
+
+    /// AGENT_NOTIFY 效果：发一条通知，带这个窗口的窗口号、tab、kind 和 tab 标题。标题在回调里拷下来
+    /// （回调以后改掉原来的字节，通知不变）；kind 不认识的值当 blocked（kelp.h）。
+    func testAnAgentNotifyEffectPostsANotice() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var added: [UNNotificationRequest] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.add = { added.append($0) }
+        func notify(tab: UInt64, kind: UInt8, title: String) {
+            var bytes = Array(title.utf8)
+            bytes.withUnsafeBufferPointer { buf in
+                var effect = kelp_effect_s()
+                effect.tag = KELP_EFFECT_AGENT_NOTIFY.rawValue
+                effect.data.agent_notify = kelp_agent_notify_s(
+                    tab: tab, kind: kind, title: kelp_string_s(ptr: buf.baseAddress, len: buf.count))
+                XCTAssertTrue(controller.handle(effect: effect))
+            }
+            for i in bytes.indices { bytes[i] = UInt8(ascii: "x") }
+        }
+        notify(tab: 7, kind: UInt8(KELP_AGENT_NOTIFY_BLOCKED.rawValue), title: "claude ~/src")
+        notify(tab: 8, kind: UInt8(KELP_AGENT_NOTIFY_DONE.rawValue), title: "codex")
+        notify(tab: 9, kind: 200, title: "")
+
+        let number = controller.window.windowNumber
+        XCTAssertEqual(added.map(\.identifier), ["agent-\(number)-7", "agent-\(number)-8", "agent-\(number)-9"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "codex", "Kelp"])
+        XCTAssertEqual(
+            added.map(\.content.body),
+            ["The agent is waiting for you.", "The agent finished.", "The agent is waiting for you."])
+        let targets = added.compactMap { AgentNotice.target($0.content.userInfo) }
+        XCTAssertEqual(targets.map(\.window), [number, number, number])
+        XCTAssertEqual(targets.map(\.tab), [7, 8, 9])
     }
 
     /// 点 agent 通知（openNotice）：Kelp 到前台，切到那个 tab，窗口带到前面。窗口号对不上（窗口关了）

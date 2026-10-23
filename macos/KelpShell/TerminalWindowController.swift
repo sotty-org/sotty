@@ -484,6 +484,12 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
         case KELP_EFFECT_CLOSE_WINDOW:
             if let runtime { runtime.closeWindow(self) } else { detach() }
+        case KELP_EFFECT_AGENT_NOTIFY:
+            // title 只在这次回调期间有效：先拷下来。可能带路径、主机名，不写日志。
+            let notice = data.agent_notify
+            runtime?.notifyAgent(
+                in: self, tab: notice.tab, kind: AgentNotice.Kind(notice.kind),
+                title: Clipboard.string(notice.title))
         default:
             return false
         }

@@ -8,6 +8,7 @@
 // （xctest）什么也不做。
 
 import AppKit
+import CKelp
 import UserNotifications
 
 /// 一条 agent 通知：哪个窗口（NSWindow.windowNumber）的哪个 tab、为什么、tab 标题。
@@ -17,6 +18,11 @@ struct AgentNotice: Equatable {
         case blocked
         /// 做完了。
         case done
+
+        /// kelp_agent_notify_s 的 kind：不认识的值当 blocked（kelp.h）。
+        init(_ raw: UInt8) {
+            self = raw == UInt8(KELP_AGENT_NOTIFY_DONE.rawValue) ? .done : .blocked
+        }
     }
 
     var window: Int
