@@ -7,7 +7,7 @@ import XCTest
 @testable import KelpShell
 
 extension Runtime {
-    /// 测试里建的 Runtime 都调：present、activate、requestAttention、openTextEditor 换成什么也不做，
+    /// 测试里建的 Runtime 都调：present、activate、requestAttention、openTextEditor、系统通知换成什么也不做，
     /// 设置窗口不显示，host 的剪贴板回调改用测试自己的剪贴板。要断言调用的用例在这之后再换成记录的。
     /// terminate 不换：退出的是 xctest 自己，不碰用户，用例也会当场失败。
     func silenceForTests() {
@@ -15,6 +15,10 @@ extension Runtime {
         activate = {}
         requestAttention = {}
         openTextEditor = { _ in }
+        notifications.authorization = { _ in }
+        notifications.requestAuthorization = { _ in }
+        notifications.add = { _ in }
+        notifications.removeDelivered = { _ in }
         settings.showsWindow = false
         Clipboard.host = TestPasteboard.shared.board
     }
@@ -73,5 +77,34 @@ final class TestSafetyTests: XCTestCase {
         XCTAssertFalse(
             TerminalWindowController.beginDraggingSession(NSView(), [item], event, Source()), "no window")
         XCTAssertEqual(opened, 0)
+    }
+
+    /// 记录 popUp 的菜单，不调 super：判断去掉时数到 1，也不会真的弹出来。
+    final class RecordingMenu: NSMenu {
+        var popUps = 0
+        override func popUp(positioning item: NSMenuItem?, at location: NSPoint, in view: NSView?) -> Bool {
+            popUps += 1
+            return false
+        }
+    }
+
+    /// 右键菜单的默认 popUp：view 不在显示着的窗口里时不弹（popUp 会进菜单跟踪，测试会卡住）。
+    func testAHiddenWindowNeverPopsUpAMenu() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let controller = TerminalWindowController(
+            contentSize: NSSize(width: 200, height: 100), runtime: nil, chrome: .native)
+        defer { controller.detach() }
+        XCTAssertFalse(controller.window.isVisible)
+        let menu = RecordingMenu(title: "")
+        controller.popUp(menu, .zero, controller.view)
+        controller.popUp(menu, .zero, NSView())
+        XCTAssertEqual(menu.popUps, 0)
+    }
+
+    /// 测试进程不算 .app：系统通知的默认实现（AgentNotifications）都先看 inApp，它是 false 时不碰
+    /// UNUserNotificationCenter（不弹权限询问、不发通知）。测试挂到 app 里跑（TEST_HOST）时 bundle 是
+    /// .app，靠 XCTestCase 那一条挡住。
+    func testTheTestProcessIsNotAnApp() {
+        XCTAssertFalse(AgentNotifications.inApp)
     }
 }

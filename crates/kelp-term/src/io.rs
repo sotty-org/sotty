@@ -18,6 +18,7 @@
 //! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
 //!   不开时这部分代码不编译；
 //! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）；
+//! - macOS 上本线程的 QoS 是 user-initiated（见 `set_pty_thread_qos`）。
 //! - [`PtyTracker`] 数着还没收完尸的 PTY 线程，退出前可以等它们。
 
 use std::borrow::Cow;
@@ -283,6 +284,8 @@ where
         Builder::new().name("kelp-pty-io".into()),
         tracker,
         move || {
+            #[cfg(target_os = "macos")]
+            set_pty_thread_qos();
             if let Ok(io) = job_rx.recv() {
                 io.run();
             }
@@ -298,6 +301,22 @@ where
             drop_in_background_tracked(io, tracker);
             Err(err)
         }
+    }
+}
+
+/// Kelp: PTY 线程的 QoS 设成 user-initiated，只改本线程。主线程是 user-interactive；PTY 线程
+/// 默认是 default，CPU 满载时和别的 default 线程平分时间片，占着 lease 被挤下 CPU，主线程拿锁
+/// 跟着等。user-initiated 比 default 高、比主线程低，不会和主线程抢。测量见 kelp-render.md
+/// §9.1（第 3 轮）。从终端起的进程不是前台 app role，这一档被压在 default 的优先级上，设了也
+/// 不生效。
+#[cfg(target_os = "macos")]
+fn set_pty_thread_qos() {
+    // SAFETY: 只改调用线程自己的 QoS。
+    let rc = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if rc != 0 {
+        debug!("pthread_set_qos_class_self_np failed: {rc}");
     }
 }
 
@@ -498,13 +517,25 @@ where
 
         {
             // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
-            // `_lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
+            // `lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
             // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
             // 中途 `return Err` 时也照样记下。
             #[cfg(feature = "lock-stats")]
             let mut hold = crate::lock_stats::HoldGuard::default();
+            // Kelp: lock-stats 下也记占着 lease 的时长，和 `hold` 一样先声明、最后 drop。
+            #[cfg(feature = "lock-stats")]
+            let mut lease_hold = crate::lock_stats::HoldGuard::lease();
+            // Kelp: lock-stats 的实验开关 narrow：先不占 lease，要拿数据锁时再占（见 lock_stats）。
+            #[cfg(feature = "lock-stats")]
+            let narrow = crate::lock_stats::narrow_lease();
+            #[cfg(not(feature = "lock-stats"))]
+            let narrow = false;
             // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
-            let _lease = self.handler.lease();
+            let mut lease = (!narrow).then(|| self.handler.lease());
+            #[cfg(feature = "lock-stats")]
+            if lease.is_some() {
+                lease_hold.start();
+            }
             let mut handler = None;
 
             loop {
@@ -526,6 +557,12 @@ where
                     Some(handler) => handler,
                     // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
                     None => {
+                        // Kelp: narrow 时到这里才占 lease。
+                        if lease.is_none() {
+                            lease = Some(self.handler.lease());
+                            #[cfg(feature = "lock-stats")]
+                            lease_hold.start();
+                        }
                         let locked = match self.handler.try_lock_unfair() {
                             // 积压到上限了，强制加锁。
                             None if unprocessed >= READ_BUFFER_SIZE => self.handler.lock_unfair(),
@@ -546,6 +583,7 @@ where
                 #[cfg(feature = "lock-stats")]
                 {
                     hold.bytes = processed;
+                    lease_hold.bytes = processed;
                 }
 
                 if processed >= MAX_LOCKED_READ {

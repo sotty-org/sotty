@@ -29,7 +29,7 @@
 
 - **S1 搜索**：kelp-vt 给一个在 grid 加 scrollback 里找文本的方法（锁内调，返回匹配的位置）；appcore 管高亮和跳转；Swift 用原生的查找栏。不做正则以外的花样。
 - **S2 会话恢复**：只恢复布局、目录、标题和 tab/pane 的 id，不恢复进程。Session 在 Rust 里，一个文件、原子写、有版本号。
-- **S3 系统通知**：agent 状态从 working 变成 blocked 或 done、窗口不在前台时发一条（UNUserNotification，Swift 侧），复用现有的 attention 规则，不新加判断。
+- **S3 系统通知**：agent 新变成 blocked 或 done、Kelp 在后台时发一条（UNUserNotification，Swift 侧）。在现有 attention 规则上加一个对称的 done 分支（appcore `attention.rs`）：blocked 的通知和 Dock 跳一下同时发、共用"看过才再发"；done 只发通知，"看过才再发"单独记。Rust 发 `AGENT_NOTIFY`（ABI 14），Swift 不再判断。
 - **S4 内存**：Claude Code 那类输出（emoji、宽字符、频繁重绘）加大 scrollback 跑一小时，phys_footprint 不能一直涨。
 
 ## 3. 为手机互联做的准备（只定结构，现在不写手机代码）
