@@ -52,7 +52,7 @@
 
 锁持有时间的约束（照抄 alacritty 的做法）：
 
-- PTY 线程每次加锁最多解析 64 KiB（alacritty 用 `MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。
+- PTY 线程每次加锁最多解析 64 KiB（alacritty 用 `MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。主线程拿着锁时攒下的积压（最多 1 MiB）也按 64 KiB 分几次，用 `unlock_fair` 放锁；alacritty 是一次解析完（kelp-render.md §9.2）。
 - 公平性：PTY 线程开始读之前先占一个 lease，主线程加锁时走公平路径。只有积压超过 1 MiB（`READ_BUFFER_SIZE = 0x10_0000`）时，PTY 线程才走不公平加锁，以免被主线程饿死。【事实】同上文件 L24–L27、L142–L160。
 - 主线程在锁内只做"拷贝脏行到可复用 buffer"，不在锁内做 shaping 或光栅化。
 
