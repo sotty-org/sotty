@@ -108,6 +108,21 @@ impl ModeSet {
         self.0 & 1 << m as u8 != 0
     }
 
+    /// `mask`（[`ModeSet::mask`]）里的模式有没有开着的：一次比较查几个模式。
+    #[inline]
+    pub(crate) fn any(self, mask: u64) -> bool {
+        self.0 & mask != 0
+    }
+
+    pub(crate) const fn mask(modes: &[Mode]) -> u64 {
+        let (mut m, mut i) = (0, 0);
+        while i < modes.len() {
+            m |= 1 << modes[i] as u8;
+            i += 1;
+        }
+        m
+    }
+
     #[inline]
     pub(crate) fn set(&mut self, m: Mode, on: bool) {
         if on {

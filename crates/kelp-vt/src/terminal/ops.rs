@@ -5,7 +5,7 @@ use kelp_core::ClearOutcome;
 
 use super::State;
 use super::measure::{Join, join_width};
-use crate::modes::Mode;
+use crate::modes::{Mode, ModeSet};
 use crate::storage::{Cell, ContentTag, RowFlags, RowMut, Semantic, Wide};
 use crate::unicode;
 
@@ -670,7 +670,22 @@ impl State {
     /// - ?1045（优先）：不管上一行是不是软换行；退过滚动区顶行时绕到底行的右边距，到第 0 行为止。
     ///
     /// 两种反向折行下，pending wrap 的光标先抵掉一步。
+    #[inline]
     pub(crate) fn cursor_left(&mut self, n: u16) {
+        const REVERSE: u64 = ModeSet::mask(&[Mode::ReverseWrap, Mode::ReverseWrapExt]);
+        // 快路径（BS 的绝大多数情况）：没有左边距、两种反向折行都没开，直接左移。内联到 BS 里，
+        // 边距和反向折行放在单独的函数里，不让它们把这里撑大。
+        if self.left == 0 && !self.modes.any(REVERSE) {
+            let c = &mut self.screen_mut().cursor;
+            c.x = c.x.saturating_sub(n.max(1));
+            c.pending_wrap = false;
+            return;
+        }
+        self.cursor_left_slow(n);
+    }
+
+    #[inline(never)]
+    fn cursor_left_slow(&mut self, n: u16) {
         let mut n = n.max(1);
         let extended = self.modes.get(Mode::ReverseWrapExt);
         let reverse =
