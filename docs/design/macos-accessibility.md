@@ -1,6 +1,6 @@
 # macOS 外壳的无障碍（VoiceOver）计划
 
-状态：计划，kelp-ac 起草，kelp-f6 审过（2026-10-23，定下的事见 §6）。ABI 改动只是草案，号码合并时再分。
+状态：计划，kelp-ac 起草，kelp-f6 审过（2026-10-23，定下的事见 §6）。ABI 改动只是草案，号码合并时再分。A1 做完了，做了什么见 §5 下面的说明。
 范围：Swift 外壳（macos-shell.md）。winit 前端不在内（mac first，2026-10-22 用户定）。
 
 ## 0. 读过的资料
@@ -198,6 +198,24 @@ AI 状态：
 | A2 | 插入点、按行和范围的查询、frame、选区范围；`.selectedTextChanged` 去抖 | `kelp_window_a11y_*`（带 pane 参数，先只传 0） |
 | A3 | 新输出播报：`kelp_app_set_screen_reader`、`KELP_EFFECT_ANNOUNCE`，收集用 §1.4 的做法一，限频和回显规则在 Rust | 加效果 |
 | A4 | 分屏：每个 pane 一个元素 | 加 pane 列表、`kelp_window_a11y_text`，其余不改 |
+
+A1 做了什么（dev/kelp-a11y-1）：
+
+- 终端区（`TerminalAccessibility.swift`）：role 是 textArea，label 是 "Terminal"，value 是 `visible_text`，另有 numberOfCharacters、visibleCharacterRange（整个 value）、selectedText（有选区时才调 `selection_text`）。
+  - 缓存存在 `TerminalView.accessibilityText`。TWC 在两个地方作废它：`drawFrame` 闭包里 `kelp_window_frame` 返回以后，`resize` 里 `kelp_window_resize` 返回以后。【事实】kelp.h 里只有这两个函数会画帧（REQUEST_FRAME 是让 Swift 去调 frame）。
+  - 【事实】`kelp_window_visible_text` 在两种情况下返回 `{NULL, 0}`：快照正借给渲染端，或者没有活动 pane（`view_text.rs` 的 `visible`、`strings::give` 把空串给成 NULL）。屏幕是空的时不会这样：几行空行拼起来是 `"\n\n…"`，不是空串。A1 遇到 NULL 就当空串，没有像 §2 写的那样沿用缓存。因为画完一帧缓存就作废了，没有旧值可用。【推断】AppKit 不会在画帧的途中问 AX，这一条只是兜底。等 A2 的 `a11y_view` 返回 false 时，再一起处理。
+- tab（`TabAccessibility.swift`）：
+  - `TabItem.accessibilityLabel` 是标题接上 tooltip 的每一行，用逗号隔开。tab 条和侧栏都用它，都不设 value。
+  - 同一个 tab 的 label 变了时发 `.titleChanged`。第一次设 label、侧栏的格子拿去给别的 tab 用，这两种情况不发。
+- 侧栏的格子：role 从 button 改成 cell，加了 "Close Tab" 自定义动作。
+- 播报（`TabAnnouncer`，每个窗口一个，TWC 收到 TABS_CHANGED 时先交给它）：
+  - 状态变成 blocked、error 时用 High，变成 done 时用 Medium，文字就是上面的 label。
+  - 同一个 tab 2 秒内最多一条，多出来的丢掉，不攒到后面再播。【推断】blocked 以后 2 秒内就 done 的话，"Done" 听不到。
+  - VoiceOver 关着时不播，但照样记状态。
+  - 第一份快照、新出现的 tab 都不播。
+  - 通知都经过 `Accessibility.post`，测试里换成记录的闭包。
+- InlineField 的 label 是 "Tab Name"。
+- 手动验收的步骤在 macos-shell.md §5.2 的"VoiceOver 第一批"。
 
 ## 6. 已定（kelp-f6，2026-10-23）
 

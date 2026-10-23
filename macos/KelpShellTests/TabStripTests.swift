@@ -290,8 +290,8 @@ final class TabStripTests: XCTestCase {
         XCTAssertTrue(cell.acceptsFirstMouse(for: nil))
     }
 
-    /// VoiceOver：tab 条是 tab group，每格是 tab button，label 是标题、value 是状态的 tooltip，
-    /// 选中的是活动 tab；按一下选 tab，"Close Tab" 关 tab。
+    /// VoiceOver：tab 条是 tab group，每格是 tab button，label 是标题接上状态的 tooltip，不设 value
+    /// （radio 的 value 是选中状态），选中的是活动 tab；按一下选 tab，"Close Tab" 关 tab。
     func testVoiceOverReadsEachTab() throws {
         show(
             [
@@ -303,8 +303,9 @@ final class TabStripTests: XCTestCase {
         let (first, second) = (strip.cells[0], strip.cells[1])
         XCTAssertEqual(second.accessibilityRole(), .radioButton)
         XCTAssertEqual(second.accessibilitySubrole(), .tabButtonSubrole)
-        XCTAssertEqual(second.accessibilityLabel(), "claude")
-        XCTAssertEqual(second.accessibilityValue() as? String, "Working")
+        XCTAssertEqual(first.accessibilityLabel(), "zsh")
+        XCTAssertEqual(second.accessibilityLabel(), "claude, Working")
+        XCTAssertNil(second.accessibilityValue() as? String)
         XCTAssertTrue(first.isAccessibilitySelected())
         XCTAssertFalse(second.isAccessibilitySelected())
         XCTAssertFalse(second.title.isAccessibilityElement())
@@ -314,5 +315,21 @@ final class TabStripTests: XCTestCase {
         XCTAssertTrue(close.handler?() ?? false)
         XCTAssertEqual(first.closeButton.accessibilityLabel(), "Close Tab")
         XCTAssertEqual(calls, ["select 2", "close 2"])
+    }
+
+    /// 状态变了 label 跟着变，发 .titleChanged；只有选中变了时不发。
+    func testAStatusChangeRetitlesTheTab() {
+        let posts = Posts()
+        defer { posts.restore() }
+        show([TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude")], active: 1)
+        let second = strip.cells[1]
+        XCTAssertEqual(posts.titleChanges(second), 0)
+        show(
+            [TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude", status: .blocked, tooltip: "Waiting for you")],
+            active: 2)
+        XCTAssertTrue(strip.cells[1] === second)
+        XCTAssertEqual(second.accessibilityLabel(), "claude, Waiting for you")
+        XCTAssertEqual(posts.titleChanges(second), 1)
+        XCTAssertEqual(posts.titleChanges(strip.cells[0]), 0)
     }
 }

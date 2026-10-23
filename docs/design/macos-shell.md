@@ -393,7 +393,7 @@ kelp-app（bin，winit 前端，保留原名）    kelp-ffi（staticlib + rlib�
     - 上一个输入框还在时先移走它，按取消回报一次（和 winit 前端一样）。
     - `END_INLINE_EDIT` 只认当前的 id：keep 为 true 时照常提交并回报，为 false 时移走、不回报。
     - `kelp_window_free` 时还在编辑的输入框直接移走，不回报。
-  - Services：`TerminalView.validRequestor` 只在发送字符串、并且有选区时接；`writeSelection` 把文字写进服务给的 pasteboard（不是通用剪贴板）。服务返回的文字不收，因为终端里没有可以替换的已提交文本。无障碍（`visible_text`）这次没接。
+  - Services：`TerminalView.validRequestor` 只在发送字符串、并且有选区时接；`writeSelection` 把文字写进服务给的 pasteboard（不是通用剪贴板）。服务返回的文字不收，因为终端里没有可以替换的已提交文本。无障碍（`visible_text`）这次没接，A1 接上了（`macos-accessibility.md` §5）。
   - 【实测】在 47a55d0b 上 macos-test 104 passed, 0 failed。
     - 覆盖面：
       - `MenuBarTests`：快捷键匹配，用例照 `tests/macos_menu.rs`。
@@ -746,7 +746,7 @@ Swift 调进 Rust 的其他入口：
 - `id`：TabId，u64。`active`：活动 tab 的 id，没有 tab 时是 null（关窗口途中）。
 - `title`：已经去掉 agent 的状态字形（`display_title`），Swift 原样显示。
 - `status`：null（Idle，不显示图标）、`"working"`、`"blocked"`、`"done"`（醒目的圆点）、`"done_seen"`（淡色的勾）、`"error"`。图标照 kelp-app.md §6.4 的表。以后加的值 Swift 不认识时当 null。
-- `tooltip`：状态图标上的 tooltip，status 为 null 时也是 null。可能两行（第二行 "Permissions bypassed"）。文案在 Rust 里，Swift 不拼。VoiceOver：label 用 title，value 用 tooltip。
+- `tooltip`：状态图标上的 tooltip，status 为 null 时也是 null。可能两行（第二行 "Permissions bypassed"）。文案在 Rust 里，Swift 不拼。VoiceOver：label 是 title 接上 tooltip 的每一行（"claude, Waiting for you"），不设 value（A1，`macos-accessibility.md` §3）。
 - `exited`：所有 pane 的子进程都退出了，标题用淡色。
 - 快照的规则：标题取焦点 pane 的，状态汇总所有 pane（现在的 `tab_bar_model`）。
 - 什么时候算：kelp-ffi 每次派发效果前调 `Session::sync_native_chrome`（草案里叫 `sync_tabs(win)`），和上次发出去的逐项比，不同才发。比的时候不克隆标题，但 `tab_shown` 每个 tab 会收集一次 pane 的状态（一个小 Vec，和自绘 tab 栏每帧的 `TabBarKey` 一样）。所以每个 `kelp_*` 调用最多发一次。
@@ -895,7 +895,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 鼠标：按下就选 tab（窗口不在前面时也是）；中键在这一格里松开才关；× 关 tab，有任务在跑时 Rust 先确认。
   - 拖窗口（复查 ac9 指出，kelp-f6 定）：只有一个 tab 时格子占满整条 tab 条，多个 tab 时等分取整剩下的空白不到 tab 数个点，标题栏上几乎没有能拖窗口的地方。所以在格子上按下、移动超过 4 pt（【推断】AppKit 没有公开的拖动阈值）就调 `window.performDrag(with:)`，交出按下时的事件，一次按下只拖一次。格子的 `mouseDownCanMoveWindow` 还是 false：不然按下就被窗口拖动接走，选不了 tab。双击格子不缩放窗口（留给以后的改名）；格子以外的空白（New Tab 旁边等）双击照系统设置缩放。4a-4 做拖动排序时改成：多个 tab 时拖动是排序，只有一个 tab 时仍然拖窗口。【待验证】用按下时的事件、在 `mouseDragged` 里调 `performDrag`，窗口是不是从按下的那一点平滑地跟着指针走，见 §5.2。
   - 不当第一响应者：格子和 × 都不拿键盘，点了以后键盘还在终端里（和 kelp-ac 的侧栏一样）。
-  - VoiceOver：tab 条是 tab group，每格是 tab button（`AXRadioButton` 加 `AXTabButton`），label 是标题，value 是状态的 tooltip，选中的是活动 tab；按一下选 tab，"Close Tab" 是自定义动作（× 只在悬停时显示，VoiceOver 走这里）。【待验证】value 放 tooltip 以后 VoiceOver 还读不读选中状态，见 §5.2。
+  - VoiceOver：tab 条是 tab group，每格是 tab button（`AXRadioButton` 加 `AXTabButton`），label 是标题，选中的是活动 tab；按一下选 tab，"Close Tab" 是自定义动作（× 只在悬停时显示，VoiceOver 走这里）。状态原来放在 value 里，A1 改成接在 label 后面（`macos-accessibility.md` §3）。
   - 拖动排序、改名、右键菜单在 4a-4。连续点 × 时剩下的格子重新等分、下一个 × 不在指针下，也放到 4a-4（Safari 的做法是关 tab 期间冻结宽度）。
   - 不在这次做的（复查 ac9 的建议，kelp-f6 定）：AXValue 放 tooltip 不合协议，照 `macos-accessibility.md` §6 放进 A1，由 kelp-ac 改；全屏时 toolbar 和 tab 条跟着菜单栏一起自动藏起来，先照系统默认，不实现 `willUseFullScreenPresentationOptions`，用户觉得不好用再改。
   - 复查以后补的（ac9）：拖格子拖窗口；活动 tab 位置变了也滚进视野；重复 id 不留孤儿格子；`TabStripTests` 加了 4 个用例（拖格子拖窗口、只改标题时手动滚开的视野不动、前面的 tab 关了活动 tab 还在视野里、重复 id），只改标题那一个保护 `layout` 里"宽度变了才滚"的判断（ac9 的 M13 去掉这个判断时它失败）。
@@ -1664,7 +1664,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 把窗口缩到最窄：tab 条不进 toolbar 的 » 溢出菜单。
     - 深色、浅色外观下各看一次：活动格的底色和 × 都看得清。
   - 全屏（4a-3）：进全屏以后 toolbar 和 tab 条跟着菜单栏一起藏起来，指针移到屏幕顶上时一起出来。这是系统默认的做法；觉得不好用就告诉 kelp-f6。
-  - VoiceOver（⌘F5）：移到 tab 条上，读出 "Tabs"、每格的标题和状态；活动 tab 读出已选中。动作菜单（VO-⌘-空格）里有 "Close Tab"。
+  - VoiceOver（⌘F5）：移到 tab 条上，读出 "Tabs"、每格的标题和状态（"claude, Waiting for you"）；活动 tab 读出已选中。动作菜单（VO-⌘-空格）里有 "Close Tab"。
   - 再用 `open Kelp.app --args -KelpNativeChrome YES -KelpToolbarUnified YES` 打开，看 `unified` 的样子（标题栏高 52，默认是 40）。觉得默认的挤，就告诉 kelp-f6 换成 `unified`。
   - 新开窗口后在第一个 tab 里跑 `stty size`，再把窗口拖大一点又拖回原样，再跑一次：两次的行数一样。
   - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。
@@ -1684,7 +1684,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 打开系统设置里的"减弱动态效果"：spinner 换成静态的虚线圆，关掉后又转起来。
   - 标题很长时截断：有图标的那一行截到图标左边，没有图标的那一行一直到 × 左边；图标和 × 的位置不跟着动。
   - 某个 tab 的 shell 退出后（没关 tab 的话）标题变淡。
-  - VoiceOver：读一行时读的是标题，再读状态（tooltip 的文字）；× 读作 "Close Tab"。
+  - VoiceOver：读一行时读的是标题接上状态（"claude, Waiting for you"）；× 读作 "Close Tab"；动作菜单（VO-⌘-空格）里有 "Close Tab"。【待验证】VO 光标停在行上还是格子上：动作挂在格子上，停在行上时动作菜单里可能没有。
   - 侧栏放到右边：上面这些照样成立。放回顶部再回到左边：列表还在，选中的还是活动 tab。
   - 一个 tab 在干活（spinner 在转）时，把侧栏收起，或者把窗口最小化、用别的窗口挡住：在活动监视器里看 Kelp 的 CPU，和收起前比。【待验证】AppKit 会不会在看不见时自己停掉 spinner；自动测试只量过不显示的窗口，那里转不转都一样（2 秒约 0.04 ms）。
 - 多窗口（第 4b 阶段第 3 步）：
@@ -1705,6 +1705,12 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 菜单按 key window 算：第一个窗口 ⌘D 分屏，第二个窗口只有一个 pane。第二个窗口在前面时 Shell 菜单的 Move Pane to New Tab 是灰的；切到第一个窗口时能用。
     - 字号是整个 app 的：在一个窗口里按 ⌘+，两个窗口的字一起变大；⌘0 一起恢复。
     - 改 config.toml 的主题并保存，或者菜单的 Reload Configuration：两个窗口一起换。
+- VoiceOver 第一批（A1，`macos-accessibility.md` §4.2 里这一批能验的几步）。开 VoiceOver（⌘F5），用 `-KelpNativeChrome YES` 打开：
+  - 终端区：VO 移进去读出 "Terminal" 和 text area（第 1 步），VO-A 从头读出屏幕上的文字；有选区时 VO 读得到选中的文字。打字、新输出不会自动播（A3 做），回滚读不到（只暴露视口）。
+  - 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出标题加 "Done"。同一个 tab 很快地来回变，2 秒内只读一次（第 8 步）。
+  - 顶部 tab 条、侧栏（第 9、10 步）：见上面 4a-3 和 4a-2 两节的 VoiceOver 那一条。状态变了的时候 VO 光标正停在那一格上：记下 VoiceOver 有没有重读（【待验证】`.titleChanged` 的效果）。
+  - 双击 tab 改名：输入框读 "Tab Name"（第 11 步）。
+  - 每一步记下实际读出的原话，和预期不一样的告诉 kelp-ac。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。

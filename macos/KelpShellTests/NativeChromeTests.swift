@@ -237,6 +237,18 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(controller.window.firstResponder === controller.view)
     }
 
+    /// TABS_CHANGED 也交给播报：状态变成 blocked 时 VoiceOver 读 "标题, tooltip"。
+    func testTabsChangedReachesTheAnnouncer() {
+        let posts = Posts()
+        defer { posts.restore() }
+        layout(KELP_TAB_POSITION_TOP)
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"working","tooltip":"Working","exited":false}]}"#)
+        tabsChanged(
+            #"{"active":7,"tabs":[{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting for you","exited":false}]}"#)
+        XCTAssertEqual(
+            posts.announcements, ["\(NSAccessibilityPriorityLevel.high.rawValue) claude, Waiting for you"])
+    }
+
     func backdrop(_ controller: TerminalWindowController, blur: Bool) {
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue

@@ -215,8 +215,8 @@ final class TabStripCell: NSView {
         icon.status = tab.status
         icon.tooltip = tab.tooltip
         icon.isHidden = tab.status == nil
-        setAccessibilityLabel(tab.title)
-        setAccessibilityValue(tab.tooltip)
+        // 状态接在 label 后面（TabAccessibility.swift）；value 留给 radio 的选中状态。
+        Accessibility.setLabel(tab.accessibilityLabel, of: self)
         setAccessibilitySelected(active)
         refresh()
     }

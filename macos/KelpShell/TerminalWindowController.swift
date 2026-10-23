@@ -24,8 +24,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 画一帧（kelp_window_frame），返回下一帧还要不要画。两条路都经过它；测试换成计数的闭包。
     lazy var drawFrame: (CFTimeInterval) -> Bool = { [unowned self] ts in
         guard let handle = self.handle else { return false }
+        defer { self.view.accessibilityText = nil }
         return kelp_window_frame(handle, ts)
     }
+    /// tab 状态变了时播报（TABS_CHANGED）。
+    let announcer = TabAnnouncer()
     /// 最近一次 SET_IME_RECT，firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
@@ -279,6 +282,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return text.ptr == nil ? nil : Clipboard.string(text)
     }
 
+    func visibleText() -> String {
+        guard let handle else { return "" }
+        let text = kelp_window_visible_text(handle)
+        defer { kelp_string_free(text) }
+        return Clipboard.string(text)
+    }
+
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
         guard let handle else { return false }
         // 文件系统表示只在闭包里有效：各拷一份 C 字符串，调完释放。路径里不会有 NUL。
@@ -327,6 +337,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             }
         }
         kelp_window_resize(handle, size.width, size.height, scale)
+        // 这里也画了一帧，不经过 drawFrame。
+        view.accessibilityText = nil
     }
 
     // MARK: NSWindowDelegate
@@ -431,6 +443,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_TABS_CHANGED:
             // 只在回调期间有效：先拷出来。坏的 JSON 留着旧的列表。
             if let snapshot = TabSnapshot(json: Clipboard.data(data.string)) {
+                announcer.show(snapshot)
                 chromeController?.showTabs(snapshot)
             }
         case KELP_EFFECT_BEGIN_TAB_RENAME:

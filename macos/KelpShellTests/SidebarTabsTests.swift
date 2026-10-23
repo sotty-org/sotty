@@ -57,7 +57,8 @@ final class SidebarTabsTests: XCTestCase {
         sidebar.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarTabCell
     }
 
-    /// 一行一个 tab：标题、状态图标和 tooltip、退出的淡色、VoiceOver 的 label 和 value；活动 tab 是选中行。
+    /// 一行一个 tab：标题、状态图标和 tooltip、退出的淡色、VoiceOver 的角色和 label（标题接上状态）；
+    /// 活动 tab 是选中行。
     /// 按快照设选中行不算用户点的，不调 select。
     func testShowsTheSnapshot() throws {
         show(three)
@@ -69,6 +70,7 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(zsh.title.stringValue, "zsh")
         XCTAssertTrue(zsh.icon.isHidden)
         XCTAssertEqual(zsh.title.textColor, .labelColor)
+        XCTAssertEqual(zsh.accessibilityRole(), .cell)
         XCTAssertEqual(zsh.accessibilityLabel(), "zsh")
         XCTAssertNil(zsh.accessibilityValue() as? String)
 
@@ -77,14 +79,40 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(claude.icon.status, .working)
         XCTAssertEqual(claude.icon.toolTip, "Working\nPermissions bypassed")
         XCTAssertNil(claude.toolTip, "the tooltip sits on the icon only")
-        XCTAssertEqual(claude.accessibilityLabel(), "claude")
-        XCTAssertEqual(claude.accessibilityValue() as? String, "Working\nPermissions bypassed")
+        XCTAssertEqual(claude.accessibilityLabel(), "claude, Working, Permissions bypassed")
+        XCTAssertNil(claude.accessibilityValue() as? String)
         XCTAssertEqual(claude.close.accessibilityLabel(), "Close Tab")
         XCTAssertEqual(claude.close.toolTip, "Close Tab")
 
         let old = try XCTUnwrap(cell(2))
         XCTAssertEqual(old.title.textColor, .tertiaryLabelColor)
         XCTAssertEqual(old.icon.status, .error)
+    }
+
+    /// VoiceOver：每格有 "Close Tab" 动作，关的是这一格现在的 tab。同一个 tab 的状态变了发
+    /// .titleChanged；格子拿去给别的 tab 用时不发。
+    func testVoiceOverClosesAndRetitles() throws {
+        let posts = Posts()
+        defer { posts.restore() }
+        show(three)
+        let claude = try XCTUnwrap(cell(1))
+        let close = try XCTUnwrap(claude.accessibilityCustomActions()?.first)
+        XCTAssertEqual(close.name, "Close Tab")
+        XCTAssertTrue(close.handler?() ?? false)
+        XCTAssertEqual(calls, ["close 7"])
+
+        var blocked = three
+        blocked.tabs[1].status = .blocked
+        blocked.tabs[1].tooltip = "Waiting for you"
+        show(blocked)
+        XCTAssertTrue(cell(1) === claude)
+        XCTAssertEqual(claude.accessibilityLabel(), "claude, Waiting for you")
+        XCTAssertEqual(posts.titleChanges(claude), 1)
+
+        // 重建列表时表格不一定复用格子（实测 reloadData 以后拿到的是新的），直接给格子换 tab。
+        claude.tab = TabItem(id: 8, title: "vim")
+        XCTAssertEqual(claude.accessibilityLabel(), "vim")
+        XCTAssertEqual(posts.titleChanges(claude), 1, "a reused cell is not a retitle")
     }
 
     /// 整份替换，按 id 对比：id 和顺序没变时只重载变了的行（working 的那一行不重来）；变了就整个

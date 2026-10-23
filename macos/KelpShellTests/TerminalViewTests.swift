@@ -35,6 +35,13 @@ final class Recorder: TerminalInput {
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
     func selectionText() -> String? { selection }
+    /// 屏幕文字，和被问了几次。
+    var visible = ""
+    var visibleAsked = 0
+    func visibleText() -> String {
+        visibleAsked += 1
+        return visible
+    }
     /// 拖放，一次一行："files x,y 路径|路径" 或 "text x,y 文字"。
     var drops: [String] = []
     /// Rust 粘了没有。
@@ -297,6 +304,36 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertFalse(offer { board.setString("echo hi", forType: .string) }.taken)
         XCTAssertFalse(offer { board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL]) }.taken)
         XCTAssertEqual(recorder.drops.count, 2)
+    }
+
+    /// VoiceOver：终端区是 text area，value 是屏幕文字。被问时才取，画完一帧（accessibilityText 清掉）
+    /// 之前不再问 Rust。
+    func testVoiceOverReadsTheScreen() {
+        XCTAssertTrue(view.isAccessibilityElement())
+        XCTAssertEqual(view.accessibilityRole(), .textArea)
+        XCTAssertEqual(view.accessibilityLabel(), "Terminal")
+        XCTAssertEqual(recorder.visibleAsked, 0, "nothing is fetched up front")
+        recorder.visible = "kelp>\n你好 ok"
+        XCTAssertEqual(view.accessibilityValue() as? String, "kelp>\n你好 ok")
+        XCTAssertEqual(view.accessibilityNumberOfCharacters(), 11)
+        XCTAssertEqual(view.accessibilityVisibleCharacterRange(), NSRange(location: 0, length: 11))
+        recorder.visible = "kelp> ls"
+        XCTAssertEqual(view.accessibilityValue() as? String, "kelp>\n你好 ok", "kept until a frame")
+        XCTAssertEqual(recorder.visibleAsked, 1)
+        view.accessibilityText = nil
+        XCTAssertEqual(view.accessibilityValue() as? String, "kelp> ls")
+        XCTAssertEqual(recorder.visibleAsked, 2)
+    }
+
+    /// 选区的文字只在有选区时取（取要拿内核锁）。
+    func testVoiceOverReadsTheSelection() {
+        recorder.selection = "secret"
+        XCTAssertNil(view.accessibilitySelectedText(), "no selection")
+        recorder.hasSelection = true
+        XCTAssertEqual(view.accessibilitySelectedText(), "secret")
+        view.input = nil
+        XCTAssertNil(view.accessibilitySelectedText())
+        XCTAssertEqual(view.accessibilityValue() as? String, "")
     }
 
     /// attachedSheet 由测试指定：真的挂 sheet 会显示窗口。
