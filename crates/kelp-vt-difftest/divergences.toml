@@ -526,19 +526,19 @@ sequence = '\e[?1049h\e[?47$p（47、1047、1049 任一个进 alt screen，查�
 ghostty = "47、1047、1049 各有一位，只有进入时用的那个号报 1，另外两个报 2"
 alacritty = "未比较"
 kelp = "own"
-reason = "照 xterm：三个号都按当前在不在 alt screen 报（misc.c 的 do_dec_rqm，srm_ALTBUF、srm_OPT_ALTBUF、srm_OPT_ALTBUF_CURSOR 都看 screen->whichBuf）。程序用哪个号查都能知道现在是不是 alt screen，不用猜进入时用的是哪个号。查进入用的那个号时两边一样（tests/decrqm.rs 的 decrqm_alt_screen_numbers）"
+reason = "照 xterm：三个号都按当前在不在 alt screen 报（misc.c 的 do_dec_rqm，srm_ALTBUF、srm_OPT_ALTBUF、srm_OPT_ALTBUF_CURSOR 都看 screen->whichBuf）。程序用哪个号查都能知道现在是不是 alt screen，不用猜进入时用的是哪个号。查进入用的那个号时两边一样（tests/decrqm.rs 的 decrqm_alt_screen_numbers）。XTSAVE 存这三个号时也存在不在 alt screen（xterm 三个号共用 DP_X_ALTBUF 一个槽，存 whichBuf）：用 1047 进、存 1049、出来再恢复 1049，kelp 回到 alt screen，libghostty 存的是 1049 自己那一位，留在主屏（tests/decrqm.rs 的 xtsave_alt_screen_numbers）。跟 xterm 的只是存的那个值；恢复时的副作用跟 libghostty：kelp 当成一次 DECSET/DECRST 执行（set_dec_mode），恢复 1049 照样存光标、清屏；xterm 恢复这三个号调的是 ToAlternate/FromAlternate(xw, False)（charproc.c restoremodes），不存光标、不清屏"
 status = "decided"
 found_by = "ac7 的 DECRQM 探针（review54）"
 
 [[divergence]]
-id = "xtsave-xtrestore"
-sequence = '\e[?66h\e[?66s\e[?66l\e[?66r\e[?66$p（任何 DEC 模式：CSI ? Pm s 保存，CSI ? Pm r 恢复）'
-ghostty = "实现了 XTSAVE、XTRESTORE（stream_terminal.zig 的 save_mode、restore_mode）：恢复成保存时的值，上面的例子报 1（?7、?1、?25 也一样）"
+id = "xtrestore-unsaved-default"
+sequence = '\e[?2027l\e[?2027r\e[?2027$p（没用 XTSAVE 存过、或者 RIS 之后，就 XTRESTORE）'
+ghostty = "恢复成编译时的默认值：ModeState.saved 的初值是 ModePacked{}，RIS 的 modes.reset() 也把它设回 ModePacked{}；宿主用 setDefault 改的默认值（difftest 的 libghostty 把 ?2027 设成开）不进 saved，所以报 2"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp-vt 没实现，CSI ? Pm s 和 CSI ? Pm r 带 ? 中间字节，整条忽略（不会当成 DECSLRM、SCOSC 或 DECSTBM），上面的例子报 2。esctest 没有这一组测试。排进 esctest 分诊的待办"
-status = "open"
-found_by = "ac7 复查 decstr-modes（推断），kelp-7e 用 difftest 探针核对"
+reason = "没存过的恢复成 kelp 的默认值，和 RIS 之后的值一样，报 1。只在 ?2027 上看得出来：其余模式两边的默认值相同（tests/decrqm.rs 的 xtsave_xtrestore_matches_libghostty 逐个模式比过，?2027 单独断言）。存过的值、DECSTR 不清存的值、RIS 清、恢复时照常执行副作用，都和 libghostty 一样"
+status = "decided"
+found_by = "kelp-vt-difftest/tests/decrqm.rs"
 
 [[divergence]]
 id = "cursor-blink-mode-12"
@@ -629,3 +629,23 @@ kelp = "own"
 reason = "选区和被搬的格子有交集时清掉（ops.rs shift_cols 调 clip_selection），免得选中的已经不是用户选的那些字。整行宽的滚动区仍然让选区跟着行走。差分测试不比选区"
 status = "decided"
 found_by = "DECSLRM 实现"
+
+[[divergence]]
+id = "margin-split-wide-drops-link"
+sequence = '\e]8;;http://a\e\\中中中中\e]8;;\e\\\e[?69h\e[4;7s\e[1;4H\e[L'
+ghostty = "左右边距把带超链接的宽字符切成两半时，rowWillBeShifted（Terminal.zig:2906）只把两半的码点清成 0、改成窄格，超链接留着。上面的序列之后，第 0 行第 2、7 列和第 1 行第 3 列是带 http://a 的空格子"
+alacritty = "不支持左右边距"
+kelp = "own"
+reason = "两半已经成了空的窄格，链接留着会让看不见的空白格也能点、会高亮，kelp 清掉（ops.rs empty_half）。样式照 libghostty 留着。6987a8f5（实现 DECSLRM）起就是这样。tests/margins.rs 的随机用例不生成超链接，碰不到；回归测试是 kelp-vt terminal/tests.rs 的 margin_split_wide_link_keeps_side_tables_consistent（kelp-f6 定）"
+status = "decided"
+found_by = "kelp-7e 写差分测试的内部约定检查时，变异 C3 没被差分测试抓到，追下去发现"
+
+[[divergence]]
+id = "dsr-998-visibility"
+sequence = '\e[?998n'
+ghostty = "答窗口可见性（device_status.zig 的 visibility，值来自 terminal.flags.visible，由宿主设）。和 ?2033（report_visibility）配套：开 ?2033 时也答一次"
+alacritty = "未比较"
+kelp = "own"
+reason = "不答：要宿主提供窗口可见性，kelp-core 没有这个接口；?2033 也没实现，DECRQM 报 0（decrqm-unimplemented-modes）。esctest 不测它。暂不做，以后做窗口可见性上报时和 ?2033 一起做（kelp-f6 定）"
+status = "open"
+found_by = "kelp-7e 在 esctest 分诊时读 libghostty 的 device_status.zig"
