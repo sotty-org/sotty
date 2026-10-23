@@ -1152,6 +1152,25 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
   - 用合成的 NSEvent 直接调自己的 view，不注入系统事件。这和 spike、keylat 的做法一样，符合 AGENTS.md。
+  - 会显示东西、抢焦点、开别的 app、等真的鼠标的调用，默认实现要么在窗口不显示时什么也不做，要么在测试建 Runtime 的地方统一换掉（`KelpShellTests/TestSafety.swift` 的 `Runtime.silenceForTests`，`RuntimeTests.open` 和 `SettingsTests.runtime` 都调）。起因：2026-10-23 一个用例走到了真的 `beginDraggingSession`，xctest 停在 `NSCoreDragManager _dragUntilMouseUp` 里等真的鼠标松开，停了 3 个小时（kelp-e2）。清单（2026-10-23）：
+    | 调用 | 在哪 | 测试里怎么挡 |
+    |---|---|---|
+    | `beginDraggingSession`（拖 pane） | `TerminalWindowController.beginDraggingSession`（PaneDrag.swift） | view 不在显示着的窗口里时返回 false，不调真的 `openDraggingSession`（`TestSafetyTests`，变异过）；用到的用例另外换成记录的 |
+    | `performDrag`（拖窗口，tab 条） | `TabStrip.dragWindow` | 窗口不显示时不拖；`TabStripTests` 换成记录的 |
+    | `performDrag`、`zoom`、`miniaturize`（Drawn 的标题栏） | `TerminalWindowController.titlebarPress` | 窗口不显示时不做；测试里 `NSApp.currentEvent` 本来也是 nil |
+    | 右键菜单 `popUp` | `TerminalWindowController.popUpMenu` | 窗口不显示时不弹；`ContextMenuTests` 不调 popUp |
+    | sheet（`beginSheetModal`） | `DialogPresenter` | 已有：窗口不显示时不挂，当场回报（`DialogTests`） |
+    | `makeKeyAndOrderFront`（新窗口、pane 或 tab 拖进来） | `Runtime.present` | `silenceForTests` 换掉；要断言的用例换成记录的 |
+    | `NSApp.activate`（ACTIVATE） | `Runtime.activate` | `silenceForTests` 换掉 |
+    | `requestUserAttention`（REQUEST_ATTENTION） | `Runtime.requestAttention` | `silenceForTests` 换掉 |
+    | 用文本编辑器打开文件（OPEN_TEXT_EDITOR） | `Runtime.openTextEditor` | `silenceForTests` 换掉 |
+    | 设置窗口 `makeKeyAndOrderFront` | `SettingsWindowController.showsWindow` | `silenceForTests` 设成 false |
+    | `NSApp.terminate`（QUIT） | `Runtime.terminate` | 不换：退出的是 xctest 自己，不碰用户；用到的用例换成记录的 |
+    | `NSOpenPanel`（导入配色） | `SettingsImportPage.chooseFile` | SwiftUI 按钮，测试按不到；没有测试走到 |
+    | `runModal`、`makeKeyAndOrderFront`、`activate`（启动、ABI 不符） | `AppDelegate` | 测试 bundle 不建 AppDelegate（不设 TEST_HOST） |
+    | 拖 split view 的分隔条（`NSSplitView.mouseDown` 的跟踪循环） | `NativeChromeTests` | 先把拖动和松开投递进本进程的事件队列，跟踪循环取到松开就返回 |
+  - xctest 跑过 10 分钟（`KELP_XCTEST_LIMIT` 秒）就由 `scripts/xctest-watchdog.sh` sample 主线程（全文在 `$target/xcode/xctest-sample.txt`，主线程最深的 40 行打印出来）再停掉。只看这次 xcodebuild 自己起的 xctest。
+  - DerivedData 和 xcresult 都在 `$target/xcode` 下（`-derivedDataPath`、`-resultBundlePath`），不写 `~/Library/Developer/Xcode/DerivedData`。自己写的脚本用 `test-without-building -xctestrun` 时也要带上这两个参数：不带的话每跑一次都在 `~/Library` 里留一个约 74M 的 xcresult（【实测】2026-10-23，删掉的 211 个 `Kelp-*` 里有这样来的）。
 - **测试链接什么**：链接真的 `libkelp_ffi.a`。渲染可以用一个不挂在窗口上的 CAMetalLayer：wgpu 只在 layer 挂在窗口上时做遮挡检查，单独的 layer 能真的取 drawable 和 present（【实测】kelp-render 04183a20 的 `crates/kelp-render/tests/it/surface_layer.rs`）。
 - **按不到的 SwiftUI 控件**【事实】：SwiftUI 按钮在进程内按不到，spike 为此导出了测试入口。"测试入口会进 release 包"的问题已经修了（a8dc7cb4，`#if KELP_TEST_HOOKS`）。
 - **不跑 Xcode UI 测试**：它要真实窗口和辅助功能权限，相关验证写成手动步骤交给用户。

@@ -1,0 +1,60 @@
+// 测试不碰用户的屏幕和输入（AGENTS.md）：会显示窗口、抢焦点、打开别的 app、等真的鼠标的默认实现，
+// 要么在窗口不显示时什么也不做（测试的窗口都不显示），要么在建 Runtime 的地方统一换掉。
+
+import AppKit
+import XCTest
+
+@testable import KelpShell
+
+extension Runtime {
+    /// 测试里建的 Runtime 都调：present、activate、requestAttention、openTextEditor 换成什么也不做，
+    /// 设置窗口不显示。要断言调用的用例在这之后再换成记录的。terminate 不换：退出的是 xctest 自己，
+    /// 不碰用户，用例也会当场失败。
+    func silenceForTests() {
+        present = { _ in }
+        activate = {}
+        requestAttention = {}
+        openTextEditor = { _ in }
+        settings.showsWindow = false
+    }
+}
+
+@MainActor
+final class TestSafetyTests: XCTestCase {
+    final class Source: NSObject, NSDraggingSource {
+        func draggingSession(
+            _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
+        ) -> NSDragOperation { [] }
+    }
+
+    /// 不在显示着的窗口里的 view 不开拖动会话：走不到真的 beginDraggingSession。真的那一步换成计数的，
+    /// 判断去掉时这里数到 1，也不会真的开会话。
+    func testAHiddenWindowNeverOpensADragSession() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let saved = TerminalWindowController.openDraggingSession
+        defer { TerminalWindowController.openDraggingSession = saved }
+        var opened = 0
+        TerminalWindowController.openDraggingSession = { _, _, _, _ in
+            opened += 1
+            return true
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.borderless],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = NSView(frame: window.contentLayoutRect)
+        window.contentView = view
+        let event = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown, location: NSPoint(x: 5, y: 5), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: 1))
+        let item = NSDraggingItem(pasteboardWriter: NSPasteboardItem())
+        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(TerminalWindowController.beginDraggingSession(view, [item], event, Source()))
+        XCTAssertFalse(
+            TerminalWindowController.beginDraggingSession(NSView(), [item], event, Source()), "no window")
+        XCTAssertEqual(opened, 0)
+    }
+}

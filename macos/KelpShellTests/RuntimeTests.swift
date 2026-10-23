@@ -46,6 +46,7 @@ final class RuntimeTests: XCTestCase {
         }
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
         runtime.pushSystemState()
+        runtime.silenceForTests()
         let controller = runtime.openWindow(contentSize: NSSize(width: 480, height: 320))
         if controller == nil {
             runtime.shutdown()
