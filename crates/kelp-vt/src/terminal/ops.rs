@@ -1135,14 +1135,22 @@ impl State {
 
     // ---------------------------------------------------------------- 擦除和插入
 
-    /// EL；`selective` 是 DECSEL（`CSI ? K`）。
+    /// EL；`selective` 是 DECSEL（`CSI ? K`）。按要不要跳过受保护的格子分成两份（const 泛型），
+    /// 不看保护的那份里没有保护的分支。
     pub(crate) fn erase_line(&mut self, mode: Erase, selective: bool) {
+        if self.screen().erase_skips_protected(selective) {
+            self.erase_line_impl::<true>(mode);
+        } else {
+            self.erase_line_impl::<false>(mode);
+        }
+    }
+
+    fn erase_line_impl<const PROTECT: bool>(&mut self, mode: Erase) {
         let cols = self.cols_usize();
         let blank = self.blank();
         let screen = self.screen_mut();
         let (x, y) = (screen.cursor.x as usize, screen.cursor.y);
         screen.cursor.pending_wrap = false;
-        let protect = screen.erase_skips_protected(selective);
         let mut r = screen.row_mut(y);
         match mode {
             Erase::Below => {
@@ -1151,7 +1159,7 @@ impl State {
                 } else {
                     x
                 };
-                r.erase(from, cols, blank, protect);
+                r.erase(from, cols, blank, PROTECT);
                 self.reset_wrap(y);
             }
             Erase::Above => {
@@ -1160,33 +1168,40 @@ impl State {
                 } else {
                     x + 1
                 };
-                r.erase(0, to.min(cols), blank, protect);
+                r.erase(0, to.min(cols), blank, PROTECT);
             }
             Erase::All | Erase::Scrollback => {
-                r.erase(0, cols, blank, protect);
+                r.erase(0, cols, blank, PROTECT);
                 self.reset_wrap(y);
             }
         }
     }
 
-    /// ED；`selective` 是 DECSED（`CSI ? J`）。ED 3 不看保护。
+    /// ED；`selective` 是 DECSED（`CSI ? J`）。ED 3 不看保护。同 [`Self::erase_line`] 分成两份。
     pub(crate) fn erase_display(&mut self, mode: Erase, selective: bool) {
+        if self.screen().erase_skips_protected(selective) {
+            self.erase_display_impl::<true>(mode);
+        } else {
+            self.erase_display_impl::<false>(mode);
+        }
+    }
+
+    fn erase_display_impl<const PROTECT: bool>(&mut self, mode: Erase) {
         let (cols, rows) = (self.cols_usize(), self.rows);
         let blank = self.blank();
-        let protect = self.screen().erase_skips_protected(selective);
         match mode {
             Erase::Below => {
-                self.erase_line(Erase::Below, selective);
+                self.erase_line_impl::<PROTECT>(Erase::Below);
                 let y = self.screen().cursor.y;
                 for row in y + 1..rows {
-                    self.clear_screen_row(row, cols, blank, protect);
+                    self.clear_screen_row(row, cols, blank, PROTECT);
                 }
             }
             Erase::Above => {
-                self.erase_line(Erase::Above, selective);
+                self.erase_line_impl::<PROTECT>(Erase::Above);
                 let y = self.screen().cursor.y;
                 for row in 0..y {
-                    self.clear_screen_row(row, cols, blank, protect);
+                    self.clear_screen_row(row, cols, blank, PROTECT);
                 }
             }
             Erase::All => {
@@ -1219,7 +1234,7 @@ impl State {
                         None => (cursor.x, cursor.y) = (0, 0),
                     }
                 }
-                self.clear_active(blank, protect);
+                self.clear_active(blank, PROTECT);
             }
             Erase::Scrollback => {
                 let (alt, cell_px) = (self.alt_active, self.cell_px);

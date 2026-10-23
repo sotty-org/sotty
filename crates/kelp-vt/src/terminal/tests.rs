@@ -4941,6 +4941,11 @@ fn character_protection() {
             "",
             "DECSCA 的参数无效时忽略",
         ),
+        (
+            "\x1bV中\x1bW\x1b[1;2H\x1b[X",
+            "",
+            "ECH 从宽字符的右半格开始，受保护的宽字符也两格都清",
+        ),
     ] {
         let mut t = term();
         replies(&mut t, input);
@@ -4949,6 +4954,24 @@ fn character_protection() {
     let mut t = term();
     replies(&mut t, "a\x1b[1\"qb\x1b[0\"qc\x1bVd\x1bWe");
     assert_eq!(t.row_protected(0)[..5], [false, true, false, true, false]);
+    // DECSED 清光标下面的行时只清没受保护的格子，行的属性留着：第 1 行还是软换行，第 2 行还是续行
+    // （libghostty 的 clearRows）。光标所在的第 0 行走 EL，软换行照常去掉。
+    let mut t = term();
+    replies(
+        &mut t,
+        &format!("\x1b[1\"q\n{}\x1b[H\x1b[?J", "x".repeat(25)),
+    );
+    assert!(
+        snap(&mut t).rows[1]
+            .flags
+            .contains(kelp_core::RowFlags::WRAPPED)
+    );
+    let row = t.st.screen().row_index(2);
+    assert!(
+        t.st.screen().pages.tail().rows[row]
+            .flags
+            .contains(crate::storage::RowFlags::WRAP_CONT)
+    );
 }
 
 /// XTSAVE、XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`），照 libghostty（kelp-vt-difftest 的 decrqm.rs 对照）。

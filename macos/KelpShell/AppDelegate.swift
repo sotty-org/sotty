@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let launchFailure { fail(launchFailure) }
         guard let runtime else { return }
         runtime.pushSystemState()
-        guard let controller = runtime.openWindow(contentSize: NSSize(width: 1000, height: 640))
+        guard let controller = runtime.openWindow(contentSize: Runtime.defaultContentSize)
         else {
             fail("Kelp couldn't create its window. See the log for details.")
         }

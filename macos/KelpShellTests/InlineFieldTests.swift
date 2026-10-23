@@ -94,6 +94,7 @@ final class InlineFieldTests: XCTestCase {
     func testStartsWithEverythingSelected() throws {
         let edit = try start("zsh")
         XCTAssertEqual(editorText, "zsh")
+        XCTAssertEqual(field?.accessibilityLabel(), "Tab Name")
         XCTAssertEqual((field?.currentEditor() as? NSTextView)?.selectedRange(), NSRange(location: 0, length: 3))
         XCTAssertTrue(edit.isEditing)
     }

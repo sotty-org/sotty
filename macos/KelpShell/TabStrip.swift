@@ -1,0 +1,393 @@
+// 顶部的 tab 条（KELP_CHROME_NATIVE，tab 在顶部时放进 toolbar，docs/design/macos-shell.md §3.6 4a-3）：
+// 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键经 TabActions 交给 Rust。
+// 不当第一响应者：点了 tab 以后键盘还在终端里。在格子上按下再拖动是拖窗口：只有一个 tab 时格子占满
+// 整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成多个 tab 时拖动是排序）。pane 拖到 tab 条上
+// 松手变成新 tab（4a-6，PaneDrag.swift），插入的位置画一条竖线。
+
+import AppKit
+
+/// 顶部的 tab 条。toolbar 里只给宽度的下限、不给想要的宽度：toolbar 就把它当成能伸缩的 item，填满
+/// 红绿灯和 New Tab 之间（【实测】给了想要的宽度时整个被挤进溢出菜单）。格子等宽铺满；每格不到
+/// cellMinWidth 时按这个宽度排，横向滚动。
+@MainActor
+final class TabStrip: NSView {
+    /// 格子的最小宽度（点）。
+    static let cellMinWidth: CGFloat = 100
+
+    var actions = TabActions()
+    /// 在格子上按下再拖动时拖窗口，参数是那次按下的事件。测试换成记录调用：真的拖窗口要等真的松开。
+    var dragWindow: @MainActor (NSEvent) -> Void = { $0.window?.performDrag(with: $0) }
+    /// 现在的格子，从左到右，和快照的顺序一样。
+    private(set) var cells: [TabStripCell] = []
+    private(set) var snapshot = TabSnapshot.empty
+    let scrollView = TabStripScrollView()
+    private let content = TabStripContent()
+    /// pane 拖过来时插入的位置。不拖时藏着。
+    let dropIndicator = TabStripDropIndicator()
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 120, height: 28))
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            heightAnchor.constraint(equalToConstant: 28),
+        ])
+        scrollView.frame = bounds
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.drawsBackground = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.hasVerticalScroller = false
+        scrollView.verticalScrollElasticity = .none
+        scrollView.documentView = content
+        addSubview(scrollView)
+        dropIndicator.isHidden = true
+        content.addSubview(dropIndicator)
+        registerForDraggedTypes([PaneDrag.type])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.tabGroup)
+        setAccessibilityLabel("Tabs")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func accessibilityChildren() -> [Any]? { cells }
+
+    /// 活动 tab 在快照里的位置。
+    private var activeIndex: Int?
+
+    /// TABS_CHANGED：整份替换。同一个 id 的格子留着（悬停、spinner 不断）。活动 tab 换了、或者它的
+    /// 位置变了（前面的 tab 关了）时滚进视野；只改了标题、状态时不动，用户手动滚开的视野留着。
+    func show(_ new: TabSnapshot) {
+        let index = new.tabs.firstIndex { $0.id == new.active }
+        let activeMoved = new.active != snapshot.active || index != activeIndex
+        snapshot = new
+        activeIndex = index
+        let previous = cells
+        var old = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        cells = new.tabs.map { tab in
+            let cell = old.removeValue(forKey: tab.id) ?? makeCell(tab.id)
+            cell.update(tab, active: tab.id == new.active)
+            return cell
+        }
+        // 按引用找没复用的：快照里 id 重复时，同一个 id 的第二格不在 old 里。
+        let kept = Set(cells.map(ObjectIdentifier.init))
+        for cell in previous where !kept.contains(ObjectIdentifier(cell)) {
+            cell.removeFromSuperview()
+        }
+        for cell in cells where cell.superview == nil {
+            content.addSubview(cell, positioned: .below, relativeTo: dropIndicator)
+        }
+        needsLayout = true
+        if activeMoved { scrollActiveIntoView() }
+    }
+
+    private func makeCell(_ id: UInt64) -> TabStripCell {
+        TabStripCell(
+            id: id,
+            select: { [weak self] in self?.actions.select($0) },
+            close: { [weak self] in self?.actions.close($0) },
+            drag: { [weak self] in self?.dragWindow($0) })
+    }
+
+    /// 活动 tab 那一格完整地露出来。
+    func scrollActiveIntoView() {
+        layoutSubtreeIfNeeded()
+        revealActive()
+    }
+
+    private func revealActive() {
+        guard let cell = cells.first(where: \.active) else { return }
+        cell.scrollToVisible(cell.bounds)
+    }
+
+    /// 上一次排格子时的宽度：变了（窗口变窄）时活动 tab 别被挤到视野外。
+    private var laidOutWidth: CGFloat = 0
+
+    override func layout() {
+        super.layout()
+        let count = CGFloat(cells.count)
+        let width = count == 0 ? 0 : max(Self.cellMinWidth, (bounds.width / count).rounded(.down))
+        content.frame = NSRect(
+            x: 0, y: 0, width: max(bounds.width, width * count), height: bounds.height)
+        for (index, cell) in cells.enumerated() {
+            cell.frame = NSRect(x: CGFloat(index) * width, y: 0, width: width, height: bounds.height)
+        }
+        if bounds.width != laidOutWidth {
+            laidOutWidth = bounds.width
+            revealActive()
+        }
+    }
+}
+
+// MARK: pane 拖进来
+
+extension TabStrip {
+    /// 落点插到哪一格（按最后一份快照，0...n）：中线在落点左边的格子有几个。x 是 content 的坐标。
+    func dropIndex(at x: CGFloat) -> Int {
+        cells.filter { $0.frame.midX < x }.count
+    }
+
+    private func dropIndex(_ info: NSDraggingInfo) -> Int {
+        dropIndex(at: scrollView.documentView?.convert(info.draggingLocation, from: nil).x ?? 0)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard PaneDrag.pane(in: sender) != nil else {
+            dropIndicator.isHidden = true
+            return []
+        }
+        showDropIndicator(at: dropIndex(sender))
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dropIndicator.isHidden = true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropIndicator.isHidden = true
+        guard let (pane, from) = PaneDrag.pane(in: sender) else { return false }
+        actions.movePane(pane, dropIndex(sender), from)
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        dropIndicator.isHidden = true
+    }
+
+    /// 竖线画在第 index 格的左边，index 是格数时画在最后一格的右边。
+    func showDropIndicator(at index: Int) {
+        let x =
+            index < cells.count ? cells[index].frame.minX : (cells.last?.frame.maxX ?? 0)
+        let width = TabStripDropIndicator.width
+        dropIndicator.frame = NSRect(
+            x: x - width / 2, y: 4, width: width, height: max(0, bounds.height - 8))
+        dropIndicator.isHidden = false
+    }
+}
+
+/// 插入位置的竖线。
+final class TabStripDropIndicator: NSView {
+    static let width: CGFloat = 2
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: Self.width / 2, yRadius: Self.width / 2).fill()
+    }
+}
+
+/// tab 条的滚动区。滚轮（不是触控板）上下滚也横着滚：鼠标没有横向滚轮。
+@MainActor
+final class TabStripScrollView: NSScrollView {
+    override func scrollWheel(with event: NSEvent) {
+        guard !event.hasPreciseScrollingDeltas, event.scrollingDeltaX == 0, event.scrollingDeltaY != 0,
+            let document = documentView
+        else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // 一格滚轮按一行算（和 NSScrollView 默认的 verticalLineScroll 一样）。
+        let maxX = max(0, document.frame.width - contentView.bounds.width)
+        var origin = contentView.bounds.origin
+        origin.x = min(maxX, max(0, origin.x - event.scrollingDeltaY * lineScroll))
+        contentView.scroll(to: origin)
+        reflectScrolledClipView(contentView)
+    }
+}
+
+/// 格子的容器（滚动区的 document view）。原点在左上角；空的地方可以拖窗口。
+final class TabStripContent: NSView {
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }
+}
+
+/// tab 条上的一格：× 在左边（悬停和活动时显示），状态图标加标题居中，Idle 时没有图标、标题用那块
+/// 地方。VoiceOver 读整格：label 是标题加状态（TabAccessibility.swift），value 是选没选中。
+@MainActor
+final class TabStripCell: NSView {
+    static let closeSide: CGFloat = 16
+    /// 左右各留的宽度：左边放 ×，右边空出同样宽，标题才是真的居中。
+    static let inset: CGFloat = 6 + closeSide + 4
+    static let iconGap: CGFloat = 4
+    /// 按下以后移动超过这么远（点）才拖窗口，点击时手抖不算。【推断】AppKit 没有公开的拖动阈值，
+    /// 取 4 点。
+    static let dragThreshold: CGFloat = 4
+
+    let id: UInt64
+    let icon = TabStatusIcon()
+    let title = NSTextField(labelWithString: "")
+    let closeButton: NSButton
+    private(set) var active = false
+    private(set) var exited = false
+    private(set) var hovering = false {
+        didSet { if hovering != oldValue { refresh() } }
+    }
+    private let select: @MainActor (UInt64) -> Void
+    private let close: @MainActor (UInt64) -> Void
+    private let drag: @MainActor (NSEvent) -> Void
+    private var tracking: NSTrackingArea?
+    /// 这次按下的事件，拖窗口时交出去；拖过一次或者松开以后清掉。
+    private var pressed: NSEvent?
+
+    init(
+        id: UInt64, select: @escaping @MainActor (UInt64) -> Void,
+        close: @escaping @MainActor (UInt64) -> Void, drag: @escaping @MainActor (NSEvent) -> Void
+    ) {
+        self.id = id
+        self.select = select
+        self.close = close
+        self.drag = drag
+        let image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab")?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        closeButton = NSButton(image: image ?? NSImage(), target: nil, action: nil)
+        super.init(frame: NSRect(x: 0, y: 0, width: 160, height: 28))
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked(_:))
+        closeButton.isBordered = false
+        closeButton.refusesFirstResponder = true
+        closeButton.toolTip = "Close Tab"
+        closeButton.setAccessibilityLabel("Close Tab")
+        closeButton.contentTintColor = .secondaryLabelColor
+        title.lineBreakMode = .byTruncatingTail
+        title.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        title.alignment = .center
+        title.setAccessibilityElement(false)
+        for view in [icon, title, closeButton] as [NSView] {
+            addSubview(view)
+        }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        setAccessibilitySubrole(.tabButtonSubrole)
+        setAccessibilityCustomActions([
+            NSAccessibilityCustomAction(name: "Close Tab") { [weak self] in
+                guard let self else { return false }
+                self.close(self.id)
+                return true
+            }
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func update(_ tab: TabItem, active: Bool) {
+        self.active = active
+        exited = tab.exited
+        title.stringValue = tab.title
+        icon.status = tab.status
+        icon.tooltip = tab.tooltip
+        icon.isHidden = tab.status == nil
+        // 状态接在 label 后面（TabAccessibility.swift）；value 是 radio 的选中状态，NSNumber 的 YES、NO
+        // （NSAccessibilityRadioButton 要求的），变了发 .valueChanged，第一次设不发。
+        Accessibility.setLabel(tab.accessibilityLabel, of: self)
+        setAccessibilitySelected(active)
+        let selected = NSNumber(value: active)
+        let old = accessibilityValue() as? NSNumber
+        if old != selected {
+            setAccessibilityValue(selected)
+            if old != nil { Accessibility.post(self, .valueChanged, nil) }
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        closeButton.isHidden = !(hovering || active)
+        title.textColor =
+            exited ? .tertiaryLabelColor : active ? .labelColor : .secondaryLabelColor
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        let side = Self.closeSide
+        closeButton.frame = NSRect(x: 6, y: (bounds.height - side) / 2, width: side, height: side)
+        let room = max(0, bounds.width - 2 * Self.inset)
+        let iconWidth = icon.isHidden ? 0 : TabStatusIcon.side + Self.iconGap
+        let titleWidth = min(title.intrinsicContentSize.width, max(0, room - iconWidth))
+        let titleHeight = title.intrinsicContentSize.height
+        var x = Self.inset + (room - iconWidth - titleWidth) / 2
+        icon.frame = NSRect(
+            x: x, y: (bounds.height - TabStatusIcon.side) / 2, width: TabStatusIcon.side,
+            height: TabStatusIcon.side)
+        x += iconWidth
+        title.frame = NSRect(
+            x: x, y: (bounds.height - titleHeight) / 2, width: titleWidth, height: titleHeight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let fill: NSColor? =
+            active ? .quaternaryLabelColor : hovering ? .quaternaryLabelColor.withAlphaComponent(0.5) : nil
+        guard let fill else { return }
+        fill.setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 2), xRadius: 6, yRadius: 6).fill()
+    }
+
+    // MARK: 鼠标
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { false }
+    /// 窗口不在前面时点 tab 也直接切过去。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 按下就选 tab。双击不缩放窗口（留给以后的改名）。
+    override func mouseDown(with event: NSEvent) {
+        pressed = event
+        select(id)
+    }
+
+    /// 拖过阈值时拖窗口，交出按下时的事件：窗口从按下的那一点跟着指针走。
+    override func mouseDragged(with event: NSEvent) {
+        guard let pressed,
+            hypot(
+                event.locationInWindow.x - pressed.locationInWindow.x,
+                event.locationInWindow.y - pressed.locationInWindow.y) >= Self.dragThreshold
+        else { return }
+        self.pressed = nil
+        drag(pressed)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pressed = nil
+    }
+
+    /// 中键关 tab，松开时在这一格里才算。
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil))
+        else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        close(id)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber != 2 { super.otherMouseDown(with: event) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func accessibilityPerformPress() -> Bool {
+        select(id)
+        return true
+    }
+
+    @objc private func closeClicked(_ sender: Any?) {
+        close(id)
+    }
+}

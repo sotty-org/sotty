@@ -12,7 +12,8 @@ pub type CoreFactory = Box<dyn Fn(&TermConfig) -> Box<dyn TerminalCore>>;
 
 /// 用户配置 → 渲染器配置。
 pub fn render_config(config: &Config) -> RenderConfig {
-    RenderConfig {
+    #[cfg_attr(not(feature = "frame-stats"), allow(unused_mut))]
+    let mut render = RenderConfig {
         font: FontConfig {
             family: config.font.family.clone(),
             size_pt: config.font.size,
@@ -25,7 +26,18 @@ pub fn render_config(config: &Config) -> RenderConfig {
         bold_is_bright: config.text.bold_is_bright,
         background_opacity: config.window.background_opacity,
         ..Default::default()
+    };
+    // 真窗口测量对照 desired_maximum_frame_latency（experiments/frame-bench）。正式构建不读。
+    #[cfg(feature = "frame-stats")]
+    if let Some(n) = std::env::var("KELP_BENCH_FRAME_LATENCY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=3).contains(n))
+    {
+        log::info!("frame-bench: frame latency {n}");
+        render.frame_latency = n;
     }
+    render
 }
 
 pub fn term_config(
@@ -89,5 +101,39 @@ mod tests {
     fn the_renderer_gets_the_padding_session_lays_out_with() {
         let c = crate::config::Config::default();
         assert_eq!(render_config(&c).padding, kelp_render::DEFAULT_PADDING);
+    }
+
+    /// KELP_BENCH_FRAME_LATENCY 只在 frame-stats 构建里读：带着它在子进程里跑下面那个 ignored 的
+    /// 测试（不在测试进程里 set_var）。
+    #[test]
+    fn the_bench_frame_latency_is_read_only_with_frame_stats() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "setup::tests::bench_frame_latency_in_child"])
+            .args(["--ignored", "--test-threads=1"])
+            .env("KELP_BENCH_FRAME_LATENCY", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "the_bench_frame_latency_is_read_only_with_frame_stats 在子进程里跑它"]
+    fn bench_frame_latency_in_child() {
+        let want = if cfg!(feature = "frame-stats") {
+            1
+        } else {
+            RenderConfig::default().frame_latency
+        };
+        assert_ne!(
+            RenderConfig::default().frame_latency,
+            1,
+            "默认值要和测试用的 1 不同"
+        );
+        assert_eq!(render_config(&Config::default()).frame_latency, want);
     }
 }

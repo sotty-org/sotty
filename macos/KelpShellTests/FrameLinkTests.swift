@@ -158,3 +158,26 @@ final class FrameLinkTests: XCTestCase {
         XCTAssertEqual(frames.count, 0)
     }
 }
+
+/// KelpDisplayLink 的几种写法：没写时开；`defaults write -bool` 的数字和启动参数进来的字符串都能关掉。
+/// 只用注册域（内存里），不往 ~/Library 写。
+@MainActor
+final class DisplayLinkSettingTests: XCTestCase {
+    func setting(_ value: Any?) -> Bool {
+        let defaults = UserDefaults(suiteName: "kelp.tests.\(UUID().uuidString)")!
+        if let value {
+            defaults.register(defaults: ["KelpDisplayLink": value])
+        }
+        return TerminalWindowController.displayLinkSetting(defaults)
+    }
+
+    func testTheSettingReadsNumbersAndLaunchArgumentStrings() {
+        XCTAssertTrue(setting(nil))
+        XCTAssertFalse(setting(false))
+        XCTAssertTrue(setting(true))
+        for off in ["NO", "0", "false"] {
+            XCTAssertFalse(setting(off), off)
+        }
+        XCTAssertTrue(setting("YES"))
+    }
+}

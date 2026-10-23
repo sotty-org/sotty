@@ -263,6 +263,7 @@ pub struct App {
 #[derive(Default)]
 struct MenuState {
     tab_count: Cell<usize>,
+    pane_count: Cell<usize>,
     tabs_on_side: Cell<bool>,
     sidebar_shown: Cell<bool>,
     full_screen: Cell<bool>,
@@ -298,6 +299,10 @@ impl CommandState for MenuState {
 
     fn can_open_tab(&self) -> bool {
         true
+    }
+
+    fn pane_count(&self) -> usize {
+        self.pane_count.get()
     }
 
     fn has_selection(&self) -> bool {
@@ -536,6 +541,7 @@ impl App {
             .session
             .command_state(self.window.as_ref().map(|w| w.id));
         self.menu_state.tab_count.set(state.tab_count());
+        self.menu_state.pane_count.set(state.pane_count());
         self.menu_state.tabs_on_side.set(state.tabs_on_side());
         self.menu_state.sidebar_shown.set(state.sidebar_shown());
         self.menu_state.full_screen.set(state.is_full_screen());
@@ -721,6 +727,7 @@ impl App {
                 CursorShape::Pointer => CursorIcon::Pointer,
                 CursorShape::ColResize => CursorIcon::ColResize,
                 CursorShape::RowResize => CursorIcon::RowResize,
+                CursorShape::OpenHand => CursorIcon::Grab,
             }),
             WindowEffect::SetImeRect(area) => w.window.set_ime_cursor_area(
                 LogicalPosition::new(area.x, area.y),
@@ -835,7 +842,8 @@ impl App {
             // 原生 tab 栏的效果，Drawn 时 Session 不发。
             WindowEffect::TabsChanged { .. }
             | WindowEffect::TabLayoutChanged(_)
-            | WindowEffect::BeginTabRename(_) => {}
+            | WindowEffect::BeginTabRename(_)
+            | WindowEffect::BeginPaneDrag { .. } => {}
             // 只有一个窗口时 Session 发 Quit，不发这个。
             WindowEffect::Close => debug!("close window ignored"),
         }
