@@ -1,8 +1,23 @@
 # 滚动缓冲搜索：内核部分（S1）
 
-状态：方案，没写代码。依据 `docs/design/direction.md` 的 S1：kelp-vt 在 grid 加 scrollback 里找文本（锁内调，返回匹配位置）；appcore 管高亮和跳转；Swift 用原生查找栏。
+状态：内核部分已实现（`crates/kelp-vt/src/terminal/search.rs`，接口在 `crates/kelp-core/src/search.rs`）。appcore 的高亮和跳转、Swift 查找栏还没做。依据 `docs/design/direction.md` 的 S1：kelp-vt 在 grid 加 scrollback 里找文本（锁内调，返回匹配位置）；appcore 管高亮和跳转；Swift 用原生查找栏。
 
-标注：【事实】查过代码；【推断】没验证；【待定】需要 orchestrator 拍板。
+标注：【事实】查过代码或测过；【推断】没验证。
+
+## 0. 已定（orchestrator，2026-10-23）
+
+1. trait 形状照 §2；kelp-core 另加 `Viewport.top`、`ViewportScroll::Reveal(u64)`、`SelectOp::Span`。
+2. v1 不做正则，只做字面量加大小写开关。
+3. 匹配只在簇的边界开始和结束。
+4. 每次调用最多 256 个匹配，appcore 总数上限 1000。每次持锁 ≤5 ms，照 §4 的实测定。
+5. 关掉查找栏时，把当前匹配设成选区（macOS 的习惯，关了能直接 ⌘C）。
+6. winit 版退休（kelp-app、kelp-platform、kelp-settings-ui 删掉），查找栏只做 Swift 原生的一套，appcore 不为 Drawn 画查找 UI。alacritty 后端还在，用默认实现（不支持搜索）。
+
+写代码时相对方案改了三处。前两处 orchestrator 已经同意，第三处待审：
+
+- `search_space` 多一个 `&SearchQuery` 参数，`active_top` 改名 `live_from`。"哪些匹配还可能被新输出改到"和查询串的长度有关：活动区一变，起点在历史里、跨进活动区的匹配也会变，要往回退几行取决于查询串够得着几行（§5）。
+- 匹配可以重叠（"aaa" 里有两处 "aa"），和 Ghostty 一样。不重叠的话，一处匹配算不算要看它前面整条逻辑行上的匹配怎么排，分块扫就得从逻辑行的开头扫起，压缩过的 JSON 这种几万行的长行每块都要从头扫。
+- 每次调用的工作量由内核按预算限住，不再由调用方按"每块 2000 行"切。实测每块 2000 行时，ASCII 最多 2.3 ms，每格都是多码点的簇时最多 77 ms（§4）：同样的行数，内容不同，耗时能差 40 倍，调用方估不准。预算到了就扫完当前行、返回 `next`，和匹配数上限走同一个出口，接口不用改。查询串超过 4096 个字符时什么都不匹配，因为往后多读的行数和 KMP 表都正比于它。
 
 ## 1. 参照：Ghostty 怎么做
 
@@ -13,71 +28,70 @@
 - 单独一个搜索线程，持锁只拷数据，每次大约一页，24 ms 刷新一次（Thread.zig:43）。
 - 尺寸一变，整个搜索重来（screen.zig:212 `resetIfDimensionsChanged`）。修剪掉的页惰性删掉。历史行当作不可变，有新输出只重搜活动区。
 
-Kelp 取的：软换行可以跨行匹配、历史行不重搜、尺寸变了就重来。不取的：单独拷数据（我们的公平锁可以分块持锁，不用拷）、匹配到簇的一部分。
+Kelp 取的：软换行可以跨行匹配、历史行不重搜、尺寸变了就重来、匹配可以重叠。不取的：单独拷数据（我们的公平锁可以分块持锁，不用拷）、匹配到簇的一部分。
 
-## 2. 接口：kelp-core trait 方法，带默认实现
+## 2. 接口
 
-【事实】appcore 拿到的是 `Arc<FairMutex<Box<dyn TerminalCore>>>`（pane.rs:20），所以搜索必须是 trait 方法。alacritty 后端和 FakeCore 用默认实现（"不支持搜索"），查找栏这时灰掉。
+appcore 拿到的是 `Arc<FairMutex<Box<dyn TerminalCore>>>`（pane.rs:20），所以搜索是 trait 方法，带默认实现：alacritty 后端和 FakeCore 返回"不支持"，查找栏这时不显示。
 
 内核**不存搜索状态**，每次调用都是无状态的分块扫描。结果、当前项、增量重搜都归 appcore。
 
 ```rust
-/// 网格里的位置：稳定行号 + 列。行号在两次布局变化之间不变，见 §5。
-pub struct GridPos { pub row: u64, pub col: u16 }
-
-/// 一处匹配，两端都包含。宽字符的匹配包含它的右半格。
-pub struct SearchMatch { pub start: GridPos, pub end: GridPos }
-
+pub struct GridPos { pub row: u64, pub col: u16 }          // 稳定行号 + 列
+pub struct SearchMatch { pub start: GridPos, pub end: GridPos } // 两端都包含
 #[non_exhaustive]
 pub struct SearchQuery<'a> { pub text: &'a str, pub case_sensitive: bool }
-
-/// 当前屏幕可以搜的范围。
-pub struct SearchSpace {
-    pub layout: u64,      // 布局代号，变了以后旧的行号全部作废
-    pub first: u64,       // 最老一行
-    pub active_top: u64,  // 活动区第一行；比它小的是历史，内容不再变
-    pub end: u64,         // 最新一行 + 1
-}
-
-pub enum FindOutcome {
-    /// 扫完了请求的范围；或者匹配数到了上限，`next` 是下次从哪一行接着扫。
-    Done { next: Option<u64> },
-    /// `layout` 和当前的不一样，调用方要从 `search_space` 重新开始。
-    Stale,
-}
+pub struct SearchSpace { pub layout: u64, pub first: u64, pub live_from: u64, pub end: u64 }
+pub enum FindOutcome { Done { next: Option<u64> }, Stale }
 
 trait TerminalCore {
-    fn search_space(&self) -> Option<SearchSpace> { None }
-    /// 找出起点落在 `rows` 里的匹配，追加到 `out`，最多追加 `max_matches` 个。
-    fn find(&self, q: &SearchQuery, layout: u64, rows: Range<u64>,
+    fn search_space(&self, query: &SearchQuery) -> Option<SearchSpace> { None }
+    fn find(&self, query: &SearchQuery, layout: u64, rows: Range<u64>,
             max_matches: usize, out: &mut Vec<SearchMatch>) -> FindOutcome { FindOutcome::Stale }
 }
 ```
 
-- **按起点所在的行划分**：内核为了跨软换行匹配，会往前、往后读完 `rows` 两端所在的逻辑行，但只报告起点在 `rows` 里的匹配。所以相邻的分块不会重复报，也不会漏报。顺序（从新往旧、还是从视口往外）由 appcore 定。
-- 一条逻辑行最多往外读 `LINE_MAX_ROWS`（64K 行，和选行用同一个上限）。比这还长的折行，跨过这个边界的匹配会漏掉，文档里写明。
+- **按起点所在的行划分**：只报告起点在 `rows` 里的匹配，为了读完跨软换行的匹配会往后多读几行。相邻的块不会重复报，也不会漏报；怎么分块结果都一样（性质测试 `chunked_find_equals_one_pass`）。从新往旧还是从视口往外扫，由 appcore 定。
+- 往后多读的行数有上限：软换行的行每行至少出 `cols / 2` 个字符，`m` 个字符的查询最多跨 `m / (cols / 2) + 1` 行（`span_rows`）。所以几万行的长折行不会让一块的工作量失控，也不需要"逻辑行最多读多少行"的上限。
+- **每次调用的上限**：报满 `max_matches` 个匹配，或者工作量到了预算（§4），扫完当前这一行就停，返回 `next = 下一行`。所以调用方可以直接把整个范围传进来，跟着 `next` 接着调，最多多报一行里的匹配（一行最多 `cols` 个）。
+- `layout` 和当前的不一样时返回 `Stale`，什么都不做。
 - 正则以后加进 `SearchQuery`（所以标 `non_exhaustive`），不用改方法签名。
 
-## 3. 入参和匹配规则
+## 3. 匹配规则
 
-- **字面量**，加一个大小写开关。不区分大小写时，ASCII 走快路径；其他字符逐个用 `char::to_lowercase` 比较（ß、İ 这类长度会变的字符照 Rust 的规则）。不做 Unicode 归一化（NFC 和 NFD 当成不同的串），也不做全角半角合一。
-- **只在簇的边界开始和结束**：一格是一个簇（grapheme cluster），匹配不会切开 emoji ZWJ 序列，也不会切开带组合符的字符。这一条和 Ghostty 不同。
-- **宽字符**算一个簇，位置记在左半格。spacer（右半格、行尾的 spacer head）不参与匹配。
-- **软换行**：前后两行接起来匹配，中间不加任何东西。**硬换行**：不跨，查询里的 `\n` 不会匹配到任何东西。
-- **空白**：没写过的格子当空格；逻辑行行尾的空白不参与匹配（不然搜空格会匹配到满屏的空白）。
-- 空查询返回 `Done { next: None }`，不报匹配。
+- **字面量**，加一个大小写开关。不区分大小写时，两边逐个字符用 `char::to_lowercase`（ASCII 走快路径），不是完整的 case folding：`ß` 不等于 `ss`。不做 Unicode 归一化（NFC 和 NFD 当成不同的串），也不做全角半角合一。
+- **只在簇的边界开始和结束**：一格是一个簇（首码点加 grapheme 表里的其余码点），匹配不会切开 emoji ZWJ 序列，也不会切开带组合符的字符。这一条和 Ghostty 不同。
+- **宽字符**算一个簇，起点记在左半格，落在宽字符上的终点记在右半格。spacer（右半格、行尾的 spacer head）不出字符。
+- **软换行**：前后两行接起来，中间不加任何东西。**硬换行**：不跨，查询里的 `\n` 不会匹配到任何东西。
+- **空白**：没写过的格子和写过的空格都算空格；硬换行的行尾空白不出字符（不然搜空格会匹配到满屏的空白），软换行的行尾空白照出。
+- 空查询不报匹配。
+- 算法是 KMP，查询串多长都是线性的。
 
-**正则的代价**（建议 v1 不做，等有人要再加）：
+**正则的代价**（v1 不做）：
 
-- 依赖：【事实】`regex` 1.13 已经在 app 的依赖树里（经 env_logger → env_filter），许可是 MIT/Apache，加给 kelp-vt 不会多出新的第三方代码，但会多一条依赖边，kelp-vt 的编译时间要加上 regex 的编译。
-- 实现：要把每条逻辑行拼成 `String`，再加一张"字节偏移 → 列"的表。字面量也需要这张表，所以这部分是共用的，加正则时不用返工。
-- 风险：【推断，据 regex crate 的文档，这次没查】regex crate 保证线性时间，但 `.*` 这类模式会让一条长逻辑行整行匹配，高亮也就整片铺满。另外，对用户输入的每个字符都要重新编译一次。
+- 依赖：【事实】`regex` 1.13 已经在 app 的依赖树里（经 env_logger → env_filter），许可 MIT/Apache，加给 kelp-vt 不多出新的第三方代码，但 kelp-vt 的编译时间要加上 regex。
+- 实现：现在是逐格出字符的流式 KMP，加正则要改成按块拼 `String` 加"字节偏移 → 格"的表，`span_rows` 那样的跨行上限也没有了（`.*` 能吃掉整条逻辑行）。
+- 风险：【推断，据 regex crate 的文档，没查】regex crate 保证线性时间，但 `.*` 这类模式会让整条长逻辑行都是匹配，高亮整片铺满；用户每输入一个字符都要重新编译。
 
-## 4. 锁和每次调用的上限
+## 4. 锁和每块的行数
 
-- 在锁内调用，内核不拷数据，也不起线程。每次调用的工作量由 `rows` 的长度和 `max_matches` 共同限定，不按时间限定，这样结果是确定的，测试也能复现。
-- 目标：每次持锁不超过 5 ms。【推断】选词时扫一格大约几 ns；默认 10 MiB 的 scrollback 大约 130 万格，整个扫一遍是毫秒级。所以每块的行数先定在 **2000 行**附近，写好以后用 `examples/search_bench.rs` 实测（最坏情况：300 列、每格都是多码点的簇、不区分大小写、匹配很密）再定，最后定的值写进 trait 的文档。
-- 调用方（appcore）在两块之间放锁，不在主线程上搜。具体放在哪个线程，由 kelp-d9 定。
+- 在锁内调用，内核不拷数据，也不起线程，每次调用只分配查询串大小的 KMP 表和环形缓冲，加上往 `out` 里追加。每次调用的工作量由 `rows` 的长度和 `max_matches` 限定，不按时间限定，结果确定，测试能复现。
+- 目标：每次持锁不超过 5 ms。内核按工作量预算停（`FIND_BUDGET` = 100 万单位：普通格子算 1，非 ASCII 码点加 6，多码点的簇再加 30），权重来自下面第一轮的实测：ASCII 格子约 1.4 ns，宽字符（非 ASCII，要查大小写表）约 12 ns 一个，多码点的簇约 60 ns 一格。【推断】簇慢在 grapheme 旁表的哈希查找，表项多了以后每次都是 cache miss。
+- 【实测】`examples/search_bench.rs`，release，300x50，scrollback 20000 行，每个负载把整个屏幕扫完。`KELP_LOCK_ALL`（1、2 号锁槽都占），loadavg 9.5–11（别的会话在自己的 worktree 里编译，不经过锁），跑 3 遍。每次调用的耗时：
+
+| 负载 | p50 | p99 | max |
+|---|---|---|---|
+| ASCII 日志（行尾补空格），"error" 不分大小写 | 1.4–2.3 ms | 1.4–3.9 ms | 1.5–4.0 ms |
+| 每格多码点簇，每格都匹配，不限匹配数 | 1.7–1.9 ms | 3.2–5.3 ms | 4.4–11.3 ms |
+| 每格多码点簇，没有匹配 | 1.5–2.1 ms | 2.6–14.9 ms | 3.4–35.5 ms |
+| 每格宽字符，每格都匹配，不限匹配数 | 1.5–1.9 ms | 1.9–3.9 ms | 1.9–3.9 ms |
+| 每格多码点簇，每次最多 256 个匹配（实际用法） | 20 µs | 29–139 µs | 0.2–6.3 ms |
+| 一条折成 20000 行的长行 | 34 µs | 41–113 µs | 0.3–1.0 ms |
+
+  p50 都在 2.3 ms 以内。p99 和 max 的大值都出现在负载最高的那几遍里，同一个负载、同样的工作量，三遍之间差好几倍。【推断】是线程被抢占或者落到了能效核上，不是工作量本身；机器空闲时要再量一次。appcore 让搜索线程跑在哪个 QoS 上，会直接影响持锁的时间：utility 级的线程会落到能效核上，持锁时间变长。
+- 对照，第一轮（调用方每块 2000 行，没有预算，loadavg 7–13）：ASCII max 2.3 ms，宽字符 max 4.5 ms，每格多码点簇 max 77 ms。同样的行数，耗时能差 30 多倍，所以改成内核按工作量限。
+
+- appcore 在两块之间放锁，不在主线程上搜。放在哪个线程，由 kelp-d9 定。
 
 ## 5. 位置什么时候失效
 
@@ -85,38 +99,31 @@ trait TerminalCore {
 
 | 事件 | 内核做什么 | appcore 做什么 |
 |---|---|---|
-| resize（行数或列数变了） | `layout` 加一 | 收到 `Stale` 以后整个重搜（Ghostty 也是这么做的） |
-| 切换主屏和 alt screen、RIS | `layout` 加一（两个屏的编号各算各的） | 同上 |
-| 修剪、ED 3、⌘K | 不动 | 扔掉 `row < first` 的匹配 |
-| 新输出 | 不动 | 重搜 `[上次的 active_top, end)`；已经进了历史的行不再重搜 |
+| resize（行数或列数变了） | `layout` 加一 | 收到 `Stale` 以后整个重搜（Ghostty 也这样） |
+| 切换主屏和 alt screen、RIS | `layout` 加一（两个屏的编号各算各的，RIS 从 0 重新编号） | 同上 |
+| 修剪、ED 3、⌘K | 不动 | 扔掉起点 `< first` 的匹配 |
+| 新输出 | 不动 | 扔掉起点 `>=` 上次 `live_from` 的匹配，从上次的 `live_from` 重搜到 `end` |
 
-【待验证】"历史行的文字在两次布局变化之间不会变"：写实现时要把所有会改格子的路径过一遍（带上下边距的滚动、DECSTBM、图片、超链接 GC），做成 `check_invariants` 或者测试。如果有反例，再给那条路径加 `layout` 加一。
+`live_from` 是活动区第一行，再往回退到"能跨进活动区的匹配"最早的起点：上面连着的软换行行，最多退 `span_rows` 行。
+
+【事实，查过代码】历史行里会被新输出改到的只有最后一行：它软换行到活动区时，行尾的 spacer head 会被清成空格（`clear_spacer_head_above`、`split_wrapped_wide`，经 `row_above_mut(0)`）。改到那一格的匹配要么伸进了活动区，要么整行都在匹配里、起点比伸进活动区的还晚，都落在 `live_from` 之后，不用另外处理。其余改格子的路径都只动活动区；resize 里清提示符（`clear_prompt_for_redraw`）会动历史行，但 resize 本来就让 `layout` 加一。
+
+【事实，测过】性质测试 `incremental_rescan_from_live_from_equals_full_rescan`：随机输出（含 ED、EL、ECH、DCH、ICH、IL、DL、DECSTBM、SU、SD、RI、ED 3、DECAWM、IRM、宽字符、组合符），每步按上面的规则增量重搜，结果和整个重搜的一样。随机测试碰不到的两种边界（短查询串在宽行上跨进活动区、长查询串跨几行进活动区），由 `live_from_covers_matches_reaching_into_the_screen` 覆盖。变异检查：去掉往回退、少退一行、`span_rows` 少算一行，都有测试失败。
 
 【推断】只改行数、不改列数的 resize 不会重新编号，以后可以不让 `layout` 加一。v1 先保守处理，每次 resize 都加一。
 
 ## 6. 交给 appcore（kelp-d9）和 Swift 的
 
-内核再补两处，都是 kelp-core 的接口改动：
+kelp-core 另外的三处改动：
 
-1. `Viewport` 加一个字段 `top: u64`，表示视口第一行的稳定行号。appcore 用它把匹配换成视口坐标（`ViewPoint`），交给渲染器画高亮。高亮怎么画（kelp-render.md:360 里留着、还没实现的动态浮层段），由 appcore 和渲染的负责人定，内核不管。
-2. `ViewportScroll` 加一个 `Reveal(u64)`：如果那一行已经在视口里，什么都不做，否则把它滚到视口中间（Ghostty 也是不在视口里才滚，滚到哪个位置没核对）。【事实】`ViewportScroll` 没有标 `non_exhaustive`，穷举匹配它的有两处：kelp-vt（terminal/mod.rs:295）和 kelp-term 的 alacritty 后端（alacritty/mod.rs:478），加 variant 时一起改。alacritty 那边可以先什么都不做。
+1. `Viewport.top: u64`：视口第一行的稳定行号。appcore 用它把匹配换成视口坐标（`ViewPoint`），交给渲染器画高亮。高亮怎么画（kelp-render.md:360 里留着、还没实现的动态浮层段），由 appcore 和渲染的负责人定。不支持搜索的内核填 0。
+2. `ViewportScroll::Reveal(u64)`：那一行已经在视口里就不动，否则把它滚到视口中间，到头就停在头上；活动区里的行回到底部。alt screen 上不动（alt screen 没有 scrollback）。
+3. `SelectOp::Span { start, end, layout }`：按稳定坐标设一个按字选的选区，关掉查找栏时把当前匹配设成选区用。`layout` 不是当前的、或者行已经修剪掉时什么都不做。
 
-appcore 存的东西：`layout`、匹配列表（按位置排序）、当前项的下标、扫到哪里了。它给 Swift 查找栏的只有几样：匹配总数（还在扫时显示"至少 N"，到上限时显示 "1,000+"）、当前是第几个、是否还在搜。Swift 发给 appcore 的：查询串、大小写开关、上一个、下一个、关闭。上一个、下一个到头时循环。
+appcore 存的东西：`layout`、上次的 `live_from`、匹配列表（按位置排序）、当前项、扫到哪里了。给 Swift 查找栏的：匹配总数（还在扫时显示"至少 N"，到上限时显示 "1,000+"）、当前是第几个、是否还在搜。Swift 发给 appcore 的：查询串、大小写开关、上一个、下一个、关闭。上一个、下一个到头时循环。
 
-【待定】关掉查找栏时，要不要把当前匹配设成选区（【推断】Terminal.app 是这么做的，没核对）。如果要，`SelectOp` 得加一个按稳定坐标设选区的操作。
+## 7. 测试
 
-## 7. 测试和工作量
-
-- kelp-vt 单元测试：宽字符、ZWJ 序列、组合符、软换行跨行、硬换行不跨、行尾空白、大小写（含 ß）、匹配数上限、`Stale`。
-- **分块等价**（性质测试）：随机内容、随机切块，拼起来的结果和一次扫完的结果完全一样。
-- 失效测试：resize、切屏、修剪各一个。
-- bench：`examples/search_bench.rs`，用来定每块的行数。
-- 和 libghostty 做差分：【推断】它的 C API 没有暴露搜索，不做。
-- 工作量【推断】：内核大约 400 行，测试大约 300 行。
-
-## 8. 要 orchestrator 定的
-
-1. §2 的 trait 形状，以及 §6 的 `Viewport.top`、`ViewportScroll::Reveal`（三处 kelp-core 接口改动）。
-2. v1 不做正则。
-3. 匹配只在簇的边界开始和结束，和 Ghostty 不同。
-4. 每次调用的匹配数上限，appcore 那边总数的上限（建议 1000）。
+- `crates/kelp-vt/src/terminal/search.rs` 的单元测试：软换行跨行、硬换行不跨、大小写（含非 ASCII）、宽字符（含折行的 spacer head）、组合符和 ZWJ 序列的簇边界、空白、重叠、空查询、匹配数上限、`Stale`（resize、切屏、RIS）、修剪过的行、`Reveal`、`Span`。
+- 性质测试：分块等价、增量重搜等价（§5）。
+- 和 libghostty 做差分：它的 C API 没有暴露搜索【推断】，不做。
