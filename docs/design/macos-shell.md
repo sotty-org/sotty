@@ -140,8 +140,76 @@
   - 这样每个 vsync 最多画一帧，空闲时 display link 暂停，功耗和现在一样。
 - **阶段安排**：
   - 第 1 阶段先不用 display link。`REQUEST_FRAME` 时 Swift 在下一轮 run loop 调 `kelp_window_frame`，行为和现在一样。
-  - display link 作为第 1 阶段之后的独立任务（归 kelp-render，也就是我），在安静窗口量过再默认开启。
+  - 1b（kelp-b1，dev/kelp-display-link）接上了 display link（`macos/KelpShell/FrameLink.swift`）。现在默认开，`defaults write <bundle id> KelpDisplayLink -bool NO` 或启动参数 `-KelpDisplayLink NO` 切回去。默认用哪条路**待定**，见 §1.2.1。
+- **为什么用 `NSView.displayLink`，不用 CVDisplayLink**：
+  - 【事实】SDK 的 `CVDisplayLink.h` 整段标了 `API_DEPRECATED(... macos(10.4, 15.0))`，替代品就是 `NSView`/`NSWindow`/`NSScreen` 的 `displayLink(target:selector:)`；
+  - 【事实】CVDisplayLink 的回调在它自己的线程上，Kelp 在主线程画，还得再跳一次；`NSView.displayLink` 的回调直接在主 run loop 上；
+  - 【事实】`NSView.h`：view 隐藏或者不在任何屏幕上时不回调，窗口被遮住、最小化时自然停；view 换屏时跟着换（"in-sync with the display the view is on"）；
+  - 部署目标是 macOS 14.0，正好够用。
+- **怎么启停**（`FrameLink`）：
+  - 建好先暂停，加进主 run loop 的 common modes：live resize（eventTracking）、sheet 和退出确认（modalPanel）期间照样出帧（`FrameLinkTests` 用 `NSScreen.displayLink` 在这几个 mode 下实测，不开窗口）。
+  - `REQUEST_FRAME` 时 resume；每个 vsync 调一次 `kelp_window_frame(win, targetTimestamp)`，返回 false 就暂停。
+  - `kelp_window_frame` 里 Rust 可能派发效果，回调里又来 `REQUEST_FRAME`（resume）然后才返回 false：这次请求不能丢，所以只在"这一帧之后没人再要"时暂停（`testARequestDuringTheFrameIsKept`）。
+  - CADisplayLink 强引用 target，target 是一个弱引用回来的小对象；关窗时先停掉 display link 再 `kelp_window_free`。
 - **ProMotion**【待验证】：120 Hz 屏上可以用 `preferredFrameRateRange` 明确请求刷新率，要实机看。
+
+#### 1.2.1 默认开不开：真窗口测量（2026-10-23）
+
+结论：**待定**。kelp-f6 先定过"默认 run loop + `desired_maximum_frame_latency` 2"，后来撤回（2026-10-23）：当时只看了打字延迟一项。还缺下面几项，齐了以后几个方案放在一起比，交给用户定：
+- ghostty 默认跟 vsync 的理由（kernel panic、DisplayLink 外接屏）和它对我们适不适用，见本节末尾"ghostty 的 window-vsync"；
+- ghostty 式的"只在有变化时才跑 display link"，加上"空闲时回显马上画"的混合方案；
+- 空闲 CPU（显示器亮着和睡着分开比，加一个对照组）；
+- 内存：每遍的 phys_footprint，frame latency 1 和 2 差的那块 drawable；
+- GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（ghostty #14068 的教训：每次唤醒画一帧比跟 vsync 费 GPU）；
+- 和 Ghostty 并排比：同一台机器、同一份时间表，Ghostty 作对照组（docs/design/direction.md §4）。winit 版已经退休（2026-10-23 用户定），下面表里 winit 那一遍只是历史记录；
+- link 模式 cat 段每秒 6 千到 2.9 万次 tick，修掉以后再量一次（下面的推断）；
+- 这次只覆盖了一种情形：只在 120 Hz 的外接屏上、只在接电源时量过；窗口不是 key、不在前台（cat 段最忙的线程 PRI 31，前台 app 是 47）。60 Hz 内建屏、电池、前台窗口都没量。
+
+【实测】`experiments/frame-bench/run.sh run`，main 3817aab1，release 带 `frame-stats`，17:40–17:51。
+- 内容：winit 1 遍；Swift 两种画法（link、runloop）× frame latency 1、2，各 3 遍，三轮里轮换顺序，共 13 遍。
+- 每遍约 51 秒：空闲 25 秒（只算后 15 秒）、提示符上打 60 个键、cat 12 秒期间每 100 ms 一个键。
+- 条件：13 遍都接电源，Low Power Mode 关；窗口在 120 Hz 的外接屏上（1 个刷新间隔 8.33 ms）；Swift 窗口全程只是 visible（没成为 key，也没被遮住）。
+- 线程优先级（`ps -M`）：主线程都是 46，cat 段最忙的线程（约 87% CPU）都是 31，winit 也一样。
+- 开关核对（`run.sh` 每遍都做）：runloop 的 6 遍没有一帧带 slack，link 的 6 遍每帧都带；12 个日志都有和配置一致的 `frame latency N`。
+- 每遍开跑时的 1 分钟 loadavg：只有 winit（3.75）和 runloop fl1 第 1 遍（3.91）低于 4，其余 11 遍在 4.02–8.67 之间（link fl2 第 3 遍 7.54，runloop fl2 第 3 遍 8.67）。按 README.md 的规则（≥ 4 记作待定），这 11 遍都是**待定**，下面表里标 \*。当时 `run.sh` 只在第一遍之前等 loadavg < 4，现在每遍之前都等。中途共享锁被别的会话误删（README.md），后几遍可能有别的重活。这组数字要在约好的测量时段里重量。
+
+提示符上打字，按键到上屏 p50 / p90（ms），每格是三遍：
+
+| 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | 画一帧 p50（ms） |
+|---|---|---|---|---|
+| runloop，fl 2 | 0.62 / 1.16 \* | 0.49 / 0.90 \* | 0.49 / 0.88 \* | 0.22–0.25 |
+| runloop，fl 1 | 6.94 / 9.83 | 6.00 / 9.38 \* | 7.19 / 10.56 \* | 0.77–1.75（p99 10.6–16.1） |
+| link，fl 2 | 4.68 / 8.65 \* | 6.19 / 8.93 \* | 5.18 / 8.60 \* | 0.33–0.38 |
+| link，fl 1 | 4.94 / 8.28 \* | 4.92 / 8.78 \* | 5.46 / 9.22 \* | 0.31–0.39 |
+| winit（参照，1 遍） | 0.51 / 0.99 | | | 0.23 |
+
+- 门槛（kelp-f6 定）：Swift 提示符打字的 p50 不比 winit 慢 1 ms 以上。只有 runloop + fl 2 过。
+- link 慢的原因：画好的帧要等 vsync，slack p50 6.1–8.0 ms，和"平均等半个到一个刷新间隔"对得上；画一帧本身只要 0.3–0.4 ms。
+- runloop + fl 1 慢的原因【推断】：`desired_maximum_frame_latency` 1 时，取下一块 drawable 要等上一帧显示出来，阻塞在主线程上。画一帧的 p99 到了 10–16 ms，和这个对得上。
+- 空闲 15 秒：13 遍都是 0 帧，CPU 不超过 0.01%，中断唤醒每秒 0.4–0.5 次。
+
+cat 期间打字，按键到上屏 p50 / p90（ms），以及 cat 段的 CPU 和 tick：
+
+| 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | CPU | tick/秒 |
+|---|---|---|---|---|---|
+| runloop，fl 2 | 11.36 / 17.57 \* | 7.84 / 18.23 \* | 12.47 / 16.70 \* | 93–95% | 114–119 |
+| runloop，fl 1 | 14.01 / 18.36 | 13.54 / 16.73 \* | 12.05 / 17.01 \* | 88–91% | 112–116 |
+| link，fl 2 | 8.93 / 8.98 \* | 14.00 / 14.06 \* | 11.96 / 31.98 \* | 109–116% | 23250–28768 |
+| link，fl 1 | 7.54 / 16.65 \* | 11.47 / 13.26 \* | 16.61 / 42.59 \* | 97–103% | 6172–18092 |
+| winit（参照，1 遍） | 5.75 / 8.75 | | | 93% | 116 |
+
+- 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】。winit 退休以后不再补，下次改成 3 遍 Ghostty 和 3 遍 runloop fl 2。
+- link 的 tick 每秒 6 千到 2.9 万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。要修（kelp-b1，dev/kelp-wakeup-gate）。
+
+ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
+- 【事实】`Config.zig` 的说明："out-of-sync rendering on macOS can cause kernel panics (macOS 14.4+) and performance issues for external displays over some hardware such as DisplayLink"。出处是 PR #1763（2024-05-14，"config: default window-vsync to true"），正文写 "Fixes #1409, Fixes macOS 14.4,14.5 kernel panics"。
+- 【事实】#1409 是 DisplayLink 扩展坞（USB 虚拟显示）上的外接屏输入卡顿 100–200 ms。有用户 2024-05-08 回报打开 `window-vsync` 以后不卡了。2025-03 另一位用户在 macOS 15.3.2 上说，vsync 开、关都卡几十到上百毫秒，iTerm 和系统自带的 Terminal 也一样，他归因于 DisplayLink 本身（它靠录屏把像素经 USB 送出去）。kernel panic 那一半没有找到 issue、discussion 或者 panic 日志，只有 PR 正文这一句。【未核实】
+- 【事实】当时（PR #1763 合并时的 `renderer/Metal.zig:484`）`window-vsync` 关掉的意思是 `CAMetalLayer.displaySyncEnabled = false`：present 不等显示器刷新（会撕裂），渲染线程每次唤醒就画。打开时由 CVDisplayLink 触发画帧。
+- 【事实】我们没有关 display sync：kelp-render 用 `PresentMode::Fifo`（`renderer.rs:368`），wgpu-hal 30.0.1 对 Fifo 设 `displaySyncEnabled = true`（`metal/surface.rs:261`），`nextDrawable` 按刷新放行。runloop 那条路只是不等 display link 回调就开画，present 照样跟 vsync。
+- 【推断】所以那条警告说的"不同步渲染"（关掉 display sync、立即 present）和我们的 runloop + Fifo 不是一回事。DisplayLink 扩展坞上的表现和 kernel panic 都没有在我们这边验证过，手头也没有这种扩展坞。
+- 【事实】ghostty 现在（本地 765ea37a）已经不用 CAMetalLayer present 了，改成画进 IOSurface、再设 `CALayer.contents`（`renderer/metal/IOSurfaceLayer.zig`）。`window-vsync` 只决定有没有 CVDisplayLink。2026-08 起 display link 只在"可见、并且有 cell 变化或动画"时跑，空闲时停掉（#14035，`generic.zig` 的 `syncDisplayLink`）。#14068 又让没焦点的窗口有变化时也跟 vsync：原来没焦点的窗口每次 PTY 唤醒都画一帧，一阵输出就是一串 Metal 提交，比跟 vsync 的更费 GPU。
+
+第一次测量（同一天，204b4897，各 2 遍）作废：`-KelpDisplayLink NO` 是字符串，当时的代码用 `as? Bool` 读不出来，落到默认的开，标成 runloop 的两遍其实也在跟 vsync。那次得出的"display link 在 cat 期间 p90 好 17–25 ms"不成立，4 遍其实是同一配置，差别全是遍与遍之间的波动（README.md）。
 
 ### 1.3 文字
 
@@ -605,7 +673,12 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `agent_timers`（补探测、补算后备标题、融合窗口到点）：比较醒来时刻之前一刻和现在画出来的 agent 部分，变了才重画。补算的标题变了由 `title_changed` 自己重画。
     - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
     - 【推断】winit 前端里，动画的那一帧以前在 `new_events` 里就请求，现在要等同一轮的 `about_to_wait` 里 `tick` 返回 `Wake::Now` 才请求。都在同一轮事件循环里，应该看不出差别，没有实测。
-  - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
+  - **返回值**（1b 定，kelp-99、kelp-f6 同意）：true 表示"下一个 vsync 还要画"，只包括逐帧要画的事：侧栏滑动和拖到待收起时的跟随、失败帧的前 3 次立即重试（`FrameRetry`）、玻璃切换 opaque 时那一帧的 hold。
+    - 自己有节拍的事不并进来，照旧走 `kelp_app_tick` 给的定时，到点发 `REQUEST_FRAME`：tab 上的 spinner（【事实】`SPINNER_FPS` 是 8，跟着 120 Hz 的 vsync 画就是白画 15 倍）、光标闪烁、自动滚动、滚动条隐藏、退避以后的重试（`retry.at`）。
+    - 实现：`kelp_window_frame` 在 `call_window` 的闭包里先 `Session::frame`，再 `Session::take_frame_wanted(win)` 取走这个窗口的标志当返回值。必须在闭包里、`settle` 之前取：`settle` 的 flush 最后会把留着的标志合成 `REQUEST_FRAME`（`ffi::the_display_link_draws_on_while_the_sidebar_slides` 断言返回 true 的那一帧之后不再收到 `REQUEST_FRAME`）。
+    - 派发效果时嵌套的调用又要了帧的话，照样会发 `REQUEST_FRAME`，Swift 当成"确保在跑"，不会在同一个 vsync 里多画一帧。
+    - winit 前端不变：`Session::frame` 签名没改，它照旧用 `take_frames_wanted`。
+    - `target_ts` 现在只给测量用（`frame-stats` 记 slack）。侧栏动画以后可以按它取相位，这次没做。
 - **resize**（2026-10-22 kelp-b1 和 kelp-99 对齐）：
   - Swift 的 TerminalView 在 `setFrameSize:` 里先调 super，再调 `kelp_window_resize(win, bounds 宽, bounds 高, backingScaleFactor)`；也可以照 winit 用 frame-changed 通知（【事实】winit 0.30 在 `NSViewFrameDidChangeNotification` 的 `frameDidChange:` 里发 `Resized`），两种都在同一个调用栈里。scale 变了（`viewDidChangeBackingProperties`）也调它。
   - kelp-ffi 只转给 `Session::resize_view`：按 scale 把点换成像素，取整和 winit 一样四舍五入；scale 变了先换 scale；再走 `Session::resized`，**当场画好这一帧**。所以之后**不要再调** `kelp_window_frame`，否则每一步 live resize 画两帧，present 走事务时每帧都要等。换 scale 时也只画一帧（`session::tests::resize_view_draws_one_frame_at_the_rounded_size`）。
@@ -618,7 +691,11 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
   - **要带 display handle**：`GpuContext` 的 instance 建的时候没有 display handle，wgpu 30 在两边都没有时拒绝建 surface（`MissingDisplayHandle`，wgpu-core 30.0.1 `instance.rs:219`），app 一启动就退出。winit 前端用 `kelp_appcore::window::surface_target`（`from_display_and_window`）；Swift 外壳自己拼 `RawHandle` 时给 `raw_display_handle: Some(RawDisplayHandle::AppKit(..))`，照 kelp-render `tests/surface_view.rs:129`。`Session::attach_window` 收到没有 display handle 的 `RawHandle` 时当场报错，说明该怎么改。【事实】d2127225 把前端改成 `from_window`（不带 display handle）以后出过这个问题，7745664b 修的；测试不开真实窗口，当时没有抓到，现在 `window::tests` 和 `session::tests` 各有一条测试。
   - 第 1 阶段传 NSView，并且 TerminalView 用默认的 layer-backed NSView：不重写 `makeBackingLayer`，也不自己设 `layer`。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
-  - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
+  - 1b 起，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，传 layer 指针（`KELP_SURFACE_CA_METAL_LAYER`）：
+    - `contentsScale` 由 Swift 设：建 view 时设一次，之后在 `viewDidChangeBackingProperties` 里、调 `kelp_window_resize` 之前设（`TerminalViewTests.testTheBackingLayerIsAMetalLayerAtTheWindowScale`）；
+    - `drawableSize`、`contentsGravity`（topLeft）、改尺寸期间的 `presentsWithTransaction` 照旧由 Rust 在 configure 和 resize 里设（`gpu/layer.rs`），和 NSView 那条路一样；
+    - view 设 `layerContentsRedrawPolicy = .never`（内容全由 Metal 画）、`layerContentsPlacement = .topLeft`（和 contentsGravity 一致）；
+    - 【待验证，手动】拖边缘不拉伸、不抖、不落后，并进 §5.2 的验收。
   - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`crates/kelp-render/tests/it/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
 - **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Kelp 在主线程渲染，用不上。
 
@@ -685,7 +762,7 @@ typedef struct {
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
 | 剪贴板 | 写走同步调用 `clipboard_write`（不是效果，§3.3 (e)）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
 | 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR`、`OPEN_SETTINGS_WINDOW` | 路径或 URL | Rust 自己 spawn `open` |
-| Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
+| Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`AGENT_NOTIFY`（窗口效果，ABI 14：tab、blocked 或 done、tab 标题，规则见 appcore `attention.rs`）、`BELL`、`NOTIFY`（预留） | | |
 | 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`）、`ACTIVATE`（系统发起的退出要确认时把 app 带到前面） | | |
 
 所有效果都排队（§3.3）；表里标"排队"的几项是原来就排队的，第 7 步起其余的也一样。`REQUEST_FRAME` 例外，见下。
@@ -693,7 +770,7 @@ typedef struct {
 **app 的效果和窗口的效果**（第 0 阶段第 7.5 步）。Rust 侧是 `Effect::App(AppEffect)` 和 `Effect::Window(WindowId, WindowEffect)`：
 
 - 整个 app 的（C 侧 `win_ud` 是 NULL）：`QUIT`、`REPLY_TERMINATE`、`ACTIVATE`、`DOCK_BADGE`、`REQUEST_ATTENTION`、`OPEN_TEXT_EDITOR`、`OPEN_SETTINGS_WINDOW`；
-- 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`。前端找不到这个窗口（已经关了）时丢掉，记 debug；
+- 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`、`AGENT_NOTIFY`（点通知时要切到这个窗口的 tab）。前端找不到这个窗口（已经关了）时丢掉，记 debug；
 - 判断的原则：要落在某个窗口、视图上的（窗口属性、view 上的指针和输入法、挂在窗口上的 sheet 和菜单）是窗口的；作用于整个进程或别的窗口的（Dock、退出、前台、设置窗口、外部程序）是 app 的。表里预留的效果到实现时按这条归类；
 - sheet 的状态机（appcore `dialog::Effect`）交出来的事按这条转换：挂上、收起是窗口的，`ACTIVATE` 是 app 的（`EffectQueue::push_sheets`）；
 - `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在每个窗口上记一个标志，一轮里请求多少次都只算一次。一次调用可能弄脏别的窗口（重载配置、换主题会让所有窗口都要重画），所以由 Session 给出"哪些窗口要画"：前端每次派发完调 `Session::take_frames_wanted(&mut Vec<WindowId>)`，取走所有窗口的标志（列表复用，稳态不分配）。winit 前端对列出的窗口 `request_redraw`；kelp-ffi 给每个列出的窗口合成一个 `REQUEST_FRAME`，带它的 `win_ud`。
@@ -991,7 +1068,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - Swift 侧（kelp-e2 回的，2026-10-23）：
     - pasteboard 用 `com.kelp.tab`（内容是 tab id），和 pane 分开，不带 `.string`；接收方只收本进程发起的拖动（draggingSource 是我们自己的 view 或控制器）。
     - 侧栏列表和顶部 tab 条的 drop 一律调 `kelp_tab_move_to_window`，同一个窗口里的排序也走它：落点只有"插在第 index 个前面"一种换算。`kelp_tab_move`（"挪完在 to"）留给 winit 和 Drawn；【事实，kelp-e2 grep 过】Swift 现在没有调它。
-    - 判断拖出窗口：`draggingSession(_:endedAt:operation:)` 里 operation 是 none，`NSApp.currentEvent` 是 leftMouseUp（是 keyDown 就是按 Esc 取消：【事实，kelp-e2】Esc 取消时 operation 也是 none，落点是指针当时的位置），而且落点不在任何终端窗口的 frame 里（含标题栏）。落在 Kelp 窗口里、又不在放置目标上：算取消，滑回原处。落在别的 app 上：算拖出（source mask 在 app 外是 []，那边收不了），和 Safari、Chrome 一样开新窗口。currentEvent 这一条【待验证】，写进手动步骤实测。
+    - 判断拖出窗口：`draggingSession(_:endedAt:operation:)` 里 operation 是 none，`NSApp.currentEvent` 是 leftMouseUp（是 keyDown 就是按 Esc 取消：【事实，kelp-e2】Esc 取消时 operation 也是 none，落点是指针当时的位置），而且落点不算落在 Kelp 上（`dropsOnKelp`）：落点上最上面的窗口（`windowNumber(at:)`）是别的 app 的、或者没有窗口，就不算；是本进程的（终端窗口、拖动图像或别的），按 frame 看落点在不在某个显示着的终端窗口里（含标题栏）。Kelp 窗口被别的 app 盖住时，松在那个 app 上算拖出；不论拖动图像松手时还在不在落点上，松在自己的终端区都不开新窗口。进程号用 `CGWindowListCopyWindowInfo` 只取那一个窗口的 `kCGWindowOwnerPID`（CGWindow.h 列在必有的键里，`kCGWindowName` 才是可选的），放在测试缝 `topWindowOwner` 里。落在 Kelp 窗口里、又不在放置目标上：算取消，滑回原处。落在别的 app 上：算拖出（source mask 在 app 外是 []，那边收不了），和 Safari、Chrome 一样开新窗口。currentEvent 这一条【待验证】，写进手动步骤实测。
     - 新窗口的位置：调 `kelp_tab_move_to_new_window` 之前先存下落点，`NEW_WINDOW`（在这次调用里同步派发）按 seed 取走，下一轮建窗口时用：不错开，摆到 tab 条正好在指针下面，再收进屏幕里；大小照 ⌘N 用源窗口的。不改 ABI。
     - 松手到新窗口出来之间 Swift 也不藏 tab：几十毫秒；藏了的话，建窗口失败或 seed 过期时还要再显示回来，多一条路。
     - 新窗口由 `Runtime.openNewWindow` 照常 present（设成 key），焦点跟着 tab 走，和 ⌘N 一样。
@@ -1002,8 +1079,8 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 顶部 tab 条：在格子上按下再拖过阈值，有多个 tab 时开拖动会话（`TabStrip.drag(_:from:)`，来源是 tab 条），只有一个时照旧拖窗口。图像和 pane 的一样，是写着标题的圆角块，宽度是格子的宽（夹到 80–240 pt），中间在指针下面。按下仍然选中 tab，所以拖的总是活动 tab；同一个窗口里排序时活动 tab 不变，松手后还是它。
     - 侧栏：NSTableView 自己开会话。`pasteboardWriterForRow` 只在有多个 tab 时给，只有一行时拖不动；图像是那一行。能放的操作在 loadView 里设：app 里 `.move`，app 外 `[]`。
     - 接收：顶部 tab 条和侧栏共用 `TabBarDrop`（本进程的 pane 或 tab），落点的算法和 pane 一样。tab 走 `TabActions.moveTab` → `kelp_tab_move_to_window`。只认本进程开的拖动（draggingSource 不是 nil），不看来源是什么类型：NSTableView 拖动时来源是不是表格本身，SDK 头文件里没写。是不是从别的窗口拖来的，挪之前按 Swift 这边的快照判断：tab 不在这个窗口的快照里，就是别的窗口拖来的，挪完把这个窗口设成 key（`Runtime.present`）。
-    - 开始拖（`TabActions.tabDragBegan`）：`Runtime.dragSource`（原来的 `paneDragSource`）留着源窗口的控制器，到拖动结束为止；同时记下按下的点离窗口左上角多远。侧栏用的是 `willBeginAt` 给的点，【待验证】这个点是不是按下的位置，Apple 的文档没写清楚。
-    - 拖动结束（`TabActions.tabDragEnded` → `TerminalWindowController.tabDragEnded`）：三个条件都满足才开新窗口：没放下（operation 是 none）；当前事件是 leftMouseUp；落点不在任何显示着的终端窗口的 frame 里。新窗口的 frame：大小照源窗口，摆成按下的那一点正好落在松手的地方，再收进落点所在那块屏幕的 visibleFrame（`fit`），在 `kelp_tab_move_to_new_window` 这次调用期间放在 `Runtime.newWindowFrame` 里。`NEW_WINDOW` 在调用里同步派发，取走这个 frame 带到下一轮；`openNewWindow(seed:frame:)` 照它摆，不错开，再照常 present。最后照 pane 那样按落点补报指针（`dragEnded(at:)`，原来的 `paneDragEnded`）。源窗口已经关了时 handle 是 nil，什么也不开。
+    - 开始拖（`TabActions.tabDragBegan`）：`Runtime.dragSource`（原来的 `paneDragSource`）留着源窗口的控制器，到拖动结束为止；同时记下按下的点离窗口左上角多远。侧栏不用 `willBeginAt` 给的点（SDK 没写它是按下的点还是过了拖动阈值的点），用 `SidebarTable.mouseDown` 记下的按下位置，和顶部 tab 条一样（复查建议）。
+    - 拖动结束（`TabActions.tabDragEnded` → `TerminalWindowController.tabDragEnded`）：三个条件都满足才开新窗口：没放下（operation 是 none）；当前事件是 leftMouseUp；落点不算落在 Kelp 上（`dropsOnKelp`，见上面"判断拖出窗口"）。新窗口的 frame：大小照源窗口，摆成按下的那一点正好落在松手的地方，再收进落点所在那块屏幕的 visibleFrame（`fit`），在 `kelp_tab_move_to_new_window` 这次调用期间放在 `Runtime.newWindowFrame` 里。`NEW_WINDOW` 在调用里同步派发，取走这个 frame 带到下一轮；`openNewWindow(seed:frame:)` 照它摆，不错开，再照常 present。最后照 pane 那样按落点补报指针（`dragEnded(at:)`，原来的 `paneDragEnded`）。源窗口已经关了时 handle 是 nil，什么也不开。
     - 限制：
       - 拖到 tab 条两端会自动滚动（G1），和 pane 一样。
       - 松手到新窗口出来之间（几十毫秒）tab 还显示在原窗口里，按定稿不藏。
@@ -1019,7 +1096,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
       - `RuntimeTests.testATabMovesBetweenWindowsAndOutToANewOne`（真库、真 zsh、Native），依次是：
         - 同一个窗口里排序：活动 tab 不变，不设 key；
         - 拖进另一个窗口：成为那里的活动 tab，那个窗口设成 key；
-        - 不开新窗口的三种情况：Esc（currentEvent 是合成的 keyDown）、放下了、落在显示着的终端窗口里；
+        - 不开新窗口的四种情况：Esc（currentEvent 是合成的 keyDown）、放下了、最上面是本进程的终端窗口、最上面是本进程的别的窗口（当作拖动图像）而落点在 a 的 frame 里；落点在 a 的 frame 里、最上面是别的 app 的窗口时开（`topWindowOwner`、`isOnScreen` 都换掉）；
         - 拖出所有窗口：开新窗口，frame 按落点、大小照源窗口，设成 key，tab 挪进去；
         - 源窗口被拖空收到 `CLOSE_WINDOW`，之后拖动才结束：不出事，不开窗口。
   - 测试计划：
@@ -1180,7 +1257,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
     | 调用 | 在哪 | 测试里怎么挡 |
     |---|---|---|
     | `beginDraggingSession`（拖 pane；顶部 tab 条拖 tab） | `TerminalWindowController.beginDraggingSession`（PaneDrag.swift；TabDrag.swift 的 `TabStrip.drag`） | view 不在显示着的窗口里时返回 false，不调真的 `openDraggingSession`（`TestSafetyTests`，变异过）；用到的用例另外换成记录的 |
-    | NSTableView 自己开的拖动会话（侧栏拖 tab） | `SidebarTabsController` 的 `pasteboardWriterForRow` | 会话在 table 的 mouseDown 跟踪里开，挡不到；测试不对侧栏的 table 发 mouseDown，`pasteboardWriterForRow` 直接调（`TabDragTests`），`willBeginAt`、`endedAt` 只转给 `TabActions`，没有测试 |
+    | NSTableView 自己开的拖动会话（侧栏拖 tab） | `SidebarTabsController` 的 `pasteboardWriterForRow` | NSTableView 拿到 writer 才开会话：窗口不显示时 `pasteboardWriterForRow` 返回 nil（`TabDragTests` 先断言这一条，再换掉 `isOnScreen` 测正常情况）；不做变异，去掉就会真的开。测试也不对侧栏的 table 发 mouseDown（会进 table 自己的跟踪循环）。`willBeginAt`、`endedAt` 只转给 `TabActions`，没有测试 |
     | `performDrag`（拖窗口，tab 条） | `TabStrip.dragWindow` | 窗口不显示时不拖；`TabStripTests` 换成记录的 |
     | `performDrag`、`zoom`、`miniaturize`（Drawn 的标题栏） | `TerminalWindowController.titlebarPress` | 窗口不显示时不做；测试里 `NSApp.currentEvent` 本来也是 nil |
     | 右键菜单 `popUp` | `TerminalWindowController.popUpMenu` | 窗口不显示时不弹；`ContextMenuTests` 不调 popUp |
@@ -1778,9 +1855,11 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 把一个 tab 拖到所有窗口外面（桌面上）再松手：开出一个新窗口，按下的那一点（tab 上抓住的地方）落在松手的位置附近，大小和原窗口一样。新窗口成为 key，tab 在里面，程序没中断；原窗口少了这个 tab。
   - 拖到屏幕边上、一半在屏幕外的地方松手：新窗口整个在屏幕里。两块屏时拖到另一块屏上：新窗口开在那块屏上。
   - 拖到别的 app 的窗口上松手：也开新窗口，和 Safari 一样。
+  - 让别的 app 的窗口盖住 Kelp 窗口的一部分，把 tab 松在盖住的那块上（下面是 Kelp 窗口）：也开新窗口。
+  - 把 tab 松在自己窗口的终端区（不在 tab 条、侧栏上）：不开新窗口，图像滑回去。
   - 拖到窗口外面时按 Esc：取消，图像滑回去，不开窗口。【待验证】Esc 取消时 NSApp.currentEvent 是不是 keyDown：要是开出了新窗口，说明不是，记下来。
   - 拖到 Kelp 窗口的终端区上松手：滑回原处，不开窗口，tab 不动。
-  - 在配置里把 tab 放到左边，把上面的排序、拖进别的窗口（侧栏或顶部 tab 条都试）、拖出去开新窗口在侧栏上再做一遍；侧栏只有一行时拖不动。拖出去开的新窗口，抓住的那一行落在松手的位置附近（【待验证】侧栏用的是 `willBeginAt` 的点，偏了的话记下偏了多少）。
+  - 在配置里把 tab 放到左边，把上面的排序、拖进别的窗口（侧栏或顶部 tab 条都试）、拖出去开新窗口在侧栏上再做一遍；侧栏只有一行时拖不动。拖出去开的新窗口，抓住的那一行落在松手的位置附近（起点是 `SidebarTable.mouseDown` 记下的按下位置，偏了的话记下偏了多少）。
   - 拖完不动鼠标：光标和所在位置相符，不停在张开的手或左右箭头上。
 - 多窗口（第 4b 阶段第 3 步）：
   - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window。原来窗口的活动 pane 在 home 时，新窗口的 tab 也在 home。
@@ -1927,6 +2006,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 | G10 | 补测试：`SET_TITLE`、`SET_CURSOR`、view 上的 `SET_TOOLTIP`、`SET_APPEARANCE` 和明暗的 KVO、`DOCK_BADGE`、`REQUEST_ATTENTION`、`TITLEBAR_PRESS` 和 `doubleClickAction`、`titlebarMetrics`、`OPEN_TEXT_EDITOR`、焦点和遮挡的 delegate | Swift | M | 删 kelp-platform 之前补上，至少把 `macos_dock.rs`、`macos_titlebar.rs`、`double_click_setting` 覆盖的那几项挪过来。会碰到真实系统 UI 的（`performDrag`、Dock、`NSWorkspace.open`）用可替换的闭包，不在测试里调真的 |
 | G11 | 打字延迟的量法（替代 keylat） | kelp-b1 | M | 见 5.3.2 最后一行 |
 | G12 | 已退出的 pane 里按 dead key 关不掉 | Swift 或 ffi | S | 【推断】，先请用户在实机上确认 |
+| G13 | 拖 pane 结束时补报指针按 `windowNumberAt` 找最上面的窗口（`TerminalWindowController.dragEnded`）：要是松手时拖动图像的窗口还在落点上，会报离开，光标停在箭头上，动一下鼠标就好 | Swift（kelp-e2） | S | 【待验证】先按 §5.2 拖 pane 那条（在自己的分隔线上松手）看。真有问题再照拖 tab 的 `dropsOnKelp` 改：最上面是本进程的非终端窗口时，按 frame 找终端窗口。要从前到后排的话，还要再加一个缝，所以这次没改 |
 
 #### 5.3.4 待用户验证（不催，做完功能以后一起走）
 

@@ -851,17 +851,22 @@ final class RuntimeTests: XCTestCase {
         runtime.present = { presented.append($0) }
         let saved = (
             TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
-            TerminalWindowController.isOnScreen
+            TerminalWindowController.isOnScreen, TerminalWindowController.topWindowOwner
         )
         defer {
             (
                 TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
-                TerminalWindowController.isOnScreen
+                TerminalWindowController.isOnScreen, TerminalWindowController.topWindowOwner
             ) = saved
         }
         var current: NSEvent?
         TerminalWindowController.currentEvent = { current }
-        TerminalWindowController.windowNumberAt = { _ in 0 }
+        // 落点上最上面的窗口号（拖动结束时补报指针用）和它的进程号：0、nil 是桌面。
+        var top = 0
+        TerminalWindowController.windowNumberAt = { _ in top }
+        var owner: pid_t?
+        TerminalWindowController.topWindowOwner = { _ in owner }
+        let other: pid_t = 424_242
         var onScreen: [NSWindow] = []
         TerminalWindowController.isOnScreen = { window in onScreen.contains { $0 === window } }
         a.pushGeometry()
@@ -895,10 +900,14 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(ids(a), [t2, t1])
         XCTAssertEqual(presented, [b.window])
 
+        // a 摆到屏幕右下角，落点就在 a 里面。
+        a.window.setFrameOrigin(
+            NSPoint(x: screen.visibleFrame.maxX - a.window.frame.width, y: screen.visibleFrame.minY))
         // 拖出窗口：按下的点在 a 左上角往右 40、往下 20。
         let grab = NSPoint(x: a.window.frame.minX + 40, y: a.window.frame.maxY - 20)
-        // 落在屏幕右下角附近：照抓的位置摆，窗口会露出屏幕，要收回来。
+        // 落在屏幕右下角附近（a 里面）：照抓的位置摆，窗口会露出屏幕，要收回来。
         let drop = NSPoint(x: screen.visibleFrame.maxX - 10, y: screen.visibleFrame.minY + 10)
+        XCTAssertTrue(a.window.frame.contains(drop))
         let up = NSEvent.mouseEvent(
             with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
             context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
@@ -919,14 +928,19 @@ final class RuntimeTests: XCTestCase {
         tearOff(t2, at: drop, dropped: false)
         current = up
         tearOff(t2, at: drop, dropped: true)
-        onScreen = [b.window]
+        onScreen = [a.window, b.window]
+        (top, owner) = (b.window.windowNumber, getpid())
         tearOff(t2, at: NSPoint(x: b.window.frame.midX, y: b.window.frame.midY), dropped: false)
-        onScreen = []
+        // 落在 a 里，最上面是本进程的别的窗口（比如拖动图像还没撤）：照样按 frame 算落在 Kelp 上。
+        (top, owner) = (999_999, getpid())
+        tearOff(t2, at: drop, dropped: false)
+        (top, owner) = (0, nil)
         // t3 不在 a 里：Rust 不发 NEW_WINDOW，存下的 frame 照样清掉（不留给之后的 ⌘N）。
         tearOff(t3, at: drop, dropped: false)
         let quiet = Date(timeIntervalSinceNow: 0.5)
         while Date() < quiet { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
-        XCTAssertEqual(runtime.windows.count, 2, "Esc, a drop, a Kelp window and a refusal open nothing")
+        XCTAssertEqual(
+            runtime.windows.count, 2, "Esc, a drop, two drops on Kelp windows and a refusal open nothing")
 
         // 松在所有窗口外面：开新窗口 c，按下的那一点落在松手的地方，大小照 a，收进屏幕。
         let size = a.window.frame.size
@@ -934,6 +948,8 @@ final class RuntimeTests: XCTestCase {
             TerminalWindowController.tornOffFrame(size: size, grab: NSSize(width: 40, height: 20), drop: drop),
             in: screen.visibleFrame)
         XCTAssertGreaterThan(expected.maxY, drop.y + 20, "the frame had to be moved onto the screen")
+        // 落在 a 里，可上面盖着别的 app 的窗口：算拖出。
+        (top, owner) = (424_242, other)
         tearOff(t2, at: drop, dropped: false)
         waitUntil("the new window c", runtime.windows.count, tick: { runtime.tick() }) { $0 == 3 }
         let c = try XCTUnwrap(runtime.windows.last)
@@ -1115,6 +1131,27 @@ final class RuntimeTests: XCTestCase {
         strip.cells[1].closeButton.performClick(nil)
         wait("back to one tab") { strip.cells.count == 1 }
         XCTAssertTrue(strip.cells[0] === first)
+    }
+
+    /// wgpu 画的就是 makeBackingLayer 建的那个 CAMetalLayer：不透明背景时它是 opaque（合成器可以跳过
+    /// 混合），透明背景时不是。Rust 侧 surface_layer.rs 测了各种切换，这里只看 Swift 交过去的 layer。
+    func testTheMetalLayerIsOpaqueOnlyWithAnOpaqueBackground() throws {
+        let config = dir.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        // CAMetalLayer 的 isOpaque 默认就是 true（SDK 的 CAMetalLayer.h），起区分作用的是 0.8 那一半，
+        // 不能删。
+        for (opacity, opaque) in [("1.0", true), ("0.8", false)] {
+            try "[window]\nbackground_opacity = \(opacity)\n"
+                .write(to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+            let (runtime, controller) = try open()
+            defer { runtime.shutdown() }
+            controller.pushGeometry()
+            for _ in 0..<3 {
+                _ = controller.drawFrame(0)
+                runtime.tick()
+            }
+            XCTAssertEqual(controller.view.metalLayer.isOpaque, opaque, "background_opacity = \(opacity)")
+        }
     }
 
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回

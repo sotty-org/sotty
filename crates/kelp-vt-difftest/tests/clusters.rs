@@ -124,6 +124,7 @@ fn check(mode: &str, seed: u64) {
     let mut rng = Rng(seed);
     let mut failures = Vec::new();
     for case in 0..3000 {
+        kelp_vt_difftest::watchdog::case(seed, case);
         let mut s = String::from(mode);
         let mut probe = Kelp::new(COLS, ROWS, 1 << 16);
         probe.feed(mode.as_bytes());

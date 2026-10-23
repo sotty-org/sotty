@@ -86,9 +86,11 @@ impl Rng {
 
 #[test]
 fn whole_feed_matches_per_char_feed() {
-    let mut rng = Rng(0xc1a5_7e11);
+    const SEED: u64 = 0xc1a5_7e11;
+    let mut rng = Rng(SEED);
     let mut failures = Vec::new();
     for case in 0..6000 {
+        kelp_vt_difftest::watchdog::case(SEED, case);
         let cols = [2, 3, 7][case % 3];
         let mut s = String::from("\x1b[?2027h");
         for _ in 0..1 + rng.below(40) {
