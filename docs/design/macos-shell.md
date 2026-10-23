@@ -1636,6 +1636,14 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 在第二个窗口里跑 `sleep 600` 再点它的红灯：先问 "Close window?"，Close 以后只关这个窗口；Cancel 以后什么也不变。
   - 第二个窗口只有一个 tab 时在里面 ⌘W：关掉这个窗口，不问。只剩一个窗口时再 ⌘W：退出。
   - 关掉一个窗口以后马上看菜单栏：Quit、Settings… 能用，没有灰掉。
+  - Rust 侧的行为（kelp-d9 补，按 `session.rs` 写的预期）：
+    - 两个窗口里各跑一个 `sleep 600`，按 ⌘Q：问 "Quit Kelp?"，正文是 "2 tabs have running processes."，挂在 key window 上（数的是所有窗口）。Cancel 以后什么也不变。
+    - 退出确认挂着时它所在的窗口自己关了：第一个窗口只有一个 tab，在里面跑 `sleep 5; exit`；第二个窗口跑 `sleep 600`。回到第一个窗口按 ⌘Q，问的是 2 个 tab；不回答，等 5 秒第一个窗口关掉以后，确认重新出现在第二个窗口上，正文变成 "1 tab has a running process."。
+    - 焦点上报：在第一个窗口里跑 `printf '\e[?1004h'; cat -v`，点第二个窗口：第一个窗口里出现一次 `^[[O`；点回第一个窗口：出现一次 `^[[I`。Ctrl+C 退出 `cat`。
+    - 光标：切到第二个窗口以后，第一个窗口的光标不闪、一直亮着；切回来时先亮再接着闪。
+    - 菜单按 key window 算：第一个窗口 ⌘D 分屏，第二个窗口只有一个 pane。第二个窗口在前面时 Shell 菜单的 Move Pane to New Tab 是灰的；切到第一个窗口时能用。
+    - 字号是整个 app 的：在一个窗口里按 ⌘+，两个窗口的字一起变大；⌘0 一起恢复。
+    - 改 config.toml 的主题并保存，或者菜单的 Reload Configuration：两个窗口一起换。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。
