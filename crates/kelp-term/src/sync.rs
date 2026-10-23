@@ -114,12 +114,12 @@ impl<T> FairMutex<T> {
 }
 
 // Kelp: tests for the counting guard.
-#[cfg(test)]
+// 计数只在 debug 构建里有，release 下整个模块不编译。
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(debug_assertions)]
     fn guards_count_while_they_live() {
         let a = FairMutex::new(1);
         let b = FairMutex::new(2);
@@ -143,7 +143,6 @@ mod tests {
 
     /// 别的线程拿着锁不算在这个线程上。
     #[test]
-    #[cfg(debug_assertions)]
     fn the_count_is_per_thread() {
         let m = std::sync::Arc::new(FairMutex::new(()));
         let g = m.lock();

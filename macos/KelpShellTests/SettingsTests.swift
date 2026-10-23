@@ -63,7 +63,7 @@ final class SettingsTests: XCTestCase {
             stateDir: dir.appendingPathComponent("state"))
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
         runtime.pushSystemState()
-        runtime.settings.showsWindow = false
+        runtime.silenceForTests()
         return runtime
     }
 
@@ -89,11 +89,10 @@ final class SettingsTests: XCTestCase {
         let runtime = try runtime()
         defer { runtime.shutdown() }
         runtime.perform(try settingsCommand(runtime), isRepeat: false)
-        let deadline = Date(timeIntervalSinceNow: 5)
-        while runtime.settings.window == nil && Date() < deadline {
-            runtime.tick()
-            _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
-        }
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", runtime.settings.window, timeout: 5, step: 0.02,
+            tick: { runtime.tick() }
+        ) { $0 != nil }
         let settings = runtime.settings
         let window = try XCTUnwrap(settings.window, "OPEN_SETTINGS_WINDOW did not build the window")
         let model = try XCTUnwrap(settings.model)

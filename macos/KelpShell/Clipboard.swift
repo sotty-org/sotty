@@ -16,6 +16,10 @@ enum Clipboard {
 
     static let none = kelp_string_s(ptr: nil, len: 0)
 
+    /// host 回调读写的剪贴板。C 回调不带上下文，所以放在这里；测试换成自己的（silenceForTests），
+    /// 不读写用户的剪贴板。
+    static var host = NSPasteboard.general
+
     static func snapshot(_ pb: NSPasteboard) -> kelp_clipboard_snapshot_s {
         autoreleasepool {
             var kinds: UInt8 = 0

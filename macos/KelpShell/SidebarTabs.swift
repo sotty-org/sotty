@@ -1,8 +1,8 @@
 // 侧栏里的 tab 列表（第 4a-2 批，docs/design/macos-shell.md §3.6 第 4a 阶段）：按 TABS_CHANGED 的快照
 // 整份替换，点 tab 选中，× 和中键关闭；右键或 Ctrl+点击弹菜单，双击就地改名（4a-4，改名见
-// TabRename.swift）；拖动排序也是 4a-4。+ 在 toolbar 里（4a-3）。
-// 拖放：收本进程拖出来的 pane（4a-6，PaneDrag.swift），插在两行之间变成新 tab。以后还要收拖进来的 tab，
-// 注册拖动类型时别写死成只有 pane 的。
+// TabRename.swift）。+ 在 toolbar 里（4a-3）。
+// 拖放（4a-6）：收本进程拖出来的 pane 和 tab，插在两行之间（PaneDrag.swift）；有多个 tab 时一行能
+// 拖出去（排序、拖进别的窗口、拖出窗口开新窗口，TabDrag.swift）。Ctrl+点击不开始拖。
 // 一行的排法照 kelp-app.md §6.4：标题从左边开始，状态图标在 × 左边、位置固定。
 
 import AppKit
@@ -57,7 +57,9 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         table.doubleAction = #selector(doubleClicked)
         rename.commit = { [weak self] in self?.actions.rename($0, $1, $2) }
         rename.ended = { [weak self] _ in self?.markRenaming() }
-        table.registerForDraggedTypes([PaneDrag.type])
+        table.registerForDraggedTypes([PaneDrag.type, TabDrag.type])
+        table.setDraggingSourceOperationMask(.move, forLocal: true)
+        table.setDraggingSourceOperationMask([], forLocal: false)
         table.setAccessibilityLabel("Tabs")
 
         let scroll = NSScrollView()
@@ -212,6 +214,9 @@ final class SidebarTable: NSTableView {
     /// 中键按下时那一行的 tab。记 id 不记行号：按下和松开之间列表可能变了（比如别的 tab 退出关掉了），
     /// 行号会指到另一个 tab 上（同 Drawn 模式 session.rs 的 release_click）。
     private var middlePressed: UInt64?
+    /// 左键按下的屏幕坐标：拖 tab 的起点（TabDrag.swift 的 willBeginAt）。每次左键按下都更新；拖动会话
+    /// 只在一次按下的跟踪里开，所以 willBeginAt 读到的就是这次按下的点。
+    private(set) var pressedAt: NSPoint?
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -221,9 +226,11 @@ final class SidebarTable: NSTableView {
         requestMenu(event)
     }
 
+    /// Ctrl+点击和右键一样弹菜单：不选行，也不交给表格（不开始拖动）。
     override func mouseDown(with event: NSEvent) {
-        guard event.modifierFlags.contains(.control) else { return super.mouseDown(with: event) }
-        requestMenu(event)
+        if event.modifierFlags.contains(.control) { return requestMenu(event) }
+        pressedAt = window?.convertPoint(toScreen: event.locationInWindow)
+        super.mouseDown(with: event)
     }
 
     private func requestMenu(_ event: NSEvent) {

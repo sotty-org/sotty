@@ -1,5 +1,6 @@
 // 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、右键菜单、双击改名、
-// 拖格子拖窗口、× 的显示、放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
+// 拖唯一的格子拖窗口、× 的显示、放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内
+// 合成，直接交给格子（AGENTS.md）。
 
 import AppKit
 import XCTest
@@ -55,6 +56,20 @@ final class TabStripTests: XCTestCase {
     }
 
     /// cell 里 (x, 1) 处的鼠标事件。
+    /// 拖动会话和拖窗口都换成计数的，在 body 里数：多个 tab 时格子上拖动开的是拖动会话
+    /// （TabDrag.swift），只有一个 tab 时才拖窗口，两样都要数。
+    func countingDrags(_ body: (_ drags: () -> Int) throws -> Void) rethrows {
+        let saved = TerminalWindowController.beginDraggingSession
+        defer { TerminalWindowController.beginDraggingSession = saved }
+        var sessions = 0, windows = 0
+        TerminalWindowController.beginDraggingSession = { _, _, _, _ in
+            sessions += 1
+            return true
+        }
+        strip.dragWindow = { _ in windows += 1 }
+        try body { sessions + windows }
+    }
+
     func mouse(
         _ type: NSEvent.EventType, _ cell: NSView, x: CGFloat, flags: NSEvent.ModifierFlags = [],
         clicks: Int = 1
@@ -167,34 +182,31 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(calls, ["select 2", "close 1", "close 3"])
     }
 
-    /// 在格子上按下再拖过阈值：选了 tab，再拖窗口，交出的是按下时的事件，一次按下只拖一次；没拖过
-    /// 阈值、松开以后再拖都不算。一个 tab（占满整条，标题栏上没有别处可拖）和多个 tab 都是这样。
-    func testDraggingACellMovesTheWindow() {
+    /// 只有一个 tab 时（格子占满整条，标题栏上没有别处可拖）在格子上按下再拖过阈值：选了 tab，再拖
+    /// 窗口，交出的是按下时的事件，一次按下只拖一次；没拖过阈值、松开以后再拖都不算。多个 tab 时拖的
+    /// 是 tab（TabDragTests）。
+    func testDraggingTheOnlyCellMovesTheWindow() {
         var dragged: [NSEvent] = []
         strip.dragWindow = { dragged.append($0) }
-        for count in [1, 3] {
-            dragged = []
-            calls = []
-            show(tabs(count), active: 1)
-            let cell = strip.cells[count - 1]
-            if count == 1 { XCTAssertEqual(cell.frame.width, strip.bounds.width) }
-            let down = mouse(.leftMouseDown, cell, x: 10)
-            cell.mouseDown(with: down)
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
-            XCTAssertEqual(dragged.count, 0, "under the threshold")
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
-            XCTAssertEqual(dragged.count, 1)
-            XCTAssertTrue(dragged.first === down)
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
-            XCTAssertEqual(dragged.count, 1, "once per press")
-            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
-            // 按下、松开，再来一个拖动事件：没按着，不拖。
-            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
-            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
-            XCTAssertEqual(dragged.count, 1, "released")
-            XCTAssertEqual(calls, ["select \(count)", "select \(count)"])
-        }
+        show(tabs(1), active: 1)
+        let cell = strip.cells[0]
+        XCTAssertEqual(cell.frame.width, strip.bounds.width)
+        let down = mouse(.leftMouseDown, cell, x: 10)
+        cell.mouseDown(with: down)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
+        XCTAssertEqual(dragged.count, 0, "under the threshold")
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
+        XCTAssertEqual(dragged.count, 1)
+        XCTAssertTrue(dragged.first === down)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+        XCTAssertEqual(dragged.count, 1, "once per press")
+        cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
+        // 按下、松开，再来一个拖动事件：没按着，不拖。
+        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
+        cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+        XCTAssertEqual(dragged.count, 1, "released")
+        XCTAssertEqual(calls, ["select 1", "select 1"])
     }
 
     /// 中键在别的格子松开不算。
@@ -444,13 +456,19 @@ final class TabStripTests: XCTestCase {
         }
         show(tabs(3), active: 1)
         let cell = strip.cells[1]
-        cell.rightMouseDown(with: mouse(.rightMouseDown, cell, x: 30))
-        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 40, flags: .control))
-        // 按 Ctrl 按下的不是拖窗口的起点。
-        var dragged = 0
-        strip.dragWindow = { _ in dragged += 1 }
-        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
-        XCTAssertEqual(dragged, 0)
+        countingDrags { drags in
+            cell.rightMouseDown(with: mouse(.rightMouseDown, cell, x: 30))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 40, flags: .control))
+            // 按 Ctrl 按下的不是拖动的起点。
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 0)
+            XCTAssertEqual(calls, [], "a right click does not select")
+            // 反过来：不按 Ctrl 按下再拖，开了拖动（计数数得到）。
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 40))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 1)
+        }
 
         show([], active: nil)
         let content = try XCTUnwrap(strip.dropIndicator.superview)
@@ -458,7 +476,7 @@ final class TabStripTests: XCTestCase {
         content.mouseDown(with: mouse(.leftMouseDown, content, x: 60, flags: .control))
         XCTAssertEqual(
             menus, ["tab 2 (30.0, 1.0)", "tab 2 (40.0, 1.0)", "bar (50.0, 1.0)", "bar (60.0, 1.0)"])
-        XCTAssertEqual(calls, [], "a right click does not select")
+        XCTAssertEqual(calls, ["select 2"], "only the plain press selects")
     }
 
     /// 双击：第一下选 tab，第二下开始改名，预填标题，标题藏起来，接着拖不拖窗口。Return 提交：
@@ -466,37 +484,42 @@ final class TabStripTests: XCTestCase {
     func testDoubleClickRenames() throws {
         var renames: [String] = []
         strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
-        var dragged = 0
-        strip.dragWindow = { _ in dragged += 1 }
         show(tabs(2), active: 1)
         let cell = strip.cells[1]
-        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30))
-        XCTAssertNil(field(cell))
-        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30, clicks: 2))
-        XCTAssertEqual(calls, ["select 2", "select 2"])
-        let input = try XCTUnwrap(field(cell))
-        XCTAssertEqual(input.stringValue, "tab 2")
-        XCTAssertEqual(input.accessibilityLabel(), "Tab Name")
-        XCTAssertTrue(cell.title.isHidden)
-        XCTAssertEqual(strip.rename.id, 2)
-        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
-        XCTAssertEqual(dragged, 0)
-
-        key("x", 7)
-        key("\r", 36)
-        XCTAssertEqual(renames, ["2 x tab 2"])
-        XCTAssertNil(field(cell))
-        XCTAssertFalse(cell.title.isHidden)
-        XCTAssertNil(strip.rename.id)
-
-        strip.beginRename(1)
-        let first = strip.cells[0]
-        XCTAssertNotNil(field(first))
-        key("y", 16)
-        key("\u{1b}", 53)
-        XCTAssertEqual(renames, ["2 x tab 2"], "escape does not rename")
-        XCTAssertNil(field(first))
-        XCTAssertFalse(first.title.isHidden)
+        try countingDrags { drags in
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30))
+            XCTAssertNil(field(cell))
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30, clicks: 2))
+            XCTAssertEqual(calls, ["select 2", "select 2"])
+            let input = try XCTUnwrap(field(cell))
+            XCTAssertEqual(input.stringValue, "tab 2")
+            XCTAssertEqual(input.accessibilityLabel(), "Tab Name")
+            XCTAssertTrue(cell.title.isHidden)
+            XCTAssertEqual(strip.rename.id, 2)
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 0, "the second press does not start a drag")
+    
+            key("x", 7)
+            key("\r", 36)
+            XCTAssertEqual(renames, ["2 x tab 2"])
+            XCTAssertNil(field(cell))
+            XCTAssertFalse(cell.title.isHidden)
+            XCTAssertNil(strip.rename.id)
+    
+            strip.beginRename(1)
+            let first = strip.cells[0]
+            XCTAssertNotNil(field(first))
+            key("y", 16)
+            key("\u{1b}", 53)
+            XCTAssertEqual(renames, ["2 x tab 2"], "escape does not rename")
+            XCTAssertNil(field(first))
+            XCTAssertFalse(first.title.isHidden)
+    
+            // 反过来：单击按下再拖，开了拖动（计数数得到）。
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 1)
+        }
     }
 
     /// 编辑中：那个 tab 没了就取消（不调）；活动 tab 换了就提交；标题和格子宽度变了输入框跟着走。

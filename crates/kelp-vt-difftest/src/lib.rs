@@ -9,6 +9,7 @@ pub mod ghostty;
 pub mod kelp;
 pub mod png;
 pub mod replay;
+pub mod watchdog;
 
 use std::fmt;
 

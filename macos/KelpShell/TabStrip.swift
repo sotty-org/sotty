@@ -1,8 +1,9 @@
 // 顶部的 tab 条（KELP_CHROME_NATIVE，tab 在顶部时放进 toolbar，docs/design/macos-shell.md §3.6 4a-3）：
 // 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键、右键经 TabActions 交给
 // Rust，双击就地改名（TabRename.swift，4a-4）。不当第一响应者：点了 tab 以后键盘还在终端里。在格子
-// 上按下再拖动是拖窗口：只有一个 tab 时格子占满整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成
-// 多个 tab 时拖动是排序）。pane 拖到 tab 条上松手变成新 tab（4a-6，PaneDrag.swift），插入的位置画一条竖线。
+// 上按下再拖动：有多个 tab 时拖这个 tab（排序、拖进别的窗口、拖出窗口开新窗口，TabDrag.swift）；只有
+// 一个 tab 时拖窗口：格子占满整条，标题栏上没有别处可拖。Ctrl+点击和双击改名的那一下不开始拖。pane
+// 和 tab 拖到 tab 条上松手插在那里（4a-6，PaneDrag.swift），插入的位置画一条竖线。
 
 import AppKit
 
@@ -16,7 +17,11 @@ final class TabStrip: NSView {
 
     var actions = TabActions()
     /// 在格子上按下再拖动时拖窗口，参数是那次按下的事件。测试换成记录调用：真的拖窗口要等真的松开。
-    var dragWindow: @MainActor (NSEvent) -> Void = { $0.window?.performDrag(with: $0) }
+    /// 窗口不显示时不拖：用户只能拖显示着的窗口，测试忘了换掉时也不会进拖窗口的跟踪。
+    var dragWindow: @MainActor (NSEvent) -> Void = { event in
+        guard let window = event.window, window.isVisible else { return }
+        window.performDrag(with: event)
+    }
     /// 现在的格子，从左到右，和快照的顺序一样。
     private(set) var cells: [TabStripCell] = []
     private(set) var snapshot = TabSnapshot.empty
@@ -47,7 +52,7 @@ final class TabStrip: NSView {
         content.menuRequested = { [weak self] view, point in self?.actions.barContextMenu(view, point) }
         rename.commit = { [weak self] in self?.actions.rename($0, $1, $2) }
         rename.ended = { [weak self] id in self?.cells.first { $0.id == id }?.renaming = false }
-        registerForDraggedTypes([PaneDrag.type])
+        registerForDraggedTypes([PaneDrag.type, TabDrag.type])
         setAccessibilityElement(true)
         setAccessibilityRole(.tabGroup)
         setAccessibilityLabel("Tabs")
@@ -93,7 +98,7 @@ final class TabStrip: NSView {
             id: id,
             select: { [weak self] in self?.actions.select($0) },
             close: { [weak self] in self?.actions.close($0) },
-            drag: { [weak self] in self?.dragWindow($0) },
+            drag: { [weak self] in self?.drag(id, from: $0) },
             showMenu: { [weak self] in self?.actions.contextMenu($0, $1, $2) },
             rename: { [weak self] in self?.beginRename($0) })
     }
@@ -146,7 +151,7 @@ final class TabStrip: NSView {
     }
 }
 
-// MARK: pane 拖进来
+// MARK: pane、tab 拖进来
 
 extension TabStrip {
     /// 落点插到哪一格（按最后一份快照，0...n）：中线在落点左边的格子有几个。x 是 content 的坐标。
@@ -163,7 +168,7 @@ extension TabStrip {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard PaneDrag.pane(in: sender) != nil else {
+        guard TabBarDrop(sender) != nil else {
             dropIndicator.isHidden = true
             return []
         }
@@ -177,8 +182,8 @@ extension TabStrip {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         dropIndicator.isHidden = true
-        guard let (pane, from) = PaneDrag.pane(in: sender) else { return false }
-        actions.movePane(pane, dropIndex(sender), from)
+        guard let drop = TabBarDrop(sender) else { return false }
+        drop.perform(actions, at: dropIndex(sender))
         return true
     }
 
