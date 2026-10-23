@@ -335,6 +335,38 @@ fn shutdown_hangs_up_child_and_joins() {
     );
 }
 
+/// `PtyTracker` 等的是 `Pty` 的 drop 返回：子进程半秒内不理挂断，PTY 线程收完尸之前一直算数，
+/// `wait` 等到它为止。
+#[test]
+fn the_tracker_waits_until_the_child_is_reaped() {
+    let options = Options {
+        shell: Some(Shell::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "trap '' HUP; echo ready; sleep 0.5; trap - HUP; exec sleep 30".into(),
+            ],
+        )),
+        ..Default::default()
+    };
+    let pty = pty::new(&options, SIZE).expect("spawn pty");
+    let handler = Arc::new(FairMutex::new(Recorder::default()));
+    let (tx, _notes) = mpsc::channel();
+    let tracker = io::PtyTracker::default();
+    let (sender, _thread) =
+        io::spawn_tracked(pty, handler.clone(), Listener(tx), true, &tracker).expect("spawn io");
+    wait_output(&handler, "ready");
+    let started = Instant::now();
+    sender.send(PtyMsg::Shutdown).unwrap();
+    assert_eq!(tracker.wait(started + Duration::from_millis(200)), 1);
+    assert_eq!(tracker.wait(started + TIMEOUT), 0);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(300),
+        "returned after {waited:?}"
+    );
+}
+
 /// 等输出里出现 `needle`，返回到那时为止的全部输出。
 fn wait_output(handler: &FairMutex<Recorder>, needle: &str) -> String {
     let deadline = Instant::now() + TIMEOUT;

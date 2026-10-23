@@ -447,17 +447,25 @@ esac
 
     /// 这个测试进程直接起的 login 有几个（每个 tab 的 shell 一个）。
     fn our_logins() -> usize {
+        our_login_pids().len()
+    }
+
+    /// 同 [`our_logins`]，给出 pid。
+    fn our_login_pids() -> Vec<i32> {
         let out = std::process::Command::new("/bin/ps")
-            .args(["-axo", "ppid=,comm="])
+            .args(["-axo", "pid=,ppid=,comm="])
             .output()
             .unwrap();
         let me = std::process::id().to_string();
         String::from_utf8(out.stdout)
             .unwrap()
             .lines()
-            .filter_map(|l| l.trim().split_once(' '))
-            .filter(|(ppid, comm)| *ppid == me && comm.trim().ends_with("login"))
-            .count()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let (pid, ppid, comm) = (f.next()?, f.next()?, f.next()?);
+                (ppid == me && comm.ends_with("login")).then(|| pid.parse().unwrap())
+            })
+            .collect()
     }
 
     /// 第 4b 阶段第 2 步：New Window 发 NEW_WINDOW，带着 seed 建的第二个窗口开一个 tab，工作
@@ -562,9 +570,23 @@ esac
 
         // 第一个窗口照常。
         assert!(unsafe { kelp_window_validate_command(win, close, null_mut()) });
+        let logins = our_login_pids();
+        assert_eq!(logins.len(), 1);
         unsafe {
             kelp_window_free(win);
             kelp_app_free(app);
+        }
+        // kelp_app_free 等 PTY 线程收完尸才返回（Session::shutdown）：第一个窗口那个 tab 的 login
+        // 已经退出并且收了尸，进程马上退出也不会留下它。紧接着查，不经过 ps（ps 本身要十几 ms，
+        // 不等也够 login 退出）。
+        for pid in logins {
+            // SAFETY: 信号 0 只做检查。
+            let r = unsafe { libc::kill(pid, 0) };
+            let err = std::io::Error::last_os_error().raw_os_error();
+            assert!(
+                r == -1 && err == Some(libc::ESRCH),
+                "kelp_app_free returned before login {pid} was reaped"
+            );
         }
         drop(layer);
     }

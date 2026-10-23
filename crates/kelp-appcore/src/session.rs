@@ -673,6 +673,10 @@ enum Seed {
 const MAX_SEEDS: usize = 8;
 const SEED_TTL: Duration = Duration::from_secs(10);
 
+/// 退出时最多等多久让 PTY 线程挂断子进程、收完尸（[`Session::shutdown`]）。实测正常 15–19 ms，
+/// 刚开就关的约 130 ms（要等 100 ms 那次补发的 SIGHUP）；子进程不理挂断时等满。
+const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
+
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpaqueHold {
@@ -793,6 +797,8 @@ pub struct Session {
     image_pastes: Vec<ImagePaste>,
     #[cfg(unix)]
     next_image_paste: u64,
+    /// 所有 pane 的 PTY 线程，退出时等它们收完尸（[`Session::shutdown`]）。
+    ptys: kelp_term::io::PtyTracker,
 }
 
 /// 对一个窗口求值的命令状态（按键分发、菜单校验）：tab 数、选区、侧栏、全屏都读这个窗口的。
@@ -938,6 +944,7 @@ impl Session {
             image_pastes: Vec::new(),
             #[cfg(unix)]
             next_image_paste: 0,
+            ptys: Default::default(),
             #[cfg(unix)]
             image_worker: None,
         }
@@ -1149,6 +1156,7 @@ impl Session {
         let options = SpawnOptions {
             env,
             cwd,
+            ptys: self.ptys.clone(),
             ..Default::default()
         };
         match Pane::spawn(core, grid, options, gate, listener) {
@@ -5957,7 +5965,13 @@ impl Session {
     }
 
     /// 进程要退出了（系统退出时进程直接结束，Session 不会被 drop）：删掉 IPC 的 socket 文件、
-    /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程）。
+    /// 命令行工具的目录和粘贴存的图片，放掉 pane（挂断子进程），最多等 [`PTY_EXIT_WAIT`] 让
+    /// PTY 线程收完尸。
+    ///
+    /// 等是在调用方的线程上：winit 前端的 `exiting` 和 Swift 的 `kelp_app_free` 都在主线程。
+    /// Swift 调之前已经关掉了全部窗口，用户看不到这段等待，只是进程多活这么久。不等的话，进程
+    /// 一退出，还在补发 SIGHUP 的 PTY 线程跟着没了，之后才出生的 shell 收不到挂断，留成孤儿
+    /// （kelp-term `pty::unix` 的 Drop）。到期不杀，剩下的随进程结束。
     pub fn shutdown(&mut self) {
         for w in self.windows.iter_mut() {
             w.sidebar_anim = None;
@@ -5978,8 +5992,21 @@ impl Session {
             warn!("could not remove pasted images: {err}");
         }
         self.panes.clear();
+        self.wait_for_ptys(PTY_EXIT_WAIT);
         #[cfg(feature = "frame-stats")]
         self.stats.flush();
+    }
+
+    /// 等放掉的 pane 的 PTY 线程收完尸，最多等 `limit`，返回还剩几个。
+    pub fn wait_for_ptys(&self, limit: Duration) -> usize {
+        let started = Instant::now();
+        let left = self.ptys.wait(started + limit);
+        if left > 0 {
+            warn!("{left} PTYs still hanging up after {limit:?}, not waiting for them");
+        } else {
+            debug!("PTYs released in {:?}", started.elapsed());
+        }
+        left
     }
 
     /// 开始记帧的统计（[`crate::frame_stats`]），写到 state 目录下。`frontend` 是 `winit` 或
@@ -9379,6 +9406,7 @@ mod tests {
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
             cwd,
+            ptys: app.ptys.clone(),
             ..Default::default()
         };
         let grid = GridSize {
@@ -12266,6 +12294,33 @@ mod tests {
         assert!(next.is_some_and(|t| t <= at), "{next:?} {at:?}");
     }
 
+    /// 退出时等 PTY 线程收完尸再返回：子进程 150 ms 内不理挂断，shutdown 等到它被挂断为止。
+    #[test]
+    #[cfg(unix)]
+    fn shutdown_waits_for_the_ptys() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        open_fake_tab(
+            &mut app,
+            "trap '' HUP; : > ready; sleep 0.15; trap - HUP; exec sleep 30",
+            Some(dir.path().to_owned()),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "the shell never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = Instant::now();
+        app.shutdown();
+        let took = started.elapsed();
+        assert_eq!(app.ptys.live(), 0, "returned after {took:?}");
+        assert!(
+            took >= Duration::from_millis(100),
+            "returned after {took:?}"
+        );
+    }
+
     /// 退出时视图的文字来源放掉 pane：之后 Services 问不到已经关掉的内核。
     #[test]
     #[cfg(target_os = "macos")]
@@ -14072,6 +14127,7 @@ mod tests {
         };
         let options = SpawnOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ptys: app.ptys.clone(),
             ..Default::default()
         };
         let core = Box::new(kelp_vt::Terminal::new(config));
