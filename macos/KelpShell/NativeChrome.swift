@@ -188,7 +188,9 @@ final class ChromeController: NSSplitViewController {
             // 记实际的宽度（夹过的）：之后回报的是它。
             expandedWidth = sidebarWidth
         } else if sidebarItem.isCollapsed != new.collapsed {
-            // 收起以后输入框看不见，打的字会进到看不见的地方：先提交。
+            // 收起以后输入框看不见，打的字会进到看不见的地方：先提交。带动画收起时输入框什么时候
+            // 失焦说不准，所以不靠失焦提交。变异测不出这一行：测试里收起侧栏，输入框当场失焦，
+            // 照样提交了。
             sidebarTabs?.rename.commitNow()
             if animate && old?.position == new.position {
                 sidebarItem.animator().isCollapsed = true
