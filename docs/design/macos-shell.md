@@ -970,6 +970,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     4. Drawn 下：两个调用都什么也不做，记 debug（和 `kelp_pane_move_to_tab` 一样，拖放只在原生 tab 栏和侧栏上有）。`Session::move_tab`、`move_tab_to_new_window` 本身不看模式，以后 winit 前端要做时再开放。
   - 补两个漏洞（【读源码】现在的 `move_tab_to_new_window`）：
     - 同一个 tab 在新窗口出来之前又被拖出去一次：会登记两个 seed，第二个新窗口把 tab 从第一个新窗口里抢走，第一个窗口空了又关掉。改成登记前看一下表里有没有还没过期的 `Seed::Tab(同一个 tab)`，有就什么也不做。
+      - 还有一段空档没挡（afb 复查，2026-10-23，这次不改）：`kelp_window_new` 取走 seed 以后、新窗口第一次定下网格之前，表里已经没有这个 seed，同一个 tab 再拖一次会登记第二个。不会抢 tab：第一个新窗口先定下网格就把 tab 挪走，第二个新窗口按下一条的 `from` 检查发现 tab 不在登记时的窗口里，开一个工作目录在 home 的 tab。
     - 新窗口还没出来，tab 又被 `kelp_tab_move_to_window` 拖进了别的窗口（kelp-f6 提的）：现在的 `fill_new_window` 只看 tab 还在不在，会把它从那个窗口抢走。改成 `Seed::Tab` 同时记下登记时 tab 所在的窗口，新窗口出来时 tab 不在那个窗口里了，就当作找不到，开一个工作目录在 home 的 tab（和 tab 已经关了一样）。
     - 窗口里只有这一个 tab 时拖出去：结果是开一个新窗口、关掉旧窗口，等于换了个窗口。Swift 侧这时拖 tab 本来就是拖窗口（4a-3），不会发起；Rust 再挡一道，什么也不做。挪到已有的窗口（`kelp_tab_move_to_window`）不受这条限制：把唯一的 tab 拖进别的窗口就是合并窗口，源窗口关掉。
   - 焦点（【读源码】`move_tab` 走 `tab_switched`）：挪进目标窗口的 tab，它的焦点 pane 按目标窗口有没有焦点报；源窗口切到别的 tab 时照常报。新窗口建出来时 view 默认算有焦点（Swift 随后把它设成 key）。

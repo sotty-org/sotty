@@ -6454,6 +6454,12 @@ impl Session {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
+        // 第一次定下网格之前窗口就关了：不开 tab，也不挪，seed 跟着窗口丢掉。按 ABI 12 Swift 在
+        // CLOSE_WINDOW 的回调里就 free 窗口，现在走不到这里，是兜底。
+        if ws.closing {
+            debug!("{win:?} closed before its first layout; no tab opened");
+            return;
+        }
         if !ws.tabs.is_empty() {
             return;
         }
@@ -10990,6 +10996,12 @@ mod tests {
         /// 再接一个 800×500 的离屏窗口 `win`，带上 `seed`，然后定下网格（前端显示窗口后第一次
         /// set_titlebar）。
         fn attach(&mut self, win: WindowId, seed: u64, mode: ChromeMode) {
+            self.attach_unlaid(win, seed, mode);
+            self.app.set_titlebar(win, TitlebarMetrics::default());
+        }
+
+        /// 只 attach，前端还没报标题栏，窗口还没第一次定下网格。
+        fn attach_unlaid(&mut self, win: WindowId, seed: u64, mode: ChromeMode) {
             let layer = objc2_quartz_core::CAMetalLayer::new();
             let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
             // SAFETY: layer 放进 more，比 Session 晚 drop。
@@ -11005,7 +11017,6 @@ mod tests {
             }
             .unwrap();
             self.more.push(layer);
-            self.app.set_titlebar(win, TitlebarMetrics::default());
         }
 
         /// `win` 的 tab，按顺序。
@@ -14814,7 +14825,8 @@ mod tests {
         assert!(opened[0] != b.tab, "{opened:?}");
         assert_eq!(h.tabs(WIN2), [&[b.tab][..], &other].concat());
         assert_eq!(h.tabs(WIN), [a.tab]);
-        // 回到原来的窗口也不算：登记之后离开过。
+        // 登记之后离开过、新窗口出来时又回到了登记时的窗口：照样挪过去。只看新窗口出来那一刻
+        // tab 在不在登记时的窗口里。
         h.app.tab_move_to_window(WIN, b.tab, 9);
         h.app.tab_move_to_new_window(WIN, b.tab);
         h.app.tab_move_to_window(WIN2, b.tab, 0);
@@ -14826,6 +14838,27 @@ mod tests {
             [b.tab],
             "it is back in the window it came from"
         );
+    }
+
+    /// 新窗口在第一次定下网格之前就关了（兜底，Swift 现在走不到）：不按 seed 挪 tab，tab 留在
+    /// 原来的窗口里。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_window_closed_before_its_first_layout_takes_no_tab() {
+        let mut h = native_window(TabPlacement::Top);
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+
+        h.app.tab_move_to_new_window(WIN, b.tab);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+        h.attach_unlaid(WIN2, 1, ChromeMode::Native);
+        h.app.close_requested(WIN2);
+        h.app.set_titlebar(WIN2, TitlebarMetrics::default());
+        assert!(h.tabs(WIN2).is_empty());
+        assert_eq!(h.tabs(WIN), [a.tab, b.tab]);
     }
 
     /// kelp_tab_move_to_new_window 什么也不做的情况：Drawn、正在关的窗口、tab 不在这个窗口里、
