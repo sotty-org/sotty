@@ -959,10 +959,15 @@ impl Session {
         )
     }
 
-    /// 对 `win` 求值的菜单状态（`None` 或者窗口已经不在：没有窗口）。
+    /// 对 `win` 求值的菜单状态（`None`、窗口已经不在或者正在关：没有窗口）。
     pub fn command_state(&self, win: Option<WindowId>) -> impl CommandState + '_ {
-        let win = win.filter(|&win| self.windows.get(win).is_some());
+        let win = win.filter(|&win| self.windows.get(win).is_some_and(|w| !w.closing));
         WindowCommands { session: self, win }
+    }
+
+    /// `win` 正在关（[`Session::close_window`] 之后、前端释放之前）。
+    fn closing(&self, win: WindowId) -> bool {
+        self.windows.get(win).is_some_and(|w| w.closing)
     }
 
     /// 不带窗口的 New Tab 开新窗口：一个终端窗口都没有（都在关也算），前端又能开。
@@ -1045,6 +1050,10 @@ impl Session {
         after: Option<TabId>,
         cwd: Option<std::path::PathBuf>,
     ) {
+        if self.closing(win) {
+            debug!("no tab opened: {win:?} is closing");
+            return;
+        }
         // 生产代码里窗口都有视图（[`WindowState`]），走到这里是调用方给错了窗口。
         let Some(grid) = self.windows.view(win).map(|w| w.grid.current()) else {
             warn!("no tab opened: {win:?} has no view");
@@ -1999,8 +2008,16 @@ impl Session {
             .push_window(w.id, WindowEffect::SetTitle(title));
     }
 
-    /// 在 `win` 上执行一条命令（菜单、快捷键）。
+    /// 在 `win` 上执行一条命令（菜单、快捷键、右键菜单）。正在关的窗口（发了 CLOSE_WINDOW、
+    /// 前端还没释放）不再接命令：不能在它里面开出 tab，New Window 也不从它取工作目录。
     fn perform(&mut self, win: WindowId, action: Action) {
+        if self.closing(win) {
+            debug!(
+                "command {} for a closing window; dropped",
+                commands::id(action)
+            );
+            return;
+        }
         debug!("command {}", commands::id(action));
         // 命令（菜单、快捷键）来了，就地改名先提交：编辑时的复制粘贴不经过这里（菜单直接发给
         // 输入框）。
@@ -3260,6 +3277,7 @@ impl Session {
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid(win);
+        self.refresh_handle(win);
         // 每一帧先过 GPU 这一关：设备丢了就不再画（网格照样应用，子进程照样拿到新尺寸）。
         // kelp-render 在设备丢失后上传字形会 panic，所以碰 GPU 的事都在 paint 里。
         let Some(w) = self.windows.view_mut(win) else {
@@ -3734,6 +3752,10 @@ impl Session {
     /// pane 拖到原生 tab 栏或侧栏上松手（`kelp_pane_move_to_tab`）：拆成 `win` 里的新 tab，
     /// 见 [`Session::move_pane_to_tab`]。pane 可以在别的窗口里。
     pub fn pane_move_to_tab(&mut self, win: WindowId, pane: PaneId, index: usize) {
+        if self.closing(win) {
+            debug!("{pane:?} dropped on {win:?}, which is closing; not moved");
+            return;
+        }
         if self.native_call(win, "move a pane") {
             self.move_pane_to_tab(win, pane, index);
         }
@@ -4110,14 +4132,30 @@ impl Session {
         }
     }
 
+    /// 每帧画之前按指针现在的位置重算抓手：布局变了（放大、关 pane、调分隔线、切 tab、窗口
+    /// 变大小）而指针没动时，不画过期的抓手，指针形状也跟着改。这一帧本来就要画，不另要帧。
+    fn refresh_handle(&mut self, win: WindowId) {
+        let pos = self.windows.get(win).and_then(|w| w.pointer);
+        let want = pos.and_then(|pos| self.handle_under(win, pos));
+        if let Some(ws) = self.windows.get_mut(win)
+            && ws.handle != want
+        {
+            ws.handle = want;
+            self.update_grip_cursor(win);
+        }
+    }
+
     /// 在抓手上按下左键：发 BEGIN_PANE_DRAG，前端当场开始拖动，松手时调 kelp_pane_move_to_tab。
     /// 和 `titlebar_press` 一样不记要等松开才清的状态（拖动开始后这次按下的 mouseUp 会被拖动
     /// 会话吃掉）；不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
+    /// 按指针现在的位置重新算，不信缓存的 `handle`：指针没动时布局也可能变了（放大、关掉旁边的
+    /// pane、用键盘调分隔线）。
     fn handle_press(&mut self, win: WindowId) -> bool {
         if self.mods.contains(kelp_core::Modifiers::CTRL) {
             return false;
         }
-        let Some((pane, true)) = self.windows.get(win).and_then(|w| w.handle) else {
+        let pos = self.windows.get(win).and_then(|w| w.pointer);
+        let Some((pane, true)) = pos.and_then(|pos| self.handle_under(win, pos)) else {
             return false;
         };
         let Some(rect) = self.active_layout(win).rect_of(pane) else {
@@ -15569,6 +15607,8 @@ mod tests {
             !seen.iter().any(|e| e.contains("BeginPaneDrag")),
             "{seen:?}"
         );
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
         h.app.set_modifiers(kelp_core::Modifiers::empty());
         h.app
             .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
@@ -15602,5 +15642,175 @@ mod tests {
         h.app.move_pane_to_tab(WIN, c.pane, 0);
         assert_eq!(h.app.panes.tab_of(c.pane), Some(c.tab));
         assert_eq!(title(&h, c.pane).as_deref(), Some("logs"));
+    }
+
+    /// 指针停在 b 的抓手上不动，放大 b：抓手不再画也按不到（afb 实测的情况），指针形状也换回来。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn zooming_under_a_still_pointer_drops_the_handle() {
+        let (mut h, _, b, _, rb) = stacked_panes(ChromeMode::Native);
+        h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
+        assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+        drain(&mut h.app, |_| {});
+        h.app.perform(WIN, Action::ZoomPane);
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+        let seen = effects(&mut h.app);
+        assert!(
+            !seen.iter().any(|e| e.contains("BeginPaneDrag")),
+            "{seen:?}"
+        );
+        h.app
+            .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, Some(1));
+        drain(&mut h.app, |_| {});
+        h.app.render(WIN);
+        assert_eq!(ws_mut(&mut h.app).handle, None);
+        assert_eq!(shapes(&mut h.app), [CursorShape::Default]);
+    }
+
+    /// 窗口发了 CLOSE_WINDOW、前端还没释放时不再接命令：快捷键、菜单、tab 栏的 +、拖进来的
+    /// pane 都丢掉，菜单按没有窗口算。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_closing_window_takes_no_commands() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        let new_tab = command_id(Action::NewTab);
+        let enabled = |app: &Session, win| {
+            commands::menu_item_enabled(new_tab, &app.command_state(Some(win)), false)
+        };
+        assert!(enabled(&h.app, WIN2));
+        h.app.close_window(WIN2);
+        assert!(!enabled(&h.app, WIN2));
+        h.app.perform(WIN2, Action::NewTab);
+        h.app
+            .main_message(MainMsg::Command(Some(WIN2), new_tab, false));
+        h.app.tab_new(WIN2);
+        h.app.pane_move_to_tab(WIN2, b.pane, 0);
+        assert!(h.tabs(WIN2).is_empty());
+        assert_eq!(h.app.panes.tab_of(b.pane), Some(a.tab));
+        h.app.set_can_open_windows(true);
+        drain(&mut h.app, |_| {});
+        h.app.perform(WIN2, Action::NewWindow);
+        assert_eq!(effects(&mut h.app), Vec::<String>::new());
+        h.app.perform(WIN, Action::NewWindow);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+    }
+
+    /// 拆出正在组字的 pane：组字取消，不带到新 tab 里。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_cancels_its_composition() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (_, b, _) = split_tab_then_another(&mut h);
+        h.app.preedit(
+            WIN,
+            Some(Preedit {
+                text: "你".into(),
+                cursor: Some((3, 3)),
+                clusters: Vec::new(),
+            }),
+        );
+        let composing = |app: &Session| {
+            let pane = app.panes.get(b.pane).unwrap();
+            (pane.composing, pane.view.preedit().is_some())
+        };
+        assert_eq!(composing(&h.app), (true, true));
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        assert_eq!(composing(&h.app), (false, false));
+    }
+
+    /// pane 上挂着粘贴确认时把它拆到别的窗口：确认撤掉，迟到的回答不往里粘。同一个窗口里
+    /// 切 tab 本来就撤掉粘贴确认；挪到别的窗口时原来的 tab 还在前面，只有这一处管。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_drops_a_paste_waiting_on_it() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let (_, b, _) = split_tab_then_another(&mut h);
+        drain(&mut h.app, |_| {});
+        h.app.paste_text(WIN, "ls\nrm x\n".to_owned());
+        let asked = confirms(&mut h.app);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        h.app.move_pane_to_tab(WIN2, b.pane, 0);
+        let mut dismissed = false;
+        drain(&mut h.app, |effect| {
+            dismissed |= matches!(effect, Effect::Window(WIN, WindowEffect::DismissSheet(id)) if id == asked[0].0);
+        });
+        assert!(dismissed);
+        h.app.main_message(MainMsg::DialogResult {
+            id: asked[0].0,
+            answer: Answer::Confirm,
+        });
+        assert_eq!(b.pasted(), Vec::<String>::new());
+    }
+
+    /// 拖着分隔线时把它旁边的 pane 拆出去：拖动结束。拆的是焦点 pane、或者在同一个窗口里时，
+    /// 结束手势、切 tab 也会结束它；这里拆的是另一个 pane，挪到别的窗口，只有这一处管。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn moving_a_pane_out_ends_a_divider_drag() {
+        use kelp_core::MouseButton::Left;
+        let (mut h, left, right) = split_window();
+        h.attach(WIN2, 0, ChromeMode::Native);
+        assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
+        let divider = h.app.active_layout(WIN).dividers[0].rect;
+        let at = (
+            f64::from(divider.x + divider.w / 2.0),
+            f64::from(divider.y + divider.h / 2.0),
+        );
+        h.app.pointer_moved(WIN, at);
+        h.app.mouse_button(WIN, Some(Left), true, None);
+        h.app.pointer_moved(WIN, (at.0 + 30.0, at.1));
+        assert!(ws(&h.app).split_drag.is_some());
+        h.app.move_pane_to_tab(WIN2, left.pane, 0);
+        assert!(ws(&h.app).split_drag.is_none());
+    }
+
+    /// pane 挪到别的窗口：原来的窗口按剩下的 pane 重排（下一帧 resize）。焦点：拆出来的 pane
+    /// 在没有焦点的目标窗口里报失去焦点，留下的 pane 接过焦点；前端随后把目标窗口设成 key，
+    /// 两边各报一次。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_pane_moved_to_another_window_relays_both_and_hands_focus_over() {
+        use crate::fake_core::Call;
+        let focus = |t: &FakeTab| -> Vec<bool> {
+            let calls = std::mem::take(&mut *t.calls.lock().unwrap());
+            calls
+                .into_iter()
+                .filter_map(|c| match c {
+                    Call::Focus(f) => Some(f),
+                    _ => None,
+                })
+                .collect()
+        };
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        h.attach(WIN2, 0, ChromeMode::Native);
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
+        // WIN 是 key 窗口；WIN2 建出来时当作有焦点，这里让它交出去。
+        h.app.focus_changed(WIN2, false);
+        h.app.focus_changed(WIN, true);
+        h.app.render(WIN);
+        drain(&mut h.app, |_| {});
+        let half = h.app.panes.get(a.pane).unwrap().size().cols;
+        let _ = (focus(&a), focus(&b));
+
+        h.app.move_pane_to_tab(WIN2, b.pane, 0);
+        h.app.render(WIN);
+        assert!(h.app.panes.get(a.pane).unwrap().size().cols > half);
+        assert_eq!(focus(&a), [true]);
+        assert_eq!(focus(&b), [false]);
+
+        h.app.focus_changed(WIN, false);
+        h.app.focus_changed(WIN2, true);
+        assert_eq!(focus(&a), [false]);
+        assert_eq!(focus(&b), [true]);
     }
 }
