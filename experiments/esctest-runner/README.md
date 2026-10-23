@@ -54,6 +54,7 @@ cargo run --release -- --compare results/kelp results/alacritty
   - `--timeout=0.2`：内核当场应答，不需要等 esctest 默认的 1 s。不认识的查询会等满超时。
   - `--xterm-checksum=334`：esctest 默认按 xterm #279 以前的方式解读 DECRQCRA，空格子会被读成 0x10000。esctest 的 README 给 xterm 的设置是 `checksumExtension: 23` 配合这个参数，kelp 引擎照样设：`Terminal::set_checksum_default(23)`（不取负、不加属性、不省略空格、用完整码点，空格子按空格算）。
   - `--xterm-reverse-wrap=383`：esctest 默认按 xterm 383 以前的反向折行测（?45 不管软换行、能绕到底行）。xterm 383 起 ?45 只退进软换行的行，原来的行为挪到 ?1045；kelp-vt 和 libghostty 都照新的做。要按 esctest 原来的默认测，在 `--` 后面写 `--xterm-reverse-wrap=0`（`--` 后面给了同名参数，运行器就不加自己的默认值）。
+  - `--` 后面给 `--action=list-known-bugs` 这类不跑测试的动作时，两种模式都以失败退出：没有测试结果，也没有计数行。`--one-process` 时清单本身在 esctest.log 里。
 - **alacritty 引擎**：用 alacritty_terminal 0.26（Apache-2.0，普通依赖）。宿主该答的照 Alacritty app 的做法答：PtyWrite 写回，窗口尺寸按 80×25、格子 10×20 像素答，颜色查询用和 kelp 一样的颜色答；剪贴板读取两边都不答。alacritty 没有 DECRQCRA，靠校验和读屏幕的测试都会超时失败。
 - **结果怎么认**：从 esctest 的日志里读。
   - esctest 报失败、traceback 是 "Should have failed" 的记成 should-have-failed：esctest 的已知问题清单里记着 xterm 这里会失败，被测内核却通过了。不算内核的错，分诊时单独看。

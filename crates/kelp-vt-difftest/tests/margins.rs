@@ -414,6 +414,21 @@ const PIECES: &[&str] = &[
     "\x1b[?1049l",
 ];
 
+/// 字符保护和选择性擦除。
+const PROTECT: &[&str] = &[
+    "\x1b[1\"q",
+    "\x1b[0\"q",
+    "\x1b[2\"q",
+    "\x1bV",
+    "\x1bW",
+    "\x1b[?J",
+    "\x1b[?1J",
+    "\x1b[?2J",
+    "\x1b[?K",
+    "\x1b[?1K",
+    "\x1b[?2K",
+];
+
 /// 带零宽码点的片段，DECAWM 关的例子里不用：写满最后一列以后零宽码点挂在哪一格，kelp 和 libghostty
 /// 本来就不一样（差异清单 zero-width-at-edge-nowrap）。
 const ZERO_WIDTH: &[&str] = &["e\u{301}", "\u{2764}\u{fe0f}", "\u{1f468}\u{200d}\u{1f469}"];
@@ -505,6 +520,10 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
         // 每例要么 DECAWM 关、不写零宽码点，要么相反；要么开 DECOM、不用 HPA 这一组，要么相反。
         let (nowrap, origin) = (rng.below(3) == 0, rng.below(2) == 0);
         let mut pool: Vec<&str> = PIECES.to_vec();
+        // 三分之一的例子混进字符保护和选择性擦除：受保护标记要跟着边距里的插入、删除、滚动走。
+        if i % 3 == 2 {
+            pool.extend(PROTECT);
+        }
         pool.extend(if nowrap {
             &["\x1b[?7l"][..]
         } else {

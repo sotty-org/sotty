@@ -13,7 +13,7 @@
 [[divergence]]
 id = "ed2-scrollback"
 sequence = 'text\r\n\e[2J'
-ghostty = "ED 2 清屏，内容不进 scrollback；但主屏最后一个非空行是 OSC 133 提示符时，改成先推进 scrollback 再清（Terminal.zig eraseDisplay 的 .complete 分支，Ghostty #905：让提示符下的 ^L 不丢内容）"
+ghostty = "ED 2 清屏，内容不进 scrollback；但主屏最后一个非空行是 OSC 133 提示符时，改成先推进 scrollback 再清（Terminal.zig eraseDisplay 的 .complete 分支，Ghostty #905：让提示符下的 ^L 不丢内容）。DECSED 2（\\e[?2J）走同一个分支，同样推"
 alacritty = "ED 2 先把屏幕内容推进 scrollback，再清屏"
 kelp = "ghostty"
 reason = "跟 ghostty，包括提示符启发式：从底部往上跳过空行，第一个有内容的行里有提示符区的格子（133;A 之后、B/C 之前写的）就先推进 scrollback，光标跟着上移，移出顶部则停在左上角。M2 已实现并和 libghostty 比对（common/mod.rs 的 ed2_* 用例）"
@@ -353,7 +353,7 @@ found_by = "复查员探针；kelp-vt-difftest 上复现"
 [[divergence]]
 id = "no-scrollback-ed2-prompt-rows"
 sequence = '主屏没有 scrollback（上限 0）：out\r\n\e]133;A\a$ \e[2J，之后再 resize'
-ghostty = "提示符下的 ED 2 照样把屏幕内容推进 history（ed2-scrollback 的启发式）。没有 scrollback 时滚动删的是活动区的行，碰不到这些行，它们一直留到下一次 resize：用户滚不到、滚动条也不算（PageList.zig:3300、3868），但会参加这次 resize 的 reflow，再被 eraseHistory 删掉（Screen.zig resize）。实测：变窄时光标被它们往下推了几行；在 alt screen 上 resize、回到主屏后，被 ED 2 清掉的内容又出现在屏幕上"
+ghostty = "提示符下的 ED 2（DECSED 2 也一样）照样把屏幕内容推进 history（ed2-scrollback 的启发式）。没有 scrollback 时滚动删的是活动区的行，碰不到这些行，它们一直留到下一次 resize：用户滚不到、滚动条也不算（PageList.zig:3300、3868），但会参加这次 resize 的 reflow，再被 eraseHistory 删掉（Screen.zig resize）。实测：变窄时光标被它们往下推了几行；在 alt screen 上 resize、回到主屏后，被 ED 2 清掉的内容又出现在屏幕上"
 alacritty = "未比较"
 kelp = "own"
 reason = "没有 scrollback 时 ED 2 清掉的内容就该没了。kelp 把推出去的行当作立刻删掉（hidden），history 一直是 0，之后的 resize 也不会把它们带回来。只在主屏 scrollback 设成 0、又用了 shell 集成的时候会碰到。reflow.rs 随机差分的上限 0 档遇到这种情况就停止这个用例"

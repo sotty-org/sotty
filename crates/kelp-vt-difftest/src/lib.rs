@@ -74,6 +74,8 @@ pub struct Cell {
     pub text: String,
     pub wide: Wide,
     pub style: Style,
+    /// 受保护（DECSCA、SPA 之后写的），选择性擦除跳过它。
+    pub protected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

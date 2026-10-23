@@ -72,14 +72,26 @@ impl Kelp {
             let n = (history - out.len()).min(snap.rows.len());
             out.extend(snap.rows[..n].iter().map(line));
         }
+        self.mark_protected(&mut out, 0);
         out
+    }
+
+    /// 从整个屏幕第 `first` 行起的 `lines` 填上受保护标记。
+    fn mark_protected(&self, lines: &mut [Line], first: usize) {
+        for (k, l) in lines.iter_mut().enumerate() {
+            for (cell, p) in l.cells.iter_mut().zip(self.term.row_protected(first + k)) {
+                cell.protected = p;
+            }
+        }
     }
 
     /// 活动区的每一行，不管视口在哪（`dump` 的 `lines` 是视口）。
     pub fn active_lines(&self) -> Vec<Line> {
         let mut snap = RenderSnapshot::default();
         self.term.snapshot_from(self.term.history(), &mut snap);
-        snap.rows.iter().map(line).collect()
+        let mut lines: Vec<Line> = snap.rows.iter().map(line).collect();
+        self.mark_protected(&mut lines, self.term.history());
+        lines
     }
 
     pub fn scroll_viewport(&mut self, scroll: ViewportScroll) {
@@ -172,6 +184,8 @@ fn line(row: &kelp_core::Row) -> Line {
                 .extra(c)
                 .map_or(Color::Default, |e| color(e.underline_color));
             Cell {
+                // 快照里没有；`mark_protected` 再填。
+                protected: false,
                 text,
                 wide,
                 style: Style {
@@ -224,6 +238,8 @@ impl Reference for Kelp {
         self.snap.damage.clear();
 
         let (x, y, pending_wrap) = self.term.cursor_state();
+        let mut lines: Vec<Line> = fresh.rows.iter().map(line).collect();
+        self.mark_protected(&mut lines, self.term.viewport_top());
         Dump {
             cols: fresh.cols,
             rows: fresh.rows_count,
@@ -235,7 +251,7 @@ impl Reference for Kelp {
             },
             alt_screen: self.term.is_alt_screen(),
             history: self.term.history(),
-            lines: fresh.rows.iter().map(line).collect(),
+            lines,
         }
     }
 }
