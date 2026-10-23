@@ -538,6 +538,8 @@ impl Ghostty {
                 GHOSTTY_SCROLL_VIEWPORT_DELTA_PROMPT,
                 GhosttyTerminalScrollViewportValue { delta_prompt: 1 },
             ),
+            // 搜索跳到匹配，libghostty 的 C API 没有对应的操作；差分测试不生成它。
+            S::Reveal(_) => return,
         };
         // SAFETY: 句柄有效，联合体按 tag 填了对应的字段。
         unsafe {

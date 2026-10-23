@@ -426,6 +426,7 @@ impl TerminalCore for AlacrittyTerminal {
         snap.viewport = Viewport {
             display_offset: grid.display_offset(),
             history: grid.history_size(),
+            top: 0,
         };
         self.seq += 1;
         snap.source = (self.id, self.seq);
@@ -491,8 +492,9 @@ impl TerminalCore for AlacrittyTerminal {
             }
             ViewportScroll::Top => self.term.scroll_display(Scroll::Top),
             ViewportScroll::Bottom => self.term.scroll_display(Scroll::Bottom),
-            // alacritty 不解析 OSC 133，没有提示符位置
-            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => {}
+            // alacritty 不解析 OSC 133，没有提示符位置；这个后端不支持搜索，没有跳到匹配
+            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt | ViewportScroll::Reveal(_) => {
+            }
         }
     }
 
@@ -522,6 +524,8 @@ impl TerminalCore for AlacrittyTerminal {
                 self.term.selection = None;
                 self.armed = false;
             }
+            // 这个后端不支持搜索
+            SelectOp::Span { .. } => {}
         }
     }
 

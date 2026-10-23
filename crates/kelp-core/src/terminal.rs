@@ -7,6 +7,7 @@ use crate::event::{ClipboardKind, ProgramStatus, TermEvent};
 use crate::grid::HyperlinkId;
 use crate::image::ImagePolicy;
 use crate::input::{KeyEvent, MouseEvent};
+use crate::search::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
 use crate::snapshot::{CursorShape, RenderSnapshot, ViewPoint};
 
 /// 给每个终端实例分配一个进程内唯一的 id，写进 `RenderSnapshot::source`。
@@ -114,6 +115,9 @@ pub enum ViewportScroll {
     /// 跳到上一个 / 下一个 OSC 133 提示符。
     PrevPrompt,
     NextPrompt,
+    /// 让这一行（稳定编号，见 [`GridPos`]）出现在视口里：已经在视口里就不动，否则把它滚到视口中间
+    /// （到头就停在头上）。搜索跳到匹配用。不支持搜索的内核什么都不做。
+    Reveal(u64),
 }
 
 /// [`TerminalCore::clear_to_start`]（⌘K）做了什么。
@@ -138,7 +142,8 @@ pub enum SelectionKind {
     Block,
 }
 
-/// 选区操作，坐标是视口坐标。内核把它换算成自己的位置记录，滚动和 reflow 时选区跟着内容走。
+/// 选区操作，坐标是视口坐标（`Span` 除外）。内核把它换算成自己的位置记录，滚动和 reflow 时选区
+/// 跟着内容走。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectOp {
     Start {
@@ -159,6 +164,14 @@ pub enum SelectOp {
         point: ViewPoint,
     },
     Clear,
+    /// 按稳定坐标设一个按字选的选区，两端都包含（关掉查找栏时把当前匹配设成选区）。`layout` 是拿到
+    /// 坐标时的 [`SearchSpace::layout`]，和当前的不一样时什么都不做；行已经修剪掉时也什么都不做。
+    /// 不支持搜索的内核什么都不做。
+    Span {
+        start: GridPos,
+        end: GridPos,
+        layout: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +256,31 @@ pub trait TerminalCore: Send {
     fn scroll_viewport(&mut self, scroll: ViewportScroll);
     fn select(&mut self, op: SelectOp);
     fn selection_text(&self) -> Option<String>;
+    /// 当前屏幕上搜 `query` 的范围（`live_from` 和查询串的长度有关）。不支持搜索的内核返回 None，
+    /// 宿主这时不显示查找栏。
+    fn search_space(&self, _query: &SearchQuery<'_>) -> Option<SearchSpace> {
+        None
+    }
+    /// 找出起点落在 `rows`（稳定编号）里的匹配，按位置顺序追加到 `out`。为了跨软换行匹配，会往后多读
+    /// 几行，但不报告起点在 `rows` 外面的匹配，所以相邻的块不会重复报，也不会漏报。匹配可以重叠
+    /// （"aaa" 里有两处 "aa"），这样怎么分块结果都一样。
+    ///
+    /// 持锁调用。每次调用的工作量由内核限住：报满 `max_matches` 个匹配，或者扫过的内容到了内核的工作量
+    /// 预算，扫完当前这一行就停，返回 `Done { next: Some(下一行) }`，调用方放锁以后从那里接着调。所以
+    /// 可以直接把整个要扫的范围传进来，最多多报一行里的匹配。kelp-vt 每次持锁的实测见
+    /// `docs/design/kelp-vt-search.md` §4。`layout` 和当前的不一样时什么都不做，返回 `Stale`。
+    ///
+    /// 默认实现（不支持搜索的内核）什么都不报，返回 `Done { next: None }`，调用方不会因此反复重试。
+    fn find(
+        &self,
+        _query: &SearchQuery<'_>,
+        _layout: u64,
+        _rows: std::ops::Range<u64>,
+        _max_matches: usize,
+        _out: &mut Vec<SearchMatch>,
+    ) -> FindOutcome {
+        FindOutcome::Done { next: None }
+    }
     /// 有没有选区，约定和 `selection_text().is_some()` 一致：只选了空白也算有。菜单校验（Copy
     /// 能不能点）这类频繁调用的地方用它，不必把整段选区拼成字符串。默认实现按 `selection_text`
     /// 算，后端应该覆盖成不分配内存的版本。
