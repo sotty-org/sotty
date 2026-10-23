@@ -208,31 +208,56 @@ final class RuntimeTests: XCTestCase {
                 return draw($0)
             }
             runtime.start()
-            // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒；再跑半秒，
-            // 让提示符之后可能紧跟着的帧画完。
+            // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒。
             let promptBy = Date(timeIntervalSinceNow: 15)
             while lastVisibleLine(controller) != Self.prompt && Date() < promptBy {
                 _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
             }
             XCTAssertEqual(
                 lastVisibleLine(controller), Self.prompt, "display link \(link): no prompt on screen")
-            _ = CFRunLoopRunInMode(.defaultMode, 0.5, false)
+            XCTAssertGreaterThan(runtime.ticks, 0, "display link \(link): ticks are not counted")
+            // 再等 Rust 1.2 秒没有 tick，最多 10 秒：提示符之后还有推迟的进程探测（同一个 pane 每秒
+            // 最多一次），落进下面的测量里约 0.3 ms。
+            let quietBy = Date(timeIntervalSinceNow: 10)
+            var quietSince = Date()
+            var seen = runtime.ticks
+            while Date().timeIntervalSince(quietSince) < 1.2 && Date() < quietBy {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+                if runtime.ticks != seen {
+                    (seen, quietSince) = (runtime.ticks, Date())
+                }
+            }
+            XCTAssertGreaterThanOrEqual(
+                Date().timeIntervalSince(quietSince), 1.2,
+                "display link \(link): Rust kept ticking after the prompt")
             let fellThrough = dir.appendingPathComponent("fell-through").path
             XCTAssertFalse(
                 FileManager.default.fileExists(atPath: fellThrough), "zsh read the fallback rc")
             try assertHistoryIsOurs()
 
+            // 最多量 3 个 3 秒的窗口，有一个 CPU 低于 3 ms、tick 不超过 1 次就算过：前面的测试留下的
+            // AppKit 延时工作（输入法、手势的 timer 等）偶尔落进第一个窗口。以前提示符后只等 0.5 秒、
+            // 只量一个窗口，配前缀跑实测 0.1–3.9 ms，下一个窗口回到 0.65–0.93 ms。真在空转的话每个
+            // 窗口都超；CPU 不超的周期性醒来（每 1.5 秒一次时实测每个窗口 0.3 ms），tick 次数照样多。
             frames = 0
-            let cpu = threadCPU()
-            let start = Date()
-            while Date().timeIntervalSince(start) < 3 {
-                _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
-            }
-            let ms = threadCPU() - cpu
-            NSLog("idle 3 s, display link \(link): \(frames) frames, main thread CPU \(ms) ms")
+            var windows: [(ms: Double, ticks: Int)] = []
+            repeat {
+                let (cpu, ticks) = (threadCPU(), runtime.ticks)
+                let start = Date()
+                while Date().timeIntervalSince(start) < 3 {
+                    _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
+                }
+                windows.append((threadCPU() - cpu, runtime.ticks - ticks))
+            } while windows.count < 3 && !windows.contains { $0.ms < 3 && $0.ticks <= 1 }
+            // 显示器睡着时 display link 那一轮跳过，配前缀的数字差得多：只和同一状态的比。
+            let report = windows.map { String(format: "%.2f ms %d ticks", $0.ms, $0.ticks) }
+                .joined(separator: ", ") + "; display asleep \(displayIsAsleep(screen))"
+            NSLog("idle 3 s, display link \(link): \(frames) frames, main thread \(report)")
             XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
-            // 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
-            XCTAssertLessThan(ms, 3, "display link \(link): main thread CPU while idle")
+            // CPU 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
+            XCTAssertTrue(
+                windows.contains { $0.ms < 3 && $0.ticks <= 1 },
+                "display link \(link): main thread busy while idle (\(report))")
 
             // 上面的 0 帧要有意义：要一帧时真的画得出来，画完又停下。
             frames = 0
@@ -251,13 +276,18 @@ final class RuntimeTests: XCTestCase {
         }
     }
 
+    /// 只读，不唤醒显示器。没有屏幕时看主显示器。
+    func displayIsAsleep(_ screen: NSScreen?) -> Bool {
+        let display = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .uint32Value ?? CGMainDisplayID()
+        return CGDisplayIsAsleep(display) != 0
+    }
+
     /// 屏幕没有 vsync 时 XCTSkip（原因见 FrameLinkTests.noVsyncReason）。
     func requireVsync(on screen: NSScreen?) throws {
         guard let screen else { throw XCTSkip("no screen to drive a display link") }
-        let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
-            .uint32Value ?? CGMainDisplayID()
         if let reason = FrameLinkTests.noVsyncReason(
-            displayAsleep: CGDisplayIsAsleep(display) != 0,
+            displayAsleep: displayIsAsleep(screen),
             session: CGSessionCopyCurrentDictionary() as NSDictionary?)
         {
             throw XCTSkip(reason)
