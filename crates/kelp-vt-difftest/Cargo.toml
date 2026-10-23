@@ -31,5 +31,8 @@ required-features = ["ghostty"]
 bindgen = { version = "0.72", optional = true }
 
 [dev-dependencies]
+# examples/memsoak.rs：和 app 一样的全局分配器；取 loadavg、内存压力。
+kelp-alloc = { path = "../kelp-alloc" }
+libc = "0.2"
 # tests/divergences.rs 解析差异清单。版本和特性跟 workspace 里其他 crate 一样，不引入新依赖。
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }

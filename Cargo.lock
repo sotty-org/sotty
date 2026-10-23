@@ -1319,9 +1319,11 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "bindgen",
+ "kelp-alloc",
  "kelp-core",
  "kelp-rec",
  "kelp-vt",
+ "libc",
  "miniz_oxide 0.8.9",
  "toml",
 ]
