@@ -226,9 +226,11 @@ typedef enum {
      * Kelp 在后台、这个 pane 用户没在看、新变成 blocked 或 done，并且这个 pane 上次发这一种通知
      * 之后用户看过它（blocked 和 done 各记各的）。Kelp 在前台时变成的不补发；从 done 直接变成的
      * blocked（idle_prompt）不发。同一批里一个 tab 最多一条（几个 pane 同时有时 blocked 优先）。
-     * blocked 和 REQUEST_ATTENTION 一一对应：同一批里接着就有 REQUEST_ATTENTION。done 只发这一个。
+     * 同一批里有 blocked，就接着发一个 REQUEST_ATTENTION（几个 tab 同时 blocked 时也只发一个）；
+     * 只有 done 时不发。
      * 点通知：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；tab 已经关了
-     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。 */
+     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。KELP_CHROME_DRAWN 的窗口
+     * kelp_tab_select 不生效，点通知只把 app 带到前面、不切 tab（删掉 Drawn 时这句一起删）。 */
     KELP_EFFECT_AGENT_NOTIFY = 31,
 } kelp_effect_tag_e;
 

@@ -111,6 +111,9 @@ impl Default for Mark {
 impl<K: Copy + Eq + Hash> Attention<K> {
     /// 按 tab 现在的情况更新，返回这次要通知的：`(tab, 哪种)`，一个 tab 最多一项。有
     /// [`Notice::Blocked`] 就要跳一下。`app_active` 为 false 表示 Kelp 在后台。
+    ///
+    /// 这里的 tab 在分屏时是 pane。调用方（`Session::sync_attention`）同一批里一个 tab 只发一条，
+    /// Blocked 优先：被压掉的那个 pane 的 Done 在这里已经算通知过了，要等用户看过它才会再发。
     pub fn update(&mut self, tabs: &[TabView<K>], app_active: bool) -> Vec<(K, Notice)> {
         self.tabs.retain(|id, _| tabs.iter().any(|t| t.tab == *id));
         let mut notices = Vec::new();
