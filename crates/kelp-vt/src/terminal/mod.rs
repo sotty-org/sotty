@@ -468,6 +468,19 @@ impl Terminal {
         self.st.cursor_at_prompt()
     }
 
+    /// 整个屏幕（scrollback 加活动区）第 `i` 行哪些格子受保护（DECSCA、SPA），行号同
+    /// [`Terminal::snapshot_from`]。快照里没有这一项。差分测试用。
+    #[doc(hidden)]
+    pub fn row_protected(&self, i: usize) -> Vec<bool> {
+        self.st
+            .screen()
+            .pages
+            .row(i)
+            .map_or_else(Vec::new, |(page, row)| {
+                page.cells(row).iter().map(|c| c.is_protected()).collect()
+            })
+    }
+
     /// 活动区第 `y` 行的 OSC 133 标记：(133;A 的行, 提示符的续行)。差分测试用。
     pub fn row_prompt_marks(&self, y: u16) -> (bool, bool) {
         use crate::storage::RowFlags;

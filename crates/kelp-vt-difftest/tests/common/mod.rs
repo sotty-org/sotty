@@ -244,6 +244,69 @@ pub const CASES: &[(&str, &[u8])] = &[
         b"\x1b(0a\x1b(B\x1b[2b\x1b(0\x1b[b",
     ),
     ("rep_single_shift", b"\x1b*0\x1bNq\x1b[2b"),
+    // 字符保护：DECSCA（`CSI 1 " q`）的格子只有 DECSED、DECSEL 跳过；SPA（`ESC V`）的格子 ED、EL、ECH
+    // 也跳过。
+    ("decsca_decsed", b"ab\x1b[1\"qcd\x1b[0\"qef\x1b[?2J"),
+    ("decsca_ed_clears", b"ab\x1b[1\"qcd\x1b[0\"qef\x1b[2J"),
+    (
+        "decsca_ech_clears",
+        b"ab\x1b[1\"qcd\x1b[2\"qef\x1b[H\x1b[9X",
+    ),
+    (
+        "decsed_below",
+        b"ab\x1b[1\"qcd\x1b[\"q\r\nxy\x1b[1;2H\x1b[?J",
+    ),
+    (
+        "decsed_above",
+        b"ab\x1b[1\"qcd\x1b[\"q\r\nxy\x1b[2;1H\x1b[?1J",
+    ),
+    ("decsel_right", b"\x1b[1\"qab\x1b[0\"qcdef\x1b[1;2H\x1b[?K"),
+    ("decsel_left", b"ab\x1b[1\"qcd\x1b[0\"qef\x1b[1;6H\x1b[?1K"),
+    ("decsel_all", b"a\x1b[1\"qb\x1b[0\"qc\x1b[?2K"),
+    ("spa_ed", b"ab\x1bVcd\x1bWef\x1b[2J"),
+    ("spa_el", b"ab\x1bVcd\x1bWef\x1b[1;2H\x1b[K"),
+    ("spa_el_left", b"ab\x1bVcd\x1bWef\x1b[1;6H\x1b[1K"),
+    ("spa_ech", b"ab\x1bVcd\x1bWef\x1b[H\x1b[9X"),
+    ("spa_ed_with_bg", b"\x1b[44mab\x1bVcd\x1bWef\x1b[2J"),
+    // DECSCA 打开以后再 SPA 关掉：ED 照最近一次打开用的 SPA 跳过。
+    ("spa_after_decsca", b"\x1b[1\"qab\x1bVcd\x1bWef\x1b[2J"),
+    // DECSTR 忘掉最近一次用的是 SPA，ED 不再跳过；DECSED 照样跳过。
+    ("spa_decstr_ed", b"\x1bVab\x1bW\x1b[!p\x1b[2J"),
+    ("spa_decstr_decsed", b"\x1bVab\x1bW\x1b[!p\x1b[?2J"),
+    ("decsca_invalid", b"\x1b[3\"qab\x1b[1;1\"qcd\x1b[?2J"),
+    ("decsca_saved", b"\x1b[1\"q\x1b7\x1b[0\"q\x1b8ab\x1b[?2K"),
+    (
+        "decsca_wide",
+        "\x1b[1\"q中\x1b[0\"q中\x1b[1;1H\x1b[?K".as_bytes(),
+    ),
+    (
+        "spa_ech_splits_wide",
+        "\x1bV中\x1bWab\x1b[1;2H\x1b[2X".as_bytes(),
+    ),
+    (
+        "spa_ech_wide_at_end",
+        "a\x1bV中\x1bWb\x1b[H\x1b[2X".as_bytes(),
+    ),
+    (
+        "decsca_spacer_head",
+        "\x1b[1\"q0123456789abcdefghi中\x1b[0\"q\x1b[?2J".as_bytes(),
+    ),
+    ("decsca_rep", b"\x1b[1\"qa\x1b[3b\x1b[0\"qb\x1b[?2J"),
+    ("decaln_not_protected", b"\x1b[1\"q\x1b#8\x1b[?2J"),
+    ("decsca_il", b"\x1b[1\"qab\x1b[0\"q\x1b[H\x1b[L\x1b[?2J"),
+    ("decsca_ich", b"\x1b[1\"qab\x1b[0\"q\x1b[H\x1b[2@\x1b[?2J"),
+    ("decsca_su", b"\r\n\x1b[1\"qab\x1b[0\"q\x1b[S\x1b[?2J"),
+    // alt screen 有自己的"最近一次"：主屏用过 SPA，alt screen 上没有，ED 照常清。
+    ("spa_alt_screen", b"\x1bVab\x1b[?1049hcd\x1b[2J"),
+    (
+        "spa_alt_screen_back",
+        b"\x1bVab\x1bW\x1b[?1049h\x1b[?1049l\x1b[2J",
+    ),
+    // 受保护的行软换行：DECSED 只清没保护的格子，行的软换行留着。
+    (
+        "decsed_keeps_wrap",
+        b"\x1b[1\"q0123456789abcdefghijKL\x1b[0\"q\x1b[?2J",
+    ),
 ];
 
 /// 带 resize 的用例：(名字, 先喂的字节, 依次改成的尺寸, 之后再喂的字节)。
