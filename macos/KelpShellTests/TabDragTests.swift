@@ -168,11 +168,16 @@ final class TabDragTests: XCTestCase {
 
     // MARK: 侧栏是来源
 
-    /// 有多个 tab 时一行能拖，pasteboard 里只有那一行的 tab 编号；只有一行、行号不对时不拖。开始拖
-    /// 告诉窗口控制器。能放的操作：app 里 .move，app 外不能放。
+    /// 有多个 tab 时一行能拖，pasteboard 里只有那一行的 tab 编号；只有一行、行号不对时不拖。窗口
+    /// 不显示时不给 writer（NSTableView 就开不出真的会话）。能放的操作：app 里 .move，app 外不能放。
     func testASidebarRowOfSeveralDragsTheTab() throws {
         showSidebar(three)
         let table = sidebar.table
+        XCTAssertNotNil(table.window)
+        XCTAssertNil(sidebar.tableView(table, pasteboardWriterForRow: 1), "a hidden window")
+        let saved = TerminalWindowController.isOnScreen
+        defer { TerminalWindowController.isOnScreen = saved }
+        TerminalWindowController.isOnScreen = { _ in true }
         let item = try XCTUnwrap(sidebar.tableView(table, pasteboardWriterForRow: 1) as? NSPasteboardItem)
         XCTAssertEqual(item.types, [TabDrag.type])
         XCTAssertEqual(item.string(forType: TabDrag.type), "7")

@@ -103,17 +103,22 @@ extension TabStrip: NSDraggingSource {
 
 extension SidebarTabsController {
     /// 拖一行：有多个 tab 时拖这个 tab；只有一行时不拖（侧栏不拖窗口）。拖动会话由 NSTableView 开，
-    /// 图像是这一行，能放的操作按 loadView 里设的（app 里 .move，app 外不能放）。
+    /// 图像是这一行，能放的操作按 loadView 里设的（app 里 .move，app 外不能放）。窗口不显示时不给：
+    /// NSTableView 拿到 writer 才开会话，测试的窗口都不显示，开出来的真会话会等真的鼠标松开。
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
-        guard snapshot.tabs.count > 1, snapshot.tabs.indices.contains(row) else { return nil }
+        guard let window = tableView.window, TerminalWindowController.isOnScreen(window),
+            snapshot.tabs.count > 1, snapshot.tabs.indices.contains(row)
+        else { return nil }
         return TabDrag.pasteboardItem(snapshot.tabs[row].id)
     }
 
+    /// 起点用 SidebarTable 记下的按下位置（和顶部 tab 条一样）：SDK 没写 screenPoint 是按下的点还是
+    /// 过了拖动阈值时的点。
     func tableView(
         _ tableView: NSTableView, draggingSession session: NSDraggingSession,
         willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet
     ) {
-        actions.tabDragBegan(screenPoint)
+        actions.tabDragBegan(table.pressedAt ?? screenPoint)
     }
 
     func tableView(
@@ -127,7 +132,7 @@ extension SidebarTabsController {
 // MARK: 窗口控制器
 
 extension TerminalWindowController {
-    /// 落点在不在显示着的窗口上。测试换掉：测试的窗口都不显示。
+    /// 窗口显示着没有（侧栏只在显示着的窗口里给拖动的 writer）。测试换掉：测试的窗口都不显示。
     static var isOnScreen: (NSWindow) -> Bool = { $0.isVisible }
 
     /// 这个窗口的 tab 条或侧栏开始拖 tab：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能
@@ -139,17 +144,17 @@ extension TerminalWindowController {
     }
 
     /// 拖 tab 结束。没放下、是松开鼠标（按 Esc 取消时 operation 也是 none，当前事件是 keyDown）、
-    /// 落点又不在任何显示着的终端窗口里（含标题栏）时，开新窗口放这个 tab：大小照这个窗口，摆成按下
+    /// 落点上最上面的窗口又不是终端窗口（含标题栏；和 dragEnded 一样按 windowNumberAt 看，终端窗口
+    /// 被别的 app 盖住时，松在那个 app 上算拖出）时，开新窗口放这个 tab：大小照这个窗口，摆成按下
     /// 的那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、又不在 tab 条和侧栏上：算取消，
     /// 滑回原处。最后照 pane 那样按落点补报指针。窗口已经关了时 handle 是 nil，什么也不开。
     func tabDragEnded(_ tab: UInt64, at screenPoint: NSPoint, dropped: Bool) {
         defer { dragEnded(at: screenPoint) }
         let grab = tabGrab ?? NSSize(width: window.frame.width / 2, height: 0)
         tabGrab = nil
+        let top = Self.windowNumberAt(screenPoint)
         guard !dropped, let handle, let runtime, Self.currentEvent()?.type == .leftMouseUp,
-            !runtime.windows.contains(where: {
-                Self.isOnScreen($0.window) && $0.window.frame.contains(screenPoint)
-            })
+            !runtime.windows.contains(where: { $0.window.windowNumber == top })
         else { return }
         let frame = Self.tornOffFrame(size: window.frame.size, grab: grab, drop: screenPoint)
         let screen = NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? window.screen

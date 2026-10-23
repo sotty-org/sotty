@@ -849,21 +849,13 @@ final class RuntimeTests: XCTestCase {
         defer { runtime.shutdown() }
         var presented: [NSWindow] = []
         runtime.present = { presented.append($0) }
-        let saved = (
-            TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
-            TerminalWindowController.isOnScreen
-        )
-        defer {
-            (
-                TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt,
-                TerminalWindowController.isOnScreen
-            ) = saved
-        }
+        let saved = (TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt)
+        defer { (TerminalWindowController.currentEvent, TerminalWindowController.windowNumberAt) = saved }
         var current: NSEvent?
         TerminalWindowController.currentEvent = { current }
-        TerminalWindowController.windowNumberAt = { _ in 0 }
-        var onScreen: [NSWindow] = []
-        TerminalWindowController.isOnScreen = { window in onScreen.contains { $0 === window } }
+        // 落点上最上面的窗口号：0 是桌面。
+        var top = 0
+        TerminalWindowController.windowNumberAt = { _ in top }
         a.pushGeometry()
         runtime.start()
         func ids(_ controller: TerminalWindowController) -> [UInt64] {
@@ -919,9 +911,9 @@ final class RuntimeTests: XCTestCase {
         tearOff(t2, at: drop, dropped: false)
         current = up
         tearOff(t2, at: drop, dropped: true)
-        onScreen = [b.window]
+        top = b.window.windowNumber
         tearOff(t2, at: NSPoint(x: b.window.frame.midX, y: b.window.frame.midY), dropped: false)
-        onScreen = []
+        top = 0
         // t3 不在 a 里：Rust 不发 NEW_WINDOW，存下的 frame 照样清掉（不留给之后的 ⌘N）。
         tearOff(t3, at: drop, dropped: false)
         let quiet = Date(timeIntervalSinceNow: 0.5)
@@ -934,6 +926,8 @@ final class RuntimeTests: XCTestCase {
             TerminalWindowController.tornOffFrame(size: size, grab: NSSize(width: 40, height: 20), drop: drop),
             in: screen.visibleFrame)
         XCTAssertGreaterThan(expected.maxY, drop.y + 20, "the frame had to be moved onto the screen")
+        // 落点上是别的 app 的窗口：算拖出。
+        top = 424_242
         tearOff(t2, at: drop, dropped: false)
         waitUntil("the new window c", runtime.windows.count, tick: { runtime.tick() }) { $0 == 3 }
         let c = try XCTUnwrap(runtime.windows.last)
