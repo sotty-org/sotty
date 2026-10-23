@@ -4166,17 +4166,18 @@ impl Session {
         }
     }
 
-    /// 每帧画之前按指针现在的位置重算抓手：布局变了（放大、关 pane、调分隔线、切 tab、窗口
-    /// 变大小）而指针没动时，不画过期的抓手，指针形状也跟着改。这一帧本来就要画，不另要帧。
+    /// 每帧画之前按指针现在的位置重算抓手和指针形状：布局变了（放大、关 pane、分屏、调分隔线、
+    /// 切 tab、窗口变大小）而指针没动时，不画过期的抓手，分隔线的箭头也跟着出现或消失。前端会
+    /// 丢掉位置没变的移动（kelp-ffi `move_pointer`），等不到指针再动。这一帧本来就要画，不另要
+    /// 帧；形状没变时 `update_grip_cursor` 不发效果。
     fn refresh_handle(&mut self, win: WindowId) {
         let pos = self.windows.get(win).and_then(|w| w.pointer);
         let want = pos.and_then(|pos| self.handle_under(win, pos));
-        if let Some(ws) = self.windows.get_mut(win)
-            && ws.handle != want
-        {
+        if let Some(ws) = self.windows.get_mut(win) {
             ws.handle = want;
-            self.update_grip_cursor(win);
         }
+        // 只在抓手变了时才重算会漏掉分隔线：抓手一直是 None，分隔线却移到了指针下面。
+        self.update_grip_cursor(win);
     }
 
     /// 在抓手上按下左键：发 BEGIN_PANE_DRAG，前端当场开始拖动，松手时调 kelp_pane_move_to_tab。
@@ -13200,6 +13201,39 @@ mod tests {
         assert_eq!(clip.borrow().change_count, 2);
         assert_eq!(clip.borrow().text.as_deref(), Some("left text"));
         assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
+    }
+
+    /// 指针停着不动、布局变了（关掉分隔线另一边的 pane、再分屏）：下一帧画之前按指针现在的
+    /// 位置重算光标，不用等指针再动。kelp-ffi 会丢掉位置没变的移动（`move_pointer`），Swift
+    /// 在同一点反复报移动也到不了这里。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_divider_cursor_follows_the_layout_under_a_resting_pointer() {
+        let (mut h, left, right) = split_window();
+        let cursors = |app: &mut Session| {
+            let mut shapes = Vec::new();
+            drain(app, |effect| {
+                if let Effect::Window(WIN, WindowEffect::SetCursor(shape)) = effect {
+                    shapes.push(shape);
+                }
+            });
+            shapes
+        };
+        let at = center(h.app.active_layout(WIN).dividers[0].rect);
+        cursors(&mut h.app);
+        h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+        assert_eq!(cursors(&mut h.app), [CursorShape::ColResize]);
+
+        h.app.close_pane(right.pane);
+        h.app.render(WIN);
+        assert!(h.app.active_layout(WIN).dividers.is_empty());
+        assert_eq!(cursors(&mut h.app), [CursorShape::Default]);
+
+        split_fake(&mut h.app, left.tab, "exec sleep 30");
+        h.app.render(WIN);
+        let divider = h.app.active_layout(WIN).dividers[0].rect;
+        assert!(chrome::contains(divider, at.0, at.1), "{divider:?} {at:?}");
+        assert_eq!(cursors(&mut h.app), [CursorShape::ColResize]);
     }
 
     /// 拖分隔线：指针在线上时是左右箭头，拖过去两边的 pane 跟着改尺寸，焦点不变。双击等分。
