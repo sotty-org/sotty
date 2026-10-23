@@ -28,7 +28,6 @@ pub(crate) enum Mode {
     AltScroll,         // 1007
     MouseUrxvt,        // 1015
     MouseSgrPixels,    // 1016
-    AltSendsEscape,    // 1036
     AltScreen,         // 1047
     SaveCursor,        // 1048
     AltScreenSave,     // 1049
@@ -60,7 +59,6 @@ const DEC: &[(u16, Mode)] = &[
     (1007, Mode::AltScroll),
     (1015, Mode::MouseUrxvt),
     (1016, Mode::MouseSgrPixels),
-    (1036, Mode::AltSendsEscape),
     (1047, Mode::AltScreen),
     (1048, Mode::SaveCursor),
     (1049, Mode::AltScreenSave),
@@ -93,6 +91,9 @@ impl Default for ModeSet {
         m.set(Mode::CursorVisible, true);
         // 和 Ghostty app 的默认（grapheme-width-method = unicode）一致，见设计文档 §3.7。
         m.set(Mode::GraphemeCluster, true);
+        // 和 libghostty、alacritty 一样默认开：alt screen 里没开鼠标上报的程序（less、man）靠它把滚轮
+        // 转成方向键。DECSTR 不复位它（libghostty 的 softReset 也不复位）。
+        m.set(Mode::AltScroll, true);
         m
     }
 }

@@ -113,6 +113,34 @@ fn decrqm() {
     );
     assert_eq!(replies(&mut t, "\x1b[?9999$p"), "\x1b[?9999;0$y");
     assert_eq!(replies(&mut t, "\x1b[4$p"), "\x1b[4;2$y");
+    // 永远不实现的 ECMA-48 模式和 DECECM 报永久重置；同号的另一类模式不受影响。
+    assert_eq!(replies(&mut t, "\x1b[1$p"), "\x1b[1;4$y");
+    assert_eq!(replies(&mut t, "\x1b[19$p"), "\x1b[19;4$y");
+    assert_eq!(replies(&mut t, "\x1b[?117$p"), "\x1b[?117;4$y");
+    assert_eq!(replies(&mut t, "\x1b[?1$p"), "\x1b[?1;2$y");
+    assert_eq!(replies(&mut t, "\x1b[117$p"), "\x1b[117;0$y");
+    assert_eq!(replies(&mut t, "\x1b[9$p"), "\x1b[9;0$y");
+}
+
+/// 1007 默认开，和 libghostty 一样；DECSTR 不复位，RIS 复位。1036 不认识（宿主决定 Option 键发不发
+/// ESC，内核不看它）。
+#[test]
+fn alternate_scroll_defaults_on() {
+    let mut t = term();
+    assert!(t.modes().alternate_scroll);
+    assert_eq!(replies(&mut t, "\x1b[?1007$p"), "\x1b[?1007;1$y");
+    assert_eq!(
+        replies(&mut t, "\x1b[?1007l\x1b[!p\x1b[?1007$p"),
+        "\x1b[?1007;2$y",
+        "DECSTR 之后不变"
+    );
+    assert!(!t.modes().alternate_scroll);
+    assert_eq!(
+        replies(&mut t, "\x1bc\x1b[?1007$p"),
+        "\x1b[?1007;1$y",
+        "RIS"
+    );
+    assert_eq!(replies(&mut t, "\x1b[?1036h\x1b[?1036$p"), "\x1b[?1036;0$y");
 }
 
 fn hex(s: &str) -> String {
