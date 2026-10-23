@@ -1226,7 +1226,7 @@ final class RuntimeTests: XCTestCase {
         var removed: [[String]] = []
         runtime.notifications.authorization = { $0(.authorized) }
         runtime.notifications.removeDelivered = { removed.append($0) }
-        let chrome = try XCTUnwrap(controller.chromeController)
+        let chrome = controller.chromeController
         controller.pushGeometry()
         runtime.start()
         waitUntil("the first tab", chrome.tabs.tabs.count) { $0 == 1 }
@@ -1251,7 +1251,7 @@ final class RuntimeTests: XCTestCase {
         runtime.tick()
         waitUntil("the new window", runtime.windows.count, timeout: 5) { $0 == 2 }
         let other = try XCTUnwrap(runtime.windows.last)
-        let otherChrome = try XCTUnwrap(other.chromeController)
+        let otherChrome = other.chromeController
         other.pushGeometry()
         waitUntil("a tab in the new window", otherChrome.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
         other.tabActions.moveTab(first, 0)
