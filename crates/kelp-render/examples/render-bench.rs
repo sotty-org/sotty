@@ -36,7 +36,8 @@
 //! `--role app`（默认）先把进程的 task role 设成前台 app。从终端起的进程 role 是 unspecified，
 //! user-initiated、user-interactive 都被压在 default 的优先级 31 上，上面这些 QoS 都不生效；
 //! `--role cli` 就是这种情形（从终端 `cargo run` 起 Kelp 时一样）。JSON 里的 `main_pri`、`pty_pri`、
-//! `load_pri` 是三类线程实际的调度优先级。
+//! `load_pri` 是三类线程实际的调度优先级；`pty_pri` 等 PTY 线程把自己设成 user-initiated（以及
+//! `--pty-qos` 抬过）以后再读。
 //!
 //! 内容生成与原型相同：xorshift64* 同一个种子，ASCII 随机字符、随机 truecolor 前景、背景取 1/3 亮度、随机粗斜体。
 
@@ -525,6 +526,7 @@ mod qos {
 
     unsafe extern "C" {
         fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
+        fn pthread_get_qos_class_np(thread: Pthread, qos: *mut u32, rel: *mut i32) -> i32;
         fn pthread_override_qos_class_start_np(
             thread: Pthread,
             qos: u32,
@@ -575,6 +577,15 @@ mod qos {
         // SAFETY: 只改本线程的 QoS。
         let rc = unsafe { pthread_set_qos_class_self_np(qos, 0) };
         assert_eq!(rc, 0, "pthread_set_qos_class_self_np");
+    }
+
+    /// 线程现在的 QoS 档（不含 override）。
+    pub fn class(thread: Pthread) -> u32 {
+        let (mut qos, mut rel) = (0, 0);
+        // SAFETY: thread 是活着的线程，两个出参都有效。
+        let rc = unsafe { pthread_get_qos_class_np(thread, &mut qos, &mut rel) };
+        assert_eq!(rc, 0, "pthread_get_qos_class_np");
+        qos
     }
 
     /// 把别的线程的 QoS 抬到 `qos`，直到进程结束（override 不撤）。
@@ -683,6 +694,16 @@ fn spawn_cat(
     #[cfg(target_os = "macos")]
     let pri = {
         use std::os::unix::thread::JoinHandleExt;
+        // PTY 线程起来以后才把自己设成 user-initiated（kelp-term 的 `set_pty_thread_qos`），
+        // spawn 一返回就读，多半读到设之前的优先级
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while qos::class(thread.as_pthread_t()) != qos::USER_INITIATED {
+            assert!(
+                Instant::now() < deadline,
+                "PTY 线程 1 s 内没有设成 user-initiated"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if let Some(q) = pty_qos(&a.pty_qos) {
             qos::raise(thread.as_pthread_t(), q);
         }

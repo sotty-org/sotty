@@ -1236,7 +1236,7 @@ render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800
 
 bench 的选项（`render-bench lock`，带 `--features lock-stats`）：
 - `--load N` 另起 N 个 default QoS 的忙线程；
-- `--pty-qos initiated|interactive` 用 override 抬 PTY 线程；
+- `--pty-qos initiated|interactive` 用 override 抬 PTY 线程。合进 C 以后 PTY 线程自己就是 user-initiated，`--pty-qos default` 的意思是"不另外抬"，下表的 A 组（PTY 线程是 default QoS）用现在的 bench 已经复现不了；
 - `--lease narrow` 打开 kelp-term 的实验开关，PTY 线程要拿数据锁时才占 lease；
 - `--role app|cli` 设进程的 task role。
 
@@ -1269,6 +1269,10 @@ JSON 里有：
   - E 留在 `lock-stats` 的开关后面。
   - 不换锁（os_unfair_lock）。
   - Kelp 要不要自己设前台 role，等用户量完真实 Kelp 的 role 再定：从终端 `cargo run` 起的 Kelp 如果也是 31，C 在那里不生效。
+- 【实测】C 有没有让打字和 cat 变慢：release 的 kelp-ffi frame_bench 无窗口自检，A（不设）、C 各 5 次，顺序随机。
+  - 打字回显 p50：从终端起 A 10.2–12.6 ms、C 10.3–10.5 ms；前台 app role A 9.3–9.6 ms、C 9.4–9.5 ms。
+  - 固定时间窗里 cat 解析的量：从终端起 A 279–343 MB、C 306–350 MB；前台 app role A 240–352 MB、C 273–336 MB。cat 的噪声在 ±10% 上下，"没变慢"只能说到这个精度。
+  - 测量条件：frame_bench 是开着 `lock-stats` 编的（kelp-ffi 的 dev-dependency 打开了它），A、C 两边都带着持锁记录的开销；外部负载低于 4 核才开跑，所以这组数只说明不忙的时候没有变慢。满载时的好处来自第 3 轮，第 3 轮是用 override 抬的 PTY 线程，不是 `set_pty_thread_qos` 这条路径。
 
 ## 10. 不依赖接口、可以先动手的部分
 

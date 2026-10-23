@@ -76,6 +76,8 @@ pub fn take_leases() -> (Vec<Hold>, u64) {
 }
 
 /// 实验开关，只给基准程序用：`true` 时 PTY 线程要拿数据锁时才占 lease，之前的读不占。
+/// 不完全窄：占上 lease 以后 `try_lock_unfair` 没拿到数据锁、走 `continue` 回去接着读时，
+/// lease 仍然占着，一直到这一轮解析完。
 pub fn set_narrow_lease(on: bool) {
     NARROW_LEASE.store(on, Ordering::Relaxed);
 }
