@@ -678,6 +678,8 @@ impl State {
             Mode::Autowrap,
             Mode::CursorKeys,
             Mode::LeftRightMargins,
+            Mode::ReverseWrap,
+            Mode::ReverseWrapExt,
         ] {
             self.modes.set(m, defaults.get(m));
         }

@@ -660,10 +660,75 @@ impl State {
         c.pending_wrap = false;
     }
 
+    /// CUB、BS：左移。光标在左边距或它右边时停在左边距，在左边距左边时停在第 0 列（xterm 的
+    /// `CursorBack`；libghostty 不看左边距，差异清单 cub-left-margin）。
+    ///
+    /// DECAWM 开着、又开了反向折行时，到了左边距接着退到上一行的右边距（和 libghostty 的
+    /// `cursorLeft` 一样）：
+    /// - ?45：只退进软换行接过来的上一行，到滚动区顶行为止。光标本来就在顶行或更上面、又在左边距时，
+    ///   直接去滚动区左上角；
+    /// - ?1045（优先）：不管上一行是不是软换行；退过滚动区顶行时绕到底行的右边距，到第 0 行为止。
+    ///
+    /// 两种反向折行下，pending wrap 的光标先抵掉一步。
     pub(crate) fn cursor_left(&mut self, n: u16) {
+        let mut n = n.max(1);
+        let extended = self.modes.get(Mode::ReverseWrapExt);
+        let reverse =
+            self.modes.get(Mode::Autowrap) && (extended || self.modes.get(Mode::ReverseWrap));
+        let (top, bottom, right) = (self.top, self.bottom, self.right);
+        let x = self.screen().cursor.x;
+        let left = if x < self.left { 0 } else { self.left };
         let c = &mut self.screen_mut().cursor;
-        c.x = c.x.saturating_sub(n.max(1));
-        c.pending_wrap = false;
+        if !reverse {
+            c.x = x.saturating_sub(n).max(left);
+            c.pending_wrap = false;
+            return;
+        }
+        if c.pending_wrap {
+            c.pending_wrap = false;
+            n -= 1;
+            if n == 0 {
+                return;
+            }
+        }
+        if !extended && c.x == left && c.y <= top {
+            c.x = left;
+            c.y = top;
+            return;
+        }
+        loop {
+            let c = &mut self.screen_mut().cursor;
+            let step = (c.x - left).min(n);
+            c.x -= step;
+            n -= step;
+            if n == 0 {
+                break;
+            }
+            if c.y == top {
+                if !extended {
+                    break;
+                }
+                (c.x, c.y) = (right, bottom);
+                n -= 1;
+                continue;
+            }
+            if c.y == 0 {
+                break;
+            }
+            let y = c.y;
+            if !extended {
+                let wrapped = self
+                    .screen_mut()
+                    .row_above_mut(y)
+                    .is_some_and(|r| r.row.flags.contains(RowFlags::WRAPPED));
+                if !wrapped {
+                    break;
+                }
+            }
+            let c = &mut self.screen_mut().cursor;
+            (c.x, c.y) = (right, y - 1);
+            n -= 1;
+        }
     }
 
     /// CUF：右移，光标在右边距或它左边时停在右边距，否则停在屏幕右边。
@@ -749,9 +814,7 @@ impl State {
 
     /// BS：左移一格。处于 pending wrap 时也左移（光标此时在最后一列，和 libghostty、xterm 一致）。
     pub(crate) fn backspace(&mut self) {
-        let c = &mut self.screen_mut().cursor;
-        c.pending_wrap = false;
-        c.x = c.x.saturating_sub(1);
+        self.cursor_left(1);
     }
 
     /// LF / VT / FF：下移一行，到滚动区底部时滚动。LNM 打开时同时回车。

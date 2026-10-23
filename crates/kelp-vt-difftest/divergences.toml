@@ -501,12 +501,22 @@ status = "decided"
 found_by = "A1（tests/dcs.rs decscusr-0）"
 
 [[divergence]]
+id = "cub-left-margin"
+sequence = '\e[?69h\e[3;8s\e[1;5H\e[9D'
+ghostty = "不开反向折行时 CUB、BS 不看左边距，走到第 0 列（Terminal.zig cursorLeft 的 .none 分支）"
+alacritty = "不支持左右边距"
+kelp = "own"
+reason = "照 xterm 的 CursorBack：光标在左边距或它右边时停在左边距，在左边距左边时停在第 0 列。xterm 有依据，用户在竖直分屏（neovim 用 DECSLRM）里也碰得到。开了反向折行（?45、?1045）时两边一样，都看边距。esctest 的 BS_StopsAtLeftMargin、CUB_StopsAtLeftMarginInScrollRegion 靠这个通过"
+status = "decided"
+found_by = "esctest（DECSLRM 之后的分诊）；单元测试 cub_and_bs_stop_at_the_left_margin"
+
+[[divergence]]
 id = "decrqm-unimplemented-modes"
-sequence = '\e[2$p、\e[12$p、\e[?3$p、\e[?4$p、\e[?8$p、\e[?40$p、\e[?45$p、\e[?67$p、\e[?1035$p、\e[?1036$p、\e[?1039$p、\e[?1045$p、\e[?2033$p、\e[?2048$p'
+sequence = '\e[2$p、\e[12$p、\e[?3$p、\e[?4$p、\e[?8$p、\e[?40$p、\e[?67$p、\e[?1035$p、\e[?1036$p、\e[?1039$p、\e[?2033$p、\e[?2048$p'
 ghostty = "这些模式在它的模式表里，按状态报 1 或 2（SRM 默认报 1）"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp-vt 的模式表里没有这些模式（KAM、SRM、DECSCLM、DECARM、?40、反向折行 ?45/?1045、DECBKM、?1035、?1036、?1039、?2033），或者只记录、行为没实现（DECCOLM ?3、?2048），一律报 0（不认识），免得程序以为功能可用（M1 审查 11）。?1036（alt-sends-escape）kelp-vt 不看，Option 键发不发 ESC 由宿主的设置决定；等键盘编码真的读它了再照 libghostty 报。esctest 的 DECRQM 组因此有 5 个失败（KAM、SRM、DECCOLM、DECSCLM、DECBKM）"
+reason = "kelp-vt 的模式表里没有这些模式（KAM、SRM、DECSCLM、DECARM、?40、DECBKM、?1035、?1036、?1039、?2033），或者只记录、行为没实现（DECCOLM ?3、?2048），一律报 0（不认识），免得程序以为功能可用（M1 审查 11）。?1036（alt-sends-escape）kelp-vt 不看，Option 键发不发 ESC 由宿主的设置决定；等键盘编码真的读它了再照 libghostty 报。esctest 的 DECRQM 组因此有 5 个失败（KAM、SRM、DECCOLM、DECSCLM、DECBKM）"
 status = "decided"
 found_by = "kelp-vt-difftest/tests/decrqm.rs"
 

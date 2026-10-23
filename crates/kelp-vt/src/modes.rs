@@ -36,6 +36,8 @@ pub(crate) enum Mode {
     GraphemeCluster,   // 2027
     ColorSchemeReport, // 2031
     InBandResize,      // 2048
+    ReverseWrap,       // 45
+    ReverseWrapExt,    // 1045
 }
 
 const DEC: &[(u16, Mode)] = &[
@@ -47,6 +49,7 @@ const DEC: &[(u16, Mode)] = &[
     (9, Mode::MouseX10),
     (12, Mode::CursorBlink),
     (25, Mode::CursorVisible),
+    (45, Mode::ReverseWrap),
     (47, Mode::AltScreenLegacy),
     (66, Mode::KeypadNumeric),
     (69, Mode::LeftRightMargins),
@@ -59,6 +62,7 @@ const DEC: &[(u16, Mode)] = &[
     (1007, Mode::AltScroll),
     (1015, Mode::MouseUrxvt),
     (1016, Mode::MouseSgrPixels),
+    (1045, Mode::ReverseWrapExt),
     (1047, Mode::AltScreen),
     (1048, Mode::SaveCursor),
     (1049, Mode::AltScreenSave),
