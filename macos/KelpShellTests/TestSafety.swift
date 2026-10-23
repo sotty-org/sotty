@@ -77,4 +77,26 @@ final class TestSafetyTests: XCTestCase {
             TerminalWindowController.beginDraggingSession(NSView(), [item], event, Source()), "no window")
         XCTAssertEqual(opened, 0)
     }
+
+    /// 记录 popUp 的菜单，不调 super：判断去掉时数到 1，也不会真的弹出来。
+    final class RecordingMenu: NSMenu {
+        var popUps = 0
+        override func popUp(positioning item: NSMenuItem?, at location: NSPoint, in view: NSView?) -> Bool {
+            popUps += 1
+            return false
+        }
+    }
+
+    /// 右键菜单的默认 popUp：view 不在显示着的窗口里时不弹（popUp 会进菜单跟踪，测试会卡住）。
+    func testAHiddenWindowNeverPopsUpAMenu() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let controller = TerminalWindowController(
+            contentSize: NSSize(width: 200, height: 100), runtime: nil, chrome: .native)
+        defer { controller.detach() }
+        XCTAssertFalse(controller.window.isVisible)
+        let menu = RecordingMenu(title: "")
+        controller.popUp(menu, .zero, controller.view)
+        controller.popUp(menu, .zero, NSView())
+        XCTAssertEqual(menu.popUps, 0)
+    }
 }

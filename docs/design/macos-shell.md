@@ -973,7 +973,8 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 拖窗口（复查 ac9 指出，kelp-f6 定）：只有一个 tab 时格子占满整条 tab 条，多个 tab 时等分取整剩下的空白不到 tab 数个点，标题栏上几乎没有能拖窗口的地方。所以在格子上按下、移动超过 4 pt（【推断】AppKit 没有公开的拖动阈值）就调 `window.performDrag(with:)`，交出按下时的事件，一次按下只拖一次。格子的 `mouseDownCanMoveWindow` 还是 false：不然按下就被窗口拖动接走，选不了 tab。双击格子不缩放窗口（留给以后的改名）；格子以外的空白（New Tab 旁边等）双击照系统设置缩放。4a-4 做拖动排序时改成：多个 tab 时拖动是排序，只有一个 tab 时仍然拖窗口。【待验证】用按下时的事件、在 `mouseDragged` 里调 `performDrag`，窗口是不是从按下的那一点平滑地跟着指针走，见 §5.2。
   - 不当第一响应者：格子和 × 都不拿键盘，点了以后键盘还在终端里（和 kelp-ac 的侧栏一样）。
   - VoiceOver：tab 条是 tab group，每格是 tab button（`AXRadioButton` 加 `AXTabButton`），label 是标题，选中的是活动 tab；按一下选 tab，"Close Tab" 是自定义动作（× 只在悬停时显示，VoiceOver 走这里）。状态原来放在 value 里，A1 改成接在 label 后面（`macos-accessibility.md` §3）。
-  - 拖动排序、改名、右键菜单在 4a-4。连续点 × 时剩下的格子重新等分、下一个 × 不在指针下，也放到 4a-4（Safari 的做法是关 tab 期间冻结宽度）。
+  - 右键菜单和改名（4a-4，kelp-9c）：右键或 Ctrl+点击格子、侧栏的行调 `kelp_tab_context_menu`，空白处调 `kelp_tab_bar_context_menu`，不切 tab（照 Safari）；菜单弹在按下的地方（POPUP_MENU 的 anchor 为 SAVED）。双击或 `BEGIN_TAB_RENAME` 开始就地改名（`TabRename.swift`）：tab 关了取消；切了 tab、tab 换了位置、侧栏收起时提交；窗口关了移走不提交；侧栏收起时不开始。窗口失去焦点时**不**提交，切回来接着改，和 Finder 改文件名一样（Drawn 模式由 Rust 在失焦时提交，这里有意不同）。
+  - 拖动排序在 4a-4。连续点 × 时剩下的格子重新等分、下一个 × 不在指针下，也放到 4a-4（Safari 的做法是关 tab 期间冻结宽度）。
   - 不在这次做的（复查 ac9 的建议，kelp-f6 定）：AXValue 放 tooltip 不合协议，照 `macos-accessibility.md` §6 放进 A1，由 kelp-ac 改；全屏时 toolbar 和 tab 条跟着菜单栏一起自动藏起来，先照系统默认，不实现 `willUseFullScreenPresentationOptions`，用户觉得不好用再改。
   - 复查以后补的（ac9）：拖格子拖窗口；活动 tab 位置变了也滚进视野；重复 id 不留孤儿格子；`TabStripTests` 加了 4 个用例（拖格子拖窗口、只改标题时手动滚开的视野不动、前面的 tab 关了活动 tab 还在视野里、重复 id），只改标题那一个保护 `layout` 里"宽度变了才滚"的判断（ac9 的 M13 去掉这个判断时它失败）。
   - 【实测】macos-test 150 passed（基于 main b0e1242f；跳过 5 个，显示器休眠：FrameLink 4 个、idle 1 个）。
@@ -1260,7 +1261,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
     | NSTableView 自己开的拖动会话（侧栏拖 tab） | `SidebarTabsController` 的 `pasteboardWriterForRow` | NSTableView 拿到 writer 才开会话：窗口不显示时 `pasteboardWriterForRow` 返回 nil（`TabDragTests` 先断言这一条，再换掉 `isOnScreen` 测正常情况）；不做变异，去掉就会真的开。测试也不对侧栏的 table 发 mouseDown（会进 table 自己的跟踪循环）。`willBeginAt`、`endedAt` 只转给 `TabActions`，没有测试 |
     | `performDrag`（拖窗口，tab 条） | `TabStrip.dragWindow` | 窗口不显示时不拖；`TabStripTests` 换成记录的 |
     | `performDrag`、`zoom`、`miniaturize`（Drawn 的标题栏） | `TerminalWindowController.titlebarPress` | 窗口不显示时不做；测试里 `NSApp.currentEvent` 本来也是 nil |
-    | 右键菜单 `popUp` | `TerminalWindowController.popUpMenu` | 窗口不显示时不弹；`ContextMenuTests` 不调 popUp |
+    | 右键菜单 `popUp` | `TerminalWindowController.popUp` | 窗口不显示时不弹（`TestSafetyTests.testAHiddenWindowNeverPopsUpAMenu`）；用到的测试换成记录的 |
     | sheet（`beginSheetModal`） | `DialogPresenter` | 已有：窗口不显示时不挂，当场回报（`DialogTests`） |
     | `makeKeyAndOrderFront`（新窗口、pane 或 tab 拖进来） | `Runtime.present` | `silenceForTests` 换掉；要断言的用例换成记录的 |
     | `NSApp.activate`（ACTIVATE） | `Runtime.activate` | `silenceForTests` 换掉 |
@@ -1995,13 +1996,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 | # | 缺口 | 负责 | 大小 | 说明 |
 |---|---|---|---|---|
 | G1 | Native 拖动 tab 排序（`kelp_tab_move`），包括 Esc 取消、拖到两端时自动滚动（§3.6 4a-6 那一节记的限制） | Swift（kelp-e2） | M–L | 4a-4。顶部 tab 条和侧栏各做一份。只有一个 tab 时拖动仍然拖窗口（§3.6 4a-3 那一节已定） |
-| G2 | Native 改名：处理 `BEGIN_TAB_RENAME`，双击 tab 进入就地编辑，结果交给 `kelp_tab_rename` | Swift（kelp-e2） | M | 4a-4。可以复用 `InlineField.swift`；VoiceOver 读 "Tab Name"（§5.2 已经写了） |
-| G3 | Native 的 tab 右键菜单（`kelp_tab_context_menu`），以及空白处的菜单（`kelp_tab_bar_context_menu`） | Swift（kelp-e2） | S–M | 4a-4。Rust 给内容，Swift 只要接 `rightMouseDown`、Ctrl+点击，交 tab id。没有它的话 Duplicate、Close Others 等在 Native 下都用不了 |
+| G2 | Native 改名：处理 `BEGIN_TAB_RENAME`，双击 tab 进入就地编辑，结果交给 `kelp_tab_rename` | Swift（kelp-9c） | M | 4a-4。可以复用 `InlineField.swift`；VoiceOver 读 "Tab Name"（§5.2 已经写了）。已在 `dev/kelp-native-tab-menus` 做完（`TabRename.swift`），待复查 |
+| G3 | Native 的 tab 右键菜单（`kelp_tab_context_menu`），以及空白处的菜单（`kelp_tab_bar_context_menu`） | Swift（kelp-9c） | S–M | 4a-4。Rust 给内容，Swift 只要接 `rightMouseDown`、Ctrl+点击，交 tab id。没有它的话 Duplicate、Close Others 等在 Native 下都用不了。已在 `dev/kelp-native-tab-menus` 做完，待复查 |
 | G4 | Native 把 tab 拖到别的窗口、拖成新窗口（ABI 13 的 Swift 侧） | Swift | M | 比 winit 多的功能，不算回退。【事实】`dev/kelp-abi13-swift` 上没有 main 以外的提交 |
 | G5 | Native 窗口失焦时 tab 变色 | Swift | S | 【推断】现在不变。先请用户看一眼再定做不做 |
 | G6 | 4a-5：默认改成 Native，手动清单 | Swift + 用户 | S | 在 G1–G3 之后 |
 | G7 | Drawn 的玻璃侧栏 | — | — | 只在决定用 Drawn 切换时才要做；建议不做 |
-| G8 | 双击间隔跟随系统设置 | Swift | S | 例如在 `applicationDidBecomeActive` 时重推 |
+| G8 | 双击间隔跟随系统设置 | Swift（kelp-9c） | S | 在 `applicationDidBecomeActive` 时重推。已在 `dev/kelp-native-tab-menus` 做完，待复查 |
 | G9 | 用编辑器打开文件失败时提示 | Swift，或 Rust（ffi）+ Swift | S | Swift 自己弹提示不用改 ABI；要走 Rust 的 `settings_failed` 就得加一个 ffi 入口，先问 orchestrator |
 | G10 | 补测试：`SET_TITLE`、`SET_CURSOR`、view 上的 `SET_TOOLTIP`、`SET_APPEARANCE` 和明暗的 KVO、`DOCK_BADGE`、`REQUEST_ATTENTION`、`TITLEBAR_PRESS` 和 `doubleClickAction`、`titlebarMetrics`、`OPEN_TEXT_EDITOR`、焦点和遮挡的 delegate | Swift | M | 删 kelp-platform 之前补上，至少把 `macos_dock.rs`、`macos_titlebar.rs`、`double_click_setting` 覆盖的那几项挪过来。会碰到真实系统 UI 的（`performDrag`、Dock、`NSWorkspace.open`）用可替换的闭包，不在测试里调真的 |
 | G11 | 打字延迟的量法（替代 keylat） | kelp-b1 | M | 见 5.3.2 最后一行 |
@@ -2014,6 +2015,10 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 系统发起的退出：有任务在跑时注销，Kelp 弹确认；点 Cancel 以后注销取消，Kelp 还在。
 - Native：窗口失焦时 tab 条和侧栏的样子（G5）。
 - 已退出的 pane（`exit` 以后）里按 dead key，例如 US International 的 `'`：看 tab 关不关（G12）。
+- Native 的 tab 右键菜单（G3）：在顶部 tab 条的格子上、空白处，以及侧栏的行上右键和 Ctrl+点击，菜单弹在指针处；全屏时（toolbar 在系统另建的窗口里）再试一次顶部 tab 条。
+- Native 的就地改名（G2）：双击顶部 tab 条的格子、选菜单的 Rename Tab，输入框里的文字和原来的标题对齐，不跳动；侧栏也试一次。
+- 侧栏双击改名：测试里合成的点击不跑表格的跟踪循环，只确认了 `doubleAction` 接上了，要在实机上双击一行看能不能进入编辑。
+- Native 的 tab 条：Ctrl+点击 × 是弹菜单还是直接关掉 tab（× 是 NSButton，不经格子的 mouseDown）。
 - agent 通知（S3）的权限询问：第一次有 agent 在 Kelp 后台时变成 blocked 或 done，系统弹一次询问；选 Don't Allow 以后不再问、不再发；到系统设置里打开以后，下一次照常发。
 - agent 通知的样子：标题是 tab 标题，说明是 "The agent is waiting for you." 或 "The agent finished."；同一个 tab 的新通知替换旧的；Kelp 在前台时不显示。
 - 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；窗口已经关了时只到前台。

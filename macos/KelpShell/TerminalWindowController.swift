@@ -83,7 +83,38 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             if !here { self.runtime?.present(self.window) }
         },
         tabDragBegan: { [unowned self] in self.tabDragBegan(at: $0) },
-        tabDragEnded: { [unowned self] in self.tabDragEnded($0, at: $1, dropped: $2) })
+        tabDragEnded: { [unowned self] in self.tabDragEnded($0, at: $1, dropped: $2) },
+        rename: { [unowned self] id, title, prefill in
+            guard let handle = self.handle else { return }
+            // 文字里有 NUL 时 withCString 会在那里截断；tab 名字里不会有，不另外处理。
+            title.withCString { title in
+                prefill.withCString { kelp_tab_rename(handle, id, title, $0) }
+            }
+        },
+        contextMenu: { [unowned self] id, view, point in
+            guard let handle = self.handle else { return }
+            // POPUP_MENU 在这次调用的派发里发（kelp.h），返回以后就用不上了。
+            self.menuAnchor = (view, point)
+            defer { self.menuAnchor = nil }
+            kelp_tab_context_menu(handle, id)
+        },
+        barContextMenu: { [unowned self] view, point in
+            guard let handle = self.handle else { return }
+            self.menuAnchor = (view, point)
+            defer { self.menuAnchor = nil }
+            kelp_tab_bar_context_menu(handle)
+        })
+
+    /// 右键菜单弹在哪里（POPUP_MENU 的 anchor 为 SAVED）：调 kelp_tab_context_menu、
+    /// kelp_tab_bar_context_menu 期间记下的 view 和点（view 的坐标）。
+    private(set) var menuAnchor: (view: NSView, point: NSPoint)?
+
+    /// 弹右键菜单，菜单关掉以后才返回。view 不在显示着的窗口里时不弹：popUp 会进菜单跟踪、真的
+    /// 显示出来，测试的窗口都不显示，哪个用例忘了换掉也不会卡住。测试换成记录要弹的菜单和位置。
+    lazy var popUp: @MainActor (NSMenu, NSPoint, NSView) -> Void = { menu, point, view in
+        guard view.window?.isVisible == true else { return }
+        menu.popUp(positioning: nil, at: point, in: view)
+    }
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     /// runtime 给对话框、右键菜单和就地编辑回报用。
@@ -121,7 +152,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) },
                 moveTab: { [unowned self] in self.tabActions.moveTab($0, $1) },
                 tabDragBegan: { [unowned self] in self.tabActions.tabDragBegan($0) },
-                tabDragEnded: { [unowned self] in self.tabActions.tabDragEnded($0, $1, $2) })
+                tabDragEnded: { [unowned self] in self.tabActions.tabDragEnded($0, $1, $2) },
+                rename: { [unowned self] in self.tabActions.rename($0, $1, $2) },
+                contextMenu: { [unowned self] in self.tabActions.contextMenu($0, $1, $2) },
+                barContextMenu: { [unowned self] in self.tabActions.barContextMenu($0, $1) })
             chromeController = controller
             // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
             window.toolbar = controller.toolbar.toolbar
@@ -193,6 +227,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         // Rust 那边窗口已经没了，不回报。
         inlineEdit?.field.abandon()
         inlineEdit = nil
+        chromeController?.abandonRename()
         if let keyUpMonitor {
             NSEvent.removeMonitor(keyUpMonitor)
             self.keyUpMonitor = nil
@@ -461,7 +496,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             view.cancelComposition()
         case KELP_EFFECT_POPUP_MENU:
             let popup = data.popup_menu
-            popUpMenu(json: Clipboard.data(popup.json), x: popup.x, y: popup.y)
+            popUpMenu(
+                json: Clipboard.data(popup.json), x: popup.x, y: popup.y,
+                saved: kelp_menu_anchor_e(rawValue: UInt32(popup.anchor)) == KELP_MENU_ANCHOR_SAVED)
         case KELP_EFFECT_BEGIN_INLINE_EDIT:
             // 指向的结构和里面的 text 只在这次回调期间有效：先拷下来。
             if let edit = data.inline_edit { beginInlineEdit(edit.pointee) }
@@ -477,8 +514,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 chromeController?.showTabs(snapshot)
             }
         case KELP_EFFECT_BEGIN_TAB_RENAME:
-            // 就地改名在第 4a-4 批接上。
-            break
+            chromeController?.beginRename(data.id)
         case KELP_EFFECT_BEGIN_PANE_DRAG:
             // 指向的结构和 title 只在这次回调期间有效：先拷下来。
             if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
@@ -499,18 +535,23 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     // MARK: 右键菜单和就地改名
 
     /// 不在派发里弹：popUp 会转嵌套的 run loop，期间 tick 产生的效果（包括 REQUEST_FRAME）要等它
-    /// 返回才派发，终端停止刷新（kelp.h 的 POPUP_MENU）。
-    private func popUpMenu(json: Data, x: Double, y: Double) {
+    /// 返回才派发，终端停止刷新（kelp.h 的 POPUP_MENU）。saved：弹在 menuAnchor（原生 tab 栏的
+    /// 右键），没有记下的就不弹；否则弹在终端 view 的 (x, y)。
+    private func popUpMenu(json: Data, x: Double, y: Double, saved: Bool) {
+        let anchor = saved ? menuAnchor : nil
         Runtime.nextTurn { [weak self] in
-            // 不显示的窗口不弹（测试）：popUp 会进菜单跟踪，真的显示出来。
-            guard let self, self.handle != nil, self.window.isVisible,
+            guard let self, self.handle != nil, !saved || anchor != nil,
                 let menu = ContextMenu(
                     json: json,
                     onSelect: { [weak runtime = self.runtime] id in
                         if let app = runtime?.app { kelp_app_context_command(app, id) }
                     })
             else { return }
-            menu.popUp(in: self.view, x: x, y: y)
+            if let anchor {
+                self.popUp(menu, anchor.point, anchor.view)
+            } else {
+                self.popUp(menu, ContextMenu.location(in: self.view, x: x, y: y), self.view)
+            }
             // 菜单跟踪期间 view 收不到移动：按指针现在的位置补一次，链接下划线和指针形状才会更新。
             let p = self.view.convert(self.window.mouseLocationOutsideOfEventStream, from: nil)
             self.mouseMove(
