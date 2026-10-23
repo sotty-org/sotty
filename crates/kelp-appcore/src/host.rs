@@ -12,6 +12,7 @@ use kelp_render::ui::Rect;
 use crate::chrome::TabPlacement;
 use crate::context_menu::Facts;
 use crate::dialog::{self, SheetSpec};
+use crate::pane_tree::PaneId;
 use crate::paste::{ClipboardSnapshot, PngError};
 use crate::spec::MenuItemSpec;
 use crate::tabbar::TabStatus;
@@ -28,6 +29,8 @@ pub enum CursorShape {
     ColResize,
     /// 上下拖：以后分屏的横向分隔线。
     RowResize,
+    /// pane 的抓手：可以拖（只在原生 tab 栏时有）。
+    OpenHand,
 }
 
 /// 交给前端的一件事。前端按顺序做，做完不回报（要回报的经各自的入口回来，比如 sheet）。
@@ -96,6 +99,14 @@ pub enum WindowEffect {
     /// 在标题栏的拖动区按下：单击拖动窗口，双击按系统设置缩放。前端要在这次按下的事件处理
     /// 里同步做（AppKit 的当前事件就是这次按下）。
     TitlebarPress,
+    /// 在 pane 的抓手上按下了：前端在这次按下的事件处理里同步开始拖动（kelp.h 的
+    /// BEGIN_PANE_DRAG）。`rect` 是整个 pane（逻辑 pt，view 左上角原点），`title` 是它的标题，
+    /// 画拖动图像用。
+    BeginPaneDrag {
+        pane: PaneId,
+        rect: Rect,
+        title: String,
+    },
     /// 在 `at`（逻辑 pt，view 左上角原点）弹右键菜单，选中的项经主线程队列回来。`at` 为 None：
     /// 在前端右键时自己记下的位置弹（原生 tab 栏，[`crate::chrome::ChromeMode::Native`]）。
     PopupMenu {
@@ -286,6 +297,13 @@ impl std::fmt::Debug for WindowEffect {
                 .field("sheet", sheet)
                 .finish(),
             Self::DismissSheet(id) => f.debug_tuple("DismissSheet").field(id).finish(),
+            // 标题可能带路径、主机名：只给字节数。
+            Self::BeginPaneDrag { pane, rect, title } => f
+                .debug_struct("BeginPaneDrag")
+                .field("pane", pane)
+                .field("rect", rect)
+                .field("title", &format_args!("<{} bytes>", title.len()))
+                .finish(),
             // 预填的是程序设的标题，可能带路径、主机名：只给字节数。
             Self::BeginInlineEdit {
                 id,

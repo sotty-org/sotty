@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 11
+#define KELP_ABI_VERSION 12
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -183,7 +183,8 @@ typedef enum {
     KELP_EFFECT_END_INLINE_EDIT = 24,
     /* 窗口：关掉这个窗口（已经问过了，tab 和 pane 已经关了）。还有别的窗口时才发，最后一个
      * 窗口发 QUIT。Swift 在效果回调里先 kelp_window_free，再 close()（windowShouldClose: 不会
-     * 再来）。 */
+     * 再来）。可能在别的窗口的调用里派发（kelp_pane_move_to_tab 把它的 pane 挪空了），照样
+     * 在回调里 free 再 close：派发另一个窗口的效果时释放这个窗口是允许的。 */
     KELP_EFFECT_CLOSE_WINDOW = 25,
     /* 下面三个只在 KELP_CHROME_NATIVE 时发（原生 tab 栏和侧栏，macos-shell.md §3.6 第 4a 阶段）。
      * 窗口：tab 列表。data.string：UTF-8 的 JSON，只在这次回调期间有效：
@@ -213,6 +214,13 @@ typedef enum {
      * run loop 再建。29 原来留给 4a-6 的 BEGIN_PANE_DRAG，它还没合进来，先给了 NEW_WINDOW
      * （kelp-f6 定），BEGIN_PANE_DRAG 用下一个空号。 */
     KELP_EFFECT_NEW_WINDOW = 29,
+    /* 窗口：在 pane 的抓手上按下了。抓手只在 KELP_CHROME_NATIVE 时有，只在看得到两个以上
+     * pane 时显示：放大（zoom）时只看得到一个，没有别的 pane 可拆，不显示。data.pane_drag 是指针
+     * （见 kelp_pane_drag_s），它指的结构和 title 只在这次回调期间有效。只在
+     * kelp_window_mouse_button 的按下里同步发出：Swift 当场用这次 mouseDown 调
+     * beginDraggingSession，松手时调 kelp_pane_move_to_tab。Rust 这次按下不开始选区、不报给
+     * 程序、不切焦点，打断连击计数，不记要等松开才清的状态（和在标题栏上按下一样）。 */
+    KELP_EFFECT_BEGIN_PANE_DRAG = 30,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -226,6 +234,7 @@ typedef enum {
     KELP_CURSOR_POINTER = 1,    /* 指着链接 */
     KELP_CURSOR_COL_RESIZE = 2, /* 左右拖 */
     KELP_CURSOR_ROW_RESIZE = 3, /* 上下拖 */
+    KELP_CURSOR_OPEN_HAND = 4,  /* pane 的抓手：可以拖。拖动开始以后的手形由拖动会话管 */
 } kelp_cursor_e;
 
 /* kelp_size_s: size 16, align 8; w 0, h 8 */
@@ -333,6 +342,17 @@ typedef struct {
     bool keep;
 } kelp_inline_edit_end_s;
 
+/*
+ * BEGIN_PANE_DRAG 的数据。pane 的编号在整个 app 里唯一（不按窗口编，关掉的号不重用），拖到
+ * 别的窗口松手时也用它。
+ */
+/* kelp_pane_drag_s: size 56, align 8; pane 0, rect 8, title 40 */
+typedef struct {
+    uint64_t pane;
+    kelp_rect_s rect;    /* 整个 pane（含 padding），pt，原点在 view 左上角 */
+    kelp_string_s title; /* pane 的标题（不一定是焦点 pane），拖动图像用；Swift 不要写进日志 */
+} kelp_pane_drag_s;
+
 /* kelp_effect_s: size 48, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -351,6 +371,7 @@ typedef struct {
         const kelp_inline_edit_s *inline_edit; /* 只在这次回调期间有效 */
         kelp_inline_edit_end_s inline_edit_end;
         kelp_tab_layout_s tab_layout;
+        const kelp_pane_drag_s *pane_drag; /* 只在这次回调期间有效 */
     } data;
 } kelp_effect_s;
 
@@ -746,6 +767,16 @@ void kelp_tab_rename(kelp_window_t win, uint64_t id, const char *title, const ch
 void kelp_tab_context_menu(kelp_window_t win, uint64_t id);
 /* 右键 tab 栏的空白处（挪 tab 栏位置的两项）。同上。 */
 void kelp_tab_bar_context_menu(kelp_window_t win);
+/* pane 拖到 tab 栏或侧栏上松手：把它从它的 tab 里拆出来，成为 win 里的新 tab，新 tab 成为活动
+ * tab，焦点在这个 pane 上；原来的 tab 的焦点照关 pane 的规则交给相邻的 pane。pane 是
+ * BEGIN_PANE_DRAG 里的编号，可以在别的窗口里。index 是插到哪一格：按 Swift 最后收到的那份
+ * TABS_CHANGED 算，0..=n，插在第 index 个 tab 前面，超出时夹到最后（NSTableView 两行之间的
+ * 落点）。pane 是它的 tab 里唯一的 pane 时整个 tab 挪过去，Rust 自己换算，Swift 不分情况：
+ * 同一个窗口里也按挪之前的快照算（快照里有这个 tab 自己），落在它前面或后面那一格就是不动，
+ * Swift 照落点直接传，不减一。
+ * 别的窗口因此空了时，那个窗口收到 CLOSE_WINDOW（在这次调用的派发里）。pane 已经不在了
+ * 时什么也不做，记 debug。 */
+void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
 /* 用户改了侧栏：拖完分隔条（松手时调一次，拖动途中不调）、拖到边上折叠或展开、点了 toolbar
  * 上系统的 toggleSidebar。width 是点。Rust 夹到 min_width–max_width，存进状态文件；夹过的
  * 话发 TAB_LAYOUT_CHANGED 改回来。只报用户自己的改动：窗口变窄时系统自动折叠、压缩宽度，

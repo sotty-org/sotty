@@ -60,6 +60,10 @@ mod macos {
         anchor: Option<u8>,
         tabs: Option<serde_json::Value>,
         tab_layout: Option<KelpTabLayout>,
+        /// BEGIN_PANE_DRAG：pane、矩形、标题。
+        pane_drag: Option<(u64, KelpRect, String)>,
+        /// SET_CURSOR：KELP_CURSOR_*。
+        cursor: Option<u8>,
         depth: usize,
     }
 
@@ -139,6 +143,16 @@ mod macos {
             }),
             tab_layout: if e.tag == EFFECT_TAB_LAYOUT_CHANGED {
                 Some(unsafe { e.data.tab_layout })
+            } else {
+                None
+            },
+            pane_drag: (e.tag == EFFECT_BEGIN_PANE_DRAG).then(|| {
+                let d = unsafe { &*e.data.pane_drag };
+                let title = unsafe { std::slice::from_raw_parts(d.title.ptr, d.title.len) };
+                (d.pane, d.rect, String::from_utf8(title.to_vec()).unwrap())
+            }),
+            cursor: if e.tag == EFFECT_SET_CURSOR {
+                Some(unsafe { e.data.cursor })
             } else {
                 None
             },
@@ -417,6 +431,7 @@ esac
         quit_from_the_menu_asks_once(&env);
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
+        panes_move_into_tabs_through_the_c_abi(&env);
         a_second_window_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
@@ -839,6 +854,114 @@ esac
             kelp_app_free(app);
         }
         drop(layer);
+    }
+
+    /// 4a-6：在 pane 的抓手上按下发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），
+    /// kelp_pane_move_to_tab 把 pane 拆成别的窗口里的 tab。A 的 pane 全挪走以后 A 空了：它的
+    /// CLOSE_WINDOW 在 kelp_pane_move_to_tab(B, …) 的派发里发出，回调里释放 A（kelp.h 允许），
+    /// 之后不再有带 A 的 ud 的效果。
+    fn panes_move_into_tabs_through_the_c_abi(env: &Env) {
+        const A: usize = 0x6A;
+        const B: usize = 0x6B;
+        env.set_mode("idle");
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let (layer_a, layer_b) = (CAMetalLayer::new(), CAMetalLayer::new());
+        let win_a = layer_window_with(app, &layer_a, A, CHROME_NATIVE);
+        unsafe { kelp_window_set_titlebar(win_a, &KelpTitlebar::default()) };
+        unsafe { kelp_app_start(app) };
+        let ready = env.ready();
+        tick_until(app, "the shell", || ready.exists());
+        env.assert_history_is_ours();
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        let split = id_of(&commands(&spec), "Split Right");
+        env.set_mode("idle");
+        assert_eq!(
+            unsafe { kelp_window_command(win_a, split, false) },
+            COMMAND_DONE
+        );
+        tick_until(app, "the split's shell", || ready.exists());
+        env.assert_history_is_ours();
+        env.set_mode("idle");
+        let win_b = layer_window_with(app, &layer_b, B, CHROME_NATIVE);
+        unsafe { kelp_window_set_titlebar(win_b, &KelpTitlebar::default()) };
+        tick_until(app, "the second window's shell", || ready.exists());
+        env.assert_history_is_ours();
+        take_seen();
+
+        // 800×500 pt 的 view 左右分开：两个抓手在各自顶边的中间。指针移上去先变成张开的手。
+        let grab = |x: f64| -> (u64, KelpRect, String) {
+            unsafe { kelp_window_mouse_move(win_a, x, 200.0, 0) };
+            take_seen();
+            unsafe { kelp_window_mouse_move(win_a, x, 2.0, 0) };
+            let seen = take_seen();
+            let cursors: Vec<_> = seen.iter().filter_map(|s| s.cursor).collect();
+            assert_eq!(cursors, [CURSOR_OPEN_HAND], "{seen:?}");
+            unsafe { kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 2.0, 1) };
+            let seen = take_seen();
+            let drags: Vec<_> = seen.iter().filter_map(|s| s.pane_drag.clone()).collect();
+            assert_eq!(drags.len(), 1, "{seen:?}");
+            drags.into_iter().next().unwrap()
+        };
+        let (left, left_rect, _) = grab(200.0);
+        let (right, right_rect, title) = grab(600.0);
+        assert_ne!(left, right);
+        assert_eq!((left_rect.x, left_rect.y), (0.0, 0.0));
+        assert!(
+            right_rect.x > 390.0 && right_rect.w > 390.0,
+            "{right_rect:?}"
+        );
+        assert!(!title.is_empty());
+
+        let tabs_of = |ud: usize, seen: &[Seen]| -> Option<serde_json::Value> {
+            seen.iter()
+                .rev()
+                .filter(|s| s.win_ud == ud)
+                .find_map(|s| s.tabs.clone())
+        };
+        unsafe { kelp_pane_move_to_tab(win_b, right, 0) };
+        let seen = take_seen();
+        let b_tabs = tabs_of(B, &seen).expect("B's tabs changed in the same call");
+        assert_eq!(b_tabs["tabs"].as_array().unwrap().len(), 2);
+        assert_eq!(b_tabs["active"], b_tabs["tabs"][0]["id"]);
+        assert!(
+            !seen.iter().any(|s| s.tag == EFFECT_CLOSE_WINDOW),
+            "{seen:?}"
+        );
+
+        let freed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = freed.clone();
+        let handle = win_a as usize;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_CLOSE_WINDOW && seen.win_ud == A && !flag.get() {
+                flag.set(true);
+                unsafe { kelp_window_free(handle as *mut Window) };
+            }
+        });
+        unsafe { kelp_pane_move_to_tab(win_b, left, 99) };
+        clear_hook();
+        assert!(freed.get(), "A got CLOSE_WINDOW");
+        let seen = take_seen();
+        let closed = seen
+            .iter()
+            .position(|s| s.tag == EFFECT_CLOSE_WINDOW && s.win_ud == A)
+            .unwrap();
+        assert!(seen[closed + 1..].iter().all(|s| s.win_ud != A), "{seen:?}");
+        assert!(!seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
+        let b_tabs = tabs_of(B, &seen).expect("B's tabs changed");
+        assert_eq!(b_tabs["tabs"].as_array().unwrap().len(), 3);
+
+        // 已经不在的 pane：什么也不做。
+        unsafe { kelp_pane_move_to_tab(win_b, 999_999, 0) };
+        assert_eq!(tabs_of(B, &take_seen()), None);
+
+        unsafe {
+            kelp_window_free(win_b);
+            kelp_app_free(app);
+        }
+        drop((layer_a, layer_b));
     }
 
     /// 系统开了"减少透明度"：配置透明的背景退回不透明，关掉后恢复；没变时不再发背景。退回
