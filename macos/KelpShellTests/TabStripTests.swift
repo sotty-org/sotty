@@ -1,4 +1,4 @@
-// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、拖格子拖窗口、× 的显示、
+// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、拖唯一的格子拖窗口、× 的显示、
 // 放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
 
 import AppKit
@@ -151,34 +151,31 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(calls, ["select 2", "close 1", "close 3"])
     }
 
-    /// 在格子上按下再拖过阈值：选了 tab，再拖窗口，交出的是按下时的事件，一次按下只拖一次；没拖过
-    /// 阈值、松开以后再拖都不算。一个 tab（占满整条，标题栏上没有别处可拖）和多个 tab 都是这样。
-    func testDraggingACellMovesTheWindow() {
+    /// 只有一个 tab 时（格子占满整条，标题栏上没有别处可拖）在格子上按下再拖过阈值：选了 tab，再拖
+    /// 窗口，交出的是按下时的事件，一次按下只拖一次；没拖过阈值、松开以后再拖都不算。多个 tab 时拖的
+    /// 是 tab（TabDragTests）。
+    func testDraggingTheOnlyCellMovesTheWindow() {
         var dragged: [NSEvent] = []
         strip.dragWindow = { dragged.append($0) }
-        for count in [1, 3] {
-            dragged = []
-            calls = []
-            show(tabs(count), active: 1)
-            let cell = strip.cells[count - 1]
-            if count == 1 { XCTAssertEqual(cell.frame.width, strip.bounds.width) }
-            let down = mouse(.leftMouseDown, cell, x: 10)
-            cell.mouseDown(with: down)
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
-            XCTAssertEqual(dragged.count, 0, "under the threshold")
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
-            XCTAssertEqual(dragged.count, 1)
-            XCTAssertTrue(dragged.first === down)
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
-            XCTAssertEqual(dragged.count, 1, "once per press")
-            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
-            // 按下、松开，再来一个拖动事件：没按着，不拖。
-            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
-            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
-            XCTAssertEqual(dragged.count, 1, "released")
-            XCTAssertEqual(calls, ["select \(count)", "select \(count)"])
-        }
+        show(tabs(1), active: 1)
+        let cell = strip.cells[0]
+        XCTAssertEqual(cell.frame.width, strip.bounds.width)
+        let down = mouse(.leftMouseDown, cell, x: 10)
+        cell.mouseDown(with: down)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
+        XCTAssertEqual(dragged.count, 0, "under the threshold")
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
+        XCTAssertEqual(dragged.count, 1)
+        XCTAssertTrue(dragged.first === down)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+        XCTAssertEqual(dragged.count, 1, "once per press")
+        cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
+        // 按下、松开，再来一个拖动事件：没按着，不拖。
+        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
+        cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+        XCTAssertEqual(dragged.count, 1, "released")
+        XCTAssertEqual(calls, ["select 1", "select 1"])
     }
 
     /// 中键在别的格子松开不算。
