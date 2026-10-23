@@ -1,7 +1,8 @@
 // 顶部的 tab 条（KELP_CHROME_NATIVE，tab 在顶部时放进 toolbar，docs/design/macos-shell.md §3.6 4a-3）：
 // 一格一个 tab，按 TABS_CHANGED 整份替换、按 id 复用格子。点击、×、中键经 TabActions 交给 Rust。
 // 不当第一响应者：点了 tab 以后键盘还在终端里。在格子上按下再拖动是拖窗口：只有一个 tab 时格子占满
-// 整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成多个 tab 时拖动是排序）。
+// 整条，标题栏上没有别处可拖（4a-4 做拖动排序时改成多个 tab 时拖动是排序）。pane 拖到 tab 条上
+// 松手变成新 tab（4a-6，PaneDrag.swift），插入的位置画一条竖线。
 
 import AppKit
 
@@ -21,6 +22,8 @@ final class TabStrip: NSView {
     private(set) var snapshot = TabSnapshot.empty
     let scrollView = TabStripScrollView()
     private let content = TabStripContent()
+    /// pane 拖过来时插入的位置。不拖时藏着。
+    let dropIndicator = TabStripDropIndicator()
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 120, height: 28))
@@ -37,6 +40,9 @@ final class TabStrip: NSView {
         scrollView.verticalScrollElasticity = .none
         scrollView.documentView = content
         addSubview(scrollView)
+        dropIndicator.isHidden = true
+        content.addSubview(dropIndicator)
+        registerForDraggedTypes([PaneDrag.type])
         setAccessibilityElement(true)
         setAccessibilityRole(.tabGroup)
         setAccessibilityLabel("Tabs")
@@ -70,7 +76,7 @@ final class TabStrip: NSView {
             cell.removeFromSuperview()
         }
         for cell in cells where cell.superview == nil {
-            content.addSubview(cell)
+            content.addSubview(cell, positioned: .below, relativeTo: dropIndicator)
         }
         needsLayout = true
         if activeMoved { scrollActiveIntoView() }
@@ -111,6 +117,67 @@ final class TabStrip: NSView {
             laidOutWidth = bounds.width
             revealActive()
         }
+    }
+}
+
+// MARK: pane 拖进来
+
+extension TabStrip {
+    /// 落点插到哪一格（按最后一份快照，0...n）：中线在落点左边的格子有几个。x 是 content 的坐标。
+    func dropIndex(at x: CGFloat) -> Int {
+        cells.filter { $0.frame.midX < x }.count
+    }
+
+    private func dropIndex(_ info: NSDraggingInfo) -> Int {
+        dropIndex(at: scrollView.documentView?.convert(info.draggingLocation, from: nil).x ?? 0)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard PaneDrag.pane(in: sender) != nil else {
+            dropIndicator.isHidden = true
+            return []
+        }
+        showDropIndicator(at: dropIndex(sender))
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dropIndicator.isHidden = true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropIndicator.isHidden = true
+        guard let (pane, from) = PaneDrag.pane(in: sender) else { return false }
+        actions.movePane(pane, dropIndex(sender), from)
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        dropIndicator.isHidden = true
+    }
+
+    /// 竖线画在第 index 格的左边，index 是格数时画在最后一格的右边。
+    func showDropIndicator(at index: Int) {
+        let x =
+            index < cells.count ? cells[index].frame.minX : (cells.last?.frame.maxX ?? 0)
+        let width = TabStripDropIndicator.width
+        dropIndicator.frame = NSRect(
+            x: x - width / 2, y: 4, width: width, height: max(0, bounds.height - 8))
+        dropIndicator.isHidden = false
+    }
+}
+
+/// 插入位置的竖线。
+final class TabStripDropIndicator: NSView {
+    static let width: CGFloat = 2
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: Self.width / 2, yRadius: Self.width / 2).fill()
     }
 }
 

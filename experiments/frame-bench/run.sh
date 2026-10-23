@@ -13,6 +13,10 @@
 # 窗口显示但不抢焦点：activation policy 是 accessory、不激活、orderFrontRegardless、不 makeKey。按键
 # 在 Session 里合成，不经过系统事件队列。shell 用临时的 HOME、ZDOTDIR（.zshrc 里 unset HISTFILE），
 # 配置、状态、TMPDIR 也都在临时目录。FRAME_BENCH_OUT 是放结果的空目录。
+#
+# 窗口不在前台、进程又不是 LaunchServices 起的，线程的调度优先级和用户前台用的 Kelp 不一样（前台 app
+# 的 user-interactive 是 47，终端起的进程被压在 31，后台还可能被节流到 4）。每遍在空闲段和 cat 段各记
+# 一次 `ps -M` 的 PRI 到 runs.txt（只读），报告据此写明测的是哪种情形。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=experiments/frame-bench
@@ -46,6 +50,36 @@ machine_state() {
     pmset -g | grep -i lowpowermode || echo "lowpowermode: not reported"
     system_profiler SPDisplaysDataType 2>/dev/null |
         grep -E "Display Type|Resolution|UI Looks like|Main Display" || echo "displays: not reported"
+}
+
+# pid 的子孙进程（不含它自己），每行一个。按进程树找，不按环境变量：这台机器上 ps 的 -e 等于 -A，
+# -E 也看不到别的进程的环境（实测），以前按 KELP_FRAME_BENCH 找残留的检查从来没匹配上过。
+descendants() {
+    ps -A -o pid=,ppid= | awk -v root="$1" '
+        { kids[$2] = kids[$2] " " $1 }
+        END {
+            n = split(kids[root], q, " ")
+            for (i = 1; i <= n; i++) {
+                print q[i]
+                m = split(kids[q[i]], more, " ")
+                for (j = 1; j <= m; j++) q[++n] = more[j]
+            }
+        }'
+}
+
+# pid 底下有没有 cat 在跑。不用 grep -q：提前退出会让前面的 ps 收到 SIGPIPE，pipefail 下整条算失败。
+cat_running() {
+    local kids
+    kids=$(descendants "$1" | paste -sd, -)
+    [ -n "$kids" ] && [ -n "$(ps -o comm= -p "$kids" | grep -E '(^|/)cat$' || true)" ]
+}
+
+# Kelp 各线程的调度优先级（ps -M 的 PRI 列），记进 runs.txt。参数：pid、段名、起动后的秒数。
+pri_sample() {
+    local running=no
+    if cat_running "$1"; then running=yes; fi
+    echo "    pri $2 at ${3}s (cat running: $running):" >>"$out/runs.txt"
+    ps -M -p "$1" | sed 's/^/        /' >>"$out/runs.txt" || true
 }
 
 # 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
@@ -97,11 +131,32 @@ run)
             HOME="$tmp/home" ZDOTDIR="$tmp/zdot" SHELL=/bin/zsh TMPDIR="$tmp/tmp/" \
             XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state-$name" \
             KELP_FRAME_BENCH="$file" RUST_LOG=info "$@" >"$out/$name.log" 2>&1 &
-        local pid=$! i
+        # 时间按 $SECONDS（墙钟）算：循环里每次不止 0.1 秒
+        local pid=$! start=$SECONDS t i idle_done= cat_seen= cat_done= seen= scanned=-1
         for i in $(seq $((limit * 10))); do
             kill -0 "$pid" 2>/dev/null || break
+            t=$((SECONDS - start))
+            [ "$t" -lt "$limit" ] || break
+            # 每秒一次：记下子孙进程（shell、cat），跑完用它们找残留（最后一秒才起的看不到）；
+            # 第 20 秒在空闲段里（shell 就绪约 3–6 秒，之后空闲 25 秒），记一次 PRI；之后看到 cat
+            # 起来 3 秒以后记 cat 段
+            if [ "$t" -ne "$scanned" ]; then
+                scanned=$t
+                seen="$seen $(descendants "$pid" | paste -sd' ' -)"
+                if [ -z "$idle_done" ] && [ "$t" -ge 20 ]; then
+                    pri_sample "$pid" idle "$t"
+                    idle_done=1
+                elif [ -n "$idle_done" ] && [ -z "$cat_seen" ] && cat_running "$pid"; then
+                    cat_seen=$t
+                elif [ -n "$cat_seen" ] && [ -z "$cat_done" ] && [ "$t" -ge $((cat_seen + 3)) ]; then
+                    pri_sample "$pid" cat "$t"
+                    cat_done=1
+                fi
+            fi
             sleep 0.1
         done
+        [ -n "$idle_done" ] || echo "    pri idle: not sampled" >>"$out/runs.txt"
+        [ -n "$cat_done" ] || echo "    pri cat: not sampled" >>"$out/runs.txt"
         if kill -0 "$pid" 2>/dev/null; then
             echo "$name: still running after $limit s, killing it" | tee -a "$out/runs.txt"
             kill "$pid"
@@ -110,10 +165,16 @@ run)
         fi
         wait "$pid" || echo "$name: exit status $?" | tee -a "$out/runs.txt"
         cp "$tmp/state-$name"/kelp/frame-stats/*.jsonl "$out/$name.jsonl"
-        # 子进程（shell、cat）的环境里有 KELP_FRAME_BENCH，用它找残留。
+        # 跑的时候见过的子孙进程，还有活着的就是残留。用 ps 查，不用 kill -0：login 是 root 的，
+        # kill -0 对它返回 EPERM，会被当成已经退出。
         sleep 1
-        if ps -axeww -o pid=,command= | grep -F "KELP_FRAME_BENCH=$file" | grep -v grep; then
-            echo "$name: processes left behind" | tee -a "$out/runs.txt"
+        local left= p
+        for p in $(printf '%s\n' $seen | sort -un); do
+            if ps -p "$p" >/dev/null; then left="$left $p"; fi
+        done
+        if [ -n "$left" ]; then
+            echo "$name: processes left behind:$left" | tee -a "$out/runs.txt"
+            ps -o pid=,command= -p "$(echo $left | tr ' ' ,)" || true
             exit 1
         fi
     }

@@ -19,6 +19,7 @@
 		227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6755581E7E8158533F7C921E /* KeyTranslation.swift */; };
 		AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CF1FC0C160A931D7F098BEF /* MenuBar.swift */; };
 		E0EF15246259BAF96F906100 /* NativeChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = DED9FC7C9711AADCD0B2BAFC /* NativeChrome.swift */; };
+		AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867345697B895C1C5B5B35CD /* PaneDrag.swift */; };
 		10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49371BFBB91F2DCC5A6A95CE /* Runtime.swift */; };
 		5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D690A99DC220880362E2842 /* SettingsImportPage.swift */; };
 		453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */; };
@@ -113,6 +114,7 @@
 		6755581E7E8158533F7C921E /* KeyTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslation.swift; sourceTree = "<group>"; };
 		5CF1FC0C160A931D7F098BEF /* MenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar.swift; sourceTree = "<group>"; };
 		DED9FC7C9711AADCD0B2BAFC /* NativeChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChrome.swift; sourceTree = "<group>"; };
+		867345697B895C1C5B5B35CD /* PaneDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneDrag.swift; sourceTree = "<group>"; };
 		49371BFBB91F2DCC5A6A95CE /* Runtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime.swift; sourceTree = "<group>"; };
 		7D690A99DC220880362E2842 /* SettingsImportPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsImportPage.swift; sourceTree = "<group>"; };
 		DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsModel.swift; sourceTree = "<group>"; };
@@ -229,6 +231,7 @@
 				6755581E7E8158533F7C921E /* KeyTranslation.swift */,
 				5CF1FC0C160A931D7F098BEF /* MenuBar.swift */,
 				DED9FC7C9711AADCD0B2BAFC /* NativeChrome.swift */,
+				867345697B895C1C5B5B35CD /* PaneDrag.swift */,
 				49371BFBB91F2DCC5A6A95CE /* Runtime.swift */,
 				7D690A99DC220880362E2842 /* SettingsImportPage.swift */,
 				DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */,
@@ -475,6 +478,7 @@
 				227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */,
 				AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */,
 				E0EF15246259BAF96F906100 /* NativeChrome.swift in Sources */,
+				AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */,
 				10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */,
 				5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */,
 				453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */,

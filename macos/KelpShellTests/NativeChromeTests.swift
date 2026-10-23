@@ -204,13 +204,14 @@ final class NativeChromeTests: XCTestCase {
         }
     }
 
-    /// TABS_CHANGED 到了顶部的 tab 条；坏的 JSON 留着旧的。点 tab、点 × 走窗口控制器的 tabActions，
-    /// 键盘还在终端里。
+    /// TABS_CHANGED 到了顶部的 tab 条；坏的 JSON 留着旧的。点 tab、点 ×、pane 拖进来松手走窗口控制器
+    /// 的 tabActions，键盘还在终端里。
     func testTabsReachTheTopStrip() throws {
         var calls: [String] = []
         controller.tabActions = TabActions(
             select: { calls.append("select \($0)") }, close: { calls.append("close \($0)") },
-            new: { calls.append("new") })
+            new: { calls.append("new") },
+            movePane: { calls.append("move \($0) \($1) \($2 === self.controller.window)") })
         layout(KELP_TAB_POSITION_TOP)
         XCTAssertTrue(
             tabsChanged(
@@ -233,7 +234,8 @@ final class NativeChromeTests: XCTestCase {
         strip.cells[1].closeButton.performClick(nil)
         let item = try XCTUnwrap(chrome.toolbar.toolbar.items.first { $0.itemIdentifier == .newTab })
         NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
-        XCTAssertEqual(calls, ["select 4", "close 7", "new"])
+        strip.actions.movePane(9, 1, controller.window)
+        XCTAssertEqual(calls, ["select 4", "close 7", "new", "move 9 1 true"])
         XCTAssertTrue(controller.window.firstResponder === controller.view)
     }
 
