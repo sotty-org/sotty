@@ -468,8 +468,8 @@ final class SidebarChromeTests: XCTestCase {
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         controller = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
-        chrome = try XCTUnwrap(controller.chromeController)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
+        chrome = controller.chromeController
         controller.tabActions = TabActions(
             select: { [unowned self] in calls.append("select \($0)") },
             close: { [unowned self] in calls.append("close \($0)") },
@@ -556,14 +556,14 @@ final class SidebarChromeTests: XCTestCase {
         weak var weakSpinner: NSProgressIndicator?
         try autoreleasepool {
             let other = TerminalWindowController(
-                contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+                contentSize: NSSize(width: 800, height: 400), runtime: nil)
             var effect = kelp_effect_s()
             effect.tag = KELP_EFFECT_TAB_LAYOUT_CHANGED.rawValue
             effect.data.tab_layout = kelp_tab_layout_s(
                 position: UInt8(KELP_TAB_POSITION_LEFT.rawValue), collapsed: false, sidebar_glass: true,
                 width: 220, min_width: 140, max_width: 400)
             XCTAssertTrue(other.handle(effect: effect))
-            let chrome = try XCTUnwrap(other.chromeController)
+            let chrome = other.chromeController
             chrome.showTabs(
                 TabSnapshot(active: 1, tabs: [TabItem(id: 1, title: "claude", status: .working)]))
             other.window.layoutIfNeeded()
