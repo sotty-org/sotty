@@ -6,7 +6,12 @@
 - 亮暗的阈值由开头的校准切换定：每次校准切换到下一次之间最后一帧的亮度，按状态分两组，取两组
   中位数的中点。两组差不到 30 时报错（多半是 capture 抓的地方不在格子上）。
 - 每次正式切换：T0 之后第一帧亮度落在新状态那一边的，就是 T1。下一次切换之前都没看到的，记作
-  missed（这次切换没画出来就被下一次盖掉了，或者 capture 丢了帧），不算进分位数。
+  missed（这次切换没画出来就被下一次盖掉了，或者 capture 丢了帧）。
+- missed 也算进分位数：它的延迟至少是到下一次切换的间隔（50–150 ms），具体多少不知道，当作比
+  所有看到的都长，排在最后。分位数落在 missed 里时给 null（只知道不小于 `missed_gap_min`）。
+  capture 丢帧也会记成 missed，这样算只会把延迟算长，不会算短。
+- missed 占比（`missed_ratio`）超过 1% 时这次测量无效：`valid` 为 false，退出码 3。这时 p99 已经
+  靠不住了（落在 missed 里，或者紧挨着它们）。
 - 输出一行 JSON（前缀 `JSON `），时间是毫秒。
 """
 
@@ -40,9 +45,22 @@ def read_capture(path):
     return frames
 
 
+# 测量有效时 missed 占比的上限。
+MAX_MISSED_RATIO = 0.01
+
+
 def pct(v, p):
     v = sorted(v)
     return v[int((len(v) - 1) * p)] if v else float("nan")
+
+
+def pct_censored(latency, missed, p):
+    """latency 加上 missed 个"比所有看到的都长"的值，取分位数；落在 missed 里时是 None。"""
+    n = len(latency) + missed
+    if n == 0:
+        return None
+    k = int((n - 1) * p)
+    return round(sorted(latency)[k], 3) if k < len(latency) else None
 
 
 def analyze(timebase, toggles, frames):
@@ -63,7 +81,7 @@ def analyze(timebase, toggles, frames):
     threshold = (on_level + off_level) / 2
     is_on = (lambda luma: luma > threshold) if on_level > off_level else (lambda luma: luma < threshold)
 
-    latency, missed = [], 0
+    latency, missed, missed_gaps = [], 0, []
     i = 0
     for (cal, on, t0), end in zip(toggles, ends):
         if cal:
@@ -77,14 +95,20 @@ def analyze(timebase, toggles, frames):
             latency.append(ms(frames[j][0] - t0))
         else:
             missed += 1
+            missed_gaps.append(ms(end - t0))
+    total = len(latency) + missed
+    missed_ratio = missed / total if total else 1.0
     return {
+        "valid": missed_ratio <= MAX_MISSED_RATIO,
         "n": len(latency),
         "missed": missed,
+        "missed_ratio": round(missed_ratio, 4),
+        "missed_gap_min": round(min(missed_gaps), 3) if missed_gaps else None,
         "on_luma": on_level,
         "off_luma": off_level,
-        "p50": round(pct(latency, 0.5), 3),
-        "p90": round(pct(latency, 0.9), 3),
-        "p99": round(pct(latency, 0.99), 3),
+        "p50": pct_censored(latency, missed, 0.5),
+        "p90": pct_censored(latency, missed, 0.9),
+        "p99": pct_censored(latency, missed, 0.99),
         "max": round(max(latency), 3) if latency else float("nan"),
         "min": round(min(latency), 3) if latency else float("nan"),
     }
@@ -104,6 +128,13 @@ def main():
     if label:
         result = {"label": label, **result}
     print("JSON " + json.dumps(result))
+    if not result["valid"]:
+        print(
+            f"invalid: {result['missed']} of {result['n'] + result['missed']} toggles were never seen "
+            f"(more than {MAX_MISSED_RATIO:.0%})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
 
 
 if __name__ == "__main__":

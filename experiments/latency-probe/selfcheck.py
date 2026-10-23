@@ -44,6 +44,29 @@ def synthetic():
     check(r["n"] == 9 and r["missed"] == 1, f"synthetic pairs 9 and misses 1: {r}")
     check(r["min"] == 10 and r["max"] == 19, "synthetic latencies are 10..19 ms")
     check(r["on_luma"] == 200 and r["off_luma"] == 20, "calibration levels")
+    check(not r["valid"] and r["missed_ratio"] == 0.1, "10% missed is invalid")
+    check(r["missed_gap_min"] == 100, "missed toggle waited the whole 100 ms gap")
+    # 1 + 9 个值，missed 排在最后：p50 是看到的第 5 个（14），下标 9 那个是 missed。
+    check(r["p50"] == 14, f"p50 counts the missed toggle: {r['p50']}")
+    check(analyze.pct_censored([1, 2, 3], 1, 1.0) is None, "a percentile inside the missed is null")
+    check(analyze.pct_censored([], 0, 0.5) is None, "no toggles: null")
+    # 200 次里 1 次 missed（0.5%）：有效；p99 的下标 197 还在看到的那些里，是第二大的。
+    lat = list(range(1, 200))
+    check(analyze.pct_censored(lat, 1, 0.99) == 198, "0.5% missed: p99 still measured")
+    # 200 次里 3 次 missed（1.5%）：下标 197 落进 missed，p99 是 null。
+    check(analyze.pct_censored(list(range(1, 198)), 3, 0.99) is None, "1.5% missed: p99 is null")
+    with tempfile.TemporaryDirectory() as d:
+        probe_log, capture_log = os.path.join(d, "p.tsv"), os.path.join(d, "c.tsv")
+        with open(probe_log, "w") as f:
+            f.write("# probe timebase=1/1\n")
+            for i, (cal, on, t0) in enumerate(toggles):
+                f.write(f"{i}\t{'c' if cal else ''}{int(on)}\t{t0}\n")
+        with open(capture_log, "w") as f:
+            f.writelines(f"{shown}\t{luma}\n" for shown, luma in frames)
+        cli = subprocess.run(
+            [sys.executable, "-I", analyze.__file__, probe_log, capture_log],
+            capture_output=True, text=True)
+        check(cli.returncode == 3 and cli.stdout.startswith("JSON "), f"invalid run exits 3: {cli.returncode}")
     try:
         analyze.analyze(1, toggles, [(f, 100) for f, _ in frames])
         check(False, "flat luma is rejected")
