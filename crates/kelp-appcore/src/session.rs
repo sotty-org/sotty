@@ -5633,6 +5633,9 @@ impl Session {
     }
 
     /// 放掉这个窗口拿着的唤醒闸，之后的新输出会再唤醒。
+    ///
+    /// pane 拿着闸被挪到别的窗口（`move_pane_to_tab`、`tab_move_to_window`）时还记在原窗口这里，
+    /// 要等原窗口下一帧开画或者兜底才放，最多耽误 [`WAKEUP_HOLD_MAX`]，不另外处理。
     fn release_wakeups(&mut self, win: WindowId) {
         let Some(w) = self.windows.view_mut(win) else {
             return;
@@ -7082,6 +7085,8 @@ impl Session {
     fn window_timers(&mut self, win: WindowId, now: Instant) {
         // 要了帧、前端却一直没画：display link 停了没告诉我们（显示器睡眠、锁屏，窗口没有收到
         // 遮挡通知）、前端漏了帧。放掉，新输出照常唤醒、照常要帧，PTY 输出不会因此卡住。
+        // 再要一帧（不再拿闸）：原来要的那一帧前端已经取走了，拿着期间的输出（之后不再唤醒的
+        // 话）就一直不画（kelp-d9 复查）。被遮挡、GPU 丢了时 redraw 不要。
         if let Some(w) = self.windows.view_mut(win)
             && w.held_since.is_some_and(|t| now >= t + WAKEUP_HOLD_MAX)
         {
@@ -7091,6 +7096,7 @@ impl Session {
                 WAKEUP_HOLD_MAX, w.held_expired
             );
             self.release_wakeups(win);
+            self.redraw(win);
         }
         if self
             .windows
@@ -12404,6 +12410,7 @@ mod tests {
         let bg = h.app.panes.get(background.pane).unwrap().wakeup.clone();
         let fg = h.app.panes.get(shown.pane).unwrap().wakeup.clone();
         drain(&mut h.app, |_| {});
+        // 每一轮从"闸开着"开始：上一轮最后的 arm 把它设成已发，reset 再放开
         for _ in 0..3 {
             // PTY 线程有输出：arm 成功才发 Wakeup
             assert!(fg.arm());
@@ -12457,6 +12464,16 @@ mod tests {
         assert!(fg.arm(), "released at the limit");
         assert!(!fg.reset());
         assert_eq!(h.app.windows.view(WIN).unwrap().held_expired, 1);
+
+        // 兜底放闸时再要一帧：前端原来要的那一帧已经取走了，拿着期间的输出要有人画
+        wake(&mut h.app);
+        assert!(!fg.arm(), "more output while held");
+        take_frames(&h.app);
+        let since = h.app.windows.view(WIN).unwrap().held_since.unwrap();
+        h.app.tick(since + WAKEUP_HOLD_MAX);
+        assert_eq!(take_frames(&h.app), [WIN], "the held output gets drawn");
+        assert!(fg.arm(), "released, not held again");
+        assert!(!fg.reset());
 
         wake(&mut h.app);
         h.app.detach_window(WIN);
