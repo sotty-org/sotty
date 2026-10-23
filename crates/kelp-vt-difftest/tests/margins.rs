@@ -287,6 +287,25 @@ fn compare(k: &mut Kelp, g: &mut Ghostty) -> Vec<String> {
     d
 }
 
+/// 左右边距切开带超链接的宽字符（ac7 的探针 link_wide_margin，抓到过变异"切开的半格留着链接位"）。
+/// 随机用例不生成超链接，碰不到这条路径。切开的四格 kelp 去掉链接、libghostty 留着（差异清单
+/// margin-split-wide-drops-link），其余的格子、屏幕和应答都要一样；kelp 一侧每次比较都查内部约定。
+#[test]
+fn link_split_by_margins_matches_ghostty() {
+    let input = "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L";
+    for chunk in [input.len(), 3] {
+        let (mut k, mut g) = pair(true);
+        feed_chunked(&mut k, input.as_bytes(), chunk);
+        g.feed(input.as_bytes());
+        let mut d = compare(&mut k, &mut g);
+        let split = ["(2, 0)", "(7, 0)", "(3, 1)", "(6, 1)"]
+            .map(|at| format!("{at} 的超链接：kelp None，libghostty Some(\"http://a\")"));
+        assert!(split.iter().all(|x| d.contains(x)), "切块 {chunk}：{d:?}");
+        d.retain(|x| !split.contains(x));
+        assert!(d.is_empty(), "切块 {chunk}：{d:?}");
+    }
+}
+
 /// 每个用例在 DEC 2027 开、关下各跑一遍，kelp 整块喂一遍、按 3 字节切块再喂一遍。
 #[test]
 fn margin_cases_match_ghostty() {
@@ -610,8 +629,9 @@ fn run(c: &Case, pieces: &[String]) -> Vec<String> {
 #[test]
 fn random_margins_match_ghostty() {
     let mut failures = Vec::new();
-    let n = count();
+    let (n, seed) = (count(), seed());
     for (i, c) in cases_random(n).enumerate() {
+        kelp_vt_difftest::watchdog::case(seed, i);
         if let Some(first) = run(&c, &c.pieces).first() {
             failures.push(format!(
                 "#{i} {}x{} 切块 {} {:?}\n  {first}",

@@ -119,9 +119,11 @@ fn click(lines: &[Line], y: usize, x: usize) -> Click {
 #[test]
 fn word_bounds_match_libghostty() {
     let bounds = separators();
-    let mut rng = Rng(0x7a3c);
+    const SEED: u64 = 0x7a3c;
+    let mut rng = Rng(SEED);
     let mut words = 0;
-    for _ in 0..1500 {
+    for i in 0..1500 {
+        kelp_vt_difftest::watchdog::case(SEED, i);
         let (cols, rows) = (2 + rng.below(36) as u16, 1 + rng.below(10) as u16);
         let input = input(&mut rng);
         let mut k = Kelp::new(cols, rows, 1 << 20);
@@ -158,9 +160,11 @@ fn word_bounds_match_libghostty() {
 #[test]
 fn word_bounds_after_reflow_match_libghostty() {
     let bounds = separators();
-    let mut rng = Rng(0x51d2);
+    const SEED: u64 = 0x51d2;
+    let mut rng = Rng(SEED);
     let mut checked = 0;
-    for _ in 0..1500 {
+    for i in 0..1500 {
+        kelp_vt_difftest::watchdog::case(SEED, i);
         let (cols, rows) = (2 + rng.below(36) as u16, 1 + rng.below(10) as u16);
         let input = input(&mut rng);
         let mut k = Kelp::new(cols, rows, 1 << 20);
