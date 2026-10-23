@@ -522,6 +522,10 @@ where
         loop {
             let mut left = 0..0;
             let mut processed = 0;
+            // Kelp: 上一轮剩下的积压。这一轮拿锁之前不读 PTY，直接等锁：主线程这时正拿着锁（刚才
+            // 公平地交给了它），先读再 try_lock 只会空转、把 buf 读满以后每 64 KB 搬一次 1 MiB；
+            // Linux 上子进程退出以后 read 报 EIO，`return Err` 会把手里的积压丢掉。
+            let backlog = unprocessed > 0;
             {
                 // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
                 // `lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
@@ -552,7 +556,11 @@ where
                         None => buf.len(),
                     };
                     let end = (unprocessed + room).min(buf.len());
-                    match self.pty.reader().read(&mut buf[unprocessed..end]) {
+                    let read = match handler {
+                        None if backlog => Ok(0),
+                        _ => self.pty.reader().read(&mut buf[unprocessed..end]),
+                    };
+                    match read {
                         // Windows 和 macOS 上没有更多数据时会读到 0。
                         Ok(0) if unprocessed == 0 => break,
                         Ok(got) => unprocessed += got,
@@ -577,8 +585,8 @@ where
                                 lease_hold.start();
                             }
                             let locked = match self.handler.try_lock_unfair() {
-                                // 积压到上限了，强制加锁。
-                                None if unprocessed >= READ_BUFFER_SIZE => {
+                                // 积压到上限了，或者是上一轮剩下的积压：强制加锁。
+                                None if backlog || unprocessed >= READ_BUFFER_SIZE => {
                                     self.handler.lock_unfair()
                                 }
                                 None => continue,
