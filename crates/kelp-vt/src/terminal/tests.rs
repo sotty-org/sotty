@@ -5016,6 +5016,16 @@ fn xtsave_xtrestore() {
     }
 }
 
+/// BS 的快路径（没有左边距、没开反向折行）也要清 pending wrap：写满一行再 BS，下一个字写在倒数第二列，
+/// 不折到下一行。以前只有 margins 的随机差分抓得到（ac7 的 F1）。
+#[test]
+fn backspace_clears_pending_wrap() {
+    let mut t = term();
+    let a20 = "a".repeat(20);
+    assert_eq!(replies(&mut t, &format!("{a20}\x08X\x1b[6n")), "\x1b[1;20R");
+    assert_eq!(row0_line(&mut t), format!("{}Xa", "a".repeat(18)));
+}
+
 /// 左右边距切开带超链接的宽字符：两半改成空的窄格，链接位和旁表里的项一起去掉（empty_half）。屏幕上
 /// 看不出链接位有没有清掉，只有内部约定检查（格子的链接位和旁表一一对应）查得出来。
 #[test]
