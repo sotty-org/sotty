@@ -2018,6 +2018,23 @@ fn link_at_origin(t: &mut Terminal, uri: &str) -> Option<String> {
         .map(|l| l.uri.to_string())
 }
 
+/// 回收超链接 id 时，光标上开着、还没写进格子的链接要留着（ac7 的变异 S4）。主屏光标开着 A 时用 1049
+/// 切到 alt screen，登记一批新链接触发回收；切回主屏时恢复光标不动链接（restore_cursor），主屏光标上
+/// 还是 A，再写的字也带着 A。47、1047 切回时拷的是 alt screen 的光标，碰不到这条路径。
+#[test]
+fn link_gc_keeps_the_link_open_on_the_other_screens_cursor() {
+    let mut t = link_term();
+    let mut b = String::from("\x1b]8;;http://a\x1b\\\x1b[?1049h");
+    for i in 0..5000 {
+        b.push_str(&format!("\x1b]8;;http://b/{i}\x1b\\"));
+    }
+    b.push_str("\x1b]8;;\x1b\\\x1b[?1049l\x1b[Hx");
+    t.advance(b.as_bytes(), Instant::now());
+    t.check_invariants(true);
+    let link = t.hit_test(ViewPoint { row: 0, col: 0 }).hyperlink;
+    assert_eq!(link.map(|l| l.uri.to_string()).as_deref(), Some("http://a"));
+}
+
 /// 回归（M2 修复复查，审查方的 steady 探针）：表被 scrollback 里还在用的链接占满时，放弃最老的那一半
 /// 的可点性，屏幕上的新链接马上能点。
 #[test]
@@ -5036,5 +5053,33 @@ fn xtsave_xtrestore() {
     ] {
         let mut t = term();
         assert_eq!(replies(&mut t, input), reply, "{why}: {input:?}");
+    }
+}
+
+/// BS 的快路径（没有左边距、没开反向折行）也要清 pending wrap：写满一行再 BS，下一个字写在倒数第二列，
+/// 不折到下一行。以前只有 margins 的随机差分抓得到（ac7 的 F1）。
+#[test]
+fn backspace_clears_pending_wrap() {
+    let mut t = term();
+    let a20 = "a".repeat(20);
+    assert_eq!(replies(&mut t, &format!("{a20}\x08X\x1b[6n")), "\x1b[1;20R");
+    assert_eq!(row0_line(&mut t), format!("{}Xa", "a".repeat(18)));
+}
+
+/// 左右边距切开带超链接的宽字符：两半改成空的窄格，链接位和旁表里的项一起去掉（empty_half）。屏幕上
+/// 看不出链接位有没有清掉，只有内部约定检查（格子的链接位和旁表一一对应）查得出来。
+#[test]
+fn margin_split_wide_link_keeps_side_tables_consistent() {
+    let mut t = term();
+    replies(
+        &mut t,
+        "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L",
+    );
+    t.check_invariants(true);
+    // 切开的两半成了空的窄格，链接也去掉（差异清单 margin-split-wide-drops-link）。
+    let link = |t: &Terminal, row, col| t.hit_test(ViewPoint { row, col }).hyperlink.is_some();
+    assert!(link(&t, 0, 0));
+    for (row, col) in [(0, 2), (0, 7), (1, 3)] {
+        assert!(!link(&t, row, col), "({row}, {col}) 还有链接");
     }
 }
