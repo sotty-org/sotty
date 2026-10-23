@@ -991,7 +991,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - Swift 侧（kelp-e2 回的，2026-10-23）：
     - pasteboard 用 `com.kelp.tab`（内容是 tab id），和 pane 分开，不带 `.string`；接收方只收本进程发起的拖动（draggingSource 是我们自己的 view 或控制器）。
     - 侧栏列表和顶部 tab 条的 drop 一律调 `kelp_tab_move_to_window`，同一个窗口里的排序也走它：落点只有"插在第 index 个前面"一种换算。`kelp_tab_move`（"挪完在 to"）留给 winit 和 Drawn；【事实，kelp-e2 grep 过】Swift 现在没有调它。
-    - 判断拖出窗口：`draggingSession(_:endedAt:operation:)` 里 operation 是 none，`NSApp.currentEvent` 是 leftMouseUp（是 keyDown 就是按 Esc 取消：【事实，kelp-e2】Esc 取消时 operation 也是 none，落点是指针当时的位置），而且落点上最上面的窗口不是终端窗口（含标题栏；和 pane 一样按 `windowNumberAt` 看，Kelp 窗口被别的 app 盖住时，松在那个 app 上算拖出）。落在 Kelp 窗口里、又不在放置目标上：算取消，滑回原处。落在别的 app 上：算拖出（source mask 在 app 外是 []，那边收不了），和 Safari、Chrome 一样开新窗口。currentEvent 这一条【待验证】，写进手动步骤实测。
+    - 判断拖出窗口：`draggingSession(_:endedAt:operation:)` 里 operation 是 none，`NSApp.currentEvent` 是 leftMouseUp（是 keyDown 就是按 Esc 取消：【事实，kelp-e2】Esc 取消时 operation 也是 none，落点是指针当时的位置），而且落点不算落在 Kelp 上（`dropsOnKelp`）：落点上最上面的窗口（`windowNumber(at:)`）是别的 app 的、或者没有窗口，就不算；是本进程的（终端窗口、拖动图像或别的），按 frame 看落点在不在某个显示着的终端窗口里（含标题栏）。Kelp 窗口被别的 app 盖住时，松在那个 app 上算拖出；不论拖动图像松手时还在不在落点上，松在自己的终端区都不开新窗口。进程号用 `CGWindowListCopyWindowInfo` 只取那一个窗口的 `kCGWindowOwnerPID`（CGWindow.h 列在必有的键里，`kCGWindowName` 才是可选的），放在测试缝 `topWindowOwner` 里。落在 Kelp 窗口里、又不在放置目标上：算取消，滑回原处。落在别的 app 上：算拖出（source mask 在 app 外是 []，那边收不了），和 Safari、Chrome 一样开新窗口。currentEvent 这一条【待验证】，写进手动步骤实测。
     - 新窗口的位置：调 `kelp_tab_move_to_new_window` 之前先存下落点，`NEW_WINDOW`（在这次调用里同步派发）按 seed 取走，下一轮建窗口时用：不错开，摆到 tab 条正好在指针下面，再收进屏幕里；大小照 ⌘N 用源窗口的。不改 ABI。
     - 松手到新窗口出来之间 Swift 也不藏 tab：几十毫秒；藏了的话，建窗口失败或 seed 过期时还要再显示回来，多一条路。
     - 新窗口由 `Runtime.openNewWindow` 照常 present（设成 key），焦点跟着 tab 走，和 ⌘N 一样。
@@ -1003,7 +1003,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 侧栏：NSTableView 自己开会话。`pasteboardWriterForRow` 只在有多个 tab 时给，只有一行时拖不动；图像是那一行。能放的操作在 loadView 里设：app 里 `.move`，app 外 `[]`。
     - 接收：顶部 tab 条和侧栏共用 `TabBarDrop`（本进程的 pane 或 tab），落点的算法和 pane 一样。tab 走 `TabActions.moveTab` → `kelp_tab_move_to_window`。只认本进程开的拖动（draggingSource 不是 nil），不看来源是什么类型：NSTableView 拖动时来源是不是表格本身，SDK 头文件里没写。是不是从别的窗口拖来的，挪之前按 Swift 这边的快照判断：tab 不在这个窗口的快照里，就是别的窗口拖来的，挪完把这个窗口设成 key（`Runtime.present`）。
     - 开始拖（`TabActions.tabDragBegan`）：`Runtime.dragSource`（原来的 `paneDragSource`）留着源窗口的控制器，到拖动结束为止；同时记下按下的点离窗口左上角多远。侧栏不用 `willBeginAt` 给的点（SDK 没写它是按下的点还是过了拖动阈值的点），用 `SidebarTable.mouseDown` 记下的按下位置，和顶部 tab 条一样（复查建议）。
-    - 拖动结束（`TabActions.tabDragEnded` → `TerminalWindowController.tabDragEnded`）：三个条件都满足才开新窗口：没放下（operation 是 none）；当前事件是 leftMouseUp；落点上最上面的窗口（`windowNumberAt`）不是终端窗口。【待验证】这和 pane 的 `dragEnded` 一样，依赖松手时拖动图像的窗口已经不在落点上：要是还在，松在自己的终端区上也会开新窗口，见 §5.2 的手动步骤。新窗口的 frame：大小照源窗口，摆成按下的那一点正好落在松手的地方，再收进落点所在那块屏幕的 visibleFrame（`fit`），在 `kelp_tab_move_to_new_window` 这次调用期间放在 `Runtime.newWindowFrame` 里。`NEW_WINDOW` 在调用里同步派发，取走这个 frame 带到下一轮；`openNewWindow(seed:frame:)` 照它摆，不错开，再照常 present。最后照 pane 那样按落点补报指针（`dragEnded(at:)`，原来的 `paneDragEnded`）。源窗口已经关了时 handle 是 nil，什么也不开。
+    - 拖动结束（`TabActions.tabDragEnded` → `TerminalWindowController.tabDragEnded`）：三个条件都满足才开新窗口：没放下（operation 是 none）；当前事件是 leftMouseUp；落点不算落在 Kelp 上（`dropsOnKelp`，见上面"判断拖出窗口"）。新窗口的 frame：大小照源窗口，摆成按下的那一点正好落在松手的地方，再收进落点所在那块屏幕的 visibleFrame（`fit`），在 `kelp_tab_move_to_new_window` 这次调用期间放在 `Runtime.newWindowFrame` 里。`NEW_WINDOW` 在调用里同步派发，取走这个 frame 带到下一轮；`openNewWindow(seed:frame:)` 照它摆，不错开，再照常 present。最后照 pane 那样按落点补报指针（`dragEnded(at:)`，原来的 `paneDragEnded`）。源窗口已经关了时 handle 是 nil，什么也不开。
     - 限制：
       - 拖到 tab 条两端不会自动滚动，和 pane 一样。
       - 松手到新窗口出来之间（几十毫秒）tab 还显示在原窗口里，按定稿不藏。
@@ -1019,7 +1019,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
       - `RuntimeTests.testATabMovesBetweenWindowsAndOutToANewOne`（真库、真 zsh、Native），依次是：
         - 同一个窗口里排序：活动 tab 不变，不设 key；
         - 拖进另一个窗口：成为那里的活动 tab，那个窗口设成 key；
-        - 不开新窗口的三种情况：Esc（currentEvent 是合成的 keyDown）、放下了、落点上最上面的是终端窗口；落点上是别的 app 的窗口时开；
+        - 不开新窗口的四种情况：Esc（currentEvent 是合成的 keyDown）、放下了、最上面是本进程的终端窗口、最上面是本进程的别的窗口（当作拖动图像）而落点在 a 的 frame 里；落点在 a 的 frame 里、最上面是别的 app 的窗口时开（`topWindowOwner`、`isOnScreen` 都换掉）；
         - 拖出所有窗口：开新窗口，frame 按落点、大小照源窗口，设成 key，tab 挪进去；
         - 源窗口被拖空收到 `CLOSE_WINDOW`，之后拖动才结束：不出事，不开窗口。
   - 测试计划：
@@ -1778,7 +1778,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 拖到屏幕边上、一半在屏幕外的地方松手：新窗口整个在屏幕里。两块屏时拖到另一块屏上：新窗口开在那块屏上。
   - 拖到别的 app 的窗口上松手：也开新窗口，和 Safari 一样。
   - 让别的 app 的窗口盖住 Kelp 窗口的一部分，把 tab 松在盖住的那块上（下面是 Kelp 窗口）：也开新窗口。
-  - 把 tab 松在自己窗口的终端区（不在 tab 条、侧栏上）：不开新窗口，图像滑回去。要是开了，说明松手时拖动图像的窗口还在落点上，pane 的 `dragEnded` 也受影响，记下来。
+  - 把 tab 松在自己窗口的终端区（不在 tab 条、侧栏上）：不开新窗口，图像滑回去。
   - 拖到窗口外面时按 Esc：取消，图像滑回去，不开窗口。【待验证】Esc 取消时 NSApp.currentEvent 是不是 keyDown：要是开出了新窗口，说明不是，记下来。
   - 拖到 Kelp 窗口的终端区上松手：滑回原处，不开窗口，tab 不动。
   - 在配置里把 tab 放到左边，把上面的排序、拖进别的窗口（侧栏或顶部 tab 条都试）、拖出去开新窗口在侧栏上再做一遍；侧栏只有一行时拖不动。拖出去开的新窗口，抓住的那一行落在松手的位置附近（起点是 `SidebarTable.mouseDown` 记下的按下位置，偏了的话记下偏了多少）。
@@ -1928,6 +1928,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 | G10 | 补测试：`SET_TITLE`、`SET_CURSOR`、view 上的 `SET_TOOLTIP`、`SET_APPEARANCE` 和明暗的 KVO、`DOCK_BADGE`、`REQUEST_ATTENTION`、`TITLEBAR_PRESS` 和 `doubleClickAction`、`titlebarMetrics`、`OPEN_TEXT_EDITOR`、焦点和遮挡的 delegate | Swift | M | 删 kelp-platform 之前补上，至少把 `macos_dock.rs`、`macos_titlebar.rs`、`double_click_setting` 覆盖的那几项挪过来。会碰到真实系统 UI 的（`performDrag`、Dock、`NSWorkspace.open`）用可替换的闭包，不在测试里调真的 |
 | G11 | 打字延迟的量法（替代 keylat） | kelp-b1 | M | 见 5.3.2 最后一行 |
 | G12 | 已退出的 pane 里按 dead key 关不掉 | Swift 或 ffi | S | 【推断】，先请用户在实机上确认 |
+| G13 | 拖 pane 结束时补报指针按 `windowNumberAt` 找最上面的窗口（`TerminalWindowController.dragEnded`）：要是松手时拖动图像的窗口还在落点上，会报离开，光标停在箭头上，动一下鼠标就好 | Swift（kelp-e2） | S | 【待验证】先按 §5.2 拖 pane 那条（在自己的分隔线上松手）看。真有问题再照拖 tab 的 `dropsOnKelp` 改：最上面是本进程的非终端窗口时，按 frame 找终端窗口。要从前到后排的话，还要再加一个缝，所以这次没改 |
 
 #### 5.3.4 待用户验证（不催，做完功能以后一起走）
 

@@ -188,6 +188,35 @@ final class TabDragTests: XCTestCase {
         XCTAssertTrue(table.registeredDraggedTypes.contains(TabDrag.type))
     }
 
+    // MARK: 拖出窗口
+
+    /// 落点算不算落在 Kelp 上：最上面的窗口是本进程的，而且落点在显示着的终端窗口里，才算。
+    func testADropCountsAsOnKelpOnlyUnderOurOwnWindowAndInsideATerminal() {
+        let saved = (TerminalWindowController.topWindowOwner, TerminalWindowController.isOnScreen)
+        defer { (TerminalWindowController.topWindowOwner, TerminalWindowController.isOnScreen) = saved }
+        let terminal = TerminalWindowController(
+            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .native)
+        defer { terminal.detach() }
+        terminal.window.setFrameOrigin(NSPoint(x: 100, y: 100))
+        let inside = NSPoint(x: terminal.window.frame.midX, y: terminal.window.frame.midY)
+        let outside = NSPoint(x: terminal.window.frame.maxX + 50, y: inside.y)
+        var owner: pid_t?
+        var shown = true
+        TerminalWindowController.topWindowOwner = { _ in owner }
+        TerminalWindowController.isOnScreen = { _ in shown }
+        func onKelp(_ point: NSPoint) -> Bool { TerminalWindowController.dropsOnKelp(point, [terminal]) }
+        owner = getpid()
+        XCTAssertTrue(onKelp(inside), "our window on top, inside a terminal")
+        XCTAssertFalse(onKelp(outside), "our window on top (the drag image), outside every terminal")
+        shown = false
+        XCTAssertFalse(onKelp(inside), "a terminal that is not shown")
+        shown = true
+        owner = 424_242
+        XCTAssertFalse(onKelp(inside), "another app's window over the terminal")
+        owner = nil
+        XCTAssertFalse(onKelp(inside), "no window")
+    }
+
     // MARK: 接 tab
 
     /// tab 条收本进程拖来的 tab：插在落点（和 pane 一样按中线），松手交出 tab 和格子号；别的进程的

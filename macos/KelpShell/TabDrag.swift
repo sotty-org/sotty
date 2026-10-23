@@ -132,8 +132,32 @@ extension SidebarTabsController {
 // MARK: 窗口控制器
 
 extension TerminalWindowController {
-    /// 窗口显示着没有（侧栏只在显示着的窗口里给拖动的 writer）。测试换掉：测试的窗口都不显示。
+    /// 窗口显示着没有（侧栏只在显示着的窗口里给拖动的 writer；dropsOnKelp 只看显示着的终端窗口）。
+    /// 测试换掉：测试的窗口都不显示。
     static var isOnScreen: (NSWindow) -> Bool = { $0.isVisible }
+
+    /// 屏幕上这一点最上面的窗口是哪个进程的，没有窗口或拿不到时 nil。测试换掉：不调真的 CGWindowList。
+    /// 窗口按 windowNumber(at:) 找（按"在这一点按下鼠标会点到哪个窗口"算，【推断】能点穿的浮层不算），
+    /// 进程号用 CGWindowListCopyWindowInfo 只取这一个窗口（optionIncludingWindow）的 kCGWindowOwnerPID。
+    /// CGWindow.h 把 kCGWindowNumber、kCGWindowOwnerPID 列在必有的键里，kCGWindowName 才是可选的。
+    static var topWindowOwner: (NSPoint) -> pid_t? = { point in
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        guard number > 0,
+            let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number))
+                as? [[String: Any]],
+            let pid = list.first?[kCGWindowOwnerPID as String] as? Int32
+        else { return nil }
+        return pid
+    }
+
+    /// 松手的地方算不算落在 Kelp 上（算的话不开新窗口）。最上面的窗口是别的 app 的、或者没有窗口：
+    /// 不算。是本进程的：不管是终端窗口、拖动图像（【待验证】松手时它还在不在落点上）还是别的窗口，
+    /// 都按 frame 看落点在不在某个显示着的终端窗口里。这样不论拖动图像算不算最上面的窗口，松在自己的
+    /// 终端区上都不开新窗口。
+    static func dropsOnKelp(_ point: NSPoint, _ windows: [TerminalWindowController]) -> Bool {
+        guard topWindowOwner(point) == getpid() else { return false }
+        return windows.contains { isOnScreen($0.window) && $0.window.frame.contains(point) }
+    }
 
     /// 这个窗口的 tab 条或侧栏开始拖 tab：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能
     /// 把这个窗口拆空关掉，AppKit 没说会不会留着来源），记下按下那一点离窗口左上角多远。
@@ -144,17 +168,15 @@ extension TerminalWindowController {
     }
 
     /// 拖 tab 结束。没放下、是松开鼠标（按 Esc 取消时 operation 也是 none，当前事件是 keyDown）、
-    /// 落点上最上面的窗口又不是终端窗口（含标题栏；和 dragEnded 一样按 windowNumberAt 看，终端窗口
-    /// 被别的 app 盖住时，松在那个 app 上算拖出）时，开新窗口放这个 tab：大小照这个窗口，摆成按下
-    /// 的那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、又不在 tab 条和侧栏上：算取消，
+    /// 落点又不算落在 Kelp 上（dropsOnKelp：终端窗口被别的 app 盖住时，松在那个 app 上算拖出）时，
+    /// 开新窗口放这个 tab：大小照这个窗口，摆成按下的那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、又不在 tab 条和侧栏上：算取消，
     /// 滑回原处。最后照 pane 那样按落点补报指针。窗口已经关了时 handle 是 nil，什么也不开。
     func tabDragEnded(_ tab: UInt64, at screenPoint: NSPoint, dropped: Bool) {
         defer { dragEnded(at: screenPoint) }
         let grab = tabGrab ?? NSSize(width: window.frame.width / 2, height: 0)
         tabGrab = nil
-        let top = Self.windowNumberAt(screenPoint)
         guard !dropped, let handle, let runtime, Self.currentEvent()?.type == .leftMouseUp,
-            !runtime.windows.contains(where: { $0.window.windowNumber == top })
+            !Self.dropsOnKelp(screenPoint, runtime.windows)
         else { return }
         let frame = Self.tornOffFrame(size: window.frame.size, grab: grab, drop: screenPoint)
         let screen = NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? window.screen

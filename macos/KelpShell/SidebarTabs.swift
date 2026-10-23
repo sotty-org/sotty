@@ -140,7 +140,8 @@ final class SidebarTable: NSTableView {
     /// 中键按下时那一行的 tab。记 id 不记行号：按下和松开之间列表可能变了（比如别的 tab 退出关掉了），
     /// 行号会指到另一个 tab 上（同 Drawn 模式 session.rs 的 release_click）。
     private var middlePressed: UInt64?
-    /// 左键按下的屏幕坐标：拖 tab 的起点（TabDrag.swift 的 willBeginAt）。
+    /// 左键按下的屏幕坐标：拖 tab 的起点（TabDrag.swift 的 willBeginAt）。每次左键按下都更新；拖动会话
+    /// 只在一次按下的跟踪里开，所以 willBeginAt 读到的就是这次按下的点。
     private(set) var pressedAt: NSPoint?
 
     override var acceptsFirstResponder: Bool { false }
