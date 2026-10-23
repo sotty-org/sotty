@@ -1037,27 +1037,28 @@ final class RuntimeTests: XCTestCase {
         let strip = try XCTUnwrap(controller.chromeController).toolbar.tabStrip
         controller.pushGeometry()
         runtime.start()
-        func wait(_ what: String, _ done: () -> Bool) {
+        // 超时就失败，报在等什么、最后看到的值。
+        func wait(_ what: String, _ value: () -> Any, until done: () -> Bool) {
             let by = Date(timeIntervalSinceNow: 10)
             while !done() && Date() < by {
                 _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
             }
-            XCTAssertTrue(done(), what)
+            if !done() { XCTFail("timed out waiting for \(what); last seen: \(value())") }
         }
-        wait("the first tab") { strip.cells.count == 1 }
+        wait("the first tab", { strip.cells.count }) { strip.cells.count == 1 }
         let cell = try XCTUnwrap(strip.cells.first)
 
         controller.tabActions.contextMenu(cell.id, cell, NSPoint(x: 12, y: 3))
         XCTAssertTrue(popUps.isEmpty, "not inside the dispatch")
         XCTAssertNil(controller.menuAnchor, "kept only during the call")
-        wait("the tab menu") { popUps.count == 1 }
+        wait("the tab menu", { popUps.count }) { popUps.count == 1 }
         let menu = try XCTUnwrap(popUps.first)
         XCTAssertTrue(menu.view === cell)
         XCTAssertEqual(menu.point, NSPoint(x: 12, y: 3))
         let rename = try XCTUnwrap(menu.menu.items.firstIndex { $0.title == "Rename Tab" })
         // 和用户选了这一项一样。
         menu.menu.performActionForItem(at: rename)
-        wait("editing the tab") { strip.rename.id == cell.id }
+        wait("editing the tab", { strip.rename.id as Any }) { strip.rename.id == cell.id }
         let field = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextField }.first { $0 !== cell.title })
         // shell 起来以后标题会变（比如变成目录）：预填的是开始编辑时快照里的标题。
         XCTAssertEqual(field.stringValue, strip.snapshot.tabs.first?.title)
@@ -1068,12 +1069,12 @@ final class RuntimeTests: XCTestCase {
                 windowNumber: controller.window.windowNumber, context: nil, characters: "x",
                 charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7)!)
         strip.rename.commitNow()
-        wait("the new title") { cell.title.stringValue == "x" }
+        wait("the new title", { cell.title.stringValue }) { cell.title.stringValue == "x" }
         XCTAssertFalse(cell.title.isHidden)
         XCTAssertNil(field.superview)
 
         controller.tabActions.barContextMenu(strip, NSPoint(x: 300, y: 4))
-        wait("the tab bar menu") { popUps.count == 2 }
+        wait("the tab bar menu", { popUps.count }) { popUps.count == 2 }
         XCTAssertTrue(popUps[1].view === strip)
         XCTAssertEqual(popUps[1].point, NSPoint(x: 300, y: 4))
         XCTAssertFalse(popUps[1].menu.items.isEmpty)
@@ -1100,7 +1101,7 @@ final class RuntimeTests: XCTestCase {
             XCTAssertEqual(event.buttonNumber, 1)
             if type == .rightMouseDown { view.rightMouseDown(with: event) } else { view.rightMouseUp(with: event) }
         }
-        wait("the terminal menu") { popUps.count == 3 }
+        wait("the terminal menu", { popUps.count }) { popUps.count == 3 }
         XCTAssertTrue(popUps.last?.view === view)
         XCTAssertEqual(popUps.last?.point.x ?? 0, inside.x, accuracy: 1)
         XCTAssertEqual(popUps.last?.point.y ?? 0, inside.y, accuracy: 1)
