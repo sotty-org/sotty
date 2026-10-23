@@ -93,8 +93,7 @@ final class TerminalView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
-    // 标题栏那一条画的是 tab 栏：按住拖动由 Rust 判断是拖 tab 还是拖窗口（TITLEBAR_PRESS），
-    // 系统不要直接移动窗口。
+    // 透明标题栏加铺满内容时，非 opaque 的 view 默认能拖窗口：终端上按住是选文字，不拖窗口。
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -215,8 +214,7 @@ final class TerminalView: NSView {
         return super.validRequestor(forSendType: sendType, returnType: returnType)
     }
 
-    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false）：标题栏几何
-    /// （TerminalWindowController.titlebarMetrics）和这里的换算都按不翻转写。
+    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false），换算按不翻转写。
     func point(of event: NSEvent) -> CGPoint {
         topLeft(convert(event.locationInWindow, from: nil))
     }

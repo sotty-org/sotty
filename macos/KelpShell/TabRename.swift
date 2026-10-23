@@ -1,13 +1,13 @@
 // 原生 tab 栏上的就地改名（KELP_CHROME_NATIVE，docs/design/macos-shell.md §3.6 第 4a 阶段 4a-4）：顶部
 // tab 条和侧栏共用。双击 tab 由 Swift 自己开始，菜单的 Rename Tab 经 BEGIN_TAB_RENAME 开始，两条路都
-// 预填快照里的标题。输入框是 InlineField（结束方式和 Drawn 模式一样）；提交交给 kelp_tab_rename，
-// 取消不调。Rust 不为原生 tab 栏发 END_INLINE_EDIT，下面几种由这里结束：
+// 预填快照里的标题。输入框是 InlineField；提交交给 kelp_tab_rename，取消不调。Rust 不管输入框什么
+// 时候结束，下面几种由这里结束：
 // - 编辑中那个 tab 从快照里消失了：取消，不调（kelp.h 的 kelp_tab_rename）；
-// - 活动 tab 换了（点了别的 tab、⌘} 切 tab）：提交，和 Drawn 模式切 tab 时一样；
+// - 活动 tab 换了（点了别的 tab、⌘} 切 tab）：提交；
 // - tab 换了位置（侧栏和顶部 tab 条互换）、侧栏收起：提交；
 // - 窗口关了：移走，不提交（ChromeController.abandonRename）。
-// 窗口失去焦点时不提交，切回来接着改，和 Finder 改文件名一样（Drawn 模式由 Rust 在失焦时提交，
-// 这里有意不同）。
+// 窗口失去焦点时不提交，切回来接着改，和 Finder 改文件名一样（winit 前端在失焦时提交，这里有意
+// 不同）。
 // 标题可能带路径、主机名，不写进日志。
 
 import AppKit
