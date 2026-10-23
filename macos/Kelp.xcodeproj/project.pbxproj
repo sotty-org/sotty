@@ -46,6 +46,7 @@
 		62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
 		2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */; };
+		2D2B64B6358F0AB7FE6D5ED5 /* SidebarPaneDropTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C853A6C04CA04F0F0BAFF50 /* SidebarPaneDropTests.swift */; };
 		D3C19806750B18A17FB7EEC3 /* SidebarTabsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 811ED5AF75AEDF3E472D3E5D /* SidebarTabsTests.swift */; };
 		4962EDED689FA606D955DCB6 /* TabStatusIconTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E67C2430CE0AF0AD68D0A91F /* TabStatusIconTests.swift */; };
 		A24E033EFB91A9AE90D33FBD /* TabStripTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 515940C25849CE61B7098995 /* TabStripTests.swift */; };
@@ -138,6 +139,7 @@
 		2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeChromeTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
 		90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTests.swift; sourceTree = "<group>"; };
+		2C853A6C04CA04F0F0BAFF50 /* SidebarPaneDropTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarPaneDropTests.swift; sourceTree = "<group>"; };
 		811ED5AF75AEDF3E472D3E5D /* SidebarTabsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarTabsTests.swift; sourceTree = "<group>"; };
 		E67C2430CE0AF0AD68D0A91F /* TabStatusIconTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStatusIconTests.swift; sourceTree = "<group>"; };
 		515940C25849CE61B7098995 /* TabStripTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabStripTests.swift; sourceTree = "<group>"; };
@@ -269,6 +271,7 @@
 				2414C3D55A9B518E2FC10559 /* NativeChromeTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
 				90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */,
+				2C853A6C04CA04F0F0BAFF50 /* SidebarPaneDropTests.swift */,
 				811ED5AF75AEDF3E472D3E5D /* SidebarTabsTests.swift */,
 				E67C2430CE0AF0AD68D0A91F /* TabStatusIconTests.swift */,
 				515940C25849CE61B7098995 /* TabStripTests.swift */,
@@ -503,6 +506,7 @@
 				62BE1CE76B2127CDE0DEADA1 /* NativeChromeTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
 				2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */,
+				2D2B64B6358F0AB7FE6D5ED5 /* SidebarPaneDropTests.swift in Sources */,
 				D3C19806750B18A17FB7EEC3 /* SidebarTabsTests.swift in Sources */,
 				4962EDED689FA606D955DCB6 /* TabStatusIconTests.swift in Sources */,
 				A24E033EFB91A9AE90D33FBD /* TabStripTests.swift in Sources */,

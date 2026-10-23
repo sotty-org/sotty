@@ -142,3 +142,30 @@ extension TerminalWindowController: NSDraggingSource {
         if Self.beginDraggingSession(view, [item], event, self) { runtime?.paneDragSource = self }
     }
 }
+
+// MARK: 侧栏接收
+
+extension SidebarTabsController {
+    /// 只收本进程拖出来的 pane，插在两行之间（.above，行号 0...n，和顶部 tab 条的格子号一样）。落在
+    /// 某一行上时按指针在那一行的上半还是下半，改成插在它前面或后面：没有"合进这个 tab"这回事。
+    func tableView(
+        _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
+        proposedDropOperation dropOperation: NSTableView.DropOperation
+    ) -> NSDragOperation {
+        guard PaneDrag.pane(in: info) != nil else { return [] }
+        if dropOperation == .on {
+            let y = tableView.convert(info.draggingLocation, from: nil).y
+            tableView.setDropRow(y < tableView.rect(ofRow: row).midY ? row : row + 1, dropOperation: .above)
+        }
+        return .move
+    }
+
+    func tableView(
+        _ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
+        dropOperation: NSTableView.DropOperation
+    ) -> Bool {
+        guard let (pane, from) = PaneDrag.pane(in: info) else { return false }
+        actions.movePane(pane, row, from)
+        return true
+    }
+}
