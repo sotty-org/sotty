@@ -1,5 +1,5 @@
-// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、拖格子拖窗口、× 的显示、
-// 放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
+// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、右键菜单、双击改名、
+// 拖格子拖窗口、× 的显示、放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
 
 import AppKit
 import XCTest
@@ -54,12 +54,28 @@ final class TabStripTests: XCTestCase {
         mouse(.leftMouseDown, cell, x: 1)
     }
 
-    /// cell 里 (x, 1) 处的左键事件。
-    func mouse(_ type: NSEvent.EventType, _ cell: NSView, x: CGFloat) -> NSEvent {
+    /// cell 里 (x, 1) 处的鼠标事件。
+    func mouse(
+        _ type: NSEvent.EventType, _ cell: NSView, x: CGFloat, flags: NSEvent.ModifierFlags = [],
+        clicks: Int = 1
+    ) -> NSEvent {
         NSEvent.mouseEvent(
             with: type, location: cell.convert(NSPoint(x: x, y: 1), to: nil),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: 1)!
+            modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: clicks, pressure: 1)!
+    }
+
+    func key(_ chars: String, _ code: UInt16) {
+        window.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: chars,
+                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+    }
+
+    /// 正在改名的输入框（叠在格子上）。
+    func field(_ cell: TabStripCell) -> NSTextField? {
+        cell.subviews.compactMap { $0 as? NSTextField }.first { $0 !== cell.title }
     }
 
     /// 滚轮往下滚 3 行（没有 precise deltas，是鼠标的滚轮）。
@@ -413,5 +429,121 @@ final class TabStripTests: XCTestCase {
             [TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude", status: .blocked, tooltip: "Waiting for you")],
             active: 2)
         XCTAssertEqual(posts.valueChanges(second), 1, "nothing changed")
+    }
+
+    // MARK: 右键菜单和改名（4a-4）
+
+    /// 右键和 Ctrl+点击 tab：kelp_tab_context_menu，带格子和按下的点，不选 tab（和 Safari 一样）；
+    /// tab 栏的空白处是 kelp_tab_bar_context_menu。
+    func testRightClicksAskForMenus() throws {
+        var menus: [String] = []
+        strip.actions.contextMenu = { menus.append("tab \($0) \($2)"); XCTAssertTrue($1 is TabStripCell) }
+        strip.actions.barContextMenu = { view, point in
+            menus.append("bar \(point)")
+            XCTAssertTrue(view === self.strip.dropIndicator.superview)
+        }
+        show(tabs(3), active: 1)
+        let cell = strip.cells[1]
+        cell.rightMouseDown(with: mouse(.rightMouseDown, cell, x: 30))
+        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 40, flags: .control))
+        // 按 Ctrl 按下的不是拖窗口的起点。
+        var dragged = 0
+        strip.dragWindow = { _ in dragged += 1 }
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+        XCTAssertEqual(dragged, 0)
+
+        show([], active: nil)
+        let content = try XCTUnwrap(strip.dropIndicator.superview)
+        content.rightMouseDown(with: mouse(.rightMouseDown, content, x: 50))
+        content.mouseDown(with: mouse(.leftMouseDown, content, x: 60, flags: .control))
+        XCTAssertEqual(
+            menus, ["tab 2 (30.0, 1.0)", "tab 2 (40.0, 1.0)", "bar (50.0, 1.0)", "bar (60.0, 1.0)"])
+        XCTAssertEqual(calls, [], "a right click does not select")
+    }
+
+    /// 双击：第一下选 tab，第二下开始改名，预填标题，标题藏起来，接着拖不拖窗口。Return 提交：
+    /// kelp_tab_rename 带输入框的文字和预填的标题；Esc 取消，不调。
+    func testDoubleClickRenames() throws {
+        var renames: [String] = []
+        strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        var dragged = 0
+        strip.dragWindow = { _ in dragged += 1 }
+        show(tabs(2), active: 1)
+        let cell = strip.cells[1]
+        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30))
+        XCTAssertNil(field(cell))
+        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30, clicks: 2))
+        XCTAssertEqual(calls, ["select 2", "select 2"])
+        let input = try XCTUnwrap(field(cell))
+        XCTAssertEqual(input.stringValue, "tab 2")
+        XCTAssertEqual(input.accessibilityLabel(), "Tab Name")
+        XCTAssertTrue(cell.title.isHidden)
+        XCTAssertEqual(strip.rename.id, 2)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+        XCTAssertEqual(dragged, 0)
+
+        key("x", 7)
+        key("\r", 36)
+        XCTAssertEqual(renames, ["2 x tab 2"])
+        XCTAssertNil(field(cell))
+        XCTAssertFalse(cell.title.isHidden)
+        XCTAssertNil(strip.rename.id)
+
+        strip.beginRename(1)
+        let first = strip.cells[0]
+        XCTAssertNotNil(field(first))
+        key("y", 16)
+        key("\u{1b}", 53)
+        XCTAssertEqual(renames, ["2 x tab 2"], "escape does not rename")
+        XCTAssertNil(field(first))
+        XCTAssertFalse(first.title.isHidden)
+    }
+
+    /// 编辑中：那个 tab 没了就取消（不调）；活动 tab 换了就提交；标题和格子宽度变了输入框跟着走。
+    /// 不在快照里的 tab 不开始。
+    func testTheSnapshotEndsARename() throws {
+        var renames: [String] = []
+        strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(tabs(3), active: 1)
+        strip.beginRename(3)
+        let third = strip.cells[2]
+        let input = try XCTUnwrap(field(third))
+        XCTAssertEqual(input.frame.midX, third.titleRect.midX, accuracy: 0.5)
+        show(tabs(2), active: 1)
+        XCTAssertNil(input.superview)
+        XCTAssertNil(strip.rename.id)
+        XCTAssertEqual(renames, [])
+
+        strip.beginRename(2)
+        let second = strip.cells[1]
+        let moved = try XCTUnwrap(field(second))
+        width.constant = 300
+        window.layoutIfNeeded()
+        XCTAssertEqual(second.frame.width, 150)
+        XCTAssertEqual(moved.frame.midX, second.titleRect.midX, accuracy: 0.5)
+        // Rust 回发同一个活动 tab（比如标题变了）：还在编辑。
+        show([TabItem(id: 1, title: "one"), TabItem(id: 2, title: "two")], active: 1)
+        XCTAssertNotNil(moved.superview)
+        show([TabItem(id: 1, title: "one"), TabItem(id: 2, title: "two")], active: 2)
+        XCTAssertNil(moved.superview)
+        XCTAssertEqual(renames, ["2 tab 2 tab 2"], "the prefill is the title when editing began")
+
+        strip.beginRename(42)
+        XCTAssertNil(strip.rename.id)
+    }
+
+    /// 编辑中又开始改另一个 tab（菜单的 Rename Tab）：先提交上一个。
+    func testANewRenameCommitsTheLastOne() throws {
+        var renames: [String] = []
+        strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(tabs(2), active: 1)
+        strip.beginRename(1)
+        key("a", 0)
+        strip.beginRename(2)
+        XCTAssertEqual(renames, ["1 a tab 1"])
+        XCTAssertNil(field(strip.cells[0]))
+        XCTAssertFalse(strip.cells[0].title.isHidden)
+        XCTAssertNotNil(field(strip.cells[1]))
+        XCTAssertTrue(strip.cells[1].title.isHidden)
     }
 }

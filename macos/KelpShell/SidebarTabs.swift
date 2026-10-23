@@ -1,5 +1,6 @@
 // 侧栏里的 tab 列表（第 4a-2 批，docs/design/macos-shell.md §3.6 第 4a 阶段）：按 TABS_CHANGED 的快照
-// 整份替换，点 tab 选中，× 和中键关闭。拖动排序、改名、右键菜单是 4a-4；+ 在 toolbar 里（4a-3）。
+// 整份替换，点 tab 选中，× 和中键关闭；右键或 Ctrl+点击弹菜单，双击就地改名（4a-4，改名见
+// TabRename.swift）；拖动排序也是 4a-4。+ 在 toolbar 里（4a-3）。
 // 拖放：收本进程拖出来的 pane（4a-6，PaneDrag.swift），插在两行之间变成新 tab。以后还要收拖进来的 tab，
 // 注册拖动类型时别写死成只有 pane 的。
 // 一行的排法照 kelp-app.md §6.4：标题从左边开始，状态图标在 × 左边、位置固定。
@@ -17,6 +18,8 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
     private var applying = false
     /// 活动 tab 在快照里的位置。
     private var activeIndex: Int?
+    /// 就地改名。输入框叠在表格上（不放进行里：重载时行的 view 可能换掉）。
+    let rename = TabRename()
 
     init(background: SidebarBackground) {
         self.background = background
@@ -42,6 +45,18 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
             return tabs[row].id
         }
         table.middleClicked = { [weak self] id in self?.actions.close(id) }
+        table.menuRequested = { [weak self] id, view, point in
+            guard let self else { return }
+            if let id {
+                self.actions.contextMenu(id, view, point)
+            } else {
+                self.actions.barContextMenu(view, point)
+            }
+        }
+        table.target = self
+        table.doubleAction = #selector(doubleClicked)
+        rename.commit = { [weak self] in self?.actions.rename($0, $1, $2) }
+        rename.ended = { [weak self] _ in self?.markRenaming() }
         table.registerForDraggedTypes([PaneDrag.type])
         table.setAccessibilityLabel("Tabs")
 
@@ -68,6 +83,7 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         loadViewIfNeeded()
         let old = snapshot
         snapshot = new
+        rename.follow(old: old, new: new)
         let active = new.active.flatMap { id in new.tabs.firstIndex { $0.id == id } }
         let activeMoved = new.active != old.active || active != activeIndex
         activeIndex = active
@@ -87,6 +103,47 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
                 .isActive = row == active
         }
         if activeMoved, let active { table.scrollRowToVisible(active) }
+        markRenaming()
+        if let id = rename.id, let row = new.tabs.firstIndex(where: { $0.id == id }) {
+            rename.move(to: titleRect(row))
+        }
+    }
+
+    /// 在这个 tab 上开始就地改名（双击、BEGIN_TAB_RENAME），预填快照里的标题。tab 不在快照里、
+    /// 或者挂不上时什么也不做。
+    func beginRename(_ id: UInt64) {
+        loadViewIfNeeded()
+        guard let row = snapshot.tabs.firstIndex(where: { $0.id == id }) else { return }
+        table.scrollRowToVisible(row)
+        let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarTabCell
+        let font = cell?.title.font ?? .systemFont(ofSize: NSFont.systemFontSize)
+        if rename.begin(snapshot.tabs[row], in: table, rect: titleRect(row), font: font) {
+            markRenaming()
+        }
+    }
+
+    /// 双击一行。双击空白处（clickedRow 是 -1）什么也不做。
+    @objc private func doubleClicked() {
+        let row = table.clickedRow
+        guard snapshot.tabs.indices.contains(row) else { return }
+        beginRename(snapshot.tabs[row].id)
+    }
+
+    /// 改名时输入框放在哪里：标题的左边到 × 的左边，整行高（表格的坐标，原点在左上角）。
+    private func titleRect(_ row: Int) -> NSRect {
+        let r = table.rect(ofRow: row)
+        let left = r.minX + SidebarTabCell.titleInset
+        let right = r.maxX - SidebarTabCell.closeInset - SidebarTabCell.closeSide - 4
+        return NSRect(x: left, y: r.minY, width: max(0, right - left), height: r.height)
+    }
+
+    /// 正在改名的那一行藏起标题，其余的显示。
+    private func markRenaming() {
+        for row in 0..<table.numberOfRows {
+            guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarTabCell
+            else { continue }
+            cell.renaming = cell.tab?.id != nil && cell.tab?.id == rename.id
+        }
     }
 
     /// 选中行设回快照里的活动 tab（没有时清空），不算用户选的。
@@ -110,6 +167,7 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         let tab = snapshot.tabs[row]
         cell.tab = tab
         cell.isActive = tab.id == snapshot.active
+        cell.renaming = tab.id == rename.id
         cell.closeClicked = { [weak self] id in self?.actions.close(id) }
         return cell
     }
@@ -135,12 +193,29 @@ final class SidebarTable: NSTableView {
     /// 第几行是哪个 tab，行号不对时 nil。
     var tabAt: (Int) -> UInt64? = { _ in nil }
     var middleClicked: (UInt64) -> Void = { _ in }
+    /// 右键或 Ctrl+点击：那一行的 tab（空白处是 nil），和右键的 view、点（view 的坐标）。
+    var menuRequested: (UInt64?, NSView, NSPoint) -> Void = { _, _, _ in }
     /// 中键按下时那一行的 tab。记 id 不记行号：按下和松开之间列表可能变了（比如别的 tab 退出关掉了），
     /// 行号会指到另一个 tab 上（同 Drawn 模式 session.rs 的 release_click）。
     private var middlePressed: UInt64?
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// 右键不改选中行，也不画表格自带的右键高亮框：菜单作用在那一行的 tab 上，不切过去。
+    override func rightMouseDown(with event: NSEvent) {
+        requestMenu(event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard event.modifierFlags.contains(.control) else { return super.mouseDown(with: event) }
+        requestMenu(event)
+    }
+
+    private func requestMenu(_ event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        menuRequested(tabAt(row(at: point)), self, point)
+    }
 
     override func otherMouseDown(with event: NSEvent) {
         guard event.buttonNumber == 2 else { return super.otherMouseDown(with: event) }
@@ -159,6 +234,10 @@ final class SidebarTable: NSTableView {
 @MainActor
 final class SidebarTabCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("SidebarTab")
+    /// 标题离左边、× 离右边的距离（点）。改名的输入框按它们摆。
+    static let titleInset: CGFloat = 10
+    static let closeInset: CGFloat = 6
+    static let closeSide: CGFloat = 16
 
     let title = NSTextField(labelWithString: "")
     let icon = TabStatusIcon()
@@ -167,6 +246,11 @@ final class SidebarTabCell: NSTableCellView {
 
     var tab: TabItem? {
         didSet { update(sameTab: tab?.id == oldValue?.id) }
+    }
+
+    /// 正在就地改名：标题藏起来，输入框（叠在表格上）在它的位置。
+    var renaming = false {
+        didSet { title.isHidden = renaming }
     }
 
     /// 活动 tab：× 一直显示。
@@ -211,12 +295,12 @@ final class SidebarTabCell: NSTableCellView {
         titleToClose = title.trailingAnchor.constraint(
             lessThanOrEqualTo: close.leadingAnchor, constant: -4)
         NSLayoutConstraint.activate([
-            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.titleInset),
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
-            close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            close.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.closeInset),
             close.centerYAnchor.constraint(equalTo: centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant: 16),
-            close.heightAnchor.constraint(equalToConstant: 16),
+            close.widthAnchor.constraint(equalToConstant: Self.closeSide),
+            close.heightAnchor.constraint(equalToConstant: Self.closeSide),
             icon.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -4),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: TabStatusIcon.side),
@@ -278,5 +362,6 @@ final class SidebarTabCell: NSTableCellView {
     override func prepareForReuse() {
         super.prepareForReuse()
         hovered = false
+        renaming = false
     }
 }

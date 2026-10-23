@@ -65,6 +65,11 @@ final class InlineField: NSObject, NSTextFieldDelegate {
 
     var isEditing: Bool { onEnd != nil }
 
+    /// 标题挪了（tab 条重新排格子、侧栏的行换了位置）：输入框跟过去。rect 同 begin。
+    func move(to rect: NSRect) {
+        field.frame = Self.frame(for: field, in: view, rect: rect)
+    }
+
     /// 从程序这边提交（END_INLINE_EDIT 的 keep 为 true）：和按 Return 一样。已经结束了什么也不做。
     func commit() { end(commit: true) }
 

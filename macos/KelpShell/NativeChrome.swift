@@ -158,6 +158,9 @@ final class ChromeController: NSSplitViewController {
         let old = layout
         layout = new
         if old?.position != new.position {
+            // 正在改名的那一栏要换掉了：先提交（TabRename.swift）。
+            toolbar.tabStrip.rename.commitNow()
+            sidebarTabs?.rename.commitNow()
             if let sidebarItem { removeSplitViewItem(sidebarItem) }
             sidebarItem = makeSidebarItem(new.position)
             if let sidebarItem {
@@ -198,6 +201,15 @@ final class ChromeController: NSSplitViewController {
         tabs = snapshot
         toolbar.tabStrip.show(snapshot)
         sidebarTabs?.show(snapshot)
+    }
+
+    /// BEGIN_TAB_RENAME：在 tab 现在所在的那一栏（顶部 tab 条或侧栏）开始就地改名。
+    func beginRename(_ id: UInt64) {
+        if let sidebarTabs {
+            sidebarTabs.beginRename(id)
+        } else {
+            toolbar.tabStrip.beginRename(id)
+        }
     }
 
     /// 侧栏里的 tab 列表。tab 在顶部时 nil。
