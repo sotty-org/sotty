@@ -162,7 +162,8 @@
 - 内存：每遍的 phys_footprint，frame latency 1 和 2 差的那块 drawable；
 - GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（ghostty #14068 的教训：每次唤醒画一帧比跟 vsync 费 GPU）；
 - 和 Ghostty 并排比：同一台机器、同一份时间表，Ghostty 作对照组（docs/design/direction.md §4）。winit 版已经退休（2026-10-23 用户定），下面表里 winit 那一遍只是历史记录；
-- link 模式每秒上万次 tick 修掉以后再量一次（下面的推断）。
+- link 模式 cat 段每秒 6 千到 2.9 万次 tick，修掉以后再量一次（下面的推断）；
+- 这次只覆盖了一种情形：只在 120 Hz 的外接屏上、只在接电源时量过；窗口不是 key、不在前台（cat 段最忙的线程 PRI 31，前台 app 是 47）。60 Hz 内建屏、电池、前台窗口都没量。
 
 【实测】`experiments/frame-bench/run.sh run`，main 3817aab1，release 带 `frame-stats`，17:40–17:51。
 - 内容：winit 1 遍；Swift 两种画法（link、runloop）× frame latency 1、2，各 3 遍，三轮里轮换顺序，共 13 遍。
@@ -170,20 +171,20 @@
 - 条件：13 遍都接电源，Low Power Mode 关；窗口在 120 Hz 的外接屏上（1 个刷新间隔 8.33 ms）；Swift 窗口全程只是 visible（没成为 key，也没被遮住）。
 - 线程优先级（`ps -M`）：主线程都是 46，cat 段最忙的线程（约 87% CPU）都是 31，winit 也一样。
 - 开关核对（`run.sh` 每遍都做）：runloop 的 6 遍没有一帧带 slack，link 的 6 遍每帧都带；12 个日志都有和配置一致的 `frame latency N`。
-- 每遍开跑时的 1 分钟 loadavg 是 3.75–5.56，例外两遍：link fl2 第 3 遍 7.54；runloop fl2 第 3 遍 8.67，≥ 8，记作**待定**。中途共享锁被别的会话误删（README.md），后几遍可能有别的重活。
+- 每遍开跑时的 1 分钟 loadavg：只有 winit（3.75）和 runloop fl1 第 1 遍（3.91）低于 4，其余 11 遍在 4.02–8.67 之间（link fl2 第 3 遍 7.54，runloop fl2 第 3 遍 8.67）。按 README.md 的规则（≥ 4 记作待定），这 11 遍都是**待定**，下面表里标 \*。当时 `run.sh` 只在第一遍之前等 loadavg < 4，现在每遍之前都等。中途共享锁被别的会话误删（README.md），后几遍可能有别的重活。这组数字要在约好的测量时段里重量。
 
 提示符上打字，按键到上屏 p50 / p90（ms），每格是三遍：
 
 | 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | 画一帧 p50（ms） |
 |---|---|---|---|---|
-| runloop，fl 2 | 0.62 / 1.16 | 0.49 / 0.90 | 0.49 / 0.88（待定） | 0.22–0.25 |
-| runloop，fl 1 | 6.94 / 9.83 | 6.00 / 9.38 | 7.19 / 10.56 | 0.77–1.75（p99 10.6–16.1） |
-| link，fl 2 | 4.68 / 8.65 | 6.19 / 8.93 | 5.18 / 8.60 | 0.33–0.38 |
-| link，fl 1 | 4.94 / 8.28 | 4.92 / 8.78 | 5.46 / 9.22 | 0.31–0.39 |
+| runloop，fl 2 | 0.62 / 1.16 \* | 0.49 / 0.90 \* | 0.49 / 0.88 \* | 0.22–0.25 |
+| runloop，fl 1 | 6.94 / 9.83 | 6.00 / 9.38 \* | 7.19 / 10.56 \* | 0.77–1.75（p99 10.6–16.1） |
+| link，fl 2 | 4.68 / 8.65 \* | 6.19 / 8.93 \* | 5.18 / 8.60 \* | 0.33–0.38 |
+| link，fl 1 | 4.94 / 8.28 \* | 4.92 / 8.78 \* | 5.46 / 9.22 \* | 0.31–0.39 |
 | winit（参照，1 遍） | 0.51 / 0.99 | | | 0.23 |
 
 - 门槛（kelp-f6 定）：Swift 提示符打字的 p50 不比 winit 慢 1 ms 以上。只有 runloop + fl 2 过。
-- link 慢的原因：画好的帧要等 vsync，slack p50 6.1–7.9 ms，和"平均等半个到一个刷新间隔"对得上；画一帧本身只要 0.3–0.4 ms。
+- link 慢的原因：画好的帧要等 vsync，slack p50 6.1–8.0 ms，和"平均等半个到一个刷新间隔"对得上；画一帧本身只要 0.3–0.4 ms。
 - runloop + fl 1 慢的原因【推断】：`desired_maximum_frame_latency` 1 时，取下一块 drawable 要等上一帧显示出来，阻塞在主线程上。画一帧的 p99 到了 10–16 ms，和这个对得上。
 - 空闲 15 秒：13 遍都是 0 帧，CPU 不超过 0.01%，中断唤醒每秒 0.4–0.5 次。
 
@@ -191,14 +192,14 @@ cat 期间打字，按键到上屏 p50 / p90（ms），以及 cat 段的 CPU 和
 
 | 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | CPU | tick/秒 |
 |---|---|---|---|---|---|
-| runloop，fl 2 | 11.36 / 17.57 | 7.84 / 18.23 | 12.47 / 16.70（待定） | 93–95% | 114–119 |
-| runloop，fl 1 | 14.01 / 18.36 | 13.54 / 16.73 | 12.05 / 17.01 | 88–91% | 112–116 |
-| link，fl 2 | 8.93 / 8.98 | 14.00 / 14.06 | 11.96 / 31.98 | 109–116% | 23250–28768 |
-| link，fl 1 | 7.54 / 16.65 | 11.47 / 13.26 | 16.61 / 42.59 | 97–103% | 6172–18092 |
+| runloop，fl 2 | 11.36 / 17.57 \* | 7.84 / 18.23 \* | 12.47 / 16.70 \* | 93–95% | 114–119 |
+| runloop，fl 1 | 14.01 / 18.36 | 13.54 / 16.73 \* | 12.05 / 17.01 \* | 88–91% | 112–116 |
+| link，fl 2 | 8.93 / 8.98 \* | 14.00 / 14.06 \* | 11.96 / 31.98 \* | 109–116% | 23250–28768 |
+| link，fl 1 | 7.54 / 16.65 \* | 11.47 / 13.26 \* | 16.61 / 42.59 \* | 97–103% | 6172–18092 |
 | winit（参照，1 遍） | 5.75 / 8.75 | | | 93% | 116 |
 
 - 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】。winit 退休以后不再补，下次改成 3 遍 Ghostty 和 3 遍 runloop fl 2。
-- link 的 tick 每秒上万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。要修（kelp-b1，排在 PTY 持锁测量之后）。
+- link 的 tick 每秒 6 千到 2.9 万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。要修（kelp-b1，dev/kelp-wakeup-gate）。
 
 ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
 - 【事实】`Config.zig` 的说明："out-of-sync rendering on macOS can cause kernel panics (macOS 14.4+) and performance issues for external displays over some hardware such as DisplayLink"。出处是 PR #1763（2024-05-14，"config: default window-vsync to true"），正文写 "Fixes #1409, Fixes macOS 14.4,14.5 kernel panics"。

@@ -1061,6 +1061,8 @@ final class RuntimeTests: XCTestCase {
     func testTheMetalLayerIsOpaqueOnlyWithAnOpaqueBackground() throws {
         let config = dir.appendingPathComponent("config")
         try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        // CAMetalLayer 的 isOpaque 默认就是 true（SDK 的 CAMetalLayer.h），起区分作用的是 0.8 那一半，
+        // 不能删。
         for (opacity, opaque) in [("1.0", true), ("0.8", false)] {
             try "[window]\nbackground_opacity = \(opacity)\n"
                 .write(to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)

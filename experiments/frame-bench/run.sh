@@ -42,8 +42,8 @@ lock2=${lock%.lock}-2.lock
 take_one() {
     (
         python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit 1
-        p=$(cat "$1/pid" 2>/dev/null)
-        if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -f "$1/pid" "$1/all"; rmdir "$1" 2>/dev/null; fi
+        p=$(cat "$1/pid" 2>/dev/null || true)
+        if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -f "$1/pid" "$1/all"; rmdir "$1" 2>/dev/null || true; fi
         mkdir "$1" 2>/dev/null || exit 1
         echo $$ >"$1/pid"
         [ -z "${2-}" ] || : >"$1/all"
@@ -52,10 +52,12 @@ take_one() {
 release_one() {
     if [ "$(cat "$1/pid" 2>/dev/null)" = "$$" ]; then
         rm -f "$1/pid" "$1/all"
-        rmdir "$1"
+        rmdir "$1" || true
     fi
 }
 take_lock() {
+    # 锁所在的目录是某个会话的 scratchpad，换了会话可能已经没了：那样会一直等下去，直接报错。
+    [ -d "$(dirname "$lock")" ] || { echo "lock directory $(dirname "$lock") does not exist" >&2; exit 2; }
     trap 'release_one "$lock"; release_one "$lock2"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
     trap 'exit 1' INT TERM
     until take_one "$lock" all; do sleep 5; done
@@ -144,10 +146,6 @@ run)
     [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
     take_lock
     check || { echo "the windowless check failed, not opening any window" >&2; exit 1; }
-    until awk '{ exit !($2 < 4) }' <<<"$(sysctl -n vm.loadavg)"; do
-        echo "waiting for loadavg < 4: $(sysctl -n vm.loadavg)"
-        sleep 10
-    done
     library_kelp >"$out/library-before.txt"
     tmp=$(mktemp -d)
     mkdir -p "$tmp"/{home,zdot,config,tmp}
@@ -163,6 +161,11 @@ run)
         local name=$1
         shift
         mkdir -p "$tmp/state-$name"
+        # 每一遍开跑前都等：前一遍 cat 段留下的负载要先降下来（README.md 的待定规则）。
+        until awk '{ exit !($2 < 4) }' <<<"$(sysctl -n vm.loadavg)"; do
+            echo "waiting for loadavg < 4: $(sysctl -n vm.loadavg)"
+            sleep 10
+        done
         echo "$(date +%T) $name: loadavg $(sysctl -n vm.loadavg)" | tee -a "$out/runs.txt"
         machine_state | sed 's/^ */    /' | tee -a "$out/runs.txt"
         env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin USER="$USER" LOGNAME="$LOGNAME" LANG=en_US.UTF-8 \
