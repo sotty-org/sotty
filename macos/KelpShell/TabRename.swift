@@ -4,7 +4,10 @@
 // 取消不调。Rust 不为原生 tab 栏发 END_INLINE_EDIT，下面几种由这里结束：
 // - 编辑中那个 tab 从快照里消失了：取消，不调（kelp.h 的 kelp_tab_rename）；
 // - 活动 tab 换了（点了别的 tab、⌘} 切 tab）：提交，和 Drawn 模式切 tab 时一样；
-// - tab 换了位置（侧栏和顶部 tab 条互换）：提交。
+// - tab 换了位置（侧栏和顶部 tab 条互换）、侧栏收起：提交；
+// - 窗口关了：移走，不提交（ChromeController.abandonRename）。
+// 窗口失去焦点时不提交，切回来接着改，和 Finder 改文件名一样（Drawn 模式由 Rust 在失焦时提交，
+// 这里有意不同）。
 // 标题可能带路径、主机名，不写进日志。
 
 import AppKit

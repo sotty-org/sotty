@@ -93,7 +93,8 @@ struct TabActions {
     /// 就地改名提交：kelp_tab_rename。参数是 tab、输入框里的文字、进入编辑时预填的标题。取消不调。
     var rename: @MainActor (UInt64, String, String) -> Void = { _, _, _ in }
     /// 右键或 Ctrl+点击 tab：kelp_tab_context_menu。view 和点（view 的坐标）是菜单弹出的地方：Rust
-    /// 发的 POPUP_MENU 不带位置（anchor 为 SAVED），窗口调用前记下它们。
+    /// 发的 POPUP_MENU 不带位置（anchor 为 SAVED），窗口只在这次调用期间记着它们。不要在效果回调里
+    /// 调：那时 POPUP_MENU 要等这次派发返回以后才发，位置已经清掉了，菜单不弹。
     var contextMenu: @MainActor (UInt64, NSView, NSPoint) -> Void = { _, _, _ in }
     /// 右键 tab 栏的空白处：kelp_tab_bar_context_menu。view 和点同上。
     var barContextMenu: @MainActor (NSView, NSPoint) -> Void = { _, _ in }

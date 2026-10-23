@@ -274,6 +274,32 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertNil(field)
     }
 
+    /// 双击一行（doubleAction 带 clickedRow 调到 renameRow）：那一行开始改名；空白处（-1）和越界的
+    /// 行不开始。
+    func testDoubleClickingARowRenamesIt() {
+        show(three)
+        sidebar.renameRow(-1)
+        sidebar.renameRow(3)
+        XCTAssertNil(sidebar.rename.id)
+        sidebar.renameRow(2)
+        XCTAssertEqual(sidebar.rename.id, 9)
+        XCTAssertEqual(field?.stringValue, "old")
+    }
+
+    /// 侧栏变宽：输入框的右边跟着 × 走。
+    func testTheFieldFollowsTheSidebarWidth() throws {
+        show(three)
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        let narrow = input.frame.maxX
+        window.setContentSize(NSSize(width: 360, height: 300))
+        window.layoutIfNeeded()
+        let claude = try XCTUnwrap(cell(1))
+        let close = claude.convert(claude.close.frame, to: sidebar.table)
+        XCTAssertEqual(input.frame.maxX - narrow, 140, accuracy: 1)
+        XCTAssertLessThan(input.frame.maxX, close.maxX)
+    }
+
     /// 编辑中：那个 tab 没了就取消（不调）；活动 tab 换了就提交；行挪了输入框跟着走。
     func testTheSnapshotEndsARename() throws {
         var renames: [String] = []

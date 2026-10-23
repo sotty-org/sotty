@@ -104,7 +104,18 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         }
         if activeMoved, let active { table.scrollRowToVisible(active) }
         markRenaming()
-        if let id = rename.id, let row = new.tabs.firstIndex(where: { $0.id == id }) {
+        followRename()
+    }
+
+    /// 侧栏宽度变了：输入框跟着标题的位置（顶部 tab 条在 layout 里做同样的事）。
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        followRename()
+    }
+
+    /// 输入框挪到正在改名的那一行现在的标题上。
+    private func followRename() {
+        if let id = rename.id, let row = snapshot.tabs.firstIndex(where: { $0.id == id }) {
             rename.move(to: titleRect(row))
         }
     }
@@ -122,9 +133,12 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
         }
     }
 
-    /// 双击一行。双击空白处（clickedRow 是 -1）什么也不做。
     @objc private func doubleClicked() {
-        let row = table.clickedRow
+        renameRow(table.clickedRow)
+    }
+
+    /// 双击了第 row 行：改那一行的 tab。双击空白处（clickedRow 是 -1）什么也不做。
+    func renameRow(_ row: Int) {
         guard snapshot.tabs.indices.contains(row) else { return }
         beginRename(snapshot.tabs[row].id)
     }

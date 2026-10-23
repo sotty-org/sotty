@@ -896,7 +896,8 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 拖窗口（复查 ac9 指出，kelp-f6 定）：只有一个 tab 时格子占满整条 tab 条，多个 tab 时等分取整剩下的空白不到 tab 数个点，标题栏上几乎没有能拖窗口的地方。所以在格子上按下、移动超过 4 pt（【推断】AppKit 没有公开的拖动阈值）就调 `window.performDrag(with:)`，交出按下时的事件，一次按下只拖一次。格子的 `mouseDownCanMoveWindow` 还是 false：不然按下就被窗口拖动接走，选不了 tab。双击格子不缩放窗口（留给以后的改名）；格子以外的空白（New Tab 旁边等）双击照系统设置缩放。4a-4 做拖动排序时改成：多个 tab 时拖动是排序，只有一个 tab 时仍然拖窗口。【待验证】用按下时的事件、在 `mouseDragged` 里调 `performDrag`，窗口是不是从按下的那一点平滑地跟着指针走，见 §5.2。
   - 不当第一响应者：格子和 × 都不拿键盘，点了以后键盘还在终端里（和 kelp-ac 的侧栏一样）。
   - VoiceOver：tab 条是 tab group，每格是 tab button（`AXRadioButton` 加 `AXTabButton`），label 是标题，选中的是活动 tab；按一下选 tab，"Close Tab" 是自定义动作（× 只在悬停时显示，VoiceOver 走这里）。状态原来放在 value 里，A1 改成接在 label 后面（`macos-accessibility.md` §3）。
-  - 拖动排序、改名、右键菜单在 4a-4。连续点 × 时剩下的格子重新等分、下一个 × 不在指针下，也放到 4a-4（Safari 的做法是关 tab 期间冻结宽度）。
+  - 右键菜单和改名（4a-4，kelp-9c）：右键或 Ctrl+点击格子、侧栏的行调 `kelp_tab_context_menu`，空白处调 `kelp_tab_bar_context_menu`，不切 tab（照 Safari）；菜单弹在按下的地方（POPUP_MENU 的 anchor 为 SAVED）。双击或 `BEGIN_TAB_RENAME` 开始就地改名（`TabRename.swift`）：tab 关了取消；切了 tab、tab 换了位置、侧栏收起时提交；窗口关了移走不提交；侧栏收起时不开始。窗口失去焦点时**不**提交，切回来接着改，和 Finder 改文件名一样（Drawn 模式由 Rust 在失焦时提交，这里有意不同）。
+  - 拖动排序在 4a-4。连续点 × 时剩下的格子重新等分、下一个 × 不在指针下，也放到 4a-4（Safari 的做法是关 tab 期间冻结宽度）。
   - 不在这次做的（复查 ac9 的建议，kelp-f6 定）：AXValue 放 tooltip 不合协议，照 `macos-accessibility.md` §6 放进 A1，由 kelp-ac 改；全屏时 toolbar 和 tab 条跟着菜单栏一起自动藏起来，先照系统默认，不实现 `willUseFullScreenPresentationOptions`，用户觉得不好用再改。
   - 复查以后补的（ac9）：拖格子拖窗口；活动 tab 位置变了也滚进视野；重复 id 不留孤儿格子；`TabStripTests` 加了 4 个用例（拖格子拖窗口、只改标题时手动滚开的视野不动、前面的 tab 关了活动 tab 还在视野里、重复 id），只改标题那一个保护 `layout` 里"宽度变了才滚"的判断（ac9 的 M13 去掉这个判断时它失败）。
   - 【实测】macos-test 150 passed（基于 main b0e1242f；跳过 5 个，显示器休眠：FrameLink 4 个、idle 1 个）。
@@ -1878,6 +1879,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - Native 的 tab 右键菜单（G3）：在顶部 tab 条的格子上、空白处，以及侧栏的行上右键和 Ctrl+点击，菜单弹在指针处；全屏时（toolbar 在系统另建的窗口里）再试一次顶部 tab 条。
 - Native 的就地改名（G2）：双击顶部 tab 条的格子、选菜单的 Rename Tab，输入框里的文字和原来的标题对齐，不跳动；侧栏也试一次。
 - 侧栏双击改名：测试里合成的点击不跑表格的跟踪循环，只确认了 `doubleAction` 接上了，要在实机上双击一行看能不能进入编辑。
+- Native 的 tab 条：Ctrl+点击 × 是弹菜单还是直接关掉 tab（× 是 NSButton，不经格子的 mouseDown）。
 
 ## 6. 风险和要先做的小验证
 

@@ -213,6 +213,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         // Rust 那边窗口已经没了，不回报。
         inlineEdit?.field.abandon()
         inlineEdit = nil
+        chromeController?.abandonRename()
         if let keyUpMonitor {
             NSEvent.removeMonitor(keyUpMonitor)
             self.keyUpMonitor = nil

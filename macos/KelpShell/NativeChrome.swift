@@ -188,6 +188,8 @@ final class ChromeController: NSSplitViewController {
             // 记实际的宽度（夹过的）：之后回报的是它。
             expandedWidth = sidebarWidth
         } else if sidebarItem.isCollapsed != new.collapsed {
+            // 收起以后输入框看不见，打的字会进到看不见的地方：先提交。
+            sidebarTabs?.rename.commitNow()
             if animate && old?.position == new.position {
                 sidebarItem.animator().isCollapsed = true
             } else {
@@ -203,13 +205,22 @@ final class ChromeController: NSSplitViewController {
         sidebarTabs?.show(snapshot)
     }
 
-    /// BEGIN_TAB_RENAME：在 tab 现在所在的那一栏（顶部 tab 条或侧栏）开始就地改名。
+    /// BEGIN_TAB_RENAME：在 tab 现在所在的那一栏（顶部 tab 条或侧栏）开始就地改名。侧栏收起时
+    /// 不开始：输入框看不见（和 Drawn 模式 Rust 的 begin_rename 一样）。
     func beginRename(_ id: UInt64) {
         if let sidebarTabs {
+            guard sidebarItem?.isCollapsed == false else { return }
             sidebarTabs.beginRename(id)
         } else {
             toolbar.tabStrip.beginRename(id)
         }
+    }
+
+    /// 窗口要关了：移走改名的输入框，不提交（Rust 那边窗口已经没了）。不移走的话 InlineField
+    /// 一直留着自己，连带格子和窗口都放不掉。
+    func abandonRename() {
+        toolbar.tabStrip.rename.abandon()
+        sidebarTabs?.rename.abandon()
     }
 
     /// 侧栏里的 tab 列表。tab 在顶部时 nil。
@@ -270,13 +281,20 @@ final class ChromeController: NSSplitViewController {
     /// toolbar 上系统的 toggleSidebar（左侧栏）。
     override func toggleSidebar(_ sender: Any?) {
         super.toggleSidebar(sender)
+        commitHiddenRename()
         reportSidebar()
     }
 
     /// 右侧栏（inspector）的 toggle。
     override func toggleInspector(_ sender: Any?) {
         super.toggleInspector(sender)
+        commitHiddenRename()
         reportSidebar()
+    }
+
+    /// 用户把侧栏收起了（toolbar 的按钮、拖分隔条）：正在侧栏里改名的话提交，和 apply 一样。
+    private func commitHiddenRename() {
+        if sidebarItem?.isCollapsed == true { sidebarTabs?.rename.commitNow() }
     }
 
     private var sidebarState: (width: CGFloat, collapsed: Bool)? {
@@ -288,6 +306,7 @@ final class ChromeController: NSSplitViewController {
     private func endDrag() {
         defer { dragStart = nil }
         guard let start = dragStart, let now = sidebarState, now != start else { return }
+        commitHiddenRename()
         if !now.collapsed { expandedWidth = now.width }
         reportSidebar()
     }
