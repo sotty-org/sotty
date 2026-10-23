@@ -146,26 +146,34 @@ extension TerminalWindowController: NSDraggingSource {
 // MARK: 侧栏接收
 
 extension SidebarTabsController {
-    /// 只收本进程拖出来的 pane，插在两行之间（.above，行号 0...n，和顶部 tab 条的格子号一样）。落在
-    /// 某一行上时按指针在那一行的上半还是下半，改成插在它前面或后面：没有"合进这个 tab"这回事。
+    /// 落点插到哪两行之间（按最后一份快照，0...n，和顶部 tab 条的格子号一样）：中线在落点上面的行有
+    /// 几个。y 是表格的坐标（原点在左上角）。只有插在两行之间，没有"合进这个 tab"这回事。
+    func dropIndex(at y: CGFloat) -> Int {
+        snapshot.tabs.indices.filter { table.rect(ofRow: $0).midY < y }.count
+    }
+
+    private func dropIndex(_ info: NSDraggingInfo) -> Int {
+        dropIndex(at: table.convert(info.draggingLocation, from: nil).y)
+    }
+
+    /// 只收本进程拖出来的 pane。NSTableView 提议的行和 .on、.above 都不用（整张表的 .on 是 -1），
+    /// 按落点重算，插入线画在那里。
     func tableView(
         _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
         proposedDropOperation dropOperation: NSTableView.DropOperation
     ) -> NSDragOperation {
         guard PaneDrag.pane(in: info) != nil else { return [] }
-        if dropOperation == .on {
-            let y = tableView.convert(info.draggingLocation, from: nil).y
-            tableView.setDropRow(y < tableView.rect(ofRow: row).midY ? row : row + 1, dropOperation: .above)
-        }
+        tableView.setDropRow(dropIndex(info), dropOperation: .above)
         return .move
     }
 
+    /// 松手时按落点再算一次：最后一次 validate 之后可能来了新快照（别的 tab 退出了），row 是旧的。
     func tableView(
         _ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
         dropOperation: NSTableView.DropOperation
     ) -> Bool {
         guard let (pane, from) = PaneDrag.pane(in: info) else { return false }
-        actions.movePane(pane, row, from)
+        actions.movePane(pane, dropIndex(info), from)
         return true
     }
 }

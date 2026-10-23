@@ -103,6 +103,46 @@ final class SidebarPaneDropTests: XCTestCase {
         XCTAssertEqual(sidebar.snapshot, three)
     }
 
+    /// 最后一次 validate 之后来了新快照（别的 tab 开了、关了）：松手时按新列表算。
+    func testTheDropFollowsANewSnapshot() {
+        let table = sidebar.table
+        let five = TabSnapshot(active: 1, tabs: (1...5).map { TabItem(id: UInt64($0), title: "t\($0)") })
+        let two = TabSnapshot(active: 1, tabs: Array(five.tabs.prefix(2)))
+        func show(_ snapshot: TabSnapshot) {
+            sidebar.show(snapshot)
+            window.layoutIfNeeded()
+        }
+        show(five)
+        let third = table.rect(ofRow: 2).midY + 3
+        let fifth = table.rect(ofRow: 4).midY + 3
+        // 列表变长：validate 时在两行下面的空白（2），松手时落在第三行的下半（3）。
+        show(two)
+        let drag = TerminalViewTests.Drag(board, at: at(third), source: source)
+        XCTAssertEqual(table.draggingEntered(drag), .move)
+        XCTAssertEqual(table.draggingUpdated(drag), .move)
+        show(five)
+        XCTAssertTrue(table.performDragOperation(drag))
+        table.concludeDragOperation(drag)
+        // 列表变短：validate 时在第五行的下半（5），松手时只剩两行，插在最后（2）。
+        drag.draggingLocation = at(fifth)
+        XCTAssertEqual(table.draggingEntered(drag), .move)
+        XCTAssertEqual(table.draggingUpdated(drag), .move)
+        show(two)
+        XCTAssertTrue(table.performDragOperation(drag))
+        table.concludeDragOperation(drag)
+        XCTAssertEqual(moves, ["move 7 3 source", "move 7 2 source"])
+    }
+
+    /// NSTableView 对整张表提议 .on 时 row 是 -1：按落点算，不插到最前面。
+    func testAProposalForTheWholeTableUsesTheDropPoint() {
+        let table = sidebar.table
+        let drag = TerminalViewTests.Drag(board, at: at(table.rect(ofRow: 2).maxY + 60), source: source)
+        XCTAssertEqual(
+            sidebar.tableView(table, validateDrop: drag, proposedRow: -1, proposedDropOperation: .on), .move)
+        XCTAssertTrue(sidebar.tableView(table, acceptDrop: drag, row: -1, dropOperation: .on))
+        XCTAssertEqual(moves, ["move 7 3 source"])
+    }
+
     /// 空列表（快照还没来）也能放，插在 0。
     func testAPaneDropsOnAnEmptyList() {
         sidebar.show(.empty)

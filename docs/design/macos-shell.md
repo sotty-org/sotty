@@ -912,7 +912,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - Terminal.app：Apple 的文档只有分屏（⌘D）和关分屏（⇧⌘D），没找到拖动 pane 的说明。
   - 建议（【推断】）：抓手，只在 tab 有两个以上 pane 时出现，在 pane 顶边的中间，鼠标靠近那条边时才显示（照 Ghostty 1.3.1 的教训），光标换成张开的手。不用修饰键拖：看不出来，而且 ⌥ 拖在 Kelp 里已经是矩形选择（【事实】kelp-appcore `mouse.rs` 的 `shift_click_extends_and_option_drag_selects_a_block`）。
     - 抓手由 Rust 画在 Metal 里、由 Rust 做命中测试：pane 的位置只有 Rust 知道，Swift 不用另外维护一份布局。在抓手上按下时，Rust 在这次 `kelp_mouse_*` 调用里发一个新效果 `BEGIN_PANE_DRAG`（带 pane id 和 pane 的矩形），Swift 当场用这次 mouseDown 的事件调 `beginDraggingSession`。
-  - 第三步，接收（Swift，【已做】）：侧栏的列表（NSTableView 的拖放，只插在两行之间，没有"落在某一行上合进那个 tab"；指针在一行上时按上半、下半算成插在它前面、后面）和顶部 tab 条接 `com.kelp.pane`，松手时调 `kelp_pane_move_to_tab`。拖到窗口外面松手就取消，pane 滑回原处。Rust 侧已经支持 pane 在别的窗口里；收别的窗口的 pane、drop 以后把目标窗口设成 key，在 kelp-e2 的 ④ 里做（kelp-f6 定，2026-10-23）。拖出窗口开新窗口、`kelp_tab_move_to_window` 以后做。
+  - 第三步，接收（Swift，【已做】）：侧栏的列表（NSTableView 的拖放，只插在两行之间，没有"落在某一行上合进那个 tab"；按落点算插在哪两行之间）和顶部 tab 条接 `com.kelp.pane`，松手时调 `kelp_pane_move_to_tab`。拖到窗口外面松手就取消，pane 滑回原处。Rust 侧已经支持 pane 在别的窗口里；收别的窗口的 pane、drop 以后把目标窗口设成 key，在 kelp-e2 的 ④ 里做（kelp-f6 定，2026-10-23）。拖出窗口开新窗口、`kelp_tab_move_to_window` 以后做。
   - ABI 12（kelp-e2 和 kelp-d9 对齐，原文以 kelp.h 为准）：
     - `KELP_EFFECT_BEGIN_PANE_DRAG = 30`（29 已经给了 NEW_WINDOW）。`data.pane_drag` 是指针，指向 `kelp_pane_drag_s`（size 56，align 8；pane 0、rect 8、title 40）：pane id、整个 pane 的矩形（含 padding，pt，view 左上角为原点）、pane 的标题（拖动图像用）。结构和 title 只在这次回调期间有效。只在 `kelp_window_mouse_button` 的按下里同步发出，Swift 当场用这次 mouseDown 调 `beginDraggingSession`。
     - `KELP_CURSOR_OPEN_HAND = 4`：指针在抓手的命中区里。
@@ -940,7 +940,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 只在 app 里能放（`sourceOperationMaskFor`：app 里 `.move`，app 外不能放）。接收方只收本进程开的拖动：`draggingSource` 是终端窗口的控制器，别的进程的拖动来源是 nil。
     - 顶部 tab 条（`TabStrip`）注册 `com.kelp.pane`：落点插在中线在它左边的格子后面（0...n，按最后一份快照），插入的位置画一条 2 pt 的竖线（强调色），离开、松手时藏起来。松手调 `TabActions.movePane(pane, index, 来源窗口)`，TWC 调 `kelp_pane_move_to_tab`；来源是别的窗口时把这个窗口设成 key（`Runtime.present`，`makeKeyAndOrderFront`），焦点跟着 pane 走（kelp-f6 定，Rust 不改 key window）。同一个窗口里不用再设。
     - `KELP_CURSOR_OPEN_HAND` 换成 `NSCursor.openHand`。
-    - 侧栏（`SidebarTabsController`，dataSource 的两个方法写在 `PaneDrag.swift` 里）注册 `com.kelp.pane`，同样只收本进程开的拖动。只插在两行之间（`.above`，行号 0...n，和 tab 条的格子号一样）：NSTableView 在一行的中间提议 `.on` 时，按指针在那一行的上半还是下半改成插在它前面或后面（`setDropRow(_:dropOperation: .above)`），插入的位置由 NSTableView 画线。最后一行下面的空白、空列表都插在最后。松手调同一个 `TabActions.movePane`，后面和 tab 条一样。
+    - 侧栏（`SidebarTabsController`，dataSource 的两个方法写在 `PaneDrag.swift` 里）注册 `com.kelp.pane`，同样只收本进程开的拖动。只插在两行之间（`.above`，行号 0...n，和 tab 条的格子号一样），行号和 tab 条一样按落点算：中线在落点上面的行有几个（`dropIndex(at:)`）。NSTableView 提议的行和 `.on`、`.above` 都不用（对整张表提议 `.on` 时 row 是 -1，ac9 指出），validate 时按落点改成 `setDropRow(_:dropOperation: .above)`，插入线由 NSTableView 画在那里。松手时按落点再算一次，不用 acceptDrop 的 row：最后一次 validate 之后可能来了新快照（ac9 指出）。【实测】假拖动里 validate 之后列表重载，交给 acceptDrop 的 row 变成 0，用它会插到最前面。最后一行下面的空白、空列表都插在最后。松手调同一个 `TabActions.movePane`，后面和 tab 条一样。
     - 拖动期间 `Runtime.paneDragSource` 留着来源窗口的控制器，拖动结束时放掉：SDK 头文件没写拖动会话会不会留着来源（ac9 查的），而拖动途中窗口可能关掉。走得到的路径：拖动途中同一个 tab 里别的 pane 退出了，被拖的 pane 成了唯一的一个，松手时整个 tab 挪走，源窗口空了收到 `CLOSE_WINDOW`。窗口关了以后 handle 是 nil，拖动结束时不再报移动和离开。
     - 拖动结束时按落点上最上面的窗口补报（`NSWindow.windowNumber(at:belowWindowWithWindowNumber:)`）：是自己，在 view 里报移动、在外面报离开；是别的终端窗口，自己报离开，再让那个窗口按落点报一次（它的分隔线、抓手、链接上的光标当场就对，不用等用户动鼠标）；都不是，只报离开。两个窗口叠着、松在盖住它的窗口上时，自己报移动会让 Rust 按被盖住的抓手、分隔线改全局光标（ac9 指出的）。
     - 限制：tab 多到放不下时，拖到 tab 条两端不会自动滚动，要先滚到想放的地方。和 4a-4 的拖动排序一起做。
@@ -950,7 +950,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - 测试：
       - `TabStripTests`：只收本进程、带 pane 编号的拖动（别的进程的、只有文字的不收）；落点算格子号、竖线的位置，松手交出 pane、格子号和来源窗口，竖线藏起来；tab 条滚开以后落点按格子的坐标算。
       - `NativeChromeTests`：tab 条上松手经 ChromeController 转到窗口控制器的 `tabActions.movePane`。
-      - `SidebarPaneDropTests`：侧栏只收本进程、带 pane 编号的拖动；每一行的上沿、上半、下半、下沿和最后一行下面的空白各自算出的行号，松手交出 pane、行号和来源窗口，侧栏自己不改列表；空列表插在 0；侧栏的 `movePane` 经窗口控制器的 `tabActions` 出去。拖动经 NSTableView 自己的 `draggingEntered`、`draggingUpdated`、`performDragOperation` 走到 dataSource。
+      - `SidebarPaneDropTests`：侧栏只收本进程、带 pane 编号的拖动；每一行的上沿、上半、下半、下沿和最后一行下面的空白各自算出的行号，松手交出 pane、行号和来源窗口，侧栏自己不改列表；空列表插在 0；validate 之后列表变长、变短，松手时按新列表算；整张表的 `.on`（row 是 -1）按落点算；侧栏的 `movePane` 经窗口控制器的 `tabActions` 出去。拖动经 NSTableView 自己的 `draggingEntered`、`draggingUpdated`、`performDragOperation` 走到 dataSource。validate 里的 `setDropRow` 只决定插入线画在哪，NSTableView 不给读，测不到（变异 bar135 不失败），靠 §5.2 的手动步骤。
       - `RuntimeTests.testAPaneDraggedOntoATabStripBecomesATab`（真库、真 zsh、Native）：分屏以后指针移到 pane 顶边，光标是张开的手；按下时开拖动会话（换掉了 `beginDraggingSession` 和 `currentEvent`，不真的拖），pasteboard 里是 pane 编号，来源是这个窗口，图像在指针下面，拖动期间 Runtime 留着这个窗口、结束时放掉；当前事件不是这个窗口里的左键按下（别的窗口的、右键的）时不开；只在 app 里能放；拖动结束时在 view 里报移动（落在分隔线上，光标变成左右拖的），在 view 外报离开（光标回到箭头），在顶边上面 2 pt 也算外面（抓手的命中区伸出顶边 3 pt，报移动的话光标会停在张开的手上），被别的窗口盖住的地方也报离开，盖着的是另一个终端窗口时由那个窗口报移动（落在它的分隔线上，光标当场是左右拖的）；放到同一个窗口的 tab 条上变成第二个 tab，窗口不用再设成 key；放到另一个窗口，那个窗口设成 key；两个 pane 都挪走以后原来的窗口收到 `CLOSE_WINDOW` 关掉，之后拖动才结束也不出事。
     - 拖动图像先用 title 画一个圆角矩形，不截 Metal 的画面：【事实】Kelp 给 surface 配的 usage 只有 `RENDER_ATTACHMENT`（kelp-render `renderer.rs`），【推断】wgpu 这时把 `framebufferOnly` 设成 true，drawable 读不回来。要 pane 的画面，得让 Rust 另画一份离屏的，第一版不做。
   - 来源：[Ghostty 1.3.0 发布说明](https://ghostty.org/docs/install/release-notes/1-3-0)、[1.3.1 发布说明](https://ghostty.org/docs/install/release-notes/1-3-1)、[Ghostty PR #10090](https://github.com/ghostty-org/ghostty/pull/10090)、[iTerm2 General Usage](https://iterm2.com/documentation-general-usage.html)、[iTerm2 issue #4714](https://gitlab.com/gnachman/iterm2/-/issues/4714)、[2011 年的博客](https://marc-abramowitz.com/archives/2011/12/19/iterm2-how-to-unsplit-a-pane-back-to-a-tab-or-window/)、[Apple Terminal 快捷键](https://support.apple.com/guide/terminal/trmlshtcts)。
@@ -1716,6 +1716,9 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 窗口在后台（别的窗口是 key）时，直接在它的胶囊上按住拖：照样能拖，不用先点一下窗口。
   - 拖到 toolbar 上 tab 条以外的地方松手：滑回原处，什么都不变。
   - 在配置里把 tab 放到左边，再拖 pane 到侧栏的列表上：两行之间出现一条插入线，指针在一行的上半时线在它上面、下半时在它下面，不会把整行高亮成"放进这一行"；松手后 pane 变成那里的新 tab，成为活动 tab，键盘在它里面。拖到最后一行下面的空白处：变成最后一个 tab。侧栏放到右边、拖到另一个窗口的侧栏上也一样（那个窗口成为 key）。
+  - 开到侧栏放不下、要滚动，拖着 pane 停在列表的上沿、下沿：记下列表会不会自己滚。不会的话，写进上面 4a-6 Swift 侧的"限制"（和 tab 条两端一样）。
+  - 另开一个 tab 跑 `sleep 3; exit`，在它退出之前开始拖 pane，停在侧栏的两行之间不动；它退出、列表少一行以后再松手：pane 落在按新列表算的位置（指针下面那两行之间），不是按旧列表差一格的地方。记下插入线在列表变了以后、动鼠标之前画在哪。
+  - 拖到侧栏第一行上面那段空白（红绿灯下面、列表上面）：记下收不收、有没有插入线；收的话 pane 变成第一个 tab。
   - pane 的抓手在 Drawn 模式下（不加 `-KelpNativeChrome YES`）不出现；Shell 菜单的 Move Pane to New Tab 两种模式都能用。
 - 多窗口（第 4b 阶段第 3 步）：
   - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window。原来窗口的活动 pane 在 home 时，新窗口的 tab 也在 home。
