@@ -217,6 +217,50 @@ final class TabDragTests: XCTestCase {
         XCTAssertFalse(onKelp(inside), "no window")
     }
 
+    /// 最上面窗口的主人：别的进程在拖动层（500）以上的窗口跳过，往下找；本进程的不跳。
+    func testTheTopWindowOwnerSkipsAnotherProcesssDragImage() {
+        let saved = (TerminalWindowController.windowBelow, TerminalWindowController.windowInfo)
+        defer { (TerminalWindowController.windowBelow, TerminalWindowController.windowInfo) = saved }
+        let me = getpid()
+        let other: pid_t = 424_242
+        let dragging = CGWindowLevelForKey(.draggingWindow)
+        XCTAssertEqual(dragging, 500)
+        // 从上到下的窗口：号码、主人、层级。
+        var stack: [(number: Int, owner: pid_t, layer: Int32)] = []
+        var asked: [Int] = []
+        TerminalWindowController.windowBelow = { _, below in
+            asked.append(below)
+            guard below != 0 else { return stack.first?.number ?? 0 }
+            guard let i = stack.firstIndex(where: { $0.number == below }), i + 1 < stack.count else { return 0 }
+            return stack[i + 1].number
+        }
+        TerminalWindowController.windowInfo = { number in
+            stack.first { $0.number == number }.map { ($0.owner, $0.layer) }
+        }
+        func owner() -> pid_t? { TerminalWindowController.ownerOfTopWindow(at: .zero) }
+        XCTAssertNil(owner(), "no window")
+        stack = [(1, me, 0)]
+        XCTAssertEqual(owner(), me)
+        stack = [(1, other, 0), (2, me, 0)]
+        XCTAssertEqual(owner(), other, "another app's window")
+        stack = [(1, other, dragging), (2, me, 0)]
+        XCTAssertEqual(owner(), me, "another process's drag image over our terminal")
+        stack = [(1, other, dragging + 1), (2, other, 0), (3, me, 0)]
+        XCTAssertEqual(owner(), other, "a drag image over another app")
+        stack = [(1, other, dragging)]
+        XCTAssertNil(owner(), "a drag image over the desktop")
+        stack = [(1, me, dragging), (2, other, 0)]
+        asked = []
+        XCTAssertEqual(owner(), me, "our own drag image is not skipped")
+        XCTAssertEqual(asked, [0])
+        stack = [(1, other, dragging - 1), (2, me, 0)]
+        XCTAssertEqual(owner(), other, "below the drag level")
+        // 窗口号兜圈：下一层还是自己。
+        TerminalWindowController.windowBelow = { _, _ in 1 }
+        stack = [(1, other, dragging)]
+        XCTAssertNil(owner(), "a loop")
+    }
+
     // MARK: 接 tab
 
     /// tab 条收本进程拖来的 tab：插在落点（和 pane 一样按中线），松手交出 tab 和格子号；别的进程的

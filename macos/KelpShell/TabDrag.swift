@@ -136,18 +136,43 @@ extension TerminalWindowController {
     /// 测试换掉：测试的窗口都不显示。
     static var isOnScreen: (NSWindow) -> Bool = { $0.isVisible }
 
-    /// 屏幕上这一点最上面的窗口是哪个进程的，没有窗口或拿不到时 nil。测试换掉：不调真的 CGWindowList。
-    /// 窗口按 windowNumber(at:) 找（按"在这一点按下鼠标会点到哪个窗口"算，【推断】能点穿的浮层不算），
-    /// 进程号用 CGWindowListCopyWindowInfo 只取这一个窗口（optionIncludingWindow）的 kCGWindowOwnerPID。
-    /// CGWindow.h 把 kCGWindowNumber、kCGWindowOwnerPID 列在必有的键里，kCGWindowName 才是可选的。
-    static var topWindowOwner: (NSPoint) -> pid_t? = { point in
-        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+    /// 屏幕上这一点最上面的窗口是哪个进程的，没有窗口或拿不到时 nil（ownerOfTopWindow）。测试换掉。
+    static var topWindowOwner: (NSPoint) -> pid_t? = { ownerOfTopWindow(at: $0) }
+
+    /// 这一点上、below 号窗口下面最上面的窗口号（below 是 0 时从最上面找），没有时 0。按"在这一点按下
+    /// 鼠标会点到哪个窗口"算（windowNumber(at:)，【推断】能点穿的浮层不算）。测试换掉。
+    static var windowBelow: (NSPoint, Int) -> Int = {
+        NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: $1)
+    }
+
+    /// 窗口的主人（进程号）和层级，拿不到时 nil。CGWindowListCopyWindowInfo 只取这一个窗口
+    /// （optionIncludingWindow）；CGWindow.h 把 kCGWindowNumber、kCGWindowLayer、kCGWindowOwnerPID 列在
+    /// 必有的键里，kCGWindowName 才是可选的。测试换掉：不调真的 CGWindowList。
+    static var windowInfo: (Int) -> (owner: pid_t, layer: Int32)? = { number in
         guard number > 0,
             let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number))
                 as? [[String: Any]],
-            let pid = list.first?[kCGWindowOwnerPID as String] as? Int32
+            let info = list.first,
+            let owner = info[kCGWindowOwnerPID as String] as? Int32,
+            let layer = info[kCGWindowLayer as String] as? Int32
         else { return nil }
-        return pid
+        return (owner, layer)
+    }
+
+    /// 这一点最上面的窗口是哪个进程的。别的进程的、层级不低于拖动层（kCGDraggingWindowLevel，
+    /// CGWindowLevel.h，500）的窗口跳过，往下找：拖动图像不管归哪个进程，都不当成盖在落点上的别的 app。
+    /// 本进程的拖动图像不跳：dropsOnKelp 对本进程的窗口照 frame 判断。最多找 8 层，防着窗口号兜圈。
+    static func ownerOfTopWindow(at point: NSPoint) -> pid_t? {
+        let dragging = CGWindowLevelForKey(.draggingWindow)
+        var number = windowBelow(point, 0)
+        for _ in 0..<8 {
+            guard number > 0, let info = windowInfo(number) else { return nil }
+            guard info.owner != getpid(), info.layer >= dragging else { return info.owner }
+            let next = windowBelow(point, number)
+            guard next != number else { return nil }
+            number = next
+        }
+        return nil
     }
 
     /// 松手的地方算不算落在 Kelp 上（算的话不开新窗口）。最上面的窗口是别的 app 的、或者没有窗口：
