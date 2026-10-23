@@ -14872,6 +14872,38 @@ mod tests {
         assert_eq!(h.tabs(WIN), [c.tab]);
     }
 
+    /// 拖出开新窗口，新窗口出来之前源窗口的另一个 tab 关了：新窗口拿走最后一个 tab，源窗口
+    /// 空了只关窗（`Window(.., Close)`），不问，也不当作退出（还有新窗口）。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_seed_that_takes_the_last_tab_closes_the_source_window() {
+        let mut h = native_window(TabPlacement::Top);
+        h.app.set_can_open_windows(true);
+        h.app.started = true;
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+
+        h.app.tab_move_to_new_window(WIN, b.tab);
+        assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+        h.app.close_tab(a.tab);
+        assert_eq!(h.tabs(WIN), [b.tab]);
+        drain(&mut h.app, |_| {});
+        h.attach(WIN2, 1, ChromeMode::Native);
+        assert_eq!(h.tabs(WIN2), [b.tab]);
+        let seen = effects(&mut h.app);
+        assert!(
+            seen.contains(&format!("Window({WIN:?}, Close)")),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| e.contains("ShowSheet") || e.contains("Quit")),
+            "{seen:?}"
+        );
+    }
+
     /// 新窗口出来之前 tab 被拖进了第三个窗口：新窗口不去抢，开一个新 tab；第三个窗口不动。
     #[test]
     #[cfg(target_os = "macos")]
