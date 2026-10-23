@@ -42,6 +42,11 @@ use crate::sync::FairMutex;
 pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 
 /// 每次持锁最多解析的字节数，之后放锁让主线程有机会取快照。
+///
+/// Kelp: 主线程拿着锁时攒下的积压（最多 [`READ_BUFFER_SIZE`]）也按它分几次持锁解析，每次之间
+/// 公平地放锁。上游一次解析完，一次持锁最多约 1.06 MiB：主线程卡顿 30 ms 之后那一帧拿锁要等
+/// 约 3 ms，分开以后约 0.2 ms（离屏 render-bench `lock --stall-ms 30`，每次运行里的最大值取 5 次的
+/// 中位数，3.16 → 0.18 ms；测量条件见 kelp-render.md §9.2）。
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 
 /// Kelp: 排着队、还没写进 PTY 的应答最多这么多字节，再来的整批丢掉。
@@ -51,11 +56,11 @@ const MAX_LOCKED_READ: usize = u16::MAX as usize;
 /// [`MAX_REPLY_BATCH`]，留给一次性的大应答（OSC 52 读剪贴板）。
 ///
 /// 实际的数字：
-/// - 一批是一次持锁解析出来的应答。输入最多是 `MAX_LOCKED_READ - 1 + READ_BUFFER_SIZE`，约
-///   1.06 MiB（`pty_read` 的循环：解析满 `MAX_LOCKED_READ` 才停，最后一次 read 可以读满整个缓冲）。
-///   主线程的 [`PtyMsg::FlushReplies`] 另算一批。
-/// - 最坏的放大约 13.2 倍，是 DECRQSS `m` 一条接一条（复查实测），所以一批最多约 14 MiB，
-///   超过 [`MAX_REPLY_BATCH`] 的整批丢掉。
+/// - 一批是一次持锁解析出来的应答。输入最多是 [`MAX_LOCKED_READ`] 字节（积压也按它分几次持锁，
+///   见 `pty_read`）。主线程的 [`PtyMsg::FlushReplies`] 另算一批。
+/// - 最坏的放大约 13.2 倍，是 DECRQSS `m` 一条接一条（复查实测），所以按放大算一批最多约
+///   845 KiB。更大的一批是一次性的大应答（OSC 52 读剪贴板，见 [`MAX_REPLY_BATCH`]），超过
+///   [`MAX_REPLY_BATCH`] 的整批丢掉。
 /// - 积压是 0 时最多收一批 4 MiB，不是 0 时总数不超过 1 MiB。所以每个 pane 的积压（含正在写的
 ///   那块）最多 4 MiB。
 ///
@@ -513,91 +518,138 @@ where
 
     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
         let mut unprocessed = 0;
-        let mut processed = 0;
-
-        {
-            // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
-            // `lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
-            // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
-            // 中途 `return Err` 时也照样记下。
-            #[cfg(feature = "lock-stats")]
-            let mut hold = crate::lock_stats::HoldGuard::default();
-            // Kelp: lock-stats 下也记占着 lease 的时长，和 `hold` 一样先声明、最后 drop。
-            #[cfg(feature = "lock-stats")]
-            let mut lease_hold = crate::lock_stats::HoldGuard::lease();
-            // Kelp: lock-stats 的实验开关 narrow：先不占 lease，要拿数据锁时再占（见 lock_stats）。
-            #[cfg(feature = "lock-stats")]
-            let narrow = crate::lock_stats::narrow_lease();
-            #[cfg(not(feature = "lock-stats"))]
-            let narrow = false;
-            // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
-            let mut lease = (!narrow).then(|| self.handler.lease());
-            #[cfg(feature = "lock-stats")]
-            if lease.is_some() {
-                lease_hold.start();
-            }
-            let mut handler = None;
-
-            loop {
-                match self.pty.reader().read(&mut buf[unprocessed..]) {
-                    // Windows 和 macOS 上没有更多数据时会读到 0。
-                    Ok(0) if unprocessed == 0 => break,
-                    Ok(got) => unprocessed += got,
-                    Err(err) => match err.kind() {
-                        ErrorKind::Interrupted | ErrorKind::WouldBlock => {
-                            if unprocessed == 0 {
-                                break;
-                            }
-                        }
-                        _ => return Err(err),
-                    },
-                }
-
-                let handler = match &mut handler {
-                    Some(handler) => handler,
-                    // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
-                    None => {
-                        // Kelp: narrow 时到这里才占 lease。
-                        if lease.is_none() {
-                            lease = Some(self.handler.lease());
-                            #[cfg(feature = "lock-stats")]
-                            lease_hold.start();
-                        }
-                        let locked = match self.handler.try_lock_unfair() {
-                            // 积压到上限了，强制加锁。
-                            None if unprocessed >= READ_BUFFER_SIZE => self.handler.lock_unfair(),
-                            None => continue,
-                            Some(handler) => handler,
-                        };
-                        #[cfg(feature = "lock-stats")]
-                        hold.start();
-                        handler.insert(locked)
-                    }
-                };
-
-                handler.advance(&buf[..unprocessed], Instant::now());
-
-                processed += unprocessed;
-                unprocessed = 0;
-                // Kelp: lock-stats 记下这次持锁解析了多少字节。
+        // Kelp: 手上还有没解析的字节时读出了错（Linux 上子进程退出以后读到 EIO）：不再读，把手上的
+        // 解析完再返回这个错误，不丢输出的尾巴。
+        let mut failed = None;
+        // Kelp: 一次持锁解析不完的积压（见 [`MAX_LOCKED_READ`]）：放锁让主线程插进来，挪到 buf
+        // 开头，下一轮持锁接着解析。
+        loop {
+            let mut left = 0..0;
+            let mut processed = 0;
+            // Kelp: 上一轮剩下的积压。这一轮拿锁之前不读 PTY，直接等锁：主线程这时正拿着锁（刚才
+            // 公平地交给了它），先读再 try_lock 只会空转、把 buf 读满以后每 64 KB 搬一次 1 MiB；
+            // Linux 上子进程退出以后 read 报 EIO，`return Err` 会把手里的积压丢掉。
+            let backlog = unprocessed > 0;
+            {
+                // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
+                // `lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
+                // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
+                // 中途 `return Err` 时也照样记下。
                 #[cfg(feature = "lock-stats")]
-                {
-                    hold.bytes = processed;
-                    lease_hold.bytes = processed;
+                let mut hold = crate::lock_stats::HoldGuard::default();
+                // Kelp: lock-stats 下也记占着 lease 的时长，和 `hold` 一样先声明、最后 drop。
+                #[cfg(feature = "lock-stats")]
+                let mut lease_hold = crate::lock_stats::HoldGuard::lease();
+                // Kelp: lock-stats 的实验开关 narrow：先不占 lease，要拿数据锁时再占（见 lock_stats）。
+                #[cfg(feature = "lock-stats")]
+                let narrow = crate::lock_stats::narrow_lease();
+                #[cfg(not(feature = "lock-stats"))]
+                let narrow = false;
+                // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
+                let mut lease = (!narrow).then(|| self.handler.lease());
+                #[cfg(feature = "lock-stats")]
+                if lease.is_some() {
+                    lease_hold.start();
+                }
+                let mut handler = None;
+
+                loop {
+                    // Kelp: 持着锁再读，也不超过这次持锁的上限。
+                    let room = match handler {
+                        Some(_) => MAX_LOCKED_READ - processed,
+                        None => buf.len(),
+                    };
+                    let end = (unprocessed + room).min(buf.len());
+                    let read = match handler {
+                        _ if failed.is_some() => Ok(0),
+                        None if backlog => Ok(0),
+                        _ => self.pty.reader().read(&mut buf[unprocessed..end]),
+                    };
+                    match read {
+                        // Windows 和 macOS 上没有更多数据时会读到 0。
+                        Ok(0) if unprocessed == 0 => break,
+                        Ok(got) => unprocessed += got,
+                        Err(err) => match err.kind() {
+                            ErrorKind::Interrupted | ErrorKind::WouldBlock => {
+                                if unprocessed == 0 {
+                                    break;
+                                }
+                            }
+                            _ if unprocessed == 0 => return Err(err),
+                            _ => failed = Some(err),
+                        },
+                    }
+
+                    let handler = match &mut handler {
+                        Some(handler) => handler,
+                        // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
+                        None => {
+                            // Kelp: narrow 时到这里才占 lease。
+                            if lease.is_none() {
+                                lease = Some(self.handler.lease());
+                                #[cfg(feature = "lock-stats")]
+                                lease_hold.start();
+                            }
+                            let locked = match self.handler.try_lock_unfair() {
+                                // 积压到上限了，或者是上一轮剩下的积压：强制加锁。
+                                None if backlog
+                                    || failed.is_some()
+                                    || unprocessed >= READ_BUFFER_SIZE =>
+                                {
+                                    self.handler.lock_unfair()
+                                }
+                                None => continue,
+                                Some(handler) => handler,
+                            };
+                            #[cfg(feature = "lock-stats")]
+                            hold.start();
+                            handler.insert(locked)
+                        }
+                    };
+
+                    // Kelp: 只解析到这次持锁的上限，剩下的留给下一次持锁。
+                    let n = unprocessed.min(MAX_LOCKED_READ - processed);
+                    handler.advance(&buf[..n], Instant::now());
+                    processed += n;
+                    // Kelp: lock-stats 记下这次持锁解析了多少字节。
+                    #[cfg(feature = "lock-stats")]
+                    {
+                        hold.bytes = processed;
+                        lease_hold.bytes = processed;
+                    }
+                    if n < unprocessed {
+                        left = n..unprocessed;
+                        break;
+                    }
+                    unprocessed = 0;
+
+                    if processed >= MAX_LOCKED_READ {
+                        break;
+                    }
                 }
 
-                if processed >= MAX_LOCKED_READ {
-                    break;
+                if let Some(handler) = &mut handler {
+                    state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
+                }
+                // Kelp: 还有积压时公平地放掉 lease：排队的主线程直接拿到，不会被我们马上抢回去。
+                // 普通的放锁只唤醒它，我们接着搬积压、再要 lease，可能在它醒来之前就抢到，它再等
+                // 一块。证据是 kelp-render.md §9.2 的 stall30（卡顿之后那一帧最多等 0.18 ms）。
+                // 没有测试：parking_lot 离上一次公平放锁超过一个随机的期限（0–1 ms）时，普通的放锁
+                // 也直接交接（eventual fairness），两者只在亚毫秒的尺度上有区别，测试只能靠调度来
+                // 分，会偶发失败（试过：公平放锁时排队的线程在机器忙时也会漏掉块边界）。
+                drop(handler);
+                if let Some(lease) = lease.filter(|_| !left.is_empty()) {
+                    parking_lot::MutexGuard::unlock_fair(lease);
                 }
             }
 
-            if let Some(handler) = &mut handler {
-                state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
+            self.dispatch(state);
+            if left.is_empty() {
+                return failed.map_or(Ok(()), Err);
             }
+            buf.copy_within(left.clone(), 0);
+            unprocessed = left.len();
         }
-
-        self.dispatch(state);
-        Ok(())
     }
 
     /// 放锁之后调用：应答排进写队列，`Damage` 合并成一次 `wakeup`，其余事件交给 listener。
