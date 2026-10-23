@@ -249,8 +249,9 @@ final class RuntimeTests: XCTestCase {
                 }
                 windows.append((threadCPU() - cpu, runtime.ticks - ticks))
             } while windows.count < 3 && !windows.contains { $0.ms < 3 && $0.ticks <= 1 }
+            // 显示器睡着时 display link 那一轮跳过，配前缀的数字差得多：只和同一状态的比。
             let report = windows.map { String(format: "%.2f ms %d ticks", $0.ms, $0.ticks) }
-                .joined(separator: ", ")
+                .joined(separator: ", ") + "; display asleep \(displayIsAsleep(screen))"
             NSLog("idle 3 s, display link \(link): \(frames) frames, main thread \(report)")
             XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
             // CPU 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
@@ -275,13 +276,18 @@ final class RuntimeTests: XCTestCase {
         }
     }
 
+    /// 只读，不唤醒显示器。没有屏幕时看主显示器。
+    func displayIsAsleep(_ screen: NSScreen?) -> Bool {
+        let display = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .uint32Value ?? CGMainDisplayID()
+        return CGDisplayIsAsleep(display) != 0
+    }
+
     /// 屏幕没有 vsync 时 XCTSkip（原因见 FrameLinkTests.noVsyncReason）。
     func requireVsync(on screen: NSScreen?) throws {
         guard let screen else { throw XCTSkip("no screen to drive a display link") }
-        let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
-            .uint32Value ?? CGMainDisplayID()
         if let reason = FrameLinkTests.noVsyncReason(
-            displayAsleep: CGDisplayIsAsleep(display) != 0,
+            displayAsleep: displayIsAsleep(screen),
             session: CGSessionCopyCurrentDictionary() as NSDictionary?)
         {
             throw XCTSkip(reason)
