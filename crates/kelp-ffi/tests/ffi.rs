@@ -432,6 +432,7 @@ esac
         drops_paste_escaped_paths_and_text(&env);
         native_tabs_through_the_c_abi(&env);
         panes_move_into_tabs_through_the_c_abi(&env);
+        tabs_move_between_windows_through_the_c_abi(&env);
         a_second_window_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
@@ -984,6 +985,142 @@ esac
             kelp_app_free(app);
         }
         drop((layer_a, layer_b));
+    }
+
+    /// 4a-6 续（ABI 13）：kelp_tab_move_to_window 把 tab 挪进别的窗口；kelp_tab_move_to_new_window
+    /// 在这次调用里发 NEW_WINDOW，按 seed 建出来的窗口第一次定下网格时把 tab 挪过去，不另开
+    /// shell；窗口里唯一的 tab 拖不出去。源窗口挪空时收到 CLOSE_WINDOW，在回调里释放。
+    fn tabs_move_between_windows_through_the_c_abi(env: &Env) {
+        const A: usize = 0x7A;
+        const B: usize = 0x7B;
+        const C: usize = 0x7C;
+        let tabs_of = |ud: usize, seen: &[Seen]| -> Option<Vec<u64>> {
+            seen.iter()
+                .rev()
+                .filter(|s| s.win_ud == ud)
+                .find_map(|s| s.tabs.clone())
+                .map(|t| {
+                    t["tabs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tab| tab["id"].as_u64().unwrap())
+                        .collect()
+                })
+        };
+        let ready = env.ready();
+
+        env.set_mode("idle");
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let new_window = |layer: &CAMetalLayer, seed: u64, ud: usize| {
+            let cfg = KelpWindowConfig {
+                surface_kind: SURFACE_CA_METAL_LAYER,
+                surface: layer as *const CAMetalLayer as *mut c_void,
+                width: 800.0,
+                height: 500.0,
+                scale: 2.0,
+                chrome: CHROME_NATIVE,
+                seed,
+            };
+            let win = unsafe { kelp_window_new(app, &cfg, ud as *mut c_void) };
+            assert!(!win.is_null());
+            unsafe { kelp_window_set_titlebar(win, &KelpTitlebar::default()) };
+            win
+        };
+        let (layer_a, layer_b, layer_c) = (
+            CAMetalLayer::new(),
+            CAMetalLayer::new(),
+            CAMetalLayer::new(),
+        );
+        let win_a = new_window(&layer_a, 0, A);
+        unsafe { kelp_app_start(app) };
+        tick_until(app, "A's first shell", || ready.exists());
+        env.assert_history_is_ours();
+        env.set_mode("idle");
+        unsafe { kelp_tab_new(win_a) };
+        tick_until(app, "A's second shell", || ready.exists());
+        env.assert_history_is_ours();
+        env.set_mode("idle");
+        let win_b = new_window(&layer_b, 0, B);
+        tick_until(app, "B's shell", || ready.exists());
+        env.assert_history_is_ours();
+        unsafe { kelp_app_tick(app, std::ptr::null_mut()) };
+        let seen = take_seen();
+        let [a1, a2] = <[u64; 2]>::try_from(tabs_of(A, &seen).unwrap()).unwrap();
+        let [b1] = <[u64; 1]>::try_from(tabs_of(B, &seen).unwrap()).unwrap();
+        assert_eq!(our_logins(), 3);
+
+        // 挪进 B 的最前面：B 里成为活动 tab，A 还剩一个，不关。
+        unsafe { kelp_tab_move_to_window(win_b, a2, 0) };
+        let seen = take_seen();
+        assert_eq!(tabs_of(B, &seen), Some(vec![a2, b1]));
+        assert_eq!(tabs_of(A, &seen), Some(vec![a1]));
+        let active = seen
+            .iter()
+            .rev()
+            .filter(|s| s.win_ud == B)
+            .find_map(|s| s.tabs.clone())
+            .unwrap()["active"]
+            .as_u64();
+        assert_eq!(active, Some(a2));
+        assert!(
+            !seen.iter().any(|s| s.tag == EFFECT_CLOSE_WINDOW),
+            "{seen:?}"
+        );
+
+        // 拖出 B：这次调用里发 NEW_WINDOW；新窗口第一次定下网格时 tab 挪过去，不开新 shell。
+        unsafe { kelp_tab_move_to_new_window(win_b, a2) };
+        let seen = take_seen();
+        let asked: Vec<_> = seen.iter().filter(|s| s.tag == EFFECT_NEW_WINDOW).collect();
+        assert_eq!(asked.len(), 1, "{seen:?}");
+        let seed = asked[0].id.unwrap();
+        // 同一个 tab 再拖一次：已经有窗口在等，不再发。
+        unsafe { kelp_tab_move_to_new_window(win_b, a2) };
+        assert!(!take_seen().iter().any(|s| s.tag == EFFECT_NEW_WINDOW));
+        let win_c = new_window(&layer_c, seed, C);
+        unsafe { kelp_app_tick(app, std::ptr::null_mut()) };
+        let seen = take_seen();
+        assert_eq!(tabs_of(C, &seen), Some(vec![a2]));
+        assert_eq!(tabs_of(B, &seen), Some(vec![b1]));
+        assert_eq!(our_logins(), 3, "no new shell");
+
+        // B 只剩一个 tab：拖不出去。
+        unsafe { kelp_tab_move_to_new_window(win_b, b1) };
+        assert!(!take_seen().iter().any(|s| s.tag == EFFECT_NEW_WINDOW));
+
+        // A 唯一的 tab 挪进 C：A 收到 CLOSE_WINDOW，在回调里释放，之后没有带 A 的 ud 的效果。
+        let freed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = freed.clone();
+        let handle = win_a as usize;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_CLOSE_WINDOW && seen.win_ud == A && !flag.get() {
+                flag.set(true);
+                unsafe { kelp_window_free(handle as *mut Window) };
+            }
+        });
+        unsafe { kelp_tab_move_to_window(win_c, a1, 99) };
+        clear_hook();
+        assert!(freed.get(), "A got CLOSE_WINDOW");
+        let seen = take_seen();
+        let closed = seen
+            .iter()
+            .position(|s| s.tag == EFFECT_CLOSE_WINDOW && s.win_ud == A)
+            .unwrap();
+        assert!(seen[closed + 1..].iter().all(|s| s.win_ud != A), "{seen:?}");
+        assert!(!seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
+        assert_eq!(tabs_of(C, &seen), Some(vec![a2, a1]));
+
+        // 不认识的 tab：什么也不做。
+        unsafe { kelp_tab_move_to_window(win_c, 999_999, 0) };
+        assert_eq!(tabs_of(C, &take_seen()), None);
+
+        unsafe {
+            kelp_window_free(win_b);
+            kelp_window_free(win_c);
+            kelp_app_free(app);
+        }
+        drop((layer_a, layer_b, layer_c));
     }
 
     /// 系统开了"减少透明度"：配置透明的背景退回不透明，关掉后恢复；没变时不再发背景。退回
