@@ -32,8 +32,8 @@ cd "$(dirname "$0")/.."
 #    不编那个文件，所以先比对。
 scripts/gen-xcodeproj.py --check
 
-# 最低系统和 package-macos.sh 一样。cargo 一侧也设，Rust 目标文件和 Swift 的版本一致；由脚本 export，
-# 不用 .cargo/config.toml 的 [env]（shell 里设的值会盖掉它，§4.3）。
+# 最低系统和 Xcode 工程（macos/Config/Shared.xcconfig）一样。cargo 一侧也设，Rust 目标文件和 Swift 的
+# 版本一致；由脚本 export，不用 .cargo/config.toml 的 [env]（shell 里设的值会盖掉它，§4.3）。
 export MACOSX_DEPLOYMENT_TARGET=14.0
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
@@ -89,11 +89,11 @@ if [ "$current" != "$libs" ]; then
     fi
 fi
 
-# 3. xcodebuild。KELP_RUST_LIB_DIR 指向 cargo 的产物；版本号和 package-macos.sh 一样取自 kelp-app。
+# 3. xcodebuild。KELP_RUST_LIB_DIR 指向 cargo 的产物；版本号和 package-macos.sh 一样取自 kelp-ffi。
 #    OBJROOT 也显式给：xcodebuild 会把 -derivedDataPath 里的 /private/tmp 规整成 /tmp，脚本沙盒按
 #    /tmp 放行、内核看到的却是 /private/tmp，Run Script 连自己的脚本文件都读不了（target 在
 #    /tmp 下时）。作为 build setting 传进去的路径保持原样。
-version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
+version=$(cargo pkgid -p kelp-ffi | sed 's/.*[#@]//')
 xcode=(
     xcodebuild -quiet
     -project macos/Kelp.xcodeproj -scheme Kelp -configuration "$config"

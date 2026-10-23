@@ -1,6 +1,6 @@
 //! 设置窗口（`docs/design/settings-window.md`、`docs/research/settings-pages.md`）的状态和逻辑。
 //!
-//! 界面在 kelp-settings-ui（SwiftUI），只负责画。整个窗口一份状态 JSON（[`SettingsWindow::view`]），
+//! 界面在 Swift 外壳（`macos/KelpShell` 的 Settings*.swift，SwiftUI），只负责画。整个窗口一份状态 JSON（[`SettingsWindow::view`]），
 //! 每页一节，给用户看的文案都在这里写好；界面上的操作编成 JSON 事件发回来
 //! （[`SettingsWindow::handle`]）。改设置只有一种事件 `{"action":"set","key":…,"value":…}`，
 //! Import 页的事件交给 [`ImportPage`]。
@@ -1521,7 +1521,7 @@ mod tests {
     }
 }
 
-/// 界面拿到的整窗 JSON 的样子，存成 kelp-settings-ui 测试用的 fixture，做法和 Import 页的一样
+/// 界面拿到的整窗 JSON 的样子，存成 Swift 外壳测试（`SettingsUITests.swift`）用的 fixture，做法和 Import 页的一样
 /// （`import.rs` 末尾）。改了 [`SettingsWindow::view`] 的字段时，用
 /// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-appcore settings` 重新生成。
 ///
@@ -1533,7 +1533,7 @@ mod fixture {
 
     use super::*;
 
-    const FIXTURE: &str = "../kelp-settings-ui/tests/fixtures/settings-views.json";
+    const FIXTURE: &str = "tests/fixtures/settings-views.json";
 
     fn env(home: &Path) -> Env {
         Env {

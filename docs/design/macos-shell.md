@@ -1318,12 +1318,12 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 第 0–5 阶段：这个命令不变，仍然是 winit 前端，保证每天能用。Swift 外壳用 `scripts/macos-dev.sh release --run` 跑。
 - 第 6 阶段切换默认入口后：
   - 日常改用 `scripts/macos-dev.sh release --run`；
-  - `cargo run -p kelp-app` 仍然能编能跑，但在 macOS 上只是"通用 winit 前端"，不带 AppKit 补丁，用来给 Win/Linux 前端防腐。
+  - 原计划 `cargo run -p kelp-app` 留作"通用 winit 前端"给 Win/Linux 防腐；2026-10-23 改成整个删掉（R1，见 §5 第 6 阶段）。
 - 【推断】Xcode 里调试：Xcode 能直接打开工程，在 Swift 和 Rust 两边打断点，前提是 Rust 带 DWARF 调试信息。【待验证】
 
 ## 5. 分阶段迁移
 
-每个阶段结束时，main 上 `cargo run -p kelp-app --release` 都能日常使用。负责人是建议，由 orchestrator 定。工作量是一人周（【推断】）。
+每个阶段结束时，main 上 `cargo run -p kelp-app --release` 都能日常使用（第 6 阶段以前；winit 前端 2026-10-23 已删，见第 6 阶段）。负责人是建议，由 orchestrator 定。工作量是一人周（【推断】）。
 
 | 阶段 | 内容 | 验收 | 负责人建议 | 工作量 |
 |---|---|---|---|---|
@@ -1335,7 +1335,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | **4a tab 栏、侧栏、标题栏原生化（玻璃）** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED` 和 tab 操作的 ABI（选中、新建、关闭、改名、拖动排序、右键菜单）；tab 位置和 `sidebar_width` 随配置推给 Swift；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；macOS 26+ 用系统组件得到 Liquid Glass，14/15 退回 `NSVisualEffectView` 或纯色（`docs/research/liquid-glass.md`）；Session 在 Swift 前端不再生成 tab 栏的 UiList | tab 状态图标（图标、位置、tooltip 和已读的勾照 kelp-app.md §6.4）、拖动排序、改名、溢出、左右侧栏都和现在一致；VoiceOver 能读 tab；改尺寸时原生 tab 栏和 Metal 内容对齐（§6 第 9 项）；安静窗口测量玻璃侧栏放在 Metal 层旁边相对纯色的代价（liquid-glass.md §5 的 B 对 A） | kelp-e2（Swift），kelp-99（`TABS_CHANGED` 和 tab 的 ABI） | 2–2.5 周 |
 | **4b 多窗口** | Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`；Session API 已经按 `WindowId`，§3.1）；`NEW_WINDOW` 效果；每个窗口一套 4a 的 tab 栏和侧栏 | 新建、关闭多个窗口；每个窗口的 tab、焦点、菜单状态各自正确；退出时按窗口确认 | kelp-99（多窗口模型），kelp-e2（Swift） | 1–1.5 周 |
 | **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`（§3.6）；kelp-settings-ui crate 留给 winit 前端，第 6 阶段再删 | ⌘, 打开 Settings；修改后走 reload 路径生效；第 6 阶段删掉 crate 后 cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
-| **6 切换默认入口** | §5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉 | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退（Win/Linux 暂不考虑，用户 2026-10-23 定） | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
+| **6 切换默认入口**（2026-10-23 用户定提前做，winit 前端直接退休，R1） | 原计划：§5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉。实际做的：整个删掉 kelp-app、kelp-platform、kelp-settings-ui 三个 crate（不留"通用 winit 前端"）；设置窗口的 fixture 挪到 `crates/kelp-appcore/tests/fixtures`；`package-macos.sh` 改成 cargo 编 `libkelp_ffi.a` 和 `kelp` 以后跑 xcodebuild Release；AGENTS.md 去掉 winit 前端和 swiftc 两条；`scripts/check/run_checks.sh` 去掉 kelp-app 一段，改为 release 编 kelp-ffi 和 kelp-cli | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退（Win/Linux 暂不考虑，用户 2026-10-23 定） | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
 
 **4a 和第 1–3 阶段的依赖**（kelp-b1 整理，kelp-99 已确认并补充）：
 

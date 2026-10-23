@@ -1,5 +1,7 @@
 # kelp-app 设计草案
 
+> **已退休**（2026-10-23）：winit 前端 kelp-app 和 kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文留作历史，其中 app 层的设计大多已搬进 kelp-appcore。
+
 > 作者：开发人员 3（kelp-aa）· 2026-10-20 · 状态：草案，待 orchestrator 审
 >
 > 范围：`kelp-app`（窗口、PTY、输入、tab、agent 集成的 app 层）以及独立的 `kelp` CLI。内核（kelp-vt）和渲染（kelp-render）只写 app 对它们的要求。

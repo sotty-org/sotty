@@ -34,13 +34,9 @@ SECONDS=0
   cargo clippy --workspace --all-targets --all-features -- -D warnings > "$log.clippy" 2>&1; echo "clippy rc $?"; grep -E "^(warning|error)" "$log.clippy" | sort | uniq -c | head; echo "clippy done (${SECONDS}s)"
   perl -e 'alarm shift; exec @ARGV' 3000 cargo test --workspace $EX --all-features --no-fail-fast > "$log.test" 2>&1; echo "test rc $?"; grep -E "^test result|FAILED|panicked|^error" "$log.test" | awk '/test result/{p+=$4; f+=$6; next} {print} END {print "passed",p,"failed",f}'; echo "(${SECONDS}s)"
 
-  # --- kelp-app（winit）：R1 删掉 kelp-app 以后，这一段整段删掉，结论那里的 clippy-app、test-app、release kelp-app 也一起删。
-  # --all-features 会让 kelp-app 改用 alacritty 内核，所以另外按默认 feature 检查，覆盖产品实际编译的分支。
-  cargo clippy -p kelp-app --all-targets -- -D warnings > "$log.clippy" 2>&1; echo "clippy-app rc $?"; grep -E "^(warning|error)" "$log.clippy" | sort | uniq -c | head; echo "clippy kelp-app default done (${SECONDS}s)"
-  cargo test -p kelp-app --no-fail-fast > "$log.test-app" 2>&1; echo "test-app rc $?"; grep -E "^test result|FAILED|panicked|^error" "$log.test-app" | awk '/test result/{p+=$4; f+=$6; next} {print} END {print "kelp-app default passed",p,"failed",f}'; echo "(${SECONDS}s)"
-  # 只有 release 会走 thin LTO 的链接（263ea603 起 debug 能链、release 不能链）。
-  cargo build -p kelp-app --release >/dev/null 2>&1; echo "release kelp-app $? (${SECONDS}s)"
-  # --- kelp-app 段结束
+  # 只有 release 会走 thin LTO 的链接（263ea603 起 debug 能链、release 不能链）。kelp-ffi 是静态库，
+  # 链接在 Xcode 里，这里编出来的是 kelp-cli 的链接和 libkelp_ffi.a 本身。
+  cargo build -p kelp-ffi -p kelp-cli --release >/dev/null 2>&1; echo "release ffi-cli $? (${SECONDS}s)"
 
   cargo deny check licenses 2>&1 | tail -1
   # examples 里的断言（snapshot_bench 守着脏行数，b416dada 的回退就是它抓到的），release 约 1 s。
@@ -49,7 +45,7 @@ SECONDS=0
 # 每步 cargo 的退出码单独记（rc 行）：被别人 kill 掉的 cargo 没有 error 行，只看 grep 会当成通过。
 # 结论：任何一步非 0、有失败的 target（frame_bench 这种 harness=false 的没有 test result 行，只能靠 panicked 和 ^error）、
 # clippy 有输出，都算失败，脚本退出 1。
-bad=$(grep -E "panicked|^error|FAILED|^ *[0-9]+ (warning|error)|failed [1-9]|^(locked|fmt|release kelp-app|snapshot_bench) [1-9]|^(clippy|clippy-app|test|test-app) rc [1-9]" "$log")
+bad=$(grep -E "panicked|^error|FAILED|^ *[0-9]+ (warning|error)|failed [1-9]|^(locked|fmt|release ffi-cli|snapshot_bench) [1-9]|^(clippy|test) rc [1-9]" "$log")
 lic=$(grep -c "licenses ok" "$log")
 if [ -z "$bad" ] && [ "$lic" = 1 ] && grep -q "^snapshot_bench 0" "$log"; then echo "VERDICT ok" >> "$log"; exit 0; fi
 echo "VERDICT FAIL" >> "$log"; exit 1

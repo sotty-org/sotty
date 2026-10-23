@@ -1,6 +1,7 @@
 #!/bin/sh
-# 打包 Kelp.app：release 构建的 app 和 `kelp` 命令行（去掉符号表）、Info.plist、图标、shell
-# integration 脚本、第三方许可全文；两个可执行文件的 dSYM 放在 Kelp.app 旁边。
+# 打包 Kelp.app：Swift 外壳（macos/Kelp.xcodeproj）的 Release 构建，链接 release 的 libkelp_ffi.a，
+# 带 `kelp` 命令行、shell integration 脚本（这两样由工程的 Run Script 放进去）和第三方许可全文；
+# 可执行文件都去掉符号表，dSYM 放在 Kelp.app 旁边。
 # 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
 # 用法：scripts/package-macos.sh [输出目录]（-h 打印用法），默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
@@ -26,9 +27,11 @@ target=$(cargo metadata --format-version 1 --no-deps |
 out=${out:-$target/release/bundle}
 app="$out/Kelp.app"
 
-# 最低支持的系统（用户定的）。编译时的 deployment target 和 Info.plist 用同一个值；只在这里设，
-# 不放进 .cargo/config.toml，日常构建不受影响。
-min_macos=14.0
+# 最低支持的系统（用户定的）：取 Xcode 工程的值（macos/Config/Shared.xcconfig，Info.plist 的
+# LSMinimumSystemVersion 也是它），Rust 一侧编译时用同一个值。只在打包时设，不放进
+# .cargo/config.toml，日常构建不受影响。
+min_macos=$(sed -n 's/^MACOSX_DEPLOYMENT_TARGET = *//p' macos/Config/Shared.xcconfig)
+[ -n "$min_macos" ] || { echo "Shared.xcconfig does not set MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
 
 # 依赖的 panic 位置会把源码的绝对路径编进二进制：$CARGO_HOME/registry/src/<镜像>-<哈希>/<crate>/…，
 # 带着用户名和用的是哪个镜像。用 --remap-path-prefix 换成固定的前缀（cargo 1.98 的 trim-paths 还没
@@ -80,13 +83,37 @@ for index in "$cargo_home"/registry/src/*/; do
 done
 remap "$cargo_home/git/checkouts/" /cargo/git/checkouts/
 
-# cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新链接。
-# 最低版本由最后的链接决定，所以只清掉这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
-cargo clean --release -p kelp-app -p kelp-cli
+# pbxproj 由 scripts/gen-xcodeproj.py 生成，漏了重新生成的话 xcodebuild 不报错，只是少编文件。
+scripts/gen-xcodeproj.py --check
+
+# cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新编。只清掉
+# 这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
 # KELP_PACKAGED：kelp-appcore 不把开发时找 shell integration 脚本的 crate 目录编进去（paths.rs）。
-MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags KELP_PACKAGED=1 \
-    cargo build --release -p kelp-app -p kelp-cli
-version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
+# kelp-ffi 和 kelp-cli 分两次构建，和 scripts/macos-dev.sh 一样，免得 feature 统一把 kelp-ffi 的
+# 依赖带进 kelp-cli。libkelp_ffi.a 要链的系统库（RustLibs.xcconfig）由 macos-dev.sh 核对，这里
+# 不再比：少了的话下面链接时就会失败。
+cargo clean --release -p kelp-ffi -p kelp-cli
+packaged() { MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags KELP_PACKAGED=1 "$@"; }
+packaged cargo build --release -p kelp-ffi --lib
+packaged cargo build --release -p kelp-cli
+version=$(cargo pkgid -p kelp-ffi | sed 's/.*[#@]//')
+
+# xcodebuild 每次从头编（只留模块缓存），产物不和 macos-dev.sh 的 target/xcode 混。
+# DEPLOYMENT_POSTPROCESSING：Xcode 先生成 dSYM，再按产品类型去掉符号表（app 全去，framework 留
+# 导出的符号），然后签名。OBJROOT、SYMROOT 显式给的原因见 macos-dev.sh（脚本沙盒和 /private/tmp）。
+xbuild="$target/xcode-package"
+rm -rf "$xbuild/Products" "$xbuild/Intermediates"
+xcodebuild -quiet \
+    -project macos/Kelp.xcodeproj -scheme Kelp -configuration Release \
+    -derivedDataPath "$xbuild/DerivedData" \
+    -destination platform=macOS \
+    SYMROOT="$xbuild/Products" \
+    OBJROOT="$xbuild/Intermediates" \
+    KELP_RUST_LIB_DIR="$target/release" \
+    MARKETING_VERSION="$version" \
+    DEPLOYMENT_POSTPROCESSING=YES \
+    build
+built="$xbuild/Products/Release"
 
 # 先在 mktemp -d 建的临时目录里组装、签名、校验，全部成功才换掉旧的 Kelp.app：中途失败时旧的
 # 还在，也不留半个包。这个目录在用户的临时目录（/var/folders/…/T）下；本机的 mktemp -d 不看
@@ -96,28 +123,39 @@ stage=
 trap 'rm -rf "$tmp" ${stage:+"$stage"}' EXIT
 final=$app
 app="$tmp/Kelp.app"
+ditto "$built/Kelp.app" "$app"
+ditto "$built/Kelp.app.dSYM" "$tmp/Kelp.app.dSYM"
+ditto "$built/KelpShell.framework.dSYM" "$tmp/KelpShell.framework.dSYM"
+shell="$app/Contents/Frameworks/KelpShell.framework/Versions/A/KelpShell"
+[ -f "$shell" ] || { echo "missing $shell" >&2; exit 1; }
 
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-# 两个可执行文件放在一起，打包时改名（cargo 的 bin 名还是 kelp-app、kelp）：主程序叫 Kelp，
-# 命令行工具叫 kelp-cli（Otty 的做法，用户选的）。app 启动时在 $KELP_BIN_DIR 里建一个指向
-# kelp-cli 的 `kelp` 软链接，zsh 集成把这个目录加进 PATH，用户自己配的 agent hook 调 `kelp`。
-cp "$target/release/kelp-app" "$app/Contents/MacOS/Kelp"
-cp "$target/release/kelp" "$app/Contents/MacOS/kelp-cli"
-
+# 命令行工具：Run Script 拷进来的是 cargo 编的原样。主程序叫 Kelp，命令行工具叫 kelp-cli（Otty
+# 的做法，用户选的）。app 启动时在 $KELP_BIN_DIR 里建一个指向 kelp-cli 的 `kelp` 软链接，zsh 集成
+# 把这个目录加进 PATH，用户自己配的 agent hook 调 `kelp`。
 # 去掉符号表，包小约 1.9 MB。先用 dsymutil 把符号存成 dSYM，放在输出目录里、不进 .app，崩溃时
 # 用它还原函数名（docs/design/kelp-shell.md §11）。release 没开调试信息，dSYM 里只有符号表、没有
 # 行号，dsymutil 会警告 "no debug symbols"，这是预期的，只在失败时才打印它的输出。strip 会让
-# 链接器的签名失效，所以放在 codesign 之前。
-for bin in Kelp kelp-cli; do
-    dsymutil "$app/Contents/MacOS/$bin" -o "$tmp/$bin.dSYM" 2>"$tmp/dsymutil.log" ||
-        { cat "$tmp/dsymutil.log" >&2; exit 1; }
-    strip "$app/Contents/MacOS/$bin"
+# 签名失效，后面重签。
+cli="$app/Contents/MacOS/kelp-cli"
+dsymutil "$cli" -o "$tmp/kelp-cli.dSYM" 2>"$tmp/dsymutil.log" ||
+    { cat "$tmp/dsymutil.log" >&2; exit 1; }
+strip "$cli"
+
+# dSYM 要和包里的可执行文件对得上（UUID 一样），否则还原不了崩溃的函数名。
+uuid() { dwarfdump --uuid "$1" | awk '{ print $2 }' | sort; }
+for pair in "Contents/MacOS/Kelp|Kelp.app.dSYM" "Contents/MacOS/kelp-cli|kelp-cli.dSYM" \
+    "Contents/Frameworks/KelpShell.framework/Versions/A/KelpShell|KelpShell.framework.dSYM"; do
+    bin=${pair%%|*}
+    dsym=${pair#*|}
+    [ "$(uuid "$app/$bin")" = "$(uuid "$tmp/$dsym")" ] ||
+        { echo "$dsym does not match $bin" >&2; exit 1; }
 done
 
 # 包里不能有本机的绝对路径（$HOME、工作区、CARGO_HOME）。strings 把相邻的字符串连成一行，所以按子串
-# 找，报错时从路径开头打印一段。
-for bin in Kelp kelp-cli; do
-    leaks=$(strings -a "$app/Contents/MacOS/$bin" |
+# 找，报错时从路径开头打印一段。包里每个 Mach-O 都查。
+find "$app" -type f | while read -r bin; do
+    file -b "$bin" | grep -q Mach-O || continue
+    leaks=$(strings -a "$bin" |
         HOME_DIR=$HOME WORKSPACE=$PWD CARGO_HOME_DIR=$cargo_home perl -ne '
         chomp;
         for my $dir ($ENV{HOME_DIR}, $ENV{WORKSPACE}, $ENV{CARGO_HOME_DIR}) {
@@ -125,57 +163,23 @@ for bin in Kelp kelp-cli; do
             if ($at >= 0) { print substr($_, $at, 160), "\n"; last }
         }')
     [ -z "$leaks" ] || {
-        echo "$bin contains absolute paths from this machine:" >&2
+        echo "${bin#"$app/"} contains absolute paths from this machine:" >&2
         echo "$leaks" | head -20 >&2
         exit 1
     }
 done
 
-cat > "$app/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
-	<key>CFBundleDisplayName</key>
-	<string>Kelp</string>
-	<key>CFBundleExecutable</key>
-	<string>Kelp</string>
-	<key>CFBundleIconFile</key>
-	<string>Kelp</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.hjdmlabs.kelp</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>Kelp</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>$version</string>
-	<key>CFBundleVersion</key>
-	<string>$version</string>
-	<key>LSApplicationCategoryType</key>
-	<string>public.app-category.developer-tools</string>
-	<key>LSMinimumSystemVersion</key>
-	<string>$min_macos</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-	<key>NSSupportsAutomaticGraphicsSwitching</key>
-	<true/>
-</dict>
-</plist>
-EOF
-plutil -lint -s "$app/Contents/Info.plist"
-
-# 图标：assets/icon 里提交好的 icns，由 scripts/make-icon.py 生成。
-cp assets/icon/Kelp.icns "$app/Contents/Resources/Kelp.icns"
+# Info.plist 由 Xcode 按 macos/App/Info.plist 和 xcconfig 生成，核对版本号和最低系统。
+plist="$app/Contents/Info.plist"
+plutil -lint -s "$plist"
+[ "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$version" ] ||
+    { echo "Info.plist does not have version $version" >&2; exit 1; }
+[ "$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")" = "$min_macos" ] ||
+    { echo "Info.plist does not have minimum system $min_macos" >&2; exit 1; }
 
 # zsh 的 shell integration 脚本，app 在 Contents/Resources/shell-integration/zsh 里找
-# （docs/design/shell-integration.md §6）。cp -R 连同 .zshrc 这类点文件一起拷。少了哪个启动文件，
-# app 只写一条 warn、新 tab 不注入，所以在这里检查，缺了就打包失败。
-cp -R crates/kelp-appcore/shell-integration "$app/Contents/Resources/shell-integration"
+# （docs/design/shell-integration.md §6）。少了哪个启动文件，app 只写一条 warn、新 tab 不注入，
+# 所以在这里检查，缺了就打包失败。
 for file in .zshenv .zprofile .zshrc .zlogin; do
     [ -f "$app/Contents/Resources/shell-integration/zsh/$file" ] ||
         { echo "missing shell integration script: zsh/$file" >&2; exit 1; }
@@ -183,24 +187,27 @@ done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 
-# ad-hoc 签名：链接器给可执行文件签的名不包括 Info.plist 和资源，`codesign -v` 校验整个包会
-# 失败，标识也是每次构建都变的 kelp_app-<hash>。整个包重签一次，标识换成 bundle id。不用证书，
-# 不是 Developer ID 签名，也不公证。
-codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$app/Contents/MacOS/kelp-cli"
+# ad-hoc 签名。kelp-cli 去了符号表、Resources 里加了许可，所以重签：先签 kelp-cli（标识用固定的
+# bundle id 式名字），再重签整个包（不加 --deep，KelpShell.framework 保留 Xcode 签的名）。不用
+# 证书，不是 Developer ID 签名，也不公证。
+# 【待 kelp-e2 核对】这里重签以后的签名和 Xcode 直接签的是否等价（entitlements、hardened runtime）。
+codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$cli"
 codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
 
 # 换上新包：先拷到输出目录里的隐藏目录（临时目录和输出目录可能不在同一个卷上），再改名。只有在
 # 这次拷贝的几秒内被 SIGKILL，才会在输出目录里留下 .Kelp.app.XXXXXX，可以直接删掉。
+# Kelp.dSYM 是 winit 前端时的旧名字，一起删掉。
+dsyms="Kelp.app.dSYM KelpShell.framework.dSYM kelp-cli.dSYM"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.Kelp.app.XXXXXX")
 ditto "$app" "$stage/Kelp.app"
-ditto "$tmp/Kelp.dSYM" "$stage/Kelp.dSYM"
-ditto "$tmp/kelp-cli.dSYM" "$stage/kelp-cli.dSYM"
-codesign --verify --strict "$stage/Kelp.app"
-rm -rf "$final" "$out/Kelp.dSYM" "$out/kelp-cli.dSYM"
+for dsym in $dsyms; do ditto "$tmp/$dsym" "$stage/$dsym"; done
+codesign --verify --deep --strict "$stage/Kelp.app"
+rm -rf "$final" "$out/Kelp.dSYM"
+for dsym in $dsyms; do rm -rf "${out:?}/$dsym"; done
 mv "$stage/Kelp.app" "$final"
-mv "$stage/Kelp.dSYM" "$stage/kelp-cli.dSYM" "$out/"
+for dsym in $dsyms; do mv "$stage/$dsym" "$out/"; done
 app=$final
 # Finder 和 Dock 按修改时间刷新图标缓存。
 touch "$app"

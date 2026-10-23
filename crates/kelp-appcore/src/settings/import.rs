@@ -1,6 +1,6 @@
 //! 设置窗口的 Import 页（`docs/design/settings-window.md` §4）：页面的状态和逻辑。
 //!
-//! 界面在 kelp-settings-ui（SwiftUI），只负责画。这里决定显示什么：探测来源、预览、写入都在
+//! 界面在 Swift 外壳（SwiftUI），只负责画。这里决定显示什么：探测来源、预览、写入都在
 //! Rust 里，结果编成一份 JSON（[`ImportPage::view`]）交给界面；界面上的操作编成 JSON 事件发回来
 //! （[`ImportPage::handle`]）。给用户看的文案都在这里写好，界面不拼字符串。
 //!
@@ -659,7 +659,7 @@ mod tests {
     }
 }
 
-/// 界面拿到的 JSON 的样子，存成 kelp-settings-ui 测试用的 fixture：那边把它交给 Swift，确认
+/// 界面拿到的 JSON 的样子，存成 Swift 外壳测试（`SettingsUITests.swift`）用的 fixture：那边确认
 /// Swift 解码出来的和这里给的一致。改了 [`ImportPage::view`] 的字段时，用
 /// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-appcore settings` 重新生成。
 ///
@@ -672,7 +672,7 @@ mod fixture {
     use super::tests::{Home, itermcolors, noon};
     use super::*;
 
-    const FIXTURE: &str = "../kelp-settings-ui/tests/fixtures/import-views.json";
+    const FIXTURE: &str = "tests/fixtures/import-views.json";
 
     /// 临时目录每次不同，换成固定的写法。
     fn fixed(text: String, dir: &Path, with: &str) -> String {
