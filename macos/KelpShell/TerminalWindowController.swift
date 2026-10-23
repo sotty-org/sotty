@@ -50,6 +50,21 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         kelp_window_sidebar_changed(handle, Float(width), collapsed)
     }
 
+    /// 原生 tab 栏上的操作（Native）：kelp_tab_*。测试换成记录的结构。
+    lazy var tabActions = TabActions(
+        select: { [unowned self] id in
+            guard let handle = self.handle else { return }
+            kelp_tab_select(handle, id)
+        },
+        close: { [unowned self] id in
+            guard let handle = self.handle else { return }
+            kelp_tab_close(handle, id)
+        },
+        new: { [unowned self] in
+            guard let handle = self.handle else { return }
+            kelp_tab_new(handle)
+        })
+
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
     /// runtime 给对话框、右键菜单和就地编辑回报用。
     init(contentSize: NSSize, runtime: Runtime?, chrome: WindowChrome = .drawn) {
@@ -78,7 +93,15 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case .native:
             let controller = ChromeController(container: container, size: contentSize)
             controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
+            // 调用时才取 tabActions：测试建好窗口以后再换。
+            controller.tabActions = TabActions(
+                select: { [unowned self] in self.tabActions.select($0) },
+                close: { [unowned self] in self.tabActions.close($0) },
+                new: { [unowned self] in self.tabActions.new() })
             chromeController = controller
+            // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
+            window.toolbar = controller.toolbar.toolbar
+            window.toolbarStyle = ChromeToolbar.style
             window.contentViewController = controller
             window.setContentSize(contentSize)
         }
@@ -405,8 +428,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_TAB_LAYOUT_CHANGED:
             // 建窗口时（窗口还没显示）不做折叠动画。
             chromeController?.apply(TabLayout(data.tab_layout), animate: window.isVisible)
-        case KELP_EFFECT_TABS_CHANGED, KELP_EFFECT_BEGIN_TAB_RENAME:
-            // tab 列表和就地改名在第 4a 阶段后面几批接上。
+        case KELP_EFFECT_TABS_CHANGED:
+            // 只在回调期间有效：先拷出来。坏的 JSON 留着旧的列表。
+            if let snapshot = TabSnapshot(json: Clipboard.data(data.string)) {
+                chromeController?.showTabs(snapshot)
+            }
+        case KELP_EFFECT_BEGIN_TAB_RENAME:
+            // 就地改名在第 4a-4 批接上。
             break
         case KELP_EFFECT_CLOSE_WINDOW:
             if let runtime { runtime.closeWindow(self) } else { detach() }

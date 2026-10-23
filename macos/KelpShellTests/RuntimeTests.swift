@@ -660,11 +660,55 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(controller.chrome, .native)
         let chrome = try XCTUnwrap(controller.chromeController)
         let layout = try XCTUnwrap(chrome.layout, "TAB_LAYOUT_CHANGED before kelp_window_new returned")
+        XCTAssertEqual(chrome.toolbar.position, layout.position)
+        XCTAssertFalse(controller.window.toolbar?.items.isEmpty ?? true, "the toolbar has its items")
         XCTAssertGreaterThan(layout.maxWidth, layout.minWidth)
         controller.pushGeometry()
         controller.sidebarChanged(layout.width, true)
         runtime.tick()
         XCTAssertEqual(runtime.windows.count, 1)
+    }
+
+    /// 顶部的 tab 条接上真库：开第一个 tab、New Tab、点 tab、点 × 都经 TABS_CHANGED 回到 tab 条。
+    func testTheTopStripFollowsTheLibrary() throws {
+        let preferred = WindowChrome.preferred
+        defer { WindowChrome.preferred = preferred }
+        WindowChrome.preferred = .native
+        let restore = try isolateShell()
+        defer { restore() }
+        let config = dir.appendingPathComponent("config/config.toml")
+        try (String(contentsOf: config, encoding: .utf8) + "[window]\ntab_position = \"top\"\n")
+            .write(to: config, atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        let chrome = try XCTUnwrap(controller.chromeController)
+        XCTAssertEqual(chrome.layout?.position, .top)
+        let strip = chrome.toolbar.tabStrip
+        controller.pushGeometry()
+        runtime.start()
+        func wait(_ what: String, _ done: () -> Bool) {
+            let by = Date(timeIntervalSinceNow: 10)
+            while !done() && Date() < by {
+                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            }
+            XCTAssertTrue(done(), what)
+        }
+        wait("the first tab") { strip.cells.count == 1 }
+        let first = try XCTUnwrap(strip.cells.first)
+        XCTAssertTrue(first.active)
+        controller.tabActions.new()
+        wait("a second tab, active") { strip.cells.count == 2 && strip.cells[1].active }
+        XCTAssertTrue(strip.cells[0] === first)
+        let press = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+            pressure: 1)!
+        first.mouseDown(with: press)
+        wait("the first tab active again") { first.active }
+        strip.cells[1].closeButton.performClick(nil)
+        wait("back to one tab") { strip.cells.count == 1 }
+        XCTAssertTrue(strip.cells[0] === first)
     }
 
     /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回

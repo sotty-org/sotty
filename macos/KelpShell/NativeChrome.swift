@@ -69,6 +69,8 @@ struct TabLayout: Equatable {
 final class ChromeController: NSSplitViewController {
     let terminal: TerminalView
     private let terminalItem: NSSplitViewItem
+    /// 窗口的 toolbar（Toolbar.swift），item 跟着位置换。由 TerminalWindowController 装到窗口上。
+    let toolbar = ChromeToolbar()
     /// 终端上面、标题栏下面那一条（右侧栏和左侧栏时都有）。
     let titlebarStrip = TitlebarStrip()
     /// 主题背景色，带终端的不透明度（SET_BACKGROUND）。条和纯色侧栏用它。
@@ -77,6 +79,12 @@ final class ChromeController: NSSplitViewController {
     private(set) var layout: TabLayout?
     /// 用户改了侧栏（拖完分隔条、拖到边上折叠或展开、toggleSidebar）：宽度（点）和折叠。
     var sidebarChanged: (CGFloat, Bool) -> Void = { _, _ in }
+    /// 最后一份 TABS_CHANGED。位置变了重建侧栏时交给新的那一栏。
+    private(set) var tabs = TabSnapshot.empty
+    /// 顶部 tab 条上的 tab 操作。
+    var tabActions = TabActions() {
+        didSet { toolbar.actions = tabActions }
+    }
     private var minWidth: NSLayoutConstraint!
     private var minHeight: NSLayoutConstraint!
     /// 侧栏展开时的宽度。折叠以后回报它，不报折叠后的 0。只在按布局设好、用户拖完分隔条时更新：
@@ -157,6 +165,8 @@ final class ChromeController: NSSplitViewController {
                     addSplitViewItem(sidebarItem)
                 }
             }
+            // 侧栏那一项在 split view 里以后再换：separator 要跟着它的分隔条。
+            toolbar.setPosition(new.position)
         }
         guard let sidebarItem else { return }
         // 宽度由 split view 按 minimumThickness、maximumThickness 夹，不另外夹。
@@ -178,6 +188,12 @@ final class ChromeController: NSSplitViewController {
                 sidebarItem.isCollapsed = true
             }
         }
+    }
+
+    /// TABS_CHANGED：存下来，转给顶部的 tab 条。
+    func showTabs(_ snapshot: TabSnapshot) {
+        tabs = snapshot
+        toolbar.tabStrip.show(snapshot)
     }
 
     /// 侧栏现在的宽度（点）。折叠时是 0。
