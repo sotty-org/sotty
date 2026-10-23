@@ -406,6 +406,13 @@ struct View {
     /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
     /// 取一次（[`Session::take_frames_wanted`]）。
     frame_wanted: Cell<bool>,
+    /// 拿着唤醒闸的 pane（[`Session::hold_wakeup`]）：它们的输出这个窗口下一帧一起画，画之前
+    /// 不再唤醒。
+    held: Vec<PaneId>,
+    /// 第一个闸是什么时候拿住的。拿太久（[`WAKEUP_HOLD_MAX`]）就放掉。
+    held_since: Option<Instant>,
+    /// 到了 [`WAKEUP_HOLD_MAX`] 还没画、靠兜底放掉的次数（测试看）。
+    held_expired: u32,
     /// 这一轮拖进来的文件（[`Session::file_dropped`]），tick 时一起粘贴。
     dropped: Vec<PathBuf>,
     /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::sync_opacity`]）。
@@ -683,6 +690,10 @@ const SEED_TTL: Duration = Duration::from_secs(10);
 /// 【推断】补发 SIGHUP 在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了期限，所以
 /// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。
 const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
+
+/// 唤醒闸最多拿多久（[`Session::hold_wakeup`]）。正常时下一个 vsync（120 Hz 8.3 ms、60 Hz
+/// 16.7 ms）就放；到这个时间还没画，就是前端不画了，放掉免得输出一直不唤醒。
+const WAKEUP_HOLD_MAX: Duration = Duration::from_millis(100);
 
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1793,6 +1804,10 @@ impl Session {
                 w.scrollbar.hide_at(),
                 w.blink_wake_at,
                 w.view.as_ref().and_then(|v| v.live_resize_check),
+                w.view
+                    .as_ref()
+                    .and_then(|v| v.held_since)
+                    .map(|t| t + WAKEUP_HOLD_MAX),
             ]
         });
         [
@@ -3294,6 +3309,10 @@ impl Session {
     }
 
     fn render(&mut self, win: WindowId) {
+        // 先放唤醒闸、再取快照（paint 里），顺序不能反：放开以后来的输出会再唤醒、画进下一帧；
+        // 反过来的话，取完快照到放开之间来的输出既没画进这一帧，也不会再唤醒。
+        // 这一帧最后画不画（GPU 丢了、尺寸是 0）都放：拿着的理由是"马上要画"，不管画没画成。
+        self.release_wakeups(win);
         // 拖动的第一帧就贴左上角，松手后的第一帧就居中（这一帧本来就要画，不用另要）。
         self.sync_centering(win);
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
@@ -5597,10 +5616,41 @@ impl Session {
     }
 
     /// 按需渲染：只有窗口可见时才请求重画（§1.3）。前端派发完效果取一次
-    /// （[`Session::take_frames_wanted`]）。
-    fn redraw(&self, win: WindowId) {
-        if let Some(w) = self.windows.view(win) {
-            w.request_frame();
+    /// （[`Session::take_frames_wanted`]）。返回真的要了一帧没有。
+    fn redraw(&self, win: WindowId) -> bool {
+        self.windows.view(win).is_some_and(View::request_frame)
+    }
+
+    /// 这个窗口要画 `pane` 的新输出：拿住它的唤醒闸，等这一帧开画时再放（[`Session::render`]）。
+    /// 闸放开之前 PTY 线程不再发 `Wakeup`。display link 那条路上，两次 vsync 之间主线程是空的，
+    /// 在处理 `Wakeup` 时就放的话，PTY 线程每次持锁都能再唤醒一次，持续输出时每秒上万次
+    /// （macos-shell.md §1.2.1）。
+    fn hold_wakeup(&mut self, win: WindowId, pane: PaneId, now: Instant) {
+        if let Some(w) = self.windows.view_mut(win) {
+            w.held_since.get_or_insert(now);
+            w.held.push(pane);
+        }
+    }
+
+    /// 放掉这个窗口拿着的唤醒闸，之后的新输出会再唤醒。
+    fn release_wakeups(&mut self, win: WindowId) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        w.held_since = None;
+        for id in w.held.drain(..) {
+            let Some(pane) = self.panes.get(id) else {
+                continue;
+            };
+            let more = pane.wakeup.reset();
+            // 拿着期间又有输出：没有再唤醒，frame-stats 在这里补记，按键才对得上这次输出
+            // 之后画的帧。
+            #[cfg(feature = "frame-stats")]
+            if more {
+                self.stats.output(Instant::now());
+            }
+            #[cfg(not(feature = "frame-stats"))]
+            let _ = more;
         }
     }
 
@@ -5645,9 +5695,6 @@ impl Session {
     fn main_message(&mut self, event: MainMsg) {
         match event {
             MainMsg::Wakeup(id) => {
-                if let Some(pane) = self.panes.get(id) {
-                    pane.wakeup.reset();
-                }
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
                 self.maybe_probe(id);
                 self.title_activity(id);
@@ -5659,12 +5706,22 @@ impl Session {
                         .and_then(|tab| panes.tree(tab))
                         .is_some_and(|tree| tree.contains(id))
                 });
+                let mut held = false;
                 if let Some(w) = shown {
-                    w.blink.activity(Instant::now());
+                    let now = Instant::now();
+                    w.blink.activity(now);
                     let win = w.id;
                     #[cfg(feature = "frame-stats")]
-                    self.stats.output(Instant::now());
-                    self.redraw(win);
+                    self.stats.output(now);
+                    if self.redraw(win) {
+                        self.hold_wakeup(win, id, now);
+                        held = true;
+                    }
+                }
+                // 不画（后台 tab、窗口被遮挡）：马上放开，之后的输出照常唤醒（标题的活动标记、
+                // agent 探测要它）。
+                if !held && let Some(pane) = self.panes.get(id) {
+                    pane.wakeup.reset();
                 }
             }
             MainMsg::CoreEvents(id, events) => self.handle_core_events(id, events),
@@ -5924,6 +5981,9 @@ impl Session {
             #[cfg(target_os = "macos")]
             sheets: Sheets::default(),
             frame_wanted: Cell::new(false),
+            held: Vec::new(),
+            held_since: None,
+            held_expired: 0,
             dropped: Vec::new(),
             force_opaque: false,
             glass_available: false,
@@ -6111,6 +6171,7 @@ impl Session {
         // 兜底：正常流程里 close_window 已经关好了 tab。前端自己释放了窗口时（退出时
         // applicationWillTerminate 逐个释放），剩下的 tab 和 pane 在这里关掉，不留到 shutdown，
         // 退出确认也就不会漏数它们。
+        self.release_wakeups(win);
         if let Some(ws) = self.windows.get_mut(win) {
             ws.closing = true;
             let tabs: Vec<TabId> = ws.tabs.iter().collect();
@@ -6750,6 +6811,10 @@ impl Session {
             // 遮挡期间渲染器的 next_wakeup 返回 None，动画不会让事件循环空转。
             w.renderer.set_occluded(occluded);
         }
+        // 被遮挡就不画了：拿着的闸放掉，遮挡期间的输出照常唤醒、只是不画。
+        if occluded {
+            self.release_wakeups(win);
+        }
         // 重新可见时补画一帧。
         if !occluded {
             self.redraw(win);
@@ -7012,8 +7077,21 @@ impl Session {
         next_wake(render, self.timers())
     }
 
-    /// `tick` 里一个窗口到点的定时：拖选区的自动滚动、滚动条隐藏、光标闪烁，再排下一次闪烁。
+    /// `tick` 里一个窗口到点的定时：拿太久的唤醒闸、拖选区的自动滚动、滚动条隐藏、光标闪烁，
+    /// 再排下一次闪烁。
     fn window_timers(&mut self, win: WindowId, now: Instant) {
+        // 要了帧、前端却一直没画：display link 停了没告诉我们（显示器睡眠、锁屏，窗口没有收到
+        // 遮挡通知）、前端漏了帧。放掉，新输出照常唤醒、照常要帧，PTY 输出不会因此卡住。
+        if let Some(w) = self.windows.view_mut(win)
+            && w.held_since.is_some_and(|t| now >= t + WAKEUP_HOLD_MAX)
+        {
+            w.held_expired += 1;
+            debug!(
+                "wakeup gates held {:?} without a frame, releasing (#{})",
+                WAKEUP_HOLD_MAX, w.held_expired
+            );
+            self.release_wakeups(win);
+        }
         if self
             .windows
             .get(win)
@@ -7753,11 +7831,13 @@ impl View {
         grid
     }
 
-    /// 要画一帧（[`Session::redraw`]）：被遮挡、GPU 设备丢了时不画。
-    fn request_frame(&self) {
-        if !self.occluded && !self.gpu.lost() {
+    /// 要画一帧（[`Session::redraw`]）：被遮挡、GPU 设备丢了时不画。返回要没要。
+    fn request_frame(&self) -> bool {
+        let wanted = !self.occluded && !self.gpu.lost();
+        if wanted {
             self.frame_wanted.set(true);
         }
+        wanted
     }
 }
 
@@ -12312,6 +12392,77 @@ mod tests {
         assert_eq!(take_frames(&h.app), [WIN]);
     }
 
+    /// 窗口要画的 pane：唤醒闸拿到这一帧开画才放，中间的输出不再唤醒（不然 display link 那条
+    /// 路上持续输出时每秒上万次，macos-shell.md §1.2.1）。不画的 pane 处理 Wakeup 时就放。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_shown_pane_wakes_once_per_frame() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let background = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let shown = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let bg = h.app.panes.get(background.pane).unwrap().wakeup.clone();
+        let fg = h.app.panes.get(shown.pane).unwrap().wakeup.clone();
+        drain(&mut h.app, |_| {});
+        for _ in 0..3 {
+            // PTY 线程有输出：arm 成功才发 Wakeup
+            assert!(fg.arm());
+            h.app.main_message(MainMsg::Wakeup(shown.pane));
+            assert_eq!(take_frames(&h.app), [WIN]);
+            assert!(!fg.arm(), "held until the frame");
+            assert!(!fg.arm());
+            h.app.frame(WIN);
+            assert!(fg.arm(), "released when the frame starts");
+            assert!(!fg.reset());
+        }
+        assert!(bg.arm());
+        h.app.main_message(MainMsg::Wakeup(background.pane));
+        assert!(bg.arm(), "a background tab is not drawn, so not held");
+        assert_eq!(h.app.windows.view(WIN).unwrap().held_expired, 0);
+    }
+
+    /// 拿着闸、帧却不会来：被遮挡时放；前端一直不画，到 WAKEUP_HOLD_MAX 由 tick 放（也排进下次
+    /// 醒来的时间）；关窗口时放。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn held_wakeups_are_released_when_no_frame_comes() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let shown = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let fg = h.app.panes.get(shown.pane).unwrap().wakeup.clone();
+        drain(&mut h.app, |_| {});
+        let wake = |app: &mut Session| {
+            assert!(fg.arm());
+            app.main_message(MainMsg::Wakeup(shown.pane));
+            assert!(!fg.arm(), "held");
+        };
+
+        wake(&mut h.app);
+        h.app.occlusion_changed(WIN, true);
+        assert!(fg.arm(), "released on occlusion");
+        h.app.main_message(MainMsg::Wakeup(shown.pane));
+        assert!(fg.arm(), "not held while occluded");
+        assert!(!fg.reset());
+        h.app.occlusion_changed(WIN, false);
+
+        wake(&mut h.app);
+        let since = h.app.windows.view(WIN).unwrap().held_since.unwrap();
+        let next = h.app.tick(since + WAKEUP_HOLD_MAX / 2);
+        assert!(
+            next.is_some_and(|t| t <= since + WAKEUP_HOLD_MAX),
+            "{next:?}"
+        );
+        assert!(!fg.arm(), "still held before the limit");
+        h.app.tick(since + WAKEUP_HOLD_MAX);
+        assert!(fg.arm(), "released at the limit");
+        assert!(!fg.reset());
+        assert_eq!(h.app.windows.view(WIN).unwrap().held_expired, 1);
+
+        wake(&mut h.app);
+        h.app.detach_window(WIN);
+        assert!(fg.arm(), "released when the window goes away");
+    }
+
     /// tick 里各窗口自己的定时：滚动条到时间藏起来要重画；被遮挡时不为闪烁定时；失败帧退避后
     /// 的重试时间算进下一次醒来。
     #[test]
@@ -12430,6 +12581,37 @@ mod tests {
         assert!(count("frame") >= 2, "{text}");
         assert_eq!(count("key"), 1, "{text}");
         assert!(text.contains(r#""frontend":"winit""#), "{text}");
+    }
+
+    /// 拿着闸时按键、它的回显又不会再唤醒：放闸时补记输出，按键记在这一帧上，不会一直挂着。
+    #[test]
+    #[cfg(all(feature = "frame-stats", target_os = "macos"))]
+    fn a_key_during_a_held_wakeup_settles_on_the_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = clipboard();
+        let mut app = session(&clip, Arc::new(NoWake));
+        app.state_path = Some(dir.path().join("state.toml"));
+        app.record_frame_stats("swift");
+        let mut h = offscreen(app);
+        let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        let gate = h.app.panes.get(fake.pane).unwrap().wakeup.clone();
+        let id = h.app.windows.view(WIN).unwrap().id;
+        h.app.render(WIN);
+        assert!(gate.arm());
+        h.app.main_message(MainMsg::Wakeup(fake.pane));
+        h.app.key(id, plain_key('a'));
+        // 回显到了，闸还拿着：PTY 线程不发 Wakeup
+        assert!(!gate.arm());
+        h.app.render(WIN);
+        h.app.shutdown();
+        let file = std::fs::read_dir(dir.path().join("frame-stats"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(file).unwrap();
+        assert_eq!(text.matches(r#""ev":"key""#).count(), 1, "{text}");
     }
 
     /// bench 一步里先记 mark 再按键：命令那一串键算进 cat 段，不算进前面的打字段。时间表在过去
