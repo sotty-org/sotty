@@ -845,6 +845,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - `toggleSidebar:`（左）；
     - `toggleInspector:`（右）。
     - 报的宽度是展开时的实际宽度（被 min、max 夹过的），折叠着时也一样。这个宽度只在按布局设好、用户拖完分隔条时记；折叠动画途中、窗口变窄挤小侧栏、程序挪分隔条都不记（ac9 复查发现原来每次 resize 都记）。拖到折叠时报的是拖之前展开的宽度。
+    - 拖分隔条途中终端区跟着变宽变窄，网格要像拖窗口边缘时一样贴着左上角、松手再居中（`kelp_window_live_resize`）。【实测】这不用另外接：进程内合成的拖动里，AppKit 给终端那一栏的 TerminalView 发了 `viewWillStartLiveResize` 和 `viewDidEndLiveResize`，view 照常转给 Rust（true、false 各一次），两次 resize 时 `inLiveResize` 都是 true（`NativeChromeTests.testDraggingTheDividerIsReportedOnRelease`）。所以原定在 ChromeController 上加的 `liveResize` 没加：加了 Rust 会收到两遍 true 和两遍 false，虽然重复的调用什么也不做。【限制】真的鼠标拖动是不是也这样，进程内测不到，放进 §5.2。
     - 【推断】toggle 的折叠有动画。动画还没结束时又收到要求展开的 `TAB_LAYOUT_CHANGED`，`setPosition` 不生效，宽度停在原来的值。只有回报的宽度被 Rust 夹过、Rust 回发布局时才会碰上，第一版不处理。
   - `SET_MIN_SIZE` 变成终端 view 的最小宽高约束，窗口的 `contentMinSize` 不设。约束的优先级是 999，不用 required：【推断】全屏时窗口尺寸固定，字号很大时满足不了，required 会报 unsatisfiable（ac9 提出）。999 仍高于拖窗口边缘的 510，照样挡住用户把窗口拖小。【实测】AppKit 按约束把窗口夹到侧栏的 `minimumThickness` 加终端的最小宽度，高度加上标题栏；thin 的分隔条不占宽度（`dividerThickness` 却报 1）。
   - `kelp_window_new` 按 view 的尺寸定网格。ac9 提出布局之前 view 可能还包括标题栏的高度。【实测】`ChromeController` 建好、窗口 `setContentSize` 以后终端已经布局好、顶在标题栏下面，不用另调 `layoutIfNeeded`（加了这一调用的变异没有测试失败；去掉以后两条断言照样通过）。`testTheTerminalSitsBelowTheTitlebar` 守着这一点。
@@ -1423,6 +1424,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 原生侧栏的窗口结构（第 4a 阶段 4a-1，还没有 tab 列表）。用启动参数 `-KelpNativeChrome YES` 打开（例如 `open Kelp.app --args -KelpNativeChrome YES`）：
   - tab 在顶部（默认）：终端顶到标题栏下面，标题栏那一条是空的，拖它能移动窗口，双击按系统设置缩放。
   - 在配置里把 tab 放到左边，或者用 Drawn 模式下 tab 栏的右键菜单 Move Tabs to Left：侧栏出现在左边，铺满窗口高度，红绿灯在侧栏上；宽度和 Drawn 模式下的一样。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边慢慢拖侧栏的分隔条：拖动中网格贴着终端区的左上角，不左右晃；松手以后回到居中。
   - 拖侧栏的分隔条，松手后退出再打开 Kelp：宽度保持。拖到最窄以下：侧栏折叠；退出再打开：还是折叠的。
   - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
   - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
