@@ -1290,6 +1290,69 @@ mod tests {
         }
     }
 
+    /// 端到端（真 PTY、kelp-vt）：1007 默认开着，alt screen 里没开鼠标上报的程序（less、man 这类）
+    /// 往上滚一格收到上箭头。程序关掉回显、按字节读，收到的字节以十六进制写进文件，写完改标题。
+    #[test]
+    fn wheel_sends_arrows_to_alt_screen_programs_by_default() {
+        use kelp_core::{Modifiers, ViewPoint};
+
+        let config = crate::setup::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let out = tempfile::tempdir().unwrap();
+        let script = r#"
+            stty -icanon -echo min 1
+            printf '\033[?1049hfull screen\033]2;alt\007'
+            dd bs=1 count=3 2>/dev/null | od -An -tx1 > "$1/wheel"
+            printf '\033]2;done\007'
+            sleep 30
+        "#;
+        let options = SpawnOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    out.path().display().to_string(),
+                ],
+            )),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let wait_title = |title: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while pane.core().lock().title() != title {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never reached {title:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_title("alt");
+        let at = ViewPoint { row: 3, col: 5 };
+        assert!(!pane.wheel(1, at, (40, 50), Modifiers::empty()));
+        wait_title("done");
+        let text = std::fs::read_to_string(out.path().join("wheel")).unwrap();
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["1b", "5b", "41"]
+        );
+    }
+
     /// 手势经 Pane 交给内核：拖动是 Arm → Update，双击直接 Start(Word)；开了鼠标
     /// 上报时按下、拖动、松开都按坐标、像素、修饰键发给程序，不碰选区。
     #[test]
