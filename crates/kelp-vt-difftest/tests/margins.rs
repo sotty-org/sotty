@@ -610,8 +610,9 @@ fn run(c: &Case, pieces: &[String]) -> Vec<String> {
 #[test]
 fn random_margins_match_ghostty() {
     let mut failures = Vec::new();
-    let n = count();
+    let (n, seed) = (count(), seed());
     for (i, c) in cases_random(n).enumerate() {
+        kelp_vt_difftest::watchdog::case(seed, i);
         if let Some(first) = run(&c, &c.pieces).first() {
             failures.push(format!(
                 "#{i} {}x{} 切块 {} {:?}\n  {first}",
