@@ -26,7 +26,8 @@
 //! 优先级反转（§9.1）：主线程设成 user-interactive，和 app 的主线程一样。`--load N` 另起 N 个 default
 //! QoS 的忙循环线程，两轮都开着，人为把 CPU 占满。`--pty-qos` 在 PTY 线程起来以后把它的 QoS 抬到
 //! user-initiated 或 user-interactive（`pthread_override_qos_class_start_np`，只抬不降），不改
-//! kelp-term。主线程拿锁拆成两步记：先等 lease（PTY 线程整个读、解析的循环都占着它），再等数据锁。
+//! kelp-term。macOS 上 PTY 线程自己起来就是 user-initiated（kelp-term 的 `set_pty_thread_qos`），
+//! `default` 就是不再另外抬。主线程拿锁拆成两步记：先等 lease（PTY 线程整个读、解析的循环都占着它），再等数据锁。
 //! 另外记主线程每帧醒来晚了多少（`main_late_*`），以及取快照加画一帧期间被挤下 CPU 的时间
 //! （墙钟减本线程 CPU 时间，`main_off_cpu_*`）。每轮开头记 loadavg。`lock-stats` 下还输出 PTY 线程
 //! 每次占着 lease 的时长（`{base,run}_lease_*`）；`--lease narrow` 打开 kelp-term 的实验开关，PTY 线程

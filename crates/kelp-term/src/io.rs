@@ -17,7 +17,8 @@
 //!   和 listener（子进程不理挂断时 drop 可能一直不返回）；
 //! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
 //!   不开时这部分代码不编译；
-//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）。
+//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）；
+//! - macOS 上本线程的 QoS 是 user-initiated（见 `set_pty_thread_qos`）。
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -190,6 +191,8 @@ where
     let spawned = std::thread::Builder::new()
         .name("kelp-pty-io".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            set_pty_thread_qos();
             if let Ok(io) = job_rx.recv() {
                 io.run();
             }
@@ -204,6 +207,22 @@ where
             drop_in_background(io);
             Err(err)
         }
+    }
+}
+
+/// Kelp: PTY 线程的 QoS 设成 user-initiated，只改本线程。主线程是 user-interactive；PTY 线程
+/// 默认是 default，CPU 满载时和别的 default 线程平分时间片，占着 lease 被挤下 CPU，主线程拿锁
+/// 跟着等。user-initiated 比 default 高、比主线程低，不会和主线程抢。测量见 kelp-render.md
+/// §9.1（第 3 轮）。从终端起的进程不是前台 app role，这一档被压在 default 的优先级上，设了也
+/// 不生效。
+#[cfg(target_os = "macos")]
+fn set_pty_thread_qos() {
+    // SAFETY: 只改调用线程自己的 QoS。
+    let rc = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if rc != 0 {
+        debug!("pthread_set_qos_class_self_np failed: {rc}");
     }
 }
 
