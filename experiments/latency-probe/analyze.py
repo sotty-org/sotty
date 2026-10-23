@@ -12,6 +12,10 @@
   capture 丢帧也会记成 missed，这样算只会把延迟算长，不会算短。
 - missed 占比（`missed_ratio`）超过 1% 时这次测量无效：`valid` 为 false，退出码 3。这时 p99 已经
   靠不住了（落在 missed 里，或者紧挨着它们）。
+- 只统计从 T0 到下一次切换整段都在 capture 的时间范围（第一帧到最后一帧）里的正式切换，其余的
+  记作 `outside_capture`，看到没看到都不算：capture 比 probe 晚开或者先停时，两头的切换不会被
+  当成 missed，也不会只把其中看到的那些算进去。最后一次切换后面没有下一次，总是算在这里面。
+- `max`、`min` 只算看到的，不含 missed。
 - 输出一行 JSON（前缀 `JSON `），时间是毫秒。
 """
 
@@ -81,10 +85,14 @@ def analyze(timebase, toggles, frames):
     threshold = (on_level + off_level) / 2
     is_on = (lambda luma: luma > threshold) if on_level > off_level else (lambda luma: luma < threshold)
 
-    latency, missed, missed_gaps = [], 0, []
+    latency, missed, missed_gaps, outside = [], 0, [], 0
+    first, last = frames[0][0], frames[-1][0]
     i = 0
     for (cal, on, t0), end in zip(toggles, ends):
         if cal:
+            continue
+        if t0 < first or end > last:
+            outside += 1
             continue
         while i < len(frames) and frames[i][0] <= t0:
             i += 1
@@ -104,13 +112,14 @@ def analyze(timebase, toggles, frames):
         "missed": missed,
         "missed_ratio": round(missed_ratio, 4),
         "missed_gap_min": round(min(missed_gaps), 3) if missed_gaps else None,
+        "outside_capture": outside,
         "on_luma": on_level,
         "off_luma": off_level,
         "p50": pct_censored(latency, missed, 0.5),
         "p90": pct_censored(latency, missed, 0.9),
         "p99": pct_censored(latency, missed, 0.99),
-        "max": round(max(latency), 3) if latency else float("nan"),
-        "min": round(min(latency), 3) if latency else float("nan"),
+        "max": round(max(latency), 3) if latency else None,
+        "min": round(min(latency), 3) if latency else None,
     }
 
 
@@ -127,7 +136,8 @@ def main():
     result = analyze(timebase, toggles, read_capture(args[1]))
     if label:
         result = {"label": label, **result}
-    print("JSON " + json.dumps(result))
+    # allow_nan=False：输出必须是合法的 JSON（Infinity、NaN 不是）。
+    print("JSON " + json.dumps(result, allow_nan=False))
     if not result["valid"]:
         print(
             f"invalid: {result['missed']} of {result['n'] + result['missed']} toggles were never seen "

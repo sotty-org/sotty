@@ -7,6 +7,8 @@
 - `analyze.py probe.tsv capture.tsv`：先用开头 5 次校准切换定亮暗阈值，再把每次切换配上之后第一帧亮度变过去的画面，算 T1 − T0。下一次切换前都没看到变化的记作 missed：
   - missed 算进分位数。它的延迟至少是到下一次切换的间隔，当作比看到的都长、排在最后；分位数落在 missed 里时给 null。capture 丢帧也会记成 missed，这样只会把延迟算长。不算进去的话，最慢的那几次被截掉，p99 偏低。
   - missed 占比（`missed_ratio`）超过 1% 时这次测量无效：`valid` 为 false，退出码 3，要重测。这时 p99 落在 missed 里或者紧挨着它们，已经靠不住了。
+  - 只统计从切换到下一次切换整段都在 capture 时间范围里（第一帧到最后一帧）的切换，其余的记作 `outside_capture`，看到没看到都不算。capture 晚开或者先停时，两头的切换不会被当成 missed。最后一次切换后面没有下一次，总是算在这里面。
+  - `max`、`min` 只算看到的，不含 missed。
 - `selfcheck.py out/probe`：不开窗口的自检。analyze 用造出来的数据；probe 在一个 PTY 里跑两种场景。
 
 【待验证】DisplayTime 是 WindowServer 合成这一帧的时刻，还是真正扫描输出的时刻，头文件没写。所以这里量出的是"到 WindowServer 显示"为止，不含显示器本身的延迟。Kelp 和 Ghostty 用的是同一个口径。
@@ -79,6 +81,6 @@ python3 -I experiments/latency-probe/selfcheck.py <输出目录>/probe
    - 格子是 7 行 × 9 列，Menlo 13 大约 70 × 110 点，所以横向偏出约 35 点、纵向偏出约 55 点以内都还在格子上。顶部的 tab 栏和标题栏只让网格往下挪半个栏高，在这个范围里，Kelp 和 Ghostty 都不用设 `--dy`。【待验证】这几个数是按字号估的，第一次测量时看 analyze 校准出来的亮暗是否分得开。
    终端的 PID：`pgrep -n Kelp` 或 `pgrep -n ghostty`，只用来读，不拿它去结束别的进程。
 6. 每种情况各测一次：窗口是 key window 的，和不是 key window 的（点一下别的窗口）。
-7. 分析：`python3 -I analyze.py $T/<名字>-probe.tsv $T/<名字>-capture.tsv --label <名字>`。退出码 3（`valid` 为 false）的那一组作废，要重测，不要拿它的分位数。
+7. 分析：`python3 -I analyze.py $T/<名字>-probe.tsv $T/<名字>-capture.tsv --label <名字>`。退出码 3（`valid` 为 false）的那一组作废，要重测，不要拿它的分位数。同一个终端换个时间重测还是判无效，这本身就是一个结果（这个终端常常有切换没画出来，或者慢到超过切换间隔），要记下来报告，不能只当工具不稳定一直重测。
 
 测量时两个锁槽都要拿（`KELP_LOCK_ALL`），外部负载低于 8 核才开始。每组都要有对照，并且看第二个时间段，不要只看第一个。

@@ -6,6 +6,7 @@
 """
 
 import fcntl
+import json
 import os
 import struct
 import subprocess
@@ -26,22 +27,60 @@ def check(ok, what):
         failures.append(what)
 
 
-def synthetic():
-    # timebase 1：tick 就是纳秒。5 次校准、10 次正式切换，延迟 10..19 ms，第 7 次画不出来。
-    ms = 1_000_000
+MS = 1_000_000
+
+
+def make(formal, skip=(), cut=None, gap=lambda k: 100):
+    """造 probe 和 capture 的数据，timebase 1（tick 就是纳秒）。5 次校准、formal 次正式切换，再加一次
+    只用来给前一次收尾的切换（最后一次后面没有下一次，analyze 不统计它）。第 k 次切换在上一次之后
+    gap(k) ms，延迟 10 + (k - 5) % 10 ms（校准 5 ms）；skip 里的切换画不出来；cut 以后的帧丢掉
+    （capture 先停了）。"""
     toggles, frames, t, on = [], [], 0, False
-    for k in range(15):
+    for k in range(5 + formal + 1):
         on = not on
-        t += 100 * ms
+        t += gap(k) * MS
         cal = k < 5
         toggles.append((cal, on, t))
-        if k == 11:
+        if k in skip:
             continue
-        lat = 5 * ms if cal else (10 + k - 5) * ms
-        frames.append((t + lat - 2 * ms, 200 if not on else 20))  # 变之前还是旧状态
+        lat = 5 * MS if cal else (10 + (k - 5) % 10) * MS
+        frames.append((t + lat - 2 * MS, 200 if not on else 20))  # 变之前还是旧状态
         frames.append((t + lat, 200 if on else 20))
+    if cut is not None:
+        frames = [f for f in frames if f[0] < cut]
+    return toggles, frames
+
+
+def no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def cli(toggles, frames):
+    """跑 analyze.py 的命令行，返回退出码和按严格 JSON 解析出来的结果（Infinity、NaN 解析失败是 None）。"""
+    with tempfile.TemporaryDirectory() as d:
+        probe_log, capture_log = os.path.join(d, "p.tsv"), os.path.join(d, "c.tsv")
+        with open(probe_log, "w") as f:
+            f.write("# probe timebase=1/1\n")
+            for i, (cal, on, t0) in enumerate(toggles):
+                f.write(f"{i}\t{'c' if cal else ''}{int(on)}\t{t0}\n")
+        with open(capture_log, "w") as f:
+            f.writelines(f"{shown}\t{luma}\n" for shown, luma in frames)
+        r = subprocess.run(
+            [sys.executable, "-I", analyze.__file__, probe_log, capture_log],
+            capture_output=True, text=True)
+    try:
+        result = json.loads(r.stdout.split("JSON ", 1)[1], parse_constant=no_constant)
+    except (IndexError, ValueError):
+        result = None
+    return r.returncode, result
+
+
+def synthetic():
+    # 10 次正式切换，延迟 10..19 ms，第 7 次（k = 11）画不出来。
+    toggles, frames = make(10, skip={11})
     r = analyze.analyze(1, toggles, frames)
     check(r["n"] == 9 and r["missed"] == 1, f"synthetic pairs 9 and misses 1: {r}")
+    check(r["outside_capture"] == 1, "the closing toggle is not counted")
     check(r["min"] == 10 and r["max"] == 19, "synthetic latencies are 10..19 ms")
     check(r["on_luma"] == 200 and r["off_luma"] == 20, "calibration levels")
     check(not r["valid"] and r["missed_ratio"] == 0.1, "10% missed is invalid")
@@ -55,18 +94,34 @@ def synthetic():
     check(analyze.pct_censored(lat, 1, 0.99) == 198, "0.5% missed: p99 still measured")
     # 200 次里 3 次 missed（1.5%）：下标 197 落进 missed，p99 是 null。
     check(analyze.pct_censored(list(range(1, 198)), 3, 0.99) is None, "1.5% missed: p99 is null")
-    with tempfile.TemporaryDirectory() as d:
-        probe_log, capture_log = os.path.join(d, "p.tsv"), os.path.join(d, "c.tsv")
-        with open(probe_log, "w") as f:
-            f.write("# probe timebase=1/1\n")
-            for i, (cal, on, t0) in enumerate(toggles):
-                f.write(f"{i}\t{'c' if cal else ''}{int(on)}\t{t0}\n")
-        with open(capture_log, "w") as f:
-            f.writelines(f"{shown}\t{luma}\n" for shown, luma in frames)
-        cli = subprocess.run(
-            [sys.executable, "-I", analyze.__file__, probe_log, capture_log],
-            capture_output=True, text=True)
-        check(cli.returncode == 3 and cli.stdout.startswith("JSON "), f"invalid run exits 3: {cli.returncode}")
+    code, out = cli(toggles, frames)
+    check(code == 3 and out is not None and not out["valid"], f"invalid run exits 3: {code}")
+
+    # 恰好 1%：还算有效，退出码 0。
+    code, out = cli(*make(100, skip={50}))
+    check(code == 0 and out is not None and out["valid"] and out["missed_ratio"] == 0.01,
+          f"exactly 1% missed is still valid: {code} {out and out['missed_ratio']}")
+
+    # 两次 missed，等的间隔不同（100、110 ms）：missed_gap_min 取小的。
+    r = analyze.analyze(1, *make(10, skip={7, 8}, gap=lambda k: 100 + 10 * (k % 2)))
+    check(r["missed"] == 2 and r["missed_gap_min"] == 100, f"missed_gap_min is the smallest gap: {r['missed_gap_min']}")
+
+    # 只有收尾那次画不出来：以前算成 missed、间隔是无穷大，输出 Infinity。
+    code, out = cli(*make(10, skip={15}))
+    check(code == 0 and out is not None and out["missed"] == 0, f"unseen closing toggle is not missed: {code} {out}")
+
+    # capture 比 probe 先停：k = 9 那次画出来以后就没有帧了。之后的切换不算 missed，算 outside_capture。
+    toggles, frames = make(10)
+    cut = toggles[9][2] + 20 * MS
+    code, out = cli(toggles, frames=[f for f in frames if f[0] < cut])
+    check(code == 0 and out is not None and out["missed"] == 0 and out["n"] == 4
+          and out["outside_capture"] == 7, f"toggles after capture stopped are outside: {code} {out}")
+
+    # 一次正式切换都没统计到：max、min 是 null（NaN 不是合法的 JSON），判无效。
+    code, out = cli(*make(0))
+    check(code == 3 and out is not None and out["max"] is None and out["n"] == 0,
+          f"no counted toggles: null max, invalid: {code} {out}")
+
     try:
         analyze.analyze(1, toggles, [(f, 100) for f, _ in frames])
         check(False, "flat luma is rejected")
