@@ -23,8 +23,11 @@ final class Runtime {
     var replyToTerminate: @MainActor (Bool) -> Void = {
         NSApp.reply(toApplicationShouldTerminate: $0)
     }
-    /// NEW_WINDOW 开的窗口建好、摆好以后显示出来。测试换成记录调用的闭包：自动测试不弹真窗口。
+    /// 把窗口带到前面、成为 key：NEW_WINDOW 开的窗口建好、摆好以后，pane 从别的窗口拖进来以后
+    /// （焦点跟着 pane 走）。测试换成记录调用的闭包：自动测试不弹真窗口。
     var present: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }
+    /// 正在拖 pane 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag）。
+    var paneDragSource: TerminalWindowController?
     /// kelp_window_new。测试换成返回 NULL 的，走建窗口失败那条路。
     static var windowNew:
         (kelp_app_t, UnsafePointer<kelp_window_config_s>, UnsafeMutableRawPointer) -> kelp_window_t? = {
@@ -102,6 +105,7 @@ final class Runtime {
     /// （没有时是最后一个）的右下方，显示，推标题栏几何和尺寸。Rust 在第一次 set_titlebar 时按
     /// seed 开 tab，不再调 kelp_app_start。
     func openNewWindow(seed: UInt64) {
+        // openWindow 里还有一层判断；这一层是提前返回，app 已经 shutdown 时不去算错开的来源。
         guard app != nil else { return }
         let from = (keyTerminal() ?? windows.last)?.window
         guard let controller = openWindow(contentSize: Self.defaultContentSize, seed: seed) else {
@@ -147,6 +151,7 @@ final class Runtime {
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
         settings.shutdown()
+        paneDragSource = nil
         for window in windows {
             window.detach()
         }
