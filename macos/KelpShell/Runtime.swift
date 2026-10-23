@@ -93,8 +93,12 @@ final class Runtime {
         kelp_app_start(app)
     }
 
+    /// tick 跑过的次数。测试用来等 Rust 安静下来、数空闲时醒了几次。
+    private(set) var ticks = 0
+
     func tick() {
         guard let app else { return }
+        ticks += 1
         var delay = 0.0
         let again = kelp_app_tick(app, &delay)
         context.driver?.schedule(after: again ? delay : nil)
