@@ -762,7 +762,7 @@ typedef struct {
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
 | 剪贴板 | 写走同步调用 `clipboard_write`（不是效果，§3.3 (e)）；读走同步查询 `clipboard_snapshot` 和三个 `clipboard_read_*` | | 读失败当空 |
 | 外部 | `OPEN_URL`、`REVEAL_FILE`、`OPEN_TEXT_EDITOR`、`OPEN_SETTINGS_WINDOW` | 路径或 URL | Rust 自己 spawn `open` |
-| Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`BELL`、`NOTIFY`（预留） | | |
+| Dock 和通知 | `DOCK_BADGE`、`REQUEST_ATTENTION`、`AGENT_NOTIFY`（窗口效果，ABI 14：tab、blocked 或 done、tab 标题，规则见 appcore `attention.rs`）、`BELL`、`NOTIFY`（预留） | | |
 | 退出 | `QUIT`（Rust 要求退出）、`REPLY_TERMINATE{ok}`（排队，回复 `applicationShouldTerminate`）、`ACTIVATE`（系统发起的退出要确认时把 app 带到前面） | | |
 
 所有效果都排队（§3.3）；表里标"排队"的几项是原来就排队的，第 7 步起其余的也一样。`REQUEST_FRAME` 例外，见下。
@@ -770,7 +770,7 @@ typedef struct {
 **app 的效果和窗口的效果**（第 0 阶段第 7.5 步）。Rust 侧是 `Effect::App(AppEffect)` 和 `Effect::Window(WindowId, WindowEffect)`：
 
 - 整个 app 的（C 侧 `win_ud` 是 NULL）：`QUIT`、`REPLY_TERMINATE`、`ACTIVATE`、`DOCK_BADGE`、`REQUEST_ATTENTION`、`OPEN_TEXT_EDITOR`、`OPEN_SETTINGS_WINDOW`；
-- 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`。前端找不到这个窗口（已经关了）时丢掉，记 debug；
+- 某个窗口上的（带这个窗口的 `win_ud`）：`SET_TITLE`、`TOGGLE_FULLSCREEN`、`SET_MIN_SIZE`、`SET_APPEARANCE`、`SET_BACKGROUND`、`SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP`、`TITLEBAR_PRESS`、`POPUP_MENU`、`SHOW_DIALOG`、`DISMISS_DIALOG`、`AGENT_NOTIFY`（点通知时要切到这个窗口的 tab）。前端找不到这个窗口（已经关了）时丢掉，记 debug；
 - 判断的原则：要落在某个窗口、视图上的（窗口属性、view 上的指针和输入法、挂在窗口上的 sheet 和菜单）是窗口的；作用于整个进程或别的窗口的（Dock、退出、前台、设置窗口、外部程序）是 app 的。表里预留的效果到实现时按这条归类；
 - sheet 的状态机（appcore `dialog::Effect`）交出来的事按这条转换：挂上、收起是窗口的，`ACTIVATE` 是 app 的（`EffectQueue::push_sheets`）；
 - `REQUEST_FRAME` 属于窗口，但不排进队列：Session 在每个窗口上记一个标志，一轮里请求多少次都只算一次。一次调用可能弄脏别的窗口（重载配置、换主题会让所有窗口都要重画），所以由 Session 给出"哪些窗口要画"：前端每次派发完调 `Session::take_frames_wanted(&mut Vec<WindowId>)`，取走所有窗口的标志（列表复用，稳态不分配）。winit 前端对列出的窗口 `request_redraw`；kelp-ffi 给每个列出的窗口合成一个 `REQUEST_FRAME`，带它的 `win_ud`。

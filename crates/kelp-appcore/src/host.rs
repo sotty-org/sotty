@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use kelp_core::Appearance;
 use kelp_render::ui::Rect;
 
+use crate::attention::Notice;
 use crate::chrome::TabPlacement;
 use crate::context_menu::Facts;
 use crate::dialog::{self, SheetSpec};
@@ -149,6 +150,13 @@ pub enum WindowEffect {
     /// 在这个 tab 上开始就地改名（Native；菜单的 Rename Tab）。结果经
     /// [`crate::session::Session::tab_renamed`] 回来。
     BeginTabRename(TabId),
+    /// agent 要用户处理或者做完了：发一条系统通知（什么时候发见 `attention.rs`）。`tab` 在这个
+    /// 窗口里，点通知时前端用它切过去；`title` 是 tab 的标题，不带 agent 的提示文字。
+    AgentNotify {
+        tab: TabId,
+        kind: Notice,
+        title: String,
+    },
     /// 关掉这个窗口：tab 已经关好，该问的也问过了。前端关窗，再
     /// [`crate::session::Session::detach_window`]。关最后一个窗口时发的是 [`AppEffect::Quit`]。
     Close,
@@ -333,6 +341,13 @@ impl std::fmt::Debug for WindowEffect {
                 f.debug_tuple("TabLayoutChanged").field(layout).finish()
             }
             Self::BeginTabRename(tab) => f.debug_tuple("BeginTabRename").field(tab).finish(),
+            // 标题可能带路径、主机名：只给字节数。
+            Self::AgentNotify { tab, kind, title } => f
+                .debug_struct("AgentNotify")
+                .field("tab", tab)
+                .field("kind", kind)
+                .field("title", &format_args!("<{} bytes>", title.len()))
+                .finish(),
         }
     }
 }

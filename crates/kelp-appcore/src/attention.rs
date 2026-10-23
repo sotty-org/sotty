@@ -13,6 +13,11 @@
 //! - 从 Done 直接变成的 Blocked 不算新的一次，不跳：Claude 一轮结束 60 秒后，idle_prompt 会把
 //!   Done 变成 Blocked(Question)，这不是新的事情。只有从别的状态进入 Blocked 才跳。角标照常数
 //!   （没读过的 Done 本来就算在里面）。
+//! - 系统通知（direction.md S3，kelp-f6 2026-10-23 定）：跳一下的同时发一条 Blocked 通知。另外
+//!   Done 也通知，规则对称：Kelp 在后台、pane 不在用户眼前、新变成 Done（上一轮 agent 不是
+//!   Done），在前台时变成的不补发；通知过之后要等用户看过这个 pane，下一次 Done 才通知。Done 的
+//!   这份"通知过"和 Blocked 的分开记：共用的话，没看过的 Done 会挡住之后新的一次 Blocked，"跳一下"
+//!   的行为就变了。
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -51,7 +56,16 @@ pub fn badge_label(count: usize) -> Option<String> {
     (count > 0).then(|| count.to_string())
 }
 
-/// 记着每个 tab（分屏时是每个 pane）跳过没有。
+/// 要通知用户的一件事（[`Attention::update`] 的结果）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// 新的一次 Blocked：跳一下，并发通知。
+    Blocked,
+    /// 新变成 Done：只发通知，不跳。
+    Done,
+}
+
+/// 记着每个 tab（分屏时是每个 pane）跳过、通知过没有。
 #[derive(Debug)]
 pub struct Attention<K = TabId> {
     tabs: HashMap<K, Mark>,
@@ -75,6 +89,10 @@ struct Mark {
     done: bool,
     /// 这一次 Blocked 已经处理过（跳过、在前台时出现，或者用户看到过）。
     handled: bool,
+    /// Done 的 `armed`：通知过之后、用户看到它之前为 false。
+    done_armed: bool,
+    /// 这一次 Done 已经处理过（通知过、在前台时出现，或者用户看到过）。
+    done_handled: bool,
 }
 
 impl Default for Mark {
@@ -84,15 +102,21 @@ impl Default for Mark {
             blocked: false,
             done: false,
             handled: false,
+            done_armed: true,
+            done_handled: false,
         }
     }
 }
 
 impl<K: Copy + Eq + Hash> Attention<K> {
-    /// 按 tab 现在的情况更新，返回这次要不要跳。`app_active` 为 false 表示 Kelp 在后台。
-    pub fn update(&mut self, tabs: &[TabView<K>], app_active: bool) -> bool {
+    /// 按 tab 现在的情况更新，返回这次要通知的：`(tab, 哪种)`，一个 tab 最多一项。有
+    /// [`Notice::Blocked`] 就要跳一下。`app_active` 为 false 表示 Kelp 在后台。
+    ///
+    /// 这里的 tab 在分屏时是 pane。调用方（`Session::sync_attention`）同一批里一个 tab 只发一条，
+    /// Blocked 优先：被压掉的那个 pane 的 Done 在这里已经算通知过了，要等用户看过它才会再发。
+    pub fn update(&mut self, tabs: &[TabView<K>], app_active: bool) -> Vec<(K, Notice)> {
         self.tabs.retain(|id, _| tabs.iter().any(|t| t.tab == *id));
-        let mut bounce = false;
+        let mut notices = Vec::new();
         for t in tabs {
             let mark = self.tabs.entry(t.tab).or_default();
             let blocked = matches!(t.status, Some(TabStatus::Blocked(_)));
@@ -101,25 +125,37 @@ impl<K: Copy + Eq + Hash> Attention<K> {
                 // 不只 Claude Code（kelp-f6 定的，用户可以推翻，见 kelp-shell.md §7 第 15 项）。
                 mark.handled = mark.done;
             }
+            if t.agent_done && !mark.done {
+                mark.done_handled = false;
+            }
             mark.blocked = blocked;
             mark.done = t.agent_done;
             if t.visible {
-                // 用户看到了：下一次 Blocked 可以再跳；正在 Blocked 的这一次算处理过。
+                // 用户看到了：下一次 Blocked、Done 可以再通知；正在的这一次算处理过。
                 mark.armed = true;
+                mark.done_armed = true;
                 mark.handled |= blocked;
+                mark.done_handled |= t.agent_done;
                 continue;
             }
-            if !blocked || mark.handled {
-                continue;
+            // Kelp 在前台时变成的：角标、tab 上的状态已经能看到，之后转到后台也不补发。
+            if blocked && !mark.handled {
+                mark.handled = true;
+                if !app_active && mark.armed {
+                    mark.armed = false;
+                    notices.push((t.tab, Notice::Blocked));
+                    continue;
+                }
             }
-            // Kelp 在前台时变成的 Blocked：角标已经能看到，之后转到后台也不补跳。
-            mark.handled = true;
-            if !app_active && mark.armed {
-                bounce = true;
-                mark.armed = false;
+            if t.agent_done && !mark.done_handled {
+                mark.done_handled = true;
+                if !app_active && mark.done_armed {
+                    mark.done_armed = false;
+                    notices.push((t.tab, Notice::Done));
+                }
             }
         }
-        bounce
+        notices
     }
 }
 
@@ -190,6 +226,11 @@ mod tests {
         }
     }
 
+    /// 这次要不要跳（有 Blocked 通知）。
+    fn bounced(notices: Vec<(TabId, Notice)>) -> bool {
+        notices.iter().any(|&(_, n)| n == Notice::Blocked)
+    }
+
     /// 分屏的 tab：有一个 pane 要算就算这个 tab，两个都要算也只算一次。Error 和没看过的 Done
     /// 在同一个 tab 里时也算（不能只看汇总出来的那一个状态）。
     #[test]
@@ -249,38 +290,38 @@ mod tests {
         let mut a = Attention::default();
         // Kelp 在前台：后台 tab 变 Blocked，不跳。
         w.blocked(1);
-        assert!(!a.update(&w.views(), true));
+        assert!(!bounced(a.update(&w.views(), true)));
         // 转到后台：前台时就有的那次 Blocked 不补跳。同一次 Blocked 里再来信号（agent 的
         // since 会变，状态还是 Blocked）也不算新的一次。
         w.focused = false;
-        assert!(!a.update(&w.views(), false));
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
+        assert!(!bounced(a.update(&w.views(), false)));
         // 在后台新进入 Blocked：跳一次，之后不再跳。
         w.set(1, Some(TabStatus::Working));
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         w.blocked(1);
-        assert!(a.update(&w.views(), false));
-        assert!(!a.update(&w.views(), false));
+        assert!(bounced(a.update(&w.views(), false)));
+        assert!(!bounced(a.update(&w.views(), false)));
         // 没看过之前又进了一次 Blocked：不跳。
         w.set(1, Some(TabStatus::Working));
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         w.blocked(1);
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         // 回来看了这个 tab，再切走、转后台：还是同一次 Blocked，不跳。
         w.focused = true;
         w.active = 1;
-        assert!(!a.update(&w.views(), true));
+        assert!(!bounced(a.update(&w.views(), true)));
         w.active = 0;
         w.focused = false;
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         // 看过之后新的一次 Blocked：跳。
         w.set(1, None);
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         w.blocked(1);
-        assert!(a.update(&w.views(), false));
+        assert!(bounced(a.update(&w.views(), false)));
         // Done 不跳。
         w.set(0, Some(TabStatus::Done));
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
     }
 
     #[test]
@@ -290,21 +331,21 @@ mod tests {
         w.focused = false;
         // Claude 一轮结束（Done，没读），60 秒后 idle_prompt 变成 Blocked(Question)：不跳。
         w.set(1, Some(TabStatus::Done));
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         w.blocked(1);
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         assert_eq!(w.count(), 1, "the badge still counts it");
         // 读过的 Done（显示为 None，agent 仍是 Done）也一样。
         w.set(1, None);
         w.done[1] = true;
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         w.blocked(1);
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         // 用户回了一句、Claude 又开始干活，之后要权限：这是新的一次，跳。
         w.set(1, Some(TabStatus::Working));
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         w.blocked(1);
-        assert!(a.update(&w.views(), false));
+        assert!(bounced(a.update(&w.views(), false)));
     }
 
     #[test]
@@ -314,10 +355,82 @@ mod tests {
         w.focused = false;
         w.blocked(0);
         assert_eq!(w.count(), 1);
-        assert!(a.update(&w.views(), false));
+        assert!(bounced(a.update(&w.views(), false)));
         // 关掉 tab 后记录也清掉；同一个 id 不会复用，所以只是不留垃圾。
         w.close(0);
-        assert!(!a.update(&w.views(), false));
+        assert!(!bounced(a.update(&w.views(), false)));
         assert!(a.tabs.is_empty());
+    }
+
+    /// Blocked 的通知和跳一下是同一件事，带着是哪个 tab。
+    #[test]
+    fn a_new_blocked_notifies_the_tab_it_bounces_for() {
+        let mut w = World::new(3);
+        let mut a = Attention::default();
+        w.focused = false;
+        w.blocked(2);
+        assert_eq!(a.update(&w.views(), false), [(w.ids[2], Notice::Blocked)]);
+        assert_eq!(a.update(&w.views(), false), []);
+    }
+
+    #[test]
+    fn done_notifies_once_until_seen() {
+        let mut w = World::new(2);
+        let mut a = Attention::default();
+        // Kelp 在前台时变成的 Done：不通知，转到后台也不补发。
+        w.set(1, Some(TabStatus::Working));
+        assert_eq!(a.update(&w.views(), true), []);
+        w.set(1, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), true), []);
+        w.focused = false;
+        assert_eq!(a.update(&w.views(), false), []);
+        // 在后台新变成 Done：通知一次，只通知（不跳），之后不再通知。
+        w.set(1, Some(TabStatus::Working));
+        assert_eq!(a.update(&w.views(), false), []);
+        w.set(1, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Done)]);
+        assert_eq!(a.update(&w.views(), false), []);
+        // 没看过之前又做完一轮：不通知。
+        w.set(1, Some(TabStatus::Working));
+        assert_eq!(a.update(&w.views(), false), []);
+        w.set(1, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), false), []);
+        // 回来看了，再切走、转后台：还是同一次 Done，不通知。
+        w.focused = true;
+        w.active = 1;
+        assert_eq!(a.update(&w.views(), true), []);
+        w.active = 0;
+        w.focused = false;
+        assert_eq!(a.update(&w.views(), false), []);
+        // 看过之后新的一次 Done：通知。
+        w.set(1, Some(TabStatus::Working));
+        assert_eq!(a.update(&w.views(), false), []);
+        w.set(1, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Done)]);
+    }
+
+    /// Done 和 Blocked 各记各的"通知过"（kelp-f6 2026-10-23 定）：Blocked 通知过、没去看，
+    /// 之后做完了照样通知 Done；没看过的 Done 也不挡之后新的一次 Blocked。
+    #[test]
+    fn done_and_blocked_are_armed_separately() {
+        let mut w = World::new(2);
+        let mut a = Attention::default();
+        w.focused = false;
+        w.blocked(1);
+        assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Blocked)]);
+        w.set(1, Some(TabStatus::Working));
+        assert_eq!(a.update(&w.views(), false), []);
+        w.set(1, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Done)]);
+
+        let mut w = World::new(2);
+        let mut a = Attention::default();
+        w.focused = false;
+        w.set(1, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Done)]);
+        w.set(1, Some(TabStatus::Working));
+        assert_eq!(a.update(&w.views(), false), []);
+        w.blocked(1);
+        assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Blocked)]);
     }
 }
