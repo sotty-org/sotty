@@ -1527,6 +1527,8 @@ impl Session {
     /// 把 `pane` 从它的 tab 里拆出来，成为 `dst` 里的新 tab：插在第 `index` 个 tab 前面，超出时
     /// 放到最后；新 tab 成为活动 tab，焦点在这个 pane 上（kelp.h 的 kelp_pane_move_to_tab）。
     /// 它是它的 tab 里唯一的 pane 时，整个 tab 挪过去（[`Session::move_tab`]，index 的算法一样）。
+    /// 拆出来的 pane 不带走 tab 起的名字（两个 tab 同名容易认错），新 tab 用自动标题；整个 tab
+    /// 挪过去时还是同一个 tab，名字留着。
     ///
     /// PTY 不重启：[`Panes::close`] 把 pane 交回来，再放进新 tab。原来的 tab 照关 pane 的规矩
     /// 处理：焦点交给相邻的 pane，组字、手势、针对它的确认、拖着的分隔线结束掉。
@@ -1568,9 +1570,10 @@ impl Session {
         {
             self.end_split_drag(src);
         }
-        let (_, Some(moved)) = self.panes.close(pane) else {
+        let (_, Some(mut moved)) = self.panes.close(pane) else {
             return;
         };
+        moved.set_custom_title(None);
         // 同一个窗口里从活动 tab 拆出来时，原来的 tab 接着就退到后面：不给接过焦点的 pane 报
         // 获得焦点（Pane::focus 每次都报给程序，不看状态），切 tab 时也不报它失去焦点。
         let stays_in_front = src != dst || !was_active;
@@ -15572,5 +15575,32 @@ mod tests {
         let seen = effects(&mut h.app);
         assert!(seen.iter().any(|e| e.contains("BeginPaneDrag")), "{seen:?}");
         assert!(format!("{:?}", ws_mut(&mut h.app).clicks).contains("None"));
+    }
+
+    /// 拆出来的 pane 不带走 tab 起的名字，留下的 pane 还叫原来的名字；整个 tab 挪过去时名字
+    /// 留着。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_pane_moved_out_drops_the_tab_name() {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        let (a, b, c) = split_tab_then_another(&mut h);
+        h.app.rename_tab(a.tab, Some("work"));
+        h.app.rename_tab(c.tab, Some("logs"));
+        h.app.perform(WIN, Action::MovePaneToNewTab);
+        let title = |h: &Offscreen, pane| {
+            h.app
+                .panes
+                .get(pane)
+                .unwrap()
+                .custom_title()
+                .map(str::to_owned)
+        };
+        assert_eq!(title(&h, b.pane), None);
+        assert_eq!(title(&h, a.pane).as_deref(), Some("work"));
+
+        h.app.move_pane_to_tab(WIN, c.pane, 0);
+        assert_eq!(h.app.panes.tab_of(c.pane), Some(c.tab));
+        assert_eq!(title(&h, c.pane).as_deref(), Some("logs"));
     }
 }
