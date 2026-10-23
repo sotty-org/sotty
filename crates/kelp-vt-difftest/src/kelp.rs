@@ -20,6 +20,7 @@ pub struct Kelp {
 
 impl Kelp {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Self {
+        crate::watchdog::register();
         let config = TermConfig {
             size: GridSize {
                 cols,
@@ -204,6 +205,14 @@ fn line(row: &kelp_core::Row) -> Line {
     }
 }
 
+/// 内部约定检查（[`Terminal::check_invariants`]）要不要扫空闲槽位：默认不扫，设了
+/// `KELP_DIFFTEST_FREE_SLOTS`（任何值）就每次都扫。这一项要扫几乎整页（每页预分配约 6 万格），每次都扫
+/// 时整个 difftest（debug）从约 60 s 涨到约 140 s；页的单元测试本来就查它。
+fn free_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KELP_DIFFTEST_FREE_SLOTS").is_some())
+}
+
 impl Reference for Kelp {
     fn name(&self) -> &'static str {
         "kelp"
@@ -224,9 +233,12 @@ impl Reference for Kelp {
             cell_width_px: 8,
             cell_height_px: 16,
         });
+        self.term.check_invariants(free_slots());
     }
 
     fn dump(&mut self) -> Dump {
+        // 看不见的错（旁表的孤儿项、丢了行标志）比屏幕内容查不出来，每次比较之前查一遍内部约定。
+        self.term.check_invariants(free_slots());
         // 屏幕状态从只读的整份快照取：DEC 2026 期间增量快照会停住，但终端状态照常前进。
         let mut fresh = RenderSnapshot::default();
         self.term.snapshot_full(&mut fresh);

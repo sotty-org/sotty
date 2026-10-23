@@ -246,6 +246,7 @@ fn random(seed: u64, extra: Extra) {
     let (mut kept, mut ed3_hits, mut kept_out, mut would_keep) = (0, 0, 0, 0);
     // 最后 1000 例主屏没有 scrollback（上限 0）：排在后面，前 3000 例的随机序列不变。
     for i in 0..4000 {
+        kelp_vt_difftest::watchdog::case(seed, i);
         let none = i >= 3000;
         let (cols, rows) = (2 + rng.below(30) as u16, 1 + rng.below(10) as u16);
         let first = input(&mut rng, extra == Extra::Protect);

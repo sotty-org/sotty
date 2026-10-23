@@ -676,9 +676,15 @@ impl PageList {
 
     #[cfg(test)]
     pub(crate) fn check(&self) {
+        self.check_with(true);
+    }
+
+    /// 同 [`PageList::check`]，`free_slots` 见 [`Page::check_with`]。
+    #[cfg(any(test, feature = "invariants"))]
+    pub(crate) fn check_with(&self, free_slots: bool) {
         let mut total = 0;
         for p in &self.pages {
-            p.check();
+            p.check_with(free_slots);
             total += p.rows.len();
         }
         assert_eq!(total, self.total_rows, "total_rows 不对");

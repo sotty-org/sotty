@@ -140,8 +140,76 @@
   - 这样每个 vsync 最多画一帧，空闲时 display link 暂停，功耗和现在一样。
 - **阶段安排**：
   - 第 1 阶段先不用 display link。`REQUEST_FRAME` 时 Swift 在下一轮 run loop 调 `kelp_window_frame`，行为和现在一样。
-  - display link 作为第 1 阶段之后的独立任务（归 kelp-render，也就是我），在安静窗口量过再默认开启。
+  - 1b（kelp-b1，dev/kelp-display-link）接上了 display link（`macos/KelpShell/FrameLink.swift`）。现在默认开，`defaults write <bundle id> KelpDisplayLink -bool NO` 或启动参数 `-KelpDisplayLink NO` 切回去。默认用哪条路**待定**，见 §1.2.1。
+- **为什么用 `NSView.displayLink`，不用 CVDisplayLink**：
+  - 【事实】SDK 的 `CVDisplayLink.h` 整段标了 `API_DEPRECATED(... macos(10.4, 15.0))`，替代品就是 `NSView`/`NSWindow`/`NSScreen` 的 `displayLink(target:selector:)`；
+  - 【事实】CVDisplayLink 的回调在它自己的线程上，Kelp 在主线程画，还得再跳一次；`NSView.displayLink` 的回调直接在主 run loop 上；
+  - 【事实】`NSView.h`：view 隐藏或者不在任何屏幕上时不回调，窗口被遮住、最小化时自然停；view 换屏时跟着换（"in-sync with the display the view is on"）；
+  - 部署目标是 macOS 14.0，正好够用。
+- **怎么启停**（`FrameLink`）：
+  - 建好先暂停，加进主 run loop 的 common modes：live resize（eventTracking）、sheet 和退出确认（modalPanel）期间照样出帧（`FrameLinkTests` 用 `NSScreen.displayLink` 在这几个 mode 下实测，不开窗口）。
+  - `REQUEST_FRAME` 时 resume；每个 vsync 调一次 `kelp_window_frame(win, targetTimestamp)`，返回 false 就暂停。
+  - `kelp_window_frame` 里 Rust 可能派发效果，回调里又来 `REQUEST_FRAME`（resume）然后才返回 false：这次请求不能丢，所以只在"这一帧之后没人再要"时暂停（`testARequestDuringTheFrameIsKept`）。
+  - CADisplayLink 强引用 target，target 是一个弱引用回来的小对象；关窗时先停掉 display link 再 `kelp_window_free`。
 - **ProMotion**【待验证】：120 Hz 屏上可以用 `preferredFrameRateRange` 明确请求刷新率，要实机看。
+
+#### 1.2.1 默认开不开：真窗口测量（2026-10-23）
+
+结论：**待定**。kelp-f6 先定过"默认 run loop + `desired_maximum_frame_latency` 2"，后来撤回（2026-10-23）：当时只看了打字延迟一项。还缺下面几项，齐了以后几个方案放在一起比，交给用户定：
+- ghostty 默认跟 vsync 的理由（kernel panic、DisplayLink 外接屏）和它对我们适不适用，见本节末尾"ghostty 的 window-vsync"；
+- ghostty 式的"只在有变化时才跑 display link"，加上"空闲时回显马上画"的混合方案；
+- 空闲 CPU（显示器亮着和睡着分开比，加一个对照组）；
+- 内存：每遍的 phys_footprint，frame latency 1 和 2 差的那块 drawable；
+- GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（ghostty #14068 的教训：每次唤醒画一帧比跟 vsync 费 GPU）；
+- 和 Ghostty 并排比：同一台机器、同一份时间表，Ghostty 作对照组（docs/design/direction.md §4）。winit 版已经退休（2026-10-23 用户定），下面表里 winit 那一遍只是历史记录；
+- link 模式 cat 段每秒 6 千到 2.9 万次 tick，修掉以后再量一次（下面的推断）；
+- 这次只覆盖了一种情形：只在 120 Hz 的外接屏上、只在接电源时量过；窗口不是 key、不在前台（cat 段最忙的线程 PRI 31，前台 app 是 47）。60 Hz 内建屏、电池、前台窗口都没量。
+
+【实测】`experiments/frame-bench/run.sh run`，main 3817aab1，release 带 `frame-stats`，17:40–17:51。
+- 内容：winit 1 遍；Swift 两种画法（link、runloop）× frame latency 1、2，各 3 遍，三轮里轮换顺序，共 13 遍。
+- 每遍约 51 秒：空闲 25 秒（只算后 15 秒）、提示符上打 60 个键、cat 12 秒期间每 100 ms 一个键。
+- 条件：13 遍都接电源，Low Power Mode 关；窗口在 120 Hz 的外接屏上（1 个刷新间隔 8.33 ms）；Swift 窗口全程只是 visible（没成为 key，也没被遮住）。
+- 线程优先级（`ps -M`）：主线程都是 46，cat 段最忙的线程（约 87% CPU）都是 31，winit 也一样。
+- 开关核对（`run.sh` 每遍都做）：runloop 的 6 遍没有一帧带 slack，link 的 6 遍每帧都带；12 个日志都有和配置一致的 `frame latency N`。
+- 每遍开跑时的 1 分钟 loadavg：只有 winit（3.75）和 runloop fl1 第 1 遍（3.91）低于 4，其余 11 遍在 4.02–8.67 之间（link fl2 第 3 遍 7.54，runloop fl2 第 3 遍 8.67）。按 README.md 的规则（≥ 4 记作待定），这 11 遍都是**待定**，下面表里标 \*。当时 `run.sh` 只在第一遍之前等 loadavg < 4，现在每遍之前都等。中途共享锁被别的会话误删（README.md），后几遍可能有别的重活。这组数字要在约好的测量时段里重量。
+
+提示符上打字，按键到上屏 p50 / p90（ms），每格是三遍：
+
+| 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | 画一帧 p50（ms） |
+|---|---|---|---|---|
+| runloop，fl 2 | 0.62 / 1.16 \* | 0.49 / 0.90 \* | 0.49 / 0.88 \* | 0.22–0.25 |
+| runloop，fl 1 | 6.94 / 9.83 | 6.00 / 9.38 \* | 7.19 / 10.56 \* | 0.77–1.75（p99 10.6–16.1） |
+| link，fl 2 | 4.68 / 8.65 \* | 6.19 / 8.93 \* | 5.18 / 8.60 \* | 0.33–0.38 |
+| link，fl 1 | 4.94 / 8.28 \* | 4.92 / 8.78 \* | 5.46 / 9.22 \* | 0.31–0.39 |
+| winit（参照，1 遍） | 0.51 / 0.99 | | | 0.23 |
+
+- 门槛（kelp-f6 定）：Swift 提示符打字的 p50 不比 winit 慢 1 ms 以上。只有 runloop + fl 2 过。
+- link 慢的原因：画好的帧要等 vsync，slack p50 6.1–8.0 ms，和"平均等半个到一个刷新间隔"对得上；画一帧本身只要 0.3–0.4 ms。
+- runloop + fl 1 慢的原因【推断】：`desired_maximum_frame_latency` 1 时，取下一块 drawable 要等上一帧显示出来，阻塞在主线程上。画一帧的 p99 到了 10–16 ms，和这个对得上。
+- 空闲 15 秒：13 遍都是 0 帧，CPU 不超过 0.01%，中断唤醒每秒 0.4–0.5 次。
+
+cat 期间打字，按键到上屏 p50 / p90（ms），以及 cat 段的 CPU 和 tick：
+
+| 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | CPU | tick/秒 |
+|---|---|---|---|---|---|
+| runloop，fl 2 | 11.36 / 17.57 \* | 7.84 / 18.23 \* | 12.47 / 16.70 \* | 93–95% | 114–119 |
+| runloop，fl 1 | 14.01 / 18.36 | 13.54 / 16.73 \* | 12.05 / 17.01 \* | 88–91% | 112–116 |
+| link，fl 2 | 8.93 / 8.98 \* | 14.00 / 14.06 \* | 11.96 / 31.98 \* | 109–116% | 23250–28768 |
+| link，fl 1 | 7.54 / 16.65 \* | 11.47 / 13.26 \* | 16.61 / 42.59 \* | 97–103% | 6172–18092 |
+| winit（参照，1 遍） | 5.75 / 8.75 | | | 93% | 116 |
+
+- 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】。winit 退休以后不再补，下次改成 3 遍 Ghostty 和 3 遍 runloop fl 2。
+- link 的 tick 每秒 6 千到 2.9 万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。要修（kelp-b1，dev/kelp-wakeup-gate）。
+
+ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
+- 【事实】`Config.zig` 的说明："out-of-sync rendering on macOS can cause kernel panics (macOS 14.4+) and performance issues for external displays over some hardware such as DisplayLink"。出处是 PR #1763（2024-05-14，"config: default window-vsync to true"），正文写 "Fixes #1409, Fixes macOS 14.4,14.5 kernel panics"。
+- 【事实】#1409 是 DisplayLink 扩展坞（USB 虚拟显示）上的外接屏输入卡顿 100–200 ms。有用户 2024-05-08 回报打开 `window-vsync` 以后不卡了。2025-03 另一位用户在 macOS 15.3.2 上说，vsync 开、关都卡几十到上百毫秒，iTerm 和系统自带的 Terminal 也一样，他归因于 DisplayLink 本身（它靠录屏把像素经 USB 送出去）。kernel panic 那一半没有找到 issue、discussion 或者 panic 日志，只有 PR 正文这一句。【未核实】
+- 【事实】当时（PR #1763 合并时的 `renderer/Metal.zig:484`）`window-vsync` 关掉的意思是 `CAMetalLayer.displaySyncEnabled = false`：present 不等显示器刷新（会撕裂），渲染线程每次唤醒就画。打开时由 CVDisplayLink 触发画帧。
+- 【事实】我们没有关 display sync：kelp-render 用 `PresentMode::Fifo`（`renderer.rs:368`），wgpu-hal 30.0.1 对 Fifo 设 `displaySyncEnabled = true`（`metal/surface.rs:261`），`nextDrawable` 按刷新放行。runloop 那条路只是不等 display link 回调就开画，present 照样跟 vsync。
+- 【推断】所以那条警告说的"不同步渲染"（关掉 display sync、立即 present）和我们的 runloop + Fifo 不是一回事。DisplayLink 扩展坞上的表现和 kernel panic 都没有在我们这边验证过，手头也没有这种扩展坞。
+- 【事实】ghostty 现在（本地 765ea37a）已经不用 CAMetalLayer present 了，改成画进 IOSurface、再设 `CALayer.contents`（`renderer/metal/IOSurfaceLayer.zig`）。`window-vsync` 只决定有没有 CVDisplayLink。2026-08 起 display link 只在"可见、并且有 cell 变化或动画"时跑，空闲时停掉（#14035，`generic.zig` 的 `syncDisplayLink`）。#14068 又让没焦点的窗口有变化时也跟 vsync：原来没焦点的窗口每次 PTY 唤醒都画一帧，一阵输出就是一串 Metal 提交，比跟 vsync 的更费 GPU。
+
+第一次测量（同一天，204b4897，各 2 遍）作废：`-KelpDisplayLink NO` 是字符串，当时的代码用 `as? Bool` 读不出来，落到默认的开，标成 runloop 的两遍其实也在跟 vsync。那次得出的"display link 在 cat 期间 p90 好 17–25 ms"不成立，4 遍其实是同一配置，差别全是遍与遍之间的波动（README.md）。
 
 ### 1.3 文字
 
@@ -605,7 +673,12 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `agent_timers`（补探测、补算后备标题、融合窗口到点）：比较醒来时刻之前一刻和现在画出来的 agent 部分，变了才重画。补算的标题变了由 `title_changed` 自己重画。
     - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
     - 【推断】winit 前端里，动画的那一帧以前在 `new_events` 里就请求，现在要等同一轮的 `about_to_wait` 里 `tick` 返回 `Wake::Now` 才请求。都在同一轮事件循环里，应该看不出差别，没有实测。
-  - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
+  - **返回值**（1b 定，kelp-99、kelp-f6 同意）：true 表示"下一个 vsync 还要画"，只包括逐帧要画的事：侧栏滑动和拖到待收起时的跟随、失败帧的前 3 次立即重试（`FrameRetry`）、玻璃切换 opaque 时那一帧的 hold。
+    - 自己有节拍的事不并进来，照旧走 `kelp_app_tick` 给的定时，到点发 `REQUEST_FRAME`：tab 上的 spinner（【事实】`SPINNER_FPS` 是 8，跟着 120 Hz 的 vsync 画就是白画 15 倍）、光标闪烁、自动滚动、滚动条隐藏、退避以后的重试（`retry.at`）。
+    - 实现：`kelp_window_frame` 在 `call_window` 的闭包里先 `Session::frame`，再 `Session::take_frame_wanted(win)` 取走这个窗口的标志当返回值。必须在闭包里、`settle` 之前取：`settle` 的 flush 最后会把留着的标志合成 `REQUEST_FRAME`（`ffi::the_display_link_draws_on_while_the_sidebar_slides` 断言返回 true 的那一帧之后不再收到 `REQUEST_FRAME`）。
+    - 派发效果时嵌套的调用又要了帧的话，照样会发 `REQUEST_FRAME`，Swift 当成"确保在跑"，不会在同一个 vsync 里多画一帧。
+    - winit 前端不变：`Session::frame` 签名没改，它照旧用 `take_frames_wanted`。
+    - `target_ts` 现在只给测量用（`frame-stats` 记 slack）。侧栏动画以后可以按它取相位，这次没做。
 - **resize**（2026-10-22 kelp-b1 和 kelp-99 对齐）：
   - Swift 的 TerminalView 在 `setFrameSize:` 里先调 super，再调 `kelp_window_resize(win, bounds 宽, bounds 高, backingScaleFactor)`；也可以照 winit 用 frame-changed 通知（【事实】winit 0.30 在 `NSViewFrameDidChangeNotification` 的 `frameDidChange:` 里发 `Resized`），两种都在同一个调用栈里。scale 变了（`viewDidChangeBackingProperties`）也调它。
   - kelp-ffi 只转给 `Session::resize_view`：按 scale 把点换成像素，取整和 winit 一样四舍五入；scale 变了先换 scale；再走 `Session::resized`，**当场画好这一帧**。所以之后**不要再调** `kelp_window_frame`，否则每一步 live resize 画两帧，present 走事务时每帧都要等。换 scale 时也只画一帧（`session::tests::resize_view_draws_one_frame_at_the_rounded_size`）。
@@ -618,7 +691,11 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
   - **要带 display handle**：`GpuContext` 的 instance 建的时候没有 display handle，wgpu 30 在两边都没有时拒绝建 surface（`MissingDisplayHandle`，wgpu-core 30.0.1 `instance.rs:219`），app 一启动就退出。winit 前端用 `kelp_appcore::window::surface_target`（`from_display_and_window`）；Swift 外壳自己拼 `RawHandle` 时给 `raw_display_handle: Some(RawDisplayHandle::AppKit(..))`，照 kelp-render `tests/surface_view.rs:129`。`Session::attach_window` 收到没有 display handle 的 `RawHandle` 时当场报错，说明该怎么改。【事实】d2127225 把前端改成 `from_window`（不带 display handle）以后出过这个问题，7745664b 修的；测试不开真实窗口，当时没有抓到，现在 `window::tests` 和 `session::tests` 各有一条测试。
   - 第 1 阶段传 NSView，并且 TerminalView 用默认的 layer-backed NSView：不重写 `makeBackingLayer`，也不自己设 `layer`。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
-  - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
+  - 1b 起，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，传 layer 指针（`KELP_SURFACE_CA_METAL_LAYER`）：
+    - `contentsScale` 由 Swift 设：建 view 时设一次，之后在 `viewDidChangeBackingProperties` 里、调 `kelp_window_resize` 之前设（`TerminalViewTests.testTheBackingLayerIsAMetalLayerAtTheWindowScale`）；
+    - `drawableSize`、`contentsGravity`（topLeft）、改尺寸期间的 `presentsWithTransaction` 照旧由 Rust 在 configure 和 resize 里设（`gpu/layer.rs`），和 NSView 那条路一样；
+    - view 设 `layerContentsRedrawPolicy = .never`（内容全由 Metal 画）、`layerContentsPlacement = .topLeft`（和 contentsGravity 一致）；
+    - 【待验证，手动】拖边缘不拉伸、不抖、不落后，并进 §5.2 的验收。
   - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`crates/kelp-render/tests/it/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
 - **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Kelp 在主线程渲染，用不上。
 
@@ -1152,6 +1229,28 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - **不开窗口的约束**：
   - 窗口只建不显示，activationPolicy 设成 Prohibited；
   - 用合成的 NSEvent 直接调自己的 view，不注入系统事件。这和 spike、keylat 的做法一样，符合 AGENTS.md。
+  - 会显示东西、抢焦点、开别的 app、等真的鼠标的调用，默认实现要么在窗口不显示时什么也不做，要么在测试建 Runtime 的地方统一换掉（`KelpShellTests/TestSafety.swift` 的 `Runtime.silenceForTests`，`RuntimeTests.open` 和 `SettingsTests.runtime` 都调）。起因：2026-10-23 一个用例走到了真的 `beginDraggingSession`，xctest 停在 `NSCoreDragManager _dragUntilMouseUp` 里等真的鼠标松开，停了 3 个小时（kelp-e2）。清单（2026-10-23）：
+    | 调用 | 在哪 | 测试里怎么挡 |
+    |---|---|---|
+    | `beginDraggingSession`（拖 pane） | `TerminalWindowController.beginDraggingSession`（PaneDrag.swift） | view 不在显示着的窗口里时返回 false，不调真的 `openDraggingSession`（`TestSafetyTests`，变异过）；用到的用例另外换成记录的 |
+    | `performDrag`（拖窗口，tab 条） | `TabStrip.dragWindow` | 窗口不显示时不拖；`TabStripTests` 换成记录的 |
+    | `performDrag`、`zoom`、`miniaturize`（Drawn 的标题栏） | `TerminalWindowController.titlebarPress` | 窗口不显示时不做；测试里 `NSApp.currentEvent` 本来也是 nil |
+    | 右键菜单 `popUp` | `TerminalWindowController.popUpMenu` | 窗口不显示时不弹；`ContextMenuTests` 不调 popUp |
+    | sheet（`beginSheetModal`） | `DialogPresenter` | 已有：窗口不显示时不挂，当场回报（`DialogTests`） |
+    | `makeKeyAndOrderFront`（新窗口、pane 或 tab 拖进来） | `Runtime.present` | `silenceForTests` 换掉；要断言的用例换成记录的 |
+    | `NSApp.activate`（ACTIVATE） | `Runtime.activate` | `silenceForTests` 换掉 |
+    | `requestUserAttention`（REQUEST_ATTENTION） | `Runtime.requestAttention` | `silenceForTests` 换掉 |
+    | 用文本编辑器打开文件（OPEN_TEXT_EDITOR） | `Runtime.openTextEditor` | `silenceForTests` 换掉 |
+    | 设置窗口 `makeKeyAndOrderFront` | `SettingsWindowController.showsWindow` | `silenceForTests` 设成 false |
+    | `NSApp.terminate`（QUIT） | `Runtime.terminate` | 不换：退出的是 xctest 自己，不碰用户；用到的用例换成记录的 |
+    | 切全屏 `toggleFullScreen`（TOGGLE_FULLSCREEN） | `TerminalWindowController.handle(effect:)` | 窗口不显示时不切（会把窗口显示出来、进全屏 Space）；不做变异，去掉就会真的切 |
+    | 用户的剪贴板（`NSPasteboard.general`，host 的剪贴板回调） | `Clipboard.host` | `silenceForTests` 换成整个测试 bundle 共用的一块唯一名字的剪贴板，bundle 跑完 `releaseGlobally`（`RuntimeTests.testCopyingInATestLeavesTheUsersClipboardAlone` 经真库复制，断言 general 的 changeCount 不变） |
+    | `NSOpenPanel`（导入配色） | `SettingsImportPage.chooseFile` | SwiftUI 按钮，测试按不到；没有测试走到 |
+    | 在 Finder 里显示（`activateFileViewerSelecting`，导入配色以后的 Reveal） | `SettingsModel.reveal` | SwiftUI 按钮，测试按不到；没有测试走到 |
+    | `runModal`、`makeKeyAndOrderFront`、`activate`（启动、ABI 不符） | `AppDelegate` | 测试 bundle 不建 AppDelegate（不设 TEST_HOST） |
+    | 拖 split view 的分隔条（`NSSplitView.mouseDown` 的跟踪循环） | `NativeChromeTests` | 先把拖动和松开投递进本进程的事件队列，跟踪循环取到松开就返回 |
+  - xctest 跑过 10 分钟（`KELP_XCTEST_LIMIT` 秒）就由 `scripts/xctest-watchdog.sh` sample 主线程（全文在 `$target/xcode/xctest-sample.txt`，主线程最深的 40 行打印出来）再停掉。只看这次 xcodebuild 自己起的 xctest。
+  - DerivedData 和 xcresult 都在 `$target/xcode` 下（`-derivedDataPath`、`-resultBundlePath`），不写 `~/Library/Developer/Xcode/DerivedData`。自己写的脚本用 `test-without-building -xctestrun` 时也要带上这两个参数：不带的话每跑一次都在 `~/Library` 里留一个约 74M 的 xcresult（【实测】2026-10-23，删掉的 211 个 `Kelp-*` 里有这样来的）。
 - **测试链接什么**：链接真的 `libkelp_ffi.a`。渲染可以用一个不挂在窗口上的 CAMetalLayer：wgpu 只在 layer 挂在窗口上时做遮挡检查，单独的 layer 能真的取 drawable 和 present（【实测】kelp-render 04183a20 的 `crates/kelp-render/tests/it/surface_layer.rs`）。
 - **按不到的 SwiftUI 控件**【事实】：SwiftUI 按钮在进程内按不到，spike 为此导出了测试入口。"测试入口会进 release 包"的问题已经修了（a8dc7cb4，`#if KELP_TEST_HOOKS`）。
 - **不跑 Xcode UI 测试**：它要真实窗口和辅助功能权限，相关验证写成手动步骤交给用户。
@@ -1765,6 +1864,116 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
   - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
   - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。
+
+### 5.3 第 6 阶段的差距清单（kelp-9c，2026-10-23，main 60ad23d5）
+
+**怎么查的。** 对 §5.1 的每一行，读 Swift 外壳（`macos/`）、`kelp-ffi` 和 `kelp-appcore`，找 Swift 这一段的实现和测试。§5.1 没列的行为，对照 `kelp-app` 和 `kelp-platform` 的 macOS 部分逐条找（一个只读 subagent 先列出 winit 侧的行为，Swift 侧由我逐条核对）。
+
+- 标注：【事实】是读到了代码（给出 file:line）或测试名；【推断】是从代码推出来、没有运行验证的。
+- 这次**没有跑任何测试**，测试名只说明"有这条测试"，不说明它在 main 上通过：
+  - Swift：main 上还没合入 d3184ce5（dev/kelp-swift-test-safety，让测试不碰真实的拖动、窗口和焦点），10-23 有过 xctest 卡在真实拖动会话里 3 小时。
+  - Rust：当时 loadavg 是 26，可能有人在测量。
+- 文件只写文件名：`*.swift` 在 `macos/KelpShell/`，测试在 `macos/KelpShellTests/`；`lib.rs` 指 `crates/kelp-ffi/src/lib.rs`，`ffi.rs` 指 `crates/kelp-ffi/tests/ffi.rs`；`session.rs` 在 kelp-appcore；`app.rs` 指 `crates/kelp-app/src/app.rs`。
+- 分档：
+  - **A**：已实现，有测试覆盖 Swift 这一段（Swift 单测，或者 `ffi.rs` 里经 C ABI 的测试）。
+  - **B**：已实现，但 Swift 这一段没有测试。逻辑本身在 appcore、两个前端共用的，appcore 的测试列在括号里，不算进档。
+  - **C**：没实现，或者只做了一部分。
+
+**两种 chrome 模式要分开看。** 【事实】默认还是 Drawn（Rust 自绘 tab 栏），Native 要 `-KelpNativeChrome YES` 才开（`NativeChrome.swift:25-26`）。按 §3.6 的分批计划，4a-4（Native 的拖动排序、改名、右键菜单）和 4a-5（默认改成 Native）都还没做。
+
+**结论**
+
+1. 【事实】Drawn 模式下，§5.1 的各行在 Swift 里都接上了，没有 C 档。和 winit 版比只差 3 处小地方：双击间隔、打不开编辑器时的提示、Drawn 的玻璃侧栏，见 5.3.2。
+2. 【事实】Native 模式下 tab 栏缺 4a-4 那一批：Swift 从来没有调用 `kelp_tab_move`、`kelp_tab_rename`、`kelp_tab_context_menu`、`kelp_tab_bar_context_menu`、`kelp_tab_move_to_window`、`kelp_tab_move_to_new_window`（grep `macos/KelpShell` 为 0 处）；`BEGIN_TAB_RENAME` 收到后什么也不做（`TerminalWindowController.swift:464-466`）。Rust 侧都已做好并有测试（`ffi.rs` 的 `native_tabs_through_the_c_abi`、`tabs_move_between_windows_through_the_c_abi`）。
+   - 后果：Native 下改不了 tab 名；拖不了 tab 排序；Duplicate、Close Others、Close to the Right、Move Tabs to … 都只在 tab 右键菜单里，菜单栏没有这几项（`commands.rs` 的菜单项列表），所以这些操作都做不了。
+3. 【推断】要切到 Native，关键路径是 4a-4 加 4a-5，都在 Swift。别的缺口都是 S 档。
+4. 测试有缺口。Swift 里有约 10 个效果的处理没有测试，见 5.3.3 的 G10。其中 Dock 角标和标题栏几何在 winit 侧有测试（`kelp-platform/tests/macos_dock.rs`、`macos_titlebar.rs`），第 6 阶段删 kelp-platform 的时候会一起删掉。
+
+#### 5.3.1 §5.1 逐项
+
+| §5.1 的功能 | 档 | Swift 现状（证据） | 测试 | 缺什么、备注 |
+|---|---|---|---|---|
+| 按键编码、kitty 按下松开配对 | A | `KeyTranslation.swift:39-72`；按着 ⌘ 时的 keyUp 由本地监视器补给 view（`TerminalWindowController.swift:124-127`、`:330-336`）；`lib.rs:639-675` 交给 `Session::key` | `KeyTranslationTests.testPlainKeysPressRepeatAndRelease`、`testModifierKeysPressAndRelease`，`RuntimeTests.testCommandKeyUpsAreHandedToTheView`，kelp-ffi `keys.rs` 的 `releases_carry_no_text` 等 12 个（appcore `input.rs` 的 `key_releases_pair_with_forwarded_presses`） | — |
+| 左 Option 当 Alt，右 Option 出字符 | A | `KeyTranslation.swift:77-98`、`:121-131` | `KeyTranslationTests.testRightOptionTypesTheComposedCharacter`、`testLeftOptionIsAlt`，`TextInputTests.testLeftOptionIsAltForTheInputMethodToo`，`keys.rs` 的 `right_option_characters_drop_alt_for_the_encoder_only` | — |
+| 子进程退出后按普通键关 tab | B | 走 `Session::key`（`session.rs:3240-3245`） | 无（appcore 的 `a_key_in_an_exited_pane_closes_only_that_pane`） | 【推断】dead key 在 Swift 里先变成预编辑，按下不交给 Rust（`lib.rs:665`），所以在已退出的 pane 里按 dead key 关不掉。winit 有测试要求它能关（`keymap.rs:469`）。小差别，见 G12 |
+| 快捷键分发、自动重复过滤、Esc 取消拖 tab | A / B | ⌘ 组合键走 `KelpMainMenu.performKeyEquivalent`（`MenuBar.swift:130-136`）；自动重复取自当前事件（`MenuBar.swift:157`）；不带 ⌘ 的走 `Session::key` 里的 `commands::dispatch`。Esc 取消拖 tab 在 `session.rs:3209-3215`，只有 Drawn 有 | 快捷键：`MenuBarTests.testNSAppSendsCommandKeysToTheMainMenu`、`testRepeatComesFromTheCurrentEvent`。Esc：无（appcore `tabdrag.rs` 的 `escape_cancels_until_the_button_is_released`） | Native 还没有拖动排序，所以也没有 Esc 取消（G1） |
+| 输入法：预编辑、候选框位置、切 tab 或粘贴时取消组字 | A | `TextInput.swift:11-59`、`:76-82`（IME_CANCEL）、`:152-160`（firstRect） | `TextInputTests` 18 个，`ffi.rs` 的 `ime_text_reaches_the_shell` | 【事实】`attributedSubstring` 返回 nil（`TextInput.swift:140-144`），winit 也一样，所以不算回退。拼音、日文、韩文、听写等实机清单在 §5 第 2 阶段，待用户验证 |
+| 选区：单击拖、双击、三击、Alt 块选、Shift 扩展、自动滚动 | A | 连击次数直接取 `NSEvent.clickCount`（`TerminalView.swift:189-198`），双击间隔启动时推一次（`Runtime.swift:67`） | `TerminalViewTests.testMousePositionsAreTopLeftPoints`（断言了位置和连击次数）；经 C ABI 用鼠标选中没有测试：`ffi.rs` 里按下松开只在 `a_new_tab_gets_the_paths_from_the_host` 里验证不出错，`menus_and_text_queries` 用的是 Select All（appcore `mouse.rs` 的 `double_and_triple_clicks_select_words_and_lines`、`shift_click_extends_and_option_drag_selects_a_block`，`autoscroll_runs_only_when_due`） | 双击间隔不随系统设置更新（G8） |
+| 鼠标上报，Shift 绕过 | B | 修饰键随按键传过去（`TerminalView.swift:195`） | 无（appcore `mouse_reporting_takes_clicks_unless_shift_is_held`） | — |
+| 滚轮和触控板按像素累计、1007 转方向键、tab 栏滚动 | A | `TerminalView.swift:165-174`；精确滚动按 scale 换成像素（`lib.rs:1078-1088`）。Native 的顶部 tab 条用鼠标滚轮横着滚（`TabStrip.swift:184-200`），侧栏是 NSTableView 自己滚 | `TabStripTests.testAWheelScrollsSideways`，`ffi.rs` 的 `a_new_tab_gets_the_paths_from_the_host`（appcore `wheel_notches_scroll_three_lines`、`alternate_scroll_arrows`） | 【事实】相位传过去了，但 Rust 不用（`lib.rs:1062-1063` 是 `_phase`）；winit 也不传相位（`mouse_input.rs:10-15`），两边一样 |
+| 链接悬停、状态条、⌘+点击打开 | B | 指针形状走 `SET_CURSOR`（`TerminalWindowController.swift:431-432`、`:577-585`）；状态条由 Rust 画；打开链接是 appcore 自己 spawn `open`（`session.rs:8195-8199`），两个前端共用。§5.1 写的"Swift 打开"不对 | 无 Swift 测试（appcore `links_open_only_web_urls_directly`、`web_links_with_userinfo_need_confirmation`、`displayed_uri_drops_bidi_and_control_characters`） | — |
+| 右键菜单：tab 上的、网格上的、Ctrl+点击 | Drawn A；Native C | `POPUP_MENU` 推到下一轮再弹（`TerminalWindowController.swift:482-498`），菜单由 `ContextMenu.swift` 建。网格的菜单两种模式都有 | `ContextMenuTests` 4 个，`ffi.rs` 的 `menus_and_text_queries`（右键网格）（appcore `the_tab_menu_acts_on_the_clicked_tab`） | Native 的 tab 条和侧栏都没有接 `rightMouseDown`，也不调 `kelp_tab_context_menu`（G3） |
+| tab 栏：位置、`sidebar_width`、状态图标和 tooltip、× 松开才关、+、双击改名、溢出、失焦变色 | Drawn A；Native C | Drawn：全由 Rust 画，Swift 负责推标题栏几何（`TerminalWindowController.swift:628-651`）和设 tooltip（`:433-434`）。Native：位置和宽度用 `TAB_LAYOUT_CHANGED`（`NativeChrome.swift:157`）；状态图标和 tooltip 在 `TabStatusIcon.swift`；× 是 NSButton；+ 在 toolbar 里（`Toolbar.swift:77`）；溢出时滚动 | Native：`NativeChromeTests.testLayoutsPlaceTheSidebar`、`testOnlyTheUsersWidthIsRemembered`，`TabStatusIconTests.testTooltipAndAccessibility`，`SidebarTabsTests.testCloseButtonAndMiddleClick`，`TabStripTests.testTabsThatDoNotFitScrollTheActiveOneIntoView`、`testNewTabIsInEveryPosition`。Drawn：双击改名有 `InlineFieldTests.testTheControllerRunsInlineEditsFromEffects`；标题栏几何无测试 | Native：双击不改名（`TabStrip.swift:338` 的注释写着留给改名），`BEGIN_TAB_RENAME` 没处理（G2）；【推断】窗口失焦时 tab 格子不变色，因为没有任何地方看 key 状态（G5） |
+| 拖动 tab 排序 | Drawn B；Native C | Drawn：Rust 按鼠标事件做（`tabdrag.rs`）。Native：在格子上拖是拖窗口（`TabStrip.swift:345-353`），`kelp_tab_move` 没有调用 | Drawn 无 Swift 测试（appcore `tabdrag.rs` 8 个）；Rust 侧 `ffi.rs:837` 调过 `kelp_tab_move` | G1 |
+| 透明标题栏、红绿灯让位、拖动区拖窗口、双击按系统设置、拖 tab 时窗口不动 | B | 样式在 `TerminalWindowController.swift:84-96`；Drawn 的 `TITLEBAR_PRESS` 在 `:593-622`（双击读 `AppleActionOnDoubleClick`）；view 的 `mouseDownCanMoveWindow` 是 false（`TerminalView.swift:98`）。Native 用系统标题栏，空白处由系统处理 | Native：`NativeChromeTests.testTheTerminalSitsBelowTheTitlebar`，`TabStripTests.testDraggingACellMovesTheWindow`。Drawn：标题栏几何、双击设置都没有测试（winit 有 `macos_titlebar.rs`、`window.rs` 的 `double_click_setting`） | G10 |
+| 窗口背景色跟主题、最小尺寸跟字号、窗口标题跟活动 pane | A / B | `SET_BACKGROUND`（`TerminalWindowController.swift:556-575`）、`SET_MIN_SIZE`（`:412-419`）、`SET_TITLE`（`:408-409`） | `NativeChromeTests.testMinSizeIsTheTerminals`、`testTheBackgroundPaintsTheStripAndASolidSidebar`，`ffi.rs` 的 `reduce_transparency_turns_the_background_opaque`。`SET_TITLE` 无测试 | G10 |
+| 模态确认：关 tab、关多个、退出、打开链接 | A | 全部是 sheet（`Dialog.swift`）；红绿灯关窗问 Rust（`TerminalWindowController.swift:395-399`） | `DialogTests` 8 个，`RuntimeTests.testClosingAnIdleWindowQuitsOnTheNextTurnOnce`，`ffi.rs` 的 `quitting_asks_only_while_something_runs`、`quit_from_the_menu_asks_once` | — |
+| sheet：粘贴确认、改名、配置问题、Nerd Font、GPU 丢失、Settings 打不开 | A | 都走 `SHOW_DIALOG`。改名在 Drawn 下是就地编辑（`InlineField.swift`）。"Settings 打不开"不再适用：第 5 阶段以后是 Swift 自己的设置窗口 | `DialogTests`；`ffi.rs` 的 `quitting_asks_only_while_something_runs` 收到了配置问题的提示 | Native 的改名见 G2 |
+| Dock 角标、后台时跳一次 | B | `Runtime.swift:211-216` | 无（appcore `attention.rs` 5 个；winit 有 `macos_dock.rs`） | G10 |
+| ⌘Q 和关窗确认、关最后一个 tab 退出、系统发起的退出、退出时清理 | A | `applicationShouldTerminate` 问 Rust（`AppDelegate.swift:64-66`、`Runtime.swift:243-250`）；`QUIT`、`REPLY_TERMINATE` 推到下一轮（`Runtime.swift:199-208`）；清理在 `kelp_app_free` 放掉 Session 时做 | `RuntimeTests.testTheTerminateReplyComesOnTheNextTurn`、`testClosingOneOfTwoWindowsClosesOnlyIt`，`ffi.rs` 的 `quitting_asks_only_while_something_runs`（appcore `bin_dir.rs` 的 `the_link_points_at_the_tool_and_goes_away_on_drop`） | 真实的注销、关机待用户验证 |
+| 原生全屏，菜单栏滑出不重排 | B | `TOGGLE_FULLSCREEN` 调 `toggleFullScreen:`（`TerminalWindowController.swift:410-411`），进出全屏时重推几何（`:377-392`） | `RuntimeTests.testANativeWindowTurnsOpaqueAsFullScreenBegins`；菜单栏滑出那一项没有测试 | 【推断】`fullSizeContentView` 下菜单栏滑出不改 view 的尺寸，Swift 只在 resize 和进出全屏时推几何，所以不会重排。待用户验证（两种模式各看一次） |
+| 配置和主题热重载、问题去重、字体提示在后台算、系统明暗 | A | 明暗：启动时推一次（`Runtime.swift:66`），之后观察 `NSApp.effectiveAppearance`（`AppDelegate.swift:88-94`）；`SET_APPEARANCE` 在 `TerminalWindowController.swift:420-425` | `ffi.rs` 里多处调 `kelp_app_set_system_appearance`（appcore `reload.rs` 10 个，`session.rs` 的 `a_superseded_report_is_dropped` 等）。Swift 的 KVO 那一段无测试 | G10 |
+| 字号 ⌘=/-/0，多次调整合并 | A | 菜单命令 | `MenuBarTests.testKeyEquivalents`（appcore `grid_changes_coalesce_and_apply_once`） | — |
+| GPU 丢失 | B | Rust 在 `kelp_window_frame` 里处理，提示走 `SHOW_DIALOG` | 无 Swift/ffi 测试（appcore `gpu_loss.rs` 3 个） | — |
+| IPC、`KELP_SOCKET`、session.list 要 token | B | Rust（`session.rs:1144-1148`） | `ffi.rs` 没有断言 `KELP_SOCKET`（appcore `ipc.rs` 3 个） | — |
+| bin_dir 软链 kelp-cli、清理残留 | A | `cli_path` 取自 bundle（`AppDelegate.swift:129`） | `BundleTests.testTheAppCarriesTheScriptsAndTheTool`、`testTheHostPassesBothPaths`，`ffi.rs` 的 `a_new_tab_gets_the_paths_from_the_host`（断言了 `KELP_BIN_DIR`） | — |
+| shell integration（ZDOTDIR） | A | `resources_dir` 取自 bundle（`AppDelegate.swift:128`） | 同上（断言了 `ZDOTDIR`） | — |
+| agent 状态：hook、OSC 7501、进程探测 | A | Rust；Native 用 `TABS_CHANGED` 里的 status 显示 | `TabsModelTests.testStatuses`，`TabStatusIconTests`，`TabAccessibilityTests`（appcore `ipc.rs`、`probe.rs`） | — |
+| 浮层滚动条 | A | Rust 画，Swift 不用做什么 | （appcore `scrollbar.rs` 6 个） | — |
+| 光标闪烁、SGR 5 | A | 计时靠 `kelp_app_tick` 的 delay（`Runtime.swift:143-149`） | `TickDriverTests` 8 个，`RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（appcore `blink.rs` 8 个） | — |
+| 剪贴板、OSC 52、有风险的粘贴先确认 | A | `Clipboard.swift`（规则照 kelp-platform 的 `clipboard.rs`）；OSC 52 的策略在 Rust | `ClipboardTests` 8 个（appcore `paste.rs` 24 个） | — |
+| 菜单栏各项和系统项、窗口列表 | A | `MenuBar.swift:200-256`；窗口列表 `NSApp.windowsMenu`（`:220`） | `MenuBarTests` 11 个，`RuntimeTests.testTheMenuBarComesFromTheLibrary` | 【事实】匹配途中抛 ObjC 异常时快捷键装不回去，Swift 没法像 Rust 那样恢复（`MenuBar.swift:127-129` 的注释），是已知的限制 |
+| ⌘, | A | 第 5 阶段的设置窗口；Open Settings File 走 `OPEN_TEXT_EDITOR`（`Runtime.swift:253-266`） | `SettingsTests.testCommandCommaOpensSettingsAndWritesTheConfig` | 打不开编辑器时没有提示（G9） |
+| Services 和无障碍 | A | Services：`TerminalView.swift:208-236`。无障碍 A1：`TerminalAccessibility.swift`，tab 的在 `TabAccessibility.swift` | `TerminalViewTests.testServicesGetTheSelection`、`testVoiceOverReadsTheScreen`，`TabAccessibilityTests` 10 个 | 比 winit 做得多。A2、A3 按 `macos-accessibility.md` 的排期，不算第 6 阶段的缺口 |
+| 非 macOS 平台降级 | — | 不适用 | — | — |
+
+#### 5.3.2 §5.1 没列的 winit 行为
+
+【事实】下表左边几列来自 `kelp-app` 和 `kelp-platform`（subagent 列出，我抽查过 `app.rs:632-642`、`:690-700`、`:1074-1077`），右边是 Swift 的对应情况。只差 Shift 的菜单匹配、透明背景、live resize、sheet 的按钮规则、就地编辑的结束方式这些 §5.1 已经覆盖的，不再重复。
+
+| winit 的行为 | winit 位置 | Swift 现状 | 档 |
+|---|---|---|---|
+| 关窗、退出的各条路径：红绿灯、⌘W、⌘Q、Dock 的 Quit、关机、注销、别的程序发来的 quit 事件 | `app.rs:924`、`:879-895`，`kelp-platform terminate.rs:29-125` | 红绿灯是 `windowShouldClose`，⌘W、⌘Q 是菜单命令，系统发起的都走 `applicationShouldTerminate`。设置窗口在前时 ⌘W 关设置窗口（`Runtime.swift:304-308`） | A（`SettingsTests.testMenuCommandsWhileSettingsIsKey`，其余测试见 5.3.1 的退出那一行） |
+| Esc 取消拖 tab | appcore `session.rs:3209-3215`（共用） | Drawn 一样；Native 等 G1 | Drawn B |
+| tooltip：设 `NSView.toolTip`，延迟和位置交给 AppKit | `app.rs:749-757` | 一样（`TerminalWindowController.swift:433-434`）；Native 的 tooltip 挂在状态图标上 | Drawn B；Native A（`TabStatusIconTests.testTooltipAndAccessibility`） |
+| 指针形状映射（Pointer、ColResize、RowResize、OpenHand） | `app.rs:725-731` | 一样（`TerminalWindowController.swift:577-585`） | B |
+| 双击间隔每轮推一次（用户改了系统设置会跟上） | `app.rs:1075-1076` | 只在启动时推（`Runtime.swift:67`） | C（G8） |
+| 用编辑器打开文件失败时提示原因（`open -t` 的 stderr） | `app.rs:632-642`，`kelp-platform open.rs` | `NSWorkspace.open` 不看结果，失败时什么也不显示（`Runtime.swift:253-266`）；ffi 也没有报告失败的入口 | C（G9） |
+| Drawn 的玻璃侧栏（`NSGlassEffectView`） | `app.rs:690-724`，`kelp-platform backdrop.rs:157-180` | Drawn 下不做，`has_glass` 恒为 false（`Backdrop.swift:5`）；Native 用系统的侧栏 | 只在 Drawn 下算缺口（G7） |
+| 只有一个窗口；`NEW_WINDOW`、`CLOSE_WINDOW`、原生 tab 的效果都忽略 | `app.rs:397`、`:654`、`:843-848` | Swift 支持多窗口（第 4b 阶段） | 比 winit 多 |
+| 拖放：只收文件，没有拖入时的高亮 | `app.rs:986-988` | 文件和文字都收，开着 sheet 时不收（`Drop.swift`） | 比 winit 多（`TerminalViewTests.testDropsFilesOrText`、`testNoDropWhileASheetIsOpen`，`ffi.rs` 的 `drops_paste_escaped_paths_and_text`） |
+| 长按字母连发，不弹重音选择框 | 【不确定】winit 侧没找到 | `KelpMain.swift:27-28` 只在本进程注册默认值 | A（`TextInputTests.testPressAndHoldIsOffForKelpOnly`） |
+| 全局分配器 `BigAlloc`、env_logger 默认 info | `main.rs:16-20` | 一样（`lib.rs:34-35`、`:132-135`） | 一样 |
+| 窗口初始 1000×640、居中，不记位置和大小 | `app.rs:345-348` | 一样（`Runtime.swift:37`、`AppDelegate.swift:51`） | 一样（两边都没有记忆，不算回退） |
+| 复制只写纯文本（没有 RTF、HTML） | `app.rs:993-1037` | 一样（`Clipboard.swift:95-99`） | 一样 |
+| keylat 测量（直接调 view 的 `keyDown:`，量按键到写 PTY） | `keylat.rs`，`main.rs:33-36` | 没有。Swift 有 `KELP_FRAME_BENCH`（`AppDelegate.swift:19`） | 测量工具。【推断】删掉 kelp-app 的 macOS 部分以前，"Swift 版打字 p50 不比 winit 慢超过 1 ms"这道门槛要换一个量法，请 kelp-b1 确认（G11） |
+| 补丁失败时在 debug 构建里提示（防拖窗口、退出挂钩、视图扩展） | `app.rs:378-380`、`:391-393`、`:427-429` | 不适用：Swift 是自己的类，不用运行时打补丁 | — |
+
+#### 5.3.3 缺口和建议的负责方
+
+大小：S 半天以内，M 半天到 2 天，L 2 天以上，都是【推断】。
+
+| # | 缺口 | 负责 | 大小 | 说明 |
+|---|---|---|---|---|
+| G1 | Native 拖动 tab 排序（`kelp_tab_move`），包括 Esc 取消、拖到两端时自动滚动（§3.6 4a-6 那一节记的限制） | Swift（kelp-e2） | M–L | 4a-4。顶部 tab 条和侧栏各做一份。只有一个 tab 时拖动仍然拖窗口（§3.6 4a-3 那一节已定） |
+| G2 | Native 改名：处理 `BEGIN_TAB_RENAME`，双击 tab 进入就地编辑，结果交给 `kelp_tab_rename` | Swift（kelp-e2） | M | 4a-4。可以复用 `InlineField.swift`；VoiceOver 读 "Tab Name"（§5.2 已经写了） |
+| G3 | Native 的 tab 右键菜单（`kelp_tab_context_menu`），以及空白处的菜单（`kelp_tab_bar_context_menu`） | Swift（kelp-e2） | S–M | 4a-4。Rust 给内容，Swift 只要接 `rightMouseDown`、Ctrl+点击，交 tab id。没有它的话 Duplicate、Close Others 等在 Native 下都用不了 |
+| G4 | Native 把 tab 拖到别的窗口、拖成新窗口（ABI 13 的 Swift 侧） | Swift | M | 比 winit 多的功能，不算回退。【事实】`dev/kelp-abi13-swift` 上没有 main 以外的提交 |
+| G5 | Native 窗口失焦时 tab 变色 | Swift | S | 【推断】现在不变。先请用户看一眼再定做不做 |
+| G6 | 4a-5：默认改成 Native，手动清单 | Swift + 用户 | S | 在 G1–G3 之后 |
+| G7 | Drawn 的玻璃侧栏 | — | — | 只在决定用 Drawn 切换时才要做；建议不做 |
+| G8 | 双击间隔跟随系统设置 | Swift | S | 例如在 `applicationDidBecomeActive` 时重推 |
+| G9 | 用编辑器打开文件失败时提示 | Swift，或 Rust（ffi）+ Swift | S | Swift 自己弹提示不用改 ABI；要走 Rust 的 `settings_failed` 就得加一个 ffi 入口，先问 orchestrator |
+| G10 | 补测试：`SET_TITLE`、`SET_CURSOR`、view 上的 `SET_TOOLTIP`、`SET_APPEARANCE` 和明暗的 KVO、`DOCK_BADGE`、`REQUEST_ATTENTION`、`TITLEBAR_PRESS` 和 `doubleClickAction`、`titlebarMetrics`、`OPEN_TEXT_EDITOR`、焦点和遮挡的 delegate | Swift | M | 删 kelp-platform 之前补上，至少把 `macos_dock.rs`、`macos_titlebar.rs`、`double_click_setting` 覆盖的那几项挪过来。会碰到真实系统 UI 的（`performDrag`、Dock、`NSWorkspace.open`）用可替换的闭包，不在测试里调真的 |
+| G11 | 打字延迟的量法（替代 keylat） | kelp-b1 | M | 见 5.3.2 最后一行 |
+| G12 | 已退出的 pane 里按 dead key 关不掉 | Swift 或 ffi | S | 【推断】，先请用户在实机上确认 |
+
+#### 5.3.4 待用户验证（不催，做完功能以后一起走）
+
+- 全屏时菜单栏滑出：Drawn 和 Native 各一次，终端不重排、不闪。
+- 系统发起的退出：有任务在跑时注销，Kelp 弹确认；点 Cancel 以后注销取消，Kelp 还在。
+- Native：窗口失焦时 tab 条和侧栏的样子（G5）。
+- 已退出的 pane（`exit` 以后）里按 dead key，例如 US International 的 `'`：看 tab 关不关（G12）。
 
 ## 6. 风险和要先做的小验证
 

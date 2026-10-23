@@ -123,7 +123,7 @@ impl StyleTable {
     }
 
     /// 检查内部约定，测试用：不超过容量，反查表和 id 一一对应。
-    #[cfg(test)]
+    #[cfg(any(test, feature = "invariants"))]
     pub(crate) fn check(&self) {
         assert!(self.styles.len() <= self.cap, "样式表超过容量");
         assert_eq!(self.index.len(), self.styles.len());

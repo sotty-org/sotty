@@ -287,6 +287,25 @@ fn compare(k: &mut Kelp, g: &mut Ghostty) -> Vec<String> {
     d
 }
 
+/// 左右边距切开带超链接的宽字符（ac7 的探针 link_wide_margin，抓到过变异"切开的半格留着链接位"）。
+/// 随机用例不生成超链接，碰不到这条路径。切开的四格 kelp 去掉链接、libghostty 留着（差异清单
+/// margin-split-wide-drops-link），其余的格子、屏幕和应答都要一样；kelp 一侧每次比较都查内部约定。
+#[test]
+fn link_split_by_margins_matches_ghostty() {
+    let input = "\x1b]8;;http://a\x1b\\中中中中\x1b]8;;\x1b\\\x1b[?69h\x1b[4;7s\x1b[1;4H\x1b[L";
+    for chunk in [input.len(), 3] {
+        let (mut k, mut g) = pair(true);
+        feed_chunked(&mut k, input.as_bytes(), chunk);
+        g.feed(input.as_bytes());
+        let mut d = compare(&mut k, &mut g);
+        let split = ["(2, 0)", "(7, 0)", "(3, 1)", "(6, 1)"]
+            .map(|at| format!("{at} 的超链接：kelp None，libghostty Some(\"http://a\")"));
+        assert!(split.iter().all(|x| d.contains(x)), "切块 {chunk}：{d:?}");
+        d.retain(|x| !split.contains(x));
+        assert!(d.is_empty(), "切块 {chunk}：{d:?}");
+    }
+}
+
 /// 每个用例在 DEC 2027 开、关下各跑一遍，kelp 整块喂一遍、按 3 字节切块再喂一遍。
 #[test]
 fn margin_cases_match_ghostty() {
@@ -429,6 +448,15 @@ const PROTECT: &[&str] = &[
     "\x1b[?2K",
 ];
 
+/// XTSAVE、XTRESTORE。不存、不恢复 ?45、?1045（恢复成关以后的左移会落进 cub-left-margin）和 ?2027
+/// （没存过就恢复，两边的默认值不一样，差异清单 xtrestore-unsaved-default）。
+const XTSAVE: &[&str] = &[
+    "\x1b[?6;7;69;1049s",
+    "\x1b[?6;7;69;1049r",
+    "\x1b[?69s",
+    "\x1b[?69r",
+];
+
 /// 带零宽码点的片段，DECAWM 关的例子里不用：写满最后一列以后零宽码点挂在哪一格，kelp 和 libghostty
 /// 本来就不一样（差异清单 zero-width-at-edge-nowrap）。
 const ZERO_WIDTH: &[&str] = &["e\u{301}", "\u{2764}\u{fe0f}", "\u{1f468}\u{200d}\u{1f469}"];
@@ -524,6 +552,10 @@ fn cases_random(n: usize) -> impl Iterator<Item = Case> {
         if i % 3 == 2 {
             pool.extend(PROTECT);
         }
+        // 另外三分之一混进 XTSAVE、XTRESTORE：恢复 ?69、?6 时边距和光标跟着变。
+        if i % 3 == 1 {
+            pool.extend(XTSAVE);
+        }
         pool.extend(if nowrap {
             &["\x1b[?7l"][..]
         } else {
@@ -597,8 +629,9 @@ fn run(c: &Case, pieces: &[String]) -> Vec<String> {
 #[test]
 fn random_margins_match_ghostty() {
     let mut failures = Vec::new();
-    let n = count();
+    let (n, seed) = (count(), seed());
     for (i, c) in cases_random(n).enumerate() {
+        kelp_vt_difftest::watchdog::case(seed, i);
         if let Some(first) = run(&c, &c.pieces).first() {
             failures.push(format!(
                 "#{i} {}x{} 切块 {} {:?}\n  {first}",

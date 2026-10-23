@@ -146,3 +146,57 @@ fn a_child_that_can_only_be_hung_up_late_still_is() {
         assert!(!group_alive(pgid));
     }
 }
+
+/// 测量：drop 一个已经起好的 PTY 要多久（挂断、关 master、等子进程退出并收尸），以及从 drop
+/// 开始到进程组清空要多久（1 ms 看一次）。两种子进程：默认的 login 加 zsh（停在提示符，rc 在
+/// 临时目录），和直接 exec 的 sleep（只量收尸的延迟）。
+/// 只打印，不断言：`cargo test -p kelp-term --test pty_hangup -- --ignored --nocapture drop_timing`
+#[test]
+#[ignore = "测量，打印 drop 的耗时"]
+fn drop_timing() {
+    const RUNS: usize = 20;
+    let root = temp_root();
+    let login = Options {
+        env: env(&root),
+        ..Options::default()
+    };
+    let sleep = Options {
+        shell: Some(pty::Shell::new(
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), "exec sleep 30".to_owned()],
+        )),
+        ..Options::default()
+    };
+    for (name, options) in [("login + zsh", &login), ("sleep", &sleep)] {
+        let mut took = Vec::with_capacity(RUNS);
+        let mut gone = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let pty = pty::new(options, SIZE).unwrap();
+            let pgid = pty.child().id() as i32;
+            // 等 shell 起好、停在提示符。
+            std::thread::sleep(Duration::from_millis(500));
+            let started = Instant::now();
+            drop(pty);
+            took.push(started.elapsed());
+            while group_alive(pgid) {
+                assert!(
+                    started.elapsed() < GONE_WITHIN,
+                    "process group {pgid} left behind"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            gone.push(started.elapsed());
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        for (what, mut times) in [("drop", took), ("group gone", gone)] {
+            times.sort();
+            println!(
+                "{name}, {what}: p50 {:.2} ms, p90 {:.2} ms, max {:.2} ms ({RUNS} runs)",
+                ms(times[RUNS / 2]),
+                ms(times[RUNS * 9 / 10]),
+                ms(times[RUNS - 1])
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
