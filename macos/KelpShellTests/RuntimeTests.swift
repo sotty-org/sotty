@@ -683,9 +683,6 @@ final class RuntimeTests: XCTestCase {
     func testAPaneDraggedOntoATabStripBecomesATab() throws {
         let restore = try isolateShell()
         defer { restore() }
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        WindowChrome.preferred = .native
         let (runtime, a) = try open()
         defer { runtime.shutdown() }
         var presented: [NSWindow] = []
@@ -814,7 +811,7 @@ final class RuntimeTests: XCTestCase {
         _ = grab(size.width / 4)
 
         // 同一个窗口：右边的 pane 放到 tab 条最后，变成第二个 tab。
-        let chrome = try XCTUnwrap(a.chromeController)
+        let chrome = a.chromeController
         XCTAssertEqual(chrome.tabs.tabs.count, 1)
         a.tabActions.movePane(right, 1, a.window)
         XCTAssertEqual(chrome.tabs.tabs.count, 2)
@@ -828,7 +825,7 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(presented, [b.window, b.window])
         XCTAssertNil(a.handle, "a got CLOSE_WINDOW")
         XCTAssertFalse(runtime.windows.contains { $0 === a })
-        XCTAssertGreaterThanOrEqual(b.chromeController?.tabs.tabs.count ?? 0, 2, "both panes are tabs in b")
+        XCTAssertGreaterThanOrEqual(b.chromeController.tabs.tabs.count, 2, "both panes are tabs in b")
         XCTAssertTrue(runtime.dragSource === a, "kept after its window closed")
         a.dragEnded(at: middle)
         XCTAssertNil(runtime.dragSource)
@@ -842,9 +839,6 @@ final class RuntimeTests: XCTestCase {
         let screen = try XCTUnwrap(NSScreen.screens.first, "needs a screen to place the new window")
         let restore = try isolateShell()
         defer { restore() }
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        WindowChrome.preferred = .native
         let (runtime, a) = try open()
         defer { runtime.shutdown() }
         var presented: [NSWindow] = []
@@ -872,7 +866,7 @@ final class RuntimeTests: XCTestCase {
         a.pushGeometry()
         runtime.start()
         func ids(_ controller: TerminalWindowController) -> [UInt64] {
-            controller.chromeController?.tabs.tabs.map(\.id) ?? []
+            controller.chromeController.tabs.tabs.map(\.id)
         }
         waitUntil("a's first tab", ids(a), tick: { runtime.tick() }) { $0.count == 1 }
         a.tabActions.new()
@@ -883,10 +877,10 @@ final class RuntimeTests: XCTestCase {
         let (t1, t2, t3) = (first[0], first[1], first[2])
 
         // 同一个窗口：t1 放到最后（按挪之前的快照，3 是最后）。
-        let active = a.chromeController?.tabs.active
+        let active = a.chromeController.tabs.active
         a.tabActions.moveTab(t1, 3)
         waitUntil("t1 at the end", ids(a), tick: { runtime.tick() }) { $0 == [t2, t3, t1] }
-        XCTAssertEqual(a.chromeController?.tabs.active, active, "a reorder keeps the active tab")
+        XCTAssertEqual(a.chromeController.tabs.active, active, "a reorder keeps the active tab")
         XCTAssertEqual(presented, [])
 
         // 另一个窗口：t3 放到 b 的最前面，成为 b 的活动 tab，b 设成 key。
@@ -896,7 +890,7 @@ final class RuntimeTests: XCTestCase {
         b.tabActions.moveTab(t3, 0)
         waitUntil("t3 first in b", ids(b), tick: { runtime.tick() }) { $0.first == t3 }
         XCTAssertEqual(ids(b).count, 2)
-        XCTAssertEqual(b.chromeController?.tabs.active, t3)
+        XCTAssertEqual(b.chromeController.tabs.active, t3)
         XCTAssertEqual(ids(a), [t2, t1])
         XCTAssertEqual(presented, [b.window])
 
@@ -978,15 +972,11 @@ final class RuntimeTests: XCTestCase {
     // MARK: Native chrome
 
     /// Native 的窗口：kelp_window_new 返回前 Rust 已经发了布局，Swift 按它摆好 split view；推标题栏
-    /// （只报全屏）和尺寸、回报侧栏都走得通。别的用例都是 Drawn 的窗口。
+    /// （只报全屏）和尺寸、回报侧栏都走得通。
     func testANativeWindowGetsItsLayoutFromTheLibrary() throws {
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        WindowChrome.preferred = .native
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
-        XCTAssertEqual(controller.chrome, .native)
-        let chrome = try XCTUnwrap(controller.chromeController)
+        let chrome = controller.chromeController
         let layout = try XCTUnwrap(chrome.layout, "TAB_LAYOUT_CHANGED before kelp_window_new returned")
         XCTAssertEqual(chrome.toolbar.position, layout.position)
         XCTAssertFalse(controller.window.toolbar?.items.isEmpty ?? true, "the toolbar has its items")
@@ -1000,9 +990,6 @@ final class RuntimeTests: XCTestCase {
     /// Native 的侧栏接上真的 Rust：开窗口后侧栏列出那一个 tab；新建、选中、关闭经 kelp_tab_* 回到
     /// Rust，Rust 在调用返回前发回新的 TABS_CHANGED，侧栏跟着变。
     func testTheNativeSidebarListsTheLibrarysTabs() throws {
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        WindowChrome.preferred = .native
         let restore = try isolateShell()
         defer { restore() }
         try "[cursor]\nblink = false\n[window]\ntab_position = \"left\"\n".write(
@@ -1013,7 +1000,7 @@ final class RuntimeTests: XCTestCase {
         controller.pushGeometry()
         // 第一个 tab 是 kelp_app_start 开的。
         runtime.start()
-        let sidebar = try XCTUnwrap(controller.chromeController?.sidebarTabs, "tabs on the left")
+        let sidebar = try XCTUnwrap(controller.chromeController.sidebarTabs, "tabs on the left")
         let first = try XCTUnwrap(sidebar.snapshot.tabs.first)
         XCTAssertEqual(sidebar.snapshot.tabs.count, 1)
         XCTAssertEqual(sidebar.snapshot.active, first.id)
@@ -1097,9 +1084,6 @@ final class RuntimeTests: XCTestCase {
 
     /// 顶部的 tab 条接上真库：开第一个 tab、New Tab、点 tab、点 × 都经 TABS_CHANGED 回到 tab 条。
     func testTheTopStripFollowsTheLibrary() throws {
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        WindowChrome.preferred = .native
         let restore = try isolateShell()
         defer { restore() }
         let config = dir.appendingPathComponent("config/config.toml")
@@ -1108,7 +1092,7 @@ final class RuntimeTests: XCTestCase {
         let (runtime, controller) = try open()
         defer { runtime.shutdown() }
         runtime.terminate = {}
-        let chrome = try XCTUnwrap(controller.chromeController)
+        let chrome = controller.chromeController
         XCTAssertEqual(chrome.layout?.position, .top)
         let strip = chrome.toolbar.tabStrip
         controller.pushGeometry()
@@ -1138,9 +1122,6 @@ final class RuntimeTests: XCTestCase {
     /// BEGIN_TAB_RENAME，那一格进入编辑；提交以后 TABS_CHANGED 带回新标题。空白处的菜单同样弹在记下
     /// 的位置。
     func testTabMenusAndRenameReachTheLibrary() throws {
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        WindowChrome.preferred = .native
         let restore = try isolateShell()
         defer { restore() }
         let config = dir.appendingPathComponent("config/config.toml")
@@ -1151,7 +1132,7 @@ final class RuntimeTests: XCTestCase {
         runtime.terminate = {}
         var popUps: [(menu: NSMenu, point: NSPoint, view: NSView)] = []
         controller.popUp = { popUps.append(($0, $1, $2)) }
-        let strip = try XCTUnwrap(controller.chromeController).toolbar.tabStrip
+        let strip = controller.chromeController.toolbar.tabStrip
         controller.pushGeometry()
         runtime.start()
         waitUntil("the first tab", strip.cells.count) { $0 == 1 }
@@ -1237,61 +1218,49 @@ final class RuntimeTests: XCTestCase {
         }
     }
 
-    /// 透明背景加模糊：Native 在进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回
-    /// 不透明、撤掉模糊；Drawn 要等进去以后。进出全屏失败时按 styleMask 重推。
+    /// 透明背景加模糊：进全屏的动画一开始（windowWillEnterFullScreen）就报全屏，Rust 退回不透明、
+    /// 撤掉模糊。进出全屏失败时按 styleMask 重推。
     func testANativeWindowTurnsOpaqueAsFullScreenBegins() throws {
         let config = dir.appendingPathComponent("config")
         try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
         try "[window]\nbackground_opacity = 0.8\nbackground_blur = true\n"
             .write(to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
-        let preferred = WindowChrome.preferred
-        defer { WindowChrome.preferred = preferred }
-        for chrome in [WindowChrome.native, .drawn] {
-            WindowChrome.preferred = chrome
-            let (runtime, controller) = try open()
-            defer { runtime.shutdown() }
-            // 退回不透明分两帧切（kelp-render.md §7.6），多画几帧。
-            let frames = {
-                for _ in 0..<3 {
-                    _ = controller.drawFrame(0)
-                    runtime.tick()
-                }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        // 退回不透明分两帧切（kelp-render.md §7.6），多画几帧。
+        let frames = {
+            for _ in 0..<3 {
+                _ = controller.drawFrame(0)
+                runtime.tick()
             }
-            controller.pushGeometry()
-            frames()
-            XCTAssertFalse(controller.window.isOpaque)
-            XCTAssertTrue(controller.container.isBlurred)
-            if let strip = controller.chromeController?.titlebarStrip {
-                XCTAssertEqual(strip.color.alphaComponent, 0.8, accuracy: 0.01)
-            }
-
-            controller.windowWillEnterFullScreen(
-                Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
-            frames()
-            switch chrome {
-            case .native:
-                XCTAssertTrue(controller.window.isOpaque)
-                XCTAssertFalse(controller.container.isBlurred)
-                XCTAssertEqual(controller.chromeController?.titlebarStrip.color.alphaComponent, 1)
-            case .drawn:
-                XCTAssertFalse(controller.window.isOpaque, "drawn waits for DidEnter")
-                XCTAssertTrue(controller.container.isBlurred)
-            }
-
-            // 进出全屏失败：按 styleMask（这里不在全屏）重推，恢复透明。
-            controller.windowDidFailToEnterFullScreen(controller.window)
-            frames()
-            XCTAssertFalse(controller.window.isOpaque)
-            XCTAssertTrue(controller.container.isBlurred)
-            controller.windowWillEnterFullScreen(
-                Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
-            frames()
-            XCTAssertEqual(controller.window.isOpaque, chrome == .native)
-            controller.windowDidFailToExitFullScreen(controller.window)
-            frames()
-            XCTAssertFalse(controller.window.isOpaque)
-            XCTAssertTrue(controller.container.isBlurred)
         }
+        let strip = controller.chromeController.titlebarStrip
+        controller.pushGeometry()
+        frames()
+        XCTAssertFalse(controller.window.isOpaque)
+        XCTAssertTrue(controller.container.isBlurred)
+        XCTAssertEqual(strip.color.alphaComponent, 0.8, accuracy: 0.01)
+
+        controller.windowWillEnterFullScreen(
+            Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
+        frames()
+        XCTAssertTrue(controller.window.isOpaque)
+        XCTAssertFalse(controller.container.isBlurred)
+        XCTAssertEqual(strip.color.alphaComponent, 1)
+
+        // 进出全屏失败：按 styleMask（这里不在全屏）重推，恢复透明。
+        controller.windowDidFailToEnterFullScreen(controller.window)
+        frames()
+        XCTAssertFalse(controller.window.isOpaque)
+        XCTAssertTrue(controller.container.isBlurred)
+        controller.windowWillEnterFullScreen(
+            Notification(name: NSWindow.willEnterFullScreenNotification, object: controller.window))
+        frames()
+        XCTAssertTrue(controller.window.isOpaque)
+        controller.windowDidFailToExitFullScreen(controller.window)
+        frames()
+        XCTAssertFalse(controller.window.isOpaque)
+        XCTAssertTrue(controller.container.isBlurred)
     }
 
     // MARK: 拖放

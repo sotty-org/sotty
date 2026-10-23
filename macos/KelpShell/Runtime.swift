@@ -94,7 +94,7 @@ final class Runtime {
     func openWindow(contentSize: NSSize, seed: UInt64 = 0) -> TerminalWindowController? {
         guard let app else { return nil }
         let controller = TerminalWindowController(
-            contentSize: contentSize, runtime: self, chrome: WindowChrome.preferred)
+            contentSize: contentSize, runtime: self)
         let view = controller.view
         var config = kelp_window_config_s(
             surface_kind: UInt32(KELP_SURFACE_CA_METAL_LAYER.rawValue),
@@ -102,7 +102,8 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            chrome: controller.chrome.cValue,
+            // Swift 外壳只用原生的 tab 栏和侧栏（Drawn 已删，macos-shell.md §3.6）。
+            chrome: UInt32(KELP_CHROME_NATIVE.rawValue),
             seed: seed)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)

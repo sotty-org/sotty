@@ -54,7 +54,7 @@ final class TabDragTests: XCTestCase {
         sidebarWindow.contentViewController = sidebar
         sidebarWindow.setContentSize(NSSize(width: 220, height: 300))
         source = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         source.window.title = "source"
     }
 
@@ -195,7 +195,7 @@ final class TabDragTests: XCTestCase {
         let saved = (TerminalWindowController.topWindowOwner, TerminalWindowController.isOnScreen)
         defer { (TerminalWindowController.topWindowOwner, TerminalWindowController.isOnScreen) = saved }
         let terminal = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .native)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         defer { terminal.detach() }
         terminal.window.setFrameOrigin(NSPoint(x: 100, y: 100))
         let inside = NSPoint(x: terminal.window.frame.midX, y: terminal.window.frame.midY)

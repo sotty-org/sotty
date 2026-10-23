@@ -8,13 +8,12 @@ import CKelp
 final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput {
     let window: NSWindow
     let view: TerminalView
-    /// view 的父 view，模糊垫在它里面（SET_BACKDROP）。Drawn 时是窗口的 contentView。
+    /// view 的父 view，模糊垫在它里面（SET_BACKDROP）。是终端那一栏。
     let container: TerminalContainer
-    let chrome: WindowChrome
-    /// Native 时窗口的内容（终端一栏和侧栏）。Drawn 时 nil，container 是窗口的 contentView。
-    private(set) var chromeController: ChromeController?
+    /// 窗口的内容：终端一栏和侧栏，tab 栏在 toolbar 里（NativeChrome.swift）。
+    let chromeController: ChromeController
     private(set) var handle: kelp_window_t?
-    /// Native 时推过标题栏（kelp_window_set_titlebar）没有。第一次在第一次 resize 之前推。
+    /// 推过标题栏（kelp_window_set_titlebar）没有。第一次在第一次 resize 之前推。
     private var nativeTitlebarPushed = false
     private var framePending = false
     /// 按 vsync 画帧（§1.2）。nil 时走第 1 阶段的"下一轮 run loop 画"：display link 默认开不开
@@ -36,26 +35,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 拖 tab 时按下的那一点离窗口左上角多远（TabDrag.swift），拖出窗口时新窗口照它摆。
     var tabGrab: NSSize?
     private(set) weak var runtime: Runtime?
-    /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
-    private var inlineEdit: (id: UInt64, field: InlineField)?
-    /// 就地编辑结束了：提交时带文字，取消时 nil（kelp_inline_edit_ended）。测试换成记录的闭包。
-    lazy var inlineEditEnded: @MainActor (UInt64, String?) -> Void = { [weak runtime] id, text in
-        guard let app = runtime?.app else { return }
-        // 文字里有 NUL 时 withCString 会在那里截断；tab 名字里不会有，不另外处理。
-        if let text {
-            text.withCString { kelp_inline_edit_ended(app, id, $0) }
-        } else {
-            kelp_inline_edit_ended(app, id, nil)
-        }
-    }
 
-    /// 用户改了侧栏（Native）：宽度（点）和折叠（kelp_window_sidebar_changed）。测试换成记录的闭包。
+    /// 用户改了侧栏：宽度（点）和折叠（kelp_window_sidebar_changed）。测试换成记录的闭包。
     lazy var sidebarChanged: @MainActor (CGFloat, Bool) -> Void = { [unowned self] width, collapsed in
         guard let handle = self.handle else { return }
         kelp_window_sidebar_changed(handle, Float(width), collapsed)
     }
 
-    /// 原生 tab 栏上的操作（Native）：kelp_tab_*。测试换成记录的结构。
+    /// 原生 tab 栏上的操作：kelp_tab_*。测试换成记录的结构。
     lazy var tabActions = TabActions(
         select: { [unowned self] id in
             guard let handle = self.handle else { return }
@@ -78,7 +65,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         moveTab: { [unowned self] tab, index in
             guard let handle = self.handle else { return }
             // 挪之前按快照看是不是从别的窗口拖来的：是的话焦点跟着 tab 走，和 pane 一样。
-            let here = self.chromeController?.tabs.tabs.contains { $0.id == tab } ?? false
+            let here = self.chromeController.tabs.tabs.contains { $0.id == tab }
             kelp_tab_move_to_window(handle, tab, index)
             if !here { self.runtime?.present(self.window) }
         },
@@ -117,12 +104,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 窗口只建不显示：显示由 AppDelegate 在 kelp_window_new 之后做，测试里一直不显示。
-    /// runtime 给对话框、右键菜单和就地编辑回报用。
-    init(contentSize: NSSize, runtime: Runtime?, chrome: WindowChrome = .drawn) {
-        // 透明标题栏、内容铺满：Drawn 时标题栏这一条显示 Rust 画的 tab 栏，Native 时左侧栏铺到
-        // 窗口顶边、终端顶到标题栏下面。标题文字隐藏，但标题照样设，Window 菜单和 Mission Control
-        // 要用（和 winit 前端一样，kelp-shell.md §2）。
-        self.chrome = chrome
+    /// runtime 给对话框和右键菜单回报用。
+    init(contentSize: NSSize, runtime: Runtime?) {
+        // 透明标题栏、内容铺满：左侧栏铺到窗口顶边、终端顶到标题栏下面。标题文字隐藏，但标题照样设，
+        // Window 菜单和 Mission Control 要用（和 winit 前端一样，kelp-shell.md §2）。
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -130,6 +115,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             defer: false)
         view = TerminalView(frame: NSRect(origin: .zero, size: contentSize))
         container = TerminalContainer(terminal: view, frame: view.frame)
+        chromeController = ChromeController(container: container, size: contentSize)
         super.init()
         self.runtime = runtime
         window.title = "Kelp"
@@ -137,32 +123,25 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         window.titleVisibility = .hidden
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
-        switch chrome {
-        case .drawn:
-            view.autoresizingMask = [.width, .height]
-            window.contentView = container
-        case .native:
-            let controller = ChromeController(container: container, size: contentSize)
-            controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
-            // 调用时才取 tabActions：测试建好窗口以后再换。
-            controller.tabActions = TabActions(
-                select: { [unowned self] in self.tabActions.select($0) },
-                close: { [unowned self] in self.tabActions.close($0) },
-                new: { [unowned self] in self.tabActions.new() },
-                movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) },
-                moveTab: { [unowned self] in self.tabActions.moveTab($0, $1) },
-                tabDragBegan: { [unowned self] in self.tabActions.tabDragBegan($0) },
-                tabDragEnded: { [unowned self] in self.tabActions.tabDragEnded($0, $1, $2) },
-                rename: { [unowned self] in self.tabActions.rename($0, $1, $2) },
-                contextMenu: { [unowned self] in self.tabActions.contextMenu($0, $1, $2) },
-                barContextMenu: { [unowned self] in self.tabActions.barContextMenu($0, $1) })
-            chromeController = controller
-            // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
-            window.toolbar = controller.toolbar.toolbar
-            window.toolbarStyle = ChromeToolbar.style
-            window.contentViewController = controller
-            window.setContentSize(contentSize)
-        }
+        let controller = chromeController
+        controller.sidebarChanged = { [unowned self] in self.sidebarChanged($0, $1) }
+        // 调用时才取 tabActions：测试建好窗口以后再换。
+        controller.tabActions = TabActions(
+            select: { [unowned self] in self.tabActions.select($0) },
+            close: { [unowned self] in self.tabActions.close($0) },
+            new: { [unowned self] in self.tabActions.new() },
+            movePane: { [unowned self] in self.tabActions.movePane($0, $1, $2) },
+            moveTab: { [unowned self] in self.tabActions.moveTab($0, $1) },
+            tabDragBegan: { [unowned self] in self.tabActions.tabDragBegan($0) },
+            tabDragEnded: { [unowned self] in self.tabActions.tabDragEnded($0, $1, $2) },
+            rename: { [unowned self] in self.tabActions.rename($0, $1, $2) },
+            contextMenu: { [unowned self] in self.tabActions.contextMenu($0, $1, $2) },
+            barContextMenu: { [unowned self] in self.tabActions.barContextMenu($0, $1) })
+        // 先装 toolbar 再定内容尺寸：toolbar 让标题栏变高，内容尺寸照样是 contentSize。
+        window.toolbar = controller.toolbar.toolbar
+        window.toolbarStyle = ChromeToolbar.style
+        window.contentViewController = controller
+        window.setContentSize(contentSize)
         window.initialFirstResponder = view
         window.makeFirstResponder(view)
         window.delegate = self
@@ -225,9 +204,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         dialogs.dismissAll()
         announcer.cancel()
         // Rust 那边窗口已经没了，不回报。
-        inlineEdit?.field.abandon()
-        inlineEdit = nil
-        chromeController?.abandonRename()
+        chromeController.abandonRename()
         if let keyUpMonitor {
             NSEvent.removeMonitor(keyUpMonitor)
             self.keyUpMonitor = nil
@@ -239,11 +216,11 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     /// 标题栏几何和 view 的尺寸都推给 Rust。窗口显示以后、全屏切换以后调。
     func pushGeometry() {
-        if chrome == .native { pushNativeTitlebar(fullscreen: window.styleMask.contains(.fullScreen)) }
+        pushNativeTitlebar(fullscreen: window.styleMask.contains(.fullScreen))
         resize(size: view.bounds.size, scale: view.scale)
     }
 
-    /// Native：标题栏不盖在 view 上，几何传 0，只报全屏（菜单的 Enter/Exit Full Screen 按它显示）。
+    /// 标题栏不盖在 view 上，几何传 0，只报全屏（菜单的 Enter/Exit Full Screen 按它显示）。
     /// 第一次调用定下网格，所以第一次 resize 之前也要推（kelp.h 的 kelp_window_set_titlebar）。
     private func pushNativeTitlebar(fullscreen: Bool) {
         guard let handle else { return }
@@ -384,21 +361,15 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return true
     }
 
-    /// Drawn 时先推标题栏几何再推尺寸（kelp.h：set_titlebar 在 resize 之前）；Native 时标题栏只在
-    /// 显示后和进出全屏时推（pushGeometry），这里只补第一次。resize 里 Rust 已经画好这一帧，
+    /// 标题栏只在显示后和进出全屏时推（pushGeometry），这里只补第一次（kelp.h：第一次 set_titlebar 在
+    /// resize 之前）。resize 里 Rust 已经画好这一帧，
     /// 和尺寸变化落在同一个 CA 事务里，这里不再调 kelp_window_frame：改尺寸后的一段时间里 Rust 把
     /// layer 的 presentsWithTransaction 打开（kelp-render gpu/layer.rs 的 RESIZE_SYNC），present 同步
     /// 提交进当前事务。
     func resize(size: CGSize, scale: CGFloat) {
         guard let handle else { return }
-        switch chrome {
-        case .drawn:
-            var titlebar = titlebarMetrics()
-            kelp_window_set_titlebar(handle, &titlebar)
-        case .native:
-            if !nativeTitlebarPushed {
-                pushNativeTitlebar(fullscreen: window.styleMask.contains(.fullScreen))
-            }
+        if !nativeTitlebarPushed {
+            pushNativeTitlebar(fullscreen: window.styleMask.contains(.fullScreen))
         }
         kelp_window_resize(handle, size.width, size.height, scale)
         // 这里也画了一帧，不经过 drawFrame。
@@ -421,10 +392,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         }
     }
 
-    /// Native：动画一开始就报全屏，透明背景在动画期间已经退回不透明（Rust 的 sync_opacity）。
-    /// Drawn 照旧在进去以后报：标题栏几何要等全屏以后才对。
+    /// 动画一开始就报全屏，透明背景在动画期间已经退回不透明（Rust 的 sync_opacity）。
     func windowWillEnterFullScreen(_ notification: Notification) {
-        if chrome == .native { pushNativeTitlebar(fullscreen: true) }
+        pushNativeTitlebar(fullscreen: true)
     }
 
     /// 保底：view 的 viewDidEndLiveResize 没到（比如拖动中 view 换了位置）时也告诉 Rust 拖完了，
@@ -435,7 +405,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }
 
-    /// 失败时不会再有 DidEnter、DidExit：按 styleMask 重推，否则 Native 在 WillEnter 报的全屏一直留着
+    /// 失败时不会再有 DidEnter、DidExit：按 styleMask 重推，否则在 WillEnter 报的全屏一直留着
     /// （背景一直不透明，菜单一直是 Exit Full Screen）。
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { pushGeometry() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) { pushGeometry() }
@@ -461,12 +431,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             if window.isVisible { window.toggleFullScreen(nil) }
         case KELP_EFFECT_SET_MIN_SIZE:
             let size = NSSize(width: data.size.w, height: data.size.h)
-            // Native 时只是终端区的：窗口的最小尺寸由 AppKit 按约束合出来（加上侧栏和标题栏）。
-            if let chromeController {
-                chromeController.setTerminalMinSize(size)
-            } else {
-                window.contentMinSize = size
-            }
+            // 只是终端区的：窗口的最小尺寸由 AppKit 按约束合出来（加上侧栏和标题栏）。
+            chromeController.setTerminalMinSize(size)
         case KELP_EFFECT_SET_APPEARANCE:
             switch kelp_appearance_e(rawValue: UInt32(data.appearance)) {
             case KELP_APPEARANCE_LIGHT: window.appearance = NSAppearance(named: .aqua)
@@ -480,13 +446,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             container.setBlur(data.backdrop.blur)
         case KELP_EFFECT_SET_CURSOR:
             cursor(data.cursor).set()
-        case KELP_EFFECT_SET_TOOLTIP:
-            view.toolTip = data.string.ptr == nil ? nil : Clipboard.string(data.string)
         case KELP_EFFECT_SET_IME_RECT:
             let r = data.rect
             imeRect = NSRect(x: r.x, y: r.y, width: r.w, height: r.h)
-        case KELP_EFFECT_TITLEBAR_PRESS:
-            titlebarPress()
         case KELP_EFFECT_SHOW_DIALOG:
             let dialog = data.dialog
             dialogs.show(id: dialog.id, json: Clipboard.data(dialog.json))
@@ -499,22 +461,17 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             popUpMenu(
                 json: Clipboard.data(popup.json), x: popup.x, y: popup.y,
                 saved: kelp_menu_anchor_e(rawValue: UInt32(popup.anchor)) == KELP_MENU_ANCHOR_SAVED)
-        case KELP_EFFECT_BEGIN_INLINE_EDIT:
-            // 指向的结构和里面的 text 只在这次回调期间有效：先拷下来。
-            if let edit = data.inline_edit { beginInlineEdit(edit.pointee) }
-        case KELP_EFFECT_END_INLINE_EDIT:
-            endInlineEdit(id: data.inline_edit_end.id, keep: data.inline_edit_end.keep)
         case KELP_EFFECT_TAB_LAYOUT_CHANGED:
             // 建窗口时（窗口还没显示）不做折叠动画。
-            chromeController?.apply(TabLayout(data.tab_layout), animate: window.isVisible)
+            chromeController.apply(TabLayout(data.tab_layout), animate: window.isVisible)
         case KELP_EFFECT_TABS_CHANGED:
             // 只在回调期间有效：先拷出来。坏的 JSON 留着旧的列表。
             if let snapshot = TabSnapshot(json: Clipboard.data(data.string)) {
                 announcer.show(snapshot)
-                chromeController?.showTabs(snapshot)
+                chromeController.showTabs(snapshot)
             }
         case KELP_EFFECT_BEGIN_TAB_RENAME:
-            chromeController?.beginRename(data.id)
+            chromeController.beginRename(data.id)
         case KELP_EFFECT_BEGIN_PANE_DRAG:
             // 指向的结构和 title 只在这次回调期间有效：先拷下来。
             if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
@@ -526,7 +483,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return true
     }
 
-    // MARK: 右键菜单和就地改名
+    // MARK: 右键菜单
 
     /// 不在派发里弹：popUp 会转嵌套的 run loop，期间 tick 产生的效果（包括 REQUEST_FRAME）要等它
     /// 返回才派发，终端停止刷新（kelp.h 的 POPUP_MENU）。saved：弹在 menuAnchor（原生 tab 栏的
@@ -552,41 +509,6 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 at: CGPoint(x: p.x, y: self.view.bounds.height - p.y),
                 mods: KeyTranslation.mods(NSEvent.modifierFlags))
         }
-    }
-
-    private func beginInlineEdit(_ edit: kelp_inline_edit_s) {
-        let id = edit.id
-        // 上一个应该已经结束了（Session 先提交再开始）；万一还在，移走输入框、按取消回报一次，免得
-        // Rust 一直等它的结果、那个 tab 的标题一直不画（和 winit 前端一样）。
-        if let stale = inlineEdit {
-            inlineEdit = nil
-            stale.field.abandon()
-            inlineEditEnded(stale.id, nil)
-        }
-        let r = edit.rect
-        let font = NSFont.systemFont(
-            ofSize: CGFloat(edit.font_size), weight: NSFont.Weight(CGFloat(edit.font_weight)))
-        // 挂不上（view 不在窗口里）时 begin 当场回调取消，也就是在这次效果回调里回报。
-        let field = InlineField.begin(
-            in: view, rect: NSRect(x: r.x, y: r.y, width: r.w, height: r.h), font: font,
-            text: Clipboard.string(edit.text)
-        ) { [weak self] outcome in
-            guard let self else { return }
-            if self.inlineEdit?.id == id { self.inlineEdit = nil }
-            switch outcome {
-            case let .commit(text): self.inlineEditEnded(id, text)
-            case .cancel: self.inlineEditEnded(id, nil)
-            }
-        }
-        if let field { inlineEdit = (id, field) }
-    }
-
-    /// keep：照常提交（回调照常回报）；否则移走输入框、不回报（tab 被关了）。id 对不上或者已经
-    /// 结束了什么也不做。
-    private func endInlineEdit(id: UInt64, keep: Bool) {
-        guard let edit = inlineEdit, edit.id == id else { return }
-        inlineEdit = nil
-        if keep { edit.field.commit() } else { edit.field.abandon() }
     }
 
     /// 有 display link 时在下一个 vsync 画；没有时同一轮 run loop 里的请求合成一次，在下一轮画。
@@ -624,8 +546,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             window.invalidateShadow()
         }
         window.backgroundColor = color
-        // Native 时终端上面那条和纯色侧栏不在 Metal 里，按终端的不透明度画。
-        chromeController?.setBackground(
+        // 终端上面那条和纯色侧栏不在 Metal 里，按终端的不透明度画。
+        chromeController.setBackground(
             NSColor(
                 srgbRed: CGFloat(bg.r) / 255, green: CGFloat(bg.g) / 255,
                 blue: CGFloat(bg.b) / 255, alpha: CGFloat(bg.opacity)))
@@ -639,75 +561,5 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_CURSOR_OPEN_HAND: return .openHand
         default: return .arrow
         }
-    }
-
-    /// 在 Rust 画的标题栏的拖动区按下了。这时还在 mouseDown 的处理里（kelp_window_mouse_button 的
-    /// 派发），NSApp.currentEvent 就是这次按下：双击按系统设置缩放或最小化，否则开始拖窗口。
-    ///
-    /// 拖动和缩放都放到下一轮、派发之外做：performDrag 可能要跑完整个拖动的 tracking loop 才返回，
-    /// 在派发里调的话，拖动期间 Rust 的效果都排在这次派发后面，内容停住；这期间跑到的 QUIT 块
-    /// 也会在派发途中释放 app。下一轮在 mouseDown 处理完之后、取下一个事件之前，鼠标还按着。
-    private func titlebarPress() {
-        guard window.isVisible, !window.styleMask.contains(.fullScreen),
-            let event = NSApp.currentEvent,
-            event.type == .leftMouseDown,
-            event.window === window,
-            !event.modifierFlags.contains(.control)
-        else { return }
-        Runtime.nextTurn { [weak self] in self?.titlebarAction(for: event) }
-    }
-
-    private func titlebarAction(for event: NSEvent) {
-        if event.clickCount == 2 {
-            switch Self.doubleClickAction() {
-            case "Minimize": window.miniaturize(nil)
-            case "None", "Do Nothing": break
-            default: window.zoom(nil)
-            }
-        } else {
-            window.performDrag(with: event)
-        }
-    }
-
-    /// 系统设置里"连按窗口标题栏"的动作（和 kelp-platform 的 parse_double_click_action 一样）。
-    static func doubleClickAction() -> String {
-        let defaults = UserDefaults.standard
-        if let value = defaults.string(forKey: "AppleActionOnDoubleClick") {
-            return value
-        }
-        return defaults.bool(forKey: "AppleMiniaturizeOnDoubleClick") ? "Minimize" : "Maximize"
-    }
-
-    // MARK: 标题栏几何
-
-    /// 标题栏压在内容视图上的部分（和 kelp-platform 的 titlebar_metrics 一样）。点，原点在 view
-    /// 左上角。
-    func titlebarMetrics() -> kelp_titlebar_s {
-        // contentLayoutRect 是窗口里不被标题栏挡住的部分，换到 view 里，它的顶边到 view 顶边的距离
-        // 就是标题栏盖住的高度。全屏时也照样读（"全屏时始终显示菜单栏"时标题栏会一直压在内容上）。
-        let layout = view.convert(window.contentLayoutRect, from: nil)
-        let height = max(view.bounds.maxY - layout.maxY, 0)
-        var buttons: NSRect?
-        for kind in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            // 全屏时按钮挪到系统另建的标题栏窗口里，坐标换不到这个 view 上，不算。
-            guard let button = window.standardWindowButton(kind), !button.isHidden,
-                button.window === window
-            else { continue }
-            let r = topLeft(button.convert(button.bounds, to: view))
-            buttons = buttons.map { $0.union(r) } ?? r
-        }
-        // 标准标题栏时按钮在内容视图上方（y 为负），不压在内容上。
-        let shown = buttons.flatMap { $0.maxY > 0 ? $0 : nil }
-        let rect = shown ?? .zero
-        return kelp_titlebar_s(
-            height: height,
-            has_buttons: shown != nil,
-            fullscreen: window.styleMask.contains(.fullScreen),
-            buttons: kelp_rect_s(
-                x: rect.origin.x, y: rect.origin.y, w: rect.width, h: rect.height))
-    }
-
-    private func topLeft(_ r: NSRect) -> NSRect {
-        NSRect(x: r.minX, y: view.bounds.height - r.maxY, width: r.width, height: r.height)
     }
 }

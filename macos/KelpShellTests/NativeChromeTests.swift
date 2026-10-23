@@ -19,8 +19,8 @@ final class NativeChromeTests: XCTestCase {
         // 拖分隔条的测试从 NSApp 的事件队列取事件：别的测试漏下的先清掉。
         while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
         controller = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
-        chrome = try XCTUnwrap(controller.chromeController)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
+        chrome = controller.chromeController
         controller.sidebarChanged = { [unowned self] width, collapsed in
             reported.append("\(Int(width)) \(collapsed ? "collapsed" : "expanded")")
         }
@@ -145,9 +145,9 @@ final class NativeChromeTests: XCTestCase {
     /// 两个窗口的 toolbar 互不影响：identifier 一样时 AppKit 会互相同步，插 item 时抛异常。
     func testTwoWindowsHaveTheirOwnToolbars() throws {
         let other = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
         defer { other.detach() }
-        let otherChrome = try XCTUnwrap(other.chromeController)
+        let otherChrome = other.chromeController
         layout(KELP_TAB_POSITION_TOP)
         otherChrome.apply(TabLayout(position: .left), animate: false)
         XCTAssertEqual(controller.window.toolbar?.items.map(\.itemIdentifier), [.tabStrip, .newTab])
@@ -266,12 +266,10 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(controller.handle(effect: effect))
     }
 
-    /// 模糊垫在终端下面，铺满终端那一栏（包括终端上面那一条）；不接点击；关掉时藏起来。Drawn 也一样。
+    /// 模糊垫在终端下面，铺满终端那一栏（包括终端上面那一条）；不接点击；关掉时藏起来。
     func testTheBackdropBlursBelowTheTerminal() throws {
-        let drawn = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
-        defer { drawn.detach() }
-        for c in [controller!, drawn] {
+        do {
+            let c = controller!
             let container = c.container
             XCTAssertFalse(container.isBlurred)
             backdrop(c, blur: true)
@@ -403,7 +401,7 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertEqual(reported, ["300 collapsed"])
     }
 
-    /// Native 时 SET_MIN_SIZE 只管终端区：窗口的最小尺寸由约束合出来，加上侧栏的最小宽度和标题栏。
+    /// SET_MIN_SIZE 只管终端区：窗口的最小尺寸由约束合出来，加上侧栏的最小宽度和标题栏。
     func testMinSizeIsTheTerminals() {
         layout(KELP_TAB_POSITION_LEFT)
         var effect = kelp_effect_s()
@@ -420,27 +418,6 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertEqual(controller.view.bounds.width, 300, accuracy: 0.5)
         XCTAssertEqual(controller.view.bounds.height, 150, accuracy: 0.5)
         XCTAssertGreaterThan(content.height, 150, "plus the titlebar above the terminal")
-    }
-
-    /// Drawn 时没有 split view：内容是终端的父 view，终端铺满；SET_MIN_SIZE 照旧设窗口的
-    /// contentMinSize。
-    func testDrawnKeepsTheViewAsTheContent() {
-        let drawn = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
-        defer { drawn.detach() }
-        XCTAssertNil(drawn.chromeController)
-        XCTAssertNil(drawn.window.toolbar)
-        XCTAssertTrue(drawn.window.contentView === drawn.container)
-        XCTAssertTrue(drawn.view.superview === drawn.container)
-        drawn.window.setContentSize(NSSize(width: 640, height: 300))
-        XCTAssertEqual(drawn.view.frame, drawn.container.bounds)
-        XCTAssertEqual(drawn.view.frame.size, NSSize(width: 640, height: 300))
-        XCTAssertTrue(drawn.window.firstResponder === drawn.view)
-        var effect = kelp_effect_s()
-        effect.tag = KELP_EFFECT_SET_MIN_SIZE.rawValue
-        effect.data.size = kelp_size_s(w: 300, h: 150)
-        XCTAssertTrue(drawn.handle(effect: effect))
-        XCTAssertEqual(drawn.window.contentMinSize, NSSize(width: 300, height: 150))
     }
 
     // MARK: 改名什么时候结束（4a-4）

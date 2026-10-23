@@ -32,7 +32,7 @@ final class SidebarPaneDropTests: XCTestCase {
         sidebar.show(three)
         window.layoutIfNeeded()
         source = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         source.window.title = "source"
         board = NSPasteboard.withUniqueName()
         board.clearContents()
@@ -160,7 +160,7 @@ final class SidebarPaneDropChromeTests: XCTestCase {
     func testDropsGoThroughTheWindowController() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let controller = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
         defer { controller.detach() }
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_TAB_LAYOUT_CHANGED.rawValue
@@ -170,7 +170,7 @@ final class SidebarPaneDropChromeTests: XCTestCase {
         XCTAssertTrue(controller.handle(effect: effect))
         var moves: [String] = []
         controller.tabActions.movePane = { moves.append("move \($0) \($1) \($2 === controller.window)") }
-        let sidebar = try XCTUnwrap(controller.chromeController?.sidebarTabs)
+        let sidebar = try XCTUnwrap(controller.chromeController.sidebarTabs)
         sidebar.actions.movePane(9, 1, controller.window)
         XCTAssertEqual(moves, ["move 9 1 true"])
         XCTAssertFalse(controller.window.isVisible, "the tests never show a window")
