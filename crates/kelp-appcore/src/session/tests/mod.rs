@@ -1202,8 +1202,6 @@ fn native_fx(app: &mut Session) -> Vec<NativeFx> {
     out
 }
 
-// ---- 多窗口（macos-shell.md 第 4b 阶段第 9 节） ----
-
 const WIN2: WindowId = WindowId(8);
 const WIN3: WindowId = WindowId(9);
 
@@ -1294,10 +1292,6 @@ fn moving_a_tab_to_another_window() {
     );
     assert!(h.app.panes.get(a.pane).is_some(), "nothing closed");
 }
-
-// ---- 第 1 步变异核对漏掉的四处（macos-shell.md 第 4b 阶段第 1 节） ----
-
-// ---- 第 2 步复查（afb）的后续 ----
 
 /// 派发到现在为止的效果，收下各窗口弹出的提示（窗口、id、标题）。
 #[cfg(target_os = "macos")]
@@ -1413,8 +1407,6 @@ fn closing_the_last_window_under_a_quit_prompt_lets_the_system_quit() {
     assert_eq!(seen, ["App(ReplyTerminate(true))"]);
 }
 
-// ---- 4a-6：把 pane 拆成 tab ----
-
 /// WIN 里两个 tab：A 有 a、b 两个 pane（焦点在 b），后面是 C（一个 pane）。A 是活动 tab。
 #[cfg(target_os = "macos")]
 fn split_tab_then_another(h: &mut Offscreen) -> (FakeTab, FakeTab, FakeTab) {
@@ -1462,8 +1454,6 @@ fn panes_moved_to_another_window_draw_there() {
     assert_eq!(h.app.windows.of_tab(a.tab), Some(WIN));
     draw_both(&mut h);
 }
-
-// ---- 4a-6：pane 的抓手 ----
 
 /// 原生 tab 栏的窗口，一个 tab 上下分成 a（上）、b（下），焦点在 b。返回两个 pane 的矩形
 /// （逻辑 pt）。
