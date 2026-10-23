@@ -22,9 +22,8 @@ const KNOWN: &[(u16, bool, &str)] = &[
     (1039, true, "decrqm-unimplemented-modes"),
     (1045, true, "decrqm-unimplemented-modes"),
     (2033, true, "decrqm-unimplemented-modes"),
+    (1036, true, "decrqm-unimplemented-modes"),
     (2048, true, "decrqm-unimplemented-modes"),
-    (1007, true, "mode-defaults-1007-1036"),
-    (1036, true, "mode-defaults-1007-1036"),
 ];
 
 fn replies(input: &str) -> (String, String) {

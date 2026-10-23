@@ -502,22 +502,12 @@ found_by = "A1（tests/dcs.rs decscusr-0）"
 
 [[divergence]]
 id = "decrqm-unimplemented-modes"
-sequence = '\e[2$p、\e[12$p、\e[?3$p、\e[?4$p、\e[?8$p、\e[?40$p、\e[?45$p、\e[?67$p、\e[?1035$p、\e[?1039$p、\e[?1045$p、\e[?2033$p、\e[?2048$p'
+sequence = '\e[2$p、\e[12$p、\e[?3$p、\e[?4$p、\e[?8$p、\e[?40$p、\e[?45$p、\e[?67$p、\e[?1035$p、\e[?1036$p、\e[?1039$p、\e[?1045$p、\e[?2033$p、\e[?2048$p'
 ghostty = "这些模式在它的模式表里，按状态报 1 或 2（SRM 默认报 1）"
 alacritty = "未比较"
 kelp = "own"
-reason = "kelp-vt 的模式表里没有这些模式（KAM、SRM、DECSCLM、DECARM、?40、反向折行 ?45/?1045、DECBKM、?1035、?1039、?2033），或者只记录、行为没实现（DECCOLM ?3、?2048），一律报 0（不认识），免得程序以为功能可用（M1 审查 11）。esctest 的 DECRQM 组因此有 5 个失败（KAM、SRM、DECCOLM、DECSCLM、DECBKM）"
+reason = "kelp-vt 的模式表里没有这些模式（KAM、SRM、DECSCLM、DECARM、?40、反向折行 ?45/?1045、DECBKM、?1035、?1036、?1039、?2033），或者只记录、行为没实现（DECCOLM ?3、?2048），一律报 0（不认识），免得程序以为功能可用（M1 审查 11）。?1036（alt-sends-escape）kelp-vt 不看，Option 键发不发 ESC 由宿主的设置决定；等键盘编码真的读它了再照 libghostty 报。esctest 的 DECRQM 组因此有 5 个失败（KAM、SRM、DECCOLM、DECSCLM、DECBKM）"
 status = "decided"
-found_by = "kelp-vt-difftest/tests/decrqm.rs"
-
-[[divergence]]
-id = "mode-defaults-1007-1036"
-sequence = '\e[?1007$p、\e[?1036$p'
-ghostty = "默认开（报 1）"
-alacritty = "未比较"
-kelp = "own"
-reason = "kelp-vt 默认关（报 2）。1007 关着时，alt screen 里没开鼠标上报、也没自己开 1007 的程序收不到滚轮转成的方向键，滚轮去滚视口（kelp-appcore mouse.rs wheel_target）。要不要改默认值待定"
-status = "open"
 found_by = "kelp-vt-difftest/tests/decrqm.rs"
 
 [[divergence]]
