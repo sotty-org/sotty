@@ -140,8 +140,75 @@
   - 这样每个 vsync 最多画一帧，空闲时 display link 暂停，功耗和现在一样。
 - **阶段安排**：
   - 第 1 阶段先不用 display link。`REQUEST_FRAME` 时 Swift 在下一轮 run loop 调 `kelp_window_frame`，行为和现在一样。
-  - display link 作为第 1 阶段之后的独立任务（归 kelp-render，也就是我），在安静窗口量过再默认开启。
+  - 1b（kelp-b1，dev/kelp-display-link）接上了 display link（`macos/KelpShell/FrameLink.swift`）。现在默认开，`defaults write <bundle id> KelpDisplayLink -bool NO` 或启动参数 `-KelpDisplayLink NO` 切回去。默认用哪条路**待定**，见 §1.2.1。
+- **为什么用 `NSView.displayLink`，不用 CVDisplayLink**：
+  - 【事实】SDK 的 `CVDisplayLink.h` 整段标了 `API_DEPRECATED(... macos(10.4, 15.0))`，替代品就是 `NSView`/`NSWindow`/`NSScreen` 的 `displayLink(target:selector:)`；
+  - 【事实】CVDisplayLink 的回调在它自己的线程上，Kelp 在主线程画，还得再跳一次；`NSView.displayLink` 的回调直接在主 run loop 上；
+  - 【事实】`NSView.h`：view 隐藏或者不在任何屏幕上时不回调，窗口被遮住、最小化时自然停；view 换屏时跟着换（"in-sync with the display the view is on"）；
+  - 部署目标是 macOS 14.0，正好够用。
+- **怎么启停**（`FrameLink`）：
+  - 建好先暂停，加进主 run loop 的 common modes：live resize（eventTracking）、sheet 和退出确认（modalPanel）期间照样出帧（`FrameLinkTests` 用 `NSScreen.displayLink` 在这几个 mode 下实测，不开窗口）。
+  - `REQUEST_FRAME` 时 resume；每个 vsync 调一次 `kelp_window_frame(win, targetTimestamp)`，返回 false 就暂停。
+  - `kelp_window_frame` 里 Rust 可能派发效果，回调里又来 `REQUEST_FRAME`（resume）然后才返回 false：这次请求不能丢，所以只在"这一帧之后没人再要"时暂停（`testARequestDuringTheFrameIsKept`）。
+  - CADisplayLink 强引用 target，target 是一个弱引用回来的小对象；关窗时先停掉 display link 再 `kelp_window_free`。
 - **ProMotion**【待验证】：120 Hz 屏上可以用 `preferredFrameRateRange` 明确请求刷新率，要实机看。
+
+#### 1.2.1 默认开不开：真窗口测量（2026-10-23）
+
+结论：**待定**。kelp-f6 先定过"默认 run loop + `desired_maximum_frame_latency` 2"，后来撤回（2026-10-23）：当时只看了打字延迟一项。还缺下面几项，齐了以后几个方案放在一起比，交给用户定：
+- ghostty 默认跟 vsync 的理由（kernel panic、DisplayLink 外接屏）和它对我们适不适用，见本节末尾"ghostty 的 window-vsync"；
+- ghostty 式的"只在有变化时才跑 display link"，加上"空闲时回显马上画"的混合方案；
+- 空闲 CPU（显示器亮着和睡着分开比，加一个对照组）；
+- 内存：每遍的 phys_footprint，frame latency 1 和 2 差的那块 drawable；
+- GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（ghostty #14068 的教训：每次唤醒画一帧比跟 vsync 费 GPU）；
+- cat 段 Swift 和 winit 的差距（winit 只跑了 1 遍）；
+- link 模式每秒上万次 tick 修掉以后再量一次（下面的推断）。
+
+【实测】`experiments/frame-bench/run.sh run`，main 3817aab1，release 带 `frame-stats`，17:40–17:51。
+- 内容：winit 1 遍；Swift 两种画法（link、runloop）× frame latency 1、2，各 3 遍，三轮里轮换顺序，共 13 遍。
+- 每遍约 51 秒：空闲 25 秒（只算后 15 秒）、提示符上打 60 个键、cat 12 秒期间每 100 ms 一个键。
+- 条件：13 遍都接电源，Low Power Mode 关；窗口在 120 Hz 的外接屏上（1 个刷新间隔 8.33 ms）；Swift 窗口全程只是 visible（没成为 key，也没被遮住）。
+- 线程优先级（`ps -M`）：主线程都是 46，cat 段最忙的线程（约 87% CPU）都是 31，winit 也一样。
+- 开关核对（`run.sh` 每遍都做）：runloop 的 6 遍没有一帧带 slack，link 的 6 遍每帧都带；12 个日志都有和配置一致的 `frame latency N`。
+- 每遍开跑时的 1 分钟 loadavg 是 3.75–5.56，例外两遍：link fl2 第 3 遍 7.54；runloop fl2 第 3 遍 8.67，≥ 8，记作**待定**。中途共享锁被别的会话误删（README.md），后几遍可能有别的重活。
+
+提示符上打字，按键到上屏 p50 / p90（ms），每格是三遍：
+
+| 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | 画一帧 p50（ms） |
+|---|---|---|---|---|
+| runloop，fl 2 | 0.62 / 1.16 | 0.49 / 0.90 | 0.49 / 0.88（待定） | 0.22–0.25 |
+| runloop，fl 1 | 6.94 / 9.83 | 6.00 / 9.38 | 7.19 / 10.56 | 0.77–1.75（p99 10.6–16.1） |
+| link，fl 2 | 4.68 / 8.65 | 6.19 / 8.93 | 5.18 / 8.60 | 0.33–0.38 |
+| link，fl 1 | 4.94 / 8.28 | 4.92 / 8.78 | 5.46 / 9.22 | 0.31–0.39 |
+| winit（参照，1 遍） | 0.51 / 0.99 | | | 0.23 |
+
+- 门槛（kelp-f6 定）：Swift 提示符打字的 p50 不比 winit 慢 1 ms 以上。只有 runloop + fl 2 过。
+- link 慢的原因：画好的帧要等 vsync，slack p50 6.1–7.9 ms，和"平均等半个到一个刷新间隔"对得上；画一帧本身只要 0.3–0.4 ms。
+- runloop + fl 1 慢的原因【推断】：`desired_maximum_frame_latency` 1 时，取下一块 drawable 要等上一帧显示出来，阻塞在主线程上。画一帧的 p99 到了 10–16 ms，和这个对得上。
+- 空闲 15 秒：13 遍都是 0 帧，CPU 不超过 0.01%，中断唤醒每秒 0.4–0.5 次。
+
+cat 期间打字，按键到上屏 p50 / p90（ms），以及 cat 段的 CPU 和 tick：
+
+| 画法 | 第 1 遍 | 第 2 遍 | 第 3 遍 | CPU | tick/秒 |
+|---|---|---|---|---|---|
+| runloop，fl 2 | 11.36 / 17.57 | 7.84 / 18.23 | 12.47 / 16.70（待定） | 93–95% | 114–119 |
+| runloop，fl 1 | 14.01 / 18.36 | 13.54 / 16.73 | 12.05 / 17.01 | 88–91% | 112–116 |
+| link，fl 2 | 8.93 / 8.98 | 14.00 / 14.06 | 11.96 / 31.98 | 109–116% | 23250–28768 |
+| link，fl 1 | 7.54 / 16.65 | 11.47 / 13.26 | 16.61 / 42.59 | 97–103% | 6172–18092 |
+| winit（参照，1 遍） | 5.75 / 8.75 | | | 93% | 116 |
+
+- 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】，下次补 3 遍 winit 和 3 遍 runloop fl 2。
+- link 的 tick 每秒上万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。要修（kelp-b1，排在 PTY 持锁测量之后）。
+
+ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
+- 【事实】`Config.zig` 的说明："out-of-sync rendering on macOS can cause kernel panics (macOS 14.4+) and performance issues for external displays over some hardware such as DisplayLink"。出处是 PR #1763（2024-05-14，"config: default window-vsync to true"），正文写 "Fixes #1409, Fixes macOS 14.4,14.5 kernel panics"。
+- 【事实】#1409 是 DisplayLink 扩展坞（USB 虚拟显示）上的外接屏输入卡顿 100–200 ms。有用户 2024-05-08 回报打开 `window-vsync` 以后不卡了。2025-03 另一位用户在 macOS 15.3.2 上说，vsync 开、关都卡几十到上百毫秒，iTerm 和系统自带的 Terminal 也一样，他归因于 DisplayLink 本身（它靠录屏把像素经 USB 送出去）。kernel panic 那一半没有找到 issue、discussion 或者 panic 日志，只有 PR 正文这一句。【未核实】
+- 【事实】当时（PR #1763 合并时的 `renderer/Metal.zig:484`）`window-vsync` 关掉的意思是 `CAMetalLayer.displaySyncEnabled = false`：present 不等显示器刷新（会撕裂），渲染线程每次唤醒就画。打开时由 CVDisplayLink 触发画帧。
+- 【事实】我们没有关 display sync：kelp-render 用 `PresentMode::Fifo`（`renderer.rs:368`），wgpu-hal 30.0.1 对 Fifo 设 `displaySyncEnabled = true`（`metal/surface.rs:261`），`nextDrawable` 按刷新放行。runloop 那条路只是不等 display link 回调就开画，present 照样跟 vsync。
+- 【推断】所以那条警告说的"不同步渲染"（关掉 display sync、立即 present）和我们的 runloop + Fifo 不是一回事。DisplayLink 扩展坞上的表现和 kernel panic 都没有在我们这边验证过，手头也没有这种扩展坞。
+- 【事实】ghostty 现在（本地 765ea37a）已经不用 CAMetalLayer present 了，改成画进 IOSurface、再设 `CALayer.contents`（`renderer/metal/IOSurfaceLayer.zig`）。`window-vsync` 只决定有没有 CVDisplayLink。2026-08 起 display link 只在"可见、并且有 cell 变化或动画"时跑，空闲时停掉（#14035，`generic.zig` 的 `syncDisplayLink`）。#14068 又让没焦点的窗口有变化时也跟 vsync：原来没焦点的窗口每次 PTY 唤醒都画一帧，一阵输出就是一串 Metal 提交，比跟 vsync 的更费 GPU。
+
+第一次测量（同一天，204b4897，各 2 遍）作废：`-KelpDisplayLink NO` 是字符串，当时的代码用 `as? Bool` 读不出来，落到默认的开，标成 runloop 的两遍其实也在跟 vsync。那次得出的"display link 在 cat 期间 p90 好 17–25 ms"不成立，4 遍其实是同一配置，差别全是遍与遍之间的波动（README.md）。
 
 ### 1.3 文字
 
@@ -605,7 +672,12 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `agent_timers`（补探测、补算后备标题、融合窗口到点）：比较醒来时刻之前一刻和现在画出来的 agent 部分，变了才重画。补算的标题变了由 `title_changed` 自己重画。
     - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
     - 【推断】winit 前端里，动画的那一帧以前在 `new_events` 里就请求，现在要等同一轮的 `about_to_wait` 里 `tick` 返回 `Wake::Now` 才请求。都在同一轮事件循环里，应该看不出差别，没有实测。
-  - 【待实现，1b】`Session::frame(win)` 现在不返回值（winit 前端按 `Session::tick` 给的时间定时画动画，用不上）。返回值"还要不要下一帧"的语义（动画、失败帧的重试和退避怎么折进去）到 1b 接 display link 时再定，第 7.5 步没有做。
+  - **返回值**（1b 定，kelp-99、kelp-f6 同意）：true 表示"下一个 vsync 还要画"，只包括逐帧要画的事：侧栏滑动和拖到待收起时的跟随、失败帧的前 3 次立即重试（`FrameRetry`）、玻璃切换 opaque 时那一帧的 hold。
+    - 自己有节拍的事不并进来，照旧走 `kelp_app_tick` 给的定时，到点发 `REQUEST_FRAME`：tab 上的 spinner（【事实】`SPINNER_FPS` 是 8，跟着 120 Hz 的 vsync 画就是白画 15 倍）、光标闪烁、自动滚动、滚动条隐藏、退避以后的重试（`retry.at`）。
+    - 实现：`kelp_window_frame` 在 `call_window` 的闭包里先 `Session::frame`，再 `Session::take_frame_wanted(win)` 取走这个窗口的标志当返回值。必须在闭包里、`settle` 之前取：`settle` 的 flush 最后会把留着的标志合成 `REQUEST_FRAME`（`ffi::the_display_link_draws_on_while_the_sidebar_slides` 断言返回 true 的那一帧之后不再收到 `REQUEST_FRAME`）。
+    - 派发效果时嵌套的调用又要了帧的话，照样会发 `REQUEST_FRAME`，Swift 当成"确保在跑"，不会在同一个 vsync 里多画一帧。
+    - winit 前端不变：`Session::frame` 签名没改，它照旧用 `take_frames_wanted`。
+    - `target_ts` 现在只给测量用（`frame-stats` 记 slack）。侧栏动画以后可以按它取相位，这次没做。
 - **resize**（2026-10-22 kelp-b1 和 kelp-99 对齐）：
   - Swift 的 TerminalView 在 `setFrameSize:` 里先调 super，再调 `kelp_window_resize(win, bounds 宽, bounds 高, backingScaleFactor)`；也可以照 winit 用 frame-changed 通知（【事实】winit 0.30 在 `NSViewFrameDidChangeNotification` 的 `frameDidChange:` 里发 `Resized`），两种都在同一个调用栈里。scale 变了（`viewDidChangeBackingProperties`）也调它。
   - kelp-ffi 只转给 `Session::resize_view`：按 scale 把点换成像素，取整和 winit 一样四舍五入；scale 变了先换 scale；再走 `Session::resized`，**当场画好这一帧**。所以之后**不要再调** `kelp_window_frame`，否则每一步 live resize 画两帧，present 走事务时每帧都要等。换 scale 时也只画一帧（`session::tests::resize_view_draws_one_frame_at_the_rounded_size`）。
@@ -618,7 +690,11 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `RawHandle(AppKitWindowHandle{ns_view})`：如果 view 的根 layer 是 CAMetalLayer 就直接用它，否则插一个子 layer，并用 KVO 跟踪父 layer 的 bounds 和 `contentsScale`（raw-window-metal `lib.rs:344-427`）。
   - **要带 display handle**：`GpuContext` 的 instance 建的时候没有 display handle，wgpu 30 在两边都没有时拒绝建 surface（`MissingDisplayHandle`，wgpu-core 30.0.1 `instance.rs:219`），app 一启动就退出。winit 前端用 `kelp_appcore::window::surface_target`（`from_display_and_window`）；Swift 外壳自己拼 `RawHandle` 时给 `raw_display_handle: Some(RawDisplayHandle::AppKit(..))`，照 kelp-render `tests/surface_view.rs:129`。`Session::attach_window` 收到没有 display handle 的 `RawHandle` 时当场报错，说明该怎么改。【事实】d2127225 把前端改成 `from_window`（不带 display handle）以后出过这个问题，7745664b 修的；测试不开真实窗口，当时没有抓到，现在 `window::tests` 和 `session::tests` 各有一条测试。
   - 第 1 阶段传 NSView，并且 TerminalView 用默认的 layer-backed NSView：不重写 `makeBackingLayer`，也不自己设 `layer`。这和现在 winit 下的路径相同（子 layer 加 KVO），`gpu/layer.rs` 不用改。
-  - 第 1 阶段之后，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，改传 layer 指针。届时 `contentsScale` 由 Swift 在 `viewDidChangeBackingProperties` 里设置；这一步和 display link 一起做（§6 验证 1）。
+  - 1b 起，Swift 的 view 在 `makeBackingLayer` 里返回 CAMetalLayer，传 layer 指针（`KELP_SURFACE_CA_METAL_LAYER`）：
+    - `contentsScale` 由 Swift 设：建 view 时设一次，之后在 `viewDidChangeBackingProperties` 里、调 `kelp_window_resize` 之前设（`TerminalViewTests.testTheBackingLayerIsAMetalLayerAtTheWindowScale`）；
+    - `drawableSize`、`contentsGravity`（topLeft）、改尺寸期间的 `presentsWithTransaction` 照旧由 Rust 在 configure 和 resize 里设（`gpu/layer.rs`），和 NSView 那条路一样；
+    - view 设 `layerContentsRedrawPolicy = .never`（内容全由 Metal 画）、`layerContentsPlacement = .topLeft`（和 contentsGravity 一致）；
+    - 【待验证，手动】拖边缘不拉伸、不抖、不落后，并进 §5.2 的验收。
   - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（kelp-render 04183a20），`crates/kelp-render/tests/it/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
 - **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Kelp 在主线程渲染，用不上。
 

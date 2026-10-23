@@ -35,10 +35,32 @@ limit=120
 
 # 临时目录（run 才建）。提前退出时和锁一起清掉。
 tmp=
+# 共享锁（两个槽）：测量两个都拿，和 scratchpad 里 take_lock.sh 的 KELP_LOCK_ALL 同一种写法：先占 1 号
+# 并标 all（新来的人不再进 2 号），再等 2 号空出来。目录里写持有者的 pid：只 mkdir、不写 pid 的话，
+# 别人分不清这是谁的锁，2026-10-23 一遍测量跑到一半，锁被别的会话当成自己留下的删了。查残留、建
+# 目录、写 pid 在 "<锁>.acq" 的 flock 里做；只清 pid 已经不在的锁；放锁时只删 pid 是自己的。
+lock2=${lock%.lock}-2.lock
+take_one() {
+    (
+        python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit 1
+        p=$(cat "$1/pid" 2>/dev/null)
+        if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then rm -f "$1/pid" "$1/all"; rmdir "$1" 2>/dev/null; fi
+        mkdir "$1" 2>/dev/null || exit 1
+        echo $$ >"$1/pid"
+        [ -z "${2-}" ] || : >"$1/all"
+    ) 9>"$1.acq"
+}
+release_one() {
+    if [ "$(cat "$1/pid" 2>/dev/null)" = "$$" ]; then
+        rm -f "$1/pid" "$1/all"
+        rmdir "$1"
+    fi
+}
 take_lock() {
-    until mkdir "$lock" 2>/dev/null; do sleep 5; done
-    trap 'rmdir "$lock"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+    trap 'release_one "$lock"; release_one "$lock2"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
     trap 'exit 1' INT TERM
+    until take_one "$lock" all; do sleep 5; done
+    until take_one "$lock2"; do sleep 5; done
 }
 
 # 直接用二进制路径启动的 Kelp.app 可能往真实的 ~/Library 写自己 bundle 域的东西：跑完列出新出现的
@@ -219,7 +241,7 @@ run)
         if [ "$1" = runloop ]; then
             run_one "swift-runloop-fl$2-$3" "$swift" -KelpDisplayLink NO
         else
-            run_one "swift-link-fl$2-$3" "$swift"
+            run_one "swift-link-fl$2-$3" "$swift" -KelpDisplayLink YES
         fi
     }
     # runloop 放在第一个：开关没生效的话，第一个 Swift 窗口就停下
