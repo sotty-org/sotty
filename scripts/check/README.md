@@ -4,7 +4,7 @@ orchestrator 和复查员在导出的合并树上跑这些脚本。几个会话�
 
 ## 共享编译锁
 
-- 锁和两个 review target 放在 `${KELP_REVIEW_ROOT:-$HOME/Library/Caches/kelp-review}` 下，不存在会自动建：
+- 锁和两个 review target 放在 `${KELP_REVIEW_ROOT:-$HOME/Library/Caches/kelp-review}` 下，不存在会自动建。放在 Caches 是因为 Time Machine 默认不备份它，两个 target 加起来有几十 G：
   - 1 号槽：`review-target.lock`，用 `review-target`；
   - 2 号槽：`review-target-2.lock`，用 `review-target-2`。
 - 自己写的脚本用 source 拿锁，退出时自动释放：
