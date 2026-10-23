@@ -348,6 +348,8 @@ impl PaneStats {
 /// 一个 pane 的 GPU 数据：实例缓冲、脏行、上次画的光标和选区。切 tab 时换一个 PaneView。
 #[derive(Default)]
 pub struct PaneView {
+    /// 上次画它的渲染器（`Renderer::id`），0 是还没画过
+    renderer: u64,
     cols: usize,
     rows: usize,
     /// 渲染器的度量代际（字号、scale 变化时递增），对不上就整屏重建
@@ -416,6 +418,30 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
 }
 
 impl PaneView {
+    /// 由 `renderer` 来画。和上次不是同一个渲染器时（pane 挪到了别的窗口，每个窗口一个渲染器），
+    /// 缓冲是那个渲染器的 device 建的、实例指着它的图集，拿来用 wgpu 会 panic 或者画错字：除了 app
+    /// 设的状态，其余都回到默认值，这一帧整个重建。留下的是 app 设了就不再重复设的（悬停的链接只在
+    /// 变了时设，预编辑只在输入法有变化时设），以及和它们一起用的：`ime_cell` 配 `origin`，给
+    /// `Renderer::ime_cursor_area` 在下一帧之前也给出原来的位置。焦点和两种闪烁的相位 app 每帧都设，
+    /// 留着也无妨。新加字段默认回到初始值；是 app 设的状态就加到这里。
+    pub(crate) fn adopt(&mut self, renderer: u64) {
+        if self.renderer == renderer {
+            return;
+        }
+        *self = PaneView {
+            renderer,
+            hovered: self.hovered,
+            unfocused: self.unfocused,
+            blink_off: self.blink_off,
+            text_blink_off: self.text_blink_off,
+            preedit_changed: self.preedit.is_some(),
+            preedit: self.preedit.take(),
+            ime_cell: self.ime_cell,
+            origin: self.origin,
+            ..PaneView::default()
+        };
+    }
+
     fn n(&self) -> usize {
         self.cols * self.rows
     }
