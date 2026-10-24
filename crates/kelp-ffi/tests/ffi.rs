@@ -64,6 +64,8 @@ mod macos {
         pane_drag: Option<(u64, KelpRect, String)>,
         /// SET_CURSOR：KELP_CURSOR_*。
         cursor: Option<u8>,
+        /// SETTINGS_FAILED：原因。
+        settings_failed: Option<String>,
         depth: usize,
     }
 
@@ -156,6 +158,11 @@ mod macos {
             } else {
                 None
             },
+            settings_failed: (e.tag == EFFECT_SETTINGS_FAILED).then(|| {
+                let s = unsafe { e.data.string };
+                let bytes = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }),
             depth,
         };
         SEEN.with_borrow_mut(|s| s.push(seen.clone()));
@@ -437,6 +444,7 @@ esac
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
         a_failed_editor_shows_a_notice(&env);
+        a_template_failure_goes_to_the_shell(&env);
         entry_rejects_a_held_terminal_lock();
 
         assert_not_fell_through();
@@ -1194,6 +1202,50 @@ esac
             unsafe { kelp_sheet_ended(app, id) };
         }
         unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+        take_seen();
+    }
+
+    /// "Open Settings File" 写不了模板（config.toml 是个目录）：在 kelp_config_event 返回前派发
+    /// SETTINGS_FAILED，带上原因，Rust 自己不弹；外壳弹不了时调回 kelp_app_settings_failed，下一次
+    /// tick 在终端窗口上弹一次。
+    fn a_template_failure_goes_to_the_shell(env: &Env) {
+        let config = env.root.join("config-unwritable");
+        let file = config.join("config.toml");
+        std::fs::create_dir_all(&file).unwrap();
+        let app = new_app_with(&args(&env.root, &config));
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x5c);
+        config_json(unsafe { kelp_config_open(app) }).unwrap();
+        take_seen();
+        assert_eq!(
+            config_event(app, br#"{"action":"open_settings_file"}"#),
+            None
+        );
+        let reason = format!("{}: it is not a regular file", file.display());
+        let failed: Vec<_> = take_seen()
+            .into_iter()
+            .map(|s| (s.tag, s.settings_failed))
+            .collect();
+        assert_eq!(failed, [(EFFECT_SETTINGS_FAILED, Some(reason.clone()))]);
+        unsafe { kelp_app_tick(app, null_mut()) };
+        let dialogs: Vec<_> = take_seen().into_iter().filter_map(|s| s.dialog).collect();
+        assert!(dialogs.is_empty(), "Rust showed it too: {dialogs:?}");
+
+        let reason = CString::new(reason).unwrap();
+        unsafe { kelp_app_settings_failed(app, reason.as_ptr()) };
+        unsafe { kelp_app_tick(app, null_mut()) };
+        let dialogs: Vec<_> = take_seen().into_iter().filter_map(|s| s.dialog).collect();
+        assert_eq!(dialogs.len(), 1, "{dialogs:?}");
+        let (id, json) = dialogs.into_iter().next().unwrap();
+        assert_eq!(json["body"], reason.to_str().unwrap(), "{json}");
+        unsafe {
+            kelp_sheet_ended(app, id);
+            kelp_config_close(app);
             kelp_window_free(win);
             kelp_app_free(app);
         }

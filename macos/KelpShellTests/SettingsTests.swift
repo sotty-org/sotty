@@ -182,6 +182,59 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(alerts.count, 1)
     }
 
+    /// Rust 写不了模板（config.toml 是个目录）：SETTINGS_FAILED 带着原因交给外壳，和编辑器打不开时
+    /// 一样，Settings 窗口显示着时弹在它上面，终端窗口上没有；没显示时交回 Rust，弹在终端窗口上。
+    /// 两次都不交给文本编辑器。启动时读配置就会在终端窗口上报一次 config.toml 的问题，从它之后数。
+    func testATemplateFailureAlertsOnTheSettingsWindowWhenItShows() throws {
+        try FileManager.default.createDirectory(
+            at: configFile, withIntermediateDirectories: true)
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        var opened: [String] = []
+        runtime.openTextEditor = { url, _ in opened.append(url.path) }
+        var alerts: [(title: String, text: String, window: NSWindow)] = []
+        let settings = runtime.settings
+        settings.presentAlert = { alert, window in
+            alerts.append((alert.messageText, alert.informativeText, window))
+        }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", settings.model, timeout: 5, step: 0.02,
+            tick: { runtime.tick() }
+        ) { $0 != nil }
+        let model = try XCTUnwrap(settings.model)
+        let reason = "\(configFile.path): it is not a regular file"
+        waitUntil(
+            "the startup notice about config.toml", controller.dialogs.shownCount, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 > 0 }
+        let startup = controller.dialogs.shownCount
+        XCTAssertNotEqual(controller.dialogs.lastShown?.body, reason)
+
+        settings.windowState = { _ in (visible: true, hasSheet: false) }
+        model.openSettingsFile()
+        for _ in 0..<5 { runtime.tick() }
+        XCTAssertEqual(alerts.count, 1)
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertEqual(alert.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(alert.text, reason)
+        XCTAssertTrue(alert.window === settings.window)
+        XCTAssertEqual(controller.dialogs.shownCount, startup)
+
+        settings.windowState = { _ in (visible: false, hasSheet: false) }
+        model.openSettingsFile()
+        waitUntil(
+            "the notice on the terminal window", controller.dialogs.shownCount, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 > startup }
+        XCTAssertEqual(controller.dialogs.shownCount, startup + 1)
+        XCTAssertEqual(controller.dialogs.lastShown?.body, reason)
+        XCTAssertEqual(alerts.count, 1)
+        XCTAssertEqual(opened, [])
+    }
+
     /// KELP_FAKE_EDITOR_FAILURE 只在 Debug 构建里认（测试是 Debug 构建）；Release 的编译条件里没有
     /// DEBUG，这段编不进去（读源码树里的 xcconfig 核对）。不调真的 openTextEditor：变量没生效时它会
     /// 打开别的 app。

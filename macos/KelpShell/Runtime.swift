@@ -270,6 +270,10 @@ final class Runtime {
             requestAttention()
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
+        case KELP_EFFECT_SETTINGS_FAILED:
+            // 原因里可能有路径，不写进日志。
+            NSLog("Kelp: couldn't write the settings file")
+            settingsFailed(Clipboard.string(effect.data.string))
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
         case KELP_EFFECT_NEW_WINDOW:
@@ -345,11 +349,8 @@ final class Runtime {
         notifications.clear(notifications.posted.subtracting(open))
     }
 
-    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时提示 "Kelp
-    /// couldn't open the settings file."，正文是原因：Settings 窗口显示着时弹在它上面
-    /// （SettingsWindowController.showOpenFailure）；没显示时经 kelp_app_settings_failed 交给 Rust，
-    /// 下一次 tick 弹在 key 的终端窗口上，没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个
-    /// 窗口出来。app 已经释放时什么也不做。
+    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时照
+    /// settingsFailed 提示。
     private func openInTextEditor(_ path: kelp_string_s) {
         guard let ptr = path.ptr, path.len > 0 else { return }
         let url = ptr.withMemoryRebound(to: CChar.self, capacity: path.len) {
@@ -358,10 +359,19 @@ final class Runtime {
         }
         openTextEditor(url) { [weak self] reason in
             NSLog("Kelp: couldn't open the settings file in a text editor")
-            guard let self, let app else { return }
-            if settings.showOpenFailure(reason) { return }
-            reason.withCString { kelp_app_settings_failed(app, $0) }
+            self?.settingsFailed(reason)
         }
+    }
+
+    /// Open Settings File 失败了：编辑器打不开，或者 Rust 写不了模板（SETTINGS_FAILED）。提示 "Kelp
+    /// couldn't open the settings file."，正文是原因：Settings 窗口显示着时弹在它上面
+    /// （SettingsWindowController.showOpenFailure）；没显示时经 kelp_app_settings_failed 交给 Rust，
+    /// 下一次 tick 弹在 key 的终端窗口上，没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个
+    /// 窗口出来。app 已经释放时什么也不做。
+    private func settingsFailed(_ reason: String) {
+        guard let app else { return }
+        if settings.showOpenFailure(reason) { return }
+        reason.withCString { kelp_app_settings_failed(app, $0) }
     }
 
     // MARK: host 回调
