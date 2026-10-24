@@ -136,8 +136,8 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            // Swift 外壳只用原生的 tab 栏和侧栏（Drawn 已删，macos-shell.md §3.6）。
-            chrome: UInt32(KELP_CHROME_NATIVE.rawValue),
+            // tab 条和侧栏归 Rust 画（2026-10-24 用户定，macos-shell.md §3.6）。
+            chrome: UInt32(KELP_CHROME_DRAWN.rawValue),
             seed: seed)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
@@ -316,7 +316,7 @@ final class Runtime {
     func openNotice(tab: UInt64) {
         activate()
         let holder = windows.first { controller in
-            controller.chromeController.tabs.tabs.contains { $0.id == tab }
+            controller.tabs.tabs.contains { $0.id == tab }
         }
         guard let controller = holder, let handle = controller.handle else { return }
         kelp_tab_select(handle, tab)
@@ -340,7 +340,7 @@ final class Runtime {
         noticeCheckQueued = false
         var open = Set<UInt64>()
         for controller in windows {
-            open.formUnion(controller.chromeController.tabs.tabs.map(\.id))
+            open.formUnion(controller.tabs.tabs.map(\.id))
         }
         notifications.clear(notifications.posted.subtracting(open))
     }

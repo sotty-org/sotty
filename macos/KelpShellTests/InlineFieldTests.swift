@@ -367,4 +367,88 @@ final class InlineFieldTests: XCTestCase {
         XCTAssertTrue(try menuKey(menu, "a", 0, .command))
         XCTAssertEqual(commands.fired, [6])
     }
+
+    // MARK: 窗口控制器
+
+    /// BEGIN_INLINE_EDIT、END_INLINE_EDIT 经窗口控制器开始和结束编辑，回报编号和文字。不连真库：
+    /// runtime 是 nil，回报换成记录的闭包。
+    func testTheControllerRunsInlineEditsFromEffects() {
+        let controller = TerminalWindowController(
+            contentSize: NSSize(width: 600, height: 400), runtime: nil)
+        var reports: [String] = []
+        controller.inlineEditEnded = { reports.append("\($0) \($1 ?? "nil")") }
+        func fields() -> [String] {
+            controller.view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        func begin(_ id: UInt64, _ text: String) {
+            let bytes = Array(text.utf8)
+            bytes.withUnsafeBufferPointer { buf in
+                var edit = kelp_inline_edit_s(
+                    id: id, rect: kelp_rect_s(x: 120, y: 6, w: 90, h: 16), font_size: 12,
+                    font_weight: 0.23, text: kelp_string_s(ptr: buf.baseAddress, len: buf.count))
+                withUnsafePointer(to: &edit) {
+                    var effect = kelp_effect_s()
+                    effect.tag = KELP_EFFECT_BEGIN_INLINE_EDIT.rawValue
+                    effect.data.inline_edit = $0
+                    XCTAssertTrue(controller.handle(effect: effect))
+                }
+            }
+        }
+        func end(_ id: UInt64, keep: Bool) {
+            var effect = kelp_effect_s()
+            effect.tag = KELP_EFFECT_END_INLINE_EDIT.rawValue
+            effect.data.inline_edit_end = kelp_inline_edit_end_s(id: id, keep: keep)
+            XCTAssertTrue(controller.handle(effect: effect))
+        }
+        func key(_ chars: String, _ code: UInt16) {
+            controller.window.sendEvent(
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: controller.window.windowNumber, context: nil, characters: chars,
+                    charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+        }
+
+        begin(1, "zsh")
+        XCTAssertEqual(fields(), ["zsh"])
+        let font = controller.view.subviews.compactMap { ($0 as? NSTextField)?.font }.first
+        XCTAssertEqual(font?.pointSize, 12)
+        end(2, keep: true)
+        XCTAssertEqual(fields(), ["zsh"], "another id")
+        // keep：照常提交，回报一次。
+        end(1, keep: true)
+        XCTAssertEqual(fields(), [])
+        XCTAssertEqual(reports, ["1 zsh"])
+        end(1, keep: true)
+        XCTAssertEqual(reports, ["1 zsh"], "already over")
+        XCTAssertTrue(controller.window.firstResponder === controller.view)
+
+        // 上一个还在时又开始：旧的移走，按取消回报。
+        begin(2, "vim")
+        begin(3, "top")
+        XCTAssertEqual(fields(), ["top"])
+        XCTAssertEqual(reports, ["1 zsh", "2 nil"])
+        // keep 为 false（tab 被关了）：移走，不回报。
+        end(3, keep: false)
+        XCTAssertEqual(fields(), [])
+        XCTAssertEqual(reports, ["1 zsh", "2 nil"])
+
+        // 输入框自己结束（Return、Esc）也回报。
+        begin(4, "htop")
+        key("x", 7)
+        key("\r", Self.returnKey)
+        begin(5, "less")
+        key("\u{1b}", Self.escapeKey)
+        XCTAssertEqual(reports, ["1 zsh", "2 nil", "4 x", "5 nil"])
+        // 结束以后 END 不再回报。
+        end(4, keep: true)
+        end(5, keep: true)
+        XCTAssertEqual(reports.count, 4)
+
+        // 窗口释放时还在编辑：移走，不回报（Rust 那边窗口已经没了）。
+        begin(6, "man")
+        controller.detach()
+        XCTAssertEqual(fields(), [])
+        XCTAssertEqual(reports.count, 4)
+        XCTAssertFalse(controller.window.isVisible)
+    }
 }

@@ -2,12 +2,13 @@
 // NSVisualEffectView。TerminalView 的 backing layer 就是 CAMetalLayer，子 view 只能盖在 Metal 上面，
 // 所以模糊放在它的父 view 里、排在它下面。
 //
-// 玻璃侧栏（has_glass）不做：Swift 外壳不推 set_glass_supported，Rust 发的 has_glass 恒为 false；
-// 侧栏是系统的 sidebar。
+// 玻璃侧栏（has_glass）不做：Swift 外壳不推 set_glass_supported，Rust 发的 has_glass 恒为 false
+// （2026-10-24 用户定去掉 Liquid Glass）。
 
 import AppKit
 
-/// TerminalView 的父 view：终端那一栏（终端的约束由 ChromeController 加）。模糊第一次要用时才建，不要时只是藏起来。
+/// TerminalView 的父 view，是窗口的 contentView（终端铺满，tab 条和侧栏由 Rust 画在终端 view 里）。
+/// 模糊第一次要用时才建，不要时只是藏起来。
 final class TerminalContainer: NSView {
     let terminal: TerminalView
     private var blur: BackdropBlur?

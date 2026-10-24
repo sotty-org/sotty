@@ -1,8 +1,8 @@
-// 就地编辑：在 view 上按给定的矩形叠一个原生 NSTextField，给 tab 改名（TabRename.swift）。输入法、
+// 就地编辑（BEGIN_INLINE_EDIT）：在 view 上按给定的矩形叠一个原生 NSTextField，给 tab 改名。输入法、
 // 选区、复制粘贴都是系统自带的。照 kelp-platform 的 macos/inline_field.rs：
 // - 结束方式和 Finder 改名一样：Return、Tab 提交，Esc 取消，输入框失去键盘焦点（点了别处）提交。
-// - 窗口失焦、切 tab、resize 这些 AppKit 不结束编辑，由用的一方（TabRename）调 commit()；tab 被关
-//   时调 abandon()，移走输入框，不回报。
+// - 窗口失焦、切 tab、resize 这些 AppKit 不结束编辑，由 Rust 发 END_INLINE_EDIT(keep=true)，这里
+//   调 commit()；tab 被关时 keep 为 false，调 abandon()，移走输入框，不回报。
 // - 输入框用系统的样式，不染主题色。文字可能带路径、主机名，不写进日志。
 
 import AppKit
@@ -70,13 +70,13 @@ final class InlineField: NSObject, NSTextFieldDelegate {
         field.frame = Self.frame(for: field, in: view, rect: rect)
     }
 
-    /// 从程序这边提交：和按 Return 一样。已经结束了什么也不做。
+    /// 从程序这边提交（END_INLINE_EDIT 的 keep 为 true）：和按 Return 一样。已经结束了什么也不做。
     func commit() { end(commit: true) }
 
     /// 从程序这边取消。已经结束了什么也不做。
     func cancel() { end(commit: false) }
 
-    /// 移走输入框，不回报（tab 被关了）。
+    /// 移走输入框，不回报（END_INLINE_EDIT 的 keep 为 false：tab 被关了）。
     func abandon() {
         guard onEnd != nil else { return }
         onEnd = nil
