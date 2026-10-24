@@ -14,7 +14,7 @@ extension Runtime {
         present = { _ in }
         activate = {}
         requestAttention = {}
-        openTextEditor = { _ in }
+        openTextEditor = { _, _ in }
         notifications.authorization = { _ in }
         notifications.requestAuthorization = { _ in }
         notifications.add = { _ in }

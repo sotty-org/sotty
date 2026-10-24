@@ -3,7 +3,6 @@
 Kelp 是 AI native 终端，内核是自研的 kelp-vt，渲染用自研 wgpu。先做 macOS，之后上 Windows/Linux。选型依据见 `docs/research/decision.html`，交接背景见 `docs/handoff.md`。
 
 - macOS 上是 Swift 外壳加 Rust 核心（`docs/design/macos-shell.md`）：Swift（`macos/`，AppKit）管窗口、输入和输入法、菜单、toolbar 和侧栏、display link；Rust 管终端、PTY、tab 和 pane 的状态、配置和渲染，经 kelp-ffi 的 C ABI 连起来。
-- 切到 Swift 版之前，winit 前端（`kelp-app`）仍是用户日常用的入口，必须能编译、能跑；它在 macOS 上只修 bug。
 
 ## 协作
 
@@ -25,8 +24,7 @@ Kelp 是 AI native 终端，内核是自研的 kelp-vt，渲染用自研 wgpu。
 ## Workflow
 
 - `cargo build` 和 `cargo test` 在 workspace 根目录跑。`experiments/` 已经从 workspace 排除，日常构建不需要 Zig。
-- macOS 上构建需要 Xcode 或 Command Line Tools 里的 `swiftc`（`xcrun --find swiftc` 能找到即可）：winit 前端的设置窗口用 SwiftUI 写，`kelp-settings-ui` 的 build.rs 用它把 Swift 源码编成静态库。不引入第三方 Swift 包。
-- Swift 外壳要完整的 Xcode：`scripts/macos-dev.sh` 构建（先编 `libkelp_ffi.a`，再 xcodebuild），`scripts/macos-test.sh` 跑 Swift 单元测试。pbxproj 不手改：加、删、改名 Swift 文件以后跑 `scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交；合并冲突了，合完再跑一次。
+- Swift 外壳要完整的 Xcode：`scripts/macos-dev.sh` 构建（先编 `libkelp_ffi.a`，再 xcodebuild），`scripts/macos-test.sh` 跑 Swift 单元测试。不引入第三方 Swift 包。pbxproj 不手改：加、删、改名 Swift 文件以后跑 `scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交；合并冲突了，合完再跑一次。
 - Commit messages: imperative summary line, body explains the why.
 
 ## 许可（第三方代码）

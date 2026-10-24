@@ -1,4 +1,5 @@
-//! alacritty_terminal 后端：联调期的临时内核，在 kelp-vt 就绪前给 kelp-app 和 kelp-render 用。
+//! alacritty_terminal 后端：联调期的临时内核。现在只给测试作对照（kelp-render 的测试、kelp-appcore 的
+//! `alacritty` feature）。
 //! 只在 feature `alacritty` 下编译，最终不进产品构建。映射规则见 `docs/design/kelp-render.md` §6.4。
 //!
 //! 和 kelp-vt 相比缺的东西：OSC 7 / 133 / 7501 / 9 / 777（alacritty 不解析，`program_status`、

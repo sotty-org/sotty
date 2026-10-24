@@ -1,10 +1,10 @@
 //! Kelp 的应用核心：会话、tab 和 pane、命令、配置、渲染调度，和具体的窗口系统无关。
 //!
-//! winit 前端（kelp-app）和以后的 Swift 外壳（经 kelp-ffi）都建在它上面
-//! （`docs/design/macos-shell.md` §2.2）。这里不能依赖 winit 和 objc2-app-kit，
-//! `tests/deps.rs` 检查依赖图。
+//! Swift 外壳经 kelp-ffi 建在它上面（`docs/design/macos-shell.md` §2.2）。这里不能依赖 winit 和
+//! objc2-app-kit，`tests/deps.rs` 检查依赖图。
 //!
-//! 第 0 阶段（同一文档 §5）按步骤把 kelp-app 里和 winit 无关的部分搬进来。
+//! 第 0 阶段（同一文档 §5）按步骤把 winit 前端 kelp-app 里和 winit 无关的部分搬了进来；kelp-app
+//! 2026-10-23 已删。注释里提到 winit 前端的地方是历史，行为以 Swift 外壳为准。
 
 pub mod attention;
 #[cfg(unix)]

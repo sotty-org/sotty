@@ -18,8 +18,8 @@ orchestrator 和复查员在导出的合并树上跑这些脚本。几个会话�
 ## 跑检查
 
 - 全量：`scripts/check/run_checks.sh <导出目录> <日志>`。依次跑 fmt、`--locked`、workspace `--all-features` 的 clippy `-D warnings`、全部测试、`cargo deny check licenses` 和 snapshot_bench。
-- quick：在最后加一个参数 `quick`，会跳过 kelp-vt-difftest（约 34 s）。合并没有碰 kelp-core、kelp-vt、kelp-rec、`Cargo.*`、`experiments/vt-bench/data` 时才能用。
-- 不用 quick 时，difftest 要用 ghostty-vt 的产物：
+- quick：在最后加一个参数 `quick`，测试会跳过 kelp-vt-difftest（约 34 s）。合并没有碰 kelp-core、kelp-vt、kelp-rec、`Cargo.*`、`experiments/vt-bench/data` 时才能用。
+- 两种都要 ghostty-vt 的产物，quick 也要（`--all-features` 的 clippy 照样编 difftest）：
   - 先看 `GHOSTTY_VT_DIR`；
   - 没设就从脚本所在的仓库推出主仓库的 `experiments/.tools/ghostty-vt-out`；
   - 两样都没有就退出，不跑。

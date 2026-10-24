@@ -39,8 +39,8 @@ pub enum MenuItemSpec {
     },
     Separator,
     /// 标准的文字编辑项（Undo、Redo），发给正在编辑文字的输入框（比如就地改名），不经过命令表，
-    /// 不占 `CommandId`。没在编辑文字时变灰，快捷键也不吃掉，照常落到终端（kelp-platform 的
-    /// `menu.rs`）。
+    /// 不占 `CommandId`。没在编辑文字时变灰，快捷键也不吃掉，照常落到终端（Swift 外壳的
+    /// `MenuBar.swift`）。
     TextEdit {
         title: String,
         action: TextAction,
@@ -58,7 +58,7 @@ pub enum TextAction {
 /// 菜单项上显示、并由系统直接匹配的快捷键。
 ///
 /// macOS 上只有 `command` 为 true 的组合会装到菜单上，其余的忽略，由 app 自己匹配，
-/// 因为 AppKit 匹配不带 Command 的功能键时不看 Shift（见 kelp-platform 的 `tests/macos_menu.rs`）。
+/// 因为 AppKit 匹配不带 Command 的功能键时不看 Shift（见 Swift 外壳的 `MenuBarTests.swift`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyEquivalent {
     /// 一个字符。方向键、翻页键等用 AppKit 的功能键码位（如 U+F72C 是 Page Up）。

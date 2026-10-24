@@ -133,7 +133,7 @@ impl Pty {
     ///
     /// 用 dup 而不是裸 fd 号：PTY 线程退出、原 fd 关掉后，fd 号可能被复用成别的文件。
     ///
-    /// 持有者（目前只有 kelp-app 的 `Pane`）不能比 `Pty` 活得久太多：master 的最后一个 fd
+    /// 持有者（目前只有 kelp-appcore 的 `Pane`）不能比 `Pty` 活得久太多：master 的最后一个 fd
     /// 关掉时内核才会挂断终端（给前台进程组发 SIGHUP、读 tty 的进程拿到 EOF）。`Drop for Pty`
     /// 关掉自己那份之后，只要 dup 还开着，挂断就会推迟，shell 可能一直不退，PTY 线程也就卡在
     /// wait 上。`Pane` 关 tab 时在主线程上和 `Pty` 差不多同时 drop，所以没有问题。

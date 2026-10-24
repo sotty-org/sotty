@@ -1,6 +1,6 @@
 //! 设置窗口（`docs/design/settings-window.md`、`docs/research/settings-pages.md`）的状态和逻辑。
 //!
-//! 界面在 kelp-settings-ui（SwiftUI），只负责画。整个窗口一份状态 JSON（[`SettingsWindow::view`]），
+//! 界面在 Swift 外壳（`macos/KelpShell` 的 Settings*.swift，SwiftUI），只负责画。整个窗口一份状态 JSON（[`SettingsWindow::view`]），
 //! 每页一节，给用户看的文案都在这里写好；界面上的操作编成 JSON 事件发回来
 //! （[`SettingsWindow::handle`]）。改设置只有一种事件 `{"action":"set","key":…,"value":…}`，
 //! Import 页的事件交给 [`ImportPage`]。
@@ -268,9 +268,8 @@ impl SettingsWindow {
                     },
                     {
                         let mut glass = page.toggle("window.sidebar_glass", "Liquid Glass Sidebar", c.window.sidebar_glass, Some("Takes effect when tabs are on the side. Needs macOS 26 or later."));
-                        // tab 在上面时没有侧栏。系统有没有玻璃由 Swift 按类名判断，类名和运行时
-                        // 查的一样（kelp-platform `macos/backdrop.rs` 的 `glass_available`；kelp-appcore
-                        // 不依赖 kelp-platform，两处各写一遍，改名时一起改）。打开"减少透明度"时不灰：
+                        // tab 在上面时没有侧栏。系统有没有玻璃由 Swift 按类名判断，类名和 Swift
+                        // 外壳运行时查的一致，改名时一起改。打开"减少透明度"时不灰：
                         // kelp 自动退回纯色，关掉以后又恢复，用户的设置不用动。
                         if c.window.tab_position == crate::chrome::TabPlacement::Top {
                             glass["disabled"] = json!(true);
@@ -1521,7 +1520,7 @@ mod tests {
     }
 }
 
-/// 界面拿到的整窗 JSON 的样子，存成 kelp-settings-ui 测试用的 fixture，做法和 Import 页的一样
+/// 界面拿到的整窗 JSON 的样子，存成 Swift 外壳测试（`SettingsUITests.swift`）用的 fixture，做法和 Import 页的一样
 /// （`import.rs` 末尾）。改了 [`SettingsWindow::view`] 的字段时，用
 /// `KELP_UPDATE_FIXTURES=1 cargo test -p kelp-appcore settings` 重新生成。
 ///
@@ -1533,7 +1532,7 @@ mod fixture {
 
     use super::*;
 
-    const FIXTURE: &str = "../kelp-settings-ui/tests/fixtures/settings-views.json";
+    const FIXTURE: &str = "tests/fixtures/settings-views.json";
 
     fn env(home: &Path) -> Env {
         Env {
