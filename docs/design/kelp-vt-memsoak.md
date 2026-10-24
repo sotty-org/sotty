@@ -1,6 +1,6 @@
 # 长时间 agent 会话的内存回归测试（S4）
 
-状态：L1 和生成器已做。L2 的 example 写好了，正在按 §4 跑 A、B、C 三轮，跑完连同判定的数字另交（不在这次提交里）。L3 是手动步骤。依据 `docs/design/direction.md` 的 S4：Claude Code 那类输出（emoji、宽字符、频繁重绘）加大 scrollback 跑一小时，phys_footprint 不能一直涨；§4 要求发布前有"一小时 agent 会话后的 phys_footprint"和 Ghostty 并排的数字。
+状态：L1 和生成器已做。L2 跑了 A、B、C 三轮，判定的规则和数字见 §4，三轮都通过。重排时的峰值内存单独记在 §4.2，不算进 S4 的判定。L3 是手动步骤。依据 `docs/design/direction.md` 的 S4：Claude Code 那类输出（emoji、宽字符、频繁重绘）加大 scrollback 跑一小时，phys_footprint 不能一直涨；§4 要求发布前有"一小时 agent 会话后的 phys_footprint"和 Ghostty 并排的数字。
 
 标注：【事实】查过代码；【实测】跑过；【推断】没验证；【待定】还没定。
 
@@ -56,7 +56,7 @@ L1 抓"内核里有个表忘了回收"这类确定的泄漏，便宜，能挡回
 
 ## 3. L1：内核账目测试
 
-- `Terminal::memory_stats()`（`#[doc(hidden)]`，只是 kelp-vt 自己的方法，不动 kelp-core）返回 `MemoryStats`，都按容量算（清空了没还给分配器的也算）：两个屏在用的页（格子和行、grapheme 和超链接旁表、样式表）、page pool、超链接表、kitty graphics 仓库、其他（页列表本身、状态记录、标题栈、还没取走的应答和事件、标题和 cwd）。哈希表（旁表、样式表的索引、超链接表）按实际分配的桶数算（`storage/fxhash.rs` 的 `table_bytes`）：从 `capacity()` 换回桶数（乘 8/7 再取 2 的幂），每个桶算一项加 1 字节控制位。不能直接用 `capacity()`：它只有桶数的 7/8，删过项以后还会变小，桶却不还（复查员 ac7 的探针抓到超链接表的账只剩实际的六成）。超链接表回收时按新门槛重建索引，不在原表上删。
+- `Terminal::memory_stats()`（`#[doc(hidden)]`，只是 kelp-vt 自己的方法，不动 kelp-core）返回 `MemoryStats`，都按容量算（清空了没还给分配器的也算）：两个屏在用的页（格子和行、grapheme 和超链接旁表、样式表）、page pool、超链接表、kitty graphics 仓库、其他（页列表本身、状态记录、标题栈、还没取走的应答和事件、标题和 cwd）。哈希表（旁表、样式表的索引、超链接表）按实际分配的桶数算（`storage/fxhash.rs` 的 `table_bytes`）：从 `capacity()` 换回桶数（乘 8/7 再取 2 的幂），每个桶算一项加 1 字节控制位，另加一组控制字节（x86 有 SSE2 时 16 字节，其他平台 8 字节，arm64 是复查员 ac7 实测的）。不能直接用 `capacity()`：它只有桶数的 7/8，删过项以后还会变小，桶却不还（复查员 ac7 的探针抓到超链接表的账只剩实际的六成）。超链接表回收时按新门槛重建索引，不在原表上删；一项都没删时不动它，免得重建和扫页挤在同一次 advance 里（ac7：16.6 万项全部存活时，最坏的一次 advance 从 8 ms 涨到 16–20 ms）。
 - `crates/kelp-vt-difftest/tests/memsoak.rs` 用比默认重得多的负载（每次 tick 一帧、每帧都带平均 1500 B 的静态内容、超链接 25%），好在几秒里灌满 scrollback、让超链接表回收几轮。照宿主的用法驱动内核：每块 advance 以后取走应答和事件，每次 tick 取一次快照，每 1000 次 tick 查一次 `check_invariants`；每 2000 次 tick 改一次列数（80–200），每 7001 次 ⌘K，每 11003 次 ED 3；每 100 次 tick 记一次账。120×40。
 - 判定：
   - 前三分之一当预热，剩下的分成前后两半，后半的峰值不比前半的峰值大出十六分之一。比峰值不比均值：超链接表是锯齿形，两半里都有锯齿的顶。
@@ -77,7 +77,7 @@ L1 抓"内核里有个表忘了回收"这类确定的泄漏，便宜，能挡回
 
 ## 4. L2：进程 soak
 
-`crates/kelp-vt-difftest/examples/memsoak.rs`（另交）。全局分配器用 kelp-alloc，并且像 app 一样起 reclaimer。一个线程按节奏喂生成器的输出（照 PTY 读线程：持锁 advance，取走应答和事件），另一个线程每 16 ms 持锁取一次快照（照渲染端）。进程自己降到 nice 10。参数：时长、scrollback、`Rates` 的各项、每隔几分钟改一次列数（默认 1，列数在 80–200 之间变）、⌘K、ED 3（默认不做）。
+`crates/kelp-vt-difftest/examples/memsoak.rs`。全局分配器用 kelp-alloc，并且像 app 一样起 reclaimer。一个线程按节奏喂生成器的输出（照 PTY 读线程：持锁 advance，取走应答和事件），另一个线程每 16 ms 持锁取一次快照（照渲染端）。进程自己降到 nice 10。参数：时长、scrollback、`Rates` 的各项、每隔几分钟改一次列数（默认 1，列数在 80–200 之间变）、⌘K、ED 3（默认不做）。
 
 每 10 秒写一行 CSV：时间、phys_footprint（`proc_pid_rusage` 的 `ri_phys_footprint`，和活动监视器的"内存"同一个数）、内核账目、页数、pool 页数、超链接表、1 分钟 loadavg、内存压力（只读 sysctl `kern.memorystatus_vm_pressure_level`，1 正常、2 warn、4 critical）、已经喂的字节数、已经喂的 tick 数、按节奏应该喂到的 tick 数。
 
@@ -85,19 +85,58 @@ L1 抓"内核里有个表忘了回收"这类确定的泄漏，便宜，能挡回
 - 要按真实时间跑：系统 malloc 延迟归还是按时间采样的，`--speed` 快进会把"过一会儿就还"的内存也算成增长，只用来看内核账目的形状。
 - 看两个数：phys_footprint 本身，以及 phys_footprint 减内核账目（内核以外的部分：分配器留着的、快照、栈）。scrollback 没满时前者跟着涨是正常的，后者不该一直涨。
 
-**多久能灌满**【实测，`--speed 60` 快进，只看内核账目】：按录制校准的默认负载，内核账目每 10 分钟涨约 1.5 MB，【推断】不清屏要约 70 分钟才灌满 10 MiB，一小时的真实会话灌不满 app 默认的 scrollback。所以判定平台期要用重负载（和 L1 一样，约 24 KB/s，10 MiB 几分钟就满）。三轮，可以同时跑（各自一个进程，负载很轻）：
+判定在 example 里，`memsoak --analyze <csv> --scrollback-mib <和跑的时候一样>` 打出各项并给结论（退出码 0 通过、1 不通过、2 作废）：
+
+- 只用压力是 1 的样本。落后于节奏超过 1 秒的样本多于 5%，或者灌满以后不到 10 分钟，作废。
+- 灌满：内核账目第一次到 scrollback 上限的 95%。不用账目自己的最大值：账目一直涨时，灌满的时刻会跟着往后挪，涨的那段反而成了前半段（用假数据试过，后半段加 5% 时判成了通过）。
+- 灌满以后按时间分成前后两半，比峰值：
+  - 内核账目扣掉超链接表，后半不超过前半的 1.02 倍。超链接表是锯齿形，一轮回收可能比半段还长（A 里只在第 46 分钟到过一次顶），由 L1 按上限判；L2 只打出它的峰值。
+  - phys_footprint 后半不超过前半的 1.10 倍：里面有系统 malloc 没还的内存，实测 A 后半比前半高 5.6%。
+- footprint 减内核账目只打出中位数，不判：现在它主要是重排留下的（§4.2）。
+- 假数据检查：拿 C 的 CSV 改，后半段 footprint 加 15% → 不通过（+12.0%）；后半段内核账目加 5% → 不通过（+5.1%）；一半样本落后于节奏 → 作废。
+
+### 4.1 第一次的结果（2026-10-24）
+
+三轮同时跑，都是 nice 10，不拿锁；同一时段机器上还有别的会话在编译，loadavg 1–20。开跑后约 20 分钟里系统内存压力时常是 2（warn），每轮作废 53–55 个样本，都在前 21 分钟。没有落后于节奏的样本。
 
 ```text
 cargo build --release -p kelp-vt-difftest --example memsoak
 S="--frames-per-sec 10 --content-percent 100 --content-bytes 1500 --burst-permille 0"
-memsoak $S --minutes 60 --clear-every-min 20 --ed3-every-min 30 --out a.csv   # A：10 MiB，满了以后清掉再灌
-memsoak $S --minutes 90 --scrollback-mib 100 --out b.csv                       # B：100 MiB
-memsoak --minutes 120 --out c.csv                                              # C：默认负载，10 MiB
+memsoak $S --minutes 60 --clear-every-min 20 --ed3-every-min 30 --out A.csv   # A：10 MiB，⌘K、ED 3 以后再灌
+memsoak $S --minutes 90 --scrollback-mib 100 --out B.csv                       # B：100 MiB
+memsoak --minutes 120 --out C.csv                                              # C：默认负载，10 MiB
 ```
 
-【实测，快进，不能用来判定】B 那样的负载快进 60 倍：内核账目在 72–77 MB 停了 40 分钟，第 60 分钟到 96 MB（191 页）；phys_footprint 从 138 MB 跳到 239 MB，是内核账目的 2.5 倍。【推断】每分钟改列数时整个 scrollback 重排，新旧页同时在；页约 500 KB，低于 kelp-alloc 直接向系统要页的 2 MiB，走系统 malloc，释放后不一定马上还。按真实时间跑的 B 会说明这是不是真的。
+【实测】`--analyze` 的输出：
 
-判定【待定，第一次跑完再定数】：scrollback 满了以后，phys_footprint 后半段的峰值不比前半段的峰值大出某个比例，最大值不超过平台值加某个余量；footprint 减内核账目不一直涨。数字写进这一节。
+| 轮 | 速率 | 灌满 | 内核账目扣掉超链接表的峰值 | 超链接表峰值 | footprint 峰值 | footprint 减内核账目的中位数 | 结论 |
+|---|---|---|---|---|---|---|---|
+| A | 29.5 KB/s | 1.7 分钟 | 12.03 → 12.04 MB | 0.58 → 0.88 MB | 32.0 → 33.8 MB | 13.8 → 14.9 MB | 通过 |
+| B | 29.5 KB/s | 12.3 分钟 | 106.90 → 106.90 MB | 0.88 → 0.88 MB | 231.7 → 200.0 MB | 82.5 → 70.1 MB | 通过 |
+| C | 1.77 KB/s | 35.2 分钟 | 11.98 → 11.99 MB | 0.04 → 0.06 MB | 28.8 → 29.2 MB | 9.7 → 8.3 MB | 通过 |
+
+- 这三轮用的是 L1 修正哈希表算法（`table_bytes`）之前的账：超链接表少算了，最多少到实际的六成，其余各项不变。判定扣掉了超链接表，结论不受影响；表里超链接表那一列偏低。
+- 内核账目三轮都是平的。footprint 也没有一直涨：B 的峰值在第 20–40 分钟，之后降回 96–200 MB 之间来回。
+- 按录制的速率（C），10 MiB 约 35 分钟灌满，一小时的会话后半段是平台期。（之前按快进推的约 70 分钟不对：那次有每 20 分钟一次的 ⌘K。）
+- footprint 是内核账目的 2–2.6 倍（A 峰值 34 MB 对 13 MB，B 232 MB 对 107 MB，C 29 MB 对 12 MB）。【推断】大部分是每分钟改列数时重排留下的，见 §4.2。L3 和 Ghostty 并排时，Kelp 的 footprint 里有这一块，不全是 scrollback。
+
+### 4.2 重排的峰值内存（单列，不算进 S4 的判定）
+
+探针 `crates/kelp-vt-difftest/tests/reflow_peak.rs`（`#[ignore]`，release，全局分配器是 kelp-alloc）：100 MiB scrollback、120×40，灌满以后依次改成 200、80、160、120 列，每次改完隔 5 秒记一次内核账目、phys_footprint 和进程历史最大的 phys_footprint（`rusage_info_v4` 的 `ri_lifetime_max_phys_footprint`）。
+
+【实测】跑了两次，和 A、B、C 同时跑；第二次全程压力 2：
+
+| 步骤 | 内核账目 | footprint | 之后 |
+|---|---|---|---|
+| 灌满（120 列） | 107.1 MB | 114.1 MB | |
+| 改成 200 列（37–39 ms） | 107.2 MB | 152.6 / 153.5 MB | 30 秒内降到 116 MB |
+| 改成 80 列 | 60.0 MB | 124–140 MB | 一次 5 秒降到 68.8 MB；另一次 30 秒都是 109.8 MB |
+| 改成 160 列 | 87.4 MB | 107–116 MB | 10 秒降到 97.7 MB；另一次 30 秒都是 115.8 MB |
+| 改回 120 列 | 69.8 MB | 115.7 / 118.5 MB | 第二次：75 秒都是 118.5 MB，90 秒时 82.6 MB，之后 5 分钟不变 |
+
+- 跳涨发生在改列数那一刻，内核账目不变。【事实】重排逐页取出旧页、写完就释放，输出边写边按上限修剪（`storage/pagelist/reflow.rs` 的 `reflow_cols`），内核里不会同时有两份 scrollback。【推断】多出来的是释放的旧页被系统 malloc 留着：页约 500 KB，低于 kelp-alloc 直接 `mmap` 的 2 MiB，还回去要 5–90 秒。改列数比这快（L2 每分钟一次），就叠起来，B 里 footprint 减内核账目最多到 158 MB。
+- scrollback 按字节限制：改宽以后每行占得多、留的行少，再改窄时历史只剩 60 MB。这是预期的，不是丢数据的 bug。
+- 可选的做法【都没验证】：重排时把释放的源页直接拿来当输出页，不经过 malloc（要先看不同列数的页能不能复用，改的是 kelp-vt）；或者页走 `mmap`（页做到 2 MiB 以上，或者降低 kelp-alloc 的门槛，后者是 kelp-alloc 的文件）。做不做由 orchestrator 定。
 
 ## 5. L3：整个 app（手动步骤，G11 时段）
 
@@ -112,11 +151,13 @@ memsoak --minutes 120 --out c.csv                                              #
 
    `footprint` 是 macOS 自带的命令行工具，只读。【实测】这组参数输出 `phys_footprint: <字节数> B` 一行，单位是字节。
 4. 在 Ghostty 里用同样的窗口大小、同样的命令照样跑一遍。两边的 scrollback 设置记下来（Kelp 默认 10 MiB）。
-5. 交回两份 log。涨了先对照同一时段的 L1、L2：内核没涨，再交给 kelp-d9（appcore）和 kelp-b1（渲染）。
+5. 交回两份 log。涨了先对照同一时段的 L1、L2：内核没涨，再交给 kelp-d9（appcore）和 kelp-b1（渲染）。按录制的速率，10 MiB 的 scrollback 约 35 分钟灌满（§4.1），之前 footprint 跟着涨是正常的；拖窗口以后 footprint 会多出一块、过一会儿才降（§4.2）。
 
 ## 6. 文件
 
 - `crates/kelp-vt/src/terminal/memory.rs`：`MemoryStats` 和 `Terminal::memory_stats`；各个结构按容量算的字节数在 `storage/page.rs`、`storage/pagelist.rs`、`storage/style.rs`、`storage/fxhash.rs`（哈希表）、`terminal/links.rs`、`terminal/status.rs`、`terminal/dispatch.rs`（标题栈）、`graphics/mod.rs`。
 - `crates/kelp-vt-difftest/src/agent_load.rs`：生成器。
 - `crates/kelp-vt-difftest/tests/memsoak.rs`：L1；`tests/memsoak_accounting.rs`：账目和真实分配对账。
-- `crates/kelp-vt-difftest/examples/memsoak.rs`（另交）：L2，`--emit` 给 L3。它要的 dev 依赖 kelp-alloc（workspace 里的）和 libc（已经在依赖树里）随它一起加。
+- `crates/kelp-vt-difftest/examples/memsoak.rs`：L2，`--analyze` 判定，`--emit` 给 L3。
+- `crates/kelp-vt-difftest/tests/reflow_peak.rs`：重排的峰值内存（§4.2）。
+- kelp-vt-difftest 的 dev 依赖加了 kelp-alloc（workspace 里的）和 libc（已经在依赖树里）。
