@@ -381,8 +381,8 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(moves.last, "move 7 \(index) source")
     }
 
-    /// 拖到两端时自动滚：离边不到 autoscrollEdge 时每次更新滚一步，滚到头为止；落点按滚之前的位置
-    /// 算。中间不滚。
+    /// 拖到两端时自动滚：离边不到 autoscrollEdge 时每次更新滚一步，滚到头为止；先滚再算落点，滚一步
+    /// 以后马上松手落在竖线那里。中间不滚。
     func testDraggingToAnEndScrollsTheStrip() throws {
         show(tabs(20), active: 1)
         let clip = strip.scrollView.contentView
@@ -392,6 +392,8 @@ final class TabStripTests: XCTestCase {
         board.clearContents()
         board.writeObjects([TabDrag.pasteboardItem(5)])
         let drag = TerminalViewTests.Drag(board, at: .zero, source: strip)
+        var moves: [String] = []
+        strip.actions.moveTab = { moves.append("move \($0) \($1)") }
         func update(at x: CGFloat) {
             drag.draggingLocation = strip.convert(NSPoint(x: x, y: 10), to: nil)
             XCTAssertEqual(strip.draggingUpdated(drag), .move)
@@ -403,14 +405,17 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(clip.bounds.minX, TabStrip.autoscrollStep, "inside the edge zone")
         update(at: width - TabStrip.autoscrollEdge - 1)
         XCTAssertEqual(clip.bounds.minX, TabStrip.autoscrollStep, "just outside it")
-        // 第 10 格的中线滚到离右边 2 pt：在离右边 3 pt 处更新，滚之前落点在中线左边，竖线画在第 10 格
-        // 左边；先滚再算的话落点过了中线，竖线会画在第 11 格左边。
+        // 第 10 格的中线滚到离右边 2 pt：在离右边 3 pt 处更新，滚了一步以后落点过了中线，竖线画在第 11
+        // 格左边；马上松手，tab 也落在第 11 格（先算再滚的话竖线在第 10 格，tab 却落在第 11 格）。
         let mid = strip.cells[10].frame.midX
         strip.scrollView.scroll(byX: mid - (width - 2) - clip.bounds.minX)
         let before = clip.bounds.minX
         update(at: width - 3)
         XCTAssertEqual(clip.bounds.minX, before + TabStrip.autoscrollStep)
-        XCTAssertEqual(strip.dropIndicator.frame.midX, strip.cells[10].frame.minX, "the drop before the step")
+        XCTAssertEqual(strip.dropIndicator.frame.midX, strip.cells[11].frame.minX, "the drop after the step")
+        XCTAssertTrue(strip.performDragOperation(drag), "released right after the step")
+        XCTAssertEqual(moves, ["move 5 11"], "where the line was")
+        XCTAssertEqual(clip.bounds.minX, before + TabStrip.autoscrollStep, "releasing does not scroll")
         let end = strip.cells.last!.frame.maxX - width
         for _ in 0..<1000 { update(at: width - 1) }
         XCTAssertEqual(clip.bounds.minX, end, accuracy: 0.5, "stops at the end")
@@ -418,6 +423,29 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(clip.bounds.minX, end - TabStrip.autoscrollStep, accuracy: 0.5)
         for _ in 0..<1000 { update(at: 1) }
         XCTAssertEqual(clip.bounds.minX, 0, "stops at the start")
+        strip.draggingExited(drag)
+    }
+
+    /// tab 少、放得下时拖到两端不滚：滚不动，落点照常按指针算（复查 ac9 的探针）。
+    func testAFewTabsDoNotScrollAtTheEnds() throws {
+        show(tabs(3), active: 1)
+        let clip = strip.scrollView.contentView
+        let width = clip.bounds.width
+        XCTAssertLessThanOrEqual(strip.cells.last!.frame.maxX, width, "they fit")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([TabDrag.pasteboardItem(5)])
+        let drag = TerminalViewTests.Drag(board, at: .zero, source: strip)
+        for (x, index) in [(width - 1, 3), (1.0, 0)] {
+            for _ in 0..<20 {
+                drag.draggingLocation = strip.convert(NSPoint(x: x, y: 10), to: nil)
+                XCTAssertEqual(strip.draggingUpdated(drag), .move)
+            }
+            XCTAssertEqual(clip.bounds.minX, 0, "x \(x)")
+            let line = index < strip.cells.count ? strip.cells[index].frame.minX : strip.cells.last!.frame.maxX
+            XCTAssertEqual(strip.dropIndicator.frame.midX, line, "x \(x)")
+        }
         strip.draggingExited(drag)
     }
 

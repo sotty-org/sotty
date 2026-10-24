@@ -176,14 +176,16 @@ extension TabStrip {
             dropIndicator.isHidden = true
             return []
         }
-        showDropIndicator(at: dropIndex(sender))
         autoscroll(at: scrollView.convert(sender.draggingLocation, from: nil).x)
+        showDropIndicator(at: dropIndex(sender))
         return .move
     }
 
     /// 拖到两端时往那边滚：x 是滚动区的坐标，离左边或右边不到 autoscrollEdge 就滚一步。指针停着不动
     /// 时 AppKit 也定时调 draggingUpdated（wantsPeriodicDraggingUpdates 默认是 true），所以停在边上
-    /// 会一直滚到头。先算落点再滚，落点在下一次更新时按滚过的位置算。
+    /// 会一直滚到头。先滚再算落点：竖线和马上松手时的落点都按滚过的位置算，两者一致（复查 ac9：
+    /// 先算再滚时，滚一步以后马上松手，tab 落在竖线右边一格）。松手时不用上次显示的格子：中间可能
+    /// 来了新快照。
     func autoscroll(at x: CGFloat) {
         let width = scrollView.contentView.bounds.width
         if x < Self.autoscrollEdge {
