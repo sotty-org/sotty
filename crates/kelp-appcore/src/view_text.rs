@@ -474,6 +474,19 @@ mod tests {
         assert_eq!(l.cells(7, 1), None);
         assert_eq!(l.cells(8, 0), None);
         assert_eq!(l.cells(usize::MAX, 2), None);
+        // 行尾最后一个字是宽字符：它的占位格也算有文字，行尾那一格在占位格后面。
+        let mut r = row("a", 6);
+        r.cells[1] = Cell {
+            ch: '中',
+            flags: CellFlags::WIDE,
+            ..Cell::BLANK
+        };
+        r.cells[2].flags = CellFlags::WIDE_SPACER;
+        let (text, l) = layout(&with_cursor(vec![r], None));
+        assert_eq!(text, "a中");
+        assert_eq!(l.cells(1, 1), Some((0..1, 1..3)), "both cells of the last character");
+        assert_eq!(l.cells(2, 0), Some((0..1, 3..4)), "the end comes after its spacer");
+        assert_eq!(l.index_at(point(0, 2)), 1);
     }
 
     /// 几行时是外框：行尾的 `\n` 算文字后面那一格。一行写满时行尾是最后一格。

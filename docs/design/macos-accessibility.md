@@ -135,7 +135,7 @@ KELP_EFFECT_ANNOUNCE
 
 成本：
 
-- `a11y_view` 走一遍视口，拼文本的同时记下每格的下标，和 `visible_text` 同一个量级。数字见下面。
+- `a11y_view` 走一遍视口，拼文本的同时记下每格的下标。【实测，release 构建，2026-10-23，取 50 次里最快的，机器负载 12–18（别的会话在编译）】200x50：`a11y_view` 的排布约 23 µs，`visible_text` 约 13 µs；1000x300：约 585 µs 对 316 µs。约是 `visible_text` 的 1.8 倍。只在 VoiceOver 开着、缓存作废以后被问时才算，每帧最多一次（`view_text.rs` 的 `a11y_view_cost`，手动跑）。
 - `range_rect`、`index_at` 每次重新排一遍那份快照（Rust 不缓存），VoiceOver 导航时才问。【待验证】VoiceOver 实际的调用频率，A2 的 Swift 侧做完以后在 debug 构建里数一下；太频繁再在 Rust 里按 stamp 缓存排布。
 - 新输出的收集：见 §1.4 的做法一。关着时一个分支，开着时每帧比一遍脏行。【待验证】开着时 cat 场景的开销，用 frame_bench 量开、关两种。
 
