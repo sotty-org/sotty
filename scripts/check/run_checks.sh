@@ -3,20 +3,19 @@
 # 先拿共享锁再 touch，退出时释放。第一步查锁文件和 manifest 一致（--locked：不加时导出目录里 cargo 会悄悄补锁文件）。
 # 用法：scripts/check/run_checks.sh <目录> <日志> [quick]
 # quick：合并没碰 kelp-core、kelp-vt、kelp-rec、Cargo.*、experiments/vt-bench/data 时用，跳过 kelp-vt-difftest（约 34 s）。
-# 不是 quick 时要有 ghostty-vt 的产物：GHOSTTY_VT_DIR，没设就用主仓库的 experiments/.tools/ghostty-vt-out。
+# 要有 ghostty-vt 的产物：GHOSTTY_VT_DIR，没设就用主仓库的 experiments/.tools/ghostty-vt-out。
+# quick 也要：clippy --all-features 照样编 kelp-vt-difftest，只是测试跳过它。
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${1:?usage: run_checks.sh <dir> <log> [quick]}
 log=${2:?usage: run_checks.sh <dir> <log> [quick]}
 mode=${3:-}
 case $log in /*) ;; *) log=$PWD/$log ;; esac
-if [ "$mode" != quick ]; then
-  if [ -z "${GHOSTTY_VT_DIR:-}" ]; then
-    common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-    [ -n "$common" ] && GHOSTTY_VT_DIR=$(dirname "$common")/experiments/.tools/ghostty-vt-out
-  fi
-  [ -d "${GHOSTTY_VT_DIR:-}" ] || { echo "GHOSTTY_VT_DIR (${GHOSTTY_VT_DIR:-unset}) is not a directory; set it or pass quick" >&2; exit 2; }
-  export GHOSTTY_VT_DIR
+if [ -z "${GHOSTTY_VT_DIR:-}" ]; then
+  common=$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  [ -n "$common" ] && GHOSTTY_VT_DIR=$(dirname "$common")/experiments/.tools/ghostty-vt-out
 fi
+[ -d "${GHOSTTY_VT_DIR:-}" ] || { echo "GHOSTTY_VT_DIR (${GHOSTTY_VT_DIR:-unset}) is not a directory; set it" >&2; exit 2; }
+export GHOSTTY_VT_DIR
 KELP_LOCK_ANY=1 . "$here/take_lock.sh"
 # 剩余空间不到 10G 不跑：每个导出目录都会在 target 里堆一套新的产物（README.md 的清理）。
 free=$(df -g "$_kelp_root" | awk 'NR == 2 { print $4 }')

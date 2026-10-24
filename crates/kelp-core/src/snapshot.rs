@@ -193,6 +193,8 @@ pub struct Viewport {
     pub display_offset: usize,
     /// scrollback 里有多少行（不含视口），给滚动条用。
     pub history: usize,
+    /// 视口第一行的稳定编号（见 [`crate::GridPos`]），把搜索的匹配换成视口坐标用。不支持搜索的内核填 0。
+    pub top: u64,
 }
 
 #[derive(Clone, Debug)]

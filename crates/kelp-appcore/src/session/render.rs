@@ -1,0 +1,750 @@
+use super::*;
+
+impl Session {
+    pub(super) fn render(&mut self, win: WindowId) {
+        // 先放唤醒闸、再取快照（paint 里），顺序不能反：放开以后来的输出会再唤醒、画进下一帧；
+        // 反过来的话，取完快照到放开之间来的输出既没画进这一帧，也不会再唤醒。
+        // 这一帧最后画不画（GPU 丢了、尺寸是 0）都放：拿着的理由是"马上要画"，不管画没画成。
+        self.release_wakeups(win);
+        // 拖动的第一帧就贴左上角，松手后的第一帧就居中（这一帧本来就要画，不用另要）。
+        self.sync_centering(win);
+        // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
+        // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
+        self.apply_pending_grid(win);
+        self.refresh_handle(win);
+        // 每一帧先过 GPU 这一关：设备丢了就不再画（网格照样应用，子进程照样拿到新尺寸）。
+        // kelp-render 在设备丢失后上传字形会 panic，所以碰 GPU 的事都在 paint 里。
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        match w.gpu.gate(w.renderer.gpu_device_lost()) {
+            crate::gpu_loss::Gate::Draw => self.paint(win),
+            crate::gpu_loss::Gate::Skip { newly_lost } => {
+                if let Some(reason) = newly_lost {
+                    Self::announce_gpu_loss(w, &mut self.effects, &reason);
+                }
+            }
+        }
+    }
+
+    /// 画一帧。只能经 `render` 调（过了 GPU 那一关之后）。侧栏正在滑时，这一帧按滑到一半的
+    /// 布局画（换进 `w.chrome`，画完换回来，点击照旧按终点的布局算），再要下一帧：Fifo 的
+    /// present 按显示器的刷新放行，所以动画跟着刷新率走，不用自己定时。
+    pub(super) fn paint(&mut self, win: WindowId) {
+        debug_assert!(
+            self.windows.view(win).is_none_or(|w| w.held.is_empty()),
+            "wakeup gates are released before the snapshot (see render)"
+        );
+        let Some(sliding) = self.sliding_chrome(win, Instant::now()) else {
+            self.paint_frame(win);
+            return;
+        };
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        let target = std::mem::replace(&mut w.chrome, sliding);
+        self.paint_frame(win);
+        if let Some(w) = self.windows.view_mut(win) {
+            w.chrome = target;
+        }
+        // 待收起时画面跟着指针，指针动了才要下一帧。
+        if self
+            .windows
+            .get(win)
+            .is_some_and(|w| w.sidebar_anim.is_some())
+        {
+            self.redraw(win);
+        }
+    }
+
+    // R2: Drawn only
+    /// 侧栏这一帧要画的布局（[`chrome::sliding`]）：动画中途，或者拖分隔条到了待收起（边缘按
+    /// 阻尼往里退，宽度不变）。都不是、动画已经放完（顺手清掉）、或者换成了没有侧栏的上方布局时
+    /// 为 None，按 `w.chrome` 画。
+    pub(super) fn sliding_chrome(&mut self, win: WindowId, now: Instant) -> Option<Chrome> {
+        let ws = self.windows.get_mut(win)?;
+        let w = ws.view.as_ref()?;
+        let shown = match (ws.sidebar_collapsing, ws.sidebar_anim) {
+            (Some(over), _) => {
+                let width = w.chrome.tab_strip.w;
+                if w.chrome.sidebar.is_none_or(|s| s.collapsed) || width <= 0.0 {
+                    return None;
+                }
+                ((width - over) / width).max(0.0)
+            }
+            (None, Some(anim)) => {
+                if anim.finished(now) || w.chrome.sidebar.is_none() {
+                    ws.sidebar_anim = None;
+                    return None;
+                }
+                anim.shown(now)
+            }
+            (None, None) => return None,
+        };
+        let side = |collapsed| {
+            chrome::layout(&ChromeInput {
+                sidebar_collapsed: collapsed,
+                ..w.chrome_input
+            })
+        };
+        Some(chrome::sliding(
+            &w.chrome,
+            &side(false),
+            &side(true),
+            shown,
+            w.scale as f32,
+        ))
+    }
+
+    /// 按 `w.chrome` 画一帧。
+    pub(super) fn paint_frame(&mut self, win: WindowId) {
+        #[cfg(feature = "frame-stats")]
+        let started = Instant::now();
+        debug_assert!(
+            !self.windows.view(win).is_some_and(|w| w.gpu.lost()),
+            "paint after the GPU device was lost"
+        );
+        // 玻璃跟着这一帧画的侧栏走，tab 栏的底色也看它（`tab_bar_key`）。
+        self.sync_backdrop(win);
+        // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
+        // 模型、不克隆标题，也不碰任何 pane 的锁。
+        // 原生 tab 栏（Native）时 tab_ui 一直是空的：不画 tab 栏，spinner 也就不定时要帧。
+        let key = self.windows.get(win).and_then(|ws| {
+            let w = ws.view.as_ref()?;
+            (w.chrome_mode == ChromeMode::Drawn)
+                .then(|| self.tab_bar_key(ws, w))
+                .filter(|key| w.tab_bar.as_ref() != Some(key))
+        });
+        if let Some(key) = key
+            && let Some(ws) = self.windows.get(win)
+            && let Some(w) = ws.view.as_ref()
+        {
+            let model = self.tab_bar_model(ws);
+            let layout = ws.arranged_tab_layout(w);
+            // 正在改名的标题挪了位置（窗口 resize、侧栏、tab 增减、滚动）：输入框不跟着挪，按
+            // Finder 的习惯提交。标题文字变了（程序发了 OSC 2）位置不变，不打断。
+            let moved = w
+                .renames
+                .iter()
+                .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
+            if let Some(w) = self.windows.view_mut(win) {
+                tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
+                w.tab_bar = Some(key);
+            }
+            if moved {
+                self.commit_renames(win);
+            }
+        }
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
+        };
+        let Some(w) = ws.view.as_mut() else {
+            return;
+        };
+        // 活动 tab 的布局（splits.md §4）：每个 pane 画在自己的矩形里，滚动条、状态条按焦点
+        // pane 的矩形摆。没有 pane 时（没有内核后端）布局是空的，按整个网格区域摆。
+        let active = ws.tabs.active();
+        match active.and_then(|tab| self.panes.tree(tab)) {
+            Some(tree) => tree.layout(&layout_params(w), &mut w.split_layout),
+            None => {
+                w.split_layout.panes.clear();
+                w.split_layout.dividers.clear();
+            }
+        }
+        let focused = active.and_then(|tab| self.panes.focused_id(tab));
+        let grid_rect = focused
+            .and_then(|id| w.split_layout.rect_of(id))
+            .unwrap_or(w.chrome.grid);
+
+        // 悬停在链接上时，左下角显示它真实指向哪里（显示的文字可能是假的）。分屏时摆在链接
+        // 所在的 pane 里，不一定是焦点 pane。
+        let hovered = w.split_layout.panes.iter().find_map(|&(id, rect)| {
+            let link = self.panes.get(id)?.hovered_link.as_ref()?;
+            Some((display_uri(&link.uri, 300), rect))
+        });
+        let status_rect = hovered.as_ref().map_or(grid_rect, |&(_, rect)| rect);
+        let status = (
+            hovered.map(|(text, _)| text),
+            status_rect,
+            w.renderer.theme().ui.clone(),
+        );
+        if w.status.as_ref() != Some(&status) {
+            status::build(
+                &mut w.status_ui,
+                status.0.as_deref(),
+                status_rect,
+                &status.2,
+            );
+            w.status = Some(status);
+        }
+
+        let colors = w.renderer.theme().ui.clone();
+        // 分隔线和失焦变暗（一个 pane 或放大时是空的）。"background" 每帧取主题背景，
+        // 换主题、跟随系统换明暗后自然跟上。
+        match focused {
+            Some(focused) => {
+                let window = &self.config.window;
+                let fill = match window.unfocused_split_fill {
+                    SplitFill::Color(color) => color,
+                    SplitFill::Background => w.renderer.theme().terminal.bg,
+                };
+                split_chrome::build(
+                    &mut w.split_ui,
+                    &w.split_layout,
+                    focused,
+                    fill,
+                    window.unfocused_split_opacity,
+                    &colors,
+                );
+            }
+            None => w.split_ui.clear(),
+        }
+        let now = Instant::now();
+        let mut frame = w.renderer.begin_frame();
+        let blink = &ws.blink;
+        let text_on = blink.text_on(now);
+        for &(id, rect) in &w.split_layout.panes {
+            let Some(pane) = self.panes.get_mut(id) else {
+                continue;
+            };
+            pane.view.set_focused(Some(id) == focused);
+            pane.draw(&mut frame, rect, |b| blink.on(b, now), text_on);
+        }
+        frame.ui(&mut w.split_ui);
+        // 文字闪烁的相位所有 pane 共用：任何一个画出来的 pane 有闪烁的字就要定时醒来。
+        ws.text_blinking = crate::pane::text_blinking(
+            w.split_layout
+                .panes
+                .iter()
+                .filter_map(|&(id, _)| self.panes.get(id)),
+        );
+        let pane = focused.and_then(|id| self.panes.get(id));
+        ws.view_text.show(pane);
+        // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
+        let scrollbar = pane.and_then(|pane| {
+            let viewport = pane.snapshot().viewport;
+            let seen = focused.map(|id| (id, viewport.display_offset));
+            if let (Some((id, before)), Some((now_id, offset))) = (ws.scroll_seen, seen)
+                && id == now_id
+                && before != offset
+            {
+                ws.scrollbar.scrolled(now);
+            }
+            ws.scroll_seen = seen;
+            ws.scrollbar
+                .visible(now)
+                .then(|| {
+                    crate::scrollbar::geometry(
+                        grid_rect,
+                        viewport,
+                        pane.snapshot().rows_count,
+                        ws.scrollbar.thick(),
+                    )
+                })
+                .flatten()
+        });
+        crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
+        // 画在网格之上。
+        frame.ui(&mut w.scroll_ui);
+        let handle = ws
+            .handle
+            .and_then(|(id, hot)| Some((w.split_layout.rect_of(id)?, hot)));
+        crate::pane_handle::build(
+            &mut w.handle_ui,
+            handle.map(|(rect, _)| rect),
+            handle.is_some_and(|(_, hot)| hot),
+            &colors,
+        );
+        frame.ui(&mut w.handle_ui);
+        frame.ui(&mut w.status_ui);
+        // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
+        // 网格不重叠。玻璃侧栏先把那块挖空，侧栏的内容再画在上面。
+        if let Some(strip) = w.glass {
+            frame.clear_rect(strip);
+        }
+        frame.ui(&mut w.tab_ui);
+        let outcome = frame.present();
+        #[cfg(feature = "frame-stats")]
+        self.stats
+            .frame(started, matches!(outcome, FrameOutcome::Presented(_)));
+        if let FrameOutcome::Skipped(reason) = outcome {
+            debug!("frame skipped: {reason:?}");
+        }
+        // 画帧失败时兜底查一次设备丢失（万一哪个后端的 lost 回调没来）。
+        if !matches!(outcome, FrameOutcome::Presented(_)) {
+            Self::check_gpu_of(w, &mut self.effects);
+        }
+        match outcome {
+            FrameOutcome::Presented(_) => w.retry.succeeded(),
+            // NeedsRedraw 有两种来源：字形还在 worker 里，或者 present 超时、surface 失效后重试
+            // 仍然失败，渲染器对外不区分。前几次马上重试，之后退避（等 about_to_wait 按
+            // retry.at 唤醒），免得一直失败时按刷新率空转；字形画好时 worker 会另外经
+            // RenderWake 唤醒，所以退避不会拖慢字形出现。
+            _ if needs_another_frame(outcome)
+                && !w.gpu.lost()
+                && w.retry.failed(Instant::now()) =>
+            {
+                w.frame_wanted.set(true);
+            }
+            _ => {}
+        }
+        // 候选窗位置由渲染端算：有预编辑时对准插入点，没有时对准终端光标所在的格子，
+        // 已经算上了网格区域的偏移（逻辑像素）。
+        let Some(pane) = pane else { return };
+        let area = w.renderer.ime_cursor_area(&pane.view);
+        if w.ime_area != Some(area) {
+            w.ime_area = Some(area);
+            self.effects
+                .push_window(w.id, WindowEffect::SetImeRect(area));
+        }
+    }
+
+    /// 失败帧的定时重试到点了就清掉它并请求一帧。
+    pub(super) fn redraw_if_due(&mut self) {
+        let now = Instant::now();
+        for w in self.windows.views_mut() {
+            if w.retry.take_due(now) {
+                w.frame_wanted.set(true);
+            }
+        }
+    }
+
+    /// 按需渲染：只有窗口可见时才请求重画（§1.3）。前端派发完效果取一次
+    /// （[`Session::take_frames_wanted`]）。返回真的要了一帧没有。
+    pub(super) fn redraw(&self, win: WindowId) -> bool {
+        self.windows.view(win).is_some_and(View::request_frame)
+    }
+
+    /// 这个窗口要画 `pane` 的新输出：拿住它的唤醒闸，等这一帧开画时再放（[`Session::render`]）。
+    /// 闸放开之前 PTY 线程不再发 `Wakeup`。display link 那条路上，两次 vsync 之间主线程是空的，
+    /// 在处理 `Wakeup` 时就放的话，PTY 线程每次持锁都能再唤醒一次，持续输出时每秒上万次
+    /// （macos-shell.md §1.2.1）。
+    pub(super) fn hold_wakeup(&mut self, win: WindowId, pane: PaneId, now: Instant) {
+        if let Some(w) = self.windows.view_mut(win) {
+            w.held_since.get_or_insert(now);
+            w.held.push(pane);
+        }
+    }
+
+    /// 放掉这个窗口拿着的唤醒闸，之后的新输出会再唤醒。
+    ///
+    /// pane 拿着闸被挪到别的窗口（`move_pane_to_tab`、`tab_move_to_window`）时还记在原窗口这里，
+    /// 要等原窗口下一帧开画或者兜底（[`WAKEUP_HOLD_MAX`]）才放。这期间来的输出不再唤醒，新窗口
+    /// 的帧也许已经画过了：放的时候给现在显示它的窗口再要一帧（ac7 复查）。
+    pub(super) fn release_wakeups(&mut self, win: WindowId) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        w.held_since = None;
+        let mut moved = Vec::new();
+        for id in std::mem::take(&mut w.held) {
+            let Some(pane) = self.panes.get(id) else {
+                continue;
+            };
+            if !pane.wakeup.reset() {
+                continue;
+            }
+            // 拿着期间又有输出：没有再唤醒，frame-stats 在这里补记，按键才对得上这次输出
+            // 之后画的帧。
+            #[cfg(feature = "frame-stats")]
+            self.stats.output(Instant::now());
+            moved.push(id);
+        }
+        // 还在这个窗口里的，这一帧（或者兜底要的那一帧）就画；挪走了的，给它现在的窗口要帧。
+        for id in moved {
+            if let Some(shown) = self.shown_window(id)
+                && shown != win
+            {
+                self.redraw(shown);
+            }
+        }
+    }
+
+    /// 活动 tab 里有这个 pane 的窗口（后台 tab 里的 pane 不算显示）。
+    pub(super) fn shown_window(&self, pane: PaneId) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .find(|w| {
+                w.tabs
+                    .active()
+                    .and_then(|tab| self.panes.tree(tab))
+                    .is_some_and(|tree| tree.contains(pane))
+            })
+            .map(|w| w.id)
+    }
+
+    /// 所有窗口都重画（换主题、改配置这类全局的变化）。
+    pub(super) fn redraw_all(&self) {
+        for w in self.windows.views() {
+            w.request_frame();
+        }
+    }
+
+    /// GPU 设备丢了没有。第一次发现时记日志（原因只写日志），在窗口上挂一个不阻塞的提示，
+    /// 之后不再画帧。终端照常运行。
+    pub(super) fn check_gpu(&mut self) {
+        for w in self.windows.views_mut() {
+            Self::check_gpu_of(w, &mut self.effects);
+        }
+    }
+
+    pub(super) fn check_gpu_of(w: &mut View, effects: &mut EffectQueue) {
+        if let Some(reason) = w.gpu.observe(w.renderer.gpu_device_lost()) {
+            Self::announce_gpu_loss(w, effects, &reason);
+        }
+    }
+
+    /// 第一次发现设备丢失：记日志（原因只写日志），在窗口上挂一个不阻塞的提示。
+    pub(super) fn announce_gpu_loss(w: &mut View, effects: &mut EffectQueue, reason: &str) {
+        error!("GPU device lost, rendering stopped: {reason}");
+        #[cfg(target_os = "macos")]
+        effects.push_sheets(
+            w.id,
+            w.sheets.notice(NoticeSpec {
+                kind: NoticeKind::GpuLost,
+                title: crate::gpu_loss::TITLE.to_owned(),
+                body: crate::gpu_loss::BODY.to_owned(),
+            }),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = (w, effects);
+    }
+
+    /// 窗口要不要退回不透明、能不能用玻璃侧栏，由前端报的事实算，winit 和 Swift 用同一套规则：
+    /// 系统开了"减少透明度"或者窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时不透明；
+    /// 系统有玻璃、没开"减少透明度"时能用玻璃。
+    pub(super) fn sync_opacity(&mut self) {
+        for win in self.windows.ids() {
+            let Some(w) = self.windows.view(win) else {
+                continue;
+            };
+            let opaque = self.reduce_transparency || w.titlebar.fullscreen;
+            let glass = self.glass_supported && !self.reduce_transparency;
+            self.set_force_opaque(win, opaque);
+            self.set_glass_available(win, glass);
+        }
+    }
+
+    /// 修饰键变了。
+    pub fn set_modifiers(&mut self, mods: kelp_core::Modifiers) {
+        self.mods = mods;
+    }
+
+    /// 系统的明暗。变了而且主题跟随系统时换主题。
+    pub fn set_system_appearance(&mut self, appearance: Appearance) {
+        if appearance != self.system_appearance {
+            self.system_appearance = appearance;
+            self.follow_system_appearance();
+        }
+    }
+
+    pub fn set_app_active(&mut self, active: bool) {
+        self.app_active = active;
+    }
+
+    /// 透明背景要不要暂时退回不透明（kelp-render.md §7.6），由 [`Session::sync_opacity`] 算。没变时
+    /// 什么也不做；变了就切换渲染器和窗口背景并重画。
+    pub(super) fn set_force_opaque(&mut self, win: WindowId, on: bool) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        if w.force_opaque != on {
+            w.force_opaque = on;
+            self.sync_background_opacity(win);
+        }
+    }
+
+    /// 用户在不在拖窗口边缘改尺寸（kelp-render.md §5）。拖动期间网格贴着 pane 的左上角，不然居中
+    /// 会让内容跟着拖动锯齿状地挪；结束时重新居中（[`Session::sync_centering`]），要一帧。没变时
+    /// 什么也不做。
+    ///
+    /// Swift 外壳在 viewWillStartLiveResize 和 viewDidEndLiveResize 里调（`kelp_window_live_resize`）。
+    /// winit 没有这两个事件：前端在 Resized 里和每轮推一次 `NSView.inLiveResize`，拖动期间
+    /// [`Session::tick`] 每隔 [`kelp_render::RESIZE_SYNC`] 醒一次，松手以后没有别的事件也能读到
+    /// 拖动结束。进出全屏、缩放按钮这些不是拖动的改尺寸照旧居中。
+    pub fn set_live_resize(&mut self, win: WindowId, active: bool) {
+        if !self.is_window(win) {
+            return;
+        }
+        let Some(w) = self
+            .windows
+            .view_mut(win)
+            .filter(|w| w.live_resize != active)
+        else {
+            return;
+        };
+        w.live_resize = active;
+        // 按住边缘还没动时也定一个：之后一次改尺寸都没有，松手也能读到（winit 没有结束事件）。
+        w.live_resize_check = active.then(|| Instant::now() + kelp_render::RESIZE_SYNC);
+        if self.sync_centering(win) {
+            self.redraw(win);
+        }
+    }
+
+    /// 网格居不居中（kelp-render.md §5）：拖窗口边缘、分屏的分隔线、侧栏的分隔条期间，pane 的
+    /// 尺寸在连续变，居中会让内容锯齿状地挪，这时贴左上角；都松手了再居中。拖动的开始和结束散在
+    /// 好几处（按下、松手、关 tab、失焦……），所以不在每处切换，而是在 tick、画帧之前和
+    /// `set_live_resize` 里看一次。返回 true 表示刚回到居中，调用方要一帧（画帧时不用）。
+    pub(super) fn sync_centering(&mut self, win: WindowId) -> bool {
+        let Some(ws) = self.windows.get_mut(win) else {
+            return false;
+        };
+        let dragging = ws.split_drag.is_some() || ws.sidebar_drag.is_some();
+        let Some(w) = ws.view.as_mut() else {
+            return false;
+        };
+        let center = !(w.live_resize || dragging);
+        if w.center_grid == center {
+            return false;
+        }
+        w.center_grid = center;
+        w.renderer.set_center_grid(center);
+        center
+    }
+
+    /// 能不能用玻璃侧栏（kelp-render.md §7.7），由 [`Session::sync_opacity`] 算。没变时什么也不做。
+    pub(super) fn set_glass_available(&mut self, win: WindowId, on: bool) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        if w.glass_available != on {
+            w.glass_available = on;
+            // 画帧时按那一帧的布局同步（[`Session::sync_backdrop`]）
+            self.redraw(win);
+        }
+    }
+
+    /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
+    /// opaque，并重画一帧。模糊跟着不透明度走，画帧时同步（[`Session::sync_backdrop`]）。
+    ///
+    /// 从透明回到不透明时晚一帧切（kelp-render.md §7.6）：屏上那一帧的默认背景是预乘过的半透明色，
+    /// layer 的 opaque 随 CA 事务生效，可能比新的一帧先到，这时那一帧被当成不透明合成，暗一帧
+    /// （【推断】，a5b 复查提出）。所以先让渲染器保持非 opaque（`see_through`）按不透明画一帧，下一帧
+    /// 再切 layer、发窗口背景、撤模糊。变透明时没有这个问题，当场切。
+    pub(super) fn sync_background_opacity(&mut self, win: WindowId) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        let want = if w.force_opaque {
+            1.0
+        } else {
+            self.config.window.background_opacity
+        };
+        let was_transparent = w.renderer.background_alpha() < 1.0;
+        if was_transparent {
+            // 先撑住非 opaque，回到 1 时 set_background_opacity 就不会当场切成 Opaque
+            w.renderer.set_see_through(true);
+        }
+        // 渲染器把值量化到 1/255（0.999 算 1），按量化后的值比，才不会每次都重发
+        let before = w.renderer.background_opacity();
+        w.renderer.set_background_opacity(want);
+        let changed = w.renderer.background_opacity() != before;
+        if changed {
+            if was_transparent && w.renderer.background_opacity() >= 1.0 {
+                w.opaque_hold = OpaqueHold::Pending;
+            } else {
+                w.opaque_hold = OpaqueHold::Off;
+                send_background(&mut self.effects, w);
+            }
+        }
+        w.renderer
+            .set_see_through(w.see_through || w.opaque_hold != OpaqueHold::Off);
+        if changed {
+            self.redraw(win);
+        }
+    }
+
+    /// Metal 层下面的背景（[`WindowEffect::SetBackdrop`]），和上次发的不同时才发。只在画帧开头调：
+    /// 这时 `w.chrome` 是这一帧画的布局，侧栏可能滑到一半。别处改了相关状态只要求重画。
+    ///
+    /// 模糊只在默认背景实际透明时开（渲染器不支持透明、全屏、"减少透明度"时都不开）。
+    ///
+    /// 玻璃侧栏：设置开着、前端说能用、侧栏展开着时要玻璃。渲染器打开 `see_through`、真的透得出去时
+    /// 记下 `w.glass`，这一帧挖空侧栏。layer 的 opaque 随 CA 事务生效，可能比 Metal 帧晚一步，洞被
+    /// 当成不透明合成就是一帧黑（【推断】，a5b 复查提出）。所以 opaque 和非 opaque 之间切换时隔一帧
+    /// 实底：打开时这一帧先切非 opaque、不挖洞，下一帧再挖；关掉时这一帧先画实底、玻璃留着，下一帧
+    /// 再切回 opaque、撤掉玻璃。
+    ///
+    /// 侧栏滑动、拖动时玻璃的 frame 每帧在变，这时 present 走 CA 事务（渲染器的
+    /// `set_present_with_transaction`），和同一轮里发出的 frame 一起上屏。
+    pub(super) fn sync_backdrop(&mut self, win: WindowId) {
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
+        };
+        let moving = ws.sidebar_anim.is_some()
+            || ws.sidebar_drag.is_some()
+            || ws.sidebar_collapsing.is_some();
+        let Some(w) = ws.view.as_mut() else {
+            return;
+        };
+        // 背景回到不透明（[`Session::sync_background_opacity`]）：这一帧按不透明画，下一帧再切
+        let mut again = false;
+        match w.opaque_hold {
+            OpaqueHold::Off => {}
+            OpaqueHold::Pending => {
+                w.opaque_hold = OpaqueHold::Drawn;
+                again = true;
+            }
+            OpaqueHold::Drawn => {
+                w.opaque_hold = OpaqueHold::Off;
+                send_background(&mut self.effects, w);
+            }
+        }
+        let strip = w.chrome.tab_strip;
+        let wanted = (self.config.window.sidebar_glass
+            && w.glass_available
+            && w.chrome.sidebar.is_some()
+            // 折叠时侧栏宽 0
+            && strip.w > 0.0)
+            .then_some(strip);
+        let hole = match wanted {
+            Some(strip) if w.see_through => w.renderer.see_through().then_some(strip),
+            Some(_) => {
+                w.see_through = true;
+                again = true;
+                None
+            }
+            None if w.glass.is_some() => {
+                again = true;
+                None
+            }
+            None => {
+                w.see_through = false;
+                None
+            }
+        };
+        let holding = w.opaque_hold != OpaqueHold::Off;
+        w.renderer.set_see_through(w.see_through || holding);
+        w.glass = hole;
+        let opaque = w.renderer.background_alpha() >= 1.0;
+        // 回到不透明还没切的那一帧，模糊留着
+        let blur = self.config.window.background_blur && (!opaque || holding);
+        let glass = match wanted {
+            // 洞还没挖的那一帧，玻璃在实底下面，看不见
+            Some(strip) => w
+                .renderer
+                .see_through()
+                .then(|| glass_frame(strip, w.chrome.placement, opaque)),
+            None if again => w.backdrop.1,
+            None => None,
+        };
+        w.renderer
+            .set_present_with_transaction(moving && glass.is_some());
+        if again {
+            w.frame_wanted.set(true);
+        }
+        let want = (blur, glass);
+        if w.backdrop != want {
+            w.backdrop = want;
+            self.effects.push_window(
+                w.id,
+                WindowEffect::SetBackdrop {
+                    blur: want.0,
+                    glass: want.1,
+                },
+            );
+        }
+    }
+
+    /// 标题栏几何。平时只记下来：窗口尺寸、scale 变化时的重排和每轮 [`Session::tick`] 里的
+    /// `relayout_if_changed` 用它。第一次推来时（窗口刚显示）定下第一个网格，并提示启动时的
+    /// 配置问题（sheet 要挂在已经显示的窗口上）。
+    pub fn set_titlebar(&mut self, win: WindowId, metrics: TitlebarMetrics) {
+        if !self.is_window(win) {
+            return;
+        }
+        self.apply_titlebar(win, metrics);
+        // 进出全屏：透明背景跟着切换。
+        self.sync_opacity();
+    }
+
+    pub(super) fn apply_titlebar(&mut self, win: WindowId, metrics: TitlebarMetrics) {
+        let config = &self.config.window;
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
+        };
+        let sidebar = ws.sidebar;
+        let Some(w) = ws.view.as_mut() else {
+            return;
+        };
+        // 原生标题栏不盖在 view 上，几何按 0 算；全屏状态照记，菜单的 Enter/Exit Full Screen 用它。
+        if w.chrome_mode == ChromeMode::Native {
+            if metrics.height != 0.0 || metrics.buttons.is_some() {
+                debug!("titlebar geometry ignored with native chrome");
+            }
+            w.titlebar = TitlebarMetrics {
+                fullscreen: metrics.fullscreen,
+                ..TitlebarMetrics::default()
+            };
+        } else {
+            w.titlebar = metrics;
+        }
+        if w.laid_out {
+            return;
+        }
+        w.laid_out = true;
+        w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar);
+        w.chrome = layout_chrome(w.chrome_mode, &w.chrome_input);
+        // 走 update：前端先调了 start 的话，已经开出来的 pane 也会在下一次 tick 改到这个网格。
+        let grid = w.sync_grid();
+        info!(
+            "window created, scale factor {}, grid {}x{}",
+            w.scale, grid.cols, grid.rows
+        );
+        // 启动时的配置问题只在第一个窗口上提示一次。
+        if !std::mem::replace(&mut self.startup_reported, true) {
+            let missing_fonts = w.renderer.missing_fonts().to_vec();
+            let report = ProblemReport {
+                problems: std::mem::take(&mut self.config_problems),
+                closing: Some(STARTUP_CLOSING),
+                kind: ReportKind::Startup,
+            };
+            self.report_problems(report, missing_fonts);
+        }
+        #[cfg(target_os = "macos")]
+        self.show_held_notices(win);
+        // 第一个窗口的 tab 由 start 开；之后建的窗口在这里按 seed 开。
+        if self.started {
+            self.fill_new_window(win);
+        }
+    }
+}
+
+/// 这一帧之后要不要再画一帧（经 [`FrameRetry`] 决定马上画还是退避）。
+/// - NeedsRedraw：字形还在 worker 里，或者 present 超时、surface 失效后重试仍失败；
+/// - Skipped(Reconfigured | Timeout)：渲染器现在对外报成 NeedsRedraw，这里留着以防万一；
+/// - Occluded：等 `Occluded(false)` 再画；SyncHeld：内核同步输出结束时会发 Damage。
+pub(super) fn needs_another_frame(outcome: FrameOutcome) -> bool {
+    matches!(
+        outcome,
+        FrameOutcome::NeedsRedraw(_)
+            | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
+    )
+}
+
+/// 玻璃侧栏的 frame（kelp-render.md §7.7）。背景不透明时往网格那一侧多伸出 [`GLASS_MARGIN`]：玻璃的
+/// frame 随 CA 事务生效，Metal 帧自己 present，两者差一帧时侧栏的洞下面也还有玻璃；多出来的那段
+/// 被不透明的网格盖住，看不见。背景透明时网格透得出下面，不伸。
+pub(super) fn glass_frame(strip: Rect, placement: TabPlacement, opaque: bool) -> Rect {
+    if !opaque {
+        return strip;
+    }
+    match placement {
+        TabPlacement::Left => Rect {
+            w: strip.w + GLASS_MARGIN,
+            ..strip
+        },
+        TabPlacement::Right => Rect {
+            x: strip.x - GLASS_MARGIN,
+            w: strip.w + GLASS_MARGIN,
+            ..strip
+        },
+        TabPlacement::Top => strip,
+    }
+}
+
+/// 给人看的 URI：去掉看不见的字符（bidi 控制符能把文字倒过来显示，零宽字符能藏东西），
+/// 限制组合字符叠加，过长截断。
+pub(super) fn display_uri(uri: &str, max_chars: usize) -> String {
+    crate::sanitize::clean(uri, max_chars)
+}

@@ -1,7 +1,7 @@
 //! 选区。端点用行的稳定编号记，滚动、scrollback 增长时选区跟着内容走；
 //! 端点所在的行被修剪掉之后，端点夹到最早一行的行首，选区保留（和 libghostty 一样）。
 
-use kelp_core::{SelectOp, SelectionKind, SelectionSpan, ViewPoint};
+use kelp_core::{GridPos, SelectOp, SelectionKind, SelectionSpan, ViewPoint};
 
 use super::{State, Terminal};
 use crate::storage::{Page, PageList, Row, RowFlags, Wide};
@@ -147,7 +147,7 @@ impl State {
     }
 
     /// 视口第 `row` 行的稳定编号。
-    fn stable_row(&self, row: u16) -> u64 {
+    pub(super) fn stable_row(&self, row: u16) -> u64 {
         let pages = &self.screen().pages;
         let history = pages.history();
         let top = history - self.viewport_offset();
@@ -204,6 +204,21 @@ impl State {
                 }
             }
             SelectOp::Clear => self.selection = None,
+            SelectOp::Span { start, end, layout } => {
+                let first = self.screen().pages.first_stable();
+                if layout != self.layout || start.row < first || self.row_at(end.row).is_none() {
+                    return;
+                }
+                let at = |p: GridPos| (p.row, p.col.min(self.cols - 1));
+                self.selection = Some(Selection {
+                    anchor: at(start),
+                    head: at(end),
+                    kind: SelectionKind::Char,
+                    alt: self.alt_active,
+                    armed: false,
+                    ends: None,
+                });
+            }
         }
     }
 

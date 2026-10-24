@@ -776,6 +776,17 @@ impl Pane {
         frame.pane(&mut self.view, &mut self.snapshot.borrow_mut(), rect);
     }
 
+    /// pane 换到别的窗口以后调。每个窗口有自己的渲染器和 GpuContext（各是一个 device），
+    /// `view` 里的 GPU 缓冲是原来窗口的 device 建的，新窗口拿去用 wgpu 会 panic。`view` 只在
+    /// 行列数变了时重建缓冲（渲染器的代际变了只重写内容），挡不住。换一个空的 view，下一帧在
+    /// 新窗口里整个重建。悬停的链接照原样交给新的 view（Session 的 `set_hover` 只在变了时设）；
+    /// 组字在挪之前已经取消，焦点和闪烁每一帧都会重新设。
+    pub fn moved_to_window(&mut self) {
+        self.view = kelp_render::PaneView::default();
+        self.view
+            .set_hovered_link(self.hovered_link.as_ref().map(|l| l.id));
+    }
+
     /// 先刷新快照，再按这一帧的快照决定光标亮灭：反过来的话程序刚打开或关掉闪烁的那一帧
     /// 会按上一帧的状态画。
     fn prepare_draw(&mut self, blink_on: impl FnOnce(bool) -> bool) {
@@ -1258,6 +1269,7 @@ mod tests {
         run.pane.snapshot.borrow_mut().viewport = Viewport {
             display_offset: 0,
             history: 50,
+            top: 0,
         };
         assert!(run.pane.wheel(3, at, (40, 50), Modifiers::empty()));
         assert_eq!(take(&run), [Call::Scroll(ViewportScroll::Lines(3))]);

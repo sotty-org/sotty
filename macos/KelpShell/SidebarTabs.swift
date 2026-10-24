@@ -202,9 +202,8 @@ final class SidebarTabsController: NSViewController, NSTableViewDataSource, NSTa
     }
 }
 
-/// 侧栏的表格：中键点一行关闭那个 tab，松开时还在按下的那一行才算（和顶部 tab 条一样）。和 Drawn
-/// 模式的 tab 栏（在 TerminalView 里）一样：不当第一响应者，点一行切 tab 以后键盘还在终端里；窗口不在
-/// 前面时第一下就切。
+/// 侧栏的表格：中键点一行关闭那个 tab，松开时还在按下的那一行才算（和顶部 tab 条一样）。不当第一
+/// 响应者，点一行切 tab 以后键盘还在终端里；窗口不在前面时第一下就切。
 final class SidebarTable: NSTableView {
     /// 第几行是哪个 tab，行号不对时 nil。
     var tabAt: (Int) -> UInt64? = { _ in nil }
@@ -212,7 +211,7 @@ final class SidebarTable: NSTableView {
     /// 右键或 Ctrl+点击：那一行的 tab（空白处是 nil），和右键的 view、点（view 的坐标）。
     var menuRequested: (UInt64?, NSView, NSPoint) -> Void = { _, _, _ in }
     /// 中键按下时那一行的 tab。记 id 不记行号：按下和松开之间列表可能变了（比如别的 tab 退出关掉了），
-    /// 行号会指到另一个 tab 上（同 Drawn 模式 session.rs 的 release_click）。
+    /// 行号会指到另一个 tab 上。
     private var middlePressed: UInt64?
     /// 左键按下的屏幕坐标：拖 tab 的起点（TabDrag.swift 的 willBeginAt）。每次左键按下都更新；拖动会话
     /// 只在一次按下的跟踪里开，所以 willBeginAt 读到的就是这次按下的点。

@@ -56,22 +56,24 @@ L1 抓"内核里有个表忘了回收"这类确定的泄漏，便宜，能挡回
 
 ## 3. L1：内核账目测试
 
-- `Terminal::memory_stats()`（`#[doc(hidden)]`，只是 kelp-vt 自己的方法，不动 kelp-core）返回 `MemoryStats`，都按容量算（清空了没还给分配器的也算）：两个屏在用的页（格子和行、grapheme 和超链接旁表、样式表）、page pool、超链接表、kitty graphics 仓库、其他（页列表本身、状态记录、标题栈、还没取走的应答和事件、标题和 cwd）。旁表按哈希表的桶数算。
+- `Terminal::memory_stats()`（`#[doc(hidden)]`，只是 kelp-vt 自己的方法，不动 kelp-core）返回 `MemoryStats`，都按容量算（清空了没还给分配器的也算）：两个屏在用的页（格子和行、grapheme 和超链接旁表、样式表）、page pool、超链接表、kitty graphics 仓库、其他（页列表本身、状态记录、标题栈、还没取走的应答和事件、标题和 cwd）。哈希表（旁表、样式表的索引、超链接表）按实际分配的桶数算（`storage/fxhash.rs` 的 `table_bytes`）：从 `capacity()` 换回桶数（乘 8/7 再取 2 的幂），每个桶算一项加 1 字节控制位。不能直接用 `capacity()`：它只有桶数的 7/8，删过项以后还会变小，桶却不还（复查员 ac7 的探针抓到超链接表的账只剩实际的六成）。超链接表回收时按新门槛重建索引，不在原表上删。
 - `crates/kelp-vt-difftest/tests/memsoak.rs` 用比默认重得多的负载（每次 tick 一帧、每帧都带平均 1500 B 的静态内容、超链接 25%），好在几秒里灌满 scrollback、让超链接表回收几轮。照宿主的用法驱动内核：每块 advance 以后取走应答和事件，每次 tick 取一次快照，每 1000 次 tick 查一次 `check_invariants`；每 2000 次 tick 改一次列数（80–200），每 7001 次 ⌘K，每 11003 次 ED 3；每 100 次 tick 记一次账。120×40。
 - 判定：
   - 前三分之一当预热，剩下的分成前后两半，后半的峰值不比前半的峰值大出十六分之一。比峰值不比均值：超链接表是锯齿形，两半里都有锯齿的顶。
-  - 每个样本都在上限以内（total、超链接表、其他三项），上限是实测峰值加 15–25% 的余量，锯齿的顶算在里面，写死在测试里，超了就是回归。
+  - 每个样本都在上限以内（total、超链接表、其他三项），上限是实测峰值加 20–35% 的余量，锯齿的顶算在里面，写死在测试里，超了就是回归。
   - 每次 ED 3 之后马上记的账：格子加 pool 不超过 2 MiB（历史页要还掉）。
 
 【实测】（2026-10-24，代码见本分支）
 
 | scrollback | 输出量 | total 峰值 | 超链接表峰值 | 其他 | ED 3 之后格子加 pool | 上限 total / 超链接 |
 |---|---|---|---|---|---|---|
-| 1 MiB（`cargo test`，debug 约 5 s） | 35 MiB | 3.41 MB | 0.88 MB | 5 KB | 1.47 MB | 4 MiB / 1 MiB |
-| 10 MiB（`--ignored`，release 约 4 s） | 300 MiB | 13.3 MB | 1.19 MB | 12 KB | 1.48 MB | 15 MiB / 1.5 MiB |
+| 1 MiB（`cargo test`，debug 约 5 s） | 35 MiB | 3.32 MB | 0.77 MB | 5 KB | 1.48 MB | 4 MiB / 1 MiB |
+| 10 MiB（`--ignored`，release 约 4 s） | 300 MiB | 13.0 MB | 0.79 MB | 12 KB | 1.48 MB | 15 MiB / 1 MiB |
 
-- 超链接表：至少长到 4096 项才回收，之后长到存活数的 2 倍才回收（`links.rs` 的 `GC_MIN`、`gc_at`）。所以 1 MiB 时在 0.3–0.9 MB 之间来回；10 MiB 时存活的链接多，门槛跟着高，峰值 1.2 MB。
-- 变异检查：超链接表永远不回收（`needs_gc` 返回 false）→ 第 29 个样本超了上限；页重新启用时 grapheme 旁表不清 → `check_invariants` 报孤儿项。page pool 不设上限（去掉 `POOL_MAX`）抓不到：【事实】`recycle` 只在修剪时调用，每次放进一页，下一次分配新页就取走，ED 3 不进 pool，所以这种负载下 pool 最多 1 页，这个变异和原代码等价。
+- 超链接表：至少长到 4096 项才回收，之后长到存活数的 2 倍才回收（`links.rs` 的 `GC_MIN`、`gc_at`）。所以是锯齿形，峰值 1 MiB 时 0.77 MB、10 MiB 时 0.79 MB。
+- 变异检查：超链接表永远不回收（`needs_gc` 返回 false）→ 第 43 个样本超了上限；页重新启用时 grapheme 旁表不清 → `check_invariants` 报孤儿项。page pool 不设上限（去掉 `POOL_MAX`）抓不到：【事实】`recycle` 只在修剪时调用，每次放进一页，下一次分配新页就取走，ED 3 不进 pool，所以这种负载下 pool 最多 1 页，这个变异和原代码等价。
+- 粒度：L1 抓得到某一项超出上限（余量 20–35%），或者后半的峰值比前半大过十六分之一。比这慢的涨要靠 L2 跑几个小时。
+- 账目本身对不对，由 `tests/memsoak_accounting.rs` 查：全局分配器换成数字节的，照上面的负载灌 35 MiB、停在超链接表刚回收完的时候（这时表里删掉的项最多），drop 终端，释放的字节就是终端占的，和账目差不到 1%。【实测】差 −0.03%。变异检查（都抓到了）：超链接表的账换回旧算法 −1.31%；回收时在原表上删、不重建 −5.59%；`table_bytes` 不乘 8/7 −1.82%。
 
 ## 4. L2：进程 soak
 
@@ -113,6 +115,7 @@ memsoak --minutes 120 --out C.csv                                              #
 | B | 29.5 KB/s | 12.3 分钟 | 106.90 → 106.90 MB | 0.88 → 0.88 MB | 231.7 → 200.0 MB | 82.5 → 70.1 MB | 通过 |
 | C | 1.77 KB/s | 35.2 分钟 | 11.98 → 11.99 MB | 0.04 → 0.06 MB | 28.8 → 29.2 MB | 9.7 → 8.3 MB | 通过 |
 
+- 这三轮用的是 L1 修正哈希表算法（`table_bytes`）之前的账：超链接表少算了，最多少到实际的六成，其余各项不变。判定扣掉了超链接表，结论不受影响；表里超链接表那一列偏低。
 - 内核账目三轮都是平的。footprint 也没有一直涨：B 的峰值在第 20–40 分钟，之后降回 96–200 MB 之间来回。
 - 按录制的速率（C），10 MiB 约 35 分钟灌满，一小时的会话后半段是平台期。（之前按快进推的约 70 分钟不对：那次有每 20 分钟一次的 ⌘K。）
 - footprint 是内核账目的 2–2.6 倍（A 峰值 34 MB 对 13 MB，B 232 MB 对 107 MB，C 29 MB 对 12 MB）。【推断】大部分是每分钟改列数时重排留下的，见 §4.2。L3 和 Ghostty 并排时，Kelp 的 footprint 里有这一块，不全是 scrollback。
@@ -152,9 +155,9 @@ memsoak --minutes 120 --out C.csv                                              #
 
 ## 6. 文件
 
-- `crates/kelp-vt/src/terminal/memory.rs`：`MemoryStats` 和 `Terminal::memory_stats`；各个结构按容量算的字节数在 `storage/page.rs`、`storage/pagelist.rs`、`terminal/links.rs`、`terminal/status.rs`、`terminal/dispatch.rs`（标题栈）、`graphics/mod.rs`。
+- `crates/kelp-vt/src/terminal/memory.rs`：`MemoryStats` 和 `Terminal::memory_stats`；各个结构按容量算的字节数在 `storage/page.rs`、`storage/pagelist.rs`、`storage/style.rs`、`storage/fxhash.rs`（哈希表）、`terminal/links.rs`、`terminal/status.rs`、`terminal/dispatch.rs`（标题栈）、`graphics/mod.rs`。
 - `crates/kelp-vt-difftest/src/agent_load.rs`：生成器。
-- `crates/kelp-vt-difftest/tests/memsoak.rs`：L1。
+- `crates/kelp-vt-difftest/tests/memsoak.rs`：L1；`tests/memsoak_accounting.rs`：账目和真实分配对账。
 - `crates/kelp-vt-difftest/examples/memsoak.rs`：L2，`--analyze` 判定，`--emit` 给 L3。
 - `crates/kelp-vt-difftest/tests/reflow_peak.rs`：重排的峰值内存（§4.2）。
 - kelp-vt-difftest 的 dev 依赖加了 kelp-alloc（workspace 里的）和 libc（已经在依赖树里）。

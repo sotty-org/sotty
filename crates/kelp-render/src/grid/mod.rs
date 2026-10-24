@@ -348,6 +348,8 @@ impl PaneStats {
 /// 一个 pane 的 GPU 数据：实例缓冲、脏行、上次画的光标和选区。切 tab 时换一个 PaneView。
 #[derive(Default)]
 pub struct PaneView {
+    /// 上次画它的渲染器（`Renderer::id`），0 是还没画过
+    renderer: u64,
     cols: usize,
     rows: usize,
     /// 渲染器的度量代际（字号、scale 变化时递增），对不上就整屏重建
@@ -416,6 +418,63 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
 }
 
 impl PaneView {
+    /// 由 `renderer` 来画。和上次不是同一个渲染器时（pane 挪到了别的窗口，每个窗口一个渲染器），
+    /// 缓冲是那个渲染器的 device 建的、实例指着它的图集，拿来用 wgpu 会 panic 或者画错字：除了 app
+    /// 设的状态，其余都清掉，这一帧整个重建（`is_stale` 见到没有实例就重建，同步输出中也一样）。
+    /// 每个 PaneView 第一次画时也走这里（0 不是任何渲染器的 id），那时清掉的本来就是初始值。
+    ///
+    /// 每个字段都写明留下还是清掉，不用 `..Default::default()`：新加字段时编译器会要求在这里做决定。
+    pub(crate) fn adopt(&mut self, renderer: u64) {
+        if self.renderer == renderer {
+            return;
+        }
+        let old = std::mem::take(self);
+        *self = PaneView {
+            renderer,
+            // 留下：app 设了就不再重复设的。悬停的链接只在变了时设，预编辑只在输入法有变化时设
+            // （留着的预编辑要在新的实例里重画）。
+            hovered: old.hovered,
+            preedit_changed: old.preedit.is_some(),
+            preedit: old.preedit,
+            // 留下：app 每帧都设，留着也无妨。
+            unfocused: old.unfocused,
+            blink_off: old.blink_off,
+            text_blink_off: old.text_blink_off,
+            // 留下：`Renderer::ime_cursor_area` 用这两个，下一帧重建之前候选窗还在原来的格子上。
+            // 新窗口的 scale 不同时这期间位置会偏，重建（`update`）以后就对了。
+            ime_cell: old.ime_cell,
+            origin: old.origin,
+            // 清掉：GPU 资源，是原来那个渲染器的 device 建的。
+            buffer: None,
+            buffer_len: 0,
+            row_y_gpu: None,
+            row_bind: None,
+            // 清掉：按原来那个渲染器的图集、度量和已经建好的实例算出来的。
+            cols: 0,
+            rows: 0,
+            generation: 0,
+            instances: Vec::new(),
+            dirty: Vec::new(),
+            pending: Vec::new(),
+            deco_gpu: Vec::new(),
+            deco_new: Vec::new(),
+            cursor: None,
+            selection: None,
+            hovered_drawn: None,
+            text_blink_drawn: false,
+            blink_rows: Vec::new(),
+            preedit_row: None,
+            scratch: Row::default(),
+            upload_all: false,
+            atlas_epoch: 0,
+            ready_seq: 0,
+            row_pages: Vec::new(),
+            head: 0,
+            row_y: Vec::new(),
+            row_y_dirty: false,
+        };
+    }
+
     fn n(&self) -> usize {
         self.cols * self.rows
     }
@@ -1107,19 +1166,23 @@ impl PaneView {
     }
 
     /// 已有的实例是不是需要重建：图集页被淘汰过、度量变了、网格挪了位置，或者有画着占位块的行
-    /// 而字形已经从 worker 回来了（同步输出期间也要换掉占位块，复查补充 #1）
+    /// 而字形已经从 worker 回来了（同步输出期间也要换掉占位块，复查补充 #1）。还没有实例、快照里
+    /// 有行时（刚建、刚换了渲染器）也要建：同步输出中不建的话，一直画成空白到同步结束（afb 复查）。
     pub(crate) fn is_stale(
         &self,
         atlas_epoch: u64,
         generation: u64,
         origin: [f32; 2],
         ready_seq: u64,
+        snap_has_rows: bool,
     ) -> bool {
-        !self.instances.is_empty()
-            && (atlas_epoch != self.atlas_epoch
-                || generation != self.generation
-                || origin != self.origin
-                || (ready_seq != self.ready_seq && self.pending.iter().any(|&p| p)))
+        if self.instances.is_empty() {
+            return snap_has_rows;
+        }
+        atlas_epoch != self.atlas_epoch
+            || generation != self.generation
+            || origin != self.origin
+            || (ready_seq != self.ready_seq && self.pending.iter().any(|&p| p))
     }
 
     /// 所有行引用的图集页，Frame 每帧 touch 它们

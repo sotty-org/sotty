@@ -951,10 +951,12 @@ mod tests {
         let top = Viewport {
             display_offset: 100,
             history: 100,
+            top: 0,
         };
         let bottom = Viewport {
             display_offset: 0,
             history: 100,
+            top: 0,
         };
         assert!(!viewport_can_move(top, 3));
         assert!(viewport_can_move(top, -3));

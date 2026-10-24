@@ -9,6 +9,7 @@ pub mod event;
 pub mod grid;
 pub mod image;
 pub mod input;
+pub mod search;
 pub mod snapshot;
 mod terminal;
 
@@ -25,6 +26,7 @@ pub use input::{
     Key, KeyEvent, KeyLocation, KeyState, Modifiers, MouseButton, MouseEvent, MouseEventKind,
     NamedKey, PasteRisk, paste_risk,
 };
+pub use search::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
 pub use snapshot::{
     CursorShape, CursorSnapshot, Damage, RenderSnapshot, RowBits, Screen, SelectionSpan, ViewPoint,
     Viewport,
