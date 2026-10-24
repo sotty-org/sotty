@@ -1031,12 +1031,13 @@ mod tests {
                 a.push_row();
                 b.push_row();
                 let y = rows as usize - 1;
-                // 有的行是空的（续行的话就是空的续行，和下一行接着写）。
-                let text = if rng(6) == 0 {
+                // 有的行是空的（续行的话就是空的续行，和下一行接着写）。行号截到一行以内（4 列写不下 10000）。
+                let mut text = if rng(6) == 0 {
                     String::new()
                 } else {
                     format!("{i}")
                 };
+                text.truncate(cols as usize);
                 write_line(&mut a, y, &text);
                 write_line(&mut b, y, &text);
                 // 有的行软换行到下一行，下一行是续行；软换行的行有一半在行尾留 spacer head（宽字符折到
@@ -1079,11 +1080,12 @@ mod tests {
             } else {
                 200 + rng(300) as u16
             };
-            let first = a.pruned;
-            let doomed = a.doomed_rows(to, a.hidden());
+            let (first, hidden) = (a.pruned, a.hidden());
+            let doomed = a.doomed_rows(to, hidden);
             a.resize(to, rows, true, &mut ca, &mut oa, None);
             b.resize(to, rows, true, &mut cb, &mut ob, None);
-            pruned_early += usize::from(a.pruned > first);
+            // 跳过的行也计入 `pruned`，只数跳过以外还丢了页的次数。
+            pruned_early += usize::from(a.pruned > first + (hidden + doomed) as u64);
             let full = dump(&b).0;
             b.max_history_bytes = limit;
             b.prune();
@@ -1119,7 +1121,8 @@ mod tests {
                 }
             }
         }
-        assert!(pruned_early > 8, "提前丢页只发生了 {pruned_early} 次");
+        // 实测换 30 个种子是 6–14 次。
+        assert!(pruned_early >= 4, "跳过以外还丢页的只有 {pruned_early} 次");
         assert!(
             (4..16).contains(&skipped),
             "跳过注定被修剪的行发生了 {skipped} 次"
@@ -1226,7 +1229,49 @@ mod tests {
                 end - at[0].row
             );
         }
-        assert!(judged >= 12, "跳过了行的只有 {judged} 次");
+        // 实测换 30 个种子是 10–19 次（复查员 ac7）。
+        assert!(judged >= 8, "跳过了行的只有 {judged} 次");
+    }
+
+    /// 跳过的行不重写，里面的跟踪点（选区、搜索结果）留着旧的稳定编号；`pruned` 要加上跳过的行数，
+    /// 这些点才落在 `first_stable` 之下、算修剪掉，不然会复活成活行，或者和新写出的行撞号（复查员 ac7）。
+    #[test]
+    fn points_in_skipped_rows_are_pruned() {
+        let (rows, to) = (24u16, 200u16);
+        let mut l = PageList::new(80, rows, 3_000_000);
+        for i in 0..40_000 {
+            l.push_row();
+            write_line(&mut l, rows as usize - 1, &format!("{i}"));
+        }
+        let doomed = l.doomed_rows(to, l.hidden());
+        assert!(doomed > 1000, "只跳过 {doomed} 行");
+        let (first, last) = (l.first_stable(), l.history() - 1);
+        let kept = l.rows_from(last).next().map(|(p, r)| line(p, r)).unwrap();
+        let mut cursor = Tracked {
+            row: first + l.history() as u64 + rows as u64 - 1,
+            col: 0,
+        };
+        let mut at = [0, doomed / 2, doomed - 1, last].map(|k| Tracked {
+            row: first + k as u64,
+            col: 0,
+        });
+        l.resize(to, rows, true, &mut cursor, &mut at, None);
+        let fs = l.first_stable();
+        for (k, p) in at[..3].iter().enumerate() {
+            assert!(
+                p.row < fs,
+                "跳过的第 {k} 个点 {} 还在（first_stable {fs}）",
+                p.row
+            );
+        }
+        // 历史里最新的一行留着，点跟着它走。
+        assert!(
+            at[3].row >= fs,
+            "最新一行的点 {} 被修剪了（first_stable {fs}）",
+            at[3].row
+        );
+        let (page, row) = l.rows_from((at[3].row - fs) as usize).next().unwrap();
+        assert_eq!(line(page, row), kept);
     }
 
     /// 写到最后一行时正好开新页：前一页里还有活动区的 23 行，即使上限只有 1 字节也不能提前丢掉。
