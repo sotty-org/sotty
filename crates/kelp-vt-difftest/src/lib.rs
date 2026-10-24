@@ -10,6 +10,7 @@ pub mod ghostty;
 pub mod kelp;
 pub mod png;
 pub mod replay;
+pub mod soak_verdict;
 pub mod watchdog;
 
 use std::fmt;
