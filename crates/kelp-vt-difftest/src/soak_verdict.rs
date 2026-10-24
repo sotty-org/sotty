@@ -141,7 +141,8 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
     ));
     if end - from < MIN_SPAN {
         return Verdict::Invalid(format!(
-            "less than {:.0} min after the scrollback filled up ({:.1} min)",
+            "less than {:.0} min after the scrollback filled up ({:.1} min after the first filled-up \
+             sample at normal memory pressure)",
             (WARMUP + MIN_SPAN) / 60.0,
             (end - full) / 60.0
         ));
@@ -379,6 +380,12 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(gap.verdict(), Verdict::Pass);
+        // 热身刚结束就缺 6 分钟：头一段从第一个判的样本算起，不是空的。
+        let late_gap = Fake {
+            pressure: |m| if (28.0..34.0).contains(&m) { 2 } else { 1 },
+            ..Fake::default()
+        };
+        assert_eq!(late_gap.verdict(), Verdict::Pass);
         // 单独一个样本 footprint 翻倍、三倍（ac7 的 N7）：比 95 分位，不受影响。
         let spikes = Fake {
             footprint: |m, f| {
@@ -444,6 +451,19 @@ mod tests {
         }
         .verdict();
         assert!(fails(&v, "footprint 95th percentile grew 40.0%"), "{v}");
+    }
+
+    /// 两半从热身结束算起：第 38 分钟跳涨 3%，落在前半段里（判的是 28.3–60 分钟，分界在 44.2），只有头尾
+    /// 那一项判得出；从灌满算起的话，分界在 34.2，两半那一项也会报。
+    #[test]
+    fn halves_start_after_the_warm_up() {
+        let v = Fake {
+            pages: |m, p| if m >= 38.0 { p * 1.03 } else { p },
+            ..Fake::default()
+        }
+        .verdict();
+        assert!(fails(&v, "from the start to the end"), "{v}");
+        assert!(!fails(&v, "between the halves"), "{v}");
     }
 
     #[test]
