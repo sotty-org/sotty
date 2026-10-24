@@ -527,6 +527,33 @@ impl App {
         self.main_tx.send(MainMsg::InlineEditEnded { id, text });
     }
 
+    /// 无障碍：`[loc, loc + len)` 在视图里的外框，点（Session 给的是物理像素，按窗口的 scale 换）。
+    /// 只读 Session，不派发效果。
+    pub fn a11y_range_rect(
+        &self,
+        win: WindowId,
+        stamp: u64,
+        loc: usize,
+        len: usize,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let scale = self.window_scale(win)?;
+        self.with_session(None, |s| s.a11y_range_rect(win, stamp, loc, len))
+            .map(|(x, y, w, h)| (x / scale, y / scale, w / scale, h / scale))
+    }
+
+    /// 无障碍：视图里一点（点）落在文本的哪个下标上。只读 Session，不派发效果。
+    pub fn a11y_index_at(&self, win: WindowId, stamp: u64, pt: (f64, f64)) -> Option<usize> {
+        let scale = self.window_scale(win)?;
+        self.with_session(None, |s| {
+            s.a11y_index_at(win, stamp, (pt.0 * scale, pt.1 * scale))
+        })
+    }
+
+    fn window_scale(&self, win: WindowId) -> Option<f64> {
+        let windows = self.windows.borrow();
+        windows.iter().find(|w| w.id == win).map(|w| w.scale)
+    }
+
     /// `win` 的活动 pane 的文字（Services、无障碍）。借一下 Session 拿到来源就放掉，读快照、锁内核
     /// 都在借用之外。
     pub fn view_text(&self, win: WindowId) -> Option<std::rc::Rc<ViewText>> {

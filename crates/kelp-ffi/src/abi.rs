@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 17;
+pub const ABI_VERSION: u32 = 18;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -245,6 +245,21 @@ pub struct KelpClipboardSnapshot {
     pub kinds: u8,
 }
 
+/// `KELP_PANE_ACTIVE`：无障碍查询的 pane 参数，指活动 pane。pane 的编号从 0 起（`PaneId`），所以用
+/// 最大值。常量表是 i64，放不下它，由 [`tests`] 里单独和头文件核对。
+pub const PANE_ACTIVE: u64 = u64::MAX;
+
+/// `kelp_a11y_view_s`（`kelp_window_a11y_view`）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpA11yView {
+    pub text: KelpString,
+    pub stamp: u64,
+    pub cursor: u64,
+    pub sel_location: u64,
+    pub sel_length: u64,
+}
+
 pub const PNG_REFUSED_NONE: u8 = 0;
 pub const PNG_REFUSED_TOO_LARGE: u8 = 1;
 pub const PNG_REFUSED_TOO_LARGE_TO_CONVERT: u8 = 2;
@@ -394,6 +409,9 @@ pub(crate) mod tests {
         *const KelpHost => "const kelp_host_s *",
         *const KelpEffect => "const kelp_effect_s *",
         *mut KelpPngRefused => "kelp_png_refused_s *",
+        *mut KelpA11yView => "kelp_a11y_view_s *",
+        *mut KelpRect => "kelp_rect_s *",
+        *mut u64 => "uint64_t *",
         *const KelpWindowConfig => "const kelp_window_config_s *",
         *const KelpTitlebar => "const kelp_titlebar_s *",
         *const KelpKey => "const kelp_key_s *",
@@ -513,6 +531,11 @@ pub(crate) mod tests {
                 [change_count: i64, kinds: u8]
             ),
             layout!("kelp_png_refused_s", KelpPngRefused, [reason: u8, bytes: u64]),
+            layout!(
+                "kelp_a11y_view_s",
+                KelpA11yView,
+                [text: KelpString, stamp: u64, cursor: u64, sel_location: u64, sel_length: u64]
+            ),
             layout!(
                 "kelp_host_s",
                 KelpHost,
@@ -839,6 +862,11 @@ pub(crate) mod tests {
         for (name, v) in constants() {
             src += &static_assert(&format!("{name} == {v}"), name);
         }
+        // 常量表放不下的 u64。
+        src += &static_assert(
+            &format!("KELP_PANE_ACTIVE == {PANE_ACTIVE}ULL"),
+            "KELP_PANE_ACTIVE",
+        );
         check_with_cc(&src);
     }
 }

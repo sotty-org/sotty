@@ -1660,6 +1660,7 @@ fn launch_link(uri: &str) {
 #[cfg(test)]
 mod tests;
 
+mod a11y;
 mod agents;
 mod clipboard;
 mod config_apply;
