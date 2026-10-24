@@ -1,5 +1,6 @@
-// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、拖格子拖窗口、× 的显示、
-// 放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内合成，直接交给格子（AGENTS.md）。
+// 顶部的 tab 条（TabStrip.swift）：格子跟着快照、Idle 没有图标、点击和中键、右键菜单、双击改名、
+// 拖唯一的格子拖窗口、× 的显示、放不下时滚动、VoiceOver。tab 条放在不显示的窗口里；鼠标事件在进程内
+// 合成，直接交给格子（AGENTS.md）。
 
 import AppKit
 import XCTest
@@ -54,12 +55,42 @@ final class TabStripTests: XCTestCase {
         mouse(.leftMouseDown, cell, x: 1)
     }
 
-    /// cell 里 (x, 1) 处的左键事件。
-    func mouse(_ type: NSEvent.EventType, _ cell: NSView, x: CGFloat) -> NSEvent {
+    /// cell 里 (x, 1) 处的鼠标事件。
+    /// 拖动会话和拖窗口都换成计数的，在 body 里数：多个 tab 时格子上拖动开的是拖动会话
+    /// （TabDrag.swift），只有一个 tab 时才拖窗口，两样都要数。
+    func countingDrags(_ body: (_ drags: () -> Int) throws -> Void) rethrows {
+        let saved = TerminalWindowController.beginDraggingSession
+        defer { TerminalWindowController.beginDraggingSession = saved }
+        var sessions = 0, windows = 0
+        TerminalWindowController.beginDraggingSession = { _, _, _, _ in
+            sessions += 1
+            return true
+        }
+        strip.dragWindow = { _ in windows += 1 }
+        try body { sessions + windows }
+    }
+
+    func mouse(
+        _ type: NSEvent.EventType, _ cell: NSView, x: CGFloat, flags: NSEvent.ModifierFlags = [],
+        clicks: Int = 1
+    ) -> NSEvent {
         NSEvent.mouseEvent(
             with: type, location: cell.convert(NSPoint(x: x, y: 1), to: nil),
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: 1)!
+            modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: clicks, pressure: 1)!
+    }
+
+    func key(_ chars: String, _ code: UInt16) {
+        window.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: chars,
+                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+    }
+
+    /// 正在改名的输入框（叠在格子上）。
+    func field(_ cell: TabStripCell) -> NSTextField? {
+        cell.subviews.compactMap { $0 as? NSTextField }.first { $0 !== cell.title }
     }
 
     /// 滚轮往下滚 3 行（没有 precise deltas，是鼠标的滚轮）。
@@ -151,34 +182,31 @@ final class TabStripTests: XCTestCase {
         XCTAssertEqual(calls, ["select 2", "close 1", "close 3"])
     }
 
-    /// 在格子上按下再拖过阈值：选了 tab，再拖窗口，交出的是按下时的事件，一次按下只拖一次；没拖过
-    /// 阈值、松开以后再拖都不算。一个 tab（占满整条，标题栏上没有别处可拖）和多个 tab 都是这样。
-    func testDraggingACellMovesTheWindow() {
+    /// 只有一个 tab 时（格子占满整条，标题栏上没有别处可拖）在格子上按下再拖过阈值：选了 tab，再拖
+    /// 窗口，交出的是按下时的事件，一次按下只拖一次；没拖过阈值、松开以后再拖都不算。多个 tab 时拖的
+    /// 是 tab（TabDragTests）。
+    func testDraggingTheOnlyCellMovesTheWindow() {
         var dragged: [NSEvent] = []
         strip.dragWindow = { dragged.append($0) }
-        for count in [1, 3] {
-            dragged = []
-            calls = []
-            show(tabs(count), active: 1)
-            let cell = strip.cells[count - 1]
-            if count == 1 { XCTAssertEqual(cell.frame.width, strip.bounds.width) }
-            let down = mouse(.leftMouseDown, cell, x: 10)
-            cell.mouseDown(with: down)
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
-            XCTAssertEqual(dragged.count, 0, "under the threshold")
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
-            XCTAssertEqual(dragged.count, 1)
-            XCTAssertTrue(dragged.first === down)
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
-            XCTAssertEqual(dragged.count, 1, "once per press")
-            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
-            // 按下、松开，再来一个拖动事件：没按着，不拖。
-            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
-            cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
-            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
-            XCTAssertEqual(dragged.count, 1, "released")
-            XCTAssertEqual(calls, ["select \(count)", "select \(count)"])
-        }
+        show(tabs(1), active: 1)
+        let cell = strip.cells[0]
+        XCTAssertEqual(cell.frame.width, strip.bounds.width)
+        let down = mouse(.leftMouseDown, cell, x: 10)
+        cell.mouseDown(with: down)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 13))
+        XCTAssertEqual(dragged.count, 0, "under the threshold")
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 15))
+        XCTAssertEqual(dragged.count, 1)
+        XCTAssertTrue(dragged.first === down)
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+        XCTAssertEqual(dragged.count, 1, "once per press")
+        cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 30))
+        // 按下、松开，再来一个拖动事件：没按着，不拖。
+        cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 10))
+        cell.mouseUp(with: mouse(.leftMouseUp, cell, x: 10))
+        cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 30))
+        XCTAssertEqual(dragged.count, 1, "released")
+        XCTAssertEqual(calls, ["select 1", "select 1"])
     }
 
     /// 中键在别的格子松开不算。
@@ -289,7 +317,7 @@ final class TabStripTests: XCTestCase {
         XCTAssertTrue(strip.registeredDraggedTypes.contains(PaneDrag.type))
         show(tabs(3), active: 1)
         let source = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         defer { source.detach() }
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -322,7 +350,7 @@ final class TabStripTests: XCTestCase {
         show(tabs(3), active: 1)
         XCTAssertEqual(strip.cells.map(\.frame.width), [200, 200, 200])
         let source = TerminalWindowController(
-            contentSize: NSSize(width: 400, height: 300), runtime: nil, chrome: .drawn)
+            contentSize: NSSize(width: 400, height: 300), runtime: nil)
         defer { source.detach() }
         source.window.title = "source"
         let board = NSPasteboard.withUniqueName()
@@ -339,18 +367,86 @@ final class TabStripTests: XCTestCase {
             XCTAssertTrue(strip.dropIndicator.isHidden)
             XCTAssertEqual(moves.last, "move 7 \(index) source")
         }
-        // 滚开以后：落点按格子所在的 content 坐标算，不按 tab 条的坐标。
+        // 滚开以后：落点按格子所在的 content 坐标算，不按 tab 条的坐标。离左边 40：不在自动滚动的边上。
         show(tabs(20), active: 20)
         let clip = strip.scrollView.contentView
         XCTAssertGreaterThan(clip.bounds.minX, 1000)
-        let x = clip.bounds.minX + 10
+        let x = clip.bounds.minX + 40
         let index = strip.cells.filter { $0.frame.midX < x }.count
         XCTAssertGreaterThan(index, 10)
-        drag.draggingLocation = strip.convert(NSPoint(x: 10, y: 10), to: nil)
+        drag.draggingLocation = strip.convert(NSPoint(x: 40, y: 10), to: nil)
         XCTAssertEqual(strip.draggingUpdated(drag), .move)
         XCTAssertEqual(strip.dropIndicator.frame.midX, strip.cells[index].frame.minX, "scrolled")
         XCTAssertTrue(strip.performDragOperation(drag))
         XCTAssertEqual(moves.last, "move 7 \(index) source")
+    }
+
+    /// 拖到两端时自动滚：离边不到 autoscrollEdge 时每次更新滚一步，滚到头为止；先滚再算落点，滚一步
+    /// 以后马上松手落在竖线那里。中间不滚。
+    func testDraggingToAnEndScrollsTheStrip() throws {
+        show(tabs(20), active: 1)
+        let clip = strip.scrollView.contentView
+        XCTAssertEqual(clip.bounds.minX, 0)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([TabDrag.pasteboardItem(5)])
+        let drag = TerminalViewTests.Drag(board, at: .zero, source: strip)
+        var moves: [String] = []
+        strip.actions.moveTab = { moves.append("move \($0) \($1)") }
+        func update(at x: CGFloat) {
+            drag.draggingLocation = strip.convert(NSPoint(x: x, y: 10), to: nil)
+            XCTAssertEqual(strip.draggingUpdated(drag), .move)
+        }
+        let width = clip.bounds.width
+        update(at: width / 2)
+        XCTAssertEqual(clip.bounds.minX, 0, "the middle")
+        update(at: width - TabStrip.autoscrollEdge + 1)
+        XCTAssertEqual(clip.bounds.minX, TabStrip.autoscrollStep, "inside the edge zone")
+        update(at: width - TabStrip.autoscrollEdge - 1)
+        XCTAssertEqual(clip.bounds.minX, TabStrip.autoscrollStep, "just outside it")
+        // 第 10 格的中线滚到离右边 2 pt：在离右边 3 pt 处更新，滚了一步以后落点过了中线，竖线画在第 11
+        // 格左边；马上松手，tab 也落在第 11 格（先算再滚的话竖线在第 10 格，tab 却落在第 11 格）。
+        let mid = strip.cells[10].frame.midX
+        strip.scrollView.scroll(byX: mid - (width - 2) - clip.bounds.minX)
+        let before = clip.bounds.minX
+        update(at: width - 3)
+        XCTAssertEqual(clip.bounds.minX, before + TabStrip.autoscrollStep)
+        XCTAssertEqual(strip.dropIndicator.frame.midX, strip.cells[11].frame.minX, "the drop after the step")
+        XCTAssertTrue(strip.performDragOperation(drag), "released right after the step")
+        XCTAssertEqual(moves, ["move 5 11"], "where the line was")
+        XCTAssertEqual(clip.bounds.minX, before + TabStrip.autoscrollStep, "releasing does not scroll")
+        let end = strip.cells.last!.frame.maxX - width
+        for _ in 0..<1000 { update(at: width - 1) }
+        XCTAssertEqual(clip.bounds.minX, end, accuracy: 0.5, "stops at the end")
+        update(at: TabStrip.autoscrollEdge - 1)
+        XCTAssertEqual(clip.bounds.minX, end - TabStrip.autoscrollStep, accuracy: 0.5)
+        for _ in 0..<1000 { update(at: 1) }
+        XCTAssertEqual(clip.bounds.minX, 0, "stops at the start")
+        strip.draggingExited(drag)
+    }
+
+    /// tab 少、放得下时拖到两端不滚：滚不动，落点照常按指针算（复查 ac9 的探针）。
+    func testAFewTabsDoNotScrollAtTheEnds() throws {
+        show(tabs(3), active: 1)
+        let clip = strip.scrollView.contentView
+        let width = clip.bounds.width
+        XCTAssertLessThanOrEqual(strip.cells.last!.frame.maxX, width, "they fit")
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.writeObjects([TabDrag.pasteboardItem(5)])
+        let drag = TerminalViewTests.Drag(board, at: .zero, source: strip)
+        for (x, index) in [(width - 1, 3), (1.0, 0)] {
+            for _ in 0..<20 {
+                drag.draggingLocation = strip.convert(NSPoint(x: x, y: 10), to: nil)
+                XCTAssertEqual(strip.draggingUpdated(drag), .move)
+            }
+            XCTAssertEqual(clip.bounds.minX, 0, "x \(x)")
+            let line = index < strip.cells.count ? strip.cells[index].frame.minX : strip.cells.last!.frame.maxX
+            XCTAssertEqual(strip.dropIndicator.frame.midX, line, "x \(x)")
+        }
+        strip.draggingExited(drag)
     }
 
     /// 点 tab、点 × 都不抢键盘：键盘还在终端里。
@@ -363,8 +459,8 @@ final class TabStripTests: XCTestCase {
         XCTAssertTrue(cell.acceptsFirstMouse(for: nil))
     }
 
-    /// VoiceOver：tab 条是 tab group，每格是 tab button，label 是标题、value 是状态的 tooltip，
-    /// 选中的是活动 tab；按一下选 tab，"Close Tab" 关 tab。
+    /// VoiceOver：tab 条是 tab group，每格是 tab button，label 是标题接上状态的 tooltip，不设 value
+    /// （radio 的 value 是选中状态），选中的是活动 tab；按一下选 tab，"Close Tab" 关 tab。
     func testVoiceOverReadsEachTab() throws {
         show(
             [
@@ -376,8 +472,10 @@ final class TabStripTests: XCTestCase {
         let (first, second) = (strip.cells[0], strip.cells[1])
         XCTAssertEqual(second.accessibilityRole(), .radioButton)
         XCTAssertEqual(second.accessibilitySubrole(), .tabButtonSubrole)
-        XCTAssertEqual(second.accessibilityLabel(), "claude")
-        XCTAssertEqual(second.accessibilityValue() as? String, "Working")
+        XCTAssertEqual(first.accessibilityLabel(), "zsh")
+        XCTAssertEqual(second.accessibilityLabel(), "claude, Working")
+        XCTAssertEqual(first.accessibilityValue() as? NSNumber, true, "a radio's value is whether it is on")
+        XCTAssertEqual(second.accessibilityValue() as? NSNumber, false)
         XCTAssertTrue(first.isAccessibilitySelected())
         XCTAssertFalse(second.isAccessibilitySelected())
         XCTAssertFalse(second.title.isAccessibilityElement())
@@ -387,5 +485,156 @@ final class TabStripTests: XCTestCase {
         XCTAssertTrue(close.handler?() ?? false)
         XCTAssertEqual(first.closeButton.accessibilityLabel(), "Close Tab")
         XCTAssertEqual(calls, ["select 2", "close 2"])
+    }
+
+    /// 状态变了 label 跟着变，发 .titleChanged；只有选中变了时不发，发的是 .valueChanged（第一次设不发）。
+    func testAStatusChangeRetitlesTheTab() {
+        let posts = Posts()
+        defer { posts.restore() }
+        show([TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude")], active: 1)
+        let second = strip.cells[1]
+        XCTAssertEqual(posts.titleChanges(second), 0)
+        show(
+            [TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude", status: .blocked, tooltip: "Waiting for you")],
+            active: 2)
+        XCTAssertTrue(strip.cells[1] === second)
+        XCTAssertEqual(second.accessibilityLabel(), "claude, Waiting for you")
+        XCTAssertEqual(posts.titleChanges(second), 1)
+        XCTAssertEqual(posts.titleChanges(strip.cells[0]), 0)
+        XCTAssertEqual(second.accessibilityValue() as? NSNumber, true)
+        XCTAssertEqual(strip.cells[0].accessibilityValue() as? NSNumber, false)
+        XCTAssertEqual(posts.valueChanges(second), 1)
+        XCTAssertEqual(posts.valueChanges(strip.cells[0]), 1)
+        show(
+            [TabItem(id: 1, title: "zsh"), TabItem(id: 2, title: "claude", status: .blocked, tooltip: "Waiting for you")],
+            active: 2)
+        XCTAssertEqual(posts.valueChanges(second), 1, "nothing changed")
+    }
+
+    // MARK: 右键菜单和改名（4a-4）
+
+    /// 右键和 Ctrl+点击 tab：kelp_tab_context_menu，带格子和按下的点，不选 tab（和 Safari 一样）；
+    /// tab 栏的空白处是 kelp_tab_bar_context_menu。
+    func testRightClicksAskForMenus() throws {
+        var menus: [String] = []
+        strip.actions.contextMenu = { menus.append("tab \($0) \($2)"); XCTAssertTrue($1 is TabStripCell) }
+        strip.actions.barContextMenu = { view, point in
+            menus.append("bar \(point)")
+            XCTAssertTrue(view === self.strip.dropIndicator.superview)
+        }
+        show(tabs(3), active: 1)
+        let cell = strip.cells[1]
+        countingDrags { drags in
+            cell.rightMouseDown(with: mouse(.rightMouseDown, cell, x: 30))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 40, flags: .control))
+            // 按 Ctrl 按下的不是拖动的起点。
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 0)
+            XCTAssertEqual(calls, [], "a right click does not select")
+            // 反过来：不按 Ctrl 按下再拖，开了拖动（计数数得到）。
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 40))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 1)
+        }
+
+        show([], active: nil)
+        let content = try XCTUnwrap(strip.dropIndicator.superview)
+        content.rightMouseDown(with: mouse(.rightMouseDown, content, x: 50))
+        content.mouseDown(with: mouse(.leftMouseDown, content, x: 60, flags: .control))
+        XCTAssertEqual(
+            menus, ["tab 2 (30.0, 1.0)", "tab 2 (40.0, 1.0)", "bar (50.0, 1.0)", "bar (60.0, 1.0)"])
+        XCTAssertEqual(calls, ["select 2"], "only the plain press selects")
+    }
+
+    /// 双击：第一下选 tab，第二下开始改名，预填标题，标题藏起来，接着拖不拖窗口。Return 提交：
+    /// kelp_tab_rename 带输入框的文字和预填的标题；Esc 取消，不调。
+    func testDoubleClickRenames() throws {
+        var renames: [String] = []
+        strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(tabs(2), active: 1)
+        let cell = strip.cells[1]
+        try countingDrags { drags in
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30))
+            XCTAssertNil(field(cell))
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30, clicks: 2))
+            XCTAssertEqual(calls, ["select 2", "select 2"])
+            let input = try XCTUnwrap(field(cell))
+            XCTAssertEqual(input.stringValue, "tab 2")
+            XCTAssertEqual(input.accessibilityLabel(), "Tab Name")
+            XCTAssertTrue(cell.title.isHidden)
+            XCTAssertEqual(strip.rename.id, 2)
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 0, "the second press does not start a drag")
+    
+            key("x", 7)
+            key("\r", 36)
+            XCTAssertEqual(renames, ["2 x tab 2"])
+            XCTAssertNil(field(cell))
+            XCTAssertFalse(cell.title.isHidden)
+            XCTAssertNil(strip.rename.id)
+    
+            strip.beginRename(1)
+            let first = strip.cells[0]
+            XCTAssertNotNil(field(first))
+            key("y", 16)
+            key("\u{1b}", 53)
+            XCTAssertEqual(renames, ["2 x tab 2"], "escape does not rename")
+            XCTAssertNil(field(first))
+            XCTAssertFalse(first.title.isHidden)
+    
+            // 反过来：单击按下再拖，开了拖动（计数数得到）。
+            cell.mouseDown(with: mouse(.leftMouseDown, cell, x: 30))
+            cell.mouseDragged(with: mouse(.leftMouseDragged, cell, x: 80))
+            XCTAssertEqual(drags(), 1)
+        }
+    }
+
+    /// 编辑中：那个 tab 没了就取消（不调）；活动 tab 换了就提交；标题和格子宽度变了输入框跟着走。
+    /// 不在快照里的 tab 不开始。
+    func testTheSnapshotEndsARename() throws {
+        var renames: [String] = []
+        strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(tabs(3), active: 1)
+        strip.beginRename(3)
+        let third = strip.cells[2]
+        let input = try XCTUnwrap(field(third))
+        XCTAssertEqual(input.frame.midX, third.titleRect.midX, accuracy: 0.5)
+        show(tabs(2), active: 1)
+        XCTAssertNil(input.superview)
+        XCTAssertNil(strip.rename.id)
+        XCTAssertEqual(renames, [])
+
+        strip.beginRename(2)
+        let second = strip.cells[1]
+        let moved = try XCTUnwrap(field(second))
+        width.constant = 300
+        window.layoutIfNeeded()
+        XCTAssertEqual(second.frame.width, 150)
+        XCTAssertEqual(moved.frame.midX, second.titleRect.midX, accuracy: 0.5)
+        // Rust 回发同一个活动 tab（比如标题变了）：还在编辑。
+        show([TabItem(id: 1, title: "one"), TabItem(id: 2, title: "two")], active: 1)
+        XCTAssertNotNil(moved.superview)
+        show([TabItem(id: 1, title: "one"), TabItem(id: 2, title: "two")], active: 2)
+        XCTAssertNil(moved.superview)
+        XCTAssertEqual(renames, ["2 tab 2 tab 2"], "the prefill is the title when editing began")
+
+        strip.beginRename(42)
+        XCTAssertNil(strip.rename.id)
+    }
+
+    /// 编辑中又开始改另一个 tab（菜单的 Rename Tab）：先提交上一个。
+    func testANewRenameCommitsTheLastOne() throws {
+        var renames: [String] = []
+        strip.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(tabs(2), active: 1)
+        strip.beginRename(1)
+        key("a", 0)
+        strip.beginRename(2)
+        XCTAssertEqual(renames, ["1 a tab 1"])
+        XCTAssertNil(field(strip.cells[0]))
+        XCTAssertFalse(strip.cells[0].title.isHidden)
+        XCTAssertNotNil(field(strip.cells[1]))
+        XCTAssertTrue(strip.cells[1].title.isHidden)
     }
 }

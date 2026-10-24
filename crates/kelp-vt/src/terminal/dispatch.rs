@@ -4,7 +4,7 @@ use kelp_core::{CellFlags, Color, CursorShape, Rgb, TermEvent, UnderlineStyle};
 
 use super::State;
 use super::ops::Erase;
-use super::screen::{Cursor, Saved};
+use super::screen::{Cursor, Protection, Saved};
 use crate::charset::Charset;
 use crate::modes::{Mode, ModeSet};
 use crate::parser::{Params, Perform};
@@ -92,6 +92,9 @@ impl Perform for State {
             ([], b'Z') => self.reply(DA1),
             // DECKPAM、DECKPNM：和 DECNKM（?66）是同一个状态（xterm 的 MODE_DECKPAM，libghostty 的
             // keypad_keys）。
+            // SPA、EPA：ISO 的字符保护（受保护的格子 ED、EL、ECH 也跳过）。
+            ([], b'V') => self.set_protection(Protection::Iso),
+            ([], b'W') => self.set_protection(Protection::Off),
             ([], b'=') => self.modes.set(Mode::KeypadNumeric, true),
             ([], b'>') => self.modes.set(Mode::KeypadNumeric, false),
             ([i @ (b'(' | b')' | b'*' | b'+')], f) => {
@@ -129,14 +132,15 @@ impl Perform for State {
             ([], 'G') | ([], '`') => self.goto_col(p1() - 1),
             ([], 'H') | ([], 'f') => self.goto(param(params, 1, 1) - 1, p1() - 1),
             ([], 'I') => self.tab(p1()),
+            // `CSI ? J`、`CSI ? K` 是 DECSED、DECSEL：跳过受保护的格子。
             ([], 'J') | ([b'?'], 'J') => {
                 if let Some(e) = erase_kind(param0(params, 0)) {
-                    self.erase_display(e);
+                    self.erase_display(e, !intermediates.is_empty());
                 }
             }
             ([], 'K') | ([b'?'], 'K') => {
                 if let Some(e) = erase_kind(param0(params, 0)) {
-                    self.erase_line(e);
+                    self.erase_line(e, !intermediates.is_empty());
                 }
             }
             ([], 'L') => self.insert_lines(p1()),
@@ -162,6 +166,8 @@ impl Perform for State {
             ([], 'l') => self.set_ansi_modes(params, false),
             ([b'?'], 'h') => self.set_dec_modes(params, true),
             ([b'?'], 'l') => self.set_dec_modes(params, false),
+            ([b'?'], 's') => self.save_dec_modes(params),
+            ([b'?'], 'r') => self.restore_dec_modes(params),
             ([], 'm') => self.sgr(params),
             ([], 'n') => self.device_status(param0(params, 0), false),
             ([b'?'], 'n') => self.device_status(param0(params, 0), true),
@@ -169,6 +175,12 @@ impl Perform for State {
             ([b'$'], 'p') => self.report_mode(param0(params, 0), false),
             ([b'?', b'$'], 'p') => self.report_mode(param0(params, 0), true),
             ([b' '], 'q') => self.set_cursor_style(param0(params, 0)),
+            // DECSCA：1 打开 DEC 的字符保护，0、2 关掉；别的值、多个参数都不认（libghostty 同样）。
+            ([b'"'], 'q') if params.len() <= 1 => match param0(params, 0) {
+                0 | 2 => self.set_protection(Protection::Off),
+                1 => self.set_protection(Protection::Dec),
+                _ => {}
+            },
             ([b'>'], 'q') if param0(params, 0) == 0 => {
                 let reply = format!(
                     "\x1bP>|{} {}\x1b\\",
@@ -435,6 +447,16 @@ impl State {
         self.modes.set(Mode::Origin, saved.origin);
     }
 
+    /// DECSCA、SPA、EPA。关掉保护时 `protection` 不变：ED、EL、ECH 看的是最近一次打开时用的哪种
+    /// （libghostty 的 setProtectedMode）。
+    fn set_protection(&mut self, p: Protection) {
+        let screen = self.screen_mut();
+        screen.cursor.protected = p != Protection::Off;
+        if p != Protection::Off {
+            screen.protection = p;
+        }
+    }
+
     fn set_cursor_style(&mut self, n: u16) {
         // 0 回到启动时的样子：默认形状（用户配置），不闪，和 RIS、DECSTR 一样。libghostty 回到配置的
         // 默认闪烁（默认不闪）；kelp-vt 没有这个输入（差异清单 cursor-blink-default）。
@@ -570,6 +592,32 @@ impl State {
         }
     }
 
+    /// XTSAVE：逐个存下 DEC 模式的当前值，存的是 DECRQM 报的那个值（47、1047、1049 都看在不在 alt
+    /// screen）。不认识的模式忽略。每个模式只存一份，再存就覆盖。
+    fn save_dec_modes(&mut self, params: &Params) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                let on = match m {
+                    Mode::AltScreen | Mode::AltScreenSave | Mode::AltScreenLegacy => {
+                        self.alt_active
+                    }
+                    _ => self.modes.get(m),
+                };
+                self.saved_modes.set(m, on);
+            }
+        }
+    }
+
+    /// XTRESTORE：把存下的值当成一次 DECSET 或 DECRST 执行，副作用照常发生（切屏、1048 存取光标、
+    /// DECOM 回原点），值没变也一样（libghostty 的 restore_mode 调 setMode）。没存过的模式恢复成默认值。
+    fn restore_dec_modes(&mut self, params: &Params) {
+        for p in params.iter() {
+            if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
+                self.set_dec_mode(m, self.saved_modes.get(m));
+            }
+        }
+    }
+
     fn set_dec_mode(&mut self, mode: Mode, on: bool) {
         match mode {
             Mode::AltScreenLegacy | Mode::AltScreen | Mode::AltScreenSave => {
@@ -632,7 +680,7 @@ impl State {
             if mode == Mode::AltScreenSave {
                 if on {
                     self.save_cursor();
-                    self.erase_display(Erase::All);
+                    self.erase_display(Erase::All, false);
                 } else {
                     self.restore_cursor();
                 }
@@ -644,6 +692,8 @@ impl State {
         if self.selection.is_some_and(|s| s.alt == on) {
             self.selection = None;
         }
+        // 两个屏的行各编各的号。
+        self.layout += 1;
         if on {
             if mode == Mode::AltScreenSave {
                 self.save_cursor();
@@ -652,14 +702,14 @@ impl State {
             // 1049 先清屏再拷光标：清屏用的是 alt screen 上次留下的样式，pending wrap 也跟着主屏的
             // 光标过来（libghostty 的顺序）。
             if mode == Mode::AltScreenSave {
-                self.erase_display(Erase::All);
+                self.erase_display(Erase::All, false);
             }
             self.alt.cursor = self.primary.cursor;
             self.alt.charsets = self.primary.charsets;
             self.alt.pen_changed();
         } else {
             if mode == Mode::AltScreen {
-                self.erase_display(Erase::All);
+                self.erase_display(Erase::All, false);
             }
             let cursor = self.alt.cursor;
             self.alt_active = false;
@@ -695,6 +745,10 @@ impl State {
         let screen = self.screen_mut();
         screen.cursor.pen = Default::default();
         screen.pen_changed();
+        // 保护也关掉，并且忘掉最近一次用的是哪种：之后的 ED、EL、ECH 不再跳过 SPA 保护的格子
+        // （xterm、libghostty 同样）。
+        screen.cursor.protected = false;
+        screen.protection = Protection::Off;
         screen.charsets = Default::default();
         screen.saved = None;
         self.cursor_shape = None;
@@ -710,10 +764,13 @@ impl State {
     /// RIS。
     fn full_reset(&mut self) {
         let (cols, rows, bytes) = (self.cols, self.rows, self.scrollback_bytes);
+        // 新的屏幕从 0 重新编号。
+        self.layout += 1;
         self.primary = super::Screen::new(cols, rows, bytes);
         self.alt = super::Screen::new(cols, rows, 0);
         self.alt_active = false;
         self.modes = ModeSet::default();
+        self.saved_modes = ModeSet::default();
         self.top = 0;
         self.bottom = rows - 1;
         self.set_lr(0, cols - 1);
@@ -854,4 +911,15 @@ pub(super) struct SavedTitle {
     title: Option<String>,
     /// 只入栈窗口标题（`CSI 22 ; 2 t`）时是 None，出栈时 icon 标题不动。
     icon: Option<Option<String>>,
+}
+
+impl SavedTitle {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.title.as_ref().map_or(0, String::capacity)
+            + self
+                .icon
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or(0, String::capacity)
+    }
 }

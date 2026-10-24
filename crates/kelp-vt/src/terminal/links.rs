@@ -52,6 +52,23 @@ pub(crate) struct Links {
     pub(crate) collections: u32,
 }
 
+impl Links {
+    /// 表实际占的字节，见 `Terminal::memory_stats`。`bytes` 是字节上限用的估算，这里按真实分配算：
+    /// 各个表的容量，加上每项的字符串。id 参数的 `Box<str>` 在 `uris` 和 `index` 里各一份，URI 的
+    /// `Arc<str>` 共用一份（两个计数加内容）。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.uris.capacity() * size_of::<Option<Key>>()
+            + crate::storage::table_bytes(&self.index)
+            + self.free.capacity() * size_of::<u32>()
+            + self
+                .uris
+                .iter()
+                .flatten()
+                .map(|(param, uri)| 2 * param.as_ref().map_or(0, |p| p.len()) + 16 + uri.len())
+                .sum::<usize>()
+    }
+}
+
 impl Default for Links {
     fn default() -> Self {
         Links {
@@ -126,16 +143,35 @@ impl Links {
     /// `link_cells` 是现在带链接的格子数。
     pub(crate) fn retain(&mut self, used: impl Fn(u32) -> bool, link_cells: usize) {
         self.collections += 1;
+        let mut removed = 0;
         for (i, slot) in self.uris.iter_mut().enumerate() {
             let id = i as u32 + 1;
             if slot.is_some() && !used(id) {
                 let key = slot.take().unwrap();
                 self.bytes -= key_bytes(&key);
-                self.index.remove(&key);
                 self.free.push(id);
+                removed += 1;
             }
         }
-        self.gc_at = (self.index.len() * 2).max(GC_MIN);
+        // 每个空槽都在 `free` 里。
+        let live = self.uris.len() - self.free.len();
+        self.gc_at = (live * 2).max(GC_MIN);
+        // 按下次回收的门槛重建索引，不在原表上删：删出来的墓碑占着桶，表也不会变小（`table_bytes`）。
+        // 重建把长大过的表还掉，两次回收之间只有插入，到下次回收前也不用再扩。代价和旧表的大小同阶，
+        // 和扫页一样摊到登记上。一项都没删时不动它（也不 reserve）：没有墓碑，扩容留给之后的插入，不和
+        // 扫页挤在同一次 advance 里（复查员 ac7：16.6 万项全部存活时，重建让最坏的一次 advance 从 8 ms
+        // 涨到 16–20 ms）。
+        if removed > 0 {
+            let old = std::mem::replace(
+                &mut self.index,
+                FxHashMap::with_capacity_and_hasher(self.gc_at, Default::default()),
+            );
+            for (key, id) in old {
+                if self.uris[id as usize - 1].is_some() {
+                    self.index.insert(key, id);
+                }
+            }
+        }
         // 被拒的链接攒到存活数那么多才重试：一次回收的代价和存活的链接数同阶，摊到每个被拒的链接上是常数。
         self.backoff = (MAX_TABLE_BYTES - self.bytes < MIN_HEADROOM).then(|| Backoff {
             rejected: 0,
@@ -166,6 +202,23 @@ mod tests {
         let c = l.intern(None, "https://c").unwrap();
         assert_eq!(c, a, "回收的 id 复用");
         assert_eq!(l.uri(c).as_deref(), Some("https://c"));
+    }
+
+    /// 回收时一项都没删，索引原样留着，不按新门槛重建（重建会和扫页挤在同一次 advance 里）；删了的话
+    /// 重建，按新门槛预留，删掉的项也查不到了。
+    #[test]
+    fn gc_rebuilds_the_index_only_after_removals() {
+        let mut l = Links::default();
+        for i in 0..GC_MIN {
+            l.intern(None, &format!("https://{i}")).unwrap();
+        }
+        let cap = l.index.capacity();
+        l.retain(|_| true, GC_MIN);
+        assert_eq!((l.index.capacity(), l.gc_at), (cap, 2 * GC_MIN));
+        l.retain(|id| id > 1, GC_MIN - 1);
+        assert!(l.index.capacity() >= l.gc_at);
+        assert_eq!(l.index.len(), GC_MIN - 1);
+        assert_eq!(l.intern(None, "https://x"), Some(1), "删掉的 id 复用");
     }
 
     #[test]

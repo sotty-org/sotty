@@ -79,17 +79,25 @@ final class FrameLinkTests: XCTestCase {
             Self.noVsyncReason(displayAsleep: false, session: [kCGSessionOnConsoleKey: false]))
     }
 
-    /// 在 mode 下跑主 run loop，直到画了 count 帧或者超时。
-    func run(_ mode: CFRunLoopMode, until count: Int, timeout: TimeInterval = 2) {
-        let deadline = Date(timeIntervalSinceNow: timeout)
-        while frames.count < count && Date() < deadline {
+    /// 在 mode 下跑主 run loop，直到画了 count 帧；2 秒还不够就失败。
+    func run(_ mode: CFRunLoopMode, until count: Int, line: UInt = #line) {
+        waitUntil(
+            "\(count) frames in \(mode.rawValue)", frames.count, timeout: 2, mode: mode, step: 0.02, once: true,
+            line: line
+        ) { $0 >= count }
+    }
+
+    /// 在 mode 下跑满 seconds 秒主 run loop：用来确认不再有帧，帧数由调用方断言。
+    func idle(_ mode: CFRunLoopMode, for seconds: TimeInterval) {
+        let deadline = Date(timeIntervalSinceNow: seconds)
+        while Date() < deadline {
             _ = CFRunLoopRunInMode(mode, 0.02, true)
         }
     }
 
     func testStartsPaused() {
         XCTAssertFalse(link.isRunning)
-        run(.defaultMode, until: 1, timeout: 0.2)
+        idle(.defaultMode, for: 0.2)
         XCTAssertEqual(frames.count, 0)
     }
 
@@ -101,7 +109,7 @@ final class FrameLinkTests: XCTestCase {
         XCTAssertEqual(frames.count, 1)
         XCTAssertFalse(link.isRunning)
         // 停了以后不再回调。
-        run(.defaultMode, until: 2, timeout: 0.2)
+        idle(.defaultMode, for: 0.2)
         XCTAssertEqual(frames.count, 1)
     }
 
@@ -154,7 +162,30 @@ final class FrameLinkTests: XCTestCase {
         link.resume()
         link.invalidate()
         XCTAssertFalse(link.isRunning)
-        run(.defaultMode, until: 1, timeout: 0.2)
+        idle(.defaultMode, for: 0.2)
         XCTAssertEqual(frames.count, 0)
+    }
+}
+
+/// KelpDisplayLink 的几种写法：没写时开；`defaults write -bool` 的数字和启动参数进来的字符串都能关掉。
+/// 只用注册域（内存里），不往 ~/Library 写。
+@MainActor
+final class DisplayLinkSettingTests: XCTestCase {
+    func setting(_ value: Any?) -> Bool {
+        let defaults = UserDefaults(suiteName: "kelp.tests.\(UUID().uuidString)")!
+        if let value {
+            defaults.register(defaults: ["KelpDisplayLink": value])
+        }
+        return TerminalWindowController.displayLinkSetting(defaults)
+    }
+
+    func testTheSettingReadsNumbersAndLaunchArgumentStrings() {
+        XCTAssertTrue(setting(nil))
+        XCTAssertFalse(setting(false))
+        XCTAssertTrue(setting(true))
+        for off in ["NO", "0", "false"] {
+            XCTAssertFalse(setting(off), off)
+        }
+        XCTAssertTrue(setting("YES"))
     }
 }

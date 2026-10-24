@@ -1,0 +1,1729 @@
+//! 应用逻辑：tab 和 pane、命令、配置、渲染调度（`docs/design/macos-shell.md` §3）。和窗口系统
+//! 无关：前端（Swift 外壳经 kelp-ffi）把输入和窗口的情况推进来，Session 把要窗口做的事排成效果
+//! （[`crate::host::Effect`]），由前端在调用返回后派发。
+//!
+//! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::rc::Rc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use crate::dialog::Sheets;
+use crate::dialog::{Answer, DialogSpec, NoticeKind, NoticeSpec, Pending};
+use crate::host::{AppEffect, CursorShape, EffectQueue, Host, Unlocked, WindowEffect};
+use crate::input::{HeldKeys, KeyInput, closes_exited_pane};
+use crate::main_queue::{MainQueue, MainSender, Waker};
+use crate::window::{SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
+use kelp_core::{ClipboardKind, ClipboardPolicy, GridSize, KeyState, TermEvent, ViewportScroll};
+use kelp_term::io::PtyListener;
+use log::{debug, error, info, warn};
+
+use kelp_core::{Appearance, ViewPoint};
+use kelp_render::theme::{Theme, UiColors};
+use kelp_render::ui::{Rect, UiList};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipReason};
+
+#[cfg(unix)]
+use crate::bin_dir;
+use crate::chrome::{
+    self, Chrome, ChromeInput, ChromeMode, SidebarDrag, SidebarState, TabPlacement,
+};
+use crate::commands::{self, Action, CommandState, Dispatch, Platform};
+use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
+use crate::context_menu::{self, Facts, Item};
+use crate::frame::{Wake, window_wake};
+use crate::host::{NativeTab, TabLayout};
+use crate::ipc::{self, IpcSink, Tokens};
+use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::pane_tree::{
+    Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
+};
+use crate::panes::Panes;
+use crate::paste::{self, PasteSource};
+use crate::paths::Paths;
+use crate::probe;
+use crate::reload;
+use crate::setup::{CoreFactory, render_config, term_config};
+use crate::shell_integration;
+use crate::sidebar_anim::SidebarAnim;
+use crate::split_chrome;
+use crate::state_file;
+use crate::status;
+use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabdrag::{Release, TabDrag};
+use crate::tabs::{TabId, TabIds, TabList};
+use crate::themes;
+use crate::view_text::ViewText;
+
+#[derive(Debug)]
+pub enum MainMsg {
+    /// 某个 pane 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
+    Wakeup(PaneId),
+    /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
+    CoreEvents(PaneId, Vec<TermEvent>),
+    ChildExit(PaneId, Option<ExitStatus>),
+    /// 原生菜单项被选中：哪个窗口接住的（None 是 app 接住的，只做和窗口无关的命令），
+    /// 编号是命令表下标，最后是不是按住快捷键产生的自动重复。
+    Command(Option<WindowId>, crate::spec::CommandId, bool),
+    /// 渲染器的字形 worker 光栅化完了，再画一帧。
+    RenderWake,
+    /// 校验过 token 的 hook 原始事件（IPC 线程发来）。
+    AgentEvent(kelp_ipc::AgentEvent),
+    /// 校验过 token 的状态上报。
+    AgentReport(kelp_ipc::AgentReport),
+    /// 进程探测线程的结果。
+    AgentProbe(probe::ProbeResult),
+    /// `session.list`：主线程把会话列表发回给 IPC 线程。`bool` 是要不要给标题和工作目录
+    /// （[`IpcSink::session_list`] 的 `reveal`）。
+    SessionList(mpsc::Sender<Vec<kelp_ipc::SessionInfo>>, bool),
+    /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
+    ConfigChanged,
+    /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
+    SettingsFailed(String),
+    /// 确认 sheet 收起了（[`Sheets::resolve`]）。被程序收起的回答是取消。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    DialogResult {
+        id: u64,
+        answer: Answer,
+    },
+    /// 提示 sheet 收起了（[`Sheets::ended`]）。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    SheetEnded(u64),
+    /// 就地改名结束了（[`WindowEffect::BeginInlineEdit`] 的 `id`）：提交时带输入框里的文字，
+    /// 取消时为 None。已经丢掉的编辑回来的结果不算。
+    InlineEditEnded {
+        id: u64,
+        text: Option<String>,
+    },
+    /// 右键菜单的项被选中（编号见 `context_menu`），作用在弹菜单时记下的
+    /// [`ContextTarget`] 上。
+    ContextCommand(crate::spec::CommandId),
+    /// 系统要退出（Dock 的 Quit、关机、注销），等 app 答复（kelp-shell.md §7）。
+    TerminateRequested,
+    /// 缺字体的说明在后台算好了（[`Session::report_problems`]）。代号不是最新的就丢掉。
+    ConfigProblems(u64, ProblemReport),
+    /// 设置窗口（SwiftUI）发回的事件，JSON。
+    SettingsEvent(String),
+    /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
+    #[cfg(unix)]
+    ImageRead(ImageRead),
+}
+
+/// 后台读剪贴板图片、存文件的结果。`id` 对应 [`Session::image_pastes`] 里的那一次读。
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ImageRead {
+    id: u64,
+    outcome: ImageOutcome,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum ImageOutcome {
+    /// 剪贴板里已经没有图片了（看类型和读之间换了内容），或者转不了。
+    Nothing,
+    /// 有图片，但不能粘贴（太大）。
+    Unusable(paste::PngError),
+    Saved(SavedImage),
+    /// 存不了（目录不对、磁盘满了）。
+    Failed(std::io::Error),
+}
+
+/// 后台存好的图片文件，交给 [`paste::PasteStore::saved`] 登记以前归它管：消息没送到（Session
+/// 已经没了，进程还在），或者送到了但没处理就丢掉了，析构时删掉文件，不留下没人登记的截图。
+#[cfg(unix)]
+#[derive(Debug)]
+struct SavedImage(Option<PathBuf>);
+
+#[cfg(unix)]
+impl SavedImage {
+    /// 交出路径，之后由调用方负责（登记进 [`paste::PasteStore`]）。
+    fn take(mut self) -> PathBuf {
+        self.0.take().expect("taken once")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SavedImage {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 交给读图线程的一次读图（[`Session::send_image_job`]）。
+#[cfg(unix)]
+struct ImageJob {
+    id: u64,
+    read: crate::host::PngReader,
+    saver: paste::Saver,
+}
+
+#[cfg(unix)]
+impl ImageJob {
+    /// 读出来（只有 TIFF 时转成 PNG）、存成文件。`alive` 是假的（Session 已经释放或者
+    /// `shutdown` 了）时返回 None：还没开始的不读，读完的不存（`PasteStore` 可能已经清理过，
+    /// 存的话会把目录建回来）。
+    ///
+    /// 中途 panic 了也给一个结果：读图线程后面还排着别的 ⌘V，这一次也不该一直挂在
+    /// [`Session::image_pastes`] 里。`catch_unwind` 只接得住 Rust 的 panic：`saver.save` 写到
+    /// 一半 panic 时留下没登记的半截文件，等下次启动的 `sweep_dead` 删；读图回调里的 ObjC 异常、
+    /// Swift 那边的崩溃接不住。
+    fn run(self, alive: &AtomicBool) -> Option<ImageRead> {
+        let wanted = || alive.load(Ordering::Acquire);
+        if !wanted() {
+            return None;
+        }
+        let ImageJob { id, read, saver } = self;
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || match read() {
+                Ok(None) => Some(ImageOutcome::Nothing),
+                Err(err) => Some(ImageOutcome::Unusable(err)),
+                Ok(Some(_)) if !wanted() => None,
+                Ok(Some(png)) => Some(match saver.save(&png) {
+                    Ok(path) => ImageOutcome::Saved(SavedImage(Some(path))),
+                    Err(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                        ImageOutcome::Unusable(paste::PngError::TooLarge {
+                            bytes: png.len() as u64,
+                        })
+                    }
+                    Err(err) => ImageOutcome::Failed(err),
+                }),
+            }))
+            .unwrap_or_else(|_| {
+                Some(ImageOutcome::Failed(std::io::Error::other(
+                    "Kelp couldn't read the image from the clipboard.",
+                )))
+            })?;
+        Some(ImageRead { id, outcome })
+    }
+}
+
+/// 读图线程（[`Session::send_image_job`]）。析构时（Session 释放、[`Session::shutdown`]）
+/// 告诉线程不要再读：排着的任务丢掉，正在读的读完不存。
+#[cfg(unix)]
+struct ImageWorker {
+    tx: mpsc::Sender<ImageJob>,
+    alive: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl ImageWorker {
+    fn start(main_tx: MainSender<MainMsg>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<ImageJob>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let wanted = alive.clone();
+        std::thread::Builder::new()
+            .name("kelp-paste-image".into())
+            .spawn(move || {
+                // 发送端没了、排着的也取完了才退出；不要了的任务 run 直接丢掉，不白读剪贴板、
+                // 不白转 TIFF。
+                for job in rx {
+                    if let Some(read) = job.run(&wanted) {
+                        // 送不到（Session 已经没了）时消息丢掉，存好的文件由 SavedImage 删掉。
+                        main_tx.send(MainMsg::ImageRead(read));
+                    }
+                }
+            })?;
+        Ok(ImageWorker { tx, alive })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImageWorker {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
+/// 正在后台读的一次图片（[`Session::read_image_later`]）。
+#[cfg(unix)]
+struct ImagePaste {
+    id: u64,
+    /// 发起时剪贴板的版本号。
+    change_count: Option<i64>,
+    /// 等着粘贴的 pane，按按下 ⌘V 的顺序，每个只记一次。
+    panes: Vec<PaneId>,
+}
+
+fn confirm_spec(title: &str, body: String, confirm_label: &str) -> DialogSpec {
+    DialogSpec {
+        title: title.to_owned(),
+        body,
+        confirm_label: confirm_label.to_owned(),
+        cancel_label: "Cancel".to_owned(),
+    }
+}
+
+/// IPC 线程 → 主线程。
+struct ProxySink(MainSender<MainMsg>);
+
+impl ProxySink {
+    fn send(&self, event: MainMsg) -> bool {
+        self.0.send(event)
+    }
+}
+
+impl IpcSink for ProxySink {
+    fn agent_event(&self, event: kelp_ipc::AgentEvent) {
+        self.send(MainMsg::AgentEvent(event));
+    }
+
+    fn agent_report(&self, report: kelp_ipc::AgentReport) {
+        self.send(MainMsg::AgentReport(report));
+    }
+
+    fn session_list(&self, reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
+        let (tx, rx) = mpsc::channel();
+        if !self.send(MainMsg::SessionList(tx, reveal)) {
+            return None;
+        }
+        rx.recv_timeout(Duration::from_secs(1)).ok()
+    }
+}
+
+/// PTY 线程 → 主线程。
+struct ProxyListener {
+    pane: PaneId,
+    main_tx: MainSender<MainMsg>,
+    gate: WakeupGate,
+}
+
+impl PtyListener for ProxyListener {
+    fn wakeup(&self) {
+        if self.gate.arm() {
+            self.main_tx.send(MainMsg::Wakeup(self.pane));
+        }
+    }
+
+    fn events(&self, events: Vec<TermEvent>) {
+        self.main_tx.send(MainMsg::CoreEvents(self.pane, events));
+    }
+
+    fn child_exit(&self, status: Option<ExitStatus>) {
+        self.main_tx.send(MainMsg::ChildExit(self.pane, status));
+    }
+}
+
+/// 窗口接上的视图：渲染器、布局、sheet 和画帧要的缓存（[`Session::attach_window`] 建）。
+struct View {
+    /// 和外层 [`WindowState::id`] 相同，推窗口效果时用。
+    id: WindowId,
+    renderer: Renderer,
+    /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
+    grid: GridState,
+    /// tab 栏、侧栏、标题栏是 Session 画还是前端用原生控件画。
+    chrome_mode: ChromeMode,
+    /// 上次发给原生 tab 栏的内容和布局（Native，[`Session::sync_native_chrome`]）。
+    sent_tabs: Option<NativeTabsKey>,
+    sent_tab_layout: Option<TabLayout>,
+    /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
+    chrome: Chrome,
+    /// 算出 `chrome` 的输入，和上次 `Resized`（或 scale 变化）的时间：全屏时据此忽略菜单栏
+    /// 滑出造成的标题栏变化（`chrome::settled_input`）。
+    chrome_input: ChromeInput,
+    resized_at: Instant,
+    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格不居中。
+    live_resize: bool,
+    /// 拖动期间下一次回来看拖动结束了没有（winit 没有结束的事件，见 `set_live_resize`）。
+    live_resize_check: Option<Instant>,
+    /// 渲染器现在居不居中网格（[`Session::sync_centering`]）。
+    center_grid: bool,
+    /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
+    /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
+    scale: f64,
+    focused: bool,
+    occluded: bool,
+    /// 失败帧的重试节奏。
+    retry: FrameRetry,
+    /// 上次交给 `set_ime_cursor_area` 的矩形，只在变化时再调（§3.2）。
+    ime_area: Option<Rect>,
+    /// tab 栏的绘制命令，和上次据以构建它的模型、布局。模型没变就不重建。
+    tab_ui: UiList,
+    tab_bar: Option<TabBarKey>,
+    /// 指针在 tab 栏上的位置（悬停的 tab、关闭按钮或加号）。
+    tab_hover: Option<Hit>,
+    /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
+    /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
+    tab_scroll: f32,
+    tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
+    /// 一个、结果还在路上时又开始下一个，会有两个。最后一个是正在编辑的。
+    renames: Vec<Renaming>,
+    /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
+    min_size: (f32, f32),
+    /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
+    tooltip: Option<&'static str>,
+    /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
+    status_ui: UiList,
+    status: Option<(Option<String>, Rect, UiColors)>,
+    /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
+    scroll_ui: UiList,
+    /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
+    handle_ui: UiList,
+    /// 上一帧活动 tab 的布局（每帧重算，复用分配），和按它生成的分隔线、失焦变暗
+    /// （`split_chrome`，每帧重建）。
+    split_layout: Layout,
+    split_ui: UiList,
+    /// GPU 设备丢了：提示过一次，之后不再画帧。
+    gpu: crate::gpu_loss::GpuLoss,
+    /// 前端推送的标题栏几何（[`Session::set_titlebar`]）。
+    titlebar: TitlebarMetrics,
+    /// 收到过标题栏几何、按它排过版。窗口显示之后前端才推第一次（显示前读到的可能是旧的），
+    /// 那时才定下第一个网格。
+    laid_out: bool,
+    /// 窗口上的 sheet 排队（appcore `dialog`）。
+    #[cfg(target_os = "macos")]
+    sheets: Sheets,
+    /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
+    /// 取一次（[`Session::take_frames_wanted`]）。
+    frame_wanted: Cell<bool>,
+    /// 拿着唤醒闸的 pane（[`Session::hold_wakeup`]）：它们的输出这个窗口下一帧一起画，画之前
+    /// 不再唤醒。
+    held: Vec<PaneId>,
+    /// 第一个闸是什么时候拿住的。拿太久（[`WAKEUP_HOLD_MAX`]）就放掉。
+    held_since: Option<Instant>,
+    /// 到了 [`WAKEUP_HOLD_MAX`] 还没画、靠兜底放掉的次数（测试看）。
+    held_expired: u32,
+    /// 这一轮拖进来的文件（[`Session::file_dropped`]），tick 时一起粘贴。
+    dropped: Vec<PathBuf>,
+    /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::sync_opacity`]）。
+    force_opaque: bool,
+    /// 能用玻璃侧栏：系统有 `NSGlassEffectView`，没开"减少透明度"（[`Session::sync_opacity`]）。
+    glass_available: bool,
+    /// 上次发出去的 [`WindowEffect::SetBackdrop`]，没发过时是默认的 (false, None)。
+    backdrop: (bool, Option<Rect>),
+    /// 这一帧挖空的侧栏矩形，露出下面的玻璃（[`Session::sync_backdrop`]）。
+    glass: Option<Rect>,
+    /// 玻璃侧栏要渲染器打开 `see_through`。
+    see_through: bool,
+    /// 背景刚从透明回到不透明，layer 和窗口还没切（[`Session::sync_background_opacity`]）。
+    opaque_hold: OpaqueHold,
+    /// 上次发给窗口的背景（[`WindowEffect::SetBackground`]），一样的不重发。
+    sent_background: ([u8; 3], f32),
+}
+
+/// 一个窗口。外层是窗口自己的模型：tab 列表、侧栏、指针和手势、光标闪烁；`view` 是接上的
+/// 视图（[`View`]）。
+///
+/// 生产代码里 `view` 总是 Some（[`Session::attach_window`] 建的窗口）；只有测试里是 None：
+/// 没有视图的窗口只能用 cfg(test) 的 [`Session::headless_window`] 建，不开窗口也能测 tab 和
+/// pane。生产代码取视图一律经 [`Windows::view`]、[`Windows::view_mut`]，None 时照"没有这个
+/// 窗口"处理，不 unwrap。
+struct WindowState {
+    id: WindowId,
+    tabs: TabList,
+    /// 侧栏的宽度和是否折叠（kelp-shell.md §4.2）。窗口建好时从状态文件读（`attach_window`）。
+    sidebar: SidebarState,
+    /// 正在拖侧栏的分隔条。
+    sidebar_drag: Option<SidebarDrag>,
+    /// 拖分隔条拖过了收起的界线：待收起，松手就收起（[`SidebarDrag::overshoot`]）。值是画出来
+    /// 的边缘比真实宽度再往里退多少（逻辑 pt），只用来画，`sidebar` 停在最小宽度。
+    sidebar_collapsing: Option<f32>,
+    /// 侧栏正在滑进滑出（⌃⌘S、开关、菜单切换时）；没在动时为 None。`sidebar` 已经是终点的
+    /// 状态，只有画帧时用到它（[`Session::sliding_chrome`]）。
+    sidebar_anim: Option<SidebarAnim>,
+    /// 上次点侧栏开关的时间。开关点了就换位置（侧栏头部和网格上方那一条之间），双击的第二下会
+    /// 落在拖动区上，不能当成双击标题栏去缩放窗口。
+    sidebar_toggled_at: Option<Instant>,
+    /// 鼠标指针在窗口里的物理像素位置，离开窗口时为 None。
+    pointer: Option<(f64, f64)>,
+    /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
+    pressed_close: Option<TabId>,
+    /// tab 上的双击（重命名）。
+    tab_presses: DoublePress<TabId>,
+    /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
+    /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
+    tab_drag: Option<(TabDrag, TabId)>,
+    /// 指针现在是拖动用的箭头（在侧栏分隔条或分屏的分隔线上，或者正在拖它们），是哪一种。
+    grip_cursor: Option<CursorShape>,
+    /// 正在拖分屏的分隔线。
+    split_drag: Option<SplitDrag>,
+    /// 分隔线上的双击（等分），前端不给连击次数时自己数。
+    divider_presses: DoublePress<DividerId>,
+    /// 这次左键按下只是把焦点切到别的 pane（splits.md §1），对应的松开也不交给程序和选区。
+    focus_click: bool,
+    /// 触控板像素级滚动攒下的不满一行的余数。
+    pixel_scroll: crate::mouse::PixelScroll,
+    /// 网格上的鼠标手势：连击计数、正在拖的选区或正在上报给程序的按键。
+    mouse: crate::mouse::Pointer,
+    /// 网格上左键的连击计数，交给 `mouse`。
+    clicks: crate::mouse::Clicks,
+    /// 拖选区到网格外时，下一次自动滚动的时间。
+    autoscroll_at: Option<Instant>,
+    /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
+    scrollbar: crate::scrollbar::Scrollbar,
+    /// 显示着抓手的 pane，和指针在不在它的命中区里（[`Session::handle_under`]）。
+    handle: Option<(PaneId, bool)>,
+    /// 上一帧的焦点 pane 是哪个、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
+    scroll_seen: Option<(PaneId, usize)>,
+    /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
+    blink: crate::blink::Blink,
+    /// 为光标和文字闪烁定的下一次醒来（两者较早的那个），到点重画。
+    blink_wake_at: Option<Instant>,
+    /// 上一帧画出来的 pane 里有没有闪烁的字（SGR 5）：有才为文字闪烁定时醒来。
+    text_blinking: bool,
+    /// 窗口视图的 Services 和无障碍读的文字（活动 pane），见 view_text。
+    view_text: Rc<ViewText>,
+    /// 按下已经交给内核、还没松开的键，以及收到按下的 pane。窗口失焦时补发松开。
+    held_keys: HeldKeys,
+    /// 新窗口一开始放什么（[`Seed`]），第一次定下网格时用掉。
+    seed: Option<Seed>,
+    /// 正在关这个窗口（[`Session::close_window`]）：关掉最后一个 tab 时不再关一次窗口。
+    closing: bool,
+    view: Option<View>,
+}
+
+impl WindowState {
+    /// 新窗口：侧栏按配置的宽度展开，前端视图接上之前 `view` 是 None。
+    fn new(id: WindowId, config: &Config, view: Option<View>) -> Self {
+        WindowState {
+            id,
+            tabs: TabList::default(),
+            sidebar: SidebarState::new(config.window.sidebar_width, false),
+            sidebar_drag: None,
+            sidebar_collapsing: None,
+            sidebar_anim: None,
+            sidebar_toggled_at: None,
+            pointer: None,
+            pressed_close: None,
+            tab_presses: DoublePress::default(),
+            tab_drag: None,
+            grip_cursor: None,
+            split_drag: None,
+            divider_presses: DoublePress::default(),
+            focus_click: false,
+            pixel_scroll: Default::default(),
+            mouse: Default::default(),
+            clicks: Default::default(),
+            autoscroll_at: None,
+            scrollbar: Default::default(),
+            handle: None,
+            scroll_seen: None,
+            blink: crate::blink::Blink::new(config.cursor.blink, Instant::now()),
+            blink_wake_at: None,
+            text_blinking: false,
+            view_text: Rc::default(),
+            held_keys: HeldKeys::default(),
+            seed: None,
+            closing: false,
+            view,
+        }
+    }
+
+    /// 普通的 tab 栏布局（不算拖动）。
+    fn tab_layout(&self, v: &View) -> tabbar::Layout {
+        tab_layout(v, self.tabs.len(), self.tabs.active_index())
+    }
+
+    /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
+    /// 下标会变。被拖的 tab 自己没了时为 None。
+    fn current_tab_drag(&self) -> Option<TabDrag> {
+        let (drag, id) = self.tab_drag.as_ref()?;
+        let from = self.tabs.iter().position(|t| t == *id)?;
+        Some(drag.clone().with_from(from))
+    }
+
+    /// 正在拖动（已经过了阈值）的 tab 的位置。
+    fn dragged_tab(&self) -> Option<usize> {
+        self.current_tab_drag()
+            .filter(TabDrag::dragging)
+            .map(|drag| drag.from())
+    }
+
+    /// 要画的 tab 栏布局：拖动中其他 tab 让位、被拖的跟着指针；没在拖时就是普通布局。
+    fn arranged_tab_layout(&self, v: &View) -> tabbar::Layout {
+        let layout = self.tab_layout(v);
+        match self.current_tab_drag() {
+            Some(drag) if drag.dragging() => drag.arrange(&layout),
+            _ => layout,
+        }
+    }
+
+    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。一直给状态图标留着
+    /// 位置：agent 的状态随时会变，图标出现、消失时输入框不挪，也就不会因为"标题挪了位置"
+    /// 被提交。
+    fn title_rect(&self, layout: &tabbar::Layout, tab: TabId) -> Option<Rect> {
+        let i = self.tabs.iter().position(|t| t == tab)?;
+        layout.tabs.get(i).map(|t| t.title_for(true))
+    }
+
+    /// 正在就地改名的 tab：输入框盖在它的标题上，标题不画。提交了、结果还没回来时也算，免得
+    /// 旧标题闪一下。
+    fn renaming_tab(&self) -> Option<TabId> {
+        self.view.as_ref()?.renames.last().map(|r| r.tab)
+    }
+
+    /// 拖动中松手会落到的那一格（没让位时的位置）。
+    fn tab_drop_slot(&self) -> Option<Rect> {
+        let w = self.view.as_ref()?;
+        let drag = self.current_tab_drag()?;
+        let layout = self.tab_layout(w);
+        let slot = drag.drop_slot(&layout)?;
+        layout.tabs.get(slot).map(|t| t.tab)
+    }
+}
+
+/// 所有窗口，按打开的顺序。按 id 线性找：【推断】窗口一般是个位数。只借用这一个字段，
+/// 拿着窗口时还能用 Session 的别的字段（效果、pane）。
+#[derive(Default)]
+struct Windows(Vec<WindowState>);
+
+impl Windows {
+    fn get(&self, id: WindowId) -> Option<&WindowState> {
+        self.0.iter().find(|w| w.id == id)
+    }
+
+    fn get_mut(&mut self, id: WindowId) -> Option<&mut WindowState> {
+        self.0.iter_mut().find(|w| w.id == id)
+    }
+
+    /// 窗口的视图。生产代码里有窗口就有视图（[`WindowState`]）。
+    fn view(&self, id: WindowId) -> Option<&View> {
+        self.get(id)?.view.as_ref()
+    }
+
+    fn view_mut(&mut self, id: WindowId) -> Option<&mut View> {
+        self.get_mut(id)?.view.as_mut()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &WindowState> {
+        self.0.iter()
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
+        self.0.iter_mut()
+    }
+
+    fn views(&self) -> impl Iterator<Item = &View> {
+        self.0.iter().filter_map(|w| w.view.as_ref())
+    }
+
+    fn views_mut(&mut self) -> impl Iterator<Item = &mut View> {
+        self.0.iter_mut().filter_map(|w| w.view.as_mut())
+    }
+
+    /// 所有窗口的 id：要对每个窗口调 Session 的方法时先取出来。
+    fn ids(&self) -> Vec<WindowId> {
+        self.0.iter().map(|w| w.id).collect()
+    }
+
+    /// `tab` 在哪个窗口里。扫一遍各窗口的 tab 列表，不另存索引（macos-shell.md 第 4b 阶段）。
+    fn of_tab(&self, tab: TabId) -> Option<WindowId> {
+        self.0
+            .iter()
+            .find(|w| w.tabs.iter().any(|t| t == tab))
+            .map(|w| w.id)
+    }
+
+    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、winit 前端的菜单快照、
+    /// 帧测量。
+    fn first_id(&self) -> Option<WindowId> {
+        self.0.first().map(|w| w.id)
+    }
+
+    fn remove(&mut self, id: WindowId) -> Option<WindowState> {
+        let i = self.0.iter().position(|w| w.id == id)?;
+        Some(self.0.remove(i))
+    }
+
+    fn push(&mut self, window: WindowState) {
+        self.0.push(window);
+    }
+
+    /// 除了 `win` 还有没有不在关的窗口（关掉 `win` 以后 app 还要不要留着）。
+    fn others_open(&self, win: WindowId) -> bool {
+        self.0.iter().any(|w| w.id != win && !w.closing)
+    }
+}
+
+/// 新窗口一开始放什么（macos-shell.md 第 4b 阶段第 9 节）。New Window 时登记，前端建窗口时
+/// 按 seed id 交回来。
+#[derive(Debug, PartialEq)]
+enum Seed {
+    /// 开一个 tab，工作目录是这个；None 时用主目录。
+    Cwd(Option<PathBuf>),
+    /// 把这个 tab 挪过来，不另开 tab。用掉之前 tab 一直在原来的窗口 `from` 里；新窗口出来时
+    /// 它已经不在 `from` 里（关了，或者被拖进了别的窗口）就不去抢，当作没有 seed。
+    Tab { tab: TabId, from: WindowId },
+}
+
+/// 同时等着建窗口的 seed 最多几个；超过 [`SEED_TTL`] 没用掉的丢掉。前端建窗口一直失败时，
+/// 表不会一直涨。
+const MAX_SEEDS: usize = 8;
+const SEED_TTL: Duration = Duration::from_secs(10);
+
+/// 退出时最多等多久让 PTY 线程挂断子进程、收完尸（[`Session::shutdown`]）。实测（经 C ABI 量
+/// `kelp_app_free` 的耗时，各 10 次）：停在提示符的 p50 13.1 ms，刚 start 就 free 的 p50 14.2 ms，
+/// 不等时都是 0.3–0.4 ms。这是 PTY 线程的 drop 还按 10 ms 轮询时量的；改用 kqueue 等子进程退出
+/// 以后，drop 本身的 p50 从 14.3–14.9 ms 降到 1.0–1.5 ms（kelp-term `pty_hangup` 的
+/// `drop_timing`），`kelp_app_free` 没有重新量。直接子进程不理挂断时等满（300–310 ms）。
+///
+/// 【推断】补发 SIGHUP 在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了期限，所以
+/// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。
+const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
+
+/// 唤醒闸最多拿多久（[`Session::hold_wakeup`]）。正常时下一个 vsync（120 Hz 8.3 ms、60 Hz
+/// 16.7 ms）就放；到这个时间还没画，就是前端不画了，放掉免得输出一直不唤醒。
+const WAKEUP_HOLD_MAX: Duration = Duration::from_millis(100);
+
+/// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpaqueHold {
+    Off,
+    /// 改了，还没按不透明画过。
+    Pending,
+    /// 已经按不透明画了一帧，下一帧切。
+    Drawn,
+}
+
+pub struct Session {
+    /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
+    main_queue: MainQueue<MainMsg>,
+    main_tx: MainSender<MainMsg>,
+    /// `user_event` 取消息用的缓冲区，和队列交换着用，稳态下不分配。
+    main_batch: Vec<MainMsg>,
+    /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
+    effects: EffectQueue,
+    /// 同步调用（剪贴板读写）。Swift 外壳经 kelp-ffi 的 host 回调，测试换成假的。
+    host: Unlocked,
+    /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
+    config: Config,
+    /// 读配置时发现的问题，窗口出来后告诉用户一次。
+    config_problems: Vec<String>,
+    /// 配置问题的提示：报过什么、哪一次报告是最新的（[`ProblemNotices`]）。
+    notices: ProblemNotices,
+    /// 上次选主题时的问题。报告在结束时才接上它（[`ProblemNotices::finish`]），系统换明暗时
+    /// 只换掉这一部分。
+    theme_problems: Vec<String>,
+    /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
+    nerd_font_noted: bool,
+    /// 监视配置和主题文件的线程，第一次 [`Session::watch_config`] 时起；起不来时为 None，只能用
+    /// 菜单的 Reload Configuration。
+    config_watch: Option<reload::WatchThread>,
+    /// 文件变化的去抖，到点后在 about_to_wait 里重读。
+    reload_debounce: reload::Debounce,
+    core_factory: Option<CoreFactory>,
+    windows: Windows,
+    /// 分配 TabId，所有窗口共用一份，不撞号。
+    tab_ids: TabIds,
+    /// 每个 tab 的 pane 树和所有 pane（[`Panes`]）。作用在 tab 上的操作落在它的焦点 pane 上。
+    panes: Panes<Pane>,
+    /// 按着的修饰键（前端推送，[`Session::set_modifiers`]），鼠标和滚轮用。
+    mods: kelp_core::Modifiers,
+    /// 系统的明暗（前端推送，[`Session::set_system_appearance`]），主题跟随系统时用。
+    system_appearance: Appearance,
+    /// app 在前台（前端推送，[`Session::set_app_active`]），Dock 图标跳不跳看它。
+    app_active: bool,
+    /// 前端能不能开新窗口（Swift 外壳能，winit 前端不能），New Window 的菜单项看它。
+    can_open_windows: bool,
+    /// 等着前端建窗口的 seed，按 [`AppEffect::NewWindow`] 带出去的 id 取。
+    window_seeds: HashMap<u64, (Seed, Instant)>,
+    next_seed: u64,
+    /// [`Session::start`] 跑过了：之后建的窗口在第一次定下网格时自己开 tab。
+    started: bool,
+    /// 启动时的配置问题提示过了（第一个窗口定下网格时）。
+    startup_reported: bool,
+    /// key window（[`Session::focus_changed`]）：退出确认挂在它上面。
+    key_window: Option<WindowId>,
+    /// 没有窗口时要给的提示，下一个窗口显示出来时挂上（[`Session::notice`]）。
+    #[cfg(target_os = "macos")]
+    held_notices: Vec<NoticeSpec>,
+    /// 上一次就地改名的编号（[`WindowEffect::BeginInlineEdit`] 的 `id`）。
+    inline_edit_id: u64,
+    /// 最近一次弹出的右键菜单是在哪个窗口、哪里点的。菜单关掉之后才发出选中的项，那时用它。
+    context_target: Option<(WindowId, ContextTarget)>,
+    /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
+    reduce_motion: bool,
+    /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
+    reduce_transparency: bool,
+    /// 系统有没有玻璃（`NSGlassEffectView`，前端推送，[`Session::set_glass_supported`]）。
+    glass_supported: bool,
+    /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
+    /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
+    state_path: Option<PathBuf>,
+    /// 配置文件。用户主题在它旁边的 `themes` 目录。默认是 [`config::default_path`]（单元测试里是
+    /// None），Swift 外壳的进程内测试换成临时目录（[`Session::set_config_path`]）。
+    config_path: Option<PathBuf>,
+    clipboard_policy: ClipboardPolicy,
+    /// 后台的 agent 进程探测；起不来时为 None，只靠 hook 和 OSC 7501。
+    prober: Option<probe::Prober>,
+    /// 系统设置的双击间隔（前端推送，[`Session::set_double_click_interval`]）：网格上的连击和
+    /// tab 上的双击都按它算。
+    double_click: Duration,
+    /// app 的版本号，经终端的 XTVERSION 应答报给程序（[`term_config`]）。
+    version: &'static str,
+    /// 为 agent 定的下一次醒来（融合窗口结束、补探测）。到点后在 about_to_wait 里处理。
+    agent_wake_at: Option<Instant>,
+    /// 本实例的 socket；起不来时为 None，pane 照常工作，只是收不到 hook 上报。
+    ipc: Option<kelp_ipc::ServerHandle>,
+    /// 放命令行工具软链接的目录（`KELP_BIN_DIR`）；找不到工具或建不了时为 None。
+    #[cfg(unix)]
+    bin_dir: Option<bin_dir::BinDir>,
+    /// shell integration 脚本和命令行工具在哪（`paths`）。
+    paths: Paths,
+    tokens: Tokens,
+    /// 运行时的字号（pt），Cmd+=/- 调的是它；Reset Font Size 回到 `config.font.size`。
+    font_size: f32,
+    /// Dock 图标：哪些 tab 跳过了，以及现在显示的角标（变了才设）。
+    #[cfg(target_os = "macos")]
+    attention: crate::attention::Attention<PaneId>,
+    #[cfg(target_os = "macos")]
+    dock_badge: Option<String>,
+    /// 帧的统计（[`crate::frame_stats`]），和按时间表合成按键的一次性测量。
+    #[cfg(feature = "frame-stats")]
+    stats: crate::frame_stats::FrameStats,
+    #[cfg(feature = "frame-stats")]
+    bench: Option<crate::frame_bench::Bench>,
+    /// 读图线程，第一次只有图片的 ⌘V 时才起（[`Session::send_image_job`]）。声明在
+    /// `paste_store` 前面：字段按声明顺序析构，不经过 `shutdown` 直接释放 Session 时也和
+    /// `shutdown` 一样，先让线程停下，再清理临时目录。
+    #[cfg(unix)]
+    image_worker: Option<ImageWorker>,
+    /// ⌘V 只有图片时存的临时 PNG（[`paste::PasteStore`]），退出时删掉。
+    #[cfg(unix)]
+    paste_store: paste::PasteStore,
+    /// 正在后台读的图片。同一份剪贴板内容（change_count 相同）只读一次。
+    #[cfg(unix)]
+    image_pastes: Vec<ImagePaste>,
+    #[cfg(unix)]
+    next_image_paste: u64,
+    /// 所有 pane 的 PTY 线程，退出时等它们收完尸（[`Session::shutdown`]）。
+    ptys: kelp_term::io::PtyTracker,
+}
+
+/// 对一个窗口求值的命令状态（按键分发、菜单校验）：tab 数、选区、侧栏、全屏都读这个窗口的。
+struct WindowCommands<'a> {
+    session: &'a Session,
+    win: Option<WindowId>,
+}
+
+impl CommandState for WindowCommands<'_> {
+    fn tab_count(&self) -> usize {
+        self.win
+            .and_then(|win| self.session.windows.get(win))
+            .map_or(0, |w| w.tabs.len())
+    }
+
+    /// Copy 的菜单校验用，读内核，不像 `ViewText::has_selection` 那样读快照：⌘C 先过菜单校验，
+    /// 快照里的选区截在视口里，选完再滚走的话 ⌘C 会被判成不能点、复制没反应。这比大量输出时
+    /// 偶尔等几 ms 的锁更糟。
+    fn has_selection(&self) -> bool {
+        self.win
+            .and_then(|win| self.session.active_pane(win))
+            .is_some_and(|p| p.core().lock().has_selection())
+    }
+
+    fn tabs_on_side(&self) -> bool {
+        self.session.config.window.tab_position != TabPlacement::Top
+    }
+
+    /// 没有窗口时按展开算（和以前 Session 上的侧栏默认展开一样）。
+    fn sidebar_shown(&self) -> bool {
+        self.win
+            .and_then(|win| self.session.windows.get(win))
+            .is_none_or(|w| !w.sidebar.collapsed)
+    }
+
+    /// 按前端最近推来的标题栏几何（[`Session::set_titlebar`]）。
+    fn is_full_screen(&self) -> bool {
+        self.win
+            .and_then(|win| self.session.windows.view(win))
+            .is_some_and(|v| v.titlebar.fullscreen)
+    }
+
+    fn can_open_windows(&self) -> bool {
+        self.session.can_open_windows
+    }
+
+    fn has_window(&self) -> bool {
+        self.win.is_some()
+    }
+
+    fn can_open_tab(&self) -> bool {
+        self.win.is_some() || self.session.opens_window_for_new_tab()
+    }
+
+    fn pane_count(&self) -> usize {
+        self.win
+            .and_then(|win| self.session.active_tab(win))
+            .and_then(|tab| self.session.panes.tree(tab))
+            .map_or(0, PaneTree::len)
+    }
+}
+
+impl Session {
+    /// `core_factory` 为 `None` 时只开窗口和 tab，不启动 shell（还没有可用的内核后端）。
+    /// `paths` 是 shell integration 脚本和命令行工具的位置：Swift 外壳用 [`Paths::from_host`]，
+    /// winit 前端用 [`Paths::infer`]。`version` 是 app 的版本号（前端给，appcore 自己的版本号不一定
+    /// 是 app 的）。
+    pub fn new(
+        waker: Arc<dyn Waker>,
+        host: Box<dyn Host>,
+        core_factory: Option<CoreFactory>,
+        loaded: config::Loaded,
+        paths: Paths,
+        version: &'static str,
+    ) -> Self {
+        let main_queue = MainQueue::new(waker);
+        Self {
+            main_tx: main_queue.sender(),
+            main_queue,
+            main_batch: Vec::new(),
+            effects: EffectQueue::default(),
+            host: Unlocked(host),
+            core_factory,
+            font_size: loaded.config.font.size,
+            reduce_motion: false,
+            reduce_transparency: false,
+            glass_supported: false,
+            state_path: if cfg!(test) {
+                None
+            } else {
+                state_file::default_path()
+            },
+            // 单元测试里没有：测试出错（或者变异核对）时也碰不到用户真实的配置目录。
+            config_path: if cfg!(test) {
+                None
+            } else {
+                config::default_path()
+            },
+            config: loaded.config,
+            notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
+            config_problems: loaded.problems,
+            theme_problems: Vec::new(),
+            nerd_font_noted: false,
+            config_watch: None,
+            reload_debounce: reload::Debounce::default(),
+            windows: Windows::default(),
+            tab_ids: TabIds::default(),
+            panes: Panes::default(),
+            mods: kelp_core::Modifiers::empty(),
+            system_appearance: Appearance::Dark,
+            app_active: true,
+            can_open_windows: false,
+            window_seeds: HashMap::new(),
+            next_seed: 1,
+            started: false,
+            startup_reported: false,
+            key_window: None,
+            #[cfg(target_os = "macos")]
+            held_notices: Vec::new(),
+            inline_edit_id: 0,
+            context_target: None,
+            clipboard_policy: ClipboardPolicy::default(),
+            ipc: None,
+            #[cfg(unix)]
+            bin_dir: None,
+            paths,
+            prober: None,
+            agent_wake_at: None,
+            double_click: Duration::from_millis(500),
+            version,
+            tokens: Tokens::default(),
+            #[cfg(target_os = "macos")]
+            attention: Default::default(),
+            #[cfg(target_os = "macos")]
+            dock_badge: None,
+            #[cfg(feature = "frame-stats")]
+            stats: crate::frame_stats::FrameStats::new(),
+            #[cfg(feature = "frame-stats")]
+            bench: None,
+            #[cfg(unix)]
+            paste_store: paste::PasteStore::new(),
+            #[cfg(unix)]
+            image_pastes: Vec::new(),
+            #[cfg(unix)]
+            next_image_paste: 0,
+            ptys: Default::default(),
+            #[cfg(unix)]
+            image_worker: None,
+        }
+    }
+
+    /// 菜单项能不能用、随状态变的标题（`kelp_window_validate_command` 带窗口，
+    /// `kelp_app_validate_command` 不带）。按 `win` 的状态求值；`elsewhere` 见
+    /// [`commands::Elsewhere`]。
+    pub fn menu_item(
+        &self,
+        win: Option<WindowId>,
+        id: crate::spec::CommandId,
+        elsewhere: bool,
+    ) -> (bool, Option<&'static str>) {
+        let state = self.command_state(win);
+        (
+            commands::menu_item_enabled(id, &state, elsewhere),
+            commands::menu_item_title(id, &state),
+        )
+    }
+
+    /// 对 `win` 求值的菜单状态（`None`、窗口已经不在或者正在关：没有窗口）。
+    pub fn command_state(&self, win: Option<WindowId>) -> impl CommandState + '_ {
+        let win = win.filter(|&win| self.windows.get(win).is_some_and(|w| !w.closing));
+        WindowCommands { session: self, win }
+    }
+
+    /// `win` 正在关（[`Session::close_window`] 之后、前端释放之前）。
+    fn closing(&self, win: WindowId) -> bool {
+        self.windows.get(win).is_some_and(|w| w.closing)
+    }
+
+    /// 不带窗口的 New Tab 开新窗口：一个终端窗口都没有（都在关也算），前端又能开。
+    fn opens_window_for_new_tab(&self) -> bool {
+        self.can_open_windows && self.windows.iter().all(|w| w.closing)
+    }
+
+    /// `win` 的活动 tab。
+    fn active_tab(&self, win: WindowId) -> Option<TabId> {
+        self.windows.get(win)?.tabs.active()
+    }
+
+    /// tab 的标题：焦点 pane 的（已经去掉了 agent 的状态字形）。
+    fn tab_title(&self, id: TabId) -> String {
+        self.panes.focused(id).map_or_else(
+            || crate::pane::DEFAULT_TITLE.to_owned(),
+            |p| p.title.clone(),
+        )
+    }
+}
+
+/// 前端调进来的入口（`docs/design/macos-shell.md` §3.4）。窗口相关的都带 [`WindowId`]：不是
+/// 这个窗口的调用记一条 debug 后忽略。调用返回后前端派发效果（[`Session::effects`]），
+/// 对要画一帧的窗口（[`Session::take_frames_wanted`]）请求重画。
+impl Session {
+    /// 回主线程的队列的投递端：前端的原生回调（sheet 收起、菜单、终止请求）经它回来。
+    pub fn main_tx(&self) -> MainSender<MainMsg> {
+        self.main_tx.clone()
+    }
+
+    /// 待派发的效果，前端用 [`EffectQueue::drain`] 取到空。
+    pub fn effects(&mut self) -> &mut EffectQueue {
+        &mut self.effects
+    }
+
+    /// 要画一帧的窗口（取走），追加到 `out`：一轮里请求多少次都合成一次。一次调用可能弄脏
+    /// 别的窗口（重载配置、换主题），所以前端每次派发完都取一次，对列出的每个窗口请求重画；
+    /// Swift 外壳由 kelp-ffi 给每个合成一个 `REQUEST_FRAME`（§3.6）。
+    pub fn take_frames_wanted(&self, out: &mut Vec<WindowId>) {
+        out.extend(
+            self.windows
+                .views()
+                .filter(|w| w.frame_wanted.take())
+                .map(|w| w.id),
+        );
+    }
+
+    /// 取走一个窗口"要画一帧"的标志，和 [`Session::take_frames_wanted`] 是同一个。Swift 外壳的
+    /// display link 画完一帧时用（`kelp_window_frame` 的返回值，macos-shell.md §3.5）：画这一帧
+    /// 时又要了下一帧（侧栏逐帧滑动、失败帧马上重试），就在下一个 vsync 接着画，不再发
+    /// `REQUEST_FRAME`。自己有节拍的（spinner、闪烁、退避后的重试）走 [`Session::tick`] 的定时。
+    pub fn take_frame_wanted(&self, win: WindowId) -> bool {
+        self.windows
+            .view(win)
+            .is_some_and(|w| w.frame_wanted.take())
+    }
+
+    /// `win` 的视图的 Services 和无障碍读的文字。前端在 [`Session::attach_window`] 之后把它交给
+    /// 自己的视图（view-ext）。窗口不在时是 None。
+    pub fn view_text(&self, win: WindowId) -> Option<Rc<ViewText>> {
+        self.windows.get(win).map(|w| w.view_text.clone())
+    }
+
+    /// 前端准备窗口时发现的问题（开发时才要看到），窗口出来后和配置问题一起提示。
+    pub fn note_problem(&mut self, problem: String) {
+        self.config_problems.push(problem);
+    }
+
+    /// winit 前端的菜单快照用：活动 tab 的内核（查有没有选区）。winit 只有一个窗口，取第一个；
+    /// Swift 外壳按窗口问（[`Session::menu_item`]），不用它。
+    pub fn active_core(&self) -> Option<SharedCore> {
+        let win = self.windows.first_id()?;
+        self.active_pane(win).map(|p| p.core().clone())
+    }
+}
+
+/// [`Session::start`] 里会在进程外留下东西的几步，`measuring` 时都不做：那时进程用 `exit`
+/// 结束，留下的东西没人清理；也不该动别的实例留下的文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StartSteps {
+    /// 建命令行工具目录（顺带清掉死掉的实例留下的）。只有 unix 上有。
+    #[cfg_attr(not(unix), allow(dead_code))]
+    bin_dir: bool,
+    /// 开 agent 用的 socket。
+    ipc: bool,
+    /// 清掉死掉的实例留下的粘贴图片。只有 unix 上有。
+    #[cfg_attr(not(unix), allow(dead_code))]
+    sweep_pastes: bool,
+}
+
+impl StartSteps {
+    fn new(measuring: bool) -> StartSteps {
+        let on = !measuring;
+        StartSteps {
+            bin_dir: on,
+            ipc: on,
+            sweep_pastes: on,
+        }
+    }
+}
+
+/// 一次要告诉用户的配置问题（[`Session::report_problems`]）。装不上的字体的说明在后台补在后面，
+/// 主题的问题在结束时接上（[`ProblemNotices::finish`]）。
+#[derive(Clone, Debug)]
+pub struct ProblemReport {
+    problems: Vec<String>,
+    /// 提示末尾的说明（[`STARTUP_CLOSING`]、[`KEPT_PREVIOUS`]）。
+    closing: Option<&'static str>,
+    kind: ReportKind,
+}
+
+/// 报告从哪里来，决定什么时候提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportKind {
+    /// 启动：有问题就提示。
+    Startup,
+    /// 重载：有新问题，或者是手动重载（`manual`）时才提示。
+    Reload { manual: bool },
+}
+
+impl ReportKind {
+    /// 还没提示的 `self` 被 `newer` 取代：新报告接着 `self` 该有的提示。被取代的是启动报告时
+    /// 按启动的规则；手动重载被自动重载取代时仍按手动。否则"启动后几秒内配置文件变了"、
+    /// "手动 Reload 后紧跟着一次自动重载"时，该有的提示会丢。
+    fn absorb(self, newer: ReportKind) -> ReportKind {
+        match (self, newer) {
+            (ReportKind::Startup, _) | (_, ReportKind::Startup) => ReportKind::Startup,
+            (ReportKind::Reload { manual: a }, ReportKind::Reload { manual: b }) => {
+                ReportKind::Reload { manual: a || b }
+            }
+        }
+    }
+}
+
+/// 配置问题的提示，Session 之外可测：
+/// - 每次报告 [`begin`](Self::begin) 拿一个代号，结束时只认最新的代号，旧的结果（后台算完
+///   得晚的）直接丢掉；
+/// - 被取代的报告还没提示时，它的种类并进新报告（[`ReportKind::absorb`]）；
+/// - 记下报过的问题（[`config::problem_keys`] 的口径，去掉结尾说明），重载时问题没变就不弹。
+#[derive(Debug)]
+struct ProblemNotices {
+    latest: u64,
+    /// 最新那次报告还没结束时，它（并过被取代的）的种类。
+    pending: Option<ReportKind>,
+    reported: Vec<String>,
+}
+
+impl ProblemNotices {
+    /// `reported`：启动前已经算报过的问题（读配置时发现的）。
+    fn new(reported: Vec<String>) -> Self {
+        ProblemNotices {
+            latest: 0,
+            pending: None,
+            reported,
+        }
+    }
+
+    /// 开始一次报告。之前还没结束的报告就此作废。
+    fn begin(&mut self, kind: ReportKind) -> Begun {
+        self.latest += 1;
+        let merged = match self.pending {
+            Some(earlier) => earlier.absorb(kind),
+            None => kind,
+        };
+        self.pending = Some(merged);
+        Begun {
+            generation: self.latest,
+            takes_over_startup: merged == ReportKind::Startup && kind != ReportKind::Startup,
+        }
+    }
+
+    /// 结束一次报告：接上现在的主题问题 `theme`，记下报过的问题。要提示时返回提示的正文；
+    /// 代号不是最新的（已经被取代）时什么也不做，返回 None。
+    fn finish(
+        &mut self,
+        generation: u64,
+        report: ProblemReport,
+        theme: &[String],
+    ) -> Option<String> {
+        if generation != self.latest {
+            return None;
+        }
+        let kind = self.pending.take()?;
+        let mut problems = report.problems;
+        problems.extend(theme.iter().cloned());
+        let keys = config::problem_keys(&problems);
+        let show = match kind {
+            ReportKind::Startup => !problems.is_empty(),
+            ReportKind::Reload { manual } => reload::should_report(&keys, &self.reported, manual),
+        };
+        // 要不要提示看并过的种类；记日志、截断看这次报告自己从哪里来：启动时读配置已经记过、
+        // 截断过，重载的问题要在这里做（取代了启动报告的重载也一样）。
+        if let ReportKind::Reload { .. } = report.kind {
+            config::cap(&mut problems);
+            for problem in &problems {
+                warn!("config: {}", crate::sanitize::clean(problem, 300));
+            }
+        }
+        self.reported = keys;
+        show.then(|| config_problem_detail(&problems, report.closing))
+    }
+
+    /// 系统换了明暗、主题重新选过：报过的问题里换掉主题那部分，下次重载才能和它比。
+    fn replace_theme(&mut self, old: &[String], new: &[String]) {
+        self.reported = reload::replace_theme_problems(
+            &self.reported,
+            &config::problem_keys(old),
+            &config::problem_keys(new),
+        );
+    }
+}
+
+/// [`ProblemNotices::begin`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Begun {
+    generation: u64,
+    /// 取代了还没结束的启动报告。启动报告里装不上的字体会随它作废，这次要带上。
+    takes_over_startup: bool,
+}
+
+impl Begun {
+    /// 这次报告要说明的装不上的字体。重载没换字体时自己没有这一项（`own` 为空）；取代了
+    /// 启动报告时，改用渲染器现在装不上的（`current`），否则启动时的字体问题就丢了。
+    fn missing_fonts(self, own: Vec<String>, current: impl FnOnce() -> Vec<String>) -> Vec<String> {
+        if self.takes_over_startup && own.is_empty() {
+            current()
+        } else {
+            own
+        }
+    }
+}
+
+/// 在后台线程上把装不上的字体的说明补进报告（[`Session::report_problems`]）。
+type FontJob = Box<dyn FnOnce() -> ProblemReport + Send>;
+
+/// 换字体的结果：换不上的问题，以及渲染器装不上的字体（说明在 [`Session::report_problems`] 里算）。
+#[derive(Debug, Default)]
+struct FontOutcome {
+    problems: Vec<String>,
+    missing: Vec<String>,
+}
+
+/// 前缀匹配时最多列几个族名。
+const MAX_HINTED_FAMILIES: usize = 3;
+
+const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
+const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
+
+const SETTINGS_NOT_APPLIED: &str = "Kelp couldn't apply some settings.";
+
+const MAX_SHOWN_PROBLEMS: usize = 8;
+const NERD_FONT_MISSING: &str =
+    "Some icons need a Nerd Font. Install one, or add one to font.fallback.";
+/// Cmd+= / Cmd+- 每次改多少 pt。
+const FONT_SIZE_STEP: f32 = 1.0;
+
+/// tab 右键菜单的一项要做的事。都作用在被点的 tab 上，不是活动 tab。New Tab 和 Duplicate
+/// tab 现在做的事一样（kelp-shell.md §10.6）：在被点的 tab 右边开新 tab，目录从它取。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuAction {
+    OpenAfter(TabId),
+    Rename(TabId),
+    Close(TabId),
+    CloseOthers(TabId),
+    /// Close Tabs to the Right（竖排时 below）。
+    CloseAfter(TabId),
+}
+
+/// 按键查过命令表以后怎么走（[`key_command`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCommand {
+    /// 交给 `Session::perform`。
+    Perform(Action),
+    /// 处理完了（或者吃掉），不交给程序。
+    Done,
+    /// 照普通按键交给内核编码。
+    Encode,
+}
+
+/// 新 tab（⌘T、New Tab、Duplicate Tab）的工作目录：来源 tab 的工作目录
+/// （[`Pane::working_dir`]），没有来源（第一个 tab）或者都读不到时用主目录。主目录也不在时
+/// 是 None（继承 Kelp 进程的）。
+fn new_tab_cwd(
+    source: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    source.or_else(|| home.filter(|p| p.is_dir()))
+}
+
+/// ⌘V 从剪贴板读到的内容（[`Session::paste`]）。Debug 里不带内容：可能是密码。
+enum Clip {
+    Text(String),
+    Paths(Vec<PathBuf>),
+    /// 有图片，到后台去读（[`Session::read_image_later`]）。
+    Image,
+    /// 这份剪贴板里的图片已经存过，是这个文件（[`paste::PasteStore::saved_for`]）。
+    #[cfg(unix)]
+    Saved(PathBuf),
+}
+
+/// 右键菜单是在哪里弹的（菜单项要作用在它上面，不一定是活动 tab）。
+#[derive(Clone, Debug)]
+enum ContextTarget {
+    Tab(TabId),
+    /// tab 栏的空白处。
+    TabBar,
+    /// 终端区域；`link` 是右键时指针下的链接。
+    Grid {
+        tab: TabId,
+        link: Option<Arc<str>>,
+    },
+}
+
+/// 一次就地改名（[`Session::begin_rename`]）。
+#[derive(Debug)]
+struct Renaming {
+    /// [`WindowEffect::BeginInlineEdit`] 的编号，结果按它认领。
+    id: u64,
+    tab: TabId,
+    /// 预填的标题。编辑期间程序可能改了标题，原样提交算不算起名字要和它比（[`keeps_program_title`]）。
+    prefill: String,
+    /// 输入框叠在哪（标题的矩形）。标题挪了位置就提交。
+    rect: Rect,
+    /// 已经让前端提交了，结果还在路上：标题照样不画，不再提交一次。
+    ending: bool,
+}
+
+/// tab 上的双击（重命名）、分隔线上的双击（等分）：同一个东西上两次按下，间隔不超过系统的
+/// 双击间隔，中间没有点过别处。
+#[derive(Debug)]
+struct DoublePress<K> {
+    last: Option<(K, Instant)>,
+}
+
+impl<K> Default for DoublePress<K> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<K: PartialEq> DoublePress<K> {
+    /// 在 `key`（tab、分隔线）上按下，返回这次是不是双击。三击不算第二次双击。
+    fn press(&mut self, key: K, now: Instant, interval: Duration) -> bool {
+        let double = self
+            .last
+            .as_ref()
+            .is_some_and(|(k, at)| *k == key && now.duration_since(*at) <= interval);
+        self.last = if double { None } else { Some((key, now)) };
+        double
+    }
+
+    /// 点了别处（终端、tab 栏空白、右键）。
+    fn interrupt(&mut self) {
+        self.last = None;
+    }
+}
+
+/// 渲染失败（surface 失效、超时）之后多久再画：前 3 次立即重试，之后 50 ms 起翻倍，最多 1 s。
+/// 成功画出一帧就清零。
+#[derive(Debug, Default)]
+struct FrameRetry {
+    failures: u32,
+    at: Option<Instant>,
+}
+
+impl FrameRetry {
+    const IMMEDIATE: u32 = 3;
+
+    /// 记一次失败。返回 true 表示马上重画；false 表示等 `at()` 到了再画。
+    fn failed(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures <= Self::IMMEDIATE {
+            self.at = None;
+            return true;
+        }
+        let exp = (self.failures - Self::IMMEDIATE - 1).min(5);
+        let delay = Duration::from_millis(50 << exp).min(Duration::from_secs(1));
+        self.at = Some(now + delay);
+        false
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.at = None;
+    }
+
+    fn at(&self) -> Option<Instant> {
+        self.at
+    }
+
+    /// 定时的重试到点了：清掉时间点，返回 true 表示该画了。
+    fn take_due(&mut self, now: Instant) -> bool {
+        if self.at.is_some_and(|t| t <= now) {
+            self.at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 一个 tab 显示的东西的版本（[`Session::tab_key`]）：编号、焦点 pane、标题版本、状态。
+type TabKey = (TabId, Option<PaneId>, u64, TabShown);
+
+/// 上次发给原生 tab 栏的内容（[`Session::sync_native_chrome`]）。
+#[derive(Debug, PartialEq)]
+struct NativeTabsKey {
+    tabs: Vec<TabKey>,
+    active: Option<TabId>,
+}
+
+/// tab 栏上次构建时的输入，变了才重建。
+#[derive(Debug, PartialEq)]
+struct TabBarKey {
+    tabs: Vec<TabKey>,
+    active: usize,
+    hovered: Option<Hit>,
+    /// tab 栏的矩形和给红绿灯让出的起点。
+    bar: (TabPlacement, Rect, f32, Option<Rect>),
+    scroll: f32,
+    /// 正在拖侧栏的分隔条（分隔线高亮）。
+    resizing_sidebar: bool,
+    /// 正在就地改名的 tab（不画它的标题）。
+    renaming: Option<TabId>,
+    /// 待收起（侧栏压暗、中间显示提示）。
+    collapsing_sidebar: bool,
+    /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
+    drag: Option<(usize, Option<Rect>)>,
+    /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
+    colors: UiColors,
+}
+
+/// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabShown {
+    status: Option<TabStatus>,
+    exited: bool,
+    bypass: bool,
+}
+
+/// 整个网格区域的网格和矩形，以及是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来
+/// 很多次 Resized，只记下最后一个，统一应用一次。分屏时每个 pane 的网格按它在布局里的矩形
+/// 算，所以区域的矩形变了（网格没变）也算变化，pane 树改了布局也要 [`invalidate`](Self::invalidate)。
+#[derive(Debug)]
+struct GridState {
+    current: GridSize,
+    area: Rect,
+    pending: bool,
+}
+
+impl GridState {
+    fn new(grid: GridSize, area: Rect) -> Self {
+        Self {
+            current: grid,
+            area,
+            pending: false,
+        }
+    }
+
+    fn current(&self) -> GridSize {
+        self.current
+    }
+
+    fn update(&mut self, grid: GridSize, area: Rect) {
+        if grid != self.current || area != self.area {
+            self.current = grid;
+            self.area = area;
+            self.pending = true;
+        }
+    }
+
+    /// 网格区域没变，但某个 tab 的布局变了（分屏、关 pane、拖分隔线、放大）。
+    fn invalidate(&mut self) {
+        self.pending = true;
+    }
+
+    /// 有待应用的网格就取走它，同一个变化只返回一次。
+    fn take_pending(&mut self) -> Option<GridSize> {
+        std::mem::take(&mut self.pending).then_some(self.current)
+    }
+}
+
+impl View {
+    /// 按现在的网格区域和格子大小重算整个区域的网格，返回它。变了的话下一帧 resize pane。
+    fn sync_grid(&mut self) -> GridSize {
+        let grid = self.renderer.grid_size_for(self.chrome.grid);
+        self.grid.update(grid, self.chrome.grid);
+        grid
+    }
+
+    /// 要画一帧（[`Session::redraw`]）：被遮挡、GPU 设备丢了时不画。返回要没要。
+    fn request_frame(&self) -> bool {
+        let wanted = !self.occluded && !self.gpu.lost();
+        if wanted {
+            self.frame_wanted.set(true);
+        }
+        wanted
+    }
+}
+
+/// 活动 tab 里一个 pane 的几何：布局里的矩形（逻辑 pt）、第一个格子左上角在窗口里的物理
+/// 像素、格子大小和网格（和 `apply_pending_grid` 按同一个矩形算）。鼠标按它换算格子。
+#[derive(Debug, Clone, Copy)]
+struct PaneGeom {
+    id: PaneId,
+    rect: Rect,
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+}
+
+impl PaneGeom {
+    fn new(w: &View, id: PaneId, rect: Rect) -> Self {
+        let m = w.renderer.cell_metrics();
+        PaneGeom {
+            id,
+            rect,
+            origin: w.renderer.grid_origin_for(rect),
+            cell: (m.cell_w, m.cell_h),
+            grid: w.renderer.grid_size_for(rect),
+        }
+    }
+}
+
+/// 正在拖的分隔线。拖动期间 tab 的树不变（关 pane 时结束拖动，见 `close_pane`），编号一直有效。
+#[derive(Debug, Clone, Copy)]
+struct SplitDrag {
+    tab: TabId,
+    divider: DividerId,
+    axis: Axis,
+}
+
+/// 用户看得到 tab 里的这个 pane：画出来了（放大时只有放大的那个）。
+fn shown(tree: &PaneTree, id: PaneId) -> bool {
+    !tree.zoomed() || tree.focused() == id
+}
+
+/// 分屏后一个 pane 至少要放下这么多列、行（splits.md §1）。
+const MIN_PANE_COLUMNS: u16 = 10;
+const MIN_PANE_ROWS: u16 = 3;
+/// 分隔线的粗细（逻辑 pt，splits.md §3）。
+const SPLIT_DIVIDER: f32 = 1.0;
+
+/// 窗口现在的 pane 布局参数：整个网格区域、分隔线和 pane 的最小尺寸。
+fn layout_params(w: &View) -> LayoutParams {
+    let m = w.renderer.cell_metrics();
+    LayoutParams {
+        area: w.chrome.grid,
+        scale: w.scale as f32,
+        divider: SPLIT_DIVIDER,
+        min: pane_min((m.cell_w, m.cell_h), w.scale),
+    }
+}
+
+/// pane 的最小尺寸（逻辑 pt）：[`MIN_PANE_COLUMNS`] 列 × [`MIN_PANE_ROWS`] 行加上两边的留白。
+/// 按物理像素算，和 `Renderer::grid_size_for` 的取整一致：留白先四舍五入成整像素，所以
+/// 布局给到这么大时一定放得下这么多格。
+fn pane_min(cell: (u16, u16), scale: f64) -> (f32, f32) {
+    let pad = (f64::from(kelp_render::DEFAULT_PADDING) * scale).round();
+    let side =
+        |count: u16, cell: u16| ((f64::from(count) * f64::from(cell) + 2.0 * pad) / scale) as f32;
+    (side(MIN_PANE_COLUMNS, cell.0), side(MIN_PANE_ROWS, cell.1))
+}
+
+/// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
+/// 换字体、字号之后 `relayout_if_changed` 会跟着重排。侧栏的宽度和折叠用 `sidebar`
+/// （拖出来的、状态文件里的），不直接用配置的 `sidebar_width`。
+fn chrome_input(
+    titlebar: &TitlebarMetrics,
+    scale: f64,
+    renderer: &Renderer,
+    config: &WindowConfig,
+    sidebar: SidebarState,
+) -> ChromeInput {
+    let buttons = titlebar
+        .buttons
+        .map(|b| Rect::new(b.x as f32, b.y as f32, b.w as f32, b.h as f32));
+    let window_rect = renderer.window_rect();
+    let cell_w = f32::from(renderer.cell_metrics().cell_w) / scale as f32;
+    let padding = kelp_render::DEFAULT_PADDING;
+    ChromeInput {
+        width: window_rect.w,
+        height: window_rect.h,
+        placement: config.tab_position,
+        titlebar_height: titlebar.height as f32,
+        fullscreen: titlebar.fullscreen,
+        buttons,
+        sidebar_width: sidebar.width,
+        sidebar_collapsed: sidebar.collapsed,
+        min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
+    }
+}
+
+/// 侧栏一帧最多移多远（逻辑 pt）：滑动是三次 ease-out，起点的速度是平均速度的 3 倍；侧栏最宽
+/// [`chrome::MAX_SIDEBAR`]（400），一次滑完 [`crate::sidebar_anim::DURATION`]（200 ms），60 Hz 时一帧
+/// 最多 3 × 400 ÷ 12 = 100。拖分隔条跟着指针，一般比这慢。
+const GLASS_MARGIN: f32 = 100.0;
+
+/// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。不透明度用渲染器
+/// 实际画出来的（kelp-render.md §7.6）。
+/// 窗口背景和上次发的不同时才发。一帧之内 0.5 → 1 → 0.5 时 1 还没发出去（等着晚一帧切），
+/// 回到 0.5 不用再发一次。
+fn send_background(effects: &mut EffectQueue, w: &mut View) {
+    let now = background_of(&w.renderer);
+    if now != w.sent_background {
+        w.sent_background = now;
+        effects.push_window(w.id, window_background(&w.renderer));
+    }
+}
+
+/// 按 `mode` 排窗口里的各区域：Native 时网格铺满 view。
+fn layout_chrome(mode: ChromeMode, input: &ChromeInput) -> Chrome {
+    match mode {
+        ChromeMode::Drawn => chrome::layout(input),
+        ChromeMode::Native => chrome::native_layout(input),
+    }
+}
+
+fn tab_layout(w: &View, count: usize, active: usize) -> tabbar::Layout {
+    tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
+}
+
+/// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`Session::sync_tab_scroll`]）时，
+/// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
+fn tab_scroll(w: &View, count: usize, active: usize) -> f32 {
+    if revealed(w, count, active) {
+        w.tab_scroll
+    } else {
+        tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
+    }
+}
+
+/// 和 [`cell_at`] 一样，但指针在网格外（留白、窗口边上）时贴到最近的格子上；同时给出相对
+/// 网格原点的物理像素（SGR-Pixels 用）。滚轮上报和拖动选区要一个落在网格里的点。
+fn cell_clamped(
+    pos: (f64, f64),
+    origin: (u32, u32),
+    cell: (u16, u16),
+    grid: GridSize,
+) -> (ViewPoint, (u32, u32)) {
+    let x = (pos.0 - f64::from(origin.0)).max(0.0);
+    let y = (pos.1 - f64::from(origin.1)).max(0.0);
+    let index = |v: f64, size: u16, count: u16| {
+        let i = if size == 0 { 0.0 } else { v / f64::from(size) };
+        (i as u32).min(u32::from(count.saturating_sub(1))) as u16
+    };
+    (
+        ViewPoint {
+            row: index(y, cell.1, grid.rows),
+            col: index(x, cell.0, grid.cols),
+        },
+        (x as u32, y as u32),
+    )
+}
+
+/// Cmd+点击一个 OSC 8 链接时怎么处理。链接显示的文字和真实 URI 可以完全不同（显示成
+/// https，实际指向 `file:///…/X.app`），所以只按真实 URI 判断。
+#[derive(Debug, PartialEq, Eq)]
+enum LinkAction {
+    /// 不带 userinfo 的 http、https：直接交给浏览器。
+    Open,
+    /// 本机的 `file:` URI：只在 Finder 里显示，不打开，免得点一下就运行了 `.app` 或 `.command`。
+    Reveal(std::path::PathBuf),
+    /// 先弹确认框：其他合法的 scheme，或者 `https://github.com@evil.example/` 这种在 host 前面
+    /// 塞了 userinfo、看起来像别的网站的地址。
+    Confirm { scheme: String },
+    /// 解析不了的 URI，或者别的机器上的 `file:`。
+    Refuse,
+}
+
+/// `//` 之后、路径之前的部分。
+#[derive(Debug, PartialEq, Eq)]
+struct Authority<'a> {
+    userinfo: Option<&'a str>,
+    host: &'a str,
+}
+
+/// 要先问的（[`LinkAction::Confirm`]）问过以后再打开，其余的当场处理。
+fn launch_link(uri: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // 下面每种情况传给 open 的参数都以 scheme 或 `/` 开头，不会被当成命令行选项。
+    let result = match link_action(uri) {
+        LinkAction::Open => std::process::Command::new(opener).arg(uri).spawn(),
+        LinkAction::Reveal(path) if cfg!(target_os = "macos") => std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn(),
+        LinkAction::Reveal(_) => {
+            warn!(
+                "revealing file links is only supported on macOS: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
+            return;
+        }
+        // 调用方已经问过了（[`Session::open_link`]）。
+        LinkAction::Confirm { .. } => std::process::Command::new(opener).arg(uri).spawn(),
+        LinkAction::Refuse => {
+            warn!(
+                "refused to open link: {}",
+                crate::sanitize::uri_for_log(uri)
+            );
+            return;
+        }
+    };
+    if let Err(err) = result {
+        warn!(
+            "failed to open {}: {err}",
+            crate::sanitize::uri_for_log(uri)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+mod a11y;
+mod agents;
+mod clipboard;
+mod config_apply;
+mod dialogs;
+mod events;
+mod grid_mouse;
+mod input;
+mod lifecycle;
+mod menus;
+mod native_tabs;
+mod pointer;
+mod render;
+mod sidebar;
+mod tabs;
+#[cfg(test)]
+use self::clipboard::*;
+use self::config_apply::*;
+#[cfg(test)]
+use self::dialogs::*;
+#[cfg(test)]
+use self::events::*;
+#[cfg(test)]
+use self::grid_mouse::*;
+#[cfg(test)]
+use self::input::*;
+use self::lifecycle::*;
+use self::menus::*;
+#[cfg(test)]
+use self::native_tabs::*;
+use self::pointer::*;
+use self::render::*;
+#[cfg(test)]
+use self::tabs::*;

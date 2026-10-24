@@ -26,6 +26,9 @@ use std::{env, ptr};
 use libc::{F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY, c_int, fcntl};
 // Kelp: `warn` for children that ignore the hangup.
 use log::{error, warn};
+// Kelp: for `ExitWatch`, whose kqueue code is macOS only.
+#[cfg(target_os = "macos")]
+use log::debug;
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::openpty;
 use rustix_openpty::rustix::termios::Winsize;
@@ -130,7 +133,7 @@ impl Pty {
     ///
     /// 用 dup 而不是裸 fd 号：PTY 线程退出、原 fd 关掉后，fd 号可能被复用成别的文件。
     ///
-    /// 持有者（目前只有 kelp-app 的 `Pane`）不能比 `Pty` 活得久太多：master 的最后一个 fd
+    /// 持有者（目前只有 kelp-appcore 的 `Pane`）不能比 `Pty` 活得久太多：master 的最后一个 fd
     /// 关掉时内核才会挂断终端（给前台进程组发 SIGHUP、读 tty 的进程拿到 EOF）。`Drop for Pty`
     /// 关掉自己那份之后，只要 dup 还开着，挂断就会推迟，shell 可能一直不退，PTY 线程也就卡在
     /// wait 上。`Pane` 关 tab 时在主线程上和 `Pty` 差不多同时 drop，所以没有问题。
@@ -392,8 +395,117 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
 /// Kelp: 挂断之后等子进程自己退出的时间，过了就记一条 warn 再接着等。
 const HANGUP_GRACE: Duration = Duration::from_secs(1);
 
-/// Kelp: 关掉 master 以后过了这么久子进程还在，就对进程组再发一次 SIGHUP，见 `Drop for Pty`。
+/// Kelp: 关掉 master 以后子进程还在，宽限期里每隔这么久对进程组再发一次 SIGHUP，见
+/// `Drop for Pty`。
 const HANGUP_RESEND: Duration = Duration::from_millis(100);
+
+/// Kelp: 宽限期过了以后补发的间隔从 `HANGUP_RESEND` 起每次翻倍，最长这么久。
+const HANGUP_RESEND_MAX: Duration = Duration::from_secs(1);
+
+/// Kelp: [`ExitWatch`] 用不了 kqueue 时，宽限期里按这个间隔看子进程退出没有。
+const HANGUP_POLL: Duration = Duration::from_millis(10);
+
+/// Kelp: 子进程开始退出以后，[`ExitWatch`] 按 1 ms 轮询最多这么久，之后退回调用方给的间隔。
+/// 正常 1–2 ms 就能收尸；卡在退出途中的（比如等 tty 的输出排空）不能让 PTY 线程每秒空转
+/// 1000 次。
+const EXITING_FAST_POLL: Duration = Duration::from_millis(50);
+
+/// Kelp: 等子进程退出。macOS 上用 kqueue 的 `EVFILT_PROC`/`NOTE_EXIT`，子进程一退出就醒；原来
+/// 按 [`HANGUP_POLL`] 轮询，每次 drop 平均多等 10 ms 左右。login 是 root 的 setuid 程序，实测
+/// 照样能注册。注册不了（建不出 kqueue、子进程已经退出）时退回轮询。
+struct ExitWatch {
+    #[cfg(target_os = "macos")]
+    kq: Option<OwnedFd>,
+    /// 什么时候知道子进程在退出：收到退出事件，或者登记时它已经在退出。之后还收不到尸的话
+    /// 按 1 ms 轮询，最多 [`EXITING_FAST_POLL`]。
+    exited: Option<Instant>,
+}
+
+impl ExitWatch {
+    fn polling() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            kq: None,
+            exited: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new(pid: u32) -> Self {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: kqueue 没有前置条件，返回的 fd 归这里所有。
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
+            debug!("kqueue failed ({}); polling for child {pid}", Error::last_os_error());
+            return Self::polling();
+        }
+        // SAFETY: 刚建出来的 fd，没有别人持有。
+        let kq = unsafe { OwnedFd::from_raw_fd(fd) };
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: ptr::null_mut(),
+        };
+        // SAFETY: 只登记一个事件，不取事件，不用超时。
+        let r = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, ptr::null_mut(), 0, ptr::null()) };
+        if r < 0 {
+            let err = Error::last_os_error();
+            // ESRCH：子进程已经在退出（实测挂断以后不到 1 ms 就会这样），但还不一定能收尸，按
+            // 1 ms 轮询，不按 `HANGUP_POLL`。
+            let exiting = err.raw_os_error() == Some(libc::ESRCH);
+            if !exiting {
+                debug!("could not watch child {pid} ({err}); polling");
+            }
+            return Self {
+                kq: None,
+                exited: exiting.then(Instant::now),
+            };
+        }
+        Self {
+            kq: Some(kq),
+            exited: None,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn new(_pid: u32) -> Self {
+        Self::polling()
+    }
+
+    /// 最多等 `limit`，子进程退出就提前返回；轮询时最多睡 `poll`。返回以后由调用方 `try_wait`。
+    fn wait(&mut self, limit: Duration, poll: Duration) {
+        #[cfg(target_os = "macos")]
+        if let Some(kq) = &self.kq {
+            let timeout = libc::timespec {
+                tv_sec: limit.as_secs() as libc::time_t,
+                tv_nsec: limit.subsec_nanos() as libc::c_long,
+            };
+            let mut event = MaybeUninit::<libc::kevent>::uninit();
+            // SAFETY: 最多写一个事件到 `event`，不登记新的。
+            let n = unsafe {
+                libc::kevent(kq.as_raw_fd(), ptr::null(), 0, event.as_mut_ptr(), 1, &timeout)
+            };
+            if n > 0 {
+                self.kq = None;
+                self.exited = Some(Instant::now());
+            } else if n < 0 && Error::last_os_error().kind() != ErrorKind::Interrupted {
+                // 别的错误每次都会立刻返回，调用方会空转；改成轮询。
+                debug!("kevent failed ({}); polling", Error::last_os_error());
+                self.kq = None;
+            }
+            return;
+        }
+        let nap = match self.exited {
+            Some(at) if at.elapsed() < EXITING_FAST_POLL => Duration::from_millis(1),
+            _ => poll,
+        };
+        std::thread::sleep(limit.min(nap));
+    }
+}
 
 // Kelp: drop 会先对子进程的进程组发 SIGHUP、关掉 master，再阻塞 `wait()` 到子进程退出。子进程
 // 忽略 SIGHUP、又不读写 tty 时会一直卡住，所以 `Pty` 只能在 PTY 线程里 drop，绝不能在主线程（见
@@ -406,6 +518,19 @@ const HANGUP_RESEND: Duration = Duration::from_millis(100);
 // 发，给 login 时 24 次、给进程组时 22 次留下 login 和 zsh；过 `HANGUP_RESEND` 再发一次，0 次。
 // 补发只给 login 也是 0 次（【推断】login 把 SIGHUP 转给了 zsh），这里仍发给进程组（setsid 之后
 // 组号就是子进程的 pid），不靠 login 的这个行为；组里的进程本来也会收到挂断的 SIGHUP。
+//
+// 只补发一次不够：机器忙的时候 login 可能过了 100 ms 才 fork 出 zsh，两次 SIGHUP 都早于 zsh
+// 出生（2026-10-23 测试留下的孤儿：zsh 停在 `zsh -fc exec …`，还在 login 的进程组里，状态 S）。
+// 所以子进程还活着就一直补发：宽限期里每 `HANGUP_RESEND` 一次，之后间隔翻倍到
+// `HANGUP_RESEND_MAX`。zsh 什么时候出生都会收到。login 是 root，对组发信号时它那份是 EPERM，
+// 组里的 zsh 照样收到。子进程正常几毫秒就退出，第一轮 `try_wait` 就返回，关 tab 不会变慢；忽略
+// SIGHUP 的程序重复收到也没有作用，不发 SIGKILL。只在 `try_wait` 说子进程还活着时发：没收尸之前
+// 它的 pid 和组号都占着，不会发给别人。
+//
+// app 退出时，kelp-appcore 的 `Session::shutdown` 用 `crate::io::PtyTracker` 等 PTY 线程，最多
+// `PTY_EXIT_WAIT`（300 ms），到期不杀。还在补发的线程跟着进程一起没了，那之后才出生的 zsh 仍会
+// 成为孤儿。【推断】补发在关 master 之后 100、200、300 ms，300 ms 那次多半已经过了等待的期限，
+// 所以退出时大约只能盖住关 master 之后 200 ms 内出生的 zsh。
 impl Drop for Pty {
     fn drop(&mut self) {
         // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。
@@ -429,26 +554,49 @@ impl Drop for Pty {
         // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
         unsafe { ManuallyDrop::drop(&mut self.file) };
 
+        // Kelp: 子进程还活着就一直补发 SIGHUP（见上面 `HANGUP_RESEND` 那段注释），不再阻塞
+        // `wait()`：晚出生的 zsh 在宽限期以后也能收到。不发 SIGKILL：忽略 SIGHUP 是子进程自己的
+        // 选择（比如 `trap '' HUP`）。
         let closed = Instant::now();
-        let mut resent = false;
-        while closed.elapsed() < HANGUP_GRACE {
+        // Kelp: 在循环第一次 `try_wait` 之前登记：之后才退出的也会有事件，之前已经退出的由
+        // `try_wait` 发现。已经收过尸的不登记，pid 可能已经是别人的。
+        let mut exit = if reaped {
+            ExitWatch::polling()
+        } else {
+            ExitWatch::new(self.child.id())
+        };
+        let mut next_hangup = HANGUP_RESEND;
+        let mut every = HANGUP_RESEND;
+        let mut warned = false;
+        loop {
             match self.child.try_wait() {
-                Ok(None) => {
-                    if !resent && closed.elapsed() >= HANGUP_RESEND {
-                        resent = true;
-                        hang_up();
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                },
+                Ok(None) => {},
                 _ => return,
             }
+            let waited = closed.elapsed();
+            if waited >= next_hangup {
+                hang_up();
+                if waited >= HANGUP_GRACE {
+                    every = (every * 2).min(HANGUP_RESEND_MAX);
+                }
+                next_hangup = waited + every;
+            }
+            if !warned && waited >= HANGUP_GRACE {
+                warned = true;
+                warn!(
+                    "child {} ignored the hangup; its PTY thread waits until it exits",
+                    self.child.id()
+                );
+            }
+            // Kelp: 等到下一次补发；子进程退出就提前醒。轮询时宽限期里每 `HANGUP_POLL` 看一次。
+            let until_hangup = next_hangup.saturating_sub(waited);
+            let poll = if waited < HANGUP_GRACE {
+                HANGUP_POLL
+            } else {
+                until_hangup
+            };
+            exit.wait(until_hangup, poll);
         }
-        // 不发 SIGKILL：忽略 SIGHUP 是子进程自己的选择（比如 `trap '' HUP`）。
-        warn!(
-            "child {} ignored the hangup; its PTY thread waits until it exits",
-            self.child.id()
-        );
-        let _ = self.child.wait();
     }
 }
 
@@ -577,4 +725,59 @@ unsafe fn set_nonblocking(fd: c_int) {
 fn test_get_pw_entry() {
     let mut buf: [i8; 1024] = [0; 1024];
     let _pw = get_pw_entry(&mut buf).unwrap();
+}
+
+// Kelp: `ExitWatch` 用 kqueue 时，子进程一退出就醒，不睡满 `limit`。
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_watch_wakes_when_the_child_exits() {
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut exit = ExitWatch::new(child.id());
+    assert!(exit.kq.is_some(), "could not watch a live child");
+    child.kill().unwrap();
+    let started = Instant::now();
+    exit.wait(Duration::from_secs(5), Duration::from_secs(5));
+    let took = started.elapsed();
+    child.wait().unwrap();
+    assert!(took < Duration::from_secs(2), "woke after {took:?}");
+}
+
+// Kelp: 登记时子进程已经不在了（ESRCH）：不按传进来的间隔睡，按 1 ms 轮询。这里用的是已经
+// 收过尸的 pid（它一定不在了），代替"挂断以后正在退出、还收不到尸"的那一刻：那一刻很短，测试
+// 里抓不稳，两种情况登记时都是 ESRCH。之后过了 `EXITING_FAST_POLL` 退回传进来的间隔。
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_watch_polls_quickly_for_a_child_that_is_gone() {
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut exit = ExitWatch::new(child.id());
+    assert!(exit.kq.is_none() && exit.exited.is_some());
+    let started = Instant::now();
+    exit.wait(Duration::from_secs(5), Duration::from_secs(5));
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "slept {took:?}");
+
+    exit.exited = Some(Instant::now() - EXITING_FAST_POLL - Duration::from_millis(10));
+    let started = Instant::now();
+    exit.wait(Duration::from_secs(5), Duration::from_millis(300));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(250), "still polling fast after {took:?}");
+}
+
+// Kelp: 收到退出事件以后还收不到尸（这里故意不收）：不再等 kqueue（事件只来一次，再等就睡满
+// `limit`），按 1 ms 轮询。
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_watch_polls_quickly_after_the_exit_event() {
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let mut exit = ExitWatch::new(child.id());
+    child.kill().unwrap();
+    exit.wait(Duration::from_secs(5), Duration::from_secs(5));
+    assert!(exit.exited.is_some(), "no exit event");
+    let started = Instant::now();
+    exit.wait(Duration::from_secs(5), Duration::from_secs(5));
+    let took = started.elapsed();
+    child.wait().unwrap();
+    assert!(took < Duration::from_secs(2), "slept {took:?}");
 }

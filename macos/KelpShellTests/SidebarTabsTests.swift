@@ -57,7 +57,8 @@ final class SidebarTabsTests: XCTestCase {
         sidebar.table.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarTabCell
     }
 
-    /// 一行一个 tab：标题、状态图标和 tooltip、退出的淡色、VoiceOver 的 label 和 value；活动 tab 是选中行。
+    /// 一行一个 tab：标题、状态图标和 tooltip、退出的淡色、VoiceOver 的角色和 label（标题接上状态）；
+    /// 活动 tab 是选中行。
     /// 按快照设选中行不算用户点的，不调 select。
     func testShowsTheSnapshot() throws {
         show(three)
@@ -69,6 +70,7 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(zsh.title.stringValue, "zsh")
         XCTAssertTrue(zsh.icon.isHidden)
         XCTAssertEqual(zsh.title.textColor, .labelColor)
+        XCTAssertEqual(zsh.accessibilityRole(), .cell)
         XCTAssertEqual(zsh.accessibilityLabel(), "zsh")
         XCTAssertNil(zsh.accessibilityValue() as? String)
 
@@ -77,14 +79,40 @@ final class SidebarTabsTests: XCTestCase {
         XCTAssertEqual(claude.icon.status, .working)
         XCTAssertEqual(claude.icon.toolTip, "Working\nPermissions bypassed")
         XCTAssertNil(claude.toolTip, "the tooltip sits on the icon only")
-        XCTAssertEqual(claude.accessibilityLabel(), "claude")
-        XCTAssertEqual(claude.accessibilityValue() as? String, "Working\nPermissions bypassed")
+        XCTAssertEqual(claude.accessibilityLabel(), "claude, Working, Permissions bypassed")
+        XCTAssertNil(claude.accessibilityValue() as? String)
         XCTAssertEqual(claude.close.accessibilityLabel(), "Close Tab")
         XCTAssertEqual(claude.close.toolTip, "Close Tab")
 
         let old = try XCTUnwrap(cell(2))
         XCTAssertEqual(old.title.textColor, .tertiaryLabelColor)
         XCTAssertEqual(old.icon.status, .error)
+    }
+
+    /// VoiceOver：每格有 "Close Tab" 动作，关的是这一格现在的 tab。同一个 tab 的状态变了发
+    /// .titleChanged；格子拿去给别的 tab 用时不发。
+    func testVoiceOverClosesAndRetitles() throws {
+        let posts = Posts()
+        defer { posts.restore() }
+        show(three)
+        let claude = try XCTUnwrap(cell(1))
+        let close = try XCTUnwrap(claude.accessibilityCustomActions()?.first)
+        XCTAssertEqual(close.name, "Close Tab")
+        XCTAssertTrue(close.handler?() ?? false)
+        XCTAssertEqual(calls, ["close 7"])
+
+        var blocked = three
+        blocked.tabs[1].status = .blocked
+        blocked.tabs[1].tooltip = "Waiting for you"
+        show(blocked)
+        XCTAssertTrue(cell(1) === claude)
+        XCTAssertEqual(claude.accessibilityLabel(), "claude, Waiting for you")
+        XCTAssertEqual(posts.titleChanges(claude), 1)
+
+        // 重建列表时表格不一定复用格子（实测 reloadData 以后拿到的是新的），直接给格子换 tab。
+        claude.tab = TabItem(id: 8, title: "vim")
+        XCTAssertEqual(claude.accessibilityLabel(), "vim")
+        XCTAssertEqual(posts.titleChanges(claude), 1, "a reused cell is not a retitle")
     }
 
     /// 整份替换，按 id 对比：id 和顺序没变时只重载变了的行（working 的那一行不重来）；变了就整个
@@ -157,6 +185,148 @@ final class SidebarTabsTests: XCTestCase {
         table.otherMouseDown(with: try middle(.otherMouseDown, row: 2))
         table.otherMouseUp(with: try middle(.otherMouseUp, row: 0))
         XCTAssertEqual(calls, ["close 5", "close 9"])
+    }
+
+    /// 第 row 行中间（row 为 nil 时在最后一行下面的空白处）的鼠标事件。
+    func click(_ type: NSEvent.EventType, row: Int?, flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        let table = sidebar.table
+        let rect = row.map { table.rect(ofRow: $0) } ?? table.rect(ofRow: table.numberOfRows - 1).offsetBy(dx: 0, dy: 100)
+        return NSEvent.mouseEvent(
+            with: type, location: table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil),
+            modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    /// 右键和 Ctrl+点击一行：kelp_tab_context_menu，带表格和按下的点，不改选中行；空白处是
+    /// kelp_tab_bar_context_menu。
+    func testRightClicksAskForMenus() throws {
+        var menus: [String] = []
+        let table = sidebar.table
+        sidebar.actions.contextMenu = { id, view, point in
+            menus.append("tab \(id)")
+            XCTAssertTrue(view === table)
+            XCTAssertEqual(table.row(at: point), 2)
+        }
+        sidebar.actions.barContextMenu = { view, point in
+            menus.append("bar")
+            XCTAssertTrue(view === table)
+            XCTAssertEqual(table.row(at: point), -1)
+        }
+        show(three)
+        table.rightMouseDown(with: click(.rightMouseDown, row: 2))
+        table.mouseDown(with: click(.leftMouseDown, row: 2, flags: .control))
+        table.rightMouseDown(with: click(.rightMouseDown, row: nil))
+        table.mouseDown(with: click(.leftMouseDown, row: nil, flags: .control))
+        XCTAssertEqual(menus, ["tab 9", "tab 9", "bar", "bar"])
+        XCTAssertEqual(table.selectedRow, 1)
+        XCTAssertEqual(calls, [])
+    }
+
+    func key(_ chars: String, _ code: UInt16) {
+        window.sendEvent(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: chars,
+                charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+    }
+
+    /// 正在改名的输入框（叠在表格上）。
+    var field: NSTextField? { sidebar.table.subviews.compactMap { $0 as? NSTextField }.first }
+
+    /// 改名（双击一行、BEGIN_TAB_RENAME）：输入框叠在那一行的标题上，预填标题，标题藏起来；Return
+    /// 提交给 kelp_tab_rename，带预填的标题；Esc 不调。【实测】不显示的窗口里合成的按下不跑表格的
+    /// 跟踪循环（testSelectingARowKeepsTheKeyboardInTheTerminal），双击只看 doubleAction 接上了。
+    func testRenamingARow() throws {
+        var renames: [String] = []
+        sidebar.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(three)
+        let table = sidebar.table
+        XCTAssertTrue(table.target === sidebar)
+        XCTAssertNotNil(table.doubleAction)
+
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        XCTAssertEqual(input.stringValue, "claude")
+        XCTAssertEqual(input.accessibilityLabel(), "Tab Name")
+        let row = table.rect(ofRow: 1)
+        XCTAssertEqual(input.frame.midY, row.midY, accuracy: 1)
+        let claude = try XCTUnwrap(cell(1))
+        XCTAssertTrue(claude.title.isHidden)
+        XCTAssertFalse(try XCTUnwrap(cell(0)).title.isHidden)
+        // 输入框的左右在标题的左边和 × 的左边之间。
+        let title = claude.convert(claude.title.frame, to: table)
+        let close = claude.convert(claude.close.frame, to: table)
+        XCTAssertLessThan(input.frame.minX, title.minX)
+        XCTAssertLessThan(input.frame.maxX, close.maxX)
+
+        key("x", 7)
+        key("\r", 36)
+        XCTAssertEqual(renames, ["7 x claude"])
+        XCTAssertNil(field)
+        XCTAssertFalse(claude.title.isHidden)
+
+        sidebar.beginRename(5)
+        XCTAssertNotNil(field)
+        key("\u{1b}", 53)
+        XCTAssertEqual(renames, ["7 x claude"], "escape does not rename")
+        XCTAssertNil(field)
+        sidebar.beginRename(42)
+        XCTAssertNil(field)
+    }
+
+    /// 双击一行（doubleAction 带 clickedRow 调到 renameRow）：那一行开始改名；空白处（-1）和越界的
+    /// 行不开始。
+    func testDoubleClickingARowRenamesIt() {
+        show(three)
+        sidebar.renameRow(-1)
+        sidebar.renameRow(3)
+        XCTAssertNil(sidebar.rename.id)
+        sidebar.renameRow(2)
+        XCTAssertEqual(sidebar.rename.id, 9)
+        XCTAssertEqual(field?.stringValue, "old")
+    }
+
+    /// 侧栏变宽：输入框的右边跟着 × 走。
+    func testTheFieldFollowsTheSidebarWidth() throws {
+        show(three)
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        let narrow = input.frame.maxX
+        window.setContentSize(NSSize(width: 360, height: 300))
+        window.layoutIfNeeded()
+        let claude = try XCTUnwrap(cell(1))
+        let close = claude.convert(claude.close.frame, to: sidebar.table)
+        XCTAssertEqual(input.frame.maxX - narrow, 140, accuracy: 1)
+        XCTAssertLessThan(input.frame.maxX, close.maxX)
+    }
+
+    /// 编辑中：那个 tab 没了就取消（不调）；活动 tab 换了就提交；行挪了输入框跟着走。
+    func testTheSnapshotEndsARename() throws {
+        var renames: [String] = []
+        sidebar.actions.rename = { renames.append("\($0) \($1) \($2)") }
+        show(three)
+        sidebar.beginRename(9)
+        var gone = three
+        gone.tabs.removeLast()
+        show(gone)
+        XCTAssertNil(field)
+        XCTAssertEqual(renames, [])
+        XCTAssertNil(sidebar.rename.id)
+
+        sidebar.beginRename(7)
+        let input = try XCTUnwrap(field)
+        var moved = three
+        moved.tabs.removeFirst()
+        show(moved)
+        XCTAssertTrue(input.superview === sidebar.table)
+        XCTAssertEqual(input.frame.midY, sidebar.table.rect(ofRow: 0).midY, accuracy: 1)
+        XCTAssertTrue(try XCTUnwrap(cell(0)).title.isHidden)
+        XCTAssertFalse(try XCTUnwrap(cell(1)).title.isHidden)
+        moved.active = 9
+        show(moved)
+        XCTAssertNil(field)
+        XCTAssertEqual(renames, ["7 claude claude"])
+        XCTAssertFalse(try XCTUnwrap(cell(0)).title.isHidden)
     }
 
     /// 中键按下以后、松开之前列表变了：按 tab 算，不按行号。在第 2 行（id 3）按下，前面的 id 1 关掉了：
@@ -298,8 +468,8 @@ final class SidebarChromeTests: XCTestCase {
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         controller = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
-        chrome = try XCTUnwrap(controller.chromeController)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
+        chrome = controller.chromeController
         controller.tabActions = TabActions(
             select: { [unowned self] in calls.append("select \($0)") },
             close: { [unowned self] in calls.append("close \($0)") },
@@ -386,14 +556,14 @@ final class SidebarChromeTests: XCTestCase {
         weak var weakSpinner: NSProgressIndicator?
         try autoreleasepool {
             let other = TerminalWindowController(
-                contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+                contentSize: NSSize(width: 800, height: 400), runtime: nil)
             var effect = kelp_effect_s()
             effect.tag = KELP_EFFECT_TAB_LAYOUT_CHANGED.rawValue
             effect.data.tab_layout = kelp_tab_layout_s(
                 position: UInt8(KELP_TAB_POSITION_LEFT.rawValue), collapsed: false, sidebar_glass: true,
                 width: 220, min_width: 140, max_width: 400)
             XCTAssertTrue(other.handle(effect: effect))
-            let chrome = try XCTUnwrap(other.chromeController)
+            let chrome = other.chromeController
             chrome.showTabs(
                 TabSnapshot(active: 1, tabs: [TabItem(id: 1, title: "claude", status: .working)]))
             other.window.layoutIfNeeded()

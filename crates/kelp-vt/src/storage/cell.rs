@@ -31,7 +31,7 @@ pub(crate) enum Wide {
 /// 24..26  ContentTag
 /// 26..28  Wide
 /// 28      有超链接（M2）
-/// 29      protected（DECSCA，P1）
+/// 29      受保护（DECSCA、SPA 之后写的字符），选择性擦除跳过
 /// 32..48  样式 id，0 是默认样式
 /// ```
 /// 全 0 就是空格子，所以清零的内存天然是空白。
@@ -43,6 +43,7 @@ const CONTENT_MASK: u64 = 0xff_ffff;
 const TAG_SHIFT: u32 = 24;
 const WIDE_SHIFT: u32 = 26;
 const LINK_BIT: u64 = 1 << 28;
+const PROTECTED_BIT: u64 = 1 << 29;
 const SEMANTIC_SHIFT: u32 = 30;
 const STYLE_SHIFT: u32 = 32;
 
@@ -96,6 +97,17 @@ impl Cell {
     #[inline]
     pub(crate) const fn template(style: u16, semantic: Semantic) -> Cell {
         Cell((style as u64) << STYLE_SHIFT | (semantic as u64) << SEMANTIC_SHIFT)
+    }
+
+    /// 带上受保护标记（模板用：之后写的字符都受保护）。
+    #[inline]
+    pub(crate) const fn protected(self) -> Cell {
+        Cell(self.0 | PROTECTED_BIT)
+    }
+
+    #[inline]
+    pub(crate) fn is_protected(self) -> bool {
+        self.0 & PROTECTED_BIT != 0
     }
 
     /// 在模板上填字符。

@@ -1,6 +1,6 @@
 //! Kelp 各 crate 之间的接口。
 //!
-//! 内核（kelp-vt，或联调期的 alacritty 后端）、渲染（kelp-render）和应用（kelp-app）
+//! 内核（kelp-vt，或联调期的 alacritty 后端）、渲染（kelp-render）和应用（Swift 外壳经 kelp-ffi）
 //! 只通过这里的类型交互，互相不直接依赖。设计依据见 `docs/design/` 下的三份草案，
 //! 取舍记录见 `docs/design/kelp-core.md`。
 
@@ -9,6 +9,7 @@ pub mod event;
 pub mod grid;
 pub mod image;
 pub mod input;
+pub mod search;
 pub mod snapshot;
 mod terminal;
 
@@ -25,6 +26,7 @@ pub use input::{
     Key, KeyEvent, KeyLocation, KeyState, Modifiers, MouseButton, MouseEvent, MouseEventKind,
     NamedKey, PasteRisk, paste_risk,
 };
+pub use search::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
 pub use snapshot::{
     CursorShape, CursorSnapshot, Damage, RenderSnapshot, RowBits, Screen, SelectionSpan, ViewPoint,
     Viewport,

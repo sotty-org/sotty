@@ -4,6 +4,8 @@
 //! 这里放和窗口无关的部分：要盯哪些路径、事件和路径是否相关、去抖、新旧配置的差异。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use log::warn;
@@ -96,8 +98,8 @@ fn is_change(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_))
 }
 
-/// 运行中的监视。drop 后停止。
-pub struct Watcher {
+/// 运行中的监视。drop 后停止。只在 [`WatchThread`] 的线程上建和放。
+struct Watcher {
     _inner: notify::RecommendedWatcher,
 }
 
@@ -106,7 +108,7 @@ pub struct Watcher {
 ///
 /// 【限制】启动时配置目录还不存在，之后才建的，盯不到；手动重载一次（菜单）或者重启后才会
 /// 盯上。主题目录后建的没有这个问题：建目录的事件会触发重载，重载后重新监视。
-pub fn watch(targets: Targets, on_change: impl Fn() + Send + 'static) -> Option<Watcher> {
+fn watch(targets: Targets, on_change: impl Fn() + Send + 'static) -> Option<Watcher> {
     let dirs = targets.dirs();
     let handler = move |event: notify::Result<notify::Event>| match event {
         Ok(event) if is_change(&event.kind) && event.paths.iter().any(|p| targets.matches(p)) => {
@@ -130,6 +132,65 @@ pub fn watch(targets: Targets, on_change: impl Fn() + Send + 'static) -> Option<
         }
     }
     (watching > 0).then_some(Watcher { _inner: inner })
+}
+
+/// 线程名，日志和测试里认它。
+pub const WATCH_THREAD: &str = "kelp-config-watch";
+
+/// 在单独的线程上建、换、放掉 [`Watcher`]，主线程只发一条消息、不等。notify 8.2 在 macOS 上
+/// 每次 `watch` 都要 join 旧的 FSEvents 线程、等新线程起好，`Watcher` drop 时也要 join
+/// （notify 的 `src/fsevent.rs`），放在主线程上会让 user-interactive 的主线程等 Default QoS 的
+/// 线程（kelp-shell.md §9.2）。
+///
+/// 发送端（这个结构体）drop 以后，线程放掉手上的监视再退出；没有人 join 它。
+pub struct WatchThread {
+    tx: mpsc::Sender<Targets>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl WatchThread {
+    /// 起线程。`on_change` 在 notify 的线程上调用，只应该给主线程发个消息。线程起不来时
+    /// 返回 None，记一条 warn，这时只能靠菜单的 Reload Configuration。
+    pub fn spawn(on_change: impl Fn() + Send + Sync + 'static) -> Option<WatchThread> {
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(on_change);
+        let (tx, rx) = mpsc::channel::<Targets>();
+        let spawned = thread::Builder::new()
+            .name(WATCH_THREAD.into())
+            .spawn(move || {
+                let mut current: Option<(Targets, Watcher)> = None;
+                for targets in rx {
+                    // 路径没变、也盯上了：不重建。上次一个目录也没盯上的，同样的路径再试一次。
+                    if current.as_ref().is_some_and(|(t, _)| *t == targets) {
+                        continue;
+                    }
+                    let on_change = on_change.clone();
+                    let next = watch(targets.clone(), move || on_change())
+                        .map(|watcher| (targets, watcher));
+                    // 先建新的再放旧的：中间不漏事件，两个都开着时多报的一次由去抖合并。
+                    drop(std::mem::replace(&mut current, next));
+                }
+            });
+        match spawned {
+            Ok(thread) => Some(WatchThread { tx, thread }),
+            Err(err) => {
+                warn!("cannot start the config watcher thread: {err}");
+                None
+            }
+        }
+    }
+
+    /// 改成监视 `targets`，和正在监视的一样时线程那边什么也不做。不等线程做完。
+    pub fn watch(&self, targets: Targets) {
+        // 线程只会在发送端 drop 之后退出，这里发不出去只可能是它 panic 了。
+        if self.tx.send(targets).is_err() {
+            warn!("the config watcher thread is gone");
+        }
+    }
+
+    /// 线程名，测试核对用。
+    pub fn thread_name(&self) -> Option<&str> {
+        self.thread.thread().name()
+    }
 }
 
 /// 去抖：每来一个事件就把重读的时间往后推。
@@ -344,6 +405,47 @@ mod tests {
         std::fs::rename(&tmp_file, &config).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
             .expect("config edit was reported");
+    }
+
+    /// 监视线程：按发来的路径监视，换了主题文件以后盯新的、不再盯旧的。线程做完了不回话，
+    /// 每次换完等 FSEvents 安静下来（和上一个测试一样）。
+    #[test]
+    fn the_watch_thread_follows_new_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let config = dir.join("config.toml");
+        let (old, new) = (dir.join("a/theme.toml"), dir.join("b/theme.toml"));
+        for file in [&config, &old, &new] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = WatchThread::spawn(move || {
+            let _ = tx.send(());
+        })
+        .expect("spawning the watch thread");
+        assert_eq!(thread.thread_name(), Some(WATCH_THREAD));
+        let settle = || {
+            std::thread::sleep(Duration::from_millis(300));
+            while rx.try_recv().is_ok() {}
+        };
+
+        thread.watch(Targets::new(&config, std::slice::from_ref(&old), None));
+        settle();
+        std::fs::write(&old, "[colors]\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the first theme file was reported");
+
+        thread.watch(Targets::new(&config, std::slice::from_ref(&new), None));
+        settle();
+        std::fs::write(&old, "").unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the old theme file is still watched"
+        );
+        std::fs::write(&new, "[colors]\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the new theme file was reported");
     }
 
     #[test]

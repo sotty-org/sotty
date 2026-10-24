@@ -1,5 +1,7 @@
 # kelp-shell 设计草案：窗口外壳、标题栏、主题、tab 位置
 
+> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，手动验证改用 `scripts/macos-dev.sh` 构建的 Kelp.app。
+
 > 作者：kelp-22 · 2026-10-20 · 分支 `dev/kelp-shell` · 状态：第 1–7、10 节 orchestrator 已审（方案 A 通过，2026-10-20）；第 8、9 节定稿待审
 >
 > 标注：【事实】有源码、实测或一手资料支撑；【实测】本机实验结果（Apple M5，macOS 27.0.1 26A434）；【推断】没有直接证据；【待验证】需要原型或用户手动确认。
@@ -768,6 +770,15 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 - **文件监视用 `notify` 8.2**，不在 kelp-platform 里自己封装 FSEvents：
   - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.1.0（Cargo.lock 里的版本）是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
   - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码。WezTerm 也用它（theming §8）。
+  - **建 watcher 时主线程要等一下**（2026-10-24 查 Swift 测试里的 QoS 警告时发现）：
+    - 【实测】Xcode 的 Thread Performance Checker 报 "Thread running at User-interactive quality-of-service class waiting on a lower QoS thread running at Default quality-of-service class"。回溯是 `Session::start` → `Session::watch_config` → `reload::watch` → notify 的 `FsEventWatcher::watch` → `run` → mpsc `recv`。测试输出里只有一行的 "[Internal] Thread running at User-interactive…" 是同一条；它落在哪个测试里，取决于 test host 启动 Runtime 时正在跑哪个测试，跟那个测试本身无关。
+    - 【读源码】notify 8.2.0 的 `src/fsevent.rs`：每次 `watch` 都先停掉旧的 FSEvents 线程（join），再新起一个 "notify-rs fsevents loop" 线程（Default QoS），然后阻塞在 `rl_rx.recv()`，一直等到那个线程做完 `FSEventStreamScheduleWithRunLoop` 和 `FSEventStreamStart`。`reload::watch` 每个目录调一次 `watch`。
+    - 【读源码】只在两处发生：启动时；重载以后，要盯的路径（`reload::Targets`）变了的时候。路径没变时 `watch_config` 直接返回。
+    - 【实测】单独的小程序（notify =8.2.0，调用线程设成 user-interactive，盯 2 个目录，30 次）：一次建好 p50 0.38–0.40 ms，p90 0.4–0.5 ms，max 1.1 ms；第一次冷启动那一轮的 max 是 15 ms。是从终端启动的（QoS 被压到 31），当时负载约 7，**不代表 app 里的实际耗时**。
+    - 【读源码】`FsEventWatcher` drop 时也会 `stop()`，同样 join 那个线程（`src/fsevent.rs` 的 `stop`、`impl Drop`）。所以换监视（旧的 watcher 被替换）和 Session 释放时，主线程也要等。
+    - **改成在单独的线程上做**（kelp-d9，kelp-f6 2026-10-24 同意）：`reload::WatchThread` 起一条线程 `kelp-config-watch`，notify 的 watcher 只在它上面建、换、放。`Session::watch_config` 在主线程上只算要盯的路径、发一条消息，不等。线程那边路径没变就不重建；变了先建新的再放旧的，中间不漏事件，两个都开着时多报的一次由去抖合并。Session 释放时发送端随之 drop，线程放掉 watcher 后自己退出，主线程不 join。
+    - 【实测】改前（main ba2f0204）和改后同一段临时测试（不提交），在 `cargo test` 的测试线程上量（debug 构建，从终端起，负载 25–30），每边 3 次、每次 30 轮，单位 ms，给的是 3 次的 p50 范围：第一次 `watch_config` 4.4–4.9 → 0.08；换主题文件后重新监视 8.8–9.1 → 0.11（改后剩下的是在主线程算路径和发消息）；释放 Session 0.25–0.33 → 0.025。改前的 max 分别到 17、99、12 ms。
+    - 【限制】启动后到线程建好监视之前改的配置收不到事件（单独的小程序里一次建好 p50 约 0.4 ms，冷启动最多 15 ms）。以前读完配置到建好 watcher 之间本来也有这段空当，这次只是挪到了后台；漏了用菜单重载一次。
 - **监视哪些路径**（都不递归）：
   - 配置文件所在的目录：编辑器保存时常是"写临时文件再改名"，只盯文件本身会丢事件；
   - `themes/` 目录；

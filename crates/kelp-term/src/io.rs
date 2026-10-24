@@ -17,16 +17,18 @@
 //!   和 listener（子进程不理挂断时 drop 可能一直不返回）；
 //! - feature `lock-stats` 下记录每次持有内核锁的时长、CPU 时间和字节数（见 `lock_stats`），
 //!   不开时这部分代码不编译；
-//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）。
+//! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）；
+//! - macOS 上本线程的 QoS 是 user-initiated（见 `set_pty_thread_qos`）。
+//! - [`PtyTracker`] 数着还没收完尸的 PTY 线程，退出前可以等它们。
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
 use std::process::ExitStatus;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{Builder, JoinHandle};
 use std::time::Instant;
 
 use kelp_core::{TermEvent, TerminalCore};
@@ -40,6 +42,11 @@ use crate::sync::FairMutex;
 pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;
 
 /// 每次持锁最多解析的字节数，之后放锁让主线程有机会取快照。
+///
+/// Kelp: 主线程拿着锁时攒下的积压（最多 [`READ_BUFFER_SIZE`]）也按它分几次持锁解析，每次之间
+/// 公平地放锁。上游一次解析完，一次持锁最多约 1.06 MiB：主线程卡顿 30 ms 之后那一帧拿锁要等
+/// 约 3 ms，分开以后约 0.2 ms（离屏 render-bench `lock --stall-ms 30`，每次运行里的最大值取 5 次的
+/// 中位数，3.16 → 0.18 ms；测量条件见 kelp-render.md §9.2）。
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 
 /// Kelp: 排着队、还没写进 PTY 的应答最多这么多字节，再来的整批丢掉。
@@ -49,11 +56,11 @@ const MAX_LOCKED_READ: usize = u16::MAX as usize;
 /// [`MAX_REPLY_BATCH`]，留给一次性的大应答（OSC 52 读剪贴板）。
 ///
 /// 实际的数字：
-/// - 一批是一次持锁解析出来的应答。输入最多是 `MAX_LOCKED_READ - 1 + READ_BUFFER_SIZE`，约
-///   1.06 MiB（`pty_read` 的循环：解析满 `MAX_LOCKED_READ` 才停，最后一次 read 可以读满整个缓冲）。
-///   主线程的 [`PtyMsg::FlushReplies`] 另算一批。
-/// - 最坏的放大约 13.2 倍，是 DECRQSS `m` 一条接一条（复查实测），所以一批最多约 14 MiB，
-///   超过 [`MAX_REPLY_BATCH`] 的整批丢掉。
+/// - 一批是一次持锁解析出来的应答。输入最多是 [`MAX_LOCKED_READ`] 字节（积压也按它分几次持锁，
+///   见 `pty_read`）。主线程的 [`PtyMsg::FlushReplies`] 另算一批。
+/// - 最坏的放大约 13.2 倍，是 DECRQSS `m` 一条接一条（复查实测），所以按放大算一批最多约
+///   845 KiB。更大的一批是一次性的大应答（OSC 52 读剪贴板，见 [`MAX_REPLY_BATCH`]），超过
+///   [`MAX_REPLY_BATCH`] 的整批丢掉。
 /// - 积压是 0 时最多收一批 4 MiB，不是 0 时总数不超过 1 MiB。所以每个 pane 的积压（含正在写的
 ///   那块）最多 4 MiB。
 ///
@@ -151,7 +158,76 @@ impl PtySender {
     }
 }
 
-/// 启动 PTY 线程。`pty` 的所有权交给新线程，在那里 drop。
+/// Kelp: 数还没收完尸的 PTY：PTY 线程和 [`drop_in_background_tracked`] 的线程起来之前加一，
+/// `Pty` 的 drop 返回、线程结束时减一。线程起不来、宁可泄漏的不算。
+///
+/// 退出前用 [`PtyTracker::wait`] 等它们：`Pty` 的 drop 在子进程退出之前一直补发 SIGHUP（见
+/// `pty::unix` 的 Drop），进程一退出这些线程就没了，之后才出生的 shell 收不到挂断，会留成孤儿。
+#[derive(Clone, Debug, Default)]
+pub struct PtyTracker(Arc<(Mutex<usize>, Condvar)>);
+
+impl PtyTracker {
+    /// 现在还有几个。
+    pub fn live(&self) -> usize {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 等到全部收完或者到 `deadline`，返回还剩几个。到期不杀子进程，剩下的随进程一起结束。
+    pub fn wait(&self, deadline: Instant) -> usize {
+        let (count, done) = &*self.0;
+        let mut n = count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *n > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            n = done
+                .wait_timeout(n, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *n
+    }
+
+    fn enter(&self) -> Live {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Live(self.clone())
+    }
+}
+
+/// 一个算进 [`PtyTracker`] 的线程，drop 时减一。
+struct Live(PtyTracker);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let (count, done) = &*self.0.0;
+        let mut n = count.lock().unwrap_or_else(PoisonError::into_inner);
+        *n -= 1;
+        if *n == 0 {
+            done.notify_all();
+        }
+    }
+}
+
+/// 起一个算进 `tracker` 的线程：`f` 返回（它拿走的东西都 drop 完）之后才减一，panic 展开时也是。
+/// 线程起不来时闭包连同计数在这里就 drop 了，不会让 [`PtyTracker::wait`] 白等。
+fn spawn_tracked_thread<F>(
+    builder: Builder,
+    tracker: &PtyTracker,
+    f: F,
+) -> io::Result<JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let live = tracker.enter();
+    builder.spawn(move || {
+        let _live = live;
+        f();
+    })
+}
+
+/// 启动 PTY 线程。`pty` 的所有权交给新线程，在那里 drop。不算进任何 [`PtyTracker`]，见
+/// [`spawn_tracked`]。
 pub fn spawn<T, H, L>(
     pty: T,
     handler: Arc<FairMutex<H>>,
@@ -163,11 +239,33 @@ where
     H: PtyHandler,
     L: PtyListener,
 {
+    spawn_tracked(
+        pty,
+        handler,
+        listener,
+        drain_on_exit,
+        &PtyTracker::default(),
+    )
+}
+
+/// 同 [`spawn`]，线程（起不来时是替它 drop `pty` 的线程）算进 `tracker`。
+pub fn spawn_tracked<T, H, L>(
+    pty: T,
+    handler: Arc<FairMutex<H>>,
+    listener: L,
+    drain_on_exit: bool,
+    tracker: &PtyTracker,
+) -> io::Result<(PtySender, JoinHandle<()>)>
+where
+    T: EventedPty + OnResize + Send + 'static,
+    H: PtyHandler,
+    L: PtyListener,
+{
     let poll = match Poller::new() {
         Ok(poll) => Arc::new(poll),
         Err(err) => {
             // 比如 fd 用完了（EMFILE）。`Pty` 的 drop 会阻塞 wait 子进程，不能留在调用方线程上。
-            drop_in_background(pty);
+            drop_in_background_tracked(pty, tracker);
             return Err(err);
         }
     };
@@ -187,13 +285,17 @@ where
     // 先起线程、再把 io 交过去：线程起不来时 io（含 Pty）还在手里，可以交给后台 drop，
     // 而不是在 `spawn` 失败时由标准库在调用方线程上 drop 掉。
     let (job_tx, job_rx) = mpsc::channel::<PtyIo<T, H, L>>();
-    let spawned = std::thread::Builder::new()
-        .name("kelp-pty-io".into())
-        .spawn(move || {
+    let spawned = spawn_tracked_thread(
+        Builder::new().name("kelp-pty-io".into()),
+        tracker,
+        move || {
+            #[cfg(target_os = "macos")]
+            set_pty_thread_qos();
             if let Ok(io) = job_rx.recv() {
                 io.run();
             }
-        });
+        },
+    );
     match spawned {
         Ok(handle) => {
             // 线程活着、channel 刚建好，send 不会失败。
@@ -201,20 +303,50 @@ where
             Ok((sender, handle))
         }
         Err(err) => {
-            drop_in_background(io);
+            drop_in_background_tracked(io, tracker);
             Err(err)
         }
     }
 }
 
+/// Kelp: PTY 线程的 QoS 设成 user-initiated，只改本线程。主线程是 user-interactive；PTY 线程
+/// 默认是 default，CPU 满载时和别的 default 线程平分时间片，占着 lease 被挤下 CPU，主线程拿锁
+/// 跟着等。user-initiated 比 default 高、比主线程低，不会和主线程抢。测量见 kelp-render.md
+/// §9.1（第 3 轮）。从终端起的进程不是前台 app role，这一档被压在 default 的优先级上，设了也
+/// 不生效。
+#[cfg(target_os = "macos")]
+fn set_pty_thread_qos() {
+    // SAFETY: 只改调用线程自己的 QoS。
+    let rc = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if rc != 0 {
+        debug!("pthread_set_qos_class_self_np failed: {rc}");
+    }
+}
+
 /// 在后台线程上 drop `value`。用于 `Pty` 这类 drop 会阻塞的值（发 SIGHUP 后 wait 子进程），
 /// 保证调用方（通常是主线程）不会卡住。连线程都起不来时宁可泄漏，也不在调用方线程上 drop。
+/// 不算进任何 [`PtyTracker`]，见 [`drop_in_background_tracked`]。
 pub fn drop_in_background<T: Send + 'static>(value: T) {
+    drop_in_background_tracked(value, &PtyTracker::default());
+}
+
+/// 同 [`drop_in_background`]，drop 它的线程算进 `tracker`；泄漏掉的不算。
+pub fn drop_in_background_tracked<T: Send + 'static>(value: T, tracker: &PtyTracker) {
+    reap(
+        Builder::new().name("kelp-pty-reaper".into()),
+        tracker,
+        value,
+    );
+}
+
+fn reap<T: Send + 'static>(builder: Builder, tracker: &PtyTracker, value: T) {
     let slot = Arc::new(std::sync::Mutex::new(Some(value)));
     let moved = slot.clone();
-    let spawned = std::thread::Builder::new()
-        .name("kelp-pty-reaper".into())
-        .spawn(move || drop(moved.lock().ok().and_then(|mut v| v.take())));
+    let spawned = spawn_tracked_thread(builder, tracker, move || {
+        drop(moved.lock().ok().and_then(|mut v| v.take()));
+    });
     if spawned.is_err() {
         error!("could not start a thread to release a PTY; leaking it");
         if let Some(value) = slot.lock().ok().and_then(|mut v| v.take()) {
@@ -386,72 +518,138 @@ where
 
     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
         let mut unprocessed = 0;
-        let mut processed = 0;
-
-        {
-            // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
-            // `_lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
-            // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
-            // 中途 `return Err` 时也照样记下。
-            #[cfg(feature = "lock-stats")]
-            let mut hold = crate::lock_stats::HoldGuard::default();
-            // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
-            let _lease = self.handler.lease();
-            let mut handler = None;
-
-            loop {
-                match self.pty.reader().read(&mut buf[unprocessed..]) {
-                    // Windows 和 macOS 上没有更多数据时会读到 0。
-                    Ok(0) if unprocessed == 0 => break,
-                    Ok(got) => unprocessed += got,
-                    Err(err) => match err.kind() {
-                        ErrorKind::Interrupted | ErrorKind::WouldBlock => {
-                            if unprocessed == 0 {
-                                break;
-                            }
-                        }
-                        _ => return Err(err),
-                    },
-                }
-
-                let handler = match &mut handler {
-                    Some(handler) => handler,
-                    // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
-                    None => {
-                        let locked = match self.handler.try_lock_unfair() {
-                            // 积压到上限了，强制加锁。
-                            None if unprocessed >= READ_BUFFER_SIZE => self.handler.lock_unfair(),
-                            None => continue,
-                            Some(handler) => handler,
-                        };
-                        #[cfg(feature = "lock-stats")]
-                        hold.start();
-                        handler.insert(locked)
-                    }
-                };
-
-                handler.advance(&buf[..unprocessed], Instant::now());
-
-                processed += unprocessed;
-                unprocessed = 0;
-                // Kelp: lock-stats 记下这次持锁解析了多少字节。
+        // Kelp: 手上还有没解析的字节时读出了错（Linux 上子进程退出以后读到 EIO）：不再读，把手上的
+        // 解析完再返回这个错误，不丢输出的尾巴。
+        let mut failed = None;
+        // Kelp: 一次持锁解析不完的积压（见 [`MAX_LOCKED_READ`]）：放锁让主线程插进来，挪到 buf
+        // 开头，下一轮持锁接着解析。
+        loop {
+            let mut left = 0..0;
+            let mut processed = 0;
+            // Kelp: 上一轮剩下的积压。这一轮拿锁之前不读 PTY，直接等锁：主线程这时正拿着锁（刚才
+            // 公平地交给了它），先读再 try_lock 只会空转、把 buf 读满以后每 64 KB 搬一次 1 MiB；
+            // Linux 上子进程退出以后 read 报 EIO，`return Err` 会把手里的积压丢掉。
+            let backlog = unprocessed > 0;
+            {
+                // Kelp: feature `lock-stats` 下记录这次持锁（见 lock_stats）。guard 必须在
+                // `lease`、`handler` 之前声明：局部变量按声明的相反顺序 drop，它最后 drop，
+                // 记录（要抢全进程共用的锁、可能扩容）发生在内核锁放掉之后，不拉长持锁时间；
+                // 中途 `return Err` 时也照样记下。
                 #[cfg(feature = "lock-stats")]
-                {
-                    hold.bytes = processed;
+                let mut hold = crate::lock_stats::HoldGuard::default();
+                // Kelp: lock-stats 下也记占着 lease 的时长，和 `hold` 一样先声明、最后 drop。
+                #[cfg(feature = "lock-stats")]
+                let mut lease_hold = crate::lock_stats::HoldGuard::lease();
+                // Kelp: lock-stats 的实验开关 narrow：先不占 lease，要拿数据锁时再占（见 lock_stats）。
+                #[cfg(feature = "lock-stats")]
+                let narrow = crate::lock_stats::narrow_lease();
+                #[cfg(not(feature = "lock-stats"))]
+                let narrow = false;
+                // 先占住下一次加锁的机会，主线程这时要锁会排在我们后面。
+                let mut lease = (!narrow).then(|| self.handler.lease());
+                #[cfg(feature = "lock-stats")]
+                if lease.is_some() {
+                    lease_hold.start();
+                }
+                let mut handler = None;
+
+                loop {
+                    // Kelp: 持着锁再读，也不超过这次持锁的上限。
+                    let room = match handler {
+                        Some(_) => MAX_LOCKED_READ - processed,
+                        None => buf.len(),
+                    };
+                    let end = (unprocessed + room).min(buf.len());
+                    let read = match handler {
+                        _ if failed.is_some() => Ok(0),
+                        None if backlog => Ok(0),
+                        _ => self.pty.reader().read(&mut buf[unprocessed..end]),
+                    };
+                    match read {
+                        // Windows 和 macOS 上没有更多数据时会读到 0。
+                        Ok(0) if unprocessed == 0 => break,
+                        Ok(got) => unprocessed += got,
+                        Err(err) => match err.kind() {
+                            ErrorKind::Interrupted | ErrorKind::WouldBlock => {
+                                if unprocessed == 0 {
+                                    break;
+                                }
+                            }
+                            _ if unprocessed == 0 => return Err(err),
+                            _ => failed = Some(err),
+                        },
+                    }
+
+                    let handler = match &mut handler {
+                        Some(handler) => handler,
+                        // Kelp: 拆成两步，拿到锁时开始计时（lock-stats）。
+                        None => {
+                            // Kelp: narrow 时到这里才占 lease。
+                            if lease.is_none() {
+                                lease = Some(self.handler.lease());
+                                #[cfg(feature = "lock-stats")]
+                                lease_hold.start();
+                            }
+                            let locked = match self.handler.try_lock_unfair() {
+                                // 积压到上限了，或者是上一轮剩下的积压：强制加锁。
+                                None if backlog
+                                    || failed.is_some()
+                                    || unprocessed >= READ_BUFFER_SIZE =>
+                                {
+                                    self.handler.lock_unfair()
+                                }
+                                None => continue,
+                                Some(handler) => handler,
+                            };
+                            #[cfg(feature = "lock-stats")]
+                            hold.start();
+                            handler.insert(locked)
+                        }
+                    };
+
+                    // Kelp: 只解析到这次持锁的上限，剩下的留给下一次持锁。
+                    let n = unprocessed.min(MAX_LOCKED_READ - processed);
+                    handler.advance(&buf[..n], Instant::now());
+                    processed += n;
+                    // Kelp: lock-stats 记下这次持锁解析了多少字节。
+                    #[cfg(feature = "lock-stats")]
+                    {
+                        hold.bytes = processed;
+                        lease_hold.bytes = processed;
+                    }
+                    if n < unprocessed {
+                        left = n..unprocessed;
+                        break;
+                    }
+                    unprocessed = 0;
+
+                    if processed >= MAX_LOCKED_READ {
+                        break;
+                    }
                 }
 
-                if processed >= MAX_LOCKED_READ {
-                    break;
+                if let Some(handler) = &mut handler {
+                    state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
+                }
+                // Kelp: 还有积压时公平地放掉 lease：排队的主线程直接拿到，不会被我们马上抢回去。
+                // 普通的放锁只唤醒它，我们接着搬积压、再要 lease，可能在它醒来之前就抢到，它再等
+                // 一块。证据是 kelp-render.md §9.2 的 stall30（卡顿之后那一帧最多等 0.18 ms）。
+                // 没有测试：parking_lot 离上一次公平放锁超过一个随机的期限（0–1 ms）时，普通的放锁
+                // 也直接交接（eventual fairness），两者只在亚毫秒的尺度上有区别，测试只能靠调度来
+                // 分，会偶发失败（试过：公平放锁时排队的线程在机器忙时也会漏掉块边界）。
+                drop(handler);
+                if let Some(lease) = lease.filter(|_| !left.is_empty()) {
+                    parking_lot::MutexGuard::unlock_fair(lease);
                 }
             }
 
-            if let Some(handler) = &mut handler {
-                state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
+            self.dispatch(state);
+            if left.is_empty() {
+                return failed.map_or(Ok(()), Err);
             }
+            buf.copy_within(left.clone(), 0);
+            unprocessed = left.len();
         }
-
-        self.dispatch(state);
-        Ok(())
     }
 
     /// 放锁之后调用：应答排进写队列，`Damage` 合并成一次 `wakeup`，其余事件交给 listener。
@@ -813,5 +1011,71 @@ mod tests {
         // `ESC ] 52 ; c ;`、base64、`ESC \`。
         let reply = 7 + max.div_ceil(3) * 4 + 2;
         assert!(reply <= MAX_REPLY_BATCH, "{reply}");
+    }
+
+    /// 起不来的线程：栈大到分配不出来（1 PiB，超过 macOS 用户态的地址空间）。
+    fn unstartable() -> Builder {
+        Builder::new().stack_size(1 << 50)
+    }
+
+    /// 线程起不来、值泄漏掉时不算数，`wait` 不白等。
+    #[test]
+    fn a_leaked_value_is_not_waited_for() {
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let tracker = PtyTracker::default();
+        assert!(spawn_tracked_thread(unstartable(), &tracker, || ()).is_err());
+        assert_eq!(tracker.live(), 0);
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        reap(unstartable(), &tracker, Flag(dropped.clone()));
+        assert!(
+            !dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "leaked, not dropped"
+        );
+        assert_eq!(tracker.live(), 0);
+        let started = Instant::now();
+        assert_eq!(tracker.wait(started + std::time::Duration::from_secs(5)), 0);
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    /// 计数在值 drop 完之后才减：`wait` 返回时 drop 已经做完；到期时报还剩几个。
+    #[test]
+    fn the_count_drops_once_the_value_is_dropped() {
+        struct Slow(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let tracker = PtyTracker::default();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        drop_in_background_tracked(Slow(dropped.clone()), &tracker);
+        assert_eq!(tracker.live(), 1);
+        assert_eq!(tracker.wait(Instant::now()), 1, "already due");
+        // 收完就醒，不等到期。
+        let started = Instant::now();
+        assert_eq!(
+            tracker.wait(started + std::time::Duration::from_secs(10)),
+            0
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(tracker.live(), 0);
+    }
+
+    /// panic 的线程也减。
+    #[test]
+    fn a_panicking_thread_is_not_counted_after_it_ends() {
+        let tracker = PtyTracker::default();
+        let thread =
+            spawn_tracked_thread(Builder::new(), &tracker, || panic!("test panic")).unwrap();
+        assert!(thread.join().is_err());
+        assert_eq!(tracker.live(), 0);
     }
 }

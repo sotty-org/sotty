@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 17;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -121,6 +121,15 @@ pub struct KelpPaneDrag {
     pub title: KelpString,
 }
 
+/// `kelp_agent_notify_s`：AGENT_NOTIFY 的数据。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpAgentNotify {
+    pub tab: u64,
+    pub kind: u8,
+    pub title: KelpString,
+}
+
 /// `kelp_effect_s` 的 `data`。读哪一项看 `tag`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -140,6 +149,7 @@ pub union EffectData {
     pub inline_edit_end: KelpInlineEditEnd,
     pub tab_layout: KelpTabLayout,
     pub pane_drag: *const KelpPaneDrag,
+    pub agent_notify: KelpAgentNotify,
 }
 
 impl EffectData {
@@ -187,6 +197,10 @@ pub const EFFECT_TAB_LAYOUT_CHANGED: u32 = 27;
 pub const EFFECT_BEGIN_TAB_RENAME: u32 = 28;
 pub const EFFECT_NEW_WINDOW: u32 = 29;
 pub const EFFECT_BEGIN_PANE_DRAG: u32 = 30;
+pub const EFFECT_AGENT_NOTIFY: u32 = 31;
+
+pub const AGENT_NOTIFY_BLOCKED: u8 = 0;
+pub const AGENT_NOTIFY_DONE: u8 = 1;
 
 pub const MENU_ANCHOR_VIEW: u8 = 0;
 pub const MENU_ANCHOR_SAVED: u8 = 1;
@@ -388,6 +402,7 @@ pub(crate) mod tests {
         *const KelpInlineEdit => "const kelp_inline_edit_s *",
         KelpPaneDrag => "kelp_pane_drag_s",
         *const KelpPaneDrag => "const kelp_pane_drag_s *",
+        KelpAgentNotify => "kelp_agent_notify_s",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
         *const KelpHost => "const kelp_host_s *",
@@ -503,6 +518,11 @@ pub(crate) mod tests {
                 KelpPaneDrag,
                 [pane: u64, rect: KelpRect, title: KelpString]
             ),
+            layout!(
+                "kelp_agent_notify_s",
+                KelpAgentNotify,
+                [tab: u64, kind: u8, title: KelpString]
+            ),
             layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -588,6 +608,7 @@ pub(crate) mod tests {
             inline_edit_end: KelpInlineEditEnd,
             tab_layout: KelpTabLayout,
             pane_drag: *const KelpPaneDrag,
+            agent_notify: KelpAgentNotify,
         ]
     }
 
@@ -668,6 +689,9 @@ pub(crate) mod tests {
             c("KELP_EFFECT_BEGIN_TAB_RENAME", EFFECT_BEGIN_TAB_RENAME),
             c("KELP_EFFECT_NEW_WINDOW", EFFECT_NEW_WINDOW),
             c("KELP_EFFECT_BEGIN_PANE_DRAG", EFFECT_BEGIN_PANE_DRAG),
+            c("KELP_EFFECT_AGENT_NOTIFY", EFFECT_AGENT_NOTIFY),
+            b("KELP_AGENT_NOTIFY_BLOCKED", AGENT_NOTIFY_BLOCKED),
+            b("KELP_AGENT_NOTIFY_DONE", AGENT_NOTIFY_DONE),
             b("KELP_MENU_ANCHOR_VIEW", MENU_ANCHOR_VIEW),
             b("KELP_MENU_ANCHOR_SAVED", MENU_ANCHOR_SAVED),
             b("KELP_TAB_POSITION_TOP", TAB_POSITION_TOP),

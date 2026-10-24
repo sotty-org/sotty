@@ -26,8 +26,58 @@ final class Runtime {
     /// 把窗口带到前面、成为 key：NEW_WINDOW 开的窗口建好、摆好以后，pane 从别的窗口拖进来以后
     /// （焦点跟着 pane 走）。测试换成记录调用的闭包：自动测试不弹真窗口。
     var present: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }
-    /// 正在拖 pane 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag）。
-    var paneDragSource: TerminalWindowController?
+    /// ACTIVATE、REQUEST_ATTENTION、OPEN_TEXT_EDITOR：抢焦点、跳 Dock 图标、打开别的 app。测试换掉
+    /// （silenceForTests）。
+    var activate: @MainActor () -> Void = { NSApp.activate() }
+    var requestAttention: @MainActor () -> Void = { _ = NSApp.requestUserAttention(.informationalRequest) }
+    /// 打不开时在主线程上调第二个参数，给的是给用户看的原因。
+    var openTextEditor: @MainActor (URL, @escaping @MainActor @Sendable (String) -> Void) -> Void = {
+        url, failed in
+        if Runtime.fakesEditorFailure(ProcessInfo.processInfo.environment) {
+            let error = NSError(
+                domain: "Kelp", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "KELP_FAKE_EDITOR_FAILURE is set."])
+            Runtime.openCompletion(url, failed: failed)(nil, error)
+            return
+        }
+        let workspace = NSWorkspace.shared
+        let done = Runtime.openCompletion(url, failed: failed)
+        let configuration = NSWorkspace.OpenConfiguration()
+        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
+            workspace.open(url, configuration: configuration, completionHandler: done)
+            return
+        }
+        workspace.open(
+            [url], withApplicationAt: editor, configuration: configuration, completionHandler: done)
+    }
+    /// 手动验证"打不开编辑器"用（macos-shell.md §5.2）：Debug 构建里设了 KELP_FAKE_EDITOR_FAILURE=1
+    /// 时不打开编辑器，直接报一个假的错误。Release 构建里没有这段，恒为 false。
+    nonisolated static func fakesEditorFailure(_ environment: [String: String]) -> Bool {
+        #if DEBUG
+            return environment["KELP_FAKE_EDITOR_FAILURE"] == "1"
+        #else
+            return false
+        #endif
+    }
+    /// openTextEditor 交给 NSWorkspace 的完成回调（在任意线程上调）：出错时回到主线程调 failed，原因
+    /// 是路径加上错误的说明；打开了什么也不做。
+    nonisolated static func openCompletion(
+        _ url: URL, failed: @escaping @MainActor @Sendable (String) -> Void
+    ) -> @Sendable (NSRunningApplication?, (any Error)?) -> Void {
+        { _, error in
+            guard let error else { return }
+            let reason = "\(url.path): \(error.localizedDescription)"
+            DispatchQueue.main.async { failed(reason) }
+        }
+    }
+    /// agent 的系统通知（AgentNotifications.swift）。点通知走 openNotice。
+    let notifications = AgentNotifications()
+    /// 正在拖 pane 或 tab 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag、TabDrag.swift
+    /// 的 tabDragBegan）。
+    var dragSource: TerminalWindowController?
+    /// 拖出窗口的 tab 开的新窗口摆在哪（屏幕坐标的 frame）：只在 kelp_tab_move_to_new_window 这次
+    /// 调用里设着（TabDrag.swift），NEW_WINDOW 在调用里同步派发，带着它到下一轮建窗口。
+    var newWindowFrame: NSRect?
     /// kelp_window_new。测试换成返回 NULL 的，走建窗口失败那条路。
     static var windowNew:
         (kelp_app_t, UnsafePointer<kelp_window_config_s>, UnsafeMutableRawPointer) -> kelp_window_t? = {
@@ -48,6 +98,7 @@ final class Runtime {
             MainActor.assumeIsolated { self?.tick() }
         }
         context.runtime = self
+        notifications.open = { [weak self] in self?.openNotice(tab: $0) }
 
         var host = Self.host
         let app = argvJSON.withCString { argv in
@@ -77,7 +128,7 @@ final class Runtime {
     func openWindow(contentSize: NSSize, seed: UInt64 = 0) -> TerminalWindowController? {
         guard let app else { return nil }
         let controller = TerminalWindowController(
-            contentSize: contentSize, runtime: self, chrome: WindowChrome.preferred)
+            contentSize: contentSize, runtime: self)
         let view = controller.view
         var config = kelp_window_config_s(
             surface_kind: UInt32(KELP_SURFACE_CA_METAL_LAYER.rawValue),
@@ -85,7 +136,8 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            chrome: controller.chrome.cValue,
+            // Swift 外壳只用原生的 tab 栏和侧栏（Drawn 已删，macos-shell.md §3.6）。
+            chrome: UInt32(KELP_CHROME_NATIVE.rawValue),
             seed: seed)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)
@@ -103,8 +155,8 @@ final class Runtime {
 
     /// NEW_WINDOW，在下一轮 run loop：照第一个窗口的顺序建（AppDelegate），错开摆在 key 终端窗口
     /// （没有时是最后一个）的右下方，显示，推标题栏几何和尺寸。Rust 在第一次 set_titlebar 时按
-    /// seed 开 tab，不再调 kelp_app_start。
-    func openNewWindow(seed: UInt64) {
+    /// seed 开 tab，不再调 kelp_app_start。拖出窗口的 tab 开的窗口带着 frame，摆在那里，不错开。
+    func openNewWindow(seed: UInt64, frame: NSRect? = nil) {
         // openWindow 里还有一层判断；这一层是提前返回，app 已经 shutdown 时不去算错开的来源。
         guard app != nil else { return }
         let from = (keyTerminal() ?? windows.last)?.window
@@ -113,7 +165,9 @@ final class Runtime {
             return
         }
         let window = controller.window
-        if let from {
+        if let frame {
+            window.setFrame(frame, display: false)
+        } else if let from {
             // 先放在 from 的左上角，再错开一格（第二次也把窗口挪回可见的屏幕里）。
             let next = window.cascadeTopLeft(from: NSPoint(x: from.frame.minX, y: from.frame.maxY))
             window.cascadeTopLeft(from: next)
@@ -151,7 +205,7 @@ final class Runtime {
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
     func shutdown() {
         settings.shutdown()
-        paneDragSource = nil
+        dragSource = nil
         for window in windows {
             window.detach()
         }
@@ -207,13 +261,13 @@ final class Runtime {
             let reply = replyToTerminate
             Self.nextTurn { reply(ok) }
         case KELP_EFFECT_ACTIVATE:
-            NSApp.activate()
+            activate()
         case KELP_EFFECT_DOCK_BADGE:
             let label = effect.data.string.ptr == nil ? nil : Clipboard.string(effect.data.string)
             NSApp.dockTile.badgeLabel = label
         case KELP_EFFECT_REQUEST_ATTENTION:
             // 只跳一次。app 在前台时系统什么也不做。
-            NSApp.requestUserAttention(.informationalRequest)
+            requestAttention()
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
@@ -221,7 +275,8 @@ final class Runtime {
         case KELP_EFFECT_NEW_WINDOW:
             // 不在派发途中建：派发中调回 kelp_window_new 时外观效果要等它返回以后才发（kelp.h）。
             let seed = effect.data.id
-            Self.nextTurn { [weak self] in self?.openNewWindow(seed: seed) }
+            let frame = newWindowFrame
+            Self.nextTurn { [weak self] in self?.openNewWindow(seed: seed, frame: frame) }
         default:
             return false
         }
@@ -249,20 +304,64 @@ final class Runtime {
         }
     }
 
-    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。
+    // MARK: agent 通知
+
+    /// agent 等人或做完了（AGENT_NOTIFY，Rust 已经按 attention 规则判断过）：发系统通知。
+    func notifyAgent(tab: UInt64, kind: AgentNotice.Kind, title: String) {
+        notifications.post(AgentNotice(tab: tab, kind: kind, title: title))
+    }
+
+    /// 点了通知：Kelp 到前台；到各个窗口的 tab 列表里找那个 tab 现在在哪（可能挪过窗口），切过去，
+    /// 把窗口带到前面。找不到（tab 关了）时只到前台。
+    func openNotice(tab: UInt64) {
+        activate()
+        let holder = windows.first { controller in
+            controller.chromeController.tabs.tabs.contains { $0.id == tab }
+        }
+        guard let controller = holder, let handle = controller.handle else { return }
+        kelp_tab_select(handle, tab)
+        present(controller.window)
+    }
+
+    /// 某个窗口的 tab 列表变了（TABS_CHANGED），或者窗口要关了（CLOSE_WINDOW：关掉窗口里最后一个
+    /// tab 时只发它）：下一轮清掉已经关了的 tab 的通知。等到下一轮，是因为
+    /// tab 挪到别的窗口时，两个窗口的 TABS_CHANGED 一前一后，中间它哪个窗口都不在。拖出来开新窗口
+    /// 时通知也留着（【实测】RuntimeTests.testNoticesFollowTheirTab：检查的时候它一直在某个窗口的列表里）。
+    func agentTabsChanged() {
+        guard !notifications.posted.isEmpty, !noticeCheckQueued else { return }
+        noticeCheckQueued = true
+        Self.nextTurn { [weak self] in self?.clearClosedNotices() }
+    }
+
+    private var noticeCheckQueued = false
+
+    /// 清掉不在任何窗口里的 tab 的通知。
+    private func clearClosedNotices() {
+        noticeCheckQueued = false
+        var open = Set<UInt64>()
+        for controller in windows {
+            open.formUnion(controller.chromeController.tabs.tabs.map(\.id))
+        }
+        notifications.clear(notifications.posted.subtracting(open))
+    }
+
+    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时提示 "Kelp
+    /// couldn't open the settings file."，正文是原因：Settings 窗口显示着时弹在它上面
+    /// （SettingsWindowController.showOpenFailure）；没显示时经 kelp_app_settings_failed 交给 Rust，
+    /// 下一次 tick 弹在 key 的终端窗口上，没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个
+    /// 窗口出来。app 已经释放时什么也不做。
     private func openInTextEditor(_ path: kelp_string_s) {
         guard let ptr = path.ptr, path.len > 0 else { return }
         let url = ptr.withMemoryRebound(to: CChar.self, capacity: path.len) {
             URL(
                 fileURLWithFileSystemRepresentation: $0, isDirectory: false, relativeTo: nil)
         }
-        let workspace = NSWorkspace.shared
-        guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
-            workspace.open(url)
-            return
+        openTextEditor(url) { [weak self] reason in
+            NSLog("Kelp: couldn't open the settings file in a text editor")
+            guard let self, let app else { return }
+            if settings.showOpenFailure(reason) { return }
+            reason.withCString { kelp_app_settings_failed(app, $0) }
         }
-        workspace.open(
-            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
     }
 
     // MARK: host 回调
@@ -285,12 +384,12 @@ final class Runtime {
                 return context.runtime?.handle(appEffect: effect.pointee) ?? false
             }
         },
-        clipboard_snapshot: { _ in Clipboard.snapshot(.general) },
-        clipboard_read_text: { _ in Clipboard.readText(.general) },
-        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(.general) },
-        clipboard_read_png: { _, refused in Clipboard.readPNG(.general, refused: refused) },
+        clipboard_snapshot: { _ in Clipboard.snapshot(Clipboard.host) },
+        clipboard_read_text: { _ in Clipboard.readText(Clipboard.host) },
+        clipboard_read_file_urls: { _ in Clipboard.readFileURLs(Clipboard.host) },
+        clipboard_read_png: { _, refused in Clipboard.readPNG(Clipboard.host, refused: refused) },
         free_string: { _, s in Clipboard.free(s) },
-        clipboard_write: { _, text in Clipboard.write(.general, text: text) })
+        clipboard_write: { _, text in Clipboard.write(Clipboard.host, text: text) })
 }
 
 extension Runtime: MenuCommands {

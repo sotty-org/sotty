@@ -16,7 +16,7 @@ ghostty = ["dep:bindgen"]
 # 集成测试和以后的 fuzz target 都要用；这个 crate 本身不进产品。
 alacritty_terminal = { version = "0.26.0", default-features = false }
 # 被测的内核。
-kelp-vt = { path = "../kelp-vt" }
+kelp-vt = { path = "../kelp-vt", features = ["invariants"] }
 kelp-core = { path = "../kelp-core" }
 # 录制语料（.kelprec）的读取。
 kelp-rec = { path = "../kelp-rec" }
@@ -31,5 +31,8 @@ required-features = ["ghostty"]
 bindgen = { version = "0.72", optional = true }
 
 [dev-dependencies]
+# examples/memsoak.rs：和 app 一样的全局分配器；取 loadavg、内存压力。
+kelp-alloc = { path = "../kelp-alloc" }
+libc = "0.2"
 # tests/divergences.rs 解析差异清单。版本和特性跟 workspace 里其他 crate 一样，不引入新依赖。
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }

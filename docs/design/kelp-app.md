@@ -1,5 +1,7 @@
 # kelp-app 设计草案
 
+> **已退休**（2026-10-23）：winit 前端 kelp-app 和 kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文留作历史，其中 app 层的设计大多已搬进 kelp-appcore。
+
 > 作者：开发人员 3（kelp-aa）· 2026-10-20 · 状态：草案，待 orchestrator 审
 >
 > 范围：`kelp-app`（窗口、PTY、输入、tab、agent 集成的 app 层）以及独立的 `kelp` CLI。内核（kelp-vt）和渲染（kelp-render）只写 app 对它们的要求。
@@ -52,7 +54,7 @@
 
 锁持有时间的约束（照抄 alacritty 的做法）：
 
-- PTY 线程每次加锁最多解析 64 KiB（alacritty 用 `MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。
+- PTY 线程每次加锁最多解析 64 KiB（alacritty 用 `MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。主线程拿着锁时攒下的积压（最多 1 MiB）也按 64 KiB 分几次，用 `unlock_fair` 放锁；alacritty 是一次解析完（kelp-render.md §9.2）。
 - 公平性：PTY 线程开始读之前先占一个 lease，主线程加锁时走公平路径。只有积压超过 1 MiB（`READ_BUFFER_SIZE = 0x10_0000`）时，PTY 线程才走不公平加锁，以免被主线程饿死。【事实】同上文件 L24–L27、L142–L160。
 - 主线程在锁内只做"拷贝脏行到可复用 buffer"，不在锁内做 shaping 或光栅化。
 
@@ -70,7 +72,7 @@ main:   user_event(Wakeup(tab)) → tab.wakeup_pending = false
                            → 叠加预编辑和 tab 栏 → renderer.render(&snap)（Fifo）
 ```
 
-- **合并唤醒**：每个 tab 一个 `AtomicBool`。PTY 线程连续读很多次也只发一个 `Wakeup`。主线程处理完把它清掉。
+- **合并唤醒**：每个 pane 一个原子状态（`WakeupGate`）。PTY 线程连续读很多次也只发一个 `Wakeup`。窗口要画这个 pane 时，主线程拿着它，等这个窗口下一帧开画（取快照之前）才清掉，期间的输出由那一帧一起画；不画的（后台 tab、窗口被遮挡）处理完马上清掉。遮挡、关窗口时清掉，要了帧 100 ms 还没画也清掉、再要一帧（display link 停了没有通知时的兜底）。拿着期间 pane 被挪到别的窗口时，清的时候如果又有输出，给现在显示它的窗口要一帧。只在处理 `Wakeup` 时就清的话，display link 那条路上持续输出时每秒唤醒上万次（macos-shell.md §1.2.1）。
 - 【事实】macOS 上 `RedrawRequested` 跟 display cycle 对齐（render-proto.md §窗口模式），所以 `request_redraw` 天然把帧率合并到刷新率。按需渲染不需要自己做节流。
 - **不可见不画**：非活动 tab 照常解析，但不取快照。窗口收到 `WindowEvent::Occluded(true)` 后停止 `request_redraw`；收到 `Occluded(false)` 时补画一帧。
 - **定时器**：光标闪烁、tab 栏 spinner、同步输出超时，都用 `ControlFlow::WaitUntil(最近的 deadline)`，不用 `Poll`。

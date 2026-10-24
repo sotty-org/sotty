@@ -12,7 +12,8 @@
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
  *   run loop。debug 构建检测到就 panic。只往队列里发消息的几个例外，任何回调里都可以调：
  *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_window_command、
- *   kelp_app_context_command、kelp_inline_edit_ended，以及 kelp_string_free。
+ *   kelp_app_context_command、kelp_inline_edit_ended、kelp_app_settings_failed，以及
+ *   kelp_string_free。
  * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
  *   window（kelp_window_t）。例外是 kelp_window_command：菜单命令是在窗口还活着时同步发出的，
  *   它只取窗口的 id 放进消息。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
@@ -34,7 +35,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 13
+#define KELP_ABI_VERSION 17
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -222,6 +223,17 @@ typedef enum {
      * beginDraggingSession，松手时调 kelp_pane_move_to_tab。Rust 这次按下不开始选区、不报给
      * 程序、不切焦点，打断连击计数，不记要等松开才清的状态（和在标题栏上按下一样）。 */
     KELP_EFFECT_BEGIN_PANE_DRAG = 30,
+    /* 窗口：agent 要用户处理（blocked）或者做完了（done），发一条系统通知。data.agent_notify
+     * （见 kelp_agent_notify_s）。什么时候发由 Rust 判断（appcore 的 attention.rs），Swift 不再判断：
+     * Kelp 在后台、这个 pane 用户没在看、新变成 blocked 或 done，并且这个 pane 上次发这一种通知
+     * 之后用户看过它（blocked 和 done 各记各的）。Kelp 在前台时变成的不补发；从 done 直接变成的
+     * blocked（idle_prompt）不发。同一批里一个 tab 最多一条（几个 pane 同时有时 blocked 优先）。
+     * 同一批里有 blocked，就接着发一个 REQUEST_ATTENTION（几个 tab 同时 blocked 时也只发一个）；
+     * 只有 done 时不发。
+     * 点通知：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；tab 已经关了
+     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。KELP_CHROME_DRAWN 的窗口
+     * kelp_tab_select 不生效，点通知只把 app 带到前面、不切 tab（删掉 Drawn 时这句一起删）。 */
+    KELP_EFFECT_AGENT_NOTIFY = 31,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -354,6 +366,20 @@ typedef struct {
     kelp_string_s title; /* pane 的标题（不一定是焦点 pane），拖动图像用；Swift 不要写进日志 */
 } kelp_pane_drag_s;
 
+typedef enum {
+    KELP_AGENT_NOTIFY_BLOCKED = 0, /* 在等用户：权限确认、提问 */
+    KELP_AGENT_NOTIFY_DONE = 1,    /* 这一轮做完了 */
+} kelp_agent_notify_kind_e;
+
+/* AGENT_NOTIFY 的数据。不带 agent 的提示文字（通知在锁屏上也看得到）。 */
+/* kelp_agent_notify_s: size 32, align 8; tab 0, kind 8, title 16 */
+typedef struct {
+    uint64_t tab;        /* tab 的编号，和 TABS_CHANGED 里的 id 是同一套 */
+    uint8_t kind;        /* kelp_agent_notify_kind_e；不认识的值当 blocked */
+    kelp_string_s title; /* tab 的标题，同 TABS_CHANGED 的 title（焦点 pane 的，已经去掉状态字形），
+                          * UTF-8，只在这次回调期间有效。可能带路径、主机名，不要写进日志 */
+} kelp_agent_notify_s;
+
 /* kelp_effect_s: size 48, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -373,6 +399,7 @@ typedef struct {
         kelp_inline_edit_end_s inline_edit_end;
         kelp_tab_layout_s tab_layout;
         const kelp_pane_drag_s *pane_drag; /* 只在这次回调期间有效 */
+        kelp_agent_notify_s agent_notify;
     } data;
 } kelp_effect_s;
 
@@ -779,6 +806,22 @@ void kelp_tab_bar_context_menu(kelp_window_t win);
  * 别的窗口因此空了时，那个窗口收到 CLOSE_WINDOW（在这次调用的派发里）。pane 已经不在了
  * 时什么也不做，记 debug。 */
 void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
+/* tab 拖到 tab 栏或侧栏上松手：把它挪到 win 的第 index 格。tab 可以在别的窗口里（tab 的编号
+ * 全局唯一）。index 和 kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，
+ * 插在第 index 个 tab 前面，超出时放到最后；tab 本来就在 win 里时也按挪之前的快照算（落在
+ * 自己前后那一格就是不动），Swift 不用分"排序"和"跨窗口"两种情况。从别的窗口挪过来的 tab
+ * 成为 win 的活动 tab；同一个窗口里排序时活动 tab 不变（要选中它，Swift 自己再调
+ * kelp_tab_select）。PTY 不重启。源窗口被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带
+ * 源窗口的 win_ud），不问：什么也没关。win 不是原生 tab 栏、正在关（发了 CLOSE_WINDOW、还没
+ * free），或者 tab 不认识时什么也不做，记 debug。 */
+void kelp_tab_move_to_window(kelp_window_t win, uint64_t tab, size_t index);
+/* tab 拖出窗口、松在所有窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
+ * 发 NEW_WINDOW（data.id 是 seed），Swift 照常排到下一轮 run loop 建窗口、把 seed 传回。
+ * tab 在新窗口第一次定下网格之前一直留在 win 里（照常显示、照常能用），那时挪过去，成为新窗口
+ * 唯一的 tab；win 空了发 CLOSE_WINDOW。这期间 tab 被关掉或者被挪出了 win，新窗口就开一个
+ * 工作目录在主目录的 tab。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win 里；win 不是
+ * 原生 tab 栏或者正在关；tab 是 win 唯一的 tab；这个 tab 已经有一个还没建出来的新窗口在等。 */
+void kelp_tab_move_to_new_window(kelp_window_t win, uint64_t tab);
 /* 用户改了侧栏：拖完分隔条（松手时调一次，拖动途中不调）、拖到边上折叠或展开、点了 toolbar
  * 上系统的 toggleSidebar。width 是点。Rust 夹到 min_width–max_width，存进状态文件；夹过的
  * 话发 TAB_LAYOUT_CHANGED 改回来。只报用户自己的改动：窗口变窄时系统自动折叠、压缩宽度，
@@ -885,6 +928,14 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 /* 右键菜单（POPUP_MENU）的项被选中。只往队列里发消息，任何回调里都可以调，窗口释放以后也
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */
 void kelp_app_context_command(kelp_app_t app, uint32_t id);
+
+/* OPEN_TEXT_EDITOR 没打开：弹 "Kelp couldn't open the settings file."，正文是 reason。弹在
+ * key 的终端窗口上（Settings 窗口这类不算）；没有时弹在第一个没在关的终端窗口上，一个都没有时
+ * 等下一个窗口出来再弹。Settings 窗口显示着时外壳自己在它上面弹，不调这个。只在主线程调；只往
+ * 队列里发消息，任何回调里都可以调，下一次 tick 处理。reason 是以 \0 结尾的 UTF-8，只在这次调用
+ * 期间有效；它原样显示给用户（可能带路径，Rust 不写进日志）。不是合法 UTF-8 的字节换成
+ * U+FFFD；NULL 换成一句通用的话。 */
+void kelp_app_settings_failed(kelp_app_t app, const char *reason);
 
 /* 就地编辑结束了（BEGIN_INLINE_EDIT 的 id）：提交时 text 是输入框里的 UTF-8（可以是空串），
  * 取消时是 NULL。每次编辑报一次。只往队列里发消息，任何回调里都可以调，窗口释放以后也可以

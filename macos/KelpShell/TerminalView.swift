@@ -34,6 +34,10 @@ protocol TerminalInput: AnyObject {
     var hasSelection: Bool { get }
     /// 选区的文字，没有时 nil。可能有密码之类，不要写进日志。
     func selectionText() -> String?
+    /// 上一帧画出来的屏幕文字（活动 pane 的视口，行间 \n，行尾空白去掉），VoiceOver 用。空屏是几个 \n，
+    /// 不是空串。Rust 返回 NULL 时给空串：NULL 表示正在画，或者没有活动 pane，不是空屏（A2 再区分）。
+    /// 可能有密码之类，不要写进日志。
+    func visibleText() -> String
     /// 拖放（Drop.swift）：文件或文字在 point 松开。返回粘了没有（挂上了确认也算）。
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool
     func dropText(_ text: String, at point: CGPoint) -> Bool
@@ -54,6 +58,8 @@ final class TerminalView: NSView {
     var imeSuppressed = false
     /// keyDown 里把事件交给输入法。测试换成模拟输入法的闭包。
     lazy var interpret: (NSEvent) -> Void = { [unowned self] in interpretKeyEvents([$0]) }
+    /// VoiceOver 读的屏幕文字（TerminalAccessibility.swift）：被问时才取，画完一帧作废。
+    var accessibilityText: String?
     /// 取消组字时调。测试换成模拟输入法同步回调的闭包。
     lazy var discardMarkedText: () -> Void = { [unowned self] in
         inputContext?.discardMarkedText()
@@ -87,8 +93,7 @@ final class TerminalView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
-    // 标题栏那一条画的是 tab 栏：按住拖动由 Rust 判断是拖 tab 还是拖窗口（TITLEBAR_PRESS），
-    // 系统不要直接移动窗口。
+    // 透明标题栏加铺满内容时，非 opaque 的 view 默认能拖窗口：终端上按住是选文字，不拖窗口。
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -209,8 +214,7 @@ final class TerminalView: NSView {
         return super.validRequestor(forSendType: sendType, returnType: returnType)
     }
 
-    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false）：标题栏几何
-    /// （TerminalWindowController.titlebarMetrics）和这里的换算都按不翻转写。
+    /// 事件的位置，换成原点在左上角。view 不翻转（isFlipped 为 false），换算按不翻转写。
     func point(of event: NSEvent) -> CGPoint {
         topLeft(convert(event.locationInWindow, from: nil))
     }

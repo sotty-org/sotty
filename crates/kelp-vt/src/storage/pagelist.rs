@@ -349,6 +349,26 @@ impl PageList {
         self.pages.iter().map(Page::link_cells).sum()
     }
 
+    /// 页和 pool 的占用，见 `Terminal::memory_stats`。
+    pub(crate) fn memory(&self, s: &mut crate::MemoryStats) {
+        for p in &self.pages {
+            let [cells, side, styles] = p.capacity_bytes();
+            s.pages += 1;
+            s.cells += cells;
+            s.side += side;
+            s.styles += styles;
+        }
+        s.pool_pages += self.pool.len();
+        s.pool += self
+            .pool
+            .iter()
+            .map(|p| p.capacity_bytes().iter().sum::<usize>())
+            .sum::<usize>();
+        s.other += self.accounted.capacity() * size_of::<usize>()
+            + self.pages.capacity() * size_of::<Page>()
+            + self.pool.capacity() * size_of::<Page>();
+    }
+
     pub(crate) fn for_each_page(&self, mut f: impl FnMut(&Page)) {
         self.pages.iter().for_each(&mut f);
     }
@@ -676,9 +696,15 @@ impl PageList {
 
     #[cfg(test)]
     pub(crate) fn check(&self) {
+        self.check_with(true);
+    }
+
+    /// 同 [`PageList::check`]，`free_slots` 见 [`Page::check_with`]。
+    #[cfg(any(test, feature = "invariants"))]
+    pub(crate) fn check_with(&self, free_slots: bool) {
         let mut total = 0;
         for p in &self.pages {
-            p.check();
+            p.check_with(free_slots);
             total += p.rows.len();
         }
         assert_eq!(total, self.total_rows, "total_rows 不对");

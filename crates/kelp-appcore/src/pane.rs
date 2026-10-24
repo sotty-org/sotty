@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use kelp_core::{ClearOutcome, GridSize, KeyEvent, RenderSnapshot, TerminalCore};
 use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
@@ -26,19 +26,36 @@ fn next_snapshot_stamp() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 合并 PTY 线程的重复唤醒：主线程处理之前，同一个 pane 只发一次（设计草案 §1.3）。
+/// 合并 PTY 线程的重复唤醒：主线程 [`reset`](Self::reset) 之前，同一个 pane 只发一次（设计草案
+/// §1.3）。主线程要画这个 pane 时一直拿到那一帧开画（`Session` 的 `hold_wakeup`），期间的输出
+/// 那一帧会一起取到，不用再唤醒；这期间有没有新输出也记下来，`reset` 时返回。
 #[derive(Clone, Debug, Default)]
-pub struct WakeupGate(Arc<AtomicBool>);
+pub struct WakeupGate(Arc<AtomicU8>);
+
+/// [`WakeupGate`] 的状态：没发唤醒；发了；发了以后又有新内容。
+const GATE_CLEAR: u8 = 0;
+const GATE_SENT: u8 = 1;
+const GATE_MORE: u8 = 2;
 
 impl WakeupGate {
     /// PTY 线程调用：返回 true 表示这次需要真的发出唤醒。
     pub fn arm(&self) -> bool {
-        !self.0.swap(true, Ordering::AcqRel)
+        // 闭包总是返回 Some，结果总是 Ok(之前的状态)
+        let prev = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                Some(if s == GATE_CLEAR {
+                    GATE_SENT
+                } else {
+                    GATE_MORE
+                })
+            });
+        prev == Ok(GATE_CLEAR)
     }
 
-    /// 主线程处理唤醒时调用，之后的新内容会再次唤醒。
-    pub fn reset(&self) {
-        self.0.store(false, Ordering::Release);
+    /// 主线程调用，之后的新内容会再次唤醒。返回发出唤醒以后、放开之前有没有过新内容。
+    pub fn reset(&self) -> bool {
+        self.0.swap(GATE_CLEAR, Ordering::AcqRel) == GATE_MORE
     }
 }
 
@@ -49,6 +66,8 @@ pub struct SpawnOptions {
     pub cwd: Option<PathBuf>,
     /// 额外的环境变量，会覆盖 [`child_env`] 的默认值。
     pub env: Vec<(String, String)>,
+    /// PTY 线程算进这里，退出前等它们收完尸（[`crate::session::Session::shutdown`]）。
+    pub ptys: pty_io::PtyTracker,
 }
 
 pub struct Pane {
@@ -125,6 +144,7 @@ impl Pane {
         let pane_id = random_uuid();
         let token = random_hex();
 
+        let ptys = options.ptys;
         let mut env = child_env(&pane_id, &token);
         env.extend(options.env);
         // kelp-term 的 pty 在没指定 shell 时，macOS 上用 login 启动默认 shell。
@@ -143,13 +163,13 @@ impl Pane {
             Ok(probe) => probe,
             Err(err) => {
                 // drop 会阻塞 wait 子进程，不能在主线程上做（review #4）。
-                pty_io::drop_in_background(pty);
+                pty_io::drop_in_background_tracked(pty, &ptys);
                 return Err(err);
             }
         };
 
         let core: SharedCore = Arc::new(FairMutex::new(core));
-        let (sender, _thread) = pty_io::spawn(pty, core.clone(), listener, true)?;
+        let (sender, _thread) = pty_io::spawn_tracked(pty, core.clone(), listener, true, &ptys)?;
         // 不 join：PTY 线程退出前要 drop Pty（会阻塞 wait 子进程），让它自己结束。
 
         Ok(Self {
@@ -1256,6 +1276,7 @@ mod tests {
         run.pane.snapshot.borrow_mut().viewport = Viewport {
             display_offset: 0,
             history: 50,
+            top: 0,
         };
         assert!(run.pane.wheel(3, at, (40, 50), Modifiers::empty()));
         assert_eq!(take(&run), [Call::Scroll(ViewportScroll::Lines(3))]);
@@ -1624,8 +1645,10 @@ mod tests {
             "unset HISTFILE\nprint kelp-zdotdir-rc\n",
         )
         .unwrap();
+        let ptys = pty_io::PtyTracker::default();
         let options = SpawnOptions {
             env: vec![("ZDOTDIR".to_owned(), zdotdir.path().display().to_string())],
+            ptys: ptys.clone(),
             ..SpawnOptions::default()
         };
         let pane = Pane::spawn(Box::new(core), SIZE, options, gate, listener).unwrap();
@@ -1665,6 +1688,11 @@ mod tests {
             &|| pane.running_process().as_deref() == Some("sleep"),
         );
         assert!(pane.is_running());
+        // 等 login 和 zsh 挂断、收完尸：测试进程可能紧接着退出，PTY 线程一没，晚出生的 shell
+        // 就留成孤儿（[`crate::session::Session::shutdown`]）。
+        drop(pane);
+        let left = ptys.wait(std::time::Instant::now() + Duration::from_secs(5));
+        assert_eq!(left, 0, "the login shell was not reaped");
     }
 
     struct NullSink;
@@ -3573,8 +3601,11 @@ mod tests {
     fn wakeup_gate_coalesces_until_reset() {
         let gate = WakeupGate::default();
         assert!(gate.arm());
+        assert!(!gate.reset(), "nothing came after the wakeup");
+        assert!(gate.arm());
         assert!(!gate.clone().arm());
-        gate.reset();
+        assert!(!gate.arm());
+        assert!(gate.reset(), "more output while held");
         assert!(gate.arm());
     }
 }

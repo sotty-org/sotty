@@ -13,6 +13,11 @@ miniz_oxide = "0.8.9"
 # ground 状态整段文本的 UTF-8 校验（解析器补丁 P-6）。
 simdutf8 = "0.1.5"
 
+[features]
+# `Terminal::check_invariants`：检查页的槽位和旁表、样式表、scrollback 的账、超链接 id、光标和边距。
+# 只给差分测试用，开了也只多一个没人调用的函数。
+invariants = []
+
 [dev-dependencies]
 # 只给 examples/parser_bench.rs 做对照：上游 vte 和 fork 的吞吐对比。
 vte = "0.15.0"

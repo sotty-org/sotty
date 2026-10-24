@@ -281,10 +281,10 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | C0 | BEL、BS、HT、LF/VT/FF、CR、SO/SI（G0/G1，DEC 特殊图形字符集） |
 | ESC | DECSC/DECRC、IND、NEL、RI、HTS、RIS、DECKPAM/DECKPNM、字符集指定、DECALN |
 | CSI 光标 | CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP/VPA/VPR/HPA/HPR、CHT/CBT、TBC |
-| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；P1：DECSCA/DECSED/DECSEL（选择性擦除）；P2：DECCOLM |
+| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；字符保护和选择性擦除：DECSCA（`CSI Ps " q`）、SPA/EPA（`ESC V`、`ESC W`）、DECSED/DECSEL（`CSI ? J`、`CSI ? K`），照 libghostty：DECSED、DECSEL 总是跳过受保护的格子，ED、EL、ECH 只在最近一次打开保护用的是 SPA 时跳过；DECSTR 关掉保护并忘掉用的是哪种，RIS 清掉；DECSC 保存保护开关；alt screen 有自己的"最近一次"。跳过受保护格子时行的属性（软换行等）留着（libghostty 的 clearRows）。和 libghostty 逐格比受保护标记（`kelp-vt-difftest` 的 common 用例、reflow 和 margins 的随机用例）。**矩形区操作 DECFRA、DECERA、DECCRA、DECSERA 不做**：参照实现 libghostty 也没有（esctest 里这几组有 24 个失败），不是漏做；P2：DECCOLM |
 | SGR | 0–9、21–29、30–37/90–97、40–47/100–107、38/48（`;` 和 `:` 两种写法）、4:0–5（下划线样式）、58/59（下划线颜色）、53/55 |
 | 状态 | DECSTR、DECSCUSR（光标形状）、DSR 5/6、DECXCPR |
-| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM、45/1045 反向折行（照 libghostty 的 cursorLeft；DECAWM 开着才起作用，DECSTR 复位）；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll，默认开，和 libghostty 一样）；1036、1039 没实现，DECRQM 报 0 |
+| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM、45/1045 反向折行（照 libghostty 的 cursorLeft；DECAWM 开着才起作用，DECSTR 复位）；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll，默认开，和 libghostty 一样）；1036、1039 没实现，DECRQM 报 0。XTSAVE/XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`）照 libghostty：每个 DEC 模式存一份，再存就覆盖；不认识的模式和 ANSI 模式（没有对应写法）忽略；恢复时当成一次 DECSET/DECRST 执行，副作用照常发生，值没变也一样（1049 照样存光标、清屏，恢复 1048 的关就是恢复光标，恢复 DECOM 回原点）；没存过的恢复成默认值，RIS 清掉存的值，DECSTR 不清。47、1047、1049 存的是在不在 alt screen（和 DECRQM 一样，照 xterm：三个号共用 DP_X_ALTBUF 一个槽，charproc.c savemodes）；恢复时的副作用仍照 libghostty 走 set_dec_mode（xterm 调 ToAlternate/FromAlternate(xw, False)，不存光标、不清屏）。恢复 ?2026 时 libghostty 值没变就不动（stream_terminal.zig 的 restore_mode 和 setMode），kelp 每次都重设 sync_since，同步输出的超时从头算；kelp 重复收到 ?2026h 时本来也是这样，DECRQM 看不出来。和 libghostty 的两处不同见 divergences.toml 的 xtrestore-unsaved-default、decrqm-alt-screen-numbers |
 
 ### 4.2 交互协议
 
@@ -336,7 +336,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
 | XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`kelp-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
-| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。没有 DECSCA，受保护属性（+0x04）不加 |
+| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`kelp-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。受保护的格子（DECSCA、SPA）加 0x04 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
 
@@ -362,7 +362,7 @@ loop {                                      on frame {
 
 - kelp-vt 的 `Terminal` 是 `Send`，内部**不带锁**。锁由 kelp-term 提供，建议用 `parking_lot::Mutex` 加 `unlock_fair`，避免读线程刷屏时渲染线程饿死。【事实】alacritty 用 FairMutex 解决的也是这个问题。
 - **持锁时间约束**：
-  - PTY 侧：每次持锁最多处理 64 KiB（vt-bench 的数据表明在最慢的负载上也只要约 0.4 ms）。
+  - PTY 侧：每次持锁最多处理 64 KiB（vt-bench 的数据表明在最慢的负载上也只要约 0.4 ms）。主线程卡顿后攒下的积压也按这个上限分几次（kelp-render.md §9.2）。
   - 渲染侧：持锁时**只拷贝脏行**，以及光标、选区、颜色这几个小结构，不做字体或实例构建。目标是 1 行脏 ≤ 10 µs，400×120 整屏脏 ≤ 200 µs（每行约 9.6 KB，整屏约 1.15 MB 的 memcpy），在 M1 实测。
 - **事件和回写都不在持锁时回调**：内核先放进内部队列，宿主解锁后再取走。回写字节按产生的顺序排列，保证 DA 紧跟在 OSC 7501;? 之后应答的顺序语义。
 

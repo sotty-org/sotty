@@ -19,8 +19,8 @@ final class NativeChromeTests: XCTestCase {
         // 拖分隔条的测试从 NSApp 的事件队列取事件：别的测试漏下的先清掉。
         while NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) != nil {}
         controller = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
-        chrome = try XCTUnwrap(controller.chromeController)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
+        chrome = controller.chromeController
         controller.sidebarChanged = { [unowned self] width, collapsed in
             reported.append("\(Int(width)) \(collapsed ? "collapsed" : "expanded")")
         }
@@ -145,9 +145,9 @@ final class NativeChromeTests: XCTestCase {
     /// 两个窗口的 toolbar 互不影响：identifier 一样时 AppKit 会互相同步，插 item 时抛异常。
     func testTwoWindowsHaveTheirOwnToolbars() throws {
         let other = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .native)
+            contentSize: NSSize(width: 800, height: 400), runtime: nil)
         defer { other.detach() }
-        let otherChrome = try XCTUnwrap(other.chromeController)
+        let otherChrome = other.chromeController
         layout(KELP_TAB_POSITION_TOP)
         otherChrome.apply(TabLayout(position: .left), animate: false)
         XCTAssertEqual(controller.window.toolbar?.items.map(\.itemIdentifier), [.tabStrip, .newTab])
@@ -239,6 +239,25 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(controller.window.firstResponder === controller.view)
     }
 
+    /// TABS_CHANGED 也交给播报：状态变成 blocked 时 VoiceOver 读 "标题, tooltip"；窗口关掉时排着的取消。
+    func testTabsChangedReachesTheAnnouncer() {
+        let posts = Posts()
+        defer { posts.restore() }
+        layout(KELP_TAB_POSITION_TOP)
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"working","tooltip":"Working","exited":false}]}"#)
+        tabsChanged(
+            #"{"active":7,"tabs":[{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting for you","exited":false}]}"#)
+        XCTAssertEqual(
+            posts.announcements, ["\(NSAccessibilityPriorityLevel.high.rawValue) claude, Waiting for you"])
+        // 2 秒内又变了：排着等定时器。窗口关掉时定时器取消（tearDown 再 detach 一次也没事）。
+        var cancelled = 0
+        controller.announcer.schedule = { _, _ in { cancelled += 1 } }
+        tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"done","tooltip":"Done","exited":false}]}"#)
+        XCTAssertEqual(cancelled, 0)
+        controller.detach()
+        XCTAssertEqual(cancelled, 1, "detach cancels the queued announcement")
+    }
+
     func backdrop(_ controller: TerminalWindowController, blur: Bool) {
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue
@@ -247,12 +266,10 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertTrue(controller.handle(effect: effect))
     }
 
-    /// 模糊垫在终端下面，铺满终端那一栏（包括终端上面那一条）；不接点击；关掉时藏起来。Drawn 也一样。
+    /// 模糊垫在终端下面，铺满终端那一栏（包括终端上面那一条）；不接点击；关掉时藏起来。
     func testTheBackdropBlursBelowTheTerminal() throws {
-        let drawn = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
-        defer { drawn.detach() }
-        for c in [controller!, drawn] {
+        do {
+            let c = controller!
             let container = c.container
             XCTAssertFalse(container.isBlurred)
             backdrop(c, blur: true)
@@ -384,7 +401,7 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertEqual(reported, ["300 collapsed"])
     }
 
-    /// Native 时 SET_MIN_SIZE 只管终端区：窗口的最小尺寸由约束合出来，加上侧栏的最小宽度和标题栏。
+    /// SET_MIN_SIZE 只管终端区：窗口的最小尺寸由约束合出来，加上侧栏的最小宽度和标题栏。
     func testMinSizeIsTheTerminals() {
         layout(KELP_TAB_POSITION_LEFT)
         var effect = kelp_effect_s()
@@ -403,24 +420,84 @@ final class NativeChromeTests: XCTestCase {
         XCTAssertGreaterThan(content.height, 150, "plus the titlebar above the terminal")
     }
 
-    /// Drawn 时没有 split view：内容是终端的父 view，终端铺满；SET_MIN_SIZE 照旧设窗口的
-    /// contentMinSize。
-    func testDrawnKeepsTheViewAsTheContent() {
-        let drawn = TerminalWindowController(
-            contentSize: NSSize(width: 800, height: 400), runtime: nil, chrome: .drawn)
-        defer { drawn.detach() }
-        XCTAssertNil(drawn.chromeController)
-        XCTAssertNil(drawn.window.toolbar)
-        XCTAssertTrue(drawn.window.contentView === drawn.container)
-        XCTAssertTrue(drawn.view.superview === drawn.container)
-        drawn.window.setContentSize(NSSize(width: 640, height: 300))
-        XCTAssertEqual(drawn.view.frame, drawn.container.bounds)
-        XCTAssertEqual(drawn.view.frame.size, NSSize(width: 640, height: 300))
-        XCTAssertTrue(drawn.window.firstResponder === drawn.view)
+    // MARK: 改名什么时候结束（4a-4）
+
+    func beginRename(_ id: UInt64) {
         var effect = kelp_effect_s()
-        effect.tag = KELP_EFFECT_SET_MIN_SIZE.rawValue
-        effect.data.size = kelp_size_s(w: 300, h: 150)
-        XCTAssertTrue(drawn.handle(effect: effect))
-        XCTAssertEqual(drawn.window.contentMinSize, NSSize(width: 300, height: 150))
+        effect.tag = KELP_EFFECT_BEGIN_TAB_RENAME.rawValue
+        effect.data.id = id
+        XCTAssertTrue(controller.handle(effect: effect))
+    }
+
+    let twoTabs = #"{"active":4,"tabs":[{"id":4,"title":"zsh","exited":false},{"id":7,"title":"top","exited":false}]}"#
+
+    /// 窗口关了（detach）：两种位置的输入框都移走，不提交；不移走的话 InlineField 一直留着自己，
+    /// 连带格子和窗口。
+    func testClosingTheWindowEndsARename() throws {
+        var renames: [String] = []
+        controller.tabActions.rename = { id, text, _ in renames.append("\(id) \(text)") }
+        layout(KELP_TAB_POSITION_TOP)
+        XCTAssertTrue(tabsChanged(twoTabs))
+        controller.window.layoutIfNeeded()
+        let strip = chrome.toolbar.tabStrip
+        weak var weakField: InlineField?
+        var field: NSTextField?
+        try autoreleasepool {
+            beginRename(7)
+            XCTAssertEqual(strip.rename.id, 7)
+            weakField = strip.rename.editing?.field
+            field = try XCTUnwrap(weakField?.field)
+            controller.detach()
+        }
+        XCTAssertNil(strip.rename.id)
+        XCTAssertNil(field?.superview)
+        XCTAssertNil(weakField, "the field let go of itself")
+        XCTAssertEqual(renames, [])
+    }
+
+    /// 同上，侧栏里的。
+    func testClosingTheWindowEndsASidebarRename() throws {
+        var renames: [String] = []
+        controller.tabActions.rename = { id, text, _ in renames.append("\(id) \(text)") }
+        layout(KELP_TAB_POSITION_LEFT)
+        XCTAssertTrue(tabsChanged(twoTabs))
+        controller.window.layoutIfNeeded()
+        beginRename(7)
+        let sidebar = try XCTUnwrap(chrome.sidebarTabs)
+        XCTAssertEqual(sidebar.rename.id, 7)
+        let field = try XCTUnwrap(sidebar.rename.editing?.field.field)
+        controller.detach()
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertNil(field.superview)
+        XCTAssertEqual(renames, [])
+    }
+
+    /// 侧栏收起时不开始改名（输入框看不见，打的字会进到看不见的地方）；改名中收起侧栏：先提交。
+    func testACollapsedSidebarDoesNotRename() throws {
+        var renames: [String] = []
+        controller.tabActions.rename = { id, text, _ in renames.append("\(id) \(text)") }
+        layout(KELP_TAB_POSITION_LEFT, collapsed: true)
+        XCTAssertTrue(tabsChanged(twoTabs))
+        controller.window.layoutIfNeeded()
+        let sidebar = try XCTUnwrap(chrome.sidebarTabs)
+        beginRename(7)
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertFalse(controller.window.firstResponder is NSText, "no hidden field editor")
+
+        layout(KELP_TAB_POSITION_LEFT)
+        beginRename(7)
+        XCTAssertEqual(sidebar.rename.id, 7)
+        layout(KELP_TAB_POSITION_LEFT, collapsed: true)
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertEqual(renames, ["7 top"])
+
+        // 用户自己收起（toolbar 的按钮）：同样提交。
+        layout(KELP_TAB_POSITION_LEFT)
+        beginRename(4)
+        XCTAssertEqual(sidebar.rename.id, 4)
+        chrome.toggleSidebar(nil)
+        XCTAssertEqual(chrome.splitViewItems.first?.isCollapsed, true)
+        XCTAssertNil(sidebar.rename.id)
+        XCTAssertEqual(renames, ["7 top", "4 zsh"])
     }
 }

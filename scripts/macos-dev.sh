@@ -5,6 +5,8 @@
 #   --run          构建后运行 Kelp.app
 #   --test         跑 Swift 单元测试（只有 debug：测试要 @testable import）
 #   --update-libs  libkelp_ffi.a 依赖的系统库变了时，改写 macos/Config/RustLibs.xcconfig
+# --test 时环境变量 KELP_XCTEST_ONLY 只跑这些测试（xcodebuild 的 -only-testing，空格分隔），例如
+# KELP_XCTEST_ONLY=KelpShellTests/RuntimeTests/testKeyLatencyFromSendEventToTheTerminal。
 # 产物在 cargo 的 target 目录下：xcode/{Debug,Release}/Kelp.app，DerivedData（含模块缓存）在
 # xcode/DerivedData，不写到 ~/Library/Developer/Xcode。
 set -euo pipefail
@@ -32,8 +34,8 @@ cd "$(dirname "$0")/.."
 #    不编那个文件，所以先比对。
 scripts/gen-xcodeproj.py --check
 
-# 最低系统和 package-macos.sh 一样。cargo 一侧也设，Rust 目标文件和 Swift 的版本一致；由脚本 export，
-# 不用 .cargo/config.toml 的 [env]（shell 里设的值会盖掉它，§4.3）。
+# 最低系统和 Xcode 工程（macos/Config/Shared.xcconfig）一样。cargo 一侧也设，Rust 目标文件和 Swift 的
+# 版本一致；由脚本 export，不用 .cargo/config.toml 的 [env]（shell 里设的值会盖掉它，§4.3）。
 export MACOSX_DEPLOYMENT_TARGET=14.0
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
@@ -89,11 +91,11 @@ if [ "$current" != "$libs" ]; then
     fi
 fi
 
-# 3. xcodebuild。KELP_RUST_LIB_DIR 指向 cargo 的产物；版本号和 package-macos.sh 一样取自 kelp-app。
+# 3. xcodebuild。KELP_RUST_LIB_DIR 指向 cargo 的产物；版本号和 package-macos.sh 一样取自 kelp-ffi。
 #    OBJROOT 也显式给：xcodebuild 会把 -derivedDataPath 里的 /private/tmp 规整成 /tmp，脚本沙盒按
 #    /tmp 放行、内核看到的却是 /private/tmp，Run Script 连自己的脚本文件都读不了（target 在
 #    /tmp 下时）。作为 build setting 传进去的路径保持原样。
-version=$(cargo pkgid -p kelp-app | sed 's/.*[#@]//')
+version=$(cargo pkgid -p kelp-ffi | sed 's/.*[#@]//')
 xcode=(
     xcodebuild -quiet
     -project macos/Kelp.xcodeproj -scheme Kelp -configuration "$config"
@@ -111,7 +113,17 @@ case $action in
         results="$target/xcode/TestResults.xcresult"
         rm -rf "$results"
         status=0
-        "${xcode[@]}" -resultBundlePath "$results" test || status=$?
+        # xctest 跑过 KELP_XCTEST_LIMIT 秒（默认 10 分钟）就 sample 主线程再停掉（xctest-watchdog.sh）。
+        only=()
+        for t in ${KELP_XCTEST_ONLY:-}; do only+=("-only-testing:$t"); done
+        "${xcode[@]}" -resultBundlePath "$results" ${only[@]+"${only[@]}"} test &
+        tests=$!
+        scripts/xctest-watchdog.sh "$tests" "${KELP_XCTEST_LIMIT:-600}" "$target/xcode/xctest-sample.txt" &
+        watchdog=$!
+        # 后台的命令在非交互的 shell 里忽略 SIGINT：Ctrl-C 时自己停掉它们。
+        trap 'kill "$tests" "$watchdog" 2>/dev/null; exit 130' INT TERM
+        wait "$tests" || status=$?
+        kill "$watchdog" 2>/dev/null || true
         summary="$target/xcode/test-summary.json"
         if xcrun xcresulttool get test-results summary --path "$results" >"$summary" 2>/dev/null; then
             count() { plutil -extract "$1" raw -o - "$summary"; }

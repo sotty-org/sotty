@@ -70,12 +70,20 @@ enum JSONValue: Codable, Equatable {
 }
 
 struct WindowState: Codable, Equatable {
+    /// Settings 窗口自己弹的提示框的文案。
+    struct Labels: Codable, Equatable {
+        /// 打不开配置文件时的标题（整句）。
+        var openFailed = ""
+        var ok = ""
+    }
+
     /// 配置文件读不了、有语法错误：能改的项（带 `key` 的）灰掉。
     var problem: String?
     /// 上一次改设置没成功的原因。
     var notice: String?
     var pages: [Page] = []
     var `import` = ImportState()
+    var labels = Labels()
 
     /// 解不开时（两边的形状对不上，是 bug）窗口是空的，原因写进系统日志。
     static func decode(_ json: String) -> WindowState {
@@ -131,7 +139,7 @@ struct Item: Codable, Equatable {
     var problem: String?
     /// Rust 判断这一项现在不起作用（比如背景不透明时的模糊），灰掉。
     var disabled: Bool?
-    /// 系统里没有这个 Objective-C 类时灰掉（Swift 判断，比如玻璃侧栏要 `NSGlassEffectView`）。
+    /// 系统里没有这个 Objective-C 类时灰掉（Swift 用 NSClassFromString 判断）。
     var requiresClass: String?
     /// choice
     var options: [Option]?

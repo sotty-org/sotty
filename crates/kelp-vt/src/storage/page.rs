@@ -98,6 +98,17 @@ impl Side {
         self.links.clear();
     }
 
+    /// 按哈希表的桶数算（`table_bytes`）：清空以后桶还在，见 `Page::capacity_bytes`。
+    fn capacity_bytes(&self) -> usize {
+        super::table_bytes(&self.graphemes)
+            + self
+                .graphemes
+                .values()
+                .map(Extra::heap_bytes)
+                .sum::<usize>()
+            + super::table_bytes(&self.links)
+    }
+
     fn bytes(&self) -> usize {
         self.graphemes
             .values()
@@ -168,6 +179,18 @@ impl Page {
         self.style_epoch = 0;
         self.style_backoff = 0;
         self.serial = serial;
+    }
+
+    /// 按容量算的占用 `[格子和行, 旁表, 样式表]`，给 `Terminal::memory_stats` 用。和 `bytes` 不同，
+    /// 旁表按哈希表的桶数算：页回到 pool、重新启用时旁表清空，但桶不还，这部分也占着内存。
+    pub(crate) fn capacity_bytes(&self) -> [usize; 3] {
+        [
+            self.cells.len() * size_of::<Cell>()
+                + self.rows.capacity() * size_of::<Row>()
+                + self.free.capacity() * size_of::<u32>(),
+            self.side.capacity_bytes(),
+            self.styles.capacity_bytes(),
+        ]
     }
 
     /// 估算的内存占用，用于 scrollback 的字节上限。
@@ -618,21 +641,35 @@ impl Page {
         self.style_epoch += 1;
     }
 
-    /// 检查内部约定，测试和 fuzz 用。
+    /// 检查内部约定，测试和差分测试用（[`crate::Terminal::check_invariants`]）。
     #[cfg(test)]
     pub(crate) fn check(&self) {
+        self.check_with(true);
+    }
+
+    /// 同 [`Page::check`]；`free_slots` 为 false 时不扫空闲槽位是不是空白。这一项要扫几乎整页（每页
+    /// 预分配约 6 万格），差分测试每次比较都扫的话 reflow 套件慢 10 倍，所以差分测试默认不扫。
+    #[cfg(any(test, feature = "invariants"))]
+    pub(crate) fn check_with(&self, free_slots: bool) {
         self.styles.check();
         let cols = self.cols as usize;
-        let mut slots: Vec<u32> = self
+        // 行和空闲表合起来正好占满 cap 个槽位：每个偏移都是整槽、不越界、不重复，个数等于 cap。
+        let mut seen = vec![false; self.cap as usize];
+        for off in self
             .rows
             .iter()
             .map(|r| r.off)
             .chain(self.free.iter().copied())
-            .collect();
-        slots.sort_unstable();
-        let expected: Vec<u32> = (0..self.cap as u32).map(|i| i * cols as u32).collect();
-        assert_eq!(slots, expected, "槽位重复或丢失");
-        for &off in &self.free {
+        {
+            let slot = off as usize / cols;
+            assert!(
+                (off as usize).is_multiple_of(cols) && slot < seen.len() && !seen[slot],
+                "槽位 {off} 重复或不对齐"
+            );
+            seen[slot] = true;
+        }
+        assert_eq!(self.rows.len() + self.free.len(), seen.len(), "槽位丢失");
+        for &off in self.free.iter().filter(|_| free_slots) {
             assert!(
                 self.cells[off as usize..off as usize + cols]
                     .iter()
@@ -643,29 +680,36 @@ impl Page {
         let mut graphemes = 0;
         let mut links = 0;
         for row in &self.rows {
+            assert!(row.len() <= cols, "len 超过列数");
             let cells = self.cells(row);
             assert!(
                 cells[row.len()..].iter().all(|c| c.is_blank()),
                 "len 之后有非空格子"
             );
-            for (col, cell) in cells.iter().enumerate() {
+            // len 之后全是 0，没有标记，只看 len 以内。只查带标记的格子在表里有项，再比项数：每个带标记
+            // 的格子对应表里不同的项，项数相等就说明表里没有别的项（孤儿）。比逐格查两次哈希表快得多，
+            // 差分测试每次比较都要查一遍。
+            for (col, cell) in cells[..row.len()].iter().enumerate() {
                 assert!((cell.style() as usize) <= self.styles.len(), "样式 id 越界");
                 let off = row.off + col as u32;
-                let has = self.side.graphemes.contains_key(&off);
-                assert_eq!(
-                    cell.tag() == ContentTag::Grapheme,
-                    has,
-                    "grapheme 标记和表不一致"
-                );
-                if has {
+                if cell.tag() == ContentTag::Grapheme {
+                    let extra = self.side.graphemes.get(&off);
+                    let n = extra.map_or(0, |e| e.as_str().chars().count());
+                    assert!(n > 0, "grapheme 标记的格子在表里没有项");
+                    assert!(n < MAX_GRAPHEME_CODEPOINTS, "grapheme 项有 {n} 个码点");
                     graphemes += 1;
-                    assert!(row.flags.contains(RowFlags::GRAPHEME));
+                    assert!(
+                        row.flags.contains(RowFlags::GRAPHEME),
+                        "有 grapheme 的行没有标志"
+                    );
                 }
-                let has = self.side.links.contains_key(&off);
-                assert_eq!(cell.has_link(), has, "超链接标记和表不一致");
-                if has {
+                if cell.has_link() {
+                    assert!(
+                        self.side.links.contains_key(&off),
+                        "超链接标记的格子在表里没有项"
+                    );
                     links += 1;
-                    assert!(row.flags.contains(RowFlags::LINK));
+                    assert!(row.flags.contains(RowFlags::LINK), "有超链接的行没有标志");
                 }
                 match cell.wide() {
                     super::Wide::Wide => assert!(
@@ -675,6 +719,13 @@ impl Page {
                     super::Wide::SpacerTail => assert!(
                         col > 0 && cells[col - 1].wide() == super::Wide::Wide,
                         "孤立的 spacer"
+                    ),
+                    // 宽字符在最后一列放不下、折到下一行时才写 spacer head。没有证明过各条路径（resize、
+                    // 边距、reflow）都守住这一条，靠断言兜底：触发了要么是那条路径有 bug，要么是这条约定
+                    // 写错了。
+                    super::Wide::SpacerHead => assert!(
+                        col == cols - 1 && row.flags.contains(RowFlags::WRAPPED),
+                        "spacer head 不在软换行行的最后一列（第 {col} 列）"
                     ),
                     _ => {}
                 }
@@ -753,6 +804,36 @@ impl RowMut<'_> {
             }
         } else if to > len {
             self.row.len = to as u16;
+        }
+    }
+
+    /// 同 [`RowMut::fill`]，但跳过受保护的格子（libghostty 的 `clearUnprotectedCells`）。很少走到，不内联：
+    /// 内联进 EL、ED 会把不看保护的快路径撑大（ED 微基准多 2.5% 指令）。
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill_unprotected(&mut self, from: usize, to: usize, fill: Cell) {
+        let to = to.min(self.cells.len());
+        let mut x = from;
+        while x < to {
+            if self.cells[x].is_protected() {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < to && !self.cells[x].is_protected() {
+                x += 1;
+            }
+            self.fill(start, x, fill);
+        }
+    }
+
+    /// 同 `fill`；`protect` 时跳过受保护的格子。
+    #[inline]
+    pub(crate) fn erase(&mut self, from: usize, to: usize, fill: Cell, protect: bool) {
+        if protect {
+            self.fill_unprotected(from, to, fill);
+        } else {
+            self.fill(from, to, fill);
         }
     }
 

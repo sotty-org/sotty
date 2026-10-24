@@ -1,7 +1,8 @@
 // 设置窗口在 Swift 外壳里的接线（SettingsWindowController，kelp.h 的"设置窗口"）。链接真的
 // libkelp_ffi.a，配置和状态都在临时目录，窗口只建不显示。界面本身（各页排版、搜索、事件的
-// JSON）由 kelp-settings-ui 的 macos_settings 测试覆盖：它编的是同一份 Settings*.swift。
-// 不测 Open Settings File：它会真的用文本编辑器打开文件，Rust 一侧由 kelp-ffi 的 ffi.rs 覆盖。
+// JSON）由 SettingsUITests 覆盖。
+// Open Settings File 只测打不开的路径：打开编辑器的缝在 silenceForTests 里换掉，不真的打开别的
+// app。Rust 一侧由 kelp-ffi 的 ffi.rs 覆盖。
 
 import AppKit
 import CKelp
@@ -63,7 +64,7 @@ final class SettingsTests: XCTestCase {
             stateDir: dir.appendingPathComponent("state"))
         let runtime = try XCTUnwrap(Runtime(argvJSON: argv))
         runtime.pushSystemState()
-        runtime.settings.showsWindow = false
+        runtime.silenceForTests()
         return runtime
     }
 
@@ -83,17 +84,196 @@ final class SettingsTests: XCTestCase {
         model.state.pages.flatMap(\.sections).flatMap(\.items).first { $0.key == key }?.value
     }
 
+    /// "Open Settings File" 经 OPEN_TEXT_EDITOR 交给文本编辑器；编辑器打不开时，Rust 在终端窗口上
+    /// 弹提示，正文是外壳给的原因。
+    func testAFailedEditorShowsANotice() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        var opened: [String] = []
+        runtime.openTextEditor = { url, failed in
+            opened.append(url.path)
+            failed("\(url.path): No application.")
+        }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", runtime.settings.model, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 != nil }
+        try XCTUnwrap(runtime.settings.model).openSettingsFile()
+        XCTAssertEqual(opened, [configFile.path])
+        waitUntil(
+            "the notice on the terminal window", controller.dialogs.lastShown, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 != nil }
+        let spec = try XCTUnwrap(controller.dialogs.lastShown)
+        XCTAssertEqual(controller.dialogs.shownCount, 1)
+        XCTAssertEqual(spec.kind, .notice)
+        XCTAssertEqual(spec.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(spec.body, "\(configFile.path): No application.")
+    }
+
+    /// Settings 窗口显示着时，编辑器打不开的提示弹在 Settings 窗口上（标题和按钮来自 Rust 的
+    /// labels），不经 Rust 弹到终端窗口；Settings 窗口最小化时照旧弹在终端窗口上。
+    func testAFailedEditorAlertsOnTheSettingsWindowWhenItShows() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        runtime.openTextEditor = { url, failed in failed("\(url.path): No application.") }
+        var alerts: [(title: String, text: String, buttons: [String], window: NSWindow)] = []
+        let settings = runtime.settings
+        settings.presentAlert = { alert, window in
+            alerts.append(
+                (alert.messageText, alert.informativeText, alert.buttons.map(\.title), window))
+        }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", settings.model, timeout: 5, step: 0.02,
+            tick: { runtime.tick() }
+        ) { $0 != nil }
+        let model = try XCTUnwrap(settings.model)
+        let reason = "\(configFile.path): No application."
+
+        // 没显示（最小化了，或者关着）、挂着别的 sheet（Choose File 的面板）：交给 Rust 弹在终端
+        // 窗口上。
+        for (state, what) in [
+            ((visible: false, hasSheet: false), "not showing"),
+            ((visible: true, hasSheet: true), "another sheet attached"),
+        ] {
+            let shown = controller.dialogs.shownCount
+            settings.windowState = { _ in state }
+            model.openSettingsFile()
+            waitUntil(
+                "the notice on the terminal window (\(what))", controller.dialogs.shownCount,
+                timeout: 5, step: 0.02, tick: { runtime.tick() }
+            ) { $0 > shown }
+            XCTAssertEqual(controller.dialogs.shownCount, shown + 1, what)
+            XCTAssertEqual(controller.dialogs.lastShown?.body, reason, what)
+            XCTAssertTrue(alerts.isEmpty, what)
+        }
+
+        // 显示着：弹在 Settings 窗口上，终端窗口不再收到。
+        settings.windowState = { _ in (visible: true, hasSheet: false) }
+        model.openSettingsFile()
+        for _ in 0..<5 { runtime.tick() }
+        XCTAssertEqual(alerts.count, 1)
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertEqual(alert.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(alert.text, reason)
+        XCTAssertEqual(alert.buttons, ["OK"])
+        XCTAssertTrue(alert.window === settings.window)
+        XCTAssertEqual(controller.dialogs.shownCount, 2)
+
+        // Rust 没给按钮的文案（两边的形状对不上）：不弹没有字的按钮，交给 Rust。
+        var state = model.state
+        state.labels.ok = ""
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        model.update(json: String(decoding: try encoder.encode(state), as: UTF8.self))
+        XCTAssertEqual(model.state.labels.openFailed, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(model.state.labels.ok, "")
+        model.openSettingsFile()
+        waitUntil(
+            "the notice on the terminal window (no OK label)", controller.dialogs.shownCount,
+            timeout: 5, step: 0.02, tick: { runtime.tick() }
+        ) { $0 > 2 }
+        XCTAssertEqual(alerts.count, 1)
+    }
+
+    /// KELP_FAKE_EDITOR_FAILURE 只在 Debug 构建里认（测试是 Debug 构建）；Release 的编译条件里没有
+    /// DEBUG，这段编不进去（读源码树里的 xcconfig 核对）。不调真的 openTextEditor：变量没生效时它会
+    /// 打开别的 app。
+    func testTheFakeEditorFailureIsDebugOnly() throws {
+        XCTAssertTrue(Runtime.fakesEditorFailure(["KELP_FAKE_EDITOR_FAILURE": "1"]))
+        XCTAssertFalse(Runtime.fakesEditorFailure(["KELP_FAKE_EDITOR_FAILURE": "0"]))
+        XCTAssertFalse(Runtime.fakesEditorFailure([:]))
+
+        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        while dir.path != "/",
+            !FileManager.default.fileExists(atPath: dir.appendingPathComponent("macos/Config").path)
+        {
+            dir.deleteLastPathComponent()
+        }
+        let config = dir.appendingPathComponent("macos/Config")
+        let files = try FileManager.default.contentsOfDirectory(atPath: config.path)
+            .filter { $0.hasSuffix(".xcconfig") }
+        XCTAssertTrue(files.contains("Release.xcconfig"), "\(files)")
+        for name in files where name != "Debug.xcconfig" {
+            let text = try String(
+                contentsOf: config.appendingPathComponent(name), encoding: .utf8)
+            for line in text.split(separator: "\n")
+            where line.contains("SWIFT_ACTIVE_COMPILATION_CONDITIONS") {
+                XCTAssertFalse(line.contains("DEBUG"), "\(name): \(line)")
+            }
+        }
+        let project = try String(
+            contentsOf: dir.appendingPathComponent("macos/Kelp.xcodeproj/project.pbxproj"),
+            encoding: .utf8)
+        XCTAssertFalse(project.contains("SWIFT_ACTIVE_COMPILATION_CONDITIONS"))
+    }
+
+    /// 编辑器的失败在 shutdown 之后才到（NSWorkspace 的完成回调晚于退出）：回调读到的 app 已经是
+    /// nil，什么也不做，不碰已经释放的 app。守住 shutdown 里"free 以后马上置 nil"的顺序。
+    func testAFailureAfterShutdownIsDropped() throws {
+        let runtime = try runtime()
+        // 中途失败时也要放掉 app；正常走到 shutdown 以后再调一次什么也不做。
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        var report: (@MainActor @Sendable (String) -> Void)?
+        runtime.openTextEditor = { _, failed in report = failed }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", runtime.settings.model, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 != nil }
+        try XCTUnwrap(runtime.settings.model).openSettingsFile()
+        let failed = try XCTUnwrap(report, "OPEN_TEXT_EDITOR did not reach the seam")
+        runtime.shutdown()
+        XCTAssertNil(runtime.app)
+        failed("late")
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertNil(runtime.app)
+        XCTAssertEqual(controller.dialogs.shownCount, 0)
+    }
+
+    /// 生产用的完成回调（silenceForTests 换掉了整个 openTextEditor，测不到它）：打开了不调 failed，
+    /// 出错时在主线程上调一次，原因是路径加错误的说明。
+    func testTheOpenCompletionReportsOnlyErrors() {
+        final class Calls: @unchecked Sendable {
+            var reasons: [String] = []
+        }
+        let calls = Calls()
+        let url = URL(fileURLWithPath: "/tmp/kelp-test/config.toml")
+        let done = Runtime.openCompletion(url) { reason in
+            XCTAssertTrue(Thread.isMainThread)
+            calls.reasons.append(reason)
+        }
+        done(nil, nil)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(calls.reasons, [], "opened: no notice")
+
+        let error = NSError(
+            domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError,
+            userInfo: [NSLocalizedDescriptionKey: "No application."])
+        DispatchQueue.global().async { done(nil, error) }
+        waitUntil("the failure on the main thread", calls.reasons.count) { $0 > 0 }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        XCTAssertEqual(calls.reasons, ["/tmp/kelp-test/config.toml: No application."])
+    }
+
     /// ⌘, 经 kelp_app_command 和 OPEN_SETTINGS_WINDOW 建出设置窗口（不显示）；改设置写进
     /// kelp_app_new 给的配置目录，状态跟着变；关了以后的事件不再写；再打开读回文件里的值。
     func testCommandCommaOpensSettingsAndWritesTheConfig() throws {
         let runtime = try runtime()
         defer { runtime.shutdown() }
         runtime.perform(try settingsCommand(runtime), isRepeat: false)
-        let deadline = Date(timeIntervalSinceNow: 5)
-        while runtime.settings.window == nil && Date() < deadline {
-            runtime.tick()
-            _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
-        }
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", runtime.settings.window, timeout: 5, step: 0.02,
+            tick: { runtime.tick() }
+        ) { $0 != nil }
         let settings = runtime.settings
         let window = try XCTUnwrap(settings.window, "OPEN_SETTINGS_WINDOW did not build the window")
         let model = try XCTUnwrap(settings.model)

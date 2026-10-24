@@ -1,4 +1,5 @@
-//! alacritty_terminal 后端：联调期的临时内核，在 kelp-vt 就绪前给 kelp-app 和 kelp-render 用。
+//! alacritty_terminal 后端：联调期的临时内核。现在只给测试作对照（kelp-render 的测试、kelp-appcore 的
+//! `alacritty` feature）。
 //! 只在 feature `alacritty` 下编译，最终不进产品构建。映射规则见 `docs/design/kelp-render.md` §6.4。
 //!
 //! 和 kelp-vt 相比缺的东西：OSC 7 / 133 / 7501 / 9 / 777（alacritty 不解析，`program_status`、
@@ -426,6 +427,7 @@ impl TerminalCore for AlacrittyTerminal {
         snap.viewport = Viewport {
             display_offset: grid.display_offset(),
             history: grid.history_size(),
+            top: 0,
         };
         self.seq += 1;
         snap.source = (self.id, self.seq);
@@ -491,8 +493,9 @@ impl TerminalCore for AlacrittyTerminal {
             }
             ViewportScroll::Top => self.term.scroll_display(Scroll::Top),
             ViewportScroll::Bottom => self.term.scroll_display(Scroll::Bottom),
-            // alacritty 不解析 OSC 133，没有提示符位置
-            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => {}
+            // alacritty 不解析 OSC 133，没有提示符位置；这个后端不支持搜索，没有跳到匹配
+            ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt | ViewportScroll::Reveal(_) => {
+            }
         }
     }
 
@@ -522,6 +525,8 @@ impl TerminalCore for AlacrittyTerminal {
                 self.term.selection = None;
                 self.armed = false;
             }
+            // 这个后端不支持搜索
+            SelectOp::Span { .. } => {}
         }
     }
 

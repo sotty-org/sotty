@@ -1,5 +1,7 @@
 # kelp-render 模块设计草案
 
+> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，手动验证改用 `scripts/macos-dev.sh` 构建的 Kelp.app。
+
 > 作者：kelp-31（开发人员 2）· 2026-10-20 · 状态：草案，待 orchestrator 审
 > 依据：`docs/research/render-proto.md`（以下简称"原型报告"）、`experiments/render-proto/src/`、`docs/research/agent-cli-integration.md` §6、Ghostty 源码（`experiments/.tools/ghostty`，MIT）
 > 标注约定：【实测】= 原型实测数据；【事实】= 有一手来源（源码、官方文档）；【推断】= 设计判断，没验证；【待验证】= 动手前要先做小实验确认
@@ -521,6 +523,8 @@ impl Renderer {
 }
 
 /// 每个 pane 一个：实例缓冲、脏行、上次画的光标、选区和悬停链接。切 tab 时换一个，分屏时每个 pane 一个。
+/// pane 挪到别的窗口（换了渲染器）时不用 app 管：PaneView 记着上次是哪个渲染器画的，换了就丢掉
+/// GPU 数据、整个重建，app 设的悬停链接和预编辑留着（`PaneView::adopt`）。
 impl PaneView {
     pub fn set_hovered_link(&mut self, link: Option<HyperlinkId>);  // id 来自 TerminalCore::hit_test
     /// 分屏时是不是活动 pane，默认是。实际有没有焦点 = Renderer::set_focused 且这里是 true（splits.md §3）
@@ -1256,6 +1260,87 @@ render-bench lock --mb 256 --cols 400 --rows 120 --font-size 10 --offscreen 4800
 - 另一类等待和 PTY 持锁无关：400x120 第 3 轮主线程有两三帧拿锁等了约 10 ms，而那一轮 PTY 持锁最长只有 0.36 ms。【推断】是主线程自己：锁是公平锁，放锁时把锁交给排队的主线程，主线程要被唤醒才能拿到，唤醒被调度延迟了约 10 ms；也可能是主线程在计时开始后、拿锁前被挤下 CPU。要区分需要在主线程上也记线程 CPU 时间，现在没做。
 - 出帧时吞吐量和基线在噪声范围内，主线程每秒 120 次取快照没有拖慢解析。
 - 结论：在 load 6–7 下，拿锁等待 p99 大多在 0.16 ms 以内，偶发的 5–10 ms 都来自调度（PTY 线程持锁时被挤下 CPU，或者主线程唤醒晚了），不是解析持锁太久。按 64 KB 分块的设计不需要改。
+
+#### 9.1.1 CPU 满载时（2026-10-22/23）
+
+问题：CPU 被占满时，主线程（user-interactive）会不会因为等 default QoS 的 PTY 线程而拿锁很久（优先级反转）。判定标准（orchestrator 定）：拿锁 p99 ≤ 1 ms、最长 ≤ 4 ms，吞吐不低于现状的 90%，主线程被挤下 CPU 不增加。
+
+bench 的选项（`render-bench lock`，带 `--features lock-stats`）：
+- `--load N` 另起 N 个 default QoS 的忙线程；
+- `--pty-qos initiated|interactive` 用 override 抬 PTY 线程。合进 C 以后 PTY 线程自己就是 user-initiated，`--pty-qos default` 的意思是"不另外抬"，下表的 A 组（PTY 线程是 default QoS）用现在的 bench 已经复现不了；
+- `--lease narrow` 打开 kelp-term 的实验开关，PTY 线程要拿数据锁时才占 lease；
+- `--role app|cli` 设进程的 task role。
+
+JSON 里有：
+- 主线程拿锁拆开的两段：等 lease、等数据锁；
+- 主线程晚醒和被挤下 CPU 的时长；
+- PTY 线程占 lease 的时长（`*_lease_*`）；
+- 三类线程实际的调度优先级（`main_pri`、`pty_pri`、`load_pri`）。
+
+- 【实测】从终端或 agent 起的进程，task role 是 unspecified：user-initiated、user-interactive 都被压在 default 的优先级 31 上，设置的调用照样返回成功。进程自己设成 `TASK_FOREGROUND_APPLICATION` 以后，default、user-initiated、user-interactive 分别是 31、37、47。前两轮没设 role，三类线程的优先级全一样，作废。`--role app` 是默认值。
+- 【实测】第 3 轮：load 5，512 MB，每组 5 次有效，每轮组的顺序随机。开跑前其他进程 < 4 核，跑的过程中超过 6 核就作废重跑。拿锁 p99 / 最长（ms），以及同一轮内的出帧吞吐比：
+
+| 组 | 优先级 主 / PTY / 忙 | 拿锁 p99 | 拿锁最长 | 吞吐比（同一轮内） |
+|---|---|---|---|---|
+| A0 不加负载 | 47 / 31 / — | 0.10–5.54 | 0.12–42.85 | — |
+| A 现状 | 47 / 31 / 31 | 0.38–10.12 | 0.45–12.44 | 1 |
+| B PTY interactive | 47 / 47 / 31 | 0.08–30.02 | 0.09–67.52 | 0.63–1.28 |
+| C PTY initiated | 47 / 37 / 31 | 0.09–1.09 | 0.16–30.02 | 0.89–1.18 |
+| E narrow lease | 47 / 31 / 31 | 0.31–3.27 | 0.83–10.01 | 0.86–1.09 |
+| A-cli 从终端起 | 31 / 31 / 31 | 0.48–60.05 | 0.52–70.07 | 1 |
+| E-cli | 31 / 31 / 31 | 0.47–9.07 | 0.53–17.04 | 0.99–1.34 |
+
+  - 没有一组 5 次都达标。不开忙线程的 A0 也有一次 42.85 ms。长等待几乎都在 10 ms 的整数倍附近。
+  - 没有长尾的轮次里，拿锁 p99：A 0.38–0.45 ms，B、C 0.08–0.11 ms；PTY 占 lease 的 p99：A 0.46 ms，B、C 0.14–0.15 ms。
+  - E 在 app role 下和 A 比没有稳定的差别（同一轮内 Δp99：−6.85 到 +1.93 ms）。在 cli 下，A-cli 坏的 3 轮里 E-cli 低 20–51 ms。
+- 【推断】app role 下长尾来自机器上别的负载（A0 也有），不是优先级反转；拿锁最长 ≤ 4 ms 这一条在这台机器上分不出各组。cli 下主线程和其他线程同优先级，主线程自己就晚醒 40–60 ms。
+- 【事实·源码】parking_lot 0.12.5 / parking_lot_core 0.9.12 在 macOS 上用每个线程自己的 `pthread_cond` 停车。内核不知道锁在谁手里，所以没有把等待者的优先级推给持锁线程。放锁默认不公平，离上次公平放锁 0–1 ms（随机）以后才直接交给被唤醒的线程。
+- 决定（orchestrator，2026-10-23）：
+  - 选 C：PTY 线程在 macOS 上起来就设 user-initiated（kelp-term `io.rs` 的 `set_pty_thread_qos`），比主线程低，不会和主线程抢。
+  - E 留在 `lock-stats` 的开关后面。
+  - 不换锁（os_unfair_lock）。
+  - Kelp 要不要自己设前台 role，等用户量完真实 Kelp 的 role 再定：从终端 `cargo run` 起的 Kelp 如果也是 31，C 在那里不生效。
+- 【实测】C 有没有让打字和 cat 变慢：release 的 kelp-ffi frame_bench 无窗口自检，A（不设）、C 各 5 次，顺序随机。
+  - 打字回显 p50：从终端起 A 10.2–12.6 ms、C 10.3–10.5 ms；前台 app role A 9.3–9.6 ms、C 9.4–9.5 ms。
+  - 固定时间窗里 cat 解析的量：从终端起 A 279–343 MB、C 306–350 MB；前台 app role A 240–352 MB、C 273–336 MB。cat 的噪声在 ±10% 上下，"没变慢"只能说到这个精度。
+  - 测量条件：frame_bench 是开着 `lock-stats` 编的（kelp-ffi 的 dev-dependency 打开了它），A、C 两边都带着持锁记录的开销；外部负载低于 4 核才开跑，所以这组数只说明不忙的时候没有变慢。满载时的好处来自第 3 轮，第 3 轮是用 override 抬的 PTY 线程，不是 `set_pty_thread_qos` 这条路径。
+
+### 9.2 主线程卡顿以后的积压（`render-bench lock --stall-ms`）
+
+9.1 的 64 KB 一块只管"边读边解析"。主线程拿着锁的时候（改窗口大小时重排、长一点的主线程操作），PTY 线程读不进内核，读到的字节攒在缓冲里，最多 1 MiB（`READ_BUFFER_SIZE`）。上游（alacritty）拿到锁以后把积压一次解析完，所以一次持锁最多约 1.06 MiB，主线程卡顿结束后的那一帧要等这一次持锁。
+
+现在积压也按 64 KB（`MAX_LOCKED_READ`）分几次持锁解析，每次之间用 `unlock_fair` 放锁，排队的主线程直接拿到（kelp-term io.rs 的 `pty_read`，测试 `tests/lock_split.rs`）。
+
+【实测】2026-10-23，release 加 `lock-stats`，`--mb 256`，两个锁槽都拿着（测量期间别人不编译），外部负载峰值 > 6 核的那次作废。三种切法当时用一个实验开关切换，比完删了：off（上游）、bytes（现在的做法）、time:1000（持锁满 1 ms 放一次，每 16 KiB 看一次表）。共 7 轮 47 次：作废 7 次，另有 7 次和测量者自己没拿锁的编译重叠，记作待定，不算；有效 33 次。表里是中位数（最小–最大）。
+
+`--stall-ms 30 --stall-every 12 --type-hz 20`（主线程每 12 帧多拿着锁 30 ms；每秒往 PTY 写 20 个 BEL，子进程原样写回）：
+
+| | off（n=5） | bytes（n=5） | time:1000（n=6） |
+|---|---|---|---|
+| 主线程拿锁等待 p99（ms） | 2.89（2.79–3.22） | 0.09（0.06–0.48） | 0.87（0.85–0.90） |
+| 卡顿之后那一帧的等待 最大（ms） | 3.16（2.90–4.19） | 0.18（0.05–0.42） | 0.90（0.87–0.97） |
+| PTY 持锁 CPU 最大（ms） | 3.62（3.36–4.00） | 0.46（0.35–0.55） | 1.06（1.04–1.07） |
+| 一次持锁解析的字节数 最大 | 1 MiB | 65535 | 384 KiB |
+| 吞吐量 出帧（MB/s） | 140（133–150） | 143（103–145） | 140（115–149） |
+| 回显 p99（ms） | 38.5（37.7–43.2） | 39.9（35.4–42.1） | 38.1（37.0–43.4） |
+
+不卡顿时（只有 `--type-hz 20`）三种切法差不多：拿锁等待 p99 0.07 / 0.11 / 0.08 ms，吞吐量 186 / 178 / 174 MB/s（范围互相重叠），回显 p99 6.7 / 6.6 / 8.7 ms。
+
+- 分开以后，卡顿结束那一帧不再多等约 3 ms（120 Hz 一帧的预算是 8.3 ms），吞吐量看不出损失。
+- 【推断】卡顿时的回显 p99 约 38 ms，三种一样，是那 30 ms 卡顿本身，切法管不了。
+- 这些都是离屏 bench 的数字，真窗口里没量。
+- 测量在 9.1.1 的 C 合进来之前：PTY 线程是 default QoS，bench 没设前台 role（三类线程都在优先级 31），也没开 `--load`。
+- 复查后的两处修改（kelp-d9、afb）：
+  - 积压那几轮拿锁之前不读 PTY，直接阻塞等锁。原来先读再 `try_lock`，主线程持锁期间会空转。Linux 上子进程退出以后读到 EIO，还会把没解析的积压丢掉。
+  - 读出错时手上还有字节的，先解析完再返回错误。
+  - 【实测】2026-10-24 第一处修改的前后对照，条件同 9.1.1 合进来以后（PTY 线程 user-initiated，bench 默认前台 role），每组 5 次，没有作废的。stall30：拿锁等待 p99 0.080 → 0.098 ms，卡顿之后那一帧的等待最大 0.187 → 0.193 ms，出帧吞吐 110 → 110 MB/s。plain：吞吐 131 → 132 MB/s。看不出差别。
+- 测试（kelp-term `tests/`）：
+  - `lock_split`：每次持锁最多 64 KB。
+  - `lock_order`：切开以后内容和顺序一个字节不错（`seq` 的输出逐字节比对）。
+  - 两块之间公平地放 lease（`unlock_fair`）没有测试。公平放锁和普通放锁只在亚毫秒的尺度上有区别：parking_lot 离上一次公平放锁超过 0–1 ms（随机）时，普通放锁也直接交接。测试只能靠调度来区分，会偶发失败。
+  - `lock_backlog`：积压那几轮不空转。
+- 回显用子进程里另一个 `cat` 写回，不用 tty 自己的回显：输出队列被 cat 灌满时，tty 的回显会丢（【实测】34 个只回来 8–11 个），进程写回的会排队等。
+- 【实测】bench 原来在子进程结束时少数一个 BEL（64 段里 10 段各少 1 个，三种切法都有，主线程不碰锁的基线段也有）：最后一个 BEL 发出时，回显的 `cat` 已经被停掉了。现在子进程输出结束标记、等 0.5 秒再停回显，144 段、22096 个 BEL 一个不少（20 Hz 和 200 Hz）。
 
 ## 10. 不依赖接口、可以先动手的部分
 

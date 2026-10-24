@@ -8,10 +8,12 @@ mod dispatch;
 mod keys;
 mod links;
 mod measure;
+mod memory;
 mod mouse;
 mod ops;
 mod osc;
 mod screen;
+mod search;
 mod selection;
 mod snapshot;
 mod status;
@@ -23,14 +25,16 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    ClearOutcome, ClipboardKind, CursorShape, GridSize, HitInfo, Identity, KeyEvent, Modes,
-    MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SelectOp, SelectionKind,
-    TermConfig, TermEvent, TerminalCore, TextCluster, ViewPoint, ViewportScroll,
+    ClearOutcome, ClipboardKind, CursorShape, FindOutcome, GridSize, HitInfo, Identity, KeyEvent,
+    Modes, MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SearchMatch,
+    SearchQuery, SearchSpace, SelectOp, SelectionKind, TermConfig, TermEvent, TerminalCore,
+    TextCluster, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
 use crate::parser::Parser;
 use crate::storage::{Cell, FxHashMap, PageList, Semantic, Tracked};
+pub use memory::MemoryStats;
 use screen::{Cursor, Screen};
 
 /// 解析器之外的全部状态。
@@ -43,6 +47,9 @@ pub(crate) struct State {
     alt: Screen,
     alt_active: bool,
     modes: ModeSet,
+    /// XTSAVE（`CSI ? Pm s`）存下的 DEC 模式。初值是各模式的默认值，RIS 清回去，DECSTR 不动
+    /// （libghostty 的 ModeState.saved）。
+    saved_modes: ModeSet,
     /// 滚动区，两端都包含。
     top: u16,
     bottom: u16,
@@ -121,6 +128,9 @@ pub(crate) struct State {
     checksum: checksum::Flags,
     /// RIS、DECSTR 恢复成的算法，见 [`Terminal::set_checksum_default`]。
     checksum_default: checksum::Flags,
+    /// 搜索用的布局代号（`SearchSpace::layout`）：行的稳定编号重新排过、或者换了一套（resize、切屏、
+    /// RIS）时加一。
+    layout: u64,
 }
 
 /// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
@@ -148,6 +158,42 @@ enum Viewport {
 }
 
 impl State {
+    /// 见 [`Terminal::check_invariants`]。
+    #[cfg(any(test, feature = "invariants"))]
+    fn check(&self, free_slots: bool) {
+        for (name, s) in [("主屏", &self.primary), ("alt screen", &self.alt)] {
+            s.pages.check_with(free_slots);
+            assert_eq!(s.pages.cols(), self.cols, "{name}：页的列数不对");
+            let c = s.cursor;
+            assert!(c.x < self.cols && c.y < self.rows, "{name}：光标出界 {c:?}");
+            // 超链接表回收时只留两个屏幕的页和光标里出现过的 id（retain_used_links），反过来这些 id
+            // 必须都还在表里。
+            s.pages.for_each_page(|p| {
+                for id in p.link_ids() {
+                    assert!(
+                        self.links.uri(id).is_some(),
+                        "{name}：页里的超链接 {id} 不在表里"
+                    );
+                }
+            });
+            if let Some(id) = c.link {
+                assert!(
+                    self.links.uri(id).is_some(),
+                    "{name}：光标的超链接 {id} 不在表里"
+                );
+            }
+        }
+        assert!(
+            self.top <= self.bottom && self.bottom < self.rows,
+            "滚动区不对"
+        );
+        assert!(
+            self.left <= self.right && self.right < self.cols,
+            "左右边距不对"
+        );
+        assert_eq!(self.tabs.len(), self.cols as usize, "tab 位个数不对");
+    }
+
     /// 视口底部离最新一行有多少行；0 表示跟随输出。
     fn viewport_offset(&self) -> usize {
         if self.alt_active {
@@ -264,6 +310,10 @@ impl State {
                 self.viewport = Viewport::Active;
                 return;
             }
+            ViewportScroll::Reveal(row) => {
+                self.reveal(row);
+                return;
+            }
             ViewportScroll::PrevPrompt | ViewportScroll::NextPrompt => {
                 let dir = if scroll == ViewportScroll::PrevPrompt {
                     -1
@@ -326,6 +376,36 @@ impl State {
                     self.viewport = Viewport::Pin;
                 }
             }
+        }
+    }
+
+    /// `ViewportScroll::Reveal`：第 `row` 行（稳定编号）不在视口里时，历史里的行滚到视口中间（到顶就停在
+    /// 顶上），活动区里的行回到底部（跟随输出，不把视口 pin 在活动区附近）。已经修剪掉、或者还没有的行
+    /// 不动。只在主屏上调（alt screen 的视口不动）。
+    fn reveal(&mut self, row: u64) {
+        let pages = &self.primary.pages;
+        let (first, history) = (pages.first_stable(), pages.history());
+        let rows = self.rows as usize;
+        let Some(i) = row.checked_sub(first).map(|i| i as usize) else {
+            return;
+        };
+        let top = history - self.viewport_offset();
+        if i >= history + rows || (top..top + rows).contains(&i) {
+            return;
+        }
+        if i >= history {
+            self.viewport = Viewport::Active;
+            return;
+        }
+        let t = i.saturating_sub(rows / 2);
+        if t == 0 {
+            self.viewport = Viewport::Top;
+        } else {
+            self.primary.viewport_pin = Tracked {
+                row: first + t as u64,
+                col: 0,
+            };
+            self.viewport = Viewport::Pin;
         }
     }
 
@@ -400,6 +480,7 @@ impl Terminal {
                 alt: Screen::new(cols, rows, 0),
                 alt_active: false,
                 modes: ModeSet::default(),
+                saved_modes: ModeSet::default(),
                 top: 0,
                 bottom: rows - 1,
                 left: 0,
@@ -447,6 +528,7 @@ impl Terminal {
                 checksum_reports: false,
                 checksum: Default::default(),
                 checksum_default: Default::default(),
+                layout: 0,
             },
         }
     }
@@ -466,6 +548,42 @@ impl Terminal {
     /// 光标在不在提示符上，⌘K 据此决定要不要让 shell 重画提示符（`clear_to_start`）。差分测试用。
     pub fn cursor_at_prompt(&self) -> bool {
         self.st.cursor_at_prompt()
+    }
+
+    /// 检查内部约定，不对就 panic：两个屏幕的页（槽位、旁表和格子的标记一一对应、宽字符成对、样式表）
+    /// 和 scrollback 的账，页里和光标上的超链接 id 都还在超链接表里，光标、滚动区、左右边距在屏内，
+    /// tab 位和列数一样多。看不见的错（旁表里的孤儿项、丢了行标志）只有这样才查得出来。
+    ///
+    /// `free_slots` 为 true 时还扫每页的空闲槽位是不是空白：这一项要扫几乎整页，差分测试默认不开
+    /// （kelp-vt-difftest 的 README）。
+    ///
+    /// 故意不查的（允许的松弛，以后要收紧先看这里）：
+    /// - GRAPHEME、LINK 行标志可以多置（本行已经没有项）：`RowMut::set`、`move_cells` 的源行、
+    ///   `drop_side` 都不清标志。标志只决定走不走慢路径，多置只会慢。
+    /// - `len` 以内可以有空白格子：`len` 是"可能非空"的上界（`Row` 的文档）。
+    /// - 超链接表里可以有没人用的 id：回收是摊还的，表长到存活数的 2 倍才回收。
+    /// - DECSC 存的光标可以在屏外：resize 不收缩它，`restore_cursor` 恢复时按当前尺寸夹。
+    /// - WRAP_CONT 不一定和上一行的 WRAPPED 成对：清屏、IL、DL 只清本行的标记（`RowFlags::WRAP_CONT`
+    ///   的文档，libghostty 相同）。
+    /// - PLACEHOLDER 行标志是"写过"，不是"现在有"，可以多置。
+    /// - `pending_wrap` 为 true 时不要求光标在右边距或最后一列：没核实过 resize 之后是不是总成立。
+    #[cfg(any(test, feature = "invariants"))]
+    #[doc(hidden)]
+    pub fn check_invariants(&self, free_slots: bool) {
+        self.st.check(free_slots);
+    }
+
+    /// 整个屏幕（scrollback 加活动区）第 `i` 行哪些格子受保护（DECSCA、SPA），行号同
+    /// [`Terminal::snapshot_from`]。快照里没有这一项。差分测试用。
+    #[doc(hidden)]
+    pub fn row_protected(&self, i: usize) -> Vec<bool> {
+        self.st
+            .screen()
+            .pages
+            .row(i)
+            .map_or_else(Vec::new, |(page, row)| {
+                page.cells(row).iter().map(|c| c.is_protected()).collect()
+            })
     }
 
     /// 活动区第 `y` 行的 OSC 133 标记：(133;A 的行, 提示符的续行)。差分测试用。
@@ -690,6 +808,7 @@ impl TerminalCore for Terminal {
             return;
         }
         let st = &mut self.st;
+        st.layout += 1;
         // 只有主屏、并且 DECAWM 开着才 reflow（libghostty 相同）。
         let reflow = st.modes.get(Mode::Autowrap);
         for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
@@ -896,6 +1015,21 @@ impl TerminalCore for Terminal {
 
     fn selection_text(&self) -> Option<String> {
         self.st.selection_text()
+    }
+
+    fn search_space(&self, query: &SearchQuery<'_>) -> Option<SearchSpace> {
+        Some(self.st.search_space(query))
+    }
+
+    fn find(
+        &self,
+        query: &SearchQuery<'_>,
+        layout: u64,
+        rows: Range<u64>,
+        max_matches: usize,
+        out: &mut Vec<SearchMatch>,
+    ) -> FindOutcome {
+        self.st.find(query, layout, rows, max_matches, out)
     }
 
     fn has_selection(&self) -> bool {
