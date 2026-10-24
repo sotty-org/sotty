@@ -1,5 +1,7 @@
 # Settings 窗口
 
+> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，手动验证改用 `scripts/macos-dev.sh` 构建的 Kelp.app。
+
 负责人：kelp-e2（kelp-22）。状态：选型已定（Swift + SwiftUI，用户 2026-10-21 定），最小验证在 dev/kelp-swift-spike 上（§2.1）。界面原型在 scratchpad 里（不进仓库），路径见给 orchestrator 的消息。
 
 ## 1. 要做什么

@@ -912,3 +912,14 @@ pub(super) struct SavedTitle {
     /// 只入栈窗口标题（`CSI 22 ; 2 t`）时是 None，出栈时 icon 标题不动。
     icon: Option<Option<String>>,
 }
+
+impl SavedTitle {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.title.as_ref().map_or(0, String::capacity)
+            + self
+                .icon
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or(0, String::capacity)
+    }
+}

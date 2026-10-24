@@ -724,7 +724,7 @@ padding = 4 # tight
         );
     }
 
-    /// Kelp 自己写的模板（kelp-app 的 `config::template()`，那边有测试保证这份拷贝是新的）。
+    /// Kelp 自己写的模板（kelp-appcore 的 `config::template()`，那边有测试保证这份拷贝是新的）。
     const TEMPLATE: &str = include_str!("../tests/fixtures/settings/kelp-template.toml");
 
     /// 模板形状的测试导入的 Ghostty 配置：根级、[font]、[text] 各有值，还有模板里没有的

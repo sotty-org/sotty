@@ -1,9 +1,11 @@
 // 输出那一半的观测端（G11 A）：用 ScreenCaptureKit 只抓被测终端的一个窗口，而且只抓窗口正中 4×4 点
-// 的一小块（sourceRect）。probe 的格子就在终端网格正中。每来一帧新画面，记下 WindowServer 显示它的
+// 的一小块（sourceRect）。probe 的格子在终端网格正中；网格不在窗口正中时（比如开着侧栏），用
+// --dx、--dy 把这一小块挪过去（点，正数向右、向下）。每来一帧新画面，记下 WindowServer 显示它的
 // 时刻（SCStreamFrameInfoDisplayTime，mach_absolute_time 的 tick）和这一小块中心像素的亮度。
 // 帧不落盘，日志里只有时间和亮度。
 //
 //   open -n LatencyCapture.app --args --pid <终端的 PID> --out <capture.tsv> [--seconds 120]
+//       [--dx <点>] [--dy <点>]
 //
 // 要"录屏与系统录音"权限，给的是 LatencyCapture.app 自己（用 open 起，不从终端起），见 README。
 
@@ -60,6 +62,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 guard let pid = arg("--pid").flatMap(Int32.init) else { fail("--pid <terminal pid> is required") }
 guard let outPath = arg("--out") else { fail("--out <file> is required") }
 let seconds = arg("--seconds").flatMap(Double.init) ?? 120
+let dx = arg("--dx").flatMap(Double.init) ?? 0
+let dy = arg("--dy").flatMap(Double.init) ?? 0
 
 let content: SCShareableContent
 do {
@@ -74,14 +78,21 @@ guard
         .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
 else { fail("no on-screen window for pid \(pid)") }
 
+let source = CGRect(
+    x: window.frame.width / 2 + dx - 2, y: window.frame.height / 2 + dy - 2, width: 4, height: 4)
+guard CGRect(origin: .zero, size: window.frame.size).contains(source) else {
+    fail("--dx \(dx) --dy \(dy) puts the sample outside the \(window.frame.size) window")
+}
+
 FileManager.default.createFile(atPath: outPath, contents: nil)
 guard let out = FileHandle(forWritingAtPath: outPath) else { fail("cannot write \(outPath)") }
 out.write(
-    Data("# capture pid=\(pid) window=\(Int(window.frame.width))x\(Int(window.frame.height))\n".utf8))
+    Data(
+        "# capture pid=\(pid) window=\(Int(window.frame.width))x\(Int(window.frame.height)) dx=\(dx) dy=\(dy)\n"
+            .utf8))
 
 let config = SCStreamConfiguration()
-config.sourceRect = CGRect(
-    x: window.frame.width / 2 - 2, y: window.frame.height / 2 - 2, width: 4, height: 4)
+config.sourceRect = source
 // 输出 8×8 像素（Retina 上就是 4×4 点原样）。
 config.width = 8
 config.height = 8

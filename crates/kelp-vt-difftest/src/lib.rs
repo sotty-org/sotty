@@ -3,6 +3,7 @@
 //! 参照内核实现 [`Reference`]：alacritty_terminal 总是可用；libghostty-vt 要打开 `ghostty` feature。
 //! 归一化规则见 README。
 
+pub mod agent_load;
 pub mod alacritty;
 #[cfg(feature = "ghostty")]
 pub mod ghostty;

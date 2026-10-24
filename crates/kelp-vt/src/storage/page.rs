@@ -98,6 +98,17 @@ impl Side {
         self.links.clear();
     }
 
+    /// 按哈希表的桶数算（`table_bytes`）：清空以后桶还在，见 `Page::capacity_bytes`。
+    fn capacity_bytes(&self) -> usize {
+        super::table_bytes(&self.graphemes)
+            + self
+                .graphemes
+                .values()
+                .map(Extra::heap_bytes)
+                .sum::<usize>()
+            + super::table_bytes(&self.links)
+    }
+
     fn bytes(&self) -> usize {
         self.graphemes
             .values()
@@ -168,6 +179,18 @@ impl Page {
         self.style_epoch = 0;
         self.style_backoff = 0;
         self.serial = serial;
+    }
+
+    /// 按容量算的占用 `[格子和行, 旁表, 样式表]`，给 `Terminal::memory_stats` 用。和 `bytes` 不同，
+    /// 旁表按哈希表的桶数算：页回到 pool、重新启用时旁表清空，但桶不还，这部分也占着内存。
+    pub(crate) fn capacity_bytes(&self) -> [usize; 3] {
+        [
+            self.cells.len() * size_of::<Cell>()
+                + self.rows.capacity() * size_of::<Row>()
+                + self.free.capacity() * size_of::<u32>(),
+            self.side.capacity_bytes(),
+            self.styles.capacity_bytes(),
+        ]
     }
 
     /// 估算的内存占用，用于 scrollback 的字节上限。

@@ -1732,8 +1732,8 @@ mod tests {
             (down.key.as_str(), down.command, down.shift),
             ("D", true, true)
         );
-        // ⌘⇧↩ 也装到菜单上。AppKit 不比 Shift，⌘↩ 不被它吃掉靠 kelp-platform 的
-        // KelpMainMenu 严格比较（tests/macos_menu.rs）。
+        // ⌘⇧↩ 也装到菜单上。AppKit 不比 Shift，⌘↩ 不被它吃掉靠 Swift 外壳的
+        // KelpMainMenu 严格比较（MenuBar.swift、MenuBarTests.swift）。
         let zoom = mac_shortcut(Action::ZoomPane).unwrap();
         assert_eq!(
             (
@@ -1830,7 +1830,7 @@ mod tests {
 
     /// Mac 上带 Shift 的字母写成大写并且带上 SHIFT 位，反过来大写字母也一定带 SHIFT。AppKit 只认
     /// Shift 之后的字符（Cmd+Shift+D 的字符是 "D"），菜单匹配又不看 Shift：写成 "d" 加 Shift，
-    /// 菜单项会被 Cmd+D 触发；写成 "D" 不带 Shift，Cmd+Shift+D 又会被 kelp-platform 当成只差
+    /// 菜单项会被 Cmd+D 触发；写成 "D" 不带 Shift，Cmd+Shift+D 又会被 KelpMainMenu 当成只差
     /// Shift 藏起来（kelp-shell.md §10.3），快捷键都会悄悄失效。
     fn shifted_letter_is_consistent(key: &str, shift: bool) -> bool {
         let mut chars = key.chars();

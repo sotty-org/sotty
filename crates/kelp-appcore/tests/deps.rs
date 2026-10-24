@@ -1,6 +1,5 @@
 //! kelp-appcore 和 kelp-ffi 的依赖图里不能有 winit 和 objc2-app-kit（`docs/design/macos-shell.md`
-//! §2.2）：它们要能链进 Swift 外壳，那边由 AppKit 自己管窗口和事件循环。也不能有 kelp-platform：
-//! 过渡期它反过来依赖 kelp-appcore（拿菜单 spec），而且它的 macOS 部分就是 AppKit。
+//! §2.2）：它们要能链进 Swift 外壳，那边由 AppKit 自己管窗口和事件循环。
 //!
 //! 读 `cargo metadata` 的解析结果，从这两个 crate 出发，沿普通依赖和构建依赖走（dev 依赖不链进
 //! 产物，不算），所有平台都算。所有 feature 都打开（`--all-features`），可选依赖也算进去，只会多报、
@@ -11,7 +10,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const FORBIDDEN: &[&str] = &["winit", "objc2-app-kit", "kelp-platform"];
+const FORBIDDEN: &[&str] = &["winit", "objc2-app-kit"];
 
 /// 要检查的 crate。kelp-ffi 第 1 阶段才建，建了以后自动检查。
 const CHECKED: &[&str] = &["kelp-appcore", "kelp-ffi"];
@@ -117,7 +116,7 @@ fn str_of(v: &Value) -> String {
 }
 
 #[test]
-fn appcore_and_ffi_do_not_depend_on_winit_appkit_or_kelp_platform() {
+fn appcore_and_ffi_do_not_depend_on_winit_or_appkit() {
     let graph = Graph::load();
     assert!(
         graph.id_of("kelp-appcore").is_some(),
@@ -140,28 +139,43 @@ fn appcore_and_ffi_do_not_depend_on_winit_appkit_or_kelp_platform() {
     }
 }
 
-/// 检查本身要能抓到：winit 前端（kelp-app）就依赖 winit。
+/// 检查本身要能抓到。工作区里已经没有正常依赖 winit 的 crate（winit 前端 kelp-app 已删），
+/// 用一份手写的 metadata：间接的普通依赖、构建依赖都要报出来，dev 依赖不报。
 #[test]
-fn the_check_finds_winit_in_the_winit_frontend() {
-    let graph = Graph::load();
-    let found = graph.forbidden_from(graph.id_of("kelp-app").expect("kelp-app"));
-    assert!(
-        found.iter().any(|chain| chain == &["kelp-app", "winit"]),
-        "{found:?}"
+fn the_check_finds_normal_and_build_dependencies() {
+    let graph = Graph::parse(&serde_json::json!({
+        "packages": [
+            {"id": "app", "name": "app"},
+            {"id": "mid", "name": "mid"},
+            {"id": "winit", "name": "winit"},
+            {"id": "appkit", "name": "objc2-app-kit"},
+        ],
+        "resolve": {"nodes": [
+            {"id": "app", "deps": [
+                {"pkg": "mid", "dep_kinds": [{"kind": null}]},
+                {"pkg": "appkit", "dep_kinds": [{"kind": "build"}]},
+            ]},
+            {"id": "mid", "deps": [
+                {"pkg": "winit", "dep_kinds": [{"kind": null}]},
+            ]},
+            {"id": "winit", "deps": []},
+            {"id": "appkit", "deps": []},
+        ]},
+    }));
+    let mut found = graph.forbidden_from("app");
+    found.sort();
+    assert_eq!(
+        found,
+        [vec!["app", "mid", "winit"], vec!["app", "objc2-app-kit"]]
     );
-}
-
-/// kelp-platform 也在禁用表里：winit 前端直接依赖它。
-#[test]
-fn the_check_finds_kelp_platform_in_the_winit_frontend() {
-    let graph = Graph::load();
-    let found = graph.forbidden_from(graph.id_of("kelp-app").expect("kelp-app"));
-    assert!(
-        found
-            .iter()
-            .any(|chain| chain == &["kelp-app", "kelp-platform"]),
-        "{found:?}"
-    );
+    let only_dev = Graph::parse(&serde_json::json!({
+        "packages": [{"id": "app", "name": "app"}, {"id": "winit", "name": "winit"}],
+        "resolve": {"nodes": [
+            {"id": "app", "deps": [{"pkg": "winit", "dep_kinds": [{"kind": "dev"}]}]},
+            {"id": "winit", "deps": []},
+        ]},
+    }));
+    assert!(only_dev.forbidden_from("app").is_empty());
 }
 
 /// dev 依赖不算：kelp-render 的测试用 winit 和 objc2-app-kit 开窗口、建 NSView，产物里没有它们。

@@ -6,11 +6,11 @@
 //! - [`cli`]：`kelp import …` 的参数和流程，`kelp` 命令只把参数交过来；
 //! - `session`（feature `session`）：设置窗口的 Import 页用，确认后把设置合并进已有的 `config.toml`；
 //! - `edit`（feature `session`）：读 `config.toml`、把一段配置合并进去，保留注释和格式。session 和
-//!   kelp-app 改单个键时共用。
+//!   kelp-appcore 改单个键（`config_write`）时共用。
 //!
 //! 这个 crate 链接进 `kelp` 命令（hook 每个事件都会启动一次），只依赖 toml 和 libc（`session`
 //! 另加 toml_edit，`kelp` 命令不打开），不依赖 kelp-render。自带主题的名单和配置目录的取法因此
-//! 在这里各留一份，kelp-app 有测试保证一致。
+//! 在这里各留一份，kelp-appcore 的 `config.rs`、`themes.rs` 有测试保证一致。
 
 pub mod cli;
 mod color;
@@ -38,7 +38,7 @@ use std::path::PathBuf;
 pub use load::Env;
 pub use report::{Entry, Kind, Report, is_bidi_control};
 
-/// Kelp 认的字号（pt），和 kelp-app 的 `config::MIN_FONT_SIZE..=MAX_FONT_SIZE` 相同。超出的值
+/// Kelp 认的字号（pt），和 kelp-appcore 的 `config::MIN_FONT_SIZE..=MAX_FONT_SIZE` 相同。超出的值
 /// 不导入：写进 config.toml 会被 Kelp 当成错误，太大的数还会写成超出 i64 的整数，整份读不了。
 pub const FONT_SIZE: std::ops::RangeInclusive<f64> = 4.0..=200.0;
 
@@ -93,7 +93,7 @@ pub fn builtin_theme(name: &str) -> Option<&'static str> {
 }
 
 /// Kelp 的配置目录：`$XDG_CONFIG_HOME/kelp`，没设（或者不是绝对路径）时 `~/.config/kelp`。
-/// 和 kelp-app 的 `config::default_path` 取法一样（那边有测试核对）。
+/// 和 kelp-appcore 的 `config::default_path` 取法一样（那边有测试核对）。
 pub fn config_dir(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     let base = xdg_config_home
         .map(PathBuf::from)
