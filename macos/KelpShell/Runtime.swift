@@ -33,13 +33,15 @@ final class Runtime {
     /// 打不开时在主线程上调第二个参数，给的是给用户看的原因。
     var openTextEditor: @MainActor (URL, @escaping @MainActor @Sendable (String) -> Void) -> Void = {
         url, failed in
-        if Runtime.fakesEditorFailure(ProcessInfo.processInfo.environment) {
-            let error = NSError(
-                domain: "Kelp", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "KELP_FAKE_EDITOR_FAILURE is set."])
-            Runtime.openCompletion(url, failed: failed)(nil, error)
-            return
-        }
+        #if DEBUG
+            if Runtime.fakesEditorFailure(ProcessInfo.processInfo.environment) {
+                let error = NSError(
+                    domain: "Kelp", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "KELP_FAKE_EDITOR_FAILURE is set."])
+                Runtime.openCompletion(url, failed: failed)(nil, error)
+                return
+            }
+        #endif
         let workspace = NSWorkspace.shared
         let done = Runtime.openCompletion(url, failed: failed)
         let configuration = NSWorkspace.OpenConfiguration()
@@ -51,7 +53,8 @@ final class Runtime {
             [url], withApplicationAt: editor, configuration: configuration, completionHandler: done)
     }
     /// 手动验证"打不开编辑器"用（macos-shell.md §5.2）：Debug 构建里设了 KELP_FAKE_EDITOR_FAILURE=1
-    /// 时不打开编辑器，直接报一个假的错误。Release 构建里没有这段，恒为 false。
+    /// 时不打开编辑器，直接报一个假的错误。Release 构建里没有这段，恒为 false；用到这个变量名的
+    /// 代码都要在 `#if DEBUG` 里（SettingsTests.testTheFakeEditorFailureIsDebugOnly 读源码核对）。
     nonisolated static func fakesEditorFailure(_ environment: [String: String]) -> Bool {
         #if DEBUG
             return environment["KELP_FAKE_EDITOR_FAILURE"] == "1"
