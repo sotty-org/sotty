@@ -1118,7 +1118,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
   - 每次 `kelp_window_resize` 之前推 `titlebarMetrics`（标题栏盖住 view 的高度、红绿灯的并集、全屏）。全屏等 `DidEnter` 以后才推（几何那时才对），不在 `WillEnter` 推；进出失败时按现在的状态重推。
   - `SET_MIN_SIZE` 设 `contentMinSize`（整个内容区）；`TerminalContainer` 是窗口的 `contentView`，终端铺满。
 - 后来加的、手工合进去的：`TABS_CHANGED`（Drawn 也发，bf499709）存在窗口控制器的 `tabs` 里，交给 `TabAnnouncer` 播报、交给 Runtime 清已关 tab 的通知；点通知用它找 tab 在哪个窗口，再调 `kelp_tab_select`。`TopWindow`、`dropsOnKelp` 照旧。`POPUP_MENU` 的 anchor 为 `SAVED`（只有原生 tab 栏用过）时不弹。
-- 测试：`TitlebarTests`（双击的几种设置、点击次数、`TITLEBAR_PRESS` 在下一轮做以及不做的几种情况、标题栏几何和标准标题栏、tooltip、最小尺寸）；`RuntimeTests` 的 `testTheTitlebarIsPushedBeforeEveryResize`、`testAWindowTurnsOpaqueInFullScreen`（全屏换成假的：不显示的窗口进不去）、`testNoticesFollowTheirTab`（Drawn 下的点通知和清通知）、`testTabMenusAndRenameReachTheLibrary`（右键 Rust 画的 tab、Rename Tab、就地改名、新标题经 `TABS_CHANGED` 回来）；`InlineFieldTests.testTheControllerRunsInlineEditsFromEffects`。
+- 测试：`TitlebarTests`（双击的几种设置、点击次数、`TITLEBAR_PRESS` 在下一轮做以及不做的几种情况、标题栏几何和标准标题栏、tooltip、最小尺寸、模糊垫在终端下面并铺满 contentView、`TABS_CHANGED` 记下快照并交给播报）；`RuntimeTests` 的 `testTheTitlebarIsPushedBeforeEveryResize`、`testAWindowTurnsOpaqueInFullScreen`（全屏换成假的：不显示的窗口进不去）、`testNoticesFollowTheirTab`（Drawn 下的点通知和清通知）、`testTabMenusAndRenameReachTheLibrary`（右键 Rust 画的 tab、Rename Tab、就地改名、新标题经 `TABS_CHANGED` 回来）；`InlineFieldTests.testTheControllerRunsInlineEditsFromEffects`。
 
 **暂缺，第 2 步补**（ABI 18，kelp-d9 起草：`BEGIN_TAB_DRAG`、`kelp_window_drop_hover`、`kelp_window_drop_exit`、`kelp_window_drag_end`、`TABS_CHANGED` 带 rect）。第 1 步合进去以后、第 2 步之前，下面这些暂时没有；能留着的代码留着，只是走不到：
 
@@ -1984,18 +1984,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 
 #### 5.3.4 待用户验证（不催，做完功能以后一起走）
 
-- 全屏时菜单栏滑出：Drawn 和 Native 各一次，终端不重排、不闪。
+- 全屏时菜单栏滑出：终端不重排、不闪（Rust 画的 tab 条，2026-10-24 以后只有这一种）。
 - 系统发起的退出：有任务在跑时注销，Kelp 弹确认；点 Cancel 以后注销取消，Kelp 还在。
-- Native：窗口失焦时 tab 条和侧栏的样子（G5）。
 - 已退出的 pane（`exit` 以后）里按 dead key，例如 US International 的 `'`：看 tab 关不关（G12）。
-- Native 的 tab 右键菜单（G3）：在顶部 tab 条的格子上、空白处，以及侧栏的行上右键和 Ctrl+点击，菜单弹在指针处；全屏时（toolbar 在系统另建的窗口里）再试一次顶部 tab 条。
-- Native 的就地改名（G2）：双击顶部 tab 条的格子、选菜单的 Rename Tab，输入框里的文字和原来的标题对齐，不跳动；侧栏也试一次。
-- 侧栏双击改名：测试里合成的点击不跑表格的跟踪循环，只确认了 `doubleAction` 接上了，要在实机上双击一行看能不能进入编辑。
-- Native 的 tab 条：Ctrl+点击 × 是弹菜单还是直接关掉 tab（× 是 NSButton，不经格子的 mouseDown）。
 - agent 通知（S3）的权限询问：第一次有 agent 在 Kelp 后台时变成 blocked 或 done，系统弹一次询问；选 Don't Allow 以后不再问、不再发；到系统设置里打开以后，下一次照常发。
 - agent 通知的样子：标题是 tab 标题，说明是 "The agent is waiting for you." 或 "The agent finished."；同一个 tab 的新通知替换旧的；Kelp 在前台时不显示。
-- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失；把 tab 拖出来开新窗口、或者拖进别的窗口，它的通知留着。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
-- 手拖出新窗口以后点 agent 通知：把一个 tab 用手拖出来开新窗口，切到别的 app，让那个 tab 里的 agent 发通知（blocked 或 done），点通知：Kelp 到前台，切到新窗口里的那个 tab。（自动测试走的是 tabDragEnded，不经过真的拖动会话。）
+- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失。tab 挪到别的窗口、拖出来开新窗口以后点，要等第 2 步（§3.6 "回到 Drawn" 的暂缺表）。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
+- 第 2 步以后：手拖出新窗口以后点 agent 通知：把一个 tab 用手拖出来开新窗口，切到别的 app，让那个 tab 里的 agent 发通知（blocked 或 done），点通知：Kelp 到前台，切到新窗口里的那个 tab。
 - 【待验证】ad hoc 签名的 Kelp.app 通知中心认不认（能不能弹询问、能不能显示）。
 - Open Settings File 打不开编辑器（G9）：照 §5.2 用 `KELP_FAKE_EDITOR_FAILURE=1 scripts/macos-dev.sh --run` 启动，在 Settings 的 General 页和 Import 页各点一次 Open Settings File，提示 sheet 挂在 Settings 窗口上，不在终端窗口上。自动测试换掉了挂 sheet 的缝和"窗口是不是显示着"的判断，真的 sheet 只能在实机上看。
 

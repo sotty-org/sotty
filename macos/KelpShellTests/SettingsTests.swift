@@ -192,6 +192,9 @@ final class SettingsTests: XCTestCase {
         defer { runtime.shutdown() }
         let controller = try XCTUnwrap(
             runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        // 启动时的配置提示要等第一次推标题栏（kelp_window_set_titlebar）才发。Drawn 只在 resize 里推，
+        // 实机由 AppDelegate 显示窗口以后调。
+        controller.pushGeometry()
         var opened: [String] = []
         runtime.openTextEditor = { url, _ in opened.append(url.path) }
         var alerts: [(title: String, text: String, window: NSWindow)] = []

@@ -1,5 +1,6 @@
 // Rust 画 tab 条时 Swift 这边的标题栏（TerminalWindowController 的"标题栏"一节）：推给 Rust 的几何、
-// TITLEBAR_PRESS 以后拖窗口还是按系统设置缩放、最小化，以及 SET_TOOLTIP、SET_MIN_SIZE。不连真库
+// TITLEBAR_PRESS 以后拖窗口还是按系统设置缩放、最小化；以及别的窗口效果：SET_TOOLTIP、SET_MIN_SIZE、
+// SET_BACKDROP 的模糊、TABS_CHANGED 交给播报。不连真库
 // （runtime 是 nil）；推几何的时机在 RuntimeTests。窗口只建不显示，"显示着"、全屏、系统设置、拖和缩放
 // 都换成假的：不读用户的设置，也不真的动窗口。
 
@@ -197,5 +198,76 @@ final class TitlebarTests: XCTestCase {
         min.data.size = kelp_size_s(w: 320, h: 180)
         XCTAssertTrue(controller.handle(effect: min))
         XCTAssertEqual(controller.window.contentMinSize, NSSize(width: 320, height: 180))
+    }
+
+    func tabsChanged(_ json: String) -> Bool {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_TABS_CHANGED.rawValue
+        let bytes = Array(json.utf8)
+        return bytes.withUnsafeBufferPointer {
+            effect.data.string = kelp_string_s(ptr: $0.baseAddress, len: $0.count)
+            return controller.handle(effect: effect)
+        }
+    }
+
+    /// TABS_CHANGED（Drawn 也发）：记下快照，坏的 JSON 留着旧的；交给播报，状态变成 blocked 时
+    /// VoiceOver 读 "标题, tooltip"；窗口关掉时排着的取消。
+    func testTabsChangedReachesTheAnnouncer() {
+        let posts = Posts()
+        defer { posts.restore() }
+        XCTAssertTrue(
+            tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"working","tooltip":"Working","exited":false}]}"#))
+        XCTAssertEqual(controller.tabs.active, 7)
+        XCTAssertEqual(controller.tabs.tabs.map(\.title), ["claude"])
+        XCTAssertTrue(tabsChanged("{not json"))
+        XCTAssertEqual(controller.tabs.tabs.map(\.id), [7], "malformed JSON keeps the old list")
+        XCTAssertTrue(
+            tabsChanged(
+                #"{"active":7,"tabs":[{"id":7,"title":"claude","status":"blocked","tooltip":"Waiting for you","exited":false}]}"#))
+        XCTAssertEqual(
+            posts.announcements, ["\(NSAccessibilityPriorityLevel.high.rawValue) claude, Waiting for you"])
+        // 2 秒内又变了：排着等定时器。窗口关掉时定时器取消（tearDown 再 detach 一次也没事）。
+        var cancelled = 0
+        controller.announcer.schedule = { _, _ in { cancelled += 1 } }
+        XCTAssertTrue(
+            tabsChanged(#"{"active":7,"tabs":[{"id":7,"title":"claude","status":"done","tooltip":"Done","exited":false}]}"#))
+        XCTAssertEqual(cancelled, 0)
+        controller.detach()
+        XCTAssertEqual(cancelled, 1, "detach cancels the queued announcement")
+    }
+
+    func backdrop(blur: Bool) {
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue
+        effect.data.backdrop = kelp_backdrop_s(
+            blur: blur, has_glass: false, glass: kelp_rect_s(x: 0, y: 0, w: 0, h: 0))
+        XCTAssertTrue(controller.handle(effect: effect))
+    }
+
+    /// 模糊垫在终端下面，container 是窗口的 contentView，模糊和终端都铺满它（tab 条、侧栏画在终端
+    /// view 里，一起透出模糊）；改尺寸后跟着变；不接点击、不能拖窗口；关掉时藏起来，只建一次。
+    func testTheBackdropBlursBelowTheTerminal() throws {
+        let window = controller.window
+        let container = controller.container
+        XCTAssertTrue(window.contentView === container)
+        XCTAssertFalse(container.isBlurred)
+        backdrop(blur: true)
+        XCTAssertTrue(container.isBlurred)
+        window.setContentSize(NSSize(width: 700, height: 350))
+        window.layoutIfNeeded()
+        let blur = try XCTUnwrap(container.subviews.first as? BackdropBlur, "below everything")
+        XCTAssertTrue(container.subviews.last === controller.view, "the terminal on top")
+        XCTAssertEqual(container.bounds.size, NSSize(width: 700, height: 350))
+        XCTAssertEqual(blur.frame, container.bounds)
+        XCTAssertEqual(controller.view.frame, container.bounds)
+        XCTAssertEqual(blur.blendingMode, .behindWindow)
+        XCTAssertNil(blur.hitTest(NSPoint(x: 10, y: 10)))
+        XCTAssertFalse(blur.mouseDownCanMoveWindow)
+        XCTAssertFalse(container.mouseDownCanMoveWindow)
+        backdrop(blur: false)
+        XCTAssertFalse(container.isBlurred)
+        XCTAssertTrue(blur.isHidden)
+        backdrop(blur: true)
+        XCTAssertEqual(container.subviews.filter { $0 is BackdropBlur }.count, 1, "built once")
     }
 }
