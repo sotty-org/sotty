@@ -156,7 +156,7 @@ fn report(name: &str, samples: &[MemoryStats]) {
     );
 }
 
-/// debug 构建约 5 秒。实测峰值：total 3.41 MB，links 0.88 MB，other 5 KB。
+/// debug 构建约 5 秒。实测峰值：total 3.32 MB，links 0.77 MB，other 5 KB。
 #[test]
 fn agent_session_1mib() {
     let limits = Limits {
@@ -168,13 +168,13 @@ fn agent_session_1mib() {
 }
 
 /// debug 构建太慢，手动跑：`cargo test --release -p kelp-vt-difftest --test memsoak -- --ignored`。
-/// release 约 4 秒。实测峰值：total 13.3 MB，links 1.19 MB，other 12 KB。
+/// release 约 4 秒。实测峰值：total 13.0 MB，links 0.79 MB，other 12 KB。
 #[test]
 #[ignore]
 fn agent_session_10mib() {
     let limits = Limits {
         total: 15 << 20,
-        links: 3 << 19,
+        links: 1 << 20,
         other: 64 << 10,
     };
     check("10 MiB", limits, soak(10 << 20, 30, 2));

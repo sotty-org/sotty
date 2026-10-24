@@ -98,15 +98,15 @@ impl Side {
         self.links.clear();
     }
 
-    /// 按哈希表的桶数算（每个桶加一个控制字节）：清空以后桶还在，见 `Page::capacity_bytes`。
+    /// 按哈希表的桶数算（`table_bytes`）：清空以后桶还在，见 `Page::capacity_bytes`。
     fn capacity_bytes(&self) -> usize {
-        self.graphemes.capacity() * (size_of::<(u32, Extra)>() + 1)
+        super::table_bytes(&self.graphemes)
             + self
                 .graphemes
                 .values()
                 .map(Extra::heap_bytes)
                 .sum::<usize>()
-            + self.links.capacity() * (size_of::<(u32, u32)>() + 1)
+            + super::table_bytes(&self.links)
     }
 
     fn bytes(&self) -> usize {
@@ -189,7 +189,7 @@ impl Page {
                 + self.rows.capacity() * size_of::<Row>()
                 + self.free.capacity() * size_of::<u32>(),
             self.side.capacity_bytes(),
-            self.styles.heap_bytes(),
+            self.styles.capacity_bytes(),
         ]
     }
 
