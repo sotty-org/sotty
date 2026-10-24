@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 14
+#define KELP_ABI_VERSION 16
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -929,8 +929,9 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 void kelp_app_context_command(kelp_app_t app, uint32_t id);
 
 /* OPEN_TEXT_EDITOR 没打开：在 key window 上弹 "Kelp couldn't open the settings file."，正文是
- * reason（以 \0 结尾的 UTF-8，给用户看的原因）。只往队列里发消息，任何回调里都可以调。reason
- * 是 NULL 或者不是 UTF-8 时换成一句通用的话。 */
+ * reason。只在主线程调；只往队列里发消息，任何回调里都可以调，下一次 tick 处理。reason 是以 \0
+ * 结尾的 UTF-8，只在这次调用期间有效；它原样显示给用户（可能带路径，Rust 不写进日志）。不是
+ * 合法 UTF-8 的字节换成 U+FFFD；NULL 换成一句通用的话。 */
 void kelp_app_settings_failed(kelp_app_t app, const char *reason);
 
 /* 就地编辑结束了（BEGIN_INLINE_EDIT 的 id）：提交时 text 是输入框里的 UTF-8（可以是空串），

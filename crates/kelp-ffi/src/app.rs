@@ -518,8 +518,8 @@ impl App {
     }
 
     /// 文本编辑器没打开配置文件（`kelp_app_settings_failed`）。只发消息。
-    pub fn settings_failed(&self, reason: &str) {
-        self.main_tx.send(MainMsg::SettingsFailed(reason.to_owned()));
+    pub fn settings_failed(&self, reason: String) {
+        self.main_tx.send(MainMsg::SettingsFailed(reason));
     }
 
     /// 就地改名结束了（`kelp_inline_edit_ended`）。只发消息。

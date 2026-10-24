@@ -1269,7 +1269,7 @@ pub unsafe extern "C" fn kelp_app_context_command(app: *mut App, id: u32) {
 /// # Safety
 ///
 /// 同 [`kelp_app_free`]；`reason` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。可以在任何
-/// 回调里调。
+/// 回调里调。reason 显示给用户，可能带路径：不写进日志。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_app_settings_failed(app: *mut App, reason: *const c_char) {
     entry("kelp_app_settings_failed", (), || {
@@ -1277,9 +1277,15 @@ pub unsafe extern "C" fn kelp_app_settings_failed(app: *mut App, reason: *const 
         let Some(a) = (unsafe { app_ref(app, "kelp_app_settings_failed") }) else {
             return;
         };
-        // SAFETY: 调用方保证。
-        let reason = unsafe { c_text(reason, "kelp_app_settings_failed") };
-        a.settings_failed(reason.unwrap_or("The text editor couldn't open it."));
+        let reason = if reason.is_null() {
+            "The text editor couldn't open it.".to_owned()
+        } else {
+            // SAFETY: 调用方保证。
+            unsafe { CStr::from_ptr(reason) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        a.settings_failed(reason);
     })
 }
 
@@ -1418,6 +1424,7 @@ mod tests {
             kelp_app_command: fn(*mut App, u32, bool, bool) -> u8;
             kelp_app_validate_command: fn(*mut App, u32, bool, *mut KelpString) -> bool;
             kelp_app_context_command: fn(*mut App, u32) -> ();
+            kelp_app_settings_failed: fn(*mut App, *const c_char) -> ();
             kelp_window_command: fn(*mut Window, u32, bool) -> u8;
             kelp_window_validate_command: fn(*mut Window, u32, *mut KelpString) -> bool;
             kelp_inline_edit_ended: fn(*mut App, u64, *const c_char) -> ();
