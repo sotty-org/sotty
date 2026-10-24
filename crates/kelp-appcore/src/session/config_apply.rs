@@ -184,14 +184,30 @@ impl Session {
         let targets = reload::Targets::new(&path, &theme_files, themes_dir.as_deref());
         // 建、换监视都在线程上做（notify 要 join 它自己的线程），路径没变时线程那边不重建。
         if self.config_watch.is_none() {
-            let main_tx = self.main_tx.clone();
-            self.config_watch = reload::WatchThread::spawn(move || {
-                main_tx.send(MainMsg::ConfigChanged);
-            });
+            self.config_watch = self.spawn_config_watch();
         }
-        if let Some(thread) = &self.config_watch {
-            thread.watch(targets);
+        let sent = self
+            .config_watch
+            .as_ref()
+            .is_some_and(|thread| thread.watch(targets.clone()));
+        // 线程没了（panic）：重起一次。重起的也发不出去就放下，下次重读配置时再起，不在这里
+        // 一直重试。
+        if !sent && self.config_watch.is_some() {
+            warn!("the config watcher thread is gone; starting it again");
+            self.config_watch = self
+                .spawn_config_watch()
+                .filter(|thread| thread.watch(targets));
+            if self.config_watch.is_none() {
+                warn!("the config watcher is off until the next reload");
+            }
         }
+    }
+
+    fn spawn_config_watch(&self) -> Option<reload::WatchThread> {
+        let main_tx = self.main_tx.clone();
+        reload::WatchThread::spawn(move || {
+            main_tx.send(MainMsg::ConfigChanged);
+        })
     }
 
     /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。
