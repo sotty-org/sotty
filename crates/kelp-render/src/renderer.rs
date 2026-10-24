@@ -1184,7 +1184,7 @@ impl Frame<'_> {
         let mut stats = PaneStats::default();
         let origin = r.grid_origin_px(rect);
         // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
-        // 已有的实例会画错字（复查 #3）。这时用快照里现有的行整屏重建。快照里残留的 damage（同步开始前
+        // 已有的实例会画错字（复查 #3）；还没有实例时（刚建、刚换了渲染器）不建就是一片空白。这时用快照里现有的行整屏重建。快照里残留的 damage（同步开始前
         // 没吸收的滚动）也在这次吸收掉，要清掉，否则同步结束后同一次滚动会再用一次，行就错位了。
         // 内核在同步期间不碰快照，所以这里清掉的不会有同步期间的变化。
         let stale = pane.is_stale(
@@ -1192,6 +1192,7 @@ impl Frame<'_> {
             r.generation,
             origin,
             r.glyphs.ready_seq(),
+            snap.rows_count > 0,
         );
         if !snap.sync_held || stale {
             let metrics = r.cell_metrics();
