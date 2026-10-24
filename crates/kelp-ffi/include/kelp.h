@@ -928,8 +928,9 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */
 void kelp_app_context_command(kelp_app_t app, uint32_t id);
 
-/* OPEN_TEXT_EDITOR 没打开：在 key window 上弹 "Kelp couldn't open the settings file."，正文是
- * reason。只在主线程调；只往队列里发消息，任何回调里都可以调，下一次 tick 处理。reason 是以 \0
+/* OPEN_TEXT_EDITOR 没打开：弹 "Kelp couldn't open the settings file."，正文是 reason。弹在
+ * key window 上；没有 key window 时弹在第一个没在关的窗口上，一个窗口都没有时等下一个窗口出来
+ * 再弹。只在主线程调；只往队列里发消息，任何回调里都可以调，下一次 tick 处理。reason 是以 \0
  * 结尾的 UTF-8，只在这次调用期间有效；它原样显示给用户（可能带路径，Rust 不写进日志）。不是
  * 合法 UTF-8 的字节换成 U+FFFD；NULL 换成一句通用的话。 */
 void kelp_app_settings_failed(kelp_app_t app, const char *reason);

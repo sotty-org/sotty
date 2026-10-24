@@ -51,8 +51,10 @@ final class DialogPresenter: NSObject {
     private var lastSheet: NSWindow?
     /// 等 lastSheet 离开窗口再挂的那个。
     private var pending: (id: UInt64, spec: DialogSpec)?
-    /// 最近一次 show 的内容（JSON 认不出时不变）。测试读：测试的窗口不显示，sheet 挂不上。
+    /// 最近一次 show 的内容和 show 过几次（JSON 认不出的不算）。测试读：测试的窗口不显示，sheet
+    /// 挂不上。
     private(set) var lastShown: DialogSpec?
+    private(set) var shownCount = 0
 
     init(window: NSWindow, report: @escaping (UInt64, Outcome) -> Void) {
         self.window = window
@@ -79,6 +81,7 @@ final class DialogPresenter: NSObject {
             return
         }
         lastShown = spec
+        shownCount += 1
         // Rust 一个窗口同时只发一个；万一还有在等的，它已经过时了。
         if let old = pending {
             pending = nil
