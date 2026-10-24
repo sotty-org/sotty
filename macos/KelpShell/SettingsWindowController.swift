@@ -22,9 +22,10 @@ final class SettingsWindowController {
     var presentAlert: @MainActor (NSAlert, NSWindow) -> Void = { alert, window in
         alert.beginSheetModal(for: window)
     }
-    /// 窗口是不是显示着、是不是最小化了。测试的窗口不显示，换成给定的值。
-    var windowState: @MainActor (NSWindow) -> (visible: Bool, miniaturized: Bool) = {
-        ($0.isVisible, $0.isMiniaturized)
+    /// 窗口是不是显示着（最小化的窗口 isVisible 是 false）、上面有没有挂着 sheet（例如 Import 页
+    /// Choose File 的面板）。测试的窗口不显示，换成给定的值。
+    var windowState: @MainActor (NSWindow) -> (visible: Bool, hasSheet: Bool) = {
+        ($0.isVisible, $0.attachedSheet != nil)
     }
     /// 窗口上两个通知观察者的 token，deinit 里注销。
     private var observers: [NSObjectProtocol] = []
@@ -80,14 +81,15 @@ final class SettingsWindowController {
     }
 
     /// 文本编辑器打不开配置文件。Open Settings File 只能在 Settings 窗口里点，所以提示弹在 Settings
-    /// 窗口上，不然它可能挡住终端窗口上的提示：窗口开着、显示着、没有最小化、上面没挂别的 sheet 时
-    /// 弹，返回 true。否则返回 false，由调用方交给 Rust 弹在终端窗口上。文案来自 Rust（view 的
+    /// 窗口上，不然它可能挡住终端窗口上的提示：窗口开着、显示着（没有最小化）、上面没挂别的 sheet、
+    /// Rust 给了文案时弹，返回 true。否则返回 false，由调用方交给 Rust 弹在终端窗口上。文案来自 Rust（view 的
     /// labels）。
     func showOpenFailure(_ reason: String) -> Bool {
-        guard isOpen, let window, let labels = model?.state.labels, !labels.openFailed.isEmpty
+        guard isOpen, let window, let labels = model?.state.labels, !labels.openFailed.isEmpty,
+            !labels.ok.isEmpty
         else { return false }
         let state = windowState(window)
-        guard state.visible, !state.miniaturized, window.attachedSheet == nil else { return false }
+        guard state.visible, !state.hasSheet else { return false }
         let alert = NSAlert()
         alert.messageText = labels.openFailed
         alert.informativeText = reason

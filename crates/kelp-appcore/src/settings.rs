@@ -1405,6 +1405,7 @@ mod tests {
         // 提示框的标题是完整的句子，和 Sheets::notice 的约定一样。
         assert_eq!(view["labels"]["open_failed"], OPEN_FAILED_TITLE);
         assert!(OPEN_FAILED_TITLE.ends_with('.'));
+        assert!(crate::test_util::title_style(OPEN_FAILED_TITLE).is_err());
         let mut labels = Vec::new();
         walk(&view, &mut labels);
         assert!(labels.len() > 40, "{labels:?}");

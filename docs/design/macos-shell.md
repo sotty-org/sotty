@@ -1902,10 +1902,10 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 在 Size 里输入一个新值，不按回车直接 ⌘W，再按 ⌘,：新值保存了。【推断】关窗前先 `makeFirstResponder(nil)`，SwiftUI 的输入框失去焦点时提交；SettingsTests 用的是模拟的响应者，不是真的 SwiftUI 输入框。
   - Open Settings File：用文本编辑器打开 config.toml。
   - Open Settings File 打不开编辑器时（G9）：
-    - 先做一个打不开的 app：在终端跑 `mkdir -p /tmp/KelpBroken.app/Contents/MacOS`，再跑 `/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string dev.kelp.broken' -c 'Add :CFBundlePackageType string APPL' -c 'Add :CFBundleExecutable string missing' /tmp/KelpBroken.app/Contents/Info.plist`。
-    - 在 Finder 里选一个 .txt 文件 › Get Info › Open with › Other…，选 /tmp/KelpBroken.app，再点 Change All。
-    - 回到 Kelp，在 Settings 里点 Open Settings File：Settings 窗口上挂出提示 sheet，标题 "Kelp couldn't open the settings file."，正文是 config.toml 的路径和原因，只有 OK；终端窗口上没有提示。【推断】缺了可执行文件的 app，NSWorkspace 会在完成回调里报错；没弹提示的话，记下什么也没发生还是别的 app 打开了。
-    - 还原：Get Info › Open with 选回 TextEdit（或原来的编辑器），点 Change All；跑 `rm -rf /tmp/KelpBroken.app`。
+    - 退出 Kelp，用 `KELP_FAKE_EDITOR_FAILURE=1 scripts/macos-dev.sh --run` 启动 Debug 构建。这个变量只在 Debug 构建里认：设了以后不打开编辑器，直接报一个假的错误。机器上的设置都不用改。
+    - 在 Settings 里点 Open Settings File：Settings 窗口上挂出提示 sheet，标题 "Kelp couldn't open the settings file."，正文是 config.toml 的路径加 "KELP_FAKE_EDITOR_FAILURE is set."，只有 OK；终端窗口上没有提示。点 OK，sheet 收起，Settings 照常能用。
+    - Import 页点 Open Settings File：同上。
+    - 看完退出，正常启动（不带这个变量），点 Open Settings File：照常用文本编辑器打开。
   - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
   - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
   - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。

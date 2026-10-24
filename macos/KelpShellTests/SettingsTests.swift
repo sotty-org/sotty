@@ -136,19 +136,26 @@ final class SettingsTests: XCTestCase {
         let model = try XCTUnwrap(settings.model)
         let reason = "\(configFile.path): No application."
 
-        // 最小化了：用户看不到 Settings 窗口，交给 Rust 弹在终端窗口上。
-        settings.windowState = { _ in (visible: false, miniaturized: true) }
-        model.openSettingsFile()
-        waitUntil(
-            "the notice on the terminal window", controller.dialogs.shownCount, timeout: 5,
-            step: 0.02, tick: { runtime.tick() }
-        ) { $0 > 0 }
-        XCTAssertEqual(controller.dialogs.shownCount, 1)
-        XCTAssertEqual(controller.dialogs.lastShown?.body, reason)
-        XCTAssertTrue(alerts.isEmpty)
+        // 没显示（最小化了，或者关着）、挂着别的 sheet（Choose File 的面板）：交给 Rust 弹在终端
+        // 窗口上。
+        for (state, what) in [
+            ((visible: false, hasSheet: false), "not showing"),
+            ((visible: true, hasSheet: true), "another sheet attached"),
+        ] {
+            let shown = controller.dialogs.shownCount
+            settings.windowState = { _ in state }
+            model.openSettingsFile()
+            waitUntil(
+                "the notice on the terminal window (\(what))", controller.dialogs.shownCount,
+                timeout: 5, step: 0.02, tick: { runtime.tick() }
+            ) { $0 > shown }
+            XCTAssertEqual(controller.dialogs.shownCount, shown + 1, what)
+            XCTAssertEqual(controller.dialogs.lastShown?.body, reason, what)
+            XCTAssertTrue(alerts.isEmpty, what)
+        }
 
         // 显示着：弹在 Settings 窗口上，终端窗口不再收到。
-        settings.windowState = { _ in (visible: true, miniaturized: false) }
+        settings.windowState = { _ in (visible: true, hasSheet: false) }
         model.openSettingsFile()
         for _ in 0..<5 { runtime.tick() }
         XCTAssertEqual(alerts.count, 1)
@@ -157,7 +164,54 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(alert.text, reason)
         XCTAssertEqual(alert.buttons, ["OK"])
         XCTAssertTrue(alert.window === settings.window)
-        XCTAssertEqual(controller.dialogs.shownCount, 1)
+        XCTAssertEqual(controller.dialogs.shownCount, 2)
+
+        // Rust 没给按钮的文案（两边的形状对不上）：不弹没有字的按钮，交给 Rust。
+        var state = model.state
+        state.labels.ok = ""
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        model.update(json: String(decoding: try encoder.encode(state), as: UTF8.self))
+        XCTAssertEqual(model.state.labels.openFailed, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(model.state.labels.ok, "")
+        model.openSettingsFile()
+        waitUntil(
+            "the notice on the terminal window (no OK label)", controller.dialogs.shownCount,
+            timeout: 5, step: 0.02, tick: { runtime.tick() }
+        ) { $0 > 2 }
+        XCTAssertEqual(alerts.count, 1)
+    }
+
+    /// KELP_FAKE_EDITOR_FAILURE 只在 Debug 构建里认（测试是 Debug 构建）；Release 的编译条件里没有
+    /// DEBUG，这段编不进去（读源码树里的 xcconfig 核对）。不调真的 openTextEditor：变量没生效时它会
+    /// 打开别的 app。
+    func testTheFakeEditorFailureIsDebugOnly() throws {
+        XCTAssertTrue(Runtime.fakesEditorFailure(["KELP_FAKE_EDITOR_FAILURE": "1"]))
+        XCTAssertFalse(Runtime.fakesEditorFailure(["KELP_FAKE_EDITOR_FAILURE": "0"]))
+        XCTAssertFalse(Runtime.fakesEditorFailure([:]))
+
+        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        while dir.path != "/",
+            !FileManager.default.fileExists(atPath: dir.appendingPathComponent("macos/Config").path)
+        {
+            dir.deleteLastPathComponent()
+        }
+        let config = dir.appendingPathComponent("macos/Config")
+        let files = try FileManager.default.contentsOfDirectory(atPath: config.path)
+            .filter { $0.hasSuffix(".xcconfig") }
+        XCTAssertTrue(files.contains("Release.xcconfig"), "\(files)")
+        for name in files where name != "Debug.xcconfig" {
+            let text = try String(
+                contentsOf: config.appendingPathComponent(name), encoding: .utf8)
+            for line in text.split(separator: "\n")
+            where line.contains("SWIFT_ACTIVE_COMPILATION_CONDITIONS") {
+                XCTAssertFalse(line.contains("DEBUG"), "\(name): \(line)")
+            }
+        }
+        let project = try String(
+            contentsOf: dir.appendingPathComponent("macos/Kelp.xcodeproj/project.pbxproj"),
+            encoding: .utf8)
+        XCTAssertFalse(project.contains("SWIFT_ACTIVE_COMPILATION_CONDITIONS"))
     }
 
     /// 编辑器的失败在 shutdown 之后才到（NSWorkspace 的完成回调晚于退出）：回调读到的 app 已经是
