@@ -329,9 +329,11 @@ final class Runtime {
         notifications.clear(notifications.posted.subtracting(open))
     }
 
-    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时经
-    /// kelp_app_settings_failed 交给 Rust：下一次 tick 在 key window 上弹 "Kelp couldn't open the
-    /// settings file."，正文是原因。app 已经释放时什么也不做。
+    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时提示 "Kelp
+    /// couldn't open the settings file."，正文是原因：Settings 窗口显示着时弹在它上面
+    /// （SettingsWindowController.showOpenFailure）；没显示时经 kelp_app_settings_failed 交给 Rust，
+    /// 下一次 tick 弹在 key 的终端窗口上，没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个
+    /// 窗口出来。app 已经释放时什么也不做。
     private func openInTextEditor(_ path: kelp_string_s) {
         guard let ptr = path.ptr, path.len > 0 else { return }
         let url = ptr.withMemoryRebound(to: CChar.self, capacity: path.len) {
@@ -340,7 +342,8 @@ final class Runtime {
         }
         openTextEditor(url) { [weak self] reason in
             NSLog("Kelp: couldn't open the settings file in a text editor")
-            guard let app = self?.app else { return }
+            guard let self, let app else { return }
+            if settings.showOpenFailure(reason) { return }
             reason.withCString { kelp_app_settings_failed(app, $0) }
         }
     }

@@ -39,6 +39,10 @@
       ],
       "status": null
     },
+    "labels": {
+      "ok": "OK",
+      "open_failed": "Kelp couldn't open the settings file."
+    },
     "notice": null,
     "pages": [
       {
@@ -623,6 +627,10 @@
         }
       ],
       "status": null
+    },
+    "labels": {
+      "ok": "OK",
+      "open_failed": "Kelp couldn't open the settings file."
     },
     "notice": "Kelp can't set font.size to 900.",
     "pages": [
@@ -1224,6 +1232,10 @@
       ],
       "status": null
     },
+    "labels": {
+      "ok": "OK",
+      "open_failed": "Kelp couldn't open the settings file."
+    },
     "notice": null,
     "pages": [
       {
@@ -1808,6 +1820,10 @@
         }
       ],
       "status": null
+    },
+    "labels": {
+      "ok": "OK",
+      "open_failed": "Kelp couldn't open the settings file."
     },
     "notice": null,
     "pages": [

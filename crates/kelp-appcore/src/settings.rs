@@ -27,6 +27,10 @@ use crate::themes;
 
 pub use import::ImportPage;
 
+/// 打不开配置文件时提示框的标题。终端窗口上的 notice（`Session::settings_failed`）和 Settings
+/// 窗口上的 sheet（view 的 `labels.open_failed`）用同一句。
+pub const OPEN_FAILED_TITLE: &str = "Kelp couldn't open the settings file.";
+
 /// 界面上的操作之后要做什么。
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -149,6 +153,8 @@ impl SettingsWindow {
                 { "id": "import", "title": "Import", "sections": [] },
             ],
             "import": self.import.view(),
+            // Settings 窗口自己弹的提示框（Swift 外壳在 Settings 窗口上弹打不开编辑器的提示）。
+            "labels": { "open_failed": OPEN_FAILED_TITLE, "ok": "OK" },
         })
     }
 
@@ -1378,7 +1384,10 @@ mod tests {
                             ("title" | "button" | "name", Value::String(s)) => out.push(s.clone()),
                             ("labels", Value::Object(labels)) => {
                                 for (label, text) in labels {
-                                    if !["intro", "no_source"].contains(&label.as_str()) {
+                                    // open_failed 是提示框的标题，整句（下面单独查）。
+                                    if !["intro", "no_source", "open_failed"]
+                                        .contains(&label.as_str())
+                                    {
                                         out.extend(text.as_str().map(str::to_owned));
                                     }
                                 }
@@ -1392,8 +1401,12 @@ mod tests {
             }
         }
         let home = Home::new(Some("[window]\ntab_position = \"left\"\n"));
+        let view = home.window().view();
+        // 提示框的标题是完整的句子，和 Sheets::notice 的约定一样。
+        assert_eq!(view["labels"]["open_failed"], OPEN_FAILED_TITLE);
+        assert!(OPEN_FAILED_TITLE.ends_with('.'));
         let mut labels = Vec::new();
-        walk(&home.window().view(), &mut labels);
+        walk(&view, &mut labels);
         assert!(labels.len() > 40, "{labels:?}");
         for label in &labels {
             assert_eq!(crate::test_util::title_style(label), Ok(()));

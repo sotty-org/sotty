@@ -114,10 +114,58 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(spec.body, "\(configFile.path): No application.")
     }
 
+    /// Settings 窗口显示着时，编辑器打不开的提示弹在 Settings 窗口上（标题和按钮来自 Rust 的
+    /// labels），不经 Rust 弹到终端窗口；Settings 窗口最小化时照旧弹在终端窗口上。
+    func testAFailedEditorAlertsOnTheSettingsWindowWhenItShows() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        runtime.openTextEditor = { url, failed in failed("\(url.path): No application.") }
+        var alerts: [(title: String, text: String, buttons: [String], window: NSWindow)] = []
+        let settings = runtime.settings
+        settings.presentAlert = { alert, window in
+            alerts.append(
+                (alert.messageText, alert.informativeText, alert.buttons.map(\.title), window))
+        }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", settings.model, timeout: 5, step: 0.02,
+            tick: { runtime.tick() }
+        ) { $0 != nil }
+        let model = try XCTUnwrap(settings.model)
+        let reason = "\(configFile.path): No application."
+
+        // 最小化了：用户看不到 Settings 窗口，交给 Rust 弹在终端窗口上。
+        settings.windowState = { _ in (visible: false, miniaturized: true) }
+        model.openSettingsFile()
+        waitUntil(
+            "the notice on the terminal window", controller.dialogs.shownCount, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 > 0 }
+        XCTAssertEqual(controller.dialogs.shownCount, 1)
+        XCTAssertEqual(controller.dialogs.lastShown?.body, reason)
+        XCTAssertTrue(alerts.isEmpty)
+
+        // 显示着：弹在 Settings 窗口上，终端窗口不再收到。
+        settings.windowState = { _ in (visible: true, miniaturized: false) }
+        model.openSettingsFile()
+        for _ in 0..<5 { runtime.tick() }
+        XCTAssertEqual(alerts.count, 1)
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertEqual(alert.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(alert.text, reason)
+        XCTAssertEqual(alert.buttons, ["OK"])
+        XCTAssertTrue(alert.window === settings.window)
+        XCTAssertEqual(controller.dialogs.shownCount, 1)
+    }
+
     /// 编辑器的失败在 shutdown 之后才到（NSWorkspace 的完成回调晚于退出）：回调读到的 app 已经是
     /// nil，什么也不做，不碰已经释放的 app。守住 shutdown 里"free 以后马上置 nil"的顺序。
     func testAFailureAfterShutdownIsDropped() throws {
         let runtime = try runtime()
+        // 中途失败时也要放掉 app；正常走到 shutdown 以后再调一次什么也不做。
+        defer { runtime.shutdown() }
         let controller = try XCTUnwrap(
             runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
         var report: (@MainActor @Sendable (String) -> Void)?
