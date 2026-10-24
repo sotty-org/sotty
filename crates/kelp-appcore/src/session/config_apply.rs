@@ -153,7 +153,7 @@ impl Session {
     pub fn settings_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::SettingsFailed,
-            "Kelp couldn't open the settings file.",
+            crate::settings::OPEN_FAILED_TITLE,
             detail,
         );
     }
