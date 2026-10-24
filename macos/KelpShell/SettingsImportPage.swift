@@ -50,30 +50,24 @@ struct ImportPageView: View {
     }
 }
 
-/// 浮在内容上的按钮条，整个窗口唯一自己加玻璃的地方（settings-pages.md §3.1）：macOS 26 及以上
-/// 用 Liquid Glass，14–15 用 material。"降低透明度"打开时用不透明的背景。
+/// 浮在内容上的按钮条，整个窗口唯一自己加背景的地方（settings-pages.md §3.1）：各版本的系统上
+/// 都用 material，不用 Liquid Glass（用户定的）。"降低透明度"打开时用不透明的背景。
 struct ImportFooter: View {
     @ObservedObject var model: SettingsModel
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        if #available(macOS 26, *), !reduceTransparency {
-            bar(glass: true)
-                .glassEffect(.regular, in: .rect(cornerRadius: 16))
-                .padding(12)
-        } else {
-            bar(glass: false)
-                .background {
-                    if reduceTransparency {
-                        Color(nsColor: .windowBackgroundColor)
-                    } else {
-                        Rectangle().fill(.regularMaterial)
-                    }
+        bar
+            .background {
+                if reduceTransparency {
+                    Color(nsColor: .windowBackgroundColor)
+                } else {
+                    Rectangle().fill(.regularMaterial)
                 }
-        }
+            }
     }
 
-    private func bar(glass: Bool) -> some View {
+    private var bar: some View {
         let labels = model.state.import.labels
         return VStack(alignment: .leading, spacing: 10) {
             if let status = model.state.import.status {
@@ -89,28 +83,15 @@ struct ImportFooter: View {
                 }
             }
             HStack(spacing: 12) {
-                styled(Button(labels.openSettingsFile, action: model.openSettingsFile), glass: glass, prominent: false)
+                Button(labels.openSettingsFile, action: model.openSettingsFile)
                 Spacer()
-                styled(Button(labels.import, action: model.importNow), glass: glass, prominent: true)
+                Button(labels.import, action: model.importNow)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!model.state.import.canImport)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-    }
-
-    @ViewBuilder
-    private func styled(_ button: some View, glass: Bool, prominent: Bool) -> some View {
-        if #available(macOS 26, *), glass {
-            if prominent {
-                button.buttonStyle(.glassProminent)
-            } else {
-                button.buttonStyle(.glass)
-            }
-        } else {
-            button
-        }
     }
 }
 

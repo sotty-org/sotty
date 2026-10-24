@@ -139,7 +139,7 @@ struct Item: Codable, Equatable {
     var problem: String?
     /// Rust 判断这一项现在不起作用（比如背景不透明时的模糊），灰掉。
     var disabled: Bool?
-    /// 系统里没有这个 Objective-C 类时灰掉（Swift 判断，比如玻璃侧栏要 `NSGlassEffectView`）。
+    /// 系统里没有这个 Objective-C 类时灰掉（Swift 用 NSClassFromString 判断）。
     var requiresClass: String?
     /// choice
     var options: [Option]?
