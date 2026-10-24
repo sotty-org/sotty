@@ -1361,6 +1361,13 @@ esac
         let layer = CAMetalLayer::new();
         let win = layer_window(app, &layer, 0x54);
         titlebar(win);
+        // 已经退出的实例留下的粘贴图片：start 要清掉（`Session::sweep_pastes`）。
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let left = env.root.join("tmp/Kelp/paste").join(dead.to_string());
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("kelp-paste-20261024-101500.png"), b"png").unwrap();
         unsafe { kelp_app_start(app) };
 
         let out = env.env_out();
@@ -1386,6 +1393,7 @@ esac
             bin.display(),
             tmp.display()
         );
+        assert!(!left.exists(), "the dead instance's pastes were not swept");
 
         // 输入的入口：按键、鼠标、滚动、焦点、遮挡。只确认走得通（不 panic）。
         let a = c"a";

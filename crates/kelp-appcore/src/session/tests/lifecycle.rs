@@ -107,27 +107,10 @@ fn opacity_follows_reduce_transparency_and_fullscreen() {
     assert_eq!(state(&h), (false, false));
 }
 
-/// 启动时清掉已经不在的实例留下的粘贴图片，自己的留着。`measuring` 时这几步都不做。
+/// 启动时清掉已经不在的实例留下的粘贴图片，自己的留着。
 #[test]
 #[cfg(unix)]
 fn start_sweeps_pastes_left_by_dead_instances() {
-    assert_eq!(
-        StartSteps::new(false),
-        StartSteps {
-            bin_dir: true,
-            ipc: true,
-            sweep_pastes: true
-        }
-    );
-    assert_eq!(
-        StartSteps::new(true),
-        StartSteps {
-            bin_dir: false,
-            ipc: false,
-            sweep_pastes: false
-        }
-    );
-
     let tmp = tempfile::tempdir().unwrap();
     // 一个已经结束、被收掉的进程的 pid（理论上可能被复用，概率可以忽略）。
     let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
