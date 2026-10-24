@@ -44,8 +44,7 @@ pub enum Effect {
     Window(WindowId, WindowEffect),
 }
 
-/// 整个 app 的事：Dock、退出、设置窗口、外部程序。
-#[derive(Debug)]
+/// 整个 app 的事：Dock、退出、设置窗口、外部程序。Debug 手写：SettingsFailed 只给字节数。
 pub enum AppEffect {
     /// Dock 角标，None 是去掉。只在变化时发。
     DockBadge(Option<String>),
@@ -55,8 +54,13 @@ pub enum AppEffect {
     /// （[`dialog::Effect::Activate`]）。
     Activate,
     /// 用文本编辑器打开（Settings 里的 Open settings file）。打不开时前端经主线程队列报
-    /// `SettingsFailed`。
+    /// [`crate::session::MainMsg::SettingsFailed`]。
     OpenTextEditor(PathBuf),
+    /// Open settings file 在交给编辑器之前就失败了（没有配置路径、写不了模板），内容是给用户看的
+    /// 原因（可能带路径）。前端必须处理：能弹在设置窗口上就弹在那里，弹不了调
+    /// [`crate::session::Session::settings_failed`]（Swift 外壳经 `kelp_app_settings_failed`），
+    /// 弹在终端窗口上。丢掉它，用户就看不到这次失败。
+    SettingsFailed(String),
     /// 打开设置窗口。前端开不了（不是 macOS）时改调 Session 的 open_settings_file。
     OpenSettingsWindow,
     /// 答复系统发起的退出（`applicationShouldTerminate` 返回过 later）。
@@ -66,6 +70,26 @@ pub enum AppEffect {
     NewWindow(u64),
     /// 退出 app。
     Quit,
+}
+
+impl std::fmt::Debug for AppEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DockBadge(label) => f.debug_tuple("DockBadge").field(label).finish(),
+            Self::RequestAttention => f.write_str("RequestAttention"),
+            Self::Activate => f.write_str("Activate"),
+            Self::OpenTextEditor(path) => f.debug_tuple("OpenTextEditor").field(path).finish(),
+            // 原因里可能有路径：只给字节数。
+            Self::SettingsFailed(reason) => f
+                .debug_tuple("SettingsFailed")
+                .field(&format_args!("<{} bytes>", reason.len()))
+                .finish(),
+            Self::OpenSettingsWindow => f.write_str("OpenSettingsWindow"),
+            Self::ReplyTerminate(ok) => f.debug_tuple("ReplyTerminate").field(ok).finish(),
+            Self::NewWindow(seed) => f.debug_tuple("NewWindow").field(seed).finish(),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// 一个窗口上的事。Debug 手写：标题只给字节数（可能含命令行参数、路径）。

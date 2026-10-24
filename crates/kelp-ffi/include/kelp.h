@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 16
+#define KELP_ABI_VERSION 17
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -234,6 +234,13 @@ typedef enum {
      * 点通知：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；tab 已经关了
      * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。两种 chrome 都切。 */
     KELP_EFFECT_AGENT_NOTIFY = 31,
+    /* app：Open Settings File 在交给编辑器之前就失败了（没有配置路径、写不了模板）。data.string
+     * 是给用户看的原因，UTF-8，可能带路径，只在这次回调期间有效，不要写进日志。必须处理：
+     * Settings 窗口显示着、上面没挂 sheet 时弹在它上面（"Kelp couldn't open the settings
+     * file."，文案是 view 的 labels），不然调 kelp_app_settings_failed(app, reason) 交回 Rust，
+     * 弹在终端窗口上。效果回调里可以调它。32 留给第 2 步（自绘 tab 拖动）的 BEGIN_TAB_DRAG，它还
+     * 没合进来，这个效果用下一个空号（kelp-10 定）。 */
+    KELP_EFFECT_SETTINGS_FAILED = 33,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -930,12 +937,12 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */
 void kelp_app_context_command(kelp_app_t app, uint32_t id);
 
-/* OPEN_TEXT_EDITOR 没打开：弹 "Kelp couldn't open the settings file."，正文是 reason。弹在
- * key 的终端窗口上（Settings 窗口这类不算）；没有时弹在第一个没在关的终端窗口上，一个都没有时
- * 等下一个窗口出来再弹。Settings 窗口显示着时外壳自己在它上面弹，不调这个。只在主线程调；只往
- * 队列里发消息，任何回调里都可以调，下一次 tick 处理。reason 是以 \0 结尾的 UTF-8，只在这次调用
- * 期间有效；它原样显示给用户（可能带路径，Rust 不写进日志）。不是合法 UTF-8 的字节换成
- * U+FFFD；NULL 换成一句通用的话。 */
+/* OPEN_TEXT_EDITOR 没打开，或者 SETTINGS_FAILED 弹不到 Settings 窗口上：弹 "Kelp couldn't
+ * open the settings file."，正文是 reason。弹在 key 的终端窗口上（Settings 窗口这类不算）；
+ * 没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个窗口出来再弹。Settings 窗口显示着时
+ * 外壳自己在它上面弹，不调这个。只在主线程调；只往队列里发消息，任何回调里都可以调，下一次
+ * tick 处理。reason 是以 \0 结尾的 UTF-8，只在这次调用期间有效；它原样显示给用户（可能带路径，
+ * Rust 不写进日志）。不是合法 UTF-8 的字节换成 U+FFFD；NULL 换成一句通用的话。 */
 void kelp_app_settings_failed(kelp_app_t app, const char *reason);
 
 /* 就地编辑结束了（BEGIN_INLINE_EDIT 的 id）：提交时 text 是输入框里的 UTF-8（可以是空串），
@@ -989,8 +996,8 @@ kelp_string_s kelp_window_visible_text(kelp_window_t win);
  * 整窗的状态；HOME 和 XDG_CONFIG_HOME 都没设时照样返回，原因写在里面的 problem。 */
 kelp_string_s kelp_config_open(kelp_app_t app);
 /* 界面发来的事件，以 \0 结尾的 JSON，只在调用期间有效。要刷新时返回新的整窗状态，否则
- * {NULL, 0}。"Open Settings File" 由 Rust 处理，效果（OPEN_TEXT_EDITOR，打不开时 SHOW_DIALOG）
- * 在这次调用返回前派发，这时返回 {NULL, 0}；在效果回调里调时，效果排在当前回调之后派发。
+ * {NULL, 0}。"Open Settings File" 由 Rust 处理，效果（OPEN_TEXT_EDITOR，打不开时
+ * SETTINGS_FAILED）在这次调用返回前派发，这时返回 {NULL, 0}；在效果回调里调时，效果排在当前回调之后派发。
  * 没有 kelp_config_open 过、json 是 NULL 或不是 UTF-8、认不出的事件，都返回 {NULL, 0}，记
  * debug（不记原文：里面可能有路径）。 */
 kelp_string_s kelp_config_event(kelp_app_t app, const char *json);

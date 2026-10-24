@@ -80,7 +80,7 @@ final class SettingsWindowController {
         }
     }
 
-    /// 文本编辑器打不开配置文件。Open Settings File 只能在 Settings 窗口里点，所以提示弹在 Settings
+    /// 文本编辑器打不开配置文件，或者 Rust 写不了模板（SETTINGS_FAILED）。Open Settings File 只能在 Settings 窗口里点，所以提示弹在 Settings
     /// 窗口上，不然它可能挡住终端窗口上的提示：窗口开着、显示着（没有最小化）、上面没挂别的 sheet、
     /// Rust 给了文案时弹，返回 true。否则返回 false，由调用方交给 Rust 弹在终端窗口上。文案来自 Rust（view 的
     /// labels）。
