@@ -30,14 +30,29 @@ final class Runtime {
     /// （silenceForTests）。
     var activate: @MainActor () -> Void = { NSApp.activate() }
     var requestAttention: @MainActor () -> Void = { _ = NSApp.requestUserAttention(.informationalRequest) }
-    var openTextEditor: @MainActor (URL) -> Void = { url in
+    /// 打不开时在主线程上调第二个参数，给的是给用户看的原因。
+    var openTextEditor: @MainActor (URL, @escaping @MainActor @Sendable (String) -> Void) -> Void = {
+        url, failed in
         let workspace = NSWorkspace.shared
+        let done = Runtime.openCompletion(url, failed: failed)
+        let configuration = NSWorkspace.OpenConfiguration()
         guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
-            workspace.open(url)
+            workspace.open(url, configuration: configuration, completionHandler: done)
             return
         }
         workspace.open(
-            [url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+            [url], withApplicationAt: editor, configuration: configuration, completionHandler: done)
+    }
+    /// openTextEditor 交给 NSWorkspace 的完成回调（在任意线程上调）：出错时回到主线程调 failed，原因
+    /// 是路径加上错误的说明；打开了什么也不做。
+    nonisolated static func openCompletion(
+        _ url: URL, failed: @escaping @MainActor @Sendable (String) -> Void
+    ) -> @Sendable (NSRunningApplication?, (any Error)?) -> Void {
+        { _, error in
+            guard let error else { return }
+            let reason = "\(url.path): \(error.localizedDescription)"
+            DispatchQueue.main.async { failed(reason) }
+        }
     }
     /// agent 的系统通知（AgentNotifications.swift）。点通知走 openNotice。
     let notifications = AgentNotifications()
@@ -314,14 +329,20 @@ final class Runtime {
         notifications.clear(notifications.posted.subtracting(open))
     }
 
-    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。
+    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时经
+    /// kelp_app_settings_failed 交给 Rust：下一次 tick 在 key window 上弹 "Kelp couldn't open the
+    /// settings file."，正文是原因。app 已经释放时什么也不做。
     private func openInTextEditor(_ path: kelp_string_s) {
         guard let ptr = path.ptr, path.len > 0 else { return }
         let url = ptr.withMemoryRebound(to: CChar.self, capacity: path.len) {
             URL(
                 fileURLWithFileSystemRepresentation: $0, isDirectory: false, relativeTo: nil)
         }
-        openTextEditor(url)
+        openTextEditor(url) { [weak self] reason in
+            NSLog("Kelp: couldn't open the settings file in a text editor")
+            guard let app = self?.app else { return }
+            reason.withCString { kelp_app_settings_failed(app, $0) }
+        }
     }
 
     // MARK: host 回调
