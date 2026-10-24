@@ -531,13 +531,6 @@ impl Session {
         }
         ws.tabs.close(tab);
         let left = ws.tabs.len();
-        // pane 的 view 是原来窗口的 GPU 建的，见 [`Pane::moved_to_window`]。
-        let moved = self.panes.tree(tab).map(PaneTree::panes);
-        for id in moved.unwrap_or_default() {
-            if let Some(pane) = self.panes.get_mut(id) {
-                pane.moved_to_window();
-            }
-        }
         let Some(ws) = self.windows.get_mut(dst) else {
             return;
         };
@@ -627,9 +620,6 @@ impl Session {
             return;
         };
         moved.set_custom_title(None);
-        if src != dst {
-            moved.moved_to_window();
-        }
         // 同一个窗口里从活动 tab 拆出来时，原来的 tab 接着就退到后面：不给接过焦点的 pane 报
         // 获得焦点（Pane::focus 每次都报给程序，不看状态），切 tab 时也不报它失去焦点。
         let stays_in_front = src != dst || !was_active;
