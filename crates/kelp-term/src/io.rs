@@ -565,15 +565,20 @@ where
                         None if backlog => Ok(0),
                         _ => self.pty.reader().read(&mut buf[unprocessed..end]),
                     };
+                    // Kelp: 这次没读到新数据，手上还有没解析的（macOS 上没数据时读到 0；Linux 上读到 0
+                    // 一般是 EOF，同样该把手上的解析掉）。
+                    let mut drained = false;
                     match read {
                         // Windows 和 macOS 上没有更多数据时会读到 0。
                         Ok(0) if unprocessed == 0 => break,
+                        Ok(0) => drained = true,
                         Ok(got) => unprocessed += got,
                         Err(err) => match err.kind() {
                             ErrorKind::Interrupted | ErrorKind::WouldBlock => {
                                 if unprocessed == 0 {
                                     break;
                                 }
+                                drained = err.kind() == ErrorKind::WouldBlock;
                             }
                             _ if unprocessed == 0 => return Err(err),
                             _ => failed = Some(err),
@@ -592,8 +597,14 @@ where
                             }
                             let locked = match self.handler.try_lock_unfair() {
                                 // 积压到上限了，或者是上一轮剩下的积压：强制加锁。
+                                // Kelp: 这次没读到新数据也强制加锁：回去再读只会一直读不到，在主线程
+                                // 持锁的整段时间里空转（kelp-render.md §9.2，主线程多拿 30 ms 锁时
+                                // 每次白转最多约 10 ms CPU）。还有数据可读时照旧接着读、攒着。
+                                // 等锁期间不读，新输出先堆在内核的 PTY 缓冲里，拿到锁以后这一轮
+                                // 接着读出来解析。
                                 None if backlog
                                     || failed.is_some()
+                                    || drained
                                     || unprocessed >= READ_BUFFER_SIZE =>
                                 {
                                     self.handler.lock_unfair()
