@@ -706,8 +706,9 @@ pub struct Session {
     theme_problems: Vec<String>,
     /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
     nerd_font_noted: bool,
-    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload Configuration。
-    config_watch: Option<(reload::Targets, reload::Watcher)>,
+    /// 监视配置和主题文件的线程，第一次 [`Session::watch_config`] 时起；起不来时为 None，只能用
+    /// 菜单的 Reload Configuration。
+    config_watch: Option<reload::WatchThread>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
     reload_debounce: reload::Debounce,
     core_factory: Option<CoreFactory>,
