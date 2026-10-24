@@ -132,6 +132,12 @@ impl StyleTable {
         }
     }
 
+    /// 按桶数算的占用（`table_bytes`），给 `Terminal::memory_stats` 用。`heap_bytes` 是 scrollback 字节
+    /// 上限用的估算，不动它。
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.styles.capacity() * size_of::<Style>() + super::table_bytes(&self.index)
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         self.styles.capacity() * size_of::<Style>()
             + self.index.capacity() * (size_of::<Style>() + size_of::<u16>() + 1)

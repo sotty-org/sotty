@@ -1,5 +1,7 @@
 # kelp-render 模块设计草案
 
+> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，手动验证改用 `scripts/macos-dev.sh` 构建的 Kelp.app。
+
 > 作者：kelp-31（开发人员 2）· 2026-10-20 · 状态：草案，待 orchestrator 审
 > 依据：`docs/research/render-proto.md`（以下简称"原型报告"）、`experiments/render-proto/src/`、`docs/research/agent-cli-integration.md` §6、Ghostty 源码（`experiments/.tools/ghostty`，MIT）
 > 标注约定：【实测】= 原型实测数据；【事实】= 有一手来源（源码、官方文档）；【推断】= 设计判断，没验证；【待验证】= 动手前要先做小实验确认

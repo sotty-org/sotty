@@ -118,7 +118,7 @@ kelp-e2，2026-10-21。用户原话（kelp-f6 转述）："然后现在setting�
 
 1. **表单卡片不加玻璃**，用 `Form` 的 `.grouped` 默认背景。卡片是内容层，HIG 原文不让在内容层用玻璃。
 2. 侧栏、搜索框、开关、滑块、按钮、下拉都用系统标准组件，不自己画背景。用新 SDK 编译后，在 26 及以上自动换成 Liquid Glass，在 14–15 上还是原来的样子，不用写两套代码。
-3. 自己加的东西只有一处要玻璃：Import 页底部浮在内容上的按钮条。写法是 `if #available(macOS 26, *) { .glassEffect(…) } else { .background(.regularMaterial) }`。搜索结果直接替换侧栏的列表，不另做浮层，所以不需要玻璃。
+3. 自己加的东西只有一处要背景：Import 页底部浮在内容上的按钮条。原来写的是 `if #available(macOS 26, *) { .glassEffect(…) } else { .background(.regularMaterial) }`；2026-10-24 用户定去掉 Liquid Glass（kelp-10 转达），现在各版本都用 `.regularMaterial`，按钮用默认样式。搜索结果直接替换侧栏的列表，不另做浮层。
 4. 不提高最低系统版本（还是 14）。要提高需要用户定。
 5. "降低透明度"打开时，系统组件自己会退回不透明。自己加的那一处要用 `@Environment(\.accessibilityReduceTransparency)` 判断，打开时用不透明背景。【推断】系统的 `.glassEffect` 可能已经自己处理了，实现时验证。
 
@@ -143,7 +143,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
 | Dim color 的 Custom… | `ColorPicker`，只在选了 Custom 时出现 | 系统自动换 | |
 | 语法错误的横幅 | `Section` 里放 `Label(…, systemImage: "exclamationmark.triangle")` 加按钮，下面的 `Section` 用 `.disabled(true)` | 两边一样，不加玻璃（内容层） | |
 | Controls 页 | `Form` 里每个菜单一节，每行 `LabeledContent(title) { Text(shortcut).foregroundStyle(.secondary) }` | 同"分组卡片" | 只读 |
-| Import 页底部按钮条 | `HStack { Button("Open Settings File"); Spacer(); Button("Import").keyboardShortcut(.defaultAction) }`，放在 `.safeAreaInset(edge: .bottom)` 里 | 26+：`.glassEffect(.regular, in: .capsule)`，按钮用 `.buttonStyle(.glass)` 和 `.glassProminent` / 14–15：`.background(.regularMaterial)`，按钮用默认样式 | 唯一要写 `if #available(macOS 26, *)` 的地方：它是我们自己加的、浮在内容上的控件条 |
+| Import 页底部按钮条 | `HStack { Button("Open Settings File"); Spacer(); Button("Import").keyboardShortcut(.defaultAction) }`，放在 `.safeAreaInset(edge: .bottom)` 里 | 各版本：`.background(.regularMaterial)`，按钮用默认样式（原来 26+ 用 `.glassEffect` 和 `.glass`、`.glassProminent`，2026-10-24 去掉） | 我们自己加的、浮在内容上的控件条 |
 
 ## 4. 接口
 
@@ -252,7 +252,7 @@ macOS 13 起都有，我们打包的最低版本是 14。"26+ 的样子"指用 S
   - 主字体只列等宽字体，回退字体列全部字体，都按名字排序。主题下拉的每一项带一张 NSImage 画的色块。
   - 等宽的口径（kelp-f6 定）：字体族里只要有一个字重是等宽的就列出来。原来的写法只看第一个字重，CoreText 按 `traitMonoSpace` 查是逐个字重判断，口径不同；这台机器上两种结果相同。【实测，ac9 的机器】两种写法的集合相同，冷启动从 662 ms 降到 17 ms。
   - 列字体用 CoreText（ac9 复查时让量）。【实测，`swiftc -O` 的小程序，这台机器 207 个字体族，负载约 4.5，每种连跑 3–5 次】原来的写法是 `NSFontManager.availableFontFamilies`，再对每个字体族建一个 NSFont 看 `isFixedPitch`：列字体族 36–48 ms，筛等宽 53 ms，第一次跑一共 218 ms。换成 `CTFontManagerCopyAvailableFontFamilyNames` 只要 8.6–17.5 ms；换成 `CTFontCollection` 按 `traitMonoSpace` 查只要 5.0–8.4 ms。两种写法列出的字体族集合相同，等宽的都是 8 个。这一步在第一次打开 Appearance 页时在主线程上做。改完后 `macos_settings` 里"4 页各排一次"是 167–201 ms（3 次），改之前这一批里量到 301 ms（1 次），机器负载不同，只能算参考。
-  - 唯一写 `if #available(macOS 26, *)` 的地方：Import 页底部浮着的按钮条。26 及以上用 `.glassEffect(.regular, in: .rect(cornerRadius: 16))`，按钮用 `.glass`、`.glassProminent`；14–15 用 `.regularMaterial`；"降低透明度"打开时用不透明的窗口背景。
+  - Import 页底部浮着的按钮条：各版本都用 `.regularMaterial`，按钮用默认样式；"降低透明度"打开时用不透明的窗口背景。原来 26 及以上用 `.glassEffect` 和 `.glass`、`.glassProminent`，2026-10-24 用户定去掉 Liquid Glass。
 - 测试（`tests/macos_settings.rs`，进程内，窗口不显示）：
   - 整窗 fixture `settings-views.json`（4 份）和 Import 页 fixture（5 份）两两组合交给 Swift，解码再编回 JSON，和原文比较。比较前去掉 null，数都换成 f64。每一份都把 4 页各排一次版。
   - 也检查：每个控件背后的方法发出的事件，包括 4 种 `set` 值和 `refresh`；搜索设置项名、快捷键、页名，没有结果的情况；跳转后的页和高亮；认不出的 JSON 当成空窗口。

@@ -436,6 +436,7 @@ esac
         a_second_window_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
+        a_failed_editor_shows_a_notice(&env);
         entry_rejects_a_held_terminal_lock();
 
         assert_not_fell_through();
@@ -1158,6 +1159,46 @@ esac
             kelp_app_free(app);
         }
         drop(layer);
+    }
+
+    /// kelp_app_settings_failed：外壳没能用文本编辑器打开配置文件。下一次 tick 处理，在窗口上弹
+    /// 提示，正文是外壳给的原因；不是 UTF-8 的字节换成 U+FFFD，NULL 换成通用的话；NULL app 什么
+    /// 也不做。
+    fn a_failed_editor_shows_a_notice(env: &Env) {
+        unsafe { kelp_app_settings_failed(null_mut(), c"ignored".as_ptr()) };
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x5b);
+        take_seen();
+        for (reason, body) in [
+            (
+                c"/tmp/x/config.toml: No application.".as_ptr(),
+                "/tmp/x/config.toml: No application.",
+            ),
+            (std::ptr::null(), "The text editor couldn't open it."),
+            (c"a\xffb".as_ptr(), "a\u{FFFD}b"),
+        ] {
+            unsafe { kelp_app_settings_failed(app, reason) };
+            assert!(take_seen().is_empty(), "only a message until the next tick");
+            unsafe { kelp_app_tick(app, null_mut()) };
+            let dialogs: Vec<_> = take_seen().into_iter().filter_map(|s| s.dialog).collect();
+            assert_eq!(dialogs.len(), 1, "one tick shows the notice: {dialogs:?}");
+            let (id, json) = dialogs.into_iter().next().unwrap();
+            assert_eq!(json["kind"], "notice", "{json}");
+            assert_eq!(
+                json["title"], "Kelp couldn't open the settings file.",
+                "{json}"
+            );
+            assert_eq!(json["body"], body, "{json}");
+            unsafe { kelp_sheet_ended(app, id) };
+        }
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+        take_seen();
     }
 
     fn version_and_bad_hosts(env: &Env) {

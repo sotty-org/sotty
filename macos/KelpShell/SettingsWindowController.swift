@@ -1,6 +1,6 @@
 // 设置窗口在 Swift 外壳里的入口（第 5 阶段，docs/design/macos-shell.md §5）：⌘, 的
 // OPEN_SETTINGS_WINDOW 到了 Runtime，由这里建窗口、接 kelp_config_*（kelp.h 的"设置窗口"）。
-// 窗口和界面是和 kelp-settings-ui 共用的 SettingsModel.swift 等文件。
+// 窗口和界面在 SettingsModel.swift 等文件里。
 //
 // 每次打开都调 kelp_config_open：Rust 重新读配置、重新探测导入来源。窗口关了调
 // kelp_config_close，窗口本身留着（isReleasedWhenClosed 为 false），下次打开再用。
@@ -18,6 +18,15 @@ final class SettingsWindowController {
     private(set) var isOpen = false
     /// 打开时显示窗口。测试设成 false：只建不显示，不抢焦点。
     var showsWindow = true
+    /// 打不开配置文件的提示框挂到 Settings 窗口上。测试换成记录调用的闭包：不挂真的 sheet。
+    var presentAlert: @MainActor (NSAlert, NSWindow) -> Void = { alert, window in
+        alert.beginSheetModal(for: window)
+    }
+    /// 窗口是不是显示着（最小化的窗口 isVisible 是 false）、上面有没有挂着 sheet（例如 Import 页
+    /// Choose File 的面板）。测试的窗口不显示，换成给定的值。
+    var windowState: @MainActor (NSWindow) -> (visible: Bool, hasSheet: Bool) = {
+        ($0.isVisible, $0.attachedSheet != nil)
+    }
     /// 窗口上两个通知观察者的 token，deinit 里注销。
     private var observers: [NSObjectProtocol] = []
 
@@ -69,6 +78,24 @@ final class SettingsWindowController {
         if showsWindow, let window {
             showSettingsWindow(window)
         }
+    }
+
+    /// 文本编辑器打不开配置文件。Open Settings File 只能在 Settings 窗口里点，所以提示弹在 Settings
+    /// 窗口上，不然它可能挡住终端窗口上的提示：窗口开着、显示着（没有最小化）、上面没挂别的 sheet、
+    /// Rust 给了文案时弹，返回 true。否则返回 false，由调用方交给 Rust 弹在终端窗口上。文案来自 Rust（view 的
+    /// labels）。
+    func showOpenFailure(_ reason: String) -> Bool {
+        guard isOpen, let window, let labels = model?.state.labels, !labels.openFailed.isEmpty,
+            !labels.ok.isEmpty
+        else { return false }
+        let state = windowState(window)
+        guard state.visible, !state.hasSheet else { return false }
+        let alert = NSAlert()
+        alert.messageText = labels.openFailed
+        alert.informativeText = reason
+        alert.addButton(withTitle: labels.ok)
+        presentAlert(alert, window)
+        return true
     }
 
     /// 界面的事件交给 Rust；要刷新时 Rust 给新的状态。窗口关着时 Rust 已经丢了状态，不发。
