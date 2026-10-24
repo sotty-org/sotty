@@ -676,6 +676,43 @@ fn every_app_command_runs_from_a_window() {
     }
 }
 
+/// 监视线程没了（panic）：下一次 watch_config 重起它，每次最多重起一次；重起的也没了就放下，
+/// 下一次重读配置时再起。
+#[test]
+fn a_dead_config_watcher_is_started_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().canonicalize().unwrap().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.set_config_path(config);
+    let spawns = || reload::SPAWNS.with(std::cell::Cell::get);
+    let alive = |app: &Session| {
+        app.config_watch
+            .as_ref()
+            .is_some_and(|t| t.watch(reload::Targets::default()))
+    };
+
+    app.config_watch = Some(reload::WatchThread::dead());
+    let before = spawns();
+    app.watch_config();
+    assert_eq!(spawns() - before, 1, "started again once");
+    assert!(alive(&app));
+
+    // 重起的也马上没了：只重起这一次，放下。
+    reload::SPAWN_DEAD.with(|d| d.set(true));
+    app.config_watch = Some(reload::WatchThread::dead());
+    let before = spawns();
+    app.watch_config();
+    reload::SPAWN_DEAD.with(|d| d.set(false));
+    assert_eq!(spawns() - before, 1, "only once");
+    assert!(app.config_watch.is_none());
+
+    // 下一次重读配置时再起。
+    app.watch_config();
+    assert!(alive(&app));
+}
+
 /// 监视配置在单独的线程上（`reload::WatchThread`）：改配置照样排上重读，Session 释放时主线程
 /// 不等那个线程放掉 notify 的监视（notify 放监视时要 join 它自己的线程）。
 #[test]

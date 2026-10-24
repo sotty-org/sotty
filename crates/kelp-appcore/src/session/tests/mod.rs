@@ -609,6 +609,69 @@ fn the_settings_file_is_the_one_the_host_gave() {
     assert_eq!(opened, [path]);
 }
 
+/// Open settings file 在交给编辑器之前就失败了：Rust 不自己弹，原因经 `AppEffect::SettingsFailed`
+/// 交给前端（它决定弹在设置窗口上还是交回 `settings_failed`）。写不了模板（路径是个目录）、没有
+/// 配置路径，各一次，都只有这一个效果，终端窗口上没有提示。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_settings_file_failure_goes_to_the_frontend() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::create_dir(&path).unwrap();
+    let clip = clipboard_with(|_| {});
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let effects = |app: &mut Session| {
+        let mut failed = Vec::new();
+        let mut notices = 0;
+        drain(app, |effect| match effect {
+            Effect::App(AppEffect::SettingsFailed(reason)) => failed.push(reason),
+            Effect::App(AppEffect::OpenTextEditor(p)) => panic!("opened {}", p.display()),
+            Effect::Window(_, WindowEffect::ShowSheet { .. }) => notices += 1,
+            _ => {}
+        });
+        (failed, notices)
+    };
+
+    h.app.set_config_path(path.clone());
+    h.app.open_settings_file();
+    let want = format!("{}: it is not a regular file", path.display());
+    assert_eq!(effects(&mut h.app), (vec![want.clone()], 0));
+    // 原因里有路径，效果队列打日志时不能带出来。
+    let debug = format!("{:?}", AppEffect::SettingsFailed(want));
+    assert!(!debug.contains("config.toml"), "{debug}");
+
+    h.app.config_path = None;
+    h.app.open_settings_file();
+    assert_eq!(
+        effects(&mut h.app),
+        (
+            vec!["Neither XDG_CONFIG_HOME nor HOME is set.".to_owned()],
+            0
+        )
+    );
+}
+
+/// 前端弹不了时调回 `settings_failed`：在终端窗口上弹一次提示，不再发 `SettingsFailed`。
+#[test]
+#[cfg(target_os = "macos")]
+fn settings_failed_shows_one_notice() {
+    let clip = clipboard_with(|_| {});
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    h.app.settings_failed("detail");
+    let mut shown = Vec::new();
+    drain(&mut h.app, |effect| match effect {
+        Effect::App(AppEffect::SettingsFailed(_)) => panic!("sent SettingsFailed again"),
+        Effect::Window(WIN, WindowEffect::ShowSheet { sheet, .. }) => shown.push(sheet),
+        _ => {}
+    });
+    let notice = crate::dialog::NoticeSpec {
+        kind: NoticeKind::SettingsFailed,
+        title: crate::settings::OPEN_FAILED_TITLE.into(),
+        body: "detail".into(),
+    };
+    assert_eq!(shown, [crate::dialog::SheetSpec::Notice(notice)]);
+}
+
 /// 玻璃关掉或者用不了时，画出来的和没有玻璃时逐字节一样（a5b 复查：一次性的 A/B 换成留在仓库里
 /// 的测试）。左、右、上三种布局，不透明度 1 和 0.5，各画四帧：平时、窗口失焦、拖到待收起 50 pt、
 /// 收起。两个 tab，活动的那个分屏，失焦的 pane 有选区，另一个 pane 用 OSC 11 换了背景。

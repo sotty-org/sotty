@@ -182,9 +182,62 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(alerts.count, 1)
     }
 
+    /// Rust 写不了模板（config.toml 是个目录）：SETTINGS_FAILED 带着原因交给外壳，和编辑器打不开时
+    /// 一样，Settings 窗口显示着时弹在它上面，终端窗口上没有；没显示时交回 Rust，弹在终端窗口上。
+    /// 两次都不交给文本编辑器。启动时读配置就会在终端窗口上报一次 config.toml 的问题，从它之后数。
+    func testATemplateFailureAlertsOnTheSettingsWindowWhenItShows() throws {
+        try FileManager.default.createDirectory(
+            at: configFile, withIntermediateDirectories: true)
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        var opened: [String] = []
+        runtime.openTextEditor = { url, _ in opened.append(url.path) }
+        var alerts: [(title: String, text: String, window: NSWindow)] = []
+        let settings = runtime.settings
+        settings.presentAlert = { alert, window in
+            alerts.append((alert.messageText, alert.informativeText, window))
+        }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", settings.model, timeout: 5, step: 0.02,
+            tick: { runtime.tick() }
+        ) { $0 != nil }
+        let model = try XCTUnwrap(settings.model)
+        let reason = "\(configFile.path): it is not a regular file"
+        waitUntil(
+            "the startup notice about config.toml", controller.dialogs.shownCount, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 > 0 }
+        let startup = controller.dialogs.shownCount
+        XCTAssertNotEqual(controller.dialogs.lastShown?.body, reason)
+
+        settings.windowState = { _ in (visible: true, hasSheet: false) }
+        model.openSettingsFile()
+        for _ in 0..<5 { runtime.tick() }
+        XCTAssertEqual(alerts.count, 1)
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertEqual(alert.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(alert.text, reason)
+        XCTAssertTrue(alert.window === settings.window)
+        XCTAssertEqual(controller.dialogs.shownCount, startup)
+
+        settings.windowState = { _ in (visible: false, hasSheet: false) }
+        model.openSettingsFile()
+        waitUntil(
+            "the notice on the terminal window", controller.dialogs.shownCount, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 > startup }
+        XCTAssertEqual(controller.dialogs.shownCount, startup + 1)
+        XCTAssertEqual(controller.dialogs.lastShown?.body, reason)
+        XCTAssertEqual(alerts.count, 1)
+        XCTAssertEqual(opened, [])
+    }
+
     /// KELP_FAKE_EDITOR_FAILURE 只在 Debug 构建里认（测试是 Debug 构建）；Release 的编译条件里没有
-    /// DEBUG，这段编不进去（读源码树里的 xcconfig 核对）。不调真的 openTextEditor：变量没生效时它会
-    /// 打开别的 app。
+    /// DEBUG（读源码树里的 xcconfig 核对），用到它的代码都在 `#if DEBUG` 里（读外壳的源码核对），
+    /// 所以编不进 Release。不调真的 openTextEditor：变量没生效时它会打开别的 app。
     func testTheFakeEditorFailureIsDebugOnly() throws {
         XCTAssertTrue(Runtime.fakesEditorFailure(["KELP_FAKE_EDITOR_FAILURE": "1"]))
         XCTAssertFalse(Runtime.fakesEditorFailure(["KELP_FAKE_EDITOR_FAILURE": "0"]))
@@ -212,6 +265,35 @@ final class SettingsTests: XCTestCase {
             contentsOf: dir.appendingPathComponent("macos/Kelp.xcodeproj/project.pbxproj"),
             encoding: .utf8)
         XCTAssertFalse(project.contains("SWIFT_ACTIVE_COMPILATION_CONDITIONS"))
+
+        // 外壳源码里用到这个变量名的代码行（注释不算）都在 `#if DEBUG` 的分支里：去掉 #if 时
+        // Debug 下的行为不变，上面那几条测不出来。
+        let shell = dir.appendingPathComponent("macos/KelpShell")
+        var found: [String] = []
+        for name in try FileManager.default.contentsOfDirectory(atPath: shell.path)
+        where name.hasSuffix(".swift") {
+            let text = try String(contentsOf: shell.appendingPathComponent(name), encoding: .utf8)
+            // 每一层 #if：是不是 `#if DEBUG`，现在是不是在它的 #else 里。
+            var stack: [(debug: Bool, inElse: Bool)] = []
+            for (index, raw) in text.split(separator: "\n", omittingEmptySubsequences: false)
+                .enumerated()
+            {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("#if ") {
+                    stack.append((line == "#if DEBUG", false))
+                } else if line.hasPrefix("#elseif") || line == "#else" {
+                    if !stack.isEmpty { stack[stack.count - 1].inElse = true }
+                } else if line == "#endif" {
+                    _ = stack.popLast()
+                } else if line.contains("KELP_FAKE_EDITOR_FAILURE"), !line.hasPrefix("//") {
+                    let place = "\(name):\(index + 1)"
+                    found.append(place)
+                    XCTAssertTrue(
+                        stack.contains { $0.debug && !$0.inElse }, "\(place) is outside #if DEBUG")
+                }
+            }
+        }
+        XCTAssertEqual(found.count, 2, "\(found)")
     }
 
     /// 编辑器的失败在 shutdown 之后才到（NSWorkspace 的完成回调晚于退出）：回调读到的 app 已经是
