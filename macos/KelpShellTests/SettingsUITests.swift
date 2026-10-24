@@ -29,7 +29,7 @@ final class SettingsUITests: XCTestCase {
     static let imports = fixture("import-views.json")
 
     /// 仓库里 fixture 所在的目录：从这个文件往上找到仓库根（有 Cargo.toml 和 macos/ 的那一层）。
-    static let fixtureDir = "crates/kelp-settings-ui/tests/fixtures"
+    static let fixtureDir = "crates/kelp-appcore/tests/fixtures"
 
     static func fixture(_ name: String) -> [JSONValue] {
         var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

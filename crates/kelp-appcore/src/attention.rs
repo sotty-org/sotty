@@ -1,5 +1,5 @@
 //! Dock 图标的角标和"跳一下"该怎么显示（kelp-f1 2026-10-20 定的规则）。纯逻辑，AppKit 调用在
-//! kelp-platform。
+//! Swift 外壳（`macos/KelpShell/Runtime.swift`）。
 //!
 //! - 角标：数"不是用户正看着的 tab、状态为 Blocked 或者 Done 还没看过"的 tab。用户正看着 =
 //!   活动 tab 并且窗口有焦点；Kelp 在后台时，活动 tab 也算没在看。

@@ -1,7 +1,7 @@
 //! ⌘V 粘贴什么：按剪贴板里有的类型选来源，文件路径怎么转义，只有图片时存成临时 PNG
 //! （`docs/research/paste-image.md`）。
 //!
-//! 这里只有纯逻辑。读剪贴板在 kelp-platform：先 `clipboard_snapshot` 问类型，再用
+//! 这里只有纯逻辑。读剪贴板在 Swift 外壳（`Clipboard.swift`，经 kelp-ffi 的 host 回调）：先问类型，再用
 //! [`choose_and_read`] 选来源、只读选中的那一种。接线在前端：路径和文本最后都当作文本粘贴，走 `encode_paste`（bracketed paste）和
 //! [`kelp_core::paste_risk`]。
 
