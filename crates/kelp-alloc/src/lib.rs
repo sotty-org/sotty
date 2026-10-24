@@ -1,5 +1,5 @@
 //! 全局分配器：2 MiB 以上的块直接向系统要页（`mmap`），释放时还给系统（`munmap`）；其余交给 std 的
-//! `System`（系统 malloc）。kelp-app 和 kelp-ffi 各声明一次 `#[global_allocator]`。
+//! `System`（系统 malloc）。kelp-ffi 声明 `#[global_allocator]`。
 //!
 //! 为什么（macOS 27.0.1；实测数字见 `docs/design/kelp-alloc.md`）：
 //! - 系统 malloc（xzone）把释放的大于 2 MiB 的块放进一个 64 条的缓存，登记到内核的 deferred
@@ -32,7 +32,7 @@ pub const RECLAIM_AT: usize = 16 << 20;
 pub struct BigAlloc;
 
 /// 起后台线程，之后 `RECLAIM_AT` 以上的块释放时只把地址和长度交给它，由它 `munmap`，持锁的路径上不用
-/// 等。进程里调一次（kelp-app 的 `main`、kelp-ffi 的 `kelp_app_new`），多调的什么也不做。不调时（单元
+/// 等。进程里调一次（kelp-ffi 的 `kelp_app_new`），多调的什么也不做。不调时（单元
 /// 测试、别的进程）当场 `munmap`。不在分配器里自己起线程：分配器在进程退出、TLS 析构、`fork` 之后也会被
 /// 调，那时起线程不安全。
 pub fn start_reclaimer() -> std::io::Result<()> {

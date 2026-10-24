@@ -1,5 +1,7 @@
 # kelp-shell 设计草案：窗口外壳、标题栏、主题、tab 位置
 
+> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，手动验证改用 `scripts/macos-dev.sh` 构建的 Kelp.app。
+
 > 作者：kelp-22 · 2026-10-20 · 分支 `dev/kelp-shell` · 状态：第 1–7、10 节 orchestrator 已审（方案 A 通过，2026-10-20）；第 8、9 节定稿待审
 >
 > 标注：【事实】有源码、实测或一手资料支撑；【实测】本机实验结果（Apple M5，macOS 27.0.1 26A434）；【推断】没有直接证据；【待验证】需要原型或用户手动确认。

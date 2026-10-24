@@ -24,7 +24,7 @@ Kelp 是 AI native 终端，内核是自研的 kelp-vt，渲染用自研 wgpu。
 ## Workflow
 
 - `cargo build` 和 `cargo test` 在 workspace 根目录跑。`experiments/` 已经从 workspace 排除，日常构建不需要 Zig。
-- Swift 外壳要完整的 Xcode：`scripts/macos-dev.sh` 构建（先编 `libkelp_ffi.a`，再 xcodebuild），`scripts/macos-test.sh` 跑 Swift 单元测试。pbxproj 不手改：加、删、改名 Swift 文件以后跑 `scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交；合并冲突了，合完再跑一次。
+- Swift 外壳要完整的 Xcode：`scripts/macos-dev.sh` 构建（先编 `libkelp_ffi.a`，再 xcodebuild），`scripts/macos-test.sh` 跑 Swift 单元测试。不引入第三方 Swift 包。pbxproj 不手改：加、删、改名 Swift 文件以后跑 `scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交；合并冲突了，合完再跑一次。
 - Commit messages: imperative summary line, body explains the why.
 
 ## 许可（第三方代码）
