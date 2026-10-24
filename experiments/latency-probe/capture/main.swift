@@ -119,9 +119,12 @@ do {
     fail("start: \(error.localizedDescription)")
 }
 try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+// 只记内容变了的帧（.complete），最后一帧不等于录到哪里：停的时刻另外记下，analyze 用它判断
+// 哪些切换的整段都在录的范围里。和 displayTime、probe 的 T0 一样是 mach_absolute_time 的 tick。
+let stopped = mach_absolute_time()
 await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
     stream.stopCapture { _ in done.resume() }
 }
-out.write(Data("# frames=\(recorder.frames)\n".utf8))
+out.write(Data("# frames=\(recorder.frames) stopped=\(stopped)\n".utf8))
 try? out.close()
 exit(0)
