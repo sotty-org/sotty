@@ -165,8 +165,12 @@ fn drawn_windows_send_the_tab_list() {
     // 侧栏滑动：收起、展开的动画每一帧都不发。
     for _ in 0..2 {
         h.app.perform(WIN, Action::ToggleSidebar);
-        for _ in 0..5 {
+        for frame in 0..5 {
             h.app.render(WIN);
+            // 动画 200 ms，第一帧还在中途：证明下面量到的是动画中的帧。
+            if frame == 0 {
+                assert!(ws(&h.app).sidebar_anim.is_some(), "the sidebar is sliding");
+            }
             assert_eq!(sent(&mut h.app), [], "sidebar slide");
         }
     }

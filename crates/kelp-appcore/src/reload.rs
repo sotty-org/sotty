@@ -148,10 +148,25 @@ pub struct WatchThread {
     thread: thread::JoinHandle<()>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 这个线程上 [`WatchThread::spawn`] 起过几次线程，测试数重起的次数。
+    pub(crate) static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 设上以后，这个线程上 [`WatchThread::spawn`] 交出的都是已经没了的线程（模拟 panic）。
+    pub(crate) static SPAWN_DEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl WatchThread {
     /// 起线程。`on_change` 在 notify 的线程上调用，只应该给主线程发个消息。线程起不来时
     /// 返回 None，记一条 warn，这时只能靠菜单的 Reload Configuration。
     pub fn spawn(on_change: impl Fn() + Send + Sync + 'static) -> Option<WatchThread> {
+        #[cfg(test)]
+        {
+            SPAWNS.with(|n| n.set(n.get() + 1));
+            if SPAWN_DEAD.with(std::cell::Cell::get) {
+                return Some(Self::dead());
+            }
+        }
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(on_change);
         let (tx, rx) = mpsc::channel::<Targets>();
         let spawned = thread::Builder::new()
@@ -179,12 +194,31 @@ impl WatchThread {
         }
     }
 
-    /// 改成监视 `targets`，和正在监视的一样时线程那边什么也不做。不等线程做完。
-    pub fn watch(&self, targets: Targets) {
-        // 线程只会在发送端 drop 之后退出，这里发不出去只可能是它 panic 了。
-        if self.tx.send(targets).is_err() {
-            warn!("the config watcher thread is gone");
-        }
+    /// 改成监视 `targets`，和正在监视的一样时线程那边什么也不做。不等线程做完。发不出去时
+    /// 返回 false：线程只会在发送端 drop 之后退出，发不出去只可能是它 panic 了。
+    #[must_use]
+    pub fn watch(&self, targets: Targets) -> bool {
+        self.tx.send(targets).is_ok()
+    }
+
+    /// 已经没了的线程（测试模拟线程 panic）。
+    #[cfg(test)]
+    pub(crate) fn dead() -> WatchThread {
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let thread = thread::Builder::new()
+            .name(WATCH_THREAD.into())
+            .spawn(|| {})
+            .unwrap();
+        WatchThread { tx, thread }
+    }
+
+    /// 放掉发送端（Session 释放时也是这样），交出线程，测试看它退出了没有。
+    #[cfg(test)]
+    fn close(self) -> thread::JoinHandle<()> {
+        let WatchThread { tx, thread } = self;
+        drop(tx);
+        thread
     }
 
     /// 线程名，测试核对用。
@@ -407,8 +441,9 @@ mod tests {
             .expect("config edit was reported");
     }
 
-    /// 监视线程：按发来的路径监视，换了主题文件以后盯新的、不再盯旧的。线程做完了不回话，
-    /// 每次换完等 FSEvents 安静下来（和上一个测试一样）。
+    /// 监视线程：按发来的路径监视，换了主题文件以后盯新的、不再盯旧的。线程做完了不回话，监视
+    /// 建好之前写的收不到（kelp-shell.md §9.2 的限制），所以一直写到收到为止，不按固定的时间
+    /// 等：负载高时 FSEvents 起得慢，固定等 300 ms 偶尔不够。
     #[test]
     fn the_watch_thread_follows_new_targets() {
         let tmp = tempfile::tempdir().unwrap();
@@ -425,27 +460,50 @@ mod tests {
         })
         .expect("spawning the watch thread");
         assert_eq!(thread.thread_name(), Some(WATCH_THREAD));
-        let settle = || {
+        let reported = |file: &Path, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for n in 0.. {
+                assert!(Instant::now() < deadline, "{what} was not reported");
+                std::fs::write(file, format!("# {n}\n")).unwrap();
+                if rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+                    break;
+                }
+            }
+            // 一次写可能报好几个事件，等它们都到了再往下。
             std::thread::sleep(Duration::from_millis(300));
             while rx.try_recv().is_ok() {}
         };
 
-        thread.watch(Targets::new(&config, std::slice::from_ref(&old), None));
-        settle();
-        std::fs::write(&old, "[colors]\n").unwrap();
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("the first theme file was reported");
+        assert!(thread.watch(Targets::new(&config, std::slice::from_ref(&old), None)));
+        reported(&old, "the first theme file");
 
-        thread.watch(Targets::new(&config, std::slice::from_ref(&new), None));
-        settle();
+        assert!(thread.watch(Targets::new(&config, std::slice::from_ref(&new), None)));
+        // 新文件报上来时新的监视已经建好；旧的在线程的同一步里紧跟着放掉了。
+        reported(&new, "the new theme file");
         std::fs::write(&old, "").unwrap();
         assert!(
             rx.recv_timeout(Duration::from_millis(500)).is_err(),
             "the old theme file is still watched"
         );
-        std::fs::write(&new, "[colors]\n").unwrap();
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("the new theme file was reported");
+    }
+
+    /// 发送端 drop 以后（Session 释放时），监视线程放掉监视、自己退出。
+    #[test]
+    fn the_watch_thread_exits_when_its_sender_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().canonicalize().unwrap().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let thread = WatchThread::spawn(|| {}).expect("spawning the watch thread");
+        assert!(thread.watch(Targets::new(&config, &[], None)));
+        let thread = thread.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the watch thread is still running"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
