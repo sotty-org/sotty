@@ -187,7 +187,9 @@ typedef enum {
      * 再来）。可能在别的窗口的调用里派发（kelp_pane_move_to_tab 把它的 pane 挪空了），照样
      * 在回调里 free 再 close：派发另一个窗口的效果时释放这个窗口是允许的。 */
     KELP_EFFECT_CLOSE_WINDOW = 25,
-    /* 下面三个只在 KELP_CHROME_NATIVE 时发（原生 tab 栏和侧栏，macos-shell.md §3.6 第 4a 阶段）。
+    /* TABS_CHANGED 两种 chrome 都发；后面两个只在 KELP_CHROME_NATIVE 时发（原生 tab 栏和侧栏，
+     * macos-shell.md §3.6 第 4a 阶段）。KELP_CHROME_DRAWN 的窗口收到它不用画 tab，用来建无障碍元素、
+     * 播报 tab 变化、点通知时找 tab。
      * 窗口：tab 列表。data.string：UTF-8 的 JSON，只在这次回调期间有效：
      *   {"active": 5 或 null,
      *    "tabs": [{"id": 5, "title": "zsh", "status": "working" 或 null,
@@ -230,8 +232,7 @@ typedef enum {
      * 同一批里有 blocked，就接着发一个 REQUEST_ATTENTION（几个 tab 同时 blocked 时也只发一个）；
      * 只有 done 时不发。
      * 点通知：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；tab 已经关了
-     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。KELP_CHROME_DRAWN 的窗口
-     * kelp_tab_select 不生效，点通知只把 app 带到前面、不切 tab（删掉 Drawn 时这句一起删）。 */
+     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。两种 chrome 都切。 */
     KELP_EFFECT_AGENT_NOTIFY = 31,
 } kelp_effect_tag_e;
 
@@ -773,9 +774,10 @@ bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *te
  * 不能在同步回调里调（效果回调里可以）。id 是 TABS_CHANGED 里的编号；id 已经不在列表里（快照
  * 之后 tab 关了）时什么也不做，记 debug。调用里改了的 tab 列表在这次调用返回前就发出新的
  * TABS_CHANGED。KELP_CHROME_DRAWN 的窗口调这些函数（含 kelp_window_sidebar_changed）时
- * 什么也不做，记 debug：tab 栏和侧栏归 Rust 画，误调了也不改侧栏、不写状态文件。
+ * 什么也不做，记 debug：tab 栏和侧栏归 Rust 画，误调了也不改侧栏、不写状态文件。例外是
+ * kelp_tab_select：点通知时要用，两种 chrome 都切。
  */
-/* 点了 tab：切过去。 */
+/* 点了 tab，或者点了 agent 的通知：切过去。 */
 void kelp_tab_select(kelp_window_t win, uint64_t id);
 /* 点了 ×、中键：和 ⌘W 一样，里面有任务在跑时先确认（SHOW_DIALOG）。 */
 void kelp_tab_close(kelp_window_t win, uint64_t id);
