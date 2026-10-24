@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 18
+#define KELP_ABI_VERSION 17
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -238,7 +238,8 @@ typedef enum {
      * 是给用户看的原因，UTF-8，可能带路径，只在这次回调期间有效，不要写进日志。必须处理：
      * Settings 窗口显示着、上面没挂 sheet 时弹在它上面（"Kelp couldn't open the settings
      * file."，文案是 view 的 labels），不然调 kelp_app_settings_failed(app, reason) 交回 Rust，
-     * 弹在终端窗口上。效果回调里可以调它。 */
+     * 弹在终端窗口上。效果回调里可以调它。32 留给第 2 步（自绘 tab 拖动）的 BEGIN_TAB_DRAG，它还
+     * 没合进来，这个效果用下一个空号（kelp-10 定）。 */
     KELP_EFFECT_SETTINGS_FAILED = 33,
 } kelp_effect_tag_e;
 
