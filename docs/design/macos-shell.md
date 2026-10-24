@@ -809,7 +809,7 @@ Swift 调进 Rust 的其他入口：
 
 | tag | 数据 | 什么时候发 |
 |---|---|---|
-| `TABS_CHANGED = 26` | `string`：JSON，见下 | Native 时，快照和上次发出的不同 |
+| `TABS_CHANGED = 26` | `string`：JSON，见下 | 快照和上次发出的不同（两种 chrome 都发；Drawn 用来建无障碍元素、点通知切 tab，2026-10-24） |
 | `TAB_LAYOUT_CHANGED = 27` | `kelp_tab_layout_s`，见下 | `kelp_window_new` 返回前一次（和外观、背景色一起），之后配置重载或侧栏状态变了 |
 | `BEGIN_TAB_RENAME = 28` | `id`：TabId | 菜单或右键菜单的 Rename Tab；Swift 在这个 tab 上进入就地编辑 |
 
@@ -1412,7 +1412,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - `WindowState` 是窗口自己的模型，就是上面列的 tab、侧栏、指针和手势、闪烁、`view_text`；
 - 里面的 `view: Option<View>` 是接上的视图，即原来的 `WindowState`：渲染器、布局、sheet、画帧用的缓存。
 - 生产代码里 `view` 总是 Some（`attach_window` 建）。没有视图的窗口只能用 cfg(test) 的 `headless_window` 建，不开窗口也能测 tab 和 pane。生产代码取视图只走 `Windows::view`、`view_mut`，None 时按"没有这个窗口"返回，不 unwrap。
-- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。【第 2 步已改】菜单命令和校验带窗口；退出确认挂 key window；提示挂 key window 或第一个不在关的窗口；`held_keys` 按窗口记。仍取第一个窗口的：`start`、winit 的 `active_core`、帧测量；没有 key window 时的退出确认挂在第一个不在关的窗口上。
+- 还不带窗口的入口先落在第一个窗口上：菜单命令、菜单校验、`active_core`、退出确认、提示、`start` 开第一个 tab、帧测量。窗口失焦时 `held_keys` 仍然全部松开。【第 2 步已改】菜单命令和校验带窗口；退出确认挂 key window；提示挂 key window 或第一个不在关的窗口；`held_keys` 按窗口记。仍取第一个窗口的：`start`、帧测量（winit 的 `active_core` 2026-10-24 删了）；没有 key window 时的退出确认挂在第一个不在关的窗口上。
 - `detach_window` 把窗口连同它的 tab 列表一起去掉，pane 留到 `shutdown`（现在接着就是退出）。
 - 没有测试（第 1 步的变异核对漏掉，kelp-f6 定第 2 步碰到时再补）。【第 2 步已补】下面四项都有了测试：
   - PTY 的 Wakeup 落在窗口的活动 tab 时重启光标闪烁（`w.blink.activity`），去掉它测试照过；
@@ -1901,7 +1901,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - ⌘W 关掉设置窗口，再按 ⌘,：重新打开，显示的是文件里当前的值。
   - 在 Size 里输入一个新值，不按回车直接 ⌘W，再按 ⌘,：新值保存了。【推断】关窗前先 `makeFirstResponder(nil)`，SwiftUI 的输入框失去焦点时提交；SettingsTests 用的是模拟的响应者，不是真的 SwiftUI 输入框。
   - Open Settings File：用文本编辑器打开 config.toml。
+  - Open Settings File 打不开编辑器时（G9）：
+    - 退出 Kelp，用 `KELP_FAKE_EDITOR_FAILURE=1 scripts/macos-dev.sh --run` 启动 Debug 构建。这个变量只在 Debug 构建里认：设了以后不打开编辑器，直接报一个假的错误。机器上的设置都不用改。
+    - 在 Settings 里点 Open Settings File：Settings 窗口上挂出提示 sheet，标题 "Kelp couldn't open the settings file."，正文是 config.toml 的路径加 "KELP_FAKE_EDITOR_FAILURE is set."，只有 OK；终端窗口上没有提示。点 OK，sheet 收起，Settings 照常能用。
+    - Import 页点 Open Settings File：同上。
+    - 看完退出，正常启动（不带这个变量），点 Open Settings File：照常用文本编辑器打开。
   - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
+  - Import 页底部的按钮条（Open Settings File、Import）：⌘, 打开 Settings，侧栏点 Import。按钮和其他页的按钮一样；按钮条贴着窗口底边，没有圆角玻璃底，也没有边距。
   - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
   - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。
 
@@ -1965,7 +1971,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 | 光标闪烁、SGR 5 | A | 计时靠 `kelp_app_tick` 的 delay（`Runtime.swift:143-149`） | `TickDriverTests` 8 个，`RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（appcore `blink.rs` 8 个） | — |
 | 剪贴板、OSC 52、有风险的粘贴先确认 | A | `Clipboard.swift`（规则照 kelp-platform 的 `clipboard.rs`）；OSC 52 的策略在 Rust | `ClipboardTests` 8 个（appcore `paste.rs` 24 个） | — |
 | 菜单栏各项和系统项、窗口列表 | A | `MenuBar.swift:200-256`；窗口列表 `NSApp.windowsMenu`（`:220`） | `MenuBarTests` 11 个，`RuntimeTests.testTheMenuBarComesFromTheLibrary` | 【事实】匹配途中抛 ObjC 异常时快捷键装不回去，Swift 没法像 Rust 那样恢复（`MenuBar.swift:127-129` 的注释），是已知的限制 |
-| ⌘, | A | 第 5 阶段的设置窗口；Open Settings File 走 `OPEN_TEXT_EDITOR`（`Runtime.swift:253-266`） | `SettingsTests.testCommandCommaOpensSettingsAndWritesTheConfig` | 打不开编辑器时没有提示（G9） |
+| ⌘, | A | 第 5 阶段的设置窗口；Open Settings File 走 `OPEN_TEXT_EDITOR`，Rust 写不了模板时走 `SETTINGS_FAILED`（`Runtime.swift` 的 `settingsFailed`） | `SettingsTests.testCommandCommaOpensSettingsAndWritesTheConfig`；打不开编辑器：`testAFailedEditorAlertsOnTheSettingsWindowWhenItShows`、`testAFailedEditorShowsANotice`、`testTheOpenCompletionReportsOnlyErrors`；写不了模板：`testATemplateFailureAlertsOnTheSettingsWindowWhenItShows` | 打不开编辑器、写不了模板（没有配置路径、config.toml 是目录或坏掉的符号链接、目录写不进去）时，Settings 窗口显示着就弹在它上面，不然弹在终端窗口上（G9） |
 | Services 和无障碍 | A | Services：`TerminalView.swift:208-236`。无障碍 A1：`TerminalAccessibility.swift`，tab 的在 `TabAccessibility.swift` | `TerminalViewTests.testServicesGetTheSelection`、`testVoiceOverReadsTheScreen`，`TabAccessibilityTests` 10 个 | 比 winit 做得多。A2、A3 按 `macos-accessibility.md` 的排期，不算第 6 阶段的缺口 |
 | 非 macOS 平台降级 | — | 不适用 | — | — |
 
@@ -2026,6 +2032,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 - 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失；把 tab 拖出来开新窗口、或者拖进别的窗口，它的通知留着。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
 - 手拖出新窗口以后点 agent 通知：把一个 tab 用手拖出来开新窗口，切到别的 app，让那个 tab 里的 agent 发通知（blocked 或 done），点通知：Kelp 到前台，切到新窗口里的那个 tab。（自动测试走的是 tabDragEnded，不经过真的拖动会话。）
 - 【待验证】ad hoc 签名的 Kelp.app 通知中心认不认（能不能弹询问、能不能显示）。
+- Open Settings File 打不开编辑器（G9）：照 §5.2 用 `KELP_FAKE_EDITOR_FAILURE=1 scripts/macos-dev.sh --run` 启动，在 Settings 的 General 页和 Import 页各点一次 Open Settings File，提示 sheet 挂在 Settings 窗口上，不在终端窗口上。自动测试换掉了挂 sheet 的缝和"窗口是不是显示着"的判断，真的 sheet 只能在实机上看。
 
 ## 6. 风险和要先做的小验证
 

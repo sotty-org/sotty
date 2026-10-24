@@ -128,31 +128,23 @@ impl Session {
     }
 
     /// 窗口出来以后的启动：监视配置、进程探测、命令行工具目录、socket，然后开第一个 tab。
-    /// `measuring`（keylat 量按键延迟）时不建命令行目录和 socket：那时进程用 `exit` 结束，
-    /// 走不到 [`Session::shutdown`] 的清理。哪几步跟着 `measuring` 走见 [`StartSteps`]。
-    pub fn start(&mut self, measuring: bool) {
-        let steps = StartSteps::new(measuring);
+    pub fn start(&mut self) {
         self.watch_config();
         let main_tx = self.main_tx.clone();
         self.prober = probe::Prober::spawn(move |result| {
             main_tx.send(MainMsg::AgentProbe(result));
         });
         #[cfg(unix)]
-        if steps.bin_dir {
+        {
             self.bin_dir = bin_dir::setup(self.paths.cli.as_deref());
-        }
-        #[cfg(unix)]
-        if steps.sweep_pastes {
             self.sweep_pastes();
         }
-        if steps.ipc {
-            match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
-                Ok(handle) => {
-                    info!("listening on {}", handle.path().display());
-                    self.ipc = Some(handle);
-                }
-                Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
+        match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
+            Ok(handle) => {
+                info!("listening on {}", handle.path().display());
+                self.ipc = Some(handle);
             }
+            Err(err) => warn!("agent integration is off, could not start the socket: {err}"),
         }
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");

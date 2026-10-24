@@ -320,8 +320,9 @@ fn a_pane_moved_during_synchronized_output_is_drawn_there() {
     let (other, _) = renderer();
     let _old = std::mem::replace(&mut s.renderer, other);
     let (w, px) = s.frame();
-    // sync_timeout 是 150 ms，确认这一帧确实画在同步输出中
-    assert!(s.snap.sync_held, "测试太慢，同步输出已经超时结束");
+    // 确认这一帧确实画在同步输出中，否则测不到要测的路径。现在的后端只在 `tick` 到点时才结束同步
+    // 输出，这个测试不调它，所以不会超时；防的是以后测试里调了 tick，或者换成按时间判超时的后端。
+    assert!(s.snap.sync_held, "同步输出在这一帧之前就结束了");
     assert!(
         s.ink(w, &px, 0, 0, p.bg) > 0,
         "同步输出中换了渲染器，文字要照样画出来"

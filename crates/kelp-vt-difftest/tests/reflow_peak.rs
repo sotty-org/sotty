@@ -6,6 +6,9 @@
 //! cargo test --release -p kelp-vt-difftest --test reflow_peak -- --ignored --nocapture
 //! ```
 
+// footprint 只在 macOS 上读得到（`proc_pid_rusage`）。
+#![cfg(target_os = "macos")]
+
 use std::time::{Duration, Instant};
 
 use kelp_alloc::BigAlloc;

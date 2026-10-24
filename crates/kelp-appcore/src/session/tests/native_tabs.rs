@@ -37,8 +37,8 @@ fn native_close_asks_about_a_busy_tab() {
     );
 }
 
-/// Drawn：原生 tab 栏和侧栏的调用一律不算数：tab 不选、不关、不开、不挪、不改名，不弹菜单，
-/// 侧栏不变，也不写状态文件。
+/// Drawn：原生 tab 栏和侧栏的调用一律不算数：tab 不关、不开、不挪、不改名，不弹菜单，侧栏不变，
+/// 也不写状态文件。`kelp_tab_select` 例外：点 agent 的通知要切过去，两种 chrome 都切。
 #[test]
 #[cfg(target_os = "macos")]
 fn drawn_chrome_ignores_native_tab_calls() {
@@ -59,7 +59,6 @@ fn drawn_chrome_ignores_native_tab_calls() {
     let sidebar = ws(&h.app).sidebar;
     drain(&mut h.app, |_| {});
 
-    h.app.tab_select(WIN, first.tab);
     h.app.tab_close(WIN, second.tab);
     h.app.tab_new(WIN);
     h.app.tab_move(WIN, first.tab, 1);
@@ -89,6 +88,92 @@ fn drawn_chrome_ignores_native_tab_calls() {
         }
     });
     assert_eq!(shown, Vec::<String>::new());
+
+    h.app.tab_select(WIN, first.tab);
+    assert_eq!(
+        ws(&h.app).tabs.active(),
+        Some(first.tab),
+        "select works on drawn"
+    );
+}
+
+/// Drawn 窗口也发 tab 列表（无障碍、点通知切 tab 用），不发原生布局。建好、加 tab、关 tab、
+/// 改名各发一次；没变化、拖动预览、侧栏滑动的时候不发。
+#[test]
+#[cfg(target_os = "macos")]
+fn drawn_windows_send_the_tab_list() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen(app);
+    let sent = |app: &mut Session| {
+        let fx = native_fx(app);
+        assert!(
+            !fx.iter().any(|f| matches!(f, NativeFx::Layout(_))),
+            "{fx:?}"
+        );
+        fx.into_iter()
+            .filter_map(|f| match f {
+                NativeFx::Tabs(tabs, active) => Some((tabs, active)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&mut h.app), [(vec![], None)], "built");
+    assert_eq!(sent(&mut h.app), [], "unchanged");
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let added = sent(&mut h.app);
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(added[0].1, Some(a.tab));
+    let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    assert_eq!(sent(&mut h.app).len(), 1);
+    h.app.close_tab(b.tab);
+    let closed = sent(&mut h.app);
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].0.iter().map(|t| t.0).collect::<Vec<_>>(), [a.tab]);
+    h.app.rename_tab(a.tab, Some("renamed"));
+    let renamed = sent(&mut h.app);
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert_eq!(renamed[0].0, [(a.tab, "renamed".to_owned())]);
+
+    // 拖动预览：按住活动 tab 往上拖，其他 tab 让位，列表不变。
+    let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    assert_eq!(sent(&mut h.app).len(), 1);
+    let (scale, rect) = {
+        let w = ws(&h.app);
+        let v = w.view.as_ref().unwrap();
+        (v.scale, w.tab_layout(v).tabs[1].tab)
+    };
+    let at = |x: f32, y: f32| (f64::from(x) * scale, f64::from(y) * scale);
+    let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, at(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, at(x, y - rect.h));
+    assert!(ws(&h.app).dragged_tab().is_some(), "dragging");
+    h.app.render(WIN);
+    assert_eq!(sent(&mut h.app), [], "drag preview");
+    h.app.mouse_button(WIN, left, false, None);
+    let dropped = sent(&mut h.app);
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(
+        dropped[0].0.iter().map(|t| t.0).collect::<Vec<_>>(),
+        [c.tab, a.tab]
+    );
+
+    // 侧栏滑动：收起、展开的动画每一帧都不发。
+    for _ in 0..2 {
+        h.app.perform(WIN, Action::ToggleSidebar);
+        for frame in 0..5 {
+            h.app.render(WIN);
+            // 动画 200 ms，第一帧还在中途：证明下面量到的是动画中的帧。
+            if frame == 0 {
+                assert!(ws(&h.app).sidebar_anim.is_some(), "the sidebar is sliding");
+            }
+            assert_eq!(sent(&mut h.app), [], "sidebar slide");
+        }
+    }
 }
 
 /// 分屏：bypass 跟着显示出来的那个状态走。一个 pane 等权限、另一个 pane 带着 bypass 在
@@ -127,7 +212,8 @@ fn a_split_tab_takes_bypass_from_the_pane_it_shows() {
     assert!(shown.bypass);
 }
 
-/// Native：建窗口时发一次布局和空的 tab 列表；之后变了才发，每次同步最多一次；Drawn 不发。
+/// Native：建窗口时发一次布局和空的 tab 列表；之后变了才发，每次同步最多一次；Drawn 只发 tab
+/// 列表，不发布局（见 [`drawn_windows_send_the_tab_list`]）。
 #[test]
 #[cfg(target_os = "macos")]
 fn native_tabs_are_sent_once_per_change() {
@@ -191,8 +277,16 @@ fn native_tabs_are_sent_once_per_change() {
     assert_eq!(native_fx(&mut h.app), []);
 
     let mut drawn = offscreen(session(&clipboard(), Arc::new(NoWake)));
-    open_fake_tab(&mut drawn.app, "exec sleep 30", None);
-    assert_eq!(native_fx(&mut drawn.app), [], "drawn chrome sends nothing");
+    assert_eq!(
+        native_fx(&mut drawn.app),
+        [NativeFx::Tabs(Vec::new(), None)]
+    );
+    let tab = open_fake_tab(&mut drawn.app, "exec sleep 30", None).tab;
+    let fx = native_fx(&mut drawn.app);
+    assert!(
+        matches!(&fx[..], [NativeFx::Tabs(tabs, Some(active))] if tabs.len() == 1 && *active == tab),
+        "drawn chrome sends the tab list only: {fx:?}"
+    );
 }
 
 /// Native：agent 的状态变了也发，带上状态和 tooltip；没变不再发。

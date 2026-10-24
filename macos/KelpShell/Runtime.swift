@@ -33,6 +33,15 @@ final class Runtime {
     /// 打不开时在主线程上调第二个参数，给的是给用户看的原因。
     var openTextEditor: @MainActor (URL, @escaping @MainActor @Sendable (String) -> Void) -> Void = {
         url, failed in
+        #if DEBUG
+            if Runtime.fakesEditorFailure(ProcessInfo.processInfo.environment) {
+                let error = NSError(
+                    domain: "Kelp", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "KELP_FAKE_EDITOR_FAILURE is set."])
+                Runtime.openCompletion(url, failed: failed)(nil, error)
+                return
+            }
+        #endif
         let workspace = NSWorkspace.shared
         let done = Runtime.openCompletion(url, failed: failed)
         let configuration = NSWorkspace.OpenConfiguration()
@@ -42,6 +51,16 @@ final class Runtime {
         }
         workspace.open(
             [url], withApplicationAt: editor, configuration: configuration, completionHandler: done)
+    }
+    /// 手动验证"打不开编辑器"用（macos-shell.md §5.2）：Debug 构建里设了 KELP_FAKE_EDITOR_FAILURE=1
+    /// 时不打开编辑器，直接报一个假的错误。Release 构建里没有这段，恒为 false；用到这个变量名的
+    /// 代码都要在 `#if DEBUG` 里（SettingsTests.testTheFakeEditorFailureIsDebugOnly 读源码核对）。
+    nonisolated static func fakesEditorFailure(_ environment: [String: String]) -> Bool {
+        #if DEBUG
+            return environment["KELP_FAKE_EDITOR_FAILURE"] == "1"
+        #else
+            return false
+        #endif
     }
     /// openTextEditor 交给 NSWorkspace 的完成回调（在任意线程上调）：出错时回到主线程调 failed，原因
     /// 是路径加上错误的说明；打开了什么也不做。
@@ -254,6 +273,10 @@ final class Runtime {
             requestAttention()
         case KELP_EFFECT_OPEN_TEXT_EDITOR:
             openInTextEditor(effect.data.string)
+        case KELP_EFFECT_SETTINGS_FAILED:
+            // 原因里可能有路径，不写进日志。
+            NSLog("Kelp: couldn't open the settings file")
+            settingsFailed(Clipboard.string(effect.data.string))
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
         case KELP_EFFECT_NEW_WINDOW:
@@ -329,9 +352,8 @@ final class Runtime {
         notifications.clear(notifications.posted.subtracting(open))
     }
 
-    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时经
-    /// kelp_app_settings_failed 交给 Rust：下一次 tick 在 key window 上弹 "Kelp couldn't open the
-    /// settings file."，正文是原因。app 已经释放时什么也不做。
+    /// 用默认的文本编辑器打开（和 `open -t` 一样）。路径是文件系统的字节。打不开时照
+    /// settingsFailed 提示。
     private func openInTextEditor(_ path: kelp_string_s) {
         guard let ptr = path.ptr, path.len > 0 else { return }
         let url = ptr.withMemoryRebound(to: CChar.self, capacity: path.len) {
@@ -340,9 +362,19 @@ final class Runtime {
         }
         openTextEditor(url) { [weak self] reason in
             NSLog("Kelp: couldn't open the settings file in a text editor")
-            guard let app = self?.app else { return }
-            reason.withCString { kelp_app_settings_failed(app, $0) }
+            self?.settingsFailed(reason)
         }
+    }
+
+    /// Open Settings File 失败了：编辑器打不开，或者 Rust 写不了模板（SETTINGS_FAILED）。提示 "Kelp
+    /// couldn't open the settings file."，正文是原因：Settings 窗口显示着时弹在它上面
+    /// （SettingsWindowController.showOpenFailure）；没显示时经 kelp_app_settings_failed 交给 Rust，
+    /// 下一次 tick 弹在 key 的终端窗口上，没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个
+    /// 窗口出来。app 已经释放时什么也不做。
+    private func settingsFailed(_ reason: String) {
+        guard let app else { return }
+        if settings.showOpenFailure(reason) { return }
+        reason.withCString { kelp_app_settings_failed(app, $0) }
     }
 
     // MARK: host 回调

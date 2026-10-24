@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 16;
+pub const ABI_VERSION: u32 = 17;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -198,6 +198,7 @@ pub const EFFECT_BEGIN_TAB_RENAME: u32 = 28;
 pub const EFFECT_NEW_WINDOW: u32 = 29;
 pub const EFFECT_BEGIN_PANE_DRAG: u32 = 30;
 pub const EFFECT_AGENT_NOTIFY: u32 = 31;
+pub const EFFECT_SETTINGS_FAILED: u32 = 33;
 
 pub const AGENT_NOTIFY_BLOCKED: u8 = 0;
 pub const AGENT_NOTIFY_DONE: u8 = 1;
@@ -667,6 +668,7 @@ pub(crate) mod tests {
             c("KELP_EFFECT_NEW_WINDOW", EFFECT_NEW_WINDOW),
             c("KELP_EFFECT_BEGIN_PANE_DRAG", EFFECT_BEGIN_PANE_DRAG),
             c("KELP_EFFECT_AGENT_NOTIFY", EFFECT_AGENT_NOTIFY),
+            c("KELP_EFFECT_SETTINGS_FAILED", EFFECT_SETTINGS_FAILED),
             b("KELP_AGENT_NOTIFY_BLOCKED", AGENT_NOTIFY_BLOCKED),
             b("KELP_AGENT_NOTIFY_DONE", AGENT_NOTIFY_DONE),
             b("KELP_MENU_ANCHOR_VIEW", MENU_ANCHOR_VIEW),

@@ -90,12 +90,15 @@ impl Session {
     }
 
     /// "Open settings file"：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
-    /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
-    /// [`MainMsg::SettingsFailed`] 回到主线程再弹。
+    /// 由热重载接手。打不开时弹提示，不只写日志：这里就失败了（没有配置路径、写不了模板）时发
+    /// [`AppEffect::SettingsFailed`]，由前端决定弹在设置窗口上还是交回 [`Self::settings_failed`]；
+    /// `open` 在后台失败时经 [`MainMsg::SettingsFailed`] 回到主线程再弹。
     pub fn open_settings_file(&mut self) {
         let Some(path) = self.config_path.clone() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
-            self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
+            self.effects.push_app(AppEffect::SettingsFailed(
+                "Neither XDG_CONFIG_HOME nor HOME is set.".into(),
+            ));
             return;
         };
         match config::create_template(&path) {
@@ -107,7 +110,10 @@ impl Session {
             }
             Err(err) => {
                 warn!("could not open {}: {err}", path.display());
-                self.settings_failed(&format!("{}: {err}", path.display()));
+                self.effects.push_app(AppEffect::SettingsFailed(format!(
+                    "{}: {err}",
+                    path.display()
+                )));
             }
         }
     }
@@ -150,15 +156,18 @@ impl Session {
         );
     }
 
+    /// 打不开配置文件的提示，弹在终端窗口上。前端弹不了 [`AppEffect::SettingsFailed`] 时调，
+    /// 编辑器在后台打不开时经 [`MainMsg::SettingsFailed`] 调。
     pub fn settings_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::SettingsFailed,
-            "Kelp couldn't open the settings file.",
+            crate::settings::OPEN_FAILED_TITLE,
             detail,
         );
     }
 
-    /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
+    /// 按当前配置（重新）开始监视配置文件和主题文件。主线程上只算要盯的路径、发给监视线程，
+    /// 路径没变时线程那边什么也不做。
     pub(super) fn watch_config(&mut self) {
         let Some(path) = self.config_path.clone() else {
             return;
@@ -173,18 +182,32 @@ impl Session {
         .collect();
         let themes_dir = path.parent().map(|dir| dir.join("themes"));
         let targets = reload::Targets::new(&path, &theme_files, themes_dir.as_deref());
-        if self
+        // 建、换监视都在线程上做（notify 要 join 它自己的线程），路径没变时线程那边不重建。
+        if self.config_watch.is_none() {
+            self.config_watch = self.spawn_config_watch();
+        }
+        let sent = self
             .config_watch
             .as_ref()
-            .is_some_and(|(t, _)| *t == targets)
-        {
-            return;
+            .is_some_and(|thread| thread.watch(targets.clone()));
+        // 线程没了（panic）：重起一次。重起的也发不出去就放下，下次重读配置时再起，不在这里
+        // 一直重试。
+        if !sent && self.config_watch.is_some() {
+            warn!("the config watcher thread is gone; starting it again");
+            self.config_watch = self
+                .spawn_config_watch()
+                .filter(|thread| thread.watch(targets));
+            if self.config_watch.is_none() {
+                warn!("the config watcher is off until the next reload");
+            }
         }
+    }
+
+    fn spawn_config_watch(&self) -> Option<reload::WatchThread> {
         let main_tx = self.main_tx.clone();
-        let watcher = reload::watch(targets.clone(), move || {
+        reload::WatchThread::spawn(move || {
             main_tx.send(MainMsg::ConfigChanged);
-        });
-        self.config_watch = watcher.map(|w| (targets, w));
+        })
     }
 
     /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。

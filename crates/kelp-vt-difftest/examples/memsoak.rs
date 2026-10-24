@@ -2,12 +2,12 @@
 //! 每 10 秒记一次 phys_footprint（`docs/design/kelp-vt-memsoak.md` §4）。
 //!
 //! ```text
-//! cargo run --release -p kelp-vt-difftest --example memsoak -- --minutes 60 --out soak.csv
+//! cargo run --release -p kelp-vt-difftest --example memsoak -- --minutes 90 --out soak.csv
 //! cargo run --release -p kelp-vt-difftest --example memsoak -- --emit      # L3：输出写到 stdout
 //! cargo run --release -p kelp-vt-difftest --example memsoak -- --analyze soak.csv   # 判定
 //! ```
 //!
-//! 参数：`--minutes`（默认 60）、`--scrollback-mib`（默认 10，和 app 一样）、`--speed`（节奏的倍数，
+//! 参数：`--minutes`（默认 90：默认负载约 35 分钟灌满，判定要灌满以后 50 分钟）、`--scrollback-mib`（默认 10，和 app 一样）、`--speed`（节奏的倍数，
 //! 默认 1）、`--seed`、`--out`（CSV，默认 `memsoak.csv`）、`--emit`；负载的比例（默认值见
 //! `agent_load::Rates`）：`--frames-per-sec`、`--content-percent`、`--content-bytes`、
 //! `--burst-permille`、`--link-percent`；`--clear-every-min`、`--ed3-every-min`（每隔几分钟 ⌘K、ED 3，
@@ -22,6 +22,7 @@ use kelp_alloc::BigAlloc;
 use kelp_core::{GridSize, Identity, Palette, RenderSnapshot, TermConfig, TerminalCore};
 use kelp_vt::Terminal;
 use kelp_vt_difftest::agent_load::{AgentLoad, Rates};
+use kelp_vt_difftest::soak_verdict;
 
 #[global_allocator]
 static ALLOC: BigAlloc = BigAlloc;
@@ -47,7 +48,7 @@ struct Args {
 
 fn args() -> Args {
     let mut a = Args {
-        minutes: 60.0,
+        minutes: 90.0,
         clear_every_min: 0.0,
         ed3_every_min: 0.0,
         resize_every_min: 1.0,
@@ -99,7 +100,9 @@ fn usage(k: &str) -> ! {
     std::process::exit(2)
 }
 
-/// 本进程的 phys_footprint（活动监视器里的"内存"）。
+/// 本进程的 phys_footprint（活动监视器里的"内存"）。footprint 和内存压力只在 macOS 上读得到，别的平台
+/// 只能 `--analyze`（`main`）。
+#[cfg(target_os = "macos")]
 fn footprint() -> u64 {
     unsafe extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
@@ -117,7 +120,13 @@ fn loadavg() -> f64 {
     if n == 1 { l[0] } else { -1.0 }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn footprint() -> u64 {
+    0
+}
+
 /// 系统的内存压力（只读 sysctl）：1 正常，2 warn，4 critical；读不到是 -1。
+#[cfg(target_os = "macos")]
 fn pressure() -> i32 {
     let mut v: i32 = -1;
     let mut len = size_of::<i32>();
@@ -134,6 +143,11 @@ fn pressure() -> i32 {
     if r == 0 { v } else { -1 }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn pressure() -> i32 {
+    -1
+}
+
 fn size(cols: u16) -> GridSize {
     GridSize {
         cols,
@@ -147,6 +161,12 @@ fn main() {
     let a = args();
     if let Some(path) = &a.analyze {
         std::process::exit(analyze(path, a.scrollback_mib));
+    }
+    if !cfg!(target_os = "macos") {
+        eprintln!(
+            "memsoak: footprint and memory pressure are only read on macOS; use --analyze here"
+        );
+        std::process::exit(2);
     }
     // SAFETY: 只改本进程的优先级。
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
@@ -304,122 +324,14 @@ fn emit(load: &mut AgentLoad, ticks: u64, tick: Duration, ed3_every: u64) {
     let _ = stdout.write_all(b"\x1b[0m\r\n");
 }
 
-/// scrollback 满了以后，后半段的峰值最多比前半段的峰值大这么多。内核账目扣掉超链接表（锯齿形，
-/// 一轮回收可能比半段还长，由 L1 按上限判）以后只有页里的内容在变，实测三轮都在 0.1% 以内，2% 足够；footprint 里有系统 malloc 留着没还的内存（重排、⌘K 以后几秒到一两分钟才还），实测 A
-/// 那一轮后半比前半高 5.6%，留到 10%。
-const KERNEL_SLACK: f64 = 1.02;
-const FOOTPRINT_SLACK: f64 = 1.10;
-
-/// 读 CSV 判定（§4）：只用压力正常的样本；内核账目第一次到 scrollback 上限（`--scrollback-mib`，要和
-/// 跑的时候一样）的 95% 算灌满，不用账目自己的最大值，不然账目一直涨时灌满的时刻也跟着往后挪；之后
-/// 按时间分成前后两半比峰值。落后于节奏超过 1 秒的样本多于 5%，或者灌满以后不到 10 分钟，结果作废。
-/// 返回退出码：0 通过，1 不通过，2 作废。
+/// 读 CSV 判定（`kelp_vt_difftest::soak_verdict`），打出各项，返回退出码：0 通过，1 不通过，2 作废。
 fn analyze(path: &str, scrollback_mib: usize) -> i32 {
-    struct Row {
-        t: f64,
-        footprint: f64,
-        kernel: f64,
-        links: f64,
-        pressure: i64,
-        lag: bool,
-    }
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    let mut fed = 0.0;
-    let rows: Vec<Row> = text
-        .lines()
-        .skip(1)
-        .map(|l| {
-            let f: Vec<f64> = l
-                .split(',')
-                .map(|x| x.parse().unwrap_or(f64::NAN))
-                .collect();
-            fed = f[8];
-            Row {
-                t: f[0],
-                footprint: f[1] / 1e6,
-                kernel: f[2] / 1e6,
-                links: f[5] / 1e6,
-                pressure: f[7] as i64,
-                lag: f[10] - f[9] > 10.0,
-            }
-        })
-        .collect();
-    let Some(last) = rows.last() else {
-        println!("VERDICT invalid: no samples");
-        return 2;
-    };
-    let end = last.t;
-    let valid: Vec<&Row> = rows.iter().filter(|r| r.pressure == 1).collect();
-    let lagging = rows.iter().filter(|r| r.lag).count();
-    println!(
-        "{} samples, {} under memory pressure (dropped), {lagging} behind the pace, {:.0} B/s fed",
-        rows.len(),
-        rows.len() - valid.len(),
-        fed / end.max(1.0)
-    );
-    let limit = (scrollback_mib << 20) as f64 / 1e6;
-    let Some(full) = valid.iter().find(|r| r.kernel >= 0.95 * limit).map(|r| r.t) else {
-        println!("VERDICT invalid: the scrollback never filled up ({scrollback_mib} MiB)");
-        return 2;
-    };
-    let mid = (full + end) / 2.0;
-    let half = |second: bool| -> Vec<&Row> {
-        valid
-            .iter()
-            .copied()
-            .filter(|r| r.t >= full && (r.t >= mid) == second)
-            .collect()
-    };
-    let (first, second) = (half(false), half(true));
-    let peak = |rs: &[&Row], f: fn(&Row) -> f64| rs.iter().map(|r| f(r)).fold(0.0, f64::max);
-    let median_extra = |rs: &[&Row]| {
-        let mut d: Vec<f64> = rs.iter().map(|r| r.footprint - r.kernel).collect();
-        d.sort_by(f64::total_cmp);
-        d.get(d.len() / 2).copied().unwrap_or(0.0)
-    };
-    println!(
-        "full after {:.1} min; halves {:.1}–{:.1} and {:.1}–{:.1} min ({} and {} valid samples)",
-        full / 60.0,
-        full / 60.0,
-        mid / 60.0,
-        mid / 60.0,
-        end / 60.0,
-        first.len(),
-        second.len()
-    );
-    let pages = |r: &Row| r.kernel - r.links;
-    let (k1, k2) = (peak(&first, pages), peak(&second, pages));
-    let (l1, l2) = (peak(&first, |r| r.links), peak(&second, |r| r.links));
-    let (f1, f2) = (
-        peak(&first, |r| r.footprint),
-        peak(&second, |r| r.footprint),
-    );
-    println!("kernel peak, without the hyperlink table  {k1:7.2} -> {k2:7.2} MB");
-    println!("hyperlink table peak (judged by L1)       {l1:7.2} -> {l2:7.2} MB");
-    println!("footprint peak                           {f1:7.1} -> {f2:7.1} MB");
-    println!(
-        "footprint - kernel, median                {:7.1} -> {:7.1} MB",
-        median_extra(&first),
-        median_extra(&second)
-    );
-    if lagging * 20 > rows.len() || end - full < 600.0 {
-        println!(
-            "VERDICT invalid: too many samples behind the pace, or less than 10 min after full"
-        );
-        return 2;
+    let mut report = Vec::new();
+    let verdict = soak_verdict::analyze(&text, scrollback_mib, &mut report);
+    for line in report {
+        println!("{line}");
     }
-    let mut fails = Vec::new();
-    if k2 > k1 * KERNEL_SLACK {
-        fails.push(format!("kernel grew {:.1}%", (k2 / k1 - 1.0) * 100.0));
-    }
-    if f2 > f1 * FOOTPRINT_SLACK {
-        fails.push(format!("footprint grew {:.1}%", (f2 / f1 - 1.0) * 100.0));
-    }
-    if fails.is_empty() {
-        println!("VERDICT pass");
-        0
-    } else {
-        println!("VERDICT FAIL: {}", fails.join(", "));
-        1
-    }
+    println!("{verdict}");
+    verdict.code()
 }

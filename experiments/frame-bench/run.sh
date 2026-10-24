@@ -23,7 +23,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=experiments/frame-bench
-lock=/private/tmp/claude-501/-Users-henrylo-Documents-myproject-hjdm-labs-kelp/bf5b946f-a595-44da-b2de-feb6f7356505/scratchpad/review-target.lock
+# 和 scripts/check/take_lock.sh 同一套锁（不设 KELP_REVIEW_ROOT 时的默认位置）。
+lock=$HOME/Library/Caches/kelp-review/review-target.lock
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
@@ -41,7 +42,7 @@ limit=120
 
 # 临时目录（run 才建）。提前退出时和锁一起清掉。
 tmp=
-# 共享锁（两个槽）：测量两个都拿，和 scratchpad 里 take_lock.sh 的 KELP_LOCK_ALL 同一种写法：先占 1 号
+# 共享锁（两个槽）：测量两个都拿，和 scripts/check/take_lock.sh 的 KELP_LOCK_ALL 同一种写法：先占 1 号
 # 并标 all（新来的人不再进 2 号），再等 2 号空出来。目录里写持有者的 pid：只 mkdir、不写 pid 的话，
 # 别人分不清这是谁的锁，2026-10-23 一遍测量跑到一半，锁被别的会话当成自己留下的删了。查残留、建
 # 目录、写 pid 在 "<锁>.acq" 的 flock 里做；只清 pid 已经不在的锁；放锁时只删 pid 是自己的。
@@ -63,8 +64,7 @@ release_one() {
     fi
 }
 take_lock() {
-    # 锁所在的目录是某个会话的 scratchpad，换了会话可能已经没了：那样会一直等下去，直接报错。
-    [ -d "$(dirname "$lock")" ] || { echo "lock directory $(dirname "$lock") does not exist" >&2; exit 2; }
+    mkdir -p "$(dirname "$lock")"
     trap 'release_one "$lock"; release_one "$lock2"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
     trap 'exit 1' INT TERM
     until take_one "$lock" all; do sleep 5; done
