@@ -85,15 +85,19 @@ L1 抓"内核里有个表忘了回收"这类确定的泄漏，便宜，能挡回
 - 要按真实时间跑：系统 malloc 延迟归还是按时间采样的，`--speed` 快进会把"过一会儿就还"的内存也算成增长，只用来看内核账目的形状。
 - 看两个数：phys_footprint 本身，以及 phys_footprint 减内核账目（内核以外的部分：分配器留着的、快照、栈）。scrollback 没满时前者跟着涨是正常的，后者不该一直涨。
 
-判定在 example 里，`memsoak --analyze <csv> --scrollback-mib <和跑的时候一样>` 打出各项并给结论（退出码 0 通过、1 不通过、2 作废）：
+判定在 `src/soak_verdict.rs`，`memsoak --analyze <csv> --scrollback-mib <和跑的时候一样>` 打出各项并给结论（退出码 0 通过、1 不通过、2 作废）。只在 macOS 上能跑 soak（footprint 和内存压力用的是 macOS 的接口），别的平台只能 `--analyze`；`tests/reflow_peak.rs` 也只在 macOS 上编。
 
-- 只用压力是 1 的样本。落后于节奏超过 1 秒的样本多于 5%，或者灌满以后不到 10 分钟，作废。
+- 只用压力是 1 的样本，一个都没有时作废，原因写"no samples at normal memory pressure"（以前写成了"never filled"，复查员 ac7）。落后于节奏超过 1 秒的样本多于 5%，或者灌满以后不到 10 分钟，作废。
 - 灌满：内核账目第一次到 scrollback 上限的 95%。不用账目自己的最大值：账目一直涨时，灌满的时刻会跟着往后挪，涨的那段反而成了前半段（用假数据试过，后半段加 5% 时判成了通过）。
 - 灌满以后按时间分成前后两半，比峰值：
   - 内核账目扣掉超链接表，后半不超过前半的 1.02 倍。超链接表是锯齿形，一轮回收可能比半段还长（A 里只在第 46 分钟到过一次顶），由 L1 按上限判；L2 只打出它的峰值。
   - phys_footprint 后半不超过前半的 1.10 倍：里面有系统 malloc 没还的内存，实测 A 后半比前半高 5.6%。
+- 两半比峰值只抓得到突然涨上去的：均匀上涨时两半的峰值只差一半的涨幅（ac7 的伪造数据：footprint 线性涨 15% 判成通过，要涨到 22% 才不通过；内核账目 3% 通过，4% 才不通过）。所以另加两条：
+  - 内核账目扣掉超链接表，比灌满后头一段和最后一段的峰值（每段是灌满以后时长的 1/10，至少 1 分钟），后者不超过前者的 1.01 倍。均匀涨 g 时这个比值约为 1 + 0.9g。A、B、C 三轮最多 +0.2%（⌘K、ED 3 以后账目掉下去再灌满，峰值不变）；线性涨 3% 时是 +2.8%。
+  - footprint 跳过灌满后的 10 分钟，剩下的样本做最小二乘，斜率乘时长、除以均值，不超过 +5%。均匀涨 g 时这个值约为 0.75g。footprint 被重排和 malloc 留着的内存搅得上下几十 MB，两段比峰值分不开：A、C 头尾两段的峰值正常也差 +23%、+14%。跳过 10 分钟，是因为刚灌满时 malloc 留着的内存还在攒，A 从灌满起算的斜率是 +12%，跳过以后是 −7%；B、C 是 −29%、−26%。线性涨 15% 时是 +11.6%。跳过以后不到 10 分钟就不判这一项。
+  - 【注意】这两个门槛是按 4 组数据定的：A、B、C 三轮，加上 ac7 的 14 份伪造 CSV（review70，测试 `soak_verdict::tests` 照着生成）。以后有新的真实跑数，要拿来复核：正常的跑数离门槛不到一半时，要重新定。
 - footprint 减内核账目只打出中位数，不判：现在它主要是重排留下的（§4.2）。
-- 假数据检查：拿 C 的 CSV 改，后半段 footprint 加 15% → 不通过（+12.0%）；后半段内核账目加 5% → 不通过（+5.1%）；一半样本落后于节奏 → 作废。
+- 假数据检查：拿 C 的 CSV 改，后半段 footprint 加 15% → 不通过（+12.0%）；后半段内核账目加 5% → 不通过（+5.1%）；一半样本落后于节奏 → 作废。ac7 的 14 份：平的、超链接表大锯齿 → 通过；footprint 线性涨 15/22/25%、内核账目线性涨 3/4/5%、后半段跳涨 5%、一直涨 → 不通过；全是压力、落后于节奏、没灌满、灌满后太短 → 作废。
 
 ### 4.1 第一次的结果（2026-10-24）
 
@@ -158,6 +162,6 @@ memsoak --minutes 120 --out C.csv                                              #
 - `crates/kelp-vt/src/terminal/memory.rs`：`MemoryStats` 和 `Terminal::memory_stats`；各个结构按容量算的字节数在 `storage/page.rs`、`storage/pagelist.rs`、`storage/style.rs`、`storage/fxhash.rs`（哈希表）、`terminal/links.rs`、`terminal/status.rs`、`terminal/dispatch.rs`（标题栈）、`graphics/mod.rs`。
 - `crates/kelp-vt-difftest/src/agent_load.rs`：生成器。
 - `crates/kelp-vt-difftest/tests/memsoak.rs`：L1；`tests/memsoak_accounting.rs`：账目和真实分配对账。
-- `crates/kelp-vt-difftest/examples/memsoak.rs`：L2，`--analyze` 判定，`--emit` 给 L3。
+- `crates/kelp-vt-difftest/examples/memsoak.rs`：L2，`--analyze` 判定，`--emit` 给 L3。判定的代码和测试在 `src/soak_verdict.rs`。
 - `crates/kelp-vt-difftest/tests/reflow_peak.rs`：重排的峰值内存（§4.2）。
 - kelp-vt-difftest 的 dev 依赖加了 kelp-alloc（workspace 里的）和 libc（已经在依赖树里）。
