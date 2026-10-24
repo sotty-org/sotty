@@ -235,7 +235,7 @@ pub unsafe extern "C" fn kelp_app_start(app: *mut App) {
         a.call((), |s| {
             #[cfg(feature = "frame-stats")]
             s.record_frame_stats("swift");
-            s.start(false);
+            s.start();
         });
     })
 }
