@@ -6,11 +6,10 @@
 #![cfg(all(unix, feature = "lock-stats"))]
 
 use std::sync::Arc;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use kelp_core::TermEvent;
-use kelp_term::io::{self, PtyHandler, PtyListener};
+use kelp_term::io::{self, PtyHandler, PtyListener, PtyMsg};
 use kelp_term::lock_stats;
 use kelp_term::pty::{self, Options, PtySize, Shell};
 use kelp_term::sync::FairMutex;
@@ -30,14 +29,12 @@ impl PtyHandler for Count {
     fn on_child_exit(&mut self) {}
 }
 
-struct Exit(mpsc::Sender<()>);
+struct Quiet;
 
-impl PtyListener for Exit {
+impl PtyListener for Quiet {
     fn wakeup(&self) {}
     fn events(&self, _events: Vec<TermEvent>) {}
-    fn child_exit(&self, _status: Option<std::process::ExitStatus>) {
-        let _ = self.0.send(());
-    }
+    fn child_exit(&self, _status: Option<std::process::ExitStatus>) {}
 }
 
 /// 主线程一开始拿着锁多久。
@@ -49,12 +46,15 @@ fn a_drained_round_waits_for_the_lock_without_spinning() {
     let _ = lock_stats::take_leases();
     let options = Options {
         // 100 KB，远小于 READ_BUFFER_SIZE（1 MiB）：一下就读完，之后 PTY 是空的，攒不满，
-        // 不会因为满了而强制加锁。
+        // 不会因为满了而强制加锁。写完不退出，像开着的 agent TUI：macOS 上这时读到的是
+        // WouldBlock。子进程一退出就读到 0（EOF），那条路径也会等锁，就测不出 WouldBlock 那条了。
         shell: Some(Shell::new(
             "/bin/sh".into(),
-            vec!["-c".into(), "head -c 100000 /dev/zero | tr '\\0' x".into()],
+            vec![
+                "-c".into(),
+                "head -c 100000 /dev/zero | tr '\\0' x; exec sleep 30".into(),
+            ],
         )),
-        drain_on_exit: true,
         ..Default::default()
     };
     let size = PtySize {
@@ -65,15 +65,19 @@ fn a_drained_round_waits_for_the_lock_without_spinning() {
     };
     let pty = pty::new(&options, size).expect("spawn pty");
     let handler = Arc::new(FairMutex::new(Count::default()));
-    let (tx, rx) = mpsc::channel();
-    let (_sender, thread) = {
+    let (sender, thread) = {
         let _stall = handler.lock();
-        let spawned = io::spawn(pty, handler.clone(), Exit(tx), true).expect("spawn io");
+        let spawned = io::spawn(pty, handler.clone(), Quiet, true).expect("spawn io");
         std::thread::sleep(MAIN_HOLD);
         spawned
     };
-    rx.recv_timeout(Duration::from_secs(30))
-        .expect("child exited");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handler.lock().0 < 100_000 {
+        assert!(Instant::now() < deadline, "the output never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 子进程还活着：挂断它，等 PTY 线程退出。
+    sender.send(PtyMsg::Shutdown).unwrap();
     thread.join().expect("io thread");
     assert_eq!(handler.lock().0, 100_000);
 

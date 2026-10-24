@@ -565,11 +565,14 @@ where
                         None if backlog => Ok(0),
                         _ => self.pty.reader().read(&mut buf[unprocessed..end]),
                     };
-                    // Kelp: 这次没读到新数据，手上还有没解析的（macOS 上没数据时读到 0；Linux 上读到 0
-                    // 一般是 EOF，同样该把手上的解析掉）。
+                    // Kelp: 这次没读到新数据，手上还有没解析的。macOS 上子进程活着、暂时没数据时读到的是
+                    // WouldBlock；读到 0 是 slave 全关了（子进程退出或挂断），这一轮先读到数据、紧接着
+                    // 子进程退出时才会在手上有数据时碰到（macOS 27 实测，见 kelp-render.md §9.2）。
+                    // 两种都该把手上的解析掉。
                     let mut drained = false;
                     match read {
                         // Windows 和 macOS 上没有更多数据时会读到 0。
+                        // Kelp: macOS 上不对，见上面：只有 slave 全关了才读到 0。
                         Ok(0) if unprocessed == 0 => break,
                         Ok(0) => drained = true,
                         Ok(got) => unprocessed += got,
