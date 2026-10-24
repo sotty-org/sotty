@@ -988,7 +988,8 @@ mod tests {
     /// reflow 写的过程中就按上限丢页（`prune_written`），结果要和不限上限写完、再按上限 `prune()`
     /// 完全一样：行的内容和标记、修剪掉的行数、跟踪点。先跳过了注定被修剪掉的行（`doomed_rows`）时，
     /// 输出页在别的地方切开，修剪掉的行数会差一点：这时比的是留下的行是完整输出的后缀、和写完再修剪
-    /// 差不到一页、字节在上限以内，两边都留着的跟踪点离末尾一样远，光标留着。
+    /// 差不到一页、字节在上限以内，两边都留着的跟踪点离末尾一样远，光标留着。内容里有空行、空的续行、
+    /// 行尾的 spacer head、不成对的软换行标记，都是 `doomed_rows` 容易估多的地方（复查员 ac7、自查）。
     #[test]
     fn reflow_prunes_while_writing_like_after() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1030,15 +1031,28 @@ mod tests {
                 a.push_row();
                 b.push_row();
                 let y = rows as usize - 1;
-                let text = format!("{i}");
+                // 有的行是空的（续行的话就是空的续行，和下一行接着写）。
+                let text = if rng(6) == 0 {
+                    String::new()
+                } else {
+                    format!("{i}")
+                };
                 write_line(&mut a, y, &text);
                 write_line(&mut b, y, &text);
-                // 有的行软换行到下一行，下一行是续行。
+                // 有的行软换行到下一行，下一行是续行；软换行的行有一半在行尾留 spacer head（宽字符折到
+                // 下一行），八分之一的续行标记和上一行不成对（清屏、IL、DL、EL 只清本行的标记）。
                 let wraps = rng(4) == 0;
+                let head = wraps && rng(2) == 0 && text.len() < cols as usize - 1;
+                let cont = wrapped != (rng(8) == 0);
                 for l in [&mut a, &mut b] {
                     let base = l.active_base();
+                    if head {
+                        let mut h = Cell::BLANK;
+                        h.set_wide(Wide::SpacerHead);
+                        l.tail_mut().row_mut(base + y).set(cols as usize - 1, h);
+                    }
                     let flags = &mut l.tail_mut().rows[base + y].flags;
-                    if wrapped {
+                    if cont {
                         flags.insert(RowFlags::WRAP_CONT);
                     }
                     if wraps {
@@ -1110,6 +1124,109 @@ mod tests {
             (4..16).contains(&skipped),
             "跳过注定被修剪的行发生了 {skipped} 次"
         );
+    }
+
+    /// `doomed_rows` 只能估少：从它跳过的那一行起，不限上限写出来的行数要够留下的行数（上限能放下的空页
+    /// 数加三页）。估多了，留下的就比写完再修剪少：软换行行尾的 spacer head 不写（自查），空的续行和下一行
+    /// 接着写，软换行和续行的标记可以不成对（复查员 ac7）。跳过的那一行前面要正好换行（`Writer::row` 的
+    /// 规则），不然那一段被切开，留下的就不是完整输出的后缀。内容里有宽字符、行尾的 spacer head、带提示符
+    /// 标记的空行、空的续行、不成对的标记。
+    #[test]
+    fn doomed_rows_never_overestimates() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = |k: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % k
+        };
+        let mut judged = 0;
+        for trial in 0..24 {
+            let cols = 5 + rng(30) as u16;
+            let rows = 2 + rng(8) as u16;
+            let to = if rng(3) == 0 {
+                2 + rng(cols as u64) as u16
+            } else {
+                cols + 1 + rng(400) as u16
+            };
+            let limit = [1, 100_000, 600_000][trial % 3];
+            let mut l = PageList::new(cols, rows, usize::MAX);
+            let mut cont = false;
+            for _ in 0..3000 + rng(4000) {
+                l.push_row();
+                let wrapped = rng(3) == 0;
+                // 软换行的行写满；其余的随机长度，有的是空行。
+                let len = if wrapped {
+                    cols as usize
+                } else {
+                    rng(cols as u64 + 1) as usize
+                };
+                let base = l.active_base();
+                let y = base + rows as usize - 1;
+                let mut r = l.tail_mut().row_mut(y);
+                let mut x = 0;
+                while x < len {
+                    if wrapped && x == cols as usize - 1 && rng(2) == 0 {
+                        let mut head = Cell::BLANK;
+                        head.set_wide(Wide::SpacerHead);
+                        r.set(x, head);
+                        x += 1;
+                    } else if x + 1 < len && rng(3) == 0 {
+                        r.set(x, Cell::new('中', Wide::Wide, 0));
+                        r.set(x + 1, Cell::new(' ', Wide::SpacerTail, 0));
+                        x += 2;
+                    } else {
+                        r.set(x, Cell::new('a', Wide::Narrow, 0));
+                        x += 1;
+                    }
+                }
+                let flags = &mut l.tail_mut().rows[y].flags;
+                // 八分之一的行续行标记和上一行的软换行不成对（清屏、IL、DL、EL 只清本行的标记）。
+                if cont != (rng(8) == 0) {
+                    flags.insert(RowFlags::WRAP_CONT);
+                }
+                if wrapped {
+                    flags.insert(RowFlags::WRAPPED);
+                }
+                if len == 0 && rng(4) == 0 {
+                    flags.insert(RowFlags::PROMPT);
+                }
+                cont = wrapped;
+            }
+            l.check();
+            l.max_history_bytes = limit;
+            let doomed = l.doomed_rows(to, l.hidden());
+            l.max_history_bytes = usize::MAX;
+            if doomed == 0 {
+                continue;
+            }
+            judged += 1;
+            let msg = format!("第 {trial} 次：{cols} → {to} 列，上限 {limit}，跳过 {doomed} 行");
+            let (page, prev) = l.rows_from(doomed - 1).next().unwrap();
+            let empty = page.cells(prev)[..prev.len()].iter().all(|c| c.is_empty())
+                && !prev.flags.intersects(RowFlags::PROMPT_ROWS);
+            let breaks = !prev.flags.contains(RowFlags::WRAPPED)
+                && !(empty && prev.flags.contains(RowFlags::WRAP_CONT));
+            assert!(breaks, "{msg}：前一行写完不换行，那一段被切开了");
+            let cap = page_cap(to, rows) as usize;
+            let keep = (limit / Page::empty_bytes(to, cap as u16) + 3) * cap;
+            let mut cursor = Tracked {
+                row: l.first_stable() + l.history() as u64 + rows as u64 - 1,
+                col: 0,
+            };
+            let mut at = [Tracked {
+                row: l.first_stable() + doomed as u64,
+                col: 0,
+            }];
+            l.resize(to, rows, true, &mut cursor, &mut at, None);
+            let end = l.first_stable() + (l.history() + rows as usize) as u64;
+            assert!(
+                end - at[0].row >= keep as u64,
+                "{msg}：从那一行起写出 {} 行，要留 {keep} 行",
+                end - at[0].row
+            );
+        }
+        assert!(judged >= 12, "跳过了行的只有 {judged} 次");
     }
 
     /// 写到最后一行时正好开新页：前一页里还有活动区的 23 行，即使上限只有 1 字节也不能提前丢掉。

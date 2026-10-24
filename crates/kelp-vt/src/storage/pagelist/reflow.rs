@@ -401,10 +401,11 @@ impl PageList {
     }
 
     /// reflow 到 `cols` 列时从最老的行（`hidden` 之后）起可以不写的行数：写出来以后肯定会被字节上限修剪
-    /// 掉。从最新的行往前按逻辑行（软换行接起来的几行）估计写出来的行数（`Writer::row` 的长度规则，
-    /// 宽字符折行、跟踪点拉长的行不算，只会估少），够留下的页数再加三页就停，停在逻辑行的开头。留下的
-    /// 页数按空页的字节数（`Page::empty_bytes`，真实的页只会更大）算，所以多写的最多是几页，结果仍由
-    /// `prune_written` 和 `prune` 修剪。只看行的元数据和行尾，代价和留下的行数成正比。
+    /// 掉。从最新的行往前，按 `Writer::row` 换行的规则把源行分成段（一段写成连着的输出行），估计每段写出来
+    /// 的行数，够留下的页数再加三页就停，停在段的开头。估计只能偏少（宽字符在新的行尾折行、跟踪点拉长的
+    /// 行都不算），偏多了留下的就比写完再修剪少。留下的页数按空页的字节数（`Page::empty_bytes`，真实的
+    /// 页只会更大）算，所以多写的最多是几页，结果仍由 `prune_written` 和 `prune` 修剪。只看行的元数据和
+    /// 行尾，代价和留下的行数成正比。
     pub(super) fn doomed_rows(&self, cols: u16, hidden: usize) -> usize {
         let cap = page_cap(cols, self.rows);
         let keep_pages = self.max_history_bytes / Page::empty_bytes(cols, cap) + 3;
@@ -414,7 +415,9 @@ impl PageList {
         let cols = cols as usize;
         // 活动区不跳：要原样写，reflow 还要在它前面切页（`old_top`）。
         let history = self.total_rows - self.rows as usize;
-        let (mut out_rows, mut line) = (0usize, 0usize);
+        // `line`：比第 `i` 行新、还没算进 `out_rows` 的那一段的格子数；`open`：已经有这样一段（第一行
+        // 之前没有）。
+        let (mut out_rows, mut line, mut open) = (0usize, 0usize, false);
         let mut i = self.total_rows;
         for page in self.pages.iter().rev() {
             for row in page.rows.iter().rev() {
@@ -422,24 +425,35 @@ impl PageList {
                 if i < hidden {
                     return 0;
                 }
-                line += if row.flags.contains(RowFlags::WRAPPED) {
-                    page.cells(row).len()
+                let cells = page.cells(row);
+                let wrapped = row.flags.contains(RowFlags::WRAPPED);
+                let mut n = if wrapped {
+                    cells.len()
                 } else {
-                    let cells = page.cells(row);
                     let mut n = row.len();
                     while n > 0 && cells[n - 1].is_empty() {
                         n -= 1;
                     }
                     n.max(usize::from(row.flags.intersects(RowFlags::PROMPT_ROWS)))
                 };
-                if row.flags.contains(RowFlags::WRAP_CONT) {
-                    continue;
+                // `Writer::row` 写完这一行换不换行：没有软换行、也不是空的续行（空的续行直接返回，下一行
+                // 接着写在同一行上）。只看本行，不看下一行有没有续行标记：两者可以不成对（清屏、IL、DL、
+                // EL 只清本行的标记，复查员 ac7）。
+                let breaks = !wrapped && !(n == 0 && row.flags.contains(RowFlags::WRAP_CONT));
+                if breaks && open {
+                    out_rows += line.div_ceil(cols).max(1);
+                    line = 0;
+                    if out_rows >= keep {
+                        return (i + 1).min(history).saturating_sub(hidden);
+                    }
                 }
-                out_rows += line.div_ceil(cols).max(1);
-                line = 0;
-                if out_rows >= keep {
-                    return i.min(history).saturating_sub(hidden);
+                // 软换行行尾的 spacer head 不写。算进去的话，一段刚好是新列数的整数倍时多估一行；宽字符
+                // 多的内容会估多一倍（自查：21 列的汉字行拉到 40 列，多修剪了四成）。
+                if n > 0 && cells[n - 1].is_spacer_head() {
+                    n -= 1;
                 }
+                line += n;
+                open = true;
             }
         }
         0
