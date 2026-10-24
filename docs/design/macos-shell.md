@@ -809,7 +809,7 @@ Swift 调进 Rust 的其他入口：
 
 | tag | 数据 | 什么时候发 |
 |---|---|---|
-| `TABS_CHANGED = 26` | `string`：JSON，见下 | Native 时，快照和上次发出的不同 |
+| `TABS_CHANGED = 26` | `string`：JSON，见下 | 快照和上次发出的不同（两种 chrome 都发；Drawn 用来建无障碍元素、点通知切 tab，2026-10-24） |
 | `TAB_LAYOUT_CHANGED = 27` | `kelp_tab_layout_s`，见下 | `kelp_window_new` 返回前一次（和外观、背景色一起），之后配置重载或侧栏状态变了 |
 | `BEGIN_TAB_RENAME = 28` | `id`：TabId | 菜单或右键菜单的 Rename Tab；Swift 在这个 tab 上进入就地编辑 |
 
