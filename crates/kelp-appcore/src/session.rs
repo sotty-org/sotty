@@ -3485,7 +3485,7 @@ impl Session {
                 .filter_map(|&(id, _)| self.panes.get(id)),
         );
         let pane = focused.and_then(|id| self.panes.get(id));
-        ws.view_text.show(pane);
+        ws.view_text.show(focused.zip(pane));
         // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
         let scrollbar = pane.and_then(|pane| {
             let viewport = pane.snapshot().viewport;
@@ -5772,6 +5772,36 @@ impl Session {
     /// 自己的视图（view-ext）。窗口不在时是 None。
     pub fn view_text(&self, win: WindowId) -> Option<Rc<ViewText>> {
         self.windows.get(win).map(|w| w.view_text.clone())
+    }
+
+    /// 无障碍：`[loc, loc + len)` 在视图里的外框，物理像素，原点在视图左上角（网格的 padding、
+    /// tab 栏都已经算在里面）。`stamp` 是 [`ViewText::a11y_view`] 给的。快照换过、范围超出文本、
+    /// 那个 pane 不在活动 tab 里（放大时被藏起来）时 None。
+    pub fn a11y_range_rect(
+        &self,
+        win: WindowId,
+        stamp: u64,
+        loc: usize,
+        len: usize,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (pane, layout) = self.windows.get(win)?.view_text.a11y_layout(stamp)?;
+        let (rows, cols) = layout.cells(loc, len)?;
+        let g = self.pane_geom(win, pane)?;
+        let (cw, ch) = (f64::from(g.cell.0), f64::from(g.cell.1));
+        Some((
+            f64::from(g.origin.0) + f64::from(cols.start) * cw,
+            f64::from(g.origin.1) + f64::from(rows.start) * ch,
+            f64::from(cols.end - cols.start) * cw,
+            f64::from(rows.end - rows.start) * ch,
+        ))
+    }
+
+    /// 无障碍：视图里一点（物理像素）落在文本的哪个下标上。网格外的点贴到最近的格子。`stamp`
+    /// 和 None 的情况同 [`Session::a11y_range_rect`]。
+    pub fn a11y_index_at(&self, win: WindowId, stamp: u64, pos: (f64, f64)) -> Option<usize> {
+        let (pane, layout) = self.windows.get(win)?.view_text.a11y_layout(stamp)?;
+        let g = self.pane_geom(win, pane)?;
+        Some(layout.index_at(cell_clamped(pos, g.origin, g.cell, g.grid).0))
     }
 
     /// 前端准备窗口时发现的问题（开发时才要看到），窗口出来后和配置问题一起提示。

@@ -34,7 +34,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 12
+#define KELP_ABI_VERSION 13
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -49,6 +49,7 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  * - host 的 clipboard_read_* 返回的：Swift 用 malloc 分配，Rust 用完调 host.free_string；
  *   没有内容一律返回 {NULL, 0}；
  * - kelp_* 返回的（kelp_app_menu_spec、kelp_window_selection_text、kelp_window_visible_text、
+ *   kelp_a11y_view_s 的 text、
  *   kelp_config_open、kelp_config_event）：Rust 分配，Swift 用完一定要调 kelp_string_free，不能
  *   用 free() 或 host.free_string。反过来，clipboard_read_* 返回给 Rust 的（Swift 分配）也不能
  *   交给 kelp_string_free。
@@ -914,7 +915,50 @@ void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
  */
 bool kelp_window_has_selection(kelp_window_t win);
 kelp_string_s kelp_window_selection_text(kelp_window_t win);
+/* A2 以后 Swift 改用 kelp_window_a11y_view，A4（分屏）时删掉（kelp-f6 定）。 */
 kelp_string_s kelp_window_visible_text(kelp_window_t win);
+
+/*
+ * 无障碍（docs/design/macos-accessibility.md §2）。下标都是 text 里的 UTF-16 下标（NSRange 的单位）。
+ * 坐标都是点，原点在 view 左上角，y 向下，和鼠标一样：网格的 padding、tab 栏、分屏时 pane 的位置
+ * 都已经算在里面，backing scale 由 Rust 换算。
+ * 只能在主线程调。效果回调里可以调；宿主的同步回调（clipboard_*）里不能调：debug 构建 panic，
+ * release 构建返回 false（和别的 kelp_* 一样）。
+ * pane 现在只能是 KELP_PANE_ACTIVE（活动 tab 的焦点 pane），别的值返回 false；分屏（A4）时给 pane 的
+ * 编号。pane 的编号从 0 起，所以"活动 pane"用最大值。
+ * 读的都是那个 pane 上一帧画出来的快照（和 visible_text 同一份），不拿内核的锁。
+ */
+#define KELP_PANE_ACTIVE UINT64_MAX
+
+/* kelp_a11y_view_s: size 48, align 8; text 0, stamp 16, cursor 24, sel_location 32, sel_length 40 */
+typedef struct {
+    /* 可见文本：和 kelp_window_visible_text 一样，只是光标那一行的行尾空白保留到光标为止。Rust
+     * 分配，用完调 kelp_string_free；视口是 0 行时是 {NULL, 0}。可能有密码之类，不要写进日志。 */
+    kelp_string_s text;
+    /* 快照的编号，不透明：快照每刷新一次（新输出、滚动视口、改尺寸、换 pane，不管有没有新的写入）
+     * 都换新的。range_rect、index_at 带上它，对不上就返回 false。 */
+    uint64_t stamp;
+    /* 光标；藏起来（DECTCEM）或者不在视口里时是 UINT64_MAX。 */
+    uint64_t cursor;
+    /* 选区，截在视口里；没有选区时 sel_location 是 UINT64_MAX、sel_length 是 0。矩形选区给的是从
+     * 起点到终点的连续范围，确切的文字仍然用 selection_text。 */
+    uint64_t sel_location;
+    uint64_t sel_length;
+} kelp_a11y_view_s;
+
+/* 文本、光标和选区，出自同一份快照。没有这个 pane、快照正借给渲染端（只是兜底）、out 是 NULL 时
+ * 返回 false，*out 不动。 */
+bool kelp_window_a11y_view(kelp_window_t win, uint64_t pane, kelp_a11y_view_s *out);
+/* [loc, loc + len) 盖住的格子的外框（宽字符两格；下标落在 surrogate pair 或 cluster 中间时算整个
+ * 字符；几行时是并集；包含行尾的 \n 时算上文字后面那一格）。len 为 0 时是 loc 那一格（插入点）：
+ * loc 可以等于 text 的长度（光标在文本末尾），末尾本身不算超出。stamp 对不上、loc + len 超出 text
+ * 的长度、这个 pane 不在屏幕上（放大时被藏起来）时返回 false。 */
+bool kelp_window_a11y_range_rect(kelp_window_t win, uint64_t pane, uint64_t stamp, uint64_t loc,
+                                 uint64_t len, kelp_rect_s *out);
+/* 一点落在 text 的哪个下标上：网格外的点贴到最近的格子；一行文字后面的格子给行尾（\n 的位置）；
+ * 宽字符的占位格给那个字符。stamp 对不上、坐标不是有限数时返回 false。 */
+bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp, double x,
+                               double y, uint64_t *index);
 
 /* ---- 设置窗口 -------------------------------------------------------------------------- */
 

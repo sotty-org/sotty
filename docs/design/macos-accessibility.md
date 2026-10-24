@@ -83,54 +83,61 @@ VoiceOver 不会自己读 value 的变化。新输出要用 `NSAccessibility.pos
 - 第一版：TerminalView 一个元素，内容是活动 pane（和现在的 `ViewText` 一样）。
 - 第二版：每个 pane 一个 `NSAccessibilityElement`（textArea，frame 是 pane 的矩形），`accessibilityChildren` 按 pane 顺序给。需要 Rust 给 pane 列表和每个 pane 的查询（§2 的 `pane` 参数）。
 
-## 2. 要 Rust 提供的（ABI 草案，没对齐）
+## 2. 要 Rust 提供的
+
+A2 的三个查询 kelp-f6 审过（2026-10-23），原文以 kelp.h 的"无障碍"一节为准。A3、A4 的还是草案。
+
+```c
+#define KELP_PANE_ACTIVE UINT64_MAX   /* pane 的编号从 0 起，"活动 pane"用最大值 */
+
+/* kelp_a11y_view_s: size 48, align 8 */
+typedef struct {
+    kelp_string_s text;    /* 可见文本；光标那一行的行尾空白保留到光标为止 */
+    uint64_t stamp;        /* 快照的编号：每刷新一次就换 */
+    uint64_t cursor;       /* UINT64_MAX：藏起来或不在视口里 */
+    uint64_t sel_location; /* 没有选区时 UINT64_MAX，sel_length 0 */
+    uint64_t sel_length;
+} kelp_a11y_view_s;
+
+bool kelp_window_a11y_view(kelp_window_t win, uint64_t pane, kelp_a11y_view_s *out);
+bool kelp_window_a11y_range_rect(kelp_window_t win, uint64_t pane, uint64_t stamp, uint64_t loc,
+                                 uint64_t len, kelp_rect_s *out);
+bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp, double x,
+                               double y, uint64_t *index);
+```
+
+- 一次调用把文本、光标和选区一起给，三样出自同一份快照。行表（第几行、每行的范围、光标在哪行）由 Swift 从 text 按 `\n` 切出来，原来草案里的 `line_range` 和 `lines`、`cursor_line` 不要了。
+- 下标都是 text 里的 UTF-16 下标。宽字符的占位格给前面那个字符；落在 surrogate pair 或 cluster 中间时算整个字符。
+- 光标那一行保留到光标为止的空白：不然光标停在提示符 "$ " 后面时，它在去掉空白的行尾以后，下标只能夹到行尾。别的行照旧去掉行尾空白，光标藏起来时整份和 `visible_text` 一样（Rust 测试核对了这一点）。
+- stamp：快照每刷新一次（`Pane::refresh_snapshot`，不管内核写没写）就从一个所有 pane 共用的计数器取新号，所以换 pane 时也不一样。不用内核的写入次数（`source`）：【事实】拖滚动条时 `mouse_move` 直接刷新快照（`session.rs` 的滚动条拖动），只滚动视口时写入次数不一定变，改尺寸、换 pane 也一样（kelp-f6 指出）。`range_rect`、`index_at` 带着它，对不上就返回 false，Swift 丢掉缓存、重取一次。Rust 测试覆盖了"只滚动、没有新输出时 stamp 会变"。
+- `range_rect` 几行时给并集的外框（SDK 说 `accessibilityFrame(for:)` 是包住整个范围的矩形）。`len` 为 0 时是插入点那一格；`loc` 可以等于 text 的长度（光标在文本末尾），末尾本身不算超出。包含行尾的 `\n` 时算上文字后面那一格；一行写满时那一格是最后一格。
+- 坐标是点，原点在 view 左上角，y 向下，和鼠标一样；padding、tab 栏、分屏时 pane 的位置都算在里面，scale 由 Rust 换算。
+- 只能在主线程调；效果回调里可以，宿主的同步回调（clipboard_*）里不行（debug panic，release 返回 false）。
+- `kelp_window_visible_text` 在 A2 留着，Swift 不再调，A4 时删（kelp-f6 定）。
+
+画帧的途中会不会回调 Swift（原来的【待验证】）：
+
+- 【事实】效果不会。`kelp_window_frame` → `App::call_window`：`s.frame()` 在 `with_session` 里跑完，效果由 `settle()` 在 `with_session` 返回以后才派发（kelp-ffi `app.rs` 的 `call_window`）。那时 `frame.pane` 对快照的可变借用已经结束。
+- 【事实】宿主的同步回调（clipboard_*）里调 a11y 的查询：查询经 `App::view_text` 或 `with_session` 借 Session，debug 构建当场 panic，release 构建返回 false。【推断】clipboard_* 只在粘贴、复制的路径上调，不在画帧的路径上。
+- 所以 `a11y_view` 返回 false 实际上只有两种情况：没有活动 pane，在宿主的同步回调里调。快照正借给渲染端只是兜底。视口是 0 行时返回 true，text 是 {NULL, 0}。
+
+A3、A4 还要的（草案，没对齐）：
 
 ```c
 /* 无障碍：VoiceOver 开着没有。关着时 Rust 不收集新输出。没变时什么也不做。 */
 void kelp_app_set_screen_reader(kelp_app_t app, bool on);
-
-/* 下面的查询都带 pane：0 表示活动 pane（A1–A3 只传 0），非 0 是 A4 的 pane 列表给的 id。
- * 读的是那个 pane 上一帧的快照，和 kelp_window_visible_text 同一份，不拿内核锁。
- * 下标都是那个 pane 可见文本里的 UTF-16 下标。
- * 返回 false 的情况：pane 不存在（关掉了、id 过期）；快照正借给渲染端（见下面的说明）。 */
-typedef struct {
-    uint64_t cursor;          /* 光标；光标藏起来时是 UINT64_MAX */
-    uint32_t cursor_line;     /* 光标所在的行，从 0 起 */
-    uint64_t sel_location;    /* 选区截到视口里；没有选区时 length 为 0 */
-    uint64_t sel_length;
-    uint32_t lines;           /* 行数，等于视口行数 */
-} kelp_a11y_view_s;
-bool kelp_window_a11y_view(kelp_window_t win, uint64_t pane, kelp_a11y_view_s *out);
-
-/* 第 line 行在可见文本里的范围。超出时 false。 */
-bool kelp_window_a11y_line_range(kelp_window_t win, uint64_t pane, uint32_t line,
-                                 uint64_t *loc, uint64_t *len);
-/* 范围在 view 里的矩形（点，原点在 view 左上角），按格子算，宽字符两格。跨行时是第一行那一段
- * （和 firstRectForCharacterRange 一样）。 */
-bool kelp_window_a11y_range_rect(kelp_window_t win, uint64_t pane, uint64_t loc, uint64_t len,
-                                 kelp_rect_s *out);
-/* view 里一个点落在哪个下标上。pane 不存在时 false。 */
-bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, double x, double y,
-                               uint64_t *index);
-/* 那个 pane 的可见文本。A4 用；活动 pane 仍可以用 kelp_window_visible_text。 */
+/* 那个 pane 的可见文本。A4 用。 */
 kelp_string_s kelp_window_a11y_text(kelp_window_t win, uint64_t pane);
-
 /* 效果：新输出要播报。data.string 是合并、截断好的文字（只在回调期间有效），优先级在
  * data.announce.priority 里。只在 screen_reader 开着时发，Rust 自己限频（§1.4）。 */
 KELP_EFFECT_ANNOUNCE
 ```
 
-"快照正借给渲染端"是什么情况：
-
-- 【事实】快照是 `Rc<RefCell<RenderSnapshot>>`（`view_text.rs`），只在主线程上用。画一帧时，appcore 和渲染端可变地借走它。`visible_text` 用 `try_borrow`，借不到就给空串。
-- 查询和画帧都在主线程上，所以不会和另一个线程撞上。只有一种可能：画帧的途中又回到 Swift，Swift 又同步地问了一次。【待验证】画帧的途中会不会回调 Swift（发效果之类），A2 里查。【推断】就算会，AppKit 也不会在那个回调里同步地问 AX，所以这只是兜底，免得 RefCell 在 `extern "C"` 里 panic。
-- Swift 遇到 false 时，沿用上一次缓存的值，不报错。
-
 成本：
 
-- `a11y_view`、`line_range`、`range_rect`、`index_at` 都只走一遍快照的视口，和 `visible_text` 同一个量级（200x50 几十 µs），不拿锁。VoiceOver 导航时才问，频率由用户的操作决定。【待验证】VoiceOver 实际的调用频率，第一批做完以后在 debug 构建里数一下。
+- `a11y_view` 走一遍视口，拼文本的同时记下每格的下标，和 `visible_text` 同一个量级。数字见下面。
+- `range_rect`、`index_at` 每次重新排一遍那份快照（Rust 不缓存），VoiceOver 导航时才问。【待验证】VoiceOver 实际的调用频率，A2 的 Swift 侧做完以后在 debug 构建里数一下；太频繁再在 Rust 里按 stamp 缓存排布。
 - 新输出的收集：见 §1.4 的做法一。关着时一个分支，开着时每帧比一遍脏行。【待验证】开着时 cat 场景的开销，用 frame_bench 量开、关两种。
-- 线程：都在主线程调；`a11y_*` 不能在同步回调里调（和其他查询一样）。
 
 ## 3. 原生控件的现状
 

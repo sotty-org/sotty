@@ -2,14 +2,14 @@
 //!
 //! 内核放在 `FairMutex` 里，PTY 线程解析时加锁，主线程编码输入、取快照时短暂加锁。
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kelp_core::{ClearOutcome, GridSize, KeyEvent, RenderSnapshot, TerminalCore};
 use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
@@ -18,6 +18,13 @@ use kelp_term::sync::FairMutex;
 use log::warn;
 
 pub type SharedCore = Arc<FairMutex<Box<dyn TerminalCore>>>;
+
+/// 快照的编号：所有 pane 共用一个计数器，所以不同的 pane、同一个 pane 的不同快照编号都不一样，
+/// 不用另外拼 pane 的身份。从 1 起。
+fn next_snapshot_stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 合并 PTY 线程的重复唤醒：主线程处理之前，同一个 pane 只发一次（设计草案 §1.3）。
 #[derive(Clone, Debug, Default)]
@@ -60,6 +67,9 @@ pub struct Pane {
     /// （[`Pane::shared_snapshot`]）：Services 和无障碍读最近一次画出来的内容，不另外取快照，
     /// 不打乱内核按 `source` 做的增量。
     snapshot: Rc<RefCell<RenderSnapshot>>,
+    /// 快照每刷新一次就换一个新的编号（[`next_snapshot_stamp`]），和快照一样与视图扩展共用：
+    /// 无障碍的查询带着它，快照换过就知道下标过期了。
+    snapshot_stamp: Rc<Cell<u64>>,
     /// 上次取快照时内核的模式，和快照一起更新。鼠标移动这类高频、允许稍旧的判断用它，不用
     /// 每次都锁内核。
     pub modes: kelp_core::Modes,
@@ -153,6 +163,7 @@ impl Pane {
             size,
             wakeup,
             snapshot: Default::default(),
+            snapshot_stamp: Rc::new(Cell::new(next_snapshot_stamp())),
             modes: kelp_core::Modes::default(),
             view: kelp_render::PaneView::default(),
             exited: None,
@@ -409,11 +420,13 @@ impl Pane {
         self.send(PtyMsg::Resize(pty_size(size)));
     }
 
-    /// 锁内把变化写进快照，放锁后由调用方交给渲染端。
+    /// 锁内把变化写进快照，放锁后由调用方交给渲染端。不管内核写没写，编号都换新的：只滚动
+    /// 视口、改尺寸时内核的写入次数（`source`）不一定变，内容却变了。
     pub fn refresh_snapshot(&mut self) -> Ref<'_, RenderSnapshot> {
         let mut core = self.core.lock();
         core.snapshot(&mut self.snapshot.borrow_mut());
         self.modes = core.modes();
+        self.snapshot_stamp.set(next_snapshot_stamp());
         self.snapshot.borrow()
     }
 
@@ -430,6 +443,11 @@ impl Pane {
     /// 和视图扩展共用的快照（见字段的说明）。
     pub fn shared_snapshot(&self) -> Rc<RefCell<RenderSnapshot>> {
         self.snapshot.clone()
+    }
+
+    /// 和视图扩展共用的快照编号（见字段的说明）。
+    pub fn shared_snapshot_stamp(&self) -> Rc<Cell<u64>> {
+        self.snapshot_stamp.clone()
     }
 
     /// `now` 时的 agent 状态，文字字段已经清理过。detail、name、session_id、出错原因、
@@ -3185,7 +3203,7 @@ mod tests {
             }
         };
         let text = crate::view_text::ViewText::default();
-        text.show(Some(&pane));
+        text.show(Some((crate::pane_tree::PaneId::from_raw(0), &pane)));
         wait_title(&pane, "ready");
         // 还没取过快照：读到的是空的视口，不去问内核。
         assert!(text.visible().trim().is_empty(), "{:?}", text.visible());
@@ -3259,6 +3277,59 @@ mod tests {
         assert!(!text.has_selection());
     }
 
+    /// 无障碍的快照编号：快照每刷新一次就换，只滚动视口、没有新输出时也换；旧编号的查询拿不到排布。
+    #[test]
+    fn the_a11y_stamp_changes_with_every_refresh() {
+        let config = crate::setup::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        let script = "i=0; while [ $i -lt 100 ]; do i=$((i+1)); echo line$i; done; printf '\\033]2;ready\\007'; sleep 30";
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while pane.core().lock().title() != "ready" {
+            assert!(std::time::Instant::now() < deadline, "never saw the output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = crate::view_text::ViewText::default();
+        let id = crate::pane_tree::PaneId::from_raw(7);
+        text.show(Some((id, &pane)));
+        pane.refresh_snapshot();
+        let bottom = text.a11y_view().unwrap();
+        assert!(bottom.text.contains("line100"), "{:?}", bottom.text);
+        let writes = pane.snapshot().source;
+        // 没有新输出，只往回滚：内容变了，编号也要变。
+        pane.core()
+            .lock()
+            .scroll_viewport(kelp_core::ViewportScroll::Lines(5));
+        pane.refresh_snapshot();
+        let scrolled = text.a11y_view().unwrap();
+        assert!(!scrolled.text.contains("line100"), "{:?}", scrolled.text);
+        assert_ne!(scrolled.stamp, bottom.stamp, "source {writes:?} -> {:?}", pane.snapshot().source);
+        assert!(text.a11y_layout(bottom.stamp).is_none(), "stale");
+        assert_eq!(text.a11y_layout(scrolled.stamp).map(|(p, _)| p), Some(id));
+        // 什么都没变也换。
+        pane.refresh_snapshot();
+        assert_ne!(text.a11y_view().unwrap().stamp, scrolled.stamp);
+        text.show(None);
+        assert_eq!(text.a11y_view(), None);
+    }
+
     /// 量 `ViewText::has_selection` 在大量输出时的耗时：子进程是 `yes`，主线程每 8 ms 取一次快照
     /// （像画帧那样），中间问 has_selection。release 下手动跑：
     /// `cargo test --release -p kelp-appcore --lib has_selection_latency -- --ignored --nocapture`。
@@ -3289,7 +3360,7 @@ mod tests {
         let core = Box::new(kelp_vt::Terminal::new(config));
         let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
         let text = crate::view_text::ViewText::default();
-        text.show(Some(&pane));
+        text.show(Some((crate::pane_tree::PaneId::from_raw(0), &pane)));
         std::thread::sleep(Duration::from_millis(300));
         pane.select_all();
         let mut samples = Vec::new();

@@ -1874,6 +1874,49 @@ esac
             visible.lines().any(|l| l == "kelp-42")
         });
         assert!(!visible.lines().any(|l| l.ends_with(' ')), "{visible:?}");
+
+        // 无障碍：文本、光标和选区出自同一份快照，按范围、按点的查询带着它的编号。
+        let a11y = || {
+            let mut out = KelpA11yView {
+                text: KelpString::NULL,
+                stamp: 0,
+                cursor: 0,
+                sel_location: 0,
+                sel_length: 0,
+            };
+            assert!(unsafe { kelp_window_a11y_view(win, PANE_ACTIVE, &mut out) });
+            (take_string(out.text).unwrap(), out)
+        };
+        let (text, view) = a11y();
+        assert!(text.lines().any(|l| l == "kelp-42"), "{text:?}");
+        let len = text.encode_utf16().count() as u64;
+        assert!(view.cursor <= len, "the shell shows its cursor: {}", view.cursor);
+        assert_eq!((view.sel_location, view.sel_length), (u64::MAX, 0));
+        let mut caret = KelpRect::default();
+        let mut index = u64::MAX;
+        unsafe {
+            assert!(kelp_window_a11y_range_rect(
+                win,
+                PANE_ACTIVE,
+                view.stamp,
+                view.cursor,
+                0,
+                &mut caret
+            ));
+            assert!(
+                caret.w > 0.0 && caret.h > 0.0 && caret.x >= 0.0 && caret.y >= 0.0,
+                "{caret:?}"
+            );
+            let (x, y) = (caret.x + caret.w / 2.0, caret.y + caret.h / 2.0);
+            assert!(kelp_window_a11y_index_at(win, PANE_ACTIVE, view.stamp, x, y, &mut index));
+            assert_eq!(index, view.cursor, "the caret's own cell");
+            // 末尾本身不算超出；超出、别的 pane、NULL、不是有限数都是 false。
+            assert!(kelp_window_a11y_range_rect(win, PANE_ACTIVE, view.stamp, len, 0, &mut caret));
+            assert!(!kelp_window_a11y_range_rect(win, PANE_ACTIVE, view.stamp, len, 1, &mut caret));
+            assert!(!kelp_window_a11y_range_rect(win, 0, view.stamp, 0, 0, &mut caret));
+            assert!(!kelp_window_a11y_view(win, PANE_ACTIVE, null_mut()));
+            assert!(!kelp_window_a11y_index_at(win, PANE_ACTIVE, view.stamp, f64::NAN, 0.0, &mut index));
+        }
         unsafe {
             assert!(!kelp_window_has_selection(win));
             assert!(take_string(kelp_window_selection_text(win)).is_none());
@@ -1886,6 +1929,17 @@ esac
         });
         let selected = take_string(unsafe { kelp_window_selection_text(win) }).unwrap();
         assert!(selected.lines().any(|l| l == "kelp-42"), "{selected:?}");
+        // 选区截在视口里；画过新的一帧，旧编号的查询返回 false。
+        let (text, selected) = a11y();
+        assert_eq!(selected.sel_location, 0);
+        assert!(selected.sel_length > 0 && selected.sel_length <= text.encode_utf16().count() as u64);
+        assert_ne!(selected.stamp, view.stamp);
+        unsafe {
+            assert!(!kelp_window_a11y_range_rect(win, PANE_ACTIVE, view.stamp, 0, 0, &mut caret));
+            assert!(!kelp_window_a11y_index_at(win, PANE_ACTIVE, view.stamp, 1.0, 1.0, &mut index));
+            assert!(kelp_window_a11y_index_at(win, PANE_ACTIVE, selected.stamp, -5.0, -5.0, &mut index));
+            assert_eq!(index, 0, "outside the grid clamps to the nearest cell");
+        }
 
         // 在网格上右键：弹菜单，选 Copy，下一次 tick 写剪贴板。
         let right_click = || {

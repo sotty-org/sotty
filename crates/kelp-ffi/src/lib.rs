@@ -25,7 +25,9 @@ use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId}
 use kelp_core::Appearance;
 use log::{debug, error, warn};
 
-use crate::abi::{KelpHost, KelpKey, KelpString, KelpTitlebar, KelpWindowConfig};
+use crate::abi::{
+    KelpA11yView, KelpHost, KelpKey, KelpRect, KelpString, KelpTitlebar, KelpWindowConfig,
+};
 pub use crate::app::{App, Window};
 use crate::host::HostFns;
 use kelp_appcore::view_text::ViewText;
@@ -1306,6 +1308,101 @@ pub unsafe extern "C" fn kelp_window_visible_text(win: *mut Window) -> KelpStrin
     })
 }
 
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`out` 指着一个可写的 `kelp_a11y_view_s`，或者是 NULL（返回 false）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_a11y_view(
+    win: *mut Window,
+    pane: u64,
+    out: *mut KelpA11yView,
+) -> bool {
+    entry("kelp_window_a11y_view", false, || {
+        if pane != abi::PANE_ACTIVE || out.is_null() {
+            return false;
+        }
+        // SAFETY: 调用方保证。
+        let Some(view) =
+            unsafe { view_text(win, "kelp_window_a11y_view") }.and_then(|v| v.a11y_view())
+        else {
+            return false;
+        };
+        let none = u64::MAX;
+        let selection = view.selection.clone();
+        let out_view = KelpA11yView {
+            text: strings::give(view.text.into_bytes()),
+            stamp: view.stamp,
+            cursor: view.cursor.map_or(none, |c| c as u64),
+            sel_location: selection.as_ref().map_or(none, |r| r.start as u64),
+            sel_length: selection.map_or(0, |r| (r.end - r.start) as u64),
+        };
+        // SAFETY: 调用方保证 out 可写；上面查过不是 NULL。
+        unsafe { out.write(out_view) };
+        true
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`out` 指着一个可写的 `kelp_rect_s`，或者是 NULL（返回 false）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_a11y_range_rect(
+    win: *mut Window,
+    pane: u64,
+    stamp: u64,
+    loc: u64,
+    len: u64,
+    out: *mut KelpRect,
+) -> bool {
+    entry("kelp_window_a11y_range_rect", false, || {
+        if pane != abi::PANE_ACTIVE || out.is_null() {
+            return false;
+        }
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_a11y_range_rect") }) else {
+            return false;
+        };
+        let (Ok(loc), Ok(len)) = (usize::try_from(loc), usize::try_from(len)) else {
+            return false;
+        };
+        let Some((x, y, w, h)) = a.a11y_range_rect(id, stamp, loc, len) else {
+            return false;
+        };
+        // SAFETY: 调用方保证 out 可写；上面查过不是 NULL。
+        unsafe { out.write(KelpRect { x, y, w, h }) };
+        true
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`index` 指着一个可写的 `uint64_t`，或者是 NULL（返回 false）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_a11y_index_at(
+    win: *mut Window,
+    pane: u64,
+    stamp: u64,
+    x: f64,
+    y: f64,
+    index: *mut u64,
+) -> bool {
+    entry("kelp_window_a11y_index_at", false, || {
+        if pane != abi::PANE_ACTIVE || index.is_null() || !finite(&[x, y]) {
+            return false;
+        }
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_a11y_index_at") }) else {
+            return false;
+        };
+        let Some(i) = a.a11y_index_at(id, stamp, (x, y)) else {
+            return false;
+        };
+        // SAFETY: 调用方保证 index 可写；上面查过不是 NULL。
+        unsafe { index.write(i as u64) };
+        true
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{c_char, c_void};
@@ -1379,6 +1476,9 @@ mod tests {
             kelp_window_has_selection: fn(*mut Window) -> bool;
             kelp_window_selection_text: fn(*mut Window) -> KelpString;
             kelp_window_visible_text: fn(*mut Window) -> KelpString;
+            kelp_window_a11y_view: fn(*mut Window, u64, *mut KelpA11yView) -> bool;
+            kelp_window_a11y_range_rect: fn(*mut Window, u64, u64, u64, u64, *mut KelpRect) -> bool;
+            kelp_window_a11y_index_at: fn(*mut Window, u64, u64, f64, f64, *mut u64) -> bool;
             kelp_config_open: fn(*mut App) -> KelpString;
             kelp_config_event: fn(*mut App, *const c_char) -> KelpString;
             kelp_config_close: fn(*mut App) -> ();
