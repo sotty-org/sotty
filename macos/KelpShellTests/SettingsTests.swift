@@ -1,7 +1,8 @@
 // 设置窗口在 Swift 外壳里的接线（SettingsWindowController，kelp.h 的"设置窗口"）。链接真的
 // libkelp_ffi.a，配置和状态都在临时目录，窗口只建不显示。界面本身（各页排版、搜索、事件的
 // JSON）由 SettingsUITests 覆盖。
-// 不测 Open Settings File：它会真的用文本编辑器打开文件，Rust 一侧由 kelp-ffi 的 ffi.rs 覆盖。
+// Open Settings File 只测打不开的路径：打开编辑器的缝在 silenceForTests 里换掉，不真的打开别的
+// app。Rust 一侧由 kelp-ffi 的 ffi.rs 覆盖。
 
 import AppKit
 import CKelp
@@ -81,6 +82,35 @@ final class SettingsTests: XCTestCase {
     /// 状态里 `key` 那一项的值。
     func value(_ model: SettingsModel, _ key: String) -> JSONValue? {
         model.state.pages.flatMap(\.sections).flatMap(\.items).first { $0.key == key }?.value
+    }
+
+    /// "Open Settings File" 经 OPEN_TEXT_EDITOR 交给文本编辑器；编辑器打不开时，Rust 在终端窗口上
+    /// 弹提示，正文是外壳给的原因。
+    func testAFailedEditorShowsANotice() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(
+            runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        var opened: [String] = []
+        runtime.openTextEditor = { url, failed in
+            opened.append(url.path)
+            failed("\(url.path): No application.")
+        }
+        runtime.perform(try settingsCommand(runtime), isRepeat: false)
+        waitUntil(
+            "OPEN_SETTINGS_WINDOW to build the window", runtime.settings.model, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 != nil }
+        try XCTUnwrap(runtime.settings.model).openSettingsFile()
+        XCTAssertEqual(opened, [configFile.path])
+        waitUntil(
+            "the notice on the terminal window", controller.dialogs.lastShown, timeout: 5,
+            step: 0.02, tick: { runtime.tick() }
+        ) { $0 != nil }
+        let spec = try XCTUnwrap(controller.dialogs.lastShown)
+        XCTAssertEqual(spec.kind, .notice)
+        XCTAssertEqual(spec.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(spec.body, "\(configFile.path): No application.")
     }
 
     /// ⌘, 经 kelp_app_command 和 OPEN_SETTINGS_WINDOW 建出设置窗口（不显示）；改设置写进

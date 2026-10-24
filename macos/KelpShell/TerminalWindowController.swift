@@ -31,7 +31,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 最近一次 SET_IME_RECT，firstRectForCharacterRange 用它回答。
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
-    private var dialogs: DialogPresenter!
+    private(set) var dialogs: DialogPresenter!
     /// 拖 tab 时按下的那一点离窗口左上角多远（TabDrag.swift），拖出窗口时新窗口照它摆。
     var tabGrab: NSSize?
     private(set) weak var runtime: Runtime?

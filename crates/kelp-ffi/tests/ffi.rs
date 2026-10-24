@@ -436,6 +436,7 @@ esac
         a_second_window_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
+        a_failed_editor_shows_a_notice(&env);
         entry_rejects_a_held_terminal_lock();
 
         assert_not_fell_through();
@@ -1158,6 +1159,36 @@ esac
             kelp_app_free(app);
         }
         drop(layer);
+    }
+
+    /// kelp_app_settings_failed：外壳没能用文本编辑器打开配置文件，Rust 在窗口上弹提示，正文是
+    /// 外壳给的原因；NULL 和不是 UTF-8 的原因换成通用的话；NULL app 什么也不做。
+    fn a_failed_editor_shows_a_notice(env: &Env) {
+        unsafe { kelp_app_settings_failed(null_mut(), c"ignored".as_ptr()) };
+        let app = new_app(env);
+        unsafe { kelp_app_set_system_appearance(app, true) };
+        let layer = CAMetalLayer::new();
+        let win = layer_window(app, &layer, 0x5b);
+        take_seen();
+        let generic = "The text editor couldn't open it.";
+        for (reason, body) in [
+            (c"/tmp/x/config.toml: No application.".as_ptr(), "/tmp/x/config.toml: No application."),
+            (std::ptr::null(), generic),
+            (c"\xff".as_ptr(), generic),
+        ] {
+            unsafe { kelp_app_settings_failed(app, reason) };
+            let (id, json) = wait_dialog(app);
+            assert_eq!(json["kind"], "notice", "{json}");
+            assert_eq!(json["title"], "Kelp couldn't open the settings file.", "{json}");
+            assert_eq!(json["body"], body, "{json}");
+            unsafe { kelp_sheet_ended(app, id) };
+        }
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+        take_seen();
     }
 
     fn version_and_bad_hosts(env: &Env) {

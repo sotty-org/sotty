@@ -1268,6 +1268,23 @@ pub unsafe extern "C" fn kelp_app_context_command(app: *mut App, id: u32) {
 
 /// # Safety
 ///
+/// 同 [`kelp_app_free`]；`reason` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。可以在任何
+/// 回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_settings_failed(app: *mut App, reason: *const c_char) {
+    entry("kelp_app_settings_failed", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_settings_failed") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证。
+        let reason = unsafe { c_text(reason, "kelp_app_settings_failed") };
+        a.settings_failed(reason.unwrap_or("The text editor couldn't open it."));
+    })
+}
+
+/// # Safety
+///
 /// 同 [`kelp_app_free`]；`text` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。可以在任何
 /// 回调里调。
 #[unsafe(no_mangle)]
