@@ -1,5 +1,5 @@
-// 原生 tab 栏的数据（KELP_CHROME_NATIVE，docs/design/macos-shell.md §3.6 第 4a 阶段第 2、3 节）：
-// TABS_CHANGED 的快照，和 Swift 调回 Rust 的 kelp_tab_*。侧栏（4a-2）和顶部 tab 条（4a-3）共用。
+// 窗口的 tab 列表（TABS_CHANGED 的快照，docs/design/macos-shell.md §3.6）。tab 条和侧栏归 Rust 画，
+// Swift 用它播报 tab 的状态变化（TabAnnouncer）、点 agent 通知时找 tab 在哪个窗口。
 
 import AppKit
 
@@ -12,7 +12,7 @@ enum TabStatus: String {
 
 /// 快照里的一个 tab。
 struct TabItem: Equatable, Identifiable {
-    /// TabId，之后的 kelp_tab_* 都按它。
+    /// TabId，kelp_tab_select 按它。
     let id: UInt64
     /// 已经去掉了 agent 的状态字形，原样显示。可能带路径、主机名，不要写进日志。
     var title: String
@@ -34,8 +34,7 @@ struct TabItem: Equatable, Identifiable {
     }
 }
 
-/// TABS_CHANGED：窗口的整份 tab 列表。收到后整份替换，按 id 对比；悬停、拖动中、就地编辑中这些
-/// 状态在 Swift 那边，不在快照里。
+/// TABS_CHANGED：窗口的整份 tab 列表。收到后整份替换，按 id 对比。
 struct TabSnapshot: Equatable {
     /// 活动 tab。没有 tab 时（关窗口途中）是 nil。
     var active: UInt64?
@@ -76,34 +75,4 @@ struct TabSnapshot: Equatable {
         var tooltip: String?
         var exited: Bool
     }
-}
-
-/// Swift 调回 Rust 的 tab 操作（kelp_tab_*，都在主线程）。TerminalWindowController 接到它的窗口上，
-/// 测试换成记录调用的闭包。
-struct TabActions {
-    /// 点了 tab：kelp_tab_select。
-    var select: @MainActor (UInt64) -> Void = { _ in }
-    /// 点了 ×、中键：kelp_tab_close（里面有任务在跑时 Rust 先确认）。
-    var close: @MainActor (UInt64) -> Void = { _ in }
-    /// +：kelp_tab_new。
-    var new: @MainActor () -> Void = {}
-    /// pane 拖到 tab 栏上松手：kelp_pane_move_to_tab。参数是 pane、插到哪一格（按最后一份快照，
-    /// 0...n）、从哪个窗口拖来的。
-    var movePane: @MainActor (UInt64, Int, NSWindow) -> Void = { _, _, _ in }
-    /// tab 拖到 tab 栏上松手：kelp_tab_move_to_window。参数是 tab、插到哪一格（按最后一份快照，
-    /// 0...n）。tab 可以在别的窗口里，同一个窗口里就是排序。
-    var moveTab: @MainActor (UInt64, Int) -> Void = { _, _ in }
-    /// 开始拖 tab：参数是按下那一点的屏幕坐标。
-    var tabDragBegan: @MainActor (NSPoint) -> Void = { _ in }
-    /// 拖 tab 结束：参数是 tab、松手的屏幕坐标、放下了没有（operation 不是 none）。没放下时可能开
-    /// 新窗口放它（kelp_tab_move_to_new_window，TabDrag.swift）。
-    var tabDragEnded: @MainActor (UInt64, NSPoint, Bool) -> Void = { _, _, _ in }
-    /// 就地改名提交：kelp_tab_rename。参数是 tab、输入框里的文字、进入编辑时预填的标题。取消不调。
-    var rename: @MainActor (UInt64, String, String) -> Void = { _, _, _ in }
-    /// 右键或 Ctrl+点击 tab：kelp_tab_context_menu。view 和点（view 的坐标）是菜单弹出的地方：Rust
-    /// 发的 POPUP_MENU 不带位置（anchor 为 SAVED），窗口只在这次调用期间记着它们。不要在效果回调里
-    /// 调：那时 POPUP_MENU 要等这次派发返回以后才发，位置已经清掉了，菜单不弹。
-    var contextMenu: @MainActor (UInt64, NSView, NSPoint) -> Void = { _, _, _ in }
-    /// 右键 tab 栏的空白处：kelp_tab_bar_context_menu。view 和点同上。
-    var barContextMenu: @MainActor (NSView, NSPoint) -> Void = { _, _ in }
 }

@@ -1,5 +1,5 @@
-// tab 的 VoiceOver（docs/design/macos-accessibility.md §1.4、§3）：顶部 tab 条和侧栏共用的 label
-// 写法，和 tab 状态变了时的播报。标题、tooltip 可能带路径、主机名，不写进日志。
+// tab 的 VoiceOver（docs/design/macos-accessibility.md §1.4、§3）：tab 的 label 写法，和 tab 状态
+// 变了时的播报。Drawn 下给每个 tab 建无障碍元素是第 2 步（macos-shell.md 的暂缺表）。标题、tooltip 可能带路径、主机名，不写进日志。
 
 import AppKit
 

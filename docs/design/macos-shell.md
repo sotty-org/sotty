@@ -237,6 +237,7 @@ ghostty 的 window-vsync（kelp-b1 2026-10-23 查）：
   - Kelp 的 tab 是同一个窗口里的多个 pane，状态图标和侧栏布局 NSWindow tabbing 也给不了。
   - 推荐方案是：自己的 SwiftUI/AppKit tab 条加上原生标题栏（`NSTitlebarAccessoryViewController` 或 toolbar）。
 - **结论**：在第 4a 阶段改成原生（orchestrator 定：第 4 阶段拆成 4a 原生 chrome 和 4b 多窗口，4a 先做）。之前的阶段沿用 Rust 自绘，Swift 只把标题栏几何推给 Rust。
+- **2026-10-24 改回 Rust 自绘**（用户定）：tab 条和侧栏的画法、拖动手感都用 Rust 画的那套，去掉 Liquid Glass，终端的背景模糊保留。Swift 的原生 tab 条和侧栏删掉，不留开关（dev/kelp-drawn-chrome），见 §3.6 第 4a 阶段末尾的"回到 Drawn"。下面 Liquid Glass 和侧栏宽度那两条是原生版的记录。
 - **Liquid Glass**：4a 用系统组件（toolbar、`NSSplitViewController` 的 sidebar），macOS 26+ 上自动是玻璃；玻璃不染主题色（orchestrator 定，跟 HIG）；侧栏放在 Metal 层旁边，不盖在上面。终端内容区、分隔线、滚动条不用玻璃。全文见 `docs/research/liquid-glass.md`。
 - 侧栏的宽度和折叠状态存在 Rust 侧的状态文件里（kelp-shell.md §4.2）。第 4a 阶段仍以它为唯一来源，Swift 不设 `autosaveName`，也不用系统的窗口恢复（kelp-f6 定，2026-10-22，§3.6 末尾）。
 
@@ -906,7 +907,7 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
 
 **6. Swift 侧**（kelp-e2，dev/kelp-4a-swift。kelp-f6 定，2026-10-22：AppKit，不用 SwiftUI；顶部 tab 条先放 toolbar，26 上如果系统给它套了胶囊背景又关不掉，退到 titlebar accessory，实测结果写回这里；分 5 批合进 main）
 
-- 开关：已删（G6，2026-10-24；用户定 winit 版退休，Swift 只留 Native）。Swift 建窗口一律传 `KELP_CHROME_NATIVE`，`WindowChrome` 和 `KelpNativeChrome` 都删了。Drawn 才有的效果（`TITLEBAR_PRESS`、`SET_TOOLTIP`、`BEGIN_INLINE_EDIT`、`END_INLINE_EDIT`）Swift 不再处理，走 `handle(effect:)` 的 default（返回 false）；Native 下 Rust 不发这几个（kelp-d9 确认，【未核对】）。`InlineField` 留给 `TabRename` 用。Rust 侧的 Drawn 由 kelp-d9 的 R2 删；`kelp_window_set_titlebar` 和 `pushNativeTitlebar` 不拆、不改名（kelp-f6 定）。
+- 开关：没有。G6（2026-10-24 上午）删了 Drawn、只留 Native；同一天用户改定回到 Rust 自绘，原生的这一套又删掉了，见本节末尾的"回到 Drawn"。下面的分批和细节是原生版的记录。
 - 分批：
   - 4a-1 窗口结构（【已做】）；
   - 4a-1b 处理 `SET_BACKDROP`，以及"减少透明度"（`kelp_app_set_reduce_transparency`，kelp-99）（【已做】）；
@@ -1105,6 +1106,31 @@ void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed)
     - kelp-ffi：经 C ABI 走一遍跨窗口挪 tab 和拖出开新窗口（窗口在 `NEW_WINDOW` 之后由测试自己 `kelp_window_new`，带回 seed），在 `CLOSE_WINDOW` 的回调里 free 源窗口，之后不再有带它的 ud 的效果。
     - Swift（kelp-e2）：RuntimeTests 接真库走一遍（换掉 present，不弹窗口）：tab 拖进另一个窗口；拖出窗口按 seed 定位；Esc 取消不开窗口（currentEvent 换成合成的 keyDown）。
     - 变异核对：Native 和正在关的检查、重复 seed 的检查、唯一 tab 的检查、index 换算。
+
+#### 回到 Drawn（2026-10-24 用户定；第 1 步 dev/kelp-drawn-chrome，kelp-e2）
+
+【事实】Swift 建窗口一律传 `KELP_CHROME_DRAWN`，不留开关。tab 条、侧栏、标题栏这一条都由 Rust 画在终端 view 里；Swift 是平台层，执行 Rust 要的系统动作（AGENTS.md）。
+
+- 删掉的：`TabStrip`、`SidebarTabs`、`NativeChrome`（`ChromeController`、split view、toolbar 那一条）、`Toolbar`、`TabStatusIcon`、`TabRename` 和它们的测试；`TabActions` 和 `TabBarDrop`（Swift 调 `kelp_tab_new/close/rename/context_menu`、`kelp_window_sidebar_changed` 的地方都没了，ABI 18 会删这些函数）。`TabsModel`（快照）、`TabAccessibility`（label 和播报）、`TabDrag` 的 pasteboard 和拖出开新窗口那一半、`PaneDrag`、`InlineField` 留着，第 2 步要用。`Backdrop` 里没有处理 `has_glass` 的代码，只改了注释。
+- 从 G6 之前拿回来的（`TerminalWindowController`）：
+  - `TITLEBAR_PRESS`：当前事件是这个窗口里的左键按下、窗口显示着、不在全屏、没按 Ctrl 时，下一轮（派发之外）执行：第二下按系统设置（`AppleActionOnDoubleClick`，没有时看旧的 `AppleMiniaturizeOnDoubleClick`）缩放、最小化或什么也不做，其余是 `performDrag`。
+  - `SET_TOOLTIP` 设 view 的 tooltip；`BEGIN/END_INLINE_EDIT` 用 `InlineField` 就地改名，结果经 `kelp_inline_edit_ended` 回报。
+  - 每次 `kelp_window_resize` 之前推 `titlebarMetrics`（标题栏盖住 view 的高度、红绿灯的并集、全屏）。全屏等 `DidEnter` 以后才推（几何那时才对），不在 `WillEnter` 推；进出失败时按现在的状态重推。
+  - `SET_MIN_SIZE` 设 `contentMinSize`（整个内容区）；`TerminalContainer` 是窗口的 `contentView`，终端铺满。
+- 后来加的、手工合进去的：`TABS_CHANGED`（Drawn 也发，bf499709）存在窗口控制器的 `tabs` 里，交给 `TabAnnouncer` 播报、交给 Runtime 清已关 tab 的通知；点通知用它找 tab 在哪个窗口，再调 `kelp_tab_select`。`TopWindow`、`dropsOnKelp` 照旧。`POPUP_MENU` 的 anchor 为 `SAVED`（只有原生 tab 栏用过）时不弹。
+- 测试：`TitlebarTests`（双击的几种设置、点击次数、`TITLEBAR_PRESS` 在下一轮做以及不做的几种情况、标题栏几何和标准标题栏、tooltip、最小尺寸、模糊垫在终端下面并铺满 contentView、`TABS_CHANGED` 记下快照并交给播报）；`RuntimeTests` 的 `testTheTitlebarIsPushedBeforeEveryResize`、`testAWindowTurnsOpaqueInFullScreen`（全屏换成假的：不显示的窗口进不去）、`testNoticesFollowTheirTab`（Drawn 下的点通知和清通知）、`testTabMenusAndRenameReachTheLibrary`（右键 Rust 画的 tab、Rename Tab、就地改名、新标题经 `TABS_CHANGED` 回来）；`InlineFieldTests.testTheControllerRunsInlineEditsFromEffects`。
+
+**暂缺，第 2 步补**（ABI 18，kelp-d9 起草：`BEGIN_TAB_DRAG`、`kelp_window_drop_hover`、`kelp_window_drop_exit`、`kelp_window_drag_end`、`TABS_CHANGED` 带 rect）。第 1 步合进去以后、第 2 步之前，下面这些暂时没有；能留着的代码留着，只是走不到：
+
+| 功能 | 原生版怎么做的 | 第 1 步以后 | 第 2 步 |
+|---|---|---|---|
+| 跨窗口挪 tab | 原生 tab 条、侧栏开拖动会话，落点调 `kelp_tab_move_to_window` | Rust 的 `tabdrag.rs` 只在窗口内排序；`TabDrag` 的 pasteboard 留着 | tab 拖出 tab 条 24 pt 时 Rust 发 `BEGIN_TAB_DRAG`，Swift 用这次 mouseDragged 开会话；目标窗口用 `drop_hover` 问格子 |
+| 拖出窗口开新窗口 | 会话结束时 `tabDragEnded` 判断 `dropsOnKelp`，调 `kelp_tab_move_to_new_window` | `tabDragEnded`、`dropsOnKelp`、`tornOffFrame` 留着，没人调 | 会话的 `endedAt` 里照旧调，再调 `drag_end` |
+| 把 pane 拖成 tab | Rust 在 Native 下画抓手、发 `BEGIN_PANE_DRAG`，原生 tab 条、侧栏接 | Drawn 不画抓手，`PaneDrag` 留着；菜单的 Move Pane to New Tab 照常 | Rust 在 Drawn 下画抓手；终端 view 接 pane，`drop_hover` 的 kind 为 PANE |
+| 拖到两端自动滚动（G1） | 原生 tab 条在 `draggingUpdated` 里滚 | 窗口内排序的拖动不会自己滚，只有活动 tab 滚进视野 | Rust 按时间算步长，指针在边缘区时用 wakeup 推下一帧 |
+| tab 的 VoiceOver | 每格是 NSView，有 label 和 "Close Tab" 动作 | 没有 tab 的无障碍元素；播报（`TabAnnouncer`）照常，数据来自 Drawn 的 `TABS_CHANGED` | `TABS_CHANGED` 带每个 tab 的 rect，按它建元素（kelp-ac） |
+
+点 agent 通知切 tab、tab 状态播报原来也在这张表里，bf499709 让 Drawn 也发 `TABS_CHANGED`、`kelp_tab_select` 不再要求原生 chrome 以后就有了。
 
 ### 3.7 字符串、内存、错误
 
@@ -1786,82 +1812,21 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 在 tab 上右键、在网格上右键（有选区和没有选区各一次）、Ctrl+点击：都弹出菜单，左上角在指针处，能不能用的状态对。选 Copy 以后可以粘贴。
   - 一边跑 `while :; do date; sleep 0.2; done`，一边打开右键菜单停在那里：输出照常刷新。
   - 指针放在链接上打开右键菜单，再按 Esc 关掉：链接的下划线和指针形状马上恢复，不用先动一下鼠标。
-- 原生侧栏的窗口结构（第 4a 阶段 4a-1 起）。G6 以后 Swift 外壳只有这一种，不用加启动参数：
-  - tab 在顶部（默认）：终端顶到标题栏下面，标题栏那一条是 tab 条（4a-3）。拖窗口和双击见下面 tab 条那几条。
-  - 在配置里把 tab 放到左边，或者用 tab 条的右键菜单 Move Tabs to Left：侧栏出现在左边，铺满窗口高度，红绿灯在侧栏上；宽度是配置里的 `sidebar_width`。
-  - 一边跑 `while :; do date; sleep 0.2; done`，一边慢慢拖侧栏的分隔条：拖动中网格贴着终端区的左上角，不左右晃；松手以后回到居中。
-  - 拖侧栏的分隔条，松手后退出再打开 Kelp：宽度保持。拖到最窄以下：侧栏折叠；退出再打开：还是折叠的。
-  - 菜单的 Hide Sidebar 和 Show Sidebar：侧栏有动画地收起和展开。打开系统设置里的"减弱动态效果"再试一次：记下有没有动画。
-  - 把侧栏拖到某个宽度，Hide Sidebar 再 Show Sidebar，然后退出再打开 Kelp：宽度还是拖的那个。把窗口缩窄到侧栏被挤小，再放大、Hide 再 Show、退出再打开：宽度是挤小之前的。
-  - 全屏以后把字号放到最大（⌘+ 按到底）：Console 里 Kelp 没有 unsatisfiable constraints 的日志。
-  - toolbar（4a-3）：tab 在顶部时，标题栏这一条是 tab 条，右端是 New Tab 的 +。tab 条不在玻璃胶囊里。侧栏在左时，左上角是系统的侧栏按钮，跟着侧栏的右边缘走；在右时，侧栏按钮在右上角。点 + 开新 tab。
-  - tab 条（4a-3）：开 3 个 tab，三格等宽铺满；点一格切过去，键盘还在终端里（直接能打字）；悬停时左边出现 ×，点 × 关掉；中键点一格关掉。在一个 tab 里跑 `claude`，格子里出现状态图标，悬停图标看到 tooltip；Idle 时标题居中、没有空出来的图标位置。开 15 个以上 tab：格子不再变窄、能横着滚，用鼠标滚轮上下滚也是横着走；切到最后一个 tab 时它滚进视野。窗口不在前面时点一格：窗口到前面，同时切到那个 tab。
-  - 拖窗口（4a-3）：只开一个 tab，在格子上按下拖动：窗口跟着走，从按下的那一点开始、不跳；点一下不拖不动窗口。开 3 个 tab 再试一次：在哪一格上拖都是拖窗口（4a-4 以后改成排序），按下的那一格同时被选中。双击格子：窗口不缩放；双击 New Tab 旁边的空白：按系统设置缩放。
-    - 在 × 上按下再拖开：窗口不动；在 × 外面松开：不关 tab。
-    - 中键在格子上按下拖动：窗口不动。
-    - 窗口不在前面时，直接在格子上按下拖动：窗口到前面、跟着指针走，同时切到这个 tab。
-  - tab 条的细节（4a-3，复查 ac9 列的）：
-    - 中键在一格上按下，移到别的格子再松开：不关 tab。
-    - 触控板在 tab 条上横向轻扫：横着滚，有惯性。
-    - 开 20 个 tab，手动滚开，让活动 tab 不在视野里，然后在活动 tab 里跑 `cd /tmp`（标题从 `~` 变成 `tmp`）：视野不跳。不用 `printf '\e]0;…\a'`：shell integration 每次出提示符都用 OSC 2 把标题设回目录（`shell-integration/zsh/.zshrc` 的 `__kelp_precmd`），printf 设的标题马上被盖掉。
-    - 滚开以后，关掉活动 tab 前面的几个 tab（在那几格上点 ×）：活动 tab 滚回视野。
-    - 把窗口缩到最窄：tab 条不进 toolbar 的 » 溢出菜单。
-    - 深色、浅色外观下各看一次：活动格的底色和 × 都看得清。
-  - 全屏（4a-3）：进全屏以后 toolbar 和 tab 条跟着菜单栏一起藏起来，指针移到屏幕顶上时一起出来。这是系统默认的做法；觉得不好用就告诉 kelp-f6。
-  - VoiceOver（⌘F5）：移到 tab 条上，读出 "Tabs"、每格的标题和状态（"claude, Waiting for you"）；活动 tab 读出已选中。动作菜单（VO-⌘-空格）里有 "Close Tab"。
-  - 再用 `open Kelp.app --args -KelpToolbarUnified YES` 打开，看 `unified` 的样子（标题栏高 52，默认是 40）。觉得默认的挤，就告诉 kelp-f6 换成 `unified`。
-  - 新开窗口后在第一个 tab 里跑 `stty size`，再把窗口拖大一点又拖回原样，再跑一次：两次的行数一样。
-  - 放到右边：侧栏在右边、铺满窗口高度，终端上面那条是终端背景色。
-  - 把窗口缩到最小：终端区不小于 Rust 给的最小尺寸（`SET_MIN_SIZE`），侧栏不小于最窄的宽度。
-  - 配置里 `window.sidebar_glass = false`：侧栏是主题背景色的纯色。默认（true）时，macOS 26 上是玻璃，14、15 上是系统侧栏的半透明材质。
-  - 全屏、退出全屏：菜单里 Enter Full Screen 和 Exit Full Screen 的标题跟着变。
-  - 配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和终端上面那一条一样透明、一样模糊，看不出接缝；拖那一条能移动窗口，双击按系统设置缩放。
-  - 同样的配置下做一遍上面"减少透明度（ABI 8）"那一条。
-- 原生侧栏的 tab 列表（第 4a 阶段 4a-2）。tab 放到左边：
-  - 侧栏里一行一个 tab，标题和顶部 tab 条的一样，活动 tab 是选中行。⌘T、⌘W、⌃Tab 以后侧栏跟着变。
-  - 点另一行：切到那个 tab；接着直接打字，字进终端（侧栏不抢键盘）。先切到别的 app，再点 Kelp 侧栏里的另一行：第一下就切 tab，和点顶部 tab 条一样。
-  - × 只在指针悬停的那一行和活动 tab 上显示，点了关掉那个 tab；指针停在 × 上显示 "Close Tab"。在一行上按中键、在同一行松开也关掉它，不切 tab；按下以后移到别的行再松开，不关。
-  - ⌘ 点已经选中的那一行：选中行还在活动 tab 上，不会变成没有选中。
-  - 开 30 个以上的 tab，让侧栏放不下：在其中一个 tab 里跑起 Claude Code，切到第一个 tab，再手动把列表滚到底：Claude Code 的状态变化时，列表不跳回第一个 tab。再切到列表下半部分的一个 tab，用 × 关掉它前面的几个 tab：列表跟着滚，它一直看得见。
-  - 在一个 tab 里跑 Claude Code：干活时那一行是转圈的 spinner，停下等你时是强调色的圆点，做完是灰色的圆点，切过去看过以后是淡色的勾，出错是红色三角。指针停在图标上显示 tooltip，停在标题上不显示。
-  - 打开系统设置里的"减弱动态效果"：spinner 换成静态的虚线圆，关掉后又转起来。
-  - 标题很长时截断：有图标的那一行截到图标左边，没有图标的那一行一直到 × 左边；图标和 × 的位置不跟着动。
-  - 某个 tab 的 shell 退出后（没关 tab 的话）标题变淡。
-  - VoiceOver：读一行时读的是标题接上状态（"claude, Waiting for you"）；× 读作 "Close Tab"；动作菜单（VO-⌘-空格）里有 "Close Tab"。【待验证】VO 光标停在行上还是格子上：动作挂在格子上，停在行上时动作菜单里可能没有。
-  - 侧栏放到右边：上面这些照样成立。放回顶部再回到左边：列表还在，选中的还是活动 tab。
-  - 一个 tab 在干活（spinner 在转）时，把侧栏收起，或者把窗口最小化、用别的窗口挡住：在活动监视器里看 Kelp 的 CPU，和收起前比。【待验证】AppKit 会不会在看不见时自己停掉 spinner；自动测试只量过不显示的窗口，那里转不转都一样（2 秒约 0.04 ms）。
-- 把 pane 拖成 tab（4a-6，Native）：
-  - 一个 tab 里分两屏，指针移到右边 pane 顶边的中间：出现一个小胶囊，指针在上面时是张开的手；离顶边远了、或者放大（zoom）以后不出现。
-  - 按住胶囊拖到顶部 tab 条上：指针下面跟着一块写着 pane 标题的图像，tab 条上插入的位置有一条竖线跟着走；在两个 tab 之间松手：pane 变成那里的新 tab，成为活动 tab，键盘在它里面；原来的 tab 剩下的 pane 铺满。
-  - 拖到终端区、拖到桌面或别的 app 上松手：图像滑回原处，什么都不变；之后不动鼠标，光标不停在张开的手上。
-  - 开两个窗口，把一个窗口里的 pane 拖到另一个窗口的 tab 条上：pane 变成那个窗口的新 tab，那个窗口到前面、成为 key，直接能打字；原来窗口的 tab 剩下的 pane 铺满。拖空一个窗口手动做不到（只剩一个 pane 时没有抓手），由 `RuntimeTests` 直接调 `movePane` 测。
-  - 拖动中按 Esc：取消，图像滑回原处。
-  - 在抓手上只点一下不拖：什么都不变，不开始选区，不切焦点；之后移开鼠标，光标照常变回来。
-  - 落在第一格前面、最后一格后面：竖线分别在最左边和最右边，pane 变成第一个、最后一个 tab。落在自己所在的 tab 两边的空隙：照样拆出来，新 tab 在那个位置。
-  - 拖一个 pane，在它自己窗口的分隔线上松手（那里不收 pane，图像滑回去）：松手以后不动鼠标，光标是左右箭头。用来查落点上最上面的窗口算得对：要是拖动图像的窗口松手时还盖在落点上，这里会一直报离开，光标是箭头。
-  - 两个窗口叠着，从下面窗口拖 pane 到上面窗口的 tab 条上；再试几次松在上面窗口里（不放）：松在终端区，光标是箭头；上面窗口分了屏、松在它的分隔线上，不动鼠标就是左右箭头；松在它的抓手旁边（顶边中间）是张开的手。都不停在下面窗口那一点的光标上。
-  - 窗口在后台（别的窗口是 key）时，直接在它的胶囊上按住拖：照样能拖，不用先点一下窗口。
-  - 拖到 toolbar 上 tab 条以外的地方松手：滑回原处，什么都不变。
-  - 在配置里把 tab 放到左边，再拖 pane 到侧栏的列表上：两行之间出现一条插入线，指针在一行的上半时线在它上面、下半时在它下面，不会把整行高亮成"放进这一行"；松手后 pane 变成那里的新 tab，成为活动 tab，键盘在它里面。拖到最后一行下面的空白处：变成最后一个 tab。侧栏放到右边、拖到另一个窗口的侧栏上也一样（那个窗口成为 key）。
-  - 开到侧栏放不下、要滚动，拖着 pane 停在列表的上沿、下沿：记下列表会不会自己滚。不会的话，写进上面 4a-6 Swift 侧的"限制"（和 tab 条两端一样）。
-  - 另开一个 tab 跑 `sleep 3; exit`，在它退出之前开始拖 pane，停在侧栏的两行之间不动；它退出、列表少一行以后再松手：pane 落在按新列表算的位置（指针下面那两行之间），不是按旧列表差一格的地方。记下插入线在列表变了以后、动鼠标之前画在哪。
-  - 拖到侧栏第一行上面那段空白（红绿灯下面、列表上面）：记下收不收、有没有插入线；收的话 pane 变成第一个 tab。
-  - Shell 菜单的 Move Pane to New Tab：pane 变成新 tab。
-- 拖 tab（4a-6 续，ABI 13，Native）：
-  - 一个窗口开三个 tab（顶部 tab 条）。把第一个 tab 拖到最后一个后面再松手：拖动时竖线跟着走，松手后顺序变了。被拖的 tab 按下时已经选中，松手后还是活动 tab，键盘在它里面。
-  - 只剩一个 tab 时按住格子拖：拖的是窗口，和以前一样。
-  - 开到顶部 tab 条放不下（十几个 tab），拖一个 tab 停在 tab 条最右边：tab 条往右滚，竖线跟着走，停着不动也一直滚到头；再拖回最左边，往左滚。记下快慢合不合适（离边 24 pt 开始滚，每次 8 pt）。步长按每次更新算，所以滚动速度随 AppKit 调 draggingUpdated 的频率走：指针在边上来回动时更新得勤、滚得快，停着不动时按系统定时更新的频率滚；两种都看一下。滚的途中松手：tab 落在竖线那里。侧栏放不下时拖着 tab 停在列表上沿、下沿：记下列表会不会自己滚。
-  - 开两个窗口，在 A 的一个 tab 里跑 `top`，把这个 tab 拖到 B 的 tab 条上：tab 插到 B 的那个位置，成为活动 tab；B 到前面、成为 key，直接能打字；`top` 一直在跑，没有重启；A 剩下的 tab 照常。
-  - 把一个 tab 拖到所有窗口外面（桌面上）再松手：开出一个新窗口，按下的那一点（tab 上抓住的地方）落在松手的位置附近，大小和原窗口一样。新窗口成为 key，tab 在里面，程序没中断；原窗口少了这个 tab。
-  - 拖到屏幕边上、一半在屏幕外的地方松手：新窗口整个在屏幕里。两块屏时拖到另一块屏上：新窗口开在那块屏上。
-  - 拖到别的 app 的窗口上松手：也开新窗口，和 Safari 一样。
-  - 让别的 app 的窗口盖住 Kelp 窗口的一部分，把 tab 松在盖住的那块上（下面是 Kelp 窗口）：也开新窗口。
-  - 把 tab 拖到自己窗口终端区的中间，松手前不要停顿，直接松开（不在 tab 条、侧栏上）：不开新窗口，图像滑回去。
-  - 把 tab 拖到桌面上松手、开出新窗口时：记下拖动图像是先滑回原处再消失，还是在松手的地方直接消失。滑回去的话（`animatesToStartingPositionsOnCancelOrFail` 是 true），再决定拖出窗口时要不要关掉这个动画。
-  - 拖到窗口外面时按 Esc：取消，图像滑回去，不开窗口。【待验证】Esc 取消时 NSApp.currentEvent 是不是 keyDown：要是开出了新窗口，说明不是，记下来。
-  - 拖到 Kelp 窗口的终端区上松手：滑回原处，不开窗口，tab 不动。
-  - 在配置里把 tab 放到左边，把上面的排序、拖进别的窗口（侧栏或顶部 tab 条都试）、拖出去开新窗口在侧栏上再做一遍；侧栏只有一行时拖不动。拖出去开的新窗口，抓住的那一行落在松手的位置附近（起点是 `SidebarTable.mouseDown` 记下的按下位置，偏了的话记下偏了多少）。
-  - 拖完不动鼠标：光标和所在位置相符，不停在张开的手或左右箭头上。
+- Rust 画的 tab 条和侧栏（回到 Drawn，dev/kelp-drawn-chrome）。只看现在的系统设置，不用改系统设置：
+  - 红绿灯让位：tab 在顶部（默认）时，tab 条在透明标题栏这一条里，第一格在红绿灯右边，不被压住；把 tab 放到左边（tab 条的右键菜单 Move Tabs to the Left，或者配置里 `tab_position = "left"`）：侧栏铺满窗口高度，红绿灯在侧栏顶上，第一行在红绿灯下面。放到右边：红绿灯在终端上面那条的左端，也不压住内容。
+  - 全屏：绿灯进全屏，tab 条或侧栏顶端不再给红绿灯留空；指针移到屏幕顶上、菜单栏滑出来时，内容不重排、不闪。退出全屏后红绿灯又让出来。⌃⌘F 和 View 菜单的 Enter/Exit Full Screen 也各试一次，菜单标题跟着变。
+  - 拖窗口：在 tab 条的空白处（最后一格右边）按下拖动，窗口跟着走，从按下的那一点开始、不跳。侧栏在左时拖侧栏顶上红绿灯旁边的空白处，一样。点一下不拖：窗口不动。
+  - 双击：在 tab 条的空白处双击，照你现在"连按窗口标题栏"的系统设置（系统设置 → 桌面与程序坞）缩放或最小化，设成"不执行任何操作"时什么也不做。只验现在这一种，不用去改设置；三种设置的分支由 `TitlebarTests` 测。双击 tab 本身是改名，不缩放。
+  - 双击改名：双击一个 tab，标题上出现输入框，文字全选；打字回车提交，Esc 取消，点终端区域提交。改名的细节见下面"就地改名（第四组）"。
+  - tooltip：在一个 tab 里跑 `claude`，指针停在 tab 的状态图标上，出现状态的说明（例如 "Waiting for you"），移开就消失；停在标题、× 和终端区上不出现。侧栏在左时停在侧栏开关上，出现 "Hide Sidebar"（收起时 "Show Sidebar"）。Rust 只在这两处给 tooltip（`tabbar.rs` 的 `tooltip_at`）。
+  - 右键菜单：在一个 tab 上右键，菜单左上角在指针处，有 Rename Tab、Close Tab 等，作用于点的那个 tab（不一定是活动 tab）；在 tab 条空白处右键，弹出 tab 条的菜单；侧栏在左时在一行上、在列表下面的空白处各右键一次。Ctrl+点击 tab 和右键一样，不拖窗口。
+  - 侧栏宽度：tab 放到左边，拖侧栏的右边缘改宽度，松手后退出再打开 Kelp，宽度保持。往左拖到 160 以下：侧栏停在 160 不再变窄；指针过了 120 以后，侧栏边缘只跟着走过界距离的 0.3 倍（阻尼，提示松手会收起），这时松手侧栏有动画地收起；拖回 120 以右再松手，不收起，停在 160（`chrome.rs` 的 `MIN_SIDEBAR`、`COLLAPSE_BELOW`、`COLLAPSE_DAMPING`）。收起以后退出再打开，还是收起的；菜单的 Show Sidebar 展开，宽度是收起前的。
+  - tab 拖动排序：开 3 个 tab，把第一个拖到最后一个后面再松手：拖动时 tab 跟着指针走，别的 tab 让开，松手后顺序变了，被拖的还是活动 tab，键盘在它里面。拖到一半按 Esc：回到原位。侧栏在左时上下拖一行，一样。
+  - + 按钮：点 tab 条末尾的 +，开新 tab，成为活动 tab，直接能打字。
+  - tab 多到放不下：开 20 个 tab，tab 条怎么处理溢出（格子变窄、截断、能不能滚）记下来；切到最后一个 tab 时它在视野里。侧栏在左时开到列表放不下，切到最后一个，它在视野里。
+  - 一边跑 `while :; do date; sleep 0.2; done`，一边拖 tab 条空白处移动窗口、拖侧栏边缘：输出照常刷新。
+  - 背景模糊：配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和 tab 条、侧栏一起透明、模糊，看不出接缝；没有 Liquid Glass 的胶囊或玻璃侧栏。
+  - 第 2 步之前没有的（见 §3.6 "回到 Drawn" 的暂缺表）：跨窗口拖 tab、拖出窗口开新窗口、把 pane 拖成 tab、拖到 tab 条两端自动滚、tab 的 VoiceOver 元素。这几条第 2 步合进来时再写手动步骤。开 tab 拖动会话用的是 mouseDragged 事件（不是按下的那一次），第 2 步的手动清单要包括：把 tab 往下拖出 tab 条，拖动图像出现在指针下面，不跳。
 - 多窗口（第 4b 阶段第 3 步）：
   - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window。原来窗口的活动 pane 在 home 时，新窗口的 tab 也在 home。
   - 在第一个窗口里 `cd /tmp` 以后按 ⌘N：新窗口的 tab 在 /tmp（`pwd` 可能显示 `/private/tmp`，记下实际显示的）。工作目录从发出命令的那个窗口的活动 pane 取（第 2 节；【复查 ac9 读源码】`session.rs:1998-2006`，取不到时用 HOME）。
@@ -1884,7 +1849,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 终端区：VO 移进去读出 "Terminal" 和 text area（第 1 步），VO-A 从头读出屏幕上的文字（A1 实现了按范围取文字，没有按行的查询；读不出来就记下，A2 做）；有选区时 VO 读得到选中的文字。打字、新输出不会自动播（A3 做），回滚读不到（只暴露视口）。
   - 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出标题加 "Done"。同一个 tab 很快地来回变，2 秒内只读一次，最后的状态到 2 秒时补读（第 8 步）。
   - 同一步，但 Kelp 不在前台（切到浏览器）：后台 tab 的 agent 停下来等你时，VoiceOver 播不播。这是最主要的用法，记下原话。
-  - 顶部 tab 条、侧栏（第 9、10 步）：见上面 4a-3 和 4a-2 两节的 VoiceOver 那一条。状态变了的时候 VO 光标正停在那一格上：记下 VoiceOver 有没有重读（【待验证】`.titleChanged` 的效果），以及会不会既重读 label 又播一次状态，同一件事听到两遍。活动 tab 那一格读出 "selected"。
+  - 顶部 tab 条、侧栏（第 9、10 步）：回到 Drawn 以后暂时没有 tab 的无障碍元素，第 2 步以后再验（§3.6 "回到 Drawn" 的暂缺表）。
   - 双击 tab 改名：输入框读 "Tab Name"（第 11 步）。
   - 每一步记下实际读出的原话，和预期不一样的告诉 kelp-ac。
 - 就地改名（第四组）：
@@ -2019,18 +1984,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 
 #### 5.3.4 待用户验证（不催，做完功能以后一起走）
 
-- 全屏时菜单栏滑出：Drawn 和 Native 各一次，终端不重排、不闪。
+- 全屏时菜单栏滑出：终端不重排、不闪（Rust 画的 tab 条，2026-10-24 以后只有这一种）。
 - 系统发起的退出：有任务在跑时注销，Kelp 弹确认；点 Cancel 以后注销取消，Kelp 还在。
-- Native：窗口失焦时 tab 条和侧栏的样子（G5）。
 - 已退出的 pane（`exit` 以后）里按 dead key，例如 US International 的 `'`：看 tab 关不关（G12）。
-- Native 的 tab 右键菜单（G3）：在顶部 tab 条的格子上、空白处，以及侧栏的行上右键和 Ctrl+点击，菜单弹在指针处；全屏时（toolbar 在系统另建的窗口里）再试一次顶部 tab 条。
-- Native 的就地改名（G2）：双击顶部 tab 条的格子、选菜单的 Rename Tab，输入框里的文字和原来的标题对齐，不跳动；侧栏也试一次。
-- 侧栏双击改名：测试里合成的点击不跑表格的跟踪循环，只确认了 `doubleAction` 接上了，要在实机上双击一行看能不能进入编辑。
-- Native 的 tab 条：Ctrl+点击 × 是弹菜单还是直接关掉 tab（× 是 NSButton，不经格子的 mouseDown）。
 - agent 通知（S3）的权限询问：第一次有 agent 在 Kelp 后台时变成 blocked 或 done，系统弹一次询问；选 Don't Allow 以后不再问、不再发；到系统设置里打开以后，下一次照常发。
 - agent 通知的样子：标题是 tab 标题，说明是 "The agent is waiting for you." 或 "The agent finished."；同一个 tab 的新通知替换旧的；Kelp 在前台时不显示。
-- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失；把 tab 拖出来开新窗口、或者拖进别的窗口，它的通知留着。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
-- 手拖出新窗口以后点 agent 通知：把一个 tab 用手拖出来开新窗口，切到别的 app，让那个 tab 里的 agent 发通知（blocked 或 done），点通知：Kelp 到前台，切到新窗口里的那个 tab。（自动测试走的是 tabDragEnded，不经过真的拖动会话。）
+- 点 agent 通知：Kelp 到前台，切到那个 tab，窗口带到前面；tab 挪到别的窗口以后点，切到它现在的窗口；tab 已经关了时只到前台。点过的那条从通知中心消失；关掉 tab 以后，它的通知也消失。tab 挪到别的窗口、拖出来开新窗口以后点，要等第 2 步（§3.6 "回到 Drawn" 的暂缺表）。【限制】多 pane 的 tab 拆出一个 pane 到新 tab 以后，那个 pane 的通知还指着旧 tab，点了切到旧 tab。
+- 第 2 步以后：手拖出新窗口以后点 agent 通知：把一个 tab 用手拖出来开新窗口，切到别的 app，让那个 tab 里的 agent 发通知（blocked 或 done），点通知：Kelp 到前台，切到新窗口里的那个 tab。
 - 【待验证】ad hoc 签名的 Kelp.app 通知中心认不认（能不能弹询问、能不能显示）。
 - Open Settings File 打不开编辑器（G9）：照 §5.2 用 `KELP_FAKE_EDITOR_FAILURE=1 scripts/macos-dev.sh --run` 启动，在 Settings 的 General 页和 Import 页各点一次 Open Settings File，提示 sheet 挂在 Settings 窗口上，不在终端窗口上。自动测试换掉了挂 sheet 的缝和"窗口是不是显示着"的判断，真的 sheet 只能在实机上看。
 

@@ -2,6 +2,8 @@
 // docs/design/macos-shell.md 4a-6）：在 Rust 画的抓手上按下时，Rust 在这次 kelp_window_mouse_button
 // 里发 BEGIN_PANE_DRAG，Swift 当场用这次 mouseDown 开拖动会话。pasteboard 里只有 pane 的编号；
 // 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处。
+// Drawn 下 Rust 还不画抓手、不发 BEGIN_PANE_DRAG，接 pane 的 tab 条也还没有：第 2 步补
+// （kelp_window_drop_hover，macos-shell.md 的暂缺表）。
 
 import AppKit
 import CKelp
@@ -151,40 +153,5 @@ extension TerminalWindowController: NSDraggingSource {
         let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         item.setDraggingFrame(frame, contents: image)
         if Self.beginDraggingSession(view, [item], event, self) { runtime?.dragSource = self }
-    }
-}
-
-// MARK: 侧栏接收
-
-extension SidebarTabsController {
-    /// 落点插到哪两行之间（按最后一份快照，0...n，和顶部 tab 条的格子号一样）：中线在落点上面的行有
-    /// 几个。y 是表格的坐标（原点在左上角）。只有插在两行之间，没有"合进这个 tab"这回事。
-    func dropIndex(at y: CGFloat) -> Int {
-        snapshot.tabs.indices.filter { table.rect(ofRow: $0).midY < y }.count
-    }
-
-    private func dropIndex(_ info: NSDraggingInfo) -> Int {
-        dropIndex(at: table.convert(info.draggingLocation, from: nil).y)
-    }
-
-    /// 只收本进程拖出来的 pane 和 tab（TabBarDrop）。NSTableView 提议的行和 .on、.above 都不用（整张
-    /// 表的 .on 是 -1），按落点重算，插入线画在那里。
-    func tableView(
-        _ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
-        proposedDropOperation dropOperation: NSTableView.DropOperation
-    ) -> NSDragOperation {
-        guard TabBarDrop(info) != nil else { return [] }
-        tableView.setDropRow(dropIndex(info), dropOperation: .above)
-        return .move
-    }
-
-    /// 松手时按落点再算一次：最后一次 validate 之后可能来了新快照（别的 tab 退出了），row 是旧的。
-    func tableView(
-        _ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
-        dropOperation: NSTableView.DropOperation
-    ) -> Bool {
-        guard let drop = TabBarDrop(info) else { return false }
-        drop.perform(actions, at: dropIndex(info))
-        return true
     }
 }

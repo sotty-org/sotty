@@ -1,7 +1,7 @@
-// 拖 tab（4a-6 续，ABI 13；docs/design/macos-shell.md "4a-6 续"）：有多个 tab 时，在顶部 tab 条的格子
-// 或侧栏的一行上按下再拖动就开拖动会话。松在 tab 条、侧栏上（这个窗口的或别的窗口的）调
-// kelp_tab_move_to_window，同一个窗口里就是排序；松在所有终端窗口外面时开新窗口放它
-// （kelp_tab_move_to_new_window），摆在松手的地方。pasteboard 里只有 tab 的编号，只收本进程的拖动。
+// 拖 tab 出窗口（ABI 13；docs/design/macos-shell.md "4a-6 续"）：pasteboard 里只有 tab 的编号，只收本进程
+// 的拖动；松在所有终端窗口外面时开新窗口放它（kelp_tab_move_to_new_window），摆在松手的地方。Drawn 下
+// 从 tab 条开拖动会话、落在 tab 条上挪 tab 是第 2 步（BEGIN_TAB_DRAG、kelp_window_drop_hover），这里先
+// 留着 pasteboard 和开新窗口这一半。
 
 import AppKit
 import CKelp
@@ -26,113 +26,12 @@ enum TabDrag {
         guard info.draggingSource != nil else { return nil }
         return tab(on: info.draggingPasteboard)
     }
-
-    /// 拖动结束（tab 条、侧栏是来源）：交给窗口控制器，它决定要不要开新窗口。
-    @MainActor
-    static func ended(
-        _ board: NSPasteboard, at screenPoint: NSPoint, operation: NSDragOperation, _ actions: TabActions
-    ) {
-        guard let tab = tab(on: board) else { return }
-        actions.tabDragEnded(tab, screenPoint, operation != [])
-    }
-}
-
-/// 拖到 tab 条、侧栏上的东西：本进程拖出来的 pane 或 tab。
-enum TabBarDrop {
-    case pane(UInt64, from: NSWindow)
-    case tab(UInt64)
-
-    @MainActor
-    init?(_ info: NSDraggingInfo) {
-        if let (pane, from) = PaneDrag.pane(in: info) {
-            self = .pane(pane, from: from)
-        } else if let tab = TabDrag.tab(in: info) {
-            self = .tab(tab)
-        } else {
-            return nil
-        }
-    }
-
-    /// 插在第 index 格前面（按最后一份快照，0...n）。
-    @MainActor
-    func perform(_ actions: TabActions, at index: Int) {
-        switch self {
-        case .pane(let pane, let from): actions.movePane(pane, index, from)
-        case .tab(let tab): actions.moveTab(tab, index)
-        }
-    }
-}
-
-// MARK: 顶部 tab 条是来源
-
-extension TabStrip: NSDraggingSource {
-    /// 在格子上按下再拖动（过了阈值），event 是按下的那次：有多个 tab 时拖这个 tab，图像是写着标题、
-    /// 格子那么宽的一块，中间在指针下面；只有一个 tab 时拖窗口。
-    func drag(_ id: UInt64, from event: NSEvent) {
-        guard cells.count > 1, let cell = cells.first(where: { $0.id == id }), let window else {
-            dragWindow(event)
-            return
-        }
-        let image = PaneDrag.image(title: cell.title.stringValue, width: cell.bounds.width)
-        let at = cell.convert(event.locationInWindow, from: nil)
-        let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(id))
-        item.setDraggingFrame(
-            NSRect(
-                x: at.x - image.size.width / 2, y: at.y - image.size.height / 2, width: image.size.width,
-                height: image.size.height),
-            contents: image)
-        if TerminalWindowController.beginDraggingSession(cell, [item], event, self) {
-            actions.tabDragBegan(window.convertPoint(toScreen: event.locationInWindow))
-        }
-    }
-
-    func draggingSession(
-        _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
-    ) -> NSDragOperation {
-        TerminalWindowController.dragOperations(context)
-    }
-
-    func draggingSession(
-        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
-    ) {
-        TabDrag.ended(session.draggingPasteboard, at: screenPoint, operation: operation, actions)
-    }
-}
-
-// MARK: 侧栏是来源
-
-extension SidebarTabsController {
-    /// 拖一行：有多个 tab 时拖这个 tab；只有一行时不拖（侧栏不拖窗口）。拖动会话由 NSTableView 开，
-    /// 图像是这一行，能放的操作按 loadView 里设的（app 里 .move，app 外不能放）。窗口不显示时不给：
-    /// NSTableView 拿到 writer 才开会话，测试的窗口都不显示，开出来的真会话会等真的鼠标松开。
-    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
-        guard let window = tableView.window, TerminalWindowController.isOnScreen(window),
-            snapshot.tabs.count > 1, snapshot.tabs.indices.contains(row)
-        else { return nil }
-        return TabDrag.pasteboardItem(snapshot.tabs[row].id)
-    }
-
-    /// 起点用 SidebarTable 记下的按下位置（和顶部 tab 条一样）：SDK 没写 screenPoint 是按下的点还是
-    /// 过了拖动阈值时的点。
-    func tableView(
-        _ tableView: NSTableView, draggingSession session: NSDraggingSession,
-        willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet
-    ) {
-        actions.tabDragBegan(table.pressedAt ?? screenPoint)
-    }
-
-    func tableView(
-        _ tableView: NSTableView, draggingSession session: NSDraggingSession,
-        endedAt screenPoint: NSPoint, operation: NSDragOperation
-    ) {
-        TabDrag.ended(session.draggingPasteboard, at: screenPoint, operation: operation, actions)
-    }
 }
 
 // MARK: 窗口控制器
 
 extension TerminalWindowController {
-    /// 窗口显示着没有（侧栏只在显示着的窗口里给拖动的 writer；dropsOnKelp 只看显示着的终端窗口）。
+    /// 窗口显示着没有（dropsOnKelp 只看显示着的终端窗口；标题栏上的按下只在显示着的窗口里处理）。
     /// 测试换掉：测试的窗口都不显示。
     static var isOnScreen: (NSWindow) -> Bool = { $0.isVisible }
 
@@ -213,7 +112,7 @@ extension TerminalWindowController {
         }
     }
 
-    /// 这个窗口的 tab 条或侧栏开始拖 tab：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能
+    /// 这个窗口开始拖 tab（第 2 步由 BEGIN_TAB_DRAG 开会话时调）：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能
     /// 把这个窗口拆空关掉，AppKit 没说会不会留着来源），记下按下那一点离窗口左上角多远。
     func tabDragBegan(at screenPoint: NSPoint) {
         runtime?.dragSource = self
