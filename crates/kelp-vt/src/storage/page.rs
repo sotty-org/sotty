@@ -193,6 +193,12 @@ impl Page {
         ]
     }
 
+    /// 一个新建的 `cols` 列、`cap` 行的页的 `bytes`，不算样式表和旁表。任何这个尺寸的页都不比它小。
+    pub(crate) fn empty_bytes(cols: u16, cap: u16) -> usize {
+        cols as usize * cap as usize * size_of::<Cell>()
+            + cap as usize * (size_of::<Row>() + size_of::<u32>())
+    }
+
     /// 估算的内存占用，用于 scrollback 的字节上限。
     pub(crate) fn bytes(&self) -> usize {
         self.cells.len() * size_of::<Cell>()

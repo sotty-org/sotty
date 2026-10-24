@@ -268,6 +268,8 @@ impl PageList {
         let old_top = self.first_stable() + self.history() as u64;
         let wrapped_before = self.continuations(old_top, cursor.row);
         let hidden = self.hidden();
+        // 写出来注定要被修剪掉的最老的行不写，和 `hidden` 一样直接算修剪掉。
+        let doomed = self.doomed_rows(cols, hidden);
         let mut out = PageList {
             pages: VecDeque::new(),
             pool: Vec::new(),
@@ -279,7 +281,7 @@ impl PageList {
             accounted: VecDeque::new(),
             total_rows: 0,
             // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
-            pruned: self.pruned + hidden as u64,
+            pruned: self.pruned + (hidden + doomed) as u64,
             next_serial: self.next_serial,
             remap: Vec::new(),
             kept_out: 0,
@@ -303,12 +305,13 @@ impl PageList {
         order.sort_by_key(|&k| (pts[k].t.row, k));
         let mut next = 0;
         let mut stable = self.pruned;
-        let mut skip = hidden;
+        let mut skip = hidden + doomed;
         // 原来活动区的第一行写到了输出的哪一行：欠着空行或者 pending wrap 时，它从下一行开始。
         let mut screen_top = None;
-        // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。所以 resize 期间
-        // 额外分配的是不超过上限加几页的输出，约 1 倍上限；加上还没释放的源页（原来的 scrollback，也约
-        // 1 倍上限），总峰值约 2 倍上限加几页。
+        // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。变宽时输出比源页
+        // 多，从最老的行写起的话，输出写到上限时还没读的源页还剩上限的 (1 − 旧列数/新列数)，120 → 200 列
+        // 时峰值是上限的 1.3 倍（kelp-vt-reflow.md §6.6）。所以注定被修剪掉的行先跳过（`doomed_rows`），
+        // 剩下的源页写出来约 1 倍上限，峰值约 1 倍上限加几页。
         for src in std::mem::take(&mut self.pages) {
             // 原来活动区的第一行在这一页里时，页在它前面切开，写到它时记下位置。不在每一行上比较：
             // 热循环里多一次比较，100k 行的 resize 慢 5–10%。
@@ -395,6 +398,51 @@ impl PageList {
             *t = p.t;
         }
         pin_active
+    }
+
+    /// reflow 到 `cols` 列时从最老的行（`hidden` 之后）起可以不写的行数：写出来以后肯定会被字节上限修剪
+    /// 掉。从最新的行往前按逻辑行（软换行接起来的几行）估计写出来的行数（`Writer::row` 的长度规则，
+    /// 宽字符折行、跟踪点拉长的行不算，只会估少），够留下的页数再加三页就停，停在逻辑行的开头。留下的
+    /// 页数按空页的字节数（`Page::empty_bytes`，真实的页只会更大）算，所以多写的最多是几页，结果仍由
+    /// `prune_written` 和 `prune` 修剪。只看行的元数据和行尾，代价和留下的行数成正比。
+    pub(super) fn doomed_rows(&self, cols: u16, hidden: usize) -> usize {
+        let cap = page_cap(cols, self.rows);
+        let keep_pages = self.max_history_bytes / Page::empty_bytes(cols, cap) + 3;
+        let Some(keep) = keep_pages.checked_mul(cap as usize) else {
+            return 0;
+        };
+        let cols = cols as usize;
+        // 活动区不跳：要原样写，reflow 还要在它前面切页（`old_top`）。
+        let history = self.total_rows - self.rows as usize;
+        let (mut out_rows, mut line) = (0usize, 0usize);
+        let mut i = self.total_rows;
+        for page in self.pages.iter().rev() {
+            for row in page.rows.iter().rev() {
+                i -= 1;
+                if i < hidden {
+                    return 0;
+                }
+                line += if row.flags.contains(RowFlags::WRAPPED) {
+                    page.cells(row).len()
+                } else {
+                    let cells = page.cells(row);
+                    let mut n = row.len();
+                    while n > 0 && cells[n - 1].is_empty() {
+                        n -= 1;
+                    }
+                    n.max(usize::from(row.flags.intersects(RowFlags::PROMPT_ROWS)))
+                };
+                if row.flags.contains(RowFlags::WRAP_CONT) {
+                    continue;
+                }
+                out_rows += line.div_ceil(cols).max(1);
+                line = 0;
+                if out_rows >= keep {
+                    return i.min(history).saturating_sub(hidden);
+                }
+            }
+        }
+        0
     }
 
     /// 在末尾追加一个空行，不管活动区是否在最后一页（reflow 写完后由 `gather_active` 收拾）。

@@ -986,7 +986,9 @@ mod tests {
     }
 
     /// reflow 写的过程中就按上限丢页（`prune_written`），结果要和不限上限写完、再按上限 `prune()`
-    /// 完全一样：行的内容和标记、修剪掉的行数、跟踪点。
+    /// 完全一样：行的内容和标记、修剪掉的行数、跟踪点。先跳过了注定被修剪掉的行（`doomed_rows`）时，
+    /// 输出页在别的地方切开，修剪掉的行数会差一点：这时比的是留下的行是完整输出的后缀、和写完再修剪
+    /// 差不到一页、字节在上限以内，两边都留着的跟踪点离末尾一样远，光标留着。
     #[test]
     fn reflow_prunes_while_writing_like_after() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1013,7 +1015,7 @@ mod tests {
                 .collect();
             (rows, l.pruned, l.first_stable(), l.history())
         };
-        let mut pruned_early = 0;
+        let (mut pruned_early, mut skipped) = (0, 0);
         for trial in 0..16 {
             // 一页约 480 KB：上限不到一页（最老的页一写完就该丢，这时"后面至少一屏"的条件才起作用）、
             // 一两页、好几页。上限 0 不在这里比：那时最后一页里还没删的行（`hidden`）不参与 reflow，
@@ -1023,6 +1025,7 @@ mod tests {
             let rows = 2 + rng(8) as u16;
             let mut a = PageList::new(cols, rows, limit);
             let mut b = PageList::new(cols, rows, limit);
+            let mut wrapped = false;
             for i in 0..4000 + rng(8000) {
                 a.push_row();
                 b.push_row();
@@ -1030,13 +1033,19 @@ mod tests {
                 let text = format!("{i}");
                 write_line(&mut a, y, &text);
                 write_line(&mut b, y, &text);
-                // 有的行软换行到下一行。
-                if rng(4) == 0 {
-                    for l in [&mut a, &mut b] {
-                        let base = l.active_base();
-                        l.tail_mut().rows[base + y].flags.insert(RowFlags::WRAPPED);
+                // 有的行软换行到下一行，下一行是续行。
+                let wraps = rng(4) == 0;
+                for l in [&mut a, &mut b] {
+                    let base = l.active_base();
+                    let flags = &mut l.tail_mut().rows[base + y].flags;
+                    if wrapped {
+                        flags.insert(RowFlags::WRAP_CONT);
+                    }
+                    if wraps {
+                        flags.insert(RowFlags::WRAPPED);
                     }
                 }
+                wrapped = wraps;
             }
             b.max_history_bytes = usize::MAX;
             let top = a.first_stable() + a.history() as u64;
@@ -1057,20 +1066,50 @@ mod tests {
                 200 + rng(300) as u16
             };
             let first = a.pruned;
+            let doomed = a.doomed_rows(to, a.hidden());
             a.resize(to, rows, true, &mut ca, &mut oa, None);
             b.resize(to, rows, true, &mut cb, &mut ob, None);
             pruned_early += usize::from(a.pruned > first);
+            let full = dump(&b).0;
             b.max_history_bytes = limit;
             b.prune();
-            assert_eq!(
-                dump(&a),
-                dump(&b),
-                "第 {trial} 次：{cols} → {to} 列，上限 {limit}"
-            );
-            assert_eq!((ca, oa), (cb, ob), "第 {trial} 次的跟踪点");
             a.check();
+            let msg = format!("第 {trial} 次：{cols} → {to} 列，上限 {limit}，跳过 {doomed} 行");
+            if doomed == 0 {
+                assert_eq!(dump(&a), dump(&b), "{msg}");
+                assert_eq!((ca, oa), (cb, ob), "{msg}的跟踪点");
+                continue;
+            }
+            skipped += 1;
+            let (ra, rb) = (dump(&a).0, dump(&b).0);
+            assert_eq!(ra[..], full[full.len() - ra.len()..], "{msg}");
+            assert!(
+                ra.len().abs_diff(rb.len()) <= page_cap(to, rows) as usize,
+                "{msg}：留下 {} 行，写完再修剪留下 {} 行",
+                ra.len(),
+                rb.len()
+            );
+            assert!(a.history_bytes <= limit, "{msg}");
+            let end = |l: &PageList| l.first_stable() + (l.history() + rows as usize) as u64;
+            assert!(ca.row >= a.first_stable(), "{msg}：光标被修剪掉了");
+            for (pa, pb) in std::iter::once(&ca)
+                .chain(&oa)
+                .zip(std::iter::once(&cb).chain(&ob))
+            {
+                if pa.row >= a.first_stable() && pb.row >= b.first_stable() {
+                    assert_eq!(
+                        (end(&a) - pa.row, pa.col),
+                        (end(&b) - pb.row, pb.col),
+                        "{msg}的跟踪点"
+                    );
+                }
+            }
         }
         assert!(pruned_early > 8, "提前丢页只发生了 {pruned_early} 次");
+        assert!(
+            (4..16).contains(&skipped),
+            "跳过注定被修剪的行发生了 {skipped} 次"
+        );
     }
 
     /// 写到最后一行时正好开新页：前一页里还有活动区的 23 行，即使上限只有 1 字节也不能提前丢掉。
