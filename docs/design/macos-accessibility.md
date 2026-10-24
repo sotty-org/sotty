@@ -227,7 +227,7 @@ A1 做了什么（dev/kelp-a11y-1）：
 - 按范围取文字（`accessibilityString(for:)`、`accessibilityAttributedString(for:)`）在缓存的屏幕文字上截。按行的查询还是 A2。
 - 局限：
   - 【事实】窗口完全被挡住或最小化时 Rust 不画帧（`kelp_window_set_occluded`，`frame.rs` 的 `wake_plan`），VoiceOver 读到的是最后画出来的那一帧，不是现在的输出。
-  - 【事实】Drawn 模式的窗口不发 TABS_CHANGED（`session.rs` 的 `sync_native_chrome_of` 只管 Native），所以没有状态播报。Drawn 只修 bug，不补。
+  - 【事实】2026-10-24 起 Drawn 模式的窗口也发 TABS_CHANGED（`session/native_tabs.rs` 的 `sync_native_chrome_of`，不发 TAB_LAYOUT_CHANGED），tab 回到 Rust 自绘以后 Swift 照这份快照建无障碍元素、播报状态。之前 Drawn 不发，没有状态播报。
 - 手动验收的步骤在 macos-shell.md §5.2 的"VoiceOver 第一批"。
 
 ## 6. 已定（kelp-f6，2026-10-23）

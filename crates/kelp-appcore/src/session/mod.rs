@@ -41,7 +41,7 @@ use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
 use crate::host::{NativeTab, TabLayout};
 use crate::ipc::{self, IpcSink, Tokens};
-use crate::pane::{Pane, SharedCore, SpawnOptions, WakeupGate};
+use crate::pane::{Pane, SpawnOptions, WakeupGate};
 use crate::pane_tree::{
     Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
 };
@@ -624,8 +624,7 @@ impl Windows {
             .map(|w| w.id)
     }
 
-    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、winit 前端的菜单快照、
-    /// 帧测量。
+    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、帧测量。
     fn first_id(&self) -> Option<WindowId> {
         self.0.first().map(|w| w.id)
     }
@@ -1040,38 +1039,6 @@ impl Session {
     /// 前端准备窗口时发现的问题（开发时才要看到），窗口出来后和配置问题一起提示。
     pub fn note_problem(&mut self, problem: String) {
         self.config_problems.push(problem);
-    }
-
-    /// winit 前端的菜单快照用：活动 tab 的内核（查有没有选区）。winit 只有一个窗口，取第一个；
-    /// Swift 外壳按窗口问（[`Session::menu_item`]），不用它。
-    pub fn active_core(&self) -> Option<SharedCore> {
-        let win = self.windows.first_id()?;
-        self.active_pane(win).map(|p| p.core().clone())
-    }
-}
-
-/// [`Session::start`] 里会在进程外留下东西的几步，`measuring` 时都不做：那时进程用 `exit`
-/// 结束，留下的东西没人清理；也不该动别的实例留下的文件。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StartSteps {
-    /// 建命令行工具目录（顺带清掉死掉的实例留下的）。只有 unix 上有。
-    #[cfg_attr(not(unix), allow(dead_code))]
-    bin_dir: bool,
-    /// 开 agent 用的 socket。
-    ipc: bool,
-    /// 清掉死掉的实例留下的粘贴图片。只有 unix 上有。
-    #[cfg_attr(not(unix), allow(dead_code))]
-    sweep_pastes: bool,
-}
-
-impl StartSteps {
-    fn new(measuring: bool) -> StartSteps {
-        let on = !measuring;
-        StartSteps {
-            bin_dir: on,
-            ipc: on,
-            sweep_pastes: on,
-        }
     }
 }
 

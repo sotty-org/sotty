@@ -90,12 +90,15 @@ impl Session {
     }
 
     /// "Open settings file"：用文本编辑器打开配置文件。文件不存在时先写一份全部注释掉的模板，之后的修改
-    /// 由热重载接手。打不开时弹提示，不只写日志：`open` 在后台失败时经
-    /// [`MainMsg::SettingsFailed`] 回到主线程再弹。
+    /// 由热重载接手。打不开时弹提示，不只写日志：这里就失败了（没有配置路径、写不了模板）时发
+    /// [`AppEffect::SettingsFailed`]，由前端决定弹在设置窗口上还是交回 [`Self::settings_failed`]；
+    /// `open` 在后台失败时经 [`MainMsg::SettingsFailed`] 回到主线程再弹。
     pub fn open_settings_file(&mut self) {
         let Some(path) = self.config_path.clone() else {
             warn!("no config path: neither XDG_CONFIG_HOME nor HOME is set");
-            self.settings_failed("Neither XDG_CONFIG_HOME nor HOME is set.");
+            self.effects.push_app(AppEffect::SettingsFailed(
+                "Neither XDG_CONFIG_HOME nor HOME is set.".into(),
+            ));
             return;
         };
         match config::create_template(&path) {
@@ -107,7 +110,10 @@ impl Session {
             }
             Err(err) => {
                 warn!("could not open {}: {err}", path.display());
-                self.settings_failed(&format!("{}: {err}", path.display()));
+                self.effects.push_app(AppEffect::SettingsFailed(format!(
+                    "{}: {err}",
+                    path.display()
+                )));
             }
         }
     }
@@ -150,6 +156,8 @@ impl Session {
         );
     }
 
+    /// 打不开配置文件的提示，弹在终端窗口上。前端弹不了 [`AppEffect::SettingsFailed`] 时调，
+    /// 编辑器在后台打不开时经 [`MainMsg::SettingsFailed`] 调。
     pub fn settings_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::SettingsFailed,

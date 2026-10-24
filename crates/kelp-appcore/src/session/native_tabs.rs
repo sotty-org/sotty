@@ -33,10 +33,11 @@ impl Session {
         )
     }
 
-    /// 原生 tab 栏（Native）：布局或 tab 列表和上次发出的不同就发出去。kelp-ffi 每次派发效果前调，
-    /// 所以每次调用最多发一次，Swift 调完 `kelp_tab_select` 当场就收到新的活动 tab。比的时候只比
-    /// 编号和版本（[`Session::tab_key`]），不克隆标题；`tab_shown` 每个 tab 收集一次 pane 的状态。
-    /// 每个窗口各比各的；Drawn 的窗口什么也不做。
+    /// tab 列表（两种 chrome 都发）和原生 tab 栏的布局（只有 Native 发）和上次发出的不同就发出去。
+    /// kelp-ffi 每次派发效果前调，所以每次调用最多发一次，Swift 调完 `kelp_tab_select` 当场就收到
+    /// 新的活动 tab。比的时候只比编号和版本（[`Session::tab_key`]），不克隆标题；`tab_shown` 每个
+    /// tab 收集一次 pane 的状态。每个窗口各比各的。Drawn 的窗口也要 tab 列表：无障碍、点通知切 tab
+    /// 用它；tab 栏由 Rust 画，拖动预览、侧栏滑动都不改列表，所以动画期间不会发。
     pub fn sync_native_chrome(&mut self) {
         for win in self.windows.ids() {
             self.sync_native_chrome_of(win);
@@ -47,15 +48,12 @@ impl Session {
         let Some(ws) = self.windows.get(win) else {
             return;
         };
-        let Some(w) = ws
-            .view
-            .as_ref()
-            .filter(|w| w.chrome_mode == ChromeMode::Native)
-        else {
+        let Some(w) = ws.view.as_ref() else {
             return;
         };
-        let layout = self.native_tab_layout(ws.sidebar);
-        let layout_changed = w.sent_tab_layout != Some(layout);
+        let layout =
+            (w.chrome_mode == ChromeMode::Native).then(|| self.native_tab_layout(ws.sidebar));
+        let layout_changed = layout.is_some_and(|l| w.sent_tab_layout != Some(l));
         let now = Instant::now();
         let tabs_unchanged = w.sent_tabs.as_ref().is_some_and(|sent| {
             sent.active == ws.tabs.active()
@@ -87,7 +85,7 @@ impl Session {
                 .collect();
             (key, tabs)
         });
-        if layout_changed {
+        if let Some(layout) = layout.filter(|_| layout_changed) {
             self.effects
                 .push_window(win, WindowEffect::TabLayoutChanged(layout));
         }
@@ -104,7 +102,9 @@ impl Session {
         let Some(w) = self.windows.view_mut(win) else {
             return;
         };
-        w.sent_tab_layout = Some(layout);
+        if layout.is_some() {
+            w.sent_tab_layout = layout;
+        }
         if let Some(key) = sent {
             w.sent_tabs = Some(key);
         }
@@ -142,6 +142,12 @@ impl Session {
         if !self.native_call(win, what) {
             return None;
         }
+        self.tab_index(win, tab, what)
+    }
+
+    /// 前端按 TABS_CHANGED 传回来的 tab 现在在第几个，两种 chrome 都算。窗口不对、tab 已经关了
+    /// （快照之后）时是 None，记 debug。
+    fn tab_index(&self, win: WindowId, tab: TabId, what: &str) -> Option<usize> {
         let i = self.windows.get(win)?.tabs.iter().position(|t| t == tab);
         if i.is_none() {
             debug!("{what}: tab {} is gone", tab.get());
@@ -149,9 +155,10 @@ impl Session {
         i
     }
 
-    /// 原生 tab 栏上点了一个 tab（`kelp_tab_select`）。
+    /// 原生 tab 栏上点了一个 tab，或者点了 agent 的通知（`kelp_tab_select`）。通知在 Drawn 窗口上
+    /// 也要切过去，所以不看 chrome。
     pub fn tab_select(&mut self, win: WindowId, tab: TabId) {
-        let Some(i) = self.native_tab_index(win, tab, "select") else {
+        let Some(i) = self.tab_index(win, tab, "select") else {
             return;
         };
         self.switch_tab(win, |tabs| {

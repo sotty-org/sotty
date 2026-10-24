@@ -732,6 +732,9 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
             abi::EFFECT_OPEN_TEXT_EDITOR,
             string(Some(path.as_os_str().as_encoded_bytes())),
         ),
+        AppEffect::SettingsFailed(reason) => {
+            (abi::EFFECT_SETTINGS_FAILED, string(Some(reason.as_bytes())))
+        }
         AppEffect::OpenSettingsWindow => (abi::EFFECT_OPEN_SETTINGS_WINDOW, none()),
         AppEffect::ReplyTerminate(ok) => {
             let mut d = none();
