@@ -153,12 +153,13 @@ impl Session {
     pub fn settings_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::SettingsFailed,
-            "Kelp couldn't open the settings file.",
+            crate::settings::OPEN_FAILED_TITLE,
             detail,
         );
     }
 
-    /// 按当前配置（重新）开始监视配置文件和主题文件。要盯的路径没变时什么也不做。
+    /// 按当前配置（重新）开始监视配置文件和主题文件。主线程上只算要盯的路径、发给监视线程，
+    /// 路径没变时线程那边什么也不做。
     pub(super) fn watch_config(&mut self) {
         let Some(path) = self.config_path.clone() else {
             return;
@@ -173,18 +174,16 @@ impl Session {
         .collect();
         let themes_dir = path.parent().map(|dir| dir.join("themes"));
         let targets = reload::Targets::new(&path, &theme_files, themes_dir.as_deref());
-        if self
-            .config_watch
-            .as_ref()
-            .is_some_and(|(t, _)| *t == targets)
-        {
-            return;
+        // 建、换监视都在线程上做（notify 要 join 它自己的线程），路径没变时线程那边不重建。
+        if self.config_watch.is_none() {
+            let main_tx = self.main_tx.clone();
+            self.config_watch = reload::WatchThread::spawn(move || {
+                main_tx.send(MainMsg::ConfigChanged);
+            });
         }
-        let main_tx = self.main_tx.clone();
-        let watcher = reload::watch(targets.clone(), move || {
-            main_tx.send(MainMsg::ConfigChanged);
-        });
-        self.config_watch = watcher.map(|w| (targets, w));
+        if let Some(thread) = &self.config_watch {
+            thread.watch(targets);
+        }
     }
 
     /// 重读配置，只重建变了的部分（kelp-shell.md §9.2）。文件整份不可用时保留旧配置。

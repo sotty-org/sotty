@@ -692,3 +692,42 @@ fn every_app_command_runs_from_a_window() {
         }
     }
 }
+
+/// 监视配置在单独的线程上（`reload::WatchThread`）：改配置照样排上重读，Session 释放时主线程
+/// 不等那个线程放掉 notify 的监视（notify 放监视时要 join 它自己的线程）。
+#[test]
+fn the_config_watcher_runs_off_the_main_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.set_config_path(config.clone());
+    app.watch_config();
+    assert_eq!(
+        app.config_watch.as_ref().and_then(|t| t.thread_name()),
+        Some(reload::WATCH_THREAD)
+    );
+    // 线程建好监视之前改的收不到（kelp-shell.md §9.2 的限制），一直改到收到为止。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut size = 14;
+    while app.reload_debounce.due().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the config edit was not reported"
+        );
+        std::fs::write(&config, format!("[font]\nsize = {size}\n")).unwrap();
+        size += 1;
+        std::thread::sleep(Duration::from_millis(100));
+        app.process_main_queue();
+    }
+
+    let started = Instant::now();
+    drop(app);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(50),
+        "dropping the session took {took:?}"
+    );
+}

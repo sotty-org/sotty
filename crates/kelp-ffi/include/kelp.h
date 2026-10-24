@@ -12,7 +12,8 @@
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
  *   run loop。debug 构建检测到就 panic。只往队列里发消息的几个例外，任何回调里都可以调：
  *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_window_command、
- *   kelp_app_context_command、kelp_inline_edit_ended，以及 kelp_string_free。
+ *   kelp_app_context_command、kelp_inline_edit_ended、kelp_app_settings_failed，以及
+ *   kelp_string_free。
  * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
  *   window（kelp_window_t）。例外是 kelp_window_command：菜单命令是在窗口还活着时同步发出的，
  *   它只取窗口的 id 放进消息。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
@@ -34,7 +35,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 14
+#define KELP_ABI_VERSION 16
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -926,6 +927,14 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 /* 右键菜单（POPUP_MENU）的项被选中。只往队列里发消息，任何回调里都可以调，窗口释放以后也
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */
 void kelp_app_context_command(kelp_app_t app, uint32_t id);
+
+/* OPEN_TEXT_EDITOR 没打开：弹 "Kelp couldn't open the settings file."，正文是 reason。弹在
+ * key 的终端窗口上（Settings 窗口这类不算）；没有时弹在第一个没在关的终端窗口上，一个都没有时
+ * 等下一个窗口出来再弹。Settings 窗口显示着时外壳自己在它上面弹，不调这个。只在主线程调；只往
+ * 队列里发消息，任何回调里都可以调，下一次 tick 处理。reason 是以 \0 结尾的 UTF-8，只在这次调用
+ * 期间有效；它原样显示给用户（可能带路径，Rust 不写进日志）。不是合法 UTF-8 的字节换成
+ * U+FFFD；NULL 换成一句通用的话。 */
+void kelp_app_settings_failed(kelp_app_t app, const char *reason);
 
 /* 就地编辑结束了（BEGIN_INLINE_EDIT 的 id）：提交时 text 是输入框里的 UTF-8（可以是空串），
  * 取消时是 NULL。每次编辑报一次。只往队列里发消息，任何回调里都可以调，窗口释放以后也可以

@@ -67,8 +67,8 @@ pub struct ChromeInput {
     pub width: f32,
     pub height: f32,
     pub placement: TabPlacement,
-    /// `kelp_platform::titlebar_metrics` 的高度；没有系统标题栏时为 0。全屏时是系统的标题栏
-    /// 窗口一直盖住的高度（"全屏时始终显示菜单栏"），整个布局往下让开这么多。
+    /// 标题栏压在内容上的高度（Swift 经 `kelp_window_set_titlebar` 推过来）；没有系统标题栏时为 0。
+    /// 全屏时是系统的标题栏窗口一直盖住的高度（"全屏时始终显示菜单栏"），整个布局往下让开这么多。
     pub titlebar_height: f32,
     pub fullscreen: bool,
     /// 红绿灯区域；全屏或没有时为 None。

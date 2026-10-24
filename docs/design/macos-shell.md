@@ -1317,12 +1317,12 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 - 第 0–5 阶段：这个命令不变，仍然是 winit 前端，保证每天能用。Swift 外壳用 `scripts/macos-dev.sh release --run` 跑。
 - 第 6 阶段切换默认入口后：
   - 日常改用 `scripts/macos-dev.sh release --run`；
-  - `cargo run -p kelp-app` 仍然能编能跑，但在 macOS 上只是"通用 winit 前端"，不带 AppKit 补丁，用来给 Win/Linux 前端防腐。
+  - 原计划 `cargo run -p kelp-app` 留作"通用 winit 前端"给 Win/Linux 防腐；2026-10-23 改成整个删掉（R1，见 §5 第 6 阶段）。
 - 【推断】Xcode 里调试：Xcode 能直接打开工程，在 Swift 和 Rust 两边打断点，前提是 Rust 带 DWARF 调试信息。【待验证】
 
 ## 5. 分阶段迁移
 
-每个阶段结束时，main 上 `cargo run -p kelp-app --release` 都能日常使用。负责人是建议，由 orchestrator 定。工作量是一人周（【推断】）。
+每个阶段结束时，main 上 `cargo run -p kelp-app --release` 都能日常使用（第 6 阶段以前；winit 前端 2026-10-23 已删，见第 6 阶段）。负责人是建议，由 orchestrator 定。工作量是一人周（【推断】）。
 
 | 阶段 | 内容 | 验收 | 负责人建议 | 工作量 |
 |---|---|---|---|---|
@@ -1334,7 +1334,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | **4a tab 栏、侧栏、标题栏原生化（玻璃）** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED` 和 tab 操作的 ABI（选中、新建、关闭、改名、拖动排序、右键菜单）；tab 位置和 `sidebar_width` 随配置推给 Swift；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；macOS 26+ 用系统组件得到 Liquid Glass，14/15 退回 `NSVisualEffectView` 或纯色（`docs/research/liquid-glass.md`）；Session 在 Swift 前端不再生成 tab 栏的 UiList | tab 状态图标（图标、位置、tooltip 和已读的勾照 kelp-app.md §6.4）、拖动排序、改名、溢出、左右侧栏都和现在一致；VoiceOver 能读 tab；改尺寸时原生 tab 栏和 Metal 内容对齐（§6 第 9 项）；安静窗口测量玻璃侧栏放在 Metal 层旁边相对纯色的代价（liquid-glass.md §5 的 B 对 A） | kelp-e2（Swift），kelp-99（`TABS_CHANGED` 和 tab 的 ABI） | 2–2.5 周 |
 | **4b 多窗口** | Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`；Session API 已经按 `WindowId`，§3.1）；`NEW_WINDOW` 效果；每个窗口一套 4a 的 tab 栏和侧栏 | 新建、关闭多个窗口；每个窗口的 tab、焦点、菜单状态各自正确；退出时按窗口确认 | kelp-99（多窗口模型），kelp-e2（Swift） | 1–1.5 周 |
 | **5 Settings** | 把 kelp-settings-ui 的 Swift 代码并进工程，接 `kelp_config_*`（§3.6）；kelp-settings-ui crate 留给 winit 前端，第 6 阶段再删 | ⌘, 打开 Settings；修改后走 reload 路径生效；第 6 阶段删掉 crate 后 cargo 构建不再需要 swiftc | kelp-e2 | 0.5–1 周（不含 Settings 页面本身的功能） |
-| **6 切换默认入口** | §5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉 | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退（Win/Linux 暂不考虑，用户 2026-10-23 定） | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
+| **6 切换默认入口**（2026-10-23 用户定提前做，winit 前端直接退休，R1） | 原计划：§5.1 清单全部通过；`package-macos.sh` 改成 Swift 顶层；删掉 kelp-platform 的 AppKit 部分和 kelp-app 的 macOS 补丁；文档和 AGENTS.md 的日常命令改掉。实际做的：整个删掉 kelp-app、kelp-platform、kelp-settings-ui 三个 crate（不留"通用 winit 前端"）；设置窗口的 fixture 挪到 `crates/kelp-appcore/tests/fixtures`；`package-macos.sh` 改成 cargo 编 `libkelp_ffi.a` 和 `kelp` 以后跑 xcodebuild Release；AGENTS.md 去掉 winit 前端和 swiftc 两条；`scripts/check/run_checks.sh` 去掉 kelp-app 一段，改为 release 编 kelp-ffi 和 kelp-cli | 打包产物签名校验通过；用户用 Swift 版日常使用一周没有回退（Win/Linux 暂不考虑，用户 2026-10-23 定） | orchestrator 统筹，kelp-e2 负责打包 | 1 周 |
 
 **4a 和第 1–3 阶段的依赖**（kelp-b1 整理，kelp-99 已确认并补充）：
 
@@ -1901,7 +1901,13 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - ⌘W 关掉设置窗口，再按 ⌘,：重新打开，显示的是文件里当前的值。
   - 在 Size 里输入一个新值，不按回车直接 ⌘W，再按 ⌘,：新值保存了。【推断】关窗前先 `makeFirstResponder(nil)`，SwiftUI 的输入框失去焦点时提交；SettingsTests 用的是模拟的响应者，不是真的 SwiftUI 输入框。
   - Open Settings File：用文本编辑器打开 config.toml。
+  - Open Settings File 打不开编辑器时（G9）：
+    - 退出 Kelp，用 `KELP_FAKE_EDITOR_FAILURE=1 scripts/macos-dev.sh --run` 启动 Debug 构建。这个变量只在 Debug 构建里认：设了以后不打开编辑器，直接报一个假的错误。机器上的设置都不用改。
+    - 在 Settings 里点 Open Settings File：Settings 窗口上挂出提示 sheet，标题 "Kelp couldn't open the settings file."，正文是 config.toml 的路径加 "KELP_FAKE_EDITOR_FAILURE is set."，只有 OK；终端窗口上没有提示。点 OK，sheet 收起，Settings 照常能用。
+    - Import 页点 Open Settings File：同上。
+    - 看完退出，正常启动（不带这个变量），点 Open Settings File：照常用文本编辑器打开。
   - Import 页的 Choose File：选文件的面板以 sheet 的形式挂在设置窗口上，不是单独的窗口。
+  - Import 页底部的按钮条（Open Settings File、Import）：⌘, 打开 Settings，侧栏点 Import。按钮和其他页的按钮一样；按钮条贴着窗口底边，没有圆角玻璃底，也没有边距。
   - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
   - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。
 
@@ -1965,7 +1971,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 | 光标闪烁、SGR 5 | A | 计时靠 `kelp_app_tick` 的 delay（`Runtime.swift:143-149`） | `TickDriverTests` 8 个，`RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（appcore `blink.rs` 8 个） | — |
 | 剪贴板、OSC 52、有风险的粘贴先确认 | A | `Clipboard.swift`（规则照 kelp-platform 的 `clipboard.rs`）；OSC 52 的策略在 Rust | `ClipboardTests` 8 个（appcore `paste.rs` 24 个） | — |
 | 菜单栏各项和系统项、窗口列表 | A | `MenuBar.swift:200-256`；窗口列表 `NSApp.windowsMenu`（`:220`） | `MenuBarTests` 11 个，`RuntimeTests.testTheMenuBarComesFromTheLibrary` | 【事实】匹配途中抛 ObjC 异常时快捷键装不回去，Swift 没法像 Rust 那样恢复（`MenuBar.swift:127-129` 的注释），是已知的限制 |
-| ⌘, | A | 第 5 阶段的设置窗口；Open Settings File 走 `OPEN_TEXT_EDITOR`（`Runtime.swift:253-266`） | `SettingsTests.testCommandCommaOpensSettingsAndWritesTheConfig` | 打不开编辑器时没有提示（G9） |
+| ⌘, | A | 第 5 阶段的设置窗口；Open Settings File 走 `OPEN_TEXT_EDITOR`（`Runtime.swift:253-266`） | `SettingsTests.testCommandCommaOpensSettingsAndWritesTheConfig`；打不开编辑器：`testAFailedEditorAlertsOnTheSettingsWindowWhenItShows`、`testAFailedEditorShowsANotice`、`testTheOpenCompletionReportsOnlyErrors` | 打不开编辑器时提示弹在 Settings 窗口上（G9）。【限制】Rust 写模板失败（配置目录写不进去）时，提示仍弹在终端窗口上，可能被 Settings 窗口挡住 |
 | Services 和无障碍 | A | Services：`TerminalView.swift:208-236`。无障碍 A1：`TerminalAccessibility.swift`，tab 的在 `TabAccessibility.swift` | `TerminalViewTests.testServicesGetTheSelection`、`testVoiceOverReadsTheScreen`，`TabAccessibilityTests` 10 个 | 比 winit 做得多。A2、A3 按 `macos-accessibility.md` 的排期，不算第 6 阶段的缺口 |
 | 非 macOS 平台降级 | — | 不适用 | — | — |
 

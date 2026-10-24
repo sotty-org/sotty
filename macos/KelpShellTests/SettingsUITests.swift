@@ -3,7 +3,7 @@
 // 解不开的 JSON。原来由 kelp-settings-ui 的 tests/macos_settings.rs 覆盖（它编的是同一份
 // Settings*.swift），那个 crate 随 winit 前端删掉，搬到这里。
 //
-// 状态用 kelp-appcore 生成的 fixture（crates/kelp-settings-ui/tests/fixtures/*.json，`settings::fixture`
+// 状态用 kelp-appcore 生成的 fixture（crates/kelp-appcore/tests/fixtures/*.json，`settings::fixture`
 // 和 `settings::import::fixture` 两个测试和仓库里的逐字比较，改了字段用 KELP_UPDATE_FIXTURES=1 重新
 // 生成），从源码树里读。不链接 Rust：和 Rust 的
 // 接线由 SettingsTests 覆盖。窗口只建不显示。SwiftUI 的控件是自己画的，窗口不显示时辅助功能树也是
@@ -29,7 +29,7 @@ final class SettingsUITests: XCTestCase {
     static let imports = fixture("import-views.json")
 
     /// 仓库里 fixture 所在的目录：从这个文件往上找到仓库根（有 Cargo.toml 和 macos/ 的那一层）。
-    static let fixtureDir = "crates/kelp-settings-ui/tests/fixtures"
+    static let fixtureDir = "crates/kelp-appcore/tests/fixtures"
 
     static func fixture(_ name: String) -> [JSONValue] {
         var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -364,7 +364,9 @@ final class SettingsUITests: XCTestCase {
             .split(separator: " ").map { "\"\($0)\":\"\"" }.joined(separator: ",")
         let empty = try JSONDecoder().decode(
             JSONValue.self,
-            from: Data(#"{"import":{"can_import":false,"labels":{\#(labels)},"sources":[]},"pages":[]}"#.utf8))
+            from: Data(
+                #"{"import":{"can_import":false,"labels":{\#(labels)},"sources":[]},"labels":{"open_failed":"","ok":""},"pages":[]}"#
+                    .utf8))
         assertSwiftSees(empty)
         layOutEveryPage()
     }

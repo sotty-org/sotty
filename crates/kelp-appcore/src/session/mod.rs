@@ -1,6 +1,6 @@
 //! 应用逻辑：tab 和 pane、命令、配置、渲染调度（`docs/design/macos-shell.md` §3）。和窗口系统
-//! 无关：前端（winit 的在 kelp-app 的 `app.rs`，以后 Swift 外壳经 kelp-ffi）把输入和窗口的情况
-//! 推进来，Session 把要窗口做的事排成效果（[`crate::host::Effect`]），由前端在调用返回后派发。
+//! 无关：前端（Swift 外壳经 kelp-ffi）把输入和窗口的情况推进来，Session 把要窗口做的事排成效果
+//! （[`crate::host::Effect`]），由前端在调用返回后派发。
 //!
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
@@ -693,7 +693,7 @@ pub struct Session {
     main_batch: Vec<MainMsg>,
     /// 发给前端的效果，前端在每次调用返回后派发（[`Session::effects`]）。
     effects: EffectQueue,
-    /// 同步调用（剪贴板读写）。winit 前端是 kelp-app 的 `WinitHost`，测试换成假的。
+    /// 同步调用（剪贴板读写）。Swift 外壳经 kelp-ffi 的 host 回调，测试换成假的。
     host: Unlocked,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
@@ -706,8 +706,9 @@ pub struct Session {
     theme_problems: Vec<String>,
     /// 已经提示过缺 Nerd Font。只在用户换了字体族或回退列表之后才会再提示（改字号不算）。
     nerd_font_noted: bool,
-    /// 监视配置和主题文件；起不来时为 None，只能用菜单的 Reload Configuration。
-    config_watch: Option<(reload::Targets, reload::Watcher)>,
+    /// 监视配置和主题文件的线程，第一次 [`Session::watch_config`] 时起；起不来时为 None，只能用
+    /// 菜单的 Reload Configuration。
+    config_watch: Option<reload::WatchThread>,
     /// 文件变化的去抖，到点后在 about_to_wait 里重读。
     reload_debounce: reload::Debounce,
     core_factory: Option<CoreFactory>,

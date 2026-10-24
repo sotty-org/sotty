@@ -18,9 +18,9 @@ pub struct Paths {
     pub cli: Option<PathBuf>,
 }
 
-/// 不在 .app 里时找脚本的回退目录：编译时的 crate 目录（`cargo run`，包括日常用的
-/// `cargo run -p kelp-app --release`，以及测试）。打包构建（`package-macos.sh` 设
-/// `KELP_PACKAGED=1`）里没有：路径字面量不进二进制，strings 检查不用放行。
+/// 不在 .app 里时找脚本的回退目录：编译时的 crate 目录（测试，以及不在 .app 里跑的开发构建）。
+/// 打包构建（`package-macos.sh` 设 `KELP_PACKAGED=1`）里没有：路径字面量不进二进制，strings
+/// 检查不用放行。
 const CRATE_DIR: Option<&str> = match option_env!("KELP_PACKAGED") {
     None => Some(env!("CARGO_MANIFEST_DIR")),
     Some(_) => None,

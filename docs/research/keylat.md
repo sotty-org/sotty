@@ -1,5 +1,7 @@
 # 按键延迟实测（keylat）
 
+> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，`keylat` feature 跟着 kelp-app 一起删了，下面的数字和步骤只作历史记录。
+
 量的是一次按键在主线程上要多久：从 view 收到 `keyDown:` 开始，到 Kelp 把这个键处理完。不包括 PTY 线程把字节写出去、子进程回显、出帧和上屏，这几段**未测**。
 
 外壳选型时的 A/B 实验（`experiments/app-shell-keylat`，winit 和自己的 NSView 比）见 `app-shell-architecture.md` §1.1。这里记的是 Kelp 本身（`crates/kelp-app` 的 `keylat` feature）的结果。

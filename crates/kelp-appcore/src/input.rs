@@ -1,5 +1,4 @@
-//! 前端交进来的中立输入（`docs/design/macos-shell.md` §3.4）。winit 前端在 kelp-app 的
-//! `keymap` 里翻译，Swift 外壳在 kelp-ffi 里翻译。
+//! 前端交进来的中立输入（`docs/design/macos-shell.md` §3.4）。Swift 外壳在 kelp-ffi 里翻译。
 
 use std::collections::HashMap;
 
