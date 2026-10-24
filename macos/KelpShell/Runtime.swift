@@ -272,7 +272,7 @@ final class Runtime {
             openInTextEditor(effect.data.string)
         case KELP_EFFECT_SETTINGS_FAILED:
             // 原因里可能有路径，不写进日志。
-            NSLog("Kelp: couldn't write the settings file")
+            NSLog("Kelp: couldn't open the settings file")
             settingsFailed(Clipboard.string(effect.data.string))
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
