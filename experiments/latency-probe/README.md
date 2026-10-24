@@ -7,7 +7,8 @@
 - `analyze.py probe.tsv capture.tsv`：先用开头 5 次校准切换定亮暗阈值，再把每次切换配上之后第一帧亮度变过去的画面，算 T1 − T0。下一次切换前都没看到变化的记作 missed：
   - missed 算进分位数。它的延迟至少是到下一次切换的间隔，当作比看到的都长、排在最后；分位数落在 missed 里时给 null。capture 丢帧也会记成 missed，这样只会把延迟算长。不算进去的话，最慢的那几次被截掉，p99 偏低。
   - missed 占比（`missed_ratio`）超过 1% 时这次测量无效：`valid` 为 false，退出码 3，要重测。这时 p99 落在 missed 里或者紧挨着它们，已经靠不住了。
-  - 只统计从切换到下一次切换整段都在 capture 时间范围里（第一帧到最后一帧）的切换，其余的记作 `outside_capture`，看到没看到都不算。capture 晚开或者先停时，两头的切换不会被当成 missed。最后一次切换后面没有下一次，总是算在这里面。
+  - 只统计从切换到下一次切换整段都在 capture 时间范围里的切换（capture 只记内容变了的帧，范围的结尾是它最后一行写的 `stopped=`，即停的时刻；老记录没有这一项时取最后一帧），其余的记作 `outside_capture`，看到没看到都不算。最后一次切换后面没有下一次，总是算在这里面；除了它还有别的，说明 capture 比 probe 先停了、只录到一段，测量无效（退出码 3）。capture 要在 probe 之前开：晚开到错过校准时，analyze 报 "calibration saw no frames" 退出。
+  - probe 的记录不完整（最后一行写了一半、timebase 不大于 0、T0 不递增、校准不在最前面）时报错退出，不出结果。
   - `max`、`min` 只算看到的，不含 missed。
 - `selfcheck.py out/probe`：不开窗口的自检。analyze 用造出来的数据；probe 在一个 PTY 里跑两种场景。
 

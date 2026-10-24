@@ -55,19 +55,26 @@ def no_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
-def cli(toggles, frames):
-    """跑 analyze.py 的命令行，返回退出码和按严格 JSON 解析出来的结果（Infinity、NaN 解析失败是 None）。"""
+def probe_text(toggles, timebase="1/1"):
+    return f"# probe timebase={timebase}\n" + "".join(
+        f"{i}\t{'c' if cal else ''}{int(on)}\t{t0}\n" for i, (cal, on, t0) in enumerate(toggles))
+
+
+def cli(toggles, frames, text=None, stopped=None):
+    """跑 analyze.py 的命令行，返回退出码和按严格 JSON 解析出来的结果（Infinity、NaN 解析失败是 None）。
+    `text` 给了就原样当 probe 的记录，不用 `toggles`；`stopped` 给了就像 capture 一样在最后写上停的时刻。"""
     with tempfile.TemporaryDirectory() as d:
         probe_log, capture_log = os.path.join(d, "p.tsv"), os.path.join(d, "c.tsv")
         with open(probe_log, "w") as f:
-            f.write("# probe timebase=1/1\n")
-            for i, (cal, on, t0) in enumerate(toggles):
-                f.write(f"{i}\t{'c' if cal else ''}{int(on)}\t{t0}\n")
+            f.write(probe_text(toggles) if text is None else text)
         with open(capture_log, "w") as f:
             f.writelines(f"{shown}\t{luma}\n" for shown, luma in frames)
+            if stopped is not None:
+                f.write(f"# frames={len(frames)} stopped={stopped}\n")
         r = subprocess.run(
             [sys.executable, "-I", analyze.__file__, probe_log, capture_log],
             capture_output=True, text=True)
+    cli.stderr = r.stderr
     try:
         result = json.loads(r.stdout.split("JSON ", 1)[1], parse_constant=no_constant)
     except (IndexError, ValueError):
@@ -106,16 +113,56 @@ def synthetic():
     r = analyze.analyze(1, *make(10, skip={7, 8}, gap=lambda k: 100 + 10 * (k % 2)))
     check(r["missed"] == 2 and r["missed_gap_min"] == 100, f"missed_gap_min is the smallest gap: {r['missed_gap_min']}")
 
-    # 只有收尾那次画不出来：以前算成 missed、间隔是无穷大，输出 Infinity。
-    code, out = cli(*make(10, skip={15}))
-    check(code == 0 and out is not None and out["missed"] == 0, f"unseen closing toggle is not missed: {code} {out}")
+    # 只有收尾那次画不出来：以前算成 missed、间隔是无穷大，输出 Infinity。capture 只记内容变了的帧，
+    # 之后没有帧了，录到哪里看它写的 stopped=。
+    toggles, frames = make(10, skip={15})
+    code, out = cli(toggles, frames, stopped=toggles[-1][2] + 50 * MS)
+    check(code == 0 and out is not None and out["missed"] == 0 and out["n"] == 10
+          and out["outside_capture"] == 1, f"unseen closing toggle is not missed: {code} {out}")
+    # 老记录没有 stopped=：录到最后一帧为止，倒数第二次的整段不在里面，判无效（更严）。
+    code, out = cli(toggles, frames)
+    check(code == 3 and out is not None and out["outside_capture"] == 2,
+          f"without stopped= the range ends at the last frame: {code} {out}")
 
-    # capture 比 probe 先停：k = 9 那次画出来以后就没有帧了。之后的切换不算 missed，算 outside_capture。
+    # capture 比 probe 先停：k = 9 那次画出来以后就没有帧了。之后的切换不算 missed，算 outside_capture；
+    # 除了收尾那次还有别的在外面，测量无效。
     toggles, frames = make(10)
     cut = toggles[9][2] + 20 * MS
     code, out = cli(toggles, frames=[f for f in frames if f[0] < cut])
-    check(code == 0 and out is not None and out["missed"] == 0 and out["n"] == 4
-          and out["outside_capture"] == 7, f"toggles after capture stopped are outside: {code} {out}")
+    check(code == 3 and out is not None and not out["valid"] and out["missed"] == 0 and out["n"] == 4
+          and out["outside_capture"] == 7, f"toggles after capture stopped are outside, invalid: {code} {out}")
+    # 200 次正式切换只录到前 10 次（ac9 的例子）：不能当成有效的 n = 10。
+    toggles, frames = make(200)
+    cut = toggles[16][2]
+    code, out = cli(toggles, frames=[f for f in frames if f[0] < cut])
+    check(code == 3 and out is not None and out["n"] == 10 and out["outside_capture"] == 191,
+          f"capturing only a short stretch exits 3: {code} {out}")
+    # 最后一帧正好落在收尾那次切换的 T0 上：倒数第二次的整段都录到了，照常统计。
+    toggles, frames = make(10)
+    end = toggles[-1][2]
+    frames = [f for f in frames if f[0] < end] + [(end, 200 if toggles[-2][1] else 20)]
+    code, out = cli(toggles, frames)
+    check(code == 0 and out is not None and out["n"] == 10 and out["outside_capture"] == 1,
+          f"a toggle whose next one is the last frame is counted: {code} {out}")
+
+    # probe 的记录不完整或者不对：报错退出（退出码 1），说明哪一行不对，不出结果，也不是崩溃。
+    toggles, frames = make(10)
+    good = probe_text(toggles)
+    bad = {
+        # 最后一行的 T0 只写了一半，比上一行小
+        "the last T0 is cut short": good[:-4],
+        "the last line stops after the state": good[: good.rstrip("\n").rindex("\t")],
+        "timebase 0": probe_text(toggles, "0/1"),
+        "timebase 1/0": probe_text(toggles, "1/0"),
+        "an unknown state": good.replace("\t1\t", "\t2\t", 1),
+        "a calibration toggle after a formal one": probe_text(
+            toggles[:6] + [(True, toggles[6][1], toggles[6][2])] + toggles[7:]),
+        "toggles out of order": probe_text(toggles[:7] + [toggles[8], toggles[7]] + toggles[9:]),
+    }
+    for what, text in bad.items():
+        code, out = cli(toggles, frames, text)
+        check(code == 1 and out is None and "Traceback" not in cli.stderr,
+              f"{what} is rejected: {code} {cli.stderr.strip()[-80:]}")
 
     # 一次正式切换都没统计到：max、min 是 null（NaN 不是合法的 JSON），判无效。
     code, out = cli(*make(0))
