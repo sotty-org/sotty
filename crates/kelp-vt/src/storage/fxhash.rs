@@ -52,3 +52,14 @@ impl Hasher for FxHasher {
 
 pub(crate) type FxBuild = BuildHasherDefault<FxHasher>;
 pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, FxBuild>;
+
+/// std `HashMap` 实际占的字节（给 `Terminal::memory_stats` 用）：桶数乘每项的大小，加上每桶一个、另外
+/// 最多 16 个控制字节。【按 std 里 hashbrown 的实现】`capacity()` 只有桶数的 7/8（桶数少于 8 时是桶数
+/// 减 1），删过项以后还会变小：删出来的墓碑占着位置，桶不还。所以按它的 8/7 向上取到 2 的幂，只要
+/// 墓碑没吃掉一半以上都算得对；会大量删项的表（超链接表）要自己重建，见 `Links::retain`。
+pub(crate) fn table_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+    match m.capacity() {
+        0 => 0,
+        cap => (cap * 8).div_ceil(7).next_power_of_two() * (size_of::<(K, V)>() + 1) + 16,
+    }
+}
