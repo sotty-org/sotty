@@ -82,7 +82,11 @@ impl ViewText {
     pub fn selection(&self) -> Option<String> {
         let active = self.active.borrow();
         let source = active.as_ref()?;
-        source.core.lock().selection_text().filter(|text| !text.is_empty())
+        source
+            .core
+            .lock()
+            .selection_text()
+            .filter(|text| !text.is_empty())
     }
 
     /// 有没有选区：最近一次画出来的快照里有没有（[`RenderSnapshot::selection`]），不拿内核锁。
@@ -147,14 +151,24 @@ impl TextLayout {
     /// 格子在文本里的下标：字符的起点，行尾以后的格子给行尾。超出的行、列贴到边上。
     pub fn index_at(&self, p: ViewPoint) -> usize {
         self.line(p.row).map_or(0, |line| {
-            line.start + line.cols.get(usize::from(p.col)).copied().unwrap_or(line.len)
+            line.start
+                + line
+                    .cols
+                    .get(usize::from(p.col))
+                    .copied()
+                    .unwrap_or(line.len)
         })
     }
 
     /// 格子上那个字符的终点（不含）。行尾以后的格子给行尾。
     fn char_end(&self, p: ViewPoint) -> usize {
         self.line(p.row).map_or(0, |line| {
-            line.start + line.ends.get(usize::from(p.col)).copied().unwrap_or(line.len)
+            line.start
+                + line
+                    .ends
+                    .get(usize::from(p.col))
+                    .copied()
+                    .unwrap_or(line.len)
         })
     }
 
@@ -171,8 +185,14 @@ impl TextLayout {
         let mut rows: Option<Range<usize>> = None;
         let mut cols: Option<Range<usize>> = None;
         let mut add = |r: usize, c: usize| {
-            rows = Some(rows.clone().map_or(r..r + 1, |x| x.start.min(r)..x.end.max(r + 1)));
-            cols = Some(cols.clone().map_or(c..c + 1, |x| x.start.min(c)..x.end.max(c + 1)));
+            rows = Some(
+                rows.clone()
+                    .map_or(r..r + 1, |x| x.start.min(r)..x.end.max(r + 1)),
+            );
+            cols = Some(
+                cols.clone()
+                    .map_or(c..c + 1, |x| x.start.min(c)..x.end.max(c + 1)),
+            );
         };
         for (r, line) in self.lines.iter().enumerate() {
             // 这一行占 [start, start + len + 1)：算上行尾那一格。
@@ -284,7 +304,11 @@ fn row_layout(row: &Row, keep_to: usize, text: &mut String, start: usize) -> Lin
         .map_or(0, |i| i + 1)
         .max(keep_to.min(pieces.len()));
     // 最后一个字符是宽字符时，它的占位格也算有文字。
-    while row.cells.get(kept).is_some_and(|c| c.flags.contains(CellFlags::WIDE_SPACER)) {
+    while row
+        .cells
+        .get(kept)
+        .is_some_and(|c| c.flags.contains(CellFlags::WIDE_SPACER))
+    {
         kept += 1;
     }
     let mut cols = Vec::with_capacity(pieces.len());
@@ -304,7 +328,11 @@ fn row_layout(row: &Row, keep_to: usize, text: &mut String, start: usize) -> Lin
     // 有文字的格子上那个字符的终点：往后找第一个起点不同的格子。
     let mut ends = vec![len; kept];
     for c in (0..kept.saturating_sub(1)).rev() {
-        ends[c] = if cols[c + 1] != cols[c] { cols[c + 1] } else { ends[c + 1] };
+        ends[c] = if cols[c + 1] != cols[c] {
+            cols[c + 1]
+        } else {
+            ends[c + 1]
+        };
     }
     LineLayout {
         start,
@@ -464,13 +492,38 @@ mod tests {
         assert_eq!(text.encode_utf16().count(), 7);
         assert_eq!(l.len(), 7);
         let at = |col| l.index_at(point(0, col));
-        assert_eq!([at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(9)], [0, 0, 1, 2, 2, 4, 6, 7, 7]);
-        assert_eq!(l.index_at(point(5, 2)), 1, "rows past the end clamp to the last");
-        assert_eq!(l.cells(0, 1), Some((0..1, 0..2)), "a wide character is two cells");
+        assert_eq!(
+            [
+                at(0),
+                at(1),
+                at(2),
+                at(3),
+                at(4),
+                at(5),
+                at(6),
+                at(7),
+                at(9)
+            ],
+            [0, 0, 1, 2, 2, 4, 6, 7, 7]
+        );
+        assert_eq!(
+            l.index_at(point(5, 2)),
+            1,
+            "rows past the end clamp to the last"
+        );
+        assert_eq!(
+            l.cells(0, 1),
+            Some((0..1, 0..2)),
+            "a wide character is two cells"
+        );
         assert_eq!(l.cells(3, 0), Some((0..1, 3..5)), "inside a surrogate pair");
         assert_eq!(l.cells(5, 1), Some((0..1, 5..6)), "inside a cluster");
         assert_eq!(l.cells(1, 3), Some((0..1, 2..5)));
-        assert_eq!(l.cells(7, 0), Some((0..1, 7..8)), "the end of the text is not past it");
+        assert_eq!(
+            l.cells(7, 0),
+            Some((0..1, 7..8)),
+            "the end of the text is not past it"
+        );
         assert_eq!(l.cells(7, 1), None);
         assert_eq!(l.cells(8, 0), None);
         assert_eq!(l.cells(usize::MAX, 2), None);
@@ -484,21 +537,40 @@ mod tests {
         r.cells[2].flags = CellFlags::WIDE_SPACER;
         let (text, l) = layout(&with_cursor(vec![r], None));
         assert_eq!(text, "a中");
-        assert_eq!(l.cells(1, 1), Some((0..1, 1..3)), "both cells of the last character");
-        assert_eq!(l.cells(2, 0), Some((0..1, 3..4)), "the end comes after its spacer");
+        assert_eq!(
+            l.cells(1, 1),
+            Some((0..1, 1..3)),
+            "both cells of the last character"
+        );
+        assert_eq!(
+            l.cells(2, 0),
+            Some((0..1, 3..4)),
+            "the end comes after its spacer"
+        );
         assert_eq!(l.index_at(point(0, 2)), 1);
     }
 
     /// 几行时是外框：行尾的 `\n` 算文字后面那一格。一行写满时行尾是最后一格。
     #[test]
     fn ranges_over_lines_give_the_bounding_cells() {
-        let (text, l) = layout(&with_cursor(vec![row("ab", 6), row("cdef", 6), row("ghijkl", 6)], None));
+        let (text, l) = layout(&with_cursor(
+            vec![row("ab", 6), row("cdef", 6), row("ghijkl", 6)],
+            None,
+        ));
         assert_eq!(text, "ab\ncdef\nghijkl");
         assert_eq!(l.cells(1, 3), Some((0..2, 0..3)), "b, the newline and c");
         assert_eq!(l.cells(2, 1), Some((0..1, 2..3)), "just the newline");
         assert_eq!(l.cells(0, 14), Some((0..3, 0..6)));
-        assert_eq!(l.cells(14, 0), Some((2..3, 5..6)), "a full last row ends on its last cell");
-        assert_eq!(l.index_at(point(0, 5)), 2, "past the end of a line is its end");
+        assert_eq!(
+            l.cells(14, 0),
+            Some((2..3, 5..6)),
+            "a full last row ends on its last cell"
+        );
+        assert_eq!(
+            l.index_at(point(0, 5)),
+            2,
+            "past the end of a line is its end"
+        );
         assert_eq!(l.index_at(point(1, 0)), 3);
     }
 
@@ -531,9 +603,21 @@ mod tests {
             assert_eq!((view.stamp, view.cursor), (3, None));
             view.selection.unwrap()
         };
-        assert_eq!(range(point(0, 1), point(0, 3), false), 0..4, "from 中 through 😀");
-        assert_eq!(range(point(0, 6), point(1, 0), false), 6..9, "!, the newline and c");
-        assert_eq!(range(point(0, 6), point(1, 0), true), 6..9, "a rectangle is given as a run");
+        assert_eq!(
+            range(point(0, 1), point(0, 3), false),
+            0..4,
+            "from 中 through 😀"
+        );
+        assert_eq!(
+            range(point(0, 6), point(1, 0), false),
+            6..9,
+            "!, the newline and c"
+        );
+        assert_eq!(
+            range(point(0, 6), point(1, 0), true),
+            6..9,
+            "a rectangle is given as a run"
+        );
         assert_eq!(range(point(0, 8), point(0, 9), false), 7..7, "only blanks");
         snap.selection = None;
         snap.cursor.visible = true;

@@ -3348,7 +3348,12 @@ mod tests {
         pane.refresh_snapshot();
         let scrolled = text.a11y_view().unwrap();
         assert!(!scrolled.text.contains("line100"), "{:?}", scrolled.text);
-        assert_ne!(scrolled.stamp, bottom.stamp, "source {writes:?} -> {:?}", pane.snapshot().source);
+        assert_ne!(
+            scrolled.stamp,
+            bottom.stamp,
+            "source {writes:?} -> {:?}",
+            pane.snapshot().source
+        );
         assert!(text.a11y_layout(bottom.stamp).is_none(), "stale");
         assert_eq!(text.a11y_layout(scrolled.stamp).map(|(p, _)| p), Some(id));
         // 什么都没变也换。
