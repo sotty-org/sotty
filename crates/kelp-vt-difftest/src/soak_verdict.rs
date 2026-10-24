@@ -1,32 +1,45 @@
 //! L2 的判定（`docs/design/kelp-vt-memsoak.md` §4）：读 `examples/memsoak.rs` 写的 CSV，给结论。放在库里，
-//! 测试拿伪造的 CSV 试判据（复查员 ac7 的 14 种，review70）。
+//! 测试拿伪造的 CSV 试判据（复查员 ac7 的 14 种，review70；33 种，review71）。
 //!
 //! 只用压力正常的样本；内核账目第一次到 scrollback 上限（`--scrollback-mib`，要和跑的时候一样）的 95% 算
-//! 灌满，不用账目自己的最大值，不然账目一直涨时灌满的时刻也跟着往后挪。之后看三样：
-//! - 前后两半的峰值（`KERNEL_SLACK`、`FOOTPRINT_SLACK`）：抓后半段突然涨上去的；
+//! 灌满，不用账目自己的最大值，不然账目一直涨时灌满的时刻也跟着往后挪。灌满以后先跳过 `WARMUP`，剩下的
+//! 至少要有 `MIN_SPAN`，不够就作废。之后看三样：
+//! - 前后两半（`KERNEL_SLACK`、`FOOTPRINT_SLACK`）：抓后半段突然涨上去的；
 //! - 内核账目开头和结尾的峰值（`KERNEL_END_SLACK`）：均匀上涨的泄漏，两半的峰值只差一半的涨幅，开头和
-//!   结尾差将近全部；
-//! - footprint 的回归斜率（`FOOTPRINT_TREND`）：footprint 被重排和 malloc 留着的内存搅得上下几十 MB，
-//!   比两段的峰值抓不住 15% 的线性泄漏，斜率能。
+//!   结尾差得多；
+//! - footprint 的回归斜率（`FOOTPRINT_TREND`）：只抓得到很大的泄漏，footprint 被重排和 malloc 留着的
+//!   内存搅得上下几十 MB。
 
-/// 后半段的峰值最多比前半段的峰值大这么多。内核账目扣掉超链接表（锯齿形，一轮回收可能比半段还长，由
-/// L1 按上限判）以后只有页里的内容在变，实测三轮都在 0.1% 以内，2% 足够；footprint 里有系统 malloc 留着
-/// 没还的内存（重排、⌘K 以后几秒到一两分钟才还），实测 A 那一轮后半比前半高 5.6%，留到 10%。
+/// 灌满以后跳过这么多秒再判。内核账目过了 95% 还要再涨一段才到平台（页满了才开始修剪），按录制的速率
+/// （C）是 3–5 分钟；不跳过时，C 截到 60 分钟、开头一段还在往上爬，判成 +20%（复查员 ac7）。footprint
+/// 刚灌满时 malloc 留着的内存还在攒，A 那一轮攒了约 25 分钟；只跳过 10 分钟时，A 截到 30、45 分钟的
+/// 斜率是 +31%、+19%。门槛按 A、B、C 定：每轮从灌满后 50 分钟起每隔 5 分钟截一次（共 15 次，都判
+/// 通过），各项取最坏的，都不到门槛的一半。
+const WARMUP: f64 = 1200.0;
+
+/// 跳过 `WARMUP` 以后至少要有这么多秒，不够就作废：footprint 的斜率跨度越短越乱，20 分钟时 C 截断
+/// 以后最多 +18%（Python 照同样的算法算的），30 分钟时 +12%。所以一轮要灌满以后 50 分钟：默认负载约
+/// 35 分钟灌满，要跑 85 分钟以上。
+const MIN_SPAN: f64 = 1800.0;
+
+/// 后半段比前半段最多大这么多：内核账目比峰值，footprint 比 95 分位（不取最大值：单独一个翻倍的样本
+/// 会判成 +100%，复查员 ac7）。内核账目扣掉超链接表（锯齿形，一轮回收可能比半段还长，由 L1 按上限判）
+/// 以后只有页里的内容在变，截断最多 +0.08%，2% 足够。footprint 里有系统 malloc 留着没还的内存（重排、
+/// ⌘K 以后几秒到一两分钟才还），截断最多 +12.5%（C），留到 25%。
 pub const KERNEL_SLACK: f64 = 1.02;
-pub const FOOTPRINT_SLACK: f64 = 1.10;
+pub const FOOTPRINT_SLACK: f64 = 1.25;
 
-/// 内核账目扣掉超链接表，灌满后最后一段的峰值最多比开头一段的峰值大这么多。每段是灌满以后时长的
-/// 1/10，至少 1 分钟。实测 A、B、C 三轮最多 +0.2%（⌘K、ED 3 以后账目掉下去再灌满，峰值还是那么高）；
-/// 灌满后均匀涨 g 时这个比值约为 1 + 0.9g，门槛 1% 抓得到 1.2% 以上的线性泄漏（ac7 的 3% 测得 +2.8%）。
+/// 内核账目扣掉超链接表，最后一段的峰值最多比开头一段的峰值大这么多。每段是判的时长（跳过 `WARMUP`
+/// 以后）的 1/10，至少 1 分钟。截断最多 +0.33%（⌘K、ED 3 以后账目掉下去再灌满，峰值还是那么高）。
+/// ac7 的伪造数据（60 分钟）：灌满后线性涨 3% 时是 +1.7%。
 pub const KERNEL_END_SLACK: f64 = 1.01;
 const END_WINDOW: f64 = 0.1;
 
-/// footprint 在灌满 `WARMUP` 秒以后的回归斜率，乘上这段时长、除以均值，最多是这么多。灌满后头几分钟
-/// malloc 留着的内存还在攒，A 那一轮从灌满起算斜率是 +12%，跳过 10 分钟后是 −7%；B、C 跳过以后是
-/// −29%、−26%。门槛 5%：均匀涨 g 时这个值约为 0.75g（跳过的那段不算），抓得到 7% 以上的线性泄漏
-/// （ac7 的 15% 测得 +11.6%）。跳过以后不到 10 分钟就不判这一项。
-pub const FOOTPRINT_TREND: f64 = 0.05;
-const WARMUP: f64 = 600.0;
+/// footprint 在跳过 `WARMUP` 以后的回归斜率，乘上这段时长、除以均值，最多是这么多。截断以后在 −21.5%
+/// 到 +12.3%（C）之间，门槛留到 30%。这一项只抓得到很大的泄漏：ac7 的伪造数据（60 分钟）线性涨 25%
+/// 时才 +13.7%，和正常的 C 分不开。小的泄漏要靠内核账目那两项（`memory_stats` 和真实分配差不到 1%，
+/// `tests/memsoak_accounting.rs`），内核以外的这里看不出来。
+pub const FOOTPRINT_TREND: f64 = 0.30;
 
 /// 结论，`code` 是 example 的退出码：0 通过，1 不通过，2 作废。
 #[derive(Debug, PartialEq)]
@@ -113,38 +126,66 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
             format!("the scrollback never filled up ({scrollback_mib} MiB)")
         });
     };
-    let mid = (full + end) / 2.0;
+    if lagging * 20 > rows.len() {
+        return Verdict::Invalid("more than 5% of the samples are behind the pace".into());
+    }
+    let from = full + WARMUP;
+    let judged: Vec<&Row> = valid.iter().copied().filter(|r| r.t >= from).collect();
+    report.push(format!(
+        "full after {:.1} min; judged from {:.1} min ({:.0} min warm-up) to {:.1} min, {} valid samples",
+        full / 60.0,
+        from / 60.0,
+        WARMUP / 60.0,
+        end / 60.0,
+        judged.len()
+    ));
+    if end - from < MIN_SPAN {
+        return Verdict::Invalid(format!(
+            "less than {:.0} min after the scrollback filled up ({:.1} min)",
+            (WARMUP + MIN_SPAN) / 60.0,
+            (end - full) / 60.0
+        ));
+    }
+    // 每 10 秒一个样本；压力不正常的丢掉了一半以上，剩下的不够判。
+    let (Some(head_t), Some(tail_t)) = (judged.first().map(|r| r.t), judged.last().map(|r| r.t))
+    else {
+        return Verdict::Invalid(SPARSE.into());
+    };
+    if (judged.len() as f64) < (end - from) / 20.0 {
+        return Verdict::Invalid(SPARSE.into());
+    }
+    let mid = (from + end) / 2.0;
     let within = |from: f64, to: f64| -> Vec<&Row> {
-        valid
+        judged
             .iter()
             .copied()
             .filter(|r| r.t >= from && r.t < to)
             .collect()
     };
-    let (first, second) = (within(full, mid), within(mid, f64::INFINITY));
+    let (first, second) = (within(from, mid), within(mid, f64::INFINITY));
     let peak = |rs: &[&Row], f: fn(&Row) -> f64| rs.iter().map(|r| f(r)).fold(0.0, f64::max);
-    let median_extra = |rs: &[&Row]| {
-        let mut d: Vec<f64> = rs.iter().map(|r| r.footprint - r.kernel).collect();
-        d.sort_by(f64::total_cmp);
-        d.get(d.len() / 2).copied().unwrap_or(0.0)
+    let quantile = |rs: &[&Row], q: f64, f: fn(&Row) -> f64| {
+        let mut v: Vec<f64> = rs.iter().map(|r| f(r)).collect();
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len() as f64 * q) as usize).min(v.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0.0)
     };
+    let pages = |r: &Row| r.kernel - r.links;
+    let (k1, k2) = (peak(&first, pages), peak(&second, pages));
+    let (l1, l2) = (peak(&first, |r| r.links), peak(&second, |r| r.links));
+    let fp95 = |rs: &[&Row]| quantile(rs, 0.95, |r| r.footprint);
+    let (f1, f2) = (fp95(&first), fp95(&second));
+    let extra = |rs: &[&Row]| quantile(rs, 0.5, |r| r.footprint - r.kernel);
     report.push(format!(
-        "full after {:.1} min; halves {:.1}–{:.1} and {:.1}–{:.1} min ({} and {} valid samples)",
-        full / 60.0,
-        full / 60.0,
+        "halves {:.1}–{:.1} and {:.1}–{:.1} min ({} and {} valid samples)",
+        from / 60.0,
         mid / 60.0,
         mid / 60.0,
         end / 60.0,
         first.len(),
         second.len()
     ));
-    let pages = |r: &Row| r.kernel - r.links;
-    let (k1, k2) = (peak(&first, pages), peak(&second, pages));
-    let (l1, l2) = (peak(&first, |r| r.links), peak(&second, |r| r.links));
-    let (f1, f2) = (
-        peak(&first, |r| r.footprint),
-        peak(&second, |r| r.footprint),
-    );
     report.push(format!(
         "kernel peak, without the hyperlink table  {k1:7.2} -> {k2:7.2} MB"
     ));
@@ -152,52 +193,38 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
         "hyperlink table peak (judged by L1)       {l1:7.2} -> {l2:7.2} MB"
     ));
     report.push(format!(
-        "footprint peak                           {f1:7.1} -> {f2:7.1} MB"
+        "footprint 95th percentile                {f1:7.1} -> {f2:7.1} MB"
     ));
     report.push(format!(
         "footprint - kernel, median                {:7.1} -> {:7.1} MB",
-        median_extra(&first),
-        median_extra(&second)
+        extra(&first),
+        extra(&second)
     ));
-    // 开头和结尾：各取灌满以后时长的 1/10。
-    let w = ((end - full) * END_WINDOW).max(60.0);
-    let (head, tail) = (within(full, full + w), within(end - w, f64::INFINITY));
+    // 开头和结尾：各取判的时长的 1/10，从第一个和最后一个样本算起（中间缺样本时也有东西比）。
+    let w = ((end - from) * END_WINDOW).max(60.0);
+    let (head, tail) = (
+        within(head_t, head_t + w),
+        within(tail_t - w, f64::INFINITY),
+    );
     let (e1, e2) = (peak(&head, pages), peak(&tail, pages));
     report.push(format!(
         "kernel peak, first and last {:.1} min      {e1:7.2} -> {e2:7.2} MB",
         w / 60.0
     ));
-    // 跳过灌满后的 `WARMUP` 秒，剩下的做最小二乘。
-    let warm = within(full + WARMUP, f64::INFINITY);
-    let span = end - full - WARMUP;
-    let trend = (span >= 600.0 && warm.len() >= 10).then(|| {
-        let n = warm.len() as f64;
-        let (mt, mf) = (
-            warm.iter().map(|r| r.t).sum::<f64>() / n,
-            warm.iter().map(|r| r.footprint).sum::<f64>() / n,
-        );
-        let sxy: f64 = warm.iter().map(|r| (r.t - mt) * (r.footprint - mf)).sum();
-        let sxx: f64 = warm.iter().map(|r| (r.t - mt).powi(2)).sum();
-        sxy / sxx * span / mf
-    });
-    match trend {
-        Some(g) => report.push(format!(
-            "footprint trend after {:.0} min warm-up    {:+7.1}% over {:.1} min",
-            WARMUP / 60.0,
-            g * 100.0,
-            span / 60.0
-        )),
-        None => report.push(format!(
-            "footprint trend: not judged, less than 10 min after the {:.0} min warm-up",
-            WARMUP / 60.0
-        )),
-    }
-    if lagging * 20 > rows.len() {
-        return Verdict::Invalid("more than 5% of the samples are behind the pace".into());
-    }
-    if end - full < 600.0 {
-        return Verdict::Invalid("less than 10 min after the scrollback filled up".into());
-    }
+    let span = end - from;
+    let n = judged.len() as f64;
+    let (mt, mf) = (
+        judged.iter().map(|r| r.t).sum::<f64>() / n,
+        judged.iter().map(|r| r.footprint).sum::<f64>() / n,
+    );
+    let sxy: f64 = judged.iter().map(|r| (r.t - mt) * (r.footprint - mf)).sum();
+    let sxx: f64 = judged.iter().map(|r| (r.t - mt).powi(2)).sum();
+    let trend = sxy / sxx * span / mf;
+    report.push(format!(
+        "footprint trend                          {:+7.1}% over {:.1} min",
+        trend * 100.0,
+        span / 60.0
+    ));
     let mut fails = Vec::new();
     if k2 > k1 * KERNEL_SLACK {
         fails.push(format!(
@@ -207,18 +234,18 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
     }
     if e2 > e1 * KERNEL_END_SLACK {
         fails.push(format!(
-            "kernel peak grew {:.1}% from full to the end",
+            "kernel peak grew {:.1}% from the start to the end",
             (e2 / e1 - 1.0) * 100.0
         ));
     }
     if f2 > f1 * FOOTPRINT_SLACK {
         fails.push(format!(
-            "footprint peak grew {:.1}% between the halves",
+            "footprint 95th percentile grew {:.1}% between the halves",
             (f2 / f1 - 1.0) * 100.0
         ));
     }
-    if let Some(g) = trend.filter(|&g| g > FOOTPRINT_TREND) {
-        fails.push(format!("footprint trend {:+.1}%", g * 100.0));
+    if trend > FOOTPRINT_TREND {
+        fails.push(format!("footprint trend {:+.1}%", trend * 100.0));
     }
     if fails.is_empty() {
         Verdict::Pass
@@ -226,6 +253,8 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
         Verdict::Fail(fails)
     }
 }
+
+const SPARSE: &str = "more than half of the samples after the warm-up are under memory pressure";
 
 #[cfg(test)]
 mod tests {
@@ -330,18 +359,47 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(clear.verdict(), Verdict::Pass);
-        // 灌满后头 10 分钟 footprint 还在攒（malloc 留着的），之后平：不算泄漏（A 那一轮的形状）。
+        // 灌满后近 20 分钟 footprint 还在攒（malloc 留着的），之后平：不算泄漏（A 那一轮的形状）。
         let warmup = Fake {
-            footprint: |m, f| f * (1.0 + 0.2 * ((m - 10.0) / 10.0).clamp(0.0, 1.0)),
+            footprint: |m, f| f * (1.0 + 0.3 * ((m - 10.0) / 18.0).clamp(0.0, 1.0)),
             ..Fake::default()
         };
         assert_eq!(warmup.verdict(), Verdict::Pass);
+        // 灌得慢，过了 95% 还要涨 6 分钟才到平台（C 那一轮的形状，ac7 的 N6）。
+        let slow = Fake {
+            minutes: 90.0,
+            fill_min: 35.0,
+            ..Fake::default()
+        };
+        assert_eq!(slow.verdict(), Verdict::Pass);
+        // 刚灌满就有 6 分钟压力不正常（ac7 的 N4）。
+        let gap = Fake {
+            minutes: 70.0,
+            pressure: |m| if (8.0..14.0).contains(&m) { 2 } else { 1 },
+            ..Fake::default()
+        };
+        assert_eq!(gap.verdict(), Verdict::Pass);
+        // 单独一个样本 footprint 翻倍、三倍（ac7 的 N7）：比 95 分位，不受影响。
+        let spikes = Fake {
+            footprint: |m, f| {
+                if (m - 50.0).abs() < 1e-9 {
+                    2.0 * f
+                } else if (m - 60.0).abs() < 1e-9 {
+                    3.0 * f
+                } else {
+                    f
+                }
+            },
+            ..Fake::default()
+        };
+        assert_eq!(spikes.verdict(), Verdict::Pass);
     }
 
-    /// 均匀上涨的泄漏：两半的峰值只差一半的涨幅，原来的判据要 footprint 涨到 22%、账目涨到 4% 才抓到。
+    /// 均匀上涨的泄漏：两半的峰值只差一半的涨幅，靠头尾和斜率抓。footprint 的门槛是按正常跑数的噪声定的，
+    /// 60 分钟里要涨 70% 以上才抓得到；80% 时斜率是 +33%，斜率算小一半就抓不到了。
     #[test]
     fn linear_leaks_fail() {
-        for leak in [0.15, 0.22, 0.25] {
+        for leak in [0.8, 1.0] {
             let v = Fake {
                 fp_leak: leak,
                 ..Fake::default()
@@ -349,32 +407,43 @@ mod tests {
             .verdict();
             assert!(fails(&v, "footprint trend"), "footprint +{leak}: {v}");
         }
+        // 内核账目涨 3% 时头尾差 +1.7%。
         for leak in [0.03, 0.04, 0.05] {
             let v = Fake {
                 k_leak: leak,
                 ..Fake::default()
             }
             .verdict();
-            assert!(fails(&v, "from full to the end"), "kernel +{leak}: {v}");
+            assert!(
+                fails(&v, "from the start to the end"),
+                "kernel +{leak}: {v}"
+            );
         }
-        // 一直涨、很晚才过 95%（这里是第 41 分钟）：照样判。
+        // 一直涨、很晚才过 95%（这里是第 67 分钟）：照样判。
         let forever = Fake {
-            fill_min: 61.0,
-            kern: 14.2,
+            minutes: 120.0,
+            fill_min: 121.0,
+            kern: 18.0,
             ..Fake::default()
         }
         .verdict();
-        assert!(fails(&forever, "from full to the end"), "{forever}");
+        assert!(fails(&forever, "from the start to the end"), "{forever}");
     }
 
     #[test]
-    fn step_in_the_second_half_fails() {
+    fn steps_in_the_second_half_fail() {
         let v = Fake {
-            pages: |m, p| if m >= 35.0 { p + 0.05 * 12.0 } else { p },
+            pages: |m, p| if m >= 50.0 { p + 0.05 * 12.0 } else { p },
             ..Fake::default()
         }
         .verdict();
-        assert!(fails(&v, "between the halves"), "{v}");
+        assert!(fails(&v, "kernel peak grew 5.0% between the halves"), "{v}");
+        let v = Fake {
+            footprint: |m, f| if m >= 50.0 { f * 1.4 } else { f },
+            ..Fake::default()
+        }
+        .verdict();
+        assert!(fails(&v, "footprint 95th percentile grew 40.0%"), "{v}");
     }
 
     #[test]
@@ -414,7 +483,22 @@ mod tests {
                     minutes: 15.0,
                     ..Fake::default()
                 },
-                "less than 10 min",
+                "less than 50 min",
+            ),
+            // 灌满以后 41.7 分钟：热身以后只剩 21.7 分钟，footprint 的斜率还判不了。
+            (
+                Fake {
+                    minutes: 50.0,
+                    ..Fake::default()
+                },
+                "less than 50 min",
+            ),
+            (
+                Fake {
+                    pressure: |m| if (30.0..55.0).contains(&m) { 2 } else { 1 },
+                    ..Fake::default()
+                },
+                "more than half of the samples after the warm-up",
             ),
         ];
         for (fake, why) in cases {

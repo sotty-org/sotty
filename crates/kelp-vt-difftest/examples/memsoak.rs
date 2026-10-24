@@ -2,12 +2,12 @@
 //! 每 10 秒记一次 phys_footprint（`docs/design/kelp-vt-memsoak.md` §4）。
 //!
 //! ```text
-//! cargo run --release -p kelp-vt-difftest --example memsoak -- --minutes 60 --out soak.csv
+//! cargo run --release -p kelp-vt-difftest --example memsoak -- --minutes 90 --out soak.csv
 //! cargo run --release -p kelp-vt-difftest --example memsoak -- --emit      # L3：输出写到 stdout
 //! cargo run --release -p kelp-vt-difftest --example memsoak -- --analyze soak.csv   # 判定
 //! ```
 //!
-//! 参数：`--minutes`（默认 60）、`--scrollback-mib`（默认 10，和 app 一样）、`--speed`（节奏的倍数，
+//! 参数：`--minutes`（默认 90：默认负载约 35 分钟灌满，判定要灌满以后 50 分钟）、`--scrollback-mib`（默认 10，和 app 一样）、`--speed`（节奏的倍数，
 //! 默认 1）、`--seed`、`--out`（CSV，默认 `memsoak.csv`）、`--emit`；负载的比例（默认值见
 //! `agent_load::Rates`）：`--frames-per-sec`、`--content-percent`、`--content-bytes`、
 //! `--burst-permille`、`--link-percent`；`--clear-every-min`、`--ed3-every-min`（每隔几分钟 ⌘K、ED 3，
@@ -48,7 +48,7 @@ struct Args {
 
 fn args() -> Args {
     let mut a = Args {
-        minutes: 60.0,
+        minutes: 90.0,
         clear_every_min: 0.0,
         ed3_every_min: 0.0,
         resize_every_min: 1.0,
