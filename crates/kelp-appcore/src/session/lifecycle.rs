@@ -293,7 +293,10 @@ impl Session {
             }
         }
         self.forget_drag_from(win);
+        // 新窗口还没第一次定下网格就没了：等着挪进来的 tab 留在原来的窗口里，不再收起。
+        let waiting = self.windows.get_mut(win).and_then(|ws| ws.seed.take());
         self.windows.remove(win);
+        self.seed_gone(waiting);
         if self.key_window == Some(win) {
             self.key_window = None;
         }
@@ -413,8 +416,9 @@ impl Session {
         }
         match self.window_seeds.remove(&id) {
             Some((seed, at)) if at.elapsed() < SEED_TTL => Some(seed),
-            Some(_) => {
+            Some((seed, _)) => {
                 warn!("window seed {id} expired before its window opened");
+                self.seed_gone(Some(seed));
                 None
             }
             None => {
@@ -427,7 +431,57 @@ impl Session {
     /// 前端没能建出窗口（`kelp_window_new` 在交给 [`Session::attach_window`] 之前就失败了）：
     /// 丢掉它的 seed。
     pub fn drop_seed(&mut self, id: u64) {
-        self.window_seeds.remove(&id);
+        let seed = self.window_seeds.remove(&id).map(|(seed, _)| seed);
+        self.seed_gone(seed);
+    }
+
+    /// 一个 seed 没用上就丢了：是 [`Seed::Tab`] 的话，那个 tab 留在原来的窗口里，不再收起
+    /// （[`Session::leaving_tab`]），原来的窗口重画。
+    fn seed_gone(&mut self, seed: Option<Seed>) {
+        if let Some(Seed::Tab { from, .. }) = seed {
+            self.redraw(from);
+        }
+    }
+
+    /// 前端一直没来建窗口：过了 [`SEED_TTL`] 的 [`Seed::Tab`] 到点丢掉，tab 在原来的窗口里重新
+    /// 露出来（[`Session::tick`] 按 [`Session::seed_expiry`] 醒来）。别的 seed 照旧等下一次登记时
+    /// 再清。
+    pub(super) fn expire_tab_seeds(&mut self, now: Instant) {
+        let expired: Vec<u64> = self
+            .window_seeds
+            .iter()
+            .filter(|(_, (seed, at))| {
+                matches!(seed, Seed::Tab { .. }) && now.duration_since(*at) >= SEED_TTL
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            warn!("window seed {id} expired before its window opened");
+            let seed = self.window_seeds.remove(&id).map(|(seed, _)| seed);
+            self.seed_gone(seed);
+        }
+    }
+
+    /// 最早过期的 [`Seed::Tab`]：到时候要醒来把 tab 露出来。
+    pub(super) fn seed_expiry(&self) -> Option<Instant> {
+        self.window_seeds
+            .values()
+            .filter(|(seed, _)| matches!(seed, Seed::Tab { .. }))
+            .map(|(_, at)| *at + SEED_TTL)
+            .min()
+    }
+
+    /// `ws` 里正等着挪进新窗口的 tab（[`Session::tab_move_to_new_window`]）的位置：seed 还没交给
+    /// 前端建的窗口，或者窗口建了、还没第一次定下网格。这段时间它照样收起（[`Session::torn_tab`]），
+    /// 免得拖动结束以后先展开、挪走时再收起。
+    pub(super) fn leaving_tab(&self, ws: &WindowState) -> Option<usize> {
+        // 过期的由 expire_tab_seeds 到点清掉，这里不再看时间。
+        let registered = self.window_seeds.values().map(|(seed, _)| seed);
+        let attached = self.windows.iter().filter_map(|w| w.seed.as_ref());
+        registered.chain(attached).find_map(|seed| match seed {
+            Seed::Tab { tab, from } if *from == ws.id => ws.tabs.iter().position(|t| t == *tab),
+            _ => None,
+        })
     }
 
     /// `win` 的 tab 拖出窗口、松在所有窗口外面（`kelp_tab_move_to_new_window`）：登记 seed，
@@ -451,6 +505,8 @@ impl Session {
             return;
         }
         self.request_window(Seed::Tab { tab, from: win });
+        // 等新窗口的时候 tab 收起（leaving_tab）。
+        self.redraw(win);
     }
 
     /// `tab` 正等着挪进一个还没建好的新窗口（[`Session::tab_move_to_new_window`]）。
@@ -519,10 +575,13 @@ impl Session {
             return;
         }
         ws.closing = true;
+        // 正在关的窗口不再按 seed 挪 tab（fill_new_window），等着挪进来的 tab 不再收起。
+        let waiting = ws.seed.take();
         let tabs: Vec<TabId> = ws.tabs.iter().collect();
         for tab in tabs {
             self.close_tab(tab);
         }
+        self.seed_gone(waiting);
         let mut quit = None;
         #[cfg(target_os = "macos")]
         if let Some(w) = self.windows.view_mut(win) {

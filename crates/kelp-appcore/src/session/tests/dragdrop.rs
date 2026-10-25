@@ -636,3 +636,101 @@ fn the_strip_scrolls_far_enough_to_show_the_last_gap() {
         Some(12)
     );
 }
+
+/// 松在所有窗口外面：tab 等新窗口第一次定下网格才挪走。这段时间里它照样收起，中间画帧也不
+/// 展开；挪走以后位置没变，不滑也不要帧（复查员 10-25 的推断：原来先展开、挪走后右边的 tab
+/// 多冲一格再滑回来）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_waiting_for_its_new_window_stays_collapsed() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.app.set_can_open_windows(true);
+    h.app.started = true;
+    let [a, b, c] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    tear(&mut h, WIN, 1);
+    h.app.render(WIN);
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving());
+
+    h.app.tab_move_to_new_window(WIN, b);
+    h.app.drag_end(WIN);
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert_eq!(h.tabs(WIN), [a, b, c], "still here until the window opens");
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, Some(1));
+    assert!(!ws(&h.app).tab_slide.moving(), "it does not open up");
+    assert_eq!(take_frames(&h.app), []);
+
+    h.attach(WIN2, 1);
+    assert_eq!(h.tabs(WIN), [a, c]);
+    assert_eq!(h.tabs(WIN2), [b]);
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, None);
+    assert!(!ws(&h.app).tab_slide.moving(), "nothing moved");
+    assert_eq!(take_frames(&h.app), []);
+}
+
+/// 等着挪进新窗口的 tab，新窗口没来：前端报建不了（drop_seed）、新窗口还没定下网格就关了、过了
+/// SEED_TTL 前端也没来建，tab 都在原来的窗口里重新露出来，原来的窗口重画。过期那一刻要定时醒来。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_whose_new_window_never_comes_shows_again() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.app.set_can_open_windows(true);
+    h.app.started = true;
+    let [_, b, _] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+    drain(&mut h.app, |_| {});
+    let hidden = |app: &Session| app.tab_bar_model(ws(app)).hidden;
+
+    take_frames(&h.app);
+    h.app.tab_move_to_new_window(WIN, b);
+    assert_eq!(hidden(&h.app), Some(1));
+    assert_eq!(take_frames(&h.app), [WIN], "it collapses now");
+    h.app.drop_seed(1);
+    assert_eq!(hidden(&h.app), None, "the frontend could not open it");
+    assert_eq!(take_frames(&h.app), [WIN]);
+
+    h.app.tab_move_to_new_window(WIN, b);
+    h.attach_unlaid(WIN2, 2);
+    assert_eq!(hidden(&h.app), Some(1), "attached, not laid out yet");
+    take_frames(&h.app);
+    h.app.close_requested(WIN2);
+    assert_eq!(hidden(&h.app), None, "closed before its first layout");
+    assert!(take_frames(&h.app).contains(&WIN));
+    h.app.detach_window(WIN2);
+
+    // 前端没关就直接释放了还没定下网格的新窗口。
+    h.app.tab_move_to_new_window(WIN, b);
+    h.attach_unlaid(WIN2, 3);
+    assert_eq!(hidden(&h.app), Some(1));
+    take_frames(&h.app);
+    h.app.detach_window(WIN2);
+    assert_eq!(hidden(&h.app), None, "freed before its first layout");
+    assert!(take_frames(&h.app).contains(&WIN));
+
+    // 前端来建窗口时 seed 已经过期了（定时还没来得及清）。
+    h.app.tab_move_to_new_window(WIN, b);
+    let (_, at) = h.app.window_seeds.get_mut(&4).unwrap();
+    *at -= SEED_TTL;
+    take_frames(&h.app);
+    h.attach_unlaid(WIN2, 4);
+    assert_eq!(hidden(&h.app), None, "expired on arrival");
+    assert!(take_frames(&h.app).contains(&WIN));
+    h.app.detach_window(WIN2);
+
+    h.app.tab_move_to_new_window(WIN, b);
+    assert_eq!(hidden(&h.app), Some(1));
+    let due = h.app.seed_expiry().expect("a wakeup when it expires");
+    assert!(h.app.timers().is_some_and(|t| t <= due));
+    take_frames(&h.app);
+    h.app.tick(due);
+    assert_eq!(h.app.seed_expiry(), None);
+    assert_eq!(hidden(&h.app), None, "expired");
+    assert_eq!(take_frames(&h.app), [WIN]);
+}

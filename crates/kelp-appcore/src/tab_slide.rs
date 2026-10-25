@@ -64,9 +64,12 @@ impl TabSlide {
                     let (_, from) = self.drawn.iter().find(|(d, _)| d == id)?;
                     Some((*id, diff(*from, t.tab)))
                 })
+                .filter(|(_, off)| *off != [0.0; 4])
                 .collect();
             let plus = self.plus.map_or([0.0; 4], |p| diff(p, target.plus));
-            self.moving = Some(Moving {
+            // 排法变了、画的位置却没变（挪走的 tab 本来就收起着）：不滑，不要帧。
+            let still = offsets.is_empty() && plus == [0.0; 4];
+            self.moving = (!still).then_some(Moving {
                 start: now,
                 offsets,
                 plus,
@@ -305,5 +308,33 @@ mod tests {
         );
         assert_eq!(s.frame(at, &id, &wide, None, true, t0), wide);
         assert!(!s.moving(), "a resize is not a new arrangement");
+    }
+
+    /// 排法变了、每个 tab 画的位置都没变（收起的 tab 挪走了）：不滑，不要帧。
+    #[test]
+    fn a_change_that_moves_nothing_does_not_slide() {
+        let mut s = TabSlide::default();
+        let t0 = Instant::now();
+        let id = ids(3);
+        let opening = Opening {
+            count: 3,
+            out: Some(1),
+            gap: None,
+        };
+        let out = Arrangement {
+            out: Some(id[1]),
+            ..Default::default()
+        };
+        let collapsed = open_up(&row(2), opening);
+        s.frame(out, &id, &collapsed, None, true, t0);
+        s.rewind(DURATION);
+        s.frame(out, &id, &collapsed, None, true, t0);
+        let left = [id[0], id[2]];
+        let after = row(2);
+        assert_eq!(
+            s.frame(Arrangement::default(), &left, &after, None, true, t0),
+            after
+        );
+        assert!(!s.moving());
     }
 }

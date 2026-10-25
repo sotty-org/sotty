@@ -477,6 +477,7 @@ impl Session {
             self.run_bench(now);
         }
         self.paste_dropped();
+        self.expire_tab_seeds(now);
         // agent 的定时事情（融合窗口结束、补探测）不受窗口遮挡影响，单独排。
         if let Some(due) = self.agent_wake_at.filter(|&t| t <= now) {
             self.agent_timers(due, now);
