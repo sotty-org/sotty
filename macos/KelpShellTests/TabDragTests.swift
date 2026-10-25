@@ -104,47 +104,55 @@ final class TabDragTests: XCTestCase {
 
     // MARK: 拖动图像
 
-    /// 开会话时拖动图像放在哪：有缩略图时中心在指针下面（tab、pane 都是）；没有时 tab 用标题图，中心
-    /// 对着被拖的 tab 现在画的地方。开了会话记下图像和它相对指针的位置，会话结束时清掉。pane 只用
-    /// 拖动开会话，按下不开。会话换成记录的（DragSeams），窗口不显示。
-    func testDragImagesStartUnderThePointer() throws {
+    /// 开会话时拖动图像放在哪（Drop.swift 的"拖动图像的锚点"）：拖 tab 时指针在图像里的比例位置和它在
+    /// 被拖的 tab 里的一样，缩略图、标题图都是；拖 pane 时指针在图像顶边中间。开了会话记下图像和锚点，
+    /// 会话结束时清掉。pane 只用拖动开会话，按下不开。会话换成记录的（DragSeams），窗口不显示。
+    func testDragImagesKeepThePointerWhereItGrabbed() throws {
         let seams = DragSeams()
         defer { seams.restore() }
         let controller = TerminalWindowController(contentSize: NSSize(width: 400, height: 300), runtime: nil)
         defer { controller.detach() }
         let view = controller.view
+        let pointer = NSPoint(x: 100, y: 200)
         func event(_ type: NSEvent.EventType) throws -> NSEvent {
             try XCTUnwrap(
                 NSEvent.mouseEvent(
-                    with: type, location: view.convert(NSPoint(x: 100, y: 200), to: nil), modifierFlags: [],
-                    timestamp: 0, windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0,
-                    clickCount: 1, pressure: 1))
+                    with: type, location: view.convert(pointer, to: nil), modifierFlags: [], timestamp: 0,
+                    windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                    pressure: 1))
         }
-        let pixels = [UInt8](repeating: 255, count: 4 * 4 * 2)
+        let pixels = [UInt8](repeating: 255, count: 400 * 4 * 300)
         let thumb = try XCTUnwrap(
-            pixels.withUnsafeBufferPointer { DragImage.thumbnail($0.baseAddress, width: 4, height: 2, stride: 16) })
-        func center(_ index: Int) -> NSPoint? {
-            seams.sessions.count > index ? seams.sessions[index].items.first.map {
-                NSPoint(x: $0.draggingFrame.midX, y: $0.draggingFrame.midY)
-            } : nil
+            pixels.withUnsafeBufferPointer {
+                DragImage.thumbnail($0.baseAddress, width: 400, height: 300, stride: 1600)
+            })
+        /// 第 index 个会话里指针在图像里的比例位置（x 从左、y 从下）。
+        func grab(_ index: Int) -> CGPoint? {
+            guard seams.sessions.count > index, let frame = seams.sessions[index].items.first?.draggingFrame
+            else { return nil }
+            return CGPoint(x: (pointer.x - frame.minX) / frame.width, y: (pointer.y - frame.minY) / frame.height)
         }
-        let pointer = NSPoint(x: 100, y: 200)
-        let rect = CGRect(x: 10, y: 0, width: 120, height: 28)
+        // tab 在 x 80–180、y（从上）90–110：指针在左边 20%、中间高度。
+        let top = view.topLeft(pointer)
+        let rect = CGRect(x: top.x - 20, y: top.y - 10, width: 100, height: 20)
 
         seams.current = try event(.leftMouseDragged)
         controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t", thumb: thumb))
-        XCTAssertEqual(center(0), pointer, "a thumbnail sits under the pointer")
-        let image = try XCTUnwrap(controller.dragImage)
-        XCTAssertEqual(image.offset, CGSize(width: -image.image.size.width / 2, height: -image.image.size.height / 2))
+        XCTAssertEqual(grab(0), CGPoint(x: 0.2, y: 0.5), "a thumbnail keeps the grab")
+        XCTAssertEqual(
+            seams.sessions.first?.items.first?.draggingFrame.width,
+            CGFloat(thumb.width) / controller.window.backingScaleFactor)
+        XCTAssertEqual(controller.dragImage?.anchor, CGPoint(x: 0.2, y: 0.5))
         controller.sessionEnded(at: .zero, operation: .move)
         XCTAssertNil(controller.dragImage)
 
         controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t"))
-        XCTAssertEqual(center(1), NSPoint(x: rect.midX, y: view.bounds.height - rect.midY), "the title image")
+        XCTAssertEqual(grab(1), CGPoint(x: 0.2, y: 0.5), "so does the title image")
+        XCTAssertEqual(seams.sessions[1].items.first?.draggingFrame.height, 28)
         controller.sessionEnded(at: .zero, operation: .move)
 
         controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
-        XCTAssertEqual(center(2), pointer)
+        XCTAssertEqual(grab(2), CGPoint(x: 0.5, y: 1), "a pane hangs from its top middle")
         XCTAssertNotNil(controller.dragImage)
         controller.sessionEnded(at: .zero, operation: .move)
 
@@ -153,6 +161,19 @@ final class TabDragTests: XCTestCase {
         XCTAssertEqual(seams.sessions.count, 3, "a press does not start a pane session")
         XCTAssertNil(controller.dragImage)
         XCTAssertEqual(seams.opened, 0)
+    }
+
+    /// 锚点夹到 0...1，tab 没有宽高时取中间；frame 让指针落在锚点上。
+    func testAnchorsStayInsideTheImage() {
+        let rect = CGRect(x: 10, y: 20, width: 100, height: 40)
+        XCTAssertEqual(DragImage.anchor(CGPoint(x: 35, y: 30), in: rect), CGPoint(x: 0.25, y: 0.75))
+        XCTAssertEqual(DragImage.anchor(CGPoint(x: -5, y: 90), in: rect), CGPoint(x: 0, y: 0))
+        XCTAssertEqual(DragImage.anchor(CGPoint(x: 500, y: 0), in: rect), CGPoint(x: 1, y: 1))
+        XCTAssertEqual(
+            DragImage.anchor(CGPoint(x: 35, y: 30), in: CGRect(x: 10, y: 20, width: 0, height: 0)),
+            CGPoint(x: 0.5, y: 0.5))
+        let image = DragImage(image: NSImage(size: NSSize(width: 200, height: 100)), anchor: CGPoint(x: 0.25, y: 0.75))
+        XCTAssertEqual(image.frame(at: NSPoint(x: 300, y: 400)), NSRect(x: 250, y: 325, width: 200, height: 100))
     }
 
     // MARK: 新窗口的位置

@@ -140,8 +140,8 @@ extension TerminalWindowController {
     }
 
     /// BEGIN_TAB_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
-    /// NSApp.currentEvent 就是这次拖动。有缩略图时图像的中心在指针下面；没有时是标题图，中心对着
-    /// 被拖的 tab 现在画的地方。开不了会话
+    /// NSApp.currentEvent 就是这次拖动。有缩略图用缩略图，没有时是标题图；指针落在图像里的比例位置
+    /// 和它在被拖的 tab 里的一样（Drop.swift 的"拖动图像的锚点"）。开不了会话
     /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果
     /// 回调里调，被拖的 tab 不再画淡。取消、松在不收的地方时图像不滑回起点：松在 app 外面是开新
     /// 窗口，滑回去再弹出窗口不对；源 tab 收起以后原位也被邻居占了。
@@ -151,18 +151,13 @@ extension TerminalWindowController {
             dragEnd()
             return
         }
-        let image: NSImage
-        let center: NSPoint
-        if let thumb = drag.thumb {
-            image = DragImage.image(thumb, scale: window.backingScaleFactor)
-            center = view.convert(event.locationInWindow, from: nil)
-        } else {
-            image = PaneDrag.image(title: drag.title, width: drag.rect.width)
-            // rect 的原点在左上角，view 不翻转。
-            center = NSPoint(x: drag.rect.midX, y: view.bounds.height - drag.rect.midY)
-        }
+        let image =
+            drag.thumb.map { DragImage.image($0, scale: window.backingScaleFactor) }
+            ?? PaneDrag.image(title: drag.title, width: drag.rect.width)
+        let pointer = view.topLeft(view.convert(event.locationInWindow, from: nil))
+        let anchor = DragImage.anchor(pointer, in: drag.rect)
         let writer = TabDrag.pasteboardItem(drag.tab)
-        guard beginSession(writer, image: image, center: center, event: event, slidesBack: false) else {
+        guard beginSession(writer, DragImage(image: image, anchor: anchor), event: event, slidesBack: false) else {
             dragEnd()
             return
         }

@@ -397,7 +397,8 @@ final class TerminalViewTests: XCTestCase {
         let source = TerminalWindowController(contentSize: NSSize(width: 200, height: 100), runtime: nil)
         defer { source.detach() }
         let image = NSImage(size: NSSize(width: 40, height: 20))
-        source.dragImage = DragImage(image: image, offset: CGSize(width: -20, height: -5))
+        // 指针在图像左边一半、下边 1/4 的地方。
+        source.dragImage = DragImage(image: image, anchor: CGPoint(x: 0.5, y: 0.25))
         let drag = Drag(board, at: NSPoint(x: 30, y: 260), source: source)
         let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(7))
         item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)

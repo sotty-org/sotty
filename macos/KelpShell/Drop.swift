@@ -119,8 +119,12 @@ extension TerminalView {
         return window?.attachedSheet == nil && DropContent.accepts(sender.draggingPasteboard) ? .copy : []
     }
 
-    /// 藏起或放回拖动图像，变了才改。放回用源窗口记下的图像（DragImage），和指针的相对位置不变。
-    /// 源窗口没记着图像时不藏：藏了就放不回去。
+    /// 拖动图像的锚点（kelp-10 定，2026-10-25）：指针落在图像里的比例位置，开会话时定下，之后不变。
+    /// 拖 tab 时是指针在被拖的 tab 里的比例位置（手抓在 tab 左边 20%、中间高度，就落在图像左边 20%、
+    /// 中间高度）；拖 pane 时是顶边中间（抓手的位置）。开会话时带了缩略图、先用标题图后来换成缩略图，
+    /// 都按这一条放：换图只变大小，指针在图像里的位置不跳。放回藏起的图像也一样（DragImage.frame）。
+    ///
+    /// 藏起或放回拖动图像，变了才改。放回用源窗口记下的图像。源窗口没记着图像时不藏：藏了就放不回去。
     private func hideDragImage(_ hide: Bool, _ sender: NSDraggingInfo) {
         guard hide != dragImageHidden,
             let original = (sender.draggingSource as? TerminalWindowController)?.dragImage
@@ -133,8 +137,7 @@ extension TerminalView {
                 // 没有图像的一项（NSDraggingItem.h 的 imageComponentsProvider）。
                 item.imageComponentsProvider = nil
             } else {
-                let origin = NSPoint(x: at.x + original.offset.width, y: at.y + original.offset.height)
-                item.setDraggingFrame(NSRect(origin: origin, size: original.image.size), contents: original.image)
+                item.setDraggingFrame(original.frame(at: at), contents: original.image)
             }
         }
         dragImageHidden = hide

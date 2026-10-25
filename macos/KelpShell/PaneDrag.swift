@@ -82,8 +82,31 @@ struct PaneDrag: Equatable {
 /// （KELP_DROP_HIDE_IMAGE），离开 tab 条时照这个放回去（Drop.swift）。
 struct DragImage {
     var image: NSImage
-    /// 图像左下角相对指针的位置，pt，view 的坐标（不翻转）。
-    var offset: CGSize
+    /// 指针落在图像的哪个比例位置：x 从左边、y 从下边算，0...1（规则见 Drop.swift 的"拖动图像的锚点"）。
+    var anchor: CGPoint
+
+    /// 指针在 pointer（view 的坐标，不翻转）时图像的 frame：指针落在图像的 anchor 比例位置上。
+    func frame(at pointer: NSPoint) -> NSRect {
+        let size = image.size
+        return NSRect(
+            x: pointer.x - anchor.x * size.width, y: pointer.y - anchor.y * size.height, width: size.width,
+            height: size.height)
+    }
+
+    /// 拖 tab 的锚点：指针在被拖的 tab 里的比例位置。rect 是 kelp.h 的坐标（pt，原点在左上角），
+    /// top 是指针换成同一坐标系的位置；夹到 0...1，tab 没有宽高时取中间。
+    static func anchor(_ top: CGPoint, in rect: CGRect) -> CGPoint {
+        func fraction(_ v: CGFloat, _ start: CGFloat, _ length: CGFloat) -> CGFloat {
+            length > 0 ? min(max((v - start) / length, 0), 1) : 0.5
+        }
+        // y 换成从下边算。
+        return CGPoint(
+            x: fraction(top.x, rect.minX, rect.width), y: 1 - fraction(top.y, rect.minY, rect.height))
+    }
+
+    /// 拖 pane 的锚点：顶边中间，和抓手在 pane 上的位置一样。拖出窗口时指针已经不在 pane 的矩形里，
+    /// 按比例算没有意义。
+    static let paneAnchor = CGPoint(x: 0.5, y: 1)
 
     /// kelp.h 的缩略图拷成 CGImage：按 R、G、B、A 四个字节排，不透明，sRGB（和窗口 layer 一样）。
     /// 指针只在效果回调期间有效，这里整块拷走。NULL、宽高是 0、一行的字节数不够时 nil。
@@ -217,27 +240,22 @@ extension TerminalWindowController: NSDraggingSource {
             dragEnd()
             return
         }
-        let at = view.convert(event.locationInWindow, from: nil)
         let image = drag.image(scale: window.backingScaleFactor)
-        if beginSession(drag.pasteboardItem, image: image, center: at, event: event, slidesBack: true) {
+        let dragImage = DragImage(image: image, anchor: DragImage.paneAnchor)
+        if beginSession(drag.pasteboardItem, dragImage, event: event, slidesBack: true) {
             runtime?.dragSource = self
         } else {
             dragEnd()
         }
     }
 
-    /// 开拖动会话：图像的中心在 center（view 的坐标），开了就记下图像（dragImage）。
-    func beginSession(
-        _ writer: NSPasteboardItem, image: NSImage, center: NSPoint, event: NSEvent, slidesBack: Bool
-    ) -> Bool {
-        let frame = NSRect(
-            x: center.x - image.size.width / 2, y: center.y - image.size.height / 2,
-            width: image.size.width, height: image.size.height)
+    /// 开拖动会话：指针落在图像的锚点上，开了就记下图像（dragImage）。
+    func beginSession(_ writer: NSPasteboardItem, _ image: DragImage, event: NSEvent, slidesBack: Bool) -> Bool {
         let item = NSDraggingItem(pasteboardWriter: writer)
-        item.setDraggingFrame(frame, contents: image)
+        let pointer = view.convert(event.locationInWindow, from: nil)
+        item.setDraggingFrame(image.frame(at: pointer), contents: image.image)
         guard Self.beginDraggingSession(view, [item], event, self, slidesBack) else { return false }
-        let at = view.convert(event.locationInWindow, from: nil)
-        dragImage = DragImage(image: image, offset: CGSize(width: frame.minX - at.x, height: frame.minY - at.y))
+        dragImage = image
         return true
     }
 }
