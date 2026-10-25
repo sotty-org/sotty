@@ -846,8 +846,9 @@ void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
 void kelp_tab_move_to_window(kelp_window_t win, uint64_t tab, size_t index);
 /* tab 拖出窗口、松在所有终端窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
  * 发 NEW_WINDOW（data.id 是 seed），Swift 照常排到下一轮 run loop 建窗口、把 seed 传回。
- * tab 在新窗口第一次定下网格之前一直留在 win 里（照常显示、照常能用），那时挪过去，成为新窗口
- * 唯一的 tab；win 空了发 CLOSE_WINDOW。这期间 tab 被关掉或者被挪出了 win，新窗口就开一个
+ * tab 在新窗口第一次定下网格之前一直留在 win 里（还在 TABS_CHANGED 的列表里，tab 条上照拖动时
+ * 那样收起），那时挪过去，成为新窗口唯一的 tab；win 空了发 CLOSE_WINDOW。新窗口没来（建不了、
+ * 定下网格之前就关了、10 s 内没来建）时 tab 在 win 的 tab 条上重新露出来。这期间 tab 被关掉或者被挪出了 win，新窗口就开一个
  * 工作目录在主目录的 tab。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win 里；win 正在
  * 关；tab 是 win 唯一的 tab（窗口也不跟着动）；这个 tab 已经有一个还没建出来的新窗口在等。 */
 void kelp_tab_move_to_new_window(kelp_window_t win, uint64_t tab);

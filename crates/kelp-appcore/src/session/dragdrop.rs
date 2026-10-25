@@ -234,17 +234,19 @@ impl Session {
         true
     }
 
-    /// 从这个窗口拖出去的 tab 的位置：系统拖动的是 `ws` 里的一个 tab 时。它原位收起，只有它
-    /// 一个时画淡（[`WindowState::opening`]）。
+    /// 从这个窗口拖出去的 tab 的位置：系统拖动的是 `ws` 里的一个 tab 时，或者它松在了所有窗口
+    /// 外面、正等着挪进新窗口时（[`Session::leaving_tab`]）。它原位收起，只有它一个时画淡
+    /// （[`WindowState::opening`]）。
     pub(super) fn torn_tab(&self, ws: &WindowState) -> Option<usize> {
-        match self.system_drag {
+        let dragged = match self.system_drag {
             Some(SystemDrag {
                 source,
                 item: Dragged::Tab(tab),
                 ..
             }) if source == ws.id => ws.tabs.iter().position(|t| t == tab),
             _ => None,
-        }
+        };
+        dragged.or_else(|| self.leaving_tab(ws))
     }
 
     /// 自动滚动走一步：指针在 `at`（逻辑 pt）时按 [`crate::tabdrag::edge_speed`] 和距上一步的
