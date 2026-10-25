@@ -316,6 +316,8 @@ struct View {
     /// 和外层 [`WindowState::id`] 相同，推窗口效果时用。
     id: WindowId,
     renderer: Renderer,
+    /// 渲染器用的 GPU 设备，拖动缩略图的离屏渲染器共用它（[`crate::thumbnail`]）。
+    gpu_ctx: Arc<GpuContext>,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
     grid: GridState,
     /// 上次发给前端的 tab 列表（[`Session::sync_native_chrome`]）。
@@ -808,6 +810,8 @@ pub struct Session {
     /// 系统拖动会话里正在拖的 tab 或 pane（BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 起，到
     /// [`Session::drag_end`] 为止）。
     system_drag: Option<SystemDrag>,
+    /// 被拖的 tab 或 pane 的缩略图（拖动图像），过了阈值就在后台画，拖出窗口时取。
+    thumbs: crate::thumbnail::Thumbnailer<Dragged>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -984,6 +988,7 @@ impl Session {
             inline_edit_id: 0,
             context_target: None,
             system_drag: None,
+            thumbs: Default::default(),
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]

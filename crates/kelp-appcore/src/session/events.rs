@@ -212,6 +212,7 @@ impl Session {
             if let Some(ws) = self.windows.get_mut(win) {
                 ws.tab_drag = None;
             }
+            self.sync_thumbnail();
             self.end_sidebar_drag(win, false);
             let held = self
                 .windows

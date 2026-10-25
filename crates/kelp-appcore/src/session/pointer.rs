@@ -33,6 +33,7 @@ impl Session {
             let (x, y) = Self::logical(w, pos);
             if drag.moved(x, y) {
                 w.tab_hover = None;
+                self.sync_thumbnail();
                 if !self.tear_tab(win) {
                     let at = self
                         .windows

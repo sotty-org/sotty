@@ -258,6 +258,7 @@ impl Session {
         // 窗口里拖着的 pane 也是这次按下的手势。
         if ws.pane_drag.take().is_some() {
             self.drop_exit(win);
+            self.sync_thumbnail();
         }
         self.end_split_drag(win);
         let Some(ws) = self.windows.get_mut(win) else {
@@ -455,8 +456,9 @@ impl Session {
                 ws.tabs.move_tab(from, to);
             }
         }
+        self.sync_thumbnail();
         // 松开的地方可能悬停在另一个 tab 上。
-        let pointer = ws.pointer;
+        let pointer = self.windows.get(win).and_then(|ws| ws.pointer);
         if let Some(pos) = pointer {
             self.hover(win, pos);
         }

@@ -35,10 +35,11 @@ impl Session {
         render.theme = resolved.theme;
 
         let main_tx = self.main_tx.clone();
+        let gpu_ctx = GpuContext::new()?;
         // SAFETY: 调用方保证 target 活得比 Session 久。
         let renderer = unsafe {
             Renderer::new_unsafe(
-                GpuContext::new()?,
+                gpu_ctx.clone(),
                 target,
                 size,
                 scale,
@@ -73,6 +74,7 @@ impl Session {
         ws.view = Some(View {
             id,
             renderer,
+            gpu_ctx,
             grid: GridState::new(grid, chrome.grid),
             sent_tabs: None,
             chrome,

@@ -217,6 +217,7 @@ impl Session {
             if let Some((drag, _)) = self.windows.get_mut(win).and_then(|w| w.tab_drag.as_mut())
                 && drag.cancel()
             {
+                self.sync_thumbnail();
                 self.redraw(win);
                 return;
             }

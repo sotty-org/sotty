@@ -601,6 +601,7 @@ impl Session {
     /// tab 离开了 `src` 之后（[`Session::detach_tab`]）：空了就关掉窗口，挪走的是活动 tab 就照切换
     /// tab 处理，不然重画。
     fn tab_left(&mut self, src: WindowId, was_active: bool, left: usize) {
+        self.sync_thumbnail();
         if left == 0 {
             self.window_emptied(src);
         } else if was_active {
