@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use objc2_core_foundation::{
@@ -355,13 +355,17 @@ fn nerd_families() -> Arc<[String]> {
 /// 缓存的 Nerd Font 族名和当时的 [`FontStamp`]
 type FamilyCache = Mutex<Option<(FontStamp, Arc<[String]>)>>;
 
-/// `stamp` 和缓存的一样就用缓存，否则调 `scan` 重扫再存。`stamp` 要在扫描之前取：扫描期间字体
+/// `stamp` 和缓存的一样就用缓存，否则调 `scan` 重扫再存。字体目录刚改过（`stamp.settled` 为 false）
+/// 时只扫不存，缓存也不碰。`stamp` 要在扫描之前取：扫描期间字体
 /// 又变了，存进去的是旧的 stamp，下次照样重扫。扫描时不拿锁，两个线程同时没命中就各扫一次。
 fn cached_families(
     cache: &FamilyCache,
     stamp: FontStamp,
     scan: impl FnOnce() -> Vec<String>,
 ) -> Arc<[String]> {
+    if !stamp.settled {
+        return scan().into();
+    }
     if let Some((cached, names)) = &*cache.lock().unwrap()
         && *cached == stamp
     {
@@ -377,24 +381,43 @@ fn cached_families(
 ///   `changes` 加一。【实测】别的进程注册、注销字体时会收到，送在主线程的 run loop 上（主线程不跑
 ///   run loop 就收不到），在哪个线程登记都一样；
 /// - 用户字体目录的修改时间：拷进 `~/Library/Fonts` 这种装法发不发通知【未查】，目录的修改时间
-///   一定会变。
+///   一定会变。目录刚改过时 fontd 可能还没收录新字体，这时扫到的结果不缓存（`settled`，
+///   [`FONT_DIR_SETTLE`]），否则会带着新的修改时间存下不含新字体的结果，之后新开的窗口都找不到它。
 #[derive(Clone, Debug, PartialEq)]
 struct FontStamp {
     changes: u64,
     dirs: Vec<Option<SystemTime>>,
+    /// 每个字体目录都至少 [`FONT_DIR_SETTLE`] 没改过了
+    settled: bool,
 }
+
+/// 字体目录改过以后多久之内不缓存扫描结果。fontd 收录拷进来的字体要多久【未查】，取 10 s 留余量；
+/// 代价只是装字体后 10 s 内新建的字体后端各扫一次，和缓存之前一样。
+const FONT_DIR_SETTLE: Duration = Duration::from_secs(10);
 
 /// 字体变更通知来过几次
 static FONT_CHANGES: AtomicU64 = AtomicU64::new(0);
 
 impl FontStamp {
     fn now(dirs: &[PathBuf]) -> FontStamp {
+        FontStamp::at(dirs, SystemTime::now())
+    }
+
+    /// `now` 是现在的时刻（测试注入）
+    fn at(dirs: &[PathBuf], now: SystemTime) -> FontStamp {
+        let dirs: Vec<Option<SystemTime>> = dirs
+            .iter()
+            .map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok())
+            .collect();
+        // 修改时间在现在之后（系统时钟往回调过）也当作刚改过
+        let settled = dirs.iter().flatten().all(|&modified| {
+            now.duration_since(modified)
+                .is_ok_and(|age| age >= FONT_DIR_SETTLE)
+        });
         FontStamp {
             changes: FONT_CHANGES.load(Ordering::Acquire),
-            dirs: dirs
-                .iter()
-                .map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok())
-                .collect(),
+            dirs,
+            settled,
         }
     }
 }
@@ -1194,7 +1217,53 @@ mod tests {
         FontStamp {
             changes,
             dirs: Vec::new(),
+            settled: true,
         }
+    }
+
+    /// 字体目录刚改过：每次都扫，结果不进缓存；稳定下来以后照常缓存
+    #[test]
+    fn a_font_dir_changed_moments_ago_is_not_cached() {
+        let cache = Mutex::new(None);
+        let scans = std::cell::Cell::new(0);
+        let scan = || {
+            scans.set(scans.get() + 1);
+            vec![format!("Scan {} NF", scans.get())]
+        };
+        let fresh = FontStamp {
+            settled: false,
+            ..stamp(0)
+        };
+        assert_eq!(
+            &*cached_families(&cache, fresh.clone(), scan),
+            ["Scan 1 NF"]
+        );
+        assert_eq!(&*cached_families(&cache, fresh, scan), ["Scan 2 NF"]);
+        assert!(cache.lock().unwrap().is_none(), "刚改过的结果进了缓存");
+        assert_eq!(&*cached_families(&cache, stamp(0), scan), ["Scan 3 NF"]);
+        assert_eq!(&*cached_families(&cache, stamp(0), scan), ["Scan 3 NF"]);
+    }
+
+    /// 目录改过不到 FONT_DIR_SETTLE 不算稳定，修改时间在将来也不算；没有这个目录算稳定
+    #[test]
+    fn a_font_stamp_settles_once_the_dirs_stop_changing() {
+        let dir = std::env::temp_dir().join(format!("kelp-font-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dirs = std::slice::from_ref(&dir);
+        let now = SystemTime::now();
+        assert!(FontStamp::at(dirs, now).settled, "没有这个目录也不稳定");
+        std::fs::create_dir(&dir).unwrap();
+        let modified = std::fs::metadata(&dir).unwrap().modified().unwrap();
+        let second = Duration::from_secs(1);
+        let at = |t| FontStamp::at(dirs, t).settled;
+        let results = (
+            at(modified + second),
+            at(modified + FONT_DIR_SETTLE - second),
+            at(modified + FONT_DIR_SETTLE),
+            at(modified - second),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(results, (false, false, true, false));
     }
 
     /// 字体没变就用缓存的族名，不再枚举；stamp 变了重扫
@@ -1217,6 +1286,7 @@ mod tests {
     /// 真的进程级缓存：字体没变时两次拿到的是同一份；CoreText 发字体变更通知以后重扫。
     /// 别的测试建字体时后台线程也在调 `nerd_families`，没变时它们不会换掉缓存，只有它们在
     /// 第一次存进去之前就开始扫才会换一次，所以"同一份"多试几次。
+    /// 用的是本机真的字体目录：`~/Library/Fonts` 10 s 内刚改过时不缓存，"同一份"那句会失败。
     #[test]
     fn a_font_change_notification_rescans_the_nerd_families() {
         let same = (0..5).any(|_| {
@@ -1257,7 +1327,10 @@ mod tests {
         let added = FontStamp::now(std::slice::from_ref(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_ne!(empty, added, "放进字体文件以后 stamp 不变");
-        assert!(font_dirs().iter().any(|d| d.ends_with("Library/Fonts")));
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let dirs = font_dirs();
+        assert!(dirs.contains(&home.join("Library/Fonts")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/Library/Fonts")), "{dirs:?}");
     }
 
     /// 主字体和回退列表都没有的私用区码点，从自动探测到的 Nerd Font 里找（只探测一次）

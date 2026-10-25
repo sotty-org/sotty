@@ -160,7 +160,12 @@ pub struct CellMetrics {
     - 【实测，release】枚举已安装的字体族（本机 207 个）再加载字体要 10–15 ms，放在渲染线程上会卡一帧。所以建字体时就在后台线程（kelp-font-scan）探测并加载好，渲染线程第一次遇到私用区码点时只取结果，约 80 µs。
     - 如果第一次遇到私用区码点时后台还没扫完（建字体后十几毫秒以内），渲染线程会持着字体状态锁等它扫完，最多约 15 ms，只发生一次。【决定，kelp-31】没有改成"先画缺字方框、扫完再重画"：字形缓存会记住方框，扫完还得专门让这些字失效重画；而扫描在建字体时就开始了，实际遇到第一个图标时通常早已扫完。
     - 族名有进程级缓存（2026-10-25，`font/coretext.rs` 的 `nerd_families`）：每建一次字体后端（新窗口、拖 tab 的缩略图、`set_font`）都要经 fontd 枚举一遍已安装的字体族，不值。命中缓存时后台线程只加载字体。【实测，release，KELP_LOCK_ALL，3 轮，每轮 30 次，下面是各轮 p50】建好字体马上查 U+F07C（拖出来的新窗口第一帧、缩略图里就有图标时是这样）：等待 7.6–7.8 ms → 0.55–0.57 ms，进程 CPU 1.6–1.7 → 0.34–0.36 ms。进程里第一次没有缓存，照旧约 11 ms。fontd 那边省了多少没量。
-    - 缓存什么时候作废：CoreText 发了字体变更通知（`kCTFontManagerRegisteredFontsChangedNotification`），或者 `~/Library/Fonts`、`/Library/Fonts` 的修改时间变了，下次就重扫。所以运行中装上的 Nerd Font，新开的窗口照样找得到；已经开着的窗口不变，和以前一样。【实测】别的进程注册、注销字体时会收到通知，通知送在主线程的 run loop 上，在哪个线程登记都一样。拷进 `~/Library/Fonts` 这种装法会不会发通知【未查】，靠目录的修改时间兜住。
+    - 缓存什么时候作废：CoreText 发了字体变更通知（`kCTFontManagerRegisteredFontsChangedNotification`），或者 `~/Library/Fonts`、`/Library/Fonts` 的修改时间变了，下次就重扫。所以运行中装上的 Nerd Font，新开的窗口照样找得到；已经开着的窗口不变，和以前一样。【实测】别的进程注册、注销字体时会收到通知，通知送在主线程的 run loop 上，在哪个线程登记都一样。拷进 `~/Library/Fonts` 这种装法会不会发通知【未查】，靠目录的修改时间兜住。目录改过不到 10 s 时扫到的结果不缓存（fontd 可能还没收录新字体，【推断】，kelp-10 复查提出）：不这样的话，拷字体进去、fontd 收录之前又开了一个窗口，就会带着新的修改时间存下不含新字体的结果，之后新开的窗口都找不到它。fontd 收录要多久【未查】，10 s 是留的余量。
+    - 手动验证（交给用户）：
+      1. Kelp 开着，配置里的主字体和回退列表都不是 Nerd Font（默认的 Menlo 就行）。先开一个窗口，跑 `printf '\uf07c\n'`，看到的应该是缺字方框；
+      2. 用 Font Book 装一个没装过的 Nerd Font（例如 Symbols Nerd Font Mono），装好后 ⌘N 新开一个窗口，再跑一次：显示文件夹图标。之前开着的那个窗口照旧是方框，这是预期行为；
+      3. 在 Font Book 里删掉它，再拿同一个字体文件换一种装法：在 Finder 里直接拷进 `~/Library/Fonts`。拷完马上 ⌘N 新开一个窗口跑一次，等 15 秒再开一个窗口跑一次。记下两次各显示了什么；15 秒后那次应该显示图标；
+      4. 验证完删掉这个字体。
   - Nerd Font 图标宽度约束（`font/constraint.rs`，移植 Ghostty `Glyph.zig` 的 `RenderOptions.Constraint`，MIT）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格空着（空格、U+2002、空格子）、而且前一格不是图标时按 2 格请求字形，否则 1 格（规则移植 Ghostty `renderer/cell.zig` 的 `constraintWidth`；前一格是 powerline、框线这类图形元素不算图标）。前一格的规则让连着的几个图标宽度一致：复查员实测没有这条时 "II " 第一个图标占 0..14、第二个占 14..34；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
     - 只移植了算法，没有移植 Ghostty 按码点生成的约束表：那张表是构建时从 Nerd Fonts 的 font-patcher 脚本（要下载后 eval）和 Symbols Nerd Font（OFL）量出来的。所有图标统一用一条约束，和 font-patcher 对大多数图标集的设置一致；个别本该拉伸贴边的图标（例如 powerline extra 的火焰）会按普通图标处理。
 - 缓存两级：
