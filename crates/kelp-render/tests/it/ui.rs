@@ -501,6 +501,55 @@ fn check_icon_is_a_tick_at_1x_and_2x() {
     }
 }
 
+/// 放大和还原：两个斜箭头在右上、左下，关于中心对称。放大的箭头头在外角，还原的在中心旁边：
+/// 右上象限里墨点沿对角线的平均位置偏向箭头头，两个图标正好相反。
+#[test]
+fn zoom_icons_point_out_and_in_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Expand, Icon::Collapse]);
+        let name = format!("zoom_icons_{scale}x.png");
+        save_sized(&name, w, &img);
+        golden(&name, w, img.len() / 4 / w, &img);
+        let bg = RenderConfig::default().theme.ui.tab_bar_bg;
+        let inked = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            let p = [img[i], img[i + 1], img[i + 2]];
+            p.iter()
+                .zip([bg.r, bg.g, bg.b])
+                .any(|(a, b)| a.abs_diff(b) > 24)
+        };
+        for (&[x0, y0, iw, ih], icon) in rects.iter().zip(["Expand", "Collapse"]) {
+            let at = |x: usize, y: usize| inked(x0 + x, y0 + y);
+            let (cx, cy) = (iw / 2, ih / 2);
+            for y in 0..ih {
+                for x in 0..iw {
+                    let mirror = at(iw - 1 - x, ih - 1 - y);
+                    assert_eq!(at(x, y), mirror, "{scale}x {icon} 在 ({x}, {y}) 不中心对称");
+                    if (x < cx) == (y < cy) {
+                        assert!(!at(x, y), "{scale}x {icon} 左上或右下有墨迹: ({x}, {y})");
+                    }
+                }
+            }
+            // 右上象限里每个墨点沿对角线离中心多远：箭头头那一端墨多，平均值偏向头
+            let t: Vec<f32> = (0..cy)
+                .flat_map(|y| (cx..iw).map(move |x| (x, y)))
+                .filter(|&(x, y)| at(x, y))
+                .map(|(x, y)| (x - cx) as f32 + (cy - 1 - y) as f32)
+                .collect();
+            let (lo, hi) = t
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+            let mean = t.iter().sum::<f32>() / t.len() as f32;
+            let outward = icon == "Expand";
+            assert_eq!(
+                mean > (lo + hi) / 2.0,
+                outward,
+                "{scale}x {icon} 墨点离中心 {lo}–{hi}，平均 {mean}"
+            );
+        }
+    }
+}
+
 fn save_sized(name: &str, w: usize, img: &[u8]) {
     let Some(dir) = std::env::var_os("KELP_SCREENSHOT_DIR") else {
         return;

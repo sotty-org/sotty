@@ -42,6 +42,8 @@ const CLOSE: u32 = 7u;
 const PLUS: u32 = 8u;
 const CHEVRON: u32 = 9u;
 const CHECK: u32 = 10u;
+const EXPAND: u32 = 11u;
+const COLLAPSE: u32 = 12u;
 const TAU: f32 = 6.2831853;
 
 @vertex
@@ -85,6 +87,14 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 // 凸三角形（顶点按屏幕坐标顺时针排列）：三条边外法线方向的有向距离取最大值。
 // 边附近和内部是精确距离，顶点外侧略小于真实距离，对 1–2 像素的抗锯齿没有影响。
+// 从 tail 到 tip 的箭杆，加上 tip 处两条沿 -dir.x、-dir.y 方向、长 h 的箭头边（斜 45° 的箭头）
+fn sd_diag_arrow(p: vec2<f32>, tail: vec2<f32>, tip: vec2<f32>, h: f32) -> f32 {
+    let back = sign(tail - tip) * h;
+    let shaft = sd_segment(p, tail, tip);
+    let arms = min(sd_segment(p, tip, tip + vec2<f32>(back.x, 0.0)), sd_segment(p, tip, tip + vec2<f32>(0.0, back.y)));
+    return min(shaft, arms);
+}
+
 fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
     let n0 = normalize(vec2<f32>(p1.y - p0.y, p0.x - p1.x));
     let n1 = normalize(vec2<f32>(p2.y - p1.y, p1.x - p2.x));
@@ -159,6 +169,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let b = vec2<f32>(-k * 0.3, k * 0.7);
         let c = vec2<f32>(k, -k * 0.65);
         d = min(sd_segment(q, a, b), sd_segment(q, b, c));
+    } else if (kind == EXPAND) {
+        // y 向下：右上是 (k, -k)。两个箭头关于中心对称，中间留一段空
+        let g = k * 0.2;
+        let h = k * 0.6;
+        d = min(sd_diag_arrow(q, vec2<f32>(g, -g), vec2<f32>(k, -k), h), sd_diag_arrow(q, vec2<f32>(-g, g), vec2<f32>(-k, k), h));
+    } else if (kind == COLLAPSE) {
+        // 箭头尖在中心两侧，要比线宽离得远，两个箭头才不粘在一起
+        let g = max(k * 0.25, sw);
+        let h = k * 0.6;
+        d = min(sd_diag_arrow(q, vec2<f32>(k, -k), vec2<f32>(g, -g), h), sd_diag_arrow(q, vec2<f32>(-k, k), vec2<f32>(-g, g), h));
     }
     return premul(in.color, cov(d - sw * 0.5));
 }
