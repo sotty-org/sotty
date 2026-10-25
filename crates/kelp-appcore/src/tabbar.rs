@@ -59,8 +59,6 @@ const TAB_RADIUS: f32 = 6.0;
 const SLOT_LINE: f32 = 1.0;
 const SLOT_DASH: f32 = 4.0;
 const SLOT_GAP: f32 = 3.0;
-/// 拖放经过 tab 栏时的插入线有多粗（逻辑 pt）。
-const INSERT_LINE: f32 = 2.0;
 /// 拖放经过侧栏折叠了的窗口时，沿内容区的边画的框有多粗、圆角多大（逻辑 pt）。
 const DROP_FRAME: f32 = 3.0;
 const DROP_FRAME_RADIUS: f32 = 10.0;
@@ -155,12 +153,14 @@ pub struct TabBarModel {
     pub hovered: Option<Hit>,
     /// 正在拖动的 tab（`tabdrag`）：最后画，盖在让位的 tab 上面。
     pub dragging: Option<usize>,
-    /// 拖动时松手会落到的那一格（没让位时的 tab 矩形），画一个虚线框。
+    /// 松手会落到的那一格（栏里排序时是没让位时的 tab 矩形，系统拖动经过时是让出的空位），画一个
+    /// 虚线框。
     pub drop_slot: Option<Rect>,
-    /// 被拖出 tab 栏、正在系统拖动会话里的 tab（kelp.h 的 BEGIN_TAB_DRAG）：留在原位，画淡。
+    /// 被拖出 tab 栏、正在系统拖动会话里的 tab（kelp.h 的 BEGIN_TAB_DRAG），窗口里只有它一个时：
+    /// 留在原位，画淡。
     pub faded: Option<usize>,
-    /// 拖放经过 tab 栏时松手会插到第几格（[`crate::tabdrag::insertion`]），画一条强调色的线。
-    pub insertion: Option<usize>,
+    /// 同上，窗口里还有别的 tab 时：原位收起，不画（[`crate::tabdrag::open_up`]）。
+    pub hidden: Option<usize>,
     /// 拖放经过侧栏折叠了的窗口：沿这个矩形（整个内容区）画一圈强调色的框。
     pub drop_frame: Option<Rect>,
     /// 正在拖分隔条：分隔线一直高亮，指针离开分隔条也一样。
@@ -451,7 +451,7 @@ pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scrol
 
 /// 一个 tab 里各部分的位置：标题从左边内边距开始，右边是关闭按钮，状态图标在关闭按钮
 /// 左边。横排和竖排一样。
-fn tab_rects(tab: Rect) -> TabRects {
+pub(crate) fn tab_rects(tab: Rect) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
     let close = Rect::new(
         tab.x + tab.w - PAD_X - CLOSE,
@@ -582,21 +582,6 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             },
         );
     }
-}
-
-/// 插入线画在哪：第 `index` 个 tab 的前缘（`index` 是 tab 数时是最后一个的后缘），横排是一条
-/// 竖线、竖排是一条横线，和 tab 的底色一样长。没有 tab 时为 None。
-pub fn insertion_line(layout: &Layout, index: usize) -> Option<Rect> {
-    let last = layout.tabs.len().checked_sub(1)?;
-    let t = layout.tabs[index.min(last)].tab;
-    let bg = tab_background(layout, t);
-    Some(if layout.vertical {
-        let y = if index > last { t.y + t.h } else { t.y };
-        Rect::new(bg.x, y - INSERT_LINE / 2.0, bg.w, INSERT_LINE)
-    } else {
-        let x = if index > last { t.x + t.w } else { t.x };
-        Rect::new(x - INSERT_LINE / 2.0, bg.y, INSERT_LINE, bg.h)
-    })
 }
 
 /// tab 栏、侧栏和它们的按钮。
@@ -807,7 +792,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     }
     let count = model.tabs.len().min(layout.tabs.len());
     let order = (0..count)
-        .filter(|&i| Some(i) != model.dragging)
+        .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden)
         .chain(model.dragging.filter(|&i| i < count));
     let dim = faded(colors);
     let base = colors;
@@ -818,6 +803,8 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
         let t = rects.tab;
         let bg = tab_background(layout, t);
+        // 滑动中（[`crate::tab_slide`]）tab 可能比平时窄，里面的东西不画出格子。
+        ui.push_clip(t);
         if active || hovered {
             let fill = if active {
                 colors.tab_active_bg
@@ -911,16 +898,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             );
             ui.icon(inner, Icon::Close, colors.text_dim);
         }
-    }
-    if let Some(line) = model.insertion.and_then(|i| insertion_line(layout, i)) {
-        ui.rect(
-            line,
-            RectStyle {
-                fill: Some(base.accent),
-                border: None,
-                radius: INSERT_LINE / 2.0,
-            },
-        );
+        ui.pop_clip();
     }
     ui.pop_clip();
 }
@@ -1521,7 +1499,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             faded: None,
-            insertion: None,
+            hidden: None,
             drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
@@ -1640,7 +1618,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             faded: None,
-            insertion: None,
+            hidden: None,
             drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
@@ -1768,29 +1746,9 @@ mod tests {
         }
     }
 
-    /// 插入线在第 index 个 tab 的前缘，index 是 tab 数时在最后一个的后缘；竖排是横线。
-    #[test]
-    fn the_insertion_line_sits_on_tab_edges() {
-        let l = layout(4, 640.0, 0);
-        let (t1, t3) = (l.tabs[1].tab, l.tabs[3].tab);
-        let line = insertion_line(&l, 1).unwrap();
-        assert_eq!(line.x + line.w / 2.0, t1.x);
-        assert_eq!(
-            (line.w, line.y, line.h),
-            (INSERT_LINE, t1.y + TAB_INSET_Y, t1.h - 2.0 * TAB_INSET_Y)
-        );
-        let end = insertion_line(&l, 4).unwrap();
-        assert_eq!(end.x + end.w / 2.0, t3.x + t3.w);
-        assert_eq!(insertion_line(&l, 9), Some(end), "past the end");
-        let c = layout_vertical(Rect::new(0.0, 0.0, 220.0, 640.0), H, 0.0, 3, 0.0);
-        let row = insertion_line(&c, 2).unwrap();
-        assert_eq!(row.y + row.h / 2.0, c.tabs[2].tab.y);
-        assert_eq!(row.h, INSERT_LINE);
-        assert_eq!(insertion_line(&layout(0, 640.0, 0), 0), None);
-    }
-
-    /// 离屏画拖放的提示：插入线、框是强调色；被拖出去的 tab 画淡，标题的墨少三成以上（文字按
-    /// sRGB 混合，不和不透明度成正比），别的 tab 不变。
+    /// 离屏画拖放的提示：框是强调色；被拖出去的 tab 画淡，标题的墨少三成以上（文字按 sRGB 混合，
+    /// 不和不透明度成正比），别的 tab 不变；收起的 tab 不画。滑动中变窄的 tab 里的东西（活动 tab 的
+    /// 关闭按钮）不画出它的格子。
     #[test]
     fn drop_marks_render_offscreen() {
         crate::test_util::with_deadline(
@@ -1829,16 +1787,16 @@ mod tests {
             dragging: None,
             drop_slot: None,
             faded: None,
-            insertion: None,
+            hidden: None,
             drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
         };
         let colors = kelp_render::theme::Theme::dark().ui;
-        let mut render = |model: &TabBarModel| {
+        let mut render = |model: &TabBarModel, l: &Layout| {
             let mut ui = UiList::new(renderer.text_measurer());
-            build(&mut ui, model, &l, &colors);
+            build(&mut ui, model, l, &colors);
             let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
             for _ in 0..200 {
                 let mut frame = renderer.begin_frame();
@@ -1852,7 +1810,7 @@ mod tests {
             assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
             renderer.read_offscreen().unwrap()
         };
-        let (pw, _, plain) = render(&model);
+        let (pw, _, plain) = render(&model, &l);
         let px = |buf: &[u8], x: f32, y: f32| {
             let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
             Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
@@ -1871,23 +1829,47 @@ mod tests {
                 .sum::<u64>()
         };
 
-        model.insertion = Some(2);
-        let (_, _, lined) = render(&model);
-        let (lx, ly) = center(insertion_line(&l, 2).unwrap());
-        assert_ne!(px(&plain, lx, ly), accent);
-        assert_eq!(px(&lined, lx, ly), accent);
+        let (_, _, blank) = render(
+            &TabBarModel {
+                tabs: Vec::new(),
+                ..model.clone()
+            },
+            &l,
+        );
+        model.hidden = Some(1);
+        let (_, _, hidden) = render(&model, &l);
+        let two = l.tabs[1].title_for(false);
+        assert!(ink(&plain, two) > ink(&blank, two));
+        assert_eq!(
+            ink(&hidden, two),
+            ink(&blank, two),
+            "a collapsed tab is not drawn"
+        );
+        let three = l.tabs[2].title_for(false);
+        assert_eq!(ink(&hidden, three), ink(&plain, three));
 
-        model.insertion = None;
+        model.hidden = None;
+        model.active = 1;
+        let (_, _, active) = render(&model, &l);
+        let mut narrow = l.clone();
+        narrow.tabs[1] = tab_rects(Rect::new(l.tabs[1].tab.x, 0.0, 20.0, l.tabs[1].tab.h));
+        let (_, _, narrowed) = render(&model, &narrow);
+        let one = l.tabs[0].tab;
+        assert_eq!(
+            ink(&narrowed, one),
+            ink(&active, one),
+            "the close button stays inside the narrow tab"
+        );
+        model.active = 0;
         model.faded = Some(1);
-        let (_, _, dim) = render(&model);
-        let (two, three) = (l.tabs[1].title_for(false), l.tabs[2].title_for(false));
+        let (_, _, dim) = render(&model, &l);
         let (before, after) = (ink(&plain, two), ink(&dim, two));
         assert!(before > 0 && after * 10 < before * 7, "{before} -> {after}");
         assert_eq!(ink(&dim, three), ink(&plain, three), "only the dragged tab");
 
         model.faded = None;
         model.drop_frame = Some(Rect::new(0.0, 0.0, w, h));
-        let (_, _, framed) = render(&model);
+        let (_, _, framed) = render(&model, &l);
         assert_eq!(px(&framed, DROP_FRAME / 2.0, h / 2.0), accent);
         assert_eq!(px(&framed, w - DROP_FRAME / 2.0, h / 2.0), accent);
         assert_eq!(px(&framed, w / 2.0, h - DROP_FRAME / 2.0), accent);
@@ -1949,7 +1931,7 @@ mod tests {
             dragging: Some(1),
             drop_slot: None,
             faded: None,
-            insertion: None,
+            hidden: None,
             drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
@@ -2063,7 +2045,7 @@ mod tests {
                 dragging: None,
                 drop_slot: None,
                 faded: None,
-                insertion: None,
+                hidden: None,
                 drop_frame: None,
                 resizing_sidebar: false,
                 renaming,
@@ -2159,7 +2141,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             faded: None,
-            insertion: None,
+            hidden: None,
             drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
@@ -2498,7 +2480,7 @@ mod tests {
             dragging: None,
             drop_slot: None,
             faded: None,
-            insertion: None,
+            hidden: None,
             drop_frame: None,
             resizing_sidebar: false,
             renaming: None,

@@ -446,15 +446,20 @@ impl Session {
             debug!("{tab:?} is the only tab in {win:?}; no window opened");
             return;
         }
-        let now = Instant::now();
-        if self.window_seeds.values().any(|(seed, at)| {
-            matches!(seed, Seed::Tab { tab: t, .. } if *t == tab)
-                && now.duration_since(*at) < SEED_TTL
-        }) {
+        if self.opening_window_for(tab) {
             debug!("{tab:?} already has a new window opening; no window opened");
             return;
         }
         self.request_window(Seed::Tab { tab, from: win });
+    }
+
+    /// `tab` 正等着挪进一个还没建好的新窗口（[`Session::tab_move_to_new_window`]）。
+    pub(super) fn opening_window_for(&self, tab: TabId) -> bool {
+        let now = Instant::now();
+        self.window_seeds.values().any(|(seed, at)| {
+            matches!(seed, Seed::Tab { tab: t, .. } if *t == tab)
+                && now.duration_since(*at) < SEED_TTL
+        })
     }
 
     /// 前端能不能开新窗口（Swift 外壳能）。默认不能：New Window 的菜单项是灰的。

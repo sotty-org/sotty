@@ -9,7 +9,8 @@
 //!   BEGIN_TAB_DRAG）；
 //! - 按 Esc（[`TabDrag::cancel`]）也是取消：tab 回到原位，直到松开都不再跟着指针。
 //!
-//! 拖放经过 tab 栏时落在哪一格（[`insertion`]）、指针在两端时自动滚动（[`edge_speed`]）也在这里。
+//! 系统拖动经过 tab 栏时的排法也在这里：从这个窗口拖出去的 tab 原位收起，指针所在的那一格
+//! 让出来（[`Opening`]、[`gap_at`]、[`open_up`]）；指针在两端时自动滚动（[`edge_speed`]）。
 
 use std::time::Duration;
 
@@ -219,20 +220,102 @@ impl TabDrag {
     }
 }
 
-/// 拖放经过 tab 栏时松手会插到第几格：0..=n，插在第 index 个 tab 前面。指针越过哪个 tab 的
-/// 中点就插在它后面。指针不在 tab 栏上、或者侧栏折叠了（tab 栏看不见）时为 None。
-pub fn insertion(layout: &Layout, x: f32, y: f32) -> Option<usize> {
-    if layout.collapsed || !contains(layout.bar, (x, y)) {
+/// 系统拖动经过时一个窗口的 tab 栏怎么排。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Opening {
+    /// 一共几个 tab，包括拖出去的那个。
+    pub count: usize,
+    /// 从这个窗口拖出去、原位收起的 tab（不占格子）。
+    pub out: Option<usize>,
+    /// 让出来的空位：插在看得见的 tab 里的第几个前面（0..=看得见的个数）。
+    pub gap: Option<usize>,
+}
+
+impl Opening {
+    /// 看得见的 tab 有几个。
+    pub fn visible(&self) -> usize {
+        self.count - usize::from(self.out.is_some_and(|i| i < self.count))
+    }
+
+    /// tab 栏上排几格：看得见的 tab，加上空位。
+    pub fn slots(&self) -> usize {
+        self.visible() + usize::from(self.gap.is_some())
+    }
+
+    /// 空位换成挪动之前的完整列表里的位置（kelp.h 的 `kelp_window_drop_hover`）：插在第几个
+    /// tab 前面，收起的 tab 也算。落在收起的 tab 原来那一格就是它自己的位置，不动。
+    pub fn index(&self, gap: usize) -> usize {
+        match self.out {
+            Some(out) if gap > out => gap + 1,
+            _ => gap,
+        }
+    }
+}
+
+/// 系统拖动经过 tab 栏时空位落在第几格：`slotted` 是按 [`Opening::slots`] 排的布局（空位也算
+/// 一格），指针在哪一格就是哪一格，两头之外算第一格、最后一格。格子数不随空位的位置变，所以
+/// 指针不动时空位不会来回跳。指针不在 tab 栏上、侧栏折叠了（tab 栏看不见）时为 None。
+pub fn gap_at(slotted: &Layout, x: f32, y: f32) -> Option<usize> {
+    if slotted.collapsed || !contains(slotted.bar, (x, y)) {
         return None;
     }
-    let p = along(layout, x, y);
-    Some(
-        layout
-            .tabs
-            .iter()
-            .take_while(|t| along(layout, t.tab.x, t.tab.y) + length(layout, &t.tab) / 2.0 <= p)
-            .count(),
-    )
+    let first = &slotted.tabs.first()?.tab;
+    let item = length(slotted, first);
+    if item <= 0.0 {
+        return Some(0);
+    }
+    let slot = ((along(slotted, x, y) - along(slotted, first.x, first.y)) / item).floor();
+    Some(slot.clamp(0.0, (slotted.tabs.len() - 1) as f32) as usize)
+}
+
+/// 按 `opening` 排的 tab 栏：`slotted` 是按 [`Opening::slots`] 排好的格子，看得见的 tab 按原来的
+/// 顺序依次放进去，跳过空位那一格。收起的 tab 宽度（竖排是高度）为 0，放在它前后两个 tab
+/// 之间，点不到；返回的布局还是 `opening.count` 个 tab，下标和 tab 列表一样。
+pub fn open_up(slotted: &Layout, opening: Opening) -> Layout {
+    let mut out = slotted.clone();
+    let slots = &slotted.tabs;
+    let mut visible = 0;
+    out.tabs = (0..opening.count)
+        .map(|i| {
+            let slot = visible + usize::from(opening.gap.is_some_and(|g| g <= visible));
+            if opening.out == Some(i) {
+                return collapsed(slotted, slots, slot);
+            }
+            visible += 1;
+            slots
+                .get(slot)
+                .copied()
+                .unwrap_or_else(|| collapsed(slotted, slots, slot))
+        })
+        .collect();
+    out
+}
+
+/// 空位那一格的矩形（没让位时的位置，画虚线框）。
+pub fn gap_rect(slotted: &Layout, gap: usize) -> Option<Rect> {
+    slotted.tabs.get(gap).map(|t| t.tab)
+}
+
+/// 宽度（竖排是高度）为 0 的 tab，放在第 `slot` 格的开头；没有这一格时放在最后一格的末尾。
+fn collapsed(layout: &Layout, slots: &[TabRects], slot: usize) -> TabRects {
+    let at = |r: Rect, start: bool| {
+        let (x, y) = if layout.vertical {
+            (r.x, if start { r.y } else { r.y + r.h })
+        } else {
+            (if start { r.x } else { r.x + r.w }, r.y)
+        };
+        let (w, h) = if layout.vertical {
+            (r.w, 0.0)
+        } else {
+            (0.0, r.h)
+        };
+        crate::tabbar::tab_rects(Rect::new(x, y, w, h))
+    };
+    match (slots.get(slot), slots.last()) {
+        (Some(t), _) => at(t.tab, true),
+        (None, Some(t)) => at(t.tab, false),
+        (None, None) => at(layout.area, true),
+    }
 }
 
 /// 指针在 `(x, y)` 时 tab 栏自动滚动的速度（逻辑 pt/s，正数往后翻，见 [`tabbar::scrolled`]）：
@@ -492,31 +575,99 @@ mod tests {
         assert_eq!(d.clone().with_from(9).follow_rect(&l), None);
     }
 
-    /// 插入位置按 tab 的中点算，0..=n；不在 tab 栏上、侧栏折叠时没有。
+    /// 空位：指针在哪一格就是哪一格，两头之外算第一格、最后一格；不在 tab 栏上、侧栏折叠时
+    /// 没有。
     #[test]
-    fn insertion_counts_the_midpoints_passed() {
+    fn the_gap_is_the_slot_under_the_pointer() {
         let l = row();
-        assert_eq!(insertion(&l, 0.0, 16.0), Some(0));
-        assert_eq!(insertion(&l, 49.0, 16.0), Some(0));
-        assert_eq!(insertion(&l, 50.0, 16.0), Some(1));
-        assert_eq!(insertion(&l, 260.0, 16.0), Some(3));
-        assert_eq!(insertion(&l, 499.0, 16.0), Some(5));
-        assert_eq!(insertion(&l, 520.0, 16.0), Some(5), "over the plus");
-        assert_eq!(insertion(&l, 260.0, H + 1.0), None, "below the bar");
+        assert_eq!(gap_at(&l, 0.0, 16.0), Some(0));
+        assert_eq!(gap_at(&l, 99.0, 16.0), Some(0));
+        assert_eq!(gap_at(&l, 100.0, 16.0), Some(1));
+        assert_eq!(gap_at(&l, 499.0, 16.0), Some(4));
+        assert_eq!(gap_at(&l, 520.0, 16.0), Some(4), "over the plus");
+        assert_eq!(gap_at(&l, 260.0, H + 1.0), None, "below the bar");
         let c = column();
         let row_y = |i: usize| H + i as f32 * tabbar::ROW_HEIGHT;
-        assert_eq!(insertion(&c, 100.0, 5.0), Some(0), "in the header");
-        assert_eq!(insertion(&c, 100.0, row_y(2) + 1.0), Some(2));
-        assert_eq!(
-            insertion(&c, 100.0, row_y(2) + tabbar::ROW_HEIGHT - 1.0),
-            Some(3)
-        );
-        assert_eq!(insertion(&c, 300.0, row_y(2)), None, "off the sidebar");
+        assert_eq!(gap_at(&c, 100.0, 5.0), Some(0), "in the header");
+        assert_eq!(gap_at(&c, 100.0, row_y(2) + 1.0), Some(2));
+        assert_eq!(gap_at(&c, 100.0, 639.0), Some(4), "below the last row");
+        assert_eq!(gap_at(&c, 300.0, row_y(2)), None, "off the sidebar");
         let collapsed = Layout {
             collapsed: true,
             ..c
         };
-        assert_eq!(insertion(&collapsed, 100.0, row_y(2)), None);
+        assert_eq!(gap_at(&collapsed, 100.0, row_y(2)), None);
+    }
+
+    /// 横排 `n` 格，每格 100 pt 宽。
+    fn slots(n: usize) -> Layout {
+        tabbar::layout(Rect::new(0.0, 0.0, 100.0 * n as f32 + 34.0, H), 0.0, n, 0.0)
+    }
+
+    /// 看得见的 tab 依次放进格子，跳过空位；收起的 tab 宽度为 0，夹在前后两个之间，点不到。
+    /// 空位换成完整列表里的位置时算上收起的 tab。
+    #[test]
+    fn open_up_skips_the_gap_and_collapses_the_torn_tab() {
+        let xs = |l: &Layout| l.tabs.iter().map(|t| t.tab.x).collect::<Vec<_>>();
+        let o = Opening {
+            count: 4,
+            out: None,
+            gap: Some(2),
+        };
+        assert_eq!((o.visible(), o.slots()), (4, 5));
+        let a = open_up(&slots(5), o);
+        assert_eq!(xs(&a), [0.0, 100.0, 300.0, 400.0]);
+        assert_eq!(a.plus, slots(5).plus);
+        assert_eq!(
+            a.tabs[2],
+            tabbar::tab_rects(Rect::new(300.0, 0.0, 100.0, H))
+        );
+        assert_eq!(
+            (0..=4).map(|g| o.index(g)).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+
+        // 源窗口：第 1 个收起，空位在看得见的第 3 个前面。
+        let o = Opening {
+            count: 5,
+            out: Some(1),
+            gap: Some(3),
+        };
+        assert_eq!((o.visible(), o.slots()), (4, 5));
+        let a = open_up(&slots(5), o);
+        assert_eq!(xs(&a), [0.0, 100.0, 100.0, 200.0, 400.0]);
+        assert_eq!(a.tabs[1].tab.w, 0.0);
+        assert_eq!(tabbar::hit(&a, 100.0, 16.0), Some(tabbar::Hit::Tab(2)));
+        // 0 和 1 都在它自己前后，不动；越过它以后加一。
+        assert_eq!(
+            (0..=4).map(|g| o.index(g)).collect::<Vec<_>>(),
+            [0, 1, 3, 4, 5]
+        );
+
+        // 收起最后一个、没有空位：放在最后一格的末尾。
+        let o = Opening {
+            count: 3,
+            out: Some(2),
+            gap: None,
+        };
+        let a = open_up(&slots(2), o);
+        assert_eq!(xs(&a), [0.0, 100.0, 200.0]);
+        assert_eq!(a.tabs[2].tab.w, 0.0);
+
+        // 竖排：收起的高度为 0。
+        let c = tabbar::layout_vertical(Rect::new(0.0, 0.0, 220.0, 640.0), H, 0.0, 2, 0.0);
+        let a = open_up(
+            &c,
+            Opening {
+                count: 3,
+                out: Some(0),
+                gap: None,
+            },
+        );
+        assert_eq!(a.tabs[0].tab, Rect::new(0.0, H, 220.0, 0.0));
+        assert_eq!(a.tabs[1].tab, c.tabs[0].tab);
+        assert_eq!(gap_rect(&c, 1), Some(c.tabs[1].tab));
+        assert_eq!(gap_rect(&c, 2), None);
     }
 
     /// 自动滚动：在两端 EDGE 以内越近越快，端点外最快，那一头滚到底了不滚，不在栏上不滚。

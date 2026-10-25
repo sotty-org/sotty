@@ -224,7 +224,7 @@ impl Session {
         let Some(w) = ws.view.as_ref() else {
             return;
         };
-        let layout = ws.arranged_tab_layout(w);
+        let layout = ws.arranged_tab_layout(w, self.torn_tab(ws));
         let Some(rect) = ws
             .title_rect(&layout, tab)
             .filter(|r| r.w > 0.0 && visible_in(layout.area, *r))

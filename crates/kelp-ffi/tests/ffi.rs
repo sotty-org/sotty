@@ -810,7 +810,18 @@ esac
         assert_eq!(*tab, a);
         assert_eq!((rect.y, rect.h), (46.0, 28.0), "{rect:?}");
         assert!(!title.is_empty());
-        assert!(seen.iter().all(|s| s.tabs.is_none()), "{seen:?}");
+        // a 原位收起，窗口切到 b：列表不变，只是活动 tab 变了。
+        let ids = |v: &serde_json::Value| -> Vec<u64> {
+            v["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_u64().unwrap())
+                .collect()
+        };
+        let sent = tabs_of(&seen);
+        assert_eq!(sent.len(), 1, "{seen:?}");
+        assert_eq!((ids(&sent[0]), &sent[0]["active"]), (vec![a, b], &b.into()));
         let hover = |x: f64, y: f64, kind: u8| unsafe { kelp_window_drop_hover(win, x, y, kind) };
         assert_eq!(hover(150.0, 14.0, DROP_TAB), 0);
         assert_eq!(hover(780.0, 14.0, DROP_TAB), 2);
@@ -834,7 +845,13 @@ esac
             kelp_window_drag_end(win);
         }
         assert_eq!(hover(150.0, 14.0, DROP_TAB), usize::MAX, "the drag ended");
-        assert!(tabs_of(&take_seen()).is_empty(), "the tabs did not move");
+        let sent = tabs_of(&take_seen());
+        assert_eq!(sent.len(), 1, "back to a");
+        assert_eq!(
+            (ids(&sent[0]), &sent[0]["active"]),
+            (vec![a, b], &a.into()),
+            "the tabs did not move"
+        );
 
         // 外壳开不了拖动会话：在 BEGIN_TAB_DRAG 的回调里收尾。
         let handle = win as usize;
