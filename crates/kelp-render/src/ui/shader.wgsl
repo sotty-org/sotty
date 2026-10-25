@@ -86,9 +86,8 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
-// 凸三角形（顶点按屏幕坐标顺时针排列）：三条边外法线方向的有向距离取最大值。
-// 边附近和内部是精确距离，顶点外侧略小于真实距离，对 1–2 像素的抗锯齿没有影响。
-// 从 tail 到 tip 的箭杆，加上 tip 处两条沿 -dir.x、-dir.y 方向、长 h 的箭头边（斜 45° 的箭头）
+// 从 tail 到 tip 的斜箭杆，加上 tip 处两条长 h 的箭头边：一条横、一条竖，都朝 tail 那边伸
+// （箭杆是 45° 时就是斜 45° 的箭头）
 fn sd_diag_arrow(p: vec2<f32>, tail: vec2<f32>, tip: vec2<f32>, h: f32) -> f32 {
     let back = sign(tail - tip) * h;
     let shaft = sd_segment(p, tail, tip);
@@ -96,6 +95,8 @@ fn sd_diag_arrow(p: vec2<f32>, tail: vec2<f32>, tip: vec2<f32>, h: f32) -> f32 {
     return min(shaft, arms);
 }
 
+// 凸三角形（顶点按屏幕坐标顺时针排列）：三条边外法线方向的有向距离取最大值。
+// 边附近和内部是精确距离，顶点外侧略小于真实距离，对 1–2 像素的抗锯齿没有影响。
 fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
     let n0 = normalize(vec2<f32>(p1.y - p0.y, p0.x - p1.x));
     let n1 = normalize(vec2<f32>(p2.y - p1.y, p1.x - p2.x));

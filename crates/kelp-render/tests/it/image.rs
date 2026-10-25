@@ -430,6 +430,41 @@ fn evicted_textures_come_back() {
     assert_eq!(r.image_stats().ready, 1);
 }
 
+/// 图片只画在网格层，TTL 只数网格层的帧：chrome 层的帧（spinner 一秒 8 帧）不算。不然切走的
+/// tab 上的图片，spinner 转一会儿就被淘汰，切回来要重新解码
+#[test]
+fn chrome_frames_do_not_age_grid_images() {
+    let mut r = renderer(ImageConfig {
+        ttl_frames: 3,
+        ..Default::default()
+    });
+    r.add_chrome_layer().unwrap();
+    r.set_chrome_rect(kelp_render::ui::Rect::new(0.0, 0.0, 40.0, 20.0));
+    let m = r.cell_metrics();
+    let img = solid_rgba(1, RED);
+    let mut snap = blank();
+    let mut pane = PaneView::default();
+    snap.images = vec![place(&img, m, 0, 0, 2, 1, ImageLayer::AboveText)];
+    assert_eq!(draw(&mut r, &mut pane, &mut snap).center(0, 0), RED);
+    // 图片不再出现：画一帧网格，中间 chrome 层画 10 帧，再画一帧网格，一共只过了 2 帧
+    snap.images.clear();
+    draw(&mut r, &mut pane, &mut snap);
+    for _ in 0..10 {
+        let f = r.begin_frame_on(kelp_render::Layer::Chrome);
+        match f.present() {
+            FrameOutcome::Presented(_) | FrameOutcome::NeedsRedraw(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    draw(&mut r, &mut pane, &mut snap);
+    assert_eq!(r.image_stats().cached, 1, "chrome 层的帧也算进了 TTL");
+    // 网格层再过 2 帧，超过 TTL，照常释放
+    for _ in 0..2 {
+        draw(&mut r, &mut pane, &mut snap);
+    }
+    assert_eq!(r.image_stats().cached, 0);
+}
+
 #[test]
 fn gpu_budget_evicts_least_recently_drawn() {
     // 每张 4x4 图连 mip 共 (16 + 4 + 1) × 4 = 84 字节，上限只够两张

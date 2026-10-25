@@ -341,6 +341,12 @@ impl UiList {
         }
     }
 
+    /// (列表, 主体的代际)：换了一张列表或者主体改过就变。app 用它判断单独画在 chrome 层上的列表
+    /// 要不要重画（动画区不算，它按 `Renderer::next_wakeup_of` 定时）
+    pub fn revision(&mut self) -> (u64, u64) {
+        (self.id, self.sync_generation())
+    }
+
     /// 主体改过就递增 generation，返回当前值
     pub(crate) fn sync_generation(&mut self) -> u64 {
         if std::mem::take(&mut self.base.dirty) {

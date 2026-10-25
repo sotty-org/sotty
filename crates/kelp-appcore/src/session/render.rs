@@ -142,6 +142,7 @@ impl Session {
                     Instant::now(),
                 );
                 tabbar::build(&mut w.tab_ui, &model, &drawn, &key.colors);
+                w.chrome_rect = tabbar::canvas(&drawn);
                 w.tab_bar = Some(key);
                 sliding = ws.tab_slide.moving();
             }
@@ -217,126 +218,170 @@ impl Session {
             None => w.split_ui.clear(),
         }
         let now = Instant::now();
-        let mut frame = w.renderer.begin_frame();
-        let blink = &ws.blink;
-        let text_on = blink.text_on(now);
-        for &(id, rect) in &w.split_layout.panes {
-            let Some(pane) = self.panes.get_mut(id) else {
-                continue;
-            };
-            pane.view.set_focused(Some(id) == focused);
-            pane.draw(&mut frame, rect, |b| blink.on(b, now), text_on);
-        }
-        frame.ui(&mut w.split_ui);
-        // 文字闪烁的相位所有 pane 共用：任何一个画出来的 pane 有闪烁的字就要定时醒来。
-        ws.text_blinking = crate::pane::text_blinking(
-            w.split_layout
-                .panes
-                .iter()
-                .filter_map(|&(id, _)| self.panes.get(id)),
-        );
-        let pane = focused.and_then(|id| self.panes.get(id));
-        ws.view_text.show(focused.zip(pane));
-        // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
-        let scrollbar = pane.and_then(|pane| {
-            let viewport = pane.snapshot().viewport;
-            let seen = focused.map(|id| (id, viewport.display_offset));
-            if let (Some((id, before)), Some((now_id, offset))) = (ws.scroll_seen, seen)
-                && id == now_id
-                && before != offset
-            {
-                ws.scrollbar.scrolled(now);
-            }
-            ws.scroll_seen = seen;
-            ws.scrollbar
-                .visible(now)
-                .then(|| {
-                    crate::scrollbar::geometry(
-                        grid_rect,
-                        viewport,
-                        pane.snapshot().rows_count,
-                        ws.scrollbar.thick(),
-                    )
-                })
-                .flatten()
-        });
-        crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
-        // 画在网格之上。
-        frame.ui(&mut w.scroll_ui);
-        let handle = ws
-            .handle
-            .and_then(|(id, hot)| Some((w.split_layout.rect_of(id)?, hot)));
-        crate::pane_handle::build(
-            &mut w.handle_ui,
-            handle.map(|(rect, _)| rect),
-            handle.is_some_and(|(_, hot)| hot),
-            &colors,
-        );
-        frame.ui(&mut w.handle_ui);
-        // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
-        let drop = match ws.drop_hint.map(|h| h.mark) {
-            Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
-                let swap_with = match (zone, dragged_in(ws.pane_drag, self.system_drag)) {
-                    (crate::drop_zone::Zone::Center, Some(Dragged::Pane(pane))) => {
-                        w.split_layout.rect_of(pane)
-                    }
-                    _ => None,
-                };
-                (
-                    crate::drop_zone::area(rect, zone),
-                    swap_with,
-                    colors.clone(),
-                )
-            }),
-            _ => None,
+        // 有 chrome 层时两层分开画（kelp-render.md §7.8）：PTY 输出、闪烁只要网格层，spinner 只要
+        // chrome 层；别的请求两层都画。tab_ui 换了内容、chrome 层挪了位置，chrome 层一定重画；
+        // 挪了位置时网格层也画，两层和新位置在同一个事务里上屏（set_chrome_rect 打开同步 present）。
+        let two_layers = w.renderer.has_chrome_layer();
+        let wanted = match w.layers_wanted.take() {
+            Layers {
+                grid: false,
+                chrome: false,
+            } => Layers::BOTH,
+            wanted => wanted,
         };
-        if w.drop_drawn != drop {
-            match &drop {
-                Some((area, swap_with, colors)) => {
-                    crate::drop_zone::build(&mut w.drop_ui, *area, *swap_with, colors)
-                }
-                None => w.drop_ui.clear(),
+        let (draw_grid, draw_chrome) = if two_layers {
+            let moved = w.renderer.set_chrome_rect(w.chrome_rect);
+            let due = w
+                .renderer
+                .next_wakeup_of(Layer::Chrome)
+                .is_some_and(|t| t <= now);
+            let changed = w.chrome_drawn != Some(w.tab_ui.revision());
+            (
+                wanted.grid || moved,
+                wanted.chrome || moved || due || changed,
+            )
+        } else {
+            (true, false)
+        };
+        let mut outcomes = Vec::with_capacity(2);
+        if draw_grid {
+            let mut frame = w.renderer.begin_frame();
+            let blink = &ws.blink;
+            let text_on = blink.text_on(now);
+            for &(id, rect) in &w.split_layout.panes {
+                let Some(pane) = self.panes.get_mut(id) else {
+                    continue;
+                };
+                pane.view.set_focused(Some(id) == focused);
+                pane.draw(&mut frame, rect, |b| blink.on(b, now), text_on);
             }
-            w.drop_drawn = drop;
+            frame.ui(&mut w.split_ui);
+            // 文字闪烁的相位所有 pane 共用：任何一个画出来的 pane 有闪烁的字就要定时醒来。
+            ws.text_blinking = crate::pane::text_blinking(
+                w.split_layout
+                    .panes
+                    .iter()
+                    .filter_map(|&(id, _)| self.panes.get(id)),
+            );
+            let pane = focused.and_then(|id| self.panes.get(id));
+            ws.view_text.show(focused.zip(pane));
+            // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
+            let scrollbar = pane.and_then(|pane| {
+                let viewport = pane.snapshot().viewport;
+                let seen = focused.map(|id| (id, viewport.display_offset));
+                if let (Some((id, before)), Some((now_id, offset))) = (ws.scroll_seen, seen)
+                    && id == now_id
+                    && before != offset
+                {
+                    ws.scrollbar.scrolled(now);
+                }
+                ws.scroll_seen = seen;
+                ws.scrollbar
+                    .visible(now)
+                    .then(|| {
+                        crate::scrollbar::geometry(
+                            grid_rect,
+                            viewport,
+                            pane.snapshot().rows_count,
+                            ws.scrollbar.thick(),
+                        )
+                    })
+                    .flatten()
+            });
+            crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
+            // 画在网格之上。
+            frame.ui(&mut w.scroll_ui);
+            let handle = ws
+                .handle
+                .and_then(|(id, hot)| Some((w.split_layout.rect_of(id)?, hot)));
+            crate::pane_handle::build(
+                &mut w.handle_ui,
+                handle.map(|(rect, _)| rect),
+                handle.is_some_and(|(_, hot)| hot),
+                &colors,
+            );
+            frame.ui(&mut w.handle_ui);
+            // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
+            let drop = match ws.drop_hint.map(|h| h.mark) {
+                Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
+                    let swap_with = match (zone, dragged_in(ws.pane_drag, self.system_drag)) {
+                        (crate::drop_zone::Zone::Center, Some(Dragged::Pane(pane))) => {
+                            w.split_layout.rect_of(pane)
+                        }
+                        _ => None,
+                    };
+                    (
+                        crate::drop_zone::area(rect, zone),
+                        swap_with,
+                        colors.clone(),
+                    )
+                }),
+                _ => None,
+            };
+            if w.drop_drawn != drop {
+                match &drop {
+                    Some((area, swap_with, colors)) => {
+                        crate::drop_zone::build(&mut w.drop_ui, *area, *swap_with, colors)
+                    }
+                    None => w.drop_ui.clear(),
+                }
+                w.drop_drawn = drop;
+            }
+            frame.ui(&mut w.drop_ui);
+            frame.ui(&mut w.status_ui);
+            // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
+            // 网格不重叠。有 chrome 层时画在那一层上，盖在网格层上面，效果一样。
+            if !two_layers {
+                frame.ui(&mut w.tab_ui);
+            }
+            outcomes.push(frame.present());
+            w.painted[0] += 1;
+            // 候选窗位置由渲染端算：有预编辑时对准插入点，没有时对准终端光标所在的格子，
+            // 已经算上了网格区域的偏移（逻辑像素）。
+            if let Some(pane) = pane {
+                let area = w.renderer.ime_cursor_area(&pane.view);
+                if w.ime_area != Some(area) {
+                    w.ime_area = Some(area);
+                    self.effects
+                        .push_window(w.id, WindowEffect::SetImeRect(area));
+                }
+            }
         }
-        frame.ui(&mut w.drop_ui);
-        frame.ui(&mut w.status_ui);
-        // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
-        // 网格不重叠。
-        frame.ui(&mut w.tab_ui);
-        let outcome = frame.present();
+        if draw_chrome {
+            let mut frame = w.renderer.begin_frame_on(Layer::Chrome);
+            frame.ui(&mut w.tab_ui);
+            let outcome = frame.present();
+            if matches!(outcome, FrameOutcome::Presented(_)) {
+                w.chrome_drawn = Some(w.tab_ui.revision());
+            }
+            outcomes.push(outcome);
+            w.painted[1] += 1;
+        }
+        let presented = outcomes
+            .iter()
+            .all(|o| matches!(o, FrameOutcome::Presented(_)));
         #[cfg(feature = "frame-stats")]
-        self.stats
-            .frame(started, matches!(outcome, FrameOutcome::Presented(_)));
-        if let FrameOutcome::Skipped(reason) = outcome {
-            debug!("frame skipped: {reason:?}");
+        self.stats.frame(started, presented);
+        for outcome in &outcomes {
+            if let FrameOutcome::Skipped(reason) = outcome {
+                debug!("frame skipped: {reason:?}");
+            }
         }
         // 画帧失败时兜底查一次设备丢失（万一哪个后端的 lost 回调没来）。
-        if !matches!(outcome, FrameOutcome::Presented(_)) {
+        if !presented {
             Self::check_gpu_of(w, &mut self.effects);
         }
-        match outcome {
-            FrameOutcome::Presented(_) => w.retry.succeeded(),
+        if presented {
+            w.retry.succeeded();
+        } else if outcomes.iter().any(|&o| needs_another_frame(o))
             // NeedsRedraw 有两种来源：字形还在 worker 里，或者 present 超时、surface 失效后重试
             // 仍然失败，渲染器对外不区分。前几次马上重试，之后退避（等 about_to_wait 按
             // retry.at 唤醒），免得一直失败时按刷新率空转；字形画好时 worker 会另外经
-            // RenderWake 唤醒，所以退避不会拖慢字形出现。
-            _ if needs_another_frame(outcome)
-                && !w.gpu.lost()
-                && w.retry.failed(Instant::now()) =>
-            {
-                w.frame_wanted.set(true);
-            }
-            _ => {}
-        }
-        // 候选窗位置由渲染端算：有预编辑时对准插入点，没有时对准终端光标所在的格子，
-        // 已经算上了网格区域的偏移（逻辑像素）。
-        let Some(pane) = pane else { return };
-        let area = w.renderer.ime_cursor_area(&pane.view);
-        if w.ime_area != Some(area) {
-            w.ime_area = Some(area);
-            self.effects
-                .push_window(w.id, WindowEffect::SetImeRect(area));
+            // RenderWake 唤醒，所以退避不会拖慢字形出现。重试两层都画。
+            && !w.gpu.lost()
+            && w.retry.failed(Instant::now())
+        {
+            w.frame_wanted.set(true);
         }
     }
 
@@ -354,6 +399,15 @@ impl Session {
     /// （[`Session::take_frames_wanted`]）。返回真的要了一帧没有。
     pub(super) fn redraw(&self, win: WindowId) -> bool {
         self.windows.view(win).is_some_and(View::request_frame)
+    }
+
+    /// 同 [`Session::redraw`]，只重画 `layer` 那一层（有 chrome 层时，kelp-render.md §7.8）：
+    /// 只有 PTY 输出、光标和字的闪烁、滚动条消失（网格层）和 chrome 层的动画到点用它，别的
+    /// 一律 `redraw`。chrome 层的内容变了（比如输出改了 tab 标题）paint_frame 自己会补画。
+    pub(super) fn redraw_layer(&self, win: WindowId, layer: Layer) -> bool {
+        self.windows
+            .view(win)
+            .is_some_and(|w| w.request_layers(Layers::of(layer)))
     }
 
     /// 这个窗口要画 `pane` 的新输出：拿住它的唤醒闸，等这一帧开画时再放（[`Session::render`]）。

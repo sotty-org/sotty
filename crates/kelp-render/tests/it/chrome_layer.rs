@@ -94,6 +94,8 @@ fn chrome_ui(r: &Renderer, bar: Rect) -> UiList {
             radius: 6.0,
         },
     );
+    // 裁剪框在 chrome 层里也要减去层的原点：框比文字窄，切掉文字的后半截
+    ui.push_clip(Rect::new(x + 12.5, 40.0, 60.0, 20.0));
     ui.text(
         [x + 16.0, 55.0],
         "zsh — ~/项目",
@@ -105,6 +107,7 @@ fn chrome_ui(r: &Renderer, bar: Rect) -> UiList {
         },
         TextLayout::default(),
     );
+    ui.pop_clip();
     ui.icon(
         Rect::new(x + 124.0, 44.0, 12.0, 12.0),
         Icon::Close,

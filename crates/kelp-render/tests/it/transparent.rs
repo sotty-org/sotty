@@ -389,7 +389,7 @@ fn block_cursor_stays_opaque() {
     assert_eq!(c[3], 255, "光标 {c:?}");
 }
 
-/// 玻璃侧栏（kelp-render.md §7.7）：`see_through` 时不透明度是 1 也能把一块挖成全透明，之后画的 UI
+/// `see_through` 时不透明度是 1 也能把一块挖成全透明，之后画的 UI
 /// 按预乘叠在洞上；洞外和没挖洞时完全一样。不 `see_through`、不透明度也是 1 时挖洞什么也不做
 #[test]
 fn clear_rect_leaves_a_hole_that_ui_draws_over() {

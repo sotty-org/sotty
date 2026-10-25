@@ -37,7 +37,6 @@ pub(crate) fn add_sublayer(parent: &CAMetalLayer) -> Retained<CAMetalLayer> {
     let layer = CAMetalLayer::new();
     layer.setActions(Some(&no_actions()));
     layer.setHidden(true);
-    layer.setOpaque(false);
     parent.addSublayer(&layer);
     layer
 }

@@ -75,7 +75,7 @@ fn renderer_drives_a_host_owned_metal_layer() {
     drop(r);
 }
 
-/// 宿主要求同步 present（玻璃侧栏滑动、拖宽时）：和改尺寸的同步 present 共用一个开关，两边都不要了
+/// 宿主要求同步 present（`set_present_with_transaction`）：和改尺寸的同步 present 共用一个开关，两边都不要了
 /// 才切回异步，都在下一帧生效
 #[test]
 fn the_host_can_ask_for_presents_in_the_transaction() {
@@ -191,7 +191,7 @@ fn transparent_background_makes_the_layer_non_opaque() {
     assert!(!r.see_through(), "透明但没打开 see_through");
     present_one(&mut r);
 
-    // 玻璃侧栏：不透明度是 1 时 layer 也要非 opaque，默认背景照样按 1 画
+    // see_through（§7.6 回到不透明的那一帧）：不透明度是 1 时 layer 也要非 opaque，默认背景照样按 1 画
     r.set_background_opacity(1.0);
     assert!(!r.see_through());
     r.set_see_through(true);
@@ -317,4 +317,67 @@ fn chrome_sublayer_follows_the_contract() {
         chrome_sublayer(&layer).is_none(),
         "渲染器 drop 后 chrome 层还挂着"
     );
+}
+
+/// 别的线程在同一个 GpuContext 上画（拖动缩略图，appcore thumbnail.rs）时改 chrome 层和网格层的
+/// 大小。wgpu 的 configure 等 GPU 做完以后要求队列是空的，另一个线程正好提交就报 "Failed to wait
+/// for GPU to come idle"（wgpu-core 30 `configure_surface`）。侧栏滑动、拖宽时 chrome 层每帧都改
+/// 大小，这时拖 tab 的缩略图正在后台画就会碰上
+#[test]
+fn resizing_while_another_thread_draws_on_the_same_gpu() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use kelp_render::ui::Rect;
+
+    /// 测试中途 panic 也让后台线程停下
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let ctx = GpuContext::new().unwrap();
+    let layer = CAMetalLayer::new();
+    let ptr = &*layer as *const CAMetalLayer as *mut std::ffi::c_void;
+    // SAFETY: layer 是 CAMetalLayer，活到函数结束，renderer 在它之前 drop
+    let mut r = unsafe {
+        Renderer::new_unsafe(
+            ctx.clone(),
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+            (640, 400),
+            2.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+    }
+    .unwrap();
+    r.add_chrome_layer().unwrap();
+    let stop = Stop(Arc::new(AtomicBool::new(false)));
+    let worker = {
+        let (ctx, stop) = (ctx.clone(), stop.0.clone());
+        std::thread::spawn(move || {
+            let mut off = Renderer::new_offscreen(
+                ctx,
+                (256, 256),
+                2.0,
+                RenderConfig::default(),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            let mut frames = 0;
+            while !stop.load(Ordering::Relaxed) {
+                present_one(&mut off);
+                frames += 1;
+            }
+            frames
+        })
+    };
+    for i in 0..300u32 {
+        r.set_chrome_rect(Rect::new(0.0, 0.0, 100.0 + (i % 50) as f32, 200.0));
+        r.resize((640 + (i % 2) * 2, 400));
+        present_one(&mut r);
+    }
+    drop(stop);
+    assert!(worker.join().unwrap() > 0, "后台线程一帧都没画");
 }

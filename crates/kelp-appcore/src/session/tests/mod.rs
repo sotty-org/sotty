@@ -1,6 +1,7 @@
 use super::*;
 
 mod frame_wake;
+mod layers;
 
 const GRID: GridSize = GridSize {
     cols: 80,

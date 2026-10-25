@@ -732,7 +732,6 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
   - 失焦时活动 tab 要认得出来：tab_active 和 chrome_background_inactive 的对比度至少 1.1。不够时调推导出来的那一方：优先调失焦底色（活动 tab 是主题的重点，而且常常已经是纯白、纯黑），先往远离活动 tab 的方向，到头不够再往另一边；失焦底色是主题写明的（或者怎么调都不够）才用同样的办法调活动 tab；两者都写明、调不开就记一条问题。失焦底色是推导色时一定能拉开：推到纯黑或纯白，和任何颜色的对比度都超过 4.5。Kelp Light 的中点 #f6f6f8 对白色活动 tab 只有约 1.08，会被拉到 1.1。
   - 对比度下限（WCAG）：text 对 chrome、tab_active 和失焦的 chrome ≥ 4.5，text_dim、accent、状态色对 chrome 和失焦的 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
-  - 已知差异：macOS 26+ 上第 4a 阶段改成原生 chrome（Liquid Glass）以后，玻璃不染主题色（orchestrator 定，跟 HIG，见 `docs/research/liquid-glass.md`）。`chrome_background`、`chrome_background_inactive`、`tab_active_background`、`tab_hover_background`、`border` 这些 tab 栏和侧栏的颜色在那里不起作用，只管 macOS 14/15 的退路和第 4a 阶段之前的自绘 tab 栏（Win/Linux 一直用）。终端的颜色（`terminal`）和分屏用到的 `separator`、`accent` 不受影响。
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
@@ -762,7 +761,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 退回期间改配置不切换；恢复以后用最新的配置。
 - **从透明回到不透明晚一帧切**（a5b 复查提出，2026-10-22）：
   - 【推断】屏上那一帧的默认背景是预乘过的半透明色。layer 的 opaque 随 CA 事务生效，可能比新的一帧先到，这时那一帧被当成不透明合成，暗一帧。窗口的 opaque 也一样。配置改回 1、进原生全屏、打开"减少透明度"都会这样。
-  - 做法和玻璃侧栏的开关一样（§7.7），隔一帧：
+  - 隔一帧（以前玻璃侧栏的开关也这样做）：
     - 改的当下：渲染器的不透明度改成 1，但用 `see_through` 撑住 surface 的非 Opaque 模式；不发窗口背景，模糊留着；要一帧。
     - 第一帧按不透明画（alpha 是 1），layer 和窗口还是非 opaque，再要一帧。
     - 第二帧开头切：surface 回到 Opaque，发窗口背景（opacity 1），撤掉模糊。
@@ -841,159 +840,79 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 【用户手动，2026-10-22】这一组和上面"从透明回到不透明晚一帧切"的检查都还没做，用户说之后实际使用时再测。
 
-### 7.7 玻璃侧栏和背景模糊
+### 7.7 背景模糊
 
-用户 2026-10-21 定：不再补测，直接做成设置项。方案由 orchestrator（kelp-f6）定，依据是 §7.6 里 glass-bench 那一轮的数字和 `docs/research/liquid-glass.md`。
+玻璃侧栏（`[window] sidebar_glass`）2026-10-25 用户定删，背景模糊保留。玻璃的方案、测试和手动验收记录见 git 历史（这一节在 0bbc9c44 时的版本）。
 
-- **设置**（都热重载）：
-  - `[window] sidebar_glass`，默认 true。竖排 tab 的侧栏用 `NSGlassEffectView`（macOS 26 起）。系统没有这个类、或者开了"减少透明度"时，退回现在的纯色。
-  - `[window] background_blur`，默认 false。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，和 glass-bench 的配置 D 一样）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
-  - 背景模糊不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（liquid-glass.md §3）。
-  - glass = false、blur = false、opacity = 1 这一组设置下，渲染链路和改动前完全一样：不建背景容器，surface 仍是 Opaque。
-- **视图层级**：
-  - 【事实】winit 0.30 把窗口的 contentView 直接当成它的 WinitView 用（`window_delegate.rs` 的 `view()` 做的是 `Retained::cast`），所以不能把 contentView 换成我们自己的容器。
-  - 做法：在 WinitView 里加一个子 view 当背景容器（kelp-platform `Backdrop`）。
-    - 容器 layer 的 zPosition 是 −1，压在 wgpu 加的 CAMetalLayer 子 layer 下面。CAMetalLayer 的 zPosition 是默认的 0，raw-window-metal 不改它。
-    - `hitTest:` 返回 nil，点击照样落到 WinitView。容器是 flipped 的，矩形直接用 session 的逻辑坐标。
-    - 容器、模糊和玻璃三个 view 都用自己的子类，`mouseDownCanMoveWindow` 返回 NO。
-      - 【实测】不覆盖时，这三个 view 默认都是 YES（`macos_backdrop.rs` 去掉任何一个覆盖都会失败）。
-      - 【推断】透明标题栏加铺满内容时，系统可能把它们占的地方当成拖窗口的区域，按住 tab 拖动又会变成拖窗口（`keep_window_still_on_drag` 修过的那个问题）。是不是真会这样没在真实窗口里验证，见手动验收第 10 条。
-      - 玻璃的子类第一次用到时才注册，只在系统有 `NSGlassEffectView` 时用，老系统上不会因为没有父类而注册失败。
-    - 模糊视图在下，玻璃在上。容器第一次要用时才建，两样都不要时只是藏起来。
-  - 第 1 阶段 Swift 外壳上线后，这一层改由 Swift 的容器 view 建；接口不变，还是 `WindowEffect::SetBackdrop { blur, glass }`。第 4a 阶段侧栏原生化以后，玻璃侧栏这条路整个换掉。
-- **侧栏怎么透出玻璃**：Metal 层仍然铺满窗口（orchestrator 选的方案 a）。
-  - 侧栏的文字和图标也画在同一个 surface 里，做不到配置 B 那样 Metal 层只盖终端。要那样，得给侧栏单独一个 surface，两次 present，拖宽和滑动时两层还要同步。
-  - 开玻璃时，渲染器的 `see_through` 打开：不透明度是 1 时 surface 也不用 Opaque。窗口照旧 opaque，背景是 terminal.bg。
-  - 侧栏那块用 `Frame::clear_rect` 挖成 (0, 0, 0, 0)，用不混合的替换管线画。之后画的侧栏内容按预乘 alpha 叠上去。
-  - 网格不伸到侧栏下面（布局不变）。
-  - 【推断】玻璃在 Metal 层下面，取样的是静止的窗口背景（不透明时是 terminal.bg），不是终端内容，所以终端出帧不会让玻璃重新模糊。看起来和纯色差别可能不大，由用户手动看了再定（orchestrator）。
-- **滑动和拖宽时玻璃的 frame**（kelp-e2 提出的风险，orchestrator 让我评估缓解办法）：
-  - 【推断】NSView 的 frame 随 CA 事务提交，Metal 帧自己 present，两者可能差一帧。侧栏变宽时玻璃慢一帧，露出一条窗口背景色。
-  - 缓解：不透明度是 1 时，玻璃的 frame 往终端那一侧多伸出一段余量（定在接 session 时，按每帧最大位移取）。
-    - 网格在 Metal 里是不透明的，多出来的玻璃被盖住，看不见。
-    - 这样不论玻璃比 Metal 快还是慢一帧，洞下面都有玻璃。
-    - 代价：只是玻璃的面积大一点，它下面是静止的窗口背景。
-  - 不透明度小于 1 时终端是半透明的，多出来的玻璃会透出来，所以这时不伸，靠手动验收看抖不抖。
-  - a5b 复查指出余量不一定够（2026-10-22）：
-    - 【推断】present 平时不走事务（只有改尺寸后 300 ms 内打开 `presentsWithTransaction`），frame latency 是 2，玻璃可能比画面早 1–2 帧或者晚 1 帧。60 Hz 下差 2 帧时会露出约 68 pt 窗口底色。
-    - 不透明度小于 1 时没有余量，差 1 帧就露出一条没模糊的桌面。拖分隔条超过 6000 pt/s 时，一帧的位移也会超过 100 pt。
-    - 所以侧栏滑动、拖动（包括拖到待收起）而且玻璃开着时，渲染器打开 `presentsWithTransaction`：Metal 帧和同一轮里发出的玻璃 frame 在同一个 CA 事务里上屏。这和改尺寸时用的是同一个开关（`Renderer::set_present_with_transaction`），两边都不要了才切回异步。
-    - 余量照旧留着，作为同步没起作用时的保底。
-- **前端每轮推给 Session**：
-  - `set_force_opaque`：原生全屏或"减少透明度"，见 §7.6；
-  - `set_glass_available`：`kelp_platform::glass_available()`（运行时查类，只查一次）并且没开"减少透明度"。
-- **测试**（不显示窗口）：
-  - kelp-render `tests/it/transparent.rs` 的 `clear_rect_leaves_a_hole_that_ui_draws_over`：
-    - 洞里全透明，原来的字也挖掉了；
-    - 不透明的 UI 照常画，半透明的 UI 按预乘叠在洞上；
-    - 洞外和不挖洞时逐像素一样；
-    - 不 `see_through` 时挖洞没有效果。
-  - `surface_layer.rs`：真的 CAMetalLayer 上，`see_through` 时不透明度是 1 也非 opaque，关掉后回到 opaque。
-  - `surface_layer.rs` 的 `the_host_can_ask_for_presents_in_the_transaction`：宿主要求同步 present 下一帧生效；和改尺寸的同步期共用开关，两边都不要了才切回异步。
-  - kelp-platform `tests/macos_backdrop.rs`：view 放在不显示的窗口里（AppKit 要到 CA 事务提交时，才把子 view 的 layer 挂到父 layer 上）。检查这些：
-    - 容器 layer 和 Metal 层是兄弟，zPosition 是 −1；
-    - hitTest 落到 WinitView；
-    - 模糊铺满、在玻璃下面；
-    - 玻璃的 frame 跟着矩形走；
-    - 不重复建；
-    - 都不要时藏起来，drop 时移走。
-  - kelp-appcore `background_blur_follows_the_effective_opacity`：默认设置一次也不发；模糊跟着实际的不透明度和暂时退回不透明走；只在变化时发。
-  - kelp-appcore `the_glass_sidebar_follows_the_drawn_strip`（真的 CAMetalLayer）：
-    - 前端说能用以后 layer 改成非 opaque，玻璃的 frame 是侧栏加余量，侧栏底色的 alpha 是 0；
-    - 拖到待收起时 frame 跟着侧栏往外退；
-    - 背景透明时不加余量；
-    - 设置热重载并要一帧；收起、展开、"减少透明度"、上方布局都回到实底和 opaque 的 layer；
-    - 只在变化时发；
-    - opaque 和非 opaque 之间切换时隔一帧实底，并要下一帧；关到一半又打开时直接挖洞；
-    - 拖到待收起时 present 走事务，停下来以后不走；
-    - 画帧之外改状态时只要求重画，不同步。
-  - kelp-appcore `glass_off_draws_exactly_like_no_glass`：把 aadff291 时那次一次性的 A/B 换成留在仓库里的测试（a5b 复查要求）。
-    - 场景：左、右、上三种布局，不透明度 1 和 0.5，各画四帧：平时、窗口失焦、拖到待收起 50 pt、收起。两个 tab，活动的那个分屏，失焦的 pane 有选区，另一个 pane 用 OSC 11 换了背景。
-    - 断言：玻璃关掉、或者打开但前端说不能用时，和两样都没有时逐字节一样。不透明度 1 时整帧没有透明像素。
-    - 对照：玻璃打开时左右布局不一样。
-    - 比的是同一份代码里的两种设置，不是和 main 比：和 main 的比较见下面的检查结果。
-  - kelp-appcore `the_glass_sidebar_is_cut_out_of_the_frame`：把渲染器换成离屏的读回像素。侧栏里没画东西的地方 alpha 是 0，网格是 255；关掉后侧栏回到 255。
-  - kelp-appcore `the_glass_reaches_toward_the_grid_only_when_opaque`：余量的方向（左侧布局往右、右侧布局往左），透明时和上方布局不伸。
-  - 配置：`glass_and_blur_settings`。
-- **session 接线**（dev/kelp-sidebar-anim 合进 main 以后做）：
-  - `Session::sync_backdrop` 只在每帧开头调。这时 `w.chrome` 是这一帧画的布局（`paint` 换进来的），侧栏可能滑到一半，x 可能是负的。
-    - `set_glass_available`、不透明度变化、设置重载这些画帧之外的入口只要求重画。
-    - 原因（a5b 复查）：画帧之外 `w.chrome` 是终点的布局，动画中途触发时会多关一次再开一次。
-  - 玻璃侧栏的条件：`[window] sidebar_glass` 开着、前端说能用（`set_glass_available`）、竖排侧栏（上方布局没有侧栏）、侧栏宽度大于 0（折叠时是 0）。满足时渲染器打开 `see_through`。
-  - 渲染器的 `see_through()` 报告它真的透得出去（surface 不是 Opaque），这时才记下 `w.glass`。之后画帧在画 tab 栏之前 `clear_rect(tab_strip)`，侧栏底色 `tab_bar_bg` 的 alpha 置 0，失焦时也一样。侧栏的 tab、按钮、分隔线照常画在洞上。
-  - 【推断】平台不支持透明、surface 退回 Opaque 时，挖洞只会挖出黑色，所以 `clear_rect` 改成看 surface 实际的 alpha mode。macOS 的 Metal 总是支持 PostMultiplied，这条退路在 macOS 上测不到。
-  - 条件不满足时 `see_through` 关掉，surface 回到 Opaque。所以侧栏收起以后和不开玻璃一样，不多一层混合。
-  - opaque 和非 opaque 之间切换时隔一帧实底（a5b 复查）：
-    - 【推断】`CAMetalLayer.opaque` 随 CA 事务生效，可能比 Metal 帧晚一步。屏上那一帧的侧栏是 (0, 0, 0, 0)，被当成不透明合成就是一帧黑。会触发的操作：打开"减少透明度"、热重载关掉玻璃、换到上方布局、收起侧栏。
-    - 打开时：这一帧先切非 opaque、发玻璃的 frame，侧栏还画实底；下一帧再挖洞。
-    - 关掉时：这一帧先画实底，玻璃留着；下一帧再切回 opaque、撤掉玻璃。
-    - 两种情况都会自己再要一帧。
-  - 【实测】切 `see_through` 时 surface 要重新 configure，wgpu-core 在里面等 GPU 空闲（a5b 指出）。
-    - 量法：debug 构建；离屏的 CAMetalLayer（不挂在窗口上），2560×1600 像素；刚 present 完一帧就切；开、关各 30 次；跑了 3 轮。
-    - 第一次打开：12.7–21.9 ms。这次还要建替换管线，§7.6 量过建管线是 6.3–8.5 ms。
-    - 之后每次：中位数 1.8–4.2 ms，p90 5.7–8.2 ms，最大 7.5–12.6 ms。
-    - 【推断】按 debug 的数字，120 Hz 下一帧只有 8.3 ms，展开动画的第一帧可能掉一帧。
-    - 【实测，2026-10-22】release 构建，同样口径，3 轮（每轮一个新进程），量的时候机器负载 13–36：
-      - 第一次打开：0.89–1.09 ms；
-      - 之后打开：中位数 0.91–0.94 ms，p90 1.00–1.04 ms，最大 1.08–1.68 ms；
-      - 关掉：中位数 0.90–0.96 ms，p90 0.98–1.11 ms，最大 1.11–5.97 ms。5.97 ms 那次在第 3 轮，负载正在升到 36。
-      - 【推断】release 下切一次约 1 ms，在 8.3 ms 的帧预算里。第一次打开也只多一点，说明建替换管线在 release 下很便宜（或者 Metal 的着色器缓存是热的，两者没分开测）。所以不预建替换管线（orchestrator 定的条件是第一次打开超过 16 ms 才做）。
-  - 余量 `GLASS_MARGIN` 定为 100 pt：滑动是三次 ease-out，起点的速度是平均的 3 倍；侧栏最宽 400 pt，一次滑完 200 ms；60 Hz 时一帧最多移 3 × 400 ÷ 12 = 100 pt。拖分隔条跟着指针走，一般比这慢。
-- **检查结果**（dev/kelp-glass-sidebar 的 aadff291，只跑了单个 crate）：
-  - 【实测】`cargo fmt --check` 和 render、appcore、platform、app 四个 crate 的 clippy `-D warnings` 都干净。kelp-render、kelp-appcore、kelp-platform 的测试全过。全量 workspace 检查等 orchestrator 排。
-  - 【实测】和 main（73412846）的严格 A/B：
-    - 方法：一个临时的 session 测试，换上离屏渲染器，开两个 tab，左、右、上三种布局各画一帧，逐字节比。
-    - 结果：glass = false（前端说能用），以及 glass = true（前端说不能用），这两组和 main 都逐字节一样。分支上同一组设置跑两次，结果也一样。
-    - 对照：glass 打开时，左右布局各有约 24 万个像素不同（alpha 变成 0，约等于 2 倍 scale 下侧栏的面积），上方布局没有差别。说明这个比法能看出差别。
-  - 【实测】11 个变异都被测试抓到（scratchpad 里的 `mut_wire.py`）：
-    - 不挖洞；
-    - 侧栏底色不透明；
-    - 不看宽度；
-    - 不看布局；
-    - 画帧时不同步；
-    - 余量反了；
-    - 右侧余量方向错；
-    - 不处理设置重载；
-    - 不看前端能不能用；
-    - `clear_rect` 不看 alpha mode；
-    - `see_through()` 用 `||`。
-- **检查结果**（a5b、ac9 复查之后那一轮，只跑了单个 crate）：
-  - 【实测】a5b 补跑过更大的 A/B（三种布局 × 平时、失焦、拖到待收起 50 pt、松开，共 12 帧；分屏，失焦的 pane 有选区；OSC 11；不透明度 1 和 0.5）：玻璃关掉时和 main 逐字节一样。这个结论是 a5b 报的，我没有重跑。
-  - 【实测】这一轮的变异：
-    - session 7 个都被抓到：第一帧就挖洞、关掉时不画实底那一帧、切换时不要下一帧、不在动也走事务、从不走事务、关掉那一帧就撤玻璃、在画帧之外同步。
-    - 渲染器 1 个被抓到：不看宿主的同步请求。
-    - 另一个"`resize` 里不记 `present_sync`"当时没抓到，我误判成等价变异、把那行删了（c8dc8a34）。a5b 跟进复查指出这是回归：改尺寸后 300 ms 里一帧都没画时（窗口被遮挡），`begin_frame` 看到两边都是 false，不再去设 layer，`presentsWithTransaction` 就一直开着，之后每帧都在主线程上等。已经恢复那行，`the_host_can_ask_for_presents_in_the_transaction` 加了这个场景（改尺寸、等过同步期、画三帧都是异步）。【实测】再删掉那行，这个测试失败。
-- **手动验收**（窗口相关，交给用户。用 macOS 26，竖排 tab 放左边，默认设置）：
-  1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[window] sidebar_glass = false` 对比。窗口失焦后再看一次。
-  2. 用 ⌃⌘S 和侧栏开关反复展开、收起。看滑动途中侧栏靠网格的那条边，有没有闪出一条窗口背景色。
-  3. 快速拖侧栏的分隔条改宽度。拖到待收起，松手，再拖回来。看玻璃跟不跟手，有没有缝。
-  4. 把 tab 放到右边，重复 2、3。
-  5. `background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关。这时玻璃不加余量，重复 2、3，看抖不抖。
-  6. 打开系统设置里的"减少透明度"：侧栏马上变成实底。关掉后回到玻璃。
-  7. 进出原生全屏，看侧栏和网格。
-  8. 改配置文件里的 `sidebar_glass`：不用重启就生效。Settings 里 Appearance 页 Window 一节的 "Liquid Glass Sidebar" 开关也一样。
-  9. 把 tab 放到上面：和改动前一样。
-  10. 玻璃开着、模糊也开着（`background_opacity` 小于 1）时，按住 tab 拖动：tab 重排，窗口不动。标题栏空白处照样能拖窗口。
-  11. 玻璃开着时双击 tab 改名，浅色、深色主题各一次，不透明度 1 和小于 1 各一次。看两点：
-      - 不透明的输入框在玻璃上会不会太突兀；
-      - 输入框的字号、字重和旁边 tab 的标题对不对得上。
-  12. 玻璃开着时，把分隔条拖到 120 pt 以下但不松手。看这几点：
-      - 内容变淡（alpha 乘 0.4）以后在玻璃上还认得出，中间的提示图标够显眼；
-      - 玻璃边缘跟着侧栏往外退，不露缝。背景透明时玻璃不伸余量，这种情况要特别看一下。
-      - 松手后侧栏收起，滑走的过程中玻璃跟着走。
-  13. 改名进行中，打开或关掉 `[window] sidebar_glass`：输入框不消失、位置不变，改名不会被提交。
-  14. 看玻璃和画面对不对齐。不透明度 1 和 0.8 各看一次，0.8 时没有余量，最容易看出来。
-      - 慢动作看展开、收起（可以用 Quartz Debug 或录屏逐帧看），侧栏的边和玻璃的边在每一帧都重合；
-      - 拖分隔条时，快拖和慢拖各一次，边上不露出窗口底色或者没模糊的桌面；
-      - 打开、关掉"减少透明度"，热重载开关玻璃，换到上方布局，各看一次：侧栏不闪黑。
-- **手动验收结果**（用户手动，2026-10-22，main 约 38921fa8）：
-  - 符合：第 1、3、4、9、10、11、12、14 条。
-  - 第 2 条只验了一半：用侧栏开关按钮反复展开、收起，边缘没有闪出窗口背景色。快捷键那一半没测，用户按成了 ⌘⇧S，⌃⌘S 还要补。
-  - 第 13 条：用户的原话是"切走到别的窗口就失焦了，但我觉得正常"。【推断】用户切到编辑器改配置时，改名框失去焦点。这是 S24e（改名时 ⌘Tab）定的行为，不算问题。开关玻璃时改名框本身有没有消失、改名有没有被提交，用户没有另外说。
-  - 第 5、6、7、8 条没有报结果，算没测。
-- **还没做**：
-  - 上面没测的手动验收：第 2 条的 ⌃⌘S，第 5–8 条。
-  - 玻璃对耗电的影响：等 glass-bench 的耗电那一轮。
+- **设置**：`[window] background_blur`，默认 false，热重载。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，glass-bench 的配置 D）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
+  - 不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（`docs/research/liquid-glass.md` §3）。
+- **实现**：session 只在变化时发 `WindowEffect::SetBackdrop`（kelp.h 的 `KELP_EFFECT_SET_BACKDROP`）。Swift 的 `TerminalContainer`（`macos/KelpShell/Backdrop.swift`）把模糊 view 放在终端 view 下面：终端 view 的 backing layer 就是 CAMetalLayer，子 view 只能盖在 Metal 上面。模糊第一次要用时才建，不要时只是藏起来。
+- **测试**：kelp-appcore `background_blur_follows_the_effective_opacity`（默认设置一次也不发；跟着实际的不透明度和暂时退回不透明走；只在变化时发），配置 `blur_setting`。
+- **手动验收**：`background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关；拖侧栏边缘、收起侧栏时边上不露出没模糊的桌面（§7.8 的第 5 条）。
+
+### 7.8 tab 条和侧栏单独一层（chrome 层）
+
+kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、状态变时不重画网格；PTY 输出时不重画 tab 条和侧栏。开销的数字见本节最后。
+
+- **做法**（kelp-render）：
+  - 网格画在终端 view 的 backing layer（宿主给的 CAMetalLayer）上。`Renderer::add_chrome_layer` 在它上面挂一个 CAMetalLayer sublayer，tab 条和侧栏（appcore 的 `tab_ui`）画在 sublayer 上。约定写在 kelp.h 的 `KELP_SURFACE_CA_METAL_LAYER` 一节，ABI 不变，Swift 不用改。
+  - sublayer 非 opaque，和 backing layer 一样 sRGB、Fifo，每帧清成全透明 (0, 0, 0, 0)。Core Animation 按预乘 alpha 把它叠在网格层上，网格层不挖洞。预乘的 over 满足结合律，所以结果和以前在一层里接着画一样，只差 8 位取整。
+  - 大小是 appcore 的 `tabbar::canvas`：没折叠时是整条 tab 栏或侧栏，再加上开关和加号。右侧布局网格上方那一条什么都不画，不算进来，不然 chrome 层就盖住了整个窗口。
+  - 摆放 `set_chrome_rect(rect)`：
+    - 按物理像素取整，两条边各自四舍五入；像素位置没变时什么都不做。
+    - 父层的 `geometryFlipped` 每次现读，没翻转时按父层的高度换算 y。
+    - 宽或高是 0 时藏起来。
+    - `set_scale_factor` 在同一次调用里改 sublayer 的 contentsScale、重摆。
+  - 隐式动画：独立的 sublayer 改属性默认带 0.25 s 的动画（backing layer 没有）。sublayer 的 actions 给 position、bounds、contentsScale、hidden、contents、anchorPoint 都设 NSNull。【实测】不挂在窗口上的 layer 本来就不做隐式动画（actionForKey 是 nil），所以测试只能查设置，真窗口里有没有慢半拍交给手动验收。
+  - 渲染器 drop 时摘掉 sublayer（`kelp_window_free` 返回前）。
+  - 离屏渲染器的 chrome 层是第二张纹理，`read_offscreen_of(Layer::Chrome)` 读回。
+  - UI shader 的 globals 加了 `origin`：chrome 层上的位置和裁剪框都减去层的原点，tab_ui 照旧用窗口坐标。
+  - 两层各有自己的动画时间和退避。`next_wakeup` 取两层里早的那个，`next_wakeup_of(layer)` 只看一层。
+  - 图片只画在网格层，图片缓存只按网格层的帧数老化。不然 spinner 转着时，网格上还在显示的图片会被当成很久没用而淘汰。
+- **configure 和别的线程的提交互斥**：
+  - 【读源码】wgpu-core 30 的 `configure_surface` 先等 GPU 做完，再要求队列是空的，不空就报 "Failed to wait for GPU to come idle"，这次 configure 作废（debug 构建和测试里 panic）。
+  - 拖动缩略图在后台线程画（appcore `thumbnail.rs`），和窗口共用 `GpuContext`。它正好在中间提交，就会碰上这个错误。
+  - 【实测】main 上改窗口大小也会碰上（只改网格层大小的测试 3/3 失败），只是改大小的时候正好在画缩略图的情况少。chrome 层在侧栏滑动、拖宽时每帧都改大小，这才常常碰上：appcore 的 `windows_send_the_tab_list` 先拖 tab、再收起侧栏，全量跑时 2/2 失败。
+  - 修法：`GpuContext::submit` 和 `GpuContext::configure` 用同一把锁，渲染器的提交和 configure 都走它们。configure 本来就要等 GPU 做完，锁只多等别的线程一次提交。
+  - 测试 `surface_layer.rs` 的 `resizing_while_another_thread_draws_on_the_same_gpu`：另一个线程在同一个 context 上一直画，主线程改 300 次 chrome 层和网格层的大小。改之前 3/3 失败，改之后 15/15 通过；去掉 configure 或 submit 任一边的锁都失败。
+- **每帧画哪几层**（appcore `paint_frame`，请求记在 `View::layers_wanted`）：
+  - 只要网格层：PTY 输出（`Wakeup`）、光标和字的闪烁、滚动条消失。
+  - 只要 chrome 层：tick 时 chrome 层的 spinner 到点。
+  - 别的请求（`redraw`）和失败帧的重试，两层都画。
+  - 只要网格层的一帧，遇到下面三种情况也画 chrome 层：tab_ui 换了内容（`UiList::revision` 和上次画到 chrome 层的不同，例如输出改了 tab 标题）；chrome 层挪了位置；chrome 层的 spinner 已经到点。
+  - chrome 层挪了位置时网格层也画。
+- **两层同步**：拖侧栏边缘、侧栏动画、换 tab 位置、改窗口大小，两层要同一帧上屏。
+  - 这些变化都会改 chrome 层的矩形。`set_chrome_rect` 返回 true，这一帧两层都画。
+  - 摆放的同时打开 `RESIZE_SYNC`（300 ms）的同步 present。两层的 `presentsWithTransaction` 一起开关（和改尺寸、`set_present_with_transaction` 共用一个开关），同一次主线程调用里画的两层和 sublayer 的新 frame 在同一个 CA 事务里提交。
+  - 【推断】同步期以外，两层各自 present，可能差一帧。但那时几何没变，只有内容在变（输出、spinner），差一帧看不出来。
+- **加不上 chrome 层时**（建不出 sublayer）：记一条 warn，照旧一层。每帧都画网格层，tab 条画在网格层上。
+- **测试**：
+  - kelp-render `tests/it/chrome_layer.rs`：
+    - 两层按预乘 alpha 叠起来，和一层里接着画的帧逐像素比，差 ≤ 2。1x 和 2x、不透明度 1 和 0.75、左侧栏和右侧栏（原点不是 0）都比。chrome 层上有半透明底色、带描边的圆角块、被裁剪的文字、图标和贴边的分隔线。
+    - 只画一层时另一层不动。
+    - spinner 只叫醒 chrome 层。
+    - 矩形按物理像素取整，换 scale 时重算。
+    - 没加 chrome 层时不能在 chrome 层上画。
+  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽为 0 时藏起来、drop 后摘掉。
+  - kelp-render `image.rs` 的 `chrome_frames_do_not_age_grid_images`。
+  - kelp-appcore `session/tests/layers.rs`：只画一层的每条路径都有一个测试，另一层该画的时候也有测试（标题变了、挪了位置、spinner 到点、别的请求）。还有两条用离屏渲染器读像素：有 chrome 层时网格层上没有 tab 条；加不上 chrome 层时 tab 条画在网格层上，每帧都画网格层。
+  - kelp-appcore `the_canvas_covers_everything_the_tab_bar_draws`：各种布局下单独画 tab_ui，canvas 外面的像素都是清屏色。
+- **变异**：
+  - kelp-render 16 个，15 个被抓到：位置和裁剪框不减原点、globals 的原点写 0、清屏色不透明、离屏纹理和 surface 不跟着改大小、`next_wakeup` 不看 chrome 层、chrome 层的帧也推进图片缓存、不读 `geometryFlipped`、不设 actions、drop 不摘 sublayer、换 scale 不重摆、chrome 层不进同步 present、摆放不开同步期、宽为 0 不藏、spinner 的时间记到网格层。
+  - 没抓到的 1 个：chrome 层的帧也调图片缓存的 `end_frame`。老化只看 `begin_frame` 推进的帧号，单独改 `end_frame` 结果不变，是等价变异。
+  - `add_sublayer` 原来还设了 `setOpaque(false)`，变异成 true 也没差别：`chrome_surface` 要求非 Opaque 的 alpha mode，configure 时 wgpu 自己会设 opaque = false。这一行删了，测试照样查 `isOpaque`。
+  - kelp-appcore 15 个全被抓到：输出和闪烁走两层都画的 `redraw`、tick 时网格层总当成到点、不看 tab_ui 的版本、不记 `chrome_drawn`、挪了位置不画网格层、到点的 spinner 不补画、canvas 不算开关和加号、不加 chrome 层、不设 chrome 层的矩形、两层时 tab_ui 也画在网格层、单层时 tab_ui 不画、没说哪层时什么都不画、tick 不管重试、单层时不画网格层、请求互相覆盖。
+  - 没有测试的：`chrome_surface` 拿不到非 Opaque alpha mode 时报错那条路（Metal 上总有 PostMultiplied，造不出来）；lifecycle 里 `add_chrome_layer` 失败只记 warn 那一句（单层的行为用离屏渲染器测了，见上面）。
+- **开销**：【待测】和 main 比，每项 3 轮：只有 spinner 时的 GPU、持续输出时主线程的 CPU 和 GPU、每个窗口多出的内存。
+- **手动验收**（真窗口，由用户操作）：
+  1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位。左侧栏、右侧栏各一次，快拖和慢拖各一次。
+  2. 改窗口大小（拖角、双击标题栏放大）：tab 条和网格一起动，不闪。
+  3. 把窗口拖到另一块 scale 不同的屏：tab 条的文字清楚，位置对。
+  4. 进出原生全屏：tab 条的位置对。
+  5. `background_opacity = 0.8`，`background_blur` 开着：tab 条底下的颜色和 main 一样（半透明的底色没有叠两遍变深），拖侧栏边缘时不露出没模糊的桌面。
+  6. 拖侧栏边缘、收起侧栏、在设置里换 tab 位置（上、左、右）时，tab 条不慢半拍"滑"过去（sublayer 的隐式动画关掉了）。
+  7. tab 条的颜色和 main 一样（sRGB），可以和 main 的截图比。
+  8. agent 在跑（spinner 在转）时终端里持续有输出：spinner 和输出都正常，tab 标题跟着程序改。
 
 ## 8. 第一版验收指标
 

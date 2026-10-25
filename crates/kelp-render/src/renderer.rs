@@ -40,10 +40,10 @@ pub enum Layer {
 /// 之后要重设（gpu/layer.rs）
 fn configure_surface(
     surface: &wgpu::Surface<'_>,
-    device: &wgpu::Device,
+    ctx: &GpuContext,
     config: &wgpu::SurfaceConfiguration,
 ) {
-    surface.configure(device, config);
+    ctx.configure(surface, config);
     #[cfg(target_os = "macos")]
     crate::gpu::layer::with_layer(surface, crate::gpu::layer::after_configure);
 }
@@ -76,9 +76,9 @@ pub struct RenderConfig {
     /// OSC 11 改过的 pane 底色）；程序用 SGR 设了背景的格子、文字、光标、选区和 UI 都不透明。
     /// 等于 1 时 surface 是 Opaque；小于 1 时换成非 Opaque 的 alpha mode，见 [`Renderer::set_background_opacity`]
     pub background_opacity: f32,
-    /// 宿主在 Metal 层下面垫了别的 view（玻璃侧栏，kelp-render.md §7.7）：不透明度是 1 时 surface 也
-    /// 不用 Opaque，要露出下面的地方用 [`Frame::clear_rect`] 挖成全透明。默认关，见
-    /// [`Renderer::set_see_through`]
+    /// 不透明度是 1 时 surface 也不用 Opaque。appcore 从透明回到不透明时用它撑一帧：先按不透明画，
+    /// 下一帧才切 Opaque（kelp-render.md §7.6）。要露出 layer 下面的地方用 [`Frame::clear_rect`]
+    /// 挖成全透明。默认关，见 [`Renderer::set_see_through`]
     pub see_through: bool,
 }
 
@@ -417,7 +417,7 @@ impl Renderer {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        configure_surface(&surface, &ctx.device, &config);
+        configure_surface(&surface, &ctx, &config);
         Self::build(
             ctx,
             Target::Surface { surface, config },
@@ -749,7 +749,7 @@ impl Renderer {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        configure_surface(&surface, &self.ctx.device, &config);
+        configure_surface(&surface, &self.ctx, &config);
         Ok(Target::Surface { surface, config })
     }
 
@@ -802,7 +802,7 @@ impl Renderer {
                 if resized || force {
                     config.width = size.0;
                     config.height = size.1;
-                    configure_surface(surface, &self.ctx.device, config);
+                    configure_surface(surface, &self.ctx, config);
                 }
             }
             Target::Offscreen { texture } => {
@@ -934,9 +934,10 @@ impl Renderer {
         self.sync_alpha_mode();
     }
 
-    /// 宿主在 Metal 层下面摆了跟着画面动的 view（玻璃侧栏滑动、拖宽时，kelp-render.md §7.7）：打开时
-    /// present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏。和改尺寸时的同步 present
-    /// 共用 `presentsWithTransaction`，两边都不要了才切回异步。下一帧生效
+    /// 宿主要求 present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏：给宿主在 Metal
+    /// 层旁边摆跟着画面动的 view 时用。以前的调用方是玻璃侧栏，删掉以后 app 里没有调用方了。和改
+    /// 尺寸、chrome 层挪位置时的同步 present 共用 `presentsWithTransaction`，都不要了才切回异步。
+    /// 下一帧生效
     pub fn set_present_with_transaction(&mut self, on: bool) {
         self.transaction_present = on;
     }
@@ -962,7 +963,7 @@ impl Renderer {
             );
             if mode != config.alpha_mode {
                 config.alpha_mode = mode;
-                configure_surface(surface, &self.ctx.device, config);
+                configure_surface(surface, &self.ctx, config);
                 self.configures += 1;
             }
         }
@@ -998,7 +999,7 @@ impl Renderer {
     }
 
     /// `see_through` 打开了，surface 也真的不是 Opaque（平台不支持透明时退回 Opaque，挖洞只会挖出
-    /// 黑色）。宿主按它决定挖不挖洞、垫不垫玻璃。离屏渲染器只看配置
+    /// 黑色）。宿主按它决定挖不挖洞。离屏渲染器只看配置
     pub fn see_through(&self) -> bool {
         self.cfg.see_through && self.shows_alpha()
     }
@@ -1135,7 +1136,7 @@ impl Renderer {
                 Target::Surface { surface, config } => {
                     config.width = size.0.max(1);
                     config.height = size.1.max(1);
-                    configure_surface(surface, &self.ctx.device, config);
+                    configure_surface(surface, &self.ctx, config);
                     self.configures += 1;
                     #[cfg(target_os = "macos")]
                     {
@@ -1382,7 +1383,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.ctx.queue.submit([enc.finish()]);
+        self.ctx.submit([enc.finish()]);
         // 映射失败（设备丢了）时下面的 get_mapped_range 返回 Err，这里不用管
         buf.map_async(wgpu::MapMode::Read, .., |_| {});
         // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着。
@@ -1532,7 +1533,7 @@ impl Frame<'_> {
         stats
     }
 
-    /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的 view（玻璃侧栏）。
+    /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的东西。
     /// 按调用顺序和 pane、UI 排在一起，之后画的 UI 照常叠在上面。只在 `see_through` 或不透明度小于 1
     /// 时有用；surface 是 Opaque 时（包括平台不支持透明、退回 Opaque）什么也不做
     pub fn clear_rect(&mut self, rect: crate::ui::Rect) {
@@ -1691,7 +1692,7 @@ impl Frame<'_> {
             Target::Surface { .. } if !backoff.allow(self.now) => {
                 // 退避期内不去 acquire：每次超时会阻塞约 1 s（复查 #5）。用单独的原因，
                 // app 不要把它再算成一次失败，否则两层退避叠在一起
-                r.ctx.queue.submit([encoder.finish()]);
+                r.ctx.submit([encoder.finish()]);
                 return FrameOutcome::Skipped(SkipReason::Backoff);
             }
             Target::Surface { surface, config } => {
@@ -1706,7 +1707,7 @@ impl Frame<'_> {
                         _ => Acquired::Invalid,
                     },
                     || {
-                        configure_surface(surface, device, config);
+                        configure_surface(surface, &r.ctx, config);
                         if grid {
                             *configures += 1;
                         }
@@ -1719,7 +1720,7 @@ impl Frame<'_> {
                     }
                     Err(reason) => {
                         // 字形上传已经录进 encoder，照样提交；快照在 pane() 里已经吸收了
-                        r.ctx.queue.submit([encoder.finish()]);
+                        r.ctx.submit([encoder.finish()]);
                         r.occluded = reason == SkipReason::Occluded;
                         // 遮挡时等 Occluded(false) 再画；超时或重新 configure 后仍失败：第一次请 app 再要一帧，
                         // 连续失败就退避，等 next_wakeup 给出的时间再试（审查 #6、复查 #5）
@@ -1870,7 +1871,7 @@ impl Frame<'_> {
         if let Some(t) = r.timing.as_mut() {
             t.recorded();
         }
-        r.ctx.queue.submit([encoder.finish()]);
+        r.ctx.submit([encoder.finish()]);
         if let Some(frame) = frame {
             r.ctx.queue.present(frame);
         }
@@ -1972,7 +1973,7 @@ impl Drop for Frame<'_> {
     fn drop(&mut self) {
         if let Some(mut encoder) = self.encoder.take() {
             self.r.finish_glyphs(&mut encoder);
-            self.r.ctx.queue.submit([encoder.finish()]);
+            self.r.ctx.submit([encoder.finish()]);
         }
     }
 }
@@ -1993,7 +1994,7 @@ impl Renderer {
     /// 上一次 `present` 的整帧 pass 在 GPU 上用的毫秒数（会等 GPU 做完）。
     pub fn last_pass_gpu_ms(&mut self) -> Option<f64> {
         let ctx = self.ctx.clone();
-        self.timing.as_mut()?.read(&ctx.device, &ctx.queue)
+        self.timing.as_mut()?.read(&ctx)
     }
 
     /// `compact` 时把网格换成挤掉空槽的一份（每帧新建缓冲，只看 GPU 时间时用）
@@ -2062,7 +2063,7 @@ mod tests {
         };
         assert_eq!(alpha_mode_for(0.9, false, &metal), want);
         assert_eq!(alpha_mode_for(0.0, false, &metal), want);
-        // 玻璃侧栏：不透明度是 1 也不能 Opaque
+        // see_through（§7.6 回到不透明的那一帧）：不透明度是 1 也不能 Opaque
         assert_eq!(alpha_mode_for(1.0, true, &metal), want);
         assert_eq!(alpha_mode_for(0.5, true, &metal), want);
         let both = [M::Opaque, M::PostMultiplied, M::PreMultiplied];
