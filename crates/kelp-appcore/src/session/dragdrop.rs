@@ -101,6 +101,20 @@ impl Session {
         target.map(|(gap, _)| opening.index(gap))
     }
 
+    /// 拖动会话在 `win` 上松手（`kelp_window_drop_perform`），`pos` 是物理像素：按松手的位置做
+    /// [`Session::drop_hover`] 说的那件事，返回收没收。
+    pub fn drop_perform(&mut self, win: WindowId, pos: (f64, f64), kind: DropKind) -> bool {
+        let (Some(index), Some(drag)) = (self.drop_hover(win, pos, kind), self.system_drag) else {
+            debug!("{kind:?} dropped on {win:?}, which does not take it there");
+            return false;
+        };
+        match drag.item {
+            Dragged::Tab(tab) => self.tab_move_to_window(win, tab, index),
+            Dragged::Pane(pane) => self.pane_move_to_tab(win, pane, index),
+        }
+        true
+    }
+
     /// 拖动离开了 `win`（`kelp_window_drop_exit`）：清掉提示（空位、框），停下自动滚动。
     pub fn drop_exit(&mut self, win: WindowId) {
         let Some(ws) = self.windows.get_mut(win) else {
@@ -200,7 +214,7 @@ impl Session {
         };
         let layout = ws.tab_layout(w);
         let (true, Some(rect), Some(tab)) = (
-            drag.torn(&layout),
+            drag.torn(&layout, w.renderer.window_rect()),
             drag.follow_rect(&layout),
             ws.tabs.get(drag.from()),
         ) else {

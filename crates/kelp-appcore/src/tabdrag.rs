@@ -5,8 +5,8 @@
 //! - 按下后移动不到 [`THRESHOLD`] 不算拖动：单击切换 tab 不受影响；
 //! - 拖动时被拖的 tab 跟着指针（只沿排列方向），其他 tab 立即让出位置；
 //! - 指针离开 tab 栏（竖排时是侧栏）时预览回到原位，这时松开就是取消；沿垂直于 tab 栏的方向
-//!   离开超过 [`TEAR`] 就拖出来了（[`TabDrag::torn`]），app 改走系统的拖动会话（kelp.h 的
-//!   BEGIN_TAB_DRAG）；
+//!   离开超过 [`TEAR`]，或者沿排列方向越过 view 的边超过 [`TEAR`]，就拖出来了
+//!   （[`TabDrag::torn`]），app 改走系统的拖动会话（kelp.h 的 BEGIN_TAB_DRAG）；
 //! - 按 Esc（[`TabDrag::cancel`]）也是取消：tab 回到原位，直到松开都不再跟着指针。
 //!
 //! 系统拖动经过 tab 栏时的排法也在这里：从这个窗口拖出去的 tab 原位收起，指针所在的那一格
@@ -114,19 +114,22 @@ impl TabDrag {
     }
 
     /// 拖出来了：在拖（没被 Esc 取消），指针沿垂直于 tab 栏的方向离开 tab 栏超过 [`TEAR`]
-    /// （上方的 tab 栏看上下，侧栏看左右）。沿排列方向跑出去不算。
-    pub fn torn(&self, layout: &Layout) -> bool {
+    /// （上方的 tab 栏看上下，侧栏看左右），或者沿排列方向越过 `view`（整个 view，逻辑 pt）的边
+    /// 超过 [`TEAR`]（用户 10-25 定：侧栏第一个 tab 往上拖要能拖出来）。在 view 里沿排列方向越过
+    /// 列表的两头不算，照旧排序、自动滚动。
+    pub fn torn(&self, layout: &Layout, view: Rect) -> bool {
         if !self.dragging() {
             return false;
         }
         let (x, y) = self.pointer;
         let b = layout.bar;
-        let (p, lo, hi) = if layout.vertical {
-            (x, b.x, b.x + b.w)
+        let (across, along) = if layout.vertical {
+            ((x, b.x, b.x + b.w), (y, view.y, view.y + view.h))
         } else {
-            (y, b.y, b.y + b.h)
+            ((y, b.y, b.y + b.h), (x, view.x, view.x + view.w))
         };
-        p < lo - TEAR || p > hi + TEAR
+        let out = |(p, lo, hi): (f32, f32, f32)| p < lo - TEAR || p > hi + TEAR;
+        out(across) || out(along)
     }
 
     /// 被拖的 tab 跟着指针画的话在哪：原位的整块 tab 挪过指针从按下以来移动的距离，两个方向都
@@ -534,35 +537,54 @@ mod tests {
         assert_eq!(d.release(&l), Release::Cancel);
     }
 
-    /// 拖出来只看垂直于 tab 栏的方向：横排看上下，竖排看左右，超过 TEAR 才算；沿排列方向跑出去、
-    /// 没拖起来、被 Esc 取消了都不算。
+    /// 拖出来：垂直于 tab 栏的方向离开 tab 栏超过 TEAR（横排看上下，竖排看左右），或者沿排列方向
+    /// 越过 view 的边超过 TEAR。在 view 里沿排列方向越过列表两头、没拖起来、被 Esc 取消了都不算。
     #[test]
     fn tearing_off_needs_to_leave_across_the_bar() {
         let l = row();
+        let view = Rect::new(0.0, 0.0, 800.0, 600.0);
         let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
         d.moved(152.0, 18.0);
-        assert!(!d.torn(&l), "not dragging yet");
+        assert!(!d.torn(&l, view), "not dragging yet");
         d.moved(150.0, H + TEAR);
         assert!(d.dragging());
-        assert!(!d.torn(&l), "exactly TEAR below");
+        assert!(!d.torn(&l, view), "exactly TEAR below");
         d.moved(150.0, H + TEAR + 0.5);
-        assert!(d.torn(&l));
+        assert!(d.torn(&l, view));
         d.moved(150.0, -TEAR - 0.5);
-        assert!(d.torn(&l), "above the bar");
-        d.moved(-500.0, 16.0);
-        assert!(!d.torn(&l), "along the bar");
+        assert!(d.torn(&l, view), "above the bar");
+        d.moved(700.0, 16.0);
+        assert!(!d.torn(&l, view), "past the end of the bar, inside the view");
+        d.moved(800.0 + TEAR, 16.0);
+        assert!(!d.torn(&l, view), "exactly TEAR right of the view");
+        d.moved(800.0 + TEAR + 0.5, 16.0);
+        assert!(d.torn(&l, view), "out of the view on the right");
+        d.moved(-TEAR - 0.5, 16.0);
+        assert!(d.torn(&l, view), "out of the view on the left");
+        d.moved(-TEAR, 16.0);
+        assert!(!d.torn(&l, view), "exactly TEAR left of the view");
         d.moved(150.0, H + 100.0);
         assert!(d.cancel());
-        assert!(!d.torn(&l), "cancelled");
+        assert!(!d.torn(&l, view), "cancelled");
 
         let c = column();
+        let view = Rect::new(0.0, 0.0, 900.0, 640.0);
         let mut d = TabDrag::press(&c, 0, 100.0, H + 10.0);
-        d.moved(100.0, 600.0);
-        assert!(!d.torn(&c), "down the column");
+        d.moved(100.0, 630.0);
+        assert!(d.dragging());
+        assert!(!d.torn(&c, view), "down the column, inside the view");
+        d.moved(100.0, 0.0);
+        assert!(!d.torn(&c, view), "up past the first tab, inside the view");
+        d.moved(100.0, -TEAR);
+        assert!(!d.torn(&c, view), "exactly TEAR above the view");
+        d.moved(100.0, -TEAR - 0.5);
+        assert!(d.torn(&c, view), "out of the view at the top");
+        d.moved(100.0, 640.0 + TEAR + 0.5);
+        assert!(d.torn(&c, view), "out of the view at the bottom");
         d.moved(220.0 + TEAR + 1.0, H + 10.0);
-        assert!(d.torn(&c));
+        assert!(d.torn(&c, view));
         d.moved(-TEAR - 1.0, H + 10.0);
-        assert!(d.torn(&c), "left of the sidebar");
+        assert!(d.torn(&c, view), "left of the sidebar");
     }
 
     /// 拖出来时的矩形：整块 tab 跟着指针，两个方向都跟。

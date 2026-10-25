@@ -17,7 +17,6 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
 use kelp_appcore::mouse::ScrollDelta;
-use kelp_appcore::pane_tree::PaneId;
 use kelp_appcore::session::{DropKind, Session};
 use kelp_appcore::tabs::TabId;
 use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
@@ -789,7 +788,7 @@ pub unsafe extern "C" fn kelp_window_mouse_move(win: *mut Window, x: f64, y: f64
     })
 }
 
-/// tab 和 pane 的拖放调用（`kelp_tab_*`、`kelp_pane_move_to_tab`、`kelp_window_drop_exit` 等）共用：
+/// tab 和 pane 的拖放调用（`kelp_tab_*`、`kelp_window_drop_exit` 等）共用：
 /// 找到窗口，交给 Session。
 ///
 /// # Safety
@@ -821,32 +820,6 @@ pub unsafe extern "C" fn kelp_tab_select(win: *mut Window, id: u64) {
 ///
 /// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_pane_move_to_tab(win: *mut Window, pane: u64, index: usize) {
-    // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_pane_move_to_tab", |s, w| {
-            s.pane_move_to_tab(w, PaneId::from_raw(pane), index)
-        })
-    }
-}
-
-/// # Safety
-///
-/// 同 [`kelp_window_free`]。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_move_to_window(win: *mut Window, tab: u64, index: usize) {
-    // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_tab_move_to_window", |s, w| {
-            s.tab_move_to_window(w, TabId::from_raw(tab), index)
-        })
-    }
-}
-
-/// # Safety
-///
-/// 同 [`kelp_window_free`]。
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_tab_move_to_new_window(win: *mut Window, tab: u64) {
     // SAFETY: 调用方保证。
     unsafe {
@@ -865,31 +838,69 @@ pub unsafe extern "C" fn kelp_window_drop_hover(
     x: f64,
     y: f64,
     kind: u8,
-) -> usize {
-    entry("kelp_window_drop_hover", usize::MAX, || {
+) -> u32 {
+    entry("kelp_window_drop_hover", 0, || {
         // SAFETY: 调用方保证。
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_drop_hover") }) else {
-            return usize::MAX;
+            return 0;
         };
-        let kind = match kind {
-            abi::DROP_TAB => Some(DropKind::Tab),
-            abi::DROP_PANE => Some(DropKind::Pane),
-            other => {
-                debug!("kelp_window_drop_hover: unknown kind {other}");
-                None
+        let kind = drop_kind("kelp_window_drop_hover", kind);
+        a.call_window(id, 0, |s, w| match kind {
+            Some(kind) if finite(&[x, y]) => {
+                drop_flags(s.drop_hover(id, (x * w.scale, y * w.scale), kind))
             }
-        };
-        a.call_window(id, usize::MAX, |s, w| match kind {
-            Some(kind) if finite(&[x, y]) => s
-                .drop_hover(id, (x * w.scale, y * w.scale), kind)
-                .unwrap_or(usize::MAX),
             // 不收也要清掉提示。
             _ => {
                 s.drop_exit(id);
-                usize::MAX
+                0
             }
         })
     })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_drop_perform(
+    win: *mut Window,
+    x: f64,
+    y: f64,
+    kind: u8,
+) -> bool {
+    entry("kelp_window_drop_perform", false, || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_drop_perform") }) else {
+            return false;
+        };
+        let kind = drop_kind("kelp_window_drop_perform", kind);
+        a.call_window(id, false, |s, w| match kind {
+            Some(kind) if finite(&[x, y]) => {
+                s.drop_perform(id, (x * w.scale, y * w.scale), kind)
+            }
+            _ => {
+                s.drop_exit(id);
+                false
+            }
+        })
+    })
+}
+
+fn drop_kind(name: &str, kind: u8) -> Option<DropKind> {
+    match kind {
+        abi::DROP_TAB => Some(DropKind::Tab),
+        abi::DROP_PANE => Some(DropKind::Pane),
+        other => {
+            debug!("{name}: unknown kind {other}");
+            None
+        }
+    }
+}
+
+/// Session 的落点换成 kelp.h 的 KELP_DROP_* 标志位。
+fn drop_flags(drop: Option<usize>) -> u32 {
+    // 过渡：落点还是格子号，没有藏图像的情况（B1 后面的提交改成按落点给）。
+    if drop.is_some() { abi::DROP_ACCEPT } else { 0 }
 }
 
 /// # Safety
@@ -1442,11 +1453,10 @@ mod tests {
             kelp_window_drop_files: fn(*mut Window, f64, f64, *const *const c_char, usize) -> bool;
             kelp_window_drop_text: fn(*mut Window, f64, f64, *const c_char) -> bool;
             kelp_tab_select: fn(*mut Window, u64) -> ();
-            kelp_window_drop_hover: fn(*mut Window, f64, f64, u8) -> usize;
+            kelp_window_drop_hover: fn(*mut Window, f64, f64, u8) -> u32;
+            kelp_window_drop_perform: fn(*mut Window, f64, f64, u8) -> bool;
             kelp_window_drop_exit: fn(*mut Window) -> ();
             kelp_window_drag_end: fn(*mut Window) -> ();
-            kelp_pane_move_to_tab: fn(*mut Window, u64, usize) -> ();
-            kelp_tab_move_to_window: fn(*mut Window, u64, usize) -> ();
             kelp_tab_move_to_new_window: fn(*mut Window, u64) -> ();
             kelp_window_scroll: fn(*mut Window, f64, f64, f64, f64, u8, u8, u8, u32) -> ();
             kelp_string_free: fn(KelpString) -> ();

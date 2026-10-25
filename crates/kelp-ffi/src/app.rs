@@ -813,11 +813,19 @@ impl Default for Scratch {
                 pane: 0,
                 rect: KelpRect::default(),
                 title: KelpString::NULL,
+                thumb: std::ptr::null(),
+                thumb_w: 0,
+                thumb_h: 0,
+                thumb_stride: 0,
             },
             tab_drag: KelpTabDrag {
                 tab: 0,
                 rect: KelpRect::default(),
                 title: KelpString::NULL,
+                thumb: std::ptr::null(),
+                thumb_w: 0,
+                thumb_h: 0,
+                thumb_stride: 0,
             },
         }
     }
@@ -927,10 +935,12 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             rect: r,
             title,
         } => {
+            // 缩略图还没接上（B1 后面的提交），先给 NULL：Swift 用标题图。
             scratch.pane_drag = KelpPaneDrag {
                 pane: pane.get(),
                 rect: rect(r),
                 title: KelpString::borrow(title.as_bytes()),
+                ..Scratch::default().pane_drag
             };
             d.pane_drag = &scratch.pane_drag;
             abi::EFFECT_BEGIN_PANE_DRAG
@@ -944,6 +954,7 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
                 tab: tab.get(),
                 rect: rect(r),
                 title: KelpString::borrow(title.as_bytes()),
+                ..Scratch::default().tab_drag
             };
             d.tab_drag = &scratch.tab_drag;
             abi::EFFECT_BEGIN_TAB_DRAG

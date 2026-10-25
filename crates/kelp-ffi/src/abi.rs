@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 19;
+pub const ABI_VERSION: u32 = 20;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -102,6 +102,10 @@ pub struct KelpPaneDrag {
     pub pane: u64,
     pub rect: KelpRect,
     pub title: KelpString,
+    pub thumb: *const u8,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_stride: u32,
 }
 
 /// `kelp_tab_drag_s`：BEGIN_TAB_DRAG 的数据，效果里放的是指向它的指针。
@@ -111,6 +115,10 @@ pub struct KelpTabDrag {
     pub tab: u64,
     pub rect: KelpRect,
     pub title: KelpString,
+    pub thumb: *const u8,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_stride: u32,
 }
 
 /// `kelp_agent_notify_s`：AGENT_NOTIFY 的数据。
@@ -196,6 +204,8 @@ pub const AGENT_NOTIFY_DONE: u8 = 1;
 
 pub const DROP_TAB: u8 = 0;
 pub const DROP_PANE: u8 = 1;
+pub const DROP_ACCEPT: u32 = 1;
+pub const DROP_HIDE_IMAGE: u32 = 2;
 
 pub const TERMINATE_NOW: u8 = 0;
 pub const TERMINATE_CANCEL: u8 = 1;
@@ -488,12 +498,28 @@ pub(crate) mod tests {
             layout!(
                 "kelp_pane_drag_s",
                 KelpPaneDrag,
-                [pane: u64, rect: KelpRect, title: KelpString]
+                [
+                    pane: u64,
+                    rect: KelpRect,
+                    title: KelpString,
+                    thumb: *const u8,
+                    thumb_w: u32,
+                    thumb_h: u32,
+                    thumb_stride: u32,
+                ]
             ),
             layout!(
                 "kelp_tab_drag_s",
                 KelpTabDrag,
-                [tab: u64, rect: KelpRect, title: KelpString]
+                [
+                    tab: u64,
+                    rect: KelpRect,
+                    title: KelpString,
+                    thumb: *const u8,
+                    thumb_w: u32,
+                    thumb_h: u32,
+                    thumb_stride: u32,
+                ]
             ),
             layout!(
                 "kelp_agent_notify_s",
@@ -670,6 +696,8 @@ pub(crate) mod tests {
             b("KELP_AGENT_NOTIFY_DONE", AGENT_NOTIFY_DONE),
             b("KELP_DROP_TAB", DROP_TAB),
             b("KELP_DROP_PANE", DROP_PANE),
+            c("KELP_DROP_ACCEPT", DROP_ACCEPT),
+            c("KELP_DROP_HIDE_IMAGE", DROP_HIDE_IMAGE),
             b("KELP_TERMINATE_NOW", TERMINATE_NOW),
             b("KELP_TERMINATE_CANCEL", TERMINATE_CANCEL),
             b("KELP_TERMINATE_LATER", TERMINATE_LATER),
