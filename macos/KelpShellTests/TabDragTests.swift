@@ -102,6 +102,59 @@ final class TabDragTests: XCTestCase {
         XCTAssertEqual(top(), .unknown, "a loop")
     }
 
+    // MARK: 拖动图像
+
+    /// 开会话时拖动图像放在哪：有缩略图时中心在指针下面（tab、pane 都是）；没有时 tab 用标题图，中心
+    /// 对着被拖的 tab 现在画的地方。开了会话记下图像和它相对指针的位置，会话结束时清掉。pane 只用
+    /// 拖动开会话，按下不开。会话换成记录的（DragSeams），窗口不显示。
+    func testDragImagesStartUnderThePointer() throws {
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let controller = TerminalWindowController(contentSize: NSSize(width: 400, height: 300), runtime: nil)
+        defer { controller.detach() }
+        let view = controller.view
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type, location: view.convert(NSPoint(x: 100, y: 200), to: nil), modifierFlags: [],
+                    timestamp: 0, windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0,
+                    clickCount: 1, pressure: 1))
+        }
+        let pixels = [UInt8](repeating: 255, count: 4 * 4 * 2)
+        let thumb = try XCTUnwrap(
+            pixels.withUnsafeBufferPointer { DragImage.thumbnail($0.baseAddress, width: 4, height: 2, stride: 16) })
+        func center(_ index: Int) -> NSPoint? {
+            seams.sessions.count > index ? seams.sessions[index].items.first.map {
+                NSPoint(x: $0.draggingFrame.midX, y: $0.draggingFrame.midY)
+            } : nil
+        }
+        let pointer = NSPoint(x: 100, y: 200)
+        let rect = CGRect(x: 10, y: 0, width: 120, height: 28)
+
+        seams.current = try event(.leftMouseDragged)
+        controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t", thumb: thumb))
+        XCTAssertEqual(center(0), pointer, "a thumbnail sits under the pointer")
+        let image = try XCTUnwrap(controller.dragImage)
+        XCTAssertEqual(image.offset, CGSize(width: -image.image.size.width / 2, height: -image.image.size.height / 2))
+        controller.sessionEnded(at: .zero, operation: .move)
+        XCTAssertNil(controller.dragImage)
+
+        controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t"))
+        XCTAssertEqual(center(1), NSPoint(x: rect.midX, y: view.bounds.height - rect.midY), "the title image")
+        controller.sessionEnded(at: .zero, operation: .move)
+
+        controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
+        XCTAssertEqual(center(2), pointer)
+        XCTAssertNotNil(controller.dragImage)
+        controller.sessionEnded(at: .zero, operation: .move)
+
+        seams.current = try event(.leftMouseDown)
+        controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
+        XCTAssertEqual(seams.sessions.count, 3, "a press does not start a pane session")
+        XCTAssertNil(controller.dragImage)
+        XCTAssertEqual(seams.opened, 0)
+    }
+
     // MARK: 新窗口的位置
 
     /// 新窗口照源窗口的大小，按下的那一点（离左上角 40、20）落在松手的地方。

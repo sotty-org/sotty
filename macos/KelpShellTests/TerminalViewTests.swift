@@ -436,6 +436,17 @@ final class TerminalViewTests: XCTestCase {
         _ = view.draggingEntered(drag)
         XCTAssertEqual(drag.enumerated, before)
 
+        // 松手以后不发 draggingExited：下一次拖进来同样从"没藏"算起。
+        recorder.hover = [.accept, .hideImage]
+        _ = view.draggingUpdated(drag)
+        XCTAssertNil(contents())
+        _ = view.performDragOperation(drag)
+        item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)
+        _ = view.draggingEntered(drag)
+        XCTAssertNil(contents(), "hidden again in the next drag")
+        view.draggingExited(drag)
+        item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)
+
         source.dragImage = nil
         recorder.hover = [.accept, .hideImage]
         _ = view.draggingUpdated(drag)
