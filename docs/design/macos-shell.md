@@ -824,7 +824,7 @@ Swift 调进 Rust 的其他入口：
 - 测试（Swift）：
   - `TabDragTests`：`testDragImagesKeepThePointerWhereItGrabbed`（tab 的缩略图、标题图都按比例锚点，pane 挂在顶边中间，按下不开 pane 的会话）、`testAnchorsStayInsideTheImage`、`testALateThumbnailReplacesTheTitleImage`（换图前后指针在图像里的比例不变，kind、id 对不上和会话结束后不管，藏着时待换、放回或离开时才换）。
   - `TerminalViewTests`：`testTabsAndPanesAskWhereTheyLand`（view 怎么问、怎么交，别的进程的、不是终端窗口拖来的同类型不收，松手前关掉飞过去的动画）；`testTheDragImageHidesOverTheStrip`（藏起、放回、回答没变不改、离开再进来）；`testThumbnailsKeepTheirColors`（2×1 的红、蓝像素读回来 R、B 没反，行尾填充、NULL、宽高 0、行不够长，效果结构里的 thumb）。
-  - `RuntimeTests` 接真库：`testATornTabCarriesItsThumbnail`（终端背景配成 #204060，拖出的 tab 的图像是缩略图大小、颜色对得上；debug 构建 Rust 等图最多 2 s，所以 BEGIN 时就带着图）、`testATornTabLandsWhereRustSays`（顶部 tab 条拖出、源窗口的 tab 条上收并藏起图像、源窗口的终端区收、别的窗口的终端区收、落在别的窗口的 tab 条上挪过去、会话结束后不再收、不开新窗口）、`testATabDropsIntoAWindowWithItsSidebarHidden`（从侧栏往右拖出、分屏进收起了侧栏的窗口的 pane）、`testAHiddenWindowEndsATabDragAtOnce`、`testAPaneDragsOntoAnotherWindowsStrip`（从抓手拖出窗口才开会话；窗口没显示时当场收尾；开了会话时别的窗口的终端区不收、tab 条收并藏起图像，pane 成了新 tab）。
+  - `RuntimeTests` 接真库：`testATornTabCarriesItsThumbnail`（终端背景配成 #204060，拖出时先挂标题图，tick 到 `DRAG_IMAGE` 来了换成缩略图：缩略图大小、颜色对得上，锚点不变，会话的图像换了一次；不接 `DRAG_IMAGE` 时它挂，变异过）、`testATornTabLandsWhereRustSays`（顶部 tab 条拖出、源窗口的 tab 条上收并藏起图像、源窗口的终端区收、别的窗口的终端区收、落在别的窗口的 tab 条上挪过去、会话结束后不再收、不开新窗口）、`testATabDropsIntoAWindowWithItsSidebarHidden`（从侧栏往右拖出、分屏进收起了侧栏的窗口的 pane）、`testAHiddenWindowEndsATabDragAtOnce`、`testAPaneDragsOntoAnotherWindowsStrip`（从抓手拖出窗口才开会话；窗口没显示时当场收尾；开了会话时别的窗口的终端区不收、tab 条收并藏起图像，pane 成了新 tab）。
   - 开会话全换成记录的，真的那一步换成计数的（AGENTS.md）。藏起图像在单独建的 NSDraggingItem 上测：测试调图像的 block，不读 `imageComponents`（【实测】2026-10-25：第一次读以后就缓存着，之后换了 block 也还是旧的；`setDraggingFrame(_:contents: nil)` 在这种对象上也不清掉图像，所以藏起用 `imageComponentsProvider = nil`）。真会话里藏起、放回生不生效【待验证】，在手动清单里。
 - 还没有的：tab 的 VoiceOver 元素挪到 A2b（kelp-ac，tab 的位置改成按需查询，不放进 `TABS_CHANGED`）；`TabAnnouncer` 的播报照常。tab 松在 Kelp 的 Settings 窗口上会当成拖出窗口、开新窗口（`dropsOnKelp` 只按终端窗口的 frame 判断，原生版就是这样），要不要改等用户看过再定。
 
@@ -1526,7 +1526,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 拖出手感：按住第二个 tab 往右拖，它先在 tab 条里跟着指针走、别的 tab 滑开让位；再往下拖，离开 tab 条超过约 24 pt 时变成系统的拖动图像：图像出现在指针下面，不跳；原位的 tab 收起，邻居滑过来补上，窗口切到右边的 tab（拖的是最后一个时切到左边的）。拖回自己的 tab 条上方，让出一格、画虚线框，松开挪到那里。拖到一半按 Esc：图像不滑回去，tab 回到原位，窗口切回它。侧栏在左时往右拖出侧栏，一样。
   - 拖动图像：拖出 tab 条以后，指针下面挂的是这个 tab 内容的缩略图（圆角、有边，长边约 200 pt），颜色和窗口里一样，不偏红、不偏蓝；指针在缩略图里的位置和它抓在 tab 上的位置比例一样。拖出那一下不顿：满屏中文时、刚启动后第一次拖时都看（用 release 构建）。
   - 藏起图像：拖回任何一个窗口的 tab 条上方，缩略图消失，换成 tab 条里跟着指针走的 tab；离开 tab 条（到终端区上、到窗口外面），缩略图回来，位置还在指针下面同一处，不跳。
-  - 中途换图（用 release 构建看，debug 构建会等图）：刚启动 Kelp 就拖出一个 tab，先挂的可能是标题条，随后换成缩略图。换的时候只变大小，指针在图像里的位置不变（抓在 tab 左边的，指针还在缩略图左边）。换图那一刻指针正在某个 tab 条上（图像藏着）：图像不露出来；离开 tab 条以后出现的是缩略图，不是标题条；直接拖出窗口外面也是缩略图。拖着不动等图换上也一样（换图在拖动时照样送到，这一条同时验证拖动循环里 Kelp 的定时器照常跑）。
+  - 中途换图（Rust 不等图，拖出时几乎总是先挂标题条：kelp-d9 实测 release 108 次里 108 次靠补发，补发在拖出后 7–25 ms 到，满屏中文见过 86 ms）：刚启动 Kelp 就拖出一个 tab，先挂的可能是标题条，随后换成缩略图。换的时候只变大小，指针在图像里的位置不变（抓在 tab 左边的，指针还在缩略图左边）。换图那一刻指针正在某个 tab 条上（图像藏着）：图像不露出来；离开 tab 条以后出现的是缩略图，不是标题条；直接拖出窗口外面也是缩略图。拖着不动等图换上也一样（换图在拖动时照样送到，这一条同时验证拖动循环里 Kelp 的定时器照常跑）。
   - 拖出窗口边：侧栏放左边，按住侧栏第一个 tab 往上拖出窗口上边约 24 pt 以外：变成拖动图像，松在桌面上开成新窗口。tab 条在上方时，按住第一个 tab 往左拖出窗口左边、按住最后一个往右拖出右边，一样。在窗口里面越过列表的两头不算。
   - 让出一格：拖到另一个窗口的 tab 条上方，指针经过各格时空位跟着移，邻居滑开；松开以后 tab 落在空位上，成为那个窗口的活动 tab，原窗口少一个。
   - 自动滚动：另一个窗口开 20 个 tab 让 tab 条放不下，拖着 tab 停在它的 tab 条一端约 24 pt 以内：tab 条自己滚，越靠近端点越快，离开端点区就停；松开插在滚到的地方。
