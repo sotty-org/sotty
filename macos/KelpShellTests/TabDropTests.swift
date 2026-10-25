@@ -349,7 +349,7 @@ extension RuntimeTests {
 
     /// Drawn 下分屏的 pane 也能拖到别的窗口：从抓手拖出窗口时 Rust 发 BEGIN_PANE_DRAG，Swift 用那次
     /// 拖动开会话。窗口没显示时不开会话，Swift 当场告诉 Rust 拖完了（别的窗口的 tab 条再问就不收）；
-    /// 开了会话时（图像取消时滑回起点，和 tab 不同），别的窗口的终端区不收 pane、tab 条收（藏起图像），
+    /// 开了会话时（图像取消时不滑回起点，和 tab 一样），别的窗口的终端区不收 pane、tab 条收（藏起图像），
     /// 松手 pane 成了那个窗口的新 tab；会话结束后 Rust 忘了在拖。
     func testAPaneDragsOntoAnotherWindowsStrip() throws {
         let restore = try isolateShell()
@@ -397,7 +397,7 @@ extension RuntimeTests {
         let pane = try XCTUnwrap(try dragAPaneOut(controller, seams) { asked }, "the handle again")
         XCTAssertEqual(seams.sessions.count, 1)
         XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDragged)
-        XCTAssertEqual(seams.sessions.first?.slidesBack, true)
+        XCTAssertEqual(seams.sessions.first?.slidesBack, false)
         XCTAssertTrue(runtime.dragSource === controller)
         XCTAssertNil(controller.draggedTab, "a pane, not a tab")
         XCTAssertEqual(other.view.draggingUpdated(board(pane, at: terminal)), [], "not on a terminal")
