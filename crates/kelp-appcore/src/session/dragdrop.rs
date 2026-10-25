@@ -39,6 +39,8 @@ pub(super) struct SystemDrag {
     /// 拖出 tab 时源窗口切到了相邻的 tab：结束时 tab 还在源窗口里（取消了，或者放回了自己的
     /// tab 栏）就切回来。
     pub(super) reselect: bool,
+    /// 什么时候拖出窗口的（debug 日志记 DRAG_IMAGE 晚了多久）。
+    pub(super) started: Instant,
 }
 
 /// 拖放经过窗口时画的提示，和指针在哪（逻辑 pt，自动滚动按它算）。
@@ -334,9 +336,7 @@ impl Session {
             .get(pane)
             .map(|p| crate::tabbar::display_title(&p.title))
             .unwrap_or_default();
-        let thumb = self
-            .thumbs
-            .take(Dragged::Pane(pane), crate::thumbnail::wait());
+        let thumb = self.thumbs.take(Dragged::Pane(pane));
         if let Some(ws) = self.windows.get_mut(win) {
             ws.pane_drag = None;
         }
@@ -401,21 +401,52 @@ impl Session {
         })
     }
 
-    /// 让拖动缩略图（[`crate::thumbnail`]）跟上窗口里的拖动：拖起来了就在后台画，拖动结束、取消
-    /// 了就丢掉结果。拖动的状态会变的地方都调它：过阈值、松手、Esc、失焦、弹菜单、tab 挪走。上一个
-    /// 线程还在画时不起新的，下一次移动再试。
+    /// 让拖动缩略图（[`crate::thumbnail`]）跟上拖动：窗口里拖起来了、或者交给了系统还没有图，就在
+    /// 后台画；拖动结束、取消了就丢掉。拖动的状态会变的地方都调它：过阈值、松手、Esc、失焦、弹菜单、
+    /// tab 挪走、drag_end、上一张的结果回来。上一个任务还在画时不起新的，它的结果回来时再试。
     pub(super) fn sync_thumbnail(&mut self) {
-        let want = self.dragged_in_windows();
-        if self.thumbs.pending() == want.map(|(_, item)| item) {
-            return;
+        let want = self
+            .dragged_in_windows()
+            .or_else(|| self.system_drag.map(|d| (d.source, d.item)));
+        if self.thumbs.key() != want.map(|(_, item)| item) {
+            self.thumbs.forget();
         }
-        self.thumbs.discard();
-        let Some((win, item)) = want.filter(|_| !self.thumbs.busy()) else {
+        let Some((win, item)) = want.filter(|_| self.thumbs.key().is_none() && !self.thumbs.busy())
+        else {
             return;
         };
         if let Some(job) = self.thumbnail_job(win, item) {
-            self.thumbs.start(item, job);
+            let tx = self.main_tx.clone();
+            self.thumbs.start(item, job, move |job, thumb| {
+                tx.send(MainMsg::Thumbnail { job, thumb });
+            });
         }
+    }
+
+    /// 缩略图的后台任务画完了：是正在系统拖动的那个、源窗口还在，就补发 DRAG_IMAGE（拖出时还没画好，
+    /// BEGIN_*_DRAG 没带图）。还在窗口里拖的留着，拖出时跟着 BEGIN_*_DRAG 发。
+    pub(super) fn thumbnail_arrived(
+        &mut self,
+        job: u64,
+        thumb: Option<crate::thumbnail::Thumbnail>,
+    ) {
+        if let Some(item) = self.thumbs.arrived(job, thumb)
+            && let Some(drag) = self.system_drag.filter(|d| d.item == item)
+            && self.is_window(drag.source)
+            && let Some(thumb) = self.thumbs.take(item)
+        {
+            debug!(
+                "drag image for {item:?} sent {:?} after it left the window",
+                drag.started.elapsed()
+            );
+            let (kind, id) = match item {
+                Dragged::Tab(tab) => (DropKind::Tab, tab.get()),
+                Dragged::Pane(pane) => (DropKind::Pane, pane.get()),
+            };
+            self.effects
+                .push_window(drag.source, WindowEffect::DragImage { kind, id, thumb });
+        }
+        self.sync_thumbnail();
     }
 
     /// 画 `item` 的缩略图要的东西：拖 pane 是这个 pane，拖 tab 是 tab 里的所有 pane，按 `win` 现在的
@@ -452,7 +483,7 @@ impl Session {
             size: (area.w, area.h),
             panes,
             #[cfg(test)]
-            hold: None,
+            hold: self.thumb_hold.take(),
         })
     }
 
@@ -482,6 +513,7 @@ impl Session {
             None => return,
         };
         let drag = self.system_drag.take();
+        self.sync_thumbnail();
         if let Some(ws) = self.windows.get_mut(win) {
             ws.tab_drag = None;
             ws.pressed_close = None;
@@ -528,6 +560,7 @@ impl Session {
             source: win,
             item,
             reselect: false,
+            started: Instant::now(),
         });
     }
 
@@ -573,9 +606,7 @@ impl Session {
         } else {
             drag.from().checked_sub(1)
         };
-        let thumb = self
-            .thumbs
-            .take(Dragged::Tab(tab), crate::thumbnail::wait());
+        let thumb = self.thumbs.take(Dragged::Tab(tab));
         self.start_system_drag(win, Dragged::Tab(tab));
         let title = self.tab_title(tab);
         self.effects.push_window(

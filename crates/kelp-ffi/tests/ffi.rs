@@ -64,6 +64,8 @@ mod macos {
         tab_drag: Option<(u64, KelpRect, String)>,
         /// BEGIN_PANE_DRAG、BEGIN_TAB_DRAG 的缩略图（拷了一份）。
         thumb: Option<Thumb>,
+        /// DRAG_IMAGE：KELP_DROP_*、编号、缩略图。
+        drag_image: Option<(u8, u64, Thumb)>,
         /// SET_CURSOR：KELP_CURSOR_*。
         cursor: Option<u8>,
         /// SETTINGS_FAILED：原因。
@@ -199,6 +201,15 @@ mod macos {
                 }
                 _ => None,
             },
+            drag_image: (e.tag == EFFECT_DRAG_IMAGE).then(|| {
+                let d = unsafe { &*e.data.drag_image };
+                let thumb = Thumb::read(d.thumb, d.thumb_w, d.thumb_h, d.thumb_stride);
+                (
+                    d.kind,
+                    d.id,
+                    thumb.expect("DRAG_IMAGE always has a thumbnail"),
+                )
+            }),
             cursor: if e.tag == EFFECT_SET_CURSOR {
                 Some(unsafe { e.data.cursor })
             } else {
@@ -406,6 +417,37 @@ esac
             unsafe { kelp_app_tick(app, null_mut()) };
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// 拖出去的东西（KELP_DROP_* 的 `kind`、编号 `id`）的缩略图。拖出时（`seen`）已经画好的跟着
+    /// BEGIN_*_DRAG，之后不再补发 DRAG_IMAGE；没画好的 tick 到源窗口 `win_ud` 收到一次
+    /// DRAG_IMAGE。结果是后台线程交回的：叫过 wakeup（调用前把 WAKES 清零），发出以后空闲时不再叫。
+    fn drag_thumb(app: *mut App, seen: &[Seen], win_ud: usize, kind: u8, id: u64) -> Thumb {
+        let idle_after = || {
+            unsafe { kelp_app_tick(app, null_mut()) };
+            let wakes = WAKES.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(WAKES.load(Ordering::SeqCst), wakes, "woken while idle");
+            unsafe { kelp_app_tick(app, null_mut()) };
+            let later = take_seen();
+            assert!(later.iter().all(|s| s.drag_image.is_none()), "{later:?}");
+        };
+        if let Some(thumb) = seen.iter().find_map(|s| s.thumb.clone()) {
+            idle_after();
+            return thumb;
+        }
+        let seen = wait_for(app, EFFECT_DRAG_IMAGE);
+        let images: Vec<_> = seen.iter().filter(|s| s.drag_image.is_some()).collect();
+        assert_eq!(images.len(), 1, "{seen:?}");
+        assert_eq!(images[0].win_ud, win_ud);
+        let (k, i, thumb) = images[0].drag_image.clone().unwrap();
+        assert_eq!((k, i), (kind, id));
+        assert!(
+            WAKES.load(Ordering::SeqCst) > 0,
+            "the result never woke the host"
+        );
+        idle_after();
+        thumb
     }
 
     /// 等到收到 `tag`，交回这期间收到的全部效果。
@@ -856,6 +898,7 @@ esac
         // 800 pt 宽、tab 栏是标题栏那 28 pt：两个 tab 从红绿灯右边排起，各 240 pt，a 在
         // x=150 处。按下、沿栏拖 10 pt，再往下拖出栏 24 pt 以上。
         let tear = || {
+            WAKES.store(0, Ordering::SeqCst);
             unsafe {
                 kelp_window_mouse_move(win, 150.0, 14.0, 0);
                 kelp_window_mouse_button(win, MOUSE_PRESS, 0, 0, 150.0, 14.0, 1);
@@ -873,10 +916,7 @@ esac
         assert!(!title.is_empty());
         // 缩略图画的是 a 的网格区域（tab 栏下面的整个 800 pt 宽），新开的 shell 只有一行，下边是
         // 背景色。
-        let thumb = seen
-            .iter()
-            .find_map(|s| s.thumb.clone())
-            .expect("a thumbnail");
+        let thumb = drag_thumb(app, &seen, 0x5C, DROP_TAB, a);
         thumb.check((800.0, 500.0 - 28.0));
         let [r, g, b_, _] = thumb.at(thumb.w / 2, thumb.h - 20);
         assert_eq!([r, g, b_], bg, "the bottom is the background");
@@ -1004,6 +1044,7 @@ esac
             let seen = take_seen();
             let cursors: Vec<_> = seen.iter().filter_map(|s| s.cursor).collect();
             assert_eq!(cursors, [CURSOR_OPEN_HAND], "{seen:?}");
+            WAKES.store(0, Ordering::SeqCst);
             unsafe {
                 kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 34.0, 1);
                 kelp_window_mouse_move(win_a, x, 100.0, 1);
@@ -1018,12 +1059,8 @@ esac
             let seen = take_seen();
             let drags: Vec<_> = seen.iter().filter_map(|s| s.pane_drag.clone()).collect();
             assert_eq!(drags.len(), 1, "{seen:?}");
-            let (_, rect, _) = drags[0];
-            let thumb = seen
-                .iter()
-                .find_map(|s| s.thumb.clone())
-                .expect("a thumbnail");
-            thumb.check((rect.w, rect.h));
+            let (pane, rect, _) = drags[0];
+            drag_thumb(app, &seen, A, DROP_PANE, pane).check((rect.w, rect.h));
             drags.into_iter().next().unwrap()
         };
         let end = || unsafe {

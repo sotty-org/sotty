@@ -164,6 +164,13 @@ pub enum WindowEffect {
         font_weight: f32,
         text: String,
     },
+    /// 系统拖动的缩略图画好了（kelp.h 的 DRAG_IMAGE），只发给源窗口：BEGIN_*_DRAG 发出时还没画好的，
+    /// 画好以后补发，同一次拖动最多一次。`id` 是 tab 或 pane 的编号（按 `kind`）。
+    DragImage {
+        kind: crate::session::DropKind,
+        id: u64,
+        thumb: Thumbnail,
+    },
     /// 结束这次就地编辑：`keep` 时提交（结果照常经队列回报），否则丢掉输入框、不回报（tab 被关
     /// 了）。已经结束了就什么也不做。
     EndInlineEdit {
@@ -317,6 +324,12 @@ impl std::fmt::Debug for WindowEffect {
                 .field("sheet", sheet)
                 .finish(),
             Self::DismissSheet(id) => f.debug_tuple("DismissSheet").field(id).finish(),
+            Self::DragImage { kind, id, thumb } => f
+                .debug_struct("DragImage")
+                .field("kind", kind)
+                .field("id", id)
+                .field("thumb", thumb)
+                .finish(),
             // 标题可能带路径、主机名：只给字节数。
             Self::BeginPaneDrag {
                 pane,

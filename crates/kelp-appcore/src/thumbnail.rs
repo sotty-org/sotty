@@ -1,16 +1,19 @@
-//! 拖动图像的缩略图（kelp.h 的 `kelp_pane_drag_s.thumb`）：拖 tab、拖 pane 过了
-//! [`crate::tabdrag::THRESHOLD`] 就在后台线程画，拖出窗口那一刻取（[`Thumbnailer::take`]），最多等
-//! [`WAIT`]。没拖出就结束的丢掉。
+//! 拖动图像的缩略图（kelp.h 的 `kelp_pane_drag_s.thumb` 和 DRAG_IMAGE）：拖 tab、拖 pane 过了
+//! [`crate::tabdrag::THRESHOLD`] 就在后台线程画。拖出窗口那一刻已经画好就跟着 BEGIN_*_DRAG 发
+//! （[`Thumbnailer::take`]），没好不等，画好以后由 Session 另发 DRAG_IMAGE（[`Thumbnailer::arrived`]）。
+//! 没拖出就结束的丢掉。
 //!
 //! 每次新建一个小的离屏渲染器（和窗口共用 GpuContext），按缩小后的尺寸直接画快照的副本，读回就
 //! 丢。用的是新的 PaneView，不动 pane 自己的 view 和快照里的 damage。小图集参数只给这里用（见
 //! [`config`]），窗口的渲染器不变。kitty 图片要重新解码，多半等不到，缩略图里缺。
 //!
-//! 后台线程只拿自己的数据（快照副本、配置、GpuContext），结果只经 channel 交回，不碰 Session；
-//! 取的一方先没了（Session 释放、结果被丢掉）时发送失败，线程照常结束。
+//! 后台线程只拿自己的数据（快照副本、配置、GpuContext），结果交给 `deliver`（Session 里是发进主线程
+//! 队列），不碰 Session；Session 先释放时发送失败，线程照常结束。
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+#[cfg(test)]
+use std::sync::mpsc::Receiver;
+#[cfg(test)]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,25 +22,11 @@ use kelp_render::ui::Rect;
 use kelp_render::{FrameOutcome, GpuContext, PaneView, RenderConfig, Renderer};
 use log::debug;
 
-/// 拖出那一刻图还没好时，主线程最多再等多久。依据（10-25 离屏实测，小图集）：后台画从交出去到
-/// 拿到图，ASCII 和半屏中文 p50 4–7 ms，最大 16.0 ms。120 Hz 下是 2 帧。
-pub const WAIT: Duration = Duration::from_millis(16);
-
-/// 发效果时实际等多久：release 构建是 [`WAIT`]。debug 构建画得慢得多（没优化的字形栅格化、编码），
-/// 16 ms 里几乎画不完，测试（kelp-ffi、Swift 的 RuntimeTests）又要看到图，所以等 2 s。
-pub fn wait() -> Duration {
-    if cfg!(debug_assertions) {
-        Duration::from_secs(2)
-    } else {
-        WAIT
-    }
-}
-
 /// 缩略图的长边（逻辑 pt），像素再乘窗口的 scale。pane 比它小时不放大。
 pub const LONG_SIDE: f32 = 200.0;
 
-/// 后台线程画到字形齐最多花多久，到了还没齐就不要了。只是给线程的寿命设个上限：主线程最多等
-/// [`WAIT`]，比这早得多就不等了。
+/// 后台线程画到字形齐最多花多久，到了还没齐就不要了：给线程的寿命设个上限，免得一直占着
+/// "在忙"，下一次拖动起不了。
 const DRAW_LIMIT: Duration = Duration::from_millis(200);
 
 /// 一张缩略图：RGBA8，一行 `width * 4` 字节，alpha 恒为 255。
@@ -88,40 +77,62 @@ pub fn pixel_size(size: (f32, f32), scale: f64) -> ((u32, u32), f64) {
     ((px(size.0), px(size.1)), s)
 }
 
+/// 这次拖动的缩略图到了哪一步。
+enum State {
+    /// 在画，任务编号。
+    Drawing(u64),
+    Ready(Thumbnail),
+    /// 取走了，或者画不出来。这次拖动不再画。
+    Done,
+}
+
 /// 同一时间最多一个缩略图任务。`K` 是画的是什么（Session 里是被拖的 tab 或 pane）。
 pub struct Thumbnailer<K> {
-    /// 最近起的线程。被丢掉的任务线程还在跑时也留着，免得同时画两张。
+    next: u64,
+    /// 还在画的任务（结果可能已经不要了）：它的结果回来（[`Thumbnailer::arrived`]）之前不起新的。
+    running: Option<u64>,
+    /// 这次拖动的缩略图。
+    current: Option<(K, State)>,
+    #[cfg(test)]
     worker: Option<JoinHandle<()>>,
-    pending: Option<(K, Receiver<Option<Thumbnail>>)>,
 }
 
 impl<K> Default for Thumbnailer<K> {
     fn default() -> Self {
         Thumbnailer {
+            next: 0,
+            running: None,
+            current: None,
+            #[cfg(test)]
             worker: None,
-            pending: None,
         }
     }
 }
 
 impl<K: Copy + PartialEq + std::fmt::Debug> Thumbnailer<K> {
-    /// 上一个线程还在跑（结果可能已经丢掉了）。
+    /// 上一个任务还在画（结果可能已经丢掉了）。
     pub fn busy(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+        self.running.is_some()
     }
 
-    /// 正在等着取的任务画的是什么。
-    pub fn pending(&self) -> Option<K> {
-        self.pending.as_ref().map(|(key, _)| *key)
+    /// 这次拖动的缩略图画的是什么（在画、画好了、取走了都算），丢掉以后是 None。
+    pub fn key(&self) -> Option<K> {
+        self.current.as_ref().map(|(key, _)| *key)
     }
 
-    /// 在后台线程画 `job`，换掉还没取的结果。上一个线程还在跑、线程起不来时不画，返回 false。
-    pub fn start(&mut self, key: K, job: Job) -> bool {
+    /// 在后台线程画 `job`，换掉现在的。画完（包括画不出来）把任务编号和结果交给 `deliver`，由它交回
+    /// 主线程，主线程再调 [`Thumbnailer::arrived`]。上一个任务还在画、线程起不来时不画，返回 false。
+    pub fn start(
+        &mut self,
+        key: K,
+        job: Job,
+        deliver: impl FnOnce(u64, Option<Thumbnail>) + Send + 'static,
+    ) -> bool {
         if self.busy() {
             debug!("drag thumbnail for {key:?} not started: the previous one is still drawing");
             return false;
         }
-        let (tx, rx) = mpsc::channel();
+        let id = self.next;
         let spawned = std::thread::Builder::new()
             .name("kelp-thumbnail".into())
             .spawn(move || {
@@ -129,51 +140,62 @@ impl<K: Copy + PartialEq + std::fmt::Debug> Thumbnailer<K> {
                 let thumb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(job)))
                     .ok()
                     .flatten();
-                // 取的一方已经没了（丢掉了、Session 释放了）：没人要，不算错。
-                let _ = tx.send(thumb);
+                deliver(id, thumb);
             });
         match spawned {
-            Ok(worker) => {
-                self.worker = Some(worker);
-                self.pending = Some((key, rx));
+            Ok(_worker) => {
+                self.next += 1;
+                self.running = Some(id);
+                self.current = Some((key, State::Drawing(id)));
+                #[cfg(test)]
+                {
+                    self.worker = Some(_worker);
+                }
                 true
             }
             Err(e) => {
                 debug!("drag thumbnail thread did not start: {e}");
-                self.pending = None;
                 false
             }
         }
     }
 
-    /// 丢掉还没取的结果（拖动结束、取消了）。线程画完时发送失败，自己结束。
-    pub fn discard(&mut self) {
-        self.pending = None;
+    /// 丢掉这次拖动的缩略图（拖动结束、取消了）。还在画的照常画完，结果回来时扔掉。
+    pub fn forget(&mut self) {
+        self.current = None;
     }
 
-    /// 取 `key` 的缩略图：已经好了直接给，没好最多等 `wait`。没有它的任务、画不出来、超时时
-    /// 为 None。取过就没了。
-    pub fn take(&mut self, key: K, wait: Duration) -> Option<Thumbnail> {
-        let (pending, rx) = self.pending.take()?;
-        if pending != key {
+    /// 任务 `job` 的结果回来了。是这次拖动的、画出来了，返回画的是什么：拖动已经交给系统了的话，
+    /// 调用方这时取走发出去。
+    pub fn arrived(&mut self, job: u64, thumb: Option<Thumbnail>) -> Option<K> {
+        if self.running == Some(job) {
+            self.running = None;
+        }
+        let (key, state) = self.current.as_mut()?;
+        if !matches!(state, State::Drawing(id) if *id == job) {
             return None;
         }
-        let started = Instant::now();
-        let got = rx.recv_timeout(wait);
-        let waited = started.elapsed();
-        match got {
-            Ok(thumb) => {
-                debug!(
-                    "drag thumbnail for {key:?}: waited {waited:?}, {}",
-                    if thumb.is_some() { "drawn" } else { "failed" }
-                );
-                thumb
+        match thumb {
+            Some(thumb) => {
+                *state = State::Ready(thumb);
+                Some(*key)
             }
-            Err(RecvTimeoutError::Timeout) => {
-                debug!("drag thumbnail for {key:?}: timed out after {waited:?}");
+            None => {
+                *state = State::Done;
                 None
             }
-            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    /// 取 `key` 的缩略图：画好了就给，不等。取过就没了，这次拖动不再画。
+    pub fn take(&mut self, key: K) -> Option<Thumbnail> {
+        let (current, state) = self.current.as_mut()?;
+        if *current != key || !matches!(state, State::Ready(_)) {
+            return None;
+        }
+        match std::mem::replace(state, State::Done) {
+            State::Ready(thumb) => Some(thumb),
+            _ => None,
         }
     }
 
@@ -246,9 +268,29 @@ fn draw(job: Job) -> Option<Thumbnail> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
 
     const LONG: Duration = Duration::from_secs(30);
+
+    type Results = mpsc::Receiver<(u64, Option<Thumbnail>)>;
+
+    /// 起任务，结果交到返回的 channel 里（Session 里是主线程队列）。
+    fn start(t: &mut Thumbnailer<u32>, key: u32, job: Job) -> Option<Results> {
+        let (tx, rx) = mpsc::channel();
+        t.start(key, job, move |job, thumb| {
+            // 测试先结束了：没人收。
+            let _ = tx.send((job, thumb));
+        })
+        .then_some(rx)
+    }
+
+    /// 等结果回来，交给 `arrived`，返回它的结果。
+    fn arrive(t: &mut Thumbnailer<u32>, rx: &Results) -> Option<u32> {
+        let (job, thumb) = rx.recv_timeout(LONG).expect("the result comes back");
+        t.arrived(job, thumb)
+    }
 
     fn job(size: (f32, f32), text: &str) -> (Job, kelp_render::theme::Theme) {
         // 窗口的背景半透明：缩略图照样不透明。
@@ -287,14 +329,18 @@ mod tests {
         assert_eq!(pixel_size((150.0, 100.0), 2.0), ((300, 200), 2.0));
     }
 
-    /// 画出来的：尺寸按长边，不透明，背景是主题的背景，字画上了。
+    /// 画出来的：尺寸按长边，不透明，背景是主题的背景，字画上了。只能取一次。
     #[test]
     fn a_thumbnail_is_opaque_and_shows_the_text() {
         let (job, theme) = job((500.0, 250.0), "WWWWWWWWWWWWWWWWWWWW");
         let mut t = Thumbnailer::default();
-        assert!(t.start(1, job));
-        assert_eq!(t.pending(), Some(1));
-        let thumb = t.take(1, LONG).expect("drawn");
+        let rx = start(&mut t, 1, job).unwrap();
+        assert_eq!(t.key(), Some(1));
+        assert!(t.busy());
+        assert_eq!(t.take(1), None, "not drawn yet");
+        assert_eq!(arrive(&mut t, &rx), Some(1));
+        assert!(!t.busy());
+        let thumb = t.take(1).expect("drawn");
         assert_eq!((thumb.width, thumb.height), (400, 200));
         assert_eq!(thumb.rgba.len(), 400 * 200 * 4);
         let px: Vec<[u8; 4]> = thumb.rgba.as_chunks::<4>().0.to_vec();
@@ -308,49 +354,46 @@ mod tests {
             .filter(|&i| px[i][..3] != [bg.r, bg.g, bg.b])
             .count();
         assert!(ink > 50, "{ink}");
-        assert_eq!(t.pending(), None, "taken once");
-        assert_eq!(t.take(1, Duration::ZERO), None);
+        assert_eq!(t.take(1), None, "taken once");
+        assert_eq!(t.key(), Some(1), "this drag does not draw again");
     }
 
-    /// 同时最多一个：上一个线程还在画时不起新的，被丢掉的也算。别的东西的任务取不到，也不等。
+    /// 同时最多一个：上一个任务的结果回来之前不起新的，被丢掉的也算。丢掉的结果回来时只清"在忙"。
+    /// 别的东西的取不到。
     #[test]
     fn one_job_at_a_time() {
         let mut t = Thumbnailer::default();
         let (first, go) = held((300.0, 200.0));
-        assert!(t.start(1, first));
+        let first = start(&mut t, 1, first).unwrap();
         assert!(t.busy());
-        let started = Instant::now();
-        assert_eq!(t.take(2, LONG), None, "not the dragged thing");
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(!t.start(1, held((300.0, 200.0)).0));
-        t.discard();
+        assert!(start(&mut t, 1, held((300.0, 200.0)).0).is_none());
+        t.forget();
+        assert_eq!(t.key(), None);
         assert!(
-            !t.start(2, job((300.0, 200.0), "").0),
-            "a discarded job still draws"
+            start(&mut t, 2, job((300.0, 200.0), "").0).is_none(),
+            "a forgotten job still draws"
         );
-        assert_eq!(t.pending(), None);
         go.send(()).unwrap();
-        t.take_worker().unwrap().join().unwrap();
+        assert_eq!(arrive(&mut t, &first), None, "forgotten");
         assert!(!t.busy());
-        assert!(t.start(2, job((300.0, 200.0), "").0));
-        assert!(t.take(2, LONG).is_some());
+        assert_eq!(t.key(), None);
+        let second = start(&mut t, 2, job((300.0, 200.0), "").0).unwrap();
+        assert_eq!(arrive(&mut t, &second), Some(2));
+        assert_eq!(t.take(1), None, "not the dragged thing");
+        assert!(t.take(2).is_some());
     }
 
-    /// 没好就最多等 `wait`，等不到给 None。
+    /// 画不出来（这里是渲染器建不起来：尺寸超过纹理上限）：回来的是 None，这次拖动不再画。
     #[test]
-    fn take_gives_up_after_the_wait() {
+    fn a_failed_thumbnail_is_done() {
         let mut t = Thumbnailer::default();
-        let (job, go) = held((300.0, 200.0));
-        assert!(t.start(1, job));
-        let started = Instant::now();
-        assert_eq!(t.take(1, WAIT), None);
-        let waited = started.elapsed();
-        assert!(
-            waited >= WAIT && waited < Duration::from_secs(1),
-            "{waited:?}"
-        );
-        go.send(()).unwrap();
-        t.take_worker().unwrap().join().unwrap();
+        let (mut job, _) = job((300.0, 200.0), "");
+        job.scale = 1000.0;
+        let rx = start(&mut t, 1, job).unwrap();
+        assert_eq!(arrive(&mut t, &rx), None);
+        assert!(!t.busy());
+        assert_eq!(t.take(1), None);
+        assert_eq!(t.key(), Some(1));
     }
 
     /// 取的一方先没了（Session 释放了）：线程照常画完、结束，不 panic。
@@ -358,9 +401,10 @@ mod tests {
     fn the_thread_outlives_its_owner() {
         let mut t = Thumbnailer::default();
         let (job, go) = held((300.0, 200.0));
-        assert!(t.start(1, job));
+        let rx = start(&mut t, 1, job).unwrap();
         let worker = t.take_worker().unwrap();
         drop(t);
+        drop(rx);
         go.send(()).unwrap();
         worker.join().expect("the thread ends on its own");
     }
