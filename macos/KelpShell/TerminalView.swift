@@ -41,6 +41,12 @@ protocol TerminalInput: AnyObject {
     /// 拖放（Drop.swift）：文件或文字在 point 松开。返回粘了没有（挂上了确认也算）。
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool
     func dropText(_ text: String, at point: CGPoint) -> Bool
+    /// 拖 tab、pane（Drop.swift 的 ChromeDrop）：指针在 point，松在这里时插到第几格，不收时 nil。
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int?
+    /// 拖动离开了 view。
+    func dropExit()
+    /// 松手：挪到第 index 格（松手那一点上 dropHover 的返回值）。
+    func drop(_ item: ChromeDrop, at index: Int)
 }
 
 final class TerminalView: NSView {
@@ -68,7 +74,7 @@ final class TerminalView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        registerForDraggedTypes(DropContent.types)
+        registerForDraggedTypes(DropContent.types + ChromeDrop.types)
         // 内容全由 Metal 画，AppKit 不用重画 layer；新尺寸的帧画出来之前旧帧贴左上角，不拉伸
         // （和 Rust 设的 contentsGravity 一致）。
         layerContentsRedrawPolicy = .never

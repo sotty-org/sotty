@@ -161,4 +161,7 @@ final class TimedInput: TerminalInput {
     func visibleText() -> String { target.visibleText() }
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool { target.dropFiles(urls, at: point) }
     func dropText(_ text: String, at point: CGPoint) -> Bool { target.dropText(text, at: point) }
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int? { target.dropHover(item, at: point) }
+    func dropExit() { target.dropExit() }
+    func drop(_ item: ChromeDrop, at index: Int) { target.drop(item, at: index) }
 }

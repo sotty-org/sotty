@@ -30,8 +30,10 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     private(set) var imeRect: NSRect?
     private var keyUpMonitor: Any?
     private(set) var dialogs: DialogPresenter!
-    /// 拖 tab 时按下的那一点离窗口左上角多远（TabDrag.swift），拖出窗口时新窗口照它摆。
+    /// 拖 tab 时拖出来那一刻指针离窗口左上角多远（TabDrag.swift），拖出窗口时新窗口照它摆。
     var tabGrab: NSSize?
+    /// 正在拖动会话里的 tab（BEGIN_TAB_DRAG 开了会话），会话结束时清掉。拖 pane 时是 nil。
+    var draggedTab: UInt64?
     private(set) weak var runtime: Runtime?
 
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
@@ -279,6 +281,26 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return text.withCString { kelp_window_drop_text(handle, point.x, point.y, $0) }
     }
 
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int? {
+        guard let handle else { return nil }
+        let index = kelp_window_drop_hover(handle, point.x, point.y, item.kind)
+        // 不收是 SIZE_MAX：size_t 在 Swift 里是 Int，SIZE_MAX 成了 -1。
+        return index < 0 ? nil : index
+    }
+
+    func dropExit() {
+        guard let handle else { return }
+        kelp_window_drop_exit(handle)
+    }
+
+    func drop(_ item: ChromeDrop, at index: Int) {
+        guard let handle else { return }
+        switch item {
+        case let .tab(tab): kelp_tab_move_to_window(handle, tab, index)
+        case let .pane(pane): kelp_pane_move_to_tab(handle, pane, index)
+        }
+    }
+
     /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true
     /// （事件吞掉）；不按着 ⌘ 的返回 false，照常走。
     func takeCommandKeyUp(_ event: NSEvent) -> Bool {
@@ -396,6 +418,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_BEGIN_PANE_DRAG:
             // 指向的结构和 title 只在这次回调期间有效：先拷下来。
             if let drag = data.pane_drag { beginPaneDrag(PaneDrag(drag.pointee)) }
+        case KELP_EFFECT_BEGIN_TAB_DRAG:
+            // 同上。
+            if let drag = data.tab_drag { beginTabDrag(TabDrag.Start(drag.pointee)) }
         case KELP_EFFECT_CLOSE_WINDOW:
             runtime?.agentTabsChanged()
             if let runtime { runtime.closeWindow(self) } else { detach() }

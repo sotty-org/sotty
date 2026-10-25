@@ -54,6 +54,14 @@ final class Recorder: TerminalInput {
         drops.append("text \(Int(point.x)),\(Int(point.y)) \(text)")
         return dropTaken
     }
+    /// 拖 tab、pane 时 Rust 的回答：nil 是不收。
+    var hoverSlot: Int?
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int? {
+        drops.append("hover \(item) \(Int(point.x)),\(Int(point.y))")
+        return hoverSlot
+    }
+    func dropExit() { drops.append("exit") }
+    func drop(_ item: ChromeDrop, at index: Int) { drops.append("drop \(item) \(index)") }
     func keyBegan() {
         began += 1
         if logsBegan { log.append("began") }
@@ -236,7 +244,8 @@ final class TerminalViewTests: XCTestCase {
     /// 有文件 URL 只交文件；没有时交第一项文字；只有图片、file promise、空的都不收。位置换成原点
     /// 在左上角。pasteboard 是私有的，不碰通用剪贴板。
     func testDropsFilesOrText() {
-        XCTAssertEqual(Set(view.registeredDraggedTypes), [.fileURL, .URL, .string])
+        XCTAssertEqual(
+            Set(view.registeredDraggedTypes), [.fileURL, .URL, .string, TabDrag.type, PaneDrag.type])
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let drag = Drag(board, at: NSPoint(x: 30, y: 260))
@@ -306,6 +315,47 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertFalse(offer { board.setString("echo hi", forType: .string) }.taken)
         XCTAssertFalse(offer { board.writeObjects([URL(fileURLWithPath: "/tmp") as NSURL]) }.taken)
         XCTAssertEqual(recorder.drops.count, 2)
+    }
+
+    /// 本进程拖出来的 tab、pane：收不收、插到哪都问 input（Rust），松手时在松手的地方再问一次，拿
+    /// 回答挪过去；Rust 不收时返回 false。别的进程拖来的同类型（没有来源）不当 tab、pane，也不当文字。
+    /// 离开时告诉 input。
+    func testTabsAndPanesAskWhereTheyLand() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let source = TerminalWindowController(contentSize: NSSize(width: 200, height: 100), runtime: nil)
+        defer { source.detach() }
+        func offer(_ item: NSPasteboardItem, source: Any? = source) -> (NSDragOperation, Bool) {
+            board.clearContents()
+            board.writeObjects([item])
+            let drag = Drag(board, at: NSPoint(x: 30, y: 260), source: source)
+            return (view.draggingUpdated(drag), view.performDragOperation(drag))
+        }
+        let pane = PaneDrag(pane: 9, rect: .zero, title: "")
+
+        recorder.hoverSlot = 2
+        XCTAssertTrue(offer(TabDrag.pasteboardItem(7)) == (.move, true))
+        XCTAssertTrue(offer(pane.pasteboardItem) == (.move, true))
+        XCTAssertEqual(
+            recorder.drops,
+            [
+                "hover tab(7) 30,40", "hover tab(7) 30,40", "drop tab(7) 2",
+                "hover pane(9) 30,40", "hover pane(9) 30,40", "drop pane(9) 2",
+            ])
+
+        recorder.drops = []
+        recorder.hoverSlot = nil
+        XCTAssertTrue(offer(TabDrag.pasteboardItem(7)) == ([], false), "Rust refuses")
+        XCTAssertEqual(recorder.drops, ["hover tab(7) 30,40", "hover tab(7) 30,40"])
+
+        recorder.drops = []
+        recorder.hoverSlot = 0
+        XCTAssertTrue(offer(TabDrag.pasteboardItem(7), source: nil) == ([], false), "another process")
+        XCTAssertTrue(offer(pane.pasteboardItem, source: NSObject()) == ([], false), "not a terminal window")
+        XCTAssertEqual(recorder.drops, [])
+
+        view.draggingExited(nil)
+        XCTAssertEqual(recorder.drops, ["exit"])
     }
 
     /// VoiceOver：终端区是 text area，value 是屏幕文字。被问时才取，画完一帧（accessibilityText 清掉）

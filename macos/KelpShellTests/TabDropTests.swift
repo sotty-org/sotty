@@ -1,0 +1,354 @@
+// 拖 tab 出 tab 条、落到窗口上（kelp.h 的"tab 和 pane 的拖放"）接上真库：在 Rust 画的 tab 上按下、
+// 拖出 tab 条，Rust 发 BEGIN_TAB_DRAG，Swift 开拖动会话（换成记录的，不开真的）；之后的拖动用
+// TerminalViewTests.Drag 交给各个窗口的 view，收不收、插到哪由 Rust 回答。窗口只建不显示，事件在
+// 进程内合成、直接交给 view（AGENTS.md）。
+
+import AppKit
+import XCTest
+
+@testable import KelpShell
+
+/// 拖动会话的测试缝：开会话换成记录的；真的那一步换成计数的，哪里漏换了也开不出真的会话。
+/// currentEvent 换成 current（合成的事件不经过 NSApp），key 窗口换成 key。用完 restore。
+@MainActor
+final class DragSeams {
+    var sessions: [(view: NSView, items: [NSDraggingItem], event: NSEvent)] = []
+    var opened = 0
+    var current: NSEvent?
+    var key: NSWindow?
+    /// 换掉之前的开会话缝（默认的那个窗口没显示时不开）。
+    let original = TerminalWindowController.beginDraggingSession
+    private let saved = (
+        TerminalWindowController.currentEvent, TerminalWindowController.openDraggingSession,
+        TerminalWindowController.windowNumberAt, MenuKeys.keyWindow
+    )
+
+    init() {
+        TerminalWindowController.currentEvent = { [unowned self] in self.current }
+        TerminalWindowController.beginDraggingSession = { [unowned self] view, items, event, _ in
+            self.sessions.append((view, items, event))
+            return true
+        }
+        TerminalWindowController.openDraggingSession = { [unowned self] _, _, _, _ in
+            self.opened += 1
+            return true
+        }
+        TerminalWindowController.windowNumberAt = { _ in 0 }
+        MenuKeys.keyWindow = { [unowned self] in self.key }
+    }
+
+    func restore() {
+        TerminalWindowController.beginDraggingSession = original
+        (
+            TerminalWindowController.currentEvent, TerminalWindowController.openDraggingSession,
+            TerminalWindowController.windowNumberAt, MenuKeys.keyWindow
+        ) = saved
+    }
+
+    /// 第一个会话拖的 tab（pasteboard 里的编号）。
+    func tab() throws -> UInt64 {
+        let writer = try XCTUnwrap(sessions.first?.items.first?.item as? NSPasteboardItem, "a drag session")
+        return try XCTUnwrap(writer.string(forType: TabDrag.type).flatMap { UInt64($0) })
+    }
+}
+
+extension RuntimeTests {
+    /// 两个窗口：第一个两个 tab，第二个（New Window）一个，tab 条在 position。key 窗口留在第二个。
+    func openTwoWindows(tabs position: String, _ seams: DragSeams) throws
+        -> (Runtime, TerminalWindowController, TerminalWindowController)
+    {
+        let config = dir.appendingPathComponent("config/config.toml")
+        try (String(contentsOf: config, encoding: .utf8) + "[window]\ntab_position = \"\(position)\"\n")
+            .write(to: config, atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        do {
+            runtime.terminate = {}
+            seams.key = controller.window
+            controller.pushGeometry()
+            runtime.start()
+            waitUntil("the first tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+            runtime.perform(try commandID(runtime, "New Tab"), isRepeat: false)
+            waitUntil("a second tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 2 }
+            runtime.perform(try commandID(runtime, "New Window"), isRepeat: false)
+            runtime.tick()
+            waitUntil("the new window", runtime.windows.count, timeout: 5) { $0 == 2 }
+            let other = try XCTUnwrap(runtime.windows.last)
+            other.pushGeometry()
+            waitUntil("a tab in the new window", other.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+            seams.key = other.window
+            return (runtime, controller, other)
+        } catch {
+            runtime.shutdown()
+            throw error
+        }
+    }
+
+    /// 在 controller 的 view 里按下 from（原点在左上角），拖到 via、再拖到 to，事件直接交给 view，
+    /// 当前事件跟着换。拖出了 tab（torn）就停在那里：真的会话开起来以后 view 收不到松开；没拖出
+    /// 来时补一个松开，免得下一次按下前还按着。
+    func drag(
+        _ controller: TerminalWindowController, _ seams: DragSeams, from: CGPoint, via: CGPoint,
+        to: CGPoint, torn: () -> Bool
+    ) throws {
+        let view = controller.view
+        func send(_ type: NSEvent.EventType, _ p: CGPoint) throws {
+            let event = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type, location: view.convert(NSPoint(x: p.x, y: view.bounds.height - p.y), to: nil),
+                    modifierFlags: [], timestamp: 0, windowNumber: controller.window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            seams.current = event
+            switch type {
+            case .leftMouseDown: view.mouseDown(with: event)
+            case .leftMouseDragged: view.mouseDragged(with: event)
+            default: view.mouseUp(with: event)
+            }
+        }
+        try send(.leftMouseDown, from)
+        try send(.leftMouseDragged, via)
+        try send(.leftMouseDragged, to)
+        if !torn() { try send(.leftMouseUp, to) }
+        seams.current = nil
+    }
+
+    /// 顶上的 tab 条：从红绿灯右边往右逐个位置试，按下、拖出 tab 条下面 24 pt 以外，直到开了会话。
+    /// 返回试到的 x。
+    func tearFromTheTop(_ controller: TerminalWindowController, _ seams: DragSeams, torn: () -> Bool)
+        throws -> CGFloat
+    {
+        let titlebar = controller.titlebarMetrics()
+        var x = CGFloat(titlebar.buttons.x + titlebar.buttons.w) + 8
+        while !torn(), x < controller.view.bounds.width {
+            try drag(
+                controller, seams, from: CGPoint(x: x, y: 12), via: CGPoint(x: x + 8, y: 12),
+                to: CGPoint(x: x + 8, y: 120), torn: torn)
+            if !torn() { x += 24 }
+        }
+        return x
+    }
+
+    /// 本进程拖 tab 的 pasteboard 和位置：view 里的 p（原点在左上角）换成窗口坐标。来源是 source。
+    func tabDrag(
+        _ tab: UInt64, from source: TerminalWindowController, over controller: TerminalWindowController,
+        at p: CGPoint
+    ) -> TerminalViewTests.Drag {
+        let board = NSPasteboard.withUniqueName()
+        board.writeObjects([TabDrag.pasteboardItem(tab)])
+        let view = controller.view
+        return TerminalViewTests.Drag(
+            board, at: view.convert(NSPoint(x: p.x, y: view.bounds.height - p.y), to: nil), source: source)
+    }
+
+    /// 顶上的 tab 条：tab 拖出 tab 条，Rust 发 BEGIN_TAB_DRAG，Swift 用那次拖动开会话，pasteboard 里是
+    /// tab 的编号，源窗口记着它、Runtime 留着源窗口。之后：
+    /// - 源窗口自己的 tab 条上收（.move），自己的终端区上不收（[]）；
+    /// - 别的窗口的终端区上收（插到最后）；松在别的窗口的 tab 条上，tab 挪过去，点它的通知切到那个窗口；
+    /// - 会话结束：源窗口忘掉 tab、Runtime 放开源窗口，Rust 也忘了在拖（再问就不收），不开新窗口。
+    func testATornTabLandsWhereRustSays() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let (runtime, controller, other) = try openTwoWindows(tabs: "top", seams)
+        defer { runtime.shutdown() }
+
+        let x = try tearFromTheTop(controller, seams) { !seams.sessions.isEmpty }
+        XCTAssertEqual(seams.sessions.count, 1, "a tab torn off the top strip")
+        let tab = try seams.tab()
+        XCTAssertTrue(seams.sessions.first?.view === controller.view)
+        XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDragged)
+        XCTAssertTrue(controller.tabs.tabs.contains { $0.id == tab })
+        XCTAssertEqual(controller.draggedTab, tab)
+        XCTAssertTrue(runtime.dragSource === controller)
+
+        let strip = CGPoint(x: x, y: 12)
+        let terminal = CGPoint(x: controller.view.bounds.midX, y: controller.view.bounds.midY)
+        func over(_ window: TerminalWindowController, _ p: CGPoint) -> TerminalViewTests.Drag {
+            tabDrag(tab, from: controller, over: window, at: p)
+        }
+        XCTAssertEqual(controller.view.draggingUpdated(over(controller, strip)), .move, "its own strip")
+        XCTAssertEqual(controller.view.draggingUpdated(over(controller, terminal)), [], "its own terminal")
+        controller.view.draggingExited(nil)
+        XCTAssertEqual(other.view.draggingEntered(over(other, terminal)), .move, "another window's terminal")
+        other.view.draggingExited(nil)
+        let onStrip = over(other, strip)
+        XCTAssertEqual(other.view.draggingUpdated(onStrip), .move)
+        XCTAssertTrue(other.view.performDragOperation(onStrip))
+        waitUntil("the tab in the other window", other.tabs.tabs.map(\.id), tick: { runtime.tick() }) {
+            $0.count == 2 && $0.contains(tab)
+        }
+        XCTAssertFalse(controller.tabs.tabs.contains { $0.id == tab })
+        // 点它的通知：到它现在的窗口里找。
+        var presented: [NSWindow] = []
+        runtime.present = { presented.append($0) }
+        runtime.openNotice(tab: tab)
+        XCTAssertTrue(presented.count == 1 && presented[0] === other.window, "the notice follows the tab")
+
+        controller.sessionEnded(at: .zero, operation: .move)
+        XCTAssertNil(controller.draggedTab)
+        XCTAssertNil(runtime.dragSource)
+        XCTAssertEqual(other.view.draggingUpdated(over(other, terminal)), [], "the drag is over")
+        runtime.tick()
+        XCTAssertEqual(runtime.windows.count, 2, "no new window")
+        XCTAssertEqual(seams.opened, 0)
+    }
+
+    /// 侧栏：在侧栏的一行上按下、往右拖出侧栏 24 pt 以外，同样发 BEGIN_TAB_DRAG。别的窗口收起了
+    /// 侧栏（tab 条看不见）时，它的哪里都收（Rust 沿内容区画一圈框），松手插到最后。
+    func testATabDropsIntoAWindowWithItsSidebarHidden() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let (runtime, controller, other) = try openTwoWindows(tabs: "left", seams)
+        defer { runtime.shutdown() }
+        // key 窗口是第二个：收起它的侧栏。Rust 把收起记进状态文件，从那里确认真的收起了。
+        runtime.perform(try commandID(runtime, "Toggle Sidebar"), isRepeat: false)
+        let state = dir.appendingPathComponent("state/state.toml")
+        waitUntil("the sidebar hidden", (try? String(contentsOf: state, encoding: .utf8)) ?? "",
+            tick: { runtime.tick() }) { $0.contains("collapsed = true") }
+
+        let width = controller.view.bounds.width
+        var y = CGFloat(controller.titlebarMetrics().height)
+        while seams.sessions.isEmpty, y < controller.view.bounds.height {
+            try drag(
+                controller, seams, from: CGPoint(x: 40, y: y), via: CGPoint(x: 40, y: y + 8),
+                to: CGPoint(x: width - 10, y: y + 8), torn: { !seams.sessions.isEmpty })
+            y += 8
+        }
+        let tab = try seams.tab()
+
+        let anywhere = tabDrag(tab, from: controller, over: other, at: CGPoint(x: 20, y: 60))
+        XCTAssertEqual(other.view.draggingUpdated(anywhere), .move)
+        XCTAssertTrue(other.view.performDragOperation(anywhere))
+        waitUntil("the tab last in the other window", other.tabs.tabs.map(\.id), tick: { runtime.tick() }) {
+            $0.count == 2 && $0.last == tab
+        }
+        controller.sessionEnded(at: .zero, operation: .move)
+        XCTAssertNil(runtime.dragSource)
+        XCTAssertEqual(seams.opened, 0)
+    }
+
+    /// 窗口没显示：默认的开会话缝不开（真的那一步是计数的，也走不到），Swift 当场告诉 Rust 拖完了：
+    /// 别的窗口的终端区再问就不收（还在拖的话会收）。源窗口不记着 tab，Runtime 也不留着它。
+    func testAHiddenWindowEndsATabDragAtOnce() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let seams = DragSeams()
+        defer { seams.restore() }
+        var asked: [UInt64] = []
+        TerminalWindowController.beginDraggingSession = { [original = seams.original] view, items, event, source in
+            asked += items.compactMap {
+                ($0.item as? NSPasteboardItem)?.string(forType: TabDrag.type).flatMap { UInt64($0) }
+            }
+            return original(view, items, event, source)
+        }
+        let (runtime, controller, other) = try openTwoWindows(tabs: "top", seams)
+        defer { runtime.shutdown() }
+
+        _ = try tearFromTheTop(controller, seams) { !asked.isEmpty }
+        let tab = try XCTUnwrap(asked.first, "a tab torn off the top strip")
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertFalse(controller.window.isVisible)
+        XCTAssertNil(controller.draggedTab)
+        XCTAssertNil(runtime.dragSource)
+        let terminal = CGPoint(x: other.view.bounds.midX, y: other.view.bounds.midY)
+        XCTAssertEqual(other.view.draggingUpdated(tabDrag(tab, from: controller, over: other, at: terminal)), [])
+        XCTAssertEqual(seams.opened, 0)
+    }
+
+    /// 分屏后 pane 顶边中间的抓手：在左边那个 pane 的顶边附近往下逐个位置试，移过去、按下，直到 Rust
+    /// 发 BEGIN_PANE_DRAG（asked 里多了一个 pane）；没发就松开。返回那个 pane 的编号，找不到时 nil。
+    func pressAPaneHandle(
+        _ controller: TerminalWindowController, _ seams: DragSeams, asked: () -> [UInt64]
+    ) throws -> UInt64? {
+        let view = controller.view
+        let before = asked().count
+        func send(_ type: NSEvent.EventType, _ p: CGPoint) throws {
+            let event = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type, location: view.convert(NSPoint(x: p.x, y: view.bounds.height - p.y), to: nil),
+                    modifierFlags: [], timestamp: 0, windowNumber: controller.window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            seams.current = event
+            switch type {
+            case .mouseMoved: view.mouseMoved(with: event)
+            case .leftMouseDown: view.mouseDown(with: event)
+            default: view.mouseUp(with: event)
+            }
+        }
+        defer { seams.current = nil }
+        let x = view.bounds.width / 4
+        var y = CGFloat(controller.titlebarMetrics().height)
+        while y < view.bounds.height / 2 {
+            try send(.mouseMoved, CGPoint(x: x, y: y))
+            try send(.leftMouseDown, CGPoint(x: x, y: y))
+            if asked().count > before { return asked().last }
+            try send(.leftMouseUp, CGPoint(x: x, y: y))
+            y += 2
+        }
+        return nil
+    }
+
+    /// Drawn 下分屏的 pane 也能拖：按抓手时 Rust 发 BEGIN_PANE_DRAG。窗口没显示时不开会话，Swift
+    /// 当场告诉 Rust 拖完了（别的窗口的 tab 条再问就不收）；开了会话时，别的窗口的终端区不收 pane、
+    /// tab 条收，松手 pane 成了那个窗口的新 tab；会话结束后 Rust 忘了在拖。
+    func testAPaneDragsOntoAnotherWindowsStrip() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let seams = DragSeams()
+        defer { seams.restore() }
+        var asked: [UInt64] = []
+        var hidden = true
+        TerminalWindowController.beginDraggingSession = {
+            [original = seams.original, unowned seams] view, items, event, source in
+            asked += items.compactMap {
+                ($0.item as? NSPasteboardItem)?.string(forType: PaneDrag.type).flatMap { UInt64($0) }
+            }
+            guard !hidden else { return original(view, items, event, source) }
+            seams.sessions.append((view, items, event))
+            return true
+        }
+        let (runtime, controller, other) = try openTwoWindows(tabs: "top", seams)
+        defer { runtime.shutdown() }
+        seams.key = controller.window
+        runtime.perform(try commandID(runtime, "Split Right"), isRepeat: false)
+        runtime.tick()
+        for _ in 0..<5 {
+            _ = controller.drawFrame(0)
+            runtime.tick()
+        }
+        func board(_ pane: UInt64, at p: CGPoint) -> TerminalViewTests.Drag {
+            let board = NSPasteboard.withUniqueName()
+            board.writeObjects([PaneDrag(pane: pane, rect: .zero, title: "").pasteboardItem])
+            let view = other.view
+            return TerminalViewTests.Drag(
+                board, at: view.convert(NSPoint(x: p.x, y: view.bounds.height - p.y), to: nil),
+                source: controller)
+        }
+        let titlebar = other.titlebarMetrics()
+        let strip = CGPoint(x: CGFloat(titlebar.buttons.x + titlebar.buttons.w) + 20, y: 12)
+        let terminal = CGPoint(x: other.view.bounds.midX, y: other.view.bounds.midY)
+
+        let first = try XCTUnwrap(try pressAPaneHandle(controller, seams) { asked }, "a pane handle")
+        XCTAssertTrue(seams.sessions.isEmpty)
+        XCTAssertNil(runtime.dragSource)
+        XCTAssertEqual(other.view.draggingUpdated(board(first, at: strip)), [], "ended at once")
+
+        hidden = false
+        let pane = try XCTUnwrap(try pressAPaneHandle(controller, seams) { asked }, "the handle again")
+        XCTAssertEqual(seams.sessions.count, 1)
+        XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDown)
+        XCTAssertTrue(runtime.dragSource === controller)
+        XCTAssertNil(controller.draggedTab, "a pane, not a tab")
+        XCTAssertEqual(other.view.draggingUpdated(board(pane, at: terminal)), [], "not on a terminal")
+        let onStrip = board(pane, at: strip)
+        XCTAssertEqual(other.view.draggingUpdated(onStrip), .move)
+        XCTAssertTrue(other.view.performDragOperation(onStrip))
+        waitUntil("the pane as a new tab", other.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 2 }
+        controller.sessionEnded(at: .zero, operation: .move)
+        XCTAssertNil(runtime.dragSource)
+        XCTAssertEqual(other.view.draggingUpdated(board(pane, at: strip)), [], "the drag is over")
+        XCTAssertEqual(seams.opened, 0)
+    }
+}
