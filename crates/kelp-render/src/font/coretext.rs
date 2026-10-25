@@ -347,7 +347,7 @@ fn load_nerd_fonts(names: &[String], px: CGFloat) -> Vec<[Face; 4]> {
 fn nerd_families() -> Arc<[String]> {
     static CACHE: FamilyCache = Mutex::new(None);
     watch_font_changes();
-    cached_families(&CACHE, FontStamp::now(&font_dirs()), || {
+    cached_families(&CACHE, FontStamp::now(&watched_font_dirs()), || {
         nerd_font_families(&installed_families())
     })
 }
@@ -420,6 +420,12 @@ impl FontStamp {
             settled,
         }
     }
+}
+
+/// [`nerd_families`] 看哪些目录的修改时间。测试里一个也不看：本机的字体目录 10 s 内改过时
+/// （用户刚装过字体）进程级缓存不缓存，测缓存的测试就会挂，而且很难想到是这个原因。
+fn watched_font_dirs() -> Vec<PathBuf> {
+    if cfg!(test) { Vec::new() } else { font_dirs() }
 }
 
 /// 装字体会改的目录：用户的和本机的。系统字体目录只随系统更新变
@@ -1286,9 +1292,11 @@ mod tests {
     /// 真的进程级缓存：字体没变时两次拿到的是同一份；CoreText 发字体变更通知以后重扫。
     /// 别的测试建字体时后台线程也在调 `nerd_families`，没变时它们不会换掉缓存，只有它们在
     /// 第一次存进去之前就开始扫才会换一次，所以"同一份"多试几次。
-    /// 用的是本机真的字体目录：`~/Library/Fonts` 10 s 内刚改过时不缓存，"同一份"那句会失败。
+    /// 测试里 `nerd_families` 不看本机的字体目录（[`watched_font_dirs`]），所以用户刚装过字体也不影响。
     #[test]
     fn a_font_change_notification_rescans_the_nerd_families() {
+        // settled 只由这条测试决定：不看本机的字体目录
+        assert!(watched_font_dirs().is_empty());
         let same = (0..5).any(|_| {
             let a = nerd_families();
             Arc::ptr_eq(&a, &nerd_families())
