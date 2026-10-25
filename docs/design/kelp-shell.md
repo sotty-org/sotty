@@ -1146,6 +1146,7 @@ pub enum Place {
 - 只绑单个修饰键。⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）不受影响。⇧⌘←、⌥⌫ 这些没绑的照旧交给内核编码。
 - `[keyboard] macos_text_editing = false` 整组关掉。关掉以后这 5 个键不算快捷键，按 xterm 编码，开着 kitty 协议时按协议编码。通用的改键（§10.4）以后单独做。
 - 输入法在组字时，按下不交给 Session（kelp-ffi 的 `keys::reaches_session`），这些键留给输入法，不发字节。
+  - 例外：输入法用这个键先提交了预编辑（韩文输入法按方向键就是这样），Swift 的 `replaysAfterCommit`（TextInput.swift）会把 →、↑、↓ 和带修饰键的 ← 重放一次。重放时已经不在组字，所以组字中按 ⌥← ⌥→ ⌘← ⌘→ 是先提交、再发 ESC b、ESC f、^A、^E。这样合理，不改（2026-10-26 kelp-10 定）。⌘⌫ 不在重放的范围里，提交以后不发 ^U。
 - 子进程已经退出的 pane 不发，也不关 pane，和别的带修饰键的按键一样。
 - 【事实】Swift 的 `doCommand(by:)` 是空的，`interpretKeyEvents` 不会截走 ⌘⌫（`deleteToBeginningOfLine:`）这类键，它们照常交给 `kelp_window_key`。这 5 个键都没有菜单项，菜单不会先拿走。
 - 已知行为，和 Ghostty 一样：
