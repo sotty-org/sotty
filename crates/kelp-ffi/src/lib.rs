@@ -17,7 +17,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
 use kelp_appcore::mouse::ScrollDelta;
-use kelp_appcore::session::{DropKind, Session};
+use kelp_appcore::session::{DropAt, DropKind, Session};
 use kelp_appcore::tabs::TabId;
 use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
@@ -833,12 +833,7 @@ pub unsafe extern "C" fn kelp_tab_move_to_new_window(win: *mut Window, tab: u64)
 ///
 /// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_window_drop_hover(
-    win: *mut Window,
-    x: f64,
-    y: f64,
-    kind: u8,
-) -> u32 {
+pub unsafe extern "C" fn kelp_window_drop_hover(win: *mut Window, x: f64, y: f64, kind: u8) -> u32 {
     entry("kelp_window_drop_hover", 0, || {
         // SAFETY: 调用方保证。
         let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_drop_hover") }) else {
@@ -875,9 +870,7 @@ pub unsafe extern "C" fn kelp_window_drop_perform(
         };
         let kind = drop_kind("kelp_window_drop_perform", kind);
         a.call_window(id, false, |s, w| match kind {
-            Some(kind) if finite(&[x, y]) => {
-                s.drop_perform(id, (x * w.scale, y * w.scale), kind)
-            }
+            Some(kind) if finite(&[x, y]) => s.drop_perform(id, (x * w.scale, y * w.scale), kind),
             _ => {
                 s.drop_exit(id);
                 false
@@ -897,10 +890,14 @@ fn drop_kind(name: &str, kind: u8) -> Option<DropKind> {
     }
 }
 
-/// Session 的落点换成 kelp.h 的 KELP_DROP_* 标志位。
-fn drop_flags(drop: Option<usize>) -> u32 {
-    // 过渡：落点还是格子号，没有藏图像的情况（B1 后面的提交改成按落点给）。
-    if drop.is_some() { abi::DROP_ACCEPT } else { 0 }
+/// Session 的落点换成 kelp.h 的 KELP_DROP_* 标志位：tab 条上的空位由 Rust 画被拖的 tab，前端藏起
+/// 拖动图像。
+fn drop_flags(drop: Option<DropAt>) -> u32 {
+    match drop {
+        Some(DropAt::Slot(_)) => abi::DROP_ACCEPT | abi::DROP_HIDE_IMAGE,
+        Some(DropAt::Pane(..)) => abi::DROP_ACCEPT,
+        None => 0,
+    }
 }
 
 /// # Safety

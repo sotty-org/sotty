@@ -243,7 +243,7 @@ fn a_tab_seed_does_not_take_a_tab_that_moved_on() {
     );
 }
 
-/// kelp_tab_move_to_window：index 按挪之前的快照算（同一个窗口里落在自己前后那一格就是不动），
+/// tab_move_to_window（tab 松在 tab 条上）：index 按挪之前的快照算（同一个窗口里落在自己前后那一格就是不动），
 /// 超出时放到最后；同一个窗口里排序时活动 tab 不变，挪进别的窗口时成为那里的活动 tab；源窗口
 /// 挪空了收到 Close，不问。
 #[test]
@@ -289,7 +289,7 @@ fn dropping_a_tab_on_a_tab_strip() {
     );
 }
 
-/// kelp_tab_move_to_window 什么也不做的情况：目标窗口正在关、tab 不认识。
+/// tab_move_to_window 什么也不做的情况：目标窗口正在关、tab 不认识。
 #[test]
 #[cfg(target_os = "macos")]
 fn dropping_a_tab_is_refused_when_it_should_be() {
@@ -304,7 +304,7 @@ fn dropping_a_tab_is_refused_when_it_should_be() {
     assert!(h.tabs(WIN2).is_empty());
 }
 
-/// kelp_pane_move_to_tab：pane 拆出来，成为 index 处的新 tab。
+/// pane_move_to_tab（pane 松在 tab 条上）：pane 拆出来，成为 index 处的新 tab。
 #[test]
 #[cfg(target_os = "macos")]
 fn dropping_a_pane_on_a_tab_strip() {

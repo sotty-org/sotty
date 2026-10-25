@@ -1,6 +1,8 @@
 use super::events::take_frames;
 use super::*;
+use crate::drop_zone::Zone;
 use crate::tabdrag::{EDGE_MAX_STEP, EDGE_SPEED, TEAR};
+use DropAt::Slot;
 
 /// `win` 现在的 tab 栏布局（不算拖动）。
 #[cfg(target_os = "macos")]
@@ -130,7 +132,10 @@ fn the_source_shows_a_neighbor_until_the_tab_comes_back() {
     tear(&mut h, WIN, 2);
     assert_eq!(h.app.active_tab(WIN), Some(a[1]), "no tab on the right");
     let y = center(strip(&h.app, WIN2).bar).1;
-    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab),
+        Some(Slot(0))
+    );
     h.app.tab_move_to_window(WIN2, a[2], 0);
     h.app.drag_end(WIN);
     assert_eq!(h.tabs(WIN), &a[..2]);
@@ -143,7 +148,7 @@ fn the_source_shows_a_neighbor_until_the_tab_comes_back() {
     let first = center(slotted(&h.app, WIN).tabs[0].tab);
     assert_eq!(
         h.app.drop_hover(WIN, px(first.0, first.1), DropKind::Tab),
-        Some(0)
+        Some(Slot(0))
     );
     h.app.tab_move_to_window(WIN, a[1], 0);
     h.app.drag_end(WIN);
@@ -180,13 +185,22 @@ fn tearing_off_needs_a_live_drag_but_not_a_second_tab() {
     assert_eq!((model.hidden, model.faded), (None, Some(0)));
     let l = strip(&h.app, WIN);
     let (x, y) = center(l.tabs[0].tab);
-    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN, px(x, y), DropKind::Tab),
+        Some(Slot(0))
+    );
     let model = h.app.tab_bar_model(ws(&h.app));
     assert_eq!(model.drop_slot, Some(l.tabs[0].tab));
+    let grid = center(h.app.windows.view(WIN).unwrap().chrome.grid);
+    assert_eq!(
+        h.app.drop_hover(WIN, px(grid.0, grid.1), DropKind::Tab),
+        None,
+        "the grid shows the dragged tab itself"
+    );
     assert_eq!(
         h.app
             .drop_hover(WIN, px(l.area.x + l.area.w - 1.0, y), DropKind::Tab),
-        Some(0)
+        Some(Slot(0))
     );
     h.app.drag_end(WIN);
     let left = Some(kelp_core::MouseButton::Left);
@@ -212,9 +226,10 @@ fn tearing_off_needs_a_live_drag_but_not_a_second_tab() {
     assert!(h.app.system_drag.is_none());
 }
 
-/// drop_hover：tab 栏上指针在哪一格就让出哪一格，画虚线框；别的窗口的终端区插到最后；源窗口里
-/// 拖出去的 tab 收起，返回值按完整列表算，终端区上不收；拖的东西对不上时不收并清掉提示。drop_exit
-/// 清掉提示。drag_end 清掉所有窗口的，之后什么都不收。
+/// drop_hover：tab 栏上指针在哪一格就让出哪一格，画虚线框，被拖的 tab 跟着指针画；终端区上分进
+/// 活动 tab 的 pane（[`a_tab_dropped_on_a_pane_joins_its_tab`]）；源窗口里拖出去的 tab 收起，返回值
+/// 按完整列表算；拖的东西对不上时不收并清掉提示。drop_exit 清掉提示。drag_end 清掉所有窗口的，之后
+/// 什么都不收。
 #[test]
 #[cfg(target_os = "macos")]
 fn drop_hover_opens_a_gap_where_the_tab_would_land() {
@@ -233,13 +248,19 @@ fn drop_hover_opens_a_gap_where_the_tab_would_land() {
 
     assert_eq!(
         hover(&mut h, WIN2, slot(&s2, 1), DropKind::Tab),
-        (Some(1), true)
+        (Some(Slot(1)), true)
     );
     assert_eq!(mark(&h.app, WIN2), Some(DropMark::Gap(1)));
     let model = h.app.tab_bar_model(h.app.windows.get(WIN2).unwrap());
+    assert_eq!(model.drop_slot, Some(s2.tabs[1].tab));
+    let (x, y) = slot(&s2, 1);
+    let r = s2.tabs[1].tab;
+    let follow = Rect::new(x - r.w / 2.0, y - r.h / 2.0, r.w, r.h);
+    let title = h.app.tab_title(a[0]);
     assert_eq!(
-        (model.drop_slot, model.drop_frame),
-        (Some(s2.tabs[1].tab), None)
+        model.floating.map(|(item, rect)| (item.title, rect)),
+        Some((title, follow)),
+        "the dragged tab follows the pointer"
     );
     let w2 = h.app.windows.get(WIN2).unwrap();
     let drawn = w2.arranged_tab_layout(w2.view.as_ref().unwrap(), None);
@@ -250,17 +271,39 @@ fn drop_hover_opens_a_gap_where_the_tab_would_land() {
     );
     assert_eq!(
         hover(&mut h, WIN2, slot(&s2, 1), DropKind::Tab),
-        (Some(1), false),
+        (Some(Slot(1)), false),
         "unchanged, no frame"
     );
-    let (x, y) = slot(&s2, 0);
-    assert_eq!(h.app.drop_hover(WIN2, px(x, y), DropKind::Tab), Some(0));
-    let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
+    let (x, y) = slot(&s2, 1);
     assert_eq!(
-        h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Tab),
-        Some(2)
+        hover(&mut h, WIN2, (x + 3.0, y), DropKind::Tab),
+        (Some(Slot(1)), true),
+        "the same gap, but the tab follows"
     );
-    assert_eq!(mark(&h.app, WIN2), Some(DropMark::Gap(2)), "at the end");
+    let (x, y) = slot(&s2, 0);
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(x, y), DropKind::Tab),
+        Some(Slot(0))
+    );
+    let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
+    let shown = h
+        .app
+        .panes
+        .focused_id(h.app.active_tab(WIN2).unwrap())
+        .unwrap();
+    let left = Zone::Edge(SplitDir::Left);
+    assert_eq!(
+        hover(&mut h, WIN2, grid, DropKind::Tab),
+        (Some(DropAt::Pane(shown, left)), true)
+    );
+    assert_eq!(mark(&h.app, WIN2), Some(DropMark::Pane(shown, left)));
+    let model = h.app.tab_bar_model(h.app.windows.get(WIN2).unwrap());
+    assert_eq!((model.drop_slot, model.floating), (None, None));
+    assert_eq!(
+        hover(&mut h, WIN2, (grid.0 - 5.0, grid.1), DropKind::Tab),
+        (Some(DropAt::Pane(shown, left)), false),
+        "the same zone: no frame"
+    );
 
     assert_eq!(
         h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Pane),
@@ -273,20 +316,27 @@ fn drop_hover_opens_a_gap_where_the_tab_would_land() {
     assert_eq!(mark(&h.app, WIN2), None);
 
     // 源窗口：拖出去的第 0 个收起，还剩一个 tab 加空位两格。第 1 格在收起的 tab 后面，换成完整
-    // 列表是 2；终端区上是取消。
+    // 列表是 2；终端区上显示的是相邻的 tab，分进它的 pane。
     let s1 = slotted(&h.app, WIN);
     assert_eq!(s1.tabs.len(), 2);
     assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, Some(0));
     let (x, y) = slot(&s1, 1);
-    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Tab), Some(2));
+    assert_eq!(
+        h.app.drop_hover(WIN, px(x, y), DropKind::Tab),
+        Some(Slot(2))
+    );
     let (x0, y0) = slot(&s1, 0);
-    assert_eq!(h.app.drop_hover(WIN, px(x0, y0), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN, px(x0, y0), DropKind::Tab),
+        Some(Slot(0))
+    );
     let grid = center(h.app.windows.view(WIN).unwrap().chrome.grid);
+    let neighbor = h.app.panes.focused_id(a[1]).unwrap();
+    assert_eq!(h.app.active_tab(WIN), Some(a[1]));
     assert_eq!(
         h.app.drop_hover(WIN, px(grid.0, grid.1), DropKind::Tab),
-        None
+        Some(DropAt::Pane(neighbor, left))
     );
-    assert_eq!(mark(&h.app, WIN), None);
 
     h.app.drop_hover(WIN, px(x, y), DropKind::Tab);
     let (x2, y2) = slot(&s2, 1);
@@ -309,7 +359,10 @@ fn a_window_with_a_sheet_takes_no_drop() {
     let (mut h, a, b) = two_windows(2, 1);
     tear(&mut h, WIN, 0);
     let y = center(strip(&h.app, WIN2).bar).1;
-    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab),
+        Some(Slot(0))
+    );
     h.app.key_window = Some(WIN2);
     h.app
         .notice(NoticeKind::Config, SETTINGS_NOT_APPLIED, "detail");
@@ -327,7 +380,10 @@ fn a_window_with_a_sheet_takes_no_drop() {
     assert_eq!(h.tabs(WIN2), b, "refused while the sheet shows");
 
     h.app.main_message(MainMsg::SheetEnded(shown[0]));
-    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab),
+        Some(Slot(0))
+    );
     h.app.tab_move_to_window(WIN2, a[0], 0);
     assert_eq!(h.tabs(WIN2), [a[0], b[0]]);
     assert_eq!(hint(&h.app), None, "the drop clears the line");
@@ -338,10 +394,10 @@ fn a_window_with_a_sheet_takes_no_drop() {
     assert_eq!(hint(&h.app), None);
 }
 
-/// 侧栏折叠了（tab 栏看不见）：别的窗口的终端区上沿内容区的边画一圈框，插到最后。
+/// 侧栏折叠了（tab 栏看不见）：别的窗口哪里都按 pane 算，不再画框、插到最后。
 #[test]
 #[cfg(target_os = "macos")]
-fn a_collapsed_sidebar_shows_a_frame_instead() {
+fn a_collapsed_sidebar_leaves_only_the_panes() {
     let mut app = session(&clipboard(), Arc::new(NoWake));
     app.config.window.tab_position = TabPlacement::Left;
     let mut h = offscreen(app);
@@ -350,6 +406,7 @@ fn a_collapsed_sidebar_shows_a_frame_instead() {
     h.attach(WIN2, 0);
     open_fake_tab(&mut h.app, "exec sleep 30", None);
     open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
     h.app.perform(WIN2, Action::ToggleSidebar);
     assert!(strip(&h.app, WIN2).collapsed);
     drain(&mut h.app, |_| {});
@@ -363,22 +420,34 @@ fn a_collapsed_sidebar_shows_a_frame_instead() {
         .pointer_moved(WIN, px(l.bar.x + l.bar.w + TEAR + 1.0, y + 10.0));
     assert_eq!(tab_drags(&mut h.app).len(), 1);
 
-    let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
-    assert_eq!(
-        h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Tab),
-        Some(1)
-    );
+    let shown = h
+        .app
+        .panes
+        .focused_id(h.app.active_tab(WIN2).unwrap())
+        .unwrap();
+    let l2 = strip(&h.app, WIN2);
+    let grid = h.app.windows.view(WIN2).unwrap().chrome.grid;
+    // 侧栏原来的地方，和网格上方那一条：取最近的 pane，按最近的边。
+    for (x, y, dir) in [
+        (l2.bar.x + 2.0, center(grid).1, SplitDir::Left),
+        (center(grid).0, 2.0, SplitDir::Up),
+    ] {
+        assert_eq!(
+            h.app.drop_hover(WIN2, px(x, y), DropKind::Tab),
+            Some(DropAt::Pane(shown, Zone::Edge(dir))),
+            "{x}, {y}"
+        );
+    }
     let model = h.app.tab_bar_model(h.app.windows.get(WIN2).unwrap());
-    assert_eq!(model.drop_slot, None);
-    assert_eq!(model.drop_frame, Some(Rect::new(0.0, 0.0, 400.0, 250.0)));
+    assert_eq!((model.drop_slot, model.floating), (None, None));
 }
 
-/// 抓手按下发 BEGIN_PANE_DRAG，也记下拖的是 pane：tab 栏上收 PANE，终端区上不收；按 TAB 问
-/// 不收。
+/// 抓手按下发 BEGIN_PANE_DRAG，也记下拖的是 pane：tab 栏上收 PANE，自己身上不收，同一个 tab 里
+/// 别的 pane 上收；按 TAB 问不收。
 #[test]
 #[cfg(target_os = "macos")]
-fn a_pane_drag_lands_only_on_a_tab_strip() {
-    let (mut h, _, b, _, rb) = stacked_panes();
+fn a_pane_drag_lands_on_a_strip_or_beside_a_pane() {
+    let (mut h, a, b, ra, rb) = stacked_panes();
     h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
@@ -392,15 +461,217 @@ fn a_pane_drag_lands_only_on_a_tab_strip() {
         Some(Dragged::Pane(b.pane))
     );
     let (x, y) = center(slotted(&h.app, WIN).tabs[1].tab);
-    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Pane), Some(1));
+    assert_eq!(
+        h.app.drop_hover(WIN, px(x, y), DropKind::Pane),
+        Some(Slot(1))
+    );
+    let title = h.app.panes.get(b.pane).unwrap().title.clone();
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!(
+        model.floating.map(|(item, _)| item.title),
+        Some(title),
+        "drawn as a tab with the pane's title"
+    );
     assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Tab), None);
     assert_eq!(
         h.app
             .drop_hover(WIN, px(rb.x + 20.0, rb.y + 20.0), DropKind::Pane),
-        None
+        None,
+        "onto itself"
+    );
+    assert_eq!(
+        h.app
+            .drop_hover(WIN, px(ra.x + 2.0, ra.y + ra.h / 2.0), DropKind::Pane),
+        Some(DropAt::Pane(a.pane, Zone::Edge(SplitDir::Left)))
     );
     h.app.drag_end(WIN);
     assert!(h.app.system_drag.is_none());
+}
+
+/// tab 落在别的窗口的 pane 上松手：预览画在那个 pane 要让出的一半上；整棵树分进那一边，焦点给
+/// 拖进来的 tab 原来的焦点 pane，pane 不重启；原来的 tab 消失，源窗口空了收到 Close，不问。松手
+/// 以后预览清掉。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_dropped_on_a_pane_joins_its_tab() {
+    let (mut h, a, b) = two_windows(1, 2);
+    let top = h.app.panes.focused_id(a[0]).unwrap();
+    let lower = split_fake_to(&mut h.app, a[0], "exec sleep 30", SplitDir::Down);
+    drain(&mut h.app, |_| {});
+    tear(&mut h, WIN, 0);
+    assert_eq!(h.app.active_tab(WIN2), Some(b[1]));
+    let target = h.app.panes.focused_id(b[1]).unwrap();
+    let grid = h.app.windows.view(WIN2).unwrap().chrome.grid;
+    let at = (grid.x + grid.w - 3.0, center(grid).1);
+    let right = Zone::Edge(SplitDir::Right);
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(at.0, at.1), DropKind::Tab),
+        Some(DropAt::Pane(target, right))
+    );
+    h.app.render(WIN2);
+    let rect = h.app.active_layout(WIN2).rect_of(target).unwrap();
+    let drawn = |app: &Session| {
+        let w = app.windows.view(WIN2).unwrap();
+        w.drop_drawn.as_ref().map(|(area, swap, _)| (*area, *swap))
+    };
+    assert_eq!(
+        drawn(&h.app),
+        Some((crate::drop_zone::area(rect, right), None))
+    );
+    drain(&mut h.app, |_| {});
+
+    assert!(h.app.drop_perform(WIN2, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN);
+    let tree = h.app.panes.tree(b[1]).unwrap();
+    assert_eq!(tree.panes(), [target, top, lower.pane]);
+    assert_eq!(tree.focused(), lower.pane);
+    assert!(h.app.panes.tree(a[0]).is_none());
+    assert_eq!(h.app.windows.of_tab(a[0]), None);
+    assert_eq!(h.tabs(WIN2), b);
+    assert_eq!(h.app.panes.tab_of(lower.pane), Some(b[1]), "the same pane");
+    let seen = effects(&mut h.app);
+    assert!(
+        seen.contains(&format!("Window({WIN:?}, Close)")),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e.contains("ShowSheet") || e.contains("Quit")),
+        "{seen:?}"
+    );
+    assert_eq!(h.app.windows.get(WIN2).unwrap().drop_hint, None);
+    h.app.render(WIN2);
+    assert_eq!(drawn(&h.app), None, "the preview is gone");
+}
+
+/// 活动 tab 放大着时 pane 上不收（N1），tab 条上照收。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_zoomed_tab_takes_drops_only_on_its_strip() {
+    let (mut h, _, b) = two_windows(1, 2);
+    split_fake_to(&mut h.app, b[1], "exec sleep 30", SplitDir::Right);
+    h.app.panes.tree_mut(b[1]).unwrap().toggle_zoom();
+    tear(&mut h, WIN, 0);
+    let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Tab),
+        None
+    );
+    assert!(!h.app.drop_perform(WIN2, px(grid.0, grid.1), DropKind::Tab));
+    let (x, y) = center(slotted(&h.app, WIN2).tabs[0].tab);
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(x, y), DropKind::Tab),
+        Some(Slot(0))
+    );
+}
+
+/// 分完放不下的边不算：并排两个 pane 的 tab 分不进窄窗口的左右两边（分完以后最小尺寸加起来超过
+/// 宽度），指针在左边时落到上下里近的那条。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_side_the_tab_does_not_fit_is_skipped() {
+    let (mut h, a, b) = two_windows(1, 2);
+    split_fake_to(&mut h.app, a[0], "exec sleep 30", SplitDir::Right);
+    h.app.resize_view(WIN2, (250.0, 250.0), 2.0);
+    tear(&mut h, WIN, 0);
+    let target = h.app.panes.focused_id(b[1]).unwrap();
+    let p = layout_params(h.app.windows.view(WIN2).unwrap());
+    let fits = |dir| {
+        let tree = h.app.panes.tree(b[1]).unwrap().clone();
+        let other = h.app.panes.tree(a[0]).unwrap().clone();
+        tree.clone().graft(target, dir, other, &p).is_ok()
+    };
+    assert!(
+        !fits(SplitDir::Left),
+        "the premise: {:?} {:?}",
+        p.min,
+        p.area
+    );
+    assert!(fits(SplitDir::Up));
+    let grid = h.app.windows.view(WIN2).unwrap().chrome.grid;
+    let near_left = (grid.x + 2.0, grid.y + grid.h * 0.6);
+    assert_eq!(
+        h.app
+            .drop_hover(WIN2, px(near_left.0, near_left.1), DropKind::Tab),
+        Some(DropAt::Pane(target, Zone::Edge(SplitDir::Down)))
+    );
+}
+
+/// 同一个 tab 里拖 pane：边缘区从原位拿下来分到那一边，中间区两个换位置（预览两个都铺一层），
+/// 焦点都给被拖的 pane。别的窗口的 pane 上不收（B2）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_pane_rearranges_within_its_tab() {
+    let (mut h, a, b, ra, _) = stacked_panes();
+    h.app.start_system_drag(WIN, Dragged::Pane(b.pane));
+    let left = (ra.x + 2.0, ra.y + ra.h / 2.0);
+    assert!(h.app.drop_perform(WIN, px(left.0, left.1), DropKind::Pane));
+    let tree = h.app.panes.tree(a.tab).unwrap();
+    assert_eq!(tree.panes(), [b.pane, a.pane]);
+    assert_eq!(tree.focused(), b.pane);
+    let layout = h.app.active_layout(WIN);
+    let (rb, ra) = (
+        layout.rect_of(b.pane).unwrap(),
+        layout.rect_of(a.pane).unwrap(),
+    );
+    assert!(rb.x < ra.x && rb.h == ra.h, "{rb:?} {ra:?}");
+    h.app.drag_end(WIN);
+
+    // 中间区：换位置，大小不变。
+    h.app.start_system_drag(WIN, Dragged::Pane(b.pane));
+    h.app.panes.tree_mut(a.tab).unwrap().focus(a.pane);
+    let mid = center(ra);
+    assert_eq!(
+        h.app.drop_hover(WIN, px(mid.0, mid.1), DropKind::Pane),
+        Some(DropAt::Pane(a.pane, Zone::Center))
+    );
+    h.app.render(WIN);
+    let w = h.app.windows.view(WIN).unwrap();
+    assert_eq!(
+        w.drop_drawn.as_ref().map(|(area, swap, _)| (*area, *swap)),
+        Some((ra, Some(rb)))
+    );
+    assert!(h.app.drop_perform(WIN, px(mid.0, mid.1), DropKind::Pane));
+    let layout = h.app.active_layout(WIN);
+    assert_eq!(layout.rect_of(b.pane), Some(ra));
+    assert_eq!(layout.rect_of(a.pane), Some(rb));
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+    h.app.drag_end(WIN);
+
+    // 别的窗口的 pane。
+    h.attach(WIN2, 0);
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    h.app.start_system_drag(WIN, Dragged::Pane(b.pane));
+    let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Pane),
+        None
+    );
+    assert!(!h.app.drop_perform(WIN2, px(grid.0, grid.1), DropKind::Pane));
+}
+
+/// 同一个 tab 里拖 pane，分到那一边放不下（窄窗口里左右分不开）：边缘区不算，落到中间区换位置。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_side_the_pane_does_not_fit_falls_back_to_a_swap() {
+    let (mut h, a, b, _, _) = stacked_panes();
+    h.app.resize_view(WIN, (150.0, 250.0), 2.0);
+    h.app.start_system_drag(WIN, Dragged::Pane(b.pane));
+    let p = layout_params(h.app.windows.view(WIN).unwrap());
+    let tree = h.app.panes.tree(a.tab).unwrap();
+    assert!(
+        !tree.clone().move_to(b.pane, a.pane, SplitDir::Left, &p),
+        "the premise: {:?} {:?}",
+        p.min,
+        p.area
+    );
+    let ra = h.app.active_layout(WIN).rect_of(a.pane).unwrap();
+    assert_eq!(
+        h.app
+            .drop_hover(WIN, px(ra.x + 2.0, ra.y + ra.h / 2.0), DropKind::Pane),
+        Some(DropAt::Pane(a.pane, Zone::Center))
+    );
 }
 
 /// 漏调了 drag_end：源窗口下一次按下时 Rust 自己收尾（收起、空位），别的窗口里的按下不算。
@@ -430,7 +701,10 @@ fn only_the_source_fades_and_ends_the_drag() {
     let (mut h, a, _) = two_windows(2, 1);
     tear(&mut h, WIN, 1);
     let y = center(strip(&h.app, WIN2).bar).1;
-    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab),
+        Some(Slot(0))
+    );
     let win2 = h.app.windows.get(WIN2).unwrap();
     assert_eq!(h.app.tab_bar_model(win2).hidden, None);
     h.app.drag_end(WIN2);
@@ -467,7 +741,10 @@ fn freeing_the_source_forgets_the_drag() {
     let (mut h, a, _) = two_windows(1, 1);
     tear(&mut h, WIN, 0);
     let y = center(strip(&h.app, WIN2).bar).1;
-    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    assert_eq!(
+        h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab),
+        Some(Slot(0))
+    );
     h.app.tab_move_to_window(WIN2, a[0], 0);
     h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab);
     assert!(h.app.windows.get(WIN2).unwrap().drop_hint.is_some());
@@ -513,7 +790,10 @@ fn the_strip_scrolls_by_time_near_its_ends() {
     let s = scroll(&h.app);
     assert!(s >= speed * 0.04 && s < speed * 0.045, "{s}");
     let (x, y) = at;
-    assert_eq!(second, crate::tabdrag::gap_at(&slotted(&h.app, WIN), x, y));
+    assert_eq!(
+        second,
+        crate::tabdrag::gap_at(&slotted(&h.app, WIN), x, y).map(Slot)
+    );
     assert!(first.is_some());
     assert!(take_frames(&h.app).contains(&WIN));
     back(&mut h.app, Duration::from_secs(10));
@@ -633,7 +913,7 @@ fn the_strip_scrolls_far_enough_to_show_the_last_gap() {
     );
     assert_eq!(
         h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab),
-        Some(12)
+        Some(Slot(12))
     );
 }
 

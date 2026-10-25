@@ -284,7 +284,7 @@ impl Session {
         self.update_grip_cursor(win);
     }
 
-    /// 在抓手上按下左键：发 BEGIN_PANE_DRAG，前端当场开始拖动，松手时调 kelp_pane_move_to_tab。
+    /// 在抓手上按下左键：发 BEGIN_PANE_DRAG，前端当场开始拖动，松手时调 kelp_window_drop_perform。
     /// 和 `titlebar_press` 一样不记要等松开才清的状态（拖动开始后这次按下的 mouseUp 会被拖动
     /// 会话吃掉）；不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
     /// 按指针现在的位置重新算，不信缓存的 `handle`：指针没动时布局也可能变了（放大、关掉旁边的

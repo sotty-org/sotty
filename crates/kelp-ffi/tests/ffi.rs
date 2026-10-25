@@ -733,8 +733,8 @@ esac
 
     /// tab 列表和 tab 的拖放：建窗口时先发空列表，之后每次变化在那次调用返回前发 TABS_CHANGED。
     /// tab 拖出 tab 栏发一次 BEGIN_TAB_DRAG（tab、矩形、标题）；拖动中 kelp_window_drop_hover
-    /// 在 tab 栏上、别的窗口的网格上收（KELP_DROP_ACCEPT）；不收（源窗口的网格、种类对不上、不认识的
-    /// 种类、坐标不是有限数、没在拖）时返回 0。kelp_window_drag_end 可以在 BEGIN_TAB_DRAG 的回调里调（外壳开
+    /// 在 tab 栏上收并藏起图像（KELP_DROP_ACCEPT | KELP_DROP_HIDE_IMAGE），在显示着别的 tab 的网格上
+    /// 只收（KELP_DROP_ACCEPT）；不收（种类对不上、不认识的种类、坐标不是有限数、没在拖）时返回 0。kelp_window_drag_end 可以在 BEGIN_TAB_DRAG 的回调里调（外壳开
     /// 不了拖动会话时）。
     fn tabs_through_the_c_abi(env: &Env) {
         env.set_mode("idle");
@@ -823,9 +823,14 @@ esac
         assert_eq!(sent.len(), 1, "{seen:?}");
         assert_eq!((ids(&sent[0]), &sent[0]["active"]), (vec![a, b], &b.into()));
         let hover = |x: f64, y: f64, kind: u8| unsafe { kelp_window_drop_hover(win, x, y, kind) };
-        assert_eq!(hover(150.0, 14.0, DROP_TAB), DROP_ACCEPT);
-        assert_eq!(hover(780.0, 14.0, DROP_TAB), DROP_ACCEPT);
-        assert_eq!(hover(400.0, 300.0, DROP_TAB), 0, "its own grid");
+        let strip = DROP_ACCEPT | DROP_HIDE_IMAGE;
+        assert_eq!(hover(150.0, 14.0, DROP_TAB), strip);
+        assert_eq!(hover(780.0, 14.0, DROP_TAB), strip);
+        assert_eq!(
+            hover(400.0, 300.0, DROP_TAB),
+            DROP_ACCEPT,
+            "its own grid shows b"
+        );
         assert_eq!(hover(150.0, 14.0, DROP_PANE), 0);
         assert_eq!(hover(150.0, 14.0, 9), 0);
         assert_eq!(hover(f64::NAN, 14.0, DROP_TAB), 0);
@@ -834,12 +839,12 @@ esac
             0
         );
         let hover2 = |x: f64, y: f64| unsafe { kelp_window_drop_hover(win2, x, y, DROP_TAB) };
-        assert_eq!(hover2(150.0, 14.0), DROP_ACCEPT);
+        assert_eq!(hover2(150.0, 14.0), strip);
         assert_eq!(hover2(400.0, 300.0), DROP_ACCEPT, "another window's grid");
         assert_eq!(hover2(f64::NAN, 300.0), 0);
         assert_eq!(hover2(400.0, f64::INFINITY), 0);
         // 松在不收的地方：什么也不做。
-        assert!(!unsafe { kelp_window_drop_perform(win, 400.0, 300.0, DROP_TAB) });
+        assert!(!unsafe { kelp_window_drop_perform(win, 400.0, 300.0, DROP_PANE) });
         assert!(!unsafe { kelp_window_drop_perform(win2, f64::NAN, 14.0, DROP_TAB) });
         assert!(!unsafe { kelp_window_drop_perform(null_mut(), 150.0, 14.0, DROP_TAB) });
         assert_eq!(tabs_of(&take_seen()), Vec::<serde_json::Value>::new());
