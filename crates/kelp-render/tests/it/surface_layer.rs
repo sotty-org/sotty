@@ -206,3 +206,115 @@ fn transparent_background_makes_the_layer_non_opaque() {
     present_one(&mut r);
     drop(r);
 }
+
+/// 网格层上唯一的 sublayer（chrome 层）
+fn chrome_sublayer(parent: &CAMetalLayer) -> Option<objc2::rc::Retained<CAMetalLayer>> {
+    // SAFETY: 只读 sublayers
+    let subs = unsafe { parent.sublayers() }?;
+    assert!(subs.count() <= 1, "网格层上应当只有 chrome 层");
+    (subs.count() == 1).then(|| subs.objectAtIndex(0).downcast::<CAMetalLayer>().unwrap())
+}
+
+/// chrome 层（kelp.h 的 KELP_SURFACE_CA_METAL_LAYER 一节的约定）：挂在宿主的 layer 上，按父层的
+/// geometryFlipped 摆，contentsScale 跟着 scale，改位置不带隐式动画，sRGB、非 opaque；两层都能
+/// present，摆放变了以后两层都同步 present；渲染器 drop 时摘掉
+#[test]
+fn chrome_sublayer_follows_the_contract() {
+    use kelp_render::Layer;
+    use kelp_render::ui::{Rect, UiList};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    let layer = CAMetalLayer::new();
+    // 宿主的 view 是 320×200 pt，2x
+    layer.setBounds(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(320.0, 200.0),
+    ));
+    layer.setContentsScale(2.0);
+    let ptr = &*layer as *const CAMetalLayer as *mut std::ffi::c_void;
+    // SAFETY: layer 是 CAMetalLayer，活到函数结束，renderer 在它之前 drop
+    let mut r = unsafe {
+        Renderer::new_unsafe(
+            GpuContext::new().unwrap(),
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
+            (640, 400),
+            2.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+    }
+    .unwrap();
+    present_one(&mut r);
+    r.add_chrome_layer().unwrap();
+    let sub = chrome_sublayer(&layer).expect("chrome 层没挂上");
+    assert!(sub.isHidden(), "摆好之前藏着");
+
+    // 左侧栏 120 pt 宽；父层没翻转（y 向上）：frame 的 y 从底边算
+    let frame = |l: &CAMetalLayer| {
+        let f = l.frame();
+        [f.origin.x, f.origin.y, f.size.width, f.size.height]
+    };
+    assert!(!layer.isGeometryFlipped());
+    assert!(r.set_chrome_rect(Rect::new(0.0, 0.0, 120.0, 200.0)));
+    assert_eq!(frame(&sub), [0.0, 0.0, 120.0, 200.0]);
+    assert!(!sub.isHidden());
+    // 上方 tab 条：没翻转时 y 是 200 - 32
+    r.set_chrome_rect(Rect::new(0.0, 0.0, 320.0, 32.0));
+    assert_eq!(frame(&sub), [0.0, 168.0, 320.0, 32.0]);
+    layer.setGeometryFlipped(true);
+    r.set_chrome_rect(Rect::new(0.0, 0.0, 320.0, 30.0));
+    assert_eq!(frame(&sub), [0.0, 0.0, 320.0, 30.0]);
+    assert_eq!(sub.contentsScale(), 2.0);
+    // 改位置、大小、scale、显隐都不带隐式动画：每个键都是 NSNull。不挂在窗口上的 layer 本来就
+    // 不做隐式动画（实测），所以只能查设置，真窗口里有没有慢半拍要人看（kelp-render.md §7.8）
+    let actions = sub.actions().expect("chrome 层要设 actions");
+    let null = objc2_foundation::NSNull::null();
+    for key in [
+        "position",
+        "bounds",
+        "contentsScale",
+        "hidden",
+        "contents",
+        "anchorPoint",
+    ] {
+        let action = actions.objectForKey(&objc2_foundation::NSString::from_str(key));
+        assert!(
+            action.is_some_and(|a| std::ptr::addr_eq(&*a, &*null)),
+            "{key} 的隐式动画没关"
+        );
+    }
+    assert_configured(&sub, (640, 60), RenderConfig::default().frame_latency);
+    assert!(
+        !sub.isOpaque(),
+        "chrome 层要非 opaque，透明的地方露出网格层"
+    );
+
+    // 摆放变了：两层的下一帧都在事务里 present，同步期过了一起切回异步
+    present_one(&mut r);
+    let mut ui = UiList::new(r.text_measurer());
+    let mut f = r.begin_frame_on(Layer::Chrome);
+    f.ui(&mut ui);
+    assert!(matches!(f.present(), FrameOutcome::Presented(_)));
+    assert!(layer.presentsWithTransaction());
+    assert!(sub.presentsWithTransaction());
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    present_one(&mut r);
+    assert!(!layer.presentsWithTransaction());
+    assert!(!sub.presentsWithTransaction());
+
+    // 换到 1x 的屏：contentsScale 和 drawableSize 跟着变，frame（pt）不变
+    r.set_scale_factor(1.0).unwrap();
+    assert_eq!(sub.contentsScale(), 1.0);
+    assert_eq!(frame(&sub), [0.0, 0.0, 320.0, 30.0]);
+    let d = sub.drawableSize();
+    assert_eq!((d.width, d.height), (320.0, 30.0));
+    // 宽或高是 0：藏起来
+    r.set_chrome_rect(Rect::new(0.0, 0.0, 0.0, 30.0));
+    assert!(sub.isHidden());
+
+    drop(r);
+    assert!(
+        chrome_sublayer(&layer).is_none(),
+        "渲染器 drop 后 chrome 层还挂着"
+    );
+}

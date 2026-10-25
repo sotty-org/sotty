@@ -1,0 +1,313 @@
+//! tab 条和侧栏单独一层（`Renderer::add_chrome_layer`）的离屏测试。
+//!
+//! 主要的一条：网格层和 chrome 层按预乘 alpha 叠起来（Core Animation 叠 sublayer 的做法），要和
+//! 以前在一层里接着画逐像素一样（差的只是 8 位取整），不透明和半透明背景、1x 和 2x 都比。
+#![cfg(target_os = "macos")]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kelp_render::ui::{
+    Border, Icon, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
+};
+use kelp_render::{
+    FontConfig, FrameOutcome, GlyphConfig, GpuContext, Layer, RenderConfig, Renderer,
+};
+
+const W: f32 = 420.0;
+const H: f32 = 180.0;
+/// 左侧栏，宽度不是整数，1x 和 2x 下右边缘都要取整
+const SIDEBAR: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: 150.5,
+    h: H,
+};
+
+fn renderer(scale: f64, opacity: f32) -> Renderer {
+    let cfg = RenderConfig {
+        font: FontConfig {
+            family: "Menlo".into(),
+            size_pt: 13.0,
+            cell_height: 1.0,
+            fallback: Vec::new(),
+            language: None,
+            thicken: false,
+        },
+        glyphs: GlyphConfig {
+            sync_budget: Duration::from_secs(5),
+            ..Default::default()
+        },
+        background_opacity: opacity,
+        ..Default::default()
+    };
+    Renderer::new_offscreen(
+        GpuContext::new().unwrap(),
+        ((W as f64 * scale) as u32, (H as f64 * scale) as u32),
+        scale,
+        cfg,
+        Arc::new(|| {}),
+    )
+    .unwrap()
+}
+
+/// 网格层上的东西：一块横跨侧栏边缘的色块（chrome 层下面不是一片清屏色）
+fn grid_ui(r: &Renderer) -> UiList {
+    let mut ui = UiList::new(r.text_measurer());
+    ui.rect(
+        Rect::new(100.0, 40.0, 200.0, 60.0),
+        RectStyle {
+            fill: Some(Rgba::new(200, 60, 40, 255)),
+            ..Default::default()
+        },
+    );
+    ui
+}
+
+/// 右侧栏：左边缘不在整数位置，chrome 层的原点不是 0
+const RIGHT: Rect = Rect {
+    x: W - 150.5,
+    y: 0.0,
+    w: 150.5,
+    h: H,
+};
+
+/// chrome 层上的东西，摆在 `bar` 里：半透明底色、带描边的圆角块、文字、图标、贴着边缘的分隔线
+fn chrome_ui(r: &Renderer, bar: Rect) -> UiList {
+    let x = bar.x;
+    let mut ui = UiList::new(r.text_measurer());
+    ui.rect(
+        bar,
+        RectStyle {
+            fill: Some(Rgba::new(40, 44, 52, 200)),
+            ..Default::default()
+        },
+    );
+    ui.rect(
+        Rect::new(x + 8.0, 36.0, 134.0, 28.0),
+        RectStyle {
+            fill: Some(Rgba::new(90, 140, 220, 160)),
+            border: Some(Border {
+                width: 1.0,
+                color: Rgba::new(230, 230, 230, 120),
+            }),
+            radius: 6.0,
+        },
+    );
+    ui.text(
+        [x + 16.0, 55.0],
+        "zsh — ~/项目",
+        &TextStyle {
+            font: UiFont::System,
+            size_pt: 12.0,
+            weight: Weight::Medium,
+            color: Rgba::new(240, 240, 240, 255),
+        },
+        TextLayout::default(),
+    );
+    ui.icon(
+        Rect::new(x + 124.0, 44.0, 12.0, 12.0),
+        Icon::Close,
+        Rgba::new(220, 220, 220, 255),
+    );
+    ui.hairline(
+        Rect::new(x + bar.w - 1.0, 0.0, 1.0, H),
+        Rgba::new(255, 255, 255, 90),
+    );
+    ui
+}
+
+fn present(r: &mut Renderer, layer: Layer, ui: &mut UiList) {
+    for _ in 0..20 {
+        let mut f = r.begin_frame_on(layer);
+        f.ui(ui);
+        match f.present() {
+            FrameOutcome::Presented(_) => return,
+            FrameOutcome::NeedsRedraw(_) => std::thread::sleep(Duration::from_millis(5)),
+            FrameOutcome::Skipped(why) => panic!("{layer:?} skipped: {why:?}"),
+        }
+    }
+    panic!("{layer:?} 20 帧内没有画完");
+}
+
+/// 预乘 alpha 的 over：chrome 层（`top`，大小 `tw`×`th`）叠在网格层 `img` 的 (`x`, `y`) 上
+fn over(img: &mut [u8], w: usize, top: &[u8], tw: usize, x: usize, y: usize) {
+    for (row, line) in top.chunks(tw * 4).enumerate() {
+        for (col, p) in line.chunks(4).enumerate() {
+            let i = ((y + row) * w + x + col) * 4;
+            let keep = 255 - u32::from(p[3]);
+            for c in 0..4 {
+                let under = u32::from(img[i + c]);
+                img[i + c] = (u32::from(p[c]) + (under * keep + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[test]
+fn two_layers_composite_to_the_single_layer_frame() {
+    for (scale, opacity, bar) in [1.0, 2.0]
+        .into_iter()
+        .flat_map(|s| [1.0, 0.75].map(|o| (s, o)))
+        .flat_map(|(s, o)| [SIDEBAR, RIGHT].map(|b| (s, o, b)))
+    {
+        {
+            let mut one = renderer(scale, opacity);
+            let (mut g, mut c) = (grid_ui(&one), chrome_ui(&one, bar));
+            for _ in 0..20 {
+                let mut f = one.begin_frame();
+                f.ui(&mut g);
+                f.ui(&mut c);
+                if let FrameOutcome::Presented(_) = f.present() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (w, _, want) = one.read_offscreen().unwrap();
+
+            let mut two = renderer(scale, opacity);
+            two.add_chrome_layer().unwrap();
+            assert!(two.set_chrome_rect(bar));
+            let [x, y, cw, ch] = two.chrome_rect_px().unwrap();
+            let px = |v: f32| (v as f64 * scale).round() as u32;
+            assert_eq!(
+                [x, y, cw, ch],
+                [px(bar.x), 0, px(bar.x + bar.w) - px(bar.x), px(H)]
+            );
+            let (mut g, mut c) = (grid_ui(&two), chrome_ui(&two, bar));
+            present(&mut two, Layer::Grid, &mut g);
+            present(&mut two, Layer::Chrome, &mut c);
+            let (_, _, mut got) = two.read_offscreen().unwrap();
+            let (tw, th, top) = two.read_offscreen_of(Layer::Chrome).unwrap();
+            assert_eq!((tw, th), (cw, ch));
+            over(
+                &mut got,
+                w as usize,
+                &top,
+                tw as usize,
+                x as usize,
+                y as usize,
+            );
+
+            let bad: Vec<usize> = got
+                .chunks(4)
+                .zip(want.chunks(4))
+                .enumerate()
+                .filter(|(_, (a, b))| a.iter().zip(*b).any(|(p, q)| p.abs_diff(*q) > 2))
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{scale}x 不透明度 {opacity} {bar:?}：{} 个像素不同，第一个在 ({}, {})",
+                bad.len(),
+                bad[0] % w as usize,
+                bad[0] / w as usize
+            );
+            // chrome 层确实画了东西（不是两边都空着蒙混过关）
+            assert!(top.chunks(4).any(|p| p[3] > 0), "chrome 层是空的");
+        }
+    }
+}
+
+/// 只画一层时另一层不动：spinner 只在 chrome 层转时，网格层的内容原样留着，反过来也一样
+#[test]
+fn drawing_one_layer_leaves_the_other_alone() {
+    let mut r = renderer(2.0, 1.0);
+    r.add_chrome_layer().unwrap();
+    r.set_chrome_rect(SIDEBAR);
+    let (mut g, mut c) = (grid_ui(&r), chrome_ui(&r, SIDEBAR));
+    present(&mut r, Layer::Grid, &mut g);
+    present(&mut r, Layer::Chrome, &mut c);
+    let grid = r.read_offscreen().unwrap();
+    let chrome = r.read_offscreen_of(Layer::Chrome).unwrap();
+
+    let mut empty = UiList::new(r.text_measurer());
+    present(&mut r, Layer::Chrome, &mut empty);
+    assert_eq!(r.read_offscreen().unwrap(), grid, "画 chrome 层动了网格层");
+    let cleared = r.read_offscreen_of(Layer::Chrome).unwrap();
+    assert!(cleared.2.iter().all(|&v| v == 0), "chrome 层没有清成全透明");
+
+    present(&mut r, Layer::Chrome, &mut c);
+    present(&mut r, Layer::Grid, &mut empty);
+    assert_eq!(
+        r.read_offscreen_of(Layer::Chrome).unwrap(),
+        chrome,
+        "画网格层动了 chrome 层"
+    );
+}
+
+/// spinner 在 chrome 层上：到点的是 chrome 层，网格层不用醒；只画网格层不会把 chrome 层的
+/// 动画时间清掉
+#[test]
+fn spinner_wakes_only_the_chrome_layer() {
+    let mut r = renderer(2.0, 1.0);
+    r.add_chrome_layer().unwrap();
+    r.set_chrome_rect(SIDEBAR);
+    let mut c = UiList::new(r.text_measurer());
+    c.animated().icon(
+        Rect::new(8.0, 8.0, 12.0, 12.0),
+        Icon::Spinner,
+        Rgba::rgb(80, 160, 255),
+    );
+    present(&mut r, Layer::Chrome, &mut c);
+    let due = r.next_wakeup_of(Layer::Chrome).expect("spinner 要定时醒来");
+    assert_eq!(r.next_wakeup_of(Layer::Grid), None);
+    assert_eq!(r.next_wakeup(), Some(due));
+    let mut g = grid_ui(&r);
+    present(&mut r, Layer::Grid, &mut g);
+    assert_eq!(r.next_wakeup_of(Layer::Chrome), Some(due));
+    assert_eq!(r.next_wakeup_of(Layer::Grid), None);
+    // spinner 没了：画过一帧以后不再醒
+    let mut none = UiList::new(r.text_measurer());
+    present(&mut r, Layer::Chrome, &mut none);
+    assert_eq!(r.next_wakeup(), None);
+}
+
+/// 矩形按物理像素取整；同样的像素位置不算变；换 scale 时按逻辑矩形重算
+#[test]
+fn chrome_rect_snaps_to_pixels_and_follows_the_scale() {
+    let mut r = renderer(2.0, 1.0);
+    assert!(!r.set_chrome_rect(SIDEBAR), "没加 chrome 层时什么都不做");
+    assert_eq!(r.chrome_rect_px(), None);
+    r.add_chrome_layer().unwrap();
+    assert!(r.add_chrome_layer().is_err(), "只能加一次");
+    assert!(r.set_chrome_rect(Rect::new(10.2, 0.0, 100.3, 32.0)));
+    assert_eq!(r.chrome_rect_px(), Some([20, 0, 201, 64]));
+    assert!(
+        !r.set_chrome_rect(Rect::new(10.24, 0.0, 100.28, 32.0)),
+        "像素位置没变"
+    );
+    // 10.24 到 110.52：两条边各自取整
+    r.set_scale_factor(1.0).unwrap();
+    assert_eq!(r.chrome_rect_px(), Some([10, 0, 101, 32]));
+    // 换 scale 后 chrome 层照样能画、大小跟着变
+    let mut c = chrome_ui(&r, SIDEBAR);
+    present(&mut r, Layer::Chrome, &mut c);
+    let (w, h, _) = r.read_offscreen_of(Layer::Chrome).unwrap();
+    assert_eq!((w, h), (101, 32));
+}
+
+/// 没加 chrome 层时不能在 chrome 层上画
+#[test]
+#[should_panic(expected = "add_chrome_layer")]
+fn the_chrome_layer_must_be_added_first() {
+    let mut r = renderer(1.0, 1.0);
+    let _ = r.begin_frame_on(Layer::Chrome);
+}
+
+/// 用来检查 `next_wakeup` 不会只看网格层（spinner 定时以前只在一个地方）
+#[test]
+fn next_wakeup_without_a_chrome_layer_is_the_grid_one() {
+    let mut r = renderer(1.0, 1.0);
+    let mut g = UiList::new(r.text_measurer());
+    g.animated().icon(
+        Rect::new(8.0, 8.0, 12.0, 12.0),
+        Icon::Spinner,
+        Rgba::rgb(80, 160, 255),
+    );
+    present(&mut r, Layer::Grid, &mut g);
+    let due = r.next_wakeup_of(Layer::Grid).unwrap();
+    assert!(due > Instant::now() - Duration::from_secs(1));
+    assert_eq!(r.next_wakeup(), Some(due));
+    assert_eq!(r.next_wakeup_of(Layer::Chrome), None);
+}

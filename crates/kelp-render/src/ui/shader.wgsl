@@ -3,7 +3,8 @@
 
 struct Globals {
     screen_size: vec2<f32>,
-    _pad: vec2<f32>,
+    // 画布左上角在窗口里的位置：命令按窗口坐标记，chrome 层要减掉它（网格层是 0）
+    origin: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -49,13 +50,13 @@ const TAU: f32 = 6.2831853;
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, inst: InstanceIn) -> VsOut {
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
-    let px = inst.rect.xy + corner * inst.rect.zw;
+    let px = inst.rect.xy - globals.origin + corner * inst.rect.zw;
     let ndc = vec2<f32>(px.x / globals.screen_size.x * 2.0 - 1.0, 1.0 - px.y / globals.screen_size.y * 2.0);
     var out: VsOut;
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local = corner * inst.rect.zw;
     out.size = inst.rect.zw;
-    out.clip = inst.clip;
+    out.clip = inst.clip - vec4<f32>(globals.origin, globals.origin);
     out.color = inst.color;
     out.color2 = inst.color2;
     out.params = inst.params;
