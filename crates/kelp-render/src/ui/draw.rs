@@ -32,6 +32,8 @@ const CLOSE: u16 = 7;
 const PLUS: u16 = 8;
 const CHEVRON: u16 = 9;
 const CHECK: u16 = 10;
+const EXPAND: u16 = 11;
+const COLLAPSE: u16 = 12;
 
 /// spinner 每秒一圈，按 8 fps 跳帧（与 kelp-app.md §6.4 一致）
 pub(crate) const SPINNER_FPS: u32 = 8;
@@ -186,6 +188,8 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Warning => WARNING,
                     Icon::Check => CHECK,
                     Icon::Spinner => SPINNER,
+                    Icon::Expand => EXPAND,
+                    Icon::Collapse => COLLAPSE,
                 };
                 out.push(UiInstance {
                     rect: snap(*rect, s),
