@@ -1096,7 +1096,7 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     (
         "keyboard",
         "macos_text_editing",
-        "On macOS, Command-Left, Command-Right, Command-Delete, Option-Left and Option-Right move and delete in the shell's command line like in other Mac apps. Set to false to send them to programs as key codes.",
+        "On macOS, Command-Left Arrow, Command-Right Arrow, Command-Delete, Option-Left Arrow, and Option-Right Arrow move the cursor and delete text in the shell's command line, as in other Mac apps. Set to false to send them to programs as key codes.",
     ),
 ];
 

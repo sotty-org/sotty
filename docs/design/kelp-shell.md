@@ -1148,6 +1148,10 @@ pub enum Place {
 - 输入法在组字时，按下不交给 Session（kelp-ffi 的 `keys::reaches_session`），这些键留给输入法，不发字节。
 - 子进程已经退出的 pane 不发，也不关 pane，和别的带修饰键的按键一样。
 - 【事实】Swift 的 `doCommand(by:)` 是空的，`interpretKeyEvents` 不会截走 ⌘⌫（`deleteToBeginningOfLine:`）这类键，它们照常交给 `kelp_window_key`。这 5 个键都没有菜单项，菜单不会先拿走。
+- 已知行为，和 Ghostty 一样：
+  - vim、tmux 这类全屏程序里也发这些字节。⌘← 在 vim 的普通模式里是 ^A，会把光标处的数字加一；tmux 的前缀设成 ^A 时，⌘← 会触发前缀。
+  - ⌘⌫ 发的 ^U 在 zsh 里删整行（emacs 键位的 `kill-whole-line`），在 bash 里只删光标左边（`unix-line-discard`）。【事实】本机 zsh 5.9 的 `bindkey "^U"`、bash 3.2.57 的 `bind -p` 是这样。
+  - 想要原来的编码，就把开关关掉。
 - 测试：
   - `commands` 的 `text_editing_keys_on_mac`、`text_editing_keys_can_be_turned_off`；
   - Session 的 `text_editing_keys_type_shell_bytes`、`command_option_left_still_selects_the_left_pane`、`text_editing_keys_do_nothing_in_an_exited_pane`；
@@ -1164,7 +1168,8 @@ pub enum Place {
      - 只确认不出现 ";9D" 之类的字，结果记下来交给 orchestrator。
   3. 用拼音输入法打字，候选窗开着时按 ⌥←：候选窗照常处理，命令行里不多出字符。
   4. 分屏后按 ⌘⌥←：焦点切到左边的 pane，命令行里不多出字符。
-  5. 关掉开关，用临时配置，不动自己的配置：先退出 Kelp，再运行 `d=$(mktemp -d); mkdir -p $d/kelp; printf '[keyboard]\nmacos_text_editing = false\n' > $d/kelp/config.toml; XDG_CONFIG_HOME=$d target/xcode/Debug/Kelp.app/Contents/MacOS/Kelp`。在里面的 zsh 按 ⌘←：又出现 ";9D"，说明开关生效。
+  5. 在 zsh 和 bash 里各输入 `echo hello world`，把光标挪到 `hello` 和 `world` 之间，按一次 ⌘⌫：zsh 删掉整行，bash 只删光标左边、留下 ` world`。
+  6. 关掉开关，用临时配置，不动自己的配置：先退出 Kelp，再运行 `d=$(mktemp -d); mkdir -p $d/kelp; printf '[keyboard]\nmacos_text_editing = false\n' > $d/kelp/config.toml; XDG_CONFIG_HOME=$d target/xcode/Debug/Kelp.app/Contents/MacOS/Kelp`。在里面的 zsh 按 ⌘←：又出现 ";9D"，说明开关生效。
 
 ## 11. 打包（`scripts/package-macos.sh`）
 
