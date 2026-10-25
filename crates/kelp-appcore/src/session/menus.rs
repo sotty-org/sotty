@@ -9,16 +9,11 @@ impl Session {
         let Some(tab) = self.windows.get(win).and_then(|w| w.tabs.get(i)) else {
             return false;
         };
-        self.open_tab_menu(win, tab, Some(pos))
+        self.open_tab_menu(win, tab, pos)
     }
 
     /// 弹 `tab` 的菜单，`pos` 见 [`Session::pop_up_context_menu`]。
-    pub(super) fn open_tab_menu(
-        &mut self,
-        win: WindowId,
-        tab: TabId,
-        pos: Option<(f64, f64)>,
-    ) -> bool {
+    pub(super) fn open_tab_menu(&mut self, win: WindowId, tab: TabId, pos: (f64, f64)) -> bool {
         let Some(ws) = self.windows.get(win) else {
             return false;
         };
@@ -41,11 +36,11 @@ impl Session {
         if !in_strip {
             return false;
         }
-        self.open_bar_menu(win, Some(pos))
+        self.open_bar_menu(win, pos)
     }
 
     /// 弹 tab 栏空白处的菜单，`pos` 见 [`Session::pop_up_context_menu`]。
-    pub(super) fn open_bar_menu(&mut self, win: WindowId, pos: Option<(f64, f64)>) -> bool {
+    pub(super) fn open_bar_menu(&mut self, win: WindowId, pos: (f64, f64)) -> bool {
         let items = context_menu::bar_menu(self.tab_placement(win));
         self.pop_up_context_menu(win, ContextTarget::TabBar, &items, Facts::default(), pos)
     }
@@ -73,29 +68,23 @@ impl Session {
             splits: self.panes.tree(tab).is_some_and(|tree| tree.len() > 1),
             ..Facts::default()
         };
-        self.pop_up_context_menu(
-            win,
-            ContextTarget::Grid { tab, link },
-            &items,
-            facts,
-            Some(pos),
-        )
+        self.pop_up_context_menu(win, ContextTarget::Grid { tab, link }, &items, facts, pos)
     }
 
     /// 在指针处弹右键菜单（前端派发 [`WindowEffect::PopupMenu`] 时推到这一轮事件处理之后再弹，
-    /// 不在这里转嵌套的 run loop、也不持有内核锁）。`pos` 是物理像素；None 时在前端自己记下的
-    /// 位置弹（原生 tab 栏）。返回 false 表示这个平台还没有右键菜单，这次按下照常处理。
+    /// 不在这里转嵌套的 run loop、也不持有内核锁）。`pos` 是物理像素。返回 false 表示这个平台还没有
+    /// 右键菜单，这次按下照常处理。
     pub(super) fn pop_up_context_menu(
         &mut self,
         win: WindowId,
         target: ContextTarget,
         items: &[crate::spec::MenuItemSpec],
         facts: Facts,
-        pos: Option<(f64, f64)>,
+        pos: (f64, f64),
     ) -> bool {
         #[cfg(target_os = "macos")]
         if let Some(w) = self.windows.view(win) {
-            let at = pos.map(|pos| (pos.0 / w.scale, pos.1 / w.scale));
+            let at = (pos.0 / w.scale, pos.1 / w.scale);
             self.effects.push_window(
                 w.id,
                 WindowEffect::PopupMenu {
@@ -197,16 +186,6 @@ impl Session {
         let Some(win) = self.windows.of_tab(tab) else {
             return;
         };
-        // 原生 tab 栏（Native）：前端在自己的 tab 上编辑，结果经 `tab_renamed` 回来。
-        if let Some(w) = self
-            .windows
-            .view(win)
-            .filter(|w| w.chrome_mode == ChromeMode::Native)
-        {
-            self.effects
-                .push_window(w.id, WindowEffect::BeginTabRename(tab));
-            return;
-        }
         self.commit_renames(win);
         if self.sliding_chrome(win, Instant::now()).is_some() {
             return;

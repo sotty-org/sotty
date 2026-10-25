@@ -341,9 +341,11 @@ impl Session {
         if !self.is_window(win) {
             return;
         }
-        // 点了别处：就地改名提交。点在输入框上的按下由输入框自己收，到不了这里。
+        // 点了别处：就地改名提交。点在输入框上的按下由输入框自己收，到不了这里。漏调了
+        // drag_end 的拖动在源窗口下一次按下时收尾。
         if pressed {
             self.commit_renames(win);
+            self.forget_drag_from(win);
         }
         match (button, pressed) {
             (Some(kelp_core::MouseButton::Left), true) => self.click(win, click_count),

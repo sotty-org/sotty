@@ -341,6 +341,11 @@ impl Sheets {
         (Some(pending), effects)
     }
 
+    /// 有没有 sheet 交给了前端、还没回报收起。
+    pub fn showing(&self) -> bool {
+        self.showing.is_some()
+    }
+
     /// 有没有确认在等回答（正在显示或者在排队）。
     pub fn asking(&self) -> bool {
         self.dialog.is_some()

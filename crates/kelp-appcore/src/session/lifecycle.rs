@@ -19,7 +19,6 @@ impl Session {
         target: SurfaceTargetUnsafe,
         size: (u32, u32),
         scale: f64,
-        mode: ChromeMode,
         seed: u64,
     ) -> anyhow::Result<()> {
         // 先取走：下面失败了 seed 也跟着丢掉，不留在表里。
@@ -63,7 +62,7 @@ impl Session {
         let titlebar = TitlebarMetrics::default();
         let chrome_input =
             chrome_input(&titlebar, scale, &renderer, &self.config.window, ws.sidebar);
-        let chrome = layout_chrome(mode, &chrome_input);
+        let chrome = chrome::layout(&chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
@@ -74,9 +73,7 @@ impl Session {
             id,
             renderer,
             grid: GridState::new(grid, chrome.grid),
-            chrome_mode: mode,
             sent_tabs: None,
-            sent_tab_layout: None,
             chrome,
             chrome_input,
             titlebar,
@@ -113,15 +110,12 @@ impl Session {
             held_expired: 0,
             dropped: Vec::new(),
             force_opaque: false,
-            glass_available: false,
-            backdrop: (false, None),
-            glass: None,
-            see_through: false,
+            backdrop: false,
             opaque_hold: OpaqueHold::Off,
             sent_background,
         });
         self.windows.push(ws);
-        // 透明不透明、原生 tab 栏和外观、背景色一起在显示窗口之前设好。
+        // 透明不透明、tab 列表和外观、背景色一起在显示窗口之前设好。
         self.sync_opacity();
         self.sync_native_chrome();
         Ok(())
@@ -298,6 +292,7 @@ impl Session {
                 self.close_tab(tab);
             }
         }
+        self.forget_drag_from(win);
         self.windows.remove(win);
         if self.key_window == Some(win) {
             self.key_window = None;
@@ -348,17 +343,10 @@ impl Session {
         self.reduce_motion = reduce;
     }
 
-    /// 系统设置的"减少透明度"（辅助功能 → 显示）。开着时透明背景退回不透明，也不用玻璃侧栏
+    /// 系统设置的"减少透明度"（辅助功能 → 显示）。开着时透明背景退回不透明
     /// （[`Session::sync_opacity`]）。前端可以每轮推，没变时什么也不做。
     pub fn set_reduce_transparency(&mut self, reduce: bool) {
         self.reduce_transparency = reduce;
-        self.sync_opacity();
-    }
-
-    /// 系统有没有玻璃（`NSGlassEffectView`，macOS 26+），自绘侧栏的玻璃要用。Swift 外壳不推：
-    /// Native 下玻璃侧栏是它自己的。
-    pub fn set_glass_supported(&mut self, supported: bool) {
-        self.glass_supported = supported;
         self.sync_opacity();
     }
 
@@ -444,13 +432,12 @@ impl Session {
 
     /// `win` 的 tab 拖出窗口、松在所有窗口外面（`kelp_tab_move_to_new_window`）：登记 seed，
     /// 发 NEW_WINDOW，新窗口第一次定下网格时把 tab 挪过去，不另开 tab。用掉之前 tab 留在 `win`
-    /// 里。什么也不做（记 debug）：`win` 不是 Native；tab 不在 `win` 里（正在关的窗口在
-    /// [`Session::close_window`] 里已经关掉了全部 tab，也算这一条）；它是 `win` 唯一的 tab（等于
-    /// 换个窗口，Swift 这时拖的是窗口）；同一个 tab 已经有一个还没建出来的新窗口在等（再登记的
-    /// 话第二个新窗口会把它从第一个里抢走）。
+    /// 里。什么也不做（记 debug）：tab 不在 `win` 里（正在关的窗口在 [`Session::close_window`]
+    /// 里已经关掉了全部 tab，也算这一条）；它是 `win` 唯一的 tab（窗口也不跟着动）；同一个 tab
+    /// 已经有一个还没建出来的新窗口在等（再登记的话第二个新窗口会把它从第一个里抢走）。
     pub fn tab_move_to_new_window(&mut self, win: WindowId, tab: TabId) {
         if self
-            .native_tab_index(win, tab, "move a tab to a new window")
+            .tab_index(win, tab, "move a tab to a new window")
             .is_none()
         {
             return;

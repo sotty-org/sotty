@@ -231,8 +231,6 @@ struct FakeTab {
     modes: Arc<std::sync::Mutex<kelp_core::Modes>>,
     /// 快照里的选区，画下一帧时进快照。
     span: Arc<std::sync::Mutex<Option<kelp_core::SelectionSpan>>>,
-    /// OSC 11 改过的默认背景色，画下一帧时进快照。
-    bg: Arc<std::sync::Mutex<Option<kelp_core::Rgb>>>,
     /// 视口，画下一帧时进快照。
     viewport: Arc<std::sync::Mutex<kelp_core::Viewport>>,
 }
@@ -318,7 +316,6 @@ fn spawn_fake(
     let calls = core.calls.clone();
     let modes = core.modes.clone();
     let span = core.span.clone();
-    let bg = core.bg.clone();
     let viewport = core.viewport.clone();
     let gate = WakeupGate::default();
     let pane_id = app.panes.alloc();
@@ -347,7 +344,6 @@ fn spawn_fake(
         calls,
         modes,
         span,
-        bg,
         viewport,
     };
     (pane, fake)
@@ -672,94 +668,6 @@ fn settings_failed_shows_one_notice() {
     assert_eq!(shown, [crate::dialog::SheetSpec::Notice(notice)]);
 }
 
-/// 玻璃关掉或者用不了时，画出来的和没有玻璃时逐字节一样（a5b 复查：一次性的 A/B 换成留在仓库里
-/// 的测试）。左、右、上三种布局，不透明度 1 和 0.5，各画四帧：平时、窗口失焦、拖到待收起 50 pt、
-/// 收起。两个 tab，活动的那个分屏，失焦的 pane 有选区，另一个 pane 用 OSC 11 换了背景。
-/// 不透明度 1 时整帧没有透明的像素。对照：玻璃打开时左右布局的第一帧不一样，说明比得出差别。
-#[test]
-#[cfg(target_os = "macos")]
-fn glass_off_draws_exactly_like_no_glass() {
-    let frames = |placement: TabPlacement, opacity: f32, glass: bool, available: bool| {
-        let clip = clipboard();
-        let mut app = session(&clip, Arc::new(NoWake));
-        app.config.window.tab_position = placement;
-        app.config.window.background_opacity = opacity;
-        app.config.window.sidebar_glass = glass;
-        app.config.cursor.blink = false;
-        let mut h = offscreen_at(app, (1000, 600), 1.0);
-        open_fake_tab(&mut h.app, "exec sleep 30", None);
-        let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
-        let second = split_fake(&mut h.app, first.tab, "exec sleep 30");
-        *first.span.lock().unwrap() = Some(kelp_core::SelectionSpan {
-            start: kelp_core::ViewPoint { col: 0, row: 0 },
-            end: kelp_core::ViewPoint { col: 6, row: 1 },
-            rectangular: false,
-        });
-        *second.bg.lock().unwrap() = Some(kelp_core::Rgb::new(40, 60, 90));
-        let mut cfg = crate::setup::render_config(&h.app.config);
-        // 字形同步画完，几次画帧之间不差字
-        cfg.glyphs.sync_budget = Duration::from_secs(5);
-        let w = h.app.windows.view_mut(WIN).unwrap();
-        w.renderer = Renderer::new_offscreen(
-            GpuContext::new().unwrap(),
-            (1000, 600),
-            1.0,
-            cfg,
-            Arc::new(|| {}),
-        )
-        .unwrap();
-        h.app.fonts_changed(WIN);
-        h.app.set_glass_available(WIN, available);
-        let mut out = Vec::new();
-        let mut shot = |h: &mut Offscreen| {
-            // 两帧：玻璃打开时第二帧才挖洞
-            for _ in 0..2 {
-                h.app.render(WIN);
-            }
-            let w = h.app.windows.view(WIN).unwrap();
-            out.push(w.renderer.read_offscreen().unwrap().2);
-        };
-        shot(&mut h);
-        h.app.focus_changed(WIN, false);
-        shot(&mut h);
-        h.app.focus_changed(WIN, true);
-        ws_mut(&mut h.app).sidebar_collapsing = Some(50.0);
-        shot(&mut h);
-        ws_mut(&mut h.app).sidebar_collapsing = None;
-        h.app.set_reduce_motion(true);
-        h.app.perform(WIN, Action::ToggleSidebar);
-        shot(&mut h);
-        out
-    };
-    for placement in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Top] {
-        for opacity in [1.0, 0.5] {
-            let case = format!("{placement:?} opacity {opacity}");
-            let plain = frames(placement, opacity, false, false);
-            if opacity == 1.0 {
-                for (i, px) in plain.iter().enumerate() {
-                    assert!(
-                        px.chunks(4).all(|p| p[3] == 255),
-                        "{case} frame {i} has transparent pixels"
-                    );
-                }
-            }
-            for (glass, available) in [(false, true), (true, false)] {
-                let got = frames(placement, opacity, glass, available);
-                for (i, (a, b)) in plain.iter().zip(&got).enumerate() {
-                    assert!(
-                        a == b,
-                        "{case} glass {glass} available {available}: frame {i} differs"
-                    );
-                }
-            }
-            if opacity == 1.0 && placement != TabPlacement::Top {
-                let on = frames(placement, opacity, true, true);
-                assert!(on[0] != plain[0], "{case}: glass on should differ");
-            }
-        }
-    }
-}
-
 /// session list 列出每个 pane；active 只给活动 tab 的焦点 pane。tab 上的"退出"要所有 pane
 /// 都退出了才算。
 #[test]
@@ -803,13 +711,13 @@ struct Offscreen {
 impl Offscreen {
     /// 再接一个 800×500 的离屏窗口 `win`，带上 `seed`，然后定下网格（前端显示窗口后第一次
     /// set_titlebar）。
-    fn attach(&mut self, win: WindowId, seed: u64, mode: ChromeMode) {
-        self.attach_unlaid(win, seed, mode);
+    fn attach(&mut self, win: WindowId, seed: u64) {
+        self.attach_unlaid(win, seed);
         self.app.set_titlebar(win, TitlebarMetrics::default());
     }
 
     /// 只 attach，前端还没报标题栏，窗口还没第一次定下网格。
-    fn attach_unlaid(&mut self, win: WindowId, seed: u64, mode: ChromeMode) {
+    fn attach_unlaid(&mut self, win: WindowId, seed: u64) {
         let layer = objc2_quartz_core::CAMetalLayer::new();
         let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
         // SAFETY: layer 放进 more，比 Session 晚 drop。
@@ -819,7 +727,6 @@ impl Offscreen {
                 SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
                 (800, 500),
                 2.0,
-                mode,
                 seed,
             )
         }
@@ -841,12 +748,6 @@ fn offscreen(app: Session) -> Offscreen {
 /// 同 [`offscreen`]，指定窗口的物理像素尺寸和 scale。
 #[cfg(target_os = "macos")]
 fn offscreen_at(app: Session, size: (u32, u32), scale: f64) -> Offscreen {
-    offscreen_with(app, size, scale, ChromeMode::Drawn)
-}
-
-/// 同 [`offscreen_at`]，指定 tab 栏由谁画。
-#[cfg(target_os = "macos")]
-fn offscreen_with(app: Session, size: (u32, u32), scale: f64, mode: ChromeMode) -> Offscreen {
     let mut app = app;
     let layer = objc2_quartz_core::CAMetalLayer::new();
     let ptr = &*layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
@@ -857,7 +758,6 @@ fn offscreen_with(app: Session, size: (u32, u32), scale: f64, mode: ChromeMode) 
             SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
             size,
             scale,
-            mode,
             0,
         )
     }
@@ -1216,7 +1116,7 @@ fn renaming_survives_a_status_change() {
         .main_message(MainMsg::InlineEditEnded { id, text: None });
 }
 
-/// 原生 tab 栏（Native）的窗口：scale 1，1000×600，配置的 tab 位置是 `placement`。
+/// scale 1、1000×600 的窗口，配置的 tab 位置是 `placement`，侧栏宽 300。
 #[cfg(target_os = "macos")]
 fn native_window(placement: TabPlacement) -> Offscreen {
     let mut config = Config::default();
@@ -1233,34 +1133,28 @@ fn native_window(placement: TabPlacement) -> Offscreen {
         Paths::infer(),
         "0.0.0",
     );
-    offscreen_with(app, (1000, 600), 1.0, ChromeMode::Native)
+    offscreen_at(app, (1000, 600), 1.0)
 }
 
-/// 发给原生 tab 栏的效果。
+/// 发给前端的 tab 列表（TABS_CHANGED）。
 #[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq)]
 enum NativeFx {
     Tabs(Vec<(TabId, String)>, Option<TabId>),
-    Layout(TabLayout),
-    Rename(TabId),
-    Menu(Option<(f64, f64)>),
 }
 
-/// 像 kelp-ffi 那样先同步再派发，收下原生 tab 栏的效果。
+/// 像 kelp-ffi 那样先同步再派发，收下 tab 列表。
 #[cfg(target_os = "macos")]
 fn native_fx(app: &mut Session) -> Vec<NativeFx> {
     app.sync_native_chrome();
     let mut out = Vec::new();
-    drain(app, |effect| match effect {
-        Effect::Window(WIN, WindowEffect::TabsChanged { tabs, active }) => out.push(
-            NativeFx::Tabs(tabs.into_iter().map(|t| (t.id, t.title)).collect(), active),
-        ),
-        Effect::Window(WIN, WindowEffect::TabLayoutChanged(layout)) => {
-            out.push(NativeFx::Layout(layout))
+    drain(app, |effect| {
+        if let Effect::Window(WIN, WindowEffect::TabsChanged { tabs, active }) = effect {
+            out.push(NativeFx::Tabs(
+                tabs.into_iter().map(|t| (t.id, t.title)).collect(),
+                active,
+            ));
         }
-        Effect::Window(WIN, WindowEffect::BeginTabRename(tab)) => out.push(NativeFx::Rename(tab)),
-        Effect::Window(WIN, WindowEffect::PopupMenu { at, .. }) => out.push(NativeFx::Menu(at)),
-        _ => {}
     });
     out
 }
@@ -1294,12 +1188,12 @@ fn a_new_window_opens_a_tab_from_its_seed() {
     h.app.set_can_open_windows(true);
     h.app.started = true;
     h.app.request_window(Seed::Cwd(None));
-    h.attach(WIN2, 1, ChromeMode::Drawn);
+    h.attach(WIN2, 1);
     assert!(h.app.window_seeds.is_empty(), "taken");
     assert_eq!(h.tabs(WIN2).len(), 1);
-    h.attach(WIN3, 0, ChromeMode::Drawn);
+    h.attach(WIN3, 0);
     assert_eq!(h.tabs(WIN3).len(), 1);
-    h.attach(WindowId(10), 99, ChromeMode::Drawn);
+    h.attach(WindowId(10), 99);
     assert_eq!(h.tabs(WindowId(10)).len(), 1);
     // 之后的 set_titlebar（尺寸、全屏）不再开。
     h.app.set_titlebar(WIN2, TitlebarMetrics::default());
@@ -1312,7 +1206,7 @@ fn a_new_window_opens_a_tab_from_its_seed() {
 #[cfg(target_os = "macos")]
 fn moving_a_tab_to_another_window() {
     let mut h = native_window(TabPlacement::Top);
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let c = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
@@ -1444,7 +1338,7 @@ fn startup_problems_are_shown_once() {
         id: first[0].1,
         answer: Answer::Confirm,
     });
-    h.attach(WIN2, 0, ChromeMode::Drawn);
+    h.attach(WIN2, 0);
     let again = notices_within(&mut h.app, (took * 3).max(Duration::from_secs(1)));
     assert_eq!(again, []);
 }
@@ -1491,10 +1385,10 @@ fn panes_moved_to_another_window_draw_there() {
     let clip = clipboard();
     let app = session(&clip, Arc::new(NoWake));
     // 和 attach 接的 WIN2 一样大
-    let mut h = offscreen_with(app, (800, 500), 2.0, ChromeMode::Native);
+    let mut h = offscreen_at(app, (800, 500), 2.0);
     h.app.set_can_open_windows(true);
     h.app.started = true;
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let c = split_fake(&mut h.app, b.tab, "exec sleep 30");
@@ -1518,12 +1412,11 @@ fn panes_moved_to_another_window_draw_there() {
     draw_both(&mut h);
 }
 
-/// 原生 tab 栏的窗口，一个 tab 上下分成 a（上）、b（下），焦点在 b。返回两个 pane 的矩形
-/// （逻辑 pt）。
+/// 一个 tab 上下分成 a（上）、b（下），焦点在 b。返回两个 pane 的矩形（逻辑 pt）。
 #[cfg(target_os = "macos")]
-fn stacked_panes(mode: ChromeMode) -> (Offscreen, FakeTab, FakeTab, Rect, Rect) {
+fn stacked_panes() -> (Offscreen, FakeTab, FakeTab, Rect, Rect) {
     let clip = clipboard();
-    let mut h = offscreen_with(session(&clip, Arc::new(NoWake)), (800, 500), 2.0, mode);
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = split_fake_to(&mut h.app, a.tab, "exec sleep 30", SplitDir::Down);
     let layout = h.app.active_layout(WIN);
@@ -1555,6 +1448,7 @@ mod agents;
 mod clipboard;
 mod config_apply;
 mod dialogs;
+mod dragdrop;
 mod events;
 mod grid_mouse;
 mod input;
@@ -1563,5 +1457,4 @@ mod menus;
 mod native_tabs;
 mod pointer;
 mod render;
-mod sidebar;
 mod tabs;

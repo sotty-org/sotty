@@ -239,8 +239,7 @@ final class TitlebarTests: XCTestCase {
     func backdrop(blur: Bool) {
         var effect = kelp_effect_s()
         effect.tag = KELP_EFFECT_SET_BACKDROP.rawValue
-        effect.data.backdrop = kelp_backdrop_s(
-            blur: blur, has_glass: false, glass: kelp_rect_s(x: 0, y: 0, w: 0, h: 0))
+        effect.data.backdrop = kelp_backdrop_s(blur: blur)
         XCTAssertTrue(controller.handle(effect: effect))
     }
 

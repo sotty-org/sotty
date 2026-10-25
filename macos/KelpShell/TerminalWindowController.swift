@@ -361,7 +361,6 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_SET_BACKGROUND:
             setBackground(data.background)
         case KELP_EFFECT_SET_BACKDROP:
-            // has_glass 恒为 false（Backdrop.swift 开头）。
             container.setBlur(data.backdrop.blur)
         case KELP_EFFECT_SET_CURSOR:
             cursor(data.cursor).set()
@@ -381,8 +380,6 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             view.cancelComposition()
         case KELP_EFFECT_POPUP_MENU:
             let popup = data.popup_menu
-            // SAVED 只有原生 tab 栏用过（弹在它记下的地方），Drawn 下 Rust 都给终端 view 里的位置。
-            guard kelp_menu_anchor_e(rawValue: UInt32(popup.anchor)) != KELP_MENU_ANCHOR_SAVED else { break }
             popUpMenu(json: Clipboard.data(popup.json), x: popup.x, y: popup.y)
         case KELP_EFFECT_BEGIN_INLINE_EDIT:
             // 指向的结构和里面的 text 只在这次回调期间有效：先拷下来。

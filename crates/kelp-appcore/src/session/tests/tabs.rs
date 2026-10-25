@@ -59,7 +59,7 @@ fn renaming_names_every_pane_of_the_tab() {
 fn closing_the_last_tab_closes_only_its_window() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Drawn);
+    h.attach(WIN2, 0);
     let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let second = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
     drain(&mut h.app, |_| {});
@@ -187,7 +187,7 @@ fn moving_a_pane_out_reports_focus_once() {
 fn a_pane_moves_to_another_window() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
     drain(&mut h.app, |_| {});

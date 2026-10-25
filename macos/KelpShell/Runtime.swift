@@ -139,8 +139,6 @@ final class Runtime {
             width: view.bounds.width,
             height: view.bounds.height,
             scale: view.scale,
-            // tab 条和侧栏归 Rust 画（2026-10-24 用户定，macos-shell.md §3.6）。
-            chrome: UInt32(KELP_CHROME_DRAWN.rawValue),
             seed: seed)
         // 先放进列表：kelp_window_new 里就会派发带这个 win_ud 的效果。
         windows.append(controller)

@@ -1,23 +1,5 @@
 use super::*;
 
-/// 玻璃的 frame 只在背景不透明时往网格那一侧伸出余量；上方布局没有侧栏，原样返回。
-#[test]
-fn the_glass_reaches_toward_the_grid_only_when_opaque() {
-    let strip = Rect::new(-20.0, 0.0, 240.0, 600.0);
-    assert_eq!(
-        glass_frame(strip, TabPlacement::Left, true),
-        Rect::new(-20.0, 0.0, 240.0 + GLASS_MARGIN, 600.0)
-    );
-    assert_eq!(
-        glass_frame(strip, TabPlacement::Right, true),
-        Rect::new(-20.0 - GLASS_MARGIN, 0.0, 240.0 + GLASS_MARGIN, 600.0)
-    );
-    for placement in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Top] {
-        assert_eq!(glass_frame(strip, placement, false), strip, "{placement:?}");
-    }
-    assert_eq!(glass_frame(strip, TabPlacement::Top, true), strip);
-}
-
 #[test]
 fn skipped_frames_that_lost_their_present_are_retried() {
     let stats = kelp_render::PaneStats::default();
@@ -305,15 +287,15 @@ fn background_blur_follows_the_effective_opacity() {
         // 回到不透明时第二帧才撤模糊
         h.app.render(WIN);
         h.app.render(WIN);
-        let mut sent = Vec::new();
+        let mut sent = Vec::<bool>::new();
         drain(&mut h.app, |effect| {
-            if let Effect::Window(WIN, WindowEffect::SetBackdrop { blur, glass }) = effect {
-                sent.push((blur, glass));
+            if let Effect::Window(WIN, WindowEffect::SetBackdrop { blur }) = effect {
+                sent.push(blur);
             }
         });
         sent
     };
-    assert_eq!(backdrops(&mut h), []);
+    assert_eq!(backdrops(&mut h), [false; 0]);
     let reload = |h: &mut Offscreen, blur: bool, opacity: f32| {
         h.app.config.window.background_blur = blur;
         h.app.config.window.background_opacity = opacity;
@@ -323,209 +305,14 @@ fn background_blur_follows_the_effective_opacity() {
         });
         backdrops(h)
     };
-    assert_eq!(reload(&mut h, true, 1.0), [], "不透明时不模糊");
-    assert_eq!(reload(&mut h, true, 0.8), [(true, None)]);
-    assert_eq!(reload(&mut h, true, 0.6), [], "没变时不重发");
+    assert_eq!(reload(&mut h, true, 1.0), [false; 0], "不透明时不模糊");
+    assert_eq!(reload(&mut h, true, 0.8), [true]);
+    assert_eq!(reload(&mut h, true, 0.6), [false; 0], "没变时不重发");
     h.app.set_force_opaque(WIN, true);
-    assert_eq!(backdrops(&mut h), [(false, None)], "全屏、减少透明度");
+    assert_eq!(backdrops(&mut h), [false], "全屏、减少透明度");
     h.app.set_force_opaque(WIN, false);
-    assert_eq!(backdrops(&mut h), [(true, None)]);
-    assert_eq!(reload(&mut h, false, 0.6), [(false, None)]);
-}
-
-/// 玻璃侧栏（kelp-render.md §7.7）：设置开着、前端说能用、侧栏展开时，layer 改成非 opaque，玻璃
-/// 的 frame 跟着这一帧画的侧栏走（拖到待收起时侧栏往外退），侧栏不画底色。任何一个条件不满足，
-/// 都回到纯色侧栏和 opaque 的 layer。opaque 和非 opaque 之间切换时隔一帧实底，并要下一帧。
-/// 只在变化时发 SetBackdrop；侧栏在动时 present 走 CA 事务。
-#[test]
-#[cfg(target_os = "macos")]
-fn the_glass_sidebar_follows_the_drawn_strip() {
-    let clip = clipboard();
-    let mut app = session(&clip, Arc::new(NoWake));
-    app.config.window.tab_position = TabPlacement::Left;
-    let mut h = offscreen_at(app, (1000, 600), 1.0);
-    open_fake_tab(&mut h.app, "exec sleep 30", None);
-    let strip = h.app.windows.view(WIN).unwrap().chrome.tab_strip;
-    assert!(strip.w > 0.0);
-    let margin = |r: Rect| Rect {
-        w: r.w + GLASS_MARGIN,
-        ..r
-    };
-    let solid = {
-        let w = h.app.windows.view(WIN).unwrap();
-        chrome_colors(&w.renderer.theme().ui, w.focused, false)
-            .tab_bar_bg
-            .a
-    };
-    assert_ne!(solid, 0);
-    // 画一帧，返回这一帧发的 SetBackdrop、layer 是否 opaque、侧栏底色的 alpha，以及画完后要不要
-    // 下一帧（别的原因也可能要，所以只在切换时检查）
-    let step = |h: &mut Offscreen| {
-        h.app.take_frames_wanted(&mut Vec::new());
-        h.app.render(WIN);
-        let mut sent = Vec::new();
-        drain(&mut h.app, |effect| {
-            if let Effect::Window(WIN, WindowEffect::SetBackdrop { blur, glass }) = effect {
-                sent.push((blur, glass));
-            }
-        });
-        let w = h.app.windows.view(WIN).unwrap();
-        let bg = w.tab_bar.as_ref().unwrap().colors.tab_bar_bg.a;
-        let mut wanted = Vec::new();
-        h.app.take_frames_wanted(&mut wanted);
-        ((sent, h._layer.isOpaque(), bg), wanted == [WIN])
-    };
-    // 打开：先切非 opaque、发玻璃，侧栏还是实底；下一帧挖洞
-    let turn_on = |h: &mut Offscreen, frame: Rect, case: &str| {
-        let (first, again) = step(h);
-        assert_eq!(first, (vec![(false, Some(frame))], false, solid), "{case}");
-        assert!(again, "{case}");
-        assert_eq!(step(h).0, (vec![], false, 0), "{case}");
-    };
-    // 关掉：先画实底、玻璃留着；下一帧切回 opaque、撤掉玻璃
-    let turn_off = |h: &mut Offscreen, case: &str| {
-        let (first, again) = step(h);
-        assert_eq!(first, (vec![], false, solid), "{case}");
-        assert!(again, "{case}");
-        assert_eq!(step(h).0, (vec![(false, None)], true, solid), "{case}");
-    };
-    assert_eq!(step(&mut h).0, (vec![], true, solid), "前端还没说能用");
-
-    h.app.set_glass_available(WIN, true);
-    turn_on(&mut h, margin(strip), "能用了");
-    assert_eq!(step(&mut h).0, (vec![], false, 0), "没变时不重发");
-    assert!(!h._layer.presentsWithTransaction());
-
-    // 拖到待收起：侧栏往外退 50，宽度不变；在动，present 走事务
-    ws_mut(&mut h.app).sidebar_collapsing = Some(50.0);
-    let out = Rect {
-        x: strip.x - 50.0,
-        ..strip
-    };
-    assert_eq!(step(&mut h).0, (vec![(false, Some(margin(out)))], false, 0));
-    assert!(h._layer.presentsWithTransaction());
-    ws_mut(&mut h.app).sidebar_collapsing = None;
-    assert_eq!(
-        step(&mut h).0,
-        (vec![(false, Some(margin(strip)))], false, 0)
-    );
-    assert!(!h._layer.presentsWithTransaction());
-
-    // 背景透明：不伸余量，模糊照常
-    h.app.config.window.background_blur = true;
-    h.app.config.window.background_opacity = 0.8;
-    h.app.apply_config(&reload::Changes {
-        window: true,
-        ..Default::default()
-    });
-    assert_eq!(step(&mut h).0, (vec![(true, Some(strip))], false, 0));
-    h.app.config.window.background_blur = false;
-    h.app.config.window.background_opacity = 1.0;
-    h.app.apply_config(&reload::Changes {
-        window: true,
-        ..Default::default()
-    });
-    assert_eq!(
-        step(&mut h).0,
-        (vec![(false, Some(margin(strip)))], false, 0)
-    );
-
-    // 设置热重载，并要一帧
-    let reload = |h: &mut Offscreen, glass: bool| {
-        h.app.take_frames_wanted(&mut Vec::new());
-        h.app.config.window.sidebar_glass = glass;
-        h.app.apply_config(&reload::Changes {
-            window: true,
-            ..Default::default()
-        });
-        let mut wanted = Vec::new();
-        h.app.take_frames_wanted(&mut wanted);
-        assert_eq!(wanted, [WIN], "{glass}");
-    };
-    reload(&mut h, false);
-    turn_off(&mut h, "设置关掉");
-    reload(&mut h, true);
-    turn_on(&mut h, margin(strip), "设置打开");
-
-    // 收起（直接到位）、展开
-    h.app.set_reduce_motion(true);
-    h.app.perform(WIN, Action::ToggleSidebar);
-    turn_off(&mut h, "收起");
-    h.app.perform(WIN, Action::ToggleSidebar);
-    turn_on(&mut h, margin(strip), "展开");
-
-    // "减少透明度"：前端说不能用了。画帧之外只要求重画，等画帧时按那一帧的布局同步
-    h.app.set_glass_available(WIN, false);
-    assert!(h.app.windows.view(WIN).unwrap().glass.is_some());
-    turn_off(&mut h, "减少透明度");
-    h.app.set_glass_available(WIN, true);
-    turn_on(&mut h, margin(strip), "恢复");
-
-    // 关到一半又打开：layer 还是非 opaque，直接挖洞
-    h.app.set_glass_available(WIN, false);
-    assert_eq!(step(&mut h).0, (vec![], false, solid));
-    h.app.set_glass_available(WIN, true);
-    assert_eq!(step(&mut h).0, (vec![], false, 0));
-
-    // 上方布局没有侧栏
-    h.app.config.window.tab_position = TabPlacement::Top;
-    h.app.apply_config(&reload::Changes {
-        window: true,
-        ..Default::default()
-    });
-    turn_off(&mut h, "上方布局");
-}
-
-/// 玻璃侧栏开着时，画帧把侧栏挖空：侧栏里没画东西的地方全透明，网格照样不透明。关掉后侧栏
-/// 回到实底。换成离屏渲染器才读得回像素。
-#[test]
-#[cfg(target_os = "macos")]
-fn the_glass_sidebar_is_cut_out_of_the_frame() {
-    let clip = clipboard();
-    let mut app = session(&clip, Arc::new(NoWake));
-    app.config.window.tab_position = TabPlacement::Left;
-    let mut h = offscreen_at(app, (1000, 600), 1.0);
-    open_fake_tab(&mut h.app, "exec sleep 30", None);
-    let cfg = crate::setup::render_config(&h.app.config);
-    let w = h.app.windows.view_mut(WIN).unwrap();
-    w.renderer = Renderer::new_offscreen(
-        GpuContext::new().unwrap(),
-        (1000, 600),
-        1.0,
-        cfg,
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    h.app.fonts_changed(WIN);
-    let (strip, grid) = {
-        let c = &h.app.windows.view(WIN).unwrap().chrome;
-        (c.tab_strip, c.grid)
-    };
-    // 侧栏底部的正中（只有一个 tab，那里没有内容），和网格的正中
-    let points = [
-        (strip.x + strip.w / 2.0, strip.y + strip.h - 10.0),
-        (grid.x + grid.w / 2.0, grid.y + grid.h / 2.0),
-    ];
-    let alphas = |h: &mut Offscreen| {
-        h.app.render(WIN);
-        let (width, _, px) = h
-            .app
-            .windows
-            .view(WIN)
-            .unwrap()
-            .renderer
-            .read_offscreen()
-            .unwrap();
-        points.map(|(x, y)| px[(y as usize * width as usize + x as usize) * 4 + 3])
-    };
-    assert_eq!(alphas(&mut h), [255, 255]);
-    h.app.set_glass_available(WIN, true);
-    // 第一帧先切非 opaque，侧栏还是实底
-    assert_eq!(alphas(&mut h), [255, 255]);
-    assert_eq!(alphas(&mut h), [0, 255]);
-    h.app.set_glass_available(WIN, false);
-    assert_eq!(alphas(&mut h), [255, 255]);
-    assert_eq!(alphas(&mut h), [255, 255]);
+    assert_eq!(backdrops(&mut h), [true]);
+    assert_eq!(reload(&mut h, false, 0.6), [false]);
 }
 
 /// 分屏以后每个 pane 按自己在布局里的矩形 resize，画帧时画出两个 pane 和一条分隔线。
@@ -1027,49 +814,4 @@ fn renaming_waits_for_the_sidebar_to_stop_sliding() {
     assert_eq!(ws(&h.app).renaming_tab(), None);
     ws_mut(&mut h.app).sidebar_collapsing = None;
     begin(&mut h.app, tab);
-}
-
-/// Native：网格铺满 view，不画 tab 栏（没有 spinner 要的帧），标题栏几何不算数，
-/// 最小尺寸只算网格。
-#[test]
-#[cfg(target_os = "macos")]
-fn native_chrome_gives_the_whole_view_to_the_grid() {
-    let mut h = native_window(TabPlacement::Left);
-    h.app.set_titlebar(
-        WIN,
-        TitlebarMetrics {
-            height: 40.0,
-            ..TitlebarMetrics::default()
-        },
-    );
-    assert!(!h.app.command_state(Some(WIN)).is_full_screen());
-    // 几何不用，全屏状态照记（菜单标题按它显示）。
-    h.app.set_titlebar(
-        WIN,
-        TitlebarMetrics {
-            height: 28.0,
-            fullscreen: true,
-            ..TitlebarMetrics::default()
-        },
-    );
-    assert!(h.app.command_state(Some(WIN)).is_full_screen());
-    open_fake_tab(&mut h.app, "exec sleep 30", None);
-    h.app.render(WIN);
-    let w = h.app.windows.view(WIN).unwrap();
-    assert_eq!(w.chrome.grid, Rect::new(0.0, 0.0, 1000.0, 600.0));
-    assert!(w.chrome.sidebar.is_none() && w.chrome.drag.is_empty());
-    assert!(w.tab_ui.is_empty(), "no tab bar drawn");
-    assert_eq!(w.tab_bar, None);
-    assert!(h.app.tab_bar_hit(WIN, (10.0, 10.0)).is_none());
-    let (min_w, min_h) = min_window_size(w);
-    assert!(min_w > 0.0 && min_h > 0.0);
-    assert_eq!(
-        min_w, w.chrome_input.min_grid_width,
-        "no sidebar in the minimum"
-    );
-    assert_eq!(
-        chrome::min_size(&w.chrome_input, min_h).0,
-        min_w + chrome::SQUEEZED_SIDEBAR,
-        "drawn chrome would add the squeezed sidebar"
-    );
 }

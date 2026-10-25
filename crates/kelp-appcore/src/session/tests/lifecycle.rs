@@ -59,27 +59,21 @@ fn a_surface_target_without_a_display_handle_is_refused() {
         )),
     };
     // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
-    let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0, ChromeMode::Drawn, 0) }
-        .unwrap_err();
+    let err = unsafe { app.attach_window(WIN, target, (800, 500), 2.0, 0) }.unwrap_err();
     assert!(err.to_string().contains("display handle"), "{err}");
     assert!(app.windows.get(WIN).is_none());
 }
 
-/// 退回不透明和玻璃侧栏由前端报的事实算（[`Session::sync_opacity`]）："减少透明度"或原生全屏
-/// 时不透明，两个都撤掉才恢复；系统有玻璃、没开"减少透明度"时能用玻璃。窗口建好之前推的
-/// 值在建窗口时生效。
+/// 退回不透明由前端报的事实算（[`Session::sync_opacity`]）："减少透明度"或原生全屏时不透明，
+/// 两个都撤掉才恢复。窗口建好之前推的值在建窗口时生效。
 #[test]
 #[cfg(target_os = "macos")]
 fn opacity_follows_reduce_transparency_and_fullscreen() {
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
     app.set_reduce_transparency(true);
-    app.set_glass_supported(true);
     let mut h = offscreen(app);
-    let state = |h: &Offscreen| {
-        let w = h.app.windows.view(WIN).unwrap();
-        (w.force_opaque, w.glass_available)
-    };
+    let opaque = |h: &Offscreen| h.app.windows.view(WIN).unwrap().force_opaque;
     let fullscreen = |h: &mut Offscreen, win: WindowId, on: bool| {
         h.app.set_titlebar(
             win,
@@ -89,22 +83,20 @@ fn opacity_follows_reduce_transparency_and_fullscreen() {
             },
         );
     };
-    assert_eq!(state(&h), (true, false), "pushed before the window");
+    assert!(opaque(&h), "pushed before the window");
     h.app.set_reduce_transparency(false);
-    assert_eq!(state(&h), (false, true));
+    assert!(!opaque(&h));
     fullscreen(&mut h, WIN, true);
-    assert_eq!(state(&h), (true, true));
+    assert!(opaque(&h));
     h.app.set_reduce_transparency(true);
-    assert_eq!(state(&h), (true, false));
+    assert!(opaque(&h));
     fullscreen(&mut h, WIN, false);
-    assert_eq!(state(&h), (true, false), "still reduced");
+    assert!(opaque(&h), "still reduced");
     h.app.set_reduce_transparency(false);
-    assert_eq!(state(&h), (false, true));
-    h.app.set_glass_supported(false);
-    assert_eq!(state(&h), (false, false));
+    assert!(!opaque(&h));
     // 别的窗口的标题栏不算
     fullscreen(&mut h, WindowId(99), true);
-    assert_eq!(state(&h), (false, false));
+    assert!(!opaque(&h));
 }
 
 /// 启动时清掉已经不在的实例留下的粘贴图片，自己的留着。
@@ -146,7 +138,6 @@ fn attaching_the_same_window_twice_fails() {
             SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
             (800, 500),
             2.0,
-            ChromeMode::Drawn,
             0,
         )
     }
@@ -353,8 +344,7 @@ fn a_window_that_fails_to_open_drops_its_seed() {
         )),
     };
     // SAFETY: 检查在建 surface 之前，view 指针不会被用到。
-    let attached =
-        unsafe { app.attach_window(WIN2, target, (800, 500), 2.0, ChromeMode::Drawn, 1) };
+    let attached = unsafe { app.attach_window(WIN2, target, (800, 500), 2.0, 1) };
     assert!(attached.is_err());
     assert!(!app.window_seeds.contains_key(&1));
     app.drop_seed(2);
@@ -409,7 +399,7 @@ fn a_tab_seed_moves_the_tab_into_the_new_window() {
     h.app.tab_move_to_new_window(WIN, b.tab);
     assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
     assert_eq!(h.tabs(WIN), [a.tab, b.tab], "stays until the window opens");
-    h.attach(WIN2, 1, ChromeMode::Native);
+    h.attach(WIN2, 1);
     assert_eq!(h.tabs(WIN2), [b.tab]);
     assert_eq!(h.tabs(WIN), [a.tab]);
     assert_eq!(h.app.panes.focused_id(b.tab), Some(b.pane));
@@ -419,7 +409,7 @@ fn a_tab_seed_moves_the_tab_into_the_new_window() {
     let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
     h.app.tab_move_to_new_window(WIN, a.tab);
     h.app.close_tab(a.tab);
-    h.attach(WIN3, 2, ChromeMode::Native);
+    h.attach(WIN3, 2);
     let opened = h.tabs(WIN3);
     assert_eq!(opened.len(), 1);
     assert!(opened[0] != a.tab && opened[0] != c.tab, "{opened:?}");
@@ -443,7 +433,7 @@ fn a_seed_that_takes_the_last_tab_closes_the_source_window() {
     h.app.close_tab(a.tab);
     assert_eq!(h.tabs(WIN), [b.tab]);
     drain(&mut h.app, |_| {});
-    h.attach(WIN2, 1, ChromeMode::Native);
+    h.attach(WIN2, 1);
     assert_eq!(h.tabs(WIN2), [b.tab]);
     let seen = effects(&mut h.app);
     assert!(
@@ -472,32 +462,22 @@ fn a_window_closed_before_its_first_layout_takes_no_tab() {
 
     h.app.tab_move_to_new_window(WIN, b.tab);
     assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
-    h.attach_unlaid(WIN2, 1, ChromeMode::Native);
+    h.attach_unlaid(WIN2, 1);
     h.app.close_requested(WIN2);
     h.app.set_titlebar(WIN2, TitlebarMetrics::default());
     assert!(h.tabs(WIN2).is_empty());
     assert_eq!(h.tabs(WIN), [a.tab, b.tab]);
 }
 
-/// kelp_tab_move_to_new_window 什么也不做的情况：Drawn、正在关的窗口、tab 不在这个窗口里、
-/// 唯一的 tab、同一个 tab 已经有新窗口在等。等着的 seed 用掉、丢掉或者过期以后可以再拖。
+/// kelp_tab_move_to_new_window 什么也不做的情况：正在关的窗口、tab 不在这个窗口里、唯一的
+/// tab、同一个 tab 已经有新窗口在等。等着的 seed 用掉、丢掉或者过期以后可以再拖。
 #[test]
 #[cfg(target_os = "macos")]
 fn dragging_a_tab_out_is_refused_when_it_should_be() {
-    let clip = clipboard();
-    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.app.set_can_open_windows(true);
-    h.app.started = true;
-    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
-    let _b = open_fake_tab(&mut h.app, "exec sleep 30", None);
-    drain(&mut h.app, |_| {});
-    h.app.tab_move_to_new_window(WIN, a.tab);
-    assert_eq!(effects(&mut h.app), Vec::<String>::new(), "drawn chrome");
-
     let mut h = native_window(TabPlacement::Top);
     h.app.set_can_open_windows(true);
     h.app.started = true;
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let lone = h.tabs(WIN2)[0];
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
@@ -547,7 +527,7 @@ fn dragging_a_tab_out_is_refused_when_it_should_be() {
 fn closing_a_window_asks_about_its_own_tabs_only() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Drawn);
+    h.attach(WIN2, 0);
     let mine = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
     let idle = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
     let others: Vec<_> = (0..2)
@@ -618,7 +598,7 @@ fn closing_the_last_window_quits() {
 fn detaching_a_window_closes_its_tabs() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Drawn);
+    h.attach(WIN2, 0);
     let kept = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let gone = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
     wait_until("sleep holds the foreground", || {

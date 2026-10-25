@@ -12,6 +12,7 @@ impl Session {
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid(win);
         self.refresh_handle(win);
+        self.tick_edge_scroll(win);
         // 每一帧先过 GPU 这一关：设备丢了就不再画（网格照样应用，子进程照样拿到新尺寸）。
         // kelp-render 在设备丢失后上传字形会 panic，所以碰 GPU 的事都在 paint 里。
         let Some(w) = self.windows.view_mut(win) else {
@@ -57,7 +58,6 @@ impl Session {
         }
     }
 
-    // R2: Drawn only
     /// 侧栏这一帧要画的布局（[`chrome::sliding`]）：动画中途，或者拖分隔条到了待收起（边缘按
     /// 阻尼往里退，宽度不变）。都不是、动画已经放完（顺手清掉）、或者换成了没有侧栏的上方布局时
     /// 为 None，按 `w.chrome` 画。
@@ -104,16 +104,12 @@ impl Session {
             !self.windows.view(win).is_some_and(|w| w.gpu.lost()),
             "paint after the GPU device was lost"
         );
-        // 玻璃跟着这一帧画的侧栏走，tab 栏的底色也看它（`tab_bar_key`）。
         self.sync_backdrop(win);
         // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
         // 模型、不克隆标题，也不碰任何 pane 的锁。
-        // 原生 tab 栏（Native）时 tab_ui 一直是空的：不画 tab 栏，spinner 也就不定时要帧。
         let key = self.windows.get(win).and_then(|ws| {
             let w = ws.view.as_ref()?;
-            (w.chrome_mode == ChromeMode::Drawn)
-                .then(|| self.tab_bar_key(ws, w))
-                .filter(|key| w.tab_bar.as_ref() != Some(key))
+            Some(self.tab_bar_key(ws, w)).filter(|key| w.tab_bar.as_ref() != Some(key))
         });
         if let Some(key) = key
             && let Some(ws) = self.windows.get(win)
@@ -258,10 +254,7 @@ impl Session {
         frame.ui(&mut w.handle_ui);
         frame.ui(&mut w.status_ui);
         // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
-        // 网格不重叠。玻璃侧栏先把那块挖空，侧栏的内容再画在上面。
-        if let Some(strip) = w.glass {
-            frame.clear_rect(strip);
-        }
+        // 网格不重叠。
         frame.ui(&mut w.tab_ui);
         let outcome = frame.present();
         #[cfg(feature = "frame-stats")]
@@ -410,18 +403,15 @@ impl Session {
         let _ = (w, effects);
     }
 
-    /// 窗口要不要退回不透明、能不能用玻璃侧栏，由前端报的事实算，winit 和 Swift 用同一套规则：
-    /// 系统开了"减少透明度"或者窗口在原生全屏里（`set_titlebar` 的 `fullscreen`）时不透明；
-    /// 系统有玻璃、没开"减少透明度"时能用玻璃。
+    /// 窗口要不要退回不透明，由前端报的事实算：系统开了"减少透明度"或者窗口在原生全屏里
+    /// （`set_titlebar` 的 `fullscreen`）时不透明。
     pub(super) fn sync_opacity(&mut self) {
         for win in self.windows.ids() {
             let Some(w) = self.windows.view(win) else {
                 continue;
             };
             let opaque = self.reduce_transparency || w.titlebar.fullscreen;
-            let glass = self.glass_supported && !self.reduce_transparency;
             self.set_force_opaque(win, opaque);
-            self.set_glass_available(win, glass);
         }
     }
 
@@ -502,18 +492,6 @@ impl Session {
         center
     }
 
-    /// 能不能用玻璃侧栏（kelp-render.md §7.7），由 [`Session::sync_opacity`] 算。没变时什么也不做。
-    pub(super) fn set_glass_available(&mut self, win: WindowId, on: bool) {
-        let Some(w) = self.windows.view_mut(win) else {
-            return;
-        };
-        if w.glass_available != on {
-            w.glass_available = on;
-            // 画帧时按那一帧的布局同步（[`Session::sync_backdrop`]）
-            self.redraw(win);
-        }
-    }
-
     /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换
     /// opaque，并重画一帧。模糊跟着不透明度走，画帧时同步（[`Session::sync_backdrop`]）。
     ///
@@ -547,34 +525,17 @@ impl Session {
                 send_background(&mut self.effects, w);
             }
         }
-        w.renderer
-            .set_see_through(w.see_through || w.opaque_hold != OpaqueHold::Off);
+        w.renderer.set_see_through(w.opaque_hold != OpaqueHold::Off);
         if changed {
             self.redraw(win);
         }
     }
 
-    /// Metal 层下面的背景（[`WindowEffect::SetBackdrop`]），和上次发的不同时才发。只在画帧开头调：
-    /// 这时 `w.chrome` 是这一帧画的布局，侧栏可能滑到一半。别处改了相关状态只要求重画。
-    ///
-    /// 模糊只在默认背景实际透明时开（渲染器不支持透明、全屏、"减少透明度"时都不开）。
-    ///
-    /// 玻璃侧栏：设置开着、前端说能用、侧栏展开着时要玻璃。渲染器打开 `see_through`、真的透得出去时
-    /// 记下 `w.glass`，这一帧挖空侧栏。layer 的 opaque 随 CA 事务生效，可能比 Metal 帧晚一步，洞被
-    /// 当成不透明合成就是一帧黑（【推断】，a5b 复查提出）。所以 opaque 和非 opaque 之间切换时隔一帧
-    /// 实底：打开时这一帧先切非 opaque、不挖洞，下一帧再挖；关掉时这一帧先画实底、玻璃留着，下一帧
-    /// 再切回 opaque、撤掉玻璃。
-    ///
-    /// 侧栏滑动、拖动时玻璃的 frame 每帧在变，这时 present 走 CA 事务（渲染器的
-    /// `set_present_with_transaction`），和同一轮里发出的 frame 一起上屏。
+    /// Metal 层下面的背景（[`WindowEffect::SetBackdrop`]），和上次发的不同时才发。只在画帧开头调，
+    /// 别处改了相关状态只要求重画。模糊只在默认背景实际透明时开（渲染器不支持透明、全屏、"减少
+    /// 透明度"时都不开）；背景刚回到不透明、layer 还没切的那一帧留着。
     pub(super) fn sync_backdrop(&mut self, win: WindowId) {
-        let Some(ws) = self.windows.get_mut(win) else {
-            return;
-        };
-        let moving = ws.sidebar_anim.is_some()
-            || ws.sidebar_drag.is_some()
-            || ws.sidebar_collapsing.is_some();
-        let Some(w) = ws.view.as_mut() else {
+        let Some(w) = self.windows.view_mut(win) else {
             return;
         };
         // 背景回到不透明（[`Session::sync_background_opacity`]）：这一帧按不透明画，下一帧再切
@@ -590,59 +551,17 @@ impl Session {
                 send_background(&mut self.effects, w);
             }
         }
-        let strip = w.chrome.tab_strip;
-        let wanted = (self.config.window.sidebar_glass
-            && w.glass_available
-            && w.chrome.sidebar.is_some()
-            // 折叠时侧栏宽 0
-            && strip.w > 0.0)
-            .then_some(strip);
-        let hole = match wanted {
-            Some(strip) if w.see_through => w.renderer.see_through().then_some(strip),
-            Some(_) => {
-                w.see_through = true;
-                again = true;
-                None
-            }
-            None if w.glass.is_some() => {
-                again = true;
-                None
-            }
-            None => {
-                w.see_through = false;
-                None
-            }
-        };
         let holding = w.opaque_hold != OpaqueHold::Off;
-        w.renderer.set_see_through(w.see_through || holding);
-        w.glass = hole;
+        w.renderer.set_see_through(holding);
         let opaque = w.renderer.background_alpha() >= 1.0;
-        // 回到不透明还没切的那一帧，模糊留着
         let blur = self.config.window.background_blur && (!opaque || holding);
-        let glass = match wanted {
-            // 洞还没挖的那一帧，玻璃在实底下面，看不见
-            Some(strip) => w
-                .renderer
-                .see_through()
-                .then(|| glass_frame(strip, w.chrome.placement, opaque)),
-            None if again => w.backdrop.1,
-            None => None,
-        };
-        w.renderer
-            .set_present_with_transaction(moving && glass.is_some());
         if again {
             w.frame_wanted.set(true);
         }
-        let want = (blur, glass);
-        if w.backdrop != want {
-            w.backdrop = want;
-            self.effects.push_window(
-                w.id,
-                WindowEffect::SetBackdrop {
-                    blur: want.0,
-                    glass: want.1,
-                },
-            );
+        if w.backdrop != blur {
+            w.backdrop = blur;
+            self.effects
+                .push_window(w.id, WindowEffect::SetBackdrop { blur });
         }
     }
 
@@ -667,24 +586,13 @@ impl Session {
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        // 原生标题栏不盖在 view 上，几何按 0 算；全屏状态照记，菜单的 Enter/Exit Full Screen 用它。
-        if w.chrome_mode == ChromeMode::Native {
-            if metrics.height != 0.0 || metrics.buttons.is_some() {
-                debug!("titlebar geometry ignored with native chrome");
-            }
-            w.titlebar = TitlebarMetrics {
-                fullscreen: metrics.fullscreen,
-                ..TitlebarMetrics::default()
-            };
-        } else {
-            w.titlebar = metrics;
-        }
+        w.titlebar = metrics;
         if w.laid_out {
             return;
         }
         w.laid_out = true;
         w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar);
-        w.chrome = layout_chrome(w.chrome_mode, &w.chrome_input);
+        w.chrome = chrome::layout(&w.chrome_input);
         // 走 update：前端先调了 start 的话，已经开出来的 pane 也会在下一次 tick 改到这个网格。
         let grid = w.sync_grid();
         info!(
@@ -720,27 +628,6 @@ pub(super) fn needs_another_frame(outcome: FrameOutcome) -> bool {
         FrameOutcome::NeedsRedraw(_)
             | FrameOutcome::Skipped(SkipReason::Reconfigured | SkipReason::Timeout)
     )
-}
-
-/// 玻璃侧栏的 frame（kelp-render.md §7.7）。背景不透明时往网格那一侧多伸出 [`GLASS_MARGIN`]：玻璃的
-/// frame 随 CA 事务生效，Metal 帧自己 present，两者差一帧时侧栏的洞下面也还有玻璃；多出来的那段
-/// 被不透明的网格盖住，看不见。背景透明时网格透得出下面，不伸。
-pub(super) fn glass_frame(strip: Rect, placement: TabPlacement, opaque: bool) -> Rect {
-    if !opaque {
-        return strip;
-    }
-    match placement {
-        TabPlacement::Left => Rect {
-            w: strip.w + GLASS_MARGIN,
-            ..strip
-        },
-        TabPlacement::Right => Rect {
-            x: strip.x - GLASS_MARGIN,
-            w: strip.w + GLASS_MARGIN,
-            ..strip
-        },
-        TabPlacement::Top => strip,
-    }
 }
 
 /// 给人看的 URI：去掉看不见的字符（bidi 控制符能把文字倒过来显示，零宽字符能藏东西），

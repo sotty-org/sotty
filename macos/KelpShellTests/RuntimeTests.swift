@@ -900,11 +900,11 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(calls, ["activate", "present 0"], "second is still open")
     }
 
-    /// 右键菜单和改名接上真库（Drawn）：在 Rust 画的 tab 上右键，Rust 发 anchor 为 VIEW 的 POPUP_MENU，
+    /// 右键菜单和改名接上真库：在 Rust 画的 tab 上右键，Rust 发 POPUP_MENU，
     /// 下一轮弹在终端 view 上按下的地方（popUp 换成记录，不真的弹）；选 Rename Tab，Rust 发
     /// BEGIN_INLINE_EDIT，view 上叠一个输入框；打字、回车提交，经 kelp_inline_edit_ended 回到 Rust，
-    /// TABS_CHANGED 带回新标题。终端区的右键同样弹在按下的地方。anchor 为 SAVED（只有原生 tab 栏用过）
-    /// 的不弹。等的都是 TABS_CHANGED、输入框这些结果，不比较预填的标题：shell 起来以后标题会变。
+    /// TABS_CHANGED 带回新标题。终端区的右键同样弹在按下的地方。等的都是 TABS_CHANGED、输入框
+    /// 这些结果，不比较预填的标题：shell 起来以后标题会变。
     func testTabMenusAndRenameReachTheLibrary() throws {
         let restore = try isolateShell()
         defer { restore() }
@@ -969,21 +969,8 @@ final class RuntimeTests: XCTestCase {
         XCTAssertNil(field(), "Return ends the edit")
         waitUntil("the new title", controller.tabs.tabs.first?.title, tick: { runtime.tick() }) { $0 == "x" }
 
-        // anchor 为 SAVED：不弹。等的就是什么都没发生，转满这段时间。
-        let count = popUps.count
-        var effect = kelp_effect_s()
-        effect.tag = KELP_EFFECT_POPUP_MENU.rawValue
-        ContextMenuTests.json.withUnsafeBytes { bytes in
-            effect.data.popup_menu = kelp_popup_menu_s(
-                x: 10, y: 10,
-                json: kelp_string_s(ptr: bytes.bindMemory(to: UInt8.self).baseAddress, len: bytes.count),
-                anchor: UInt8(KELP_MENU_ANCHOR_SAVED.rawValue))
-            XCTAssertTrue(controller.handle(effect: effect))
-        }
-        for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.05, false) }
-        XCTAssertEqual(popUps.count, count)
-
         // 终端区的右键：弹在终端 view 上按下的地方。
+        let count = popUps.count
         try rightClick(x: view.bounds.midX, y: view.bounds.midY)
         waitUntil("the terminal menu", popUps.count, tick: { runtime.tick() }) { $0 == count + 1 }
         XCTAssertTrue(popUps.last?.view === view)

@@ -4,8 +4,14 @@
 //!
 //! - 按下后移动不到 [`THRESHOLD`] 不算拖动：单击切换 tab 不受影响；
 //! - 拖动时被拖的 tab 跟着指针（只沿排列方向），其他 tab 立即让出位置；
-//! - 指针离开 tab 栏（竖排时是侧栏）时预览回到原位，这时松开就是取消。v1 不拆成新窗口；
+//! - 指针离开 tab 栏（竖排时是侧栏）时预览回到原位，这时松开就是取消；沿垂直于 tab 栏的方向
+//!   离开超过 [`TEAR`] 就拖出来了（[`TabDrag::torn`]），app 改走系统的拖动会话（kelp.h 的
+//!   BEGIN_TAB_DRAG）；
 //! - 按 Esc（[`TabDrag::cancel`]）也是取消：tab 回到原位，直到松开都不再跟着指针。
+//!
+//! 拖放经过 tab 栏时落在哪一格（[`insertion`]）、指针在两端时自动滚动（[`edge_speed`]）也在这里。
+
+use std::time::Duration;
 
 use kelp_render::ui::Rect;
 
@@ -13,6 +19,19 @@ use crate::tabbar::{Layout, TabRects};
 
 /// 按下后移动超过这么多（逻辑 pt）才算开始拖动。
 pub const THRESHOLD: f32 = 4.0;
+
+/// 拖动中沿垂直于 tab 栏的方向离开 tab 栏超过这么多（逻辑 pt），tab 就拖出来了。
+pub const TEAR: f32 = 24.0;
+
+/// 指针离 tab 露出区的一端不到这么多（逻辑 pt）时，tab 栏自动滚动。
+pub const EDGE: f32 = 24.0;
+
+/// 自动滚动最快的速度（逻辑 pt/s）：指针在露出区的端点上或者更外面时。越往里越慢，到
+/// [`EDGE`] 处为 0。
+pub const EDGE_SPEED: f32 = 600.0;
+
+/// 自动滚动一步最多按这么长的时间算：两次之间隔得太久（主线程卡了）时不一下跳很远。
+pub const EDGE_MAX_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabDrag {
@@ -91,6 +110,30 @@ impl TabDrag {
 
     pub fn from(&self) -> usize {
         self.from
+    }
+
+    /// 拖出来了：在拖（没被 Esc 取消），指针沿垂直于 tab 栏的方向离开 tab 栏超过 [`TEAR`]
+    /// （上方的 tab 栏看上下，侧栏看左右）。沿排列方向跑出去不算。
+    pub fn torn(&self, layout: &Layout) -> bool {
+        if !self.dragging() {
+            return false;
+        }
+        let (x, y) = self.pointer;
+        let b = layout.bar;
+        let (p, lo, hi) = if layout.vertical {
+            (x, b.x, b.x + b.w)
+        } else {
+            (y, b.y, b.y + b.h)
+        };
+        p < lo - TEAR || p > hi + TEAR
+    }
+
+    /// 被拖的 tab 跟着指针画的话在哪：原位的整块 tab 挪过指针从按下以来移动的距离，两个方向都
+    /// 跟（拖出来以后不再夹在 tab 栏里）。拖动图像从这里开始，指针在图像里的位置和按下时一样。
+    pub fn follow_rect(&self, layout: &Layout) -> Option<Rect> {
+        let t = layout.tabs.get(self.from)?.tab;
+        let (dx, dy) = (self.pointer.0 - self.press.0, self.pointer.1 - self.press.1);
+        Some(Rect::new(t.x + dx, t.y + dy, t.w, t.h))
     }
 
     /// 现在松开的话，被拖的 tab 会落到哪个位置。指针在 tab 栏外面时是原位。
@@ -173,6 +216,53 @@ impl TabDrag {
         let to_pos = wanted.min(hi).max(lo);
         out.tabs[self.from] = shift(layout, original, to_pos - here);
         out
+    }
+}
+
+/// 拖放经过 tab 栏时松手会插到第几格：0..=n，插在第 index 个 tab 前面。指针越过哪个 tab 的
+/// 中点就插在它后面。指针不在 tab 栏上、或者侧栏折叠了（tab 栏看不见）时为 None。
+pub fn insertion(layout: &Layout, x: f32, y: f32) -> Option<usize> {
+    if layout.collapsed || !contains(layout.bar, (x, y)) {
+        return None;
+    }
+    let p = along(layout, x, y);
+    Some(
+        layout
+            .tabs
+            .iter()
+            .take_while(|t| along(layout, t.tab.x, t.tab.y) + length(layout, &t.tab) / 2.0 <= p)
+            .count(),
+    )
+}
+
+/// 指针在 `(x, y)` 时 tab 栏自动滚动的速度（逻辑 pt/s，正数往后翻，见 [`tabbar::scrolled`]）：
+/// 在 tab 栏上、离露出区的一端不到 [`EDGE`] 时，越近越快，在端点外（横排的加号上、竖排的头部
+/// 里）最快；那一头已经滚到底时为 0。其余都是 0。
+///
+/// [`tabbar::scrolled`]: crate::tabbar::scrolled
+pub fn edge_speed(layout: &Layout, x: f32, y: f32) -> f32 {
+    let (Some(first), Some(last)) = (layout.tabs.first(), layout.tabs.last()) else {
+        return 0.0;
+    };
+    if layout.collapsed || !contains(layout.bar, (x, y)) {
+        return 0.0;
+    }
+    let a = layout.area;
+    let (p, lo, hi) = if layout.vertical {
+        (y, a.y, a.y + a.h)
+    } else {
+        (x, a.x, a.x + a.w)
+    };
+    // 露出区两头外面还有没有 tab：留一点余量，免得浮点误差让它在底上来回抖。
+    let start = along(layout, first.tab.x, first.tab.y);
+    let end = along(layout, last.tab.x, last.tab.y) + length(layout, &last.tab);
+    let speed = |dist: f32| EDGE_SPEED * ((EDGE - dist) / EDGE).clamp(0.0, 1.0);
+    if p - lo < EDGE && start < lo - 0.5 {
+        -speed(p - lo)
+    } else if hi - p < EDGE && end > hi + 0.5 {
+        speed(hi - p)
+    } else {
+        0.0
     }
 }
 
@@ -359,5 +449,106 @@ mod tests {
         // 拖到侧栏外（网格上）取消
         d.moved(400.0, row_y(2) + 10.0);
         assert_eq!(d.release(&l), Release::Cancel);
+    }
+
+    /// 拖出来只看垂直于 tab 栏的方向：横排看上下，竖排看左右，超过 TEAR 才算；沿排列方向跑出去、
+    /// 没拖起来、被 Esc 取消了都不算。
+    #[test]
+    fn tearing_off_needs_to_leave_across_the_bar() {
+        let l = row();
+        let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
+        d.moved(152.0, 18.0);
+        assert!(!d.torn(&l), "not dragging yet");
+        d.moved(150.0, H + TEAR);
+        assert!(d.dragging());
+        assert!(!d.torn(&l), "exactly TEAR below");
+        d.moved(150.0, H + TEAR + 0.5);
+        assert!(d.torn(&l));
+        d.moved(150.0, -TEAR - 0.5);
+        assert!(d.torn(&l), "above the bar");
+        d.moved(-500.0, 16.0);
+        assert!(!d.torn(&l), "along the bar");
+        d.moved(150.0, H + 100.0);
+        assert!(d.cancel());
+        assert!(!d.torn(&l), "cancelled");
+
+        let c = column();
+        let mut d = TabDrag::press(&c, 0, 100.0, H + 10.0);
+        d.moved(100.0, 600.0);
+        assert!(!d.torn(&c), "down the column");
+        d.moved(220.0 + TEAR + 1.0, H + 10.0);
+        assert!(d.torn(&c));
+        d.moved(-TEAR - 1.0, H + 10.0);
+        assert!(d.torn(&c), "left of the sidebar");
+    }
+
+    /// 拖出来时的矩形：整块 tab 跟着指针，两个方向都跟。
+    #[test]
+    fn the_follow_rect_moves_with_the_pointer() {
+        let l = row();
+        let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
+        d.moved(170.0, 90.0);
+        assert_eq!(d.follow_rect(&l), Some(Rect::new(120.0, 74.0, 100.0, H)));
+        assert_eq!(d.clone().with_from(9).follow_rect(&l), None);
+    }
+
+    /// 插入位置按 tab 的中点算，0..=n；不在 tab 栏上、侧栏折叠时没有。
+    #[test]
+    fn insertion_counts_the_midpoints_passed() {
+        let l = row();
+        assert_eq!(insertion(&l, 0.0, 16.0), Some(0));
+        assert_eq!(insertion(&l, 49.0, 16.0), Some(0));
+        assert_eq!(insertion(&l, 50.0, 16.0), Some(1));
+        assert_eq!(insertion(&l, 260.0, 16.0), Some(3));
+        assert_eq!(insertion(&l, 499.0, 16.0), Some(5));
+        assert_eq!(insertion(&l, 520.0, 16.0), Some(5), "over the plus");
+        assert_eq!(insertion(&l, 260.0, H + 1.0), None, "below the bar");
+        let c = column();
+        let row_y = |i: usize| H + i as f32 * tabbar::ROW_HEIGHT;
+        assert_eq!(insertion(&c, 100.0, 5.0), Some(0), "in the header");
+        assert_eq!(insertion(&c, 100.0, row_y(2) + 1.0), Some(2));
+        assert_eq!(
+            insertion(&c, 100.0, row_y(2) + tabbar::ROW_HEIGHT - 1.0),
+            Some(3)
+        );
+        assert_eq!(insertion(&c, 300.0, row_y(2)), None, "off the sidebar");
+        let collapsed = Layout {
+            collapsed: true,
+            ..c
+        };
+        assert_eq!(insertion(&collapsed, 100.0, row_y(2)), None);
+    }
+
+    /// 自动滚动：在两端 EDGE 以内越近越快，端点外最快，那一头滚到底了不滚，不在栏上不滚。
+    #[test]
+    fn the_edges_scroll_only_where_there_is_more() {
+        // 20 个 tab 放不下，每个 MIN_TAB_WIDTH。
+        let bar = Rect::new(0.0, 0.0, 534.0, H);
+        let start = tabbar::layout(bar, 0.0, 20, 0.0);
+        let end = tabbar::layout(bar, 0.0, 20, 1.0e6);
+        let middle = tabbar::layout(bar, 0.0, 20, 500.0);
+        let hi = start.area.x + start.area.w;
+        assert_eq!(edge_speed(&start, 5.0, 16.0), 0.0, "already at the start");
+        assert_eq!(edge_speed(&start, hi - 12.0, 16.0), EDGE_SPEED / 2.0);
+        assert_eq!(
+            edge_speed(&start, hi + 10.0, 16.0),
+            EDGE_SPEED,
+            "over the plus"
+        );
+        assert_eq!(edge_speed(&start, hi - EDGE, 16.0), 0.0);
+        assert_eq!(edge_speed(&end, hi - 1.0, 16.0), 0.0, "already at the end");
+        assert_eq!(edge_speed(&end, 0.0, 16.0), -EDGE_SPEED);
+        assert_eq!(edge_speed(&middle, 6.0, 16.0), -EDGE_SPEED * 0.75);
+        assert_eq!(edge_speed(&middle, 6.0, H + 1.0), 0.0, "off the bar");
+        assert_eq!(edge_speed(&row(), 1.0, 16.0), 0.0, "everything fits");
+        assert_eq!(
+            edge_speed(&tabbar::layout(bar, 0.0, 0, 0.0), 1.0, 16.0),
+            0.0,
+            "no tabs"
+        );
+        // 竖排：头部里往前滚
+        let col = tabbar::layout_vertical(Rect::new(0.0, 0.0, 220.0, 300.0), H, 0.0, 30, 100.0);
+        assert_eq!(edge_speed(&col, 100.0, 5.0), -EDGE_SPEED);
+        assert_eq!(edge_speed(&col, 100.0, 299.0), EDGE_SPEED * (23.0 / 24.0));
     }
 }

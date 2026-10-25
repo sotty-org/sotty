@@ -22,6 +22,18 @@
  *   这次 effect 回调期间有效。
  * - 枚举值和结构体只追加、不重排。改了 ABI 就加 KELP_ABI_VERSION。
  * - 结构体的布局注释由 Rust 测试核对（crates/kelp-ffi/src/abi.rs），按 64 位平台写。
+ *
+ * ABI 19 破了"只追加"：原生 tab 栏和侧栏删了（2026-10-24 用户定，tab 条和侧栏回到 Rust 自绘），
+ * 只给它们用的接口一起删掉：效果 TAB_LAYOUT_CHANGED（27）、BEGIN_TAB_RENAME（28），
+ * kelp_tab_layout_s、kelp_tab_position_e、kelp_chrome_e、kelp_window_config_s 的 chrome、
+ * kelp_menu_anchor_e 和 kelp_popup_menu_s 的 anchor，kelp_tab_new、kelp_tab_close、kelp_tab_move、
+ * kelp_tab_rename、kelp_tab_context_menu、kelp_tab_bar_context_menu、kelp_window_sidebar_changed。
+ * 玻璃侧栏（配置的 window.sidebar_glass，2026-10-25 用户定删）也删了：kelp_backdrop_s 的
+ * has_glass 和 glass。kelp_window_config_s、kelp_popup_menu_s、kelp_backdrop_s 的布局因此变了，
+ * kelp_effect_s 也从 48 字节变成 40。可以这样删，是因为 Swift 外壳和
+ * libkelp_ffi.a 一起构建、一起发布，启动时要求两边的 KELP_ABI_VERSION 相等（AppDelegate），
+ * 没有要兼容的旧宿主；宿主和 Rust 必须一起升级。删掉的效果号 27、28 空着，不再分给别的效果；
+ * 留下的值都没变。
  */
 
 #ifndef KELP_H
@@ -35,7 +47,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 18
+#define KELP_ABI_VERSION 19
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -112,15 +124,14 @@ typedef enum {
     KELP_EFFECT_SET_TITLE = 9,
     /* 窗口：切换原生全屏。 */
     KELP_EFFECT_TOGGLE_FULLSCREEN = 10,
-    /* 窗口：最小内容尺寸，点。data.size。只在变化时发。KELP_CHROME_NATIVE 时是终端区（这个 view）
-     * 的最小尺寸，不含侧栏和 toolbar。 */
+    /* 窗口：最小内容尺寸，点。data.size。只在变化时发。 */
     KELP_EFFECT_SET_MIN_SIZE = 11,
     /* 窗口：外观。data.appearance（KELP_APPEARANCE_*）。 */
     KELP_EFFECT_SET_APPEARANCE = 12,
     /* 窗口：背景色和不透明度。data.background。opacity 为 1 时窗口 opaque；小于 1 时设成
      * 非 opaque，背景几乎全透明。 */
     KELP_EFFECT_SET_BACKGROUND = 13,
-    /* 窗口：Metal 层下面的模糊和玻璃侧栏。data.backdrop。只在变化时发。 */
+    /* 窗口：Metal 层下面的模糊。data.backdrop。只在变化时发。 */
     KELP_EFFECT_SET_BACKDROP = 14,
     /* 窗口：指针形状。data.cursor（KELP_CURSOR_*）。 */
     KELP_EFFECT_SET_CURSOR = 15,
@@ -163,8 +174,7 @@ typedef enum {
      * 后弹（RunLoop.main.perform 或 DispatchQueue.main.async）。选中了调
      * kelp_app_context_command，没选不用回报。菜单关掉后按指针的当前位置补一次
      * kelp_window_mouse_move（跟踪期间 view 收不到移动，链接下划线和指针形状要更新）；不用补
-     * 右键的 mouse_up：弹菜单的那次按下 Rust 没有开始任何手势。弹在哪里看 anchor
-     * （kelp_popup_menu_s）。 */
+     * 右键的 mouse_up：弹菜单的那次按下 Rust 没有开始任何手势。 */
     KELP_EFFECT_POPUP_MENU = 20,
     /* 窗口：挂一个 sheet。data.dialog：id 和 JSON（见 kelp_dialog_s）。一个窗口同时只发一个，
      * 收起时一定要回报一次：确认框调 kelp_dialog_result，提示调 kelp_sheet_ended。挂不上
@@ -188,10 +198,8 @@ typedef enum {
      * 再来）。可能在别的窗口的调用里派发（kelp_pane_move_to_tab 把它的 pane 挪空了），照样
      * 在回调里 free 再 close：派发另一个窗口的效果时释放这个窗口是允许的。 */
     KELP_EFFECT_CLOSE_WINDOW = 25,
-    /* TABS_CHANGED 两种 chrome 都发；后面两个只在 KELP_CHROME_NATIVE 时发（原生 tab 栏和侧栏，
-     * macos-shell.md §3.6 第 4a 阶段）。KELP_CHROME_DRAWN 的窗口收到它不用画 tab，用来建无障碍元素、
-     * 播报 tab 变化、点通知时找 tab。
-     * 窗口：tab 列表。data.string：UTF-8 的 JSON，只在这次回调期间有效：
+    /* 窗口：tab 列表。tab 条和侧栏由 Rust 画，Swift 收到它不用画 tab，用来建无障碍元素、播报
+     * tab 变化、点通知时找 tab。data.string：UTF-8 的 JSON，只在这次回调期间有效：
      *   {"active": 5 或 null,
      *    "tabs": [{"id": 5, "title": "zsh", "status": "working" 或 null,
      *              "tooltip": "Working\nPermissions bypassed" 或 null, "exited": false}, …]}
@@ -200,30 +208,28 @@ typedef enum {
      * status：null 不显示图标，"working" spinner（开了 Reduce Motion 换成静态图标），"blocked"
      * 强调色的圆点，"done" 中性色的圆点，"done_seen" 淡色的勾，"error" 叹号三角；不认识的值
      * 当 null。tooltip 是状态图标上的（只在图标上），可能两行，status 为 null 时也是 null；
-     * VoiceOver 的 label 用 title、value 用 tooltip。exited：所有 pane 都退出了，标题用淡色。
-     * 整份替换 Swift 的模型：按 id 对比，悬停、拖动中、就地编辑中这些状态在 Swift 那边。每次
-     * 派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用最多发一次。 */
+     * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。exited：所有
+     * pane 都退出了，标题用淡色。
+     * 整份替换 Swift 的模型，按 id 对比。每次派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用
+     * 最多发一次。拖 tab（BEGIN_TAB_DRAG）期间被拖的 tab 留在原位、画淡，列表没变，不因此发。 */
     KELP_EFFECT_TABS_CHANGED = 26,
-    /* 窗口：tab 栏的位置和侧栏。data.tab_layout（见 kelp_tab_layout_s）。kelp_window_new 返回前
-     * 发一次（和外观、背景色一起），之后配置重载、菜单的 Hide/Show Sidebar 改了才发。按它设好，
-     * 不要回报（不调 kelp_window_sidebar_changed）。 */
-    KELP_EFFECT_TAB_LAYOUT_CHANGED = 27,
-    /* 窗口：在这个 tab 上开始就地改名（菜单或右键菜单的 Rename Tab）。data.id 是 tab 的编号，
-     * 预填 TABS_CHANGED 里它的标题。双击 tab 改名由 Swift 自己开始，不经过这里。结束见
-     * kelp_tab_rename。 */
-    KELP_EFFECT_BEGIN_TAB_RENAME = 28,
+    /* 27（TAB_LAYOUT_CHANGED）、28（BEGIN_TAB_RENAME）是原生 tab 栏的，ABI 19 删了，号不再用。 */
     /* app：开一个新窗口（菜单的 New Window，没有窗口时的 New Tab）。data.id 是 seed，建窗口时
      * 原样放进 kelp_window_config_s.seed：Rust 按它决定新窗口里先放什么。不能在这个效果回调里
      * 调 kelp_window_new（派发中被调回时 flush 直接返回，外观效果要等返回以后才发）：排到下一轮
      * run loop 再建。29 原来留给 4a-6 的 BEGIN_PANE_DRAG，它还没合进来，先给了 NEW_WINDOW
      * （kelp-f6 定），BEGIN_PANE_DRAG 用下一个空号。 */
     KELP_EFFECT_NEW_WINDOW = 29,
-    /* 窗口：在 pane 的抓手上按下了。抓手只在 KELP_CHROME_NATIVE 时有，只在看得到两个以上
-     * pane 时显示：放大（zoom）时只看得到一个，没有别的 pane 可拆，不显示。data.pane_drag 是指针
+    /* 窗口：在 pane 的抓手上按下了。抓手由 Rust 画在 pane 里，只在看得到两个以上 pane 时显示：
+     * 放大（zoom）时只看得到一个，没有别的 pane 可拆，不显示。data.pane_drag 是指针
      * （见 kelp_pane_drag_s），它指的结构和 title 只在这次回调期间有效。只在
-     * kelp_window_mouse_button 的按下里同步发出：Swift 当场用这次 mouseDown 调
-     * beginDraggingSession，松手时调 kelp_pane_move_to_tab。Rust 这次按下不开始选区、不报给
-     * 程序、不切焦点，打断连击计数，不记要等松开才清的状态（和在标题栏上按下一样）。 */
+     * kelp_window_mouse_button 的左键按下里同步发出（Ctrl+点击是右键，不发）：Swift 当场用这次
+     * mouseDown 调 beginDraggingSession。落在 tab 条上松手时，目标窗口调 kelp_pane_move_to_tab；
+     * 会话结束时源窗口调 kelp_window_drag_end（见"tab 和 pane 的拖放"一节）。Swift 不开会话
+     * （窗口没显示时的测试缝、当前事件不是这个窗口的 mouseDown）也合法：就在这次效果回调里调
+     * kelp_window_drag_end。Rust 这次按下不
+     * 开始选区、不报给程序、不切焦点，打断连击计数，不记要等松开才清的状态（和在标题栏上按下
+     * 一样）。 */
     KELP_EFFECT_BEGIN_PANE_DRAG = 30,
     /* 窗口：agent 要用户处理（blocked）或者做完了（done），发一条系统通知。data.agent_notify
      * （见 kelp_agent_notify_s）。什么时候发由 Rust 判断（appcore 的 attention.rs），Swift 不再判断：
@@ -233,14 +239,29 @@ typedef enum {
      * 同一批里有 blocked，就接着发一个 REQUEST_ATTENTION（几个 tab 同时 blocked 时也只发一个）；
      * 只有 done 时不发。
      * 点通知：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；tab 已经关了
-     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。两种 chrome 都切。 */
+     * 的话 kelp_tab_select 什么也不做。分屏时只切 tab，不切焦点 pane。 */
     KELP_EFFECT_AGENT_NOTIFY = 31,
+    /* 窗口：tab 被拖出了 tab 条，要开系统的拖动会话（拖到别的窗口、拖出所有窗口开新窗口）。
+     * data.tab_drag 是指针（见 kelp_tab_drag_s），它指的结构和 title 只在这次回调期间有效。
+     * 什么时候发：左键在 tab 上按下（Ctrl+点击是右键，不算；别的修饰键不影响）、拖过 4 pt 开始
+     * 排序以后，指针沿垂直于 tab 条的方向离开 tab 条超过 24 pt（上方的 tab 条是上下，侧栏是
+     * 左右）。只在这时的 kelp_window_mouse_move 里同步发出，每次按下最多发一次；没按着键的移动、
+     * 按着别的键的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。
+     * 发出时 Rust 就结束了 tab 条里的排序拖动（会话开起来以后 view 收不到 mouseUp），被拖的 tab
+     * 回到原位、画淡，直到 kelp_window_drag_end。Esc 这时归拖动会话管。
+     * 窗口里只有这一个 tab 时也发：落在别的窗口上照常挪过去（源窗口空了收到 CLOSE_WINDOW），
+     * 松在所有窗口外面时 kelp_tab_move_to_new_window 什么也不做。
+     * Swift 不开会话（窗口没显示时的测试缝）也合法：就在这次效果回调里调 kelp_window_drag_end。
+     * 落在 tab 条上松手时，目标窗口调 kelp_tab_move_to_window；松在所有终端窗口外面时，调
+     * kelp_tab_move_to_new_window(源窗口, tab)；松在别的终端窗口的终端区、标题栏上时挪到那个窗口的
+     * 最后（见 kelp_window_drop_hover）；松在源窗口自己的终端区、标题栏上，按 Esc，松在别的 app
+     * 上，都是取消。每种结局都要接着调 kelp_window_drag_end(源窗口)。 */
+    KELP_EFFECT_BEGIN_TAB_DRAG = 32,
     /* app：Open Settings File 在交给编辑器之前就失败了（没有配置路径、写不了模板）。data.string
      * 是给用户看的原因，UTF-8，可能带路径，只在这次回调期间有效，不要写进日志。必须处理：
      * Settings 窗口显示着、上面没挂 sheet 时弹在它上面（"Kelp couldn't open the settings
      * file."，文案是 view 的 labels），不然调 kelp_app_settings_failed(app, reason) 交回 Rust，
-     * 弹在终端窗口上。效果回调里可以调它。32 留给第 2 步（自绘 tab 拖动）的 BEGIN_TAB_DRAG，它还
-     * 没合进来，这个效果用下一个空号（kelp-10 定）。 */
+     * 弹在终端窗口上。效果回调里可以调它。 */
     KELP_EFFECT_SETTINGS_FAILED = 33,
 } kelp_effect_tag_e;
 
@@ -272,11 +293,9 @@ typedef struct {
     float opacity;
 } kelp_background_s;
 
-/* kelp_backdrop_s: size 40, align 8; blur 0, has_glass 1, glass 8 */
+/* kelp_backdrop_s: size 1, align 1; blur 0 */
 typedef struct {
-    bool blur;        /* 整个窗口下面垫一层模糊 */
-    bool has_glass;   /* false 时不显示玻璃侧栏，glass 无意义 */
-    kelp_rect_s glass;
+    bool blur; /* 整个窗口下面垫一层模糊 */
 } kelp_backdrop_s;
 
 /*
@@ -302,44 +321,14 @@ typedef struct {
  *   {"kind": "separator"}
  * shortcut 的格式见 kelp_app_menu_spec，只用来显示（菜单弹出期间按键由菜单跟踪处理）。
  * 弹出时的状态已经算进 enabled 了：autoenablesItems 设成 false，不用再问 Rust。
+ * 终端区、tab 条、侧栏上的右键菜单都弹在这个 view 的 (x, y)。
  */
-typedef enum {
-    KELP_MENU_ANCHOR_VIEW = 0,  /* 在这个 view 的 (x, y) 弹（终端区、Drawn 模式的 tab 栏） */
-    KELP_MENU_ANCHOR_SAVED = 1, /* 在 Swift 调 kelp_tab_context_menu、kelp_tab_bar_context_menu
-                                 * 之前自己记下的位置弹，x、y 无意义。tab 栏可能在 toolbar 里，
-                                 * 全屏时 toolbar 在系统另建的窗口里，点换不到 view 上 */
-} kelp_menu_anchor_e;
-
-/* kelp_popup_menu_s: size 40, align 8; x 0, y 8, json 16, anchor 32 */
+/* kelp_popup_menu_s: size 32, align 8; x 0, y 8, json 16 */
 typedef struct {
     double x;
     double y;
     kelp_string_s json;
-    uint8_t anchor; /* kelp_menu_anchor_e */
 } kelp_popup_menu_s;
-
-typedef enum {
-    KELP_TAB_POSITION_TOP = 0,
-    KELP_TAB_POSITION_LEFT = 1,
-    KELP_TAB_POSITION_RIGHT = 2,
-} kelp_tab_position_e;
-
-/*
- * TAB_LAYOUT_CHANGED 的数据。侧栏的宽度和折叠状态以 Rust 的状态文件为准：split view 不设
- * autosaveName，也不用系统的窗口恢复。sidebar_glass 是配置的 window.sidebar_glass：true 用系统
- * sidebar 的材质（macOS 26+ 是玻璃，14/15 是 NSVisualEffectView），false 用主题背景色
- * （SET_BACKGROUND 的颜色）的纯色。
- */
-/* kelp_tab_layout_s: size 16, align 4; position 0, collapsed 1, sidebar_glass 2, width 4,
- * min_width 8, max_width 12 */
-typedef struct {
-    uint8_t position;   /* kelp_tab_position_e */
-    bool collapsed;     /* 侧栏折叠着；position 为 TOP 时无意义 */
-    bool sidebar_glass;
-    float width;        /* 侧栏宽度，点 */
-    float min_width;    /* NSSplitViewItem.minimumThickness */
-    float max_width;    /* NSSplitViewItem.maximumThickness */
-} kelp_tab_layout_s;
 
 /*
  * BEGIN_INLINE_EDIT 的数据：在 rect（tab 标题文字所在的矩形；逻辑 pt，原点在 view 左上角，
@@ -374,6 +363,16 @@ typedef struct {
     kelp_string_s title; /* pane 的标题（不一定是焦点 pane），拖动图像用；Swift 不要写进日志 */
 } kelp_pane_drag_s;
 
+/* BEGIN_TAB_DRAG 的数据。布局同 kelp_pane_drag_s。 */
+/* kelp_tab_drag_s: size 56, align 8; tab 0, rect 8, title 40 */
+typedef struct {
+    uint64_t tab;        /* tab 的编号，和 TABS_CHANGED 里的 id 是同一套（全局唯一） */
+    kelp_rect_s rect;    /* 这一刻被拖的 tab 画在哪：跟着指针的位置，不是原位。整块 tab（含 ×），
+                          * 侧栏时是侧栏里的那一行。pt，原点在 view 左上角，y 向下，和
+                          * kelp_window_mouse_move 同一个坐标系。拖动图像从这里开始 */
+    kelp_string_s title; /* 同 TABS_CHANGED 的 title，拖动图像用；可能带路径，Swift 不要写进日志 */
+} kelp_tab_drag_s;
+
 typedef enum {
     KELP_AGENT_NOTIFY_BLOCKED = 0, /* 在等用户：权限确认、提问 */
     KELP_AGENT_NOTIFY_DONE = 1,    /* 这一轮做完了 */
@@ -388,7 +387,7 @@ typedef struct {
                           * UTF-8，只在这次回调期间有效。可能带路径、主机名，不要写进日志 */
 } kelp_agent_notify_s;
 
-/* kelp_effect_s: size 48, align 8; tag 0, data 8 */
+/* kelp_effect_s: size 40, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
     union {
@@ -405,9 +404,9 @@ typedef struct {
         kelp_popup_menu_s popup_menu;
         const kelp_inline_edit_s *inline_edit; /* 只在这次回调期间有效 */
         kelp_inline_edit_end_s inline_edit_end;
-        kelp_tab_layout_s tab_layout;
         const kelp_pane_drag_s *pane_drag; /* 只在这次回调期间有效 */
         kelp_agent_notify_s agent_notify;
+        const kelp_tab_drag_s *tab_drag; /* 只在这次回调期间有效 */
     } data;
 } kelp_effect_s;
 
@@ -547,28 +546,28 @@ typedef enum {
     KELP_SURFACE_NSVIEW = 1,
     /* CAMetalLayer，wgpu 直接用。Swift 外壳用这个：view 在 makeBackingLayer 里返回它（§3.5）。
      * contentsScale 由宿主设（viewDidChangeBackingProperties 里，在 kelp_window_resize 之前），
-     * drawableSize 由 Rust 在改尺寸时设。 */
+     * drawableSize 由 Rust 在改尺寸时设。tab 条、侧栏和标题栏都由 Rust 画在这个 layer 里。
+     * Rust 可能在这个 layer 上挂自己的 sublayer（tab 条和侧栏单独一层，还没做），约定：
+     * - sublayer 归 Rust 管：建立、frame、contentsScale、drawableSize，kelp_window_free 返回前
+     *   removeFromSuperlayer。改 sublayer 的 frame、position、bounds、contentsScale 时，Rust 关掉
+     *   隐式动画（CATransaction setDisableActions，或者给 sublayer 设空的 actions）。
+     * - Swift 不替换、不清空这个 layer 的 sublayers，不给它设 mask。
+     * - 窗口存活期间（kelp_window_new 到 kelp_window_free）这个 layer 不换：Swift 重建 view 或者
+     *   换 layer 的话，Rust 的 sublayer 会跟着没掉。
+     * - scale 变了时，sublayer 的 contentsScale 由 Rust 在 kelp_window_resize 这次调用里跟着改，
+     *   Swift 只设这个 layer 自己的。
+     * - sublayer 只在主线程改（kelp_window_* 本来就只在主线程调）。 */
     KELP_SURFACE_CA_METAL_LAYER = 2,
 } kelp_surface_kind_e;
 
-/* tab 栏、侧栏和标题栏由谁画。建窗口时定，之后不变。 */
-typedef enum {
-    KELP_CHROME_DRAWN = 0,  /* Rust 画在这个 view 里（第 4a 阶段之前） */
-    KELP_CHROME_NATIVE = 1, /* Swift 用原生控件画；view 里只有终端区，铺满 view。Rust 不画 tab
-                             * 栏和侧栏、不为 spinner 要帧、不发 TITLEBAR_PRESS，SET_BACKDROP
-                             * 的 has_glass 恒为 false；发 TABS_CHANGED、TAB_LAYOUT_CHANGED、
-                             * BEGIN_TAB_RENAME，收 kelp_tab_*、kelp_window_sidebar_changed */
-} kelp_chrome_e;
-
-/* kelp_window_config_s: size 56, align 8; surface_kind 0, surface 8, width 16, height 24,
- * scale 32, chrome 40, seed 48 */
+/* kelp_window_config_s: size 48, align 8; surface_kind 0, surface 8, width 16, height 24,
+ * scale 32, seed 40 */
 typedef struct {
     uint32_t surface_kind; /* kelp_surface_kind_e */
     void *surface;         /* NSView* 或 CAMetalLayer*，要活到 kelp_window_free 返回 */
     double width;          /* 内容尺寸，点 */
     double height;
     double scale;          /* backingScaleFactor */
-    uint32_t chrome;       /* kelp_chrome_e；不认识的值 kelp_window_new 返回 NULL */
     uint64_t seed;         /* NEW_WINDOW 的 data.id；Swift 自己开的窗口（启动时的第一个）传 0 */
 } kelp_window_config_s;
 
@@ -626,9 +625,7 @@ typedef struct {
 } kelp_titlebar_s;
 
 /* 窗口显示后至少调一次（定下网格），之后尺寸、全屏状态变化时调（在 kelp_window_resize
- * 之前）。KELP_CHROME_NATIVE 时只在显示后和进出全屏时调：height、has_buttons、buttons 传 0
- * （Rust 不用，按 0 算），fullscreen 照实填（菜单的 Enter/Exit Full Screen 按它显示）。第一次
- * 调用告诉 Rust 窗口显示出来了，定下网格、提示启动时的配置问题。 */
+ * 之前）。第一次调用告诉 Rust 窗口显示出来了，定下网格、提示启动时的配置问题。 */
 void kelp_window_set_titlebar(kelp_window_t win, const kelp_titlebar_s *titlebar);
 /* 用户要关窗口（windowShouldClose: 里调，然后返回 NO）。Rust 决定：这个窗口里有任务在跑时
  * 在它上面挂确认（"Close window?"），确认后关掉它的 tab，发 CLOSE_WINDOW；是最后一个窗口时
@@ -778,65 +775,76 @@ bool kelp_window_drop_files(kelp_window_t win, double x, double y, const char *c
 bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *text);
 
 /*
- * 原生 tab 栏和侧栏（KELP_CHROME_NATIVE，macos-shell.md §3.6 第 4a 阶段）。都在主线程上调，
- * 不能在同步回调里调（效果回调里可以）。id 是 TABS_CHANGED 里的编号；id 已经不在列表里（快照
- * 之后 tab 关了）时什么也不做，记 debug。调用里改了的 tab 列表在这次调用返回前就发出新的
- * TABS_CHANGED。KELP_CHROME_DRAWN 的窗口调这些函数（含 kelp_window_sidebar_changed）时
- * 什么也不做，记 debug：tab 栏和侧栏归 Rust 画，误调了也不改侧栏、不写状态文件。例外是
- * kelp_tab_select：点通知时要用，两种 chrome 都切。
+ * tab 和 pane 的拖放（第 2 步，macos-shell.md）。tab 条、侧栏归 Rust 画，点、右键、改名、在
+ * tab 条里拖动排序都经 kelp_window_mouse_* 交给 Rust，Swift 不用分辨点在了哪里。下面这些都只在
+ * 主线程上调，不能在同步回调里调（效果回调里可以）。id 是 TABS_CHANGED 里的编号；id 已经不在
+ * 列表里时什么也不做，记 debug。调用里改了的 tab 列表在这次调用返回前就发出新的 TABS_CHANGED。
+ *
+ * 跨窗口的拖动走系统的拖动会话：源窗口收到 BEGIN_TAB_DRAG 或 BEGIN_PANE_DRAG 时开会话，
+ * pasteboard 里只放编号。拖的是哪个 tab、哪个 pane，Rust 从这两个效果起记着，到
+ * kelp_window_drag_end 为止。目标窗口这一侧：
+ *   draggingEntered、draggingUpdated：kelp_window_drop_hover，返回 SIZE_MAX 时返回 []，否则 .move；
+ *   draggingExited：kelp_window_drop_exit；
+ *   performDragOperation：在松手的位置再调一次 kelp_window_drop_hover，是 SIZE_MAX 就返回
+ *   false，否则拿返回值调 kelp_tab_move_to_window 或 kelp_pane_move_to_tab。
+ * 源窗口这一侧：draggingSession(_:endedAt:operation:) 里调 kelp_window_drag_end，所有结局都调。
  */
-/* 点了 tab，或者点了 agent 的通知：切过去。 */
+#define KELP_DROP_TAB 0  /* 拖的是 BEGIN_TAB_DRAG 的 tab */
+#define KELP_DROP_PANE 1 /* 拖的是 BEGIN_PANE_DRAG 的 pane */
+
+/* 切到这个 tab，和用户点了它一样（点了 agent 的通知、无障碍的 press）。 */
 void kelp_tab_select(kelp_window_t win, uint64_t id);
-/* 点了 ×、中键：和 ⌘W 一样，里面有任务在跑时先确认（SHOW_DIALOG）。 */
-void kelp_tab_close(kelp_window_t win, uint64_t id);
-/* tab 栏上的 +，同菜单的 New Tab。 */
-void kelp_tab_new(kelp_window_t win);
-/* 拖动排序松手：把 id 挪到 to（挪完它就在 to）。to 是按 Swift 最后收到的那份 TABS_CHANGED
- * 算的下标：tab 的增删都在主线程的 kelp_* 调用里，每次调用派发效果前快照已经发出，所以这份
- * 就是 Rust 现在的顺序。超出范围时夹到最后。被拖的 tab 已经从快照里消失时取消拖动，不调。 */
-void kelp_tab_move(kelp_window_t win, uint64_t id, size_t to);
-/* 就地编辑提交（Return、Tab、点了别处）。title 和 prefill 是 UTF-8、以 \0 结尾，只在调用期间
- * 有效；NULL 或者不是 UTF-8 时什么也不做。prefill 是进入编辑时预填的标题（快照里的）：原样
- * 提交、原来又没起过名字时不算起名字，程序标题继续跟着变。title 是空的或只有空白时清掉起的
- * 名字。取消（Esc）不调；编辑中那个 tab 从快照里消失时取消编辑，不调。 */
-void kelp_tab_rename(kelp_window_t win, uint64_t id, const char *title, const char *prefill);
-/* 右键（或 Ctrl+点击）tab：Rust 发 anchor 为 KELP_MENU_ANCHOR_SAVED 的 POPUP_MENU。调用前
- * 记下右键时的 view 和点，在那里弹。 */
-void kelp_tab_context_menu(kelp_window_t win, uint64_t id);
-/* 右键 tab 栏的空白处（挪 tab 栏位置的两项）。同上。 */
-void kelp_tab_bar_context_menu(kelp_window_t win);
-/* pane 拖到 tab 栏或侧栏上松手：把它从它的 tab 里拆出来，成为 win 里的新 tab，新 tab 成为活动
+/* 拖动中指针在 win 上。x、y 和 kelp_window_mouse_move 是同一个坐标系（pt，view 左上角为原点）。
+ * kind 是 KELP_DROP_*。返回松在这里时插到第几格：0..=n，插在第 index 个 tab 前面，按挪动之前的
+ * 完整列表算（被拖的 tab 在 win 里时也算它自己，落在它前后那一格就是不动），Rust 在那里画插入线。
+ * 不在 tab 条上时（终端区、标题栏）：
+ * - TAB，win 不是源窗口：返回 n（插到最后），插入线画在 tab 条的末尾。tab 条不在可见区里时
+ *   （侧栏折叠了），改成沿 win 内容区的边画一圈强调色的框，表示"会挪进这个窗口"；
+ * - TAB，win 是源窗口：返回 SIZE_MAX（松手是取消，免得手一抖就把 tab 挪到最后）；
+ * - PANE：返回 SIZE_MAX（终端区上放 pane 以后可能做成分屏，先不定）。
+ * win 正在关、win 上挂着 sheet（发了 SHOW_DIALOG、还没回报）、kind 不认识、或者 kind 和正在拖的
+ * 东西对不上（没有 BEGIN_TAB_DRAG 就问 TAB）时也返回 SIZE_MAX。返回 SIZE_MAX 时清掉 win 的插入线。
+ * 这一节说的"插入线"都包括上面那个框。
+ * 指针在 tab 条两端 24 pt 以内、tab 条又滚得动时，Rust 按时间自己滚（拖动排序时也一样），滚动期间
+ * 照常发 REQUEST_FRAME；返回值按滚过以后的位置算。调得多频繁都可以（AppKit 在指针不动时也定期调
+ * draggingUpdated）。这次调用只会发 REQUEST_FRAME。 */
+size_t kelp_window_drop_hover(kelp_window_t win, double x, double y, uint8_t kind);
+/* 拖动离开了 win（draggingExited）：清掉 win 的插入线，停下自动滚动。没有插入线时什么也不做。 */
+void kelp_window_drop_exit(kelp_window_t win);
+/* 拖动会话结束了（源窗口的 draggingSession(_:endedAt:operation:)）。win 是源窗口，所有结局都调：
+ * 放下了、取消了、松在所有窗口外面（可以紧跟在 kelp_tab_move_to_new_window 后面调）。Swift 没开
+ * 会话时就在 BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 的效果回调里调，也合法。作用：
+ * - 源窗口：被拖的 tab 不再画淡，清掉 tab 条和侧栏上的按下、拖动排序和悬停状态；
+ * - 所有窗口：清掉插入线、停下自动滚动（取消时 AppKit 不一定先给目标窗口发 draggingExited）；
+ * - 忘掉正在拖的 tab 或 pane。
+ * 兜底：漏调了的话，源窗口下一次 kelp_window_mouse_button 按下时 Rust 自己清。源窗口在拖动中被
+ * free 了（tab 挪走以后它空了，收到过 CLOSE_WINDOW）就不调：淡显跟着窗口释放，kelp_window_free
+ * 清掉所有窗口的插入线和自动滚动，并忘掉正在拖的 tab 或 pane。没在拖时什么也不做。 */
+void kelp_window_drag_end(kelp_window_t win);
+/* pane 落在 tab 条上松手：把它从它的 tab 里拆出来，成为 win 里的新 tab，新 tab 成为活动
  * tab，焦点在这个 pane 上；原来的 tab 的焦点照关 pane 的规则交给相邻的 pane。pane 是
- * BEGIN_PANE_DRAG 里的编号，可以在别的窗口里。index 是插到哪一格：按 Swift 最后收到的那份
- * TABS_CHANGED 算，0..=n，插在第 index 个 tab 前面，超出时夹到最后（NSTableView 两行之间的
- * 落点）。pane 是它的 tab 里唯一的 pane 时整个 tab 挪过去，Rust 自己换算，Swift 不分情况：
- * 同一个窗口里也按挪之前的快照算（快照里有这个 tab 自己），落在它前面或后面那一格就是不动，
- * Swift 照落点直接传，不减一。
- * 别的窗口因此空了时，那个窗口收到 CLOSE_WINDOW（在这次调用的派发里）。pane 已经不在了
- * 时什么也不做，记 debug。 */
+ * BEGIN_PANE_DRAG 里的编号，可以在别的窗口里。index 用 performDragOperation 里
+ * kelp_window_drop_hover 的返回值，超出时夹到最后。pane 是它的 tab 里唯一的 pane 时整个 tab
+ * 挪过去，Rust 自己换算，Swift 不分情况，也不减一。清掉 win 的插入线。
+ * 别的窗口因此空了时，那个窗口收到 CLOSE_WINDOW（在这次调用的派发里）。pane 已经不在了、
+ * win 正在关、win 上挂着 sheet 时什么也不做，记 debug。 */
 void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
-/* tab 拖到 tab 栏或侧栏上松手：把它挪到 win 的第 index 格。tab 可以在别的窗口里（tab 的编号
- * 全局唯一）。index 和 kelp_pane_move_to_tab 一样：按 win 最后一份 TABS_CHANGED 算，0..=n，
- * 插在第 index 个 tab 前面，超出时放到最后；tab 本来就在 win 里时也按挪之前的快照算（落在
- * 自己前后那一格就是不动），Swift 不用分"排序"和"跨窗口"两种情况。从别的窗口挪过来的 tab
- * 成为 win 的活动 tab；同一个窗口里排序时活动 tab 不变（要选中它，Swift 自己再调
- * kelp_tab_select）。PTY 不重启。源窗口被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带
- * 源窗口的 win_ud），不问：什么也没关。win 不是原生 tab 栏、正在关（发了 CLOSE_WINDOW、还没
- * free），或者 tab 不认识时什么也不做，记 debug。 */
+/* tab 落在 win 上松手（tab 条上，或者别的窗口的终端区、标题栏上）：把它挪到 win 的第 index 格。
+ * tab 可以在别的窗口里（tab 的编号全局唯一）。index 用 performDragOperation 里 kelp_window_drop_hover 的返回值，超出时放到最后；tab 本来就在
+ * win 里时也按挪之前的快照算，Swift 不分"排序"和"跨窗口"两种情况。从别的窗口挪过来的 tab
+ * 成为 win 的活动 tab；同一个窗口里挪时活动 tab 不变。PTY 不重启。清掉 win 的插入线。源窗口
+ * 被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带源窗口的 win_ud），不问：什么也没关。win 正在
+ * 关（发了 CLOSE_WINDOW、还没 free）、win 上挂着 sheet，或者 tab 不认识时什么也不做，记 debug。
+ * 挂着 sheet 时不收：确认框（例如 "Close window?"）确认以后会连刚挪进来的 tab 一起关掉，而它里面
+ * 的任务用户没被问过。 */
 void kelp_tab_move_to_window(kelp_window_t win, uint64_t tab, size_t index);
-/* tab 拖出窗口、松在所有窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
+/* tab 拖出窗口、松在所有终端窗口外面：开一个新窗口放它。win 是 tab 现在所在的窗口。在这次调用里
  * 发 NEW_WINDOW（data.id 是 seed），Swift 照常排到下一轮 run loop 建窗口、把 seed 传回。
  * tab 在新窗口第一次定下网格之前一直留在 win 里（照常显示、照常能用），那时挪过去，成为新窗口
  * 唯一的 tab；win 空了发 CLOSE_WINDOW。这期间 tab 被关掉或者被挪出了 win，新窗口就开一个
- * 工作目录在主目录的 tab。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win 里；win 不是
- * 原生 tab 栏或者正在关；tab 是 win 唯一的 tab；这个 tab 已经有一个还没建出来的新窗口在等。 */
+ * 工作目录在主目录的 tab。什么也不做（不发 NEW_WINDOW，记 debug）：tab 不在 win 里；win 正在
+ * 关；tab 是 win 唯一的 tab（窗口也不跟着动）；这个 tab 已经有一个还没建出来的新窗口在等。 */
 void kelp_tab_move_to_new_window(kelp_window_t win, uint64_t tab);
-/* 用户改了侧栏：拖完分隔条（松手时调一次，拖动途中不调）、拖到边上折叠或展开、点了 toolbar
- * 上系统的 toggleSidebar。width 是点。Rust 夹到 min_width–max_width，存进状态文件；夹过的
- * 话发 TAB_LAYOUT_CHANGED 改回来。只报用户自己的改动：窗口变窄时系统自动折叠、压缩宽度，
- * 按 TAB_LAYOUT_CHANGED 设置，进出全屏，这些都不调。拖动途中终端区的 resize 走
- * kelp_window_resize，和窗口 live resize 一样。 */
-void kelp_window_sidebar_changed(kelp_window_t win, float width, bool collapsed);
 
 #define KELP_SCROLL_PRECISE 1 /* hasPreciseScrollingDeltas */
 
