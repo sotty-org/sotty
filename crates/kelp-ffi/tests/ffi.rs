@@ -62,11 +62,59 @@ mod macos {
         pane_drag: Option<(u64, KelpRect, String)>,
         /// BEGIN_TAB_DRAG：tab、矩形、标题。
         tab_drag: Option<(u64, KelpRect, String)>,
+        /// BEGIN_PANE_DRAG、BEGIN_TAB_DRAG 的缩略图（拷了一份）。
+        thumb: Option<Thumb>,
+        /// DRAG_IMAGE：KELP_DROP_*、编号、缩略图。
+        drag_image: Option<(u8, u64, Thumb)>,
         /// SET_CURSOR：KELP_CURSOR_*。
         cursor: Option<u8>,
         /// SETTINGS_FAILED：原因。
         settings_failed: Option<String>,
         depth: usize,
+    }
+
+    #[derive(Clone)]
+    struct Thumb {
+        w: u32,
+        h: u32,
+        stride: u32,
+        px: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for Thumb {
+        // 像素太多，只给尺寸。
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Thumb({}x{}, stride {})", self.w, self.h, self.stride)
+        }
+    }
+
+    impl Thumb {
+        /// NULL 时三个数一定是 0。
+        fn read(ptr: *const u8, w: u32, h: u32, stride: u32) -> Option<Thumb> {
+            if ptr.is_null() {
+                assert_eq!((w, h, stride), (0, 0, 0));
+                return None;
+            }
+            let len = (stride * h) as usize;
+            // SAFETY: kelp.h 说 thumb 有 stride × h 字节，回调期间有效。
+            let px = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+            Some(Thumb { w, h, stride, px })
+        }
+
+        fn at(&self, x: u32, y: u32) -> [u8; 4] {
+            let i = (y * self.stride + x * 4) as usize;
+            self.px[i..i + 4].try_into().unwrap()
+        }
+
+        /// 长边 200 pt（scale 2 时 400 px），宽高比同 `size`（pt），一行 w*4 字节，alpha 都是 255。
+        fn check(&self, size: (f64, f64)) {
+            assert_eq!(self.w.max(self.h), 400, "{self:?}");
+            let want = size.0 / size.1;
+            let got = f64::from(self.w) / f64::from(self.h);
+            assert!((want - got).abs() < 0.02, "{self:?} for {size:?}");
+            assert_eq!(self.stride, self.w * 4);
+            assert!((0..self.h).all(|y| (0..self.w).all(|x| self.at(x, y)[3] == 255)));
+        }
     }
 
     type Hook = Box<dyn FnMut(&Seen)>;
@@ -141,6 +189,26 @@ mod macos {
                 let d = unsafe { &*e.data.tab_drag };
                 let title = unsafe { std::slice::from_raw_parts(d.title.ptr, d.title.len) };
                 (d.tab, d.rect, String::from_utf8(title.to_vec()).unwrap())
+            }),
+            thumb: match e.tag {
+                EFFECT_BEGIN_PANE_DRAG => {
+                    let d = unsafe { &*e.data.pane_drag };
+                    Thumb::read(d.thumb, d.thumb_w, d.thumb_h, d.thumb_stride)
+                }
+                EFFECT_BEGIN_TAB_DRAG => {
+                    let d = unsafe { &*e.data.tab_drag };
+                    Thumb::read(d.thumb, d.thumb_w, d.thumb_h, d.thumb_stride)
+                }
+                _ => None,
+            },
+            drag_image: (e.tag == EFFECT_DRAG_IMAGE).then(|| {
+                let d = unsafe { &*e.data.drag_image };
+                let thumb = Thumb::read(d.thumb, d.thumb_w, d.thumb_h, d.thumb_stride);
+                (
+                    d.kind,
+                    d.id,
+                    thumb.expect("DRAG_IMAGE always has a thumbnail"),
+                )
             }),
             cursor: if e.tag == EFFECT_SET_CURSOR {
                 Some(unsafe { e.data.cursor })
@@ -349,6 +417,37 @@ esac
             unsafe { kelp_app_tick(app, null_mut()) };
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// 拖出去的东西（KELP_DROP_* 的 `kind`、编号 `id`）的缩略图。拖出时（`seen`）已经画好的跟着
+    /// BEGIN_*_DRAG，之后不再补发 DRAG_IMAGE；没画好的 tick 到源窗口 `win_ud` 收到一次
+    /// DRAG_IMAGE。结果是后台线程交回的：叫过 wakeup（调用前把 WAKES 清零），发出以后空闲时不再叫。
+    fn drag_thumb(app: *mut App, seen: &[Seen], win_ud: usize, kind: u8, id: u64) -> Thumb {
+        let idle_after = || {
+            unsafe { kelp_app_tick(app, null_mut()) };
+            let wakes = WAKES.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(WAKES.load(Ordering::SeqCst), wakes, "woken while idle");
+            unsafe { kelp_app_tick(app, null_mut()) };
+            let later = take_seen();
+            assert!(later.iter().all(|s| s.drag_image.is_none()), "{later:?}");
+        };
+        if let Some(thumb) = seen.iter().find_map(|s| s.thumb.clone()) {
+            idle_after();
+            return thumb;
+        }
+        let seen = wait_for(app, EFFECT_DRAG_IMAGE);
+        let images: Vec<_> = seen.iter().filter(|s| s.drag_image.is_some()).collect();
+        assert_eq!(images.len(), 1, "{seen:?}");
+        assert_eq!(images[0].win_ud, win_ud);
+        let (k, i, thumb) = images[0].drag_image.clone().unwrap();
+        assert_eq!((k, i), (kind, id));
+        assert!(
+            WAKES.load(Ordering::SeqCst) > 0,
+            "the result never woke the host"
+        );
+        idle_after();
+        thumb
     }
 
     /// 等到收到 `tag`，交回这期间收到的全部效果。
@@ -733,8 +832,8 @@ esac
 
     /// tab 列表和 tab 的拖放：建窗口时先发空列表，之后每次变化在那次调用返回前发 TABS_CHANGED。
     /// tab 拖出 tab 栏发一次 BEGIN_TAB_DRAG（tab、矩形、标题）；拖动中 kelp_window_drop_hover
-    /// 在 tab 栏上返回插入位置，别的窗口的网格上返回 n；不收（源窗口的网格、种类对不上、不认识的
-    /// 种类、坐标不是有限数、没在拖）时返回 SIZE_MAX。kelp_window_drag_end 可以在 BEGIN_TAB_DRAG 的回调里调（外壳开
+    /// 在 tab 栏上收并藏起图像（KELP_DROP_ACCEPT | KELP_DROP_HIDE_IMAGE），在显示着别的 tab 的网格上
+    /// 只收（KELP_DROP_ACCEPT）；不收（种类对不上、不认识的种类、坐标不是有限数、没在拖）时返回 0。kelp_window_drag_end 可以在 BEGIN_TAB_DRAG 的回调里调（外壳开
     /// 不了拖动会话时）。
     fn tabs_through_the_c_abi(env: &Env) {
         env.set_mode("idle");
@@ -752,6 +851,10 @@ esac
             [serde_json::json!({"active": null, "tabs": []})]
         );
         assert!(seen.iter().all(|s| s.win_ud == 0x5C));
+        let bg = seen
+            .iter()
+            .find_map(|s| s.rgb)
+            .expect("the window's background");
 
         titlebar(win);
         unsafe { kelp_app_start(app) };
@@ -795,6 +898,7 @@ esac
         // 800 pt 宽、tab 栏是标题栏那 28 pt：两个 tab 从红绿灯右边排起，各 240 pt，a 在
         // x=150 处。按下、沿栏拖 10 pt，再往下拖出栏 24 pt 以上。
         let tear = || {
+            WAKES.store(0, Ordering::SeqCst);
             unsafe {
                 kelp_window_mouse_move(win, 150.0, 14.0, 0);
                 kelp_window_mouse_button(win, MOUSE_PRESS, 0, 0, 150.0, 14.0, 1);
@@ -810,6 +914,12 @@ esac
         assert_eq!(*tab, a);
         assert_eq!((rect.y, rect.h), (46.0, 28.0), "{rect:?}");
         assert!(!title.is_empty());
+        // 缩略图画的是 a 的网格区域（tab 栏下面的整个 800 pt 宽），新开的 shell 只有一行，下边是
+        // 背景色。
+        let thumb = drag_thumb(app, &seen, 0x5C, DROP_TAB, a);
+        thumb.check((800.0, 500.0 - 28.0));
+        let [r, g, b_, _] = thumb.at(thumb.w / 2, thumb.h - 20);
+        assert_eq!([r, g, b_], bg, "the bottom is the background");
         // a 原位收起，窗口切到 b：列表不变，只是活动 tab 变了。
         let ids = |v: &serde_json::Value| -> Vec<u64> {
             v["tabs"]
@@ -823,28 +933,38 @@ esac
         assert_eq!(sent.len(), 1, "{seen:?}");
         assert_eq!((ids(&sent[0]), &sent[0]["active"]), (vec![a, b], &b.into()));
         let hover = |x: f64, y: f64, kind: u8| unsafe { kelp_window_drop_hover(win, x, y, kind) };
-        assert_eq!(hover(150.0, 14.0, DROP_TAB), 0);
-        assert_eq!(hover(780.0, 14.0, DROP_TAB), 2);
-        assert_eq!(hover(400.0, 300.0, DROP_TAB), usize::MAX, "its own grid");
-        assert_eq!(hover(150.0, 14.0, DROP_PANE), usize::MAX);
-        assert_eq!(hover(150.0, 14.0, 9), usize::MAX);
-        assert_eq!(hover(f64::NAN, 14.0, DROP_TAB), usize::MAX);
+        let strip = DROP_ACCEPT | DROP_HIDE_IMAGE;
+        assert_eq!(hover(150.0, 14.0, DROP_TAB), strip);
+        assert_eq!(hover(780.0, 14.0, DROP_TAB), strip);
+        assert_eq!(
+            hover(400.0, 300.0, DROP_TAB),
+            DROP_ACCEPT,
+            "its own grid shows b"
+        );
+        assert_eq!(hover(150.0, 14.0, DROP_PANE), 0);
+        assert_eq!(hover(150.0, 14.0, 9), 0);
+        assert_eq!(hover(f64::NAN, 14.0, DROP_TAB), 0);
         assert_eq!(
             unsafe { kelp_window_drop_hover(null_mut(), 150.0, 14.0, DROP_TAB) },
-            usize::MAX
+            0
         );
         let hover2 = |x: f64, y: f64| unsafe { kelp_window_drop_hover(win2, x, y, DROP_TAB) };
-        assert_eq!(hover2(150.0, 14.0), 0);
-        assert_eq!(hover2(400.0, 300.0), 1, "another window's grid");
-        assert_eq!(hover2(f64::NAN, 300.0), usize::MAX);
-        assert_eq!(hover2(400.0, f64::INFINITY), usize::MAX);
+        assert_eq!(hover2(150.0, 14.0), strip);
+        assert_eq!(hover2(400.0, 300.0), DROP_ACCEPT, "another window's grid");
+        assert_eq!(hover2(f64::NAN, 300.0), 0);
+        assert_eq!(hover2(400.0, f64::INFINITY), 0);
+        // 松在不收的地方：什么也不做。
+        assert!(!unsafe { kelp_window_drop_perform(win, 400.0, 300.0, DROP_PANE) });
+        assert!(!unsafe { kelp_window_drop_perform(win2, f64::NAN, 14.0, DROP_TAB) });
+        assert!(!unsafe { kelp_window_drop_perform(null_mut(), 150.0, 14.0, DROP_TAB) });
+        assert_eq!(tabs_of(&take_seen()), Vec::<serde_json::Value>::new());
         unsafe { kelp_window_drop_exit(win2) };
         unsafe {
             kelp_window_drop_exit(win);
             kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 60.0, 0);
             kelp_window_drag_end(win);
         }
-        assert_eq!(hover(150.0, 14.0, DROP_TAB), usize::MAX, "the drag ended");
+        assert_eq!(hover(150.0, 14.0, DROP_TAB), 0, "the drag ended");
         let sent = tabs_of(&take_seen());
         assert_eq!(sent.len(), 1, "back to a");
         assert_eq!(
@@ -869,7 +989,7 @@ esac
             1,
             "{seen:?}"
         );
-        assert_eq!(hover(150.0, 14.0, DROP_TAB), usize::MAX, "the drag ended");
+        assert_eq!(hover(150.0, 14.0, DROP_TAB), 0, "the drag ended");
         unsafe { kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 60.0, 0) };
         take_seen();
 
@@ -881,10 +1001,9 @@ esac
         drop((layer, layer2));
     }
 
-    /// 4a-6：在 pane 的抓手上按下发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），
-    /// kelp_pane_move_to_tab 把 pane 拆成别的窗口里的 tab。A 的 pane 全挪走以后 A 空了：它的
-    /// CLOSE_WINDOW 在 kelp_pane_move_to_tab(B, …) 的派发里发出，回调里释放 A（kelp.h 允许），
-    /// 之后不再有带 A 的 ud 的效果。
+    /// 4a-6：按着 pane 的抓手拖出 view 24 pt 以上才发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），
+    /// 在 view 里拖不发；松在别的窗口的
+    /// tab 栏上时 kelp_window_drop_perform 把 pane 拆成那里的 tab；没在拖时它什么也不做。
     fn panes_move_into_tabs_through_the_c_abi(env: &Env) {
         const A: usize = 0x6A;
         const B: usize = 0x6B;
@@ -925,13 +1044,31 @@ esac
             let seen = take_seen();
             let cursors: Vec<_> = seen.iter().filter_map(|s| s.cursor).collect();
             assert_eq!(cursors, [CURSOR_OPEN_HAND], "{seen:?}");
-            unsafe { kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 34.0, 1) };
+            WAKES.store(0, Ordering::SeqCst);
+            unsafe {
+                kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 34.0, 1);
+                kelp_window_mouse_move(win_a, x, 100.0, 1);
+                kelp_window_mouse_move(win_a, x, -20.0, 1);
+            }
+            let seen = take_seen();
+            assert!(
+                seen.iter().all(|s| s.pane_drag.is_none()),
+                "still in the view: {seen:?}"
+            );
+            unsafe { kelp_window_mouse_move(win_a, x, -40.0, 1) };
             let seen = take_seen();
             let drags: Vec<_> = seen.iter().filter_map(|s| s.pane_drag.clone()).collect();
             assert_eq!(drags.len(), 1, "{seen:?}");
+            let (pane, rect, _) = drags[0];
+            drag_thumb(app, &seen, A, DROP_PANE, pane).check((rect.w, rect.h));
             drags.into_iter().next().unwrap()
         };
+        let end = || unsafe {
+            kelp_window_mouse_button(win_a, MOUSE_RELEASE, 0, 0, 200.0, -40.0, 0);
+            kelp_window_drag_end(win_a);
+        };
         let (left, left_rect, _) = grab(200.0);
+        end();
         let (right, right_rect, title) = grab(600.0);
         assert_ne!(left, right);
         assert_eq!((left_rect.x, left_rect.y), (0.0, 32.0));
@@ -947,42 +1084,27 @@ esac
                 .filter(|s| s.win_ud == ud)
                 .find_map(|s| s.tabs.clone())
         };
-        unsafe { kelp_pane_move_to_tab(win_b, right, 0) };
+        // 松在 B 的第一个 tab 上：拆成 B 的第一个 tab，成为活动 tab。
+        assert!(unsafe { kelp_window_drop_perform(win_b, 10.0, 16.0, DROP_PANE) });
+        end();
         let seen = take_seen();
         let b_tabs = tabs_of(B, &seen).expect("B's tabs changed in the same call");
         assert_eq!(b_tabs["tabs"].as_array().unwrap().len(), 2);
         assert_eq!(b_tabs["active"], b_tabs["tabs"][0]["id"]);
+        // A 留下一个 tab（焦点换到剩下的 pane，标题可能跟着变，所以可能重发列表）。
+        if let Some(a_tabs) = tabs_of(A, &seen) {
+            assert_eq!(a_tabs["tabs"].as_array().unwrap().len(), 1, "{a_tabs:?}");
+        }
         assert!(
             !seen.iter().any(|s| s.tag == EFFECT_CLOSE_WINDOW),
             "{seen:?}"
         );
 
-        let freed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let flag = freed.clone();
-        let handle = win_a as usize;
-        set_hook(move |seen| {
-            if seen.tag == EFFECT_CLOSE_WINDOW && seen.win_ud == A && !flag.get() {
-                flag.set(true);
-                unsafe { kelp_window_free(handle as *mut Window) };
-            }
-        });
-        unsafe { kelp_pane_move_to_tab(win_b, left, 99) };
-        clear_hook();
-        assert!(freed.get(), "A got CLOSE_WINDOW");
-        let seen = take_seen();
-        let closed = seen
-            .iter()
-            .position(|s| s.tag == EFFECT_CLOSE_WINDOW && s.win_ud == A)
-            .unwrap();
-        assert!(seen[closed + 1..].iter().all(|s| s.win_ud != A), "{seen:?}");
-        assert!(!seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
-        let b_tabs = tabs_of(B, &seen).expect("B's tabs changed");
-        assert_eq!(b_tabs["tabs"].as_array().unwrap().len(), 3);
-
-        // 已经不在的 pane：什么也不做。
-        unsafe { kelp_pane_move_to_tab(win_b, 999_999, 0) };
+        // 没在拖：什么也不做。
+        assert!(!unsafe { kelp_window_drop_perform(win_b, 10.0, 16.0, DROP_PANE) });
         assert_eq!(tabs_of(B, &take_seen()), None);
 
+        unsafe { kelp_window_free(win_a) };
         unsafe {
             kelp_window_free(win_b);
             kelp_app_free(app);
@@ -990,7 +1112,8 @@ esac
         drop((layer_a, layer_b));
     }
 
-    /// 4a-6 续（ABI 13）：kelp_tab_move_to_window 把 tab 挪进别的窗口；kelp_tab_move_to_new_window
+    /// 4a-6 续：tab 拖出 tab 栏、kelp_window_drop_perform 松在别的窗口的 tab 栏上，把 tab 挪进那个
+    /// 窗口；kelp_tab_move_to_new_window
     /// 在这次调用里发 NEW_WINDOW，按 seed 建出来的窗口第一次定下网格时把 tab 挪过去，不另开
     /// shell；窗口里唯一的 tab 拖不出去。源窗口挪空时收到 CLOSE_WINDOW，在回调里释放。
     fn tabs_move_between_windows_through_the_c_abi(env: &Env) {
@@ -1060,8 +1183,23 @@ esac
         let [b1] = <[u64; 1]>::try_from(tabs_of(B, &seen).unwrap()).unwrap();
         assert_eq!(our_logins(), 3);
 
+        // 在 A 的 tab 栏（32 pt 高，没有红绿灯）上按下 x 处的 tab，拖出栏。
+        let tear = |x: f64| unsafe {
+            kelp_window_mouse_move(win_a, x, 16.0, 0);
+            kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 16.0, 1);
+            kelp_window_mouse_move(win_a, x + 10.0, 16.0, 1);
+            kelp_window_mouse_move(win_a, x + 10.0, 100.0, 1);
+            kelp_window_mouse_button(win_a, MOUSE_RELEASE, 0, 0, x + 10.0, 100.0, 0);
+        };
+
         // 挪进 B 的最前面：B 里成为活动 tab，A 还剩一个，不关。
-        unsafe { kelp_tab_move_to_window(win_b, a2, 0) };
+        tear(300.0);
+        let seen = take_seen();
+        let torn: Vec<_> = seen.iter().filter_map(|s| s.tab_drag.clone()).collect();
+        assert_eq!(torn.len(), 1, "{seen:?}");
+        assert_eq!(torn[0].0, a2);
+        assert!(unsafe { kelp_window_drop_perform(win_b, 10.0, 16.0, DROP_TAB) });
+        unsafe { kelp_window_drag_end(win_a) };
         let seen = take_seen();
         assert_eq!(tabs_of(B, &seen), Some(vec![a2, b1]));
         assert_eq!(tabs_of(A, &seen), Some(vec![a1]));
@@ -1108,7 +1246,8 @@ esac
                 unsafe { kelp_window_free(handle as *mut Window) };
             }
         });
-        unsafe { kelp_tab_move_to_window(win_c, a1, 99) };
+        tear(100.0);
+        assert!(unsafe { kelp_window_drop_perform(win_c, 700.0, 16.0, DROP_TAB) });
         clear_hook();
         assert!(freed.get(), "A got CLOSE_WINDOW");
         let seen = take_seen();
@@ -1120,8 +1259,8 @@ esac
         assert!(!seen.iter().any(|s| s.tag == EFFECT_QUIT), "{seen:?}");
         assert_eq!(tabs_of(C, &seen), Some(vec![a2, a1]));
 
-        // 不认识的 tab：什么也不做。
-        unsafe { kelp_tab_move_to_window(win_c, 999_999, 0) };
+        // 没在拖：什么也不做。
+        assert!(!unsafe { kelp_window_drop_perform(win_c, 10.0, 16.0, DROP_TAB) });
         assert_eq!(tabs_of(C, &take_seen()), None);
 
         unsafe {

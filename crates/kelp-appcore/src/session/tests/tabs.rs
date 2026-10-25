@@ -118,7 +118,7 @@ fn a_split_pane_lands_in_the_given_slot() {
 }
 
 /// 唯一的 pane 挪的是整个 tab，index 也按挪之前的列表算：落在它自己前面或后面那一格就是
-/// 不动（kelp.h 的 kelp_pane_move_to_tab，Swift 照落点直接传）。
+/// 不动（pane 松在 tab 条上，落点由 drop_hover 给）。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_lone_pane_moves_its_whole_tab() {

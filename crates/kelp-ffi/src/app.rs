@@ -17,11 +17,12 @@ use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, NativeTab, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
-use kelp_appcore::session::{MainMsg, Session};
+use kelp_appcore::session::{DropKind, MainMsg, Session};
 use kelp_appcore::settings::{self, SettingsWindow};
 use kelp_appcore::spec::CommandId;
 use kelp_appcore::tabbar::TabStatus;
 use kelp_appcore::tabs::TabId;
+use kelp_appcore::thumbnail::Thumbnail;
 use kelp_appcore::view_text::ViewText;
 use kelp_appcore::window::WindowId;
 use kelp_appcore::{config, sanitize, setup};
@@ -29,7 +30,8 @@ use kelp_core::Appearance;
 use log::{debug, error, warn};
 
 use crate::abi::{
-    self, EffectData, KelpEffect, KelpInlineEdit, KelpPaneDrag, KelpRect, KelpString, KelpTabDrag,
+    self, EffectData, KelpDragImage, KelpEffect, KelpInlineEdit, KelpPaneDrag, KelpRect,
+    KelpString, KelpTabDrag,
 };
 use crate::host::{FfiHost, FfiWaker, HostFns, assert_no_kernel_lock};
 use crate::menu;
@@ -715,6 +717,15 @@ fn rect(r: &kelp_render::ui::Rect) -> KelpRect {
     }
 }
 
+/// 缩略图 → kelp.h 的 thumb、thumb_w、thumb_h、thumb_stride。像素借自效果，回调期间有效。没有时
+/// 是 NULL 和三个 0。
+fn thumb_parts(thumb: Option<&Thumbnail>) -> (*const u8, u32, u32, u32) {
+    match thumb {
+        Some(t) => (t.rgba.as_ptr(), t.width, t.height, t.width * 4),
+        None => (std::ptr::null(), 0, 0, 0),
+    }
+}
+
 fn app_effect(e: &AppEffect) -> (u32, EffectData) {
     let none = EffectData::zeroed;
     match e {
@@ -796,6 +807,7 @@ struct Scratch {
     inline_edit: KelpInlineEdit,
     pane_drag: KelpPaneDrag,
     tab_drag: KelpTabDrag,
+    drag_image: KelpDragImage,
 }
 
 impl Default for Scratch {
@@ -813,19 +825,35 @@ impl Default for Scratch {
                 pane: 0,
                 rect: KelpRect::default(),
                 title: KelpString::NULL,
+                thumb: std::ptr::null(),
+                thumb_w: 0,
+                thumb_h: 0,
+                thumb_stride: 0,
             },
             tab_drag: KelpTabDrag {
                 tab: 0,
                 rect: KelpRect::default(),
                 title: KelpString::NULL,
+                thumb: std::ptr::null(),
+                thumb_w: 0,
+                thumb_h: 0,
+                thumb_stride: 0,
+            },
+            drag_image: KelpDragImage {
+                id: 0,
+                thumb: std::ptr::null(),
+                thumb_w: 0,
+                thumb_h: 0,
+                thumb_stride: 0,
+                kind: 0,
             },
         }
     }
 }
 
-/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane、拖 tab 的结构写进
-/// `scratch.inline_edit`、`scratch.pane_drag`、`scratch.tab_drag`，数据借用它们（和效果自己的
-/// 字符串）。
+/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane、拖 tab、拖动图像的结构写进
+/// `scratch.inline_edit`、`scratch.pane_drag`、`scratch.tab_drag`、`scratch.drag_image`，数据借用它们
+/// （和效果自己的字符串、像素）。
 fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
     let mut d = EffectData::zeroed();
     let tag = match e {
@@ -926,11 +954,17 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             pane,
             rect: r,
             title,
+            thumb,
         } => {
+            let (thumb, thumb_w, thumb_h, thumb_stride) = thumb_parts(thumb.as_ref());
             scratch.pane_drag = KelpPaneDrag {
                 pane: pane.get(),
                 rect: rect(r),
                 title: KelpString::borrow(title.as_bytes()),
+                thumb,
+                thumb_w,
+                thumb_h,
+                thumb_stride,
             };
             d.pane_drag = &scratch.pane_drag;
             abi::EFFECT_BEGIN_PANE_DRAG
@@ -939,14 +973,36 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             tab,
             rect: r,
             title,
+            thumb,
         } => {
+            let (thumb, thumb_w, thumb_h, thumb_stride) = thumb_parts(thumb.as_ref());
             scratch.tab_drag = KelpTabDrag {
                 tab: tab.get(),
                 rect: rect(r),
                 title: KelpString::borrow(title.as_bytes()),
+                thumb,
+                thumb_w,
+                thumb_h,
+                thumb_stride,
             };
             d.tab_drag = &scratch.tab_drag;
             abi::EFFECT_BEGIN_TAB_DRAG
+        }
+        WindowEffect::DragImage { kind, id, thumb } => {
+            let (thumb, thumb_w, thumb_h, thumb_stride) = thumb_parts(Some(thumb));
+            scratch.drag_image = KelpDragImage {
+                id: *id,
+                thumb,
+                thumb_w,
+                thumb_h,
+                thumb_stride,
+                kind: match kind {
+                    DropKind::Tab => abi::DROP_TAB,
+                    DropKind::Pane => abi::DROP_PANE,
+                },
+            };
+            d.drag_image = &scratch.drag_image;
+            abi::EFFECT_DRAG_IMAGE
         }
         WindowEffect::EndInlineEdit { id, keep } => {
             d.inline_edit_end = abi::KelpInlineEditEnd {
@@ -1292,6 +1348,7 @@ mod tests {
             tab: TabId::from_raw(9),
             rect: kelp_render::ui::Rect::new(1.0, 2.0, 3.0, 4.0),
             title: "zsh".into(),
+            thumb: None,
         };
         let (tag, d) = window_effect(&drag, &mut scratch);
         assert_eq!(tag, abi::EFFECT_BEGIN_TAB_DRAG);

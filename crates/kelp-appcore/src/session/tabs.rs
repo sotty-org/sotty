@@ -495,6 +495,72 @@ impl Session {
             }
             return;
         }
+        let Some((was_active, left)) = self.detach_tab(tab, src) else {
+            return;
+        };
+        let Some(ws) = self.windows.get_mut(dst) else {
+            return;
+        };
+        let previous = ws.tabs.active();
+        ws.tabs.insert(index, tab);
+        info!("moved {tab:?} from {src:?} to {dst:?}");
+        // 下一帧按 dst 的网格 resize 它的 pane。
+        self.panes_relaid(dst);
+        self.tab_switched(dst, previous);
+        self.tab_left(src, was_active, left);
+    }
+
+    /// tab 拖进 pane 松手（[`Session::drop_perform`]）：`tab` 整棵分屏树分进 `target` 的 `dir` 那一边
+    /// （[`Panes::graft`]），焦点给 `tab` 原来的焦点 pane，退出放大。`tab` 从它的窗口里消失（同
+    /// [`Session::move_tab`] 的清理），起的名字不带过去；那个窗口空了就关掉，这时什么也没关，不用
+    /// 问。PTY 不重启，下一帧按新布局 resize。放不下、`target` 就在 `tab` 里时什么都不改，返回 false。
+    pub(super) fn graft_tab(&mut self, tab: TabId, target: PaneId, dir: SplitDir) -> bool {
+        let (Some(src), Some(into)) = (self.windows.of_tab(tab), self.panes.tab_of(target)) else {
+            debug!("{tab:?} or {target:?} is gone; not grafted");
+            return false;
+        };
+        let Some(dst) = self.windows.of_tab(into) else {
+            return false;
+        };
+        let Some(p) = self.windows.view(dst).map(layout_params) else {
+            return false;
+        };
+        // 先试一遍：tab 拿下来以后就不好放回去了。
+        let fits = match (self.panes.tree(into), self.panes.tree(tab)) {
+            (Some(a), Some(b)) if into != tab => {
+                a.clone().graft(target, dir, b.clone(), &p).is_ok()
+            }
+            _ => false,
+        };
+        if !fits {
+            debug!("{tab:?} does not fit {dir:?} of {target:?}");
+            return false;
+        }
+        let previous = self.panes.focused_id(into);
+        let Some((was_active, left)) = self.detach_tab(tab, src) else {
+            return false;
+        };
+        if !self.panes.graft(target, dir, tab, &p) {
+            // 上面试过，到不了这里；万一到了，tab 放回原来的窗口的最后。
+            debug_assert!(false, "{tab:?} fitted but did not graft");
+            if let Some(ws) = self.windows.get_mut(src) {
+                ws.tabs.insert(usize::MAX, tab);
+            }
+            self.tab_switched(src, None);
+            return false;
+        }
+        info!("grafted {tab:?} from {src:?} to {dir:?} of {target:?} in {into:?}");
+        // 焦点上报、标题：按 dst 的活动 tab 报。
+        self.pane_focus_changed(into, previous);
+        self.panes_relaid(dst);
+        self.tab_left(src, was_active, left);
+        true
+    }
+
+    /// 把 `tab` 从窗口 `src` 拿下来（[`Session::move_tab`]、[`Session::graft_tab`]）：`src` 里跟它
+    /// 有关的状态（组字、手势、改名、确认、拖动）清掉，从 tab 列表里删掉；pane 和树不动。返回它
+    /// 是不是 `src` 的活动 tab、`src` 还剩几个 tab，之后由调用方调 [`Session::tab_left`]。
+    fn detach_tab(&mut self, tab: TabId, src: WindowId) -> Option<(bool, usize)> {
         self.cancel_composition(tab);
         let was_active = self.active_tab(src) == Some(tab);
         if was_active {
@@ -506,7 +572,7 @@ impl Session {
             let (dropped, effects) = w.sheets.tab_closed(tab);
             self.effects.push_sheets(w.id, effects);
             if let Some(pending) = dropped {
-                debug!("dropped {pending:?}: its tab moved to {dst:?}");
+                debug!("dropped {pending:?}: its tab left {src:?}");
             }
         }
         if self.context_target.as_ref().is_some_and(|(w, target)| {
@@ -515,9 +581,7 @@ impl Session {
         }) {
             self.context_target = None;
         }
-        let Some(ws) = self.windows.get_mut(src) else {
-            return;
-        };
+        let ws = self.windows.get_mut(src)?;
         if ws.pressed_close == Some(tab) {
             ws.pressed_close = None;
         }
@@ -531,20 +595,18 @@ impl Session {
         }
         ws.tabs.close(tab);
         let left = ws.tabs.len();
-        let Some(ws) = self.windows.get_mut(dst) else {
-            return;
-        };
-        let previous = ws.tabs.active();
-        ws.tabs.insert(index, tab);
-        info!("moved {tab:?} from {src:?} to {dst:?}");
-        // 下一帧按 dst 的网格 resize 它的 pane。
-        self.panes_relaid(dst);
-        self.tab_switched(dst, previous);
+        Some((was_active, left))
+    }
+
+    /// tab 离开了 `src` 之后（[`Session::detach_tab`]）：空了就关掉窗口，挪走的是活动 tab 就照切换
+    /// tab 处理，不然重画。
+    fn tab_left(&mut self, src: WindowId, was_active: bool, left: usize) {
+        self.sync_thumbnail();
         if left == 0 {
             self.window_emptied(src);
         } else if was_active {
-            // 不把 tab 当作 previous 传：它的焦点上面按 dst 报过了，再报一次失去焦点是重复的
-            // （它的组字、手势在开头已经清掉）。
+            // 不把 tab 当作 previous 传：它的焦点已经按新的地方报过了，再报一次失去焦点是重复的
+            // （它的组字、手势在 detach_tab 里已经清掉）。
             self.tab_switched(src, None);
         } else {
             self.redraw(src);
@@ -571,7 +633,7 @@ impl Session {
     }
 
     /// 把 `pane` 从它的 tab 里拆出来，成为 `dst` 里的新 tab：插在第 `index` 个 tab 前面，超出时
-    /// 放到最后；新 tab 成为活动 tab，焦点在这个 pane 上（kelp.h 的 kelp_pane_move_to_tab）。
+    /// 放到最后；新 tab 成为活动 tab，焦点在这个 pane 上（pane 拖到 tab 条上松手）。
     /// 它是它的 tab 里唯一的 pane 时，整个 tab 挪过去（[`Session::move_tab`]，index 的算法一样）。
     /// 拆出来的 pane 不带走 tab 起的名字（两个 tab 同名容易认错），新 tab 用自动标题；整个 tab
     /// 挪过去时还是同一个 tab，名字留着。

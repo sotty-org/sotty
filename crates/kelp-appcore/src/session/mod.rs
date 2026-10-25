@@ -62,6 +62,11 @@ use crate::view_text::ViewText;
 
 #[derive(Debug)]
 pub enum MainMsg {
+    /// 拖动缩略图的后台任务画完了（[`crate::thumbnail::Thumbnailer::start`]），画不出来时为 None。
+    Thumbnail {
+        job: u64,
+        thumb: Option<crate::thumbnail::Thumbnail>,
+    },
     /// 某个 pane 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
     Wakeup(PaneId),
     /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
@@ -316,6 +321,8 @@ struct View {
     /// 和外层 [`WindowState::id`] 相同，推窗口效果时用。
     id: WindowId,
     renderer: Renderer,
+    /// 渲染器用的 GPU 设备，拖动缩略图的离屏渲染器共用它（[`crate::thumbnail`]）。
+    gpu_ctx: Arc<GpuContext>,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
     grid: GridState,
     /// 上次发给前端的 tab 列表（[`Session::sync_native_chrome`]）。
@@ -364,6 +371,10 @@ struct View {
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
     handle_ui: UiList,
+    /// 拖放经过 pane 时的落点预览（`drop_zone`），和上次据以构建它的矩形（要占的地方、换位置时
+    /// 被拖的 pane）和颜色。变了才重建。
+    drop_ui: UiList,
+    drop_drawn: Option<(Rect, Option<Rect>, UiColors)>,
     /// 上一帧活动 tab 的布局（每帧重算，复用分配），和按它生成的分隔线、失焦变暗
     /// （`split_chrome`，每帧重建）。
     split_layout: Layout,
@@ -432,7 +443,10 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
-    /// 拖放经过这个窗口时让出的空位或画的框（[`Session::drop_hover`]）。
+    /// 在 pane 的抓手上按下了鼠标：拖过阈值以后在窗口里预览、松手时重排，拖出窗口改走系统的拖动
+    /// 会话（[`PaneDrag`]）。
+    pane_drag: Option<PaneDrag>,
+    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]、[`PaneDrag`]）。
     drop_hint: Option<DropHint>,
     /// tab 栏的让位、收起动画，记着上一帧每个 tab 画在哪。
     tab_slide: crate::tab_slide::TabSlide,
@@ -493,6 +507,7 @@ impl WindowState {
             pressed_close: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
+            pane_drag: None,
             drop_hint: None,
             tab_slide: Default::default(),
             edge_scroll: None,
@@ -800,6 +815,11 @@ pub struct Session {
     /// 系统拖动会话里正在拖的 tab 或 pane（BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 起，到
     /// [`Session::drag_end`] 为止）。
     system_drag: Option<SystemDrag>,
+    /// 被拖的 tab 或 pane 的缩略图（拖动图像），过了阈值就在后台画，拖出窗口时取。
+    thumbs: crate::thumbnail::Thumbnailer<Dragged>,
+    /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
+    #[cfg(test)]
+    thumb_hold: Option<mpsc::Receiver<()>>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -976,6 +996,9 @@ impl Session {
             inline_edit_id: 0,
             context_target: None,
             system_drag: None,
+            thumbs: Default::default(),
+            #[cfg(test)]
+            thumb_hold: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]
@@ -1427,9 +1450,9 @@ struct TabBarKey {
     collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
-    /// 拖出去的 tab（收起或画淡）和拖放经过时的空位或框。
+    /// 拖出去的 tab（收起或画淡），拖放经过时的空位和指针（被拖的东西跟着指针画）。
     torn: Option<usize>,
-    drop: Option<DropMark>,
+    drop: Option<(usize, (f32, f32))>,
     /// tab 正在滑（[`crate::tab_slide`]）：每一帧都不同，滑完再画一次终点。
     sliding: Option<Instant>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
@@ -1731,8 +1754,8 @@ use self::clipboard::*;
 use self::config_apply::*;
 #[cfg(test)]
 use self::dialogs::*;
-pub use self::dragdrop::DropKind;
 use self::dragdrop::*;
+pub use self::dragdrop::{DropAt, DropKind};
 #[cfg(test)]
 use self::events::*;
 #[cfg(test)]

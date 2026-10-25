@@ -59,9 +59,6 @@ const TAB_RADIUS: f32 = 6.0;
 const SLOT_LINE: f32 = 1.0;
 const SLOT_DASH: f32 = 4.0;
 const SLOT_GAP: f32 = 3.0;
-/// 拖放经过侧栏折叠了的窗口时，沿内容区的边画的框有多粗、圆角多大（逻辑 pt）。
-const DROP_FRAME: f32 = 3.0;
-const DROP_FRAME_RADIUS: f32 = 10.0;
 
 pub const HIDE_SIDEBAR_TOOLTIP: &str = "Hide Sidebar (⌃⌘S)";
 pub const SHOW_SIDEBAR_TOOLTIP: &str = "Show Sidebar (⌃⌘S)";
@@ -161,8 +158,9 @@ pub struct TabBarModel {
     pub faded: Option<usize>,
     /// 同上，窗口里还有别的 tab 时：原位收起，不画（[`crate::tabdrag::open_up`]）。
     pub hidden: Option<usize>,
-    /// 拖放经过侧栏折叠了的窗口：沿这个矩形（整个内容区）画一圈强调色的框。
-    pub drop_frame: Option<Rect>,
+    /// 系统拖动经过 tab 栏时被拖的东西（kelp.h 的 `KELP_DROP_HIDE_IMAGE`：前端藏起拖动图像，由
+    /// 这里画）：画成活动 tab 的样子，摆在这个矩形里，最后画。
+    pub floating: Option<(TabItem, Rect)>,
     /// 正在拖分隔条：分隔线一直高亮，指针离开分隔条也一样。
     pub resizing_sidebar: bool,
     /// 拖分隔条到了待收起（`chrome::COLLAPSE_BELOW`）：侧栏压暗，中间显示开关的图标，松手就收起。
@@ -567,21 +565,6 @@ pub fn display_title(raw: &str) -> String {
 pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     ui.clear();
     build_chrome(ui, model, layout, colors);
-    // 最后画，盖在侧栏开关、加号上面。
-    if let Some(r) = model.drop_frame {
-        // 描边画在矩形里面。
-        ui.rect(
-            r,
-            RectStyle {
-                fill: None,
-                border: Some(Border {
-                    width: DROP_FRAME,
-                    color: colors.accent,
-                }),
-                radius: DROP_FRAME_RADIUS,
-            },
-        );
-    }
 }
 
 /// tab 栏、侧栏和它们的按钮。
@@ -798,107 +781,142 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     let base = colors;
     for i in order {
         let colors = if model.faded == Some(i) { &dim } else { base };
-        let (item, rects) = (&model.tabs[i], &layout.tabs[i]);
         let active = i == model.active;
-        let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
-        let t = rects.tab;
-        let bg = tab_background(layout, t);
-        // 滑动中（[`crate::tab_slide`]）tab 可能比平时窄，里面的东西不画出格子。
-        ui.push_clip(t);
-        if active || hovered {
-            let fill = if active {
-                colors.tab_active_bg
-            } else {
-                colors.tab_hover_bg
-            };
+        let look = Look {
+            active,
+            hovered: matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i),
+            close_hovered: model.hovered == Some(Hit::Close(i)),
+            title: model.renaming != Some(i),
+            // 横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠行距就分得开。拖动时 tab
+            // 不在原来的位置上，不画。
+            separator: !layout.vertical
+                && model.dragging.is_none()
+                && !active
+                && i + 1 != model.active
+                && i + 1 < model.tabs.len(),
+        };
+        draw_tab(ui, layout, &model.tabs[i], &layout.tabs[i], look, colors);
+    }
+    // 跟着指针的那个最后画，盖在让位的 tab 上面。
+    if let Some((item, rect)) = &model.floating {
+        let look = Look {
+            active: true,
+            title: true,
+            ..Look::default()
+        };
+        draw_tab(ui, layout, item, &tab_rects(*rect), look, colors);
+    }
+    ui.pop_clip();
+}
+
+/// 一个 tab 怎么画（[`draw_tab`]）。
+#[derive(Clone, Copy, Debug, Default)]
+struct Look {
+    active: bool,
+    hovered: bool,
+    close_hovered: bool,
+    /// 画标题：就地改名时标题由输入框显示，不画。
+    title: bool,
+    /// 右边画一条竖线和下一个 tab 隔开。
+    separator: bool,
+}
+
+/// 画一个 tab：底色、状态图标、标题、关闭按钮。
+fn draw_tab(
+    ui: &mut UiList,
+    layout: &Layout,
+    item: &TabItem,
+    rects: &TabRects,
+    look: Look,
+    colors: &UiColors,
+) {
+    let t = rects.tab;
+    let bg = tab_background(layout, t);
+    // 滑动中（[`crate::tab_slide`]）tab 可能比平时窄，里面的东西不画出格子。
+    ui.push_clip(t);
+    if look.active || look.hovered {
+        let fill = if look.active {
+            colors.tab_active_bg
+        } else {
+            colors.tab_hover_bg
+        };
+        ui.rect(
+            bg,
+            RectStyle {
+                fill: Some(fill),
+                border: None,
+                radius: TAB_RADIUS,
+            },
+        );
+    }
+    if look.separator {
+        ui.hairline(
+            Rect::new(t.x + t.w, t.y + 10.0, 1.0, t.h - 20.0),
+            colors.separator,
+        );
+    }
+
+    match item.status {
+        Some(TabStatus::Working) => ui
+            .animated()
+            .icon(rects.icon, Icon::Spinner, colors.text_dim),
+        Some(TabStatus::Blocked(_)) => ui.icon(rects.icon, Icon::Dot, colors.status_blocked),
+        Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, colors.status_done),
+        Some(TabStatus::DoneSeen) => ui.icon(rects.icon, Icon::Check, colors.text_dim),
+        Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, colors.status_error),
+        None => {}
+    }
+    let title_rect = rects.title_for(item.status.is_some());
+
+    let style = TextStyle {
+        font: UiFont::System,
+        size_pt: TITLE_PT,
+        weight: if look.active {
+            Weight::Medium
+        } else {
+            Weight::Regular
+        },
+        color: if look.active && !item.exited {
+            colors.text
+        } else {
+            colors.text_dim
+        },
+    };
+    let baseline = baseline(t);
+    let title = if item.exited {
+        "Process Exited"
+    } else {
+        &item.title
+    };
+    let text = TextLayout {
+        max_width: Some(title_rect.w),
+        overflow: Overflow::Ellipsis,
+    };
+    // 截断量得不准时也不会画到状态图标、× 和相邻的 tab 上。
+    if look.title {
+        ui.push_clip(title_rect);
+        ui.text([title_rect.x, baseline], title, &style, text);
+        ui.pop_clip();
+    }
+
+    if look.active || look.hovered {
+        if look.close_hovered {
             ui.rect(
-                bg,
+                rects.close,
                 RectStyle {
-                    fill: Some(fill),
+                    fill: Some(colors.close_hover_bg),
                     border: None,
-                    radius: TAB_RADIUS,
+                    radius: 4.0,
                 },
             );
         }
-        // 横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠行距就分得开。
-        let next_active = i + 1 == model.active;
-        // 拖动时 tab 不在原来的位置上，不画。
-        if !layout.vertical
-            && model.dragging.is_none()
-            && !active
-            && !next_active
-            && i + 1 < model.tabs.len()
-        {
-            ui.hairline(
-                Rect::new(t.x + t.w, t.y + 10.0, 1.0, t.h - 20.0),
-                colors.separator,
-            );
-        }
-
-        match item.status {
-            Some(TabStatus::Working) => {
-                ui.animated()
-                    .icon(rects.icon, Icon::Spinner, colors.text_dim)
-            }
-            Some(TabStatus::Blocked(_)) => ui.icon(rects.icon, Icon::Dot, colors.status_blocked),
-            Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, colors.status_done),
-            Some(TabStatus::DoneSeen) => ui.icon(rects.icon, Icon::Check, colors.text_dim),
-            Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, colors.status_error),
-            None => {}
-        }
-        let title_rect = rects.title_for(item.status.is_some());
-
-        let style = TextStyle {
-            font: UiFont::System,
-            size_pt: TITLE_PT,
-            weight: if active {
-                Weight::Medium
-            } else {
-                Weight::Regular
-            },
-            color: if active && !item.exited {
-                colors.text
-            } else {
-                colors.text_dim
-            },
-        };
-        let baseline = baseline(t);
-        let title = if item.exited {
-            "Process Exited"
-        } else {
-            &item.title
-        };
-        let layout = TextLayout {
-            max_width: Some(title_rect.w),
-            overflow: Overflow::Ellipsis,
-        };
-        // 截断量得不准时也不会画到状态图标、× 和相邻的 tab 上。
-        if model.renaming != Some(i) {
-            ui.push_clip(title_rect);
-            ui.text([title_rect.x, baseline], title, &style, layout);
-            ui.pop_clip();
-        }
-
-        if active || hovered {
-            if model.hovered == Some(Hit::Close(i)) {
-                ui.rect(
-                    rects.close,
-                    RectStyle {
-                        fill: Some(colors.close_hover_bg),
-                        border: None,
-                        radius: 4.0,
-                    },
-                );
-            }
-            let inner = Rect::new(
-                rects.close.x + 4.0,
-                rects.close.y + 4.0,
-                CLOSE - 8.0,
-                CLOSE - 8.0,
-            );
-            ui.icon(inner, Icon::Close, colors.text_dim);
-        }
-        ui.pop_clip();
+        let inner = Rect::new(
+            rects.close.x + 4.0,
+            rects.close.y + 4.0,
+            CLOSE - 8.0,
+            CLOSE - 8.0,
+        );
+        ui.icon(inner, Icon::Close, colors.text_dim);
     }
     ui.pop_clip();
 }
@@ -1500,7 +1518,7 @@ mod tests {
             drop_slot: None,
             faded: None,
             hidden: None,
-            drop_frame: None,
+            floating: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -1619,7 +1637,7 @@ mod tests {
             drop_slot: None,
             faded: None,
             hidden: None,
-            drop_frame: None,
+            floating: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -1746,9 +1764,9 @@ mod tests {
         }
     }
 
-    /// 离屏画拖放的提示：框是强调色；被拖出去的 tab 画淡，标题的墨少三成以上（文字按 sRGB 混合，
-    /// 不和不透明度成正比），别的 tab 不变；收起的 tab 不画。滑动中变窄的 tab 里的东西（活动 tab 的
-    /// 关闭按钮）不画出它的格子。
+    /// 离屏画拖放的提示：被拖出去的 tab 画淡，标题的墨少三成以上（文字按 sRGB 混合，不和不透明度
+    /// 成正比），别的 tab 不变；收起的 tab 不画。滑动中变窄的 tab 里的东西（活动 tab 的关闭按钮）
+    /// 不画出它的格子。跟着指针的 tab 画成活动 tab 的样子。
     #[test]
     fn drop_marks_render_offscreen() {
         crate::test_util::with_deadline(
@@ -1788,7 +1806,7 @@ mod tests {
             drop_slot: None,
             faded: None,
             hidden: None,
-            drop_frame: None,
+            floating: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -1815,7 +1833,6 @@ mod tests {
             let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
             Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
         };
-        let accent = Rgba::rgb(colors.accent.r, colors.accent.g, colors.accent.b);
         let ink = |buf: &[u8], r: Rect| {
             let bg = colors.tab_bar_bg;
             let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
@@ -1867,18 +1884,32 @@ mod tests {
         assert!(before > 0 && after * 10 < before * 7, "{before} -> {after}");
         assert_eq!(ink(&dim, three), ink(&plain, three), "only the dragged tab");
 
+        // 系统拖动经过时跟着指针的 tab：画成活动 tab 的样子（底色和活动 tab 一样，有标题），盖在
+        // 别的 tab 上面。
         model.faded = None;
-        model.drop_frame = Some(Rect::new(0.0, 0.0, w, h));
-        let (_, _, framed) = render(&model, &l);
-        assert_eq!(px(&framed, DROP_FRAME / 2.0, h / 2.0), accent);
-        assert_eq!(px(&framed, w - DROP_FRAME / 2.0, h / 2.0), accent);
-        assert_eq!(px(&framed, w / 2.0, h - DROP_FRAME / 2.0), accent);
-        let mid = (l.tabs[1].tab.x + 2.0, h / 2.0);
-        assert_eq!(px(&framed, mid.0, mid.1), px(&plain, mid.0, mid.1));
-        let inside = (DROP_FRAME + 0.5, h / 2.0);
+        let t = l.tabs[2].tab;
+        let at = Rect::new(t.x + 30.0, t.y, t.w, t.h);
+        model.floating = Some((item("dragged"), at));
+        let (_, _, floating) = render(&model, &l);
+        let corner = |t: Rect| {
+            let bg = tab_background(&l, t);
+            (bg.x + TAB_RADIUS + 1.0, bg.y + 1.5)
+        };
+        let (fx, fy) = corner(at);
+        let (ax, ay) = corner(l.tabs[0].tab);
         assert_eq!(
-            px(&framed, inside.0, inside.1),
-            px(&plain, inside.0, inside.1)
+            px(&floating, fx, fy),
+            px(&plain, ax, ay),
+            "the active tab's fill"
+        );
+        assert_ne!(px(&floating, fx, fy), px(&plain, fx, fy));
+        let title = tab_rects(at).title_for(false);
+        assert_ne!(ink(&floating, title), ink(&plain, title), "it has a title");
+        let one = l.tabs[0].tab;
+        assert_eq!(
+            ink(&floating, one),
+            ink(&plain, one),
+            "the rest is untouched"
         );
     }
 
@@ -1932,7 +1963,7 @@ mod tests {
             drop_slot: None,
             faded: None,
             hidden: None,
-            drop_frame: None,
+            floating: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -2046,7 +2077,7 @@ mod tests {
                 drop_slot: None,
                 faded: None,
                 hidden: None,
-                drop_frame: None,
+                floating: None,
                 resizing_sidebar: false,
                 renaming,
                 collapsing_sidebar: false,
@@ -2142,7 +2173,7 @@ mod tests {
             drop_slot: None,
             faded: None,
             hidden: None,
-            drop_frame: None,
+            floating: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -2481,7 +2512,7 @@ mod tests {
             drop_slot: None,
             faded: None,
             hidden: None,
-            drop_frame: None,
+            floating: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,

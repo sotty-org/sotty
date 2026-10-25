@@ -17,6 +17,7 @@ pub mod config;
 pub mod config_write;
 pub mod context_menu;
 pub mod dialog;
+pub mod drop_zone;
 #[cfg(test)]
 pub mod fake_core;
 pub mod frame;
@@ -57,5 +58,6 @@ pub mod tabs;
 #[cfg(test)]
 pub mod test_util;
 pub mod themes;
+pub mod thumbnail;
 pub mod view_text;
 pub mod window;

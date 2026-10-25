@@ -33,6 +33,7 @@ impl Session {
             let (x, y) = Self::logical(w, pos);
             if drag.moved(x, y) {
                 w.tab_hover = None;
+                self.sync_thumbnail();
                 if !self.tear_tab(win) {
                     let at = self
                         .windows
@@ -44,6 +45,12 @@ impl Session {
                 self.redraw(win);
                 return;
             }
+        }
+        // 按着 pane 的抓手拖：同上，只管拖。
+        if let Some(at) = self.windows.view(win).map(|w| Self::logical(w, pos))
+            && self.pane_drag_moved(win, at)
+        {
+            return;
         }
         let tab_hit = self.tab_bar_hit(win, pos);
         if let Some(w) = self.windows.view_mut(win)
@@ -241,7 +248,11 @@ impl Session {
     pub(super) fn handle_under(&self, win: WindowId, pos: (f64, f64)) -> Option<(PaneId, bool)> {
         let ws = self.windows.get(win)?;
         let w = ws.view.as_ref()?;
-        if !ws.mouse.idle() || ws.split_drag.is_some() || ws.scrollbar.drag.is_some() {
+        if !ws.mouse.idle()
+            || ws.split_drag.is_some()
+            || ws.scrollbar.drag.is_some()
+            || ws.pane_drag.is_some()
+        {
             return None;
         }
         let (x, y) = Self::logical(w, pos);
@@ -284,9 +295,8 @@ impl Session {
         self.update_grip_cursor(win);
     }
 
-    /// 在抓手上按下左键：发 BEGIN_PANE_DRAG，前端当场开始拖动，松手时调 kelp_pane_move_to_tab。
-    /// 和 `titlebar_press` 一样不记要等松开才清的状态（拖动开始后这次按下的 mouseUp 会被拖动
-    /// 会话吃掉）；不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
+    /// 在抓手上按下左键：记下按下（[`PaneDrag`]），拖过阈值以后在窗口里拖，拖出窗口才发
+    /// BEGIN_PANE_DRAG。不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
     /// 按指针现在的位置重新算，不信缓存的 `handle`：指针没动时布局也可能变了（放大、关掉旁边的
     /// pane、用键盘调分隔线）。
     pub(super) fn handle_press(&mut self, win: WindowId) -> bool {
@@ -297,23 +307,21 @@ impl Session {
         let Some((pane, true)) = pos.and_then(|pos| self.handle_under(win, pos)) else {
             return false;
         };
-        let Some(rect) = self.active_layout(win).rect_of(pane) else {
+        let Some(ws) = self.windows.get_mut(win) else {
             return false;
         };
-        let title = self
-            .panes
-            .get(pane)
-            .map(|p| crate::tabbar::display_title(&p.title))
-            .unwrap_or_default();
-        let Some(ws) = self.windows.get_mut(win) else {
+        let Some(at) = ws
+            .view
+            .as_ref()
+            .zip(pos)
+            .map(|(w, pos)| Self::logical(w, pos))
+        else {
             return false;
         };
         ws.tab_presses.interrupt();
         ws.divider_presses.interrupt();
         ws.clicks = Default::default();
-        self.start_system_drag(win, Dragged::Pane(pane));
-        self.effects
-            .push_window(win, WindowEffect::BeginPaneDrag { pane, rect, title });
+        self.press_pane_handle(win, pane, at);
         true
     }
 

@@ -19,7 +19,7 @@ impl Session {
                 (from, layout.tabs.get(from).map(|t| t.tab))
             }),
             torn: self.torn_tab(ws),
-            drop: ws.drop_hint.map(|h| h.mark),
+            drop: ws.drop_gap().zip(ws.drop_hint.map(|h| h.at)),
             sliding: ws.tab_slide.moving().then_some(now),
             colors: chrome_colors(&w.renderer.theme().ui, w.focused),
         }
@@ -123,10 +123,10 @@ impl Session {
         });
     }
 
-    /// tab 拖到 `win` 上松手（`kelp_tab_move_to_window`）：挪到 `win` 的第 `index` 格，见
+    /// tab 拖到 `win` 的 tab 条上松手（[`Session::drop_perform`]）：挪到 `win` 的第 `index` 格，见
     /// [`Session::move_tab`]。tab 可以在别的窗口里；同一个窗口里就是排序，活动 tab 不变。`win`
     /// 不在、正在关、挂着 sheet 或者 tab 不认识时什么也不做，记 debug（[`Session::accepts_drop`]）。
-    pub fn tab_move_to_window(&mut self, win: WindowId, tab: TabId, index: usize) {
+    pub(super) fn tab_move_to_window(&mut self, win: WindowId, tab: TabId, index: usize) {
         if !self.accepts_drop(win) {
             debug!("{tab:?} dropped on {win:?}, which is gone, closing or showing a sheet");
             return;
@@ -134,9 +134,9 @@ impl Session {
         self.move_tab(tab, win, index);
     }
 
-    /// pane 拖到 `win` 的 tab 条上松手（`kelp_pane_move_to_tab`）：拆成 `win` 里的新 tab，见
+    /// pane 拖到 `win` 的 tab 条上松手（[`Session::drop_perform`]）：拆成 `win` 里的新 tab，见
     /// [`Session::move_pane_to_tab`]。pane 可以在别的窗口里。
-    pub fn pane_move_to_tab(&mut self, win: WindowId, pane: PaneId, index: usize) {
+    pub(super) fn pane_move_to_tab(&mut self, win: WindowId, pane: PaneId, index: usize) {
         if !self.accepts_drop(win) {
             debug!("{pane:?} dropped on {win:?}, which is gone, closing or showing a sheet");
             return;
@@ -144,9 +144,8 @@ impl Session {
         self.move_pane_to_tab(win, pane, index);
     }
 
-    /// 松手的地方收不收（`kelp_tab_move_to_window`、`kelp_pane_move_to_tab`）：窗口在、没在关、
-    /// 没挂着 sheet。挂着 sheet 时不收：确认框确认以后会连刚挪进来的 tab 一起关掉，而它里面的
-    /// 任务用户没被问过。不管收不收，`win` 的提示（空位、框）都清掉。
+    /// 松手的地方收不收：窗口在、没在关、没挂着 sheet。挂着 sheet 时不收：确认框确认以后会连刚
+    /// 挪进来的 tab 一起关掉，而它里面的任务用户没被问过。不管收不收，`win` 的提示都清掉。
     fn accepts_drop(&mut self, win: WindowId) -> bool {
         self.drop_exit(win);
         self.is_window(win) && !self.closing(win) && !self.sheet_shown(win)
@@ -176,28 +175,53 @@ impl Session {
         }
     }
 
+    /// 系统拖动经过 tab 条时跟着指针画的被拖的东西（kelp.h 的 `KELP_DROP_HIDE_IMAGE`）：tab 照它在
+    /// tab 栏上的样子，pane 画成带它的标题的 tab；和空位一样大，中心在指针上。
+    fn floating_tab(&self, ws: &WindowState) -> Option<(TabItem, Rect)> {
+        let hint = ws
+            .drop_hint
+            .filter(|h| matches!(h.mark, DropMark::Gap(_)))?;
+        let slot = ws.tab_drop_slot(self.torn_tab(ws))?;
+        let now = Instant::now();
+        let item = match dragged_in(ws.pane_drag, self.system_drag)? {
+            Dragged::Tab(tab) => self.tab_item(tab, now),
+            Dragged::Pane(pane) => {
+                let p = self.panes.get(pane)?;
+                let status = p.tab_status(now);
+                TabItem {
+                    title: p.title.clone(),
+                    status,
+                    exited: p.exited.is_some(),
+                    bypass: status.is_some() && p.bypass() && p.exited.is_none(),
+                }
+            }
+        };
+        let (x, y) = hint.at;
+        let rect = Rect::new(x - slot.w / 2.0, y - slot.h / 2.0, slot.w, slot.h);
+        Some((item, rect))
+    }
+
+    /// tab 栏上的一个 tab 显示什么。
+    fn tab_item(&self, id: TabId, now: Instant) -> TabItem {
+        let title = self.panes.focused(id).map_or_else(
+            || crate::pane::DEFAULT_TITLE.to_owned(),
+            |p| p.title.clone(),
+        );
+        let shown = self.tab_shown(id, now);
+        TabItem {
+            title,
+            status: shown.status,
+            exited: shown.exited,
+            bypass: shown.bypass,
+        }
+    }
+
     /// tab 栏要显示的内容。标题用焦点 pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
     pub(super) fn tab_bar_model(&self, ws: &WindowState) -> TabBarModel {
         let now = Instant::now();
         let torn = self.torn_tab(ws);
         let opening = ws.opening(torn, None);
-        let tabs = ws
-            .tabs
-            .iter()
-            .map(|id| {
-                let title = self.panes.focused(id).map_or_else(
-                    || crate::pane::DEFAULT_TITLE.to_owned(),
-                    |p| p.title.clone(),
-                );
-                let shown = self.tab_shown(id, now);
-                TabItem {
-                    title,
-                    status: shown.status,
-                    exited: shown.exited,
-                    bypass: shown.bypass,
-                }
-            })
-            .collect();
+        let tabs = ws.tabs.iter().map(|id| self.tab_item(id, now)).collect();
         TabBarModel {
             tabs,
             active: ws.tabs.active_index(),
@@ -206,11 +230,7 @@ impl Session {
             drop_slot: ws.tab_drop_slot(torn),
             faded: torn.filter(|_| opening.out.is_none()),
             hidden: opening.out,
-            drop_frame: ws
-                .view
-                .as_ref()
-                .filter(|_| ws.drop_hint.is_some_and(|h| h.mark == DropMark::Frame))
-                .map(|w| Rect::new(0.0, 0.0, w.chrome_input.width, w.chrome_input.height)),
+            floating: self.floating_tab(ws),
             resizing_sidebar: ws.sidebar_drag.is_some(),
             renaming: ws
                 .renaming_tab()

@@ -273,6 +273,33 @@ impl Session {
             &colors,
         );
         frame.ui(&mut w.handle_ui);
+        // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
+        let drop = match ws.drop_hint.map(|h| h.mark) {
+            Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
+                let swap_with = match (zone, dragged_in(ws.pane_drag, self.system_drag)) {
+                    (crate::drop_zone::Zone::Center, Some(Dragged::Pane(pane))) => {
+                        w.split_layout.rect_of(pane)
+                    }
+                    _ => None,
+                };
+                (
+                    crate::drop_zone::area(rect, zone),
+                    swap_with,
+                    colors.clone(),
+                )
+            }),
+            _ => None,
+        };
+        if w.drop_drawn != drop {
+            match &drop {
+                Some((area, swap_with, colors)) => {
+                    crate::drop_zone::build(&mut w.drop_ui, *area, *swap_with, colors)
+                }
+                None => w.drop_ui.clear(),
+            }
+            w.drop_drawn = drop;
+        }
+        frame.ui(&mut w.drop_ui);
         frame.ui(&mut w.status_ui);
         // tab 栏和侧栏最后画：侧栏滑进滑出时盖在网格上（右侧布局时网格不动），平时它们和
         // 网格不重叠。
@@ -342,7 +369,7 @@ impl Session {
 
     /// 放掉这个窗口拿着的唤醒闸，之后的新输出会再唤醒。
     ///
-    /// pane 拿着闸被挪到别的窗口（`move_pane_to_tab`、`tab_move_to_window`）时还记在原窗口这里，
+    /// pane 拿着闸被挪到别的窗口（`move_pane_to_tab`、`tab_move_to_window`、`graft_tab`）时还记在原窗口这里，
     /// 要等原窗口下一帧开画或者兜底（[`WAKEUP_HOLD_MAX`]）才放。这期间来的输出不再唤醒，新窗口
     /// 的帧也许已经画过了：放的时候给现在显示它的窗口再要一帧（ac7 复查）。
     pub(super) fn release_wakeups(&mut self, win: WindowId) {

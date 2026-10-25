@@ -17,6 +17,7 @@ use crate::paste::{ClipboardSnapshot, PngError};
 use crate::spec::MenuItemSpec;
 use crate::tabbar::TabStatus;
 use crate::tabs::TabId;
+use crate::thumbnail::Thumbnail;
 use crate::window::WindowId;
 
 /// 指针形状。
@@ -123,19 +124,21 @@ pub enum WindowEffect {
     TitlebarPress,
     /// 在 pane 的抓手上按下了：前端在这次按下的事件处理里同步开始拖动（kelp.h 的
     /// BEGIN_PANE_DRAG）。`rect` 是整个 pane（逻辑 pt，view 左上角原点），`title` 是它的标题，
-    /// 画拖动图像用。
+    /// 画拖动图像用。`thumb` 是 pane 的缩略图（[`crate::thumbnail`]），画不出来时为 None。
     BeginPaneDrag {
         pane: PaneId,
         rect: Rect,
         title: String,
+        thumb: Option<Thumbnail>,
     },
     /// tab 被拖出了 tab 栏：前端在这次移动的事件处理里同步开始系统的拖动会话（kelp.h 的
     /// BEGIN_TAB_DRAG）。`rect` 是这一刻 tab 跟着指针画的位置（逻辑 pt，view 左上角原点），
-    /// `title` 同 TABS_CHANGED 的标题，画拖动图像用。
+    /// `title` 同 TABS_CHANGED 的标题，画拖动图像用。`thumb` 是 tab 里所有 pane 按布局摆的缩略图。
     BeginTabDrag {
         tab: TabId,
         rect: Rect,
         title: String,
+        thumb: Option<Thumbnail>,
     },
     /// 在 `at`（逻辑 pt，view 左上角原点）弹右键菜单，选中的项经主线程队列回来。
     PopupMenu {
@@ -160,6 +163,13 @@ pub enum WindowEffect {
         font_size: f32,
         font_weight: f32,
         text: String,
+    },
+    /// 系统拖动的缩略图画好了（kelp.h 的 DRAG_IMAGE），只发给源窗口：BEGIN_*_DRAG 发出时还没画好的，
+    /// 画好以后补发，同一次拖动最多一次。`id` 是 tab 或 pane 的编号（按 `kind`）。
+    DragImage {
+        kind: crate::session::DropKind,
+        id: u64,
+        thumb: Thumbnail,
     },
     /// 结束这次就地编辑：`keep` 时提交（结果照常经队列回报），否则丢掉输入框、不回报（tab 被关
     /// 了）。已经结束了就什么也不做。
@@ -314,18 +324,36 @@ impl std::fmt::Debug for WindowEffect {
                 .field("sheet", sheet)
                 .finish(),
             Self::DismissSheet(id) => f.debug_tuple("DismissSheet").field(id).finish(),
+            Self::DragImage { kind, id, thumb } => f
+                .debug_struct("DragImage")
+                .field("kind", kind)
+                .field("id", id)
+                .field("thumb", thumb)
+                .finish(),
             // 标题可能带路径、主机名：只给字节数。
-            Self::BeginPaneDrag { pane, rect, title } => f
+            Self::BeginPaneDrag {
+                pane,
+                rect,
+                title,
+                thumb,
+            } => f
                 .debug_struct("BeginPaneDrag")
                 .field("pane", pane)
                 .field("rect", rect)
                 .field("title", &format_args!("<{} bytes>", title.len()))
+                .field("thumb", thumb)
                 .finish(),
-            Self::BeginTabDrag { tab, rect, title } => f
+            Self::BeginTabDrag {
+                tab,
+                rect,
+                title,
+                thumb,
+            } => f
                 .debug_struct("BeginTabDrag")
                 .field("tab", tab)
                 .field("rect", rect)
                 .field("title", &format_args!("<{} bytes>", title.len()))
+                .field("thumb", thumb)
                 .finish(),
             // 预填的是程序设的标题，可能带路径、主机名：只给字节数。
             Self::BeginInlineEdit {

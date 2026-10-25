@@ -73,6 +73,26 @@ impl<P> Panes<P> {
         tree.split(target, dir, new, p)
     }
 
+    /// tab 拖进 pane：`from` 整棵树分进 `target` 的 `dir` 那一边（[`PaneTree::graft`]），`from`
+    /// 没有树了，pane 照旧按号存着，`tab_of` 找到的是 `target` 的 tab。放不下、`target` 不在任何
+    /// tab 里、就在 `from` 里时什么都不改，返回 false。
+    pub fn graft(&mut self, target: PaneId, dir: SplitDir, from: TabId, p: &LayoutParams) -> bool {
+        let Some(tab) = self.tab_of(target).filter(|&tab| tab != from) else {
+            return false;
+        };
+        // tab_of 找到了 tab，它一定有树。
+        let (Some(other), Some(tree)) = (self.trees.remove(&from), self.trees.get_mut(&tab)) else {
+            return false;
+        };
+        match tree.graft(target, dir, other, p) {
+            Ok(()) => true,
+            Err(back) => {
+                self.trees.insert(from, back);
+                false
+            }
+        }
+    }
+
     /// 放进 [`split`](Self::split) 分出来的 pane。
     pub fn insert(&mut self, id: PaneId, pane: P) {
         debug_assert!(self.tab_of(id).is_some(), "{id:?} is not in any tree");
@@ -258,6 +278,32 @@ mod tests {
         assert!(!panes.split(a, SplitDir::Down, pb, &tight));
         assert_eq!(panes.tab_of(pb), None);
         assert_eq!(panes.focused_id(a), Some(pa));
+    }
+
+    /// tab 拖进 pane：整棵树并过去，原来的 tab 没有树了；放不下时原样留着。
+    #[test]
+    fn a_tab_grafts_into_another() {
+        let (a, b) = two_tabs();
+        let mut panes = Panes::default();
+        let (pa, pb) = (panes.alloc(), panes.alloc());
+        panes.add_tab(a, pa, "a");
+        panes.add_tab(b, pb, "b");
+        let tight = LayoutParams {
+            min: (500.0, 400.0),
+            ..params()
+        };
+        assert!(!panes.graft(pa, SplitDir::Right, b, &tight));
+        assert!(
+            !panes.graft(pa, SplitDir::Right, a, &params()),
+            "into itself"
+        );
+        assert_eq!(panes.tab_of(pb), Some(b));
+        assert!(panes.graft(pa, SplitDir::Right, b, &params()));
+        assert_eq!(panes.tab_of(pb), Some(a));
+        assert!(panes.tree(b).is_none());
+        assert_eq!(panes.focused_id(a), Some(pb));
+        assert_eq!(panes.of_tab(a).collect::<Vec<_>>(), [&"a", &"b"]);
+        assert!(!panes.graft(pa, SplitDir::Right, b, &params()), "b is gone");
     }
 
     #[test]
