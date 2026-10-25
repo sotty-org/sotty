@@ -212,18 +212,15 @@ impl Session {
             }
             return;
         }
-        // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。拖着 pane 时同样。
-        if input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape) {
-            if let Some((drag, _)) = self.windows.get_mut(win).and_then(|w| w.tab_drag.as_mut())
-                && drag.cancel()
-            {
-                self.sync_thumbnail();
-                self.redraw(win);
-                return;
-            }
-            if self.cancel_pane_drag(win) {
-                return;
-            }
+        // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。拖 pane 从一开始就是系统
+        // 的拖动会话，Esc 归会话管。
+        if input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape)
+            && let Some((drag, _)) = self.windows.get_mut(win).and_then(|w| w.tab_drag.as_mut())
+            && drag.cancel()
+        {
+            self.sync_thumbnail();
+            self.redraw(win);
+            return;
         }
         // 修饰键用原样的，不用去掉右 Option 之后的。
         let dispatch = commands::dispatch(

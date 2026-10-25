@@ -50,7 +50,7 @@ impl Session {
         self.tab_context_menu(win, pos) || self.bar_context_menu(win, pos)
     }
 
-    /// 在终端区域右键：弹 Copy / Paste / Select All 和 Move Pane to New Tab，指针下有链接时加上
+    /// 在终端区域右键：弹 Copy / Paste / Select All、分屏两项和 Move Pane to New Tab，指针下有链接时加上
     /// 链接的两项。右键先把焦点切到按下的 pane（`split_press`），菜单里的项都作用在它上面。
     pub(super) fn grid_context_menu(
         &mut self,
@@ -158,11 +158,12 @@ impl Session {
                 if self.active_tab(win) != Some(tab) {
                     return;
                 }
+                // 右键在网格上按下时焦点已经切到被点的 pane，命令作用在焦点 pane 上就是它。
+                if let Some(action) = grid_menu_action(item) {
+                    self.perform(win, action);
+                    return;
+                }
                 match (item, link) {
-                    (Item::Copy, _) => self.perform(win, Action::Copy),
-                    (Item::Paste, _) => self.perform(win, Action::Paste),
-                    (Item::SelectAll, _) => self.perform(win, Action::SelectAll),
-                    (Item::MovePaneToNewTab, _) => self.perform(win, Action::MovePaneToNewTab),
                     (Item::OpenLink, Some(uri)) => self.open_link(win, &uri),
                     (Item::CopyLink, Some(uri)) => {
                         self.host.clipboard_write(uri.to_string());
@@ -353,9 +354,24 @@ pub(super) fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuActio
         | Item::MoveTabsTop
         | Item::MoveTabsLeft
         | Item::MoveTabsRight
-        | Item::MovePaneToNewTab => {
+        | Item::MovePaneToNewTab
+        | Item::SplitRight
+        | Item::SplitDown => {
             return None;
         }
+    })
+}
+
+/// 终端区右键菜单里不看链接的几项对应的命令。
+pub(super) fn grid_menu_action(item: Item) -> Option<Action> {
+    Some(match item {
+        Item::Copy => Action::Copy,
+        Item::Paste => Action::Paste,
+        Item::SelectAll => Action::SelectAll,
+        Item::SplitRight => Action::Split(SplitDir::Right),
+        Item::SplitDown => Action::Split(SplitDir::Down),
+        Item::MovePaneToNewTab => Action::MovePaneToNewTab,
+        _ => return None,
     })
 }
 

@@ -6,6 +6,7 @@
 
 use crate::chrome::TabPlacement;
 use crate::commands::{self, Action};
+use crate::pane_tree::SplitDir;
 use crate::spec::{CommandId, MenuItemSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,9 @@ pub enum Item {
     MoveTabsRight,
     /// 把 pane 拆成新 tab，同菜单栏的 Move Pane to New Tab。
     MovePaneToNewTab,
+    /// 分屏被点的 pane，同菜单栏的 Split Right、Split Down。
+    SplitRight,
+    SplitDown,
 }
 
 /// 菜单项的编号就是这里的下标。
@@ -47,6 +51,8 @@ const ITEMS: &[Item] = &[
     Item::MoveTabsLeft,
     Item::MoveTabsRight,
     Item::MovePaneToNewTab,
+    Item::SplitRight,
+    Item::SplitDown,
 ];
 
 pub fn item(id: CommandId) -> Option<Item> {
@@ -79,6 +85,8 @@ fn title(item: Item, vertical: bool) -> &'static str {
         Item::MoveTabsLeft => "Move Tabs to the Left",
         Item::MoveTabsRight => "Move Tabs to the Right",
         Item::MovePaneToNewTab => "Move Pane to New Tab",
+        Item::SplitRight => "Split Right",
+        Item::SplitDown => "Split Down",
     }
 }
 
@@ -108,6 +116,8 @@ fn same_as(item: Item) -> Option<Action> {
         Item::Paste => Some(Action::Paste),
         Item::SelectAll => Some(Action::SelectAll),
         Item::MovePaneToNewTab => Some(Action::MovePaneToNewTab),
+        Item::SplitRight => Some(Action::Split(SplitDir::Right)),
+        Item::SplitDown => Some(Action::Split(SplitDir::Down)),
         _ => None,
     }
 }
@@ -157,7 +167,12 @@ pub fn grid_menu(link: bool) -> Vec<MenuItemSpec> {
             .map(|i| entry(i, false)),
     );
     items.push(MenuItemSpec::Separator);
-    items.push(entry(Item::MovePaneToNewTab, false));
+    // 分屏两项和菜单栏一样不按放不放得下禁用（splits.md §1）。
+    items.extend(
+        [Item::SplitRight, Item::SplitDown, Item::MovePaneToNewTab]
+            .into_iter()
+            .map(|i| entry(i, false)),
+    );
     items
 }
 
@@ -276,7 +291,15 @@ mod tests {
     fn grid_menu_contents() {
         assert_eq!(
             titles(&grid_menu(false)),
-            ["Copy", "Paste", "Select All", "-", "Move Pane to New Tab"]
+            [
+                "Copy",
+                "Paste",
+                "Select All",
+                "-",
+                "Split Right",
+                "Split Down",
+                "Move Pane to New Tab"
+            ]
         );
         assert_eq!(
             titles(&grid_menu(true)),
@@ -288,6 +311,8 @@ mod tests {
                 "Paste",
                 "Select All",
                 "-",
+                "Split Right",
+                "Split Down",
                 "Move Pane to New Tab"
             ]
         );
@@ -310,6 +335,9 @@ mod tests {
         assert_eq!(shortcut(grid_menu(false), 0).as_deref(), Some("c"));
         assert_eq!(shortcut(grid_menu(false), 2).as_deref(), Some("a"));
         assert_eq!(shortcut(grid_menu(true), 0), None);
+        // 分屏两项作用在被点的 pane 上，右键已经把焦点切过去了，和 ⌘D、⇧⌘D 一样。
+        assert_eq!(shortcut(grid_menu(false), 4).as_deref(), Some("d"));
+        assert_eq!(shortcut(grid_menu(false), 5).as_deref(), Some("D"));
     }
 
     #[test]
@@ -321,6 +349,8 @@ mod tests {
         assert!(enabled(Item::CloseTab, none));
         assert!(enabled(Item::Paste, none));
         assert!(!enabled(Item::MovePaneToNewTab, none));
+        assert!(enabled(Item::SplitRight, none));
+        assert!(enabled(Item::SplitDown, none));
         let all = Facts {
             has_selection: true,
             others: true,

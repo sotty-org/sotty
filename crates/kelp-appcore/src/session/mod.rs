@@ -40,6 +40,7 @@ use crate::frame::{Wake, window_wake};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::pane_handle::Part;
 use crate::pane_tree::{
     Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
 };
@@ -443,10 +444,9 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
-    /// 在 pane 的抓手上按下了鼠标：拖过阈值以后在窗口里预览、松手时重排，拖出窗口改走系统的拖动
-    /// 会话（[`PaneDrag`]）。
-    pane_drag: Option<PaneDrag>,
-    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]、[`PaneDrag`]）。
+    /// 在 pane 顶边的控件（抓手、按钮）上按下了鼠标，还没松开（[`HandlePress`]）。
+    handle_press: Option<HandlePress>,
+    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]）。
     drop_hint: Option<DropHint>,
     /// tab 栏的让位、收起动画，记着上一帧每个 tab 画在哪。
     tab_slide: crate::tab_slide::TabSlide,
@@ -471,8 +471,8 @@ struct WindowState {
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
     scrollbar: crate::scrollbar::Scrollbar,
-    /// 显示着抓手的 pane，和指针在不在它的命中区里（[`Session::handle_under`]）。
-    handle: Option<(PaneId, bool)>,
+    /// 显示着顶边控件的 pane，和指针在它的哪一样上（[`Session::handle_under`]）。
+    handle: Option<(PaneId, Option<Part>)>,
     /// 上一帧的焦点 pane 是哪个、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(PaneId, usize)>,
     /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
@@ -507,7 +507,7 @@ impl WindowState {
             pressed_close: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
-            pane_drag: None,
+            handle_press: None,
             drop_hint: None,
             tab_slide: Default::default(),
             edge_scroll: None,

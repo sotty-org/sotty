@@ -128,8 +128,8 @@ impl Session {
         if w.chrome.in_grip(x, y) {
             return Some(CursorShape::ColResize);
         }
-        // 抓手的命中区伸进分隔线里，那一小段归抓手。
-        if ws.handle.is_some_and(|(_, hot)| hot) {
+        // 抓手是张开的手；按钮上照常（默认箭头）。
+        if ws.handle.is_some_and(|(_, hot)| hot == Some(Part::Grip)) {
             return Some(CursorShape::OpenHand);
         }
         if !ws.mouse.idle() {
