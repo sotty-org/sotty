@@ -794,7 +794,7 @@ Swift 调进 Rust 的其他入口：
 
 2026-10-22 起做的原生 tab 栏和侧栏（ABI 7 起的 `KELP_CHROME_NATIVE`、`TAB_LAYOUT_CHANGED`、`BEGIN_TAB_RENAME`、`kelp_tab_new/close/move/rename/context_menu`、`kelp_tab_bar_context_menu`、`kelp_window_sidebar_changed`、`POPUP_MENU` 的 `SAVED` anchor）在 2026-10-24 改回 Rust 自绘以后删了：Swift 那一半在第 1 步（dev/kelp-drawn-chrome，a2835fa8），ABI 那一半在 ABI 19（dev/kelp-step2，1f9f6dcc）。原来的设计和对齐记录见 e22539cc 里的本文件。
 
-留下来、Drawn 也在用的：`TABS_CHANGED`、`kelp_tab_select`（点通知）、`kelp_tab_move_to_window` 和 `kelp_tab_move_to_new_window`（带 `NEW_WINDOW` 的 seed，4a-6）、`BEGIN_PANE_DRAG` 和 `kelp_pane_move_to_tab`。规则以 `kelp.h` 为准，下面"回到 Drawn"一节写 Swift 怎么接。
+留下来、Drawn 也在用的：`TABS_CHANGED`、`kelp_tab_select`（点通知）、`kelp_tab_move_to_new_window`（带 `NEW_WINDOW` 的 seed，4a-6）、`BEGIN_PANE_DRAG`。`kelp_tab_move_to_window` 和 `kelp_pane_move_to_tab` 在 ABI 20（阶段 B1）换成了 `kelp_window_drop_perform`。规则以 `kelp.h` 为准，下面"回到 Drawn"一节写 Swift 怎么接。
 
 #### 回到 Drawn（2026-10-24 用户定；第 1 步 dev/kelp-drawn-chrome，kelp-e2）
 
