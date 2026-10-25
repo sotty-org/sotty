@@ -239,6 +239,53 @@ extension RuntimeTests {
         XCTAssertEqual(seams.opened, 0)
     }
 
+    /// 拖动图像是 Rust 画的缩略图（kelp.h 的 thumb），不是标题图：长边约 200 pt，短边也远大于标题图
+    /// 的 28 pt，颜色对得上。终端背景配成 #204060；取图像下边中间往里 10 pt 那一点（角上裁成圆角，
+    /// 第一个像素是透明的；新开的 shell 底下是空的，只有背景色），画进 sRGB 的位图读回来，R、G、B
+    /// 各差不超过 2。
+    func testATornTabCarriesItsThumbnail() throws {
+        let restore = try isolateShell()
+        defer { restore() }
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let config = dir.appendingPathComponent("config/config.toml")
+        try (String(contentsOf: config, encoding: .utf8) + "\n[colors.terminal]\nbackground = \"#204060\"\n")
+            .write(to: config, atomically: true, encoding: .utf8)
+        let (runtime, controller, _) = try openTwoWindows(tabs: "top", seams)
+        defer { runtime.shutdown() }
+
+        _ = try tearFromTheTop(controller, seams) { !seams.sessions.isEmpty }
+        let item = try XCTUnwrap(seams.sessions.first?.items.first, "a tab torn off the top strip")
+        let image = try XCTUnwrap(item.imageComponentsProvider?().first?.contents as? NSImage)
+        XCTAssertEqual(item.draggingFrame.size, image.size)
+        let long = max(image.size.width, image.size.height)
+        XCTAssertTrue((180...220).contains(long), "about 200 pt on the long side, got \(image.size)")
+        // 标题图宽可能也在这个范围里（tab 多宽就多宽，夹到 240），高总是 28 pt。
+        XCTAssertGreaterThan(min(image.size.width, image.size.height), 60, "not the title image")
+
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let (w, h) = (Int(image.size.width), Int(image.size.height))
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            guard
+                let context = CGContext(
+                    data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            image.draw(in: NSRect(x: 0, y: 0, width: w, height: h))
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        // CGContext 的第一行在上面：下边往里 10 pt 是倒数第 11 行。
+        let offset = ((h - 11) * w + w / 2) * 4
+        let rgb = Array(pixels[offset..<offset + 3]).map(Int.init)
+        for (got, want) in zip(rgb, [0x20, 0x40, 0x60]) {
+            XCTAssertLessThanOrEqual(abs(got - want), 2, "background #204060, got \(rgb)")
+        }
+        controller.sessionEnded(at: .zero, operation: [])
+    }
+
     /// 窗口没显示：默认的开会话缝不开（真的那一步是计数的，也走不到），Swift 当场告诉 Rust 拖完了：
     /// 别的窗口的终端区再问就不收（还在拖的话会收）。源窗口不记着 tab，Runtime 也不留着它。
     func testAHiddenWindowEndsATabDragAtOnce() throws {
