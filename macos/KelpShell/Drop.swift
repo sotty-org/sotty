@@ -71,7 +71,7 @@ enum ChromeDrop: Equatable {
         }
     }
 
-    /// kelp_window_drop_hover 的 kind。
+    /// kelp_window_drop_hover、kelp_window_drop_perform 的 kind。
     var kind: UInt8 {
         switch self {
         case .tab: UInt8(KELP_DROP_TAB)
@@ -80,17 +80,30 @@ enum ChromeDrop: Equatable {
     }
 }
 
+/// kelp_window_drop_hover 的回答（KELP_DROP_* 标志位）。空的是不收。
+struct DropHover: OptionSet {
+    let rawValue: UInt32
+    /// 收：指针带 .move。
+    static let accept = DropHover(rawValue: UInt32(KELP_DROP_ACCEPT))
+    /// 指针在 tab 条上，Rust 在那里画被拖的东西：藏起系统的拖动图像。
+    static let hideImage = DropHover(rawValue: UInt32(KELP_DROP_HIDE_IMAGE))
+}
+
 extension TerminalView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dropOperation(sender)
+        // 上一次离开时系统已经把图像换回会话的那张（NSDragging.h）。
+        dragImageHidden = false
+        return dropOperation(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         dropOperation(sender)
     }
 
-    /// Rust 清掉插入线。拖的是文件、文字时 Rust 没有插入线，什么也不做。
+    /// Rust 清掉提示。拖的是文件、文字时 Rust 没有提示，什么也不做。藏起的图像系统自己换回来：
+    /// 目标改的图像只在指针在目标上时有效（NSDragging.h）。
     override func draggingExited(_ sender: NSDraggingInfo?) {
+        dragImageHidden = false
         input?.dropExit()
     }
 
@@ -99,19 +112,47 @@ extension TerminalView {
     private func dropOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
         if let item = ChromeDrop(sender) {
             let point = topLeft(convert(sender.draggingLocation, from: nil))
-            return input?.dropHover(item, at: point) != nil ? .move : []
+            let hover = input?.dropHover(item, at: point) ?? []
+            hideDragImage(hover.contains(.hideImage), sender)
+            return hover.contains(.accept) ? .move : []
         }
         return window?.attachedSheet == nil && DropContent.accepts(sender.draggingPasteboard) ? .copy : []
     }
 
+    /// 藏起或放回拖动图像，变了才改。放回用源窗口记下的图像（DragImage），和指针的相对位置不变。
+    /// 源窗口没记着图像时不藏：藏了就放不回去。
+    private func hideDragImage(_ hide: Bool, _ sender: NSDraggingInfo) {
+        guard hide != dragImageHidden,
+            let original = (sender.draggingSource as? TerminalWindowController)?.dragImage
+        else { return }
+        let at = convert(sender.draggingLocation, from: nil)
+        sender.enumerateDraggingItems(
+            options: [], for: self, classes: [NSPasteboardItem.self], searchOptions: [:]
+        ) { item, _, _ in
+            if hide {
+                // 没有图像的一项（NSDraggingItem.h 的 imageComponentsProvider）。
+                item.imageComponentsProvider = nil
+            } else {
+                let origin = NSPoint(x: at.x + original.offset.width, y: at.y + original.offset.height)
+                item.setDraggingFrame(NSRect(origin: origin, size: original.image.size), contents: original.image)
+            }
+        }
+        dragImageHidden = hide
+    }
+
+    /// tab 和 pane：松手时 Rust 当场画出结果，不要图像飞过去的动画（kelp.h）。AppKit 在
+    /// prepareForDragOperation 和 performDragOperation 之间看这个值（NSDragging.h）。
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if ChromeDrop(sender) != nil { sender.animatesToDestination = false }
+        return true
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let point = topLeft(convert(sender.draggingLocation, from: nil))
-        // tab 和 pane：在松手的地方再问一次插到哪（自动滚动可能刚滚过），不收时返回 false：
+        // tab 和 pane：Rust 按松手的位置自己再算一次落点（自动滚动可能刚滚过），不收时返回 false：
         // pane 的拖动图像滑回原处，tab 的直接消失（TabDrag.swift 的 beginTabDrag）。
         if let item = ChromeDrop(sender) {
-            guard let input, let index = input.dropHover(item, at: point) else { return false }
-            input.drop(item, at: index)
-            return true
+            return input?.dropPerform(item, at: point) ?? false
         }
         guard let input, let content = DropContent.read(sender.draggingPasteboard) else {
             return false

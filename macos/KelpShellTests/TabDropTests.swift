@@ -140,9 +140,10 @@ extension RuntimeTests {
     }
 
     /// 顶上的 tab 条：tab 拖出 tab 条，Rust 发 BEGIN_TAB_DRAG，Swift 用那次拖动开会话，pasteboard 里是
-    /// tab 的编号，图像取消时不滑回起点，源窗口记着它、Runtime 留着源窗口。之后：
-    /// - 源窗口自己的 tab 条上收（.move），自己的终端区上不收（[]）；
-    /// - 别的窗口的终端区上收（插到最后）；松在别的窗口的 tab 条上，tab 挪过去，点它的通知切到那个窗口；
+    /// tab 的编号，图像取消时不滑回起点，源窗口记着它和拖动图像、Runtime 留着源窗口。之后：
+    /// - 源窗口自己的 tab 条上收（.move），藏起拖动图像；自己的终端区（这时显示相邻的 tab）也收，
+    ///   图像放回来；
+    /// - 别的窗口的终端区上收（分屏进去）；松在别的窗口的 tab 条上，tab 挪过去，点它的通知切到那个窗口；
     /// - 会话结束：源窗口忘掉 tab、Runtime 放开源窗口，Rust 也忘了在拖（再问就不收），不开新窗口。
     func testATornTabLandsWhereRustSays() throws {
         let restore = try isolateShell()
@@ -160,6 +161,7 @@ extension RuntimeTests {
         XCTAssertEqual(seams.sessions.first?.slidesBack, false)
         XCTAssertTrue(controller.tabs.tabs.contains { $0.id == tab })
         XCTAssertEqual(controller.draggedTab, tab)
+        XCTAssertNotNil(controller.dragImage)
         XCTAssertTrue(runtime.dragSource === controller)
 
         let strip = CGPoint(x: x, y: 12)
@@ -167,8 +169,10 @@ extension RuntimeTests {
         func over(_ window: TerminalWindowController, _ p: CGPoint) -> TerminalViewTests.Drag {
             tabDrag(tab, from: controller, over: window, at: p)
         }
-        XCTAssertEqual(controller.view.draggingUpdated(over(controller, strip)), .move, "its own strip")
-        XCTAssertEqual(controller.view.draggingUpdated(over(controller, terminal)), [], "its own terminal")
+        XCTAssertEqual(controller.view.draggingEntered(over(controller, strip)), .move, "its own strip")
+        XCTAssertTrue(controller.view.dragImageHidden, "Rust draws the tab on the strip")
+        XCTAssertEqual(controller.view.draggingUpdated(over(controller, terminal)), .move, "its neighbour's panes")
+        XCTAssertFalse(controller.view.dragImageHidden, "the image is back off the strip")
         controller.view.draggingExited(nil)
         XCTAssertEqual(other.view.draggingEntered(over(other, terminal)), .move, "another window's terminal")
         other.view.draggingExited(nil)
@@ -187,6 +191,7 @@ extension RuntimeTests {
 
         controller.sessionEnded(at: .zero, operation: .move)
         XCTAssertNil(controller.draggedTab)
+        XCTAssertNil(controller.dragImage)
         XCTAssertNil(runtime.dragSource)
         XCTAssertEqual(other.view.draggingUpdated(over(other, terminal)), [], "the drag is over")
         runtime.tick()
@@ -195,7 +200,8 @@ extension RuntimeTests {
     }
 
     /// 侧栏：在侧栏的一行上按下、往右拖出侧栏 24 pt 以外，同样发 BEGIN_TAB_DRAG。别的窗口收起了
-    /// 侧栏（tab 条看不见）时，它的哪里都收（Rust 沿内容区画一圈框），松手插到最后。
+    /// 侧栏（tab 条看不见）时，它的 pane 照样收：松手 tab 分屏进那个 pane，tab 本身没了，那个窗口
+    /// 还是一个 tab。
     func testATabDropsIntoAWindowWithItsSidebarHidden() throws {
         let restore = try isolateShell()
         defer { restore() }
@@ -219,12 +225,15 @@ extension RuntimeTests {
         }
         let tab = try seams.tab()
 
-        let anywhere = tabDrag(tab, from: controller, over: other, at: CGPoint(x: 20, y: 60))
-        XCTAssertEqual(other.view.draggingUpdated(anywhere), .move)
-        XCTAssertTrue(other.view.performDragOperation(anywhere))
-        waitUntil("the tab last in the other window", other.tabs.tabs.map(\.id), tick: { runtime.tick() }) {
-            $0.count == 2 && $0.last == tab
+        let pane = tabDrag(
+            tab, from: controller, over: other, at: CGPoint(x: other.view.bounds.midX, y: other.view.bounds.midY))
+        XCTAssertEqual(other.view.draggingUpdated(pane), .move)
+        XCTAssertFalse(other.view.dragImageHidden, "not on a strip")
+        XCTAssertTrue(other.view.performDragOperation(pane))
+        waitUntil("the tab split into the other window", controller.tabs.tabs.map(\.id), tick: { runtime.tick() }) {
+            !$0.contains(tab)
         }
+        XCTAssertEqual(other.tabs.tabs.count, 1, "split into its pane, not a new tab")
         controller.sessionEnded(at: .zero, operation: .move)
         XCTAssertNil(runtime.dragSource)
         XCTAssertEqual(seams.opened, 0)
@@ -259,43 +268,30 @@ extension RuntimeTests {
         XCTAssertEqual(seams.opened, 0)
     }
 
-    /// 分屏后 pane 顶边中间的抓手：在左边那个 pane 的顶边附近往下逐个位置试，移过去、按下，直到 Rust
-    /// 发 BEGIN_PANE_DRAG（asked 里多了一个 pane）；没发就松开。返回那个 pane 的编号，找不到时 nil。
-    func pressAPaneHandle(
+    /// 分屏后 pane 顶边中间的抓手：在左边那个 pane 的顶边附近往下逐个位置试，按下、拖过 4 pt，再拖到
+    /// view 上边外面 40 pt（过了 24 pt），直到 Rust 发 BEGIN_PANE_DRAG（asked 里多了一个 pane）；没发
+    /// 就松开。返回那个 pane 的编号，找不到时 nil。
+    func dragAPaneOut(
         _ controller: TerminalWindowController, _ seams: DragSeams, asked: () -> [UInt64]
     ) throws -> UInt64? {
         let view = controller.view
         let before = asked().count
-        func send(_ type: NSEvent.EventType, _ p: CGPoint) throws {
-            let event = try XCTUnwrap(
-                NSEvent.mouseEvent(
-                    with: type, location: view.convert(NSPoint(x: p.x, y: view.bounds.height - p.y), to: nil),
-                    modifierFlags: [], timestamp: 0, windowNumber: controller.window.windowNumber,
-                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-            seams.current = event
-            switch type {
-            case .mouseMoved: view.mouseMoved(with: event)
-            case .leftMouseDown: view.mouseDown(with: event)
-            default: view.mouseUp(with: event)
-            }
-        }
-        defer { seams.current = nil }
         let x = view.bounds.width / 4
         var y = CGFloat(controller.titlebarMetrics().height)
         while y < view.bounds.height / 2 {
-            try send(.mouseMoved, CGPoint(x: x, y: y))
-            try send(.leftMouseDown, CGPoint(x: x, y: y))
+            try drag(
+                controller, seams, from: CGPoint(x: x, y: y), via: CGPoint(x: x, y: y + 8),
+                to: CGPoint(x: x, y: -40), torn: { asked().count > before })
             if asked().count > before { return asked().last }
-            try send(.leftMouseUp, CGPoint(x: x, y: y))
             y += 2
         }
         return nil
     }
 
-    /// Drawn 下分屏的 pane 也能拖：按抓手时 Rust 发 BEGIN_PANE_DRAG。窗口没显示时不开会话，Swift
-    /// 当场告诉 Rust 拖完了（别的窗口的 tab 条再问就不收）；开了会话时（图像取消时滑回起点，和 tab
-    /// 不同），别的窗口的终端区不收 pane、tab 条收，松手 pane 成了那个窗口的新 tab；会话结束后 Rust
-    /// 忘了在拖。
+    /// Drawn 下分屏的 pane 也能拖到别的窗口：从抓手拖出窗口时 Rust 发 BEGIN_PANE_DRAG，Swift 用那次
+    /// 拖动开会话。窗口没显示时不开会话，Swift 当场告诉 Rust 拖完了（别的窗口的 tab 条再问就不收）；
+    /// 开了会话时（图像取消时滑回起点，和 tab 不同），别的窗口的终端区不收 pane、tab 条收（藏起图像），
+    /// 松手 pane 成了那个窗口的新 tab；会话结束后 Rust 忘了在拖。
     func testAPaneDragsOntoAnotherWindowsStrip() throws {
         let restore = try isolateShell()
         defer { restore() }
@@ -333,21 +329,22 @@ extension RuntimeTests {
         let strip = CGPoint(x: CGFloat(titlebar.buttons.x + titlebar.buttons.w) + 20, y: 12)
         let terminal = CGPoint(x: other.view.bounds.midX, y: other.view.bounds.midY)
 
-        let first = try XCTUnwrap(try pressAPaneHandle(controller, seams) { asked }, "a pane handle")
+        let first = try XCTUnwrap(try dragAPaneOut(controller, seams) { asked }, "a pane handle")
         XCTAssertTrue(seams.sessions.isEmpty)
         XCTAssertNil(runtime.dragSource)
         XCTAssertEqual(other.view.draggingUpdated(board(first, at: strip)), [], "ended at once")
 
         hidden = false
-        let pane = try XCTUnwrap(try pressAPaneHandle(controller, seams) { asked }, "the handle again")
+        let pane = try XCTUnwrap(try dragAPaneOut(controller, seams) { asked }, "the handle again")
         XCTAssertEqual(seams.sessions.count, 1)
-        XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDown)
+        XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDragged)
         XCTAssertEqual(seams.sessions.first?.slidesBack, true)
         XCTAssertTrue(runtime.dragSource === controller)
         XCTAssertNil(controller.draggedTab, "a pane, not a tab")
         XCTAssertEqual(other.view.draggingUpdated(board(pane, at: terminal)), [], "not on a terminal")
         let onStrip = board(pane, at: strip)
         XCTAssertEqual(other.view.draggingUpdated(onStrip), .move)
+        XCTAssertTrue(other.view.dragImageHidden)
         XCTAssertTrue(other.view.performDragOperation(onStrip))
         waitUntil("the pane as a new tab", other.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 2 }
         controller.sessionEnded(at: .zero, operation: .move)
