@@ -71,6 +71,21 @@ enum ChromeDrop: Equatable {
         }
     }
 
+    /// tab 或 pane 的编号。
+    var id: UInt64 {
+        switch self {
+        case let .tab(id), let .pane(id): id
+        }
+    }
+
+    /// 开会话时 pasteboard 里放的：只有编号。
+    var pasteboardItem: NSPasteboardItem {
+        switch self {
+        case let .tab(tab): TabDrag.pasteboardItem(tab)
+        case let .pane(pane): PaneDrag(pane: pane, rect: .zero, title: "").pasteboardItem
+        }
+    }
+
     /// kelp_window_drop_hover、kelp_window_drop_perform 的 kind。
     var kind: UInt8 {
         switch self {
@@ -104,6 +119,7 @@ extension TerminalView {
     /// 目标改的图像只在指针在目标上时有效（NSDragging.h）。
     override func draggingExited(_ sender: NSDraggingInfo?) {
         dragImageHidden = false
+        (sender?.draggingSource as? TerminalWindowController)?.flushSessionImage()
         input?.dropExit()
     }
 
@@ -124,6 +140,10 @@ extension TerminalView {
     /// 中间高度）；拖 pane 时是顶边中间（抓手的位置）。开会话时带了缩略图、先用标题图后来换成缩略图，
     /// 都按这一条放：换图只变大小，指针在图像里的位置不跳。放回藏起的图像也一样（DragImage.frame）。
     ///
+    /// 图像分两层（NSDragging.h）：会话的图像（源窗口设的）和目标在 draggingUpdated 里改的，后者只在
+    /// 指针在目标上时有效，离开时换回会话的。中途换图（DRAG_IMAGE）时源窗口改会话那层；图像藏着时先不改
+    /// （免得露出来），记成待换，到这里放回、离开时再改（TerminalWindowController.flushSessionImage）。
+    ///
     /// 藏起或放回拖动图像，变了才改。放回用源窗口记下的图像。源窗口没记着图像时不藏：藏了就放不回去。
     private func hideDragImage(_ hide: Bool, _ sender: NSDraggingInfo) {
         guard hide != dragImageHidden,
@@ -141,6 +161,7 @@ extension TerminalView {
             }
         }
         dragImageHidden = hide
+        if !hide { (sender.draggingSource as? TerminalWindowController)?.flushSessionImage() }
     }
 
     /// tab 和 pane：松手时 Rust 当场画出结果，不要图像飞过去的动画（kelp.h）。AppKit 在

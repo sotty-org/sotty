@@ -2,6 +2,7 @@
 // 的在 RuntimeTests。从 tab 条开拖动、接 tab 的 drop 在 TabDropTests（真库）和 TerminalViewTests。
 
 import AppKit
+import CKelp
 import XCTest
 
 @testable import KelpShell
@@ -160,6 +161,91 @@ final class TabDragTests: XCTestCase {
         controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
         XCTAssertEqual(seams.sessions.count, 3, "a press does not start a pane session")
         XCTAssertNil(controller.dragImage)
+        XCTAssertEqual(seams.opened, 0)
+    }
+
+    /// DRAG_IMAGE：先用标题图开的会话，缩略图画好了就换。换图只变大小：指针在图像里的比例位置不变。
+    /// kind、id 对不上，会话已经结束时不管。哪个窗口正藏着图像时只记下，那个窗口放回图像（离开 tab 条）
+    /// 或者指针离开它时才换会话的图像。换会话图像那一步换成计数的（NSDraggingSession 建不出来）。
+    func testALateThumbnailReplacesTheTitleImage() throws {
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let savedReplace = TerminalWindowController.replaceSessionImage
+        defer { TerminalWindowController.replaceSessionImage = savedReplace }
+        var replaced = 0
+        TerminalWindowController.replaceSessionImage = { _ in replaced += 1 }
+        let controller = TerminalWindowController(contentSize: NSSize(width: 400, height: 300), runtime: nil)
+        defer { controller.detach() }
+        let view = controller.view
+        let pointer = NSPoint(x: 100, y: 200)
+        seams.current = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDragged, location: view.convert(pointer, to: nil), modifierFlags: [], timestamp: 0,
+                windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: 1))
+        let top = view.topLeft(pointer)
+        controller.beginTabDrag(
+            TabDrag.Start(tab: 5, rect: CGRect(x: top.x - 30, y: top.y - 14, width: 120, height: 28), title: "t"))
+        let before = try XCTUnwrap(controller.dragImage)
+        XCTAssertEqual(before.image.size.height, 28, "the title image first")
+        func grab(_ frame: NSRect) -> CGPoint {
+            CGPoint(x: (pointer.x - frame.minX) / frame.width, y: (pointer.y - frame.minY) / frame.height)
+        }
+
+        let pixels = [UInt8](repeating: 255, count: 400 * 4 * 300)
+        func arrive(kind: Int32, id: UInt64) {
+            pixels.withUnsafeBufferPointer { p in
+                var c = kelp_drag_image_s()
+                (c.id, c.kind) = (id, UInt8(kind))
+                (c.thumb, c.thumb_w, c.thumb_h, c.thumb_stride) = (p.baseAddress, 400, 300, 1600)
+                var effect = kelp_effect_s()
+                effect.tag = KELP_EFFECT_DRAG_IMAGE.rawValue
+                withUnsafePointer(to: &c) { pointer in
+                    effect.data.drag_image = pointer
+                    _ = controller.handle(effect: effect)
+                }
+            }
+        }
+        arrive(kind: KELP_DROP_PANE, id: 5)
+        arrive(kind: KELP_DROP_TAB, id: 6)
+        XCTAssertEqual(controller.dragImage?.image.size, before.image.size, "not this drag")
+        XCTAssertEqual(replaced, 0)
+
+        arrive(kind: KELP_DROP_TAB, id: 5)
+        let after = try XCTUnwrap(controller.dragImage)
+        let scale = controller.window.backingScaleFactor
+        XCTAssertEqual(after.image.size, NSSize(width: 400 / scale, height: 300 / scale))
+        XCTAssertEqual(after.anchor, before.anchor)
+        let (old, new) = (grab(before.frame(at: pointer)), grab(after.frame(at: pointer)))
+        XCTAssertEqual(old.x, new.x, accuracy: 1e-9)
+        XCTAssertEqual(old.y, new.y, accuracy: 1e-9)
+        XCTAssertEqual(replaced, 1)
+
+        // 图像藏着时只记下；放回（不在 tab 条上了）时换。
+        view.dragImageHidden = true
+        arrive(kind: KELP_DROP_TAB, id: 5)
+        XCTAssertEqual(replaced, 1, "not while hidden")
+        XCTAssertTrue(controller.sessionImageStale)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.writeObjects([TabDrag.pasteboardItem(5)])
+        let drag = TerminalViewTests.Drag(board, at: view.convert(pointer, to: nil), source: controller)
+        _ = view.draggingUpdated(drag)
+        XCTAssertFalse(view.dragImageHidden)
+        XCTAssertEqual(replaced, 2, "put back off the strip")
+        XCTAssertFalse(controller.sessionImageStale)
+        // 藏着时指针离开 view：也换。
+        view.dragImageHidden = true
+        arrive(kind: KELP_DROP_TAB, id: 5)
+        view.draggingExited(drag)
+        XCTAssertEqual(replaced, 3, "left the view")
+        view.draggingExited(drag)
+        XCTAssertEqual(replaced, 3, "nothing waiting")
+
+        controller.sessionEnded(at: .zero, operation: .move)
+        arrive(kind: KELP_DROP_TAB, id: 5)
+        XCTAssertNil(controller.dragImage, "the drag is over")
+        XCTAssertEqual(replaced, 3)
         XCTAssertEqual(seams.opened, 0)
     }
 

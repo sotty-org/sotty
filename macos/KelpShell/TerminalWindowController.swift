@@ -34,8 +34,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     var tabGrab: NSSize?
     /// 正在拖动会话里的 tab（BEGIN_TAB_DRAG 开了会话），会话结束时清掉。拖 pane 时是 nil。
     var draggedTab: UInt64?
-    /// 这个窗口开着的拖动会话的图像（PaneDrag.swift 的 beginSession），会话结束时清掉。
+    /// 这个窗口开着的拖动会话拖的是什么、图像、会话本身（PaneDrag.swift 的 beginSession），会话结束
+    /// 时清掉。
+    var dragItem: ChromeDrop?
     var dragImage: DragImage?
+    var dragSession: NSDraggingSession?
+    /// DRAG_IMAGE 来的时候图像藏着：会话的图像还没换（PaneDrag.swift 的 flushSessionImage）。
+    var sessionImageStale = false
     private(set) weak var runtime: Runtime?
 
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
@@ -418,6 +423,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_BEGIN_TAB_DRAG:
             // 同上。
             if let drag = data.tab_drag { beginTabDrag(TabDrag.Start(drag.pointee)) }
+        case KELP_EFFECT_DRAG_IMAGE:
+            // 同上。
+            if let image = data.drag_image { dragImageArrived(image.pointee) }
         case KELP_EFFECT_CLOSE_WINDOW:
             runtime?.agentTabsChanged()
             if let runtime { runtime.closeWindow(self) } else { detach() }

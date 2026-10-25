@@ -156,8 +156,8 @@ extension TerminalWindowController {
             ?? PaneDrag.image(title: drag.title, width: drag.rect.width)
         let pointer = view.topLeft(view.convert(event.locationInWindow, from: nil))
         let anchor = DragImage.anchor(pointer, in: drag.rect)
-        let writer = TabDrag.pasteboardItem(drag.tab)
-        guard beginSession(writer, DragImage(image: image, anchor: anchor), event: event, slidesBack: false) else {
+        guard beginSession(.tab(drag.tab), DragImage(image: image, anchor: anchor), event: event, slidesBack: false)
+        else {
             dragEnd()
             return
         }

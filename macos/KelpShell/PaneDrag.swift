@@ -160,8 +160,12 @@ extension TerminalWindowController: NSDraggingSource {
     static var openDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource, Bool) -> Bool = {
         let session = $0.beginDraggingSession(with: $1, event: $2, source: $3)
         session.animatesToStartingPositionsOnCancelOrFail = $4
+        // 中途换图（DRAG_IMAGE）要用。
+        ($3 as? TerminalWindowController)?.dragSession = session
         return true
     }
+    /// 把会话的拖动图像换成 dragImage。测试换成计数的：NSDraggingSession 建不出来。
+    static var replaceSessionImage: (TerminalWindowController) -> Void = { $0.replaceSessionImage() }
     /// 屏幕上这一点最上面的窗口号。测试换掉：不显示的窗口不在屏幕上。
     static var windowNumberAt: (NSPoint) -> Int = {
         NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0)
@@ -189,6 +193,9 @@ extension TerminalWindowController: NSDraggingSource {
     /// 要在 kelp_tab_move_to_new_window 之后），最后补报指针。
     func sessionEnded(at screenPoint: NSPoint, operation: NSDragOperation) {
         dragImage = nil
+        dragItem = nil
+        dragSession = nil
+        sessionImageStale = false
         if let tab = draggedTab {
             draggedTab = nil
             tabDragEnded(tab, at: screenPoint, dropped: operation != [])
@@ -242,20 +249,54 @@ extension TerminalWindowController: NSDraggingSource {
         }
         let image = drag.image(scale: window.backingScaleFactor)
         let dragImage = DragImage(image: image, anchor: DragImage.paneAnchor)
-        if beginSession(drag.pasteboardItem, dragImage, event: event, slidesBack: true) {
+        if beginSession(.pane(drag.pane), dragImage, event: event, slidesBack: true) {
             runtime?.dragSource = self
         } else {
             dragEnd()
         }
     }
 
-    /// 开拖动会话：指针落在图像的锚点上，开了就记下图像（dragImage）。
-    func beginSession(_ writer: NSPasteboardItem, _ image: DragImage, event: NSEvent, slidesBack: Bool) -> Bool {
-        let item = NSDraggingItem(pasteboardWriter: writer)
+    /// 开拖动会话：指针落在图像的锚点上，开了就记下拖的是什么和图像（dragItem、dragImage）。
+    func beginSession(_ drag: ChromeDrop, _ image: DragImage, event: NSEvent, slidesBack: Bool) -> Bool {
+        let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         let pointer = view.convert(event.locationInWindow, from: nil)
         item.setDraggingFrame(image.frame(at: pointer), contents: image.image)
         guard Self.beginDraggingSession(view, [item], event, self, slidesBack) else { return false }
+        dragItem = drag
         dragImage = image
         return true
+    }
+
+    /// DRAG_IMAGE：缩略图画好了。kind、id 对不上正在拖的东西、会话已经结束（dragItem 是 nil）时不管。
+    /// 新图沿用原来的锚点（Drop.swift 的"拖动图像的锚点"）。哪个窗口正藏着图像时只记下，放回时再换
+    /// 会话的图像（flushSessionImage），免得改了会话那层把藏着的图露出来。
+    func dragImageArrived(_ c: kelp_drag_image_s) {
+        guard let item = dragItem, item.kind == c.kind, item.id == c.id, let old = dragImage,
+            let thumb = DragImage.thumbnail(c.thumb, width: c.thumb_w, height: c.thumb_h, stride: c.thumb_stride)
+        else { return }
+        dragImage = DragImage(image: DragImage.image(thumb, scale: window.backingScaleFactor), anchor: old.anchor)
+        if (runtime?.windows ?? [self]).contains(where: { $0.view.dragImageHidden }) {
+            sessionImageStale = true
+        } else {
+            Self.replaceSessionImage(self)
+        }
+    }
+
+    /// 有待换的图像时换掉会话的（目标放回藏起的图像、指针离开目标时调）。
+    func flushSessionImage() {
+        guard sessionImageStale else { return }
+        sessionImageStale = false
+        Self.replaceSessionImage(self)
+    }
+
+    /// 真的换会话的图像：源窗口这一层，坐标是这个 view 的。
+    func replaceSessionImage() {
+        guard let session = dragSession, let image = dragImage else { return }
+        let pointer = view.convert(window.convertPoint(fromScreen: session.draggingLocation), from: nil)
+        session.enumerateDraggingItems(
+            options: [], for: view, classes: [NSPasteboardItem.self], searchOptions: [:]
+        ) { item, _, _ in
+            item.setDraggingFrame(image.frame(at: pointer), contents: image.image)
+        }
     }
 }
