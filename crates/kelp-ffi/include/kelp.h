@@ -233,8 +233,9 @@ typedef enum {
      * 拖过 4 pt 以后，先在窗口里由 Rust 处理，经 kelp_window_mouse_*，Swift 什么也不用做：同一个
      * tab 里重排 pane，拖到自己窗口的 tab 条上拆成新 tab，Esc 取消。指针越过 view 的边超过 24 pt 时
      * （和拖 tab 用同一个距离；不到 24 pt 的过冲还算在窗口里），在那次 kelp_window_mouse_move 里同步
-     * 发这个效果，每次按下最多发一次；没按着键的移动、按着别的键的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。发出时 Rust 结束窗口里的
-     * 拖动、清掉预览，pane 留在原位，直到会话结束。之后的落点见"tab 和 pane 的拖放"一节；会话结束时
+     * 发这个效果，每次按下最多发一次；没按着键的移动、按着别的键的拖动都不发。Swift 当场用这次
+     * leftMouseDragged 调 beginDraggingSession。发出时 Rust 结束窗口里的拖动、清掉预览，pane 留在
+     * 原位，直到会话结束。之后的落点见"tab 和 pane 的拖放"一节；会话结束时
      * 源窗口调 kelp_window_drag_end。Swift 不开会话（窗口没显示时的测试缝、当前事件不是这个窗口的
      * leftMouseDragged）也合法：就在这次效果回调里调 kelp_window_drag_end。
      * 从在抓手上按下起，Rust 不开始选区、不报给程序、不切焦点，打断连击计数（和在标题栏上按下

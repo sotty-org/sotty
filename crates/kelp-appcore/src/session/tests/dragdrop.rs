@@ -442,24 +442,13 @@ fn a_collapsed_sidebar_leaves_only_the_panes() {
     assert_eq!((model.drop_slot, model.floating), (None, None));
 }
 
-/// 抓手按下发 BEGIN_PANE_DRAG，也记下拖的是 pane：tab 栏上收 PANE，自己身上不收，同一个 tab 里
-/// 别的 pane 上收；按 TAB 问不收。
+/// 系统拖动会话拖着 pane：tab 栏上收 PANE，自己身上不收，同一个 tab 里别的 pane 上收；按 TAB 问
+/// 不收。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_pane_drag_lands_on_a_strip_or_beside_a_pane() {
     let (mut h, a, b, ra, rb) = stacked_panes();
-    h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
-    h.app
-        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-    assert!(
-        effects(&mut h.app)
-            .iter()
-            .any(|e| e.contains("BeginPaneDrag")),
-    );
-    assert_eq!(
-        h.app.system_drag.map(|d| d.item),
-        Some(Dragged::Pane(b.pane))
-    );
+    h.app.start_system_drag(WIN, Dragged::Pane(b.pane));
     let (x, y) = center(slotted(&h.app, WIN).tabs[1].tab);
     assert_eq!(
         h.app.drop_hover(WIN, px(x, y), DropKind::Pane),
@@ -672,6 +661,191 @@ fn a_side_the_pane_does_not_fit_falls_back_to_a_swap() {
             .drop_hover(WIN, px(ra.x + 2.0, ra.y + ra.h / 2.0), DropKind::Pane),
         Some(DropAt::Pane(a.pane, Zone::Center))
     );
+}
+
+/// 在 `rect`（pane）的抓手上按下左键。
+#[cfg(target_os = "macos")]
+fn press_handle(h: &mut Offscreen, rect: Rect) {
+    h.app
+        .pointer_moved(WIN, px(rect.x + rect.w / 2.0, rect.y + 2.0));
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+}
+
+#[cfg(target_os = "macos")]
+fn release(h: &mut Offscreen) {
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+}
+
+/// 按着抓手在窗口里拖：没过阈值什么也不画；过了以后画落点，松手照着做（同一个 tab 里重排），
+/// 不发 BEGIN_PANE_DRAG、不开系统拖动、不报给程序。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_pane_dragged_by_its_handle_rearranges_in_the_window() {
+    let (mut h, a, b, ra, rb) = stacked_panes();
+    for fake in [&a, &b] {
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Motion;
+    }
+    let hint = |app: &Session| ws(app).drop_hint.map(|h| h.mark);
+    press_handle(&mut h, rb);
+    // 按下之前的悬停照常报给程序；从按下起不报。
+    for fake in [&a, &b] {
+        fake.calls.lock().unwrap().clear();
+    }
+    let start = (rb.x + rb.w / 2.0, rb.y + 2.0);
+    h.app.pointer_moved(WIN, px(start.0 + 3.0, start.1));
+    assert_eq!(hint(&h.app), None, "below the threshold");
+    let left = (ra.x + 2.0, ra.y + ra.h / 2.0);
+    h.app.pointer_moved(WIN, px(left.0, left.1));
+    let edge = Zone::Edge(SplitDir::Left);
+    assert_eq!(hint(&h.app), Some(DropMark::Pane(a.pane, edge)));
+    assert_eq!(ws(&h.app).handle, None, "no handle while dragging");
+    h.app.render(WIN);
+    let drawn = h.app.windows.view(WIN).unwrap().drop_drawn.clone();
+    assert_eq!(
+        drawn.map(|(area, swap, _)| (area, swap)),
+        Some((crate::drop_zone::area(ra, edge), None))
+    );
+    release(&mut h);
+    assert_eq!(h.app.panes.tree(a.tab).unwrap().panes(), [b.pane, a.pane]);
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+    assert_eq!(hint(&h.app), None);
+    assert!(ws(&h.app).pane_drag.is_none());
+    assert!(h.app.system_drag.is_none());
+    let seen = effects(&mut h.app);
+    assert!(
+        !seen.iter().any(|e| e.contains("BeginPaneDrag")),
+        "{seen:?}"
+    );
+    for fake in [&a, &b] {
+        let calls = fake.calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, crate::fake_core::Call::Mouse(_))),
+            "{calls:?}"
+        );
+    }
+}
+
+/// 拖到 tab 条上：让出一格，被拖的 pane 画成跟着指针的 tab；松手拆成那一格的新 tab。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_pane_dragged_onto_its_strip_becomes_a_tab() {
+    let (mut h, a, b, _, rb) = stacked_panes();
+    press_handle(&mut h, rb);
+    let (x, y) = center(slotted(&h.app, WIN).tabs[1].tab);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert_eq!(ws(&h.app).drop_hint.map(|h| h.mark), Some(DropMark::Gap(1)));
+    let title = h.app.panes.get(b.pane).unwrap().title.clone();
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!(model.floating.map(|(item, _)| item.title), Some(title));
+    release(&mut h);
+    let tabs = h.tabs(WIN);
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0], a.tab);
+    assert_eq!(h.app.panes.tab_of(b.pane), Some(tabs[1]));
+    assert_eq!(h.app.active_tab(WIN), Some(tabs[1]));
+}
+
+/// Esc 取消窗口里的拖动：预览清掉，之后直到松开都不再跟着指针，松开什么也不做。没拖起来的按下
+/// 松开也什么都不做。
+#[test]
+#[cfg(target_os = "macos")]
+fn escape_cancels_a_pane_drag() {
+    let (mut h, a, b, ra, rb) = stacked_panes();
+    let before = h.app.panes.tree(a.tab).unwrap().clone();
+    press_handle(&mut h, rb);
+    release(&mut h);
+    assert_eq!(h.app.panes.tree(a.tab).unwrap(), &before, "a click");
+    press_handle(&mut h, rb);
+    let mid = center(ra);
+    h.app.pointer_moved(WIN, px(mid.0, mid.1));
+    assert!(ws(&h.app).drop_hint.is_some());
+    let mut esc = plain_key('x');
+    esc.event.logical = kelp_core::Key::Named(kelp_core::NamedKey::Escape);
+    h.app.key(WIN, esc);
+    assert_eq!(ws(&h.app).drop_hint, None);
+    h.app.pointer_moved(WIN, px(mid.0 + 5.0, mid.1));
+    assert_eq!(ws(&h.app).drop_hint, None, "cancelled until the release");
+    release(&mut h);
+    assert_eq!(h.app.panes.tree(a.tab).unwrap(), &before);
+    let calls = b.calls.lock().unwrap();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, crate::fake_core::Call::Key(_))),
+        "Esc is not typed: {calls:?}"
+    );
+}
+
+/// 拖到一半窗口失焦（可能收不到松开）：手势结束，预览清掉，之后的松开什么也不做。
+#[test]
+#[cfg(target_os = "macos")]
+fn losing_focus_ends_a_pane_drag() {
+    let (mut h, a, _, ra, rb) = stacked_panes();
+    let before = h.app.panes.tree(a.tab).unwrap().clone();
+    press_handle(&mut h, rb);
+    let left = (ra.x + 2.0, ra.y + ra.h / 2.0);
+    h.app.pointer_moved(WIN, px(left.0, left.1));
+    assert!(ws(&h.app).drop_hint.is_some());
+    h.app.focus_changed(WIN, false);
+    assert_eq!(ws(&h.app).drop_hint, None);
+    assert!(ws(&h.app).pane_drag.is_none());
+    release(&mut h);
+    assert_eq!(h.app.panes.tree(a.tab).unwrap(), &before);
+}
+
+/// 越过 view 的边超过 TEAR：发一次 BEGIN_PANE_DRAG（pane、它现在的矩形、标题），清掉窗口里的
+/// 预览，改记系统拖动；刚好 TEAR 时还不算。之后再动不再发。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_pane_dragged_out_of_the_view_starts_a_system_drag() {
+    let (mut h, _, b, _, rb) = stacked_panes();
+    press_handle(&mut h, rb);
+    let x = rb.x + rb.w / 2.0;
+    h.app.pointer_moved(WIN, px(x, rb.y + 10.0));
+    drain(&mut h.app, |_| {});
+    let drags = |app: &mut Session| {
+        let mut out = Vec::new();
+        drain(app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::BeginPaneDrag { pane, rect, title }) = effect {
+                out.push((pane, rect, title));
+            }
+        });
+        out
+    };
+    h.app.pointer_moved(WIN, px(x, -TEAR));
+    assert_eq!(drags(&mut h.app), [], "exactly TEAR above the view");
+    assert!(
+        ws(&h.app).drop_hint.is_some(),
+        "the strip or a pane under it"
+    );
+    h.app.pointer_moved(WIN, px(x, -TEAR - 1.0));
+    let title = crate::tabbar::display_title(&h.app.panes.get(b.pane).unwrap().title);
+    assert_eq!(drags(&mut h.app), [(b.pane, rb, title)]);
+    assert_eq!(ws(&h.app).drop_hint, None);
+    assert!(ws(&h.app).pane_drag.is_none());
+    assert_eq!(
+        h.app.system_drag.map(|d| d.item),
+        Some(Dragged::Pane(b.pane))
+    );
+    h.app.pointer_moved(WIN, px(x, -80.0));
+    assert_eq!(drags(&mut h.app), [], "once per press");
+    let view = h.app.windows.view(WIN).unwrap().renderer.window_rect();
+    for at in [
+        (view.w + TEAR + 1.0, rb.y),
+        (-TEAR - 1.0, rb.y),
+        (x, view.h + TEAR + 1.0),
+    ] {
+        release(&mut h);
+        h.app.drag_end(WIN);
+        press_handle(&mut h, rb);
+        h.app.pointer_moved(WIN, px(x, rb.y + 10.0));
+        h.app.pointer_moved(WIN, px(at.0, at.1));
+        assert_eq!(drags(&mut h.app).len(), 1, "{at:?}");
+    }
 }
 
 /// 漏调了 drag_end：源窗口下一次按下时 Rust 自己收尾（收起、空位），别的窗口里的按下不算。

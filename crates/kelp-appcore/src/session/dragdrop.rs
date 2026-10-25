@@ -67,6 +67,70 @@ pub enum DropAt {
     Pane(PaneId, Zone),
 }
 
+/// 在 pane 的抓手上按下（kelp.h 的 BEGIN_PANE_DRAG）。拖过 [`crate::tabdrag::THRESHOLD`] 以后由
+/// Rust 在窗口里处理：落点和系统拖动一样按 [`Session::drop_at`] 算、画预览，松手时照着做
+/// （同一个 tab 里重排，拖到 tab 条上拆成新 tab）；Esc 取消。指针越过 view 的边超过
+/// [`crate::tabdrag::TEAR`] 时发 BEGIN_PANE_DRAG，改走系统的拖动会话。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PaneDrag {
+    pub(super) pane: PaneId,
+    press: (f32, f32),
+    pointer: (f32, f32),
+    dragging: bool,
+    /// 按了 Esc：手势还没结束（鼠标还按着），但已经不算拖动。
+    cancelled: bool,
+}
+
+impl PaneDrag {
+    fn press(pane: PaneId, at: (f32, f32)) -> Self {
+        PaneDrag {
+            pane,
+            press: at,
+            pointer: at,
+            dragging: false,
+            cancelled: false,
+        }
+    }
+
+    /// 指针移动了。返回这次移动是不是归拖动管：已经在拖、这一下开始拖，或者被 Esc 取消了但鼠标
+    /// 还没松开（取消只在拖起来以后才有）。
+    fn moved(&mut self, at: (f32, f32)) -> bool {
+        self.pointer = at;
+        if !self.dragging {
+            let (dx, dy) = (at.0 - self.press.0, at.1 - self.press.1);
+            self.dragging = dx.hypot(dy) >= crate::tabdrag::THRESHOLD;
+        }
+        self.dragging
+    }
+
+    pub(super) fn dragging(&self) -> bool {
+        self.dragging && !self.cancelled
+    }
+
+    /// 拖出了窗口：在拖，指针越过 `view`（整个 view，逻辑 pt）的哪条边超过 TEAR。不到 TEAR 的
+    /// 过冲还算在窗口里，和拖 tab 一样。
+    fn torn(&self, view: Rect) -> bool {
+        use crate::tabdrag::TEAR;
+        let (x, y) = self.pointer;
+        self.dragging()
+            && (x < view.x - TEAR
+                || x > view.x + view.w + TEAR
+                || y < view.y - TEAR
+                || y > view.y + view.h + TEAR)
+    }
+}
+
+/// 正在拖进一个窗口的东西：那个窗口里拖着的 pane（`pane_drag`），或者系统拖动会话拖的。
+pub(super) fn dragged_in(
+    pane_drag: Option<PaneDrag>,
+    system: Option<SystemDrag>,
+) -> Option<Dragged> {
+    match pane_drag.filter(PaneDrag::dragging) {
+        Some(drag) => Some(Dragged::Pane(drag.pane)),
+        None => system.map(|d| d.item),
+    }
+}
+
 impl Session {
     /// 拖动中指针在 `win` 上（`kelp_window_drop_hover`），`pos` 是物理像素。返回松在这里会落在
     /// 哪（[`Session::drop_at`]），None 是不收。窗口正在关、挂着 sheet、`kind` 和正在拖的东西
@@ -82,12 +146,17 @@ impl Session {
             self.drop_exit(win);
             return None;
         };
+        self.hint_drop(win, at, drag.item)
+    }
+
+    /// 指针在 `at`（逻辑 pt）：先按时间自动滚动 tab 栏，再按滚过以后的位置算落点，换掉 `win` 的
+    /// 提示。落点变了才重画；tab 条上被拖的东西跟着指针画，指针动了就重画。
+    fn hint_drop(&mut self, win: WindowId, at: (f32, f32), item: Dragged) -> Option<DropAt> {
         self.sync_tab_scroll(win);
         self.edge_scroll(win, Some(at), Instant::now());
-        let target = self.drop_at(win, at, drag.item);
+        let target = self.drop_at(win, at, item);
         let ws = self.windows.get_mut(win)?;
         let hint = target.map(|(_, mark)| DropHint { at, mark });
-        // 落点变了才重画。tab 条上被拖的东西跟着指针画，指针动了就重画。
         let follows = matches!(target, Some((DropAt::Slot(_), _)));
         let changed = ws.drop_hint.map(|h| h.mark) != hint.map(|h| h.mark)
             || (follows && ws.drop_hint.map(|h| h.at) != Some(at));
@@ -151,7 +220,12 @@ impl Session {
             return false;
         };
         self.drop_exit(win);
-        match (drag.item, target) {
+        self.drop_onto(win, drag.item, target)
+    }
+
+    /// 把 `item` 放到 `win` 的 `target` 上（[`Session::drop_perform`]、窗口里拖 pane 松手）。
+    fn drop_onto(&mut self, win: WindowId, item: Dragged, target: DropAt) -> bool {
+        match (item, target) {
             (Dragged::Tab(tab), DropAt::Slot(index)) => {
                 self.tab_move_to_window(win, tab, index);
                 true
@@ -212,6 +286,93 @@ impl Session {
         }
         self.pane_focus_changed(tab, previous);
         self.panes_relaid(win);
+        true
+    }
+
+    /// 在 `pane` 的抓手上按下，指针在 `at`（逻辑 pt）：记下来，过了阈值才算拖（[`PaneDrag`]）。
+    pub(super) fn press_pane_handle(&mut self, win: WindowId, pane: PaneId, at: (f32, f32)) {
+        if let Some(ws) = self.windows.get_mut(win) {
+            ws.pane_drag = Some(PaneDrag::press(pane, at));
+        }
+    }
+
+    /// 按着抓手移动，指针在 `at`（逻辑 pt）。返回这次移动归不归拖动管，归的话 app 不再拿它更新
+    /// 悬停、选区。拖出了窗口就发 BEGIN_PANE_DRAG（[`Session::tear_pane`]），不然更新预览。
+    pub(super) fn pane_drag_moved(&mut self, win: WindowId, at: (f32, f32)) -> bool {
+        let Some(drag) = self.windows.get_mut(win).and_then(|ws| {
+            let drag = ws.pane_drag.as_mut()?;
+            drag.moved(at).then_some(*drag)
+        }) else {
+            return false;
+        };
+        if drag.dragging() && !self.tear_pane(win) {
+            self.hint_drop(win, at, Dragged::Pane(drag.pane));
+        }
+        true
+    }
+
+    /// 窗口里拖着的 pane 越过了 view 的边（[`PaneDrag::torn`]）：结束窗口里的拖动、清掉预览，记下
+    /// 系统拖动，发 BEGIN_PANE_DRAG（pane 现在的矩形、标题）。pane 留在原位，直到会话结束。没拖
+    /// 出去返回 false。
+    fn tear_pane(&mut self, win: WindowId) -> bool {
+        let Some(ws) = self.windows.get(win) else {
+            return false;
+        };
+        let (Some(drag), Some(w)) = (ws.pane_drag, ws.view.as_ref()) else {
+            return false;
+        };
+        if !drag.torn(w.renderer.window_rect()) {
+            return false;
+        }
+        let pane = drag.pane;
+        let Some(rect) = self.active_layout(win).rect_of(pane) else {
+            return false;
+        };
+        let title = self
+            .panes
+            .get(pane)
+            .map(|p| crate::tabbar::display_title(&p.title))
+            .unwrap_or_default();
+        if let Some(ws) = self.windows.get_mut(win) {
+            ws.pane_drag = None;
+        }
+        self.drop_exit(win);
+        self.start_system_drag(win, Dragged::Pane(pane));
+        self.effects
+            .push_window(win, WindowEffect::BeginPaneDrag { pane, rect, title });
+        true
+    }
+
+    /// 松开鼠标，结束抓手上的按下：拖过了阈值就按松手的地方放（[`Session::drop_at`]），落在不收
+    /// 的地方、没拖起来、Esc 取消过时什么也不做。
+    pub(super) fn end_pane_drag(&mut self, win: WindowId) {
+        let Some(drag) = self.windows.get_mut(win).and_then(|ws| ws.pane_drag.take()) else {
+            return;
+        };
+        let target = drag
+            .dragging()
+            .then(|| self.drop_at(win, drag.pointer, Dragged::Pane(drag.pane)))
+            .flatten();
+        self.drop_exit(win);
+        // 不按松手的位置补一次悬停：开了鼠标上报的程序会收到一次指针没动过的移动。下一帧按新布局
+        // 重算抓手（refresh_handle），下一次移动更新别的。
+        if let Some((target, _)) = target {
+            self.drop_onto(win, Dragged::Pane(drag.pane), target);
+        }
+    }
+
+    /// 按 Esc：窗口里拖着的 pane 取消拖动，清掉预览，直到松开都不再跟着指针。没在拖时返回 false。
+    pub(super) fn cancel_pane_drag(&mut self, win: WindowId) -> bool {
+        let Some(drag) = self
+            .windows
+            .get_mut(win)
+            .and_then(|ws| ws.pane_drag.as_mut())
+            .filter(|d| d.dragging())
+        else {
+            return false;
+        };
+        drag.cancelled = true;
+        self.drop_exit(win);
         true
     }
 

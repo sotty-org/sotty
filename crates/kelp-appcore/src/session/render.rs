@@ -276,7 +276,7 @@ impl Session {
         // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
         let drop = match ws.drop_hint.map(|h| h.mark) {
             Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
-                let swap_with = match (zone, self.system_drag.map(|d| d.item)) {
+                let swap_with = match (zone, dragged_in(ws.pane_drag, self.system_drag)) {
                     (crate::drop_zone::Zone::Center, Some(Dragged::Pane(pane))) => {
                         w.split_layout.rect_of(pane)
                     }

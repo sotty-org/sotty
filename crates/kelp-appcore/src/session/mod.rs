@@ -436,7 +436,10 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
-    /// 拖放经过这个窗口时让出的空位或画的框（[`Session::drop_hover`]）。
+    /// 在 pane 的抓手上按下了鼠标：拖过阈值以后在窗口里预览、松手时重排，拖出窗口改走系统的拖动
+    /// 会话（[`PaneDrag`]）。
+    pane_drag: Option<PaneDrag>,
+    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]、[`PaneDrag`]）。
     drop_hint: Option<DropHint>,
     /// tab 栏的让位、收起动画，记着上一帧每个 tab 画在哪。
     tab_slide: crate::tab_slide::TabSlide,
@@ -497,6 +500,7 @@ impl WindowState {
             pressed_close: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
+            pane_drag: None,
             drop_hint: None,
             tab_slide: Default::default(),
             edge_scroll: None,
