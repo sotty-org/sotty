@@ -62,6 +62,11 @@ use crate::view_text::ViewText;
 
 #[derive(Debug)]
 pub enum MainMsg {
+    /// 拖动缩略图的后台任务画完了（[`crate::thumbnail::Thumbnailer::start`]），画不出来时为 None。
+    Thumbnail {
+        job: u64,
+        thumb: Option<crate::thumbnail::Thumbnail>,
+    },
     /// 某个 pane 的内核有新内容，PTY 线程已经用 [`WakeupGate`] 合并过（§1.3）。
     Wakeup(PaneId),
     /// 一批内核事件（不含 Damage），PTY 线程放锁后发出。
@@ -812,6 +817,9 @@ pub struct Session {
     system_drag: Option<SystemDrag>,
     /// 被拖的 tab 或 pane 的缩略图（拖动图像），过了阈值就在后台画，拖出窗口时取。
     thumbs: crate::thumbnail::Thumbnailer<Dragged>,
+    /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
+    #[cfg(test)]
+    thumb_hold: Option<mpsc::Receiver<()>>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -989,6 +997,8 @@ impl Session {
             context_target: None,
             system_drag: None,
             thumbs: Default::default(),
+            #[cfg(test)]
+            thumb_hold: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]

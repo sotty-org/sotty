@@ -179,6 +179,7 @@ impl Session {
             }
             MainMsg::ConfigChanged => self.reload_debounce.poke(Instant::now()),
             MainMsg::SettingsFailed(reason) => self.settings_failed(&reason),
+            MainMsg::Thumbnail { job, thumb } => self.thumbnail_arrived(job, thumb),
             MainMsg::ConfigProblems(generation, report) => {
                 self.finish_problems(generation, report);
             }
