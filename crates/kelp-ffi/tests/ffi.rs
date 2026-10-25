@@ -891,7 +891,8 @@ esac
         drop((layer, layer2));
     }
 
-    /// 4a-6：拖 pane 的抓手发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），松在别的窗口的
+    /// 4a-6：按着 pane 的抓手拖出 view 24 pt 以上才发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），
+    /// 在 view 里拖不发；松在别的窗口的
     /// tab 栏上时 kelp_window_drop_perform 把 pane 拆成那里的 tab；没在拖时它什么也不做。
     fn panes_move_into_tabs_through_the_c_abi(env: &Env) {
         const A: usize = 0x6A;
@@ -935,8 +936,15 @@ esac
             assert_eq!(cursors, [CURSOR_OPEN_HAND], "{seen:?}");
             unsafe {
                 kelp_window_mouse_button(win_a, MOUSE_PRESS, 0, 0, x, 34.0, 1);
-                kelp_window_mouse_move(win_a, x, -40.0, 1);
+                kelp_window_mouse_move(win_a, x, 100.0, 1);
+                kelp_window_mouse_move(win_a, x, -20.0, 1);
             }
+            let seen = take_seen();
+            assert!(
+                seen.iter().all(|s| s.pane_drag.is_none()),
+                "still in the view: {seen:?}"
+            );
+            unsafe { kelp_window_mouse_move(win_a, x, -40.0, 1) };
             let seen = take_seen();
             let drags: Vec<_> = seen.iter().filter_map(|s| s.pane_drag.clone()).collect();
             assert_eq!(drags.len(), 1, "{seen:?}");

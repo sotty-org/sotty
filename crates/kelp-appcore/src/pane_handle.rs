@@ -1,10 +1,10 @@
 //! pane 的抓手（macos-shell.md 4a-6）：分屏时指针靠近 pane 的顶边，顶边中间出现一个横向的小
-//! 胶囊，按住它能把 pane 拖到 tab 栏或侧栏上，拆成新 tab（拖动由前端做，见 kelp.h 的
+//! 胶囊，按住它能拖 pane：窗口里由 Rust 处理（同一个 tab 里重排、拖到 tab 条上拆成新 tab，见
+//! `session/dragdrop.rs` 的 `PaneDrag`），拖出窗口才交给前端的拖动会话（kelp.h 的
 //! BEGIN_PANE_DRAG）。在终端区按下拖动本来是选文字，所以要另一个起点；修饰键拖看不出来，
 //! ⌥ 拖又已经是矩形选择。
 //!
-//! 只在原生 tab 栏时有、只在看得到两个以上 pane 时显示（放大时只看得到一个，没有别的 pane
-//! 可拆）。胶囊整个在 pane 的 6 pt 边距里，不压文字。这里只有纯计算和绘制命令，app 负责接线。
+//! 只在看得到两个以上 pane 时显示（放大时只看得到一个，没有别的 pane 可拆），拖着的时候不显示。胶囊整个在 pane 的 6 pt 边距里，不压文字。这里只有纯计算和绘制命令，app 负责接线。
 
 use kelp_render::theme::UiColors;
 use kelp_render::ui::{Rect, RectStyle, Rgba, UiList};

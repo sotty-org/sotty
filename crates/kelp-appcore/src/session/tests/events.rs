@@ -2087,41 +2087,37 @@ fn no_handle_without_a_second_visible_pane() {
     assert_eq!(ws_mut(&mut h.app).handle, None);
 }
 
-/// 在抓手上按下：发 BEGIN_PANE_DRAG（pane、整个 pane 的矩形、标题），不开始选区、不切焦点、
-/// 不拖分隔线。命中区往上伸进分隔线的那一段也归抓手；40 pt 以外照常拖分隔线。
+/// 在抓手上按下：记下按下的 pane（拖的手势在 dragdrop 的测试里），还不发 BEGIN_PANE_DRAG；不开始
+/// 选区、不切焦点、不拖分隔线。命中区往上伸进分隔线的那一段也归抓手；40 pt 以外照常拖分隔线。
 #[test]
 #[cfg(target_os = "macos")]
-fn pressing_the_handle_starts_a_pane_drag() {
+fn pressing_the_handle_starts_a_pane_gesture() {
     let (mut h, a, b, ra, rb) = stacked_panes();
     let mid = rb.x + rb.w / 2.0;
+    let pressed = |app: &mut Session| ws_mut(app).pane_drag.map(|d| d.pane);
+    let left = Some(kelp_core::MouseButton::Left);
     // 焦点在 b；按 a 的抓手，焦点不动。
     h.app.pointer_moved(WIN, px(mid, ra.y + 1.0));
     drain(&mut h.app, |_| {});
-    h.app
-        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
-    let mut drags = Vec::new();
-    drain(&mut h.app, |effect| {
-        if let Effect::Window(WIN, WindowEffect::BeginPaneDrag { pane, rect, title }) = effect {
-            drags.push((pane, rect, title));
-        }
-    });
-    assert_eq!(drags.len(), 1);
-    assert_eq!((drags[0].0, drags[0].1), (a.pane, ra));
-    assert_eq!(
-        drags[0].2,
-        crate::tabbar::display_title(&h.app.panes.get(a.pane).unwrap().title)
+    h.app.mouse_button(WIN, left, true, Some(1));
+    assert_eq!(pressed(&mut h.app), Some(a.pane));
+    let seen = effects(&mut h.app);
+    assert!(
+        !seen.iter().any(|e| e.contains("BeginPaneDrag")),
+        "{seen:?}"
     );
     assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
     assert!(ws_mut(&mut h.app).mouse.idle(), "no selection started");
+    h.app.mouse_button(WIN, left, false, Some(1));
+    assert_eq!(pressed(&mut h.app), None);
 
     // b 的顶边往上 2 pt 在分隔线上，中间 40 pt 归抓手。
     h.app.pointer_moved(WIN, px(mid, rb.y - 2.0));
     assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
-    h.app
-        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+    h.app.mouse_button(WIN, left, true, Some(1));
     assert!(ws_mut(&mut h.app).split_drag.is_none());
-    let seen = effects(&mut h.app);
-    assert!(seen.iter().any(|e| e.contains("BeginPaneDrag")), "{seen:?}");
+    assert_eq!(pressed(&mut h.app), Some(b.pane));
+    h.app.mouse_button(WIN, left, false, Some(1));
 
     // 40 pt 以外：抓手还显示着，但按下去拖的是分隔线。
     h.app.pointer_moved(WIN, px(rb.x + 10.0, rb.y - 2.0));
@@ -2149,18 +2145,13 @@ fn the_handle_takes_plain_left_presses_only() {
     h.app.set_modifiers(kelp_core::Modifiers::CTRL);
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-    let seen = effects(&mut h.app);
-    assert!(
-        !seen.iter().any(|e| e.contains("BeginPaneDrag")),
-        "{seen:?}"
-    );
+    assert!(ws_mut(&mut h.app).pane_drag.is_none());
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
     h.app.set_modifiers(kelp_core::Modifiers::empty());
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-    let seen = effects(&mut h.app);
-    assert!(seen.iter().any(|e| e.contains("BeginPaneDrag")), "{seen:?}");
+    assert!(ws_mut(&mut h.app).pane_drag.is_some());
     assert!(format!("{:?}", ws_mut(&mut h.app).clicks).contains("None"));
 }
 
@@ -2175,11 +2166,7 @@ fn zooming_under_a_still_pointer_drops_the_handle() {
     h.app.perform(WIN, Action::ZoomPane);
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
-    let seen = effects(&mut h.app);
-    assert!(
-        !seen.iter().any(|e| e.contains("BeginPaneDrag")),
-        "{seen:?}"
-    );
+    assert!(ws_mut(&mut h.app).pane_drag.is_none());
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, Some(1));
     drain(&mut h.app, |_| {});
