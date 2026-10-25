@@ -184,10 +184,12 @@ final class TabDragTests: XCTestCase {
                 windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                 pressure: 1))
         let top = view.topLeft(pointer)
+        // 抓在 tab 左边 1/4、上边 1/4：两个方向都不在正中，锚点换了哪一维都看得出来。
         controller.beginTabDrag(
-            TabDrag.Start(tab: 5, rect: CGRect(x: top.x - 30, y: top.y - 14, width: 120, height: 28), title: "t"))
+            TabDrag.Start(tab: 5, rect: CGRect(x: top.x - 30, y: top.y - 7, width: 120, height: 28), title: "t"))
         let before = try XCTUnwrap(controller.dragImage)
         XCTAssertEqual(before.image.size.height, 28, "the title image first")
+        XCTAssertEqual(before.anchor, CGPoint(x: 0.25, y: 0.75))
         func grab(_ frame: NSRect) -> CGPoint {
             CGPoint(x: (pointer.x - frame.minX) / frame.width, y: (pointer.y - frame.minY) / frame.height)
         }
