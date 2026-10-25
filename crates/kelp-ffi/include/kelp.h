@@ -38,7 +38,8 @@
  * ABI 20 也没守"只追加"（拖放的阶段 B1，同样的理由）：kelp_tab_move_to_window、
  * kelp_pane_move_to_tab 删了，松手改由 kelp_window_drop_perform 按落点决定；kelp_window_drop_hover
  * 的返回值从格子号改成 KELP_DROP_ACCEPT 等标志位；kelp_pane_drag_s、kelp_tab_drag_s 在末尾加了缩略图
- * （size 56 变成 80）；BEGIN_PANE_DRAG 从"在抓手上按下"改成"拖出窗口"才发。
+ * （size 56 变成 80）；BEGIN_PANE_DRAG 从"在抓手上按下"改成"拖出窗口"才发；加了效果 DRAG_IMAGE（34）和
+ * kelp_drag_image_s。
  */
 
 #ifndef KELP_H
@@ -275,6 +276,15 @@ typedef enum {
      * file."，文案是 view 的 labels），不然调 kelp_app_settings_failed(app, reason) 交回 Rust，
      * 弹在终端窗口上。效果回调里可以调它。 */
     KELP_EFFECT_SETTINGS_FAILED = 33,
+    /* 窗口：拖动图像画好了，换掉系统拖动会话的图像。data.drag_image 是指针（见 kelp_drag_image_s），
+     * 它指的结构和 thumb 只在这次回调期间有效。只发给开会话的源窗口。
+     * 什么时候发：BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 发出时缩略图还没画好（thumb 是 NULL），之后在后台
+     * 画好了就发，同一次拖动最多一次；BEGIN_* 已经带了图的不发。拖动会话已经结束（源窗口调过
+     * kelp_window_drag_end）、窗口已经 free、画不出来（GPU 丢了）时不发。画好以后经主线程队列回来，
+     * 在之后的某次 kelp_app_tick 里发（wakeup 唤醒），不在拖动的 mouse 事件里。
+     * kind 和 id 对得上正在拖的东西时，Swift 换掉会话里那个 NSDraggingItem 的图像；指针在 tab 条上、
+     * 图像藏着（KELP_DROP_HIDE_IMAGE）时先存着，放回图像时用新图。对不上时不管。 */
+    KELP_EFFECT_DRAG_IMAGE = 34,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -377,8 +387,9 @@ typedef struct {
     /* 拖动图像：被拖内容的缩略图（拖 pane 是这个 pane，拖 tab 是 tab 里的所有 pane），开始拖的那一刻
      * 的画面。像素按 R、G、B、A 四个字节排，sRGB（和窗口 layer 同一个颜色空间 kCGColorSpaceSRGB，
      * kelp-render 的 gpu/layer.rs 设的），不透明，alpha 恒为 255：Swift 用 kCGImageAlphaNoneSkipLast
-     * 建 CGImage，圆角、阴影在 Swift 里加。内存归 Rust，只在这次回调期间有效，要留就拷一份。画不出来
-     * （发效果时等了 16 ms 还没画好、GPU 丢了）时为 NULL，下面三个数是 0，Swift 用 title 画标题图。 */
+     * 建 CGImage，圆角、阴影在 Swift 里加。内存归 Rust，只在这次回调期间有效，要留就拷一份。发效果时
+     * 还没画好、或者画不出来（GPU 丢了）时为 NULL，下面三个数是 0，Swift 先用 title 画标题图；还没画好
+     * 的，画好以后经 KELP_EFFECT_DRAG_IMAGE 补发。Rust 不为它等。 */
     const uint8_t *thumb;
     uint32_t thumb_w;      /* 物理像素。长边约 200 pt 乘窗口的 backingScale */
     uint32_t thumb_h;      /* 物理像素 */
@@ -399,6 +410,18 @@ typedef struct {
     uint32_t thumb_h;
     uint32_t thumb_stride;
 } kelp_tab_drag_s;
+
+/* DRAG_IMAGE 的数据。 */
+/* kelp_drag_image_s: size 32, align 8; id 0, thumb 8, thumb_w 16, thumb_h 20, thumb_stride 24, kind 28 */
+typedef struct {
+    uint64_t id;           /* kind 是 KELP_DROP_TAB 时是 tab 的编号，KELP_DROP_PANE 时是 pane 的编号，同
+                            * BEGIN_TAB_DRAG、BEGIN_PANE_DRAG */
+    const uint8_t *thumb;  /* 格式同 kelp_pane_drag_s 的 thumb，不为 NULL */
+    uint32_t thumb_w;      /* 物理像素 */
+    uint32_t thumb_h;      /* 物理像素 */
+    uint32_t thumb_stride; /* 一行的字节数，>= thumb_w * 4 */
+    uint8_t kind;          /* KELP_DROP_TAB 或 KELP_DROP_PANE（定义在后面拖放那一节） */
+} kelp_drag_image_s;
 
 typedef enum {
     KELP_AGENT_NOTIFY_BLOCKED = 0, /* 在等用户：权限确认、提问 */
@@ -434,6 +457,7 @@ typedef struct {
         const kelp_pane_drag_s *pane_drag; /* 只在这次回调期间有效 */
         kelp_agent_notify_s agent_notify;
         const kelp_tab_drag_s *tab_drag; /* 只在这次回调期间有效 */
+        const kelp_drag_image_s *drag_image; /* 只在这次回调期间有效 */
     } data;
 } kelp_effect_s;
 

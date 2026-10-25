@@ -121,6 +121,18 @@ pub struct KelpTabDrag {
     pub thumb_stride: u32,
 }
 
+/// `kelp_drag_image_s`：DRAG_IMAGE 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpDragImage {
+    pub id: u64,
+    pub thumb: *const u8,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub thumb_stride: u32,
+    pub kind: u8,
+}
+
 /// `kelp_agent_notify_s`：AGENT_NOTIFY 的数据。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +162,7 @@ pub union EffectData {
     pub pane_drag: *const KelpPaneDrag,
     pub agent_notify: KelpAgentNotify,
     pub tab_drag: *const KelpTabDrag,
+    pub drag_image: *const KelpDragImage,
 }
 
 impl EffectData {
@@ -198,6 +211,7 @@ pub const EFFECT_BEGIN_PANE_DRAG: u32 = 30;
 pub const EFFECT_AGENT_NOTIFY: u32 = 31;
 pub const EFFECT_BEGIN_TAB_DRAG: u32 = 32;
 pub const EFFECT_SETTINGS_FAILED: u32 = 33;
+pub const EFFECT_DRAG_IMAGE: u32 = 34;
 
 pub const AGENT_NOTIFY_BLOCKED: u8 = 0;
 pub const AGENT_NOTIFY_DONE: u8 = 1;
@@ -396,6 +410,8 @@ pub(crate) mod tests {
         *const KelpPaneDrag => "const kelp_pane_drag_s *",
         KelpTabDrag => "kelp_tab_drag_s",
         *const KelpTabDrag => "const kelp_tab_drag_s *",
+        KelpDragImage => "kelp_drag_image_s",
+        *const KelpDragImage => "const kelp_drag_image_s *",
         KelpAgentNotify => "kelp_agent_notify_s",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
@@ -522,6 +538,18 @@ pub(crate) mod tests {
                 ]
             ),
             layout!(
+                "kelp_drag_image_s",
+                KelpDragImage,
+                [
+                    id: u64,
+                    thumb: *const u8,
+                    thumb_w: u32,
+                    thumb_h: u32,
+                    thumb_stride: u32,
+                    kind: u8,
+                ]
+            ),
+            layout!(
                 "kelp_agent_notify_s",
                 KelpAgentNotify,
                 [tab: u64, kind: u8, title: KelpString]
@@ -611,6 +639,7 @@ pub(crate) mod tests {
             pane_drag: *const KelpPaneDrag,
             agent_notify: KelpAgentNotify,
             tab_drag: *const KelpTabDrag,
+            drag_image: *const KelpDragImage,
         ]
     }
 
@@ -692,6 +721,7 @@ pub(crate) mod tests {
             c("KELP_EFFECT_AGENT_NOTIFY", EFFECT_AGENT_NOTIFY),
             c("KELP_EFFECT_BEGIN_TAB_DRAG", EFFECT_BEGIN_TAB_DRAG),
             c("KELP_EFFECT_SETTINGS_FAILED", EFFECT_SETTINGS_FAILED),
+            c("KELP_EFFECT_DRAG_IMAGE", EFFECT_DRAG_IMAGE),
             b("KELP_AGENT_NOTIFY_BLOCKED", AGENT_NOTIFY_BLOCKED),
             b("KELP_AGENT_NOTIFY_DONE", AGENT_NOTIFY_DONE),
             b("KELP_DROP_TAB", DROP_TAB),
