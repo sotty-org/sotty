@@ -364,6 +364,10 @@ struct View {
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
     handle_ui: UiList,
+    /// 拖放经过 pane 时的落点预览（`drop_zone`），和上次据以构建它的矩形（要占的地方、换位置时
+    /// 被拖的 pane）和颜色。变了才重建。
+    drop_ui: UiList,
+    drop_drawn: Option<(Rect, Option<Rect>, UiColors)>,
     /// 上一帧活动 tab 的布局（每帧重算，复用分配），和按它生成的分隔线、失焦变暗
     /// （`split_chrome`，每帧重建）。
     split_layout: Layout,
@@ -1427,9 +1431,9 @@ struct TabBarKey {
     collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
-    /// 拖出去的 tab（收起或画淡）和拖放经过时的空位或框。
+    /// 拖出去的 tab（收起或画淡），拖放经过时的空位和指针（被拖的东西跟着指针画）。
     torn: Option<usize>,
-    drop: Option<DropMark>,
+    drop: Option<(usize, (f32, f32))>,
     /// tab 正在滑（[`crate::tab_slide`]）：每一帧都不同，滑完再画一次终点。
     sliding: Option<Instant>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
@@ -1731,8 +1735,8 @@ use self::clipboard::*;
 use self::config_apply::*;
 #[cfg(test)]
 use self::dialogs::*;
-pub use self::dragdrop::DropKind;
 use self::dragdrop::*;
+pub use self::dragdrop::{DropAt, DropKind};
 #[cfg(test)]
 use self::events::*;
 #[cfg(test)]

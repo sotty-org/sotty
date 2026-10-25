@@ -315,6 +315,27 @@ impl Node {
         }
     }
 
+    /// 最深的叶子在第几层（自己是第 0 层）
+    fn depth(&self) -> usize {
+        match self {
+            Node::Leaf(_) => 0,
+            Node::Split { a, b, .. } => 1 + a.depth().max(b.depth()),
+        }
+    }
+
+    /// 叶子 `x`、`y` 互换
+    fn swap(&mut self, x: PaneId, y: PaneId) {
+        match self {
+            Node::Leaf(p) if *p == x => *p = y,
+            Node::Leaf(p) if *p == y => *p = x,
+            Node::Leaf(_) => {}
+            Node::Split { a, b, .. } => {
+                a.swap(x, y);
+                b.swap(x, y);
+            }
+        }
+    }
+
     /// 沿 axis 最少要多长（物理像素）：同方向的 split 两边加起来，另一个方向取大的
     fn min_len(&self, axis: Axis, m: &Metrics) -> f32 {
         match self {
@@ -632,6 +653,108 @@ impl PaneTree {
         }
         self.zoomed = false;
         CloseOutcome::Closed(self.focused)
+    }
+
+    /// 把 `other` 整棵树分进 `target` 的 `dir` 那一边（tab 拖进 pane，kelp.h 的
+    /// kelp_window_drop_perform）：两边各占一半，`other` 里的比例照旧（有 pane 小于 min 时先往回夹，
+    /// 同 [`Node::fit`]），焦点给 `other` 原来的焦点 pane，退出放大。分完以后有 pane 小于 min、
+    /// 嵌套超过 [`MAX_DEPTH`] 层，`target` 不在树里，或者 `other` 里有 pane 已经在这棵树里时什么都
+    /// 不改，把 `other` 交回来
+    pub fn graft(
+        &mut self,
+        target: PaneId,
+        dir: SplitDir,
+        other: PaneTree,
+        p: &LayoutParams,
+    ) -> Result<(), PaneTree> {
+        if other.panes().iter().any(|id| self.contains(*id)) {
+            return Err(other);
+        }
+        match self.root.path_to(target) {
+            Some(path) if path.len() + 1 + other.root.depth() <= MAX_DEPTH => {}
+            _ => return Err(other),
+        }
+        let m = Metrics::new(p);
+        let mut layout = Layout::default();
+        self.root
+            .layout(m.area, DividerId::ROOT, &m, p.scale, &mut layout);
+        let Some(r) = layout.rect_of(target) else {
+            return Err(other);
+        };
+        // 布局是从整像素换算来的，乘回去就是原来的像素
+        let s = p.scale;
+        let px = Px {
+            x: (r.x * s).round(),
+            y: (r.y * s).round(),
+            w: (r.w * s).round(),
+            h: (r.h * s).round(),
+        };
+        let before = self.root.clone();
+        let Some(node) = find_leaf(&mut self.root, target) else {
+            return Err(other);
+        };
+        let (old, new) = (Box::new(Node::Leaf(target)), Box::new(other.root.clone()));
+        let (a, b) = if dir.new_first() {
+            (new, old)
+        } else {
+            (old, new)
+        };
+        *node = Node::Split {
+            axis: dir.axis(),
+            ratio: 0.5,
+            a,
+            b,
+        };
+        node.fit(px, &m);
+        let mut layout = Layout::default();
+        self.root
+            .layout(m.area, DividerId::ROOT, &m, p.scale, &mut layout);
+        let fits = other.panes().iter().chain([&target]).all(|id| {
+            layout.rect_of(*id).is_some_and(|r| {
+                (r.w * p.scale).round() >= m.min.0 && (r.h * p.scale).round() >= m.min.1
+            })
+        });
+        if !fits {
+            self.root = before;
+            return Err(other);
+        }
+        self.focused = other.focused;
+        self.zoomed = false;
+        Ok(())
+    }
+
+    /// 两个 pane 换位置（同一个 tab 里拖到另一个 pane 的中间区）：各自占对方原来的地方，大小
+    /// 不变；焦点还在原来那个 pane 上（跟着它换了位置），退出放大。是同一个、或者有一个不在树里
+    /// 时返回 false
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.root.swap(a, b);
+        self.zoomed = false;
+        true
+    }
+
+    /// 把 `pane` 从原位拿下来（兄弟占满原位，同 [`close`](Self::close)），再分进 `target` 的 `dir`
+    /// 那一边（[`split`](Self::split)），焦点给它，退出放大（同一个 tab 里拖 pane 到另一个 pane
+    /// 的边上）。放不下、`pane` 就是 `target`、有一个不在树里时什么都不改，返回 false
+    pub fn move_to(
+        &mut self,
+        pane: PaneId,
+        target: PaneId,
+        dir: SplitDir,
+        p: &LayoutParams,
+    ) -> bool {
+        if pane == target || !self.contains(pane) || !self.contains(target) {
+            return false;
+        }
+        let before = self.clone();
+        if !matches!(self.close(pane), CloseOutcome::Closed(_)) || !self.split(target, dir, pane, p)
+        {
+            *self = before;
+            return false;
+        }
+        true
     }
 
     /// 切换焦点。焦点真的变了才退出放大（点放大中的 pane 不会退出）。id 不在树里时返回 false
@@ -1561,5 +1684,140 @@ mod tests {
         assert_eq!(l.rect_of(c).unwrap().w, 90.0, "{l:?}");
         assert_eq!(l.rect_of(d).unwrap().w, 90.0, "{l:?}");
         assert_eq!(l.rect_of(a).unwrap().w, 618.0);
+    }
+
+    /// tab 拖进 pane：整棵树分进目标的那一边，各占一半，焦点给挪进来的那棵树原来的焦点 pane，
+    /// 退出放大；左、上那一边是挪进来的树在前。
+    #[test]
+    fn a_tree_grafts_onto_one_side_of_a_pane() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (x, y) = (ids.alloc(), ids.alloc());
+        let mut t = PaneTree::new(x);
+        let (mut other, [a, b, c, d]) = grid(&mut ids, &p);
+        other.focus(d);
+        t.toggle_zoom();
+        assert!(t.graft(x, SplitDir::Left, other.clone(), &p).is_ok());
+        assert_eq!(t.panes(), [a, c, b, d, x]);
+        assert_eq!(t.focused(), d);
+        assert!(!t.zoomed());
+        assert_eq!(rect(&t, &p, x).x, 400.5);
+        assert!(
+            rect(&t, &p, b).x > rect(&t, &p, a).x,
+            "the grafted tree keeps its shape"
+        );
+
+        let mut t = PaneTree::new(x);
+        assert!(t.split(x, SplitDir::Down, y, &p));
+        assert!(t.graft(y, SplitDir::Up, other.clone(), &p).is_ok());
+        assert_eq!(t.panes(), [x, a, c, b, d, y]);
+        // y 只剩 150 pt 高，再往下分一棵 2x2（至少 2×60 + 1）放不下：什么都不改。
+        let before = t.clone();
+        let back = t.graft(y, SplitDir::Down, other.clone(), &p).unwrap_err();
+        assert_eq!(back, other);
+        assert_eq!(t, before);
+        // 已经在树里的 pane、不在树里的目标：不收。
+        assert!(t.graft(x, SplitDir::Right, PaneTree::new(a), &p).is_err());
+        assert!(
+            t.graft(ids.alloc(), SplitDir::Right, PaneTree::new(ids.alloc()), &p)
+                .is_err()
+        );
+        assert_eq!(t, before);
+    }
+
+    /// 挪进来的树里有 pane 被比例压到最小以下时先往回夹：整体放得下就收。
+    #[test]
+    fn a_grafted_tree_is_fitted_before_checking() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (x, a, b) = (ids.alloc(), ids.alloc(), ids.alloc());
+        let mut other = PaneTree::new(a);
+        assert!(other.split(a, SplitDir::Right, b, &p));
+        // 拖到 a 只剩 100 pt 宽；分进 x 的一半（399.5 pt）以后按比例只剩约 50 pt，小于 90。
+        let div = layout(&other, &p).dividers[0].id;
+        assert!(other.drag(div, 100.0, &p));
+        let mut t = PaneTree::new(x);
+        assert!(t.graft(x, SplitDir::Right, other, &p).is_ok());
+        assert!(rect(&t, &p, a).w >= 90.0, "{:?}", rect(&t, &p, a));
+    }
+
+    /// 嫁接超过 MAX_DEPTH 层不收。
+    #[test]
+    fn a_graft_too_deep_is_refused() {
+        // 最小尺寸为 0，只受层数限制（同 split_stops_at_the_maximum_depth）
+        let p = LayoutParams {
+            min: (0.0, 0.0),
+            ..params()
+        };
+        let mut ids = PaneIds::default();
+        let mut deep = PaneTree::new(ids.alloc());
+        for i in 0..MAX_DEPTH - 1 {
+            let dir = if i % 2 == 0 {
+                SplitDir::Right
+            } else {
+                SplitDir::Down
+            };
+            assert!(
+                deep.split(deep.focused(), dir, ids.alloc(), &p),
+                "第 {i} 次"
+            );
+        }
+        let x = ids.alloc();
+        let mut t = PaneTree::new(x);
+        // deep 有 MAX_DEPTH - 1 层，分进去以后最深的在第 MAX_DEPTH 层：正好收。
+        assert!(
+            t.clone()
+                .graft(x, SplitDir::Right, deep.clone(), &p)
+                .is_ok()
+        );
+        let y = ids.alloc();
+        assert!(t.split(x, SplitDir::Right, y, &p));
+        assert!(t.graft(x, SplitDir::Right, deep, &p).is_err());
+    }
+
+    /// 中间区：两个 pane 换位置，大小不变，焦点跟着原来的 pane。
+    #[test]
+    fn two_panes_swap_places() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (mut t, [a, b, c, d]) = grid(&mut ids, &p);
+        t.focus(a);
+        let (ra, rd) = (rect(&t, &p, a), rect(&t, &p, d));
+        t.toggle_zoom();
+        assert!(t.swap(a, d));
+        assert_eq!((rect(&t, &p, a), rect(&t, &p, d)), (rd, ra));
+        assert_eq!(t.focused(), a);
+        assert!(!t.zoomed());
+        assert_eq!(t.panes(), [d, c, b, a]);
+        assert!(!t.swap(b, b));
+        assert!(!t.swap(b, ids.alloc()));
+    }
+
+    /// 边缘区：从原位拿下来，兄弟占满原位，再分进目标的那一边，焦点给它。
+    #[test]
+    fn a_pane_moves_next_to_another() {
+        let p = params();
+        let mut ids = PaneIds::default();
+        let (mut t, [a, b, c, d]) = grid(&mut ids, &p);
+        t.focus(c);
+        assert!(t.move_to(a, d, SplitDir::Down, &p));
+        assert_eq!(t.panes(), [c, b, d, a]);
+        assert_eq!(t.focused(), a);
+        assert_eq!(rect(&t, &p, c).h, 600.0, "c fills where a was");
+        assert_eq!(rect(&t, &p, d).w, rect(&t, &p, a).w);
+        assert!(rect(&t, &p, a).y > rect(&t, &p, d).y);
+
+        // 自己、不在树里的、放不下的：什么都不改。
+        let before = t.clone();
+        assert!(!t.move_to(a, a, SplitDir::Up, &p));
+        assert!(!t.move_to(a, ids.alloc(), SplitDir::Up, &p));
+        let mut small = PaneTree::new(ids.alloc());
+        assert!(!small.move_to(small.focused(), a, SplitDir::Up, &p));
+        let tight = LayoutParams {
+            min: (90.0, 150.0),
+            ..p
+        };
+        assert!(!t.move_to(b, a, SplitDir::Up, &tight));
+        assert_eq!(t, before);
     }
 }

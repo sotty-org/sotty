@@ -554,7 +554,10 @@ mod tests {
         d.moved(150.0, -TEAR - 0.5);
         assert!(d.torn(&l, view), "above the bar");
         d.moved(700.0, 16.0);
-        assert!(!d.torn(&l, view), "past the end of the bar, inside the view");
+        assert!(
+            !d.torn(&l, view),
+            "past the end of the bar, inside the view"
+        );
         d.moved(800.0 + TEAR, 16.0);
         assert!(!d.torn(&l, view), "exactly TEAR right of the view");
         d.moved(800.0 + TEAR + 0.5, 16.0);

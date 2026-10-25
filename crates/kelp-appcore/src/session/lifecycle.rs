@@ -68,6 +68,7 @@ impl Session {
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
         let handle_ui = UiList::new(renderer.text_measurer());
+        let drop_ui = UiList::new(renderer.text_measurer());
         let split_ui = UiList::new(renderer.text_measurer());
         ws.view = Some(View {
             id,
@@ -99,6 +100,8 @@ impl Session {
             status: None,
             scroll_ui,
             handle_ui,
+            drop_ui,
+            drop_drawn: None,
             split_layout: Layout::default(),
             split_ui,
             gpu: Default::default(),
