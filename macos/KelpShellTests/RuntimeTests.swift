@@ -829,7 +829,7 @@ final class RuntimeTests: XCTestCase {
     /// 通知跟着 tab 走（真库；Drawn 的窗口也发 TABS_CHANGED）。点通知（openNotice）：Kelp 到前台，到各个
     /// 窗口的 tab 列表里找那个 tab，切过去，把那个窗口带到前面。tab 关了才清它的通知（下一轮）：关的
     /// 不是窗口里最后一个 tab 时 Rust 发 TABS_CHANGED，关的是最后一个时只发 CLOSE_WINDOW；关了以后点
-    /// 只到前台。tab 挪窗口、拖出来开新窗口时通知留着，要等第 2 步（macos-shell.md 的暂缺表）再测。
+    /// 只到前台。tab 拖进别的窗口以后点通知在 TabDropTests 的 testATornTabLandsWhereRustSays。
     func testNoticesFollowTheirTab() throws {
         let restore = try isolateShell()
         defer { restore() }

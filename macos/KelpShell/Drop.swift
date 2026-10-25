@@ -1,7 +1,10 @@
 // 拖放（kelp.h 的 kelp_window_drop_files、kelp_window_drop_text）：文件或文字拖到终端上松开，
 // Rust 粘进落点下面的 pane，不改焦点。第一版不收只有图片数据的和 file promise。
+// 本进程拖出来的 tab 和 pane（kelp.h 的"tab 和 pane 的拖放"）也落在这个 view 上：收不收、插到哪
+// 一格都问 Rust（kelp_window_drop_hover），插入线由 Rust 画。
 
 import AppKit
+import CKelp
 
 /// pasteboard 里能放进终端的东西。
 enum DropContent: Equatable {
@@ -49,6 +52,34 @@ enum DropContent: Equatable {
     }
 }
 
+/// 本进程拖出来的 tab 或 pane（BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 开的会话）。
+enum ChromeDrop: Equatable {
+    case tab(UInt64)
+    case pane(UInt64)
+
+    /// TerminalView 另外注册的类型。两种都不带 .string，不会被当成文字粘进终端。
+    static let types = [TabDrag.type, PaneDrag.type]
+
+    /// 别的东西、别的进程的拖动返回 nil。
+    init?(_ info: NSDraggingInfo) {
+        if let tab = TabDrag.tab(in: info) {
+            self = .tab(tab)
+        } else if let pane = PaneDrag.pane(in: info) {
+            self = .pane(pane)
+        } else {
+            return nil
+        }
+    }
+
+    /// kelp_window_drop_hover 的 kind。
+    var kind: UInt8 {
+        switch self {
+        case .tab: UInt8(KELP_DROP_TAB)
+        case .pane: UInt8(KELP_DROP_PANE)
+        }
+    }
+}
+
 extension TerminalView {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         dropOperation(sender)
@@ -58,17 +89,33 @@ extension TerminalView {
         dropOperation(sender)
     }
 
+    /// Rust 清掉插入线。拖的是文件、文字时 Rust 没有插入线，什么也不做。
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        input?.dropExit()
+    }
+
     /// 开着 sheet（确认、提示）时 Rust 不收，指针也不带 + 号。别的拒收（pane 已退出、路径不合
-    /// 要求）要等松开才知道。
+    /// 要求）要等松开才知道。tab 和 pane 收不收由 Rust 判断（挂着 sheet 时也是 Rust 拒）。
     private func dropOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
-        window?.attachedSheet == nil && DropContent.accepts(sender.draggingPasteboard) ? .copy : []
+        if let item = ChromeDrop(sender) {
+            let point = topLeft(convert(sender.draggingLocation, from: nil))
+            return input?.dropHover(item, at: point) != nil ? .move : []
+        }
+        return window?.attachedSheet == nil && DropContent.accepts(sender.draggingPasteboard) ? .copy : []
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let point = topLeft(convert(sender.draggingLocation, from: nil))
+        // tab 和 pane：在松手的地方再问一次插到哪（自动滚动可能刚滚过），不收时返回 false，
+        // 拖动图像滑回原处。
+        if let item = ChromeDrop(sender) {
+            guard let input, let index = input.dropHover(item, at: point) else { return false }
+            input.drop(item, at: index)
+            return true
+        }
         guard let input, let content = DropContent.read(sender.draggingPasteboard) else {
             return false
         }
-        let point = topLeft(convert(sender.draggingLocation, from: nil))
         // 被 Rust 拒了（确认框开着、pane 已经退出、路径不合要求）时返回 false：系统把拖的东西
         // 动画回原处。
         switch content {

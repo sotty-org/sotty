@@ -1,7 +1,8 @@
-// 拖 tab 出窗口（ABI 13；docs/design/macos-shell.md "4a-6 续"）：pasteboard 里只有 tab 的编号，只收本进程
-// 的拖动；松在所有终端窗口外面时开新窗口放它（kelp_tab_move_to_new_window），摆在松手的地方。Drawn 下
-// 从 tab 条开拖动会话、落在 tab 条上挪 tab 是第 2 步（BEGIN_TAB_DRAG、kelp_window_drop_hover），这里先
-// 留着 pasteboard 和开新窗口这一半。
+// 拖 tab 出 tab 条（kelp.h 的 BEGIN_TAB_DRAG，docs/design/macos-shell.md "回到 Drawn"）：Rust 在
+// tab 拖出 tab 条时、那次 kelp_window_mouse_move 里发 BEGIN_TAB_DRAG，Swift 当场用这次
+// leftMouseDragged 开拖动会话。pasteboard 里只有 tab 的编号，只收本进程的拖动；落在哪个窗口上由那个
+// 窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）。松在所有终端窗口外面时开新窗口放它
+// （kelp_tab_move_to_new_window），摆在松手的地方。
 
 import AppKit
 import CKelp
@@ -25,6 +26,27 @@ enum TabDrag {
     static func tab(in info: NSDraggingInfo) -> UInt64? {
         guard info.draggingSource != nil else { return nil }
         return tab(on: info.draggingPasteboard)
+    }
+
+    /// BEGIN_TAB_DRAG 的数据，拷出来的（指针只在效果回调期间有效）。
+    struct Start: Equatable {
+        var tab: UInt64
+        /// 被拖的 tab 这一刻画在哪（跟着指针，不是原位），pt，原点在 view 左上角。
+        var rect: CGRect
+        /// 拖动图像上的字。可能带路径，不写进日志（kelp.h）。
+        var title: String
+
+        init(tab: UInt64, rect: CGRect, title: String) {
+            self.tab = tab
+            self.rect = rect
+            self.title = title
+        }
+
+        init(_ c: kelp_tab_drag_s) {
+            self.init(
+                tab: c.tab, rect: CGRect(x: c.rect.x, y: c.rect.y, width: c.rect.w, height: c.rect.h),
+                title: Clipboard.string(c.title))
+        }
     }
 }
 
@@ -112,20 +134,46 @@ extension TerminalWindowController {
         }
     }
 
-    /// 这个窗口开始拖 tab（第 2 步由 BEGIN_TAB_DRAG 开会话时调）：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能
-    /// 把这个窗口拆空关掉，AppKit 没说会不会留着来源），记下按下那一点离窗口左上角多远。
+    /// BEGIN_TAB_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
+    /// NSApp.currentEvent 就是这次拖动。拖动图像的中心对着被拖的 tab 现在画的地方。开不了会话
+    /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果
+    /// 回调里调，被拖的 tab 不再画淡。
+    func beginTabDrag(_ drag: TabDrag.Start) {
+        guard let event = Self.currentEvent(), event.type == .leftMouseDragged, event.window === window
+        else {
+            dragEnd()
+            return
+        }
+        let image = PaneDrag.image(title: drag.title, width: drag.rect.width)
+        // rect 的原点在左上角，view 不翻转。
+        let center = NSPoint(x: drag.rect.midX, y: view.bounds.height - drag.rect.midY)
+        let frame = NSRect(
+            x: center.x - image.size.width / 2, y: center.y - image.size.height / 2,
+            width: image.size.width, height: image.size.height)
+        let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(drag.tab))
+        item.setDraggingFrame(frame, contents: image)
+        guard Self.beginDraggingSession(view, [item], event, self) else {
+            dragEnd()
+            return
+        }
+        draggedTab = drag.tab
+        tabDragBegan(at: window.convertPoint(toScreen: event.locationInWindow))
+    }
+
+    /// 这个窗口开始拖 tab：拖动结束前 Runtime 留着这个控制器（tab 拖进别的窗口可能把这个窗口拆空
+    /// 关掉，AppKit 没说会不会留着来源），记下拖出来那一刻指针离窗口左上角多远。
     func tabDragBegan(at screenPoint: NSPoint) {
         runtime?.dragSource = self
         let frame = window.frame
         tabGrab = NSSize(width: screenPoint.x - frame.minX, height: frame.maxY - screenPoint.y)
     }
 
-    /// 拖 tab 结束。没放下、是松开鼠标（按 Esc 取消时 operation 也是 none，当前事件是 keyDown）、
-    /// 落点又不算落在 Kelp 上（dropsOnKelp：终端窗口被别的 app 盖住时，松在那个 app 上算拖出）时，
-    /// 开新窗口放这个 tab：大小照这个窗口，摆成按下的那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、又不在 tab 条和侧栏上：算取消，
-    /// 滑回原处。最后照 pane 那样按落点补报指针。窗口已经关了时 handle 是 nil，什么也不开。
+    /// 拖 tab 结束（sessionEnded 调，之后它调 kelp_window_drag_end、补报指针）。没放下、是松开鼠标
+    /// （按 Esc 取消时 operation 也是 none，当前事件是 keyDown）、落点又不算落在 Kelp 上
+    /// （dropsOnKelp：终端窗口被别的 app 盖住时，松在那个 app 上算拖出）时，开新窗口放这个 tab：
+    /// 大小照这个窗口，摆成拖出来那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、Rust 又
+    /// 不收（源窗口自己的终端区）：算取消，滑回原处。窗口已经关了时 handle 是 nil，什么也不开。
     func tabDragEnded(_ tab: UInt64, at screenPoint: NSPoint, dropped: Bool) {
-        defer { dragEnded(at: screenPoint) }
         let grab = tabGrab ?? NSSize(width: window.frame.width / 2, height: 0)
         tabGrab = nil
         guard !dropped, let handle, let runtime, Self.currentEvent()?.type == .leftMouseUp,

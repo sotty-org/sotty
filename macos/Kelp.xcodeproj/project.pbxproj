@@ -49,6 +49,7 @@
 		3DF35E6B15932AB1C61DCAA1 /* SettingsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32F325974CD40A4CF613189 /* SettingsUITests.swift */; };
 		67CD9B10445AF82E26427022 /* TabAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */; };
 		16F306F1854FD31BBF324DD9 /* TabDragTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EBE759E7CFDDD69453DC5EC /* TabDragTests.swift */; };
+		A435B92F96F3A4AAC783F836 /* TabDropTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8BA309BA5686D6886B97445 /* TabDropTests.swift */; };
 		BC0F059DDB4AE0E6A300AEDC /* TabsModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */; };
 		BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */; };
 		CFC4B65FDC889D4B6C16CCE1 /* TestSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = A652BF9E76797CA28411658D /* TestSafety.swift */; };
@@ -144,6 +145,7 @@
 		D32F325974CD40A4CF613189 /* SettingsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsUITests.swift; sourceTree = "<group>"; };
 		EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabAccessibilityTests.swift; sourceTree = "<group>"; };
 		6EBE759E7CFDDD69453DC5EC /* TabDragTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabDragTests.swift; sourceTree = "<group>"; };
+		E8BA309BA5686D6886B97445 /* TabDropTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabDropTests.swift; sourceTree = "<group>"; };
 		06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabsModelTests.swift; sourceTree = "<group>"; };
 		53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalViewTests.swift; sourceTree = "<group>"; };
 		A652BF9E76797CA28411658D /* TestSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSafety.swift; sourceTree = "<group>"; };
@@ -278,6 +280,7 @@
 				D32F325974CD40A4CF613189 /* SettingsUITests.swift */,
 				EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */,
 				6EBE759E7CFDDD69453DC5EC /* TabDragTests.swift */,
+				E8BA309BA5686D6886B97445 /* TabDropTests.swift */,
 				06A29E3C6A56E79A16CCD4EF /* TabsModelTests.swift */,
 				53A8DF09E34EBB22C16C68B2 /* TerminalViewTests.swift */,
 				A652BF9E76797CA28411658D /* TestSafety.swift */,
@@ -515,6 +518,7 @@
 				3DF35E6B15932AB1C61DCAA1 /* SettingsUITests.swift in Sources */,
 				67CD9B10445AF82E26427022 /* TabAccessibilityTests.swift in Sources */,
 				16F306F1854FD31BBF324DD9 /* TabDragTests.swift in Sources */,
+				A435B92F96F3A4AAC783F836 /* TabDropTests.swift in Sources */,
 				BC0F059DDB4AE0E6A300AEDC /* TabsModelTests.swift in Sources */,
 				BEE543798E97D1EEC7735334 /* TerminalViewTests.swift in Sources */,
 				CFC4B65FDC889D4B6C16CCE1 /* TestSafety.swift in Sources */,

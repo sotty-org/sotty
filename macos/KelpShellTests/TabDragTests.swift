@@ -1,5 +1,5 @@
 // 拖 tab（TabDrag.swift）：松手的地方算不算落在 Kelp 上、新窗口收进屏幕。没有 Rust；开新窗口走真库
-// 的在 RuntimeTests。Drawn 下从 tab 条开拖动、接 tab 的 drop 要等第 2 步（macos-shell.md 的暂缺表）。
+// 的在 RuntimeTests。从 tab 条开拖动、接 tab 的 drop 在 TabDropTests（真库）和 TerminalViewTests。
 
 import AppKit
 import XCTest

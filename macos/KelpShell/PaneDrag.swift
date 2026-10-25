@@ -1,9 +1,9 @@
-// 把 pane 拖进 tab 栏变成 tab（kelp.h 的 BEGIN_PANE_DRAG、kelp_pane_move_to_tab；
-// docs/design/macos-shell.md 4a-6）：在 Rust 画的抓手上按下时，Rust 在这次 kelp_window_mouse_button
+// 把 pane 拖进 tab 条变成 tab（kelp.h 的 BEGIN_PANE_DRAG、kelp_pane_move_to_tab；
+// docs/design/macos-shell.md）：在 Rust 画的抓手上按下时，Rust 在这次 kelp_window_mouse_button
 // 里发 BEGIN_PANE_DRAG，Swift 当场用这次 mouseDown 开拖动会话。pasteboard 里只有 pane 的编号；
 // 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处。
-// Drawn 下 Rust 还不画抓手、不发 BEGIN_PANE_DRAG，接 pane 的 tab 条也还没有：第 2 步补
-// （kelp_window_drop_hover，macos-shell.md 的暂缺表）。
+// 落在哪个窗口的 tab 条上由那个窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）；会话结束时源窗口调
+// kelp_window_drag_end。
 
 import AppKit
 import CKelp
@@ -37,14 +37,12 @@ struct PaneDrag: Equatable {
         return item
     }
 
-    /// 拖到 tab 栏上的是本进程的哪个 pane、从哪个窗口拖出来的。别的进程的拖动（draggingSource 是
-    /// nil）、别的东西都返回 nil。
-    static func pane(in info: NSDraggingInfo) -> (pane: UInt64, from: NSWindow)? {
-        guard let source = info.draggingSource as? TerminalWindowController,
-            let text = info.draggingPasteboard.string(forType: type),
-            let pane = UInt64(text)
+    /// 拖过来的是本进程的哪个 pane。别的进程的拖动（draggingSource 是 nil）、别的东西都返回 nil。
+    static func pane(in info: NSDraggingInfo) -> UInt64? {
+        guard info.draggingSource is TerminalWindowController,
+            let text = info.draggingPasteboard.string(forType: type)
         else { return nil }
-        return (pane, source.window)
+        return UInt64(text)
     }
 
     /// 拖动图像：tab 那么大的一块，写着 pane 的标题，中间在指针下面。
@@ -107,17 +105,36 @@ extension TerminalWindowController: NSDraggingSource {
         context == .withinApplication ? .move : []
     }
 
+    func draggingSession(
+        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
+    ) {
+        sessionEnded(at: screenPoint, operation: operation)
+    }
+
+    /// 拖动会话结束了（pane 和 tab 都走这里；测试直接调，NSDraggingSession 建不出来）。拖的是 tab
+    /// 时先看要不要开新窗口（TabDrag.swift），再告诉 Rust 拖完了（kelp.h：所有结局都调，开新窗口的
+    /// 要在 kelp_tab_move_to_new_window 之后），最后补报指针。
+    func sessionEnded(at screenPoint: NSPoint, operation: NSDragOperation) {
+        if let tab = draggedTab {
+            draggedTab = nil
+            tabDragEnded(tab, at: screenPoint, dropped: operation != [])
+        }
+        dragEnd()
+        dragEnded(at: screenPoint)
+    }
+
+    /// kelp_window_drag_end。窗口已经关了（tab、pane 挪走以后拆空了）时 handle 是 nil，不调：Rust
+    /// 释放窗口时自己收尾。
+    func dragEnd() {
+        guard let handle else { return }
+        kelp_window_drag_end(handle)
+    }
+
     /// 拖动期间 view 收不到移动事件：Rust 还当指针停在抓手上（光标是张开的手）。松手时按落点上最上面
     /// 的终端窗口补一次：是这个窗口，就在 view 里报移动、在外面报离开；是别的终端窗口，这个窗口报
     /// 离开，那个窗口按那一点报（它的分隔线、抓手、链接上的光标当场就对）；不是终端窗口，只报离开。
     /// 不能按这个窗口报移动：Rust 会按被盖住的抓手、分隔线改全局光标。窗口已经关了（pane 挪走以后
     /// 拆空了）时 handle 是 nil，mouseMove、mouseExit 什么也不做。
-    func draggingSession(
-        _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
-    ) {
-        dragEnded(at: screenPoint)
-    }
-
     func dragEnded(at screenPoint: NSPoint) {
         if runtime?.dragSource === self { runtime?.dragSource = nil }
         let number = Self.windowNumberAt(screenPoint)
@@ -141,10 +158,14 @@ extension TerminalWindowController: NSDraggingSource {
     /// BEGIN_PANE_DRAG：还在 mouseDown 的处理里（kelp_window_mouse_button 的派发），
     /// NSApp.currentEvent 就是这次按下。拖动会话开了就返回，拖动在之后的事件里进行。拖动期间
     /// Runtime 留着自己：AppKit 没说会不会留着来源，而拖动途中窗口可能关掉（别的 pane 退出了，
-    /// 被拖的 pane 成了 tab 里唯一的一个，整个 tab 挪走，窗口空了）。
+    /// 被拖的 pane 成了 tab 里唯一的一个，整个 tab 挪走，窗口空了）。开不了会话（窗口没显示、
+    /// 当前事件不是这个窗口的按下）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果回调里调。
     func beginPaneDrag(_ drag: PaneDrag) {
         guard let event = Self.currentEvent(), event.type == .leftMouseDown, event.window === window
-        else { return }
+        else {
+            dragEnd()
+            return
+        }
         let image = drag.image
         let at = view.convert(event.locationInWindow, from: nil)
         let frame = NSRect(
@@ -152,6 +173,10 @@ extension TerminalWindowController: NSDraggingSource {
             width: image.size.width, height: image.size.height)
         let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         item.setDraggingFrame(frame, contents: image)
-        if Self.beginDraggingSession(view, [item], event, self) { runtime?.dragSource = self }
+        if Self.beginDraggingSession(view, [item], event, self) {
+            runtime?.dragSource = self
+        } else {
+            dragEnd()
+        }
     }
 }
