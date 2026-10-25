@@ -106,8 +106,8 @@ extension TerminalView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let point = topLeft(convert(sender.draggingLocation, from: nil))
-        // tab 和 pane：在松手的地方再问一次插到哪（自动滚动可能刚滚过），不收时返回 false，
-        // 拖动图像滑回原处。
+        // tab 和 pane：在松手的地方再问一次插到哪（自动滚动可能刚滚过），不收时返回 false：
+        // pane 的拖动图像滑回原处，tab 的直接消失（TabDrag.swift 的 beginTabDrag）。
         if let item = ChromeDrop(sender) {
             guard let input, let index = input.dropHover(item, at: point) else { return false }
             input.drop(item, at: index)

@@ -12,7 +12,7 @@ import XCTest
 /// currentEvent 换成 current（合成的事件不经过 NSApp），key 窗口换成 key。用完 restore。
 @MainActor
 final class DragSeams {
-    var sessions: [(view: NSView, items: [NSDraggingItem], event: NSEvent)] = []
+    var sessions: [(view: NSView, items: [NSDraggingItem], event: NSEvent, slidesBack: Bool)] = []
     var opened = 0
     var current: NSEvent?
     var key: NSWindow?
@@ -25,11 +25,11 @@ final class DragSeams {
 
     init() {
         TerminalWindowController.currentEvent = { [unowned self] in self.current }
-        TerminalWindowController.beginDraggingSession = { [unowned self] view, items, event, _ in
-            self.sessions.append((view, items, event))
+        TerminalWindowController.beginDraggingSession = { [unowned self] view, items, event, _, slidesBack in
+            self.sessions.append((view, items, event, slidesBack))
             return true
         }
-        TerminalWindowController.openDraggingSession = { [unowned self] _, _, _, _ in
+        TerminalWindowController.openDraggingSession = { [unowned self] _, _, _, _, _ in
             self.opened += 1
             return true
         }
@@ -140,7 +140,7 @@ extension RuntimeTests {
     }
 
     /// 顶上的 tab 条：tab 拖出 tab 条，Rust 发 BEGIN_TAB_DRAG，Swift 用那次拖动开会话，pasteboard 里是
-    /// tab 的编号，源窗口记着它、Runtime 留着源窗口。之后：
+    /// tab 的编号，图像取消时不滑回起点，源窗口记着它、Runtime 留着源窗口。之后：
     /// - 源窗口自己的 tab 条上收（.move），自己的终端区上不收（[]）；
     /// - 别的窗口的终端区上收（插到最后）；松在别的窗口的 tab 条上，tab 挪过去，点它的通知切到那个窗口；
     /// - 会话结束：源窗口忘掉 tab、Runtime 放开源窗口，Rust 也忘了在拖（再问就不收），不开新窗口。
@@ -157,6 +157,7 @@ extension RuntimeTests {
         let tab = try seams.tab()
         XCTAssertTrue(seams.sessions.first?.view === controller.view)
         XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDragged)
+        XCTAssertEqual(seams.sessions.first?.slidesBack, false)
         XCTAssertTrue(controller.tabs.tabs.contains { $0.id == tab })
         XCTAssertEqual(controller.draggedTab, tab)
         XCTAssertTrue(runtime.dragSource === controller)
@@ -237,11 +238,12 @@ extension RuntimeTests {
         let seams = DragSeams()
         defer { seams.restore() }
         var asked: [UInt64] = []
-        TerminalWindowController.beginDraggingSession = { [original = seams.original] view, items, event, source in
+        TerminalWindowController.beginDraggingSession = {
+            [original = seams.original] view, items, event, source, slidesBack in
             asked += items.compactMap {
                 ($0.item as? NSPasteboardItem)?.string(forType: TabDrag.type).flatMap { UInt64($0) }
             }
-            return original(view, items, event, source)
+            return original(view, items, event, source, slidesBack)
         }
         let (runtime, controller, other) = try openTwoWindows(tabs: "top", seams)
         defer { runtime.shutdown() }
@@ -291,8 +293,9 @@ extension RuntimeTests {
     }
 
     /// Drawn 下分屏的 pane 也能拖：按抓手时 Rust 发 BEGIN_PANE_DRAG。窗口没显示时不开会话，Swift
-    /// 当场告诉 Rust 拖完了（别的窗口的 tab 条再问就不收）；开了会话时，别的窗口的终端区不收 pane、
-    /// tab 条收，松手 pane 成了那个窗口的新 tab；会话结束后 Rust 忘了在拖。
+    /// 当场告诉 Rust 拖完了（别的窗口的 tab 条再问就不收）；开了会话时（图像取消时滑回起点，和 tab
+    /// 不同），别的窗口的终端区不收 pane、tab 条收，松手 pane 成了那个窗口的新 tab；会话结束后 Rust
+    /// 忘了在拖。
     func testAPaneDragsOntoAnotherWindowsStrip() throws {
         let restore = try isolateShell()
         defer { restore() }
@@ -301,12 +304,12 @@ extension RuntimeTests {
         var asked: [UInt64] = []
         var hidden = true
         TerminalWindowController.beginDraggingSession = {
-            [original = seams.original, unowned seams] view, items, event, source in
+            [original = seams.original, unowned seams] view, items, event, source, slidesBack in
             asked += items.compactMap {
                 ($0.item as? NSPasteboardItem)?.string(forType: PaneDrag.type).flatMap { UInt64($0) }
             }
-            guard !hidden else { return original(view, items, event, source) }
-            seams.sessions.append((view, items, event))
+            guard !hidden else { return original(view, items, event, source, slidesBack) }
+            seams.sessions.append((view, items, event, slidesBack))
             return true
         }
         let (runtime, controller, other) = try openTwoWindows(tabs: "top", seams)
@@ -339,6 +342,7 @@ extension RuntimeTests {
         let pane = try XCTUnwrap(try pressAPaneHandle(controller, seams) { asked }, "the handle again")
         XCTAssertEqual(seams.sessions.count, 1)
         XCTAssertEqual(seams.sessions.first?.event.type, .leftMouseDown)
+        XCTAssertEqual(seams.sessions.first?.slidesBack, true)
         XCTAssertTrue(runtime.dragSource === controller)
         XCTAssertNil(controller.draggedTab, "a pane, not a tab")
         XCTAssertEqual(other.view.draggingUpdated(board(pane, at: terminal)), [], "not on a terminal")

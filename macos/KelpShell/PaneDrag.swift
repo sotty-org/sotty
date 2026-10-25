@@ -1,7 +1,7 @@
 // 把 pane 拖进 tab 条变成 tab（kelp.h 的 BEGIN_PANE_DRAG、kelp_pane_move_to_tab；
 // docs/design/macos-shell.md）：在 Rust 画的抓手上按下时，Rust 在这次 kelp_window_mouse_button
 // 里发 BEGIN_PANE_DRAG，Swift 当场用这次 mouseDown 开拖动会话。pasteboard 里只有 pane 的编号；
-// 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处。
+// 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处（tab 不滑回，见 TabDrag.swift）。
 // 落在哪个窗口的 tab 条上由那个窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）；会话结束时源窗口调
 // kelp_window_drag_end。
 
@@ -74,19 +74,20 @@ struct PaneDrag: Equatable {
 extension TerminalWindowController: NSDraggingSource {
     /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
     static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    /// 开拖动会话，开了返回 true。测试换成记录调用：真的拖动要等真的鼠标松开。view 不在显示着的窗口
-    /// 里时不开，见 openDraggingSession。
-    static var beginDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Bool = {
-        view, items, event, source in
+    /// 开拖动会话，开了返回 true。最后一个参数：取消或松在不收的地方时，拖动图像滑不滑回起点（tab
+    /// 不滑：松在 app 外面是开新窗口，源 tab 也可能已经收起，见 TabDrag.swift）。测试换成记录调用：
+    /// 真的拖动要等真的鼠标松开。view 不在显示着的窗口里时不开，见 openDraggingSession。
+    static var beginDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource, Bool) -> Bool = {
+        view, items, event, source, slidesBack in
         guard view.window?.isVisible == true else { return false }
-        return openDraggingSession(view, items, event, source)
+        return openDraggingSession(view, items, event, source, slidesBack)
     }
     /// 真的开会话。用户只能在显示着的窗口里拖；测试的窗口都不显示，哪个用例忘了换掉
     /// beginDraggingSession 也走不到这里（【实测】2026-10-23 走到过一次：xctest 停在 NSCoreDragManager
     /// 里等真的鼠标松开，停了 3 个小时）。测试换成计数的，查不显示的窗口走不到这里。
-    static var openDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource) -> Bool = {
+    static var openDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource, Bool) -> Bool = {
         let session = $0.beginDraggingSession(with: $1, event: $2, source: $3)
-        session.animatesToStartingPositionsOnCancelOrFail = true
+        session.animatesToStartingPositionsOnCancelOrFail = $4
         return true
     }
     /// 屏幕上这一点最上面的窗口号。测试换掉：不显示的窗口不在屏幕上。
@@ -173,7 +174,7 @@ extension TerminalWindowController: NSDraggingSource {
             width: image.size.width, height: image.size.height)
         let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         item.setDraggingFrame(frame, contents: image)
-        if Self.beginDraggingSession(view, [item], event, self) {
+        if Self.beginDraggingSession(view, [item], event, self, true) {
             runtime?.dragSource = self
         } else {
             dragEnd()
