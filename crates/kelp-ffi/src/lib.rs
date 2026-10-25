@@ -883,7 +883,7 @@ pub unsafe extern "C" fn kelp_window_drop_hover(
             Some(kind) if finite(&[x, y]) => s
                 .drop_hover(id, (x * w.scale, y * w.scale), kind)
                 .unwrap_or(usize::MAX),
-            // 不收也要清掉插入线。
+            // 不收也要清掉提示。
             _ => {
                 s.drop_exit(id);
                 usize::MAX

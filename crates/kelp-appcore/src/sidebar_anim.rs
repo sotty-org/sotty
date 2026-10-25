@@ -60,7 +60,7 @@ impl SidebarAnim {
 }
 
 /// 三次 ease-out：开始快、收尾慢。`t` 是 0–1 的时间进度。
-fn ease_out(t: f32) -> f32 {
+pub(crate) fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 

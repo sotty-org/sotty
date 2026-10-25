@@ -116,16 +116,37 @@ impl Session {
             && let Some(w) = ws.view.as_ref()
         {
             let model = self.tab_bar_model(ws);
-            let layout = ws.arranged_tab_layout(w);
+            let torn = self.torn_tab(ws);
+            let layout = ws.arranged_tab_layout(w, torn);
+            let arrangement = ws.arrangement(torn);
+            let ids: Vec<TabId> = ws.tabs.iter().collect();
             // 正在改名的标题挪了位置（窗口 resize、侧栏、tab 增减、滚动）：输入框不跟着挪，按
-            // Finder 的习惯提交。标题文字变了（程序发了 OSC 2）位置不变，不打断。
+            // Finder 的习惯提交。标题文字变了（程序发了 OSC 2）位置不变，不打断。按终点算，滑动
+            // 的中途不算。
             let moved = w
                 .renames
                 .iter()
                 .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
-            if let Some(w) = self.windows.view_mut(win) {
-                tabbar::build(&mut w.tab_ui, &model, &layout, &key.colors);
+            let animate = !self.reduce_motion;
+            let mut sliding = false;
+            if let Some(ws) = self.windows.get_mut(win)
+                && let Some(w) = ws.view.as_mut()
+            {
+                // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。
+                let drawn = ws.tab_slide.frame(
+                    arrangement,
+                    &ids,
+                    &layout,
+                    model.dragging,
+                    animate,
+                    Instant::now(),
+                );
+                tabbar::build(&mut w.tab_ui, &model, &drawn, &key.colors);
                 w.tab_bar = Some(key);
+                sliding = ws.tab_slide.moving();
+            }
+            if sliding {
+                self.redraw(win);
             }
             if moved {
                 self.commit_renames(win);

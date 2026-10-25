@@ -50,6 +50,7 @@ pub mod split_chrome;
 pub mod state_file;
 pub mod status;
 pub mod tab_position;
+pub mod tab_slide;
 pub mod tabbar;
 pub mod tabdrag;
 pub mod tabs;

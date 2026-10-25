@@ -211,7 +211,8 @@ typedef enum {
      * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。exited：所有
      * pane 都退出了，标题用淡色。
      * 整份替换 Swift 的模型，按 id 对比。每次派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用
-     * 最多发一次。拖 tab（BEGIN_TAB_DRAG）期间被拖的 tab 留在原位、画淡，列表没变，不因此发。 */
+     * 最多发一次。拖 tab（BEGIN_TAB_DRAG）期间被拖的 tab 原位收起（窗口里只有它一个时画淡），列表
+     * 没变，不因此发；源窗口切到相邻的 tab、拖完切回来时活动 tab 变了，照常发。 */
     KELP_EFFECT_TABS_CHANGED = 26,
     /* 27（TAB_LAYOUT_CHANGED）、28（BEGIN_TAB_RENAME）是原生 tab 栏的，ABI 19 删了，号不再用。 */
     /* app：开一个新窗口（菜单的 New Window，没有窗口时的 New Tab）。data.id 是 seed，建窗口时
@@ -248,7 +249,8 @@ typedef enum {
      * 左右）。只在这时的 kelp_window_mouse_move 里同步发出，每次按下最多发一次；没按着键的移动、
      * 按着别的键的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。
      * 发出时 Rust 就结束了 tab 条里的排序拖动（会话开起来以后 view 收不到 mouseUp），被拖的 tab
-     * 回到原位、画淡，直到 kelp_window_drag_end。Esc 这时归拖动会话管。
+     * 原位收起，源窗口切到相邻的 tab（右边一个，没有就左边一个）；窗口里只有它一个时留在原位、
+     * 画淡。直到 kelp_window_drag_end。Esc 这时归拖动会话管。
      * 窗口里只有这一个 tab 时也发：落在别的窗口上照常挪过去（源窗口空了收到 CLOSE_WINDOW），
      * 松在所有窗口外面时 kelp_tab_move_to_new_window 什么也不做。
      * Swift 不开会话（窗口没显示时的测试缝）也合法：就在这次效果回调里调 kelp_window_drag_end。
@@ -797,43 +799,46 @@ bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *te
 void kelp_tab_select(kelp_window_t win, uint64_t id);
 /* 拖动中指针在 win 上。x、y 和 kelp_window_mouse_move 是同一个坐标系（pt，view 左上角为原点）。
  * kind 是 KELP_DROP_*。返回松在这里时插到第几格：0..=n，插在第 index 个 tab 前面，按挪动之前的
- * 完整列表算（被拖的 tab 在 win 里时也算它自己，落在它前后那一格就是不动），Rust 在那里画插入线。
+ * 完整列表算（被拖的 tab 在 win 里时也算它自己，它原位收起了也照算，落在它前后那一格就是不动）。
+ * 指针在 tab 条上哪一格，Rust 就在那里让出一格、画虚线框。
  * 不在 tab 条上时（终端区、标题栏）：
- * - TAB，win 不是源窗口：返回 n（插到最后），插入线画在 tab 条的末尾。tab 条不在可见区里时
+ * - TAB，win 不是源窗口：返回 n（插到最后），tab 条的最后让出一格。tab 条不在可见区里时
  *   （侧栏折叠了），改成沿 win 内容区的边画一圈强调色的框，表示"会挪进这个窗口"；
  * - TAB，win 是源窗口：返回 SIZE_MAX（松手是取消，免得手一抖就把 tab 挪到最后）；
  * - PANE：返回 SIZE_MAX（终端区上放 pane 以后可能做成分屏，先不定）。
  * win 正在关、win 上挂着 sheet（发了 SHOW_DIALOG、还没回报）、kind 不认识、或者 kind 和正在拖的
- * 东西对不上（没有 BEGIN_TAB_DRAG 就问 TAB）时也返回 SIZE_MAX。返回 SIZE_MAX 时清掉 win 的插入线。
- * 这一节说的"插入线"都包括上面那个框。
+ * 东西对不上（没有 BEGIN_TAB_DRAG 就问 TAB）时也返回 SIZE_MAX。返回 SIZE_MAX 时清掉 win 的提示。
+ * 这一节说的"提示"指让出的空位和上面那个框。
  * 指针在 tab 条两端 24 pt 以内、tab 条又滚得动时，Rust 按时间自己滚（拖动排序时也一样），滚动期间
  * 照常发 REQUEST_FRAME；返回值按滚过以后的位置算。调得多频繁都可以（AppKit 在指针不动时也定期调
  * draggingUpdated）。这次调用只会发 REQUEST_FRAME。 */
 size_t kelp_window_drop_hover(kelp_window_t win, double x, double y, uint8_t kind);
-/* 拖动离开了 win（draggingExited）：清掉 win 的插入线，停下自动滚动。没有插入线时什么也不做。 */
+/* 拖动离开了 win（draggingExited）：清掉 win 的提示，停下自动滚动。没有提示时什么也不做。 */
 void kelp_window_drop_exit(kelp_window_t win);
 /* 拖动会话结束了（源窗口的 draggingSession(_:endedAt:operation:)）。win 是源窗口，所有结局都调：
  * 放下了、取消了、松在所有窗口外面（可以紧跟在 kelp_tab_move_to_new_window 后面调）。Swift 没开
  * 会话时就在 BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 的效果回调里调，也合法。作用：
- * - 源窗口：被拖的 tab 不再画淡，清掉 tab 条和侧栏上的按下、拖动排序和悬停状态；
- * - 所有窗口：清掉插入线、停下自动滚动（取消时 AppKit 不一定先给目标窗口发 draggingExited）；
+ * - 源窗口：被拖的 tab 不再收起或画淡，清掉 tab 条和侧栏上的按下、拖动排序和悬停状态；拖出时切到
+ *   了相邻的 tab、被拖的 tab 还在源窗口里（取消了，或者放回了自己的 tab 条）时切回它；刚调过
+ *   kelp_tab_move_to_new_window 的不切回（它等新窗口建好才挪走）；
+ * - 所有窗口：清掉提示、停下自动滚动（取消时 AppKit 不一定先给目标窗口发 draggingExited）；
  * - 忘掉正在拖的 tab 或 pane。
  * 兜底：漏调了的话，源窗口下一次 kelp_window_mouse_button 按下时 Rust 自己清。源窗口在拖动中被
- * free 了（tab 挪走以后它空了，收到过 CLOSE_WINDOW）就不调：淡显跟着窗口释放，kelp_window_free
- * 清掉所有窗口的插入线和自动滚动，并忘掉正在拖的 tab 或 pane。没在拖时什么也不做。 */
+ * free 了（tab 挪走以后它空了，收到过 CLOSE_WINDOW）就不调：收起跟着窗口释放，kelp_window_free
+ * 清掉所有窗口的提示和自动滚动，并忘掉正在拖的 tab 或 pane。没在拖时什么也不做。 */
 void kelp_window_drag_end(kelp_window_t win);
 /* pane 落在 tab 条上松手：把它从它的 tab 里拆出来，成为 win 里的新 tab，新 tab 成为活动
  * tab，焦点在这个 pane 上；原来的 tab 的焦点照关 pane 的规则交给相邻的 pane。pane 是
  * BEGIN_PANE_DRAG 里的编号，可以在别的窗口里。index 用 performDragOperation 里
  * kelp_window_drop_hover 的返回值，超出时夹到最后。pane 是它的 tab 里唯一的 pane 时整个 tab
- * 挪过去，Rust 自己换算，Swift 不分情况，也不减一。清掉 win 的插入线。
+ * 挪过去，Rust 自己换算，Swift 不分情况，也不减一。清掉 win 的提示。
  * 别的窗口因此空了时，那个窗口收到 CLOSE_WINDOW（在这次调用的派发里）。pane 已经不在了、
  * win 正在关、win 上挂着 sheet 时什么也不做，记 debug。 */
 void kelp_pane_move_to_tab(kelp_window_t win, uint64_t pane, size_t index);
 /* tab 落在 win 上松手（tab 条上，或者别的窗口的终端区、标题栏上）：把它挪到 win 的第 index 格。
  * tab 可以在别的窗口里（tab 的编号全局唯一）。index 用 performDragOperation 里 kelp_window_drop_hover 的返回值，超出时放到最后；tab 本来就在
  * win 里时也按挪之前的快照算，Swift 不分"排序"和"跨窗口"两种情况。从别的窗口挪过来的 tab
- * 成为 win 的活动 tab；同一个窗口里挪时活动 tab 不变。PTY 不重启。清掉 win 的插入线。源窗口
+ * 成为 win 的活动 tab；同一个窗口里挪时活动 tab 不变。PTY 不重启。清掉 win 的提示。源窗口
  * 被挪空时发 CLOSE_WINDOW（可能在这次调用里派发，带源窗口的 win_ud），不问：什么也没关。win 正在
  * 关（发了 CLOSE_WINDOW、还没 free）、win 上挂着 sheet，或者 tab 不认识时什么也不做，记 debug。
  * 挂着 sheet 时不收：确认框（例如 "Close window?"）确认以后会连刚挪进来的 tab 一起关掉，而它里面

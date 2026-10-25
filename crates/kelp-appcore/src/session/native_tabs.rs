@@ -15,11 +15,12 @@ impl Session {
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
             // 只有拖动时才算一次布局。
             drag: ws.dragged_tab().map(|from| {
-                let layout = ws.arranged_tab_layout(w);
+                let layout = ws.arranged_tab_layout(w, None);
                 (from, layout.tabs.get(from).map(|t| t.tab))
             }),
-            faded: self.faded_tab(ws),
+            torn: self.torn_tab(ws),
             drop: ws.drop_hint.map(|h| h.mark),
+            sliding: ws.tab_slide.moving().then_some(now),
             colors: chrome_colors(&w.renderer.theme().ui, w.focused),
         }
     }
@@ -145,7 +146,7 @@ impl Session {
 
     /// 松手的地方收不收（`kelp_tab_move_to_window`、`kelp_pane_move_to_tab`）：窗口在、没在关、
     /// 没挂着 sheet。挂着 sheet 时不收：确认框确认以后会连刚挪进来的 tab 一起关掉，而它里面的
-    /// 任务用户没被问过。不管收不收，`win` 的插入线都清掉。
+    /// 任务用户没被问过。不管收不收，`win` 的提示（空位、框）都清掉。
     fn accepts_drop(&mut self, win: WindowId) -> bool {
         self.drop_exit(win);
         self.is_window(win) && !self.closing(win) && !self.sheet_shown(win)
@@ -178,6 +179,8 @@ impl Session {
     /// tab 栏要显示的内容。标题用焦点 pane 里缓存的 OSC 0/2 标题（已经去掉了 agent 的状态字形）。
     pub(super) fn tab_bar_model(&self, ws: &WindowState) -> TabBarModel {
         let now = Instant::now();
+        let torn = self.torn_tab(ws);
+        let opening = ws.opening(torn, None);
         let tabs = ws
             .tabs
             .iter()
@@ -200,12 +203,9 @@ impl Session {
             active: ws.tabs.active_index(),
             hovered: ws.view.as_ref().and_then(|w| w.tab_hover),
             dragging: ws.dragged_tab(),
-            drop_slot: ws.tab_drop_slot(),
-            faded: self.faded_tab(ws),
-            insertion: match ws.drop_hint.map(|h| h.mark) {
-                Some(DropMark::Line(i)) => Some(i),
-                _ => None,
-            },
+            drop_slot: ws.tab_drop_slot(torn),
+            faded: torn.filter(|_| opening.out.is_none()),
+            hidden: opening.out,
             drop_frame: ws
                 .view
                 .as_ref()

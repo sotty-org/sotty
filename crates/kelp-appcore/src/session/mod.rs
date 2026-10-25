@@ -432,8 +432,10 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
-    /// 拖放经过这个窗口时画的插入线或框（[`Session::drop_hover`]）。
+    /// 拖放经过这个窗口时让出的空位或画的框（[`Session::drop_hover`]）。
     drop_hint: Option<DropHint>,
+    /// tab 栏的让位、收起动画，记着上一帧每个 tab 画在哪。
+    tab_slide: crate::tab_slide::TabSlide,
     /// tab 栏正在自动滚动（拖 tab 排序或者拖放经过时指针在两端）：上一步的时间
     /// （[`Session::edge_scroll`]）。没在滚时为 None，不要帧。
     edge_scroll: Option<Instant>,
@@ -492,6 +494,7 @@ impl WindowState {
             tab_presses: DoublePress::default(),
             tab_drag: None,
             drop_hint: None,
+            tab_slide: Default::default(),
             edge_scroll: None,
             grip_cursor: None,
             split_drag: None,
@@ -535,12 +538,64 @@ impl WindowState {
             .map(|drag| drag.from())
     }
 
-    /// 要画的 tab 栏布局：拖动中其他 tab 让位、被拖的跟着指针；没在拖时就是普通布局。
-    fn arranged_tab_layout(&self, v: &View) -> tabbar::Layout {
-        let layout = self.tab_layout(v);
-        match self.current_tab_drag() {
-            Some(drag) if drag.dragging() => drag.arrange(&layout),
-            _ => layout,
+    /// 要画的 tab 栏布局（滑动之前的终点）：栏里拖动排序时其他 tab 让位、被拖的跟着指针；系统
+    /// 拖动时拖出去的 tab 收起、经过时让出空位（[`WindowState::opening`]）；都没有时就是普通布局。
+    /// `torn` 见 [`Session::torn_tab`]。
+    fn arranged_tab_layout(&self, v: &View, torn: Option<usize>) -> tabbar::Layout {
+        if let Some(drag) = self.current_tab_drag().filter(TabDrag::dragging) {
+            return drag.arrange(&self.tab_layout(v));
+        }
+        let opening = self.opening(torn, self.drop_gap());
+        if opening.out.is_none() && opening.gap.is_none() {
+            return self.tab_layout(v);
+        }
+        crate::tabdrag::open_up(&self.slotted_layout(v, opening), opening)
+    }
+
+    /// 系统拖动时 tab 栏怎么排。`torn` 是从这个窗口拖出去的 tab（[`Session::torn_tab`]），原位
+    /// 收起；`gap` 是让出的空位。窗口里只有它一个时不收起（画淡留在原位），也不另让空位：落在
+    /// 它自己那一格。
+    fn opening(&self, torn: Option<usize>, gap: Option<usize>) -> crate::tabdrag::Opening {
+        let count = self.tabs.len();
+        let lone = torn.is_some() && count == 1;
+        crate::tabdrag::Opening {
+            count,
+            out: torn.filter(|_| !lone),
+            gap: gap.filter(|_| !lone),
+        }
+    }
+
+    /// 按 `opening` 的格子数排的 tab 栏（[`crate::tabdrag::open_up`] 往里放 tab），平移量和普通
+    /// 布局一样。
+    fn slotted_layout(&self, v: &View, opening: crate::tabdrag::Opening) -> tabbar::Layout {
+        let (count, active) = (self.tabs.len(), self.tabs.active_index());
+        tabbar::layout_for(&v.chrome, opening.slots(), tab_scroll(v, count, active))
+    }
+
+    /// 拖放经过时让出的空位（[`DropMark::Gap`]）。
+    fn drop_gap(&self) -> Option<usize> {
+        match self.drop_hint.map(|h| h.mark) {
+            Some(DropMark::Gap(g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// 排法有没有变（[`crate::tab_slide`]）：变了就滑。
+    fn arrangement(&self, torn: Option<usize>) -> crate::tab_slide::Arrangement {
+        let opening = self.opening(torn, self.drop_gap());
+        crate::tab_slide::Arrangement {
+            reorder: self
+                .current_tab_drag()
+                .filter(TabDrag::dragging)
+                .and_then(|drag| {
+                    let w = self.view.as_ref()?;
+                    Some((
+                        self.tabs.get(drag.from())?,
+                        drag.target(&self.tab_layout(w)),
+                    ))
+                }),
+            out: opening.out.and_then(|i| self.tabs.get(i)),
+            gap: opening.gap,
         }
     }
 
@@ -558,13 +613,19 @@ impl WindowState {
         self.view.as_ref()?.renames.last().map(|r| r.tab)
     }
 
-    /// 拖动中松手会落到的那一格（没让位时的位置）。
-    fn tab_drop_slot(&self) -> Option<Rect> {
+    /// 松手会落到的那一格（没让位时的位置），画虚线框：栏里拖动排序时是要落到的位置，系统拖动
+    /// 经过时是让出的空位。`torn` 见 [`Session::torn_tab`]。
+    fn tab_drop_slot(&self, torn: Option<usize>) -> Option<Rect> {
         let w = self.view.as_ref()?;
-        let drag = self.current_tab_drag()?;
-        let layout = self.tab_layout(w);
-        let slot = drag.drop_slot(&layout)?;
-        layout.tabs.get(slot).map(|t| t.tab)
+        if let Some(drag) = self.current_tab_drag() {
+            let layout = self.tab_layout(w);
+            let slot = drag.drop_slot(&layout)?;
+            return layout.tabs.get(slot).map(|t| t.tab);
+        }
+        let gap = self.drop_gap()?;
+        // 只有一个 tab 的源窗口不另让空位（[`WindowState::opening`]），框就画在它自己那一格。
+        let slotted = self.slotted_layout(w, self.opening(torn, Some(gap)));
+        crate::tabdrag::gap_rect(&slotted, gap)
     }
 }
 
@@ -1366,9 +1427,11 @@ struct TabBarKey {
     collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
-    /// 画淡的 tab（拖出去了）和拖放经过时的插入线或框。
-    faded: Option<usize>,
+    /// 拖出去的 tab（收起或画淡）和拖放经过时的空位或框。
+    torn: Option<usize>,
     drop: Option<DropMark>,
+    /// tab 正在滑（[`crate::tab_slide`]）：每一帧都不同，滑完再画一次终点。
+    sliding: Option<Instant>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
 }

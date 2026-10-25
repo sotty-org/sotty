@@ -9,6 +9,14 @@ fn strip(app: &Session, win: WindowId) -> tabbar::Layout {
     ws.tab_layout(ws.view.as_ref().unwrap())
 }
 
+/// `win` 有空位时的格子：系统拖动经过时按它算空位落在哪（[`crate::tabdrag::gap_at`]）。
+#[cfg(target_os = "macos")]
+fn slotted(app: &Session, win: WindowId) -> tabbar::Layout {
+    let ws = app.windows.get(win).unwrap();
+    let torn = app.torn_tab(ws);
+    ws.slotted_layout(ws.view.as_ref().unwrap(), ws.opening(torn, Some(0)))
+}
+
 /// 矩形的中心（逻辑 pt）。
 fn center(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
@@ -60,8 +68,8 @@ fn two_windows(here: usize, there: usize) -> (Offscreen, Vec<TabId>, Vec<TabId>)
 }
 
 /// 在 tab 上按下、拖过阈值以后沿垂直于 tab 栏的方向离开超过 TEAR：发一次 BEGIN_TAB_DRAG（tab、
-/// 跟着指针的矩形、标题），栏里的排序结束，tab 留在原位、画淡，tab 列表不变也不重发；之后再动
-/// 不再发。刚好 TEAR 时还不算。drag_end 撤掉淡显，再调一次什么也不做。
+/// 跟着指针的矩形、标题），栏里的排序结束，tab 原位收起，源窗口切到右边一个 tab，tab 列表不变；
+/// 之后再动不再发。刚好 TEAR 时还不算。drag_end 撤掉收起、切回拖出去的 tab，再调一次什么也不做。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_tab_dragged_across_the_bar_tears_off_once() {
@@ -87,21 +95,77 @@ fn a_tab_dragged_across_the_bar_tears_off_once() {
     assert_eq!(tab_drags(&mut h.app), [(WIN, b, rect, title)]);
     assert!(ws(&h.app).tab_drag.is_none(), "the reorder is over");
     assert_eq!(h.tabs(WIN), [a, b, c]);
-    assert_eq!(h.app.tab_bar_model(ws(&h.app)).faded, Some(1));
-    assert_eq!(native_fx(&mut h.app), [], "the tab list did not change");
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!((model.hidden, model.faded), (Some(1), None));
+    assert_eq!(h.app.active_tab(WIN), Some(c), "the neighbor on the right");
+    let tabs = [a, b, c].map(|id| (id, h.app.tab_title(id))).to_vec();
+    assert_eq!(
+        native_fx(&mut h.app),
+        [NativeFx::Tabs(tabs.clone(), Some(c))],
+        "the list is the same, only the active tab changed"
+    );
     h.app.pointer_moved(WIN, px(x + 40.0, edge + 60.0));
     h.app.pointer_moved(WIN, px(x, y));
     assert_eq!(tab_drags(&mut h.app), [], "once per press");
 
     h.app.drag_end(WIN);
-    assert_eq!(h.app.tab_bar_model(ws(&h.app)).faded, None);
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, None);
     assert!(h.app.system_drag.is_none());
+    assert_eq!(
+        h.app.active_tab(WIN),
+        Some(b),
+        "cancelled: back to the dragged tab"
+    );
     h.app.drag_end(WIN);
     h.app.mouse_button(WIN, left, false, None);
     assert_eq!(h.tabs(WIN), [a, b, c], "the release moves nothing");
+    assert_eq!(native_fx(&mut h.app), [NativeFx::Tabs(tabs, Some(b))]);
 }
 
-/// 窗口里只有一个 tab 时也能拖出来；Esc 取消了的拖动、没过阈值的按下不会拖出来。
+/// 拖出最后一个 tab 时切到左边一个；松手挪进别的窗口以后不切回来；放回自己的 tab 栏时切回来。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_source_shows_a_neighbor_until_the_tab_comes_back() {
+    let (mut h, a, b) = two_windows(3, 1);
+    tear(&mut h, WIN, 2);
+    assert_eq!(h.app.active_tab(WIN), Some(a[1]), "no tab on the right");
+    let y = center(strip(&h.app, WIN2).bar).1;
+    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    h.app.tab_move_to_window(WIN2, a[2], 0);
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), &a[..2]);
+    assert_eq!(h.app.active_tab(WIN), Some(a[1]));
+    assert_eq!(h.tabs(WIN2), [a[2], b[0]]);
+
+    // 放回自己的 tab 栏：挪到最前面，切回它。
+    tear(&mut h, WIN, 1);
+    assert_eq!(h.app.active_tab(WIN), Some(a[0]));
+    let first = center(slotted(&h.app, WIN).tabs[0].tab);
+    assert_eq!(
+        h.app.drop_hover(WIN, px(first.0, first.1), DropKind::Tab),
+        Some(0)
+    );
+    h.app.tab_move_to_window(WIN, a[1], 0);
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), [a[1], a[0]]);
+    assert_eq!(h.app.active_tab(WIN), Some(a[1]));
+
+    // 松在所有窗口外面：tab 等新窗口建好才挪走，drag_end 时不切回去。
+    h.app.set_can_open_windows(true);
+    tear(&mut h, WIN, 0);
+    assert_eq!(h.app.active_tab(WIN), Some(a[0]));
+    h.app.tab_move_to_new_window(WIN, a[1]);
+    h.app.drag_end(WIN);
+    assert_eq!(
+        h.tabs(WIN),
+        [a[1], a[0]],
+        "still here until the window opens"
+    );
+    assert_eq!(h.app.active_tab(WIN), Some(a[0]));
+}
+
+/// 窗口里只有一个 tab 时也能拖出来，它不收起，画淡留在原位；经过自己的 tab 栏时落在它自己那一格
+/// （虚线框画在它那里）。Esc 取消了的拖动、没过阈值的按下不会拖出来。
 #[test]
 #[cfg(target_os = "macos")]
 fn tearing_off_needs_a_live_drag_but_not_a_second_tab() {
@@ -112,6 +176,18 @@ fn tearing_off_needs_a_live_drag_but_not_a_second_tab() {
     let torn = tab_drags(&mut h.app);
     assert_eq!(torn.len(), 1, "{torn:?}");
     assert_eq!(torn[0].1, lone);
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!((model.hidden, model.faded), (None, Some(0)));
+    let l = strip(&h.app, WIN);
+    let (x, y) = center(l.tabs[0].tab);
+    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Tab), Some(0));
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!(model.drop_slot, Some(l.tabs[0].tab));
+    assert_eq!(
+        h.app
+            .drop_hover(WIN, px(l.area.x + l.area.w - 1.0, y), DropKind::Tab),
+        Some(0)
+    );
     h.app.drag_end(WIN);
     let left = Some(kelp_core::MouseButton::Left);
     h.app.mouse_button(WIN, left, false, None);
@@ -136,19 +212,19 @@ fn tearing_off_needs_a_live_drag_but_not_a_second_tab() {
     assert!(h.app.system_drag.is_none());
 }
 
-/// drop_hover：tab 栏上按中点算格子、画插入线；别的窗口的终端区插到最后；源窗口的终端区、
-/// 拖的东西对不上时不收并清掉插入线。drop_exit 清掉插入线。drag_end 清掉所有窗口的，之后什么
-/// 都不收。
+/// drop_hover：tab 栏上指针在哪一格就让出哪一格，画虚线框；别的窗口的终端区插到最后；源窗口里
+/// 拖出去的 tab 收起，返回值按完整列表算，终端区上不收；拖的东西对不上时不收并清掉提示。drop_exit
+/// 清掉提示。drag_end 清掉所有窗口的，之后什么都不收。
 #[test]
 #[cfg(target_os = "macos")]
-fn drop_hover_marks_where_the_tab_would_land() {
+fn drop_hover_opens_a_gap_where_the_tab_would_land() {
     let (mut h, a, _) = two_windows(2, 2);
     tear(&mut h, WIN, 0);
     assert_eq!(tab_drags(&mut h.app).len(), 1);
     let mark = |app: &Session, win| app.windows.get(win).unwrap().drop_hint.map(|h| h.mark);
-    let l2 = strip(&h.app, WIN2);
-    let y = center(l2.bar).1;
-    let past_first = l2.tabs[1].tab.x + 1.0;
+    let s2 = slotted(&h.app, WIN2);
+    assert_eq!(s2.tabs.len(), 3, "two tabs and the gap");
+    let slot = |l: &tabbar::Layout, i: usize| center(l.tabs[i].tab);
     let hover = |h: &mut Offscreen, win, (x, y): (f32, f32), kind| {
         take_frames(&h.app);
         let got = h.app.drop_hover(win, px(x, y), kind);
@@ -156,38 +232,55 @@ fn drop_hover_marks_where_the_tab_would_land() {
     };
 
     assert_eq!(
-        hover(&mut h, WIN2, (past_first, y), DropKind::Tab),
+        hover(&mut h, WIN2, slot(&s2, 1), DropKind::Tab),
         (Some(1), true)
     );
-    assert_eq!(mark(&h.app, WIN2), Some(DropMark::Line(1)));
+    assert_eq!(mark(&h.app, WIN2), Some(DropMark::Gap(1)));
     let model = h.app.tab_bar_model(h.app.windows.get(WIN2).unwrap());
-    assert_eq!((model.insertion, model.drop_frame), (Some(1), None));
     assert_eq!(
-        hover(&mut h, WIN2, (past_first, y), DropKind::Tab),
+        (model.drop_slot, model.drop_frame),
+        (Some(s2.tabs[1].tab), None)
+    );
+    let w2 = h.app.windows.get(WIN2).unwrap();
+    let drawn = w2.arranged_tab_layout(w2.view.as_ref().unwrap(), None);
+    assert_eq!(drawn.tabs[0].tab, s2.tabs[0].tab);
+    assert_eq!(
+        drawn.tabs[1].tab, s2.tabs[2].tab,
+        "the second tab moved over"
+    );
+    assert_eq!(
+        hover(&mut h, WIN2, slot(&s2, 1), DropKind::Tab),
         (Some(1), false),
         "unchanged, no frame"
     );
-    assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
+    let (x, y) = slot(&s2, 0);
+    assert_eq!(h.app.drop_hover(WIN2, px(x, y), DropKind::Tab), Some(0));
     let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
     assert_eq!(
         h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Tab),
         Some(2)
     );
-    assert_eq!(mark(&h.app, WIN2), Some(DropMark::Line(2)), "at the end");
+    assert_eq!(mark(&h.app, WIN2), Some(DropMark::Gap(2)), "at the end");
 
     assert_eq!(
         h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Pane),
         None
     );
     assert_eq!(mark(&h.app, WIN2), None, "a pane is not being dragged");
-    h.app.drop_hover(WIN2, px(past_first, y), DropKind::Tab);
+    let (x, y) = slot(&s2, 1);
+    h.app.drop_hover(WIN2, px(x, y), DropKind::Tab);
     h.app.drop_exit(WIN2);
     assert_eq!(mark(&h.app, WIN2), None);
 
-    // 源窗口：tab 栏上照常（就是排序），终端区上是取消。
-    let l = strip(&h.app, WIN);
-    let end = l.tabs[1].tab.x + l.tabs[1].tab.w - 1.0;
-    assert_eq!(h.app.drop_hover(WIN, px(end, y), DropKind::Tab), Some(2));
+    // 源窗口：拖出去的第 0 个收起，还剩一个 tab 加空位两格。第 1 格在收起的 tab 后面，换成完整
+    // 列表是 2；终端区上是取消。
+    let s1 = slotted(&h.app, WIN);
+    assert_eq!(s1.tabs.len(), 2);
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, Some(0));
+    let (x, y) = slot(&s1, 1);
+    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Tab), Some(2));
+    let (x0, y0) = slot(&s1, 0);
+    assert_eq!(h.app.drop_hover(WIN, px(x0, y0), DropKind::Tab), Some(0));
     let grid = center(h.app.windows.view(WIN).unwrap().chrome.grid);
     assert_eq!(
         h.app.drop_hover(WIN, px(grid.0, grid.1), DropKind::Tab),
@@ -195,12 +288,13 @@ fn drop_hover_marks_where_the_tab_would_land() {
     );
     assert_eq!(mark(&h.app, WIN), None);
 
-    h.app.drop_hover(WIN, px(end, y), DropKind::Tab);
-    h.app.drop_hover(WIN2, px(past_first, y), DropKind::Tab);
+    h.app.drop_hover(WIN, px(x, y), DropKind::Tab);
+    let (x2, y2) = slot(&s2, 1);
+    h.app.drop_hover(WIN2, px(x2, y2), DropKind::Tab);
     h.app.drag_end(WIN);
     assert_eq!((mark(&h.app, WIN), mark(&h.app, WIN2)), (None, None));
     assert_eq!(
-        h.app.drop_hover(WIN2, px(past_first, y), DropKind::Tab),
+        h.app.drop_hover(WIN2, px(x2, y2), DropKind::Tab),
         None,
         "nothing is being dragged"
     );
@@ -208,7 +302,7 @@ fn drop_hover_marks_where_the_tab_would_land() {
 }
 
 /// 挂着 sheet（发了 SHOW_DIALOG、还没回报）、正在关的窗口不收：drop_hover 返回 None，
-/// tab_move_to_window 什么也不做，两者都清掉插入线。sheet 收起以后又收。
+/// tab_move_to_window 什么也不做，两者都清掉提示。sheet 收起以后又收。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_window_with_a_sheet_takes_no_drop() {
@@ -275,7 +369,7 @@ fn a_collapsed_sidebar_shows_a_frame_instead() {
         Some(1)
     );
     let model = h.app.tab_bar_model(h.app.windows.get(WIN2).unwrap());
-    assert_eq!(model.insertion, None);
+    assert_eq!(model.drop_slot, None);
     assert_eq!(model.drop_frame, Some(Rect::new(0.0, 0.0, 400.0, 250.0)));
 }
 
@@ -297,13 +391,9 @@ fn a_pane_drag_lands_only_on_a_tab_strip() {
         h.app.system_drag.map(|d| d.item),
         Some(Dragged::Pane(b.pane))
     );
-    let l = strip(&h.app, WIN);
-    let (x, y) = center(l.tabs[0].tab);
-    assert_eq!(
-        h.app.drop_hover(WIN, px(x + 1.0, y), DropKind::Pane),
-        Some(1)
-    );
-    assert_eq!(h.app.drop_hover(WIN, px(x + 1.0, y), DropKind::Tab), None);
+    let (x, y) = center(slotted(&h.app, WIN).tabs[1].tab);
+    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Pane), Some(1));
+    assert_eq!(h.app.drop_hover(WIN, px(x, y), DropKind::Tab), None);
     assert_eq!(
         h.app
             .drop_hover(WIN, px(rb.x + 20.0, rb.y + 20.0), DropKind::Pane),
@@ -313,7 +403,7 @@ fn a_pane_drag_lands_only_on_a_tab_strip() {
     assert!(h.app.system_drag.is_none());
 }
 
-/// 漏调了 drag_end：源窗口下一次按下时 Rust 自己收尾（淡显、插入线），别的窗口里的按下不算。
+/// 漏调了 drag_end：源窗口下一次按下时 Rust 自己收尾（收起、空位），别的窗口里的按下不算。
 #[test]
 #[cfg(target_os = "macos")]
 fn the_next_press_in_the_source_ends_a_forgotten_drag() {
@@ -328,12 +418,12 @@ fn the_next_press_in_the_source_ends_a_forgotten_drag() {
     h.app.pointer_moved(WIN, px(out.0, out.1));
     h.app.mouse_button(WIN, left, true, None);
     assert!(h.app.system_drag.is_none());
-    assert_eq!(h.app.tab_bar_model(ws(&h.app)).faded, None);
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, None);
     assert_eq!(h.app.windows.get(WIN2).unwrap().drop_hint, None);
 }
 
-/// 拖动只属于源窗口：只有源窗口里的 tab 画淡，松手挪进别的窗口以后、drag_end 之前也不在那边
-/// 画淡；别的窗口调 drag_end 不算，拖动、淡显和插入线都还在。
+/// 拖动只属于源窗口：只有源窗口里的 tab 收起，松手挪进别的窗口以后、drag_end 之前也不在那边
+/// 收起；别的窗口调 drag_end 不算，拖动、收起和空位都还在。
 #[test]
 #[cfg(target_os = "macos")]
 fn only_the_source_fades_and_ends_the_drag() {
@@ -342,20 +432,20 @@ fn only_the_source_fades_and_ends_the_drag() {
     let y = center(strip(&h.app, WIN2).bar).1;
     assert_eq!(h.app.drop_hover(WIN2, px(2.0, y), DropKind::Tab), Some(0));
     let win2 = h.app.windows.get(WIN2).unwrap();
-    assert_eq!(h.app.tab_bar_model(win2).faded, None);
+    assert_eq!(h.app.tab_bar_model(win2).hidden, None);
     h.app.drag_end(WIN2);
     assert!(h.app.system_drag.is_some());
-    assert_eq!(h.app.tab_bar_model(ws(&h.app)).faded, Some(1));
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, Some(1));
     assert!(h.app.windows.get(WIN2).unwrap().drop_hint.is_some());
     h.app.tab_move_to_window(WIN2, a[1], 0);
     assert!(h.app.system_drag.is_some());
     assert_eq!(h.tabs(WIN2)[0], a[1]);
     let win2 = h.app.windows.get(WIN2).unwrap();
-    assert_eq!(h.app.tab_bar_model(win2).faded, None);
+    assert_eq!(h.app.tab_bar_model(win2).hidden, None);
 }
 
-/// 漏调了 drag_end 又在别的窗口拖出一个 tab：新的拖动开始时清掉旧拖动留下的插入线，旧的源
-/// 窗口不再画淡。
+/// 漏调了 drag_end 又在别的窗口拖出一个 tab：新的拖动开始时清掉旧拖动留下的空位，旧的源
+/// 窗口不再收起。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_new_drag_clears_the_marks_of_a_forgotten_one() {
@@ -367,10 +457,10 @@ fn a_new_drag_clears_the_marks_of_a_forgotten_one() {
     tear(&mut h, WIN2, 0);
     assert_eq!(tab_drags(&mut h.app).len(), 2);
     assert_eq!(h.app.windows.get(WIN2).unwrap().drop_hint, None);
-    assert_eq!(h.app.tab_bar_model(ws(&h.app)).faded, None);
+    assert_eq!(h.app.tab_bar_model(ws(&h.app)).hidden, None);
 }
 
-/// 源窗口在拖动中被释放（tab 挪走以后它空了）：忘掉拖的东西，清掉别的窗口的插入线。
+/// 源窗口在拖动中被释放（tab 挪走以后它空了）：忘掉拖的东西，清掉别的窗口的空位。
 #[test]
 #[cfg(target_os = "macos")]
 fn freeing_the_source_forgets_the_drag() {
@@ -423,7 +513,7 @@ fn the_strip_scrolls_by_time_near_its_ends() {
     let s = scroll(&h.app);
     assert!(s >= speed * 0.04 && s < speed * 0.045, "{s}");
     let (x, y) = at;
-    assert_eq!(second, crate::tabdrag::insertion(&strip(&h.app, WIN), x, y));
+    assert_eq!(second, crate::tabdrag::gap_at(&slotted(&h.app, WIN), x, y));
     assert!(first.is_some());
     assert!(take_frames(&h.app).contains(&WIN));
     back(&mut h.app, Duration::from_secs(10));
@@ -473,4 +563,76 @@ fn reordering_scrolls_near_the_ends_too() {
     assert!(h.app.windows.view(WIN).unwrap().tab_scroll > 0.0);
     h.app.mouse_button(WIN, left, false, None);
     assert_eq!(super::ws(&h.app).edge_scroll, None);
+}
+
+/// 拖出去收起时其他 tab 滑过去：滑的时候每一帧都要下一帧；滑完画一次终点，之后不再要帧（空闲时
+/// 不醒）。减弱动态效果时不滑。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_collapse_slides_and_then_stops_asking_for_frames() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    for _ in 0..3 {
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+    }
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    take_frames(&h.app);
+    let moving = |app: &Session| ws(app).tab_slide.moving();
+    assert!(!moving(&h.app));
+
+    tear(&mut h, WIN, 1);
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert!(moving(&h.app));
+    assert_eq!(take_frames(&h.app), [WIN], "the next frame of the slide");
+    h.app.render(WIN);
+    assert_eq!(take_frames(&h.app), [WIN]);
+
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    assert!(!moving(&h.app));
+    assert_eq!(take_frames(&h.app), [], "landed: no more frames");
+    h.app.render(WIN);
+    assert_eq!(take_frames(&h.app), []);
+
+    h.app.set_reduce_motion(true);
+    h.app.drag_end(WIN);
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert!(!moving(&h.app), "reduce motion");
+    assert_eq!(take_frames(&h.app), []);
+}
+
+/// 拖放经过时按"tab 加空位"的格子数滚：滚到底时最后那个空位整个露出来。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_strip_scrolls_far_enough_to_show_the_last_gap() {
+    let (mut h, a, _) = two_windows(12, 1);
+    h.app.tab_select(WIN, a[0]);
+    h.app.start_system_drag(WIN2, Dragged::Tab(a[0]));
+    h.app.sync_tab_scroll(WIN);
+    let l = strip(&h.app, WIN);
+    let at = (l.area.x + l.area.w - 1.0, center(l.bar).1);
+    for _ in 0..200 {
+        h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+        let ws = ws_mut(&mut h.app);
+        if let Some(t) = ws.edge_scroll {
+            ws.edge_scroll = Some(t - EDGE_MAX_STEP);
+        }
+    }
+    assert_eq!(ws(&h.app).edge_scroll, None, "reached the end");
+    let s = slotted(&h.app, WIN);
+    let last = s.tabs.last().unwrap().tab;
+    assert_eq!(s.tabs.len(), 13);
+    assert!(
+        last.x + last.w <= s.area.x + s.area.w + 0.01,
+        "{last:?} vs {:?}",
+        s.area
+    );
+    assert_eq!(
+        h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab),
+        Some(12)
+    );
 }
