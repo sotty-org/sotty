@@ -422,10 +422,18 @@ impl FontStamp {
     }
 }
 
-/// [`nerd_families`] 看哪些目录的修改时间。测试里一个也不看：本机的字体目录 10 s 内改过时
-/// （用户刚装过字体）进程级缓存不缓存，测缓存的测试就会挂，而且很难想到是这个原因。
+/// 换掉 [`nerd_families`] 看的目录，只有测试设（见 `a_font_change_notification_rescans_the_nerd_families`）：
+/// 本机的字体目录 10 s 内改过时（用户刚装过字体）进程级缓存不缓存，测缓存的测试就会挂，而且很难想到
+/// 是这个原因。设了以后整个测试进程都用它。
+static WATCHED_DIRS: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
+
+/// [`nerd_families`] 看哪些目录的修改时间：平时是 [`font_dirs`]
 fn watched_font_dirs() -> Vec<PathBuf> {
-    if cfg!(test) { Vec::new() } else { font_dirs() }
+    WATCHED_DIRS
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(font_dirs)
 }
 
 /// 装字体会改的目录：用户的和本机的。系统字体目录只随系统更新变
@@ -1292,11 +1300,16 @@ mod tests {
     /// 真的进程级缓存：字体没变时两次拿到的是同一份；CoreText 发字体变更通知以后重扫。
     /// 别的测试建字体时后台线程也在调 `nerd_families`，没变时它们不会换掉缓存，只有它们在
     /// 第一次存进去之前就开始扫才会换一次，所以"同一份"多试几次。
-    /// 测试里 `nerd_families` 不看本机的字体目录（[`watched_font_dirs`]），所以用户刚装过字体也不影响。
+    /// 测试把 `nerd_families` 看的目录换成临时目录（[`WATCHED_DIRS`]），所以用户刚装过字体也不影响。
     #[test]
     fn a_font_change_notification_rescans_the_nerd_families() {
-        // settled 只由这条测试决定：不看本机的字体目录
-        assert!(watched_font_dirs().is_empty());
+        // 平时看的就是 font_dirs()。只有这条测试换它，所以换之前还是平时的
+        assert_eq!(watched_font_dirs(), font_dirs());
+        // settled 只由这条测试决定：换成一个一分钟前改过的临时目录，不看本机的字体目录。测完换成空列表
+        // 再删目录，之后别的测试建字体时也不看本机的
+        let dir = settled_dir("kelp-font-watched");
+        *WATCHED_DIRS.lock().unwrap() = Some(vec![dir.clone()]);
+        assert_eq!(watched_font_dirs(), std::slice::from_ref(&dir));
         let same = (0..5).any(|_| {
             let a = nerd_families();
             Arc::ptr_eq(&a, &nerd_families())
@@ -1319,6 +1332,56 @@ mod tests {
             "没收到字体变更通知"
         );
         assert!(!Arc::ptr_eq(&before, &nerd_families()), "通知以后没有重扫");
+        // 看的目录刚改过：不缓存，每次都是新扫的；改回一分钟前又缓存
+        let set_modified = |t| {
+            std::fs::File::open(&dir)
+                .and_then(|f| f.set_modified(t))
+                .unwrap()
+        };
+        set_modified(SystemTime::now());
+        assert!(
+            !Arc::ptr_eq(&nerd_families(), &nerd_families()),
+            "目录刚改过还用缓存"
+        );
+        set_modified(SystemTime::now() - Duration::from_secs(60));
+        let same = (0..5).any(|_| {
+            let a = nerd_families();
+            Arc::ptr_eq(&a, &nerd_families())
+        });
+        assert!(same, "目录稳定下来以后没有再缓存");
+        *WATCHED_DIRS.lock().unwrap() = Some(Vec::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 系统临时目录下的一个空目录，修改时间设成一分钟前（早过了 FONT_DIR_SETTLE）
+    fn settled_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let minute_ago = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::open(&dir)
+            .and_then(|f| f.set_modified(minute_ago))
+            .unwrap();
+        dir
+    }
+
+    /// 走真的时钟（FontStamp::now）：每个目录都一分钟没改过才算稳定，有一个刚改过就不算
+    #[test]
+    fn a_font_stamp_is_settled_only_when_every_dir_is() {
+        let old = settled_dir("kelp-font-old");
+        let new = std::env::temp_dir().join(format!("kelp-font-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&new);
+        std::fs::create_dir(&new).unwrap();
+        let settled = |dirs: &[PathBuf]| FontStamp::now(dirs).settled;
+        let results = (
+            settled(std::slice::from_ref(&old)),
+            settled(&[old.clone(), new.clone()]),
+            settled(&[new.clone(), old.clone()]),
+            settled(std::slice::from_ref(&new)),
+        );
+        std::fs::remove_dir_all(&old).unwrap();
+        std::fs::remove_dir_all(&new).unwrap();
+        assert_eq!(results, (true, false, false, false));
     }
 
     /// 往字体目录里放了文件（拷字体进去的装法），stamp 就变
