@@ -55,7 +55,7 @@ final class TestSafetyTests: XCTestCase {
         let saved = TerminalWindowController.openDraggingSession
         defer { TerminalWindowController.openDraggingSession = saved }
         var opened = 0
-        TerminalWindowController.openDraggingSession = { _, _, _, _ in
+        TerminalWindowController.openDraggingSession = { _, _, _, _, _ in
             opened += 1
             return true
         }
@@ -73,9 +73,9 @@ final class TestSafetyTests: XCTestCase {
                 pressure: 1))
         let item = NSDraggingItem(pasteboardWriter: NSPasteboardItem())
         XCTAssertFalse(window.isVisible)
-        XCTAssertFalse(TerminalWindowController.beginDraggingSession(view, [item], event, Source()))
+        XCTAssertFalse(TerminalWindowController.beginDraggingSession(view, [item], event, Source(), true))
         XCTAssertFalse(
-            TerminalWindowController.beginDraggingSession(NSView(), [item], event, Source()), "no window")
+            TerminalWindowController.beginDraggingSession(NSView(), [item], event, Source(), true), "no window")
         XCTAssertEqual(opened, 0)
     }
 

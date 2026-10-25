@@ -22,9 +22,10 @@ enum TabDrag {
         board.string(forType: type).flatMap { UInt64($0) }
     }
 
-    /// 本进程拖出来的 tab。别的进程的拖动没有来源（draggingSource 是 nil）。
+    /// 本进程终端窗口拖出来的 tab。别的进程的拖动（draggingSource 是 nil）、别的来源都返回 nil，
+    /// 和 PaneDrag.pane(in:) 一样。
     static func tab(in info: NSDraggingInfo) -> UInt64? {
-        guard info.draggingSource != nil else { return nil }
+        guard info.draggingSource is TerminalWindowController else { return nil }
         return tab(on: info.draggingPasteboard)
     }
 
@@ -137,7 +138,8 @@ extension TerminalWindowController {
     /// BEGIN_TAB_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
     /// NSApp.currentEvent 就是这次拖动。拖动图像的中心对着被拖的 tab 现在画的地方。开不了会话
     /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果
-    /// 回调里调，被拖的 tab 不再画淡。
+    /// 回调里调，被拖的 tab 不再画淡。取消、松在不收的地方时图像不滑回起点：松在 app 外面是开新
+    /// 窗口，滑回去再弹出窗口不对；源 tab 收起以后原位也被邻居占了。
     func beginTabDrag(_ drag: TabDrag.Start) {
         guard let event = Self.currentEvent(), event.type == .leftMouseDragged, event.window === window
         else {
@@ -152,7 +154,7 @@ extension TerminalWindowController {
             width: image.size.width, height: image.size.height)
         let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(drag.tab))
         item.setDraggingFrame(frame, contents: image)
-        guard Self.beginDraggingSession(view, [item], event, self) else {
+        guard Self.beginDraggingSession(view, [item], event, self, false) else {
             dragEnd()
             return
         }
@@ -172,7 +174,7 @@ extension TerminalWindowController {
     /// （按 Esc 取消时 operation 也是 none，当前事件是 keyDown）、落点又不算落在 Kelp 上
     /// （dropsOnKelp：终端窗口被别的 app 盖住时，松在那个 app 上算拖出）时，开新窗口放这个 tab：
     /// 大小照这个窗口，摆成拖出来那一点正好在松手的地方，再收进那块屏幕。落在终端窗口里、Rust 又
-    /// 不收（源窗口自己的终端区）：算取消，滑回原处。窗口已经关了时 handle 是 nil，什么也不开。
+    /// 不收（源窗口自己的终端区）：算取消，tab 留在原处。窗口已经关了时 handle 是 nil，什么也不开。
     func tabDragEnded(_ tab: UInt64, at screenPoint: NSPoint, dropped: Bool) {
         let grab = tabGrab ?? NSSize(width: window.frame.width / 2, height: 0)
         tabGrab = nil

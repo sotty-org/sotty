@@ -812,14 +812,14 @@ Swift 调进 Rust 的其他入口：
 **第 2 步：拖动**（ABI 19；Rust 是 kelp-d9 的 dev/kelp-step2，Swift 是 kelp-e2 的 dev/kelp-step2-swift，两支一起合）。规则以 `kelp.h` 的"tab 和 pane 的拖放"一节为准：
 
 - 源窗口：
-  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`（tab、它这一刻画在哪、标题）。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），拖动图像的中心对着 rect 的中心，pasteboard 里只有 tab 的编号。
+  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`（tab、它这一刻画在哪、标题）。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），拖动图像的中心对着 rect 的中心，pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的是 true）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；阶段 A 起源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
   - 按下 pane 顶边中间的抓手（看得到两个以上 pane 时 Rust 画）时，Rust 在那次 `kelp_window_mouse_button` 里发 `BEGIN_PANE_DRAG`，Swift 用这次 mouseDown 开会话（`PaneDrag.swift`）。
-  - 开不了会话（窗口没显示，测试里都是；当前事件不是这个窗口的那次拖动或按下）时，Swift 就在效果回调里调 `kelp_window_drag_end`：被拖的 tab 不再画淡，Rust 忘掉在拖什么。
+  - 开不了会话（窗口没显示，测试里都是；当前事件不是这个窗口的那次拖动或按下）时，Swift 就在效果回调里调 `kelp_window_drag_end`：被拖的 tab 回到原位（阶段 A 起撤掉收起，只有一个 tab 时撤掉淡显），Rust 忘掉在拖什么。
   - 会话结束（`sessionEnded`，所有结局都走）：拖的是 tab、没放下、是松开鼠标、又不算落在 Kelp 上时，先 `kelp_tab_move_to_new_window`（照旧）；然后 `kelp_window_drag_end`；最后照旧按落点补报指针。源窗口在拖动中被拆空关掉了（handle 是 nil）就不调 `drag_end`，Rust 释放窗口时自己收尾。
-- 目标窗口（任何一个终端窗口的 view，包括源窗口自己；`Drop.swift` 的 `ChromeDrop`）：本进程拖来的 tab 或 pane，`draggingEntered`、`draggingUpdated` 里调 `kelp_window_drop_hover`，返回格子时给 `.move`，不收（`SIZE_MAX`）时给 `[]`；`draggingExited` 调 `kelp_window_drop_exit`；`performDragOperation` 在松手的位置再问一次，拿回答调 `kelp_tab_move_to_window` 或 `kelp_pane_move_to_tab`。插入线、侧栏收起时沿内容区的那圈框、tab 条两端的自动滚动（`EDGE` 24 pt）都由 Rust 画、Rust 按时间推。
+- 目标窗口（任何一个终端窗口的 view，包括源窗口自己；`Drop.swift` 的 `ChromeDrop`）：本进程拖来的 tab 或 pane，`draggingEntered`、`draggingUpdated` 里调 `kelp_window_drop_hover`，返回格子时给 `.move`，不收（`SIZE_MAX`）时给 `[]`；`draggingExited` 调 `kelp_window_drop_exit`；`performDragOperation` 在松手的位置再问一次，拿回答调 `kelp_tab_move_to_window` 或 `kelp_pane_move_to_tab`，回答原样传，不换算（阶段 A 起源 tab 收起了也按挪动之前的完整列表算，见 kelp-shell.md §4.1）。让出的空位（阶段 A 起代替插入线）、侧栏收起时沿内容区的那圈框、tab 条两端的自动滚动（`EDGE` 24 pt）都由 Rust 画、Rust 按时间推。
 - 收不收由 Rust 定，Swift 不分情况：tab 落在 tab 条上插在落点；落在别的窗口的终端区、标题栏上插到最后；落在源窗口自己的终端区上是取消（免得手一抖挪到最后）；pane 只落在 tab 条上；窗口正在关、挂着 sheet 时都不收（"Close window?" 确认以后会连刚挪进来的 tab 一起关掉）。
-- 窗口里只有一个 tab 时也能拖：落在别的窗口上照常挪过去，源窗口空了关掉；松在所有窗口外面时 `kelp_tab_move_to_new_window` 什么也不做，拖动图像滑回去。
-- 测试（Swift）：`TerminalViewTests.testTabsAndPanesAskWhereTheyLand`（view 怎么问、怎么交，别的进程的同类型不收）；`RuntimeTests` 接真库的 `testATornTabLandsWhereRustSays`（顶部 tab 条拖出、源窗口的 tab 条收、源窗口的终端区不收、别的窗口的终端区收、落在别的窗口的 tab 条上挪过去、会话结束后不再收、不开新窗口）、`testATabDropsIntoAWindowWithItsSidebarHidden`（从侧栏往右拖出、落进收起了侧栏的窗口插到最后）、`testAHiddenWindowEndsATabDragAtOnce`、`testAPaneDragsOntoAnotherWindowsStrip`（窗口没显示时当场收尾；开了会话时终端区不收、tab 条收，pane 成了新 tab）。开会话全换成记录的，真的那一步换成计数的（AGENTS.md）。
+- 窗口里只有一个 tab 时也能拖：落在别的窗口上照常挪过去，源窗口空了关掉；松在所有窗口外面时 `kelp_tab_move_to_new_window` 什么也不做，拖动图像消失，tab 留在原处。
+- 测试（Swift）：`TerminalViewTests.testTabsAndPanesAskWhereTheyLand`（view 怎么问、怎么交，别的进程的、不是终端窗口拖来的同类型不收）；`RuntimeTests` 接真库的 `testATornTabLandsWhereRustSays`（顶部 tab 条拖出、源窗口的 tab 条收、源窗口的终端区不收、别的窗口的终端区收、落在别的窗口的 tab 条上挪过去、会话结束后不再收、不开新窗口）、`testATabDropsIntoAWindowWithItsSidebarHidden`（从侧栏往右拖出、落进收起了侧栏的窗口插到最后）、`testAHiddenWindowEndsATabDragAtOnce`、`testAPaneDragsOntoAnotherWindowsStrip`（窗口没显示时当场收尾；开了会话时终端区不收、tab 条收，pane 成了新 tab）。开会话全换成记录的，真的那一步换成计数的（AGENTS.md）。
 - 还没有的：tab 的 VoiceOver 元素挪到 A2b（kelp-ac，tab 的位置改成按需查询，不放进 `TABS_CHANGED`）；`TabAnnouncer` 的播报照常。tab 松在 Kelp 的 Settings 窗口上会当成拖出窗口、开新窗口（`dropsOnKelp` 只按终端窗口的 frame 判断，原生版就是这样），要不要改等用户看过再定。
 
 ### 3.7 字符串、内存、错误
@@ -1516,17 +1516,19 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - tab 多到放不下：开 20 个 tab，tab 条怎么处理溢出（格子变窄、截断、能不能滚）记下来；切到最后一个 tab 时它在视野里。侧栏在左时开到列表放不下，切到最后一个，它在视野里。
   - 一边跑 `while :; do date; sleep 0.2; done`，一边拖 tab 条空白处移动窗口、拖侧栏边缘：输出照常刷新。
   - 背景模糊：配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和 tab 条、侧栏一起透明、模糊，看不出接缝；没有 Liquid Glass 的胶囊或玻璃侧栏。
-- 拖 tab 和 pane（回到 Drawn 第 2 步，dev/kelp-step2-swift）。开两个窗口（⌘N），左边的开 3 个 tab：
-  - 拖出手感：按住第二个 tab 往右拖，它先在 tab 条里跟着指针走、别的 tab 让开；再往下拖，离开 tab 条超过约 24 pt 时变成系统的拖动图像：图像出现在指针下面，不跳，原位的 tab 变淡。拖回自己的 tab 条上方，出现插入线，松开挪到那里。拖到一半按 Esc：图像滑回去，tab 不再淡。侧栏在左时往右拖出侧栏，一样。
-  - 插入线：拖到另一个窗口的 tab 条上方，指针经过各格时插入线跟着移；松开以后 tab 插在插入线的位置，成为那个窗口的活动 tab，原窗口少一个。
+- 拖 tab 和 pane（回到 Drawn 第 2 步，dev/kelp-step2-swift；阶段 A 的让出一格和收起，dev/kelp-drag-a 和 dev/kelp-drag-a-swift）。开两个窗口（⌘N），左边的开 3 个 tab：
+  - 拖出手感：按住第二个 tab 往右拖，它先在 tab 条里跟着指针走、别的 tab 滑开让位；再往下拖，离开 tab 条超过约 24 pt 时变成系统的拖动图像：图像出现在指针下面，不跳；原位的 tab 收起，邻居滑过来补上，窗口切到右边的 tab（拖的是最后一个时切到左边的）。拖回自己的 tab 条上方，让出一格、画虚线框，松开挪到那里。拖到一半按 Esc：图像不滑回去，tab 回到原位，窗口切回它。侧栏在左时往右拖出侧栏，一样。
+  - 系统拖动图像和虚线空位同时出现（阶段 A 不藏图像，B1 再藏）：看这个样子能不能接受，记下来。
+  - 让出一格：拖到另一个窗口的 tab 条上方，指针经过各格时空位跟着移，邻居滑开；松开以后 tab 落在空位上，成为那个窗口的活动 tab，原窗口少一个。
   - 自动滚动：另一个窗口开 20 个 tab 让 tab 条放不下，拖着 tab 停在它的 tab 条一端约 24 pt 以内：tab 条自己滚，越靠近端点越快，离开端点区就停；松开插在滚到的地方。
-  - 松在终端区上：松在另一个窗口的终端区上，插入线出现在它的 tab 条末尾，松开 tab 挪到最后；松在原窗口自己的终端区上：取消，图像滑回去。
+  - 松在终端区上：松在另一个窗口的终端区上，它的 tab 条最后让出一格，松开 tab 挪到最后；松在原窗口自己的终端区上：取消，图像不滑回去，tab 留在原处。
   - 侧栏收起时的框：把另一个窗口的 tab 放到左边，再收起它的侧栏（View 菜单的 Hide Sidebar），拖 tab 进去：沿它的内容区边上出现一圈强调色的框；松开 tab 挪进去成为最后一个。
   - 拖出窗口：松在桌面上：开一个新窗口放这个 tab，摆在松手的地方，原窗口少一个。松在别的 app 的窗口上也一样。
-  - 唯一的 tab：窗口只有一个 tab 时把它拖到桌面上松开：什么也不发生，图像滑回去，窗口还在。把它拖到另一个窗口的 tab 条上松开：tab 挪过去，原窗口关掉。
-  - 确认框挂着时：在另一个窗口里跑 `sleep 600`，点它的红灯挂上 "Close window?"，不回答，把 tab 拖过去：没有插入线，指针不显示可以放，松开图像滑回去。
-  - pane：⌘D 分屏，指针移到 pane 顶边中间，出现抓手（指针变成手形）；拖抓手到另一个窗口的 tab 条上松开：pane 成为那边的新 tab，原来的 tab 只剩一个 pane。拖到终端区上松开：取消。
+  - 唯一的 tab：窗口只有一个 tab 时拖出去：tab 留在原位画淡，不收起；拖到桌面上松开：什么也不发生，图像不滑回去，窗口还在。把它拖到另一个窗口的 tab 条上松开：tab 挪过去，原窗口关掉。
+  - 确认框挂着时：在另一个窗口里跑 `sleep 600`，点它的红灯挂上 "Close window?"，不回答，把 tab 拖过去：不让出空位，指针不显示可以放，松开图像不滑回去，tab 留在原窗口。
+  - pane：⌘D 分屏，指针移到 pane 顶边中间，出现抓手（指针变成手形）；拖抓手到另一个窗口的 tab 条上：让出一格；松开：pane 成为那边的新 tab，原来的 tab 只剩一个 pane。拖到终端区上松开：取消，图像滑回抓手那里（pane 照旧滑回，tab 不滑）。
   - 一边跑 `while :; do date; sleep 0.2; done`，一边把 tab 在两个窗口之间拖来拖去：输出照常刷新。
+  - 平时开着"减弱动态效果"（系统设置 › 辅助功能 › 显示）的话：tab 不滑，直接到位。没开的跳过这条，不要为它去改系统设置。
   - 现有行为，记下来就行：tab 松在 Settings 窗口上会开新窗口（见 §3.6 "回到 Drawn" 第 2 步的"还没有的"）。
 - 多窗口（第 4b 阶段第 3 步）：
   - ⌘N：开出第二个窗口，错开在原来窗口的右下方，大小和第一个窗口一样，成为 key window。原来窗口的活动 pane 在 home 时，新窗口的 tab 也在 home。

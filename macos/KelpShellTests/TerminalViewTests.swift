@@ -351,6 +351,7 @@ final class TerminalViewTests: XCTestCase {
         recorder.drops = []
         recorder.hoverSlot = 0
         XCTAssertTrue(offer(TabDrag.pasteboardItem(7), source: nil) == ([], false), "another process")
+        XCTAssertTrue(offer(TabDrag.pasteboardItem(7), source: NSObject()) == ([], false), "not a terminal window")
         XCTAssertTrue(offer(pane.pasteboardItem, source: NSObject()) == ([], false), "not a terminal window")
         XCTAssertEqual(recorder.drops, [])
 
