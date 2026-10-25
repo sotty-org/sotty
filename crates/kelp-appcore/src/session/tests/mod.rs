@@ -1412,6 +1412,89 @@ fn panes_moved_to_another_window_draw_there() {
     draw_both(&mut h);
 }
 
+/// 悬停的链接记在 pane 上：pane 挪进别的窗口以后还在（新窗口的渲染器照样画它，见 kelp-render 的
+/// `a_pane_drawn_by_another_renderer_is_rebuilt_there`），指针在原来的窗口里再一动就清掉：指针
+/// 下面已经不是它了。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_hovered_link_moves_with_its_pane_until_the_pointer_moves() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let c = split_fake(&mut h.app, a.tab, "exec sleep 30");
+    drain(&mut h.app, |_| {});
+    let link = kelp_core::Hyperlink {
+        id: kelp_core::HyperlinkId(std::num::NonZeroU32::new(7).unwrap()),
+        uri: "https://example.com/a".into(),
+    };
+    h.app.set_hover(WIN, Some((c.pane, link)));
+    let hovered = |app: &Session| {
+        let pane = app.panes.get(c.pane).unwrap();
+        pane.hovered_link.as_ref().map(|l| l.uri.to_string())
+    };
+    let uri = Some("https://example.com/a".to_owned());
+    assert_eq!(hovered(&h.app), uri);
+    h.app.frame(WIN);
+
+    h.app.pane_move_to_tab(WIN2, c.pane, 0);
+    let moved = h.app.panes.tab_of(c.pane).unwrap();
+    assert_eq!(h.app.windows.of_tab(moved), Some(WIN2));
+    assert_eq!(hovered(&h.app), uri, "moved with its pane");
+    drain(&mut h.app, |_| {});
+    h.app.frame(WIN2);
+    h.app.frame(WIN);
+
+    h.app.pointer_moved(WIN, px(200.0, 200.0));
+    assert_eq!(hovered(&h.app), None);
+}
+
+/// 拖出开的新窗口（`Seed::Tab`）真的把挪过去的 tab 画出来：它的 pane 在原来的窗口里画过，view
+/// 是那个窗口的渲染器建的，新窗口的渲染器要自己重建（kelp-render 的 `PaneView::adopt`）。两个
+/// 窗口都画到 present 成功，没有 wgpu 错误。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_torn_into_a_new_window_is_drawn_there() {
+    let mut h = native_window(TabPlacement::Top);
+    h.app.set_can_open_windows(true);
+    h.app.started = true;
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    split_fake(&mut h.app, b.tab, "exec sleep 30");
+    drain(&mut h.app, |_| {});
+    presented(&mut h.app, WIN);
+    drain(&mut h.app, |_| {});
+
+    h.app.tab_move_to_new_window(WIN, b.tab);
+    assert_eq!(effects(&mut h.app), ["App(NewWindow(1))"]);
+    h.attach(WIN2, 1);
+    assert_eq!(h.tabs(WIN2), [b.tab]);
+    assert_eq!(h.tabs(WIN), [a.tab]);
+    drain(&mut h.app, |_| {});
+    presented(&mut h.app, WIN2);
+    presented(&mut h.app, WIN);
+}
+
+/// 画 `win`，直到 present 成功（字形还在 worker 里时是 NeedsRedraw，等一下再画），最多一秒。
+/// 每次画之前把失败次数设成 1：present 成功会清零，NeedsRedraw 加一，跳过（尺寸是 0 之类）不动，
+/// 所以跳过不会被当成画出来了。
+#[cfg(target_os = "macos")]
+fn presented(app: &mut Session, win: WindowId) {
+    for _ in 0..50 {
+        app.windows.view_mut(win).unwrap().retry.failures = 1;
+        app.frame(win);
+        let w = app.windows.view(win).unwrap();
+        assert_eq!(w.renderer.gpu_error_count(), 0);
+        match w.retry.failures {
+            0 => return,
+            2 => std::thread::sleep(Duration::from_millis(20)),
+            n => panic!("{win:?} skipped the frame ({n})"),
+        }
+    }
+    panic!("{win:?} never presented");
+}
+
 /// 一个 tab 上下分成 a（上）、b（下），焦点在 b。返回两个 pane 的矩形（逻辑 pt）。
 #[cfg(target_os = "macos")]
 fn stacked_panes() -> (Offscreen, FakeTab, FakeTab, Rect, Rect) {

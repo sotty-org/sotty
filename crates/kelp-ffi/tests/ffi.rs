@@ -733,8 +733,8 @@ esac
 
     /// tab 列表和 tab 的拖放：建窗口时先发空列表，之后每次变化在那次调用返回前发 TABS_CHANGED。
     /// tab 拖出 tab 栏发一次 BEGIN_TAB_DRAG（tab、矩形、标题）；拖动中 kelp_window_drop_hover
-    /// 在 tab 栏上返回插入位置，不收（源窗口的网格、种类对不上、不认识的种类、坐标不是有限数、
-    /// 没在拖）时返回 SIZE_MAX。kelp_window_drag_end 可以在 BEGIN_TAB_DRAG 的回调里调（外壳开
+    /// 在 tab 栏上返回插入位置，别的窗口的网格上返回 n；不收（源窗口的网格、种类对不上、不认识的
+    /// 种类、坐标不是有限数、没在拖）时返回 SIZE_MAX。kelp_window_drag_end 可以在 BEGIN_TAB_DRAG 的回调里调（外壳开
     /// 不了拖动会话时）。
     fn tabs_through_the_c_abi(env: &Env) {
         env.set_mode("idle");
@@ -783,6 +783,15 @@ esac
         unsafe { kelp_tab_select(win, 999) };
         assert_eq!(tabs_of(&take_seen()), Vec::<serde_json::Value>::new());
 
+        // 第二个窗口，一个 tab：拖动中坐标不是有限数的话它也不收（它本来收 tab）。
+        env.set_mode("idle");
+        let layer2 = CAMetalLayer::new();
+        let win2 = layer_window(app, &layer2, 0x5E);
+        titlebar(win2);
+        tick_until(app, "the second window's shell", || ready.exists());
+        env.assert_history_is_ours();
+        take_seen();
+
         // 800 pt 宽、tab 栏是标题栏那 28 pt：两个 tab 从红绿灯右边排起，各 240 pt，a 在
         // x=150 处。按下、沿栏拖 10 pt，再往下拖出栏 24 pt 以上。
         let tear = || {
@@ -813,6 +822,12 @@ esac
             unsafe { kelp_window_drop_hover(null_mut(), 150.0, 14.0, DROP_TAB) },
             usize::MAX
         );
+        let hover2 = |x: f64, y: f64| unsafe { kelp_window_drop_hover(win2, x, y, DROP_TAB) };
+        assert_eq!(hover2(150.0, 14.0), 0);
+        assert_eq!(hover2(400.0, 300.0), 1, "another window's grid");
+        assert_eq!(hover2(f64::NAN, 300.0), usize::MAX);
+        assert_eq!(hover2(400.0, f64::INFINITY), usize::MAX);
+        unsafe { kelp_window_drop_exit(win2) };
         unsafe {
             kelp_window_drop_exit(win);
             kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 60.0, 0);
@@ -842,10 +857,11 @@ esac
         take_seen();
 
         unsafe {
+            kelp_window_free(win2);
             kelp_window_free(win);
             kelp_app_free(app);
         }
-        drop(layer);
+        drop((layer, layer2));
     }
 
     /// 4a-6：在 pane 的抓手上按下发 BEGIN_PANE_DRAG（带 pane 的编号、矩形、标题），

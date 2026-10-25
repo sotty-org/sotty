@@ -546,9 +546,20 @@ mod tests {
             0.0,
             "no tabs"
         );
-        // 竖排：头部里往前滚
-        let col = tabbar::layout_vertical(Rect::new(0.0, 0.0, 220.0, 300.0), H, 0.0, 30, 100.0);
+        // 竖排：头部里往前滚；滚到头、滚到底时那一头不滚（不再要帧）。
+        let side = Rect::new(0.0, 0.0, 220.0, 300.0);
+        let col = tabbar::layout_vertical(side, H, 0.0, 30, 100.0);
         assert_eq!(edge_speed(&col, 100.0, 5.0), -EDGE_SPEED);
         assert_eq!(edge_speed(&col, 100.0, 299.0), EDGE_SPEED * (23.0 / 24.0));
+        let top = tabbar::layout_vertical(side, H, 0.0, 30, 0.0);
+        assert_eq!(edge_speed(&top, 100.0, 5.0), 0.0, "already at the top");
+        assert_eq!(edge_speed(&top, 100.0, 299.0), EDGE_SPEED * (23.0 / 24.0));
+        let bottom = tabbar::layout_vertical(side, H, 0.0, 30, 1.0e6);
+        assert_eq!(
+            edge_speed(&bottom, 100.0, 299.0),
+            0.0,
+            "already at the bottom"
+        );
+        assert_eq!(edge_speed(&bottom, 100.0, 5.0), -EDGE_SPEED);
     }
 }
