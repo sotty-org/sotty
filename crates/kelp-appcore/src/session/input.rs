@@ -162,6 +162,12 @@ impl Session {
                 }
             }
             Action::ToggleSidebar => self.toggle_sidebar(win),
+            // 子进程退出了的 pane 不发：和别的带修饰键的按键一样，什么也不做（`closes_exited_pane`）。
+            Action::TextEdit(edit) => {
+                if self.active_pane(win).is_some_and(|p| p.exited.is_none()) {
+                    self.type_text(win, edit.bytes());
+                }
+            }
         }
     }
 
@@ -277,6 +283,11 @@ impl Session {
     /// 输入法提交：清掉预编辑，把文字交给活动 pane。
     pub(super) fn ime_commit(&mut self, win: WindowId, text: &str) {
         self.ime_preedit(win, None);
+        self.type_text(win, text);
+    }
+
+    /// 把文字原样发给活动 pane（不按键盘协议编码），和打字一样滚回底部、光标重新开始闪。
+    fn type_text(&mut self, win: WindowId, text: &str) {
         if let Some(pane) = self.active_pane(win) {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             pane.commit_text(text);

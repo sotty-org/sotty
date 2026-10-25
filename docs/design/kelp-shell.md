@@ -769,6 +769,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
 | `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 1–6 设过的优先，DECSCUSR 0、DECSTR、RIS 回到这个值（见下） | `"block"` | 换成默认值（重载时保留旧值） |
 | `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
+| `[keyboard] macos_text_editing` | 布尔，macOS 的 ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ 发 ^A ^E ^U ESC-b ESC-f（§10.7）；false 时按键盘协议编码 | true | 换成默认值（重载时保留旧值） |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
@@ -1125,6 +1126,45 @@ pub enum Place {
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
+
+### 10.7 macOS 的文字编辑键（2026-10-25）
+
+用户报的问题：在 zsh 里按 ⌘← ⌘→ ⌥← ⌥→，命令行里出现 ";9D" ";3D"。【事实】kelp-vt 按 xterm 编码，⌘← 是 `CSI 1;9D`（Super 当 Meta），⌥← 是 `CSI 1;3D`，zsh 默认不认。Kelp 以前就没有这组映射，不是最近改出来的。
+
+- 命令表里加 5 条，都不进菜单，只在 macOS 上绑，按住时重复：
+
+  | id | 键 | 发的字节 |
+  |---|---|---|
+  | `move_to_line_start` | ⌘← | `\x01`（^A） |
+  | `move_to_line_end` | ⌘→ | `\x05`（^E） |
+  | `delete_to_line_start` | ⌘⌫ | `\x15`（^U） |
+  | `move_word_backward` | ⌥← | `ESC b` |
+  | `move_word_forward` | ⌥→ | `ESC f` |
+
+  键和字节取自 Ghostty 765ea37a `src/config/Config.zig` 的 macOS 默认绑定（"natural text editing"）。动作是 `Action::TextEdit(TextEdit)`，字节固定，用户不能自定义。
+- 不经过内核的键盘编码，直接写进 PTY。所以程序开着 kitty 键盘协议时也发这些，和 Ghostty 一样。
+- 只绑单个修饰键。⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）不受影响。⇧⌘←、⌥⌫ 这些没绑的照旧交给内核编码。
+- `[keyboard] macos_text_editing = false` 整组关掉。关掉以后这 5 个键不算快捷键，按 xterm 编码，开着 kitty 协议时按协议编码。通用的改键（§10.4）以后单独做。
+- 输入法在组字时，按下不交给 Session（kelp-ffi 的 `keys::reaches_session`），这些键留给输入法，不发字节。
+- 子进程已经退出的 pane 不发，也不关 pane，和别的带修饰键的按键一样。
+- 【事实】Swift 的 `doCommand(by:)` 是空的，`interpretKeyEvents` 不会截走 ⌘⌫（`deleteToBeginningOfLine:`）这类键，它们照常交给 `kelp_window_key`。这 5 个键都没有菜单项，菜单不会先拿走。
+- 测试：
+  - `commands` 的 `text_editing_keys_on_mac`、`text_editing_keys_can_be_turned_off`；
+  - Session 的 `text_editing_keys_type_shell_bytes`、`command_option_left_still_selects_the_left_pane`、`text_editing_keys_do_nothing_in_an_exited_pane`；
+  - 真内核的 `text_editing_keys_skip_the_kitty_protocol`：程序开着 kitty 协议，在 raw 模式下记下收到的字节；
+  - kelp-ffi 的 `text_editing_keys_reach_their_commands`（keyCode 查得到命令）、`keys_while_composing_stay_with_the_input_method`。
+- 手动验证，要在真窗口里做：
+  1. 在 zsh 里输入 `echo hello world`，不按回车：
+     - ⌘← 光标到行首，⌘→ 到行尾；
+     - ⌥← ⌥→ 按词移动；
+     - ⌘⌫ 删掉光标前面的整段；
+     - 命令行里不出现 ";9D" 这类字。
+  2. 运行 `vim -u NONE -N`，进插入模式输入几个词：
+     - ⌥← ⌥→ 移动、⌘← ⌘→ 不插入乱字符。【推断】vim 插入模式把 ^A 当"插入上次输入的文字"、^E 当"插入下一行同列的字符"、^U 删掉本行已输入的部分、ESC b 是退出插入再往回跳一个词，这些是 vim 自己的行为，和 Ghostty 一致；
+     - 只确认不出现 ";9D" 之类的字，结果记下来交给 orchestrator。
+  3. 用拼音输入法打字，候选窗开着时按 ⌥←：候选窗照常处理，命令行里不多出字符。
+  4. 分屏后按 ⌘⌥←：焦点切到左边的 pane，命令行里不多出字符。
+  5. 关掉开关，用临时配置，不动自己的配置：先退出 Kelp，再运行 `d=$(mktemp -d); mkdir -p $d/kelp; printf '[keyboard]\nmacos_text_editing = false\n' > $d/kelp/config.toml; XDG_CONFIG_HOME=$d target/xcode/Debug/Kelp.app/Contents/MacOS/Kelp`。在里面的 zsh 按 ⌘←：又出现 ";9D"，说明开关生效。
 
 ## 11. 打包（`scripts/package-macos.sh`）
 

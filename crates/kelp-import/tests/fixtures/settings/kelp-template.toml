@@ -65,5 +65,10 @@
 # Selecting text with the mouse copies it to the clipboard.
 # copy_on_select = false
 
+# [keyboard]
+
+# On macOS, Command-Left, Command-Right, Command-Delete, Option-Left and Option-Right move and delete in the shell's command line like in other Mac apps. Set to false to send them to programs as key codes.
+# macos_text_editing = true
+
 # [colors.terminal] and [colors.ui] override single colors of the theme,
 # with the same keys as a theme file.
