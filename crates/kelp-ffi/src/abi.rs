@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 18;
+pub const ABI_VERSION: u32 = 19;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -57,8 +57,6 @@ pub struct KelpBackground {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct KelpBackdrop {
     pub blur: bool,
-    pub has_glass: bool,
-    pub glass: KelpRect,
 }
 
 /// `kelp_dialog_s`：SHOW_DIALOG 的数据。`json` 借自派发时的缓冲区。
@@ -76,21 +74,6 @@ pub struct KelpPopupMenu {
     pub x: f64,
     pub y: f64,
     pub json: KelpString,
-    /// `MENU_ANCHOR_*`。
-    pub anchor: u8,
-}
-
-/// `kelp_tab_layout_s`：TAB_LAYOUT_CHANGED 的数据。
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct KelpTabLayout {
-    /// `TAB_POSITION_*`。
-    pub position: u8,
-    pub collapsed: bool,
-    pub sidebar_glass: bool,
-    pub width: f32,
-    pub min_width: f32,
-    pub max_width: f32,
 }
 
 /// `kelp_inline_edit_s`：BEGIN_INLINE_EDIT 的数据，效果里放的是指向它的指针。
@@ -121,6 +104,15 @@ pub struct KelpPaneDrag {
     pub title: KelpString,
 }
 
+/// `kelp_tab_drag_s`：BEGIN_TAB_DRAG 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpTabDrag {
+    pub tab: u64,
+    pub rect: KelpRect,
+    pub title: KelpString,
+}
+
 /// `kelp_agent_notify_s`：AGENT_NOTIFY 的数据。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -147,9 +139,9 @@ pub union EffectData {
     pub popup_menu: KelpPopupMenu,
     pub inline_edit: *const KelpInlineEdit,
     pub inline_edit_end: KelpInlineEditEnd,
-    pub tab_layout: KelpTabLayout,
     pub pane_drag: *const KelpPaneDrag,
     pub agent_notify: KelpAgentNotify,
+    pub tab_drag: *const KelpTabDrag,
 }
 
 impl EffectData {
@@ -193,25 +185,17 @@ pub const EFFECT_BEGIN_INLINE_EDIT: u32 = 23;
 pub const EFFECT_END_INLINE_EDIT: u32 = 24;
 pub const EFFECT_CLOSE_WINDOW: u32 = 25;
 pub const EFFECT_TABS_CHANGED: u32 = 26;
-pub const EFFECT_TAB_LAYOUT_CHANGED: u32 = 27;
-pub const EFFECT_BEGIN_TAB_RENAME: u32 = 28;
 pub const EFFECT_NEW_WINDOW: u32 = 29;
 pub const EFFECT_BEGIN_PANE_DRAG: u32 = 30;
 pub const EFFECT_AGENT_NOTIFY: u32 = 31;
+pub const EFFECT_BEGIN_TAB_DRAG: u32 = 32;
 pub const EFFECT_SETTINGS_FAILED: u32 = 33;
 
 pub const AGENT_NOTIFY_BLOCKED: u8 = 0;
 pub const AGENT_NOTIFY_DONE: u8 = 1;
 
-pub const MENU_ANCHOR_VIEW: u8 = 0;
-pub const MENU_ANCHOR_SAVED: u8 = 1;
-
-pub const TAB_POSITION_TOP: u8 = 0;
-pub const TAB_POSITION_LEFT: u8 = 1;
-pub const TAB_POSITION_RIGHT: u8 = 2;
-
-pub const CHROME_DRAWN: u32 = 0;
-pub const CHROME_NATIVE: u32 = 1;
+pub const DROP_TAB: u8 = 0;
+pub const DROP_PANE: u8 = 1;
 
 pub const TERMINATE_NOW: u8 = 0;
 pub const TERMINATE_CANCEL: u8 = 1;
@@ -309,8 +293,6 @@ pub struct KelpWindowConfig {
     pub width: f64,
     pub height: f64,
     pub scale: f64,
-    /// `CHROME_*`。
-    pub chrome: u32,
     /// `NEW_WINDOW` 的 seed，Swift 自己开的窗口是 0。
     pub seed: u64,
 }
@@ -399,10 +381,11 @@ pub(crate) mod tests {
         KelpPopupMenu => "kelp_popup_menu_s",
         KelpInlineEdit => "kelp_inline_edit_s",
         KelpInlineEditEnd => "kelp_inline_edit_end_s",
-        KelpTabLayout => "kelp_tab_layout_s",
         *const KelpInlineEdit => "const kelp_inline_edit_s *",
         KelpPaneDrag => "kelp_pane_drag_s",
         *const KelpPaneDrag => "const kelp_pane_drag_s *",
+        KelpTabDrag => "kelp_tab_drag_s",
+        *const KelpTabDrag => "const kelp_tab_drag_s *",
         KelpAgentNotify => "kelp_agent_notify_s",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
@@ -482,25 +465,13 @@ pub(crate) mod tests {
             layout!(
                 "kelp_backdrop_s",
                 KelpBackdrop,
-                [blur: bool, has_glass: bool, glass: KelpRect]
+                [blur: bool]
             ),
             layout!("kelp_dialog_s", KelpDialog, [id: u64, json: KelpString]),
             layout!(
                 "kelp_popup_menu_s",
                 KelpPopupMenu,
-                [x: f64, y: f64, json: KelpString, anchor: u8]
-            ),
-            layout!(
-                "kelp_tab_layout_s",
-                KelpTabLayout,
-                [
-                    position: u8,
-                    collapsed: bool,
-                    sidebar_glass: bool,
-                    width: f32,
-                    min_width: f32,
-                    max_width: f32,
-                ]
+                [x: f64, y: f64, json: KelpString]
             ),
             layout!(
                 "kelp_inline_edit_s",
@@ -518,6 +489,11 @@ pub(crate) mod tests {
                 "kelp_pane_drag_s",
                 KelpPaneDrag,
                 [pane: u64, rect: KelpRect, title: KelpString]
+            ),
+            layout!(
+                "kelp_tab_drag_s",
+                KelpTabDrag,
+                [tab: u64, rect: KelpRect, title: KelpString]
             ),
             layout!(
                 "kelp_agent_notify_s",
@@ -559,7 +535,6 @@ pub(crate) mod tests {
                     width: f64,
                     height: f64,
                     scale: f64,
-                    chrome: u32,
                     seed: u64,
                 ]
             ),
@@ -607,9 +582,9 @@ pub(crate) mod tests {
             popup_menu: KelpPopupMenu,
             inline_edit: *const KelpInlineEdit,
             inline_edit_end: KelpInlineEditEnd,
-            tab_layout: KelpTabLayout,
             pane_drag: *const KelpPaneDrag,
             agent_notify: KelpAgentNotify,
+            tab_drag: *const KelpTabDrag,
         ]
     }
 
@@ -686,21 +661,15 @@ pub(crate) mod tests {
             c("KELP_EFFECT_END_INLINE_EDIT", EFFECT_END_INLINE_EDIT),
             c("KELP_EFFECT_CLOSE_WINDOW", EFFECT_CLOSE_WINDOW),
             c("KELP_EFFECT_TABS_CHANGED", EFFECT_TABS_CHANGED),
-            c("KELP_EFFECT_TAB_LAYOUT_CHANGED", EFFECT_TAB_LAYOUT_CHANGED),
-            c("KELP_EFFECT_BEGIN_TAB_RENAME", EFFECT_BEGIN_TAB_RENAME),
             c("KELP_EFFECT_NEW_WINDOW", EFFECT_NEW_WINDOW),
             c("KELP_EFFECT_BEGIN_PANE_DRAG", EFFECT_BEGIN_PANE_DRAG),
             c("KELP_EFFECT_AGENT_NOTIFY", EFFECT_AGENT_NOTIFY),
+            c("KELP_EFFECT_BEGIN_TAB_DRAG", EFFECT_BEGIN_TAB_DRAG),
             c("KELP_EFFECT_SETTINGS_FAILED", EFFECT_SETTINGS_FAILED),
             b("KELP_AGENT_NOTIFY_BLOCKED", AGENT_NOTIFY_BLOCKED),
             b("KELP_AGENT_NOTIFY_DONE", AGENT_NOTIFY_DONE),
-            b("KELP_MENU_ANCHOR_VIEW", MENU_ANCHOR_VIEW),
-            b("KELP_MENU_ANCHOR_SAVED", MENU_ANCHOR_SAVED),
-            b("KELP_TAB_POSITION_TOP", TAB_POSITION_TOP),
-            b("KELP_TAB_POSITION_LEFT", TAB_POSITION_LEFT),
-            b("KELP_TAB_POSITION_RIGHT", TAB_POSITION_RIGHT),
-            c("KELP_CHROME_DRAWN", CHROME_DRAWN),
-            c("KELP_CHROME_NATIVE", CHROME_NATIVE),
+            b("KELP_DROP_TAB", DROP_TAB),
+            b("KELP_DROP_PANE", DROP_PANE),
             b("KELP_TERMINATE_NOW", TERMINATE_NOW),
             b("KELP_TERMINATE_CANCEL", TERMINATE_CANCEL),
             b("KELP_TERMINATE_LATER", TERMINATE_LATER),
@@ -741,7 +710,7 @@ pub(crate) mod tests {
         ]
     }
 
-    /// 头文件里布局注释的写法：`kelp_effect_s: size 48, align 8; tag 0, data 8`。
+    /// 头文件里布局注释的写法：`kelp_effect_s: size 40, align 8; tag 0, data 8`。
     fn comment_of(l: &Layout) -> String {
         let fields: Vec<String> = l
             .fields

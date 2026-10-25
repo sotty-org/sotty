@@ -299,16 +299,6 @@
                 "problem": null,
                 "title": "Blur Background",
                 "value": false
-              },
-              {
-                "disabled": true,
-                "key": "window.sidebar_glass",
-                "kind": "toggle",
-                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
-                "problem": null,
-                "requires_class": "NSGlassEffectView",
-                "title": "Liquid Glass Sidebar",
-                "value": true
               }
             ],
             "title": "Window"
@@ -904,15 +894,6 @@
                 "problem": null,
                 "title": "Blur Background",
                 "value": false
-              },
-              {
-                "key": "window.sidebar_glass",
-                "kind": "toggle",
-                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
-                "problem": null,
-                "requires_class": "NSGlassEffectView",
-                "title": "Liquid Glass Sidebar",
-                "value": true
               }
             ],
             "title": "Window"
@@ -1492,16 +1473,6 @@
                 "problem": null,
                 "title": "Blur Background",
                 "value": false
-              },
-              {
-                "disabled": true,
-                "key": "window.sidebar_glass",
-                "kind": "toggle",
-                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
-                "problem": null,
-                "requires_class": "NSGlassEffectView",
-                "title": "Liquid Glass Sidebar",
-                "value": true
               }
             ],
             "title": "Window"
@@ -2081,16 +2052,6 @@
                 "problem": null,
                 "title": "Blur Background",
                 "value": false
-              },
-              {
-                "disabled": true,
-                "key": "window.sidebar_glass",
-                "kind": "toggle",
-                "note": "Takes effect when tabs are on the side. Needs macOS 26 or later.",
-                "problem": null,
-                "requires_class": "NSGlassEffectView",
-                "title": "Liquid Glass Sidebar",
-                "value": true
               }
             ],
             "title": "Window"

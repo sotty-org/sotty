@@ -12,12 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kelp_appcore::attention::Notice;
-use kelp_appcore::chrome::{self, ChromeMode, TabPlacement};
 use kelp_appcore::commands::{self, Elsewhere};
 use kelp_appcore::dialog::{Answer, SheetSpec};
-use kelp_appcore::host::{
-    AppEffect, CursorShape, Effect, EffectQueue, NativeTab, TabLayout, WindowEffect,
-};
+use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, NativeTab, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
 use kelp_appcore::session::{MainMsg, Session};
@@ -32,7 +29,7 @@ use kelp_core::Appearance;
 use log::{debug, error, warn};
 
 use crate::abi::{
-    self, EffectData, KelpEffect, KelpInlineEdit, KelpPaneDrag, KelpRect, KelpString,
+    self, EffectData, KelpEffect, KelpInlineEdit, KelpPaneDrag, KelpRect, KelpString, KelpTabDrag,
 };
 use crate::host::{FfiHost, FfiWaker, HostFns, assert_no_kernel_lock};
 use crate::menu;
@@ -380,7 +377,6 @@ impl App {
         target: kelp_appcore::window::SurfaceTargetUnsafe,
         size_pt: (f64, f64),
         scale: f64,
-        mode: ChromeMode,
         seed: u64,
         ud: *mut c_void,
     ) -> Option<WindowId> {
@@ -398,7 +394,7 @@ impl App {
         );
         // SAFETY: 调用方保证 target 活到 detach_window。
         let attached = self.with_session(None, |s| {
-            Some(unsafe { s.attach_window(id, target, px, scale, mode, seed) })
+            Some(unsafe { s.attach_window(id, target, px, scale, seed) })
         })?;
         if let Err(err) = attached {
             error!("kelp_window_new: {err:#}");
@@ -793,28 +789,13 @@ fn tabs_json(tabs: &[NativeTab], active: Option<TabId>) -> String {
     serde_json::json!({ "active": active.map(TabId::get), "tabs": tabs }).to_string()
 }
 
-/// TAB_LAYOUT_CHANGED 的数据。
-fn tab_layout(l: &TabLayout) -> abi::KelpTabLayout {
-    abi::KelpTabLayout {
-        position: match l.placement {
-            TabPlacement::Top => abi::TAB_POSITION_TOP,
-            TabPlacement::Left => abi::TAB_POSITION_LEFT,
-            TabPlacement::Right => abi::TAB_POSITION_RIGHT,
-        },
-        collapsed: l.collapsed,
-        sidebar_glass: l.sidebar_glass,
-        width: l.width,
-        min_width: chrome::MIN_SIDEBAR,
-        max_width: chrome::MAX_SIDEBAR,
-    }
-}
-
 /// 效果的数据借用的东西：JSON，和 BEGIN_INLINE_EDIT 的指针指着的结构。派发时放在栈上，活到
 /// 回调结束。
 struct Scratch {
     json: String,
     inline_edit: KelpInlineEdit,
     pane_drag: KelpPaneDrag,
+    tab_drag: KelpTabDrag,
 }
 
 impl Default for Scratch {
@@ -833,12 +814,18 @@ impl Default for Scratch {
                 rect: KelpRect::default(),
                 title: KelpString::NULL,
             },
+            tab_drag: KelpTabDrag {
+                tab: 0,
+                rect: KelpRect::default(),
+                title: KelpString::NULL,
+            },
         }
     }
 }
 
-/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane 的结构写进
-/// `scratch.inline_edit`、`scratch.pane_drag`，数据借用它们（和效果自己的字符串）。
+/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane、拖 tab 的结构写进
+/// `scratch.inline_edit`、`scratch.pane_drag`、`scratch.tab_drag`，数据借用它们（和效果自己的
+/// 字符串）。
 fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
     let mut d = EffectData::zeroed();
     let tag = match e {
@@ -871,12 +858,8 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             };
             abi::EFFECT_SET_BACKGROUND
         }
-        WindowEffect::SetBackdrop { blur, glass } => {
-            d.backdrop = abi::KelpBackdrop {
-                blur: *blur,
-                has_glass: glass.is_some(),
-                glass: glass.as_ref().map(rect).unwrap_or_default(),
-            };
+        WindowEffect::SetBackdrop { blur } => {
+            d.backdrop = abi::KelpBackdrop { blur: *blur };
             abi::EFFECT_SET_BACKDROP
         }
         WindowEffect::SetCursor(shape) => {
@@ -914,16 +897,11 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
         }
         WindowEffect::PopupMenu { items, at, facts } => {
             scratch.json = menu::popup_json(items, *facts);
-            let (x, y) = at.unwrap_or_default();
+            let (x, y) = *at;
             d.popup_menu = abi::KelpPopupMenu {
                 x,
                 y,
                 json: KelpString::borrow(scratch.json.as_bytes()),
-                anchor: if at.is_some() {
-                    abi::MENU_ANCHOR_VIEW
-                } else {
-                    abi::MENU_ANCHOR_SAVED
-                },
             };
             abi::EFFECT_POPUP_MENU
         }
@@ -957,6 +935,19 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             d.pane_drag = &scratch.pane_drag;
             abi::EFFECT_BEGIN_PANE_DRAG
         }
+        WindowEffect::BeginTabDrag {
+            tab,
+            rect: r,
+            title,
+        } => {
+            scratch.tab_drag = KelpTabDrag {
+                tab: tab.get(),
+                rect: rect(r),
+                title: KelpString::borrow(title.as_bytes()),
+            };
+            d.tab_drag = &scratch.tab_drag;
+            abi::EFFECT_BEGIN_TAB_DRAG
+        }
         WindowEffect::EndInlineEdit { id, keep } => {
             d.inline_edit_end = abi::KelpInlineEditEnd {
                 id: *id,
@@ -968,14 +959,6 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             scratch.json = tabs_json(tabs, *active);
             d.string = KelpString::borrow(scratch.json.as_bytes());
             abi::EFFECT_TABS_CHANGED
-        }
-        WindowEffect::TabLayoutChanged(l) => {
-            d.tab_layout = tab_layout(l);
-            abi::EFFECT_TAB_LAYOUT_CHANGED
-        }
-        WindowEffect::BeginTabRename(tab) => {
-            d.id = tab.get();
-            abi::EFFECT_BEGIN_TAB_RENAME
         }
         WindowEffect::AgentNotify { tab, kind, title } => {
             d.agent_notify = abi::KelpAgentNotify {
@@ -1252,8 +1235,6 @@ mod tests {
     /// 不带位置的右键菜单是 SAVED。
     #[test]
     fn native_tab_effects_have_c_forms() {
-        use kelp_appcore::context_menu::{self, Facts};
-
         let mut scratch = Scratch::default();
         let tabs = WindowEffect::TabsChanged {
             tabs: vec![
@@ -1307,43 +1288,32 @@ mod tests {
         let json = unsafe { std::slice::from_raw_parts(d.string.ptr, d.string.len) };
         assert_eq!(json, br#"{"active":null,"tabs":[]}"#);
 
-        let layout = WindowEffect::TabLayoutChanged(TabLayout {
-            placement: TabPlacement::Right,
-            collapsed: true,
-            sidebar_glass: false,
-            width: 250.0,
-        });
-        let (tag, d) = window_effect(&layout, &mut scratch);
-        assert_eq!(tag, abi::EFFECT_TAB_LAYOUT_CHANGED);
-        // SAFETY: TAB_LAYOUT_CHANGED 填的是 tab_layout。
-        assert_eq!(
-            unsafe { d.tab_layout },
-            abi::KelpTabLayout {
-                position: abi::TAB_POSITION_RIGHT,
-                collapsed: true,
-                sidebar_glass: false,
-                width: 250.0,
-                min_width: chrome::MIN_SIDEBAR,
-                max_width: chrome::MAX_SIDEBAR,
-            }
-        );
-
-        let (tag, d) = window_effect(
-            &WindowEffect::BeginTabRename(TabId::from_raw(9)),
-            &mut scratch,
-        );
-        assert_eq!(tag, abi::EFFECT_BEGIN_TAB_RENAME);
-        // SAFETY: BEGIN_TAB_RENAME 填的是 id。
-        assert_eq!(unsafe { d.id }, 9);
-
-        let saved = WindowEffect::PopupMenu {
-            items: context_menu::bar_menu(TabPlacement::Top),
-            at: None,
-            facts: Facts::default(),
+        let drag = WindowEffect::BeginTabDrag {
+            tab: TabId::from_raw(9),
+            rect: kelp_render::ui::Rect::new(1.0, 2.0, 3.0, 4.0),
+            title: "zsh".into(),
         };
-        let (_, d) = window_effect(&saved, &mut scratch);
-        // SAFETY: POPUP_MENU 填的是 popup_menu。
-        assert_eq!(unsafe { d.popup_menu }.anchor, abi::MENU_ANCHOR_SAVED);
+        let (tag, d) = window_effect(&drag, &mut scratch);
+        assert_eq!(tag, abi::EFFECT_BEGIN_TAB_DRAG);
+        // SAFETY: BEGIN_TAB_DRAG 填的是 tab_drag，指着 scratch。
+        let t = unsafe { *d.tab_drag };
+        assert_eq!(
+            (t.tab, t.rect),
+            (
+                9,
+                KelpRect {
+                    x: 1.0,
+                    y: 2.0,
+                    w: 3.0,
+                    h: 4.0
+                }
+            )
+        );
+        // SAFETY: title 借自效果的字符串，效果还活着。
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(t.title.ptr, t.title.len) },
+            b"zsh"
+        );
     }
 
     /// 右键菜单：位置原样（逻辑 pt），项是 JSON；就地改名：指针指着 scratch 里的结构，文字借自
@@ -1355,14 +1325,14 @@ mod tests {
         let mut scratch = Scratch::default();
         let popup = WindowEffect::PopupMenu {
             items: context_menu::grid_menu(false),
-            at: Some((12.5, 40.0)),
+            at: (12.5, 40.0),
             facts: Facts::default(),
         };
         let (tag, d) = window_effect(&popup, &mut scratch);
         assert_eq!(tag, abi::EFFECT_POPUP_MENU);
         // SAFETY: POPUP_MENU 填的是 popup_menu，json 借自 scratch。
         let p = unsafe { d.popup_menu };
-        assert_eq!((p.x, p.y, p.anchor), (12.5, 40.0, abi::MENU_ANCHOR_VIEW));
+        assert_eq!((p.x, p.y), (12.5, 40.0));
         let bytes = unsafe { std::slice::from_raw_parts(p.json.ptr, p.json.len) };
         let items: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(items[0]["title"], "Copy", "{items}");
@@ -1491,14 +1461,11 @@ mod tests {
         // SAFETY: SET_APPEARANCE 填的是 appearance。
         assert_eq!(unsafe { d.appearance }, abi::APPEARANCE_DARK);
         let (_, d) = window_effect(
-            &WindowEffect::SetBackdrop {
-                blur: true,
-                glass: None,
-            },
+            &WindowEffect::SetBackdrop { blur: true },
             &mut Scratch::default(),
         );
         // SAFETY: SET_BACKDROP 填的是 backdrop。
         let b = unsafe { d.backdrop };
-        assert!(b.blur && !b.has_glass);
+        assert!(b.blur);
     }
 }

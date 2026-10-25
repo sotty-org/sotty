@@ -27,11 +27,20 @@ impl Session {
             }
             return;
         }
-        // 拖 tab 时只管拖：不更新悬停、不查链接。
+        // 拖 tab 时只管拖：不更新悬停、不查链接。拖出了 tab 栏就改走系统的拖动会话；指针在
+        // tab 栏两端时自动滚动。
         if let (Some((drag, _)), Some(w)) = (&mut ws.tab_drag, &mut ws.view) {
             let (x, y) = Self::logical(w, pos);
             if drag.moved(x, y) {
                 w.tab_hover = None;
+                if !self.tear_tab(win) {
+                    let at = self
+                        .windows
+                        .get(win)
+                        .and_then(|ws| ws.dragged_tab())
+                        .map(|_| (x, y));
+                    self.edge_scroll(win, at, Instant::now());
+                }
                 self.redraw(win);
                 return;
             }
@@ -86,7 +95,6 @@ impl Session {
         );
     }
 
-    // R2: Drawn only
     /// 按现在的指针位置、tab 布局和各 tab 的状态设置原生 tooltip。每轮事件之后都调
     /// （见 `about_to_wait`），所以 tab 关闭、切换、布局变化、agent 退出之后不会残留。
     pub(super) fn update_tooltip(&mut self, win: WindowId) {
@@ -147,14 +155,10 @@ impl Session {
         })
     }
 
-    // R2: Drawn only
     /// 物理像素坐标落在 tab 栏的哪里。
     pub(super) fn tab_bar_hit(&self, win: WindowId, pos: (f64, f64)) -> Option<Hit> {
         let ws = self.windows.get(win)?;
-        let w = ws
-            .view
-            .as_ref()
-            .filter(|w| w.chrome_mode == ChromeMode::Drawn)?;
+        let w = ws.view.as_ref()?;
         let layout = ws.tab_layout(w);
         let (x, y) = Self::logical(w, pos);
         tabbar::hit(&layout, x, y)
@@ -173,7 +177,7 @@ impl Session {
                 &self.config.window,
                 ws.sidebar,
             );
-            w.chrome = layout_chrome(w.chrome_mode, &w.chrome_input);
+            w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
             w.tab_bar = None;
             if w.chrome.sidebar.is_none() {
@@ -219,7 +223,7 @@ impl Session {
             self.effects
                 .push_window(w.id, WindowEffect::SetMinSize(min_size.0, min_size.1));
         }
-        let chrome = layout_chrome(w.chrome_mode, &input);
+        let chrome = chrome::layout(&input);
         if chrome == w.chrome {
             return;
         }
@@ -232,16 +236,12 @@ impl Session {
         }
     }
 
-    /// 指针在 `pos`（物理像素）时要显示的抓手：哪个 pane 的，指针在不在命中区里。只在原生 tab
-    /// 栏、看得到两个以上 pane（放大时只看得到一个）、没有在拖东西时有（`pane_handle`）。
+    /// 指针在 `pos`（物理像素）时要显示的抓手：哪个 pane 的，指针在不在命中区里。只在看得到
+    /// 两个以上 pane（放大时只看得到一个）、没有在拖东西时有（`pane_handle`）。
     pub(super) fn handle_under(&self, win: WindowId, pos: (f64, f64)) -> Option<(PaneId, bool)> {
         let ws = self.windows.get(win)?;
         let w = ws.view.as_ref()?;
-        if w.chrome_mode != ChromeMode::Native
-            || !ws.mouse.idle()
-            || ws.split_drag.is_some()
-            || ws.scrollbar.drag.is_some()
-        {
+        if !ws.mouse.idle() || ws.split_drag.is_some() || ws.scrollbar.drag.is_some() {
             return None;
         }
         let (x, y) = Self::logical(w, pos);
@@ -311,12 +311,12 @@ impl Session {
         ws.tab_presses.interrupt();
         ws.divider_presses.interrupt();
         ws.clicks = Default::default();
+        self.start_system_drag(win, Dragged::Pane(pane));
         self.effects
             .push_window(win, WindowEffect::BeginPaneDrag { pane, rect, title });
         true
     }
 
-    // R2: Drawn only
     /// 在 tab 栏的拖动区（不在 tab、×、+ 上）按下左键：单击拖动窗口，双击按系统设置缩放或
     /// 最小化（kelp-shell.md §2.4）。winit 在 mouseDown 里同步分发事件，这时 AppKit 的
     /// 当前事件就是这次按下。Ctrl+点击在 macOS 上等于右键，由平台层判断后不拖。
@@ -382,7 +382,6 @@ impl Session {
         }
     }
 
-    // R2: Drawn only
     /// 活动 tab、tab 数或窗口布局变了：平移到露出活动 tab，记下来，之后滚轮从这里接着滚。
     /// 窗口变大时平移量也跟着夹到新的上限。
     pub(super) fn sync_tab_scroll(&mut self, win: WindowId) {
@@ -393,16 +392,12 @@ impl Session {
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        if w.chrome_mode == ChromeMode::Native {
-            return;
-        }
         if !revealed(w, count, active) {
             w.tab_scroll = tab_scroll(w, count, active);
             w.tab_revealed = Some((active, count, w.chrome.clone()));
         }
     }
 
-    // R2: Drawn only
     /// 滚轮在 tab 栏（或侧栏）上：滚 tab 列表。竖直和水平的滚动都算，取大的那个（触控板
     /// 横着划也能翻竖排的列表）。
     /// 标题条上的滚动不处理。
@@ -762,10 +757,7 @@ pub(super) fn min_window_size(w: &View) -> (f32, f32) {
     let cell_h = f32::from(w.renderer.cell_metrics().cell_h) / scale;
     let padding = kelp_render::DEFAULT_PADDING;
     let grid_h = chrome::MIN_GRID_ROWS * cell_h + 2.0 * padding;
-    match w.chrome_mode {
-        ChromeMode::Drawn => chrome::min_size(&w.chrome_input, grid_h),
-        ChromeMode::Native => chrome::native_min_size(&w.chrome_input, grid_h),
-    }
+    chrome::min_size(&w.chrome_input, grid_h)
 }
 
 /// 窗口内的物理像素坐标 → 视口里的格子。`origin` 是第一个格子的左上角。落在留白、

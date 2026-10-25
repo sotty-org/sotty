@@ -861,14 +861,14 @@ fn the_focused_pane_moves_into_a_tab_after_the_current_one() {
     assert_eq!(h.tabs(WIN), tabs);
 }
 
-/// 窗口发了 CLOSE_WINDOW、前端还没释放时不再接窗口的命令：快捷键、菜单、tab 栏的 +、拖进来
-/// 的 pane 都丢掉，菜单按没有窗口算。和窗口无关的命令照常执行。
+/// 窗口发了 CLOSE_WINDOW、前端还没释放时不再接窗口的命令：快捷键、菜单、拖进来的 pane 都
+/// 丢掉，菜单按没有窗口算。和窗口无关的命令照常执行。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_closing_window_takes_only_app_commands() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
     let new_tab = command_id(Action::NewTab);
@@ -881,7 +881,6 @@ fn a_closing_window_takes_only_app_commands() {
     h.app.perform(WIN2, Action::NewTab);
     h.app
         .main_message(MainMsg::Command(Some(WIN2), new_tab, false));
-    h.app.tab_new(WIN2);
     h.app.pane_move_to_tab(WIN2, b.pane, 0);
     assert!(h.tabs(WIN2).is_empty());
     assert_eq!(h.app.panes.tab_of(b.pane), Some(a.tab));

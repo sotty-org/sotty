@@ -272,17 +272,6 @@ impl SettingsWindow {
                         }
                         blur
                     },
-                    {
-                        let mut glass = page.toggle("window.sidebar_glass", "Liquid Glass Sidebar", c.window.sidebar_glass, Some("Takes effect when tabs are on the side. Needs macOS 26 or later."));
-                        // tab 在上面时没有侧栏。系统有没有玻璃由 Swift 按类名判断，类名和 Swift
-                        // 外壳运行时查的一致，改名时一起改。打开"减少透明度"时不灰：
-                        // kelp 自动退回纯色，关掉以后又恢复，用户的设置不用动。
-                        if c.window.tab_position == crate::chrome::TabPlacement::Top {
-                            glass["disabled"] = json!(true);
-                        }
-                        glass["requires_class"] = json!("NSGlassEffectView");
-                        glass
-                    },
                 ]),
             ],
         })
@@ -503,7 +492,6 @@ const KEYS: &[(&str, Kind)] = &[
     ("window.tab_position", Kind::Choice),
     ("window.background_opacity", Kind::Number),
     ("window.background_blur", Kind::Bool),
-    ("window.sidebar_glass", Kind::Bool),
     ("shell.integration", Kind::Bool),
     ("selection.copy_on_select", Kind::Bool),
 ];
@@ -822,7 +810,6 @@ mod tests {
                 "Show Bold Text in Bright Colors",
                 "Background Opacity",
                 "Blur Background",
-                "Liquid Glass Sidebar",
             ]
         );
         let tabs = item(&view, "window.tab_position");
@@ -921,7 +908,6 @@ mod tests {
             ("cursor.style", json!("bar")),
             ("window.background_opacity", json!(0.8)),
             ("window.background_blur", json!(true)),
-            ("window.sidebar_glass", json!(false)),
             ("shell.integration", json!(false)),
             ("selection.copy_on_select", json!(true)),
             ("theme", json!("Nord")),
@@ -1143,16 +1129,12 @@ mod tests {
         );
     }
 
-    /// 不透明时 Blur Background 灰掉；Liquid Glass Sidebar 在 tab 放上面时灰掉，系统有没有玻璃交给
-    /// Swift 按类名判断。
+    /// 不透明时 Blur Background 灰掉。
     #[test]
     fn controls_that_would_do_nothing_are_disabled() {
         let home = Home::new(None);
         let view = home.window().view();
         assert_eq!(item(&view, "window.background_blur")["disabled"], true);
-        let glass = item(&view, "window.sidebar_glass");
-        assert_eq!(glass["requires_class"], "NSGlassEffectView");
-        assert_eq!(glass["disabled"], true);
         let opacity = item(&view, "window.background_opacity");
         assert_eq!(
             (
@@ -1177,22 +1159,9 @@ mod tests {
                 "{opacity}"
             );
         }
-        // tab 放到侧边，玻璃开关马上可点；放回上面又灰掉。
-        let home = Home::new(None);
-        let mut window = home.window();
-        set(&mut window, "window.tab_position", json!("left"));
-        assert_eq!(
-            item(&window.view(), "window.sidebar_glass")["disabled"],
-            Value::Null
-        );
-        set(&mut window, "window.tab_position", json!("top"));
-        assert_eq!(
-            item(&window.view(), "window.sidebar_glass")["disabled"],
-            true
-        );
     }
 
-    /// Window 一节的三个控件写进同一个 `[window]` 节，不另起 `[sidebar]`。
+    /// Window 一节的控件写进同一个 `[window]` 节，不另起 `[sidebar]`。
     #[test]
     fn window_controls_share_the_window_table() {
         let home = Home::new(Some("[font]\nsize = 13\n"));
@@ -1200,7 +1169,6 @@ mod tests {
         for (key, value) in [
             ("window.background_opacity", json!(0.8)),
             ("window.background_blur", json!(true)),
-            ("window.sidebar_glass", json!(false)),
         ] {
             set(&mut window, key, value);
             assert_eq!(window.view()["notice"], Value::Null, "{key}");
@@ -1210,7 +1178,7 @@ mod tests {
         assert_eq!(
             parsed["window"],
             toml::Value::Table(
-                "background_opacity = 0.8\nbackground_blur = true\nsidebar_glass = false\n"
+                "background_opacity = 0.8\nbackground_blur = true\n"
                     .parse()
                     .unwrap()
             ),

@@ -20,12 +20,7 @@ impl Session {
         } else {
             ws.sidebar_drag = None;
             let next = ws.sidebar.toggled();
-            // 原生侧栏（Native）由前端自己做动画。
-            let drawn = ws
-                .view
-                .as_ref()
-                .is_some_and(|w| w.chrome_mode == ChromeMode::Drawn);
-            ws.sidebar_anim = (!reduce_motion && drawn).then(|| {
+            ws.sidebar_anim = (!reduce_motion).then(|| {
                 SidebarAnim::toward(ws.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
             });
             self.set_sidebar(win, next);
@@ -141,30 +136,6 @@ impl Session {
             return None;
         }
         self.divider_under(win, pos).map(|d| resize_cursor(d.axis))
-    }
-
-    /// 用户在原生侧栏上改了宽度或折叠状态（`kelp_window_sidebar_changed`）：夹到范围里，存进状态
-    /// 文件。前端已经是这个样子，不用再发 `TabLayoutChanged`；夹过范围的话下次同步时发回去。
-    pub fn sidebar_changed(&mut self, win: WindowId, width: f32, collapsed: bool) {
-        if !self.native_call(win, "sidebar changed") {
-            return;
-        }
-        let next = SidebarState::new(width, collapsed);
-        let Some(current) = self.windows.get(win).map(|w| w.sidebar) else {
-            return;
-        };
-        let reported = TabLayout {
-            width,
-            collapsed,
-            ..self.native_tab_layout(current)
-        };
-        if let Some(w) = self.windows.view_mut(win) {
-            w.sent_tab_layout = Some(reported);
-        }
-        if next != current {
-            self.set_sidebar(win, next);
-            self.save_sidebar(next);
-        }
     }
 }
 

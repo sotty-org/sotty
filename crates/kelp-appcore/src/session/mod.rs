@@ -32,14 +32,12 @@ use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipR
 
 #[cfg(unix)]
 use crate::bin_dir;
-use crate::chrome::{
-    self, Chrome, ChromeInput, ChromeMode, SidebarDrag, SidebarState, TabPlacement,
-};
+use crate::chrome::{self, Chrome, ChromeInput, SidebarDrag, SidebarState, TabPlacement};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
-use crate::host::{NativeTab, TabLayout};
+use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
 use crate::pane_tree::{
@@ -320,11 +318,8 @@ struct View {
     renderer: Renderer,
     /// 渲染器按窗口尺寸和字体度量算出的网格，所有 pane 共用。
     grid: GridState,
-    /// tab 栏、侧栏、标题栏是 Session 画还是前端用原生控件画。
-    chrome_mode: ChromeMode,
-    /// 上次发给原生 tab 栏的内容和布局（Native，[`Session::sync_native_chrome`]）。
+    /// 上次发给前端的 tab 列表（[`Session::sync_native_chrome`]）。
     sent_tabs: Option<NativeTabsKey>,
-    sent_tab_layout: Option<TabLayout>,
     /// 窗口里各区域的位置（tab 栏、网格、拖动区），窗口尺寸、全屏、scale 变化时重算。
     chrome: Chrome,
     /// 算出 `chrome` 的输入，和上次 `Resized`（或 scale 变化）的时间：全屏时据此忽略菜单栏
@@ -397,14 +392,8 @@ struct View {
     dropped: Vec<PathBuf>,
     /// 透明背景暂时退回不透明：原生全屏，或者系统开了"减少透明度"（[`Session::sync_opacity`]）。
     force_opaque: bool,
-    /// 能用玻璃侧栏：系统有 `NSGlassEffectView`，没开"减少透明度"（[`Session::sync_opacity`]）。
-    glass_available: bool,
-    /// 上次发出去的 [`WindowEffect::SetBackdrop`]，没发过时是默认的 (false, None)。
-    backdrop: (bool, Option<Rect>),
-    /// 这一帧挖空的侧栏矩形，露出下面的玻璃（[`Session::sync_backdrop`]）。
-    glass: Option<Rect>,
-    /// 玻璃侧栏要渲染器打开 `see_through`。
-    see_through: bool,
+    /// 上次发出去的 [`WindowEffect::SetBackdrop`] 的模糊，没发过时是 false。
+    backdrop: bool,
     /// 背景刚从透明回到不透明，layer 和窗口还没切（[`Session::sync_background_opacity`]）。
     opaque_hold: OpaqueHold,
     /// 上次发给窗口的背景（[`WindowEffect::SetBackground`]），一样的不重发。
@@ -443,6 +432,11 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
+    /// 拖放经过这个窗口时画的插入线或框（[`Session::drop_hover`]）。
+    drop_hint: Option<DropHint>,
+    /// tab 栏正在自动滚动（拖 tab 排序或者拖放经过时指针在两端）：上一步的时间
+    /// （[`Session::edge_scroll`]）。没在滚时为 None，不要帧。
+    edge_scroll: Option<Instant>,
     /// 指针现在是拖动用的箭头（在侧栏分隔条或分屏的分隔线上，或者正在拖它们），是哪一种。
     grip_cursor: Option<CursorShape>,
     /// 正在拖分屏的分隔线。
@@ -497,6 +491,8 @@ impl WindowState {
             pressed_close: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
+            drop_hint: None,
+            edge_scroll: None,
             grip_cursor: None,
             split_drag: None,
             divider_presses: DoublePress::default(),
@@ -740,12 +736,13 @@ pub struct Session {
     inline_edit_id: u64,
     /// 最近一次弹出的右键菜单是在哪个窗口、哪里点的。菜单关掉之后才发出选中的项，那时用它。
     context_target: Option<(WindowId, ContextTarget)>,
+    /// 系统拖动会话里正在拖的 tab 或 pane（BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 起，到
+    /// [`Session::drag_end`] 为止）。
+    system_drag: Option<SystemDrag>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
     reduce_transparency: bool,
-    /// 系统有没有玻璃（`NSGlassEffectView`，前端推送，[`Session::set_glass_supported`]）。
-    glass_supported: bool,
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
@@ -883,7 +880,6 @@ impl Session {
             font_size: loaded.config.font.size,
             reduce_motion: false,
             reduce_transparency: false,
-            glass_supported: false,
             state_path: if cfg!(test) {
                 None
             } else {
@@ -918,6 +914,7 @@ impl Session {
             held_notices: Vec::new(),
             inline_edit_id: 0,
             context_target: None,
+            system_drag: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]
@@ -1345,7 +1342,7 @@ impl FrameRetry {
 /// 一个 tab 显示的东西的版本（[`Session::tab_key`]）：编号、焦点 pane、标题版本、状态。
 type TabKey = (TabId, Option<PaneId>, u64, TabShown);
 
-/// 上次发给原生 tab 栏的内容（[`Session::sync_native_chrome`]）。
+/// 上次发给前端的 tab 列表（[`Session::sync_native_chrome`]）。
 #[derive(Debug, PartialEq)]
 struct NativeTabsKey {
     tabs: Vec<TabKey>,
@@ -1369,6 +1366,9 @@ struct TabBarKey {
     collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
+    /// 画淡的 tab（拖出去了）和拖放经过时的插入线或框。
+    faded: Option<usize>,
+    drop: Option<DropMark>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
 }
@@ -1534,11 +1534,6 @@ fn chrome_input(
     }
 }
 
-/// 侧栏一帧最多移多远（逻辑 pt）：滑动是三次 ease-out，起点的速度是平均速度的 3 倍；侧栏最宽
-/// [`chrome::MAX_SIDEBAR`]（400），一次滑完 [`crate::sidebar_anim::DURATION`]（200 ms），60 Hz 时一帧
-/// 最多 3 × 400 ÷ 12 = 100。拖分隔条跟着指针，一般比这慢。
-const GLASS_MARGIN: f32 = 100.0;
-
 /// 窗口背景色用终端背景色：live resize 时露出来的边缘不闪白（kelp-shell.md §2.6）。不透明度用渲染器
 /// 实际画出来的（kelp-render.md §7.6）。
 /// 窗口背景和上次发的不同时才发。一帧之内 0.5 → 1 → 0.5 时 1 还没发出去（等着晚一帧切），
@@ -1548,14 +1543,6 @@ fn send_background(effects: &mut EffectQueue, w: &mut View) {
     if now != w.sent_background {
         w.sent_background = now;
         effects.push_window(w.id, window_background(&w.renderer));
-    }
-}
-
-/// 按 `mode` 排窗口里的各区域：Native 时网格铺满 view。
-fn layout_chrome(mode: ChromeMode, input: &ChromeInput) -> Chrome {
-    match mode {
-        ChromeMode::Drawn => chrome::layout(input),
-        ChromeMode::Native => chrome::native_layout(input),
     }
 }
 
@@ -1665,6 +1652,7 @@ mod agents;
 mod clipboard;
 mod config_apply;
 mod dialogs;
+mod dragdrop;
 mod events;
 mod grid_mouse;
 mod input;
@@ -1680,6 +1668,8 @@ use self::clipboard::*;
 use self::config_apply::*;
 #[cfg(test)]
 use self::dialogs::*;
+pub use self::dragdrop::DropKind;
+use self::dragdrop::*;
 #[cfg(test)]
 use self::events::*;
 #[cfg(test)]

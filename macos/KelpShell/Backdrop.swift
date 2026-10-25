@@ -1,9 +1,6 @@
 // 终端下面的背景（kelp.h 的 SET_BACKDROP，kelp-render.md §7.7）：透明背景时模糊桌面的
 // NSVisualEffectView。TerminalView 的 backing layer 就是 CAMetalLayer，子 view 只能盖在 Metal 上面，
 // 所以模糊放在它的父 view 里、排在它下面。
-//
-// 玻璃侧栏（has_glass）不做：Swift 外壳不推 set_glass_supported，Rust 发的 has_glass 恒为 false
-// （2026-10-24 用户定去掉 Liquid Glass）。
 
 import AppKit
 

@@ -11,9 +11,6 @@
 //! 左右布局的侧栏可以折叠（[`ChromeInput::sidebar_collapsed`]，原型见 `docs/research/sidebar-collapse.html`）：
 //! 折叠后侧栏宽度为 0，网格上方也留出 A2 那一条，侧栏开关和 "+" 挪到这一条里。所以左侧布局
 //! 折叠、展开时网格的高度会差一条（行数跟着变）。
-//!
-//! 以上是 [`ChromeMode::Drawn`]。[`ChromeMode::Native`]（Swift 外壳的第 4a 阶段，macos-shell.md
-//! §3.6）的 tab 栏、侧栏和标题栏都是原生控件，不在 view 里：网格铺满 view（[`native_layout`]）。
 
 use std::time::Duration;
 
@@ -43,16 +40,6 @@ pub const MIN_GRID_COLUMNS: f32 = 20.0;
 pub const MIN_GRID_ROWS: f32 = 4.0;
 /// 全屏时，标题栏高度只在 `Resized` 之后这么久里的变化才算数（见 [`settled_input`]）。
 pub const FULLSCREEN_SETTLE: Duration = Duration::from_secs(1);
-
-/// tab 栏、侧栏和标题栏由谁画。建窗口时定，之后不变。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ChromeMode {
-    /// 画在 view 里（winit 前端、第 4a 阶段之前的 Swift 外壳）。
-    #[default]
-    Drawn,
-    /// 前端用原生控件画，view 里只有网格。
-    Native,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabPlacement {
@@ -346,28 +333,6 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             }
         }
     }
-}
-
-/// [`ChromeMode::Native`] 的布局：网格铺满 view，没有 tab 栏、侧栏、标题条和拖动区。
-/// `placement` 照抄，右键菜单和 `TAB_LAYOUT_CHANGED` 要用。
-pub fn native_layout(input: &ChromeInput) -> Chrome {
-    let none = Rect::new(0.0, 0.0, 0.0, 0.0);
-    Chrome {
-        placement: input.placement,
-        tab_strip: none,
-        strip_height: 0.0,
-        reserve_x: 0.0,
-        title_strip: None,
-        grid: Rect::new(0.0, 0.0, input.width.max(0.0), input.height.max(0.0)),
-        drag: Vec::new(),
-        sidebar: None,
-    }
-}
-
-/// [`ChromeMode::Native`] 时 view 的最小尺寸：只有网格的。侧栏、toolbar 由前端加上。
-pub fn native_min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
-    let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-    (finite(input.min_grid_width), finite(min_grid_height))
 }
 
 /// 窗口的最小尺寸（逻辑 pt）：网格留得下 `input.min_grid_width` 和 `min_grid_height`，竖排时

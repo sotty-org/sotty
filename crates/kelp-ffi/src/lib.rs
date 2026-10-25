@@ -16,10 +16,9 @@ pub mod strings;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
-use kelp_appcore::chrome::ChromeMode;
 use kelp_appcore::mouse::ScrollDelta;
 use kelp_appcore::pane_tree::PaneId;
-use kelp_appcore::session::Session;
+use kelp_appcore::session::{DropKind, Session};
 use kelp_appcore::tabs::TabId;
 use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
@@ -394,32 +393,22 @@ unsafe fn window_new(
     cfg: &KelpWindowConfig,
     win_ud: *mut c_void,
 ) -> *mut Window {
-    {
-        if !finite(&[cfg.width, cfg.height, cfg.scale]) || cfg.scale <= 0.0 {
-            error!("kelp_window_new: bad size or scale {cfg:?}");
-            return std::ptr::null_mut();
-        }
-        let Some(target) = surface_target(cfg) else {
-            return std::ptr::null_mut();
-        };
-        let mode = match cfg.chrome {
-            abi::CHROME_DRAWN => ChromeMode::Drawn,
-            abi::CHROME_NATIVE => ChromeMode::Native,
-            other => {
-                error!("kelp_window_new: unknown chrome mode {other}");
-                return std::ptr::null_mut();
-            }
-        };
-        // SAFETY: 调用方保证视图或 layer 活到 kelp_window_free（那里 detach）。
-        let size = (cfg.width, cfg.height);
-        match unsafe { a.attach_window(target, size, cfg.scale, mode, cfg.seed, win_ud) } {
-            Some(id) => Box::into_raw(Box::new(Window {
-                app,
-                id,
-                ud: win_ud,
-            })),
-            None => std::ptr::null_mut(),
-        }
+    if !finite(&[cfg.width, cfg.height, cfg.scale]) || cfg.scale <= 0.0 {
+        error!("kelp_window_new: bad size or scale {cfg:?}");
+        return std::ptr::null_mut();
+    }
+    let Some(target) = surface_target(cfg) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: 调用方保证视图或 layer 活到 kelp_window_free（那里 detach）。
+    let size = (cfg.width, cfg.height);
+    match unsafe { a.attach_window(target, size, cfg.scale, cfg.seed, win_ud) } {
+        Some(id) => Box::into_raw(Box::new(Window {
+            app,
+            id,
+            ud: win_ud,
+        })),
+        None => std::ptr::null_mut(),
     }
 }
 
@@ -800,7 +789,8 @@ pub unsafe extern "C" fn kelp_window_mouse_move(win: *mut Window, x: f64, y: f64
     })
 }
 
-/// 原生 tab 栏的调用（`kelp_tab_*`、`kelp_window_sidebar_changed`）共用：找到窗口，交给 Session。
+/// tab 和 pane 的拖放调用（`kelp_tab_*`、`kelp_pane_move_to_tab`、`kelp_window_drop_exit` 等）共用：
+/// 找到窗口，交给 Session。
 ///
 /// # Safety
 ///
@@ -823,41 +813,6 @@ pub unsafe extern "C" fn kelp_tab_select(win: *mut Window, id: u64) {
     unsafe {
         with_tabs(win, "kelp_tab_select", |s, w| {
             s.tab_select(w, TabId::from_raw(id))
-        })
-    }
-}
-
-/// # Safety
-///
-/// 同 [`kelp_window_free`]。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_close(win: *mut Window, id: u64) {
-    // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_tab_close", |s, w| {
-            s.tab_close(w, TabId::from_raw(id))
-        })
-    }
-}
-
-/// # Safety
-///
-/// 同 [`kelp_window_free`]。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_new(win: *mut Window) {
-    // SAFETY: 调用方保证。
-    unsafe { with_tabs(win, "kelp_tab_new", |s, w| s.tab_new(w)) }
-}
-
-/// # Safety
-///
-/// 同 [`kelp_window_free`]。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_move(win: *mut Window, id: u64, to: usize) {
-    // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_tab_move", |s, w| {
-            s.tab_move(w, TabId::from_raw(id), to)
         })
     }
 }
@@ -903,74 +858,56 @@ pub unsafe extern "C" fn kelp_tab_move_to_new_window(win: *mut Window, tab: u64)
 
 /// # Safety
 ///
-/// 同 [`kelp_window_free`]；`title`、`prefill` 是以 \0 结尾的字符串（调用期间有效）。
+/// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_rename(
+pub unsafe extern "C" fn kelp_window_drop_hover(
     win: *mut Window,
-    id: u64,
-    title: *const c_char,
-    prefill: *const c_char,
-) {
-    // SAFETY: 调用方保证。
-    let texts = unsafe {
-        (
-            c_text(title, "kelp_tab_rename"),
-            c_text(prefill, "kelp_tab_rename"),
-        )
-    };
-    let (Some(title), Some(prefill)) = texts else {
-        debug!("kelp_tab_rename: NULL or non-UTF-8 text; ignored");
-        return;
-    };
-    // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_tab_rename", |s, w| {
-            s.tab_renamed(w, TabId::from_raw(id), title, prefill)
+    x: f64,
+    y: f64,
+    kind: u8,
+) -> usize {
+    entry("kelp_window_drop_hover", usize::MAX, || {
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_drop_hover") }) else {
+            return usize::MAX;
+        };
+        let kind = match kind {
+            abi::DROP_TAB => Some(DropKind::Tab),
+            abi::DROP_PANE => Some(DropKind::Pane),
+            other => {
+                debug!("kelp_window_drop_hover: unknown kind {other}");
+                None
+            }
+        };
+        a.call_window(id, usize::MAX, |s, w| match kind {
+            Some(kind) if finite(&[x, y]) => s
+                .drop_hover(id, (x * w.scale, y * w.scale), kind)
+                .unwrap_or(usize::MAX),
+            // 不收也要清掉插入线。
+            _ => {
+                s.drop_exit(id);
+                usize::MAX
+            }
         })
-    }
+    })
 }
 
 /// # Safety
 ///
 /// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_context_menu(win: *mut Window, id: u64) {
+pub unsafe extern "C" fn kelp_window_drop_exit(win: *mut Window) {
     // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_tab_context_menu", |s, w| {
-            s.tab_context_menu_native(w, TabId::from_raw(id))
-        })
-    }
+    unsafe { with_tabs(win, "kelp_window_drop_exit", |s, w| s.drop_exit(w)) }
 }
 
 /// # Safety
 ///
 /// 同 [`kelp_window_free`]。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_tab_bar_context_menu(win: *mut Window) {
+pub unsafe extern "C" fn kelp_window_drag_end(win: *mut Window) {
     // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_tab_bar_context_menu", |s, w| {
-            s.tab_bar_context_menu_native(w)
-        })
-    }
-}
-
-/// # Safety
-///
-/// 同 [`kelp_window_free`]。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kelp_window_sidebar_changed(
-    win: *mut Window,
-    width: f32,
-    collapsed: bool,
-) {
-    // SAFETY: 调用方保证。
-    unsafe {
-        with_tabs(win, "kelp_window_sidebar_changed", |s, w| {
-            s.sidebar_changed(w, width, collapsed)
-        })
-    }
+    unsafe { with_tabs(win, "kelp_window_drag_end", |s, w| s.drag_end(w)) }
 }
 
 /// # Safety
@@ -1505,16 +1442,12 @@ mod tests {
             kelp_window_drop_files: fn(*mut Window, f64, f64, *const *const c_char, usize) -> bool;
             kelp_window_drop_text: fn(*mut Window, f64, f64, *const c_char) -> bool;
             kelp_tab_select: fn(*mut Window, u64) -> ();
-            kelp_tab_close: fn(*mut Window, u64) -> ();
-            kelp_tab_new: fn(*mut Window) -> ();
-            kelp_tab_move: fn(*mut Window, u64, usize) -> ();
+            kelp_window_drop_hover: fn(*mut Window, f64, f64, u8) -> usize;
+            kelp_window_drop_exit: fn(*mut Window) -> ();
+            kelp_window_drag_end: fn(*mut Window) -> ();
             kelp_pane_move_to_tab: fn(*mut Window, u64, usize) -> ();
             kelp_tab_move_to_window: fn(*mut Window, u64, usize) -> ();
             kelp_tab_move_to_new_window: fn(*mut Window, u64) -> ();
-            kelp_tab_rename: fn(*mut Window, u64, *const c_char, *const c_char) -> ();
-            kelp_tab_context_menu: fn(*mut Window, u64) -> ();
-            kelp_tab_bar_context_menu: fn(*mut Window) -> ();
-            kelp_window_sidebar_changed: fn(*mut Window, f32, bool) -> ();
             kelp_window_scroll: fn(*mut Window, f64, f64, f64, f64, u8, u8, u8, u32) -> ();
             kelp_string_free: fn(KelpString) -> ();
             kelp_app_menu_spec: fn(*mut App) -> KelpString;

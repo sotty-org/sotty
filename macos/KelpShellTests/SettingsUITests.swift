@@ -322,16 +322,17 @@ final class SettingsUITests: XCTestCase {
         XCTAssertFalse(try Self.disabledRows(Self.views[2]).isEmpty)
     }
 
-    /// 按类名灰掉：有这个类时可点，没有时灰掉。不依赖这台机器有没有 NSGlassEffectView。
+    /// 按类名灰掉：有这个类时可点，没有时灰掉。Rust 现在没有项设 requires_class（玻璃侧栏
+    /// 2026-10-25 删了），机制留着，借 Blur Background 这一项测。
     func testRowsNeedingAClass() throws {
         for (name, off) in [("NSObject", false), ("KelpNoSuchClass", true)] {
-            let view = Self.withItem(before, key: "window.sidebar_glass") { item in
+            let view = Self.withItem(before, key: "window.background_blur") { item in
                 item["requires_class"] = .string(name)
                 item["disabled"] = .null
             }
             model.update(json: Self.text(view))
             let rows = try Self.disabledRows(view)
-            XCTAssertEqual(rows.contains("appearance/Window/Liquid Glass Sidebar"), off, "\(name): \(rows)")
+            XCTAssertEqual(rows.contains("appearance/Window/Blur Background"), off, "\(name): \(rows)")
             XCTAssertEqual(disabled, rows, name)
         }
     }

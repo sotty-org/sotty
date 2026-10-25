@@ -59,6 +59,11 @@ const TAB_RADIUS: f32 = 6.0;
 const SLOT_LINE: f32 = 1.0;
 const SLOT_DASH: f32 = 4.0;
 const SLOT_GAP: f32 = 3.0;
+/// 拖放经过 tab 栏时的插入线有多粗（逻辑 pt）。
+const INSERT_LINE: f32 = 2.0;
+/// 拖放经过侧栏折叠了的窗口时，沿内容区的边画的框有多粗、圆角多大（逻辑 pt）。
+const DROP_FRAME: f32 = 3.0;
+const DROP_FRAME_RADIUS: f32 = 10.0;
 
 pub const HIDE_SIDEBAR_TOOLTIP: &str = "Hide Sidebar (⌃⌘S)";
 pub const SHOW_SIDEBAR_TOOLTIP: &str = "Show Sidebar (⌃⌘S)";
@@ -152,6 +157,12 @@ pub struct TabBarModel {
     pub dragging: Option<usize>,
     /// 拖动时松手会落到的那一格（没让位时的 tab 矩形），画一个虚线框。
     pub drop_slot: Option<Rect>,
+    /// 被拖出 tab 栏、正在系统拖动会话里的 tab（kelp.h 的 BEGIN_TAB_DRAG）：留在原位，画淡。
+    pub faded: Option<usize>,
+    /// 拖放经过 tab 栏时松手会插到第几格（[`crate::tabdrag::insertion`]），画一条强调色的线。
+    pub insertion: Option<usize>,
+    /// 拖放经过侧栏折叠了的窗口：沿这个矩形（整个内容区）画一圈强调色的框。
+    pub drop_frame: Option<Rect>,
     /// 正在拖分隔条：分隔线一直高亮，指针离开分隔条也一样。
     pub resizing_sidebar: bool,
     /// 拖分隔条到了待收起（`chrome::COLLAPSE_BELOW`）：侧栏压暗，中间显示开关的图标，松手就收起。
@@ -555,6 +566,41 @@ pub fn display_title(raw: &str) -> String {
 /// 侧栏折叠时只画网格上方那一条里的开关和加号，那一条本身照样不画（A2）。
 pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     ui.clear();
+    build_chrome(ui, model, layout, colors);
+    // 最后画，盖在侧栏开关、加号上面。
+    if let Some(r) = model.drop_frame {
+        // 描边画在矩形里面。
+        ui.rect(
+            r,
+            RectStyle {
+                fill: None,
+                border: Some(Border {
+                    width: DROP_FRAME,
+                    color: colors.accent,
+                }),
+                radius: DROP_FRAME_RADIUS,
+            },
+        );
+    }
+}
+
+/// 插入线画在哪：第 `index` 个 tab 的前缘（`index` 是 tab 数时是最后一个的后缘），横排是一条
+/// 竖线、竖排是一条横线，和 tab 的底色一样长。没有 tab 时为 None。
+pub fn insertion_line(layout: &Layout, index: usize) -> Option<Rect> {
+    let last = layout.tabs.len().checked_sub(1)?;
+    let t = layout.tabs[index.min(last)].tab;
+    let bg = tab_background(layout, t);
+    Some(if layout.vertical {
+        let y = if index > last { t.y + t.h } else { t.y };
+        Rect::new(bg.x, y - INSERT_LINE / 2.0, bg.w, INSERT_LINE)
+    } else {
+        let x = if index > last { t.x + t.w } else { t.x };
+        Rect::new(x - INSERT_LINE / 2.0, bg.y, INSERT_LINE, bg.h)
+    })
+}
+
+/// tab 栏、侧栏和它们的按钮。
+fn build_chrome(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     let hint = model.collapsing_sidebar && layout.vertical && !layout.collapsed;
     let faded = hint.then(|| faded(colors));
     let base = colors;
@@ -666,8 +712,7 @@ fn sidebar_icon(ui: &mut UiList, button: Rect, right: bool, color: Rgba, scale: 
 }
 
 /// 拖分隔条到了待收起时侧栏里的内容（tab、开关、加号、分隔线）用的颜色：不透明度乘
-/// [`COLLAPSE_DIM`]，底色不变。是让内容变淡而不是盖一层底色：实底时两种看起来一样，
-/// 玻璃侧栏的底色是透明的，盖一层就成了一块色块。
+/// [`COLLAPSE_DIM`]，底色不变。被拖出 tab 栏的 tab（[`TabBarModel::faded`]）也这样画淡。
 fn faded(colors: &UiColors) -> UiColors {
     let fade = |c: Rgba| Rgba {
         a: (f32::from(c.a) * COLLAPSE_DIM).round() as u8,
@@ -692,7 +737,7 @@ fn faded(colors: &UiColors) -> UiColors {
         overlay_text,
     } = colors.clone();
     UiColors {
-        // 底色不变：实底时内容和它混合，玻璃侧栏时它是透明的。
+        // 底色不变。
         tab_bar_bg,
         chrome_inactive_bg,
         tab_active_bg: fade(tab_active_bg),
@@ -764,7 +809,10 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     let order = (0..count)
         .filter(|&i| Some(i) != model.dragging)
         .chain(model.dragging.filter(|&i| i < count));
+    let dim = faded(colors);
+    let base = colors;
     for i in order {
+        let colors = if model.faded == Some(i) { &dim } else { base };
         let (item, rects) = (&model.tabs[i], &layout.tabs[i]);
         let active = i == model.active;
         let hovered = matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i);
@@ -863,6 +911,16 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             );
             ui.icon(inner, Icon::Close, colors.text_dim);
         }
+    }
+    if let Some(line) = model.insertion.and_then(|i| insertion_line(layout, i)) {
+        ui.rect(
+            line,
+            RectStyle {
+                fill: Some(base.accent),
+                border: None,
+                radius: INSERT_LINE / 2.0,
+            },
+        );
     }
     ui.pop_clip();
 }
@@ -1462,6 +1520,9 @@ mod tests {
             hovered: None,
             dragging: None,
             drop_slot: None,
+            faded: None,
+            insertion: None,
+            drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -1578,6 +1639,9 @@ mod tests {
             hovered: Some(Hit::Close(0)),
             dragging: None,
             drop_slot: None,
+            faded: None,
+            insertion: None,
+            drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -1704,6 +1768,138 @@ mod tests {
         }
     }
 
+    /// 插入线在第 index 个 tab 的前缘，index 是 tab 数时在最后一个的后缘；竖排是横线。
+    #[test]
+    fn the_insertion_line_sits_on_tab_edges() {
+        let l = layout(4, 640.0, 0);
+        let (t1, t3) = (l.tabs[1].tab, l.tabs[3].tab);
+        let line = insertion_line(&l, 1).unwrap();
+        assert_eq!(line.x + line.w / 2.0, t1.x);
+        assert_eq!(
+            (line.w, line.y, line.h),
+            (INSERT_LINE, t1.y + TAB_INSET_Y, t1.h - 2.0 * TAB_INSET_Y)
+        );
+        let end = insertion_line(&l, 4).unwrap();
+        assert_eq!(end.x + end.w / 2.0, t3.x + t3.w);
+        assert_eq!(insertion_line(&l, 9), Some(end), "past the end");
+        let c = layout_vertical(Rect::new(0.0, 0.0, 220.0, 640.0), H, 0.0, 3, 0.0);
+        let row = insertion_line(&c, 2).unwrap();
+        assert_eq!(row.y + row.h / 2.0, c.tabs[2].tab.y);
+        assert_eq!(row.h, INSERT_LINE);
+        assert_eq!(insertion_line(&layout(0, 640.0, 0), 0), None);
+    }
+
+    /// 离屏画拖放的提示：插入线、框是强调色；被拖出去的 tab 画淡，标题的墨少三成以上（文字按
+    /// sRGB 混合，不和不透明度成正比），别的 tab 不变。
+    #[test]
+    fn drop_marks_render_offscreen() {
+        crate::test_util::with_deadline(
+            "drop_marks_render_offscreen_body",
+            crate::test_util::GPU_DEADLINE,
+            drop_marks_render_offscreen_body,
+        );
+    }
+
+    fn drop_marks_render_offscreen_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 60.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let l = layout(4, w, 0);
+        let mut model = TabBarModel {
+            tabs: vec![item("one"), item("two"), item("three"), item("four")],
+            active: 0,
+            hovered: None,
+            dragging: None,
+            drop_slot: None,
+            faded: None,
+            insertion: None,
+            drop_frame: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+        };
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut render = |model: &TabBarModel| {
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, model, &l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            renderer.read_offscreen().unwrap()
+        };
+        let (pw, _, plain) = render(&model);
+        let px = |buf: &[u8], x: f32, y: f32| {
+            let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
+            Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
+        };
+        let accent = Rgba::rgb(colors.accent.r, colors.accent.g, colors.accent.b);
+        let ink = |buf: &[u8], r: Rect| {
+            let bg = colors.tab_bar_bg;
+            let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+            let (x1, y1) = (((r.x + r.w) * scale) as u32, ((r.y + r.h) * scale) as u32);
+            (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| ((y * pw + x) * 4) as usize))
+                .map(|i| {
+                    let d = |c: u8, b: u8| u64::from(c.abs_diff(b));
+                    d(buf[i], bg.r) + d(buf[i + 1], bg.g) + d(buf[i + 2], bg.b)
+                })
+                .sum::<u64>()
+        };
+
+        model.insertion = Some(2);
+        let (_, _, lined) = render(&model);
+        let (lx, ly) = center(insertion_line(&l, 2).unwrap());
+        assert_ne!(px(&plain, lx, ly), accent);
+        assert_eq!(px(&lined, lx, ly), accent);
+
+        model.insertion = None;
+        model.faded = Some(1);
+        let (_, _, dim) = render(&model);
+        let (two, three) = (l.tabs[1].title_for(false), l.tabs[2].title_for(false));
+        let (before, after) = (ink(&plain, two), ink(&dim, two));
+        assert!(before > 0 && after * 10 < before * 7, "{before} -> {after}");
+        assert_eq!(ink(&dim, three), ink(&plain, three), "only the dragged tab");
+
+        model.faded = None;
+        model.drop_frame = Some(Rect::new(0.0, 0.0, w, h));
+        let (_, _, framed) = render(&model);
+        assert_eq!(px(&framed, DROP_FRAME / 2.0, h / 2.0), accent);
+        assert_eq!(px(&framed, w - DROP_FRAME / 2.0, h / 2.0), accent);
+        assert_eq!(px(&framed, w / 2.0, h - DROP_FRAME / 2.0), accent);
+        let mid = (l.tabs[1].tab.x + 2.0, h / 2.0);
+        assert_eq!(px(&framed, mid.0, mid.1), px(&plain, mid.0, mid.1));
+        let inside = (DROP_FRAME + 0.5, h / 2.0);
+        assert_eq!(
+            px(&framed, inside.0, inside.1),
+            px(&plain, inside.0, inside.1)
+        );
+    }
+
     /// 离屏画拖动中的 tab 栏：落脚那一格画出虚线框（有线段也有间隔），别的地方和不画框时
     /// 一个像素都不差。
     #[test]
@@ -1752,6 +1948,9 @@ mod tests {
             hovered: None,
             dragging: Some(1),
             drop_slot: None,
+            faded: None,
+            insertion: None,
+            drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -1863,6 +2062,9 @@ mod tests {
                 hovered: None,
                 dragging: None,
                 drop_slot: None,
+                faded: None,
+                insertion: None,
+                drop_frame: None,
                 resizing_sidebar: false,
                 renaming,
                 collapsing_sidebar: false,
@@ -1956,6 +2158,9 @@ mod tests {
             hovered: None,
             dragging: None,
             drop_slot: None,
+            faded: None,
+            insertion: None,
+            drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -2292,6 +2497,9 @@ mod tests {
             hovered: None,
             dragging: None,
             drop_slot: None,
+            faded: None,
+            insertion: None,
+            drop_frame: None,
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
@@ -2464,21 +2672,6 @@ mod tests {
                         strong * 10 >= plain * 9,
                         "{what}: hint {strong} vs toggle {plain}"
                     );
-                    // 玻璃侧栏（底色透明）：待收起不在空白处多盖一层颜色。
-                    let glass = UiColors {
-                        tab_bar_bg: Rgba::new(0, 0, 0, 0),
-                        ..colors.clone()
-                    };
-                    let blank = |img: &[u8]| {
-                        let i = (((h - 4.0) * scale) as u32 * pw
-                            + ((bar.x + bar.w / 2.0) * scale) as u32)
-                            * 4;
-                        let i = i as usize;
-                        Rgba::rgb(img[i], img[i + 1], img[i + 2])
-                    };
-                    let (_, _, clear) = render(&l, None, true, false, &glass);
-                    let (_, _, glass_dim) = render(&l, None, true, true, &glass);
-                    assert_eq!(blank(&glass_dim), blank(&clear), "{what}: glass is veiled");
                     // 悬停在分隔条上、拖动时：分隔线加深；别的地方不变
                     for (hovered, resizing) in [(Some(Hit::Grip), false), (None, true)] {
                         let (_, _, hot) = render(&l, hovered, resizing, false, &colors);

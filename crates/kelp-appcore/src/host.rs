@@ -10,7 +10,6 @@ use kelp_core::Appearance;
 use kelp_render::ui::Rect;
 
 use crate::attention::Notice;
-use crate::chrome::TabPlacement;
 use crate::context_menu::Facts;
 use crate::dialog::{self, SheetSpec};
 use crate::pane_tree::PaneId;
@@ -108,11 +107,9 @@ pub enum WindowEffect {
         opacity: f32,
     },
     /// Metal 层下面的背景（kelp-render.md §7.7）。`blur`：整个窗口下面垫一层模糊（只在背景透明时
-    /// 为 true）。`glass`：玻璃侧栏占的矩形，逻辑 pt，相对 view 左上角；None 时不显示。只在变化时发，
-    /// 两样都关时（默认）一次也不发，前端也就不建这一层。
+    /// 为 true）。只在变化时发，关着时（默认）一次也不发，前端也就不建这一层。
     SetBackdrop {
         blur: bool,
-        glass: Option<Rect>,
     },
     SetCursor(CursorShape),
     /// 输入法候选窗对准的位置，逻辑 pt，相对 view 左上角。只在变化时发。
@@ -132,11 +129,18 @@ pub enum WindowEffect {
         rect: Rect,
         title: String,
     },
-    /// 在 `at`（逻辑 pt，view 左上角原点）弹右键菜单，选中的项经主线程队列回来。`at` 为 None：
-    /// 在前端右键时自己记下的位置弹（原生 tab 栏，[`crate::chrome::ChromeMode::Native`]）。
+    /// tab 被拖出了 tab 栏：前端在这次移动的事件处理里同步开始系统的拖动会话（kelp.h 的
+    /// BEGIN_TAB_DRAG）。`rect` 是这一刻 tab 跟着指针画的位置（逻辑 pt，view 左上角原点），
+    /// `title` 同 TABS_CHANGED 的标题，画拖动图像用。
+    BeginTabDrag {
+        tab: TabId,
+        rect: Rect,
+        title: String,
+    },
+    /// 在 `at`（逻辑 pt，view 左上角原点）弹右键菜单，选中的项经主线程队列回来。
     PopupMenu {
         items: Vec<MenuItemSpec>,
-        at: Option<(f64, f64)>,
+        at: (f64, f64),
         facts: Facts,
     },
     /// 挂上这个 sheet，收起时一定要回报一次（[`dialog::Effect::Show`] 的约定）。
@@ -163,17 +167,12 @@ pub enum WindowEffect {
         id: u64,
         keep: bool,
     },
-    /// 原生 tab 栏的内容（[`crate::chrome::ChromeMode::Native`]）：整份 tab 列表和活动 tab，
-    /// 没有 tab 时 `active` 是 None。和上次发出的不同才发。
+    /// tab 列表（前端建无障碍元素、点通知时切 tab 用）：整份 tab 列表和活动 tab，没有 tab 时
+    /// `active` 是 None。和上次发出的不同才发。
     TabsChanged {
         tabs: Vec<NativeTab>,
         active: Option<TabId>,
     },
-    /// 原生 tab 栏的位置和侧栏的状态（Native）。建窗口时发一次，之后变了才发。
-    TabLayoutChanged(TabLayout),
-    /// 在这个 tab 上开始就地改名（Native；菜单的 Rename Tab）。结果经
-    /// [`crate::session::Session::tab_renamed`] 回来。
-    BeginTabRename(TabId),
     /// agent 要用户处理或者做完了：发一条系统通知（什么时候发见 `attention.rs`）。`tab` 在这个
     /// 窗口里，点通知时前端用它切过去；`title` 是 tab 的标题，不带 agent 的提示文字。
     AgentNotify {
@@ -186,7 +185,7 @@ pub enum WindowEffect {
     Close,
 }
 
-/// 原生 tab 栏上的一个 tab（[`WindowEffect::TabsChanged`]）。
+/// tab 列表里的一个 tab（[`WindowEffect::TabsChanged`]）。
 #[derive(Clone, PartialEq)]
 pub struct NativeTab {
     pub id: TabId,
@@ -210,18 +209,6 @@ impl std::fmt::Debug for NativeTab {
             .field("exited", &self.exited)
             .finish()
     }
-}
-
-/// 原生 tab 栏的位置和侧栏（[`WindowEffect::TabLayoutChanged`]）。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TabLayout {
-    pub placement: TabPlacement,
-    /// 侧栏折叠着；上方布局时没有意义。
-    pub collapsed: bool,
-    /// 配置的 `window.sidebar_glass`：true 用系统 sidebar 的材质，false 用主题背景色。
-    pub sidebar_glass: bool,
-    /// 侧栏宽度，逻辑 pt，已经夹到 [`crate::chrome::MIN_SIDEBAR`]–[`crate::chrome::MAX_SIDEBAR`]。
-    pub width: f32,
 }
 
 /// [`Host::clipboard_png_reader`] 给的任务，在后台线程上跑。
@@ -306,11 +293,9 @@ impl std::fmt::Debug for WindowEffect {
                 .field("rgb", rgb)
                 .field("opacity", opacity)
                 .finish(),
-            Self::SetBackdrop { blur, glass } => f
-                .debug_struct("SetBackdrop")
-                .field("blur", blur)
-                .field("glass", glass)
-                .finish(),
+            Self::SetBackdrop { blur } => {
+                f.debug_struct("SetBackdrop").field("blur", blur).finish()
+            }
             Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),
             Self::ImeCancel => f.write_str("ImeCancel"),
@@ -333,6 +318,12 @@ impl std::fmt::Debug for WindowEffect {
             Self::BeginPaneDrag { pane, rect, title } => f
                 .debug_struct("BeginPaneDrag")
                 .field("pane", pane)
+                .field("rect", rect)
+                .field("title", &format_args!("<{} bytes>", title.len()))
+                .finish(),
+            Self::BeginTabDrag { tab, rect, title } => f
+                .debug_struct("BeginTabDrag")
+                .field("tab", tab)
                 .field("rect", rect)
                 .field("title", &format_args!("<{} bytes>", title.len()))
                 .finish(),
@@ -361,10 +352,6 @@ impl std::fmt::Debug for WindowEffect {
                 .field("tabs", tabs)
                 .field("active", active)
                 .finish(),
-            Self::TabLayoutChanged(layout) => {
-                f.debug_tuple("TabLayoutChanged").field(layout).finish()
-            }
-            Self::BeginTabRename(tab) => f.debug_tuple("BeginTabRename").field(tab).finish(),
             // 标题可能带路径、主机名：只给字节数。
             Self::AgentNotify { tab, kind, title } => f
                 .debug_struct("AgentNotify")

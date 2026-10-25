@@ -436,6 +436,7 @@ impl Session {
             return;
         };
         let drag = ws.current_tab_drag();
+        ws.edge_scroll = None;
         if ws.tab_drag.take().is_none() {
             return;
         }

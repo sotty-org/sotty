@@ -271,7 +271,6 @@ fn a_detached_window_lets_go_of_its_surface() {
             SurfaceTargetUnsafe::CoreAnimationLayer(ptr),
             (800, 500),
             2.0,
-            ChromeMode::Drawn,
             0,
         )
     }
@@ -635,7 +634,7 @@ fn a_held_pane_moved_to_another_window_is_redrawn_there() {
     let mut h = native_window(TabPlacement::Top);
     h.app.set_can_open_windows(true);
     h.app.started = true;
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let _stays = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let moved = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let gate = h.app.panes.get(moved.pane).unwrap().wakeup.clone();
@@ -1891,7 +1890,7 @@ fn a_tab_moved_to_another_window_hands_focus_over() {
             .collect()
     };
     let mut h = native_window(TabPlacement::Top);
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
     h.app.focus_changed(WIN2, false);
@@ -1917,7 +1916,7 @@ fn a_tab_moved_to_another_window_hands_focus_over() {
 fn quitting_asks_on_the_key_window() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Drawn);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
     let b = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
     wait_until("both sleeps hold the foreground", || {
@@ -2013,7 +2012,7 @@ fn losing_focus_drops_a_tab_drag() {
 fn closing_a_window_moves_the_quit_prompt_elsewhere() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Drawn);
+    h.attach(WIN2, 0);
     let idle = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let busy = open_fake_tab_in(&mut h.app, WIN2, "set -m; sleep 30; true", None);
     wait_until("sleep holds the foreground", || {
@@ -2056,7 +2055,7 @@ fn closing_a_window_moves_the_quit_prompt_elsewhere() {
 #[test]
 #[cfg(target_os = "macos")]
 fn the_handle_shows_near_the_top_edge() {
-    let (mut h, a, b, _, rb) = stacked_panes(ChromeMode::Native);
+    let (mut h, a, b, ra, rb) = stacked_panes();
     let mid = rb.x + rb.w / 2.0;
     h.app.pointer_moved(WIN, px(mid, rb.y + 20.0));
     assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, false)));
@@ -2066,18 +2065,18 @@ fn the_handle_shows_near_the_top_edge() {
     assert_eq!(shapes(&mut h.app), [CursorShape::OpenHand]);
     h.app.pointer_moved(WIN, px(mid, rb.y + 40.0));
     assert_eq!(ws_mut(&mut h.app).handle, None);
-    h.app.pointer_moved(WIN, px(mid, 5.0));
+    h.app.pointer_moved(WIN, px(mid, ra.y + 2.0));
     assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, true)));
     h.app.pointer_left(WIN);
     assert_eq!(ws_mut(&mut h.app).handle, None);
 }
 
-/// 只有一个 pane、放大时（只看得到一个）、Drawn 时都没有抓手。
+/// 放大时只看得到一个 pane，没有抓手。
 #[test]
 #[cfg(target_os = "macos")]
 fn no_handle_without_a_second_visible_pane() {
     // 放大后那个 pane 铺满 view：指针在它的顶边上（没放大时那里是上面 pane 的抓手）。
-    let (mut h, a, b, ra, _) = stacked_panes(ChromeMode::Native);
+    let (mut h, a, b, ra, _) = stacked_panes();
     let at = px(ra.x + ra.w / 2.0, ra.y + 2.0);
     h.app.pointer_moved(WIN, at);
     assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, true)));
@@ -2086,10 +2085,6 @@ fn no_handle_without_a_second_visible_pane() {
     assert_eq!((zoomed.x, zoomed.y, zoomed.w), (ra.x, ra.y, ra.w));
     h.app.pointer_moved(WIN, at);
     assert_eq!(ws_mut(&mut h.app).handle, None);
-
-    let (mut h, _, _, _, rb) = stacked_panes(ChromeMode::Drawn);
-    h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, None);
 }
 
 /// 在抓手上按下：发 BEGIN_PANE_DRAG（pane、整个 pane 的矩形、标题），不开始选区、不切焦点、
@@ -2097,7 +2092,7 @@ fn no_handle_without_a_second_visible_pane() {
 #[test]
 #[cfg(target_os = "macos")]
 fn pressing_the_handle_starts_a_pane_drag() {
-    let (mut h, a, b, ra, rb) = stacked_panes(ChromeMode::Native);
+    let (mut h, a, b, ra, rb) = stacked_panes();
     let mid = rb.x + rb.w / 2.0;
     // 焦点在 b；按 a 的抓手，焦点不动。
     h.app.pointer_moved(WIN, px(mid, ra.y + 1.0));
@@ -2140,7 +2135,7 @@ fn pressing_the_handle_starts_a_pane_drag() {
 #[test]
 #[cfg(target_os = "macos")]
 fn the_handle_takes_plain_left_presses_only() {
-    let (mut h, _, b, _, rb) = stacked_panes(ChromeMode::Native);
+    let (mut h, _, b, _, rb) = stacked_panes();
     let mid = rb.x + rb.w / 2.0;
     h.app.pointer_moved(WIN, px(mid, rb.y + 40.0));
     h.app
@@ -2173,7 +2168,7 @@ fn the_handle_takes_plain_left_presses_only() {
 #[test]
 #[cfg(target_os = "macos")]
 fn zooming_under_a_still_pointer_drops_the_handle() {
-    let (mut h, _, b, _, rb) = stacked_panes(ChromeMode::Native);
+    let (mut h, _, b, _, rb) = stacked_panes();
     h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
     assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
     drain(&mut h.app, |_| {});
@@ -2224,7 +2219,7 @@ fn moving_a_pane_out_cancels_its_composition() {
 fn moving_a_pane_out_drops_a_paste_waiting_on_it() {
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let (_, b, _) = split_tab_then_another(&mut h);
     drain(&mut h.app, |_| {});
     h.app.paste_text(WIN, "ls\nrm x\n".to_owned());
@@ -2250,7 +2245,7 @@ fn moving_a_pane_out_drops_a_paste_waiting_on_it() {
 fn moving_a_pane_out_ends_a_divider_drag() {
     use kelp_core::MouseButton::Left;
     let (mut h, left, right) = split_window();
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
     let divider = h.app.active_layout(WIN).dividers[0].rect;
     let at = (
@@ -2284,7 +2279,7 @@ fn a_pane_moved_to_another_window_relays_both_and_hands_focus_over() {
     };
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
-    h.attach(WIN2, 0, ChromeMode::Native);
+    h.attach(WIN2, 0);
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let b = split_fake(&mut h.app, a.tab, "exec sleep 30");
     // WIN 是 key 窗口；WIN2 建出来时当作有焦点，这里让它交出去。
