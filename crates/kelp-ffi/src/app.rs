@@ -1231,10 +1231,10 @@ mod tests {
         assert!(unsafe { d.string }.ptr.is_null());
     }
 
-    /// 原生 tab 栏的三个效果：tab 列表是 JSON，布局带上侧栏宽度的范围，改名带 tab 的编号；
-    /// 不带位置的右键菜单是 SAVED。
+    /// tab 的两个效果：TABS_CHANGED 的 tab 列表是 JSON；BEGIN_TAB_DRAG 指着 scratch 里的
+    /// kelp_tab_drag_s，带 tab 的编号、矩形和标题。
     #[test]
-    fn native_tab_effects_have_c_forms() {
+    fn tab_effects_have_c_forms() {
         let mut scratch = Scratch::default();
         let tabs = WindowEffect::TabsChanged {
             tabs: vec![

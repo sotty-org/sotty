@@ -252,10 +252,11 @@ typedef enum {
      * 窗口里只有这一个 tab 时也发：落在别的窗口上照常挪过去（源窗口空了收到 CLOSE_WINDOW），
      * 松在所有窗口外面时 kelp_tab_move_to_new_window 什么也不做。
      * Swift 不开会话（窗口没显示时的测试缝）也合法：就在这次效果回调里调 kelp_window_drag_end。
-     * 落在 tab 条上松手时，目标窗口调 kelp_tab_move_to_window；松在所有终端窗口外面时，调
-     * kelp_tab_move_to_new_window(源窗口, tab)；松在别的终端窗口的终端区、标题栏上时挪到那个窗口的
-     * 最后（见 kelp_window_drop_hover）；松在源窗口自己的终端区、标题栏上，按 Esc，松在别的 app
-     * 上，都是取消。每种结局都要接着调 kelp_window_drag_end(源窗口)。 */
+     * 落在 tab 条上松手时，目标窗口调 kelp_tab_move_to_window；松在所有终端窗口外面时（没有窗口的
+     * 地方、别的 app 的窗口上，包括盖住终端窗口的别的 app）开新窗口放它，和 Safari、Chrome 一样：
+     * 调 kelp_tab_move_to_new_window(源窗口, tab)；松在别的终端窗口的终端区、标题栏上时挪到那个
+     * 窗口的最后（见 kelp_window_drop_hover）；松在源窗口自己的终端区、标题栏上，或者按 Esc，都是
+     * 取消。每种结局都要接着调 kelp_window_drag_end(源窗口)。 */
     KELP_EFFECT_BEGIN_TAB_DRAG = 32,
     /* app：Open Settings File 在交给编辑器之前就失败了（没有配置路径、写不了模板）。data.string
      * 是给用户看的原因，UTF-8，可能带路径，只在这次回调期间有效，不要写进日志。必须处理：
