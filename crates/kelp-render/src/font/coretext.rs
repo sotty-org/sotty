@@ -6,14 +6,17 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
+use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::SystemTime;
 
 use anyhow::{Context, bail};
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFIndex, CFRange, CFRetained, CFString, CFType,
-    CGAffineTransform, CGFloat, CGPoint, CGRect, Type,
+    CFAttributedString, CFDictionary, CFIndex, CFNotificationCenter, CFNotificationName,
+    CFNotificationSuspensionBehavior, CFRange, CFRetained, CFString, CFType, CGAffineTransform,
+    CGFloat, CGPoint, CGRect, Type,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGRectIsNull,
@@ -21,7 +24,7 @@ use objc2_core_graphics::{
 };
 use objc2_core_text::{
     CTFont, CTFontManagerCopyAvailableFontFamilyNames, CTFontOrientation, CTFontSymbolicTraits,
-    CTLine, kCTFontAttributeName,
+    CTLine, kCTFontAttributeName, kCTFontManagerRegisteredFontsChangedNotification,
 };
 use unicode_script::{Script, UnicodeScript};
 
@@ -171,7 +174,8 @@ pub struct CoreTextFonts {
     missing: Vec<String>,
     nerd_missing: AtomicBool,
     /// 后台线程探测、加载好的 Nerd Font：枚举已安装的字体族再加载字体要 10–15 ms，放在渲染线程上
-    /// 第一次遇到私用区码点时做会卡一帧，所以建字体时就在后台开始
+    /// 第一次遇到私用区码点时做会卡一帧，所以建字体时就在后台开始。族名有进程级缓存
+    /// （[`nerd_families`]），只有第一次和字体变了以后才枚举
     nerd_scan: Mutex<Option<std::thread::JoinHandle<Vec<[Face; 4]>>>>,
     metrics: CellMetrics,
     thicken: bool,
@@ -270,7 +274,7 @@ impl CoreTextFonts {
             nerd_scan: Mutex::new(
                 std::thread::Builder::new()
                     .name("kelp-font-scan".into())
-                    .spawn(move || load_nerd_fonts(&nerd_font_families(&installed_families()), px))
+                    .spawn(move || load_nerd_fonts(&nerd_families(), px))
                     .ok(),
             ),
         })
@@ -301,9 +305,8 @@ impl CoreTextFonts {
                 Some(names) => load_nerd_fonts(&names, px),
                 None => {
                     let scan = self.nerd_scan.lock().unwrap().take();
-                    scan.and_then(|h| h.join().ok()).unwrap_or_else(|| {
-                        load_nerd_fonts(&nerd_font_families(&installed_families()), px)
-                    })
+                    scan.and_then(|h| h.join().ok())
+                        .unwrap_or_else(|| load_nerd_fonts(&nerd_families(), px))
                 }
             };
             if found.is_empty() {
@@ -335,6 +338,104 @@ fn load_nerd_fonts(names: &[String], px: CGFloat) -> Vec<[Face; 4]> {
         .take(MAX_NERD_FONTS)
         .map(|f| STYLES.map(|s| Face::styled(&f, s)))
         .collect()
+}
+
+/// 已安装的 Nerd Font 族名（[`nerd_font_families`] 排好序的），进程里共用一份。每建一次字体后端
+/// （新窗口、拖 tab 的缩略图）都要它，枚举已安装的字体族却要经 fontd：【实测】建好字体马上查
+/// Nerd 图标要等 7.6–7.8 ms，命中缓存 0.55 ms（kelp-render.md §3.3）。字体装上、卸掉以后作废重扫（[`FontStamp`]），
+/// 新开的窗口照样找得到新装的 Nerd Font；已经开着的窗口不变（各自的 `ResolveState::nerd`）。
+fn nerd_families() -> Arc<[String]> {
+    static CACHE: FamilyCache = Mutex::new(None);
+    watch_font_changes();
+    cached_families(&CACHE, FontStamp::now(&font_dirs()), || {
+        nerd_font_families(&installed_families())
+    })
+}
+
+/// 缓存的 Nerd Font 族名和当时的 [`FontStamp`]
+type FamilyCache = Mutex<Option<(FontStamp, Arc<[String]>)>>;
+
+/// `stamp` 和缓存的一样就用缓存，否则调 `scan` 重扫再存。`stamp` 要在扫描之前取：扫描期间字体
+/// 又变了，存进去的是旧的 stamp，下次照样重扫。扫描时不拿锁，两个线程同时没命中就各扫一次。
+fn cached_families(
+    cache: &FamilyCache,
+    stamp: FontStamp,
+    scan: impl FnOnce() -> Vec<String>,
+) -> Arc<[String]> {
+    if let Some((cached, names)) = &*cache.lock().unwrap()
+        && *cached == stamp
+    {
+        return names.clone();
+    }
+    let names: Arc<[String]> = scan().into();
+    *cache.lock().unwrap() = Some((stamp, names.clone()));
+    names
+}
+
+/// 已安装的字体变没变。两个来源：
+/// - CoreText 的字体变更通知（`kCTFontManagerRegisteredFontsChangedNotification`）来一次，
+///   `changes` 加一。【实测】别的进程注册、注销字体时会收到，送在主线程的 run loop 上（主线程不跑
+///   run loop 就收不到），在哪个线程登记都一样；
+/// - 用户字体目录的修改时间：拷进 `~/Library/Fonts` 这种装法发不发通知【未查】，目录的修改时间
+///   一定会变。
+#[derive(Clone, Debug, PartialEq)]
+struct FontStamp {
+    changes: u64,
+    dirs: Vec<Option<SystemTime>>,
+}
+
+/// 字体变更通知来过几次
+static FONT_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+impl FontStamp {
+    fn now(dirs: &[PathBuf]) -> FontStamp {
+        FontStamp {
+            changes: FONT_CHANGES.load(Ordering::Acquire),
+            dirs: dirs
+                .iter()
+                .map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok())
+                .collect(),
+        }
+    }
+}
+
+/// 装字体会改的目录：用户的和本机的。系统字体目录只随系统更新变
+fn font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Fonts"))
+        .into_iter()
+        .collect();
+    dirs.push(PathBuf::from("/Library/Fonts"));
+    dirs
+}
+
+/// 登记字体变更通知，进程里一次，之后不撤
+fn watch_font_changes() {
+    static ONCE: Once = Once::new();
+    unsafe extern "C-unwind" fn changed(
+        _: *mut CFNotificationCenter,
+        _: *mut c_void,
+        _: *const CFNotificationName,
+        _: *const c_void,
+        _: *const CFDictionary,
+    ) {
+        FONT_CHANGES.fetch_add(1, Ordering::Release);
+    }
+    ONCE.call_once(|| {
+        let Some(center) = CFNotificationCenter::local_center() else {
+            return;
+        };
+        // SAFETY: 回调只加一个计数；observer 只用来区分登记，取一个静态量的地址，进程结束前都有效。
+        unsafe {
+            center.add_observer(
+                ptr::from_ref(&FONT_CHANGES).cast(),
+                Some(changed),
+                Some(kCTFontManagerRegisteredFontsChangedNotification),
+                ptr::null(),
+                CFNotificationSuspensionBehavior::DeliverImmediately,
+            );
+        }
+    });
 }
 
 /// 系统里已安装的字体族名
@@ -1087,6 +1188,76 @@ mod tests {
         assert_eq!(load_nerd_fonts(&names, 28.0).len(), 1);
         // 系统字体列表能读出来
         assert!(installed_families().iter().any(|n| n == "Menlo"));
+    }
+
+    fn stamp(changes: u64) -> FontStamp {
+        FontStamp {
+            changes,
+            dirs: Vec::new(),
+        }
+    }
+
+    /// 字体没变就用缓存的族名，不再枚举；stamp 变了重扫
+    #[test]
+    fn nerd_families_are_scanned_once_until_fonts_change() {
+        let cache = Mutex::new(None);
+        let scans = std::cell::Cell::new(0);
+        let scan = || {
+            scans.set(scans.get() + 1);
+            vec![format!("Scan {} NF", scans.get())]
+        };
+        assert_eq!(&*cached_families(&cache, stamp(0), scan), ["Scan 1 NF"]);
+        assert_eq!(&*cached_families(&cache, stamp(0), scan), ["Scan 1 NF"]);
+        assert_eq!(scans.get(), 1);
+        assert_eq!(&*cached_families(&cache, stamp(1), scan), ["Scan 2 NF"]);
+        assert_eq!(&*cached_families(&cache, stamp(1), scan), ["Scan 2 NF"]);
+        assert_eq!(scans.get(), 2);
+    }
+
+    /// 真的进程级缓存：字体没变时两次拿到的是同一份；CoreText 发字体变更通知以后重扫。
+    /// 别的测试建字体时后台线程也在调 `nerd_families`，没变时它们不会换掉缓存，只有它们在
+    /// 第一次存进去之前就开始扫才会换一次，所以"同一份"多试几次。
+    #[test]
+    fn a_font_change_notification_rescans_the_nerd_families() {
+        let same = (0..5).any(|_| {
+            let a = nerd_families();
+            Arc::ptr_eq(&a, &nerd_families())
+        });
+        assert!(same, "字体没变也每次重扫");
+        let before = nerd_families();
+        let changes = FONT_CHANGES.load(Ordering::Acquire);
+        let center = CFNotificationCenter::local_center().unwrap();
+        // SAFETY: 名字是 CoreText 的常量；本地通知中心当场在这个线程上调回调
+        unsafe {
+            center.post_notification(
+                Some(kCTFontManagerRegisteredFontsChangedNotification),
+                ptr::null(),
+                None,
+                true,
+            );
+        }
+        assert!(
+            FONT_CHANGES.load(Ordering::Acquire) > changes,
+            "没收到字体变更通知"
+        );
+        assert!(!Arc::ptr_eq(&before, &nerd_families()), "通知以后没有重扫");
+    }
+
+    /// 往字体目录里放了文件（拷字体进去的装法），stamp 就变
+    #[test]
+    fn adding_a_file_to_a_font_dir_changes_the_stamp() {
+        let dir = std::env::temp_dir().join(format!("kelp-font-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let missing = FontStamp::now(std::slice::from_ref(&dir));
+        std::fs::create_dir(&dir).unwrap();
+        let empty = FontStamp::now(std::slice::from_ref(&dir));
+        assert_ne!(missing, empty, "目录建出来以后 stamp 不变");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("New.ttf"), b"").unwrap();
+        let added = FontStamp::now(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(empty, added, "放进字体文件以后 stamp 不变");
+        assert!(font_dirs().iter().any(|d| d.ends_with("Library/Fonts")));
     }
 
     /// 主字体和回退列表都没有的私用区码点，从自动探测到的 Nerd Font 里找（只探测一次）
