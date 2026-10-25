@@ -29,7 +29,13 @@ fn center(r: Rect) -> (f32, f32) {
 fn tab_drags(app: &mut Session) -> Vec<(WindowId, TabId, Rect, String)> {
     let mut out = Vec::new();
     drain(app, |effect| {
-        if let Effect::Window(win, WindowEffect::BeginTabDrag { tab, rect, title }) = effect {
+        if let Effect::Window(
+            win,
+            WindowEffect::BeginTabDrag {
+                tab, rect, title, ..
+            },
+        ) = effect
+        {
             out.push((win, tab, rect, title));
         }
     });
@@ -810,7 +816,13 @@ fn a_pane_dragged_out_of_the_view_starts_a_system_drag() {
     let drags = |app: &mut Session| {
         let mut out = Vec::new();
         drain(app, |effect| {
-            if let Effect::Window(WIN, WindowEffect::BeginPaneDrag { pane, rect, title }) = effect {
+            if let Effect::Window(
+                WIN,
+                WindowEffect::BeginPaneDrag {
+                    pane, rect, title, ..
+                },
+            ) = effect
+            {
                 out.push((pane, rect, title));
             }
         });
@@ -1187,4 +1199,164 @@ fn a_tab_whose_new_window_never_comes_shows_again() {
     assert_eq!(h.app.seed_expiry(), None);
     assert_eq!(hidden(&h.app), None, "expired");
     assert_eq!(take_frames(&h.app), [WIN]);
+}
+
+/// Esc 键。
+#[cfg(target_os = "macos")]
+fn escape() -> KeyInput {
+    let mut esc = plain_key('x');
+    esc.event.logical = kelp_core::Key::Named(kelp_core::NamedKey::Escape);
+    esc
+}
+
+/// 等上一张缩略图的线程画完（丢掉的也要等：同时只画一张）。
+#[cfg(target_os = "macos")]
+fn thumbnail_idle(app: &Session) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.thumbs.busy() {
+        assert!(Instant::now() < deadline, "the thumbnail thread is stuck");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// 在 `pane` 的快照第一行写 20 个 W（fake 内核不碰格子，写了就一直在）。
+#[cfg(target_os = "macos")]
+fn write_first_row(app: &Session, pane: PaneId) {
+    let snap = app.panes.get(pane).unwrap().shared_snapshot();
+    let mut snap = snap.borrow_mut();
+    snap.reset(40, 10);
+    for cell in snap.rows[0].cells.iter_mut().take(20) {
+        cell.ch = 'W';
+    }
+}
+
+/// 缩略图左上角（左边 100 px、上面 `top` px）里不是背景色的像素有几个：第一行的字画在那里。
+#[cfg(target_os = "macos")]
+fn ink_at_the_top(app: &Session, thumb: &crate::thumbnail::Thumbnail, top: u32) -> usize {
+    let bg = ws(app).view.as_ref().unwrap().renderer.theme().terminal.bg;
+    let px = thumb.rgba.as_chunks::<4>().0;
+    (0..top)
+        .flat_map(|y| (0..100).map(move |x| (y * thumb.width + x) as usize))
+        .filter(|&i| px[i][..3] != [bg.r, bg.g, bg.b])
+        .count()
+}
+
+/// 拖 tab 的缩略图（[`crate::thumbnail`]）：过了阈值才开始画；Esc、在栏里松手、失焦时丢掉；拖出时
+/// BEGIN_TAB_DRAG 带着它，画的是整个网格区域（pane 从区域的左上角画起），长边 200 pt。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_drag_brings_its_thumbnail() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let [first, _] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None));
+    let a = first.tab;
+    write_first_row(&h.app, first.pane);
+    drain(&mut h.app, |_| {});
+    let l = strip(&h.app, WIN);
+    let (x, y) = center(l.tabs[0].tab);
+    let left = Some(kelp_core::MouseButton::Left);
+    let press = |h: &mut Offscreen| {
+        thumbnail_idle(&h.app);
+        // 不算双击（双击 tab 是改名）。
+        ws_mut(&mut h.app).tab_presses.interrupt();
+        h.app.pointer_moved(WIN, px(x, y));
+        h.app.mouse_button(WIN, left, true, None);
+        h.app.pointer_moved(WIN, px(x + 2.0, y));
+        assert_eq!(h.app.thumbs.pending(), None, "below the threshold");
+        h.app.pointer_moved(WIN, px(x + 10.0, y));
+        assert_eq!(h.app.thumbs.pending(), Some(Dragged::Tab(a)));
+    };
+    press(&mut h);
+    h.app.key(WIN, escape());
+    assert_eq!(h.app.thumbs.pending(), None, "Esc");
+    h.app.mouse_button(WIN, left, false, None);
+    press(&mut h);
+    h.app.mouse_button(WIN, left, false, None);
+    assert_eq!(h.app.thumbs.pending(), None, "released in the bar");
+    press(&mut h);
+    h.app.focus_changed(WIN, false);
+    assert_eq!(h.app.thumbs.pending(), None, "focus lost");
+    h.app.focus_changed(WIN, true);
+    h.app.mouse_button(WIN, left, false, None);
+    drain(&mut h.app, |_| {});
+
+    press(&mut h);
+    h.app
+        .pointer_moved(WIN, px(x + 10.0, l.bar.y + l.bar.h + TEAR + 1.0));
+    let mut thumbs = Vec::new();
+    drain(&mut h.app, |effect| {
+        if let Effect::Window(WIN, WindowEffect::BeginTabDrag { thumb, .. }) = effect {
+            thumbs.push(thumb);
+        }
+    });
+    let [Some(thumb)] = &thumbs[..] else {
+        panic!("one drag with a thumbnail: {thumbs:?}");
+    };
+    let grid = ws(&h.app).view.as_ref().unwrap().chrome.grid;
+    assert_eq!(
+        (thumb.width, thumb.height),
+        crate::thumbnail::pixel_size((grid.w, grid.h), 2.0).0
+    );
+    assert_eq!(thumb.width.max(thumb.height), 400);
+    // 1 px 一 pt：第一行的字在 16–24 px。没减去网格区域的位置时往下错 32 pt。
+    assert!(ink_at_the_top(&h.app, thumb, 32) > 20, "the first row");
+    assert_eq!(h.app.thumbs.pending(), None, "taken");
+    h.app.drag_end(WIN);
+}
+
+/// 拖 pane 的缩略图：同上，画的是这个 pane（从它的左上角画起）。取快照不动 pane 自己快照里的 damage（下一帧照常吸收）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_pane_drag_brings_its_thumbnail() {
+    let (mut h, _, b, _, rb) = stacked_panes();
+    let x = rb.x + rb.w / 2.0;
+    write_first_row(&h.app, b.pane);
+    let snapshot = h.app.panes.get(b.pane).unwrap().shared_snapshot();
+    snapshot.borrow_mut().damage.full = true;
+    let press = |h: &mut Offscreen| {
+        thumbnail_idle(&h.app);
+        press_handle(h, rb);
+        assert_eq!(h.app.thumbs.pending(), None, "not dragging yet");
+        h.app.pointer_moved(WIN, px(x, rb.y + 20.0));
+        assert_eq!(h.app.thumbs.pending(), Some(Dragged::Pane(b.pane)));
+    };
+    press(&mut h);
+    assert!(snapshot.borrow().damage.full, "the pane's damage stays");
+    h.app.key(WIN, escape());
+    assert_eq!(h.app.thumbs.pending(), None, "Esc");
+    release(&mut h);
+    press(&mut h);
+    release(&mut h);
+    assert_eq!(h.app.thumbs.pending(), None, "released in the window");
+    press(&mut h);
+    h.app.focus_changed(WIN, false);
+    assert_eq!(h.app.thumbs.pending(), None, "focus lost");
+    h.app.focus_changed(WIN, true);
+    release(&mut h);
+    // 拖着的时候用键盘换了焦点 pane：手势结束（end_mouse_gesture）。
+    press(&mut h);
+    h.app
+        .perform(WIN, Action::FocusPane(crate::pane_tree::Direction::Up));
+    assert_eq!(h.app.thumbs.pending(), None, "the focus moved");
+    release(&mut h);
+    h.app
+        .perform(WIN, Action::FocusPane(crate::pane_tree::Direction::Down));
+    drain(&mut h.app, |_| {});
+
+    press(&mut h);
+    h.app.pointer_moved(WIN, px(x, -TEAR - 1.0));
+    let mut thumbs = Vec::new();
+    drain(&mut h.app, |effect| {
+        if let Effect::Window(WIN, WindowEffect::BeginPaneDrag { thumb, .. }) = effect {
+            thumbs.push(thumb);
+        }
+    });
+    let [Some(thumb)] = &thumbs[..] else {
+        panic!("one drag with a thumbnail: {thumbs:?}");
+    };
+    assert_eq!(
+        (thumb.width, thumb.height),
+        crate::thumbnail::pixel_size((rb.w, rb.h), 2.0).0
+    );
+    assert!(ink_at_the_top(&h.app, thumb, 32) > 20, "the first row");
+    h.app.drag_end(WIN);
 }

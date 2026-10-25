@@ -62,11 +62,57 @@ mod macos {
         pane_drag: Option<(u64, KelpRect, String)>,
         /// BEGIN_TAB_DRAG：tab、矩形、标题。
         tab_drag: Option<(u64, KelpRect, String)>,
+        /// BEGIN_PANE_DRAG、BEGIN_TAB_DRAG 的缩略图（拷了一份）。
+        thumb: Option<Thumb>,
         /// SET_CURSOR：KELP_CURSOR_*。
         cursor: Option<u8>,
         /// SETTINGS_FAILED：原因。
         settings_failed: Option<String>,
         depth: usize,
+    }
+
+    #[derive(Clone)]
+    struct Thumb {
+        w: u32,
+        h: u32,
+        stride: u32,
+        px: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for Thumb {
+        // 像素太多，只给尺寸。
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Thumb({}x{}, stride {})", self.w, self.h, self.stride)
+        }
+    }
+
+    impl Thumb {
+        /// NULL 时三个数一定是 0。
+        fn read(ptr: *const u8, w: u32, h: u32, stride: u32) -> Option<Thumb> {
+            if ptr.is_null() {
+                assert_eq!((w, h, stride), (0, 0, 0));
+                return None;
+            }
+            let len = (stride * h) as usize;
+            // SAFETY: kelp.h 说 thumb 有 stride × h 字节，回调期间有效。
+            let px = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+            Some(Thumb { w, h, stride, px })
+        }
+
+        fn at(&self, x: u32, y: u32) -> [u8; 4] {
+            let i = (y * self.stride + x * 4) as usize;
+            self.px[i..i + 4].try_into().unwrap()
+        }
+
+        /// 长边 200 pt（scale 2 时 400 px），宽高比同 `size`（pt），一行 w*4 字节，alpha 都是 255。
+        fn check(&self, size: (f64, f64)) {
+            assert_eq!(self.w.max(self.h), 400, "{self:?}");
+            let want = size.0 / size.1;
+            let got = f64::from(self.w) / f64::from(self.h);
+            assert!((want - got).abs() < 0.02, "{self:?} for {size:?}");
+            assert_eq!(self.stride, self.w * 4);
+            assert!((0..self.h).all(|y| (0..self.w).all(|x| self.at(x, y)[3] == 255)));
+        }
     }
 
     type Hook = Box<dyn FnMut(&Seen)>;
@@ -142,6 +188,17 @@ mod macos {
                 let title = unsafe { std::slice::from_raw_parts(d.title.ptr, d.title.len) };
                 (d.tab, d.rect, String::from_utf8(title.to_vec()).unwrap())
             }),
+            thumb: match e.tag {
+                EFFECT_BEGIN_PANE_DRAG => {
+                    let d = unsafe { &*e.data.pane_drag };
+                    Thumb::read(d.thumb, d.thumb_w, d.thumb_h, d.thumb_stride)
+                }
+                EFFECT_BEGIN_TAB_DRAG => {
+                    let d = unsafe { &*e.data.tab_drag };
+                    Thumb::read(d.thumb, d.thumb_w, d.thumb_h, d.thumb_stride)
+                }
+                _ => None,
+            },
             cursor: if e.tag == EFFECT_SET_CURSOR {
                 Some(unsafe { e.data.cursor })
             } else {
@@ -752,6 +809,10 @@ esac
             [serde_json::json!({"active": null, "tabs": []})]
         );
         assert!(seen.iter().all(|s| s.win_ud == 0x5C));
+        let bg = seen
+            .iter()
+            .find_map(|s| s.rgb)
+            .expect("the window's background");
 
         titlebar(win);
         unsafe { kelp_app_start(app) };
@@ -810,6 +871,15 @@ esac
         assert_eq!(*tab, a);
         assert_eq!((rect.y, rect.h), (46.0, 28.0), "{rect:?}");
         assert!(!title.is_empty());
+        // 缩略图画的是 a 的网格区域（tab 栏下面的整个 800 pt 宽），新开的 shell 只有一行，下边是
+        // 背景色。
+        let thumb = seen
+            .iter()
+            .find_map(|s| s.thumb.clone())
+            .expect("a thumbnail");
+        thumb.check((800.0, 500.0 - 28.0));
+        let [r, g, b_, _] = thumb.at(thumb.w / 2, thumb.h - 20);
+        assert_eq!([r, g, b_], bg, "the bottom is the background");
         // a 原位收起，窗口切到 b：列表不变，只是活动 tab 变了。
         let ids = |v: &serde_json::Value| -> Vec<u64> {
             v["tabs"]
@@ -948,6 +1018,12 @@ esac
             let seen = take_seen();
             let drags: Vec<_> = seen.iter().filter_map(|s| s.pane_drag.clone()).collect();
             assert_eq!(drags.len(), 1, "{seen:?}");
+            let (_, rect, _) = drags[0];
+            let thumb = seen
+                .iter()
+                .find_map(|s| s.thumb.clone())
+                .expect("a thumbnail");
+            thumb.check((rect.w, rect.h));
             drags.into_iter().next().unwrap()
         };
         let end = || unsafe {

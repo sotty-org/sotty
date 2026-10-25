@@ -58,5 +58,6 @@ pub mod tabs;
 #[cfg(test)]
 pub mod test_util;
 pub mod themes;
+pub mod thumbnail;
 pub mod view_text;
 pub mod window;

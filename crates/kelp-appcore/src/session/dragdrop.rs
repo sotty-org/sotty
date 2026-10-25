@@ -305,6 +305,7 @@ impl Session {
         }) else {
             return false;
         };
+        self.sync_thumbnail();
         if drag.dragging() && !self.tear_pane(win) {
             self.hint_drop(win, at, Dragged::Pane(drag.pane));
         }
@@ -333,13 +334,23 @@ impl Session {
             .get(pane)
             .map(|p| crate::tabbar::display_title(&p.title))
             .unwrap_or_default();
+        let thumb = self
+            .thumbs
+            .take(Dragged::Pane(pane), crate::thumbnail::wait());
         if let Some(ws) = self.windows.get_mut(win) {
             ws.pane_drag = None;
         }
         self.drop_exit(win);
         self.start_system_drag(win, Dragged::Pane(pane));
-        self.effects
-            .push_window(win, WindowEffect::BeginPaneDrag { pane, rect, title });
+        self.effects.push_window(
+            win,
+            WindowEffect::BeginPaneDrag {
+                pane,
+                rect,
+                title,
+                thumb,
+            },
+        );
         true
     }
 
@@ -354,6 +365,7 @@ impl Session {
             .then(|| self.drop_at(win, drag.pointer, Dragged::Pane(drag.pane)))
             .flatten();
         self.drop_exit(win);
+        self.sync_thumbnail();
         // 不按松手的位置补一次悬停：开了鼠标上报的程序会收到一次指针没动过的移动。下一帧按新布局
         // 重算抓手（refresh_handle），下一次移动更新别的。
         if let Some((target, _)) = target {
@@ -373,7 +385,75 @@ impl Session {
         };
         drag.cancelled = true;
         self.drop_exit(win);
+        self.sync_thumbnail();
         true
+    }
+
+    /// 窗口里正在拖（过了阈值、没取消）的 tab 或 pane，和它在哪个窗口。
+    fn dragged_in_windows(&self) -> Option<(WindowId, Dragged)> {
+        self.windows.iter().find_map(|ws| {
+            let tab = ws.dragged_tab().and_then(|i| ws.tabs.get(i));
+            let item = tab.map(Dragged::Tab).or_else(|| {
+                let drag = ws.pane_drag.filter(PaneDrag::dragging)?;
+                Some(Dragged::Pane(drag.pane))
+            })?;
+            Some((ws.id, item))
+        })
+    }
+
+    /// 让拖动缩略图（[`crate::thumbnail`]）跟上窗口里的拖动：拖起来了就在后台画，拖动结束、取消
+    /// 了就丢掉结果。拖动的状态会变的地方都调它：过阈值、松手、Esc、失焦、弹菜单、tab 挪走。上一个
+    /// 线程还在画时不起新的，下一次移动再试。
+    pub(super) fn sync_thumbnail(&mut self) {
+        let want = self.dragged_in_windows();
+        if self.thumbs.pending() == want.map(|(_, item)| item) {
+            return;
+        }
+        self.thumbs.discard();
+        let Some((win, item)) = want.filter(|_| !self.thumbs.busy()) else {
+            return;
+        };
+        if let Some(job) = self.thumbnail_job(win, item) {
+            self.thumbs.start(item, job);
+        }
+    }
+
+    /// 画 `item` 的缩略图要的东西：拖 pane 是这个 pane，拖 tab 是 tab 里的所有 pane，按 `win` 现在的
+    /// 布局摆。快照先从内核刷新再复制一份（damage 留在 pane 自己的快照里，下一帧照常吸收）。没有视图
+    /// （测试）、GPU 丢了时为 None。
+    fn thumbnail_job(&mut self, win: WindowId, item: Dragged) -> Option<crate::thumbnail::Job> {
+        let w = self.windows.view(win).filter(|w| !w.gpu.lost())?;
+        let p = layout_params(w);
+        let (area, rects) = match item {
+            Dragged::Pane(pane) => {
+                let rect = self.active_layout(win).rect_of(pane)?;
+                (rect, vec![(pane, rect)])
+            }
+            Dragged::Tab(tab) => {
+                let mut layout = Layout::default();
+                self.panes.tree(tab)?.layout(&p, &mut layout);
+                (p.area, layout.panes)
+            }
+        };
+        let mut config = render_config(&self.config);
+        config.theme = w.renderer.theme().clone();
+        let (gpu, scale) = (w.gpu_ctx.clone(), w.scale);
+        let panes: Vec<_> = rects
+            .into_iter()
+            .filter_map(|(id, r)| {
+                let snap = self.panes.get_mut(id)?.refresh_snapshot().clone();
+                Some((Rect::new(r.x - area.x, r.y - area.y, r.w, r.h), snap))
+            })
+            .collect();
+        (!panes.is_empty()).then(|| crate::thumbnail::Job {
+            gpu,
+            config: crate::thumbnail::config(config),
+            scale,
+            size: (area.w, area.h),
+            panes,
+            #[cfg(test)]
+            hold: None,
+        })
     }
 
     /// 拖动离开了 `win`（`kelp_window_drop_exit`）：清掉提示（空位、pane 上的预览），停下自动滚动。
@@ -493,10 +573,20 @@ impl Session {
         } else {
             drag.from().checked_sub(1)
         };
+        let thumb = self
+            .thumbs
+            .take(Dragged::Tab(tab), crate::thumbnail::wait());
         self.start_system_drag(win, Dragged::Tab(tab));
         let title = self.tab_title(tab);
-        self.effects
-            .push_window(win, WindowEffect::BeginTabDrag { tab, rect, title });
+        self.effects.push_window(
+            win,
+            WindowEffect::BeginTabDrag {
+                tab,
+                rect,
+                title,
+                thumb,
+            },
+        );
         self.redraw(win);
         if let Some(i) = neighbor {
             self.switch_tab(win, |tabs| {

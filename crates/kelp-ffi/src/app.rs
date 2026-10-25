@@ -22,6 +22,7 @@ use kelp_appcore::settings::{self, SettingsWindow};
 use kelp_appcore::spec::CommandId;
 use kelp_appcore::tabbar::TabStatus;
 use kelp_appcore::tabs::TabId;
+use kelp_appcore::thumbnail::Thumbnail;
 use kelp_appcore::view_text::ViewText;
 use kelp_appcore::window::WindowId;
 use kelp_appcore::{config, sanitize, setup};
@@ -715,6 +716,15 @@ fn rect(r: &kelp_render::ui::Rect) -> KelpRect {
     }
 }
 
+/// 缩略图 → kelp.h 的 thumb、thumb_w、thumb_h、thumb_stride。像素借自效果，回调期间有效。没有时
+/// 是 NULL 和三个 0。
+fn thumb_parts(thumb: Option<&Thumbnail>) -> (*const u8, u32, u32, u32) {
+    match thumb {
+        Some(t) => (t.rgba.as_ptr(), t.width, t.height, t.width * 4),
+        None => (std::ptr::null(), 0, 0, 0),
+    }
+}
+
 fn app_effect(e: &AppEffect) -> (u32, EffectData) {
     let none = EffectData::zeroed;
     match e {
@@ -934,13 +944,17 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             pane,
             rect: r,
             title,
+            thumb,
         } => {
-            // 缩略图还没接上（B1 后面的提交），先给 NULL：Swift 用标题图。
+            let (thumb, thumb_w, thumb_h, thumb_stride) = thumb_parts(thumb.as_ref());
             scratch.pane_drag = KelpPaneDrag {
                 pane: pane.get(),
                 rect: rect(r),
                 title: KelpString::borrow(title.as_bytes()),
-                ..Scratch::default().pane_drag
+                thumb,
+                thumb_w,
+                thumb_h,
+                thumb_stride,
             };
             d.pane_drag = &scratch.pane_drag;
             abi::EFFECT_BEGIN_PANE_DRAG
@@ -949,12 +963,17 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             tab,
             rect: r,
             title,
+            thumb,
         } => {
+            let (thumb, thumb_w, thumb_h, thumb_stride) = thumb_parts(thumb.as_ref());
             scratch.tab_drag = KelpTabDrag {
                 tab: tab.get(),
                 rect: rect(r),
                 title: KelpString::borrow(title.as_bytes()),
-                ..Scratch::default().tab_drag
+                thumb,
+                thumb_w,
+                thumb_h,
+                thumb_stride,
             };
             d.tab_drag = &scratch.tab_drag;
             abi::EFFECT_BEGIN_TAB_DRAG
@@ -1303,6 +1322,7 @@ mod tests {
             tab: TabId::from_raw(9),
             rect: kelp_render::ui::Rect::new(1.0, 2.0, 3.0, 4.0),
             title: "zsh".into(),
+            thumb: None,
         };
         let (tag, d) = window_effect(&drag, &mut scratch);
         assert_eq!(tag, abi::EFFECT_BEGIN_TAB_DRAG);

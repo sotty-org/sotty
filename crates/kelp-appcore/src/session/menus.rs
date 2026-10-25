@@ -100,6 +100,7 @@ impl Session {
                 ws.tab_drag = None;
                 ws.pressed_close = None;
             }
+            self.sync_thumbnail();
             self.redraw(win);
             return true;
         }
