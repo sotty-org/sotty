@@ -935,6 +935,10 @@ impl CommandState for WindowCommands<'_> {
             .and_then(|tab| self.session.panes.tree(tab))
             .map_or(0, PaneTree::len)
     }
+
+    fn text_editing_keys(&self) -> bool {
+        self.session.config.keyboard.macos_text_editing
+    }
 }
 
 impl Session {
