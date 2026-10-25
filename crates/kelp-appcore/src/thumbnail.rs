@@ -25,9 +25,12 @@ use log::debug;
 /// 缩略图的长边（逻辑 pt），像素再乘窗口的 scale。pane 比它小时不放大。
 pub const LONG_SIDE: f32 = 200.0;
 
-/// 后台线程画到字形齐最多花多久，到了还没齐就不要了：给线程的寿命设个上限，免得一直占着
-/// "在忙"，下一次拖动起不了。
+/// 后台线程画到字形齐最多花多久，到了还没齐就不要了。和 [`READ_LIMIT`] 一起给线程占着"在忙"
+/// 的时间设上限（另外还有建渲染器的时间），免得下一次拖动一直起不了。
 const DRAW_LIMIT: Duration = Duration::from_millis(200);
+
+/// 读回最多等多久（GPU 卡住时）。B1 的离屏实测：新建的渲染器第一次读回 3.5–5.8 ms（release）。
+const READ_LIMIT: Duration = Duration::from_secs(1);
 
 /// 一张缩略图：RGBA8，一行 `width * 4` 字节，alpha 恒为 255。
 #[derive(Clone, PartialEq, Eq)]
@@ -136,7 +139,7 @@ impl<K: Copy + PartialEq + std::fmt::Debug> Thumbnailer<K> {
         let spawned = std::thread::Builder::new()
             .name("kelp-thumbnail".into())
             .spawn(move || {
-                // read_offscreen 等 GPU 超时会 panic：接住，当成画不出来。
+                // 渲染器里的 panic（没想到的情况）接住，当成画不出来；GPU 超时不 panic，见 READ_LIMIT。
                 let thumb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(job)))
                     .ok()
                     .flatten();
@@ -206,7 +209,7 @@ impl<K: Copy + PartialEq + std::fmt::Debug> Thumbnailer<K> {
     }
 }
 
-/// 后台线程上：新建离屏渲染器，画到字形齐（最多 [`DRAW_LIMIT`]），读回。
+/// 后台线程上：新建离屏渲染器，画到字形齐（最多 [`DRAW_LIMIT`]），读回（最多 [`READ_LIMIT`]）。
 fn draw(job: Job) -> Option<Thumbnail> {
     let Job {
         gpu,
@@ -250,7 +253,7 @@ fn draw(job: Job) -> Option<Thumbnail> {
         }
     }
     let drawn = started.elapsed();
-    let (width, height, mut rgba) = renderer.read_offscreen()?;
+    let (width, height, mut rgba) = renderer.read_offscreen_within(READ_LIMIT)?;
     debug!(
         "drag thumbnail {width}x{height}: renderer {built:?}, drawn at {drawn:?} in {frames} frames, read at {:?}",
         started.elapsed()
