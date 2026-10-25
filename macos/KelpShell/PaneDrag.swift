@@ -1,9 +1,9 @@
-// 把 pane 拖进 tab 条变成 tab（kelp.h 的 BEGIN_PANE_DRAG、kelp_pane_move_to_tab；
-// docs/design/macos-shell.md）：在 Rust 画的抓手上按下时，Rust 在这次 kelp_window_mouse_button
-// 里发 BEGIN_PANE_DRAG，Swift 当场用这次 mouseDown 开拖动会话。pasteboard 里只有 pane 的编号；
+// 把 pane 拖到别的窗口（kelp.h 的 BEGIN_PANE_DRAG；docs/design/macos-shell.md）：从 Rust 画的抓手
+// 开始拖，窗口里的重排全由 Rust 处理；指针越过 view 的边 24 pt 时，Rust 在那次 kelp_window_mouse_move
+// 里发 BEGIN_PANE_DRAG，Swift 当场用这次 leftMouseDragged 开拖动会话。pasteboard 里只有 pane 的编号；
 // 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处（tab 不滑回，见 TabDrag.swift）。
-// 落在哪个窗口的 tab 条上由那个窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）；会话结束时源窗口调
-// kelp_window_drag_end。
+// 落在哪里、做什么由那个窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）；会话结束时源窗口调
+// kelp_window_drag_end。拖动图像是 Rust 画的缩略图（DragImage），没有时用标题图。
 
 import AppKit
 import CKelp
@@ -13,19 +13,23 @@ struct PaneDrag: Equatable {
     var pane: UInt64
     /// 整个 pane，pt，原点在 view 左上角。
     var rect: CGRect
-    /// 拖动图像上的字。不写进日志（kelp.h）。
+    /// 没有缩略图时拖动图像上的字。不写进日志（kelp.h）。
     var title: String
+    /// Rust 画的缩略图，拷出来的。画不出来时 nil。
+    var thumb: CGImage?
 
-    init(pane: UInt64, rect: CGRect, title: String) {
+    init(pane: UInt64, rect: CGRect, title: String, thumb: CGImage? = nil) {
         self.pane = pane
         self.rect = rect
         self.title = title
+        self.thumb = thumb
     }
 
     init(_ c: kelp_pane_drag_s) {
         self.init(
             pane: c.pane, rect: CGRect(x: c.rect.x, y: c.rect.y, width: c.rect.w, height: c.rect.h),
-            title: Clipboard.string(c.title))
+            title: Clipboard.string(c.title),
+            thumb: DragImage.thumbnail(c.thumb, width: c.thumb_w, height: c.thumb_h, stride: c.thumb_stride))
     }
 
     /// pasteboard 的类型，内容是 pane 编号的十进制文字。
@@ -45,8 +49,11 @@ struct PaneDrag: Equatable {
         return UInt64(text)
     }
 
-    /// 拖动图像：tab 那么大的一块，写着 pane 的标题，中间在指针下面。
-    var image: NSImage { Self.image(title: title, width: rect.width) }
+    /// 拖动图像：有缩略图用缩略图，没有时是 tab 那么大的一块，写着 pane 的标题。scale 是窗口的
+    /// backingScaleFactor（缩略图是物理像素）。
+    func image(scale: CGFloat) -> NSImage {
+        thumb.map { DragImage.image($0, scale: scale) } ?? Self.image(title: title, width: rect.width)
+    }
 
     /// 拖动图像：宽 width（夹到 80–240 pt）、高 28 pt 的圆角块，写着 title。拖 tab 也用它。
     static func image(title: String, width: CGFloat) -> NSImage {
@@ -71,6 +78,71 @@ struct PaneDrag: Equatable {
     }
 }
 
+/// 拖动会话的图像（源窗口开会话时记下，会话结束时清掉）：指针在 tab 条上时目标窗口藏起它
+/// （KELP_DROP_HIDE_IMAGE），离开 tab 条时照这个放回去（Drop.swift）。
+struct DragImage {
+    var image: NSImage
+    /// 指针落在图像的哪个比例位置：x 从左边、y 从下边算，0...1（规则见 Drop.swift 的"拖动图像的锚点"）。
+    var anchor: CGPoint
+
+    /// 指针在 pointer（view 的坐标，不翻转）时图像的 frame：指针落在图像的 anchor 比例位置上。
+    func frame(at pointer: NSPoint) -> NSRect {
+        let size = image.size
+        return NSRect(
+            x: pointer.x - anchor.x * size.width, y: pointer.y - anchor.y * size.height, width: size.width,
+            height: size.height)
+    }
+
+    /// 拖 tab 的锚点：指针在被拖的 tab 里的比例位置。rect 是 kelp.h 的坐标（pt，原点在左上角），
+    /// top 是指针换成同一坐标系的位置；夹到 0...1，tab 没有宽高时取中间。
+    static func anchor(_ top: CGPoint, in rect: CGRect) -> CGPoint {
+        func fraction(_ v: CGFloat, _ start: CGFloat, _ length: CGFloat) -> CGFloat {
+            length > 0 ? min(max((v - start) / length, 0), 1) : 0.5
+        }
+        // y 换成从下边算。
+        return CGPoint(
+            x: fraction(top.x, rect.minX, rect.width), y: 1 - fraction(top.y, rect.minY, rect.height))
+    }
+
+    /// 拖 pane 的锚点：顶边中间，和抓手在 pane 上的位置一样。拖出窗口时指针已经不在 pane 的矩形里，
+    /// 按比例算没有意义。
+    static let paneAnchor = CGPoint(x: 0.5, y: 1)
+
+    /// kelp.h 的缩略图拷成 CGImage：按 R、G、B、A 四个字节排，不透明，sRGB（和窗口 layer 一样）。
+    /// 指针只在效果回调期间有效，这里整块拷走。NULL、宽高是 0、一行的字节数不够时 nil。
+    static func thumbnail(
+        _ pixels: UnsafePointer<UInt8>?, width: UInt32, height: UInt32, stride: UInt32
+    ) -> CGImage? {
+        guard let pixels, width > 0, height > 0, UInt64(stride) >= UInt64(width) * 4,
+            let space = CGColorSpace(name: CGColorSpace.sRGB)
+        else { return nil }
+        let data = Data(bytes: pixels, count: Int(stride) * Int(height))
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        // 字节序用默认的（大端，R、G、B、X），不加 byteOrder32Little。
+        return CGImage(
+            width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: Int(stride), space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider,
+            decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    /// 缩略图做成拖动图像：物理像素除以 scale 换成 pt，裁成圆角，描一圈分隔线色的边。
+    static func image(_ thumb: CGImage, scale: CGFloat) -> NSImage {
+        let scale = max(scale, 1)
+        let size = NSSize(width: CGFloat(thumb.width) / scale, height: CGFloat(thumb.height) / scale)
+        return NSImage(size: size, flipped: false) { bounds in
+            let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
+            NSGraphicsContext.saveGraphicsState()
+            shape.addClip()
+            NSGraphicsContext.current?.cgContext.draw(thumb, in: bounds)
+            NSGraphicsContext.restoreGraphicsState()
+            NSColor.separatorColor.setStroke()
+            shape.stroke()
+            return true
+        }
+    }
+}
+
 extension TerminalWindowController: NSDraggingSource {
     /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
     static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
@@ -88,8 +160,12 @@ extension TerminalWindowController: NSDraggingSource {
     static var openDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource, Bool) -> Bool = {
         let session = $0.beginDraggingSession(with: $1, event: $2, source: $3)
         session.animatesToStartingPositionsOnCancelOrFail = $4
+        // 中途换图（DRAG_IMAGE）要用。
+        ($3 as? TerminalWindowController)?.dragSession = session
         return true
     }
+    /// 把会话的拖动图像换成 dragImage。测试换成计数的：NSDraggingSession 建不出来。
+    static var replaceSessionImage: (TerminalWindowController) -> Void = { $0.replaceSessionImage() }
     /// 屏幕上这一点最上面的窗口号。测试换掉：不显示的窗口不在屏幕上。
     static var windowNumberAt: (NSPoint) -> Int = {
         NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: 0)
@@ -116,6 +192,10 @@ extension TerminalWindowController: NSDraggingSource {
     /// 时先看要不要开新窗口（TabDrag.swift），再告诉 Rust 拖完了（kelp.h：所有结局都调，开新窗口的
     /// 要在 kelp_tab_move_to_new_window 之后），最后补报指针。
     func sessionEnded(at screenPoint: NSPoint, operation: NSDragOperation) {
+        dragImage = nil
+        dragItem = nil
+        dragSession = nil
+        sessionImageStale = false
         if let tab = draggedTab {
             draggedTab = nil
             tabDragEnded(tab, at: screenPoint, dropped: operation != [])
@@ -156,28 +236,67 @@ extension TerminalWindowController: NSDraggingSource {
         }
     }
 
-    /// BEGIN_PANE_DRAG：还在 mouseDown 的处理里（kelp_window_mouse_button 的派发），
-    /// NSApp.currentEvent 就是这次按下。拖动会话开了就返回，拖动在之后的事件里进行。拖动期间
-    /// Runtime 留着自己：AppKit 没说会不会留着来源，而拖动途中窗口可能关掉（别的 pane 退出了，
-    /// 被拖的 pane 成了 tab 里唯一的一个，整个 tab 挪走，窗口空了）。开不了会话（窗口没显示、
-    /// 当前事件不是这个窗口的按下）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果回调里调。
+    /// BEGIN_PANE_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
+    /// NSApp.currentEvent 就是这次拖动。拖动图像的中心在指针下面。拖动会话开了就返回，拖动在之后的
+    /// 事件里进行。拖动期间 Runtime 留着自己：AppKit 没说会不会留着来源，而拖动途中窗口可能关掉
+    /// （别的 pane 退出了，被拖的 pane 成了 tab 里唯一的一个，整个 tab 挪走，窗口空了）。开不了会话
+    /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果回调里调。
     func beginPaneDrag(_ drag: PaneDrag) {
-        guard let event = Self.currentEvent(), event.type == .leftMouseDown, event.window === window
+        guard let event = Self.currentEvent(), event.type == .leftMouseDragged, event.window === window
         else {
             dragEnd()
             return
         }
-        let image = drag.image
-        let at = view.convert(event.locationInWindow, from: nil)
-        let frame = NSRect(
-            x: at.x - image.size.width / 2, y: at.y - image.size.height / 2,
-            width: image.size.width, height: image.size.height)
-        let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
-        item.setDraggingFrame(frame, contents: image)
-        if Self.beginDraggingSession(view, [item], event, self, true) {
+        let image = drag.image(scale: window.backingScaleFactor)
+        let dragImage = DragImage(image: image, anchor: DragImage.paneAnchor)
+        if beginSession(.pane(drag.pane), dragImage, event: event, slidesBack: true) {
             runtime?.dragSource = self
         } else {
             dragEnd()
+        }
+    }
+
+    /// 开拖动会话：指针落在图像的锚点上，开了就记下拖的是什么和图像（dragItem、dragImage）。
+    func beginSession(_ drag: ChromeDrop, _ image: DragImage, event: NSEvent, slidesBack: Bool) -> Bool {
+        let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
+        let pointer = view.convert(event.locationInWindow, from: nil)
+        item.setDraggingFrame(image.frame(at: pointer), contents: image.image)
+        guard Self.beginDraggingSession(view, [item], event, self, slidesBack) else { return false }
+        dragItem = drag
+        dragImage = image
+        return true
+    }
+
+    /// DRAG_IMAGE：缩略图画好了。kind、id 对不上正在拖的东西、会话已经结束（dragItem 是 nil）时不管。
+    /// 新图沿用原来的锚点（Drop.swift 的"拖动图像的锚点"）。哪个窗口正藏着图像时只记下，放回时再换
+    /// 会话的图像（flushSessionImage），免得改了会话那层把藏着的图露出来。
+    func dragImageArrived(_ c: kelp_drag_image_s) {
+        guard let item = dragItem, item.kind == c.kind, item.id == c.id, let old = dragImage,
+            let thumb = DragImage.thumbnail(c.thumb, width: c.thumb_w, height: c.thumb_h, stride: c.thumb_stride)
+        else { return }
+        dragImage = DragImage(image: DragImage.image(thumb, scale: window.backingScaleFactor), anchor: old.anchor)
+        if (runtime?.windows ?? [self]).contains(where: { $0.view.dragImageHidden }) {
+            sessionImageStale = true
+        } else {
+            Self.replaceSessionImage(self)
+        }
+    }
+
+    /// 有待换的图像时换掉会话的（目标放回藏起的图像、指针离开目标时调）。
+    func flushSessionImage() {
+        guard sessionImageStale else { return }
+        sessionImageStale = false
+        Self.replaceSessionImage(self)
+    }
+
+    /// 真的换会话的图像：源窗口这一层，坐标是这个 view 的。
+    func replaceSessionImage() {
+        guard let session = dragSession, let image = dragImage else { return }
+        let pointer = view.convert(window.convertPoint(fromScreen: session.draggingLocation), from: nil)
+        session.enumerateDraggingItems(
+            options: [], for: view, classes: [NSPasteboardItem.self], searchOptions: [:]
+        ) { item, _, _ in
+            item.setDraggingFrame(image.frame(at: pointer), contents: image.image)
         }
     }
 }

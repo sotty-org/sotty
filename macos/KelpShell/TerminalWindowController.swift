@@ -34,6 +34,13 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     var tabGrab: NSSize?
     /// 正在拖动会话里的 tab（BEGIN_TAB_DRAG 开了会话），会话结束时清掉。拖 pane 时是 nil。
     var draggedTab: UInt64?
+    /// 这个窗口开着的拖动会话拖的是什么、图像、会话本身（PaneDrag.swift 的 beginSession），会话结束
+    /// 时清掉。
+    var dragItem: ChromeDrop?
+    var dragImage: DragImage?
+    var dragSession: NSDraggingSession?
+    /// DRAG_IMAGE 来的时候图像藏着：会话的图像还没换（PaneDrag.swift 的 flushSessionImage）。
+    var sessionImageStale = false
     private(set) weak var runtime: Runtime?
 
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
@@ -281,11 +288,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return text.withCString { kelp_window_drop_text(handle, point.x, point.y, $0) }
     }
 
-    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int? {
-        guard let handle else { return nil }
-        let index = kelp_window_drop_hover(handle, point.x, point.y, item.kind)
-        // 不收是 SIZE_MAX：size_t 在 Swift 里是 Int，SIZE_MAX 成了 -1。
-        return index < 0 ? nil : index
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> DropHover {
+        guard let handle else { return [] }
+        return DropHover(rawValue: kelp_window_drop_hover(handle, point.x, point.y, item.kind))
     }
 
     func dropExit() {
@@ -293,12 +298,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         kelp_window_drop_exit(handle)
     }
 
-    func drop(_ item: ChromeDrop, at index: Int) {
-        guard let handle else { return }
-        switch item {
-        case let .tab(tab): kelp_tab_move_to_window(handle, tab, index)
-        case let .pane(pane): kelp_pane_move_to_tab(handle, pane, index)
-        }
+    func dropPerform(_ item: ChromeDrop, at point: CGPoint) -> Bool {
+        guard let handle else { return false }
+        return kelp_window_drop_perform(handle, point.x, point.y, item.kind)
     }
 
     /// 本地 keyUp 监视器：这个窗口的 view 是第一响应者、按着 ⌘ 时，自己交给 view，返回 true
@@ -421,6 +423,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_BEGIN_TAB_DRAG:
             // 同上。
             if let drag = data.tab_drag { beginTabDrag(TabDrag.Start(drag.pointee)) }
+        case KELP_EFFECT_DRAG_IMAGE:
+            // 同上。
+            if let image = data.drag_image { dragImageArrived(image.pointee) }
         case KELP_EFFECT_CLOSE_WINDOW:
             runtime?.agentTabsChanged()
             if let runtime { runtime.closeWindow(self) } else { detach() }

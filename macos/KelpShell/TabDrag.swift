@@ -34,19 +34,23 @@ enum TabDrag {
         var tab: UInt64
         /// 被拖的 tab 这一刻画在哪（跟着指针，不是原位），pt，原点在 view 左上角。
         var rect: CGRect
-        /// 拖动图像上的字。可能带路径，不写进日志（kelp.h）。
+        /// 没有缩略图时拖动图像上的字。可能带路径，不写进日志（kelp.h）。
         var title: String
+        /// Rust 画的缩略图（tab 里所有的 pane），拷出来的。画不出来时 nil。
+        var thumb: CGImage?
 
-        init(tab: UInt64, rect: CGRect, title: String) {
+        init(tab: UInt64, rect: CGRect, title: String, thumb: CGImage? = nil) {
             self.tab = tab
             self.rect = rect
             self.title = title
+            self.thumb = thumb
         }
 
         init(_ c: kelp_tab_drag_s) {
             self.init(
                 tab: c.tab, rect: CGRect(x: c.rect.x, y: c.rect.y, width: c.rect.w, height: c.rect.h),
-                title: Clipboard.string(c.title))
+                title: Clipboard.string(c.title),
+                thumb: DragImage.thumbnail(c.thumb, width: c.thumb_w, height: c.thumb_h, stride: c.thumb_stride))
         }
     }
 }
@@ -136,7 +140,8 @@ extension TerminalWindowController {
     }
 
     /// BEGIN_TAB_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
-    /// NSApp.currentEvent 就是这次拖动。拖动图像的中心对着被拖的 tab 现在画的地方。开不了会话
+    /// NSApp.currentEvent 就是这次拖动。有缩略图用缩略图，没有时是标题图；指针落在图像里的比例位置
+    /// 和它在被拖的 tab 里的一样（Drop.swift 的"拖动图像的锚点"）。开不了会话
     /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果
     /// 回调里调，被拖的 tab 不再画淡。取消、松在不收的地方时图像不滑回起点：松在 app 外面是开新
     /// 窗口，滑回去再弹出窗口不对；源 tab 收起以后原位也被邻居占了。
@@ -146,15 +151,13 @@ extension TerminalWindowController {
             dragEnd()
             return
         }
-        let image = PaneDrag.image(title: drag.title, width: drag.rect.width)
-        // rect 的原点在左上角，view 不翻转。
-        let center = NSPoint(x: drag.rect.midX, y: view.bounds.height - drag.rect.midY)
-        let frame = NSRect(
-            x: center.x - image.size.width / 2, y: center.y - image.size.height / 2,
-            width: image.size.width, height: image.size.height)
-        let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(drag.tab))
-        item.setDraggingFrame(frame, contents: image)
-        guard Self.beginDraggingSession(view, [item], event, self, false) else {
+        let image =
+            drag.thumb.map { DragImage.image($0, scale: window.backingScaleFactor) }
+            ?? PaneDrag.image(title: drag.title, width: drag.rect.width)
+        let pointer = view.topLeft(view.convert(event.locationInWindow, from: nil))
+        let anchor = DragImage.anchor(pointer, in: drag.rect)
+        guard beginSession(.tab(drag.tab), DragImage(image: image, anchor: anchor), event: event, slidesBack: false)
+        else {
             dragEnd()
             return
         }

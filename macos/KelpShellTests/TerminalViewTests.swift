@@ -54,14 +54,19 @@ final class Recorder: TerminalInput {
         drops.append("text \(Int(point.x)),\(Int(point.y)) \(text)")
         return dropTaken
     }
-    /// 拖 tab、pane 时 Rust 的回答：nil 是不收。
-    var hoverSlot: Int?
-    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int? {
+    /// 拖 tab、pane 时 Rust 的回答：空的是不收。
+    var hover: DropHover = []
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> DropHover {
         drops.append("hover \(item) \(Int(point.x)),\(Int(point.y))")
-        return hoverSlot
+        return hover
     }
     func dropExit() { drops.append("exit") }
-    func drop(_ item: ChromeDrop, at index: Int) { drops.append("drop \(item) \(index)") }
+    /// 松手时 Rust 收了没有。
+    var performTaken = true
+    func dropPerform(_ item: ChromeDrop, at point: CGPoint) -> Bool {
+        drops.append("drop \(item) \(Int(point.x)),\(Int(point.y))")
+        return performTaken
+    }
     func keyBegan() {
         began += 1
         if logsBegan { log.append("began") }
@@ -232,11 +237,21 @@ final class TerminalViewTests: XCTestCase {
         var draggingFormation: NSDraggingFormation = .default
         var animatesToDestination = false
         var numberOfValidItemsForDrop = 1
+        /// 拖动的各项（目标改图像时交给 block），enumerated 数调了几次。
+        var items: [NSDraggingItem] = []
+        var enumerated = 0
         func enumerateDraggingItems(
             options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?,
             classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:],
             using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
-        ) {}
+        ) {
+            enumerated += 1
+            var stop: ObjCBool = false
+            for (index, item) in items.enumerated() {
+                block(item, index, &stop)
+                if stop.boolValue { break }
+            }
+        }
         var springLoadingHighlight: NSSpringLoadingHighlight { .none }
         func resetSpringLoading() {}
     }
@@ -317,9 +332,9 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(recorder.drops.count, 2)
     }
 
-    /// 本进程拖出来的 tab、pane：收不收、插到哪都问 input（Rust），松手时在松手的地方再问一次，拿
-    /// 回答挪过去；Rust 不收时返回 false。别的进程拖来的同类型（没有来源）不当 tab、pane，也不当文字。
-    /// 离开时告诉 input。
+    /// 本进程拖出来的 tab、pane：收不收问 input（Rust），收时给 .move；松手交给 input，原样返回它的
+    /// 结果，不再先问一次。别的进程拖来的同类型（没有来源）、不是终端窗口拖来的不当 tab、pane，也不当
+    /// 文字。松手前关掉飞过去的动画（文件、文字不管）。离开时告诉 input。
     func testTabsAndPanesAskWhereTheyLand() {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -333,30 +348,167 @@ final class TerminalViewTests: XCTestCase {
         }
         let pane = PaneDrag(pane: 9, rect: .zero, title: "")
 
-        recorder.hoverSlot = 2
+        recorder.hover = .accept
         XCTAssertTrue(offer(TabDrag.pasteboardItem(7)) == (.move, true))
         XCTAssertTrue(offer(pane.pasteboardItem) == (.move, true))
         XCTAssertEqual(
             recorder.drops,
-            [
-                "hover tab(7) 30,40", "hover tab(7) 30,40", "drop tab(7) 2",
-                "hover pane(9) 30,40", "hover pane(9) 30,40", "drop pane(9) 2",
-            ])
+            ["hover tab(7) 30,40", "drop tab(7) 30,40", "hover pane(9) 30,40", "drop pane(9) 30,40"])
 
         recorder.drops = []
-        recorder.hoverSlot = nil
+        recorder.hover = []
+        recorder.performTaken = false
         XCTAssertTrue(offer(TabDrag.pasteboardItem(7)) == ([], false), "Rust refuses")
-        XCTAssertEqual(recorder.drops, ["hover tab(7) 30,40", "hover tab(7) 30,40"])
+        XCTAssertEqual(recorder.drops, ["hover tab(7) 30,40", "drop tab(7) 30,40"])
+        recorder.hover = .hideImage
+        XCTAssertTrue(offer(TabDrag.pasteboardItem(7)).0 == [], "no accept, no move")
 
         recorder.drops = []
-        recorder.hoverSlot = 0
+        recorder.hover = .accept
+        recorder.performTaken = true
         XCTAssertTrue(offer(TabDrag.pasteboardItem(7), source: nil) == ([], false), "another process")
         XCTAssertTrue(offer(TabDrag.pasteboardItem(7), source: NSObject()) == ([], false), "not a terminal window")
         XCTAssertTrue(offer(pane.pasteboardItem, source: NSObject()) == ([], false), "not a terminal window")
         XCTAssertEqual(recorder.drops, [])
 
+        board.clearContents()
+        board.writeObjects([TabDrag.pasteboardItem(7)])
+        let drag = Drag(board, at: NSPoint(x: 30, y: 260), source: source)
+        drag.animatesToDestination = true
+        XCTAssertTrue(view.prepareForDragOperation(drag))
+        XCTAssertFalse(drag.animatesToDestination)
+        board.clearContents()
+        board.setString("echo hi", forType: .string)
+        drag.animatesToDestination = true
+        XCTAssertTrue(view.prepareForDragOperation(drag))
+        XCTAssertTrue(drag.animatesToDestination, "text keeps the system animation")
+
         view.draggingExited(nil)
         XCTAssertEqual(recorder.drops, ["exit"])
+    }
+
+    /// 指针在 tab 条上（Rust 回答带 hideImage）时藏起拖动图像，离开 tab 条放回源窗口记下的那张，和
+    /// 指针的相对位置不变；回答没变时不再改。离开 view 再进来时从"没藏"算起（系统已经换回来了）。
+    /// 源窗口没记着图像时不藏：藏了就放不回去。
+    func testTheDragImageHidesOverTheStrip() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.writeObjects([TabDrag.pasteboardItem(7)])
+        let source = TerminalWindowController(contentSize: NSSize(width: 200, height: 100), runtime: nil)
+        defer { source.detach() }
+        let image = NSImage(size: NSSize(width: 40, height: 20))
+        // 指针在图像左边一半、下边 1/4 的地方。
+        source.dragImage = DragImage(image: image, anchor: CGPoint(x: 0.5, y: 0.25))
+        let drag = Drag(board, at: NSPoint(x: 30, y: 260), source: source)
+        let item = NSDraggingItem(pasteboardWriter: TabDrag.pasteboardItem(7))
+        item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)
+        drag.items = [item]
+        // 调图像的 block，不读 imageComponents：单独建的 NSDraggingItem 第一次读以后就缓存着（【实测】
+        // 2026-10-25，之后换了 block 也还是旧的）。block 是 nil 就是没有图像。
+        func contents() -> Any? { item.imageComponentsProvider?().first?.contents }
+
+        recorder.hover = .accept
+        XCTAssertEqual(view.draggingEntered(drag), .move)
+        XCTAssertEqual(drag.enumerated, 0, "not over the strip: leave the image alone")
+        XCTAssertTrue(contents() as AnyObject === image)
+
+        recorder.hover = [.accept, .hideImage]
+        XCTAssertEqual(view.draggingUpdated(drag), .move)
+        XCTAssertNil(contents(), "hidden over the strip")
+        XCTAssertEqual(view.draggingUpdated(drag), .move)
+        XCTAssertEqual(drag.enumerated, 1, "unchanged answer: no second change")
+
+        recorder.hover = .accept
+        drag.draggingLocation = NSPoint(x: 60, y: 200)
+        XCTAssertEqual(view.draggingUpdated(drag), .move)
+        XCTAssertEqual(drag.enumerated, 2)
+        XCTAssertTrue(contents() as AnyObject === image, "back off the strip")
+        let local = view.convert(NSPoint(x: 60, y: 200), from: nil)
+        XCTAssertEqual(item.draggingFrame, NSRect(x: local.x - 20, y: local.y - 5, width: 40, height: 20))
+
+        recorder.hover = [.accept, .hideImage]
+        _ = view.draggingUpdated(drag)
+        XCTAssertNil(contents())
+        view.draggingExited(drag)
+        // 系统离开时换回图像；再进来、不在 tab 条上时不用再放回。
+        item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)
+        let before = drag.enumerated
+        recorder.hover = .accept
+        _ = view.draggingEntered(drag)
+        XCTAssertEqual(drag.enumerated, before)
+
+        // 松手以后不发 draggingExited：下一次拖进来同样从"没藏"算起。
+        recorder.hover = [.accept, .hideImage]
+        _ = view.draggingUpdated(drag)
+        XCTAssertNil(contents())
+        _ = view.performDragOperation(drag)
+        item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)
+        _ = view.draggingEntered(drag)
+        XCTAssertNil(contents(), "hidden again in the next drag")
+        view.draggingExited(drag)
+        item.setDraggingFrame(NSRect(x: 10, y: 255, width: 40, height: 20), contents: image)
+
+        source.dragImage = nil
+        recorder.hover = [.accept, .hideImage]
+        _ = view.draggingUpdated(drag)
+        _ = view.draggingUpdated(drag)
+        XCTAssertNotNil(contents(), "hidden only while the source can put it back")
+        view.draggingExited(drag)
+    }
+
+    /// kelp.h 的缩略图：R、G、B、A 四个字节，sRGB，一行可能比宽乘 4 长。2×1 的红、蓝两个像素画出来
+    /// 还是红、蓝（R、B 没反），行尾的填充不当像素；NULL、宽高是 0、一行不够长时没有图。拷的是一份：
+    /// 原来的内存改了也不影响。做成拖动图像时按 scale 换成 pt。
+    func testThumbnailsKeepTheirColors() throws {
+        var bytes: [UInt8] = [255, 0, 0, 255, 0, 0, 255, 255, 7, 7, 7, 7]
+        let thumb = try XCTUnwrap(
+            bytes.withUnsafeBufferPointer { DragImage.thumbnail($0.baseAddress, width: 2, height: 1, stride: 12) })
+        bytes = Array(repeating: 0, count: 12)
+        XCTAssertEqual(thumb.width, 2)
+        XCTAssertEqual(thumb.height, 1)
+        XCTAssertEqual(thumb.colorSpace?.name, CGColorSpace.sRGB)
+
+        // 画进一块已知格式（sRGB、RGBA、8 位）的位图里读回来。
+        var out = [UInt8](repeating: 0, count: 8)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        out.withUnsafeMutableBytes { raw in
+            let context = CGContext(
+                data: raw.baseAddress, width: 2, height: 1, bitsPerComponent: 8, bytesPerRow: 8, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            context?.draw(thumb, in: CGRect(x: 0, y: 0, width: 2, height: 1))
+        }
+        XCTAssertEqual(Array(out[0..<4]), [255, 0, 0, 255], "red stays red")
+        XCTAssertEqual(Array(out[4..<8]), [0, 0, 255, 255], "blue stays blue")
+
+        let one: [UInt8] = [1, 2, 3, 255]
+        one.withUnsafeBufferPointer { p in
+            XCTAssertNil(DragImage.thumbnail(nil, width: 1, height: 1, stride: 4))
+            XCTAssertNil(DragImage.thumbnail(p.baseAddress, width: 0, height: 1, stride: 4))
+            XCTAssertNil(DragImage.thumbnail(p.baseAddress, width: 1, height: 0, stride: 4))
+            XCTAssertNil(DragImage.thumbnail(p.baseAddress, width: 1, height: 1, stride: 3))
+            XCTAssertNotNil(DragImage.thumbnail(p.baseAddress, width: 1, height: 1, stride: 4))
+        }
+
+        XCTAssertEqual(DragImage.image(thumb, scale: 2).size, NSSize(width: 1, height: 0.5))
+        let pane = PaneDrag(pane: 1, rect: CGRect(x: 0, y: 0, width: 300, height: 200), title: "t", thumb: thumb)
+        XCTAssertEqual(pane.image(scale: 1).size, NSSize(width: 2, height: 1))
+        let titled = PaneDrag(pane: 1, rect: CGRect(x: 0, y: 0, width: 300, height: 200), title: "t")
+        XCTAssertEqual(titled.image(scale: 2).size, NSSize(width: 240, height: 28), "no thumb: the title image")
+
+        // 效果里的结构：thumb 有就拷出来，NULL 时没有。
+        let red: [UInt8] = [255, 0, 0, 255]
+        red.withUnsafeBufferPointer { p in
+            var tab = kelp_tab_drag_s()
+            tab.tab = 3
+            XCTAssertNil(TabDrag.Start(tab).thumb)
+            (tab.thumb, tab.thumb_w, tab.thumb_h, tab.thumb_stride) = (p.baseAddress, 1, 1, 4)
+            XCTAssertEqual(TabDrag.Start(tab).thumb?.width, 1)
+            var pane = kelp_pane_drag_s()
+            pane.pane = 4
+            XCTAssertNil(PaneDrag(pane).thumb)
+            (pane.thumb, pane.thumb_w, pane.thumb_h, pane.thumb_stride) = (p.baseAddress, 1, 1, 4)
+            XCTAssertEqual(PaneDrag(pane).thumb?.width, 1)
+        }
     }
 
     /// VoiceOver：终端区是 text area，value 是屏幕文字。被问时才取，画完一帧（accessibilityText 清掉）

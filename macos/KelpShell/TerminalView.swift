@@ -41,17 +41,19 @@ protocol TerminalInput: AnyObject {
     /// 拖放（Drop.swift）：文件或文字在 point 松开。返回粘了没有（挂上了确认也算）。
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool
     func dropText(_ text: String, at point: CGPoint) -> Bool
-    /// 拖 tab、pane（Drop.swift 的 ChromeDrop）：指针在 point，松在这里时插到第几格，不收时 nil。
-    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> Int?
+    /// 拖 tab、pane（Drop.swift 的 ChromeDrop）：指针在 point 时 Rust 的回答，空的是不收。
+    func dropHover(_ item: ChromeDrop, at point: CGPoint) -> DropHover
     /// 拖动离开了 view。
     func dropExit()
-    /// 松手：挪到第 index 格（松手那一点上 dropHover 的返回值）。
-    func drop(_ item: ChromeDrop, at index: Int)
+    /// 在 point 松手：Rust 按落点做（插进 tab 条、分屏进 pane、换位置），返回收了没有。
+    func dropPerform(_ item: ChromeDrop, at point: CGPoint) -> Bool
 }
 
 final class TerminalView: NSView {
     weak var input: TerminalInput?
     private var tracking: NSTrackingArea?
+    /// 拖 tab、pane 经过时藏起了拖动图像（KELP_DROP_HIDE_IMAGE，Drop.swift）。
+    var dragImageHidden = false
 
     // 输入法的状态（TextInput.swift）。
     /// 现在的 marked text，空串表示没有在组字。
