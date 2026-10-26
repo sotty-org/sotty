@@ -29,5 +29,5 @@ pub use opacity::quantize_opacity;
 pub const RESIZE_SYNC: std::time::Duration = std::time::Duration::from_millis(300);
 #[cfg(target_os = "macos")]
 pub use renderer::{
-    DEFAULT_PADDING, Frame, FrameOutcome, PlatformFonts, RenderConfig, Renderer, SkipReason,
+    DEFAULT_PADDING, Frame, FrameOutcome, Layer, PlatformFonts, RenderConfig, Renderer, SkipReason,
 };

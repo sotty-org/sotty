@@ -320,12 +320,11 @@ enum Slot {
     - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。【待验证】按代码是这样（这些改尺寸不经过 live resize），真实窗口里没看过，见 §8.2 C。
     - 拖动开始时（`set_live_resize(true)`）也定一个唤醒：按住边缘一直没动就松手时，之后一次改尺寸都没有，靠它读到拖动结束。
     - 这些唤醒本身不画。起初每次醒来都多画一帧（【实测】Swift 测试里按住不动约 300 ms 后出一帧），原因是 `timer_fired` 不管变没变一律重画，已经去掉，见 macos-shell.md §3.5"空闲时不要帧"。
-  - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。不在 tick 之前读 `view.inLiveResize`：第 4a 阶段拖原生侧栏时也调 `kelp_window_live_resize(true)`，那时 `inLiveResize` 是 false，会把它冲掉。
+  - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。拖动的开始和结束只靠这两个回调，Swift 不在 tick 之前读 `view.inLiveResize`。
   - 已知的小偏差：拖动开始时指针换算（`PaneGeom`）当场换成左上角的原点，屏幕上还是上一帧居中的画面，下一帧才跟上。这一帧之内点击、选择会偏最多半格。拖动中用户在拖边缘，不会同时点终端，所以没处理。
   - 拖分屏的分隔线、拖 Rust 画的侧栏分隔条时 pane 的尺寸也在连续变，同样处理（kelp-f6 2026-10-22 定，不改 ABI）：session 内部判断 `split_drag`、`sidebar_drag`，和 `live_resize` 合起来决定居不居中（`Session::sync_centering`）。
     - `render()` 每帧先同步一次，所以拖动的第一帧就贴左上角。
     - 松手、关 tab、失焦都会结束拖动，下一轮 `tick` 发现变回居中，要一帧。
-    - 原生侧栏（第 4a 阶段）由 kelp-e2 在 `ChromeSplitView` 拖动的前后调 `kelp_window_live_resize`。
   - 测试：
     - kelp-render `splits::the_grid_hugs_the_top_left_while_centering_is_off`：关掉居中时，第一个格子贴着留白画；打开后同一个 `PaneView` 回到居中的位置。
     - kelp-appcore `the_grid_hugs_the_top_left_while_the_window_edge_is_dragged`：拖动期间原点贴左上角，`PaneGeom` 和渲染器一致；定时和续定；松手居中并要一帧；状态没变时不要帧；不是拖动的改尺寸居中、不定时。
@@ -763,7 +762,6 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     "往 text 混"的 text 是明确写的 `ui.text`，没写就是 foreground。
   - 失焦时活动 tab 要认得出来：tab_active 和 chrome_background_inactive 的对比度至少 1.1。不够时调推导出来的那一方：优先调失焦底色（活动 tab 是主题的重点，而且常常已经是纯白、纯黑），先往远离活动 tab 的方向，到头不够再往另一边；失焦底色是主题写明的（或者怎么调都不够）才用同样的办法调活动 tab；两者都写明、调不开就记一条问题。失焦底色是推导色时一定能拉开：推到纯黑或纯白，和任何颜色的对比度都超过 4.5。Kelp Light 的中点 #f6f6f8 对白色活动 tab 只有约 1.08，会被拉到 1.1。
   - 对比度下限（WCAG）：text 对 chrome、tab_active 和失焦的 chrome ≥ 4.5，text_dim、accent、状态色对 chrome 和失焦的 chrome ≥ 3。推导出的颜色不够时调亮度，取刚好达标的最小调整：先往主题的方向（深色往白、浅色往黑），到头也不够（中灰背景，例如 #808080 上白字最多 3.9:1）再往另一边；两边都不够（text 要同时压在一深一浅两种背景上）就记一条 ThemeProblem。明确写的颜色不动，不够也只记问题。
-  - 已知差异：macOS 26+ 上第 4a 阶段改成原生 chrome（Liquid Glass）以后，玻璃不染主题色（orchestrator 定，跟 HIG，见 `docs/research/liquid-glass.md`）。`chrome_background`、`chrome_background_inactive`、`tab_active_background`、`tab_hover_background`、`border` 这些 tab 栏和侧栏的颜色在那里不起作用，只管 macOS 14/15 的退路和第 4a 阶段之前的自绘 tab 栏（Win/Linux 一直用）。终端的颜色（`terminal`）和分屏用到的 `separator`、`accent` 不受影响。
   - ThemeProblem 的 message 会原样显示给用户，用英文（小写开头的短句，不加句号），路径前缀由 app 加。
   - 明暗用 `kelp_core::Appearance`：`[meta] appearance`，没写时按背景亮度判断（`Appearance::from_background`），通过 `palette()` 交给内核应答 DSR 996。
 - 深色主题的蓝（用户已定，先救急）：xterm 的 4 号蓝 `#0000EE` 在黑底上对比度只有 2.2:1，换成 `#4466FF`（黑底上 4.6:1，白字 `#FFFFFF` 压在它上面 4.6:1）。12 号亮蓝原来的 `#5C5CFF` 比新 4 号暗，跟着换成 `#7F95FF`。以后做主题系统时整体重新设计。
@@ -793,7 +791,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 退回期间改配置不切换；恢复以后用最新的配置。
 - **从透明回到不透明晚一帧切**（a5b 复查提出，2026-10-22）：
   - 【推断】屏上那一帧的默认背景是预乘过的半透明色。layer 的 opaque 随 CA 事务生效，可能比新的一帧先到，这时那一帧被当成不透明合成，暗一帧。窗口的 opaque 也一样。配置改回 1、进原生全屏、打开"减少透明度"都会这样。
-  - 做法和玻璃侧栏的开关一样（§7.7），隔一帧：
+  - 隔一帧（以前玻璃侧栏的开关也这样做）：
     - 改的当下：渲染器的不透明度改成 1，但用 `see_through` 撑住 surface 的非 Opaque 模式；不发窗口背景，模糊留着；要一帧。
     - 第一帧按不透明画（alpha 是 1），layer 和窗口还是非 opaque，再要一帧。
     - 第二帧开头切：surface 回到 Opaque，发窗口背景（opacity 1），撤掉模糊。
@@ -872,159 +870,196 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 【用户手动，2026-10-22】这一组和上面"从透明回到不透明晚一帧切"的检查都还没做，用户说之后实际使用时再测。
 
-### 7.7 玻璃侧栏和背景模糊
+### 7.7 背景模糊
 
-用户 2026-10-21 定：不再补测，直接做成设置项。方案由 orchestrator（kelp-f6）定，依据是 §7.6 里 glass-bench 那一轮的数字和 `docs/research/liquid-glass.md`。
+玻璃侧栏（`[window] sidebar_glass`）2026-10-25 用户定删，背景模糊保留。玻璃的方案、测试和手动验收记录见 git 历史（这一节在 0bbc9c44 时的版本）。
 
-- **设置**（都热重载）：
-  - `[window] sidebar_glass`，默认 true。竖排 tab 的侧栏用 `NSGlassEffectView`（macOS 26 起）。系统没有这个类、或者开了"减少透明度"时，退回现在的纯色。
-  - `[window] background_blur`，默认 false。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，和 glass-bench 的配置 D 一样）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
-  - 背景模糊不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（liquid-glass.md §3）。
-  - glass = false、blur = false、opacity = 1 这一组设置下，渲染链路和改动前完全一样：不建背景容器，surface 仍是 Opaque。
-- **视图层级**：
-  - 【事实】winit 0.30 把窗口的 contentView 直接当成它的 WinitView 用（`window_delegate.rs` 的 `view()` 做的是 `Retained::cast`），所以不能把 contentView 换成我们自己的容器。
-  - 做法：在 WinitView 里加一个子 view 当背景容器（kelp-platform `Backdrop`）。
-    - 容器 layer 的 zPosition 是 −1，压在 wgpu 加的 CAMetalLayer 子 layer 下面。CAMetalLayer 的 zPosition 是默认的 0，raw-window-metal 不改它。
-    - `hitTest:` 返回 nil，点击照样落到 WinitView。容器是 flipped 的，矩形直接用 session 的逻辑坐标。
-    - 容器、模糊和玻璃三个 view 都用自己的子类，`mouseDownCanMoveWindow` 返回 NO。
-      - 【实测】不覆盖时，这三个 view 默认都是 YES（`macos_backdrop.rs` 去掉任何一个覆盖都会失败）。
-      - 【推断】透明标题栏加铺满内容时，系统可能把它们占的地方当成拖窗口的区域，按住 tab 拖动又会变成拖窗口（`keep_window_still_on_drag` 修过的那个问题）。是不是真会这样没在真实窗口里验证，见手动验收第 10 条。
-      - 玻璃的子类第一次用到时才注册，只在系统有 `NSGlassEffectView` 时用，老系统上不会因为没有父类而注册失败。
-    - 模糊视图在下，玻璃在上。容器第一次要用时才建，两样都不要时只是藏起来。
-  - 第 1 阶段 Swift 外壳上线后，这一层改由 Swift 的容器 view 建；接口不变，还是 `WindowEffect::SetBackdrop { blur, glass }`。第 4a 阶段侧栏原生化以后，玻璃侧栏这条路整个换掉。
-- **侧栏怎么透出玻璃**：Metal 层仍然铺满窗口（orchestrator 选的方案 a）。
-  - 侧栏的文字和图标也画在同一个 surface 里，做不到配置 B 那样 Metal 层只盖终端。要那样，得给侧栏单独一个 surface，两次 present，拖宽和滑动时两层还要同步。
-  - 开玻璃时，渲染器的 `see_through` 打开：不透明度是 1 时 surface 也不用 Opaque。窗口照旧 opaque，背景是 terminal.bg。
-  - 侧栏那块用 `Frame::clear_rect` 挖成 (0, 0, 0, 0)，用不混合的替换管线画。之后画的侧栏内容按预乘 alpha 叠上去。
-  - 网格不伸到侧栏下面（布局不变）。
-  - 【推断】玻璃在 Metal 层下面，取样的是静止的窗口背景（不透明时是 terminal.bg），不是终端内容，所以终端出帧不会让玻璃重新模糊。看起来和纯色差别可能不大，由用户手动看了再定（orchestrator）。
-- **滑动和拖宽时玻璃的 frame**（kelp-e2 提出的风险，orchestrator 让我评估缓解办法）：
-  - 【推断】NSView 的 frame 随 CA 事务提交，Metal 帧自己 present，两者可能差一帧。侧栏变宽时玻璃慢一帧，露出一条窗口背景色。
-  - 缓解：不透明度是 1 时，玻璃的 frame 往终端那一侧多伸出一段余量（定在接 session 时，按每帧最大位移取）。
-    - 网格在 Metal 里是不透明的，多出来的玻璃被盖住，看不见。
-    - 这样不论玻璃比 Metal 快还是慢一帧，洞下面都有玻璃。
-    - 代价：只是玻璃的面积大一点，它下面是静止的窗口背景。
-  - 不透明度小于 1 时终端是半透明的，多出来的玻璃会透出来，所以这时不伸，靠手动验收看抖不抖。
-  - a5b 复查指出余量不一定够（2026-10-22）：
-    - 【推断】present 平时不走事务（只有改尺寸后 300 ms 内打开 `presentsWithTransaction`），frame latency 是 2，玻璃可能比画面早 1–2 帧或者晚 1 帧。60 Hz 下差 2 帧时会露出约 68 pt 窗口底色。
-    - 不透明度小于 1 时没有余量，差 1 帧就露出一条没模糊的桌面。拖分隔条超过 6000 pt/s 时，一帧的位移也会超过 100 pt。
-    - 所以侧栏滑动、拖动（包括拖到待收起）而且玻璃开着时，渲染器打开 `presentsWithTransaction`：Metal 帧和同一轮里发出的玻璃 frame 在同一个 CA 事务里上屏。这和改尺寸时用的是同一个开关（`Renderer::set_present_with_transaction`），两边都不要了才切回异步。
-    - 余量照旧留着，作为同步没起作用时的保底。
-- **前端每轮推给 Session**：
-  - `set_force_opaque`：原生全屏或"减少透明度"，见 §7.6；
-  - `set_glass_available`：`kelp_platform::glass_available()`（运行时查类，只查一次）并且没开"减少透明度"。
-- **测试**（不显示窗口）：
-  - kelp-render `tests/it/transparent.rs` 的 `clear_rect_leaves_a_hole_that_ui_draws_over`：
-    - 洞里全透明，原来的字也挖掉了；
-    - 不透明的 UI 照常画，半透明的 UI 按预乘叠在洞上；
-    - 洞外和不挖洞时逐像素一样；
-    - 不 `see_through` 时挖洞没有效果。
-  - `surface_layer.rs`：真的 CAMetalLayer 上，`see_through` 时不透明度是 1 也非 opaque，关掉后回到 opaque。
-  - `surface_layer.rs` 的 `the_host_can_ask_for_presents_in_the_transaction`：宿主要求同步 present 下一帧生效；和改尺寸的同步期共用开关，两边都不要了才切回异步。
-  - kelp-platform `tests/macos_backdrop.rs`：view 放在不显示的窗口里（AppKit 要到 CA 事务提交时，才把子 view 的 layer 挂到父 layer 上）。检查这些：
-    - 容器 layer 和 Metal 层是兄弟，zPosition 是 −1；
-    - hitTest 落到 WinitView；
-    - 模糊铺满、在玻璃下面；
-    - 玻璃的 frame 跟着矩形走；
-    - 不重复建；
-    - 都不要时藏起来，drop 时移走。
-  - kelp-appcore `background_blur_follows_the_effective_opacity`：默认设置一次也不发；模糊跟着实际的不透明度和暂时退回不透明走；只在变化时发。
-  - kelp-appcore `the_glass_sidebar_follows_the_drawn_strip`（真的 CAMetalLayer）：
-    - 前端说能用以后 layer 改成非 opaque，玻璃的 frame 是侧栏加余量，侧栏底色的 alpha 是 0；
-    - 拖到待收起时 frame 跟着侧栏往外退；
-    - 背景透明时不加余量；
-    - 设置热重载并要一帧；收起、展开、"减少透明度"、上方布局都回到实底和 opaque 的 layer；
-    - 只在变化时发；
-    - opaque 和非 opaque 之间切换时隔一帧实底，并要下一帧；关到一半又打开时直接挖洞；
-    - 拖到待收起时 present 走事务，停下来以后不走；
-    - 画帧之外改状态时只要求重画，不同步。
-  - kelp-appcore `glass_off_draws_exactly_like_no_glass`：把 aadff291 时那次一次性的 A/B 换成留在仓库里的测试（a5b 复查要求）。
-    - 场景：左、右、上三种布局，不透明度 1 和 0.5，各画四帧：平时、窗口失焦、拖到待收起 50 pt、收起。两个 tab，活动的那个分屏，失焦的 pane 有选区，另一个 pane 用 OSC 11 换了背景。
-    - 断言：玻璃关掉、或者打开但前端说不能用时，和两样都没有时逐字节一样。不透明度 1 时整帧没有透明像素。
-    - 对照：玻璃打开时左右布局不一样。
-    - 比的是同一份代码里的两种设置，不是和 main 比：和 main 的比较见下面的检查结果。
-  - kelp-appcore `the_glass_sidebar_is_cut_out_of_the_frame`：把渲染器换成离屏的读回像素。侧栏里没画东西的地方 alpha 是 0，网格是 255；关掉后侧栏回到 255。
-  - kelp-appcore `the_glass_reaches_toward_the_grid_only_when_opaque`：余量的方向（左侧布局往右、右侧布局往左），透明时和上方布局不伸。
-  - 配置：`glass_and_blur_settings`。
-- **session 接线**（dev/kelp-sidebar-anim 合进 main 以后做）：
-  - `Session::sync_backdrop` 只在每帧开头调。这时 `w.chrome` 是这一帧画的布局（`paint` 换进来的），侧栏可能滑到一半，x 可能是负的。
-    - `set_glass_available`、不透明度变化、设置重载这些画帧之外的入口只要求重画。
-    - 原因（a5b 复查）：画帧之外 `w.chrome` 是终点的布局，动画中途触发时会多关一次再开一次。
-  - 玻璃侧栏的条件：`[window] sidebar_glass` 开着、前端说能用（`set_glass_available`）、竖排侧栏（上方布局没有侧栏）、侧栏宽度大于 0（折叠时是 0）。满足时渲染器打开 `see_through`。
-  - 渲染器的 `see_through()` 报告它真的透得出去（surface 不是 Opaque），这时才记下 `w.glass`。之后画帧在画 tab 栏之前 `clear_rect(tab_strip)`，侧栏底色 `tab_bar_bg` 的 alpha 置 0，失焦时也一样。侧栏的 tab、按钮、分隔线照常画在洞上。
-  - 【推断】平台不支持透明、surface 退回 Opaque 时，挖洞只会挖出黑色，所以 `clear_rect` 改成看 surface 实际的 alpha mode。macOS 的 Metal 总是支持 PostMultiplied，这条退路在 macOS 上测不到。
-  - 条件不满足时 `see_through` 关掉，surface 回到 Opaque。所以侧栏收起以后和不开玻璃一样，不多一层混合。
-  - opaque 和非 opaque 之间切换时隔一帧实底（a5b 复查）：
-    - 【推断】`CAMetalLayer.opaque` 随 CA 事务生效，可能比 Metal 帧晚一步。屏上那一帧的侧栏是 (0, 0, 0, 0)，被当成不透明合成就是一帧黑。会触发的操作：打开"减少透明度"、热重载关掉玻璃、换到上方布局、收起侧栏。
-    - 打开时：这一帧先切非 opaque、发玻璃的 frame，侧栏还画实底；下一帧再挖洞。
-    - 关掉时：这一帧先画实底，玻璃留着；下一帧再切回 opaque、撤掉玻璃。
-    - 两种情况都会自己再要一帧。
-  - 【实测】切 `see_through` 时 surface 要重新 configure，wgpu-core 在里面等 GPU 空闲（a5b 指出）。
-    - 量法：debug 构建；离屏的 CAMetalLayer（不挂在窗口上），2560×1600 像素；刚 present 完一帧就切；开、关各 30 次；跑了 3 轮。
-    - 第一次打开：12.7–21.9 ms。这次还要建替换管线，§7.6 量过建管线是 6.3–8.5 ms。
-    - 之后每次：中位数 1.8–4.2 ms，p90 5.7–8.2 ms，最大 7.5–12.6 ms。
-    - 【推断】按 debug 的数字，120 Hz 下一帧只有 8.3 ms，展开动画的第一帧可能掉一帧。
-    - 【实测，2026-10-22】release 构建，同样口径，3 轮（每轮一个新进程），量的时候机器负载 13–36：
-      - 第一次打开：0.89–1.09 ms；
-      - 之后打开：中位数 0.91–0.94 ms，p90 1.00–1.04 ms，最大 1.08–1.68 ms；
-      - 关掉：中位数 0.90–0.96 ms，p90 0.98–1.11 ms，最大 1.11–5.97 ms。5.97 ms 那次在第 3 轮，负载正在升到 36。
-      - 【推断】release 下切一次约 1 ms，在 8.3 ms 的帧预算里。第一次打开也只多一点，说明建替换管线在 release 下很便宜（或者 Metal 的着色器缓存是热的，两者没分开测）。所以不预建替换管线（orchestrator 定的条件是第一次打开超过 16 ms 才做）。
-  - 余量 `GLASS_MARGIN` 定为 100 pt：滑动是三次 ease-out，起点的速度是平均的 3 倍；侧栏最宽 400 pt，一次滑完 200 ms；60 Hz 时一帧最多移 3 × 400 ÷ 12 = 100 pt。拖分隔条跟着指针走，一般比这慢。
-- **检查结果**（dev/kelp-glass-sidebar 的 aadff291，只跑了单个 crate）：
-  - 【实测】`cargo fmt --check` 和 render、appcore、platform、app 四个 crate 的 clippy `-D warnings` 都干净。kelp-render、kelp-appcore、kelp-platform 的测试全过。全量 workspace 检查等 orchestrator 排。
-  - 【实测】和 main（73412846）的严格 A/B：
-    - 方法：一个临时的 session 测试，换上离屏渲染器，开两个 tab，左、右、上三种布局各画一帧，逐字节比。
-    - 结果：glass = false（前端说能用），以及 glass = true（前端说不能用），这两组和 main 都逐字节一样。分支上同一组设置跑两次，结果也一样。
-    - 对照：glass 打开时，左右布局各有约 24 万个像素不同（alpha 变成 0，约等于 2 倍 scale 下侧栏的面积），上方布局没有差别。说明这个比法能看出差别。
-  - 【实测】11 个变异都被测试抓到（scratchpad 里的 `mut_wire.py`）：
-    - 不挖洞；
-    - 侧栏底色不透明；
-    - 不看宽度；
-    - 不看布局；
-    - 画帧时不同步；
-    - 余量反了；
-    - 右侧余量方向错；
-    - 不处理设置重载；
-    - 不看前端能不能用；
-    - `clear_rect` 不看 alpha mode；
-    - `see_through()` 用 `||`。
-- **检查结果**（a5b、ac9 复查之后那一轮，只跑了单个 crate）：
-  - 【实测】a5b 补跑过更大的 A/B（三种布局 × 平时、失焦、拖到待收起 50 pt、松开，共 12 帧；分屏，失焦的 pane 有选区；OSC 11；不透明度 1 和 0.5）：玻璃关掉时和 main 逐字节一样。这个结论是 a5b 报的，我没有重跑。
-  - 【实测】这一轮的变异：
-    - session 7 个都被抓到：第一帧就挖洞、关掉时不画实底那一帧、切换时不要下一帧、不在动也走事务、从不走事务、关掉那一帧就撤玻璃、在画帧之外同步。
-    - 渲染器 1 个被抓到：不看宿主的同步请求。
-    - 另一个"`resize` 里不记 `present_sync`"当时没抓到，我误判成等价变异、把那行删了（c8dc8a34）。a5b 跟进复查指出这是回归：改尺寸后 300 ms 里一帧都没画时（窗口被遮挡），`begin_frame` 看到两边都是 false，不再去设 layer，`presentsWithTransaction` 就一直开着，之后每帧都在主线程上等。已经恢复那行，`the_host_can_ask_for_presents_in_the_transaction` 加了这个场景（改尺寸、等过同步期、画三帧都是异步）。【实测】再删掉那行，这个测试失败。
-- **手动验收**（窗口相关，交给用户。用 macOS 26，竖排 tab 放左边，默认设置）：
-  1. 侧栏是玻璃。在浅色、深色主题下各看一次，和 `[window] sidebar_glass = false` 对比。窗口失焦后再看一次。
-  2. 用 ⌃⌘S 和侧栏开关反复展开、收起。看滑动途中侧栏靠网格的那条边，有没有闪出一条窗口背景色。
-  3. 快速拖侧栏的分隔条改宽度。拖到待收起，松手，再拖回来。看玻璃跟不跟手，有没有缝。
-  4. 把 tab 放到右边，重复 2、3。
-  5. `background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关。这时玻璃不加余量，重复 2、3，看抖不抖。
-  6. 打开系统设置里的"减少透明度"：侧栏马上变成实底。关掉后回到玻璃。
-  7. 进出原生全屏，看侧栏和网格。
-  8. 改配置文件里的 `sidebar_glass`：不用重启就生效。Settings 里 Appearance 页 Window 一节的 "Liquid Glass Sidebar" 开关也一样。
-  9. 把 tab 放到上面：和改动前一样。
-  10. 玻璃开着、模糊也开着（`background_opacity` 小于 1）时，按住 tab 拖动：tab 重排，窗口不动。标题栏空白处照样能拖窗口。
-  11. 玻璃开着时双击 tab 改名，浅色、深色主题各一次，不透明度 1 和小于 1 各一次。看两点：
-      - 不透明的输入框在玻璃上会不会太突兀；
-      - 输入框的字号、字重和旁边 tab 的标题对不对得上。
-  12. 玻璃开着时，把分隔条拖到 120 pt 以下但不松手。看这几点：
-      - 内容变淡（alpha 乘 0.4）以后在玻璃上还认得出，中间的提示图标够显眼；
-      - 玻璃边缘跟着侧栏往外退，不露缝。背景透明时玻璃不伸余量，这种情况要特别看一下。
-      - 松手后侧栏收起，滑走的过程中玻璃跟着走。
-  13. 改名进行中，打开或关掉 `[window] sidebar_glass`：输入框不消失、位置不变，改名不会被提交。
-  14. 看玻璃和画面对不对齐。不透明度 1 和 0.8 各看一次，0.8 时没有余量，最容易看出来。
-      - 慢动作看展开、收起（可以用 Quartz Debug 或录屏逐帧看），侧栏的边和玻璃的边在每一帧都重合；
-      - 拖分隔条时，快拖和慢拖各一次，边上不露出窗口底色或者没模糊的桌面；
-      - 打开、关掉"减少透明度"，热重载开关玻璃，换到上方布局，各看一次：侧栏不闪黑。
-- **手动验收结果**（用户手动，2026-10-22，main 约 38921fa8）：
-  - 符合：第 1、3、4、9、10、11、12、14 条。
-  - 第 2 条只验了一半：用侧栏开关按钮反复展开、收起，边缘没有闪出窗口背景色。快捷键那一半没测，用户按成了 ⌘⇧S，⌃⌘S 还要补。
-  - 第 13 条：用户的原话是"切走到别的窗口就失焦了，但我觉得正常"。【推断】用户切到编辑器改配置时，改名框失去焦点。这是 S24e（改名时 ⌘Tab）定的行为，不算问题。开关玻璃时改名框本身有没有消失、改名有没有被提交，用户没有另外说。
-  - 第 5、6、7、8 条没有报结果，算没测。
-- **还没做**：
-  - 上面没测的手动验收：第 2 条的 ⌃⌘S，第 5–8 条。
-  - 玻璃对耗电的影响：等 glass-bench 的耗电那一轮。
+- **设置**：`[window] background_blur`，默认 false，热重载。背景透明时，在终端下面垫一层 `NSVisualEffectView`（behind-window、`.underWindowBackground`、active，glass-bench 的配置 D）。只在实际的不透明度小于 1 时开：不透明度是 1、原生全屏、"减少透明度"时都不开。
+  - 不用 Liquid Glass。依据是 HIG：Liquid Glass 用在控件和导航层，内容层（包括 app 背景）用标准材质（`docs/research/liquid-glass.md` §3）。
+- **实现**：session 只在变化时发 `WindowEffect::SetBackdrop`（kelp.h 的 `KELP_EFFECT_SET_BACKDROP`）。Swift 的 `TerminalContainer`（`macos/KelpShell/Backdrop.swift`）把模糊 view 放在终端 view 下面：终端 view 的 backing layer 就是 CAMetalLayer，子 view 只能盖在 Metal 上面。模糊第一次要用时才建，不要时只是藏起来。
+- **测试**：kelp-appcore `background_blur_follows_the_effective_opacity`（默认设置一次也不发；跟着实际的不透明度和暂时退回不透明走；只在变化时发），配置 `blur_setting`。
+- **手动验收**：`background_opacity = 0.8`，在浅色桌面上分别看 `background_blur` 开和关；拖侧栏边缘、收起侧栏时边上不露出没模糊的桌面（§7.8 的第 5 条）。
+
+### 7.8 tab 条和侧栏单独一层（chrome 层）
+
+kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、状态变时不重画网格；PTY 输出时不重画 tab 条和侧栏。开销的数字见本节最后。
+
+- **做法**（kelp-render）：
+  - 网格画在终端 view 的 backing layer（宿主给的 CAMetalLayer）上。`Renderer::add_chrome_layer` 在它上面挂一个 CAMetalLayer sublayer，tab 条和侧栏（appcore 的 `tab_ui`）画在 sublayer 上。约定写在 kelp.h 的 `KELP_SURFACE_CA_METAL_LAYER` 一节，ABI 不变，Swift 不用改。
+  - sublayer 非 opaque，和 backing layer 一样 sRGB、Fifo，每帧清成全透明 (0, 0, 0, 0)。Core Animation 按预乘 alpha 把它叠在网格层上，网格层不挖洞。预乘的 over 满足结合律，所以结果和以前在一层里接着画一样，只差 8 位取整。
+  - 大小是 appcore 的 `tabbar::canvas`：没折叠时是整条 tab 栏或侧栏，再加上开关和加号。右侧布局网格上方那一条什么都不画，不算进来，不然 chrome 层就盖住了整个窗口。
+  - 摆放 `set_chrome_rect(rect)`：
+    - 按物理像素取整，两条边各自四舍五入；像素位置没变时什么都不做。
+    - 父层的 `geometryFlipped` 每次现读，没翻转时按父层的高度换算 y。
+    - 宽或高是 0 时藏起来。x 可以是负的（侧栏滑出窗口的左边），整个落在窗口外面时也藏起来。
+    - `set_scale_factor` 在同一次调用里改 sublayer 的 contentsScale、重摆。
+  - drawable 按台阶取整（kelp-10 2026-10-26 定，`chrome_side`）：拖侧栏、侧栏动画时矩形每帧都变，每次 configure 都要等 GPU 做完，见本节最后的"开销"。
+    - 宽和高各自向上取整到 64 px 的倍数，跨过台阶才 configure。
+    - 变窄时要比现在窄过一整个台阶才缩，缩完留一个台阶的余量：在台阶边上来回拖不反复 configure。drawable 最多比矩形大 127 px。
+    - 换 scale 时从头取整。
+  - 拖侧栏、侧栏动画期间预留 drawable（kelp-10 2026-10-26 定，`set_chrome_rect_reserving`）：光靠台阶，拖动 900 帧里还有 56 次 configure，动画 299 次，p99 没降。
+    - appcore 的 `chrome_reserve` 给出这段时间里 canvas 最宽的时候：拖动时取按下时的宽度和侧栏最宽能拖到的宽度里大的那个（拖到待收起再松手、滑走也算在这次拖动里）；动画时取侧栏全开的宽度。不拖、不滑时是 0。
+    - 预留期间 drawable 只变大不变小，侧栏滑动时 chrome 层只挪位置。所以一次拖动或一次收起、展开只在开始时 configure 一次，中途窗口变窄也不缩。
+    - 最后一次预留之后再留 1 s（`CHROME_HOLD`），其间又开始拖或滑就接着留。到点时 `next_wakeup_of(Layer::Chrome)` 到期，tick 排上一帧，这一帧两层都画，摆放时缩回台阶。一次手势一共 2 次 configure。
+    - sublayer 的 bounds 和 drawable 一样大，左上角对齐矩形的左上角。drawable 正好是 bounds 乘 contentsScale，Core Animation 不缩放，不靠 contentsGravity，也不用管父层翻不翻转。
+    - 多出来的右边和底边每帧清成全透明，UI 的裁剪框是矩形，越界的东西画不进去。离屏时 `read_offscreen_of(Layer::Chrome)` 照旧读矩形那么大。
+    - 【实测】Core Animation 合成以后的像素离屏拿不到：CARenderer 画到 MTLTexture、`renderInContext` 都画不出 CAMetalLayer 的 drawable（CARenderer 连普通 layer 都没画出来）。所以测试证明的是 drawable 和 bounds 1:1、纹理里的内容 1:1、多出来的部分透明，屏上的样子交给手动验收第 1 条。
+  - 隐式动画：独立的 sublayer 改属性默认带 0.25 s 的动画（backing layer 没有）。sublayer 的 actions 给 position、bounds、contentsScale、hidden、contents、anchorPoint 都设 NSNull。【实测】不挂在窗口上的 layer 本来就不做隐式动画（actionForKey 是 nil），所以测试只能查设置，真窗口里有没有慢半拍交给手动验收。
+  - 渲染器 drop 时摘掉 sublayer（`kelp_window_free` 返回前）。
+  - 离屏渲染器的 chrome 层是第二张纹理，`read_offscreen_of(Layer::Chrome)` 读回。
+  - UI shader 的 globals 加了 `origin`：chrome 层上的位置和裁剪框都减去层的原点，tab_ui 照旧用窗口坐标。
+  - 两层各有自己的动画时间和退避。`next_wakeup` 取两层里早的那个，`next_wakeup_of(layer)` 只看一层。
+  - 图片只画在网格层，图片缓存只按网格层的帧数老化。不然 spinner 转着时，网格上还在显示的图片会被当成很久没用而淘汰。
+- **configure 和别的线程的提交互斥**：
+  - 【读源码】wgpu-core 30 的 `configure_surface` 先等 GPU 做完，再要求队列是空的，不空就报 "Failed to wait for GPU to come idle"，这次 configure 作废（debug 构建和测试里 panic）。
+  - 拖动缩略图在后台线程画（appcore `thumbnail.rs`），和窗口共用 `GpuContext`。它正好在中间提交，就会碰上这个错误。
+  - 【实测】main 上改窗口大小也会碰上（只改网格层大小的测试 3/3 失败），只是改大小的时候正好在画缩略图的情况少。chrome 层在侧栏滑动、拖宽时每帧都改大小，这才常常碰上：appcore 的 `windows_send_the_tab_list` 先拖 tab、再收起侧栏，全量跑时 2/2 失败。
+  - main 上碰上以后的样子（【实测】2026-10-26，main 0bbc9c44，发布构建的 `GpuErrorPolicy::Log`，不挂窗口的 CAMetalLayer，另一个线程一直在同一个 context 上画）：
+    - 改小时撞上：drawable 停在原来的大尺寸，之后的帧照常 present，没有新的错误。只多一行日志。
+    - 改大时撞上：drawable 停在原来的小尺寸。之后每帧报 2 个校验错误（`set_scissor_rect` 超出 render target），整帧的命令作废，但照样 present。这个状态一直持续到下一次 configure 成功（再改一次大小就好了）。【推断】这段时间窗口内容不更新，屏上是没画过的 drawable，真窗口里是旧画面还是空白没看过。
+    - 新窗口建渲染器时撞上：surface 一次都没配好，之后每次取 drawable 都在 wgpu 里 panic（"Surface is not configured for presentation"，不受 Log 策略管）。10 帧里 10 帧 panic，改一次大小以后恢复。【读源码】发布构建里 kelp-ffi 的入口 `catch_unwind`，记一条 "panicked" 日志，进程不崩；debug 构建不拦，panic 穿过 extern "C" 会 abort。
+    - 【推断】main 上的 surface 只在改窗口大小、换 scale、不透明度跨过 1、建新窗口、取 drawable 失败重配时 configure，缩略图线程只在拖 tab、拖 pane 过了门槛后画最多 200 ms。正常操作里两者很难赶到一起，用户基本碰不上。
+  - 修法：`GpuContext::submit` 和 `GpuContext::configure` 用同一把锁，渲染器的提交和 configure 都走它们。configure 本来就要等 GPU 做完，锁只多等别的线程一次提交。
+  - 测试 `surface_layer.rs` 的 `resizing_while_another_thread_draws_on_the_same_gpu`：另一个线程在同一个 context 上一直画、每帧读回（拖动缩略图就是这样），主线程改 300 次 chrome 层和网格层的大小。改之前 3/3 失败，改之后 15/15 通过；去掉 configure 或 submit 任一边的锁都失败，读回的提交不走锁时 5/5 失败。
+  - 离屏读回（`read_texture`）带等待上限：测试、截图等 60 s 后 panic，`read_offscreen_within` 到时返回 None（拖动缩略图用）。两层都走这一个函数，提交也走 `GpuContext::submit`。
+- **每帧画哪几层**（appcore `paint_frame`，请求记在 `View::layers_wanted`）：
+  - 只要网格层：PTY 输出（`Wakeup`）、光标和字的闪烁、滚动条消失。
+  - 只要 chrome 层：tick 时 chrome 层的 spinner 到点。
+  - 别的请求（`redraw`）和失败帧的重试，两层都画。
+  - 只要网格层的一帧，遇到下面三种情况也画 chrome 层：tab_ui 换了内容（`UiList::revision` 和上次画到 chrome 层的不同，例如输出改了 tab 标题）；chrome 层挪了位置；chrome 层的 spinner 已经到点。
+  - chrome 层挪了位置时网格层也画。
+- **两层同步**：拖侧栏边缘、侧栏动画、换 tab 位置、改窗口大小，两层要同一帧上屏。
+  - 这些变化都会改 chrome 层的矩形。`set_chrome_rect` 返回 true，这一帧两层都画。
+  - 摆放的同时打开 `RESIZE_SYNC`（300 ms）的同步 present。两层的 `presentsWithTransaction` 一起开关（和改尺寸、`set_present_with_transaction` 共用一个开关），同一次主线程调用里画的两层和 sublayer 的新 frame 在同一个 CA 事务里提交。
+  - 【推断】同步期以外，两层各自 present，可能差一帧。但那时几何没变，只有内容在变（输出、spinner），差一帧看不出来。
+- **加不上 chrome 层时**（建不出 sublayer）：记一条 warn，照旧一层。每帧都画网格层，tab 条画在网格层上。
+- **测试**：
+  - kelp-render `tests/it/chrome_layer.rs`：
+    - 两层按预乘 alpha 叠起来，和一层里接着画的帧逐像素比，差 ≤ 2。1x 和 2x、不透明度 1 和 0.75、左侧栏和右侧栏（原点不是 0）都比。chrome 层上有半透明底色、带描边的圆角块、被裁剪的文字、图标和贴边的分隔线。
+    - 只画一层时另一层不动。
+    - spinner 只叫醒 chrome 层。
+    - 矩形按物理像素取整，换 scale 时重算。
+    - `the_rounded_up_drawable_is_clear_outside_the_rect`：drawable 取整到 320×384（矩形 301×360），矩形外面全透明，越过矩形画的色块被裁在矩形里。上面的两层叠加测试里矩形也不是台阶的倍数，所以内容没被缩放也由它证明。
+    - `dragging_the_sidebar_resizes_the_drawable_only_across_steps`：每次拖 2 pt，220 到 260 pt 再拖回来，只改 4 次大小；在台阶边上来回 20 次不改。
+    - `a_reserved_drawable_shrinks_a_second_after_the_reserve_ends`（自己给时间）：预留时扩到 832 px，预留期间矩形变窄不缩；预留结束后不缩，唤醒时间是最后一次预留之后 1 s；1 s 内又预留就从那一次起再算；没到点不缩，到点那一次摆放缩回 512 px（440 px 的矩形取整到 448，缩完留一个台阶）。
+    - `a_chrome_layer_partly_left_of_the_window_composites_in_place`：矩形 x 是负的（[-121, 0, 301, 360] px），两层叠出来和一层里画的逐像素比。
+    - 没加 chrome 层时不能在 chrome 层上画。
+  - kelp-render `renderer.rs` 的 `chrome_drawables_grow_by_steps_and_shrink_late`：取整和回差的边界值。
+  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽或高为 0 时藏起来（不在窗口边上也藏）、x 是负的时照样摆、整个在窗口左边或右边外面时藏起来、drop 后摘掉。
+  - kelp-render `image.rs` 的 `chrome_frames_do_not_age_grid_images`。
+  - kelp-appcore `session/tests/layers.rs`：只画一层的每条路径都有一个测试，另一层该画的时候也有测试（标题变了、挪了位置、spinner 到点、别的请求）。还有两条用离屏渲染器读像素：有 chrome 层时网格层上没有 tab 条；加不上 chrome 层时 tab 条画在网格层上，每帧都画网格层。
+  - kelp-appcore `the_canvas_covers_everything_the_tab_bar_draws`：各种布局下单独画 tab_ui，canvas 外面的像素都是清屏色。
+  - kelp-appcore `session/tests/chrome_reserve.rs`（真的 Session、离屏渲染器，左侧栏 1600×1000 px、2x）：
+    - 收起侧栏：动画第一帧改一次大小，之后每帧只挪位置、两层都画，x 一路变小到负的；放完不当场缩，没到点时 tick 不要帧，到点要一帧、两层都画、缩一次。
+    - 滑到一半反向、展开放完马上收起：都不再改大小。
+    - 拖分隔条：按下后的第一帧扩到 832 px，拖宽拖窄、拖动中窗口变窄、拖到待收起松手滑走都不改大小，滑完 1 s 后缩回。
+    - 拖到一半失焦（手势取消）：取消那一帧不缩，1 s 后缩回。
+- **变异**：
+  - kelp-render 16 个，15 个被抓到：位置和裁剪框不减原点、globals 的原点写 0、清屏色不透明、离屏纹理和 surface 不跟着改大小、`next_wakeup` 不看 chrome 层、chrome 层的帧也推进图片缓存、不读 `geometryFlipped`、不设 actions、drop 不摘 sublayer、换 scale 不重摆、chrome 层不进同步 present、摆放不开同步期、宽为 0 不藏、spinner 的时间记到网格层。
+  - 没抓到的 1 个：chrome 层的帧也调图片缓存的 `end_frame`。老化只看 `begin_frame` 推进的帧号，单独改 `end_frame` 结果不变，是等价变异。
+  - `add_sublayer` 原来还设了 `setOpaque(false)`，变异成 true 也没差别：`chrome_surface` 要求非 Opaque 的 alpha mode，configure 时 wgpu 自己会设 opaque = false。这一行删了，测试照样查 `isOpaque`。
+  - kelp-appcore 15 个全被抓到：输出和闪烁走两层都画的 `redraw`、tick 时网格层总当成到点、不看 tab_ui 的版本、不记 `chrome_drawn`、挪了位置不画网格层、到点的 spinner 不补画、canvas 不算开关和加号、不加 chrome 层、不设 chrome 层的矩形、两层时 tab_ui 也画在网格层、单层时 tab_ui 不画、没说哪层时什么都不画、tick 不管重试、单层时不画网格层、请求互相覆盖。
+  - 按台阶取整（2026-10-26）11 个全被抓到：不取整、变窄没有回差、缩完不留余量、从不缩（这 4 个单元测试和集成测试各自都抓到）、每次摆放都改大小、globals 的 screen 用矩形的大小（内容被压扁）、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、换 scale 不从头取整、读回不裁成矩形、高度不取整。原来的离屏纹理不改大小、surface 不重配、不读 `geometryFlipped`、宽为 0 不藏 4 个按新代码重做，也都被抓到。
+  - 预留 drawable（2026-10-26）18 个全被抓到：结束后不留、留的时候又预留不续、到点晚一刻才算到、留的时候也缩、不设缩的唤醒、预留期间也报唤醒、不看预留的宽度、x 不许是负的、在窗口外面也显示、提前返回时不看 drawable 的大小、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、读回不裁成矩形；appcore 不给预留、拖动不算侧栏最宽能拖到的宽度、拖动按现在的宽度算、动画不预留、动画按收起后的宽度算。
+  - 合 main 132ab18b 以后（2026-10-26）把上面还适用的 64 个按合并后的代码重做：61 个直接被抓到；"宽或高是 0 不藏"和"读回的提交不走锁"两个原来没被抓到，补了测试以后都被抓到（见上面的 surface_layer 两条）；剩下 1 个是上面说的等价变异。缩略图读回的上限改成 0 时，6 个缩略图测试失败，读回超时的测试也还在。
+  - 没有测试的：`chrome_surface` 拿不到非 Opaque alpha mode 时报错那条路（Metal 上总有 PostMultiplied，造不出来）；lifecycle 里 `add_chrome_layer` 失败只记 warn 那一句（单层的行为用离屏渲染器测了，见上面）。
+- **开销**：【实测，2026-10-25，M5，release】真的 Session（测试的 fake tab，不挂窗口的 CAMetalLayer），窗口 1440×900 pt、2x，按 60 Hz 的 vsync 走 tick 和 render。网格上方布局是 178×55，左侧栏是 151×57，屏幕写满随机字符。
+  - 和 main 0bbc9c44 交错跑，顺序随机，每组 3 轮，每次 15 s。拿两个锁槽，开跑时外部负载小于 4 核，任何一秒超过 6 核就作废，48 次一次都没作废。
+  - GPU 是每个 render pass 的时间戳加起来（`gpu-timing`），读的时候要等 GPU，所以单独跑，不和 CPU 同一次。
+  - 下面是中位数（3 轮的范围）：
+
+    | | main | chrome 层 | 变化 |
+    |---|---|---|---|
+    | 只有 spinner（8 fps），GPU，上方 | 5.37 ms/s（5.25–5.38） | 0.74（0.74–1.01） | −86% |
+    | 只有 spinner，GPU，左侧栏 | 6.23（6.21–6.24） | 2.13（2.11–2.32） | −66% |
+    | 只有 spinner，主线程 CPU，上方 | 5.42（5.05–5.44） | 4.68（4.46–4.99） | −14% |
+    | 只有 spinner，主线程 CPU，左侧栏 | 5.51（5.07–5.60） | 4.74（4.49–4.99） | −14% |
+    | 持续输出（60 fps，每帧换一行），GPU，上方 | 39.5（39.4–40.1） | 36.9（36.6–37.4） | −7% |
+    | 持续输出，GPU，左侧栏 | 47.0（46.9–47.5） | 34.9（34.6–35.5） | −26% |
+    | 持续输出，主线程 CPU，上方 | 16.4（16.1–16.9） | 16.3（16.0–17.6） | 范围重叠，看不出差别 |
+    | 持续输出，主线程 CPU，左侧栏 | 16.9（16.8–16.9） | 16.3（16.2–16.5） | −3% |
+
+  - 持续输出时主线程 CPU 几乎没省，和以前离屏方案稿估的 −27–30% 不一样。【推断】tab_ui 是保留式的，内容没变时渲染器复用上次的 GPU 数据，以前每帧画一遍的代价本来就小；方案稿的 bench 每帧都重建 tab 栏。GPU 省得多的是左侧栏：侧栏面积大，以前每帧都要重画。
+  - 每个窗口多用的内存（phys_footprint，同一组设置里两边的中位数相减）：上方 +1.6 MiB，左侧栏 +6.3 MiB。【推断】多出来的是 sublayer 的 3 个 drawable（frame_latency + 1）：2880×64×4 B×3 ≈ 2.1 MiB，侧栏约 300×1800×4 B×3 ≈ 6.2 MiB。
+    - 未解决：main 的 output 组里有 2 次（cpu 模式，上方、左侧栏各 1 次）多了约 23 MiB（190–191 MiB），约等于一个整窗 drawable，原因没查（kelp-10 定，先不查）。这 2 次不拿来算内存。下面拖侧栏、侧栏动画的测量里，main 也有 2 次多了约 21 MiB（191.2、192.5 MiB，另外 4 次 168.5–170.9），chrome 层 6 次都在 177.4–181.2。
+  - 拖侧栏宽度、侧栏收起展开（【实测】2026-10-26，同样的设置，左侧栏，每组 3 轮，每次 15 s，12 次一次都没作废）：chrome 层每帧都改大小，每帧都 configure 一次 sublayer 的 surface；main 只改 pane 的矩形，不 configure。
+    - 拖动：按住分隔条，每帧拖 1–4 pt，在 200–360 pt 之间来回。动画：收起、展开一个接一个，15 s 里 76 次。两边每次都是 900 帧，60 fps。
+    - 每帧主线程时间是输入、tick、render 加起来的墙钟时间。下面是 3 轮的中位数（最大值取 3 轮里最大的）：
+
+    | | main | chrome 层 |
+    |---|---|---|
+    | 拖动，每帧 p50 | 0.58 ms | 1.85 |
+    | 拖动，每帧 p99 | 1.28 | 3.57 |
+    | 拖动，每帧最大 | 1.63 | 5.49 |
+    | 动画，每帧 p50 | 0.54 | 1.33 |
+    | 动画，每帧 p99 | 1.24 | 3.32 |
+    | 动画，每帧最大 | 1.56 | 4.54 |
+    | 超过 16.7 ms 的帧 | 0 | 0 |
+    | 拖动，主线程 CPU | 38.3 ms/s | 76.2 |
+    | 动画，主线程 CPU | 37.1 | 65.4 |
+
+    - p99 是 main 的约 2.7–2.8 倍，绝对值多 2.1–2.3 ms，离 16.7 ms 还远。chrome 层每帧的 CPU 时间 p50 是 1.10 ms（拖动）、0.91 ms（动画），墙钟比 CPU 多出的 0.4–0.75 ms 是在等。【推断】等的是 configure 里的"等 GPU 做完"，CPU 多出来的是 configure 本身加上 chrome 层每帧重画。
+    - 没量到的：真窗口里 configure 的代价（layer 在屏上，drawable 由 WindowServer 合成）；拖侧栏的同时 PTY 持续输出、GPU 忙的时候，等 GPU 做完要多久。
+  - drawable 按 64 px 台阶取整以后复测（【实测】2026-10-26，chrome 层 661d62ae 对 main 0bbc9c44，同样的设置和场景，每组 3 轮；另加只有 spinner 的上方和左侧栏两组算内存。28 次里 4 次作废、已重跑）。和上一轮不是同一段时间跑的，main 这次也快了（拖动 p50 0.58 → 0.32 ms），所以只和同一轮的 main 比：
+
+    | | main | chrome 层 |
+    |---|---|---|
+    | 拖动，每帧 p50 | 0.32 ms | 0.77 |
+    | 拖动，每帧 p99 | 1.28 | 3.55 |
+    | 拖动，每帧最大 | 1.81 | 4.52 |
+    | 拖动，900 帧里 configure | 0 | 56 |
+    | 拖动，主线程 CPU | 28.9 ms/s | 47.5 |
+    | 动画，每帧 p50 | 0.32 | 0.91 |
+    | 动画，每帧 p99 | 1.29 | 3.35 |
+    | 动画，每帧最大 | 1.45 | 4.09 |
+    | 动画，900 帧里 configure | 0 | 299 |
+    | 动画，主线程 CPU | 28.3 | 48.0 |
+    | 超过 16.7 ms 的帧 | 0 | 0 |
+
+    - 拖动时 configure 从每帧一次降到 900 帧 56 次，p50 和主线程 CPU 跟着降了：和 main 的比值，p50 从 3.2 倍降到 2.4 倍，CPU 从 2.0 倍降到 1.6 倍。
+    - p99 和最大值基本没变（p99 仍是 main 的 2.8 倍，最大 4.5 ms）。56 次 configure 占 6% 的帧，比 1% 多，p99 落在这些帧上；每次 configure 本身还是那么贵。
+    - 动画几乎没变：一次收起或展开约 12 帧扫过整个侧栏宽度，每帧跨好几个台阶，900 帧里还有 299 次 configure。
+    - 【推断】要把 p99 和最大值降下来，拖动和动画期间就不能 configure。kelp-10 定了预留 drawable，复测见下面。
+  - 每个窗口多用的内存（只有 spinner、静止时，同一轮两边的中位数相减）：上方 +2.2 MiB，左侧栏 +6.4 MiB。上一轮是 +1.6、+6.3，差别在噪声以内。【推断】取整多出来的 drawable 约 0.5 MiB（左侧栏 448×1856 对 440×1800 px，3 个）。拖动时 chrome 层比 main 多约 13.8 MiB：侧栏拖到最宽 360 pt，drawable 也跟着变宽。
+    - main 这一轮又有 2 次多了约 23 MiB（动画组 191.2、192.5 MiB，第三次 168.7）。
+  - 拖动、动画期间预留 drawable 以后复测（【实测】2026-10-26，chrome 层 2db04802 对 main 0bbc9c44，同样的设置，左侧栏，每组 3 轮，每次 15 s，24 次一次都没作废）。每帧之后采一次 phys_footprint，报最大值。场景：
+    - 拖动、动画：和上面一样连着来。动画连着收起展开，两次之间不到 1 s，预留一直没结束。
+    - 一次一个手势：drag1 是按住拖 1 s 松手；slide1 是放一次收起或展开。每次之后停 1.5 s，过了缩的时间，每 15 s 里 7 次和 9–10 次。
+
+    | | main | chrome 层 |
+    |---|---|---|
+    | 拖动，每帧 p50 | 0.36 ms | 0.68 |
+    | 拖动，每帧 p99 | 1.38 | 2.11 |
+    | 拖动，每帧最大 | 1.79 | 2.87 |
+    | 拖动，900 帧里 configure | 0 | 0 |
+    | 拖动，主线程 CPU | 27.9 ms/s | 36.6 |
+    | 拖动，内存峰值 | 182.3 MiB（179.7–200.2） | 190.8（190.8–201.3） |
+    | 动画，每帧 p50 | 0.39 | 0.62 |
+    | 动画，每帧 p99 | 1.31 | 2.10 |
+    | 动画，每帧最大 | 1.94 | 2.90 |
+    | 动画，900 帧里 configure | 0 | 0 |
+    | 动画，主线程 CPU | 30.7 | 33.7 |
+    | 一次拖动，configure | 0 | 2（18 次里 15 次；3 次是 1） |
+    | 一次收起或展开，configure | 0 | 2（25 次全是） |
+    | 一次一个手势，每帧 p99（拖动 / 动画） | 1.29 / 0.70 | 2.49 / 3.31 |
+    | 一次一个手势，每帧最大（拖动 / 动画） | 1.83 / 2.07 | 6.39 / 4.92 |
+    | 超过 16.7 ms 的帧 | 0 | 0 |
+
+    - 连着拖、连着滑时不再 configure。和同一轮的 main 比，p99 从 2.8 倍降到 1.5–1.6 倍，最大值从 4.1–4.5 ms 降到 2.9 ms，主线程 CPU 从 1.6 倍降到 1.1–1.3 倍。
+    - 一次一个手势时，开始和结束各 configure 一次，那两帧还是贵。动画一次只有约 12 帧，2 帧 configure 占 1/6，p99 落在这些帧上，所以 p99 比连着滑时高。最大 6.4 ms，离 16.7 ms 还远。缩的那一帧本来不用画，所以 chrome 层每 15 s 多画 6–9 帧。
+    - 一次拖动只 configure 1 次的 3 回：【推断】松手时侧栏在 352 pt 以上，台阶的回差不让 832 px 缩（矩形加两个台阶已经超过 832），预留结束后不用缩。每个手势的宽度没记，没核对。
+    - 拖动、动画时还是比 main 慢，但已经不 configure 了：拖动时每帧 CPU 的 p99 是 1.68 对 1.38 ms，墙钟 2.11 ms 里还有约 0.4 ms 在等。【推断】CPU 多出来的是 chrome 层每帧多一次编码、提交和 present，等的可能是同步 present（矩形每帧都挪，同步期一直开着）。没查。
+    - 内存：两边都有双峰，main 3 次里 1 次多约 20 MiB（200.2），chrome 层也 1 次（201.3），所以只比中位数：拖动时峰值比 main 多约 8.5 MiB（上一轮按台阶跟着拖是 +13.8）。预留的 drawable 是 832×1856 px，2 到 3 个是 11.8–17.7 MiB，量到的比这个少。【未查】两边的双峰让这个差值不太可靠，要更多轮才能定。预留结束 1 s 后缩回台阶。
+  - 没量到的：WindowServer 多合成一层的开销（layer 不在屏上），要真窗口看。
+- **手动验收**（真窗口，由用户操作）：
+  1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位，侧栏的内容没有被压扁或拉宽。左侧栏、右侧栏各一次，快拖和慢拖各一次。侧栏右边、tab 条下面那一条透明的余量（最多 127 px，拖动和动画期间和之后 1 s 内更宽）看不出来，不挡网格。侧栏滑进滑出时 tab 条和网格的边对齐，不出现一帧的错位。
+  2. 改窗口大小（拖角、双击标题栏放大）：tab 条和网格一起动，不闪。
+  3. 把窗口拖到另一块 scale 不同的屏：tab 条的文字清楚，位置对。
+  4. 进出原生全屏：tab 条的位置对。
+  5. `background_opacity = 0.8`，`background_blur` 开着：tab 条底下的颜色和 main 一样（半透明的底色没有叠两遍变深），拖侧栏边缘时不露出没模糊的桌面。
+  6. 拖侧栏边缘、收起侧栏、在设置里换 tab 位置（上、左、右）时，tab 条不慢半拍"滑"过去（sublayer 的隐式动画关掉了）。
+  7. tab 条的颜色和 main 一样（sRGB），可以和 main 的截图比。
+  8. agent 在跑（spinner 在转）时终端里持续有输出：spinner 和输出都正常，tab 标题跟着程序改。
 
 ## 8. 第一版验收指标
 

@@ -84,7 +84,8 @@ impl Session {
                     let win = w.id;
                     #[cfg(feature = "frame-stats")]
                     self.stats.output(now);
-                    if self.redraw(win) {
+                    // 只画网格层：tab 上的状态、标题跟着变了时，paint_frame 按 tab_ui 补画 chrome 层。
+                    if self.redraw_layer(win, Layer::Grid) {
                         self.hold_wakeup(win, id, now);
                         held = true;
                     }
@@ -517,12 +518,24 @@ impl Session {
             match self.window_render_wake(win) {
                 Wake::At(t) => render = Some(render.map_or(t, |r: Instant| r.min(t))),
                 Wake::Now => {
-                    if let Some(w) = self.windows.view_mut(win)
-                        && w.retry.take_due(Instant::now())
-                    {
+                    // 失败帧的重试两层都画；不然是渲染器自己的钟到了（spinner 在哪层转就只画哪层）。
+                    let now = Instant::now();
+                    let Some(w) = self.windows.view_mut(win) else {
+                        continue;
+                    };
+                    let layers = if w.retry.take_due(now) {
                         w.frame_wanted.set(true);
-                    }
-                    self.redraw(win);
+                        Layers::BOTH
+                    } else {
+                        // 两层都没到时是空的，paint_frame 当成两层都画
+                        let due =
+                            |layer| w.renderer.next_wakeup_of(layer).is_some_and(|t| t <= now);
+                        Layers {
+                            grid: due(Layer::Grid),
+                            chrome: due(Layer::Chrome),
+                        }
+                    };
+                    w.request_layers(layers);
                 }
                 Wake::Wait => {}
             }
@@ -574,7 +587,7 @@ impl Session {
         // 时刻：重画（只改光标那一格、有闪烁字的那几行）。
         let expired = ws.scrollbar.expire(now);
         if expired || ws.blink_wake_at.is_some_and(|t| t <= now) {
-            self.redraw(win);
+            self.redraw_layer(win, Layer::Grid);
         }
         let blinking = self.active_pane(win).is_some_and(Pane::cursor_blinks);
         let Some(ws) = self.windows.get_mut(win) else {

@@ -27,14 +27,44 @@ use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
 #[cfg(target_os = "macos")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
 
+/// 一帧画在哪一层（[`Renderer::begin_frame_on`]）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// 整窗的那一层：网格、分隔线、滚动条这些
+    Grid,
+    /// tab 条和侧栏单独的一层（[`Renderer::add_chrome_layer`]），盖在网格层上面
+    Chrome,
+}
+
+/// chrome 层 drawable 的边长按这个台阶（物理像素）取整（[`chrome_side`]）
+const CHROME_STEP: u32 = 64;
+
+/// 预留结束以后 chrome 层的 drawable 再留这么久才缩（[`Renderer::set_chrome_rect_reserving`]）：
+/// 动画放完、拖动松手那一帧两层要对齐，不带 configure；连着收起再展开、松手又拖也不再扩缩
+const CHROME_HOLD: Duration = Duration::from_secs(1);
+
+/// chrome 层 drawable 的一边：`need`（矩形的边长）向上取整到 [`CHROME_STEP`] 的倍数。变窄时要比
+/// 现在窄过一整个台阶才缩，缩完留一个台阶的余量，在台阶边上来回拖时不反复 configure。`cur` 是现在的
+/// 边长，还没分配时是 0
+fn chrome_side(need: u32, cur: u32) -> u32 {
+    let want = need.max(1).div_ceil(CHROME_STEP) * CHROME_STEP;
+    if want > cur {
+        want
+    } else if want + 2 * CHROME_STEP <= cur {
+        want + CHROME_STEP
+    } else {
+        cur
+    }
+}
+
 /// 所有 `surface.configure` 都走这里：wgpu 每次 configure 都会把 layer 的 colorspace 改回 nil，
 /// 之后要重设（gpu/layer.rs）
 fn configure_surface(
     surface: &wgpu::Surface<'_>,
-    device: &wgpu::Device,
+    ctx: &GpuContext,
     config: &wgpu::SurfaceConfiguration,
 ) {
-    surface.configure(device, config);
+    ctx.configure(surface, config);
     #[cfg(target_os = "macos")]
     crate::gpu::layer::with_layer(surface, crate::gpu::layer::after_configure);
 }
@@ -78,9 +108,9 @@ pub struct RenderConfig {
     /// OSC 11 改过的 pane 底色）；程序用 SGR 设了背景的格子、文字、光标、选区和 UI 都不透明。
     /// 等于 1 时 surface 是 Opaque；小于 1 时换成非 Opaque 的 alpha mode，见 [`Renderer::set_background_opacity`]
     pub background_opacity: f32,
-    /// 宿主在 Metal 层下面垫了别的 view（玻璃侧栏，kelp-render.md §7.7）：不透明度是 1 时 surface 也
-    /// 不用 Opaque，要露出下面的地方用 [`Frame::clear_rect`] 挖成全透明。默认关，见
-    /// [`Renderer::set_see_through`]
+    /// 不透明度是 1 时 surface 也不用 Opaque。appcore 从透明回到不透明时用它撑一帧：先按不透明画，
+    /// 下一帧才切 Opaque（kelp-render.md §7.6）。要露出 layer 下面的地方用 [`Frame::clear_rect`]
+    /// 挖成全透明。默认关，见 [`Renderer::set_see_through`]
     pub see_through: bool,
 }
 
@@ -172,7 +202,8 @@ pub enum FrameOutcome {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     screen: [f32; 2],
-    _pad: [f32; 2],
+    /// 这张画布的左上角在窗口里的位置（物理像素）。UI 命令按窗口坐标记，shader 减掉它；网格层是 0
+    origin: [f32; 2],
 }
 
 enum Target {
@@ -183,6 +214,43 @@ enum Target {
     Offscreen {
         texture: wgpu::Texture,
     },
+}
+
+/// tab 条和侧栏单独画的那一层（[`Renderer::add_chrome_layer`]）。和网格层共用 device、管线、
+/// 字形图集和 UI 缓存，只有目标、全局参数和按目标走的状态（动画、退避、同步 present）是自己的
+struct ChromeCanvas {
+    target: Target,
+    /// app 最近一次给的位置（逻辑 pt，窗口坐标），scale 变了按它重算 `px`
+    rect: Rect,
+    /// app 最近一次给的预留宽度（逻辑 pt，[`Renderer::set_chrome_rect_reserving`]），0 是不预留
+    reserve: f32,
+    /// 预留期间和结束后 [`CHROME_HOLD`] 之内 drawable 只变大不变小，到这个时候为止。预留结束以后
+    /// 它也是 chrome 层的唤醒时间，到点那一帧缩回台阶
+    hold_until: Option<Instant>,
+    /// 对齐到物理像素的 [x, y, 宽, 高]。侧栏滑出窗口时 x 是负的，宽高不小于 0
+    px: [i32; 4],
+    /// drawable（离屏时是纹理）的宽高，按 [`chrome_side`] 取整，不小于 `px` 的宽高。比 `px` 多出来的
+    /// 右边和底边每帧清成全透明，什么都不画
+    drawable: (u32, u32),
+    /// 建好以后 drawable 改过几次大小（测试用，见 `chrome_resize_count`）
+    resizes: u32,
+    globals: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    anim_deadline: Option<Instant>,
+    backoff: Backoff,
+    present_sync: bool,
+    /// 窗口 surface 时挂在网格层上的 sublayer，drop 时摘掉
+    #[cfg(target_os = "macos")]
+    layer: Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ChromeCanvas {
+    fn drop(&mut self) {
+        if let Some(layer) = &self.layer {
+            crate::gpu::layer::remove_sublayer(layer);
+        }
+    }
 }
 
 /// 发渲染器 id 用（见 `Renderer::id`）。从 1 开始，0 留给还没画过的 PaneView。
@@ -247,6 +315,8 @@ pub struct Renderer {
     belt: wgpu::util::StagingBelt,
     /// 本帧 pane 底色矩形的 GPU 缓冲（`Frame::pane`），帧与帧之间复用
     fills: UiBuffer,
+    /// tab 条和侧栏单独的一层，没加时 app 把它们画在网格层里
+    chrome: Option<ChromeCanvas>,
     /// render-bench 的 GPU 计时和空槽对照（gpu_timing.rs）
     #[cfg(feature = "gpu-timing")]
     probe: crate::gpu_timing::Probe,
@@ -281,6 +351,7 @@ enum Draw {
 /// 一帧。见模块文档。
 pub struct Frame<'r> {
     r: &'r mut Renderer,
+    layer: Layer,
     encoder: Option<wgpu::CommandEncoder>,
     draws: Vec<Draw>,
     /// 第一个 pane 的默认背景；只有一个 pane 时用作清屏色
@@ -388,7 +459,7 @@ impl Renderer {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        configure_surface(&surface, &ctx.device, &config);
+        configure_surface(&surface, &ctx, &config);
         Self::build(
             ctx,
             Target::Surface { surface, config },
@@ -488,12 +559,7 @@ impl Renderer {
                 tex_entry(2),
             ],
         });
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let globals = globals_buffer(device);
         // group 1：每个 pane 自己的行槽表（§5.2）
         let row_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pane rows bgl"),
@@ -597,6 +663,7 @@ impl Renderer {
             image_pipeline,
             belt,
             fills: UiBuffer::default(),
+            chrome: None,
             #[cfg(feature = "gpu-timing")]
             probe: Default::default(),
             #[cfg(feature = "gpu-timing")]
@@ -636,11 +703,221 @@ impl Renderer {
     fn write_globals(&self) {
         let g = Globals {
             screen: [self.size.0.max(1) as f32, self.size.1.max(1) as f32],
-            _pad: [0.0; 2],
+            origin: [0.0; 2],
         };
         self.ctx
             .queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+    }
+
+    /// 加一层 chrome 画布，tab 条和侧栏画在它上面（kelp-render.md §7.8）。窗口 surface 时是挂在网格
+    /// layer 上的 CAMetalLayer sublayer（kelp.h 的 KELP_SURFACE_CA_METAL_LAYER 一节是和宿主的约定），
+    /// 离屏时是第二张纹理（[`Renderer::read_offscreen_of`]）。先用 [`Renderer::set_chrome_rect`] 摆好再画。
+    ///
+    /// 失败时（不是 Metal 的 layer、layer 不支持透明、已经加过）渲染器保持原样，app 照旧把 tab 条和
+    /// 侧栏画在网格层里。窗口 surface 时要在主线程调。
+    pub fn add_chrome_layer(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.chrome.is_none(), "chrome 层已经加过了");
+        let device = &self.ctx.device;
+        #[cfg(target_os = "macos")]
+        let mut layer = None;
+        let target = match &self.target {
+            Target::Offscreen { .. } => Target::Offscreen {
+                texture: Self::offscreen_texture(device, self.format, (1, 1)),
+            },
+            #[cfg(target_os = "macos")]
+            Target::Surface { surface, config } => {
+                let mut sub = None;
+                crate::gpu::layer::with_layer(surface, |l| {
+                    sub = Some(crate::gpu::layer::add_sublayer(l))
+                });
+                let sub = sub.context("surface 背后不是 CAMetalLayer")?;
+                let made = self.chrome_surface(&sub, config.desired_maximum_frame_latency);
+                if made.is_err() {
+                    crate::gpu::layer::remove_sublayer(&sub);
+                }
+                layer = Some(sub);
+                made?
+            }
+            #[cfg(not(target_os = "macos"))]
+            Target::Surface { .. } => anyhow::bail!("只有 macOS 有 chrome 层"),
+        };
+        let globals = globals_buffer(device);
+        let bind_group = Self::make_bind_group(device, &self.layout, &globals, &self.glyphs);
+        self.chrome = Some(ChromeCanvas {
+            target,
+            rect: Rect::default(),
+            reserve: 0.0,
+            hold_until: None,
+            px: [0; 4],
+            drawable: (0, 0),
+            resizes: 0,
+            globals,
+            bind_group,
+            anim_deadline: None,
+            backoff: Backoff::default(),
+            present_sync: false,
+            #[cfg(target_os = "macos")]
+            layer,
+        });
+        Ok(())
+    }
+
+    /// chrome 层的 wgpu surface：格式和网格层一样，总是非 Opaque（透明的地方露出网格层）
+    #[cfg(target_os = "macos")]
+    fn chrome_surface(
+        &self,
+        layer: &objc2_quartz_core::CAMetalLayer,
+        latency: u32,
+    ) -> anyhow::Result<Target> {
+        let ptr = layer as *const objc2_quartz_core::CAMetalLayer as *mut std::ffi::c_void;
+        // SAFETY: layer 是刚建的 CAMetalLayer，wgpu-hal 会 retain 它，ChromeCanvas 也拿着
+        let surface = unsafe {
+            self.ctx
+                .instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr))
+        }
+        .context("chrome 层 create_surface 失败")?;
+        let caps = surface.get_capabilities(&self.ctx.adapter);
+        let alpha_mode = transparent_alpha_mode(&caps.alpha_modes);
+        anyhow::ensure!(
+            alpha_mode != wgpu::CompositeAlphaMode::Opaque,
+            "chrome 层的 surface 不支持透明"
+        );
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.format,
+            width: 1,
+            height: 1,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: latency,
+            alpha_mode,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        configure_surface(&surface, &self.ctx, &config);
+        Ok(Target::Surface { surface, config })
+    }
+
+    /// 加了 chrome 层（[`Renderer::add_chrome_layer`]）
+    pub fn has_chrome_layer(&self) -> bool {
+        self.chrome.is_some()
+    }
+
+    /// chrome 层在窗口里的位置和大小（逻辑 pt），对齐到物理像素。位置或大小变了时（拖侧栏、侧栏
+    /// 动画、换 tab 位置、改窗口尺寸），接下来 [`crate::RESIZE_SYNC`] 里两层都在 Core Animation 事务
+    /// 里 present：同一次主线程调用里画的两层，和 sublayer 的新位置一起上屏，不会错开一帧。
+    /// 返回变没变（变了的话 chrome 层要重画）。没加 chrome 层时什么都不做
+    pub fn set_chrome_rect(&mut self, rect: Rect) -> bool {
+        self.set_chrome_rect_reserving(rect, 0.0, Instant::now())
+    }
+
+    /// 同 [`Renderer::set_chrome_rect`]，drawable 至少 `reserve`（逻辑 pt）宽：拖侧栏、侧栏滑动期间
+    /// app 按这段时间里 chrome 层最宽的时候预留，中途只挪位置、不 configure（kelp-render.md §7.8）。
+    /// 预留期间 drawable 只变大不变小。`reserve` 回到 0 以后再留 [`CHROME_HOLD`]，其间又有预留就
+    /// 接着留；到点时 `next_wakeup_of(Layer::Chrome)` 到期，那一帧摆放时缩回台阶
+    pub fn set_chrome_rect_reserving(&mut self, rect: Rect, reserve: f32, now: Instant) -> bool {
+        let Some(c) = &mut self.chrome else {
+            return false;
+        };
+        c.rect = rect;
+        c.reserve = if reserve.is_finite() {
+            reserve.max(0.0)
+        } else {
+            0.0
+        };
+        self.place_chrome(false, now)
+    }
+
+    /// chrome 层现在的 [x, y, 宽, 高]（物理像素，窗口坐标），没加时为 None（测试用）
+    #[doc(hidden)]
+    pub fn chrome_rect_px(&self) -> Option<[i32; 4]> {
+        self.chrome.as_ref().map(|c| c.px)
+    }
+
+    /// chrome 层 drawable 的宽高（物理像素，按台阶取整，[`chrome_side`]），没加时为 None（测试用）
+    #[doc(hidden)]
+    pub fn chrome_drawable_px(&self) -> Option<(u32, u32)> {
+        self.chrome.as_ref().map(|c| c.drawable)
+    }
+
+    /// 加了 chrome 层以后它的 drawable 改过几次大小（surface 时就是 configure 的次数），没加时为
+    /// None（测试用）
+    #[doc(hidden)]
+    pub fn chrome_resize_count(&self) -> Option<u32> {
+        self.chrome.as_ref().map(|c| c.resizes)
+    }
+
+    /// 按 `rect`、预留宽度和现在的 scale 摆 chrome 层；像素位置和 drawable 都没变、又不 `force` 时
+    /// 什么都不做。返回摆没摆（摆了的话两层都要重画）。
+    /// drawable 按台阶取整，跨过台阶（或 `force`）才改大小：拖侧栏、侧栏动画时矩形每帧都变，每次
+    /// configure 都要等 GPU 做完（§7.8）。sublayer 的 bounds 跟 drawable 一样大、左上角对齐矩形，
+    /// Core Animation 不缩放；多出来的部分是透明的。矩形整个在窗口外面时藏起来
+    fn place_chrome(&mut self, force: bool, now: Instant) -> bool {
+        let s = self.scale as f32;
+        let Some(c) = &mut self.chrome else {
+            return false;
+        };
+        let r = c.rect;
+        let edge = |v: f32| (v * s).round() as i32;
+        let (x0, y0) = (edge(r.x), edge(r.y));
+        let px = [
+            x0,
+            y0,
+            (edge(r.x + r.w) - x0).max(0),
+            (edge(r.y + r.h) - y0).max(0),
+        ];
+        if c.reserve > 0.0 {
+            c.hold_until = Some(now + CHROME_HOLD);
+        } else if c.hold_until.is_some_and(|t| t <= now) {
+            c.hold_until = None;
+        }
+        // 换了 scale（`force`）时从头取整：像素尺寸整个变了，旧的余量没意义
+        let cur = if force { (0, 0) } else { c.drawable };
+        let need = (px[2].max(edge(c.reserve)) as u32, px[3] as u32);
+        let mut size = (chrome_side(need.0, cur.0), chrome_side(need.1, cur.1));
+        if c.hold_until.is_some() {
+            size = (size.0.max(cur.0), size.1.max(cur.1));
+        }
+        if px == c.px && size == c.drawable && !force {
+            return false;
+        }
+        c.px = px;
+        if size != c.drawable || force {
+            c.drawable = size;
+            c.resizes += 1;
+            match &mut c.target {
+                Target::Surface { surface, config } => {
+                    config.width = size.0;
+                    config.height = size.1;
+                    configure_surface(surface, &self.ctx, config);
+                }
+                Target::Offscreen { texture } => {
+                    *texture = Self::offscreen_texture(&self.ctx.device, self.format, size);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(layer) = &c.layer {
+            let (win_w, win_h) = (self.size.0 as i32, self.size.1 as i32);
+            let inside = px[0] < win_w && px[0] + px[2] > 0 && px[1] < win_h && px[1] + px[3] > 0;
+            let shown = px[2] > 0 && px[3] > 0 && inside;
+            crate::gpu::layer::place_sublayer(
+                layer,
+                [px[0], px[1], size.0 as i32, size.1 as i32],
+                shown,
+                self.scale,
+            );
+        }
+        let g = Globals {
+            screen: [size.0 as f32, size.1 as f32],
+            origin: [px[0] as f32, px[1] as f32],
+        };
+        self.ctx
+            .queue
+            .write_buffer(&c.globals, 0, bytemuck::bytes_of(&g));
+        self.resize_sync_until = Some(Instant::now() + crate::RESIZE_SYNC);
+        true
     }
 
     pub fn cell_metrics(&self) -> CellMetrics {
@@ -751,9 +1028,10 @@ impl Renderer {
         self.sync_alpha_mode();
     }
 
-    /// 宿主在 Metal 层下面摆了跟着画面动的 view（玻璃侧栏滑动、拖宽时，kelp-render.md §7.7）：打开时
-    /// present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏。和改尺寸时的同步 present
-    /// 共用 `presentsWithTransaction`，两边都不要了才切回异步。下一帧生效
+    /// 宿主要求 present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏：给宿主在 Metal
+    /// 层旁边摆跟着画面动的 view 时用。以前的调用方是玻璃侧栏，删掉以后 app 里没有调用方了。和改
+    /// 尺寸、chrome 层挪位置时的同步 present 共用 `presentsWithTransaction`，都不要了才切回异步。
+    /// 下一帧生效
     pub fn set_present_with_transaction(&mut self, on: bool) {
         self.transaction_present = on;
     }
@@ -779,7 +1057,7 @@ impl Renderer {
             );
             if mode != config.alpha_mode {
                 config.alpha_mode = mode;
-                configure_surface(surface, &self.ctx.device, config);
+                configure_surface(surface, &self.ctx, config);
                 self.configures += 1;
             }
         }
@@ -815,7 +1093,7 @@ impl Renderer {
     }
 
     /// `see_through` 打开了，surface 也真的不是 Opaque（平台不支持透明时退回 Opaque，挖洞只会挖出
-    /// 黑色）。宿主按它决定挖不挖洞、垫不垫玻璃。离屏渲染器只看配置
+    /// 黑色）。宿主按它决定挖不挖洞。离屏渲染器只看配置
     pub fn see_through(&self) -> bool {
         self.cfg.see_through && self.shows_alpha()
     }
@@ -910,13 +1188,31 @@ impl Renderer {
     /// 只有 app 用 `set_occluded(true)` 告知窗口被遮挡期间返回 None，防止空转。GPU 设备丢了以后
     /// 也返回 None：帧都被跳过，spinner 的 deadline 不再前进，返回它会让 app 一直立刻重画、空转。
     pub fn next_wakeup(&self) -> Option<Instant> {
+        [Layer::Grid, Layer::Chrome]
+            .into_iter()
+            .filter_map(|layer| self.next_wakeup_of(layer))
+            .min()
+    }
+
+    /// 同 [`Renderer::next_wakeup`]，只看一层：spinner 只在 chrome 层转时，到点了只画 chrome 层。
+    /// 没加 chrome 层时 `Layer::Chrome` 是 None
+    pub fn next_wakeup_of(&self, layer: Layer) -> Option<Instant> {
         if self.hidden || self.ctx.health.is_lost() {
             return None;
         }
-        [self.anim_deadline, self.backoff.until]
-            .into_iter()
-            .flatten()
-            .min()
+        let (anim, backoff) = match layer {
+            Layer::Grid => (self.anim_deadline, self.backoff.until),
+            Layer::Chrome => {
+                let c = self.chrome.as_ref()?;
+                // 预留结束以后到点缩 drawable 的那一帧；预留期间 app 本来就在画
+                let shrink = c.hold_until.filter(|_| c.reserve == 0.0);
+                return [c.anim_deadline, c.backoff.until, shrink]
+                    .into_iter()
+                    .flatten()
+                    .min();
+            }
+        };
+        [anim, backoff].into_iter().flatten().min()
     }
 
     /// 测试用：光栅化 worker 手上的字形都画完了（结果可能还没被取走，下一帧才上传）。
@@ -939,7 +1235,7 @@ impl Renderer {
                 Target::Surface { surface, config } => {
                     config.width = size.0.max(1);
                     config.height = size.1.max(1);
-                    configure_surface(surface, &self.ctx.device, config);
+                    configure_surface(surface, &self.ctx, config);
                     self.configures += 1;
                     #[cfg(target_os = "macos")]
                     {
@@ -965,6 +1261,8 @@ impl Renderer {
         if scale != self.scale {
             let font = self.cfg.font.clone();
             self.reload_fonts(font, scale)?;
+            // kelp.h 的约定：sublayer 的 contentsScale 在宿主告诉我们 scale 的这次调用里改
+            self.place_chrome(true, Instant::now());
         }
         Ok(self.grid_size())
     }
@@ -1014,6 +1312,10 @@ impl Renderer {
         warm_ascii(&mut self.glyphs);
         self.bind_group =
             Self::make_bind_group(&self.ctx.device, &self.layout, &self.globals, &self.glyphs);
+        if let Some(c) = &mut self.chrome {
+            c.bind_group =
+                Self::make_bind_group(&self.ctx.device, &self.layout, &c.globals, &self.glyphs);
+        }
         self.generation += 1;
         Ok(())
     }
@@ -1039,9 +1341,24 @@ impl Renderer {
 
     /// 时钟由调用方传入，golden 测试用它固定 spinner 的相位
     pub fn begin_frame_at(&mut self, now: Instant) -> Frame<'_> {
+        self.begin_frame_on_at(Layer::Grid, now)
+    }
+
+    /// 在 `layer` 上画一帧。chrome 层只画 UI（[`Frame::ui`]），清成全透明再画，透明的地方露出
+    /// 网格层。没加 chrome 层时不能画 `Layer::Chrome`（panic）
+    pub fn begin_frame_on(&mut self, layer: Layer) -> Frame<'_> {
+        self.begin_frame_on_at(layer, Instant::now())
+    }
+
+    pub fn begin_frame_on_at(&mut self, layer: Layer, now: Instant) -> Frame<'_> {
+        assert!(
+            layer == Layer::Grid || self.chrome.is_some(),
+            "没加 chrome 层（add_chrome_layer）"
+        );
         if self.ctx.health.is_lost() {
             return Frame {
                 r: self,
+                layer,
                 encoder: None,
                 draws: Vec::new(),
                 first_bg: None,
@@ -1061,16 +1378,38 @@ impl Renderer {
         {
             self.resize_sync_until = None;
         }
+        // 两层一起开关：同步期里同一次主线程调用画的两层在同一个事务里上屏
         let sync = self.resize_sync_until.is_some() || self.transaction_present;
         #[cfg(target_os = "macos")]
-        if sync != self.present_sync
-            && let Target::Surface { surface, .. } = &self.target
         {
-            crate::gpu::layer::with_layer(surface, |l| crate::gpu::layer::set_resizing(l, sync));
+            let chrome = self
+                .chrome
+                .as_mut()
+                .map(|c| (&c.target, &mut c.present_sync));
+            for (target, on) in [(&self.target, &mut self.present_sync)]
+                .into_iter()
+                .chain(chrome)
+            {
+                if sync != *on
+                    && let Target::Surface { surface, .. } = target
+                {
+                    crate::gpu::layer::with_layer(surface, |l| {
+                        crate::gpu::layer::set_resizing(l, sync)
+                    });
+                }
+                *on = sync;
+            }
         }
-        self.present_sync = sync;
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.present_sync = sync;
+        }
         self.glyphs.begin_frame();
-        self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
+        // chrome 层不画图片：它的帧不算进图片缓存的帧数，不然 spinner 转着时网格层的图片会被当成
+        // 很久没用而淘汰
+        if layer == Layer::Grid {
+            self.images.begin_frame(&self.ctx.device, &self.ctx.queue);
+        }
         self.frame_no += 1;
         let encoder = self
             .ctx
@@ -1080,6 +1419,7 @@ impl Renderer {
             });
         Frame {
             r: self,
+            layer,
             encoder: Some(encoder),
             draws: Vec::new(),
             first_bg: None,
@@ -1101,16 +1441,29 @@ impl Renderer {
     /// 离屏模式下读回最近一帧，返回 RGBA8（测试和截图用）。GPU 60 s 内没交回结果时 panic，
     /// 免得测试 CPU 为 0 地一直挂着。
     pub fn read_offscreen(&self) -> Option<(u32, u32, Vec<u8>)> {
-        self.read_back(READBACK_TIMEOUT)
-            .unwrap_or_else(|ReadbackTimeout| {
-                panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成")
-            })
+        self.read_offscreen_of(Layer::Grid)
+    }
+
+    /// 同 [`Renderer::read_offscreen`]，读 `layer` 那一层。chrome 层读它的矩形
+    /// （[`Renderer::chrome_rect_px`]）那么大，从纹理左上角起，没加时为 None
+    pub fn read_offscreen_of(&self, layer: Layer) -> Option<(u32, u32, Vec<u8>)> {
+        let read = match layer {
+            Layer::Grid => self.read_texture(&self.target, None, READBACK_TIMEOUT),
+            Layer::Chrome => {
+                let c = self.chrome.as_ref()?;
+                let size = (c.px[2].max(1) as u32, c.px[3].max(1) as u32);
+                self.read_texture(&c.target, Some(size), READBACK_TIMEOUT)
+            }
+        };
+        read.unwrap_or_else(|ReadbackTimeout| {
+            panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成")
+        })
     }
 
     /// 同 [`Renderer::read_offscreen`]，最多等 `limit`：到时还没读回来（GPU 卡住）返回 None，不
     /// panic。拖动缩略图在后台线程上用。
     pub fn read_offscreen_within(&self, limit: Duration) -> Option<(u32, u32, Vec<u8>)> {
-        match self.read_back(limit) {
+        match self.read_texture(&self.target, None, limit) {
             Ok(None) => {
                 log::debug!("offscreen readback: no frame (device lost or not offscreen)");
                 None
@@ -1123,18 +1476,34 @@ impl Renderer {
         }
     }
 
-    /// 读回，最多等 `limit`。等法是轮询：map_async 的回调置位，这边 `poll(Poll)` 查一次、没好就睡
-    /// 1 ms。不用 `poll(Wait)`：【读源码，wgpu-core 30.0.1，kelp-b1】`Device::poll` 等待期间一直拿着
-    /// snatchable 的读锁（device/resource.rs:797），present 要写锁（present.rs:340、399），缩略图
-    /// 线程和窗口共用一个 device 时，主线程的 present 会被挡住整个等待。轮询每次只拿一下。
-    fn read_back(&self, limit: Duration) -> Result<Option<(u32, u32, Vec<u8>)>, ReadbackTimeout> {
-        let Target::Offscreen { texture } = &self.target else {
+    /// 读 chrome 层整张纹理（[`Renderer::chrome_drawable_px`] 那么大，包括矩形外面透明的部分），
+    /// 没加时为 None（测试用）
+    #[doc(hidden)]
+    pub fn read_chrome_drawable(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.read_texture(&self.chrome.as_ref()?.target, None, READBACK_TIMEOUT)
+            .unwrap_or_else(|ReadbackTimeout| {
+                panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成")
+            })
+    }
+
+    /// 读回离屏纹理左上角 `size` 那么大（None 是整张），最多等 `limit`。等法是轮询：map_async 的
+    /// 回调置位，这边 `poll(Poll)` 查一次、没好就睡 1 ms。不用 `poll(Wait)`：【读源码，wgpu-core
+    /// 30.0.1，kelp-b1】`Device::poll` 等待期间一直拿着 snatchable 的读锁（device/resource.rs:797），
+    /// present 要写锁（present.rs:340、399），缩略图线程和窗口共用一个 device 时，主线程的 present
+    /// 会被挡住整个等待。轮询每次只拿一下。
+    fn read_texture(
+        &self,
+        target: &Target,
+        size: Option<(u32, u32)>,
+        limit: Duration,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, ReadbackTimeout> {
+        let Target::Offscreen { texture } = target else {
             return Ok(None);
         };
         if self.ctx.health.is_lost() {
             return Ok(None);
         }
-        let (w, h) = (texture.width(), texture.height());
+        let (w, h) = size.unwrap_or((texture.width(), texture.height()));
         let bpr = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let device = &self.ctx.device;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1160,7 +1529,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.ctx.queue.submit([enc.finish()]);
+        self.ctx.submit([enc.finish()]);
         // 映射失败（设备丢了）时回调照样来，下面的 get_mapped_range 返回 Err，这里不用管。
         let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = mapped.clone();
@@ -1215,6 +1584,7 @@ impl Frame<'_> {
         snap: &mut RenderSnapshot,
         rect: Rect,
     ) -> PaneStats {
+        debug_assert_eq!(self.layer, Layer::Grid, "pane 只画在网格层");
         if self.lost {
             return PaneStats::default();
         }
@@ -1336,10 +1706,11 @@ impl Frame<'_> {
         stats
     }
 
-    /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的 view（玻璃侧栏）。
+    /// 把 `rect`（逻辑 pt）这块挖成全透明（0, 0, 0, 0），不混合，露出 Metal 层下面的东西。
     /// 按调用顺序和 pane、UI 排在一起，之后画的 UI 照常叠在上面。只在 `see_through` 或不透明度小于 1
     /// 时有用；surface 是 Opaque 时（包括平台不支持透明、退回 Opaque）什么也不做
     pub fn clear_rect(&mut self, rect: crate::ui::Rect) {
+        debug_assert_eq!(self.layer, Layer::Grid, "chrome 层本来就清成透明");
         if self.lost || !self.r.shows_alpha() {
             return;
         }
@@ -1429,48 +1800,77 @@ impl Frame<'_> {
     pub fn present(mut self) -> FrameOutcome {
         if self.lost {
             // 正常 present 才更新这两个时间，跳过的帧不清的话会一直停在过去
-            self.r.anim_deadline = None;
-            self.r.backoff.until = None;
+            match (self.layer, self.r.chrome.as_mut()) {
+                (Layer::Chrome, Some(c)) => {
+                    c.anim_deadline = None;
+                    c.backoff.until = None;
+                }
+                _ => {
+                    self.r.anim_deadline = None;
+                    self.r.backoff.until = None;
+                }
+            }
             return FrameOutcome::Skipped(SkipReason::DeviceLost);
         }
         let encoder = self.encoder.take().expect("present 只调用一次");
         let r = &mut *self.r;
         let mut encoder = encoder;
         r.finish_glyphs(&mut encoder);
-        let device = &r.ctx.device;
-        r.anim_deadline = self.animating.then(|| {
+        let anim_deadline = self.animating.then(|| {
             let step = Duration::from_secs_f64(1.0 / SPINNER_FPS as f64);
             let elapsed = self.now.saturating_duration_since(r.epoch);
             let n = (elapsed.as_secs_f64() / step.as_secs_f64()).floor() as u32 + 1;
             r.epoch + step * n
         });
-        // 只有一个 pane 时用它的背景（和以前一样）；多个 pane 时用主题背景，不随绘制顺序变，
-        // 分隔线下面和窗口边缘露出的也是主题色（orchestrator 定）。没有 pane 时沿用上一帧的
-        let clear = match (self.panes, self.first_bg) {
-            (1, Some(bg)) => bg,
-            (0, _) | (_, None) => r.last_clear,
-            _ => r.cfg.theme.terminal.bg,
-        };
-        r.last_clear = clear;
-        let fill_bg = clear;
         // 帧缓冲存预乘 alpha：默认背景透明时颜色也乘上 alpha（见 `transparent_alpha_mode`）
         let alpha = r.background_alpha() as f64;
-        let clear = wgpu::Color {
-            r: clear.r as f64 / 255.0 * alpha,
-            g: clear.g as f64 / 255.0 * alpha,
-            b: clear.b as f64 / 255.0 * alpha,
-            a: alpha,
+        let grid_size = r.target_size();
+        let fill_bg;
+        let clear;
+        let (target, backoff, bind_group, (tw, th)) = match self.layer {
+            Layer::Grid => {
+                r.anim_deadline = anim_deadline;
+                // 只有一个 pane 时用它的背景（和以前一样）；多个 pane 时用主题背景，不随绘制顺序变，
+                // 分隔线下面和窗口边缘露出的也是主题色（orchestrator 定）。没有 pane 时沿用上一帧的
+                let bg = match (self.panes, self.first_bg) {
+                    (1, Some(bg)) => bg,
+                    (0, _) | (_, None) => r.last_clear,
+                    _ => r.cfg.theme.terminal.bg,
+                };
+                r.last_clear = bg;
+                fill_bg = bg;
+                clear = wgpu::Color {
+                    r: bg.r as f64 / 255.0 * alpha,
+                    g: bg.g as f64 / 255.0 * alpha,
+                    b: bg.b as f64 / 255.0 * alpha,
+                    a: alpha,
+                };
+                (&mut r.target, &mut r.backoff, &r.bind_group, grid_size)
+            }
+            Layer::Chrome => {
+                let c = r.chrome.as_mut().expect("begin_frame_on 查过");
+                c.anim_deadline = anim_deadline;
+                // 清成全透明：Core Animation 把这一层叠在网格层上，预乘 alpha 的叠加满足结合律，
+                // 和在网格层里接着画结果一样
+                fill_bg = r.last_clear;
+                clear = wgpu::Color::TRANSPARENT;
+                let size = (c.px[2].max(1) as u32, c.px[3].max(1) as u32);
+                (&mut c.target, &mut c.backoff, &c.bind_group, size)
+            }
         };
+        let device = &r.ctx.device;
 
         // acquire 放在最后，CPU 的工作和等 drawable 重叠（§7.3）
-        let (frame, view) = match &r.target {
-            Target::Surface { .. } if !r.backoff.allow(self.now) => {
+        let (frame, view) = match target {
+            Target::Surface { .. } if !backoff.allow(self.now) => {
                 // 退避期内不去 acquire：每次超时会阻塞约 1 s（复查 #5）。用单独的原因，
                 // app 不要把它再算成一次失败，否则两层退避叠在一起
-                r.ctx.queue.submit([encoder.finish()]);
+                r.ctx.submit([encoder.finish()]);
                 return FrameOutcome::Skipped(SkipReason::Backoff);
             }
             Target::Surface { surface, config } => {
+                let configures = &mut r.configures;
+                let grid = self.layer == Layer::Grid;
                 let got = acquire_with_retry(
                     || match surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(t)
@@ -1480,8 +1880,10 @@ impl Frame<'_> {
                         _ => Acquired::Invalid,
                     },
                     || {
-                        configure_surface(surface, device, config);
-                        r.configures += 1;
+                        configure_surface(surface, &r.ctx, config);
+                        if grid {
+                            *configures += 1;
+                        }
                     },
                 );
                 match got {
@@ -1491,13 +1893,13 @@ impl Frame<'_> {
                     }
                     Err(reason) => {
                         // 字形上传已经录进 encoder，照样提交；快照在 pane() 里已经吸收了
-                        r.ctx.queue.submit([encoder.finish()]);
+                        r.ctx.submit([encoder.finish()]);
                         r.occluded = reason == SkipReason::Occluded;
                         // 遮挡时等 Occluded(false) 再画；超时或重新 configure 后仍失败：第一次请 app 再要一帧，
                         // 连续失败就退避，等 next_wakeup 给出的时间再试（审查 #6、复查 #5）
                         return match reason {
                             SkipReason::Occluded => FrameOutcome::Skipped(reason),
-                            _ if r.backoff.on_failure(self.now) => {
+                            _ if backoff.on_failure(self.now) => {
                                 FrameOutcome::NeedsRedraw(self.stats)
                             }
                             _ => FrameOutcome::Skipped(reason),
@@ -1508,7 +1910,7 @@ impl Frame<'_> {
             Target::Offscreen { texture } => (None, texture.create_view(&Default::default())),
         };
         r.occluded = false;
-        r.backoff.on_success();
+        backoff.on_success();
         let image_buffer = (!self.image_instances.is_empty()).then(|| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("image instances"),
@@ -1554,10 +1956,9 @@ impl Frame<'_> {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_bind_group(0, &r.bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             #[cfg(feature = "gpu-timing")]
             let segments = r.probe.segments;
-            let (tw, th) = r.target_size();
             for draw in &self.draws {
                 match draw {
                     Draw::Grid {
@@ -1648,7 +2049,7 @@ impl Frame<'_> {
         if let Some(t) = r.timing.as_mut() {
             t.recorded();
         }
-        r.ctx.queue.submit([encoder.finish()]);
+        r.ctx.submit([encoder.finish()]);
         if let Some(frame) = frame {
             r.ctx.queue.present(frame);
         }
@@ -1656,13 +2057,24 @@ impl Frame<'_> {
         let frame_no = r.frame_no;
         r.ui_caches
             .retain(|_, c| frame_no.saturating_sub(c.last_frame) < UI_CACHE_TTL);
-        r.images.end_frame();
+        if self.layer == Layer::Grid {
+            r.images.end_frame();
+        }
         if r.glyphs.has_backlog() || self.incomplete {
             FrameOutcome::NeedsRedraw(self.stats)
         } else {
             FrameOutcome::Presented(self.stats)
         }
     }
+}
+
+fn globals_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("globals"),
+        size: std::mem::size_of::<Globals>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 /// acquire 连续失败（超时、surface 失效）时的退避：第一次失败请 app 立刻重画，
@@ -1739,7 +2151,7 @@ impl Drop for Frame<'_> {
     fn drop(&mut self) {
         if let Some(mut encoder) = self.encoder.take() {
             self.r.finish_glyphs(&mut encoder);
-            self.r.ctx.queue.submit([encoder.finish()]);
+            self.r.ctx.submit([encoder.finish()]);
         }
     }
 }
@@ -1760,7 +2172,7 @@ impl Renderer {
     /// 上一次 `present` 的整帧 pass 在 GPU 上用的毫秒数（会等 GPU 做完）。
     pub fn last_pass_gpu_ms(&mut self) -> Option<f64> {
         let ctx = self.ctx.clone();
-        self.timing.as_mut()?.read(&ctx.device, &ctx.queue)
+        self.timing.as_mut()?.read(&ctx)
     }
 
     /// `compact` 时把网格换成挤掉空槽的一份（每帧新建缓冲，只看 GPU 时间时用）
@@ -1830,7 +2242,7 @@ mod tests {
         };
         assert_eq!(alpha_mode_for(0.9, false, &metal), want);
         assert_eq!(alpha_mode_for(0.0, false, &metal), want);
-        // 玻璃侧栏：不透明度是 1 也不能 Opaque
+        // see_through（§7.6 回到不透明的那一帧）：不透明度是 1 也不能 Opaque
         assert_eq!(alpha_mode_for(1.0, true, &metal), want);
         assert_eq!(alpha_mode_for(0.5, true, &metal), want);
         let both = [M::Opaque, M::PostMultiplied, M::PreMultiplied];
@@ -2068,6 +2480,33 @@ mod tests {
         assert_eq!(b.until, Some(t0 + Duration::from_secs(2)), "最多退避 2 s");
         b.on_success();
         assert!(b.allow(t0) && b.until.is_none());
+    }
+
+    /// 向上取整到 64 的倍数；变宽马上跟，变窄要窄过一整个台阶才缩，缩完留一个台阶
+    #[test]
+    fn chrome_drawables_grow_by_steps_and_shrink_late() {
+        assert_eq!(chrome_side(0, 0), 64);
+        assert_eq!(chrome_side(1, 0), 64);
+        assert_eq!(chrome_side(64, 0), 64);
+        assert_eq!(chrome_side(65, 0), 128);
+        assert_eq!(chrome_side(440, 0), 448);
+        // 变宽：跨过台阶才变，变成刚好够的台阶
+        assert_eq!(chrome_side(448, 448), 448);
+        assert_eq!(chrome_side(449, 448), 512);
+        assert_eq!(chrome_side(600, 448), 640);
+        // 变窄：在一个台阶以内不缩
+        assert_eq!(chrome_side(449, 512), 512);
+        assert_eq!(chrome_side(385, 512), 512);
+        // 窄过一整个台阶（512 的下一个台阶是 448，再窄过 448 的那一整段）：缩到刚好够的台阶再加一个
+        assert_eq!(chrome_side(384, 512), 448);
+        assert_eq!(chrome_side(383, 512), 448);
+        assert_eq!(chrome_side(100, 512), 192);
+        // 缩完以后在台阶边上来回（383、385）都不再变
+        for need in [383, 385, 383, 384, 321, 448] {
+            assert_eq!(chrome_side(need, 448), 448, "{need}");
+        }
+        assert_eq!(chrome_side(449, 448), 512);
+        assert_eq!(chrome_side(320, 448), 384);
     }
 
     #[test]
