@@ -192,6 +192,15 @@ pub enum WindowEffect {
         kind: Notice,
         title: String,
     },
+    /// 终端里的程序要发系统通知（OSC 9、777、99），已经过了 [`crate::term_notice`] 的判断。
+    /// 文字都清理过；`title` 不是空的，`subtitle`、`body` 可能是空的（kelp.h 的 TERM_NOTIFY）。
+    TermNotify {
+        tab: TabId,
+        title: String,
+        subtitle: String,
+        body: String,
+        silent: bool,
+    },
     /// 显示查找栏，或者换掉显示着的查找栏的文字（kelp.h 的 FIND_SHOW）。`focus`：输入框设成
     /// first responder 并全选；否则只换文字。查询串可能是密码，Debug 只给字节数。
     FindShow {
@@ -431,6 +440,21 @@ impl std::fmt::Debug for WindowEffect {
                 .field("tab", tab)
                 .field("kind", kind)
                 .field("title", &format_args!("<{} bytes>", title.len()))
+                .finish(),
+            // 程序给的文字和 tab 标题，可能带路径、命令行：只给字节数。
+            Self::TermNotify {
+                tab,
+                title,
+                subtitle,
+                body,
+                silent,
+            } => f
+                .debug_struct("TermNotify")
+                .field("tab", tab)
+                .field("title", &format_args!("<{} bytes>", title.len()))
+                .field("subtitle", &format_args!("<{} bytes>", subtitle.len()))
+                .field("body", &format_args!("<{} bytes>", body.len()))
+                .field("silent", silent)
                 .finish(),
         }
     }

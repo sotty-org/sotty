@@ -31,7 +31,7 @@ use log::{debug, error, warn};
 
 use crate::abi::{
     self, EffectData, KelpDragImage, KelpEffect, KelpInlineEdit, KelpPaneDrag, KelpRect,
-    KelpString, KelpTabDrag,
+    KelpString, KelpTabDrag, KelpTermNotify,
 };
 use crate::host::{FfiHost, FfiWaker, HostFns, assert_no_kernel_lock};
 use crate::menu;
@@ -834,6 +834,7 @@ struct Scratch {
     pane_drag: KelpPaneDrag,
     tab_drag: KelpTabDrag,
     drag_image: KelpDragImage,
+    term_notify: KelpTermNotify,
 }
 
 impl Default for Scratch {
@@ -873,12 +874,19 @@ impl Default for Scratch {
                 thumb_stride: 0,
                 kind: 0,
             },
+            term_notify: KelpTermNotify {
+                tab: 0,
+                title: KelpString::NULL,
+                subtitle: KelpString::NULL,
+                body: KelpString::NULL,
+                silent: false,
+            },
         }
     }
 }
 
-/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane、拖 tab、拖动图像的结构写进
-/// `scratch.inline_edit`、`scratch.pane_drag`、`scratch.tab_drag`、`scratch.drag_image`，数据借用它们
+/// 窗口效果的 C 形式。JSON 写进 `scratch.json`，就地改名、拖 pane、拖 tab、拖动图像、终端通知的结构
+/// 写进 `scratch` 里对应的那一项，数据借用它们
 /// （和效果自己的字符串、像素）。
 fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
     let mut d = EffectData::zeroed();
@@ -1075,6 +1083,31 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             };
             abi::EFFECT_AGENT_NOTIFY
         }
+        WindowEffect::TermNotify {
+            tab,
+            title,
+            subtitle,
+            body,
+            silent,
+        } => {
+            // 空的给 {NULL, 0}（kelp.h），不给空 String 的悬空指针。
+            let text = |s: &String| {
+                if s.is_empty() {
+                    KelpString::NULL
+                } else {
+                    KelpString::borrow(s.as_bytes())
+                }
+            };
+            scratch.term_notify = KelpTermNotify {
+                tab: tab.get(),
+                title: text(title),
+                subtitle: text(subtitle),
+                body: text(body),
+                silent: *silent,
+            };
+            d.term_notify = &scratch.term_notify;
+            abi::EFFECT_TERM_NOTIFY
+        }
     };
     (tag, d)
 }
@@ -1091,9 +1124,31 @@ mod tests {
         /// 收到的 AGENT_NOTIFY。
         static NOTICES: std::cell::RefCell<Vec<SeenNotice>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// 收到的 TERM_NOTIFY。
+        static TERM_NOTICES: std::cell::RefCell<Vec<SeenTermNotice>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     /// win_ud、tab、kind、标题。
     type SeenNotice = (usize, u64, u8, Vec<u8>);
+    /// win_ud、tab、标题、副标题、正文（NULL 是 None）、不出声。
+    type SeenTermNotice = (
+        usize,
+        u64,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        bool,
+    );
+
+    /// 效果里借来的字符串：NULL 是 None，长度一定是 0。
+    fn bytes(s: KelpString) -> Option<Vec<u8>> {
+        if s.ptr.is_null() {
+            assert_eq!(s.len, 0);
+            return None;
+        }
+        // SAFETY: 回调期间有效，长 len 字节。
+        Some(unsafe { std::slice::from_raw_parts(s.ptr, s.len) }.to_vec())
+    }
 
     unsafe extern "C" fn effect(_: *mut c_void, win_ud: *mut c_void, e: *const KelpEffect) -> bool {
         if let Some((app, id)) = NESTED.take() {
@@ -1110,6 +1165,19 @@ mod tests {
                 unsafe { std::slice::from_raw_parts(n.title.ptr, n.title.len) }.to_vec()
             };
             NOTICES.with_borrow_mut(|v| v.push((win_ud as usize, n.tab, n.kind, title)));
+        }
+        if e.tag == abi::EFFECT_TERM_NOTIFY {
+            // SAFETY: TERM_NOTIFY 填的是 term_notify，指着 scratch，回调期间有效。
+            let n = unsafe { *e.data.term_notify };
+            let seen = (
+                win_ud as usize,
+                n.tab,
+                bytes(n.title),
+                bytes(n.subtitle),
+                bytes(n.body),
+                n.silent,
+            );
+            TERM_NOTICES.with_borrow_mut(|v| v.push(seen));
         }
         true
     }
@@ -1211,6 +1279,52 @@ mod tests {
             [
                 (0x77, 5, abi::AGENT_NOTIFY_DONE, b"zsh".to_vec()),
                 (0x77, 6, abi::AGENT_NOTIFY_BLOCKED, Vec::new()),
+            ]
+        );
+    }
+
+    /// TERM_NOTIFY 经宿主的效果回调交出去：带着窗口的 win_ud、tab、三段文字和 silent；空的文字
+    /// 是 {NULL, 0}。
+    #[test]
+    fn term_notices_reach_the_host_with_their_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let id = WindowId(1);
+        app.windows.borrow_mut().push(WindowEntry {
+            id,
+            ud: 0x77 as *mut c_void,
+            scale: 2.0,
+            pointer: None,
+            ime_closed: false,
+            ime_dropped: 0,
+        });
+        TERM_NOTICES.take();
+        app.call_window(id, (), |s, _| {
+            let notice =
+                |tab, title: &str, subtitle: &str, body: &str, silent| WindowEffect::TermNotify {
+                    tab: TabId::from_raw(tab),
+                    title: title.into(),
+                    subtitle: subtitle.into(),
+                    body: body.into(),
+                    silent,
+                };
+            s.effects()
+                .push_window(id, notice(5, "Tests", "zsh", "All passed", true));
+            s.effects().push_window(id, notice(6, "zsh", "", "", false));
+        });
+        let text = |s: &str| Some(s.as_bytes().to_vec());
+        assert_eq!(
+            TERM_NOTICES.take(),
+            [
+                (
+                    0x77,
+                    5,
+                    text("Tests"),
+                    text("zsh"),
+                    text("All passed"),
+                    true
+                ),
+                (0x77, 6, text("zsh"), None, None, false),
             ]
         );
     }

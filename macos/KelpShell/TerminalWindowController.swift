@@ -499,6 +499,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             let notice = data.agent_notify
             runtime?.notifyAgent(
                 tab: notice.tab, kind: AgentNotice.Kind(notice.kind), title: Clipboard.string(notice.title))
+        case KELP_EFFECT_TERM_NOTIFY:
+            // 文字只在这次回调期间有效：先拷下来。是程序给的文字和 tab 标题，不写日志。
+            if let n = data.term_notify?.pointee {
+                runtime?.notifications.post(
+                    SystemNotice(
+                        tab: n.tab, title: Clipboard.string(n.title), subtitle: Clipboard.string(n.subtitle),
+                        body: Clipboard.string(n.body), silent: n.silent))
+            }
         default:
             return false
         }

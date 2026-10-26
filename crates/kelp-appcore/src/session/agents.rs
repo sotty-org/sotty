@@ -261,9 +261,6 @@ impl Session {
             self.dock_badge = label;
         }
         let notices = self.attention.update(&panes, self.app_active);
-        if notices.is_empty() {
-            return;
-        }
         // 一个 tab 最多发一条通知：几个 pane 同时有时 Blocked 优先。
         let mut notified: Vec<TabId> = Vec::new();
         for kind in [Notice::Blocked, Notice::Done] {
@@ -281,8 +278,79 @@ impl Session {
                     .push_window(win, WindowEffect::AgentNotify { tab, kind, title });
             }
         }
+        for &(pane, _) in &notices {
+            self.term_notices.agent_notified(pane, now);
+        }
         if notices.iter().any(|&(_, n)| n == Notice::Blocked) {
             self.effects.push_app(AppEffect::RequestAttention);
+        }
+        self.send_term_notices(&panes, &owners, &notified, now);
+    }
+
+    /// 程序要发的系统通知（OSC 9、777、99）：清理好排着，等 [`Session::sync_attention`] 判断。
+    pub(super) fn queue_term_notice(
+        &mut self,
+        pane: PaneId,
+        title: Option<&str>,
+        body: &str,
+        silent: bool,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.pending_term_notices.push(crate::term_notice::Notice {
+            pane,
+            title: title.and_then(crate::sanitize::notice_title),
+            body: crate::sanitize::notice_body(body),
+            silent,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let _ = (pane, title, body, silent);
+    }
+
+    /// 排着的终端通知交给 [`crate::term_notice`] 判断，要发的变成 TERM_NOTIFY。`panes`、`owners`
+    /// 同 [`Session::sync_attention`]；`notified` 是这一批发了 agent 通知的 tab。
+    #[cfg(target_os = "macos")]
+    fn send_term_notices(
+        &mut self,
+        panes: &[crate::attention::TabView<PaneId>],
+        owners: &[(WindowId, TabId)],
+        notified: &[TabId],
+        now: Instant,
+    ) {
+        let pending = std::mem::take(&mut self.pending_term_notices);
+        if pending.is_empty() {
+            return;
+        }
+        let owner = |pane: PaneId| {
+            let i = panes.iter().position(|p| p.tab == pane)?;
+            Some((panes[i].visible, owners[i]))
+        };
+        // pane 已经关了（不在任何窗口里）的也丢掉。
+        let send = self
+            .term_notices
+            .select(pending, self.app_active, now, |pane| {
+                owner(pane).is_none_or(|(visible, (_, tab))| visible || notified.contains(&tab))
+            });
+        for n in send {
+            let Some((_, (win, tab))) = owner(n.pane) else {
+                continue;
+            };
+            // 程序给了标题时副标题是 tab 标题，好知道是哪个 tab。
+            let tab_title = self.tab_title(tab);
+            let (title, subtitle) = match n.title {
+                Some(title) => (title, tab_title),
+                None if tab_title.is_empty() => ("Kelp".to_owned(), String::new()),
+                None => (tab_title, String::new()),
+            };
+            self.effects.push_window(
+                win,
+                WindowEffect::TermNotify {
+                    tab,
+                    title,
+                    subtitle,
+                    body: n.body,
+                    silent: n.silent,
+                },
+            );
         }
     }
 }

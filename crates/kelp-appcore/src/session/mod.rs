@@ -979,6 +979,11 @@ pub struct Session {
     attention: crate::attention::Attention<PaneId>,
     #[cfg(target_os = "macos")]
     dock_badge: Option<String>,
+    /// 程序要发的系统通知，清理过、还没判断发不发（`sync_attention` 取走），和限频的记录。
+    #[cfg(target_os = "macos")]
+    pending_term_notices: Vec<crate::term_notice::Notice<PaneId>>,
+    #[cfg(target_os = "macos")]
+    term_notices: crate::term_notice::TermNotices<PaneId>,
     /// 帧的统计（[`crate::frame_stats`]），和按时间表合成按键的一次性测量。
     #[cfg(feature = "frame-stats")]
     stats: crate::frame_stats::FrameStats,
@@ -1168,6 +1173,10 @@ impl Session {
             attention: Default::default(),
             #[cfg(target_os = "macos")]
             dock_badge: None,
+            #[cfg(target_os = "macos")]
+            pending_term_notices: Vec::new(),
+            #[cfg(target_os = "macos")]
+            term_notices: Default::default(),
             #[cfg(feature = "frame-stats")]
             stats: crate::frame_stats::FrameStats::new(),
             #[cfg(feature = "frame-stats")]

@@ -42,9 +42,17 @@ impl Session {
                         self.pane_agent_changed(id);
                     }
                 }
-                // 系统通知和响铃标记还没接（term-notify.md §8 的 C、D）。显式丢掉，不落到下面
-                // 那行 debug：程序狂响铃时每个 BEL 一行日志。
-                TermEvent::Notify { .. } | TermEvent::Bell => {}
+                // 程序要发系统通知：清理好排着，这一轮事件处理完由 `sync_attention` 判断发不发
+                // （term-notify.md §4）。
+                TermEvent::Notify {
+                    title,
+                    body,
+                    source: _,
+                    silent,
+                } => self.queue_term_notice(id, title.as_deref(), &body, silent),
+                // 响铃标记还没接（term-notify.md §8 的 D）。显式丢掉，不落到下面那行 debug：程序
+                // 狂响铃时每个 BEL 一行日志。
+                TermEvent::Bell => {}
                 // shell 重新显示提示符：前台的 agent 结束了，前台程序报的标题和进度也过时了。
                 TermEvent::PromptStart => {
                     let mut retitled = false;
