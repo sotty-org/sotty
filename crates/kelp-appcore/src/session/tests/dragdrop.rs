@@ -1692,6 +1692,25 @@ fn a_tab_drag_brings_its_thumbnail() {
     h.app.drag_end(WIN);
 }
 
+/// 拖改完尺寸还没补过的后台 tab：按下就切过去，切过去时按现在的布局补上，所以缩略图画的是新网格，
+/// 不按旧网格画。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_stale_tab_fits_before_its_thumbnail() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let [first, _] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None));
+    drain(&mut h.app, |_| {});
+    h.app.resized(WIN, (400, 250));
+    assert_eq!(ws(&h.app).stale_tabs, [first.tab]);
+    drag_first_tab(&mut h, first.tab);
+    let grid = h.app.windows.view(WIN).unwrap().grid.current();
+    assert_eq!(h.app.panes.get(first.pane).unwrap().size(), grid.clamped());
+    assert!(ws(&h.app).stale_tabs.is_empty());
+    thumbnail_idle(&mut h.app);
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+}
+
 /// 拖出时还没画好：BEGIN_TAB_DRAG 不带图、不等；画好以后给源窗口发一次 DRAG_IMAGE，种类和编号是
 /// 这个 tab。
 #[test]
