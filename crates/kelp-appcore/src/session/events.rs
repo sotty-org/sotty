@@ -395,13 +395,11 @@ impl Session {
         // 当场画一帧，不等下一轮 tick：渲染端在改尺寸后的一小段时间里同步 present
         // （kelp-render gpu/layer.rs），只有在这个事件里画，新的一帧才和窗口的尺寸变化
         // 落在同一个 Core Animation 事务里，拖动边缘时内容不会落后、抖动。render 开头
-        // 的 apply_pending_grid 让内核先 reflow、子进程收到新尺寸（行列数没变时
-        // Pane::resize 什么也不发），同时取走待处理的网格，tick 不会再为它
-        // 重画一次。这里也不调 grid_changed，免得再请求一帧。
+        // 的 apply_pending_grid 让活动 tab 的内核先 reflow、子进程收到新尺寸（行列数没变时
+        // Pane::resize 什么也不发；后台 tab 停下以后再补），同时取走待处理的网格，tick
+        // 不会再为它重画一次。这里也不调 grid_changed，免得再请求一帧。
         // 窗口被遮挡时不画（redraw() 也这样判断）：这时 acquire 可能一直等到超时
         // （每次约 1 s），只让内核 reflow、子进程拿到新尺寸。
-        // TODO: tab 很多、scrollback 很大时拖动可能卡：可以只同步 resize 活动 pane，
-        // 后台 pane 留到 tick。
         if self.windows.view(win).is_some_and(|w| w.occluded) {
             self.apply_pending_grid(win);
         } else {
@@ -514,6 +512,7 @@ impl Session {
             // 网格大小定下来以后：大小变了要整个重扫。
             self.sync_find(win);
         }
+        self.catch_up_tabs(now);
         // 各窗口的渲染各自定时，取最早的那个。
         let mut render = None;
         for win in wins {

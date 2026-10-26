@@ -104,6 +104,7 @@ impl Session {
                 w.autoscroll_at,
                 w.scrollbar.hide_at(),
                 w.blink_wake_at,
+                w.catch_up_at,
                 w.view.as_ref().and_then(|v| v.live_resize_check),
                 w.view
                     .as_ref()

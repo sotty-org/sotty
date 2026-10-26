@@ -411,12 +411,15 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 ### 4.2 resize 流程
 
 1. `WindowEvent::Resized(physical)` 时：先重配 surface（每次都要），重算 `cols × rows`。如果变化了，只把"待处理的网格尺寸"记下来。
-2. 在 `about_to_wait` 里**合并**本轮所有 resize（macOS 拖动窗口时会连续收到很多 `Resized`），然后对**这个窗口里的所有 tab** 依次：
+2. 在 `about_to_wait` 里**合并**本轮所有 resize（macOS 拖动窗口时会连续收到很多 `Resized`），然后对**活动 tab** 的每个 pane 依次（后台 tab 见下面的决策）：
    1. 加锁，`core.resize(cols, rows)`（内核 reflow），放锁；
    2. 发 `PtyMsg::Resize(PtySize { cols, rows, cell_w, cell_h })`，PTY 线程调用 `TIOCSWINSZ`，子进程收到 SIGWINCH。
 3. 顺序是"先 reflow 内核，再通知子进程"。这样子进程收到 SIGWINCH 后重画时，内核已经是新尺寸。
 
-【决策】**后台 tab 也立即 resize**，不等切过去再说。原因：后台 tab 里的 Claude Code 是按自己认为的尺寸画界面的，晚一点 resize 会导致切过去时先看到一帧错乱的画面，还会让 OSC 7501 状态的上下文对不上。代价是 N 个 tab 都要 reflow。【推断】reflow 成本和 scrollback 大小成正比，需要实测 10 个 tab、每个 1 万行的 resize 耗时。如果太慢，后台 tab 改成 100 ms 防抖。
+【决策，2026-10-26 改】**只当场 resize 活动 tab**（`Session::apply_pending_grid`）。后台 tab 记成落后：切过去时在画它、交给它按键之前补上；没切过去的，在停下 300 ms 没有新的 resize 以后，由 tick 每次补一个 pane，两次之间隔 16 ms，被遮挡、不在前台的窗口也补。原因：每个 pane 的 reflow 要在主线程持锁做，耗时和 scrollback 成正比（scrollback 上限要升到每个 pane 50 MiB），tab 多了拖动窗口的每一下都要把 N 个 tab 全 reflow 一遍（`kelp-vt-reflow.md` §7 第 5 条）。
+- 原来的决策是后台 tab 也立即 resize。理由是后台 tab 里的 Claude Code 这类 TUI 按自己认为的尺寸画界面，晚一点 resize，切过去时会先看到一帧错乱的画面，OSC 7501 状态的上下文也会对不上。
+- 现在的代价：只有改完尺寸 300 ms 内（加上补前面几个 pane 的时间）就切过去时才会遇到。这时里面的程序在切过去那一刻才收到 SIGWINCH，第一帧是内核 reflow 过的旧画面，等它重画以后才对。没切过去的程序晚 300 ms 左右收到新尺寸，拖动过程中只收一次 SIGWINCH，不是每一下都收。
+- 测量（frame-bench，改之前和改之后各跑 3 轮）见交审记录。
 
 ### 4.3 scale factor 变化
 

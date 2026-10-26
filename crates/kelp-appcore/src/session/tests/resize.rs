@@ -1,0 +1,129 @@
+//! 改窗口尺寸时只当场 resize 活动 tab：后台 tab 切过去时、画它之前补上，没切过去的停下
+//! `CATCH_UP_DELAY` 以后在 tick 里一次补一个 pane（`Session::apply_pending_grid`）。
+
+#![cfg(target_os = "macos")]
+
+use super::*;
+
+fn size_of(app: &Session, pane: PaneId) -> GridSize {
+    app.panes.get(pane).unwrap().size()
+}
+
+/// 后台 tab 不当场 resize；切过去时、画第一帧之前补上。
+#[test]
+fn a_background_tab_resizes_when_it_is_shown() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    assert_eq!(ws(&h.app).tabs.active(), Some(b.tab));
+    let before = size_of(&h.app, a.pane);
+    h.app.resized(WIN, (400, 250));
+    let after = size_of(&h.app, b.pane);
+    assert_ne!(after, before);
+    assert_eq!(size_of(&h.app, a.pane), before, "left for later");
+    assert_eq!(ws(&h.app).stale_tabs, [a.tab]);
+
+    // 还在拖：又改了一次，没切过去的照样落后，只记一次。
+    h.app.resized(WIN, (420, 260));
+    let after = size_of(&h.app, b.pane);
+    assert_eq!(ws(&h.app).stale_tabs, [a.tab]);
+    h.app.tab_select(WIN, a.tab);
+    assert_eq!(size_of(&h.app, a.pane), after, "before its first frame");
+    assert!(ws(&h.app).stale_tabs.is_empty());
+}
+
+/// 没切过去的：停下 `CATCH_UP_DELAY` 以后 tick 一次补一个 pane，隔 `CATCH_UP_STEP` 补下一个，
+/// 补完不再定时。
+#[test]
+fn background_panes_catch_up_one_per_tick() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let a2 = split_fake(&mut h.app, a.tab, "exec sleep 30");
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    let old = [size_of(&h.app, a.pane), size_of(&h.app, a2.pane)];
+    let moved = |app: &Session| {
+        [a.pane, a2.pane]
+            .iter()
+            .zip(old)
+            .filter(|&(&p, old)| size_of(app, p) != old)
+            .count()
+    };
+    let resized = Instant::now();
+    h.app.resized(WIN, (400, 250));
+    let due = ws(&h.app).catch_up_at.unwrap();
+    assert!(
+        due >= resized + CATCH_UP_DELAY,
+        "waits for the drag to settle"
+    );
+    assert!(h.app.timers().is_some_and(|t| t <= due));
+
+    h.app.tick(due - Duration::from_millis(1));
+    assert_eq!(moved(&h.app), 0, "still settling");
+    h.app.tick(due);
+    assert_eq!(moved(&h.app), 1, "one pane per tick");
+    h.app.tick(due);
+    assert_eq!(moved(&h.app), 1, "the next one waits a step");
+    h.app.tick(due + CATCH_UP_STEP);
+    assert_eq!(moved(&h.app), 2);
+    h.app.tick(due + CATCH_UP_STEP * 2);
+    assert!(ws(&h.app).stale_tabs.is_empty());
+    assert_eq!(ws(&h.app).catch_up_at, None, "nothing left to schedule");
+
+    // 补过的 tab 切过去不用再 resize。
+    let sizes = [size_of(&h.app, a.pane), size_of(&h.app, a2.pane)];
+    h.app.tab_select(WIN, a.tab);
+    assert_eq!([size_of(&h.app, a.pane), size_of(&h.app, a2.pane)], sizes);
+}
+
+/// 落后的后台 tab 挪到别的窗口：按那个窗口的尺寸排。
+#[test]
+fn a_moved_background_tab_fits_its_new_window() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.attach(WIN2, 0);
+    h.app.resized(WIN2, (1200, 900));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    h.app.resized(WIN, (400, 250));
+    assert_eq!(ws(&h.app).stale_tabs, [a.tab]);
+
+    h.app.move_tab(a.tab, WIN2, 0);
+    h.app.render(WIN2);
+    let grid = h.app.windows.view(WIN2).unwrap().grid.current();
+    assert_eq!(size_of(&h.app, a.pane), grid.clamped());
+    // 原来的窗口里不再补它。
+    h.app.tick(Instant::now() + CATCH_UP_DELAY);
+    assert!(ws(&h.app).stale_tabs.is_empty());
+}
+
+/// 改完尺寸立刻退出：要恢复的内容和后台 pane 的网格无关，不受影响。
+#[test]
+fn quitting_right_after_a_resize_saves_the_same_state() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    split_fake(&mut h.app, a.tab, "exec sleep 30");
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let before = h.app.restorable_state(WIN).unwrap();
+    h.app.resized(WIN, (400, 250));
+    assert_eq!(ws(&h.app).stale_tabs, [a.tab]);
+    assert_eq!(h.app.restorable_state(WIN).unwrap(), before);
+}
+
+/// tick 里应用待处理的网格：pane 的网格没变（只是区域挪了、布局重算）也重画一帧。
+#[test]
+fn a_pending_grid_redraws_even_when_no_pane_changes() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let pane = open_fake_tab(&mut h.app, "exec sleep 30", None).pane;
+    // 先对齐一次：直接开出来的 fake pane 的网格不一定和布局一样。
+    h.app.windows.view_mut(WIN).unwrap().grid.invalidate();
+    h.app.tick(Instant::now());
+    super::events::take_frames(&h.app);
+    h.app.tick(Instant::now());
+    assert_eq!(super::events::take_frames(&h.app), [], "idle");
+    let size = h.app.panes.get(pane).unwrap().size();
+    h.app.windows.view_mut(WIN).unwrap().grid.invalidate();
+    h.app.tick(Instant::now());
+    assert_eq!(h.app.panes.get(pane).unwrap().size(), size);
+    assert_eq!(super::events::take_frames(&h.app), [WIN]);
+}

@@ -19,10 +19,13 @@ impl Session {
         self.redraw(win);
     }
 
-    /// 把 `win` 待处理的网格应用到它的所有 pane：每个 tab 按自己的布局给每个 pane 算网格，先在
-    /// 锁内 reflow 内核，再通知子进程（§4.2）。后台 tab 也立即 resize，否则切过去时会先看到按
-    /// 旧尺寸画的一帧。放大的 tab 只 resize 放大的 pane，别的等还原后再改。返回是否
-    /// resize 了。
+    /// 把 `win` 待处理的网格应用到活动 tab：按它的布局给每个 pane 算网格，先在锁内 reflow 内核，
+    /// 再通知子进程（§4.2）。后台 tab 不当场 resize，记成落后（`WindowState::stale_tabs`）：拖动
+    /// 窗口时一个写满的 pane reflow 一次要几毫秒，后台 tab 多了每一下都卡。落后的 tab 在切过去时、
+    /// 画它之前补上（[`Session::fit_active`]），没切过去的在停下 [`CATCH_UP_DELAY`] 以后由 tick 一次
+    /// 补一个 pane（[`Session::catch_up_tabs`]），里面的程序晚一点收到 SIGWINCH。放大的 tab 只
+    /// resize 放大的 pane，别的等还原后再改。活动 tab 本来就落后（刚切过来）时也在这里补上。返回
+    /// 是否要重画。
     pub(super) fn apply_pending_grid(&mut self, win: WindowId) -> bool {
         let Some(ws) = self.windows.get_mut(win) else {
             return false;
@@ -30,31 +33,100 @@ impl Session {
         let Some(w) = ws.view.as_mut() else {
             return false;
         };
-        let Some(grid) = w.grid.take_pending() else {
+        let pending = w.grid.take_pending();
+        if let Some(grid) = pending {
+            debug!("grid resized to {}x{}", grid.cols, grid.rows);
+            // 活动 tab 也记进去，下面当场补上、删掉。
+            for tab in ws.tabs.iter() {
+                if !ws.stale_tabs.contains(&tab) {
+                    ws.stale_tabs.push(tab);
+                }
+            }
+            ws.catch_up_at = Some(Instant::now() + CATCH_UP_DELAY);
+        }
+        self.fit_active(win, pending.is_some()) || pending.is_some()
+    }
+
+    /// 活动 tab 落后了（`force` 时不管落没落后）：当场按现在的布局 resize 它的 pane。返回是否
+    /// resize 了。
+    pub(super) fn fit_active(&mut self, win: WindowId, force: bool) -> bool {
+        let Some(ws) = self.windows.get_mut(win) else {
             return false;
         };
-        debug!("grid resized to {}x{}", grid.cols, grid.rows);
-        let params = layout_params(w);
-        let mut layout = Layout::default();
-        let mut sizes = Vec::new();
-        for tab in ws.tabs.iter() {
-            let Some(tree) = self.panes.tree(tab) else {
-                continue;
-            };
-            tree.layout(&params, &mut layout);
-            sizes.extend(
-                layout
-                    .panes
-                    .iter()
-                    .map(|&(id, rect)| (id, w.renderer.grid_size_for(rect))),
-            );
+        let Some(tab) = ws.tabs.active() else {
+            return false;
+        };
+        let stale = ws.stale_tabs.iter().position(|&t| t == tab);
+        if let Some(i) = stale {
+            ws.stale_tabs.remove(i);
         }
-        for (id, size) in sizes {
-            if let Some(pane) = self.panes.get_mut(id) {
-                pane.resize(size);
+        if stale.is_none() && !force {
+            return false;
+        }
+        self.fit_tab(win, tab, usize::MAX).0 > 0
+    }
+
+    /// tick 里补落后的后台 tab：停下 [`CATCH_UP_DELAY`] 以后，所有窗口加起来每次只 resize 一个
+    /// pane，下一个隔 [`CATCH_UP_STEP`]。网格已经对上的 pane 不碰锁，直接跳过。窗口被遮挡、不在
+    /// 前台时照样补。
+    pub(super) fn catch_up_tabs(&mut self, now: Instant) {
+        for win in self.windows.ids() {
+            while let Some(ws) = self.windows.get_mut(win) {
+                if !ws.catch_up_at.is_some_and(|t| t <= now) {
+                    break;
+                }
+                let Some(&tab) = ws.stale_tabs.first() else {
+                    ws.catch_up_at = None;
+                    break;
+                };
+                if !ws.tabs.iter().any(|t| t == tab) {
+                    // 关掉了、挪走了。
+                    ws.stale_tabs.remove(0);
+                    continue;
+                }
+                let (resized, done) = self.fit_tab(win, tab, 1);
+                let Some(ws) = self.windows.get_mut(win) else {
+                    break;
+                };
+                if done {
+                    ws.stale_tabs.remove(0);
+                }
+                if resized > 0 {
+                    ws.catch_up_at = Some(now + CATCH_UP_STEP);
+                    return;
+                }
             }
         }
-        true
+    }
+
+    /// 按 `win` 现在的布局给 `tab` 的 pane 定网格，最多 resize `limit` 个。网格已经对的 pane 不碰
+    /// 锁。返回 resize 了几个、是不是都对上了。
+    fn fit_tab(&mut self, win: WindowId, tab: TabId, limit: usize) -> (usize, bool) {
+        let (Some(w), Some(tree)) = (self.windows.view(win), self.panes.tree(tab)) else {
+            return (0, true);
+        };
+        let mut layout = Layout::default();
+        tree.layout(&layout_params(w), &mut layout);
+        let sizes: Vec<(PaneId, GridSize)> = layout
+            .panes
+            .iter()
+            .map(|&(id, rect)| (id, w.renderer.grid_size_for(rect)))
+            .collect();
+        let mut resized = 0;
+        for (id, size) in sizes {
+            let Some(pane) = self.panes.get_mut(id) else {
+                continue;
+            };
+            if pane.size() == size.clamped() {
+                continue;
+            }
+            if resized == limit {
+                return (resized, false);
+            }
+            pane.resize(size);
+            resized += 1;
+        }
+        (resized, true)
     }
 
     pub(super) fn open_tab(&mut self, win: WindowId) {
@@ -774,6 +846,8 @@ impl Session {
             if let Some(pane) = self.active_pane(win) {
                 pane.focus(focused);
             }
+            // 改尺寸时它在后台：在画它、交给它按键之前按现在的布局补上。
+            self.fit_active(win, false);
         }
         self.mark_active_seen(win);
         self.update_title(win);

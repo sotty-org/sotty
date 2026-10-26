@@ -532,6 +532,11 @@ struct WindowState {
     restore: Option<crate::restore::SavedWindow>,
     /// 上次发 RESTORABLE_CHANGED 时要恢复的内容的摘要（[`Session::sync_restorable`]）。
     restorable_sent: Option<u64>,
+    /// 网格或布局变了以后还没按新布局 resize 的后台 tab，先落后的在前
+    /// （[`Session::apply_pending_grid`]）。
+    stale_tabs: Vec<TabId>,
+    /// 什么时候在 tick 里补下一个落后的 pane（[`Session::catch_up_tabs`]）。
+    catch_up_at: Option<Instant>,
     view: Option<View>,
 }
 
@@ -578,6 +583,8 @@ impl WindowState {
             find_grid: None,
             restore: None,
             restorable_sent: None,
+            stale_tabs: Vec::new(),
+            catch_up_at: None,
             view,
         }
     }
@@ -820,6 +827,13 @@ const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
 /// 唤醒闸最多拿多久（[`Session::hold_wakeup`]）。正常时下一个 vsync（120 Hz 8.3 ms、60 Hz
 /// 16.7 ms）就放；到这个时间还没画，就是前端不画了，放掉免得输出一直不唤醒。
 const WAKEUP_HOLD_MAX: Duration = Duration::from_millis(100);
+
+/// 改完尺寸停下这么久以后，才在 tick 里补落后的后台 tab（[`Session::catch_up_tabs`]）：拖着窗口
+/// 边缘时不补。
+const CATCH_UP_DELAY: Duration = Duration::from_millis(300);
+/// 补后台 tab 时两次之间隔这么久，每次只 resize 一个 pane：一个写满的 pane reflow 一次要几毫秒，
+/// 隔开了不挤掉画帧。
+const CATCH_UP_STEP: Duration = Duration::from_millis(16);
 
 /// 背景从透明回到不透明时，layer 和窗口晚一帧切成 opaque（[`Session::sync_background_opacity`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
