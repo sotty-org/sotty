@@ -151,11 +151,17 @@ pub struct DialogSpec {
 /// [`SheetSpec`]、[`Effect`] 的 Debug 经过这里，也不会带出原文。
 impl fmt::Debug for DialogSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            title,
+            body,
+            confirm_label,
+            cancel_label,
+        } = self;
         f.debug_struct("DialogSpec")
-            .field("title", &self.title)
-            .field("body", &format_args!("<{} bytes>", self.body.len()))
-            .field("confirm_label", &self.confirm_label)
-            .field("cancel_label", &self.cancel_label)
+            .field("title", title)
+            .field("body", &format_args!("<{} bytes>", body.len()))
+            .field("confirm_label", confirm_label)
+            .field("cancel_label", cancel_label)
             .finish()
     }
 }
@@ -753,6 +759,19 @@ mod tests {
         assert!(shown.contains("body: <21 bytes>"), "{shown}");
         assert!(shown.contains("Kelp noted something."), "{shown}");
         assert!(shown.contains("Config"), "{shown}");
+    }
+
+    /// 整串比对：多打一个字段、把正文换成原文都会挂。
+    #[test]
+    fn dialog_spec_debug_is_exact() {
+        let spec = DialogSpec {
+            body: "https://x/?t=1".to_owned(),
+            ..spec("Quit?")
+        };
+        assert_eq!(
+            format!("{spec:?}"),
+            r#"DialogSpec { title: "Quit?", body: <14 bytes>, confirm_label: "OK", cancel_label: "Cancel" }"#
+        );
     }
 
     #[test]

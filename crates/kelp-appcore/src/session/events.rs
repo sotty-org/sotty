@@ -37,7 +37,7 @@ impl Session {
                     if self
                         .panes
                         .get_mut(id)
-                        .is_some_and(|pane| pane.set_progress(state))
+                        .is_some_and(|pane| pane.set_progress(state, Instant::now()))
                     {
                         self.pane_agent_changed(id);
                     }

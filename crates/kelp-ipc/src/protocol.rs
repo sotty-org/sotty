@@ -33,8 +33,9 @@ impl Auth {
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { pane_id, token: _ } = self;
         f.debug_struct("Auth")
-            .field("pane_id", &self.pane_id)
+            .field("pane_id", pane_id)
             .field("token", &"<redacted>")
             .finish()
     }
@@ -200,7 +201,10 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
     let env: Envelope =
         serde_json::from_slice(line).map_err(|e| format!("invalid JSON-RPC: {}", reason(&e)))?;
     if env.jsonrpc != "2.0" {
-        return Err(format!("unsupported jsonrpc version {:?}", env.jsonrpc));
+        return Err(format!(
+            "unsupported jsonrpc version {}",
+            quoted(&env.jsonrpc)
+        ));
     }
     let version = env.params.get("v").and_then(Value::as_u64);
     let request = match env.method.as_str() {
@@ -210,13 +214,14 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
         method => {
             if version != Some(u64::from(PROTOCOL_VERSION)) {
                 return Err(format!(
-                    "unsupported protocol version {version:?} for {method}"
+                    "unsupported protocol version {version:?} for {}",
+                    quoted(method)
                 ));
             }
             match method {
                 METHOD_AGENT_EVENT => Request::AgentEvent(params(env.params)?),
                 METHOD_AGENT_REPORT => Request::AgentReport(params(env.params)?),
-                other => return Err(format!("unknown method {other:?}")),
+                other => return Err(format!("unknown method {}", quoted(other))),
             }
         }
     };
@@ -225,6 +230,21 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
         request,
     })
 }
+
+/// 对端发来的字符串写进错误信息（会进日志）时最多留 [`MAX_QUOTED`] 字节，超了截断并标出原长度：
+/// 不让一行日志被几百 KB 的垃圾撑满。
+fn quoted(s: &str) -> String {
+    if s.len() <= MAX_QUOTED {
+        return format!("{s:?}");
+    }
+    let end = (0..=MAX_QUOTED)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{:?}… ({} bytes)", &s[..end], s.len())
+}
+
+const MAX_QUOTED: usize = 64;
 
 fn params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(|e| format!("invalid params: {}", reason(&e)))
@@ -352,6 +372,40 @@ mod tests {
         assert!(!err.contains("424242"), "{err}");
     }
 
+    /// 版本号、方法名是对端随便发的：错误信息里最多留 64 字节，标出原长度。
+    #[test]
+    fn errors_quote_at_most_64_bytes() {
+        let line = |jsonrpc: &str, method: &str, v: bool| {
+            let params = if v {
+                serde_json::json!({ "v": PROTOCOL_VERSION })
+            } else {
+                serde_json::json!({})
+            };
+            let msg = serde_json::json!({ "jsonrpc": jsonrpc, "method": method, "params": params });
+            decode(msg.to_string().as_bytes()).err().unwrap()
+        };
+        let long = format!("{}{}", "a".repeat(63), "é".repeat(100));
+        let cut = format!("\"{}\"… (263 bytes)", "a".repeat(63));
+        assert_eq!(
+            line(&long, "x", true),
+            format!("unsupported jsonrpc version {cut}")
+        );
+        assert_eq!(line("2.0", &long, true), format!("unknown method {cut}"));
+        assert_eq!(
+            line("2.0", &long, false),
+            format!("unsupported protocol version None for {cut}")
+        );
+        let exact = "b".repeat(64);
+        assert_eq!(
+            line("2.0", &exact, true),
+            format!("unknown method \"{exact}\"")
+        );
+        assert_eq!(
+            line("1.0", "x", true),
+            "unsupported jsonrpc version \"1.0\""
+        );
+    }
+
     #[test]
     fn token_check_and_redacted_debug() {
         let a = auth();
@@ -360,6 +414,7 @@ mod tests {
         assert!(!a.verify("to"));
         assert!(!a.verify("tokk"));
         let debug = format!("{a:?}");
+        assert_eq!(debug, r#"Auth { pane_id: "pane", token: "<redacted>" }"#);
         assert!(debug.contains("pane"), "{debug}");
         assert!(!debug.contains("tok\""), "token leaked into Debug: {debug}");
         // 包含 Auth 的消息也一样。

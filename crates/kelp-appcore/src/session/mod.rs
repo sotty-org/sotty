@@ -1634,11 +1634,17 @@ struct TabShown {
 // 说明只给字节数：TabBarKey、NativeTabsKey 打印出来时不带原文。
 impl std::fmt::Debug for TabShown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            status,
+            exited,
+            bypass,
+            detail,
+        } = self;
         f.debug_struct("TabShown")
-            .field("status", &self.status)
-            .field("exited", &self.exited)
-            .field("bypass", &self.bypass)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .field("status", status)
+            .field("exited", exited)
+            .field("bypass", bypass)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
             .finish()
     }
 }

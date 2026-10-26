@@ -2812,7 +2812,8 @@ fn progress_shows_on_a_tab_without_an_agent() {
     );
 }
 
-/// 进度变了要一帧（tab 上的图标跟着变），一样的进度再来不要帧：程序每个百分比都报一次。
+/// tab 上显示的变了才要一帧：一样的进度再来、百分比变了、暂停（还是转圈）都不要帧，程序每个
+/// 百分比都报一次；有 agent 状态时进度怎么变都不要帧。
 #[test]
 fn progress_changes_ask_for_a_frame() {
     use kelp_core::ProgressState;
@@ -2842,4 +2843,29 @@ fn progress_changes_ask_for_a_frame() {
     wanted(&h.app);
     feed(&mut h.app, ProgressState::Clear);
     assert!(!wanted(&h.app), "cleared again");
+
+    feed(&mut h.app, ProgressState::Set(30));
+    assert!(wanted(&h.app), "started again");
+    h.app.render(WIN);
+    wanted(&h.app);
+    for state in [
+        ProgressState::Set(31),
+        ProgressState::Paused(Some(31)),
+        ProgressState::Indeterminate,
+    ] {
+        feed(&mut h.app, state);
+        assert!(!wanted(&h.app), "{state:?} still spins");
+    }
+    feed(&mut h.app, ProgressState::Error(None));
+    assert!(wanted(&h.app), "error");
+    h.app.render(WIN);
+    wanted(&h.app);
+
+    report(&mut h.app, tab.pane, kelp_agents::AgentState::Working);
+    h.app.render(WIN);
+    wanted(&h.app);
+    for state in [ProgressState::Set(5), ProgressState::Clear] {
+        feed(&mut h.app, state);
+        assert!(!wanted(&h.app), "{state:?} under an agent");
+    }
 }

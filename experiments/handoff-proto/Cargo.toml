@@ -1,0 +1,15 @@
+[package]
+name = "handoff-proto"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 独立的工程，不在 kelp 根 workspace 里。
+[workspace]
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = false
