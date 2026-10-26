@@ -615,7 +615,7 @@ pub enum FrameOutcome {
     2. 用系统的"数码测色计"取同一块颜色，选"以 sRGB 显示"，修改前、修改后各记一次读数；
     3. 预期修改后 #cd0000 那一块读数接近 205, 0, 0；
     4. 外接屏上再看一遍。
-- Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格贴左上角，剩下的像素用默认背景色（clear color）填。
+- Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格在 pane 里居中（拖动改尺寸期间停住的方向除外，见 §5），四周剩下的像素用默认背景色（clear color）填。
 - 拖动改尺寸的拉伸和抖动（用户在真实窗口里确认过"有些许拉伸、忽大忽小的抖动"）。原因【事实，读 wgpu-hal 30.0.1、raw-window-metal 1.1.0 源码】：
   - surface 背后的 CAMetalLayer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`。app 在 `Resized` 里立刻调 `renderer.resize`，但要等到 about_to_wait 或 RedrawRequested 才画帧，这段时间里旧尺寸的帧被拉伸到新的 bounds 上（拉伸）。
   - wgpu 默认在命令缓冲里异步 present，新帧和窗口尺寸变化不在同一个 Core Animation 事务里，内容跟窗口一前一后地跳（抖动）。

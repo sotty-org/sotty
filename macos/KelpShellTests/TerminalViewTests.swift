@@ -168,7 +168,7 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(seen, window.backingScaleFactor, "set before Rust is told")
     }
 
-    /// 拖窗口边缘的开始和结束交给 Rust（拖动期间网格贴左上角）。真的拖动要用户来做，这里直接调
+    /// 拖窗口边缘的开始和结束交给 Rust（拖动期间网格停在开始拖时的位置）。真的拖动要用户来做，这里直接调
     /// AppKit 会调的那两个方法。
     func testLiveResizeStartAndEndReachRust() {
         view.viewWillStartLiveResize()
