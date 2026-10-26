@@ -299,6 +299,11 @@ mod store {
         // 故意不实现 Default：每个进程一个，不想让 `..Default::default()` 之类的写法顺手多建一个。
         #[allow(clippy::new_without_default)]
         pub fn new() -> PasteStore {
+            // 单元测试不能清用户的 $TMPDIR/Kelp/paste：一律用 Session 自己的临时目录
+            // （session/mod.rs 的 TestRoot）或者 [`PasteStore::in_dir`]。
+            if cfg!(test) {
+                panic!("unit tests must not use the real paste directory; use PasteStore::in_dir");
+            }
             let (base, top) = default_location();
             Self::at(&base, &top, std::process::id())
         }
@@ -618,6 +623,13 @@ mod store {
         use super::*;
 
         const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really";
+
+        /// 只算路径、不碰文件，兜底没了这条也不会动用户的目录。
+        #[test]
+        #[should_panic(expected = "must not use the real paste directory")]
+        fn unit_tests_cannot_use_the_real_paste_directory() {
+            PasteStore::new();
+        }
 
         fn mode(path: &Path) -> u32 {
             fs::symlink_metadata(path).unwrap().mode() & 0o777
