@@ -140,4 +140,73 @@ impl Session {
         self.overrides.forget(tab);
         self.roots.forget(tab);
     }
+
+    /// 按看到的顺序选 tab（§9，⌘ 数字、Show Next Tab 这些）。侧栏分组时 `pick` 拿到看到的 tab
+    /// 和当前 tab 在其中的位置，返回要选的，None 就不动；不分组时照 `plain` 在 tab 列表上选。
+    pub(super) fn select_seen(
+        &mut self,
+        win: WindowId,
+        pick: impl FnOnce(&[TabId], Option<usize>) -> Option<TabId>,
+        plain: impl FnOnce(&mut TabList),
+    ) {
+        let Some(seen) = self.windows.get(win).and_then(WindowState::seen_tabs) else {
+            self.switch_tab(win, plain);
+            return;
+        };
+        let at = self
+            .active_tab(win)
+            .and_then(|active| seen.iter().position(|&t| t == active));
+        if let Some(id) = pick(&seen, at) {
+            self.switch_tab(win, |tabs| {
+                tabs.select(id);
+            });
+        }
+    }
+}
+
+/// 看到的 tab 里从当前位置 `at` 走 `delta` 步，到头绕回（Show Next Tab、Show Previous Tab）。
+pub(super) fn step_seen(seen: &[TabId], at: Option<usize>, delta: isize) -> Option<TabId> {
+    let len = seen.len() as isize;
+    let at = at? as isize;
+    seen.get((at + delta).rem_euclid(len.max(1)) as usize)
+        .copied()
+}
+
+impl WindowState {
+    /// 侧栏上看到的 tab，从上到下（§9）：按组排，收起的组里只剩当前 tab。没分组时为 None，看到的
+    /// 就是 tab 列表的顺序。按上一帧排好的组算，和画出来的一致。
+    pub(super) fn seen_tabs(&self) -> Option<Vec<TabId>> {
+        let rows = sidebar_rows(self.view.as_ref()?, &self.tabs)?;
+        Some(
+            rows.into_iter()
+                .filter_map(|r| match r {
+                    tabbar::Row::Tab(i) => self.tabs.get(i),
+                    tabbar::Row::Header(_) => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// `tab` 要离开 tab 列表（关掉、挪走、拖出窗口）以后选哪个：侧栏分组、它是当前 tab 时，是看到的
+    /// 下一个，没有就是上一个（§9）。别的情况为 None，由 tab 列表自己选（右边一个，没有就左边一个）。
+    pub(super) fn successor(&self, tab: TabId) -> Option<TabId> {
+        if self.tabs.active() != Some(tab) {
+            return None;
+        }
+        let seen = self.seen_tabs()?;
+        let at = seen.iter().position(|&t| t == tab)?;
+        let before = at.checked_sub(1).and_then(|i| seen.get(i));
+        seen.get(at + 1).or(before).copied()
+    }
+
+    /// `tab` 下面看到的 tab（侧栏的 Close Tabs Below）。没分组时是 tab 列表里它后面的。
+    pub(super) fn seen_after(&self, tab: TabId) -> Vec<TabId> {
+        match self.seen_tabs() {
+            Some(seen) => match seen.iter().position(|&t| t == tab) {
+                Some(at) => seen[at + 1..].to_vec(),
+                None => Vec::new(),
+            },
+            None => self.tabs.after(tab),
+        }
+    }
 }

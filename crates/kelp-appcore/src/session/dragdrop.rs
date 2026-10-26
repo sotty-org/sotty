@@ -527,7 +527,7 @@ impl Session {
 
     /// 拖动中在 tab 上按下、拖出了 tab 栏（[`crate::tabdrag::TabDrag::torn`]）：结束栏里的排序，
     /// 记下系统拖动，发 BEGIN_TAB_DRAG。tab 原位收起（只有它一个时画淡），源窗口切到相邻的 tab
-    /// （和关掉它时切到的一样：右边一个，没有就左边一个），直到 `drag_end`。没拖出来返回 false。
+    /// （和关掉它时切到的一样，[`WindowState::successor`]），直到 `drag_end`。没拖出来返回 false。
     pub(super) fn tear_tab(&mut self, win: WindowId) -> bool {
         let Some(ws) = self.windows.get_mut(win) else {
             return false;
@@ -550,10 +550,10 @@ impl Session {
         if let Some(w) = ws.view.as_mut() {
             w.tab_hover = None;
         }
-        let neighbor = if drag.from() + 1 < ws.tabs.len() {
-            Some(drag.from() + 1)
-        } else {
-            drag.from().checked_sub(1)
+        let neighbor = match ws.successor(tab) {
+            Some(next) => ws.tabs.iter().position(|t| t == next),
+            None if drag.from() + 1 < ws.tabs.len() => Some(drag.from() + 1),
+            None => drag.from().checked_sub(1),
         };
         let thumb = self.thumbs.take(Dragged::Tab(tab));
         self.start_system_drag(win, Dragged::Tab(tab));

@@ -451,7 +451,11 @@ impl Session {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
+        let next = ws.successor(id);
         ws.tabs.close(id);
+        if let Some(next) = next {
+            ws.tabs.select(next);
+        }
         let left = ws.tabs.len();
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         for pane in self.panes.remove_tab(id) {
@@ -595,7 +599,11 @@ impl Session {
             ws.split_drag = None;
             ws.scroll_seen = None;
         }
+        let next = ws.successor(tab);
         ws.tabs.close(tab);
+        if let Some(next) = next {
+            ws.tabs.select(next);
+        }
         let left = ws.tabs.len();
         Some((was_active, left))
     }

@@ -153,7 +153,7 @@ impl Session {
                         self.close_tabs(win, ids, crate::closing::CloseMany::Others);
                     }
                     Some(TabMenuAction::CloseAfter(tab)) => {
-                        let ids = ws.tabs.after(tab);
+                        let ids = ws.seen_after(tab);
                         let kind = if self.tabs_vertical(win) {
                             crate::closing::CloseMany::Below
                         } else {

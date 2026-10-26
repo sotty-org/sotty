@@ -930,6 +930,12 @@ impl CommandState for WindowCommands<'_> {
             .map_or(0, |w| w.tabs.len())
     }
 
+    fn shown_tab_count(&self) -> usize {
+        self.win
+            .and_then(|win| self.session.windows.get(win))
+            .map_or(0, |w| w.seen_tabs().map_or(w.tabs.len(), |seen| seen.len()))
+    }
+
     /// Copy 的菜单校验用，读内核，不像 `ViewText::has_selection` 那样读快照：⌘C 先过菜单校验，
     /// 快照里的选区截在视口里，选完再滚走的话 ⌘C 会被判成不能点、复制没反应。这比大量输出时
     /// 偶尔等几 ms 的锁更糟。
