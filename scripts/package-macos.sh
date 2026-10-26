@@ -2,7 +2,7 @@
 # 打包 Kelp.app：Swift 外壳（macos/Kelp.xcodeproj）的 Release 构建，链接 release 的 libkelp_ffi.a，
 # 带 `kelp` 命令行、shell integration 脚本（这两样由工程的 Run Script 放进去）和第三方许可全文；
 # 可执行文件都去掉符号表，dSYM 放在 Kelp.app 旁边。
-# 只做 ad-hoc 签名（不用证书、不公证），只打本机架构。
+# 默认 ad-hoc 签名；环境变量 KELP_SIGN_IDENTITY 给了证书时用它签（本机自用，不公证，docs/design/macos-shell.md §4.4）。只打本机架构。
 # 用法：scripts/package-macos.sh [输出目录]（-h 打印用法），默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
 set -eu
@@ -190,14 +190,27 @@ done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 
-# ad-hoc 签名。kelp-cli 和 framework 去了符号表、Resources 里加了许可，所以重签：由里到外，先签
-# kelp-cli（标识用固定的 bundle id 式名字）和 framework，再签整个包（不加 --deep）。不用证书，
-# 不是 Developer ID 签名，也不公证。
-# 【待 kelp-e2 核对】这里重签以后的签名和 Xcode 直接签的是否等价（entitlements、hardened runtime）。
-codesign --force --sign - --identifier com.hjdmlabs.kelp.cli "$cli"
-codesign --force --sign - "$app/Contents/Frameworks/KelpShell.framework"
-codesign --force --sign - "$app"
+# 签名。kelp-cli 和 framework 去了符号表、Resources 里加了许可，所以重签：由里到外，先签 kelp-cli
+# （标识用固定的 bundle id 式名字）和 framework，再签整个包（不加 --deep）。工程不开 hardened
+# runtime、没有 entitlements，重签和 Xcode 签的等价（【实测】两边 flags 都是 0x2(adhoc)，没有 runtime；
+# Xcode 签的 app 带一个空的 entitlements 字典，重签后没有，效果一样）。不公证。
+# 默认 ad-hoc（"-"）：系统给的权限（TCC）按 cdhash 认，每次重编都丢。KELP_SIGN_IDENTITY 给了钥匙串里
+# 的代码签名证书（名字或 SHA-1）时用它签，权限按 bundle id 加证书认，重编不丢；签完核对 designated
+# requirement 不是 cdhash，打印证书的 SHA-1；不连时间戳服务器（--timestamp=none）。
+identity=${KELP_SIGN_IDENTITY:--}
+sign() {
+    if [ "$identity" = - ]; then
+        codesign --force --sign - "$@"
+    else
+        codesign --force --sign "$identity" --timestamp=none "$@"
+    fi
+}
+sign --identifier com.hjdmlabs.kelp.cli "$cli"
+sign "$app/Contents/Frameworks/KelpShell.framework"
+sign "$app"
 codesign --verify --deep --strict "$app"
+[ "$identity" = - ] ||
+    scripts/check-signature.sh "$app" "$app/Contents/Frameworks/KelpShell.framework" "$cli"
 
 # 换上新包：先拷到输出目录里的隐藏目录（临时目录和输出目录可能不在同一个卷上），再改名。只有在
 # 这次拷贝的几秒内被 SIGKILL，才会在输出目录里留下 .Kelp.app.XXXXXX，可以直接删掉。

@@ -1037,6 +1037,41 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 
 以后上 Developer ID 和公证时，用 `xcodebuild archive` 加 `-exportArchive` 再加 `notarytool`。这是方案 (c) 选 Xcode 的一个理由。
 
+#### 本机自用的证书签名（KELP_SIGN_IDENTITY）
+
+开发者账号批下来之前，本机自用的包用钥匙串里的一张 Apple Development 证书来签，重新打包以后系统给的权限不丢。这些权限包括文件和文件夹、完全磁盘访问、通知等，都由 TCC 管。
+
+- **为什么 ad-hoc 会丢权限**：
+  - 【实测】ad-hoc 签名的 designated requirement 是 `cdhash H"…"`，也就是这次构建的代码哈希，每次重编都变。
+  - 【推断】TCC 授权时记下的是这条 requirement，所以重编以后新包对不上，权限就没了。
+  - 【推断】用证书签时，requirement 是 bundle id 加证书。只要还是同一个 bundle id、同一张证书，重编以后照样对得上。
+- **两个脚本**：都认环境变量 `KELP_SIGN_IDENTITY`，值是钥匙串里证书的名字或 SHA-1。
+  - `scripts/package-macos.sh`：设了就用它签 kelp-cli、KelpShell.framework 和整个包。kelp-cli 的标识照旧是 `com.hjdmlabs.kelp.cli`。不设或设成 `-` 时是 ad-hoc，和以前一样。
+  - `scripts/macos-dev.sh release`：设了就给 xcodebuild 传 `CODE_SIGN_IDENTITY`，产物是 `target/xcode/Release/Kelp.app`。不设时还是 ad-hoc，只有一处和以前不同，是有意改的：Run Script 签 kelp-cli 时也带上了 `--identifier com.hjdmlabs.kelp.cli`，以前的标识由文件名加二进制的 UUID 拼成，每次重编都变。debug 不认这个变量：debug 的 bundle id 是 `com.hjdmlabs.kelp.debug`，权限本来就和 release 分开。
+  - 签完都跑 `scripts/check-signature.sh`：
+    - 每个签过名的部分，designated requirement 都不能是 cdhash 形式，否则报错退出；
+    - 打印证书的 SHA-1，每次打包比一下，确认用的是同一张证书。
+  - 不连时间戳服务器（`--timestamp=none`）。不加 entitlements，也不开 hardened runtime。
+- **用哪种证书：Apple Development**。免费 Apple ID 的 Personal Team 就够，不用付费账号。
+  - 建证书（用户自己做一次）：Xcode › Settings › Accounts，登录 Apple ID，选 Personal Team，点 Manage Certificates，再点 + 选 Apple Development。
+  - 建好以后，`security find-identity -v -p codesigning` 里会出现 `Apple Development: <Apple ID 邮箱> (…)`。`KELP_SIGN_IDENTITY` 填 `"Apple Development"` 就行；有不止一张时填 SHA-1。
+  - 证书名里带 Apple ID 的邮箱，会写进签名，用 `codesign -dvv` 看得到。这样签的包只给自己用，不要分发。
+  - 团队号一般不用设。【实测，kelp-10，macOS 27.0.1】`macos-dev.sh release` 只给 `KELP_SIGN_IDENTITY` 就能编过，签名里的 TeamIdentifier 从证书的 OU 来；再加上 `DEVELOPMENT_TEAM`，结果完全一样，也不要求 provisioning profile。万一以后 xcodebuild 要团队号，设 `KELP_DEVELOPMENT_TEAM`（证书的 OU，10 位），脚本会传成 `DEVELOPMENT_TEAM`。`package-macos.sh` 直接调 codesign，用不上它。
+  - 【实测，kelp-10 和用户，macOS 27.0.1】Apple Development 证书按三处、--timestamp=none 签的包，装到 /Applications 能正常打开。designated requirement 是 identifier 加 `anchor apple generic` 加证书字段，不是 cdhash。`spctl -a` 照样判 rejected，但不影响打开。
+  - 不推荐自签证书：【实测】在钥匙串里设了信任也不行，装到 /Applications 打开时报"已损坏，无法打开"。包上有删不掉的 `com.apple.provenance`，`spctl --add` 从 macOS 15 起不再支持。
+- **第一次签名**：钥匙串会弹框问 codesign 能不能用这把私钥，选"始终允许"。之后再签不会再问。
+- **换证书以后**：从 ad-hoc 换到证书签名后，已经给过的权限要重新授一次，因为 requirement 变了。之后重编就不会再丢。
+- **放在固定位置**：建议把包放在固定位置，比如 `/Applications/Kelp.app`，每次覆盖。
+- **用法**：
+  - 编好直接装：`KELP_SIGN_IDENTITY="Apple Development" scripts/macos-dev.sh release --install`。
+    - 只有 release 能用。
+    - 装到 `/Applications/Kelp.app`。环境变量 `KELP_INSTALL_DIR` 可以换目录。
+    - 那里的 Kelp 正在运行时报错退出，请先退出它。脚本不替你结束进程。
+    - 装法是先拷到目标目录里的临时目录，`codesign --verify --deep --strict` 通过以后再换掉旧的。中途失败时旧的照常在。
+    - 装完打印装到哪里、版本号和证书的 SHA-1。没设 `KELP_SIGN_IDENTITY` 时照样装，但会提醒：ad-hoc 签名，重装以后权限会丢。
+  - 打包：`KELP_SIGN_IDENTITY="Apple Development" scripts/package-macos.sh`，然后用 `ditto` 把输出目录里的 Kelp.app 覆盖到 /Applications。
+  - 日常：`KELP_SIGN_IDENTITY="Apple Development" scripts/macos-dev.sh release --run`。
+
 ### 4.5 开发者日常
 
 - 【事实】现在是 `cargo run -p kelp-app --release`。
