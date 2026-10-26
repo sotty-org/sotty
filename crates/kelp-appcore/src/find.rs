@@ -306,6 +306,11 @@ pub struct FindState {
     dirty: bool,
     /// 上次报给查找栏的进度，变了才再报。
     sent: Option<Status>,
+    /// 在飞的增量重扫攒下的结果，扫完一起换进 `matches`（[`Staged`]）。
+    staged: Option<Staged>,
+    /// 测试用：调过几次 [`FindState::output`]。
+    #[cfg(test)]
+    pub outputs: u64,
 }
 
 impl Default for FindState {
@@ -334,8 +339,22 @@ impl Default for FindState {
             stepped: false,
             dirty: false,
             sent: None,
+            staged: None,
+            #[cfg(test)]
+            outputs: 0,
         }
     }
+}
+
+/// 增量重扫的结果先攒着，扫完再一起换掉旧的：中途不报一个变少了的计数（旧的活动区匹配已经丢了、
+/// 新的还没到），一直有输出时计数不来回跳。
+struct Staged {
+    /// 起点 `>=` 这一行的旧匹配作废（上次的 `live_from`）。
+    from: u64,
+    /// 这次的最老一行，起点更早的旧匹配修剪掉了。
+    first: u64,
+    live_from: u64,
+    matches: Vec<SearchMatch>,
 }
 
 /// [`FindState::reply`] 之后调用方要做的。
@@ -358,6 +377,12 @@ impl FindState {
         self.job.is_some()
     }
 
+    /// 测试用：起过几次任务。
+    #[cfg(test)]
+    pub fn jobs_begun(&self) -> u64 {
+        self.next_job - 1
+    }
+
     /// 起一次新任务：分配编号，换掉在飞的（它在下一块之前停）。`full` 为 true 时丢掉所有匹配，
     /// 从视口最后一行 `bottom` 起整个重扫。返回任务编号、扫哪里、还能找多少处。
     pub fn begin(&mut self, full: bool, bottom: u64) -> (u64, Arc<AtomicU64>, Scan, usize) {
@@ -365,19 +390,19 @@ impl FindState {
         self.next_job += 1;
         self.latest.store(id, Ordering::Relaxed);
         self.job = Some(id);
-        self.searching = true;
         self.dirty = false;
+        self.staged = None;
+        self.bottom = bottom;
         let scan = match (full, self.layout, self.live_from) {
             (false, Some(layout), Some(row)) => Scan::From {
                 row,
                 layout,
                 bottom,
             },
-            _ => {
-                self.bottom = bottom;
-                Scan::Full { bottom }
-            }
+            _ => Scan::Full { bottom },
         };
+        // 只有整个重扫算"还在扫"：增量重扫一直有输出时一直在发生，不能让 "+" 跟着闪。
+        self.searching = matches!(scan, Scan::Full { .. });
         if matches!(scan, Scan::Full { .. }) {
             self.clear_matches();
         }
@@ -390,12 +415,27 @@ impl FindState {
         )
     }
 
+    /// 换查询串或大小写开关：没变时返回 false，什么也不做。变了就停掉在飞的任务、清掉匹配，收起时
+    /// 记下的位置也不再用（那是旧查询串的匹配）。调用方接着整个重扫。
+    pub fn set_query(&mut self, text: &str, case_sensitive: bool) -> bool {
+        if self.query == text && self.case_sensitive == case_sensitive {
+            return false;
+        }
+        self.query = text.to_owned();
+        self.case_sensitive = case_sensitive;
+        self.remembered = None;
+        self.cancel();
+        self.clear_matches();
+        true
+    }
+
     /// 停掉在飞的任务（查找栏收起、查询串清空）。它之后交回来的都丢掉。
     pub fn cancel(&mut self) {
         self.latest.store(0, Ordering::Relaxed);
         self.job = None;
         self.searching = false;
         self.dirty = false;
+        self.staged = None;
     }
 
     /// 清掉匹配、当前项和布局（新的查询串、换了被查的 pane）。
@@ -407,10 +447,15 @@ impl FindState {
         self.live_from = None;
         self.capped = false;
         self.incremental = false;
+        self.staged = None;
     }
 
     /// 被查的 pane 有新输出。
     pub fn output(&mut self) {
+        #[cfg(test)]
+        {
+            self.outputs += 1;
+        }
         if self.wants_scan() {
             self.dirty = true;
         }
@@ -429,6 +474,7 @@ impl FindState {
         let mut applied = Applied::default();
         match reply {
             Reply::Begin { space, full, from } => {
+                self.layout = Some(space.layout);
                 if full {
                     // 整个重扫（新查询，或者增量重扫时发现布局变了）：旧的位置全部作废，按新查询的
                     // 规则选当前项。
@@ -437,21 +483,24 @@ impl FindState {
                     self.anchor = None;
                     self.capped = false;
                     self.incremental = false;
+                    self.searching = true;
+                    self.staged = None;
+                    self.live_from = Some(space.live_from);
+                    self.first = space.first;
                 } else {
-                    let before = self.current;
-                    self.matches
-                        .retain(|m| m.start.row >= space.first && m.start.row < from);
-                    if let Some(cur) = before
-                        && (cur.start.row < space.first || cur.start.row >= from)
-                    {
-                        self.current = None;
-                        self.anchor = Some(cur.start);
-                    }
                     self.incremental = true;
+                    self.staged = Some(Staged {
+                        from,
+                        first: space.first,
+                        live_from: space.live_from,
+                        matches: Vec::new(),
+                    });
                 }
-                self.layout = Some(space.layout);
-                self.live_from = Some(space.live_from);
-                self.first = space.first;
+            }
+            Reply::Chunk { matches, .. } if self.staged.is_some() => {
+                if let Some(staged) = &mut self.staged {
+                    staged.matches.extend(matches);
+                }
             }
             Reply::Chunk { up, mut matches } => {
                 let room = MAX_MATCHES.saturating_sub(self.matches.len());
@@ -481,6 +530,9 @@ impl FindState {
             Reply::End { capped } => {
                 self.job = None;
                 self.searching = false;
+                if let Some(staged) = self.staged.take() {
+                    self.commit(staged);
+                }
                 self.capped |= capped || self.matches.len() >= MAX_MATCHES;
                 if let Some(at) = self.anchor.take() {
                     self.current = self
@@ -494,18 +546,51 @@ impl FindState {
                     self.current = self.step_from_remembered(backward);
                     self.stepped = self.current.is_some();
                     applied.reveal = self.current.is_some();
+                } else if self.current.is_none() {
+                    // 增量重扫才找到第一处（查询串先到、输出后到）：照新查询的规则选，不滚过去。
+                    self.current = self.nearest();
                 }
                 applied.rescan = self.dirty && self.wants_scan();
             }
             Reply::Nothing => {
                 self.job = None;
                 self.searching = false;
+                self.staged = None;
                 self.deferred = None;
                 self.anchor = None;
                 applied.rescan = false;
             }
         }
         applied
+    }
+
+    /// 增量重扫扫完：丢掉作废的旧匹配，换进新的。当前项作废了就记下它的位置，扫完以后取同一个位置、
+    /// 后面最近的、前面最近的。
+    fn commit(&mut self, staged: Staged) {
+        let Staged {
+            from,
+            first,
+            live_from,
+            mut matches,
+        } = staged;
+        self.matches
+            .retain(|m| m.start.row >= first && m.start.row < from);
+        if let Some(cur) = self.current
+            && (cur.start.row < first || cur.start.row >= from)
+        {
+            self.current = None;
+            self.anchor = Some(cur.start);
+        }
+        let room = MAX_MATCHES.saturating_sub(self.matches.len());
+        if matches.len() > room {
+            // 新的都在旧的下面：留旧的那头，离已有的近。
+            matches.truncate(room);
+            self.capped = true;
+        }
+        // 留下来的起点都 `< from`，新的都 `>= from`：接在后面还是排好的。
+        self.matches.extend(matches);
+        self.live_from = Some(live_from);
+        self.first = first;
     }
 
     /// 关着时按 ⌘G、⇧⌘G 打开以后定当前项：记下的位置还有效就从它往后（往前）取，到头循环；
@@ -1038,11 +1123,6 @@ mod tests {
                 from: 40,
             },
         );
-        assert_eq!(
-            f.status().total,
-            1,
-            "dropped the pruned row 2 and the live row 42"
-        );
         let a = f.reply(
             id,
             Reply::Chunk {
@@ -1051,9 +1131,53 @@ mod tests {
             },
         );
         assert!(!a.reveal);
+        // 扫完以前进度不变：旧的留着，新的攒着；增量重扫不算"还在扫"。
+        let during = f.status();
+        assert_eq!((during.total, during.current), (3, Some(2)));
+        assert!(!during.searching);
         let a = f.reply(id, Reply::End { capped: false });
         assert!(!a.reveal);
+        // 修剪掉的第 2 行、作废的第 42 行没了，换进 43 和 60；当前项取 42 后面最近的。
+        assert_eq!(f.matches, [at(20, 0, 3), at(43, 1, 3), at(60, 0, 3)]);
         assert_eq!(f.current(), Some(at(43, 1, 3)));
+    }
+
+    /// 查询串先到、输出后到：整个扫描什么都没找到，增量重扫才找到。当前项照新查询的规则选（视口
+    /// 最后一行往上最近的），不滚过去。
+    #[test]
+    fn the_first_matches_from_a_rescan_pick_the_nearest_above() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 23);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 0, 1),
+                full: true,
+                from: 0,
+            },
+        );
+        f.reply(id, Reply::End { capped: false });
+        assert_eq!(f.current(), None);
+        f.output();
+        let (id, ..) = f.begin(false, 23);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 0, 40),
+                full: false,
+                from: 0,
+            },
+        );
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: false,
+                matches: vec![at(1, 0, 3), at(20, 0, 3), at(30, 0, 3)],
+            },
+        );
+        let a = f.reply(id, Reply::End { capped: false });
+        assert!(!a.reveal);
+        assert_eq!(f.current(), Some(at(20, 0, 3)));
     }
 
     /// 任务在飞时来了几次输出，只攒成一次：扫完以后再起一次增量重扫。

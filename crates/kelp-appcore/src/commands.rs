@@ -43,6 +43,13 @@ pub enum Action {
     Copy,
     Paste,
     SelectAll,
+    /// ⌘F：打开查找栏（开着时重新聚焦输入框）。
+    Find,
+    /// ⌘G、⇧⌘G：下一个、上一个匹配；查找栏关着时用记着的查询串打开再跳。
+    FindNext,
+    FindPrevious,
+    /// ⌘E：选区的第一行设成查询串。
+    UseSelectionForFind,
     /// 清掉提示符以上的内容（scrollback 和屏幕上提示符之前的行），kelp-core 的 `clear_to_start`。
     ClearToStart,
     ScrollPageUp,
@@ -152,6 +159,8 @@ pub enum When {
     CanOpenTab,
     /// 活动 tab 里有两个以上 pane。
     MultiplePanes,
+    /// 活动 pane 能查找（内核支持搜索）。
+    CanSearch,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
@@ -176,6 +185,10 @@ pub trait CommandState {
     fn text_editing_keys(&self) -> bool {
         true
     }
+    /// 活动 pane 能查找。
+    fn can_search(&self) -> bool {
+        false
+    }
 }
 
 impl When {
@@ -191,6 +204,7 @@ impl When {
             When::HasWindow => state.has_window(),
             When::CanOpenTab => state.can_open_tab(),
             When::MultiplePanes => state.pane_count() > 1,
+            When::CanSearch => state.can_search(),
         }
     }
 }
@@ -442,6 +456,51 @@ pub static COMMANDS: &[Command] = &[
             Some(M::Edit),
             &[ch("a", CMD)],
             &[ch("a", CTRL_SHIFT)],
+        ),
+    ),
+    // 查找（S1）。菜单写成 Shift 之后的大写 "G"，理由同 Split Down。其他平台的键以后再定。
+    after_separator(when(
+        When::CanSearch,
+        cmd(
+            A::Find,
+            "find",
+            "Find…",
+            Some(M::Edit),
+            &[ch("f", CMD)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::CanSearch,
+        cmd(
+            A::FindNext,
+            "find_next",
+            "Find Next",
+            Some(M::Edit),
+            &[ch("g", CMD)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::CanSearch,
+        cmd(
+            A::FindPrevious,
+            "find_previous",
+            "Find Previous",
+            Some(M::Edit),
+            &[ch("G", CMD_SHIFT)],
+            &[],
+        ),
+    )),
+    when(
+        When::HasSelection,
+        cmd(
+            A::UseSelectionForFind,
+            "use_selection_for_find",
+            "Use Selection for Find",
+            Some(M::Edit),
+            &[ch("e", CMD)],
+            &[],
         ),
     ),
     // Cmd+K 是 macOS 终端的惯例。其他平台的 Ctrl+K 是删到行尾，和复制粘贴一样加 Shift。
@@ -1239,9 +1298,42 @@ mod tests {
                 Some(Action::Paste),
                 Some(Action::SelectAll),
                 None,
+                Some(Action::Find),
+                Some(Action::FindNext),
+                Some(Action::FindPrevious),
+                Some(Action::UseSelectionForFind),
+                None,
                 Some(Action::ClearToStart)
             ]
         );
+    }
+
+    /// 查找：⌘F、⌘G、⇧⌘G（键盘路径大小写都认）、⌘E。前三个要活动 pane 能查找，⌘E 要有选区；
+    /// 下一个、上一个跟着自动重复。其他平台先不给键。
+    #[test]
+    fn find_shortcuts_and_conditions() {
+        let mac = Platform::Mac;
+        assert_eq!(lookup(mac, &ch("f"), CMD), Some(Action::Find));
+        assert_eq!(lookup(mac, &ch("g"), CMD), Some(Action::FindNext));
+        for key in ["G", "g"] {
+            assert_eq!(lookup(mac, &ch(key), CMD_SHIFT), Some(Action::FindPrevious));
+        }
+        assert_eq!(
+            lookup(mac, &ch("e"), CMD),
+            Some(Action::UseSelectionForFind)
+        );
+        assert_eq!(lookup(Platform::Other, &ch("f"), CTRL_SHIFT), None);
+        for action in [Action::Find, Action::FindNext, Action::FindPrevious] {
+            assert_eq!(command(action).unwrap().when, When::CanSearch);
+        }
+        assert_eq!(
+            command(Action::UseSelectionForFind).unwrap().when,
+            When::HasSelection
+        );
+        assert!(runs_on(Action::FindNext, true) && runs_on(Action::FindPrevious, true));
+        assert!(!runs_on(Action::Find, true));
+        // 没说能查找的状态（默认）不能查找。
+        assert!(!When::CanSearch.holds(&State(1, false)));
     }
 
     #[test]
@@ -1867,8 +1959,8 @@ mod tests {
             lookup(Platform::Mac, &ch("f"), mods),
             Some(Action::ToggleFullScreen)
         );
-        // Cmd+F 留给以后的查找。
-        assert_eq!(lookup(Platform::Mac, &ch("f"), CMD), None);
+        // Cmd+F 是查找。
+        assert_eq!(lookup(Platform::Mac, &ch("f"), CMD), Some(Action::Find));
         let spec = menu_bar();
         let view = spec.menus.iter().find(|m| m.title == "View").unwrap();
         let key = view

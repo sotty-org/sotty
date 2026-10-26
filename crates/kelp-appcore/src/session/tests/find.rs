@@ -1,0 +1,405 @@
+//! 查找栏（S1）的接线：命令、kelp.h 的 find_* 调用、后台扫描的结果和每轮 tick 的同步。内核是真的
+//! kelp-vt（fake 内核不支持搜索）。
+
+use super::events::{ChanWake, open_vt_tab};
+use super::*;
+use crate::find::Status;
+
+/// 查找栏收到的效果。
+#[derive(Default, Debug)]
+struct Bar {
+    /// FIND_SHOW：查询串的字节数和 focus。
+    shows: Vec<(usize, bool)>,
+    hides: usize,
+    statuses: Vec<Status>,
+    frames: Vec<Rect>,
+}
+
+impl Bar {
+    fn last(&self) -> Option<Status> {
+        self.statuses.last().copied()
+    }
+}
+
+/// 派发到现在为止的效果，收下查找栏的。
+fn take_bar(app: &mut Session, bar: &mut Bar) {
+    drain(app, |effect| match effect {
+        Effect::Window(WIN, WindowEffect::FindShow { query, focus, .. }) => {
+            bar.shows.push((query.len(), focus))
+        }
+        Effect::Window(WIN, WindowEffect::FindHide) => bar.hides += 1,
+        Effect::Window(WIN, WindowEffect::FindStatus(s)) => bar.statuses.push(s),
+        Effect::Window(WIN, WindowEffect::FindFrame(r)) => bar.frames.push(r),
+        _ => {}
+    });
+}
+
+/// 处理主线程队列、跑一次 tick、画一帧（放开唤醒闸），直到 `done` 成立（最多 10 s）。
+fn pump(
+    h: &mut Offscreen,
+    wakes: &mpsc::Receiver<()>,
+    bar: &mut Bar,
+    what: &str,
+    mut done: impl FnMut(&Session, &Bar) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        h.app.process_main_queue();
+        h.app.tick(Instant::now());
+        h.app.render(WIN);
+        take_bar(&mut h.app, bar);
+        if done(&h.app, bar) {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "timed out waiting until {what}: {bar:?}");
+        let _ = wakes.recv_timeout(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// 扫完了、找到 `total` 处。
+fn settled(total: u32) -> impl FnMut(&Session, &Bar) -> bool {
+    move |_, bar| bar.last().is_some_and(|s| !s.searching && s.total == total)
+}
+
+/// 一个 tab，内核是 kelp-vt，打出 `lines` 行 "needle"，然后不退出。
+fn needles(lines: usize) -> (Offscreen, mpsc::Receiver<()>, TabId) {
+    let (tx, wakes) = mpsc::channel();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+    let script =
+        format!("i=0; while [ $i -lt {lines} ]; do echo needle; i=$((i+1)); done; exec sleep 30");
+    let tab = open_vt_tab(&mut h.app, &script);
+    (h, wakes, tab)
+}
+
+/// ⌘F 打开（focus），同一次派发里接着报区域和进度；输入查询串以后扫出全部匹配，当前项是视口
+/// 最后一行往上最近的那处；上一个、下一个到头循环，每跳一步都报一次、带 stepped。
+#[test]
+#[cfg(target_os = "macos")]
+fn find_counts_matches_and_steps_around() {
+    let (mut h, wakes, tab) = needles(5);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.shows, [(0, true)]);
+    assert_eq!(bar.frames.len(), 1, "{bar:?}");
+    assert_eq!(
+        bar.last(),
+        Some(Status::default()),
+        "reported once on opening"
+    );
+
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "five needles", settled(5));
+    assert_eq!(bar.last().unwrap().current, Some(4));
+    assert!(bar.statuses.iter().all(|s| !s.stepped));
+
+    h.app.find_step(WIN, false);
+    pump(&mut h, &wakes, &mut bar, "a step", |_, b| {
+        b.last().unwrap().stepped
+    });
+    assert_eq!(bar.last().unwrap().current, Some(0), "wraps to the first");
+    h.app.find_step(WIN, true);
+    pump(&mut h, &wakes, &mut bar, "a step", |_, b| {
+        b.last().unwrap().stepped
+    });
+    assert_eq!(bar.last().unwrap().current, Some(4), "wraps to the last");
+    let n = bar.statuses.len();
+    h.app.find_step(WIN, true);
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.statuses.len(), n + 1, "one report per step");
+    assert_eq!(bar.last().unwrap().current, Some(3));
+
+    // ⌘F 开着时：重新聚焦，不重扫。
+    let jobs = ws(&h.app).find.jobs_begun();
+    h.app.perform(WIN, Action::Find);
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.shows.last(), Some(&(6, true)));
+    assert_eq!(ws(&h.app).find.jobs_begun(), jobs);
+    assert!(h.app.panes.focused(tab).is_some());
+}
+
+/// 关查找栏：发 FIND_HIDE，当前项设成选区（关了可以直接 ⌘C）；之后不再报进度和区域。查询串只含
+/// 空白时不设选区。
+#[test]
+#[cfg(target_os = "macos")]
+fn closing_selects_the_current_match() {
+    let (tx, wakes) = mpsc::channel();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+    let tab = open_vt_tab(
+        &mut h.app,
+        "for i in 1 2 3; do echo 'n eed le'; done; exec sleep 30",
+    );
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "eed", false);
+    pump(&mut h, &wakes, &mut bar, "three matches", settled(3));
+    h.app.find_close(WIN);
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 1);
+    let selected = |app: &Session| {
+        app.panes
+            .focused(tab)
+            .unwrap()
+            .core()
+            .lock()
+            .selection_text()
+    };
+    assert_eq!(selected(&h.app).as_deref(), Some("eed"));
+    let (statuses, frames) = (bar.statuses.len(), bar.frames.len());
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!((bar.statuses.len(), bar.frames.len()), (statuses, frames));
+
+    // 只含空白：原来的选区留着。
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, " ", false);
+    pump(&mut h, &wakes, &mut bar, "blank matches", settled(6));
+    h.app.find_close(WIN);
+    assert_eq!(selected(&h.app).as_deref(), Some("eed"));
+}
+
+/// 关着时按 ⌘G：用记着的查询串打开、整个重扫，扫完以后从关掉时的位置往后跳一步；⇧⌘G 往前。
+/// 没有查询串时 ⌘G 和 ⌘F 一样。
+#[test]
+#[cfg(target_os = "macos")]
+fn find_next_reopens_and_steps_from_where_it_closed() {
+    let (mut h, wakes, _) = needles(5);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::FindNext);
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.shows, [(0, true)], "no query: like Find");
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "five needles", settled(5));
+    h.app.find_step(WIN, true);
+    h.app.find_step(WIN, true);
+    pump(&mut h, &wakes, &mut bar, "two steps", |_, b| {
+        b.last().unwrap().current == Some(2)
+    });
+    h.app.find_close(WIN);
+
+    let jobs = ws(&h.app).find.jobs_begun();
+    h.app.perform(WIN, Action::FindNext);
+    pump(
+        &mut h,
+        &wakes,
+        &mut bar,
+        "the step after reopening",
+        |_, b| b.last().is_some_and(|s| s.stepped && !s.searching),
+    );
+    assert_eq!(bar.shows.last(), Some(&(6, true)));
+    assert_eq!(bar.last().unwrap().current, Some(3));
+    assert!(
+        ws(&h.app).find.jobs_begun() > jobs,
+        "rescanned on reopening"
+    );
+    h.app.find_close(WIN);
+    h.app.perform(WIN, Action::FindPrevious);
+    pump(&mut h, &wakes, &mut bar, "the step back", |_, b| {
+        b.last().is_some_and(|s| s.stepped && !s.searching)
+    });
+    assert_eq!(bar.last().unwrap().current, Some(2));
+}
+
+/// 切到不支持搜索的 pane（fake 内核）：收起查找栏，查询串留着；⌘F 在那里变灰、什么也不做。
+/// 切回来不自动打开。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_pane_without_search_hides_the_find_bar() {
+    let (mut h, wakes, tab) = needles(2);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "two needles", settled(2));
+    let fake = split_fake_to(&mut h.app, tab, "exec sleep 30", SplitDir::Down);
+    assert_eq!(h.app.panes.focused_id(tab), Some(fake.pane));
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 1);
+    assert_eq!(ws(&h.app).find.query, "needle");
+    let state = WindowCommands {
+        session: &h.app,
+        win: Some(WIN),
+    };
+    assert!(!commands::available(Action::Find, &state));
+    h.app.perform(WIN, Action::Find);
+    h.app.perform(WIN, Action::FindNext);
+    take_bar(&mut h.app, &mut bar);
+    assert!(bar.shows.len() == 1, "{bar:?}");
+
+    h.app.perform(WIN, Action::PrevPane);
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    assert!(!ws(&h.app).find.open);
+    let state = WindowCommands {
+        session: &h.app,
+        win: Some(WIN),
+    };
+    assert!(commands::available(Action::Find, &state));
+}
+
+/// 查找栏的区域：被查 pane 的矩形；两个以上 pane 时顶边让出控件的 24 pt。布局变了只报区域。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_find_frame_follows_the_pane_and_clears_its_handle() {
+    let (mut h, wakes, tab) = needles(1);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    let whole = h
+        .app
+        .active_layout(WIN)
+        .rect_of(h.app.panes.focused_id(tab).unwrap())
+        .unwrap();
+    assert_eq!(bar.frames, [whole]);
+
+    // 分出一个能搜的 pane：换了被查的 pane，区域重报、让出 24 pt，不重发 FIND_SHOW。
+    let b = split_vt(&mut h.app, tab, "echo needle; echo needle; exec sleep 30");
+    h.app.find_query(WIN, "needle", false);
+    pump(
+        &mut h,
+        &wakes,
+        &mut bar,
+        "two needles in the new pane",
+        settled(2),
+    );
+    let rb = h.app.active_layout(WIN).rect_of(b).unwrap();
+    assert_eq!(
+        bar.frames.last(),
+        Some(&Rect::new(rb.x, rb.y + 24.0, rb.w, rb.h - 24.0))
+    );
+    assert_eq!(bar.shows.len(), 1);
+    assert_eq!(ws(&h.app).find.pane, Some(b));
+}
+
+/// tail -f 那样一直有输出：每次唤醒最多重扫一次，没有任务在飞时才起；扫到的数跟着涨。
+#[test]
+#[cfg(target_os = "macos")]
+fn steady_output_rescans_at_most_once_per_wakeup() {
+    let (tx, wakes) = mpsc::channel();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+    open_vt_tab(
+        &mut h.app,
+        "i=0; while [ $i -lt 200 ]; do echo needle $i; i=$((i+1)); sleep 0.005; done; exec sleep 30",
+    );
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    let jobs = ws(&h.app).find.jobs_begun();
+    let outputs = ws(&h.app).find.outputs;
+    pump(&mut h, &wakes, &mut bar, "all 200 lines", settled(200));
+    let rescans = ws(&h.app).find.jobs_begun() - jobs;
+    let wakeups = ws(&h.app).find.outputs - outputs;
+    assert!(rescans >= 2, "rescanned as output came: {rescans}");
+    assert!(
+        rescans <= wakeups,
+        "{rescans} rescans for {wakeups} wakeups"
+    );
+    // 计数只增不减（增量重扫不清掉旧的匹配）。
+    let totals: Vec<u32> = bar.statuses.iter().map(|s| s.total).collect();
+    assert!(totals.windows(2).all(|w| w[0] <= w[1]), "{totals:?}");
+}
+
+/// ⌘E：选区的第一行设成查询串。关着时只记下，不打开；开着时换掉输入框的文字（不抢焦点）并重扫。
+#[test]
+#[cfg(target_os = "macos")]
+fn use_selection_for_find_takes_the_first_line() {
+    let (mut h, wakes, tab) = needles(3);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "three needles", settled(3));
+    h.app.find_close(WIN);
+    take_bar(&mut h.app, &mut bar);
+    // 关掉时设的选区是 "needle"，再往下扩一行。
+    {
+        let pane = h.app.panes.focused(tab).unwrap();
+        let mut core = pane.core().lock();
+        core.select(kelp_core::SelectOp::Start {
+            point: ViewPoint { row: 1, col: 1 },
+            kind: kelp_core::SelectionKind::Char,
+        });
+        core.select(kelp_core::SelectOp::Update {
+            point: ViewPoint { row: 2, col: 3 },
+        });
+    }
+    h.app.perform(WIN, Action::UseSelectionForFind);
+    take_bar(&mut h.app, &mut bar);
+    assert!(bar.shows.is_empty() || bar.shows.len() == 1, "{bar:?}");
+    let shows = bar.shows.len();
+    assert_eq!(ws(&h.app).find.query, "eedle");
+    assert!(!ws(&h.app).find.open);
+
+    h.app.perform(WIN, Action::Find);
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.shows.len(), shows + 1);
+    assert_eq!(bar.shows.last(), Some(&(5, true)));
+    {
+        let pane = h.app.panes.focused(tab).unwrap();
+        let mut core = pane.core().lock();
+        core.select(kelp_core::SelectOp::Start {
+            point: ViewPoint { row: 0, col: 0 },
+            kind: kelp_core::SelectionKind::Char,
+        });
+        core.select(kelp_core::SelectOp::Update {
+            point: ViewPoint { row: 0, col: 2 },
+        });
+    }
+    h.app.perform(WIN, Action::UseSelectionForFind);
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.shows.last(), Some(&(3, false)));
+    pump(&mut h, &wakes, &mut bar, "three nee", settled(3));
+}
+
+/// 查询串可能是密码：FIND_SHOW 的 Debug 只给字节数。
+#[test]
+fn find_show_debug_hides_the_query() {
+    let shown = format!(
+        "{:?}",
+        WindowEffect::FindShow {
+            query: "hunter2".into(),
+            case_sensitive: false,
+            focus: true,
+        }
+    );
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(shown.contains("<7 bytes>"), "{shown}");
+}
+
+/// 往下分出一个 pane，内核是 kelp-vt（同 [`open_vt_tab`]），焦点给它。
+fn split_vt(app: &mut Session, tab: TabId, script: &str) -> PaneId {
+    let grid = GRID;
+    let config = crate::setup::term_config(
+        grid,
+        Default::default(),
+        kelp_render::theme::Theme::dark().palette(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    let gate = WakeupGate::default();
+    let pane_id = app.panes.alloc();
+    let listener = ProxyListener {
+        pane: pane_id,
+        main_tx: app.main_tx.clone(),
+        gate: gate.clone(),
+    };
+    let options = SpawnOptions {
+        shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+        ptys: app.ptys.clone(),
+        ..Default::default()
+    };
+    let core = Box::new(kelp_vt::Terminal::new(config));
+    let pane = Pane::spawn(core, grid, options, gate, listener).unwrap();
+    let params = app.windows.view(WIN).map(layout_params).unwrap();
+    let previous = app.panes.focused_id(tab);
+    assert!(app.panes.split(tab, SplitDir::Down, pane_id, &params));
+    app.panes.insert(pane_id, pane);
+    app.pane_focus_changed(tab, previous);
+    app.panes_relaid(WIN);
+    pane_id
+}

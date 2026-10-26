@@ -128,6 +128,8 @@ pub struct Pane {
     pub probe_pending: bool,
     /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
     pub composing: bool,
+    /// 内核支持搜索（[`kelp_core::TerminalCore::search_space`]），创建时问一次。
+    searchable: bool,
 }
 
 impl Pane {
@@ -168,6 +170,9 @@ impl Pane {
             }
         };
 
+        let searchable = core
+            .search_space(&kelp_core::SearchQuery::new(" ", false))
+            .is_some();
         let core: SharedCore = Arc::new(FairMutex::new(core));
         let (sender, _thread) = pty_io::spawn_tracked(pty, core.clone(), listener, true, &ptys)?;
         // 不 join：PTY 线程退出前要 drop Pty（会阻塞 wait 子进程），让它自己结束。
@@ -201,6 +206,7 @@ impl Pane {
             last_probe: None,
             probe_pending: false,
             composing: false,
+            searchable,
         })
     }
 
@@ -268,6 +274,11 @@ impl Pane {
 
     pub fn core(&self) -> &SharedCore {
         &self.core
+    }
+
+    /// 能不能在这个 pane 里查找（内核支持搜索）。
+    pub fn searchable(&self) -> bool {
+        self.searchable
     }
 
     /// 换调色板（主题或明暗变了）。内核可能因此产生应答（开了 mode 2031 时的 997 通知），

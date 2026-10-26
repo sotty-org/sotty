@@ -77,7 +77,7 @@ fn agent_wakes_are_kept_even_without_animation() {
 }
 
 /// 主线程队列来了消息就通知测试（代替事件循环）。
-pub(super) struct ChanWake(mpsc::Sender<()>);
+pub(super) struct ChanWake(pub(super) mpsc::Sender<()>);
 
 impl Waker for ChanWake {
     fn wake(&self) {
