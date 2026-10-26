@@ -79,6 +79,8 @@ impl<K> Default for TermNotices<K> {
 impl<K: Copy + Eq + Hash> TermNotices<K> {
     /// `pane` 这时发了一条 agent 通知。
     pub fn agent_notified(&mut self, pane: K, now: Instant) {
+        // 一直没有终端通知时 `select` 不会跑，在这里也清一次，关掉的 pane 不会一直留着。
+        self.forget_old(now);
         self.agent.insert(pane, now);
     }
 
@@ -297,6 +299,12 @@ mod tests {
             sent(&mut t, vec![notice(1, None, "c")], now + PANE_GAP),
             [1]
         );
+        // 间隔从上一条算，不从第一条算。
+        let later = now + PANE_GAP + Duration::from_secs(1);
+        assert_eq!(
+            sent(&mut t, vec![notice(1, None, "d")], later),
+            [] as [u32; 0]
+        );
     }
 
     #[test]
@@ -350,6 +358,16 @@ mod tests {
         sent(&mut t, vec![], now + REPEAT_WINDOW);
         assert!(t.agent.is_empty());
         assert!(t.sent.is_empty());
+    }
+
+    /// 一直没有终端通知（`select` 不跑）时，记 agent 通知也会扔掉过时的记录。
+    #[test]
+    fn agent_notices_alone_forget_old_records() {
+        let mut t = TermNotices::default();
+        let now = Instant::now();
+        t.agent_notified(1, now);
+        t.agent_notified(2, now + AGENT_QUIET);
+        assert_eq!(t.agent.keys().collect::<Vec<_>>(), [&2]);
     }
 
     #[test]
