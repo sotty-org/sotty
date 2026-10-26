@@ -889,7 +889,8 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - 新窗口建渲染器时撞上：surface 一次都没配好，之后每次取 drawable 都在 wgpu 里 panic（"Surface is not configured for presentation"，不受 Log 策略管）。10 帧里 10 帧 panic，改一次大小以后恢复。【读源码】发布构建里 kelp-ffi 的入口 `catch_unwind`，记一条 "panicked" 日志，进程不崩；debug 构建不拦，panic 穿过 extern "C" 会 abort。
     - 【推断】main 上的 surface 只在改窗口大小、换 scale、不透明度跨过 1、建新窗口、取 drawable 失败重配时 configure，缩略图线程只在拖 tab、拖 pane 过了门槛后画最多 200 ms。正常操作里两者很难赶到一起，用户基本碰不上。
   - 修法：`GpuContext::submit` 和 `GpuContext::configure` 用同一把锁，渲染器的提交和 configure 都走它们。configure 本来就要等 GPU 做完，锁只多等别的线程一次提交。
-  - 测试 `surface_layer.rs` 的 `resizing_while_another_thread_draws_on_the_same_gpu`：另一个线程在同一个 context 上一直画，主线程改 300 次 chrome 层和网格层的大小。改之前 3/3 失败，改之后 15/15 通过；去掉 configure 或 submit 任一边的锁都失败。
+  - 测试 `surface_layer.rs` 的 `resizing_while_another_thread_draws_on_the_same_gpu`：另一个线程在同一个 context 上一直画、每帧读回（拖动缩略图就是这样），主线程改 300 次 chrome 层和网格层的大小。改之前 3/3 失败，改之后 15/15 通过；去掉 configure 或 submit 任一边的锁都失败，读回的提交不走锁时 5/5 失败。
+  - 离屏读回（`read_texture`）带等待上限：测试、截图等 60 s 后 panic，`read_offscreen_within` 到时返回 None（拖动缩略图用）。两层都走这一个函数，提交也走 `GpuContext::submit`。
 - **每帧画哪几层**（appcore `paint_frame`，请求记在 `View::layers_wanted`）：
   - 只要网格层：PTY 输出（`Wakeup`）、光标和字的闪烁、滚动条消失。
   - 只要 chrome 层：tick 时 chrome 层的 spinner 到点。
@@ -913,7 +914,7 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - `a_chrome_layer_partly_left_of_the_window_composites_in_place`：矩形 x 是负的（[-121, 0, 301, 360] px），两层叠出来和一层里画的逐像素比。
     - 没加 chrome 层时不能在 chrome 层上画。
   - kelp-render `renderer.rs` 的 `chrome_drawables_grow_by_steps_and_shrink_late`：取整和回差的边界值。
-  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽为 0 时藏起来、x 是负的时照样摆、整个在窗口左边或右边外面时藏起来、drop 后摘掉。
+  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽或高为 0 时藏起来（不在窗口边上也藏）、x 是负的时照样摆、整个在窗口左边或右边外面时藏起来、drop 后摘掉。
   - kelp-render `image.rs` 的 `chrome_frames_do_not_age_grid_images`。
   - kelp-appcore `session/tests/layers.rs`：只画一层的每条路径都有一个测试，另一层该画的时候也有测试（标题变了、挪了位置、spinner 到点、别的请求）。还有两条用离屏渲染器读像素：有 chrome 层时网格层上没有 tab 条；加不上 chrome 层时 tab 条画在网格层上，每帧都画网格层。
   - kelp-appcore `the_canvas_covers_everything_the_tab_bar_draws`：各种布局下单独画 tab_ui，canvas 外面的像素都是清屏色。
@@ -929,6 +930,7 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
   - kelp-appcore 15 个全被抓到：输出和闪烁走两层都画的 `redraw`、tick 时网格层总当成到点、不看 tab_ui 的版本、不记 `chrome_drawn`、挪了位置不画网格层、到点的 spinner 不补画、canvas 不算开关和加号、不加 chrome 层、不设 chrome 层的矩形、两层时 tab_ui 也画在网格层、单层时 tab_ui 不画、没说哪层时什么都不画、tick 不管重试、单层时不画网格层、请求互相覆盖。
   - 按台阶取整（2026-10-26）11 个全被抓到：不取整、变窄没有回差、缩完不留余量、从不缩（这 4 个单元测试和集成测试各自都抓到）、每次摆放都改大小、globals 的 screen 用矩形的大小（内容被压扁）、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、换 scale 不从头取整、读回不裁成矩形、高度不取整。原来的离屏纹理不改大小、surface 不重配、不读 `geometryFlipped`、宽为 0 不藏 4 个按新代码重做，也都被抓到。
   - 预留 drawable（2026-10-26）18 个全被抓到：结束后不留、留的时候又预留不续、到点晚一刻才算到、留的时候也缩、不设缩的唤醒、预留期间也报唤醒、不看预留的宽度、x 不许是负的、在窗口外面也显示、提前返回时不看 drawable 的大小、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、读回不裁成矩形；appcore 不给预留、拖动不算侧栏最宽能拖到的宽度、拖动按现在的宽度算、动画不预留、动画按收起后的宽度算。
+  - 合 main 132ab18b 以后（2026-10-26）把上面还适用的 64 个按合并后的代码重做：61 个直接被抓到；"宽或高是 0 不藏"和"读回的提交不走锁"两个原来没被抓到，补了测试以后都被抓到（见上面的 surface_layer 两条）；剩下 1 个是上面说的等价变异。缩略图读回的上限改成 0 时，6 个缩略图测试失败，读回超时的测试也还在。
   - 没有测试的：`chrome_surface` 拿不到非 Opaque alpha mode 时报错那条路（Metal 上总有 PostMultiplied，造不出来）；lifecycle 里 `add_chrome_layer` 失败只记 warn 那一句（单层的行为用离屏渲染器测了，见上面）。
 - **开销**：【实测，2026-10-25，M5，release】真的 Session（测试的 fake tab，不挂窗口的 CAMetalLayer），窗口 1440×900 pt、2x，按 60 Hz 的 vsync 走 tick 和 render。网格上方布局是 178×55，左侧栏是 151×57，屏幕写满随机字符。
   - 和 main 0bbc9c44 交错跑，顺序随机，每组 3 轮，每次 15 s。拿两个锁槽，开跑时外部负载小于 4 核，任何一秒超过 6 核就作废，48 次一次都没作废。
