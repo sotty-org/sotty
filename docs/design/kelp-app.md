@@ -420,7 +420,14 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 - 原来的决策是后台 tab 也立即 resize。理由是后台 tab 里的 Claude Code 这类 TUI 按自己认为的尺寸画界面，晚一点 resize，切过去时会先看到一帧错乱的画面，OSC 7501 状态的上下文也会对不上。那条决策本身留了退路："如果太慢，后台 tab 改成防抖"，现在的做法就是这条退路。
 - 为什么改：切过去时在第一帧之前已经补好了内核的网格，所以原来担心的情况只剩一种，就是下一条说的。
 - 还剩的风险：改完尺寸 300 ms 内（加上补前面几个 pane 的时间）就切过去。这时里面的全屏程序（vim、agent）在切过去那一刻才收到 SIGWINCH，第一帧是内核 reflow 过的旧画面，等它自己重画以后才对。没切过去的程序晚 300 ms 左右收到新尺寸，拖动过程中只收一次 SIGWINCH，不是每一下都收。
-- 测量（2026-10-26，release，进程内离屏，`session/tests/resize_bench.rs`；frame-bench 要开真窗口，没用）：8 个 tab、每个 pane 的 scrollback 满 10 MiB，在锁里跑 3 轮。每一步 `resized` 的 p50 从约 9.2 ms 降到约 8.2 ms，max 从约 12.3 ms 降到约 9.4 ms；1 个 tab 时两边一样。单个 pane 来回 resize 一次约 0.8–0.9 ms。每一步的大头是画帧。50 MiB 等 scrollback 压缩合进来再量。
+- 测量（2026-10-26，release，进程内离屏，`session/tests/resize_bench.rs`；frame-bench 要开真窗口，没用）：
+  - 条件：每个 pane 的 scrollback 写满 10 MiB（48 列时约 2.45 万行，149 列时约 8500 行）；窗口在两个宽度之间来回改 40 步；改前、改后各用自己的 target，在计时锁里各跑 3 轮。下面是每一步的 p50，`apply_pending_grid`（内核 reflow）和整个 `resized`（reflow 加画帧）分开写，单位 ms。
+  - 8 个 tab，790×500 px（48×13）：reflow 改前 7.7–9.1，改后 1.0–1.1；`resized` 改前 8.6–10.3，改后 7.9–8.1。
+  - 8 个 tab，2400×1500 px（149×45）：reflow 改前 5.3–5.5，改后 0.7–1.0；`resized` 改前 8.0–8.4，改后 8.2–8.4。
+  - 16 个 tab，790×500 px：reflow 改前约 15.5，改后 1.0–1.2；`resized` 改前约 16.3，改后约 8.0。改前每一步要两帧，掉到 60 Hz；改后还是一帧。
+  - 单个 pane resize 一次：48 列约 0.96，149 列约 0.67。
+  - 【推断】8 个 tab 时 `resized` 合计看不出差别，是因为改尺寸期间画帧要等上一帧的 GPU 做完，一步的总耗时被卡在约 8 ms，改前多出来的 reflow 落在这段等待里。改前的 reflow 这时已经用掉一帧的九成，后台 pane 再多就超过一帧。
+  - 50 MiB 等 scrollback 压缩合进来再量。
 - **手动验证**：后台 tab 里跑着 vim 或 agent，拖窗口边缘改尺寸，松手后立刻切到那个 tab，看第一眼有没有错乱；再等 1 s 以上切回去，应该直接是新尺寸的画面。
 
 ### 4.3 scale factor 变化
