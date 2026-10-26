@@ -1259,7 +1259,8 @@ kelp_string_s kelp_window_restorable_state(kelp_window_t win);
  * - 整份不用（返回 false）：restore 是 never；超过 256 KB；不是 JSON，或者嵌套超过 16 层；
  *   版本对不上；按下面的规则丢完以后一个 tab 也不剩；调的时机不对（已经 set_titlebar 过了）。
  * - 只丢那一项，其余照常恢复：超过 1024 个 tab 时，多出来的 tab 丢掉；一个 tab 的分屏还原不成
- *   一棵树（项数不够或者多了、split 后面缺一半、ratio 不是数）时，丢掉这个 tab；一个 tab 超过
+ *   一棵树（项数不够或者多了、split 后面缺一半、split 的方向不认识、ratio 不是数）、分屏嵌套超过
+ *   32 层（和分屏本身的上限一样）、有 pane 的 shell 起不来时，丢掉这个 tab；一个 tab 超过
  *   256 个 pane 时，丢掉这个 tab；标题超过 256 个字符时丢掉这个标题，没超过的也和改名一样清理；
  *   工作目录不是绝对路径、或者已经不存在时，换成 home；编号不是合法的 UUID、或者已经被占用时，
  *   换一个新的；收起的组超过 1024 项时多出来的丢掉；分屏比例夹到 0.05–0.95；活动 tab、焦点 pane

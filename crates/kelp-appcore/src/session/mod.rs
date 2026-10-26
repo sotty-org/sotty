@@ -528,6 +528,10 @@ struct WindowState {
     find_frame: Option<Rect>,
     /// 开始查时被查 pane 的网格大小：变了就整个重扫。
     find_grid: Option<GridSize>,
+    /// 前端交回来的恢复数据（[`Session::restore_window`]），开 tab 时用掉（`fill_new_window`）。
+    restore: Option<crate::restore::SavedWindow>,
+    /// 上次发 RESTORABLE_CHANGED 时要恢复的内容的摘要（[`Session::sync_restorable`]）。
+    restorable_sent: Option<u64>,
     view: Option<View>,
 }
 
@@ -572,6 +576,8 @@ impl WindowState {
             find_bar: None,
             find_frame: None,
             find_grid: None,
+            restore: None,
+            restorable_sent: None,
             view,
         }
     }
@@ -748,7 +754,8 @@ impl Windows {
             .map(|w| w.id)
     }
 
-    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、帧测量。
+    /// 第一个窗口。只给确实没有窗口可依的地方用：帧测量。
+    #[cfg(feature = "frame-stats")]
     fn first_id(&self) -> Option<WindowId> {
         self.0.first().map(|w| w.id)
     }
@@ -838,6 +845,13 @@ pub struct Session {
     windows: Windows,
     /// 分配 TabId，所有窗口共用一份，不撞号。
     tab_ids: TabIds,
+    /// tab 的对外编号（UUID，会话恢复时沿用）。第一次要用时才生成（[`Session::tab_uid`]）。
+    tab_uids: HashMap<TabId, String>,
+    /// 启动时读到的 `window.restore`，以后改配置不变（session-restore.md）。
+    restore_mode: config::RestoreMode,
+    /// 测试里 [`Session::spawn_pane`] 起的程序，不起用户的登录 shell（不读 rc、不写历史）。
+    #[cfg(test)]
+    test_shell: Option<(String, Vec<String>)>,
     /// 每个 tab 的 pane 树和所有 pane（[`Panes`]）。作用在 tab 上的操作落在它的焦点 pane 上。
     panes: Panes<Pane>,
     /// 按着的修饰键（前端推送，[`Session::set_modifiers`]），鼠标和滚轮用。
@@ -1028,6 +1042,7 @@ impl Session {
         version: &'static str,
     ) -> Self {
         let main_queue = MainQueue::new(waker);
+        let restore_mode = loaded.config.window.restore;
         Self {
             main_tx: main_queue.sender(),
             main_queue,
@@ -1062,6 +1077,10 @@ impl Session {
             reload_debounce: reload::Debounce::default(),
             windows: Windows::default(),
             tab_ids: TabIds::default(),
+            tab_uids: HashMap::new(),
+            restore_mode,
+            #[cfg(test)]
+            test_shell: None,
             panes: Panes::default(),
             mods: kelp_core::Modifiers::empty(),
             system_appearance: Appearance::Dark,
@@ -1916,6 +1935,7 @@ mod menus;
 mod native_tabs;
 mod pointer;
 mod render;
+mod restore;
 mod sidebar;
 mod tabs;
 #[cfg(test)]
