@@ -158,7 +158,14 @@ final class TimedInput: TerminalInput {
     func keyBegan() { target.keyBegan() }
     var hasSelection: Bool { target.hasSelection }
     func selectionText() -> String? { target.selectionText() }
-    func visibleText() -> String { target.visibleText() }
+    func a11yView() -> A11yView? { target.a11yView() }
+    func a11yRect(stamp: UInt64, range: NSRange) -> CGRect? { target.a11yRect(stamp: stamp, range: range) }
+    func a11yIndex(stamp: UInt64, at point: CGPoint) -> Int? { target.a11yIndex(stamp: stamp, at: point) }
+    var tabs: TabSnapshot { target.tabs }
+    func a11yChrome() -> A11yChrome? { target.a11yChrome() }
+    func a11yPerform(kind: UInt8, id: UInt64, action: UInt8) -> Bool {
+        target.a11yPerform(kind: kind, id: id, action: action)
+    }
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool { target.dropFiles(urls, at: point) }
     func dropText(_ text: String, at point: CGPoint) -> Bool { target.dropText(text, at: point) }
     func dropHover(_ item: ChromeDrop, at point: CGPoint) -> DropHover { target.dropHover(item, at: point) }

@@ -304,6 +304,19 @@ pub struct KelpClipboardSnapshot {
 /// 最大值。常量表是 i64，放不下它，由 [`tests`] 里单独和头文件核对。
 pub const PANE_ACTIVE: u64 = u64::MAX;
 
+/// `KELP_A11Y_ITEM_*`：tab 条和侧栏上的元素是哪一种（`kelp_window_a11y_chrome`、
+/// `kelp_window_a11y_perform`）。编号由 appcore 定，这里只是转述。
+pub const A11Y_ITEM_TAB: u8 = kelp_appcore::session::A11yItem::TAB;
+pub const A11Y_ITEM_GROUP: u8 = kelp_appcore::session::A11yItem::GROUP;
+pub const A11Y_ITEM_NEW_TAB: u8 = kelp_appcore::session::A11yItem::NEW_TAB;
+pub const A11Y_ITEM_SIDEBAR_TOGGLE: u8 = kelp_appcore::session::A11yItem::SIDEBAR_TOGGLE;
+pub const A11Y_ITEM_GROUP_MENU: u8 = kelp_appcore::session::A11yItem::GROUP_MENU;
+/// `kelp_a11y_action_e`（`A11yAction::from_raw` 认的值）。
+pub const A11Y_PRESS: u8 = 0;
+pub const A11Y_CLOSE: u8 = 1;
+pub const A11Y_SHOW_MENU: u8 = 2;
+pub const A11Y_SCROLL_TO_VISIBLE: u8 = 3;
+
 /// `kelp_a11y_view_s`（`kelp_window_a11y_view`）。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -837,6 +850,15 @@ pub(crate) mod tests {
             b("KELP_CLIPBOARD_TEXT", CLIPBOARD_TEXT),
             b("KELP_CLIPBOARD_PNG", CLIPBOARD_PNG),
             b("KELP_CLIPBOARD_TIFF", CLIPBOARD_TIFF),
+            b("KELP_A11Y_ITEM_TAB", A11Y_ITEM_TAB),
+            b("KELP_A11Y_ITEM_GROUP", A11Y_ITEM_GROUP),
+            b("KELP_A11Y_ITEM_NEW_TAB", A11Y_ITEM_NEW_TAB),
+            b("KELP_A11Y_ITEM_SIDEBAR_TOGGLE", A11Y_ITEM_SIDEBAR_TOGGLE),
+            b("KELP_A11Y_ITEM_GROUP_MENU", A11Y_ITEM_GROUP_MENU),
+            b("KELP_A11Y_PRESS", A11Y_PRESS),
+            b("KELP_A11Y_CLOSE", A11Y_CLOSE),
+            b("KELP_A11Y_SHOW_MENU", A11Y_SHOW_MENU),
+            b("KELP_A11Y_SCROLL_TO_VISIBLE", A11Y_SCROLL_TO_VISIBLE),
             b("KELP_PNG_REFUSED_NONE", PNG_REFUSED_NONE),
             b("KELP_PNG_REFUSED_TOO_LARGE", PNG_REFUSED_TOO_LARGE),
             b(

@@ -825,12 +825,21 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(view.accessibilityValue() as? String, view.screenText)
         XCTAssertNil(view.accessibilitySelectedText())
 
-        view.accessibilityText = "stale"
+        // 快照和查询出自真库：插入点在提示符那一行，那一格有外框，外框中心的点落回插入点。
+        let caret = view.accessibilitySelectedTextRange()
+        XCTAssertEqual(caret.length, 0)
+        XCTAssertLessThanOrEqual(caret.location, view.accessibilityNumberOfCharacters())
+        let frame = view.accessibilityFrame(for: caret)
+        XCTAssertGreaterThan(frame.width, 0)
+        XCTAssertEqual(view.accessibilityRange(for: NSPoint(x: frame.midX, y: frame.midY)).location, caret.location)
+
+        let stale = A11yScreen(A11yView(text: "stale", stamp: 0, cursor: nil, selection: nil))
+        view.accessibilityScreen = stale
         _ = controller.drawFrame(0)
-        XCTAssertNil(view.accessibilityText, "a frame clears the cache")
-        view.accessibilityText = "stale"
+        XCTAssertNil(view.accessibilityScreen, "a frame clears the cache")
+        view.accessibilityScreen = stale
         controller.resize(size: NSSize(width: 400, height: 300), scale: view.scale)
-        XCTAssertNil(view.accessibilityText, "a resize draws a frame too")
+        XCTAssertNil(view.accessibilityScreen, "a resize draws a frame too")
     }
 
     /// AGENT_NOTIFY 效果：发一条通知，带 tab、kind 和 tab 标题。标题在回调里拷下来

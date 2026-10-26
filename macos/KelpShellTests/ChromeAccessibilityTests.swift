@@ -1,0 +1,255 @@
+// tab 条和侧栏的 VoiceOver（ChromeAccessibility.swift）：照 kelp_window_a11y_chrome 建元素，动作交回 Rust。
+// Rust 换成 Recorder（TerminalViewTests.swift），通知换成记录的（Posts）。窗口只建不显示。
+
+import AppKit
+import CKelp
+import XCTest
+
+@testable import KelpShell
+
+@MainActor
+final class ChromeAccessibilityTests: XCTestCase {
+    var window: NSWindow!
+    var view: TerminalView!
+    var container: TerminalContainer!
+    var recorder: Recorder!
+    var posts: Posts!
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        view = TerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        container = TerminalContainer(terminal: view, frame: view.frame)
+        window.contentView = container
+        recorder = Recorder()
+        view.input = recorder
+        posts = Posts()
+        // 选区检查的定时器不建（TerminalViewTests 测它）。
+        posts.voiceOver = false
+        XCTAssertFalse(window.isVisible)
+    }
+
+    override func tearDown() async throws {
+        posts.restore()
+    }
+
+    nonisolated static let kelpH = """
+        {"orientation": "vertical", "bar": [0, 0, 200, 600], "grid": [200, 0, 600, 600],
+         "items": [
+           {"kind": 3, "rect": [8, 8, 20, 20], "label": "Hide Sidebar"},
+           {"kind": 2, "rect": [172, 8, 20, 20], "label": "New Tab"},
+           {"kind": 4, "rect": [150, 40, 40, 20], "label": "Group Tabs", "value": "By Status"},
+           {"kind": 1, "id": 3, "rect": [0, 64, 200, 24], "visible": true, "expanded": false,
+            "label": "Needs Attention, 3 tabs, Waiting for you"},
+           {"kind": 0, "id": 5, "rect": [0, 88, 200, 28], "visible": true},
+           {"kind": 0, "id": 6, "rect": [0, 900, 200, 28], "visible": false},
+           {"kind": 9, "id": 1, "rect": [0, 0, 1, 1]}]}
+        """
+
+    func chrome(_ json: String = kelpH) throws -> A11yChrome {
+        try XCTUnwrap(A11yChrome(json: Data(json.utf8)))
+    }
+
+    /// TABS_CHANGED 里的 tab 5、6：5 是当前 tab，6 带补充说明。
+    func useTabs() {
+        recorder.tabs = TabSnapshot(
+            active: 5,
+            tabs: [
+                TabItem(id: 5, title: "zsh"),
+                TabItem(
+                    id: 6, title: "claude", status: .blocked, tooltip: "Waiting for you",
+                    detail: "Run /login to authenticate"),
+            ])
+    }
+
+    var elements: [ChromeElement] { view.chrome.children }
+
+    /// JSON 照 kelp.h：kind 是数字，按钮没有 id、visible；矩形不是 4 个数、缺字段时整份不要。
+    func testDecodesKelpH() throws {
+        let c = try chrome()
+        XCTAssertTrue(c.vertical)
+        XCTAssertEqual(c.bar, CGRect(x: 0, y: 0, width: 200, height: 600))
+        XCTAssertEqual(c.grid, CGRect(x: 200, y: 0, width: 600, height: 600))
+        XCTAssertEqual(c.items.count, 7)
+        XCTAssertEqual(
+            c.items[2],
+            A11yChrome.Item(
+                kind: 4, rect: CGRect(x: 150, y: 40, width: 40, height: 20), label: "Group Tabs",
+                value: "By Status"))
+        XCTAssertEqual(c.items[3].expanded, false)
+        XCTAssertEqual(c.items[5].visible, false)
+        XCTAssertFalse(try chrome(#"{"orientation": "sideways", "bar": null, "grid": [0,0,1,1], "items": []}"#).vertical)
+        XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "bar": null, "grid": [0, 0, 1], "items": []}"#.utf8)))
+        XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "grid": [0, 0, 1, 1], "items": [{"kind": 0}]}"#.utf8)))
+        XCTAssertNil(A11yChrome(json: Data("[]".utf8)))
+    }
+
+    /// 窗口的子元素：tab 条或侧栏的容器在前，然后是终端区。容器里按画的顺序；不认识的种类、TABS_CHANGED
+    /// 里还没有的 tab 跳过；滚出去的 tab 在子元素里，不在可见的子元素里。
+    func testTheSidebarBecomesATabGroup() throws {
+        useTabs()
+        recorder.chrome = try chrome()
+        let children = try XCTUnwrap(container.accessibilityChildren())
+        XCTAssertEqual(children.count, 2)
+        let group = try XCTUnwrap(children.first as? NSAccessibilityElement)
+        XCTAssertTrue(children.last as AnyObject === view)
+        XCTAssertEqual(group.accessibilityRole(), .tabGroup)
+        XCTAssertEqual(group.accessibilityLabel(), "Tabs")
+        XCTAssertEqual(group.accessibilityOrientation(), .vertical)
+        XCTAssertEqual(
+            elements.map { "\($0.accessibilityRole()!.rawValue) \($0.accessibilityLabel() ?? "-")" },
+            [
+                "AXButton Hide Sidebar", "AXButton New Tab", "AXPopUpButton Group Tabs",
+                "AXButton Needs Attention, 3 tabs, Waiting for you", "AXRadioButton zsh",
+                "AXRadioButton claude, Waiting for you",
+            ])
+        XCTAssertEqual(elements[2].accessibilityValue() as? String, "By Status")
+        XCTAssertEqual(elements[3].isAccessibilityExpanded(), false)
+        XCTAssertEqual(elements[4].accessibilityValue() as? NSNumber, 1, "the active tab")
+        XCTAssertEqual(elements[5].accessibilityValue() as? NSNumber, 0)
+        XCTAssertNil(elements[4].accessibilityHelp())
+        XCTAssertEqual(elements[5].accessibilityHelp(), "Run /login to authenticate")
+        XCTAssertEqual(group.accessibilityVisibleChildren()?.count, 5, "the scrolled-out tab is not visible")
+        XCTAssertEqual(group.accessibilityTabs()?.count, 2)
+        XCTAssertTrue(elements.allSatisfy { $0.accessibilityParent() as AnyObject === group })
+
+        // 坐标：原点在 view 左上角、y 向下，换成屏幕坐标。终端区的 AX frame 是网格那一块。
+        let local = { (r: NSRect) in self.view.convert(self.window.convertFromScreen(r), from: nil) }
+        XCTAssertEqual(local(elements[4].accessibilityFrame()), NSRect(x: 0, y: 600 - 116, width: 200, height: 28))
+        XCTAssertEqual(local(group.accessibilityFrame()), NSRect(x: 0, y: 0, width: 200, height: 600))
+        XCTAssertEqual(local(view.accessibilityFrame()), NSRect(x: 200, y: 0, width: 600, height: 600))
+        // 指针落在一项上时给那一项，落在网格上时是终端区。
+        let screen = { (p: NSPoint) in self.window.convertPoint(toScreen: self.view.convert(p, to: nil)) }
+        XCTAssertTrue(view.accessibilityHitTest(screen(NSPoint(x: 50, y: 600 - 100))) as AnyObject === elements[4])
+        XCTAssertTrue(container.accessibilityHitTest(screen(NSPoint(x: 50, y: 600 - 100))) as AnyObject === elements[4])
+        XCTAssertTrue(view.accessibilityHitTest(screen(NSPoint(x: 500, y: 300))) as AnyObject === view)
+
+        // chrome 里有、TABS_CHANGED 里还没有的 tab（效果回调里问的时候）：跳过，下一次作废再取。
+        recorder.tabs.tabs.removeLast()
+        view.chromeAccessibility?.invalidate()
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(elements.map(\.key.id), [0, 0, 0, 3, 5])
+    }
+
+    /// 侧栏收起时没有 bar：容器的 frame 是按钮的外框。窗口正在关（取不到）时只有终端区。
+    func testACollapsedSidebarKeepsItsButtons() throws {
+        recorder.chrome = try chrome(
+            """
+            {"orientation": "vertical", "bar": null, "grid": [0, 40, 800, 560],
+             "items": [{"kind": 3, "rect": [8, 8, 20, 20], "label": "Show Sidebar"},
+                       {"kind": 2, "rect": [36, 8, 20, 20], "label": "New Tab"}]}
+            """)
+        let local = { (r: NSRect) in self.view.convert(self.window.convertFromScreen(r), from: nil) }
+        XCTAssertEqual(local(view.chrome.group.accessibilityFrame()), NSRect(x: 8, y: 600 - 28, width: 48, height: 20))
+        XCTAssertEqual(container.accessibilityChildren()?.count, 2)
+        recorder.chrome = nil
+        view.accessibilityFrameDrawn()
+        XCTAssertEqual(container.accessibilityChildren()?.count, 1)
+        XCTAssertTrue(view.chrome.children.isEmpty)
+        XCTAssertEqual(view.accessibilityFrame(), view.window!.convertToScreen(view.convert(view.bounds, to: nil)))
+    }
+
+    /// 被问时才取，画完一帧作废；整份一样时不动元素、不发通知；同一个 tab 一直是同一个对象，顺序变了
+    /// 发 .layoutChanged。TABS_CHANGED 变了（标题、当前 tab）也重建。
+    func testElementsLastAcrossFrames() throws {
+        useTabs()
+        XCTAssertEqual(recorder.chromeAsked, 0, "nothing is fetched up front")
+        recorder.chrome = try chrome()
+        _ = container.accessibilityChildren()
+        let before = elements
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(recorder.chromeAsked, 1, "kept until a frame")
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(recorder.chromeAsked, 2)
+        XCTAssertTrue(zip(before, elements).allSatisfy { $0 === $1 })
+        XCTAssertTrue(posts.all.isEmpty, "nothing changed")
+
+        // tab 6 挪到组前面：还是那个对象，发 .layoutChanged。
+        var c = try chrome()
+        c.items.swapAt(3, 5)
+        recorder.chrome = c
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        XCTAssertTrue(elements[3] === before[5])
+        XCTAssertEqual(posts.all.map(\.notification), [.layoutChanged])
+        XCTAssertEqual(posts.all.first?.element, ObjectIdentifier(view.chrome.group))
+
+        // 改名、换当前 tab：同一份 chrome，TABS_CHANGED 变了。顺序没变，不发 .layoutChanged；改了名的
+        // 发 .titleChanged，选中变了的两个发 .valueChanged。
+        posts.clear()
+        recorder.tabs.tabs[0].title = "vim"
+        recorder.tabs.active = 6
+        view.chromeAccessibility?.invalidate()
+        _ = container.accessibilityChildren()
+        let zsh = try XCTUnwrap(elements.first { $0.key.id == 5 })
+        let claude = try XCTUnwrap(elements.first { $0.key.id == 6 })
+        XCTAssertEqual(zsh.accessibilityLabel(), "vim")
+        XCTAssertEqual(zsh.accessibilityValue() as? NSNumber, 0)
+        XCTAssertEqual(posts.titleChanges(zsh), 1)
+        XCTAssertEqual(posts.valueChanges(zsh), 1)
+        XCTAssertEqual(posts.valueChanges(claude), 1)
+        XCTAssertEqual(posts.titleChanges(claude), 0)
+        XCTAssertEqual(posts.all.count, 3)
+
+        // 组展开：.valueChanged（展开没有）和 .titleChanged（label 去掉了状态那一段）。
+        posts.clear()
+        var collapsed = c
+        let at = try XCTUnwrap(collapsed.items.firstIndex { $0.kind == 1 })
+        collapsed.items[at].expanded = true
+        collapsed.items[at].label = "Needs Attention, 3 tabs"
+        recorder.chrome = collapsed
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        let group = try XCTUnwrap(elements.first { $0.key.kind == 1 })
+        XCTAssertEqual(posts.valueChanges(group), 1)
+        XCTAssertEqual(posts.titleChanges(group), 1)
+        XCTAssertEqual(group.isAccessibilityExpanded(), true)
+    }
+
+    /// 动作交回 Rust：tab 的 press、Close Tab、弹菜单、滚进可见区；组只有 press 和滚进可见区；分组按钮
+    /// press 和弹菜单；Rust 说项不在了时 false。
+    func testActionsGoBackToRust() throws {
+        useTabs()
+        recorder.chrome = try chrome()
+        _ = container.accessibilityChildren()
+        let (toggle, menu, group, tab) = (elements[0], elements[2], elements[3], elements[4])
+        XCTAssertTrue(tab.accessibilityPerformPress())
+        XCTAssertEqual(tab.accessibilityCustomActions()?.map(\.name), ["Close Tab"])
+        XCTAssertTrue(tab.accessibilityCustomActions()?.first?.handler?() ?? false)
+        XCTAssertTrue(tab.accessibilityPerformShowMenu())
+        tab.accessibilityPerformAction(ChromeElement.scrollToVisible)
+        XCTAssertEqual(recorder.performed, ["0 5 0", "0 5 1", "0 5 2", "0 5 3"])
+
+        recorder.performed = []
+        XCTAssertTrue(group.isAccessibilitySelectorAllowed(#selector(ChromeElement.accessibilityPerformPress)))
+        XCTAssertFalse(group.isAccessibilitySelectorAllowed(#selector(ChromeElement.accessibilityPerformShowMenu)))
+        XCTAssertEqual(group.accessibilityActionNames(), [.press, ChromeElement.scrollToVisible])
+        group.accessibilityPerformAction(.showMenu)
+        XCTAssertTrue(group.accessibilityPerformPress())
+        XCTAssertTrue(menu.isAccessibilitySelectorAllowed(#selector(ChromeElement.accessibilityPerformShowMenu)))
+        XCTAssertEqual(menu.accessibilityActionNames(), [.press, .showMenu])
+        menu.accessibilityPerformAction(.showMenu)
+        toggle.accessibilityPerformAction(ChromeElement.scrollToVisible)
+        XCTAssertEqual(toggle.accessibilityActionNames(), [.press])
+        XCTAssertNil(toggle.accessibilityCustomActions())
+        XCTAssertEqual(recorder.performed, ["1 3 0", "4 0 2"], "unsupported actions don't reach Rust")
+
+        recorder.performTakes = false
+        XCTAssertFalse(toggle.accessibilityPerformPress())
+        XCTAssertEqual(recorder.performed.last, "3 0 0")
+    }
+
+    /// 编号和 kelp.h 一致（Rust 那边由 constants_match_the_header 核对）。
+    func testItemKindsMatchKelpH() {
+        XCTAssertEqual(
+            [KELP_A11Y_ITEM_TAB, KELP_A11Y_ITEM_GROUP, KELP_A11Y_ITEM_NEW_TAB, KELP_A11Y_ITEM_SIDEBAR_TOGGLE,
+             KELP_A11Y_ITEM_GROUP_MENU], [0, 1, 2, 3, 4])
+        XCTAssertEqual(
+            [KELP_A11Y_PRESS, KELP_A11Y_CLOSE, KELP_A11Y_SHOW_MENU, KELP_A11Y_SCROLL_TO_VISIBLE].map(\.rawValue),
+            [0, 1, 2, 3])
+    }
+}

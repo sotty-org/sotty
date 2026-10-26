@@ -104,6 +104,7 @@ impl Session {
             held_groups: None,
             label_widths: Default::default(),
             collapsed: HashSet::new(),
+            a11y_group_ids: HashMap::new(),
             renames: Vec::new(),
             min_size: (0.0, 0.0),
             tooltip: None,

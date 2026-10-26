@@ -387,6 +387,9 @@ struct View {
     label_widths: tabbar::LabelWidths,
     /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
     collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
+    /// 无障碍给组的编号（[`Session::a11y_chrome`]），和 `groups` 一起刷新：只留现在有的组，组消失
+    /// 以后再出现拿新号。
+    a11y_group_ids: HashMap<(GroupBy, crate::groups::GroupKey), u64>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
     /// 一个、结果还在路上时又开始下一个，会有两个。最后一个是正在编辑的。
     renames: Vec<Renaming>,
@@ -2023,6 +2026,7 @@ mod render;
 mod restore;
 mod sidebar;
 mod tabs;
+pub use self::a11y::{A11yAction, A11yChrome, A11yItem};
 #[cfg(test)]
 use self::clipboard::*;
 use self::config_apply::*;
