@@ -309,6 +309,24 @@ pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
     l
 }
 
+/// tab 栏画到的范围，chrome 层摆在这里（`Renderer::set_chrome_rect`）：没折叠时是整条 tab 栏或
+/// 侧栏，再加上开关和加号（侧栏折叠或者正在滑时，它们停在网格上方那一条里）。[`build`] 不往
+/// 这外面画，画了也会被 chrome 层裁掉。右侧布局网格上方那一条什么都不画（A2），不算进来，
+/// 不然 chrome 层就盖住了整个窗口。
+pub fn canvas(layout: &Layout) -> Rect {
+    let bar = (!layout.collapsed).then_some(layout.bar);
+    [bar, Some(layout.toggle), Some(layout.plus)]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.w > 0.0 && r.h > 0.0)
+        .reduce(|a, b| {
+            let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+            let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        })
+        .unwrap_or_default()
+}
+
 /// 按钮从哪一端排，离那一端多远。
 #[derive(Clone, Copy)]
 enum Anchor {
@@ -1563,6 +1581,133 @@ mod tests {
         let top = layout_for(&chrome(TabPlacement::Top, 1000.0, 640.0), 2, 0.0);
         assert!(!top.vertical);
         assert_eq!(top.area.x, 69.0 + crate::chrome::BUTTONS_GAP);
+    }
+
+    /// chrome 层只有 [`canvas`] 那么大：tab_ui 画到它外面的东西都会被裁掉。各种布局（上方、左、右，
+    /// 展开、折叠、滑到一半，悬停在加号和开关上，待收起的提示）单独画 tab_ui，canvas 外面的像素都
+    /// 应当还是清屏色。右侧布局的 canvas 不能把网格上方那一条算进去（不然盖住整个窗口）。
+    #[test]
+    fn the_canvas_covers_everything_the_tab_bar_draws() {
+        crate::test_util::with_deadline(
+            "the_canvas_covers_everything_the_tab_bar_draws",
+            crate::test_util::GPU_DEADLINE,
+            canvas_covers_body,
+        );
+    }
+
+    fn canvas_covers_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0_f32;
+        let (w, h) = (640.0_f32, 240.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let colors = renderer.theme().ui.clone();
+        let bg = renderer.theme().terminal.bg;
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let model = |hovered, collapsing_sidebar| TabBarModel {
+            tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
+            active: 1,
+            hovered,
+            dragging: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar,
+            sliding: false,
+        };
+        let side = |placement, collapsed| {
+            crate::chrome::layout(&crate::chrome::ChromeInput {
+                width: w,
+                height: h,
+                placement,
+                titlebar_height: H,
+                fullscreen: false,
+                buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+                sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+                sidebar_collapsed: collapsed,
+                min_grid_width: 0.0,
+            })
+        };
+        let mut cases = vec![(
+            side(TabPlacement::Top, false),
+            model(Some(Hit::Plus), false),
+        )];
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let (open, shut) = (side(placement, false), side(placement, true));
+            for hovered in [None, Some(Hit::Plus), Some(Hit::SidebarToggle)] {
+                cases.push((open.clone(), model(hovered, false)));
+                cases.push((shut.clone(), model(hovered, false)));
+            }
+            cases.push((open.clone(), model(None, true)));
+            for shown in [0.15, 0.6] {
+                let sliding = crate::chrome::sliding(&shut, &open, &shut, shown, scale);
+                cases.push((sliding, model(Some(Hit::SidebarToggle), false)));
+            }
+        }
+        for (chrome, model) in cases {
+            let l = layout_for(&chrome, model.tabs.len(), 0.0);
+            let canvas = canvas(&l);
+            // 滑到一半时侧栏有一部分在窗口外面，只看窗口里的那部分
+            let shown = (canvas.x + canvas.w).min(w) - canvas.x.max(0.0);
+            if chrome.placement != TabPlacement::Top {
+                assert!(shown < w / 2.0, "{chrome:?}: canvas {canvas:?} is too wide");
+            }
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model, &l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            let (pw, ph, px) = renderer.read_offscreen().unwrap();
+            // canvas 按物理像素取整的范围（和 Renderer::set_chrome_rect 一样）
+            let edge = |v: f32| (v * scale).round() as u32;
+            let (x0, y0) = (edge(canvas.x), edge(canvas.y));
+            let (x1, y1) = (edge(canvas.x + canvas.w), edge(canvas.y + canvas.h));
+            let mut inside = 0;
+            for y in 0..ph {
+                for x in 0..pw {
+                    let i = ((y * pw + x) * 4) as usize;
+                    let p = Rgba::rgb(px[i], px[i + 1], px[i + 2]);
+                    if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                        inside += u32::from(p != Rgba::rgb(bg.r, bg.g, bg.b));
+                        continue;
+                    }
+                    assert_eq!(
+                        p,
+                        Rgba::rgb(bg.r, bg.g, bg.b),
+                        "{:?} collapsed={} hovered={:?}: drawn outside the canvas {canvas:?} at ({x}, {y})",
+                        chrome.placement,
+                        l.collapsed,
+                        model.hovered,
+                    );
+                }
+            }
+            assert!(inside > 0, "nothing drawn in the canvas {canvas:?}");
+        }
     }
 
     #[test]

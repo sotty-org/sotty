@@ -607,11 +607,13 @@ typedef enum {
     KELP_SURFACE_NSVIEW = 1,
     /* CAMetalLayer，wgpu 直接用。Swift 外壳用这个：view 在 makeBackingLayer 里返回它（§3.5）。
      * contentsScale 由宿主设（viewDidChangeBackingProperties 里，在 kelp_window_resize 之前），
-     * drawableSize 由 Rust 在改尺寸时设。tab 条、侧栏和标题栏都由 Rust 画在这个 layer 里。
-     * Rust 可能在这个 layer 上挂自己的 sublayer（tab 条和侧栏单独一层，还没做），约定：
+     * drawableSize 由 Rust 在改尺寸时设。网格（终端内容）由 Rust 画在这个 layer 里。
+     * Rust 在这个 layer 上挂一个自己的 sublayer（CAMetalLayer），tab 条和侧栏画在它上面，盖在网格
+     * 上面，约定：
      * - sublayer 归 Rust 管：建立、frame、contentsScale、drawableSize，kelp_window_free 返回前
      *   removeFromSuperlayer。改 sublayer 的 frame、position、bounds、contentsScale 时，Rust 关掉
      *   隐式动画（CATransaction setDisableActions，或者给 sublayer 设空的 actions）。
+     * - Rust 每次摆 sublayer 时读这个 layer 的 geometryFlipped 换算上下，Swift 不用为它设。
      * - Swift 不替换、不清空这个 layer 的 sublayers，不给它设 mask。
      * - 窗口存活期间（kelp_window_new 到 kelp_window_free）这个 layer 不换：Swift 重建 view 或者
      *   换 layer 的话，Rust 的 sublayer 会跟着没掉。
