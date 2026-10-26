@@ -1242,7 +1242,7 @@ mod tests {
     }
 
     /// 查询串先到、输出后到：整个扫描什么都没找到，增量重扫才找到。当前项照新查询的规则选（视口
-    /// 最后一行往上最近的），不滚过去。
+    /// 最后一行或更上面、最近的；正好在最后一行上的也算），不滚过去。
     #[test]
     fn the_first_matches_from_a_rescan_pick_the_nearest_above() {
         let mut f = open("hit");
@@ -1271,12 +1271,12 @@ mod tests {
             id,
             Reply::Chunk {
                 up: false,
-                matches: vec![at(1, 0, 3), at(20, 0, 3), at(30, 0, 3)],
+                matches: vec![at(1, 0, 3), at(20, 0, 3), at(23, 0, 3), at(30, 0, 3)],
             },
         );
         let a = f.reply(id, Reply::End { capped: false });
         assert!(!a.reveal);
-        assert_eq!(f.current(), Some(at(20, 0, 3)));
+        assert_eq!(f.current(), Some(at(23, 0, 3)));
     }
 
     /// 任务在飞时来了几次输出，只攒成一次：扫完以后再起一次增量重扫。
@@ -1419,6 +1419,58 @@ mod tests {
         f.defer_step(true);
         full(&mut f, 2, three());
         assert_eq!(f.current(), Some(at(30, 0, 3)), "a new query forgets");
+    }
+
+    /// 关着时 ⌘G 打开：扫的途中不选当前项、不滚，扫完才跳；记下的那一行已经修剪掉时按新查询的规则
+    /// 选。扫描回 Nothing 时这一步作废，下一次扫描照普通的新查询来。
+    #[test]
+    fn a_deferred_step_waits_for_the_end_and_skips_trimmed_rows() {
+        let three = || vec![at(30, 0, 3), at(40, 0, 3), at(50, 0, 3)];
+        let begin = |f: &mut FindState| {
+            let (id, ..) = f.begin(true, 100);
+            f.reply(
+                id,
+                Reply::Begin {
+                    space: sp(25, 90, 100),
+                    full: true,
+                    from: 25,
+                },
+            );
+            id
+        };
+        let mut f = open("hit");
+        f.remembered = Some((at(20, 0, 3), 1));
+        f.defer_step(false);
+        let id = begin(&mut f);
+        let a = f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: three(),
+            },
+        );
+        assert!(!a.reveal);
+        assert_eq!(f.current(), None, "not before the end");
+        let a = f.reply(id, Reply::End { capped: false });
+        assert!(a.reveal);
+        assert_eq!(
+            f.current(),
+            Some(at(50, 0, 3)),
+            "row 20 is trimmed: nearest the bottom, not the one after it"
+        );
+
+        f.defer_step(false);
+        let (id, ..) = f.begin(true, 100);
+        f.reply(id, Reply::Nothing);
+        let id = begin(&mut f);
+        let a = f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: three(),
+            },
+        );
+        assert!(a.reveal, "an ordinary new search after Nothing");
     }
 
     /// 高亮按行切开，裁到视口里；跨行的匹配中间几行占满整行。
