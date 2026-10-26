@@ -5,7 +5,7 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -37,7 +37,7 @@ use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
-use crate::groups::{GroupBy, Overrides};
+use crate::groups::{GroupBy, GroupKey, Overrides};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
@@ -57,7 +57,7 @@ use crate::sidebar_anim::SidebarAnim;
 use crate::split_chrome;
 use crate::state_file;
 use crate::status;
-use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabbar::{self, GroupHeader, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabIds, TabList};
 use crate::themes;
@@ -364,7 +364,13 @@ struct View {
     /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
     /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
     tab_scroll: f32,
-    tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 上次露出活动 tab 时的活动 tab、tab 数、布局和侧栏的行（[`revealed`]）。
+    tab_revealed: Option<(usize, usize, Chrome, Option<Vec<tabbar::Row>>)>,
+    /// 侧栏分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；不分组、tab 在上方
+    /// 时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
+    groups: Option<(GroupBy, Vec<crate::groups::Group>)>,
+    /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
+    collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
     /// 一个、结果还在路上时又开始下一个，会有两个。最后一个是正在编辑的。
     renames: Vec<Renaming>,
@@ -551,7 +557,7 @@ impl WindowState {
 
     /// 普通的 tab 栏布局（不算拖动）。
     fn tab_layout(&self, v: &View) -> tabbar::Layout {
-        tab_layout(v, self.tabs.len(), self.tabs.active_index())
+        tab_layout(v, &self.tabs)
     }
 
     /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
@@ -599,8 +605,7 @@ impl WindowState {
     /// 按 `opening` 的格子数排的 tab 栏（[`crate::tabdrag::open_up`] 往里放 tab），平移量和普通
     /// 布局一样。
     fn slotted_layout(&self, v: &View, opening: crate::tabdrag::Opening) -> tabbar::Layout {
-        let (count, active) = (self.tabs.len(), self.tabs.active_index());
-        tabbar::layout_for(&v.chrome, opening.slots(), tab_scroll(v, count, active))
+        tabbar::layout_for(&v.chrome, opening.slots(), tab_scroll(v, &self.tabs))
     }
 
     /// 拖放经过时让出的空位（[`DropMark::Gap`]）。
@@ -1495,6 +1500,9 @@ struct TabBarKey {
     sliding: Option<Instant>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
+    /// 侧栏分组时的行和组标题：换组、收起、个数变了都要重画。
+    rows: Option<Vec<tabbar::Row>>,
+    groups: Vec<GroupHeader>,
 }
 
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
@@ -1719,17 +1727,49 @@ fn send_background(effects: &mut EffectQueue, w: &mut View) {
     }
 }
 
-fn tab_layout(w: &View, count: usize, active: usize) -> tabbar::Layout {
-    tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
+fn tab_layout(w: &View, tabs: &TabList) -> tabbar::Layout {
+    let rows = sidebar_rows(w, tabs);
+    tabbar::layout_for_rows(&w.chrome, rows.as_deref(), tabs.len(), tab_scroll(w, tabs))
+}
+
+/// 侧栏分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题，组里的 tab 按 tab 列表的顺序，
+/// 收起的组只留当前 tab（§7）。上一帧以后新开的 tab 排在最后，关掉的跳过。不分组时为 None。
+fn sidebar_rows(w: &View, tabs: &TabList) -> Option<Vec<tabbar::Row>> {
+    let (by, groups) = w.groups.as_ref()?;
+    let index: HashMap<TabId, usize> = tabs.iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let active = tabs.active();
+    let mut placed = vec![false; tabs.len()];
+    let mut rows = Vec::with_capacity(tabs.len() + groups.len());
+    for (g, group) in groups.iter().enumerate() {
+        rows.push(tabbar::Row::Header(g));
+        let hide = w.collapsed.contains(&(*by, group.key.clone()));
+        for &id in &group.tabs {
+            let Some(&i) = index.get(&id) else {
+                continue;
+            };
+            placed[i] = true;
+            if !hide || Some(id) == active {
+                rows.push(tabbar::Row::Tab(i));
+            }
+        }
+    }
+    rows.extend(
+        (0..tabs.len())
+            .filter(|&i| !placed[i])
+            .map(tabbar::Row::Tab),
+    );
+    Some(rows)
 }
 
 /// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`Session::sync_tab_scroll`]）时，
 /// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
-fn tab_scroll(w: &View, count: usize, active: usize) -> f32 {
-    if revealed(w, count, active) {
+fn tab_scroll(w: &View, tabs: &TabList) -> f32 {
+    let rows = sidebar_rows(w, tabs);
+    if revealed(w, tabs, rows.as_deref()) {
         w.tab_scroll
     } else {
-        tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
+        let (count, active) = (tabs.len(), tabs.active_index());
+        tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, active, w.tab_scroll)
     }
 }
 

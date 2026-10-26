@@ -9,8 +9,6 @@ impl Session {
     ///
     /// 推导出的依据变了的覆盖在这里作废。按文件夹分组时，还没找过的项目根交给后台线程，
     /// 找完以后重画。
-    // 侧栏画组标题（C4）接上以前只有测试用。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn sidebar_groups(&mut self, win: WindowId) -> Option<Vec<Group>> {
         let by = self.group_by;
         if by == GroupBy::None || self.config.window.tab_position == TabPlacement::Top {
@@ -42,6 +40,34 @@ impl Session {
         Some(groups::arrange(by, &order, |tab| {
             keys.get(&tab).cloned().unwrap_or(GroupKey::Other)
         }))
+    }
+
+    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）。点击、悬停、滚动都按它排。
+    pub(super) fn refresh_groups(&mut self, win: WindowId) {
+        let groups = self
+            .sidebar_groups(win)
+            .map(|groups| (self.group_by, groups));
+        if let Some(w) = self.windows.view_mut(win) {
+            w.groups = groups;
+        }
+    }
+
+    /// 点了第 `g` 个组的标题：收起或展开。按上一帧画出来的组找，和指针下面的一致。
+    pub(super) fn toggle_group(&mut self, win: WindowId, g: usize) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        let Some(key) = w
+            .groups
+            .as_ref()
+            .and_then(|(by, groups)| Some((*by, groups.get(g)?.key.clone())))
+        else {
+            return;
+        };
+        if !w.collapsed.remove(&key) {
+            w.collapsed.insert(key);
+        }
+        self.redraw(win);
     }
 
     /// 交给找项目根的线程，还没有就起一个。线程意外没了（发不进去）：在等的都作废，下次排组时

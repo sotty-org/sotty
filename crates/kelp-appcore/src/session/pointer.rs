@@ -431,12 +431,14 @@ impl Session {
             return;
         };
         let (count, active) = (ws.tabs.len(), ws.tabs.active_index());
+        let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        if !revealed(w, count, active) {
-            w.tab_scroll = tab_scroll(w, count, active);
-            w.tab_revealed = Some((active, count, w.chrome.clone()));
+        let rows = sidebar_rows(w, tabs);
+        if !revealed(w, tabs, rows.as_deref()) {
+            w.tab_scroll = tab_scroll(w, tabs);
+            w.tab_revealed = Some((active, count, w.chrome.clone(), rows));
         }
     }
 
@@ -453,7 +455,8 @@ impl Session {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
-        let (count, active) = (ws.tabs.len(), ws.tabs.active_index());
+        let count = ws.tabs.len();
+        let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
@@ -471,7 +474,14 @@ impl Session {
         };
         // winit 的正数是内容往下（往右）走，也就是往前翻。
         let amount = if dx.abs() > dy.abs() { dx } else { dy };
-        let scroll = tabbar::scrolled(&w.chrome, count, tab_scroll(w, count, active), -amount);
+        let rows = sidebar_rows(w, tabs);
+        let scroll = tabbar::scrolled_rows(
+            &w.chrome,
+            rows.as_deref(),
+            count,
+            tab_scroll(w, tabs),
+            -amount,
+        );
         if scroll == w.tab_scroll {
             return;
         }
@@ -597,6 +607,7 @@ impl Session {
                     }
                 }
                 Some(Hit::Plus) => self.open_tab(win),
+                Some(Hit::Header(g)) => self.toggle_group(win, g),
                 Some(Hit::SidebarToggle) => {
                     self.toggle_sidebar(win);
                     if let Some(ws) = self.windows.get_mut(win) {
@@ -788,8 +799,11 @@ impl Session {
 }
 
 /// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
-pub(super) fn revealed(w: &View, count: usize, active: usize) -> bool {
-    matches!(&w.tab_revealed, Some((a, c, chrome)) if (*a, *c) == (active, count) && *chrome == w.chrome)
+pub(super) fn revealed(w: &View, tabs: &TabList, rows: Option<&[tabbar::Row]>) -> bool {
+    matches!(&w.tab_revealed, Some((a, c, chrome, r))
+        if (*a, *c) == (tabs.active_index(), tabs.len())
+            && *chrome == w.chrome
+            && r.as_deref() == rows)
 }
 
 /// 窗口的最小尺寸：网格至少 [`chrome::MIN_GRID_COLUMNS`] 列、[`chrome::MIN_GRID_ROWS`] 行，

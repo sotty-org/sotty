@@ -176,6 +176,28 @@ pub fn visible(
         .collect()
 }
 
+/// 各组标题上的文字，和 `groups` 一一对应：按状态分组是固定的三个名字，按文件夹分组是
+/// [`folder_titles`]，没有本地目录的组叫 "Other"。`home` 是家目录。
+pub fn titles(groups: &[Group], home: Option<&Path>) -> Vec<String> {
+    let roots: Vec<Arc<Path>> = groups
+        .iter()
+        .filter_map(|g| match &g.key {
+            GroupKey::Folder(root) => Some(root.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut folders = folder_titles(&roots, home).into_iter();
+    groups
+        .iter()
+        .map(|g| match &g.key {
+            GroupKey::NeedsAttention => "Needs Attention".to_owned(),
+            GroupKey::Working => "Working".to_owned(),
+            GroupKey::Other => "Other".to_owned(),
+            GroupKey::Folder(_) => folders.next().unwrap_or_default(),
+        })
+        .collect()
+}
+
 /// 按文件夹分组时各组的标题（§4），和 `roots` 一一对应：项目根的目录名，家目录写 "~"。重名时
 /// 往上加目录，直到分得开，写成 "kelp — hjdm-labs"、"kelp — myproject/hjdm-labs"。
 ///
@@ -496,6 +518,38 @@ mod tests {
             folder_titles(&[root("/Users/me/kelp")], None),
             ["kelp"],
             "no home directory"
+        );
+    }
+
+    /// 按状态是固定的名字；按文件夹是目录名，重名的照 [`folder_titles`] 加上一级；没有目录的是
+    /// Other。
+    #[test]
+    fn titles_follow_the_group_keys() {
+        let g = |key: GroupKey| Group {
+            key,
+            tabs: vec![t(0)],
+        };
+        assert_eq!(
+            titles(
+                &[
+                    g(GroupKey::NeedsAttention),
+                    g(GroupKey::Working),
+                    g(GroupKey::Other)
+                ],
+                None
+            ),
+            ["Needs Attention", "Working", "Other"]
+        );
+        assert_eq!(
+            titles(
+                &[
+                    g(GroupKey::Folder(root("/a/kelp"))),
+                    g(GroupKey::Folder(root("/b/kelp"))),
+                    g(GroupKey::Other)
+                ],
+                None
+            ),
+            ["kelp \u{2014} a", "kelp \u{2014} b", "Other"]
         );
     }
 }

@@ -218,10 +218,12 @@ impl Session {
         };
         let count = ws.tabs.len();
         let pointer = ws.pointer;
+        let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        let scroll = tabbar::reveal(&w.chrome, count, i, w.tab_scroll);
+        let rows = sidebar_rows(w, tabs);
+        let scroll = tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, i, w.tab_scroll);
         if scroll != w.tab_scroll {
             w.tab_scroll = scroll;
             // 指针下面换了一个 tab。

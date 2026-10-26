@@ -195,3 +195,62 @@ fn tabs_group_by_their_project_root() {
     h.app.close_tab(in_plain);
     assert_eq!(h.app.roots.tabs(), 3, "forgotten with the tab");
 }
+
+/// 侧栏分组：画一帧以后有组标题。点组标题收起，组里别的 tab 藏起来、点不到，当前 tab 照样
+/// 显示；标题上记着个数和最急的状态，chrome 层跟着重建。再点一下展开。
+#[test]
+#[cfg(target_os = "macos")]
+fn clicking_a_group_header_collapses_it() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let c = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    report(&mut h.app, a.pane, AgentState::Working);
+    report(&mut h.app, b.pane, AgentState::Working);
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let layout = |app: &Session| ws(app).tab_layout(app.windows.view(WIN).unwrap());
+    let shown = |l: &tabbar::Layout, i: usize| l.tabs[i].tab.h > 0.0;
+    let rows = |app: &Session| {
+        let key = app.windows.view(WIN).unwrap().tab_bar.as_ref().unwrap();
+        key.rows.clone().unwrap().len()
+    };
+    let l = layout(&h.app);
+    assert_eq!(l.headers.len(), 2, "Working and Other");
+    assert!(l.tabs[0].tab.y < l.headers[1].y && l.tabs[2].tab.y > l.headers[1].y);
+    assert_eq!(rows(&h.app), 5);
+
+    click_at(&mut h.app, center(l.headers[0]));
+    h.app.render(WIN);
+    let l = layout(&h.app);
+    assert!(!shown(&l, 0) && !shown(&l, 1), "Working is collapsed");
+    assert!(shown(&l, 2));
+    assert_eq!(l.tabs[2].tab.y, l.headers[1].y + tabbar::HEADER_HEIGHT);
+    assert_eq!(rows(&h.app), 3, "the chrome layer is rebuilt");
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    assert_eq!(
+        (heads[0].count, heads[0].collapsed, heads[0].status),
+        (2, true, Some(TabStatus::Working))
+    );
+    assert_eq!(
+        (heads[1].count, heads[1].collapsed, heads[1].status),
+        (1, false, None)
+    );
+
+    // 收起的组里的 tab 成了当前 tab：这一行照样显示，组里别的不显示。
+    h.app.tab_select(WIN, b.tab);
+    h.app.render(WIN);
+    let l = layout(&h.app);
+    assert!(!shown(&l, 0) && shown(&l, 1));
+    assert_eq!(l.tabs[1].tab.y, l.headers[0].y + tabbar::HEADER_HEIGHT);
+
+    click_at(&mut h.app, center(l.headers[0]));
+    h.app.render(WIN);
+    let l = layout(&h.app);
+    assert!((0..3).all(|i| shown(&l, i)), "expanded again");
+    let _ = c;
+}

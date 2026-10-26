@@ -598,17 +598,18 @@ impl Session {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
-        let (count, active) = (ws.tabs.len(), ws.tabs.active_index());
+        let count = ws.tabs.len();
         // 拖放经过时按有空位的格子数算，最后那个空位也滚得出来。
         let slots = if ws.dragged_tab().is_some() {
             count
         } else {
             ws.opening(torn, Some(0)).slots()
         };
+        let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        let scroll = tab_scroll(w, count, active);
+        let scroll = tab_scroll(w, tabs);
         let layout = tabbar::layout_for(&w.chrome, slots, scroll);
         let speed = at.map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {

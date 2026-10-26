@@ -53,6 +53,8 @@ const GAP: f32 = 6.0;
 pub const TITLE_PT: f32 = 12.0;
 /// 竖排时一行的高度。
 pub const ROW_HEIGHT: f32 = 30.0;
+/// 侧栏分组时组标题那一行的高度（`docs/design/sidebar-groups.md`）。
+pub const HEADER_HEIGHT: f32 = 24.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
 const SIDE_INSET: f32 = 6.0;
 /// tab 底色和落脚点虚线框的圆角。
@@ -159,6 +161,19 @@ impl TabItem {
     }
 }
 
+/// 侧栏分组时组标题上显示的东西（`docs/design/sidebar-groups.md` §3、§7）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupHeader {
+    pub title: String,
+    /// 组里有几个 tab，收起时藏起来的也算。
+    pub count: usize,
+    pub collapsed: bool,
+    /// Needs Attention：标题前面画一只举起的手。
+    pub attention: bool,
+    /// 收起时显示组里最急的状态（[`TabStatus::summary`]）；展开时为 None。
+    pub status: Option<TabStatus>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Tab(usize),
@@ -168,6 +183,8 @@ pub enum Hit {
     SidebarToggle,
     /// 侧栏的分隔条，按住拖改宽度。
     Grip,
+    /// 侧栏分组时第几个组的标题，点了收起或展开。
+    Header(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +214,8 @@ pub struct TabBarModel {
     /// tab 正在滑（[`crate::tab_slide`]）：画在哪里和指针下面是哪个 tab 对不上，右边那一格照旧
     /// 显示状态，不换成 ×。
     pub sliding: bool,
+    /// 侧栏分组时各组的标题，和 `Layout::headers` 一一对应；不分组时是空的。
+    pub groups: Vec<GroupHeader>,
 }
 
 /// tab 标题的字重，换成 NSFontWeight 的值给就地改名的输入框：活动 tab 是 Medium（0.23），
@@ -243,22 +262,67 @@ pub struct Layout {
     pub grip: Rect,
     /// 栏和网格之间的那条线：横排在栏底，竖排在侧栏靠网格的一边。
     pub border: Rect,
+    /// 侧栏分组时各组的标题，按组的顺序；不分组时是空的。
+    pub headers: Vec<Rect>,
+}
+
+/// 侧栏的一行（[`layout_rows`]）：组标题，或者 tab 列表里的第几个 tab。不分组时每个 tab 一行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Header(usize),
+    Tab(usize),
+}
+
+impl Row {
+    fn height(self) -> f32 {
+        match self {
+            Row::Header(_) => HEADER_HEIGHT,
+            Row::Tab(_) => ROW_HEIGHT,
+        }
+    }
+}
+
+/// 不分组时侧栏的行：每个 tab 一行。
+fn plain_rows(count: usize) -> Vec<Row> {
+    (0..count).map(Row::Tab).collect()
 }
 
 /// 按 [`Chrome`] 给出的区域排 tab。`scroll` 是整排沿排列方向平移出去的长度（逻辑 pt），
 /// 超出范围的按范围算；要露出活动 tab 时先用 [`reveal`] 算。
 pub fn layout_for(chrome: &Chrome, count: usize, scroll: f32) -> Layout {
+    layout_for_rows(chrome, None, count, scroll)
+}
+
+/// 同 [`layout_for`]，侧栏按 `rows` 排（分组时，[`layout_rows`]）；`rows` 是 None 或者 tab 在
+/// 上方时和 [`layout_for`] 一样。
+pub fn layout_for_rows(chrome: &Chrome, rows: Option<&[Row]>, count: usize, scroll: f32) -> Layout {
     let bar = chrome.tab_strip;
+    let plain;
+    let rows = match rows {
+        Some(rows) => rows,
+        None if chrome.placement == TabPlacement::Top => &[][..],
+        None => {
+            plain = plain_rows(count);
+            &plain[..]
+        }
+    };
     let mut l = match chrome.placement {
         TabPlacement::Top => return layout(bar, chrome.reserve_x, count, scroll),
         TabPlacement::Left => {
-            let mut l = layout_vertical(bar, chrome.strip_height, chrome.reserve_x, count, scroll);
+            let mut l = layout_rows(
+                bar,
+                chrome.strip_height,
+                chrome.reserve_x,
+                rows,
+                count,
+                scroll,
+            );
             l.border = Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h);
             l
         }
         TabPlacement::Right => {
             // 红绿灯在窗口左上角，网格上方那一条里，不在侧栏里。
-            let mut l = layout_vertical(bar, chrome.strip_height, 0.0, count, scroll);
+            let mut l = layout_rows(bar, chrome.strip_height, 0.0, rows, count, scroll);
             l.border = Rect::new(bar.x, bar.y, 1.0, bar.h);
             l.right = true;
             l
@@ -367,17 +431,61 @@ fn header_buttons(span: (f32, f32), y: f32, h: f32, anchor: Anchor, toggle: bool
     }
 }
 
-/// 一排 tab 沿排列方向的尺寸：每个 tab 占多长，露出来的长度。
-fn track(chrome: &Chrome, count: usize) -> (f32, f32) {
+/// 一排 tab 沿排列方向的尺寸：全部内容有多长，露出来的长度，以及第 `active` 个 tab 的开头和
+/// 长度。竖排按 `rows` 算（None 时每个 tab 一行），`active` 不在 `rows` 里时按第一行算。
+fn track(chrome: &Chrome, rows: Option<&[Row]>, count: usize, active: usize) -> Track {
     let bar = chrome.tab_strip;
+    let active = active.min(count.saturating_sub(1));
     match chrome.placement {
         TabPlacement::Top => {
             let (_, avail, tab_w) = row(bar, chrome.reserve_x, count);
-            (tab_w, avail)
+            Track {
+                total: count as f32 * tab_w,
+                avail,
+                start: active as f32 * tab_w,
+                item: tab_w,
+            }
         }
         TabPlacement::Left | TabPlacement::Right => {
-            (ROW_HEIGHT, bar.h - chrome.strip_height.clamp(0.0, bar.h))
+            let avail = bar.h - chrome.strip_height.clamp(0.0, bar.h);
+            let plain;
+            let rows = match rows {
+                Some(rows) => rows,
+                None => {
+                    plain = plain_rows(count);
+                    &plain[..]
+                }
+            };
+            let mut start = None;
+            let mut total = 0.0;
+            for &r in rows {
+                if r == Row::Tab(active) {
+                    start = Some(total);
+                }
+                total += r.height();
+            }
+            Track {
+                total,
+                avail,
+                start: start.unwrap_or(0.0),
+                item: ROW_HEIGHT,
+            }
         }
+    }
+}
+
+/// [`track`] 的结果。
+struct Track {
+    total: f32,
+    avail: f32,
+    start: f32,
+    item: f32,
+}
+
+impl Track {
+    /// 平移量的有效范围是 0 到这个值（全放得下时为 0）。
+    fn max_scroll(&self) -> f32 {
+        (self.total - self.avail).max(0.0)
     }
 }
 
@@ -388,19 +496,38 @@ fn max_scroll(item: f32, avail: f32, count: usize) -> f32 {
 
 /// 让 `active` 完整露出来的平移量：已经露出来时不动，否则挪最少的距离。切换、新开 tab 时用。
 pub fn reveal(chrome: &Chrome, count: usize, active: usize, scroll: f32) -> f32 {
-    let (item, avail) = track(chrome, count);
-    let start = active.min(count.saturating_sub(1)) as f32 * item;
+    reveal_rows(chrome, None, count, active, scroll)
+}
+
+/// 同 [`reveal`]，侧栏按 `rows` 排（[`layout_for_rows`]）。
+pub fn reveal_rows(
+    chrome: &Chrome,
+    rows: Option<&[Row]>,
+    count: usize,
+    active: usize,
+    scroll: f32,
+) -> f32 {
+    let t = track(chrome, rows, count, active);
     // 露出来的那段放不下一个 tab 时，对齐它的开头。
-    let lo = (start + item - avail).min(start);
-    scroll
-        .clamp(lo, start)
-        .clamp(0.0, max_scroll(item, avail, count))
+    let lo = (t.start + t.item - t.avail).min(t.start);
+    scroll.clamp(lo, t.start).clamp(0.0, t.max_scroll())
 }
 
 /// 滚轮在 tab 栏上滚了 `delta`（逻辑 pt，正数往后翻）之后的平移量。
 pub fn scrolled(chrome: &Chrome, count: usize, scroll: f32, delta: f32) -> f32 {
-    let (item, avail) = track(chrome, count);
-    (scroll + delta).clamp(0.0, max_scroll(item, avail, count))
+    scrolled_rows(chrome, None, count, scroll, delta)
+}
+
+/// 同 [`scrolled`]，侧栏按 `rows` 排（[`layout_for_rows`]）。
+pub fn scrolled_rows(
+    chrome: &Chrome,
+    rows: Option<&[Row]>,
+    count: usize,
+    scroll: f32,
+    delta: f32,
+) -> f32 {
+    let t = track(chrome, rows, count, 0);
+    (scroll + delta).clamp(0.0, t.max_scroll())
 }
 
 /// 横排：tab 开始的 x、露出来的宽度、每个 tab 的宽度。
@@ -452,6 +579,7 @@ pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
         right: false,
         grip: Rect::default(),
         border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
+        headers: Vec::new(),
     }
 }
 
@@ -459,15 +587,40 @@ pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
 /// 宽度（从侧栏左边算），`scroll` 是整列向上平移的长度。侧栏开关由 [`layout_for`] 按
 /// `Chrome::sidebar` 加上。
 pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scroll: f32) -> Layout {
+    layout_rows(bar, header, reserve, &plain_rows(count), count, scroll)
+}
+
+/// 同 [`layout_vertical`]，按 `rows` 从上往下排（分组时有组标题）。`count` 个 tab 里不在 `rows`
+/// 里的（收起的组里藏起来的）给一个零大小的矩形：不画，也点不到。
+pub fn layout_rows(
+    bar: Rect,
+    header: f32,
+    reserve: f32,
+    rows: &[Row],
+    count: usize,
+    scroll: f32,
+) -> Layout {
     let header = header.clamp(0.0, bar.h);
     let area = Rect::new(bar.x, bar.y + header, bar.w, bar.h - header);
-    let offset = scroll.clamp(0.0, max_scroll(ROW_HEIGHT, area.h, count));
-    let tabs = (0..count)
-        .map(|i| {
-            let y = area.y + i as f32 * ROW_HEIGHT - offset;
-            tab_rects(Rect::new(bar.x, y, bar.w, ROW_HEIGHT))
-        })
-        .collect();
+    let total: f32 = rows.iter().map(|r| r.height()).sum();
+    let offset = scroll.clamp(0.0, (total - area.h).max(0.0));
+    let mut tabs = vec![tab_rects(Rect::new(bar.x, area.y, 0.0, 0.0)); count];
+    let mut headers = Vec::new();
+    let mut y = area.y - offset;
+    for &r in rows {
+        let rect = Rect::new(bar.x, y, bar.w, r.height());
+        match r {
+            Row::Tab(i) if i < count => tabs[i] = tab_rects(rect),
+            Row::Tab(_) => {}
+            Row::Header(g) => {
+                if headers.len() <= g {
+                    headers.resize(g + 1, Rect::default());
+                }
+                headers[g] = rect;
+            }
+        }
+        y += r.height();
+    }
     // 加号在头部右端；放不下（侧栏窄到红绿灯右边没地方）时宽度为 0，不画、点不到。
     let span = (bar.x + reserve.clamp(0.0, bar.w), bar.x + bar.w);
     let (toggle, plus) = header_buttons(span, bar.y, header, Anchor::End(BUTTON_INSET), false);
@@ -482,6 +635,7 @@ pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scrol
         right: false,
         grip: Rect::default(),
         border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
+        headers,
     }
 }
 
@@ -516,6 +670,9 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
     }
     if !contains(layout.area, x, y) {
         return None;
+    }
+    if let Some(g) = layout.headers.iter().position(|&r| contains(r, x, y)) {
+        return Some(Hit::Header(g));
     }
     let (i, rects) = layout
         .tabs
@@ -806,8 +963,10 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         );
     }
     let count = model.tabs.len().min(layout.tabs.len());
+    // 收起的组里藏起来的 tab 是零大小的矩形（[`layout_rows`]），不画。
+    let shown = |i: usize| layout.tabs[i].tab.w > 0.0 && layout.tabs[i].tab.h > 0.0;
     let order = (0..count)
-        .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden)
+        .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden && shown(i))
         .chain(model.dragging.filter(|&i| i < count));
     let dim = faded(colors);
     let base = colors;
@@ -1468,6 +1627,65 @@ mod tests {
         })
     }
 
+    /// 分组时按行排：组标题 24 pt、tab 一行照旧，组内按给的顺序；不在行里的 tab（收起的组里
+    /// 藏起来的）是零大小的矩形，点不到。点组标题是 Header。
+    #[test]
+    fn grouped_rows_stack_headers_and_tabs() {
+        use Row::{Header, Tab};
+        let bar = Rect::new(0.0, 0.0, 220.0, 640.0);
+        let rows = [Header(0), Tab(2), Tab(0), Header(1), Tab(1)];
+        let l = layout_rows(bar, H, 0.0, &rows, 4, 0.0);
+        let row = |y: f32, h: f32| Rect::new(0.0, H + y, 220.0, h);
+        assert_eq!(
+            l.headers,
+            [row(0.0, HEADER_HEIGHT), row(84.0, HEADER_HEIGHT)]
+        );
+        assert_eq!(l.tabs[2].tab, row(24.0, ROW_HEIGHT));
+        assert_eq!(l.tabs[0].tab, row(54.0, ROW_HEIGHT));
+        assert_eq!(l.tabs[1].tab, row(108.0, ROW_HEIGHT));
+        assert_eq!((l.tabs[3].tab.w, l.tabs[3].tab.h), (0.0, 0.0), "hidden");
+        assert_eq!(hit(&l, 100.0, H + 12.0), Some(Hit::Header(0)));
+        assert_eq!(hit(&l, 100.0, H + 90.0), Some(Hit::Header(1)));
+        assert_eq!(hit(&l, 100.0, H + 40.0), Some(Hit::Tab(2)));
+        assert_eq!(hit(&l, 100.0, H + 120.0), Some(Hit::Tab(1)));
+        assert_eq!(hit(&l, 100.0, H + 150.0), None, "below the last row");
+        // 不分组时每个 tab 一行，和原来的竖排一样。
+        let plain = layout_rows(bar, H, 0.0, &[Tab(0), Tab(1)], 2, 0.0);
+        assert_eq!(plain, layout_vertical(bar, H, 0.0, 2, 0.0));
+        assert!(plain.headers.is_empty());
+    }
+
+    /// 分组时露出活动 tab、滚轮的范围都按行算：组标题也占高度，排在后面的组里的 tab 要多滚。
+    #[test]
+    fn grouped_rows_scroll_by_their_height() {
+        use Row::{Header, Tab};
+        let c = chrome(TabPlacement::Left, 1000.0, 300.0);
+        let avail = 300.0 - H;
+        let n = 12;
+        // 每组 3 个：Header, Tab, Tab, Tab, Header, ...，tab 列表的顺序倒过来排。
+        let rows: Vec<Row> = (0..n)
+            .rev()
+            .collect::<Vec<_>>()
+            .chunks(3)
+            .enumerate()
+            .flat_map(|(g, tabs)| std::iter::once(Header(g)).chain(tabs.iter().map(|&i| Tab(i))))
+            .collect();
+        let total = 4.0 * HEADER_HEIGHT + n as f32 * ROW_HEIGHT;
+        assert_eq!(scrolled_rows(&c, Some(&rows), n, 0.0, 1.0e6), total - avail);
+        for active in [0, 5, n - 1] {
+            let scroll = reveal_rows(&c, Some(&rows), n, active, 0.0);
+            let l = layout_for_rows(&c, Some(&rows), n, scroll);
+            let t = l.tabs[active].tab;
+            assert!(
+                t.y >= l.area.y && t.y + t.h <= l.area.y + l.area.h + 0.01,
+                "active {active} at {t:?}"
+            );
+        }
+        // tab 0 排在最后一组的最后：要滚到底才露出来。
+        assert_eq!(reveal_rows(&c, Some(&rows), n, 0, 0.0), total - avail);
+        assert_eq!(reveal_rows(&c, Some(&rows), n, n - 1, 50.0), HEADER_HEIGHT);
+    }
+
     #[test]
     fn vertical_rows_and_hits() {
         let bar = Rect::new(0.0, 0.0, 220.0, 640.0);
@@ -1631,6 +1849,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar,
             sliding: false,
+            groups: Vec::new(),
         };
         let side = |placement, collapsed| {
             crate::chrome::layout(&crate::chrome::ChromeInput {
@@ -1753,6 +1972,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar: false,
             sliding: false,
+            groups: Vec::new(),
         };
         // 右侧布局：侧栏，加上网格上方让给红绿灯的那一条（左侧布局没有这一条，侧栏的画法一样）
         let c = chrome(TabPlacement::Right, w, h);
@@ -1873,6 +2093,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar: false,
             sliding: false,
+            groups: Vec::new(),
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -2049,6 +2270,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar: false,
             sliding: false,
+            groups: Vec::new(),
         };
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut render = |model: &TabBarModel, l: &Layout| {
@@ -2209,6 +2431,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar: false,
             sliding: false,
+            groups: Vec::new(),
         };
         for colors in [
             kelp_render::theme::Theme::dark().ui,
@@ -2326,6 +2549,7 @@ mod tests {
                 renaming: None,
                 collapsing_sidebar: false,
                 sliding,
+                groups: Vec::new(),
             };
             let mut ui = UiList::new(renderer.text_measurer());
             build(&mut ui, &model, &l, &colors);
@@ -2429,6 +2653,7 @@ mod tests {
                 renaming,
                 collapsing_sidebar: false,
                 sliding: false,
+                groups: Vec::new(),
             };
             let mut ui = UiList::new(renderer.text_measurer());
             build(&mut ui, &model, &l, &colors);
@@ -2526,6 +2751,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar: false,
             sliding: false,
+            groups: Vec::new(),
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -2865,6 +3091,7 @@ mod tests {
             renaming: None,
             collapsing_sidebar: false,
             sliding: false,
+            groups: Vec::new(),
         };
         let mut render = |l: &Layout,
                           hovered: Option<Hit>,
