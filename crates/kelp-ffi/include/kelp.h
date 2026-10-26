@@ -1154,8 +1154,9 @@ kelp_string_s kelp_window_visible_text(kelp_window_t win);
  * - find_step：查找栏里的 Return（backward false）、Shift-Return（true），以及栏上的 Previous
  *   Match、Next Match 按钮。往新（往下）是下一个，到头循环。菜单的 ⌘G、⇧⌘G 走 kelp_window_command。
  * - find_close：焦点在查找栏里时的 Esc、Close 按钮。Rust 收起高亮，把当前匹配设成选区（只含空白的
- *   不设），再发 FIND_HIDE；Swift 不自己收起，等 FIND_HIDE。焦点在终端 view 上时，Esc 照常发给
- *   终端程序，不收起查找栏。
+ *   不设），再发 FIND_HIDE；Swift 不自己收起，等 FIND_HIDE。焦点在终端 view 上时，Esc 照常交给
+ *   kelp_window_key：查找栏开着时，Rust 把不带修饰键的 Esc 当成 find_close，不交给终端程序；
+ *   查找栏关着、或者带修饰键时，照常交给程序。拖着 tab 时 Esc 先取消拖动。
  * - find_bar_rect：查找栏现在实际占的矩形（pt，原点在 view 左上角，伸出 FIND_FRAME 区域的部分也
  *   算）。每次放好查找栏（收到 FIND_FRAME 以后、自己改了宽度以后）调一次；NULL 表示不挡。Rust 跳到
  *   匹配时让当前项不落在这块下面（alt screen 没有历史可滚，挡住就挡住）。
