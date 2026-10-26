@@ -4,7 +4,8 @@
 //!
 //! - 落点按没有空位的布局算（被拖的 tab 还在原位），所以空位出现以后指针不动时落点不会来回跳；
 //! - 只在落点所在的组里让出一格：被拖的那一行挪到落点，它原来占的位置并掉；
-//! - 落在收起的组的标题上就放进这个组，排在最后，标题高亮，不让空位；
+//! - 落在收起的组的标题上就放进这个组，排在最后，标题高亮，不让空位。被拖的 tab 本来就在这个
+//!   收起的组里（它是当前 tab，收起时还露着）时不算落在标题上，原地松手不挪；
 //! - 系统拖动经过时拖的东西不在这些行里（别的窗口的 tab、pane，或者从这里拖出去、原位收起的
 //!   tab），指针越过一行的中线就算越过了这一行。
 
@@ -33,7 +34,8 @@ impl Drop {
 /// 栏里拖第 `from` 个 tab 时，它的中点越过一行靠近它的那条边（上面的行看下边，下面的行看上边）
 /// 就算越过了这一行，和不分组时拖动排序一样；拖的东西不在 `rows` 里（`from` 是 None）时看中线。
 /// 越过了哪个组标题就落在哪个组，在组里越过了几个成员就插在第几个后面；在第一个组标题上面算
-/// 第一个组的开头。`collapsed(g)` 说第 `g` 个组收起着。没有组时为 None。
+/// 第一个组的开头。落在收起的组里是 [`Drop::Header`]，被拖的 tab 自己在这个组里时除外。
+/// `collapsed(g)` 说第 `g` 个组收起着。没有组时为 None。
 pub fn target(
     layout: &Layout,
     rows: &[Row],
@@ -69,7 +71,14 @@ pub fn target(
         }
     }
     let group = group?;
-    Some(if collapsed(group) {
+    // 被拖的那一行在哪个组里。
+    let mine = here.and_then(|h| {
+        rows[..h].iter().rev().find_map(|&r| match r {
+            Row::Header(g) => Some(g),
+            Row::Tab(_) => None,
+        })
+    });
+    Some(if collapsed(group) && mine != Some(group) {
         Drop::Header(group)
     } else {
         Drop::Row { group, at }
@@ -211,6 +220,21 @@ mod tests {
             target(&l, &rows, shut, None, 90.0),
             Some(Drop::Row { group: 0, at: 2 })
         );
+        // 被拖的 tab 自己在收起的组 1 里（它是当前 tab，露着）：不算落在标题上。
+        let mine = [Header(0), Tab(0), Tab(2), Header(1), Tab(1)];
+        let l = laid(&mine);
+        let own = |center: f32| target(&l, &mine, shut, Some(1), center);
+        assert_eq!(
+            own(123.0),
+            Some(Drop::Row { group: 1, at: 0 }),
+            "its own row"
+        );
+        assert_eq!(
+            own(110.0),
+            Some(Drop::Row { group: 1, at: 0 }),
+            "past its header"
+        );
+        assert_eq!(own(60.0), Some(Drop::Row { group: 0, at: 1 }));
         // 从这里拖出去的 tab 不在行里：`from` 是一个不在 `rows` 里的下标也按中线算。
         assert_eq!(
             target(&l, &rows, open, Some(9), 39.0),

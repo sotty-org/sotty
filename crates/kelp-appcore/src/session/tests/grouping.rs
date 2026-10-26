@@ -866,6 +866,59 @@ fn a_system_drag_scrolls_the_grouped_sidebar_to_the_end() {
     h.app.drag_end(WIN);
 }
 
+/// 当前 tab 在收起的组里（收起时它还露着）：轻拖一下、没离开自己那一行就松手，自己组的标题不亮，
+/// 顺序不变。拖出窗口再松回自己组的标题上也不挪。
+#[test]
+#[cfg(target_os = "macos")]
+fn letting_go_in_its_own_collapsed_group_moves_nothing() {
+    let (mut h, t) = seen_in_groups();
+    // 当前 tab 换成 t0（Other：t0 t2，t0 排在 tab 列表最前面）；收起 Other，只露出 t0。
+    h.app.tab_select(WIN, t[0]);
+    h.app.toggle_group(WIN, 1);
+    h.app.render(WIN);
+    let (x, y) = tab_center(&h, 0);
+    hold_tab_at(&mut h, 0, (x, y + 6.0));
+    assert!(ws(&h.app).dragged_tab().is_some(), "dragging");
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    assert!(
+        heads.iter().all(|g| !g.drop_target),
+        "its own header stays dark"
+    );
+    release(&mut h);
+    assert_eq!(h.tabs(WIN), t);
+    assert_eq!(h.app.overrides.count(), 0);
+
+    tear(&mut h, 0);
+    let l = arranged(&h);
+    let at = center(l.headers[1]);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Header(1))));
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), t, "already in that group");
+    assert_eq!(h.app.overrides.count(), 0);
+}
+
+/// 侧栏分组时右键菜单的 Close Tabs Below 关看到的、在它下面的 tab：t3 在 tab 列表的最后，但看到的
+/// 顺序是 t1 t3 t0 t2，关的是 t0、t2。
+#[test]
+#[cfg(target_os = "macos")]
+fn close_tabs_below_closes_the_rows_below() {
+    let (mut h, t) = seen_in_groups();
+    assert!(h.app.open_tab_menu(WIN, t[3], (10.0, 10.0)));
+    drain(&mut h.app, |_| {});
+    h.app
+        .context_command(context_menu::id(Item::CloseTabsAfter));
+    // 里面有在跑的任务时先问，确认了再关。
+    for (id, _, _) in confirms(&mut h.app) {
+        h.app.main_message(MainMsg::DialogResult {
+            id,
+            answer: Answer::Confirm,
+        });
+    }
+    assert_eq!(h.tabs(WIN), [t[1], t[3]]);
+}
+
 /// 读回来的 chrome 层（tab 栏、侧栏）的像素。窗口的 surface 读不回像素，换成同样大小的离屏
 /// 渲染器再画。
 #[cfg(target_os = "macos")]

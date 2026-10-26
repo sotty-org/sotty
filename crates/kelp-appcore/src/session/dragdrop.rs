@@ -200,8 +200,11 @@ impl Session {
             (item, DropAt::Group(drop)) => {
                 let end = self.windows.get(win).map_or(0, |ws| ws.tabs.len());
                 let tab = match item {
+                    // 拖回自己的窗口时不先挪到最后，组里的位置由 drop_in_group 定。
                     Dragged::Tab(tab) => {
-                        self.tab_move_to_window(win, tab, end);
+                        if self.windows.of_tab(tab) != Some(win) {
+                            self.tab_move_to_window(win, tab, end);
+                        }
                         Some(tab)
                     }
                     Dragged::Pane(pane) => {

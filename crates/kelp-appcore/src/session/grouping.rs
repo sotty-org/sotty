@@ -71,6 +71,10 @@ impl Session {
         else {
             return;
         };
+        // 松在自己所在的收起的组的标题上（拖出窗口又拖回来）：已经在这个组里，不挪。
+        if matches!(drop, Drop::Header(_)) && group.tabs.contains(&tab) {
+            return;
+        }
         let order: Vec<TabId> = ws.tabs.iter().collect();
         let shown: Vec<TabId> = ws
             .shown_members(v, drop.group())
