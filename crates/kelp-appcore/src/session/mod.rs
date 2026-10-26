@@ -1002,6 +1002,46 @@ pub struct Session {
     next_image_paste: u64,
     /// 所有 pane 的 PTY 线程，退出时等它们收完尸（[`Session::shutdown`]）。
     ptys: kelp_term::io::PtyTracker,
+    /// 单元测试里 socket、粘贴图片、命令行工具目录都放在这里，不碰用户的目录。放在最后：字段按
+    /// 声明的顺序 drop，socket（`ipc`）要先关，目录后删。
+    #[cfg(test)]
+    test_root: TestRoot,
+}
+
+/// 单元测试的 Session 自己的临时目录。drop 时 socket 应该已经关了：还在说明它比 `ipc` 先
+/// drop，目录删掉以后服务线程还在跑。
+#[cfg(test)]
+struct TestRoot(tempfile::TempDir);
+
+#[cfg(test)]
+impl TestRoot {
+    fn new() -> Self {
+        Self(tempfile::tempdir().expect("a temporary directory for the session"))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let sockets: Vec<_> = std::fs::read_dir(self.path().join("run"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".sock"))
+            .collect();
+        assert!(
+            sockets.is_empty(),
+            "the test root went before the socket closed: {sockets:?}"
+        );
+    }
 }
 
 /// 对一个窗口求值的命令状态（按键分发、菜单校验）：tab 数、选区、侧栏、全屏都读这个窗口的。
@@ -1099,6 +1139,12 @@ impl Session {
     ) -> Self {
         let main_queue = MainQueue::new(waker);
         let restore_mode = loaded.config.window.restore;
+        #[cfg(test)]
+        let test_root = TestRoot::new();
+        #[cfg(all(unix, not(test)))]
+        let paste_store = paste::PasteStore::new();
+        #[cfg(all(unix, test))]
+        let paste_store = paste::PasteStore::in_dir(test_root.path(), std::process::id());
         Self {
             main_tx: main_queue.sender(),
             main_queue,
@@ -1176,7 +1222,7 @@ impl Session {
             #[cfg(feature = "frame-stats")]
             bench: None,
             #[cfg(unix)]
-            paste_store: paste::PasteStore::new(),
+            paste_store,
             #[cfg(unix)]
             image_pastes: Vec::new(),
             #[cfg(unix)]
@@ -1184,6 +1230,8 @@ impl Session {
             ptys: Default::default(),
             #[cfg(unix)]
             image_worker: None,
+            #[cfg(test)]
+            test_root,
         }
     }
 

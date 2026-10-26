@@ -733,3 +733,23 @@ fn the_config_watcher_runs_off_the_main_thread() {
         "dropping the session took {took:?}"
     );
 }
+
+/// 单元测试的 Session 把 socket 放在自己的临时目录里；drop 以后 socket 先关，目录随后删掉。
+#[test]
+fn a_test_session_keeps_its_socket_in_its_own_directory() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.start();
+    let root = app.test_root.path().to_owned();
+    let socket = app
+        .ipc
+        .as_ref()
+        .expect("the socket started")
+        .path()
+        .to_owned();
+    assert!(socket.starts_with(&root), "{}", socket.display());
+    assert!(socket.exists());
+    drop(app);
+    assert!(!socket.exists());
+    assert!(!root.exists());
+}

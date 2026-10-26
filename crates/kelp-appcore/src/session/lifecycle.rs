@@ -152,10 +152,10 @@ impl Session {
         });
         #[cfg(unix)]
         {
-            self.bin_dir = bin_dir::setup(self.paths.cli.as_deref());
+            self.bin_dir = self.setup_bin_dir();
             self.sweep_pastes();
         }
-        match ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone())) {
+        match self.start_ipc() {
             Ok(handle) => {
                 info!("listening on {}", handle.path().display());
                 self.ipc = Some(handle);
@@ -175,6 +175,33 @@ impl Session {
             self.fill_new_window(win);
         }
         self.started = true;
+    }
+
+    #[cfg(all(unix, not(test)))]
+    fn setup_bin_dir(&self) -> Option<bin_dir::BinDir> {
+        bin_dir::setup(self.paths.cli.as_deref())
+    }
+
+    /// 单元测试：建在这个 Session 自己的临时目录下，不建、不清用户 $TMPDIR 下的 `kelp-<pid>`。
+    #[cfg(all(unix, test))]
+    fn setup_bin_dir(&self) -> Option<bin_dir::BinDir> {
+        bin_dir::setup_in(self.test_root.path(), self.paths.cli.as_deref())
+    }
+
+    #[cfg(not(test))]
+    fn start_ipc(&self) -> std::io::Result<kelp_ipc::ServerHandle> {
+        ipc::start(self.tokens.clone(), ProxySink(self.main_tx.clone()))
+    }
+
+    /// 单元测试：socket 放在这个 Session 自己的临时目录下，不碰用户的运行目录。
+    #[cfg(test)]
+    fn start_ipc(&self) -> std::io::Result<kelp_ipc::ServerHandle> {
+        ipc::start_in(
+            &self.test_root.path().join("run"),
+            std::process::id(),
+            self.tokens.clone(),
+            ProxySink(self.main_tx.clone()),
+        )
     }
 
     /// 删掉崩溃的实例留下的粘贴图片（可能是敏感的截图）。
