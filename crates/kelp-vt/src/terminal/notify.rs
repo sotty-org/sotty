@@ -28,8 +28,9 @@ const MAX_ID: usize = 64;
 /// 回报、紧急程度、自动关闭时间。
 const QUERY_CAPS: &str = "a=focus:o=unfocused:p=?,title,body:s=system,silent";
 
-/// 一段 OSC 99 处理完要做的事。
-#[derive(Debug, PartialEq, Eq)]
+/// 一段 OSC 99 处理完要做的事。只在测试里 derive Debug：通知的文字和查询的 id 是程序写的，
+/// 不能打进日志。
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum Action {
     Nothing,
     /// 查询的回复（不含 `ESC ]` 和终止符）。
@@ -362,6 +363,19 @@ mod tests {
         // 到上限正好的收。
         let full = "y".repeat(MAX_FIELD);
         assert_eq!(n.apply(b"i=a", full.as_bytes()), notify(&full, "", false));
+
+        // base64 段按解出来的字节算：两段各解出一半多一点，第二段就超了。
+        let half = b64(&"z".repeat(MAX_FIELD / 2 + 1));
+        n.apply(b"i=e:d=0:e=1:p=body", half.as_bytes());
+        n.apply(b"i=e:d=0:e=1:p=body", half.as_bytes());
+        assert_eq!(n.pending[0].body.bytes.capacity(), 0, "freed");
+        assert_eq!(n.apply(b"i=e:e=1:p=body", half.as_bytes()), Action::Nothing);
+        assert!(n.pending.is_empty());
+        let full = "w".repeat(MAX_FIELD);
+        assert_eq!(
+            n.apply(b"i=e:e=1:p=body", b64(&full).as_bytes()),
+            notify("", &full, false)
+        );
     }
 
     #[test]
