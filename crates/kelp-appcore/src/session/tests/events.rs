@@ -2175,6 +2175,9 @@ fn a_zoomed_pane_keeps_its_exit_zoom_cell() {
     assert_eq!(drawn(&mut h), None, "while selecting");
     h.app.mouse_button(WIN, left, false, Some(1));
     assert_eq!(drawn(&mut h), Some((full, false)));
+    ws_mut(&mut h.app).scrollbar.drag = Some(0.0);
+    assert_eq!(drawn(&mut h), None, "while dragging the scrollbar");
+    ws_mut(&mut h.app).scrollbar.drag = None;
 
     click_button(&mut h, full, Part::Zoom);
     assert!(!h.app.panes.tree(b.tab).unwrap().zoomed(), "restored");
