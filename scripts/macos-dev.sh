@@ -46,21 +46,31 @@ esac
 installed="$install_dir/Kelp.app"
 # 比的是文件（-ef 比 inode），不是路径字符串：经 /tmp 和 /private/tmp、符号链接、多余的 / 启动的都认得出。
 # ps 给的是相对路径（在可执行文件所在目录里用 ./Kelp 启动）时，按那个进程的 cwd 补全；这要跑 lsof，
-# 所以只对名字是 Kelp 的这么做。
+# 所以只对名字是 Kelp 的这么做。lsof 取不到 cwd 时当作可能在跑、拒绝：误拒只要用户退出再跑一次，误放
+# 会在运行中的 Kelp 底下换掉它的包。进程在这之间已经退出的不算。
 refuse_if_running() {
-    local exe="$installed/Contents/MacOS/Kelp" pid comm cwd running=
+    local exe="$installed/Contents/MacOS/Kelp" pid comm cwd running= unknown=
     [ -e "$exe" ] || return 0
     while read -r pid comm; do
         if [ "${comm#/}" = "$comm" ]; then
             [ "${comm##*/}" = Kelp ] || continue
             cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || true
+            if [ -z "$cwd" ]; then
+                ps -p "$pid" >/dev/null && unknown="$unknown $pid"
+                continue
+            fi
             comm="$cwd/$comm"
         fi
         if [ "$comm" -ef "$exe" ]; then running="$running $pid"; fi
     done < <(ps -axo pid=,comm=)
-    [ -z "$running" ] && return 0
-    echo "$0: $installed is running (pid$running); quit it and run again" >&2
-    exit 1
+    if [ -n "$running" ]; then
+        echo "$0: $installed is running (pid$running); quit it and run again" >&2
+        exit 1
+    fi
+    if [ -n "$unknown" ]; then
+        echo "$0: could not tell whether $installed is running (pid$unknown, started as ./Kelp); quit it and run again" >&2
+        exit 1
+    fi
 }
 [ "$action" != install ] || refuse_if_running
 cd "$(dirname "$0")/.."
@@ -160,17 +170,21 @@ check_signature() {
 }
 # 装：先拷到目标目录里的临时目录，校验签名，再把旧的挪开、新的挪进去；哪一步失败旧的都还在。
 # 退出时（包括中途失败、Ctrl-C、kill）由 finish_install 收尾：旧的已经挪开、新的没挪进去时先挪回来；
-# 挪不回来就留着临时目录，告诉用户旧的在哪里，不删。
+# 挪不回来就留着临时目录，告诉用户旧的在哪里，不删。临时目录删不掉（例如里面有锁住的文件）不算失败：
+# 新的已经装好时照常结束，只提示残留在哪里。只收一次尾。
 stage=
 finish_install() {
     [ -n "$stage" ] || return 0
-    if [ -e "$stage/old.app" ] && [ ! -e "$installed" ]; then
-        if ! mv "$stage/old.app" "$installed"; then
-            echo "$0: the previous Kelp.app is at $stage/old.app; move it back to $installed" >&2
+    local dir=$stage
+    stage=
+    if [ -e "$dir/old.app" ] && [ ! -e "$installed" ]; then
+        if ! mv "$dir/old.app" "$installed"; then
+            echo "$0: the previous Kelp.app is at $dir/old.app; move it back to $installed" >&2
             return 0
         fi
     fi
-    rm -rf "$stage"
+    rm -rf "$dir" 2>/dev/null ||
+        echo "$0: warning: could not remove $dir; delete it yourself" >&2
 }
 install_app() {
     local built="$target/xcode/$config/Kelp.app"
@@ -191,7 +205,6 @@ install_app() {
         exit 1
     fi
     finish_install
-    stage=
     # Finder 和 Dock 按修改时间刷新图标缓存。
     touch "$installed"
     echo "installed $installed ($version)"
