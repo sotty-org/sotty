@@ -35,7 +35,7 @@ impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { pane_id, token: _ } = self;
         f.debug_struct("Auth")
-            .field("pane_id", pane_id)
+            .field("pane_id", &format_args!("{}", quoted(pane_id)))
             .field("token", &"<redacted>")
             .finish()
     }
@@ -120,7 +120,7 @@ fn shorten_strings(value: &mut Value) {
 
 /// hook 原样转发的事件。`payload` 是 hook 从 stdin 收到的 JSON，由 kelp-agents 解析，
 /// 这样 Codex 的 hook 信任不会因为 Kelp 升级而失效（调研 §6.6）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentEvent {
     pub v: u32,
     #[serde(flatten)]
@@ -137,7 +137,7 @@ pub struct AgentEvent {
 }
 
 /// 直接上报状态（`kelp agent report`），给不装 hook 的脚本用。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentReport {
     pub v: u32,
     #[serde(flatten)]
@@ -155,7 +155,7 @@ pub struct AgentReport {
 }
 
 /// `session.list` 的结果里的一项。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub pane_id: String,
     /// 在 tab 栏里的位置，0 起。
@@ -166,6 +166,79 @@ pub struct SessionInfo {
     pub cwd: Option<String>,
     pub pid: u32,
     pub exited: bool,
+}
+
+// 对端发来的名字截到 [`MAX_QUOTED`] 字节；payload、说明、标题、目录可能带命令行、路径：只给
+// 字节数。
+impl std::fmt::Debug for AgentEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            v,
+            auth,
+            agent,
+            event,
+            agent_pid,
+            payload,
+        } = self;
+        f.debug_struct("AgentEvent")
+            .field("v", v)
+            .field("auth", auth)
+            .field("agent", &format_args!("{}", quoted(agent)))
+            .field("event", &format_args!("{}", quoted(event)))
+            .field("agent_pid", agent_pid)
+            .field("payload_bytes", &encoded_len(payload))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AgentReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            v,
+            auth,
+            state,
+            kind,
+            session_id,
+            agent_pid,
+            msg,
+        } = self;
+        let quote = |s: &Option<String>| match s {
+            Some(s) => format!("Some({})", quoted(s)),
+            None => "None".to_owned(),
+        };
+        f.debug_struct("AgentReport")
+            .field("v", v)
+            .field("auth", auth)
+            .field("state", &format_args!("{}", quoted(state)))
+            .field("kind", &format_args!("{}", quote(kind)))
+            .field("session_id", &format_args!("{}", quote(session_id)))
+            .field("agent_pid", agent_pid)
+            .field("msg_bytes", &msg.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for SessionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            pane_id,
+            tab_index,
+            active,
+            title,
+            cwd,
+            pid,
+            exited,
+        } = self;
+        f.debug_struct("SessionInfo")
+            .field("pane_id", pane_id)
+            .field("tab_index", tab_index)
+            .field("active", active)
+            .field("title_bytes", &title.len())
+            .field("cwd_bytes", &cwd.as_ref().map(String::len))
+            .field("pid", pid)
+            .field("exited", exited)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,9 +304,9 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
     })
 }
 
-/// 对端发来的字符串写进错误信息（会进日志）时最多留 [`MAX_QUOTED`] 字节，超了截断并标出原长度：
+/// 对端发来的字符串写进错误信息和日志时最多留 [`MAX_QUOTED`] 字节，超了截断并标出原长度：
 /// 不让一行日志被几百 KB 的垃圾撑满。
-fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     if s.len() <= MAX_QUOTED {
         return format!("{s:?}");
     }
@@ -244,7 +317,8 @@ fn quoted(s: &str) -> String {
     format!("{:?}… ({} bytes)", &s[..end], s.len())
 }
 
-const MAX_QUOTED: usize = 64;
+/// [`quoted`] 最多留的字节数。
+pub const MAX_QUOTED: usize = 64;
 
 fn params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(|e| format!("invalid params: {}", reason(&e)))
@@ -395,6 +469,11 @@ mod tests {
             line("2.0", &long, false),
             format!("unsupported protocol version None for {cut}")
         );
+        // 全是一个字节的字符：65 个正好留 64 个。
+        assert_eq!(
+            line("2.0", &"a".repeat(65), true),
+            format!("unknown method \"{}\"… (65 bytes)", "a".repeat(64))
+        );
         let exact = "b".repeat(64);
         assert_eq!(
             line("2.0", &exact, true),
@@ -403,6 +482,71 @@ mod tests {
         assert_eq!(
             line("1.0", "x", true),
             "unsupported jsonrpc version \"1.0\""
+        );
+    }
+
+    /// 整串比对：多打一个字段、把说明或路径换成原文都会挂。对端发来的名字截到 64 字节。
+    #[test]
+    fn message_debug_is_exact() {
+        let v = PROTOCOL_VERSION;
+        let event = AgentEvent {
+            v,
+            auth: auth(),
+            agent: "claude".into(),
+            event: "e".repeat(65),
+            agent_pid: Some(7),
+            payload: serde_json::json!({ "msg": "~/secret" }),
+        };
+        assert_eq!(
+            format!("{event:?}"),
+            format!(
+                concat!(
+                    r#"AgentEvent {{ v: {}, auth: Auth {{ pane_id: "pane", token: "<redacted>" }}, "#,
+                    r#"agent: "claude", event: "{}"… (65 bytes), agent_pid: Some(7), payload_bytes: 18 }}"#,
+                ),
+                v,
+                "e".repeat(64)
+            )
+        );
+        let report = AgentReport {
+            v,
+            auth: Auth {
+                pane_id: "p".repeat(100),
+                token: "tok".into(),
+            },
+            state: "blocked".into(),
+            kind: Some("permission".into()),
+            session_id: None,
+            agent_pid: None,
+            msg: Some("approve ~/secret".into()),
+        };
+        assert_eq!(
+            format!("{report:?}"),
+            format!(
+                concat!(
+                    r#"AgentReport {{ v: {}, auth: Auth {{ pane_id: "{}"… (100 bytes), token: "<redacted>" }}, "#,
+                    r#"state: "blocked", kind: Some("permission"), session_id: None, agent_pid: None, "#,
+                    r#"msg_bytes: Some(16) }}"#,
+                ),
+                v,
+                "p".repeat(64)
+            )
+        );
+        let info = SessionInfo {
+            pane_id: "pane".into(),
+            tab_index: 2,
+            active: true,
+            title: "ssh secret-host".into(),
+            cwd: Some("/secret".into()),
+            pid: 42,
+            exited: false,
+        };
+        assert_eq!(
+            format!("{info:?}"),
+            concat!(
+                r#"SessionInfo { pane_id: "pane", tab_index: 2, active: true, title_bytes: 15, "#,
+                r#"cwd_bytes: Some(7), pid: 42, exited: false }"#,
+            )
         );
     }
 
