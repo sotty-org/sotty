@@ -275,7 +275,8 @@ impl TabDrag {
     ///   夹在露出来的区域里；
     /// - 离开 tab 栏以后按进度变成拖动图像：大小从 tab 变成 [`TabDrag::image_size`]，指针在里面的
     ///   比例位置和按下时在 tab 里的一样；沿排列方向的夹紧跟着慢慢松开，离开 tab 栏的那一下
-    ///   不横跳。进度到 1 时就是拖动图像（kelp.h 的 BEGIN_TAB_DRAG 的 rect）。
+    ///   不横跳。分组的侧栏里标题的缩进（[`Layout::indent`]）也跟着进度退到 0，离开侧栏的那一下
+    ///   标题不横跳。进度到 1 时就是拖动图像（kelp.h 的 BEGIN_TAB_DRAG 的 rect）。
     pub fn drawn(&self, layout: &Layout, view: Rect, now: Instant) -> TabRects {
         let original = &layout.tabs[self.from];
         let tab = original.tab;
@@ -302,12 +303,15 @@ impl TabDrag {
         let moved = Rect::new(tab.x + dx, tab.y + dy, tab.w, tab.h);
         let (w, h) = self.image_size(tab, now);
         let image = Rect::new(x - self.grip.0 * w, y - self.grip.1 * h, w, h);
-        crate::tabbar::tab_rects(Rect::new(
-            lerp(moved.x, image.x, t),
-            lerp(moved.y, image.y, t),
-            lerp(moved.w, image.w, t),
-            lerp(moved.h, image.h, t),
-        ))
+        crate::tabbar::indented(
+            Rect::new(
+                lerp(moved.x, image.x, t),
+                lerp(moved.y, image.y, t),
+                lerp(moved.w, image.w, t),
+                lerp(moved.h, image.h, t),
+            ),
+            layout.indent * (1.0 - t),
+        )
     }
 }
 
@@ -702,6 +706,41 @@ mod tests {
         assert!(d.torn(&c, view));
         d.moved(-TEAR - 1.0, H + 10.0);
         assert!(d.torn(&c, view), "left of the sidebar");
+    }
+
+    /// 分组的侧栏：在栏里拖时标题照旧缩进；离开侧栏以后缩进跟着进度退到 0，刚离开时标题不横跳，
+    /// 到 1 时就是拖动图像，不缩进。
+    #[test]
+    fn the_group_indent_follows_the_morph() {
+        let rows = [
+            tabbar::Row::Header(0),
+            tabbar::Row::Tab(0),
+            tabbar::Row::Tab(1),
+        ];
+        let l = tabbar::layout_rows(Rect::new(0.0, 0.0, 220.0, 640.0), H, 0.0, &rows, 2, 0.0);
+        let indent = |r: &TabRects| r.title.x - r.tab.x;
+        let flush = indent(&tabbar::tab_rects(l.tabs[0].tab));
+        assert!(l.indent > 0.0);
+        assert_eq!(indent(&l.tabs[0]), flush + l.indent);
+        let now = Instant::now();
+        let y = l.tabs[0].tab.y + l.tabs[0].tab.h / 2.0;
+        let mut d = TabDrag::press(&l, 0, 100.0, y);
+        d.moved(100.0, y + 40.0);
+        assert!(d.dragging());
+        assert_eq!(d.progress(&l, VIEW), 0.0);
+        assert_eq!(
+            indent(&d.drawn(&l, VIEW, now)),
+            flush + l.indent,
+            "in the sidebar"
+        );
+        d.moved(220.5, y + 40.0);
+        let t = d.progress(&l, VIEW);
+        assert!(t > 0.0 && t < 0.05, "{t}");
+        let out = indent(&d.drawn(&l, VIEW, now));
+        assert!((out - (flush + l.indent)).abs() < 1.0, "jumped to {out}");
+        d.moved(220.0 + TEAR + 10.0, y + 40.0);
+        assert_eq!(d.progress(&l, VIEW), 1.0);
+        assert_eq!(indent(&d.drawn(&l, VIEW, now)), flush, "the drag image");
     }
 
     /// 变形的进度：在 tab 栏里是 0，离开 tab 栏按距离 ease-out 到 TEAR 是 1；沿排列方向越过 view

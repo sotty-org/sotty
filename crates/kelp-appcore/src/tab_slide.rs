@@ -150,6 +150,13 @@ impl TabSlide {
                     && self.morph.is_none()
                 {
                     self.morph = ids.iter().position(|i| *i == id).map(|i| (i, t * left));
+                    // 标题的缩进和拖着时一样按进度算（[`crate::tabdrag::TabDrag::drawn`]），退完
+                    // 正好回到原来的缩进，不跳。
+                    if let Some((i, t)) = self.morph
+                        && let Some(rects) = out.tabs.get_mut(i)
+                    {
+                        *rects = crate::tabbar::indented(rects.tab, out.indent * (1.0 - t));
+                    }
                 }
                 // 横排的露出区到加号为止：加号还在往回滑时，最后一个 tab 不能先被裁掉。
                 if !out.vertical {
@@ -524,6 +531,38 @@ mod tests {
         assert_eq!(s.morph(), None);
         assert_eq!(first.tabs[2].tab.x, 200.0, "the next one slides over");
         assert!(s.moving());
+    }
+
+    /// 分组的侧栏里变了形的 tab 退回去：标题的缩进按变形的进度算，起点和拖着时画的一样，退完回到
+    /// 组里的缩进。
+    #[test]
+    fn a_morphed_tab_in_a_group_shrinks_back_with_its_indent() {
+        let id = ids(2);
+        let t0 = Instant::now();
+        let rows = [Row::Header(0), Row::Tab(0), Row::Tab(1)];
+        let base = tabbar::layout_rows(Rect::new(0.0, 0.0, 220.0, 640.0), 32.0, 0.0, &rows, 2, 0.0);
+        assert!(base.indent > 0.0);
+        let indent = |r: &tabbar::TabRects| r.title.x - r.tab.x;
+        let flush = indent(&tabbar::tab_rects(base.tabs[0].tab));
+        let reorder = Arrangement {
+            reorder: Some((id[0], 0)),
+            ..Default::default()
+        };
+        // 拖着时画的：变形到一半，缩进也退了一半（[`crate::tabdrag::TabDrag::drawn`]）。
+        let mut dragged = base.clone();
+        dragged.tabs[0] =
+            tabbar::indented(Rect::new(240.0, 100.0, 200.0, 120.0), base.indent * 0.5);
+        let mut s = TabSlide::default();
+        ungrouped(&mut s, reorder, &id, &dragged, Some((0, 0.5)), true, t0);
+        let done = Arrangement::default();
+        let start = ungrouped(&mut s, done, &id, &base, None, true, t0);
+        assert_eq!(start.tabs[0], dragged.tabs[0], "starts as it was drawn");
+        let half = ungrouped(&mut s, done, &id, &base, None, true, t0 + DURATION / 2);
+        let (_, t) = s.morph().unwrap();
+        let want = flush + base.indent * (1.0 - t);
+        assert!((indent(&half.tabs[0]) - want).abs() < 1e-3, "{want}");
+        let end = ungrouped(&mut s, done, &id, &base, None, true, t0 + DURATION);
+        assert_eq!(end.tabs[0], base.tabs[0], "back in the group");
     }
 
     /// 减弱动态效果：直接画终点。排法不变时滚动、resize 直接跟上。
