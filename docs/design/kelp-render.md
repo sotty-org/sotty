@@ -320,12 +320,11 @@ enum Slot {
     - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。【待验证】按代码是这样（这些改尺寸不经过 live resize），真实窗口里没看过，见 §8.2 C。
     - 拖动开始时（`set_live_resize(true)`）也定一个唤醒：按住边缘一直没动就松手时，之后一次改尺寸都没有，靠它读到拖动结束。
     - 这些唤醒本身不画。起初每次醒来都多画一帧（【实测】Swift 测试里按住不动约 300 ms 后出一帧），原因是 `timer_fired` 不管变没变一律重画，已经去掉，见 macos-shell.md §3.5"空闲时不要帧"。
-  - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。不在 tick 之前读 `view.inLiveResize`：第 4a 阶段拖原生侧栏时也调 `kelp_window_live_resize(true)`，那时 `inLiveResize` 是 false，会把它冲掉。
+  - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。拖动的开始和结束只靠这两个回调，Swift 不在 tick 之前读 `view.inLiveResize`。
   - 已知的小偏差：拖动开始时指针换算（`PaneGeom`）当场换成左上角的原点，屏幕上还是上一帧居中的画面，下一帧才跟上。这一帧之内点击、选择会偏最多半格。拖动中用户在拖边缘，不会同时点终端，所以没处理。
   - 拖分屏的分隔线、拖 Rust 画的侧栏分隔条时 pane 的尺寸也在连续变，同样处理（kelp-f6 2026-10-22 定，不改 ABI）：session 内部判断 `split_drag`、`sidebar_drag`，和 `live_resize` 合起来决定居不居中（`Session::sync_centering`）。
     - `render()` 每帧先同步一次，所以拖动的第一帧就贴左上角。
     - 松手、关 tab、失焦都会结束拖动，下一轮 `tick` 发现变回居中，要一帧。
-    - 原生侧栏（第 4a 阶段）由 kelp-e2 在 `ChromeSplitView` 拖动的前后调 `kelp_window_live_resize`。
   - 测试：
     - kelp-render `splits::the_grid_hugs_the_top_left_while_centering_is_off`：关掉居中时，第一个格子贴着留白画；打开后同一个 `PaneView` 回到居中的位置。
     - kelp-appcore `the_grid_hugs_the_top_left_while_the_window_edge_is_dragged`：拖动期间原点贴左上角，`PaneGeom` 和渲染器一致；定时和续定；松手居中并要一帧；状态没变时不要帧；不是拖动的改尺寸居中、不定时。
@@ -873,6 +872,11 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
   - 【读源码】wgpu-core 30 的 `configure_surface` 先等 GPU 做完，再要求队列是空的，不空就报 "Failed to wait for GPU to come idle"，这次 configure 作废（debug 构建和测试里 panic）。
   - 拖动缩略图在后台线程画（appcore `thumbnail.rs`），和窗口共用 `GpuContext`。它正好在中间提交，就会碰上这个错误。
   - 【实测】main 上改窗口大小也会碰上（只改网格层大小的测试 3/3 失败），只是改大小的时候正好在画缩略图的情况少。chrome 层在侧栏滑动、拖宽时每帧都改大小，这才常常碰上：appcore 的 `windows_send_the_tab_list` 先拖 tab、再收起侧栏，全量跑时 2/2 失败。
+  - main 上碰上以后的样子（【实测】2026-10-26，main 0bbc9c44，发布构建的 `GpuErrorPolicy::Log`，不挂窗口的 CAMetalLayer，另一个线程一直在同一个 context 上画）：
+    - 改小时撞上：drawable 停在原来的大尺寸，之后的帧照常 present，没有新的错误。只多一行日志。
+    - 改大时撞上：drawable 停在原来的小尺寸。之后每帧报 2 个校验错误（`set_scissor_rect` 超出 render target），整帧的命令作废，但照样 present。这个状态一直持续到下一次 configure 成功（再改一次大小就好了）。【推断】这段时间窗口内容不更新，屏上是没画过的 drawable，真窗口里是旧画面还是空白没看过。
+    - 新窗口建渲染器时撞上：surface 一次都没配好，之后每次取 drawable 都在 wgpu 里 panic（"Surface is not configured for presentation"，不受 Log 策略管）。10 帧里 10 帧 panic，改一次大小以后恢复。【读源码】发布构建里 kelp-ffi 的入口 `catch_unwind`，记一条 "panicked" 日志，进程不崩；debug 构建不拦，panic 穿过 extern "C" 会 abort。
+    - 【推断】main 上的 surface 只在改窗口大小、换 scale、不透明度跨过 1、建新窗口、取 drawable 失败重配时 configure，缩略图线程只在拖 tab、拖 pane 过了门槛后画最多 200 ms。正常操作里两者很难赶到一起，用户基本碰不上。
   - 修法：`GpuContext::submit` 和 `GpuContext::configure` 用同一把锁，渲染器的提交和 configure 都走它们。configure 本来就要等 GPU 做完，锁只多等别的线程一次提交。
   - 测试 `surface_layer.rs` 的 `resizing_while_another_thread_draws_on_the_same_gpu`：另一个线程在同一个 context 上一直画，主线程改 300 次 chrome 层和网格层的大小。改之前 3/3 失败，改之后 15/15 通过；去掉 configure 或 submit 任一边的锁都失败。
 - **每帧画哪几层**（appcore `paint_frame`，请求记在 `View::layers_wanted`）：
@@ -921,8 +925,26 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
 
   - 持续输出时主线程 CPU 几乎没省，和以前离屏方案稿估的 −27–30% 不一样。【推断】tab_ui 是保留式的，内容没变时渲染器复用上次的 GPU 数据，以前每帧画一遍的代价本来就小；方案稿的 bench 每帧都重建 tab 栏。GPU 省得多的是左侧栏：侧栏面积大，以前每帧都要重画。
   - 每个窗口多用的内存（phys_footprint，同一组设置里两边的中位数相减）：上方 +1.6 MiB，左侧栏 +6.3 MiB。【推断】多出来的是 sublayer 的 3 个 drawable（frame_latency + 1）：2880×64×4 B×3 ≈ 2.1 MiB，侧栏约 300×1800×4 B×3 ≈ 6.2 MiB。
-    - main 的 output 组里有 2 次（cpu 模式，上方、左侧栏各 1 次）多了约 23 MiB（190–191 MiB），约等于一个整窗 drawable，原因没查。这 2 次不拿来算内存。
-  - 没量到的：WindowServer 多合成一层的开销（layer 不在屏上），要真窗口看；侧栏拖宽和滑动时 chrome 层每帧 configure 的代价。
+    - 未解决：main 的 output 组里有 2 次（cpu 模式，上方、左侧栏各 1 次）多了约 23 MiB（190–191 MiB），约等于一个整窗 drawable，原因没查（kelp-10 定，先不查）。这 2 次不拿来算内存。下面拖侧栏、侧栏动画的测量里，main 也有 2 次多了约 21 MiB（191.2、192.5 MiB，另外 4 次 168.5–170.9），chrome 层 6 次都在 177.4–181.2。
+  - 拖侧栏宽度、侧栏收起展开（【实测】2026-10-26，同样的设置，左侧栏，每组 3 轮，每次 15 s，12 次一次都没作废）：chrome 层每帧都改大小，每帧都 configure 一次 sublayer 的 surface；main 只改 pane 的矩形，不 configure。
+    - 拖动：按住分隔条，每帧拖 1–4 pt，在 200–360 pt 之间来回。动画：收起、展开一个接一个，15 s 里 76 次。两边每次都是 900 帧，60 fps。
+    - 每帧主线程时间是输入、tick、render 加起来的墙钟时间。下面是 3 轮的中位数（最大值取 3 轮里最大的）：
+
+    | | main | chrome 层 |
+    |---|---|---|
+    | 拖动，每帧 p50 | 0.58 ms | 1.85 |
+    | 拖动，每帧 p99 | 1.28 | 3.57 |
+    | 拖动，每帧最大 | 1.63 | 5.49 |
+    | 动画，每帧 p50 | 0.54 | 1.33 |
+    | 动画，每帧 p99 | 1.24 | 3.32 |
+    | 动画，每帧最大 | 1.56 | 4.54 |
+    | 超过 16.7 ms 的帧 | 0 | 0 |
+    | 拖动，主线程 CPU | 38.3 ms/s | 76.2 |
+    | 动画，主线程 CPU | 37.1 | 65.4 |
+
+    - p99 是 main 的约 2.7–2.8 倍，绝对值多 2.1–2.3 ms，离 16.7 ms 还远。chrome 层每帧的 CPU 时间 p50 是 1.10 ms（拖动）、0.91 ms（动画），墙钟比 CPU 多出的 0.4–0.75 ms 是在等。【推断】等的是 configure 里的"等 GPU 做完"，CPU 多出来的是 configure 本身加上 chrome 层每帧重画。
+    - 没量到的：真窗口里 configure 的代价（layer 在屏上，drawable 由 WindowServer 合成）；拖侧栏的同时 PTY 持续输出、GPU 忙的时候，等 GPU 做完要多久。
+  - 没量到的：WindowServer 多合成一层的开销（layer 不在屏上），要真窗口看。
 - **手动验收**（真窗口，由用户操作）：
   1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位。左侧栏、右侧栏各一次，快拖和慢拖各一次。
   2. 改窗口大小（拖角、双击标题栏放大）：tab 条和网格一起动，不闪。
