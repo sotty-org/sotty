@@ -303,7 +303,11 @@ fn a_closed_find_bar_drops_steps_and_rects() {
     h.app.perform(WIN, Action::Find);
     h.app.find_query(WIN, "needle", false);
     pump(&mut h, &wakes, &mut bar, "two needles", settled(2));
+    h.app
+        .find_bar_rect(WIN, Some(Rect::new(10.0, 10.0, 100.0, 30.0)));
+    assert!(ws(&h.app).find_bar.is_some());
     h.app.find_close(WIN);
+    assert_eq!(ws(&h.app).find_bar, None, "closing forgets the rect");
     h.app.find_step(WIN, false);
     h.app
         .find_bar_rect(WIN, Some(Rect::new(10.0, 10.0, 100.0, 30.0)));
