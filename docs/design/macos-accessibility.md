@@ -1,6 +1,6 @@
 # macOS 外壳的无障碍（VoiceOver）计划
 
-状态：计划，kelp-ac 起草，kelp-f6 审过（2026-10-23，定下的事见 §6）。ABI 改动只是草案，号码合并时再分。A1 做完了，做了什么见 §5 下面的说明。
+状态：计划，kelp-ac 起草，kelp-f6 审过（2026-10-23，定下的事见 §6）。ABI 改动只是草案，号码合并时再分。A1 做完了，做了什么见 §5 下面的说明；A2 的 Rust 侧（A2a）合进了 main；A2b 的计划见 §7。
 范围：Swift 外壳（macos-shell.md）。winit 前端不在内（mac first，2026-10-22 用户定）。
 
 ## 0. 读过的资料
@@ -237,3 +237,49 @@ A1 做了什么（dev/kelp-a11y-1）：
 3. 状态写进 label，label 和播报都写成 "claude, Waiting for you"。TabStrip 的 value 写法不在 4a-3 里返工，等 4a-3 合进 main 以后在 A1 里改，改之前先告诉 kelp-e2。
 4. 播报规则在 Rust。500 ms、500 字符、300 ms 回显窗口先当起点。新输出的收集先用 appcore 比快照的做法（§1.4 的做法一），不动内核。
 5. 顺序是 A1 → A2 → A3 → A4，都由 kelp-ac 做，包括 A2、A3 在 Rust 侧（kelp-ffi、appcore）的部分。A1 等 4a-2（侧栏）合进 main 以后再开工，因为侧栏行的 AX 要一起改。
+
+## 7. A2b 计划（2026-10-26，kelp-ac 起草，接口待 kelp-10 核）
+
+A2b 分两步。第一步不改 ABI，可以先做；第二步要新 ABI，kelp.h 的注释原文 kelp-10 核过才写代码。
+
+### 7.1 第一步：终端区接上 A2 的查询（不改 ABI）
+
+- `kelp_window_a11y_view` 换掉 `visible_text`：插入点（`accessibilitySelectedTextRange`、`accessibilityInsertionPointLineNumber`）、按行的查询、`accessibilityFrame(for:)`、`accessibilityRange(for: point)`、选区范围。行表由 Swift 从 text 按 `\n` 切。
+- `.selectedTextChanged` 合并 100 ms：只在 VoiceOver 开着、画过帧以后才建 timer；测试断言 VoiceOver 关着时不建。
+- `accessibilityString(for:)` 截之前先用 `rangeOfComposedCharacterSequences(for:)` 对齐到完整的字符（ac9 的建议）。
+- tab 的 `detail`（TABS_CHANGED，kelp-9c 的 9f2014e5）：`RawTab` 加 `detail: String?`，设成 tab 元素的 help。不进 label，不播报。可能带路径，不写日志。
+- 实测两件事（afb 复查 A2a 时提的），在 debug 构建里数：
+  1. stamp 每画一帧都换（`render.rs` 每帧都 `refresh_snapshot`），光标闪烁、hover 这类不改内容的帧也会让 Swift 的缓存作废，作废后要重取 `a11y_view`（1000x300 约 585 µs）。数出 VoiceOver 开着时每秒作废几次、重取几次，再决定要不要改成只在内容、视口、尺寸、光标、选区变了时才换号。
+  2. `range_rect`、`index_at` 每调一次都重排整份快照。数出 VoiceOver 导航时每秒调几次，太多再按 stamp 缓存排布。
+- macos-shell.md §5.2 补一步：Kelp 完全被挡住一分钟以后，记下从 agent 做完到听到 "Done" 隔了多久（App Nap 可能推迟定时器，ac9 的建议）。
+
+### 7.2 第二步：tab 条和侧栏的元素（新 ABI）
+
+【事实】main 2cfc9e5f 上，tab 条和侧栏由 Rust 画在终端的 view 里，没有 AX 元素，VoiceOver 只能靠菜单和快捷键切 tab。ABI 19 删掉 TAB_LAYOUT_CHANGED 以后，Swift 也不知道 tab 条在上方还是在侧栏。
+
+元素树（不嵌套，按画出来的顺序排）：
+
+- 窗口的 contentView（`TerminalContainer`，Backdrop.swift）的子元素：tab 条或侧栏的容器、终端区（`TerminalView`，textArea）。查找栏是 `TerminalView` 的 subview，照旧。AX 的代码放进新文件 ChromeAccessibility.swift，`TerminalContainer` 只加覆盖 AX 方法的 extension。
+- `TerminalView` 的 AX frame 改成终端区的矩形，不再是整个 view。`TerminalContainer` 的 hit test 先看 chrome 上的元素。
+- 容器：tab group，label "Tabs"，按方向设 `accessibilityOrientation`（tab 在上方时水平，侧栏时垂直）。侧栏的 "Tabs" 那一行（`Layout.section`）不单做元素，就是容器的 label：再做一个会读两遍。
+- 容器的子元素按画的顺序：侧栏时是开关、加号（头部），分组按钮（节标题那一行），然后是组标题和 tab；上方时是组标签和 tab，最后是加号。
+- tab：radio button，label 照 A1（`TabItem.accessibilityLabel`），value 是选没选中，help 是 detail。press 切过去（`kelp_tab_select`），自定义动作 "Close Tab"。每个 tab id 对应同一个元素对象，tab 换组、挪位置时 VoiceOver 的光标跟着走；顺序变了发 `.layoutChanged`。
+- 组标题（侧栏）和组标签（上方）：一种元素，label 是 "Needs Attention, 3 tabs, Waiting for you"（组名, 个数, 状态；一个时 "1 tab"；没有状态时不加第三段），组名永远完整，不跟着画面截断。展开、收起用 `accessibilityExpanded`，不写进 label。press 收起或展开。状态那一段用 `TabStatus::tooltip` 的第一行，文字由 Rust 拼好给 Swift，文案只有一份。
+- 收起的组里的 tab 不在子元素里，当前 tab 除外（sidebar-groups.md §7）。
+- 分组按钮：pop-up button，label "Group Tabs"，value 是现在的分组方式的显示名（"By Status"、"By Project"，不是存下的 "folder"）。press 弹分组菜单（`Session::open_group_menu`）。
+- 加号："New Tab"。侧栏开关："Hide Sidebar" 或 "Show Sidebar"（不带快捷键）。
+- 滚出可见区的 tab 和组标签照样在子元素里，标成不在屏上；"滚进可见区"的动作 tab 和组标签都有。
+- 拖 tab 时：系统拖动期间被拖的 tab 在原位（kelp-d9 的第 2 步）；tab 条里拖动排序时给原位还是跟着指针的位置，做的时候再定。
+
+Rust 要给的（草案，原文以发给 kelp-10 核的 kelp.h 为准）：
+
+- 一个查询：按画出来的顺序列出 chrome 上的元素，每个带种类、编号、矩形（点，view 左上角为原点，y 向下，和 A2a 一样）、看不看得见，组标题带 label 和展开没有，按钮带 label，分组按钮带 value；再加方向、tab 条或侧栏的整块矩形、终端区的矩形。只在被问时算，不派发效果，和 A2a 的查询一样只在主线程调。
+- 一个动作：对某个元素 press、关掉（tab）、弹菜单（tab）、滚进可见区。会派发效果（切 tab、弹菜单、确认关闭），和 `kelp_tab_select` 一样。
+- 什么时候失效：Swift 和终端文字一样在画完一帧以后作废，下次被问时再取。整份结果和上次一样时不重建元素、不发通知。【推断】结果只有几十项，重取的开销小，第一步数作废次数时一起量。
+
+不做的：VoiceOver 用户挪 tab 的位置。现在没有"左移、右移 tab"的命令，拖动又不能用；有需要另提。
+
+### 7.3 待验证
+
+- VoiceOver 光标停在 tab 条或侧栏上时，要不要像指针停在上面一样先不重排（sidebar-groups.md §11、§15：按状态分组时，指针在 tab 条或侧栏上会冻结换组）。【待验证】AppKit 能不能知道 VoiceOver 光标在哪：试在元素上覆盖 `setAccessibilityFocused` 或 `accessibilityFocused`，看 VoiceOver 移动光标时调不调到。拿得到就加一个调用告诉 Rust，拿不到就写进局限。
+- 局限要加的：scale 是 1.333、1.75 这类小数时，正好落在格子左边界的点会算到前一格（macOS 只有 1 和 2，碰不到）；tab 被整个挪到别的窗口时，排着的播报会丢掉。
