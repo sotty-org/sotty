@@ -34,10 +34,20 @@ protocol TerminalInput: AnyObject {
     var hasSelection: Bool { get }
     /// 选区的文字，没有时 nil。可能有密码之类，不要写进日志。
     func selectionText() -> String?
-    /// 上一帧画出来的屏幕文字（活动 pane 的视口，行间 \n，行尾空白去掉），VoiceOver 用。空屏是几个 \n，
-    /// 不是空串。Rust 返回 NULL 时给空串：NULL 表示正在画，或者没有活动 pane，不是空屏（A2 再区分）。
-    /// 可能有密码之类，不要写进日志。
-    func visibleText() -> String
+    /// VoiceOver 读的快照（kelp_window_a11y_view）：活动 pane 上一帧画出来的文字（视口，行间 \n）、
+    /// 光标、选区。取不到时（正在画、没有活动 pane）nil。文字可能有密码之类，不要写进日志。
+    func a11yView() -> A11yView?
+    /// 快照 stamp 的文字里 range 盖住的格子的外框：点，原点在 view 左上角，y 向下。编号过期、越界时 nil。
+    func a11yRect(stamp: UInt64, range: NSRange) -> CGRect?
+    /// 一点（同上）落在快照 stamp 的文字的哪个下标上。编号过期时 nil。
+    func a11yIndex(stamp: UInt64, at point: CGPoint) -> Int?
+    /// 最后一份 TABS_CHANGED。
+    var tabs: TabSnapshot { get }
+    /// tab 条和侧栏上的元素（kelp_window_a11y_chrome）。取不到（窗口正在关）时 nil。
+    func a11yChrome() -> A11yChrome?
+    /// VoiceOver 对其中一项做的动作（kelp_window_a11y_perform）：kind 是 KELP_A11Y_ITEM_*，action 是
+    /// kelp_a11y_action_e。项已经不在了时 false。
+    func a11yPerform(kind: UInt8, id: UInt64, action: UInt8) -> Bool
     /// 拖放（Drop.swift）：文件或文字在 point 松开。返回粘了没有（挂上了确认也算）。
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool
     func dropText(_ text: String, at point: CGPoint) -> Bool
@@ -68,8 +78,14 @@ final class TerminalView: NSView {
     var imeSuppressed = false
     /// keyDown 里把事件交给输入法。测试换成模拟输入法的闭包。
     lazy var interpret: (NSEvent) -> Void = { [unowned self] in interpretKeyEvents([$0]) }
-    /// VoiceOver 读的屏幕文字（TerminalAccessibility.swift）：被问时才取，画完一帧作废。
-    var accessibilityText: String?
+    /// VoiceOver 读的快照（TerminalAccessibility.swift）：被问时才取，画完一帧作废。
+    var accessibilityScreen: A11yScreen?
+    /// 排着的选区检查（accessibilityFrameDrawn），调了就取消。
+    var selectionCheck: (() -> Void)?
+    /// 上次发 .selectedTextChanged 时的选区或插入点。
+    var postedSelection: NSRange?
+    /// tab 条、侧栏的元素（ChromeAccessibility.swift），第一次被问时才建。
+    var chromeAccessibility: ChromeAccessibility?
     /// 取消组字时调。测试换成模拟输入法同步回调的闭包。
     lazy var discardMarkedText: () -> Void = { [unowned self] in
         inputContext?.discardMarkedText()

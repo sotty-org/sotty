@@ -549,6 +549,11 @@ impl App {
         })
     }
 
+    /// 无障碍：tab 条和侧栏上的元素，kelp.h 的 JSON。只读 Session，不派发效果。
+    pub fn a11y_chrome(&self, win: WindowId) -> Option<String> {
+        self.with_session(None, |s| s.a11y_chrome(win).map(|c| c.to_json()))
+    }
+
     fn window_scale(&self, win: WindowId) -> Option<f64> {
         let windows = self.windows.borrow();
         windows.iter().find(|w| w.id == win).map(|w| w.scale)

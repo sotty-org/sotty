@@ -830,7 +830,7 @@ Swift 调进 Rust 的其他入口：
   - `TerminalViewTests`：`testTabsAndPanesAskWhereTheyLand`（view 怎么问、怎么交，别的进程的、不是终端窗口拖来的同类型不收，松手前关掉飞过去的动画）；`testTheDragImageHidesOverTheStrip`（藏起、放回、回答没变不改、离开再进来）；`testThumbnailsKeepTheirColors`（2×1 的红、蓝像素读回来 R、B 没反，行尾填充、NULL、宽高 0、行不够长，效果结构里的 thumb）。
   - `RuntimeTests` 接真库：`testATornTabCarriesItsThumbnail`（终端背景配成 #204060，拖出时先挂标题图，tick 到 `DRAG_IMAGE` 来了换成缩略图：缩略图大小、颜色对得上，锚点不变，会话的图像换了一次；不接 `DRAG_IMAGE` 时它挂，变异过）、`testATornTabLandsWhereRustSays`（顶部 tab 条拖出、源窗口的 tab 条上收并藏起图像、源窗口的终端区收、别的窗口的终端区收、落在别的窗口的 tab 条上挪过去、会话结束后不再收、不开新窗口）、`testATabDropsIntoAWindowWithItsSidebarHidden`（从侧栏往右拖出、分屏进收起了侧栏的窗口的 pane）、`testAHiddenWindowEndsATabDragAtOnce`、`testAPaneDragsOntoAnotherWindowsStrip`（从抓手拖出窗口才开会话；窗口没显示时当场收尾；开了会话时别的窗口的终端区不收、tab 条收并藏起图像，pane 成了新 tab）。
   - 开会话全换成记录的，真的那一步换成计数的（AGENTS.md）。藏起图像在单独建的 NSDraggingItem 上测：测试调图像的 block，不读 `imageComponents`（【实测】2026-10-25：第一次读以后就缓存着，之后换了 block 也还是旧的；`setDraggingFrame(_:contents: nil)` 在这种对象上也不清掉图像，所以藏起用 `imageComponentsProvider = nil`）。真会话里藏起、放回生不生效【待验证】，在手动清单里。
-- 还没有的：tab 的 VoiceOver 元素挪到 A2b（kelp-ac，tab 的位置改成按需查询，不放进 `TABS_CHANGED`）；`TabAnnouncer` 的播报照常。tab 松在 Kelp 的 Settings 窗口上会当成拖出窗口、开新窗口（`dropsOnKelp` 只按终端窗口的 frame 判断，原生版就是这样），要不要改等用户看过再定。
+- tab 的 VoiceOver 元素在 A2b 做了（`ChromeAccessibility.swift`，按需查询 `kelp_window_a11y_chrome`，不放进 `TABS_CHANGED`）；`TabAnnouncer` 的播报照常。还没有的：tab 松在 Kelp 的 Settings 窗口上会当成拖出窗口、开新窗口（`dropsOnKelp` 只按终端窗口的 frame 判断，原生版就是这样），要不要改等用户看过再定。
 
 ### 3.7 字符串、内存、错误
 
@@ -1627,9 +1627,24 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 终端区：VO 移进去读出 "Terminal" 和 text area（第 1 步），VO-A 从头读出屏幕上的文字（A1 实现了按范围取文字，没有按行的查询；读不出来就记下，A2 做）；有选区时 VO 读得到选中的文字。打字、新输出不会自动播（A3 做），回滚读不到（只暴露视口）。
   - 在一个后台 tab 跑 Claude Code，让它停下来等你：VoiceOver 读出 "claude, Waiting for you"；做完时读出标题加 "Done"。同一个 tab 很快地来回变，2 秒内只读一次，最后的状态到 2 秒时补读（第 8 步）。
   - 同一步，但 Kelp 不在前台（切到浏览器）：后台 tab 的 agent 停下来等你时，VoiceOver 播不播。这是最主要的用法，记下原话。
-  - 顶部 tab 条、侧栏（第 9、10 步）：回到 Drawn 以后暂时没有 tab 的无障碍元素，A2b 以后再验（§3.6 "回到 Drawn" 第 2 步的"还没有的"）。
+  - 顶部 tab 条、侧栏（第 9、10 步）：A2b 做了，在下面的第二批里验。
   - 双击 tab 改名：输入框读 "Tab Name"（第 11 步）。
   - 每一步记下实际读出的原话，和预期不一样的告诉 kelp-ac。
+- VoiceOver 第二批（A2b，`macos-accessibility.md` §7.1）。用 Debug 构建，从终端带 `KELP_A11Y_STATS=1` 启动 Kelp（每 5 秒往 stderr 记一行次数，只有次数，没有文字），开 VoiceOver：
+  - 终端区按行读：VO 移进终端区，VO-↑、VO-↓（或 VO-L 读当前行）一行一行读，读出的是那一行的文字；VoiceOver 的框框在读的那一行上，不偏。
+  - 插入点：在提示符后面打几个字再按 ←、→，VoiceOver 读出光标经过的字符（打字本身不播，A3 做）。用鼠标选一段：读出选中的文字。
+  - 跑 `vim`、`htop` 这类全屏程序（会藏光标）：记下 VoiceOver 读的是哪一行。
+  - 指针点：VO 开着"鼠标指针跟随"时，指针移到某一行上，VoiceOver 读那里的文字。
+  - 次数：上面每一步各做 10 秒左右，把 stderr 里那几行（fetches、invalidations、range rects、index queries）抄给 kelp-ac。光标在闪、什么也不做时也记 10 秒。
+  - App Nap：在一个 tab 里跑 Claude Code 让它做一件要一两分钟的事，把 Kelp 完全挡住（别的窗口盖满，或者切到别的桌面）一分钟以上，记下从 agent 做完到听到 "Done" 隔了多久。
+  - tab 在上方，开三个 tab：VO-→ 从窗口开头走，先到 "Tabs" 这一组，里面依次是三个 tab、"New Tab"，然后是终端区。tab 读出标题和"选中/未选中"（radio button），当前 tab 是选中的。
+  - 在一个 tab 上按 VO-Space：切到这个 tab。VO-⌘-Space（动作菜单）里有 "Close Tab"：有任务在跑时先弹确认。VO-Shift-M：弹 tab 的右键菜单，菜单在 tab 左下角。
+  - 侧栏（`tab_position = "left"`），按 By Status 分组：先是 "Hide Sidebar"、"New Tab"，然后是 "Group Tabs" 弹出按钮（值是 "By Status"），再是组标题（"Needs Attention, 1 tab" 这样，带"已折叠/已展开"）和 tab。组标题上 VO-Space 收起或展开，收起时 label 后面多一段状态。分组按钮上 VO-Space 弹分组菜单。
+  - 开很多 tab 让侧栏滚动：VO 走到滚出去的 tab 上时，侧栏会不会滚过来露出它，记下来（【待验证】VoiceOver 发不发 AXScrollToVisible）。
+  - tab 有补充说明时（Claude Code 要你登录之类）：停在那个 tab 上一会儿，VoiceOver 读出说明（help）。
+  - 收起侧栏（Hide Sidebar）：组里只剩 "Show Sidebar"、"New Tab"。
+  - 指针跟随：指针移到 tab 上，VoiceOver 读那个 tab；移到终端区读终端文字。
+  - VO 光标停在侧栏上时让一个 tab 的 agent 改状态（按 By Status 分组）：tab 换了组以后 VoiceOver 的光标还在不在这个 tab 上，记下来（§7.3）。
 - 就地改名（第四组）：
   - 双击 tab 标题：出现输入框，文字全选，位置和 tab 标题对齐。
   - 结束方式：Return 提交，Tab 提交，Esc 取消，点终端区域提交，用快捷键切 tab 也提交。

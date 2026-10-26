@@ -12,6 +12,13 @@ enum Accessibility {
     }
     /// VoiceOver 开着没有。关着时不播报。
     static var voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
+    /// delay 秒以后在主线程调 body，返回取消用的闭包。开着菜单、拖动的时候也照样到点。测试换成手动
+    /// 触发的。
+    static var schedule: (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void = { delay, body in
+        let timer = Timer(timeInterval: delay, repeats: false) { _ in MainActor.assumeIsolated(body) }
+        RunLoop.main.add(timer, forMode: .common)
+        return { timer.invalidate() }
+    }
 
     /// 改 view 的 label；同一个 tab 的 label 变了时发 .titleChanged（tab 的状态写在 label 里，§3）。
     /// 第一次设（还没有 label）、表格的一格拿去给另一个 tab 用（sameTab 为 false）都不发。
@@ -59,12 +66,7 @@ final class TabAnnouncer {
     /// 现在的时间（秒，单调）。测试换成手拨的钟。
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// delay 秒以后在主线程调 body，返回取消用的闭包。测试换成手动触发的。
-    var schedule: (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void = { delay, body in
-        let timer = Timer(timeInterval: delay, repeats: false) { _ in MainActor.assumeIsolated(body) }
-        // 开着菜单、拖动的时候也要播。
-        RunLoop.main.add(timer, forMode: .common)
-        return { timer.invalidate() }
-    }
+    var schedule = Accessibility.schedule
 
     func show(_ snapshot: TabSnapshot) {
         var next: [UInt64: TabStatus?] = [:]

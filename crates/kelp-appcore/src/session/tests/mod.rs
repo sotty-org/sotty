@@ -1655,6 +1655,7 @@ fn shapes(app: &mut Session) -> Vec<CursorShape> {
     out
 }
 
+mod a11y_chrome;
 mod agents;
 mod clipboard;
 mod config_apply;

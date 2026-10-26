@@ -99,6 +99,11 @@ fn title(item: Item, vertical: bool) -> &'static str {
     }
 }
 
+/// 分组方式的显示名，和 Group Tabs 菜单里的项同名（分组按钮的无障碍值）。
+pub fn group_by_title(by: GroupBy) -> &'static str {
+    title(Item::GroupTabs(by), false)
+}
+
 /// 挪 tab 栏的项要挪到哪里。
 pub fn placement(item: Item) -> Option<TabPlacement> {
     match item {

@@ -72,7 +72,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 25
+#define KELP_ABI_VERSION 26
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -87,7 +87,7 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  * - host 的 clipboard_read_* 返回的：Swift 用 malloc 分配，Rust 用完调 host.free_string；
  *   没有内容一律返回 {NULL, 0}；
  * - kelp_* 返回的（kelp_app_menu_spec、kelp_window_selection_text、kelp_window_visible_text、
- *   kelp_a11y_view_s 的 text、kelp_window_restorable_state、
+ *   kelp_a11y_view_s 的 text、kelp_window_a11y_chrome 的 *out、kelp_window_restorable_state、
  *   kelp_config_open、kelp_config_event）：Rust 分配，Swift 用完一定要调 kelp_string_free，不能
  *   用 free() 或 host.free_string。反过来，clipboard_read_* 返回给 Rust 的（Swift 分配）也不能
  *   交给 kelp_string_free。
@@ -1244,6 +1244,98 @@ bool kelp_window_a11y_range_rect(kelp_window_t win, uint64_t pane, uint64_t stam
  * 宽字符的占位格给那个字符。stamp 对不上、坐标不是有限数时返回 false。 */
 bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp, double x,
                                double y, uint64_t *index);
+
+/* ---- 无障碍：tab 条和侧栏（A2b，macos-accessibility.md §7.2） ---------------------------- */
+
+/*
+ * tab 条和侧栏由 Rust 画在这个 view 里，VoiceOver 要的元素由 Swift 照 kelp_window_a11y_chrome
+ * 建，动作经 kelp_window_a11y_perform 交回 Rust。坐标都是点，原点在 view 左上角，y 向下，和
+ * kelp_window_mouse_move、kelp_window_a11y_range_rect 一样；矩形写成 [x, y, w, h]。
+ */
+
+/* chrome 上的元素是哪一种：kelp_window_a11y_chrome 的 JSON 里 "kind" 就是这个数，
+ * kelp_window_a11y_perform 原样传回来，两边只有这一套编号。加种类时只往后加；Swift 跳过不认识的。 */
+#define KELP_A11Y_ITEM_TAB 0            /* tab */
+#define KELP_A11Y_ITEM_GROUP 1          /* 侧栏的组标题，或者 tab 在上方时的组标签 */
+#define KELP_A11Y_ITEM_NEW_TAB 2        /* 加号 */
+#define KELP_A11Y_ITEM_SIDEBAR_TOGGLE 3 /* 侧栏开关 */
+#define KELP_A11Y_ITEM_GROUP_MENU 4     /* 侧栏节标题那一行的分组按钮 */
+
+/*
+ * chrome 上现在的元素。*out 是 UTF-8 的 JSON，Rust 分配，用完调 kelp_string_free：
+ *   {"orientation": "horizontal" 或 "vertical",
+ *    "bar": [x, y, w, h] 或 null,
+ *    "grid": [x, y, w, h],
+ *    "items": [
+ *      {"kind": 3, "rect": […], "label": "Hide Sidebar"},
+ *      {"kind": 2, "rect": […], "label": "New Tab"},
+ *      {"kind": 4, "rect": […], "label": "Group Tabs", "value": "By Status"},
+ *      {"kind": 1, "id": 3, "rect": […], "visible": true, "expanded": false,
+ *       "label": "Needs Attention, 3 tabs, Waiting for you"},
+ *      {"kind": 0, "id": 5, "rect": […], "visible": true}, …]}
+ * - orientation：tab 在上方时 "horizontal"，在侧栏里时 "vertical"（侧栏收起时也是）。给容器的
+ *   accessibilityOrientation 用。不认识的值当 "horizontal"。
+ * - bar：整条 tab 栏，或者整条侧栏（含头部和节标题那一行）。侧栏收起时是 null：tab 都看不见，
+ *   items 里没有 tab 和组，只有停在网格上方那一条里的开关和加号。容器的 frame 用它；是 null 时
+ *   用 items 的外框。
+ * - grid：终端区（所有 pane 和分隔线），TerminalView 的 AX frame 用它。
+ * - items：按画出来的顺序。侧栏：头部的开关、加号（左右按画的位置），节标题那一行的分组按钮，然后
+ *   一行一行的组标题和 tab。上方：组标签和 tab 从左往右，最后是加号。
+ *   - 看不见、点不到的按钮（宽度为 0：放不下、侧栏正在滑、tab 在上方时的分组按钮）不列。
+ *   - tab：id 是 TABS_CHANGED 里的编号。label、状态、选没选中都照 TABS_CHANGED，这里不重复。
+ *     收起的组里藏起来的 tab 不列，当前 tab 除外（它跟在组标签后面画）。
+ *     顺序：tab 的增删都在主线程的 kelp_* 调用里，调用返回前新的 TABS_CHANGED 已经派发（见
+ *     TABS_CHANGED），所以在 kelp_* 调用之外查到的 tab，Swift 的模型里都有。在效果回调里查时，
+ *     同一批的 TABS_CHANGED 可能还没到：Swift 在模型里找不到的 tab 跳过，不建元素，等下一次
+ *     作废缓存后再取。
+ *   - group：id 由 Rust 在这个组出现时发一个新号，号不重复用。组消失时（没有成员了、换了分组方式）
+ *     这个号就作废，以后同一个组再出现时拿新号（所以 Rust 记着的只有现在有的组）。组按分组方式
+ *     加组的 key 认：按状态时 key 是 Needs Attention、Working、Other 这三种；按项目时是项目根的
+ *     路径，不在项目里的 tab 归 Other。所以换了分组方式就是别的组、别的 id（两种方式下的 Other
+ *     也不同号）；项目目录改名、挪走以后路径变了，也是新的组、新的 id。Swift 按 id 复用元素。
+ *     label 是 "组名, N tabs, 状态"：一个 tab 时 "1 tab"。状态只在组收起时有（画面上的组标签这时
+ *     才显示状态：组里最急的状态，用 TABS_CHANGED 的 tooltip 第一行那句话），展开时只有前两段。
+ *     组名是完整的，不跟着画面截断。expanded：没收起。
+ *   - visible：tab 和 group 有。滚出了 tab 条或侧栏露出来的区域时为 false，rect 是滚过去的位置
+ *     （在露出区外面），可以用 KELP_A11Y_SCROLL_TO_VISIBLE 滚进来。按钮一直是看得见的，不带这个键。
+ *   - value：只有分组按钮有，是现在的分组方式的显示名："None"、"By Status"、"By Project"。
+ *   - 拖 tab 期间：系统拖动会话里被拖的 tab 列在原位；tab 条里拖动排序时也列在原位（松手前顺序
+ *     没变）。
+ * 只在被问时算，不派发效果，不改状态。Swift 在画完一帧以后作废缓存（和 kelp_window_a11y_view 一样），
+ * 下次被问时再取；整份和上次一样时不重建元素、不发通知。spinner 在转时每帧都作废，每帧最多重取一次：
+ * 50 个 tab 按项目分 5 组时一次约 31–34 µs（JSON 约 4 KB；release，3 轮各取 50 次里最快的，机器负载
+ * 7.8–9.6，空闲时应更低），所以没有另加"结构变了才换"的编号。
+ * 整份 JSON 都不要写进日志：组的 label 里有组名，按项目分组时是项目的文件夹名。
+ * 和上面 kelp_window_a11y_* 一样：只在主线程调，效果回调里可以，宿主的同步回调（clipboard_*）里不行
+ * （debug panic，release 返回 false）。win 不认识、正在关、out 是 NULL 时返回 false，*out 不动。
+ */
+bool kelp_window_a11y_chrome(kelp_window_t win, kelp_string_s *out);
+
+typedef enum {
+    /* tab：切过去（同 kelp_tab_select）。group：收起或展开（同点它）。new_tab：新 tab（同菜单的
+     * New Tab）。sidebar_toggle：收起或展开侧栏（同菜单）。group_menu：在按钮下面弹分组菜单
+     * （POPUP_MENU，同点它）。 */
+    KELP_A11Y_PRESS = 0,
+    /* 只有 tab：关掉，和点 × 一样：里面有任务在跑时先确认（SHOW_DIALOG）。 */
+    KELP_A11Y_CLOSE = 1,
+    /* tab：弹 tab 的右键菜单（POPUP_MENU），弹在 tab 的左下角，不切过去。group_menu：同 PRESS。
+     * group 不支持：组标题和组标签上右键弹的是 tab 栏空白处的菜单，不是组自己的菜单。 */
+    KELP_A11Y_SHOW_MENU = 2,
+    /* tab、group：把 tab 条或侧栏滚到它整个露出来（和切到一个滚出去的 tab 时露出它一样；有滑动
+     * 动画时照常发 REQUEST_FRAME）。不切 tab。已经看得见时什么也不做，返回 true。 */
+    KELP_A11Y_SCROLL_TO_VISIBLE = 3,
+} kelp_a11y_action_e;
+
+/*
+ * VoiceOver 对 chrome 上的一个元素做的动作。kind 是 KELP_A11Y_ITEM_*，id 是那一项的 id，按钮没有
+ * id，传 0；action 是 kelp_a11y_action_e。按现在的 chrome 找：项已经不在了（tab 关了、组没了、按钮
+ * 藏起来了）、kind 或 action 不认识、这一项不支持这个动作时什么也不做，返回 false，记 debug。和点了
+ * 一样会派发效果（TABS_CHANGED、POPUP_MENU、SHOW_DIALOG……），收到以后照各自原来的规则处理：
+ * POPUP_MENU 照常推迟到 kelp_* 返回以后再弹，不要在 accessibilityPerformPress 里直接弹；
+ * SHOW_DIALOG 照常挂 sheet。只在主线程调，同步回调里不行；效果回调里可以（见开头的总规则：调回产生
+ * 的效果排在队尾，由同一次派发接着取完）。找不到项时记的 debug 只有 kind、id、action。
+ */
+bool kelp_window_a11y_perform(kelp_window_t win, uint8_t kind, uint64_t id, uint8_t action);
 
 /* ---- 会话恢复 ------------------------------------------------------------------------ */
 
