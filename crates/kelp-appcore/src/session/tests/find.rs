@@ -613,3 +613,164 @@ fn split_vt(app: &mut Session, tab: TabId, script: &str) -> PaneId {
     app.panes_relaid(WIN);
     pane_id
 }
+
+/// 一个 tab，内核是 kelp-vt，子进程把收到的每个字节按十六进制打一行（Esc 是 "got1b"，Return 是
+/// "got0d"）。等它打出 "ready"（raw 模式设好了）再返回。
+fn byte_echo() -> (Offscreen, mpsc::Receiver<()>, TabId, Bar) {
+    let (tx, wakes) = mpsc::channel();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+    let tab = open_vt_tab(
+        &mut h.app,
+        "stty raw -echo; echo ready; \
+         while :; do printf 'got%s\\r\\n' \"$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' ')\"; done",
+    );
+    let mut bar = Bar::default();
+    pump(&mut h, &wakes, &mut bar, "ready", |app, _| {
+        screen(app, tab).contains("ready")
+    });
+    (h, wakes, tab, bar)
+}
+
+fn screen(app: &Session, tab: TabId) -> String {
+    crate::view_text::visible_text(&app.panes.focused(tab).unwrap().snapshot())
+}
+
+/// 一个命名键（Esc 的物理键号 53，Return 36，和 macOS 的 keyCode 一样）。
+fn named(key: kelp_core::NamedKey, physical: u32, mods: kelp_core::Modifiers) -> KeyInput {
+    let mut input = plain_key('x');
+    input.event.logical = kelp_core::Key::Named(key);
+    input.event.unmodified = input.event.logical;
+    input.event.mods = mods;
+    input.mods = mods;
+    input.physical = crate::input::PhysicalKeyId(physical);
+    input
+}
+
+fn esc(mods: kelp_core::Modifiers, state: KeyState) -> KeyInput {
+    let mut input = named(kelp_core::NamedKey::Escape, 53, mods);
+    input.event.state = state;
+    input
+}
+
+/// 按一下 Return，等子进程把它打出来：在这之前按的键，终端要么已经收到、打在前面，要么没收到。
+fn mark(h: &mut Offscreen, wakes: &mpsc::Receiver<()>, bar: &mut Bar, tab: TabId) -> String {
+    let before = screen(&h.app, tab).matches("got0d").count();
+    let enter = named(
+        kelp_core::NamedKey::Enter,
+        36,
+        kelp_core::Modifiers::empty(),
+    );
+    h.app.handle_key(WIN, enter.clone());
+    h.app.handle_key(
+        WIN,
+        KeyInput {
+            event: kelp_core::KeyEvent {
+                state: KeyState::Release,
+                ..enter.event
+            },
+            ..enter
+        },
+    );
+    pump(h, wakes, bar, "the mark", |app, _| {
+        screen(app, tab).matches("got0d").count() > before
+    });
+    screen(&h.app, tab)
+}
+
+/// 查找栏开着时，不带修饰键的 Esc 关查找栏（和 find_close 一样：发 FIND_HIDE、当前项设成选区），
+/// 不交给终端，按住时的重复也不交；Caps Lock 不算修饰键。关着时、带修饰键时照常交给终端。
+#[test]
+#[cfg(target_os = "macos")]
+fn escape_closes_the_find_bar_and_skips_the_terminal() {
+    use kelp_core::Modifiers as M;
+    let (mut h, wakes, tab, mut bar) = byte_echo();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "ready", false);
+    pump(&mut h, &wakes, &mut bar, "one match", settled(1));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Press));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Repeat));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Release));
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 1);
+    assert!(!h.app.windows.get(WIN).unwrap().find.open);
+    let selected = h
+        .app
+        .panes
+        .focused(tab)
+        .unwrap()
+        .core()
+        .lock()
+        .selection_text();
+    assert_eq!(selected.as_deref(), Some("ready"));
+    let shown = mark(&mut h, &wakes, &mut bar, tab);
+    assert!(!shown.contains("got1b"), "{shown}");
+
+    // 关着：照常交给终端，按住时的重复也交。
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Press));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Repeat));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Release));
+    let shown = mark(&mut h, &wakes, &mut bar, tab);
+    assert_eq!(shown.matches("got1b").count(), 2, "{shown}");
+
+    // 开着、带 Shift：交给终端，查找栏不关。
+    h.app.perform(WIN, Action::Find);
+    take_bar(&mut h.app, &mut bar);
+    let before = shown.matches("got").count();
+    h.app.handle_key(WIN, esc(M::SHIFT, KeyState::Press));
+    h.app.handle_key(WIN, esc(M::SHIFT, KeyState::Release));
+    let shown = mark(&mut h, &wakes, &mut bar, tab);
+    assert!(shown.matches("got").count() > before + 1, "{shown}");
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 1);
+    assert!(h.app.windows.get(WIN).unwrap().find.open);
+
+    // 开着、Caps Lock 锁着：照样关。
+    let before = shown.matches("got").count();
+    h.app.handle_key(WIN, esc(M::CAPS_LOCK, KeyState::Press));
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 2);
+    let shown = mark(&mut h, &wakes, &mut bar, tab);
+    assert_eq!(
+        shown.matches("got").count(),
+        before + 1,
+        "only the mark: {shown}"
+    );
+}
+
+/// 拖着 tab 时查找栏开着：Esc 只取消拖动，查找栏不关；松开鼠标以后再按 Esc 才关。
+#[test]
+#[cfg(target_os = "macos")]
+fn escape_cancels_a_tab_drag_before_closing_the_find_bar() {
+    use kelp_core::Modifiers as M;
+    let (mut h, wakes, _tab, mut bar) = byte_echo();
+    h.app.perform(WIN, Action::Find);
+    pump(&mut h, &wakes, &mut bar, "the find bar", |_, bar| {
+        !bar.shows.is_empty()
+    });
+    let (x, y) = {
+        let ws = h.app.windows.get(WIN).unwrap();
+        center(ws.tab_layout(ws.view.as_ref().unwrap()).tabs[0].tab)
+    };
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(x + 10.0, y));
+    let dragging = |app: &Session| {
+        let ws = app.windows.get(WIN).unwrap();
+        ws.tab_drag
+            .as_ref()
+            .map(|(d, _)| (d.dragging(), d.cancelled()))
+    };
+    assert_eq!(dragging(&h.app), Some((true, false)));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Press));
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Release));
+    assert_eq!(dragging(&h.app), Some((false, true)));
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 0);
+    assert!(h.app.windows.get(WIN).unwrap().find.open);
+    h.app.mouse_button(WIN, left, false, None);
+    h.app.handle_key(WIN, esc(M::empty(), KeyState::Press));
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.hides, 1);
+}
