@@ -1002,7 +1002,7 @@ fn the_slot_waits_for_drags_and_slides_to_settle() {
     h.app.render(WIN);
     let tip = |app: &mut Session| {
         app.update_tooltip(WIN);
-        app.windows.view(WIN).unwrap().tooltip
+        app.windows.view(WIN).unwrap().tooltip.clone()
     };
     let slot = center(strip(&h.app, WIN).tabs[2].slot);
 
@@ -1022,7 +1022,11 @@ fn the_slot_waits_for_drags_and_slides_to_settle() {
         .rewind(crate::tab_slide::DURATION);
     h.app.render(WIN);
     assert!(!ws(&h.app).tab_slide.moving());
-    assert_eq!(tip(&mut h.app), Some(tabbar::CLOSE_TAB_TOOLTIP), "dropped");
+    assert_eq!(
+        tip(&mut h.app).as_deref(),
+        Some(tabbar::CLOSE_TAB_TOOLTIP),
+        "dropped"
+    );
 
     // 拖出去，原位收起，别的 tab 滑过去。滑的时候指针停在某一格上：模型说在滑，不出 tooltip；
     // 滑完出 "Close Tab"。
@@ -1041,7 +1045,11 @@ fn the_slot_waits_for_drags_and_slides_to_settle() {
         .rewind(crate::tab_slide::DURATION);
     h.app.render(WIN);
     assert!(!h.app.tab_bar_model(ws(&h.app)).sliding);
-    assert_eq!(tip(&mut h.app), Some(tabbar::CLOSE_TAB_TOOLTIP), "landed");
+    assert_eq!(
+        tip(&mut h.app).as_deref(),
+        Some(tabbar::CLOSE_TAB_TOOLTIP),
+        "landed"
+    );
     h.app.drag_end(WIN);
 }
 

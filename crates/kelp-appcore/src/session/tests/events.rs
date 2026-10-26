@@ -2065,7 +2065,7 @@ fn button_at(pane: Rect, part: Part) -> (f32, f32) {
 
 /// 派发到现在为止的效果（先跑一次 tick），收下设的 tooltip。
 #[cfg(target_os = "macos")]
-fn tooltips(app: &mut Session) -> Vec<Option<&'static str>> {
+fn tooltips(app: &mut Session) -> Vec<Option<String>> {
     app.tick(Instant::now());
     let mut out = Vec::new();
     drain(app, |effect| {
@@ -2095,15 +2095,15 @@ fn the_handle_shows_near_the_top_edge() {
     h.app.pointer_moved(WIN, px(x, y));
     assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Zoom))));
     assert_eq!(shapes(&mut h.app), Vec::<CursorShape>::new(), "an arrow");
-    assert_eq!(tooltips(&mut h.app), [Some("Zoom Pane")]);
+    assert_eq!(tooltips(&mut h.app), [Some("Zoom Pane".to_owned())]);
     let (x, y) = button_at(rb, Part::Close);
     h.app.pointer_moved(WIN, px(x, y));
     assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Close))));
-    assert_eq!(tooltips(&mut h.app), [Some("Close Pane")]);
+    assert_eq!(tooltips(&mut h.app), [Some("Close Pane".to_owned())]);
     assert_eq!(shapes(&mut h.app), Vec::<CursorShape>::new(), "an arrow");
     h.app.pointer_moved(WIN, px(mid, rb.y + 40.0));
     assert_eq!(ws_mut(&mut h.app).handle, None);
-    assert_eq!(tooltips(&mut h.app), [None]);
+    assert_eq!(tooltips(&mut h.app), [None::<String>]);
     h.app.pointer_moved(WIN, px(mid, ra.y + 2.0));
     assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, Some(Part::Grip))));
     h.app.pointer_left(WIN);
@@ -2132,7 +2132,7 @@ fn a_zoomed_pane_shows_only_the_buttons() {
     let (x, y) = button_at(zoomed, Part::Zoom);
     h.app.pointer_moved(WIN, px(x, y));
     assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Zoom))));
-    assert_eq!(tooltips(&mut h.app), [Some("Exit Zoom")]);
+    assert_eq!(tooltips(&mut h.app), [Some("Exit Zoom".to_owned())]);
 }
 
 /// 在三个点上按下：记下按下的 pane（拖的手势在 dragdrop 的测试里），还不发 BEGIN_PANE_DRAG；不开始

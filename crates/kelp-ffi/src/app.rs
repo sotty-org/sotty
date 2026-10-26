@@ -793,6 +793,7 @@ fn tabs_json(tabs: &[NativeTab], active: Option<TabId>) -> String {
                 "title": t.title,
                 "status": t.status.map(status),
                 "tooltip": t.tooltip,
+                "detail": t.detail,
                 "exited": t.exited,
             })
         })
@@ -906,7 +907,7 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
         }
         WindowEffect::ImeCancel => abi::EFFECT_IME_CANCEL,
         WindowEffect::SetTooltip(text) => {
-            d = string(text.map(str::as_bytes));
+            d = string(text.as_deref().map(str::as_bytes));
             abi::EFFECT_SET_TOOLTIP
         }
         WindowEffect::TitlebarPress => abi::EFFECT_TITLEBAR_PRESS,
@@ -1300,6 +1301,7 @@ mod tests {
                     status: None,
                     tooltip: None,
                     exited: true,
+                    detail: None,
                 },
                 NativeTab {
                     id: TabId::from_raw(u64::MAX),
@@ -1307,6 +1309,7 @@ mod tests {
                     status: Some(TabStatus::Blocked(None)),
                     tooltip: Some("Waiting for you"),
                     exited: false,
+                    detail: Some("Run /login to authenticate".into()),
                 },
                 NativeTab {
                     id: TabId::from_raw(7),
@@ -1314,6 +1317,7 @@ mod tests {
                     status: Some(TabStatus::DoneSeen),
                     tooltip: Some("Done"),
                     exited: false,
+                    detail: None,
                 },
             ],
             active: Some(TabId::from_raw(u64::MAX)),
@@ -1328,11 +1332,13 @@ mod tests {
             serde_json::json!({
                 "active": u64::MAX,
                 "tabs": [
-                    {"id": 3, "title": "zsh", "status": null, "tooltip": null, "exited": true},
+                    {"id": 3, "title": "zsh", "status": null, "tooltip": null, "detail": null,
+                     "exited": true},
                     {"id": u64::MAX, "title": "claude", "status": "blocked",
-                     "tooltip": "Waiting for you", "exited": false},
-                    {"id": 7, "title": "", "status": "done_seen", "tooltip": "Done",
+                     "tooltip": "Waiting for you", "detail": "Run /login to authenticate",
                      "exited": false},
+                    {"id": 7, "title": "", "status": "done_seen", "tooltip": "Done",
+                     "detail": null, "exited": false},
                 ],
             })
         );

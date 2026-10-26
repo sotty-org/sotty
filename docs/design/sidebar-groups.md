@@ -1,0 +1,159 @@
+# 侧栏分组
+
+状态：定稿（2026-10-26），按用户 10-26 的回复和 kelp-10 定的数据结构写成，kelp-10 已核。代码等 B1c 合进 main 以后开工（menus.rs、context_menu.rs 两边都要改）。kelp-9c。
+
+标注：【事实】是查过代码的；【推断】是还没验证的判断；【kelp-10 定】【用户定】注明是谁定的，用户的决定都由 kelp-10 转达。
+
+## 1. 范围
+
+- 只改侧栏。tab 在上方时，tab 条不分组。
+- 这次做三种分组方式：**不分组**、**按状态**、**按文件夹**。【用户定】
+- 以后要加的方式，先在数据结构里留出位置（第 2 节末尾）：手动建组、按主机（ssh）、按 agent 种类。
+
+## 2. 数据结构【kelp-10 定】
+
+- **一份规范顺序** `order: Vec<TabId>`，也就是不分组时的顺序。分组不另存顺序，只是这份顺序的一种看法。
+- **当前分组方式** `group_by: None | Status | Folder`，全 app 一个，记进 state.toml。
+- **推导函数** `derive(group_by, tab) -> (GroupKey, Basis)`。Basis 是推导时依据的那条事实：
+  - Status：key 取 NeedsAttention、Working 或 Other，basis 是 tab 的状态（第 3 节）。
+  - Folder：key 是项目根，basis 也是这个项目根；没有本地 cwd 的 tab，key 是 Other（第 4 节）。
+- **用户的覆盖** `overrides: HashMap<(GroupBy, TabId), (GroupKey, Basis)>`：
+  - 跨组拖、松手时记一条（目标组，当时推导出的 basis）。
+  - 现在推导出的 basis 还等于记下的那个时，tab 归覆盖里的组；basis 一变，覆盖作废删掉，tab 回到推导出的组。意思是"先放在这里，等情况变了再说"。
+  - 每种方式的覆盖各存各的，切换方式时不丢。tab 关掉时删掉它的覆盖。
+  - 只放内存，不写盘。以后 S2 要存的话，跟着 tab id 存进恢复数据，不写进 state.toml。
+- **看到的顺序**：按组的顺序，把每组成员按 order 里的相对顺序接起来。组内顺序永远等于 order 里的相对顺序。
+- **折叠** `collapsed: HashSet<(GroupBy, GroupKey)>`，按窗口存，只放内存。Folder 的 key 是路径，不写进 state.toml。
+
+以后再加的方式也套这个结构【推断，动手时再细看】：
+
+- 按主机：key 是 OSC 7 报的主机名，本机的 tab 归 "This Mac" 一类的组。
+- 按 agent 种类：key 是 7501 报的 app（例如 claude、grok-build），没有 agent 的归 Other。
+- 手动建组：推导结果对所有 tab 都一样（都是"未分组"），basis 是一个永远不变的常量，所以覆盖不会作废。用户拖进哪个组，tab 就一直在哪个组。还要另加"建组、改名、删组"的入口，这一条到时候单独出方案。
+
+## 3. 按状态
+
+| 组 | 标题 | 放什么 |
+|---|---|---|
+| 1 | Needs Attention | Blocked（不管原因）、没看过的 Done、Error |
+| 2 | Working | Working |
+| 3 | Other | 看过的 Done（DoneSeen）、没有状态的 tab（普通 shell、空闲的 agent）、进程已退出的 tab |
+
+- 三组，顺序固定。【用户定】
+- 一个 tab 里有多个 pane 时，状态沿用 tab 图标的汇总规则，取最要紧的那个。【事实】native_tabs.rs 的 tab_shown 调 TabStatus::summary，要紧的程度从高到低是 Blocked、Done、Error、Working、DoneSeen。
+- basis 是汇总出来的那个状态，Blocked 带着原因一起比。所以从"等权限"变成"等输入"也算变了，覆盖作废。理由：这是一个新的问题在等你回答。
+- Needs Attention 的组标题前面画一只**举起的手**。【用户定】画法照示意页 groups.html 第 2 节那只手，在 shader 里按 SDF 画，和别的图标同一套：12 pt，单色线条，颜色和标题的文字一样。tab 上的状态图标不变，Blocked 还是蓝点。
+- 出错图标不改，见第 10 节。
+
+## 4. 按文件夹
+
+- **用哪个目录**：用焦点 pane 报的 cwd，也就是 Pane::cwd，取自 OSC 7，只认本机的。【事实】pane.rs:711；主机不是本机时（ssh 里）返回 None。
+  - 不用 working_dir。它要按前台进程查目录，查一次要几次系统调用，而且没有事件告诉你目录什么时候变了。【事实】pane.rs 的 working_dir 依次试前台程序的目录、OSC 7、shell 进程的目录。
+  - 没有 OSC 7 的 tab（没装 shell integration）就归 Other。【推断】Kelp 自己注入 shell integration（shell_integration.rs），常见的 shell 会发 OSC 7。要不要给没有 OSC 7 的 tab 补查一次 shell 的目录，留到实现时看有多少这种情况。
+- **项目根**：从 cwd 往上找 .git，目录或文件都算（worktree 和 submodule 的 .git 是文件）。找到了就用那一层，一直找不到就用 cwd 本身。【kelp-10 定】
+  - 只在 cwd 的字符串变了时重新算，结果缓存，不放进每帧的路径。
+  - 往上找要对每一层 stat 一次。【推断】网络盘（NFS、SMB、autofs）上的 stat 可能卡住几秒，所以放到后台线程算，算完再发回主线程；还没算完时，tab 留在原来的组里（新 tab 先进 Other）。
+  - 如果家目录本身就是一个 git 仓库（有人用它管理 dotfiles），家目录下所有找不到自己 .git 的目录都会归到 "~"。这符合规则，不另外处理。
+- **组标题**：项目根的目录名。重名时加上一级目录，写成 "kelp — hjdm-labs"；加一级还是重名，就再往上加，直到能分开。家目录写 "~"。没有本地目录的组叫 "Other"。
+- **组的顺序**：按每组第一个成员在 order 里的位置。【kelp-10 定】Other 总排在最后，这一条是我加的，理由是它不是一个真正的文件夹。
+- **多个 pane**：用焦点 pane 的 cwd。焦点换到另一个项目的 pane 时，tab 会换组。【kelp-10 定】这是有意的：tab 跟着用户正在看的那个 pane 走。
+- 进程退出的 tab 保留最后一次的 cwd，留在原来的组。
+
+## 5. 状态或目录变了：马上挪，滑过去【用户定】
+
+- 推导出的组一变就挪，指针在侧栏上也挪。沿用 tab 拖动让位的滑动：【事实】tab_slide.rs 里是 150 ms，ease-out，从上一帧画的位置滑到新位置。组标题出现和消失用同样的时长淡入淡出。
+- 打开 Reduce Motion 时直接到位。【事实】已有 kelp_app_set_reduce_motion。
+- 侧栏的滚动位置不动，不为了跟着某个 tab 自动滚动。
+- **不加例外**：刚点开的 tab 也是状态一变就马上挪。【用户定】
+  - 场景：在 Needs Attention 里点开一个没看过的 Done，点开就算看过了，它变成 DoneSeen、归到 Other，于是马上从指针下面滑走。示意页第 4 节有加和不加例外两种做法的对照。
+
+## 6. 拖动【kelp-10 定】
+
+- **落点**：落在组 G 的第 p 个位置时，在 order 里把 tab 插到 G 的第 p−1 个成员后面；p 是 0 就插到 G 的第 1 个成员前面。G 的成员不算被拖的那个 tab。组内拖、跨组拖、不分组时拖，改的都是同一份 order。
+- **跨组**：落点所在的组不是推导出的组时，记一条覆盖（第 2 节）。拖回推导出的那个组时，删掉覆盖，不记"覆盖成原来的组"。
+- **拖到收起的组标题上**：这个组的标题高亮，松手就放进这个组，排在组的最后。这一条是我加的。
+- **拖动中的空位**：只在落点所在的组里让出一格，别的组不动。指针位置按"没有空位时"的布局换算成落点，所以空位出现以后不会来回跳。
+- **从别的窗口拖进来**：落点规则一样，覆盖记在目标窗口里（覆盖跟着窗口的 order 走）。拖出窗口和以前一样。
+
+## 7. 折叠
+
+- 点组标题就收起或展开。收起的组标题显示组里最急的那个状态图标和 tab 个数（"最急"的排法和 TabStatus::summary 一样）。【kelp-10 定】展开的组标题只显示个数。
+- **当前 tab 在收起的组里时，这一行照样显示**，组里别的 tab 藏起来。【已定（kelp-10，10-26）】理由是用户总能在侧栏上看到自己在哪，终端里显示的内容和侧栏对得上。
+- **按状态分组时不自动展开 Needs Attention**。【已定（kelp-10，10-26）】理由：
+  - 收起的标题已经显示最急的状态图标和个数。有 tab 卡住时，标题上会出现蓝点，个数也会加一，看得见。
+  - Needs Attention 是变化最多的组。用户收起它，就是想先不管；有新 tab 进来就自动展开，等于收不起来。
+  - 无障碍方面，标题的 label 带着个数和最急的状态，TabAnnouncer 照样会播报（第 11 节），能找到。
+  - 用户点系统通知、用 ⌘ 数字之类的方式选中收起的组里的 tab 时，它成了当前 tab，按上面那条规则会显示出来，不用展开整组。
+- 收起的组不能用键盘展开。【推断】以后无障碍要给标题加一个"按下切换"的动作（kelp-ac 的意见），键盘用户也走那条路。
+
+## 8. 切换入口和菜单【kelp-10 定】
+
+- View 菜单和侧栏的右键菜单（在 tab 上、在组标题上、在空白处都有）各放一个 **Group Tabs** 子菜单，里面三项：**None**、**By Status**、**By Folder**，当前用的那项打勾。
+- 侧栏的右键菜单里，这个子菜单放在 "Move Tabs to …" 那一段的前面，单独一段。
+- tab 在上方时，整个子菜单变灰。
+- 选择记进 state.toml，全 app 一个设置，所有窗口一起变。不写进配置，也不放进 Settings。
+
+### kelp.h 要改的地方（kelp-d9 10-26 看过，待 kelp-10 核）
+
+【事实】菜单栏和右键菜单都由 Rust 生成 JSON（kelp_app_menu_spec、POPUP_MENU），菜单项现在只有 kind、id、title、shortcut、enabled，没有子菜单，也没有勾选。
+
+1. 菜单栏 JSON 和 POPUP_MENU JSON 都加一种项：`{"kind": "submenu", "title": "Group Tabs", "items": [<item>…]}`。
+   - 子菜单只有一层：items 里不再嵌 submenu，也不放 text_edit。
+   - 菜单栏里的 submenu 不带 enabled，按第 4 条的规则算。
+   - POPUP_MENU 里的 submenu 带 enabled，由 Rust 算：子项里至少一项能用。
+2. POPUP_MENU 的每个 command 项都带 `"checked"`，不能勾的写 false。这个字段一直有，不是可选的。
+3. `kelp_app_validate_command` 和 `kelp_window_validate_command` 都加出参 `bool *checked`，放在 title 后面。
+   - 总是写入：不能勾的项、不认识的 id 都写 false。
+   - Swift 每次都设 `item.state = checked ? .on : .off`。
+   - 选这种做法而不是另加一个函数，理由（kelp-d9）：validateMenuItem 每次打开菜单都会逐项调用，窗口那个函数还要锁活动 pane 的内核；分成两个函数，锁的次数就翻倍。第 1 条加了新的 kind，本来就要升 ABI。
+4. 子菜单的父项能用的条件：子项里至少一项能用。kelp.h 只写这条规则，AppKit 里怎么做到由 kelp-e2 定。
+   - 【推断，kelp-d9，未验证】AppKit 要等子菜单展开时才验证子项；而且 autoenablesItems 打开时，带子菜单的项不走 validateMenuItem，手动设的 isEnabled 也会被覆盖。所以"等子项都不能用了再把父项设灰"来不及。
+   - 可以试的做法：给父项挂一个 action，让它也走 validateMenuItem，在里面对每个子项 id 调一次 validate。这能在 xctest 里验证：对没有显示出来的 NSMenu 调 update()，不弹窗口。
+5. 分组方式全 app 一份（第 2 节），所以这三个命令归 app 的命令（is_app）。Settings 窗口在最前面时也能用，kelp_app_validate_command 也报 checked。tab 在上方时三项都不能用，父项跟着变灰。
+6. ABI 号由 kelp-d9 管：B1c 用 21，这一支写 22；要是这一支先合进 main，由 kelp-d9 改号。commands.rs 是 kelp-d9 的文件，改完把 diff 发给它看。B1c 改了 menus.rs、context_menu.rs、tests/menus.rs，这一支等 B1c 合进 main 以后再 merge main。
+
+TABS_CHANGED 不用改：它照旧按 order 发，不带组。
+
+## 9. 和"位置"有关的操作都按看到的顺序【用户定】
+
+- ⌘1–8 选看到的第 1–8 个 tab，⌘9 选看到的最后一个。Show Next Tab / Show Previous Tab 按看到的顺序走，到头绕回。
+- 关掉当前 tab 后，选中看到的下一个，没有下一个就选上一个。Close Tabs Below 关掉看到的、在它下面的那些 tab。
+- "看到的"指侧栏上画出来的行：收起的组里藏起来的 tab 不算，⌘ 数字和 Show Next Tab 都跳过它们。【已定（kelp-10，10-26）】理由是用户数的是屏幕上的行。代价是藏起来的 tab 只能先展开组，或者点系统通知才能选到。
+
+## 10. 出错图标【用户定：不改】
+
+- 还是实心三角加感叹号，颜色取 status_error。【事实】status_error 默认是主题的 ANSI 红（theme/file.rs:479）。
+- 比较过的候选：空心三角，实心八角形加感叹号，圆圈里一个 ×。圆圈里一个 × 先去掉了（kelp-10 10-26），因为指针移到 tab 上时那一格会换成关闭的 ×，两个 × 容易看混。示意页第 3 节还留着这几个候选，和转圈、蓝点、灰点、勾排成一行比较。
+- 和 Needs Attention 的手不撞形。
+
+## 11. 无障碍（kelp-ac 的意见，接口以 A2b 草案为准）
+
+- 不嵌套：整个侧栏是一个容器。组标题是不能选的静态文字，和 tab 是兄弟元素，按画出来的顺序排。label 用看得见的文字，例如 "Needs Attention, 2"。
+- 【待验证】原生控件能不能把组标题标成 heading，让 VoiceOver 的转子按标题跳。
+- 换组时不另外播报。换组本来就是状态变了，TabAnnouncer 已经会播报。
+- 每个 tab id 对应的 AX 元素保持是同一个对象；顺序变了发 layoutChanged。这些在 A2b 里做。
+- Rust 要能回答"侧栏现在按什么顺序画了哪些行，每行的矩形是多少"，包括组标题的文字和矩形。查询函数在 A2b 里定。
+- 折叠：
+  - 标题加上 expanded/collapsed 状态和一个按下切换的动作；
+  - 收起的组里的 tab 从子元素里拿掉，当前 tab 那一行除外（第 7 节）；
+  - 收起的标题 label 要带最急的状态，例如 "Needs Attention, collapsed, 3, waiting for permission"。具体写法在 A2b 里定。
+
+## 12. 已定的事
+
+- 用户 10-26：三组按状态；三种分组方式；状态变了马上挪，刚点开的 tab 也不例外；组可以折叠；可以跨组拖；⌘ 数字等按看到的顺序；Needs Attention 用举起的手；出错图标不改。
+- kelp-10 10-26：数据结构（第 2 节）；第 7 节的"当前 tab 那一行照样显示"和"不自动展开"；第 9 节的"跳过藏起来的 tab"；第 8 节菜单和 kelp.h 的方向（kelp.h 那段注释写好后再逐字核一次；父项怎么设灰由 kelp-e2 在 xctest 里用 NSMenu.update() 验证，结论回写到第 8 节）。
+
+## 13. 改动范围【推断，动手时再细分】
+
+- appcore：
+  - group_by、overrides、collapsed，推导函数，看到的顺序，落点规则；
+  - 项目根的查找和缓存（放后台线程）；
+  - 命令表加 3 个命令，加上子菜单和勾选；
+  - ⌘ 数字等命令改成按看到的顺序；
+  - state.toml 加一个字段。
+- tabbar 布局：侧栏的行不再等高，要能放组标题；tab_rects 和命中测试跟着改。
+- render：画组标题、手的图标（SDF）和收起的样子；tab_slide 的排法（Arrangement）加上分组，换组时滑过去。
+- kelp.h 和 Swift：第 8 节的子菜单和勾选（kelp-d9、kelp-e2）。
+- 文案（都归 Rust）：Group Tabs、None、By Status、By Folder、Needs Attention、Working、Other。
+
+示意页：kelp-board/groups.html（不进仓库）。

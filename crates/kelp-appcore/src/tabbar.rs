@@ -10,6 +10,8 @@
 //! tab 宽度按可用宽度均分再夹在上下限之间，不依赖 `measure_text` 的结果（它目前量出的
 //! 宽度和实际画出的对不上）；标题超长时交给渲染器用省略号截断。
 
+use std::borrow::Cow;
+
 use kelp_render::theme::UiColors;
 
 use crate::chrome::{Chrome, TabPlacement};
@@ -94,9 +96,9 @@ impl TabStatus {
         })
     }
 
-    /// 状态的说明，悬停在 tab 上（右边那一格除外）时是原生 tooltip，也是 TABS_CHANGED 的
-    /// `tooltip` 字段（VoiceOver 读它）：sentence-style 的短语，不加句号。agent 带着绕过权限
-    /// 确认的参数时另起一行说明（`bypass`）。
+    /// 状态的说明，是 TABS_CHANGED 的 `tooltip` 字段（VoiceOver 读它），画出来的 tooltip 在它
+    /// 的基础上加 agent 的说明（[`tooltip_with_detail`](Self::tooltip_with_detail)）：
+    /// sentence-style 的短语，不加句号。agent 带着绕过权限确认的参数时另起一行说明（`bypass`）。
     pub fn tooltip(self, bypass: bool) -> &'static str {
         macro_rules! text {
             ($s:literal) => {
@@ -117,6 +119,26 @@ impl TabStatus {
             TabStatus::Error => text!("Error"),
         }
     }
+
+    /// 要不要显示 agent 给的说明（7501 的 msg 等）。Working 时 agent 一直在换说明，没有要用户
+    /// 看的东西，不显示（kelp-10 定）。
+    pub fn shows_detail(self) -> bool {
+        self != TabStatus::Working
+    }
+
+    /// 悬停在 tab 上（右边那一格除外）时的原生 tooltip：[`tooltip`](Self::tooltip) 的状态那一行
+    /// 后面另起一行写 agent 给的说明 `detail`（已经清理过，[`crate::sanitize::detail_for_display`]），
+    /// 原文照写，不翻译、不改大小写。没有说明时就是 [`tooltip`](Self::tooltip)。
+    pub fn tooltip_with_detail(self, bypass: bool, detail: Option<&str>) -> Cow<'static, str> {
+        let Some(detail) = detail.filter(|_| self.shows_detail()) else {
+            return Cow::Borrowed(self.tooltip(bypass));
+        };
+        let mut text = format!("{}\n{detail}", self.tooltip(false));
+        if bypass {
+            text.push_str("\nPermissions bypassed");
+        }
+        Cow::Owned(text)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,10 +151,11 @@ pub struct TabItem {
 }
 
 impl TabItem {
-    /// 状态的 tooltip（[`TabStatus::tooltip`]）。没有状态就没有 tooltip（bypass 也看不出来，
-    /// 用户定）。进程退出后 agent 不在了，不说 bypass。
-    pub fn tooltip(&self) -> Option<&'static str> {
-        self.status.map(|s| s.tooltip(self.bypass && !self.exited))
+    /// 画出来的状态 tooltip（[`TabStatus::tooltip_with_detail`]），`detail` 是 agent 给的说明。
+    /// 没有状态就没有 tooltip（bypass 也看不出来，用户定）。进程退出后 agent 不在了，不说 bypass。
+    pub fn tooltip(&self, detail: Option<&str>) -> Option<Cow<'static, str>> {
+        self.status
+            .map(|s| s.tooltip_with_detail(self.bypass && !self.exited, detail))
     }
 }
 
@@ -490,13 +513,14 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 
 /// 指针（逻辑像素）下面要显示的 tooltip：侧栏开关上是它会做什么（展开时 Hide，折叠时
 /// Show）；tab 右边那一格上是 × 的 [`CLOSE_TAB_TOOLTIP`]（指针在 tab 上时那一格画的是 ×）；
-/// tab 的其余部分是状态的说明 [`TabItem::tooltip`]，没有状态就没有。`tips[i]` 是第 i 个 tab
-/// 的 [`TabItem::tooltip`]。被加号盖住的部分不算。拖 tab、tab 在滑的时候调用方传 None。
-pub fn tooltip_at(
+/// tab 的其余部分是状态的说明，没有状态就没有。`tips[i]` 是第 i 个 tab 的说明
+/// （[`TabStatus::tooltip_with_detail`]）。被加号盖住的部分不算。拖 tab、tab 在滑的时候调用方
+/// 传 None。
+pub fn tooltip_at<'a>(
     layout: &Layout,
-    tips: &[Option<&'static str>],
+    tips: &[Option<&'a str>],
     pointer: Option<(f32, f32)>,
-) -> Option<&'static str> {
+) -> Option<&'a str> {
     let (x, y) = pointer?;
     if contains(layout.toggle, x, y) {
         return Some(if layout.collapsed {
@@ -1114,12 +1138,47 @@ mod tests {
             exited,
             bypass: true,
         };
-        assert_eq!(item(None, false).tooltip(), None);
+        assert_eq!(item(None, false).tooltip(Some("why")), None);
         assert_eq!(
-            item(Some(TabStatus::Working), false).tooltip(),
+            item(Some(TabStatus::Working), false)
+                .tooltip(None)
+                .as_deref(),
             Some("Working\nPermissions bypassed")
         );
-        assert_eq!(item(Some(TabStatus::Done), true).tooltip(), Some("Done"));
+        assert_eq!(
+            item(Some(TabStatus::Done), true).tooltip(None).as_deref(),
+            Some("Done")
+        );
+        assert_eq!(
+            item(Some(TabStatus::Done), true)
+                .tooltip(Some("All tests pass"))
+                .as_deref(),
+            Some("Done\nAll tests pass")
+        );
+    }
+
+    /// agent 的说明另起一行，接在状态那一行后面、bypass 那一行前面，原文照写。Working 时不写。
+    #[test]
+    fn the_detail_follows_the_status_line() {
+        use TabStatus::*;
+        let why = Some("API request failed: connection refused");
+        for status in [Blocked(None), Done, DoneSeen, Error] {
+            let line = status.tooltip(false);
+            assert_eq!(
+                status.tooltip_with_detail(false, why),
+                format!("{line}\nAPI request failed: connection refused")
+            );
+            assert_eq!(
+                status.tooltip_with_detail(true, why),
+                format!("{line}\nAPI request failed: connection refused\nPermissions bypassed")
+            );
+            assert_eq!(status.tooltip_with_detail(true, None), status.tooltip(true));
+        }
+        assert_eq!(Working.tooltip_with_detail(false, why), "Working");
+        assert_eq!(
+            Working.tooltip_with_detail(true, why),
+            "Working\nPermissions bypassed"
+        );
     }
 
     #[test]

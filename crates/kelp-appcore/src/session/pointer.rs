@@ -128,13 +128,13 @@ impl Session {
         let want = if in_bar {
             self.tab_bar_tooltip(ws, w, pointer)
         } else {
-            button
+            button.map(str::to_owned)
         };
         if want == w.tooltip {
             return;
         }
         self.effects
-            .push_window(w.id, WindowEffect::SetTooltip(want));
+            .push_window(w.id, WindowEffect::SetTooltip(want.clone()));
         if let Some(w) = self.windows.view_mut(win) {
             w.tooltip = want;
         }
@@ -146,11 +146,11 @@ impl Session {
         ws: &WindowState,
         w: &View,
         pointer: Option<(f32, f32)>,
-    ) -> Option<&'static str> {
+    ) -> Option<String> {
         let layout = ws.tab_layout(w);
         // 和 tab 栏画的同一份汇总（`tab_shown`），图标画出来是什么，tooltip 就说什么。
         let now = Instant::now();
-        let tips: Vec<Option<&'static str>> = ws
+        let tips: Vec<_> = ws
             .tabs
             .iter()
             .map(|id| {
@@ -161,12 +161,13 @@ impl Session {
                     exited: shown.exited,
                     bypass: shown.bypass,
                 }
-                .tooltip()
+                .tooltip(shown.detail.as_deref())
             })
             .collect();
         // 拖 tab、tab 在滑的时候右边那一格不换成 ×，也不出 tooltip（kelp-10 定）。
         let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
-        tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling))
+        let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
+        tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling)).map(str::to_owned)
     }
 
     /// 物理像素坐标换成逻辑 pt。
