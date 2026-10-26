@@ -492,3 +492,45 @@ fn next_wakeup_without_a_chrome_layer_is_the_grid_one() {
     assert_eq!(r.next_wakeup(), Some(due));
     assert_eq!(r.next_wakeup_of(Layer::Chrome), None);
 }
+
+/// 换字号、换 scale 以后字形图集是新建的，chrome 层也要跟着用新图集：画出来和一开始就用新字号、
+/// 新 scale 建的渲染器一样
+#[test]
+fn chrome_text_follows_a_font_or_scale_change() {
+    let draw = |r: &mut Renderer| {
+        r.add_chrome_layer().ok();
+        r.set_chrome_rect(SIDEBAR);
+        let mut c = chrome_ui(r, SIDEBAR);
+        present(r, Layer::Chrome, &mut c);
+        r.read_offscreen_of(Layer::Chrome).unwrap()
+    };
+    // 两种都比完再报，一次看到哪种不对
+    let diff = |a: &(u32, u32, Vec<u8>), b: &(u32, u32, Vec<u8>), what: &str| {
+        let bad =
+            a.2.chunks(4)
+                .zip(b.2.chunks(4))
+                .filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 2))
+                .count();
+        ((a.0, a.1) != (b.0, b.1) || bad > 0).then(|| {
+            format!(
+                "{what}：{}×{} 对 {}×{}，{bad} 个像素不同",
+                a.0, a.1, b.0, b.1
+            )
+        })
+    };
+
+    let mut r = renderer(2.0, 1.0);
+    draw(&mut r);
+    r.set_font_size(16.0).unwrap();
+    let mut fresh = renderer(2.0, 1.0);
+    fresh.set_font_size(16.0).unwrap();
+    let font = diff(&draw(&mut r), &draw(&mut fresh), "换字号");
+
+    let mut r = renderer(1.0, 1.0);
+    draw(&mut r);
+    r.set_scale_factor(2.0).unwrap();
+    r.resize(((W * 2.0) as u32, (H * 2.0) as u32));
+    let scale = diff(&draw(&mut r), &draw(&mut renderer(2.0, 1.0)), "换 scale");
+    let bad: Vec<String> = [font, scale].into_iter().flatten().collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
