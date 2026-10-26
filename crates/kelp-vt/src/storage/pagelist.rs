@@ -458,6 +458,19 @@ impl PageList {
         others: &mut [Tracked],
         pin: Option<usize>,
     ) -> (i32, bool) {
+        // 旧页一边读完一边释放、新页一边写一边要：释放的格子数组不进池子，直接给新页用，结束时剩下的再交给池子。
+        kelp_alloc::recycling(|| self.resize_now(cols, rows, reflow, cursor, others, pin))
+    }
+
+    fn resize_now(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        reflow: bool,
+        cursor: &mut Tracked,
+        others: &mut [Tracked],
+        pin: Option<usize>,
+    ) -> (i32, bool) {
         let cursor_row = self.active_y(cursor).unwrap_or(0);
         self.kept_out = 0;
         if cols == self.cols || !reflow {
@@ -1503,7 +1516,8 @@ mod tests {
             write_line(&mut l, rows as usize - 1, &format!("{i}"));
         }
         let doomed = l.doomed_rows(to, l.hidden());
-        assert!(doomed > 1000, "只跳过 {doomed} 行");
+        // 格子数组按整页算以后，同样的上限留下的历史少一点，跳过 974 行。
+        assert!(doomed > 900, "只跳过 {doomed} 行");
         let (first, last) = (l.first_stable(), l.history() - 1);
         let kept = l.rows_from(last).next().map(|(p, r)| line(p, r)).unwrap();
         let mut cursor = Tracked {

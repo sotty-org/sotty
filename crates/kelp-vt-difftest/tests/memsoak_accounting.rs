@@ -1,11 +1,13 @@
 //! `memory_stats` 的账和真实分配对得上（`docs/design/kelp-vt-memsoak.md` §3）：全局分配器换成数字节的，
-//! 照 L1 的用法灌一阵以后 drop 终端，释放的字节就是终端占的。这个文件只能有一个测试：别的测试线程的
-//! 分配也会记进同一个计数。
+//! 照 L1 的用法灌一阵以后 drop 终端，释放的字节就是终端占的。格子数组不经过全局分配器（kelp-alloc 的
+//! `PageBuf`），这部分看 `page_buf_stats().in_use` 少了多少（按页取整，和账目同一口径）。这个文件只能有
+//! 一个测试：别的测试线程的分配也会记进同一个计数。
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use kelp_alloc::page_buf_stats;
 use kelp_core::{GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore};
 use kelp_vt::Terminal;
 use kelp_vt_difftest::agent_load::{AgentLoad, Rates};
@@ -123,9 +125,9 @@ fn memory_stats_matches_allocations() {
         links = now_links;
     }
     let stats = term.memory_stats();
-    let before = LIVE.load(Relaxed);
+    let (heap, bufs) = (LIVE.load(Relaxed), page_buf_stats().in_use);
     drop(term);
-    let owned = (before - LIVE.load(Relaxed)) as f64;
+    let owned = (heap - LIVE.load(Relaxed)) as f64 + (bufs - page_buf_stats().in_use) as f64;
     let total = stats.total() as f64;
     eprintln!(
         "终端占 {owned} 字节，账上 {total}，差 {:+.2}%：{stats:?}",

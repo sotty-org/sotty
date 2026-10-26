@@ -94,6 +94,7 @@ fn resize(t: &mut Terminal, cols: u16, rows: u16) {
 }
 
 /// 写满 scrollback 以后从 `from` 列改到 `to` 列，返回 resize 期间比 resize 之前多分配的峰值字节数。
+/// 格子数组（`PageBuf`）不经过全局分配器，单独记账：两边的峰值相加，比真实的峰值只多不少。
 fn extra_peak(from: u16, rows: u16, to: u16, limit: usize) -> usize {
     let mut t = terminal(from, rows, limit);
     // 短行：变宽时每行都变成一整行新宽度。写到上限的好几倍，保证 scrollback 是满的。
@@ -105,10 +106,12 @@ fn extra_peak(from: u16, rows: u16, to: u16, limit: usize) -> usize {
     }
     t.advance(&input, Instant::now());
     drop(input);
-    let before = CURRENT.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
+    let heap = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(heap, Ordering::Relaxed);
+    kelp_alloc::reset_page_buf_peak();
+    let before = heap + kelp_alloc::page_buf_stats().in_use;
     resize(&mut t, to, rows);
-    PEAK.load(Ordering::Relaxed) - before
+    PEAK.load(Ordering::Relaxed) + kelp_alloc::page_buf_stats().peak - before
 }
 
 #[test]
