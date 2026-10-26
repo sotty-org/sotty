@@ -339,6 +339,13 @@ mod tests {
         assert_eq!(s.morph(), None);
         assert!(!s.moving());
 
+        // 只有变形、矩形正好在终点（比方在原位往外拉）：也要退，要帧。
+        let mut s = TabSlide::default();
+        s.frame(reorder, &id, &base, Some((1, 0.5)), true, t0);
+        s.frame(done, &id, &base, None, true, t0);
+        assert!(s.moving());
+        assert_eq!(s.morph(), Some((1, 0.5)));
+
         // 拖出去了：它已经是拖动图像，原位直接收起；后面的 tab 照旧滑过来。
         let mut s = TabSlide::default();
         s.frame(reorder, &id, &dragged, Some((1, 1.0)), true, t0);

@@ -453,6 +453,14 @@ fn dragging_within_a_group_reorders_it() {
     let v = s.view.as_ref().unwrap();
     let arranged = s.arranged_tab_layout(v, None);
     assert_eq!(arranged.tabs[3].tab, old.tabs[1].tab, "t3 moves up");
+    // 被拖的那一行和不分组时一样画在 TabDrag::drawn（离开侧栏时跟着变形）。
+    let drag = s.current_tab_drag().unwrap();
+    let view = v.renderer.window_rect();
+    assert_eq!(arranged.tabs[1], drag.drawn(&old, view, Instant::now()));
+    assert_ne!(
+        arranged.tabs[1].tab, old.tabs[1].tab,
+        "t1 follows the pointer"
+    );
     assert_eq!(arranged.headers, old.headers, "nothing leaves the group");
     assert_eq!(
         s.arrangement(None).reorder,

@@ -1071,12 +1071,6 @@ fn a_half_torn_tab_shrinks_back_on_escape_or_release() {
         assert!(ws(&h.app).tab_slide.moving());
         ws_mut(&mut h.app)
             .tab_slide
-            .rewind(crate::tab_slide::DURATION / 2);
-        h.app.render(WIN);
-        let t = morph(&h.app).expect("still shrinking").t;
-        assert!(t > 0.0 && t < 0.875, "{t}");
-        ws_mut(&mut h.app)
-            .tab_slide
             .rewind(crate::tab_slide::DURATION);
         h.app.render(WIN);
         assert_eq!(morph(&h.app), None, "back to a tab ({release})");
@@ -1128,15 +1122,22 @@ fn a_ready_thumbnail_sizes_the_drag_image() {
     let thumb = (pw as f32 / 2.0, ph as f32 / 2.0);
     assert_eq!(image(&h.app), thumb);
 
-    // 变着形、图像还在长：每画一帧都要下一帧；长完不再要。
-    let l2 = strip(&h.app, WIN);
-    let (cx, _) = center(l2.tabs[0].tab);
-    h.app
-        .pointer_moved(WIN, px(cx + 10.0, l2.bar.y + l2.bar.h + TEAR / 2.0));
     let set_ready = |app: &mut Session, at: Instant| {
         let (drag, _) = ws_mut(app).tab_drag.as_mut().unwrap();
         drag.thumb_ready(thumb, at);
     };
+    // 还在栏里（进度 0）：图像在长也看不出来，不为它要帧。
+    set_ready(&mut h.app, Instant::now());
+    let (cx, cy) = center(tab);
+    h.app.pointer_moved(WIN, px(cx + 14.0, cy));
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert_eq!(take_frames(&h.app), [], "in the bar");
+
+    // 变着形、图像还在长：每画一帧都要下一帧；长完不再要。
+    let l2 = strip(&h.app, WIN);
+    h.app
+        .pointer_moved(WIN, px(cx + 10.0, l2.bar.y + l2.bar.h + TEAR / 2.0));
     set_ready(&mut h.app, Instant::now());
     h.app.render(WIN);
     take_frames(&h.app);

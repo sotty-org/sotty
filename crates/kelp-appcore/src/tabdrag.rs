@@ -802,6 +802,12 @@ mod tests {
         d.moved(700.0, H + 0.01);
         let just_out = d.drawn(&l, VIEW, now).tab;
         assert!((just_out.x - clamped.x).abs() < 0.5, "{just_out:?}");
+        // 半路上：夹住的位置（400）按进度往指针那边（650）松开，再和图像按进度插值。
+        d.moved(700.0, H + TEAR / 2.0);
+        let t = 0.875;
+        let loosened = 400.0 + (650.0 - 400.0) * t;
+        let x = loosened + (650.0 - loosened) * t;
+        assert!((d.drawn(&l, VIEW, now).tab.x - x).abs() < 0.01, "{x}");
         d.moved(700.0, H + TEAR);
         assert_eq!(
             d.drawn(&l, VIEW, now).tab.x,
