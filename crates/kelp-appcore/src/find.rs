@@ -742,6 +742,10 @@ mod tests {
     use super::*;
 
     fn core(cols: u16, rows: u16) -> SharedCore {
+        core_with(cols, rows, 64 << 20)
+    }
+
+    fn core_with(cols: u16, rows: u16, scrollback_bytes: usize) -> SharedCore {
         let term = kelp_vt::Terminal::new(TermConfig {
             size: GridSize {
                 cols,
@@ -749,7 +753,7 @@ mod tests {
                 cell_width_px: 8,
                 cell_height_px: 16,
             },
-            scrollback_bytes: 64 << 20,
+            scrollback_bytes,
             palette: Palette::xterm(),
             identity: Identity {
                 name: "Kelp".into(),
@@ -1346,5 +1350,119 @@ mod tests {
         assert_eq!(f.spans(13, 1, 10), [s(0, 3, 4, true)]);
         f.close();
         assert!(f.spans(10, 3, 10).is_empty());
+    }
+
+    /// 测量（不在平时跑）：10 万行 scrollback，80×24，产品默认的 10 MiB 不够时用 64 MiB。三种查询串：
+    /// 每 100 行一处（到 1000 处的上限停）、全部只有 10 处（扫完整个 scrollback）、没有匹配。报：
+    /// 整个扫描（`run`）的时间；每次 `find` 调用（就是一次持锁）的时间，按 `run` 的分块和每次上限
+    /// 照做一遍；另一个线程一直抢锁时等得最久的一次。
+    /// `cargo test --release -p kelp-appcore --lib -- find::tests::measure_scan --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_scan_100k() {
+        const LINES: u64 = 100_000;
+        for bytes in [10 << 20, 64 << 20] {
+            let c = core_with(80, 24, bytes);
+            let mut text = String::new();
+            for i in 0..LINES {
+                let tag = if i % 100 == 7 { " every" } else { "" };
+                let rare = if i % 10_000 == 3 { " rare" } else { "" };
+                text.push_str(&format!(
+                    "{i:06} the quick brown fox jumps over the lazy dog{tag}{rare}\r\n"
+                ));
+            }
+            write(&c, &text);
+            let sp = space(&c, "x");
+            let rows = sp.end - sp.first;
+            println!("scrollback {} MiB: {rows} rows kept", bytes >> 20);
+            if rows < LINES {
+                continue;
+            }
+            for query in ["every", "rare", "absent"] {
+                let bottom = sp.end - 1;
+                // 整个扫描，5 次取中位数和最大值。
+                let mut totals: Vec<f64> = (0..5)
+                    .map(|_| {
+                        let j = job(&c, query, Scan::Full { bottom }, MAX_MATCHES);
+                        let t = Instant::now();
+                        let r = replies(&j);
+                        assert!(matches!(r.last(), Some(Reply::End { .. })));
+                        t.elapsed().as_secs_f64() * 1e3
+                    })
+                    .collect();
+                totals.sort_by(f64::total_cmp);
+                // 每次 find 调用（持锁）的时间：和 run 一样的分块、每次上限。
+                let q = SearchQuery::new(query, false);
+                let mut holds = Vec::new();
+                let mut found = 0usize;
+                'plan: for (rows, _) in plan_full(&sp, bottom) {
+                    let mut start = rows.start;
+                    let mut out = Vec::new();
+                    loop {
+                        let per_call = PER_CALL
+                            .min(MAX_MATCHES.saturating_sub(found + out.len()))
+                            .max(1);
+                        let t = Instant::now();
+                        let outcome =
+                            c.lock()
+                                .find(&q, sp.layout, start..rows.end, per_call, &mut out);
+                        holds.push(t.elapsed().as_secs_f64() * 1e3);
+                        match outcome {
+                            FindOutcome::Done { next: Some(next) }
+                                if found + out.len() < MAX_MATCHES =>
+                            {
+                                start = next
+                            }
+                            _ => break,
+                        }
+                    }
+                    found += out.len();
+                    if found >= MAX_MATCHES {
+                        break 'plan;
+                    }
+                }
+                holds.sort_by(f64::total_cmp);
+                let p99 = holds[(holds.len() * 99 / 100).min(holds.len() - 1)];
+                // 另一个线程一直抢锁：等得最久的一次。
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let contender = {
+                    let (c, stop) = (c.clone(), stop.clone());
+                    std::thread::spawn(move || {
+                        let mut worst = 0f64;
+                        while !stop.load(Ordering::Relaxed) {
+                            let t = Instant::now();
+                            drop(c.lock());
+                            worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
+                            std::thread::yield_now();
+                        }
+                        worst
+                    })
+                };
+                let j = job(&c, query, Scan::Full { bottom }, MAX_MATCHES);
+                let t = Instant::now();
+                let r = replies(&j);
+                let contended = t.elapsed().as_secs_f64() * 1e3;
+                stop.store(true, Ordering::Relaxed);
+                let worst_wait = contender.join().unwrap();
+                let total = r
+                    .iter()
+                    .map(|r| match r {
+                        Reply::Chunk { matches, .. } => matches.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+                println!(
+                    "{query:>6}: {total} matches; scan median {:.2} ms, max {:.2} ms; {} find calls, \
+                     hold p50 {:.3} ms, p99 {:.3} ms, max {:.3} ms; with a contender: scan {contended:.2} ms, \
+                     longest wait {worst_wait:.3} ms",
+                    totals[2],
+                    totals[4],
+                    holds.len(),
+                    holds[holds.len() / 2],
+                    p99,
+                    holds[holds.len() - 1],
+                );
+            }
+        }
     }
 }

@@ -382,6 +382,105 @@ fn highlights_follow_the_searched_pane() {
     assert_eq!(drawn(&h.app, b), 0);
 }
 
+/// 一个 tab，内核是 kelp-vt，子进程不输出；内容由测试直接写进内核。先画一帧，网格大小定下来。
+fn quiet_tab() -> (Offscreen, mpsc::Receiver<()>, PaneId) {
+    let (tx, wakes) = mpsc::channel();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(ChanWake(tx))));
+    let tab = open_vt_tab(&mut h.app, "exec sleep 30");
+    h.app.tick(Instant::now());
+    h.app.render(WIN);
+    let id = h.app.panes.focused_id(tab).unwrap();
+    (h, wakes, id)
+}
+
+fn feed(h: &mut Offscreen, id: PaneId, text: &str) {
+    h.app
+        .panes
+        .get(id)
+        .unwrap()
+        .core()
+        .lock()
+        .advance(text.as_bytes(), Instant::now());
+    h.app.render(WIN);
+}
+
+fn offset(h: &Offscreen, id: PaneId) -> usize {
+    h.app
+        .panes
+        .get(id)
+        .unwrap()
+        .snapshot()
+        .viewport
+        .display_offset
+}
+
+/// 新查询定下的当前项在历史里：滚过去（视口离开底部）。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_first_match_in_history_is_revealed() {
+    let (mut h, wakes, id) = quiet_tab();
+    feed(
+        &mut h,
+        id,
+        &format!("needle\r\n{}", "filler\r\n".repeat(100)),
+    );
+    assert_eq!(offset(&h, id), 0);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "the needle", settled(1));
+    assert!(offset(&h, id) > 0, "scrolled up to it");
+}
+
+/// 当前项在视口第一行、查找栏盖住视口前两行：往回看两行，让它落到查找栏下面。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_current_match_moves_out_from_under_the_find_bar() {
+    let (mut h, wakes, id) = quiet_tab();
+    let rows = usize::from(h.app.panes.get(id).unwrap().size().rows);
+    // 光标停在最后一行的下一行：视口是最后 rows 行，needle 落在视口第一行。
+    feed(
+        &mut h,
+        id,
+        &format!(
+            "{}needle\r\n{}",
+            "filler\r\n".repeat(30),
+            "filler\r\n".repeat(rows - 2)
+        ),
+    );
+    let g = h.app.pane_geom(WIN, id).unwrap();
+    let scale = h.app.windows.view(WIN).unwrap().scale as f32;
+    let cell_h = f32::from(g.cell.1) / scale;
+    let top = g.origin.1 as f32 / scale;
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app
+        .find_bar_rect(WIN, Some(Rect::new(g.rect.x, top, g.rect.w, 2.0 * cell_h)));
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "the needle", settled(1));
+    assert_eq!(offset(&h, id), 2);
+}
+
+/// 被查 pane 的网格大小变了（这里是改字号）：没有新输出也整个重扫。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_new_grid_size_rescans() {
+    let (mut h, wakes, id) = quiet_tab();
+    feed(&mut h, id, "needle\r\nneedle\r\n");
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "two needles", settled(2));
+    let size = h.app.panes.get(id).unwrap().size();
+    let jobs = ws(&h.app).find.jobs_begun();
+    h.app.perform(WIN, Action::IncreaseFontSize);
+    pump(&mut h, &wakes, &mut bar, "the rescan", |app, b| {
+        ws(app).find.jobs_begun() > jobs && settled(2)(app, b)
+    });
+    assert_ne!(h.app.panes.get(id).unwrap().size(), size);
+}
+
 /// 查询串可能是密码：FIND_SHOW 的 Debug 只给字节数。
 #[test]
 fn find_show_debug_hides_the_query() {
