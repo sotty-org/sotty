@@ -73,6 +73,7 @@ impl Session {
                 layout,
                 focus,
                 zoomed,
+                root: self.saved_root(tab).map(|root| root.to_path_buf()),
             });
         }
         if window.tabs.is_empty() {
@@ -88,6 +89,13 @@ impl Session {
             );
         }
         Some(state)
+    }
+
+    /// 存进恢复数据的项目根：只在按文件夹分组时存，别的时候没人在更新它，存下的可能早就过时了。
+    fn saved_root(&self, tab: TabId) -> Option<&Arc<Path>> {
+        (self.group_by == GroupBy::Folder)
+            .then(|| self.roots.last_of(tab))
+            .flatten()
     }
 
     fn saved_pane(&self, id: PaneId) -> SavedPane {
@@ -225,14 +233,17 @@ impl Session {
                 .collect()
         };
         let mut panes: Vec<(PaneId, Pane)> = Vec::with_capacity(ids.len());
-        for ((id, size), saved) in ids.into_iter().zip(sizes).zip(saved) {
+        // 焦点 pane 换成了 home 时，存下的项目根（它原来目录的上级）用不上。
+        let mut root = tab.root;
+        for (i, ((id, size), saved)) in ids.into_iter().zip(sizes).zip(saved).enumerate() {
             let uid = saved
                 .uid
                 .filter(|uid| self.pane_by_uuid(uid).is_none() && used.insert(uid.clone()));
-            let cwd = saved
-                .cwd
-                .filter(|dir| dir.is_dir())
-                .or_else(|| home.map(Path::to_path_buf));
+            let cwd = saved.cwd.filter(|dir| dir.is_dir());
+            if i == tab.focus && cwd.is_none() {
+                root = None;
+            }
+            let cwd = cwd.or_else(|| home.map(Path::to_path_buf));
             match self.spawn_pane_as(win, id, size, cwd, uid) {
                 Some(mut pane) => {
                     if saved.title.is_some() {
@@ -258,6 +269,9 @@ impl Session {
         }
         self.windows.get_mut(win)?.tabs.insert(usize::MAX, id);
         self.panes.add_tree(id, tree, panes);
+        if let Some(root) = root {
+            self.roots.seed(id, Arc::from(root));
+        }
         self.restore_budget -= count;
         Some(id)
     }
@@ -288,7 +302,8 @@ impl Session {
     }
 
     /// 要恢复的内容的摘要：tab 的顺序和活动 tab、分屏的结构和比例、焦点、放大、用户改的标题、
-    /// pane 报的工作目录（OSC 7，记在 pane 上的那份，不锁内核）、收起的组。
+    /// pane 报的工作目录（OSC 7，记在 pane 上的那份，不锁内核）、按文件夹分组时 tab 的项目根、
+    /// 收起的组。
     fn restorable_digest(&self, ws: &WindowState) -> u64 {
         let mut h = DefaultHasher::new();
         ws.tabs.active_index().hash(&mut h);
@@ -314,6 +329,8 @@ impl Session {
                     }
                 }
             }
+            // 后台找到了新的项目根：存下的要跟着换。
+            self.saved_root(tab).hash(&mut h);
         }
         // HashSet 没有固定的顺序：每一项单独算，再异或起来。
         if let Some(w) = &ws.view {

@@ -42,7 +42,7 @@ pub struct SavedWindow {
     pub dropped: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct SavedTab {
     /// 对外编号；没有、或者不是合法的 UUID 时是 None（恢复时换新的）。
     pub uid: Option<String>,
@@ -51,6 +51,9 @@ pub struct SavedTab {
     /// 焦点 pane 是 `layout` 里的第几个 pane（只数叶子）。
     pub focus: usize,
     pub zoomed: bool,
+    /// 按文件夹分组时这个 tab 上一次的项目根，本机的绝对路径，是焦点 pane 的 `cwd` 本身或者它的
+    /// 上级（读的时候查）。恢复时先用它分组，后台找到真的以前不落进 Other。
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -71,6 +74,22 @@ impl std::fmt::Debug for SavedWindow {
             // 按文件夹分的组是路径：只给个数。
             .field("collapsed", &self.collapsed.len())
             .field("dropped", &self.dropped)
+            .finish()
+    }
+}
+
+/// 项目根只给字节数。
+impl std::fmt::Debug for SavedTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedTab")
+            .field("uid", &self.uid)
+            .field("layout", &self.layout)
+            .field("focus", &self.focus)
+            .field("zoomed", &self.zoomed)
+            .field(
+                "root_bytes",
+                &self.root.as_ref().map(|p| p.as_os_str().len()),
+            )
             .finish()
     }
 }
@@ -153,6 +172,10 @@ fn encode_tab(tab: &SavedTab) -> Value {
         t.insert("focus".into(), focus.into());
     }
     t.insert("zoomed".into(), tab.zoomed.into());
+    // 同 cwd：不是 UTF-8 的不存。
+    if let Some(root) = tab.root.as_deref().and_then(Path::to_str) {
+        t.insert("root".into(), root.into());
+    }
     t.insert("layout".into(), layout.into());
     Value::Object(t)
 }
@@ -290,22 +313,37 @@ fn decode_tab(raw: &Value, dropped: &mut usize) -> Option<SavedTab> {
         .and_then(Value::as_str)
         .and_then(|uid| leaves(&layout).position(|p| p.uid.as_deref() == Some(uid)))
         .unwrap_or(0);
+    // 项目根只认焦点 pane 目录的上级（按整段目录名比，等于也算）：手改过、坏掉的数据不会把 tab
+    // 放进不相干的组。不查磁盘。
+    let cwd = leaves(&layout).nth(focus).and_then(|p| p.cwd.as_deref());
+    let root = path_field(raw, "root", dropped).and_then(|root| {
+        let under = cwd.is_some_and(|cwd| cwd.starts_with(&root));
+        if !under {
+            *dropped += 1;
+        }
+        under.then_some(root)
+    });
     Some(SavedTab {
         uid: uid_field(raw, dropped),
         layout,
         focus,
         zoomed: raw.get("zoomed").and_then(Value::as_bool).unwrap_or(false),
+        root,
     })
 }
 
+/// 存路径的字段：绝对路径才要，写了但不是的算丢了一项。
+fn path_field(raw: &Map<String, Value>, key: &str, dropped: &mut usize) -> Option<PathBuf> {
+    let value = raw.get(key)?;
+    let path = value.as_str().map(Path::new).filter(|p| p.is_absolute());
+    if path.is_none() {
+        *dropped += 1;
+    }
+    path.map(Path::to_path_buf)
+}
+
 fn decode_pane(raw: &Map<String, Value>, dropped: &mut usize) -> SavedPane {
-    let cwd = raw.get("cwd").and_then(|v| {
-        let path = v.as_str().map(Path::new).filter(|p| p.is_absolute());
-        if path.is_none() {
-            *dropped += 1;
-        }
-        path.map(Path::to_path_buf)
-    });
+    let cwd = path_field(raw, "cwd", dropped);
     let title = raw.get("title").and_then(|v| {
         let title = v
             .as_str()
@@ -382,9 +420,10 @@ mod tests {
             tabs: vec![
                 SavedTab {
                     uid: Some(T.to_owned()),
-                    layout: vec![pane(A, "/tmp", Some("api"))],
+                    layout: vec![pane(A, "/w/kelp/crates", Some("api"))],
                     focus: 0,
                     zoomed: false,
+                    root: Some("/w/kelp".into()),
                 },
                 SavedTab {
                     uid: None,
@@ -407,6 +446,7 @@ mod tests {
                     ],
                     focus: 1,
                     zoomed: true,
+                    root: None,
                 },
             ],
             collapsed: vec![
@@ -647,6 +687,7 @@ mod tests {
                     .collect(),
                 focus: 200,
                 zoomed: false,
+                root: None,
             }],
             ..Default::default()
         };
@@ -677,6 +718,7 @@ mod tests {
                 "uid": "not-a-uuid",
                 "zoomed": "yes",
                 "focus": 3,
+                "root": "relative/dir",
                 "layout": [
                     { "split": "down", "ratio": 1.5 },
                     { "split": "right", "ratio": -2 },
@@ -690,6 +732,7 @@ mod tests {
         let w = decode_json(v).unwrap();
         let tab = &w.tabs[0];
         assert_eq!(tab.uid, None);
+        assert_eq!(tab.root, None);
         assert!(!tab.zoomed);
         assert_eq!(tab.focus, 0);
         assert_eq!(w.active, 0);
@@ -732,8 +775,8 @@ mod tests {
             }
         );
         assert_eq!(w.collapsed, [(GroupBy::Status, GroupKey::Working)]);
-        // tab uid 1；pane 0 的 uid、cwd、title 3；pane 2 的 3；收起的组 5。
-        assert_eq!(w.dropped, 12);
+        // tab 的 uid、root 2；pane 0 的 uid、cwd、title 3；pane 2 的 3；收起的组 5。
+        assert_eq!(w.dropped, 13);
     }
 
     /// 超过 1024 项收起的组：多出来的丢掉。
@@ -745,6 +788,60 @@ mod tests {
         let v = json!({ "kelp_session": 1, "tabs": [{ "layout": one_pane() }], "collapsed": collapsed });
         let w = decode_json(v).unwrap();
         assert_eq!((w.collapsed.len(), w.dropped), (MAX_COLLAPSED, 2));
+    }
+
+    /// 没有项目根的数据（加这个字段以前存的）照样读，不算丢。项目根不是字符串、不是绝对路径、
+    /// 不是焦点 pane 目录的上级（按整段目录名比）、焦点 pane 没有目录时，只丢这一项。
+    #[test]
+    fn the_root_must_hold_the_focused_directory() {
+        let w = decode_json(tab_with(one_pane())).unwrap();
+        assert_eq!((w.tabs[0].root.clone(), w.dropped), (None, 0));
+        let root = |root: Value, focus: Option<&str>| {
+            let mut v = json!({ "kelp_session": 1, "tabs": [{
+                "root": root,
+                "layout": [
+                    { "split": "right", "ratio": 0.5 },
+                    { "pane": { "uid": A, "cwd": "/w/kelp/src" } },
+                    { "pane": { "uid": B, "cwd": "/w/other" } },
+                ],
+            }] });
+            if let Some(focus) = focus {
+                v["tabs"][0]["focus"] = focus.into();
+            }
+            let w = decode_json(v).unwrap();
+            (w.tabs[0].root.clone(), w.dropped)
+        };
+        let kept = |p: &str| (Some(PathBuf::from(p)), 0);
+        assert_eq!(root(json!("/w/kelp"), None), kept("/w/kelp"));
+        assert_eq!(
+            root(json!("/w/kelp/src"), None),
+            kept("/w/kelp/src"),
+            "equal"
+        );
+        assert_eq!(root(json!("/"), None), kept("/"));
+        assert_eq!(
+            root(json!("/w/other"), Some(B)),
+            kept("/w/other"),
+            "by focus"
+        );
+        // 空串没有一段目录名，按 starts_with 算是任何路径的上级：要靠绝对路径这一条挡住。
+        for bad in [
+            json!(7),
+            json!(""),
+            json!("w/kelp"),
+            json!("/w/ke"),
+            json!("/w/kelp/src/a"),
+        ] {
+            assert_eq!(root(bad.clone(), None), (None, 1), "{bad}");
+        }
+        assert_eq!(
+            root(json!("/w/kelp"), Some(B)),
+            (None, 1),
+            "not the focused pane"
+        );
+        let mut v = tab_with(one_pane());
+        v["tabs"][0]["root"] = json!("/");
+        assert_eq!(decode_json(v).unwrap().dropped, 1, "no directory to hold");
     }
 
     /// 不认识的字段不管：以后只加可选字段时不用升版本。
@@ -771,7 +868,7 @@ mod tests {
     #[test]
     fn debug_hides_paths_and_titles() {
         let text = format!("{:?}", sample());
-        for secret in ["/tmp", "api", "/src"] {
+        for secret in ["/usr", "api", "/src", "/w/"] {
             assert!(!text.contains(secret), "{text}");
         }
     }
