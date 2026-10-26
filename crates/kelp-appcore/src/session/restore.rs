@@ -173,7 +173,8 @@ impl Session {
         true
     }
 
-    /// 开一个存下的 tab，放在最后。有 pane 起不来时整个 tab 不开（已经起了的跟着挂断）。
+    /// 开一个存下的 tab，放在最后。有 pane 起不来、或者开了就超过整个 app 恢复的 pane 总数
+    /// （[`restore::MAX_RESTORED_PANES`]）时，整个 tab 不开（已经起了的跟着挂断）。
     fn open_saved_tab(
         &mut self,
         win: WindowId,
@@ -183,6 +184,15 @@ impl Session {
         home: Option<&Path>,
         used: &mut HashSet<String>,
     ) -> Option<TabId> {
+        let count = tab
+            .layout
+            .iter()
+            .filter(|item| matches!(item, Flat::Leaf(_)))
+            .count();
+        if count > self.restore_budget {
+            debug!("{win:?}: a saved tab with {count} panes is over the restore limit; dropped");
+            return None;
+        }
         let mut ids = Vec::new();
         let mut saved = Vec::new();
         let flat: Vec<Flat<PaneId>> = tab
@@ -248,6 +258,7 @@ impl Session {
         }
         self.windows.get_mut(win)?.tabs.insert(usize::MAX, id);
         self.panes.add_tree(id, tree, panes);
+        self.restore_budget -= count;
         Some(id)
     }
 

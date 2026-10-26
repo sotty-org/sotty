@@ -106,7 +106,7 @@
   - 编号被活着的 tab、pane 占了，或者同一份数据里重复，后来的换新的。
 - RESTORABLE_CHANGED：前端每次派发前调一次 `sync_restorable`，按窗口算一个摘要去比（tab 顺序和活动 tab、分屏结构和比例、焦点、放大、用户改的标题、pane 报的 OSC 7 目录、收起的组）。拖分隔线的过程中不比；never 时不发。
 - `window.restore` 只认启动时读到的值。
-- 测试：`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
+- 测试：`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、所有窗口共用的 pane 总数上限、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
 
 ## 8. 实现（Swift）
 

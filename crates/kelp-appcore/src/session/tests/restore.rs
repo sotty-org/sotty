@@ -186,7 +186,8 @@ fn the_shell_sees_the_saved_pane_id() {
     shows(&mut b, &wakes, &format!("id={id}"));
 }
 
-/// 编号已经被活着的 tab、pane 占了（或者同一份数据里重复）时换新的；工作目录不在了时用 home。
+/// 编号已经被活着的 tab、pane 占了（或者同一份数据里重复）时换新的；工作目录不在了、或者不是
+/// 目录时用 home。
 #[test]
 fn taken_ids_and_missing_dirs_are_replaced() {
     let mut h = started(app_with(RestoreMode::System));
@@ -215,7 +216,8 @@ fn taken_ids_and_missing_dirs_are_replaced() {
                     ratio: 0.5,
                 },
                 pane(fresh, "/"),
-                pane(fresh, "/"),
+                // 是文件，不是目录。
+                pane(fresh, "/etc/hosts"),
             ],
             focus: 0,
             zoomed: false,
@@ -247,15 +249,78 @@ fn taken_ids_and_missing_dirs_are_replaced() {
     // 不在了的目录换成 home：shell 起在 home 里。
     let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
     let tab = h.app.windows.get(WIN2).unwrap().tabs.active().unwrap();
-    let first = h.app.panes.tree(tab).unwrap().panes()[0];
-    wait_until("the restored shell reports its directory", || {
+    let ids = h.app.panes.tree(tab).unwrap().panes();
+    for id in [ids[0], ids[2]] {
+        wait_until("the restored shell reports its directory", || {
+            h.app
+                .panes
+                .get(id)
+                .and_then(Pane::shell_cwd)
+                .and_then(|d| std::fs::canonicalize(d).ok())
+                == Some(home.clone())
+        });
+    }
+}
+
+/// 一个 tab 有 `n` 个 pane（往右连着分）。
+fn tab_of(n: usize) -> SavedTab {
+    let mut layout = Vec::new();
+    for _ in 1..n {
+        layout.push(Flat::Split {
+            axis: Axis::LeftRight,
+            ratio: 0.5,
+        });
+    }
+    layout.extend((0..n).map(|_| {
+        Flat::Leaf(SavedPane {
+            uid: None,
+            cwd: None,
+            title: None,
+        })
+    }));
+    SavedTab {
+        uid: None,
+        layout,
+        focus: 0,
+        zoomed: false,
+    }
+}
+
+/// 恢复的 pane 总数所有窗口一起算：开了就超的 tab 整个丢掉，后面装得下的照常开。
+#[test]
+fn restored_panes_share_one_limit() {
+    let mut app = app_with(RestoreMode::System);
+    app.restore_budget = 3;
+    let first = SavedWindow {
+        tabs: vec![tab_of(2)],
+        ..Default::default()
+    };
+    let (mut h, used) = restored(app, &restore::encode(&first));
+    assert!(used);
+    assert_eq!(h.app.restore_budget, 1);
+
+    let second = SavedWindow {
+        tabs: vec![tab_of(2), tab_of(1)],
+        ..Default::default()
+    };
+    h.attach_unlaid(WIN2, 0);
+    assert!(
         h.app
-            .panes
-            .get(first)
-            .and_then(Pane::shell_cwd)
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            == Some(home.clone())
-    });
+            .restore_window(WIN2, restore::encode(&second).as_bytes())
+    );
+    h.app.set_titlebar(WIN2, TitlebarMetrics::default());
+    let back = decoded(&mut h.app, WIN2);
+    assert_eq!(back.tabs.len(), 1, "the two-pane tab is dropped");
+    assert_eq!(panes_of(&back).len(), 1);
+    assert_eq!(h.app.restore_budget, 0);
+    // 一个也开不出来：照常开默认的 tab。
+    h.attach_unlaid(WindowId(9), 0);
+    assert!(
+        h.app
+            .restore_window(WindowId(9), restore::encode(&second).as_bytes())
+    );
+    h.app.set_titlebar(WindowId(9), TitlebarMetrics::default());
+    assert_eq!(h.app.windows.get(WindowId(9)).unwrap().tabs.len(), 1);
 }
 
 /// 整份不用：never、不是 JSON、交得太晚（已经定下网格）。窗口照常开一个默认的 tab。
@@ -491,6 +556,23 @@ fn every_window_open_at_start_gets_its_tabs() {
     assert_eq!(panes(&h, WIN), 2);
     assert_eq!(panes(&h, WIN2), 2);
     assert_eq!(panes(&h, WindowId(9)), 1);
+    // 两个窗口交的是同一份数据：先开的用上存下的编号，后开的撞了，换新的。
+    let uids = |h: &mut Offscreen, win| {
+        let w = decoded(&mut h.app, win);
+        let mut ids: Vec<String> = panes_of(&w)
+            .iter()
+            .map(|p| p.uid.clone().unwrap())
+            .collect();
+        ids.extend(w.tabs.iter().map(|t| t.uid.clone().unwrap()));
+        ids
+    };
+    let saved = uids(&mut a, WIN);
+    let (first, second) = (uids(&mut h, WIN), uids(&mut h, WIN2));
+    assert_eq!(first, saved, "the first window keeps the saved ids");
+    for id in &second {
+        assert!(!saved.contains(id), "{id} is taken by the other window");
+        assert!(restore::is_uuid(id));
+    }
 }
 
 /// tab 的对外编号在 tab 没了以后从表里删掉：关掉的、整个拖进别的 tab 的都是。

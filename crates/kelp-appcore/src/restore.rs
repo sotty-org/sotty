@@ -22,6 +22,9 @@ pub const MAX_NESTING: usize = 16;
 pub const MAX_TABS: usize = 1024;
 /// 一个 tab 最多这么多 pane，再多丢掉这个 tab。
 pub const MAX_PANES: usize = 256;
+/// 整个 app（所有窗口加起来）最多恢复这么多 pane，开到再开就超的 tab 丢掉。每个 pane 占一个
+/// 伪终端，系统的伪终端总数有限（macOS 的 kern.tty.ptmx_max 默认 511）。
+pub const MAX_RESTORED_PANES: usize = 256;
 /// 收起的组最多这么多项，多出来的丢掉。
 pub const MAX_COLLAPSED: usize = 1024;
 /// 分屏比例夹到这个范围。
@@ -454,6 +457,9 @@ mod tests {
         assert_eq!(decode(&big), Err(Reject::TooLarge));
         assert_eq!(decode(b"{\"kelp_session\": 1, "), Err(Reject::NotJson));
         assert_eq!(decode(&[0xff, 0xfe]), Err(Reject::NotJson));
+        // 超出 f64 的数，serde_json 当解析错误。
+        let huge = br#"{ "kelp_session": 1, "active": 1e400, "tabs": [] }"#;
+        assert_eq!(decode(huge), Err(Reject::NotJson));
 
         // 嵌套：17 层不要，16 层可以（版本对不上是另一回事）。
         let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
@@ -500,6 +506,8 @@ mod tests {
             // ratio 不是数、没有 ratio。
             json!([split(json!("half")), leaf(A), leaf(B)]),
             json!([{ "split": "right" }, leaf(A), leaf(B)]),
+            // 转成 f32 是 inf。
+            json!([split(json!(1e39)), leaf(A), leaf(B)]),
             // 不认识的方向。
             json!([{ "split": "left", "ratio": 0.5 }, leaf(A), leaf(B)]),
             // 既不是 split 也不是 pane。

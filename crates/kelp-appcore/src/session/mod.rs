@@ -865,6 +865,8 @@ pub struct Session {
     tab_uids: HashMap<TabId, String>,
     /// 启动时读到的 `window.restore`，以后改配置不变（session-restore.md）。
     restore_mode: config::RestoreMode,
+    /// 还能恢复几个 pane（[`crate::restore::MAX_RESTORED_PANES`]），所有窗口共用。
+    restore_budget: usize,
     /// 测试里 [`Session::spawn_pane`] 起的程序，不起用户的登录 shell（不读 rc、不写历史）。
     #[cfg(test)]
     test_shell: Option<(String, Vec<String>)>,
@@ -1101,6 +1103,7 @@ impl Session {
             tab_ids: TabIds::default(),
             tab_uids: HashMap::new(),
             restore_mode,
+            restore_budget: crate::restore::MAX_RESTORED_PANES,
             #[cfg(test)]
             test_shell: None,
             panes: Panes::default(),
