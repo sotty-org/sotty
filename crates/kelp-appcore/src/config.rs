@@ -121,6 +121,19 @@ pub struct WindowConfig {
     /// 背景透明时把后面的桌面模糊掉（`NSVisualEffectView`，kelp-render.md §7.7）。不透明度是 1、
     /// 全屏或开了"减少透明度"时不起作用。
     pub background_blur: bool,
+    /// 启动时恢复上次的窗口、tab 和分屏（session-restore.md）。只认启动时读到的值。
+    pub restore: RestoreMode,
+}
+
+/// `window.restore`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RestoreMode {
+    /// 照系统设置里的"退出应用时关闭窗口"；崩溃、强制退出以后都恢复。
+    #[default]
+    System,
+    Never,
+    /// 正常退出以后也恢复。
+    Always,
 }
 
 /// `window.unfocused_split_fill`。
@@ -164,6 +177,7 @@ impl Default for Config {
                 unfocused_split_fill: SplitFill::Color(split_chrome::DEFAULT_UNFOCUSED_FILL),
                 background_opacity: 1.0,
                 background_blur: false,
+                restore: RestoreMode::System,
             },
             shell: ShellConfig { integration: true },
             selection: SelectionConfig {
@@ -194,6 +208,7 @@ const KNOWN: &[(&str, &[&str])] = &[
             "unfocused_split_fill",
             "background_opacity",
             "background_blur",
+            "restore",
         ],
     ),
     ("shell", &["integration"]),
@@ -252,6 +267,10 @@ const LIMITS: &[(&str, Limits)] = &[
             max: chrome::MAX_SIDEBAR,
             step: 1.0,
         },
+    ),
+    (
+        "window.restore",
+        Limits::OneOf(&["system", "never", "always"]),
     ),
     (
         "window.background_opacity",
@@ -690,6 +709,21 @@ fn parse_full(
     if let Some(blur) = window.boolean("background_blur", p) {
         config.window.background_blur = blur;
     }
+    if let Some(restore) = window.string("restore", p) {
+        match restore.as_str() {
+            "system" => config.window.restore = RestoreMode::System,
+            "never" => config.window.restore = RestoreMode::Never,
+            "always" => config.window.restore = RestoreMode::Always,
+            _ => p.bad(
+                "window",
+                "restore",
+                format!(
+                    "window.restore should be system, never or always, not `{}`",
+                    key_name(&restore)
+                ),
+            ),
+        }
+    }
     if let Some(fill) = window.string("unfocused_split_fill", p) {
         match parse_split_fill(&fill) {
             Some(fill) => config.window.unfocused_split_fill = fill,
@@ -785,6 +819,7 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
             c.window.background_opacity = p.window.background_opacity
         }
         ("window", "background_blur") => c.window.background_blur = p.window.background_blur,
+        ("window", "restore") => c.window.restore = p.window.restore,
         ("shell", "") => c.shell = p.shell.clone(),
         ("shell", "integration") => c.shell.integration = p.shell.integration,
         ("selection", "") => c.selection = p.selection.clone(),
@@ -1084,6 +1119,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "Blur the desktop behind the terminal when background_opacity is below 1.",
     ),
     (
+        "window",
+        "restore",
+        "Reopen your windows, tabs and splits when Kelp starts: \"system\" follows the macOS setting \"Close windows when quitting an application\", \"never\", or \"always\". Takes effect the next time Kelp starts.",
+    ),
+    (
         "shell",
         "integration",
         "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
@@ -1161,6 +1201,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
         }
         ("window", "background_opacity") => c.window.background_opacity.to_string(),
         ("window", "background_blur") => c.window.background_blur.to_string(),
+        ("window", "restore") => string(restore_name(c.window.restore)),
         ("shell", "integration") => c.shell.integration.to_string(),
         ("selection", "copy_on_select") => c.selection.copy_on_select.to_string(),
         ("keyboard", "macos_text_editing") => c.keyboard.macos_text_editing.to_string(),
@@ -1203,6 +1244,14 @@ pub fn cursor_style_name(style: CursorShape) -> &'static str {
 }
 
 /// `[window] tab_position` 在配置文件里的写法。
+pub fn restore_name(mode: RestoreMode) -> &'static str {
+    match mode {
+        RestoreMode::System => "system",
+        RestoreMode::Never => "never",
+        RestoreMode::Always => "always",
+    }
+}
+
 pub fn tab_position_name(placement: TabPlacement) -> &'static str {
     match placement {
         TabPlacement::Top => "top",
@@ -1677,6 +1726,39 @@ mod tests {
             template.contains("# background_blur = false\n"),
             "{template}"
         );
+    }
+
+    /// 会话恢复默认跟系统；不认识的值报出来并用默认值，重载时保留旧值。
+    #[test]
+    fn restore_setting() {
+        assert_eq!(Config::default().window.restore, RestoreMode::System);
+        for (text, want) in [
+            ("system", RestoreMode::System),
+            ("never", RestoreMode::Never),
+            ("always", RestoreMode::Always),
+        ] {
+            let loaded = parse(&format!("[window]\nrestore = \"{text}\"\n"));
+            assert!(loaded.problems.is_empty(), "{text}: {:?}", loaded.problems);
+            assert_eq!(loaded.config.window.restore, want, "{text}");
+        }
+        for bad in ["\"sometimes\"", "true"] {
+            let loaded = parse(&format!("[window]\nrestore = {bad}\n"));
+            assert_eq!(loaded.config.window.restore, RestoreMode::System, "{bad}");
+            assert_eq!(loaded.problems.len(), 1, "{bad}: {:?}", loaded.problems);
+            assert!(
+                loaded.problems[0].contains("restore"),
+                "{:?}",
+                loaded.problems
+            );
+        }
+
+        let mut previous = Config::default();
+        previous.window.restore = RestoreMode::Never;
+        let reloaded =
+            parse_text("[window]\nrestore = \"often\"\n", &previous, KEEP_PREVIOUS).unwrap();
+        assert_eq!(reloaded.config.window.restore, RestoreMode::Never);
+
+        assert!(template().contains("# restore = \"system\"\n"));
     }
 
     /// 玻璃侧栏 2026-10-25 删了：旧配置里的 `window.sidebar_glass` 照别的不认识的键报出来，

@@ -10,13 +10,16 @@ struct Globals {
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var mask_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var color_atlas: texture_2d_array<f32>;
+// UiImage 的纹理（预乘 alpha）；没有图的 draw 绑的是一张 1×1 的空图
+@group(1) @binding(0) var ui_image: texture_2d<f32>;
+@group(1) @binding(1) var ui_sampler: sampler;
 
 struct InstanceIn {
     @location(0) rect: vec4<f32>,       // x, y, w, h
     @location(1) clip: vec4<f32>,       // x0, y0, x1, y1
     @location(2) color: vec4<f32>,      // 填充色 / 文字色 / 图标色，直通 alpha
     @location(3) color2: vec4<f32>,     // 描边色
-    @location(4) params: vec4<f32>,     // 圆角半径、描边宽度、spinner 相位
+    @location(4) params: vec4<f32>,     // 圆角半径、描边宽度（阴影是淡出宽度）、spinner 相位（图是 alpha）
     @location(5) uv: vec2<u32>,
     @location(6) kind_page: vec2<u32>,
 };
@@ -47,6 +50,9 @@ const EXPAND: u32 = 11u;
 const COLLAPSE: u32 = 12u;
 const HAND: u32 = 13u;
 const CHEVRON_RIGHT: u32 = 14u;
+const IMAGE: u32 = 15u;
+const SHADOW: u32 = 16u;
+const FOLDER: u32 = 17u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -157,6 +163,19 @@ fn sd_hand(u: vec2<f32>) -> f32 {
     return min(d, sd_segment(u, vec2<f32>(3.1, 6.6), vec2<f32>(3.6, 7.2)));
 }
 
+// 文件夹的轮廓，坐标是 12×12 的格子、y 向下：左上角的标签比主体的上沿高一截，右边斜着接下去
+fn sd_folder(u: vec2<f32>) -> f32 {
+    let p0 = vec2<f32>(1.5, 2.3);
+    let p1 = vec2<f32>(4.7, 2.3);
+    let p2 = vec2<f32>(6.0, 3.8);
+    let p3 = vec2<f32>(10.5, 3.8);
+    let p4 = vec2<f32>(10.5, 9.8);
+    let p5 = vec2<f32>(1.5, 9.8);
+    var d = min(sd_segment(u, p0, p1), sd_segment(u, p1, p2));
+    d = min(d, min(sd_segment(u, p2, p3), sd_segment(u, p3, p4)));
+    return min(d, min(sd_segment(u, p4, p5), sd_segment(u, p5, p0)));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos.xy;
@@ -181,6 +200,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let outer = cov(d);
         let inner = cov(d + sw);
         return premul(in.color, inner) + premul(in.color2, outer - inner);
+    }
+    if (kind == IMAGE) {
+        // 只有一级，不用导数：这里不是 uniform 控制流，textureSample 不能用
+        let texel = textureSampleLevel(ui_image, ui_sampler, in.local / in.size, 0.0);
+        return texel * (cov(sd_round_box(q, half, min(in.params.x, m))) * in.params.z);
+    }
+    if (kind == SHADOW) {
+        // 实例四周各多出 sw（淡出宽度）：形状的边上是一半，往外 sw 淡到 0，往里 sw 到满
+        let shape = max(half - vec2<f32>(sw), vec2<f32>(0.0));
+        let d = sd_round_box(q, shape, min(in.params.x, min(shape.x, shape.y)));
+        return premul(in.color, 1.0 - smoothstep(-sw, sw, d));
     }
     if (kind == DOT) {
         return premul(in.color, cov(length(q) - m));
@@ -208,6 +238,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // 手指只有 1.5 格宽，线比别的图标细（0.7 倍），指缝才留得出来
         let g = m / 6.0;
         return premul(in.color, cov(sd_hand(q / g + vec2<f32>(6.0)) * g - sw * 0.35));
+    }
+    if (kind == FOLDER) {
+        let g = m / 6.0;
+        return premul(in.color, cov(sd_folder(q / g + vec2<f32>(6.0)) * g - sw * 0.5));
     }
     let k = m * 0.7;
     var d: f32 = 1e6;

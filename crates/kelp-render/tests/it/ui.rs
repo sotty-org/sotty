@@ -742,6 +742,64 @@ fn group_icons_match_the_golden_images_at_1x_and_2x() {
     }
 }
 
+/// 按文件夹分组时组标题上的文件夹（和折叠箭头放在一起）在 1x 和 2x 下都和参考图一致
+#[test]
+fn folder_icon_matches_the_golden_images_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, _) = icons_drawn(scale, &[Icon::Chevron, Icon::Folder]);
+        let name = format!("folder_icon_{scale}x.png");
+        save_sized(&name, w, &img);
+        golden(&name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 文件夹：是轮廓不是实心的；最上面的墨迹（标签）只在左半边，右边的上沿低一截；底边横跨大半个
+/// 图标；左右不对称
+#[test]
+fn folder_is_an_outline_with_a_tab_on_the_top_left_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Folder]);
+        let ink = icon_ink(w, &img, rects[0]);
+        let n = rects[0][2];
+        let rows: Vec<Vec<usize>> = ink
+            .iter()
+            .map(|row| (0..n).filter(|&x| row[x]).collect())
+            .collect();
+        let top = rows.iter().position(|r| !r.is_empty()).expect("没画出来");
+        let bottom = rows.iter().rposition(|r| !r.is_empty()).unwrap();
+        assert!(
+            rows[top].iter().all(|&x| x < n / 2),
+            "{scale}x 最上面一行（第 {top} 行）的墨迹 {:?} 不只在左半边",
+            rows[top]
+        );
+        // 右边那列（右边线）最上面的墨迹比标签低
+        let right = (0..n).rev().find(|&x| ink.iter().any(|r| r[x])).unwrap();
+        let right_top = (0..n).find(|&y| ink[y][right]).unwrap();
+        assert!(
+            right_top as f64 >= top as f64 + scale,
+            "{scale}x 右边从第 {right_top} 行开始，标签在第 {top} 行，没有高出一截"
+        );
+        let span = |y: usize| rows[y].last().map_or(0, |&l| l - rows[y][0] + 1);
+        assert!(
+            span(bottom) * 3 >= n * 2,
+            "{scale}x 底边只有 {} 像素宽",
+            span(bottom)
+        );
+        // 轮廓：中间（12 格里的 (5, 6)–(7, 8)，离每条边都有两格多）是空的
+        let k = n / 12;
+        for (x, y) in (5 * k..7 * k).flat_map(|x| (6 * k..8 * k).map(move |y| (x, y))) {
+            assert!(!ink[y][x], "{scale}x 中间 ({x}, {y}) 有墨迹，像实心的");
+        }
+        // 上下也不能太扁：高至少是宽的 0.6
+        let width = right + 1 - (0..n).find(|&x| ink.iter().any(|r| r[x])).unwrap();
+        assert!(
+            (bottom + 1 - top) * 10 >= width * 6,
+            "{scale}x 高 {} 宽 {width}",
+            bottom + 1 - top
+        );
+    }
+}
+
 /// 朝右的箭头就是朝下的转 -90°：右箭头的 (x, y) 等于下箭头的 (n - 1 - y, x)
 #[test]
 fn chevron_right_is_the_chevron_turned_a_quarter_at_1x_and_2x() {

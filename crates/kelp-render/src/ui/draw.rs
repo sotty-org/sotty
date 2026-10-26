@@ -36,6 +36,9 @@ const EXPAND: u16 = 11;
 const COLLAPSE: u16 = 12;
 const HAND: u16 = 13;
 const CHEVRON_RIGHT: u16 = 14;
+const IMAGE: u16 = 15;
+const SHADOW: u16 = 16;
+const FOLDER: u16 = 17;
 
 /// spinner 每秒一圈，按 8 fps 跳帧（与 kelp-app.md §6.4 一致）
 pub(crate) const SPINNER_FPS: u32 = 8;
@@ -46,10 +49,12 @@ fn rgba(c: Rgba) -> [u8; 4] {
     [c.r, c.g, c.b, c.a]
 }
 
-/// `blend` 为 None 时直接写入（替换），给透明背景下的 pane 底色用（见 `Renderer::fill_pipeline`）
+/// `blend` 为 None 时直接写入（替换），给透明背景下的 pane 底色用（见 `Renderer::fill_pipeline`）。
+/// group 1 是 [`super::UiImage`] 的纹理：没有图的 draw 也要绑一张（`Renderer::blank_image`）
 pub(crate) fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    image_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
@@ -59,7 +64,7 @@ pub(crate) fn pipeline(
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("ui layout"),
-        bind_group_layouts: &[Some(layout)],
+        bind_group_layouts: &[Some(layout), Some(image_layout)],
         immediate_size: 0,
     });
     let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Unorm8x4, 3 => Unorm8x4, 4 => Float32x4, 5 => Uint16x2, 6 => Uint16x2];
@@ -137,12 +142,14 @@ fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 }
 
 /// 把命令转成实例。`used` 收集用到的字形，调用方复用缓存时要 touch 它们，避免所在的图集页被淘汰。
+/// `images` 收集图的实例在 `out` 里的下标和它的纹理，按顺序（见 [`UiImages`]）。
 /// 有字形这一帧放不进图集时返回 false。
 pub(crate) fn build<B: FontBackend>(
     cmds: &[Cmd],
     ctx: &mut BuildCtx<'_, B>,
     out: &mut Vec<UiInstance>,
     used: &mut Vec<AtlasGlyph>,
+    images: &mut UiImages,
 ) -> bool {
     let mut complete = true;
     let s = ctx.scale;
@@ -194,6 +201,7 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Collapse => COLLAPSE,
                     Icon::Hand => HAND,
                     Icon::ChevronRight => CHEVRON_RIGHT,
+                    Icon::Folder => FOLDER,
                 };
                 out.push(UiInstance {
                     rect: snap(*rect, s),
@@ -201,6 +209,50 @@ pub(crate) fn build<B: FontBackend>(
                     color: rgba(*color),
                     params: [0.0, stroke, ctx.phase, 0.0],
                     kind,
+                    ..Default::default()
+                });
+            }
+            Cmd::Image {
+                rect,
+                image,
+                radius,
+                alpha,
+            } => {
+                let alpha = alpha.clamp(0.0, 1.0);
+                if alpha == 0.0 {
+                    continue;
+                }
+                images.push((out.len() as u32, image.bind.clone()));
+                out.push(UiInstance {
+                    rect: snap(*rect, s),
+                    clip,
+                    params: [radius * s, 0.0, alpha, 0.0],
+                    kind: IMAGE,
+                    ..Default::default()
+                });
+            }
+            Cmd::Shadow {
+                rect,
+                radius,
+                shadow,
+            } => {
+                // 四周各放出 blur 那么宽给淡出，shader 按 rect 减掉这一圈算形状
+                let blur = (shadow.radius * s).max(1.0);
+                let r = snap(
+                    Rect::new(rect.x, rect.y + shadow.offset_y, rect.w, rect.h),
+                    s,
+                );
+                out.push(UiInstance {
+                    rect: [
+                        r[0] - blur,
+                        r[1] - blur,
+                        r[2] + 2.0 * blur,
+                        r[3] + 2.0 * blur,
+                    ],
+                    clip,
+                    color: rgba(shadow.color),
+                    params: [radius * s, blur, 0.0, 0.0],
+                    kind: SHADOW,
                     ..Default::default()
                 });
             }
@@ -292,6 +344,10 @@ pub(crate) fn build<B: FontBackend>(
     complete
 }
 
+/// 一组实例里的图：(图的实例在这组里的下标, 它的纹理)，下标从小到大。画的时候按图切成几段，
+/// 每段在图之前绑上它的纹理，别的实例不读纹理
+pub(crate) type UiImages = Vec<(u32, wgpu::BindGroup)>;
+
 /// 一组实例的 GPU 缓冲，容量不够时重建
 #[derive(Default)]
 pub(crate) struct UiBuffer {
@@ -331,6 +387,7 @@ pub(crate) struct UiCache {
     pub last_frame: u64,
     pub base: UiBuffer,
     pub base_glyphs: Vec<AtlasGlyph>,
+    pub base_images: UiImages,
     pub animated: UiBuffer,
     pub scratch: Vec<UiInstance>,
 }

@@ -6,6 +6,7 @@
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64] [--stall-ms 0 --stall-every 12] [--type-hz 0] [--load 0] [--pty-qos default|initiated|interactive] [--lease wide|narrow] [--role app|cli]
 //!   render-bench fonts [--family Menlo] [--fallback 'PingFang SC,Foo'] [--font-size 12] [--language zh-Hans]
+//!   render-bench drag --phase steady|configure|upload|composite ...（拖 tab 时 chrome 层盖住整个 view 的开销，见 render-bench/drag.rs）
 //!
 //! `--panes`：分屏。2 是左右各一半，4 是 2x2；每个 pane 的网格按它的矩形算（`grid_size_for`），
 //! 这时不看 `--cols`、`--rows`。full、scroll 每帧所有 pane 都变（几个 pane 同时刷屏）；line 只改第一个
@@ -649,8 +650,16 @@ fn fonts(a: &Args) {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[path = "render-bench/drag.rs"]
+mod drag;
+
 fn main() {
     let t_main = Instant::now();
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("drag") {
+        return drag::run();
+    }
     let a = args();
     match a.cmd.as_str() {
         "steady" => steady(&a),
