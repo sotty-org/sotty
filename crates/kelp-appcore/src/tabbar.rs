@@ -17,7 +17,8 @@ use kelp_render::theme::UiColors;
 use crate::chrome::{Chrome, TabPlacement};
 use kelp_agents::BlockedReason;
 use kelp_render::ui::{
-    Border, Icon, Overflow, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
+    Border, Icon, Overflow, Rect, RectStyle, Rgba, Shadow, TextLayout, TextStyle, UiFont, UiImage,
+    UiList, Weight,
 };
 
 const PLUS_WIDTH: f32 = 34.0;
@@ -67,6 +68,17 @@ const COUNT_INSET: f32 = 2.0;
 const SIDE_INSET: f32 = 6.0;
 /// tab 底色和落脚点虚线框的圆角。
 const TAB_RADIUS: f32 = 6.0;
+
+/// 变形到底时的圆角，和拖动图像（缩略图）的圆角一样。
+const MORPH_IMAGE_RADIUS: f32 = 8.0;
+
+/// 变形到底时的阴影，按进度变深。【待验证】数值要在真窗口里看：拖出那一刻系统的拖动图像有没有
+/// 阴影，接手时会不会闪。
+const MORPH_SHADOW: Shadow = Shadow {
+    radius: 12.0,
+    offset_y: 4.0,
+    color: Rgba::new(0, 0, 0, 80),
+};
 /// 落脚点虚线框：线宽（逻辑 pt，渲染器取整到物理像素）、每段虚线的长度和间隔。
 const SLOT_LINE: f32 = 1.0;
 const SLOT_DASH: f32 = 4.0;
@@ -236,11 +248,15 @@ pub struct TabBarModel {
 }
 
 /// 变着形的 tab（[`TabBarModel::morph`]）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Morph {
     pub index: usize,
     /// 0 是 tab，1 是拖动图像（[`crate::tabdrag::TabDrag::progress`]）。
     pub t: f32,
+    /// tab 的缩略图（传到了 GPU），画好了才有：有它时变成缩略图，没有时变成标题图。
+    pub image: Option<UiImage>,
+    /// 缩略图下面的底色：终端的背景色。
+    pub backdrop: Rgba,
 }
 
 /// tab 标题的字重，换成 NSFontWeight 的值给就地改名的输入框：活动 tab 是 Medium（0.23），
@@ -995,8 +1011,13 @@ fn sidebar_icon(ui: &mut UiList, button: Rect, right: bool, color: Rgba, scale: 
 /// 拖分隔条到了待收起时侧栏里的内容（tab、开关、加号、分隔线）用的颜色：不透明度乘
 /// [`COLLAPSE_DIM`]，底色不变。被拖出 tab 栏的 tab（[`TabBarModel::faded`]）也这样画淡。
 fn faded(colors: &UiColors) -> UiColors {
+    faded_by(colors, COLLAPSE_DIM)
+}
+
+/// 同 [`faded`]，不透明度乘 `k`。
+fn faded_by(colors: &UiColors, k: f32) -> UiColors {
     let fade = |c: Rgba| Rgba {
-        a: (f32::from(c.a) * COLLAPSE_DIM).round() as u8,
+        a: (f32::from(c.a) * k).round() as u8,
         ..c
     };
     // 逐个列出、不用 `..`：UiColors 加了字段这里就编译不过，提醒决定新颜色要不要变淡。
@@ -1097,7 +1118,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     let order = (0..count)
         .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden && shown(i))
         .chain(model.dragging.filter(|&i| i < count))
-        .filter(|&i| model.morph.is_none_or(|m| m.index != i));
+        .filter(|&i| model.morph.as_ref().is_none_or(|m| m.index != i));
     for (g, (header, &rect)) in model.groups.iter().zip(&layout.headers).enumerate() {
         let lit = header.drop_target || model.hovered == Some(Hit::Header(g));
         draw_header(ui, layout, header, rect, lit, colors);
@@ -1139,32 +1160,85 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     }
     ui.pop_clip();
     // 变着形的 tab 会长出 tab 栏，不裁在露出区里。
-    if let Some(m) = model.morph.filter(|m| m.index < count) {
+    if let Some(m) = model.morph.as_ref().filter(|m| m.index < count) {
         let i = m.index;
-        draw_morph(
-            ui,
-            layout,
-            &model.tabs[i],
-            &layout.tabs[i],
-            m.t,
-            i == model.active,
-            colors,
-        );
+        let (item, rects) = (&model.tabs[i], &layout.tabs[i]);
+        draw_morph(ui, layout, item, rects, m, i == model.active, colors);
     }
 }
 
 /// 变着形的 tab：在 tab 栏里（`t` 为 0）和平时画的 tab 一样；`t` 越大，底色越接近铺满整个矩形，
-/// 到 1 时就是拖动图像（标题图）那一块。被拖的 tab 按下时就切成了活动 tab，松手退回去时也还是，
-/// 底色用活动 tab 的颜色。
+/// 阴影越深，到 1 时就是拖动图像那一块。被拖的 tab 按下时就切成了活动 tab，松手退回去时也还是，
+/// 底色用活动 tab 的颜色。怎么画由 [`morph_style`] 算。
 fn draw_morph(
     ui: &mut UiList,
     layout: &Layout,
     item: &TabItem,
     rects: &TabRects,
-    t: f32,
+    m: &Morph,
     active: bool,
     colors: &UiColors,
 ) {
+    let style = morph_style(layout, rects, m.t, m.image.is_some(), m.backdrop, colors);
+    if let Some(shadow) = style.shadow {
+        ui.shadow(style.bg, style.radius, shadow);
+    }
+    ui.rect(
+        style.bg,
+        RectStyle {
+            fill: Some(style.fill),
+            border: None,
+            radius: style.radius,
+        },
+    );
+    if let Some(image) = &m.image
+        && style.image > 0.0
+    {
+        ui.image(style.bg, image, style.radius, style.image);
+    }
+    if style.title > 0.0 {
+        let look = Look {
+            active,
+            title: true,
+            bare: true,
+            ..Look::default()
+        };
+        draw_tab(
+            ui,
+            layout,
+            item,
+            rects,
+            look,
+            &faded_by(colors, style.title),
+        );
+    }
+}
+
+/// 变着形的 tab 这一帧怎么画（[`draw_morph`]）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MorphStyle {
+    /// 底色（也是缩略图）的矩形：从 tab 的底色边距长到铺满。
+    bg: Rect,
+    fill: Rgba,
+    radius: f32,
+    /// `t` 为 0 时没有。
+    shadow: Option<Shadow>,
+    /// 缩略图、标题的不透明度，0 时不画。
+    image: f32,
+    title: f32,
+}
+
+/// - 有缩略图：底色混到终端的背景色，圆角变到 [`MORPH_IMAGE_RADIUS`]，缩略图按 `t` 淡入，标题在
+///   前一半里淡出；
+/// - 没有：变成标题图，圆角和底色不变，标题一直在。
+fn morph_style(
+    layout: &Layout,
+    rects: &TabRects,
+    t: f32,
+    image: bool,
+    backdrop: Rgba,
+    colors: &UiColors,
+) -> MorphStyle {
     let t = t.clamp(0.0, 1.0);
     let r = rects.tab;
     let inset = tab_background(layout, r);
@@ -1175,21 +1249,43 @@ fn draw_morph(
         lerp(inset.w, r.w),
         lerp(inset.h, r.h),
     );
-    ui.rect(
-        bg,
-        RectStyle {
-            fill: Some(colors.tab_active_bg),
-            border: None,
-            radius: TAB_RADIUS,
+    let shadow = (t > 0.0).then(|| Shadow {
+        color: Rgba {
+            a: (f32::from(MORPH_SHADOW.color.a) * t).round() as u8,
+            ..MORPH_SHADOW.color
         },
-    );
-    let look = Look {
-        active,
-        title: true,
-        bare: true,
-        ..Look::default()
-    };
-    draw_tab(ui, layout, item, rects, look, colors);
+        ..MORPH_SHADOW
+    });
+    if image {
+        MorphStyle {
+            bg,
+            fill: mix(colors.tab_active_bg, backdrop, t),
+            radius: lerp(TAB_RADIUS, MORPH_IMAGE_RADIUS),
+            shadow,
+            image: t,
+            title: (1.0 - 2.0 * t).clamp(0.0, 1.0),
+        }
+    } else {
+        MorphStyle {
+            bg,
+            fill: colors.tab_active_bg,
+            radius: TAB_RADIUS,
+            shadow,
+            image: 0.0,
+            title: 1.0,
+        }
+    }
+}
+
+/// `a` 按 `t` 混到 `b`（每个通道直接插值）。
+fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let c = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Rgba {
+        r: c(a.r, b.r),
+        g: c(a.g, b.g),
+        b: c(a.b, b.b),
+        a: c(a.a, b.a),
+    }
 }
 
 /// 一个 tab 怎么画（[`draw_tab`]）。
@@ -3025,6 +3121,7 @@ mod tests {
         let l = layout(3, w, 1);
         // 第 1 个 tab 变到一半大，下半截在 tab 栏下面。
         let shape = Rect::new(100.0, 20.0, 200.0, 80.0);
+        let red = renderer.create_ui_image(2, 2, [255, 0, 0, 255].repeat(4));
         let mut arranged = l.clone();
         arranged.tabs[1] = tab_rects(shape);
         let mut model = TabBarModel {
@@ -3046,7 +3143,16 @@ mod tests {
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut render = |model: &TabBarModel| {
             let mut ui = UiList::new(renderer.text_measurer());
-            build(&mut ui, model, &arranged, &colors);
+            // 白底：黑色的阴影落在默认的黑色清屏色上看不出来。build 会先清空，这里直接画 chrome。
+            ui.rect(
+                Rect::new(0.0, 0.0, w, h),
+                RectStyle {
+                    fill: Some(Rgba::rgb(255, 255, 255)),
+                    border: None,
+                    radius: 0.0,
+                },
+            );
+            build_chrome(&mut ui, model, &arranged, &colors);
             let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
             for _ in 0..200 {
                 let mut frame = renderer.begin_frame();
@@ -3061,9 +3167,15 @@ mod tests {
             renderer.read_offscreen().unwrap()
         };
         let (pw, _, clipped) = render(&model);
-        model.morph = Some(Morph { index: 1, t: 0.0 });
+        let morph = |t: f32| Morph {
+            index: 1,
+            t,
+            image: None,
+            backdrop: Rgba::rgb(0, 0, 0),
+        };
+        model.morph = Some(morph(0.0));
         let (_, _, start) = render(&model);
-        model.morph = Some(Morph { index: 1, t: 1.0 });
+        model.morph = Some(morph(1.0));
         let (_, _, end) = render(&model);
         let px = |buf: &[u8], x: f32, y: f32| {
             let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
@@ -3091,6 +3203,78 @@ mod tests {
             px(&clipped, outside.0, outside.1),
             "nothing else changes"
         );
+        // 阴影落在下边外面，按进度变深：0 时没有。
+        let under = (shape.x + shape.w / 2.0, shape.y + shape.h + 4.0);
+        assert_ne!(
+            px(&end, under.0, under.1),
+            px(&clipped, under.0, under.1),
+            "a shadow below"
+        );
+        assert_eq!(
+            px(&start, under.0, under.1),
+            px(&clipped, under.0, under.1),
+            "no shadow at 0"
+        );
+        // 有缩略图：到 1 时图铺满（这里是纯红的 2×2），标题淡没了。
+        model.morph = Some(Morph {
+            image: Some(red.clone()),
+            ..morph(1.0)
+        });
+        let (_, _, image) = render(&model);
+        // 到一半：图半透明，底下的底色透出来。
+        model.morph = Some(Morph {
+            image: Some(red.clone()),
+            ..morph(0.5)
+        });
+        let (_, _, half) = render(&model);
+        let mid = (shape.x + shape.w / 2.0, shape.y + shape.h / 2.0);
+        assert_ne!(px(&half, mid.0, mid.1), Rgba::rgb(255, 0, 0), "fading in");
+        // 到 1：圆角以内整块都是图，标题没画。
+        let inner = (MORPH_IMAGE_RADIUS * scale) as u32;
+        let (x0, y0) = ((shape.x * scale) as u32, (shape.y * scale) as u32);
+        let (x1, y1) = (
+            ((shape.x + shape.w) * scale) as u32,
+            ((shape.y + shape.h) * scale) as u32,
+        );
+        for y in y0 + inner..y1 - inner {
+            for x in x0 + inner..x1 - inner {
+                let i = ((y * pw + x) * 4) as usize;
+                assert_eq!(&image[i..i + 3], &[255, 0, 0], "no title at ({x}, {y})");
+            }
+        }
+    }
+
+    /// 变形到一半：有缩略图时底色混到终端背景、圆角变大、图淡入、标题在前一半淡出，阴影按进度
+    /// 变深；没有缩略图时只有矩形和阴影在变。
+    #[test]
+    fn a_half_morphed_tab_blends_toward_the_thumbnail() {
+        let l = layout(3, 640.0, 1);
+        let rects = tab_rects(Rect::new(100.0, 20.0, 200.0, 80.0));
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let blue = Rgba::rgb(0, 0, 255);
+        let style = |t: f32, image: bool| morph_style(&l, &rects, t, image, blue, &colors);
+        let half = style(0.5, true);
+        assert_eq!(half.fill, mix(colors.tab_active_bg, blue, 0.5));
+        assert_ne!(half.fill, blue);
+        assert_eq!(half.radius, (TAB_RADIUS + MORPH_IMAGE_RADIUS) / 2.0);
+        assert_eq!(half.image, 0.5);
+        assert_eq!(half.title, 0.0, "gone by halfway");
+        assert_eq!(half.shadow.map(|s| s.color.a), Some(40));
+        let quarter = style(0.25, true);
+        assert_eq!(quarter.title, 0.5);
+        assert_eq!(quarter.shadow.map(|s| s.color.a), Some(20));
+        let start = style(0.0, true);
+        assert_eq!(start.shadow, None);
+        assert_eq!(start.fill, colors.tab_active_bg);
+        assert_eq!(start.title, 1.0);
+
+        let plain = style(0.5, false);
+        assert_eq!(plain.fill, colors.tab_active_bg);
+        assert_eq!(plain.radius, TAB_RADIUS);
+        assert_eq!(plain.image, 0.0);
+        assert_eq!(plain.title, 1.0);
+        assert_eq!(plain.bg, half.bg);
+        assert_eq!(plain.shadow, half.shadow);
     }
 
     /// 右边那一格：平时画状态，指针在这个 tab 上（`Hit::Tab` 或 `Hit::Close`）时换成 ×，活动

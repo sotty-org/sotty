@@ -1,3 +1,5 @@
+use kelp_render::Reserve;
+
 use super::*;
 
 impl Session {
@@ -98,18 +100,25 @@ impl Session {
         ))
     }
 
-    /// 拖侧栏、侧栏滑动期间 chrome 层要预留的宽度（逻辑 pt，`Renderer::set_chrome_rect_reserving`），
-    /// 别的时候是 0。drawable 开始时就按这段时间里 canvas 最宽的时候分配，中途只挪位置、不
-    /// configure（kelp-render.md §7.8）：
+    /// chrome 层要怎么预留（`Renderer::set_chrome_rect_reserving`）。拖 tab 时盖住整个 view：被拖的
+    /// tab 离开 tab 栏以后长成小窗，画在 view 的任何地方（[`crate::tabdrag::TabDrag::drawn`]）。
+    /// 一过拖动阈值就盖住（换成 view 大小的 drawable 头两帧慢，那时画面还和原来一样），松手、Esc
+    /// 以后变形退完才放开（之后渲染器再留 1 s 才缩）。
+    /// 拖侧栏、侧栏滑动期间预留宽度（逻辑 pt），别的时候不预留。drawable 开始时就按这段时间里
+    /// canvas 最宽的时候分配，中途只挪位置、不 configure（kelp-render.md §7.8）：
     /// - 滑动：侧栏只平移，宽度不变；开关和加号走到折叠时的位置就停住。canvas 是三者的并集，
     ///   侧栏整条滑出窗口时最宽；
     /// - 拖动：侧栏最宽能拖到 `sidebar_limit`；拖到待收起再松手时，按按下时的宽度滑走，两者取大的。
-    pub(super) fn chrome_reserve(&self, win: WindowId) -> f32 {
+    pub(super) fn chrome_reserve(&self, win: WindowId) -> Reserve {
         let Some(ws) = self.windows.get(win) else {
-            return 0.0;
+            return Reserve::None;
         };
+        // 变形退没退完看上一帧（这一帧的 tab_slide 还没算）。
+        if ws.dragged_tab().is_some() || ws.tab_slide.morph().is_some() {
+            return Reserve::View;
+        }
         let Some(w) = ws.view.as_ref().filter(|w| w.chrome.sidebar.is_some()) else {
-            return 0.0;
+            return Reserve::None;
         };
         // 宽 `width` 的侧栏整条滑出窗口时的 canvas 宽度
         let slid_out = |width: f32| {
@@ -125,9 +134,13 @@ impl Session {
             tabbar::canvas(&tabbar::layout_for(&hidden, 0, 0.0)).w
         };
         match &ws.sidebar_drag {
-            Some(drag) => slid_out(drag.start().width).max(chrome::sidebar_limit(&w.chrome_input)),
-            None if ws.sidebar_anim.is_some() => slid_out(w.chrome_input.sidebar_width),
-            None => 0.0,
+            Some(drag) => Reserve::Width(
+                slid_out(drag.start().width).max(chrome::sidebar_limit(&w.chrome_input)),
+            ),
+            None if ws.sidebar_anim.is_some() => {
+                Reserve::Width(slid_out(w.chrome_input.sidebar_width))
+            }
+            None => Reserve::None,
         }
     }
 
@@ -182,6 +195,13 @@ impl Session {
                     now,
                 )
             });
+            // 变形退完了：缩略图不再画。
+            if let Some(ws) = self.windows.get_mut(win)
+                && ws.tab_slide.morph().is_none()
+                && let Some(w) = ws.view.as_mut()
+            {
+                w.morph_image = None;
+            }
             let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
             let mut sliding = false;
             if let (Some(drawn), Some(model)) = (drawn, model)
@@ -278,11 +298,9 @@ impl Session {
             wanted => wanted,
         };
         let (draw_grid, draw_chrome) = if two_layers {
-            let moved = w.renderer.set_chrome_rect_reserving(
-                w.chrome_rect,
-                kelp_render::Reserve::Width(reserve),
-                now,
-            );
+            let moved = w
+                .renderer
+                .set_chrome_rect_reserving(w.chrome_rect, reserve, now);
             let due = w
                 .renderer
                 .next_wakeup_of(Layer::Chrome)

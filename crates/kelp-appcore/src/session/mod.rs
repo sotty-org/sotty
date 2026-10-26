@@ -420,6 +420,9 @@ struct View {
     layers_wanted: Cell<Layers>,
     /// tab 栏画到的范围（[`tabbar::canvas`]），和 tab_ui 一起算，chrome 层摆在这里。
     chrome_rect: Rect,
+    /// 窗口里拖着的 tab 的缩略图，已经传到 GPU（[`Session::tab_thumb_ready`]）：变形时淡入
+    /// （[`tabbar::Morph::image`]）。按下新的 tab、变形退完时丢掉。
+    morph_image: Option<kelp_render::ui::UiImage>,
     /// chrome 层上次画出来的 tab_ui（[`UiList::revision`]），变了就要重画 chrome 层。
     chrome_drawn: Option<(u64, u64)>,
     /// 网格层、chrome 层各画了几帧（测试看）。
@@ -1576,6 +1579,8 @@ struct TabBarKey {
     collapsing_sidebar: bool,
     /// 拖动中的 tab 和它现在画在哪里（其他 tab 的位置由它推出来）。
     drag: Option<(usize, Option<Rect>)>,
+    /// 变形的 tab 有没有缩略图可画（[`View::morph_image`]）。
+    morph_image: bool,
     /// 拖出去的 tab（收起或画淡），拖放经过时的空位和指针（被拖的东西跟着指针画）。
     torn: Option<usize>,
     drop: Option<(usize, (f32, f32))>,

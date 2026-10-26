@@ -435,7 +435,8 @@ impl Session {
     }
 
     /// 窗口里正拖着的 `tab` 的缩略图画好了：记下它的大小（逻辑 pt，像素除以窗口的 scale），拖动
-    /// 图像从这时起长过去，要一帧。
+    /// 图像从这时起长过去；像素传到 GPU，变形时淡入（[`View::morph_image`]）。要一帧。像素留在
+    /// [`Session::thumbs`] 里，拖出时照样跟着 BEGIN_TAB_DRAG 发。
     fn tab_thumb_ready(&mut self, tab: TabId) {
         let Some(thumb) = self.thumbs.ready(Dragged::Tab(tab)) else {
             return;
@@ -443,9 +444,17 @@ impl Session {
         let (width, height) = (thumb.width, thumb.height);
         let now = Instant::now();
         let win = self.windows.iter_mut().find_map(|ws| {
-            let scale = ws.view.as_ref()?.scale as f32;
+            let w = ws.view.as_mut()?;
             let (drag, _) = ws.tab_drag.as_mut().filter(|(_, id)| *id == tab)?;
+            let scale = w.scale as f32;
             drag.thumb_ready((width as f32 / scale, height as f32 / scale), now);
+            // 不透明（alpha 恒为 255），预乘不预乘一样。GPU 丢了时不传，变形里不画图。
+            if !w.gpu.lost() {
+                w.morph_image = Some(
+                    w.renderer
+                        .create_ui_image(width, height, thumb.rgba.clone()),
+                );
+            }
             Some(ws.id)
         });
         if let Some(win) = win {
