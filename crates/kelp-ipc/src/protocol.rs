@@ -198,7 +198,7 @@ struct Envelope {
 /// 解析一行。不认识的方法、版本不对、字段不全都返回错误，由调用方决定是否回复。
 pub fn decode(line: &[u8]) -> Result<Incoming, String> {
     let env: Envelope =
-        serde_json::from_slice(line).map_err(|e| format!("invalid JSON-RPC: {e}"))?;
+        serde_json::from_slice(line).map_err(|e| format!("invalid JSON-RPC: {}", reason(&e)))?;
     if env.jsonrpc != "2.0" {
         return Err(format!("unsupported jsonrpc version {:?}", env.jsonrpc));
     }
@@ -227,7 +227,16 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
 }
 
 fn params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(|e| format!("invalid params: {e}"))
+    serde_json::from_value(params).map_err(|e| format!("invalid params: {}", reason(&e)))
+}
+
+/// 解析失败的原因，会写进日志。字段类型不对时 serde 的原话带着那个值（可能是 token、msg），
+/// 所以只说是哪一种错；语法错误只有位置，不带原文，照原话。
+fn reason(e: &serde_json::Error) -> String {
+    match e.classify() {
+        serde_json::error::Category::Data => "a field has the wrong type or is missing".into(),
+        _ => e.to_string(),
+    }
 }
 
 /// 一行 notification（含结尾的 `\n`）。
@@ -332,6 +341,15 @@ mod tests {
         // 缺 token。
         let no_token = br#"{"jsonrpc":"2.0","method":"agent.report","params":{"v":1,"pane_id":"p","state":"idle"}}"#;
         assert!(decode(no_token).is_err());
+        // 类型不对的字段，错误里不带它的值：token 写成了数字、方法名不是字符串。
+        let bad_token = br#"{"jsonrpc":"2.0","method":"agent.report","params":{"v":1,"pane_id":"p","token":987654321,"state":"idle"}}"#;
+        let err = decode(bad_token).unwrap_err();
+        assert!(err.starts_with("invalid params: "), "{err}");
+        assert!(!err.contains("987654321"), "{err}");
+        let bad_method = br#"{"jsonrpc":"2.0","method":424242}"#;
+        let err = decode(bad_method).unwrap_err();
+        assert!(err.starts_with("invalid JSON-RPC: "), "{err}");
+        assert!(!err.contains("424242"), "{err}");
     }
 
     #[test]

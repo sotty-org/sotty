@@ -66,18 +66,26 @@ pub struct Shell {
 // 目录和参数只给字节数。
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut env: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        let Self {
+            shell,
+            working_directory,
+            drain_on_exit,
+            env,
+            #[cfg(target_os = "windows")]
+            escape_args,
+        } = self;
+        let mut env: Vec<&str> = env.keys().map(String::as_str).collect();
         env.sort_unstable();
         let mut s = f.debug_struct("Options");
-        s.field("shell", &self.shell)
+        s.field("shell", shell)
             .field(
                 "working_directory_bytes",
-                &self.working_directory.as_ref().map(|d| d.as_os_str().len()),
+                &working_directory.as_ref().map(|d| d.as_os_str().len()),
             )
-            .field("drain_on_exit", &self.drain_on_exit)
+            .field("drain_on_exit", drain_on_exit)
             .field("env_names", &env);
         #[cfg(target_os = "windows")]
-        s.field("escape_args", &self.escape_args);
+        s.field("escape_args", escape_args);
         s.finish()
     }
 }
@@ -85,11 +93,12 @@ impl std::fmt::Debug for Options {
 // Kelp: 见 Options 的 Debug。
 impl std::fmt::Debug for Shell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { program, args } = self;
         f.debug_struct("Shell")
-            .field("program_bytes", &self.program.len())
+            .field("program_bytes", &program.len())
             .field(
                 "args_bytes",
-                &self.args.iter().map(String::len).collect::<Vec<_>>(),
+                &args.iter().map(String::len).collect::<Vec<_>>(),
             )
             .finish()
     }
@@ -188,5 +197,27 @@ mod tests {
         ] {
             assert!(shown.contains(want), "{want} missing: {shown}");
         }
+    }
+
+    /// 起不来时的错误会写进日志：只带程序的文件名，不带它所在的目录。
+    #[test]
+    #[cfg(unix)]
+    fn a_spawn_error_names_only_the_program_file() {
+        let options = Options {
+            shell: Some(Shell::new("/nonexistent/secret-dir/myshell".to_owned(), vec![])),
+            ..Default::default()
+        };
+        let size = PtySize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let Err(err) = new(&options, size) else {
+            panic!("a missing program started");
+        };
+        let shown = err.to_string();
+        assert!(!shown.contains("secret-dir"), "{shown}");
+        assert!(shown.contains("'myshell'"), "{shown}");
     }
 }
