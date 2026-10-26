@@ -682,10 +682,16 @@ impl Pane {
         self.refresh_title() || fallback
     }
 
-    /// OSC 9;4 的进度。返回 tab 上的状态可能变了没有（进度变了）。
-    pub fn set_progress(&mut self, state: kelp_core::ProgressState) -> bool {
-        let progress = (state != kelp_core::ProgressState::Clear).then_some(state);
-        std::mem::replace(&mut self.progress, progress) != progress
+    /// OSC 9;4 的进度。返回 tab 上显示的状态变了没有：tab 上只有转圈和叹号，百分比从 30 到 31、
+    /// 有 agent 状态时进度怎么变都看不出来，不用为它要一帧。
+    pub fn set_progress(
+        &mut self,
+        state: kelp_core::ProgressState,
+        now: std::time::Instant,
+    ) -> bool {
+        let before = self.tab_status(now);
+        self.progress = (state != kelp_core::ProgressState::Clear).then_some(state);
+        self.tab_status(now) != before
     }
 
     /// 前台程序结束了（回到提示符、子进程退出）：它报的 7501 标题和 9;4 进度都过时了。
@@ -735,7 +741,7 @@ impl Pane {
         self.needs_fallback() && self.recompute_fallback(now)
     }
 
-    /// 要不要后备标题：自定义标题和程序标题都没有。子进程退出以后前台不会再变，不再算。
+    /// 要不要后备标题：自定义标题、7501 标题和程序标题都没有。子进程退出以后前台不会再变，不再算。
     fn needs_fallback(&self) -> bool {
         self.custom_title.is_none()
             && self.status_title.is_empty()
@@ -2947,9 +2953,9 @@ mod tests {
         }
     }
 
-    /// 7501 的标题和程序标题一样，有了它就不去查进程；清掉后照常查。
+    /// 第 2 级：7501 的标题，和程序标题一样，有了它就不去查进程；清掉后照常查。
     #[test]
-    fn a_status_title_skips_the_process_query() {
+    fn title_level_2_is_the_status_title() {
         let mut run = spawn("sleep 2");
         assert!(run.pane.set_status_title(Some("Fix the build")));
         assert_eq!(run.pane.title, "Fix the build");
@@ -2961,9 +2967,9 @@ mod tests {
         assert_ne!(run.pane.title, DEFAULT_TITLE);
     }
 
-    /// 第 2 级：程序设的标题，有了它就不去查进程。
+    /// 第 3 级：程序设的标题，有了它就不去查进程。
     #[test]
-    fn title_level_2_is_the_program_title() {
+    fn title_level_3_is_the_program_title() {
         let mut run = spawn("sleep 2");
         run.pane.set_title("vim main.rs");
         assert_eq!(run.pane.title, "vim main.rs");
@@ -2978,7 +2984,7 @@ mod tests {
 
     /// 第 4 级：前台是别的程序时用它的名字。结果不变时 `title_generation` 不动。
     #[test]
-    fn title_level_3_is_the_foreground_program() {
+    fn title_level_4_is_the_foreground_program() {
         let mut run = spawn("set -m; sleep 30; true");
         settle_title(&mut run.pane, "sleep");
         let generation = run.pane.title_generation;
@@ -2990,7 +2996,7 @@ mod tests {
     /// 前台组的组长先退出、组还在：用组里剩下的进程，不退回 Shell。管道的进程组以第一个进程
     /// 为组长，`true` 马上退出，`sleep` 还在跑。
     #[test]
-    fn title_level_3_survives_the_group_leader_exiting() {
+    fn title_level_4_survives_the_group_leader_exiting() {
         let mut run = spawn("set -m; true | sleep 30; true");
         settle_title(&mut run.pane, "sleep");
         let pgid = run.pane.foreground_pgid().unwrap();
@@ -3003,7 +3009,7 @@ mod tests {
 
     /// 第 5 级：前台是 shell 时用目录的最后一段（清理过），家目录是 `~`，根目录是 `/`。
     #[test]
-    fn title_level_4_is_the_shell_directory() {
+    fn title_level_5_is_the_shell_directory() {
         let parent = tempfile::tempdir().unwrap();
         let dir = parent
             .path()
@@ -3057,7 +3063,7 @@ mod tests {
 
     /// 第 6 级：什么都没有时是 Shell。子进程退出后前台不会再变，也不再查。
     #[test]
-    fn title_level_5_is_shell() {
+    fn title_level_6_is_shell() {
         let mut run = spawn("exit 0");
         assert_eq!(run.pane.title, DEFAULT_TITLE);
         let status = wait_exit(&run.notes);
