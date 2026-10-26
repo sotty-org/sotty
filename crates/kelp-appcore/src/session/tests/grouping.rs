@@ -107,6 +107,183 @@ fn osc7_script(host: &str, dir: &std::path::Path) -> String {
     )
 }
 
+/// 侧栏在左、按文件夹分组的 Session，新 tab 和分屏走真正的 spawn（vt 内核、`/bin/sh -c`，跑
+/// `script`）。
+#[cfg(target_os = "macos")]
+fn spawning(script: &str) -> Offscreen {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    app.core_factory = Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }));
+    app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), script.into()]));
+    let mut h = offscreen(app);
+    h.app.set_group_by(GroupBy::Folder);
+    h
+}
+
+/// 临时目录下的 repo（有 `.git`）、repo/src 和不在 repo 里的 plain。路径是解析过链接的
+/// （/var 是 /private/var 的链接），和 shell 进程报的目录一致。
+#[cfg(target_os = "macos")]
+fn folders() -> (tempfile::TempDir, [std::path::PathBuf; 3]) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (repo, plain) = (base.join("repo"), base.join("plain"));
+    let src = repo.join("src");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    (dir, [repo, src, plain])
+}
+
+#[cfg(target_os = "macos")]
+fn launch_cwd(app: &Session, tab: TabId) -> Option<Arc<std::path::Path>> {
+    app.panes.focused(tab).and_then(|p| p.launch_cwd.clone())
+}
+
+/// 按文件夹分组时 ⌘T：新 tab 从来源 tab 的目录起 shell，还没报 OSC 7、目录的项目根还没找到
+/// 时，就跟来源 tab 在一个组，每一帧都不落进 Other。拖进来别处的目录（不在来源的项目根下面）
+/// 不继承：项目根找到以前在 Other。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_new_tab_starts_in_its_source_tabs_folder_group() {
+    let (_dir, [repo, src, plain]) = folders();
+    let mut h = spawning("exec sleep 30");
+    h.app.open_tab_in(WIN, None, Some(src.clone()));
+    let source = ws(&h.app).tabs.active().unwrap();
+    assert_eq!(launch_cwd(&h.app, source).as_deref(), Some(src.as_path()));
+    // 来源 tab 报的是项目根本身，src 的项目根没人找过：⌘T 开在 src，要等它找完。
+    h.app.panes.focused_mut(source).unwrap().reported_cwd = Some(Arc::from(repo.as_path()));
+    h.app.forget_unused_roots();
+    let folder = |dir: &std::path::Path| GroupKey::Folder(Arc::from(dir));
+    pump_until(&mut h.app, "the source tab's root arrives", |app| {
+        app.sidebar_groups(WIN) == Some(vec![group(folder(&repo), &[source])])
+    });
+
+    h.app.open_tab(WIN);
+    let new = ws(&h.app).tabs.active().unwrap();
+    assert_ne!(new, source);
+    assert_eq!(launch_cwd(&h.app, new).as_deref(), Some(src.as_path()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.app.roots.knows(&src) {
+        h.app.render(WIN);
+        assert_eq!(
+            h.app.sidebar_groups(WIN),
+            Some(vec![group(folder(&repo), &[source, new])]),
+            "never in Other"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for src's root"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        h.app.process_main_queue();
+    }
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(folder(&repo), &[source, new])])
+    );
+    // src 只有新 tab 的启动目录在用，也算有人用：找到的项目根留着。
+    h.app.forget_unused_roots();
+    assert!(h.app.roots.knows(&src));
+
+    let elsewhere = {
+        h.app.open_tab_in(WIN, Some(new), Some(plain.clone()));
+        ws(&h.app).tabs.active().unwrap()
+    };
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(folder(&repo), &[source, new]),
+            group(GroupKey::Other, &[elsewhere]),
+        ]),
+        "not under the source's root"
+    );
+    pump_until(&mut h.app, "plain's root arrives", |app| {
+        app.sidebar_groups(WIN)
+            .is_some_and(|g| g.len() == 2 && g[1].key == folder(&plain))
+    });
+}
+
+/// 启动时的目录只用到第一次收到 OSC 7：报的是别的主机的目录（ssh 里）时归 Other，不再挂在
+/// 本机的启动目录下。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_first_osc7_replaces_the_launch_directory() {
+    let (_dir, [_, _, plain]) = folders();
+    let mut h = spawning(&osc7_script("elsewhere.invalid", &plain));
+    h.app.open_tab_in(WIN, None, Some(plain.clone()));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    assert_eq!(launch_cwd(&h.app, tab).as_deref(), Some(plain.as_path()));
+    pump_until(&mut h.app, "the remote OSC 7 arrives", |app| {
+        launch_cwd(app, tab).is_none()
+    });
+    assert_eq!(h.app.panes.focused(tab).unwrap().reported_cwd, None);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Other, &[tab])])
+    );
+
+    // 报的目录前后都是 None，只是不再用启动目录：组变了，照样重画。直接调，不经过 shell 的
+    // 输出（输出本身也会要帧）。
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    h.app.panes.get_mut(pane).unwrap().launch_cwd = Some(Arc::from(plain.as_path()));
+    h.app.take_frames_wanted(&mut Vec::new());
+    h.app.pane_cwd_reported(pane);
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert_eq!(frames, [WIN]);
+    assert_eq!(launch_cwd(&h.app, tab), None);
+}
+
+/// 会话恢复开出来的 pane 从存下的目录起 shell，还没报 OSC 7 时按这个目录分组。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_restored_pane_groups_by_its_saved_directory() {
+    use crate::pane_tree::Flat;
+    use crate::restore::{SavedPane, SavedTab, SavedWindow};
+    let (_dir, [repo, src, _]) = folders();
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    app.restore_mode = crate::config::RestoreMode::System;
+    app.core_factory = Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }));
+    app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), "exec sleep 30".into()]));
+    app.set_group_by(GroupBy::Folder);
+    let saved = SavedWindow {
+        tabs: vec![SavedTab {
+            uid: None,
+            layout: vec![Flat::Leaf(SavedPane {
+                uid: None,
+                cwd: Some(src.clone()),
+                title: None,
+            })],
+            focus: 0,
+            zoomed: false,
+        }],
+        ..Default::default()
+    };
+    let mut h = offscreen(app);
+    assert!(
+        h.app
+            .restore_window(WIN, crate::restore::encode(&saved).as_bytes())
+    );
+    h.app.set_titlebar(WIN, TitlebarMetrics::default());
+    h.app.start();
+    let tab = ws(&h.app).tabs.active().unwrap();
+    assert_eq!(launch_cwd(&h.app, tab).as_deref(), Some(src.as_path()));
+    pump_until(&mut h.app, "src's root arrives", |app| {
+        app.sidebar_groups(WIN)
+            == Some(vec![group(
+                GroupKey::Folder(Arc::from(repo.as_path())),
+                &[tab],
+            )])
+    });
+}
+
 /// 按文件夹分组：OSC 7 报的目录交给后台找项目根，找到以前 tab 在 Other，找到以后重画、归到
 /// 项目根的组。没报目录、报的是别的主机的目录（ssh 里）都归 Other。
 #[test]

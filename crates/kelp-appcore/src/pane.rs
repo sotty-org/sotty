@@ -132,6 +132,9 @@ pub struct Pane {
     pub composing: bool,
     /// 上次收到 OSC 7 时的 [`Pane::cwd`]，按文件夹分组用：侧栏排组时不用每个 pane 都锁内核。
     pub reported_cwd: Option<Arc<Path>>,
+    /// shell 启动时给的目录（绝对路径）。还没收到 OSC 7 时按文件夹分组用它，新 tab 不会先落进
+    /// Other；第一次收到 OSC 7（不管哪台主机）就清掉（[`Pane::group_cwd`]）。
+    pub launch_cwd: Option<Arc<Path>>,
     /// 内核支持搜索（[`kelp_core::TerminalCore::search_space`]），创建时问一次。
     searchable: bool,
 }
@@ -211,6 +214,7 @@ impl Pane {
             probe_pending: false,
             composing: false,
             reported_cwd: None,
+            launch_cwd: None,
             searchable,
         })
     }
@@ -732,6 +736,11 @@ impl Pane {
             return None;
         }
         core.cwd().map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
+    /// 按文件夹分组用的目录：OSC 7 报的，还没报过时用启动时的。
+    pub fn group_cwd(&self) -> Option<&Arc<Path>> {
+        self.reported_cwd.as_ref().or(self.launch_cwd.as_ref())
     }
 
     /// 这个 pane 此刻的工作目录（新 tab 从这里开，session.list 也报它），按顺序取第一个还

@@ -106,6 +106,17 @@ impl Roots {
         self.pending.retain(|cwd| used(cwd));
     }
 
+    /// 新开的 `tab` 从 `dir` 起 shell，来源是 `from`：`dir` 在 `from` 上一次的项目根下面时，
+    /// 先用这个项目根，找到 `dir` 的以前不落进 Other。不在下面（拖进来别处的目录）不继承：先在
+    /// 来源的组里出现再跳走更怪。
+    pub fn inherit(&mut self, tab: TabId, from: TabId, dir: &Path) {
+        if let Some(Some(root)) = self.last.get(&from)
+            && dir.starts_with(root)
+        {
+            self.last.insert(tab, Some(root.clone()));
+        }
+    }
+
     /// tab 关掉了。
     pub fn forget(&mut self, tab: TabId) {
         self.last.remove(&tab);
