@@ -486,3 +486,29 @@ fn grouping_leaves_the_top_bar_and_the_plain_sidebar_alone() {
     h.app.set_group_by(GroupBy::None);
     assert!(chrome_pixels(&mut h) == plain, "the plain sidebar changed");
 }
+
+/// 分组方式全 app 一个：换了以后每个窗口都重画（另一个窗口的侧栏也要排成组）；没换不重画。
+#[test]
+#[cfg(target_os = "macos")]
+fn changing_the_grouping_redraws_every_window() {
+    let mut app = session(&clipboard(), Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen(app);
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    let frames = |app: &mut Session| {
+        let mut frames = Vec::new();
+        app.take_frames_wanted(&mut frames);
+        frames.sort_by_key(|w| w.0);
+        frames
+    };
+    frames(&mut h.app);
+    h.app.set_group_by(GroupBy::Status);
+    let mut both = [WIN, WIN2];
+    both.sort_by_key(|w| w.0);
+    assert_eq!(frames(&mut h.app), both);
+    h.app.set_group_by(GroupBy::Status);
+    assert_eq!(frames(&mut h.app), [], "unchanged");
+}

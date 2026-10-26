@@ -240,6 +240,20 @@ mod tests {
         let v: Value = serde_json::from_str(&popup_json(&greyed, Facts::default())).unwrap();
         assert_eq!(v[0]["items"][0]["title"], "Copy", "{v}");
         assert_eq!(v[0]["enabled"], false, "{v}");
+        // 有一项能用，子菜单就能用。
+        let mixed = [MenuItemSpec::Submenu {
+            title: "Edit".to_owned(),
+            items: context_menu::grid_menu(false)[..2].to_vec(),
+        }];
+        let v: Value = serde_json::from_str(&popup_json(&mixed, Facts::default())).unwrap();
+        let states: Vec<_> = v[0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["title"].as_str().unwrap(), i["enabled"] == true))
+            .collect();
+        assert_eq!(states, [("Copy", false), ("Paste", true)], "{v}");
+        assert_eq!(v[0]["enabled"], true, "{v}");
     }
 
     /// 菜单栏的子菜单不带 enabled，子项也不带：在 validateMenuItem 里问。
