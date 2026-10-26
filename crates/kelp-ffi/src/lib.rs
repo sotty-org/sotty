@@ -889,13 +889,30 @@ fn drop_kind(name: &str, kind: u8) -> Option<DropKind> {
     }
 }
 
-/// Session 的落点换成 kelp.h 的 KELP_DROP_* 标志位：tab 条上的空位由 Rust 画被拖的 tab，前端藏起
-/// 拖动图像。
+/// Session 的落点换成 kelp.h 的 KELP_DROP_* 标志位：tab 条上的空位（分组的侧栏上是组里的落点）
+/// 由 Rust 画被拖的 tab，前端藏起拖动图像。
 fn drop_flags(drop: Option<DropAt>) -> u32 {
     match drop {
-        Some(DropAt::Slot(_)) => abi::DROP_ACCEPT | abi::DROP_HIDE_IMAGE,
+        Some(DropAt::Slot(_) | DropAt::Group(_)) => abi::DROP_ACCEPT | abi::DROP_HIDE_IMAGE,
         Some(DropAt::Pane(..)) => abi::DROP_ACCEPT,
         None => 0,
+    }
+}
+
+#[cfg(test)]
+mod drop_flag_tests {
+    use super::*;
+    use kelp_appcore::group_drag::Drop;
+
+    /// 分组的侧栏上的落点和 tab 条上的空位一样：收，藏起拖动图像（Rust 画跟着指针的 tab）。
+    #[test]
+    fn a_grouped_drop_hides_the_image_like_a_slot() {
+        let strip = abi::DROP_ACCEPT | abi::DROP_HIDE_IMAGE;
+        assert_eq!(drop_flags(Some(DropAt::Slot(0))), strip);
+        let row = Drop::Row { group: 0, at: 1 };
+        assert_eq!(drop_flags(Some(DropAt::Group(row))), strip);
+        assert_eq!(drop_flags(Some(DropAt::Group(Drop::Header(1)))), strip);
+        assert_eq!(drop_flags(None), 0);
     }
 }
 

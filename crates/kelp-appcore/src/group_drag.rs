@@ -4,9 +4,11 @@
 //!
 //! - 落点按没有空位的布局算（被拖的 tab 还在原位），所以空位出现以后指针不动时落点不会来回跳；
 //! - 只在落点所在的组里让出一格：被拖的那一行挪到落点，它原来占的位置并掉；
-//! - 落在收起的组的标题上就放进这个组，排在最后，标题高亮，不让空位。
+//! - 落在收起的组的标题上就放进这个组，排在最后，标题高亮，不让空位；
+//! - 系统拖动经过时拖的东西不在这些行里（别的窗口的 tab、pane，或者从这里拖出去、原位收起的
+//!   tab），指针越过一行的中线就算越过了这一行。
 
-use crate::tabbar::{Layout, ROW_HEIGHT, Row};
+use crate::tabbar::{Layout, Row};
 use crate::tabs::TabId;
 use kelp_render::ui::Rect;
 
@@ -27,23 +29,24 @@ impl Drop {
     }
 }
 
-/// 第 `from` 个 tab 的上边拖到了 `lead`（逻辑 pt）时落在哪。`layout` 是按 `rows` 排的、没有空位
-/// 的布局。被拖的 tab 的中点越过一行靠近它的那条边（上面的行看下边，下面的行看上边）就算越过了
-/// 这一行，和不分组时拖动排序一样：越过了哪个组标题就落在哪个组，在组里越过了几个成员就插在第几个
-/// 后面；在第一个组标题上面算第一个组的开头。`collapsed(g)` 说第 `g` 个组收起着。没有组时为 None。
+/// 被拖的东西的中点在 `center`（逻辑 pt）时落在哪。`layout` 是按 `rows` 排的、没有空位的布局。
+/// 栏里拖第 `from` 个 tab 时，它的中点越过一行靠近它的那条边（上面的行看下边，下面的行看上边）
+/// 就算越过了这一行，和不分组时拖动排序一样；拖的东西不在 `rows` 里（`from` 是 None）时看中线。
+/// 越过了哪个组标题就落在哪个组，在组里越过了几个成员就插在第几个后面；在第一个组标题上面算
+/// 第一个组的开头。`collapsed(g)` 说第 `g` 个组收起着。没有组时为 None。
 pub fn target(
     layout: &Layout,
     rows: &[Row],
     collapsed: impl Fn(usize) -> bool,
-    from: usize,
-    lead: f32,
+    from: Option<usize>,
+    center: f32,
 ) -> Option<Drop> {
-    let center = lead + ROW_HEIGHT / 2.0;
-    let here = rows
-        .iter()
-        .position(|&r| r == Row::Tab(from))
-        .unwrap_or(rows.len());
-    let edge = |k: usize, r: Rect| if k < here { r.y + r.h } else { r.y };
+    let here = from.and_then(|from| rows.iter().position(|&r| r == Row::Tab(from)));
+    let edge = |k: usize, r: Rect| match here {
+        Some(here) if k < here => r.y + r.h,
+        Some(_) => r.y,
+        None => r.y + r.h / 2.0,
+    };
     let mut group = None;
     let mut at = 0;
     for (k, &row) in rows.iter().enumerate() {
@@ -56,7 +59,7 @@ pub fn target(
                 group = Some(g);
                 at = 0;
             }
-            Row::Tab(i) if i == from => {}
+            Row::Tab(i) if Some(i) == from => {}
             Row::Tab(i) => {
                 if center < edge(k, layout.tabs.get(i)?.tab) {
                     break;
@@ -133,7 +136,7 @@ pub fn order_index(order: &[TabId], dragged: TabId, anchor: Anchor) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabbar::{HEADER_HEIGHT, layout_rows};
+    use crate::tabbar::{HEADER_HEIGHT, ROW_HEIGHT, layout_rows};
     use crate::tabs::TabIds;
     use Row::{Header, Tab};
 
@@ -153,7 +156,7 @@ mod tests {
         assert_eq!(l.headers[1].y, 84.0);
         let open = |_| false;
         // 往下拖 t0：下面的行看上边。
-        let at = |lead: f32| target(&l, &rows, open, 0, lead).unwrap();
+        let at = |lead: f32| target(&l, &rows, open, Some(0), lead + ROW_HEIGHT / 2.0).unwrap();
         assert_eq!(at(-50.0), Drop::Row { group: 0, at: 0 }, "above every row");
         assert_eq!(at(24.0), Drop::Row { group: 0, at: 0 }, "where it was");
         assert_eq!(at(38.0), Drop::Row { group: 0, at: 0 }, "short of t2");
@@ -164,7 +167,7 @@ mod tests {
         assert_eq!(at(123.0), Drop::Row { group: 1, at: 2 });
         assert_eq!(at(500.0), Drop::Row { group: 1, at: 2 }, "below every row");
         // 往上拖 t3：上面的行看下边。t1 的下边 138，组 1 标题的下边 108，t2 的下边 84。
-        let up = |lead: f32| target(&l, &rows, open, 3, lead).unwrap();
+        let up = |lead: f32| target(&l, &rows, open, Some(3), lead + ROW_HEIGHT / 2.0).unwrap();
         assert_eq!(up(138.0), Drop::Row { group: 1, at: 1 }, "where it was");
         assert_eq!(up(123.0), Drop::Row { group: 1, at: 1 }, "on t1's bottom");
         assert_eq!(up(122.0), Drop::Row { group: 1, at: 0 });
@@ -173,8 +176,46 @@ mod tests {
         assert_eq!(up(68.0), Drop::Row { group: 0, at: 1 });
         // 组 1 收起着：落在它的标题上。
         let shut = |g| g == 1;
-        assert_eq!(target(&l, &rows, shut, 0, 70.0), Some(Drop::Header(1)));
-        assert_eq!(target(&l, &[], open, 0, 0.0), None, "no groups");
+        assert_eq!(
+            target(&l, &rows, shut, Some(0), 85.0),
+            Some(Drop::Header(1))
+        );
+        assert_eq!(target(&l, &[], open, Some(0), 15.0), None, "no groups");
+    }
+
+    /// 拖的东西不在这些行里（系统拖动）：越过一行的中线就算越过了它，组标题也一样。中线：组 0
+    /// 标题 12，t0 39，t2 69，组 1 标题 96，t1 123，t3 153。
+    #[test]
+    fn a_drag_from_outside_crosses_rows_at_their_middle() {
+        let (rows, l) = (rows(), laid(&rows()));
+        let open = |_| false;
+        let at = |y: f32| target(&l, &rows, open, None, y).unwrap();
+        assert_eq!(at(-50.0), Drop::Row { group: 0, at: 0 }, "above every row");
+        assert_eq!(at(38.9), Drop::Row { group: 0, at: 0 });
+        assert_eq!(at(39.0), Drop::Row { group: 0, at: 1 }, "t0's middle");
+        assert_eq!(at(68.9), Drop::Row { group: 0, at: 1 });
+        assert_eq!(at(69.0), Drop::Row { group: 0, at: 2 }, "t2's middle");
+        assert_eq!(
+            at(95.9),
+            Drop::Row { group: 0, at: 2 },
+            "above group 1's middle"
+        );
+        assert_eq!(at(96.0), Drop::Row { group: 1, at: 0 }, "group 1's middle");
+        assert_eq!(at(122.9), Drop::Row { group: 1, at: 0 });
+        assert_eq!(at(123.0), Drop::Row { group: 1, at: 1 });
+        assert_eq!(at(153.0), Drop::Row { group: 1, at: 2 });
+        assert_eq!(at(500.0), Drop::Row { group: 1, at: 2 }, "below every row");
+        let shut = |g| g == 1;
+        assert_eq!(target(&l, &rows, shut, None, 100.0), Some(Drop::Header(1)));
+        assert_eq!(
+            target(&l, &rows, shut, None, 90.0),
+            Some(Drop::Row { group: 0, at: 2 })
+        );
+        // 从这里拖出去的 tab 不在行里：`from` 是一个不在 `rows` 里的下标也按中线算。
+        assert_eq!(
+            target(&l, &rows, open, Some(9), 39.0),
+            Some(Drop::Row { group: 0, at: 1 })
+        );
     }
 
     /// 被拖的那一行挪到落点；其他组不让位，跟着被拖的那一行进出整体挪一行。
