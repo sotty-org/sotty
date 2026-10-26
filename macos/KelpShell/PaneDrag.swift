@@ -1,9 +1,10 @@
-// 把 pane 拖到别的窗口（kelp.h 的 BEGIN_PANE_DRAG；docs/design/macos-shell.md）：从 Rust 画的抓手
-// 开始拖，窗口里的重排全由 Rust 处理；指针越过 view 的边 24 pt 时，Rust 在那次 kelp_window_mouse_move
-// 里发 BEGIN_PANE_DRAG，Swift 当场用这次 leftMouseDragged 开拖动会话。pasteboard 里只有 pane 的编号；
-// 只收本进程发起的拖动（draggingSource 是终端窗口的控制器），拖到 app 外面松手就取消、滑回原处（tab 不滑回，见 TabDrag.swift）。
-// 落在哪里、做什么由那个窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）；会话结束时源窗口调
-// kelp_window_drag_end。拖动图像是 Rust 画的缩略图（DragImage），没有时用标题图。
+// 拖 pane（kelp.h 的 BEGIN_PANE_DRAG；docs/design/macos-shell.md）：在 Rust 画的抓手（pane 顶边中间的
+// 三个点）上按下、拖过 4 pt，Rust 在那次 kelp_window_mouse_move 里发 BEGIN_PANE_DRAG，Swift 当场用这次
+// leftMouseDragged 开拖动会话。之后同一个 tab 里重排、拖到自己或别的窗口的 tab 条上都是这一个会话，
+// 源窗口自己的 view 也是目标；Esc 由会话取消。pasteboard 里只有 pane 的编号；只收本进程发起的拖动
+// （draggingSource 是终端窗口的控制器），松在不收的地方（包括 app 外面）什么也不做，图像不滑回去，和
+// tab 一样。落在哪里、做什么由指针下面那个窗口的 view 问 Rust（Drop.swift 的 ChromeDrop）；会话结束时
+// 源窗口调 kelp_window_drag_end。拖动图像是 Rust 画的缩略图（DragImage），没有时用标题图。
 
 import AppKit
 import CKelp
@@ -104,8 +105,7 @@ struct DragImage {
             x: fraction(top.x, rect.minX, rect.width), y: 1 - fraction(top.y, rect.minY, rect.height))
     }
 
-    /// 拖 pane 的锚点：顶边中间，和抓手在 pane 上的位置一样。拖出窗口时指针已经不在 pane 的矩形里，
-    /// 按比例算没有意义。
+    /// 拖 pane 的锚点：顶边中间，和抓手在 pane 上的位置一样（开会话时指针刚离开抓手 4 pt）。
     static let paneAnchor = CGPoint(x: 0.5, y: 1)
 
     /// kelp.h 的缩略图拷成 CGImage：按 R、G、B、A 四个字节排，不透明，sRGB（和窗口 layer 一样）。
@@ -146,8 +146,8 @@ struct DragImage {
 extension TerminalWindowController: NSDraggingSource {
     /// 这次按下的事件。测试换掉：进程内合成的事件不经过 NSApp，currentEvent 是 nil。
     static var currentEvent: () -> NSEvent? = { NSApp.currentEvent }
-    /// 开拖动会话，开了返回 true。最后一个参数：取消或松在不收的地方时，拖动图像滑不滑回起点（tab
-    /// 不滑：松在 app 外面是开新窗口，源 tab 也可能已经收起，见 TabDrag.swift）。测试换成记录调用：
+    /// 开拖动会话，开了返回 true。最后一个参数：取消或松在不收的地方时，拖动图像滑不滑回起点（tab 和
+    /// pane 都不滑，见 TabDrag.swift 的 beginTabDrag 和 beginPaneDrag）。测试换成记录调用：
     /// 真的拖动要等真的鼠标松开。view 不在显示着的窗口里时不开，见 openDraggingSession。
     static var beginDraggingSession: (NSView, [NSDraggingItem], NSEvent, NSDraggingSource, Bool) -> Bool = {
         view, items, event, source, slidesBack in
@@ -237,8 +237,9 @@ extension TerminalWindowController: NSDraggingSource {
     }
 
     /// BEGIN_PANE_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
-    /// NSApp.currentEvent 就是这次拖动。拖动图像的中心在指针下面。拖动会话开了就返回，拖动在之后的
-    /// 事件里进行。拖动期间 Runtime 留着自己：AppKit 没说会不会留着来源，而拖动途中窗口可能关掉
+    /// NSApp.currentEvent 就是这次拖动。指针落在拖动图像的顶边中间（paneAnchor）。取消、松在不收的
+    /// 地方时图像不滑回起点（kelp.h）：pane 本来就没动，Rust 当场画出原样。拖动会话开了就返回，拖动
+    /// 在之后的事件里进行。拖动期间 Runtime 留着自己：AppKit 没说会不会留着来源，而拖动途中窗口可能关掉
     /// （别的 pane 退出了，被拖的 pane 成了 tab 里唯一的一个，整个 tab 挪走，窗口空了）。开不了会话
     /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果回调里调。
     func beginPaneDrag(_ drag: PaneDrag) {
@@ -249,7 +250,7 @@ extension TerminalWindowController: NSDraggingSource {
         }
         let image = drag.image(scale: window.backingScaleFactor)
         let dragImage = DragImage(image: image, anchor: DragImage.paneAnchor)
-        if beginSession(.pane(drag.pane), dragImage, event: event, slidesBack: true) {
+        if beginSession(.pane(drag.pane), dragImage, event: event, slidesBack: false) {
             runtime?.dragSource = self
         } else {
             dragEnd()

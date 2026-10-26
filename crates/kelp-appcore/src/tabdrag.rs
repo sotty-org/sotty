@@ -370,9 +370,8 @@ fn shift(layout: &Layout, rects: &TabRects, by: f32) -> TabRects {
     let m = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
     TabRects {
         tab: m(rects.tab),
-        icon: m(rects.icon),
         title: m(rects.title),
-        close: m(rects.close),
+        slot: m(rects.slot),
     }
 }
 
@@ -425,8 +424,8 @@ mod tests {
         assert_eq!(a.tabs[4].tab.x, 400.0);
         assert_eq!(a.tabs[1].tab.x, 260.0);
         assert_eq!(
-            a.tabs[1].close.x - a.tabs[1].tab.x,
-            l.tabs[1].close.x - l.tabs[1].tab.x
+            a.tabs[1].slot.x - a.tabs[1].tab.x,
+            l.tabs[1].slot.x - l.tabs[1].tab.x
         );
         assert_eq!(d.release(&l), Release::Move { from: 1, to: 3 });
     }

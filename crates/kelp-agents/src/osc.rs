@@ -29,7 +29,8 @@ pub fn interpret(change: &StatusChange) -> Option<OscOutcome> {
         StatusChange::Set(status) if status.id.is_empty() => Some(OscOutcome {
             state: Some(state(status.state, status.kind)),
             agent: status.app.as_deref().map(AgentKind::from_app),
-            detail: status.msg.clone().or_else(|| status.title.clone()),
+            // title 是会话名，不是说明：只报 title 的程序，tab 上不出第二行（kelp-10 10-26 定）。
+            detail: status.msg.clone(),
         }),
         StatusChange::Removed { id } if id.is_empty() => Some(cleared()),
         StatusChange::Cleared => Some(cleared()),
@@ -99,6 +100,29 @@ mod tests {
         );
         assert_eq!(got.agent, Some(AgentKind::Claude));
         assert_eq!(got.detail.as_deref(), Some("approve Bash: python3 x.py"));
+    }
+
+    /// 第二行只写 msg。title 是会话名，有 msg 时不顶替，没有 msg 时也不顶上去。
+    #[test]
+    fn the_title_is_not_a_message() {
+        let with = |title: Option<&str>, msg: Option<&str>| {
+            interpret(&StatusChange::Set(ProgramStatus {
+                id: String::new(),
+                state: WireState::Done,
+                kind: None,
+                progress: None,
+                app: Some("grok-build".into()),
+                title: title.map(Into::into),
+                msg: msg.map(Into::into),
+            }))
+            .unwrap()
+            .detail
+        };
+        assert_eq!(with(Some("Fix the parser"), None), None);
+        assert_eq!(
+            with(Some("Fix the parser"), Some("Tests pass")).as_deref(),
+            Some("Tests pass")
+        );
     }
 
     #[test]

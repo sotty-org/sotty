@@ -40,6 +40,9 @@
  * 的返回值从格子号改成 KELP_DROP_ACCEPT 等标志位；kelp_pane_drag_s、kelp_tab_drag_s 在末尾加了缩略图
  * （size 56 变成 80）；BEGIN_PANE_DRAG 从"在抓手上按下"改成"拖出窗口"才发；加了效果 DRAG_IMAGE（34）和
  * kelp_drag_image_s。
+ *
+ * ABI 21（阶段 B1c）只改了行为，布局都没变：BEGIN_PANE_DRAG 改成在抓手上按下、拖过 4 pt 就发，
+ * 窗口里重排 pane 也走系统的拖动会话；pane 的会话松在不收的地方时图像不滑回去，和 tab 一样。
  */
 
 #ifndef KELP_H
@@ -53,7 +56,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 20
+#define KELP_ABI_VERSION 21
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -169,7 +172,8 @@ typedef enum {
      * 到焦点或者鼠标按下。
      * winit 前端的 ime_suppressed 不一样：它从取消一直挡到 winit 发 Ime::Disabled。 */
     KELP_EFFECT_IME_CANCEL = 17,
-    /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。 */
+    /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。可能带 agent 给的
+     * 说明（见 TABS_CHANGED 的 detail），不要写进日志。 */
     KELP_EFFECT_SET_TOOLTIP = 18,
     /* 窗口：在标题栏的拖动区按下了。要在这次 mouseDown 的处理里同步做
      * （performWindowDragWithEvent: 或按系统设置缩放）。 */
@@ -208,14 +212,20 @@ typedef enum {
      * tab 变化、点通知时找 tab。data.string：UTF-8 的 JSON，只在这次回调期间有效：
      *   {"active": 5 或 null,
      *    "tabs": [{"id": 5, "title": "zsh", "status": "working" 或 null,
-     *              "tooltip": "Working\nPermissions bypassed" 或 null, "exited": false}, …]}
+     *              "tooltip": "Working\nPermissions bypassed" 或 null,
+     *              "detail": "Run /login to authenticate" 或 null, "exited": false}, …]}
      * id 是 tab 的编号（uint64），之后的 kelp_tab_* 都按它。active 是活动 tab，没有 tab 时是
      * null。title 已经去掉了 agent 的状态字形，原样显示；可能带路径、主机名，不要写进日志。
      * status：null 不显示图标，"working" spinner（开了 Reduce Motion 换成静态图标），"blocked"
      * 强调色的圆点，"done" 中性色的圆点，"done_seen" 淡色的勾，"error" 叹号三角；不认识的值
-     * 当 null。tooltip 是状态图标上的（只在图标上），可能两行，status 为 null 时也是 null；
-     * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。exited：所有
-     * pane 都退出了，标题用淡色。
+     * 当 null。tooltip 是状态的说明（Rust 画的 tab 上，指针停在 tab 上、右边那一格以外时显示），
+     * 可能两行，status 为 null 时也是 null；
+     * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。detail 是 agent
+     * 给的说明（OSC 7501 的 msg 等），清理过的一行字，最多 120 个字符，是程序给的原文，不翻译；
+     * status 为 null 或 "working" 时是 null。tooltip 不带它：Rust 画的 tooltip 在状态那一行后面
+     * 另起一行显示它；无障碍放进 tab 元素的 help，不放进 label，也不播报（A2b）。detail 和 title
+     * 一样可能带路径、命令行、主机名，不要写进日志。旧版的 Rust 不发这个键：没有这个键时当
+     * null（decodeIfPresent）。exited：所有 pane 都退出了，标题用淡色。
      * 整份替换 Swift 的模型，按 id 对比。每次派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用
      * 最多发一次。拖 tab（BEGIN_TAB_DRAG）期间被拖的 tab 原位收起（窗口里只有它一个时画淡），列表
      * 没变，不因此发；源窗口切到相邻的 tab、拖完切回来时活动 tab 变了，照常发。 */
@@ -227,20 +237,20 @@ typedef enum {
      * run loop 再建。29 原来留给 4a-6 的 BEGIN_PANE_DRAG，它还没合进来，先给了 NEW_WINDOW
      * （kelp-f6 定），BEGIN_PANE_DRAG 用下一个空号。 */
     KELP_EFFECT_NEW_WINDOW = 29,
-    /* 窗口：pane 被拖出了窗口，要开系统的拖动会话（拖到别的窗口）。data.pane_drag 是指针
-     * （见 kelp_pane_drag_s），它指的结构、title 和 thumb 只在这次回调期间有效。
-     * 拖 pane 从 pane 的抓手开始。抓手由 Rust 画在 pane 里，只在看得到两个以上 pane 时显示：放大
-     * （zoom）时只看得到一个，没有别的 pane 可拆，不显示。左键在抓手上按下（Ctrl+点击是右键，不算）、
-     * 拖过 4 pt 以后，先在窗口里由 Rust 处理，经 kelp_window_mouse_*，Swift 什么也不用做：同一个
-     * tab 里重排 pane，拖到自己窗口的 tab 条上拆成新 tab，Esc 取消。指针越过 view 的边超过 24 pt 时
-     * （和拖 tab 用同一个距离；不到 24 pt 的过冲还算在窗口里），在那次 kelp_window_mouse_move 里同步
-     * 发这个效果，每次按下最多发一次；没按着键的移动、按着别的键的拖动都不发。Swift 当场用这次
-     * leftMouseDragged 调 beginDraggingSession。发出时 Rust 结束窗口里的拖动、清掉预览，pane 留在
-     * 原位，直到会话结束。之后的落点见"tab 和 pane 的拖放"一节；会话结束时
-     * 源窗口调 kelp_window_drag_end。Swift 不开会话（窗口没显示时的测试缝、当前事件不是这个窗口的
-     * leftMouseDragged）也合法：就在这次效果回调里调 kelp_window_drag_end。
+    /* 窗口：开始拖 pane，要开系统的拖动会话。data.pane_drag 是指针（见 kelp_pane_drag_s），它指的
+     * 结构、title 和 thumb 只在这次回调期间有效。
+     * 拖 pane 从 pane 的抓手开始：Rust 画在 pane 顶边中间的三个点，看得到两个以上 pane 时显示；放大
+     * （zoom）着、只有一个 pane 时不显示。左键在抓手上按下（Ctrl+点击是右键，不算）、拖过 4 pt 时，
+     * 在那次 kelp_window_mouse_move 里同步发这个效果，每次按下最多发一次；没按着键的移动、按着别的键
+     * 的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。之后同一个 tab 里重排
+     * pane、拖到自己窗口的 tab 条上、拖到别的窗口，都是这一个会话，落点见"tab 和 pane 的拖放"一节；
+     * Esc 归会话管。pane 留在原位，直到 kelp_window_drop_perform 挪走它。会话取消、松在不收的地方
+     * （包括所有终端窗口外面）时什么也不做，图像不滑回去（animatesToStartingPositionsOnCancelOrFail
+     * 设成 false，和 tab 一样）。会话结束时源窗口调 kelp_window_drag_end。Swift 不开会话（窗口没
+     * 显示时的测试缝、当前事件不是这个窗口的 leftMouseDragged）也合法：就在这次效果回调里调
+     * kelp_window_drag_end。没拖过 4 pt 就松开什么也不做。
      * 从在抓手上按下起，Rust 不开始选区、不报给程序、不切焦点，打断连击计数（和在标题栏上按下
-     * 一样）。 */
+     * 一样）。pane 右上角的放大、关闭按钮也由 Rust 画、经 kelp_window_mouse_* 处理，Swift 不管。 */
     KELP_EFFECT_BEGIN_PANE_DRAG = 30,
     /* 窗口：agent 要用户处理（blocked）或者做完了（done），发一条系统通知。data.agent_notify
      * （见 kelp_agent_notify_s）。什么时候发由 Rust 判断（appcore 的 attention.rs），Swift 不再判断：
@@ -842,8 +852,8 @@ bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *te
  *   performDragOperation：kelp_window_drop_perform，原样返回它的结果。
  * 源窗口这一侧：draggingSession(_:endedAt:operation:) 里调 kelp_window_drag_end，所有结局都调。会话的
  * animatesToDestination 关掉：松手时 Rust 当场画出结果，不要图像飞过去的动画。
- * 窗口里的拖动（tab 条里排序、同一个 tab 里重排 pane、pane 拖到自己窗口的 tab 条上）不开会话，
- * 全由 kelp_window_mouse_* 处理。
+ * 窗口里的拖动只有 tab 条里排序不开会话，由 kelp_window_mouse_* 处理。拖 pane 从一开始就是会话，
+ * 源窗口自己也是目标窗口（同一个 tab 里重排 pane、拖到自己的 tab 条上）。
  */
 #define KELP_DROP_TAB 0  /* 拖的是 BEGIN_TAB_DRAG 的 tab */
 #define KELP_DROP_PANE 1 /* 拖的是 BEGIN_PANE_DRAG 的 pane */

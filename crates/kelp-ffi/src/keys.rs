@@ -83,6 +83,12 @@ pub fn key_input(p: &Parts<'_>) -> Option<KeyInput> {
     })
 }
 
+/// 这次按键要不要交给 Session。组字期间的按下交给输入法，不给终端，也不查快捷键：拼音候选窗
+/// 开着时按 ⌥← 不能发 ESC b。松开照常（Session 只给发过按下的键发松开）。
+pub fn reaches_session(action: u8, composing: bool) -> bool {
+    !composing || action == abi::ACTION_RELEASE
+}
+
 pub fn modifiers(bits: u32) -> Modifiers {
     let mut out = Modifiers::empty();
     out.set(Modifiers::SHIFT, bits & abi::MOD_SHIFT != 0);
@@ -277,6 +283,42 @@ mod tests {
             unshifted_codepoint: unshifted.into(),
             ..Parts::default()
         }
+    }
+
+    /// macOS 的文字编辑键：Swift 交来的 keyCode 和修饰键查得到命令表里的那一行。
+    #[test]
+    fn text_editing_keys_reach_their_commands() {
+        use kelp_appcore::commands::{self, Action, Platform, TextEdit};
+        for (keycode, mods, edit) in [
+            (0x7b, abi::MOD_SUPER, TextEdit::LineStart),
+            (0x7c, abi::MOD_SUPER, TextEdit::LineEnd),
+            (0x33, abi::MOD_SUPER, TextEdit::DeleteToLineStart),
+            (0x7b, abi::MOD_ALT, TextEdit::WordBack),
+            (0x7c, abi::MOD_ALT, TextEdit::WordForward),
+        ] {
+            let input = key_input(&Parts {
+                action: abi::ACTION_PRESS,
+                mods,
+                keycode,
+                ..Parts::default()
+            })
+            .unwrap();
+            assert_eq!(
+                commands::lookup(Platform::Mac, &input.event.logical, input.mods),
+                Some(Action::TextEdit(edit)),
+                "{keycode:#x}"
+            );
+        }
+    }
+
+    /// 组字中的按下、重复不交给 Session（不查快捷键、不给终端），松开照常。
+    #[test]
+    fn keys_while_composing_stay_with_the_input_method() {
+        for action in [abi::ACTION_PRESS, abi::ACTION_REPEAT] {
+            assert!(!reaches_session(action, true), "{action}");
+            assert!(reaches_session(action, false), "{action}");
+        }
+        assert!(reaches_session(abi::ACTION_RELEASE, true));
     }
 
     #[test]

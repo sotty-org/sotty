@@ -24,6 +24,8 @@ pub enum Call {
     DefaultCursorShape(CursorShape),
     /// `encode_focus`：app 要给程序报焦点（程序没开 1004 时真内核什么也不编码）。
     Focus(bool),
+    /// `encode_text`：原样发给程序的文字（输入法提交、macOS 的文字编辑键）。
+    Text(String),
 }
 
 #[derive(Default)]
@@ -86,6 +88,7 @@ impl TerminalCore for FakeCore {
     }
 
     fn encode_text(&self, text: &str, out: &mut Vec<u8>) -> bool {
+        self.calls.lock().unwrap().push(Call::Text(text.to_owned()));
         out.extend_from_slice(text.as_bytes());
         true
     }

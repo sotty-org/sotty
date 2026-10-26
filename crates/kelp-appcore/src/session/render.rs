@@ -149,7 +149,6 @@ impl Session {
             && let Some(ws) = self.windows.get(win)
             && let Some(w) = ws.view.as_ref()
         {
-            let model = self.tab_bar_model(ws);
             let torn = self.torn_tab(ws);
             let layout = ws.arranged_tab_layout(w, torn);
             let arrangement = ws.arrangement(torn);
@@ -162,23 +161,28 @@ impl Session {
                 .iter()
                 .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
             let animate = !self.reduce_motion;
-            let mut sliding = false;
-            if let Some(ws) = self.windows.get_mut(win)
-                && let Some(w) = ws.view.as_mut()
-            {
-                // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。
-                let drawn = ws.tab_slide.frame(
+            let dragging = ws.dragged_tab();
+            // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建模型：
+            // 模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
+            let drawn = self.windows.get_mut(win).map(|ws| {
+                ws.tab_slide.frame(
                     arrangement,
                     &ids,
                     &layout,
-                    model.dragging,
+                    dragging,
                     animate,
                     Instant::now(),
-                );
+                )
+            });
+            let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
+            let mut sliding = false;
+            if let (Some(drawn), Some(model)) = (drawn, model)
+                && let Some(w) = self.windows.view_mut(win)
+            {
                 tabbar::build(&mut w.tab_ui, &model, &drawn, &key.colors);
                 w.chrome_rect = tabbar::canvas(&drawn);
                 w.tab_bar = Some(key);
-                sliding = ws.tab_slide.moving();
+                sliding = model.sliding;
             }
             if sliding {
                 self.redraw(win);
@@ -187,6 +191,7 @@ impl Session {
                 self.commit_renames(win);
             }
         }
+        let zoomed = self.active_zoomed(win);
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -327,20 +332,19 @@ impl Session {
             crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
             // 画在网格之上。
             frame.ui(&mut w.scroll_ui);
-            let handle = ws
-                .handle
-                .and_then(|(id, hot)| Some((w.split_layout.rect_of(id)?, hot)));
-            crate::pane_handle::build(
-                &mut w.handle_ui,
-                handle.map(|(rect, _)| rect),
-                handle.is_some_and(|(_, hot)| hot),
-                &colors,
-            );
+            let shown = ws.handle.and_then(|(id, hot)| {
+                Some(crate::pane_handle::Shown {
+                    pane: w.split_layout.rect_of(id)?,
+                    zoomed,
+                    hot,
+                })
+            });
+            crate::pane_handle::build(&mut w.handle_ui, shown, &colors);
             frame.ui(&mut w.handle_ui);
             // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
             let drop = match ws.drop_hint.map(|h| h.mark) {
                 Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
-                    let swap_with = match (zone, dragged_in(ws.pane_drag, self.system_drag)) {
+                    let swap_with = match (zone, self.system_drag.map(|d| d.item)) {
                         (crate::drop_zone::Zone::Center, Some(Dragged::Pane(pane))) => {
                             w.split_layout.rect_of(pane)
                         }

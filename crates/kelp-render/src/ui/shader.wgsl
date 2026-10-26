@@ -46,6 +46,8 @@ const CHECK: u32 = 10u;
 const EXPAND: u32 = 11u;
 const COLLAPSE: u32 = 12u;
 const TAU: f32 = 6.2831853;
+// spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
+const SPOKES: f32 = 8.0;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, inst: InstanceIn) -> VsOut {
@@ -133,19 +135,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return premul(in.color, cov(length(q) - m));
     }
     if (kind == SPINNER) {
-        let r = m - sw * 0.5;
-        let start = in.params.z * TAU;
-        let a = atan2(q.y, q.x);
-        let t = fract((a - start) / TAU);
-        var d: f32;
-        if (t <= 0.75) {
-            d = abs(length(q) - r) - sw * 0.5;
-        } else {
-            let e1 = r * vec2<f32>(cos(start), sin(start));
-            let e2 = r * vec2<f32>(cos(start + 0.75 * TAU), sin(start + 0.75 * TAU));
-            d = min(length(q - e1), length(q - e2)) - sw * 0.5;
-        }
-        return premul(in.color, cov(d));
+        // 8 根辐条，从 12 点方向起顺时针编号（y 向下）。相位每走 1/8，最亮的那根往前挪一格，
+        // 往回数第 k 根的不透明度乘 1 - 0.8 k / 8。只算按角度离像素最近的那一根：辐条一样长、
+        // 都朝着圆心，相邻两根在角平分线上距离相等，覆盖率是连续的。
+        let step = TAU / SPOKES;
+        let i = round((atan2(q.y, q.x) + TAU * 0.25) / step);
+        let dir = vec2<f32>(sin(i * step), -cos(i * step));
+        let d = sd_segment(q, dir * m * 0.42, dir * (m - sw * 0.5)) - sw * 0.5;
+        let head = round(in.params.z * SPOKES);
+        let age = (head - i) - SPOKES * floor((head - i) / SPOKES);
+        return premul(in.color, cov(d) * (1.0 - 0.8 * age / SPOKES));
     }
     if (kind == WARNING) {
         // 实心三角（尖朝上，y 向下），叹号挖空

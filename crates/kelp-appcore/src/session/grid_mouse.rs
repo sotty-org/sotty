@@ -255,9 +255,8 @@ impl Session {
         ws.autoscroll_at = None;
         ws.scrollbar.drag = None;
         ws.focus_click = false;
-        // 窗口里拖着的 pane 也是这次按下的手势。
-        if ws.pane_drag.take().is_some() {
-            self.drop_exit(win);
+        // 按着 pane 顶边的控件也是这次按下的手势。
+        if ws.handle_press.take().is_some() {
             self.sync_thumbnail();
         }
         self.end_split_drag(win);
@@ -418,7 +417,7 @@ impl Session {
         self.end_sidebar_drag(win, true);
         self.end_split_drag(win);
         self.end_tab_drag(win);
-        self.end_pane_drag(win);
+        self.end_pane_press(win);
         // 记的是 TabId 不是下标：按下和松开之间 tab 列表可能变了（比如别的 tab 退出关掉了），
         // 下标会指到另一个 tab 上。
         let pointer = self.windows.get(win).and_then(|w| w.pointer);

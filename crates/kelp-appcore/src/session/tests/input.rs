@@ -902,3 +902,165 @@ fn a_closing_window_takes_only_app_commands() {
     h.app.perform(WIN, Action::ToggleSidebar);
     assert_eq!(collapsed(&h.app, WIN), !win);
 }
+
+/// 带修饰键的方向键、退格：Swift 给这类键的 text 是 None。
+fn chord_key(key: kelp_core::NamedKey, mods: kelp_core::Modifiers) -> KeyInput {
+    let mut input = plain_key('x');
+    input.event.logical = kelp_core::Key::Named(key);
+    input.event.unmodified = input.event.logical;
+    input.event.mods = mods;
+    input.mods = mods;
+    input
+}
+
+/// 内核收到的原样文字和按键（拿走，下次从头数）。
+#[cfg(unix)]
+fn typed(fake: &FakeTab) -> (Vec<String>, usize) {
+    use crate::fake_core::Call;
+    let calls = std::mem::take(&mut *fake.calls.lock().unwrap());
+    let texts = calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Text(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    let keys = calls.iter().filter(|c| matches!(c, Call::Key(_))).count();
+    (texts, keys)
+}
+
+/// macOS 的文字编辑键：发 shell 认得的字节，不经过内核的键盘编码（所以开着 kitty 键盘协议也
+/// 一样）；按住时跟着重复。`[keyboard] macos_text_editing = false` 以后交给内核编码。
+#[test]
+#[cfg(target_os = "macos")]
+fn text_editing_keys_type_shell_bytes() {
+    use kelp_core::Modifiers as M;
+    use kelp_core::NamedKey::{ArrowLeft, ArrowRight, Backspace};
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+    for (key, mods, bytes) in [
+        (ArrowLeft, M::SUPER, "\x01"),
+        (ArrowRight, M::SUPER, "\x05"),
+        (Backspace, M::SUPER, "\x15"),
+        (ArrowLeft, M::ALT, "\x1bb"),
+        (ArrowRight, M::ALT, "\x1bf"),
+    ] {
+        app.handle_key(WIN, chord_key(key, mods));
+        let mut held = chord_key(key, mods);
+        held.event.state = KeyState::Repeat;
+        app.handle_key(WIN, held);
+        assert_eq!(
+            typed(&fake),
+            (vec![bytes.to_owned(); 2], 0),
+            "{key:?} {mods:?}"
+        );
+    }
+    app.config.keyboard.macos_text_editing = false;
+    app.handle_key(WIN, chord_key(ArrowLeft, M::SUPER));
+    app.handle_key(WIN, chord_key(ArrowRight, M::ALT));
+    assert_eq!(typed(&fake), (Vec::new(), 2), "encoded by the core");
+}
+
+/// 输入法上屏、文字编辑键发出字节以后都要重画一帧：滚回底部、光标重新开始闪都要画出来。
+/// 两条路都经过 `type_text`。
+#[test]
+#[cfg(target_os = "macos")]
+fn committed_text_and_text_edits_redraw() {
+    use super::events::take_frames;
+    use kelp_core::Modifiers as M;
+    use kelp_core::NamedKey::ArrowLeft;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    take_frames(&h.app);
+    h.app.handle_key(WIN, chord_key(ArrowLeft, M::SUPER));
+    assert_eq!(typed(&fake).0, ["\x01"]);
+    assert_eq!(take_frames(&h.app), [WIN], "a text edit");
+    h.app.render(WIN);
+    take_frames(&h.app);
+    h.app.ime_commit(WIN, "你");
+    assert_eq!(typed(&fake).0, ["你"]);
+    assert_eq!(take_frames(&h.app), [WIN], "an IME commit");
+}
+
+/// 只绑单个修饰键：⌘⌥← 照旧切到左边的 pane，什么也不发。
+#[test]
+#[cfg(target_os = "macos")]
+fn command_option_left_still_selects_the_left_pane() {
+    use kelp_core::Modifiers as M;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let left = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let right = split_fake(&mut h.app, left.tab, "exec sleep 30");
+    assert_eq!(h.app.panes.focused_id(left.tab), Some(right.pane));
+    h.app.handle_key(
+        WIN,
+        chord_key(kelp_core::NamedKey::ArrowLeft, M::SUPER | M::ALT),
+    );
+    assert_eq!(h.app.panes.focused_id(left.tab), Some(left.pane));
+    assert_eq!(typed(&left), (Vec::new(), 0));
+    assert_eq!(typed(&right), (Vec::new(), 0));
+}
+
+/// 子进程退出了的 pane：不发，也不关 pane（和别的带修饰键的按键一样）。
+#[test]
+#[cfg(target_os = "macos")]
+fn text_editing_keys_do_nothing_in_an_exited_pane() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let fake = open_fake_tab(&mut app, "exec sleep 30", None);
+    app.main_message(MainMsg::ChildExit(fake.pane, None));
+    typed(&fake);
+    app.handle_key(
+        WIN,
+        chord_key(kelp_core::NamedKey::ArrowLeft, kelp_core::Modifiers::SUPER),
+    );
+    assert!(app.panes.get(fake.pane).is_some());
+    assert_eq!(typed(&fake), (Vec::new(), 0));
+}
+
+/// 端到端，内核是真的 kelp-vt：程序开着 kitty 键盘协议（`CSI > 1 u`）时，文字编辑键照样发
+/// ^A ^E ^U ESC-b ESC-f，不按协议编码。关掉 `macos_text_editing` 以后按协议编码：⌘⌫ 变成
+/// `CSI 127;9u`，这也说明协议确实开着。程序在 raw 模式下把收到的字节原样写进文件。
+#[test]
+#[cfg(target_os = "macos")]
+fn text_editing_keys_skip_the_kitty_protocol() {
+    use kelp_core::Modifiers as M;
+    use kelp_core::NamedKey::{ArrowLeft, ArrowRight, Backspace};
+    let want = b"\x01\x05\x15\x1bb\x1bf\x1b[127;9u";
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("typed");
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let script = format!(
+        r"stty raw -echo; printf '\033[>1u\033]0;ready\007'; dd bs=1 count={} of='{}' 2>/dev/null; exec sleep 30",
+        want.len(),
+        out.display()
+    );
+    let tab = super::events::open_vt_tab(&mut app, &script);
+    wait_until("the program to turn on the kitty protocol", || {
+        app.panes
+            .focused(tab)
+            .is_some_and(|p| p.core().lock().title() == "ready")
+    });
+    for (key, mods) in [
+        (ArrowLeft, M::SUPER),
+        (ArrowRight, M::SUPER),
+        (Backspace, M::SUPER),
+        (ArrowLeft, M::ALT),
+        (ArrowRight, M::ALT),
+    ] {
+        app.handle_key(WIN, chord_key(key, mods));
+    }
+    app.config.keyboard.macos_text_editing = false;
+    app.handle_key(WIN, chord_key(Backspace, M::SUPER));
+    wait_until("the program to read every byte", || {
+        std::fs::metadata(&out).is_ok_and(|m| m.len() >= want.len() as u64)
+    });
+    assert_eq!(
+        std::fs::read(&out).unwrap().escape_ascii().to_string(),
+        want.escape_ascii().to_string()
+    );
+}

@@ -55,6 +55,29 @@ fn the_tab_menu_acts_on_the_clicked_tab() {
     }
 }
 
+/// 终端区右键菜单的命令项：两个 Split 分别往右、往下分；链接两项和 tab 菜单的项不是命令。
+#[test]
+fn the_grid_menu_maps_items_to_commands() {
+    for (item, action) in [
+        (Item::Copy, Action::Copy),
+        (Item::Paste, Action::Paste),
+        (Item::SelectAll, Action::SelectAll),
+        (Item::SplitRight, Action::Split(SplitDir::Right)),
+        (Item::SplitDown, Action::Split(SplitDir::Down)),
+        (Item::MovePaneToNewTab, Action::MovePaneToNewTab),
+    ] {
+        assert_eq!(grid_menu_action(item), Some(action), "{item:?}");
+    }
+    for other in [
+        Item::OpenLink,
+        Item::CopyLink,
+        Item::CloseTab,
+        Item::MoveTabsTop,
+    ] {
+        assert_eq!(grid_menu_action(other), None, "{other:?}");
+    }
+}
+
 #[test]
 fn web_links_with_userinfo_need_confirmation() {
     assert_eq!(
@@ -197,7 +220,7 @@ fn renaming_a_background_or_scrolled_tab() {
     let first = |app: &Session| {
         let w = app.windows.view(WIN).unwrap();
         let l = ws(app).tab_layout(w);
-        (l.area, l.tabs[0].title_for(true))
+        (l.area, l.tabs[0].title)
     };
     let (area, title) = first(&h.app);
     assert!(!visible_in(area, title), "the first tab is scrolled away");

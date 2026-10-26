@@ -812,8 +812,8 @@ Swift 调进 Rust 的其他入口：
 **第 2 步：拖动**（ABI 19；Rust 是 kelp-d9 的 dev/kelp-step2，Swift 是 kelp-e2 的 dev/kelp-step2-swift，两支一起合。阶段 A 让出一格、源 tab 收起，不改 ABI；阶段 B1 改成 ABI 20：落点交给 Rust、tab 和 pane 能分屏进 pane、缩略图，Rust 是 dev/kelp-drag-b1，Swift 是 dev/kelp-drag-b1-swift）。规则以 `kelp.h` 的"tab 和 pane 的拖放"一节为准：
 
 - 源窗口：
-  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，或者沿 tab 条的方向越过 view 的边超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的是 true）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
-  - pane 从顶边中间的抓手（看得到两个以上 pane 时 Rust 画）开始拖。窗口里的重排、拖到自己的 tab 条上拆成新 tab 都由 Rust 经 `kelp_window_mouse_*` 处理，Swift 不管；指针越过 view 的边超过 24 pt 时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_PANE_DRAG`，Swift 用这次 leftMouseDragged 开会话（`PaneDrag.swift` 的 `beginPaneDrag`）。
+  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，或者沿 tab 条的方向越过 view 的边超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的也是）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
+  - pane 从顶边中间的抓手（三个点，看得到两个以上 pane 时 Rust 画）开始拖（ABI 21，阶段 B1c）。在抓手上按下、拖过 4 pt 时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_PANE_DRAG`，Swift 用这次 leftMouseDragged 开会话（`PaneDrag.swift` 的 `beginPaneDrag`）。之后同一个 tab 里重排、拖到自己或别的窗口的 tab 条上都是这一个会话，源窗口自己的 view 也是目标；Esc 由会话取消。会话取消、松在不收的地方时图像不滑回起点，和 tab 一样：pane 本来就没动，Rust 当场画出原样。
   - 拖动图像（`DragImage`）：效果里带了缩略图（`thumb`，RGBA8、不透明、sRGB，和窗口 layer 同一个颜色空间）时拷成 CGImage，按 backingScale 换成 pt，裁圆角、描边；`thumb` 是 NULL（还没画好、GPU 丢了；Rust 不为它等）时先用标题图。锚点（kelp-10 定）：指针落在图像里的比例位置和它在被拖的 tab 里的一样，pane 是顶边中间（抓手的位置），缩略图、标题图、中途换图都按这一条，换图只变大小、不跳开（规则写在 `Drop.swift`）。开了会话就把拖的是什么、图像和锚点、会话本身记在源窗口（`dragItem`、`dragImage`、`dragSession`），会话结束时清掉。
   - 中途换图（`DRAG_IMAGE`，ABI 20 里补的效果 34）：缩略图画好了 Rust 在某次 `kelp_app_tick` 里发给源窗口，kind、id 对不上正在拖的、会话已经结束时不管。源窗口换掉记下的图像，再用 `NSDraggingSession.enumerateDraggingItems` 换会话那层的图像（目标改的图像离开时换回的是这一层）。哪个窗口正藏着图像时只记成待换，等那个窗口放回图像或者指针离开它时再换（`flushSessionImage`），免得改了会话那层把藏着的图露出来【待验证：真会话里目标层盖着时改会话层会不会露出来】。
   - 开不了会话（窗口没显示，测试里都是；当前事件不是这个窗口的那次拖动）时，Swift 就在效果回调里调 `kelp_window_drag_end`：被拖的 tab 回到原位，Rust 忘掉在拖什么。
@@ -1514,7 +1514,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 拖窗口：在 tab 条的空白处（最后一格右边）按下拖动，窗口跟着走，从按下的那一点开始、不跳。侧栏在左时拖侧栏顶上红绿灯旁边的空白处，一样。点一下不拖：窗口不动。
   - 双击：在 tab 条的空白处双击，照你现在"连按窗口标题栏"的系统设置（系统设置 → 桌面与程序坞）缩放或最小化，设成"不执行任何操作"时什么也不做。只验现在这一种，不用去改设置；三种设置的分支由 `TitlebarTests` 测。双击 tab 本身是改名，不缩放。
   - 双击改名：双击一个 tab，标题上出现输入框，文字全选；打字回车提交，Esc 取消，点终端区域提交。改名的细节见下面"就地改名（第四组）"。
-  - tooltip：在一个 tab 里跑 `claude`，指针停在 tab 的状态图标上，出现状态的说明（例如 "Waiting for you"），移开就消失；停在标题、× 和终端区上不出现。侧栏在左时停在侧栏开关上，出现 "Hide Sidebar"（收起时 "Show Sidebar"）。Rust 只在这两处给 tooltip（`tabbar.rs` 的 `tooltip_at`）。
+  - tooltip：在一个 tab 里跑 `claude`，指针停在 tab 的标题上，出现状态的说明（例如 "Waiting for you"），移开就消失；停在 tab 右边那一格（悬停时是 ×）上出现 "Close Tab"；停在终端区上不出现（2026-10-26 改，kelp-app.md §6.4）。侧栏在左时停在侧栏开关上，出现 "Hide Sidebar"（收起时 "Show Sidebar"）。Rust 只在这几处给 tooltip（`tabbar.rs` 的 `tooltip_at`）。
   - 右键菜单：在一个 tab 上右键，菜单左上角在指针处，有 Rename Tab、Close Tab 等，作用于点的那个 tab（不一定是活动 tab）；在 tab 条空白处右键，弹出 tab 条的菜单；侧栏在左时在一行上、在列表下面的空白处各右键一次。Ctrl+点击 tab 和右键一样，不拖窗口。
   - 侧栏宽度：tab 放到左边，拖侧栏的右边缘改宽度，松手后退出再打开 Kelp，宽度保持。往左拖到 160 以下：侧栏停在 160 不再变窄；指针过了 120 以后，侧栏边缘只跟着走过界距离的 0.3 倍（阻尼，提示松手会收起），这时松手侧栏有动画地收起；拖回 120 以右再松手，不收起，停在 160（`chrome.rs` 的 `MIN_SIDEBAR`、`COLLAPSE_BELOW`、`COLLAPSE_DAMPING`）。收起以后退出再打开，还是收起的；菜单的 Show Sidebar 展开，宽度是收起前的。
   - tab 拖动排序：开 3 个 tab，把第一个拖到最后一个后面再松手：拖动时 tab 跟着指针走，别的 tab 让开，松手后顺序变了，被拖的还是活动 tab，键盘在它里面。拖到一半按 Esc：回到原位。侧栏在左时上下拖一行，一样。
