@@ -191,6 +191,19 @@ pub enum WindowEffect {
         kind: Notice,
         title: String,
     },
+    /// 显示查找栏，或者换掉显示着的查找栏的文字（kelp.h 的 FIND_SHOW）。`focus`：输入框设成
+    /// first responder 并全选；否则只换文字。查询串可能是密码，Debug 只给字节数。
+    FindShow {
+        query: String,
+        case_sensitive: bool,
+        focus: bool,
+    },
+    /// 收起查找栏，焦点还给终端 view（FIND_HIDE）。
+    FindHide,
+    /// 查找的进度（FIND_STATUS）。
+    FindStatus(crate::find::Status),
+    /// 查找栏可以放的区域（FIND_FRAME），逻辑 pt，view 左上角原点。
+    FindFrame(Rect),
     /// 关掉这个窗口：tab 已经关好，该问的也问过了。前端关窗，再
     /// [`crate::session::Session::detach_window`]。关最后一个窗口时发的是 [`AppEffect::Quit`]。
     Close,
@@ -316,6 +329,19 @@ impl std::fmt::Debug for WindowEffect {
             Self::SetTooltip(Some(text)) => write!(f, "SetTooltip({} bytes)", text.len()),
             Self::SetTooltip(None) => f.write_str("SetTooltip(None)"),
             Self::TitlebarPress => f.write_str("TitlebarPress"),
+            Self::FindShow {
+                query,
+                case_sensitive,
+                focus,
+            } => f
+                .debug_struct("FindShow")
+                .field("query", &format_args!("<{} bytes>", query.len()))
+                .field("case_sensitive", case_sensitive)
+                .field("focus", focus)
+                .finish(),
+            Self::FindHide => f.write_str("FindHide"),
+            Self::FindStatus(status) => f.debug_tuple("FindStatus").field(status).finish(),
+            Self::FindFrame(rect) => f.debug_tuple("FindFrame").field(rect).finish(),
             Self::Close => f.write_str("Close"),
             Self::PopupMenu { items, at, facts } => f
                 .debug_struct("PopupMenu")

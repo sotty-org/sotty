@@ -191,7 +191,7 @@ impl Session {
             .filter(|h| matches!(h.mark, DropMark::Gap(_)))?;
         let slot = ws.tab_drop_slot(self.torn_tab(ws))?;
         let now = Instant::now();
-        let item = match dragged_in(ws.pane_drag, self.system_drag)? {
+        let item = match self.system_drag?.item {
             Dragged::Tab(tab) => self.tab_item(tab, now),
             Dragged::Pane(pane) => {
                 let p = self.panes.get(pane)?;

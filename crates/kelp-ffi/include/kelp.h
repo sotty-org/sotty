@@ -41,9 +41,12 @@
  * （size 56 变成 80）；BEGIN_PANE_DRAG 从"在抓手上按下"改成"拖出窗口"才发；加了效果 DRAG_IMAGE（34）和
  * kelp_drag_image_s。
  *
+ * ABI 21（阶段 B1c）只改了行为，布局都没变：BEGIN_PANE_DRAG 改成在抓手上按下、拖过 4 pt 就发，
+ * 窗口里重排 pane 也走系统的拖动会话；pane 的会话松在不收的地方时图像不滑回去，和 tab 一样。
+ *
  * ABI 23 加了查找（S1）：效果 FIND_SHOW（35）、FIND_HIDE（36）、FIND_STATUS（37）、FIND_FRAME（38），
  * kelp_find_bar_s、kelp_find_status_s、KELP_FIND_* 标志位，kelp_window_find_query、find_step、
- * find_close、find_bar_rect。只追加。21、22 留给拖动 B1c 和侧栏分组，合进 main 的顺序变了再改号。
+ * find_close、find_bar_rect。只追加。22 留给侧栏分组，合进 main 的顺序变了再改号。
  */
 
 #ifndef KELP_H
@@ -238,20 +241,20 @@ typedef enum {
      * run loop 再建。29 原来留给 4a-6 的 BEGIN_PANE_DRAG，它还没合进来，先给了 NEW_WINDOW
      * （kelp-f6 定），BEGIN_PANE_DRAG 用下一个空号。 */
     KELP_EFFECT_NEW_WINDOW = 29,
-    /* 窗口：pane 被拖出了窗口，要开系统的拖动会话（拖到别的窗口）。data.pane_drag 是指针
-     * （见 kelp_pane_drag_s），它指的结构、title 和 thumb 只在这次回调期间有效。
-     * 拖 pane 从 pane 的抓手开始。抓手由 Rust 画在 pane 里，只在看得到两个以上 pane 时显示：放大
-     * （zoom）时只看得到一个，没有别的 pane 可拆，不显示。左键在抓手上按下（Ctrl+点击是右键，不算）、
-     * 拖过 4 pt 以后，先在窗口里由 Rust 处理，经 kelp_window_mouse_*，Swift 什么也不用做：同一个
-     * tab 里重排 pane，拖到自己窗口的 tab 条上拆成新 tab，Esc 取消。指针越过 view 的边超过 24 pt 时
-     * （和拖 tab 用同一个距离；不到 24 pt 的过冲还算在窗口里），在那次 kelp_window_mouse_move 里同步
-     * 发这个效果，每次按下最多发一次；没按着键的移动、按着别的键的拖动都不发。Swift 当场用这次
-     * leftMouseDragged 调 beginDraggingSession。发出时 Rust 结束窗口里的拖动、清掉预览，pane 留在
-     * 原位，直到会话结束。之后的落点见"tab 和 pane 的拖放"一节；会话结束时
-     * 源窗口调 kelp_window_drag_end。Swift 不开会话（窗口没显示时的测试缝、当前事件不是这个窗口的
-     * leftMouseDragged）也合法：就在这次效果回调里调 kelp_window_drag_end。
+    /* 窗口：开始拖 pane，要开系统的拖动会话。data.pane_drag 是指针（见 kelp_pane_drag_s），它指的
+     * 结构、title 和 thumb 只在这次回调期间有效。
+     * 拖 pane 从 pane 的抓手开始：Rust 画在 pane 顶边中间的三个点，看得到两个以上 pane 时显示；放大
+     * （zoom）着、只有一个 pane 时不显示。左键在抓手上按下（Ctrl+点击是右键，不算）、拖过 4 pt 时，
+     * 在那次 kelp_window_mouse_move 里同步发这个效果，每次按下最多发一次；没按着键的移动、按着别的键
+     * 的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。之后同一个 tab 里重排
+     * pane、拖到自己窗口的 tab 条上、拖到别的窗口，都是这一个会话，落点见"tab 和 pane 的拖放"一节；
+     * Esc 归会话管。pane 留在原位，直到 kelp_window_drop_perform 挪走它。会话取消、松在不收的地方
+     * （包括所有终端窗口外面）时什么也不做，图像不滑回去（animatesToStartingPositionsOnCancelOrFail
+     * 设成 false，和 tab 一样）。会话结束时源窗口调 kelp_window_drag_end。Swift 不开会话（窗口没
+     * 显示时的测试缝、当前事件不是这个窗口的 leftMouseDragged）也合法：就在这次效果回调里调
+     * kelp_window_drag_end。没拖过 4 pt 就松开什么也不做。
      * 从在抓手上按下起，Rust 不开始选区、不报给程序、不切焦点，打断连击计数（和在标题栏上按下
-     * 一样）。 */
+     * 一样）。pane 右上角的放大、关闭按钮也由 Rust 画、经 kelp_window_mouse_* 处理，Swift 不管。 */
     KELP_EFFECT_BEGIN_PANE_DRAG = 30,
     /* 窗口：agent 要用户处理（blocked）或者做完了（done），发一条系统通知。data.agent_notify
      * （见 kelp_agent_notify_s）。什么时候发由 Rust 判断（appcore 的 attention.rs），Swift 不再判断：
@@ -312,9 +315,9 @@ typedef enum {
     /* 窗口：收起查找栏，焦点还给终端 view。没显示时什么也不做。之后不再发 FIND_STATUS、FIND_FRAME，
      * 直到下一次 FIND_SHOW；Rust 自己把挡住的区域当成没有，Swift 不用报 NULL。 */
     KELP_EFFECT_FIND_HIDE = 36,
-    /* 窗口：查找的进度。data.find_status（见 kelp_find_status_s）。变了才发，每次 kelp_* 调用最多
-     * 发一次；FIND_SHOW 打开查找栏以后一定发一次（哪怕和收起前一样：Swift 收起时已经清掉了显示）；
-     * 跳了一步时带 KELP_FIND_STEPPED，没变也发。结果在后台扫，经 host.wakeup 以后的某次 kelp_* 调用
+    /* 窗口：查找的进度。data.find_status（见 kelp_find_status_s）。每次 kelp_* 调用最多发一次。平时
+     * 变了才发，有两个例外：FIND_SHOW 打开查找栏以后一定发一次（哪怕和收起前一样：Swift 收起时已经
+     * 清掉了显示）；跳了一步（上一个、下一个）以后带 KELP_FIND_STEPPED，没变也发。结果在后台扫，经 host.wakeup 以后的某次 kelp_* 调用
      * 送到，不在 kelp_window_find_query 里同步送。 */
     KELP_EFFECT_FIND_STATUS = 37,
     /* 窗口：查找栏可以放的区域。data.rect（pt，原点在 view 左上角，y 向下，和 BEGIN_PANE_DRAG 的
@@ -668,11 +671,13 @@ typedef enum {
     KELP_SURFACE_NSVIEW = 1,
     /* CAMetalLayer，wgpu 直接用。Swift 外壳用这个：view 在 makeBackingLayer 里返回它（§3.5）。
      * contentsScale 由宿主设（viewDidChangeBackingProperties 里，在 kelp_window_resize 之前），
-     * drawableSize 由 Rust 在改尺寸时设。tab 条、侧栏和标题栏都由 Rust 画在这个 layer 里。
-     * Rust 可能在这个 layer 上挂自己的 sublayer（tab 条和侧栏单独一层，还没做），约定：
+     * drawableSize 由 Rust 在改尺寸时设。网格（终端内容）由 Rust 画在这个 layer 里。
+     * Rust 在这个 layer 上挂一个自己的 sublayer（CAMetalLayer），tab 条和侧栏画在它上面，盖在网格
+     * 上面，约定：
      * - sublayer 归 Rust 管：建立、frame、contentsScale、drawableSize，kelp_window_free 返回前
      *   removeFromSuperlayer。改 sublayer 的 frame、position、bounds、contentsScale 时，Rust 关掉
      *   隐式动画（CATransaction setDisableActions，或者给 sublayer 设空的 actions）。
+     * - Rust 每次摆 sublayer 时读这个 layer 的 geometryFlipped 换算上下，Swift 不用为它设。
      * - Swift 不替换、不清空这个 layer 的 sublayers，不给它设 mask。
      * - 窗口存活期间（kelp_window_new 到 kelp_window_free）这个 layer 不换：Swift 重建 view 或者
      *   换 layer 的话，Rust 的 sublayer 会跟着没掉。
@@ -911,8 +916,8 @@ bool kelp_window_drop_text(kelp_window_t win, double x, double y, const char *te
  *   performDragOperation：kelp_window_drop_perform，原样返回它的结果。
  * 源窗口这一侧：draggingSession(_:endedAt:operation:) 里调 kelp_window_drag_end，所有结局都调。会话的
  * animatesToDestination 关掉：松手时 Rust 当场画出结果，不要图像飞过去的动画。
- * 窗口里的拖动（tab 条里排序、同一个 tab 里重排 pane、pane 拖到自己窗口的 tab 条上）不开会话，
- * 全由 kelp_window_mouse_* 处理。
+ * 窗口里的拖动只有 tab 条里排序不开会话，由 kelp_window_mouse_* 处理。拖 pane 从一开始就是会话，
+ * 源窗口自己也是目标窗口（同一个 tab 里重排 pane、拖到自己的 tab 条上）。
  */
 #define KELP_DROP_TAB 0  /* 拖的是 BEGIN_TAB_DRAG 的 tab */
 #define KELP_DROP_PANE 1 /* 拖的是 BEGIN_PANE_DRAG 的 pane */

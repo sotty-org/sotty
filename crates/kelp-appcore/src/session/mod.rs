@@ -28,7 +28,7 @@ use log::{debug, error, info, warn};
 use kelp_core::{Appearance, ViewPoint};
 use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
-use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipReason};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, Layer, Preedit, Renderer, SkipReason};
 
 #[cfg(unix)]
 use crate::bin_dir;
@@ -40,6 +40,7 @@ use crate::frame::{Wake, window_wake};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::pane_handle::Part;
 use crate::pane_tree::{
     Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
 };
@@ -117,6 +118,12 @@ pub enum MainMsg {
     /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
     #[cfg(unix)]
     ImageRead(ImageRead),
+    /// 查找的后台任务交回来的一条（[`crate::find::Worker`]），`job` 是任务编号。
+    Find {
+        win: WindowId,
+        job: u64,
+        reply: crate::find::Reply,
+    },
 }
 
 /// 后台读剪贴板图片、存文件的结果。`id` 对应 [`Session::image_pastes`] 里的那一次读。
@@ -392,6 +399,15 @@ struct View {
     /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
     /// 取一次（[`Session::take_frames_wanted`]）。
     frame_wanted: Cell<bool>,
+    /// 这一帧要画哪几层（有 chrome 层时，kelp-render.md §7.8）。一轮里的请求合起来；直接设
+    /// `frame_wanted` 的（失败帧重试）没记，按两层都要画。
+    layers_wanted: Cell<Layers>,
+    /// tab 栏画到的范围（[`tabbar::canvas`]），和 tab_ui 一起算，chrome 层摆在这里。
+    chrome_rect: Rect,
+    /// chrome 层上次画出来的 tab_ui（[`UiList::revision`]），变了就要重画 chrome 层。
+    chrome_drawn: Option<(u64, u64)>,
+    /// 网格层、chrome 层各画了几帧（测试看）。
+    painted: [u32; 2],
     /// 拿着唤醒闸的 pane（[`Session::hold_wakeup`]）：它们的输出这个窗口下一帧一起画，画之前
     /// 不再唤醒。
     held: Vec<PaneId>,
@@ -443,10 +459,9 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
-    /// 在 pane 的抓手上按下了鼠标：拖过阈值以后在窗口里预览、松手时重排，拖出窗口改走系统的拖动
-    /// 会话（[`PaneDrag`]）。
-    pane_drag: Option<PaneDrag>,
-    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]、[`PaneDrag`]）。
+    /// 在 pane 顶边的控件（抓手、按钮）上按下了鼠标，还没松开（[`HandlePress`]）。
+    handle_press: Option<HandlePress>,
+    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]）。
     drop_hint: Option<DropHint>,
     /// tab 栏的让位、收起动画，记着上一帧每个 tab 画在哪。
     tab_slide: crate::tab_slide::TabSlide,
@@ -471,8 +486,8 @@ struct WindowState {
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
     scrollbar: crate::scrollbar::Scrollbar,
-    /// 显示着抓手的 pane，和指针在不在它的命中区里（[`Session::handle_under`]）。
-    handle: Option<(PaneId, bool)>,
+    /// 显示着顶边控件的 pane，和指针在它的哪一样上（[`Session::handle_under`]）。
+    handle: Option<(PaneId, Option<Part>)>,
     /// 上一帧的焦点 pane 是哪个、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(PaneId, usize)>,
     /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
@@ -489,6 +504,14 @@ struct WindowState {
     seed: Option<Seed>,
     /// 正在关这个窗口（[`Session::close_window`]）：关掉最后一个 tab 时不再关一次窗口。
     closing: bool,
+    /// 查找栏（S1）：查询串、匹配、当前项。
+    find: crate::find::FindState,
+    /// Swift 报的查找栏实际占的矩形（逻辑 pt），跳到匹配时避开；收起时清掉。
+    find_bar: Option<Rect>,
+    /// 上次报的查找栏区域（FIND_FRAME），变了再报。
+    find_frame: Option<Rect>,
+    /// 开始查时被查 pane 的网格大小：变了就整个重扫。
+    find_grid: Option<GridSize>,
     view: Option<View>,
 }
 
@@ -507,7 +530,7 @@ impl WindowState {
             pressed_close: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
-            pane_drag: None,
+            handle_press: None,
             drop_hint: None,
             tab_slide: Default::default(),
             edge_scroll: None,
@@ -529,6 +552,10 @@ impl WindowState {
             held_keys: HeldKeys::default(),
             seed: None,
             closing: false,
+            find: Default::default(),
+            find_bar: None,
+            find_frame: None,
+            find_grid: None,
             view,
         }
     }
@@ -817,6 +844,8 @@ pub struct Session {
     system_drag: Option<SystemDrag>,
     /// 被拖的 tab 或 pane 的缩略图（拖动图像），过了阈值就在后台画，拖出窗口时取。
     thumbs: crate::thumbnail::Thumbnailer<Dragged>,
+    /// 查找的后台扫描线程，第一次查找时才起。
+    find_worker: crate::find::Worker,
     /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
     #[cfg(test)]
     thumb_hold: Option<mpsc::Receiver<()>>,
@@ -939,6 +968,12 @@ impl CommandState for WindowCommands<'_> {
     fn text_editing_keys(&self) -> bool {
         self.session.config.keyboard.macos_text_editing
     }
+
+    fn can_search(&self) -> bool {
+        self.win
+            .and_then(|win| self.session.active_pane(win))
+            .is_some_and(Pane::searchable)
+    }
 }
 
 impl Session {
@@ -1001,6 +1036,7 @@ impl Session {
             context_target: None,
             system_drag: None,
             thumbs: Default::default(),
+            find_worker: Default::default(),
             #[cfg(test)]
             thumb_hold: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -1538,11 +1574,45 @@ impl View {
 
     /// 要画一帧（[`Session::redraw`]）：被遮挡、GPU 设备丢了时不画。返回要没要。
     fn request_frame(&self) -> bool {
+        self.request_layers(Layers::BOTH)
+    }
+
+    /// 同 [`View::request_frame`]，只要 `layers` 这几层（[`Session::redraw_layer`]）。
+    fn request_layers(&self, layers: Layers) -> bool {
         let wanted = !self.occluded && !self.gpu.lost();
         if wanted {
             self.frame_wanted.set(true);
+            self.layers_wanted.set(self.layers_wanted.get().or(layers));
         }
         wanted
+    }
+}
+
+/// 一帧要重画哪几层。没有 chrome 层时只看要不要画。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Layers {
+    grid: bool,
+    chrome: bool,
+}
+
+impl Layers {
+    const BOTH: Layers = Layers {
+        grid: true,
+        chrome: true,
+    };
+
+    fn of(layer: Layer) -> Layers {
+        Layers {
+            grid: layer == Layer::Grid,
+            chrome: layer == Layer::Chrome,
+        }
+    }
+
+    fn or(self, other: Layers) -> Layers {
+        Layers {
+            grid: self.grid || other.grid,
+            chrome: self.chrome || other.chrome,
+        }
     }
 }
 
@@ -1759,6 +1829,7 @@ mod config_apply;
 mod dialogs;
 mod dragdrop;
 mod events;
+mod find;
 mod grid_mouse;
 mod input;
 mod lifecycle;

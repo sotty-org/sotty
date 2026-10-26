@@ -46,9 +46,9 @@ impl Session {
                 return;
             }
         }
-        // 按着 pane 的抓手拖：同上，只管拖。
+        // 按着 pane 顶边的控件：同上，只管它。
         if let Some(at) = self.windows.view(win).map(|w| Self::logical(w, pos))
-            && self.pane_drag_moved(win, at)
+            && self.pane_handle_moved(win, at)
         {
             return;
         }
@@ -118,9 +118,35 @@ impl Session {
         // 指针不在 tab 栏上（大多数时候）：不用算布局。动画期间这里每帧都会跑。侧栏折叠后
         // 开关在网格上方那一条里，也要算。
         let in_bar = pointer.is_some_and(|(x, y)| w.chrome.in_chrome(x, y));
-        if !in_bar && w.tooltip.is_none() {
+        // pane 顶边的按钮（不在 tab 栏里）。
+        let button = ws
+            .handle
+            .and_then(|(_, part)| crate::pane_handle::tooltip(part?, self.active_zoomed(win)));
+        if !in_bar && button.is_none() && w.tooltip.is_none() {
             return;
         }
+        let want = if in_bar {
+            self.tab_bar_tooltip(ws, w, pointer)
+        } else {
+            button.map(str::to_owned)
+        };
+        if want == w.tooltip {
+            return;
+        }
+        self.effects
+            .push_window(w.id, WindowEffect::SetTooltip(want.clone()));
+        if let Some(w) = self.windows.view_mut(win) {
+            w.tooltip = want;
+        }
+    }
+
+    /// 指针在 tab 栏上时的 tooltip：状态图标上的说明。
+    fn tab_bar_tooltip(
+        &self,
+        ws: &WindowState,
+        w: &View,
+        pointer: Option<(f32, f32)>,
+    ) -> Option<String> {
         let layout = ws.tab_layout(w);
         // 和 tab 栏画的同一份汇总（`tab_shown`），图标画出来是什么，tooltip 就说什么。
         let now = Instant::now();
@@ -141,16 +167,7 @@ impl Session {
         // 拖 tab、tab 在滑的时候右边那一格不换成 ×，也不出 tooltip（kelp-10 定）。
         let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
         let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
-        let want = tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling));
-        if want == w.tooltip.as_deref() {
-            return;
-        }
-        let want = want.map(str::to_owned);
-        self.effects
-            .push_window(w.id, WindowEffect::SetTooltip(want.clone()));
-        if let Some(w) = self.windows.view_mut(win) {
-            w.tooltip = want;
-        }
+        tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling)).map(str::to_owned)
     }
 
     /// 物理像素坐标换成逻辑 pt。
@@ -247,15 +264,20 @@ impl Session {
         }
     }
 
-    /// 指针在 `pos`（物理像素）时要显示的抓手：哪个 pane 的，指针在不在命中区里。只在看得到
-    /// 两个以上 pane（放大时只看得到一个）、没有在拖东西时有（`pane_handle`）。
-    pub(super) fn handle_under(&self, win: WindowId, pos: (f64, f64)) -> Option<(PaneId, bool)> {
+    /// 指针在 `pos`（物理像素）时要显示的顶边控件：哪个 pane 的，指针在它的哪一样上。看得到两个
+    /// 以上 pane、或者 tab 放大着时才有；在拖选区、分隔线、滚动条，或者按着控件、拖着 pane 时没有
+    /// （`pane_handle`）。按着按钮时照常算，松开时用它确认还在同一个按钮上。
+    pub(super) fn handle_under(
+        &self,
+        win: WindowId,
+        pos: (f64, f64),
+    ) -> Option<(PaneId, Option<Part>)> {
         let ws = self.windows.get(win)?;
         let w = ws.view.as_ref()?;
         if !ws.mouse.idle()
             || ws.split_drag.is_some()
             || ws.scrollbar.drag.is_some()
-            || ws.pane_drag.is_some()
+            || ws.handle_press.is_some_and(|p| p.part == Part::Grip)
         {
             return None;
         }
@@ -263,15 +285,23 @@ impl Session {
         if w.chrome.in_chrome(x, y) {
             return None;
         }
+        let zoomed = self.active_zoomed(win);
         let layout = self.active_layout(win);
-        if layout.panes.len() < 2 {
+        if layout.panes.len() < 2 && !zoomed {
             return None;
         }
         layout
             .panes
             .iter()
             .find(|&&(_, rect)| crate::pane_handle::shows(rect, x, y))
-            .map(|&(id, rect)| (id, crate::pane_handle::hit(rect, x, y)))
+            .map(|&(id, rect)| (id, crate::pane_handle::hit(rect, zoomed, x, y)))
+    }
+
+    /// 活动 tab 放大着。
+    pub(super) fn active_zoomed(&self, win: WindowId) -> bool {
+        self.active_tab(win)
+            .and_then(|tab| self.panes.tree(tab))
+            .is_some_and(PaneTree::zoomed)
     }
 
     /// 指针移动、离开后更新抓手，变了就重画。`pos` 为 None：指针离开了 view。
@@ -299,8 +329,8 @@ impl Session {
         self.update_grip_cursor(win);
     }
 
-    /// 在抓手上按下左键：记下按下（[`PaneDrag`]），拖过阈值以后在窗口里拖，拖出窗口才发
-    /// BEGIN_PANE_DRAG。不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
+    /// 在 pane 顶边的控件上按下左键：记下按下（[`HandlePress`]）。抓手拖过阈值发 BEGIN_PANE_DRAG，
+    /// 按钮在松开时算点。不开始选区、不报给程序、不切焦点，打断连击计数。Ctrl+点击是右键，不算。
     /// 按指针现在的位置重新算，不信缓存的 `handle`：指针没动时布局也可能变了（放大、关掉旁边的
     /// pane、用键盘调分隔线）。
     pub(super) fn handle_press(&mut self, win: WindowId) -> bool {
@@ -308,7 +338,7 @@ impl Session {
             return false;
         }
         let pos = self.windows.get(win).and_then(|w| w.pointer);
-        let Some((pane, true)) = pos.and_then(|pos| self.handle_under(win, pos)) else {
+        let Some((pane, Some(part))) = pos.and_then(|pos| self.handle_under(win, pos)) else {
             return false;
         };
         let Some(ws) = self.windows.get_mut(win) else {
@@ -325,7 +355,7 @@ impl Session {
         ws.tab_presses.interrupt();
         ws.divider_presses.interrupt();
         ws.clicks = Default::default();
-        self.press_pane_handle(win, pane, at);
+        self.press_pane_handle(win, pane, part, at);
         true
     }
 

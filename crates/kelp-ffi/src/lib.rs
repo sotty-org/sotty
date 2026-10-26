@@ -1301,7 +1301,7 @@ pub unsafe extern "C" fn kelp_window_visible_text(win: *mut Window) -> KelpStrin
     })
 }
 
-// 查找栏（S1）。appcore 那半边接上之前，这几个只核对参数，什么也不做：先让 Swift 能照 kelp.h 链接。
+// 查找栏（S1），约定见 kelp.h 的 KELP_EFFECT_FIND_*。
 
 /// # Safety
 ///
@@ -1314,14 +1314,14 @@ pub unsafe extern "C" fn kelp_window_find_query(
 ) {
     entry("kelp_window_find_query", (), || {
         // SAFETY: 调用方保证。
-        let Some((_, _)) = (unsafe { window_ref(win, "kelp_window_find_query") }) else {
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_find_query") }) else {
             return;
         };
         // SAFETY: 调用方保证。
-        let Some(_text) = (unsafe { c_text(text, "kelp_window_find_query") }) else {
+        let Some(text) = (unsafe { c_text(text, "kelp_window_find_query") }) else {
             return;
         };
-        let _ = case_sensitive;
+        a.call_window(id, (), |s, _| s.find_query(id, text, case_sensitive));
     })
 }
 
@@ -1332,8 +1332,8 @@ pub unsafe extern "C" fn kelp_window_find_query(
 pub unsafe extern "C" fn kelp_window_find_step(win: *mut Window, backward: bool) {
     entry("kelp_window_find_step", (), || {
         // SAFETY: 调用方保证。
-        if unsafe { window_ref(win, "kelp_window_find_step") }.is_some() {
-            let _ = backward;
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_find_step") } {
+            a.call_window(id, (), |s, _| s.find_step(id, backward));
         }
     })
 }
@@ -1345,7 +1345,9 @@ pub unsafe extern "C" fn kelp_window_find_step(win: *mut Window, backward: bool)
 pub unsafe extern "C" fn kelp_window_find_close(win: *mut Window) {
     entry("kelp_window_find_close", (), || {
         // SAFETY: 调用方保证。
-        let _ = unsafe { window_ref(win, "kelp_window_find_close") };
+        if let Some((a, id)) = unsafe { window_ref(win, "kelp_window_find_close") } {
+            a.call_window(id, (), |s, _| s.find_close(id));
+        }
     })
 }
 
@@ -1356,10 +1358,19 @@ pub unsafe extern "C" fn kelp_window_find_close(win: *mut Window) {
 pub unsafe extern "C" fn kelp_window_find_bar_rect(win: *mut Window, rect: *const KelpRect) {
     entry("kelp_window_find_bar_rect", (), || {
         // SAFETY: 调用方保证。
-        if unsafe { window_ref(win, "kelp_window_find_bar_rect") }.is_some() {
-            // SAFETY: 调用方保证 rect 是 NULL 或者有效。
-            let _rect = unsafe { rect.as_ref() }.copied();
-        }
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_find_bar_rect") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证 rect 是 NULL 或者有效。
+        let rect = unsafe { rect.as_ref() }.copied().and_then(|r| {
+            let finite = [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite());
+            if !finite {
+                warn!("kelp_window_find_bar_rect: the rect is not finite; treated as NULL");
+            }
+            finite
+                .then(|| kelp_render::ui::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32))
+        });
+        a.call_window(id, (), |s, _| s.find_bar_rect(id, rect));
     })
 }
 

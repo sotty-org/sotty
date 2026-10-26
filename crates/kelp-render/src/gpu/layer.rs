@@ -5,8 +5,12 @@
 //! 不在同一个 Core Animation 事务里，内容会一帧大一帧小地跳（用户在真实窗口里确认过"有些许拉伸、
 //! 忽大忽小的抖动"）。Ghostty 的 IOSurfaceLayer 也是把 gravity 设成 topLeft，并在尺寸变化时同步画一帧。
 
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
-use objc2_quartz_core::{CAMetalLayer, kCAGravityTopLeft};
+use objc2_foundation::{NSDictionary, NSNull, NSString};
+use objc2_quartz_core::{CAAction, CAMetalLayer, kCAGravityTopLeft};
 
 /// 每次 `surface.configure` 之后调用（wgpu 的 configure 会把 colorspace 改回 nil）：
 /// - 新尺寸的帧画出来之前，旧帧贴在左上角显示，不拉伸；
@@ -25,6 +29,54 @@ pub(crate) fn set_resizing(layer: &CAMetalLayer, on: bool) {
     if layer.presentsWithTransaction() != on {
         layer.setPresentsWithTransaction(on);
     }
+}
+
+/// 在 `parent` 上挂一层新的 CAMetalLayer（chrome 层，kelp.h 的 KELP_SURFACE_CA_METAL_LAYER 一节的
+/// 约定）。先藏着，[`place_sublayer`] 摆好以后才显示
+pub(crate) fn add_sublayer(parent: &CAMetalLayer) -> Retained<CAMetalLayer> {
+    let layer = CAMetalLayer::new();
+    layer.setActions(Some(&no_actions()));
+    layer.setHidden(true);
+    parent.addSublayer(&layer);
+    layer
+}
+
+/// 独立的 sublayer 改这些属性默认带 0.25 s 的隐式动画（backing layer 没有）：拖窗口、侧栏动画时
+/// chrome 层会慢半拍滑过去。每个都给 NSNull，Core Animation 就不找默认动画了
+const STILL_KEYS: [&str; 6] = [
+    "position",
+    "bounds",
+    "contentsScale",
+    "hidden",
+    "contents",
+    "anchorPoint",
+];
+
+fn no_actions() -> Retained<NSDictionary<NSString, ProtocolObject<dyn CAAction>>> {
+    let null = NSNull::null();
+    let keys = STILL_KEYS.map(NSString::from_str);
+    let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+    let none = ProtocolObject::<dyn CAAction>::from_ref(&*null);
+    NSDictionary::from_slices(&keys, &vec![none; keys.len()])
+}
+
+/// 把 sublayer 摆到 `px`（物理像素，窗口坐标，y 向下；侧栏滑出窗口时 x 是负的，超出的部分不显示）：
+/// 左上角在 (x, y)，大小和 drawable 一样，
+/// Core Animation 不缩放内容。父层的 `geometryFlipped` 每次现读：没翻转时 y 向上，要按父层的高度换算。
+/// `shown` 为 false（矩形的宽或高是 0）时藏起来
+pub(crate) fn place_sublayer(layer: &CAMetalLayer, px: [i32; 4], shown: bool, scale: f64) {
+    let [x, y, w, h] = px.map(|v| v as f64 / scale);
+    let flipped = layer.superlayer().is_none_or(|p| p.isGeometryFlipped());
+    let parent_h = layer.superlayer().map_or(0.0, |p| p.bounds().size.height);
+    let y = if flipped { y } else { parent_h - y - h };
+    layer.setContentsScale(scale);
+    layer.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)));
+    layer.setHidden(!shown);
+}
+
+/// 从父层上摘掉（渲染器 drop 时，kelp_window_free 返回前）
+pub(crate) fn remove_sublayer(layer: &CAMetalLayer) {
+    layer.removeFromSuperlayer();
 }
 
 /// 取 wgpu surface 背后的 CAMetalLayer（不是 Metal 后端时什么都不做）

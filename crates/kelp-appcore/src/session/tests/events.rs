@@ -77,7 +77,7 @@ fn agent_wakes_are_kept_even_without_animation() {
 }
 
 /// 主线程队列来了消息就通知测试（代替事件循环）。
-pub(super) struct ChanWake(mpsc::Sender<()>);
+pub(super) struct ChanWake(pub(super) mpsc::Sender<()>);
 
 impl Waker for ChanWake {
     fn wake(&self) {
@@ -2051,56 +2051,104 @@ fn closing_a_window_moves_the_quit_prompt_elsewhere() {
     assert_eq!(effects(&mut h.app), ["App(ReplyTerminate(true))"]);
 }
 
-/// 指针靠近 pane 顶边时显示抓手，到命中区里换成张开的手；离开 view 时收起。
+/// pane 右上角按钮 `part` 的中心（逻辑 pt）。
+#[cfg(target_os = "macos")]
+fn button_at(pane: Rect, part: Part) -> (f32, f32) {
+    let right = pane.x + pane.w - 6.0;
+    let x = if part == Part::Close {
+        right - 10.0
+    } else {
+        right - 30.0
+    };
+    (x, pane.y + 12.0)
+}
+
+/// 派发到现在为止的效果（先跑一次 tick），收下设的 tooltip。
+#[cfg(target_os = "macos")]
+fn tooltips(app: &mut Session) -> Vec<Option<String>> {
+    app.tick(Instant::now());
+    let mut out = Vec::new();
+    drain(app, |effect| {
+        if let Effect::Window(_, WindowEffect::SetTooltip(tip)) = effect {
+            out.push(tip);
+        }
+    });
+    out
+}
+
+/// 指针靠近 pane 顶边时显示控件；在三个点上换成张开的手，在按钮上是箭头、有 tooltip；离开 view
+/// 时收起。
 #[test]
 #[cfg(target_os = "macos")]
 fn the_handle_shows_near_the_top_edge() {
     let (mut h, a, b, ra, rb) = stacked_panes();
     let mid = rb.x + rb.w / 2.0;
-    h.app.pointer_moved(WIN, px(mid, rb.y + 20.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, false)));
-    assert_eq!(shapes(&mut h.app), Vec::<CursorShape>::new());
-    h.app.pointer_moved(WIN, px(mid, rb.y + 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+    h.app.pointer_moved(WIN, px(mid, rb.y + 30.0));
+    assert_eq!(ws_mut(&mut h.app).handle, None);
+    h.app.pointer_moved(WIN, px(mid, rb.y + 23.0));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Grip))));
     assert_eq!(shapes(&mut h.app), [CursorShape::OpenHand]);
+    h.app.pointer_moved(WIN, px(rb.x + 10.0, rb.y + 20.0));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, None)));
+    assert_eq!(shapes(&mut h.app), [CursorShape::Default]);
+    let (x, y) = button_at(rb, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Zoom))));
+    assert_eq!(shapes(&mut h.app), Vec::<CursorShape>::new(), "an arrow");
+    assert_eq!(tooltips(&mut h.app), [Some("Zoom Pane".to_owned())]);
+    let (x, y) = button_at(rb, Part::Close);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Close))));
+    assert_eq!(tooltips(&mut h.app), [Some("Close Pane".to_owned())]);
+    assert_eq!(shapes(&mut h.app), Vec::<CursorShape>::new(), "an arrow");
     h.app.pointer_moved(WIN, px(mid, rb.y + 40.0));
     assert_eq!(ws_mut(&mut h.app).handle, None);
+    assert_eq!(tooltips(&mut h.app), [None::<String>]);
     h.app.pointer_moved(WIN, px(mid, ra.y + 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, true)));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, Some(Part::Grip))));
     h.app.pointer_left(WIN);
     assert_eq!(ws_mut(&mut h.app).handle, None);
 }
 
-/// 放大时只看得到一个 pane，没有抓手。
+/// 只有一个 pane：都不显示。放大着：只有两个按钮，放大那个的 tooltip 是 Exit Zoom，三个点的位置
+/// 什么也不是。
 #[test]
 #[cfg(target_os = "macos")]
-fn no_handle_without_a_second_visible_pane() {
-    // 放大后那个 pane 铺满 view：指针在它的顶边上（没放大时那里是上面 pane 的抓手）。
-    let (mut h, a, b, ra, _) = stacked_panes();
-    let at = px(ra.x + ra.w / 2.0, ra.y + 2.0);
-    h.app.pointer_moved(WIN, at);
-    assert_eq!(ws_mut(&mut h.app).handle, Some((a.pane, true)));
+fn a_zoomed_pane_shows_only_the_buttons() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let only = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let r = h.app.active_layout(WIN).rect_of(only.pane).unwrap();
+    let (x, y) = button_at(r, Part::Close);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert_eq!(ws_mut(&mut h.app).handle, None, "one pane");
+
+    let (mut h, _, b, ra, _) = stacked_panes();
     h.app.perform(WIN, Action::ZoomPane);
     let zoomed = h.app.active_layout(WIN).rect_of(b.pane).unwrap();
     assert_eq!((zoomed.x, zoomed.y, zoomed.w), (ra.x, ra.y, ra.w));
-    h.app.pointer_moved(WIN, at);
-    assert_eq!(ws_mut(&mut h.app).handle, None);
+    h.app
+        .pointer_moved(WIN, px(zoomed.x + zoomed.w / 2.0, zoomed.y + 12.0));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, None)), "no grip");
+    let (x, y) = button_at(zoomed, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Zoom))));
+    assert_eq!(tooltips(&mut h.app), [Some("Exit Zoom".to_owned())]);
 }
 
-/// 在抓手上按下：记下按下的 pane（拖的手势在 dragdrop 的测试里），还不发 BEGIN_PANE_DRAG；不开始
-/// 选区、不切焦点、不拖分隔线。命中区往上伸进分隔线的那一段也归抓手；40 pt 以外照常拖分隔线。
+/// 在三个点上按下：记下按下的 pane（拖的手势在 dragdrop 的测试里），还不发 BEGIN_PANE_DRAG；不开始
+/// 选区、不切焦点。在分隔线上（控件显示着，但不在命中区里）按下照常拖分隔线。
 #[test]
 #[cfg(target_os = "macos")]
 fn pressing_the_handle_starts_a_pane_gesture() {
     let (mut h, a, b, ra, rb) = stacked_panes();
     let mid = rb.x + rb.w / 2.0;
-    let pressed = |app: &mut Session| ws_mut(app).pane_drag.map(|d| d.pane);
+    let pressed = |app: &mut Session| ws_mut(app).handle_press.map(|d| (d.pane, d.part));
     let left = Some(kelp_core::MouseButton::Left);
     // 焦点在 b；按 a 的抓手，焦点不动。
     h.app.pointer_moved(WIN, px(mid, ra.y + 1.0));
     drain(&mut h.app, |_| {});
     h.app.mouse_button(WIN, left, true, Some(1));
-    assert_eq!(pressed(&mut h.app), Some(a.pane));
+    assert_eq!(pressed(&mut h.app), Some((a.pane, Part::Grip)));
     let seen = effects(&mut h.app);
     assert!(
         !seen.iter().any(|e| e.contains("BeginPaneDrag")),
@@ -2111,19 +2159,11 @@ fn pressing_the_handle_starts_a_pane_gesture() {
     h.app.mouse_button(WIN, left, false, Some(1));
     assert_eq!(pressed(&mut h.app), None);
 
-    // b 的顶边往上 2 pt 在分隔线上，中间 40 pt 归抓手。
+    // b 的顶边往上 2 pt 在分隔线上：控件显示着，按下去拖的是分隔线。
     h.app.pointer_moved(WIN, px(mid, rb.y - 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, None)));
     h.app.mouse_button(WIN, left, true, Some(1));
-    assert!(ws_mut(&mut h.app).split_drag.is_none());
-    assert_eq!(pressed(&mut h.app), Some(b.pane));
-    h.app.mouse_button(WIN, left, false, Some(1));
-
-    // 40 pt 以外：抓手还显示着，但按下去拖的是分隔线。
-    h.app.pointer_moved(WIN, px(rb.x + 10.0, rb.y - 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, false)));
-    h.app
-        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+    assert_eq!(pressed(&mut h.app), None);
     assert!(ws_mut(&mut h.app).split_drag.is_some());
 }
 
@@ -2140,39 +2180,195 @@ fn the_handle_takes_plain_left_presses_only() {
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
     assert!(format!("{:?}", ws_mut(&mut h.app).clicks).contains("Some"));
     h.app.pointer_moved(WIN, px(mid, rb.y + 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Grip))));
     drain(&mut h.app, |_| {});
     h.app.set_modifiers(kelp_core::Modifiers::CTRL);
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-    assert!(ws_mut(&mut h.app).pane_drag.is_none());
+    assert!(ws_mut(&mut h.app).handle_press.is_none());
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
     h.app.set_modifiers(kelp_core::Modifiers::empty());
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
-    assert!(ws_mut(&mut h.app).pane_drag.is_some());
+    assert!(ws_mut(&mut h.app).handle_press.is_some());
     assert!(format!("{:?}", ws_mut(&mut h.app).clicks).contains("None"));
 }
 
-/// 指针停在 b 的抓手上不动，放大 b：抓手不再画也按不到（afb 实测的情况），指针形状也换回来。
+/// 指针停在 b 的抓手上不动，放大 b：b 铺满 view，指针落在它中间，控件不再画也按不到，指针形状也
+/// 换回来。
 #[test]
 #[cfg(target_os = "macos")]
 fn zooming_under_a_still_pointer_drops_the_handle() {
     let (mut h, _, b, _, rb) = stacked_panes();
     h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 2.0));
-    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, true)));
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Grip))));
     drain(&mut h.app, |_| {});
     h.app.perform(WIN, Action::ZoomPane);
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
-    assert!(ws_mut(&mut h.app).pane_drag.is_none());
+    assert!(ws_mut(&mut h.app).handle_press.is_none());
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, Some(1));
     drain(&mut h.app, |_| {});
     h.app.render(WIN);
     assert_eq!(ws_mut(&mut h.app).handle, None);
     assert_eq!(shapes(&mut h.app), [CursorShape::Default]);
+}
+
+/// 在 `pane` 的按钮 `part` 上点一下（按下、松开）。
+#[cfg(target_os = "macos")]
+fn click_button(h: &mut Offscreen, pane: Rect, part: Part) {
+    let (x, y) = button_at(pane, part);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, Some(1));
+    h.app.mouse_button(WIN, left, false, Some(1));
+}
+
+/// 放大按钮：放大被点的 pane（不是焦点 pane），焦点切过去；再点（还原的那个）还原。在按钮上按下
+/// 不开始选区、不报给程序；按下以后移开再松手不算点。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_zoom_button_zooms_the_pane_it_is_on() {
+    let (mut h, a, b, ra, _) = stacked_panes();
+    for fake in [&a, &b] {
+        fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Motion;
+    }
+    let zoomed = |app: &Session| app.panes.tree(a.tab).unwrap().zoomed();
+    let left = Some(kelp_core::MouseButton::Left);
+    // 按下、移开、松手。
+    let (x, y) = button_at(ra, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    for fake in [&a, &b] {
+        fake.calls.lock().unwrap().clear();
+    }
+    h.app.mouse_button(WIN, left, true, Some(1));
+    assert!(ws_mut(&mut h.app).mouse.idle(), "no selection started");
+    assert_eq!(
+        h.app.panes.focused_id(a.tab),
+        Some(b.pane),
+        "not focused yet"
+    );
+    assert_eq!(h.app.thumbs.key(), None, "no thumbnail for a button");
+    // 按着按钮时控件照常显示（按着抓手时才收起），按着的那个照旧是深色。按着时移动不更新控件，
+    // 每帧画之前按指针位置重算（`refresh_handle`），所以要画一帧。
+    h.app.pointer_moved(WIN, px(x + 1.0, y));
+    h.app.render(WIN);
+    assert_eq!(
+        ws_mut(&mut h.app).handle,
+        Some((a.pane, Some(Part::Zoom))),
+        "shown while a button is held"
+    );
+    h.app.pointer_moved(WIN, px(x - 40.0, y));
+    assert!(h.app.system_drag.is_none(), "a button does not drag");
+    h.app.mouse_button(WIN, left, false, Some(1));
+    assert!(!zoomed(&h.app), "released elsewhere");
+    for fake in [&a, &b] {
+        let calls = fake.calls.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, crate::fake_core::Call::Mouse(_))),
+            "{calls:?}"
+        );
+    }
+
+    click_button(&mut h, ra, Part::Zoom);
+    assert!(zoomed(&h.app));
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(a.pane));
+    let full = h.app.active_layout(WIN).rect_of(a.pane).unwrap();
+    assert_eq!(full.y, ra.y);
+    assert!(full.h > ra.h, "{full:?}");
+    click_button(&mut h, full, Part::Zoom);
+    assert!(!zoomed(&h.app), "restored");
+    assert_eq!(h.app.active_layout(WIN).rect_of(a.pane), Some(ra));
+}
+
+/// 在 a 的放大按钮上按下，挪到 b 的同一个按钮上松手：不算点，哪个都不放大。
+#[test]
+#[cfg(target_os = "macos")]
+fn releasing_on_another_panes_button_is_not_a_click() {
+    let (mut h, a, b, ra, rb) = stacked_panes();
+    let left = Some(kelp_core::MouseButton::Left);
+    let (x, y) = button_at(ra, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, Some(1));
+    let (x, y) = button_at(rb, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.render(WIN);
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Zoom))));
+    h.app.mouse_button(WIN, left, false, Some(1));
+    assert!(!h.app.panes.tree(a.tab).unwrap().zoomed());
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+}
+
+/// 关闭按钮关被点的 pane，不是焦点 pane；放大着时也能关。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_close_button_closes_the_pane_it_is_on() {
+    let (mut h, a, b, ra, _) = stacked_panes();
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+    click_button(&mut h, ra, Part::Close);
+    assert!(h.app.panes.get(a.pane).is_none());
+    assert!(h.app.panes.get(b.pane).is_some());
+    assert_eq!(h.tabs(WIN).len(), 1);
+}
+
+/// 关闭按钮照 ⌘W 的规则：pane 里有任务在跑时先问，问的是被点的 pane。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_close_button_asks_about_a_busy_pane() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+    let idle = split_fake_to(&mut h.app, busy.tab, "exec sleep 30", SplitDir::Down);
+    wait_until("sleep holds the foreground", || {
+        h.app
+            .panes
+            .get(busy.pane)
+            .and_then(Pane::running_process)
+            .as_deref()
+            == Some("sleep")
+    });
+    drain(&mut h.app, |_| {});
+    let r = h.app.active_layout(WIN).rect_of(busy.pane).unwrap();
+    assert_eq!(h.app.panes.focused_id(busy.tab), Some(idle.pane));
+    click_button(&mut h, r, Part::Close);
+    let asked = confirms(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1.as_str(), "Close pane?");
+    assert!(h.app.panes.get(busy.pane).is_some(), "kept until answered");
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].0,
+        answer: Answer::Confirm,
+    });
+    assert!(h.app.panes.get(busy.pane).is_none());
+    assert!(h.app.panes.get(idle.pane).is_some());
+}
+
+/// 终端区右键菜单作用在被右键点的 pane 上：右键按下时焦点切过去，菜单的命令
+/// （[`grid_menu_action`]，Split Right、Split Down 等）都作用在焦点 pane 上。测试里没有内核后端，
+/// 分不出新 pane，这里用 Move Pane to New Tab 看作用在哪个 pane 上。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_grid_menu_acts_on_the_pane_it_was_opened_on() {
+    let (mut h, a, b, ra, _) = stacked_panes();
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+    h.app
+        .pointer_moved(WIN, px(ra.x + ra.w / 2.0, ra.y + ra.h / 2.0));
+    let right = Some(kelp_core::MouseButton::Right);
+    h.app.mouse_button(WIN, right, true, Some(1));
+    h.app.mouse_button(WIN, right, false, Some(1));
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(a.pane));
+    let menus = effects(&mut h.app);
+    assert!(menus.iter().any(|e| e.contains("Split Right")), "{menus:?}");
+    h.app
+        .context_command(context_menu::id(Item::MovePaneToNewTab));
+    let tabs = h.tabs(WIN);
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(h.app.panes.tab_of(a.pane), Some(tabs[1]));
+    assert_eq!(h.app.panes.tab_of(b.pane), Some(tabs[0]));
 }
 
 /// 拆出正在组字的 pane：组字取消，不带到新 tab 里。

@@ -1,6 +1,8 @@
 use super::*;
 
+mod chrome_reserve;
 mod frame_wake;
+mod layers;
 
 const GRID: GridSize = GridSize {
     cols: 80,
@@ -1658,6 +1660,7 @@ mod config_apply;
 mod dialogs;
 mod dragdrop;
 mod events;
+mod find;
 mod grid_mouse;
 mod input;
 mod lifecycle;

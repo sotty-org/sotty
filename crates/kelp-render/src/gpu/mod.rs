@@ -23,6 +23,8 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub health: Arc<GpuHealth>,
+    /// [`GpuContext::submit`] 和 [`GpuContext::configure`] 互斥，见 `configure`
+    submit_lock: std::sync::Mutex<()>,
 }
 
 /// wgpu 报了未捕获的错误时怎么办
@@ -210,7 +212,32 @@ impl GpuContext {
             device,
             queue,
             health,
+            submit_lock: std::sync::Mutex::new(()),
         }))
+    }
+
+    /// 提交命令。渲染器的提交都走这里，不直接调 `queue.submit`（[`GpuContext::configure`]）
+    pub fn submit(
+        &self,
+        buffers: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    ) -> wgpu::SubmissionIndex {
+        let _held = self.lock_submits();
+        self.queue.submit(buffers)
+    }
+
+    /// `surface.configure`，期间别的线程不能提交。wgpu-core 30 的 configure 先等 GPU 做完，再要求
+    /// 队列是空的：拖动缩略图的后台线程（appcore thumbnail.rs）和窗口共用这个 context，正好在中间
+    /// 提交时报 "Failed to wait for GPU to come idle"，这次 configure 作废（测试和 debug 构建里
+    /// panic）。改窗口大小、侧栏滑动和拖宽（chrome 层每帧改大小）时都会碰上
+    pub fn configure(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
+        let _held = self.lock_submits();
+        surface.configure(&self.device, config);
+    }
+
+    fn lock_submits(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.submit_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

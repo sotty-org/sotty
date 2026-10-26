@@ -362,8 +362,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     }
 
     /// 保底：view 的 viewDidEndLiveResize 没到（比如拖动中 view 换了位置）时也告诉 Rust 拖完了，
-    /// 网格回到居中。已经告诉过时 Rust 什么也不做。拖侧栏分隔条时 AppKit 也给 view 发 live resize
-    /// （【实测】进程内合成的拖动，macos-shell.md 4a-1），不经过这里。
+    /// 网格回到居中。已经告诉过时 Rust 什么也不做。只有改窗口大小会走 live resize：侧栏由 Rust 画，
+    /// 拖它的宽度经 kelp_window_mouse_* 由 Rust 处理（appcore 的 sidebar_drag），不经过这里。
     func windowDidEndLiveResize(_ notification: Notification) { liveResize(false) }
 
     /// 进去以后才推：标题栏几何（系统标题栏盖住的高度、红绿灯挪走了）要等全屏以后才对。

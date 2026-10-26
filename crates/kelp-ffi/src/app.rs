@@ -717,6 +717,24 @@ fn rect(r: &kelp_render::ui::Rect) -> KelpRect {
     }
 }
 
+/// 查找的进度 → kelp.h 的 `kelp_find_status_s`：没有当前项是 UINT32_MAX。
+fn find_status(s: &kelp_appcore::find::Status) -> abi::KelpFindStatus {
+    let flags = [
+        (s.searching, abi::FIND_SEARCHING),
+        (s.capped, abi::FIND_CAPPED),
+        (s.too_long, abi::FIND_TOO_LONG),
+        (s.stepped, abi::FIND_STEPPED),
+    ]
+    .into_iter()
+    .filter(|&(on, _)| on)
+    .fold(0, |acc, (_, bit)| acc | bit);
+    abi::KelpFindStatus {
+        total: s.total,
+        current: s.current.unwrap_or(u32::MAX),
+        flags,
+    }
+}
+
 /// 缩略图 → kelp.h 的 thumb、thumb_w、thumb_h、thumb_stride。像素借自效果，回调期间有效。没有时
 /// 是 NULL 和三个 0。
 fn thumb_parts(thumb: Option<&Thumbnail>) -> (*const u8, u32, u32, u32) {
@@ -1016,6 +1034,27 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             scratch.json = tabs_json(tabs, *active);
             d.string = KelpString::borrow(scratch.json.as_bytes());
             abi::EFFECT_TABS_CHANGED
+        }
+        WindowEffect::FindShow {
+            query,
+            case_sensitive,
+            focus,
+        } => {
+            d.find_bar = abi::KelpFindBar {
+                query: KelpString::borrow(query.as_bytes()),
+                case_sensitive: *case_sensitive,
+                focus: *focus,
+            };
+            abi::EFFECT_FIND_SHOW
+        }
+        WindowEffect::FindHide => abi::EFFECT_FIND_HIDE,
+        WindowEffect::FindStatus(status) => {
+            d.find_status = find_status(status);
+            abi::EFFECT_FIND_STATUS
+        }
+        WindowEffect::FindFrame(r) => {
+            d.rect = rect(r);
+            abi::EFFECT_FIND_FRAME
         }
         WindowEffect::AgentNotify { tab, kind, title } => {
             d.agent_notify = abi::KelpAgentNotify {
@@ -1443,6 +1482,97 @@ mod tests {
             unsafe { d.inline_edit_end },
             abi::KelpInlineEditEnd { id: 5, keep: true }
         );
+    }
+
+    /// 查找栏的效果：FIND_SHOW 借出查询串，FIND_STATUS 没有当前项时是 UINT32_MAX、标志位按位或，
+    /// FIND_FRAME 用 data.rect。
+    #[test]
+    fn find_effects_fill_their_union_members() {
+        let show = WindowEffect::FindShow {
+            query: "needle".into(),
+            case_sensitive: true,
+            focus: false,
+        };
+        let (tag, d) = window_effect(&show, &mut Scratch::default());
+        assert_eq!(tag, abi::EFFECT_FIND_SHOW);
+        // SAFETY: FIND_SHOW 填的是 find_bar，查询串借自效果，效果还在。
+        let bar = unsafe { d.find_bar };
+        assert_eq!((bar.case_sensitive, bar.focus), (true, false));
+        // SAFETY: 同上。
+        let query = unsafe { std::slice::from_raw_parts(bar.query.ptr, bar.query.len) };
+        assert_eq!(query, b"needle");
+
+        let status = |s| {
+            let (tag, d) = window_effect(&WindowEffect::FindStatus(s), &mut Scratch::default());
+            assert_eq!(tag, abi::EFFECT_FIND_STATUS);
+            // SAFETY: FIND_STATUS 填的是 find_status。
+            unsafe { d.find_status }
+        };
+        use kelp_appcore::find::Status;
+        assert_eq!(
+            status(Status::default()),
+            abi::KelpFindStatus {
+                total: 0,
+                current: u32::MAX,
+                flags: 0
+            }
+        );
+        let all = Status {
+            total: 1000,
+            current: Some(2),
+            searching: true,
+            capped: true,
+            too_long: true,
+            stepped: true,
+        };
+        assert_eq!(
+            status(all),
+            abi::KelpFindStatus {
+                total: 1000,
+                current: 2,
+                flags: abi::FIND_SEARCHING
+                    | abi::FIND_CAPPED
+                    | abi::FIND_TOO_LONG
+                    | abi::FIND_STEPPED
+            }
+        );
+        let only = |s: Status| status(s).flags;
+        assert_eq!(
+            only(Status {
+                searching: true,
+                ..Default::default()
+            }),
+            abi::FIND_SEARCHING
+        );
+        assert_eq!(
+            only(Status {
+                capped: true,
+                ..Default::default()
+            }),
+            abi::FIND_CAPPED
+        );
+        assert_eq!(
+            only(Status {
+                too_long: true,
+                ..Default::default()
+            }),
+            abi::FIND_TOO_LONG
+        );
+        assert_eq!(
+            only(Status {
+                stepped: true,
+                ..Default::default()
+            }),
+            abi::FIND_STEPPED
+        );
+
+        let r = kelp_render::ui::Rect::new(10.0, 24.0, 300.0, 200.0);
+        let (tag, d) = window_effect(&WindowEffect::FindFrame(r), &mut Scratch::default());
+        assert_eq!(tag, abi::EFFECT_FIND_FRAME);
+        // SAFETY: FIND_FRAME 填的是 rect。
+        assert_eq!(unsafe { d.rect }, rect(&r));
+        let (tag, _) = window_effect(&WindowEffect::FindHide, &mut Scratch::default());
+        assert_eq!(tag, abi::EFFECT_FIND_HIDE);
     }
 
     /// 确认框和提示按头文件的 JSON 交出去，id 跟着；收起只带 id。
