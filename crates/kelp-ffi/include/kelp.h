@@ -1237,9 +1237,11 @@ typedef enum {
                               * 正常退出以后不恢复；崩溃、强制退出以后恢复；重启电脑时按
                               * "重新登录时重新打开窗口"决定 */
     KELP_RESTORE_NEVER = 1,  /* 从不恢复：窗口的 isRestorable 设成 false，系统交回来的状态也不用 */
-    KELP_RESTORE_ALWAYS = 2, /* 正常退出以后也恢复，不管系统设置里那一项：Swift 在启动时用
-                              * UserDefaults.standard.register(defaults:) 把 NSQuitAlwaysKeepsWindows
-                              * 放成 true，只放在内存里的注册域，不写偏好文件 */
+    KELP_RESTORE_ALWAYS = 2, /* 正常退出以后也恢复，不管系统设置里那一项：Swift 在
+                              * applicationWillFinishLaunching 的最前面用 setVolatileDomain 把
+                              * NSQuitAlwaysKeepsWindows = true 放进参数域，只在内存里，不写偏好
+                              * 文件。不用注册域：用户在系统设置里改过那一项，全局域里就有这个键，
+                              * 会盖掉注册域 */
 } kelp_restore_e;
 /* 返回 kelp_restore_e 的值。在 kelp_app_new 之后、applicationWillFinishLaunching 里读一次；以后改
  * 配置要到下一次启动才生效（Rust 也只认启动时读到的值）。 */
