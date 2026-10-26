@@ -60,6 +60,7 @@ pub mod tab_slide;
 pub mod tabbar;
 pub mod tabdrag;
 pub mod tabs;
+pub mod term_notice;
 #[cfg(test)]
 pub mod test_util;
 pub mod themes;

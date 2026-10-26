@@ -873,6 +873,52 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8, 9])
     }
 
+    /// TERM_NOTIFY 效果：发一条通知，标题、副标题、正文在回调里拷下来（回调以后改掉原来的字节，
+    /// 通知不变）；空字符串（NULL）是空的；silent 不出声。
+    func testATermNotifyEffectPostsANotice() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var added: [UNNotificationRequest] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.add = { added.append($0) }
+        func notify(tab: UInt64, title: String, subtitle: String, body: String, silent: Bool) {
+            var bytes = [Array(title.utf8), Array(subtitle.utf8), Array(body.utf8)]
+            func string(_ buf: UnsafeBufferPointer<UInt8>) -> kelp_string_s {
+                buf.isEmpty ? kelp_string_s(ptr: nil, len: 0) : kelp_string_s(ptr: buf.baseAddress, len: buf.count)
+            }
+            bytes[0].withUnsafeBufferPointer { t in
+                bytes[1].withUnsafeBufferPointer { s in
+                    bytes[2].withUnsafeBufferPointer { b in
+                        var effect = kelp_effect_s()
+                        effect.tag = KELP_EFFECT_TERM_NOTIFY.rawValue
+                        var notice = kelp_term_notify_s()
+                        notice.tab = tab
+                        notice.title = string(t)
+                        notice.subtitle = string(s)
+                        notice.body = string(b)
+                        notice.silent = silent
+                        withUnsafePointer(to: &notice) { ptr in
+                            effect.data.term_notify = ptr
+                            XCTAssertTrue(controller.handle(effect: effect))
+                        }
+                    }
+                }
+            }
+            for k in bytes.indices {
+                for i in bytes[k].indices { bytes[k][i] = UInt8(ascii: "x") }
+            }
+        }
+        notify(tab: 7, title: "claude ~/src", subtitle: "Build", body: "Tests passed.", silent: false)
+        notify(tab: 8, title: "", subtitle: "", body: "Done.", silent: true)
+
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "Kelp"])
+        XCTAssertEqual(added.map(\.content.subtitle), ["Build", ""])
+        XCTAssertEqual(added.map(\.content.body), ["Tests passed.", "Done."])
+        XCTAssertEqual(added.map { $0.content.sound == nil }, [false, true])
+        XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8])
+    }
+
     /// 通知跟着 tab 走（真库；Drawn 的窗口也发 TABS_CHANGED）。点通知（openNotice）：Kelp 到前台，到各个
     /// 窗口的 tab 列表里找那个 tab，切过去，把那个窗口带到前面。tab 关了才清它的通知（下一轮）：关的
     /// 不是窗口里最后一个 tab 时 Rust 发 TABS_CHANGED，关的是最后一个时只发 CLOSE_WINDOW；关了以后点

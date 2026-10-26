@@ -1,8 +1,12 @@
-// agent 的系统通知（S3，docs/design/direction.md）：agent 变成 Blocked 或 Done、Kelp 在后台时，Rust
-// 发 AGENT_NOTIFY（规则在 appcore 的 attention.rs，Swift 不再判断），这里发一条 UNUserNotification。
+// 系统通知。两种来源，Rust 都判断过发不发，Swift 收到就发一条 UNUserNotification：
+// - agent 的（S3，docs/design/direction.md）：agent 变成 Blocked 或 Done、Kelp 在后台时，Rust 发
+//   AGENT_NOTIFY（规则在 appcore 的 attention.rs）。通知里只放 tab 标题和一句固定的说明，不放终端
+//   内容：锁屏上也看得到。
+// - 终端里的程序发的（OSC 9、777、99，docs/design/term-notify.md）：Rust 发 TERM_NOTIFY（规则在
+//   appcore 的 term_notice.rs），文字是程序给的，已经清理、截断过。
 // - 第一次发之前请求权限；用户拒绝了就不再问，之后的通知直接丢掉。
-// - 通知里只放 tab 标题和一句固定的说明，不放终端内容：锁屏上也看得到。同一个 tab 的新通知替换旧的
-//   （identifier 只按 tab：tab 的编号整个 app 里唯一，挪到别的窗口也一样）。
+// - 同一个 tab 的新通知替换旧的，两种来源也互相替换（identifier 只按 tab：tab 的编号整个 app 里
+//   唯一，挪到别的窗口也一样）。
 // - 点通知：到各个窗口里找那个 tab 现在在哪，切过去，把窗口带到前面（Runtime.openNotice）。
 // - 点开了、tab 关掉了：从通知中心清掉那一条（Runtime.clearClosedNotices）。
 // - Kelp 在前台时到的通知不显示：侧栏的状态图标已经看得到（kelp-f6 定的 app 级规则）。
@@ -12,6 +16,18 @@
 import AppKit
 import CKelp
 import UserNotifications
+
+/// 一条系统通知：哪个 tab、标题、副标题、正文，出不出声。
+struct SystemNotice: Equatable {
+    var tab: UInt64
+    var title: String
+    var subtitle = ""
+    var body: String
+    /// 不出声（OSC 99 的 s=silent）。
+    var silent = false
+
+    var identifier: String { AgentNotice.identifier(tab) }
+}
 
 /// 一条 agent 通知：哪个 tab、为什么、tab 标题。
 struct AgentNotice: Equatable {
@@ -44,8 +60,13 @@ struct AgentNotice: Equatable {
 
     static func identifier(_ tab: UInt64) -> String { "agent-\(tab)" }
 
+    /// 发出去的样子：标题是 tab 标题（空的用 "Kelp"），正文是固定的说明。
+    var notice: SystemNotice {
+        SystemNotice(tab: tab, title: title.isEmpty ? "Kelp" : title, body: body)
+    }
+
     /// 放进通知的 userInfo，点通知时取回来。
-    var userInfo: [AnyHashable: Any] { ["agentTab": NSNumber(value: tab)] }
+    static func userInfo(_ tab: UInt64) -> [AnyHashable: Any] { ["agentTab": NSNumber(value: tab)] }
 
     /// 从 userInfo 取回 tab；不是我们发的（缺字段）时 nil。
     static func target(_ userInfo: [AnyHashable: Any]) -> UInt64? {
@@ -99,9 +120,14 @@ final class AgentNotifications: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().delegate = self
     }
 
+    /// 发一条 agent 通知（见 post(_: SystemNotice)）。
+    func post(_ notice: AgentNotice) {
+        post(notice.notice)
+    }
+
     /// 发一条。还没决定过权限时先问；拒绝了就丢掉，不再问。每次都查一次状态：用户可能在系统设置
     /// 里改过，查状态不会弹询问。
-    func post(_ notice: AgentNotice) {
+    func post(_ notice: SystemNotice) {
         authorization { [weak self] status in
             switch status {
             case .authorized, .provisional:
@@ -117,13 +143,14 @@ final class AgentNotifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    private func deliver(_ notice: AgentNotice) {
+    private func deliver(_ notice: SystemNotice) {
         let content = UNMutableNotificationContent()
         content.title = notice.title.isEmpty ? "Kelp" : notice.title
+        content.subtitle = notice.subtitle
         content.body = notice.body
-        content.sound = .default
+        content.sound = notice.silent ? nil : .default
         content.threadIdentifier = notice.identifier
-        content.userInfo = notice.userInfo
+        content.userInfo = AgentNotice.userInfo(notice.tab)
         add(UNNotificationRequest(identifier: notice.identifier, content: content, trigger: nil))
         posted.insert(notice.tab)
     }

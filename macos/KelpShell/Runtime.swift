@@ -77,7 +77,7 @@ final class Runtime {
             DispatchQueue.main.async { failed(reason) }
         }
     }
-    /// agent 的系统通知（AgentNotifications.swift）。点通知走 openNotice。
+    /// agent 和终端程序的系统通知（AgentNotifications.swift）。点通知走 openNotice。
     let notifications = AgentNotifications()
     /// 正在拖 pane 或 tab 的窗口：拖动结束前留着它（PaneDrag.swift 的 beginPaneDrag、TabDrag.swift
     /// 的 tabDragBegan）。

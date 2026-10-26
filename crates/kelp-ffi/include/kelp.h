@@ -59,6 +59,9 @@
  * 48 pt；kelp_tab_drag_s 的 rect 从"原位的 tab 挪过指针走的距离"改成"这一刻 Rust 画着的矩形"，
  * 拖出时它已经是拖动图像的大小，Swift 按它摆图，不再自己定图像的大小和位置；DRAG_IMAGE 到了以后
  * 图像的大小换成缩略图的大小。
+ *
+ * ABI 27 加了终端通知：效果 TERM_NOTIFY（40）、kelp_term_notify_s，union 加了指针成员
+ * term_notify。只追加。
  */
 
 #ifndef KELP_H
@@ -72,7 +75,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 26
+#define KELP_ABI_VERSION 27
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -360,6 +363,16 @@ typedef enum {
      * 侧栏里收起、展开组。同一次派发里每个窗口最多发一次。tab 在两个窗口之间挪动时，两个窗口都发。
      * [window] restore 是 never 时不发。 */
     KELP_EFFECT_RESTORABLE_CHANGED = 39,
+    /* 窗口：终端里的程序要发一条系统通知（OSC 9、777、99）。data.term_notify 是指针（见
+     * kelp_term_notify_s），它指的结构和里面的字符串只在这次回调期间有效。
+     * 发不发由 Rust 判断（appcore 的 term_notice.rs）：Kelp 在后台、这个 pane 用户没在看、没和
+     * agent 通知重复、没超限频。Swift 收到就发，不再判断。不跟着发 REQUEST_ATTENTION，Swift 也
+     * 不要自己跳 Dock。
+     * identifier 和 AGENT_NOTIFY 用同一个（"agent-<tab>"）：同一个 tab 只留一条，新的替换旧的，
+     * 终端通知和 agent 通知也互相替换。
+     * 点通知和 AGENT_NOTIFY 一样：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；
+     * tab 已经关了的话 kelp_tab_select 什么也不做。 */
+    KELP_EFFECT_TERM_NOTIFY = 40,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -550,6 +563,22 @@ typedef struct {
                           * UTF-8，只在这次回调期间有效。可能带路径、主机名，不要写进日志 */
 } kelp_agent_notify_s;
 
+/* TERM_NOTIFY 的数据。title、subtitle、body 是程序给的文字或 tab 标题，可能带路径、命令行、
+ * 主机名，不要写进日志。字符串都是 UTF-8，已经清理过：去掉控制字符和看不见的字符，组合字符
+ * 叠加有上限。长度按字符（Unicode 标量）算：程序给的标题超过 120 个、body 超过 512 个时截断，
+ * 末尾补一个 "…"（所以最多 121、513 个）；tab 标题（用作 title 或 subtitle 时）最多 256 个，
+ * 截断时不补 "…"，同 TABS_CHANGED 的 title。body 里的连续空白已经压成一个空格。Swift 不用再
+ * 截断或清理。空的是 {NULL, 0}。 */
+/* kelp_term_notify_s: size 64, align 8; tab 0, title 8, subtitle 24, body 40, silent 56 */
+typedef struct {
+    uint64_t tab;           /* tab 的编号，和 TABS_CHANGED 里的 id 是同一套 */
+    kelp_string_s title;    /* 通知的标题，不会是空的：程序给的标题，没给时是 tab 标题
+                             * （tab 标题不会是空的） */
+    kelp_string_s subtitle; /* 程序给了标题时是 tab 标题（好知道是哪个 tab），否则是空的 */
+    kelp_string_s body;     /* 正文，可能是空的 */
+    bool silent;            /* true：不出声（OSC 99 的 s=silent）。Swift 把 sound 设成 nil */
+} kelp_term_notify_s;
+
 /* kelp_effect_s: size 40, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -573,6 +602,7 @@ typedef struct {
         const kelp_drag_image_s *drag_image; /* 只在这次回调期间有效 */
         kelp_find_bar_s find_bar;
         kelp_find_status_s find_status;
+        const kelp_term_notify_s *term_notify; /* 只在这次回调期间有效 */
     } data;
 } kelp_effect_s;
 
