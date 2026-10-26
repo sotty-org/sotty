@@ -96,8 +96,15 @@ impl Session {
         });
         if self.core_factory.is_some() {
             let pane_id = self.panes.alloc();
+            let dir = cwd.clone();
             match self.spawn_pane(win, pane_id, grid, cwd) {
-                Some(pane) => self.panes.add_tab(id, pane_id, pane),
+                Some(pane) => {
+                    self.panes.add_tab(id, pane_id, pane);
+                    // 新目录在来源 tab 的项目根下面：项目根找到以前先跟来源 tab 在一个组（§4）。
+                    if let (Some(source), Some(dir)) = (source, dir) {
+                        self.roots.inherit(id, source, &dir);
+                    }
+                }
                 None => {
                     let emptied = self.windows.get_mut(win).is_some_and(|ws| {
                         ws.tabs.close(id);
@@ -184,6 +191,10 @@ impl Session {
             self.paths.zsh_dir.as_deref(),
             std::env::var_os("ZDOTDIR").as_deref(),
         ));
+        let launch = cwd
+            .as_deref()
+            .filter(|dir| dir.is_absolute())
+            .map(Arc::from);
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut options = SpawnOptions {
             env,
@@ -197,7 +208,8 @@ impl Session {
             options.shell = self.test_shell.clone();
         }
         match Pane::spawn(core, grid, options, gate, listener) {
-            Ok(pane) => {
+            Ok(mut pane) => {
+                pane.launch_cwd = launch;
                 info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
                 self.tokens.insert(&pane.pane_id, pane.token());
                 Some(pane)
