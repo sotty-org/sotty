@@ -190,6 +190,14 @@ impl<K: Copy + PartialEq + std::fmt::Debug> Thumbnailer<K> {
         }
     }
 
+    /// `key` 的缩略图画好了、还没取走时看一眼。
+    pub fn ready(&self, key: K) -> Option<&Thumbnail> {
+        match &self.current {
+            Some((current, State::Ready(thumb))) if *current == key => Some(thumb),
+            _ => None,
+        }
+    }
+
     /// 取 `key` 的缩略图：画好了就给，不等。取过就没了，这次拖动不再画。
     pub fn take(&mut self, key: K) -> Option<Thumbnail> {
         let (current, state) = self.current.as_mut()?;

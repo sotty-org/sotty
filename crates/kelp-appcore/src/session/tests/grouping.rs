@@ -691,6 +691,14 @@ fn dragging_within_a_group_reorders_it() {
     let v = s.view.as_ref().unwrap();
     let arranged = s.arranged_tab_layout(v, None);
     assert_eq!(arranged.tabs[3].tab, old.tabs[1].tab, "t3 moves up");
+    // 被拖的那一行和不分组时一样画在 TabDrag::drawn（离开侧栏时跟着变形）。
+    let drag = s.current_tab_drag().unwrap();
+    let view = v.renderer.window_rect();
+    assert_eq!(arranged.tabs[1], drag.drawn(&old, view, Instant::now()));
+    assert_ne!(
+        arranged.tabs[1].tab, old.tabs[1].tab,
+        "t1 follows the pointer"
+    );
     assert_eq!(arranged.headers, old.headers, "nothing leaves the group");
     assert_eq!(
         s.arrangement(None).reorder,
@@ -842,6 +850,61 @@ fn dragging_to_the_edge_scrolls_the_grouped_sidebar() {
     let end = tabbar::scrolled_rows(&w.chrome, rows.as_deref(), 12, 0.0, 1.0e6);
     assert_eq!(w.tab_scroll, end, "down to the last row");
     release(&mut h);
+}
+
+/// 分组的侧栏里拖着的 tab 按整个 view 算变形，不按侧栏、网格算：沿侧栏往下拖到 view 的底边以内
+/// 不变形，越过底边半个 TEAR 时变到 0.875，越过上边 10 pt 时按 10 pt 算，画的矩形和按 view 算的
+/// 一样。侧栏在右边时网格从标题条下面开始，比 view 矮。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_grouped_drag_morphs_past_the_edge_of_the_view() {
+    use crate::tabdrag::TEAR;
+    for placement in [TabPlacement::Left, TabPlacement::Right] {
+        let (mut h, _) = window_of(3, placement, GroupBy::Status);
+        let view = h.app.windows.view(WIN).unwrap().renderer.window_rect();
+        if placement == TabPlacement::Right {
+            let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
+            assert!(
+                grid.y > view.y,
+                "the grid starts below the title strip: {grid:?}"
+            );
+        }
+        let (x, _) = tab_center(&h, 1);
+        let drawn = |h: &Offscreen| {
+            let s = ws(&h.app);
+            let w = s.view.as_ref().unwrap();
+            let drag = s.reordering().unwrap();
+            let plain = s.tab_layout(w);
+            (
+                drag.progress(&plain, view),
+                arranged(h).tabs[1],
+                drag.drawn(&plain, view, Instant::now()),
+                plain.tabs[1].tab,
+            )
+        };
+        hold_tab_at(&mut h, 1, (x, view.y + view.h - 2.0));
+        let (t, got, want, tab) = drawn(&h);
+        assert_eq!(t, 0.0, "inside the view ({placement:?})");
+        assert_eq!(got, want);
+        assert_eq!((got.tab.w, got.tab.h), (tab.w, tab.h));
+        h.app
+            .pointer_moved(WIN, px(x, view.y + view.h + TEAR / 2.0));
+        h.app.render(WIN);
+        let (t, got, want, tab) = drawn(&h);
+        assert_eq!(t, 0.875, "half a TEAR past the bottom ({placement:?})");
+        assert_eq!(got, want);
+        assert_ne!(got.tab.h, tab.h, "morphing");
+        h.app.pointer_moved(WIN, px(x, view.y - 10.0));
+        h.app.render(WIN);
+        let (t, got, want, _) = drawn(&h);
+        assert_eq!(
+            t,
+            crate::sidebar_anim::ease_out(10.0 / TEAR),
+            "10 pt past the top ({placement:?})"
+        );
+        assert_eq!(got, want);
+        release(&mut h);
+    }
 }
 
 /// 分组的侧栏和不分组时一样收系统拖动：拖出去的 tab 原位收起，经过时有落点，指针在两端时自动

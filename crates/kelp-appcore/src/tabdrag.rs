@@ -3,16 +3,17 @@
 //! [`Release`] 去挪 tab。
 //!
 //! - 按下后移动不到 [`THRESHOLD`] 不算拖动：单击切换 tab 不受影响；
-//! - 拖动时被拖的 tab 跟着指针（只沿排列方向），其他 tab 立即让出位置；
-//! - 指针离开 tab 栏（竖排时是侧栏）时预览回到原位，这时松开就是取消；沿垂直于 tab 栏的方向
-//!   离开超过 [`TEAR`]，或者沿排列方向越过 view 的边超过 [`TEAR`]，就拖出来了
-//!   （[`TabDrag::torn`]），app 改走系统的拖动会话（kelp.h 的 BEGIN_TAB_DRAG）；
+//! - 拖动时被拖的 tab 跟着指针，其他 tab 立即让出位置；
+//! - 指针离开 tab 栏（竖排时是侧栏）时其他 tab 回到原位，这时松开就是取消；被拖的 tab 跟着指针
+//!   一点点变成拖动图像（[`TabDrag::drawn`]）。沿垂直于 tab 栏的方向离开超过 [`TEAR`]，或者沿
+//!   排列方向越过 view 的边超过 [`TEAR`]，就拖出来了（[`TabDrag::torn`]），这时它正好是拖动图像
+//!   的样子，app 改走系统的拖动会话（kelp.h 的 BEGIN_TAB_DRAG）；
 //! - 按 Esc（[`TabDrag::cancel`]）也是取消：tab 回到原位，直到松开都不再跟着指针。
 //!
 //! 系统拖动经过 tab 栏时的排法也在这里：从这个窗口拖出去的 tab 原位收起，指针所在的那一格
 //! 让出来（[`Opening`]、[`gap_at`]、[`open_up`]）；指针在两端时自动滚动（[`edge_speed`]）。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kelp_render::ui::Rect;
 
@@ -21,8 +22,18 @@ use crate::tabbar::{Layout, TabRects};
 /// 按下后移动超过这么多（逻辑 pt）才算开始拖动。
 pub const THRESHOLD: f32 = 4.0;
 
-/// 拖动中沿垂直于 tab 栏的方向离开 tab 栏超过这么多（逻辑 pt），tab 就拖出来了。
-pub const TEAR: f32 = 24.0;
+/// 拖动中沿垂直于 tab 栏的方向离开 tab 栏超过这么多（逻辑 pt），tab 就拖出来了。离开的这一段里
+/// 被拖的 tab 从 tab 变成拖动图像（[`TabDrag::progress`]）。
+pub const TEAR: f32 = 48.0;
+
+/// 没有缩略图时拖动图像（标题图）的宽（逻辑 pt）：tab 的宽夹到这个范围里。
+pub const TITLE_IMAGE_WIDTH: (f32, f32) = (80.0, 240.0);
+
+/// 标题图的高（逻辑 pt）。
+pub const TITLE_IMAGE_HEIGHT: f32 = 28.0;
+
+/// 缩略图画好以后，拖动图像从标题图的大小长到缩略图的大小用的时间（ease-out）。
+pub const GROW: Duration = Duration::from_millis(200);
 
 /// 指针离 tab 露出区的一端不到这么多（逻辑 pt）时，tab 栏自动滚动。
 pub const EDGE: f32 = 24.0;
@@ -41,6 +52,11 @@ pub struct TabDrag {
     pointer: (f32, f32),
     /// 按下时指针到被拖 tab 起点（沿排列方向）的距离，拖动时保持不变。
     grab: f32,
+    /// 按下时指针在被拖 tab 里的比例位置（横、竖，0–1）：变成拖动图像以后，指针还在图像里的
+    /// 这个比例位置上。
+    grip: (f32, f32),
+    /// 缩略图画好了：它的大小（逻辑 pt）和画好的时刻（[`TabDrag::image_size`]）。
+    thumb: Option<((f32, f32), Instant)>,
     dragging: bool,
     /// 按了 Esc：手势还没结束（鼠标还按着），但已经不算拖动。
     cancelled: bool,
@@ -60,15 +76,24 @@ pub enum Release {
 impl TabDrag {
     /// 在第 `from` 个 tab 上按下。
     pub fn press(layout: &Layout, from: usize, x: f32, y: f32) -> Self {
-        let start = layout
-            .tabs
-            .get(from)
-            .map_or(0.0, |t| along(layout, t.tab.x, t.tab.y));
+        let tab = layout.tabs.get(from).map(|t| t.tab);
+        let start = tab.map_or(0.0, |t| along(layout, t.x, t.y));
+        let fraction = |d: f32, len: f32| {
+            if len > 0.0 {
+                (d / len).clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        };
         TabDrag {
             from,
             press: (x, y),
             pointer: (x, y),
             grab: along(layout, x, y) - start,
+            grip: tab.map_or((0.5, 0.5), |t| {
+                (fraction(x - t.x, t.w), fraction(y - t.y, t.h))
+            }),
+            thumb: None,
             dragging: false,
             cancelled: false,
         }
@@ -118,9 +143,12 @@ impl TabDrag {
     /// 超过 [`TEAR`]（用户 10-25 定：侧栏第一个 tab 往上拖要能拖出来）。在 view 里沿排列方向越过
     /// 列表的两头不算，照旧排序、自动滚动。
     pub fn torn(&self, layout: &Layout, view: Rect) -> bool {
-        if !self.dragging() {
-            return false;
-        }
+        self.dragging() && self.out(layout, view) > TEAR
+    }
+
+    /// 指针离开 tab 栏多远（逻辑 pt）：沿垂直于 tab 栏的方向离开 tab 栏的距离，和沿排列方向越过
+    /// `view` 的边的距离，取大的。在 view 里沿排列方向越过列表的两头不算。
+    pub fn out(&self, layout: &Layout, view: Rect) -> f32 {
         let (x, y) = self.pointer;
         let b = layout.bar;
         let (across, along) = if layout.vertical {
@@ -128,16 +156,42 @@ impl TabDrag {
         } else {
             ((y, b.y, b.y + b.h), (x, view.x, view.x + view.w))
         };
-        let out = |(p, lo, hi): (f32, f32, f32)| p < lo - TEAR || p > hi + TEAR;
-        out(across) || out(along)
+        let beyond = |(p, lo, hi): (f32, f32, f32)| (lo - p).max(p - hi).max(0.0);
+        beyond(across).max(beyond(along))
     }
 
-    /// 被拖的 tab 跟着指针画的话在哪：原位的整块 tab 挪过指针从按下以来移动的距离，两个方向都
-    /// 跟（拖出来以后不再夹在 tab 栏里）。拖动图像从这里开始，指针在图像里的位置和按下时一样。
-    pub fn follow_rect(&self, layout: &Layout) -> Option<Rect> {
-        let t = layout.tabs.get(self.from)?.tab;
-        let (dx, dy) = (self.pointer.0 - self.press.0, self.pointer.1 - self.press.1);
-        Some(Rect::new(t.x + dx, t.y + dy, t.w, t.h))
+    /// 被拖的 tab 变成拖动图像变到了哪：0 是 tab，1 是拖动图像。按离开 tab 栏的距离
+    /// （[`TabDrag::out`]）算，到 [`TEAR`] 是 1，ease-out。没在拖时是 0。
+    pub fn progress(&self, layout: &Layout, view: Rect) -> f32 {
+        if !self.dragging() {
+            return 0.0;
+        }
+        crate::sidebar_anim::ease_out((self.out(layout, view) / TEAR).min(1.0))
+    }
+
+    /// 缩略图画好了，`size` 是它的大小（逻辑 pt）：拖动图像从这时起在 [`GROW`] 里长到这么大。
+    pub fn thumb_ready(&mut self, size: (f32, f32), now: Instant) {
+        self.thumb = Some((size, now));
+    }
+
+    /// 拖动图像的大小还在长（[`TabDrag::image_size`]）：画着变形的话还要帧。
+    pub fn growing(&self, now: Instant) -> bool {
+        self.thumb
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) < GROW)
+    }
+
+    /// 拖动图像的大小（逻辑 pt），`tab` 是被拖的 tab：没有缩略图时是标题图（宽是 tab 的宽夹到
+    /// [`TITLE_IMAGE_WIDTH`]，高 [`TITLE_IMAGE_HEIGHT`]）；缩略图画好以后在 [`GROW`] 里长到缩略图
+    /// 的大小。
+    pub fn image_size(&self, tab: Rect, now: Instant) -> (f32, f32) {
+        let (lo, hi) = TITLE_IMAGE_WIDTH;
+        let title = (tab.w.clamp(lo, hi), TITLE_IMAGE_HEIGHT);
+        let Some((thumb, at)) = self.thumb else {
+            return title;
+        };
+        let k = now.saturating_duration_since(at).as_secs_f32() / GROW.as_secs_f32();
+        let k = crate::sidebar_anim::ease_out(k.min(1.0));
+        (lerp(title.0, thumb.0, k), lerp(title.1, thumb.1, k))
     }
 
     /// 被拖的 tab 现在的起点（沿排列方向，逻辑 pt）：指针的位置减去按下时指针到 tab 起点的距离。
@@ -190,9 +244,9 @@ impl TabDrag {
         }
     }
 
-    /// 拖动中的样子：其他 tab 让出位置，被拖的 tab 跟着指针，夹在露出来的区域里。下标还是
-    /// 原来的顺序，只是位置变了；没在拖时原样返回。
-    pub fn arrange(&self, layout: &Layout) -> Layout {
+    /// 拖动中的样子：其他 tab 让出位置，被拖的 tab 画在 [`TabDrag::drawn`]。下标还是原来的
+    /// 顺序，只是位置变了；没在拖时原样返回。
+    pub fn arrange(&self, layout: &Layout, view: Rect, now: Instant) -> Layout {
         let mut out = layout.clone();
         let count = layout.tabs.len();
         if !self.dragging() || self.from >= count {
@@ -212,25 +266,52 @@ impl TabDrag {
             };
             *rects = shift(layout, rects, (slot as f32 - i as f32) * item);
         }
-        out.tabs[self.from] = self.pinned(layout);
+        out.tabs[self.from] = self.drawn(layout, view, now);
         out
     }
 
-    /// 拖动中被拖的 tab 画在哪：跟着指针，夹在露出来的区域里；指针在 tab 栏外面时在原位。
-    /// `layout` 是没让位的布局。
-    pub fn pinned(&self, layout: &Layout) -> TabRects {
+    /// 被拖的 tab 这一刻画在哪。`layout` 是没让位的布局，`view` 是整个 view。
+    /// - 在 tab 栏里（[`TabDrag::progress`] 为 0）：大小不变，两个方向都跟着指针，沿排列方向
+    ///   夹在露出来的区域里；
+    /// - 离开 tab 栏以后按进度变成拖动图像：大小从 tab 变成 [`TabDrag::image_size`]，指针在里面的
+    ///   比例位置和按下时在 tab 里的一样；沿排列方向的夹紧跟着慢慢松开，离开 tab 栏的那一下
+    ///   不横跳。分组的侧栏里标题的缩进（[`Layout::indent`]）也跟着进度退到 0，离开侧栏的那一下
+    ///   标题不横跳。进度到 1 时就是拖动图像（kelp.h 的 BEGIN_TAB_DRAG 的 rect）。
+    pub fn drawn(&self, layout: &Layout, view: Rect, now: Instant) -> TabRects {
         let original = &layout.tabs[self.from];
-        let here = along(layout, original.tab.x, original.tab.y);
-        let wanted = self.lead(layout).unwrap_or(here);
-        let item = length(layout, &original.tab);
+        let tab = original.tab;
+        let (x, y) = self.pointer;
+        let here = along(layout, tab.x, tab.y);
+        let free = along(layout, x, y) - self.grab;
+        let item = length(layout, &tab);
         let area = layout.area;
         let (lo, hi) = if layout.vertical {
             (area.y, area.y + area.h - item)
         } else {
             (area.x, area.x + area.w - item)
         };
-        let to_pos = wanted.min(hi).max(lo);
-        shift(layout, original, to_pos - here)
+        let t = self.progress(layout, view);
+        let by = lerp(free.min(hi).max(lo), free, t) - here;
+        let (dx, dy) = if layout.vertical {
+            (x - self.press.0, by)
+        } else {
+            (by, y - self.press.1)
+        };
+        if t == 0.0 {
+            return offset(original, dx, dy);
+        }
+        let moved = Rect::new(tab.x + dx, tab.y + dy, tab.w, tab.h);
+        let (w, h) = self.image_size(tab, now);
+        let image = Rect::new(x - self.grip.0 * w, y - self.grip.1 * h, w, h);
+        crate::tabbar::indented(
+            Rect::new(
+                lerp(moved.x, image.x, t),
+                lerp(moved.y, image.y, t),
+                lerp(moved.w, image.w, t),
+                lerp(moved.h, image.h, t),
+            ),
+            layout.indent * (1.0 - t),
+        )
     }
 }
 
@@ -379,17 +460,24 @@ fn length(layout: &Layout, r: &Rect) -> f32 {
 }
 
 fn shift(layout: &Layout, rects: &TabRects, by: f32) -> TabRects {
-    let (dx, dy) = if layout.vertical {
-        (0.0, by)
+    if layout.vertical {
+        offset(rects, 0.0, by)
     } else {
-        (by, 0.0)
-    };
+        offset(rects, by, 0.0)
+    }
+}
+
+fn offset(rects: &TabRects, dx: f32, dy: f32) -> TabRects {
     let m = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
     TabRects {
         tab: m(rects.tab),
         title: m(rects.title),
         slot: m(rects.slot),
     }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 fn contains(r: Rect, (x, y): (f32, f32)) -> bool {
@@ -404,6 +492,9 @@ mod tests {
     const H: f32 = 32.0;
     /// 竖排时第一行 tab 的顶边：头部再加节标题那一行。
     const TOP: f32 = H + tabbar::SECTION_HEIGHT;
+
+    /// 整个 view：横排、竖排的 tab 栏都在里面。
+    const VIEW: Rect = Rect::new(0.0, 0.0, 900.0, 700.0);
 
     /// 横排 5 个 tab，每个 100 pt 宽，从 x = 0 开始。
     fn row() -> Layout {
@@ -422,7 +513,7 @@ mod tests {
         let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
         assert!(!d.moved(152.0, 18.0), "under the threshold");
         assert_eq!(d.release(&l), Release::Click);
-        assert_eq!(d.arrange(&l), l);
+        assert_eq!(d.arrange(&l, VIEW, Instant::now()), l);
     }
 
     #[test]
@@ -435,7 +526,7 @@ mod tests {
         // 中点到 300 以后落在第 3 个位置
         d.moved(310.0, 16.0);
         assert_eq!(d.target(&l), 3);
-        let a = d.arrange(&l);
+        let a = d.arrange(&l, VIEW, Instant::now());
         // 2、3 往左让出一格，0、4 不动，被拖的跟着指针
         assert_eq!(a.tabs[2].tab.x, 100.0);
         assert_eq!(a.tabs[3].tab.x, 200.0);
@@ -459,7 +550,7 @@ mod tests {
         assert_eq!(d.release(&l), Release::Cancel);
         d.moved(20.0, 16.0);
         assert_eq!(d.target(&l), 0);
-        let a = d.arrange(&l);
+        let a = d.arrange(&l, VIEW, Instant::now());
         assert_eq!(a.tabs[0].tab.x, 100.0);
         assert_eq!(a.tabs[2].tab.x, 300.0);
         assert_eq!(a.tabs[3].tab.x, 0.0, "clamped to the start of the area");
@@ -468,7 +559,7 @@ mod tests {
         let mut d = TabDrag::press(&l, 0, 50.0, 16.0);
         d.moved(520.0, 16.0);
         assert_eq!(d.target(&l), 4);
-        assert_eq!(d.arrange(&l).tabs[0].tab.x, 400.0);
+        assert_eq!(d.arrange(&l, VIEW, Instant::now()).tabs[0].tab.x, 400.0);
     }
 
     #[test]
@@ -480,7 +571,14 @@ mod tests {
         // 拖到网格上
         d.moved(270.0, 200.0);
         assert_eq!(d.target(&l), 1);
-        assert_eq!(d.arrange(&l), l, "preview shows the original order");
+        let a = d.arrange(&l, VIEW, Instant::now());
+        for i in [0, 2, 3, 4] {
+            assert_eq!(
+                a.tabs[i], l.tabs[i],
+                "the others are back in the original order"
+            );
+        }
+        assert_ne!(a.tabs[1], l.tabs[1], "the dragged one follows the pointer");
         assert_eq!(d.release(&l), Release::Cancel);
     }
 
@@ -495,7 +593,7 @@ mod tests {
         assert_eq!(d.from(), 1);
         assert!(d.dragging());
         assert_eq!(d.target(&l4), 2, "pointer is over the third slot");
-        assert_eq!(d.arrange(&l4).tabs[0], l4.tabs[0]);
+        assert_eq!(d.arrange(&l4, VIEW, Instant::now()).tabs[0], l4.tabs[0]);
     }
 
     #[test]
@@ -527,7 +625,11 @@ mod tests {
         assert!(d.cancel());
         assert!(!d.dragging());
         assert_eq!(d.drop_slot(&l), None);
-        assert_eq!(d.arrange(&l), l, "back to the original order");
+        assert_eq!(
+            d.arrange(&l, VIEW, Instant::now()),
+            l,
+            "back to the original order"
+        );
         assert!(d.moved(320.0, 16.0), "later moves still belong to the drag");
         assert!(!d.dragging(), "and do not restart it");
         assert_eq!(d.release(&l), Release::Cancel);
@@ -545,7 +647,7 @@ mod tests {
         assert_eq!(d.target(&l), 0);
         d.moved(100.0, row_y(2) + 10.0);
         assert_eq!(d.target(&l), 2);
-        let a = d.arrange(&l);
+        let a = d.arrange(&l, VIEW, Instant::now());
         assert_eq!(a.tabs[1].tab.y, row_y(0));
         assert_eq!(a.tabs[2].tab.y, row_y(1));
         assert_eq!(a.tabs[0].tab.y, row_y(2));
@@ -608,14 +710,171 @@ mod tests {
         assert!(d.torn(&c, view), "left of the sidebar");
     }
 
-    /// 拖出来时的矩形：整块 tab 跟着指针，两个方向都跟。
+    /// 分组的侧栏：在栏里拖时标题照旧缩进；离开侧栏以后缩进跟着进度退到 0，刚离开时标题不横跳，
+    /// 到 1 时就是拖动图像，不缩进。
     #[test]
-    fn the_follow_rect_moves_with_the_pointer() {
+    fn the_group_indent_follows_the_morph() {
+        let rows = [
+            tabbar::Row::Header(0),
+            tabbar::Row::Tab(0),
+            tabbar::Row::Tab(1),
+        ];
+        let l = tabbar::layout_rows(Rect::new(0.0, 0.0, 220.0, 640.0), H, 0.0, &rows, 2, 0.0);
+        let indent = |r: &TabRects| r.title.x - r.tab.x;
+        let flush = indent(&tabbar::tab_rects(l.tabs[0].tab));
+        assert!(l.indent > 0.0);
+        assert_eq!(indent(&l.tabs[0]), flush + l.indent);
+        let now = Instant::now();
+        let y = l.tabs[0].tab.y + l.tabs[0].tab.h / 2.0;
+        let mut d = TabDrag::press(&l, 0, 100.0, y);
+        d.moved(100.0, y + 40.0);
+        assert!(d.dragging());
+        assert_eq!(d.progress(&l, VIEW), 0.0);
+        assert_eq!(
+            indent(&d.drawn(&l, VIEW, now)),
+            flush + l.indent,
+            "in the sidebar"
+        );
+        d.moved(220.5, y + 40.0);
+        let t = d.progress(&l, VIEW);
+        assert!(t > 0.0 && t < 0.05, "{t}");
+        let out = indent(&d.drawn(&l, VIEW, now));
+        assert!((out - (flush + l.indent)).abs() < 1.0, "jumped to {out}");
+        d.moved(220.0 + TEAR + 10.0, y + 40.0);
+        assert_eq!(d.progress(&l, VIEW), 1.0);
+        assert_eq!(indent(&d.drawn(&l, VIEW, now)), flush, "the drag image");
+    }
+
+    /// 变形的进度：在 tab 栏里是 0，离开 tab 栏按距离 ease-out 到 TEAR 是 1；沿排列方向越过 view
+    /// 的边也算，在 view 里越过列表两头不算；没拖起来、取消了都是 0。
+    #[test]
+    fn the_morph_follows_the_distance_out_of_the_bar() {
+        assert_eq!(TEAR, 48.0, "kelp.h says 48 pt");
         let l = row();
+        // 按在 tab 的下边附近，挪出 tab 栏还不到阈值。
+        let mut d = TabDrag::press(&l, 1, 150.0, H - 2.0);
+        d.moved(150.0, H + 1.5);
+        assert!(!d.dragging());
+        assert_eq!(d.out(&l, VIEW), 1.5);
+        assert_eq!(d.progress(&l, VIEW), 0.0, "not dragging yet");
+        d.moved(150.0, 16.0);
+        assert!(d.dragging());
+        assert_eq!(d.progress(&l, VIEW), 0.0, "still in the bar");
+        assert_eq!(d.out(&l, VIEW), 0.0);
+        d.moved(150.0, H + TEAR / 2.0);
+        assert_eq!(d.out(&l, VIEW), TEAR / 2.0);
+        assert_eq!(d.progress(&l, VIEW), 0.875, "ease-out halfway");
+        d.moved(150.0, -TEAR / 2.0);
+        assert_eq!(d.progress(&l, VIEW), 0.875, "above the bar");
+        d.moved(150.0, H + TEAR);
+        assert_eq!(d.progress(&l, VIEW), 1.0);
+        d.moved(150.0, H + 3.0 * TEAR);
+        assert_eq!(d.progress(&l, VIEW), 1.0, "stays at 1");
+        d.moved(700.0, 16.0);
+        assert_eq!(d.progress(&l, VIEW), 0.0, "past the plus, inside the view");
+        d.moved(900.0 + TEAR / 2.0, 16.0);
+        assert_eq!(d.progress(&l, VIEW), 0.875, "out of the view on the right");
+        d.moved(-TEAR / 2.0, 16.0);
+        assert_eq!(d.progress(&l, VIEW), 0.875, "out of the view on the left");
+        assert!(d.cancel());
+        assert_eq!(d.progress(&l, VIEW), 0.0, "cancelled");
+    }
+
+    /// 在 tab 栏里：大小不变，两个方向都跟着指针，沿排列方向夹在露出区里。
+    #[test]
+    fn in_the_bar_the_tab_follows_both_ways_and_stays_a_tab() {
+        let l = row();
+        let now = Instant::now();
         let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
-        d.moved(170.0, 90.0);
-        assert_eq!(d.follow_rect(&l), Some(Rect::new(120.0, 74.0, 100.0, H)));
-        assert_eq!(d.clone().with_from(9).follow_rect(&l), None);
+        d.moved(170.0, 20.0);
+        assert_eq!(
+            d.drawn(&l, VIEW, now),
+            offset(&l.tabs[1], 20.0, 4.0),
+            "moved by the pointer, title and slot too"
+        );
+        d.moved(600.0, 10.0);
+        assert_eq!(d.drawn(&l, VIEW, now).tab, Rect::new(400.0, -6.0, 100.0, H));
+        let c = column();
+        let mut d = TabDrag::press(&c, 0, 100.0, H + 10.0);
+        d.moved(130.0, H + 70.0);
+        let r = c.tabs[0].tab;
+        assert_eq!(
+            d.drawn(&c, VIEW, now).tab,
+            Rect::new(r.x + 30.0, r.y + 60.0, r.w, r.h)
+        );
+    }
+
+    /// 离开 tab 栏 TEAR 时正好是拖动图像：标题图的大小（宽是 tab 的宽夹到 80–240），指针在里面
+    /// 的比例位置和按下时在 tab 里的一样。半路上在 tab 和图像之间。
+    #[test]
+    fn out_of_the_bar_the_tab_becomes_the_drag_image() {
+        let l = row();
+        let now = Instant::now();
+        // 按在 tab 的 (25%, 75%)。
+        let mut d = TabDrag::press(&l, 1, 125.0, 24.0);
+        let (px, py) = (300.0, H + TEAR);
+        d.moved(px, py);
+        let image = d.drawn(&l, VIEW, now).tab;
+        assert_eq!(
+            image,
+            Rect::new(px - 25.0, py - 21.0, 100.0, TITLE_IMAGE_HEIGHT)
+        );
+        assert_eq!(d.drawn(&l, VIEW, now), tabbar::tab_rects(image));
+        d.moved(px, H + TEAR / 2.0);
+        let half = d.drawn(&l, VIEW, now).tab;
+        assert!(half.h > TITLE_IMAGE_HEIGHT && half.h < H, "{half:?}");
+
+        // 窄的 tab 放大到 80，宽的（侧栏里的一行）夹到 240。
+        let tab = |w: f32| Rect::new(0.0, 0.0, w, H);
+        assert_eq!(d.image_size(tab(60.0), now), (80.0, TITLE_IMAGE_HEIGHT));
+        assert_eq!(d.image_size(tab(300.0), now), (240.0, TITLE_IMAGE_HEIGHT));
+    }
+
+    /// 离开 tab 栏的那一下沿排列方向不跳：指针在露出区外面（夹住了）时往下拖出一点点，tab 还在
+    /// 夹住的位置附近，拖远了才松开到跟着指针。
+    #[test]
+    fn leaving_the_bar_near_the_end_does_not_jump() {
+        let l = row();
+        let now = Instant::now();
+        let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
+        d.moved(700.0, 16.0);
+        let clamped = d.drawn(&l, VIEW, now).tab;
+        assert_eq!(clamped.x, 400.0);
+        d.moved(700.0, H + 0.01);
+        let just_out = d.drawn(&l, VIEW, now).tab;
+        assert!((just_out.x - clamped.x).abs() < 0.5, "{just_out:?}");
+        // 半路上：夹住的位置（400）按进度往指针那边（650）松开，再和图像按进度插值。
+        d.moved(700.0, H + TEAR / 2.0);
+        let t = 0.875;
+        let loosened = 400.0 + (650.0 - 400.0) * t;
+        let x = loosened + (650.0 - loosened) * t;
+        assert!((d.drawn(&l, VIEW, now).tab.x - x).abs() < 0.01, "{x}");
+        d.moved(700.0, H + TEAR);
+        assert_eq!(
+            d.drawn(&l, VIEW, now).tab.x,
+            700.0 - 50.0,
+            "follows the pointer"
+        );
+    }
+
+    /// 缩略图画好以后，拖动图像从标题图的大小在 GROW 里 ease-out 长到缩略图的大小。
+    #[test]
+    fn the_image_grows_to_the_thumbnail() {
+        let l = row();
+        let t0 = Instant::now();
+        let mut d = TabDrag::press(&l, 1, 150.0, 16.0);
+        let tab = l.tabs[1].tab;
+        assert!(!d.growing(t0));
+        assert_eq!(d.image_size(tab, t0), (100.0, TITLE_IMAGE_HEIGHT));
+        d.thumb_ready((200.0, 128.0), t0);
+        assert!(d.growing(t0));
+        assert_eq!(d.image_size(tab, t0), (100.0, TITLE_IMAGE_HEIGHT));
+        assert_eq!(d.image_size(tab, t0 + GROW / 2), (187.5, 115.5));
+        assert!(!d.growing(t0 + GROW));
+        assert_eq!(d.image_size(tab, t0 + GROW), (200.0, 128.0));
+        d.moved(150.0, H + TEAR);
+        let r = d.drawn(&l, VIEW, t0 + GROW).tab;
+        assert_eq!(r, Rect::new(150.0 - 100.0, H + TEAR - 64.0, 200.0, 128.0));
     }
 
     /// 空位：指针在哪一格就是哪一格，两头之外算第一格、最后一格；不在 tab 栏上、侧栏折叠时

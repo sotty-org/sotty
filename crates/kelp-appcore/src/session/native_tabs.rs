@@ -19,6 +19,7 @@ impl Session {
                 let layout = ws.arranged_tab_layout(w, None);
                 (from, layout.tabs.get(from).map(|t| t.tab))
             }),
+            morph_image: w.morph_image.is_some(),
             torn: self.torn_tab(ws),
             drop: ws.drop_gap().zip(ws.drop_hint.map(|h| h.at)),
             sliding: ws.tab_slide.moving().then_some(now),
@@ -243,6 +244,15 @@ impl Session {
             active: ws.tabs.active_index(),
             hovered: ws.view.as_ref().and_then(|w| w.tab_hover),
             dragging: ws.dragged_tab(),
+            morph: ws.tab_slide.morph().map(|(index, t)| tabbar::Morph {
+                index,
+                t,
+                image: ws.view.as_ref().and_then(|w| w.morph_image.clone()),
+                backdrop: ws.view.as_ref().map_or(Default::default(), |w| {
+                    let bg = w.renderer.theme().terminal.bg;
+                    kelp_render::ui::Rgba::rgb(bg.r, bg.g, bg.b)
+                }),
+            }),
             drop_slot: ws.tab_drop_slot(torn),
             faded: torn.filter(|_| opening.out.is_none()),
             hidden: opening.out,

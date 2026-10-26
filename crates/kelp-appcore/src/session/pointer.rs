@@ -608,6 +608,10 @@ impl Session {
                         let layout = ws.tab_layout(w);
                         let (x, y) = Self::logical(w, pos);
                         ws.tab_drag = Some((TabDrag::press(&layout, i, x, y), id));
+                        // 上一次拖动的缩略图不用了。
+                        if let Some(w) = ws.view.as_mut() {
+                            w.morph_image = None;
+                        }
                     }
                 }
                 // 关闭在松开时才执行（见 `release_click`），按下只记下是哪个 ×。

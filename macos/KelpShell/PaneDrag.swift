@@ -85,11 +85,19 @@ struct DragImage {
     var image: NSImage
     /// 指针落在图像的哪个比例位置：x 从左边、y 从下边算，0...1（规则见 Drop.swift 的"拖动图像的锚点"）。
     var anchor: CGPoint
+    /// 图像现在摆多大（pt）。一般就是 image 的大小；从小长到大的过程中（DragGrowth）是中间的大小，
+    /// 图像缩放着画。
+    var size: NSSize
+
+    init(image: NSImage, anchor: CGPoint, size: NSSize? = nil) {
+        self.image = image
+        self.anchor = anchor
+        self.size = size ?? image.size
+    }
 
     /// 指针在 pointer（view 的坐标，不翻转）时图像的 frame：指针落在图像的 anchor 比例位置上。
     func frame(at pointer: NSPoint) -> NSRect {
-        let size = image.size
-        return NSRect(
+        NSRect(
             x: pointer.x - anchor.x * size.width, y: pointer.y - anchor.y * size.height, width: size.width,
             height: size.height)
     }
@@ -192,6 +200,7 @@ extension TerminalWindowController: NSDraggingSource {
     /// 时先看要不要开新窗口（TabDrag.swift），再告诉 Rust 拖完了（kelp.h：所有结局都调，开新窗口的
     /// 要在 kelp_tab_move_to_new_window 之后），最后补报指针。
     func sessionEnded(at screenPoint: NSPoint, operation: NSDragOperation) {
+        stopGrowth()
         dragImage = nil
         dragItem = nil
         dragSession = nil
@@ -257,25 +266,49 @@ extension TerminalWindowController: NSDraggingSource {
         }
     }
 
-    /// 开拖动会话：指针落在图像的锚点上，开了就记下拖的是什么和图像（dragItem、dragImage）。
-    func beginSession(_ drag: ChromeDrop, _ image: DragImage, event: NSEvent, slidesBack: Bool) -> Bool {
+    /// 开拖动会话，开了就记下拖的是什么和图像（dragItem、dragImage）。图像摆在 frame（view 的坐标）；
+    /// 没给时指针落在图像的锚点上。
+    func beginSession(
+        _ drag: ChromeDrop, _ image: DragImage, frame: NSRect? = nil, event: NSEvent, slidesBack: Bool
+    ) -> Bool {
         let item = NSDraggingItem(pasteboardWriter: drag.pasteboardItem)
         let pointer = view.convert(event.locationInWindow, from: nil)
-        item.setDraggingFrame(image.frame(at: pointer), contents: image.image)
+        item.setDraggingFrame(frame ?? image.frame(at: pointer), contents: image.image)
         guard Self.beginDraggingSession(view, [item], event, self, slidesBack) else { return false }
         dragItem = drag
         dragImage = image
         return true
     }
 
-    /// DRAG_IMAGE：缩略图画好了。kind、id 对不上正在拖的东西、会话已经结束（dragItem 是 nil）时不管。
-    /// 新图沿用原来的锚点（Drop.swift 的"拖动图像的锚点"）。哪个窗口正藏着图像时只记下，放回时再换
-    /// 会话的图像（flushSessionImage），免得改了会话那层把藏着的图露出来。
+    /// DRAG_IMAGE：缩略图画好了。像素只在这次回调期间有效，先拷下来（Debug 构建设了
+    /// KELP_FAKE_THUMB_DELAY_MS 时晚一点再用）。
     func dragImageArrived(_ c: kelp_drag_image_s) {
-        guard let item = dragItem, item.kind == c.kind, item.id == c.id, let old = dragImage,
+        guard
             let thumb = DragImage.thumbnail(c.thumb, width: c.thumb_w, height: c.thumb_h, stride: c.thumb_stride)
         else { return }
-        dragImage = DragImage(image: DragImage.image(thumb, scale: window.backingScaleFactor), anchor: old.anchor)
+        let (kind, id) = (c.kind, c.id)
+        if let delay = Self.fakeThumbDelay {
+            let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.useDragImage(thumb, kind: kind, id: id) }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            return
+        }
+        useDragImage(thumb, kind: kind, id: id)
+    }
+
+    /// 换成缩略图。kind、id 对不上正在拖的东西、会话已经结束（dragItem 是 nil）时不管。新图沿用原来的
+    /// 锚点（Drop.swift 的"拖动图像的锚点"），先按现在的大小摆，再长到缩略图的大小（DragGrowth.swift）。
+    func useDragImage(_ thumb: CGImage, kind: UInt8, id: UInt64) {
+        guard let item = dragItem, item.kind == kind, item.id == id, let old = dragImage else { return }
+        let image = DragImage.image(thumb, scale: window.backingScaleFactor)
+        dragImage = DragImage(image: image, anchor: old.anchor, size: old.size)
+        growDragImage(to: image.size)
+    }
+
+    /// 会话的图像换成 dragImage 现在的样子。哪个窗口正藏着图像时只记下，放回时再换
+    /// （flushSessionImage），免得改了会话那层把藏着的图露出来。
+    func showSessionImage() {
         if (runtime?.windows ?? [self]).contains(where: { $0.view.dragImageHidden }) {
             sessionImageStale = true
         } else {

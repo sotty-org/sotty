@@ -457,7 +457,7 @@ impl WindowState {
                 .position(|&r| r == tabbar::Row::Tab(from))?,
         };
         if from < layout.tabs.len() {
-            layout.tabs[from] = drag.pinned(&plain);
+            layout.tabs[from] = drag.drawn(&plain, v.renderer.window_rect(), Instant::now());
         }
         Some(GroupedDrag {
             layout,

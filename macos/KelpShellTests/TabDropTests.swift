@@ -241,7 +241,7 @@ extension RuntimeTests {
 
     /// 拖动图像换成 Rust 画的缩略图：拖出时 Rust 不等图（BEGIN 里 thumb 多半是 NULL，先挂标题图），
     /// 画好以后在某次 tick 里补发 DRAG_IMAGE，源窗口换掉记下的图像、换会话的图像（换会话那一步计数），
-    /// 锚点不变。换上的是缩略图：长边约 200 pt，短边也远大于标题图的 28 pt，颜色对得上。终端背景配成
+    /// 再长到缩略图的大小，锚点不变。BEGIN 带了图时 rect 已经是缩略图的大小。换上的是缩略图：长边约 200 pt，短边也远大于标题图的 28 pt，颜色对得上。终端背景配成
     /// #204060；取图像下边中间往里 10 pt 那一点（角上裁成圆角，第一个像素是透明的；新开的 shell 底下
     /// 是空的，只有背景色），画进 sRGB 的位图读回来，R、G、B 各差不超过 2。
     func testATornTabCarriesItsThumbnail() throws {
@@ -268,8 +268,18 @@ extension RuntimeTests {
         }
         let image = try XCTUnwrap(controller.dragImage?.image)
         XCTAssertEqual(controller.dragImage?.anchor, anchor, "the grab stays where it was")
-        let fromBegin = seams.sessions.first?.items.first?.draggingFrame.height ?? 0 > 60
-        XCTAssertEqual(replaced, fromBegin ? 0 : 1, "the session image swapped once")
+        let first = try XCTUnwrap(seams.sessions.first?.items.first?.draggingFrame)
+        let fromBegin = first.height > 60
+        if fromBegin {
+            // BEGIN 带了图时 rect 已经是缩略图的大小（kelp.h），不用再换。
+            XCTAssertTrue(DragGrowth.same(first.size, image.size), "\(first.size) vs \(image.size)")
+            XCTAssertEqual(replaced, 0, "nothing to swap")
+        } else {
+            // 换上缩略图，再一帧帧长到它的大小（DragGrowth.swift）。
+            waitUntil("the image to grow", controller.growthTimer == nil, tick: { runtime.tick() }) { $0 }
+            XCTAssertGreaterThanOrEqual(replaced, 1, "the session image swapped")
+        }
+        XCTAssertEqual(controller.dragImage?.size, image.size)
         let long = max(image.size.width, image.size.height)
         XCTAssertTrue((180...220).contains(long), "about 200 pt on the long side, got \(image.size)")
         // 标题图宽可能也在这个范围里（tab 多宽就多宽，夹到 240），高总是 28 pt。
