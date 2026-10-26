@@ -363,7 +363,7 @@ struct View {
     /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
     min_size: (f32, f32),
     /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
-    tooltip: Option<&'static str>,
+    tooltip: Option<String>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
@@ -1464,11 +1464,14 @@ struct TabBarKey {
 }
 
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct TabShown {
     status: Option<TabStatus>,
     exited: bool,
     bypass: bool,
+    /// agent 给的说明（7501 的 msg 等），已经清理过；状态不显示说明时是 None
+    /// （[`TabStatus::shows_detail`]）。可能带路径、命令行，不写日志。
+    detail: Option<String>,
 }
 
 /// 整个网格区域的网格和矩形，以及是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来

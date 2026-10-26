@@ -118,7 +118,8 @@ pub enum WindowEffect {
     /// 取消正在进行的组字：让系统输入法丢掉 marked text（候选窗消失、不提交）。
     ImeCancel,
     /// view 上的原生 tooltip，None 是去掉。只在变化时发。
-    SetTooltip(Option<&'static str>),
+    /// 可能带 agent 给的说明（路径、命令行），Debug 只给字节数。
+    SetTooltip(Option<String>),
     /// 在标题栏的拖动区按下：单击拖动窗口，双击按系统设置缩放。前端要在这次按下的事件处理
     /// 里同步做（AppKit 的当前事件就是这次按下）。
     TitlebarPress,
@@ -207,9 +208,11 @@ pub struct NativeTab {
     pub tooltip: Option<&'static str>,
     /// 所有 pane 的子进程都退出了。
     pub exited: bool,
+    /// agent 给的说明（[`TabStatus::tooltip_with_detail`] 那一行），已经清理过。
+    pub detail: Option<String>,
 }
 
-// 标题可能带路径、主机名：只给字节数。
+// 标题、说明可能带路径、主机名：只给字节数。
 impl std::fmt::Debug for NativeTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeTab")
@@ -217,6 +220,7 @@ impl std::fmt::Debug for NativeTab {
             .field("title", &format_args!("<{} bytes>", self.title.len()))
             .field("status", &self.status)
             .field("exited", &self.exited)
+            .field("detail_bytes", &self.detail.as_ref().map(String::len))
             .finish()
     }
 }
@@ -309,7 +313,8 @@ impl std::fmt::Debug for WindowEffect {
             Self::SetCursor(shape) => f.debug_tuple("SetCursor").field(shape).finish(),
             Self::SetImeRect(rect) => f.debug_tuple("SetImeRect").field(rect).finish(),
             Self::ImeCancel => f.write_str("ImeCancel"),
-            Self::SetTooltip(text) => f.debug_tuple("SetTooltip").field(text).finish(),
+            Self::SetTooltip(Some(text)) => write!(f, "SetTooltip({} bytes)", text.len()),
+            Self::SetTooltip(None) => f.write_str("SetTooltip(None)"),
             Self::TitlebarPress => f.write_str("TitlebarPress"),
             Self::Close => f.write_str("Close"),
             Self::PopupMenu { items, at, facts } => f
@@ -556,6 +561,28 @@ mod tests {
     fn debug_output_hides_titles() {
         let shown = format!("{:?}", set_title("ssh secret-host"));
         assert_eq!(shown, "Window(WindowId(7), SetTitle(15 bytes))");
+    }
+
+    /// tooltip 和 tab 的说明可能带 agent 给的路径、命令行，Debug 只给字节数。
+    #[test]
+    fn debug_output_hides_tooltips_and_details() {
+        let tip = WindowEffect::SetTooltip(Some("Error\n~/secret failed".into()));
+        assert_eq!(format!("{tip:?}"), "SetTooltip(21 bytes)");
+        assert_eq!(
+            format!("{:?}", WindowEffect::SetTooltip(None)),
+            "SetTooltip(None)"
+        );
+        let tab = NativeTab {
+            id: TabId::from_raw(1),
+            title: "zsh".into(),
+            status: Some(TabStatus::Error),
+            tooltip: Some("Error"),
+            exited: false,
+            detail: Some("~/secret failed".into()),
+        };
+        let shown = format!("{tab:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("detail_bytes: Some(15)"), "{shown}");
     }
 
     #[test]
