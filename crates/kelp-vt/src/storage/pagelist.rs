@@ -596,12 +596,48 @@ impl PageList {
         }
     }
 
-    /// 把所有行搬进新尺寸的页，见 `resize`。
+    /// 把行搬进新尺寸的页，见 `resize`。列数不变时只搬最后几页（`untouched_pages`），前面的页原样留着：
+    /// 只改行数时要动的只有活动区和从 scrollback 拉回的行，全部重搬的话代价和 scrollback 成正比。
     fn rebuild(&mut self, cols: u16, rows: u16, cursor_row: u16, keep: u16) -> i32 {
+        let untouched = if cols == self.cols {
+            self.untouched_pages(rows)
+        } else {
+            0
+        };
+        self.rebuild_from(untouched, cols, rows, cursor_row, keep)
+    }
+
+    /// 只改行数时可以原样留着的最老的页数：后面的页加起来要有新的行数那么多行，拉回的行才在要搬的页里。
+    /// 旧的活动区不用另算，它总在最后一页里。没有 scrollback 时只有一页，返回 0，`hidden` 的行也跟着搬。
+    fn untouched_pages(&self, rows: u16) -> usize {
+        let need = rows as usize;
+        let mut n = 0;
+        for (i, page) in self.pages.iter().enumerate().rev() {
+            n += page.rows.len();
+            if n >= need {
+                return i;
+            }
+        }
+        0
+    }
+
+    /// 前 `untouched` 页原样留着，其余的行搬进新尺寸的页。
+    fn rebuild_from(
+        &mut self,
+        untouched: usize,
+        cols: u16,
+        rows: u16,
+        cursor_row: u16,
+        keep: u16,
+    ) -> i32 {
+        debug_assert!(untouched == 0 || (cols == self.cols && self.keeps_history()));
         let old_rows = self.rows as usize;
+        let kept: VecDeque<Page> = self.pages.drain(..untouched).collect();
+        let kept_accounted: VecDeque<usize> = self.accounted.drain(..untouched).collect();
+        let kept_rows: usize = kept.iter().map(|p| p.rows.len()).sum();
         // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
         let hidden = self.hidden();
-        let mut all: Vec<(usize, Row)> = Vec::with_capacity(self.total_rows - hidden);
+        let mut all: Vec<(usize, Row)> = Vec::with_capacity(self.total_rows - kept_rows - hidden);
         for (pi, p) in self.pages.iter().enumerate() {
             all.extend(p.rows.iter().map(|r| (pi, *r)));
         }
@@ -645,14 +681,14 @@ impl PageList {
         }
 
         let mut next = PageList {
-            pages: VecDeque::new(),
+            history_bytes: kept_accounted.iter().sum(),
+            pages: kept,
             pool: Vec::new(),
             cols,
             rows,
             page_cap: page_cap(cols, rows),
             max_history_bytes: self.max_history_bytes,
-            history_bytes: 0,
-            accounted: VecDeque::new(),
+            accounted: kept_accounted,
             total_rows: 0,
             pruned: self.pruned + hidden as u64,
             next_serial: self.next_serial,
@@ -686,9 +722,13 @@ impl PageList {
         for _ in 0..blank_rows {
             page.push_blank_row();
         }
-        next.total_rows = n + blank_rows;
+        next.total_rows = kept_rows + n + blank_rows;
         next.pages.push_back(page);
         next.accounted.push_back(0);
+        // 原样留着的页里可能有原路径换页留下的半空页，换到拷历史行的尺寸时也缩，和原地改一样。
+        if copies_history(next.page_cap as usize, rows as usize) {
+            next.retire_history();
+        }
         next.prune();
         *self = next;
         shift
@@ -898,6 +938,224 @@ mod tests {
         }
     }
 
+    /// 只改行数、原地改不了时只重搬最后几页：前面的页还是原来那些（serial 不变），结果和全部重搬一样。
+    /// 变高（要拉回前一页的行、活动区超过最后一页的容量）和变矮都走到，光标在最后一行和不在都走到。
+    /// 有字节上限时修剪的边界和全部重搬不同，只比活动区，再查账目和上限。新的行数为 `None` 时取最后两页
+    /// 的行数之和，正好凑够，前一页不用搬。
+    #[test]
+    fn rows_only_rebuild_moves_only_the_last_pages() {
+        // 2000 列：一页 30 行，40 行以上按 2 × 行数 + 8 算，最后一页放不下新的活动区，要重建。
+        let cases = [
+            (3, Some(45), 2),
+            (3, Some(45), 0),
+            (45, Some(3), 44),
+            (45, Some(3), 10),
+            (20, Some(29), 19),
+            (3, None, 2),
+            (45, None, 44),
+        ];
+        for (max, (from, to, cursor)) in [usize::MAX, 20 << 20]
+            .into_iter()
+            .flat_map(|m| cases.map(|c| (m, c)))
+        {
+            let fill = |l: &mut PageList| {
+                for i in 0..2000 {
+                    write_line(l, from as usize - 1, &format!("{i}"));
+                    l.push_row();
+                }
+            };
+            let mut a = PageList::new(2000, from, max);
+            let mut b = PageList::new(2000, from, max);
+            fill(&mut a);
+            fill(&mut b);
+            let before: Vec<u64> = a.pages.iter().map(|p| p.serial).collect();
+            let to = to.unwrap_or_else(|| {
+                let k = a.pages.len();
+                a.pages.range(k - 2..).map(|p| p.rows.len()).sum::<usize>() as u16
+            });
+            // 重搬的是凑够新的行数的最少几页（旧的活动区总在最后一页里）。
+            let untouched = a.untouched_pages(to);
+            let need = to as usize;
+            let rows_after = |i: usize| a.pages.range(i..).map(|p| p.rows.len()).sum::<usize>();
+            assert!(untouched > 0, "{from} → {to}：全部重搬了");
+            assert!(rows_after(untouched) >= need, "{from} → {to}");
+            assert!(rows_after(untouched + 1) < need, "{from} → {to}：多搬了页");
+            let sa = a.rebuild(2000, to, cursor, cursor);
+            let sb = b.rebuild_from(0, 2000, to, cursor, cursor);
+            let after: Vec<u64> = a.pages.iter().map(|p| p.serial).collect();
+            assert_eq!(after[..untouched], before[..untouched], "{from} → {to}");
+            assert_eq!(sa, sb, "{from} → {to}：光标偏移");
+            let dump = |l: &PageList| {
+                let rows: Vec<String> = l.rows_from(0).map(|(p, r)| line(p, r)).collect();
+                (rows, l.history(), l.first_stable(), l.rows, l.total_rows)
+            };
+            if max == usize::MAX {
+                assert_eq!(dump(&a), dump(&b), "{from} → {to}");
+            } else {
+                assert_eq!(active(&a), active(&b), "{from} → {to}");
+                assert!(a.history_bytes <= max);
+            }
+            assert_eq!(a.history_bytes, a.accounted.iter().sum::<usize>());
+            a.check();
+        }
+    }
+
+    /// 只搬最后几页和全部重搬逐格一样，内容放全：页边界上的软换行和续行、行尾的 spacer head 加下一行
+    /// 行首的宽字符、prompt 和 prompt 续行、语义区、受保护的格子、样式、grapheme、超链接。写入的行数
+    /// 换 8 种，页边界跟着挪。有上限时两边修剪的边界不同，比共同的后缀和末尾的稳定编号，再查账目和上限。
+    #[test]
+    fn rows_only_rebuild_keeps_rich_content_like_full() {
+        use super::super::Semantic;
+        let fg = |n: usize| super::super::Style {
+            fg: kelp_core::Color::indexed(n as u8),
+            ..Default::default()
+        };
+        // 1000 列：一页按字节算 60 行，45 行时按行数算 98 行。1 MiB 也留得下一两页历史。
+        let cols = 1000u16;
+        // 第 `i` 行写在活动区最后一行，按 `i % 6` 轮流换内容。
+        let put = |l: &mut PageList, i: usize| {
+            let y = l.active_base() + l.rows as usize - 1;
+            let style = l.tail_mut().intern_style(&fg(i % 7 + 1));
+            let at = |sem, c| Cell::template(style, sem).with_char(c, Wide::Narrow);
+            let mut r = l.tail_mut().row_mut(y);
+            let flags = match i % 6 {
+                0 => {
+                    for x in 0..40 {
+                        r.set(x, Cell::new('a', Wide::Narrow, style));
+                    }
+                    let mut head = Cell::BLANK;
+                    head.set_wide(Wide::SpacerHead);
+                    r.set(cols as usize - 1, head);
+                    vec![RowFlags::WRAPPED]
+                }
+                1 => {
+                    r.set(0, Cell::new('中', Wide::Wide, style));
+                    r.set(1, Cell::new(' ', Wide::SpacerTail, style));
+                    r.set(2, Cell::new('c', Wide::Narrow, 0));
+                    vec![RowFlags::WRAP_CONT]
+                }
+                2 => {
+                    for (x, c) in "$ ".chars().enumerate() {
+                        r.set(x, at(Semantic::Prompt, c));
+                    }
+                    for (x, c) in "ls".chars().enumerate() {
+                        r.set(2 + x, at(Semantic::Input, c));
+                    }
+                    vec![RowFlags::PROMPT, RowFlags::WRAPPED]
+                }
+                3 => {
+                    for (x, c) in "-la".chars().enumerate() {
+                        r.set(x, at(Semantic::Input, c));
+                    }
+                    vec![RowFlags::PROMPT_CONT, RowFlags::WRAP_CONT]
+                }
+                4 => {
+                    r.set(0, Cell::new('p', Wide::Narrow, style).protected());
+                    r.set(1, Cell::new('e', Wide::Narrow, style));
+                    r.append_grapheme(1, '\u{301}');
+                    r.set(2, Cell::new('L', Wide::Narrow, 0));
+                    r.set_link(2, i as u32 + 1);
+                    vec![]
+                }
+                _ => {
+                    for (x, c) in format!("{i}").chars().enumerate() {
+                        r.set(x, at(Semantic::Output, c));
+                    }
+                    vec![]
+                }
+            };
+            for f in flags {
+                l.tail_mut().rows[y].flags.insert(f);
+            }
+        };
+        type Grid = (
+            usize,
+            Option<char>,
+            Wide,
+            super::super::Style,
+            Semantic,
+            bool,
+            Option<String>,
+            Option<u32>,
+        );
+        let dump = |l: &PageList| -> Vec<(Vec<Grid>, Vec<bool>)> {
+            l.rows_from(0)
+                .map(|(p, r)| {
+                    // 空白格不比（spacer head 前面那一长段），省时间。
+                    let cells = p.cells(r)[..r.len()]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| **c != Cell::BLANK)
+                        .map(|(x, c)| {
+                            (
+                                x,
+                                c.codepoint(),
+                                c.wide(),
+                                p.styles.get(c.style()),
+                                c.semantic(),
+                                c.is_protected(),
+                                p.grapheme_extra(r, x).map(str::to_string),
+                                p.link(r, x),
+                            )
+                        })
+                        .collect();
+                    let flags = [
+                        RowFlags::WRAPPED,
+                        RowFlags::WRAP_CONT,
+                        RowFlags::PROMPT,
+                        RowFlags::PROMPT_CONT,
+                        RowFlags::GRAPHEME,
+                        RowFlags::LINK,
+                    ]
+                    .map(|f| r.flags.contains(f))
+                    .to_vec();
+                    (cells, flags)
+                })
+                .collect()
+        };
+        let last = |l: &PageList| l.first_stable() + (l.history() + l.rows as usize) as u64;
+        let mut runs = 0;
+        for max in [usize::MAX, 20 << 20, 1 << 20] {
+            // 20 MiB 时要写到 2600 行以上才开始修剪。
+            let base = if max == 20 << 20 { 2_600 } else { 600 };
+            for lines in (0..8).map(|k| base + k * 7) {
+                for (from, to, cursor) in [(3, 45, 2), (45, 3, 44), (20, 29, 19)] {
+                    let msg = format!("上限 {max}，{lines} 行，{from} → {to}");
+                    let mut a = PageList::new(cols, from, max);
+                    let mut b = PageList::new(cols, from, max);
+                    for i in 0..lines {
+                        put(&mut a, i);
+                        put(&mut b, i);
+                        a.push_row();
+                        b.push_row();
+                    }
+                    assert!(a.untouched_pages(to) > 0, "{msg}：全部重搬了");
+                    let sa = a.rebuild(cols, to, cursor, cursor);
+                    let sb = b.rebuild_from(0, cols, to, cursor, cursor);
+                    assert_eq!(sa, sb, "{msg}：光标偏移");
+                    let (da, db) = (dump(&a), dump(&b));
+                    if max == usize::MAX {
+                        assert_eq!(da, db, "{msg}");
+                    } else {
+                        let k = da.len().min(db.len());
+                        assert!(k >= to as usize, "{msg}");
+                        assert_eq!(da[da.len() - k..], db[db.len() - k..], "{msg}");
+                        assert!(a.history_bytes <= max, "{msg}");
+                        assert!(
+                            a.first_stable() > 0 && b.first_stable() > 0,
+                            "{msg}：没有修剪"
+                        );
+                    }
+                    assert_eq!(last(&a), last(&b), "{msg}：末尾的稳定编号");
+                    assert_eq!(a.history_bytes, a.accounted.iter().sum::<usize>(), "{msg}");
+                    a.check();
+                    runs += 1;
+                }
+            }
+        }
+        assert_eq!(runs, 72);
+    }
+
     /// 只改行数：原地改和整个重建的结果一样（行内容、scrollback 行数、稳定编号、光标偏移）。
     /// scrollback 不设上限或为 0：有上限时重建会把行重新装满每一页，修剪的边界本来就会不同。
     /// 列数取得很大，一页只放几十行，这样要拉回的行常常在前一页里，退回重建的路径也会走到。
@@ -965,7 +1223,8 @@ mod tests {
                             let serial = a.tail().serial;
                             let cols = a.cols;
                             let sa = truncate_resize(&mut a, cols, rows, cursor);
-                            let sb = b.rebuild(b.cols, rows, cursor, cursor);
+                            // 对照是全部重搬：`a` 退回重建时只搬最后几页。
+                            let sb = b.rebuild_from(0, b.cols, rows, cursor, cursor);
                             in_place += usize::from(a.tail().serial == serial);
                             rebuilt += usize::from(a.tail().serial != serial);
                             assert_eq!(sa, sb, "光标偏移");
@@ -1548,6 +1807,74 @@ mod tests {
         let before = sparse(&l);
         resize(&mut l, 71);
         assert_eq!(sparse(&l), before, "250×71 不拷历史行，不缩");
+    }
+
+    /// 同上，原地改不了、退回重建（只搬最后几页）时也一样：刚换完页时活动区就是整个最后一页，变高
+    /// 一行要拉回的行在前一页里。换到拷历史行的尺寸时原样留着的页也缩；换到不拷的尺寸时不缩。
+    #[test]
+    fn rows_only_rebuild_retires_sparse_history() {
+        let sparse = |l: &PageList| {
+            l.pages
+                .iter()
+                .take(l.pages.len() - 1)
+                .filter(|p| (p.cap() as usize - p.rows.len()) * SPARSE > p.cap() as usize)
+                .count()
+        };
+        // 写到刚换完页为止。
+        let fill = |rows: u16| {
+            let mut l = PageList::new(250, rows, 10 << 20);
+            let mut i = 0;
+            while i < 2_000 || l.active_base() != 0 {
+                write_line(&mut l, rows as usize - 1, &format!("{i}"));
+                l.push_row();
+                i += 1;
+            }
+            l
+        };
+        let resize = |l: &mut PageList, rows: u16| {
+            let mut cursor = Tracked {
+                row: l.first_stable() + l.history() as u64 + l.rows as u64 - 1,
+                col: 0,
+            };
+            let serial = l.tail().serial;
+            let kept = l.untouched_pages(rows);
+            let before: Vec<(u64, u16)> = l.pages.iter().map(|p| (p.serial, p.cap())).collect();
+            l.resize(250, rows, false, &mut cursor, &mut [], None);
+            assert_ne!(l.tail().serial, serial, "原地改了，没走到重建");
+            assert!(kept > 0, "全部重搬了");
+            let serials: Vec<u64> = l.pages.iter().take(kept).map(|p| p.serial).collect();
+            let want: Vec<u64> = before[..kept].iter().map(|&(s, _)| s).collect();
+            assert_eq!(serials, want, "前面的页原样留着");
+            l.check();
+            before[..kept].to_vec()
+        };
+        let mut l = fill(110);
+        assert!(sparse(&l) >= 5);
+        let bytes = l.history_bytes;
+        resize(&mut l, 111);
+        assert_eq!(sparse(&l), 0);
+        assert!(
+            l.history_bytes < bytes / 2 + bytes / 4,
+            "按缩完的字节数记账"
+        );
+        let real: usize = l
+            .pages
+            .iter()
+            .take(l.pages.len() - 1)
+            .map(Page::bytes)
+            .sum();
+        assert_eq!(l.history_bytes, real);
+
+        let mut l = fill(70);
+        assert!(sparse(&l) > 0);
+        let kept = resize(&mut l, 71);
+        let caps: Vec<(u64, u16)> = l
+            .pages
+            .iter()
+            .take(kept.len())
+            .map(|p| (p.serial, p.cap()))
+            .collect();
+        assert_eq!(caps, kept, "250×71 不拷历史行，留着的页不缩");
     }
 
     #[test]
