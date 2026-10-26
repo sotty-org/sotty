@@ -10,7 +10,7 @@
 //! 一个匹配的文字只取决于它跨过的那几行（格子和 `WRAPPED`），所以按起点所在的行分块扫，每块往后
 //! 多读几行就能把起点在块里的匹配读完（`span_rows`）。
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use kelp_core::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
 
@@ -232,17 +232,16 @@ impl State {
         let pages = &self.screen().pages;
         let first = pages.first_stable();
         let top = pages.history();
-        let wrapped = |r: &(&Page, &Row)| r.1.flags.contains(RowFlags::WRAPPED);
         // 活动区会变，起点再往前、能跨进活动区的匹配也会变：往回退到软换行连着、查询串够得着的地方。
         // 历史行里只有最后一行会被新输出改到：它软换行到活动区时，行尾的 spacer head 会被清掉
         // （`clear_spacer_head_above`、`split_wrapped_wide`）。碰到那一格的匹配要么伸进了活动区，要么
         // 整行都在匹配里、起点比伸进活动区的还晚，所以这里不用再多退一行。
         let span = Needle::new(q).map_or(0, |n| span_rows(n.chars.len(), self.cols) as usize);
         let back = pages
-            .rows_back_from(top)
+            .rows_meta_back_from(top)
             .skip(1)
             .take(span)
-            .take_while(wrapped)
+            .take_while(|r| r.flags.contains(RowFlags::WRAPPED))
             .count();
         SearchSpace {
             layout: self.layout,
@@ -284,13 +283,12 @@ impl State {
             work: 0,
         };
         let mut next = None;
-        for (i, (page, row)) in pages.rows_from((start - first) as usize).enumerate() {
-            let stable = start + i as u64;
-            if stable >= scan.report.end {
-                // 起点在块里的匹配都读完了：这一段已经断开，或者跨过了 `span` 行。
-                if scan.count == 0 || stable >= scan.report.end + span {
-                    break;
-                }
+        // 压着的页解进临时页读（`scan_rows`），查找不改页的状态。
+        let mut stable = start;
+        pages.scan_rows((start - first) as usize, |page, row| {
+            // 起点在块里的匹配都读完了：这一段已经断开，或者跨过了 `span` 行。
+            if stable >= scan.report.end && (scan.count == 0 || stable >= scan.report.end + span) {
+                return ControlFlow::Break(());
             }
             scan.row(page, row, stable);
             if (scan.found >= max_matches || scan.work >= FIND_BUDGET)
@@ -300,7 +298,9 @@ impl State {
                 scan.report.end = stable + 1;
                 next = Some(stable + 1);
             }
-        }
+            stable += 1;
+            ControlFlow::Continue(())
+        });
         scan.end_segment();
         FindOutcome::Done { next }
     }

@@ -6,6 +6,10 @@ use super::fxhash::FxHashMap;
 use super::style::StyleTable;
 use kelp_alloc::PageBuf;
 
+mod packed;
+
+pub(crate) use packed::Packed;
+
 /// 每行的标志位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowFlags(u8);
@@ -139,7 +143,25 @@ pub(crate) struct Page {
 
 impl Page {
     pub(crate) fn new(cols: u16, cap: u16, serial: u64) -> Page {
-        let cells = PageBuf::zeroed(cols as usize * cap as usize);
+        Page::with_cells(
+            cols,
+            cap,
+            serial,
+            PageBuf::zeroed(cols as usize * cap as usize),
+        )
+    }
+
+    /// 同 [`Page::new`]，格子数组从全局分配器要（[`PageBuf::zeroed_heap`]）：查找、复制时临时解开压着的页用。
+    pub(crate) fn new_heap(cols: u16, cap: u16, serial: u64) -> Page {
+        Page::with_cells(
+            cols,
+            cap,
+            serial,
+            PageBuf::zeroed_heap(cols as usize * cap as usize),
+        )
+    }
+
+    fn with_cells(cols: u16, cap: u16, serial: u64, cells: PageBuf<Cell>) -> Page {
         let free = (0..cap as u32).rev().map(|i| i * cols as u32).collect();
         Page {
             serial,
@@ -330,6 +352,22 @@ impl Page {
     /// 这一格的超链接 id。
     pub(crate) fn link(&self, row: &Row, col: usize) -> Option<u32> {
         self.side.links.get(&(row.off + col as u32)).copied()
+    }
+
+    /// 第 `row` 行 reflow 时要写的格数，和行尾是不是 spacer head（reflow 估算 `doomed_rows` 用）：软换行的
+    /// 行是整行；其余去掉行尾的空格子，带提示符标记的空行算一格。
+    pub(crate) fn text_end(&self, row: &Row) -> (usize, bool) {
+        let cells = self.cells(row);
+        let n = if row.flags.contains(RowFlags::WRAPPED) {
+            cells.len()
+        } else {
+            let mut n = row.len();
+            while n > 0 && cells[n - 1].is_empty() {
+                n -= 1;
+            }
+            n.max(usize::from(row.flags.intersects(RowFlags::PROMPT_ROWS)))
+        };
+        (n, n > 0 && cells[n - 1].is_spacer_head())
     }
 
     /// 本页带超链接的格子数。

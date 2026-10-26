@@ -3504,12 +3504,14 @@ fn selection_survives_pruning_of_its_start() {
     let text = t.selection_text().expect("选区还在");
     let first_row = |t: &Terminal| -> String {
         let first = t.st.screen().pages.first_stable();
-        let (page, row) = t.st.row_at(first).unwrap();
-        let text: String = page
-            .cells(row)
-            .iter()
-            .map(|c| c.codepoint().unwrap_or(' '))
-            .collect();
+        let text: String =
+            t.st.with_row(first, |page, row| {
+                page.cells(row)
+                    .iter()
+                    .map(|c| c.codepoint().unwrap_or(' '))
+                    .collect()
+            })
+            .unwrap();
         text.trim_end().to_string()
     };
     let oldest = first_row(&t);
@@ -3550,8 +3552,11 @@ fn selection_pruned_away_keeps_one_cell() {
         }
         // 最早一行可能还是 old，也可能是 xyz，看修剪到哪里。
         let first = t.st.screen().pages.first_stable();
-        let (page, r) = t.st.row_at(first).unwrap();
-        let oldest = page.cells(r)[0].codepoint().map(String::from);
+        let oldest =
+            t.st.with_row(first, |page, r| {
+                page.cells(r)[0].codepoint().map(String::from)
+            })
+            .unwrap();
         assert!(oldest.is_some());
         assert_eq!(t.selection_text(), oldest, "{kind:?}");
     }

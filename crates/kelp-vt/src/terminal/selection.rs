@@ -1,6 +1,8 @@
 //! 选区。端点用行的稳定编号记，滚动、scrollback 增长时选区跟着内容走；
 //! 端点所在的行被修剪掉之后，端点夹到最早一行的行首，选区保留（和 libghostty 一样）。
 
+use std::ops::ControlFlow;
+
 use kelp_core::{GridPos, SelectOp, SelectionKind, SelectionSpan, ViewPoint};
 
 use super::{State, Terminal};
@@ -37,7 +39,7 @@ pub(super) const LINE_MAX_ROWS: usize = 64 * 1024;
 /// 第 `i` 行（整个屏幕里的行号）的提示符标记，没有这一行时返回 None。提示符行和续行互斥（写标记时
 /// 先清掉另一个）。
 fn mark(pages: &PageList, i: usize) -> Option<Mark> {
-    pages.row(i).map(|(_, r)| {
+    pages.rows_meta_from(i).next().map(|r| {
         if r.flags.contains(RowFlags::PROMPT) {
             Mark::Prompt
         } else if r.flags.contains(RowFlags::PROMPT_CONT) {
@@ -69,6 +71,27 @@ pub(super) fn prompt_start(pages: &PageList, from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// 第 `top`、`bottom` 行（整个屏幕里的行号）往上、往下各有几行软换行连着，各最多数 `max` 行。只看行
+/// 标志，压着的页不用解码。
+fn wrapped_extent(pages: &PageList, top: usize, bottom: usize, max: usize) -> (usize, usize) {
+    let wrapped = |r: &&Row| r.flags.contains(RowFlags::WRAPPED);
+    // 上一行软换行到这一行就接着往上。
+    let up = pages
+        .rows_meta_back_from(top)
+        .skip(1)
+        .take(max)
+        .take_while(wrapped)
+        .count();
+    // 这一行软换行、并且有下一行就接着往下。
+    let down = pages
+        .rows_meta_from(bottom)
+        .zip(pages.rows_meta_from(bottom + 1))
+        .take(max)
+        .take_while(|(r, _)| wrapped(r))
+        .count();
+    (up, down)
 }
 
 /// 行上的 OSC 133 提示符标记。
@@ -154,10 +177,41 @@ impl State {
         pages.first_stable() + (top + row as usize) as u64
     }
 
-    pub(super) fn row_at(&self, stable: u64) -> Option<(&Page, &Row)> {
+    /// 稳定编号是 `stable` 的行还在（没被修剪掉，也不在最后一行之后）。
+    fn has_row(&self, stable: u64) -> bool {
         let pages = &self.screen().pages;
-        let i = stable.checked_sub(pages.first_stable())?;
-        pages.row(i as usize)
+        stable
+            .checked_sub(pages.first_stable())
+            .is_some_and(|i| (i as usize) < pages.len())
+    }
+
+    /// 读稳定编号是 `stable` 的那一行；压着的页解进临时页读，不改页的状态。
+    pub(super) fn with_row<R>(&self, stable: u64, f: impl FnOnce(&Page, &Row) -> R) -> Option<R> {
+        let pages = &self.screen().pages;
+        let i = stable.checked_sub(pages.first_stable())? as usize;
+        let (mut f, mut out) = (Some(f), None);
+        pages.scan_rows(i, |page, row| {
+            out = f.take().map(|f| f(page, row));
+            ControlFlow::Break(())
+        });
+        out
+    }
+
+    /// 选词要读 `a`、`b` 两点所在的逻辑行（软换行连着的行，最多 [`State::word_rows`] 行）和下一行：这些行
+    /// 所在的压着的页先解开，`word_edge` 才读得到。
+    fn unpack_word_rows(&mut self, a: Point, b: Point) {
+        let pages = &self.screen().pages;
+        let first = pages.first_stable();
+        let at = |p: Point| p.0.saturating_sub(first) as usize;
+        let (top, bottom) = (at(a).min(at(b)), at(a).max(at(b)));
+        let (up, down) = wrapped_extent(pages, top, bottom, self.word_rows());
+        let rows = top - up..bottom + down + 2;
+        self.screen_mut().pages.unpack(rows);
+    }
+
+    /// 选词时往前、往后各最多跨这么多行。
+    fn word_rows(&self) -> usize {
+        (self.rows as usize).max(WORD_MAX_CELLS / self.cols as usize)
     }
 
     pub(crate) fn select(&mut self, op: SelectOp) {
@@ -165,6 +219,9 @@ impl State {
             SelectOp::Start { point, kind } | SelectOp::Arm { point, kind } => {
                 let p = self.point(point);
                 let armed = matches!(op, SelectOp::Arm { .. });
+                if !armed && kind == SelectionKind::Word {
+                    self.unpack_word_rows(p, p);
+                }
                 self.selection = Some(Selection {
                     anchor: p,
                     head: p,
@@ -198,6 +255,9 @@ impl State {
                 sel.head = p;
                 sel.armed = false;
                 let (kind, anchor) = (sel.kind, sel.anchor);
+                if kind == SelectionKind::Word {
+                    self.unpack_word_rows(anchor, p);
+                }
                 let ends = self.ends(kind, anchor, p);
                 if let Some(sel) = &mut self.selection {
                     sel.ends = ends;
@@ -206,7 +266,7 @@ impl State {
             SelectOp::Clear => self.selection = None,
             SelectOp::Span { start, end, layout } => {
                 let first = self.screen().pages.first_stable();
-                if layout != self.layout || start.row < first || self.row_at(end.row).is_none() {
+                if layout != self.layout || start.row < first || !self.has_row(end.row) {
                     return;
                 }
                 let at = |p: GridPos| (p.row, p.col.min(self.cols - 1));
@@ -283,10 +343,12 @@ impl State {
     }
 
     fn wide_at(&self, p: Point) -> Wide {
-        self.row_at(p.0)
-            .and_then(|(page, row)| page.cells(row).get(p.1 as usize).map(|c| c.wide()))
-            .filter(|w| *w != Wide::SpacerTail || p.1 > 0)
-            .unwrap_or(Wide::Narrow)
+        self.with_row(p.0, |page, row| {
+            page.cells(row).get(p.1 as usize).map(|c| c.wide())
+        })
+        .flatten()
+        .filter(|w| *w != Wide::SpacerTail || p.1 > 0)
+        .unwrap_or(Wide::Narrow)
     }
 
     /// 活动区里稳定编号 `[top, bottom]` 这几行的内容上移 `n` 行（n < 0 为下移，IL / DL / 局部滚动）：
@@ -390,22 +452,12 @@ impl State {
         let first = pages.first_stable();
         let (a, b) = (a.0.max(first), b.0.max(first));
         let (top, bottom) = (a.min(b), a.max(b));
-        let wrapped = |r: &(&Page, &Row)| r.1.flags.contains(RowFlags::WRAPPED);
-        // 上一行软换行到这一行就接着往上。
-        let up = pages
-            .rows_back_from((top - first) as usize)
-            .skip(1)
-            .take(LINE_MAX_ROWS)
-            .take_while(wrapped)
-            .count();
-        // 这一行软换行、并且有下一行就接着往下。
-        let i = (bottom - first) as usize;
-        let down = pages
-            .rows_from(i)
-            .zip(pages.rows_from(i + 1))
-            .take(LINE_MAX_ROWS)
-            .take_while(|(r, _)| wrapped(r))
-            .count();
+        let (up, down) = wrapped_extent(
+            pages,
+            (top - first) as usize,
+            (bottom - first) as usize,
+            LINE_MAX_ROWS,
+        );
         ((top - up as u64, 0), (bottom + down as u64, self.cols - 1))
     }
 
@@ -420,9 +472,11 @@ impl State {
 
     /// 从 `p` 往前（-1）或往后（1）扩到同一类字符的边上。一行软换行到下一行时接着扩，和 libghostty 的
     /// `selectWord` 一样；最多跨 `WORD_MAX_CELLS` 格那么多行。
+    ///
+    /// 要读的行由 `unpack_word_rows` 先解开。
     fn word_edge(&self, p: Point, dir: i32) -> Point {
-        let pages = &self.screen().pages;
-        let Some(i) = p.0.checked_sub(pages.first_stable()) else {
+        let pages = self.screen().pages.resident();
+        let Some(i) = p.0.checked_sub(self.screen().pages.first_stable()) else {
             return p;
         };
         let i = i as usize;
@@ -431,7 +485,7 @@ impl State {
         };
         let target = class(word_char(page, row, p.1 as usize, pages.row(i + 1)));
         let (mut stable, mut x, mut prev) = (p.0, p.1 as usize, p);
-        let max_rows = (self.rows as usize).max(WORD_MAX_CELLS / self.cols as usize);
+        let max_rows = self.word_rows();
         if dir > 0 {
             let mut rows = pages.rows_from(i + 1).take(max_rows).peekable();
             let (mut page, mut row) = (page, row);
@@ -482,14 +536,17 @@ impl State {
     /// 两头的行都还在（中间的行就都在）。
     pub(crate) fn has_selection(&self) -> bool {
         self.selection_bounds()
-            .is_some_and(|(s, e, _)| self.row_at(s.0).is_some() && self.row_at(e.0).is_some())
+            .is_some_and(|(s, e, _)| self.has_row(s.0) && self.has_row(e.0))
     }
 
     pub(crate) fn selection_text(&self) -> Option<String> {
         let (start, end, block) = self.selection_bounds()?;
         let mut out = String::new();
-        for stable in start.0..=end.0 {
-            let (page, row) = self.row_at(stable)?;
+        let pages = &self.screen().pages;
+        let i = start.0.checked_sub(pages.first_stable())? as usize;
+        // 压着的页解进临时页读（`scan_rows`），复制不改页的状态。
+        let (mut stable, mut done) = (start.0, false);
+        pages.scan_rows(i, |page, row| {
             let (from, to) = if block {
                 (start.1, end.1)
             } else {
@@ -536,8 +593,14 @@ impl State {
                     out.push('\n');
                 }
             }
-        }
-        Some(out)
+            if stable == end.0 {
+                done = true;
+                return ControlFlow::Break(());
+            }
+            stable += 1;
+            ControlFlow::Continue(())
+        });
+        done.then_some(out)
     }
 }
 

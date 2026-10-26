@@ -94,6 +94,8 @@ pub struct PageBuf<T: ZeroBits> {
     used: usize,
     /// 这块映射（或分配）的字节数，不小于 `used`；0 表示什么也没要（长度为 0 或零大小类型）。
     cap: usize,
+    /// 从全局分配器要的（[`PageBuf::zeroed_heap`]），不是直接要的页。
+    heap: bool,
     _owns: PhantomData<T>,
 }
 
@@ -112,6 +114,7 @@ impl<T: ZeroBits> PageBuf<T> {
                 len,
                 used: 0,
                 cap: 0,
+                heap: false,
                 _owns: PhantomData,
             };
         }
@@ -125,6 +128,31 @@ impl<T: ZeroBits> PageBuf<T> {
             len,
             used,
             cap,
+            heap: false,
+            _owns: PhantomData,
+        }
+    }
+
+    /// 同 [`PageBuf::zeroed`]，但内存从全局分配器要：给只用一会儿的临时缓冲（例如查找时解开的页），
+    /// 不走池子，也不算进 [`page_buf_stats`]。缩小时整块留着。
+    pub fn zeroed_heap(len: usize) -> PageBuf<T> {
+        let layout = Layout::array::<T>(len).expect("PageBuf 太大");
+        let ptr = if layout.size() == 0 {
+            NonNull::dangling()
+        } else {
+            // SAFETY: 大小非零。
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            let Some(p) = NonNull::new(p.cast::<T>()) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            p
+        };
+        PageBuf {
+            ptr,
+            len,
+            used: 0,
+            cap: layout.size(),
+            heap: true,
             _owns: PhantomData,
         }
     }
@@ -135,7 +163,7 @@ impl<T: ZeroBits> PageBuf<T> {
             return;
         }
         self.len = len;
-        if self.cap == 0 {
+        if self.cap == 0 || self.heap {
             return;
         }
         let keep = sys::keep(len * size_of::<T>(), self.used);
@@ -172,7 +200,17 @@ impl<T: ZeroBits> DerefMut for PageBuf<T> {
 
 impl<T: ZeroBits> Drop for PageBuf<T> {
     fn drop(&mut self) {
-        if self.cap > 0 {
+        if self.heap {
+            if self.cap > 0 {
+                // SAFETY: `zeroed_heap` 按 `cap` 字节、`T` 的对齐分配的，之后不再用。
+                unsafe {
+                    std::alloc::dealloc(
+                        self.ptr.as_ptr().cast(),
+                        Layout::from_size_align_unchecked(self.cap, align_of::<T>()),
+                    )
+                };
+            }
+        } else if self.cap > 0 {
             shrank(self.used);
             // SAFETY: 这块内存是 `sys::acquire` 给的，现在用着前 `used` 字节，之后不再用。
             unsafe {
@@ -512,6 +550,24 @@ mod tests {
             }
             assert!(b.iter().enumerate().all(|(i, &x)| x == i as u64 * 3 + 1));
         }
+    }
+
+    /// `zeroed_heap`：全 0、写了留着，缩小以后前面的不变；不算进统计，也不进池子。
+    #[test]
+    fn heap_buffers_stay_out_of_the_stats() {
+        let _serial = crate::test_serial();
+        let before = page_buf_stats();
+        for len in [0usize, 1, 60_000] {
+            let mut b = PageBuf::<u64>::zeroed_heap(len);
+            assert_eq!(b.len(), len);
+            assert!(b.iter().all(|&x| x == 0), "{len}");
+            b.fill(5);
+            b.truncate(len / 2);
+            assert_eq!(b.len(), len / 2);
+            assert!(b.iter().all(|&x| x == 5));
+            assert_eq!(page_buf_stats().in_use, before.in_use);
+        }
+        assert_eq!(page_buf_stats().pooled, before.pooled);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! 页链表：scrollback 加活动区。活动区始终是最后一页的最后 `rows` 行。
 
 use std::collections::VecDeque;
+use std::ops::{ControlFlow, Range};
 
-use super::page::{Page, Row, RowMut};
+use super::page::{Packed, Page, Row, RowMut};
 
 mod reflow;
 
@@ -26,8 +27,102 @@ pub(crate) struct Tracked {
     pub(crate) col: u16,
 }
 
+/// 一页的两种状态：常驻，或者压着（`page/packed.rs`）。最后一页总是常驻的。
+enum Slot {
+    Live(Page),
+    Packed(Packed),
+}
+
+impl Slot {
+    fn rows(&self) -> &[Row] {
+        match self {
+            Slot::Live(p) => &p.rows,
+            Slot::Packed(p) => &p.rows,
+        }
+    }
+
+    fn live(&self) -> Option<&Page> {
+        match self {
+            Slot::Live(p) => Some(p),
+            Slot::Packed(_) => None,
+        }
+    }
+
+    fn link_cells(&self) -> usize {
+        match self {
+            Slot::Live(p) => p.link_cells(),
+            Slot::Packed(p) => p.link_cells(),
+        }
+    }
+
+    /// 第 `i` 行的 [`Page::text_end`]，压着的页不用解码。
+    fn text_end(&self, i: usize) -> (usize, bool) {
+        match self {
+            Slot::Live(p) => p.text_end(&p.rows[i]),
+            Slot::Packed(p) => p.text_end(i),
+        }
+    }
+}
+
+/// 读格子的视图（[`PageList::resident`]）：要读的行先 [`PageList::unpack`] 过。碰到压着的页就停，测试里
+/// 断言失败。
+pub(crate) struct Resident<'a> {
+    list: &'a PageList,
+}
+
+/// `Resident` 用：碰到压着的页就停。
+fn live_or_stop(slot: &Slot) -> Option<&Page> {
+    let page = slot.live();
+    debug_assert!(page.is_some(), "读到了压着的页：读之前没有 unpack");
+    page
+}
+
+impl<'a> Resident<'a> {
+    /// 从最老一行起第 `i` 行。
+    pub(crate) fn row(&self, i: usize) -> Option<(&'a Page, &'a Row)> {
+        self.rows_from(i).next()
+    }
+
+    /// 从第 `start` 行（0 是最老的 scrollback 行）起按从老到新的顺序迭代。
+    pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&'a Page, &'a Row)> + 'a {
+        let list = self.list;
+        let (first, skip) = list.locate(start);
+        list.pages
+            .range(first..)
+            .map_while(live_or_stop)
+            .enumerate()
+            .flat_map(move |(i, p)| {
+                p.rows[if i == 0 { skip } else { 0 }..]
+                    .iter()
+                    .map(move |r| (p, r))
+            })
+    }
+
+    /// 从第 `start` 行起按从新到老的顺序往回迭代到第 0 行；没有第 `start` 行时什么也不出。
+    pub(crate) fn rows_back_from(
+        &self,
+        start: usize,
+    ) -> impl Iterator<Item = (&'a Page, &'a Row)> + 'a {
+        let list = self.list;
+        let (last, skip) = list.locate(start);
+        let end = if last < list.pages.len() { last + 1 } else { 0 };
+        list.pages
+            .range(..end)
+            .rev()
+            .map_while(live_or_stop)
+            .enumerate()
+            .flat_map(move |(i, p)| {
+                p.rows[..if i == 0 { skip + 1 } else { p.rows.len() }]
+                    .iter()
+                    .rev()
+                    .map(move |r| (p, r))
+            })
+            .take(start + 1)
+    }
+}
+
 pub(crate) struct PageList {
-    pages: VecDeque<Page>,
+    pages: VecDeque<Slot>,
     pool: Vec<Page>,
     cols: u16,
     rows: u16,
@@ -49,6 +144,19 @@ pub(crate) struct PageList {
     pub(crate) kept_out: usize,
     /// 差分测试用：按光标补行时照 libghostty 从活动区顶行数续行。resize 之前由 `Terminal` 设好。
     pub(crate) count_from_active_top: bool,
+    /// 页结构的变化计数，见 [`PageList::activity`]。
+    activity: u64,
+    /// 累计解开过几页（测试用：正常画图不解页）。
+    unpacked: u64,
+}
+
+/// 最后一页（总是常驻的）。只借 `pages`，和别的字段一起用时不冲突。
+#[inline]
+fn live_tail(pages: &mut VecDeque<Slot>) -> &mut Page {
+    match pages.back_mut() {
+        Some(Slot::Live(p)) => p,
+        _ => unreachable!("最后一页总是常驻的"),
+    }
 }
 
 /// 页离开末尾、成为历史时调用：空着的行太多就缩到实际行数，见 [`SPARSE`]。缩了返回 true。
@@ -97,13 +205,15 @@ impl PageList {
             remap: Vec::new(),
             kept_out: 0,
             count_from_active_top: false,
+            activity: 0,
+            unpacked: 0,
         };
         let mut page = list.alloc_page();
         for _ in 0..rows {
             page.push_blank_row();
         }
         list.total_rows = rows as usize;
-        list.pages.push_back(page);
+        list.pages.push_back(Slot::Live(page));
         list.accounted.push_back(0);
         list
     }
@@ -143,9 +253,74 @@ impl PageList {
         }
     }
 
-    /// 从最老一行起第 `i` 行。
-    pub(crate) fn row(&self, i: usize) -> Option<(&Page, &Row)> {
-        self.rows_from(i).next()
+    /// 第 `start` 行（0 是最老的 scrollback 行）在哪一页、页里的第几行；超出时页号是页数。
+    fn locate(&self, start: usize) -> (usize, usize) {
+        let mut skip = start + self.hidden();
+        let mut first = 0;
+        while first < self.pages.len() && skip >= self.pages[first].rows().len() {
+            skip -= self.pages[first].rows().len();
+            first += 1;
+        }
+        (first, skip)
+    }
+
+    /// scrollback 加活动区的行数（不含 `hidden`）。
+    pub(crate) fn len(&self) -> usize {
+        self.total_rows - self.hidden()
+    }
+
+    /// 读格子的视图，见 [`Resident`]。
+    pub(crate) fn resident(&self) -> Resident<'_> {
+        Resident { list: self }
+    }
+
+    /// 从第 `start` 行起按从老到新的顺序读，`f` 返回 `Break` 就停。压着的页解进一个临时页（普通堆内存）
+    /// 读，页本身不变，也不算活动。
+    pub(crate) fn scan_rows(
+        &self,
+        start: usize,
+        mut f: impl FnMut(&Page, &Row) -> ControlFlow<()>,
+    ) {
+        let (first, mut skip) = self.locate(start);
+        let mut scratch = None;
+        for slot in self.pages.range(first..) {
+            let page = match slot {
+                Slot::Live(p) => p,
+                Slot::Packed(p) => p.unpack_into(&mut scratch),
+            };
+            for row in &page.rows[skip..] {
+                if f(page, row).is_break() {
+                    return;
+                }
+            }
+            skip = 0;
+        }
+    }
+
+    /// 只看行元数据（标志位），压着的页不用解码：从第 `start` 行起按从老到新的顺序。
+    pub(crate) fn rows_meta_from(&self, start: usize) -> impl Iterator<Item = &Row> {
+        let (first, skip) = self.locate(start);
+        self.pages
+            .range(first..)
+            .enumerate()
+            .flat_map(move |(i, s)| s.rows()[if i == 0 { skip } else { 0 }..].iter())
+    }
+
+    /// 同 [`PageList::rows_meta_from`]，从第 `start` 行往回到第 0 行。
+    pub(crate) fn rows_meta_back_from(&self, start: usize) -> impl Iterator<Item = &Row> {
+        let (last, skip) = self.locate(start);
+        let end = if last < self.pages.len() { last + 1 } else { 0 };
+        self.pages
+            .range(..end)
+            .rev()
+            .enumerate()
+            .flat_map(move |(i, s)| {
+                let rows = s.rows();
+                rows[..if i == 0 { skip + 1 } else { rows.len() }]
+                    .iter()
+                    .rev()
+            })
+            .take(start + 1)
     }
 
     /// scrollback 里的行数（不含活动区）。上限为 0 时始终是 0。
@@ -186,12 +361,112 @@ impl PageList {
 
     #[inline]
     pub(crate) fn tail(&self) -> &Page {
-        self.pages.back().unwrap()
+        match self.pages.back() {
+            Some(Slot::Live(p)) => p,
+            _ => unreachable!("最后一页总是常驻的"),
+        }
     }
 
     #[inline]
     pub(crate) fn tail_mut(&mut self) -> &mut Page {
-        self.pages.back_mut().unwrap()
+        live_tail(&mut self.pages)
+    }
+
+    /// 第 `i` 页，调用方知道它是常驻的（reflow、重建写出来的页，`unpack` 过的页）。
+    fn page(&self, i: usize) -> &Page {
+        self.pages[i].live().expect("这一页是压着的")
+    }
+
+    fn page_mut(&mut self, i: usize) -> &mut Page {
+        match &mut self.pages[i] {
+            Slot::Live(p) => p,
+            Slot::Packed(_) => panic!("这一页是压着的"),
+        }
+    }
+
+    /// 页结构的变化计数：换页、修剪、清 scrollback、resize、页被解开时加一。只改活动区格子的输出不算，
+    /// 否则一直在原地重画的程序（spinner、agent 的 TUI）永远等不到空闲。宿主看到它变了，就把压缩的空闲
+    /// 计时重新开始。[`PageList::compress_step`] 不改它。
+    /// 测试用：第 `row` 行所在的页压着。
+    #[cfg(test)]
+    pub(crate) fn row_is_packed(&self, row: usize) -> bool {
+        matches!(self.pages.get(self.locate(row).0), Some(Slot::Packed(_)))
+    }
+
+    /// 测试用：每一页是不是压着。
+    #[cfg(test)]
+    pub(crate) fn packed_slots(&self) -> Vec<bool> {
+        self.pages
+            .iter()
+            .map(|s| matches!(s, Slot::Packed(_)))
+            .collect()
+    }
+
+    /// 测试用：所有的页，都必须是常驻的。
+    #[cfg(test)]
+    fn live_pages(&self) -> impl Iterator<Item = &Page> {
+        self.pages.iter().map(|s| s.live().expect("压着的页"))
+    }
+
+    pub(crate) fn activity(&self) -> u64 {
+        self.activity
+    }
+
+    /// 累计解开过的页数。
+    pub(crate) fn unpacked(&self) -> u64 {
+        self.unpacked
+    }
+
+    /// 第 `i` 页，压着的先解开。
+    fn unpack_at(&mut self, i: usize) -> &mut Page {
+        if let Slot::Packed(p) = &self.pages[i] {
+            self.pages[i] = Slot::Live(p.unpack());
+            self.activity += 1;
+            self.unpacked += 1;
+        }
+        self.page_mut(i)
+    }
+
+    /// 第 `rows` 范围里的行（0 是最老的 scrollback 行）所在的压着的页解开成常驻，之后可以用
+    /// [`PageList::resident`] 读、用 [`PageList::for_rows_mut`] 写。解了页时活动计数加一。
+    pub(crate) fn unpack(&mut self, rows: Range<usize>) {
+        if rows.is_empty() {
+            return;
+        }
+        let (first, _) = self.locate(rows.start);
+        let (last, _) = self.locate(rows.end - 1);
+        for i in first..=last.min(self.pages.len() - 1) {
+            self.unpack_at(i);
+        }
+    }
+
+    /// 压一页历史：从最老的一页往后找第一个能压的常驻页，压了返回 true，没有能压的返回 false。最后两页
+    /// 不压（最后一页是活动区；前一页的最后一行会被 `row_above_active_mut` 改到），和 `keep` 里任何一段
+    /// 行（视口、选区的两端）相交的页也不压。没有 scrollback 时不压。不改活动计数：否则空闲计时被压缩
+    /// 自己一直往后推。
+    pub(crate) fn compress_step(&mut self, keep: &[Range<usize>]) -> bool {
+        if !self.keeps_history() {
+            return false;
+        }
+        let mut first = 0;
+        for i in 0..self.pages.len().saturating_sub(2) {
+            let n = self.pages[i].rows().len();
+            let rows = first..first + n;
+            first += n;
+            let Slot::Live(page) = &self.pages[i] else {
+                continue;
+            };
+            if n == 0
+                || keep
+                    .iter()
+                    .any(|k| k.start < rows.end && rows.start < k.end)
+            {
+                continue;
+            }
+            self.pages[i] = Slot::Packed(page.pack());
+            return true;
+        }
+        false
     }
 
     /// 活动区第 0 行在最后一页里的下标。
@@ -210,7 +485,7 @@ impl PageList {
             return Some(self.tail_mut().row_mut(base - 1));
         }
         let i = self.pages.len().checked_sub(2)?;
-        let page = &mut self.pages[i];
+        let page = self.unpack_at(i);
         let last = page.rows.len().checked_sub(1)?;
         Some(page.row_mut(last))
     }
@@ -237,13 +512,13 @@ impl PageList {
         let n = cap - (self.rows as usize - 1);
         let page = if copies_history(cap, self.rows as usize) {
             let mut page = self.alloc_page_of(n as u16);
-            let tail = self.pages.back_mut().unwrap();
+            let tail = live_tail(&mut self.pages);
             page.copy_rows_from(tail, &tail.rows[..n], &mut self.remap);
             tail.remove_front(n);
             page
         } else {
             let mut page = self.alloc_page();
-            let tail = self.pages.back_mut().unwrap();
+            let tail = live_tail(&mut self.pages);
             page.copy_rows_from(tail, &tail.rows[n..], &mut self.remap);
             tail.truncate(n);
             std::mem::swap(tail, &mut page);
@@ -251,18 +526,23 @@ impl PageList {
         };
         let bytes = page.bytes();
         let at = self.pages.len() - 1;
-        self.pages.insert(at, page);
+        self.pages.insert(at, Slot::Live(page));
         self.accounted.insert(at, bytes);
         self.history_bytes += bytes;
+        self.activity += 1;
     }
 
     fn prune(&mut self) {
         while self.pages.len() > 1 && self.history_bytes > self.max_history_bytes {
-            let page = self.pages.pop_front().unwrap();
+            let slot = self.pages.pop_front().unwrap();
             self.history_bytes -= self.accounted.pop_front().unwrap();
-            self.total_rows -= page.rows.len();
-            self.pruned += page.rows.len() as u64;
-            self.recycle(page);
+            self.total_rows -= slot.rows().len();
+            self.pruned += slot.rows().len() as u64;
+            self.activity += 1;
+            // 压着的页直接丢：池子要的是常驻页，解开再放进去不划算。
+            if let Slot::Live(page) = slot {
+                self.recycle(page);
+            }
         }
         if self.max_history_bytes == 0 {
             // 没有 scrollback（alt screen）：最后一页满了才把活动区以上的行一次删掉。每滚一行就删的话，
@@ -295,12 +575,13 @@ impl PageList {
     /// 清掉全部 scrollback（ED 3）。
     pub(crate) fn clear_history(&mut self) {
         while self.pages.len() > 1 {
-            let page = self.pages.pop_front().unwrap();
+            let slot = self.pages.pop_front().unwrap();
             self.accounted.pop_front();
-            self.total_rows -= page.rows.len();
-            self.pruned += page.rows.len() as u64;
+            self.total_rows -= slot.rows().len();
+            self.pruned += slot.rows().len() as u64;
         }
         self.history_bytes = 0;
+        self.activity += 1;
         let base = self.active_base();
         if base > 0 {
             let tail = self.tail_mut();
@@ -323,12 +604,22 @@ impl PageList {
         let mut dropped = 0;
         let mut first_row = 0;
         let n = self.pages.len();
-        for page in self.pages.iter_mut().take(n.saturating_sub(1)) {
-            let rows = page.rows.len();
+        for slot in self.pages.iter_mut().take(n.saturating_sub(1)) {
+            let rows = slot.rows().len();
             if dropped >= target || first_row + rows > keep_from {
                 break;
             }
-            dropped += page.drop_links();
+            dropped += match slot {
+                Slot::Live(page) => page.drop_links(),
+                // 压着的页解开、去掉链接、再压回去。这条路很少走（链接表满了才回收）。
+                Slot::Packed(p) if p.link_cells() > 0 => {
+                    let mut page = p.unpack();
+                    let n = page.drop_links();
+                    *p = page.pack();
+                    n
+                }
+                Slot::Packed(_) => 0,
+            };
             first_row += rows;
         }
         dropped
@@ -340,23 +631,31 @@ impl PageList {
         self.pages
             .iter()
             .take(n.saturating_sub(1))
-            .map(Page::link_cells)
+            .map(Slot::link_cells)
             .sum()
     }
 
     /// 带超链接的格子数（每页旁表的大小相加，代价和页数成正比）。
     pub(crate) fn link_cells(&self) -> usize {
-        self.pages.iter().map(Page::link_cells).sum()
+        self.pages.iter().map(Slot::link_cells).sum()
     }
 
     /// 页和 pool 的占用，见 `Terminal::memory_stats`。
     pub(crate) fn memory(&self, s: &mut crate::MemoryStats) {
-        for p in &self.pages {
-            let [cells, side, styles] = p.capacity_bytes();
+        for slot in &self.pages {
             s.pages += 1;
-            s.cells += cells;
-            s.side += side;
-            s.styles += styles;
+            match slot {
+                Slot::Live(p) => {
+                    let [cells, side, styles] = p.capacity_bytes();
+                    s.cells += cells;
+                    s.side += side;
+                    s.styles += styles;
+                }
+                Slot::Packed(p) => {
+                    s.packed_pages += 1;
+                    s.packed += p.heap_bytes();
+                }
+            }
         }
         s.pool_pages += self.pool.len();
         s.pool += self
@@ -365,27 +664,33 @@ impl PageList {
             .map(|p| p.capacity_bytes().iter().sum::<usize>())
             .sum::<usize>();
         s.other += self.accounted.capacity() * size_of::<usize>()
-            + self.pages.capacity() * size_of::<Page>()
+            + self.pages.capacity() * size_of::<Slot>()
             + self.pool.capacity() * size_of::<Page>();
     }
 
-    pub(crate) fn for_each_page(&self, mut f: impl FnMut(&Page)) {
-        self.pages.iter().for_each(&mut f);
+    /// 所有页里用到的超链接 id（同一页里去过重）。
+    pub(crate) fn for_each_link_id(&self, mut f: impl FnMut(u32)) {
+        for slot in &self.pages {
+            match slot {
+                Slot::Live(p) => p.link_ids().for_each(&mut f),
+                Slot::Packed(p) => p.link_ids().for_each(&mut f),
+            }
+        }
     }
 
-    /// 第 `rows` 范围里的行（0 是最老的 scrollback 行），按从老到新的顺序各调一次 `f`。
-    pub(crate) fn for_rows_mut(
-        &mut self,
-        rows: std::ops::Range<usize>,
-        mut f: impl FnMut(RowMut<'_>),
-    ) {
+    /// 第 `rows` 范围里的行（0 是最老的 scrollback 行），按从老到新的顺序各调一次 `f`。压着的页先解开。
+    pub(crate) fn for_rows_mut(&mut self, rows: Range<usize>, mut f: impl FnMut(RowMut<'_>)) {
+        self.unpack(rows.clone());
         let (mut skip, mut n) = (rows.start + self.hidden(), rows.len());
-        for page in &mut self.pages {
-            let len = page.rows.len();
+        for slot in &mut self.pages {
+            let len = slot.rows().len();
             if skip >= len {
                 skip -= len;
                 continue;
             }
+            let Slot::Live(page) = slot else {
+                unreachable!("unpack 过的行");
+            };
             for i in skip..len.min(skip + n) {
                 f(page.row_mut(i));
             }
@@ -395,46 +700,6 @@ impl PageList {
                 break;
             }
         }
-    }
-
-    /// 按从老到新的顺序，从第 `start` 行（0 是最老的 scrollback 行）开始迭代。
-    pub(crate) fn rows_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
-        let mut skip = start + self.hidden();
-        let mut first = 0;
-        while first < self.pages.len() && skip >= self.pages[first].rows.len() {
-            skip -= self.pages[first].rows.len();
-            first += 1;
-        }
-        self.pages
-            .range(first..)
-            .enumerate()
-            .flat_map(move |(i, p)| {
-                p.rows[if i == 0 { skip } else { 0 }..]
-                    .iter()
-                    .map(move |r| (p, r))
-            })
-    }
-
-    /// 按从新到老的顺序，从第 `start` 行开始往回迭代到第 0 行；没有第 `start` 行时什么也不出。
-    pub(crate) fn rows_back_from(&self, start: usize) -> impl Iterator<Item = (&Page, &Row)> {
-        let mut skip = start + self.hidden();
-        let mut last = 0;
-        while last < self.pages.len() && skip >= self.pages[last].rows.len() {
-            skip -= self.pages[last].rows.len();
-            last += 1;
-        }
-        let end = if last < self.pages.len() { last + 1 } else { 0 };
-        self.pages
-            .range(..end)
-            .rev()
-            .enumerate()
-            .flat_map(move |(i, p)| {
-                p.rows[..if i == 0 { skip + 1 } else { p.rows.len() }]
-                    .iter()
-                    .rev()
-                    .map(move |r| (p, r))
-            })
-            .take(start + 1)
     }
 
     /// 改尺寸。列数变了、并且 `reflow` 时（主屏、DECAWM 开）按新列数重新折行（见 `reflow.rs`）；
@@ -601,8 +866,10 @@ impl PageList {
     /// 把半空的历史页缩到实际行数，按缩完的字节数重新记账。
     fn retire_history(&mut self) {
         for i in 0..self.pages.len() - 1 {
-            if retire(&mut self.pages[i]) {
-                let bytes = self.pages[i].bytes();
+            if let Slot::Live(page) = &mut self.pages[i]
+                && retire(page)
+            {
+                let bytes = page.bytes();
                 self.history_bytes = self.history_bytes - self.accounted[i] + bytes;
                 self.accounted[i] = bytes;
             }
@@ -625,8 +892,8 @@ impl PageList {
     fn untouched_pages(&self, rows: u16) -> usize {
         let need = rows as usize;
         let mut n = 0;
-        for (i, page) in self.pages.iter().enumerate().rev() {
-            n += page.rows.len();
+        for (i, slot) in self.pages.iter().enumerate().rev() {
+            n += slot.rows().len();
             if n >= need {
                 return i;
             }
@@ -645,14 +912,18 @@ impl PageList {
     ) -> i32 {
         debug_assert!(untouched == 0 || (cols == self.cols && self.keeps_history()));
         let old_rows = self.rows as usize;
-        let kept: VecDeque<Page> = self.pages.drain(..untouched).collect();
+        // 要搬的页先解开（原样留着的页不动，压着的照样压着）。
+        for i in untouched..self.pages.len() {
+            self.unpack_at(i);
+        }
+        let kept: VecDeque<Slot> = self.pages.drain(..untouched).collect();
         let kept_accounted: VecDeque<usize> = self.accounted.drain(..untouched).collect();
-        let kept_rows: usize = kept.iter().map(|p| p.rows.len()).sum();
+        let kept_rows: usize = kept.iter().map(|p| p.rows().len()).sum();
         // 上限为 0 时还没删掉的行（`hidden`）不搬，直接算修剪掉。
         let hidden = self.hidden();
         let mut all: Vec<(usize, Row)> = Vec::with_capacity(self.total_rows - kept_rows - hidden);
         for (pi, p) in self.pages.iter().enumerate() {
-            all.extend(p.rows.iter().map(|r| (pi, *r)));
+            all.extend(p.rows().iter().map(|r| (pi, *r)));
         }
         all.drain(..hidden);
         let mut shift: i32 = 0;
@@ -677,7 +948,7 @@ impl PageList {
             let mut dropped = 0;
             while dropped < excess && old_rows - 1 - dropped > keep as usize {
                 let (pi, r) = all[first_active + old_rows - 1 - dropped];
-                let cells = &self.pages[pi].cells(&r)[..r.len().min(cols as usize)];
+                let cells = &self.page(pi).cells(&r)[..r.len().min(cols as usize)];
                 let split = cells.len() == cols as usize
                     && cols < self.cols
                     && cells[cells.len() - 1].wide() == super::Wide::Wide;
@@ -708,6 +979,8 @@ impl PageList {
             remap: Vec::new(),
             kept_out: 0,
             count_from_active_top: self.count_from_active_top,
+            activity: self.activity + 1,
+            unpacked: self.unpacked,
         };
         let mut page = next.alloc_page();
         let blank_rows = rows as usize - active_len.min(rows as usize);
@@ -723,11 +996,10 @@ impl PageList {
                 let bytes = page.bytes();
                 next.history_bytes += bytes;
                 next.accounted.push_back(bytes);
-                next.pages.push_back(page);
+                next.pages.push_back(Slot::Live(page));
                 page = next.alloc_page();
             }
-            let src = &self.pages[pi];
-            page.copy_row_from(src, &r);
+            page.copy_row_from(self.page(pi), &r);
             let i = page.rows.len() - 1;
             fix_edge(&mut page, i, self.cols, cols);
             page.rows[i].flags.insert(super::RowFlags::DIRTY);
@@ -736,7 +1008,7 @@ impl PageList {
             page.push_blank_row();
         }
         next.total_rows = kept_rows + n + blank_rows;
-        next.pages.push_back(page);
+        next.pages.push_back(Slot::Live(page));
         next.accounted.push_back(0);
         // 原样留着的页里可能有原路径换页留下的半空页，换到拷历史行的尺寸时也缩，和原地改一样。
         if copies_history(next.page_cap as usize, rows as usize) {
@@ -756,11 +1028,46 @@ impl PageList {
     #[cfg(any(test, feature = "invariants"))]
     pub(crate) fn check_with(&self, free_slots: bool) {
         let mut total = 0;
-        for p in &self.pages {
-            p.check_with(free_slots);
-            total += p.rows.len();
+        let mut scratch = None;
+        for slot in &self.pages {
+            total += slot.rows().len();
+            let p = match slot {
+                Slot::Live(page) => {
+                    page.check_with(free_slots);
+                    continue;
+                }
+                Slot::Packed(p) => p,
+            };
+            // 压着的页：解开以后照常查，行元数据、text_end、超链接的账目要和解出来的一致。
+            let page = p.unpack_into(&mut scratch);
+            page.check_with(free_slots);
+            assert_eq!(page.rows, p.rows, "压着的页的行元数据和解出来的不一样");
+            for (i, row) in page.rows.iter().enumerate() {
+                assert_eq!(
+                    p.text_end(i),
+                    page.text_end(row),
+                    "压着的页第 {i} 行的 text_end 不对"
+                );
+            }
+            let mut ids: Vec<u32> = page.link_ids().collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(
+                p.link_ids().collect::<Vec<_>>(),
+                ids,
+                "压着的页的超链接 id 不对"
+            );
+            assert_eq!(
+                p.link_cells(),
+                page.link_cells(),
+                "压着的页的超链接格子数不对"
+            );
         }
         assert_eq!(total, self.total_rows, "total_rows 不对");
+        assert!(
+            matches!(self.pages.back(), Some(Slot::Live(_))),
+            "最后一页是压着的"
+        );
         assert!(
             self.tail().rows.len() >= self.rows as usize,
             "活动区不在最后一页"
@@ -859,10 +1166,16 @@ mod tests {
             [format!("{}", n - 2), format!("{}", n - 1), String::new()]
         );
         // 最初的 3 个空行里，前两行成了最老的历史，第 3 行写了 "0"。
-        let hist: Vec<String> = l.rows_from(0).take(4).map(|(p, r)| line(p, r)).collect();
+        let hist: Vec<String> = l
+            .resident()
+            .rows_from(0)
+            .take(4)
+            .map(|(p, r)| line(p, r))
+            .collect();
         assert_eq!(hist, ["", "", "0", "1"]);
         let cap = l.page_cap as usize;
         let around: Vec<String> = l
+            .resident()
             .rows_from(cap - 1)
             .take(3)
             .map(|(p, r)| line(p, r))
@@ -905,7 +1218,7 @@ mod tests {
             // 没有 history，从最老一行迭代只有活动区，第 0 行上面没有行，稳定编号照常往前走
             // （复查发现原先最多留着一页看得到的行）。
             assert_eq!(l.history(), 0, "第 {i} 行之后");
-            assert_eq!(l.rows_from(0).count(), 3, "第 {i} 行之后");
+            assert_eq!(l.resident().rows_from(0).count(), 3, "第 {i} 行之后");
             assert!(l.row_above_active_mut().is_none(), "第 {i} 行之后");
             assert_eq!(l.first_stable(), i as u64 + 1);
             most_kept = most_kept.max(l.tail().rows.len());
@@ -933,7 +1246,11 @@ mod tests {
                 write_line(&mut l, 2, &format!("{i}"));
                 l.push_row();
             }
-            let all: Vec<*const Row> = l.rows_from(0).map(|(_, r)| r as *const Row).collect();
+            let all: Vec<*const Row> = l
+                .resident()
+                .rows_from(0)
+                .map(|(_, r)| r as *const Row)
+                .collect();
             assert!(
                 max == 0 || l.pages.len() > 2,
                 "要跨页：{} 页",
@@ -941,13 +1258,14 @@ mod tests {
             );
             for start in 0..all.len() {
                 let back: Vec<*const Row> = l
+                    .resident()
                     .rows_back_from(start)
                     .map(|(_, r)| r as *const Row)
                     .collect();
                 let want: Vec<*const Row> = all[..=start].iter().rev().copied().collect();
                 assert_eq!(back, want, "max {max} start {start}");
             }
-            assert_eq!(l.rows_back_from(all.len()).count(), 0);
+            assert_eq!(l.resident().rows_back_from(all.len()).count(), 0);
         }
     }
 
@@ -981,25 +1299,29 @@ mod tests {
             let mut b = PageList::new(2000, from, max);
             fill(&mut a);
             fill(&mut b);
-            let before: Vec<u64> = a.pages.iter().map(|p| p.serial).collect();
+            let before: Vec<u64> = a.pages.iter().map(|p| p.live().unwrap().serial).collect();
             let to = to.unwrap_or_else(|| {
                 let k = a.pages.len();
-                a.pages.range(k - 2..).map(|p| p.rows.len()).sum::<usize>() as u16
+                a.pages
+                    .range(k - 2..)
+                    .map(|p| p.rows().len())
+                    .sum::<usize>() as u16
             });
             // 重搬的是凑够新的行数的最少几页（旧的活动区总在最后一页里）。
             let untouched = a.untouched_pages(to);
             let need = to as usize;
-            let rows_after = |i: usize| a.pages.range(i..).map(|p| p.rows.len()).sum::<usize>();
+            let rows_after = |i: usize| a.pages.range(i..).map(|p| p.rows().len()).sum::<usize>();
             assert!(untouched > 0, "{from} → {to}：全部重搬了");
             assert!(rows_after(untouched) >= need, "{from} → {to}");
             assert!(rows_after(untouched + 1) < need, "{from} → {to}：多搬了页");
             let sa = a.rebuild(2000, to, cursor, cursor);
             let sb = b.rebuild_from(0, 2000, to, cursor, cursor);
-            let after: Vec<u64> = a.pages.iter().map(|p| p.serial).collect();
+            let after: Vec<u64> = a.pages.iter().map(|p| p.live().unwrap().serial).collect();
             assert_eq!(after[..untouched], before[..untouched], "{from} → {to}");
             assert_eq!(sa, sb, "{from} → {to}：光标偏移");
             let dump = |l: &PageList| {
-                let rows: Vec<String> = l.rows_from(0).map(|(p, r)| line(p, r)).collect();
+                let rows: Vec<String> =
+                    l.resident().rows_from(0).map(|(p, r)| line(p, r)).collect();
                 (rows, l.history(), l.first_stable(), l.rows, l.total_rows)
             };
             if max == usize::MAX {
@@ -1092,7 +1414,8 @@ mod tests {
             Option<u32>,
         );
         let dump = |l: &PageList| -> Vec<(Vec<Grid>, Vec<bool>)> {
-            l.rows_from(0)
+            l.resident()
+                .rows_from(0)
                 .map(|(p, r)| {
                     // 空白格不比（spacer head 前面那一长段），省时间。
                     let cells = p.cells(r)[..r.len()]
@@ -1184,6 +1507,7 @@ mod tests {
         // 只看每行前 `len` 格：后面一定是空的，2000 列整行转成字符串太慢。
         let dump = |l: &PageList| {
             let rows: Vec<Vec<Option<char>>> = l
+                .resident()
                 .rows_from(0)
                 .map(|(p, r)| {
                     p.cells(r)[..r.len()]
@@ -1273,6 +1597,7 @@ mod tests {
         };
         let dump = |l: &PageList| {
             let rows: Vec<(Vec<Option<char>>, bool, bool)> = l
+                .resident()
                 .rows_from(0)
                 .map(|(p, r)| {
                     let text = p.cells(r)[..r.len()]
@@ -1477,7 +1802,7 @@ mod tests {
             }
             judged += 1;
             let msg = format!("第 {trial} 次：{cols} → {to} 列，上限 {limit}，跳过 {doomed} 行");
-            let (page, prev) = l.rows_from(doomed - 1).next().unwrap();
+            let (page, prev) = l.resident().rows_from(doomed - 1).next().unwrap();
             let empty = page.cells(prev)[..prev.len()].iter().all(|c| c.is_empty())
                 && !prev.flags.intersects(RowFlags::PROMPT_ROWS);
             let breaks = !prev.flags.contains(RowFlags::WRAPPED)
@@ -1516,10 +1841,16 @@ mod tests {
             write_line(&mut l, rows as usize - 1, &format!("{i}"));
         }
         let doomed = l.doomed_rows(to, l.hidden());
-        // 格子数组按整页算以后，同样的上限留下的历史少一点，跳过 974 行。
+        // 格子数组按整页算以后，3 MB 的上限正好卡在第 7 页边上，整页掉了下去（少留 727 行），跳过的行从
+        // 1701 变成 974。
         assert!(doomed > 900, "只跳过 {doomed} 行");
         let (first, last) = (l.first_stable(), l.history() - 1);
-        let kept = l.rows_from(last).next().map(|(p, r)| line(p, r)).unwrap();
+        let kept = l
+            .resident()
+            .rows_from(last)
+            .next()
+            .map(|(p, r)| line(p, r))
+            .unwrap();
         let mut cursor = Tracked {
             row: first + l.history() as u64 + rows as u64 - 1,
             col: 0,
@@ -1543,7 +1874,11 @@ mod tests {
             "最新一行的点 {} 被修剪了（first_stable {fs}）",
             at[3].row
         );
-        let (page, row) = l.rows_from((at[3].row - fs) as usize).next().unwrap();
+        let (page, row) = l
+            .resident()
+            .rows_from((at[3].row - fs) as usize)
+            .next()
+            .unwrap();
         assert_eq!(line(page, row), kept);
     }
 
@@ -1615,7 +1950,7 @@ mod tests {
         l.check();
         assert!(l.history() >= 2700, "只留下 {} 行", l.history());
         assert!(l.history_bytes <= l.max_history_bytes);
-        for p in l.pages.iter().take(l.pages.len() - 1) {
+        for p in l.live_pages().take(l.pages.len() - 1) {
             assert_eq!(p.rows.len(), p.cap() as usize);
         }
         // 中小屏幕不缩：页还是标准容量，能回 pool 复用。
@@ -1625,7 +1960,7 @@ mod tests {
         }
         l.check();
         let cap = l.page_cap;
-        assert!(l.pages.iter().all(|p| p.cap() == cap));
+        assert!(l.live_pages().all(|p| p.cap() == cap));
     }
 
     /// 哪些尺寸换页时拷历史行（`copies_history`）。250×111 在边界上：每页 240 行，n = 130 ≤ 1.2 × 110
@@ -1670,6 +2005,7 @@ mod tests {
         l.tail_mut().rows[last].flags.insert(RowFlags::WRAPPED);
         l.tail_mut().rows.swap(base, last);
         let first: Vec<String> = l
+            .resident()
             .rows_from(0)
             .take(base + 1)
             .map(|(p, r)| line(p, r))
@@ -1678,7 +2014,7 @@ mod tests {
         l.push_row();
         l.check();
         assert_eq!(l.tail().serial, serial, "最后一页没换");
-        let old = &l.pages[l.pages.len() - 2];
+        let old = l.page(l.pages.len() - 2);
         assert_eq!((old.cap() as usize, old.rows.len()), (base + 1, base + 1));
         let copied: Vec<String> = old.rows.iter().map(|r| line(old, r)).collect();
         assert_eq!(copied, first);
@@ -1734,8 +2070,7 @@ mod tests {
     #[test]
     fn resize_leaves_no_sparse_history_pages() {
         let sparse = |l: &PageList| {
-            l.pages
-                .iter()
+            l.live_pages()
                 .take(l.pages.len() - 1)
                 .filter(|p| (p.cap() as usize - p.rows.len()) * SPARSE > p.cap() as usize)
                 .count()
@@ -1755,7 +2090,7 @@ mod tests {
                 l.resize(500, 30, reflow, &mut cursor, &mut [], None);
                 l.check();
                 assert_eq!(sparse(&l), 0, "{n} 行，reflow {reflow}");
-                if l.pages.iter().any(|p| p.cap() < l.page_cap) {
+                if l.live_pages().any(|p| p.cap() < l.page_cap) {
                     if reflow {
                         hits.1 += 1;
                     } else {
@@ -1772,8 +2107,7 @@ mod tests {
     #[test]
     fn rows_only_resize_retires_sparse_history() {
         let sparse = |l: &PageList| {
-            l.pages
-                .iter()
+            l.live_pages()
                 .take(l.pages.len() - 1)
                 .filter(|p| (p.cap() as usize - p.rows.len()) * SPARSE > p.cap() as usize)
                 .count()
@@ -1807,8 +2141,7 @@ mod tests {
             "按缩完的字节数记账"
         );
         let real: usize = l
-            .pages
-            .iter()
+            .live_pages()
             .take(l.pages.len() - 1)
             .map(Page::bytes)
             .sum();
@@ -1828,8 +2161,7 @@ mod tests {
     #[test]
     fn rows_only_rebuild_retires_sparse_history() {
         let sparse = |l: &PageList| {
-            l.pages
-                .iter()
+            l.live_pages()
                 .take(l.pages.len() - 1)
                 .filter(|p| (p.cap() as usize - p.rows.len()) * SPARSE > p.cap() as usize)
                 .count()
@@ -1852,11 +2184,11 @@ mod tests {
             };
             let serial = l.tail().serial;
             let kept = l.untouched_pages(rows);
-            let before: Vec<(u64, u16)> = l.pages.iter().map(|p| (p.serial, p.cap())).collect();
+            let before: Vec<(u64, u16)> = l.live_pages().map(|p| (p.serial, p.cap())).collect();
             l.resize(250, rows, false, &mut cursor, &mut [], None);
             assert_ne!(l.tail().serial, serial, "原地改了，没走到重建");
             assert!(kept > 0, "全部重搬了");
-            let serials: Vec<u64> = l.pages.iter().take(kept).map(|p| p.serial).collect();
+            let serials: Vec<u64> = l.live_pages().take(kept).map(|p| p.serial).collect();
             let want: Vec<u64> = before[..kept].iter().map(|&(s, _)| s).collect();
             assert_eq!(serials, want, "前面的页原样留着");
             l.check();
@@ -1872,8 +2204,7 @@ mod tests {
             "按缩完的字节数记账"
         );
         let real: usize = l
-            .pages
-            .iter()
+            .live_pages()
             .take(l.pages.len() - 1)
             .map(Page::bytes)
             .sum();
@@ -1883,8 +2214,7 @@ mod tests {
         assert!(sparse(&l) > 0);
         let kept = resize(&mut l, 71);
         let caps: Vec<(u64, u16)> = l
-            .pages
-            .iter()
+            .live_pages()
             .take(kept.len())
             .map(|p| (p.serial, p.cap()))
             .collect();
