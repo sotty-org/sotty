@@ -10,6 +10,9 @@ mod reflow;
 /// 每页大约放这么多格子（480 KB）。不超过 u16 样式 id 能表示的数量，所以一页里的
 /// 样式再多也装得下。
 const PAGE_CELLS: usize = 60_000;
+/// 测试用的小页，见 [`page_cells`]。
+#[cfg(any(test, feature = "invariants"))]
+const SMALL_PAGE_CELLS: usize = 1_000;
 /// 池里最多留几页备用。
 const POOL_MAX: usize = 2;
 /// resize 留下的历史页空着的行超过容量的 1/SPARSE 时，原地缩到实际行数（`retire`）。取 8：只在 resize
@@ -182,8 +185,28 @@ fn copies_history(cap: usize, rows: usize) -> bool {
     n * 10 <= COPY_TENTHS * (rows - 1)
 }
 
+/// 每页的格子数。测试用：设了环境变量 `KELP_VT_SMALL_PAGES`，用 [`SMALL_PAGE_CELLS`]（每页还是要放得下
+/// 活动区，见 [`page_cap`]）。默认的页大，历史不长的测试和差分测试在 `KELP_VT_COMPRESS_ALL` 下几乎没有页
+/// 能压，两个一起设才真的在压缩下跑。产品构建里总是 [`PAGE_CELLS`]。
+fn page_cells() -> usize {
+    #[cfg(any(test, feature = "invariants"))]
+    {
+        static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SMALL.get_or_init(|| std::env::var_os("KELP_VT_SMALL_PAGES").is_some()) {
+            return SMALL_PAGE_CELLS;
+        }
+    }
+    PAGE_CELLS
+}
+
+/// 测试用：开着 `KELP_VT_SMALL_PAGES`。断言默认页大小下的几何（每页几行、哪几页要搬）的测试这时跳过。
+#[cfg(test)]
+fn small_pages() -> bool {
+    page_cells() != PAGE_CELLS
+}
+
 fn page_cap(cols: u16, rows: u16) -> u16 {
-    let by_bytes = PAGE_CELLS / cols.max(1) as usize;
+    let by_bytes = page_cells() / cols.max(1) as usize;
     // 活动区必须放得进一页，并且留出余量，避免每滚一行就换页。
     by_bytes.max(rows as usize * 2 + 8).min(u16::MAX as usize) as u16
 }
@@ -384,13 +407,24 @@ impl PageList {
         }
     }
 
-    /// 页结构的变化计数：换页、修剪、清 scrollback、resize、页被解开时加一。只改活动区格子的输出不算，
-    /// 否则一直在原地重画的程序（spinner、agent 的 TUI）永远等不到空闲。宿主看到它变了，就把压缩的空闲
-    /// 计时重新开始。[`PageList::compress_step`] 不改它。
     /// 测试用：第 `row` 行所在的页压着。
     #[cfg(test)]
     pub(crate) fn row_is_packed(&self, row: usize) -> bool {
         matches!(self.pages.get(self.locate(row).0), Some(Slot::Packed(_)))
+    }
+
+    /// 测试用：每一页第一行的行号。
+    #[cfg(test)]
+    pub(crate) fn page_starts(&self) -> Vec<usize> {
+        let mut first = 0;
+        self.pages
+            .iter()
+            .map(|s| {
+                let at = first;
+                first += s.rows().len();
+                at
+            })
+            .collect()
     }
 
     /// 测试用：每一页是不是压着。
@@ -408,6 +442,9 @@ impl PageList {
         self.pages.iter().map(|s| s.live().expect("压着的页"))
     }
 
+    /// 页结构的变化计数：换页、修剪、清 scrollback、resize、页被解开时加一。只改活动区格子的输出不算，
+    /// 否则一直在原地重画的程序（spinner、agent 的 TUI）永远等不到空闲。宿主看到它变了，就把压缩的空闲
+    /// 计时重新开始。[`PageList::compress_step`] 不改它。
     pub(crate) fn activity(&self) -> u64 {
         self.activity
     }
@@ -1275,6 +1312,9 @@ mod tests {
     /// 的行数之和，正好凑够，前一页不用搬。
     #[test]
     fn rows_only_rebuild_moves_only_the_last_pages() {
+        if small_pages() {
+            return;
+        }
         // 2000 列：一页 30 行，40 行以上按 2 × 行数 + 8 算，最后一页放不下新的活动区，要重建。
         let cases = [
             (3, Some(45), 2),
@@ -1834,6 +1874,9 @@ mod tests {
     /// 这些点才落在 `first_stable` 之下、算修剪掉，不然会复活成活行，或者和新写出的行撞号（复查员 ac7）。
     #[test]
     fn points_in_skipped_rows_are_pruned() {
+        if small_pages() {
+            return;
+        }
         let (rows, to) = (24u16, 200u16);
         let mut l = PageList::new(80, rows, 3_000_000);
         for i in 0..40_000 {
@@ -1967,6 +2010,9 @@ mod tests {
     /// = 132。
     #[test]
     fn copies_history_only_where_copying_is_cheap() {
+        if small_pages() {
+            return;
+        }
         let at = |cols, rows| copies_history(page_cap(cols, rows) as usize, rows as usize);
         assert!(at(400, 120));
         assert!(at(250, 111));
@@ -2106,6 +2152,9 @@ mod tests {
     /// 之后 5 页一直半空）。换到不拷的尺寸时不缩：原路径的历史页本来就留着空行，缩了页池就用不上了。
     #[test]
     fn rows_only_resize_retires_sparse_history() {
+        if small_pages() {
+            return;
+        }
         let sparse = |l: &PageList| {
             l.live_pages()
                 .take(l.pages.len() - 1)
@@ -2160,6 +2209,9 @@ mod tests {
     /// 一行要拉回的行在前一页里。换到拷历史行的尺寸时原样留着的页也缩；换到不拷的尺寸时不缩。
     #[test]
     fn rows_only_rebuild_retires_sparse_history() {
+        if small_pages() {
+            return;
+        }
         let sparse = |l: &PageList| {
             l.live_pages()
                 .take(l.pages.len() - 1)

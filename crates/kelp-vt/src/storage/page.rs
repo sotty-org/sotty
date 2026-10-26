@@ -226,12 +226,14 @@ impl Page {
     }
 
     /// 估算的内存占用，用于 scrollback 的字节上限。格子数组按实际在用的页算（`PageBuf::used_bytes`，按页
-    /// 取整）：上限对的是真实的 footprint，不会因为取整悄悄超出去。
+    /// 取整）：上限对的是真实的 footprint，不会因为取整悄悄超出去。样式表按登记的个数算
+    /// （`StyleTable::used_bytes`）：同样的内容不管页是新的还是从 pool 拿的，记的账一样，scrollback 留多少行
+    /// 不跟着 pool 里有没有页变（压缩以后修剪掉的页不回 pool）。
     pub(crate) fn bytes(&self) -> usize {
         self.cells.used_bytes()
             + self.rows.capacity() * size_of::<Row>()
             + self.free.capacity() * size_of::<u32>()
-            + self.styles.heap_bytes()
+            + self.styles.used_bytes()
             + self.side.bytes()
     }
 
@@ -1021,8 +1023,34 @@ mod tests {
         assert_eq!(p.capacity_bytes()[0], used + rows);
         assert_eq!(
             p.bytes(),
-            used + rows + p.styles.heap_bytes() + p.side.bytes()
+            used + rows + p.styles.used_bytes() + p.side.bytes()
         );
+    }
+
+    /// 从 pool 拿回来重用的页（`reset` 以后样式表清空、容量留着）和新页写同样的内容，记的账一样：不然
+    /// scrollback 留多少行要看 pool 里有没有页。
+    #[test]
+    fn a_reused_page_counts_like_a_new_one() {
+        let style = |i: u8| Style {
+            fg: Color::indexed(i),
+            ..Style::default()
+        };
+        let fill = |p: &mut Page, styles: u8| {
+            for i in 0..styles {
+                p.intern_style(&style(i));
+            }
+            for _ in 0..3 {
+                p.push_blank_row();
+            }
+        };
+        let mut reused = Page::new(80, 3, 1);
+        fill(&mut reused, 200);
+        reused.reset(2);
+        fill(&mut reused, 3);
+        let mut fresh = Page::new(80, 3, 3);
+        fill(&mut fresh, 3);
+        assert!(reused.styles.capacity_bytes() > fresh.styles.capacity_bytes());
+        assert_eq!(reused.bytes(), fresh.bytes());
     }
 
     #[test]

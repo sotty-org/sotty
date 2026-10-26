@@ -65,6 +65,11 @@ fn soak(scrollback_bytes: usize, rounds: usize, seed: u64) -> (Vec<MemoryStats>,
         replies.clear();
         events.clear();
         term.snapshot(&mut snap);
+        // 记账放在 resize 之前：KELP_VT_COMPRESS_ALL 下 resize 把页全解开，下次 advance 才压回去，紧跟着
+        // resize 记的是没压的峰值，哪一半落到更宽的尺寸，哪一半的最大值就大，比不出是不是一直在涨。
+        if tick.is_multiple_of(100) {
+            samples.push(term.memory_stats());
+        }
         // 偶尔拖窗口、⌘K、ED 3（按 tick 号，确定性）。
         if tick.is_multiple_of(2000) {
             let cols = 80 + (tick / 2000 * 37 % 121) as u16;
@@ -78,9 +83,6 @@ fn soak(scrollback_bytes: usize, rounds: usize, seed: u64) -> (Vec<MemoryStats>,
         if tick.is_multiple_of(11003) {
             term.advance(b"\x1b[3J", now);
             erased.push(term.memory_stats());
-        }
-        if tick.is_multiple_of(100) {
-            samples.push(term.memory_stats());
         }
         if tick.is_multiple_of(1000) {
             term.check_invariants(false);

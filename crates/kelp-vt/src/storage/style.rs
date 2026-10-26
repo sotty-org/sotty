@@ -132,15 +132,16 @@ impl StyleTable {
         }
     }
 
-    /// 按桶数算的占用（`table_bytes`），给 `Terminal::memory_stats` 用。`heap_bytes` 是 scrollback 字节
-    /// 上限用的估算，不动它。
+    /// 按桶数算的占用（`table_bytes`），给 `Terminal::memory_stats` 用。`used_bytes` 是 scrollback 字节
+    /// 上限用的估算。
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.styles.capacity() * size_of::<Style>() + super::table_bytes(&self.index)
     }
 
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.styles.capacity() * size_of::<Style>()
-            + self.index.capacity() * (size_of::<Style>() + size_of::<u16>() + 1)
+    /// 按登记的样式个数算的字节数，不按容量：页从 pool 拿回来时样式表清空但容量留着，按容量算的话，同样的
+    /// 内容在重用的页和新页上记的账不一样（scrollback 的上限用它，见 `Page::bytes`）。
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.styles.len() * (2 * size_of::<Style>() + size_of::<u16>() + 1)
     }
 }
 

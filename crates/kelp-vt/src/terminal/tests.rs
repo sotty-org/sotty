@@ -1446,7 +1446,11 @@ fn word_selection_crosses_soft_wraps() {
 #[test]
 fn word_selection_stops_after_max_cells() {
     use super::selection::WORD_MAX_CELLS;
-    let mut t = term();
+    // scrollback 要放得下整个词，页大小换了（`KELP_VT_SMALL_PAGES`）也一样。
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
     let max_rows = WORD_MAX_CELLS / 20;
     let word: String = (0..(max_rows + 50) * 20)
         .map(|i| (b'a' + (i % 26) as u8) as char)
