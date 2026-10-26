@@ -1304,7 +1304,8 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  * 只在被问时算，不派发效果，不改状态。Swift 在画完一帧以后作废缓存（和 kelp_window_a11y_view 一样），
  * 下次被问时再取；整份和上次一样时不重建元素、不发通知。spinner 在转时每帧都作废，每帧最多重取一次：
  * 50 个 tab 按项目分 5 组时一次约 31–34 µs（JSON 约 4 KB；release，3 轮各取 50 次里最快的，机器负载
- * 7.8–9.6，空闲时应更低），所以没有另加"结构变了才换"的编号。
+ * 7.8–9.6，空闲时应更低）。解码比这贵，Swift 拿到的字节和上次一样时不再解码，只付取的这一份，所以
+ * 没有另加"结构变了才换"的编号。
  * 整份 JSON 都不要写进日志：组的 label 里有组名，按项目分组时是项目的文件夹名。
  * 和上面 kelp_window_a11y_* 一样：只在主线程调，效果回调里可以，宿主的同步回调（clipboard_*）里不行
  * （debug panic，release 返回 false）。win 不认识、正在关、out 是 NULL 时返回 false，*out 不动。
@@ -1328,8 +1329,9 @@ typedef enum {
 
 /*
  * VoiceOver 对 chrome 上的一个元素做的动作。kind 是 KELP_A11Y_ITEM_*，id 是那一项的 id，按钮没有
- * id，传 0；action 是 kelp_a11y_action_e。按现在的 chrome 找：项已经不在了（tab 关了、组没了、按钮
- * 藏起来了）、kind 或 action 不认识、这一项不支持这个动作时什么也不做，返回 false，记 debug。和点了
+ * id，传 0；action 是 kelp_a11y_action_e。按现在的 chrome 找：窗口挂着 sheet（SHOW_DIALOG 还没答，
+ * 和拖放一样）、项已经不在了（tab 关了、组没了、按钮藏起来了）、kind 或 action 不认识、这一项不支持
+ * 这个动作时什么也不做，返回 false，记 debug。和点了
  * 一样会派发效果（TABS_CHANGED、POPUP_MENU、SHOW_DIALOG……），收到以后照各自原来的规则处理：
  * POPUP_MENU 照常推迟到 kelp_* 返回以后再弹，不要在 accessibilityPerformPress 里直接弹；
  * SHOW_DIALOG 照常挂 sheet。只在主线程调，同步回调里不行；效果回调里可以（见开头的总规则：调回产生

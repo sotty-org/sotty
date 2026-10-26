@@ -194,6 +194,53 @@ fn group_ids_last_as_long_as_the_group() {
     assert_eq!(known(&h.app), 0);
 }
 
+/// 换了分组方式就是别的组、别的号：按状态和按项目时的 Other 也不同号，换回来再拿新号。
+#[test]
+#[cfg(target_os = "macos")]
+fn switching_the_grouping_gives_new_ids() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let mut ids = Vec::new();
+    for by in [GroupBy::Status, GroupBy::Folder, GroupBy::Status] {
+        h.app.set_group_by(by);
+        h.app.render(WIN);
+        let g = groups(&chrome(&h.app));
+        assert_eq!(g.len(), 1, "{by:?}: everything is in Other");
+        assert_eq!(g[0].1, "Other, 2 tabs");
+        ids.push(g[0].0);
+    }
+    assert!(
+        ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+        "{ids:?}"
+    );
+}
+
+/// Debug 不带组的 label：组名可能是项目的文件夹名。
+#[test]
+fn debug_leaves_out_group_labels() {
+    let item = A11yItem::Group {
+        id: 3,
+        rect: Rect::default(),
+        visible: true,
+        expanded: false,
+        label: "secret-project, 2 tabs".into(),
+    };
+    let chrome = A11yChrome {
+        vertical: true,
+        bar: None,
+        grid: Rect::default(),
+        items: vec![item.clone()],
+    };
+    for debug in [format!("{item:?}"), format!("{chrome:?}")] {
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("label_bytes: 22"), "{debug}");
+    }
+}
+
 /// 动作和点了一样：press 切 tab、开新 tab、弹分组菜单；tab 的 SHOW_MENU 弹 tab 菜单，组不支持；
 /// 找不到的项、不支持的动作返回 false。
 #[test]
@@ -251,7 +298,7 @@ fn closing_a_busy_tab_asks_first() {
     app.config.window.tab_position = TabPlacement::Top;
     let mut h = offscreen(app);
     let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
-    let _other = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let other = open_fake_tab(&mut h.app, "exec sleep 30", None);
     wait_until("sleep holds the foreground", || {
         h.app
             .panes
@@ -272,6 +319,17 @@ fn closing_a_busy_tab_asks_first() {
         ws(&h.app).tabs.iter().any(|t| t == busy.tab),
         "kept until answered"
     );
+    // 确认框开着时不动 tab：不再问一次，也不切 tab。
+    let active = ws(&h.app).tabs.active();
+    for (tab, action) in [
+        (busy.tab, A11yAction::Close),
+        (other.tab, A11yAction::Press),
+        (other.tab, A11yAction::ShowMenu),
+    ] {
+        assert!(!h.app.a11y_perform(WIN, TAB, tab.get(), action));
+    }
+    assert!(confirms(&mut h.app).is_empty(), "the open sheet stays");
+    assert_eq!(ws(&h.app).tabs.active(), active);
     h.app.main_message(MainMsg::DialogResult {
         id: asked[0].0,
         answer: Answer::Confirm,

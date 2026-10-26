@@ -67,6 +67,14 @@ final class ChromeAccessibilityTests: XCTestCase {
 
     var elements: [ChromeElement] { view.chrome.children }
 
+    /// VoiceOver 关着、没人问 AX：画多少帧都不取 chrome，也不建元素。
+    func testFramesAloneFetchNothing() {
+        recorder.chrome = try? chrome()
+        for _ in 0..<5 { view.accessibilityFrameDrawn() }
+        XCTAssertEqual(recorder.chromeAsked, 0)
+        XCTAssertNil(view.chromeAccessibility)
+    }
+
     /// JSON 照 kelp.h：kind 是数字，按钮没有 id、visible；矩形不是 4 个数、缺字段时整份不要。
     func testDecodesKelpH() throws {
         let c = try chrome()
@@ -85,6 +93,9 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "bar": null, "grid": [0, 0, 1], "items": []}"#.utf8)))
         XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "grid": [0, 0, 1, 1], "items": [{"kind": 0}]}"#.utf8)))
         XCTAssertNil(A11yChrome(json: Data("[]".utf8)))
+        XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "bar": "x", "grid": [0, 0, 1, 1], "items": []}"#.utf8)))
+        XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "grid": [0, 0, 1, 1], "items": [{"kind": 300, "rect": [0, 0, 1, 1]}]}"#.utf8)))
+        XCTAssertNil(A11yChrome(json: Data(#"{"orientation": "vertical", "grid": [0, 0, 1, 1], "items": [{"kind": 0.5, "rect": [0, 0, 1, 1]}]}"#.utf8)))
     }
 
     /// 窗口的子元素：tab 条或侧栏的容器在前，然后是终端区。容器里按画的顺序；不认识的种类、TABS_CHANGED
@@ -178,6 +189,21 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(posts.all.map(\.notification), [.layoutChanged])
         XCTAssertEqual(posts.all.first?.element, ObjectIdentifier(view.chrome.group))
 
+        // tab 6 关了：它的元素发 .uiElementDestroyed，别的不发。
+        posts.clear()
+        var closed = c
+        closed.items.removeAll { $0.kind == 0 && $0.id == 6 }
+        recorder.chrome = closed
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        XCTAssertFalse(elements.contains { $0 === before[5] })
+        XCTAssertEqual(
+            posts.all.filter { $0.notification == .uiElementDestroyed }.map(\.element),
+            [ObjectIdentifier(before[5])])
+        recorder.chrome = c
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+
         // 改名、换当前 tab：同一份 chrome，TABS_CHANGED 变了。顺序没变，不发 .layoutChanged；改了名的
         // 发 .titleChanged，选中变了的两个发 .valueChanged。
         posts.clear()
@@ -208,6 +234,36 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(posts.valueChanges(group), 1)
         XCTAssertEqual(posts.titleChanges(group), 1)
         XCTAssertEqual(group.isAccessibilityExpanded(), true)
+
+        // 窗口正在关（取不到）：所有元素都发 .uiElementDestroyed。
+        posts.clear()
+        let all = elements.map { ObjectIdentifier($0) }
+        recorder.chrome = nil
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(
+            Set(posts.all.filter { $0.notification == .uiElementDestroyed }.map(\.element)), Set(all))
+    }
+
+    /// 改名的输入框盖在 tab 上：指针落在输入框上时给输入框，不给下面的 tab。
+    func testTheRenameFieldWinsTheHitTest() throws {
+        useTabs()
+        recorder.chrome = try chrome()
+        let screen = { (p: NSPoint) in self.window.convertPoint(toScreen: self.view.convert(p, to: nil)) }
+        let onTab = screen(NSPoint(x: 50, y: 600 - 100))
+        XCTAssertTrue(container.accessibilityHitTest(onTab) as AnyObject === elements[4])
+        let field = NSTextField(frame: NSRect(x: 0, y: 600 - 116, width: 200, height: 28))
+        view.addSubview(field)
+        for hit in [container.accessibilityHitTest(onTab), view.accessibilityHitTest(onTab)] {
+            XCTAssertFalse(hit as AnyObject === elements[4])
+            let object = hit as AnyObject
+            XCTAssertTrue(object === field || object === field.cell, "\(String(describing: hit))")
+        }
+        // 藏起来的不算；移走以后又是 tab。
+        field.isHidden = true
+        XCTAssertTrue(view.accessibilityHitTest(onTab) as AnyObject === elements[4])
+        field.removeFromSuperview()
+        XCTAssertTrue(container.accessibilityHitTest(onTab) as AnyObject === elements[4])
     }
 
     /// 动作交回 Rust：tab 的 press、Close Tab、弹菜单、滚进可见区；组只有 press 和滚进可见区；分组按钮

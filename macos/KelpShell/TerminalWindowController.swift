@@ -334,13 +334,24 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return Int(index)
     }
 
+    /// 上一份 chrome 的原样 JSON 和解出来的结果。一帧作废以后重取时，字节一样就不再解码，解码比取贵
+    /// （macos-accessibility.md §7.2）。
+    private var lastChrome: (json: Data, chrome: A11yChrome)?
+
     func a11yChrome() -> A11yChrome? {
         guard let handle else { return nil }
         var json = kelp_string_s()
         guard kelp_window_a11y_chrome(handle, &json) else { return nil }
-        defer { kelp_string_free(json) }
-        return A11yChrome(json: Clipboard.data(json))
+        let data = Clipboard.data(json)
+        kelp_string_free(json)
+        if let lastChrome, lastChrome.json == data { return lastChrome.chrome }
+        guard let chrome = Self.decodeChrome(data) else { return nil }
+        lastChrome = (data, chrome)
+        return chrome
     }
+
+    /// A11yChrome(json:)。测试换成数次数的。
+    static var decodeChrome: (Data) -> A11yChrome? = A11yChrome.init(json:)
 
     func a11yPerform(kind: UInt8, id: UInt64, action: UInt8) -> Bool {
         guard let handle else { return false }
