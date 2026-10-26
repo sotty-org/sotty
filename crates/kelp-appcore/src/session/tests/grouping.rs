@@ -224,7 +224,11 @@ fn clicking_a_group_header_collapses_it() {
     assert!(l.tabs[0].tab.y < l.headers[1].y && l.tabs[2].tab.y > l.headers[1].y);
     assert_eq!(rows(&h.app), 5);
 
+    h.app.take_frames_wanted(&mut Vec::new());
     click_at(&mut h.app, center(l.headers[0]));
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert_eq!(frames, [WIN], "redrawn");
     h.app.render(WIN);
     let l = layout(&h.app);
     assert!(!shown(&l, 0) && !shown(&l, 1), "Working is collapsed");
@@ -252,5 +256,89 @@ fn clicking_a_group_header_collapses_it() {
     h.app.render(WIN);
     let l = layout(&h.app);
     assert!((0..3).all(|i| shown(&l, i)), "expanded again");
-    let _ = c;
+
+    // 上一帧以后新开的 tab 还没分组：先排在最后，不挤掉别的 tab 的位置。
+    let d = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let at = |app: &Session, tab: TabId| ws(app).tabs.iter().position(|t| t == tab).unwrap();
+    assert_eq!(at(&h.app, d.tab), 2, "opened after the active tab");
+    let l = layout(&h.app);
+    let (ci, di) = (at(&h.app, c.tab), at(&h.app, d.tab));
+    assert_eq!(l.tabs[di].tab.y, l.tabs[ci].tab.y + tabbar::ROW_HEIGHT);
+
+    // 展开的组不显示状态；关掉的 tab 不算进个数（上一帧排好的组里还有它）。
+    h.app.render(WIN);
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    assert_eq!((heads[0].count, heads[0].status), (2, None));
+    h.app.close_tab(a.tab);
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    assert_eq!(heads[0].count, 1);
+    assert!(heads.iter().all(|g| !g.attention));
+
+    // Needs Attention 的标题前面画手。
+    report(
+        &mut h.app,
+        d.pane,
+        AgentState::Blocked(Some(kelp_agents::BlockedReason::Permission)),
+    );
+    h.app.render(WIN);
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    let flags: Vec<_> = heads
+        .iter()
+        .map(|g| (g.title.as_str(), g.attention))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            ("Needs Attention", true),
+            ("Working", false),
+            ("Other", false)
+        ]
+    );
+
+    // 收起、展开都要求重画（点击以外，以后无障碍的动作也走这里）。
+    for _ in 0..2 {
+        h.app.take_frames_wanted(&mut Vec::new());
+        h.app.toggle_group(WIN, 1);
+        let mut frames = Vec::new();
+        h.app.take_frames_wanted(&mut frames);
+        assert_eq!(frames, [WIN]);
+    }
+}
+
+/// 分组的侧栏按行的真实高度滚：组标题也占地方，滚到底时最后一行正好露全。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_grouped_sidebar_scrolls_to_its_last_row() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 400), 1.0);
+    let tabs: Vec<FakeTab> = (0..16)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    for t in tabs.iter().step_by(3) {
+        report(&mut h.app, t.pane, AgentState::Working);
+    }
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let w = h.app.windows.view(WIN).unwrap();
+    let side = w.chrome.tab_strip;
+    // 缩放是 1，逻辑 pt 就是物理像素。
+    let at = (
+        f64::from(side.x + side.w / 2.0),
+        f64::from(side.y + side.h / 2.0),
+    );
+    h.app.tab_wheel(
+        WIN,
+        at,
+        crate::mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0e5 },
+    );
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let bottom = l
+        .tabs
+        .iter()
+        .map(|t| t.tab.y + t.tab.h)
+        .fold(f32::MIN, f32::max);
+    assert_eq!(bottom, l.area.y + l.area.h, "the last row is fully shown");
 }
