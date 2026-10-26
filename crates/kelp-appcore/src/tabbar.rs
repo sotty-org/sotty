@@ -57,6 +57,10 @@ pub const TITLE_PT: f32 = 12.0;
 pub const ROW_HEIGHT: f32 = 30.0;
 /// 侧栏分组时组标题那一行的高度（`docs/design/sidebar-groups.md`）。
 pub const HEADER_HEIGHT: f32 = 24.0;
+/// 侧栏头部下面那一行节标题（[`Layout::section`]）的高度：放得下一个按钮，上下各留 2 pt。
+pub const SECTION_HEIGHT: f32 = BUTTON_H + 4.0;
+/// 节标题的文字。
+pub const SECTION_TITLE: &str = "Tabs";
 /// 组标题的字号，比 tab 标题小一号。
 const HEADER_PT: f32 = 11.0;
 /// 组标题里折叠箭头、手、标题之间的距离。
@@ -271,8 +275,8 @@ impl TabRects {
 pub struct Layout {
     /// 整条 tab 栏，或者整条侧栏（含头部）。
     pub bar: Rect,
-    /// tab 露出来、点得到的区域：横排时从红绿灯右边到加号，竖排时是头部以下。平移出去的
-    /// 部分被裁掉。
+    /// tab 露出来、点得到的区域：横排时从红绿灯右边到加号，竖排时是头部和节标题那一行以下。
+    /// 平移出去的部分被裁掉。
     pub area: Rect,
     pub vertical: bool,
     pub tabs: Vec<TabRects>,
@@ -280,9 +284,12 @@ pub struct Layout {
     pub plus: Rect,
     /// 侧栏开关，只在左右布局、并且 `Chrome::sidebar` 有值时出现；没有或放不下时宽度为 0。
     pub toggle: Rect,
-    /// 分组按钮：侧栏展开、没在滑时在开关外侧（左侧布局在开关左边，右侧布局在加号右边）；
-    /// 放不下、侧栏折叠或正在滑、tab 在上方时宽度为 0。
+    /// 分组按钮：侧栏展开、没在滑时在节标题那一行（`section`）的右端；侧栏折叠或正在滑、
+    /// tab 在上方时宽度为 0。
     pub group: Rect,
+    /// 侧栏头部下面那一行节标题：左边写 [`SECTION_TITLE`]，右边是分组按钮。不跟着 tab 滚，
+    /// 不是拖动的落点。tab 在上方时为空。
+    pub section: Rect,
     /// 侧栏已折叠：不画侧栏，开关和加号在网格上方那一条里。
     pub collapsed: bool,
     /// 侧栏在窗口右边（开关的图标镜像）。
@@ -370,21 +377,13 @@ pub fn layout_for_rows(chrome: &Chrome, rows: Option<&[Row]>, count: usize, scro
         let start = t.x + chrome.reserve_x.max(BUTTON_INSET);
         let span = (start.min(t.x + t.w), t.x + t.w);
         let b = if left {
-            header_buttons(
-                span,
-                t.y,
-                chrome.strip_height,
-                Anchor::Start(0.0),
-                true,
-                false,
-            )
+            header_buttons(span, t.y, chrome.strip_height, Anchor::Start(0.0), true)
         } else {
             let anchor = Anchor::End(BUTTON_INSET_STRIP);
-            header_buttons(span, t.y, chrome.strip_height, anchor, true, false)
+            header_buttons(span, t.y, chrome.strip_height, anchor, true)
         };
         (b.toggle, b.plus)
     };
-    let mut group = Rect::default();
     let (toggle, plus) = match (side.collapsed, chrome.title_strip) {
         (true, Some(t)) => parked(t),
         _ => {
@@ -394,17 +393,8 @@ pub fn layout_for_rows(chrome: &Chrome, rows: Option<&[Row]>, count: usize, scro
                 (0.0, Anchor::Start(BUTTON_INSET))
             };
             let span = (bar.x + start.clamp(0.0, bar.w), bar.x + bar.w);
-            // 分组按钮在侧栏滑动时不出现：开关和加号要停在折叠时的位置，它没有地方停。
-            let b = header_buttons(
-                span,
-                bar.y,
-                chrome.strip_height,
-                anchor,
-                true,
-                side.parked.is_none(),
-            );
+            let b = header_buttons(span, bar.y, chrome.strip_height, anchor, true);
             let (mut toggle, mut plus) = (b.toggle, b.plus);
-            group = b.group;
             // 侧栏滑进滑出的中途：按钮跟着侧栏走，走到折叠时的位置就停住，不当场出现或消失。
             if let Some(t) = side.parked {
                 let (at_toggle, at_plus) = parked(t);
@@ -419,7 +409,11 @@ pub fn layout_for_rows(chrome: &Chrome, rows: Option<&[Row]>, count: usize, scro
     };
     l.toggle = toggle;
     l.plus = plus;
-    l.group = group;
+    // 分组按钮只在侧栏展开、停稳时有：滑动时开关和加号要停在折叠时的位置，它没有地方停。折叠
+    // 时侧栏宽 0（`chrome::layout`），节标题那一行放不下它，本来就没有。
+    if side.parked.is_some() {
+        l.group.w = 0.0;
+    }
     l
 }
 
@@ -453,27 +447,15 @@ enum Anchor {
 struct HeaderButtons {
     toggle: Rect,
     plus: Rect,
-    group: Rect,
 }
 
-/// 在 x 范围 `span` 里排开关、加号和分组按钮（`toggle`、`group` 为 false 时没有那一个），垂直
-/// 居中在 `y`、`h` 那一条里。开关和加号挨着，分组按钮在开关外侧：从末端排（左侧布局）时是
-/// 分组、开关、加号，从开头排时是开关、加号、分组，所以开关和加号的位置不受它影响。放不下时
-/// 先藏分组按钮（还有菜单栏和右键菜单），再藏加号（还有 ⌘T），最后连开关一起藏（还有 ⌃⌘S
-/// 和菜单）。
-fn header_buttons(
-    span: (f32, f32),
-    y: f32,
-    h: f32,
-    anchor: Anchor,
-    toggle: bool,
-    group: bool,
-) -> HeaderButtons {
+/// 在 x 范围 `span` 里排开关和加号（`toggle` 为 false 时没有开关），垂直居中在 `y`、`h` 那一
+/// 条里，开关在前。放不下时先藏加号（还有 ⌘T），再连开关一起藏（还有 ⌃⌘S 和菜单）。
+fn header_buttons(span: (f32, f32), y: f32, h: f32, anchor: Anchor, toggle: bool) -> HeaderButtons {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Toggle,
         Plus,
-        Group,
     }
     let inset = match anchor {
         Anchor::Start(d) | Anchor::End(d) => d,
@@ -481,14 +463,10 @@ fn header_buttons(
     let room = span.1 - span.0 - inset;
     let width = |n: usize| n as f32 * BUTTON_W + n.saturating_sub(1) as f32 * BUTTON_GAP;
     // 按要不要藏的先后排：越靠后越先藏。
-    let wanted: Vec<Kind> = [
-        (Kind::Toggle, toggle),
-        (Kind::Plus, true),
-        (Kind::Group, group),
-    ]
-    .into_iter()
-    .filter_map(|(k, on)| on.then_some(k))
-    .collect();
+    let wanted: Vec<Kind> = [(Kind::Toggle, toggle), (Kind::Plus, true)]
+        .into_iter()
+        .filter_map(|(k, on)| on.then_some(k))
+        .collect();
     let n = (0..=wanted.len())
         .rev()
         .find(|&n| n == 0 || width(n) <= room)
@@ -500,22 +478,16 @@ fn header_buttons(
     };
     let bh = BUTTON_H.min(h.max(0.0));
     let by = y + (h - bh) / 2.0;
-    let order = match anchor {
-        Anchor::End(_) => [Kind::Group, Kind::Toggle, Kind::Plus],
-        Anchor::Start(_) => [Kind::Toggle, Kind::Plus, Kind::Group],
-    };
     let mut out = HeaderButtons {
         toggle: Rect::new(x, by, 0.0, bh),
         plus: Rect::new(x, by, 0.0, bh),
-        group: Rect::new(x, by, 0.0, bh),
     };
     let mut k = 0.0;
-    for kind in order.into_iter().filter(|k| shown.contains(k)) {
+    for &kind in shown {
         let r = Rect::new(x + k * (BUTTON_W + BUTTON_GAP), by, BUTTON_W, bh);
         match kind {
             Kind::Toggle => out.toggle = r,
             Kind::Plus => out.plus = r,
-            Kind::Group => out.group = r,
         }
         k += 1.0;
     }
@@ -538,7 +510,7 @@ fn track(chrome: &Chrome, rows: Option<&[Row]>, count: usize, active: usize) -> 
             }
         }
         TabPlacement::Left | TabPlacement::Right => {
-            let avail = bar.h - chrome.strip_height.clamp(0.0, bar.h);
+            let avail = bar.h - rows_top(bar.h, chrome.strip_height);
             let plain;
             let rows = match rows {
                 Some(rows) => rows,
@@ -670,6 +642,7 @@ pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
         plus,
         toggle: Rect::new(start, bar.y, 0.0, height),
         group: Rect::new(start, bar.y, 0.0, height),
+        section: Rect::default(),
         collapsed: false,
         right: false,
         grip: Rect::default(),
@@ -697,7 +670,9 @@ pub fn layout_rows(
     scroll: f32,
 ) -> Layout {
     let header = header.clamp(0.0, bar.h);
-    let area = Rect::new(bar.x, bar.y + header, bar.w, bar.h - header);
+    let top = rows_top(bar.h, header);
+    let section = Rect::new(bar.x, bar.y + header, bar.w, top - header);
+    let area = Rect::new(bar.x, bar.y + top, bar.w, bar.h - top);
     let total: f32 = rows.iter().map(|r| r.height()).sum();
     let offset = scroll.clamp(0.0, (total - area.h).max(0.0));
     let grouped = rows.iter().any(|r| matches!(r, Row::Header(_)));
@@ -721,7 +696,19 @@ pub fn layout_rows(
     }
     // 加号在头部右端；放不下（侧栏窄到红绿灯右边没地方）时宽度为 0，不画、点不到。
     let span = (bar.x + reserve.clamp(0.0, bar.w), bar.x + bar.w);
-    let b = header_buttons(span, bar.y, header, Anchor::End(BUTTON_INSET), false, false);
+    let b = header_buttons(span, bar.y, header, Anchor::End(BUTTON_INSET), false);
+    // 分组按钮在节标题那一行的右端，和头部的加号对齐。侧栏最窄时也放得下。
+    let bh = BUTTON_H.min(section.h);
+    let group = Rect::new(
+        section.x + section.w - BUTTON_INSET - BUTTON_W,
+        section.y + (section.h - bh) / 2.0,
+        if section.w >= BUTTON_W + 2.0 * BUTTON_INSET {
+            BUTTON_W
+        } else {
+            0.0
+        },
+        bh,
+    );
     Layout {
         bar,
         area,
@@ -729,7 +716,8 @@ pub fn layout_rows(
         tabs,
         plus: b.plus,
         toggle: b.toggle,
-        group: b.group,
+        group,
+        section,
         collapsed: false,
         right: false,
         grip: Rect::default(),
@@ -737,6 +725,12 @@ pub fn layout_rows(
         headers,
         indent,
     }
+}
+
+/// 侧栏里 tab 那一列从多高开始（相对侧栏顶边）：头部 `header` 再加节标题那一行，都夹在
+/// 侧栏高度 `h` 以内。
+fn rows_top(h: f32, header: f32) -> f32 {
+    (header.max(0.0) + SECTION_HEIGHT).min(h.max(0.0))
 }
 
 /// 一个 tab 里各部分的位置：标题从左边内边距开始，一直到右边那一格左边。横排和竖排一样。
@@ -1096,6 +1090,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         colors.separator
     };
     ui.hairline(layout.border, border);
+    draw_section(ui, layout, colors);
 
     ui.push_clip(layout.area);
     // 画在 tab 下面：被拖的 tab 盖住一部分，露出来的那部分告诉用户松手后落在哪。
@@ -1285,6 +1280,38 @@ fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors
 /// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
 /// 文件夹组接着画一个文件夹，Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
 /// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在收起的组上时也有。
+/// 侧栏节标题那一行的文字（分组按钮由 [`build_chrome`] 画）：和组标题同一种字，左边对齐组
+/// 标题的折叠箭头，放不下时用省略号截断，不压到分组按钮。
+fn draw_section(ui: &mut UiList, layout: &Layout, colors: &UiColors) {
+    let r = layout.section;
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return;
+    }
+    let x = tab_rects(r).title.x;
+    let end = if layout.group.w > 0.0 {
+        layout.group.x - GAP
+    } else {
+        r.x + r.w - PAD_X
+    };
+    let title = Rect::new(x, r.y, (end - x).max(0.0), r.h);
+    ui.push_clip(title);
+    ui.text(
+        [title.x, text_baseline(r, HEADER_PT)],
+        SECTION_TITLE,
+        &TextStyle {
+            font: UiFont::System,
+            size_pt: HEADER_PT,
+            weight: Weight::Semibold,
+            color: colors.text_dim,
+        },
+        TextLayout {
+            max_width: Some(title.w),
+            overflow: Overflow::Ellipsis,
+        },
+    );
+    ui.pop_clip();
+}
+
 fn draw_header(
     ui: &mut UiList,
     layout: &Layout,
@@ -1450,6 +1477,8 @@ mod tests {
 
     /// macOS 27 的透明标题栏高 32 pt（设计文档 §2.2）。
     const H: f32 = 32.0;
+    /// 侧栏里第一行 tab 的顶边：头部再加节标题那一行。
+    const TOP: f32 = H + SECTION_HEIGHT;
 
     /// 没有红绿灯让位的横排 tab 栏，平移到露出 `active`。
     fn layout(count: usize, width: f32, active: usize) -> Layout {
@@ -1878,7 +1907,7 @@ mod tests {
         let bar = Rect::new(0.0, 0.0, 220.0, 640.0);
         let rows = [Header(0), Tab(2), Tab(0), Header(1), Tab(1)];
         let l = layout_rows(bar, H, 0.0, &rows, 4, 0.0);
-        let row = |y: f32, h: f32| Rect::new(0.0, H + y, 220.0, h);
+        let row = |y: f32, h: f32| Rect::new(0.0, TOP + y, 220.0, h);
         assert_eq!(
             l.headers,
             [row(0.0, HEADER_HEIGHT), row(84.0, HEADER_HEIGHT)]
@@ -1887,11 +1916,16 @@ mod tests {
         assert_eq!(l.tabs[0].tab, row(54.0, ROW_HEIGHT));
         assert_eq!(l.tabs[1].tab, row(108.0, ROW_HEIGHT));
         assert_eq!((l.tabs[3].tab.w, l.tabs[3].tab.h), (0.0, 0.0), "hidden");
-        assert_eq!(hit(&l, 100.0, H + 12.0), Some(Hit::Header(0)));
-        assert_eq!(hit(&l, 100.0, H + 90.0), Some(Hit::Header(1)));
-        assert_eq!(hit(&l, 100.0, H + 40.0), Some(Hit::Tab(2)));
-        assert_eq!(hit(&l, 100.0, H + 120.0), Some(Hit::Tab(1)));
-        assert_eq!(hit(&l, 100.0, H + 150.0), None, "below the last row");
+        assert_eq!(hit(&l, 100.0, TOP + 12.0), Some(Hit::Header(0)));
+        assert_eq!(hit(&l, 100.0, TOP + 90.0), Some(Hit::Header(1)));
+        assert_eq!(hit(&l, 100.0, TOP + 40.0), Some(Hit::Tab(2)));
+        assert_eq!(hit(&l, 100.0, TOP + 120.0), Some(Hit::Tab(1)));
+        assert_eq!(hit(&l, 100.0, TOP + 150.0), None, "below the last row");
+        // 节标题那一行在头部和第一行之间，分组按钮以外的地方什么也不是。
+        assert_eq!(l.section, Rect::new(0.0, H, 220.0, SECTION_HEIGHT));
+        assert_eq!(hit(&l, 100.0, H + 5.0), None, "the section row");
+        let g = l.group;
+        assert_eq!(hit(&l, g.x + 1.0, g.y + 1.0), Some(Hit::GroupMenu));
         // 组里的 tab 标题缩进到箭头后面（+26），右边那一格不动。
         assert_eq!(l.indent, 16.0);
         assert_eq!(l.tabs[2].title.x, 26.0);
@@ -1914,7 +1948,7 @@ mod tests {
     fn grouped_rows_scroll_by_their_height() {
         use Row::{Header, Tab};
         let c = chrome(TabPlacement::Left, 1000.0, 300.0);
-        let avail = 300.0 - H;
+        let avail = 300.0 - TOP;
         let n = 12;
         // 每组 3 个：Header, Tab, Tab, Tab, Header, ...，tab 列表的顺序倒过来排。
         let rows: Vec<Row> = (0..n)
@@ -1945,11 +1979,11 @@ mod tests {
         let bar = Rect::new(0.0, 0.0, 220.0, 640.0);
         let l = vertical(bar, 77.0, 3, 1);
         assert!(l.vertical);
-        assert_eq!(l.area, Rect::new(0.0, H, 220.0, 640.0 - H));
+        assert_eq!(l.area, Rect::new(0.0, TOP, 220.0, 640.0 - TOP));
         for (i, t) in l.tabs.iter().enumerate() {
             assert_eq!(
                 t.tab,
-                Rect::new(0.0, H + i as f32 * ROW_HEIGHT, 220.0, ROW_HEIGHT)
+                Rect::new(0.0, TOP + i as f32 * ROW_HEIGHT, 220.0, ROW_HEIGHT)
             );
             let mid = t.tab.y + ROW_HEIGHT / 2.0;
             assert_eq!(hit(&l, 100.0, mid), Some(Hit::Tab(i)));
@@ -1961,7 +1995,7 @@ mod tests {
         assert_eq!(l.toggle.w, 0.0, "no toggle without Chrome::sidebar");
         assert_eq!(hit(&l, 210.0, H / 2.0), Some(Hit::Plus));
         assert_eq!(hit(&l, 100.0, H / 2.0), None);
-        assert_eq!(hit(&l, 100.0, H + 3.0 * ROW_HEIGHT + 5.0), None);
+        assert_eq!(hit(&l, 100.0, TOP + 3.0 * ROW_HEIGHT + 5.0), None);
         // 侧栏外面不算
         assert_eq!(hit(&l, 230.0, H + 5.0), None);
     }
@@ -1980,10 +2014,17 @@ mod tests {
             assert_eq!(hit(&l, 100.0, t.y + 1.0), Some(Hit::Tab(active)));
         }
         // 放得下时不平移；平移出头部的行点不到（落在头部，是拖动区）
-        assert_eq!(vertical(bar, 0.0, 3, 2).tabs[0].tab.y, H);
+        assert_eq!(vertical(bar, 0.0, 3, 2).tabs[0].tab.y, TOP);
         let l = vertical(bar, 0.0, n, n - 1);
-        assert!(l.tabs[0].tab.y < H);
+        assert!(l.tabs[0].tab.y < TOP);
         assert_eq!(hit(&l, 100.0, H / 2.0), None);
+        // 节标题那一行不跟着滚：滚到它下面的行也点不到。
+        assert!(
+            l.tabs
+                .iter()
+                .any(|t| t.tab.y < TOP - 5.0 && t.tab.y + t.tab.h > TOP - 5.0)
+        );
+        assert_eq!(hit(&l, 100.0, TOP - 5.0), None);
     }
 
     /// 滚轮能把列表滚到任何位置（包括把活动 tab 滚出去），范围卡在两头；切换 tab 时
@@ -1992,13 +2033,13 @@ mod tests {
     fn wheel_scrolls_the_sidebar_and_reveal_brings_the_active_tab_back() {
         let c = chrome(TabPlacement::Left, 1000.0, 300.0);
         let n = 30;
-        let max = n as f32 * ROW_HEIGHT - (300.0 - H);
+        let max = n as f32 * ROW_HEIGHT - (300.0 - TOP);
         assert_eq!(scrolled(&c, n, 0.0, -50.0), 0.0, "already at the top");
         assert_eq!(scrolled(&c, n, 0.0, 10_000.0), max);
         let down = scrolled(&c, n, 0.0, 3.0 * ROW_HEIGHT);
         let l = layout_for(&c, n, down);
-        assert_eq!(l.tabs[3].tab.y, H, "row 3 is now first");
-        assert_eq!(hit(&l, 100.0, H + 1.0), Some(Hit::Tab(3)));
+        assert_eq!(l.tabs[3].tab.y, TOP, "row 3 is now first");
+        assert_eq!(hit(&l, 100.0, TOP + 1.0), Some(Hit::Tab(3)));
         // 活动 tab 0 被滚出去了；切到 tab 0 时平移回来，切到已经露出来的 tab 5 时不动。
         assert_eq!(reveal(&c, n, 0, down), 0.0);
         assert_eq!(reveal(&c, n, 5, down), down);
@@ -2786,6 +2827,24 @@ mod tests {
             (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
             "the folder's title moved {shift} pt"
         );
+
+        // 节标题：头部下面那一行左边写着字，从组标题箭头的位置开始，墨迹停在分组按钮左边；
+        // 分组按钮的图标画在这一行的右端。
+        let s = l.section;
+        let label = Rect::new(s.x, s.y, l.group.x - s.x, s.h);
+        assert!(inked(label) > 20, "no section title");
+        let start = Rect::new(s.x, s.y, tab_rects(s).title.x - s.x, s.h);
+        assert_eq!(
+            inked(start),
+            0,
+            "the section title starts left of the chevrons"
+        );
+        let end = right_ink(label, bg).unwrap();
+        assert!(
+            end <= l.group.x - GAP,
+            "the section title runs into the button: {end}"
+        );
+        assert!(inked(l.group) > 10, "no group button");
 
         // 个数靠右：一位数和两位数的右边对齐，墨迹离右边那一格 1.5–4 pt（不贴着状态图标）。
         let count_end = |g: usize| {
@@ -3621,24 +3680,17 @@ mod tests {
             assert_eq!(l.plus, button(x + step), "{what}");
             assert_eq!(l.collapsed, collapsed, "{what}");
             assert_eq!(l.right, placement == TabPlacement::Right, "{what}");
-            // 分组按钮在开关外侧：左侧布局在开关左边，右侧布局在加号右边。折叠时没有。
-            let group = match (placement, collapsed) {
-                (_, true) => None,
-                (TabPlacement::Left, false) => Some(x - step),
-                (_, false) => Some(x + 2.0 * step),
-            };
-            match group {
-                Some(gx) => {
-                    assert_eq!(l.group, button(gx), "{what}");
-                    // 在侧栏里面：画得到（canvas 不另算它）
-                    let (b, g) = (l.bar, l.group);
-                    assert!(
-                        g.x >= b.x && g.x + g.w <= b.x + b.w && g.y >= b.y,
-                        "{what}: {g:?} in {b:?}"
-                    );
+            // 分组按钮在头部下面节标题那一行的右端，和头部右端的按钮对齐。折叠时没有。
+            match collapsed {
+                false => {
+                    let b = l.bar;
+                    let gx = b.x + b.w - BUTTON_INSET - BUTTON_W;
+                    let gy = H + (SECTION_HEIGHT - BUTTON_H) / 2.0;
+                    assert_eq!(l.section, Rect::new(b.x, H, b.w, SECTION_HEIGHT), "{what}");
+                    assert_eq!(l.group, Rect::new(gx, gy, BUTTON_W, BUTTON_H), "{what}");
                     let (cx, cy) = center(l.group);
                     assert_eq!(hit(&l, cx, cy), Some(Hit::GroupMenu), "{what}");
-                    assert!(c.in_drag(cx, cy), "{what}");
+                    assert!(!c.in_drag(cx, cy), "{what}: not in the drag region");
                     assert_eq!(overlap(l.group, LIGHTS), 0.0, "{what}");
                     assert_eq!(
                         tooltip_at(&l, &[], Some((cx, cy))),
@@ -3646,7 +3698,7 @@ mod tests {
                         "{what}"
                     );
                 }
-                None => assert_eq!(l.group.w, 0.0, "{what}"),
+                true => assert_eq!(l.group.w, 0.0, "{what}"),
             }
             // 开关和加号都点得到；加号在折叠后不在栏里，也照样命中
             let (tx, ty) = center(l.toggle);
@@ -3692,40 +3744,45 @@ mod tests {
         }
     }
 
-    /// 侧栏窄、放不下三个按钮时先藏分组按钮，开关和加号不挪；藏起来的点不到，没有 tooltip。
+    /// 侧栏再窄，分组按钮也在：它在节标题那一行的右端，不和头部的开关、加号抢地方。头部的
+    /// 开关和加号照旧靠右，红绿灯右边放得下。
     #[test]
-    fn narrow_headers_hide_the_group_button_first() {
-        let shown = |l: &Layout| (l.group.w > 0.0, l.toggle.w > 0.0, l.plus.w > 0.0);
-        // 左侧布局：侧栏宽 = 窗口 - 300，红绿灯右边 77 起，右边留 6，三个按钮 88 宽。
-        for (window, want) in [
-            (472.0, (true, true, true)),
-            (471.0, (true, true, true)),
-            (470.0, (false, true, true)),
-            (441.0, (false, true, true)),
-        ] {
+    fn narrow_sidebars_keep_the_group_button() {
+        // 左侧布局：侧栏宽 = 窗口 - 300。
+        for window in [472.0, 460.0, 441.0] {
             let c = side_chrome(TabPlacement::Left, window, false);
             let l = layout_for(&c, 2, 0.0);
-            assert_eq!(shown(&l), want, "left, sidebar {}", c.tab_strip.w);
-            assert_eq!(l.plus.x + l.plus.w, c.tab_strip.w - BUTTON_INSET);
-            assert_eq!(l.plus.x - l.toggle.x, BUTTON_W + BUTTON_GAP);
-            if l.group.w > 0.0 {
-                assert_eq!(l.toggle.x - l.group.x, BUTTON_W + BUTTON_GAP);
-                assert!(l.group.x >= 77.0, "{window}: {:?}", l.group);
-            } else {
-                for x in (0..window as usize).map(|x| x as f32 + 0.5) {
-                    assert_ne!(hit(&l, x, H / 2.0), Some(Hit::GroupMenu), "{window} {x}");
-                    let tip = tooltip_at(&l, &[], Some((x, H / 2.0)));
-                    assert_ne!(tip, Some(GROUP_TABS_TOOLTIP), "{window} {x}");
-                }
-            }
+            let what = format!("left, sidebar {}", c.tab_strip.w);
+            assert!(l.toggle.w > 0.0 && l.plus.w > 0.0, "{what}");
+            assert_eq!(l.plus.x + l.plus.w, c.tab_strip.w - BUTTON_INSET, "{what}");
+            assert_eq!(l.plus.x - l.toggle.x, BUTTON_W + BUTTON_GAP, "{what}");
+            assert_eq!(l.group.w, BUTTON_W, "{what}");
+            assert_eq!(
+                l.group.x + l.group.w,
+                c.tab_strip.w - BUTTON_INSET,
+                "{what}"
+            );
+            let (cx, cy) = (l.group.x + l.group.w / 2.0, l.group.y + l.group.h / 2.0);
+            assert_eq!(hit(&l, cx, cy), Some(Hit::GroupMenu), "{what}");
+            assert_eq!(
+                tooltip_at(&l, &[], Some((cx, cy))),
+                Some(GROUP_TABS_TOOLTIP),
+                "{what}"
+            );
         }
-        // 右侧布局没有红绿灯，侧栏最窄时三个也放得下。
+        // 右侧布局最窄时也一样。
         let c = side_chrome(TabPlacement::Right, 396.0, false);
         assert_eq!(c.tab_strip.w, 96.0);
         let l = layout_for(&c, 2, 0.0);
-        assert_eq!(shown(&l), (true, true, true));
-        assert_eq!(l.group.x - l.plus.x, BUTTON_W + BUTTON_GAP);
-        assert!(l.group.x + l.group.w <= c.tab_strip.x + c.tab_strip.w);
+        assert!(l.toggle.w > 0.0 && l.plus.w > 0.0 && l.group.w > 0.0);
+        assert_eq!(
+            l.group.x + l.group.w,
+            c.tab_strip.x + c.tab_strip.w - BUTTON_INSET
+        );
+        // 窄到连一个按钮都放不下时不画、点不到，也不伸出侧栏。
+        let bar = Rect::new(0.0, 0.0, BUTTON_W + 2.0 * BUTTON_INSET - 1.0, 300.0);
+        let l = layout_rows(bar, H, 0.0, &[Row::Tab(0)], 1, 0.0);
+        assert_eq!(l.group.w, 0.0);
     }
 
     fn overlap(a: Rect, b: Rect) -> f32 {

@@ -45,7 +45,10 @@
 - Needs Attention 的组标题前面画一只**举起的手**。【用户定】画法照示意页 groups.html 第 2 节那只手，在 shader 里按 SDF 画，和别的图标同一套：12 pt，单色线条，颜色和标题的文字一样。tab 上的状态图标不变，颜色取主题的 status_blocked。
 - 出错图标不改，见第 10 节。
 
-## 4. 按文件夹
+## 4. 按文件夹（菜单上叫 By Project）
+
+- 菜单上叫 **By Project**（用户 10-26 定，kelp-10 转达）：组是按往上找到的 .git 定的，同一个仓库里的子目录都归一组，用户看到的是"项目"，不是某一个文件夹。
+  - 只改显示的文字。存下的值照旧：state.toml 里写 `group_by = "folder"`，命令名 `group_tabs_by_folder`，代码里是 GroupBy::Folder。老用户升级以后分组方式不丢，降级回去也认得。
 
 - **用哪个目录**：用焦点 pane 报的 cwd，也就是 Pane::cwd，取自 OSC 7，只认本机的。【事实】pane.rs:711；主机不是本机时（ssh 里）返回 None。
   - 不用 working_dir。它要按前台进程查目录，查一次要几次系统调用，而且没有事件告诉你目录什么时候变了。【事实】pane.rs 的 working_dir 依次试前台程序的目录、OSC 7、shell 进程的目录。
@@ -100,19 +103,23 @@
 
 ## 8. 切换入口和菜单【kelp-10 定】
 
-- View 菜单和侧栏的右键菜单（在 tab 上、在组标题上、在空白处都有）各放一个 **Group Tabs** 子菜单，里面三项：**None**、**By Status**、**By Folder**，当前用的那项打勾。
+- View 菜单和侧栏的右键菜单（在 tab 上、在组标题上、在空白处都有）各放一个 **Group Tabs** 子菜单，里面三项：**None**、**By Status**、**By Project**，当前用的那项打勾。
 - 侧栏的右键菜单里，这个子菜单放在 "Move Tabs to …" 那一段的前面，单独一段。
 - tab 在上方时，整个子菜单变灰。
 - 选择记进 state.toml，全 app 一个设置，所有窗口一起变。不写进配置，也不放进 Settings。
 
 ### 侧栏顶上的分组按钮【用户定，kelp-10 10-26 转达】
 
-- 放在侧栏头部那一条，和开关、加号排在一起，分组按钮在开关外侧：左侧布局是 [分组][开关][加号]，右侧布局是 [开关][加号][分组]。开关和加号的位置不因为它变。
-- 放不下时先藏分组按钮，再藏加号，最后藏开关。【事实】左侧布局侧栏窄于 171 pt（窗口宽减 300 小于 171）时分组按钮不显示；右侧布局侧栏最窄 96 pt 时三个都在。
-- 侧栏收起、正在滑动时没有；tab 在上方时没有。
+- 放在侧栏头部下面的节标题那一行（C7a，kelp-10 10-26 定）：
+  - 这一行高 28 pt（按钮 24 pt，上下各留 2 pt），左边写 "Tabs"，和组标题同一种字（11 pt 半粗、text_dim），从组标题折叠箭头的位置开始，放不下时用省略号截断，不压到按钮。
+  - 分组按钮在这一行的右端，右边留 6 pt，和头部右端的加号对齐。
+  - 不分组时这一行也在。不跟着 tab 滚：tab 从它下面开始排，滚上去的行被它挡住，点不到。
+  - 按钮以外的地方点了什么也不发生，也不是拖动窗口的区域。拖动排序、系统拖放拖到这一行上，按"放在第一行之前"处理。
+- 头部那一条只剩开关和加号。以前侧栏窄时分组按钮会先被藏起来，用户找不到；现在侧栏最窄 160 pt 时也在。
+- 侧栏收起、正在滑动时没有；tab 在上方时没有这一行，也没有这个按钮。
 - 图标是"分层的列表"：四根圆头细条，两条顶格、两条缩进，交替排，像分组后的侧栏。12 pt 的框里 y 为 1、4、7、10，粗 1.5；顶格的从 x 0.5 起宽 11，缩进的从 x 3 起宽 8.5。
 - 样子和开关、加号一样：悬停出 tab_hover_bg 底色，图标从 text_dim 变 text。按下就弹菜单，菜单开着时指针还在按钮上，底色一直亮着。三个按钮"按下"的样子以后一起做。
-- 菜单弹在按钮左下角，三项平铺：None、By Status、By Folder，勾现在的那项。选了和右键菜单里的 Group Tabs 走同一条路。ABI 不变。
+- 菜单弹在按钮左下角，三项平铺：None、By Status、By Project，勾现在的那项。选了和右键菜单里的 Group Tabs 走同一条路。ABI 不变。
 - tooltip "Group Tabs"。
 
 ### kelp.h 要改的地方（kelp-d9 10-26 看过，待 kelp-10 核）
@@ -160,7 +167,9 @@ TABS_CHANGED 不用改：它照旧按 order 发，不带组。
 - 折叠：
   - 标题加上 expanded/collapsed 状态和一个按下切换的动作；
   - 收起的组里的 tab 从子元素里拿掉，当前 tab 那一行除外（第 7 节）；
-  - 收起的标题 label 要带最急的状态，例如 "Needs Attention, collapsed, 3, waiting for permission"。具体写法在 A2b 里定。
+  - 收起的标题 label 要带最急的状态，例如 "Needs Attention, 3, Waiting for you"（kelp-ac 10-26）：
+    - 不写 "collapsed"：展开、收起用 accessibilityExpanded 表示，VoiceOver 自己会读；label 里再写一遍会读两次，展开后还得改 label。
+    - 状态那一段用 tab 的 label 里同一句话（TabStatus::tooltip 的第一行），同一个状态在组标题和 tab 上听到的一样，文案只在一处维护。
 - 分组按钮（第 8 节）：role 是弹出按钮（AXPopUpButton），label "Group Tabs"，value 是现在的分组方式（例如 "By Status"），按下在按钮的位置弹分组菜单。已加进 A2b 的列表（kelp-ac 10-26）。
   - 【推断，kelp-ac】VoiceOver 会读成 "Group Tabs, By Status, pop-up button"：听得出按下会弹菜单，也不用打开菜单就知道现在怎么分组。普通 button 只读 "Group Tabs, button"。
   - A2b 的查询除了矩形还要给这个按钮现在的值；AX 的按下动作走 Session::open_group_menu。这两处写在 A2b 草案里。
@@ -181,7 +190,7 @@ TABS_CHANGED 不用改：它照旧按 order 发，不带组。
 - tabbar 布局：侧栏的行不再等高，要能放组标题；tab_rects 和命中测试跟着改。
 - render：画组标题、手的图标（SDF）和收起的样子；tab_slide 的排法（Arrangement）加上分组，换组时滑过去。
 - kelp.h 和 Swift：第 8 节的子菜单和勾选（kelp-d9、kelp-e2）。
-- 文案（都归 Rust）：Group Tabs、None、By Status、By Folder、Needs Attention、Working、Other。
+- 文案（都归 Rust）：Group Tabs、None、By Status、By Project、Needs Attention、Working、Other、Tabs。
 
 示意页：kelp-board/groups.html（不进仓库）。
 

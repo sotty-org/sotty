@@ -402,6 +402,8 @@ mod tests {
     use crate::tabbar;
 
     const H: f32 = 32.0;
+    /// 竖排时第一行 tab 的顶边：头部再加节标题那一行。
+    const TOP: f32 = H + tabbar::SECTION_HEIGHT;
 
     /// 横排 5 个 tab，每个 100 pt 宽，从 x = 0 开始。
     fn row() -> Layout {
@@ -534,7 +536,7 @@ mod tests {
     #[test]
     fn vertical_drag_moves_rows() {
         let l = column();
-        let row_y = |i: usize| H + i as f32 * tabbar::ROW_HEIGHT;
+        let row_y = |i: usize| TOP + i as f32 * tabbar::ROW_HEIGHT;
         assert_eq!(l.tabs[0].tab.y, row_y(0));
         let mut d = TabDrag::press(&l, 0, 100.0, row_y(0) + 10.0);
         // 横着拖不改变顺序
@@ -628,8 +630,9 @@ mod tests {
         assert_eq!(gap_at(&l, 520.0, 16.0), Some(4), "over the plus");
         assert_eq!(gap_at(&l, 260.0, H + 1.0), None, "below the bar");
         let c = column();
-        let row_y = |i: usize| H + i as f32 * tabbar::ROW_HEIGHT;
+        let row_y = |i: usize| TOP + i as f32 * tabbar::ROW_HEIGHT;
         assert_eq!(gap_at(&c, 100.0, 5.0), Some(0), "in the header");
+        assert_eq!(gap_at(&c, 100.0, H + 5.0), Some(0), "on the section row");
         assert_eq!(gap_at(&c, 100.0, row_y(2) + 1.0), Some(2));
         assert_eq!(gap_at(&c, 100.0, 639.0), Some(4), "below the last row");
         assert_eq!(gap_at(&c, 300.0, row_y(2)), None, "off the sidebar");
@@ -705,7 +708,7 @@ mod tests {
                 gap: None,
             },
         );
-        assert_eq!(a.tabs[0].tab, Rect::new(0.0, H, 220.0, 0.0));
+        assert_eq!(a.tabs[0].tab, Rect::new(0.0, TOP, 220.0, 0.0));
         assert_eq!(a.tabs[1].tab, c.tabs[0].tab);
         assert_eq!(gap_rect(&c, 1), Some(c.tabs[1].tab));
         assert_eq!(gap_rect(&c, 2), None);

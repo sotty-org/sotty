@@ -229,7 +229,7 @@ mod tests {
             [
                 ("None", true, false),
                 ("By Status", true, true),
-                ("By Folder", true, false)
+                ("By Project", true, false)
             ]
         );
         // 子项都不能用时子菜单也不能用。
@@ -287,6 +287,6 @@ mod tests {
                 i["title"].as_str().unwrap()
             })
             .collect();
-        assert_eq!(titles, ["None", "By Status", "By Folder"]);
+        assert_eq!(titles, ["None", "By Status", "By Project"]);
     }
 }

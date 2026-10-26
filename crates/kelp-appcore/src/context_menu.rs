@@ -95,7 +95,7 @@ fn title(item: Item, vertical: bool) -> &'static str {
         Item::SplitDown => "Split Down",
         Item::GroupTabs(GroupBy::None) => "None",
         Item::GroupTabs(GroupBy::Status) => "By Status",
-        Item::GroupTabs(GroupBy::Folder) => "By Folder",
+        Item::GroupTabs(GroupBy::Folder) => "By Project",
     }
 }
 
@@ -430,7 +430,7 @@ mod tests {
         let MenuItemSpec::Submenu { items, .. } = &group_tabs else {
             unreachable!()
         };
-        assert_eq!(titles(items), ["None", "By Status", "By Folder"]);
+        assert_eq!(titles(items), ["None", "By Status", "By Project"]);
         for side in [TabPlacement::Left, TabPlacement::Right] {
             let bar = bar_menu(side);
             assert_eq!(bar[..2], [group_tabs.clone(), MenuItemSpec::Separator]);

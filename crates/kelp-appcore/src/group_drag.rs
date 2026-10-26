@@ -145,7 +145,7 @@ pub fn order_index(order: &[TabId], dragged: TabId, anchor: Anchor) -> Option<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tabbar::{HEADER_HEIGHT, ROW_HEIGHT, layout_rows};
+    use crate::tabbar::{HEADER_HEIGHT, ROW_HEIGHT, SECTION_HEIGHT, layout_rows};
     use crate::tabs::TabIds;
     use Row::{Header, Tab};
 
@@ -154,8 +154,10 @@ mod tests {
         vec![Header(0), Tab(0), Tab(2), Header(1), Tab(1), Tab(3)]
     }
 
+    /// 侧栏顶边往上挪了节标题那一行的高度：第一行从 y = 0 开始。
     fn laid(rows: &[Row]) -> Layout {
-        layout_rows(Rect::new(0.0, 0.0, 220.0, 600.0), 0.0, 0.0, rows, 4, 0.0)
+        let bar = Rect::new(0.0, -SECTION_HEIGHT, 220.0, 600.0 + SECTION_HEIGHT);
+        layout_rows(bar, 0.0, 0.0, rows, 4, 0.0)
     }
 
     /// 行的上边：组 0 标题 0，t0 24，t2 54，组 1 标题 84，t1 108，t3 138。中点 = lead + 15。
@@ -200,6 +202,11 @@ mod tests {
         let open = |_| false;
         let at = |y: f32| target(&l, &rows, open, None, y).unwrap();
         assert_eq!(at(-50.0), Drop::Row { group: 0, at: 0 }, "above every row");
+        assert_eq!(
+            at(-SECTION_HEIGHT / 2.0),
+            Drop::Row { group: 0, at: 0 },
+            "on the section row: before the first row"
+        );
         assert_eq!(at(38.9), Drop::Row { group: 0, at: 0 });
         assert_eq!(at(39.0), Drop::Row { group: 0, at: 1 }, "t0's middle");
         assert_eq!(at(68.9), Drop::Row { group: 0, at: 1 });
