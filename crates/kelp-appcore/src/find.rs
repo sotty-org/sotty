@@ -1515,8 +1515,9 @@ mod tests {
         assert!(f.spans(10, 3, 10).is_empty());
     }
 
-    /// 测量（不在平时跑）：10 万行 scrollback，80×24，产品默认的 10 MiB 不够时用 64 MiB。三种查询串：
-    /// 每 100 行一处（到 1000 处的上限停）、全部只有 10 处（扫完整个 scrollback）、没有匹配。报：
+    /// 测量（不在平时跑）：10 万行 scrollback，80×24，产品默认的 10 MiB 不够时用 64 MiB。四种查询串：
+    /// 每 100 行一处（正好 1000 处，最后一块才到上限）、每行都有（第一块就超过上限，往上的块照样扫完
+    /// 整块）、全部只有 10 处（扫完整个 scrollback）、没有匹配。报：
     /// 整个扫描（`run`）的时间；每次 `find` 调用（就是一次持锁）的时间，按 `run` 的分块和每次上限
     /// 照做一遍；另一个线程一直抢锁时等得最久的一次。
     /// `cargo test --release -p kelp-appcore --lib -- find::tests::measure_scan --ignored --nocapture`
@@ -1541,7 +1542,7 @@ mod tests {
             if rows < LINES {
                 continue;
             }
-            for query in ["every", "rare", "absent"] {
+            for query in ["every", "fox", "rare", "absent"] {
                 let bottom = sp.end - 1;
                 // 整个扫描，5 次取中位数和最大值。
                 let mut totals: Vec<f64> = (0..5)
@@ -1558,13 +1559,17 @@ mod tests {
                 let q = SearchQuery::new(query, false);
                 let mut holds = Vec::new();
                 let mut found = 0usize;
-                'plan: for (rows, _) in plan_full(&sp, bottom) {
+                'plan: for (rows, up) in plan_full(&sp, bottom) {
                     let mut start = rows.start;
                     let mut out = Vec::new();
                     loop {
-                        let per_call = PER_CALL
-                            .min(MAX_MATCHES.saturating_sub(found + out.len()))
-                            .max(1);
+                        let per_call = if up {
+                            PER_CALL
+                        } else {
+                            PER_CALL
+                                .min(MAX_MATCHES.saturating_sub(found + out.len()))
+                                .max(1)
+                        };
                         let t = Instant::now();
                         let outcome =
                             c.lock()
@@ -1572,7 +1577,7 @@ mod tests {
                         holds.push(t.elapsed().as_secs_f64() * 1e3);
                         match outcome {
                             FindOutcome::Done { next: Some(next) }
-                                if found + out.len() < MAX_MATCHES =>
+                                if up || found + out.len() < MAX_MATCHES =>
                             {
                                 start = next
                             }
@@ -1615,7 +1620,7 @@ mod tests {
                     })
                     .sum::<usize>();
                 println!(
-                    "{query:>6}: {total} matches; scan median {:.2} ms, max {:.2} ms; {} find calls, \
+                    "{query:>6}: {total} matches returned; scan median {:.2} ms, max {:.2} ms; {} find calls, \
                      hold p50 {:.3} ms, p99 {:.3} ms, max {:.3} ms; with a contender: scan {contended:.2} ms, \
                      longest wait {worst_wait:.3} ms",
                     totals[2],
