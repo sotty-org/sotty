@@ -173,11 +173,22 @@ pub enum NoticeKind {
     PasteFailed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NoticeSpec {
     pub kind: NoticeKind,
     pub title: String,
     pub body: String,
+}
+
+/// 正文里可能有配置文件的路径、出错的原文：和 [`DialogSpec`] 一样只给字节数。
+impl fmt::Debug for NoticeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NoticeSpec")
+            .field("kind", &self.kind)
+            .field("title", &self.title)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -727,6 +738,20 @@ mod tests {
         let shown = format!("{p:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("<7 bytes>"), "{shown}");
+    }
+
+    /// 提示的正文可能有配置文件的路径、出错的原文。
+    #[test]
+    fn debug_output_hides_notice_bodies() {
+        let effect = Effect::Show {
+            id: 1,
+            sheet: SheetSpec::Notice(notice(NoticeKind::Config, "/Users/me/secret.toml")),
+        };
+        let shown = format!("{effect:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("body: <21 bytes>"), "{shown}");
+        assert!(shown.contains("Kelp noted something."), "{shown}");
+        assert!(shown.contains("Config"), "{shown}");
     }
 
     #[test]

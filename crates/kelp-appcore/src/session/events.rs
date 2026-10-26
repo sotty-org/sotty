@@ -45,6 +45,7 @@ impl Session {
                     self.title_activity(id);
                 }
                 TermEvent::Cwd(_) => self.pane_cwd_reported(id),
+                // TermEvent 的 Debug 不带标题、目录、通知的原文。
                 other => debug!("{id:?}: {other:?}"),
             }
         }

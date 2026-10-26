@@ -139,6 +139,7 @@ impl Session {
                 }
             }
         }
+        // 正文照原样写进日志：别的平台还没有 sheet，日志是看到这条提示的唯一途径。
         #[cfg(not(target_os = "macos"))]
         info!("{}: {}", spec.title, spec.body);
     }

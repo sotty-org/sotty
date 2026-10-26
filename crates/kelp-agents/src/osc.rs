@@ -15,12 +15,23 @@ use kelp_core::{AgentState as WireState, BlockedKind, StatusChange};
 use crate::{AgentKind, AgentState, BlockedReason};
 
 /// 根记录变化之后的结果。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OscOutcome {
     /// `None`：记录被删掉了（`state=clear`、RIS、子进程退出）。
     pub state: Option<AgentState>,
     pub agent: Option<AgentKind>,
     pub detail: Option<String>,
+}
+
+// 说明是 7501 的 msg，可能带路径、命令行：只给字节数。
+impl std::fmt::Debug for OscOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OscOutcome")
+            .field("state", &self.state)
+            .field("agent", &self.agent)
+            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 /// 只看根记录（`id` 为空）；子记录（subagent、子任务）留给以后的任务树显示。
@@ -185,5 +196,22 @@ mod tests {
         assert_eq!(s.detail.as_deref(), Some("root"));
         agent.on_osc(interpret(&StatusChange::Cleared).unwrap(), t0);
         assert_eq!(agent.status(t0), None);
+    }
+
+    #[test]
+    fn debug_leaves_out_the_message() {
+        let got = interpret(&status(
+            "",
+            WireState::Blocked,
+            None,
+            "claude-code",
+            Some("approve Bash: cat ~/.ssh/id_ed25519"),
+        ))
+        .unwrap();
+        let shown = format!("{got:?}");
+        assert!(!shown.contains(".ssh"), "{shown}");
+        assert!(shown.contains("detail_bytes: Some(35)"), "{shown}");
+        assert!(shown.contains("Blocked(None)"), "{shown}");
+        assert!(shown.contains("Claude"), "{shown}");
     }
 }
