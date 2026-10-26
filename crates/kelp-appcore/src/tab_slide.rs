@@ -509,6 +509,7 @@ mod tests {
             count: 1,
             collapsed: false,
             attention: false,
+            folder: false,
             status: None,
             drop_target: false,
             fade: 1.0,

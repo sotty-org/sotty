@@ -183,6 +183,8 @@ pub struct GroupHeader {
     pub collapsed: bool,
     /// Needs Attention：标题前面画一只举起的手。
     pub attention: bool,
+    /// 按文件夹分组时的一个文件夹（不是 Other）：标题前面画一个文件夹。
+    pub folder: bool,
     /// 收起时显示组里最急的状态（[`TabStatus::summary`]）；展开时为 None。
     pub status: Option<TabStatus>,
     /// 拖着的 tab 现在松手会放进这个收起的组（§6）：和悬停一样画底色。
@@ -1278,7 +1280,7 @@ fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors
 }
 
 /// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
-/// Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
+/// 文件夹组接着画一个文件夹，Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
 /// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在收起的组上时也有。
 fn draw_header(
     ui: &mut UiList,
@@ -1310,6 +1312,10 @@ fn draw_header(
     };
     ui.icon(icon_at(x), chevron, colors.text_dim);
     x += ICON + HEADER_GAP;
+    if header.folder {
+        ui.icon(icon_at(x), Icon::Folder, colors.text_dim);
+        x += ICON + HEADER_GAP;
+    }
     if header.attention {
         ui.icon(icon_at(x), Icon::Hand, colors.text_dim);
         x += ICON + HEADER_GAP;
@@ -2489,6 +2495,7 @@ mod tests {
                 count: 12,
                 collapsed: false,
                 attention: false,
+                folder: false,
                 status: None,
                 drop_target: false,
                 fade: 1.0,
@@ -2621,6 +2628,7 @@ mod tests {
             count,
             collapsed,
             attention,
+            folder: false,
             status,
             drop_target: false,
             fade: 1.0,
@@ -2638,6 +2646,10 @@ mod tests {
             },
             GroupHeader {
                 fade: 0.5,
+                ..header("Working", 1, false, false, None)
+            },
+            GroupHeader {
+                folder: true,
                 ..header("Working", 1, false, false, None)
             },
         ];
@@ -2672,6 +2684,7 @@ mod tests {
             Header(3),
             Header(4),
             Header(5),
+            Header(6),
         ];
         let l = layout_for_rows(&c, Some(&rows), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -2757,6 +2770,18 @@ mod tests {
         assert!(
             (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
             "the title moved {shift} pt"
+        );
+        // 文件夹：画在手的位置，样子不同；组名一样往后挪，从 +42 开始。
+        assert!(inked(hand(6)) > 10, "no folder");
+        assert_ne!(
+            pixels(hand(6)),
+            pixels(hand(0)),
+            "the folder looks like the hand"
+        );
+        let shift = title_end(6) - title_end(3);
+        assert!(
+            (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
+            "the folder's title moved {shift} pt"
         );
 
         // 个数靠右：一位数和两位数的右边对齐，墨迹离右边那一格 1.5–4 pt（不贴着状态图标）。

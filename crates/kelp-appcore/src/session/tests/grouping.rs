@@ -161,6 +161,11 @@ fn tabs_group_by_their_project_root() {
         ])
     );
     assert_eq!(reported(&h.app, remote), None, "another host's directory");
+    // 文件夹组的标题画文件夹，Other 不画。
+    h.app.render(WIN);
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    let folders: Vec<bool> = heads.iter().map(|g| g.folder).collect();
+    assert_eq!(folders, [true, true, false]);
 
     // 目录变了才重画：同一个目录又报一遍不算。先取掉之前要的帧（项目根到了时要的）。
     let pane = h.app.panes.focused_id(in_repo).unwrap();

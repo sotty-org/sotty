@@ -299,6 +299,7 @@ impl Session {
                     count: tabs.len(),
                     collapsed,
                     attention: group.key == GroupKey::NeedsAttention,
+                    folder: matches!(group.key, GroupKey::Folder(_)),
                     status: collapsed
                         .then(|| {
                             TabStatus::summary(tabs.iter().map(|&t| self.tab_shown(t, now).status))
