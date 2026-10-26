@@ -278,11 +278,23 @@ fn highlights_follow_the_theme() {
 #[test]
 fn spans_outside_the_grid_are_clipped() {
     let mut r = renderer();
+    // 画面比网格宽两格（像窗口右边的留白）：越过最后一列的部分不能画进去
+    let m = r.cell_metrics();
+    r.resize((
+        (COLS + 2) as u32 * m.cell_w as u32,
+        ROWS as u32 * m.cell_h as u32,
+    ));
     let (mut pane, mut snap) = (PaneView::default(), snapshot());
+    let reversed = FindSpan {
+        row: 1,
+        start_col: 5,
+        end_col: 2,
+        current: false,
+    };
     pane.set_find_highlights(&[
         span(ROWS, 0..=3, false),
         span(0, COLS..=COLS + 5, false),
-        span(1, 5..=2, false),
+        reversed,
         span(2, 8..=400, false),
     ]);
     frame(&mut r, &mut pane, &mut snap);
@@ -290,6 +302,26 @@ fn spans_outside_the_grid_are_clipped() {
     let img = Image::read(&mut r);
     assert!(near(img.cell(2, 8), MATCH) && near(img.cell(2, 9), MATCH));
     assert!(!near(img.cell(2, 7), MATCH) && !near(img.cell(1, 3), MATCH));
+    assert!(!near(img.cell(2, 10), MATCH), "画进了网格右边");
+}
+
+/// 输入法预编辑期间不画实心块光标，光标那一格照常画高亮（预编辑的字画在上面）
+#[test]
+fn the_cursor_cell_is_highlighted_during_preedit() {
+    let mut r = renderer();
+    let (mut pane, mut snap) = (PaneView::default(), snapshot());
+    snap.cursor.visible = true;
+    snap.cursor.shape = CursorShape::Block;
+    snap.cursor.point = ViewPoint { row: 1, col: 3 };
+    pane.set_preedit(Some(crate::preedit("x", None)));
+    pane.set_find_highlights(&[span(1, 2..=4, false)]);
+    frame(&mut r, &mut pane, &mut snap);
+    let img = Image::read(&mut r);
+    assert!(
+        img.colors(1, 3).iter().any(|&c| near(c, MATCH)),
+        "光标那一格被扣掉了"
+    );
+    assert!(!img.colors(1, 3).iter().any(|&c| near(c, CURSOR)));
 }
 
 #[test]
