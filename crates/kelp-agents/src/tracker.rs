@@ -41,14 +41,23 @@ pub struct Status {
 // 说明可能带路径、命令行，会话名可能是用户写的：都只给字节数。
 impl std::fmt::Debug for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            agent,
+            state,
+            since,
+            detail,
+            bypass,
+            session_id,
+            name,
+        } = self;
         f.debug_struct("Status")
-            .field("agent", &self.agent)
-            .field("state", &self.state)
-            .field("since", &self.since)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
-            .field("bypass", &self.bypass)
-            .field("session_id", &self.session_id)
-            .field("name_bytes", &self.name.as_ref().map(String::len))
+            .field("agent", agent)
+            .field("state", state)
+            .field("since", since)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
+            .field("bypass", bypass)
+            .field("session_id", session_id)
+            .field("name_bytes", &name.as_ref().map(String::len))
             .finish()
     }
 }
@@ -67,13 +76,21 @@ pub struct PaneAgent {
 // 会话名只给字节数，理由同 [`Status`]。
 impl std::fmt::Debug for PaneAgent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            agent,
+            pid,
+            session_id,
+            name,
+            bypass,
+            signals,
+        } = self;
         f.debug_struct("PaneAgent")
-            .field("agent", &self.agent)
-            .field("pid", &self.pid)
-            .field("session_id", &self.session_id)
-            .field("name_bytes", &self.name.as_ref().map(String::len))
-            .field("bypass", &self.bypass)
-            .field("signals", &self.signals)
+            .field("agent", agent)
+            .field("pid", pid)
+            .field("session_id", session_id)
+            .field("name_bytes", &name.as_ref().map(String::len))
+            .field("bypass", bypass)
+            .field("signals", signals)
             .finish()
     }
 }
