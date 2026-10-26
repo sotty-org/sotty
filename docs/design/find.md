@@ -1,4 +1,4 @@
-# 滚动缓冲搜索：appcore 部分（S1）
+# 滚动缓冲搜索：appcore 和查找栏（S1）
 
 状态：appcore 部分已实现（`crates/kelp-appcore/src/find.rs`、`session/find.rs`），接口是 kelp.h 的 `kelp_window_find_*` 和 `KELP_EFFECT_FIND_*`（ABI 23）。内核部分见 `kelp-vt-search.md`，高亮的画法见 `kelp-render.md`。Swift 查找栏见 §4。
 
