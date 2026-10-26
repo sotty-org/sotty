@@ -672,7 +672,7 @@ bool kelp_window_frame(kelp_window_t, double target_ts);
     - `timer_fired` 一律重画：最早只有动画一种定时时留下的。现在动画和失败帧的重试由 `tick` 的 `Wake::Now` 要帧，闪烁、滚动条、agent 各自在 `tick` 里判断，`timer_fired` 只管到点的重试。拖窗口边缘按住不动时每 300 ms 醒一次（kelp-render.md §5），以前每次都多画一帧。
     - 进程探测的结果（`MainMsg::AgentProbe`）：有输出就探测，每秒最多一次，结果多半和上次一样。现在比较前后画出来的 agent 部分（`Pane::agent_view`：状态、tab 图标、bypass 标记，不比 `since`），没变就不重画。
     - `agent_timers`（补探测、补算后备标题、融合窗口到点）：比较醒来时刻之前一刻和现在画出来的 agent 部分，变了才重画。补算的标题变了由 `title_changed` 自己重画。
-    - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
+    - 测试：kelp-appcore `agent_wakeups_draw_only_when_the_tab_changes`（5 个变异都被抓到）；Swift `RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（等屏幕上出现提示符以后空闲 3 秒 0 帧；后来拆成 `…WithoutTheDisplayLink` 和 `…WithTheDisplayLink` 两个，前一个不要 vsync）和 `testTheEndOfALiveResizeAsksForAFrame`（拖动中按住 0.5 秒 0 帧）。【实测】把 `timer_fired` 的一律重画加回去，这两个 Swift 测试都失败。
     - 【推断】winit 前端里，动画的那一帧以前在 `new_events` 里就请求，现在要等同一轮的 `about_to_wait` 里 `tick` 返回 `Wake::Now` 才请求。都在同一轮事件循环里，应该看不出差别，没有实测。
   - **返回值**（1b 定，kelp-99、kelp-f6 同意）：true 表示"下一个 vsync 还要画"，只包括逐帧要画的事：侧栏滑动和拖到待收起时的跟随、失败帧的前 3 次立即重试（`FrameRetry`）、玻璃切换 opaque 时那一帧的 hold。
     - 自己有节拍的事不并进来，照旧走 `kelp_app_tick` 给的定时，到点发 `REQUEST_FRAME`：tab 上的 spinner（【事实】`SPINNER_FPS` 是 8，跟着 120 Hz 的 vsync 画就是白画 15 倍）、光标闪烁、自动滚动、滚动条隐藏、退避以后的重试（`retry.at`）。
@@ -1688,7 +1688,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
 | shell integration（ZDOTDIR） | A | `resources_dir` 取自 bundle（`AppDelegate.swift:128`） | 同上（断言了 `ZDOTDIR`） | — |
 | agent 状态：hook、OSC 7501、进程探测 | A | Rust；Native 用 `TABS_CHANGED` 里的 status 显示 | `TabsModelTests.testStatuses`，`TabStatusIconTests`，`TabAccessibilityTests`（appcore `ipc.rs`、`probe.rs`） | — |
 | 浮层滚动条 | A | Rust 画，Swift 不用做什么 | （appcore `scrollbar.rs` 6 个） | — |
-| 光标闪烁、SGR 5 | A | 计时靠 `kelp_app_tick` 的 delay（`Runtime.swift:143-149`） | `TickDriverTests` 8 个，`RuntimeTests.testAnIdleTabCostsNothingInEitherFramePath`（appcore `blink.rs` 8 个） | — |
+| 光标闪烁、SGR 5 | A | 计时靠 `kelp_app_tick` 的 delay（`Runtime.swift:143-149`） | `TickDriverTests` 8 个，`RuntimeTests.testAnIdleTabCostsNothingWithoutTheDisplayLink` 和 `…WithTheDisplayLink`（appcore `blink.rs` 8 个） | — |
 | 剪贴板、OSC 52、有风险的粘贴先确认 | A | `Clipboard.swift`（规则照 kelp-platform 的 `clipboard.rs`）；OSC 52 的策略在 Rust | `ClipboardTests` 8 个（appcore `paste.rs` 24 个） | — |
 | 菜单栏各项和系统项、窗口列表 | A | `MenuBar.swift:200-256`；窗口列表 `NSApp.windowsMenu`（`:220`） | `MenuBarTests` 11 个，`RuntimeTests.testTheMenuBarComesFromTheLibrary` | 【事实】匹配途中抛 ObjC 异常时快捷键装不回去，Swift 没法像 Rust 那样恢复（`MenuBar.swift:127-129` 的注释），是已知的限制 |
 | ⌘, | A | 第 5 阶段的设置窗口；Open Settings File 走 `OPEN_TEXT_EDITOR`，Rust 写不了模板时走 `SETTINGS_FAILED`（`Runtime.swift` 的 `settingsFailed`） | `SettingsTests.testCommandCommaOpensSettingsAndWritesTheConfig`；打不开编辑器：`testAFailedEditorAlertsOnTheSettingsWindowWhenItShows`、`testAFailedEditorShowsANotice`、`testTheOpenCompletionReportsOnlyErrors`；写不了模板：`testATemplateFailureAlertsOnTheSettingsWindowWhenItShows` | 打不开编辑器、写不了模板（没有配置路径、config.toml 是目录或坏掉的符号链接、目录写不进去）时，Settings 窗口显示着就弹在它上面，不然弹在终端窗口上（G9） |

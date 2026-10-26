@@ -177,6 +177,87 @@ final class DragGrowthTests: XCTestCase {
         controller.sessionEnded(at: .zero, operation: .move)
     }
 
+    /// 起的定时器换成只记下、不加进 run loop 的，一帧由测试调它的 body。
+    @MainActor private final class Timers {
+        var made: [(timer: Timer, body: @MainActor (Timer) -> Void)] = []
+        let saved = (
+            TerminalWindowController.scheduleGrowthTimer, TerminalWindowController.replaceSessionImage,
+            TerminalWindowController.snapsDragImage, TerminalWindowController.now
+        )
+
+        init() {
+            TerminalWindowController.scheduleGrowthTimer = { [unowned self] body in
+                let timer = Timer(timeInterval: 1, repeats: true) { _ in }
+                made.append((timer, body))
+                return timer
+            }
+            TerminalWindowController.replaceSessionImage = { _ in }
+            TerminalWindowController.snapsDragImage = false
+        }
+
+        func restore() {
+            (
+                TerminalWindowController.scheduleGrowthTimer, TerminalWindowController.replaceSessionImage,
+                TerminalWindowController.snapsDragImage, TerminalWindowController.now
+            ) = saved
+        }
+    }
+
+    /// 长到一半又来新图只用原来那个定时器，不另起一个（另起的话旧的没人停，在 run loop 里一直空转）；
+    /// 定时器的 body 让图长一帧；会话结束、晚到的图都不再起新的，起过的都停了。
+    func testOneTimerPerGrowthAndItStopsWithTheSession() throws {
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let timers = Timers()
+        defer { timers.restore() }
+        var clock: CFTimeInterval = 100
+        TerminalWindowController.now = { clock }
+        let rect = CGRect(x: 100, y: 100, width: 120, height: 28)
+        let (controller, thumb) = try startDrag(seams, rect: rect)
+        defer { controller.detach() }
+
+        controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t"))
+        controller.useDragImage(thumb, kind: UInt8(KELP_DROP_TAB), id: 5)
+        XCTAssertEqual(timers.made.count, 1)
+        let first = try XCTUnwrap(timers.made.first)
+        clock += 0.1
+        first.body(first.timer)
+        XCTAssertGreaterThan(try XCTUnwrap(controller.dragImage?.size.height), rect.height, "the body grows it")
+
+        controller.useDragImage(thumb, kind: UInt8(KELP_DROP_TAB), id: 5)
+        XCTAssertEqual(timers.made.count, 1, "a new image keeps the timer")
+        XCTAssertTrue(first.timer.isValid)
+
+        controller.sessionEnded(at: .zero, operation: .move)
+        controller.useDragImage(thumb, kind: UInt8(KELP_DROP_TAB), id: 5)
+        XCTAssertEqual(timers.made.count, 1)
+        XCTAssertFalse(timers.made.contains { $0.timer.isValid }, "every timer stopped")
+    }
+
+    /// 长到一半窗口 detach（关窗口、退出）：定时器停，不留到窗口没了以后。
+    func testDetachStopsTheGrowth() throws {
+        let seams = DragSeams()
+        defer { seams.restore() }
+        let timers = Timers()
+        defer { timers.restore() }
+        let rect = CGRect(x: 100, y: 100, width: 120, height: 28)
+        let (controller, thumb) = try startDrag(seams, rect: rect)
+
+        controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t", thumb: thumb))
+        let timer = try XCTUnwrap(timers.made.first?.timer)
+        controller.detach()
+        XCTAssertFalse(timer.isValid)
+        XCTAssertNil(controller.growthTimer)
+        XCTAssertNil(controller.dragGrowth)
+    }
+
+    /// 控制器已经释放了（body 里 weak 的 self 是 nil）：定时器自己停。
+    func testTheTimerStopsItselfWithoutAController() {
+        let timer = Timer(timeInterval: 1, repeats: true) { _ in }
+        TerminalWindowController.growthStep(nil, timer)
+        XCTAssertFalse(timer.isValid)
+    }
+
     /// KELP_DRAG_IMAGE_SNAP：一下子换成缩略图的大小，不起定时器。
     func testSnappingSwapsTheSizeAtOnce() throws {
         let seams = DragSeams()

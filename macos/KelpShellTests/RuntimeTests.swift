@@ -171,11 +171,24 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(calls.first?.active, false)
     }
 
-    /// 空闲的 tab 不出帧，主线程也几乎不占 CPU：下一轮 run loop 和 display link 两种画法各跑一遍，
-    /// tab 里是真的 zsh。窗口不显示，view 的 display link 不回调，所以换成 NSScreen 的：有真的
-    /// vsync，没事也要帧就会真的画出来。抓的是"没事也在转"：tick 的定时器停不下来、下一轮画帧或
-    /// display link 停不下来。没有 vsync（显示器睡眠、锁屏）时 display link 那一遍跳过。
-    func testAnIdleTabCostsNothingInEitherFramePath() throws {
+    /// 空闲的 tab 不出帧，主线程也几乎不占 CPU：下一轮 run loop 画帧，tab 里是真的 zsh。抓的是"没事
+    /// 也在转"：tick 的定时器停不下来、下一轮画帧停不下来。不要 vsync，
+    /// 显示器睡着也跑。
+    func testAnIdleTabCostsNothingWithoutTheDisplayLink() throws {
+        try assertAnIdleTabCostsNothing(link: false)
+    }
+
+    /// 同上，用 display link 画帧：display link 停不下来也算。窗口不显示，view 的 display link 不回调，
+    /// 所以换成 NSScreen 的：有真的 vsync，没事也要帧就会真的画出来。没有 vsync（显示器睡眠、锁屏）
+    /// 时跳过。
+    func testAnIdleTabCostsNothingWithTheDisplayLink() throws {
+        try requireVsync(on: NSScreen.main)
+        try assertAnIdleTabCostsNothing(link: true)
+    }
+
+    /// 起一个真的 zsh，等提示符出来、Rust 不再 tick 以后量空闲时的帧数和主线程 CPU，再确认要一帧时
+    /// 画得出来。link 为 true 时用 display link 画帧。
+    private func assertAnIdleTabCostsNothing(link: Bool) throws {
         let screen = NSScreen.main
         let saved = (TerminalWindowController.usesDisplayLink, TerminalWindowController.makeDisplayLink)
         defer {
@@ -187,81 +200,78 @@ final class RuntimeTests: XCTestCase {
         }
         let restore = try isolateShell()
         defer { restore() }
-        for link in [false, true] {
-            if link { try requireVsync(on: screen) }
-            TerminalWindowController.usesDisplayLink = link
-            let (runtime, controller) = try open()
-            defer { runtime.shutdown() }
-            runtime.terminate = {}
-            controller.pushGeometry()
-            let draw = controller.drawFrame
-            var frames = 0
-            controller.drawFrame = {
-                frames += 1
-                return draw($0)
-            }
-            runtime.start()
-            // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒。
-            waitUntil("display link \(link): the prompt on screen", lastVisibleLine(controller), timeout: 15) {
-                $0 == Self.prompt
-            }
-            XCTAssertGreaterThan(runtime.ticks, 0, "display link \(link): ticks are not counted")
-            // 再等 Rust 1.2 秒没有 tick，最多 10 秒：提示符之后还有推迟的进程探测（同一个 pane 每秒
-            // 最多一次），落进下面的测量里约 0.3 ms。
-            let quietBy = Date(timeIntervalSinceNow: 10)
-            var quietSince = Date()
-            var seen = runtime.ticks
-            while Date().timeIntervalSince(quietSince) < 1.2 && Date() < quietBy {
-                _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
-                if runtime.ticks != seen {
-                    (seen, quietSince) = (runtime.ticks, Date())
-                }
-            }
-            XCTAssertGreaterThanOrEqual(
-                Date().timeIntervalSince(quietSince), 1.2,
-                "display link \(link): Rust kept ticking after the prompt")
-            let fellThrough = dir.appendingPathComponent("fell-through").path
-            XCTAssertFalse(
-                FileManager.default.fileExists(atPath: fellThrough), "zsh read the fallback rc")
-            try assertHistoryIsOurs()
-
-            // 最多量 3 个 3 秒的窗口，有一个 CPU 低于 3 ms、tick 不超过 1 次就算过：前面的测试留下的
-            // AppKit 延时工作（输入法、手势的 timer 等）偶尔落进第一个窗口。以前提示符后只等 0.5 秒、
-            // 只量一个窗口，配前缀跑实测 0.1–3.9 ms，下一个窗口回到 0.65–0.93 ms。真在空转的话每个
-            // 窗口都超；CPU 不超的周期性醒来（每 1.5 秒一次时实测每个窗口 0.3 ms），tick 次数照样多。
-            frames = 0
-            var windows: [(ms: Double, ticks: Int)] = []
-            repeat {
-                let (cpu, ticks) = (threadCPU(), runtime.ticks)
-                let start = Date()
-                while Date().timeIntervalSince(start) < 3 {
-                    _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
-                }
-                windows.append((threadCPU() - cpu, runtime.ticks - ticks))
-            } while windows.count < 3 && !windows.contains { $0.ms < 3 && $0.ticks <= 1 }
-            // 显示器睡着时 display link 那一轮跳过，配前缀的数字差得多：只和同一状态的比。
-            let report = windows.map { String(format: "%.2f ms %d ticks", $0.ms, $0.ticks) }
-                .joined(separator: ", ") + "; display asleep \(displayIsAsleep(screen))"
-            NSLog("idle 3 s, display link \(link): \(frames) frames, main thread \(report)")
-            XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
-            // CPU 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
-            XCTAssertTrue(
-                windows.contains { $0.ms < 3 && $0.ticks <= 1 },
-                "display link \(link): main thread busy while idle (\(report))")
-
-            // 上面的 0 帧要有意义：要一帧时真的画得出来，画完又停下。
-            frames = 0
-            var request = kelp_effect_s()
-            request.tag = KELP_EFFECT_REQUEST_FRAME.rawValue
-            XCTAssertTrue(controller.handle(effect: request))
-            waitUntil("display link \(link): the requested frame", frames, timeout: 2, step: 0.01, once: true) {
-                $0 > 0
-            }
-            _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
-            let drawn = frames
-            _ = CFRunLoopRunInMode(.defaultMode, 0.3, false)
-            XCTAssertEqual(frames, drawn, "display link \(link): kept drawing after the request")
+        TerminalWindowController.usesDisplayLink = link
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        let draw = controller.drawFrame
+        var frames = 0
+        controller.drawFrame = {
+            frames += 1
+            return draw($0)
         }
+        runtime.start()
+        // 等提示符画到屏幕上（负载高时 zsh 起得慢，固定等几秒不够），最多 15 秒。
+        waitUntil("display link \(link): the prompt on screen", lastVisibleLine(controller), timeout: 15) {
+            $0 == Self.prompt
+        }
+        XCTAssertGreaterThan(runtime.ticks, 0, "display link \(link): ticks are not counted")
+        // 再等 Rust 1.2 秒没有 tick，最多 10 秒：提示符之后还有推迟的进程探测（同一个 pane 每秒
+        // 最多一次），落进下面的测量里约 0.3 ms。
+        let quietBy = Date(timeIntervalSinceNow: 10)
+        var quietSince = Date()
+        var seen = runtime.ticks
+        while Date().timeIntervalSince(quietSince) < 1.2 && Date() < quietBy {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.05, false)
+            if runtime.ticks != seen {
+                (seen, quietSince) = (runtime.ticks, Date())
+            }
+        }
+        XCTAssertGreaterThanOrEqual(
+            Date().timeIntervalSince(quietSince), 1.2,
+            "display link \(link): Rust kept ticking after the prompt")
+        let fellThrough = dir.appendingPathComponent("fell-through").path
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: fellThrough), "zsh read the fallback rc")
+        try assertHistoryIsOurs()
+
+        // 最多量 3 个 3 秒的窗口，有一个 CPU 低于 3 ms、tick 不超过 1 次就算过：前面的测试留下的
+        // AppKit 延时工作（输入法、手势的 timer 等）偶尔落进第一个窗口。以前提示符后只等 0.5 秒、
+        // 只量一个窗口，配前缀跑实测 0.1–3.9 ms，下一个窗口回到 0.65–0.93 ms。真在空转的话每个
+        // 窗口都超；CPU 不超的周期性醒来（每 1.5 秒一次时实测每个窗口 0.3 ms），tick 次数照样多。
+        frames = 0
+        var windows: [(ms: Double, ticks: Int)] = []
+        repeat {
+            let (cpu, ticks) = (threadCPU(), runtime.ticks)
+            let start = Date()
+            while Date().timeIntervalSince(start) < 3 {
+                _ = CFRunLoopRunInMode(.defaultMode, 3 - Date().timeIntervalSince(start), false)
+            }
+            windows.append((threadCPU() - cpu, runtime.ticks - ticks))
+        } while windows.count < 3 && !windows.contains { $0.ms < 3 && $0.ticks <= 1 }
+        // 显示器睡着时 display link 那一轮跳过，配前缀的数字差得多：只和同一状态的比。
+        let report = windows.map { String(format: "%.2f ms %d ticks", $0.ms, $0.ticks) }
+            .joined(separator: ", ") + "; display asleep \(displayIsAsleep(screen))"
+        NSLog("idle 3 s, display link \(link): \(frames) frames, main thread \(report)")
+        XCTAssertEqual(frames, 0, "display link \(link): frames while idle")
+        // CPU 实测 0.03–0.24 ms；tick 每 10 ms 醒一次时约 18 ms。
+        XCTAssertTrue(
+            windows.contains { $0.ms < 3 && $0.ticks <= 1 },
+            "display link \(link): main thread busy while idle (\(report))")
+
+        // 上面的 0 帧要有意义：要一帧时真的画得出来，画完又停下。
+        frames = 0
+        var request = kelp_effect_s()
+        request.tag = KELP_EFFECT_REQUEST_FRAME.rawValue
+        XCTAssertTrue(controller.handle(effect: request))
+        waitUntil("display link \(link): the requested frame", frames, timeout: 2, step: 0.01, once: true) {
+            $0 > 0
+        }
+        _ = CFRunLoopRunInMode(.defaultMode, 0.1, false)
+        let drawn = frames
+        _ = CFRunLoopRunInMode(.defaultMode, 0.3, false)
+        XCTAssertEqual(frames, drawn, "display link \(link): kept drawing after the request")
     }
 
     /// 只读，不唤醒显示器。没有屏幕时看主显示器。

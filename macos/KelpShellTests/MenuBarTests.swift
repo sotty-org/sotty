@@ -66,7 +66,7 @@ final class MenuBarTests: XCTestCase {
                 {"kind": "command", "id": 20, "title": "None", "shortcut": null},
                 {"kind": "separator"},
                 {"kind": "command", "id": 21, "title": "By Status", "shortcut": null},
-                {"kind": "command", "id": 22, "title": "By Folder", "shortcut": null}
+                {"kind": "command", "id": 22, "title": "By Project", "shortcut": null}
               ]}
             ]},
             {"title": "Window", "role": "window", "items": [
@@ -146,7 +146,7 @@ final class MenuBarTests: XCTestCase {
                 items: [
                     .command(id: 20, title: "None", shortcut: nil, enabled: true, checked: false), .separator,
                     .command(id: 21, title: "By Status", shortcut: nil, enabled: true, checked: false),
-                    .command(id: 22, title: "By Folder", shortcut: nil, enabled: true, checked: false),
+                    .command(id: 22, title: "By Project", shortcut: nil, enabled: true, checked: false),
                 ]))
         XCTAssertEqual(
             spec.menus[1].items[1],
@@ -312,7 +312,7 @@ final class MenuBarTests: XCTestCase {
         let groups = try XCTUnwrap(parent.submenu)
         XCTAssertEqual(parent.action, #selector(MenuTarget.performSubmenu(_:)))
         XCTAssertTrue(groups.autoenablesItems)
-        XCTAssertEqual(groups.items.map(\.title), ["None", "", "By Status", "By Folder"])
+        XCTAssertEqual(groups.items.map(\.title), ["None", "", "By Status", "By Project"])
 
         commands.groupsEnabled = false
         view.update()
