@@ -99,12 +99,17 @@
 
 ## 7. 实现（Rust）
 
-- 格式和校验：`crates/kelp-appcore/src/restore.rs`。每个窗口一份 JSON（`"kelp_session": 1`），pane 树按前序平铺成数组（`{"split":"right","ratio":0.5}` 后面跟两半，叶子是 `{"pane":{uid, cwd, title}}`），读的时候用显式栈还原，不递归。整份不用、只丢一项的规则写在 kelp.h 的 `kelp_window_restore`。
+- 格式和校验：`crates/kelp-appcore/src/restore.rs`。每个窗口一份 JSON（`"kelp_session": 1`），pane 树按前序平铺成数组（`{"split":"right","ratio":0.5}` 后面跟两半，叶子是 `{"pane":{uid, cwd, title}}`），读的时候用显式栈还原，不递归。每个 tab 可以带 `root`：按文件夹分组时这个 tab 当时的项目根（2026-10-26 加，可选，旧数据没有照样读）。整份不用、只丢一项的规则写在 kelp.h 的 `kelp_window_restore`。
 - 接线：`crates/kelp-appcore/src/session/restore.rs`。
   - `restorable_state` 每个 pane 查一次工作目录（`Pane::working_dir`），不拿内核的锁。
   - 恢复的 tab 在 start 时开（start 之前交的），或者在第一次定下网格时开（之后交的）。一个也没开出来时照常开一个 home 的 tab。
   - 编号被活着的 tab、pane 占了，或者同一份数据里重复，后来的换新的。
-- RESTORABLE_CHANGED：前端每次派发前调一次 `sync_restorable`，按窗口算一个摘要去比（tab 顺序和活动 tab、分屏结构和比例、焦点、放大、用户改的标题、pane 报的 OSC 7 目录、收起的组）。拖分隔线的过程中不比；never 时不发。
+- RESTORABLE_CHANGED：前端每次派发前调一次 `sync_restorable`，按窗口算一个摘要去比（tab 顺序和活动 tab、分屏结构和比例、焦点、放大、用户改的标题、pane 报的 OSC 7 目录、按文件夹分组时 tab 的项目根、收起的组）。拖分隔线的过程中不比；never 时不发。
+- 项目根（`root`）：
+  - 只在按文件夹分组时存，取 `Roots` 里这个 tab 当时用的那个；按状态分组时没人更新它，不存，免得存下过时的值。代价是恢复以后再切到按文件夹分组，tab 要等后台找完才进组，和以前一样。
+  - 读的时候只认焦点 pane 存下的目录本身或者它的上级（`Path::starts_with`，按整段目录名比），别的丢掉，手改过、坏掉的数据不会把 tab 放进不相干的组。恢复时不查它在不在磁盘上；焦点 pane 的工作目录已经没了、换成了 home 时，也不用存下的项目根（不算进丢掉的项数）。
+  - 恢复的 tab 先用它分组（`Roots::seed`），第一帧就在这个组里；后台找到这个目录现在的项目根以后照常替换（不是仓库了就进目录本身的组，报了别的主机的目录就回 Other）。摘要里也算项目根，换了会再发一次 RESTORABLE_CHANGED。
+  - 符号链接、大小写不同的路径不做规范化，以后另做。
 - `window.restore` 只认启动时读到的值。
 - 测试：`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、所有窗口共用的 pane 总数上限、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
 

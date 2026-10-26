@@ -221,6 +221,7 @@ fn taken_ids_and_missing_dirs_are_replaced() {
             ],
             focus: 0,
             zoomed: false,
+            root: None,
         }],
         ..Default::default()
     };
@@ -283,6 +284,7 @@ fn tab_of(n: usize) -> SavedTab {
         layout,
         focus: 0,
         zoomed: false,
+        root: None,
     }
 }
 
@@ -505,6 +507,7 @@ fn the_deepest_chain_of_splits_round_trips() {
             layout,
             focus: depth,
             zoomed: false,
+            root: None,
         }],
         ..Default::default()
     };

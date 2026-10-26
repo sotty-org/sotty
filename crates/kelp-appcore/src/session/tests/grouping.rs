@@ -237,13 +237,17 @@ fn the_first_osc7_replaces_the_launch_directory() {
     assert_eq!(launch_cwd(&h.app, tab), None);
 }
 
-/// 会话恢复开出来的 pane 从存下的目录起 shell，还没报 OSC 7 时按这个目录分组。
-#[test]
+/// 按文件夹分组、侧栏在左，按 `saved` 恢复一个窗口：一个 tab，一个 pane，目录是 `cwd`，存下的
+/// 项目根是 `root`。pane 跑真的 kelp-vt 和 `/bin/sh -c script`。返回时已经 start，还没跑过主线程
+/// 队列（后台找到的项目根都还没收）。
 #[cfg(target_os = "macos")]
-fn a_restored_pane_groups_by_its_saved_directory() {
+fn restored_in_folder(
+    script: &str,
+    cwd: &std::path::Path,
+    root: Option<&std::path::Path>,
+) -> Offscreen {
     use crate::pane_tree::Flat;
     use crate::restore::{SavedPane, SavedTab, SavedWindow};
-    let (_dir, [repo, src, _]) = folders();
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
     app.config.window.tab_position = TabPlacement::Left;
@@ -251,18 +255,19 @@ fn a_restored_pane_groups_by_its_saved_directory() {
     app.core_factory = Some(Box::new(|config| {
         Box::new(kelp_vt::Terminal::new(config.clone()))
     }));
-    app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), "exec sleep 30".into()]));
+    app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), script.into()]));
     app.set_group_by(GroupBy::Folder);
     let saved = SavedWindow {
         tabs: vec![SavedTab {
             uid: None,
             layout: vec![Flat::Leaf(SavedPane {
                 uid: None,
-                cwd: Some(src.clone()),
+                cwd: Some(cwd.to_path_buf()),
                 title: None,
             })],
             focus: 0,
             zoomed: false,
+            root: root.map(std::path::Path::to_path_buf),
         }],
         ..Default::default()
     };
@@ -273,6 +278,36 @@ fn a_restored_pane_groups_by_its_saved_directory() {
     );
     h.app.set_titlebar(WIN, TitlebarMetrics::default());
     h.app.start();
+    h
+}
+
+/// 一次派发里这个窗口收到几次 RESTORABLE_CHANGED。
+#[cfg(target_os = "macos")]
+fn restorable_changes(app: &mut Session) -> usize {
+    app.sync_restorable();
+    let mut seen = 0;
+    drain(app, |effect| {
+        if matches!(effect, Effect::Window(WIN, WindowEffect::RestorableChanged)) {
+            seen += 1;
+        }
+    });
+    seen
+}
+
+/// 存下的项目根（恢复数据里的）。
+#[cfg(target_os = "macos")]
+fn saved_root(app: &mut Session) -> Option<std::path::PathBuf> {
+    let state = app.restorable_state(WIN).unwrap();
+    let saved = crate::restore::decode(state.as_bytes()).unwrap();
+    saved.tabs[0].root.clone()
+}
+
+/// 会话恢复开出来的 pane 从存下的目录起 shell，还没报 OSC 7 时按这个目录分组。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_restored_pane_groups_by_its_saved_directory() {
+    let (_dir, [repo, src, _]) = folders();
+    let mut h = restored_in_folder("exec sleep 30", &src, None);
     let tab = ws(&h.app).tabs.active().unwrap();
     assert_eq!(launch_cwd(&h.app, tab).as_deref(), Some(src.as_path()));
     pump_until(&mut h.app, "src's root arrives", |app| {
@@ -282,6 +317,87 @@ fn a_restored_pane_groups_by_its_saved_directory() {
                 &[tab],
             )])
     });
+}
+
+/// 存下了项目根的 tab，第一帧就在这个组里，不等后台找；目录换成了 home（存下的已经没了）时
+/// 用不上，归 Other。按状态分组时不存项目根。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_restored_tab_starts_in_its_saved_folder_group() {
+    let (_dir, [repo, src, plain]) = folders();
+    let folder = |dir: &std::path::Path| GroupKey::Folder(Arc::from(dir));
+    let mut h = restored_in_folder("exec sleep 30", &src, Some(&repo));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(folder(&repo), &[tab])]),
+        "the first frame"
+    );
+    assert_eq!(saved_root(&mut h.app).as_deref(), Some(repo.as_path()));
+    h.app.set_group_by(GroupBy::Status);
+    assert_eq!(
+        saved_root(&mut h.app),
+        None,
+        "not saved when grouping by status"
+    );
+
+    let gone = plain.join("gone");
+    let mut h = restored_in_folder("exec sleep 30", &gone, Some(&plain));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Other, &[tab])]),
+        "the directory is gone"
+    );
+}
+
+/// 后台找到的项目根一到就换掉存下的那个：仓库的 .git 删掉了，tab 进它自己目录的组，存下的
+/// 跟着换，再发一次 RESTORABLE_CHANGED；之后没变就不再发。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_found_root_replaces_the_restored_one() {
+    let (_dir, [repo, src, _]) = folders();
+    std::fs::remove_dir(repo.join(".git")).unwrap();
+    let folder = |dir: &std::path::Path| GroupKey::Folder(Arc::from(dir));
+    let mut h = restored_in_folder("exec sleep 30", &src, Some(&repo));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(folder(&repo), &[tab])])
+    );
+    assert_eq!(restorable_changes(&mut h.app), 1, "the restored window");
+    assert_eq!(restorable_changes(&mut h.app), 0);
+    pump_until(&mut h.app, "src's own root arrives", |app| {
+        app.sidebar_groups(WIN) == Some(vec![group(folder(&src), &[tab])])
+    });
+    assert_eq!(restorable_changes(&mut h.app), 1, "the root changed");
+    assert_eq!(saved_root(&mut h.app).as_deref(), Some(src.as_path()));
+    h.app.render(WIN);
+    assert_eq!(restorable_changes(&mut h.app), 0, "nothing changed since");
+}
+
+/// 恢复出来的 pane 报的是别的主机的目录（ssh 里）：不再用存下的项目根，归 Other。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_restored_tab_on_another_host_leaves_its_saved_group() {
+    let (_dir, [repo, src, _]) = folders();
+    let mut h = restored_in_folder(&osc7_script("elsewhere.example", &src), &src, Some(&repo));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(
+            GroupKey::Folder(Arc::from(repo.as_path())),
+            &[tab]
+        )])
+    );
+    pump_until(&mut h.app, "the remote directory is reported", |app| {
+        app.sidebar_groups(WIN) == Some(vec![group(GroupKey::Other, &[tab])])
+    });
+    assert_eq!(saved_root(&mut h.app), None);
 }
 
 /// 按文件夹分组：OSC 7 报的目录交给后台找项目根，找到以前 tab 在 Other，找到以后重画、归到

@@ -117,6 +117,17 @@ impl Roots {
         }
     }
 
+    /// `tab` 上一次用的项目根（存进恢复数据）。
+    pub fn last_of(&self, tab: TabId) -> Option<&Arc<Path>> {
+        self.last.get(&tab)?.as_ref()
+    }
+
+    /// 恢复出来的 `tab` 先用存下的项目根，后台找到它现在的以前不落进 Other。找到以后由
+    /// [`Roots::of_tab`] 照常换掉。
+    pub fn seed(&mut self, tab: TabId, root: Arc<Path>) {
+        self.last.insert(tab, Some(root));
+    }
+
     /// tab 关掉了。
     pub fn forget(&mut self, tab: TabId) {
         self.last.remove(&tab);
