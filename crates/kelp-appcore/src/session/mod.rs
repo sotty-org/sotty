@@ -1464,7 +1464,7 @@ struct TabBarKey {
 }
 
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct TabShown {
     status: Option<TabStatus>,
     exited: bool,
@@ -1472,6 +1472,18 @@ struct TabShown {
     /// agent 给的说明（7501 的 msg 等），已经清理过；状态不显示说明时是 None
     /// （[`TabStatus::shows_detail`]）。可能带路径、命令行，不写日志。
     detail: Option<String>,
+}
+
+// 说明只给字节数：TabBarKey、NativeTabsKey 打印出来时不带原文。
+impl std::fmt::Debug for TabShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TabShown")
+            .field("status", &self.status)
+            .field("exited", &self.exited)
+            .field("bypass", &self.bypass)
+            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 /// 整个网格区域的网格和矩形，以及是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来
