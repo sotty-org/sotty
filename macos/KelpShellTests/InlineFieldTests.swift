@@ -236,7 +236,7 @@ final class InlineFieldTests: XCTestCase {
     final class Commands: MenuCommands {
         var fired: [UInt32] = []
         func perform(_ id: UInt32, isRepeat: Bool) { fired.append(id) }
-        func validate(_ id: UInt32) -> (enabled: Bool, title: String?) { (true, nil) }
+        func validate(_ id: UInt32) -> (enabled: Bool, title: String?, checked: Bool) { (true, nil, false) }
     }
 
     func menu(_ items: String, commands: Commands) throws -> KelpMainMenu {

@@ -156,7 +156,8 @@ fn a_new_window_takes_the_saved_sidebar() {
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
     let config_width = app.config.window.sidebar_width;
-    state_file::save(&path, &state_file::State::new(saved, config_width)).unwrap();
+    let state = state_file::State::new(saved, config_width, GroupBy::None);
+    state_file::save(&path, &state).unwrap();
     app.set_state_path(Some(path));
     let h = offscreen(app);
     assert_eq!(ws(&h.app).sidebar, saved);
@@ -651,6 +652,7 @@ fn every_app_command_runs_from_a_window() {
                 assert_eq!(app.font_size, 13.0);
             }
             Action::ReloadConfiguration => assert_eq!(app.config.font.size, 20.0),
+            Action::GroupTabs(by) => assert_eq!(app.group_by, by),
             other => panic!("add a check for {other:?}"),
         }
     }

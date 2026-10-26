@@ -72,7 +72,7 @@ final class SettingsTests: XCTestCase {
     func settingsCommand(_ runtime: Runtime) throws -> UInt32 {
         let spec = try XCTUnwrap(runtime.menuSpec())
         let ids = (spec.appItems + spec.menus.flatMap(\.items)).compactMap { entry -> UInt32? in
-            if case let .command(id, title, _, _) = entry, title == "Settings…" { return id }
+            if case let .command(id, title, _, _, _) = entry, title == "Settings…" { return id }
             return nil
         }
         XCTAssertEqual(ids.count, 1)
@@ -433,7 +433,7 @@ final class SettingsTests: XCTestCase {
         let window = try XCTUnwrap(settings.window)
         let spec = try XCTUnwrap(runtime.menuSpec())
         var ids: [String: UInt32] = [:]
-        for case let .command(id, title, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+        for case let .command(id, title, _, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
             ids[title] = id
         }
         let terminal = ["Clear to Start", "Split Right"]

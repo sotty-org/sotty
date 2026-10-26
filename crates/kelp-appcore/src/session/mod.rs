@@ -37,6 +37,7 @@ use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
+use crate::groups::GroupBy;
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
@@ -836,6 +837,9 @@ pub struct Session {
     /// 侧栏状态写到哪里（`state_file`），窗口建好时读一次（`attach_window`）。单元测试里是
     /// None，要用的测试自己给一个临时目录，不碰真实的 HOME。
     state_path: Option<PathBuf>,
+    /// 侧栏的分组方式，全 app 一个（`groups`）。启动时从状态文件读（[`Session::set_state_path`]），
+    /// 改了写回去。
+    group_by: GroupBy,
     /// 配置文件。用户主题在它旁边的 `themes` 目录。默认是 [`config::default_path`]（单元测试里是
     /// None），Swift 外壳的进程内测试换成临时目录（[`Session::set_config_path`]）。
     config_path: Option<PathBuf>,
@@ -948,6 +952,10 @@ impl CommandState for WindowCommands<'_> {
     fn text_editing_keys(&self) -> bool {
         self.session.config.keyboard.macos_text_editing
     }
+
+    fn group_by(&self) -> GroupBy {
+        self.session.group_by
+    }
 }
 
 impl Session {
@@ -979,6 +987,7 @@ impl Session {
             } else {
                 state_file::default_path()
             },
+            group_by: GroupBy::None,
             // 单元测试里没有：测试出错（或者变异核对）时也碰不到用户真实的配置目录。
             config_path: if cfg!(test) {
                 None
@@ -1042,7 +1051,7 @@ impl Session {
         }
     }
 
-    /// 菜单项能不能用、随状态变的标题（`kelp_window_validate_command` 带窗口，
+    /// 菜单项能不能用、随状态变的标题、要不要打勾（`kelp_window_validate_command` 带窗口，
     /// `kelp_app_validate_command` 不带）。按 `win` 的状态求值；`elsewhere` 见
     /// [`commands::Elsewhere`]。
     pub fn menu_item(
@@ -1050,11 +1059,12 @@ impl Session {
         win: Option<WindowId>,
         id: crate::spec::CommandId,
         elsewhere: bool,
-    ) -> (bool, Option<&'static str>) {
+    ) -> (bool, Option<&'static str>, bool) {
         let state = self.command_state(win);
         (
             commands::menu_item_enabled(id, &state, elsewhere),
             commands::menu_item_title(id, &state),
+            commands::menu_item_checked(id, &state),
         )
     }
 
