@@ -164,7 +164,9 @@ TABS_CHANGED 不用改：它照旧按 order 发，不带组。
 - 折叠：
   - 标题加上 expanded/collapsed 状态和一个按下切换的动作；
   - 收起的组里的 tab 从子元素里拿掉，当前 tab 那一行除外（第 7 节）；
-  - 收起的标题 label 要带最急的状态，例如 "Needs Attention, collapsed, 3, waiting for permission"。具体写法在 A2b 里定。
+  - 收起的标题 label 要带最急的状态，例如 "Needs Attention, 3, Waiting for you"（kelp-ac 10-26）：
+    - 不写 "collapsed"：展开、收起用 accessibilityExpanded 表示，VoiceOver 自己会读；label 里再写一遍会读两次，展开后还得改 label。
+    - 状态那一段用 tab 的 label 里同一句话（TabStatus::tooltip 的第一行），同一个状态在组标题和 tab 上听到的一样，文案只在一处维护。
 - 分组按钮（第 8 节）：role 是弹出按钮（AXPopUpButton），label "Group Tabs"，value 是现在的分组方式（例如 "By Status"），按下在按钮的位置弹分组菜单。已加进 A2b 的列表（kelp-ac 10-26）。
   - 【推断，kelp-ac】VoiceOver 会读成 "Group Tabs, By Status, pop-up button"：听得出按下会弹菜单，也不用打开菜单就知道现在怎么分组。普通 button 只读 "Group Tabs, button"。
   - A2b 的查询除了矩形还要给这个按钮现在的值；AX 的按下动作走 Session::open_group_menu。这两处写在 A2b 草案里。
