@@ -94,8 +94,9 @@ final class FindBar: NSView, NSTextFieldDelegate {
     private let actions: Actions
     private let background = NSVisualEffectView()
     private var status: FindStatus?
-    /// 编辑过、还没交给 Rust（controlTextDidChange）。
-    private var queryPending = false
+    /// show 正在换文字。有没确认的字时设 stringValue 会发一次 controlTextDidChange，带着刚丢掉的字
+    /// （【实测】FindBarTests 的 testShowingDropsMarkedText）。
+    private var replacingText = false
 
     init(actions: Actions) {
         self.actions = actions
@@ -186,15 +187,14 @@ final class FindBar: NSView, NSTextFieldDelegate {
     // MARK: 效果
 
     /// FIND_SHOW：换文字和开关；focus 时输入框成为第一响应者并全选。有没确认的字先丢掉。程序设的
-    /// 文字不回报 query（设 stringValue 不发 controlTextDidChange）。
+    /// 文字不回报 query（replacingText）。
     func show(query: String, caseSensitive: Bool, focus: Bool) {
+        replacingText = true
         if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
             editor.inputContext?.discardMarkedText()
-            editor.unmarkText()
         }
         field.stringValue = query
-        // 丢掉没确认的字也算一次编辑：程序设的文字不回报。
-        queryPending = false
+        replacingText = false
         matchCase.state = caseSensitive ? .on : .off
         tintCase()
         showStatus()
@@ -241,23 +241,16 @@ final class FindBar: NSView, NSTextFieldDelegate {
             window.makeFirstResponder(terminal)
         }
         field.delegate = nil
-        queryPending = false
         removeFromSuperview()
     }
 
     // MARK: 输入
 
-    /// 每次编辑交一次，到下一轮 run loop 再交：输入法 setMarkedText 发这个通知时 hasMarkedText 还是
-    /// false（【实测】），当场看会把没确认的字交出去。同一轮里的几次编辑合成一次。
+    /// 每次编辑交一次。show 换文字期间不交：程序设的文字不回报。
     func controlTextDidChange(_ notification: Notification) {
         showStatus()
-        guard !queryPending else { return }
-        queryPending = true
-        Runtime.nextTurn { [weak self] in
-            guard let self, self.queryPending else { return }
-            self.queryPending = false
-            if self.superview != nil { self.sendQuery() }
-        }
+        guard !replacingText else { return }
+        sendQuery()
     }
 
     /// Return、Shift-Return 跳一步，Esc 关。组字时这些键由输入法处理，不会到这里。

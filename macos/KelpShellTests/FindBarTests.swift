@@ -67,9 +67,7 @@ final class FindBarTests: XCTestCase {
                 charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
     }
 
-    /// 先转一轮 run loop：输入框的编辑到下一轮才交（FindBar 的 controlTextDidChange）。
     func take() -> [String] {
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
         defer { sent = [] }
         return sent
     }
@@ -154,12 +152,13 @@ final class FindBarTests: XCTestCase {
         XCTAssertEqual(take(), ["query xy false"])
     }
 
-    /// 有没确认的字时不交，确认以后交一次。
+    /// 有没确认的字时不交（文字变了的通知来了也不交），确认以后交一次。
     func testMarkedTextWaitsForTheCommit() throws {
-        _ = open()
+        let bar = open()
         let editor = try XCTUnwrap(editor)
         editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertTrue(editor.hasMarkedText())
+        bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: bar.field))
         XCTAssertEqual(take(), [])
         editor.insertText("你", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertEqual(take(), ["query 你 false"])
@@ -181,6 +180,9 @@ final class FindBarTests: XCTestCase {
         bar.show(query: "make", caseSensitive: false, focus: true)
         XCTAssertTrue(self.editor?.delegate === bar.field)
         XCTAssertEqual(self.editor?.selectedRange(), NSRange(location: 0, length: 4))
+        self.editor?.setSelectedRange(NSRange(location: 2, length: 0))
+        bar.show(query: "make", caseSensitive: false, focus: true)
+        XCTAssertEqual(self.editor?.selectedRange(), NSRange(location: 0, length: 4), "⌘F again selects all")
     }
 
     /// Return 下一个，Shift-Return 上一个，Esc 关；按钮一样。查找栏自己不收起，等 FIND_HIDE。
