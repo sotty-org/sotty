@@ -1018,8 +1018,8 @@ mod tests {
                 missed: Some(Missed::Unknown)
             })
         );
-        let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
-        assert_eq!(n, 300);
+        let rows: Vec<u64> = rows_of(&r).into_iter().flat_map(|(_, rows)| rows).collect();
+        assert_eq!(rows, (0..300).collect::<Vec<u64>>(), "the oldest 300 rows");
     }
 
     /// 增量重扫：布局没变就只扫 `row` 以后的；布局变了（resize）退成整个重扫。
