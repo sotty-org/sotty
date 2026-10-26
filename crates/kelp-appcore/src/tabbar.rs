@@ -409,9 +409,9 @@ pub fn layout_for_rows(chrome: &Chrome, rows: Option<&[Row]>, count: usize, scro
     };
     l.toggle = toggle;
     l.plus = plus;
-    // 分组按钮只在侧栏展开、停稳时有：滑动时开关和加号要停在折叠时的位置，它没有地方停；折叠
-    // 时侧栏不画，它也不能还点得到。
-    if side.collapsed || side.parked.is_some() {
+    // 分组按钮只在侧栏展开、停稳时有：滑动时开关和加号要停在折叠时的位置，它没有地方停。折叠
+    // 时侧栏宽 0（`chrome::layout`），节标题那一行放不下它，本来就没有。
+    if side.parked.is_some() {
         l.group.w = 0.0;
     }
     l
