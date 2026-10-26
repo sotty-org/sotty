@@ -2285,6 +2285,24 @@ fn the_zoom_button_zooms_the_pane_it_is_on() {
     assert_eq!(h.app.active_layout(WIN).rect_of(a.pane), Some(ra));
 }
 
+/// 在 a 的放大按钮上按下，挪到 b 的同一个按钮上松手：不算点，哪个都不放大。
+#[test]
+#[cfg(target_os = "macos")]
+fn releasing_on_another_panes_button_is_not_a_click() {
+    let (mut h, a, b, ra, rb) = stacked_panes();
+    let left = Some(kelp_core::MouseButton::Left);
+    let (x, y) = button_at(ra, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, Some(1));
+    let (x, y) = button_at(rb, Part::Zoom);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.render(WIN);
+    assert_eq!(ws_mut(&mut h.app).handle, Some((b.pane, Some(Part::Zoom))));
+    h.app.mouse_button(WIN, left, false, Some(1));
+    assert!(!h.app.panes.tree(a.tab).unwrap().zoomed());
+    assert_eq!(h.app.panes.focused_id(a.tab), Some(b.pane));
+}
+
 /// 关闭按钮关被点的 pane，不是焦点 pane；放大着时也能关。
 #[test]
 #[cfg(target_os = "macos")]

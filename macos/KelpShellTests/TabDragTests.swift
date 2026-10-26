@@ -108,7 +108,7 @@ final class TabDragTests: XCTestCase {
     /// 开会话时拖动图像放在哪（Drop.swift 的"拖动图像的锚点"）：拖 tab 时指针在图像里的比例位置和它在
     /// 被拖的 tab 里的一样，缩略图、标题图都是；拖 pane 时指针在图像顶边中间。开了会话记下图像和锚点，
     /// 会话结束时清掉。tab 和 pane 的会话取消时图像都不滑回起点（kelp.h）。pane 只用拖动开会话，按下
-    /// 不开。会话换成记录的（DragSeams），窗口不显示。
+    /// 不开；别的窗口的拖动也不开。会话换成记录的（DragSeams），窗口不显示。
     func testDragImagesKeepThePointerWhereItGrabbed() throws {
         let seams = DragSeams()
         defer { seams.restore() }
@@ -116,12 +116,12 @@ final class TabDragTests: XCTestCase {
         defer { controller.detach() }
         let view = controller.view
         let pointer = NSPoint(x: 100, y: 200)
-        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+        func event(_ type: NSEvent.EventType, in window: NSWindow? = nil) throws -> NSEvent {
             try XCTUnwrap(
                 NSEvent.mouseEvent(
                     with: type, location: view.convert(pointer, to: nil), modifierFlags: [], timestamp: 0,
-                    windowNumber: controller.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
-                    pressure: 1))
+                    windowNumber: (window ?? controller.window).windowNumber, context: nil, eventNumber: 0,
+                    clickCount: 1, pressure: 1))
         }
         let pixels = [UInt8](repeating: 255, count: 400 * 4 * 300)
         let thumb = try XCTUnwrap(
@@ -163,6 +163,16 @@ final class TabDragTests: XCTestCase {
         controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
         XCTAssertEqual(seams.sessions.count, 3, "a press does not start a pane session")
         XCTAssertNil(controller.dragImage)
+
+        let other = TerminalWindowController(contentSize: NSSize(width: 400, height: 300), runtime: nil)
+        defer { other.detach() }
+        seams.current = try event(.leftMouseDragged, in: other.window)
+        XCTAssertTrue(seams.current?.window === other.window)
+        controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
+        controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t", thumb: thumb))
+        XCTAssertEqual(seams.sessions.count, 3, "another window's drag starts no session")
+        XCTAssertNil(controller.dragImage)
+        XCTAssertNil(controller.draggedTab)
         XCTAssertEqual(seams.opened, 0)
     }
 

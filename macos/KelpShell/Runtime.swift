@@ -418,17 +418,18 @@ extension Runtime: MenuCommands {
         }
     }
 
-    func validate(_ id: UInt32) -> (enabled: Bool, title: String?) {
-        guard let app else { return (false, nil) }
+    func validate(_ id: UInt32) -> (enabled: Bool, title: String?, checked: Bool) {
+        guard let app else { return (false, nil, false) }
         var title = kelp_string_s(ptr: nil, len: 0)
+        var checked = false
         let enabled: Bool
         if let handle = keyTerminal()?.handle {
-            enabled = kelp_window_validate_command(handle, id, &title, nil)
+            enabled = kelp_window_validate_command(handle, id, &title, &checked)
         } else {
-            enabled = kelp_app_validate_command(app, id, false, &title, nil)
+            enabled = kelp_app_validate_command(app, id, false, &title, &checked)
         }
         // 借用的，只到下一次调 kelp_* 之前有效：当场拷下来，不 kelp_string_free。
-        return (enabled, title.ptr == nil ? nil : Clipboard.string(title))
+        return (enabled, title.ptr == nil ? nil : Clipboard.string(title), checked)
     }
 }
 

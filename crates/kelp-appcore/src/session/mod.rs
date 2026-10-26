@@ -28,7 +28,7 @@ use log::{debug, error, info, warn};
 use kelp_core::{Appearance, ViewPoint};
 use kelp_render::theme::{Theme, UiColors};
 use kelp_render::ui::{Rect, UiList};
-use kelp_render::{FontConfig, FrameOutcome, GpuContext, Preedit, Renderer, SkipReason};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, Layer, Preedit, Renderer, SkipReason};
 
 #[cfg(unix)]
 use crate::bin_dir;
@@ -400,6 +400,15 @@ struct View {
     /// 要画一帧（[`Session::redraw`]）。不排进效果队列：一轮里可能请求很多次，前端派发完
     /// 取一次（[`Session::take_frames_wanted`]）。
     frame_wanted: Cell<bool>,
+    /// 这一帧要画哪几层（有 chrome 层时，kelp-render.md §7.8）。一轮里的请求合起来；直接设
+    /// `frame_wanted` 的（失败帧重试）没记，按两层都要画。
+    layers_wanted: Cell<Layers>,
+    /// tab 栏画到的范围（[`tabbar::canvas`]），和 tab_ui 一起算，chrome 层摆在这里。
+    chrome_rect: Rect,
+    /// chrome 层上次画出来的 tab_ui（[`UiList::revision`]），变了就要重画 chrome 层。
+    chrome_drawn: Option<(u64, u64)>,
+    /// 网格层、chrome 层各画了几帧（测试看）。
+    painted: [u32; 2],
     /// 拿着唤醒闸的 pane（[`Session::hold_wakeup`]）：它们的输出这个窗口下一帧一起画，画之前
     /// 不再唤醒。
     held: Vec<PaneId>,
@@ -1563,11 +1572,45 @@ impl View {
 
     /// 要画一帧（[`Session::redraw`]）：被遮挡、GPU 设备丢了时不画。返回要没要。
     fn request_frame(&self) -> bool {
+        self.request_layers(Layers::BOTH)
+    }
+
+    /// 同 [`View::request_frame`]，只要 `layers` 这几层（[`Session::redraw_layer`]）。
+    fn request_layers(&self, layers: Layers) -> bool {
         let wanted = !self.occluded && !self.gpu.lost();
         if wanted {
             self.frame_wanted.set(true);
+            self.layers_wanted.set(self.layers_wanted.get().or(layers));
         }
         wanted
+    }
+}
+
+/// 一帧要重画哪几层。没有 chrome 层时只看要不要画。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Layers {
+    grid: bool,
+    chrome: bool,
+}
+
+impl Layers {
+    const BOTH: Layers = Layers {
+        grid: true,
+        chrome: true,
+    };
+
+    fn of(layer: Layer) -> Layers {
+        Layers {
+            grid: layer == Layer::Grid,
+            chrome: layer == Layer::Chrome,
+        }
+    }
+
+    fn or(self, other: Layers) -> Layers {
+        Layers {
+            grid: self.grid || other.grid,
+            chrome: self.chrome || other.chrome,
+        }
     }
 }
 
