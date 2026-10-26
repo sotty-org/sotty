@@ -675,14 +675,16 @@ ui.text(origin /* 基线左端 */, "zsh — ~/项目", &TextStyle { font: UiFont
 ui.push_clip(rect); /* ... */ ui.pop_clip();
 ui.hairline(rect, color);                          // 恰好 1 物理像素宽的分隔线
 ui.icon(rect, Icon::Close, color);                 // Close、Plus、Chevron、Dot、Warning（三角加叹号）、Check（勾，看过的 done）、
-                                                   // Expand / Collapse（右上左下两个朝外 / 朝里的斜箭头，pane 放大和还原）
+                                                   // Expand / Collapse（右上左下两个朝外 / 朝里的斜箭头，pane 放大和还原）、
+                                                   // ChevronRight（Chevron 转 -90°，收起的组）、Hand（举起的手，Needs Attention 组标题）
 let anim = ui.animated();                          // 动画区：单独的子列表
 anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时钟推进，见下
 ```
 
 - 坐标一律用逻辑像素，渲染器负责乘 scale。**rect 的四条边都对齐到物理像素**（四舍五入），所以相邻的 rect 不会出现缝或重叠；要精确 1 物理像素的线用 `hairline`（kelp-aa 的要求：2x 屏上 0.5 逻辑像素靠对齐规则不可靠）。
 - **动画区**：转圈这类随时间变化的元素放进 `ui.animated()`。app 只放一次，不用每帧重建；渲染器按时钟算相位，只重建这个子列表，tab 栏其余部分复用 GPU 数据。spinner 按 8 fps 推进（与 kelp-app.md §6.4 一致），`renderer.next_wakeup()` 返回下一次需要重画的时间，app 用 `ControlFlow::WaitUntil` 等它。动画区为空时返回 None。**契约**：已经过去的时间也照常返回（deadline 按帧开始时间算，app 读到时往往已经过去，这时应当立刻重画）；只有窗口被遮挡、app 调用了 `renderer.set_occluded(true)` 期间返回 None，防止空转。为了让 golden 测试结果确定，时钟可以由调用方传入：`renderer.begin_frame_at(now)`。
-- **文字测量**：`renderer.measure_text(text, &style, layout) -> TextMetrics { width, ascent, descent, truncated }`，不需要 Frame，可以随时调用。带 `max_width` 和 `Ellipsis` 时返回截断后实际画出的宽度，app 据此放关闭按钮、算点击区域（命中测试归 app）。`ui.text(...)` 也返回同样的 `TextMetrics`。
+- **文字测量**：`renderer.measure_text(text, &style, layout) -> TextMetrics { width, ascent, descent, truncated }`，不需要 Frame，可以随时调用。带 `max_width` 和 `Ellipsis` 时返回截断后实际画出的宽度，app 据此放关闭按钮、算点击区域（命中测试归 app）。`ui.text(...)` 也返回同样的 `TextMetrics`。只拿到 `&mut UiList` 的画图函数用 `ui.measure(text, &style, layout)`：只量不画，结果和接着调 `ui.text` 一样，靠右对齐时先量宽度再定 x。
+- **举起的手**（`Icon::Hand`，2026-10-26，侧栏分组 §3）：线条画，形状照示意页 groups.html 第 2 节用户选的那只，在 12×12 的格子里由四根手指（竖线加半圆指尖）、两段三次曲线（小指外缘弯到手腕）和拇指（斜线、圆弧指尖、折回食指根部）组成，shader 里按 SDF 画。线宽是别的图标的 0.7 倍（12 pt 下 1.05 pt，和示意页一样），手指 1.5 格宽，线再粗指缝就没了。2x 下四根手指分得开；1x 下一根手指 1.5 px，指缝不到半个像素，手指糊成一块带条纹的，轮廓和拇指还看得出。测试：`tests/it/ui.rs` 的 golden（`group_icons_1x.png`、`group_icons_2x.png`），另外断言指尖在上、拇指在左下、手掌中间是空的、2x 下手指分开、左右不对称（出错的三角是对称的，不撞形）；`ChevronRight` 逐像素等于 `Chevron` 转 90°。
 - **字体**：第一版只有 `UiFont::System`（系统 UI 字体）和 `UiFont::Mono`（网格字体）。用 CoreText `CTLine` 排版，回退由 CoreText 处理。硬性要求：tab 标题里的中文目录名、Claude 设进标题的 `✳` 和盲文 spinner（U+2800 段）都要正确显示，要有离屏 golden 测试。
 - **agent 状态的标记**由 app 用图元组合（对应关系在 kelp-app.md §6.4），渲染器只提供图元。最终视觉由用户定。No sparkles。
 

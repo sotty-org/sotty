@@ -2353,6 +2353,78 @@ mod tests {
         assert_eq!((r.anim_deadline, r.backoff.until), (None, None));
     }
 
+    /// 有 chrome 层时，跳过的帧只清自己那一层的 deadline 和退避时间，另一层的留着。两种先后都试
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn skipped_frames_after_device_loss_clear_only_their_layer() {
+        use crate::gpu::GpuErrorPolicy;
+        use crate::ui::{Icon, Rect, Rgba, UiList};
+        // [(网格层 spinner, 网格层退避), (chrome 层 spinner, chrome 层退避)] 有没有设
+        let times = |r: &Renderer| {
+            let c = r.chrome.as_ref().unwrap();
+            [
+                (r.anim_deadline.is_some(), r.backoff.until.is_some()),
+                (c.anim_deadline.is_some(), c.backoff.until.is_some()),
+            ]
+        };
+        for first in [Layer::Chrome, Layer::Grid] {
+            let ctx = GpuContext::with_policy(GpuErrorPolicy::Log).unwrap();
+            let mut r = Renderer::new_offscreen(
+                ctx.clone(),
+                (64, 64),
+                2.0,
+                RenderConfig::default(),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            r.add_chrome_layer().unwrap();
+            r.set_chrome_rect(Rect::new(0.0, 0.0, 20.0, 32.0));
+            let mut ui = UiList::new(r.text_measurer());
+            ui.animated().icon(
+                Rect::new(0.0, 0.0, 12.0, 12.0),
+                Icon::Spinner,
+                Rgba::rgb(80, 160, 255),
+            );
+            for layer in [Layer::Grid, Layer::Chrome] {
+                let mut f = r.begin_frame_on(layer);
+                f.ui(&mut ui);
+                assert!(matches!(f.present(), FrameOutcome::Presented(_)));
+            }
+            let t = Some(Instant::now());
+            r.backoff.until = t;
+            r.chrome.as_mut().unwrap().backoff.until = t;
+            assert_eq!(times(&r), [(true, true); 2]);
+            ctx.device.destroy();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ctx.health.is_lost() {
+                assert!(Instant::now() < deadline, "10 秒内没有收到设备丢失");
+                let _ = ctx.device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_millis(100)),
+                });
+            }
+            let second = match first {
+                Layer::Chrome => Layer::Grid,
+                Layer::Grid => Layer::Chrome,
+            };
+            for (layer, want) in [(first, 1), (second, 2)] {
+                let mut f = r.begin_frame_on(layer);
+                f.ui(&mut ui);
+                assert!(matches!(
+                    f.present(),
+                    FrameOutcome::Skipped(SkipReason::DeviceLost)
+                ));
+                let cleared = times(&r).iter().filter(|t| **t == (false, false)).count();
+                let mine = times(&r)[(layer == Layer::Chrome) as usize];
+                assert_eq!(
+                    (mine, cleared),
+                    ((false, false), want),
+                    "先跳过 {first:?}，再 {layer:?}"
+                );
+            }
+        }
+    }
+
     /// 背景是主题背景的 pane 不记底色矩形（单 pane 的常见情况不为底色分配），程序改过背景的才记
     #[cfg(target_os = "macos")]
     #[test]

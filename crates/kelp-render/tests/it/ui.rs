@@ -713,6 +713,160 @@ fn collapse_arrow_tips_do_not_touch_at_1x_and_2x() {
     }
 }
 
+/// 一个图标的墨迹：和 tab 栏底色差得明显的像素，`[y][x]`
+fn icon_ink(w: usize, img: &[u8], [x0, y0, iw, ih]: [usize; 4]) -> Vec<Vec<bool>> {
+    let bg = RenderConfig::default().theme.ui.tab_bar_bg;
+    (0..ih)
+        .map(|y| {
+            (0..iw)
+                .map(|x| {
+                    let i = ((y0 + y) * w + x0 + x) * 4;
+                    [img[i], img[i + 1], img[i + 2]]
+                        .iter()
+                        .zip([bg.r, bg.g, bg.b])
+                        .any(|(a, b)| a.abs_diff(b) > 24)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 侧栏组标题的两个图标（举起的手、朝右的箭头）在 1x 和 2x 下都和参考图一致
+#[test]
+fn group_icons_match_the_golden_images_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, _) = icons_drawn(scale, &[Icon::Hand, Icon::ChevronRight]);
+        let name = format!("group_icons_{scale}x.png");
+        save_sized(&name, w, &img);
+        golden(&name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 朝右的箭头就是朝下的转 -90°：右箭头的 (x, y) 等于下箭头的 (n - 1 - y, x)
+#[test]
+fn chevron_right_is_the_chevron_turned_a_quarter_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Chevron, Icon::ChevronRight]);
+        let [down, right] = [rects[0], rects[1]];
+        let n = down[2];
+        let at = |[x0, y0, ..]: [usize; 4], x: usize, y: usize| {
+            let i = ((y0 + y) * w + x0 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let mut ink = 0;
+        for y in 0..n {
+            for x in 0..n {
+                let (a, b) = (at(right, x, y), at(down, n - 1 - y, x));
+                assert!(
+                    a.iter().zip(b).all(|(p, q)| p.abs_diff(q) <= 2),
+                    "{scale}x ({x}, {y})：右箭头 {a:?}，转过来的下箭头 {b:?}"
+                );
+                ink += icon_ink(w, &img, right)[y][x] as usize;
+            }
+        }
+        assert!(ink >= n, "{scale}x 右箭头几乎没画出来");
+        // 尖朝右：最右边那列墨迹在中间那一行附近
+        let cols = icon_ink(w, &img, right);
+        let last = (0..n).rev().find(|&x| (0..n).any(|y| cols[y][x])).unwrap();
+        let rows: Vec<usize> = (0..n).filter(|&y| cols[y][last]).collect();
+        assert!(
+            rows.iter().all(|&y| y.abs_diff(n / 2) <= n / 6 + 1),
+            "{scale}x 尖不在右边中间：第 {last} 列的墨迹在 {rows:?} 行"
+        );
+    }
+}
+
+/// 举起的手：指尖在上面，拇指在左下，是线条不是实心的一块，和出错的三角形状不一样（三角左右对称）
+#[test]
+fn hand_has_fingers_on_top_and_the_thumb_lower_left_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Hand, Icon::Warning]);
+        let (hand, warning) = (icon_ink(w, &img, rects[0]), icon_ink(w, &img, rects[1]));
+        let n = rects[0][2];
+        let pts: Vec<(usize, usize)> = (0..n)
+            .flat_map(|y| (0..n).map(move |x| (x, y)))
+            .filter(|&(x, y)| hand[y][x])
+            .collect();
+        assert!(pts.len() >= n * 2, "{scale}x 手几乎没画出来");
+        let top = pts.iter().map(|p| p.1).min().unwrap();
+        let left = pts.iter().map(|p| p.0).min().unwrap();
+        assert!(
+            top < n / 4,
+            "{scale}x 最上面的墨迹在第 {top} 行，指尖不够高"
+        );
+        // 最左边的墨迹是拇指，在下半截
+        let thumb: Vec<usize> = pts.iter().filter(|p| p.0 == left).map(|p| p.1).collect();
+        assert!(
+            thumb.iter().all(|&y| y >= n / 2),
+            "{scale}x 最左边的墨迹在 {thumb:?} 行，拇指不在左下"
+        );
+        // 2x 下指尖那几行看得出分开的手指：指缝不到 1 px，抗锯齿以后是灰的，按线条最亮处的 60%
+        // 算墨迹，最上面那根两边至少三段。1x 时一根手指 1.5 px 宽，糊在一起，不查
+        if scale == 2.0 {
+            let [x0, y0, ..] = rects[0];
+            let bg = RenderConfig::default().theme.ui.tab_bar_bg;
+            let diff = |x: usize, y: usize| {
+                let i = ((y0 + y) * w + x0 + x) * 4;
+                [img[i], img[i + 1], img[i + 2]]
+                    .iter()
+                    .zip([bg.r, bg.g, bg.b])
+                    .map(|(a, b)| a.abs_diff(b) as u32)
+                    .sum::<u32>()
+            };
+            let peak = (0..n * n).map(|i| diff(i % n, i / n)).max().unwrap();
+            let row = top + n / 4;
+            let strong: Vec<bool> = (0..n).map(|x| diff(x, row) * 10 >= peak * 6).collect();
+            let runs = (0..n)
+                .filter(|&x| strong[x] && (x == 0 || !strong[x - 1]))
+                .count();
+            assert!(
+                runs >= 3,
+                "第 {row} 行只有 {runs} 段墨迹，手指糊成一片：{strong:?}"
+            );
+        }
+        // 线条画：手掌中间（12 格里的 (6, 8)–(7, 9)，离每条线都有两格多）是空的
+        let k = n / 12;
+        for (x, y) in (6 * k..7 * k).flat_map(|x| (8 * k..9 * k).map(move |y| (x, y))) {
+            assert!(!hand[y][x], "{scale}x 手掌中间 ({x}, {y}) 有墨迹，像实心的");
+        }
+        // 和出错的三角不撞形：三角左右对称，手不对称（拇指只在左边）。
+        // 按图标中心镜像以后对不上的墨迹：手至少占八分之一，三角不到十分之一
+        let lopsided = |ink: &Vec<Vec<bool>>| {
+            let all = ink.iter().flatten().filter(|&&v| v).count();
+            let off = (0..n)
+                .flat_map(|y| (0..n).map(move |x| (x, y)))
+                .filter(|&(x, y)| ink[y][x] && !ink[y][n - 1 - x])
+                .count();
+            (off, all)
+        };
+        let (off, all) = lopsided(&hand);
+        assert!(off * 8 >= all, "{scale}x 手镜像以后只有 {off}/{all} 对不上");
+        let (off, all) = lopsided(&warning);
+        assert!(off * 10 < all, "{scale}x 三角镜像以后有 {off}/{all} 对不上");
+    }
+}
+
+/// `measure` 只量不画：和 `text` 返回一样的尺寸，列表里不多出命令
+#[test]
+fn measure_returns_what_text_would_and_draws_nothing() {
+    let r = renderer();
+    let st = style(UiFont::System, Weight::Medium);
+    let mut ui = UiList::new(r.text_measurer());
+    for layout in [
+        TextLayout::default(),
+        TextLayout {
+            max_width: Some(40.0),
+            overflow: Overflow::Ellipsis,
+        },
+    ] {
+        let m = ui.measure("Needs Attention 12", &st, layout);
+        assert!(ui.is_empty(), "measure 往列表里加了命令");
+        assert!(m.width > 0.0);
+        assert_eq!(m, ui.text([0.0, 20.0], "Needs Attention 12", &st, layout));
+        ui.clear();
+    }
+}
+
 fn save_sized(name: &str, w: usize, img: &[u8]) {
     let Some(dir) = std::env::var_os("KELP_SCREENSHOT_DIR") else {
         return;
