@@ -32,7 +32,7 @@ pub use snapshot::{
     Viewport,
 };
 pub use terminal::{
-    ClearOutcome, ClipboardPolicy, GridSize, HitInfo, Hyperlink, Identity, MAX_COLS, MAX_ROWS,
-    Modes, MouseTracking, SelectOp, SelectionKind, SemanticZone, TermConfig, TerminalCore,
-    TextCluster, ViewportScroll, new_terminal_id,
+    ClearOutcome, ClipboardPolicy, CompressStep, GridSize, HitInfo, Hyperlink, Identity, MAX_COLS,
+    MAX_ROWS, Modes, MouseTracking, SelectOp, SelectionKind, SemanticZone, TermConfig,
+    TerminalCore, TextCluster, ViewportScroll, new_terminal_id,
 };

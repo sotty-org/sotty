@@ -94,7 +94,7 @@ impl<T> FairMutex<T> {
     }
 
     /// Lock the mutex.
-    // Kelp: the three locking methods return a counting Guard.
+    // Kelp: the locking methods return a counting Guard.
     pub fn lock(&self) -> Guard<'_, T> {
         // Must bind to a temporary or the lock will be freed before going
         // into data.lock().
@@ -109,6 +109,12 @@ impl<T> FairMutex<T> {
 
     /// Unfairly try to lock the mutex.
     pub fn try_lock_unfair(&self) -> Option<Guard<'_, T>> {
+        self.data.try_lock().map(Guard::new)
+    }
+
+    /// Kelp: 公平地试着加锁：有人占着 lease（正在用或者排着队）就不加，不插到它前面。
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        let _next = self.next.try_lock()?;
         self.data.try_lock().map(Guard::new)
     }
 }
@@ -139,6 +145,24 @@ mod tests {
         // lease 不是数据锁。
         let _lease = a.lease();
         assert_eq!(held_here(), 0);
+    }
+
+    /// Kelp: 有人占着 lease 或者数据锁时 `try_lock` 都拿不到；拿到以后 lease 已经放了，和 `lock`
+    /// 一样，别人可以接着排队。
+    #[test]
+    fn try_lock_yields_to_a_lease() {
+        let m = FairMutex::new(());
+        let lease = m.lease();
+        assert!(m.try_lock().is_none());
+        assert_eq!(held_here(), 0);
+        drop(lease);
+        let g = m.lock_unfair();
+        assert!(m.try_lock().is_none());
+        drop(g);
+        let g = m.try_lock().unwrap();
+        assert_eq!(held_here(), 1);
+        assert!(m.next.try_lock().is_some());
+        drop(g);
     }
 
     /// 别的线程拿着锁不算在这个线程上。

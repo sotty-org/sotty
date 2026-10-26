@@ -134,6 +134,17 @@ pub enum ClearOutcome {
     ClearedAtPrompt,
 }
 
+/// [`TerminalCore::compress_step`] 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressStep {
+    /// 压了一页，可能还有能压的。
+    Pending,
+    /// 没有能压的页了。
+    Complete,
+    /// 内核不压 scrollback。
+    Unsupported,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionKind {
     Char,
@@ -318,6 +329,18 @@ pub trait TerminalCore: Send {
         None
     }
     fn title(&self) -> &str;
+
+    /// scrollback 压缩的活动计数：页结构和视口变了就加（换页、修剪、resize、清 scrollback、解开压着的页、
+    /// 视口移动），只改活动区格子的输出不算，`compress_step` 本身也不算。宿主看到它变了，就把空闲计时
+    /// 重新开始。不压 scrollback 的内核一直返回 0。
+    fn compression_activity(&self) -> u64 {
+        0
+    }
+    /// 空闲时由宿主（PTY 线程）持锁调用，每次最多压一页冷的历史，持锁时间按一页算。返回 `Pending` 时
+    /// 宿主放锁以后接着调。
+    fn compress_step(&mut self) -> CompressStep {
+        CompressStep::Unsupported
+    }
 }
 
 #[cfg(test)]
