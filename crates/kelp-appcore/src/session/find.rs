@@ -252,7 +252,7 @@ impl Session {
         // 上次画出来的视口：用户看到的那一屏。
         let rows = u64::from(pane.size().rows.max(1));
         let bottom = pane.snapshot().viewport.top + rows - 1;
-        let (id, latest, scan, limit) = ws.find.begin(full, bottom);
+        let (id, latest, scan, limit, kept) = ws.find.begin(full, bottom);
         let job = Job {
             id,
             latest,
@@ -261,6 +261,7 @@ impl Session {
             case_sensitive: ws.find.case_sensitive,
             scan,
             limit,
+            kept,
         };
         let tx = self.main_tx.clone();
         self.find_worker.start(job, move |job, reply| {

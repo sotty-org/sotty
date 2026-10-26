@@ -64,6 +64,9 @@ pub struct Job {
     pub scan: Scan,
     /// 最多再找多少处（[`MAX_MATCHES`] 减去留下来的）。
     pub limit: usize,
+    /// `limit` 里算作留下来的旧匹配的起点行，排好的。扫的时候才知道哪些修剪掉了（比 `space.first`
+    /// 小），退成整个重扫时全部作废：作废的让回给 `limit`。
+    pub kept: Vec<u64>,
 }
 
 impl Job {
@@ -85,10 +88,30 @@ pub enum Reply {
     },
     /// 一块的结果，按位置排好；块和块不重叠。`up`：往上扫那一段的，离视口近的块先到。
     Chunk { up: bool, matches: Vec<SearchMatch> },
-    /// 扫完了。`capped`：到了上限，没扫完就停了。
-    End { capped: bool },
+    /// 扫完了。`missed`：到了上限，有没交回的匹配（没扫到的、扫到了截掉的），在哪边。
+    End { missed: Option<Missed> },
     /// 内核不支持搜索，或者查询串什么都不匹配（空的、太长的）。
     Nothing,
+}
+
+/// 到了上限时没交回的匹配在哪边。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missed {
+    /// 起点都在这一行或更早：离视口远的旧的那头。最老一行修剪到它下面以后就都没了。
+    Above(u64),
+    /// 新的那头也有，说不清在哪里。
+    Unknown,
+}
+
+impl Missed {
+    /// 和之前记下的合起来：都在某一行和它上面时取更靠下的那一行，否则说不清。
+    fn join(before: Option<Missed>, now: Missed) -> Missed {
+        match (before, now) {
+            (None, m) => m,
+            (Some(Missed::Above(a)), Missed::Above(b)) => Missed::Above(a.max(b)),
+            _ => Missed::Unknown,
+        }
+    }
 }
 
 /// 在调用线程上把 `job` 扫完，结果交给 `send`。后台线程调它；测试里直接调。
@@ -110,26 +133,45 @@ pub fn run(job: &Job, mut send: impl FnMut(Reply)) {
             Scan::From { bottom, .. } => (true, space.first, bottom),
         };
         send(Reply::Begin { space, full, from });
+        let dropped = if full {
+            job.kept.len()
+        } else {
+            job.kept.partition_point(|&row| row < space.first)
+        };
+        let limit = job.limit + dropped;
         let plan = if full {
             plan_full(&space, bottom)
         } else {
             chunks_down(from..space.end)
         };
         let mut found = 0;
+        // 交回的最老一处在哪一行：往上的块从新往旧到，最后交回的那块的第一处。
+        let mut oldest = None;
+        // 有没交回的匹配：在哪边。
+        let mut missed = None;
         for (rows, up) in plan {
+            // 名额用完以后剩下的块只探还有没有匹配，不交回。比交回的都旧的（往上的块）有了就在那
+            // 最老一处上面，已经记下了就不用再探；说不清在哪了，什么都不用再探。
+            let probing = found >= limit;
+            if probing && (missed == Some(Missed::Unknown) || (up && missed.is_some())) {
+                continue;
+            }
             let mut out = Vec::new();
             let mut start = rows.start;
             loop {
                 if job.cancelled() {
                     return;
                 }
-                // 内核在一块里从旧往新扫。往下的块凑够了就停，留下的正是离视口近的旧的那头；往上的块
-                // 离视口近的是新的那头，要扫完整块，多出来的由 [`FindState::reply`] 从旧的那头截掉。
-                let per_call = if up {
+                // 内核在一块里从旧往新扫。往下的块比名额多要一处，凑够了就停：留下的正是离视口近的
+                // 旧的那头，多出来的那处说明还有没交回的。往上的块离视口近的是新的那头，要扫完整块，
+                // 扫完再从旧的那头截掉超出名额的。
+                let per_call = if probing {
+                    1
+                } else if up {
                     PER_CALL
                 } else {
                     PER_CALL
-                        .min(job.limit.saturating_sub(found + out.len()))
+                        .min((limit + 1).saturating_sub(found + out.len()))
                         .max(1)
                 };
                 let outcome =
@@ -146,23 +188,38 @@ pub fn run(job: &Job, mut send: impl FnMut(Reply)) {
                     }
                     FindOutcome::Done { next: None } => break,
                     FindOutcome::Done { next: Some(next) } => {
-                        if !up && found + out.len() >= job.limit {
+                        if (probing || !up) && found + out.len() > limit {
                             break;
                         }
                         start = next;
                     }
                 }
             }
+            if found + out.len() > limit {
+                // 超出名额的不交回（满屏都是匹配时往上的一块有几千处，主线程用不上），记下在哪边：往上
+                // 的块截掉的、探到的都比交回的旧。
+                let over = found + out.len() - limit;
+                let m = if up {
+                    out.drain(..over);
+                    out.first()
+                        .map(|m| m.start.row)
+                        .or(oldest)
+                        .map_or(Missed::Unknown, Missed::Above)
+                } else {
+                    out.truncate(out.len() - over);
+                    Missed::Unknown
+                };
+                missed = Some(Missed::join(missed, m));
+            }
             found += out.len();
-            if !out.is_empty() {
+            if let Some(first) = out.first() {
+                if up {
+                    oldest = Some(first.start.row);
+                }
                 send(Reply::Chunk { up, matches: out });
             }
-            if found >= job.limit {
-                send(Reply::End { capped: true });
-                return;
-            }
         }
-        send(Reply::End { capped: false });
+        send(Reply::End { missed });
         return;
     }
 }
@@ -298,7 +355,8 @@ pub struct FindState {
     next_job: u64,
     latest: Arc<AtomicU64>,
     searching: bool,
-    capped: bool,
+    /// 到了上限时没交回的匹配在哪边（[`FindState::capped`]）。
+    missed: Option<Missed>,
     stepped: bool,
     /// 有新输出还没重扫（任务在飞时攒着，扫完再起一次）。
     dirty: bool,
@@ -333,7 +391,7 @@ impl Default for FindState {
             // 0 不是任何任务的编号。
             latest: Arc::new(AtomicU64::new(0)),
             searching: false,
-            capped: false,
+            missed: None,
             stepped: false,
             dirty: false,
             sent: None,
@@ -389,8 +447,13 @@ impl FindState {
     }
 
     /// 起一次新任务：分配编号，换掉在飞的（它在下一块之前停）。`full` 为 true 时丢掉所有匹配，
-    /// 从视口最后一行 `bottom` 起整个重扫。返回任务编号、扫哪里、还能找多少处。
-    pub fn begin(&mut self, full: bool, bottom: u64) -> (u64, Arc<AtomicU64>, Scan, usize) {
+    /// 从视口最后一行 `bottom` 起整个重扫。返回任务编号、扫哪里、还能找多少处、算作留下来的旧匹配
+    /// 的起点行（[`Job::kept`]）。
+    pub fn begin(
+        &mut self,
+        full: bool,
+        bottom: u64,
+    ) -> (u64, Arc<AtomicU64>, Scan, usize, Vec<u64>) {
         let id = self.next_job;
         self.next_job += 1;
         self.latest.store(id, Ordering::Relaxed);
@@ -409,18 +472,25 @@ impl FindState {
         // 只有整个重扫算"还在扫"：增量重扫一直有输出时一直在发生，不能让 "+" 跟着闪。
         self.searching = matches!(scan, Scan::Full { .. });
         // 还能找多少处按扫完会留下的旧匹配算：增量重扫换进来时，起点在 `row` 以后的旧匹配会丢掉。
-        let kept = match scan {
+        // 修剪掉的要扫的时候才知道（[`Job::kept`]）。
+        let kept: Vec<u64> = match scan {
             Scan::Full { .. } => {
                 self.clear_matches();
-                0
+                Vec::new()
             }
-            Scan::From { row, .. } => self.matches.partition_point(|m| m.start.row < row),
+            Scan::From { row, .. } => self
+                .matches
+                .iter()
+                .map(|m| m.start.row)
+                .take_while(|&r| r < row)
+                .collect(),
         };
         (
             id,
             self.latest.clone(),
             scan,
-            MAX_MATCHES.saturating_sub(kept),
+            MAX_MATCHES.saturating_sub(kept.len()),
+            kept,
         )
     }
 
@@ -454,7 +524,7 @@ impl FindState {
         self.anchor = None;
         self.layout = None;
         self.live_from = None;
-        self.capped = false;
+        self.missed = None;
         self.incremental = false;
         self.staged = None;
     }
@@ -490,7 +560,7 @@ impl FindState {
                     self.matches.clear();
                     self.current = None;
                     self.anchor = None;
-                    self.capped = false;
+                    self.missed = None;
                     self.incremental = false;
                     self.searching = true;
                     self.staged = None;
@@ -516,11 +586,13 @@ impl FindState {
                 if matches.len() > room {
                     // 留下离视口近的：往上的块留新的那头，往下的块留旧的那头。
                     if up {
-                        matches.drain(..matches.len() - room);
+                        let cut = matches.len() - room;
+                        self.miss(Missed::Above(matches[cut - 1].start.row));
+                        matches.drain(..cut);
                     } else {
                         matches.truncate(room);
+                        self.miss(Missed::Unknown);
                     }
-                    self.capped = true;
                 }
                 let picks =
                     self.current.is_none() && self.anchor.is_none() && self.deferred.is_none();
@@ -536,13 +608,15 @@ impl FindState {
                     self.matches.splice(at..at, matches);
                 }
             }
-            Reply::End { capped } => {
+            Reply::End { missed } => {
                 self.job = None;
                 self.searching = false;
                 if let Some(staged) = self.staged.take() {
                     self.commit(staged);
                 }
-                self.capped |= capped || self.matches.len() >= MAX_MATCHES;
+                if let Some(missed) = missed {
+                    self.miss(missed);
+                }
                 if let Some(at) = self.anchor.take() {
                     self.current = self
                         .matches
@@ -594,7 +668,7 @@ impl FindState {
         if matches.len() > room {
             // 新的都在旧的下面：留旧的那头，离已有的近。
             matches.truncate(room);
-            self.capped = true;
+            self.miss(Missed::Unknown);
         }
         // 留下来的起点都 `< from`，新的都 `>= from`：接在后面还是排好的。
         self.matches.extend(matches);
@@ -681,6 +755,22 @@ impl FindState {
         self.layout
     }
 
+    /// 记下没交回的匹配在哪边，和之前记下的合起来。
+    fn miss(&mut self, missed: Missed) {
+        self.missed = Some(Missed::join(self.missed, missed));
+    }
+
+    /// 查找栏的计数带 "+"：到了上限，或者有没交回的匹配。没交回的只在修剪掉的行里时不算，
+    /// scrollback 满着时老匹配修剪光了就不再带。
+    fn capped(&self) -> bool {
+        self.matches.len() >= MAX_MATCHES
+            || match self.missed {
+                None => false,
+                Some(Missed::Above(row)) => row >= self.first,
+                Some(Missed::Unknown) => true,
+            }
+    }
+
     /// 现在的进度。
     pub fn status(&self) -> Status {
         let too_long = !self.query.is_empty() && too_long(&self.query, self.case_sensitive);
@@ -691,7 +781,7 @@ impl FindState {
                 .and_then(|c| self.matches.binary_search(&c).ok())
                 .map(|i| i as u32),
             searching: self.searching,
-            capped: self.capped,
+            capped: self.capped(),
             too_long,
             stepped: false,
         }
@@ -810,6 +900,7 @@ mod tests {
             case_sensitive: false,
             scan,
             limit,
+            kept: Vec::new(),
         }
     }
 
@@ -863,7 +954,7 @@ mod tests {
             "{:?}",
             r[0]
         );
-        assert_eq!(r.last(), Some(&Reply::End { capped: false }));
+        assert_eq!(r.last(), Some(&Reply::End { missed: None }));
         let chunks = rows_of(&r);
         let ups: Vec<_> = chunks.iter().take_while(|(up, _)| *up).collect();
         let downs: Vec<_> = chunks.iter().skip(ups.len()).collect();
@@ -883,21 +974,36 @@ mod tests {
         assert_eq!(all, want);
     }
 
-    /// 到了上限就停，报 capped。往下的块凑够了当场停，交回的不超过上限多少；往上的块要扫完整块
-    /// （离视口近的是新的那头，由 [`FindState::reply`] 截掉旧的），之后不再扫下一块。
+    /// 到了上限就停，报没交回的在哪边。往下的块多要一处，凑够了当场停，超出上限的不交回，没交回的
+    /// 说不清在哪；往上的块要扫完整块（离视口近的是新的那头），截掉旧的那头再交回，没交回的都在交回的
+    /// 最老一处那一行和它上面，更旧的块不再扫。视口下面没扫的行只探有没有，有就说不清在哪。
     #[test]
     fn a_scan_stops_at_the_limit() {
         let c = core(40, 10);
         lines(&c, 3000, |_| true);
-        let r = replies(&job(&c, "hit", Scan::Full { bottom: 2999 }, 300));
-        assert_eq!(r.last(), Some(&Reply::End { capped: true }));
+        let end = space(&c, "hit").end;
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, 300));
+        assert_eq!(
+            r.last(),
+            Some(&Reply::End {
+                missed: Some(Missed::Above(2700))
+            })
+        );
         let chunks = rows_of(&r);
         assert_eq!(chunks.len(), 1, "one upward chunk");
         let (up, rows) = &chunks[0];
         assert!(*up);
         assert_eq!(
-            (rows.len(), rows.last()),
-            (CHUNK_ROWS as usize, Some(&2999))
+            (rows.len(), rows.first(), rows.last()),
+            (300, Some(&2700), Some(&2999))
+        );
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: 2000 }, 300));
+        assert_eq!(
+            r.last(),
+            Some(&Reply::End {
+                missed: Some(Missed::Unknown)
+            }),
+            "rows below the viewport are not scanned"
         );
 
         let down = Scan::From {
@@ -906,9 +1012,14 @@ mod tests {
             bottom: 0,
         };
         let r = replies(&job(&c, "hit", down, 300));
-        assert_eq!(r.last(), Some(&Reply::End { capped: true }));
+        assert_eq!(
+            r.last(),
+            Some(&Reply::End {
+                missed: Some(Missed::Unknown)
+            })
+        );
         let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
-        assert!((300..300 + 40).contains(&n), "{n}");
+        assert_eq!(n, 300);
     }
 
     /// 增量重扫：布局没变就只扫 `row` 以后的；布局变了（resize）退成整个重扫。
@@ -947,6 +1058,48 @@ mod tests {
         );
         let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
         assert_eq!(n, 30);
+    }
+
+    /// 只让回修剪掉的名额：起点正好在最老一行上的旧匹配还在，照样占着。
+    #[test]
+    fn a_kept_match_on_the_oldest_row_keeps_its_place() {
+        let c = core(40, 10);
+        lines(&c, 50, |_| true);
+        let sp = space(&c, "hit");
+        let scan = Scan::From {
+            row: sp.first + 5,
+            layout: sp.layout,
+            bottom: sp.end - 1,
+        };
+        let mut j = job(&c, "hit", scan, 10);
+        j.kept = vec![sp.first; MAX_MATCHES - 10];
+        let r = replies(&j);
+        let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
+        assert_eq!(n, 10);
+        assert_eq!(
+            r.last(),
+            Some(&Reply::End {
+                missed: Some(Missed::Unknown)
+            })
+        );
+    }
+
+    /// 增量重扫退成整个重扫（布局变了）：旧匹配全部作废，算作留下来的名额都让回来。
+    #[test]
+    fn a_rescan_that_turns_full_gets_the_whole_limit() {
+        let c = core(40, 10);
+        lines(&c, 1500, |i| i % 2 == 0);
+        let sp = space(&c, "hit");
+        let scan = Scan::From {
+            row: sp.live_from,
+            layout: sp.layout + 1,
+            bottom: sp.end - 1,
+        };
+        let mut j = job(&c, "hit", scan, 10);
+        j.kept = (0..MAX_MATCHES as u64 - 10).collect();
+        let r = replies(&j);
+        assert!(matches!(r[0], Reply::Begin { full: true, .. }));
+        assert_eq!(r.last(), Some(&Reply::End { missed: None }), "all 750");
     }
 
     /// 被新任务换掉的任务在下一块之前停，不再交回结果。
@@ -1040,7 +1193,7 @@ mod tests {
                 matches: vec![at(55, 0, 3)],
             },
         );
-        f.reply(id, Reply::End { capped: false });
+        f.reply(id, Reply::End { missed: None });
         let s = f.status();
         assert_eq!((s.total, s.current, s.searching), (4, Some(2), false));
     }
@@ -1098,7 +1251,12 @@ mod tests {
                 matches: up,
             },
         );
-        f.reply(id, Reply::End { capped: true });
+        f.reply(
+            id,
+            Reply::End {
+                missed: Some(Missed::Unknown),
+            },
+        );
         let s = f.status();
         assert_eq!(s.total as usize, MAX_MATCHES);
         assert!(s.capped);
@@ -1121,7 +1279,7 @@ mod tests {
 
     /// 像 Session 那样起一次任务，在调用线程上用真内核扫完，结果交给 `f`。
     fn drive(f: &mut FindState, core: &SharedCore, full: bool, bottom: u64) {
-        let (id, latest, scan, limit) = f.begin(full, bottom);
+        let (id, latest, scan, limit, kept) = f.begin(full, bottom);
         let job = Job {
             id,
             latest,
@@ -1130,6 +1288,7 @@ mod tests {
             case_sensitive: f.case_sensitive,
             scan,
             limit,
+            kept,
         };
         run(&job, |r| {
             f.reply(id, r);
@@ -1175,6 +1334,213 @@ mod tests {
         assert_eq!(rows_kept(&f), (500, 1499, MAX_MATCHES));
     }
 
+    /// scrollback 满着、到了上限以后有新输出，把留着的最老几行修剪掉了：增量重扫能找多少处不算这些
+    /// 修剪掉的旧匹配，新行里的匹配都找得回来，和整个重扫的结果一样。没交回的老匹配都修剪光了，
+    /// 计数不再带 "+"。
+    #[test]
+    fn trimmed_matches_make_room_for_new_ones() {
+        // 留 2000 多行：修剪按页来，一次修剪掉的比留着的匹配少。
+        let c = core_with(40, 10, 512 << 10);
+        lines(&c, 5000, |_| true);
+        let mut f = open("hit");
+        drive(&mut f, &c, true, space(&c, "hit").end - 1);
+        assert!(f.status().capped);
+        let (oldest, ..) = rows_kept(&f);
+        // 没有匹配的新行，写到修剪掉留着的最老几行为止，最后几行有匹配。
+        while space(&c, "hit").first <= oldest {
+            lines(&c, 10, |_| false);
+        }
+        lines(&c, 5, |_| true);
+        let sp = space(&c, "hit");
+        f.output();
+        drive(&mut f, &c, false, sp.end - 1);
+
+        let mut fresh = open("hit");
+        drive(&mut fresh, &c, true, sp.end - 1);
+        assert!(
+            fresh.matches.len() < MAX_MATCHES,
+            "the premise: all of them fit"
+        );
+        assert_eq!(rows_kept(&f), rows_kept(&fresh));
+        assert_eq!(f.matches, fresh.matches);
+        assert!(!f.status().capped);
+    }
+
+    /// 没交回的在某一行和它上面：最老一行还是那一行时带 "+"，修剪过它才不带。主线程截掉往上块的
+    /// 旧的那头时也记下，和后台线程报的合起来，取更靠下的那一行。
+    #[test]
+    fn the_cap_clears_only_past_the_rows_left_out() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 100);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 90, 130),
+                full: true,
+                from: 0,
+            },
+        );
+        // 第 10、11 行的两处截掉，留下第 20–119 行的 1000 处。
+        let mut chunk = vec![at(10, 0, 1), at(11, 0, 1)];
+        chunk.extend((0..1000).map(|i| at(20 + i / 10, (i % 10) as u16 * 2, 1)));
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: chunk,
+            },
+        );
+        f.reply(
+            id,
+            Reply::End {
+                missed: Some(Missed::Above(5)),
+            },
+        );
+        assert_eq!(f.matches.len(), MAX_MATCHES);
+        // 增量重扫：第 90 行以后的丢掉，剩 700 处。
+        let rescan = |f: &mut FindState, first: u64, live_from: u64| {
+            f.output();
+            let (id, _, scan, ..) = f.begin(false, 100);
+            let Scan::From { row, .. } = scan else {
+                panic!("{scan:?}");
+            };
+            f.reply(
+                id,
+                Reply::Begin {
+                    space: sp(first, live_from, 130),
+                    full: false,
+                    from: row,
+                },
+            );
+            f.reply(id, Reply::End { missed: None });
+        };
+        rescan(&mut f, 11, 125);
+        assert_eq!(f.matches.len(), 700);
+        assert!(f.status().capped, "row 11 is still there");
+        rescan(&mut f, 12, 126);
+        assert_eq!(f.matches.len(), 700);
+        assert!(!f.status().capped, "trimmed past row 11");
+    }
+
+    /// 往上的一块正好凑满名额：更旧的块里还有匹配就记下在交回的最老一处上面，没有就不算有没交回的。
+    #[test]
+    fn a_chunk_that_just_fills_the_limit_looks_further_up() {
+        let c = core(40, 10);
+        lines(&c, 3000, |_| true);
+        let end = space(&c, "hit").end;
+        let first_chunk = |r: &[Reply]| rows_of(r)[0].1.len();
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, 10_000));
+        let n = first_chunk(&r);
+        assert!(n < 3000, "the premise: older chunks have matches");
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, n));
+        assert_eq!(first_chunk(&r), n);
+        let oldest = rows_of(&r)[0].1[0];
+        assert_eq!(
+            r.last(),
+            Some(&Reply::End {
+                missed: Some(Missed::Above(oldest))
+            })
+        );
+
+        let c = core(40, 10);
+        lines(&c, 3000, |i| i >= 2000);
+        let end = space(&c, "hit").end;
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, 1000));
+        assert_eq!(first_chunk(&r), 1000);
+        assert_eq!(r.last(), Some(&Reply::End { missed: None }));
+    }
+
+    /// 到了上限以后有新输出、新行里没有匹配：增量重扫把活动区原有的匹配找回来，正好凑满名额，不算
+    /// 有没交回的，没交回的照旧只在老的那头。
+    #[test]
+    fn refilling_the_room_exactly_misses_nothing_new() {
+        let c = core(40, 10);
+        lines(&c, 1500, |_| true);
+        let mut f = open("hit");
+        drive(&mut f, &c, true, space(&c, "hit").end - 1);
+        assert_eq!(f.missed, Some(Missed::Above(500)));
+        lines(&c, 3, |_| false);
+        f.output();
+        drive(&mut f, &c, false, space(&c, "hit").end - 1);
+        assert_eq!(rows_kept(&f), (500, 1499, MAX_MATCHES));
+        assert_eq!(f.missed, Some(Missed::Above(500)));
+    }
+
+    /// 和 Session 一样每次有输出都增量重扫：scrollback 满着、老匹配修剪光以后不再带 "+"，和同一时刻
+    /// 整个重扫的结果一样。
+    #[test]
+    fn rescanning_on_every_output_clears_the_cap() {
+        let c = core_with(40, 10, 512 << 10);
+        lines(&c, 5000, |_| true);
+        let mut f = open("hit");
+        drive(&mut f, &c, true, space(&c, "hit").end - 1);
+        let (oldest, ..) = rows_kept(&f);
+        let rescan = |f: &mut FindState| {
+            f.output();
+            drive(f, &c, false, space(&c, "hit").end - 1);
+        };
+        while space(&c, "hit").first <= oldest {
+            lines(&c, 10, |_| false);
+            rescan(&mut f);
+        }
+        lines(&c, 5, |_| true);
+        rescan(&mut f);
+
+        let mut fresh = open("hit");
+        drive(&mut fresh, &c, true, space(&c, "hit").end - 1);
+        assert_eq!(f.matches, fresh.matches);
+        assert!(!fresh.status().capped, "the premise");
+        assert!(!f.status().capped);
+    }
+
+    /// 增量重扫退成整个重扫（布局变了、扫到一半 Stale）只经过 `Begin`：之前记下的没交回的作废，
+    /// 按这次扫的重新算。
+    #[test]
+    fn a_rescan_turned_full_forgets_what_was_left_out() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 100);
+        let begin = |full| Reply::Begin {
+            space: sp(0, 90, 130),
+            full,
+            from: 0,
+        };
+        let ten = || Reply::Chunk {
+            up: true,
+            matches: (0..10).map(|i| at(10 + i, 0, 3)).collect(),
+        };
+        f.reply(id, begin(true));
+        f.reply(id, ten());
+        f.reply(
+            id,
+            Reply::End {
+                missed: Some(Missed::Unknown),
+            },
+        );
+        assert!(f.status().capped);
+        f.output();
+        let (id, ..) = f.begin(false, 100);
+        f.reply(id, begin(true));
+        f.reply(id, ten());
+        f.reply(id, Reply::End { missed: None });
+        assert!(!f.status().capped);
+    }
+
+    /// 到了上限以后活动区的匹配没了（清屏），总数掉到上限以下，可没交回的老匹配还没修剪掉：照样带
+    /// "+"。
+    #[test]
+    fn older_matches_left_out_keep_the_cap() {
+        let c = core(40, 10);
+        lines(&c, 1500, |_| true);
+        let mut f = open("hit");
+        drive(&mut f, &c, true, space(&c, "hit").end - 1);
+        assert_eq!(rows_kept(&f), (500, 1499, MAX_MATCHES));
+        write(&c, "\x1b[2J");
+        f.output();
+        drive(&mut f, &c, false, space(&c, "hit").end - 1);
+        assert!(f.matches.len() < MAX_MATCHES, "the premise: fewer kept");
+        assert!(f.status().capped, "rows 0-499 still have matches");
+    }
+
     /// 有新输出：丢掉起点在上次 live_from 以后的和修剪掉的；当前项被丢掉了，扫完取同一个位置或者
     /// 后面最近的，不滚过去。
     #[test]
@@ -1196,12 +1562,12 @@ mod tests {
                 matches: vec![at(2, 0, 3), at(20, 0, 3), at(42, 0, 3)],
             },
         );
-        f.reply(id, Reply::End { capped: false });
+        f.reply(id, Reply::End { missed: None });
         assert_eq!(f.current(), Some(at(42, 0, 3)));
 
         f.output();
         assert!(f.needs_rescan());
-        let (id, _, scan, _) = f.begin(false, 50);
+        let (id, _, scan, ..) = f.begin(false, 50);
         assert_eq!(
             scan,
             Scan::From {
@@ -1230,7 +1596,7 @@ mod tests {
         let during = f.status();
         assert_eq!((during.total, during.current), (3, Some(2)));
         assert!(!during.searching);
-        let a = f.reply(id, Reply::End { capped: false });
+        let a = f.reply(id, Reply::End { missed: None });
         assert!(!a.reveal);
         // 修剪掉的第 2 行、作废的第 42 行没了，换进 43、48 和 60；当前项取 42 后面最近的 43，不是
         // 新查询规则选的（视口最后一行往上最近的 48）。
@@ -1255,7 +1621,7 @@ mod tests {
                 from: 0,
             },
         );
-        f.reply(id, Reply::End { capped: false });
+        f.reply(id, Reply::End { missed: None });
         assert_eq!(f.current(), None);
         f.output();
         let (id, ..) = f.begin(false, 23);
@@ -1274,7 +1640,7 @@ mod tests {
                 matches: vec![at(1, 0, 3), at(20, 0, 3), at(23, 0, 3), at(30, 0, 3)],
             },
         );
-        let a = f.reply(id, Reply::End { capped: false });
+        let a = f.reply(id, Reply::End { missed: None });
         assert!(!a.reveal);
         assert_eq!(f.current(), Some(at(23, 0, 3)));
     }
@@ -1296,12 +1662,12 @@ mod tests {
             f.output();
             assert!(!f.needs_rescan(), "busy");
         }
-        let a = f.reply(id, Reply::End { capped: false });
+        let a = f.reply(id, Reply::End { missed: None });
         assert!(a.rescan);
-        let (id, _, scan, _) = f.begin(false, 50);
+        let (id, _, scan, ..) = f.begin(false, 50);
         assert!(matches!(scan, Scan::From { .. }));
         assert!(!f.needs_rescan());
-        let a = f.reply(id, Reply::End { capped: false });
+        let a = f.reply(id, Reply::End { missed: None });
         assert!(!a.rescan, "one rescan for all five");
     }
 
@@ -1325,7 +1691,7 @@ mod tests {
                 matches: vec![at(10, 0, 3), at(20, 0, 3)],
             },
         );
-        f.reply(id, Reply::End { capped: false });
+        f.reply(id, Reply::End { missed: None });
         assert!(f.take_status().is_some());
         assert_eq!(f.take_status(), None, "unchanged");
         assert_eq!(f.step(false), Some(at(10, 0, 3)), "wraps to the first");
@@ -1351,7 +1717,7 @@ mod tests {
                 matches: vec![at(10, 0, 3)],
             },
         );
-        one.reply(id, Reply::End { capped: false });
+        one.reply(id, Reply::End { missed: None });
         one.take_status();
         one.step(false);
         let s = one
@@ -1378,7 +1744,7 @@ mod tests {
                 },
             );
             f.reply(id, Reply::Chunk { up: true, matches });
-            f.reply(id, Reply::End { capped: false })
+            f.reply(id, Reply::End { missed: None })
         };
         let three = || vec![at(10, 0, 3), at(20, 0, 3), at(30, 0, 3)];
         let mut f = open("hit");
@@ -1451,7 +1817,7 @@ mod tests {
         );
         assert!(!a.reveal);
         assert_eq!(f.current(), None, "not before the end");
-        let a = f.reply(id, Reply::End { capped: false });
+        let a = f.reply(id, Reply::End { missed: None });
         assert!(a.reveal);
         assert_eq!(
             f.current(),
@@ -1631,6 +1997,66 @@ mod tests {
                     holds[holds.len() - 1],
                 );
             }
+        }
+    }
+
+    /// 测量（不在平时跑）：10 万行、每行都有匹配时，一块交回多少处，主线程处理一块
+    /// （[`FindState::reply`]，不拿内核的锁）要多久。"fox" 每行一处，"o" 每行四处。每种查询串整个
+    /// 扫 5 次，报每块的处数最大值、处理一块的 p50 和最大值。
+    /// `cargo test --release -p kelp-appcore --lib -- find::tests::measure_reply --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_reply_100k() {
+        const LINES: u64 = 100_000;
+        let c = core_with(80, 24, 64 << 20);
+        let mut text = String::new();
+        for i in 0..LINES {
+            text.push_str(&format!(
+                "{i:06} the quick brown fox jumps over the lazy dog\r\n"
+            ));
+        }
+        write(&c, &text);
+        let bottom = space(&c, "x").end - 1;
+        assert!(bottom - space(&c, "x").first >= LINES, "all rows kept");
+        for query in ["fox", "o"] {
+            let (mut sizes, mut times) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let mut f = open(query);
+                let (id, latest, scan, limit, kept) = f.begin(true, bottom);
+                let job = Job {
+                    id,
+                    latest,
+                    core: c.clone(),
+                    text: query.into(),
+                    case_sensitive: false,
+                    scan,
+                    limit,
+                    kept,
+                };
+                let mut out = Vec::new();
+                run(&job, |r| out.push(r));
+                for r in out {
+                    let n = match &r {
+                        Reply::Chunk { matches, .. } => Some(matches.len()),
+                        _ => None,
+                    };
+                    let t = Instant::now();
+                    f.reply(id, r);
+                    if let Some(n) = n {
+                        sizes.push(n);
+                        times.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                assert_eq!(f.matches.len(), MAX_MATCHES);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{query:>3}: {} chunks, largest {} matches; reply p50 {:.3} ms, max {:.3} ms",
+                sizes.len(),
+                sizes.iter().max().unwrap(),
+                times[times.len() / 2],
+                times[times.len() - 1],
+            );
         }
     }
 }
