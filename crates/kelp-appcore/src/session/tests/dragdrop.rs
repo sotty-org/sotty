@@ -552,7 +552,18 @@ fn a_zoomed_tab_takes_drops_only_on_its_strip() {
         h.app.windows.view(WIN2).unwrap().handle_drawn.is_some()
     };
     assert!(badge(&mut h));
+    let wanted = |h: &mut Offscreen| {
+        let mut v = Vec::new();
+        h.app.tick(Instant::now());
+        h.app.take_frames_wanted(&mut v);
+        v
+    };
+    wanted(&mut h);
     tear(&mut h, WIN, 0);
+    assert!(
+        wanted(&mut h).contains(&WIN2),
+        "the other window hides its cell"
+    );
     assert!(!badge(&mut h), "hidden during a drag session");
     let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
     assert_eq!(
@@ -565,6 +576,16 @@ fn a_zoomed_tab_takes_drops_only_on_its_strip() {
         h.app.drop_hover(WIN2, px(x, y), DropKind::Tab),
         Some(Slot(0))
     );
+    // 在 B 的 tab 条上停过又移开，再在 A 结束拖动：B 空闲着也自己要一帧，那一格回来。
+    h.app.drop_exit(WIN2);
+    assert!(!badge(&mut h));
+    wanted(&mut h);
+    h.app.drag_end(WIN);
+    assert!(
+        wanted(&mut h).contains(&WIN2),
+        "the cell comes back by itself"
+    );
+    assert!(badge(&mut h));
 }
 
 /// 分完放不下的边不算：并排两个 pane 的 tab 分不进窄窗口的左右两边（分完以后最小尺寸加起来超过
