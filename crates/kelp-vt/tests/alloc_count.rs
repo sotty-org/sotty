@@ -139,6 +139,12 @@ fn report_scrollback_allocs() {
 /// （行数组从空长回去 9 次，查数组 1 次），80×24 每 MB 180 次，400×120 每 MB 816 次。
 #[test]
 fn full_scrollback_does_not_allocate() {
+    // 全压模式（开 invariants、设 KELP_VT_COMPRESS_ALL）每次 advance 以后都把历史页压掉，压缩本来就要
+    // 分配编码缓冲，修剪掉的压着的页也不回 pool，"满了以后不分配"在这个模式下不成立。
+    if cfg!(feature = "invariants") && std::env::var_os("KELP_VT_COMPRESS_ALL").is_some() {
+        eprintln!("全压模式下跳过");
+        return;
+    }
     for plain in [true, false] {
         for (cols, rows) in [(80, 24), (400, 120)] {
             // 1 MiB 的上限，喂 2 MB 就满了。

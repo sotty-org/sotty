@@ -1066,11 +1066,19 @@ impl PageList {
     pub(crate) fn check_with(&self, free_slots: bool) {
         let mut total = 0;
         let mut scratch = None;
-        for slot in &self.pages {
+        let last = self.pages.len() - 1;
+        for (i, slot) in self.pages.iter().enumerate() {
             total += slot.rows().len();
             let p = match slot {
                 Slot::Live(page) => {
                     page.check_with(free_slots);
+                    // 历史页记的账不低于实际占用，上限才管得住内存。
+                    let real: usize = page.capacity_bytes().iter().sum();
+                    assert!(
+                        i == last || self.accounted[i] >= real,
+                        "第 {i} 页记账 {} 字节，实际占 {real}",
+                        self.accounted[i]
+                    );
                     continue;
                 }
                 Slot::Packed(p) => p,
@@ -1161,6 +1169,52 @@ mod tests {
         for (i, c) in text.chars().enumerate() {
             r.set(x + i, Cell::new(c, Wide::Narrow, 0));
         }
+    }
+
+    /// 每格一种颜色、每 4 格一个组合字符写满上限，再写纯文本：历史页实际占的内存（按容量算）一直不超过
+    /// 上限，从 pool 拿回来的页不留着上一轮长大的样式表和旁表。
+    #[test]
+    fn styled_history_stays_within_the_limit() {
+        let max = 2 << 20;
+        let mut l = PageList::new(200, 50, max);
+        let real = |l: &PageList| -> usize {
+            let n = l.pages.len() - 1;
+            l.pages
+                .range(..n)
+                .map(|s| match s {
+                    Slot::Live(p) => p.capacity_bytes().iter().sum::<usize>(),
+                    Slot::Packed(_) => unreachable!(),
+                })
+                .sum()
+        };
+        let mut most = 0;
+        for i in 0..3000u32 {
+            let y = l.active_base() + 49;
+            if i < 1500 {
+                for x in 0..200u32 {
+                    let [_, r, g, b] = (i * 200 + x).to_be_bytes();
+                    let style = super::super::Style {
+                        fg: kelp_core::Color::rgb(kelp_core::Rgb { r, g, b }),
+                        ..Default::default()
+                    };
+                    let id = l.tail_mut().intern_style(&style);
+                    let mut row = l.tail_mut().row_mut(y);
+                    row.set(x as usize, Cell::new('x', Wide::Narrow, id));
+                    if x % 4 == 0 {
+                        row.append_grapheme(x as usize, '\u{301}');
+                    }
+                }
+            } else {
+                write_line(&mut l, 49, "plain");
+            }
+            l.push_row();
+            most = most.max(real(&l));
+            if i % 100 == 0 {
+                l.check();
+            }
+        }
+        assert!(l.history() > 0);
+        assert!(most <= max, "历史页最多占 {most} 字节，上限 {max}");
     }
 
     /// 不 reflow 的 resize，光标在活动区第 `y` 行。
@@ -1357,7 +1411,21 @@ mod tests {
             let sa = a.rebuild(2000, to, cursor, cursor);
             let sb = b.rebuild_from(0, 2000, to, cursor, cursor);
             let after: Vec<u64> = a.pages.iter().map(|p| p.live().unwrap().serial).collect();
-            assert_eq!(after[..untouched], before[..untouched], "{from} → {to}");
+            // 有上限时重搬出来的页可能比原来的多记一点账，超出上限，最前面的页被修剪掉；留下来的不动的页
+            // 原样。
+            let gone = before
+                .iter()
+                .position(|&s| s == after[0])
+                .unwrap_or(before.len());
+            assert!(
+                gone < untouched && (gone == 0 || max != usize::MAX),
+                "{from} → {to}"
+            );
+            assert_eq!(
+                after[..untouched - gone],
+                before[gone..untouched],
+                "{from} → {to}"
+            );
             assert_eq!(sa, sb, "{from} → {to}：光标偏移");
             let dump = |l: &PageList| {
                 let rows: Vec<String> =
