@@ -370,8 +370,8 @@ struct View {
     /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
     /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
     tab_scroll: f32,
-    /// 上次露出活动 tab 时的活动 tab、tab 数、布局和侧栏的行（[`revealed`]）。
-    tab_revealed: Option<(usize, usize, Chrome, Option<Vec<tabbar::Row>>)>,
+    /// 上次露出活动 tab 时的活动 tab、tab 数和布局（[`revealed`]）。
+    tab_revealed: Option<(usize, usize, Chrome)>,
     /// 侧栏分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；不分组、tab 在上方
     /// 时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
     groups: Option<(GroupBy, Vec<crate::groups::Group>)>,
@@ -1826,10 +1826,10 @@ fn sidebar_rows(w: &View, tabs: &TabList) -> Option<Vec<tabbar::Row>> {
 /// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`Session::sync_tab_scroll`]）时，
 /// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
 fn tab_scroll(w: &View, tabs: &TabList) -> f32 {
-    let rows = sidebar_rows(w, tabs);
-    if revealed(w, tabs, rows.as_deref()) {
+    if revealed(w, tabs) {
         w.tab_scroll
     } else {
+        let rows = sidebar_rows(w, tabs);
         let (count, active) = (tabs.len(), tabs.active_index());
         tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, active, w.tab_scroll)
     }

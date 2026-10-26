@@ -164,12 +164,19 @@ impl Session {
                 .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
             let animate = !self.reduce_motion;
             let dragging = ws.dragged_tab();
-            // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建模型：
-            // 模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
+            let (group_ids, tab_groups) = slide_groups(w, &ids);
+            // 让位、收起、换组时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建
+            // 模型：模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
             let drawn = self.windows.get_mut(win).map(|ws| {
+                let groups = crate::tab_slide::Groups {
+                    ids: &group_ids,
+                    headers: &key.groups,
+                    tabs: &tab_groups,
+                };
                 ws.tab_slide.frame(
                     arrangement,
                     &ids,
+                    groups,
                     &layout,
                     dragging,
                     animate,
@@ -178,9 +185,12 @@ impl Session {
             });
             let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
             let mut sliding = false;
-            if let (Some(drawn), Some(model)) = (drawn, model)
+            if let (Some(drawn), Some(mut model)) = (drawn, model)
                 && let Some(w) = self.windows.view_mut(win)
             {
+                // 组标题按滑动这一帧的样子画：淡入淡出的不透明度，正在淡出的也在里面。
+                model.groups = drawn.headers;
+                let drawn = drawn.layout;
                 tabbar::build(&mut w.tab_ui, &model, &drawn, &key.colors);
                 w.chrome_rect = tabbar::canvas(&drawn);
                 w.tab_bar = Some(key);
@@ -791,4 +801,29 @@ pub(super) fn needs_another_frame(outcome: FrameOutcome) -> bool {
 /// 限制组合字符叠加，过长截断。
 pub(super) fn display_uri(uri: &str, max_chars: usize) -> String {
     crate::sanitize::clean(uri, max_chars)
+}
+
+/// 给 [`crate::tab_slide::Groups`] 用的分组标识：各组一个（分组方式和组一起算），`ids` 里每个
+/// tab 一个（它所在的组；上一帧以后新开的还没分到组，给 0）。不分组时都是空的。
+fn slide_groups(w: &View, ids: &[TabId]) -> (Vec<u64>, Vec<u64>) {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let Some((by, groups)) = w.groups.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    let group_ids: Vec<u64> = groups
+        .iter()
+        .map(|g| hasher.hash_one((by, &g.key)))
+        .collect();
+    let tab_groups = ids
+        .iter()
+        .map(|id| {
+            groups
+                .iter()
+                .zip(&group_ids)
+                .find(|(g, _)| g.tabs.contains(id))
+                .map_or(0, |(_, &g)| g)
+        })
+        .collect();
+    (group_ids, tab_groups)
 }

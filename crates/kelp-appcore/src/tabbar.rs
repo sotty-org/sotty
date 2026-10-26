@@ -184,6 +184,8 @@ pub struct GroupHeader {
     pub status: Option<TabStatus>,
     /// 拖着的 tab 现在松手会放进这个收起的组（§6）：和悬停一样画底色。
     pub drop_target: bool,
+    /// 不透明度，平常是 1；组出现、消失时淡入淡出（[`crate::tab_slide`]）。
+    pub fade: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -844,7 +846,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
 /// tab 栏、侧栏和它们的按钮。
 fn build_chrome(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     let hint = model.collapsing_sidebar && layout.vertical && !layout.collapsed;
-    let faded = hint.then(|| faded(colors));
+    let faded = hint.then(|| faded(colors, COLLAPSE_DIM));
     let base = colors;
     let colors = faded.as_ref().unwrap_or(base);
     if !layout.collapsed {
@@ -981,11 +983,12 @@ fn sidebar_icon(ui: &mut UiList, button: Rect, right: bool, color: Rgba, scale: 
     );
 }
 
-/// 拖分隔条到了待收起时侧栏里的内容（tab、开关、加号、分隔线）用的颜色：不透明度乘
-/// [`COLLAPSE_DIM`]，底色不变。被拖出 tab 栏的 tab（[`TabBarModel::faded`]）也这样画淡。
-fn faded(colors: &UiColors) -> UiColors {
+/// 侧栏里的内容（tab、开关、加号、分隔线）画淡用的颜色：不透明度乘 `k`，底色不变。拖分隔条到了
+/// 待收起时、被拖出 tab 栏的 tab（[`TabBarModel::faded`]）乘 [`COLLAPSE_DIM`]；组标题淡入淡出时
+/// 乘 [`GroupHeader::fade`]。
+fn faded(colors: &UiColors, k: f32) -> UiColors {
     let fade = |c: Rgba| Rgba {
-        a: (f32::from(c.a) * COLLAPSE_DIM).round() as u8,
+        a: (f32::from(c.a) * k).round() as u8,
         ..c
     };
     // 逐个列出、不用 `..`：UiColors 加了字段这里就编译不过，提醒决定新颜色要不要变淡。
@@ -1088,9 +1091,13 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         .chain(model.dragging.filter(|&i| i < count));
     for (g, (header, &rect)) in model.groups.iter().zip(&layout.headers).enumerate() {
         let lit = header.drop_target || model.hovered == Some(Hit::Header(g));
-        draw_header(ui, layout, header, rect, lit, colors);
+        if header.fade < 1.0 {
+            draw_header(ui, layout, header, rect, lit, &faded(colors, header.fade));
+        } else {
+            draw_header(ui, layout, header, rect, lit, colors);
+        }
     }
-    let dim = faded(colors);
+    let dim = faded(colors, COLLAPSE_DIM);
     let base = colors;
     for i in order {
         let colors = if model.faded == Some(i) { &dim } else { base };
@@ -2411,6 +2418,7 @@ mod tests {
             attention,
             status,
             drop_target: false,
+            fade: 1.0,
         };
         let long = "W".repeat(40);
         let groups = vec![

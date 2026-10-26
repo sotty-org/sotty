@@ -945,15 +945,18 @@ fn chrome_pixels(h: &mut Offscreen) -> Vec<u8> {
 }
 
 /// 分组只改分了组的侧栏：tab 在上方时换分组方式逐像素不变；侧栏分组再取消，回到原来的像素。
+/// 比的是终点，打开减弱动态效果，不滑。
 #[test]
 #[cfg(target_os = "macos")]
 fn grouping_leaves_the_top_bar_and_the_plain_sidebar_alone() {
     let (mut h, _) = window_of(3, TabPlacement::Top, GroupBy::None);
+    h.app.set_reduce_motion(true);
     let plain = chrome_pixels(&mut h);
     h.app.set_group_by(GroupBy::Status);
     assert!(chrome_pixels(&mut h) == plain, "the top bar changed");
 
     let (mut h, _) = window_of(3, TabPlacement::Left, GroupBy::None);
+    h.app.set_reduce_motion(true);
     let plain = chrome_pixels(&mut h);
     h.app.set_group_by(GroupBy::Status);
     assert!(chrome_pixels(&mut h) != plain, "grouped rows look the same");
@@ -1334,10 +1337,11 @@ fn a_done_tab_moves_as_soon_as_it_is_seen() {
     assert_eq!(l.headers.len(), 1, "Needs Attention is gone");
 }
 
-/// 换组或收起以后活动 tab 不在露出来的地方：重新露出它。
+/// 换组、收起以后侧栏的滚动位置不动，活动 tab 滑出露出来的地方也不跟着滚（§5）。之后换了活动
+/// tab，照样露出它。
 #[test]
 #[cfg(target_os = "macos")]
-fn regrouping_reveals_the_active_tab() {
+fn regrouping_keeps_the_scroll_position() {
     use kelp_agents::AgentState;
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
@@ -1350,20 +1354,81 @@ fn regrouping_reveals_the_active_tab() {
     h.app.render(WIN);
     h.app.sync_tab_scroll(WIN);
     let last = tabs.len() - 1;
-    let active_shown = |app: &Session| {
+    let shown = |app: &Session, i: usize| {
         let l = ws(app).tab_layout(app.windows.view(WIN).unwrap());
-        visible_in(l.area, l.tabs[last].tab)
+        visible_in(l.area, l.tabs[i].tab)
     };
-    assert!(active_shown(&h.app));
-    assert!(
-        h.app.windows.view(WIN).unwrap().tab_scroll > 0.0,
-        "scrolled down"
-    );
+    let scroll = |app: &Session| app.windows.view(WIN).unwrap().tab_scroll;
+    assert!(shown(&h.app, last));
+    let before = scroll(&h.app);
+    assert!(before > 0.0, "scrolled down");
 
-    // 活动 tab 开始跑：Working 排第一，它到了最上面。
+    // 活动 tab 开始跑：Working 排第一，它到了最上面，滚动位置不动。
     report(&mut h.app, tabs[last].pane, AgentState::Working);
     h.app.render(WIN);
-    assert!(active_shown(&h.app), "moved to the top and revealed");
+    h.app.sync_tab_scroll(WIN);
+    assert_eq!(scroll(&h.app), before, "the sidebar does not follow it");
+    assert!(!shown(&h.app, last), "moved to the top, out of view");
+
+    // 收起 Working：活动 tab 那一行照样显示，也不滚。
+    h.app.toggle_group(WIN, 0);
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    assert!(l.tabs[last].tab.h > 0.0, "the active row stays");
+    assert_eq!(scroll(&h.app), before);
+
+    // 换了活动 tab：照旧露出。每轮事件都会同步一次滚动位置（`sync_tab_scroll`）。
+    h.app.switch_tab(WIN, |t| {
+        t.select_index(0);
+    });
+    h.app.sync_tab_scroll(WIN);
+    h.app.switch_tab(WIN, |t| {
+        t.select_index(last);
+    });
+    h.app.render(WIN);
+    assert!(shown(&h.app, last), "revealed after switching tabs");
+}
+
+/// 换组时 tab 滑过去，组标题淡入淡出：滑的时候每帧要下一帧，放完不再要帧（空闲时不唤醒）。
+/// 打开减弱动态效果时直接到位，不要帧。
+#[test]
+#[cfg(target_os = "macos")]
+fn regrouping_slides_and_then_stops_asking_for_frames() {
+    use kelp_agents::AgentState;
+    let (mut h, tabs) = window_of(3, TabPlacement::Left, GroupBy::Status);
+    let pane = |app: &Session, t: TabId| app.panes.focused_id(t).unwrap();
+    let frames = |app: &mut Session| {
+        let mut frames = Vec::new();
+        app.take_frames_wanted(&mut frames);
+        frames
+    };
+    frames(&mut h.app);
+    let p0 = pane(&h.app, tabs[0]);
+    report(&mut h.app, p0, AgentState::Working);
+    h.app.render(WIN);
+    assert!(ws(&h.app).tab_slide.moving(), "t0 slides into Working");
+    assert_eq!(frames(&mut h.app), [WIN]);
+    h.app.render(WIN);
+    assert_eq!(frames(&mut h.app), [WIN], "the next frame of the slide");
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving());
+    assert_eq!(frames(&mut h.app), [], "landed: no more frames");
+    h.app.render(WIN);
+    assert_eq!(frames(&mut h.app), []);
+
+    h.app.set_reduce_motion(true);
+    frames(&mut h.app);
+    report(&mut h.app, p0, AgentState::Idle);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving(), "t0 leaves Working in place");
+    // 报状态时要的那一帧已经画了。
+    frames(&mut h.app);
+    h.app.render(WIN);
+    assert_eq!(frames(&mut h.app), []);
 }
 
 /// 侧栏分组时就地改名：按画出来的行滚，露出要改名的 tab。
@@ -1515,7 +1580,8 @@ fn regrouping_while_dragging_leaves_the_hover_alone() {
         assert!(Instant::now() < deadline, "still sliding");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // t1 在 t0 下面换组再换回来，t0 那一行不动。
+    // t1 在 t0 下面换组再换回来，t0 那一行不动。换组本身会滑、要帧，这里只看悬停：不滑。
+    h.app.set_reduce_motion(true);
     for state in [AgentState::Idle, AgentState::Error(None)] {
         report(&mut h.app, tabs[1].pane, state.clone());
         h.app.take_frames_wanted(&mut Vec::new());

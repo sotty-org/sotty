@@ -304,6 +304,7 @@ impl Session {
                         })
                         .flatten(),
                     drop_target: target == Some(g),
+                    fade: 1.0,
                 }
             })
             .collect()
