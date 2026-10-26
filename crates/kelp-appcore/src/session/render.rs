@@ -183,12 +183,19 @@ impl Session {
                 let t = drag.progress(&ws.tab_layout(w), view);
                 (drag.from(), t, t > 0.0 && drag.growing(now))
             });
-            // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建模型：
-            // 模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
+            let (group_ids, tab_groups) = slide_groups(w, &ids);
+            // 让位、收起、换组时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建
+            // 模型：模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
             let drawn = self.windows.get_mut(win).map(|ws| {
+                let groups = crate::tab_slide::Groups {
+                    ids: &group_ids,
+                    headers: &key.groups,
+                    tabs: &tab_groups,
+                };
                 ws.tab_slide.frame(
                     arrangement,
                     &ids,
+                    groups,
                     &layout,
                     dragging.map(|(from, t, _)| (from, t)),
                     animate,
@@ -817,4 +824,29 @@ pub(super) fn needs_another_frame(outcome: FrameOutcome) -> bool {
 /// 限制组合字符叠加，过长截断。
 pub(super) fn display_uri(uri: &str, max_chars: usize) -> String {
     crate::sanitize::clean(uri, max_chars)
+}
+
+/// 给 [`crate::tab_slide::Groups`] 用的分组标识：各组一个（分组方式和组一起算），`ids` 里每个
+/// tab 一个（它所在的组；上一帧以后新开的还没分到组，给 0）。不分组时都是空的。
+fn slide_groups(w: &View, ids: &[TabId]) -> (Vec<u64>, Vec<u64>) {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let Some((by, groups)) = w.groups.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    let group_ids: Vec<u64> = groups
+        .iter()
+        .map(|g| hasher.hash_one((by, &g.key)))
+        .collect();
+    let tab_groups = ids
+        .iter()
+        .map(|id| {
+            groups
+                .iter()
+                .zip(&group_ids)
+                .find(|(g, _)| g.tabs.contains(id))
+                .map_or(0, |(_, &g)| g)
+        })
+        .collect();
+    (group_ids, tab_groups)
 }

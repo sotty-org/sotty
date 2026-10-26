@@ -62,6 +62,9 @@ pub const HEADER_HEIGHT: f32 = 24.0;
 const HEADER_PT: f32 = 11.0;
 /// 组标题里折叠箭头、手、标题之间的距离。
 const HEADER_GAP: f32 = 4.0;
+/// 分组的侧栏里 tab 的标题往里缩的长度：组标题里折叠箭头那一格加间距，标题对齐箭头后面的第一样
+/// 东西（文件夹图标、手或组名）。
+const GROUP_INDENT: f32 = ICON + HEADER_GAP;
 /// 组标题的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
 const COUNT_INSET: f32 = 2.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
@@ -192,10 +195,14 @@ pub struct GroupHeader {
     pub collapsed: bool,
     /// Needs Attention：标题前面画一只举起的手。
     pub attention: bool,
+    /// 按文件夹分组时的一个文件夹（不是 Other）：标题前面画一个文件夹。
+    pub folder: bool,
     /// 收起时显示组里最急的状态（[`TabStatus::summary`]）；展开时为 None。
     pub status: Option<TabStatus>,
     /// 拖着的 tab 现在松手会放进这个收起的组（§6）：和悬停一样画底色。
     pub drop_target: bool,
+    /// 不透明度，平常是 1；组出现、消失时淡入淡出（[`crate::tab_slide`]）。
+    pub fade: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +287,11 @@ impl TabRects {
     pub fn status_icon(&self) -> Rect {
         centered(self.slot, ICON, ICON)
     }
+
+    /// 同一个 tab 换到 `tab` 这个矩形（滑动的中途），标题的缩进不变。
+    pub(crate) fn resized(&self, tab: Rect) -> TabRects {
+        indented(tab, self.title.x - self.tab.x - PAD_X)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -308,6 +320,8 @@ pub struct Layout {
     pub border: Rect,
     /// 侧栏分组时各组的标题，按组的顺序；不分组时是空的。
     pub headers: Vec<Rect>,
+    /// tab 的标题往里缩的长度：侧栏分组时是 [`GROUP_INDENT`]，否则是 0。
+    pub indent: f32,
 }
 
 /// 侧栏的一行（[`layout_rows`]）：组标题，或者 tab 列表里的第几个 tab。不分组时每个 tab 一行。
@@ -685,6 +699,7 @@ pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
         grip: Rect::default(),
         border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
         headers: Vec::new(),
+        indent: 0.0,
     }
 }
 
@@ -709,13 +724,15 @@ pub fn layout_rows(
     let area = Rect::new(bar.x, bar.y + header, bar.w, bar.h - header);
     let total: f32 = rows.iter().map(|r| r.height()).sum();
     let offset = scroll.clamp(0.0, (total - area.h).max(0.0));
+    let grouped = rows.iter().any(|r| matches!(r, Row::Header(_)));
+    let indent = if grouped { GROUP_INDENT } else { 0.0 };
     let mut tabs = vec![tab_rects(Rect::new(bar.x, area.y, 0.0, 0.0)); count];
     let mut headers = Vec::new();
     let mut y = area.y - offset;
     for &r in rows {
         let rect = Rect::new(bar.x, y, bar.w, r.height());
         match r {
-            Row::Tab(i) if i < count => tabs[i] = tab_rects(rect),
+            Row::Tab(i) if i < count => tabs[i] = indented(rect, indent),
             Row::Tab(_) => {}
             Row::Header(g) => {
                 if headers.len() <= g {
@@ -742,14 +759,20 @@ pub fn layout_rows(
         grip: Rect::default(),
         border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
         headers,
+        indent,
     }
 }
 
 /// 一个 tab 里各部分的位置：标题从左边内边距开始，一直到右边那一格左边。横排和竖排一样。
 pub(crate) fn tab_rects(tab: Rect) -> TabRects {
+    indented(tab, 0.0)
+}
+
+/// 同 [`tab_rects`]，标题再往里缩 `indent`（分组的侧栏）。右边那一格不动，标题变窄。
+fn indented(tab: Rect, indent: f32) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
     let slot = Rect::new(tab.x + tab.w - PAD_X - SLOT, mid - SLOT / 2.0, SLOT, SLOT);
-    let title_x = tab.x + PAD_X;
+    let title_x = tab.x + PAD_X + indent;
     let title = Rect::new(title_x, tab.y, (slot.x - GAP - title_x).max(0.0), tab.h);
     TabRects { tab, title, slot }
 }
@@ -871,7 +894,7 @@ pub fn build(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
 /// tab 栏、侧栏和它们的按钮。
 fn build_chrome(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiColors) {
     let hint = model.collapsing_sidebar && layout.vertical && !layout.collapsed;
-    let faded = hint.then(|| faded(colors));
+    let faded = hint.then(|| faded(colors, COLLAPSE_DIM));
     let base = colors;
     let colors = faded.as_ref().unwrap_or(base);
     if !layout.collapsed {
@@ -1008,14 +1031,10 @@ fn sidebar_icon(ui: &mut UiList, button: Rect, right: bool, color: Rgba, scale: 
     );
 }
 
-/// 拖分隔条到了待收起时侧栏里的内容（tab、开关、加号、分隔线）用的颜色：不透明度乘
-/// [`COLLAPSE_DIM`]，底色不变。被拖出 tab 栏的 tab（[`TabBarModel::faded`]）也这样画淡。
-fn faded(colors: &UiColors) -> UiColors {
-    faded_by(colors, COLLAPSE_DIM)
-}
-
-/// 同 [`faded`]，不透明度乘 `k`。
-fn faded_by(colors: &UiColors, k: f32) -> UiColors {
+/// 侧栏里的内容（tab、开关、加号、分隔线）画淡用的颜色：不透明度乘 `k`，底色不变。拖分隔条到了
+/// 待收起时、被拖出 tab 栏的 tab（[`TabBarModel::faded`]）乘 [`COLLAPSE_DIM`]；组标题淡入淡出时
+/// 乘 [`GroupHeader::fade`]。
+fn faded(colors: &UiColors, k: f32) -> UiColors {
     let fade = |c: Rgba| Rgba {
         a: (f32::from(c.a) * k).round() as u8,
         ..c
@@ -1121,9 +1140,13 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         .filter(|&i| model.morph.as_ref().is_none_or(|m| m.index != i));
     for (g, (header, &rect)) in model.groups.iter().zip(&layout.headers).enumerate() {
         let lit = header.drop_target || model.hovered == Some(Hit::Header(g));
-        draw_header(ui, layout, header, rect, lit, colors);
+        if header.fade < 1.0 {
+            draw_header(ui, layout, header, rect, lit, &faded(colors, header.fade));
+        } else {
+            draw_header(ui, layout, header, rect, lit, colors);
+        }
     }
-    let dim = faded(colors);
+    let dim = faded(colors, COLLAPSE_DIM);
     let base = colors;
     for i in order {
         let colors = if model.faded == Some(i) { &dim } else { base };
@@ -1156,7 +1179,14 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             title: true,
             ..Look::default()
         };
-        draw_tab(ui, layout, item, &tab_rects(*rect), look, colors);
+        draw_tab(
+            ui,
+            layout,
+            item,
+            &indented(*rect, layout.indent),
+            look,
+            colors,
+        );
     }
     ui.pop_clip();
     // 变着形的 tab 会长出 tab 栏，不裁在露出区里。
@@ -1203,14 +1233,7 @@ fn draw_morph(
             bare: true,
             ..Look::default()
         };
-        draw_tab(
-            ui,
-            layout,
-            item,
-            rects,
-            look,
-            &faded_by(colors, style.title),
-        );
+        draw_tab(ui, layout, item, rects, look, &faded(colors, style.title));
     }
 }
 
@@ -1408,7 +1431,7 @@ fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors
 }
 
 /// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
-/// Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
+/// 文件夹组接着画一个文件夹，Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
 /// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在收起的组上时也有。
 fn draw_header(
     ui: &mut UiList,
@@ -1440,6 +1463,10 @@ fn draw_header(
     };
     ui.icon(icon_at(x), chevron, colors.text_dim);
     x += ICON + HEADER_GAP;
+    if header.folder {
+        ui.icon(icon_at(x), Icon::Folder, colors.text_dim);
+        x += ICON + HEADER_GAP;
+    }
     if header.attention {
         ui.icon(icon_at(x), Icon::Hand, colors.text_dim);
         x += ICON + HEADER_GAP;
@@ -2013,10 +2040,21 @@ mod tests {
         assert_eq!(hit(&l, 100.0, H + 40.0), Some(Hit::Tab(2)));
         assert_eq!(hit(&l, 100.0, H + 120.0), Some(Hit::Tab(1)));
         assert_eq!(hit(&l, 100.0, H + 150.0), None, "below the last row");
-        // 不分组时每个 tab 一行，和原来的竖排一样。
+        // 组里的 tab 标题缩进到箭头后面（+26），右边那一格不动。
+        assert_eq!(l.indent, 16.0);
+        assert_eq!(l.tabs[2].title.x, 26.0);
+        let flush = tab_rects(l.tabs[2].tab);
+        assert_eq!(l.tabs[2].slot, flush.slot);
+        assert_eq!(
+            l.tabs[2].title.x + l.tabs[2].title.w,
+            flush.title.x + flush.title.w,
+            "the title ends where it did"
+        );
+        // 不分组时每个 tab 一行，和原来的竖排一样，不缩进。
         let plain = layout_rows(bar, H, 0.0, &[Tab(0), Tab(1)], 2, 0.0);
         assert_eq!(plain, layout_vertical(bar, H, 0.0, 2, 0.0));
         assert!(plain.headers.is_empty());
+        assert_eq!(plain.tabs[0].title.x, 10.0);
     }
 
     /// 分组时露出活动 tab、滚轮的范围都按行算：组标题也占高度，排在后面的组里的 tab 要多滚。
@@ -2543,6 +2581,176 @@ mod tests {
         );
     }
 
+    /// 侧栏最窄（160 pt）时离屏画分组的侧栏：组里 tab 的标题缩进以后用省略号截断在右边那一格
+    /// 前面，缩进那一段空着；组名截断在个数前面；跟着指针的那个 tab 也缩进。
+    #[test]
+    fn grouped_rows_render_at_the_narrowest_sidebar() {
+        crate::test_util::with_deadline(
+            "grouped_rows_render_at_the_narrowest_sidebar_body",
+            crate::test_util::GPU_DEADLINE,
+            grouped_rows_render_at_the_narrowest_sidebar_body,
+        );
+    }
+
+    fn grouped_rows_render_at_the_narrowest_sidebar_body() {
+        use Row::{Header, Tab};
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+        use std::sync::Arc;
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 300.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let long = "W".repeat(40);
+        let item = TabItem {
+            title: long.clone(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let c = crate::chrome::layout(&crate::chrome::ChromeInput {
+            width: w,
+            height: h,
+            placement: TabPlacement::Left,
+            titlebar_height: H,
+            fullscreen: false,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: crate::chrome::MIN_SIDEBAR,
+            sidebar_collapsed: false,
+            min_grid_width: 0.0,
+        });
+        let rows = [Header(0), Tab(0), Tab(1)];
+        let l = layout_for_rows(&c, Some(&rows), 2, 0.0);
+        assert_eq!(l.bar.w, crate::chrome::MIN_SIDEBAR);
+        // 跟着指针的那个摆在最后一行下面的空地上。
+        let last = l.tabs[1].tab;
+        let floating = Rect::new(last.x, last.y + 2.0 * ROW_HEIGHT, last.w, ROW_HEIGHT);
+        let model = TabBarModel {
+            tabs: vec![item.clone(), item.clone()],
+            active: 1,
+            hovered: None,
+            dragging: None,
+            morph: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: Some((item, floating)),
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: vec![GroupHeader {
+                title: long,
+                count: 12,
+                collapsed: false,
+                attention: false,
+                folder: false,
+                status: None,
+                drop_target: false,
+                fade: 1.0,
+            }],
+        };
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l, &colors);
+        let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+        for _ in 0..200 {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            outcome = frame.present();
+            if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+
+        let (pw, _, px) = renderer.read_offscreen().unwrap();
+        let at = |x: u32, y: u32| {
+            let i = ((y * pw + x) * 4) as usize;
+            Rgba::rgb(px[i], px[i + 1], px[i + 2])
+        };
+        let pixels = |r: Rect| {
+            let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+            let (cw, ch) = ((r.w * scale) as u32, (r.h * scale) as u32);
+            (x0..x0 + cw)
+                .flat_map(move |x| (y0..y0 + ch).map(move |y| (x, y)))
+                .map(|(x, y)| (x, at(x, y)))
+                .collect::<Vec<_>>()
+        };
+        let bg = colors.tab_bar_bg;
+        let inked = |r: Rect| pixels(r).iter().filter(|(_, c)| *c != bg).count();
+        // 最右边一列有墨迹的 x（逻辑 pt）。
+        let right_ink = |r: Rect| {
+            let x = pixels(r)
+                .iter()
+                .filter(|(_, c)| *c != bg)
+                .map(|(x, _)| *x)
+                .max();
+            x.map(|x| (x + 1) as f32 / scale)
+        };
+
+        // tab 标题：缩进那一段空着；截断的省略号画到标题区的末尾附近，不进右边那一格。
+        let t = l.tabs[0];
+        assert_eq!(t.title.x, 26.0);
+        assert_eq!(
+            inked(Rect::new(t.tab.x, t.tab.y, 26.0, t.tab.h)),
+            0,
+            "the indent is drawn on"
+        );
+        let end = t.title.x + t.title.w;
+        let ink = right_ink(Rect::new(
+            t.title.x,
+            t.tab.y,
+            t.slot.x + t.slot.w - t.title.x,
+            t.tab.h,
+        ))
+        .unwrap();
+        assert!(ink <= end && ink > end - 12.0, "{ink} vs {end}");
+
+        // 组名：截断在个数前面，中间隔着 GAP。
+        let r = l.headers[0];
+        let rects = tab_rects(r);
+        let count_style = TextStyle {
+            font: UiFont::System,
+            size_pt: HEADER_PT,
+            weight: Weight::Regular,
+            color: colors.text_dim,
+        };
+        let whole = TextLayout {
+            max_width: None,
+            overflow: Overflow::Clip,
+        };
+        let count_x = rects.slot.x - COUNT_INSET - ui.measure("12", &count_style, whole).width;
+        let name_x = rects.title.x + ICON + HEADER_GAP;
+        let name_end = count_x - GAP;
+        let ink = right_ink(Rect::new(name_x, r.y, name_end - name_x, r.h)).unwrap();
+        assert!(
+            ink > name_end - 12.0,
+            "the name is cut short: {ink} vs {name_end}"
+        );
+        assert_eq!(
+            inked(Rect::new(name_end, r.y, GAP - 0.5, r.h)),
+            0,
+            "the name runs into the count"
+        );
+
+        // 跟着指针的 tab：活动 tab 的底色上，缩进那一段（标题平时开始的地方）没有字。
+        let band = Rect::new(floating.x + 12.0, floating.y + 8.0, 12.0, floating.h - 16.0);
+        let band = pixels(band);
+        assert!(
+            band.iter().all(|(_, c)| *c == band[0].1),
+            "the floating tab's title is not indented"
+        );
+        assert_ne!(band[0].1, bg, "the floating tab is not drawn");
+    }
+
     /// 离屏画分组的侧栏，看组标题：折叠箭头分展开和收起，Needs Attention 多一只手、标题往后挪，
     /// 个数靠右对齐，收起的组画最急的状态，悬停有底色，长标题截在个数前面。
     #[test]
@@ -2575,8 +2783,10 @@ mod tests {
             count,
             collapsed,
             attention,
+            folder: false,
             status,
             drop_target: false,
+            fade: 1.0,
         };
         let long = "W".repeat(40);
         let groups = vec![
@@ -2584,6 +2794,19 @@ mod tests {
             header("Working", 12, true, false, Some(TabStatus::Blocked(None))),
             header(&long, 3, true, false, None),
             header("Working", 1, false, false, None),
+            // 淡入淡出（tab_slide）：透明的不画，半透明的画淡。
+            GroupHeader {
+                fade: 0.0,
+                ..header("Working", 1, false, false, None)
+            },
+            GroupHeader {
+                fade: 0.5,
+                ..header("Working", 1, false, false, None)
+            },
+            GroupHeader {
+                folder: true,
+                ..header("Working", 1, false, false, None)
+            },
         ];
         let model = TabBarModel {
             tabs: (0..4)
@@ -2609,7 +2832,16 @@ mod tests {
             groups,
         };
         let c = chrome(TabPlacement::Left, w, h);
-        let rows = [Header(0), Tab(0), Header(1), Header(2), Header(3)];
+        let rows = [
+            Header(0),
+            Tab(0),
+            Header(1),
+            Header(2),
+            Header(3),
+            Header(4),
+            Header(5),
+            Header(6),
+        ];
         let l = layout_for_rows(&c, Some(&rows), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut ui = UiList::new(renderer.text_measurer());
@@ -2671,6 +2903,14 @@ mod tests {
             "collapsed looks expanded"
         );
 
+        // 淡入淡出：透明的一点墨迹都没有；半透明的画了，但比不透明的淡。
+        // 最右边是侧栏的分隔线，不算。
+        let r = l.headers[4];
+        let inside = Rect::new(r.x, r.y, r.w - 2.0, r.h);
+        assert_eq!(inked(inside), 0, "a transparent header is drawn");
+        assert!(inked(chevron(5)) > 10, "a half-faded header is not drawn");
+        assert_ne!(pixels(chevron(5)), pixels(chevron(3)), "not faded");
+
         // 手：画在箭头后面，同一个标题往后挪一个图标加间距。
         assert!(inked(hand(0)) > 10, "no hand");
         assert_ne!(
@@ -2686,6 +2926,18 @@ mod tests {
         assert!(
             (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
             "the title moved {shift} pt"
+        );
+        // 文件夹：画在手的位置，样子不同；组名一样往后挪，从 +42 开始。
+        assert!(inked(hand(6)) > 10, "no folder");
+        assert_ne!(
+            pixels(hand(6)),
+            pixels(hand(0)),
+            "the folder looks like the hand"
+        );
+        let shift = title_end(6) - title_end(3);
+        assert!(
+            (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
+            "the folder's title moved {shift} pt"
         );
 
         // 个数靠右：一位数和两位数的右边对齐，墨迹离右边那一格 1.5–4 pt（不贴着状态图标）。

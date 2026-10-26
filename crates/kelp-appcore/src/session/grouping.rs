@@ -76,6 +76,10 @@ impl Session {
             return;
         }
         let order: Vec<TabId> = ws.tabs.iter().collect();
+        // 系统拖动到一半，tab 自己关掉了（shell 退出）：不挪，也不给它记覆盖。
+        let Some(from) = order.iter().position(|&t| t == tab) else {
+            return;
+        };
         let shown: Vec<TabId> = ws
             .shown_members(v, drop.group())
             .into_iter()
@@ -87,10 +91,9 @@ impl Session {
             .copied()
             .filter(|&t| t != tab && order.contains(&t))
             .collect();
-        let from = order.iter().position(|&t| t == tab);
         let to = group_drag::anchor(drop, &shown, &all)
             .and_then(|anchor| group_drag::order_index(&order, tab, anchor));
-        if let (Some(from), Some(to)) = (from, to) {
+        if let Some(to) = to {
             ws.tabs.move_tab(from, to);
         }
         let mut wanted = Vec::new();

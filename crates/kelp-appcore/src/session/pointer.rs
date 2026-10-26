@@ -446,10 +446,9 @@ impl Session {
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        let rows = sidebar_rows(w, tabs);
-        if !revealed(w, tabs, rows.as_deref()) {
+        if !revealed(w, tabs) {
             w.tab_scroll = tab_scroll(w, tabs);
-            w.tab_revealed = Some((active, count, w.chrome.clone(), rows));
+            w.tab_revealed = Some((active, count, w.chrome.clone()));
         }
     }
 
@@ -814,12 +813,11 @@ impl Session {
     }
 }
 
-/// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。
-pub(super) fn revealed(w: &View, tabs: &TabList, rows: Option<&[tabbar::Row]>) -> bool {
-    matches!(&w.tab_revealed, Some((a, c, chrome, r))
-        if (*a, *c) == (tabs.active_index(), tabs.len())
-            && *chrome == w.chrome
-            && r.as_deref() == rows)
+/// 上次露出活动 tab 之后，活动 tab、tab 数和布局都没变。侧栏的行变了（换组、收起、展开）不算：
+/// 滚动位置不动，不为了跟着活动 tab 滚（sidebar-groups.md §5）。
+pub(super) fn revealed(w: &View, tabs: &TabList) -> bool {
+    matches!(&w.tab_revealed, Some((a, c, chrome))
+        if (*a, *c) == (tabs.active_index(), tabs.len()) && *chrome == w.chrome)
 }
 
 /// 窗口的最小尺寸：网格至少 [`chrome::MIN_GRID_COLUMNS`] 列、[`chrome::MIN_GRID_ROWS`] 行，
