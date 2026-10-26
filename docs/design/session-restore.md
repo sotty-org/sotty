@@ -115,6 +115,7 @@
 - 终端窗口设 identifier（`kelp.terminal`）和 restorationClass（`TerminalWindowRestoration`），isRestorable 在 never 时为 false。`applicationSupportsSecureRestorableState` 返回 true，恢复数据按 NSData 解。
 - 存：收到 `RESTORABLE_CHANGED` 调 `invalidateRestorableState()`，系统挑时间调 `window(_:willEncodeRestorableState:)`，这时向 Rust 要一份（`kelp_window_restorable_state`），原样存在 `kelp.session` 键下；Rust 没给时不存。
 - 退出：`applicationWillTerminate` 只释放 Rust 的窗口，NSWindow 不关、留到进程结束。关窗口在 AppKit 看来是用户关的，会丢掉这个窗口的恢复数据。释放前每个窗口再取一份，之后 AppKit 再编码就交这份，不再找 Rust 要。用户关窗口（`CLOSE_WINDOW`）照常关。
+  - 关掉最后一个窗口（红按钮、最后一个 tab 上 ⌘W、最后一个 pane 的 shell 退出）也是退出，这个窗口下次不恢复（2026-10-26 用户定）；⌘Q、Dock 的 Quit、注销关机照常恢复。【读源码】这时 Rust 的 `close_window` 先关掉它所有的 tab 再发 `QUIT`，释放前取到的是 {NULL, 0}；⌘Q 那条路不先关 tab。所以 Swift 取到空就把这个窗口设成 `isRestorable = false`，不用分辨退出是怎么来的，也不改 kelp.h。
 - 恢复：AppKit 调 `restoreWindow` 时，第一次先推系统状态，建窗口，把存下的字节交给 `kelp_window_restore`，再交回窗口；frame、顺序、最小化由 AppKit 恢复。never、启动失败、测帧时不恢复。`applicationDidFinishLaunching` 里已经有恢复的窗口就不开默认窗口，给它们推标题栏几何，然后 `kelp_app_start`。`restoreWindow` 在 didFinishLaunching 之后才来也接得住（Rust 在第一次 set_titlebar 时开 tab）；先后在 Debug 版的日志里（`Kelp restore: …`，只记事件名）。
 - always：`applicationWillFinishLaunching` 一开始把 `NSQuitAlwaysKeepsWindows = true` 放进参数域（`setVolatileDomain`，只在内存里，不写偏好文件，原有的键留着）。
   - 【实测】AppKit 经 UserDefaults 读这个键，第一次读到的值会缓存：先读一次再放就不生效，所以要放在最前面。
@@ -123,19 +124,29 @@
   - `SessionRestoreTests`：模式的取值；只有 always 放这个键，原有的键留着，不写文件。
   - `RuntimeTests`（在 `SessionRestoreTests.swift` 里）：窗口可恢复、处理 `RESTORABLE_CHANGED`；编码存的是 Rust 给的，没有就不存；退出时 Rust 的窗口都释放、NSWindow 不关、交的是释放前取的那份；用户关窗口照常关；恢复时字节原样交给 Rust，没有字节不交。
   - `testAWindowComesBackWithItsTabs`：接真库，tab 里是真的 zsh。两个 tab 的窗口编码，换一个 app 恢复，start 以后还是两个 tab，同时开着的普通窗口照常一个。
+  - `testClosingTheLastWindowIsNotRestored`、`testQuittingKeepsTheWindowRestorable`、`testNeverMakesWindowsUnrestorable`：接真库，关最后一个窗口引起的退出以后窗口不可恢复、编码不存东西；Quit 命令以后照常可恢复、存的是 Rust 给的；配置成 never 时窗口不可恢复。
   - 变异 10 个都抓到。没测的：`AppDelegate` 里的顺序（放参数域、恢复的窗口不再开默认窗口、推几何），以及 `invalidateRestorableState` 真的调了（AppKit 没有公开的查法），留给手动核对。
 
 ## 9. 要用户手动核对的
 
 1. 写盘时机：开窗口、分屏、改 tab 以后，系统什么时候把恢复数据写下去，存在哪里（§3 说 `~/Library/Saved Application State` 下没有）。
-2. system 模式：
-   - "退出应用时关闭窗口"勾着，⌘Q 以后重开：不恢复；
-   - 不勾，⌘Q 以后重开：恢复；
-   - `kill -9` Kelp 以后重开：恢复。
-3. never：上面三种都不恢复。always：勾着那一项，⌘Q 以后也恢复；Kelp 的偏好 plist 不因此变化。
-4. 恢复的内容：两个窗口、分屏、比例、放大、活动 tab、焦点 pane；每个 pane 在原来的目录；用户改过的标题在，程序设的标题没有；收起的组还是收起的。
-5. 编号：恢复前后在同一个 pane 里 `echo $KELP_PANE_ID`，两次一样；`kelp` CLI 列出来的 id 也一样。
-6. 目录被删了：退回 home，不报错。
-7. 把一个 tab 拖到另一个窗口，马上 `kill -9`，重开：最多多出一个重复的 tab，不崩溃。
-8. 恢复了窗口时不多开一个空窗口；恢复的窗口位置、大小和上次一样，tab 条和红绿灯的位置对。
-9. 先用 `scripts/macos-dev.sh` 编 Debug，在终端里直接运行 app，恢复时 stderr 里 `Kelp restore: restoreWindow` 出现在 `Kelp restore: applicationDidFinishLaunching` 之前；如果在之后，记下来。
+下面都不用改系统设置。
+
+2. system 模式：先在系统设置的"桌面与程序坞"里看一眼"退出应用时关闭窗口"勾没勾（只看，不改）。
+   - ⌘Q 以后重开：勾着时不恢复，没勾时恢复；
+   - `kill -9` Kelp 以后重开：都恢复。
+3. never：⌘Q、`kill -9` 以后重开都不恢复。
+4. always：⌘Q 以后重开恢复，不管那一项勾没勾；Kelp 的偏好 plist 不因此变化。
+5. always：开着两个 tab，点红按钮关掉最后一个窗口（Kelp 随之退出），重开：这个窗口不恢复，开的是一个新窗口、一个 tab。再试一次，这回在最后一个 tab 上按 ⌘W 关掉窗口，一样。
+6. 恢复的内容：两个窗口、分屏、比例、放大、活动 tab、焦点 pane；每个 pane 在原来的目录；用户改过的标题在，程序设的标题没有；收起的组还是收起的。
+7. 编号：恢复前后在同一个 pane 里 `echo $KELP_PANE_ID`，两次一样；`kelp` CLI 列出来的 id 也一样。
+8. 目录被删了：退回 home，不报错。
+9. 把一个 tab 拖到另一个窗口，马上 `kill -9`，重开：最多多出一个重复的 tab，不崩溃。
+10. 恢复了窗口时不多开一个空窗口；恢复的窗口位置、大小和上次一样，tab 条和红绿灯的位置对。
+11. 先用 `scripts/macos-dev.sh` 编 Debug，在终端里直接运行 app，恢复时 stderr 里 `Kelp restore: restoreWindow` 出现在 `Kelp restore: applicationDidFinishLaunching` 之前；如果在之后，记下来。
+
+### 可选：要改系统设置的
+
+这一步会改系统设置，验完要改回原样。不验也行，第 2、4 条已经覆盖了你现在的那一种。
+
+- 把"退出应用时关闭窗口"改成另一种状态：system 模式下 ⌘Q 以后重开，结果和第 2 条反过来；always 模式下照样恢复。验完改回去。
