@@ -22,12 +22,14 @@ impl Session {
             others: ws.tabs.len() > 1,
             after: !ws.tabs.after(tab).is_empty(),
             splits: false,
+            group_by: self.group_by,
         };
         let items = context_menu::tab_menu(self.tab_placement(win));
         self.pop_up_context_menu(win, ContextTarget::Tab(tab), &items, facts, pos)
     }
 
-    /// 在 tab 栏的空白处（包括 +）右键：弹挪 tab 栏的两项。返回 false 表示不在 tab 栏里。
+    /// 在 tab 栏的空白处（包括 +）右键：弹挪 tab 栏的两项，侧栏里还有 Group Tabs。返回 false
+    /// 表示不在 tab 栏里。
     pub(super) fn bar_context_menu(&mut self, win: WindowId, pos: (f64, f64)) -> bool {
         let in_strip = self.windows.view(win).is_some_and(|w| {
             let (x, y) = Self::logical(w, pos);
@@ -42,7 +44,11 @@ impl Session {
     /// 弹 tab 栏空白处的菜单，`pos` 见 [`Session::pop_up_context_menu`]。
     pub(super) fn open_bar_menu(&mut self, win: WindowId, pos: (f64, f64)) -> bool {
         let items = context_menu::bar_menu(self.tab_placement(win));
-        self.pop_up_context_menu(win, ContextTarget::TabBar, &items, Facts::default(), pos)
+        let facts = Facts {
+            group_by: self.group_by,
+            ..Facts::default()
+        };
+        self.pop_up_context_menu(win, ContextTarget::TabBar, &items, facts, pos)
     }
 
     /// tab 栏里右键：在 tab 上是 tab 菜单，空白处是 tab 栏菜单。
@@ -119,9 +125,13 @@ impl Session {
             return;
         };
         debug!("context menu {item:?}");
-        // 挪 tab 栏不看点在哪个 tab 上，那个 tab 关掉了也照做。
+        // 挪 tab 栏、换分组方式不看点在哪个 tab 上，那个 tab 关掉了也照做。
         if let Some(placement) = context_menu::placement(item) {
             self.move_tabs(placement);
+            return;
+        }
+        if let Some(by) = context_menu::group_by(item) {
+            self.set_group_by(by);
             return;
         }
         match target {
@@ -356,7 +366,8 @@ pub(super) fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuActio
         | Item::MoveTabsRight
         | Item::MovePaneToNewTab
         | Item::SplitRight
-        | Item::SplitDown => {
+        | Item::SplitDown
+        | Item::GroupTabs(_) => {
             return None;
         }
     })

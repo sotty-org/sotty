@@ -6,6 +6,7 @@
 
 use crate::chrome::TabPlacement;
 use crate::commands::{self, Action};
+use crate::groups::GroupBy;
 use crate::pane_tree::SplitDir;
 use crate::spec::{CommandId, MenuItemSpec};
 
@@ -32,6 +33,8 @@ pub enum Item {
     /// 分屏被点的 pane，同菜单栏的 Split Right、Split Down。
     SplitRight,
     SplitDown,
+    /// 侧栏的分组方式，同 View 菜单的 Group Tabs（sidebar-groups.md §8）。
+    GroupTabs(GroupBy),
 }
 
 /// 菜单项的编号就是这里的下标。
@@ -53,6 +56,9 @@ const ITEMS: &[Item] = &[
     Item::MovePaneToNewTab,
     Item::SplitRight,
     Item::SplitDown,
+    Item::GroupTabs(GroupBy::None),
+    Item::GroupTabs(GroupBy::Status),
+    Item::GroupTabs(GroupBy::Folder),
 ];
 
 pub fn item(id: CommandId) -> Option<Item> {
@@ -87,6 +93,9 @@ fn title(item: Item, vertical: bool) -> &'static str {
         Item::MovePaneToNewTab => "Move Pane to New Tab",
         Item::SplitRight => "Split Right",
         Item::SplitDown => "Split Down",
+        Item::GroupTabs(GroupBy::None) => "None",
+        Item::GroupTabs(GroupBy::Status) => "By Status",
+        Item::GroupTabs(GroupBy::Folder) => "By Folder",
     }
 }
 
@@ -98,6 +107,24 @@ pub fn placement(item: Item) -> Option<TabPlacement> {
         Item::MoveTabsRight => Some(TabPlacement::Right),
         _ => None,
     }
+}
+
+/// 侧栏右键菜单里的 Group Tabs 子菜单，单独一段，放在挪 tab 栏那一段前面。tab 在上方时没有
+/// 侧栏，不放。
+fn group_entries(current: TabPlacement) -> Option<[MenuItemSpec; 2]> {
+    (current != TabPlacement::Top).then(|| {
+        let items = [GroupBy::None, GroupBy::Status, GroupBy::Folder]
+            .into_iter()
+            .map(|by| entry(Item::GroupTabs(by), true))
+            .collect();
+        [
+            MenuItemSpec::Submenu {
+                title: commands::GROUP_TABS.to_owned(),
+                items,
+            },
+            MenuItemSpec::Separator,
+        ]
+    })
 }
 
 /// 挪 tab 栏的两项：只列另外两个位置，不做子菜单、不打勾。
@@ -144,13 +171,16 @@ pub fn tab_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
             .map(|i| entry(i, vertical)),
     );
     items.push(MenuItemSpec::Separator);
+    items.extend(group_entries(current).into_iter().flatten());
     items.extend(move_entries(current));
     items
 }
 
-/// 在 tab 栏的空白处右键：只有挪 tab 栏的两项。
+/// 在 tab 栏的空白处右键：挪 tab 栏的两项，侧栏里前面再加 Group Tabs。
 pub fn bar_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
-    move_entries(current).collect()
+    let mut items: Vec<_> = group_entries(current).into_iter().flatten().collect();
+    items.extend(move_entries(current));
+    items
 }
 
 /// 在终端区域右键。指针下有链接时，链接的两项放在最前面。
@@ -186,6 +216,8 @@ pub struct Facts {
     pub after: bool,
     /// 终端区域所在的 tab 有两个以上 pane。
     pub splits: bool,
+    /// 侧栏现在的分组方式（Group Tabs 勾这一项）。
+    pub group_by: GroupBy,
 }
 
 pub fn enabled(item: Item, facts: Facts) -> bool {
@@ -195,6 +227,19 @@ pub fn enabled(item: Item, facts: Facts) -> bool {
         Item::CloseTabsAfter => facts.after,
         Item::MovePaneToNewTab => facts.splits,
         _ => true,
+    }
+}
+
+/// 要不要打勾：Group Tabs 勾现在的分组方式。
+pub fn checked(item: Item, facts: Facts) -> bool {
+    matches!(item, Item::GroupTabs(by) if by == facts.group_by)
+}
+
+/// 选中的是分组方式时，换成哪一种。和被点的 tab 无关。
+pub fn group_by(item: Item) -> Option<GroupBy> {
+    match item {
+        Item::GroupTabs(by) => Some(by),
+        _ => None,
     }
 }
 
@@ -210,6 +255,7 @@ mod tests {
                     title.as_str()
                 }
                 MenuItemSpec::Separator => "-",
+                MenuItemSpec::Submenu { title, .. } => title.as_str(),
             })
             .collect()
     }
@@ -274,8 +320,10 @@ mod tests {
             ),
         ];
         for (current, want) in cases {
-            assert_eq!(titles(&bar_menu(current)), want, "{current:?}");
-            assert_eq!(titles(&tab_menu(current))[8..], want, "{current:?}");
+            let bar = bar_menu(current);
+            assert_eq!(titles(&bar)[bar.len() - 2..], want, "{current:?}");
+            let tab = tab_menu(current);
+            assert_eq!(titles(&tab)[tab.len() - 2..], want, "{current:?}");
         }
         for (item, to) in [
             (Item::MoveTabsTop, TabPlacement::Top),
@@ -324,7 +372,7 @@ mod tests {
             MenuItemSpec::Command { shortcut, .. } | MenuItemSpec::TextEdit { shortcut, .. } => {
                 shortcut.as_ref().map(|k| k.key.clone())
             }
-            MenuItemSpec::Separator => panic!("separator"),
+            MenuItemSpec::Separator | MenuItemSpec::Submenu { .. } => panic!("{:?}", items[at]),
         };
         assert_eq!(
             shortcut(tab_menu(TabPlacement::Top), 0).as_deref(),
@@ -356,7 +404,63 @@ mod tests {
             others: true,
             after: true,
             splits: true,
+            group_by: GroupBy::None,
         };
         assert!(ITEMS.iter().all(|&i| enabled(i, all)));
+    }
+
+    /// 侧栏的右键菜单有 Group Tabs 子菜单，单独一段，在挪 tab 栏那一段前面；tab 在上方时没有。
+    #[test]
+    fn the_sidebar_menus_offer_group_tabs() {
+        let group_tabs = MenuItemSpec::Submenu {
+            title: "Group Tabs".to_owned(),
+            items: [GroupBy::None, GroupBy::Status, GroupBy::Folder]
+                .into_iter()
+                .map(|by| entry(Item::GroupTabs(by), true))
+                .collect(),
+        };
+        let MenuItemSpec::Submenu { items, .. } = &group_tabs else {
+            unreachable!()
+        };
+        assert_eq!(titles(items), ["None", "By Status", "By Folder"]);
+        for side in [TabPlacement::Left, TabPlacement::Right] {
+            let bar = bar_menu(side);
+            assert_eq!(bar[..2], [group_tabs.clone(), MenuItemSpec::Separator]);
+            assert_eq!(titles(&bar).len(), 4, "{side:?}");
+            let tab = tab_menu(side);
+            assert_eq!(tab[8..10], [group_tabs.clone(), MenuItemSpec::Separator]);
+            assert_eq!(titles(&tab)[7], "-", "{side:?}");
+        }
+        for menu in [bar_menu(TabPlacement::Top), tab_menu(TabPlacement::Top)] {
+            assert!(
+                !menu
+                    .iter()
+                    .any(|i| matches!(i, MenuItemSpec::Submenu { .. })),
+                "{menu:?}"
+            );
+        }
+    }
+
+    /// 勾现在的分组方式；别的项不打勾。
+    #[test]
+    fn group_tabs_checks_the_current_mode() {
+        for current in [GroupBy::None, GroupBy::Status, GroupBy::Folder] {
+            let facts = Facts {
+                group_by: current,
+                ..Facts::default()
+            };
+            for &i in ITEMS {
+                assert_eq!(
+                    checked(i, facts),
+                    i == Item::GroupTabs(current),
+                    "{i:?} {current:?}"
+                );
+            }
+        }
+        assert_eq!(
+            group_by(Item::GroupTabs(GroupBy::Folder)),
+            Some(GroupBy::Folder)
+        );
+        assert_eq!(group_by(Item::CloseTab), None);
     }
 }

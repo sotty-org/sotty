@@ -757,7 +757,7 @@ fn toggle_sidebar_flips_the_fold_and_saves_it() {
     assert!(!app.command_state(Some(WIN)).sidebar_shown());
     assert_eq!(
         state_file::load(&path),
-        state_file::State::new(SidebarState::new(300.0, true), 300.0)
+        state_file::State::new(SidebarState::new(300.0, true), 300.0, GroupBy::None)
     );
     app.perform(WIN, Action::ToggleSidebar);
     assert_eq!(ws(&app).sidebar, SidebarState::new(300.0, false));

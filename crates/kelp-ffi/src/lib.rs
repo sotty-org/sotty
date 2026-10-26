@@ -1187,13 +1187,13 @@ pub unsafe extern "C" fn kelp_window_validate_command(
 }
 
 /// 菜单校验的结果交给 Swift：随状态变的标题写进 `*title`（`{NULL, 0}` 是用 JSON 里的），
-/// 要不要打勾写进 `*checked`。现在还没有能打勾的命令，总是 false。
+/// 要不要打勾写进 `*checked`。
 ///
 /// # Safety
 ///
 /// `title` 指着一个可写的 `kelp_string_s`，`checked` 指着一个可写的 `bool`，都可以是 NULL。
 unsafe fn validated(
-    (enabled, changed): (bool, Option<&'static str>),
+    (enabled, changed, is_checked): (bool, Option<&'static str>, bool),
     title: *mut KelpString,
     checked: *mut bool,
 ) -> bool {
@@ -1203,7 +1203,7 @@ unsafe fn validated(
     }
     // SAFETY: 调用方保证。
     if let Some(checked) = unsafe { checked.as_mut() } {
-        *checked = false;
+        *checked = is_checked;
     }
     enabled
 }

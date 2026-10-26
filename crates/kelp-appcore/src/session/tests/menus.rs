@@ -278,3 +278,109 @@ fn the_grid_menu_moves_the_pane() {
     });
     assert!(!facts.unwrap().splits);
 }
+
+fn group_tabs_id(by: GroupBy) -> crate::spec::CommandId {
+    commands::COMMANDS
+        .iter()
+        .position(|c| c.action == Action::GroupTabs(by))
+        .unwrap() as crate::spec::CommandId
+}
+
+/// View 菜单的 Group Tabs 三项：tab 在侧栏里时能用，Settings 在前面（不带窗口）也能用；tab 在
+/// 上方时没有侧栏，三项都是灰的。勾现在的分组方式，灰的时候也照报。
+#[test]
+fn group_tabs_follow_the_tab_position() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.headless_window(WIN);
+    let modes = [GroupBy::None, GroupBy::Status, GroupBy::Folder];
+    for placement in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Top] {
+        app.config.window.tab_position = placement;
+        for current in modes {
+            app.group_by = current;
+            for (win, elsewhere) in [(Some(WIN), false), (None, true)] {
+                for by in modes {
+                    let got = app.menu_item(win, group_tabs_id(by), elsewhere);
+                    let want = (placement != TabPlacement::Top, None, by == current);
+                    assert_eq!(got, want, "{placement:?} {current:?} {by:?} {win:?}");
+                }
+            }
+        }
+    }
+    // 别的命令不打勾。
+    let close = commands::COMMANDS
+        .iter()
+        .position(|c| c.action == Action::Close)
+        .unwrap() as crate::spec::CommandId;
+    assert!(!app.menu_item(Some(WIN), close, false).2);
+}
+
+/// 分组方式记进状态文件，侧栏那几项照旧；新的 Session 读得回来；之后存侧栏也不丢它。
+#[test]
+fn the_grouping_is_saved_next_to_the_sidebar() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kelp/state.toml");
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let width = app.config.window.sidebar_width;
+    let sidebar = SidebarState::new(260.0, true);
+    state_file::save(
+        &path,
+        &state_file::State::new(sidebar, width, GroupBy::None),
+    )
+    .unwrap();
+    app.set_state_path(Some(path.clone()));
+    assert_eq!(app.group_by, GroupBy::None);
+    app.set_group_by(GroupBy::Folder);
+    let saved = state_file::load(&path);
+    assert_eq!(saved.group_by, Some(GroupBy::Folder));
+    assert_eq!(state_file::initial_sidebar(&saved, width), sidebar);
+
+    let mut again = session(&clip, Arc::new(NoWake));
+    again.set_state_path(Some(path.clone()));
+    assert_eq!(again.group_by, GroupBy::Folder);
+    again.save_sidebar(SidebarState::new(300.0, false));
+    assert_eq!(state_file::load(&path).group_by, Some(GroupBy::Folder));
+}
+
+/// 侧栏的右键菜单（tab 上、空白处）带着现在的分组方式，选了就换，和被点的 tab 无关。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_sidebar_menus_switch_the_grouping() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen(app);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+    h.app.set_group_by(GroupBy::Status);
+    drain(&mut h.app, |_| {});
+    let popup = |app: &mut Session| {
+        let mut got = None;
+        drain(app, |effect| {
+            if let Effect::Window(_, WindowEffect::PopupMenu { items, facts, .. }) = effect {
+                got = Some((items, facts));
+            }
+        });
+        got.unwrap()
+    };
+    let has_group_tabs = |items: &[crate::spec::MenuItemSpec]| {
+        items.iter().any(|i| {
+            matches!(i, crate::spec::MenuItemSpec::Submenu { title, .. } if title == "Group Tabs")
+        })
+    };
+    assert!(h.app.open_tab_menu(WIN, tab, (10.0, 10.0)));
+    let (items, facts) = popup(&mut h.app);
+    assert!(has_group_tabs(&items), "{items:?}");
+    assert_eq!(facts.group_by, GroupBy::Status);
+    h.app
+        .context_command(context_menu::id(Item::GroupTabs(GroupBy::Folder)));
+    assert_eq!(h.app.group_by, GroupBy::Folder);
+
+    assert!(h.app.open_bar_menu(WIN, (10.0, 10.0)));
+    let (items, facts) = popup(&mut h.app);
+    assert!(has_group_tabs(&items), "{items:?}");
+    assert_eq!(facts.group_by, GroupBy::Folder);
+    h.app
+        .context_command(context_menu::id(Item::GroupTabs(GroupBy::None)));
+    assert_eq!(h.app.group_by, GroupBy::None);
+}

@@ -7,6 +7,7 @@
 
 use kelp_core::{Key, Modifiers, NamedKey};
 
+use crate::groups::GroupBy;
 use crate::pane_tree::{Direction, SplitDir};
 use crate::spec::{
     CommandId, KeyEquivalent, MenuBarSpec, MenuItemSpec, MenuRole, MenuSpec, TextAction,
@@ -57,6 +58,8 @@ pub enum Action {
     ToggleFullScreen,
     /// 折叠、展开侧栏；tab 在上方时什么也不做。
     ToggleSidebar,
+    /// 侧栏按什么分组（View 菜单的 Group Tabs 子菜单），全 app 一个。
+    GroupTabs(GroupBy),
     Quit,
     /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→：给焦点 pane 发 shell 认得的按键（[`TextEdit::bytes`]），不进菜单。
     TextEdit(TextEdit),
@@ -144,6 +147,8 @@ pub enum When {
     TabExists(usize),
     /// tab 在左边或右边的侧栏里（上方布局没有侧栏可折叠）。
     TabsOnSide,
+    /// 配置里 tab 放在侧栏里，不管命令落没落在窗口上：给全 app 的侧栏设置用（Group Tabs）。
+    SidebarLayout,
     /// 前端能开新窗口（Swift 外壳能，winit 前端不能）。
     CanOpenWindows,
     /// 命令落在一个窗口上（菜单命令是窗口接住的）。
@@ -176,6 +181,10 @@ pub trait CommandState {
     fn text_editing_keys(&self) -> bool {
         true
     }
+    /// 侧栏现在的分组方式（Group Tabs 的三项勾这个）。
+    fn group_by(&self) -> GroupBy {
+        GroupBy::None
+    }
 }
 
 impl When {
@@ -187,6 +196,7 @@ impl When {
             When::MultipleTabs => state.tab_count() > 1,
             When::TabExists(i) => i < state.tab_count(),
             When::TabsOnSide => state.has_window() && state.tabs_on_side(),
+            When::SidebarLayout => state.tabs_on_side(),
             When::CanOpenWindows => state.can_open_windows(),
             When::HasWindow => state.has_window(),
             When::CanOpenTab => state.can_open_tab(),
@@ -204,6 +214,9 @@ pub struct Command {
     pub menu: Option<MenuSlot>,
     /// 菜单前面要不要加一条分隔线。
     pub separator_before: bool,
+    /// 放在这个标题的子菜单里（只有一层）。同一个菜单里挨着的、子菜单标题相同的命令放进同一个
+    /// 子菜单。
+    pub submenu: Option<&'static str>,
     /// 第一个是菜单上显示的那个，其余是同一命令的别名。
     pub mac: &'static [Chord],
     pub other: &'static [Chord],
@@ -252,6 +265,7 @@ const fn cmd(
         title,
         menu,
         separator_before: false,
+        submenu: None,
         mac,
         other,
         when: When::Always,
@@ -262,6 +276,13 @@ const fn cmd(
 const fn after_separator(command: Command) -> Command {
     Command {
         separator_before: true,
+        ..command
+    }
+}
+
+const fn in_submenu(title: &'static str, command: Command) -> Command {
+    Command {
+        submenu: Some(title),
         ..command
     }
 }
@@ -281,6 +302,9 @@ const fn repeats(command: Command) -> Command {
 
 use Action as A;
 use MenuSlot as M;
+
+/// 分组方式的子菜单（View 菜单和侧栏的右键菜单）。
+pub const GROUP_TABS: &str = "Group Tabs";
 
 pub static COMMANDS: &[Command] = &[
     // macOS 的惯例：应用菜单里的 Settings…，Cmd+,。打开配置文件，没有时先写一份模板。
@@ -553,6 +577,50 @@ pub static COMMANDS: &[Command] = &[
             Some(M::View),
             &[ch("s", CMD.union(CTRL))],
             &[],
+        ),
+    ),
+    // 侧栏的分组方式（sidebar-groups.md §8）：全 app 一个，Settings 在前面时也能改；tab 在上方时
+    // 没有侧栏，三项都变灰。没有快捷键。
+    when(
+        When::SidebarLayout,
+        in_submenu(
+            GROUP_TABS,
+            cmd(
+                A::GroupTabs(GroupBy::None),
+                "group_tabs_none",
+                "None",
+                Some(M::View),
+                &[],
+                &[],
+            ),
+        ),
+    ),
+    when(
+        When::SidebarLayout,
+        in_submenu(
+            GROUP_TABS,
+            cmd(
+                A::GroupTabs(GroupBy::Status),
+                "group_tabs_by_status",
+                "By Status",
+                Some(M::View),
+                &[],
+                &[],
+            ),
+        ),
+    ),
+    when(
+        When::SidebarLayout,
+        in_submenu(
+            GROUP_TABS,
+            cmd(
+                A::GroupTabs(GroupBy::Folder),
+                "group_tabs_by_folder",
+                "By Folder",
+                Some(M::View),
+                &[],
+                &[],
+            ),
         ),
     ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。
@@ -933,6 +1001,7 @@ pub fn is_app(action: Action) -> bool {
             | Action::IncreaseFontSize
             | Action::DecreaseFontSize
             | Action::ResetFontSize
+            | Action::GroupTabs(_)
     )
 }
 
@@ -964,6 +1033,12 @@ pub fn menu_item_title(id: CommandId, state: &dyn CommandState) -> Option<&'stat
         Action::ToggleFullScreen => Some("Enter Full Screen"),
         _ => None,
     }
+}
+
+/// 菜单项要不要打勾（AppKit 的 item.state）。现在只有 Group Tabs 的三项勾当前的分组方式；
+/// 不认识的 id 是 false。
+pub fn menu_item_checked(id: CommandId, state: &dyn CommandState) -> bool {
+    matches!(action(id), Some(Action::GroupTabs(by)) if by == state.group_by())
 }
 
 pub fn lookup(platform: Platform, key: &Key, mods: Modifiers) -> Option<Action> {
@@ -1066,11 +1141,24 @@ pub fn menu_bar() -> MenuBarSpec {
                 if command.separator_before && !items.is_empty() {
                     items.push(MenuItemSpec::Separator);
                 }
-                items.push(MenuItemSpec::Command {
+                let item = MenuItemSpec::Command {
                     id: id as CommandId,
                     title: command.title.to_owned(),
                     shortcut: command.mac.first().and_then(key_equivalent),
-                });
+                };
+                let Some(submenu) = command.submenu else {
+                    items.push(item);
+                    continue;
+                };
+                match items.last_mut() {
+                    Some(MenuItemSpec::Submenu { title, items }) if title == submenu => {
+                        items.push(item)
+                    }
+                    _ => items.push(MenuItemSpec::Submenu {
+                        title: submenu.to_owned(),
+                        items: vec![item],
+                    }),
+                }
             }
             MenuSpec {
                 title: title.to_owned(),
@@ -1202,7 +1290,9 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItemSpec::Command { id, .. } => action(*id),
-                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
+                MenuItemSpec::Separator
+                | MenuItemSpec::TextEdit { .. }
+                | MenuItemSpec::Submenu { .. } => None,
             })
             .collect();
         assert_eq!(&edit[..3], [Action::Copy, Action::Paste, Action::SelectAll]);
@@ -1229,7 +1319,9 @@ mod tests {
             .iter()
             .map(|item| match item {
                 MenuItemSpec::Command { id, .. } => action(*id),
-                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
+                MenuItemSpec::Separator
+                | MenuItemSpec::TextEdit { .. }
+                | MenuItemSpec::Submenu { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -1328,10 +1420,14 @@ mod tests {
             .iter()
             .flat_map(|m| &m.items)
             .chain(&spec.app_items)
+            .flat_map(|item| match item {
+                MenuItemSpec::Submenu { items, .. } => items.iter().collect(),
+                item => vec![item],
+            })
             .filter_map(|item| match item {
                 MenuItemSpec::Command { shortcut, .. }
                 | MenuItemSpec::TextEdit { shortcut, .. } => shortcut.as_ref(),
-                MenuItemSpec::Separator => None,
+                MenuItemSpec::Separator | MenuItemSpec::Submenu { .. } => None,
             })
             .chain(spec.quit.1.as_ref())
             .collect();
@@ -1990,7 +2086,9 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 MenuItemSpec::Command { id, shortcut, .. } => Some((action(*id), shortcut)),
-                MenuItemSpec::Separator | MenuItemSpec::TextEdit { .. } => None,
+                MenuItemSpec::Separator
+                | MenuItemSpec::TextEdit { .. }
+                | MenuItemSpec::Submenu { .. } => None,
             })
             .collect();
         let at = actions
@@ -2130,9 +2228,60 @@ mod tests {
             }
         }
         for item in menu_bar().menus.iter().flat_map(|m| &m.items) {
-            if let MenuItemSpec::TextEdit { title, .. } = item {
+            if let MenuItemSpec::TextEdit { title, .. } | MenuItemSpec::Submenu { title, .. } = item
+            {
                 assert_eq!(crate::test_util::title_style(title), Ok(()));
             }
+        }
+    }
+
+    /// View 菜单里 Toggle Sidebar 后面是 Group Tabs 子菜单：三项，没有快捷键，子菜单只有一层。
+    #[test]
+    fn group_tabs_is_a_view_submenu() {
+        let spec = menu_bar();
+        let view = spec.menus.iter().find(|m| m.title == "View").unwrap();
+        let at = view
+            .items
+            .iter()
+            .position(|i| matches!(i, MenuItemSpec::Submenu { .. }))
+            .expect("View menu has a submenu");
+        assert!(matches!(
+            &view.items[at - 1],
+            MenuItemSpec::Command { id, .. } if action(*id) == Some(Action::ToggleSidebar)
+        ));
+        let MenuItemSpec::Submenu { title, items } = &view.items[at] else {
+            unreachable!()
+        };
+        assert_eq!(title, GROUP_TABS);
+        let got: Vec<_> = items
+            .iter()
+            .map(|i| match i {
+                MenuItemSpec::Command {
+                    id,
+                    title,
+                    shortcut: None,
+                } => (action(*id), title.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(Action::GroupTabs(GroupBy::None)), "None"),
+                (Some(Action::GroupTabs(GroupBy::Status)), "By Status"),
+                (Some(Action::GroupTabs(GroupBy::Folder)), "By Folder"),
+            ]
+        );
+        let submenus = spec
+            .menus
+            .iter()
+            .flat_map(|m| &m.items)
+            .filter(|i| matches!(i, MenuItemSpec::Submenu { .. }))
+            .count();
+        assert_eq!(submenus, 1);
+        for by in [GroupBy::None, GroupBy::Status, GroupBy::Folder] {
+            assert!(is_app(Action::GroupTabs(by)));
+            assert_eq!(elsewhere(Action::GroupTabs(by)), Elsewhere::Run);
         }
     }
 }
