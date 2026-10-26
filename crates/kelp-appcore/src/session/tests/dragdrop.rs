@@ -1067,6 +1067,7 @@ fn a_half_torn_tab_shrinks_back_on_escape_or_release() {
         h.app.pointer_moved(WIN, px(x + 10.0, half_out));
         h.app.render(WIN);
         assert_eq!(morph(&h.app), at(0.875), "halfway out");
+        let covered = h.app.windows.view(WIN).unwrap().renderer.chrome_rect_px();
         assert!(ws(&h.app).tab_drag.is_some(), "not torn yet");
         if release {
             h.app.mouse_button(WIN, left, false, None);
@@ -1087,6 +1088,14 @@ fn a_half_torn_tab_shrinks_back_on_escape_or_release() {
         h.app.render(WIN);
         assert_eq!(morph(&h.app), None, "back to a tab ({release})");
         assert_eq!(h.app.chrome_reserve(WIN), Reserve::None);
+        // 退完的这一帧就交给渲染器放开：chrome 层摆回 tab 栏，渲染器自己定时缩 drawable，不用等
+        // 别的原因画帧。
+        let r = &h.app.windows.view(WIN).unwrap().renderer;
+        assert_ne!(r.chrome_rect_px(), covered, "released ({release})");
+        assert!(
+            r.next_wakeup_of(Layer::Chrome).is_some(),
+            "shrinks on its own ({release})"
+        );
         if !release {
             h.app.mouse_button(WIN, left, false, None);
         }
@@ -1105,6 +1114,40 @@ fn a_half_torn_tab_shrinks_back_on_escape_or_release() {
     h.app.render(WIN);
     assert_eq!(morph(&h.app), None, "torn");
     h.app.drag_end(WIN);
+    h.app.mouse_button(WIN, left, false, None);
+}
+
+/// 在栏里拖着（进度 0）又回到按下的地方再按 Esc：画的样子和终点一样，不滑，不要帧。
+#[test]
+#[cfg(target_os = "macos")]
+fn cancelling_where_it_was_pressed_does_not_slide() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    for _ in 0..3 {
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+    }
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    let l = strip(&h.app, WIN);
+    let (x, y) = center(l.tabs[0].tab);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(x + 10.0, y));
+    h.app.render(WIN);
+    h.app.pointer_moved(WIN, px(x, y));
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    let morph = |app: &Session| app.tab_bar_model(ws(app)).morph.map(|m| (m.index, m.t));
+    assert_eq!(morph(&h.app), Some((0, 0.0)), "in the bar");
+    assert!(!ws(&h.app).tab_slide.moving());
+    h.app.key(WIN, escape());
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving(), "nothing to slide back");
+    assert_eq!(morph(&h.app), None);
+    assert_eq!(take_frames(&h.app), [], "no more frames");
     h.app.mouse_button(WIN, left, false, None);
 }
 

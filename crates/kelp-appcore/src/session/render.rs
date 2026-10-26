@@ -113,7 +113,8 @@ impl Session {
         let Some(ws) = self.windows.get(win) else {
             return Reserve::None;
         };
-        // 变形退没退完看上一帧（这一帧的 tab_slide 还没算）。
+        // 变形退没退完看这一帧的 tab_slide（[`Session::paint_frame`] 算完它才来问）：退完的那一帧
+        // 就放开，之后不再要帧，渲染器自己排缩回去的那一帧。
         if ws.dragged_tab().is_some() || ws.tab_slide.morph().is_some() {
             return Reserve::View;
         }
@@ -153,7 +154,6 @@ impl Session {
             "paint after the GPU device was lost"
         );
         self.sync_backdrop(win);
-        let reserve = self.chrome_reserve(win);
         // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
         // 模型、不克隆标题，也不碰任何 pane 的锁。
         let key = self.windows.get(win).and_then(|ws| {
@@ -226,6 +226,8 @@ impl Session {
                 self.commit_renames(win);
             }
         }
+        // tab_slide 算完再定预留：变形在这一帧退完时，这一帧就放开。
+        let reserve = self.chrome_reserve(win);
         let zoomed = self.active_zoomed(win);
         let badge = self.zoom_badge(win);
         let Some(ws) = self.windows.get_mut(win) else {

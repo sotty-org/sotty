@@ -622,6 +622,41 @@ fn dragging_to_the_edge_scrolls_the_grouped_sidebar() {
     release(&mut h);
 }
 
+/// 分组的侧栏里拖着的 tab 按整个 view 算变形：沿侧栏往下拖到 view 的底边以内不变形，越过底边
+/// 半个 TEAR 时变到 0.875，画的矩形和按 view 算的一样。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_grouped_drag_morphs_past_the_edge_of_the_view() {
+    let (mut h, _) = window_of(3, TabPlacement::Left, GroupBy::Status);
+    let view = h.app.windows.view(WIN).unwrap().renderer.window_rect();
+    let (x, _) = tab_center(&h, 1);
+    let drawn = |h: &Offscreen| {
+        let s = ws(&h.app);
+        let w = s.view.as_ref().unwrap();
+        let drag = s.reordering().unwrap();
+        let plain = s.tab_layout(w);
+        (
+            drag.progress(&plain, view),
+            arranged(h).tabs[1],
+            drag.drawn(&plain, view, Instant::now()),
+            plain.tabs[1].tab,
+        )
+    };
+    hold_tab_at(&mut h, 1, (x, view.y + view.h - 2.0));
+    let (t, got, want, tab) = drawn(&h);
+    assert_eq!(t, 0.0, "inside the view");
+    assert_eq!(got, want);
+    assert_eq!((got.tab.w, got.tab.h), (tab.w, tab.h));
+    h.app
+        .pointer_moved(WIN, px(x, view.y + view.h + crate::tabdrag::TEAR / 2.0));
+    h.app.render(WIN);
+    let (t, got, want, tab) = drawn(&h);
+    assert_eq!(t, 0.875, "half a TEAR past the bottom");
+    assert_eq!(got, want);
+    assert_ne!(got.tab.h, tab.h, "morphing");
+    release(&mut h);
+}
+
 /// 分组的侧栏和不分组时一样收系统拖动：拖出去的 tab 原位收起，经过时有落点，指针在两端时自动
 /// 滚动。
 #[test]

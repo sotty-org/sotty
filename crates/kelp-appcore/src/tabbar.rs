@@ -769,7 +769,7 @@ pub(crate) fn tab_rects(tab: Rect) -> TabRects {
 }
 
 /// 同 [`tab_rects`]，标题再往里缩 `indent`（分组的侧栏）。右边那一格不动，标题变窄。
-fn indented(tab: Rect, indent: f32) -> TabRects {
+pub(crate) fn indented(tab: Rect, indent: f32) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
     let slot = Rect::new(tab.x + tab.w - PAD_X - SLOT, mid - SLOT / 2.0, SLOT, SLOT);
     let title_x = tab.x + PAD_X + indent;
@@ -3393,7 +3393,7 @@ mod tests {
             groups: Vec::new(),
         };
         let colors = kelp_render::theme::Theme::dark().ui;
-        let mut render = |model: &TabBarModel| {
+        let mut render = |model: &TabBarModel, arranged: &Layout| {
             let mut ui = UiList::new(renderer.text_measurer());
             // 白底：黑色的阴影落在默认的黑色清屏色上看不出来。build 会先清空，这里直接画 chrome。
             ui.rect(
@@ -3404,7 +3404,7 @@ mod tests {
                     radius: 0.0,
                 },
             );
-            build_chrome(&mut ui, model, &arranged, &colors);
+            build_chrome(&mut ui, model, arranged, &colors);
             let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
             for _ in 0..200 {
                 let mut frame = renderer.begin_frame();
@@ -3418,7 +3418,7 @@ mod tests {
             assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
             renderer.read_offscreen().unwrap()
         };
-        let (pw, _, clipped) = render(&model);
+        let (pw, _, clipped) = render(&model, &arranged);
         let morph = |t: f32| Morph {
             index: 1,
             t,
@@ -3426,9 +3426,17 @@ mod tests {
             backdrop: Rgba::rgb(0, 0, 0),
         };
         model.morph = Some(morph(0.0));
-        let (_, _, start) = render(&model);
+        let (_, _, start) = render(&model, &arranged);
         model.morph = Some(morph(1.0));
-        let (_, _, end) = render(&model);
+        let (_, _, end) = render(&model, &arranged);
+        // 在栏里（进度 0）：变形和平时画这个 tab 一模一样，被拖的 tab 只画一次（画两遍时字的
+        // 抗锯齿边会叠深）。
+        model.morph = None;
+        let (_, _, plain) = render(&model, &l);
+        model.morph = Some(morph(0.0));
+        let (_, _, once) = render(&model, &l);
+        assert!(plain == once, "the dragged tab is drawn twice");
+        model.morph = Some(morph(1.0));
         let px = |buf: &[u8], x: f32, y: f32| {
             let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
             Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
@@ -3472,13 +3480,13 @@ mod tests {
             image: Some(red.clone()),
             ..morph(1.0)
         });
-        let (_, _, image) = render(&model);
+        let (_, _, image) = render(&model, &arranged);
         // 到一半：图半透明，底下的底色透出来。
         model.morph = Some(Morph {
             image: Some(red.clone()),
             ..morph(0.5)
         });
-        let (_, _, half) = render(&model);
+        let (_, _, half) = render(&model, &arranged);
         let mid = (shape.x + shape.w / 2.0, shape.y + shape.h / 2.0);
         assert_ne!(px(&half, mid.0, mid.1), Rgba::rgb(255, 0, 0), "fading in");
         // 到 1：圆角以内整块都是图，标题没画。
