@@ -1453,12 +1453,9 @@ fn next_on_screen(layout: &Layout, count: usize) -> impl Fn(usize) -> Option<usi
         if layout.headers.is_empty() {
             return (i + 1 < count).then_some(i + 1);
         }
-        let shown = |r: Rect| r.w > 0.0 && r.h > 0.0;
         let t = layout.tabs.get(i)?.tab;
-        if !shown(t) {
-            return None;
-        }
         let right = t.x + t.w;
+        let shown = |r: Rect| r.w > 0.0 && r.h > 0.0;
         let label_between = |x: f32| layout.headers.iter().any(|h| h.x >= right - 0.5 && h.x < x);
         layout.tabs[..count.min(layout.tabs.len())]
             .iter()
@@ -2463,6 +2460,11 @@ mod tests {
         assert_eq!(l.headers[1].x, 100.0 + 2.0 * 72.0 + GROUP_GAP - 130.0);
         assert_eq!(hit(&l, 0.0, 10.0), Some(Hit::Tab(0)));
         assert_eq!(l.plus.x, 366.0, "the plus stays at the right");
+        assert_eq!(
+            layout_for_rows(&c, Some(&rows), &labels, 4, 1.0e6),
+            l,
+            "scrolled past the end"
+        );
     }
 
     /// 组标签的宽度：左右各 10，图标各 12 + 4，组名量出来多宽算多宽；收起时加上个数，有状态再加
@@ -2519,7 +2521,6 @@ mod tests {
         assert_eq!(next(0), None, "a label comes next");
         assert_eq!(next(2), Some(3));
         assert_eq!(next(3), None, "the last one");
-        assert_eq!(next(4), None, "hidden");
         let plain = layout_for_rows(&c, None, &[], 3, 0.0);
         let next = next_on_screen(&plain, 3);
         assert_eq!((next(0), next(1), next(2)), (Some(1), Some(2), None));
@@ -3236,6 +3237,7 @@ mod tests {
             header("kelp", 2, false, true, None),
             header("Working", 12, true, false, Some(TabStatus::Blocked(None))),
             header(&"W".repeat(40), 3, true, false, None),
+            header("a", 5, false, false, None),
         ];
         let model = TabBarModel {
             tabs: (0..4)
@@ -3246,7 +3248,7 @@ mod tests {
                     bypass: false,
                 })
                 .collect(),
-            active: 2,
+            active: 1,
             hovered: Some(Hit::Header(2)),
             dragging: None,
             morph: None,
@@ -3266,8 +3268,16 @@ mod tests {
         assert!(labels[1] > labels[0], "{labels:?}");
         assert_eq!(labels[2], LABEL_MAX);
         let c = top_chrome(Rect::new(0.0, 0.0, w, H), 80.0);
-        // 收起的组里只露出当前 tab（第 2 个）；第 3 个藏起来。
-        let rows = [Header(0), Tab(0), Tab(1), Header(1), Tab(2), Header(2)];
+        // 收起的组里露出第 2 个 tab（行直接给，和活动 tab 无关），第 3 个藏起来。
+        let rows = [
+            Header(0),
+            Tab(0),
+            Tab(1),
+            Header(1),
+            Tab(2),
+            Header(2),
+            Header(3),
+        ];
         let l = layout_for_rows(&c, Some(&rows), &labels, model.tabs.len(), 0.0);
         assert_eq!(l.headers.iter().map(|r| r.w).collect::<Vec<_>>(), labels);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -3354,6 +3364,22 @@ mod tests {
         assert_eq!(inked(gap, hover), 0, "the name runs into the count");
         let title = Rect::new(r.x + PAD_X, r.y + 6.0, 20.0, r.h - 12.0);
         assert!(inked(title, hover) > 0, "no name");
+
+        // 展开的组不画个数：最窄的标签里组名后面空着。
+        let r = l.headers[3];
+        assert_eq!(r.w, LABEL_MIN);
+        let after = Rect::new(
+            r.x + PAD_X + 10.0,
+            r.y + 6.0,
+            r.w - 2.0 * PAD_X - 10.0,
+            r.h - 12.0,
+        );
+        assert_eq!(inked(after, bg), 0, "a count on an expanded group");
+
+        // 挨着活动 tab 的不画分隔线：tab 0 的右边就是活动的 tab 1。
+        let t = l.tabs[0].tab;
+        let edge = Rect::new(t.x + t.w - 1.0, t.y + 12.0, 2.0, t.h - 24.0);
+        assert_eq!(inked(edge, bg), 0, "a separator next to the active tab");
     }
 
     /// 离屏画分组的侧栏，看组标题：折叠箭头分展开和收起，Needs Attention 多一只手、标题往后挪，
