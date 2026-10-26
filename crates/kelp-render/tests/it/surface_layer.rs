@@ -338,9 +338,13 @@ fn chrome_sublayer_follows_the_contract() {
     assert!(sub.isHidden(), "整个在窗口右边");
     r.set_chrome_rect(Rect::new(600.0, 0.0, 120.0, 30.0));
     assert!(!sub.isHidden());
-    // 宽或高是 0：藏起来
+    // 宽或高是 0：藏起来（离开窗口左边，不是因为在窗口外面才藏）
     r.set_chrome_rect(Rect::new(0.0, 0.0, 0.0, 30.0));
     assert!(sub.isHidden());
+    r.set_chrome_rect(Rect::new(10.0, 0.0, 0.0, 30.0));
+    assert!(sub.isHidden(), "宽为 0");
+    r.set_chrome_rect(Rect::new(10.0, 0.0, 30.0, 0.0));
+    assert!(sub.isHidden(), "高为 0");
 
     drop(r);
     assert!(
@@ -398,6 +402,11 @@ fn resizing_while_another_thread_draws_on_the_same_gpu() {
             let mut frames = 0;
             while !stop.load(Ordering::Relaxed) {
                 present_one(&mut off);
+                // 读回也要提交（拖动缩略图就是这样），一样不能和 configure 撞上
+                assert!(
+                    off.read_offscreen_within(std::time::Duration::from_secs(5))
+                        .is_some()
+                );
                 frames += 1;
             }
             frames
