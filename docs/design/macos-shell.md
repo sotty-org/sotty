@@ -758,6 +758,7 @@ typedef struct {
 | 帧 | `REQUEST_FRAME` | — | 无（必须处理） |
 | 窗口 | `SET_TITLE`、`SET_MIN_SIZE`、`TOGGLE_FULLSCREEN`、`SET_APPEARANCE`、`SET_BACKGROUND`、`TITLEBAR_PRESS`、`CLOSE_WINDOW`、`NEW_WINDOW`（预留） | 字符串、尺寸、明暗、颜色 | — |
 | tab（窗口效果） | `TABS_CHANGED`、`BEGIN_TAB_DRAG`、`BEGIN_PANE_DRAG`、`BEGIN_INLINE_EDIT`、`END_INLINE_EDIT` | tab 列表快照（JSON，播报和点通知用），每次派发前比一次、没变不发；拖出 tab 条的 tab、按下抓手的 pane（开系统拖动会话）；就地改名的输入框。见本节末的"回到 Drawn" | 拖动、改名做不了 |
+| 查找（窗口效果，ABI 23） | `FIND_SHOW`、`FIND_HIDE`、`FIND_STATUS`、`FIND_FRAME` | 查询串、Match Case、要不要聚焦；计数；查找栏所在的区域。见 `find.md` §4 | 查找做不了 |
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
 | 提示框（排队） | `SHOW_DIALOG`、`DISMISS_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
 | 菜单 | `POPUP_MENU`（排队；id、位置、项）、`MENU_STATE_CHANGED`（Swift 下次 validate 时重新查询） | JSON | — |
@@ -1600,6 +1601,16 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - Import 页底部的按钮条（Open Settings File、Import）：⌘, 打开 Settings，侧栏点 Import。按钮和其他页的按钮一样；按钮条贴着窗口底边，没有圆角玻璃底，也没有边距。
   - 设置窗口在前面时（开着一个终端 tab）：⌘W 关掉的是设置窗口，终端的 tab 还在；菜单里 New Tab、Clear to Start、Increase Font Size 是灰的，按 ⌘T、⌘K、⌘+ 没反应；⌘, 和 ⌘Q 照常。SettingsTests 里换掉 key window 测过 validate 和 ⌘W，这里看真的 key window 和真的按键。
   - 位置和大小：把设置窗口拖到别处、改大小，退出 Kelp 再打开，按 ⌘,：回到上次的位置和大小。有外接屏的话，把窗口放在外接屏上，退出 Kelp，拔掉外接屏，再打开：窗口出现在现有的屏上（【实测】存下的位置在已经不在的屏上时，AppKit 读回时会拉回屏幕上，用的是不显示的窗口）。
+- 查找栏（`find.md` §4）：
+  - `seq 1 3000` 以后按 ⌘F：查找栏浮在右上角，输入框有焦点。打 `12`：计数显示 "N of 160" 左右（1 到 3000 里有 160 处，提示符里有的话再多几处），不带 "+"；匹配都高亮，当前项颜色不同。再查 `1`：超过 1000 处，计数带 "+"。
+  - Return、Shift-Return、⌘G、⇧⌘G：当前项前后跳，到头循环，跳到的那一行露出来、不被查找栏挡住。打开 VoiceOver（⌘F5）时每跳一次念一遍计数，看完关掉。
+  - 跑 `echo ABC; echo abc`，查 `abc`，点 Match Case：图标变成强调色，只剩小写的 abc 高亮，总数减半；再点一下恢复。
+  - 打一串找不到的字：显示 "No Matches"。清空输入框：计数消失，高亮消失。
+  - 中文输入法：在输入框里打拼音，组字中计数不变；选字确认以后才查。先在终端里选中一段字，再点进输入框打拼音，组字中按 ⌘E：输入框换成选区的字，没确认的拼音丢掉，计数是选区那段字的（这一条测试里没有真的输入法，只能手动看）。
+  - Esc：查找栏收起，光标回到终端；当前项成了选区，⌘C 能复制。再按 ⌘G：用刚才的字重新打开。
+  - 指针移到查找栏上：是箭头，不是 I 形；从链接上移过去，链接的下划线消失。点查找栏的空白处，终端里不出现选区。
+  - 分屏以后在右边的 pane 里 ⌘F：查找栏在那个 pane 的右上角。拖窄窗口：查找栏跟着右边缘走，最窄 240 pt，再窄就往左伸出。
+  - 外观：浅色和深色下查找栏的底、阴影、圆角，和输入框、按钮的对比度。
 
 - agent 通知的隐私：通知标题是 tab 的标题，可能带路径和主机名，锁屏上看得到。要不要做成设置（例如锁屏上不显示标题）以后再说。
 

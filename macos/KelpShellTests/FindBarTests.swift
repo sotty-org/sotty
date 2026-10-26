@@ -298,3 +298,74 @@ final class FindBarTests: XCTestCase {
         XCTAssertFalse(controller.window.isVisible)
     }
 }
+
+// MARK: 接真库
+
+extension RuntimeTests {
+    /// 查找栏接真库：tab 里是真的 zsh（isolateShell），屏幕上有一行提示符。Find… 打开查找栏、输入框
+    /// 拿到焦点；输入提示符里的字，Rust 扫完报 "1 of 1"；Return 跳一步、播报一次；查不到时
+    /// "No Matches"；Esc 收起、焦点回到终端，当前项成了选区；关着时 Find Next 用记着的查询串再打开。
+    /// 窗口只建不显示，按键在进程内合成，经 NSWindow.sendEvent 交给自己的窗口。隐藏的窗口 view 的
+    /// display link 不回调，所以下一轮 run loop 画。
+    func testTheFindBarSearchesTheScreen() throws {
+        let savedLink = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        defer { TerminalWindowController.usesDisplayLink = savedLink }
+        let restore = try isolateShell()
+        defer { restore() }
+        let saved = FindBar.announce
+        var announced: [String] = []
+        FindBar.announce = { announced.append($0) }
+        defer { FindBar.announce = saved }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        runtime.start()
+        XCTAssertTrue(waitForLine(controller, Self.prompt, seconds: 15), "no prompt on screen")
+        let window = controller.window
+        let keyWindow = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { window }
+        defer { MenuKeys.keyWindow = keyWindow }
+        func key(_ chars: String, _ code: UInt16) {
+            window.sendEvent(
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: chars,
+                    charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!)
+        }
+        func type(_ text: String) {
+            for c in text { key(String(c), 0) }
+        }
+        func count() -> String? {
+            guard let bar = controller.findBar, !bar.count.isHidden else { return nil }
+            return bar.count.stringValue
+        }
+
+        runtime.perform(try commandID(runtime, "Find…"), isRepeat: false)
+        waitUntil("the find bar", controller.findBar != nil, tick: { runtime.tick() }) { $0 }
+        let bar = try XCTUnwrap(controller.findBar)
+        XCTAssertTrue((window.firstResponder as? NSText)?.delegate === bar.field, "the field has the focus")
+        XCTAssertEqual(bar.frame.maxX, controller.view.bounds.width - FindBar.margin, "the top right corner")
+        type("kelp-idle")
+        waitUntil("one match", count(), tick: { runtime.tick() }) { $0 == "1 of 1" }
+        key("\r", 36)
+        waitUntil("a step announced", announced, tick: { runtime.tick() }) { $0 == ["1 of 1"] }
+        type("zq")
+        waitUntil("no match", count(), tick: { runtime.tick() }) { $0 == "No Matches" }
+        for _ in 0..<2 { key("\u{7f}", 51) }
+        waitUntil("the match again", count(), tick: { runtime.tick() }) { $0 == "1 of 1" }
+
+        key("\u{1b}", 53)
+        waitUntil("the bar closed", controller.findBar == nil, tick: { runtime.tick() }) { $0 }
+        XCTAssertTrue(window.firstResponder === controller.view, "the focus goes back")
+        XCTAssertEqual(controller.selectionText(), "kelp-idle", "the match becomes the selection")
+
+        runtime.perform(try commandID(runtime, "Find Next"), isRepeat: false)
+        waitUntil("the bar again", controller.findBar?.field.stringValue, tick: { runtime.tick() }) {
+            $0 == "kelp-idle"
+        }
+        XCTAssertFalse(window.isVisible)
+        try assertHistoryIsOurs()
+    }
+}
