@@ -6,13 +6,13 @@ use crate::group_drag::{self, Drop};
 use crate::groups::{self, Basis, Group, GroupKey};
 
 impl Session {
-    /// `win` 的侧栏分成的组，组内按 tab 列表的顺序（§2）。不分组、tab 在上方时是 None。
+    /// `win` 的 tab 分成的组，组内按 tab 列表的顺序（§2）。tab 在侧栏和上方时一样；不分组时是 None。
     ///
     /// 推导出的依据变了的覆盖在这里作废。按文件夹分组时，还没找过的项目根交给后台线程，
     /// 找完以后重画。
     pub(super) fn sidebar_groups(&mut self, win: WindowId) -> Option<Vec<Group>> {
         let by = self.group_by;
-        if by == GroupBy::None || self.config.window.tab_position == TabPlacement::Top {
+        if by == GroupBy::None {
             return None;
         }
         let order: Vec<TabId> = self.windows.get(win)?.tabs.iter().collect();
@@ -340,20 +340,17 @@ impl WindowState {
             .collect()
     }
 
-    /// 分组的侧栏里栏内拖动时现在松手会落在哪（§6），按没有空位的布局找。不分组、没在拖、指针
-    /// 在侧栏外面（松开就是取消）时为 None。
+    /// 分组时栏内拖动时现在松手会落在哪（§6），按没有空位的布局找。不分组、没在拖、指针在 tab 栏
+    /// 外面（松开就是取消）时为 None。
     pub(super) fn group_drop(&self, v: &View, drag: &TabDrag) -> Option<Drop> {
         let rows = sidebar_rows(v, &self.tabs)?;
         let layout = self.tab_layout(v);
         let lead = drag.lead(&layout)?;
+        // 被拖的 tab 沿排列方向的一半：侧栏是行高，横排是 tab 宽。
+        let t = layout.tabs.get(drag.from())?.tab;
+        let half = if layout.vertical { t.h } else { t.w } / 2.0;
         let collapsed = |g: usize| self.group_collapsed(v, g);
-        group_drag::target(
-            &layout,
-            &rows,
-            collapsed,
-            Some(drag.from()),
-            lead + tabbar::ROW_HEIGHT / 2.0,
-        )
+        group_drag::target(&layout, &rows, collapsed, Some(drag.from()), lead + half)
     }
 
     /// 第 `g` 个组收起着（按上一帧排好的组）。
@@ -377,7 +374,7 @@ impl WindowState {
 
     /// 系统拖动经过分组侧栏、指针在 `at`（逻辑 pt）时松手会落在哪（§6）：按没有空位的行找，拖的
     /// 东西不在这些行里，指针越过一行的中线就算越过了它。窗口里只有拖出去的那个 tab 时它还占着
-    /// 一行，跳过这一行，和栏里拖它一样。不分组、侧栏折叠着、指针不在侧栏上时为 None。
+    /// 一行，跳过这一行，和栏里拖它一样。不分组、侧栏折叠着、指针不在 tab 栏上时为 None。
     pub(super) fn group_drop_at(
         &self,
         v: &View,
@@ -397,7 +394,8 @@ impl WindowState {
             return None;
         }
         let collapsed = |g: usize| self.group_collapsed(v, g);
-        group_drag::target(&layout, &rows, collapsed, torn, at.1)
+        let center = if layout.vertical { at.1 } else { at.0 };
+        group_drag::target(&layout, &rows, collapsed, torn, center)
     }
 
     /// 系统拖动经过时的落点（[`DropMark::Group`]）。

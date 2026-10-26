@@ -372,8 +372,8 @@ struct View {
     tab_scroll: f32,
     /// 上次露出活动 tab 时的活动 tab、tab 数和布局（[`revealed`]）。
     tab_revealed: Option<(usize, usize, Chrome)>,
-    /// 侧栏分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；不分组、tab 在上方
-    /// 时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
+    /// 分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；tab 在侧栏和上方时一样，
+    /// 不分组时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
     groups: Option<(GroupBy, Vec<crate::groups::Group>)>,
     /// tab 在上方分组时各组标签的宽度（[`tabbar::label_width`]），和 `groups` 一起在画帧前刷新；
     /// 侧栏和不分组时是空的。
@@ -1832,8 +1832,9 @@ fn tab_layout(w: &View, tabs: &TabList) -> tabbar::Layout {
     )
 }
 
-/// 侧栏分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题，组里的 tab 按 tab 列表的顺序，
-/// 收起的组只留当前 tab（§7）。上一帧以后新开的 tab 排在最后，关掉的跳过。不分组时为 None。
+/// 分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题（tab 在上方时是组标签），组里的 tab
+/// 按 tab 列表的顺序，收起的组只留当前 tab（§7）。上一帧以后新开的 tab 排在最后，关掉的跳过。
+/// 不分组时为 None。
 fn sidebar_rows(w: &View, tabs: &TabList) -> Option<Vec<tabbar::Row>> {
     let (by, groups) = w.groups.as_ref()?;
     let index: HashMap<TabId, usize> = tabs.iter().enumerate().map(|(i, id)| (id, i)).collect();

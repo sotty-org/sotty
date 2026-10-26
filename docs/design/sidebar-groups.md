@@ -6,7 +6,7 @@
 
 ## 1. 范围
 
-- 只改侧栏。tab 在上方时，tab 条不分组。
+- 侧栏和上方的 tab 条都分组。tab 在上方时每组前面放一个组标签，见第 15 节。【用户 10-26 定，方案 A】
 - 这次做三种分组方式：**不分组**、**按状态**、**按文件夹**。【用户定】
 - 以后要加的方式，先在数据结构里留出位置（第 2 节末尾）：手动建组、按主机（ssh）、按 agent 种类。
 
@@ -105,7 +105,7 @@
 
 - View 菜单和侧栏的右键菜单（在 tab 上、在组标题上、在空白处都有）各放一个 **Group Tabs** 子菜单，里面三项：**None**、**By Status**、**By Project**，当前用的那项打勾。
 - 侧栏的右键菜单里，这个子菜单放在 "Move Tabs to …" 那一段的前面，单独一段。
-- tab 在上方时，整个子菜单变灰。
+- tab 在上方时也能用：View 菜单和 tab 条的右键菜单（在 tab 上、在空白处）都有这个子菜单。
 - 选择记进 state.toml，全 app 一个设置，所有窗口一起变。不写进配置，也不放进 Settings。
 
 ### 侧栏顶上的分组按钮【用户定，kelp-10 10-26 转达】
@@ -139,7 +139,7 @@
    - 【实测，kelp-e2，10-26，对没有显示出来的 NSMenu 调 update()】父项只设 submenu 时，AppKit 把它的 action 设成 submenuAction:，不问 validateMenuItem，子项全不能用时父项照样亮着；在 menu 的 delegate 的 menuNeedsUpdate 里手动设 isEnabled，也被自动启用盖掉。先给父项设一个自己的 action 和 target，再设 submenu，action 不会被换掉，update() 时 validateMenuItem 会问到它。
    - 做法（MenuBar.swift）：菜单栏里带子菜单的项挂 MenuTarget.performSubmenu（什么也不做），validateMenuItem 里对每个子项问一次 validate，至少一项能用时父项能用。右键菜单不自动启用，父项照 JSON 的 enabled。
    - 【待验证，手动】挂了自己 action 的父项在真菜单里照常展开子菜单，点父项本身什么也不发生。
-5. 分组方式全 app 一份（第 2 节），所以这三个命令归 app 的命令（is_app）。Settings 窗口在最前面时也能用，kelp_app_validate_command 也报 checked。tab 在上方时三项都不能用，父项跟着变灰。
+5. 分组方式全 app 一份（第 2 节），所以这三个命令归 app 的命令（is_app）。Settings 窗口在最前面时也能用，kelp_app_validate_command 也报 checked。tab 在侧栏和上方时三项都能用。
 6. ABI 号由 kelp-d9 管：B1c 用 21，这一支写 22；要是这一支先合进 main，由 kelp-d9 改号。commands.rs 是 kelp-d9 的文件，改完把 diff 发给它看。B1c 改了 menus.rs、context_menu.rs、tests/menus.rs，这一支等 B1c 合进 main 以后再 merge main。
 
 TABS_CHANGED 不用改：它照旧按 order 发，不带组。
@@ -222,3 +222,22 @@ steady，每次 paint（µs）：
   - 50 个 tab：不分组 441、按状态 389、按文件夹 473 µs；
   - 20 个 tab：不分组 387、按状态 386、按文件夹 402 µs。
 - 【推断】50 个 tab、按文件夹、连续输出时每秒 120 帧，约 5.6 ms/s，不到一个核的 1%。空闲时不 paint，是 0。
+
+## 15. tab 在上方时【用户 10-26 定方案 A，细节 kelp-10 定】
+
+- 每组前面一个组标签，和 tab 一样高：
+  - 左右各留 10 pt，里面依次是文件夹图标（按 Project 分组时，Other 没有）或举起的手（Needs Attention）、组名；
+  - 收起时靠右再加个数和组里最急的状态图标；展开时没有个数；
+  - 字和侧栏的组标题一样（11 pt，组名半粗，text_dim）；
+  - 宽度按内容量，夹在 40–160 pt；放不下时组名用省略号截断，图标和个数照画。
+  - 没有折叠箭头。展开、收起靠点组标签；无障碍用 accessibilityExpanded（第 11 节）。
+- 第二组起组标签前面空 8 pt。
+- tab 宽度：减掉组标签和组间距以后，剩下的平分给看得见的 tab，夹在 72–240 pt。放不下时整排横向滚动，组标签跟着滚。
+- 收起和侧栏共用同一份状态（按组存在窗口上），换 tab 位置时不变。当前 tab 在收起的组里时照样显示在组标签后面（第 7 节）。
+- 组标签的宽度在画帧前量好，存在窗口上；点击、悬停、滚动都按这一份算，和画出来的一致。
+- 拖动排序、跨组拖、拖到收起的组标签上、系统拖放都和侧栏一样（第 6 节），落点沿 x 算。
+- tab 条上不放分组按钮（横向空间紧），入口是 View 菜单和 tab 条的右键菜单。
+- 按状态分组时，指针停在 tab 条上先不换组【kelp-10 定，第三个提交做】：
+  - 指针在 tab 条里时冻结组的成员，状态图标照常更新；指针离开 tab 条、离开窗口，或者窗口不再是 key window 时，按新状态重排，滑过去。不设上限。
+  - 拖动中冻结。键盘切 tab 不延迟，按冻结的那份顺序走。新开的 tab 马上放进它的组。按 Project 分组不冻结。tab 在侧栏时不冻结。
+

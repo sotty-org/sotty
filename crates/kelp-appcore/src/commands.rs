@@ -154,8 +154,6 @@ pub enum When {
     TabExists(usize),
     /// tab 在左边或右边的侧栏里（上方布局没有侧栏可折叠）。
     TabsOnSide,
-    /// 配置里 tab 放在侧栏里，不管命令落没落在窗口上：给全 app 的侧栏设置用（Group Tabs）。
-    SidebarLayout,
     /// 前端能开新窗口（Swift 外壳能，winit 前端不能）。
     CanOpenWindows,
     /// 命令落在一个窗口上（菜单命令是窗口接住的）。
@@ -214,7 +212,6 @@ impl When {
             When::MultipleTabs => state.tab_count() > 1,
             When::TabExists(i) => i < state.shown_tab_count(),
             When::TabsOnSide => state.has_window() && state.tabs_on_side(),
-            When::SidebarLayout => state.tabs_on_side(),
             When::CanOpenWindows => state.can_open_windows(),
             When::HasWindow => state.has_window(),
             When::CanOpenTab => state.can_open_tab(),
@@ -658,48 +655,39 @@ pub static COMMANDS: &[Command] = &[
             &[],
         ),
     ),
-    // 侧栏的分组方式（sidebar-groups.md §8）：全 app 一个，Settings 在前面时也能改；tab 在上方时
-    // 没有侧栏，三项都变灰。没有快捷键。
-    when(
-        When::SidebarLayout,
-        in_submenu(
-            GROUP_TABS,
-            cmd(
-                A::GroupTabs(GroupBy::None),
-                "group_tabs_none",
-                "None",
-                Some(M::View),
-                &[],
-                &[],
-            ),
+    // 分组方式（sidebar-groups.md §8）：全 app 一个，Settings 在前面时也能改；tab 在侧栏和上方时
+    // 都能用。没有快捷键。
+    in_submenu(
+        GROUP_TABS,
+        cmd(
+            A::GroupTabs(GroupBy::None),
+            "group_tabs_none",
+            "None",
+            Some(M::View),
+            &[],
+            &[],
         ),
     ),
-    when(
-        When::SidebarLayout,
-        in_submenu(
-            GROUP_TABS,
-            cmd(
-                A::GroupTabs(GroupBy::Status),
-                "group_tabs_by_status",
-                "By Status",
-                Some(M::View),
-                &[],
-                &[],
-            ),
+    in_submenu(
+        GROUP_TABS,
+        cmd(
+            A::GroupTabs(GroupBy::Status),
+            "group_tabs_by_status",
+            "By Status",
+            Some(M::View),
+            &[],
+            &[],
         ),
     ),
-    when(
-        When::SidebarLayout,
-        in_submenu(
-            GROUP_TABS,
-            cmd(
-                A::GroupTabs(GroupBy::Folder),
-                "group_tabs_by_folder",
-                "By Project",
-                Some(M::View),
-                &[],
-                &[],
-            ),
+    in_submenu(
+        GROUP_TABS,
+        cmd(
+            A::GroupTabs(GroupBy::Folder),
+            "group_tabs_by_folder",
+            "By Project",
+            Some(M::View),
+            &[],
+            &[],
         ),
     ),
     // 按住 Shift 时 logical key 可能已经是 `{` / `}`，两种都认；菜单上用带 Shift 的那个。

@@ -42,7 +42,15 @@ fn tabs_group_by_their_status() {
     );
 
     app.config.window.tab_position = TabPlacement::Top;
-    assert_eq!(app.sidebar_groups(WIN), None, "the tab bar is not grouped");
+    assert_eq!(
+        app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::NeedsAttention, &[asking.tab]),
+            group(GroupKey::Working, &[busy.tab]),
+            group(GroupKey::Other, &[idle.tab]),
+        ]),
+        "the top bar groups the same way"
+    );
 }
 
 /// 拖到别的组的 tab 留在那里，直到它的状态变了；tab 关掉时覆盖跟着删。
@@ -1294,24 +1302,26 @@ fn chrome_pixels(h: &mut Offscreen) -> Vec<u8> {
     r.read_offscreen_of(Layer::Chrome).unwrap().2
 }
 
-/// 分组只改分了组的侧栏：tab 在上方时换分组方式逐像素不变；侧栏分组再取消，回到原来的像素。
-/// 比的是终点，打开减弱动态效果，不滑。
+/// 侧栏和上方的 tab 栏都会分组：换成按状态分组，像素变了；再取消分组，回到原来的像素。比的是
+/// 终点，打开减弱动态效果，不滑。
 #[test]
 #[cfg(target_os = "macos")]
-fn grouping_leaves_the_top_bar_and_the_plain_sidebar_alone() {
-    let (mut h, _) = window_of(3, TabPlacement::Top, GroupBy::None);
-    h.app.set_reduce_motion(true);
-    let plain = chrome_pixels(&mut h);
-    h.app.set_group_by(GroupBy::Status);
-    assert!(chrome_pixels(&mut h) == plain, "the top bar changed");
-
-    let (mut h, _) = window_of(3, TabPlacement::Left, GroupBy::None);
-    h.app.set_reduce_motion(true);
-    let plain = chrome_pixels(&mut h);
-    h.app.set_group_by(GroupBy::Status);
-    assert!(chrome_pixels(&mut h) != plain, "grouped rows look the same");
-    h.app.set_group_by(GroupBy::None);
-    assert!(chrome_pixels(&mut h) == plain, "the plain sidebar changed");
+fn ungrouping_restores_the_plain_tab_bar() {
+    for placement in [TabPlacement::Top, TabPlacement::Left] {
+        let (mut h, _) = window_of(3, placement, GroupBy::None);
+        h.app.set_reduce_motion(true);
+        let plain = chrome_pixels(&mut h);
+        h.app.set_group_by(GroupBy::Status);
+        assert!(
+            chrome_pixels(&mut h) != plain,
+            "{placement:?}: grouped looks plain"
+        );
+        h.app.set_group_by(GroupBy::None);
+        assert!(
+            chrome_pixels(&mut h) == plain,
+            "{placement:?}: the plain bar changed"
+        );
+    }
 }
 
 /// 分组方式全 app 一个：换了以后每个窗口都重画（另一个窗口的侧栏也要排成组）；没换不重画。
@@ -1343,11 +1353,22 @@ fn changing_the_grouping_redraws_every_window() {
 /// 按状态分组的四个 tab：t1、t3 在跑（Working），t0、t2 空闲（Other）。看到的顺序是 t1 t3 t0 t2。
 #[cfg(target_os = "macos")]
 fn seen_in_groups() -> (Offscreen, Vec<TabId>) {
+    seen_in_groups_at(TabPlacement::Left)
+}
+
+/// 同 [`seen_in_groups`]，tab 在 `placement`。tab 在上方时窗口宽 1000 pt（2x），4 个 tab 和两个
+/// 组标签放得下，不用滚。
+#[cfg(target_os = "macos")]
+fn seen_in_groups_at(placement: TabPlacement) -> (Offscreen, Vec<TabId>) {
     use kelp_agents::AgentState;
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
-    app.config.window.tab_position = TabPlacement::Left;
-    let mut h = offscreen(app);
+    app.config.window.tab_position = placement;
+    let mut h = if placement == TabPlacement::Top {
+        offscreen_at(app, (2000, 500), 2.0)
+    } else {
+        offscreen(app)
+    };
     let tabs: Vec<FakeTab> = (0..4)
         .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
         .collect();
@@ -2063,4 +2084,107 @@ fn regrouping_while_dragging_leaves_the_hover_alone() {
     }
     h.app
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+}
+
+/// tab 在上方时也分组：每组前面一个组标签，宽度是画帧前量好的；从左往右按组排。点组标签收起，
+/// 组里别的 tab 藏起来，标签加上个数变宽；再点展开。侧栏不量组标签。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_top_bar_groups_behind_labels() {
+    let (mut h, t) = seen_in_groups_at(TabPlacement::Top);
+    let layout = |app: &Session| ws(app).tab_layout(app.windows.view(WIN).unwrap());
+    let labels = |app: &Session| app.windows.view(WIN).unwrap().group_labels.clone();
+    let l = layout(&h.app);
+    assert!(!l.vertical);
+    assert_eq!(labels(&h.app).len(), 2);
+    assert_eq!(
+        l.headers.iter().map(|r| r.w).collect::<Vec<_>>(),
+        labels(&h.app)
+    );
+    // Working 的标签、t1、t3，Other 的标签、t0、t2。
+    let x = |i: usize| l.tabs[i].tab.x;
+    assert!(l.headers[0].x < x(1) && x(1) < x(3) && x(3) < l.headers[1].x);
+    assert!(l.headers[1].x < x(0) && x(0) < x(2));
+    assert_eq!(ws(&h.app).seen_tabs(), Some(vec![t[1], t[3], t[0], t[2]]));
+    // ⌘ 数字按看到的顺序。
+    let active = |h: &Offscreen| ws(&h.app).tabs.active().unwrap();
+    h.app.perform(WIN, Action::SelectTab(2));
+    assert_eq!(active(&h), t[0]);
+    h.app.perform(WIN, Action::SelectTab(1));
+    assert_eq!(active(&h), t[3]);
+
+    // 当前 tab t3 在 Working；收起 Other。
+    let open = labels(&h.app)[1];
+    let (cx, cy) = center(l.headers[1]);
+    click_at(&mut h.app, (cx * 2.0, cy * 2.0));
+    h.app.render(WIN);
+    let l = layout(&h.app);
+    assert_eq!(
+        (l.tabs[0].tab.w, l.tabs[2].tab.w),
+        (0.0, 0.0),
+        "Other is collapsed"
+    );
+    assert!(labels(&h.app)[1] > open, "the count widens the label");
+    let (cx, cy) = center(l.headers[1]);
+    click_at(&mut h.app, (cx * 2.0, cy * 2.0));
+    h.app.render(WIN);
+    let l = layout(&h.app);
+    assert!((0..4).all(|i| l.tabs[i].tab.w > 0.0), "expanded again");
+    assert_eq!(labels(&h.app)[1], open);
+
+    let (h, _) = seen_in_groups();
+    assert!(h.app.windows.view(WIN).unwrap().group_labels.is_empty());
+}
+
+/// tab 在上方时拖动排序和侧栏一样按组放（§6）：拖到别的组记一条覆盖，组内拖只改顺序；落点按
+/// x 算。
+#[test]
+#[cfg(target_os = "macos")]
+fn dragging_in_the_top_bar_follows_the_groups() {
+    let (mut h, t) = seen_in_groups_at(TabPlacement::Top);
+    // t0 在 Other，拖到 Working 的 t3 上：插在 t1 后面，空位就是 t3 原来那一格。
+    let old = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    hold_tab_on(&mut h, 0, 3);
+    assert_eq!(ws(&h.app).tab_drop_slot(None), Some(old.tabs[3].tab));
+    release(&mut h);
+    assert_eq!(h.tabs(WIN), [t[1], t[0], t[2], t[3]]);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[1], t[0], t[3]]),
+            group(GroupKey::Other, &[t[2]]),
+        ])
+    );
+    assert_eq!(h.app.overrides.count(), 1);
+
+    // 组内：t1 拖到 t3 上，排到 t3 后面。
+    hold_tab_on(&mut h, 0, 3);
+    release(&mut h);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0], t[3], t[1]]),
+            group(GroupKey::Other, &[t[2]]),
+        ])
+    );
+    assert_eq!(h.app.overrides.count(), 1);
+}
+
+/// tab 在上方分组时收系统拖动：经过时按组找落点，指针到右端时自动滚动，取消了顺序不变。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_grouped_top_bar_takes_drops() {
+    let (mut h, t) = window_of(12, TabPlacement::Top, GroupBy::Status);
+    h.app.tab_select(WIN, t[0]);
+    h.app.render(WIN);
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let (x, y) = center(l.tabs[0].tab);
+    tear(&mut h, 0);
+    let over = h.app.drop_hover(WIN, px(x + 10.0, y), DropKind::Tab);
+    assert!(matches!(over, Some(DropAt::Group(_))), "{over:?}");
+    let end = (l.area.x + l.area.w - 1.0, l.area.y + 10.0);
+    h.app.drop_hover(WIN, px(end.0, end.1), DropKind::Tab);
+    assert!(ws(&h.app).edge_scroll.is_some(), "scrolling");
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), t);
 }
