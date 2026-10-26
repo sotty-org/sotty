@@ -173,6 +173,13 @@ TABS_CHANGED 不用改：它照旧按 order 发，不带组。
   - 收起的标题 label 后面再加最急的状态，例如 "Needs Attention, 3 tabs, Waiting for you"（kelp-ac 10-26）；没有需要提醒的状态时不加这一段：
     - 不写 "collapsed"：展开、收起用 accessibilityExpanded 表示，VoiceOver 自己会读；label 里再写一遍会读两次，展开后还得改 label。
     - 状态那一段用 tab 的 label 里同一句话（TabStatus::tooltip 的第一行），同一个状态在组标题和 tab 上听到的一样，文案只在一处维护。
+- tab 在上方时（第 15 节）规则同上，kelp-ac 10-26 核过：
+  - 组标签和 tab 是兄弟元素，按画面从左到右排；容器的 label 照样是 "Tabs"。
+  - 组标签的 role、label、expanded、按下切换都和侧栏的组标题一样。画面上组名截断时，AX label 照样给完整的组名。
+  - 矩形按 Layout.headers 给。滚出可见区的组标签和 tab 按同一个规则报；A2b 里"滚进可见区"的动作组标签也要有。
+  - 冻结换组时，Rust 报的顺序就是冻结的那份，和画面一致；重排时发 layoutChanged。
+  - 查询结果要带方向（水平或垂直）：【事实】ABI 19 删了 TAB_LAYOUT_CHANGED，Swift 现在不知道 tab 在哪；Swift 要拿方向给容器设 accessibilityOrientation。字段名和格式在 A2b 草案里定。
+  - 【待验证】VoiceOver 光标停在 tab 条上时冻不冻结，留到 A2b 实测，现在只按指针算；AppKit 能不能知道 VoiceOver 光标在哪还不清楚。
 - 分组按钮（第 8 节）：role 是弹出按钮（AXPopUpButton），label "Group Tabs"，value 是现在的分组方式（例如 "By Status"），按下在按钮的位置弹分组菜单。已加进 A2b 的列表（kelp-ac 10-26）。
   - 【推断，kelp-ac】VoiceOver 会读成 "Group Tabs, By Status, pop-up button"：听得出按下会弹菜单，也不用打开菜单就知道现在怎么分组。普通 button 只读 "Group Tabs, button"。
   - A2b 的查询除了矩形还要给这个按钮现在的值；AX 的按下动作走 Session::open_group_menu。这两处写在 A2b 草案里。
