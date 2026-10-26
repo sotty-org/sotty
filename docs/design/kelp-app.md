@@ -621,13 +621,17 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   4. 结果写进 `Tab.agent`，刷新 `TabBarModel`。
 - 内核必须应答 `OSC 7501;?`，这条路径在 PTY 线程内完成（§1.4），app 不用管。
 - **显示**（遵守 AGENTS.md：No sparkles，朴素图标，英文，大小写按 AGENTS.md；用户 2026-10-22 定）：
-  - 位置：状态图标在 tab 右边、关闭按钮左边（原来 bypass 挂锁的位置），位置固定，关闭按钮出现、消失时不跳。标题从左边内边距直接开始，左边不留图标位。有图标时标题截到图标左边；没有图标（Idle）时标题可以占到图标原来的位置，一直到关闭按钮左边。横排和竖排（侧栏）一样（`tabbar.rs` 的 `tab_rects`）。
-  - tooltip 只在图标本身上；点到图标是选中 tab，不是关闭。文案是 sentence-style 的短语，不加句号。agent 带着绕过权限确认的参数时，tooltip 另起一行 "Permissions bypassed"（分屏时只看显示出来的那个状态所属的 pane，splits.md）；不再单独画 bypass 的图标，Idle 时 bypass 看不出来。
-  - 就地改名的输入框一直给图标留着位置，图标出现、消失时输入框不挪，改名不会被提交。
+  - 位置（用户 2026-10-26 改，示意页 kelp-board/spinner.html 的"甲"）：状态图标和关闭按钮合成 tab 右边的一格（`TabRects::slot`，16 pt，状态图标 12 pt 画在正中）。平时这一格显示状态，没有状态（Idle）就空着；指针在这个 tab 上（`Hit::Tab` 或 `Hit::Close`）时换成 ×，活动 tab 也一样，活动 tab 平时不再显示 ×。标题从左边内边距开始，一直排到这一格左边 6 pt，不随有没有状态变宽变窄；原来状态和 × 分开放时中间那 20 pt 给了标题。横排和竖排（侧栏）一样（`tabbar.rs` 的 `tab_rects`）。
+  - 拖 tab、tab 正在滑（`tab_slide`）的时候，这一格照旧显示状态，不换成 ×，也不出 tooltip（kelp-10 定）。松手后指针还停在某个 tab 上，就按悬停处理。
+  - 指针在 tab 上时 Blocked 的蓝点被 × 盖住，看不见；用户 2026-10-26 选这个方案时接受了这一点，状态的说明从 tooltip 看。
+  - tooltip：这一格上只有 × 的 "Close Tab"（title-style，不带快捷键：Close Tab 命令没有绑键，⌘W 先关 pane，× 关的也可能不是活动 tab）。tab 的其余部分有状态时出状态的说明，文案是 sentence-style 的短语，不加句号；没有状态就没有 tooltip。agent 带着绕过权限确认的参数时，状态的说明另起一行 "Permissions bypassed"（分屏时只看显示出来的那个状态所属的 pane，splits.md）；不再单独画 bypass 的图标，Idle 时 bypass 看不出来。指针从标题移进这一格，tooltip 从状态换成 "Close Tab"，移出来再换回去，每次只发一条 `SET_TOOLTIP`。
+  - 点这一格是关 tab（按下和松开都在同一个 tab 的这一格上才关）。
+  - 无障碍不读悬停的 tooltip：TABS_CHANGED 里每个 tab 的 `status`、`tooltip` 字段照旧是状态和状态的说明，VoiceOver 的 label 和播报不变（kelp-ac 核过）。
+  - 就地改名的输入框和标题区一样宽，状态变了输入框也不挪，改名不会被提交。
 
   | 状态 | tab 上的标记 | tooltip 文案 |
   |---|---|---|
-  | working | 小圆弧 spinner，约 8 fps；用 `WaitUntil` 驱动，只重画 tab 栏那一条 | "Working" |
+  | working | 8 根辐条的 spinner，每秒 8 步，每一步最亮的那根顺时针挪一格，后面几根依次变暗（用户 2026-10-26 选的"B"，原来是 3/4 圆弧，跳着转显得卡）；用 `WaitUntil` 驱动，只重画 tab 栏那一条 | "Working" |
   | blocked(permission) | 实心圆点，用强调色 | "Waiting for permission" |
   | blocked(question) | 实心圆点，用强调色 | "Waiting for input" |
   | blocked(auth) | 实心圆点，用强调色 | "Waiting for sign-in" |
@@ -641,13 +645,15 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 - **未读规则**：状态变成 done 时，如果这个 tab 不是活动 tab，或者窗口没有焦点，就标为未读。用户切到这个 tab 并且窗口有焦点时，清除未读，圆点换成淡色的勾。
 - 【推断】**系统通知**（macOS 通知中心）只在 blocked 或 done，并且 tab 不可见或窗口失焦时发送；同一个 pane 的同一轮，在 2 秒内合并成一条（调研 §6.8）。v1 可以先只做 tab 角标和 Dock 图标角标，不做系统通知，因为系统通知需要申请权限、做签名，和打包流程绑在一起。
 - **标题**：如果 OSC 0/2 标题以 Braille spinner（U+2800–U+28FF）、`✳` 或者 `◐`/`◑` 开头，显示时去掉这个字形，因为 tab 上已经有状态标记了。【推断】Claude Code 2.1.304 起工作时标题前缀是 ◐/◑（每 960 ms 换一次），空闲时是 ✳；依据是调查员静态读 2.1.308 打包的 JS，没有运行验证。
-- **手动验证**（dev/kelp-tab-status，画出来的样子和原生 tooltip 只能人眼看，用户平时用的时候看）：
-  1. 开一个 tab 跑 `claude`，发一条消息让它干活：spinner 在 tab 右边、× 左边，标题从左边内边距开始。悬停在 spinner 上出 tooltip "Working"，悬停在标题和 × 上没有。点 spinner 是选中这个 tab，不会关掉它。
+- **手动验证**（dev/kelp-tab-status，2026-10-26 按 dev/kelp-tab-status-slot 改过；画出来的样子和原生 tooltip 只能人眼看，用户平时用的时候看）：
+  1. 开一个 tab 跑 `claude`，发一条消息让它干活：spinner 在 tab 最右边那一格，是 8 根辐条，最亮的那根顺时针一格一格地走。指针移到这个 tab 上（标题上就行）：spinner 换成 ×；移开换回 spinner。活动 tab 不悬停时没有 ×。
+  1a. 指针停在标题上，等 tooltip 出来："Working"。再移进右边那一格：tooltip 换成 "Close Tab"；移回标题：又是 "Working"。记下换的时候 tooltip 是直接换字，还是先消失、要再等一下才出来，有没有闪，结果交给 orchestrator。点右边那一格是关 tab。
+  1b. 开三四个 tab，拖着一个 tab 排序，拖的时候经过别的 tab：它们的那一格照旧显示状态，不出 ×，也没有 tooltip。松手时指针停在某个 tab 上：那个 tab 的那一格换成 ×。
   2. 让它干活时切到别的 tab，等它做完：那个 tab 上是醒目的圆点，Dock 角标加 1。切回去（窗口有焦点）：圆点换成淡色的勾，角标减 1；浅色、深色主题下勾都看得清。再发一条消息：勾换成 spinner。等它做完、看过（勾）以后退出 `claude`：回到 shell 提示符时勾消失。再开一次，让它做完时切走，然后退出：回来时还是醒目的圆点，看过以后什么都不显示。按 ⌘K 清屏不影响图标。
-  3. 用 `claude --dangerously-skip-permissions` 启动并让它干活：tooltip 有两行，第二行是 "Permissions bypassed"。它空闲（Idle）时 tab 上没有图标，悬停也没有 tooltip。
-  4. 让它请求权限：tooltip 是 "Waiting for permission"。
-  5. 普通 shell 的 tab（没有状态），把标题改得很长：省略号一直排到 × 左边，图标的位置被标题用上。
-  6. 把 tab 放到左边（侧栏），重复 1–3；再把侧栏拖到最窄：图标、× 和标题不重叠，标题用省略号截断。
+  3. 用 `claude --dangerously-skip-permissions` 启动并让它干活：指针停在标题上，tooltip 有两行，第二行是 "Permissions bypassed"。它空闲（Idle）时 tab 上没有图标，悬停在标题上也没有 tooltip。
+  4. 让它请求权限：tab 上是蓝点；指针移到这个 tab 上，蓝点换成 ×（已知，用户接受），标题上的 tooltip 是 "Waiting for permission"。
+  5. 两个 tab，一个跑 `claude` 有状态，一个是普通 shell，标题都改得很长：两个 tab 的省略号排到同一个位置，都停在右边那一格左边。
+  6. 把 tab 放到左边（侧栏），重复 1–3；再把侧栏拖到最窄：右边那一格和标题不重叠，标题用省略号截断。
   7. 双击一个 agent tab 改名，输入时让 agent 开始干活或者停下来：输入框不挪，改名不会被提交。
   8. Claude Code 2.1.304 以后的版本工作时，tab 标题前面没有 ◐/◑。
 

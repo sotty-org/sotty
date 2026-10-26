@@ -1071,6 +1071,62 @@ fn the_collapse_slides_and_then_stops_asking_for_frames() {
     assert_eq!(take_frames(&h.app), []);
 }
 
+/// 拖着 tab、tab 在滑的时候，右边那一格照旧显示状态（模型的 `sliding`），也不出 tooltip；滑完
+/// 指针还在某一格上，就按悬停处理：出 "Close Tab"（kelp-10 定）。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_slot_waits_for_drags_and_slides_to_settle() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    for _ in 0..3 {
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+    }
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    let tip = |app: &mut Session| {
+        app.update_tooltip(WIN);
+        app.windows.view(WIN).unwrap().tooltip
+    };
+    let slot = center(strip(&h.app, WIN).tabs[2].slot);
+
+    // 栏里拖着排序：指针移到别的 tab 的那一格上也不出 tooltip。
+    let l = strip(&h.app, WIN);
+    let (x, y) = center(l.tabs[0].tab);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(x + 30.0, y));
+    assert!(ws(&h.app).dragged_tab().is_some());
+    h.app.pointer_moved(WIN, px(slot.0, slot.1));
+    assert_eq!(tip(&mut h.app), None, "dragging");
+    h.app.mouse_button(WIN, left, false, None);
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving());
+    assert_eq!(tip(&mut h.app), Some(tabbar::CLOSE_TAB_TOOLTIP), "dropped");
+
+    // 拖出去，原位收起，别的 tab 滑过去。滑的时候指针停在某一格上：模型说在滑，不出 tooltip；
+    // 滑完出 "Close Tab"。
+    tear(&mut h, WIN, 1);
+    h.app.render(WIN);
+    assert!(ws(&h.app).tab_slide.moving(), "the others slide over");
+    h.app.pointer_moved(WIN, px(slot.0, slot.1));
+    assert!(matches!(
+        h.app.windows.view(WIN).unwrap().tab_hover,
+        Some(Hit::Close(_))
+    ));
+    assert!(h.app.tab_bar_model(ws(&h.app)).sliding);
+    assert_eq!(tip(&mut h.app), None, "sliding");
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    assert!(!h.app.tab_bar_model(ws(&h.app)).sliding);
+    assert_eq!(tip(&mut h.app), Some(tabbar::CLOSE_TAB_TOOLTIP), "landed");
+    h.app.drag_end(WIN);
+}
+
 /// 拖放经过时按"tab 加空位"的格子数滚：滚到底时最后那个空位整个露出来。
 #[test]
 #[cfg(target_os = "macos")]

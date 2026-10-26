@@ -213,7 +213,8 @@ typedef enum {
      * null。title 已经去掉了 agent 的状态字形，原样显示；可能带路径、主机名，不要写进日志。
      * status：null 不显示图标，"working" spinner（开了 Reduce Motion 换成静态图标），"blocked"
      * 强调色的圆点，"done" 中性色的圆点，"done_seen" 淡色的勾，"error" 叹号三角；不认识的值
-     * 当 null。tooltip 是状态图标上的（只在图标上），可能两行，status 为 null 时也是 null；
+     * 当 null。tooltip 是状态的说明（Rust 画的 tab 上，指针停在 tab 上、右边那一格以外时显示），
+     * 可能两行，status 为 null 时也是 null；
      * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。exited：所有
      * pane 都退出了，标题用淡色。
      * 整份替换 Swift 的模型，按 id 对比。每次派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用

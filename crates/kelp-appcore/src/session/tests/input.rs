@@ -962,6 +962,29 @@ fn text_editing_keys_type_shell_bytes() {
     assert_eq!(typed(&fake), (Vec::new(), 2), "encoded by the core");
 }
 
+/// 输入法上屏、文字编辑键发出字节以后都要重画一帧：滚回底部、光标重新开始闪都要画出来。
+/// 两条路都经过 `type_text`。
+#[test]
+#[cfg(target_os = "macos")]
+fn committed_text_and_text_edits_redraw() {
+    use super::events::take_frames;
+    use kelp_core::Modifiers as M;
+    use kelp_core::NamedKey::ArrowLeft;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    take_frames(&h.app);
+    h.app.handle_key(WIN, chord_key(ArrowLeft, M::SUPER));
+    assert_eq!(typed(&fake).0, ["\x01"]);
+    assert_eq!(take_frames(&h.app), [WIN], "a text edit");
+    h.app.render(WIN);
+    take_frames(&h.app);
+    h.app.ime_commit(WIN, "你");
+    assert_eq!(typed(&fake).0, ["你"]);
+    assert_eq!(take_frames(&h.app), [WIN], "an IME commit");
+}
+
 /// 只绑单个修饰键：⌘⌥← 照旧切到左边的 pane，什么也不发。
 #[test]
 #[cfg(target_os = "macos")]

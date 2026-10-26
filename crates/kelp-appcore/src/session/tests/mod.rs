@@ -458,11 +458,12 @@ fn the_dock_badge_counts_a_tab_by_its_panes() {
     assert_eq!(badge(&mut app).as_deref(), Some("1"), "one tab, not two");
 }
 
-/// 状态图标的 tooltip 按 tab 栏画的那份汇总：有状态时说状态，agent 绕过权限确认时加一行；
-/// Idle 时没有图标，也就没有 tooltip，bypass 看不出来。
+/// 状态的 tooltip 按 tab 栏画的那份汇总，出在 tab 上右边那一格以外的地方：有状态时说状态，
+/// agent 绕过权限确认时加一行。指针移进那一格换成 "Close Tab"，移出来换回去，每次只发一条
+/// SetTooltip。Idle 时没有状态，tab 上就没有 tooltip，bypass 看不出来；那一格照样是 × 的。
 #[test]
 #[cfg(target_os = "macos")]
-fn the_status_icon_tooltip_mentions_bypass() {
+fn the_status_tooltip_mentions_bypass_and_the_slot_says_close_tab() {
     use kelp_agents::AgentState;
     use kelp_agents::process::DetectedAgent;
     let clip = clipboard();
@@ -483,21 +484,37 @@ fn the_status_icon_tooltip_mentions_bypass() {
         .agent
         .on_detected(Some(detected), None, Instant::now());
     report(&mut h.app, tab.pane, AgentState::Working);
-    let icon = {
+    let rects = {
         let w = h.app.windows.view(WIN).unwrap();
-        ws(&h.app).tab_layout(w).tabs[0].icon
+        ws(&h.app).tab_layout(w).tabs[0]
     };
-    ws_mut(&mut h.app).pointer = Some((
-        f64::from(icon.x + icon.w / 2.0),
-        f64::from(icon.y + icon.h / 2.0),
-    ));
-    let tip = |app: &mut Session| {
+    // scale 是 1，指针的物理坐标就是逻辑坐标。
+    let tip_at = |app: &mut Session, r: Rect| {
+        ws_mut(app).pointer = Some((f64::from(r.x + r.w / 2.0), f64::from(r.y + r.h / 2.0)));
         app.update_tooltip(WIN);
         app.windows.view(WIN).unwrap().tooltip
     };
-    assert_eq!(tip(&mut h.app), Some("Working\nPermissions bypassed"));
+    drain(&mut h.app, |_| {});
+    let working = Some("Working\nPermissions bypassed");
+    assert_eq!(tip_at(&mut h.app, rects.title), working);
+    assert_eq!(
+        tip_at(&mut h.app, rects.slot),
+        Some(tabbar::CLOSE_TAB_TOOLTIP)
+    );
+    assert_eq!(tip_at(&mut h.app, rects.title), working);
+    let mut sent = Vec::new();
+    drain(&mut h.app, |effect| {
+        if let Effect::Window(WIN, WindowEffect::SetTooltip(text)) = effect {
+            sent.push(text);
+        }
+    });
+    assert_eq!(sent, [working, Some(tabbar::CLOSE_TAB_TOOLTIP), working]);
     report(&mut h.app, tab.pane, AgentState::Idle);
-    assert_eq!(tip(&mut h.app), None);
+    assert_eq!(tip_at(&mut h.app, rects.title), None);
+    assert_eq!(
+        tip_at(&mut h.app, rects.slot),
+        Some(tabbar::CLOSE_TAB_TOOLTIP)
+    );
 }
 
 /// pane 上挂着粘贴确认时整个 tab 关掉：确认撤掉，之后迟到的回答不往任何 pane 里粘。
@@ -1062,7 +1079,7 @@ fn double_clicking_a_tab_renames_it_in_place() {
     h.app.render(WIN);
     let title = {
         let w = h.app.windows.view(WIN).unwrap();
-        ws(&h.app).tab_layout(w).tabs[0].title_for(true)
+        ws(&h.app).tab_layout(w).tabs[0].title
     };
     let at = (title.x + 4.0, title.y + title.h / 2.0);
     edits(&mut h.app);

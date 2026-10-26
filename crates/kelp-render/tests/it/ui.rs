@@ -284,6 +284,116 @@ fn spinner_advances_with_clock_only_in_animated_list() {
     assert!(ink(&a, rect, Rgba::rgb(0, 0, 0)) > 100);
 }
 
+/// spinner 是 8 根分开的辐条，从 12 点方向起顺时针数，最亮的一根是 head，往回依次变暗；时钟走
+/// 1/8 秒，head 正好往前挪一根。12 pt 是 tab 上的实际大小，40 pt 放大了看渐暗。
+#[test]
+fn spinner_is_eight_spokes_and_the_brightest_steps_one_spoke() {
+    let mut r = renderer();
+    let t0 = Instant::now();
+    for size in [12.0, 40.0] {
+        let rect = Rect::new(20.0, 20.0, size, size);
+        let mut ui = UiList::new(r.text_measurer());
+        ui.rect(
+            Rect::new(0.0, 0.0, W, H),
+            RectStyle {
+                fill: Some(BAR_BG),
+                ..Default::default()
+            },
+        );
+        ui.animated().icon(rect, Icon::Spinner, TEXT);
+        let mut heads = Vec::new();
+        for k in 0..3u32 {
+            let mut f = r.begin_frame_at(t0 + Duration::from_millis(125) * k);
+            f.ui(&mut ui);
+            assert!(matches!(f.present(), FrameOutcome::Presented(_)));
+            let (_, _, img) = r.read_offscreen().unwrap();
+            save(&format!("spinner_{size}pt_{k}.png"), &img);
+            let spokes = spokes(&img, rect);
+            assert_eq!(
+                spokes.len(),
+                8,
+                "{size} pt: 要有 8 根分开的辐条，量到 {spokes:?}"
+            );
+            for (i, &(at, _)) in spokes.iter().enumerate() {
+                assert!(
+                    (at - i as f32 * 45.0).abs() < 8.0,
+                    "{size} pt: 第 {i} 根不在 {}°: {spokes:?}",
+                    i * 45
+                );
+            }
+            let head = (0..8).max_by_key(|&i| spokes[i].1).unwrap();
+            if size > 20.0 {
+                // 从 head 往回数，一根比一根暗
+                for back in 1..8 {
+                    let (newer, older) = ((head + 8 - back + 1) % 8, (head + 8 - back) % 8);
+                    assert!(
+                        spokes[older].1 < spokes[newer].1,
+                        "{size} pt: 第 {older} 根不比第 {newer} 根暗: {spokes:?}"
+                    );
+                }
+            }
+            heads.push(head);
+        }
+        for w in heads.windows(2) {
+            assert_eq!(
+                w[1],
+                (w[0] + 1) % 8,
+                "{size} pt: head 每 1/8 秒挪一根: {heads:?}"
+            );
+        }
+    }
+}
+
+/// 沿 `rect` 内切圆半径 0.72 倍的圆一圈采样，和背景 [`BAR_BG`] 差得多的连成一段算一根辐条。
+/// 返回每根的（中心角度，从 12 点方向顺时针，度；最亮处和背景差多少），按角度排好。
+fn spokes(img: &[u8], rect: Rect) -> Vec<(f32, u32)> {
+    let s = SCALE as f32;
+    let (cx, cy) = ((rect.x + rect.w / 2.0) * s, (rect.y + rect.h / 2.0) * s);
+    let radius = rect.w / 2.0 * s * 0.72;
+    const STEPS: usize = 720;
+    let samples: Vec<u32> = (0..STEPS)
+        .map(|k| {
+            let a = k as f32 / STEPS as f32 * std::f32::consts::TAU;
+            let (x, y) = (cx + radius * a.sin(), cy - radius * a.cos());
+            let i = (y as usize * (W * s) as usize + x as usize) * 4;
+            [BAR_BG.r, BAR_BG.g, BAR_BG.b]
+                .iter()
+                .zip(&img[i..i + 3])
+                .map(|(a, b)| u32::from(a.abs_diff(*b)))
+                .sum()
+        })
+        .collect();
+    let inked = |k: usize| samples[k % STEPS] > 30;
+    // 从一个空白处开始转一圈，避免把跨过 0° 的那根切成两段
+    let Some(start) = (0..STEPS).find(|&k| !inked(k)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut k = start;
+    while k < start + STEPS {
+        if !inked(k) {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < start + STEPS && inked(k) {
+            k += 1;
+        }
+        let mid = (first + k - 1) as f32 / 2.0 / STEPS as f32 * 360.0;
+        let peak = (first..k).map(|k| samples[k % STEPS]).max().unwrap();
+        out.push((mid % 360.0, peak));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // 12 点方向那根中心可能落在 359° 附近：排到最前面
+    if let Some(&(last, peak)) = out.last()
+        && last > 337.5
+    {
+        out.pop();
+        out.insert(0, (last - 360.0, peak));
+    }
+    out
+}
+
 #[test]
 fn measure_text_matches_drawn_width_and_works_without_frame() {
     let r = renderer();
