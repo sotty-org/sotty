@@ -76,6 +76,70 @@ fn background_panes_catch_up_one_per_tick() {
     assert_eq!([size_of(&h.app, a.pane), size_of(&h.app, a2.pane)], sizes);
 }
 
+/// 还在拖：每次改尺寸都把补的时刻往后推，停下 `CATCH_UP_DELAY` 以前一个也不补。
+#[test]
+fn every_resize_postpones_the_catch_up() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.resized(WIN, (400, 250));
+    let before = size_of(&h.app, a.pane);
+    // 第一次改尺寸已经过了 `CATCH_UP_DELAY`（拖了一阵），定的时刻到了。
+    let early = Instant::now();
+    ws_mut(&mut h.app).catch_up_at = Some(early);
+    let resized = Instant::now();
+    h.app.resized(WIN, (420, 260));
+    let due = ws(&h.app).catch_up_at.unwrap();
+    assert!(due >= resized + CATCH_UP_DELAY, "pushed back");
+    h.app.tick(due - Duration::from_millis(1));
+    assert_eq!(size_of(&h.app, a.pane), before, "still dragging");
+    h.app.tick(due);
+    assert_ne!(size_of(&h.app, a.pane), before);
+}
+
+/// 所有窗口加起来一次 tick 只补一个 pane：两个窗口同时到点，先补一个，另一个等下一次 tick。
+#[test]
+fn one_pane_per_tick_across_windows() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.attach(WIN2, 0);
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let c = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    let old = [size_of(&h.app, a.pane), size_of(&h.app, c.pane)];
+    let moved = |app: &Session| {
+        [a.pane, c.pane]
+            .iter()
+            .zip(old)
+            .filter(|&(&p, old)| size_of(app, p) != old)
+            .count()
+    };
+    h.app.resized(WIN, (400, 250));
+    h.app.resized(WIN2, (400, 250));
+    let due = Instant::now() + CATCH_UP_DELAY;
+    h.app.tick(due);
+    assert_eq!(moved(&h.app), 1, "one pane in all");
+    h.app.tick(due);
+    assert_eq!(moved(&h.app), 2);
+}
+
+/// 窗口被遮挡时照样补：切过去之前不用再等。
+#[test]
+fn an_occluded_window_still_catches_up() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.resized(WIN, (400, 250));
+    let before = size_of(&h.app, a.pane);
+    h.app.occlusion_changed(WIN, true);
+    let due = ws(&h.app).catch_up_at.unwrap();
+    assert!(h.app.timers().is_some_and(|t| t <= due), "still wakes up");
+    h.app.tick(due);
+    assert_ne!(size_of(&h.app, a.pane), before);
+    assert!(ws(&h.app).stale_tabs.is_empty());
+}
+
 /// 落后的后台 tab 挪到别的窗口：按那个窗口的尺寸排。
 #[test]
 fn a_moved_background_tab_fits_its_new_window() {
