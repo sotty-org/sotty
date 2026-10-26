@@ -42,6 +42,17 @@ fn configure_surface(
 /// `read_offscreen` 等 GPU 交回结果的上限
 const READBACK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 读回时 GPU 在给的时间里没有交回结果（[`Renderer::read_offscreen_within`]）。
+#[derive(Debug)]
+struct ReadbackTimeout;
+
+#[cfg(test)]
+thread_local! {
+    /// 测试用：这个线程上的读回永远等不到 GPU 交回结果，模拟 GPU 卡住。只让完成标志不置位，
+    /// 别的照正式路径走。
+    static READBACK_STALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// 网格四周的默认留白（逻辑像素），[`RenderConfig::default`] 用的就是它。app 算最小尺寸这类不问
 /// 渲染器的地方用这个常量。第一个格子的实际位置还要加上居中的余量，见 [`Renderer::grid_origin_for`]。
 pub const DEFAULT_PADDING: f32 = 6.0;
@@ -1087,13 +1098,41 @@ impl Renderer {
         (self.size.0.max(1), self.size.1.max(1))
     }
 
-    /// 离屏模式下读回最近一帧，返回 RGBA8（测试和截图用）
+    /// 离屏模式下读回最近一帧，返回 RGBA8（测试和截图用）。GPU 60 s 内没交回结果时 panic，
+    /// 免得测试 CPU 为 0 地一直挂着。
     pub fn read_offscreen(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.read_back(READBACK_TIMEOUT)
+            .unwrap_or_else(|ReadbackTimeout| {
+                panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成")
+            })
+    }
+
+    /// 同 [`Renderer::read_offscreen`]，最多等 `limit`：到时还没读回来（GPU 卡住）返回 None，不
+    /// panic。拖动缩略图在后台线程上用。
+    pub fn read_offscreen_within(&self, limit: Duration) -> Option<(u32, u32, Vec<u8>)> {
+        match self.read_back(limit) {
+            Ok(None) => {
+                log::debug!("offscreen readback: no frame (device lost or not offscreen)");
+                None
+            }
+            Ok(read) => read,
+            Err(ReadbackTimeout) => {
+                log::debug!("offscreen readback: GPU did not finish within {limit:?}");
+                None
+            }
+        }
+    }
+
+    /// 读回，最多等 `limit`。等法是轮询：map_async 的回调置位，这边 `poll(Poll)` 查一次、没好就睡
+    /// 1 ms。不用 `poll(Wait)`：【读源码，wgpu-core 30.0.1，kelp-b1】`Device::poll` 等待期间一直拿着
+    /// snatchable 的读锁（device/resource.rs:797），present 要写锁（present.rs:340、399），缩略图
+    /// 线程和窗口共用一个 device 时，主线程的 present 会被挡住整个等待。轮询每次只拿一下。
+    fn read_back(&self, limit: Duration) -> Result<Option<(u32, u32, Vec<u8>)>, ReadbackTimeout> {
         let Target::Offscreen { texture } = &self.target else {
-            return None;
+            return Ok(None);
         };
         if self.ctx.health.is_lost() {
-            return None;
+            return Ok(None);
         }
         let (w, h) = (texture.width(), texture.height());
         let bpr = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -1122,21 +1161,36 @@ impl Renderer {
             },
         );
         self.ctx.queue.submit([enc.finish()]);
-        // 映射失败（设备丢了）时下面的 get_mapped_range 返回 Err，这里不用管
-        buf.map_async(wgpu::MapMode::Read, .., |_| {});
+        // 映射失败（设备丢了）时回调照样来，下面的 get_mapped_range 返回 Err，这里不用管。
+        let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = mapped.clone();
+        buf.map_async(wgpu::MapMode::Read, .., move |_| {
+            #[cfg(test)]
+            if READBACK_STALLS.get() {
+                return;
+            }
+            done.store(true, Ordering::Release);
+        });
         // 带超时：GPU 迟迟不交回结果时不能让调用方（测试、压测）无限期等下去、CPU 为 0 地挂着。
         // kelp-app 的测试有一次 CPU 为 0 地卡了 27 分钟，原因没查清，【推断】两种都可能：GPU 不交回
         // 结果（这里的超时管这种），或者进程卡在 dyld（kelp-shell 有一次卡在 `_dyld_start`，超时管不到）
-        if let Err(e) = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(READBACK_TIMEOUT),
-        }) {
-            if self.ctx.health.is_lost() {
-                return None;
+        let deadline = Instant::now() + limit;
+        loop {
+            let _ = device.poll(wgpu::PollType::Poll);
+            if mapped.load(Ordering::Acquire) {
+                break;
             }
-            panic!("读回离屏画面 {READBACK_TIMEOUT:?} 内没有完成: {e:?}");
+            if self.ctx.health.is_lost() {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Err(ReadbackTimeout);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let data = buf.get_mapped_range(..).ok()?;
+        let Ok(data) = buf.get_mapped_range(..) else {
+            return Ok(None);
+        };
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for p in data[(y * bpr) as usize..(y * bpr + w * 4) as usize]
@@ -1146,7 +1200,7 @@ impl Renderer {
                 rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
             }
         }
-        Some((w, h, rgba))
+        Ok(Some((w, h, rgba)))
     }
 }
 
@@ -1776,6 +1830,44 @@ mod tests {
             alpha_mode_for(quantize_opacity(0.999), false, &metal),
             M::Opaque
         );
+    }
+
+    /// 画一帧、能读回的小离屏渲染器。
+    fn drawn_offscreen() -> Renderer {
+        let mut r = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            (64, 64),
+            1.0,
+            RenderConfig::default(),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut view = PaneView::default();
+        let mut snap = RenderSnapshot::default();
+        snap.reset(4, 2);
+        let mut f = r.begin_frame();
+        f.pane(&mut view, &mut snap, Rect::new(0.0, 0.0, 64.0, 64.0));
+        f.present();
+        r
+    }
+
+    /// 有上限的读回：GPU 交回了就照常读到画面；一直不交回（测试开关）时到上限返回 None，不 panic、
+    /// 不多等。
+    #[test]
+    fn a_readback_with_a_limit_gives_up_without_panicking() {
+        let r = drawn_offscreen();
+        let (w, h, rgba) = r.read_offscreen_within(Duration::from_secs(10)).unwrap();
+        assert_eq!((w, h, rgba.len()), (64, 64, 64 * 64 * 4));
+        READBACK_STALLS.set(true);
+        let t = Instant::now();
+        let read = r.read_offscreen_within(Duration::from_millis(50));
+        let waited = t.elapsed();
+        READBACK_STALLS.set(false);
+        assert!(read.is_none());
+        assert!(waited >= Duration::from_millis(50), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        // 开关关了照常读到。
+        assert!(r.read_offscreen().is_some());
     }
 
     /// 底色的替换管线在不透明度小于 1 时就建好（构造时或切换时），画帧时不现场编译；1 时不建

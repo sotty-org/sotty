@@ -1,7 +1,8 @@
 //! 命令表：菜单栏、快捷键（以后还有右键菜单和命令面板）共用的一份定义（设计草案 §3.1，
 //! UI 决定见 `docs/design/kelp-core.md` 末尾）。命中快捷键的按键不再交给内核编码。
 //!
-//! v1 写死，不做配置。macOS 用 Cmd，其他平台用 Ctrl+Shift，切 tab 用 Alt+数字。
+//! v1 写死，不能改键。只有 macOS 的文字编辑键（[`TextEdit`]）能用 `[keyboard]
+//! macos_text_editing` 整组关掉。macOS 用 Cmd，其他平台用 Ctrl+Shift，切 tab 用 Alt+数字。
 //! 启用条件、分发顺序见 `docs/design/kelp-shell.md` §10。
 
 use kelp_core::{Key, Modifiers, NamedKey};
@@ -57,6 +58,39 @@ pub enum Action {
     /// 折叠、展开侧栏；tab 在上方时什么也不做。
     ToggleSidebar,
     Quit,
+    /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→：给焦点 pane 发 shell 认得的按键（[`TextEdit::bytes`]），不进菜单。
+    TextEdit(TextEdit),
+}
+
+/// macOS 上移动光标、删除的习惯键，在终端里换成 shell（readline、zle）默认就认的控制字符。
+/// 按 xterm 编码的话 ⌘← 是 `CSI 1;9D`，zsh 不认，会把 ";9D" 当成字打出来。
+///
+/// 键和字节取自 Ghostty 765ea37a `src/config/Config.zig` 的 macOS 默认绑定（"natural text
+/// editing"）。和 Ghostty 一样，开着 kitty 键盘协议时也发这些，不按协议编码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEdit {
+    /// ⌘←：^A。
+    LineStart,
+    /// ⌘→：^E。
+    LineEnd,
+    /// ⌘⌫：^U。
+    DeleteToLineStart,
+    /// ⌥←：ESC b。
+    WordBack,
+    /// ⌥→：ESC f。
+    WordForward,
+}
+
+impl TextEdit {
+    pub fn bytes(self) -> &'static str {
+        match self {
+            TextEdit::LineStart => "\x01",
+            TextEdit::LineEnd => "\x05",
+            TextEdit::DeleteToLineStart => "\x15",
+            TextEdit::WordBack => "\x1bb",
+            TextEdit::WordForward => "\x1bf",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +172,10 @@ pub trait CommandState {
     fn can_open_tab(&self) -> bool;
     /// 活动 tab 里的 pane 数，没有 tab 时是 0。
     fn pane_count(&self) -> usize;
+    /// `[keyboard] macos_text_editing`：关掉时 [`TextEdit`] 的键不算快捷键，交给内核编码。
+    fn text_editing_keys(&self) -> bool {
+        true
+    }
 }
 
 impl When {
@@ -773,6 +811,64 @@ pub static COMMANDS: &[Command] = &[
         ),
     ),
     cmd(A::Quit, "quit", "Quit", None, &[ch("q", CMD)], &[]),
+    // macOS 的文字编辑键（[`TextEdit`]）。不进菜单：菜单项的 key equivalent 在设置窗口这类别的
+    // 窗口里也会截走这些键。只绑单个修饰键，⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）
+    // 这些多一个修饰键的不受影响。按住时跟着重复。
+    repeats(when(
+        When::HasWindow,
+        cmd(
+            A::TextEdit(TextEdit::LineStart),
+            "move_to_line_start",
+            "Move to Beginning of Line",
+            None,
+            &[named(NamedKey::ArrowLeft, CMD)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasWindow,
+        cmd(
+            A::TextEdit(TextEdit::LineEnd),
+            "move_to_line_end",
+            "Move to End of Line",
+            None,
+            &[named(NamedKey::ArrowRight, CMD)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasWindow,
+        cmd(
+            A::TextEdit(TextEdit::DeleteToLineStart),
+            "delete_to_line_start",
+            "Delete to Beginning of Line",
+            None,
+            &[named(NamedKey::Backspace, CMD)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasWindow,
+        cmd(
+            A::TextEdit(TextEdit::WordBack),
+            "move_word_backward",
+            "Move Word Backward",
+            None,
+            &[named(NamedKey::ArrowLeft, ALT)],
+            &[],
+        ),
+    )),
+    repeats(when(
+        When::HasWindow,
+        cmd(
+            A::TextEdit(TextEdit::WordForward),
+            "move_word_forward",
+            "Move Word Forward",
+            None,
+            &[named(NamedKey::ArrowRight, ALT)],
+            &[],
+        ),
+    )),
 ];
 
 fn command(action: Action) -> Option<&'static Command> {
@@ -891,7 +987,8 @@ pub enum Dispatch {
     Unbound,
 }
 
-/// 键盘路径的分发规则（§10.3）。组字中的按键到不了这里（winit 交给了输入法），带 Cmd 的
+/// 键盘路径的分发规则（§10.3）。组字中的按下到不了这里（kelp-ffi 的 `reaches_session` 交给了
+/// 输入法），带 Cmd 的
 /// 快捷键大多也到不了（菜单先拿到），所以这里只需要看表、看可用性和自动重复。
 pub fn dispatch(
     platform: Platform,
@@ -902,6 +999,8 @@ pub fn dispatch(
 ) -> Dispatch {
     match lookup(platform, key, mods) {
         None => Dispatch::Unbound,
+        // 关掉以后按 xterm 编码（`CSI 1;9D` 这些），和没有这几条绑定时一样。
+        Some(Action::TextEdit(_)) if !state.text_editing_keys() => Dispatch::Unbound,
         Some(action) => decide(action, repeat, state),
     }
 }
@@ -1499,6 +1598,133 @@ mod tests {
         assert!(
             !available(Action::SelectTab(8), &State(30, false)),
             "not in the table"
+        );
+    }
+
+    /// macOS 的文字编辑键：5 个单修饰键的组合各发自己的字节（Ghostty 的默认值），其他平台没有。
+    /// 多一个修饰键的照旧是原来的命令，或者交给内核。
+    #[test]
+    fn text_editing_keys_on_mac() {
+        use NamedKey::{ArrowLeft, ArrowRight, Backspace};
+        let key = Key::Named;
+        for (k, mods, edit, bytes) in [
+            (ArrowLeft, CMD, TextEdit::LineStart, "\x01"),
+            (ArrowRight, CMD, TextEdit::LineEnd, "\x05"),
+            (Backspace, CMD, TextEdit::DeleteToLineStart, "\x15"),
+            (ArrowLeft, ALT, TextEdit::WordBack, "\x1bb"),
+            (ArrowRight, ALT, TextEdit::WordForward, "\x1bf"),
+        ] {
+            assert_eq!(
+                lookup(Platform::Mac, &key(k), mods),
+                Some(Action::TextEdit(edit)),
+                "{k:?} {mods:?}"
+            );
+            assert_eq!(edit.bytes(), bytes, "{edit:?}");
+            assert_eq!(lookup(Platform::Other, &key(k), mods), None, "{k:?}");
+            assert!(runs_on(Action::TextEdit(edit), true), "{edit:?} repeats");
+        }
+        assert_eq!(
+            lookup(Platform::Mac, &key(ArrowLeft), CMD_ALT),
+            Some(Action::FocusPane(Direction::Left))
+        );
+        assert_eq!(
+            lookup(Platform::Mac, &key(ArrowRight), CMD_CTRL),
+            Some(Action::MoveDivider(Direction::Right))
+        );
+        for mods in [CMD_SHIFT, ALT | SHIFT, CTRL, Modifiers::empty()] {
+            assert_eq!(
+                lookup(Platform::Mac, &key(ArrowLeft), mods),
+                None,
+                "{mods:?}"
+            );
+        }
+        assert_eq!(lookup(Platform::Mac, &key(Backspace), ALT), None);
+        // 不进菜单
+        let bar = menu_bar();
+        let in_menus = bar
+            .menus
+            .iter()
+            .flat_map(|m| &m.items)
+            .chain(&bar.app_items)
+            .filter_map(|item| match item {
+                MenuItemSpec::Command { id, .. } => action(*id),
+                _ => None,
+            });
+        for found in in_menus {
+            assert!(
+                !matches!(found, Action::TextEdit(_)),
+                "{found:?} is in a menu"
+            );
+        }
+    }
+
+    /// `[keyboard] macos_text_editing = false`：这几个键不算快捷键，交给内核编码。别的快捷键不受影响。
+    #[test]
+    fn text_editing_keys_can_be_turned_off() {
+        struct Off;
+        impl CommandState for Off {
+            fn tab_count(&self) -> usize {
+                1
+            }
+            fn has_selection(&self) -> bool {
+                false
+            }
+            fn tabs_on_side(&self) -> bool {
+                false
+            }
+            fn sidebar_shown(&self) -> bool {
+                true
+            }
+            fn is_full_screen(&self) -> bool {
+                false
+            }
+            fn can_open_windows(&self) -> bool {
+                true
+            }
+            fn has_window(&self) -> bool {
+                true
+            }
+            fn can_open_tab(&self) -> bool {
+                true
+            }
+            fn pane_count(&self) -> usize {
+                2
+            }
+            fn text_editing_keys(&self) -> bool {
+                false
+            }
+        }
+        let mac = Platform::Mac;
+        let left = Key::Named(NamedKey::ArrowLeft);
+        let on = State(1, false);
+        assert_eq!(
+            dispatch(mac, &left, CMD, false, &on),
+            Dispatch::Run(Action::TextEdit(TextEdit::LineStart))
+        );
+        assert_eq!(
+            dispatch(mac, &left, ALT, true, &on),
+            Dispatch::Run(Action::TextEdit(TextEdit::WordBack))
+        );
+        for (key, mods) in [
+            (left, CMD),
+            (left, ALT),
+            (Key::Named(NamedKey::ArrowRight), CMD),
+            (Key::Named(NamedKey::ArrowRight), ALT),
+            (Key::Named(NamedKey::Backspace), CMD),
+        ] {
+            assert_eq!(
+                dispatch(mac, &key, mods, false, &Off),
+                Dispatch::Unbound,
+                "{key:?} {mods:?}"
+            );
+        }
+        assert_eq!(
+            dispatch(mac, &left, CMD_ALT, false, &Off),
+            Dispatch::Run(Action::FocusPane(Direction::Left))
+        );
+        assert_eq!(
+            dispatch(mac, &ch("t"), CMD, false, &Off),
+            Dispatch::Run(Action::NewTab)
         );
     }
 

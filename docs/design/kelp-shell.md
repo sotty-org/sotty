@@ -175,7 +175,7 @@
 - 第一版左侧布局也在网格上方留了一条标题条，显示当前 pane 的标题，好让三种布局的网格顶边一致。2026-10-21 用户看了实际效果，觉得左侧的标题条没有必要（只显示一个 "~"），改成现在这样：红绿灯在侧栏头部，网格从窗口顶边开始（Arc 这类产品的做法），多出一行左右。代价是网格顶边随 tab 位置变化，在左侧和其他位置之间切换时行数会跳。原来留的 `title_strip: bool` 开关一起删掉。
 - 右侧布局还留着标题条：红绿灯在窗口左上角，不留就压在网格上。用户也觉得右侧不需要标题，比较了几种避开红绿灯的做法（`docs/research/right-sidebar-titlebar.md`），2026-10-21 用户选了 A2：这一条照旧留着、照旧是拖动区，行数不变，但不显示标题，`tabbar::build` 不给它画底色和分隔线，露出来的是帧的清屏色，也就是终端的默认背景色（和网格四周的留白同一种颜色，换主题、OSC 11 改背景、反显时一起变）。看上去就是终端的上边距，红绿灯浮在终端背景上。
 - 侧栏默认宽 220 pt，限制在 160–400 pt 之间；可以拖分隔条改宽度、折叠（§4.2）。
-- 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下状态图标、几个字和关闭按钮），再窄才挤网格。
+- 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下几个字和右边那一格（状态图标和关闭按钮共用）），再窄才挤网格。
   - 窗口有最小尺寸（`chrome::min_size`）：宽是网格的最小宽度，竖排时再加 96 pt；高是顶部横条加 4 行（`MIN_GRID_ROWS`）和留白，左侧布局的网格顶到窗口顶边，不加顶部横条。字号和 tab 位置变了，最小尺寸跟着重算，在 `relayout_if_changed` 里只在变了时才调 `set_min_inner_size`。所以"再窄才挤网格"只是兜底，正常拖不到那一步：网格不会只剩一两列，右侧布局时红绿灯也不会压到侧栏上（红绿灯在网格上方的标题条里）。【推断】当前窗口比新的最小尺寸还小时（比如调大了字号），由 winit 和 AppKit 决定是否把窗口撑大，没有实测。
 - `chrome.rs` 的接口（纯函数，单元测试覆盖三种布局、全屏、窗口很窄的情况）：
 
@@ -231,8 +231,13 @@
     - 别的地方落在活动 tab 的 pane 上（`drop_zone.rs`）；分隔线、留白、标题栏、折叠了的侧栏上取最近的 pane。tab 按最近的边分，没有中间区；源窗口只有这一个 tab 时显示的就是它自己，不收。pane 只收同一个 tab 里别的 pane：离边不到 1/3 分到那一边，中间区换位置；别的窗口的 pane 留给 B2。远近按离边的距离和那个方向尺寸的比值比。分完放不下（最小尺寸、32 层）的边不算：有中间区时退回中间区，没有时取下一条近的边，都不行就不收。活动 tab 放大着时 pane 上不收。
     - pane 上的预览：松手后要占的那一半（换位置时是整个 pane）铺一层强调色（不透明度 0.2），四周画 2 pt 的圆角实线框（圆角 8 pt，往里缩 4 pt）；换位置时被拖的 pane 也铺一层、不画框。画在网格、分隔线和抓手上面，tab 栏下面，落点变了才重建。数值照用户的截图估的，【待验证】真窗口里再调。
     - 挂着 sheet 的窗口、正在关的窗口、种类对不上时不收，返回 0 并清掉提示。
-  - 拖 pane 从抓手开始（`session/dragdrop.rs` 的 `PaneDrag`）：过了 4 pt 以后在窗口里由 Rust 处理，落点、预览、跟着指针的 tab 和上面一样，松手照着做；Esc 取消，直到松开都不再跟着指针。从按下起鼠标事件不报给程序。指针越过 view 的任何一条边超过 24 pt（`TEAR`）才发 BEGIN_PANE_DRAG，改走系统的拖动会话，pane 留在原位。
-  - **拖动图像的缩略图**（`thumbnail.rs`）：BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 带上被拖内容的缩略图（拖 pane 是这个 pane，拖 tab 是 tab 里所有 pane 按布局摆的整个网格区域），长边 200 pt 乘窗口的 scale，RGBA，alpha 恒为 255，不加阴影、圆角（Swift 加）。拖起来（过了阈值）就在后台线程画：新建一个小的离屏渲染器（和窗口共用 GpuContext，小图集 mask 1024²、color 512²，同步栅格化 25 ms，只给它用），用新的 PaneView 画快照的副本（damage 留给窗口），读回就丢。同一时间最多画一张。拖出那一刻已经画好就跟着 BEGIN_*_DRAG 发；没好不等，给 NULL，Swift 先用标题图，画好以后经主线程队列（一次 wakeup、一次 tick，不轮询）给源窗口补发一次 DRAG_IMAGE（kind、id、缩略图），Swift 换图。拖动已经结束（drag_end）、拖的不是它了、源窗口已经释放时不发。Esc、没拖出就松手、失焦、弹菜单时丢掉结果。各阶段的耗时和拖出后多久发出记在 debug 日志里。kitty 图片在缩略图里缺。
+  - **pane 顶边的控件**（阶段 B1c，用户 2026-10-25 定，`pane_handle.rs`）：指针离 pane 的顶边不到 24 pt（在分隔线上往上多算 3 pt）时出现，盖在第一行字上面；看得到两个以上 pane、或者 tab 放大着时才有，只有一个 pane 时都不显示，拖着的时候也不显示。
+    - 顶边中间是抓手：30×12 pt 的胶囊，离顶边 6 pt，里面三个点；命中区以它为中心 44×24 pt，指针在上面是张开的手。只管拖，没有单击和双击。放大着时没有抓手，pane 窄得和按钮挤在一起（宽不到 136 pt）时也不画。
+    - 右上角是放大、关闭两个按钮，在一个和抓手同高、同底色的胶囊里，每格 20 pt，离右边 6 pt，图标 8 pt（`Icon::Expand`，放大着时 `Icon::Collapse`；`Icon::Close`）。命中区竖直方向和抓手的一样高。tooltip 是 "Zoom Pane"（放大着时 "Exit Zoom"）和 "Close Pane"，指针是箭头。在按钮上按下、在同一个按钮上松开才算点：放大切到被点的 pane 再开关 ZoomPane；关闭作用在被点的 pane 上，照 ⌘W 的规则（有任务在跑时先问）。
+    - 底色是 tab 栏的底色、不透明度 0.9；点和图标平时用 text_dim，指针下的那一样用 text。数值【待验证】，真窗口里再调（macos-shell.md §5.2）。
+    - 在控件上按下（左键，Ctrl+点击是右键）：不开始选区、不报给程序、不切焦点，打断连击计数。
+  - 拖 pane 从抓手开始（ABI 21，B1c）：按住拖过 4 pt（`tabdrag::THRESHOLD`）就在那次 `kelp_window_mouse_move` 里发 BEGIN_PANE_DRAG，前端开系统的拖动会话，窗口里没有自己处理的阶段。同一个 tab 里重排、拖到自己的 tab 条上、拖到别的窗口，都是这一个会话，落点走上面的 `kelp_window_drop_hover`、`kelp_window_drop_perform`（源窗口自己也是目标窗口）。pane 留在原位，直到落下。Esc 归会话管。到发出为止鼠标事件不报给程序。
+  - **拖动图像的缩略图**（`thumbnail.rs`）：BEGIN_TAB_DRAG、BEGIN_PANE_DRAG 带上被拖内容的缩略图（拖 pane 是这个 pane，拖 tab 是 tab 里所有 pane 按布局摆的整个网格区域），长边 200 pt 乘窗口的 scale，RGBA，alpha 恒为 255，不加阴影、圆角（Swift 加）。拖 tab 是过了阈值、拖 pane 是在抓手上按下就在后台线程画：新建一个小的离屏渲染器（和窗口共用 GpuContext，小图集 mask 1024²、color 512²，同步栅格化 25 ms，只给它用），用新的 PaneView 画快照的副本（damage 留给窗口），读回就丢。画到字形齐最多等 200 ms，读回最多等 1 s（`kelp_render::Renderer::read_offscreen_within`），超时就不要这张图，线程照样空出来。同一时间最多画一张。拖出那一刻已经画好就跟着 BEGIN_*_DRAG 发；没好不等，给 NULL，Swift 先用标题图，画好以后经主线程队列（一次 wakeup、一次 tick，不轮询）给源窗口补发一次 DRAG_IMAGE（kind、id、缩略图），Swift 换图。拖动已经结束（drag_end）、拖的不是它了、源窗口已经释放时不发。Esc、没拖出（pane 是没拖过 4 pt）就松手、失焦、弹菜单时丢掉结果。各阶段的耗时和拖出后多久发出记在 debug 日志里。kitty 图片在缩略图里缺。
   - 松手调 `kelp_window_drop_perform`，Rust 按同样的落点做：tab 条上 tab 挪到那一格、pane 拆成那一格的新 tab；tab 落在 pane 上整棵分屏树分进那一边（`PaneTree::graft`，分完各占一半，放不下的先往回夹），焦点给它原来的焦点 pane，原来的 tab 消失，源窗口空了就关掉、不问；pane 落在边缘区从原位拿下来再分到那一边（`PaneTree::move_to`），落在中间区两个换位置、大小不变（`PaneTree::swap`）。都退出放大，焦点给被拖的东西，PTY 不重启。
   - **让位和收起的动画**（用户 2026-10-25 定，`tab_slide.rs`）：排法变了（栏里排序的落点、收起、空位）时，每个 tab 从上一帧画的位置滑到新位置，150 ms（`tab_slide::DURATION`），三次 ease-out，宽度一起滑；加号和露出区跟着滑，最后一个 tab 不会先被裁掉。滚动、resize、侧栏滑动、开关 tab 不改排法，直接跟上。跟着指针的 tab 不滑，松手以后从指针的位置滑进格子。滑的时候每个 tab 裁到自己的格子里。点击照旧按终点的布局算。滑完画一次终点就不再要帧，空闲时不醒；系统设置了"减弱动态效果"时不滑（`kelp_app_set_reduce_motion`）。
   - 自动滚动：指针在 tab 栏露出区的一端 24 pt（`EDGE`）以内时滚动，越近越快，最快 600 pt/s（`EDGE_SPEED`）。每帧按距上一步的时间走一步，一步最多算 50 ms（`EDGE_MAX_STEP`），指针不动也接着滚。栏里排序时同样滚。
@@ -769,6 +774,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
 | `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 1–6 设过的优先，DECSCUSR 0、DECSTR、RIS 回到这个值（见下） | `"block"` | 换成默认值（重载时保留旧值） |
 | `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
+| `[keyboard] macos_text_editing` | 布尔，macOS 的 ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ 发 ^A ^E ^U ESC-b ESC-f（§10.7）；false 时按键盘协议编码 | true | 换成默认值（重载时保留旧值） |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
@@ -1109,7 +1115,8 @@ pub enum Place {
   - 从读文件到写之间用户在编辑器里存了文件（写之前再读一次，字节变了）：不写，弹 "Kelp couldn't move the tabs."，"config.toml changed while saving; try again."。【事实】这不是原子的，只是把空档缩到一次读文件那么短。别的写不了的情况弹同一个标题，说明是 kelp-import 给的那句话。
 - **终端菜单**：在网格上右键（或 Ctrl+点击）。程序开着鼠标上报时右键交给程序，按住 Shift 才弹菜单（`mouse::context_click`）。
   - 指针下有链接时，最前面是 Open Link、Copy Link 和一条分隔线；
-  - Copy（没有选区时变灰）、Paste、Select All。
+  - Copy（没有选区时变灰）、Paste、Select All；
+  - 分隔线，Split Right、Split Down、Move Pane to New Tab（B1c，用户 2026-10-25 定）。右键按下时焦点先切到被点的 pane，这几项都作用在它上面（`menus::grid_menu_action`）。Split 两项不禁用，放不下时什么也不做，和快捷键一样。
   - 右键不进 `mouse::Pointer`，所以不清选区，Copy 能复制刚选的内容。
 - **快捷键的显示**：和菜单栏做同一件事的项（New Tab、Copy、Paste、Select All）显示菜单栏的快捷键。Close Tab 不显示 ⌘W：它关的是被点的 tab，⌘W 关的是活动 tab。
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `kelp_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
@@ -1125,6 +1132,51 @@ pub enum Place {
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
+
+### 10.7 macOS 的文字编辑键（2026-10-25）
+
+用户报的问题：在 zsh 里按 ⌘← ⌘→ ⌥← ⌥→，命令行里出现 ";9D" ";3D"。【事实】kelp-vt 按 xterm 编码，⌘← 是 `CSI 1;9D`（Super 当 Meta），⌥← 是 `CSI 1;3D`，zsh 默认不认。Kelp 以前就没有这组映射，不是最近改出来的。
+
+- 命令表里加 5 条，都不进菜单，只在 macOS 上绑，按住时重复：
+
+  | id | 键 | 发的字节 |
+  |---|---|---|
+  | `move_to_line_start` | ⌘← | `\x01`（^A） |
+  | `move_to_line_end` | ⌘→ | `\x05`（^E） |
+  | `delete_to_line_start` | ⌘⌫ | `\x15`（^U） |
+  | `move_word_backward` | ⌥← | `ESC b` |
+  | `move_word_forward` | ⌥→ | `ESC f` |
+
+  键和字节取自 Ghostty 765ea37a `src/config/Config.zig` 的 macOS 默认绑定（"natural text editing"）。动作是 `Action::TextEdit(TextEdit)`，字节固定，用户不能自定义。
+- 不经过内核的键盘编码，直接写进 PTY。所以程序开着 kitty 键盘协议时也发这些，和 Ghostty 一样。
+- 只绑单个修饰键。⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）不受影响。⇧⌘←、⌥⌫ 这些没绑的照旧交给内核编码。
+- `[keyboard] macos_text_editing = false` 整组关掉。关掉以后这 5 个键不算快捷键，按 xterm 编码，开着 kitty 协议时按协议编码。通用的改键（§10.4）以后单独做。
+- 输入法在组字时，按下不交给 Session（kelp-ffi 的 `keys::reaches_session`），这些键留给输入法，不发字节。
+  - 例外：输入法用这个键先提交了预编辑（韩文输入法按方向键就是这样），Swift 的 `replaysAfterCommit`（TextInput.swift）会把 →、↑、↓ 和带修饰键的 ← 重放一次。重放时已经不在组字，所以组字中按 ⌥← ⌥→ ⌘← ⌘→ 是先提交、再发 ESC b、ESC f、^A、^E。这样合理，不改（2026-10-26 kelp-10 定）。⌘⌫ 不在重放的范围里，提交以后不发 ^U。
+- 子进程已经退出的 pane 不发，也不关 pane，和别的带修饰键的按键一样。
+- 【事实】Swift 的 `doCommand(by:)` 是空的，`interpretKeyEvents` 不会截走 ⌘⌫（`deleteToBeginningOfLine:`）这类键，它们照常交给 `kelp_window_key`。这 5 个键都没有菜单项，菜单不会先拿走。
+- 已知行为，和 Ghostty 一样：
+  - vim、tmux 这类全屏程序里也发这些字节。⌘← 在 vim 的普通模式里是 ^A，会把光标处的数字加一；tmux 的前缀设成 ^A 时，⌘← 会触发前缀。
+  - ⌘⌫ 发的 ^U 在 zsh 里删整行（emacs 键位的 `kill-whole-line`），在 bash 里只删光标左边（`unix-line-discard`）。【事实】本机 zsh 5.9 的 `bindkey "^U"`、bash 3.2.57 的 `bind -p` 是这样。
+  - 想要原来的编码，就把开关关掉。
+- 测试：
+  - `commands` 的 `text_editing_keys_on_mac`、`text_editing_keys_can_be_turned_off`；
+  - Session 的 `text_editing_keys_type_shell_bytes`、`command_option_left_still_selects_the_left_pane`、`text_editing_keys_do_nothing_in_an_exited_pane`；
+  - 真内核的 `text_editing_keys_skip_the_kitty_protocol`：程序开着 kitty 协议，在 raw 模式下记下收到的字节；
+  - kelp-ffi 的 `text_editing_keys_reach_their_commands`（keyCode 查得到命令）、`keys_while_composing_stay_with_the_input_method`。
+- 手动验证，要在真窗口里做：
+  1. 在 zsh 里输入 `echo hello world`，不按回车：
+     - ⌘← 光标到行首，⌘→ 到行尾；
+     - ⌥← ⌥→ 按词移动；
+     - ⌘⌫ 删掉光标前面的整段；
+     - 命令行里不出现 ";9D" 这类字。
+  2. 运行 `vim -u NONE -N`，进插入模式输入几个词：
+     - ⌥← ⌥→ 移动、⌘← ⌘→ 不插入乱字符。【推断】vim 插入模式把 ^A 当"插入上次输入的文字"、^E 当"插入下一行同列的字符"、^U 删掉本行已输入的部分、ESC b 是退出插入再往回跳一个词，这些是 vim 自己的行为，和 Ghostty 一致；
+     - 只确认不出现 ";9D" 之类的字，结果记下来交给 orchestrator。
+  3. 用拼音输入法打字，候选窗开着时按 ⌥←：候选窗照常处理，命令行里不多出字符。
+  4. 分屏后按 ⌘⌥←：焦点切到左边的 pane，命令行里不多出字符。
+  5. 在 zsh 和 bash 里各输入 `echo hello world`，把光标挪到 `hello` 和 `world` 之间，按一次 ⌘⌫：zsh 删掉整行，bash 只删光标左边、留下 ` world`。
+  6. 关掉开关，用临时配置，不动自己的配置：先退出 Kelp，再运行 `d=$(mktemp -d); mkdir -p $d/kelp; printf '[keyboard]\nmacos_text_editing = false\n' > $d/kelp/config.toml; XDG_CONFIG_HOME=$d target/xcode/Debug/Kelp.app/Contents/MacOS/Kelp`。在里面的 zsh 按 ⌘←：又出现 ";9D"，说明开关生效。
 
 ## 11. 打包（`scripts/package-macos.sh`）
 

@@ -80,6 +80,7 @@ impl Session {
                         status: shown.status,
                         tooltip: shown.status.map(|s| s.tooltip(shown.bypass)),
                         exited: shown.exited,
+                        detail: shown.detail,
                     }
                 })
                 .collect();
@@ -154,7 +155,8 @@ impl Session {
     /// tab 上除了标题以外显示的东西，分屏时汇总 tab 里所有的 pane：状态取最要紧的
     /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出。bypass 只看显示出来的那个状态
     /// 所属的 pane：别的 pane 在绕过权限确认，不能让 "Waiting for permission" 后面跟一行
-    /// "Permissions bypassed"。
+    /// "Permissions bypassed"。说明也一样，取显示出来的那个状态所属的第一个 pane 的；状态不显示
+    /// 说明时（Working）不取。
     pub(super) fn tab_shown(&self, tab: TabId, now: Instant) -> TabShown {
         let panes: Vec<_> = self
             .panes
@@ -164,14 +166,20 @@ impl Session {
                     p.tab_status(now),
                     p.bypass() && p.exited.is_none(),
                     p.exited.is_some(),
+                    p,
                 )
             })
             .collect();
         let status = TabStatus::summary(panes.iter().map(|p| p.0));
+        let detail = status
+            .filter(|s| s.shows_detail())
+            .and_then(|_| panes.iter().find(|p| p.0 == status))
+            .and_then(|p| p.3.agent_status(now)?.detail);
         TabShown {
             status,
             exited: !panes.is_empty() && panes.iter().all(|p| p.2),
             bypass: status.is_some() && panes.iter().any(|p| p.0 == status && p.1),
+            detail,
         }
     }
 
@@ -183,7 +191,7 @@ impl Session {
             .filter(|h| matches!(h.mark, DropMark::Gap(_)))?;
         let slot = ws.tab_drop_slot(self.torn_tab(ws))?;
         let now = Instant::now();
-        let item = match dragged_in(ws.pane_drag, self.system_drag)? {
+        let item = match self.system_drag?.item {
             Dragged::Tab(tab) => self.tab_item(tab, now),
             Dragged::Pane(pane) => {
                 let p = self.panes.get(pane)?;
@@ -236,6 +244,8 @@ impl Session {
                 .renaming_tab()
                 .and_then(|tab| ws.tabs.iter().position(|t| t == tab)),
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
+            // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的。
+            sliding: ws.tab_slide.moving(),
         }
     }
 }

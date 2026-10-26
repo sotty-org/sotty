@@ -104,6 +104,10 @@ pub enum Icon {
     Check,
     /// 3/4 圆弧，相位由渲染器按时钟推进（8 fps），应当放在 `UiList::animated()` 里
     Spinner,
+    /// 右上、左下两个朝外的斜箭头：放大 pane
+    Expand,
+    /// 两个朝里（指向中心）的斜箭头：放大后还原
+    Collapse,
 }
 
 #[derive(Clone, Debug, PartialEq)]

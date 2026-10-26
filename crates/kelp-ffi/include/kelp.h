@@ -172,7 +172,8 @@ typedef enum {
      * 到焦点或者鼠标按下。
      * winit 前端的 ime_suppressed 不一样：它从取消一直挡到 winit 发 Ime::Disabled。 */
     KELP_EFFECT_IME_CANCEL = 17,
-    /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。 */
+    /* 窗口：view 上的 tooltip。data.string，ptr 为 NULL 时去掉。只在变化时发。可能带 agent 给的
+     * 说明（见 TABS_CHANGED 的 detail），不要写进日志。 */
     KELP_EFFECT_SET_TOOLTIP = 18,
     /* 窗口：在标题栏的拖动区按下了。要在这次 mouseDown 的处理里同步做
      * （performWindowDragWithEvent: 或按系统设置缩放）。 */
@@ -211,14 +212,20 @@ typedef enum {
      * tab 变化、点通知时找 tab。data.string：UTF-8 的 JSON，只在这次回调期间有效：
      *   {"active": 5 或 null,
      *    "tabs": [{"id": 5, "title": "zsh", "status": "working" 或 null,
-     *              "tooltip": "Working\nPermissions bypassed" 或 null, "exited": false}, …]}
+     *              "tooltip": "Working\nPermissions bypassed" 或 null,
+     *              "detail": "Run /login to authenticate" 或 null, "exited": false}, …]}
      * id 是 tab 的编号（uint64），之后的 kelp_tab_* 都按它。active 是活动 tab，没有 tab 时是
      * null。title 已经去掉了 agent 的状态字形，原样显示；可能带路径、主机名，不要写进日志。
      * status：null 不显示图标，"working" spinner（开了 Reduce Motion 换成静态图标），"blocked"
      * 强调色的圆点，"done" 中性色的圆点，"done_seen" 淡色的勾，"error" 叹号三角；不认识的值
-     * 当 null。tooltip 是状态图标上的（只在图标上），可能两行，status 为 null 时也是 null；
-     * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。exited：所有
-     * pane 都退出了，标题用淡色。
+     * 当 null。tooltip 是状态的说明（Rust 画的 tab 上，指针停在 tab 上、右边那一格以外时显示），
+     * 可能两行，status 为 null 时也是 null；
+     * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。detail 是 agent
+     * 给的说明（OSC 7501 的 msg 等），清理过的一行字，最多 120 个字符，是程序给的原文，不翻译；
+     * status 为 null 或 "working" 时是 null。tooltip 不带它：Rust 画的 tooltip 在状态那一行后面
+     * 另起一行显示它；无障碍放进 tab 元素的 help，不放进 label，也不播报（A2b）。detail 和 title
+     * 一样可能带路径、命令行、主机名，不要写进日志。旧版的 Rust 不发这个键：没有这个键时当
+     * null（decodeIfPresent）。exited：所有 pane 都退出了，标题用淡色。
      * 整份替换 Swift 的模型，按 id 对比。每次派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用
      * 最多发一次。拖 tab（BEGIN_TAB_DRAG）期间被拖的 tab 原位收起（窗口里只有它一个时画淡），列表
      * 没变，不因此发；源窗口切到相邻的 tab、拖完切回来时活动 tab 变了，照常发。 */

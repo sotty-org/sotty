@@ -40,6 +40,7 @@ use crate::frame::{Wake, window_wake};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::pane_handle::Part;
 use crate::pane_tree::{
     Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
 };
@@ -363,7 +364,7 @@ struct View {
     /// 设给窗口的最小尺寸（逻辑 pt），只在变了时才调 winit。
     min_size: (f32, f32),
     /// 当前设在 view 上的原生 tooltip（见 `update_tooltip`），只在变化时才调 AppKit。
-    tooltip: Option<&'static str>,
+    tooltip: Option<String>,
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
@@ -443,10 +444,9 @@ struct WindowState {
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
     /// 确认那个位置上还是同一个 tab（期间可能有 tab 退出关掉了）。
     tab_drag: Option<(TabDrag, TabId)>,
-    /// 在 pane 的抓手上按下了鼠标：拖过阈值以后在窗口里预览、松手时重排，拖出窗口改走系统的拖动
-    /// 会话（[`PaneDrag`]）。
-    pane_drag: Option<PaneDrag>,
-    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]、[`PaneDrag`]）。
+    /// 在 pane 顶边的控件（抓手、按钮）上按下了鼠标，还没松开（[`HandlePress`]）。
+    handle_press: Option<HandlePress>,
+    /// 拖放经过这个窗口时让出的空位、pane 上的预览（[`Session::drop_hover`]）。
     drop_hint: Option<DropHint>,
     /// tab 栏的让位、收起动画，记着上一帧每个 tab 画在哪。
     tab_slide: crate::tab_slide::TabSlide,
@@ -471,8 +471,8 @@ struct WindowState {
     autoscroll_at: Option<Instant>,
     /// 浮层滚动条的显示状态（悬停、拖动、滚动后显示到什么时候）。
     scrollbar: crate::scrollbar::Scrollbar,
-    /// 显示着抓手的 pane，和指针在不在它的命中区里（[`Session::handle_under`]）。
-    handle: Option<(PaneId, bool)>,
+    /// 显示着顶边控件的 pane，和指针在它的哪一样上（[`Session::handle_under`]）。
+    handle: Option<(PaneId, Option<Part>)>,
     /// 上一帧的焦点 pane 是哪个、视口偏移多少：偏移变了说明滚动过，滚动条要显示一会儿。
     scroll_seen: Option<(PaneId, usize)>,
     /// 光标闪烁（跟着程序的 blinking；失焦、10 s 没有输入输出时常亮）。
@@ -507,7 +507,7 @@ impl WindowState {
             pressed_close: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
-            pane_drag: None,
+            handle_press: None,
             drop_hint: None,
             tab_slide: Default::default(),
             edge_scroll: None,
@@ -614,12 +614,12 @@ impl WindowState {
         }
     }
 
-    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。一直给状态图标留着
-    /// 位置：agent 的状态随时会变，图标出现、消失时输入框不挪，也就不会因为"标题挪了位置"
+    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。标题区不随状态变宽变窄
+    /// （状态图标和 × 共用右边那一格），agent 的状态变了输入框也不挪，不会因为"标题挪了位置"
     /// 被提交。
     fn title_rect(&self, layout: &tabbar::Layout, tab: TabId) -> Option<Rect> {
         let i = self.tabs.iter().position(|t| t == tab)?;
-        layout.tabs.get(i).map(|t| t.title_for(true))
+        layout.tabs.get(i).map(|t| t.title)
     }
 
     /// 正在就地改名的 tab：输入框盖在它的标题上，标题不画。提交了、结果还没回来时也算，免得
@@ -934,6 +934,10 @@ impl CommandState for WindowCommands<'_> {
             .and_then(|win| self.session.active_tab(win))
             .and_then(|tab| self.session.panes.tree(tab))
             .map_or(0, PaneTree::len)
+    }
+
+    fn text_editing_keys(&self) -> bool {
+        self.session.config.keyboard.macos_text_editing
     }
 }
 
@@ -1460,11 +1464,14 @@ struct TabBarKey {
 }
 
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct TabShown {
     status: Option<TabStatus>,
     exited: bool,
     bypass: bool,
+    /// agent 给的说明（7501 的 msg 等），已经清理过；状态不显示说明时是 None
+    /// （[`TabStatus::shows_detail`]）。可能带路径、命令行，不写日志。
+    detail: Option<String>,
 }
 
 /// 整个网格区域的网格和矩形，以及是否有还没应用到 pane 的变化。拖动窗口时一轮事件里会来
