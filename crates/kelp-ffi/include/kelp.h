@@ -278,8 +278,9 @@ typedef enum {
      * 在 view 里面越过列表的两头不算）。只在这时的 kelp_window_mouse_move 里同步发出，每次按下最多发一次；没按着键的移动、
      * 按着别的键的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。
      * 发出时 Rust 就结束了 tab 条里的排序拖动（会话开起来以后 view 收不到 mouseUp），被拖的 tab
-     * 原位收起，源窗口切到相邻的 tab（右边一个，没有就左边一个）；窗口里只有它一个时留在原位、
-     * 画淡。直到 kelp_window_drag_end。Esc 这时归拖动会话管。
+     * 原位收起，源窗口切到相邻的 tab（侧栏分组时是侧栏上看到的下一行，没有就上一行；不分组时是
+     * 右边一个，没有就左边一个）；窗口里只有它一个时留在原位、画淡。直到 kelp_window_drag_end。
+     * Esc 这时归拖动会话管。
      * 窗口里只有这一个 tab 时也发：落在别的窗口上照常挪过去（源窗口空了收到 CLOSE_WINDOW），
      * 松在所有窗口外面时 kelp_tab_move_to_new_window 什么也不做。
      * Swift 不开会话（窗口没显示时的测试缝）也合法：就在这次效果回调里调 kelp_window_drag_end。

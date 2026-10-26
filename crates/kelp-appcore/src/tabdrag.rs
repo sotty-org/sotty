@@ -140,6 +140,14 @@ impl TabDrag {
         Some(Rect::new(t.x + dx, t.y + dy, t.w, t.h))
     }
 
+    /// 被拖的 tab 现在的起点（沿排列方向，逻辑 pt）：指针的位置减去按下时指针到 tab 起点的距离。
+    /// 没在拖、指针在 tab 栏外面（松开就是取消）时为 None。分组的侧栏按它找落点
+    /// （[`crate::group_drag::target`]）。
+    pub fn lead(&self, layout: &Layout) -> Option<f32> {
+        (self.dragging() && contains(layout.bar, self.pointer))
+            .then(|| along(layout, self.pointer.0, self.pointer.1) - self.grab)
+    }
+
     /// 现在松开的话，被拖的 tab 会落到哪个位置。指针在 tab 栏外面时是原位。
     pub fn target(&self, layout: &Layout) -> usize {
         let count = layout.tabs.len();
@@ -204,13 +212,17 @@ impl TabDrag {
             };
             *rects = shift(layout, rects, (slot as f32 - i as f32) * item);
         }
+        out.tabs[self.from] = self.pinned(layout);
+        out
+    }
+
+    /// 拖动中被拖的 tab 画在哪：跟着指针，夹在露出来的区域里；指针在 tab 栏外面时在原位。
+    /// `layout` 是没让位的布局。
+    pub fn pinned(&self, layout: &Layout) -> TabRects {
         let original = &layout.tabs[self.from];
         let here = along(layout, original.tab.x, original.tab.y);
-        let wanted = if contains(layout.bar, self.pointer) {
-            along(layout, self.pointer.0, self.pointer.1) - self.grab
-        } else {
-            here
-        };
+        let wanted = self.lead(layout).unwrap_or(here);
+        let item = length(layout, &original.tab);
         let area = layout.area;
         let (lo, hi) = if layout.vertical {
             (area.y, area.y + area.h - item)
@@ -218,8 +230,7 @@ impl TabDrag {
             (area.x, area.x + area.w - item)
         };
         let to_pos = wanted.min(hi).max(lo);
-        out.tabs[self.from] = shift(layout, original, to_pos - here);
-        out
+        shift(layout, original, to_pos - here)
     }
 }
 
@@ -327,10 +338,18 @@ fn collapsed(layout: &Layout, slots: &[TabRects], slot: usize) -> TabRects {
 ///
 /// [`tabbar::scrolled`]: crate::tabbar::scrolled
 pub fn edge_speed(layout: &Layout, x: f32, y: f32) -> f32 {
-    let (Some(first), Some(last)) = (layout.tabs.first(), layout.tabs.last()) else {
-        return 0.0;
-    };
-    if layout.collapsed || !contains(layout.bar, (x, y)) {
+    // 头尾按画出来的行找：分组的侧栏里有组标题，下标的顺序也不是行的顺序，藏起来的 tab 没有大小。
+    let rows = layout
+        .tabs
+        .iter()
+        .map(|t| t.tab)
+        .chain(layout.headers.iter().copied())
+        .filter(|r| length(layout, r) > 0.0);
+    let (start, end) = rows.fold((f32::MAX, f32::MIN), |(lo, hi), r| {
+        let at = along(layout, r.x, r.y);
+        (lo.min(at), hi.max(at + length(layout, &r)))
+    });
+    if start > end || layout.collapsed || !contains(layout.bar, (x, y)) {
         return 0.0;
     }
     let a = layout.area;
@@ -340,8 +359,6 @@ pub fn edge_speed(layout: &Layout, x: f32, y: f32) -> f32 {
         (x, a.x, a.x + a.w)
     };
     // 露出区两头外面还有没有 tab：留一点余量，免得浮点误差让它在底上来回抖。
-    let start = along(layout, first.tab.x, first.tab.y);
-    let end = along(layout, last.tab.x, last.tab.y) + length(layout, &last.tab);
     let speed = |dist: f32| EDGE_SPEED * ((EDGE - dist) / EDGE).clamp(0.0, 1.0);
     if p - lo < EDGE && start < lo - 0.5 {
         -speed(p - lo)

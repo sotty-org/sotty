@@ -124,12 +124,26 @@ impl Session {
                     self.close_tab_asking(id);
                 }
             }
-            Action::SelectTab(idx) => self.switch_tab(win, |tabs| {
-                tabs.select_index(idx);
-            }),
-            Action::SelectLastTab => self.switch_tab(win, TabList::select_last),
-            Action::NextTab => self.switch_tab(win, |tabs| tabs.cycle(1)),
-            Action::PrevTab => self.switch_tab(win, |tabs| tabs.cycle(-1)),
+            Action::SelectTab(idx) => self.select_seen(
+                win,
+                |seen, _| seen.get(idx).copied(),
+                |tabs| {
+                    tabs.select_index(idx);
+                },
+            ),
+            Action::SelectLastTab => {
+                self.select_seen(win, |seen, _| seen.last().copied(), TabList::select_last)
+            }
+            Action::NextTab => self.select_seen(
+                win,
+                |seen, at| grouping::step_seen(seen, at, 1),
+                |tabs| tabs.cycle(1),
+            ),
+            Action::PrevTab => self.select_seen(
+                win,
+                |seen, at| grouping::step_seen(seen, at, -1),
+                |tabs| tabs.cycle(-1),
+            ),
             Action::Copy => self.copy_selection(win),
             Action::Paste => {
                 // 菜单先于输入法拿到 Cmd+V。不先丢掉组字的话，粘贴的内容会插在组字前面

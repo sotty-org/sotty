@@ -36,6 +36,8 @@ impl Session {
             self.windows.view(win).is_none_or(|w| w.held.is_empty()),
             "wakeup gates are released before the snapshot (see render)"
         );
+        // 在换成滑到一半的布局之前：组变了要按终点的布局重新算悬停，和点击一致。
+        self.refresh_groups(win);
         let Some(sliding) = self.sliding_chrome(win, Instant::now()) else {
             self.paint_frame(win);
             return;
@@ -138,7 +140,6 @@ impl Session {
             "paint after the GPU device was lost"
         );
         self.sync_backdrop(win);
-        self.refresh_groups(win);
         let reserve = self.chrome_reserve(win);
         // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
         // 模型、不克隆标题，也不碰任何 pane 的锁。

@@ -92,6 +92,17 @@ impl TabList {
         }
     }
 
+    /// 切到 `id`；不在列表里时不动。
+    pub fn select(&mut self, id: TabId) -> bool {
+        match self.index_of(id) {
+            Some(idx) => {
+                self.active = idx;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn select_last(&mut self) {
         if !self.order.is_empty() {
             self.active = self.order.len() - 1;

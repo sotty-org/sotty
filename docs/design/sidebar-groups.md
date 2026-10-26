@@ -93,6 +93,16 @@
 - tab 在上方时，整个子菜单变灰。
 - 选择记进 state.toml，全 app 一个设置，所有窗口一起变。不写进配置，也不放进 Settings。
 
+### 侧栏顶上的分组按钮【用户定，kelp-10 10-26 转达】
+
+- 放在侧栏头部那一条，和开关、加号排在一起，分组按钮在开关外侧：左侧布局是 [分组][开关][加号]，右侧布局是 [开关][加号][分组]。开关和加号的位置不因为它变。
+- 放不下时先藏分组按钮，再藏加号，最后藏开关。【事实】左侧布局侧栏窄于 171 pt（窗口宽减 300 小于 171）时分组按钮不显示；右侧布局侧栏最窄 96 pt 时三个都在。
+- 侧栏收起、正在滑动时没有；tab 在上方时没有。
+- 图标是"分层的列表"：四根圆头细条，两条顶格、两条缩进，交替排，像分组后的侧栏。12 pt 的框里 y 为 1、4、7、10，粗 1.5；顶格的从 x 0.5 起宽 11，缩进的从 x 3 起宽 8.5。
+- 样子和开关、加号一样：悬停出 tab_hover_bg 底色，图标从 text_dim 变 text。按下就弹菜单，菜单开着时指针还在按钮上，底色一直亮着。三个按钮"按下"的样子以后一起做。
+- 菜单弹在按钮左下角，三项平铺：None、By Status、By Folder，勾现在的那项。选了和右键菜单里的 Group Tabs 走同一条路。ABI 不变。
+- tooltip "Group Tabs"。
+
 ### kelp.h 要改的地方（kelp-d9 10-26 看过，待 kelp-10 核）
 
 【事实】菜单栏和右键菜单都由 Rust 生成 JSON（kelp_app_menu_spec、POPUP_MENU），菜单项现在只有 kind、id、title、shortcut、enabled，没有子菜单，也没有勾选。
@@ -138,6 +148,9 @@ TABS_CHANGED 不用改：它照旧按 order 发，不带组。
   - 标题加上 expanded/collapsed 状态和一个按下切换的动作；
   - 收起的组里的 tab 从子元素里拿掉，当前 tab 那一行除外（第 7 节）；
   - 收起的标题 label 要带最急的状态，例如 "Needs Attention, collapsed, 3, waiting for permission"。具体写法在 A2b 里定。
+- 分组按钮（第 8 节）：role 是弹出按钮（AXPopUpButton），label "Group Tabs"，value 是现在的分组方式（例如 "By Status"），按下在按钮的位置弹分组菜单。已加进 A2b 的列表（kelp-ac 10-26）。
+  - 【推断，kelp-ac】VoiceOver 会读成 "Group Tabs, By Status, pop-up button"：听得出按下会弹菜单，也不用打开菜单就知道现在怎么分组。普通 button 只读 "Group Tabs, button"。
+  - A2b 的查询除了矩形还要给这个按钮现在的值；AX 的按下动作走 Session::open_group_menu。这两处写在 A2b 草案里。
 
 ## 12. 已定的事
 

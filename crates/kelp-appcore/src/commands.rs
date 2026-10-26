@@ -171,6 +171,10 @@ pub enum When {
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
 pub trait CommandState {
     fn tab_count(&self) -> usize;
+    /// 看得到的 tab 数（⌘ 数字按看到的数）：侧栏分组时收起的组里藏起来的不算。
+    fn shown_tab_count(&self) -> usize {
+        self.tab_count()
+    }
     fn has_selection(&self) -> bool;
     /// tab 在侧栏里（`tab_position` 是 left 或 right）。
     fn tabs_on_side(&self) -> bool;
@@ -208,7 +212,7 @@ impl When {
             When::HasSelection => state.has_selection(),
             When::HasTab => state.tab_count() > 0,
             When::MultipleTabs => state.tab_count() > 1,
-            When::TabExists(i) => i < state.tab_count(),
+            When::TabExists(i) => i < state.shown_tab_count(),
             When::TabsOnSide => state.has_window() && state.tabs_on_side(),
             When::SidebarLayout => state.tabs_on_side(),
             When::CanOpenWindows => state.can_open_windows(),

@@ -384,3 +384,59 @@ fn the_sidebar_menus_switch_the_grouping() {
         .context_command(context_menu::id(Item::GroupTabs(GroupBy::None)));
     assert_eq!(h.app.group_by, GroupBy::None);
 }
+
+/// 侧栏顶上的分组按钮：按下在按钮左下角弹三种分组方式，勾现在的那种；菜单开着时按钮还亮着；
+/// 选了就换。2 倍缩放下按，弹出的位置是逻辑 pt。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_group_button_pops_the_grouping_menu() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (2000, 1200), 2.0);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.set_group_by(GroupBy::Status);
+    drain(&mut h.app, |_| {});
+    let b = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app).tab_layout(w).group
+    };
+    assert!(b.w > 0.0, "the group button is shown");
+    let at = (
+        f64::from(b.x + b.w / 2.0) * 2.0,
+        f64::from(b.y + b.h / 2.0) * 2.0,
+    );
+    h.app.pointer_moved(WIN, at);
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+    let mut popups = Vec::new();
+    drain(&mut h.app, |effect| {
+        if let Effect::Window(_, WindowEffect::PopupMenu { items, at, facts }) = effect {
+            popups.push((items, at, facts));
+        }
+    });
+    let [(items, at, facts)] = &popups[..] else {
+        panic!("{popups:?}");
+    };
+    assert_eq!(*at, (f64::from(b.x), f64::from(b.y + b.h)));
+    let ids: Vec<_> = items
+        .iter()
+        .map(|i| match i {
+            crate::spec::MenuItemSpec::Command { id, .. } => context_menu::item(*id),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let all = [GroupBy::None, GroupBy::Status, GroupBy::Folder];
+    assert_eq!(ids, all.map(|by| Some(Item::GroupTabs(by))));
+    for by in all {
+        let on = context_menu::checked(Item::GroupTabs(by), *facts);
+        assert_eq!(on, by == GroupBy::Status, "{by:?}");
+    }
+    assert_eq!(
+        h.app.windows.view(WIN).unwrap().tab_hover,
+        Some(Hit::GroupMenu)
+    );
+    h.app
+        .context_command(context_menu::id(Item::GroupTabs(GroupBy::Folder)));
+    assert_eq!(h.app.group_by, GroupBy::Folder);
+}
