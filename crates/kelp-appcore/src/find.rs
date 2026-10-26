@@ -1308,6 +1308,14 @@ mod tests {
             Some(at(30, 0, 3)),
             "layout changed: nearest the bottom"
         );
+
+        // 关着时 ⌘E 换了查询串：记下的是旧查询串的匹配，⇧⌘G 不从它往前跳，按新查询的规则选。
+        f.close();
+        assert!(f.set_query("other", false));
+        f.open = true;
+        f.defer_step(true);
+        full(&mut f, 2, three());
+        assert_eq!(f.current(), Some(at(30, 0, 3)), "a new query forgets");
     }
 
     /// 高亮按行切开，裁到视口里；跨行的匹配中间几行占满整行。

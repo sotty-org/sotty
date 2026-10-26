@@ -377,9 +377,18 @@ fn highlights_follow_the_searched_pane() {
     assert_eq!(drawn(&h.app, a), 0, "the old pane is cleared");
     assert!(drawn(&h.app, b) > 0);
 
-    h.app.find_close(WIN);
+    // 两个 pane 一样大：焦点回到 a 时网格大小没变，换了 pane 本身就要重查。
+    let size = |app: &Session, id| app.panes.get(id).unwrap().size();
+    assert_eq!(size(&h.app, a), size(&h.app, b));
+    h.app.panes.tree_mut(tab).unwrap().focus(a);
+    pump(&mut h, &wakes, &mut bar, "three needles in a again", settled(3));
     h.app.render(WIN);
     assert_eq!(drawn(&h.app, b), 0);
+    assert!(drawn(&h.app, a) > 0);
+
+    h.app.find_close(WIN);
+    h.app.render(WIN);
+    assert_eq!(drawn(&h.app, a), 0);
 }
 
 /// 一个 tab，内核是 kelp-vt，子进程不输出；内容由测试直接写进内核。先画一帧，网格大小定下来。
