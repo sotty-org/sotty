@@ -1216,6 +1216,18 @@ impl Frame<'_> {
                 &r.row_layout,
             );
         }
+        // 查找高亮按现在画着的选区、光标建，同步输出期间也跟着 app 变
+        let find_colors = [r.cfg.theme.ui.find_match, r.cfg.theme.ui.find_current];
+        let metrics = r.cell_metrics();
+        let encoder = self.encoder.as_mut().expect("设备没丢时一定有 encoder");
+        stats.upload_bytes += pane.upload_find(
+            find_colors,
+            metrics,
+            &r.ctx.device,
+            &mut r.belt,
+            encoder,
+            &r.ctx.health,
+        );
         // 这个 pane 本帧要画，它引用的页本帧不能被后面的 pane 或 UI 淘汰（审查 #1）
         r.glyphs.touch_pages(pane.page_mask());
         // 默认背景的格子不画实例，露出来的是清屏色。清屏色要到 present 才定（只有一个 pane 时是它的
@@ -1547,6 +1559,11 @@ impl Frame<'_> {
                         let (bg, text) = (std::slice::from_ref(&grid.bg), &grid.text);
                         draw_images(&mut pass, &images[0]);
                         draw_grid(&mut pass, bg);
+                        // 查找高亮：背景之后、字形之前，管线和行槽还是 draw_grid 设的
+                        if let Some((buf, range)) = grid.find.as_ref().filter(|_| !bg.is_empty()) {
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..4, range.clone());
+                        }
                         draw_images(&mut pass, &images[1]);
                         draw_grid(&mut pass, text);
                         draw_images(&mut pass, &images[2]);
@@ -1717,6 +1734,7 @@ impl Renderer {
             buffer,
             rows: grid.rows,
             bg: 0..bg,
+            find: grid.find,
             text: std::iter::once(bg..bg + text).collect(),
             overlay: bg + text..instances.len() as u32,
         }
