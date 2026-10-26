@@ -609,6 +609,21 @@ mod tests {
         assert_eq!(only.sidebar_width, None);
     }
 
+    /// 菜单上叫 By Project，存下的值照旧是 "folder"：老的状态文件读进来还是按项目分组，写回去
+    /// 也不变，降级回老版本照样认得。
+    #[test]
+    fn grouping_by_project_keeps_its_saved_name() {
+        let old = parse("[tabs]\ngroup_by = \"folder\"\n");
+        assert_eq!(old.group_by, Some(GroupBy::Folder));
+        let text = render(&State::new(
+            SidebarState::new(300.0, false),
+            220.0,
+            GroupBy::Folder,
+        ));
+        assert!(text.contains("group_by = \"folder\""), "{text}");
+        assert_eq!(parse("[tabs]\ngroup_by = \"project\"\n").group_by, None);
+    }
+
     #[test]
     fn load_tolerates_missing_odd_and_huge_files() {
         let dir = tempfile::tempdir().unwrap();

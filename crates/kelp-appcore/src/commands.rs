@@ -695,7 +695,7 @@ pub static COMMANDS: &[Command] = &[
             cmd(
                 A::GroupTabs(GroupBy::Folder),
                 "group_tabs_by_folder",
-                "By Folder",
+                "By Project",
                 Some(M::View),
                 &[],
                 &[],
@@ -2456,7 +2456,7 @@ mod tests {
             [
                 (Some(Action::GroupTabs(GroupBy::None)), "None"),
                 (Some(Action::GroupTabs(GroupBy::Status)), "By Status"),
-                (Some(Action::GroupTabs(GroupBy::Folder)), "By Folder"),
+                (Some(Action::GroupTabs(GroupBy::Folder)), "By Project"),
             ]
         );
         for by in [GroupBy::None, GroupBy::Status, GroupBy::Folder] {
