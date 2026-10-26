@@ -1127,6 +1127,81 @@ fn the_slot_waits_for_drags_and_slides_to_settle() {
     h.app.drag_end(WIN);
 }
 
+/// 滑动开始的那一帧（复查员 10-26 的探针）：指针停在一个 Working 的 tab 上，那一格照旧是
+/// spinner（动画区不空），不换成 ×。`paint_frame` 先让 `tab_slide` 算完这一帧再建模型，顺序
+/// 反过来这一帧就会画 ×。滑完以后同样悬停，换成 ×，动画区空了。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_first_frame_of_a_slide_keeps_the_status() {
+    use kelp_agents::AgentState;
+    use kelp_agents::process::DetectedAgent;
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let mut tabs = Vec::new();
+    for _ in 0..3 {
+        tabs.push(open_fake_tab(&mut h.app, "exec sleep 30", None));
+    }
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    let detected = DetectedAgent {
+        kind: kelp_agents::AgentKind::Claude,
+        pid: 10,
+        version: None,
+        bypass: false,
+    };
+    h.app
+        .panes
+        .get_mut(tabs[2].pane)
+        .unwrap()
+        .agent
+        .on_detected(Some(detected), None, Instant::now());
+    super::report(&mut h.app, tabs[2].pane, AgentState::Working);
+    tear(&mut h, WIN, 0);
+    assert!(
+        !ws(&h.app).tab_slide.moving(),
+        "not sliding before the frame"
+    );
+    h.app.windows.view_mut(WIN).unwrap().tab_hover = Some(Hit::Tab(2));
+    h.app.render(WIN);
+    assert!(
+        ws(&h.app).tab_slide.moving(),
+        "the first frame of the slide"
+    );
+    assert!(
+        h.app
+            .tab_shown(tabs[2].tab, Instant::now())
+            .status
+            .is_some(),
+        "status survived the render"
+    );
+    assert!(
+        !h.app
+            .windows
+            .view_mut(WIN)
+            .unwrap()
+            .tab_ui
+            .animated()
+            .is_empty(),
+        "the spinner is drawn, not the close button"
+    );
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving());
+    assert!(
+        h.app
+            .windows
+            .view_mut(WIN)
+            .unwrap()
+            .tab_ui
+            .animated()
+            .is_empty(),
+        "after the slide the close button replaces the spinner"
+    );
+    h.app.drag_end(WIN);
+}
+
 /// 拖放经过时按"tab 加空位"的格子数滚：滚到底时最后那个空位整个露出来。
 #[test]
 #[cfg(target_os = "macos")]

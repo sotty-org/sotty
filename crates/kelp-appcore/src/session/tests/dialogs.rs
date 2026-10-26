@@ -37,6 +37,42 @@ fn closing_a_split_tab_asks_about_every_pane() {
     );
 }
 
+/// 点 tab 右边那一格（悬停时是 ×，整格都算）：tab 里有任务在跑时先问，不直接关；没有时直接关。
+/// 那一格盖住了原来状态图标的位置，点到格子的角上也一样。
+#[test]
+#[cfg(target_os = "macos")]
+fn clicking_the_slot_of_a_busy_tab_asks_first() {
+    let clip = clipboard();
+    let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+    let busy = open_fake_tab(&mut h.app, "set -m; sleep 30; true", None);
+    let idle = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    wait_until("sleep holds the foreground", || {
+        h.app.panes.get(busy.pane).is_some_and(Pane::is_running)
+    });
+    h.app.render(WIN);
+    drain(&mut h.app, |_| {});
+    let slots: Vec<Rect> = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app)
+            .tab_layout(w)
+            .tabs
+            .iter()
+            .map(|t| t.slot)
+            .collect()
+    };
+    let corner = (slots[0].x + 1.0, slots[0].y + slots[0].h - 1.0);
+    click_at(&mut h.app, corner);
+    let asked = confirms(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1, "Close tab?");
+    assert_eq!(h.tabs(WIN), [busy.tab, idle.tab], "kept until answered");
+
+    let s = slots[1];
+    click_at(&mut h.app, (s.x + s.w / 2.0, s.y + s.h / 2.0));
+    assert_eq!(confirms(&mut h.app), [], "nothing runs in the other tab");
+    assert_eq!(h.tabs(WIN), [busy.tab]);
+}
+
 /// 退出的确认说的是 tab：一个 tab 里两个 pane 在跑任务，算一个 tab。
 #[test]
 #[cfg(target_os = "macos")]

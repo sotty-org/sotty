@@ -314,10 +314,12 @@ fn spinner_is_eight_spokes_and_the_brightest_steps_one_spoke() {
                 8,
                 "{size} pt: 要有 8 根分开的辐条，量到 {spokes:?}"
             );
+            // 加权中心落在辐条的轴上，两侧对称、都有抗锯齿。shader 里按角度取最近那根时用 floor
+            // 而不是 round，每根只画出顺时针那一半，中心偏 1°（40 pt）到 4°（12 pt）。
             for (i, &(at, _)) in spokes.iter().enumerate() {
                 assert!(
-                    (at - i as f32 * 45.0).abs() < 8.0,
-                    "{size} pt: 第 {i} 根不在 {}°: {spokes:?}",
+                    (at - i as f32 * 45.0).abs() < 0.5,
+                    "{size} pt: 第 {i} 根不对称或者不在 {}°: {spokes:?}",
                     i * 45
                 );
             }
@@ -345,7 +347,8 @@ fn spinner_is_eight_spokes_and_the_brightest_steps_one_spoke() {
 }
 
 /// 沿 `rect` 内切圆半径 0.72 倍的圆一圈采样，和背景 [`BAR_BG`] 差得多的连成一段算一根辐条。
-/// 返回每根的（中心角度，从 12 点方向顺时针，度；最亮处和背景差多少），按角度排好。
+/// 返回每根的（按墨的深浅加权的中心角度，从 12 点方向顺时针，度；最亮处和背景差多少），按角度
+/// 排好。
 fn spokes(img: &[u8], rect: Rect) -> Vec<(f32, u32)> {
     let s = SCALE as f32;
     let (cx, cy) = ((rect.x + rect.w / 2.0) * s, (rect.y + rect.h / 2.0) * s);
@@ -379,7 +382,14 @@ fn spokes(img: &[u8], rect: Rect) -> Vec<(f32, u32)> {
         while k < start + STEPS && inked(k) {
             k += 1;
         }
-        let mid = (first + k - 1) as f32 / 2.0 / STEPS as f32 * 360.0;
+        // 按墨的深浅加权的中心：辐条两侧对称时落在辐条的轴上
+        let weight: u32 = (first..k).map(|k| samples[k % STEPS]).sum();
+        let mid = (first..k)
+            .map(|k| k as f32 * samples[k % STEPS] as f32)
+            .sum::<f32>()
+            / weight as f32
+            / STEPS as f32
+            * 360.0;
         let peak = (first..k).map(|k| samples[k % STEPS]).max().unwrap();
         out.push((mid % 360.0, peak));
     }

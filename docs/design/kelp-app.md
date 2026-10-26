@@ -647,14 +647,15 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
 - **标题**：如果 OSC 0/2 标题以 Braille spinner（U+2800–U+28FF）、`✳` 或者 `◐`/`◑` 开头，显示时去掉这个字形，因为 tab 上已经有状态标记了。【推断】Claude Code 2.1.304 起工作时标题前缀是 ◐/◑（每 960 ms 换一次），空闲时是 ✳；依据是调查员静态读 2.1.308 打包的 JS，没有运行验证。
 - **手动验证**（dev/kelp-tab-status，2026-10-26 按 dev/kelp-tab-status-slot 改过；画出来的样子和原生 tooltip 只能人眼看，用户平时用的时候看）：
   1. 开一个 tab 跑 `claude`，发一条消息让它干活：spinner 在 tab 最右边那一格，是 8 根辐条，最亮的那根顺时针一格一格地走。指针移到这个 tab 上（标题上就行）：spinner 换成 ×；移开换回 spinner。活动 tab 不悬停时没有 ×。
-  1a. 指针停在标题上，等 tooltip 出来："Working"。再移进右边那一格：tooltip 换成 "Close Tab"；移回标题：又是 "Working"。记下换的时候 tooltip 是直接换字，还是先消失、要再等一下才出来，有没有闪，结果交给 orchestrator。点右边那一格是关 tab。
+  1a. 指针停在标题上，等 tooltip 出来："Working"。再移进右边那一格：tooltip 换成 "Close Tab"；移回标题：又是 "Working"。记下换的时候 tooltip 是直接换字，还是先消失、要再等一下才出来，有没有闪，结果交给 orchestrator。点右边那一格是关 tab；`claude` 还在跑（tab 里有进程）时先弹确认 "Close tab?"，点 Cancel 后 tab 还在。
   1b. 开三四个 tab，拖着一个 tab 排序，拖的时候经过别的 tab：它们的那一格照旧显示状态，不出 ×，也没有 tooltip。松手时指针停在某个 tab 上：那个 tab 的那一格换成 ×。
+  1c. 两个窗口，各开两三个 tab，其中一个 tab 跑 `claude` 让它干活。把一个 tab 拖出窗口：拖的时候本窗口别的 tab 滑过去，它们的那一格照旧显示状态，不出 ×。再从另一个窗口拖一个 tab 进来、经过 tab 条（先别松手）：tab 条让出空位时，别的 tab 的那一格也照旧显示状态，不出 ×、没有 tooltip。
   2. 让它干活时切到别的 tab，等它做完：那个 tab 上是醒目的圆点，Dock 角标加 1。切回去（窗口有焦点）：圆点换成淡色的勾，角标减 1；浅色、深色主题下勾都看得清。再发一条消息：勾换成 spinner。等它做完、看过（勾）以后退出 `claude`：回到 shell 提示符时勾消失。再开一次，让它做完时切走，然后退出：回来时还是醒目的圆点，看过以后什么都不显示。按 ⌘K 清屏不影响图标。
   3. 用 `claude --dangerously-skip-permissions` 启动并让它干活：指针停在标题上，tooltip 有两行，第二行是 "Permissions bypassed"。它空闲（Idle）时 tab 上没有图标，悬停在标题上也没有 tooltip。
   4. 让它请求权限：tab 上是蓝点；指针移到这个 tab 上，蓝点换成 ×（已知，用户接受），标题上的 tooltip 是 "Waiting for permission"。
   5. 两个 tab，一个跑 `claude` 有状态，一个是普通 shell，标题都改得很长：两个 tab 的省略号排到同一个位置，都停在右边那一格左边。
   6. 把 tab 放到左边（侧栏），重复 1–3；再把侧栏拖到最窄：右边那一格和标题不重叠，标题用省略号截断。
-  7. 双击一个 agent tab 改名，输入时让 agent 开始干活或者停下来：输入框不挪，改名不会被提交。
+  7. 双击一个 agent tab 改名，输入时让 agent 开始干活或者停下来：输入框不挪，改名不会被提交。输入框的右端到右边那一格左边为止，不盖住那一格。有 1x 的外接屏时，把窗口拖过去看一眼 spinner：8 根辐条分得开，没有粘成一团。
   8. Claude Code 2.1.304 以后的版本工作时，tab 标题前面没有 ◐/◑。
 
 ---
