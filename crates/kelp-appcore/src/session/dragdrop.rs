@@ -669,7 +669,8 @@ impl Session {
             count + 1
         };
         let scroll = tab_scroll(w, tabs);
-        let layout = tabbar::layout_for_rows(&w.chrome, rows.as_deref(), slots, scroll);
+        let layout =
+            tabbar::layout_for_rows(&w.chrome, rows.as_deref(), &w.group_labels, slots, scroll);
         let speed = at.map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {
             ws.edge_scroll = None;
@@ -682,6 +683,7 @@ impl Session {
         let next = tabbar::scrolled_rows(
             &w.chrome,
             rows.as_deref(),
+            &w.group_labels,
             slots,
             scroll,
             speed * step.as_secs_f32(),

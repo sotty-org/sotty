@@ -375,6 +375,9 @@ struct View {
     /// 侧栏分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；不分组、tab 在上方
     /// 时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
     groups: Option<(GroupBy, Vec<crate::groups::Group>)>,
+    /// tab 在上方分组时各组标签的宽度（[`tabbar::label_width`]），和 `groups` 一起在画帧前刷新；
+    /// 侧栏和不分组时是空的。
+    group_labels: Vec<f32>,
     /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
     collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
@@ -1813,7 +1816,13 @@ fn send_background(effects: &mut EffectQueue, w: &mut View) {
 
 fn tab_layout(w: &View, tabs: &TabList) -> tabbar::Layout {
     let rows = sidebar_rows(w, tabs);
-    tabbar::layout_for_rows(&w.chrome, rows.as_deref(), tabs.len(), tab_scroll(w, tabs))
+    tabbar::layout_for_rows(
+        &w.chrome,
+        rows.as_deref(),
+        &w.group_labels,
+        tabs.len(),
+        tab_scroll(w, tabs),
+    )
 }
 
 /// 侧栏分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题，组里的 tab 按 tab 列表的顺序，
@@ -1853,7 +1862,14 @@ fn tab_scroll(w: &View, tabs: &TabList) -> f32 {
     } else {
         let rows = sidebar_rows(w, tabs);
         let (count, active) = (tabs.len(), tabs.active_index());
-        tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, active, w.tab_scroll)
+        tabbar::reveal_rows(
+            &w.chrome,
+            rows.as_deref(),
+            &w.group_labels,
+            count,
+            active,
+            w.tab_scroll,
+        )
     }
 }
 

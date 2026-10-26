@@ -786,7 +786,7 @@ fn dragging_to_the_edge_scrolls_the_grouped_sidebar() {
     }
     let w = h.app.windows.view(WIN).unwrap();
     let rows = sidebar_rows(w, &ws(&h.app).tabs);
-    let end = tabbar::scrolled_rows(&w.chrome, rows.as_deref(), 12, 0.0, 1.0e6);
+    let end = tabbar::scrolled_rows(&w.chrome, rows.as_deref(), &[], 12, 0.0, 1.0e6);
     assert_eq!(w.tab_scroll, end, "down to the last row");
     release(&mut h);
 }
@@ -1095,7 +1095,7 @@ fn a_system_drag_scrolls_the_grouped_sidebar_to_the_end() {
     let mut rows = sidebar_rows(w, &ws(&h.app).tabs).unwrap();
     rows.retain(|&r| r != tabbar::Row::Tab(5));
     rows.push(tabbar::Row::Tab(12));
-    let end = tabbar::scrolled_rows(&w.chrome, Some(&rows), 13, 0.0, 1.0e6);
+    let end = tabbar::scrolled_rows(&w.chrome, Some(&rows), &[], 13, 0.0, 1.0e6);
     assert_eq!(w.tab_scroll, end, "down to the gap after the last row");
     h.app.drag_end(WIN);
 }

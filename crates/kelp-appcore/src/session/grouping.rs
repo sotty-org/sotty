@@ -101,8 +101,8 @@ impl Session {
         self.redraw(win);
     }
 
-    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）。点击、悬停、滚动都按它排。组变了，
-    /// 指针下面可能换了一行，重新算悬停。
+    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）和组标签的宽度（`View::group_labels`）。
+    /// 点击、悬停、滚动都按它们排。变了的话指针下面可能换了一行，重新算悬停。
     pub(super) fn refresh_groups(&mut self, win: WindowId) {
         let groups = self
             .sidebar_groups(win)
@@ -110,10 +110,39 @@ impl Session {
         let Some(w) = self.windows.view_mut(win) else {
             return;
         };
+        let mut changed = false;
         if w.groups != groups {
             w.groups = groups;
+            changed = true;
+        }
+        // 宽度跟着组名、个数、收起和最急的状态变，这些不一定换组，所以每帧都量。
+        let labels = self.group_labels(win);
+        if let Some(w) = self.windows.view_mut(win)
+            && w.group_labels != labels
+        {
+            w.group_labels = labels;
+            changed = true;
+        }
+        if changed {
             self.rehover(win);
         }
+    }
+
+    /// tab 在上方分组时各组标签的宽度，按 `View::groups` 量；侧栏和不分组时是空的。
+    fn group_labels(&self, win: WindowId) -> Vec<f32> {
+        let Some(ws) = self.windows.get(win) else {
+            return Vec::new();
+        };
+        let Some(w) = ws.view.as_ref() else {
+            return Vec::new();
+        };
+        if w.chrome.placement != TabPlacement::Top {
+            return Vec::new();
+        }
+        self.group_headers(ws, Instant::now())
+            .iter()
+            .map(|h| tabbar::label_width(&w.tab_ui, h))
+            .collect()
     }
 
     /// 侧栏的行变了（换组、收起、展开）：按指针现在的位置重新算 tab 栏的悬停，变了才重画。
@@ -357,7 +386,13 @@ impl WindowState {
     ) -> Option<Drop> {
         let rows = self.rows_without(v, torn)?;
         let scroll = tab_scroll(v, &self.tabs);
-        let layout = tabbar::layout_for_rows(&v.chrome, Some(&rows), self.tabs.len(), scroll);
+        let layout = tabbar::layout_for_rows(
+            &v.chrome,
+            Some(&rows),
+            &v.group_labels,
+            self.tabs.len(),
+            scroll,
+        );
         if layout.collapsed || !chrome::contains(layout.bar, at.0, at.1) {
             return None;
         }
@@ -394,8 +429,10 @@ impl WindowState {
             _ => None,
         };
         let mut layout = match &moved {
-            Some(moved) => tabbar::layout_for_rows(&v.chrome, Some(moved), count + 1, scroll),
-            None => tabbar::layout_for_rows(&v.chrome, Some(&rows), count, scroll),
+            Some(moved) => {
+                tabbar::layout_for_rows(&v.chrome, Some(moved), &v.group_labels, count + 1, scroll)
+            }
+            None => tabbar::layout_for_rows(&v.chrome, Some(&rows), &v.group_labels, count, scroll),
         };
         let slot = match (drop, &moved) {
             (Some(Drop::Row { .. }), Some(_)) => layout.tabs.get(gap).map(|t| t.tab),
@@ -408,7 +445,13 @@ impl WindowState {
             (None, Some(_)) => {
                 let mut sized = rows.clone();
                 sized.push(tabbar::Row::Tab(gap));
-                let l = tabbar::layout_for_rows(&v.chrome, Some(&sized), count + 1, scroll);
+                let l = tabbar::layout_for_rows(
+                    &v.chrome,
+                    Some(&sized),
+                    &v.group_labels,
+                    count + 1,
+                    scroll,
+                );
                 l.tabs.get(gap).map(|t| (t.tab.w, t.tab.h))
             }
             (None, None) => None,
@@ -437,6 +480,7 @@ impl WindowState {
             Some(moved) => tabbar::layout_for_rows(
                 &v.chrome,
                 Some(moved),
+                &v.group_labels,
                 self.tabs.len(),
                 tab_scroll(v, &self.tabs),
             ),
