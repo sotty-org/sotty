@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use kelp_render::ui::Rect;
 
-use crate::tabbar::{GroupHeader, Layout, tab_rects};
+use crate::tabbar::{GroupHeader, Layout};
 use crate::tabs::TabId;
 
 /// 滑一次的时长。
@@ -115,7 +115,7 @@ impl TabSlide {
                         continue;
                     }
                     if let Some((_, off)) = m.offsets.iter().find(|(o, _)| o == id) {
-                        *rects = tab_rects(add(rects.tab, *off, left));
+                        *rects = rects.resized(add(rects.tab, *off, left));
                     }
                 }
                 out.plus = add(out.plus, m.plus, left);
@@ -600,6 +600,12 @@ mod tests {
         assert!((half.tabs[0].tab.y - y(before.tabs[0].tab, after.tabs[0].tab)).abs() < 0.01);
         assert!((half.headers[0].y - y(before.headers[1], after.headers[0])).abs() < 0.01);
         assert!((s.headers()[1].fade - (1.0 - left)).abs() < 0.001);
+        let indent = |r: &crate::tabbar::TabRects| r.title.x - r.tab.x;
+        assert_eq!(
+            indent(&half.tabs[0]),
+            indent(&after.tabs[0]),
+            "keeps the indent"
+        );
         assert!((s.headers()[2].fade - left).abs() < 0.001);
         assert_eq!(half.headers[2], before.headers[0], "A does not move");
 
@@ -748,7 +754,14 @@ mod tests {
             t0,
         );
         assert!(s.moving());
-        assert_eq!(frame.tabs[0], plain.tabs[0], "slides from where it was");
+        assert_eq!(
+            frame.tabs[0].tab, plain.tabs[0].tab,
+            "slides from where it was"
+        );
+        assert_eq!(
+            frame.tabs[0].title.x, grouped.tabs[0].title.x,
+            "indented from the start"
+        );
         assert_eq!(s.headers()[0].fade, 0.0);
     }
 

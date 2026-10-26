@@ -61,6 +61,9 @@ pub const HEADER_HEIGHT: f32 = 24.0;
 const HEADER_PT: f32 = 11.0;
 /// 组标题里折叠箭头、手、标题之间的距离。
 const HEADER_GAP: f32 = 4.0;
+/// 分组的侧栏里 tab 的标题往里缩的长度：组标题里折叠箭头那一格加间距，标题对齐箭头后面的第一样
+/// 东西（文件夹图标、手或组名）。
+const GROUP_INDENT: f32 = ICON + HEADER_GAP;
 /// 组标题的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
 const COUNT_INSET: f32 = 2.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
@@ -255,6 +258,11 @@ impl TabRects {
     pub fn status_icon(&self) -> Rect {
         centered(self.slot, ICON, ICON)
     }
+
+    /// 同一个 tab 换到 `tab` 这个矩形（滑动的中途），标题的缩进不变。
+    pub(crate) fn resized(&self, tab: Rect) -> TabRects {
+        indented(tab, self.title.x - self.tab.x - PAD_X)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -283,6 +291,8 @@ pub struct Layout {
     pub border: Rect,
     /// 侧栏分组时各组的标题，按组的顺序；不分组时是空的。
     pub headers: Vec<Rect>,
+    /// tab 的标题往里缩的长度：侧栏分组时是 [`GROUP_INDENT`]，否则是 0。
+    pub indent: f32,
 }
 
 /// 侧栏的一行（[`layout_rows`]）：组标题，或者 tab 列表里的第几个 tab。不分组时每个 tab 一行。
@@ -660,6 +670,7 @@ pub fn layout(bar: Rect, start: f32, count: usize, scroll: f32) -> Layout {
         grip: Rect::default(),
         border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
         headers: Vec::new(),
+        indent: 0.0,
     }
 }
 
@@ -684,13 +695,15 @@ pub fn layout_rows(
     let area = Rect::new(bar.x, bar.y + header, bar.w, bar.h - header);
     let total: f32 = rows.iter().map(|r| r.height()).sum();
     let offset = scroll.clamp(0.0, (total - area.h).max(0.0));
+    let grouped = rows.iter().any(|r| matches!(r, Row::Header(_)));
+    let indent = if grouped { GROUP_INDENT } else { 0.0 };
     let mut tabs = vec![tab_rects(Rect::new(bar.x, area.y, 0.0, 0.0)); count];
     let mut headers = Vec::new();
     let mut y = area.y - offset;
     for &r in rows {
         let rect = Rect::new(bar.x, y, bar.w, r.height());
         match r {
-            Row::Tab(i) if i < count => tabs[i] = tab_rects(rect),
+            Row::Tab(i) if i < count => tabs[i] = indented(rect, indent),
             Row::Tab(_) => {}
             Row::Header(g) => {
                 if headers.len() <= g {
@@ -717,14 +730,20 @@ pub fn layout_rows(
         grip: Rect::default(),
         border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
         headers,
+        indent,
     }
 }
 
 /// 一个 tab 里各部分的位置：标题从左边内边距开始，一直到右边那一格左边。横排和竖排一样。
 pub(crate) fn tab_rects(tab: Rect) -> TabRects {
+    indented(tab, 0.0)
+}
+
+/// 同 [`tab_rects`]，标题再往里缩 `indent`（分组的侧栏）。右边那一格不动，标题变窄。
+fn indented(tab: Rect, indent: f32) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
     let slot = Rect::new(tab.x + tab.w - PAD_X - SLOT, mid - SLOT / 2.0, SLOT, SLOT);
-    let title_x = tab.x + PAD_X;
+    let title_x = tab.x + PAD_X + indent;
     let title = Rect::new(title_x, tab.y, (slot.x - GAP - title_x).max(0.0), tab.h);
     TabRects { tab, title, slot }
 }
@@ -1129,7 +1148,14 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             title: true,
             ..Look::default()
         };
-        draw_tab(ui, layout, item, &tab_rects(*rect), look, colors);
+        draw_tab(
+            ui,
+            layout,
+            item,
+            &indented(*rect, layout.indent),
+            look,
+            colors,
+        );
     }
     ui.pop_clip();
 }
@@ -1857,10 +1883,21 @@ mod tests {
         assert_eq!(hit(&l, 100.0, H + 40.0), Some(Hit::Tab(2)));
         assert_eq!(hit(&l, 100.0, H + 120.0), Some(Hit::Tab(1)));
         assert_eq!(hit(&l, 100.0, H + 150.0), None, "below the last row");
-        // 不分组时每个 tab 一行，和原来的竖排一样。
+        // 组里的 tab 标题缩进到箭头后面（+26），右边那一格不动。
+        assert_eq!(l.indent, 16.0);
+        assert_eq!(l.tabs[2].title.x, 26.0);
+        let flush = tab_rects(l.tabs[2].tab);
+        assert_eq!(l.tabs[2].slot, flush.slot);
+        assert_eq!(
+            l.tabs[2].title.x + l.tabs[2].title.w,
+            flush.title.x + flush.title.w,
+            "the title ends where it did"
+        );
+        // 不分组时每个 tab 一行，和原来的竖排一样，不缩进。
         let plain = layout_rows(bar, H, 0.0, &[Tab(0), Tab(1)], 2, 0.0);
         assert_eq!(plain, layout_vertical(bar, H, 0.0, 2, 0.0));
         assert!(plain.headers.is_empty());
+        assert_eq!(plain.tabs[0].title.x, 10.0);
     }
 
     /// 分组时露出活动 tab、滚轮的范围都按行算：组标题也占高度，排在后面的组里的 tab 要多滚。
@@ -2382,6 +2419,174 @@ mod tests {
             !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
         );
+    }
+
+    /// 侧栏最窄（160 pt）时离屏画分组的侧栏：组里 tab 的标题缩进以后用省略号截断在右边那一格
+    /// 前面，缩进那一段空着；组名截断在个数前面；跟着指针的那个 tab 也缩进。
+    #[test]
+    fn grouped_rows_render_at_the_narrowest_sidebar() {
+        crate::test_util::with_deadline(
+            "grouped_rows_render_at_the_narrowest_sidebar_body",
+            crate::test_util::GPU_DEADLINE,
+            grouped_rows_render_at_the_narrowest_sidebar_body,
+        );
+    }
+
+    fn grouped_rows_render_at_the_narrowest_sidebar_body() {
+        use Row::{Header, Tab};
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+        use std::sync::Arc;
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 300.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let long = "W".repeat(40);
+        let item = TabItem {
+            title: long.clone(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let c = crate::chrome::layout(&crate::chrome::ChromeInput {
+            width: w,
+            height: h,
+            placement: TabPlacement::Left,
+            titlebar_height: H,
+            fullscreen: false,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: crate::chrome::MIN_SIDEBAR,
+            sidebar_collapsed: false,
+            min_grid_width: 0.0,
+        });
+        let rows = [Header(0), Tab(0), Tab(1)];
+        let l = layout_for_rows(&c, Some(&rows), 2, 0.0);
+        assert_eq!(l.bar.w, crate::chrome::MIN_SIDEBAR);
+        // 跟着指针的那个摆在最后一行下面的空地上。
+        let last = l.tabs[1].tab;
+        let floating = Rect::new(last.x, last.y + 2.0 * ROW_HEIGHT, last.w, ROW_HEIGHT);
+        let model = TabBarModel {
+            tabs: vec![item.clone(), item.clone()],
+            active: 1,
+            hovered: None,
+            dragging: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: Some((item, floating)),
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: vec![GroupHeader {
+                title: long,
+                count: 12,
+                collapsed: false,
+                attention: false,
+                status: None,
+                drop_target: false,
+                fade: 1.0,
+            }],
+        };
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l, &colors);
+        let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+        for _ in 0..200 {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            outcome = frame.present();
+            if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+
+        let (pw, _, px) = renderer.read_offscreen().unwrap();
+        let at = |x: u32, y: u32| {
+            let i = ((y * pw + x) * 4) as usize;
+            Rgba::rgb(px[i], px[i + 1], px[i + 2])
+        };
+        let pixels = |r: Rect| {
+            let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+            let (cw, ch) = ((r.w * scale) as u32, (r.h * scale) as u32);
+            (x0..x0 + cw)
+                .flat_map(move |x| (y0..y0 + ch).map(move |y| (x, y)))
+                .map(|(x, y)| (x, at(x, y)))
+                .collect::<Vec<_>>()
+        };
+        let bg = colors.tab_bar_bg;
+        let inked = |r: Rect| pixels(r).iter().filter(|(_, c)| *c != bg).count();
+        // 最右边一列有墨迹的 x（逻辑 pt）。
+        let right_ink = |r: Rect| {
+            let x = pixels(r)
+                .iter()
+                .filter(|(_, c)| *c != bg)
+                .map(|(x, _)| *x)
+                .max();
+            x.map(|x| (x + 1) as f32 / scale)
+        };
+
+        // tab 标题：缩进那一段空着；截断的省略号画到标题区的末尾附近，不进右边那一格。
+        let t = l.tabs[0];
+        assert_eq!(t.title.x, 26.0);
+        assert_eq!(
+            inked(Rect::new(t.tab.x, t.tab.y, 26.0, t.tab.h)),
+            0,
+            "the indent is drawn on"
+        );
+        let end = t.title.x + t.title.w;
+        let ink = right_ink(Rect::new(
+            t.title.x,
+            t.tab.y,
+            t.slot.x + t.slot.w - t.title.x,
+            t.tab.h,
+        ))
+        .unwrap();
+        assert!(ink <= end && ink > end - 12.0, "{ink} vs {end}");
+
+        // 组名：截断在个数前面，中间隔着 GAP。
+        let r = l.headers[0];
+        let rects = tab_rects(r);
+        let count_style = TextStyle {
+            font: UiFont::System,
+            size_pt: HEADER_PT,
+            weight: Weight::Regular,
+            color: colors.text_dim,
+        };
+        let whole = TextLayout {
+            max_width: None,
+            overflow: Overflow::Clip,
+        };
+        let count_x = rects.slot.x - COUNT_INSET - ui.measure("12", &count_style, whole).width;
+        let name_x = rects.title.x + ICON + HEADER_GAP;
+        let name_end = count_x - GAP;
+        let ink = right_ink(Rect::new(name_x, r.y, name_end - name_x, r.h)).unwrap();
+        assert!(
+            ink > name_end - 12.0,
+            "the name is cut short: {ink} vs {name_end}"
+        );
+        assert_eq!(
+            inked(Rect::new(name_end, r.y, GAP - 0.5, r.h)),
+            0,
+            "the name runs into the count"
+        );
+
+        // 跟着指针的 tab：活动 tab 的底色上，缩进那一段（标题平时开始的地方）没有字。
+        let band = Rect::new(floating.x + 12.0, floating.y + 8.0, 12.0, floating.h - 16.0);
+        let band = pixels(band);
+        assert!(
+            band.iter().all(|(_, c)| *c == band[0].1),
+            "the floating tab's title is not indented"
+        );
+        assert_ne!(band[0].1, bg, "the floating tab is not drawn");
     }
 
     /// 离屏画分组的侧栏，看组标题：折叠箭头分展开和收起，Needs Attention 多一只手、标题往后挪，
