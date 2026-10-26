@@ -271,9 +271,11 @@ impl Session {
             wanted => wanted,
         };
         let (draw_grid, draw_chrome) = if two_layers {
-            let moved = w
-                .renderer
-                .set_chrome_rect_reserving(w.chrome_rect, reserve, now);
+            let moved = w.renderer.set_chrome_rect_reserving(
+                w.chrome_rect,
+                kelp_render::Reserve::Width(reserve),
+                now,
+            );
             let due = w
                 .renderer
                 .next_wakeup_of(Layer::Chrome)

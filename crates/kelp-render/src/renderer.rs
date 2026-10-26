@@ -22,7 +22,7 @@ use crate::image::{self, ImageConfig, ImageInstance, ImageStats, Images};
 use crate::opacity::quantize_opacity;
 use crate::theme::Theme;
 use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiBuffer, UiCache, UiInstance};
-use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiList};
+use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiImage, UiList};
 
 #[cfg(target_os = "macos")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
@@ -34,6 +34,34 @@ pub enum Layer {
     Grid,
     /// tab 条和侧栏单独的一层（[`Renderer::add_chrome_layer`]），盖在网格层上面
     Chrome,
+}
+
+/// chrome 层在摆放的矩形以外还要留多大（[`Renderer::set_chrome_rect_reserving`]）。预留期间
+/// drawable 只变大不变小，预留结束以后再留 [`CHROME_HOLD`] 才缩
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Reserve {
+    /// 不预留，drawable 跟着矩形走
+    #[default]
+    None,
+    /// drawable 至少这么宽（逻辑 pt）：拖侧栏、侧栏滑动期间按这段时间里 chrome 层最宽的时候预留，
+    /// 中途只挪位置、不 configure。不是正数时和 `None` 一样
+    Width(f32),
+    /// chrome 层盖住整个 view，左上角在 (0, 0)，忽略矩形：拖 tab 时 tab 离开 tab 条、长成小窗的
+    /// 那一段要画在 view 的任何地方。drawable 换成 view 的大小以后，头两帧要多花几毫秒（新尺寸的
+    /// drawable 要分配，2x 全屏实测 p50 约 3.6 ms、最大约 8 ms），所以开始拖（排序一开始）就要换成
+    /// `View`，不要等 tab 离开 tab 条：那时画面还和原来一样，慢一帧看不出来
+    View,
+}
+
+impl Reserve {
+    /// 在预留：drawable 只变大不变小
+    fn active(self) -> bool {
+        match self {
+            Reserve::None => false,
+            Reserve::Width(w) => w > 0.0,
+            Reserve::View => true,
+        }
+    }
 }
 
 /// chrome 层 drawable 的边长按这个台阶（物理像素）取整（[`chrome_side`]）
@@ -222,8 +250,8 @@ struct ChromeCanvas {
     target: Target,
     /// app 最近一次给的位置（逻辑 pt，窗口坐标），scale 变了按它重算 `px`
     rect: Rect,
-    /// app 最近一次给的预留宽度（逻辑 pt，[`Renderer::set_chrome_rect_reserving`]），0 是不预留
-    reserve: f32,
+    /// app 最近一次给的预留（[`Renderer::set_chrome_rect_reserving`]）
+    reserve: Reserve,
     /// 预留期间和结束后 [`CHROME_HOLD`] 之内 drawable 只变大不变小，到这个时候为止。预留结束以后
     /// 它也是 chrome 层的唤醒时间，到点那一帧缩回台阶
     hold_until: Option<Instant>,
@@ -311,6 +339,8 @@ pub struct Renderer {
     last_clear: Rgb,
     images: Images,
     image_pipeline: wgpu::RenderPipeline,
+    /// 1×1 的空图：UI 管线的 group 1 没有图可绑时绑它
+    blank_image: wgpu::BindGroup,
     /// pane 实例上传用的暂存缓冲，帧与帧之间复用（`PaneView::upload`）
     belt: wgpu::util::StagingBelt,
     /// 本帧 pane 底色矩形的 GPU 缓冲（`Frame::pane`），帧与帧之间复用
@@ -343,6 +373,7 @@ enum Draw {
     Ui {
         buffer: wgpu::Buffer,
         count: u32,
+        images: ui_draw::UiImages,
     },
     /// pane 的底色，本帧底色矩形里的下标
     Fill(u32),
@@ -613,14 +644,16 @@ impl Renderer {
             cache: None,
         });
         let bind_group = Self::make_bind_group(device, &layout, &globals, &glyphs);
+        let ui_text = UiTextSystem::new(&cfg.font.family, &cfg.font.fallback);
+        let images = Images::new(device, cfg.images.clone(), waker.clone());
         let ui_pipeline = ui_draw::pipeline(
             device,
             &layout,
+            &images.layout,
             format,
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
-        let ui_text = UiTextSystem::new(&cfg.font.family, &cfg.font.fallback);
-        let images = Images::new(device, cfg.images.clone(), waker.clone());
+        let blank_image = images.ui_image(device, &ctx.queue, 1, 1, vec![0; 4]);
         let image_pipeline = image::pipeline(device, &layout, &images.layout, format);
         // 还没画过 pane 时用主题背景色清屏
         let theme_bg = cfg.theme.terminal.bg;
@@ -661,6 +694,7 @@ impl Renderer {
             last_clear: theme_bg,
             images,
             image_pipeline,
+            blank_image,
             belt,
             fills: UiBuffer::default(),
             chrome: None,
@@ -747,7 +781,7 @@ impl Renderer {
         self.chrome = Some(ChromeCanvas {
             target,
             rect: Rect::default(),
-            reserve: 0.0,
+            reserve: Reserve::None,
             hold_until: None,
             px: [0; 4],
             drawable: (0, 0),
@@ -809,22 +843,26 @@ impl Renderer {
     /// 里 present：同一次主线程调用里画的两层，和 sublayer 的新位置一起上屏，不会错开一帧。
     /// 返回变没变（变了的话 chrome 层要重画）。没加 chrome 层时什么都不做
     pub fn set_chrome_rect(&mut self, rect: Rect) -> bool {
-        self.set_chrome_rect_reserving(rect, 0.0, Instant::now())
+        self.set_chrome_rect_reserving(rect, Reserve::None, Instant::now())
     }
 
-    /// 同 [`Renderer::set_chrome_rect`]，drawable 至少 `reserve`（逻辑 pt）宽：拖侧栏、侧栏滑动期间
-    /// app 按这段时间里 chrome 层最宽的时候预留，中途只挪位置、不 configure（kelp-render.md §7.8）。
-    /// 预留期间 drawable 只变大不变小。`reserve` 回到 0 以后再留 [`CHROME_HOLD`]，其间又有预留就
-    /// 接着留；到点时 `next_wakeup_of(Layer::Chrome)` 到期，那一帧摆放时缩回台阶
-    pub fn set_chrome_rect_reserving(&mut self, rect: Rect, reserve: f32, now: Instant) -> bool {
+    /// 同 [`Renderer::set_chrome_rect`]，另外按 `reserve` 预留（kelp-render.md §7.8）。预留期间
+    /// drawable 只变大不变小。回到 [`Reserve::None`] 以后再留 [`CHROME_HOLD`]，其间又有预留就接着
+    /// 留；到点时 `next_wakeup_of(Layer::Chrome)` 到期，那一帧摆放时缩回台阶。`View` 盖住的是现在
+    /// 的 view，改了窗口尺寸要再调一次
+    pub fn set_chrome_rect_reserving(
+        &mut self,
+        rect: Rect,
+        reserve: Reserve,
+        now: Instant,
+    ) -> bool {
         let Some(c) = &mut self.chrome else {
             return false;
         };
         c.rect = rect;
-        c.reserve = if reserve.is_finite() {
-            reserve.max(0.0)
-        } else {
-            0.0
+        c.reserve = match reserve {
+            Reserve::Width(w) if !w.is_finite() => Reserve::None,
+            r => r,
         };
         self.place_chrome(false, now)
     }
@@ -861,20 +899,27 @@ impl Renderer {
         let r = c.rect;
         let edge = |v: f32| (v * s).round() as i32;
         let (x0, y0) = (edge(r.x), edge(r.y));
-        let px = [
-            x0,
-            y0,
-            (edge(r.x + r.w) - x0).max(0),
-            (edge(r.y + r.h) - y0).max(0),
-        ];
-        if c.reserve > 0.0 {
+        let px = match c.reserve {
+            Reserve::View => [0, 0, self.size.0 as i32, self.size.1 as i32],
+            _ => [
+                x0,
+                y0,
+                (edge(r.x + r.w) - x0).max(0),
+                (edge(r.y + r.h) - y0).max(0),
+            ],
+        };
+        if c.reserve.active() {
             c.hold_until = Some(now + CHROME_HOLD);
         } else if c.hold_until.is_some_and(|t| t <= now) {
             c.hold_until = None;
         }
         // 换了 scale（`force`）时从头取整：像素尺寸整个变了，旧的余量没意义
         let cur = if force { (0, 0) } else { c.drawable };
-        let need = (px[2].max(edge(c.reserve)) as u32, px[3] as u32);
+        let width = match c.reserve {
+            Reserve::Width(w) => edge(w),
+            _ => 0,
+        };
+        let need = (px[2].max(width) as u32, px[3] as u32);
         let mut size = (chrome_side(need.0, cur.0), chrome_side(need.1, cur.1));
         if c.hold_until.is_some() {
             size = (size.0.max(cur.0), size.1.max(cur.1));
@@ -1071,6 +1116,7 @@ impl Renderer {
             self.fill_pipeline = Some(ui_draw::pipeline(
                 &self.ctx.device,
                 &self.layout,
+                &self.images.layout,
                 self.format,
                 None,
             ));
@@ -1143,6 +1189,21 @@ impl Renderer {
         self.glyphs.fonts().nerd_font_missing()
     }
 
+    /// 把一张预乘 alpha 的 RGBA8 图（`width * height * 4` 字节，sRGB 编码，和 UI 颜色一样）传到 GPU，
+    /// 之后用 [`crate::ui::UiCmds::image`] 画。只有底图一级，没有 mip。GPU 设备丢了以后不会重建，
+    /// app 留着像素，换了渲染器再传一次
+    pub fn create_ui_image(&self, width: u32, height: u32, rgba: Vec<u8>) -> UiImage {
+        assert_eq!(
+            rgba.len(),
+            width as usize * height as usize * 4,
+            "像素数和宽高对不上"
+        );
+        let bind = self
+            .images
+            .ui_image(&self.ctx.device, &self.ctx.queue, width, height, rgba);
+        UiImage::new(bind, (width, height))
+    }
+
     /// 文字测量器，可以交给 `UiList::new`，也可以随时直接测量
     pub fn text_measurer(&self) -> TextMeasurer {
         TextMeasurer {
@@ -1205,7 +1266,7 @@ impl Renderer {
             Layer::Chrome => {
                 let c = self.chrome.as_ref()?;
                 // 预留结束以后到点缩 drawable 的那一帧；预留期间 app 本来就在画
-                let shrink = c.hold_until.filter(|_| c.reserve == 0.0);
+                let shrink = c.hold_until.filter(|_| !c.reserve.active());
                 return [c.anim_deadline, c.backoff.until, shrink]
                     .into_iter()
                     .flatten()
@@ -1740,14 +1801,20 @@ impl Frame<'_> {
         if cache.key != Some(key) {
             cache.scratch.clear();
             cache.base_glyphs.clear();
+            cache.base_images.clear();
             let mut ctx = ui_draw::BuildCtx {
                 glyphs: &mut r.glyphs,
                 text: &r.ui_text,
                 scale,
                 phase: 0.0,
             };
-            let complete =
-                ui_draw::build(base, &mut ctx, &mut cache.scratch, &mut cache.base_glyphs);
+            let complete = ui_draw::build(
+                base,
+                &mut ctx,
+                &mut cache.scratch,
+                &mut cache.base_glyphs,
+                &mut cache.base_images,
+            );
             cache
                 .base
                 .upload(&r.ctx.device, &r.ctx.queue, &cache.scratch);
@@ -1763,6 +1830,7 @@ impl Frame<'_> {
             }
         }
         let animated = list.animated_cmds();
+        cache.animated_images.clear();
         if animated.is_empty() {
             cache.animated.len = 0;
         } else {
@@ -1779,7 +1847,13 @@ impl Frame<'_> {
                 scale,
                 phase,
             };
-            if !ui_draw::build(animated, &mut ctx, &mut cache.scratch, &mut used) {
+            if !ui_draw::build(
+                animated,
+                &mut ctx,
+                &mut cache.scratch,
+                &mut used,
+                &mut cache.animated_images,
+            ) {
                 self.incomplete = true;
             }
             cache
@@ -1787,11 +1861,17 @@ impl Frame<'_> {
                 .upload(&r.ctx.device, &r.ctx.queue, &cache.scratch);
             self.animating = true;
         }
-        for (buffer, count) in [cache.base.draw(), cache.animated.draw()]
-            .into_iter()
-            .flatten()
-        {
-            self.draws.push(Draw::Ui { buffer, count });
+        for (draw, images) in [
+            (cache.base.draw(), &cache.base_images),
+            (cache.animated.draw(), &cache.animated_images),
+        ] {
+            if let Some((buffer, count)) = draw {
+                self.draws.push(Draw::Ui {
+                    buffer,
+                    count,
+                    images: images.clone(),
+                });
+            }
         }
         r.ui_caches.insert(list.id, cache);
     }
@@ -2033,14 +2113,29 @@ impl Frame<'_> {
                         let buffer = fill_buffer.as_ref().expect("有和清屏色不同的底色就上传过");
                         pass.set_pipeline(pipeline);
                         pass.set_scissor_rect(0, 0, tw, th);
+                        pass.set_bind_group(1, &r.blank_image, &[]);
                         pass.set_vertex_buffer(0, buffer.slice(..));
                         pass.draw(0..4, *i..*i + 1);
                     }
-                    Draw::Ui { buffer, count } => {
+                    Draw::Ui {
+                        buffer,
+                        count,
+                        images,
+                    } => {
                         pass.set_pipeline(&r.ui_pipeline);
                         pass.set_scissor_rect(0, 0, tw, th);
                         pass.set_vertex_buffer(0, buffer.slice(..));
-                        pass.draw(0..4, 0..*count);
+                        // 每张图和它前面的实例一段，段前绑上这张图；最后一段没有图
+                        let mut start = 0;
+                        for (i, bind) in images {
+                            pass.set_bind_group(1, bind, &[]);
+                            pass.draw(0..4, start..*i + 1);
+                            start = *i + 1;
+                        }
+                        if start < *count {
+                            pass.set_bind_group(1, &r.blank_image, &[]);
+                            pass.draw(0..4, start..*count);
+                        }
                     }
                 }
             }

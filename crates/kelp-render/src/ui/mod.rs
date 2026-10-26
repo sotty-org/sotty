@@ -59,6 +59,59 @@ pub struct RectStyle {
     pub radius: f32,
 }
 
+/// 柔边阴影（[`UiCmds::shadow`]）。从形状的边往外淡出，`radius` 是淡出的宽度
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    /// 淡出的宽度（逻辑 pt），边上是 `color` 的一半
+    pub radius: f32,
+    /// 往下挪多少（逻辑 pt）
+    pub offset_y: f32,
+    pub color: Rgba,
+}
+
+static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
+
+/// 传到 GPU 的一张图（`Renderer::create_ui_image`），之后每次重建列表都用 [`UiCmds::image`] 按任意
+/// 矩形画，不再上传。拖 tab 时的缩略图用它。复制只是多一个引用，最后一个引用（包括还留着它的
+/// `UiList`）没了纹理就释放。只能交给建它的渲染器，或者共用同一个 `GpuContext` 的渲染器
+#[derive(Clone)]
+pub struct UiImage {
+    /// 比较和调试输出用：同一次上传的复制品相等
+    id: u64,
+    pub(crate) bind: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
+impl UiImage {
+    pub(crate) fn new(bind: wgpu::BindGroup, size: (u32, u32)) -> UiImage {
+        UiImage {
+            id: NEXT_IMAGE.fetch_add(1, Ordering::Relaxed),
+            bind,
+            size,
+        }
+    }
+
+    /// 像素宽高
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+}
+
+impl PartialEq for UiImage {
+    fn eq(&self, other: &UiImage) -> bool {
+        self.id == other.id
+    }
+}
+
+impl std::fmt::Debug for UiImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiImage")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {
     pub font: UiFont,
@@ -134,6 +187,17 @@ pub(crate) enum Cmd {
         rect: Rect,
         icon: Icon,
         color: Rgba,
+    },
+    Image {
+        rect: Rect,
+        image: UiImage,
+        radius: f32,
+        alpha: f32,
+    },
+    Shadow {
+        rect: Rect,
+        radius: f32,
+        shadow: Shadow,
     },
     PushClip(Rect),
     PopClip,
@@ -241,6 +305,27 @@ impl UiCmds {
 
     pub fn icon(&mut self, rect: Rect, icon: Icon, color: Rgba) {
         self.push(Cmd::Icon { rect, icon, color });
+    }
+
+    /// 把 `image` 整张缩放到 `rect`，四角按 `radius` 切圆，乘上 `alpha`（0..1）。和别的命令按调用
+    /// 顺序叠，受裁剪区域限制。缩放用线性过滤，没有 mip：缩到一半以下会有锯齿
+    pub fn image(&mut self, rect: Rect, image: &UiImage, radius: f32, alpha: f32) {
+        self.push(Cmd::Image {
+            rect,
+            image: image.clone(),
+            radius,
+            alpha,
+        });
+    }
+
+    /// 圆角矩形 `rect`（角半径 `radius`）投下的柔边阴影，画在后面命令的下面。只画阴影，形状本身
+    /// 要另外画；形状是半透明的话，透过它能看到阴影
+    pub fn shadow(&mut self, rect: Rect, radius: f32, shadow: Shadow) {
+        self.push(Cmd::Shadow {
+            rect,
+            radius,
+            shadow,
+        });
     }
 
     /// 只量不画：和 [`UiCmds::text`] 同一套排版，返回它会返回的尺寸。靠右对齐之类要先知道宽度时用
