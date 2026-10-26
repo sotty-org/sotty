@@ -238,15 +238,33 @@ impl Session {
             }
             return;
         }
+        let escape = input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape);
         // 拖着 tab 时按 Esc：取消拖动，tab 回到原位。这次按键不交给终端。拖 pane 从一开始就是系统
         // 的拖动会话，Esc 归会话管。
-        if input.event.logical == kelp_core::Key::Named(kelp_core::NamedKey::Escape)
+        if escape
             && let Some((drag, _)) = self.windows.get_mut(win).and_then(|w| w.tab_drag.as_mut())
             && drag.cancel()
         {
             self.sync_thumbnail();
             self.redraw(win);
             return;
+        }
+        // 查找栏开着时，不带修饰键的 Esc 关查找栏（和 find_close 一样），焦点在输入框还是终端都
+        // 一样，这次按键不交给终端。Caps Lock、Num Lock 是锁定状态，不算按着修饰键。按住不放时，
+        // 按下没交给终端的 Esc（关了查找栏、取消了拖动），它的重复也不交，免得关完接着往程序里发。
+        if escape {
+            let locks = kelp_core::Modifiers::CAPS_LOCK | kelp_core::Modifiers::NUM_LOCK;
+            let plain = (input.mods - locks).is_empty();
+            let Some(ws) = self.windows.get(win) else {
+                return;
+            };
+            if plain && input.event.state == KeyState::Press && ws.find.open {
+                self.find_close(win);
+                return;
+            }
+            if input.event.state == KeyState::Repeat && !ws.held_keys.holds(input.physical) {
+                return;
+            }
         }
         // 修饰键用原样的，不用去掉右 Option 之后的。
         let dispatch = commands::dispatch(

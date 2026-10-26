@@ -107,6 +107,10 @@ final class FindBar: NSView, NSTextFieldDelegate {
             b.contentTintColor = .secondaryLabelColor
             b.toolTip = title
             b.setAccessibilityLabel(title)
+            // 点按钮不把焦点从输入框拿走：Esc、Return 照样归查找栏，接着打字也不用再点回去。代价是开着
+            // 键盘导航时 Tab 也走不到这几个按钮；它们的事 Return、Shift-Return、Esc 都能做，只有
+            // Match Case 没有按键。
+            b.refusesFirstResponder = true
             return b
         }
         matchCase = button("textformat", "Match Case")

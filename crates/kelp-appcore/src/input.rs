@@ -77,6 +77,11 @@ impl HeldKeys {
         self.0.remove(&key).map(|held| (held.pane, held.mods))
     }
 
+    /// 这个键的按下交给过内核、还没松开。
+    pub fn holds(&self, key: PhysicalKeyId) -> bool {
+        self.0.contains_key(&key)
+    }
+
     /// 失焦时用：为每个还按着的键造一个松开事件（不带文字），并清空记录。
     pub fn release_all(&mut self) -> Vec<(PaneId, KeyEvent)> {
         self.0
