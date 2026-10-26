@@ -363,6 +363,7 @@ impl Session {
         if let Some(pane) = pane {
             self.tokens.remove(&pane.pane_id);
         }
+        self.forget_unused_roots();
         info!("closed {id:?} in {tab:?}: {outcome:?}");
         self.pane_focus_changed(tab, previous);
         self.panes_relaid(win);

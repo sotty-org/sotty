@@ -111,6 +111,12 @@ impl Roots {
         self.last.remove(&tab);
     }
 
+    /// 记着 `cwd` 的项目根（测试看没人用的删掉没有）。
+    #[cfg(test)]
+    pub fn knows(&self, cwd: &Path) -> bool {
+        self.known.contains_key(cwd)
+    }
+
     /// 记着几个 tab 上一次的项目根（测试看 tab 关掉以后删干净没有）。
     #[cfg(test)]
     pub fn tabs(&self) -> usize {
