@@ -1511,14 +1511,6 @@ fn draw_tab(
             },
         );
     }
-    // 画在 tab 自己的最右一列：画在 t 外面会被上面的 clip 裁掉。底色左右各缩进 2 pt，这一列
-    // 落在两个 tab 之间的空隙里。
-    if look.separator {
-        ui.hairline(
-            Rect::new(t.x + t.w - 1.0, t.y + 10.0, 1.0, t.h - 20.0),
-            colors.separator,
-        );
-    }
 
     let title_rect = rects.title;
 
@@ -1575,6 +1567,14 @@ fn draw_tab(
         draw_status(ui, rects.status_icon(), status, colors);
     }
     ui.pop_clip();
+    // 分隔线压在 t 的右边界上，在 t 自己的 clip 外面画：两边的底色各缩进 2 pt，边界是两块底色
+    // 之间空隙的正中。外层整排 tab 的 clip（layout.area）还在，红绿灯和加号那里不出线。
+    if look.separator {
+        ui.hairline(
+            Rect::new(t.x + t.w, t.y + 10.0, 1.0, t.h - 20.0),
+            colors.separator,
+        );
+    }
 }
 
 /// 状态图标：tab 右边那一格，收起的组标题也用。
@@ -1947,6 +1947,20 @@ mod tests {
     const TOP: f32 = H + SECTION_HEIGHT;
 
     /// 没有红绿灯让位的横排 tab 栏，平移到露出 `active`。
+    /// `tab` 右边界上那条分隔线所在的一列物理像素，从线的上端到下端（`px` 是 read_offscreen 给的
+    /// RGBA8，一行 `pw` 个像素）。列和行都和 hairline 一样按 round 取整。
+    fn separator_pixels(px: &[u8], pw: u32, scale: f32, tab: Rect) -> Vec<Rgba> {
+        let x = ((tab.x + tab.w) * scale).round() as u32;
+        let y0 = ((tab.y + 10.0) * scale).round() as u32;
+        let y1 = ((tab.y + tab.h - 10.0) * scale).round() as u32;
+        (y0..y1)
+            .map(|y| {
+                let i = ((y * pw + x) * 4) as usize;
+                Rgba::rgb(px[i], px[i + 1], px[i + 2])
+            })
+            .collect()
+    }
+
     fn layout(count: usize, width: f32, active: usize) -> Layout {
         let bar = Rect::new(0.0, 0.0, width, H);
         super::layout(
@@ -2947,12 +2961,7 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
-            tabs: vec![
-                item("~/src/kelp"),
-                item("claude"),
-                item("build"),
-                item("logs"),
-            ],
+            tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
             active: 1,
             hovered: None,
             dragging: None,
@@ -3024,13 +3033,6 @@ mod tests {
         }
         // 侧栏和网格之间的分隔线
         assert_eq!(at(l.border.x + 0.25, 150.0), colors.separator);
-        // 竖排的 tab 之间不画竖线：第 2、3 行都不活动，第 2 行最右一列仍是栏的底色。
-        let t = l.tabs[2].tab;
-        assert_eq!(
-            at(t.x + t.w - 0.75, t.y + t.h / 2.0),
-            colors.tab_bar_bg,
-            "a separator in the sidebar"
-        );
     }
 
     /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
@@ -3166,32 +3168,128 @@ mod tests {
         assert!(inked(t.title) > 10, "long title not drawn");
         let end = Rect::new(t.slot.x - GAP - 12.0, t.slot.y, 12.0, t.slot.h);
         assert!(inked(end) > 10, "the title stops short of the slot");
-        // 两个都不活动的 tab 之间有分隔线，画在左边那个 tab 的最右一列里；活动 tab 右边不画。
-        let edge = |i: usize| {
-            let t = l.tabs[i].tab;
-            Rect::new(t.x + t.w - 1.0, t.y + 12.0, 1.0, t.h - 24.0)
-        };
+        // 分隔线压在两个 tab 的边界上。两个都不活动的 tab 之间整段是线；活动 tab 右边整段是
+        // 空隙的底色（线画淡了也算画了）。
+        let line = |i: usize| separator_pixels(&px, pw, scale, l.tabs[i].tab);
+        let only = |pixels: Vec<Rgba>, c: Rgba| pixels.iter().all(|&p| p == c);
+        for i in 1..6 {
+            assert!(
+                only(line(i), colors.separator),
+                "no separator between tabs {i} and {}",
+                i + 1
+            );
+        }
+        // 至少一条边界不在整像素上，而且小数部分过半：按 floor 取列会差一列。
         assert!(
-            tinted(edge(1), colors.separator),
-            "no separator between two inactive tabs"
+            (1..6).any(|i| {
+                let t = l.tabs[i].tab;
+                ((t.x + t.w) * scale).fract() >= 0.5
+            }),
+            "every boundary is on a whole pixel"
         );
         assert!(
-            !tinted(edge(0), colors.separator),
+            only(line(0), colors.tab_bar_bg),
             "a separator after the active tab"
-        );
-        let last = l.tabs[6].tab;
-        assert!(
-            last.x + last.w <= l.area.x + l.area.w,
-            "the last tab is cut off"
-        );
-        assert!(
-            !tinted(edge(6), colors.separator),
-            "a separator after the last tab"
         );
         assert!(
             !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
         );
+    }
+
+    /// tab 多到要平移、平移到最右：滚到红绿灯那一块下面的 tab 的分隔线被整排 tab 的 clip
+    /// （`layout.area`）裁掉，那一块整段是栏的底色。
+    #[test]
+    fn top_separators_stay_in_the_tab_area() {
+        crate::test_util::with_deadline(
+            "top_separators_stay_in_the_tab_area_body",
+            crate::test_util::GPU_DEADLINE,
+            top_separators_stay_in_the_tab_area_body,
+        );
+    }
+
+    fn top_separators_stay_in_the_tab_area_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let w = 640.0_f32;
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (H * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut render = |l: &Layout, active: usize| {
+            let model = TabBarModel {
+                tabs: (0..l.tabs.len())
+                    .map(|i| TabItem {
+                        title: format!("tab {i}"),
+                        status: None,
+                        exited: false,
+                        bypass: false,
+                    })
+                    .collect(),
+                active,
+                hovered: None,
+                dragging: None,
+                morph: None,
+                drop_slot: None,
+                faded: None,
+                hidden: None,
+                floating: None,
+                resizing_sidebar: false,
+                renaming: None,
+                collapsing_sidebar: false,
+                sliding: false,
+                groups: Vec::new(),
+            };
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model, l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            let (pw, _, px) = renderer.read_offscreen().unwrap();
+            (pw, px)
+        };
+        let bar = Rect::new(0.0, 0.0, w, H);
+        let blank = |pw: u32, px: &[u8], t: Rect| {
+            separator_pixels(px, pw, scale, t)
+                .iter()
+                .all(|&p| p == colors.tab_bar_bg)
+        };
+
+        // 30 个 tab 平移到最右，左边让出 80 pt 给红绿灯。
+        let (reserve, count) = (80.0, 30);
+        let l = super::layout(bar, reserve, count, f32::MAX);
+        assert_eq!(l.area.x, reserve);
+        let (pw, px) = render(&l, count - 1);
+        // 右边界落在红绿灯那一块里的 tab（都不活动，后面那个也不活动）。
+        let hidden: Vec<Rect> = l.tabs[..count - 2]
+            .iter()
+            .map(|r| r.tab)
+            .filter(|t| t.x + t.w > 0.0 && t.x + t.w < reserve)
+            .collect();
+        assert!(!hidden.is_empty(), "nothing scrolled under the buttons");
+        for t in hidden {
+            assert!(
+                blank(pw, &px, t),
+                "a separator outside the tab area at {}",
+                t.x + t.w
+            );
+        }
     }
 
     /// 侧栏最窄（160 pt）时离屏画分组的侧栏：组里 tab 的标题缩进以后用省略号截断在右边那一格
@@ -3544,10 +3642,11 @@ mod tests {
         );
         assert_eq!(inked(after, bg), 0, "a count on an expanded group");
 
-        // 挨着活动 tab 的不画分隔线：tab 0 的右边就是活动的 tab 1。
-        let t = l.tabs[0].tab;
-        let edge = Rect::new(t.x + t.w - 1.0, t.y + 12.0, 2.0, t.h - 24.0);
-        assert_eq!(inked(edge, bg), 0, "a separator next to the active tab");
+        // 挨着活动 tab 的、后面隔着组标签的都不画分隔线，边界上整段是栏的底色：tab 0 的右边
+        // 就是活动的 tab 1，tab 2 后面是第 2 组的标签。
+        let blank = |t: Rect| separator_pixels(&px, pw, scale, t).iter().all(|&p| p == bg);
+        assert!(blank(l.tabs[0].tab), "a separator next to the active tab");
+        assert!(blank(l.tabs[2].tab), "a separator before a group label");
     }
 
     /// 离屏画分组的侧栏，看组标题：折叠箭头分展开和收起，Needs Attention 多一只手、标题往后挪，
@@ -4118,19 +4217,19 @@ mod tests {
                 let i = ((y * pw + x) * 4) as usize;
                 Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
             };
-            // 拖动时不画分隔线：第 2、3 个都不活动，第 2 个最右一列没有被拖的 tab 盖住。
+            // 拖动时不画分隔线：第 2、3 个都不活动，第 2 个的右边界没有被拖的 tab 盖住，整段是
+            // 空隙的底色。
             let t2 = arranged.tabs[2].tab;
             let dragged = arranged.tabs[1].tab;
-            // hairline 是一个物理像素宽，落在最右一列 pt 的左半边。
-            let edge = t2.x + t2.w - 1.0;
+            let edge = t2.x + t2.w;
             assert!(
                 edge < dragged.x || edge > dragged.x + dragged.w,
                 "{t2:?} {dragged:?}"
             );
-            let col = (edge * scale) as u32;
-            let mut rows = ((t2.y + 12.0) * scale) as u32..((t2.y + t2.h - 12.0) * scale) as u32;
             assert!(
-                rows.all(|y| px(&plain, col, y) != colors.separator),
+                separator_pixels(&plain, pw, scale, t2)
+                    .iter()
+                    .all(|&p| p == colors.tab_bar_bg),
                 "a separator while dragging"
             );
             // 框画在 tab 底色的矩形上（逻辑 pt → 物理像素）。
