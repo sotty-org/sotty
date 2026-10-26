@@ -357,6 +357,31 @@ fn use_selection_for_find_takes_the_first_line() {
     pump(&mut h, &wakes, &mut bar, "three nee", settled(3));
 }
 
+/// 高亮只画在被查的 pane 上：查到了画，切到别的 pane 时旧的清掉、新的画上，关掉查找栏以后清掉。
+#[test]
+#[cfg(target_os = "macos")]
+fn highlights_follow_the_searched_pane() {
+    let (mut h, wakes, tab) = needles(3);
+    let a = h.app.panes.focused_id(tab).unwrap();
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "three needles", settled(3));
+    h.app.render(WIN);
+    let drawn = |app: &Session, id| app.panes.get(id).unwrap().view.find_instance_count();
+    assert!(drawn(&h.app, a) > 0);
+
+    let b = split_vt(&mut h.app, tab, "echo needle; exec sleep 30");
+    pump(&mut h, &wakes, &mut bar, "one needle in b", settled(1));
+    h.app.render(WIN);
+    assert_eq!(drawn(&h.app, a), 0, "the old pane is cleared");
+    assert!(drawn(&h.app, b) > 0);
+
+    h.app.find_close(WIN);
+    h.app.render(WIN);
+    assert_eq!(drawn(&h.app, b), 0);
+}
+
 /// 查询串可能是密码：FIND_SHOW 的 Debug 只给字节数。
 #[test]
 fn find_show_debug_hides_the_query() {

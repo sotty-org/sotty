@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use kelp_core::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
+use kelp_render::FindSpan;
 use log::debug;
 
 use crate::pane::SharedCore;
@@ -260,15 +261,6 @@ pub struct Status {
     pub too_long: bool,
     /// 这一次是跳了一步以后发的。
     pub stepped: bool,
-}
-
-/// 视口里一段要画高亮的格子（一处匹配在一行里的部分）。`row` 是视口行号，两端的列都包含。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub row: u16,
-    pub start_col: u16,
-    pub end_col: u16,
-    pub current: bool,
 }
 
 /// 一个窗口的查找状态。
@@ -710,7 +702,7 @@ impl FindState {
 
     /// 视口里要画的高亮：视口第一行的稳定行号 `top`、`rows` 行、`cols` 列。被查 pane 的网格大小
     /// 变了时调用方先整个重扫（[`FindState::begin`]），旧的位置不拿来画。
-    pub fn spans(&self, top: u64, rows: u16, cols: u16) -> Vec<Span> {
+    pub fn spans(&self, top: u64, rows: u16, cols: u16) -> Vec<FindSpan> {
         let mut out = Vec::new();
         if !self.open || cols == 0 {
             return out;
@@ -728,7 +720,7 @@ impl FindState {
                 } else {
                     cols - 1
                 };
-                out.push(Span {
+                out.push(FindSpan {
                     row: (row - top) as u16,
                     start_col: start_col.min(cols - 1),
                     end_col: end_col.min(cols - 1),
@@ -1339,7 +1331,7 @@ mod tests {
             },
         );
         let spans = f.spans(10, 3, 10);
-        let s = |row, start_col, end_col, current| Span {
+        let s = |row, start_col, end_col, current| FindSpan {
             row,
             start_col,
             end_col,
