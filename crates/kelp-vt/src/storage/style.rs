@@ -34,6 +34,10 @@ pub(crate) struct StyleTable {
 
 /// 新页的样式表容量。满了先压缩，压缩后仍然超过 3/4 就翻倍。
 pub(crate) const INITIAL_STYLE_CAP: usize = 256;
+/// 页回 pool（[`StyleTable::clear`]）时样式表的内存缩到这么多项，scrollback 的账也至少按这么大的表记
+/// （[`StyleTable::accounted_bytes`]）。取 32：普通的彩色输出（`ls`、`git diff` 一页里十几种样式）重用时
+/// 不用再分配；空表也按它记账，每页多记不到 2 KB。
+const POOLED_STYLE_CAP: usize = 32;
 pub(crate) const MAX_STYLE_CAP: usize = u16::MAX as usize;
 
 impl StyleTable {
@@ -49,9 +53,12 @@ impl StyleTable {
         self.styles.len()
     }
 
+    /// 清空，内存缩到 [`POOLED_STYLE_CAP`] 项：上一轮长大的表不跟着页一直留在 pool 里。
     pub(crate) fn clear(&mut self) {
         self.styles.clear();
+        self.styles.shrink_to(POOLED_STYLE_CAP);
         self.index.clear();
+        self.index.shrink_to(POOLED_STYLE_CAP);
         self.cap = INITIAL_STYLE_CAP;
     }
 
@@ -132,15 +139,21 @@ impl StyleTable {
         }
     }
 
-    /// 按桶数算的占用（`table_bytes`），给 `Terminal::memory_stats` 用。`heap_bytes` 是 scrollback 字节
-    /// 上限用的估算，不动它。
+    /// 按桶数算的占用（`table_bytes`），给 `Terminal::memory_stats` 用。scrollback 字节上限用
+    /// [`StyleTable::accounted_bytes`]。
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.styles.capacity() * size_of::<Style>() + super::table_bytes(&self.index)
     }
 
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.styles.capacity() * size_of::<Style>()
-            + self.index.capacity() * (size_of::<Style>() + size_of::<u16>() + 1)
+    /// scrollback 字节上限用的账（`Page::bytes`）：按容量算，不低于实际占用；但每部分至少按
+    /// [`POOLED_STYLE_CAP`] 项的表算。新页的表从空长起来，从 pool 拿的页的表 `clear` 时缩到
+    /// `POOLED_STYLE_CAP` 项，两边按同样的规则长（Vec 翻倍、哈希表的桶数是 2 的幂），所以登记同样的样式以后
+    /// 记的账一样，scrollback 留多少行不跟着 pool 里有没有页变（压缩以后修剪掉的页不回 pool）。
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        self.styles.capacity().max(POOLED_STYLE_CAP) * size_of::<Style>()
+            + super::table_bytes(&self.index).max(super::fxhash::table_bytes_for::<Style, u16>(
+                POOLED_STYLE_CAP,
+            ))
     }
 }
 

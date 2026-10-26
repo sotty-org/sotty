@@ -1448,7 +1448,11 @@ fn word_selection_crosses_soft_wraps() {
 #[test]
 fn word_selection_stops_after_max_cells() {
     use super::selection::WORD_MAX_CELLS;
-    let mut t = term();
+    // scrollback 要放得下整个词，页大小换了（`KELP_VT_SMALL_PAGES`）也一样。
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
     let max_rows = WORD_MAX_CELLS / 20;
     let word: String = (0..(max_rows + 50) * 20)
         .map(|i| (b'a' + (i % 26) as u8) as char)
@@ -3620,12 +3624,14 @@ fn selection_survives_pruning_of_its_start() {
     let text = t.selection_text().expect("选区还在");
     let first_row = |t: &Terminal| -> String {
         let first = t.st.screen().pages.first_stable();
-        let (page, row) = t.st.row_at(first).unwrap();
-        let text: String = page
-            .cells(row)
-            .iter()
-            .map(|c| c.codepoint().unwrap_or(' '))
-            .collect();
+        let text: String =
+            t.st.with_row(first, |page, row| {
+                page.cells(row)
+                    .iter()
+                    .map(|c| c.codepoint().unwrap_or(' '))
+                    .collect()
+            })
+            .unwrap();
         text.trim_end().to_string()
     };
     let oldest = first_row(&t);
@@ -3666,8 +3672,11 @@ fn selection_pruned_away_keeps_one_cell() {
         }
         // 最早一行可能还是 old，也可能是 xyz，看修剪到哪里。
         let first = t.st.screen().pages.first_stable();
-        let (page, r) = t.st.row_at(first).unwrap();
-        let oldest = page.cells(r)[0].codepoint().map(String::from);
+        let oldest =
+            t.st.with_row(first, |page, r| {
+                page.cells(r)[0].codepoint().map(String::from)
+            })
+            .unwrap();
         assert!(oldest.is_some());
         assert_eq!(t.selection_text(), oldest, "{kind:?}");
     }

@@ -69,7 +69,12 @@ const GROUP_WIDTH: usize = if cfg!(all(
 /// 时是桶数减 1），删过项以后还会变小：删出来的墓碑占着位置，桶不还。所以按它的 8/7 向上取到 2 的幂，
 /// 只要墓碑没吃掉一半以上都算得对；会大量删项的表（超链接表）要自己重建，见 `Links::retain`。
 pub(crate) fn table_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
-    match m.capacity() {
+    table_bytes_for::<K, V>(m.capacity())
+}
+
+/// `capacity()` 是 `cap` 的表占的字节，算法同 [`table_bytes`]。
+pub(crate) fn table_bytes_for<K, V>(cap: usize) -> usize {
+    match cap {
         0 => 0,
         cap => (cap * 8).div_ceil(7).next_power_of_two() * (size_of::<(K, V)>() + 1) + GROUP_WIDTH,
     }

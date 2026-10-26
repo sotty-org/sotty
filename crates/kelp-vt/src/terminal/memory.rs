@@ -11,8 +11,10 @@ use super::Terminal;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryStats {
-    /// 两个屏在用的页数。
+    /// 两个屏在用的页数（含压着的）。
     pub pages: usize,
+    /// 其中压着的页数。
+    pub packed_pages: usize,
     /// page pool 里等着复用的页数。
     pub pool_pages: usize,
     /// 在用的页的格子和行。
@@ -23,6 +25,8 @@ pub struct MemoryStats {
     pub styles: usize,
     /// page pool 里的页（格子、旁表、样式表都算）。
     pub pool: usize,
+    /// 压着的页：编码后的数据和行元数据。
+    pub packed: usize,
     /// 超链接表。
     pub links: usize,
     /// kitty graphics 仓库里图片解出来的字节。
@@ -33,7 +37,14 @@ pub struct MemoryStats {
 
 impl MemoryStats {
     pub fn total(&self) -> usize {
-        self.cells + self.side + self.styles + self.pool + self.links + self.images + self.other
+        self.cells
+            + self.side
+            + self.styles
+            + self.pool
+            + self.packed
+            + self.links
+            + self.images
+            + self.other
     }
 }
 

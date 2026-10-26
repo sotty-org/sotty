@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use super::{PageList, Tracked, page_cap, retire};
+use super::{PageList, Slot, Tracked, page_cap, retire};
 use crate::graphics::placeholder::PLACEHOLDER;
 use crate::storage::{Cell, Page, Row, RowFlags, Wide};
 
@@ -286,6 +286,8 @@ impl PageList {
             remap: Vec::new(),
             kept_out: 0,
             count_from_active_top: self.count_from_active_top,
+            activity: self.activity + 1,
+            unpacked: self.unpacked,
         };
         out.append_blank_row();
         let mut w = Writer {
@@ -311,8 +313,14 @@ impl PageList {
         // 逐页取出源页，写完就释放；输出在写的过程中就按上限修剪（`prune_written`）。变宽时输出比源页
         // 多，从最老的行写起的话，输出写到上限时还没读的源页还剩上限的 (1 − 旧列数/新列数)，120 → 200 列
         // 时峰值是上限的 1.3 倍（kelp-vt-reflow.md §6.6）。所以注定被修剪掉的行先跳过（`doomed_rows`），
-        // 剩下的源页写出来约 1 倍上限，峰值约 1 倍上限加几页。
-        for src in std::mem::take(&mut self.pages) {
+        // 剩下的源页写出来约 1 倍上限，峰值约 1 倍上限加几页。压着的页逐页解进同一个临时页再写，不先
+        // 全部解开：峰值是压缩后的数据加上约 1 倍上限的输出。
+        let mut scratch = None;
+        for slot in std::mem::take(&mut self.pages) {
+            let src = match &slot {
+                Slot::Live(p) => p,
+                Slot::Packed(p) => p.unpack_into(&mut scratch),
+            };
             // 原来活动区的第一行在这一页里时，页在它前面切开，写到它时记下位置。不在每一行上比较：
             // 热循环里多一次比较，100k 行的 resize 慢 5–10%。
             let len = src.rows.len();
@@ -335,7 +343,7 @@ impl PageList {
                         while end < order.len() && pts[order[end]].t.row == stable {
                             end += 1;
                         }
-                        w.row(&src, row, &mut pts, &order[next..end]);
+                        w.row(src, row, &mut pts, &order[next..end]);
                         next = end;
                     }
                     stable += 1;
@@ -419,23 +427,15 @@ impl PageList {
         // 之前没有）。
         let (mut out_rows, mut line, mut open) = (0usize, 0usize, false);
         let mut i = self.total_rows;
-        for page in self.pages.iter().rev() {
-            for row in page.rows.iter().rev() {
+        for slot in self.pages.iter().rev() {
+            for (j, row) in slot.rows().iter().enumerate().rev() {
                 i -= 1;
                 if i < hidden {
                     return 0;
                 }
-                let cells = page.cells(row);
                 let wrapped = row.flags.contains(RowFlags::WRAPPED);
-                let mut n = if wrapped {
-                    cells.len()
-                } else {
-                    let mut n = row.len();
-                    while n > 0 && cells[n - 1].is_empty() {
-                        n -= 1;
-                    }
-                    n.max(usize::from(row.flags.intersects(RowFlags::PROMPT_ROWS)))
-                };
+                // 压着的页不用解码：压缩时记下了每行的这两个数。
+                let (mut n, spacer) = slot.text_end(j);
                 // `Writer::row` 写完这一行换不换行：没有软换行、也不是空的续行（空的续行直接返回，下一行
                 // 接着写在同一行上）。只看本行，不看下一行有没有续行标记：两者可以不成对（清屏、IL、DL、
                 // EL 只清本行的标记，复查员 ac7）。
@@ -449,7 +449,7 @@ impl PageList {
                 }
                 // 软换行行尾的 spacer head 不写。算进去的话，一段刚好是新列数的整数倍时多估一行；宽字符
                 // 多的内容会估多一倍（自查：21 列的汉字行拉到 40 列，多修剪了四成）。
-                if n > 0 && cells[n - 1].is_spacer_head() {
+                if spacer {
                     n -= 1;
                 }
                 line += n;
@@ -461,10 +461,14 @@ impl PageList {
 
     /// 在末尾追加一个空行，不管活动区是否在最后一页（reflow 写完后由 `gather_active` 收拾）。
     fn append_blank_row(&mut self) {
-        if self.pages.back().is_none_or(Page::is_full) {
+        if self
+            .pages
+            .back()
+            .is_none_or(|s| s.live().is_none_or(Page::is_full))
+        {
             self.prune_written();
             let page = self.alloc_page();
-            self.pages.push_back(page);
+            self.pages.push_back(Slot::Live(page));
             self.accounted.push_back(0);
         }
         self.tail_mut().push_blank_row();
@@ -479,12 +483,16 @@ impl PageList {
     /// 和超过上限时，写完以后的 `prune()` 也一定会丢掉最老的那一页（最后的历史包含这些页，字节只会
     /// 更多），所以结果和写完再修剪一样。丢掉的页放回池子，给后面的新页用。
     fn prune_written(&mut self) {
-        debug_assert!(self.pages.back().is_none_or(Page::is_full));
+        debug_assert!(
+            self.pages
+                .back()
+                .is_none_or(|s| s.live().is_none_or(Page::is_full))
+        );
         loop {
             let written = self.pages.len().saturating_sub(1);
             let mut bytes = 0;
-            for page in self.pages.iter().take(written) {
-                bytes += page.bytes();
+            for i in 0..written {
+                bytes += self.page(i).bytes();
                 if bytes > self.max_history_bytes {
                     break;
                 }
@@ -492,7 +500,9 @@ impl PageList {
             if bytes <= self.max_history_bytes {
                 return;
             }
-            let page = self.pages.pop_front().unwrap();
+            let Some(Slot::Live(page)) = self.pages.pop_front() else {
+                unreachable!("reflow 写出来的页都是常驻的");
+            };
             self.accounted.pop_front();
             self.total_rows -= page.rows.len();
             self.pruned += page.rows.len() as u64;
@@ -510,7 +520,7 @@ impl PageList {
         let n = (row - top) as usize + 1;
         self.pages
             .iter()
-            .flat_map(|p| &p.rows)
+            .flat_map(Slot::rows)
             .skip(skip)
             .take(n)
             .filter(|r| r.flags.contains(RowFlags::WRAP_CONT))
@@ -527,13 +537,14 @@ impl PageList {
             let mut first = self.pages.len();
             let start = loop {
                 first -= 1;
-                let n = self.pages[first].rows.len();
+                let n = self.pages[first].rows().len();
                 if n >= need {
                     break n - need;
                 }
                 need -= n;
             };
-            for (pi, src) in self.pages.iter().enumerate().skip(first) {
+            for pi in first..self.pages.len() {
+                let src = self.page(pi);
                 let from = if pi == first { start } else { 0 };
                 for r in &src.rows[from..] {
                     page.copy_row_from(src, r);
@@ -545,17 +556,19 @@ impl PageList {
                 self.pages.pop_back();
                 self.accounted.pop_back();
             } else {
-                self.pages[first].truncate(start);
-                retire(&mut self.pages[first]);
+                let p = self.page_mut(first);
+                p.truncate(start);
+                retire(p);
             }
-            self.pages.push_back(page);
+            self.pages.push_back(Slot::Live(page));
             self.accounted.push_back(0);
         }
         let n = self.pages.len();
         self.history_bytes = 0;
-        for (i, (page, acc)) in self.pages.iter().zip(&mut self.accounted).enumerate() {
-            *acc = if i + 1 < n { page.bytes() } else { 0 };
-            self.history_bytes += *acc;
+        for i in 0..n {
+            let bytes = if i + 1 < n { self.page(i).bytes() } else { 0 };
+            self.accounted[i] = bytes;
+            self.history_bytes += bytes;
         }
     }
 }

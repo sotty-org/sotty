@@ -204,9 +204,9 @@ impl State {
     fn retain_used_links(&mut self) {
         let mut used = crate::storage::FxHashMap::<u32, ()>::default();
         for screen in [&self.primary, &self.alt] {
-            screen
-                .pages
-                .for_each_page(|p| used.extend(p.link_ids().map(|id| (id, ()))));
+            screen.pages.for_each_link_id(|id| {
+                used.insert(id, ());
+            });
             used.extend(screen.cursor.link.map(|id| (id, ())));
         }
         let cells = self.link_cells();

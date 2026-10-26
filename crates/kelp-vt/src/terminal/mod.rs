@@ -3,6 +3,8 @@
 //! 解析器和状态分开放：`Parser::advance(&mut State, bytes)`，`State` 实现 `Perform`。
 
 mod checksum;
+#[cfg(test)]
+mod compress_tests;
 mod dcs;
 mod dispatch;
 mod keys;
@@ -22,7 +24,7 @@ mod tcap;
 #[cfg(test)]
 mod tests;
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::time::{Duration, Instant};
 
 use kelp_core::{
@@ -102,6 +104,10 @@ pub(crate) struct State {
     reflow_from_active_top: bool,
     links: links::Links,
     status: status::StatusStore,
+    /// 主屏视口挪过几次，算进 `Terminal::compression_activity`：回看历史时别急着压。
+    viewport_moves: u64,
+    /// 测试用：每次 advance 以后把能压的历史页全压掉，见 `compress_all_from_env`。
+    compress_all: bool,
     /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
     status_seen: bool,
     /// 发出过还没清掉的 OSC 9;4 进度：RIS 时补一个 `Progress(Clear)`。
@@ -173,13 +179,11 @@ impl State {
             assert!(c.x < self.cols && c.y < self.rows, "{name}：光标出界 {c:?}");
             // 超链接表回收时只留两个屏幕的页和光标里出现过的 id（retain_used_links），反过来这些 id
             // 必须都还在表里。
-            s.pages.for_each_page(|p| {
-                for id in p.link_ids() {
-                    assert!(
-                        self.links.uri(id).is_some(),
-                        "{name}：页里的超链接 {id} 不在表里"
-                    );
-                }
+            s.pages.for_each_link_id(|id| {
+                assert!(
+                    self.links.uri(id).is_some(),
+                    "{name}：页里的超链接 {id} 不在表里"
+                );
             });
             if let Some(id) = c.link {
                 assert!(
@@ -197,6 +201,24 @@ impl State {
             "左右边距不对"
         );
         assert_eq!(self.tabs.len(), self.cols as usize, "tab 位个数不对");
+    }
+
+    /// 见 `Terminal::compress_step`。
+    fn compress_step(&mut self) -> bool {
+        let pages = &self.primary.pages;
+        let rows = self.rows as usize;
+        let top = pages.history() - self.viewport_offset();
+        let first = pages.first_stable();
+        let mut keep = Vec::with_capacity(3);
+        keep.push(top..top + rows);
+        if let Some(sel) = self.selection.filter(|s| !s.alt) {
+            for p in [sel.anchor, sel.head] {
+                if let Some(i) = p.0.checked_sub(first) {
+                    keep.push(i as usize..i as usize + 1);
+                }
+            }
+        }
+        self.primary.pages.compress_step(&keep)
     }
 
     /// 视口底部离最新一行有多少行；0 表示跟随输出。
@@ -266,27 +288,33 @@ impl State {
     /// 这些照清。用户输入了以后，残留的文字在输入后面，按第三条不清（libghostty 清）；这样不丢东西，只是
     /// 提示符没重画干净。提示符之后没输入就开始输出（133;C 不换行）、之后只发 B 的，格子上和残留的文字
     /// 分不出来，照清，和 libghostty 一样。
+    ///
+    /// 压着的页解进临时页读，不改页的状态。
     fn prompt_rows_hold_output(&self, rows: Range<usize>) -> bool {
-        let pages = &self.primary.pages;
-        let first = pages.row(rows.start).is_some_and(|(page, r)| {
-            let (mut prompt, mut input) = (false, false);
-            page.cells(r).iter().filter(|c| c.has_text()).any(|c| {
-                match c.semantic() {
-                    Semantic::Output => return !prompt || input,
-                    Semantic::Prompt => prompt = true,
-                    Semantic::Input => (prompt, input) = (true, true),
-                }
-                false
-            })
-        });
-        first
-            || (rows.start + 1..rows.end).any(|i| {
-                pages.row(i).is_some_and(|(page, r)| {
-                    page.cells(r)
-                        .iter()
-                        .any(|c| c.has_text() && c.semantic() == Semantic::Output)
+        let (mut i, mut hold) = (rows.start, false);
+        self.primary.pages.scan_rows(rows.start, |page, r| {
+            let mut text = page.cells(r).iter().filter(|c| c.has_text());
+            hold = if i == rows.start {
+                let (mut prompt, mut input) = (false, false);
+                text.any(|c| {
+                    match c.semantic() {
+                        Semantic::Output => return !prompt || input,
+                        Semantic::Prompt => prompt = true,
+                        Semantic::Input => (prompt, input) = (true, true),
+                    }
+                    false
                 })
-            })
+            } else {
+                text.any(|c| c.semantic() == Semantic::Output)
+            };
+            i += 1;
+            if hold || i >= rows.end {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        hold
     }
 
     /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
@@ -455,6 +483,15 @@ fn default_tabs(cols: u16) -> Vec<bool> {
     (0..cols).map(|i| i > 0 && i % 8 == 0).collect()
 }
 
+/// 测试用：设了环境变量 `KELP_VT_COMPRESS_ALL`，每次 advance 以后把能压的历史页全压掉
+/// （`Terminal::set_compress_all`），现有的测试和差分测试就能在压缩下再跑一遍。产品构建里总是 false。
+fn compress_all_from_env() -> bool {
+    #[cfg(any(test, feature = "invariants"))]
+    return std::env::var_os("KELP_VT_COMPRESS_ALL").is_some();
+    #[cfg(not(any(test, feature = "invariants")))]
+    false
+}
+
 /// Kelp 的终端内核。
 pub struct Terminal {
     id: u64,
@@ -519,6 +556,8 @@ impl Terminal {
                 reflow_from_active_top: false,
                 links: Default::default(),
                 status: Default::default(),
+                viewport_moves: 0,
+                compress_all: compress_all_from_env(),
                 status_seen: false,
                 progress_shown: false,
                 notifications: Default::default(),
@@ -584,13 +623,12 @@ impl Terminal {
     /// [`Terminal::snapshot_from`]。快照里没有这一项。差分测试用。
     #[doc(hidden)]
     pub fn row_protected(&self, i: usize) -> Vec<bool> {
-        self.st
-            .screen()
-            .pages
-            .row(i)
-            .map_or_else(Vec::new, |(page, row)| {
-                page.cells(row).iter().map(|c| c.is_protected()).collect()
-            })
+        let mut out = Vec::new();
+        self.st.screen().pages.scan_rows(i, |page, row| {
+            out = page.cells(row).iter().map(|c| c.is_protected()).collect();
+            ControlFlow::Break(())
+        });
+        out
     }
 
     /// 活动区第 `y` 行的 OSC 133 标记：(133;A 的行, 提示符的续行)。差分测试用。
@@ -690,6 +728,30 @@ impl Terminal {
         self.st.reflow_from_active_top = on;
     }
 
+    /// 压一页主屏的历史（`docs/design/kelp-vt-compress.md`）。压了返回 true，可能还有；没有能压的页了
+    /// 返回 false。视口里的行、主屏选区两端所在的页不压。不改 [`Terminal::compression_activity`]。
+    pub fn compress_step(&mut self) -> bool {
+        self.st.compress_step()
+    }
+
+    /// 主屏页结构和视口的变化计数：换页、修剪、resize、清 scrollback、页解开、视口移动。只改活动区格子
+    /// 的输出不算。宿主看到它变了，就把空闲计时重新开始，空闲了再调 [`Terminal::compress_step`]。
+    pub fn compression_activity(&self) -> u64 {
+        self.st.primary.pages.activity() + self.st.viewport_moves
+    }
+
+    /// 主屏累计解开过的页数。测试用：正常在底部输出时不该解开任何页。
+    #[doc(hidden)]
+    pub fn unpacked_pages(&self) -> u64 {
+        self.st.primary.pages.unpacked()
+    }
+
+    /// 每次 advance 以后把能压的历史页全压掉。测试用：压着的页和常驻的页读出来必须一样。
+    #[doc(hidden)]
+    pub fn set_compress_all(&mut self, on: bool) {
+        self.st.compress_all = on;
+    }
+
     /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
     #[doc(hidden)]
     pub fn viewport_top(&self) -> usize {
@@ -770,6 +832,9 @@ impl TerminalCore for Terminal {
         self.parser.advance(&mut self.st, bytes);
         if !self.st.sync_active() || !was_held {
             self.st.events.push(TermEvent::Damage);
+        }
+        if self.st.compress_all {
+            while self.st.compress_step() {}
         }
     }
 
@@ -1010,6 +1075,8 @@ impl TerminalCore for Terminal {
         let before = self.st.viewport_offset();
         self.st.scroll_viewport(scroll);
         if self.st.viewport_offset() != before {
+            // 新视口里压着的页在写快照时解开（`write_snapshot`）。
+            self.st.viewport_moves += 1;
             self.st.full_damage = true;
             self.st.events.push(TermEvent::Damage);
         }

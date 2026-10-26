@@ -6,6 +6,10 @@ use super::fxhash::FxHashMap;
 use super::style::StyleTable;
 use kelp_alloc::PageBuf;
 
+mod packed;
+
+pub(crate) use packed::Packed;
+
 /// 每行的标志位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowFlags(u8);
@@ -94,12 +98,12 @@ impl Side {
         }
     }
 
+    /// 清空并释放：页回 pool 时不留着上一轮的桶。新页和从 pool 拿的页的旁表都从空表长起来，记的账一样。
     fn clear(&mut self) {
-        self.graphemes.clear();
-        self.links.clear();
+        *self = Self::default();
     }
 
-    /// 按哈希表的桶数算（`table_bytes`）：清空以后桶还在，见 `Page::capacity_bytes`。
+    /// 按哈希表的桶数算（`table_bytes`），scrollback 的字节上限和 `memory_stats` 都用它。
     fn capacity_bytes(&self) -> usize {
         super::table_bytes(&self.graphemes)
             + self
@@ -108,14 +112,6 @@ impl Side {
                 .map(Extra::heap_bytes)
                 .sum::<usize>()
             + super::table_bytes(&self.links)
-    }
-
-    fn bytes(&self) -> usize {
-        self.graphemes
-            .values()
-            .map(|e| 32 + e.heap_bytes())
-            .sum::<usize>()
-            + self.links.len() * 16
     }
 }
 
@@ -139,7 +135,25 @@ pub(crate) struct Page {
 
 impl Page {
     pub(crate) fn new(cols: u16, cap: u16, serial: u64) -> Page {
-        let cells = PageBuf::zeroed(cols as usize * cap as usize);
+        Page::with_cells(
+            cols,
+            cap,
+            serial,
+            PageBuf::zeroed(cols as usize * cap as usize),
+        )
+    }
+
+    /// 同 [`Page::new`]，格子数组从全局分配器要（[`PageBuf::zeroed_heap`]）：查找、复制时临时解开压着的页用。
+    pub(crate) fn new_heap(cols: u16, cap: u16, serial: u64) -> Page {
+        Page::with_cells(
+            cols,
+            cap,
+            serial,
+            PageBuf::zeroed_heap(cols as usize * cap as usize),
+        )
+    }
+
+    fn with_cells(cols: u16, cap: u16, serial: u64, cells: PageBuf<Cell>) -> Page {
         let free = (0..cap as u32).rev().map(|i| i * cols as u32).collect();
         Page {
             serial,
@@ -183,9 +197,8 @@ impl Page {
         self.serial = serial;
     }
 
-    /// 按容量算的占用 `[格子和行, 旁表, 样式表]`，给 `Terminal::memory_stats` 用。和 `bytes` 不同，
-    /// 旁表按哈希表的桶数算：页回到 pool、重新启用时旁表清空，但桶不还，这部分也占着内存。格子数组和
-    /// `bytes` 一样按页取整。
+    /// 按容量算的占用 `[格子和行, 旁表, 样式表]`，给 `Terminal::memory_stats` 用。除了样式表（`bytes`
+    /// 按 `StyleTable::accounted_bytes` 算，不比这里少）都和 `bytes` 一样。
     pub(crate) fn capacity_bytes(&self) -> [usize; 3] {
         [
             self.cells.used_bytes()
@@ -204,13 +217,14 @@ impl Page {
     }
 
     /// 估算的内存占用，用于 scrollback 的字节上限。格子数组按实际在用的页算（`PageBuf::used_bytes`，按页
-    /// 取整）：上限对的是真实的 footprint，不会因为取整悄悄超出去。
+    /// 取整）：上限对的是真实的 footprint，不会因为取整悄悄超出去。旁表按桶数算，样式表见
+    /// `StyleTable::accounted_bytes`：都不低于实际占用，同样的内容不管页是新的还是从 pool 拿的记的账一样。
     pub(crate) fn bytes(&self) -> usize {
         self.cells.used_bytes()
             + self.rows.capacity() * size_of::<Row>()
             + self.free.capacity() * size_of::<u32>()
-            + self.styles.heap_bytes()
-            + self.side.bytes()
+            + self.styles.accounted_bytes()
+            + self.side.capacity_bytes()
     }
 
     /// 容量缩到现有的行数，多出来的格子当场不算 footprint。resize 留下的历史页以后不会再加行，空着的行太多时
@@ -330,6 +344,22 @@ impl Page {
     /// 这一格的超链接 id。
     pub(crate) fn link(&self, row: &Row, col: usize) -> Option<u32> {
         self.side.links.get(&(row.off + col as u32)).copied()
+    }
+
+    /// 第 `row` 行 reflow 时要写的格数，和行尾是不是 spacer head（reflow 估算 `doomed_rows` 用）：软换行的
+    /// 行是整行；其余去掉行尾的空格子，带提示符标记的空行算一格。
+    pub(crate) fn text_end(&self, row: &Row) -> (usize, bool) {
+        let cells = self.cells(row);
+        let n = if row.flags.contains(RowFlags::WRAPPED) {
+            cells.len()
+        } else {
+            let mut n = row.len();
+            while n > 0 && cells[n - 1].is_empty() {
+                n -= 1;
+            }
+            n.max(usize::from(row.flags.intersects(RowFlags::PROMPT_ROWS)))
+        };
+        (n, n > 0 && cells[n - 1].is_spacer_head())
     }
 
     /// 本页带超链接的格子数。
@@ -983,8 +1013,49 @@ mod tests {
         assert_eq!(p.capacity_bytes()[0], used + rows);
         assert_eq!(
             p.bytes(),
-            used + rows + p.styles.heap_bytes() + p.side.bytes()
+            used + rows + p.styles.accounted_bytes() + p.side.capacity_bytes()
         );
+    }
+
+    /// 从 pool 拿回来重用的页（`reset` 以后样式表清空、缩小，旁表释放）和新页写同样的内容，记的账一样：
+    /// 不然 scrollback 留多少行要看 pool 里有没有页。账也不低于实际占的内存。
+    #[test]
+    fn a_reused_page_counts_like_a_new_one() {
+        let style = |i: u8| Style {
+            fg: Color::indexed(i),
+            ..Style::default()
+        };
+        // 登记 `styles` 种样式，3 行里每行前 `marks` 格带组合字符。
+        let fill = |p: &mut Page, styles: u8, marks: usize| {
+            for i in 0..styles {
+                p.intern_style(&style(i));
+            }
+            for _ in 0..3 {
+                let y = p.push_blank_row();
+                let mut r = p.row_mut(y);
+                for x in 0..marks {
+                    r.set(x, Cell::new('e', Wide::Narrow, 0));
+                    r.append_grapheme(x, '\u{301}');
+                }
+            }
+        };
+        for n in [0, 3, 31, 32, 33, 56, 57, 100, 200] {
+            let mut reused = Page::new(80, 3, 1);
+            fill(&mut reused, 200, 80);
+            let grown = reused.styles.capacity_bytes();
+            reused.reset(2);
+            assert!(
+                reused.styles.capacity_bytes() * 4 < grown,
+                "clear keeps the memory"
+            );
+            fill(&mut reused, n, n as usize % 7);
+            let mut fresh = Page::new(80, 3, 3);
+            fill(&mut fresh, n, n as usize % 7);
+            assert_eq!(reused.bytes(), fresh.bytes(), "{n} styles");
+            for p in [&reused, &fresh] {
+                assert!(p.bytes() >= p.capacity_bytes().iter().sum(), "{n} styles");
+            }
+        }
     }
 
     #[test]
@@ -1068,7 +1139,14 @@ mod tests {
         for (col, s) in [(1, family), (3, flag)] {
             assert!(s.chars().all(|c| r.append_grapheme(col, c)));
         }
-        assert_eq!(p.side.bytes(), 32 + 32 + flag.len());
+        let heap = |p: &Page| {
+            p.side
+                .graphemes
+                .values()
+                .map(Extra::heap_bytes)
+                .sum::<usize>()
+        };
+        assert_eq!((p.side.graphemes.len(), heap(&p)), (2, flag.len()));
         let mut r = p.row_mut(i);
         r.shift_right(0, 8, 2, Cell::BLANK);
         assert_eq!(
@@ -1091,7 +1169,7 @@ mod tests {
         let mut r = p.row_mut(i);
         r.set(0, Cell::new('a', Wide::Narrow, 0));
         r.set(2, Cell::new('b', Wide::Narrow, 0));
-        assert_eq!(p.side.bytes(), 0);
+        assert!(p.side.graphemes.is_empty());
         p.check();
     }
 

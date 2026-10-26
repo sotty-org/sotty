@@ -81,6 +81,17 @@ const WIDES: [Wide; 4] = [Wide::Narrow, Wide::Wide, Wide::SpacerTail, Wide::Spac
 impl Cell {
     pub(crate) const BLANK: Cell = Cell(0);
 
+    /// 按位原样取出、放回（压缩历史页用，见 `page/packed.rs`）。
+    #[inline]
+    pub(crate) const fn bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_bits(bits: u64) -> Cell {
+        Cell(bits)
+    }
+
     #[inline]
     pub(crate) const fn new(c: char, wide: Wide, style: u16) -> Cell {
         Cell(c as u64 | (wide as u64) << WIDE_SHIFT | (style as u64) << STYLE_SHIFT)

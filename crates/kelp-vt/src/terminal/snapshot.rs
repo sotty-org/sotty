@@ -4,6 +4,7 @@
 //! 行在页内交换、整屏滚动时 DIRTY 位跟着行走，所以不用另外换算坐标。
 
 use std::num::NonZeroU32;
+use std::ops::ControlFlow;
 
 use kelp_core::{
     Cell as SnapCell, CellExtra, CellFlags, Color, CursorSnapshot, HitInfo, Hyperlink, HyperlinkId,
@@ -57,11 +58,13 @@ impl Terminal {
                 }
             }
         } else {
-            // 回看历史：整份重写（M2 再做增量）。
+            // 回看历史：整份重写（M2 再做增量）。视口里压着的页先解开：回看时一般要连着画好几帧。
             let total = screen.pages.history() + rows as usize;
             let start = total - rows as usize - offset.min(screen.pages.history());
+            screen.pages.unpack(start..start + rows as usize);
             for (y, (page, row)) in screen
                 .pages
+                .resident()
                 .rows_from(start)
                 .take(rows as usize)
                 .enumerate()
@@ -97,28 +100,26 @@ impl Terminal {
         let screen = self.st.screen();
         let history = screen.pages.history();
         let offset = self.st.viewport_offset();
-        let Some((page, row)) = screen
-            .pages
-            .rows_from(history - offset + point.row as usize)
-            .next()
-        else {
-            return HitInfo::default();
-        };
         let col = point.col as usize;
-        if col >= page.cols() as usize {
+        let mut found = None;
+        screen
+            .pages
+            .scan_rows(history - offset + point.row as usize, |page, row| {
+                if col < page.cols() as usize {
+                    let cell = page.cells(row)[col];
+                    found = Some((cell, cell.has_link().then(|| page.link(row, col)).flatten()));
+                }
+                ControlFlow::Break(())
+            });
+        let Some((cell, link)) = found else {
             return HitInfo::default();
-        }
-        let cell = page.cells(row)[col];
-        let hyperlink = if cell.has_link() {
-            page.link(row, col).and_then(|id| {
-                Some(Hyperlink {
-                    id: HyperlinkId(NonZeroU32::new(id)?),
-                    uri: self.st.links.uri(id)?,
-                })
-            })
-        } else {
-            None
         };
+        let hyperlink = link.and_then(|id| {
+            Some(Hyperlink {
+                id: HyperlinkId(NonZeroU32::new(id)?),
+                uri: self.st.links.uri(id)?,
+            })
+        });
         let zone = self.st.semantic_seen.then(|| match cell.semantic() {
             Semantic::Prompt => SemanticZone::Prompt,
             Semantic::Input => SemanticZone::Input,
@@ -139,14 +140,16 @@ impl Terminal {
         let (cols, rows) = (self.st.cols, self.st.rows);
         snap.reset(cols, rows);
         let screen = self.st.screen();
-        for (y, (page, row)) in screen
-            .pages
-            .rows_from(start)
-            .take(rows as usize)
-            .enumerate()
-        {
+        let mut y = 0;
+        // 压着的页解进临时页读，不改页的状态：这个快照只给测试和诊断用。
+        screen.pages.scan_rows(start, |page, row| {
+            if y == rows as usize {
+                return ControlFlow::Break(());
+            }
             write_row(page, row, &mut snap.rows[y]);
-        }
+            y += 1;
+            ControlFlow::Continue(())
+        });
         snap.sync_held = false;
         snap.images = self.images();
         self.write_meta(snap);
@@ -173,15 +176,24 @@ impl Terminal {
                 &mut out,
             );
         }
-        for (y, (page, row)) in pages
-            .rows_from(history - offset)
+        // 只有带 placeholder 的行要读格子，先看行标志，压着的页没有这种行就不解。
+        let start = history - offset;
+        let marked = pages
+            .rows_meta_from(start)
             .take(st.rows as usize)
-            .enumerate()
-        {
-            if !row.flags.contains(RowFlags::PLACEHOLDER) {
-                continue;
-            }
-            self.placeholder_row(page, row, y as i32, &mut out);
+            .any(|row| row.flags.contains(RowFlags::PLACEHOLDER));
+        if marked {
+            let mut y = 0;
+            pages.scan_rows(start, |page, row| {
+                if y == st.rows as i32 {
+                    return ControlFlow::Break(());
+                }
+                if row.flags.contains(RowFlags::PLACEHOLDER) {
+                    self.placeholder_row(page, row, y, &mut out);
+                }
+                y += 1;
+                ControlFlow::Continue(())
+            });
         }
         out.sort_by_key(|p| (p.layer, p.z));
         out

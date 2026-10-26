@@ -29,6 +29,12 @@ fn faults() -> usize {
 
 #[test]
 fn reflow_reuses_the_pages_it_frees() {
+    // 全压模式（开 invariants、设 KELP_VT_COMPRESS_ALL）下历史页都压着，不占格子数组，重排时几乎没有
+    // 刚释放的可以直接复用（实测 0 次），这个模式下测的东西不成立。
+    if cfg!(feature = "invariants") && std::env::var_os("KELP_VT_COMPRESS_ALL").is_some() {
+        eprintln!("全压模式下跳过");
+        return;
+    }
     let limit = 10 << 20;
     let mut t = Terminal::new(TermConfig {
         size: size(80),
