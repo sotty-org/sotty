@@ -1,3 +1,5 @@
+use kelp_render::Reserve;
+
 use super::*;
 
 impl Session {
@@ -98,18 +100,25 @@ impl Session {
         ))
     }
 
-    /// 拖侧栏、侧栏滑动期间 chrome 层要预留的宽度（逻辑 pt，`Renderer::set_chrome_rect_reserving`），
-    /// 别的时候是 0。drawable 开始时就按这段时间里 canvas 最宽的时候分配，中途只挪位置、不
-    /// configure（kelp-render.md §7.8）：
+    /// chrome 层要怎么预留（`Renderer::set_chrome_rect_reserving`）。拖 tab 时盖住整个 view：被拖的
+    /// tab 离开 tab 栏以后长成小窗，画在 view 的任何地方（[`crate::tabdrag::TabDrag::drawn`]）。
+    /// 一过拖动阈值就盖住（换成 view 大小的 drawable 头两帧慢，那时画面还和原来一样），松手、Esc
+    /// 以后变形退完才放开（之后渲染器再留 1 s 才缩）。
+    /// 拖侧栏、侧栏滑动期间预留宽度（逻辑 pt），别的时候不预留。drawable 开始时就按这段时间里
+    /// canvas 最宽的时候分配，中途只挪位置、不 configure（kelp-render.md §7.8）：
     /// - 滑动：侧栏只平移，宽度不变；开关和加号走到折叠时的位置就停住。canvas 是三者的并集，
     ///   侧栏整条滑出窗口时最宽；
     /// - 拖动：侧栏最宽能拖到 `sidebar_limit`；拖到待收起再松手时，按按下时的宽度滑走，两者取大的。
-    pub(super) fn chrome_reserve(&self, win: WindowId) -> f32 {
+    pub(super) fn chrome_reserve(&self, win: WindowId) -> Reserve {
         let Some(ws) = self.windows.get(win) else {
-            return 0.0;
+            return Reserve::None;
         };
+        // 变形退没退完看上一帧（这一帧的 tab_slide 还没算）。
+        if ws.dragged_tab().is_some() || ws.tab_slide.morph().is_some() {
+            return Reserve::View;
+        }
         let Some(w) = ws.view.as_ref().filter(|w| w.chrome.sidebar.is_some()) else {
-            return 0.0;
+            return Reserve::None;
         };
         // 宽 `width` 的侧栏整条滑出窗口时的 canvas 宽度
         let slid_out = |width: f32| {
@@ -125,9 +134,13 @@ impl Session {
             tabbar::canvas(&tabbar::layout_for(&hidden, 0, 0.0)).w
         };
         match &ws.sidebar_drag {
-            Some(drag) => slid_out(drag.start().width).max(chrome::sidebar_limit(&w.chrome_input)),
-            None if ws.sidebar_anim.is_some() => slid_out(w.chrome_input.sidebar_width),
-            None => 0.0,
+            Some(drag) => Reserve::Width(
+                slid_out(drag.start().width).max(chrome::sidebar_limit(&w.chrome_input)),
+            ),
+            None if ws.sidebar_anim.is_some() => {
+                Reserve::Width(slid_out(w.chrome_input.sidebar_width))
+            }
+            None => Reserve::None,
         }
     }
 
@@ -170,18 +183,32 @@ impl Session {
                 let t = drag.progress(&ws.tab_layout(w), view);
                 (drag.from(), t, t > 0.0 && drag.growing(now))
             });
-            // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建模型：
-            // 模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
+            let (group_ids, tab_groups) = slide_groups(w, &ids);
+            // 让位、收起、换组时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建
+            // 模型：模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
             let drawn = self.windows.get_mut(win).map(|ws| {
+                let groups = crate::tab_slide::Groups {
+                    ids: &group_ids,
+                    headers: &key.groups,
+                    tabs: &tab_groups,
+                };
                 ws.tab_slide.frame(
                     arrangement,
                     &ids,
+                    groups,
                     &layout,
                     dragging.map(|(from, t, _)| (from, t)),
                     animate,
                     now,
                 )
             });
+            // 变形退完了：缩略图不再画。
+            if let Some(ws) = self.windows.get_mut(win)
+                && ws.tab_slide.morph().is_none()
+                && let Some(w) = ws.view.as_mut()
+            {
+                w.morph_image = None;
+            }
             let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
             let mut sliding = false;
             if let (Some(drawn), Some(model)) = (drawn, model)
@@ -797,4 +824,29 @@ pub(super) fn needs_another_frame(outcome: FrameOutcome) -> bool {
 /// 限制组合字符叠加，过长截断。
 pub(super) fn display_uri(uri: &str, max_chars: usize) -> String {
     crate::sanitize::clean(uri, max_chars)
+}
+
+/// 给 [`crate::tab_slide::Groups`] 用的分组标识：各组一个（分组方式和组一起算），`ids` 里每个
+/// tab 一个（它所在的组；上一帧以后新开的还没分到组，给 0）。不分组时都是空的。
+fn slide_groups(w: &View, ids: &[TabId]) -> (Vec<u64>, Vec<u64>) {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let Some((by, groups)) = w.groups.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    let group_ids: Vec<u64> = groups
+        .iter()
+        .map(|g| hasher.hash_one((by, &g.key)))
+        .collect();
+    let tab_groups = ids
+        .iter()
+        .map(|id| {
+            groups
+                .iter()
+                .zip(&group_ids)
+                .find(|(g, _)| g.tabs.contains(id))
+                .map_or(0, |(_, &g)| g)
+        })
+        .collect();
+    (group_ids, tab_groups)
 }

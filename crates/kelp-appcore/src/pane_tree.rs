@@ -542,6 +542,32 @@ pub enum CloseOutcome {
     NotFound,
 }
 
+/// 平铺的分屏（会话恢复存的就是它）：按前序排，split 后面先是 a 那一半，再是 b 那一半。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Flat<L> {
+    Split { axis: Axis, ratio: f32 },
+    Leaf(L),
+}
+
+/// `items` 正好还原成一棵树：项数不多不少，每个 split 后面两半都在，叶子不深于 [`MAX_DEPTH`]
+/// 层，比例在 0 和 1 之间（不含）。不递归，项数再多也不会把栈用完。
+pub fn flat_is_tree<L>(items: &[Flat<L>]) -> bool {
+    // 还在等的位置，各在第几层。
+    let mut open = vec![0];
+    for item in items {
+        let Some(depth) = open.pop() else {
+            return false;
+        };
+        if let Flat::Split { ratio, .. } = item {
+            if depth >= MAX_DEPTH || !(*ratio > 0.0 && *ratio < 1.0) {
+                return false;
+            }
+            open.extend([depth + 1, depth + 1]);
+        }
+    }
+    open.is_empty()
+}
+
 /// 一个 tab 的 pane 树。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneTree {
@@ -561,6 +587,71 @@ impl PaneTree {
 
     pub fn focused(&self) -> PaneId {
         self.focused
+    }
+
+    /// 平铺成 [`Flat`]（会话恢复）。
+    pub fn flatten(&self) -> Vec<Flat<PaneId>> {
+        fn walk(node: &Node, out: &mut Vec<Flat<PaneId>>) {
+            match node {
+                Node::Leaf(id) => out.push(Flat::Leaf(*id)),
+                Node::Split { axis, ratio, a, b } => {
+                    out.push(Flat::Split {
+                        axis: *axis,
+                        ratio: *ratio,
+                    });
+                    walk(a, out);
+                    walk(b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    /// 从 [`PaneTree::flatten`] 的结果还原。`focused` 不在树里时焦点给第一个 pane；只有一个
+    /// pane 时不放大。还原不成一棵树（[`flat_is_tree`]）、有重复的 pane 时是 None。
+    pub fn from_flat(
+        items: &[Flat<PaneId>],
+        focused: Option<PaneId>,
+        zoomed: bool,
+    ) -> Option<Self> {
+        if !flat_is_tree(items) {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        // 倒着走：碰到 split 时栈顶是 a 那一半，下面是 b 那一半。
+        let mut built: Vec<Node> = Vec::new();
+        for item in items.iter().rev() {
+            match item {
+                Flat::Leaf(id) => {
+                    if !seen.insert(*id) {
+                        return None;
+                    }
+                    built.push(Node::Leaf(*id));
+                }
+                Flat::Split { axis, ratio } => {
+                    let a = Box::new(built.pop()?);
+                    let b = Box::new(built.pop()?);
+                    built.push(Node::Split {
+                        axis: *axis,
+                        ratio: *ratio,
+                        a,
+                        b,
+                    });
+                }
+            }
+        }
+        let root = built.pop()?;
+        let focused = focused
+            .filter(|id| seen.contains(id))
+            .unwrap_or_else(|| root.first_leaf());
+        let single = matches!(root, Node::Leaf(_));
+        Some(PaneTree {
+            root,
+            focused,
+            zoomed: zoomed && !single,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -990,6 +1081,38 @@ fn find_leaf(node: &mut Node, id: PaneId) -> Option<&mut Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 平铺再还原：焦点不在树里时给第一个 pane；只有一个 pane 时不放大；还原不成树、pane 重复
+    /// 时是 None。
+    #[test]
+    fn flat_trees_restore_with_fallbacks() {
+        let mut ids = PaneIds::default();
+        let (a, b, stranger) = (ids.alloc(), ids.alloc(), ids.alloc());
+        let split = Flat::Split {
+            axis: Axis::TopBottom,
+            ratio: 0.3,
+        };
+        let items = [split.clone(), Flat::Leaf(a), Flat::Leaf(b)];
+        let tree = PaneTree::from_flat(&items, Some(b), true).unwrap();
+        assert_eq!(tree.flatten(), items);
+        assert_eq!((tree.focused(), tree.zoomed()), (b, true));
+        assert_eq!(
+            PaneTree::from_flat(&items, Some(stranger), false)
+                .unwrap()
+                .focused(),
+            a
+        );
+        let single = PaneTree::from_flat(&[Flat::Leaf(a)], Some(a), true).unwrap();
+        assert!(!single.zoomed());
+        assert_eq!(
+            PaneTree::from_flat(&[split.clone(), Flat::Leaf(a), Flat::Leaf(a)], None, false),
+            None
+        );
+        assert_eq!(
+            PaneTree::from_flat(&[split, Flat::Leaf(a)], None, false),
+            None
+        );
+    }
 
     /// 800x600 点、2x、分隔线 1 pt、最小 90x60 点
     fn params() -> LayoutParams {

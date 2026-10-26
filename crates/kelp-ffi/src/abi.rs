@@ -236,6 +236,7 @@ pub const EFFECT_FIND_SHOW: u32 = 35;
 pub const EFFECT_FIND_HIDE: u32 = 36;
 pub const EFFECT_FIND_STATUS: u32 = 37;
 pub const EFFECT_FIND_FRAME: u32 = 38;
+pub const EFFECT_RESTORABLE_CHANGED: u32 = 39;
 
 pub const FIND_SEARCHING: u32 = 1;
 pub const FIND_CAPPED: u32 = 2;
@@ -253,6 +254,10 @@ pub const DROP_HIDE_IMAGE: u32 = 2;
 pub const TERMINATE_NOW: u8 = 0;
 pub const TERMINATE_CANCEL: u8 = 1;
 pub const TERMINATE_LATER: u8 = 2;
+
+pub const RESTORE_SYSTEM: u8 = 0;
+pub const RESTORE_NEVER: u8 = 1;
+pub const RESTORE_ALWAYS: u8 = 2;
 
 pub const ANSWER_CANCEL: u8 = 0;
 pub const ANSWER_CONFIRM: u8 = 1;
@@ -771,6 +776,7 @@ pub(crate) mod tests {
             c("KELP_EFFECT_FIND_HIDE", EFFECT_FIND_HIDE),
             c("KELP_EFFECT_FIND_STATUS", EFFECT_FIND_STATUS),
             c("KELP_EFFECT_FIND_FRAME", EFFECT_FIND_FRAME),
+            c("KELP_EFFECT_RESTORABLE_CHANGED", EFFECT_RESTORABLE_CHANGED),
             c("KELP_FIND_SEARCHING", FIND_SEARCHING),
             c("KELP_FIND_CAPPED", FIND_CAPPED),
             c("KELP_FIND_TOO_LONG", FIND_TOO_LONG),
@@ -784,6 +790,9 @@ pub(crate) mod tests {
             b("KELP_TERMINATE_NOW", TERMINATE_NOW),
             b("KELP_TERMINATE_CANCEL", TERMINATE_CANCEL),
             b("KELP_TERMINATE_LATER", TERMINATE_LATER),
+            b("KELP_RESTORE_SYSTEM", RESTORE_SYSTEM),
+            b("KELP_RESTORE_NEVER", RESTORE_NEVER),
+            b("KELP_RESTORE_ALWAYS", RESTORE_ALWAYS),
             b("KELP_ANSWER_CANCEL", ANSWER_CANCEL),
             b("KELP_ANSWER_CONFIRM", ANSWER_CONFIRM),
             b("KELP_COMMAND_DONE", COMMAND_DONE),

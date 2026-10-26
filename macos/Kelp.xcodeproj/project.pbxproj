@@ -23,6 +23,7 @@
 		AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CF1FC0C160A931D7F098BEF /* MenuBar.swift */; };
 		AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867345697B895C1C5B5B35CD /* PaneDrag.swift */; };
 		10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49371BFBB91F2DCC5A6A95CE /* Runtime.swift */; };
+		5FA0474BE1EB873255A3E3AD /* SessionRestore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 312615F33A0FCE4E7699D470 /* SessionRestore.swift */; };
 		5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D690A99DC220880362E2842 /* SettingsImportPage.swift */; };
 		453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */; };
 		84BB038D3B0D80FC86FDB5D9 /* SettingsPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */; };
@@ -49,6 +50,7 @@
 		32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468883915BBA8FCD3928492A /* KeyTranslationTests.swift */; };
 		75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E374D24044F5972C63DA5BE /* MenuBarTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
+		1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40DE33C576EBA53390163975 /* SessionRestoreTests.swift */; };
 		2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */; };
 		3DF35E6B15932AB1C61DCAA1 /* SettingsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32F325974CD40A4CF613189 /* SettingsUITests.swift */; };
 		67CD9B10445AF82E26427022 /* TabAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */; };
@@ -123,6 +125,7 @@
 		5CF1FC0C160A931D7F098BEF /* MenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar.swift; sourceTree = "<group>"; };
 		867345697B895C1C5B5B35CD /* PaneDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneDrag.swift; sourceTree = "<group>"; };
 		49371BFBB91F2DCC5A6A95CE /* Runtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime.swift; sourceTree = "<group>"; };
+		312615F33A0FCE4E7699D470 /* SessionRestore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestore.swift; sourceTree = "<group>"; };
 		7D690A99DC220880362E2842 /* SettingsImportPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsImportPage.swift; sourceTree = "<group>"; };
 		DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsModel.swift; sourceTree = "<group>"; };
 		5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPages.swift; sourceTree = "<group>"; };
@@ -149,6 +152,7 @@
 		468883915BBA8FCD3928492A /* KeyTranslationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslationTests.swift; sourceTree = "<group>"; };
 		4E374D24044F5972C63DA5BE /* MenuBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
+		40DE33C576EBA53390163975 /* SessionRestoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestoreTests.swift; sourceTree = "<group>"; };
 		90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTests.swift; sourceTree = "<group>"; };
 		D32F325974CD40A4CF613189 /* SettingsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsUITests.swift; sourceTree = "<group>"; };
 		EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabAccessibilityTests.swift; sourceTree = "<group>"; };
@@ -245,6 +249,7 @@
 				5CF1FC0C160A931D7F098BEF /* MenuBar.swift */,
 				867345697B895C1C5B5B35CD /* PaneDrag.swift */,
 				49371BFBB91F2DCC5A6A95CE /* Runtime.swift */,
+				312615F33A0FCE4E7699D470 /* SessionRestore.swift */,
 				7D690A99DC220880362E2842 /* SettingsImportPage.swift */,
 				DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */,
 				5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */,
@@ -288,6 +293,7 @@
 				468883915BBA8FCD3928492A /* KeyTranslationTests.swift */,
 				4E374D24044F5972C63DA5BE /* MenuBarTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
+				40DE33C576EBA53390163975 /* SessionRestoreTests.swift */,
 				90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */,
 				D32F325974CD40A4CF613189 /* SettingsUITests.swift */,
 				EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */,
@@ -497,6 +503,7 @@
 				AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */,
 				AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */,
 				10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */,
+				5FA0474BE1EB873255A3E3AD /* SessionRestore.swift in Sources */,
 				5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */,
 				453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */,
 				84BB038D3B0D80FC86FDB5D9 /* SettingsPages.swift in Sources */,
@@ -530,6 +537,7 @@
 				32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */,
 				75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
+				1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */,
 				2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */,
 				3DF35E6B15932AB1C61DCAA1 /* SettingsUITests.swift in Sources */,
 				67CD9B10445AF82E26427022 /* TabAccessibilityTests.swift in Sources */,

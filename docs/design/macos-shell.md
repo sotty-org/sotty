@@ -758,6 +758,7 @@ typedef struct {
 | 帧 | `REQUEST_FRAME` | — | 无（必须处理） |
 | 窗口 | `SET_TITLE`、`SET_MIN_SIZE`、`TOGGLE_FULLSCREEN`、`SET_APPEARANCE`、`SET_BACKGROUND`、`TITLEBAR_PRESS`、`CLOSE_WINDOW`、`NEW_WINDOW`（预留） | 字符串、尺寸、明暗、颜色 | — |
 | tab（窗口效果） | `TABS_CHANGED`、`BEGIN_TAB_DRAG`、`BEGIN_PANE_DRAG`、`BEGIN_INLINE_EDIT`、`END_INLINE_EDIT` | tab 列表快照（JSON，播报和点通知用），每次派发前比一次、没变不发；拖出 tab 条的 tab、按下抓手的 pane（开系统拖动会话）；就地改名的输入框。见本节末的"回到 Drawn" | 拖动、改名做不了 |
+| 会话恢复（窗口效果，ABI 24） | `RESTORABLE_CHANGED` | 无：调 `invalidateRestorableState()`，存什么在编码时向 Rust 要。见 `session-restore.md` §8 | 恢复的是旧的状态 |
 | 查找（窗口效果，ABI 23） | `FIND_SHOW`、`FIND_HIDE`、`FIND_STATUS`、`FIND_FRAME` | 查询串、Match Case、要不要聚焦；计数；查找栏所在的区域。见 `find.md` §4 | 查找做不了 |
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
 | 提示框（排队） | `SHOW_DIALOG`、`DISMISS_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |
@@ -1536,10 +1537,10 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     7. 拖回自己的 tab 条上方，让出一格、画虚线框，松开挪到那里。拖出以后按 Esc：图像不滑回去，tab 回到原位，窗口切回它。
     8. 侧栏模式：往网格里拖、往上拖出 view，变形一样；分组的侧栏里也一样。
     9. 拖动期间 CPU 和掉帧：拖着来回晃 5 s，看是不是比以前明显卡。
+    2–4 里同时看：缩略图画好以后，变着形的 tab 里缩略图慢慢显出来，标题在前一半淡掉，下面有一圈阴影；缩略图还没好时变成标题图。阴影深浅【待验证】：拖出那一刻系统的拖动图像接手时会不会闪一下。
     10. 缩略图晚到时怎么长大（先用 `scripts/macos-dev.sh` 编 Debug）：退出 Kelp，用 `KELP_FAKE_THUMB_DELAY_MS=300 scripts/macos-dev.sh --run` 启动，拖出一个 tab：先挂标题条，约 0.3 s 后在 0.2 s 里长成缩略图，开头快、后面慢；指针在图像里的位置不变（抓在 tab 左边的，指针一直在图像左边）；长的过程中拖着走、停着不动都照样长。再用 `KELP_FAKE_THUMB_DELAY_MS=300 KELP_DRAG_IMAGE_SNAP=1 scripts/macos-dev.sh --run` 启动，同样拖：标题条一下子换成缩略图。两种哪个好，你来选，选了以后另一种删掉。
     11. 长的过程中拖到别的窗口的 tab 条上（图像藏起来）、再拖出来：出来时是当时该有的大小，不先闪一下旧的大小。
     12. 不加延迟（照常启动）拖出 tab：接手那一刻图像和窗口里画的小窗重合，不跳；带 `KELP_DRAG_IMAGE_LOG=1` 启动时，stderr 里每帧间隔约 8 ms，从标题条的大小单调长到缩略图的大小。
-    【待接】缩略图在变形中淡入、阴影、变形画出 tab 条以外（要 kelp-render 的贴图和"chrome 层盖住整个 view"）合进来之前，变形只在 tab 条里看得到，2、3、4 的"变大"要等那时再看。
   - 拖动图像：拖出 tab 条以后，指针下面挂的是这个 tab 内容的缩略图（圆角、有边，长边约 200 pt），颜色和窗口里一样，不偏红、不偏蓝；指针在缩略图里的位置和它抓在 tab 上的位置比例一样。拖出那一下不顿：满屏中文时、刚启动后第一次拖时都看（用 release 构建）。
   - 藏起图像：拖回任何一个窗口的 tab 条上方，缩略图消失，换成 tab 条里跟着指针走的 tab；离开 tab 条（到终端区上、到窗口外面），缩略图回来，位置还在指针下面同一处，不跳。
   - 中途换图（Rust 不等图，拖出时几乎总是先挂标题条：kelp-d9 实测 release 108 次里 108 次靠补发，补发在拖出后 7–25 ms 到，满屏中文见过 86 ms）：刚启动 Kelp 就拖出一个 tab，先挂的可能是标题条，随后换成缩略图。换的时候只变大小，指针在图像里的位置不变（抓在 tab 左边的，指针还在缩略图左边）。换图那一刻指针正在某个 tab 条上（图像藏着）：图像不露出来；离开 tab 条以后出现的是缩略图，不是标题条；直接拖出窗口外面也是缩略图。拖着不动等图换上也一样（换图在拖动时照样送到，这一条同时验证拖动循环里 Kelp 的定时器照常跑）。

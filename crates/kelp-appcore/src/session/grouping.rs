@@ -71,7 +71,15 @@ impl Session {
         else {
             return;
         };
+        // 松在自己所在的收起的组的标题上（拖出窗口又拖回来）：已经在这个组里，不挪。
+        if matches!(drop, Drop::Header(_)) && group.tabs.contains(&tab) {
+            return;
+        }
         let order: Vec<TabId> = ws.tabs.iter().collect();
+        // 系统拖动到一半，tab 自己关掉了（shell 退出）：不挪，也不给它记覆盖。
+        let Some(from) = order.iter().position(|&t| t == tab) else {
+            return;
+        };
         let shown: Vec<TabId> = ws
             .shown_members(v, drop.group())
             .into_iter()
@@ -83,10 +91,9 @@ impl Session {
             .copied()
             .filter(|&t| t != tab && order.contains(&t))
             .collect();
-        let from = order.iter().position(|&t| t == tab);
         let to = group_drag::anchor(drop, &shown, &all)
             .and_then(|anchor| group_drag::order_index(&order, tab, anchor));
-        if let (Some(from), Some(to)) = (from, to) {
+        if let Some(to) = to {
             ws.tabs.move_tab(from, to);
         }
         let mut wanted = Vec::new();
@@ -308,16 +315,115 @@ impl WindowState {
     /// 分组的侧栏里栏内拖动时现在松手会落在哪（§6），按没有空位的布局找。不分组、没在拖、指针
     /// 在侧栏外面（松开就是取消）时为 None。
     pub(super) fn group_drop(&self, v: &View, drag: &TabDrag) -> Option<Drop> {
-        let (by, groups) = v.groups.as_ref()?;
         let rows = sidebar_rows(v, &self.tabs)?;
         let layout = self.tab_layout(v);
         let lead = drag.lead(&layout)?;
-        let collapsed = |g: usize| {
+        let collapsed = |g: usize| self.group_collapsed(v, g);
+        group_drag::target(
+            &layout,
+            &rows,
+            collapsed,
+            Some(drag.from()),
+            lead + tabbar::ROW_HEIGHT / 2.0,
+        )
+    }
+
+    /// 第 `g` 个组收起着（按上一帧排好的组）。
+    fn group_collapsed(&self, v: &View, g: usize) -> bool {
+        v.groups.as_ref().is_some_and(|(by, groups)| {
             groups
                 .get(g)
                 .is_some_and(|group| v.collapsed.contains(&(*by, group.key.clone())))
+        })
+    }
+
+    /// 系统拖动经过分组侧栏时侧栏上的行：从这个窗口拖出去的 tab（`torn`）原位收起，不算一行；
+    /// 窗口里只有它一个时它画淡留在原位（[`WindowState::opening`]），照样算。不分组时为 None。
+    fn rows_without(&self, v: &View, torn: Option<usize>) -> Option<Vec<tabbar::Row>> {
+        let mut rows = sidebar_rows(v, &self.tabs)?;
+        if self.opening(torn, None).out.is_some() {
+            rows.retain(|&r| Some(r) != torn.map(tabbar::Row::Tab));
+        }
+        Some(rows)
+    }
+
+    /// 系统拖动经过分组侧栏、指针在 `at`（逻辑 pt）时松手会落在哪（§6）：按没有空位的行找，拖的
+    /// 东西不在这些行里，指针越过一行的中线就算越过了它。窗口里只有拖出去的那个 tab 时它还占着
+    /// 一行，跳过这一行，和栏里拖它一样。不分组、侧栏折叠着、指针不在侧栏上时为 None。
+    pub(super) fn group_drop_at(
+        &self,
+        v: &View,
+        torn: Option<usize>,
+        at: (f32, f32),
+    ) -> Option<Drop> {
+        let rows = self.rows_without(v, torn)?;
+        let scroll = tab_scroll(v, &self.tabs);
+        let layout = tabbar::layout_for_rows(&v.chrome, Some(&rows), self.tabs.len(), scroll);
+        if layout.collapsed || !chrome::contains(layout.bar, at.0, at.1) {
+            return None;
+        }
+        let collapsed = |g: usize| self.group_collapsed(v, g);
+        group_drag::target(&layout, &rows, collapsed, torn, at.1)
+    }
+
+    /// 系统拖动经过时的落点（[`DropMark::Group`]）。
+    pub(super) fn group_mark(&self) -> Option<Drop> {
+        match self.drop_hint?.mark {
+            DropMark::Group(drop) => Some(drop),
+            _ => None,
+        }
+    }
+
+    /// 系统拖动时分组侧栏的样子（§6）：拖出去的 tab 原位收起（[`WindowState::rows_without`]），
+    /// 经过时在落点让出一行空位；落在收起的组的标题上时不让。`torn` 见 [`Session::torn_tab`]。
+    /// 不分组、没有拖出去的 tab 也没有东西经过时为 None，照普通布局画。
+    pub(super) fn grouped_opening(&self, v: &View, torn: Option<usize>) -> Option<GroupedOpening> {
+        let drop = self.group_mark();
+        if torn.is_none() && drop.is_none() {
+            return None;
+        }
+        let rows = self.rows_without(v, torn)?;
+        let count = self.tabs.len();
+        let scroll = tab_scroll(v, &self.tabs);
+        // 空位用多出来的一行（下标 `count`），排完再拿掉；拖的东西跟着指针画，和空位一样大。
+        let gap = count;
+        let lone = torn.is_some() && self.opening(torn, None).out.is_none();
+        let moved = match drop {
+            Some(drop @ Drop::Row { .. }) if !lone => {
+                Some(group_drag::moved_rows(&rows, gap, drop))
+            }
+            _ => None,
         };
-        group_drag::target(&layout, &rows, collapsed, drag.from(), lead)
+        let mut layout = match &moved {
+            Some(moved) => tabbar::layout_for_rows(&v.chrome, Some(moved), count + 1, scroll),
+            None => tabbar::layout_for_rows(&v.chrome, Some(&rows), count, scroll),
+        };
+        let slot = match (drop, &moved) {
+            (Some(Drop::Row { .. }), Some(_)) => layout.tabs.get(gap).map(|t| t.tab),
+            // 只有它一个：不另让空位，框画在它自己那一格。
+            (Some(Drop::Row { .. }), None) => torn.and_then(|t| layout.tabs.get(t)).map(|t| t.tab),
+            _ => None,
+        };
+        let size = match (slot, drop) {
+            (Some(slot), _) => Some((slot.w, slot.h)),
+            (None, Some(_)) => {
+                let mut sized = rows.clone();
+                sized.push(tabbar::Row::Tab(gap));
+                let l = tabbar::layout_for_rows(&v.chrome, Some(&sized), count + 1, scroll);
+                l.tabs.get(gap).map(|t| (t.tab.w, t.tab.h))
+            }
+            (None, None) => None,
+        };
+        let place = moved
+            .as_deref()
+            .and_then(|m| m.iter().position(|&r| r == tabbar::Row::Tab(gap)));
+        layout.tabs.truncate(count);
+        Some(GroupedOpening {
+            layout,
+            slot,
+            size,
+            place,
+        })
     }
 
     /// 分组的侧栏里拖动中的样子：被拖的那一行挪到落点（它占的位置就是空位），被拖的 tab 跟着
@@ -371,6 +477,19 @@ impl WindowState {
             None => self.tabs.after(tab),
         }
     }
+}
+
+/// 系统拖动时分组侧栏的样子（[`WindowState::grouped_opening`]）。
+pub(super) struct GroupedOpening {
+    /// 要画的布局：拖出去的 tab 收起，空位在落点。
+    pub layout: tabbar::Layout,
+    /// 空位（落脚点的虚线框）。落在收起的组上、没在经过时没有。
+    pub slot: Option<Rect>,
+    /// 跟着指针画的被拖的东西多大：和空位一样，没有空位时是一行 tab 的大小。没有东西经过时没有。
+    pub size: Option<(f32, f32)>,
+    /// 空位在第几行，排法变了就滑（[`crate::tab_slide::Arrangement::gap`]）。没有空位时没有：
+    /// 落在收起的组的标题上时行不动，不用滑。
+    pub place: Option<usize>,
 }
 
 /// 分组的侧栏里拖动中的样子（[`WindowState::grouped_drag`]）。

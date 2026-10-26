@@ -120,6 +120,7 @@ impl Session {
             frame_wanted: Cell::new(false),
             layers_wanted: Cell::new(Layers::default()),
             chrome_rect: Rect::default(),
+            morph_image: None,
             chrome_drawn: None,
             painted: [0; 2],
             held: Vec::new(),
@@ -160,10 +161,14 @@ impl Session {
         if self.core_factory.is_none() {
             warn!("no terminal backend available, tabs will not run a shell");
         }
-        // 第一个 tab 开在第一个窗口里；之后建的窗口自己开（`fill_new_window`）。
-        match self.windows.first_id() {
-            Some(win) => self.open_tab(win),
-            None => warn!("started with no window, no tab opened"),
+        // 已经建好的窗口（通常只有一个，恢复时可能有几个）在这里开 tab；之后建的窗口在第一次
+        // 定下网格时自己开（`fill_new_window`）。
+        let windows = self.windows.ids();
+        if windows.is_empty() {
+            warn!("started with no window, no tab opened");
+        }
+        for win in windows {
+            self.fill_new_window(win);
         }
         self.started = true;
     }
@@ -375,9 +380,10 @@ impl Session {
         self.sync_opacity();
     }
 
-    /// 新窗口第一次定下网格、还没有 tab：按 seed 开一个 tab，或者把 seed 里的 tab 挪过来。
+    /// 新窗口第一次定下网格、还没有 tab（[`Session::start`] 时已经建好的窗口在 start 时）：
+    /// 有恢复数据就按它开 tab；否则按 seed 开一个 tab，或者把 seed 里的 tab 挪过来。
     /// 没有 seed（前端自己开的窗口、seed 已经过期）、那个 tab 已经关了或者已经不在登记时的窗口
-    /// 里时，开一个工作目录在主目录的 tab。
+    /// 里、恢复的 tab 一个也没开出来时，开一个工作目录在主目录的 tab。
     pub(super) fn fill_new_window(&mut self, win: WindowId) {
         let Some(ws) = self.windows.get_mut(win) else {
             return;
@@ -391,6 +397,16 @@ impl Session {
         if !ws.tabs.is_empty() {
             return;
         }
+        if let Some(saved) = ws.restore.take()
+            && self.open_restored(win, saved)
+        {
+            let seed = self.windows.get_mut(win).and_then(|ws| ws.seed.take());
+            self.seed_gone(seed);
+            return;
+        }
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
+        };
         match ws.seed.take() {
             Some(Seed::Tab { tab, from }) if self.windows.of_tab(tab) == Some(from) => {
                 self.move_tab(tab, win, 0);

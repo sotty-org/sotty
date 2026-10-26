@@ -19,6 +19,7 @@ impl Session {
                 let layout = ws.arranged_tab_layout(w, None);
                 (from, layout.tabs.get(from).map(|t| t.tab))
             }),
+            morph_image: w.morph_image.is_some(),
             torn: self.torn_tab(ws),
             drop: ws.drop_gap().zip(ws.drop_hint.map(|h| h.at)),
             sliding: ws.tab_slide.moving().then_some(now),
@@ -187,12 +188,17 @@ impl Session {
     }
 
     /// 系统拖动经过 tab 条时跟着指针画的被拖的东西（kelp.h 的 `KELP_DROP_HIDE_IMAGE`）：tab 照它在
-    /// tab 栏上的样子，pane 画成带它的标题的 tab；和空位一样大，中心在指针上。
+    /// tab 栏上的样子，pane 画成带它的标题的 tab；和空位一样大（分组的侧栏上落在收起的组标题上时
+    /// 没有空位，是一行 tab 的大小），中心在指针上。
     fn floating_tab(&self, ws: &WindowState) -> Option<(TabItem, Rect)> {
         let hint = ws
             .drop_hint
-            .filter(|h| matches!(h.mark, DropMark::Gap(_)))?;
-        let slot = ws.tab_drop_slot(self.torn_tab(ws))?;
+            .filter(|h| matches!(h.mark, DropMark::Gap(_) | DropMark::Group(_)))?;
+        let torn = self.torn_tab(ws);
+        let size = match ws.view.as_ref().and_then(|v| ws.grouped_opening(v, torn)) {
+            Some(grouped) => grouped.size?,
+            None => ws.tab_drop_slot(torn).map(|slot| (slot.w, slot.h))?,
+        };
         let now = Instant::now();
         let item = match self.system_drag?.item {
             Dragged::Tab(tab) => self.tab_item(tab, now),
@@ -208,7 +214,7 @@ impl Session {
             }
         };
         let (x, y) = hint.at;
-        let rect = Rect::new(x - slot.w / 2.0, y - slot.h / 2.0, slot.w, slot.h);
+        let rect = Rect::new(x - size.0 / 2.0, y - size.1 / 2.0, size.0, size.1);
         Some((item, rect))
     }
 
@@ -238,10 +244,15 @@ impl Session {
             active: ws.tabs.active_index(),
             hovered: ws.view.as_ref().and_then(|w| w.tab_hover),
             dragging: ws.dragged_tab(),
-            morph: ws
-                .tab_slide
-                .morph()
-                .map(|(index, t)| tabbar::Morph { index, t }),
+            morph: ws.tab_slide.morph().map(|(index, t)| tabbar::Morph {
+                index,
+                t,
+                image: ws.view.as_ref().and_then(|w| w.morph_image.clone()),
+                backdrop: ws.view.as_ref().map_or(Default::default(), |w| {
+                    let bg = w.renderer.theme().terminal.bg;
+                    kelp_render::ui::Rgba::rgb(bg.r, bg.g, bg.b)
+                }),
+            }),
             drop_slot: ws.tab_drop_slot(torn),
             faded: torn.filter(|_| opening.out.is_none()),
             hidden: opening.out,
@@ -251,9 +262,10 @@ impl Session {
                 .renaming_tab()
                 .and_then(|tab| ws.tabs.iter().position(|t| t == tab)),
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
-            // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的。
+            // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的：组标题按滑动
+            // 这一帧的样子画，带淡入淡出的不透明度，正在淡出的也在里面。
             sliding: ws.tab_slide.moving(),
-            groups: self.group_headers(ws, now),
+            groups: ws.tab_slide.headers(),
         }
     }
 
@@ -268,14 +280,16 @@ impl Session {
                 .as_ref()
                 .is_some_and(|w| w.collapsed.contains(&(*by, key.clone())))
         };
-        // 拖着的 tab 落在哪个收起的组上（§6）。
-        let target = ws
+        // 拖着的 tab、系统拖动经过的东西落在哪个收起的组上（§6）。
+        let drop = ws
             .view
             .as_ref()
-            .and_then(|w| match ws.group_drop(w, &ws.reordering()?)? {
-                Drop::Header(g) => Some(g),
-                Drop::Row { .. } => None,
-            });
+            .and_then(|w| ws.group_drop(w, &ws.reordering()?))
+            .or_else(|| ws.group_mark());
+        let target = match drop {
+            Some(Drop::Header(g)) => Some(g),
+            _ => None,
+        };
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let titles = crate::groups::titles(groups, home.as_deref());
         groups
@@ -295,12 +309,14 @@ impl Session {
                     count: tabs.len(),
                     collapsed,
                     attention: group.key == GroupKey::NeedsAttention,
+                    folder: matches!(group.key, GroupKey::Folder(_)),
                     status: collapsed
                         .then(|| {
                             TabStatus::summary(tabs.iter().map(|&t| self.tab_shown(t, now).status))
                         })
                         .flatten(),
                     drop_target: target == Some(g),
+                    fade: 1.0,
                 }
             })
             .collect()

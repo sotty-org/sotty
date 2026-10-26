@@ -68,6 +68,8 @@ pub struct SpawnOptions {
     pub env: Vec<(String, String)>,
     /// PTY 线程算进这里，退出前等它们收完尸（[`crate::session::Session::shutdown`]）。
     pub ptys: pty_io::PtyTracker,
+    /// 沿用的对外编号（会话恢复，调用方已经查过格式和有没有被占用）；None 时新生成一个。
+    pub pane_id: Option<String>,
 }
 
 pub struct Pane {
@@ -145,7 +147,7 @@ impl Pane {
     ) -> io::Result<Self> {
         // 和内核用同一个夹过的尺寸（`term_config` 也夹了），PTY 的行列数才和屏幕一致。
         let size = size.clamped();
-        let pane_id = random_uuid();
+        let pane_id = options.pane_id.unwrap_or_else(random_uuid);
         let token = random_hex();
 
         let ptys = options.ptys;
@@ -896,7 +898,7 @@ fn random_bytes() -> [u8; 16] {
 }
 
 /// RFC 4122 v4 UUID，小写带连字符。
-fn random_uuid() -> String {
+pub(crate) fn random_uuid() -> String {
     let mut b = random_bytes();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;

@@ -802,6 +802,12 @@ mod tests {
         d.moved(700.0, H + 0.01);
         let just_out = d.drawn(&l, VIEW, now).tab;
         assert!((just_out.x - clamped.x).abs() < 0.5, "{just_out:?}");
+        // 半路上：夹住的位置（400）按进度往指针那边（650）松开，再和图像按进度插值。
+        d.moved(700.0, H + TEAR / 2.0);
+        let t = 0.875;
+        let loosened = 400.0 + (650.0 - 400.0) * t;
+        let x = loosened + (650.0 - loosened) * t;
+        assert!((d.drawn(&l, VIEW, now).tab.x - x).abs() < 0.01, "{x}");
         d.moved(700.0, H + TEAR);
         assert_eq!(
             d.drawn(&l, VIEW, now).tab.x,
@@ -952,6 +958,15 @@ mod tests {
             0.0,
             "no tabs"
         );
+        // 收起、藏起来的 tab 没有大小，不算头尾：不管它的矩形摆在哪，放得下时都不滚。
+        let mut hidden = row();
+        let last = hidden.tabs.len() - 1;
+        let far = hidden.area.x + hidden.area.w + 1000.0;
+        hidden.tabs[last].tab = Rect::new(far, 0.0, 0.0, H);
+        let hi = hidden.area.x + hidden.area.w;
+        assert_eq!(edge_speed(&hidden, hi - 1.0, 16.0), 0.0, "a folded tab");
+        hidden.tabs[last].tab = Rect::new(-1000.0, 0.0, 0.0, H);
+        assert_eq!(edge_speed(&hidden, 1.0, 16.0), 0.0);
         // 竖排：头部里往前滚；滚到头、滚到底时那一头不滚（不再要帧）。
         let side = Rect::new(0.0, 0.0, 220.0, 300.0);
         let col = tabbar::layout_vertical(side, H, 0.0, 30, 100.0);
