@@ -373,13 +373,18 @@ impl Session {
     }
 
     /// 缩略图的后台任务画完了：是正在系统拖动的那个、源窗口还在，就补发 DRAG_IMAGE（拖出时还没画好，
-    /// BEGIN_*_DRAG 没带图）。还在窗口里拖的留着，拖出时跟着 BEGIN_*_DRAG 发。
+    /// BEGIN_*_DRAG 没带图）。还在窗口里拖的留着，拖出时跟着 BEGIN_*_DRAG 发；拖的是 tab 的话，
+    /// 它变形的终点从这时起长到缩略图的大小（[`crate::tabdrag::TabDrag::thumb_ready`]）。
     pub(super) fn thumbnail_arrived(
         &mut self,
         job: u64,
         thumb: Option<crate::thumbnail::Thumbnail>,
     ) {
-        if let Some(item) = self.thumbs.arrived(job, thumb)
+        let arrived = self.thumbs.arrived(job, thumb);
+        if let Some(Dragged::Tab(tab)) = arrived {
+            self.tab_thumb_ready(tab);
+        }
+        if let Some(item) = arrived
             && let Some(drag) = self.system_drag.filter(|d| d.item == item)
             && self.is_window(drag.source)
             && let Some(thumb) = self.thumbs.take(item)
@@ -396,6 +401,25 @@ impl Session {
                 .push_window(drag.source, WindowEffect::DragImage { kind, id, thumb });
         }
         self.sync_thumbnail();
+    }
+
+    /// 窗口里正拖着的 `tab` 的缩略图画好了：记下它的大小（逻辑 pt，像素除以窗口的 scale），拖动
+    /// 图像从这时起长过去，要一帧。
+    fn tab_thumb_ready(&mut self, tab: TabId) {
+        let Some(thumb) = self.thumbs.ready(Dragged::Tab(tab)) else {
+            return;
+        };
+        let (width, height) = (thumb.width, thumb.height);
+        let now = Instant::now();
+        let win = self.windows.iter_mut().find_map(|ws| {
+            let scale = ws.view.as_ref()?.scale as f32;
+            let (drag, _) = ws.tab_drag.as_mut().filter(|(_, id)| *id == tab)?;
+            drag.thumb_ready((width as f32 / scale, height as f32 / scale), now);
+            Some(ws.id)
+        });
+        if let Some(win) = win {
+            self.redraw(win);
+        }
     }
 
     /// 画 `item` 的缩略图要的东西：拖 pane 是这个 pane，拖 tab 是 tab 里的所有 pane，按 `win` 现在的
@@ -548,13 +572,12 @@ impl Session {
             return false;
         };
         let layout = ws.tab_layout(w);
-        let (true, Some(rect), Some(tab)) = (
-            drag.torn(&layout, w.renderer.window_rect()),
-            drag.follow_rect(&layout),
-            ws.tabs.get(drag.from()),
-        ) else {
+        let view = w.renderer.window_rect();
+        let (true, Some(tab)) = (drag.torn(&layout, view), ws.tabs.get(drag.from())) else {
             return false;
         };
+        // 拖出的这一刻它已经变成了拖动图像：会话从 Rust 画着的最后一个样子接手。
+        let rect = drag.drawn(&layout, view, Instant::now()).tab;
         ws.tab_drag = None;
         ws.pressed_close = None;
         ws.edge_scroll = None;

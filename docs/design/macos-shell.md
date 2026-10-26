@@ -813,7 +813,7 @@ Swift 调进 Rust 的其他入口：
 **第 2 步：拖动**（ABI 19；Rust 是 kelp-d9 的 dev/kelp-step2，Swift 是 kelp-e2 的 dev/kelp-step2-swift，两支一起合。阶段 A 让出一格、源 tab 收起，不改 ABI；阶段 B1 改成 ABI 20：落点交给 Rust、tab 和 pane 能分屏进 pane、缩略图，Rust 是 dev/kelp-drag-b1，Swift 是 dev/kelp-drag-b1-swift）。规则以 `kelp.h` 的"tab 和 pane 的拖放"一节为准：
 
 - 源窗口：
-  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，或者沿 tab 条的方向越过 view 的边超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的也是）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
+  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 48 pt，或者沿 tab 条的方向越过 view 的边超过 48 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`。离开 tab 条的这一段里 Rust 把 tab 画成一点点变大的小窗，拖出时它已经是拖动图像的大小；Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），图像的 frame 就是效果里的 rect（ABI 25），pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的也是）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
   - pane 从顶边中间的抓手（三个点，看得到两个以上 pane 时 Rust 画）开始拖（ABI 21，阶段 B1c）。在抓手上按下、拖过 4 pt 时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_PANE_DRAG`，Swift 用这次 leftMouseDragged 开会话（`PaneDrag.swift` 的 `beginPaneDrag`）。之后同一个 tab 里重排、拖到自己或别的窗口的 tab 条上都是这一个会话，源窗口自己的 view 也是目标；Esc 由会话取消。会话取消、松在不收的地方时图像不滑回起点，和 tab 一样：pane 本来就没动，Rust 当场画出原样。
   - 拖动图像（`DragImage`）：效果里带了缩略图（`thumb`，RGBA8、不透明、sRGB，和窗口 layer 同一个颜色空间）时拷成 CGImage，按 backingScale 换成 pt，裁圆角、描边；`thumb` 是 NULL（还没画好、GPU 丢了；Rust 不为它等）时先用标题图。锚点（kelp-10 定）：指针落在图像里的比例位置和它在被拖的 tab 里的一样，pane 是顶边中间（抓手的位置），缩略图、标题图、中途换图都按这一条，换图只变大小、不跳开（规则写在 `Drop.swift`）。开了会话就把拖的是什么、图像和锚点、会话本身记在源窗口（`dragItem`、`dragImage`、`dragSession`），会话结束时清掉。
   - 中途换图（`DRAG_IMAGE`，ABI 20 里补的效果 34）：缩略图画好了 Rust 在某次 `kelp_app_tick` 里发给源窗口，kind、id 对不上正在拖的、会话已经结束时不管。源窗口换掉记下的图像，再用 `NSDraggingSession.enumerateDraggingItems` 换会话那层的图像（目标改的图像离开时换回的是这一层）。哪个窗口正藏着图像时只记成待换，等那个窗口放回图像或者指针离开它时再换（`flushSessionImage`），免得改了会话那层把藏着的图露出来【待验证：真会话里目标层盖着时改会话层会不会露出来】。
@@ -1524,11 +1524,21 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 一边跑 `while :; do date; sleep 0.2; done`，一边拖 tab 条空白处移动窗口、拖侧栏边缘：输出照常刷新。
   - 背景模糊：配置里 `window.background_opacity = 0.8`、`window.background_blur = true`：终端区和 tab 条、侧栏一起透明、模糊，看不出接缝；没有 Liquid Glass 的胶囊或玻璃侧栏。
 - 拖 tab 和 pane（回到 Drawn 第 2 步，dev/kelp-step2-swift；阶段 A 的让出一格和收起，dev/kelp-drag-a 和 dev/kelp-drag-a-swift；阶段 B1 的分屏落点、藏起图像和缩略图，dev/kelp-drag-b1 和 dev/kelp-drag-b1-swift）。开两个窗口（⌘N），左边的开 3 个 tab：
-  - 拖出手感：按住第二个 tab 往右拖，它先在 tab 条里跟着指针走、别的 tab 滑开让位；再往下拖，离开 tab 条超过约 24 pt 时变成系统的拖动图像：图像出现在指针下面，不跳；原位的 tab 收起，邻居滑过来补上，窗口切到右边的 tab（拖的是最后一个时切到左边的）。拖回自己的 tab 条上方，让出一格、画虚线框，松开挪到那里。拖到一半按 Esc：图像不滑回去，tab 回到原位，窗口切回它。侧栏在左时往右拖出侧栏，一样。
+  - 拖出手感（ABI 25，边拉边变成小窗）：
+    1. 按住第二个 tab 左右拖：照旧排序，别的 tab 滑开让位；被拖的 tab 也会上下跟着指针，但不变形。
+    2. 往下拖出 tab 条：tab 一边跟着走，一边慢慢变大、变成小窗的样子。离开 tab 条约 48 pt 时正好是拖动图像的大小，系统拖动接手的那一刻位置和大小都不跳；原位的空位合上，邻居滑过来补上，窗口切到右边的 tab（拖的是最后一个时切到左边的）。
+    3. 拉到一半往回推：小窗变回 tab，回到 tab 条里能照旧排序。
+    4. 拉到一半松手：tab 滑回原位，变形一起退回去，不停在半空。
+    5. 拉到一半按 Esc：和 4 一样。
+    6. 在 tab 条的两端附近往外拖：离开 tab 条那一下 tab 不横跳。
+    7. 拖回自己的 tab 条上方，让出一格、画虚线框，松开挪到那里。拖出以后按 Esc：图像不滑回去，tab 回到原位，窗口切回它。
+    8. 侧栏模式：往网格里拖、往上拖出 view，变形一样；分组的侧栏里也一样。
+    9. 拖动期间 CPU 和掉帧：拖着来回晃 5 s，看是不是比以前明显卡。
+    【待接】缩略图在变形中淡入、阴影、变形画出 tab 条以外（要 kelp-render 的贴图和"chrome 层盖住整个 view"）合进来之前，变形只在 tab 条里看得到，2、3、4 的"变大"要等那时再看。
   - 拖动图像：拖出 tab 条以后，指针下面挂的是这个 tab 内容的缩略图（圆角、有边，长边约 200 pt），颜色和窗口里一样，不偏红、不偏蓝；指针在缩略图里的位置和它抓在 tab 上的位置比例一样。拖出那一下不顿：满屏中文时、刚启动后第一次拖时都看（用 release 构建）。
   - 藏起图像：拖回任何一个窗口的 tab 条上方，缩略图消失，换成 tab 条里跟着指针走的 tab；离开 tab 条（到终端区上、到窗口外面），缩略图回来，位置还在指针下面同一处，不跳。
   - 中途换图（Rust 不等图，拖出时几乎总是先挂标题条：kelp-d9 实测 release 108 次里 108 次靠补发，补发在拖出后 7–25 ms 到，满屏中文见过 86 ms）：刚启动 Kelp 就拖出一个 tab，先挂的可能是标题条，随后换成缩略图。换的时候只变大小，指针在图像里的位置不变（抓在 tab 左边的，指针还在缩略图左边）。换图那一刻指针正在某个 tab 条上（图像藏着）：图像不露出来；离开 tab 条以后出现的是缩略图，不是标题条；直接拖出窗口外面也是缩略图。拖着不动等图换上也一样（换图在拖动时照样送到，这一条同时验证拖动循环里 Kelp 的定时器照常跑）。
-  - 拖出窗口边：侧栏放左边，按住侧栏第一个 tab 往上拖出窗口上边约 24 pt 以外：变成拖动图像，松在桌面上开成新窗口。tab 条在上方时，按住第一个 tab 往左拖出窗口左边、按住最后一个往右拖出右边，一样。在窗口里面越过列表的两头不算。
+  - 拖出窗口边：侧栏放左边，按住侧栏第一个 tab 往上拖出窗口上边约 48 pt 以外：变成拖动图像，松在桌面上开成新窗口。tab 条在上方时，按住第一个 tab 往左拖出窗口左边、按住最后一个往右拖出右边，一样。在窗口里面越过列表的两头不算。
   - 让出一格：拖到另一个窗口的 tab 条上方，指针经过各格时空位跟着移，邻居滑开；松开以后 tab 落在空位上，成为那个窗口的活动 tab，原窗口少一个。
   - 自动滚动：另一个窗口开 20 个 tab 让 tab 条放不下，拖着 tab 停在它的 tab 条一端约 24 pt 以内：tab 条自己滚，越靠近端点越快，离开端点区就停；松开插在滚到的地方。
   - tab 分屏进 pane：拖到另一个窗口的终端区上，离指针最近的那一边铺一层半透明的强调色、带圆角边框，表示松手后新内容占的那一半；指针移向别的边，预览跟着换边，没有中间区。松开：tab 的内容分屏进去，tab 本身没了，原窗口少一个 tab。拖回原窗口自己的终端区（这时显示的是相邻的 tab）：一样收，分进相邻的 tab。原窗口只有被拖的这一个 tab 时，它自己的终端区上不收。

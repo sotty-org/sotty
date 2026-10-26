@@ -3,6 +3,8 @@
 //!
 //! 做法：记下每个 tab 上一帧画在哪。排法（[`Arrangement`]）变了的那一帧，记下画的位置和新位置
 //! 的差，之后每帧把差按剩下的比例加回去。滚动、resize、侧栏滑动不改排法，直接跟上，不滑。
+//! 拖出 tab 栏时变了形的 tab（[`crate::tabdrag::TabDrag::progress`]）松手、取消时一起退回 tab 的
+//! 样子：大小跟着矩形滑回去，变形的进度同样按剩下的比例退到 0。
 //! 这里只管画；点击照旧按终点的布局算。放完就不再要帧。
 
 use std::time::{Duration, Instant};
@@ -24,6 +26,9 @@ pub struct Arrangement {
     pub out: Option<TabId>,
     /// 系统拖动经过时让出的空位（[`crate::tabdrag::Opening::gap`]）。
     pub gap: Option<usize>,
+    /// 从这个窗口拖出去、交给系统拖动会话的 tab（原位收起的、画淡的都算）：它已经变成了拖动
+    /// 图像，不从画着的地方滑回去，直接画在终点。
+    pub torn: Option<TabId>,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +37,10 @@ pub struct TabSlide {
     /// 上一帧每个 tab 画在哪，加号画在哪。
     drawn: Vec<(TabId, Rect)>,
     plus: Option<Rect>,
+    /// 上一帧变着形的 tab 和进度。
+    drawn_morph: Option<(TabId, f32)>,
+    /// 这一帧变着形的 tab（下标）和进度（[`TabSlide::morph`]）。
+    morph: Option<(usize, f32)>,
     moving: Option<Moving>,
 }
 
@@ -41,25 +50,29 @@ struct Moving {
     /// 每个 tab 起点减终点（x、y、宽、高）。上一帧没画过的 tab（刚挪进来的）没有，直接画在终点。
     offsets: Vec<(TabId, [f32; 4])>,
     plus: [f32; 4],
+    /// 退回 tab 的样子的那个 tab 和起始进度。
+    morph: Option<(TabId, f32)>,
 }
 
 impl TabSlide {
     /// 这一帧画的布局。`target` 是终点，`ids` 依次是它的 tab；`pinned` 是跟着指针走的 tab，
-    /// 不滑。`animate` 为 false（减弱动态效果）时直接画终点。
+    /// 不滑，`morph` 是它变形的进度。`animate` 为 false（减弱动态效果）时直接画终点。
     pub fn frame(
         &mut self,
         arrangement: Arrangement,
         ids: &[TabId],
         target: &Layout,
-        pinned: Option<usize>,
+        pinned: Option<(usize, f32)>,
         animate: bool,
         now: Instant,
     ) -> Layout {
+        let pinned_id = pinned.and_then(|(i, _)| ids.get(i));
         if arrangement != self.arrangement {
             self.arrangement = arrangement;
             let offsets: Vec<_> = ids
                 .iter()
                 .zip(&target.tabs)
+                .filter(|(id, _)| Some(**id) != arrangement.torn)
                 .filter_map(|(id, t)| {
                     let (_, from) = self.drawn.iter().find(|(d, _)| d == id)?;
                     Some((*id, diff(*from, t.tab)))
@@ -67,18 +80,24 @@ impl TabSlide {
                 .filter(|(_, off)| *off != [0.0; 4])
                 .collect();
             let plus = self.plus.map_or([0.0; 4], |p| diff(p, target.plus));
+            let morph = self.drawn_morph.filter(|(id, t)| {
+                *t > 0.0 && Some(*id) != arrangement.torn && Some(id) != pinned_id
+            });
             // 排法变了、画的位置却没变（挪走的 tab 本来就收起着）：不滑，不要帧。
-            let still = offsets.is_empty() && plus == [0.0; 4];
+            let still = offsets.is_empty() && plus == [0.0; 4] && morph.is_none();
             self.moving = (!still).then_some(Moving {
                 start: now,
                 offsets,
                 plus,
+                morph,
             });
         }
         if !animate {
             self.moving = None;
         }
         let mut out = target.clone();
+        self.morph = pinned;
+        let pinned = pinned.map(|(i, _)| i);
         if let Some(m) = &self.moving {
             let t = now.saturating_duration_since(m.start).as_secs_f32() / DURATION.as_secs_f32();
             if t >= 1.0 {
@@ -94,6 +113,11 @@ impl TabSlide {
                     }
                 }
                 out.plus = add(out.plus, m.plus, left);
+                if let Some((id, t)) = m.morph
+                    && self.morph.is_none()
+                {
+                    self.morph = ids.iter().position(|i| *i == id).map(|i| (i, t * left));
+                }
                 // 横排的露出区到加号为止：加号还在往回滑时，最后一个 tab 不能先被裁掉。
                 if !out.vertical {
                     let end = (out.plus.x).min(out.bar.x + out.bar.w);
@@ -105,7 +129,14 @@ impl TabSlide {
         self.drawn
             .extend(ids.iter().zip(&out.tabs).map(|(id, t)| (*id, t.tab)));
         self.plus = Some(out.plus);
+        self.drawn_morph = self.morph.and_then(|(i, t)| Some((*ids.get(i)?, t)));
         out
+    }
+
+    /// 这一帧变着形的 tab（下标）和进度：跟着指针的那个，或者正退回 tab 的样子的那个。没有时
+    /// 都照常画。
+    pub fn morph(&self) -> Option<(usize, f32)> {
+        self.morph
     }
 
     /// 还在滑：画完这一帧还要下一帧。
@@ -267,13 +298,68 @@ mod tests {
         );
         assert_eq!(back.tabs[0].tab.x, x, "starts where it was drawn");
 
-        let pinned = s.frame(at(0), &id, &gap(0), Some(0), true, t0 + DURATION * 3);
+        let pinned = s.frame(at(0), &id, &gap(0), Some((0, 0.0)), true, t0 + DURATION * 3);
         assert_eq!(
             pinned.tabs[0],
             gap(0).tabs[0],
             "the pinned tab is not offset"
         );
         assert_ne!(pinned.tabs[1], gap(0).tabs[1]);
+    }
+
+    /// 拖出 tab 栏变了形的 tab 松手、取消时退回去：矩形（连大小）滑回原位，变形的进度按剩下的
+    /// 比例退到 0，放完不再变形。交给了系统拖动的 tab 不滑，直接画在终点。
+    #[test]
+    fn a_morphed_tab_shrinks_back_unless_it_was_torn() {
+        let id = ids(3);
+        let t0 = Instant::now();
+        let base = row(3);
+        let reorder = Arrangement {
+            reorder: Some((id[1], 1)),
+            ..Default::default()
+        };
+        // 被拖的第 1 个变形到一半，画成 200×120。
+        let image = Rect::new(150.0, 100.0, 200.0, 120.0);
+        let mut dragged = base.clone();
+        dragged.tabs[1] = tab_rects(image);
+        let mut s = TabSlide::default();
+        s.frame(reorder, &id, &dragged, Some((1, 0.5)), true, t0);
+        assert_eq!(s.morph(), Some((1, 0.5)));
+
+        let done = Arrangement::default();
+        let start = s.frame(done, &id, &base, None, true, t0);
+        assert_eq!(start.tabs[1].tab, image, "starts where it was drawn");
+        assert_eq!(s.morph(), Some((1, 0.5)));
+        let half = s.frame(done, &id, &base, None, true, t0 + DURATION / 2);
+        let left = 1.0 - crate::sidebar_anim::ease_out(0.5);
+        assert_eq!(s.morph(), Some((1, 0.5 * left)));
+        let w = half.tabs[1].tab.w;
+        assert!(w > 100.0 && w < 200.0, "{w}");
+        assert_eq!(s.frame(done, &id, &base, None, true, t0 + DURATION), base);
+        assert_eq!(s.morph(), None);
+        assert!(!s.moving());
+
+        // 拖出去了：它已经是拖动图像，原位直接收起；后面的 tab 照旧滑过来。
+        let mut s = TabSlide::default();
+        s.frame(reorder, &id, &dragged, Some((1, 1.0)), true, t0);
+        let torn = Arrangement {
+            out: Some(id[1]),
+            torn: Some(id[1]),
+            ..Default::default()
+        };
+        let collapsed = open_up(
+            &row(2),
+            Opening {
+                count: 3,
+                out: Some(1),
+                gap: None,
+            },
+        );
+        let first = s.frame(torn, &id, &collapsed, None, true, t0);
+        assert_eq!(first.tabs[1], collapsed.tabs[1]);
+        assert_eq!(s.morph(), None);
+        assert_eq!(first.tabs[2].tab.x, 200.0, "the next one slides over");
+        assert!(s.moving());
     }
 
     /// 减弱动态效果：直接画终点。排法不变时滚动、resize 直接跟上。

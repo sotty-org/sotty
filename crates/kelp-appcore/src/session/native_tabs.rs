@@ -238,6 +238,10 @@ impl Session {
             active: ws.tabs.active_index(),
             hovered: ws.view.as_ref().and_then(|w| w.tab_hover),
             dragging: ws.dragged_tab(),
+            morph: ws
+                .tab_slide
+                .morph()
+                .map(|(index, t)| tabbar::Morph { index, t }),
             drop_slot: ws.tab_drop_slot(torn),
             faded: torn.filter(|_| opening.out.is_none()),
             hidden: opening.out,

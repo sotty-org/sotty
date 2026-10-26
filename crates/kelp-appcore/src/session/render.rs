@@ -163,7 +163,13 @@ impl Session {
                 .iter()
                 .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
             let animate = !self.reduce_motion;
-            let dragging = ws.dragged_tab();
+            // 跟着指针的 tab 和它变形的进度；缩略图刚画好、拖动图像还在长时要下一帧。
+            let now = Instant::now();
+            let view = w.renderer.window_rect();
+            let dragging = ws.reordering().map(|drag| {
+                let t = drag.progress(&ws.tab_layout(w), view);
+                (drag.from(), t, t > 0.0 && drag.growing(now))
+            });
             // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建模型：
             // 模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
             let drawn = self.windows.get_mut(win).map(|ws| {
@@ -171,9 +177,9 @@ impl Session {
                     arrangement,
                     &ids,
                     &layout,
-                    dragging,
+                    dragging.map(|(from, t, _)| (from, t)),
                     animate,
-                    Instant::now(),
+                    now,
                 )
             });
             let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
@@ -186,7 +192,7 @@ impl Session {
                 w.tab_bar = Some(key);
                 sliding = model.sliding;
             }
-            if sliding {
+            if sliding || dragging.is_some_and(|(_, _, growing)| growing) {
                 self.redraw(win);
             }
             if moved {

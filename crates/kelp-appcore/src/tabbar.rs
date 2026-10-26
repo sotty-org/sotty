@@ -208,6 +208,9 @@ pub struct TabBarModel {
     pub hovered: Option<Hit>,
     /// 正在拖动的 tab（`tabdrag`）：最后画，盖在让位的 tab 上面。
     pub dragging: Option<usize>,
+    /// 变着形的 tab（[`crate::tab_slide::TabSlide::morph`]）：拖动中跟着指针的那个，或者松手、
+    /// 取消后正退回去的那个。画在露出区外面，盖在所有 tab 上面（[`draw_morph`]）。
+    pub morph: Option<Morph>,
     /// 松手会落到的那一格（栏里排序时是没让位时的 tab 矩形，系统拖动经过时是让出的空位），画一个
     /// 虚线框。
     pub drop_slot: Option<Rect>,
@@ -230,6 +233,14 @@ pub struct TabBarModel {
     pub sliding: bool,
     /// 侧栏分组时各组的标题，和 `Layout::headers` 一一对应；不分组时是空的。
     pub groups: Vec<GroupHeader>,
+}
+
+/// 变着形的 tab（[`TabBarModel::morph`]）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Morph {
+    pub index: usize,
+    /// 0 是 tab，1 是拖动图像（[`crate::tabdrag::TabDrag::progress`]）。
+    pub t: f32,
 }
 
 /// tab 标题的字重，换成 NSFontWeight 的值给就地改名的输入框：活动 tab 是 Medium（0.23），
@@ -1085,7 +1096,8 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     let shown = |i: usize| layout.tabs[i].tab.w > 0.0 && layout.tabs[i].tab.h > 0.0;
     let order = (0..count)
         .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden && shown(i))
-        .chain(model.dragging.filter(|&i| i < count));
+        .chain(model.dragging.filter(|&i| i < count))
+        .filter(|&i| model.morph.is_none_or(|m| m.index != i));
     for (g, (header, &rect)) in model.groups.iter().zip(&layout.headers).enumerate() {
         let lit = header.drop_target || model.hovered == Some(Hit::Header(g));
         draw_header(ui, layout, header, rect, lit, colors);
@@ -1112,6 +1124,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 && !active
                 && i + 1 != model.active
                 && i + 1 < model.tabs.len(),
+            bare: false,
         };
         draw_tab(ui, layout, &model.tabs[i], &layout.tabs[i], look, colors);
     }
@@ -1125,6 +1138,58 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         draw_tab(ui, layout, item, &tab_rects(*rect), look, colors);
     }
     ui.pop_clip();
+    // 变着形的 tab 会长出 tab 栏，不裁在露出区里。
+    if let Some(m) = model.morph.filter(|m| m.index < count) {
+        let i = m.index;
+        draw_morph(
+            ui,
+            layout,
+            &model.tabs[i],
+            &layout.tabs[i],
+            m.t,
+            i == model.active,
+            colors,
+        );
+    }
+}
+
+/// 变着形的 tab：在 tab 栏里（`t` 为 0）和平时画的 tab 一样；`t` 越大，底色越接近铺满整个矩形，
+/// 到 1 时就是拖动图像（标题图）那一块。被拖的 tab 按下时就切成了活动 tab，松手退回去时也还是，
+/// 底色用活动 tab 的颜色。
+fn draw_morph(
+    ui: &mut UiList,
+    layout: &Layout,
+    item: &TabItem,
+    rects: &TabRects,
+    t: f32,
+    active: bool,
+    colors: &UiColors,
+) {
+    let t = t.clamp(0.0, 1.0);
+    let r = rects.tab;
+    let inset = tab_background(layout, r);
+    let lerp = |a: f32, b: f32| a + (b - a) * t;
+    let bg = Rect::new(
+        lerp(inset.x, r.x),
+        lerp(inset.y, r.y),
+        lerp(inset.w, r.w),
+        lerp(inset.h, r.h),
+    );
+    ui.rect(
+        bg,
+        RectStyle {
+            fill: Some(colors.tab_active_bg),
+            border: None,
+            radius: TAB_RADIUS,
+        },
+    );
+    let look = Look {
+        active,
+        title: true,
+        bare: true,
+        ..Look::default()
+    };
+    draw_tab(ui, layout, item, rects, look, colors);
 }
 
 /// 一个 tab 怎么画（[`draw_tab`]）。
@@ -1139,6 +1204,8 @@ struct Look {
     title: bool,
     /// 右边画一条竖线和下一个 tab 隔开。
     separator: bool,
+    /// 不画底色（底色另外画过了，[`draw_morph`]）。
+    bare: bool,
 }
 
 /// 画一个 tab：底色、标题，右边那一格画状态图标或者 ×。
@@ -1154,7 +1221,7 @@ fn draw_tab(
     let bg = tab_background(layout, t);
     // 滑动中（[`crate::tab_slide`]）tab 可能比平时窄，里面的东西不画出格子。
     ui.push_clip(t);
-    if look.active || look.hovered {
+    if (look.active || look.hovered) && !look.bare {
         let fill = if look.active {
             colors.tab_active_bg
         } else {
@@ -2042,6 +2109,7 @@ mod tests {
             active: 1,
             hovered,
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -2170,6 +2238,7 @@ mod tests {
             active: 1,
             hovered: None,
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -2291,6 +2360,7 @@ mod tests {
             active: 0,
             hovered: None,
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -2431,6 +2501,7 @@ mod tests {
             active: 0,
             hovered: Some(Hit::Header(2)),
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -2680,6 +2751,7 @@ mod tests {
             active: 0,
             hovered: None,
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -2834,13 +2906,14 @@ mod tests {
         let mut drag = TabDrag::press(&l, 1, t1.x + t1.w / 2.0, H / 2.0);
         drag.moved(l.tabs[3].tab.x + 10.0, H / 2.0);
         assert_eq!(drag.drop_slot(&l), Some(3));
-        let arranged = drag.arrange(&l);
+        let arranged = drag.arrange(&l, Rect::new(0.0, 0.0, w, 400.0), std::time::Instant::now());
         let slot = l.tabs[3].tab;
         let mut model = TabBarModel {
             tabs: vec![item("one"), item("two"), item("three"), item("four")],
             active: 1,
             hovered: None,
             dragging: Some(1),
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -2917,6 +2990,109 @@ mod tests {
         }
     }
 
+    /// 离屏画变着形的 tab：长出 tab 栏的部分照样画出来（不裁在露出区里）；进度到 1 时底色铺满整个
+    /// 矩形，0 时和平时一样留着 tab 底色的边距。
+    #[test]
+    fn a_morphing_tab_draws_past_the_bar_offscreen() {
+        crate::test_util::with_deadline(
+            "a_morphing_tab_draws_past_the_bar_offscreen_body",
+            crate::test_util::GPU_DEADLINE,
+            a_morphing_tab_draws_past_the_bar_offscreen_body,
+        );
+    }
+
+    fn a_morphing_tab_draws_past_the_bar_offscreen_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0_f32;
+        let (w, h) = (640.0_f32, 120.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let l = layout(3, w, 1);
+        // 第 1 个 tab 变到一半大，下半截在 tab 栏下面。
+        let shape = Rect::new(100.0, 20.0, 200.0, 80.0);
+        let mut arranged = l.clone();
+        arranged.tabs[1] = tab_rects(shape);
+        let mut model = TabBarModel {
+            tabs: vec![item("one"), item("two"), item("three")],
+            active: 1,
+            hovered: None,
+            dragging: Some(1),
+            morph: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: Vec::new(),
+        };
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut render = |model: &TabBarModel| {
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, model, &arranged, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            renderer.read_offscreen().unwrap()
+        };
+        let (pw, _, clipped) = render(&model);
+        model.morph = Some(Morph { index: 1, t: 0.0 });
+        let (_, _, start) = render(&model);
+        model.morph = Some(Morph { index: 1, t: 1.0 });
+        let (_, _, end) = render(&model);
+        let px = |buf: &[u8], x: f32, y: f32| {
+            let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
+            Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
+        };
+        let below = (200.0, H + 30.0);
+        assert_ne!(
+            px(&end, below.0, below.1),
+            px(&clipped, below.0, below.1),
+            "drawn below the bar"
+        );
+        let fill = Rgba::rgb(
+            colors.tab_active_bg.r,
+            colors.tab_active_bg.g,
+            colors.tab_active_bg.b,
+        );
+        assert_eq!(px(&end, below.0, below.1), fill);
+        // 左边缘里面 1 pt：平时是 tab 底色的边距，变完是底色。
+        let edge = (shape.x + 1.0, shape.y + shape.h / 2.0);
+        assert_eq!(px(&end, edge.0, edge.1), fill, "full bleed at 1");
+        assert_ne!(px(&start, edge.0, edge.1), fill, "inset at 0");
+        let outside = (shape.x + shape.w + 20.0, H + 30.0);
+        assert_eq!(
+            px(&end, outside.0, outside.1),
+            px(&clipped, outside.0, outside.1),
+            "nothing else changes"
+        );
+    }
+
     /// 右边那一格：平时画状态，指针在这个 tab 上（`Hit::Tab` 或 `Hit::Close`）时换成 ×，活动
     /// tab 也一样；指针在 × 上时 × 有方框。拖 tab、tab 在滑的时候照旧画状态（kelp-10 定）。
     #[test]
@@ -2959,6 +3135,7 @@ mod tests {
                 active: 0,
                 hovered,
                 dragging,
+                morph: None,
                 drop_slot: None,
                 faded: None,
                 hidden: None,
@@ -3063,6 +3240,7 @@ mod tests {
                 // 指针在改名的 tab 上：× 照画。
                 hovered: Some(Hit::Tab(0)),
                 dragging: None,
+                morph: None,
                 drop_slot: None,
                 faded: None,
                 hidden: None,
@@ -3161,6 +3339,7 @@ mod tests {
             active: 0,
             hovered: None,
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,
@@ -3578,6 +3757,7 @@ mod tests {
             active: 0,
             hovered: None,
             dragging: None,
+            morph: None,
             drop_slot: None,
             faded: None,
             hidden: None,

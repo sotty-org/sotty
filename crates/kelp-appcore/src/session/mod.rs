@@ -613,7 +613,8 @@ impl WindowState {
             if let Some(grouped) = self.grouped_drag(v, &drag) {
                 return grouped.layout;
             }
-            return drag.arrange(&self.tab_layout(v));
+            let view = v.renderer.window_rect();
+            return drag.arrange(&self.tab_layout(v), view, Instant::now());
         }
         let opening = self.opening(torn, self.drop_gap());
         if opening.out.is_none() && opening.gap.is_none() {
@@ -665,6 +666,7 @@ impl WindowState {
             }),
             out: opening.out.and_then(|i| self.tabs.get(i)),
             gap: opening.gap,
+            torn: torn.and_then(|i| self.tabs.get(i)),
         }
     }
 
