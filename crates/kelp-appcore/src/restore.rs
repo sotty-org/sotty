@@ -46,13 +46,13 @@ pub struct SavedWindow {
 pub struct SavedTab {
     /// 对外编号；没有、或者不是合法的 UUID 时是 None（恢复时换新的）。
     pub uid: Option<String>,
-    /// 按文件夹分组时这个 tab 上一次的项目根，本机的绝对路径，是焦点 pane 的 `cwd` 本身或者它的
-    /// 上级（读的时候查）。恢复时先用它分组，后台找到真的以前不落进 Other。
     /// 分屏，平铺（[`Flat`]）。读出来的一定能还原成一棵树。
     pub layout: Vec<Flat<SavedPane>>,
     /// 焦点 pane 是 `layout` 里的第几个 pane（只数叶子）。
     pub focus: usize,
     pub zoomed: bool,
+    /// 按文件夹分组时这个 tab 上一次的项目根，本机的绝对路径，是焦点 pane 的 `cwd` 本身或者它的
+    /// 上级（读的时候查）。恢复时先用它分组，后台找到真的以前不落进 Other。
     pub root: Option<PathBuf>,
 }
 
@@ -824,8 +824,10 @@ mod tests {
             kept("/w/other"),
             "by focus"
         );
+        // 空串没有一段目录名，按 starts_with 算是任何路径的上级：要靠绝对路径这一条挡住。
         for bad in [
             json!(7),
+            json!(""),
             json!("w/kelp"),
             json!("/w/ke"),
             json!("/w/kelp/src/a"),

@@ -290,17 +290,10 @@ fn a_tab_that_fails_to_start_leaves_no_root_behind() {
     assert_eq!(h.app.roots.tabs(), remembered);
 }
 
-/// 按文件夹分组、侧栏在左，按 `saved` 恢复一个窗口：一个 tab，一个 pane，目录是 `cwd`，存下的
-/// 项目根是 `root`。pane 跑真的 kelp-vt 和 `/bin/sh -c script`。返回时已经 start，还没跑过主线程
-/// 队列（后台找到的项目根都还没收）。
+/// 按文件夹分组、侧栏在左，恢复一个只有 `tab` 的窗口。pane 跑真的 kelp-vt 和
+/// `/bin/sh -c script`。返回时已经 start，还没跑过主线程队列（后台找到的项目根都还没收）。
 #[cfg(target_os = "macos")]
-fn restored_in_folder(
-    script: &str,
-    cwd: &std::path::Path,
-    root: Option<&std::path::Path>,
-) -> Offscreen {
-    use crate::pane_tree::Flat;
-    use crate::restore::{SavedPane, SavedTab, SavedWindow};
+fn restored_tab_in_folder(script: &str, tab: crate::restore::SavedTab) -> Offscreen {
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
     app.config.window.tab_position = TabPlacement::Left;
@@ -310,18 +303,8 @@ fn restored_in_folder(
     }));
     app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), script.into()]));
     app.set_group_by(GroupBy::Folder);
-    let saved = SavedWindow {
-        tabs: vec![SavedTab {
-            uid: None,
-            layout: vec![Flat::Leaf(SavedPane {
-                uid: None,
-                cwd: Some(cwd.to_path_buf()),
-                title: None,
-            })],
-            focus: 0,
-            zoomed: false,
-            root: root.map(std::path::Path::to_path_buf),
-        }],
+    let saved = crate::restore::SavedWindow {
+        tabs: vec![tab],
         ..Default::default()
     };
     let mut h = offscreen(app);
@@ -332,6 +315,35 @@ fn restored_in_folder(
     h.app.set_titlebar(WIN, TitlebarMetrics::default());
     h.app.start();
     h
+}
+
+/// 存下的一个 pane，目录是 `cwd`。
+#[cfg(target_os = "macos")]
+fn saved_pane_in(cwd: &std::path::Path) -> crate::pane_tree::Flat<crate::restore::SavedPane> {
+    crate::pane_tree::Flat::Leaf(crate::restore::SavedPane {
+        uid: None,
+        cwd: Some(cwd.to_path_buf()),
+        title: None,
+    })
+}
+
+/// 同 [`restored_tab_in_folder`]：一个 tab，一个 pane，目录是 `cwd`，存下的项目根是 `root`。
+#[cfg(target_os = "macos")]
+fn restored_in_folder(
+    script: &str,
+    cwd: &std::path::Path,
+    root: Option<&std::path::Path>,
+) -> Offscreen {
+    restored_tab_in_folder(
+        script,
+        crate::restore::SavedTab {
+            uid: None,
+            layout: vec![saved_pane_in(cwd)],
+            focus: 0,
+            zoomed: false,
+            root: root.map(std::path::Path::to_path_buf),
+        },
+    )
 }
 
 /// 一次派发里这个窗口收到几次 RESTORABLE_CHANGED。
@@ -403,6 +415,63 @@ fn a_restored_tab_starts_in_its_saved_folder_group() {
         h.app.sidebar_groups(WIN),
         Some(vec![group(GroupKey::Other, &[tab])]),
         "the directory is gone"
+    );
+}
+
+/// 分屏的 tab 按焦点 pane 判断存下的项目根用不用：焦点 pane（第二个）的目录没了、换成 home 时
+/// 不用，哪怕第一个 pane 的目录还在；焦点 pane 的目录在、第一个的没了时照常用。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_split_tab_trusts_its_root_by_the_focused_pane() {
+    let (_dir, [repo, src, _]) = folders();
+    let gone = repo.join("gone");
+    // 焦点按 uid 存：pane 要有 uid，读回来焦点才是第二个。
+    let with_uid = |pane: crate::pane_tree::Flat<crate::restore::SavedPane>| match pane {
+        crate::pane_tree::Flat::Leaf(p) => {
+            crate::pane_tree::Flat::Leaf(crate::restore::SavedPane {
+                uid: Some(crate::pane::random_uuid()),
+                ..p
+            })
+        }
+        split => split,
+    };
+    let split = |first: &std::path::Path, focused: &std::path::Path| crate::restore::SavedTab {
+        uid: None,
+        layout: vec![
+            crate::pane_tree::Flat::Split {
+                axis: crate::pane_tree::Axis::LeftRight,
+                ratio: 0.5,
+            },
+            with_uid(saved_pane_in(first)),
+            with_uid(saved_pane_in(focused)),
+        ],
+        focus: 1,
+        zoomed: false,
+        root: Some(repo.clone()),
+    };
+    let first_frame = |h: &mut Offscreen| {
+        let tab = ws(&h.app).tabs.active().unwrap();
+        h.app.render(WIN);
+        (tab, h.app.sidebar_groups(WIN))
+    };
+
+    let mut h = restored_tab_in_folder("exec sleep 30", split(&src, &gone));
+    let (tab, groups) = first_frame(&mut h);
+    assert_eq!(
+        groups,
+        Some(vec![group(GroupKey::Other, &[tab])]),
+        "the focused pane's directory is gone"
+    );
+
+    let mut h = restored_tab_in_folder("exec sleep 30", split(&gone, &src));
+    let (tab, groups) = first_frame(&mut h);
+    assert_eq!(
+        groups,
+        Some(vec![group(
+            GroupKey::Folder(Arc::from(repo.as_path())),
+            &[tab]
+        )]),
+        "only the first pane's directory is gone"
     );
 }
 
