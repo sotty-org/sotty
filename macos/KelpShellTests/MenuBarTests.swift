@@ -23,6 +23,7 @@ final class MenuBarTests: XCTestCase {
     static let palette: UInt32 = 13  // ⌘⇧空格，validate 说它不可用
     static let splitRight: UInt32 = 14  // ⌘D
     static let splitDown: UInt32 = 15  // ⌘⇧D，key 写大写 "D"
+    static let groups: [UInt32] = [20, 21, 22]  // View 菜单里 Group Tabs 子菜单的三项
 
     static let json = #"""
         {
@@ -50,7 +51,13 @@ final class MenuBarTests: XCTestCase {
             ]},
             {"title": "View", "role": "normal", "items": [
               {"kind": "command", "id": 11, "title": "Open", "shortcut": {"key": "\r", "shift": false, "option": false, "control": false}},
-              {"kind": "command", "id": 8, "title": "Toggle Full Screen", "shortcut": {"key": "f", "shift": false, "option": false, "control": true}}
+              {"kind": "command", "id": 8, "title": "Toggle Full Screen", "shortcut": {"key": "f", "shift": false, "option": false, "control": true}},
+              {"kind": "submenu", "title": "Group Tabs", "items": [
+                {"kind": "command", "id": 20, "title": "None", "shortcut": null},
+                {"kind": "separator"},
+                {"kind": "command", "id": 21, "title": "By Status", "shortcut": null},
+                {"kind": "command", "id": 22, "title": "By Folder", "shortcut": null}
+              ]}
             ]},
             {"title": "Window", "role": "window", "items": [
               {"kind": "separator"},
@@ -63,15 +70,19 @@ final class MenuBarTests: XCTestCase {
     final class Commands: MenuCommands {
         var fired: [(id: UInt32, isRepeat: Bool)] = []
         var fullScreen = false
+        /// Group Tabs 的三项能不能用（侧栏收起、tab 在上方时都不能用），勾哪一项。
+        var groupsEnabled = true
+        var group: UInt32 = 20
 
         func perform(_ id: UInt32, isRepeat: Bool) {
             fired.append((id, isRepeat))
         }
 
-        func validate(_ id: UInt32) -> (enabled: Bool, title: String?) {
+        func validate(_ id: UInt32) -> (enabled: Bool, title: String?, checked: Bool) {
+            if MenuBarTests.groups.contains(id) { return (groupsEnabled, nil, id == group) }
             let enabled = id != MenuBarTests.copyItem && id != MenuBarTests.palette
-            guard id == MenuBarTests.fullScreen else { return (enabled, nil) }
-            return (enabled, fullScreen ? "Exit Full Screen" : "Enter Full Screen")
+            guard id == MenuBarTests.fullScreen else { return (enabled, nil, false) }
+            return (enabled, fullScreen ? "Exit Full Screen" : "Enter Full Screen", false)
         }
     }
 
@@ -116,7 +127,16 @@ final class MenuBarTests: XCTestCase {
             .command(
                 id: Self.splitDown, title: "Split Down",
                 shortcut: MenuShortcut(key: "D", shift: true, option: false, control: false),
-                enabled: true))
+                enabled: true, checked: false))
+        XCTAssertEqual(
+            spec.menus[2].items[2],
+            .submenu(
+                title: "Group Tabs", enabled: true,
+                items: [
+                    .command(id: 20, title: "None", shortcut: nil, enabled: true, checked: false), .separator,
+                    .command(id: 21, title: "By Status", shortcut: nil, enabled: true, checked: false),
+                    .command(id: 22, title: "By Folder", shortcut: nil, enabled: true, checked: false),
+                ]))
         XCTAssertEqual(
             spec.menus[1].items[1],
             .textEdit(
@@ -239,6 +259,37 @@ final class MenuBarTests: XCTestCase {
         }
     }
 
+    /// Group Tabs 子菜单：父项的 action 换成 performSubmenu，AppKit 才会问它；子项里至少一项能用时
+    /// 父项能用，否则变灰。子项照常问 Rust 能不能用，勾上 validate 说的那一项。选中子项照常执行。
+    func testSubmenusFollowTheirItems() throws {
+        let view = try XCTUnwrap(menu.items.compactMap(\.submenu).first { $0.title == "View" })
+        let parent = try XCTUnwrap(view.item(withTitle: "Group Tabs"))
+        let groups = try XCTUnwrap(parent.submenu)
+        XCTAssertEqual(parent.action, #selector(MenuTarget.performSubmenu(_:)))
+        XCTAssertTrue(groups.autoenablesItems)
+        XCTAssertEqual(groups.items.map(\.title), ["None", "", "By Status", "By Folder"])
+
+        commands.groupsEnabled = false
+        view.update()
+        XCTAssertFalse(parent.isEnabled, "nothing inside can be used")
+        commands.groupsEnabled = true
+        commands.group = 21
+        view.update()
+        XCTAssertTrue(parent.isEnabled)
+        groups.update()
+        XCTAssertEqual(groups.items.map(\.isEnabled), [true, false, true, true])
+        XCTAssertEqual(groups.items.map(\.state), [.off, .off, .on, .off])
+        commands.group = 22
+        groups.update()
+        XCTAssertEqual(groups.items.map(\.state), [.off, .off, .off, .on], "the check follows Rust")
+
+        groups.performActionForItem(at: 3)
+        XCTAssertEqual(commands.fired.map(\.id), [22])
+        // 父项被点到时什么也不做。
+        view.performActionForItem(at: view.index(of: parent))
+        XCTAssertEqual(commands.fired.map(\.id), [22])
+    }
+
     func testClicksReportNoRepeat() throws {
         let shell = try XCTUnwrap(menu.items.compactMap(\.submenu).first { $0.title == "Shell" })
         let index = shell.indexOfItem(withTag: Int(Self.newTab))
@@ -286,12 +337,12 @@ final class MenuBarTests: XCTestCase {
         let spec = MenuBarSpec(json: Data(Self.json.utf8))!
         let top = menu.items.compactMap(\.submenu)
         let quit = MenuEntry.command(
-            id: spec.quit.id, title: "Quit Kelp", shortcut: spec.quit.shortcut, enabled: true)
+            id: spec.quit.id, title: "Quit Kelp", shortcut: spec.quit.shortcut, enabled: true, checked: false)
         let groups = [(top[0], spec.appItems + [quit])] + zip(top.dropFirst(), spec.menus.map(\.items))
         for (submenu, entries) in groups {
             for entry in entries {
                 switch entry {
-                case let .command(id, _, shortcut, _):
+                case let .command(id, _, shortcut, _, _):
                     // 标题可能被 validate 换过，按 tag 找。
                     let item = submenu.item(withTag: Int(id))
                     XCTAssertEqual(item?.keyEquivalent, shortcut?.key ?? "", "\(id)", file: file, line: line)
@@ -302,7 +353,7 @@ final class MenuBarTests: XCTestCase {
                     XCTAssertEqual(item?.keyEquivalent, shortcut?.key ?? "", title, file: file, line: line)
                     XCTAssertEqual(
                         item?.keyEquivalentModifierMask, shortcut?.mask, title, file: file, line: line)
-                case .separator:
+                case .separator, .submenu:
                     continue
                 }
             }

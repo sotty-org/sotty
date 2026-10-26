@@ -494,15 +494,17 @@ impl App {
         abi::COMMAND_DONE
     }
 
-    /// validateMenuItem（`kelp_app_validate_command`）：能不能用，和随状态变的标题。要借
-    /// Session，同步回调里不能调。
+    /// validateMenuItem（`kelp_app_validate_command`）：能不能用、随状态变的标题、要不要打勾。
+    /// 要借 Session，同步回调里不能调。
     /// 不带窗口时按"在别处"求值，同 [`App::command`]。
     pub fn validate_command(
         &self,
         win: Option<WindowId>,
         id: CommandId,
-    ) -> (bool, Option<&'static str>) {
-        self.with_session((false, None), |s| s.menu_item(win, id, win.is_none()))
+    ) -> (bool, Option<&'static str>, bool) {
+        self.with_session((false, None, false), |s| {
+            s.menu_item(win, id, win.is_none())
+        })
     }
 
     /// `kelp_window_new` 在交给 Session 之前就失败了：丢掉这个窗口的 seed。

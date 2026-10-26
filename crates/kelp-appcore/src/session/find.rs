@@ -76,6 +76,9 @@ impl Session {
             ws.find.defer_step(backward);
         }
         self.retarget_find(win, pane);
+        // 不管从哪条路打开（菜单、快捷键、kelp_window_command），区域和进度都紧跟着 FIND_SHOW 发，
+        // 不等下一轮 tick（kelp.h 的 FIND_SHOW）。
+        self.sync_find(win);
     }
 
     /// 选区的第一行（到第一个换行为止）设成查询串，空的不要。查找栏开着时换掉输入框的文字（不抢

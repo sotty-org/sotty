@@ -45,6 +45,40 @@ final class ContextMenuTests: XCTestCase {
         XCTAssertEqual(chosen, [9, 4])
     }
 
+    /// 勾选和子菜单照 JSON：子菜单只有一层，不自动启用，enabled 是 Rust 算好的。选中子项回报它的 id。
+    func testChecksAndSubmenus() throws {
+        let json = Data(
+            #"""
+            [
+              {"kind": "submenu", "title": "Group Tabs", "enabled": true, "items": [
+                {"kind": "command", "id": 20, "title": "None", "shortcut": null, "enabled": true, "checked": false},
+                {"kind": "separator"},
+                {"kind": "command", "id": 21, "title": "By Status", "shortcut": null, "enabled": true, "checked": true}
+              ]},
+              {"kind": "submenu", "title": "Edit", "enabled": false, "items": [
+                {"kind": "command", "id": 3, "title": "Copy", "shortcut": null, "enabled": false, "checked": false}
+              ]},
+              {"kind": "command", "id": 4, "title": "Paste", "shortcut": null, "enabled": true, "checked": true}
+            ]
+            """#.utf8)
+        var chosen: [UInt32] = []
+        let menu = try XCTUnwrap(ContextMenu(json: json) { chosen.append($0) })
+        XCTAssertEqual(menu.items.map(\.title), ["Group Tabs", "Edit", "Paste"])
+        XCTAssertEqual(menu.items.map(\.isEnabled), [true, false, true])
+        XCTAssertEqual(menu.items[2].state, .on)
+        let groups = try XCTUnwrap(menu.items[0].submenu)
+        XCTAssertFalse(groups.autoenablesItems)
+        XCTAssertEqual(groups.items.map(\.title), ["None", "", "By Status"])
+        XCTAssertEqual(groups.items.map(\.state), [.off, .off, .on])
+        menu.update()
+        groups.update()
+        XCTAssertEqual(menu.items.map(\.isEnabled), [true, false, true], "update keeps Rust's answer")
+        XCTAssertEqual(groups.items.map(\.isEnabled), [true, false, true])
+        XCTAssertEqual(menu.items[1].submenu?.items.map(\.isEnabled), [false])
+        groups.performActionForItem(at: 2)
+        XCTAssertEqual(chosen, [21])
+    }
+
     func testMalformedJSON() {
         for bad in ["", "{}", #"[{"kind": "command", "id": 1}]"#, #"[{"kind": "submenu"}]"#] {
             XCTAssertNil(ContextMenu(json: Data(bad.utf8)) { _ in }, bad)

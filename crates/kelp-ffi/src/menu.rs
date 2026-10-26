@@ -23,26 +23,14 @@ pub fn bar_json(spec: &MenuBarSpec) -> String {
     .to_string()
 }
 
-/// 右键菜单。每个命令项带上弹出这一刻能不能用（`context_menu::enabled`）。
+/// 右键菜单。每个命令项带上弹出这一刻能不能用（`context_menu::enabled`）和要不要打勾
+/// （`context_menu::checked`）；子菜单里至少一项能用时子菜单能用。
 pub fn popup_json(items: &[MenuItemSpec], facts: Facts) -> String {
-    Value::Array(
-        items
-            .iter()
-            .map(|i| {
-                let enabled = match i {
-                    MenuItemSpec::Command { id, .. } => context_menu::item(*id)
-                        .is_some_and(|item| context_menu::enabled(item, facts)),
-                    _ => false,
-                };
-                item(i, Some(enabled))
-            })
-            .collect(),
-    )
-    .to_string()
+    Value::Array(items.iter().map(|i| item(i, Some(facts))).collect()).to_string()
 }
 
-/// 一项。`enabled` 只给右键菜单的命令项。
-fn item(i: &MenuItemSpec, enabled: Option<bool>) -> Value {
+/// 一项。`popup` 是右键菜单弹出时的状态，菜单栏没有（菜单栏的项在 validateMenuItem 里问）。
+fn item(i: &MenuItemSpec, popup: Option<Facts>) -> Value {
     match i {
         MenuItemSpec::Separator => json!({"kind": "separator"}),
         MenuItemSpec::Command {
@@ -56,9 +44,20 @@ fn item(i: &MenuItemSpec, enabled: Option<bool>) -> Value {
                 "title": title,
                 "shortcut": shortcut(key.as_ref()),
             });
-            if let Some(enabled) = enabled {
-                v["enabled"] = enabled.into();
+            if let Some(facts) = popup {
+                let item = context_menu::item(*id);
+                v["enabled"] = item.is_some_and(|i| context_menu::enabled(i, facts)).into();
+                v["checked"] = item.is_some_and(|i| context_menu::checked(i, facts)).into();
             }
+            v
+        }
+        MenuItemSpec::Submenu { title, items } => {
+            let items: Vec<_> = items.iter().map(|i| item(i, popup)).collect();
+            let mut v = json!({"kind": "submenu", "title": title});
+            if popup.is_some() {
+                v["enabled"] = items.iter().any(|i| i["enabled"] == true).into();
+            }
+            v["items"] = items.into();
             v
         }
         MenuItemSpec::TextEdit {
@@ -93,8 +92,10 @@ fn shortcut(key: Option<&KeyEquivalent>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use kelp_appcore::chrome::TabPlacement;
     use kelp_appcore::commands;
     use kelp_appcore::context_menu::Item;
+    use kelp_appcore::groups::GroupBy;
 
     use super::*;
 
@@ -186,5 +187,92 @@ mod tests {
             ..Facts::default()
         });
         assert!(selected.contains(&(Item::Copy, true)), "{selected:?}");
+        // checked 每个命令项都有；终端区的菜单里没有能打勾的项。
+        let v: Value = serde_json::from_str(&popup_json(&items, Facts::default())).unwrap();
+        for i in v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "command")
+        {
+            assert_eq!(i["checked"], false, "{i}");
+        }
+    }
+
+    /// 侧栏右键菜单的 Group Tabs：子菜单带 enabled，子项勾现在的分组方式。
+    #[test]
+    fn popup_submenus_carry_their_state() {
+        let facts = Facts {
+            group_by: GroupBy::Status,
+            ..Facts::default()
+        };
+        let menu = context_menu::bar_menu(TabPlacement::Left);
+        let v: Value = serde_json::from_str(&popup_json(&menu, facts)).unwrap();
+        let sub = &v[0];
+        assert_eq!(sub["kind"], "submenu", "{v}");
+        assert_eq!(sub["title"], "Group Tabs");
+        assert_eq!(sub["enabled"], true);
+        let items: Vec<_> = sub["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["title"].as_str().unwrap(),
+                    i["enabled"].as_bool().unwrap(),
+                    i["checked"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("None", true, false),
+                ("By Status", true, true),
+                ("By Folder", true, false)
+            ]
+        );
+        // 子项都不能用时子菜单也不能用。
+        let greyed = [MenuItemSpec::Submenu {
+            title: "Edit".to_owned(),
+            items: context_menu::grid_menu(false)[..1].to_vec(),
+        }];
+        let v: Value = serde_json::from_str(&popup_json(&greyed, Facts::default())).unwrap();
+        assert_eq!(v[0]["items"][0]["title"], "Copy", "{v}");
+        assert_eq!(v[0]["enabled"], false, "{v}");
+    }
+
+    /// 菜单栏的子菜单不带 enabled，子项也不带：在 validateMenuItem 里问。
+    #[test]
+    fn menu_bar_submenus_have_no_state() {
+        let bar: Value = serde_json::from_str(&bar_json(&commands::menu_bar())).unwrap();
+        let view = bar["menus"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["title"] == "View")
+            .unwrap();
+        let sub = view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "submenu")
+            .unwrap();
+        assert_eq!(sub["title"], "Group Tabs");
+        assert!(sub.get("enabled").is_none(), "{sub}");
+        let titles: Vec<_> = sub["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                assert_eq!(i["kind"], "command", "{i}");
+                assert!(
+                    i.get("enabled").is_none() && i.get("checked").is_none(),
+                    "{i}"
+                );
+                i["title"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(titles, ["None", "By Status", "By Folder"]);
     }
 }

@@ -46,6 +46,11 @@ pub enum MenuItemSpec {
         action: TextAction,
         shortcut: Option<KeyEquivalent>,
     },
+    /// 子菜单，只有一层：`items` 里只有 `Command` 和 `Separator`。
+    Submenu {
+        title: String,
+        items: Vec<MenuItemSpec>,
+    },
 }
 
 /// [`MenuItemSpec::TextEdit`] 做什么。

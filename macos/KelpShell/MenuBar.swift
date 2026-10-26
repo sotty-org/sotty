@@ -15,8 +15,8 @@ import AppKit
 @MainActor
 protocol MenuCommands: AnyObject {
     func perform(_ id: UInt32, isRepeat: Bool)
-    /// 能不能用，以及随状态变的标题（nil 表示用 JSON 里的）。
-    func validate(_ id: UInt32) -> (enabled: Bool, title: String?)
+    /// 能不能用、随状态变的标题（nil 表示用 JSON 里的）、打不打勾。
+    func validate(_ id: UInt32) -> (enabled: Bool, title: String?, checked: Bool)
 }
 
 /// JSON 里的快捷键。⌘ 总是带着；key 原样设成 keyEquivalent，不转小写（带 Shift 的字母已经是大写）。
@@ -37,9 +37,12 @@ struct MenuShortcut: Decodable, Equatable {
 
 /// 菜单栏和右键菜单里的一项。
 enum MenuEntry: Decodable, Equatable {
-    /// enabled 只有右键菜单给（弹出时 Rust 已经算好）；菜单栏的由 validate 问。
-    case command(id: UInt32, title: String, shortcut: MenuShortcut?, enabled: Bool)
+    /// enabled、checked 只有右键菜单给（弹出时 Rust 已经算好）；菜单栏的由 validate 问。
+    case command(id: UInt32, title: String, shortcut: MenuShortcut?, enabled: Bool, checked: Bool)
     case separator
+    /// 子菜单，只有一层（kelp.h）。enabled 只有右键菜单给；菜单栏的按子项算（MenuTarget 的
+    /// validateMenuItem）。
+    case submenu(title: String, enabled: Bool, items: [MenuEntry])
     /// 发给正在编辑文字的输入框（就地改名），不走 kelp_app_command。
     case textEdit(TextAction, title: String, shortcut: MenuShortcut?)
 
@@ -55,7 +58,7 @@ enum MenuEntry: Decodable, Equatable {
     }
 
     private enum Keys: String, CodingKey {
-        case kind, id, title, shortcut, enabled, action
+        case kind, id, title, shortcut, enabled, checked, action, items
     }
 
     init(from decoder: Decoder) throws {
@@ -66,9 +69,15 @@ enum MenuEntry: Decodable, Equatable {
                 id: try c.decode(UInt32.self, forKey: .id),
                 title: try c.decode(String.self, forKey: .title),
                 shortcut: try c.decodeIfPresent(MenuShortcut.self, forKey: .shortcut),
-                enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true)
+                enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
+                checked: try c.decodeIfPresent(Bool.self, forKey: .checked) ?? false)
         case "separator":
             self = .separator
+        case "submenu":
+            self = .submenu(
+                title: try c.decode(String.self, forKey: .title),
+                enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
+                items: try c.decode([MenuEntry].self, forKey: .items))
         case "text_edit":
             self = .textEdit(
                 try c.decode(TextAction.self, forKey: .action),
@@ -164,8 +173,16 @@ final class MenuTarget: NSObject, NSMenuItemValidation {
         _ = MenuKeys.editingResponder()?.tryToPerform(action.selector, with: sender)
     }
 
-    /// AppKit 打开菜单、匹配 key equivalent 之前都会问。标题随状态变的项在这里换标题。
+    /// 菜单栏里带子菜单的项的 action，什么也不做：AppKit 不问默认的 submenuAction:，子项全不能用时
+    /// 父项也亮着（【实测】NSMenu.update()）；换成这个，validateMenuItem 才会问到它。
+    @objc func performSubmenu(_ sender: NSMenuItem) {}
+
+    /// AppKit 打开菜单、匹配 key equivalent 之前都会问。标题随状态变的项在这里换标题、设勾。带子菜单
+    /// 的项：子项里至少一项能用时能用。
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(performSubmenu(_:)) {
+            return item.submenu?.items.contains { !$0.isSeparatorItem && validateMenuItem($0) } ?? false
+        }
         if item.action == #selector(performTextEdit(_:)) {
             guard let action = MenuEntry.TextAction(tag: item.tag),
                 let undo = MenuKeys.editingResponder()?.undoManager
@@ -174,8 +191,9 @@ final class MenuTarget: NSObject, NSMenuItemValidation {
         }
         if MenuKeys.textEditingAction(for: item) != nil { return true }
         guard let commands else { return false }
-        let (enabled, title) = commands.validate(UInt32(item.tag))
+        let (enabled, title, checked) = commands.validate(UInt32(item.tag))
         if let title, item.title != title { item.title = title }
+        item.state = checked ? .on : .off
         return enabled
     }
 }
@@ -250,24 +268,39 @@ enum MenuBar {
         menu.addItem(item("Show All", #selector(NSApplication.unhideAllApplications(_:))))
         menu.addItem(.separator())
         let quit = MenuEntry.command(
-            id: spec.quit.id, title: "Quit \(name)", shortcut: spec.quit.shortcut, enabled: true)
+            id: spec.quit.id, title: "Quit \(name)", shortcut: spec.quit.shortcut, enabled: true,
+            checked: false)
         menu.addItem(item(for: quit, target: target))
         return menu
     }
 
-    /// JSON 里的一项。右键菜单也用（target 不同，见 ContextMenu）。
+    /// JSON 里的一项。右键菜单也用（target、action 不同，见 ContextMenu）：给了 action 的是右键菜单，
+    /// 能不能用、打不打勾都照 JSON，子菜单不自动启用。
     static func item(for entry: MenuEntry, target: NSObject, action: Selector? = nil)
         -> NSMenuItem
     {
         switch entry {
         case .separator:
             return .separator()
-        case let .command(id, title, shortcut, enabled):
+        case let .command(id, title, shortcut, enabled, checked):
             let item = item(
                 title, action ?? #selector(MenuTarget.performKelpCommand(_:)),
                 shortcut?.key ?? "", shortcut?.mask ?? [])
             item.tag = Int(id)
             item.target = target
+            item.isEnabled = enabled
+            item.state = checked ? .on : .off
+            return item
+        case let .submenu(title, enabled, entries):
+            let menu = NSMenu(title: title)
+            menu.autoenablesItems = action == nil
+            for entry in entries {
+                menu.addItem(Self.item(for: entry, target: target, action: action))
+            }
+            // 先设 action 再设 submenu：设 submenu 不会换掉已有的 action（【实测】）。
+            let item = item(title, action == nil ? #selector(MenuTarget.performSubmenu(_:)) : nil)
+            if action == nil { item.target = target }
+            item.submenu = menu
             item.isEnabled = enabled
             return item
         case let .textEdit(action, title, shortcut):

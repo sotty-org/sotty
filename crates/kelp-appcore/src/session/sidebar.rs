@@ -50,7 +50,28 @@ impl Session {
     /// 宽度。目录别人能改时 state_file 自己记过一次，这里不再记。
     pub(super) fn save_sidebar(&self, sidebar: SidebarState) {
         let Some(path) = &self.state_path else { return };
-        let state = state_file::State::new(sidebar, self.config.window.sidebar_width);
+        let state =
+            state_file::State::new(sidebar, self.config.window.sidebar_width, self.group_by);
+        if let Err(err) = state_file::save(path, &state)
+            && !state_file::is_untrusted(&err)
+        {
+            warn!("could not write {}: {err}", path.display());
+        }
+    }
+
+    /// 换侧栏的分组方式（Group Tabs）。全 app 一个：每个窗口都重画，写进状态文件，侧栏那几项
+    /// 照文件里原来的写回去。写不了同 [`Session::save_sidebar`]。
+    pub(super) fn set_group_by(&mut self, by: GroupBy) {
+        if by == self.group_by {
+            return;
+        }
+        self.group_by = by;
+        for win in self.windows.ids() {
+            self.redraw(win);
+        }
+        let Some(path) = &self.state_path else { return };
+        let mut state = state_file::load(path);
+        state.group_by = Some(by);
         if let Err(err) = state_file::save(path, &state)
             && !state_file::is_untrusted(&err)
         {
