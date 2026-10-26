@@ -37,14 +37,20 @@ extension TerminalWindowController {
     /// 现在的时刻。测试换掉。
     static var now: () -> CFTimeInterval = { CACurrentMediaTime() }
 
-    /// 每一帧调 body 的定时器。加在 common 模式里：拖动会话期间 run loop 在 eventTracking 模式，只加进
-    /// default 的话拖着的时候一帧也不走。
-    static func scheduleGrowthTimer(_ body: @escaping @MainActor () -> Void) -> Timer {
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
-            MainActor.assumeIsolated(body)
+    /// 起一个每一帧调 body 的定时器。加在 common 模式里：拖动会话期间 run loop 在 eventTracking 模式，
+    /// 只加进 default 的话拖着的时候一帧也不走。测试换成只记下、不加进 run loop 的。
+    static var scheduleGrowthTimer: (@escaping @MainActor (Timer) -> Void) -> Timer = { body in
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { timer in
+            MainActor.assumeIsolated { body(timer) }
         }
         RunLoop.main.add(timer, forMode: .common)
         return timer
+    }
+
+    /// 定时器的一帧。控制器没 detach 就释放了时定时器自己停，不在 run loop 里空转。
+    static func growthStep(_ controller: TerminalWindowController?, _ timer: Timer) {
+        guard let controller else { return timer.invalidate() }
+        controller.growthTick()
     }
 
     /// 拖动图像一下子换成新的大小，不逐帧长过去（Debug 构建设了 KELP_DRAG_IMAGE_SNAP=1）。两种都留着，
@@ -87,7 +93,7 @@ extension TerminalWindowController {
         } else {
             dragGrowth = DragGrowth(from: image.size, to: size, start: Self.now())
             if growthTimer == nil {
-                growthTimer = Self.scheduleGrowthTimer { [weak self] in self?.growthTick() }
+                growthTimer = Self.scheduleGrowthTimer { [weak self] in Self.growthStep(self, $0) }
             }
         }
         showSessionImage()

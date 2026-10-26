@@ -175,6 +175,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     func detach(closing: Bool = true) {
         frameLink?.invalidate()
         frameLink = nil
+        stopGrowth()
         if let handle {
             if !closing {
                 lastRestorableState = Self.restorableState(handle)
