@@ -1,16 +1,20 @@
 #!/bin/bash
 # Swift 外壳的开发构建（docs/design/macos-shell.md §4.1）：先 cargo 出 libkelp_ffi.a 和 kelp 命令行，
 # 再用 xcodebuild 编 macos/Kelp.xcodeproj 并链接。Xcode 工程自己不调 cargo。
-# 用法：scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
+# 用法：scripts/macos-dev.sh [debug|release] [--run | --test | --install] [--update-libs]
 #   --run          构建后运行 Kelp.app
 #   --test         跑 Swift 单元测试（只有 debug：测试要 @testable import）
+#   --install      构建后装到 /Applications/Kelp.app（只有 release；KELP_INSTALL_DIR 换目录）
 #   --update-libs  libkelp_ffi.a 依赖的系统库变了时，改写 macos/Config/RustLibs.xcconfig
 # --test 时环境变量 KELP_XCTEST_ONLY 只跑这些测试（xcodebuild 的 -only-testing，空格分隔），例如
 # KELP_XCTEST_ONLY=KelpShellTests/RuntimeTests/testKeyLatencyFromSendEventToTheTerminal。
+# release 时环境变量 KELP_SIGN_IDENTITY 给了钥匙串里的代码签名证书（名字或 SHA-1）的话用它签，重编以后
+# 系统给的权限不丢（docs/design/macos-shell.md §4.4）；不给是 ad-hoc。debug 不认它：bundle id 是
+# .debug，权限本来就和 release 分开。
 # 产物在 cargo 的 target 目录下：xcode/{Debug,Release}/Kelp.app，DerivedData（含模块缓存）在
 # xcode/DerivedData，不写到 ~/Library/Developer/Xcode。
 set -euo pipefail
-usage() { echo "usage: $1 [debug|release] [--run | --test] [--update-libs]"; }
+usage() { echo "usage: $1 [debug|release] [--run | --test | --install] [--update-libs]"; }
 profile=debug
 action=build
 update_libs=0
@@ -19,6 +23,7 @@ for arg in "$@"; do
         debug | release) profile=$arg ;;
         --run) action=run ;;
         --test) action=test ;;
+        --install) action=install ;;
         --update-libs) update_libs=1 ;;
         -h | --help) usage "$0"; exit 0 ;;
         *) echo "$0: unknown argument: $arg" >&2; usage "$0" >&2; exit 2 ;;
@@ -28,6 +33,25 @@ if [ "$action" = test ] && [ "$profile" = release ]; then
     echo "$0: --test needs a debug build" >&2
     exit 2
 fi
+if [ "$action" = install ] && [ "$profile" = debug ]; then
+    echo "$0: --install needs a release build" >&2
+    exit 2
+fi
+# 装到哪里，和装在那里的 Kelp 是不是正在运行：按可执行文件的完整路径找进程，只看不动它。
+install_dir=${KELP_INSTALL_DIR:-/Applications}
+case $install_dir in
+    /*) ;;
+    *) install_dir="$PWD/$install_dir" ;;
+esac
+installed="$install_dir/Kelp.app"
+refuse_if_running() {
+    local exe="$installed/Contents/MacOS/Kelp" pids
+    pids=$(ps -axo pid=,comm= | awk -v exe="$exe" '{ pid = $1; sub(/^ *[0-9]+ /, ""); if ($0 == exe) print pid }')
+    [ -z "$pids" ] && return
+    echo "$0: $installed is running (pid $(echo $pids)); quit it and run again" >&2
+    exit 1
+}
+[ "$action" != install ] || refuse_if_running
 cd "$(dirname "$0")/.."
 
 # 0. pbxproj 由 scripts/gen-xcodeproj.py 生成。加了 Swift 文件没重新生成的话，xcodebuild 不报错，只是
@@ -106,8 +130,61 @@ xcode=(
     KELP_RUST_LIB_DIR="$target/$profile"
     MARKETING_VERSION="$version"
 )
+sign_identity=
+if [ -n "${KELP_SIGN_IDENTITY:-}" ] && [ "$KELP_SIGN_IDENTITY" != - ]; then
+    if [ "$profile" = release ]; then
+        sign_identity=$KELP_SIGN_IDENTITY
+        xcode+=(CODE_SIGN_IDENTITY="$sign_identity" OTHER_CODE_SIGN_FLAGS=--timestamp=none)
+    else
+        echo "$0: KELP_SIGN_IDENTITY is only used for release builds" >&2
+    fi
+fi
+# 用证书签的：核对 designated requirement 不是 cdhash，打印证书的 SHA-1。
+check_signature() {
+    [ -z "$sign_identity" ] && return
+    local app="$target/xcode/$config/Kelp.app"
+    scripts/check-signature.sh "$app" "$app/Contents/Frameworks/KelpShell.framework" \
+        "$app/Contents/MacOS/kelp-cli"
+}
+# 装：先拷到目标目录里的临时目录，校验签名，再把旧的挪开、新的挪进去；哪一步失败旧的都还在。
+stage=
+install_app() {
+    local built="$target/xcode/$config/Kelp.app"
+    mkdir -p "$install_dir"
+    stage=$(mktemp -d "$install_dir/.Kelp.app.XXXXXX")
+    trap 'rm -rf ${stage:+"$stage"}; rm -f "$log"' EXIT
+    ditto "$built" "$stage/Kelp.app"
+    codesign --verify --deep --strict "$stage/Kelp.app"
+    # 编的时候可能有人打开了它。
+    refuse_if_running
+    if [ -e "$installed" ]; then
+        mv "$installed" "$stage/old.app"
+    fi
+    if ! mv "$stage/Kelp.app" "$installed"; then
+        [ ! -e "$stage/old.app" ] || mv "$stage/old.app" "$installed"
+        echo "$0: could not move the new Kelp.app into $install_dir" >&2
+        exit 1
+    fi
+    rm -rf "$stage"
+    # Finder 和 Dock 按修改时间刷新图标缓存。
+    touch "$installed"
+    echo "installed $installed ($version)"
+    if [ -n "$sign_identity" ]; then
+        scripts/check-signature.sh "$installed"
+    else
+        echo "ad-hoc signature: permissions granted to Kelp are lost on every reinstall; set KELP_SIGN_IDENTITY to keep them"
+    fi
+}
 case $action in
-    build) "${xcode[@]}" build ;;
+    build)
+        "${xcode[@]}" build
+        check_signature
+        ;;
+    install)
+        "${xcode[@]}" build
+        check_signature
+        install_app
+        ;;
     test)
         # -quiet 只打印失败，结束时从 result bundle 里取个数打印出来。
         results="$target/xcode/TestResults.xcresult"
@@ -133,6 +210,7 @@ case $action in
         ;;
     run)
         "${xcode[@]}" build
+        check_signature
         exec "$target/xcode/$config/Kelp.app/Contents/MacOS/Kelp"
         ;;
 esac

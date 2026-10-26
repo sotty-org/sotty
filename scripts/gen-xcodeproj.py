@@ -34,10 +34,13 @@ set -eu
 cli="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/kelp-cli"
 # 要在 app 整体签名之前签好里面的可执行文件。codesign 会在文件旁边写临时文件，沙盒不让在包里写
 # 没声明的文件，所以先在 TEMP_DIR 里签好再拷进去。先删再拷：沙盒里 ditto 不能覆盖已有的文件。
+# 标识写死：不写时 codesign 按文件名加二进制的 UUID 取，每次重编都变；用证书签时它进 designated
+# requirement，变了系统给的权限就对不上（docs/design/macos-shell.md §4.4）。
 signed="$TEMP_DIR/kelp-cli"
 rm -f "$signed" "$cli"
 cp "$KELP_RUST_LIB_DIR/kelp" "$signed"
-codesign --force --sign "${{EXPANDED_CODE_SIGN_IDENTITY:--}}" --timestamp=none "$signed"
+codesign --force --sign "${{EXPANDED_CODE_SIGN_IDENTITY:--}}" --timestamp=none \\
+    --identifier com.hjdmlabs.kelp.cli "$signed"
 cp "$signed" "$cli"
 src="$SRCROOT/../crates/kelp-appcore/shell-integration/zsh"
 dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/shell-integration/zsh"
