@@ -21,15 +21,25 @@ pub struct OscOutcome {
     pub state: Option<AgentState>,
     pub agent: Option<AgentKind>,
     pub detail: Option<String>,
+    /// 根记录的 title（会话名），没清理过。按规范它就是窗口标题，tab 标题用它；记录里没有
+    /// title、记录被删掉时是 `None`。
+    pub title: Option<String>,
 }
 
-// 说明是 7501 的 msg，可能带路径、命令行：只给字节数。
+// 说明是 7501 的 msg、title 是程序起的名字，可能带路径、命令行：只给字节数。
 impl std::fmt::Debug for OscOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            state,
+            agent,
+            detail,
+            title,
+        } = self;
         f.debug_struct("OscOutcome")
-            .field("state", &self.state)
-            .field("agent", &self.agent)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .field("state", state)
+            .field("agent", agent)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
+            .field("title_bytes", &title.as_ref().map(String::len))
             .finish()
     }
 }
@@ -42,6 +52,7 @@ pub fn interpret(change: &StatusChange) -> Option<OscOutcome> {
             agent: status.app.as_deref().map(AgentKind::from_app),
             // title 是会话名，不是说明：只报 title 的程序，tab 上不出第二行（kelp-10 10-26 定）。
             detail: status.msg.clone(),
+            title: status.title.clone(),
         }),
         StatusChange::Removed { id } if id.is_empty() => Some(cleared()),
         StatusChange::Cleared => Some(cleared()),
@@ -54,6 +65,7 @@ fn cleared() -> OscOutcome {
         state: None,
         agent: None,
         detail: None,
+        title: None,
     }
 }
 
@@ -196,6 +208,39 @@ mod tests {
         assert_eq!(s.detail.as_deref(), Some("root"));
         agent.on_osc(interpret(&StatusChange::Cleared).unwrap(), t0);
         assert_eq!(agent.status(t0), None);
+    }
+
+    /// 根记录的 title 原样带出来（会话名，当 tab 标题），不当说明；记录删掉时没有。
+    #[test]
+    fn the_root_title_comes_along() {
+        let change = StatusChange::Set(ProgramStatus {
+            title: Some("Fix the build".into()),
+            ..set_status("")
+        });
+        let got = interpret(&change).unwrap();
+        assert_eq!(got.title.as_deref(), Some("Fix the build"));
+        assert_eq!(got.detail, None, "the title is not a detail");
+        let shown = format!("{got:?}");
+        assert!(!shown.contains("Fix the"), "{shown}");
+        assert!(shown.contains("title_bytes: Some(13)"), "{shown}");
+        assert_eq!(interpret(&StatusChange::Cleared).unwrap().title, None);
+        let child = StatusChange::Set(ProgramStatus {
+            title: Some("subagent".into()),
+            ..set_status("task/1")
+        });
+        assert_eq!(interpret(&child), None);
+    }
+
+    fn set_status(id: &str) -> ProgramStatus {
+        ProgramStatus {
+            id: id.into(),
+            state: WireState::Working,
+            kind: None,
+            progress: None,
+            app: Some("grok-build".into()),
+            title: None,
+            msg: None,
+        }
     }
 
     #[test]

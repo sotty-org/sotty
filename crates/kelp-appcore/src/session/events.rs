@@ -23,17 +23,40 @@ impl Session {
                     if let Some(outcome) = kelp_agents::osc::interpret(&change)
                         && let Some(pane) = self.panes.get_mut(id)
                     {
+                        // 根记录的 title 当 tab 标题（term-notify.md §2）。
+                        let retitled = pane.set_status_title(outcome.title.as_deref());
                         pane.agent.on_osc(outcome, Instant::now());
+                        self.pane_agent_changed(id);
+                        if retitled {
+                            self.pane_title_changed(id);
+                        }
+                    }
+                }
+                // OSC 9;4：没有 agent 状态时 tab 上转圈（term-notify.md §3）。
+                TermEvent::Progress(state) => {
+                    if self
+                        .panes
+                        .get_mut(id)
+                        .is_some_and(|pane| pane.set_progress(state))
+                    {
                         self.pane_agent_changed(id);
                     }
                 }
-                // shell 重新显示提示符：前台的 agent 结束了。
+                // 系统通知和响铃标记还没接（term-notify.md §8 的 C、D）。显式丢掉，不落到下面
+                // 那行 debug：程序狂响铃时每个 BEL 一行日志。
+                TermEvent::Notify { .. } | TermEvent::Bell => {}
+                // shell 重新显示提示符：前台的 agent 结束了，前台程序报的标题和进度也过时了。
                 TermEvent::PromptStart => {
+                    let mut retitled = false;
                     if let Some(pane) = self.panes.get_mut(id) {
                         pane.agent_prompt_start(Instant::now());
                         pane.last_probe = None;
+                        retitled = pane.program_ended();
                     }
                     self.pane_agent_changed(id);
+                    if retitled {
+                        self.pane_title_changed(id);
+                    }
                     self.title_activity(id);
                 }
                 // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
@@ -100,10 +123,15 @@ impl Session {
             }
             MainMsg::CoreEvents(id, events) => self.handle_core_events(id, events),
             MainMsg::ChildExit(id, status) => {
+                let mut retitled = false;
                 if let Some(pane) = self.panes.get_mut(id) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
                     pane.agent_child_exit(Instant::now());
+                    retitled = pane.program_ended();
+                }
+                if retitled {
+                    self.pane_title_changed(id);
                 }
                 if let Some(win) = self
                     .panes

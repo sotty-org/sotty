@@ -297,6 +297,7 @@ mod tests {
             state,
             agent: Some(AgentKind::Claude),
             detail: None,
+            title: None,
         }
     }
 
@@ -531,6 +532,7 @@ mod tests {
                 state: Some(AgentState::Blocked(Some(BlockedReason::Permission))),
                 agent: Some(AgentKind::Claude),
                 detail: Some("approve Bash: ls".into()),
+                title: None,
             },
             t0,
         );
@@ -656,6 +658,7 @@ mod tests {
                 state: Some(AgentState::Blocked(None)),
                 agent: Some(AgentKind::Claude),
                 detail: Some("approve Bash: cat ~/.ssh/id_ed25519".into()),
+                title: None,
             },
             t0,
         );

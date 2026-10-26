@@ -192,6 +192,7 @@ fn agent_wakeups_draw_only_when_the_tab_changes() {
             state: Some(AgentState::Idle),
             agent: None,
             detail: None,
+            title: None,
         };
         agent.on_osc(idle, t1 + Duration::from_millis(100));
     }
@@ -2670,4 +2671,175 @@ fn a_pane_moved_to_another_window_relays_both_and_hands_focus_over() {
     h.app.focus_changed(WIN2, true);
     assert_eq!(focus(&a), [false]);
     assert_eq!(focus(&b), [true]);
+}
+
+/// OSC 7501 根记录的一次 Set（`title` 是记录里的 title）。
+fn status_set(id: &str, title: Option<&str>) -> TermEvent {
+    TermEvent::ProgramStatus(kelp_core::StatusChange::Set(kelp_core::ProgramStatus {
+        id: id.into(),
+        state: kelp_core::AgentState::Working,
+        kind: None,
+        progress: None,
+        app: Some("grok-build".into()),
+        title: title.map(Into::into),
+        msg: None,
+    }))
+}
+
+/// 这一批里发出的窗口标题。
+#[cfg(target_os = "macos")]
+fn window_titles(app: &mut Session) -> Vec<String> {
+    let mut out = Vec::new();
+    drain(app, |effect| {
+        if let Effect::Window(WIN, WindowEffect::SetTitle(title)) = effect {
+            out.push(title);
+        }
+    });
+    out
+}
+
+/// 7501 根记录的 title 排在 OSC 0/2 的标题前面、用户起的名字后面（term-notify.md §2）。记录
+/// 整条替换：没带 title 就清掉；记录删掉、回到提示符、子进程退出时也清掉，回到 OSC 0/2 的标题。
+/// 子记录的 title 不用。活动 tab 的窗口标题跟着变。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_status_title_names_the_tab_until_the_program_ends() {
+    let clip = clipboard();
+    let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let feed = |app: &mut Session, event: TermEvent| app.handle_core_events(tab.pane, vec![event]);
+    let title = |app: &Session| app.panes.get(tab.pane).unwrap().title.clone();
+    feed(&mut h.app, TermEvent::Title("⠋ grok".into()));
+    let osc = title(&h.app);
+    window_titles(&mut h.app);
+
+    feed(&mut h.app, status_set("", Some("Fix\u{202E} the build")));
+    assert_eq!(title(&h.app), "Fix the build", "cleaned like OSC 0/2");
+    assert_eq!(window_titles(&mut h.app), ["Fix the build"]);
+    feed(&mut h.app, status_set("task/1", Some("subagent")));
+    assert_eq!(title(&h.app), "Fix the build", "child records are not used");
+    feed(&mut h.app, TermEvent::Title("other".into()));
+    assert_eq!(title(&h.app), "Fix the build", "OSC 0/2 comes after it");
+    feed(&mut h.app, TermEvent::Title("⠋ grok".into()));
+
+    let pane = h.app.panes.get_mut(tab.pane).unwrap();
+    pane.set_custom_title(Some("Mine"));
+    assert_eq!(title(&h.app), "Mine", "a renamed tab keeps its name");
+    h.app
+        .panes
+        .get_mut(tab.pane)
+        .unwrap()
+        .set_custom_title(None);
+    assert_eq!(title(&h.app), "Fix the build");
+
+    feed(&mut h.app, status_set("", None));
+    assert_eq!(title(&h.app), osc, "a record without a title clears it");
+    window_titles(&mut h.app);
+
+    for end in [
+        TermEvent::ProgramStatus(kelp_core::StatusChange::Cleared),
+        TermEvent::ProgramStatus(kelp_core::StatusChange::Removed { id: String::new() }),
+        TermEvent::PromptStart,
+    ] {
+        feed(&mut h.app, status_set("", Some("session")));
+        assert_eq!(title(&h.app), "session");
+        window_titles(&mut h.app);
+        feed(&mut h.app, end.clone());
+        assert_eq!(title(&h.app), osc, "{end:?}");
+        assert_eq!(
+            window_titles(&mut h.app),
+            std::slice::from_ref(&osc),
+            "{end:?}"
+        );
+    }
+    feed(&mut h.app, status_set("", Some("session")));
+    h.app.main_message(MainMsg::ChildExit(tab.pane, None));
+    assert_eq!(title(&h.app), osc, "the child exited");
+}
+
+/// OSC 9;4：没有 agent 状态时 tab 上转圈（暂停也是），2 是 Error，0 清掉；回到提示符、子进程
+/// 退出也清掉。有 agent 状态（Idle 也算）时不看它。不进角标，不发 AGENT_NOTIFY。
+#[test]
+#[cfg(target_os = "macos")]
+fn progress_shows_on_a_tab_without_an_agent() {
+    use crate::tabbar::TabStatus;
+    use kelp_agents::AgentState;
+    use kelp_core::ProgressState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.set_app_active(false);
+    let tab = open_fake_tab(&mut app, "exec sleep 30", None);
+    let feed = |app: &mut Session, event: TermEvent| app.handle_core_events(tab.pane, vec![event]);
+    let status = |app: &Session| app.panes.get(tab.pane).unwrap().tab_status(Instant::now());
+    super::render::agent_notices(&mut app);
+
+    for (state, want) in [
+        (ProgressState::Set(30), Some(TabStatus::Working)),
+        (ProgressState::Indeterminate, Some(TabStatus::Working)),
+        (ProgressState::Paused(Some(30)), Some(TabStatus::Working)),
+        (ProgressState::Error(None), Some(TabStatus::Error)),
+        (ProgressState::Clear, None),
+    ] {
+        feed(&mut app, TermEvent::Progress(state));
+        assert_eq!(status(&app), want, "{state:?}");
+        assert_eq!(app.tab_shown(tab.tab, Instant::now()).status, want);
+        assert_eq!(super::render::agent_notices(&mut app), [], "{state:?}");
+        assert_eq!(app.dock_badge, None, "{state:?}");
+    }
+
+    feed(&mut app, TermEvent::Progress(ProgressState::Indeterminate));
+    feed(&mut app, TermEvent::PromptStart);
+    assert_eq!(status(&app), None, "back at the prompt");
+    feed(&mut app, TermEvent::Progress(ProgressState::Indeterminate));
+    report(&mut app, tab.pane, AgentState::Idle);
+    assert_eq!(status(&app), None, "an idle agent wins");
+    report(&mut app, tab.pane, AgentState::Blocked(None));
+    assert_eq!(status(&app), Some(TabStatus::Blocked(None)));
+
+    let other = open_fake_tab(&mut app, "exec sleep 30", None);
+    app.handle_core_events(
+        other.pane,
+        vec![TermEvent::Progress(ProgressState::Indeterminate)],
+    );
+    app.main_message(MainMsg::ChildExit(other.pane, None));
+    assert_eq!(
+        app.panes
+            .get(other.pane)
+            .unwrap()
+            .tab_status(Instant::now()),
+        None,
+        "the child exited"
+    );
+}
+
+/// 进度变了要一帧（tab 上的图标跟着变），一样的进度再来不要帧：程序每个百分比都报一次。
+#[test]
+fn progress_changes_ask_for_a_frame() {
+    use kelp_core::ProgressState;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    let wanted = |app: &Session| {
+        let mut v = Vec::new();
+        app.take_frames_wanted(&mut v);
+        !v.is_empty()
+    };
+    wanted(&h.app);
+    let feed = |app: &mut Session, state| {
+        app.handle_core_events(tab.pane, vec![TermEvent::Progress(state)]);
+    };
+
+    feed(&mut h.app, ProgressState::Indeterminate);
+    assert!(wanted(&h.app), "started");
+    h.app.render(WIN);
+    wanted(&h.app);
+    feed(&mut h.app, ProgressState::Indeterminate);
+    assert!(!wanted(&h.app), "the same progress again");
+    feed(&mut h.app, ProgressState::Clear);
+    assert!(wanted(&h.app), "cleared");
+    h.app.render(WIN);
+    wanted(&h.app);
+    feed(&mut h.app, ProgressState::Clear);
+    assert!(!wanted(&h.app), "cleared again");
 }
