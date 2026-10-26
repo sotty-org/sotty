@@ -43,6 +43,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     var sessionImageStale = false
     private(set) weak var runtime: Runtime?
 
+    /// 最后一次从 Rust 取的恢复数据（编码时、退出释放前）。Rust 的窗口释放以后 AppKit 再编码就交这份。
+    private(set) var lastRestorableState: Data?
+    /// 取这个窗口现在要存的恢复数据（kelp_window_restorable_state），没有时 nil。测试换掉：Rust
+    /// 还没给数据时也能测编码。
+    static var restorableState: (kelp_window_t) -> Data? = { handle in
+        let state = kelp_window_restorable_state(handle)
+        defer { kelp_string_free(state) }
+        return state.ptr == nil ? nil : Clipboard.data(state)
+    }
+
     /// 显示着的查找栏（FIND_SHOW 到 FIND_HIDE）。
     private(set) var findBar: FindBar?
     /// 查找栏交给 Rust 的（kelp_window_find_*）。测试换成记录的。
@@ -155,11 +165,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// display link 在跑（等下一个 vsync 画）；nil 是没用 display link。测试用。
     var frameLinkRunning: Bool? { frameLink?.isRunning }
 
-    /// 释放 Rust 的窗口，再关掉 NSWindow。返回后 Rust 不会再发带这个窗口的效果。
-    func detach() {
+    /// 释放 Rust 的窗口，再关掉 NSWindow。返回后 Rust 不会再发带这个窗口的效果。closing 是 false
+    /// 时（退出）NSWindow 不关，delegate 留着，AppKit 还能来要恢复数据：释放前先取一份，最后一次
+    /// RESTORABLE_CHANGED 以后 AppKit 还没来编码的话，交的也是最新的。
+    func detach(closing: Bool = true) {
         frameLink?.invalidate()
         frameLink = nil
         if let handle {
+            if !closing { lastRestorableState = Self.restorableState(handle) }
             self.handle = nil
             kelp_window_free(handle)
         }
@@ -173,6 +186,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             self.keyUpMonitor = nil
         }
         view.input = nil
+        guard closing else { return }
         window.delegate = nil
         window.close()
     }
@@ -347,6 +361,15 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     // MARK: NSWindowDelegate
 
+    /// AppKit 存窗口状态时调（RESTORABLE_CHANGED 以后由它挑时间）。Rust 的窗口还在就要一份新的，
+    /// 已经释放了（退出时）就交最后那份。没有数据（never、窗口里没有 tab）时什么也不存。
+    func window(_ window: NSWindow, willEncodeRestorableState state: NSCoder) {
+        if let handle { lastRestorableState = Self.restorableState(handle) }
+        if let lastRestorableState {
+            state.encode(lastRestorableState as NSData, forKey: SessionRestore.stateKey)
+        }
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         if let handle { kelp_window_set_focus(handle, true) }
     }
@@ -461,6 +484,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_CLOSE_WINDOW:
             runtime?.agentTabsChanged()
             if let runtime { runtime.closeWindow(self) } else { detach() }
+        case KELP_EFFECT_RESTORABLE_CHANGED:
+            window.invalidateRestorableState()
         case KELP_EFFECT_AGENT_NOTIFY:
             // title 只在这次回调期间有效：先拷下来。可能带路径、主机名，不写日志。
             let notice = data.agent_notify

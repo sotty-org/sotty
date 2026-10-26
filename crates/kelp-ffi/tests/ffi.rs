@@ -519,6 +519,7 @@ esac
         panes_move_into_tabs_through_the_c_abi(&env);
         tabs_move_between_windows_through_the_c_abi(&env);
         a_second_window_through_the_c_abi(&env);
+        restore_through_the_c_abi(&env);
         settings_through_the_c_abi(&env);
         reduce_transparency_turns_the_background_opaque(&env);
         a_failed_editor_shows_a_notice(&env);
@@ -1341,6 +1342,106 @@ esac
             kelp_app_free(app);
         }
         drop(layer);
+        take_seen();
+    }
+
+    /// 会话恢复：RESTORABLE_CHANGED 每次派发最多一个（收到它时在效果回调里调回 kelp_* 又换了
+    /// 活动 tab，这一次派发里不再发，下一次派发发）；存出来的数据交给新窗口，定下网格时按它开 tab；NULL 和定下
+    /// 网格以后交的不收。
+    fn restore_through_the_c_abi(env: &Env) {
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x5C);
+        assert_eq!(unsafe { kelp_app_restore_mode(app) }, RESTORE_SYSTEM);
+        let changed = |seen: &[Seen], ud: usize| {
+            seen.iter()
+                .filter(|s| s.tag == EFFECT_RESTORABLE_CHANGED && s.win_ud == ud)
+                .count()
+        };
+        unsafe { kelp_app_tick(app, null_mut()) };
+        take_seen();
+
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        let new_tab = id_of(&commands(&spec), "New Tab");
+        env.set_mode("idle");
+        assert_eq!(
+            unsafe { kelp_window_command(win, new_tab, false) },
+            COMMAND_DONE
+        );
+        let tabs = wait_for(app, EFFECT_TABS_CHANGED)
+            .into_iter()
+            .filter_map(|s| s.tabs)
+            .next_back()
+            .unwrap();
+        let ids: Vec<u64> = tabs["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_u64().unwrap())
+            .collect();
+        let (a, b) = (ids[0], ids[1]);
+        assert_eq!(tabs["active"], b);
+        unsafe { kelp_app_tick(app, null_mut()) };
+        take_seen();
+
+        // 切到 a（当场派发）：收到 RESTORABLE_CHANGED 时在回调里又切回 b。
+        let reentered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = reentered.clone();
+        let target = win as usize;
+        set_hook(move |seen| {
+            if seen.tag == EFFECT_RESTORABLE_CHANGED && !flag.replace(true) {
+                unsafe { kelp_tab_select(target as *mut Window, b) };
+            }
+        });
+        unsafe { kelp_tab_select(win, a) };
+        clear_hook();
+        assert!(reentered.get(), "the switch to a was sent in the same call");
+        let seen = take_seen();
+        assert_eq!(changed(&seen, 0x5C), 1, "one per dispatch: {seen:?}");
+        let active: Vec<_> = seen
+            .iter()
+            .filter_map(|s| s.tabs.as_ref())
+            .map(|t| t["active"].clone())
+            .collect();
+        assert_eq!(active.last(), Some(&serde_json::json!(b)), "{active:?}");
+        unsafe { kelp_app_tick(app, null_mut()) };
+        assert_eq!(
+            changed(&take_seen(), 0x5C),
+            1,
+            "the next dispatch sends the switch back"
+        );
+        unsafe { kelp_app_tick(app, null_mut()) };
+        assert_eq!(changed(&take_seen(), 0x5C), 0);
+
+        let state = take_string(unsafe { kelp_window_restorable_state(win) }).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(json["kelp_session"], 1);
+        assert_eq!(json["tabs"].as_array().unwrap().len(), 2);
+        assert_eq!(json["active"], 1);
+
+        let layer2 = CAMetalLayer::new();
+        let win2 = layer_window(app, &layer2, 0x5E);
+        assert!(!unsafe { kelp_window_restore(win2, std::ptr::null(), 0) });
+        assert!(!unsafe { kelp_window_restore(win2, c"{}".as_ptr().cast(), 2) });
+        assert!(unsafe { kelp_window_restore(win2, state.as_ptr(), state.len()) });
+        env.set_mode("idle");
+        take_seen();
+        titlebar(win2);
+        let restored = wait_for(app, EFFECT_TABS_CHANGED)
+            .into_iter()
+            .filter(|s| s.win_ud == 0x5E)
+            .filter_map(|s| s.tabs)
+            .next_back()
+            .expect("the restored window sent its tabs");
+        assert_eq!(restored["tabs"].as_array().unwrap().len(), 2, "{restored}");
+        assert!(!unsafe { kelp_window_restore(win2, state.as_ptr(), state.len()) });
+        unsafe {
+            kelp_window_free(win2);
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop((layer, layer2));
         take_seen();
     }
 
