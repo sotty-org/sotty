@@ -21,6 +21,12 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
+mod page_buf;
+
+pub use page_buf::{
+    POOL_LIMIT, PageBuf, PageBufStats, ZeroBits, page_buf_stats, recycling, reset_page_buf_peak,
+};
+
 /// 从这么大起直接向系统要页：xzone 从这里起按 huge chunk 处理、放进上面说的缓存。
 pub const BIG: usize = 2 << 20;
 
@@ -397,6 +403,15 @@ mod reclaim {
     }
 }
 
+/// 这些测试一个一个跑（`PageBuf` 的测试也用它）。好几个测试要看某个地址还映射着没有（`mapped_at`），
+/// 并行时别的测试可能刚好把刚还掉的地址映射走，结果时对时错（加了 `a_missed_extend_returns_what_it_mapped`
+/// 以后，15 轮里错了 6 轮）。
+#[cfg(test)]
+fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,12 +434,7 @@ mod tests {
         }
     }
 
-    /// 这些测试一个一个跑。好几个测试要看某个地址还映射着没有（`mapped_at`），并行时别的测试可能刚好把
-    /// 刚还掉的地址映射走，结果时对时错（加了 `a_missed_extend_returns_what_it_mapped` 以后，15 轮里错了 6 轮）。
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    use crate::test_serial as serial;
 
     fn layout(size: usize, align: usize) -> Layout {
         Layout::from_size_align(size, align).unwrap()
