@@ -237,6 +237,59 @@ fn the_first_osc7_replaces_the_launch_directory() {
     assert_eq!(launch_cwd(&h.app, tab), None);
 }
 
+/// 分屏：新 pane 拿到焦点，还没报 OSC 7 时按它启动的目录分组，tab 留在原来的组里，不闪进
+/// Other。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_split_keeps_the_tab_in_its_folder_group() {
+    let (_dir, [repo, src, _]) = folders();
+    let mut h = spawning("exec sleep 30");
+    h.app.open_tab_in(WIN, None, Some(src.clone()));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    let in_repo = Some(vec![group(
+        GroupKey::Folder(Arc::from(repo.as_path())),
+        &[tab],
+    )]);
+    pump_until(&mut h.app, "src's root arrives", |app| {
+        app.sidebar_groups(WIN) == in_repo
+    });
+    // 侧栏占了左边，窗口要够宽，右边才放得下两个 pane。
+    h.app.set_titlebar(WIN, TitlebarMetrics::default());
+    h.app.resize_view(WIN, (1400.0, 700.0), 1.0);
+    let before = h.app.panes.focused_id(tab).unwrap();
+    h.app.split(WIN, crate::pane_tree::SplitDir::Right);
+    let after = h.app.panes.focused_id(tab).unwrap();
+    assert_ne!(after, before, "the new pane has the focus");
+    let pane = h.app.panes.get(after).unwrap();
+    assert_eq!(pane.reported_cwd, None);
+    assert_eq!(pane.launch_cwd.as_deref(), Some(src.as_path()));
+    h.app.render(WIN);
+    assert_eq!(h.app.sidebar_groups(WIN), in_repo);
+}
+
+/// shell 起不来、新 tab 没开成：不给它留项目根的记录。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_that_fails_to_start_leaves_no_root_behind() {
+    let (_dir, [repo, src, _]) = folders();
+    let mut h = spawning("exec sleep 30");
+    h.app.open_tab_in(WIN, None, Some(src.clone()));
+    let source = ws(&h.app).tabs.active().unwrap();
+    pump_until(&mut h.app, "src's root arrives", |app| {
+        app.sidebar_groups(WIN)
+            == Some(vec![group(
+                GroupKey::Folder(Arc::from(repo.as_path())),
+                &[source],
+            )])
+    });
+    let remembered = h.app.roots.tabs();
+    h.app.test_shell = Some(("/no/such/kelp/shell".into(), Vec::new()));
+    // 新目录在来源的项目根下面：开成了的话会继承。
+    h.app.open_tab_in(WIN, Some(source), Some(src.clone()));
+    assert_eq!(ws(&h.app).tabs.len(), 1, "the tab did not open");
+    assert_eq!(h.app.roots.tabs(), remembered);
+}
+
 /// 按文件夹分组、侧栏在左，按 `saved` 恢复一个窗口：一个 tab，一个 pane，目录是 `cwd`，存下的
 /// 项目根是 `root`。pane 跑真的 kelp-vt 和 `/bin/sh -c script`。返回时已经 start，还没跑过主线程
 /// 队列（后台找到的项目根都还没收）。
