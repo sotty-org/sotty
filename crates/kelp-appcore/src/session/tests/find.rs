@@ -738,6 +738,26 @@ fn escape_closes_the_find_bar_and_skips_the_terminal() {
     );
 }
 
+/// 查找栏开着时，带 Option、Control 的 Esc 也交给终端，查找栏不关。每种单开一个终端：屏幕满了
+/// 以后 [`mark`] 数不出新的一行。
+#[test]
+#[cfg(target_os = "macos")]
+fn option_and_control_escape_reach_the_terminal() {
+    use kelp_core::Modifiers as M;
+    for mods in [M::ALT, M::CTRL] {
+        let (mut h, wakes, tab, mut bar) = byte_echo();
+        h.app.perform(WIN, Action::Find);
+        take_bar(&mut h.app, &mut bar);
+        h.app.handle_key(WIN, esc(mods, KeyState::Press));
+        h.app.handle_key(WIN, esc(mods, KeyState::Release));
+        let shown = mark(&mut h, &wakes, &mut bar, tab);
+        assert!(shown.contains("got1b"), "{mods:?}: {shown}");
+        take_bar(&mut h.app, &mut bar);
+        assert_eq!(bar.hides, 0, "{mods:?}");
+        assert!(h.app.windows.get(WIN).unwrap().find.open, "{mods:?}");
+    }
+}
+
 /// 拖着 tab 时查找栏开着：Esc 只取消拖动，查找栏不关；松开鼠标以后再按 Esc 才关。
 #[test]
 #[cfg(target_os = "macos")]
