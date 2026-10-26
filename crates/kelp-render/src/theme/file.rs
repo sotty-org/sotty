@@ -87,7 +87,7 @@ fn rgba(c: Rgb) -> Rgba {
 }
 
 /// `[ui]` 的键。`close_hover_background` 只给自带主题保持原来的颜色用，不写进给用户的 schema
-const UI_KEYS: [&str; 15] = [
+const UI_KEYS: [&str; 17] = [
     "chrome_background",
     "chrome_background_inactive",
     "tab_active_background",
@@ -103,6 +103,8 @@ const UI_KEYS: [&str; 15] = [
     "overlay_background",
     "overlay_border",
     "overlay_text",
+    "find_match_background",
+    "find_current_background",
 ];
 
 /// `config.toml` 的 `[colors]`：键和主题文件的 `[terminal]`、`[ui]` 相同，全部可省。
@@ -335,6 +337,11 @@ pub(super) fn parse(
 /// 失焦时活动 tab 和 tab 栏底色至少要有的对比度
 const TAB_SEPARATION: f64 = 1.1;
 
+/// 查找高亮推导的不透明度：从 palette[3]（黄）推导。不用 accent：选区色常常也偏蓝，分不开。
+/// 匹配淡一些，字照常看得清；当前项浓一些，另有边框
+const FIND_MATCH_ALPHA: u8 = 90;
+const FIND_CURRENT_ALPHA: u8 = 166;
+
 /// sRGB 空间里从 a 往 b 混 t（0..1）
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -494,5 +501,13 @@ fn derive_ui(
         overlay_bg: get("overlay_background").unwrap_or(Rgba { a: 240, ..chrome }),
         overlay_border: get("overlay_border").unwrap_or(border),
         overlay_text: get("overlay_text").unwrap_or(text),
+        find_match: get("find_match_background").unwrap_or(Rgba {
+            a: FIND_MATCH_ALPHA,
+            ..rgba(t.ansi[3])
+        }),
+        find_current: get("find_current_background").unwrap_or(Rgba {
+            a: FIND_CURRENT_ALPHA,
+            ..rgba(t.ansi[3])
+        }),
     }
 }

@@ -97,13 +97,25 @@ impl Session {
         self.redraw(win);
     }
 
-    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）。点击、悬停、滚动都按它排。
+    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）。点击、悬停、滚动都按它排。组变了，
+    /// 指针下面可能换了一行，重新算悬停。
     pub(super) fn refresh_groups(&mut self, win: WindowId) {
         let groups = self
             .sidebar_groups(win)
             .map(|groups| (self.group_by, groups));
-        if let Some(w) = self.windows.view_mut(win) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        if w.groups != groups {
             w.groups = groups;
+            self.rehover(win);
+        }
+    }
+
+    /// 侧栏的行变了（换组、收起、展开）：按指针现在的位置重新算悬停。
+    fn rehover(&mut self, win: WindowId) {
+        if let Some(pos) = self.windows.get(win).and_then(|w| w.pointer) {
+            self.hover(win, pos);
         }
     }
 
@@ -122,6 +134,7 @@ impl Session {
         if !w.collapsed.remove(&key) {
             w.collapsed.insert(key);
         }
+        self.rehover(win);
         self.redraw(win);
     }
 
@@ -177,12 +190,7 @@ impl Session {
             return;
         }
         pane.reported_cwd = cwd;
-        let panes = &self.panes;
-        self.roots.retain(|cwd| {
-            panes
-                .values()
-                .any(|p| p.reported_cwd.as_deref() == Some(cwd))
-        });
+        self.forget_unused_roots();
         if self.group_by == GroupBy::Folder
             && let Some(win) = self.panes.tab_of(id).and_then(|t| self.windows.of_tab(t))
         {
@@ -194,6 +202,18 @@ impl Session {
     pub(super) fn forget_tab_groups(&mut self, tab: TabId) {
         self.overrides.forget(tab);
         self.roots.forget(tab);
+        self.forget_unused_roots();
+    }
+
+    /// 没有 pane 在用的目录从项目根的记录里删掉（cwd 换了、pane 关了）：回来时重新找，中间可能
+    /// `git init` 过。
+    pub(super) fn forget_unused_roots(&mut self) {
+        let panes = &self.panes;
+        self.roots.retain(|cwd| {
+            panes
+                .values()
+                .any(|p| p.reported_cwd.as_deref() == Some(cwd))
+        });
     }
 
     /// 按看到的顺序选 tab（§9，⌘ 数字、Show Next Tab 这些）。侧栏分组时 `pick` 拿到看到的 tab

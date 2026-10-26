@@ -20,6 +20,7 @@ pub mod dialog;
 pub mod drop_zone;
 #[cfg(test)]
 pub mod fake_core;
+pub mod find;
 pub mod frame;
 #[cfg(feature = "frame-stats")]
 mod frame_bench;

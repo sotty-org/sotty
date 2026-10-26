@@ -641,19 +641,21 @@ fn theme_view(entry: &ThemeEntry) -> Value {
 /// 的。v1 的快捷键写死，只读。
 fn controls(page: &Page) -> Value {
     let bar = commands::menu_bar();
-    let rows = |items: &[MenuItemSpec]| -> Vec<Value> {
+    // 子菜单里的（Edit > Find）照样列，排在子菜单所在的位置。
+    fn rows(items: &[MenuItemSpec]) -> Vec<Value> {
         items
             .iter()
-            .filter_map(|item| match item {
+            .flat_map(|item| match item {
                 MenuItemSpec::Command {
                     title,
                     shortcut: Some(shortcut),
                     ..
-                } => Some(shortcut_item(title, shortcut)),
-                _ => None,
+                } => vec![shortcut_item(title, shortcut)],
+                MenuItemSpec::Submenu { items, .. } => rows(items),
+                _ => Vec::new(),
             })
             .collect()
-    };
+    }
     let mut app = rows(&bar.app_items);
     if let (_, Some(quit)) = &bar.quit {
         app.push(shortcut_item(&format!("Quit {}", bar.app_name), quit));
@@ -1430,6 +1432,38 @@ mod tests {
         assert_eq!(shortcut_text(&key("\u{F702}", false, true, false)), "⌥⌘←");
         assert_eq!(shortcut_text(&key("\u{F703}", true, false, false)), "⌃⌘→");
         assert_eq!(shortcut_text(&key("\r", false, false, false)), "⌘↩");
+    }
+
+    /// 子菜单里带快捷键的项（Edit > Find）也列在 Controls 页上，排在子菜单所在的位置。
+    #[test]
+    fn submenu_shortcuts_are_on_the_controls_page() {
+        let view = Home::new(None).window().view();
+        let edit = view["pages"][2]["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["title"] == "Edit")
+            .unwrap();
+        let rows: Vec<(&str, &str)> = edit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["title"].as_str().unwrap(), i["value"].as_str().unwrap()))
+            .collect();
+        let at = rows
+            .iter()
+            .position(|(title, _)| *title == "Find…")
+            .expect("Find… is listed");
+        assert_eq!(rows[at - 1].0, "Select All");
+        assert_eq!(
+            rows[at..at + 4],
+            [
+                ("Find…", "⌘F"),
+                ("Find Next", "⌘G"),
+                ("Find Previous", "⇧⌘G"),
+                ("Use Selection for Find", "⌘E"),
+            ]
+        );
     }
 
     /// Controls 页上的快捷键都印得出来：AppKit 的功能键码位（私用区）和控制字符要换成符号，

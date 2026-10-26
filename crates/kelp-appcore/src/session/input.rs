@@ -177,6 +177,10 @@ impl Session {
                 }
             }
             Action::ToggleSidebar => self.toggle_sidebar(win),
+            Action::Find
+            | Action::FindNext
+            | Action::FindPrevious
+            | Action::UseSelectionForFind => self.find_command(win, action),
             // 子进程退出了的 pane 不发：和别的带修饰键的按键一样，什么也不做（`closes_exited_pane`）。
             Action::TextEdit(edit) => {
                 if self.active_pane(win).is_some_and(|p| p.exited.is_none()) {

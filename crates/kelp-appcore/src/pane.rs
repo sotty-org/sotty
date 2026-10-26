@@ -130,6 +130,8 @@ pub struct Pane {
     pub composing: bool,
     /// 上次收到 OSC 7 时的 [`Pane::cwd`]，按文件夹分组用：侧栏排组时不用每个 pane 都锁内核。
     pub reported_cwd: Option<Arc<Path>>,
+    /// 内核支持搜索（[`kelp_core::TerminalCore::search_space`]），创建时问一次。
+    searchable: bool,
 }
 
 impl Pane {
@@ -170,6 +172,9 @@ impl Pane {
             }
         };
 
+        let searchable = core
+            .search_space(&kelp_core::SearchQuery::new(" ", false))
+            .is_some();
         let core: SharedCore = Arc::new(FairMutex::new(core));
         let (sender, _thread) = pty_io::spawn_tracked(pty, core.clone(), listener, true, &ptys)?;
         // 不 join：PTY 线程退出前要 drop Pty（会阻塞 wait 子进程），让它自己结束。
@@ -204,6 +209,7 @@ impl Pane {
             probe_pending: false,
             composing: false,
             reported_cwd: None,
+            searchable,
         })
     }
 
@@ -271,6 +277,11 @@ impl Pane {
 
     pub fn core(&self) -> &SharedCore {
         &self.core
+    }
+
+    /// 能不能在这个 pane 里查找（内核支持搜索）。
+    pub fn searchable(&self) -> bool {
+        self.searchable
     }
 
     /// 换调色板（主题或明暗变了）。内核可能因此产生应答（开了 mode 2031 时的 997 通知），
@@ -792,8 +803,26 @@ impl Pane {
         blink_on: impl FnOnce(bool) -> bool,
         text_on: bool,
     ) {
+        self.draw_with_find(frame, rect, blink_on, text_on, None);
+    }
+
+    /// 同 [`Pane::draw`]，`find` 是查着这个 pane 的查找状态：按这一帧的快照（视口的位置）把视口里的
+    /// 匹配交给渲染端画高亮。没在查这个 pane 时为 None，清掉上次的高亮。
+    pub fn draw_with_find(
+        &mut self,
+        frame: &mut kelp_render::Frame<'_>,
+        rect: kelp_render::ui::Rect,
+        blink_on: impl FnOnce(bool) -> bool,
+        text_on: bool,
+        find: Option<&crate::find::FindState>,
+    ) {
         self.prepare_draw(blink_on);
         self.view.set_text_blink_on(text_on);
+        let spans = find.map_or_else(Vec::new, |f| {
+            let snap = self.snapshot.borrow();
+            f.spans(snap.viewport.top, snap.rows_count, snap.cols)
+        });
+        self.view.set_find_highlights(&spans);
         frame.pane(&mut self.view, &mut self.snapshot.borrow_mut(), rect);
     }
 

@@ -43,6 +43,26 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     var sessionImageStale = false
     private(set) weak var runtime: Runtime?
 
+    /// 显示着的查找栏（FIND_SHOW 到 FIND_HIDE）。
+    private(set) var findBar: FindBar?
+    /// 查找栏交给 Rust 的（kelp_window_find_*）。测试换成记录的。
+    lazy var findActions = FindBar.Actions(
+        query: { [unowned self] text, caseSensitive in
+            guard let handle = self.handle else { return }
+            // 文字里有 NUL 时 withCString 会在那里截断，Rust 就查到那里为止。
+            text.withCString { kelp_window_find_query(handle, $0, caseSensitive) }
+        },
+        step: { [unowned self] backward in
+            if let handle = self.handle { kelp_window_find_step(handle, backward) }
+        },
+        close: { [unowned self] in
+            if let handle = self.handle { kelp_window_find_close(handle) }
+        },
+        placed: { [unowned self] rect in
+            guard let handle = self.handle else { return }
+            var r = kelp_rect_s(x: rect.minX, y: rect.minY, w: rect.width, h: rect.height)
+            kelp_window_find_bar_rect(handle, &r)
+        })
     /// 正在就地改名的输入框和它的编号（BEGIN_INLINE_EDIT）。结束时的回调也清它。
     private var inlineEdit: (id: UInt64, field: InlineField)?
     /// 就地编辑结束了：提交时带文字，取消时 nil（kelp_inline_edit_ended）。测试换成记录的闭包。
@@ -426,6 +446,18 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         case KELP_EFFECT_DRAG_IMAGE:
             // 同上。
             if let image = data.drag_image { dragImageArrived(image.pointee) }
+        case KELP_EFFECT_FIND_SHOW:
+            // query 只在这次回调期间有效：先拷下来。
+            let bar = data.find_bar
+            showFindBar(query: Clipboard.string(bar.query), caseSensitive: bar.case_sensitive, focus: bar.focus)
+        case KELP_EFFECT_FIND_HIDE:
+            findBar?.dismiss(focusTo: view)
+            findBar = nil
+        case KELP_EFFECT_FIND_STATUS:
+            findBar?.update(FindStatus(data.find_status))
+        case KELP_EFFECT_FIND_FRAME:
+            let r = data.rect
+            findBar?.place(in: CGRect(x: r.x, y: r.y, width: r.w, height: r.h))
         case KELP_EFFECT_CLOSE_WINDOW:
             runtime?.agentTabsChanged()
             if let runtime { runtime.closeWindow(self) } else { detach() }
@@ -438,6 +470,23 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             return false
         }
         return true
+    }
+
+    // MARK: 查找栏
+
+    /// 没显示时建一个叠到 view 上（先摆在 view 的右上角，同一次派发里的 FIND_FRAME 再摆准），再换
+    /// 文字和开关。
+    private func showFindBar(query: String, caseSensitive: Bool, focus: Bool) {
+        let bar: FindBar
+        if let findBar {
+            bar = findBar
+        } else {
+            bar = FindBar(actions: findActions)
+            view.addSubview(bar)
+            bar.place(in: CGRect(origin: .zero, size: view.bounds.size))
+            findBar = bar
+        }
+        bar.show(query: query, caseSensitive: caseSensitive, focus: focus)
     }
 
     // MARK: 右键菜单和就地改名

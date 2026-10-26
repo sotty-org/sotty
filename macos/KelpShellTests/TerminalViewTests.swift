@@ -75,7 +75,8 @@ final class Recorder: TerminalInput {
         buttons.append((press, button, point, clickCount))
     }
     func mouseMove(at point: CGPoint, mods: UInt32) { moves.append(point) }
-    func mouseExit() {}
+    var exits = 0
+    func mouseExit() { exits += 1 }
     func scroll(
         at point: CGPoint, dx: Double, dy: Double, precise: Bool, phase: UInt8,
         momentumPhase: UInt8, mods: UInt32

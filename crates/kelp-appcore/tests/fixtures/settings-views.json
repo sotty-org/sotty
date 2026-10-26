@@ -391,6 +391,26 @@
               },
               {
                 "kind": "shortcut",
+                "title": "Find…",
+                "value": "⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Next",
+                "value": "⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Previous",
+                "value": "⇧⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Use Selection for Find",
+                "value": "⌘E"
+              },
+              {
+                "kind": "shortcut",
                 "title": "Clear to Start",
                 "value": "⌘K"
               }
@@ -986,6 +1006,26 @@
               },
               {
                 "kind": "shortcut",
+                "title": "Find…",
+                "value": "⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Next",
+                "value": "⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Previous",
+                "value": "⇧⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Use Selection for Find",
+                "value": "⌘E"
+              },
+              {
+                "kind": "shortcut",
                 "title": "Clear to Start",
                 "value": "⌘K"
               }
@@ -1565,6 +1605,26 @@
               },
               {
                 "kind": "shortcut",
+                "title": "Find…",
+                "value": "⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Next",
+                "value": "⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Previous",
+                "value": "⇧⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Use Selection for Find",
+                "value": "⌘E"
+              },
+              {
+                "kind": "shortcut",
                 "title": "Clear to Start",
                 "value": "⌘K"
               }
@@ -2141,6 +2201,26 @@
                 "kind": "shortcut",
                 "title": "Select All",
                 "value": "⌘A"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find…",
+                "value": "⌘F"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Next",
+                "value": "⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Find Previous",
+                "value": "⇧⌘G"
+              },
+              {
+                "kind": "shortcut",
+                "title": "Use Selection for Find",
+                "value": "⌘E"
               },
               {
                 "kind": "shortcut",

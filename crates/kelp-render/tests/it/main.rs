@@ -6,6 +6,7 @@ mod cell_height;
 mod chrome_layer;
 mod contrast;
 mod cursor_blink;
+mod find_highlight;
 mod golden;
 mod gpu_errors;
 mod gpu_timing;

@@ -567,15 +567,43 @@ final class RuntimeTests: XCTestCase {
 
     // MARK: 多窗口
 
-    /// 菜单项的编号，按标题找。
+    /// 菜单项的编号，按标题找，子菜单里的也找（Edit 下的 Find 这些）。
     func commandID(_ runtime: Runtime, _ title: String) throws -> UInt32 {
         let spec = try XCTUnwrap(runtime.menuSpec())
+        var entries = spec.appItems + spec.menus.flatMap(\.items)
         var found: UInt32?
-        for case let .command(id, name, _, _, _) in spec.appItems + spec.menus.flatMap(\.items)
-        where name == title {
-            found = id
+        while let entry = entries.popLast() {
+            switch entry {
+            case let .command(id, name, _, _, _) where name == title:
+                found = id
+            case let .submenu(_, _, items):
+                entries += items
+            default:
+                continue
+            }
         }
         return try XCTUnwrap(found, "no \(title) in the menu spec")
+    }
+
+    /// 打勾来自真库：View 菜单 Group Tabs 子菜单里勾的是现在的分组方式（默认 None）。终端窗口是 key
+    /// 时问窗口，不是时问 app，两条路都要把 checked 带回来。
+    func testGroupTabsChecksTheCurrentGrouping() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        controller.pushGeometry()
+        let menu = MenuBar.make(try XCTUnwrap(runtime.menuSpec()), commands: runtime)
+        let groups = try XCTUnwrap(
+            menu.items.compactMap(\.submenu).flatMap(\.items).first { $0.title == "Group Tabs" }?.submenu)
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        for key in [controller.window, nil] {
+            MenuKeys.keyWindow = { key }
+            for item in groups.items { item.state = .mixed }
+            groups.update()
+            let states = groups.items.filter { !$0.isSeparatorItem }.map { ($0.title, $0.state) }
+            XCTAssertEqual(states.filter { $0.1 == .on }.map(\.0), ["None"], "key window: \(key != nil)")
+            XCTAssertEqual(states.filter { $0.1 == .mixed }.map(\.0), [], "every item was validated")
+        }
     }
 
     /// New Window：Rust 在 tick 里发 NEW_WINDOW，Swift 不在派发途中建，下一轮 run loop 才建；带着

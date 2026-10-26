@@ -17,8 +17,10 @@ use crate::font::{CellMetrics, FontBackend, GlyphKind, Style};
 use crate::glyph::{Glyphs, Lookup};
 use crate::sprite::Special;
 
+mod find;
 mod preedit;
 
+pub use find::FindSpan;
 pub use preedit::Preedit;
 
 #[repr(C)]
@@ -403,6 +405,12 @@ pub struct PaneView {
     row_y_dirty: bool,
     row_y_gpu: Option<wgpu::Buffer>,
     row_bind: Option<wgpu::BindGroup>,
+    /// app 设的查找高亮（`set_find_highlights`）
+    find: Vec<FindSpan>,
+    /// GPU 上的查找高亮实例，和建的时候复用的临时缓冲
+    find_instances: Vec<CellInstance>,
+    find_scratch: Vec<CellInstance>,
+    find_buffer: Option<wgpu::Buffer>,
 }
 
 pub(crate) struct BuildCtx<'a, B: FontBackend> {
@@ -436,6 +444,8 @@ impl PaneView {
             hovered: old.hovered,
             preedit_changed: old.preedit.is_some(),
             preedit: old.preedit,
+            // 留下：查找高亮只在变了时设，要在新的缓冲里重画。
+            find: old.find,
             // 留下：app 每帧都设，留着也无妨。
             unfocused: old.unfocused,
             blink_off: old.blink_off,
@@ -472,6 +482,9 @@ impl PaneView {
             head: 0,
             row_y: Vec::new(),
             row_y_dirty: false,
+            find_instances: Vec::new(),
+            find_scratch: Vec::new(),
+            find_buffer: None,
         };
     }
 
@@ -1086,27 +1099,11 @@ impl PaneView {
         let bytes = std::cell::Cell::new(0);
         let failed = std::cell::Cell::new(false);
         let mut put = |target: &wgpu::Buffer, offset: usize, data: &[u8]| {
-            let Some(size) = wgpu::BufferSize::new(data.len() as u64) else {
-                return;
-            };
-            let slice = belt.allocate(
-                size,
-                wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap(),
-            );
-            let Ok(mut view) = slice.get_mapped_range_mut() else {
+            if stage(belt, encoder, target, offset as u64, data) {
+                bytes.set(bytes.get() + data.len());
+            } else {
                 failed.set(true);
-                return;
-            };
-            view.copy_from_slice(data);
-            drop(view);
-            encoder.copy_buffer_to_buffer(
-                slice.buffer(),
-                slice.offset(),
-                target,
-                offset as u64,
-                size.get(),
-            );
-            bytes.set(bytes.get() + data.len());
+            }
         };
         if self.row_y_dirty && !self.row_y.is_empty() {
             put(
@@ -1206,14 +1203,45 @@ impl PaneView {
         if any(1) {
             text.push(OVER as u32 * n..(OVER as u32 + 1) * n);
         }
+        let find = self
+            .find_buffer
+            .clone()
+            .filter(|_| !self.find_instances.is_empty())
+            .map(|b| (b, 0..self.find_instances.len() as u32));
         Some(GridDraw {
             buffer,
             rows,
             bg: BG as u32 * n..(BG as u32 + 1) * n,
+            find,
             text,
             overlay: SEGMENTS as u32 * n..self.buffer_len as u32,
         })
     }
+}
+
+/// 经渲染器的 StagingBelt 把 `data` 拷到 `target` 的 `offset`，拷贝录进本帧的 encoder。
+/// 暂存块映射失败（设备丢了）时返回 false，什么都不录
+fn stage(
+    belt: &mut wgpu::util::StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Buffer,
+    offset: u64,
+    data: &[u8],
+) -> bool {
+    let Some(size) = wgpu::BufferSize::new(data.len() as u64) else {
+        return true;
+    };
+    let slice = belt.allocate(
+        size,
+        wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap(),
+    );
+    let Ok(mut view) = slice.get_mapped_range_mut() else {
+        return false;
+    };
+    view.copy_from_slice(data);
+    drop(view);
+    encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, offset, size.get());
+    true
 }
 
 #[cfg(feature = "gpu-timing")]
@@ -1274,6 +1302,8 @@ pub(crate) struct GridDraw {
     pub buffer: wgpu::Buffer,
     pub rows: wgpu::BindGroup,
     pub bg: std::ops::Range<u32>,
+    /// 查找高亮：自己的缓冲和实例区间，画在背景之后。没有高亮时是 None
+    pub find: Option<(wgpu::Buffer, std::ops::Range<u32>)>,
     pub text: Vec<std::ops::Range<u32>>,
     pub overlay: std::ops::Range<u32>,
 }

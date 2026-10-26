@@ -297,6 +297,17 @@ impl Session {
             .map(|&(id, rect)| (id, crate::pane_handle::hit(rect, zoomed, x, y)))
     }
 
+    /// 放大着常驻的还原那一格（`pane_handle`）要不要画：放大着，而且没在拖东西（拖选区、拖滚动条、
+    /// 系统拖动会话）。只是按着鼠标不算，不然点一下终端它就闪一下。
+    pub(super) fn zoom_badge(&self, win: WindowId) -> bool {
+        self.active_zoomed(win)
+            && self.system_drag.is_none()
+            && self
+                .windows
+                .get(win)
+                .is_some_and(|ws| !ws.mouse.selecting() && ws.scrollbar.drag.is_none())
+    }
+
     /// 活动 tab 放大着。
     pub(super) fn active_zoomed(&self, win: WindowId) -> bool {
         self.active_tab(win)

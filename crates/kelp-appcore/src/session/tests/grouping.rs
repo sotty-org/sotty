@@ -834,3 +834,334 @@ fn tearing_off_hands_over_to_the_next_row() {
     assert_eq!(ws(&h.app).tabs.active(), Some(t[3]));
     h.app.drag_end(WIN);
 }
+
+/// 组变了（换组、收起、展开），指针没动，下面换了一行：悬停跟着换，× 画在指针下面那个 tab 上。
+#[test]
+#[cfg(target_os = "macos")]
+fn hover_follows_the_rows_when_groups_change() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let tabs: Vec<FakeTab> = (0..3)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    for t in &tabs {
+        report(&mut h.app, t.pane, AgentState::Working);
+    }
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let hovered = |app: &Session| app.windows.view(WIN).unwrap().tab_hover;
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    // 指针停在 b 的 × 上。
+    let at = center(l.tabs[1].slot);
+    let pos = (f64::from(at.0), f64::from(at.1));
+    h.app.pointer_moved(WIN, pos);
+    assert_eq!(hovered(&h.app), Some(Hit::Close(1)));
+
+    // b 闲下来，换到 Other：c 补上来。
+    report(&mut h.app, tabs[1].pane, AgentState::Idle);
+    h.app.render(WIN);
+    assert_eq!(hovered(&h.app), h.app.tab_bar_hit(WIN, pos));
+    assert_eq!(
+        hovered(&h.app),
+        Some(Hit::Close(2)),
+        "c is under the pointer"
+    );
+
+    // 收起 Working（当前 tab c 照样显示）：指针下面换成 Other 的标题。
+    h.app.toggle_group(WIN, 0);
+    assert_eq!(hovered(&h.app), h.app.tab_bar_hit(WIN, pos));
+    assert_ne!(hovered(&h.app), Some(Hit::Close(2)));
+    h.app.toggle_group(WIN, 0);
+    assert_eq!(hovered(&h.app), Some(Hit::Close(2)), "expanded again");
+}
+
+/// 没有 pane 在用的目录不再记项目根：cwd 换了、pane 关了、tab 关了都算。回来时重新找。
+#[test]
+#[cfg(target_os = "macos")]
+fn unused_project_roots_are_forgotten() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let a = open_fake_tab(&mut app, "exec sleep 30", None);
+    let a2 = split_fake(&mut app, a.tab, "exec sleep 30");
+    let b = open_fake_tab(&mut app, "exec sleep 30", None);
+    let dirs: Vec<Arc<std::path::Path>> = ["/w/a", "/w/a2", "/w/b"]
+        .iter()
+        .map(|d| Arc::from(std::path::Path::new(d)))
+        .collect();
+    for (pane, dir) in [a.pane, a2.pane, b.pane].into_iter().zip(&dirs) {
+        app.panes.get_mut(pane).unwrap().reported_cwd = Some(dir.clone());
+        app.roots.sent(dir.clone());
+        assert!(app.roots.arrived(dir.clone(), dir.clone()));
+    }
+    let known = |app: &Session| dirs.iter().map(|d| app.roots.knows(d)).collect::<Vec<_>>();
+    assert_eq!(known(&app), [true; 3]);
+
+    // 假内核不报目录：a 的 cwd 变成没有。
+    app.pane_cwd_reported(a.pane);
+    assert_eq!(known(&app), [false, true, true], "the directory changed");
+    app.close_pane(a2.pane);
+    assert_eq!(known(&app), [false, false, true], "the pane closed");
+    app.close_tab(b.tab);
+    assert_eq!(known(&app), [false; 3], "the tab closed");
+}
+
+/// pane 在 sub（上面没有 .git）里，关掉；上一层 `git init`；新 tab 回到 sub：重新找，归到上一层。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_project_root_is_found_again_after_its_tab_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let sub = proj.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen(app);
+    h.app.set_group_by(GroupBy::Folder);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let first = super::events::open_vt_tab(&mut h.app, &osc7_script("", &sub));
+    let in_group = |key: GroupKey| {
+        move |app: &mut Session| {
+            app.sidebar_groups(WIN)
+                .is_some_and(|g| g.iter().any(|g| g.key == key))
+        }
+    };
+    let sub_key = GroupKey::Folder(Arc::from(sub.as_path()));
+    pump_until(&mut h.app, "sub is a root", in_group(sub_key));
+    h.app.close_tab(first);
+    std::fs::create_dir(proj.join(".git")).unwrap();
+    super::events::open_vt_tab(&mut h.app, &osc7_script("", &sub));
+    let proj_key = GroupKey::Folder(Arc::from(proj.as_path()));
+    pump_until(&mut h.app, "proj is the root now", in_group(proj_key));
+}
+
+/// 一个 tab 有几个 pane 时：按状态取最要紧的（§3），按文件夹看焦点 pane（§4）。
+#[test]
+#[cfg(unix)]
+fn a_split_tab_groups_by_its_panes() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let first = open_fake_tab(&mut app, "exec sleep 30", None);
+    let focused = split_fake(&mut app, first.tab, "exec sleep 30");
+    assert_eq!(app.panes.focused_id(first.tab), Some(focused.pane));
+
+    // 焦点 pane 空闲，另一个在跑。
+    app.set_group_by(GroupBy::Status);
+    report(&mut app, first.pane, AgentState::Working);
+    assert_eq!(
+        app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Working, &[first.tab])])
+    );
+
+    let (a, b): (Arc<std::path::Path>, Arc<std::path::Path>) = (
+        Arc::from(std::path::Path::new("/w/a")),
+        Arc::from(std::path::Path::new("/w/b")),
+    );
+    for (pane, dir) in [(first.pane, &a), (focused.pane, &b)] {
+        app.panes.get_mut(pane).unwrap().reported_cwd = Some(dir.clone());
+        app.roots.sent(dir.clone());
+        assert!(app.roots.arrived(dir.clone(), dir.clone()));
+    }
+    app.set_group_by(GroupBy::Folder);
+    assert_eq!(
+        app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Folder(b), &[first.tab])])
+    );
+}
+
+/// 收起的组标题显示组里最急的状态，不是排在前面的那个；有 tab 进来也不自动展开，个数跟着变。
+/// 选中组里藏着的 tab 时只露出这一行。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_collapsed_group_stays_shut_and_shows_the_worst_status() {
+    use kelp_agents::{AgentState, BlockedReason};
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let failed = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let asking = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let late = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let here = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    report(&mut h.app, failed.pane, AgentState::Error(None));
+    let permission = AgentState::Blocked(Some(BlockedReason::Permission));
+    report(&mut h.app, asking.pane, permission);
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    h.app.toggle_group(WIN, 0);
+    h.app.render(WIN);
+    let head = |app: &Session| {
+        let heads = app.group_headers(ws(app), Instant::now());
+        (
+            heads[0].title.clone(),
+            heads[0].count,
+            heads[0].collapsed,
+            heads[0].status,
+        )
+    };
+    let blocked = Some(TabStatus::Blocked(Some(BlockedReason::Permission)));
+    assert_eq!(head(&h.app), ("Needs Attention".into(), 2, true, blocked));
+
+    report(&mut h.app, late.pane, AgentState::Error(None));
+    h.app.render(WIN);
+    assert_eq!(head(&h.app), ("Needs Attention".into(), 3, true, blocked));
+    let shown = |app: &Session, tab: TabId| {
+        let i = ws(app).tabs.iter().position(|t| t == tab).unwrap();
+        ws(app).tab_layout(app.windows.view(WIN).unwrap()).tabs[i]
+            .tab
+            .h
+            > 0.0
+    };
+    assert!(!shown(&h.app, late.tab), "not expanded");
+
+    // 选中藏着的 tab（点通知）：只露出它。
+    h.app.tab_select(WIN, asking.tab);
+    h.app.render(WIN);
+    assert!(shown(&h.app, asking.tab));
+    assert!(!shown(&h.app, failed.tab) && !shown(&h.app, late.tab));
+    assert!(head(&h.app).2, "still collapsed");
+    assert!(shown(&h.app, here.tab));
+}
+
+/// 点开 Needs Attention 里没看过的 Done：看过了，马上换到 Other（§5 不加例外）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_done_tab_moves_as_soon_as_it_is_seen() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let done = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let here = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    report(&mut h.app, done.pane, AgentState::Done);
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::NeedsAttention, &[done.tab]),
+            group(GroupKey::Other, &[here.tab]),
+        ])
+    );
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    click_at(&mut h.app, center(l.tabs[0].tab));
+    assert_eq!(ws(&h.app).tabs.active(), Some(done.tab));
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Other, &[done.tab, here.tab])])
+    );
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    assert_eq!(l.headers.len(), 1, "Needs Attention is gone");
+}
+
+/// 换组或收起以后活动 tab 不在露出来的地方：重新露出它。
+#[test]
+#[cfg(target_os = "macos")]
+fn regrouping_reveals_the_active_tab() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 300), 1.0);
+    let tabs: Vec<FakeTab> = (0..14)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    let last = tabs.len() - 1;
+    let active_shown = |app: &Session| {
+        let l = ws(app).tab_layout(app.windows.view(WIN).unwrap());
+        visible_in(l.area, l.tabs[last].tab)
+    };
+    assert!(active_shown(&h.app));
+    assert!(
+        h.app.windows.view(WIN).unwrap().tab_scroll > 0.0,
+        "scrolled down"
+    );
+
+    // 活动 tab 开始跑：Working 排第一，它到了最上面。
+    report(&mut h.app, tabs[last].pane, AgentState::Working);
+    h.app.render(WIN);
+    assert!(active_shown(&h.app), "moved to the top and revealed");
+}
+
+/// 侧栏分组时就地改名：按画出来的行滚，露出要改名的 tab。
+#[test]
+#[cfg(target_os = "macos")]
+fn renaming_reveals_the_row_in_the_grouped_sidebar() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 300), 1.0);
+    let tabs: Vec<FakeTab> = (0..14)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    // t0 空闲，排在最后一行；其余在跑。
+    for t in &tabs[1..] {
+        report(&mut h.app, t.pane, AgentState::Working);
+    }
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    edits(&mut h.app);
+    let first = |app: &Session| {
+        let l = ws(app).tab_layout(app.windows.view(WIN).unwrap());
+        (l.area, l.tabs[0].title)
+    };
+    let (area, title) = first(&h.app);
+    assert!(!visible_in(area, title), "the last row is scrolled away");
+    h.app.begin_rename(tabs[0].tab);
+    let (area, title) = first(&h.app);
+    assert!(visible_in(area, title), "scrolled into view");
+    match edits(&mut h.app).as_slice() {
+        [Edit::Begin(_, rect, ..)] => assert_eq!(*rect, title),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 只有组标题变了（按文件夹分组时项目根换了，行不变）：chrome 层也重建。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_header_change_alone_rebuilds_the_chrome_layer() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen(app);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let cwd: Arc<std::path::Path> = Arc::from(std::path::Path::new("/w/proj/sub"));
+    h.app.panes.get_mut(tab.pane).unwrap().reported_cwd = Some(cwd.clone());
+    let found = |app: &mut Session, root: &str| {
+        app.roots.retain(|_| false);
+        app.roots.sent(cwd.clone());
+        assert!(
+            app.roots
+                .arrived(cwd.clone(), Arc::from(std::path::Path::new(root)))
+        );
+        app.redraw(WIN);
+        app.render(WIN);
+    };
+    h.app.set_group_by(GroupBy::Folder);
+    found(&mut h.app, "/w/proj/sub");
+    let drawn = |app: &Session| {
+        let key = app.windows.view(WIN).unwrap().tab_bar.as_ref().unwrap();
+        (key.rows.clone(), key.groups.clone())
+    };
+    let (rows, before) = drawn(&h.app);
+    assert_eq!(before, h.app.group_headers(ws(&h.app), Instant::now()));
+
+    found(&mut h.app, "/w/proj");
+    let (same_rows, after) = drawn(&h.app);
+    assert_eq!(same_rows, rows, "the rows did not change");
+    assert_ne!(after[0].title, before[0].title);
+    assert_eq!(after, h.app.group_headers(ws(&h.app), Instant::now()));
+}
