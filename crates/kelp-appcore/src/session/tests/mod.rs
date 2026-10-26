@@ -443,6 +443,7 @@ fn report_osc(app: &mut Session, pane: PaneId, state: kelp_agents::AgentState, m
         state: Some(state),
         agent: None,
         detail: msg.map(Into::into),
+        title: None,
     };
     app.panes
         .get_mut(pane)

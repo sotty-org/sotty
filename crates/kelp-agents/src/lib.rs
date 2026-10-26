@@ -99,11 +99,17 @@ pub struct Signal {
 // 说明可能带路径、命令行：只给字节数。
 impl std::fmt::Debug for Signal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            source,
+            state,
+            at,
+            detail,
+        } = self;
         f.debug_struct("Signal")
-            .field("source", &self.source)
-            .field("state", &self.state)
-            .field("at", &self.at)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .field("source", source)
+            .field("state", state)
+            .field("at", at)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
             .finish()
     }
 }

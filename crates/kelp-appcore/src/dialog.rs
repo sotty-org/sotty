@@ -183,10 +183,11 @@ pub struct NoticeSpec {
 /// 正文里可能有配置文件的路径、出错的原文：和 [`DialogSpec`] 一样只给字节数。
 impl fmt::Debug for NoticeSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { kind, title, body } = self;
         f.debug_struct("NoticeSpec")
-            .field("kind", &self.kind)
-            .field("title", &self.title)
-            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .field("kind", kind)
+            .field("title", title)
+            .field("body", &format_args!("<{} bytes>", body.len()))
             .finish()
     }
 }
