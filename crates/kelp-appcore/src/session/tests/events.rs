@@ -1498,6 +1498,35 @@ fn the_grid_holds_the_dragged_axis_while_a_divider_is_dragged() {
     assert!(wanted(&h.app), "redraws centered");
 }
 
+/// 按下前窗口普通地改过尺寸（不是拖动）：没停住的方向每帧都记下新的余量，按下侧栏分隔条时
+/// 沿用的是上一帧的，网格不跳。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_press_after_a_plain_resize_does_not_jump() {
+    use kelp_core::MouseButton::Left;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    let (first, _) = grid_spare(&h.app, tab.pane);
+    h.app.resized(WIN, (1007, 605));
+    h.app.render(WIN);
+    let (before, _) = grid_spare(&h.app, tab.pane);
+    assert_ne!(first.0, before.0, "the premise: the plain resize moved x");
+    let g = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app).tab_layout(w).grip
+    };
+    let at = (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0));
+    h.app.pointer_moved(WIN, at);
+    h.app.mouse_button(WIN, Some(Left), true, None);
+    h.app.render(WIN);
+    assert!(ws(&h.app).sidebar_drag.is_some());
+    assert_eq!(grid_spare(&h.app, tab.pane).0, before, "no jump on press");
+}
+
 /// scale 2、tab 在左边的侧栏里：网格不从窗口左上角开始，物理像素和逻辑 pt 要换算对。
 #[test]
 #[cfg(target_os = "macos")]

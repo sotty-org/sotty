@@ -18,7 +18,7 @@ protocol TerminalInput: AnyObject {
         momentumPhase: UInt8, mods: UInt32)
     /// view 的尺寸（点）或 scale 变了。
     func resize(size: CGSize, scale: CGFloat)
-    /// 用户开始或结束拖窗口边缘改尺寸：拖动期间网格贴左上角，松手再居中（kelp.h 的
+    /// 用户开始或结束拖窗口边缘改尺寸：拖动期间网格停在开始拖时的位置，松手再居中（kelp.h 的
     /// kelp_window_live_resize）。
     func liveResize(_ active: Bool)
     /// 输入法的预编辑。nil 表示清掉；selected 是 setMarkedText 给的 selectedRange（UTF-16），原样传。
