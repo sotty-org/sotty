@@ -540,9 +540,7 @@ impl Session {
         // 收起、画淡撤掉；指针还在 tab 上的话悬停下一次移动时回来。
         self.redraw(win);
         // 拖动中冻结的组（§15）：指针不在 tab 条上的窗口解冻。
-        for id in self.windows.ids() {
-            self.thaw_groups(id);
-        }
+        self.thaw_all_groups();
         if let Some(SystemDrag {
             item: Dragged::Tab(tab),
             reselect: true,
