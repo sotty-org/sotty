@@ -2419,6 +2419,32 @@ fn a_press_on_the_top_bar_holds_until_release() {
     );
 }
 
+/// 组标签的宽度量一次以后照用（`View::label_widths`），内容没变不再量；换了字体（tab 栏要重建）
+/// 重新量。用一份"旧字体量出来"的宽度代替真的旧字体：系统 UI 字体不跟着配置变。
+#[test]
+#[cfg(target_os = "macos")]
+fn group_label_widths_last_until_the_fonts_change() {
+    let (mut h, _) = window_of(3, TabPlacement::Top, GroupBy::Status);
+    let measured = h.app.windows.view(WIN).unwrap().group_labels.clone();
+    assert_eq!(measured.len(), 1);
+    let headers = h.app.group_headers(ws(&h.app), Instant::now());
+    let w = h.app.windows.view_mut(WIN).unwrap();
+    w.label_widths.clear();
+    w.label_widths.widths(&headers, |_| 99.0);
+    for frame in 0..2 {
+        h.app.redraw(WIN);
+        h.app.render(WIN);
+        assert_eq!(
+            h.app.windows.view(WIN).unwrap().group_labels,
+            [99.0],
+            "unchanged labels are not measured again (frame {frame})"
+        );
+    }
+    h.app.fonts_changed(WIN);
+    h.app.render(WIN);
+    assert_eq!(h.app.windows.view(WIN).unwrap().group_labels, measured);
+}
+
 /// 只在按状态分组、tab 在上方时冻结：tab 在侧栏、按项目分组时指针在 tab 栏上也不冻结。
 #[test]
 #[cfg(target_os = "macos")]

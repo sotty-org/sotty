@@ -1723,6 +1723,67 @@ fn label_width_with(header: &GroupHeader, measure: impl Fn(&str, Weight) -> f32)
     w.clamp(LABEL_MIN, LABEL_MAX)
 }
 
+/// 组标签上决定宽度的东西（[`label_width_with`] 读的每一项）。字重、字号、最大宽度都是常量，
+/// 量的时候不截断，所以不在里面；字体和 scale 变了由 [`LabelWidths::clear`] 作废。
+#[derive(Clone, Debug, PartialEq)]
+struct LabelKey {
+    title: String,
+    count: usize,
+    collapsed: bool,
+    attention: bool,
+    folder: bool,
+    status: bool,
+}
+
+impl LabelKey {
+    fn of(header: &GroupHeader) -> Self {
+        Self {
+            title: header.title.clone(),
+            count: header.count,
+            collapsed: header.collapsed,
+            attention: header.attention,
+            folder: header.folder,
+            status: header.status.is_some(),
+        }
+    }
+}
+
+/// 上一次量过的组标签宽度。量字是 tab 在上方分组时每帧最大的一笔开销（§15），内容没变的标签
+/// 不再量。
+#[derive(Debug, Default)]
+pub struct LabelWidths(Vec<(LabelKey, f32)>);
+
+impl LabelWidths {
+    /// 各组标签的宽度，按 `headers` 的顺序。内容和上一次某个标签一样的直接用上次的宽度，别的用
+    /// `measure` 量（[`label_width`]）。这次的结果留到下一次。
+    pub fn widths(
+        &mut self,
+        headers: &[GroupHeader],
+        mut measure: impl FnMut(&GroupHeader) -> f32,
+    ) -> Vec<f32> {
+        let mut next = Vec::with_capacity(headers.len());
+        let widths = headers
+            .iter()
+            .map(|h| {
+                let key = LabelKey::of(h);
+                let w = match self.0.iter().find(|(k, _)| *k == key) {
+                    Some(&(_, w)) => w,
+                    None => measure(h),
+                };
+                next.push((key, w));
+                w
+            })
+            .collect();
+        self.0 = next;
+        widths
+    }
+
+    /// 字体、字号或 scale 变了：之前量的都不算数。
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// tab 在上方时的组标签：左右各留 [`PAD_X`]，依次是文件夹或举起的手、组名；收起时靠右再画个数和
 /// 组里最急的状态。组名放不下时用省略号截断，图标和个数照画。悬停时、拖着 tab 落在收起的组上时
 /// 有底色。
@@ -2465,6 +2526,77 @@ mod tests {
             l,
             "scrolled past the end"
         );
+    }
+
+    /// 量过的组标签宽度：内容没变的不再量；决定宽度的任何一项变了，只重新量那一个；淡入淡出和拖放
+    /// 高亮不影响宽度，不重新量。clear 以后全部重新量，换了测量器（字体）宽度跟着变。
+    #[test]
+    fn label_widths_measure_only_what_changed() {
+        use std::cell::Cell;
+        let header = |title: &str, count| GroupHeader {
+            title: title.into(),
+            count,
+            collapsed: false,
+            attention: false,
+            folder: false,
+            status: None,
+            drop_target: false,
+            fade: 1.0,
+        };
+        let calls = Cell::new(0);
+        let measure = |per_char: f32| {
+            let calls = &calls;
+            move |h: &GroupHeader| {
+                calls.set(calls.get() + 1);
+                h.title.len() as f32 * per_char + h.count as f32
+            }
+        };
+        let mut cache = LabelWidths::default();
+        let mut headers = vec![header("kelp", 3), header("Other", 2)];
+        let run = |cache: &mut LabelWidths, headers: &[GroupHeader], per_char| {
+            calls.set(0);
+            let w = cache.widths(headers, measure(per_char));
+            (w, calls.get())
+        };
+        assert_eq!(run(&mut cache, &headers, 6.0), (vec![27.0, 32.0], 2));
+        assert_eq!(
+            run(&mut cache, &headers, 6.0),
+            (vec![27.0, 32.0], 0),
+            "unchanged"
+        );
+
+        headers[0].count = 4;
+        assert_eq!(
+            run(&mut cache, &headers, 6.0),
+            (vec![28.0, 32.0], 1),
+            "count"
+        );
+        headers[1].title = "docs".into();
+        assert_eq!(
+            run(&mut cache, &headers, 6.0),
+            (vec![28.0, 26.0], 1),
+            "title"
+        );
+        for (what, change) in [
+            (
+                "collapsed",
+                (|h: &mut GroupHeader| h.collapsed = true) as fn(&mut GroupHeader),
+            ),
+            ("attention", |h| h.attention = true),
+            ("folder", |h| h.folder = true),
+            ("status", |h| h.status = Some(TabStatus::Working)),
+        ] {
+            change(&mut headers[0]);
+            assert_eq!(run(&mut cache, &headers, 6.0).1, 1, "{what}");
+        }
+        headers[0].fade = 0.5;
+        headers[1].drop_target = true;
+        assert_eq!(run(&mut cache, &headers, 6.0).1, 0, "fade and drop target");
+
+        // 换了字体：不 clear 的话还是旧宽度；clear 以后按新的测量器量。
+        assert_eq!(run(&mut cache, &headers, 7.0), (vec![28.0, 26.0], 0));
+        cache.clear();
+        assert_eq!(run(&mut cache, &headers, 7.0), (vec![32.0, 30.0], 2));
     }
 
     /// 组标签的宽度：左右各 10，图标各 12 + 4，组名量出来多宽算多宽；收起时加上个数，有状态再加

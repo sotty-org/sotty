@@ -205,21 +205,32 @@ impl Session {
         }
     }
 
-    /// tab 在上方分组时各组标签的宽度，按 `View::groups` 量；侧栏和不分组时是空的。
-    fn group_labels(&self, win: WindowId) -> Vec<f32> {
+    /// tab 在上方分组时各组标签的宽度，按 `View::groups` 量，内容没变的标签用上次量的
+    /// （`View::label_widths`）；侧栏和不分组时是空的。
+    fn group_labels(&mut self, win: WindowId) -> Vec<f32> {
+        let Some(w) = self.windows.view_mut(win) else {
+            return Vec::new();
+        };
+        if w.chrome.placement != TabPlacement::Top {
+            return Vec::new();
+        }
+        let mut cache = std::mem::take(&mut w.label_widths);
+        // tab 栏要重建：字体、scale 可能变了，之前量的不算数。
+        if w.tab_bar.is_none() {
+            cache.clear();
+        }
         let Some(ws) = self.windows.get(win) else {
             return Vec::new();
         };
         let Some(w) = ws.view.as_ref() else {
             return Vec::new();
         };
-        if w.chrome.placement != TabPlacement::Top {
-            return Vec::new();
+        let headers = self.group_headers(ws, Instant::now());
+        let widths = cache.widths(&headers, |h| tabbar::label_width(&w.tab_ui, h));
+        if let Some(w) = self.windows.view_mut(win) {
+            w.label_widths = cache;
         }
-        self.group_headers(ws, Instant::now())
-            .iter()
-            .map(|h| tabbar::label_width(&w.tab_ui, h))
-            .collect()
+        widths
     }
 
     /// 侧栏的行变了（换组、收起、展开）：按指针现在的位置重新算 tab 栏的悬停，变了才重画。

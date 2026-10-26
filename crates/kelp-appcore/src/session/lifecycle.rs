@@ -102,6 +102,7 @@ impl Session {
             groups: None,
             group_labels: Vec::new(),
             held_groups: None,
+            label_widths: Default::default(),
             collapsed: HashSet::new(),
             renames: Vec::new(),
             min_size: (0.0, 0.0),

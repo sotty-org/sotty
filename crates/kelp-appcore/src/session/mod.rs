@@ -382,6 +382,9 @@ struct View {
     /// 分组、tab 在上方、指针停在 tab 条上或正在拖 tab 时，每个 tab 留在冻结时所在的组。不冻结时
     /// 为 None。
     held_groups: Option<HashMap<TabId, crate::groups::GroupKey>>,
+    /// 量过的组标签宽度（[`tabbar::LabelWidths`]），tab 栏要重建（`tab_bar` 为 None：换了主题、
+    /// 字体、窗口布局或 scale）时作废。
+    label_widths: tabbar::LabelWidths,
     /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
     collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
