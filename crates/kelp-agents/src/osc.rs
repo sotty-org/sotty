@@ -26,10 +26,15 @@ pub struct OscOutcome {
 // 说明是 7501 的 msg，可能带路径、命令行：只给字节数。
 impl std::fmt::Debug for OscOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            state,
+            agent,
+            detail,
+        } = self;
         f.debug_struct("OscOutcome")
-            .field("state", &self.state)
-            .field("agent", &self.agent)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .field("state", state)
+            .field("agent", agent)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
             .finish()
     }
 }

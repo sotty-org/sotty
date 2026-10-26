@@ -76,19 +76,26 @@ pub struct SpawnOptions {
 // 目录、命令行、环境变量的值可能带用户的路径、密码：环境变量只给名字，其余只给字节数。
 impl std::fmt::Debug for SpawnOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let shell = self.shell.as_ref().map(|(program, args)| {
+        let Self {
+            shell,
+            cwd,
+            env,
+            ptys,
+            pane_id,
+        } = self;
+        let shell = shell.as_ref().map(|(program, args)| {
             (
                 program.len(),
                 args.iter().map(String::len).collect::<Vec<_>>(),
             )
         });
-        let env: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
+        let env: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("SpawnOptions")
             .field("shell_bytes", &shell)
-            .field("cwd_bytes", &self.cwd.as_ref().map(|d| d.as_os_str().len()))
+            .field("cwd_bytes", &cwd.as_ref().map(|d| d.as_os_str().len()))
             .field("env_names", &env)
-            .field("ptys", &self.ptys)
-            .field("pane_id", &self.pane_id)
+            .field("ptys", ptys)
+            .field("pane_id", pane_id)
             .finish()
     }
 }

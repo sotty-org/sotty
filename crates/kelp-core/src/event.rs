@@ -62,14 +62,23 @@ pub struct ProgramStatus {
 // title、msg 是程序写的，可能带路径、命令行：只给字节数。
 impl std::fmt::Debug for ProgramStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            id,
+            state,
+            kind,
+            progress,
+            app,
+            title,
+            msg,
+        } = self;
         f.debug_struct("ProgramStatus")
-            .field("id", &self.id)
-            .field("state", &self.state)
-            .field("kind", &self.kind)
-            .field("progress", &self.progress)
-            .field("app", &self.app)
-            .field("title_bytes", &self.title.as_ref().map(String::len))
-            .field("msg_bytes", &self.msg.as_ref().map(String::len))
+            .field("id", id)
+            .field("state", state)
+            .field("kind", kind)
+            .field("progress", progress)
+            .field("app", app)
+            .field("title_bytes", &title.as_ref().map(String::len))
+            .field("msg_bytes", &msg.as_ref().map(String::len))
             .finish()
     }
 }
