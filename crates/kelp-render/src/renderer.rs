@@ -334,8 +334,8 @@ pub struct Renderer {
     configures: u32,
     /// layer 上现在的 `presentsWithTransaction`（`begin_frame` 和 `resize` 设），变了才再设
     present_sync: bool,
-    /// 网格在 pane 的矩形里居中（[`Renderer::set_center_grid`]）
-    center_grid: bool,
+    /// 按方向（x、y）停住网格（[`Renderer::set_grid_hold`]）
+    grid_hold: [bool; 2],
     /// app 用 `set_occluded` 告知的遮挡状态
     hidden: bool,
     last_clear: Rgb,
@@ -692,7 +692,7 @@ impl Renderer {
             transaction_present: false,
             configures: 0,
             present_sync: false,
-            center_grid: true,
+            grid_hold: [false; 2],
             hidden: false,
             last_clear: theme_bg,
             images,
@@ -995,37 +995,51 @@ impl Renderer {
         }
     }
 
-    /// 网格居中（默认），还是贴着 pane 的左上角、余量都留在右边和底边。用户拖窗口边缘改尺寸时
-    /// app 关掉居中，松手再打开：居中时内容会跟着拖动锯齿状地挪（kelp-render.md §5）。下一帧生效，
-    /// 原点变了 pane 会整屏重建
-    pub fn set_center_grid(&mut self, center: bool) {
-        self.center_grid = center;
+    /// 按方向（`[x, y]`）停住网格，默认都不停、居中。用户拖动改 pane 尺寸期间（窗口边缘、分屏的
+    /// 分隔线、侧栏的分隔条）app 停住尺寸在变的方向，松手再放开：居中时内容会跟着拖动锯齿状地挪
+    /// （kelp-render.md §5）。停住的方向上网格离留白的距离沿用这个 pane 开始停时（上一帧）的，所以
+    /// 开始拖时不跳；尺寸变了，多出或少掉的空白都落在右边（底边），放不下时夹到剩下的空白以内，
+    /// 空出来了再回到原处。下一帧生效，原点
+    /// 变了 pane 会整屏重建
+    pub fn set_grid_hold(&mut self, hold: [bool; 2]) {
+        self.grid_hold = hold;
     }
 
-    /// `rect`（逻辑像素）里第一个格子的左上角，物理像素。居中时放下整行整列以后剩下的空白上下、
-    /// 左右平分，奇数的那 1 px 给底边和右边。app 把指针换算成格子时用它，和 [`Frame::pane`] 画的
-    /// 位置一致
-    pub fn grid_origin_for(&self, rect: Rect) -> (u32, u32) {
-        let [x, y] = self.grid_origin_px(rect);
+    /// `pane` 在 `rect`（逻辑像素）里第一个格子的左上角，物理像素。居中时放下整行整列以后剩下的
+    /// 空白上下、左右平分，奇数的那 1 px 给底边和右边；停住的方向见 [`Renderer::set_grid_hold`]。
+    /// app 把指针换算成格子时用它，和 [`Frame::pane`] 画的位置一致
+    pub fn grid_origin_for(&self, rect: Rect, pane: &PaneView) -> (u32, u32) {
+        let [x, y] = self.grid_origin_px(rect, self.grid_spare(rect, pane.spare()));
         (x.max(0.0) as u32, y.max(0.0) as u32)
     }
 
-    fn grid_origin_px(&self, rect: Rect) -> [f32; 2] {
+    /// 网格离 `rect` 的留白还多出多少（物理像素）：居中，或者停住的方向沿用 `held`（开始停时的）、
+    /// 夹到剩下的空白以内。
+    fn grid_spare(&self, rect: Rect, held: Option<[f32; 2]>) -> [f32; 2] {
         let m = self.cell_metrics();
         let s = self.scale as f32;
         let pad = self.padding_px();
         let g = self.grid_size_for(rect);
         // 和 `grid_size_for` 一样按四舍五入过的宽高算
-        let spare = |len: f32, n: u16, cell: u16| {
-            if !self.center_grid {
-                return 0.0;
+        let spare = |axis: usize, len: f32, n: u16, cell: u16| {
+            let room = ((len * s).round() - 2.0 * pad - f32::from(n) * f32::from(cell)).max(0.0);
+            match held {
+                Some(held) if self.grid_hold[axis] => held[axis].min(room),
+                _ => (room / 2.0).floor(),
             }
-            (((len * s).round() - 2.0 * pad - f32::from(n) * f32::from(cell)).max(0.0) / 2.0)
-                .floor()
         };
         [
-            (rect.x * s).round() + pad + spare(rect.w, g.cols, m.cell_w),
-            (rect.y * s).round() + pad + spare(rect.h, g.rows, m.cell_h),
+            spare(0, rect.w, g.cols, m.cell_w),
+            spare(1, rect.h, g.rows, m.cell_h),
+        ]
+    }
+
+    fn grid_origin_px(&self, rect: Rect, spare: [f32; 2]) -> [f32; 2] {
+        let s = self.scale as f32;
+        let pad = self.padding_px();
+        [
+            (rect.x * s).round() + pad + spare[0],
+            (rect.y * s).round() + pad + spare[1],
         ]
     }
 
@@ -1701,7 +1715,14 @@ impl Frame<'_> {
             clamp(y1, th).saturating_sub(clamp(y0, th)),
         ];
         let mut stats = PaneStats::default();
-        let origin = r.grid_origin_px(rect);
+        let held = pane.spare();
+        let spare = r.grid_spare(rect, held);
+        // 停住的方向记着开始停时的：放不下时只是这一帧夹住，空出来了回到原处。
+        pane.set_spare(std::array::from_fn(|axis| match held {
+            Some(held) if r.grid_hold[axis] => held[axis],
+            _ => spare[axis],
+        }));
+        let origin = r.grid_origin_px(rect, spare);
         // 同步输出中内核没写快照，平时不用动；但如果图集页被淘汰过（别的 pane 干的）、或者度量和位置变了，
         // 已有的实例会画错字（复查 #3）；还没有实例时（刚建、刚换了渲染器）不建就是一片空白。这时用快照里现有的行整屏重建。快照里残留的 damage（同步开始前
         // 没吸收的滚动）也在这次吸收掉，要清掉，否则同步结束后同一次滚动会再用一次，行就错位了。

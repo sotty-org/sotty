@@ -571,7 +571,7 @@ impl Session {
             self.autoscroll(win, now);
         }
         // 分隔线、分隔条松手（或者被关 tab、失焦打断）以后回到居中。
-        if self.sync_centering(win) {
+        if self.sync_grid_hold(win) {
             self.redraw(win);
         }
         let Some(ws) = self.windows.get_mut(win) else {
