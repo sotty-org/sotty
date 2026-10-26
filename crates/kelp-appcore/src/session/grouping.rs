@@ -112,10 +112,24 @@ impl Session {
         }
     }
 
-    /// 侧栏的行变了（换组、收起、展开）：按指针现在的位置重新算悬停。
+    /// 侧栏的行变了（换组、收起、展开）：按指针现在的位置重新算 tab 栏的悬停，变了才重画。
+    /// 只算这一样，不走整个 [`Session::hover`]（那会推进拖动、更新缩略图）。拖 tab、拖分隔线
+    /// 时不动：那时不显示悬停。
     fn rehover(&mut self, win: WindowId) {
-        if let Some(pos) = self.windows.get(win).and_then(|w| w.pointer) {
-            self.hover(win, pos);
+        let Some(ws) = self.windows.get(win) else {
+            return;
+        };
+        let busy =
+            ws.dragged_tab().is_some() || ws.split_drag.is_some() || ws.sidebar_drag.is_some();
+        let Some(pos) = ws.pointer.filter(|_| !busy) else {
+            return;
+        };
+        let hit = self.tab_bar_hit(win, pos);
+        if let Some(w) = self.windows.view_mut(win)
+            && w.tab_hover != hit
+        {
+            w.tab_hover = hit;
+            self.redraw(win);
         }
     }
 

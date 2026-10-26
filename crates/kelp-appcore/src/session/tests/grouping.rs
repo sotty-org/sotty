@@ -1165,3 +1165,94 @@ fn a_header_change_alone_rebuilds_the_chrome_layer() {
     assert_ne!(after[0].title, before[0].title);
     assert_eq!(after, h.app.group_headers(ws(&h.app), Instant::now()));
 }
+
+/// 侧栏正在滑（展开到一半）时组变了：重新算的悬停按终点的布局，和点击一致。
+#[test]
+#[cfg(target_os = "macos")]
+fn regrouping_mid_slide_hovers_by_the_final_layout() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let tabs: Vec<FakeTab> = (0..3)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    for t in &tabs {
+        report(&mut h.app, t.pane, AgentState::Working);
+    }
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let at = center(l.tabs[2].slot);
+    let pos = (f64::from(at.0), f64::from(at.1));
+    h.app.pointer_moved(WIN, pos);
+    ws_mut(&mut h.app).sidebar_anim = Some(crate::sidebar_anim::SidebarAnim::starting_at(
+        0.3,
+        true,
+        Instant::now(),
+    ));
+    report(&mut h.app, tabs[1].pane, AgentState::Idle);
+    h.app.render(WIN);
+    assert!(ws(&h.app).sidebar_anim.is_some(), "still sliding");
+    let hovered = h.app.windows.view(WIN).unwrap().tab_hover;
+    assert_eq!(hovered, h.app.tab_bar_hit(WIN, pos));
+    assert_eq!(
+        hovered,
+        Some(Hit::Header(1)),
+        "Other's header moved up under it"
+    );
+}
+
+/// 拖着 tab 时组变了：不显示悬停，也不为重新算悬停多要一帧（拖动本身指针不动就不重画）。状态
+/// 都用不动的图标（Working 的转圈每帧都要重画）。
+#[test]
+#[cfg(target_os = "macos")]
+fn regrouping_while_dragging_leaves_the_hover_alone() {
+    use kelp_agents::{AgentState, BlockedReason};
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let tabs: Vec<FakeTab> = (0..3)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    let blocked = AgentState::Blocked(Some(BlockedReason::Permission));
+    report(&mut h.app, tabs[0].pane, blocked.clone());
+    report(&mut h.app, tabs[1].pane, blocked);
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    // Needs Attention 是 t0 t1。按住 t0 拖一点（没出组）。
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let (x, y) = center(l.tabs[0].tab);
+    h.app.pointer_moved(WIN, (f64::from(x), f64::from(y)));
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+    h.app.pointer_moved(WIN, (f64::from(x), f64::from(y + 6.0)));
+    assert!(ws(&h.app).dragged_tab().is_some());
+    // 拖起来时别的 tab 滑开（150 ms），滑完就不再要帧。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.app.take_frames_wanted(&mut Vec::new());
+        h.app.render(WIN);
+        let mut frames = Vec::new();
+        h.app.take_frames_wanted(&mut frames);
+        if frames.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "still sliding");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // t1 在 t0 下面换组再换回来，t0 那一行不动。
+    for state in [AgentState::Idle, AgentState::Error(None)] {
+        report(&mut h.app, tabs[1].pane, state.clone());
+        h.app.take_frames_wanted(&mut Vec::new());
+        h.app.render(WIN);
+        assert_eq!(h.app.windows.view(WIN).unwrap().tab_hover, None);
+        let mut frames = Vec::new();
+        h.app.take_frames_wanted(&mut frames);
+        assert_eq!(frames, Vec::<WindowId>::new(), "{state:?}");
+    }
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+}
