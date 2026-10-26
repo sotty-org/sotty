@@ -54,6 +54,8 @@ final class TerminalView: NSView {
     private var tracking: NSTrackingArea?
     /// 拖 tab、pane 经过时藏起了拖动图像（KELP_DROP_HIDE_IMAGE，Drop.swift）。
     var dragImageHidden = false
+    /// 指针在叠在上面的控件上，已经报过离开（mouseMoved）。
+    private var pointerOnOverlay = false
 
     // 输入法的状态（TextInput.swift）。
     /// 现在的 marked text，空串表示没有在组字。
@@ -160,12 +162,24 @@ final class TerminalView: NSView {
     override func otherMouseDown(with event: NSEvent) { button(event, press: true) }
     override func otherMouseUp(with event: NSEvent) { button(event, press: false) }
 
-    override func mouseMoved(with event: NSEvent) { move(event) }
+    /// 指针在叠在上面的控件（查找栏、改名的输入框）上时报一次离开，不报移动：Rust 不按被盖住的格子
+    /// 改光标、画链接下划线，控件自己的光标生效。按着键拖（选区）照常报。
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if subviews.contains(where: { !$0.isHidden && $0.frame.contains(point) }) {
+            if !pointerOnOverlay { input?.mouseExit() }
+            pointerOnOverlay = true
+            return
+        }
+        pointerOnOverlay = false
+        move(event)
+    }
     override func mouseDragged(with event: NSEvent) { move(event) }
     override func rightMouseDragged(with event: NSEvent) { move(event) }
     override func otherMouseDragged(with event: NSEvent) { move(event) }
 
     override func mouseExited(with event: NSEvent) {
+        pointerOnOverlay = false
         input?.mouseExit()
     }
 

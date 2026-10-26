@@ -38,7 +38,8 @@ pub struct TerminalColors {
 }
 
 /// UI 图层的颜色。括号里是主题文件 `[ui]` 的键（docs/research/theming.md §10.2），
-/// 没写的和字段同名（`text`、`text_dim`、`accent`、`status_*`、`overlay_border`、`overlay_text`）
+/// 没写的和字段同名（`text`、`text_dim`、`accent`、`status_*`、`overlay_border`、`overlay_text`）。
+/// 查找高亮的两个颜色由渲染器画网格时取，app 不用转交
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiColors {
     /// tab 栏、侧栏、标题栏区域（`chrome_background`）
@@ -68,6 +69,10 @@ pub struct UiColors {
     pub overlay_bg: Rgba,
     pub overlay_border: Rgba,
     pub overlay_text: Rgba,
+    /// 查找的匹配：叠在格子背景上、字形下面的半透明底色（`find_match_background`）
+    pub find_match: Rgba,
+    /// 查找的当前项：底色，外面再加一圈同色不透明的边框（`find_current_background`）
+    pub find_current: Rgba,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +630,23 @@ overlay_text = "#cdd6f4"
         assert_eq!(t.appearance(), Appearance::Dark);
         assert_eq!(t.terminal.cursor, None);
         assert_eq!(t.ui.accent, Rgba::rgb(0x44, 0x66, 0xff), "退回 palette[4]");
+    }
+
+    /// 查找高亮：没写时从 palette[3] 推导，匹配淡、当前项浓；写了就照用，带 alpha
+    #[test]
+    fn find_colors_derive_from_yellow_and_accept_alpha() {
+        let src = minimal("#e5e5e5", "#000000", XTERM16);
+        let (t, _) = Theme::from_toml(&src, &none()).unwrap();
+        let y = t.terminal.ansi[3];
+        let yellow = Rgba::rgb(y.r, y.g, y.b);
+        assert_eq!(t.ui.find_match, Rgba { a: 90, ..yellow });
+        assert_eq!(t.ui.find_current, Rgba { a: 166, ..yellow });
+        let src = src
+            + "[ui]\nfind_match_background = \"#11223344\"\nfind_current_background = \"#aabbcc\"\n";
+        let (t, problems) = Theme::from_toml(&src, &none()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(t.ui.find_match, Rgba::new(0x11, 0x22, 0x33, 0x44));
+        assert_eq!(t.ui.find_current, Rgba::rgb(0xaa, 0xbb, 0xcc));
     }
 
     #[test]

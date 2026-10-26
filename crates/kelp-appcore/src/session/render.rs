@@ -294,7 +294,8 @@ impl Session {
                     continue;
                 };
                 pane.view.set_focused(Some(id) == focused);
-                pane.draw(&mut frame, rect, |b| blink.on(b, now), text_on);
+                let find = Some(&ws.find).filter(|f| f.open && f.pane == Some(id));
+                pane.draw_with_find(&mut frame, rect, |b| blink.on(b, now), text_on, find);
             }
             frame.ui(&mut w.split_ui);
             // 文字闪烁的相位所有 pane 共用：任何一个画出来的 pane 有闪烁的字就要定时醒来。

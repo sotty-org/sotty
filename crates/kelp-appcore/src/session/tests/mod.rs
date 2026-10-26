@@ -1660,6 +1660,7 @@ mod config_apply;
 mod dialogs;
 mod dragdrop;
 mod events;
+mod find;
 mod grid_mouse;
 mod input;
 mod lifecycle;

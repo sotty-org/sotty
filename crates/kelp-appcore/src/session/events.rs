@@ -67,6 +67,7 @@ impl Session {
             MainMsg::Wakeup(id) => {
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
                 self.maybe_probe(id);
+                self.find_output(id);
                 self.title_activity(id);
                 // 后台 tab 照常解析，但不画。所在窗口的活动 tab 有输出：光标重新开始闪。
                 let panes = &self.panes;
@@ -188,6 +189,7 @@ impl Session {
             MainMsg::TerminateRequested => self.quit_asking(true),
             #[cfg(unix)]
             MainMsg::ImageRead(read) => self.image_read(read),
+            MainMsg::Find { win, job, reply } => self.find_reply(win, job, reply),
         }
     }
 
@@ -507,6 +509,8 @@ impl Session {
             if self.apply_pending_grid(win) {
                 self.redraw(win);
             }
+            // 网格大小定下来以后：大小变了要整个重扫。
+            self.sync_find(win);
         }
         // 各窗口的渲染各自定时，取最早的那个。
         let mut render = None;

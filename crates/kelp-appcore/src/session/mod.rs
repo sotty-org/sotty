@@ -119,6 +119,12 @@ pub enum MainMsg {
     /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
     #[cfg(unix)]
     ImageRead(ImageRead),
+    /// 查找的后台任务交回来的一条（[`crate::find::Worker`]），`job` 是任务编号。
+    Find {
+        win: WindowId,
+        job: u64,
+        reply: crate::find::Reply,
+    },
 }
 
 /// 后台读剪贴板图片、存文件的结果。`id` 对应 [`Session::image_pastes`] 里的那一次读。
@@ -499,6 +505,14 @@ struct WindowState {
     seed: Option<Seed>,
     /// 正在关这个窗口（[`Session::close_window`]）：关掉最后一个 tab 时不再关一次窗口。
     closing: bool,
+    /// 查找栏（S1）：查询串、匹配、当前项。
+    find: crate::find::FindState,
+    /// Swift 报的查找栏实际占的矩形（逻辑 pt），跳到匹配时避开；收起时清掉。
+    find_bar: Option<Rect>,
+    /// 上次报的查找栏区域（FIND_FRAME），变了再报。
+    find_frame: Option<Rect>,
+    /// 开始查时被查 pane 的网格大小：变了就整个重扫。
+    find_grid: Option<GridSize>,
     view: Option<View>,
 }
 
@@ -539,6 +553,10 @@ impl WindowState {
             held_keys: HeldKeys::default(),
             seed: None,
             closing: false,
+            find: Default::default(),
+            find_bar: None,
+            find_frame: None,
+            find_grid: None,
             view,
         }
     }
@@ -827,6 +845,8 @@ pub struct Session {
     system_drag: Option<SystemDrag>,
     /// 被拖的 tab 或 pane 的缩略图（拖动图像），过了阈值就在后台画，拖出窗口时取。
     thumbs: crate::thumbnail::Thumbnailer<Dragged>,
+    /// 查找的后台扫描线程，第一次查找时才起。
+    find_worker: crate::find::Worker,
     /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
     #[cfg(test)]
     thumb_hold: Option<mpsc::Receiver<()>>,
@@ -956,6 +976,12 @@ impl CommandState for WindowCommands<'_> {
     fn group_by(&self) -> GroupBy {
         self.session.group_by
     }
+
+    fn can_search(&self) -> bool {
+        self.win
+            .and_then(|win| self.session.active_pane(win))
+            .is_some_and(Pane::searchable)
+    }
 }
 
 impl Session {
@@ -1019,6 +1045,7 @@ impl Session {
             context_target: None,
             system_drag: None,
             thumbs: Default::default(),
+            find_worker: Default::default(),
             #[cfg(test)]
             thumb_hold: None,
             clipboard_policy: ClipboardPolicy::default(),
@@ -1812,6 +1839,7 @@ mod config_apply;
 mod dialogs;
 mod dragdrop;
 mod events;
+mod find;
 mod grid_mouse;
 mod input;
 mod lifecycle;

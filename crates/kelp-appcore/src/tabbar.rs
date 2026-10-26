@@ -735,6 +735,8 @@ fn faded(colors: &UiColors) -> UiColors {
         overlay_bg,
         overlay_border,
         overlay_text,
+        find_match,
+        find_current,
     } = colors.clone();
     UiColors {
         // 底色不变。
@@ -754,6 +756,9 @@ fn faded(colors: &UiColors) -> UiColors {
         overlay_bg,
         overlay_border,
         overlay_text,
+        // 查找高亮画在网格里。
+        find_match,
+        find_current,
     }
 }
 
