@@ -1,0 +1,1234 @@
+//! 查找（S1）：一个窗口一份的查找状态，和在后台线程上扫 scrollback 的任务。接口见 kelp.h 的
+//! `KELP_EFFECT_FIND_*`，内核那一半见 `docs/design/kelp-vt-search.md`。
+//!
+//! 状态（查询串、匹配、当前项）都在主线程的 [`FindState`] 里。后台线程只拿 [`Job`] 里的东西，
+//! 一块一块地调内核的 `find`，每次调用只持一次锁（内核按工作量预算限住，约 5 ms 以内），块与块
+//! 之间放锁，结果经主线程队列交回（[`Reply`]）。一个 app 一个后台线程（[`Worker`]），新任务一来，
+//! 同一个窗口的旧任务在下一块之前就停。
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+
+use kelp_core::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
+use log::debug;
+
+use crate::pane::SharedCore;
+
+/// 一个查找会话最多留多少处匹配。到了就不再扫，在这些里循环。
+pub const MAX_MATCHES: usize = 1000;
+
+/// 内核的查询串上限：折过大小写以后的码点数（Unicode scalar）。超过的什么都不匹配。
+const MAX_QUERY_CHARS: usize = 4096;
+
+/// 一次交回多少行的结果。每次 `find` 调用的工作量由内核限住，这里只决定多久交回一批：离视口近的
+/// 先到，当前项早点定下来。
+const CHUNK_ROWS: u64 = 2000;
+
+/// 每次 `find` 调用最多报多少处（kelp-vt-search.md §0 第 4 条）。
+const PER_CALL: usize = 256;
+
+/// 查询串太长，内核什么都不会匹配：查找栏要显示 "Text Too Long"，不能只显示没有匹配。和内核一样
+/// 先按字节数拒绝，粘贴进来几 MB 的文字不用整个折一遍。
+pub fn too_long(text: &str, case_sensitive: bool) -> bool {
+    if text.len() > 4 * MAX_QUERY_CHARS {
+        return true;
+    }
+    let chars: usize = if case_sensitive {
+        text.chars().count()
+    } else {
+        text.chars().map(|c| c.to_lowercase().count()).sum()
+    };
+    chars > MAX_QUERY_CHARS
+}
+
+/// 后台任务扫哪里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    /// 整个重扫：先从 `bottom`（视口最后一行的稳定行号）往上，再扫它下面的。
+    Full { bottom: u64 },
+    /// 有新输出：从 `row`（上次的 `live_from`）扫到最新一行。`layout` 和现在的不一样时退成整个重扫。
+    From { row: u64, layout: u64, bottom: u64 },
+}
+
+/// 交给后台线程的一次扫描。
+pub struct Job {
+    pub id: u64,
+    /// 这个窗口最新的任务编号：和 `id` 不一样了就是被新任务换掉了，下一块之前停。
+    pub latest: Arc<AtomicU64>,
+    pub core: SharedCore,
+    pub text: String,
+    pub case_sensitive: bool,
+    pub scan: Scan,
+    /// 最多再找多少处（[`MAX_MATCHES`] 减去留下来的）。
+    pub limit: usize,
+}
+
+impl Job {
+    fn cancelled(&self) -> bool {
+        self.latest.load(Ordering::Relaxed) != self.id
+    }
+}
+
+/// 后台线程交回来的。按这个顺序到：一个或几个 `Begin`（扫到一半布局变了会从头再来）、若干
+/// `Chunk`、最后一个 `End` 或 `Nothing`。被换掉的任务可能在中途停下，什么都不再发。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// 这次扫的范围。`full`：整个重扫，之前的匹配全部作废。否则作废的是起点 `>= from` 和起点
+    /// `< space.first` 的（修剪掉了）。
+    Begin {
+        space: SearchSpace,
+        full: bool,
+        from: u64,
+    },
+    /// 一块的结果，按位置排好；块和块不重叠。`up`：往上扫那一段的，离视口近的块先到。
+    Chunk { up: bool, matches: Vec<SearchMatch> },
+    /// 扫完了。`capped`：到了上限，没扫完就停了。
+    End { capped: bool },
+    /// 内核不支持搜索，或者查询串什么都不匹配（空的、太长的）。
+    Nothing,
+}
+
+/// 在调用线程上把 `job` 扫完，结果交给 `send`。后台线程调它；测试里直接调。
+pub fn run(job: &Job, mut send: impl FnMut(Reply)) {
+    let query = SearchQuery::new(&job.text, job.case_sensitive);
+    let mut scan = job.scan;
+    'restart: loop {
+        let Some(space) = job.core.lock().search_space(&query) else {
+            send(Reply::Nothing);
+            return;
+        };
+        let (full, from, bottom) = match scan {
+            Scan::Full { bottom } => (true, space.first, bottom),
+            Scan::From {
+                row,
+                layout,
+                bottom,
+            } if layout == space.layout => (false, row.clamp(space.first, space.end), bottom),
+            Scan::From { bottom, .. } => (true, space.first, bottom),
+        };
+        send(Reply::Begin { space, full, from });
+        let plan = if full {
+            plan_full(&space, bottom)
+        } else {
+            chunks_down(from..space.end)
+        };
+        let mut found = 0;
+        for (rows, up) in plan {
+            let mut out = Vec::new();
+            let mut start = rows.start;
+            loop {
+                if job.cancelled() {
+                    return;
+                }
+                let per_call = PER_CALL
+                    .min(job.limit.saturating_sub(found + out.len()))
+                    .max(1);
+                let outcome =
+                    job.core
+                        .lock()
+                        .find(&query, space.layout, start..rows.end, per_call, &mut out);
+                match outcome {
+                    FindOutcome::Stale => {
+                        let bottom = match scan {
+                            Scan::Full { bottom } | Scan::From { bottom, .. } => bottom,
+                        };
+                        scan = Scan::Full { bottom };
+                        continue 'restart;
+                    }
+                    FindOutcome::Done { next: None } => break,
+                    FindOutcome::Done { next: Some(next) } => {
+                        if found + out.len() >= job.limit {
+                            break;
+                        }
+                        start = next;
+                    }
+                }
+            }
+            found += out.len();
+            if !out.is_empty() {
+                send(Reply::Chunk { up, matches: out });
+            }
+            if found >= job.limit {
+                send(Reply::End { capped: true });
+                return;
+            }
+        }
+        send(Reply::End { capped: false });
+        return;
+    }
+}
+
+/// 整个重扫的顺序：从 `bottom` 那一行往上一块一块扫到最老一行，再从它下面一行往下扫到最新一行。
+fn plan_full(space: &SearchSpace, bottom: u64) -> Vec<(Range<u64>, bool)> {
+    let split = bottom.saturating_add(1).clamp(space.first, space.end);
+    let mut plan = Vec::new();
+    let mut hi = split;
+    while hi > space.first {
+        let lo = hi.saturating_sub(CHUNK_ROWS).max(space.first);
+        plan.push((lo..hi, true));
+        hi = lo;
+    }
+    plan.extend(chunks_down(split..space.end));
+    plan
+}
+
+fn chunks_down(rows: Range<u64>) -> Vec<(Range<u64>, bool)> {
+    let mut plan = Vec::new();
+    let mut lo = rows.start;
+    while lo < rows.end {
+        let hi = lo.saturating_add(CHUNK_ROWS).min(rows.end);
+        plan.push((lo..hi, false));
+        lo = hi;
+    }
+    plan
+}
+
+/// 交给后台线程的一项：任务，和把结果交回去的回调。
+type Item = (Job, Box<dyn FnMut(u64, Reply) + Send>);
+
+/// 一个 app 一个的后台扫描线程。第一次用时才起。
+#[derive(Default)]
+pub struct Worker {
+    tx: Option<mpsc::Sender<Item>>,
+}
+
+impl Worker {
+    /// 交给后台线程扫，结果连同任务编号交给 `deliver`（Session 里是发进主线程队列）。线程起不来时
+    /// 当场回 `Nothing`。
+    pub fn start(&mut self, job: Job, deliver: impl FnMut(u64, Reply) + Send + 'static) {
+        let id = job.id;
+        let mut item: Option<Item> = Some((job, Box::new(deliver)));
+        if let Some(tx) = &self.tx {
+            match tx.send(item.take().unwrap()) {
+                Ok(()) => return,
+                Err(mpsc::SendError(back)) => item = Some(back),
+            }
+        }
+        let (tx, rx) = mpsc::channel::<Item>();
+        let spawned = std::thread::Builder::new()
+            .name("kelp-find".into())
+            .spawn(move || {
+                set_thread_qos();
+                for (job, mut deliver) in rx {
+                    if job.cancelled() {
+                        continue;
+                    }
+                    run(&job, |reply| deliver(job.id, reply));
+                }
+            });
+        let (job, mut deliver) = item.unwrap();
+        match spawned {
+            Ok(_) => {
+                // 刚起的线程的接收端还在，send 不会失败。
+                let _ = tx.send((job, deliver));
+                self.tx = Some(tx);
+            }
+            Err(e) => {
+                debug!("find thread did not start: {e}");
+                deliver(id, Reply::Nothing);
+            }
+        }
+    }
+}
+
+/// 扫描线程的 QoS 设成 user-initiated：用户在等结果，比 default 高、比主线程低。utility 级的线程
+/// 可能落到能效核上，持锁时间变长（kelp-vt-search.md §4 的推断），挡住 PTY 线程更久。
+#[cfg(target_os = "macos")]
+fn set_thread_qos() {
+    // SAFETY: 只改调用线程自己的 QoS。
+    let rc = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if rc != 0 {
+        debug!("pthread_set_qos_class_self_np failed: {rc}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_thread_qos() {}
+
+/// 报给查找栏的进度（kelp.h 的 `kelp_find_status_s`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub total: u32,
+    /// 当前项按位置排第几，0 起。
+    pub current: Option<u32>,
+    pub searching: bool,
+    pub capped: bool,
+    pub too_long: bool,
+    /// 这一次是跳了一步以后发的。
+    pub stepped: bool,
+}
+
+/// 视口里一段要画高亮的格子（一处匹配在一行里的部分）。`row` 是视口行号，两端的列都包含。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub current: bool,
+}
+
+/// 一个窗口的查找状态。
+pub struct FindState {
+    /// 查找栏开着。
+    pub open: bool,
+    pub query: String,
+    pub case_sensitive: bool,
+    /// 在查的 pane（[`FindState::pane`] 变了就在新的上面重查）。
+    pub pane: Option<crate::pane_tree::PaneId>,
+    layout: Option<u64>,
+    /// 上次扫完时的 `live_from`：有新输出时从这里重扫。
+    live_from: Option<u64>,
+    matches: Vec<SearchMatch>,
+    current: Option<SearchMatch>,
+    /// 当前项被新输出丢掉了：扫完以后取同一个位置、后面最近的、前面最近的。
+    anchor: Option<GridPos>,
+    /// 关着时按 ⌘G、⇧⌘G 打开：扫完以后从记下的位置往后（false）或往前（true）取。
+    deferred: Option<bool>,
+    /// 收起时记下的当前项和它的布局代号。
+    remembered: Option<(SearchMatch, u64)>,
+    /// 这次扫描开始时视口最后一行（新查询选当前项用）。
+    bottom: u64,
+    /// 最老一行（上次 `Begin` 的 `space.first`），比它小的行修剪掉了。
+    first: u64,
+    /// 这次是有新输出时的增量重扫：新找到的当前项不滚过去（视口不因为查找额外滚动）。
+    incremental: bool,
+    job: Option<u64>,
+    next_job: u64,
+    latest: Arc<AtomicU64>,
+    searching: bool,
+    capped: bool,
+    stepped: bool,
+    /// 有新输出还没重扫（任务在飞时攒着，扫完再起一次）。
+    dirty: bool,
+    /// 上次报给查找栏的进度，变了才再报。
+    sent: Option<Status>,
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        FindState {
+            open: false,
+            query: String::new(),
+            case_sensitive: false,
+            pane: None,
+            layout: None,
+            live_from: None,
+            matches: Vec::new(),
+            current: None,
+            anchor: None,
+            deferred: None,
+            remembered: None,
+            bottom: 0,
+            first: 0,
+            incremental: false,
+            job: None,
+            next_job: 1,
+            // 0 不是任何任务的编号。
+            latest: Arc::new(AtomicU64::new(0)),
+            searching: false,
+            capped: false,
+            stepped: false,
+            dirty: false,
+            sent: None,
+        }
+    }
+}
+
+/// [`FindState::reply`] 之后调用方要做的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// 当前项定下来了（新查询、关着时的 ⌘G），要滚到它。
+    pub reveal: bool,
+    /// 这个任务结束了，攒着新输出：再起一次增量重扫。
+    pub rescan: bool,
+}
+
+impl FindState {
+    /// 有查询串可扫：查找栏开着、查询串不空、不太长。
+    pub fn wants_scan(&self) -> bool {
+        self.open && !self.query.is_empty() && !too_long(&self.query, self.case_sensitive)
+    }
+
+    /// 在飞的任务。
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// 起一次新任务：分配编号，换掉在飞的（它在下一块之前停）。`full` 为 true 时丢掉所有匹配，
+    /// 从视口最后一行 `bottom` 起整个重扫。返回任务编号、扫哪里、还能找多少处。
+    pub fn begin(&mut self, full: bool, bottom: u64) -> (u64, Arc<AtomicU64>, Scan, usize) {
+        let id = self.next_job;
+        self.next_job += 1;
+        self.latest.store(id, Ordering::Relaxed);
+        self.job = Some(id);
+        self.searching = true;
+        self.dirty = false;
+        let scan = match (full, self.layout, self.live_from) {
+            (false, Some(layout), Some(row)) => Scan::From {
+                row,
+                layout,
+                bottom,
+            },
+            _ => {
+                self.bottom = bottom;
+                Scan::Full { bottom }
+            }
+        };
+        if matches!(scan, Scan::Full { .. }) {
+            self.clear_matches();
+        }
+        let kept = self.matches.len();
+        (
+            id,
+            self.latest.clone(),
+            scan,
+            MAX_MATCHES.saturating_sub(kept),
+        )
+    }
+
+    /// 停掉在飞的任务（查找栏收起、查询串清空）。它之后交回来的都丢掉。
+    pub fn cancel(&mut self) {
+        self.latest.store(0, Ordering::Relaxed);
+        self.job = None;
+        self.searching = false;
+        self.dirty = false;
+    }
+
+    /// 清掉匹配、当前项和布局（新的查询串、换了被查的 pane）。
+    pub fn clear_matches(&mut self) {
+        self.matches.clear();
+        self.current = None;
+        self.anchor = None;
+        self.layout = None;
+        self.live_from = None;
+        self.capped = false;
+        self.incremental = false;
+    }
+
+    /// 被查的 pane 有新输出。
+    pub fn output(&mut self) {
+        if self.wants_scan() {
+            self.dirty = true;
+        }
+    }
+
+    /// 攒着新输出、没有任务在飞：该起一次增量重扫了。
+    pub fn needs_rescan(&self) -> bool {
+        self.dirty && self.job.is_none() && self.wants_scan()
+    }
+
+    /// 后台任务 `job` 交回来的一条。不是在飞的那个任务的就丢掉。
+    pub fn reply(&mut self, job: u64, reply: Reply) -> Applied {
+        if self.job != Some(job) {
+            return Applied::default();
+        }
+        let mut applied = Applied::default();
+        match reply {
+            Reply::Begin { space, full, from } => {
+                if full {
+                    // 整个重扫（新查询，或者增量重扫时发现布局变了）：旧的位置全部作废，按新查询的
+                    // 规则选当前项。
+                    self.matches.clear();
+                    self.current = None;
+                    self.anchor = None;
+                    self.capped = false;
+                    self.incremental = false;
+                } else {
+                    let before = self.current;
+                    self.matches
+                        .retain(|m| m.start.row >= space.first && m.start.row < from);
+                    if let Some(cur) = before
+                        && (cur.start.row < space.first || cur.start.row >= from)
+                    {
+                        self.current = None;
+                        self.anchor = Some(cur.start);
+                    }
+                    self.incremental = true;
+                }
+                self.layout = Some(space.layout);
+                self.live_from = Some(space.live_from);
+                self.first = space.first;
+            }
+            Reply::Chunk { up, mut matches } => {
+                let room = MAX_MATCHES.saturating_sub(self.matches.len());
+                if matches.len() > room {
+                    // 留下离视口近的：往上的块留新的那头，往下的块留旧的那头。
+                    if up {
+                        matches.drain(..matches.len() - room);
+                    } else {
+                        matches.truncate(room);
+                    }
+                    self.capped = true;
+                }
+                let picks =
+                    self.current.is_none() && self.anchor.is_none() && self.deferred.is_none();
+                if picks {
+                    let pick = if up { matches.last() } else { matches.first() };
+                    if let Some(&m) = pick {
+                        self.current = Some(m);
+                        applied.reveal = !self.incremental;
+                    }
+                }
+                if let Some(first) = matches.first() {
+                    let at = self.matches.partition_point(|m| m < first);
+                    self.matches.splice(at..at, matches);
+                }
+            }
+            Reply::End { capped } => {
+                self.job = None;
+                self.searching = false;
+                self.capped |= capped || self.matches.len() >= MAX_MATCHES;
+                if let Some(at) = self.anchor.take() {
+                    self.current = self
+                        .matches
+                        .iter()
+                        .find(|m| m.start >= at)
+                        .or_else(|| self.matches.last())
+                        .copied();
+                }
+                if let Some(backward) = self.deferred.take() {
+                    self.current = self.step_from_remembered(backward);
+                    self.stepped = self.current.is_some();
+                    applied.reveal = self.current.is_some();
+                }
+                applied.rescan = self.dirty && self.wants_scan();
+            }
+            Reply::Nothing => {
+                self.job = None;
+                self.searching = false;
+                self.deferred = None;
+                self.anchor = None;
+                applied.rescan = false;
+            }
+        }
+        applied
+    }
+
+    /// 关着时按 ⌘G、⇧⌘G 打开以后定当前项：记下的位置还有效就从它往后（往前）取，到头循环；
+    /// 无效了（布局变了、行修剪掉了、没记下）就按新查询的规则选。
+    fn step_from_remembered(&self, backward: bool) -> Option<SearchMatch> {
+        let valid = self
+            .remembered
+            .filter(|(m, layout)| Some(*layout) == self.layout && m.start.row >= self.first);
+        match valid {
+            Some((at, _)) => self.neighbour(at, backward),
+            None => self.nearest(),
+        }
+    }
+
+    /// 新查询的当前项：起点在视口最后一行或更上面、离它最近的；上面没有就取下面最近的。
+    fn nearest(&self) -> Option<SearchMatch> {
+        let below = self.matches.partition_point(|m| m.start.row <= self.bottom);
+        below
+            .checked_sub(1)
+            .and_then(|i| self.matches.get(i))
+            .or_else(|| self.matches.get(below))
+            .copied()
+    }
+
+    /// `at` 后面（`backward` 时前面）的第一处，到头循环。`at` 本身不算。
+    fn neighbour(&self, at: SearchMatch, backward: bool) -> Option<SearchMatch> {
+        if backward {
+            let i = self.matches.partition_point(|m| *m < at);
+            i.checked_sub(1)
+                .and_then(|i| self.matches.get(i))
+                .or_else(|| self.matches.last())
+                .copied()
+        } else {
+            let i = self.matches.partition_point(|m| *m <= at);
+            self.matches
+                .get(i)
+                .or_else(|| self.matches.first())
+                .copied()
+        }
+    }
+
+    /// 上一个、下一个（往新是下一个），到头循环。还在扫时在已经找到的里跳。没有当前项时取新查询
+    /// 规则选出的那一处。返回新的当前项（要滚到它）。
+    pub fn step(&mut self, backward: bool) -> Option<SearchMatch> {
+        let next = match self.current {
+            Some(cur) => self.neighbour(cur, backward),
+            None => self.nearest(),
+        };
+        self.anchor = None;
+        if next.is_some() {
+            self.current = next;
+        }
+        self.stepped = true;
+        self.current
+    }
+
+    /// 关着时按 ⌘G、⇧⌘G：打开以后扫完再从记下的位置跳一步。
+    pub fn defer_step(&mut self, backward: bool) {
+        self.deferred = Some(backward);
+    }
+
+    /// 收起：记下当前项（下次 ⌘G 从它往后），停掉任务，清掉匹配。返回当前项和布局（设成选区用）。
+    pub fn close(&mut self) -> Option<(SearchMatch, u64)> {
+        let cur = self.current.zip(self.layout);
+        self.remembered = cur;
+        self.open = false;
+        self.deferred = None;
+        self.cancel();
+        self.clear_matches();
+        self.sent = None;
+        cur
+    }
+
+    pub fn current(&self) -> Option<SearchMatch> {
+        self.current
+    }
+
+    pub fn layout(&self) -> Option<u64> {
+        self.layout
+    }
+
+    /// 现在的进度。
+    pub fn status(&self) -> Status {
+        let too_long = !self.query.is_empty() && too_long(&self.query, self.case_sensitive);
+        Status {
+            total: self.matches.len() as u32,
+            current: self
+                .current
+                .and_then(|c| self.matches.binary_search(&c).ok())
+                .map(|i| i as u32),
+            searching: self.searching,
+            capped: self.capped,
+            too_long,
+            stepped: false,
+        }
+    }
+
+    /// 要报给查找栏的进度：变了才有；跳了一步以后不管变没变都有一次，带 `stepped`。查找栏收起时没有。
+    pub fn take_status(&mut self) -> Option<Status> {
+        if !self.open {
+            return None;
+        }
+        let mut status = self.status();
+        let stepped = std::mem::take(&mut self.stepped);
+        if !stepped && self.sent == Some(status) {
+            return None;
+        }
+        self.sent = Some(status);
+        status.stepped = stepped;
+        Some(status)
+    }
+
+    /// 让下一次 [`FindState::take_status`] 一定报（查找栏刚打开：Swift 收起时清掉了显示）。
+    pub fn resend_status(&mut self) {
+        self.sent = None;
+    }
+
+    /// 视口里要画的高亮：视口第一行的稳定行号 `top`、`rows` 行、`cols` 列。被查 pane 的网格大小
+    /// 变了时调用方先整个重扫（[`FindState::begin`]），旧的位置不拿来画。
+    pub fn spans(&self, top: u64, rows: u16, cols: u16) -> Vec<Span> {
+        let mut out = Vec::new();
+        if !self.open || cols == 0 {
+            return out;
+        }
+        let end = top + u64::from(rows);
+        for m in &self.matches {
+            if m.end.row < top || m.start.row >= end {
+                continue;
+            }
+            let current = Some(*m) == self.current;
+            for row in m.start.row.max(top)..=m.end.row.min(end - 1) {
+                let start_col = if row == m.start.row { m.start.col } else { 0 };
+                let end_col = if row == m.end.row {
+                    m.end.col
+                } else {
+                    cols - 1
+                };
+                out.push(Span {
+                    row: (row - top) as u16,
+                    start_col: start_col.min(cols - 1),
+                    end_col: end_col.min(cols - 1),
+                    current,
+                });
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use kelp_core::{ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TerminalCore};
+    use kelp_term::sync::FairMutex;
+
+    use super::*;
+
+    fn core(cols: u16, rows: u16) -> SharedCore {
+        let term = kelp_vt::Terminal::new(TermConfig {
+            size: GridSize {
+                cols,
+                rows,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            },
+            scrollback_bytes: 64 << 20,
+            palette: Palette::xterm(),
+            identity: Identity {
+                name: "Kelp".into(),
+                version: "0".into(),
+            },
+            clipboard: ClipboardPolicy::default(),
+            sync_timeout: Duration::from_millis(150),
+        });
+        Arc::new(FairMutex::new(Box::new(term) as Box<dyn TerminalCore>))
+    }
+
+    fn write(core: &SharedCore, text: &str) {
+        core.lock().advance(text.as_bytes(), Instant::now());
+    }
+
+    /// `n` 行，第 i 行是 "line i"，`hit(i)` 的行后面加 " hit"。
+    fn lines(core: &SharedCore, n: u64, hit: impl Fn(u64) -> bool) {
+        let mut text = String::new();
+        for i in 0..n {
+            text.push_str(&format!("line {i}{}\r\n", if hit(i) { " hit" } else { "" }));
+        }
+        write(core, &text);
+    }
+
+    fn space(core: &SharedCore, text: &str) -> SearchSpace {
+        core.lock()
+            .search_space(&SearchQuery::new(text, false))
+            .unwrap()
+    }
+
+    fn job(core: &SharedCore, text: &str, scan: Scan, limit: usize) -> Job {
+        Job {
+            id: 1,
+            latest: Arc::new(AtomicU64::new(1)),
+            core: core.clone(),
+            text: text.into(),
+            case_sensitive: false,
+            scan,
+            limit,
+        }
+    }
+
+    fn replies(job: &Job) -> Vec<Reply> {
+        let mut out = Vec::new();
+        run(job, |r| out.push(r));
+        out
+    }
+
+    fn rows_of(replies: &[Reply]) -> Vec<(bool, Vec<u64>)> {
+        replies
+            .iter()
+            .filter_map(|r| match r {
+                Reply::Chunk { up, matches } => {
+                    Some((*up, matches.iter().map(|m| m.start.row).collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 上限和内核一致：4096 个码点的查询串能匹配，4097 个什么都不匹配，[`too_long`] 正好在这里
+    /// 翻过来。不区分大小写时按折过以后的码点数算（'İ' 折成两个）。
+    #[test]
+    fn too_long_agrees_with_the_kernel() {
+        let c = core(80, 24);
+        write(&c, &"a".repeat(5000));
+        for (n, matches) in [(4096, true), (4097, false)] {
+            let text = "a".repeat(n);
+            assert_eq!(too_long(&text, false), !matches, "{n}");
+            let found = replies(&job(&c, &text, Scan::Full { bottom: 1000 }, 1000));
+            let any = found.iter().any(|r| matches!(r, Reply::Chunk { .. }));
+            assert_eq!(any, matches, "{n}");
+        }
+        assert!(!too_long(&"İ".repeat(2048), false));
+        assert!(too_long(&"İ".repeat(2049), false));
+        assert!(!too_long(&"İ".repeat(2049), true));
+        assert!(too_long(&"a".repeat(4 * MAX_QUERY_CHARS + 1), true));
+    }
+
+    /// 整个重扫先从视口最后一行往上、一块一块往旧的扫，再扫下面的；每块按位置排好、块和块不重叠，
+    /// 合起来就是全部的匹配。
+    #[test]
+    fn a_full_scan_goes_up_from_the_viewport_then_down() {
+        let c = core(40, 10);
+        lines(&c, 6000, |i| i % 500 == 0);
+        let bottom = 3000;
+        let r = replies(&job(&c, "hit", Scan::Full { bottom }, MAX_MATCHES));
+        assert!(
+            matches!(r[0], Reply::Begin { full: true, .. }),
+            "{:?}",
+            r[0]
+        );
+        assert_eq!(r.last(), Some(&Reply::End { capped: false }));
+        let chunks = rows_of(&r);
+        let ups: Vec<_> = chunks.iter().take_while(|(up, _)| *up).collect();
+        let downs: Vec<_> = chunks.iter().skip(ups.len()).collect();
+        assert!(downs.iter().all(|(up, _)| !*up), "{chunks:?}");
+        assert_eq!(
+            ups[0].1.last(),
+            Some(&3000),
+            "nearest at or above the bottom first"
+        );
+        for w in ups.windows(2) {
+            assert!(w[1].1.last() < w[0].1.first(), "{chunks:?}");
+        }
+        assert!(downs[0].1[0] > bottom);
+        let mut all: Vec<u64> = chunks.iter().flat_map(|(_, rows)| rows.clone()).collect();
+        all.sort();
+        let want: Vec<u64> = (0..6000).filter(|i| i % 500 == 0).collect();
+        assert_eq!(all, want);
+    }
+
+    /// 到了上限就停，报 capped；留下的不超过上限。
+    #[test]
+    fn a_scan_stops_at_the_limit() {
+        let c = core(40, 10);
+        lines(&c, 3000, |_| true);
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: 2999 }, 300));
+        assert_eq!(r.last(), Some(&Reply::End { capped: true }));
+        let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
+        assert!((300..300 + 40).contains(&n), "{n}");
+    }
+
+    /// 增量重扫：布局没变就只扫 `row` 以后的；布局变了（resize）退成整个重扫。
+    #[test]
+    fn a_rescan_from_live_from_scans_only_the_new_rows() {
+        let c = core(40, 10);
+        lines(&c, 100, |i| i % 10 == 0);
+        let before = space(&c, "hit");
+        lines(&c, 20, |_| true);
+        let scan = Scan::From {
+            row: before.live_from,
+            layout: before.layout,
+            bottom: 0,
+        };
+        let r = replies(&job(&c, "hit", scan, MAX_MATCHES));
+        let Reply::Begin { full, from, .. } = r[0] else {
+            panic!("{r:?}")
+        };
+        assert!(!full);
+        assert_eq!(from, before.live_from);
+        let rows: Vec<u64> = rows_of(&r).into_iter().flat_map(|(_, rows)| rows).collect();
+        assert!(rows.iter().all(|&row| row >= before.live_from), "{rows:?}");
+        assert_eq!(rows.len(), 20, "{rows:?}");
+
+        c.lock().resize(GridSize {
+            cols: 30,
+            rows: 10,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        });
+        let r = replies(&job(&c, "hit", scan, MAX_MATCHES));
+        assert!(
+            matches!(r[0], Reply::Begin { full: true, .. }),
+            "{:?}",
+            r[0]
+        );
+        let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
+        assert_eq!(n, 30);
+    }
+
+    /// 被新任务换掉的任务在下一块之前停，不再交回结果。
+    #[test]
+    fn a_replaced_job_stops() {
+        let c = core(40, 10);
+        lines(&c, 100, |_| true);
+        let j = job(&c, "hit", Scan::Full { bottom: 99 }, MAX_MATCHES);
+        j.latest.store(2, Ordering::Relaxed);
+        let r = replies(&j);
+        assert!(r.iter().all(|r| matches!(r, Reply::Begin { .. })), "{r:?}");
+    }
+
+    /// 内核不支持搜索：Nothing。空查询串什么都不匹配（Session 不为它起任务）。
+    #[test]
+    fn a_core_without_search_answers_nothing() {
+        let fake: SharedCore = Arc::new(FairMutex::new(Box::new(
+            crate::fake_core::FakeCore::default(),
+        ) as Box<dyn TerminalCore>));
+        assert_eq!(
+            replies(&job(&fake, "hit", Scan::Full { bottom: 9 }, 10)),
+            [Reply::Nothing]
+        );
+        let c = core(40, 10);
+        lines(&c, 10, |_| true);
+        let r = replies(&job(&c, "", Scan::Full { bottom: 9 }, 10));
+        assert!(rows_of(&r).is_empty(), "{r:?}");
+    }
+
+    fn at(row: u64, col: u16, len: u16) -> SearchMatch {
+        SearchMatch {
+            start: GridPos { row, col },
+            end: GridPos {
+                row,
+                col: col + len - 1,
+            },
+        }
+    }
+
+    fn open(query: &str) -> FindState {
+        FindState {
+            open: true,
+            query: query.into(),
+            ..FindState::default()
+        }
+    }
+
+    fn sp(first: u64, live_from: u64, end: u64) -> SearchSpace {
+        SearchSpace {
+            layout: 1,
+            first,
+            live_from,
+            end,
+        }
+    }
+
+    /// 新查询：往上那一段里离视口最近的一块先到，当前项是它最新的那一处，要滚过去；之后的块不换
+    /// 当前项。匹配合起来按位置排。
+    #[test]
+    fn the_first_upward_chunk_picks_the_current_match() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 50);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 40, 60),
+                full: true,
+                from: 0,
+            },
+        );
+        let a = f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: vec![at(30, 0, 3), at(45, 2, 3)],
+            },
+        );
+        assert!(a.reveal);
+        assert_eq!(f.current(), Some(at(45, 2, 3)));
+        let a = f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: vec![at(5, 0, 3)],
+            },
+        );
+        assert!(!a.reveal);
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: false,
+                matches: vec![at(55, 0, 3)],
+            },
+        );
+        f.reply(id, Reply::End { capped: false });
+        let s = f.status();
+        assert_eq!((s.total, s.current, s.searching), (4, Some(2), false));
+    }
+
+    /// 视口和它上面都没有：取下面最近的那一处。
+    #[test]
+    fn with_nothing_above_the_first_match_below_is_current() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 50);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 40, 60),
+                full: true,
+                from: 0,
+            },
+        );
+        let a = f.reply(
+            id,
+            Reply::Chunk {
+                up: false,
+                matches: vec![at(52, 0, 3), at(58, 0, 3)],
+            },
+        );
+        assert!(a.reveal);
+        assert_eq!(f.current(), Some(at(52, 0, 3)));
+    }
+
+    /// 到了上限：往上的块留新的那头，往下的块留旧的那头（离视口近的）。
+    #[test]
+    fn the_cap_keeps_the_matches_nearest_the_viewport() {
+        let mut f = open("x");
+        let (id, ..) = f.begin(true, 5000);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 4990, 6000),
+                full: true,
+                from: 0,
+            },
+        );
+        let up: Vec<_> = (0..900).map(|i| at(4000 + i, 0, 1)).collect();
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: up,
+            },
+        );
+        let up: Vec<_> = (0..200).map(|i| at(3000 + i, 0, 1)).collect();
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: up,
+            },
+        );
+        f.reply(id, Reply::End { capped: true });
+        let s = f.status();
+        assert_eq!(s.total as usize, MAX_MATCHES);
+        assert!(s.capped);
+        assert_eq!(
+            f.matches[0],
+            at(3100, 0, 1),
+            "kept the newer end of the upward chunk"
+        );
+    }
+
+    /// 有新输出：丢掉起点在上次 live_from 以后的和修剪掉的；当前项被丢掉了，扫完取同一个位置或者
+    /// 后面最近的，不滚过去。
+    #[test]
+    fn a_rescan_keeps_the_current_position_without_scrolling() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 50);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 40, 60),
+                full: true,
+                from: 0,
+            },
+        );
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: vec![at(2, 0, 3), at(20, 0, 3), at(42, 0, 3)],
+            },
+        );
+        f.reply(id, Reply::End { capped: false });
+        assert_eq!(f.current(), Some(at(42, 0, 3)));
+
+        f.output();
+        assert!(f.needs_rescan());
+        let (id, _, scan, _) = f.begin(false, 50);
+        assert_eq!(
+            scan,
+            Scan::From {
+                row: 40,
+                layout: 1,
+                bottom: 50
+            }
+        );
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(10, 50, 70),
+                full: false,
+                from: 40,
+            },
+        );
+        assert_eq!(
+            f.status().total,
+            1,
+            "dropped the pruned row 2 and the live row 42"
+        );
+        let a = f.reply(
+            id,
+            Reply::Chunk {
+                up: false,
+                matches: vec![at(43, 1, 3), at(60, 0, 3)],
+            },
+        );
+        assert!(!a.reveal);
+        let a = f.reply(id, Reply::End { capped: false });
+        assert!(!a.reveal);
+        assert_eq!(f.current(), Some(at(43, 1, 3)));
+    }
+
+    /// 任务在飞时来了几次输出，只攒成一次：扫完以后再起一次增量重扫。
+    #[test]
+    fn output_during_a_scan_coalesces_into_one_rescan() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 50);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 40, 60),
+                full: true,
+                from: 0,
+            },
+        );
+        for _ in 0..5 {
+            f.output();
+            assert!(!f.needs_rescan(), "busy");
+        }
+        let a = f.reply(id, Reply::End { capped: false });
+        assert!(a.rescan);
+        let (id, _, scan, _) = f.begin(false, 50);
+        assert!(matches!(scan, Scan::From { .. }));
+        assert!(!f.needs_rescan());
+        let a = f.reply(id, Reply::End { capped: false });
+        assert!(!a.rescan, "one rescan for all five");
+    }
+
+    /// 上一个、下一个到头循环；跳一步以后的进度一定报，带 stepped，没变也报；其余时候变了才报。
+    #[test]
+    fn steps_wrap_and_are_always_reported() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 100);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 90, 100),
+                full: true,
+                from: 0,
+            },
+        );
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: vec![at(10, 0, 3), at(20, 0, 3)],
+            },
+        );
+        f.reply(id, Reply::End { capped: false });
+        assert!(f.take_status().is_some());
+        assert_eq!(f.take_status(), None, "unchanged");
+        assert_eq!(f.step(false), Some(at(10, 0, 3)), "wraps to the first");
+        assert_eq!(f.step(true), Some(at(20, 0, 3)), "wraps to the last");
+        let s = f.take_status().unwrap();
+        assert!(s.stepped);
+        assert_eq!(f.take_status(), None);
+
+        let mut one = open("hit");
+        let (id, ..) = one.begin(true, 100);
+        one.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 90, 100),
+                full: true,
+                from: 0,
+            },
+        );
+        one.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: vec![at(10, 0, 3)],
+            },
+        );
+        one.reply(id, Reply::End { capped: false });
+        one.take_status();
+        one.step(false);
+        let s = one
+            .take_status()
+            .expect("a step with one match is still reported");
+        assert_eq!((s.current, s.stepped), (Some(0), true));
+    }
+
+    /// 关掉时记下当前项；关着时 ⌘G 打开：扫完从记下的位置往后取，⇧⌘G 往前；记下的位置失效了按
+    /// 新查询的规则选。
+    #[test]
+    fn find_next_after_reopening_starts_from_the_remembered_match() {
+        let full = |f: &mut FindState, layout: u64, matches: Vec<SearchMatch>| {
+            let (id, ..) = f.begin(true, 100);
+            f.reply(
+                id,
+                Reply::Begin {
+                    space: SearchSpace {
+                        layout,
+                        ..sp(0, 90, 100)
+                    },
+                    full: true,
+                    from: 0,
+                },
+            );
+            f.reply(id, Reply::Chunk { up: true, matches });
+            f.reply(id, Reply::End { capped: false })
+        };
+        let three = || vec![at(10, 0, 3), at(20, 0, 3), at(30, 0, 3)];
+        let mut f = open("hit");
+        full(&mut f, 1, three());
+        f.step(false);
+        f.step(false);
+        assert_eq!(f.current(), Some(at(20, 0, 3)));
+        assert_eq!(f.close(), Some((at(20, 0, 3), 1)));
+        assert_eq!(f.take_status(), None, "closed");
+
+        f.open = true;
+        f.defer_step(false);
+        let a = full(&mut f, 1, three());
+        assert!(a.reveal);
+        assert_eq!(f.current(), Some(at(30, 0, 3)));
+        assert!(f.take_status().unwrap().stepped);
+
+        f.close();
+        f.open = true;
+        f.defer_step(true);
+        full(&mut f, 1, three());
+        assert_eq!(f.current(), Some(at(20, 0, 3)));
+
+        f.close();
+        f.open = true;
+        f.defer_step(false);
+        full(&mut f, 2, three());
+        assert_eq!(
+            f.current(),
+            Some(at(30, 0, 3)),
+            "layout changed: nearest the bottom"
+        );
+    }
+
+    /// 高亮按行切开，裁到视口里；跨行的匹配中间几行占满整行。
+    #[test]
+    fn spans_split_matches_by_row_and_clip_to_the_viewport() {
+        let mut f = open("x");
+        let (id, ..) = f.begin(true, 20);
+        f.reply(
+            id,
+            Reply::Begin {
+                space: sp(0, 20, 30),
+                full: true,
+                from: 0,
+            },
+        );
+        let wrapped = SearchMatch {
+            start: GridPos { row: 9, col: 7 },
+            end: GridPos { row: 12, col: 1 },
+        };
+        f.reply(
+            id,
+            Reply::Chunk {
+                up: true,
+                matches: vec![at(5, 0, 2), wrapped, at(13, 3, 2)],
+            },
+        );
+        let spans = f.spans(10, 3, 10);
+        let s = |row, start_col, end_col, current| Span {
+            row,
+            start_col,
+            end_col,
+            current,
+        };
+        assert_eq!(
+            spans,
+            [s(0, 0, 9, false), s(1, 0, 9, false), s(2, 0, 1, false)],
+            "row 9 and row 13 are outside, row 5 too"
+        );
+        assert_eq!(f.current(), Some(at(13, 3, 2)));
+        assert_eq!(f.spans(13, 1, 10), [s(0, 3, 4, true)]);
+        f.close();
+        assert!(f.spans(10, 3, 10).is_empty());
+    }
+}
