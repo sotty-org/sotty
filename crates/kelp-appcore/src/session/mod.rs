@@ -372,6 +372,9 @@ struct View {
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
     handle_ui: UiList,
+    /// 最近一帧画的顶边控件（测试看它；画成什么样由 `pane_handle` 的测试管）。
+    #[cfg(test)]
+    handle_drawn: Option<crate::pane_handle::Shown>,
     /// 拖放经过 pane 时的落点预览（`drop_zone`），和上次据以构建它的矩形（要占的地方、换位置时
     /// 被拖的 pane）和颜色。变了才重建。
     drop_ui: UiList,

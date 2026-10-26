@@ -192,6 +192,7 @@ impl Session {
             }
         }
         let zoomed = self.active_zoomed(win);
+        let badge = self.zoom_badge(win);
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -332,14 +333,25 @@ impl Session {
             crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
             // 画在网格之上。
             frame.ui(&mut w.scroll_ui);
-            let shown = ws.handle.and_then(|(id, hot)| {
+            // 指针靠近顶边时画整套控件；放大着时还原那一格一直在（放大时只显示焦点 pane）。
+            let shown = match ws.handle {
+                Some((id, hot)) => Some((id, hot, true)),
+                None if badge => focused.map(|id| (id, None, false)),
+                None => None,
+            }
+            .and_then(|(id, hot, near)| {
                 Some(crate::pane_handle::Shown {
                     pane: w.split_layout.rect_of(id)?,
                     zoomed,
                     hot,
+                    near,
                 })
             });
             crate::pane_handle::build(&mut w.handle_ui, shown, &colors);
+            #[cfg(test)]
+            {
+                w.handle_drawn = shown;
+            }
             frame.ui(&mut w.handle_ui);
             // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
             let drop = match ws.drop_hint.map(|h| h.mark) {

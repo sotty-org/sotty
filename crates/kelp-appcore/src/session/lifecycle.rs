@@ -106,6 +106,8 @@ impl Session {
             status: None,
             scroll_ui,
             handle_ui,
+            #[cfg(test)]
+            handle_drawn: None,
             drop_ui,
             drop_drawn: None,
             split_layout: Layout::default(),

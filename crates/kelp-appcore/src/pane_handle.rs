@@ -5,7 +5,11 @@
 //!
 //! 看得到两个以上 pane、或者 tab 放大着时显示；只有一个 pane 时都不显示（关闭有 tab 上的 ×）。放大
 //! 着时只有两个按钮，没有抓手（放大时不能拖）。pane 窄得抓手和按钮挤在一起时只留按钮。拖着的时候
-//! 不显示。这里只有纯计算和绘制命令，app 负责接线。
+//! 不显示。
+//!
+//! 放大着时还原那一格一直显示，指针不靠近顶边也在：一看就知道这个 pane 是放大的、tab 里不止一个
+//! pane。它就在两格胶囊左边那格的位置，指针靠近时胶囊往右展开出关闭，离开后缩回这一格。这一格是
+//! 静止的，跟着别的原因画的帧一起画，不另要帧。这里只有纯计算和绘制命令，app 负责接线。
 
 use kelp_render::theme::UiColors;
 use kelp_render::ui::{Icon, Rect, RectStyle, Rgba, UiList};
@@ -39,12 +43,14 @@ pub enum Part {
 }
 
 /// 一个 pane 的顶边控件怎么画：`pane` 是整个 pane 的矩形（含边距），`zoomed` 时 tab 放大着，
-/// `hot` 是指针下的那一样（颜色深一点）。
+/// `hot` 是指针下的那一样（颜色深一点）。`near`：指针靠近顶边，整套控件都画；否则只画放大着时
+/// 常驻的还原那一格（没放大时不画）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shown {
     pub pane: Rect,
     pub zoomed: bool,
     pub hot: Option<Part>,
+    pub near: bool,
 }
 
 /// `pane` 的抓手画在哪里。
@@ -125,9 +131,18 @@ pub fn build(ui: &mut UiList, shown: Option<Shown>, colors: &UiColors) {
     }
 }
 
-/// 抓手的胶囊和三个点（有抓手时），按钮的胶囊和两个图标。指针下的那一样用 text 色。
+/// 抓手的胶囊和三个点（有抓手时），按钮的胶囊和两个图标。指针下的那一样用 text 色。指针不在顶边
+/// 附近时只有放大着常驻的那一格：一格宽的胶囊和还原图标。
 fn marks(shown: Shown, colors: &UiColors) -> Vec<Mark> {
-    let Shown { pane, zoomed, hot } = shown;
+    let Shown {
+        pane,
+        zoomed,
+        hot,
+        near,
+    } = shown;
+    if !near && !zoomed {
+        return Vec::new();
+    }
     let bg = colors.tab_bar_bg;
     let capsule_style = RectStyle {
         fill: Some(Rgba::new(bg.r, bg.g, bg.b, 0xe6)),
@@ -158,8 +173,22 @@ fn marks(shown: Shown, colors: &UiColors) -> Vec<Mark> {
             ));
         }
     }
-    out.push(Mark::Rect(buttons(pane), capsule_style));
-    for (part, icon) in [(Part::Zoom, zoom_icon(zoomed)), (Part::Close, Icon::Close)] {
+    let parts: &[Part] = if near {
+        &[Part::Zoom, Part::Close]
+    } else {
+        &[Part::Zoom]
+    };
+    let pill = if near {
+        buttons(pane)
+    } else {
+        slot(pane, Part::Zoom)
+    };
+    out.push(Mark::Rect(pill, capsule_style));
+    for &part in parts {
+        let icon = match part {
+            Part::Close => Icon::Close,
+            _ => zoom_icon(zoomed),
+        };
         let s = slot(pane, part);
         let inner = Rect::new(
             s.x + (s.w - ICON) / 2.0,
@@ -271,6 +300,7 @@ mod tests {
             pane: PANE,
             zoomed,
             hot,
+            near: true,
         };
         let split = |marks: Vec<Mark>| {
             let mut rects = Vec::new();
@@ -312,6 +342,35 @@ mod tests {
         let (rects, icons) = split(marks(shown(true, None), &colors));
         assert_eq!(rects.len(), 1, "no grip while zoomed");
         assert_eq!(icons[0].0, Icon::Collapse);
+    }
+
+    /// 指针不在顶边附近：放大着时只画还原那一格，在两格胶囊左边那格的位置，展开时不挪；没放大时
+    /// 什么也不画。
+    #[test]
+    fn a_zoomed_pane_keeps_one_cell_away_from_the_edge() {
+        let colors = kelp_render::theme::Theme::default().ui;
+        let away = |zoomed| {
+            marks(
+                Shown {
+                    pane: PANE,
+                    zoomed,
+                    hot: None,
+                    near: false,
+                },
+                &colors,
+            )
+        };
+        let cell = slot(PANE, Part::Zoom);
+        assert_eq!(cell, Rect::new(454.0, 56.0, 20.0, 12.0));
+        let marks = away(true);
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert!(matches!(marks[0], Mark::Rect(r, _) if r == cell));
+        assert!(matches!(
+            marks[1],
+            Mark::Icon(r, Icon::Collapse, c)
+                if c == colors.text_dim && r == Rect::new(460.0, 58.0, 8.0, 8.0)
+        ));
+        assert!(away(false).is_empty());
     }
 
     #[test]
