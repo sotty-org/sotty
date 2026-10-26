@@ -793,6 +793,13 @@ impl State {
             self.events.push(TermEvent::ProgramStatus(change));
         }
         self.status_seen = false;
+        // 前台程序报的进度也不算数了：宿主那边的转圈要收起来。
+        if self.progress_shown {
+            self.progress_shown = false;
+            self.events
+                .push(TermEvent::Progress(kelp_core::ProgressState::Clear));
+        }
+        self.notifications.clear();
         self.clipboard_reads.clear();
         self.graphics.reset();
         self.apc = None;
