@@ -16,6 +16,7 @@ pub mod strings;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 
+use kelp_appcore::config::RestoreMode;
 use kelp_appcore::mouse::ScrollDelta;
 use kelp_appcore::session::{DropAt, DropKind, Session};
 use kelp_appcore::tabs::TabId;
@@ -1485,10 +1486,14 @@ pub unsafe extern "C" fn kelp_window_a11y_index_at(
 pub unsafe extern "C" fn kelp_app_restore_mode(app: *mut App) -> u8 {
     entry("kelp_app_restore_mode", abi::RESTORE_SYSTEM, || {
         // SAFETY: 调用方保证。
-        if unsafe { app_ref(app, "kelp_app_restore_mode") }.is_none() {
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_restore_mode") }) else {
             return abi::RESTORE_SYSTEM;
+        };
+        match a.call(RestoreMode::System, |s| s.restore_mode()) {
+            RestoreMode::System => abi::RESTORE_SYSTEM,
+            RestoreMode::Never => abi::RESTORE_NEVER,
+            RestoreMode::Always => abi::RESTORE_ALWAYS,
         }
-        abi::RESTORE_SYSTEM
     })
 }
 
@@ -1499,10 +1504,11 @@ pub unsafe extern "C" fn kelp_app_restore_mode(app: *mut App) -> u8 {
 pub unsafe extern "C" fn kelp_window_restorable_state(win: *mut Window) -> KelpString {
     entry("kelp_window_restorable_state", KelpString::NULL, || {
         // SAFETY: 调用方保证。
-        if unsafe { window_ref(win, "kelp_window_restorable_state") }.is_none() {
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_restorable_state") }) else {
             return KelpString::NULL;
-        }
-        KelpString::NULL
+        };
+        a.call_window(id, None, |s, _| s.restorable_state(id))
+            .map_or(KelpString::NULL, |state| strings::give(state.into_bytes()))
     })
 }
 
@@ -1517,11 +1523,16 @@ pub unsafe extern "C" fn kelp_window_restore(
 ) -> bool {
     entry("kelp_window_restore", false, || {
         // SAFETY: 调用方保证。
-        if unsafe { window_ref(win, "kelp_window_restore") }.is_none() {
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_restore") }) else {
             return false;
-        }
-        let _ = (bytes, len);
-        false
+        };
+        let bytes: &[u8] = if bytes.is_null() || len == 0 {
+            &[]
+        } else {
+            // SAFETY: 调用方保证 bytes 指着调用期间有效的 len 个字节。
+            unsafe { std::slice::from_raw_parts(bytes, len) }
+        };
+        a.call_window(id, false, |s, _| s.restore_window(id, bytes))
     })
 }
 

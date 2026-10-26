@@ -1,4 +1,5 @@
 use super::*;
+use crate::group_drag::Drop;
 
 impl Session {
     pub(super) fn tab_bar_key(&self, ws: &WindowState, w: &View) -> TabBarKey {
@@ -263,12 +264,21 @@ impl Session {
                 .as_ref()
                 .is_some_and(|w| w.collapsed.contains(&(*by, key.clone())))
         };
+        // 拖着的 tab 落在哪个收起的组上（§6）。
+        let target = ws
+            .view
+            .as_ref()
+            .and_then(|w| match ws.group_drop(w, &ws.reordering()?)? {
+                Drop::Header(g) => Some(g),
+                Drop::Row { .. } => None,
+            });
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let titles = crate::groups::titles(groups, home.as_deref());
         groups
             .iter()
             .zip(titles)
-            .map(|(group, title)| {
+            .enumerate()
+            .map(|(g, (group, title))| {
                 let tabs: Vec<TabId> = group
                     .tabs
                     .iter()
@@ -286,6 +296,7 @@ impl Session {
                             TabStatus::summary(tabs.iter().map(|&t| self.tab_shown(t, now).status))
                         })
                         .flatten(),
+                    drop_target: target == Some(g),
                 }
             })
             .collect()

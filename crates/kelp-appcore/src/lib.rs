@@ -27,6 +27,7 @@ mod frame_bench;
 #[cfg(feature = "frame-stats")]
 mod frame_stats;
 pub mod gpu_loss;
+pub mod group_drag;
 pub mod groups;
 pub mod host;
 pub mod input;
@@ -42,6 +43,7 @@ pub mod paths;
 pub mod probe;
 pub mod project_root;
 pub mod reload;
+pub mod restore;
 pub mod sanitize;
 pub mod scrollbar;
 pub mod session;

@@ -183,6 +183,14 @@ pub fn bar_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
     items
 }
 
+/// 侧栏顶上分组按钮弹的菜单：三种分组方式平铺，现在的打勾。
+pub fn group_menu() -> Vec<MenuItemSpec> {
+    [GroupBy::None, GroupBy::Status, GroupBy::Folder]
+        .into_iter()
+        .map(|by| entry(Item::GroupTabs(by), true))
+        .collect()
+}
+
 /// 在终端区域右键。指针下有链接时，链接的两项放在最前面。
 pub fn grid_menu(link: bool) -> Vec<MenuItemSpec> {
     let mut items = Vec::new();

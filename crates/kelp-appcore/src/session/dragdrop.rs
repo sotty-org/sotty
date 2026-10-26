@@ -539,7 +539,7 @@ impl Session {
 
     /// 拖动中在 tab 上按下、拖出了 tab 栏（[`crate::tabdrag::TabDrag::torn`]）：结束栏里的排序，
     /// 记下系统拖动，发 BEGIN_TAB_DRAG。tab 原位收起（只有它一个时画淡），源窗口切到相邻的 tab
-    /// （和关掉它时切到的一样：右边一个，没有就左边一个），直到 `drag_end`。没拖出来返回 false。
+    /// （和关掉它时切到的一样，[`WindowState::successor`]），直到 `drag_end`。没拖出来返回 false。
     pub(super) fn tear_tab(&mut self, win: WindowId) -> bool {
         let Some(ws) = self.windows.get_mut(win) else {
             return false;
@@ -562,10 +562,10 @@ impl Session {
         if let Some(w) = ws.view.as_mut() {
             w.tab_hover = None;
         }
-        let neighbor = if drag.from() + 1 < ws.tabs.len() {
-            Some(drag.from() + 1)
-        } else {
-            drag.from().checked_sub(1)
+        let neighbor = match ws.successor(tab) {
+            Some(next) => ws.tabs.iter().position(|t| t == next),
+            None if drag.from() + 1 < ws.tabs.len() => Some(drag.from() + 1),
+            None => drag.from().checked_sub(1),
         };
         let thumb = self.thumbs.take(Dragged::Tab(tab));
         self.start_system_drag(win, Dragged::Tab(tab));
@@ -615,22 +615,24 @@ impl Session {
             return;
         };
         let count = ws.tabs.len();
+        let reordering = ws.dragged_tab().is_some();
         // 拖放经过时按有空位的格子数算，最后那个空位也滚得出来。
-        let slots = if ws.dragged_tab().is_some() {
+        let slots = if reordering {
             count
         } else {
             ws.opening(torn, Some(0)).slots()
         };
-        // 分组的侧栏里拖不动、不收（[`WindowState::grouped`]），不用滚。
+        // 分组的侧栏按行滚；系统拖动经过时不收（[`WindowState::grouped`]），不用滚。
         let grouped = ws.grouped();
         let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
+        let rows = sidebar_rows(w, tabs);
         let scroll = tab_scroll(w, tabs);
-        let layout = tabbar::layout_for(&w.chrome, slots, scroll);
+        let layout = tabbar::layout_for_rows(&w.chrome, rows.as_deref(), slots, scroll);
         let speed = at
-            .filter(|_| !grouped)
+            .filter(|_| reordering || !grouped)
             .map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {
             ws.edge_scroll = None;
@@ -640,7 +642,13 @@ impl Session {
         let step = now
             .saturating_duration_since(last)
             .min(crate::tabdrag::EDGE_MAX_STEP);
-        let next = tabbar::scrolled(&w.chrome, slots, scroll, speed * step.as_secs_f32());
+        let next = tabbar::scrolled_rows(
+            &w.chrome,
+            rows.as_deref(),
+            slots,
+            scroll,
+            speed * step.as_secs_f32(),
+        );
         if next != w.tab_scroll {
             w.tab_scroll = next;
             w.tab_hover = None;

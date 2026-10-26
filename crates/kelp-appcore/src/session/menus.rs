@@ -51,6 +51,28 @@ impl Session {
         self.pop_up_context_menu(win, ContextTarget::TabBar, &items, facts, pos)
     }
 
+    /// 按下侧栏顶上的分组按钮：在按钮左下角弹三种分组方式。选了以后和右键菜单里的 Group Tabs
+    /// 一样走 [`Session::context_command`]。
+    pub(super) fn open_group_menu(&mut self, win: WindowId) {
+        let Some(ws) = self.windows.get(win) else {
+            return;
+        };
+        let Some(w) = ws.view.as_ref() else {
+            return;
+        };
+        let b = ws.tab_layout(w).group;
+        if b.w <= 0.0 {
+            return;
+        }
+        let pos = (f64::from(b.x) * w.scale, f64::from(b.y + b.h) * w.scale);
+        let facts = Facts {
+            group_by: self.group_by,
+            ..Facts::default()
+        };
+        let items = context_menu::group_menu();
+        self.pop_up_context_menu(win, ContextTarget::TabBar, &items, facts, pos);
+    }
+
     /// tab 栏里右键：在 tab 上是 tab 菜单，空白处是 tab 栏菜单。
     pub(super) fn chrome_context_menu(&mut self, win: WindowId, pos: (f64, f64)) -> bool {
         self.tab_context_menu(win, pos) || self.bar_context_menu(win, pos)
@@ -153,7 +175,7 @@ impl Session {
                         self.close_tabs(win, ids, crate::closing::CloseMany::Others);
                     }
                     Some(TabMenuAction::CloseAfter(tab)) => {
-                        let ids = ws.tabs.after(tab);
+                        let ids = ws.seen_after(tab);
                         let kind = if self.tabs_vertical(win) {
                             crate::closing::CloseMany::Below
                         } else {

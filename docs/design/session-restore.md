@@ -1,6 +1,6 @@
 # S2 会话恢复：方案
 
-> 开发人员 3（kelp-d9）· 2026-10-24 · 状态：用户 2026-10-26 已定（见 §6），排在分组和查找之后。不含代码。
+> 开发人员 3（kelp-d9）· 2026-10-24 · 状态：用户 2026-10-26 已定（见 §6）。Rust 部分已实现（§7），接口是 kelp.h 的"会话恢复"一节（ABI 24）。
 > 约束：`direction.md` §2 的 S2（只恢复布局、目录、标题和 id，不恢复进程；一个状态源在 Rust），以及用户 2026-10-24 说的"尽量不往用户的机器上写文件"。
 
 ## 1. 恢复什么，不恢复什么
@@ -70,10 +70,10 @@
 
 ## 4. 建议
 
-- 选 A，默认跟系统。再给一个配置项 `[window] restore = "system" | "never" | "always"`，意思照 Ghostty。
+- 选 A，默认跟系统。再给一个配置项 `[window] restore = "system" | "never" | "always"`：system 照系统设置决定正常退出后恢复不恢复，崩溃、强制退出后都恢复；never 从不恢复；always 正常退出后也恢复。
 - 窗口的位置和大小交给系统存，Rust 不存屏幕坐标。
 - 恢复时：
-  - 按存下的 id 建 tab 和 pane，`PaneIds` 和 `TabIds` 从最大的那个往后接着编号；
+  - tab 和 pane 沿用存下的对外编号（UUID，pane 的就是 `KELP_PANE_ID`），内部的 `TabId`、`PaneId` 重新分配，不存；
   - 每个 pane 在存下的目录里开新的 shell。目录已经不在了，就退回 home，并写一条 debug 日志，路径不打原文。
 - Rust 一侧的格式要有版本号。版本对不上、解析失败，或者超过上限，就当作没有，照常开一个新窗口，只写 debug 日志。
 
@@ -92,7 +92,31 @@
 ## 6. 用户定的（2026-10-26，orchestrator 转达）
 
 1. 选 A：交给 macOS 的窗口状态恢复，Kelp 不建文件。
-2. 默认跟系统，配置 `[window] restore = "system" | "never" | "always"`，意思照 Ghostty。
+2. 默认跟系统，配置 `[window] restore = "system" | "never" | "always"`：system 照系统设置决定正常退出后恢复不恢复，崩溃、强制退出后都恢复；never 从不恢复；always 正常退出后也恢复。
 3. 程序设的标题不存，用户自己改的标题存。
 4. agent 续接（`claude --resume` 这类）不做，以后另开。存的格式里每个 pane 留一个可选的 `agent` 字段（app 加 session id），先不写入，免得以后为它升格式版本。
 5. 顺序：先做分组和查找，S2 往后放。开工时先把 kelp.h 的改动（新效果、恢复入口、恢复数据什么时候交给 Swift）发 orchestrator 核，再和 Swift 分头写。
+
+## 7. 实现（Rust）
+
+- 格式和校验：`crates/kelp-appcore/src/restore.rs`。每个窗口一份 JSON（`"kelp_session": 1`），pane 树按前序平铺成数组（`{"split":"right","ratio":0.5}` 后面跟两半，叶子是 `{"pane":{uid, cwd, title}}`），读的时候用显式栈还原，不递归。整份不用、只丢一项的规则写在 kelp.h 的 `kelp_window_restore`。
+- 接线：`crates/kelp-appcore/src/session/restore.rs`。
+  - `restorable_state` 每个 pane 查一次工作目录（`Pane::working_dir`），不拿内核的锁。
+  - 恢复的 tab 在 start 时开（start 之前交的），或者在第一次定下网格时开（之后交的）。一个也没开出来时照常开一个 home 的 tab。
+  - 编号被活着的 tab、pane 占了，或者同一份数据里重复，后来的换新的。
+- RESTORABLE_CHANGED：前端每次派发前调一次 `sync_restorable`，按窗口算一个摘要去比（tab 顺序和活动 tab、分屏结构和比例、焦点、放大、用户改的标题、pane 报的 OSC 7 目录、收起的组）。拖分隔线的过程中不比；never 时不发。
+- `window.restore` 只认启动时读到的值。
+- 测试：`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
+
+## 8. 要用户手动核对的
+
+1. 写盘时机：开窗口、分屏、改 tab 以后，系统什么时候把恢复数据写下去，存在哪里（§3 说 `~/Library/Saved Application State` 下没有）。
+2. system 模式：
+   - "退出应用时关闭窗口"勾着，⌘Q 以后重开：不恢复；
+   - 不勾，⌘Q 以后重开：恢复；
+   - `kill -9` Kelp 以后重开：恢复。
+3. never：上面三种都不恢复。always：勾着那一项，⌘Q 以后也恢复；Kelp 的偏好 plist 不因此变化。
+4. 恢复的内容：两个窗口、分屏、比例、放大、活动 tab、焦点 pane；每个 pane 在原来的目录；用户改过的标题在，程序设的标题没有；收起的组还是收起的。
+5. 编号：恢复前后在同一个 pane 里 `echo $KELP_PANE_ID`，两次一样；`kelp` CLI 列出来的 id 也一样。
+6. 目录被删了：退回 home，不报错。
+7. 把一个 tab 拖到另一个窗口，马上 `kill -9`，重开：最多多出一个重复的 tab，不崩溃。

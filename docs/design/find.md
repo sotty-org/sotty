@@ -7,7 +7,7 @@
 - 查的是活动 tab 的焦点 pane（放大着就是放大的那个）。它变了就用同一个查询串在新 pane 上整个重查；新 pane 不支持搜索时收起查找栏，查询串留着。
 - ⌘F 打开或重新聚焦；⌘G、⇧⌘G 下一个、上一个，到头循环。查找栏关着时按 ⌘G，用记着的查询串打开、整个重扫，扫完从收起时的位置跳一步。
 - ⌘E 把选区的第一行设成查询串。
-- Esc 或关闭按钮：当前项设成选区，关了能直接 ⌘C。查询串只含空白时不设，原来的选区留着（`selection_text` 去掉行尾空白，复制出来会是空的）。
+- Esc 或关闭按钮：当前项设成选区，关了能直接 ⌘C。查找栏开着时，不带修饰键的 Esc 不管焦点在输入框还是终端都关查找栏，这次按键（连同按住时的重复）不交给终端程序，所以 vim 里第一次 Esc 只关查找栏；查找栏关着、或者带修饰键时，Esc 照常交给程序。拖着 tab 时 Esc 先取消拖动。查询串只含空白时不设，原来的选区留着（`selection_text` 去掉行尾空白，复制出来会是空的）。
 - 跳到匹配时先 `Reveal`；当前项有格子落在查找栏下面的话，再往回看几行，让它落到查找栏下面第一行。
 - 有两个以上 pane 或者放大着时，pane 顶边有抓手，查找栏的区域让出它的命中区（24 pt）。
 
@@ -43,12 +43,14 @@
   - `FIND_SHOW`：没有查找栏就建一个，先放在整个 view 的右上角；换文字和 Match Case 开关；带 focus 时输入框成为第一响应者并全选。
   - `FIND_FRAME`：放到区域的右上角，再用 `kelp_window_find_bar_rect` 报实际占的矩形。
   - `FIND_STATUS`：按 kelp.h 的表出计数文字，数字按英文千分位（"1,000 of 1,000+"）；计数那一格按最宽的文字留宽，数字变了查找栏不抖。带 `STEPPED` 时用 VoiceOver 播报一次计数。
-  - `FIND_HIDE`：焦点在输入框里时还给终端 view，再移走。Esc 和 Close 按钮只告诉 Rust，收起只听这个效果。
+  - `FIND_HIDE`：焦点在输入框里时还给终端 view，再移走；焦点已经在终端上（点了终端以后按 Esc）时不动焦点。Esc 和 Close 按钮只告诉 Rust，收起只听这个效果。
 - 输入：每次编辑交一次 `kelp_window_find_query`。有没确认的字（输入法组字中）时不交，确认以后交。程序设文字（`FIND_SHOW`）时不交：有没确认的字时先丢掉，因为这时设 `stringValue` 会发一次文字变了的通知，带着刚丢掉的字（【实测】`testShowingDropsMarkedText`）。Return 下一个，Shift-Return 上一个，Esc 关。输入框里的 ⌘A、⌘C、⌘V、⌘X 由 `MenuKeys` 交给输入框；⌘G、⇧⌘G、⌘E 照常走菜单命令。
+- 按钮不接焦点（`refusesFirstResponder`）：点 Match Case、Previous Match、Next Match 以后焦点还在输入框，Esc、Return 照样归查找栏，接着打字也不用点回去。代价是开着键盘导航时 Tab 走不到这几个按钮；它们的事 Return、Shift-Return、Esc 都能做，只有 Match Case 没有按键。
 - 鼠标：点在查找栏的空白处不落到终端上；指针在查找栏上是箭头。终端 view 的 `mouseMoved` 看到指针在叠在上面的子视图上时报一次离开，Rust 不改光标、不显示链接悬停。
 - 查询串可能是用户的输入，不写日志。
 - 测试：
-  - `FindBarTests`（11 个）：计数文字、摆放、输入和组字、Return 和 Esc、按钮、播报、鼠标。
+  - `FindBarTests`（12 个）：计数文字、摆放、输入和组字、Return 和 Esc、按钮（包括点了以后焦点还在输入框）、播报、鼠标。
   - `RuntimeTests/testTheFindBarSearchesTheScreen`：接真库，tab 里是真的 zsh。Find… 打开查找栏，输入提示符里的字，Rust 报 "1 of 1"；Return 跳一步、播报一次；查不到时 "No Matches"；Esc 收起、焦点回到终端，当前项成了选区；关着时 Find Next 用记着的查询串再打开。
+  - `RuntimeTests/testEscapeInTheTerminalClosesTheFindBar`：接真库，tab 里跑 `cat -v`。打开查找栏后把焦点放回终端，按 Esc：查找栏当场收起，焦点留在终端，接着打的字前面没有 `^[`；查找栏关着时 Esc 照常交给程序（`^[`）。
   - `TerminalViewTests`：指针移到叠在上面的子视图上时只报一次离开。
   - 变异：查找栏 20 个抓到 19 个；没抓到的是去掉"先丢掉没确认的字"，测试里没有真的输入法，留给手动验证（`macos-shell.md` §5.2）。接真库的测试另做了 3 个（不处理 `FIND_STATUS`、Return 不交给 Rust、收起时不还焦点），都抓到了。

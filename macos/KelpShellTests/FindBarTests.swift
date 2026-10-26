@@ -212,6 +212,21 @@ final class FindBarTests: XCTestCase {
         XCTAssertEqual(bar.field.placeholderString, "Find")
     }
 
+    /// 按钮不接焦点：点它们时焦点留在输入框，Esc、Return 照样归查找栏。窗口处理点击时先问被点的
+    /// view 肯不肯当第一响应者（acceptsFirstResponder），这里看的就是它。窗口不显示时 AppKit 处理
+    /// 点击不移焦点，makeFirstResponder 又不问 acceptsFirstResponder（【实测】），都代替不了真的
+    /// 点击；真窗口里点按钮见 macos-shell.md §5.2。
+    func testButtonsLeaveTheFocusInTheField() {
+        let bar = open("ls")
+        for button in [bar.matchCase, bar.previous, bar.next, bar.closeButton] {
+            XCTAssertFalse(button.acceptsFirstResponder, button.toolTip ?? "")
+        }
+        bar.matchCase.performClick(nil)
+        XCTAssertTrue(editor?.delegate === bar.field)
+        key("\u{1b}", 53)
+        XCTAssertEqual(take().last, "close")
+    }
+
     /// 收起时焦点在输入框里就还给终端；在别处就不动。
     func testDismissGivesTheFocusBack() {
         var bar = open("ls")
@@ -383,6 +398,60 @@ extension RuntimeTests {
             $0 == "kelp-idle"
         }
         XCTAssertFalse(window.isVisible)
+        try assertHistoryIsOurs()
+    }
+}
+
+extension RuntimeTests {
+    /// 焦点在终端上时的 Esc（接真库）：查找栏开着时 Esc 关查找栏，不交给程序；关着时照常交给程序。
+    /// tab 里跑 cat -v，它把收到的 Esc 显示成 "^["。点终端会让终端 view 成为第一响应者，隐藏的窗口
+    /// 处理点击时不移焦点，所以这里直接 makeFirstResponder。收起时焦点不在输入框，FIND_HIDE 不动焦点。
+    func testEscapeInTheTerminalClosesTheFindBar() throws {
+        let savedLink = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        defer { TerminalWindowController.usesDisplayLink = savedLink }
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        runtime.start()
+        XCTAssertTrue(waitForLine(controller, Self.prompt, seconds: 15), "no prompt on screen")
+        let window = controller.window
+        let keyWindow = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { window }
+        defer { MenuKeys.keyWindow = keyWindow }
+        // 美式键盘的键码。
+        let codes: [Character: UInt16] = [
+            "c": 8, "a": 0, "t": 17, " ": 49, "-": 27, "v": 9, "o": 31, "k": 40, "2": 19,
+            "\r": 36, "\u{1b}": 53,
+        ]
+        func type(_ text: String) {
+            for c in text {
+                window.sendEvent(
+                    NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                        windowNumber: window.windowNumber, context: nil, characters: String(c),
+                        charactersIgnoringModifiers: String(c), isARepeat: false, keyCode: codes[c]!)!)
+            }
+        }
+        type("cat -v\r")
+        XCTAssertTrue(waitForLine(controller, Self.prompt + " cat -v", seconds: 5), "cat did not start")
+        runtime.perform(try commandID(runtime, "Find…"), isRepeat: false)
+        waitUntil("the find bar", controller.findBar != nil, tick: { runtime.tick() }) { $0 }
+        window.makeFirstResponder(controller.view)
+
+        type("\u{1b}")
+        XCTAssertNil(controller.findBar, "Esc in the terminal closes the find bar at once")
+        XCTAssertTrue(window.firstResponder === controller.view, "the focus stays in the terminal")
+        type("ok\r")
+        XCTAssertTrue(waitForLine(controller, "ok", seconds: 5), "cat got the Esc: \(lastVisibleLine(controller) ?? "")")
+
+        type("\u{1b}ok2\r")
+        XCTAssertTrue(
+            waitForLine(controller, "^[ok2", seconds: 5),
+            "with the bar closed cat gets the Esc: \(lastVisibleLine(controller) ?? "")")
         try assertHistoryIsOurs()
     }
 }

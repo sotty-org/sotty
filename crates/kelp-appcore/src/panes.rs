@@ -42,6 +42,19 @@ impl<P> Panes<P> {
         self.panes.insert(id, pane);
     }
 
+    /// 新 tab 和整棵树（会话恢复）：`panes` 是树里的每个 pane。`tab` 已经有树时换掉旧的
+    /// （调用方保证不会发生）。
+    pub fn add_tree(&mut self, tab: TabId, tree: PaneTree, panes: Vec<(PaneId, P)>) {
+        debug_assert!(panes.iter().all(|(id, _)| tree.contains(*id)));
+        if let Some(old) = self.trees.insert(tab, tree) {
+            debug_assert!(false, "{tab:?} already had panes {:?}", old.panes());
+            for gone in old.panes() {
+                self.panes.remove(&gone);
+            }
+        }
+        self.panes.extend(panes);
+    }
+
     /// 关掉 tab：它的 pane 全部交回来（drop 时挂断子进程），按树的顺序。
     pub fn remove_tab(&mut self, tab: TabId) -> Vec<P> {
         let Some(tree) = self.trees.remove(&tab) else {

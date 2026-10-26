@@ -55,6 +55,9 @@
 # Blur the desktop behind the terminal when background_opacity is below 1.
 # background_blur = false
 
+# Reopen your windows, tabs and splits when Kelp starts: "system" follows the macOS setting "Close windows when quitting an application", "never", or "always". Takes effect the next time Kelp starts.
+# restore = "system"
+
 # [shell]
 
 # Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.
