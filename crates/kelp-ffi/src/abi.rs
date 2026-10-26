@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 20;
+pub const ABI_VERSION: u32 = 23;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -133,6 +133,24 @@ pub struct KelpDragImage {
     pub kind: u8,
 }
 
+/// `kelp_find_bar_s`：FIND_SHOW 的数据。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpFindBar {
+    pub query: KelpString,
+    pub case_sensitive: bool,
+    pub focus: bool,
+}
+
+/// `kelp_find_status_s`：FIND_STATUS 的数据。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KelpFindStatus {
+    pub total: u32,
+    pub current: u32,
+    pub flags: u32,
+}
+
 /// `kelp_agent_notify_s`：AGENT_NOTIFY 的数据。
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -163,6 +181,8 @@ pub union EffectData {
     pub agent_notify: KelpAgentNotify,
     pub tab_drag: *const KelpTabDrag,
     pub drag_image: *const KelpDragImage,
+    pub find_bar: KelpFindBar,
+    pub find_status: KelpFindStatus,
 }
 
 impl EffectData {
@@ -212,6 +232,15 @@ pub const EFFECT_AGENT_NOTIFY: u32 = 31;
 pub const EFFECT_BEGIN_TAB_DRAG: u32 = 32;
 pub const EFFECT_SETTINGS_FAILED: u32 = 33;
 pub const EFFECT_DRAG_IMAGE: u32 = 34;
+pub const EFFECT_FIND_SHOW: u32 = 35;
+pub const EFFECT_FIND_HIDE: u32 = 36;
+pub const EFFECT_FIND_STATUS: u32 = 37;
+pub const EFFECT_FIND_FRAME: u32 = 38;
+
+pub const FIND_SEARCHING: u32 = 1;
+pub const FIND_CAPPED: u32 = 2;
+pub const FIND_TOO_LONG: u32 = 4;
+pub const FIND_STEPPED: u32 = 8;
 
 pub const AGENT_NOTIFY_BLOCKED: u8 = 0;
 pub const AGENT_NOTIFY_DONE: u8 = 1;
@@ -413,6 +442,9 @@ pub(crate) mod tests {
         KelpDragImage => "kelp_drag_image_s",
         *const KelpDragImage => "const kelp_drag_image_s *",
         KelpAgentNotify => "kelp_agent_notify_s",
+        KelpFindBar => "kelp_find_bar_s",
+        KelpFindStatus => "kelp_find_status_s",
+        *const KelpRect => "const kelp_rect_s *",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
         *const KelpHost => "const kelp_host_s *",
@@ -554,6 +586,16 @@ pub(crate) mod tests {
                 KelpAgentNotify,
                 [tab: u64, kind: u8, title: KelpString]
             ),
+            layout!(
+                "kelp_find_bar_s",
+                KelpFindBar,
+                [query: KelpString, case_sensitive: bool, focus: bool]
+            ),
+            layout!(
+                "kelp_find_status_s",
+                KelpFindStatus,
+                [total: u32, current: u32, flags: u32]
+            ),
             layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -640,6 +682,8 @@ pub(crate) mod tests {
             agent_notify: KelpAgentNotify,
             tab_drag: *const KelpTabDrag,
             drag_image: *const KelpDragImage,
+            find_bar: KelpFindBar,
+            find_status: KelpFindStatus,
         ]
     }
 
@@ -722,6 +766,14 @@ pub(crate) mod tests {
             c("KELP_EFFECT_BEGIN_TAB_DRAG", EFFECT_BEGIN_TAB_DRAG),
             c("KELP_EFFECT_SETTINGS_FAILED", EFFECT_SETTINGS_FAILED),
             c("KELP_EFFECT_DRAG_IMAGE", EFFECT_DRAG_IMAGE),
+            c("KELP_EFFECT_FIND_SHOW", EFFECT_FIND_SHOW),
+            c("KELP_EFFECT_FIND_HIDE", EFFECT_FIND_HIDE),
+            c("KELP_EFFECT_FIND_STATUS", EFFECT_FIND_STATUS),
+            c("KELP_EFFECT_FIND_FRAME", EFFECT_FIND_FRAME),
+            c("KELP_FIND_SEARCHING", FIND_SEARCHING),
+            c("KELP_FIND_CAPPED", FIND_CAPPED),
+            c("KELP_FIND_TOO_LONG", FIND_TOO_LONG),
+            c("KELP_FIND_STEPPED", FIND_STEPPED),
             b("KELP_AGENT_NOTIFY_BLOCKED", AGENT_NOTIFY_BLOCKED),
             b("KELP_AGENT_NOTIFY_DONE", AGENT_NOTIFY_DONE),
             b("KELP_DROP_TAB", DROP_TAB),

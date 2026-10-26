@@ -1301,6 +1301,68 @@ pub unsafe extern "C" fn kelp_window_visible_text(win: *mut Window) -> KelpStrin
     })
 }
 
+// 查找栏（S1）。appcore 那半边接上之前，这几个只核对参数，什么也不做：先让 Swift 能照 kelp.h 链接。
+
+/// # Safety
+///
+/// 同 [`kelp_window_ime_commit`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_find_query(
+    win: *mut Window,
+    text: *const c_char,
+    case_sensitive: bool,
+) {
+    entry("kelp_window_find_query", (), || {
+        // SAFETY: 调用方保证。
+        let Some((_, _)) = (unsafe { window_ref(win, "kelp_window_find_query") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证。
+        let Some(_text) = (unsafe { c_text(text, "kelp_window_find_query") }) else {
+            return;
+        };
+        let _ = case_sensitive;
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_find_step(win: *mut Window, backward: bool) {
+    entry("kelp_window_find_step", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { window_ref(win, "kelp_window_find_step") }.is_some() {
+            let _ = backward;
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_find_close(win: *mut Window) {
+    entry("kelp_window_find_close", (), || {
+        // SAFETY: 调用方保证。
+        let _ = unsafe { window_ref(win, "kelp_window_find_close") };
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`rect` 指着一个 `kelp_rect_s`，或者是 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_find_bar_rect(win: *mut Window, rect: *const KelpRect) {
+    entry("kelp_window_find_bar_rect", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { window_ref(win, "kelp_window_find_bar_rect") }.is_some() {
+            // SAFETY: 调用方保证 rect 是 NULL 或者有效。
+            let _rect = unsafe { rect.as_ref() }.copied();
+        }
+    })
+}
+
 /// # Safety
 ///
 /// 同 [`kelp_window_free`]；`out` 指着一个可写的 `kelp_a11y_view_s`，或者是 NULL（返回 false）。
@@ -1467,6 +1529,10 @@ mod tests {
             kelp_window_has_selection: fn(*mut Window) -> bool;
             kelp_window_selection_text: fn(*mut Window) -> KelpString;
             kelp_window_visible_text: fn(*mut Window) -> KelpString;
+            kelp_window_find_query: fn(*mut Window, *const c_char, bool) -> ();
+            kelp_window_find_step: fn(*mut Window, bool) -> ();
+            kelp_window_find_close: fn(*mut Window) -> ();
+            kelp_window_find_bar_rect: fn(*mut Window, *const KelpRect) -> ();
             kelp_window_a11y_view: fn(*mut Window, u64, *mut KelpA11yView) -> bool;
             kelp_window_a11y_range_rect: fn(*mut Window, u64, u64, u64, u64, *mut KelpRect) -> bool;
             kelp_window_a11y_index_at: fn(*mut Window, u64, u64, f64, f64, *mut u64) -> bool;

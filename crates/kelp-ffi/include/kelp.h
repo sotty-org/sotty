@@ -40,6 +40,10 @@
  * 的返回值从格子号改成 KELP_DROP_ACCEPT 等标志位；kelp_pane_drag_s、kelp_tab_drag_s 在末尾加了缩略图
  * （size 56 变成 80）；BEGIN_PANE_DRAG 从"在抓手上按下"改成"拖出窗口"才发；加了效果 DRAG_IMAGE（34）和
  * kelp_drag_image_s。
+ *
+ * ABI 23 加了查找（S1）：效果 FIND_SHOW（35）、FIND_HIDE（36）、FIND_STATUS（37）、FIND_FRAME（38），
+ * kelp_find_bar_s、kelp_find_status_s、KELP_FIND_* 标志位，kelp_window_find_query、find_step、
+ * find_close、find_bar_rect。只追加。21、22 留给拖动 B1c 和侧栏分组，合进 main 的顺序变了再改号。
  */
 
 #ifndef KELP_H
@@ -53,7 +57,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 20
+#define KELP_ABI_VERSION 23
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -292,6 +296,34 @@ typedef enum {
      * kind 和 id 对得上正在拖的东西时，Swift 换掉会话里那个 NSDraggingItem 的图像；指针在 tab 条上、
      * 图像藏着（KELP_DROP_HIDE_IMAGE）时先存着，放回图像时用新图。对不上时不管。 */
     KELP_EFFECT_DRAG_IMAGE = 34,
+    /*
+     * 查找（S1）。一个窗口一个查找会话，查的是活动 tab 的活动 pane（放大着就是放大的那个）；状态都在
+     * Rust（查询串、大小写开关、匹配、当前项、查找栏开没开），Swift 只按这四个效果显示、摆放、收起
+     * 查找栏，把输入经 kelp_window_find_* 交给 Rust。查找栏是原生的，浮在被查 pane 的右上角，网格
+     * 不改大小（改大小会重排，要整个重扫，内容也会跳一下）。
+     */
+    /* 窗口：显示查找栏，或者更新正显示的查找栏的文字。data.find_bar（见 kelp_find_bar_s）。
+     * query 设成输入框的文字（借用，只在这次回调期间有效），case_sensitive 设成 Match Case 开关。
+     * focus 为 true（⌘F、关着时的 ⌘G、⇧⌘G）：把输入框设成 first responder 并全选；false（⌘E 改了
+     * 查询串）：只换文字，焦点不动。两种都先看输入框里有没有没确认的字（hasMarkedText），有就先
+     * discardMarkedText 再换。程序设进去的文字不再回报 kelp_window_find_query。
+     * 打开时同一次派发里接着发 FIND_FRAME 和 FIND_STATUS。 */
+    KELP_EFFECT_FIND_SHOW = 35,
+    /* 窗口：收起查找栏，焦点还给终端 view。没显示时什么也不做。之后不再发 FIND_STATUS、FIND_FRAME，
+     * 直到下一次 FIND_SHOW；Rust 自己把挡住的区域当成没有，Swift 不用报 NULL。 */
+    KELP_EFFECT_FIND_HIDE = 36,
+    /* 窗口：查找的进度。data.find_status（见 kelp_find_status_s）。变了才发，每次 kelp_* 调用最多
+     * 发一次；FIND_SHOW 打开查找栏以后一定发一次（哪怕和收起前一样：Swift 收起时已经清掉了显示）；
+     * 跳了一步时带 KELP_FIND_STEPPED，没变也发。结果在后台扫，经 host.wakeup 以后的某次 kelp_* 调用
+     * 送到，不在 kelp_window_find_query 里同步送。 */
+    KELP_EFFECT_FIND_STATUS = 37,
+    /* 窗口：查找栏可以放的区域。data.rect（pt，原点在 view 左上角，y 向下，和 BEGIN_PANE_DRAG 的
+     * rect 一样）。是被查 pane 的矩形；这个 tab 显示 pane 顶边的控件时（两个以上 pane，或者放大着），
+     * 顶边往下让出控件的命中区（24 pt），免得盖住放大、关闭按钮。Swift 把查找栏放在区域的右上角
+     * （边距 Swift 定）；区域比查找栏的最小宽度还窄时，以区域右边对齐、往左伸出区域，但不超出 view。
+     * 打开时发一次；区域变了（分屏、关 pane、放大还原、侧栏开合、tab 条换位置、窗口大小、换了被查的
+     * pane）再发。布局变了只发这个，不重发 FIND_SHOW：FIND_SHOW 会换掉输入框的文字。 */
+    KELP_EFFECT_FIND_FRAME = 38,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -430,6 +462,36 @@ typedef struct {
     uint8_t kind;          /* KELP_DROP_TAB 或 KELP_DROP_PANE（定义在后面拖放那一节） */
 } kelp_drag_image_s;
 
+/* FIND_SHOW 的数据。 */
+/* kelp_find_bar_s: size 24, align 8; query 0, case_sensitive 16, focus 17 */
+typedef struct {
+    kelp_string_s query; /* UTF-8，只在这次回调期间有效；可能是用户的输入，不要写进日志 */
+    bool case_sensitive;
+    bool focus;
+} kelp_find_bar_s;
+
+/* kelp_find_status_s 的 flags（位标志）。 */
+typedef enum {
+    KELP_FIND_SEARCHING = 1, /* 还在扫，total 还会变 */
+    KELP_FIND_CAPPED = 2,    /* 到了 1000 个，不再扫，在这 1000 处里循环 */
+    KELP_FIND_TOO_LONG = 4,  /* 查询串太长（折过大小写以后超过 4096 个码点），什么都不匹配 */
+    KELP_FIND_STEPPED = 8,   /* 这一次是跳了一步（Return、按钮、⌘G、⇧⌘G）以后发的：VoiceOver 播报
+                              * 一次。只在那一次带 */
+} kelp_find_flag_e;
+
+/*
+ * FIND_STATUS 的数据。查找栏上的文字由 Swift 按它拼（title-style，数字按英文千分位，current
+ * 显示时加 1）：查询串为空不显示；TOO_LONG "Text Too Long"；SEARCHING 而 current 是 UINT32_MAX
+ * 不显示；SEARCHING "3 of 120+"；CAPPED "3 of 1,000+"；扫完、total 为 0 "No Matches"；扫完
+ * "3 of 120"。
+ */
+/* kelp_find_status_s: size 12, align 4; total 0, current 4, flags 8 */
+typedef struct {
+    uint32_t total;   /* 到现在找到的匹配数，最多 1000 */
+    uint32_t current; /* 当前项按位置（从旧到新）排第几，0 起；UINT32_MAX 表示没有 */
+    uint32_t flags;   /* kelp_find_flag_e 的组合 */
+} kelp_find_status_s;
+
 typedef enum {
     KELP_AGENT_NOTIFY_BLOCKED = 0, /* 在等用户：权限确认、提问 */
     KELP_AGENT_NOTIFY_DONE = 1,    /* 这一轮做完了 */
@@ -465,6 +527,8 @@ typedef struct {
         kelp_agent_notify_s agent_notify;
         const kelp_tab_drag_s *tab_drag; /* 只在这次回调期间有效 */
         const kelp_drag_image_s *drag_image; /* 只在这次回调期间有效 */
+        kelp_find_bar_s find_bar;
+        kelp_find_status_s find_status;
     } data;
 } kelp_effect_s;
 
@@ -1058,6 +1122,26 @@ bool kelp_window_has_selection(kelp_window_t win);
 kelp_string_s kelp_window_selection_text(kelp_window_t win);
 /* A2 以后 Swift 改用 kelp_window_a11y_view，A4（分屏）时删掉（kelp-f6 定）。 */
 kelp_string_s kelp_window_visible_text(kelp_window_t win);
+
+/*
+ * 查找栏（S1，效果见 KELP_EFFECT_FIND_SHOW）。都只在主线程调，效果回调里可以调，同步回调里不行。
+ * 查找栏没开时 Rust 丢掉这几个调用。
+ * - find_query：输入框的文字或者 Match Case 开关变了（每次编辑都调）。text 是以 \0 结尾的 UTF-8，
+ *   只在这次调用期间有效，可能是用户的输入，不要写进日志。输入框里有没确认的字（hasMarkedText）时
+ *   不调，确认以后再调。只记下来交给后台扫，结果以 FIND_STATUS 送到。空串清掉匹配和高亮。
+ * - find_step：查找栏里的 Return（backward false）、Shift-Return（true），以及栏上的 Previous
+ *   Match、Next Match 按钮。往新（往下）是下一个，到头循环。菜单的 ⌘G、⇧⌘G 走 kelp_window_command。
+ * - find_close：焦点在查找栏里时的 Esc、Close 按钮。Rust 收起高亮，把当前匹配设成选区（只含空白的
+ *   不设），再发 FIND_HIDE；Swift 不自己收起，等 FIND_HIDE。焦点在终端 view 上时，Esc 照常发给
+ *   终端程序，不收起查找栏。
+ * - find_bar_rect：查找栏现在实际占的矩形（pt，原点在 view 左上角，伸出 FIND_FRAME 区域的部分也
+ *   算）。每次放好查找栏（收到 FIND_FRAME 以后、自己改了宽度以后）调一次；NULL 表示不挡。Rust 跳到
+ *   匹配时让当前项不落在这块下面（alt screen 没有历史可滚，挡住就挡住）。
+ */
+void kelp_window_find_query(kelp_window_t win, const char *text, bool case_sensitive);
+void kelp_window_find_step(kelp_window_t win, bool backward);
+void kelp_window_find_close(kelp_window_t win);
+void kelp_window_find_bar_rect(kelp_window_t win, const kelp_rect_s *rect);
 
 /*
  * 无障碍（docs/design/macos-accessibility.md §2）。下标都是 text 里的 UTF-16 下标（NSRange 的单位）。
