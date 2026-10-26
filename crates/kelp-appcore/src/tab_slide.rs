@@ -660,6 +660,40 @@ mod tests {
         assert_eq!(back.headers[1], gone.headers[1]);
     }
 
+    /// 淡入到一半又消失：从这一帧的不透明度接着淡出，不从 1 开始。
+    #[test]
+    fn a_header_leaving_midway_fades_out_from_where_it_was() {
+        let mut s = TabSlide::default();
+        let t0 = Instant::now();
+        let id = ids(2);
+        let one = side(&[Row::Header(0), Row::Tab(0), Row::Tab(1)], 2);
+        let one_headers = [header("A")];
+        let merged = Groups {
+            ids: &[1],
+            headers: &one_headers,
+            tabs: &[1, 1],
+        };
+        let two = side(
+            &[Row::Header(0), Row::Tab(0), Row::Header(1), Row::Tab(1)],
+            2,
+        );
+        let two_headers = [header("A"), header("B")];
+        let both = Groups {
+            ids: &[1, 2],
+            headers: &two_headers,
+            tabs: &[1, 2],
+        };
+        s.frame(Arrangement::default(), &id, merged, &one, None, true, t0);
+        s.frame(Arrangement::default(), &id, both, &two, None, true, t0);
+        let half = t0 + DURATION / 2;
+        s.frame(Arrangement::default(), &id, both, &two, None, true, half);
+        let k = s.headers()[1].fade;
+        assert!(k > 0.0 && k < 1.0, "{k}");
+        s.frame(Arrangement::default(), &id, merged, &one, None, true, half);
+        assert_eq!(s.headers()[1].title, "B", "B fades out");
+        assert_eq!(s.headers()[1].fade, k);
+    }
+
     /// 收起、展开组（组和每个 tab 所在的组都没变）不滑；减弱动态效果时换组直接到终点。藏在收起
     /// 的组里的 tab 换了组，不从零大小的矩形滑出来。
     #[test]

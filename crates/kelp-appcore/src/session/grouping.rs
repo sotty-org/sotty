@@ -45,10 +45,7 @@ impl Session {
                 None,
             ),
             _ => {
-                let cwd = self
-                    .panes
-                    .focused(tab)
-                    .and_then(|p| p.reported_cwd.as_ref());
+                let cwd = self.panes.focused(tab).and_then(Pane::group_cwd);
                 (None, self.roots.of_tab(tab, cwd, wanted))
             }
         };
@@ -200,14 +197,16 @@ impl Session {
         }
     }
 
-    /// pane 发了 OSC 7。只认本机的目录（[`Pane::cwd`]），和上次一样就不管。没有 pane 在用的
-    /// 目录从项目根的记录里删掉。按文件夹分组时重画它所在的窗口。
+    /// pane 发了 OSC 7。只认本机的目录（[`Pane::cwd`]），和上次一样就不管。第一次报时不再用
+    /// 启动时的目录（别的主机的目录也算报过：ssh 里归 Other）。没有 pane 在用的目录从项目根的
+    /// 记录里删掉。按文件夹分组时重画它所在的窗口。
     pub(super) fn pane_cwd_reported(&mut self, id: PaneId) {
         let Some(pane) = self.panes.get_mut(id) else {
             return;
         };
         let cwd = pane.cwd().map(Arc::from);
-        if pane.reported_cwd == cwd {
+        let launched = pane.launch_cwd.take().is_some();
+        if pane.reported_cwd == cwd && !launched {
             return;
         }
         pane.reported_cwd = cwd;
@@ -233,7 +232,7 @@ impl Session {
         self.roots.retain(|cwd| {
             panes
                 .values()
-                .any(|p| p.reported_cwd.as_deref() == Some(cwd))
+                .any(|p| p.group_cwd().map(|c| &**c) == Some(cwd))
         });
     }
 

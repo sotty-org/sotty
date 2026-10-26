@@ -590,7 +590,10 @@ pub fn scrolled_rows(
     delta: f32,
 ) -> f32 {
     let t = track(chrome, rows, count, 0);
-    (scroll + delta).clamp(0.0, t.max_scroll())
+    // 收起组以后能滚的长度变短，存着的平移量可能超过上限（画的时候夹住了）。先夹再加，
+    // 往回滚的第一下就动。
+    let max = t.max_scroll();
+    (scroll.min(max) + delta).clamp(0.0, max)
 }
 
 /// 横排：tab 开始的 x、露出来的宽度、每个 tab 的宽度。
