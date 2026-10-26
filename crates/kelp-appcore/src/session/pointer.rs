@@ -599,6 +599,11 @@ impl Session {
                         if let Some(id) = id {
                             self.begin_rename(id);
                         }
+                        // 第二下是改名，不是拖动。第一下的松开没送到时，它按下记的拖动还在，接着
+                        // 一动就会被当成拖动。
+                        if let Some(ws) = self.windows.get_mut(win) {
+                            ws.tab_drag = None;
+                        }
                         return;
                     }
                     // 按下就切换；同时记下来，移动过了阈值就是拖动排序。
