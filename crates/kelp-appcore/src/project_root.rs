@@ -145,6 +145,33 @@ mod tests {
         Arc::from(p)
     }
 
+    /// 新 tab 只在新目录落在来源 tab 的项目根里面时继承，按整段目录名比：/w/a 下面有 /w/a/src，
+    /// 没有 /w/ab。
+    #[test]
+    fn a_new_tab_inherits_only_below_the_root() {
+        let mut ids = TabIds::default();
+        let from = ids.alloc();
+        let mut roots = Roots::default();
+        let root = path(Path::new("/w/a"));
+        roots.last.insert(from, Some(root.clone()));
+        let mut inherit = |roots: &mut Roots, dir: &str| {
+            let tab = ids.alloc();
+            roots.inherit(tab, from, Path::new(dir));
+            roots.last.get(&tab).cloned().flatten()
+        };
+        assert_eq!(inherit(&mut roots, "/w/a"), Some(root.clone()));
+        assert_eq!(inherit(&mut roots, "/w/a/src"), Some(root.clone()));
+        assert_eq!(
+            inherit(&mut roots, "/w/ab"),
+            None,
+            "a sibling with the same prefix"
+        );
+        assert_eq!(inherit(&mut roots, "/w"), None);
+        // 来源 tab 自己还没有项目根：不继承。
+        roots.last.insert(from, None);
+        assert_eq!(inherit(&mut roots, "/w/a/src"), None);
+    }
+
     /// `.git` 是目录或文件都算，找最近的那一层；一直没有就用 cwd 本身。
     #[test]
     fn the_nearest_git_marks_the_root() {

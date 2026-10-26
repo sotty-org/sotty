@@ -105,8 +105,9 @@ final class TabDragTests: XCTestCase {
 
     // MARK: 拖动图像
 
-    /// 开会话时拖动图像放在哪（Drop.swift 的"拖动图像的锚点"）：拖 tab 时指针在图像里的比例位置和它在
-    /// 被拖的 tab 里的一样，缩略图、标题图都是；拖 pane 时指针在图像顶边中间。开了会话记下图像和锚点，
+    /// 开会话时拖动图像放在哪（Drop.swift 的"拖动图像的锚点"）：拖 tab 时图像的 frame 就是 Rust 给的
+    /// rect，指针在图像里的比例位置和它在 rect 里的一样，缩略图、标题图都是；缩略图比 rect 大时接着长到
+    /// 缩略图的大小。拖 pane 时指针在图像顶边中间。开了会话记下图像和锚点，
     /// 会话结束时清掉。tab 和 pane 的会话取消时图像都不滑回起点（kelp.h）。pane 只用拖动开会话，按下
     /// 不开；别的窗口的拖动也不开。会话换成记录的（DragSeams），窗口不显示。
     func testDragImagesKeepThePointerWhereItGrabbed() throws {
@@ -141,16 +142,19 @@ final class TabDragTests: XCTestCase {
         seams.current = try event(.leftMouseDragged)
         controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t", thumb: thumb))
         XCTAssertEqual(grab(0), CGPoint(x: 0.2, y: 0.5), "a thumbnail keeps the grab")
-        XCTAssertEqual(
-            seams.sessions.first?.items.first?.draggingFrame.width,
-            CGFloat(thumb.width) / controller.window.backingScaleFactor)
+        XCTAssertEqual(seams.sessions.first?.items.first?.draggingFrame, controller.topLeft(rect), "the rect first")
         XCTAssertEqual(controller.dragImage?.anchor, CGPoint(x: 0.2, y: 0.5))
+        let scale = controller.window.backingScaleFactor
+        XCTAssertEqual(
+            controller.dragGrowth?.to, NSSize(width: CGFloat(thumb.width) / scale, height: CGFloat(thumb.height) / scale),
+            "then it grows to the thumbnail")
         controller.sessionEnded(at: .zero, operation: .move)
         XCTAssertNil(controller.dragImage)
 
         controller.beginTabDrag(TabDrag.Start(tab: 5, rect: rect, title: "t"))
         XCTAssertEqual(grab(1), CGPoint(x: 0.2, y: 0.5), "so does the title image")
-        XCTAssertEqual(seams.sessions[1].items.first?.draggingFrame.height, 28)
+        XCTAssertEqual(seams.sessions[1].items.first?.draggingFrame, controller.topLeft(rect))
+        XCTAssertNil(controller.dragGrowth, "a title image stays the size of the rect")
         controller.sessionEnded(at: .zero, operation: .move)
 
         controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))

@@ -32,7 +32,8 @@ enum TabDrag {
     /// BEGIN_TAB_DRAG 的数据，拷出来的（指针只在效果回调期间有效）。
     struct Start: Equatable {
         var tab: UInt64
-        /// 被拖的 tab 这一刻画在哪（跟着指针，不是原位），pt，原点在 view 左上角。
+        /// Rust 这一刻画着的被拖的 tab（已经变成拖动图像的样子），pt，原点在 view 左上角。拖动图像
+        /// 的 frame 就是它。
         var rect: CGRect
         /// 没有缩略图时拖动图像上的字。可能带路径，不写进日志（kelp.h）。
         var title: String
@@ -140,8 +141,10 @@ extension TerminalWindowController {
     }
 
     /// BEGIN_TAB_DRAG：还在 leftMouseDragged 的处理里（kelp_window_mouse_move 的派发），
-    /// NSApp.currentEvent 就是这次拖动。有缩略图用缩略图，没有时是标题图；指针落在图像里的比例位置
-    /// 和它在被拖的 tab 里的一样（Drop.swift 的"拖动图像的锚点"）。开不了会话
+    /// NSApp.currentEvent 就是这次拖动。有缩略图用缩略图，没有时是标题图；图像摆在 rect 上，和 Rust
+    /// 在窗口里画的最后一帧重合，接手时不跳。缩略图比 rect 大（Rust 还没把它长到那么大）时，接着长到
+    /// 缩略图的大小（DragGrowth.swift）。之后重摆图像时指针在图像里的比例位置和开会话时在 rect 里的
+    /// 一样（Drop.swift 的"拖动图像的锚点"）。开不了会话
     /// （窗口没显示、当前事件不是这个窗口的拖动）时当场告诉 Rust 拖完了：kelp.h 允许在这次效果
     /// 回调里调，被拖的 tab 不再画淡。取消、松在不收的地方时图像不滑回起点：松在 app 外面是开新
     /// 窗口，滑回去再弹出窗口不对；源 tab 收起以后原位也被邻居占了。
@@ -156,11 +159,15 @@ extension TerminalWindowController {
             ?? PaneDrag.image(title: drag.title, width: drag.rect.width)
         let pointer = view.topLeft(view.convert(event.locationInWindow, from: nil))
         let anchor = DragImage.anchor(pointer, in: drag.rect)
-        guard beginSession(.tab(drag.tab), DragImage(image: image, anchor: anchor), event: event, slidesBack: false)
+        let start = DragImage(image: image, anchor: anchor, size: drag.rect.size)
+        guard
+            beginSession(
+                .tab(drag.tab), start, frame: topLeft(drag.rect), event: event, slidesBack: false)
         else {
             dragEnd()
             return
         }
+        if drag.thumb != nil, !DragGrowth.same(drag.rect.size, image.size) { growDragImage(to: image.size) }
         draggedTab = drag.tab
         tabDragBegan(at: window.convertPoint(toScreen: event.locationInWindow))
     }

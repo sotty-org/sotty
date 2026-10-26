@@ -54,6 +54,11 @@
  *
  * ABI 24 加了会话恢复（S2）：效果 RESTORABLE_CHANGED（39），kelp_restore_e、
  * kelp_app_restore_mode、kelp_window_restorable_state、kelp_window_restore。只追加。
+ *
+ * ABI 25（tab 拖出改成边拉边变成小窗）只改了行为，布局都没变：BEGIN_TAB_DRAG 的阈值从 24 pt 改成
+ * 48 pt；kelp_tab_drag_s 的 rect 从"原位的 tab 挪过指针走的距离"改成"这一刻 Rust 画着的矩形"，
+ * 拖出时它已经是拖动图像的大小，Swift 按它摆图，不再自己定图像的大小和位置；DRAG_IMAGE 到了以后
+ * 图像的大小换成缩略图的大小。
  */
 
 #ifndef KELP_H
@@ -67,7 +72,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 24
+#define KELP_ABI_VERSION 25
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -276,13 +281,24 @@ typedef enum {
     /* 窗口：tab 被拖出了 tab 条，要开系统的拖动会话（拖到别的窗口、拖出所有窗口开新窗口）。
      * data.tab_drag 是指针（见 kelp_tab_drag_s），它指的结构和 title 只在这次回调期间有效。
      * 什么时候发：左键在 tab 上按下（Ctrl+点击是右键，不算；别的修饰键不影响）、拖过 4 pt 开始
-     * 排序以后，指针沿垂直于 tab 条的方向离开 tab 条超过 24 pt（上方的 tab 条是上下，侧栏是
-     * 左右），或者沿 tab 条的方向越过 view 的边超过 24 pt（上方的 tab 条是左右两边，侧栏是上下两边；
+     * 排序以后，指针沿垂直于 tab 条的方向离开 tab 条超过 48 pt（上方的 tab 条是上下，侧栏是
+     * 左右），或者沿 tab 条的方向越过 view 的边超过 48 pt（上方的 tab 条是左右两边，侧栏是上下两边；
      * 在 view 里面越过列表的两头不算）。只在这时的 kelp_window_mouse_move 里同步发出，每次按下最多发一次；没按着键的移动、
      * 按着别的键的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。
-     * 发出时 Rust 就结束了 tab 条里的排序拖动（会话开起来以后 view 收不到 mouseUp），被拖的 tab
-     * 原位收起，源窗口切到相邻的 tab（侧栏分组时是侧栏上看到的下一行，没有就上一行；不分组时是
-     * 右边一个，没有就左边一个）；窗口里只有它一个时留在原位、画淡。直到 kelp_window_drag_end。
+     * 拖动图像：开会话时图像的 frame 就是 kelp_tab_drag_s 的 rect，和 Rust 在源窗口里画的最后一帧
+     * 重合。rect 是 pt，原点在 view 左上角，y 向下；终端 view 不是 flipped 的，Swift 要把 y 换成
+     * view 的 bounds 高度 - rect.y - rect.h，换成 view 自己的坐标再用。有缩略图（thumb 不是 NULL）时
+     * 图像是缩略图，没有时 Swift 用 title 画标题图，大小都按 rect。之后重摆图像（藏起再放回、
+     * DRAG_IMAGE）时，指针在图像里的比例位置和开会话时在 rect 里的一样。缩略图在拖出前不久才画好时，
+     * Rust 画的还没长到缩略图那么大，rect 比缩略图小：Swift 先按 rect 摆，再按 DRAG_IMAGE 的做法
+     * 换成缩略图的大小。
+     * 拖出之前（在 tab 条里排序、往外拉着变形的时候）按 Esc，由 Rust 取消：Swift 照常把这次按键交给
+     * kelp_window_key，Rust 不交给终端程序；被拖的 tab 从当时画着的样子滑回原位，直到松开鼠标都不再
+     * 跟着指针。
+     * 发出时 Rust 就结束了 tab 条里的排序拖动（会话开起来以后 view 收不到 mouseUp），不再画被拖的
+     * tab：这一刻它已经变成了 rect 那块拖动图像，由会话接手。tab 条里给它留着的空位合上，源窗口切到
+     * 相邻的 tab（侧栏分组时是侧栏上看到的下一行，没有就上一行；不分组时是右边一个，没有就左边
+     * 一个）；窗口里只有它一个时，tab 条里留着它、画淡。直到 kelp_window_drag_end。
      * Esc 这时归拖动会话管。
      * 窗口里只有这一个 tab 时也发：落在别的窗口上照常挪过去（源窗口空了收到 CLOSE_WINDOW），
      * 松在所有窗口外面时 kelp_tab_move_to_new_window 什么也不做。
@@ -304,7 +320,9 @@ typedef enum {
      * 画好了就发，同一次拖动最多一次；BEGIN_* 已经带了图的不发。拖动会话已经结束（源窗口调过
      * kelp_window_drag_end）、窗口已经 free、画不出来（GPU 丢了）时不发。画好以后经主线程队列回来，
      * 在之后的某次 kelp_app_tick 里发（wakeup 唤醒），不在拖动的 mouse 事件里。
-     * kind 和 id 对得上正在拖的东西时，Swift 换掉会话里那个 NSDraggingItem 的图像；指针在 tab 条上、
+     * kind 和 id 对得上正在拖的东西时，Swift 换掉会话里那个 NSDraggingItem 的图像，大小换成缩略图的
+     * 大小（thumb_w、thumb_h 除以源窗口的 backingScaleFactor），指针在图像里的比例位置不变；一次换掉
+     * 还是逐帧长过去由 Swift 定，Rust 不管；指针在 tab 条上、
      * 图像藏着（KELP_DROP_HIDE_IMAGE）时先存着，放回图像时用新图。对不上时不管。 */
     KELP_EFFECT_DRAG_IMAGE = 34,
     /*
@@ -462,9 +480,12 @@ typedef struct {
 /* kelp_tab_drag_s: size 80, align 8; tab 0, rect 8, title 40, thumb 56, thumb_w 64, thumb_h 68, thumb_stride 72 */
 typedef struct {
     uint64_t tab;        /* tab 的编号，和 TABS_CHANGED 里的 id 是同一套（全局唯一） */
-    kelp_rect_s rect;    /* 这一刻被拖的 tab 画在哪：跟着指针的位置，不是原位。整块 tab（含 ×），
-                          * 侧栏时是侧栏里的那一行。pt，原点在 view 左上角，y 向下，和
-                          * kelp_window_mouse_move 同一个坐标系。拖动图像从这里开始 */
+    kelp_rect_s rect;    /* 这一刻 Rust 在源窗口里画着的被拖的 tab：拖出 tab 条的过程中，它从 tab 一点点
+                          * 变成拖动图像。有缩略图时一般是缩略图的大小（thumb_w、thumb_h 除以源窗口的
+                          * backingScaleFactor）；缩略图在拖出前不久才画好时，可能还没长到那么大，见
+                          * BEGIN_TAB_DRAG。没有缩略图时是标题图的大小（宽是 tab 的宽夹到 80–240 pt，
+                          * 高 28 pt）。pt，原点在 view 左上角，y 向下，和 kelp_window_mouse_move 同一个
+                          * 坐标系。拖动图像的 frame 就是它 */
     kelp_string_s title; /* 同 TABS_CHANGED 的 title，没有缩略图时的拖动图像用；可能带路径，Swift
                           * 不要写进日志 */
     const uint8_t *thumb;  /* 缩略图，同 kelp_pane_drag_s */

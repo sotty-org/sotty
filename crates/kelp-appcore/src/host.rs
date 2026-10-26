@@ -133,7 +133,8 @@ pub enum WindowEffect {
         thumb: Option<Thumbnail>,
     },
     /// tab 被拖出了 tab 栏：前端在这次移动的事件处理里同步开始系统的拖动会话（kelp.h 的
-    /// BEGIN_TAB_DRAG）。`rect` 是这一刻 tab 跟着指针画的位置（逻辑 pt，view 左上角原点），
+    /// BEGIN_TAB_DRAG）。`rect` 是这一刻 Rust 画着的被拖的 tab，已经变成了拖动图像的大小
+    /// （[`crate::tabdrag::TabDrag::drawn`]，逻辑 pt，view 左上角原点），
     /// `title` 同 TABS_CHANGED 的标题，画拖动图像用。`thumb` 是 tab 里所有 pane 按布局摆的缩略图。
     BeginTabDrag {
         tab: TabId,

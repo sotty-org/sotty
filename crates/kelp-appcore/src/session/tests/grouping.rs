@@ -237,6 +237,59 @@ fn the_first_osc7_replaces_the_launch_directory() {
     assert_eq!(launch_cwd(&h.app, tab), None);
 }
 
+/// 分屏：新 pane 拿到焦点，还没报 OSC 7 时按它启动的目录分组，tab 留在原来的组里，不闪进
+/// Other。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_split_keeps_the_tab_in_its_folder_group() {
+    let (_dir, [repo, src, _]) = folders();
+    let mut h = spawning("exec sleep 30");
+    h.app.open_tab_in(WIN, None, Some(src.clone()));
+    let tab = ws(&h.app).tabs.active().unwrap();
+    let in_repo = Some(vec![group(
+        GroupKey::Folder(Arc::from(repo.as_path())),
+        &[tab],
+    )]);
+    pump_until(&mut h.app, "src's root arrives", |app| {
+        app.sidebar_groups(WIN) == in_repo
+    });
+    // 侧栏占了左边，窗口要够宽，右边才放得下两个 pane。
+    h.app.set_titlebar(WIN, TitlebarMetrics::default());
+    h.app.resize_view(WIN, (1400.0, 700.0), 1.0);
+    let before = h.app.panes.focused_id(tab).unwrap();
+    h.app.split(WIN, crate::pane_tree::SplitDir::Right);
+    let after = h.app.panes.focused_id(tab).unwrap();
+    assert_ne!(after, before, "the new pane has the focus");
+    let pane = h.app.panes.get(after).unwrap();
+    assert_eq!(pane.reported_cwd, None);
+    assert_eq!(pane.launch_cwd.as_deref(), Some(src.as_path()));
+    h.app.render(WIN);
+    assert_eq!(h.app.sidebar_groups(WIN), in_repo);
+}
+
+/// shell 起不来、新 tab 没开成：不给它留项目根的记录。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_that_fails_to_start_leaves_no_root_behind() {
+    let (_dir, [repo, src, _]) = folders();
+    let mut h = spawning("exec sleep 30");
+    h.app.open_tab_in(WIN, None, Some(src.clone()));
+    let source = ws(&h.app).tabs.active().unwrap();
+    pump_until(&mut h.app, "src's root arrives", |app| {
+        app.sidebar_groups(WIN)
+            == Some(vec![group(
+                GroupKey::Folder(Arc::from(repo.as_path())),
+                &[source],
+            )])
+    });
+    let remembered = h.app.roots.tabs();
+    h.app.test_shell = Some(("/no/such/kelp/shell".into(), Vec::new()));
+    // 新目录在来源的项目根下面：开成了的话会继承。
+    h.app.open_tab_in(WIN, Some(source), Some(src.clone()));
+    assert_eq!(ws(&h.app).tabs.len(), 1, "the tab did not open");
+    assert_eq!(h.app.roots.tabs(), remembered);
+}
+
 /// 会话恢复开出来的 pane 从存下的目录起 shell，还没报 OSC 7 时按这个目录分组。
 #[test]
 #[cfg(target_os = "macos")]
@@ -638,6 +691,14 @@ fn dragging_within_a_group_reorders_it() {
     let v = s.view.as_ref().unwrap();
     let arranged = s.arranged_tab_layout(v, None);
     assert_eq!(arranged.tabs[3].tab, old.tabs[1].tab, "t3 moves up");
+    // 被拖的那一行和不分组时一样画在 TabDrag::drawn（离开侧栏时跟着变形）。
+    let drag = s.current_tab_drag().unwrap();
+    let view = v.renderer.window_rect();
+    assert_eq!(arranged.tabs[1], drag.drawn(&old, view, Instant::now()));
+    assert_ne!(
+        arranged.tabs[1].tab, old.tabs[1].tab,
+        "t1 follows the pointer"
+    );
     assert_eq!(arranged.headers, old.headers, "nothing leaves the group");
     assert_eq!(
         s.arrangement(None).reorder,
@@ -789,6 +850,61 @@ fn dragging_to_the_edge_scrolls_the_grouped_sidebar() {
     let end = tabbar::scrolled_rows(&w.chrome, rows.as_deref(), &[], 12, 0.0, 1.0e6);
     assert_eq!(w.tab_scroll, end, "down to the last row");
     release(&mut h);
+}
+
+/// 分组的侧栏里拖着的 tab 按整个 view 算变形，不按侧栏、网格算：沿侧栏往下拖到 view 的底边以内
+/// 不变形，越过底边半个 TEAR 时变到 0.875，越过上边 10 pt 时按 10 pt 算，画的矩形和按 view 算的
+/// 一样。侧栏在右边时网格从标题条下面开始，比 view 矮。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_grouped_drag_morphs_past_the_edge_of_the_view() {
+    use crate::tabdrag::TEAR;
+    for placement in [TabPlacement::Left, TabPlacement::Right] {
+        let (mut h, _) = window_of(3, placement, GroupBy::Status);
+        let view = h.app.windows.view(WIN).unwrap().renderer.window_rect();
+        if placement == TabPlacement::Right {
+            let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
+            assert!(
+                grid.y > view.y,
+                "the grid starts below the title strip: {grid:?}"
+            );
+        }
+        let (x, _) = tab_center(&h, 1);
+        let drawn = |h: &Offscreen| {
+            let s = ws(&h.app);
+            let w = s.view.as_ref().unwrap();
+            let drag = s.reordering().unwrap();
+            let plain = s.tab_layout(w);
+            (
+                drag.progress(&plain, view),
+                arranged(h).tabs[1],
+                drag.drawn(&plain, view, Instant::now()),
+                plain.tabs[1].tab,
+            )
+        };
+        hold_tab_at(&mut h, 1, (x, view.y + view.h - 2.0));
+        let (t, got, want, tab) = drawn(&h);
+        assert_eq!(t, 0.0, "inside the view ({placement:?})");
+        assert_eq!(got, want);
+        assert_eq!((got.tab.w, got.tab.h), (tab.w, tab.h));
+        h.app
+            .pointer_moved(WIN, px(x, view.y + view.h + TEAR / 2.0));
+        h.app.render(WIN);
+        let (t, got, want, tab) = drawn(&h);
+        assert_eq!(t, 0.875, "half a TEAR past the bottom ({placement:?})");
+        assert_eq!(got, want);
+        assert_ne!(got.tab.h, tab.h, "morphing");
+        h.app.pointer_moved(WIN, px(x, view.y - 10.0));
+        h.app.render(WIN);
+        let (t, got, want, _) = drawn(&h);
+        assert_eq!(
+            t,
+            crate::sidebar_anim::ease_out(10.0 / TEAR),
+            "10 pt past the top ({placement:?})"
+        );
+        assert_eq!(got, want);
+        release(&mut h);
+    }
 }
 
 /// 分组的侧栏和不分组时一样收系统拖动：拖出去的 tab 原位收起，经过时有落点，指针在两端时自动

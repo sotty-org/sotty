@@ -121,6 +121,7 @@ impl Session {
             frame_wanted: Cell::new(false),
             layers_wanted: Cell::new(Layers::default()),
             chrome_rect: Rect::default(),
+            morph_image: None,
             chrome_drawn: None,
             painted: [0; 2],
             held: Vec::new(),

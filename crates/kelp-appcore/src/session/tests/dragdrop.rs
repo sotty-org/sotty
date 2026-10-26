@@ -1,8 +1,9 @@
 use super::events::take_frames;
 use super::*;
 use crate::drop_zone::Zone;
-use crate::tabdrag::{EDGE_MAX_STEP, EDGE_SPEED, TEAR};
+use crate::tabdrag::{EDGE_MAX_STEP, EDGE_SPEED, GROW, TEAR};
 use DropAt::Slot;
+use kelp_render::Reserve;
 
 /// `win` 现在的 tab 栏布局（不算拖动）。
 #[cfg(target_os = "macos")]
@@ -76,7 +77,7 @@ fn two_windows(here: usize, there: usize) -> (Offscreen, Vec<TabId>, Vec<TabId>)
 }
 
 /// 在 tab 上按下、拖过阈值以后沿垂直于 tab 栏的方向离开超过 TEAR：发一次 BEGIN_TAB_DRAG（tab、
-/// 跟着指针的矩形、标题），栏里的排序结束，tab 原位收起，源窗口切到右边一个 tab，tab 列表不变；
+/// 拖动图像的矩形、标题），栏里的排序结束，tab 原位收起，源窗口切到右边一个 tab，tab 列表不变；
 /// 之后再动不再发。刚好 TEAR 时还不算。drag_end 撤掉收起、切回拖出去的 tab，再调一次什么也不做。
 #[test]
 #[cfg(target_os = "macos")]
@@ -99,7 +100,9 @@ fn a_tab_dragged_across_the_bar_tears_off_once() {
 
     h.app.pointer_moved(WIN, px(x + 10.0, edge + 1.0));
     let title = h.app.tab_title(b);
-    let rect = Rect::new(t.x + 10.0, t.y + (edge + 1.0 - y), t.w, t.h);
+    // 已经变成了标题图：宽是 tab 的宽，高 28，指针还在它的正中间（按在 tab 的正中间）。
+    let image_h = crate::tabdrag::TITLE_IMAGE_HEIGHT;
+    let rect = Rect::new(t.x + 10.0, edge + 1.0 - image_h / 2.0, t.w, image_h);
     assert_eq!(tab_drags(&mut h.app), [(WIN, b, rect, title)]);
     assert!(ws(&h.app).tab_drag.is_none(), "the reorder is over");
     assert_eq!(h.tabs(WIN), [a, b, c]);
@@ -1025,6 +1028,256 @@ fn the_collapse_slides_and_then_stops_asking_for_frames() {
     h.app.render(WIN);
     assert!(!moving(&h.app), "reduce motion");
     assert_eq!(take_frames(&h.app), []);
+}
+
+/// 往外拉到一半（变着形）按 Esc、或者松手：被拖的 tab 从画着的样子滑回原位，变形的进度一起退回
+/// 0，放完照常画。在栏里拖着时进度是 0，但也按变形画（盖在最上面）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_half_torn_tab_shrinks_back_on_escape_or_release() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    for _ in 0..3 {
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+    }
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    let morph = |app: &Session| {
+        let m = app.tab_bar_model(ws(app)).morph?;
+        Some((m.index, m.t))
+    };
+    let at = |t: f32| Some((0, t));
+    let l = strip(&h.app, WIN);
+    let (x, y) = center(l.tabs[0].tab);
+    let half_out = l.bar.y + l.bar.h + TEAR / 2.0;
+    let left = Some(kelp_core::MouseButton::Left);
+    for release in [false, true] {
+        ws_mut(&mut h.app).tab_presses.interrupt();
+        h.app.pointer_moved(WIN, px(x, y));
+        h.app.mouse_button(WIN, left, true, None);
+        h.app.pointer_moved(WIN, px(x + 10.0, y));
+        // 一过阈值就盖住，不等这一帧排出变形。
+        assert_eq!(
+            h.app.chrome_reserve(WIN),
+            Reserve::View,
+            "from the threshold"
+        );
+        h.app.render(WIN);
+        assert_eq!(morph(&h.app), at(0.0), "in the bar");
+        assert_eq!(h.app.chrome_reserve(WIN), Reserve::View, "covers the view");
+        h.app.pointer_moved(WIN, px(x + 10.0, half_out));
+        h.app.render(WIN);
+        assert_eq!(morph(&h.app), at(0.875), "halfway out");
+        let covered = h.app.windows.view(WIN).unwrap().renderer.chrome_rect_px();
+        assert!(ws(&h.app).tab_drag.is_some(), "not torn yet");
+        if release {
+            h.app.mouse_button(WIN, left, false, None);
+        } else {
+            h.app.key(WIN, escape());
+        }
+        h.app.render(WIN);
+        assert_eq!(
+            morph(&h.app),
+            at(0.875),
+            "starts from where it was ({release})"
+        );
+        assert_eq!(h.app.chrome_reserve(WIN), Reserve::View, "until it is back");
+        assert!(ws(&h.app).tab_slide.moving());
+        ws_mut(&mut h.app)
+            .tab_slide
+            .rewind(crate::tab_slide::DURATION);
+        h.app.render(WIN);
+        assert_eq!(morph(&h.app), None, "back to a tab ({release})");
+        assert_eq!(h.app.chrome_reserve(WIN), Reserve::None);
+        // 退完的这一帧就交给渲染器放开：chrome 层摆回 tab 栏，渲染器自己定时缩 drawable，不用等
+        // 别的原因画帧。
+        let r = &h.app.windows.view(WIN).unwrap().renderer;
+        assert_ne!(r.chrome_rect_px(), covered, "released ({release})");
+        assert!(
+            r.next_wakeup_of(Layer::Chrome).is_some(),
+            "shrinks on its own ({release})"
+        );
+        if !release {
+            h.app.mouse_button(WIN, left, false, None);
+        }
+    }
+    assert!(tab_drags(&mut h.app).is_empty(), "never torn");
+
+    // 拉出去：它这时已经是拖动图像，原位直接收起，不从图像那里退回 tab。
+    ws_mut(&mut h.app).tab_presses.interrupt();
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(x + 10.0, y));
+    h.app.pointer_moved(WIN, px(x + 10.0, half_out));
+    h.app.render(WIN);
+    h.app.pointer_moved(WIN, px(x + 10.0, half_out + TEAR));
+    assert_eq!(tab_drags(&mut h.app).len(), 1);
+    h.app.render(WIN);
+    assert_eq!(morph(&h.app), None, "torn");
+    h.app.drag_end(WIN);
+    h.app.mouse_button(WIN, left, false, None);
+}
+
+/// 在栏里拖着（进度 0）又回到按下的地方再按 Esc：画的样子和终点一样，不滑，不要帧。
+#[test]
+#[cfg(target_os = "macos")]
+fn cancelling_where_it_was_pressed_does_not_slide() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    for _ in 0..3 {
+        open_fake_tab(&mut h.app, "exec sleep 30", None);
+    }
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    let l = strip(&h.app, WIN);
+    let (x, y) = center(l.tabs[0].tab);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(x + 10.0, y));
+    h.app.render(WIN);
+    h.app.pointer_moved(WIN, px(x, y));
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    let morph = |app: &Session| app.tab_bar_model(ws(app)).morph.map(|m| (m.index, m.t));
+    assert_eq!(morph(&h.app), Some((0, 0.0)), "in the bar");
+    assert!(!ws(&h.app).tab_slide.moving());
+    h.app.key(WIN, escape());
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving(), "nothing to slide back");
+    assert_eq!(morph(&h.app), None);
+    assert_eq!(take_frames(&h.app), [], "no more frames");
+    h.app.mouse_button(WIN, left, false, None);
+}
+
+/// 缩略图在栏里拖着时画好了：拖动图像的大小从这时起长到缩略图的大小（逻辑 pt，像素除以窗口的
+/// scale）。拖出时 BEGIN_TAB_DRAG 的 rect 已经朝它长了（长了多少看隔了多久），指针还在它的正中间
+/// （按在 tab 的正中间）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_ready_thumbnail_sizes_the_drag_image() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let [a, _] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+    drain(&mut h.app, |_| {});
+    let l = strip(&h.app, WIN);
+    let tab = l.tabs[0].tab;
+    let image = |app: &Session| {
+        let drag = ws(app).current_tab_drag().unwrap();
+        drag.image_size(tab, Instant::now() + GROW)
+    };
+    drag_first_tab(&mut h, a);
+    let title = image(&h.app);
+    assert_eq!(
+        title,
+        (tab.w.clamp(80.0, 240.0), crate::tabdrag::TITLE_IMAGE_HEIGHT)
+    );
+    thumbnail_idle(&mut h.app);
+    let grid = ws(&h.app).view.as_ref().unwrap().chrome.grid;
+    let (pw, ph) = crate::thumbnail::pixel_size((grid.w, grid.h), 2.0).0;
+    let thumb = (pw as f32 / 2.0, ph as f32 / 2.0);
+    assert_eq!(image(&h.app), thumb);
+    let uploaded = |app: &Session| {
+        let w = app.windows.view(WIN).unwrap();
+        w.morph_image.as_ref().map(|i| i.size())
+    };
+    assert_eq!(uploaded(&h.app), Some((pw, ph)), "on the GPU for the morph");
+
+    let set_ready = |app: &mut Session, at: Instant| {
+        let (drag, _) = ws_mut(app).tab_drag.as_mut().unwrap();
+        drag.thumb_ready(thumb, at);
+    };
+    // 还在栏里（进度 0）：图像在长也看不出来，不为它要帧。
+    set_ready(&mut h.app, Instant::now());
+    let (cx, cy) = center(tab);
+    h.app.pointer_moved(WIN, px(cx + 14.0, cy));
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert_eq!(take_frames(&h.app), [], "in the bar");
+
+    // 变着形、图像还在长：每画一帧都要下一帧；长完不再要。
+    let l2 = strip(&h.app, WIN);
+    h.app
+        .pointer_moved(WIN, px(cx + 10.0, l2.bar.y + l2.bar.h + TEAR / 2.0));
+    set_ready(&mut h.app, Instant::now());
+    h.app.render(WIN);
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert_eq!(take_frames(&h.app), [WIN], "growing");
+    set_ready(&mut h.app, Instant::now() - GROW);
+    h.app.render(WIN);
+    take_frames(&h.app);
+    h.app.render(WIN);
+    assert_eq!(take_frames(&h.app), [], "grown");
+
+    let pointer = (center(tab).0 + 10.0, l.bar.y + l.bar.h + TEAR + 1.0);
+    tear_first_tab(&mut h);
+    let drags = tab_drags(&mut h.app);
+    let [(_, _, rect, _)] = &drags[..] else {
+        panic!("one tear: {drags:?}");
+    };
+    assert!(
+        h.app
+            .tab_bar_model(ws(&h.app))
+            .morph
+            .unwrap()
+            .image
+            .is_some(),
+        "the morph shows it"
+    );
+    let bg = ws(&h.app)
+        .view
+        .as_ref()
+        .unwrap()
+        .renderer
+        .theme()
+        .terminal
+        .bg;
+    assert_eq!(
+        h.app.tab_bar_model(ws(&h.app)).morph.unwrap().backdrop,
+        kelp_render::ui::Rgba::rgb(bg.r, bg.g, bg.b),
+        "over the terminal background"
+    );
+    let between = |v: f32, a: f32, b: f32| v >= a.min(b) && v <= a.max(b);
+    assert!(between(rect.w, title.0, thumb.0), "{rect:?}");
+    assert!(between(rect.h, title.1, thumb.1), "{rect:?}");
+    assert!((rect.x + rect.w / 2.0 - pointer.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.y + rect.h / 2.0 - pointer.1).abs() < 0.01, "{rect:?}");
+    // 变成了拖动会话的图像：窗口里不再画变形，图也丢掉。
+    h.app.render(WIN);
+    assert_eq!(uploaded(&h.app), None, "dropped after the tear");
+    h.app.drag_end(WIN);
+}
+
+/// 松手后变形还在往回退时按下另一个 tab：上一次的缩略图丢掉，不跟着新拖的 tab 出现。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_new_press_drops_the_last_thumbnail() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let [a, _] = std::array::from_fn(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab);
+    drain(&mut h.app, |_| {});
+    h.app.render(WIN);
+    let uploaded = |app: &Session| app.windows.view(WIN).unwrap().morph_image.is_some();
+    drag_first_tab(&mut h, a);
+    thumbnail_idle(&mut h.app);
+    assert!(uploaded(&h.app));
+    let l = strip(&h.app, WIN);
+    let (x, _) = center(l.tabs[0].tab);
+    h.app
+        .pointer_moved(WIN, px(x + 10.0, l.bar.y + l.bar.h + TEAR / 2.0));
+    h.app.render(WIN);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.mouse_button(WIN, left, false, None);
+    h.app.render(WIN);
+    assert!(ws(&h.app).tab_slide.morph().is_some());
+    assert!(uploaded(&h.app), "kept while it shrinks back");
+
+    ws_mut(&mut h.app).tab_presses.interrupt();
+    let (x, y) = center(l.tabs[1].tab);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    assert!(!uploaded(&h.app), "dropped on the next press");
+    h.app.mouse_button(WIN, left, false, None);
 }
 
 /// 拖着 tab、tab 在滑的时候，右边那一格照旧显示状态（模型的 `sliding`），也不出 tooltip；滑完

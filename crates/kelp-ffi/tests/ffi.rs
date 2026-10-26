@@ -897,14 +897,14 @@ esac
         take_seen();
 
         // 800 pt 宽、tab 栏是标题栏那 28 pt：两个 tab 从红绿灯右边排起，各 240 pt，a 在
-        // x=150 处。按下、沿栏拖 10 pt，再往下拖出栏 24 pt 以上。
+        // x=150 处。按下、沿栏拖 10 pt，再往下拖出栏 48 pt 以上。
         let tear = || {
             WAKES.store(0, Ordering::SeqCst);
             unsafe {
                 kelp_window_mouse_move(win, 150.0, 14.0, 0);
                 kelp_window_mouse_button(win, MOUSE_PRESS, 0, 0, 150.0, 14.0, 1);
                 kelp_window_mouse_move(win, 160.0, 14.0, 0);
-                kelp_window_mouse_move(win, 160.0, 60.0, 0);
+                kelp_window_mouse_move(win, 160.0, 90.0, 0);
             }
             take_seen()
         };
@@ -913,7 +913,8 @@ esac
         assert_eq!(drags.len(), 1, "{seen:?}");
         let (tab, rect, title) = &drags[0];
         assert_eq!(*tab, a);
-        assert_eq!((rect.y, rect.h), (46.0, 28.0), "{rect:?}");
+        // 已经是标题图（缩略图在后台画，还没回来）：高 28，按在 tab 的上下正中，指针还在正中。
+        assert_eq!((rect.y, rect.h), (90.0 - 14.0, 28.0), "{rect:?}");
         assert!(!title.is_empty());
         // 缩略图画的是 a 的网格区域（tab 栏下面的整个 800 pt 宽），新开的 shell 只有一行，下边是
         // 背景色。
@@ -962,7 +963,7 @@ esac
         unsafe { kelp_window_drop_exit(win2) };
         unsafe {
             kelp_window_drop_exit(win);
-            kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 60.0, 0);
+            kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 90.0, 0);
             kelp_window_drag_end(win);
         }
         assert_eq!(hover(150.0, 14.0, DROP_TAB), 0, "the drag ended");
@@ -991,7 +992,7 @@ esac
             "{seen:?}"
         );
         assert_eq!(hover(150.0, 14.0, DROP_TAB), 0, "the drag ended");
-        unsafe { kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 60.0, 0) };
+        unsafe { kelp_window_mouse_button(win, MOUSE_RELEASE, 0, 0, 160.0, 90.0, 0) };
         take_seen();
 
         unsafe {
