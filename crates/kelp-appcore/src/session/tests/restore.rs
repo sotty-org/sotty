@@ -492,3 +492,29 @@ fn every_window_open_at_start_gets_its_tabs() {
     assert_eq!(panes(&h, WIN2), 2);
     assert_eq!(panes(&h, WindowId(9)), 1);
 }
+
+/// tab 的对外编号在 tab 没了以后从表里删掉：关掉的、整个拖进别的 tab 的都是。
+#[test]
+fn gone_tabs_forget_their_ids() {
+    let mut h = started(app_with(RestoreMode::System));
+    let first = h.app.active_tab(WIN).unwrap();
+    h.app.open_tab(WIN);
+    h.app.open_tab(WIN);
+    let ids: Vec<TabId> = h.tabs(WIN);
+    for &tab in &ids {
+        h.app.tab_uid(tab);
+    }
+    assert_eq!(h.app.tab_uids.len(), 3);
+    // 存的时候生成，不多生成。
+    let _ = h.app.restorable_state(WIN);
+    assert_eq!(h.app.tab_uids.len(), 3);
+
+    h.app.close_tab(ids[2]);
+    assert_eq!(h.app.tab_uids.len(), 2);
+    assert!(!h.app.tab_uids.contains_key(&ids[2]));
+
+    let target = h.app.panes.focused_id(first).unwrap();
+    assert!(h.app.graft_tab(ids[1], target, SplitDir::Right));
+    assert_eq!(h.app.tab_uids.len(), 1);
+    assert!(h.app.tab_uids.contains_key(&first));
+}
