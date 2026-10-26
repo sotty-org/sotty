@@ -867,7 +867,8 @@ impl Session {
     }
 
     /// 用户看到了 `win` 的活动 tab（切过去、窗口重新拿到焦点，或者布局变了露出了原来藏着的
-    /// pane）：它的 done 不再算未读。分屏时 tab 里画出来的 pane 都看得到（[`shown`]）。
+    /// pane）：它的 done 不再算未读，响过的铃也清掉。分屏时 tab 里画出来的 pane 都看得到
+    /// （[`shown`]）。这里不要帧：调用方都会重画这个窗口，喇叭跟着那一帧消失。
     pub(super) fn mark_active_seen(&mut self, win: WindowId) {
         let focused = self.windows.view(win).is_some_and(|w| w.focused);
         let Some(tree) = self.active_tab(win).and_then(|id| self.panes.tree(id)) else {
@@ -887,6 +888,20 @@ impl Session {
                 pane.mark_seen(now);
             }
         }
+    }
+
+    /// 用户正看着这个 pane：和 [`Session::mark_active_seen`] 算看过的是同一批（有焦点的窗口的
+    /// 活动 tab 里画出来的 pane）。
+    pub(super) fn watching(&self, pane: PaneId) -> bool {
+        let Some(tab) = self.panes.tab_of(pane) else {
+            return false;
+        };
+        let Some(win) = self.windows.of_tab(tab) else {
+            return false;
+        };
+        self.windows.view(win).is_some_and(|w| w.focused)
+            && self.active_tab(win) == Some(tab)
+            && self.panes.tree(tab).is_some_and(|tree| shown(tree, pane))
     }
 }
 

@@ -331,7 +331,11 @@ tab 上只画一个状态图标，按下面的顺序取第一个（kelp-10 10-26
 
 - 只在"没标 → 标上"的那一下重画一次。之后同一个 pane 再响，`pane.bell` 已经是 true，不重画，也不发 TABS_CHANGED（它本来就是变了才发）。
 - 正看着的 pane 响铃：不改状态，不重画。
-- 所以程序狂响铃（比如 `yes $'\a'`）时，每个 BEL 的代价是在 `handle_core_events` 里看一个布尔值。【事实】kelp-vt 每个 BEL 都 push 一个事件，不合并；【推断】一批事件里几千个 Bell 的开销和别的事件同量级，不用在 kelp-vt 合并。D 分支里量一次：一个 pane 连续写 1 MB 的 BEL，看 `handle_core_events` 的耗时，和写 1 MB 普通字符比。
+- 所以程序狂响铃（比如 `yes $'\a'`）时，已经标着的 pane 每个 BEL 只在 `handle_core_events` 里看一个布尔值，正看着的 pane 每个 BEL 还要查一次在不在看。【事实】kelp-vt 每个 BEL 都 push 一个事件，不合并。D 分支里量过一次（2026-10-27，release，5 轮，按 64 KiB 一块喂、每块取一次事件）：
+  - 【事实】kelp-vt 解析 1 MiB 的 'a' 用 1.6–3.7 ms，解析 1 MiB 的 BEL 用 8.7–11.3 ms，产生约 105 万个事件。
+  - 【事实】主线程处理这些事件：pane 已经标着时 7.0–10.2 ms；pane 正被看着时 15.6–16.3 ms（每个 BEL 都要查一次"在不在看"）。
+  - 【事实】`TermEvent` 占 104 字节，一块 64 KiB 的 BEL 是约 6.8 MB 的事件数组。
+  - 【推断】响铃这一路的主线程开销和 kelp-vt 产生事件的开销同量级，要省主要省在 kelp-vt：连着的 BEL 只发一个事件，时间和内存都省掉。这一改归 kelp-vt，D 不做。
 - 日志：不记每次响铃。
 
 ### 11.5 要不要进 kelp.h
@@ -345,10 +349,10 @@ tab 上只画一个状态图标，按下面的顺序取第一个（kelp-10 10-26
 
 ### 11.6 图标
 
-- kelp-render 加 `Icon::Speaker`：朴素的喇叭，线条画，12 pt，不带声波以外的装饰，不用 sparkles 一类的图标。和 `Hand`、`Folder` 同一种画法（形状由 SDF 拼，颜色由调用方传）。
+- kelp-render 加 `Icon::Speaker`：实心喇叭加一道声波线，口朝右，12 pt，不带别的装饰，不用 sparkles 一类的图标。和 `Hand`、`Folder` 同一种画法（形状由 SDF 拼，颜色由调用方传）。用户 10-27 从四种里选的（线条加一道、两道声波，细线两道，实心加一道）：1x 下只有实心的边缘清楚，分量也和 Blocked、Done 的圆点相当。
 - 颜色用 `colors.text`。【事实】转圈和看过的勾用 `text_dim`，Done 的圆点用 `status_done`，Blocked 用 `status_blocked`（`tabbar.rs` 的 `draw_status`）。【推断】响铃要比转圈、淡勾醒目，又没有 Blocked 急，所以用不带颜色、但不淡的 `text`。
 - 侧栏的 tab 行和上方的 tab 条都画，位置和别的状态图标一样（同一格）。
-- 示意页（本地 HTML，不进仓库）在 D 开工时先给 kelp-10，转给用户看形状。
+- 示意页（本地 HTML，不进仓库）10-27 给了 kelp-10，用户看过选了实心的那种。
 
 ### 11.7 测试
 

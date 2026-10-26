@@ -53,6 +53,7 @@ const CHEVRON_RIGHT: u32 = 14u;
 const IMAGE: u32 = 15u;
 const SHADOW: u32 = 16u;
 const FOLDER: u32 = 17u;
+const SPEAKER: u32 = 18u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -176,6 +177,23 @@ fn sd_folder(u: vec2<f32>) -> f32 {
     return min(d, min(sd_segment(u, p4, p5), sd_segment(u, p5, p0)));
 }
 
+// 喇叭的实心部分，坐标是 12×12 的格子、y 向下：左边一个方块，右边接一个往右张开的梯形。
+// 外面是到轮廓的距离，里面取负
+fn sd_speaker_body(u: vec2<f32>) -> f32 {
+    let p0 = vec2<f32>(1.2, 4.7);
+    let p1 = vec2<f32>(3.0, 4.7);
+    let p2 = vec2<f32>(5.4, 2.4);
+    let p3 = vec2<f32>(5.4, 9.6);
+    let p4 = vec2<f32>(3.0, 7.3);
+    let p5 = vec2<f32>(1.2, 7.3);
+    var d = min(sd_segment(u, p0, p1), sd_segment(u, p1, p2));
+    d = min(d, min(sd_segment(u, p2, p3), sd_segment(u, p3, p4)));
+    d = min(d, min(sd_segment(u, p4, p5), sd_segment(u, p5, p0)));
+    let in_box = u.x >= p0.x && u.x <= p1.x && u.y >= p0.y && u.y <= p5.y;
+    let in_cone = sd_triangle(u, p1, p2, p3) <= 0.0 || sd_triangle(u, p1, p3, p4) <= 0.0;
+    return select(d, -d, in_box || in_cone);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos.xy;
@@ -242,6 +260,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (kind == FOLDER) {
         let g = m / 6.0;
         return premul(in.color, cov(sd_folder(q / g + vec2<f32>(6.0)) * g - sw * 0.5));
+    }
+    if (kind == SPEAKER) {
+        // 实心的喇叭描半个线宽的边，和声波线一样粗；声波是喇叭口外面 ±46° 的一段圆弧
+        let g = m / 6.0;
+        let u = q / g + vec2<f32>(6.0);
+        let mouth = vec2<f32>(5.4, 6.0);
+        let a = radians(46.0);
+        let wave = sd_arc(u, mouth, 3.3, vec2<f32>(cos(a), -sin(a)), vec2<f32>(cos(a), sin(a)));
+        return premul(in.color, cov(min(sd_speaker_body(u), wave) * g - sw * 0.5));
     }
     let k = m * 0.7;
     var d: f32 = 1e6;
