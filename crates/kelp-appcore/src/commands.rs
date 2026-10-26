@@ -987,7 +987,8 @@ pub enum Dispatch {
     Unbound,
 }
 
-/// 键盘路径的分发规则（§10.3）。组字中的按键到不了这里（winit 交给了输入法），带 Cmd 的
+/// 键盘路径的分发规则（§10.3）。组字中的按下到不了这里（kelp-ffi 的 `reaches_session` 交给了
+/// 输入法），带 Cmd 的
 /// 快捷键大多也到不了（菜单先拿到），所以这里只需要看表、看可用性和自动重复。
 pub fn dispatch(
     platform: Platform,

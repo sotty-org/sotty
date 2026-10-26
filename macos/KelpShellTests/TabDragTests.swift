@@ -107,7 +107,8 @@ final class TabDragTests: XCTestCase {
 
     /// 开会话时拖动图像放在哪（Drop.swift 的"拖动图像的锚点"）：拖 tab 时指针在图像里的比例位置和它在
     /// 被拖的 tab 里的一样，缩略图、标题图都是；拖 pane 时指针在图像顶边中间。开了会话记下图像和锚点，
-    /// 会话结束时清掉。pane 只用拖动开会话，按下不开。会话换成记录的（DragSeams），窗口不显示。
+    /// 会话结束时清掉。tab 和 pane 的会话取消时图像都不滑回起点（kelp.h）。pane 只用拖动开会话，按下
+    /// 不开。会话换成记录的（DragSeams），窗口不显示。
     func testDragImagesKeepThePointerWhereItGrabbed() throws {
         let seams = DragSeams()
         defer { seams.restore() }
@@ -155,6 +156,7 @@ final class TabDragTests: XCTestCase {
         controller.beginPaneDrag(PaneDrag(pane: 6, rect: rect, title: "p", thumb: thumb))
         XCTAssertEqual(grab(2), CGPoint(x: 0.5, y: 1), "a pane hangs from its top middle")
         XCTAssertNotNil(controller.dragImage)
+        XCTAssertEqual(seams.sessions.map(\.slidesBack), [false, false, false], "nothing slides back")
         controller.sessionEnded(at: .zero, operation: .move)
 
         seams.current = try event(.leftMouseDown)
