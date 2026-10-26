@@ -120,7 +120,7 @@
 - 终端窗口设 identifier（`kelp.terminal`）和 restorationClass（`TerminalWindowRestoration`），isRestorable 在 never 时为 false。`applicationSupportsSecureRestorableState` 返回 true，恢复数据按 NSData 解。
 - 存：收到 `RESTORABLE_CHANGED` 调 `invalidateRestorableState()`，系统挑时间调 `window(_:willEncodeRestorableState:)`，这时向 Rust 要一份（`kelp_window_restorable_state`），原样存在 `kelp.session` 键下；Rust 没给时不存。
 - 退出：`applicationWillTerminate` 只释放 Rust 的窗口，NSWindow 不关、留到进程结束。关窗口在 AppKit 看来是用户关的，会丢掉这个窗口的恢复数据。释放前每个窗口再取一份，之后 AppKit 再编码就交这份，不再找 Rust 要。用户关窗口（`CLOSE_WINDOW`）照常关。
-  - 关掉最后一个窗口（红按钮、最后一个 tab 上 ⌘W、最后一个 pane 的 shell 退出）也是退出，这个窗口下次不恢复（2026-10-26 用户定）；⌘Q、Dock 的 Quit、注销关机照常恢复。【读源码】这时 Rust 的 `close_window` 先关掉它所有的 tab 再发 `QUIT`，释放前取到的是 {NULL, 0}；⌘Q 那条路不先关 tab。所以 Swift 取到空就把这个窗口设成 `isRestorable = false`，不用分辨退出是怎么来的，也不改 kelp.h。
+  - 关掉最后一个窗口（红按钮、最后一个 tab 上 ⌘W、最后一个 pane 的 shell 退出）也是退出，这个窗口下次不恢复（2026-10-26 用户定）；⌘Q、Dock 的 Quit、注销关机照常恢复。【读源码】这时 Rust 的 `close_window` 先关掉它所有的 tab 再发 `QUIT`，释放前取到的是 {NULL, 0}；⌘Q 那条路不先关 tab。所以 Swift 取到空就把这个窗口设成 `isRestorable = false`，不用分辨退出是怎么来的，也不改 kelp.h。恢复中的窗口还没开出 tab 时，Rust 交回交进来的那份（不是空），这时退出，上次存的不丢；正在关的窗口照样给空。
 - 恢复：AppKit 调 `restoreWindow` 时，第一次先推系统状态，建窗口，把存下的字节交给 `kelp_window_restore`，再交回窗口；frame、顺序、最小化由 AppKit 恢复。never、启动失败、测帧时不恢复。`applicationDidFinishLaunching` 里已经有恢复的窗口就不开默认窗口，给它们推标题栏几何，然后 `kelp_app_start`。`restoreWindow` 在 didFinishLaunching 之后才来也接得住（Rust 在第一次 set_titlebar 时开 tab）；先后在 Debug 版的日志里（`Kelp restore: …`，只记事件名）。
 - always：`applicationWillFinishLaunching` 一开始把 `NSQuitAlwaysKeepsWindows = true` 放进参数域（`setVolatileDomain`，只在内存里，不写偏好文件，原有的键留着）。
   - 【实测】AppKit 经 UserDefaults 读这个键，第一次读到的值会缓存：先读一次再放就不生效，所以要放在最前面。

@@ -738,6 +738,25 @@ fn escape_closes_the_find_bar_and_skips_the_terminal() {
     );
 }
 
+/// 改窗口尺寸时在后台的 tab，切过去马上查：切过去时已经按新尺寸排好，查的是新的网格。
+#[test]
+#[cfg(target_os = "macos")]
+fn find_right_after_showing_a_resized_background_tab() {
+    let (mut h, wakes, tab, mut bar) = byte_echo();
+    let other = open_vt_tab(&mut h.app, "exec sleep 30");
+    let pane = |app: &Session, tab| app.panes.focused(tab).unwrap().size();
+    let before = pane(&h.app, tab);
+    h.app.resized(WIN, (400, 250));
+    assert_eq!(pane(&h.app, tab), before, "left for later");
+    h.app.tab_select(WIN, tab);
+    assert_eq!(pane(&h.app, tab), pane(&h.app, other));
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "ready", false);
+    pump(&mut h, &wakes, &mut bar, "one match", settled(1));
+    let ws = h.app.windows.get(WIN).unwrap();
+    assert_eq!(ws.find_grid, Some(pane(&h.app, other)));
+}
+
 /// 查找栏开着时，带 Option、Control 的 Esc 也交给终端，查找栏不关。每种单开一个终端：屏幕满了
 /// 以后 [`mark`] 数不出新的一行。
 #[test]
