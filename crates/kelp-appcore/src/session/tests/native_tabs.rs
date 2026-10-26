@@ -118,6 +118,70 @@ fn a_split_tab_takes_bypass_from_the_pane_it_shows() {
     assert!(shown.bypass);
 }
 
+/// TABS_CHANGED 的 detail 是 agent 的说明，tooltip 不带它（VoiceOver 每次落到 tab 上都读
+/// tooltip，kelp-ac 定）。只有说明变了也重发；Working 不带说明。分屏时取显示出来的那个状态
+/// 所属的 pane 的说明。
+#[test]
+#[cfg(target_os = "macos")]
+fn tabs_carry_the_agents_message_as_detail() {
+    use kelp_agents::{AgentState, BlockedReason};
+    let mut h = native_window(TabPlacement::Top);
+    let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    native_fx(&mut h.app);
+    let sent = |app: &mut Session| {
+        app.sync_native_chrome();
+        let mut got = Vec::new();
+        drain(app, |effect| {
+            if let Effect::Window(WIN, WindowEffect::TabsChanged { tabs, .. }) = effect {
+                got.extend(tabs.into_iter().map(|t| (t.tooltip, t.detail)));
+            }
+        });
+        got
+    };
+    report_osc(
+        &mut h.app,
+        fake.pane,
+        AgentState::Working,
+        Some("Reading files"),
+    );
+    assert_eq!(sent(&mut h.app), [(Some("Working"), None)]);
+    report_osc(
+        &mut h.app,
+        fake.pane,
+        AgentState::Error(None),
+        Some("API\nerror"),
+    );
+    assert_eq!(
+        sent(&mut h.app),
+        [(Some("Error"), Some("API error".to_owned()))]
+    );
+    assert_eq!(sent(&mut h.app), []);
+    report_osc(
+        &mut h.app,
+        fake.pane,
+        AgentState::Error(None),
+        Some("Overloaded"),
+    );
+    assert_eq!(
+        sent(&mut h.app),
+        [(Some("Error"), Some("Overloaded".to_owned()))]
+    );
+
+    // 分屏：等登录的那个 pane 显示出来，说明也取它的。
+    let other = split_fake(&mut h.app, fake.tab, "exec sleep 30");
+    let auth = AgentState::Blocked(Some(BlockedReason::Auth));
+    report_osc(&mut h.app, other.pane, auth, Some("Run /login"));
+    assert_eq!(
+        sent(&mut h.app),
+        [(Some("Waiting for sign-in"), Some("Run /login".to_owned()))]
+    );
+    report_osc(&mut h.app, other.pane, AgentState::Idle, Some("Run /login"));
+    assert_eq!(
+        sent(&mut h.app),
+        [(Some("Error"), Some("Overloaded".to_owned()))]
+    );
+}
+
 /// 建窗口时发一次空的 tab 列表；之后变了才发，每次同步最多一次。`kelp_tab_select` 当场切过去，
 /// 同一次调用就发出新的活动 tab。
 #[test]

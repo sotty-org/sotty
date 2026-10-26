@@ -624,9 +624,9 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   - 位置（用户 2026-10-26 改，示意页 kelp-board/spinner.html 的"甲"）：状态图标和关闭按钮合成 tab 右边的一格（`TabRects::slot`，16 pt，状态图标 12 pt 画在正中）。平时这一格显示状态，没有状态（Idle）就空着；指针在这个 tab 上（`Hit::Tab` 或 `Hit::Close`）时换成 ×，活动 tab 也一样，活动 tab 平时不再显示 ×。标题从左边内边距开始，一直排到这一格左边 6 pt，不随有没有状态变宽变窄；原来状态和 × 分开放时中间那 20 pt 给了标题。横排和竖排（侧栏）一样（`tabbar.rs` 的 `tab_rects`）。
   - 拖 tab、tab 正在滑（`tab_slide`）的时候，这一格照旧显示状态，不换成 ×，也不出 tooltip（kelp-10 定）。松手后指针还停在某个 tab 上，就按悬停处理。
   - 指针在 tab 上时 Blocked 的蓝点被 × 盖住，看不见；用户 2026-10-26 选这个方案时接受了这一点，状态的说明从 tooltip 看。
-  - tooltip：这一格上只有 × 的 "Close Tab"（title-style，不带快捷键：Close Tab 命令没有绑键，⌘W 先关 pane，× 关的也可能不是活动 tab）。tab 的其余部分有状态时出状态的说明，文案是 sentence-style 的短语，不加句号；没有状态就没有 tooltip。agent 带着绕过权限确认的参数时，状态的说明另起一行 "Permissions bypassed"（分屏时只看显示出来的那个状态所属的 pane，splits.md）；不再单独画 bypass 的图标，Idle 时 bypass 看不出来。指针从标题移进这一格，tooltip 从状态换成 "Close Tab"，移出来再换回去，每次只发一条 `SET_TOOLTIP`。
+  - tooltip：这一格上只有 × 的 "Close Tab"（title-style，不带快捷键：Close Tab 命令没有绑键，⌘W 先关 pane，× 关的也可能不是活动 tab）。tab 的其余部分有状态时出状态的说明，文案是 sentence-style 的短语，不加句号；没有状态就没有 tooltip。agent 给了说明（OSC 7501 的 msg 等）时，状态那一行后面另起一行照写原文：清理过（换行压成空格，去掉控制字符和 bidi 字符，最多 120 个字符，`detail_for_display`），不翻译、不改大小写；Blocked、Done（看没看过都算）、Error 显示，Working 不显示（kelp-10 10-26 定）。agent 带着绕过权限确认的参数时，再另起一行 "Permissions bypassed"（说明和 bypass 都只看显示出来的那个状态所属的 pane，splits.md）；不再单独画 bypass 的图标，Idle 时 bypass 看不出来。指针从标题移进这一格，tooltip 从状态换成 "Close Tab"，移出来再换回去，每次只发一条 `SET_TOOLTIP`。
   - 点这一格是关 tab（按下和松开都在同一个 tab 的这一格上才关）。
-  - 无障碍不读悬停的 tooltip：TABS_CHANGED 里每个 tab 的 `status`、`tooltip` 字段照旧是状态和状态的说明，VoiceOver 的 label 和播报不变（kelp-ac 核过）。
+  - 无障碍不读悬停的 tooltip：TABS_CHANGED 里每个 tab 的 `status`、`tooltip` 字段照旧是状态和状态的说明，VoiceOver 的 label 和播报不变（kelp-ac 核过）。agent 的说明放在另一个字段 `detail` 里，不进 `tooltip`：label 是标题接上 tooltip，VoiceOver 每次落到 tab 上都读，带上最长 120 个字符的说明太吵；Swift 把 detail 设成 tab 元素的 AX help（A2b 做），播报不读（kelp-ac 10-26 定）。
   - 就地改名的输入框和标题区一样宽，状态变了输入框也不挪，改名不会被提交。
 
   | 状态 | tab 上的标记 | tooltip 文案 |
@@ -638,7 +638,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   | blocked（没有原因，比如 Codex） | 实心圆点，用强调色 | "Waiting for you" |
   | done 且未读 | 实心圆点，用中性色 | "Done" |
   | done 已读 | 淡色的勾（`Icon::Check`，text_dim），到下一轮开始、状态被清掉（Idle、OSC 7501 的 Cleared）或者 agent 结束为止；⌘K 清屏不影响（kelp-agents.md §5） | "Done" |
-  | error | 叹号三角 | "Error"（原生 tooltip 走 `SetTooltip(&'static str)`，暂不带原因） |
+  | error | 叹号三角 | "Error"，下一行是 agent 给的原因（见下面的 tooltip） |
   | idle | 不显示 | — |
   | 带进度（没做） | tab 底部一条进度线 | — |
 
@@ -657,6 +657,13 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   6. 把 tab 放到左边（侧栏），重复 1–3；再把侧栏拖到最窄：右边那一格和标题不重叠，标题用省略号截断。
   7. 双击一个 agent tab 改名，输入时让 agent 开始干活或者停下来：输入框不挪，改名不会被提交。输入框的右端到右边那一格左边为止，不盖住那一格。有 1x 的外接屏时，把窗口拖过去看一眼 spinner：8 根辐条分得开，没有粘成一团。
   8. Claude Code 2.1.304 以后的版本工作时，tab 标题前面没有 ◐/◑。
+  9. agent 的说明（dev/kelp-status-msg）：在一个 tab 的 shell 里手动发 7501 报文（msg 是 base64）：
+     `printf '\e]7501;state=error:msg=%s\a' "$(printf 'API request failed: connection refused' | base64)"`。
+     tab 上是出错的三角；指针停在标题上，tooltip 有两行："Error" 和 "API request failed: connection refused"。
+     再发 `printf '\e]7501;state=blocked:kind=auth:msg=%s\a' "$(printf 'Run /login to authenticate' | base64)"; sleep 20`
+     （blocked 在下一个提示符出来时会被清掉，所以后面跟一个 sleep）：tooltip 是 "Waiting for sign-in" 和 "Run /login to authenticate"。
+     发 `printf '\e]7501;state=working:msg=%s\a' "$(printf 'Reading files' | base64)"; sleep 20`：tooltip 只有 "Working"。
+     最后 `printf '\e]7501;state=clear\a'` 清掉。
 
 ---
 

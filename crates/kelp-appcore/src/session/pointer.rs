@@ -124,7 +124,7 @@ impl Session {
         let layout = ws.tab_layout(w);
         // 和 tab 栏画的同一份汇总（`tab_shown`），图标画出来是什么，tooltip 就说什么。
         let now = Instant::now();
-        let tips: Vec<Option<&'static str>> = ws
+        let tips: Vec<_> = ws
             .tabs
             .iter()
             .map(|id| {
@@ -135,17 +135,19 @@ impl Session {
                     exited: shown.exited,
                     bypass: shown.bypass,
                 }
-                .tooltip()
+                .tooltip(shown.detail.as_deref())
             })
             .collect();
         // 拖 tab、tab 在滑的时候右边那一格不换成 ×，也不出 tooltip（kelp-10 定）。
         let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
+        let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
         let want = tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling));
-        if want == w.tooltip {
+        if want == w.tooltip.as_deref() {
             return;
         }
+        let want = want.map(str::to_owned);
         self.effects
-            .push_window(w.id, WindowEffect::SetTooltip(want));
+            .push_window(w.id, WindowEffect::SetTooltip(want.clone()));
         if let Some(w) = self.windows.view_mut(win) {
             w.tooltip = want;
         }
