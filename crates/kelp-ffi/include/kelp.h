@@ -572,8 +572,8 @@ typedef struct {
 /* kelp_term_notify_s: size 64, align 8; tab 0, title 8, subtitle 24, body 40, silent 56 */
 typedef struct {
     uint64_t tab;           /* tab 的编号，和 TABS_CHANGED 里的 id 是同一套 */
-    kelp_string_s title;    /* 通知的标题，不会是空的：程序给的标题，没给时是 tab 标题，
-                             * tab 标题也是空的时是 "Kelp" */
+    kelp_string_s title;    /* 通知的标题，不会是空的：程序给的标题，没给时是 tab 标题
+                             * （tab 标题不会是空的） */
     kelp_string_s subtitle; /* 程序给了标题时是 tab 标题（好知道是哪个 tab），否则是空的 */
     kelp_string_s body;     /* 正文，可能是空的 */
     bool silent;            /* true：不出声（OSC 99 的 s=silent）。Swift 把 sound 设成 nil */

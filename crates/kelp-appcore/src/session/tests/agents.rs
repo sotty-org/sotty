@@ -156,8 +156,31 @@ fn term_notices_wait_for_the_background() {
     assert_eq!(term_notices(&mut app), [], "not sent later");
 }
 
-/// 同一批里这个 tab 发了 agent 通知：终端通知不发，agent 通知照发；之后 10 秒内这个 pane 的终端
-/// 通知也不发。
+/// 看得见的 pane（有焦点的窗口的活动 tab）发的不发，别的 tab 的照发。窗口焦点和 app 在不在前台是
+/// 两路消息：这里造出"窗口还有焦点、app 已经在后台"，单测看得见这一道。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_watched_pane_sends_no_term_notice() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let one = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let two = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    assert_eq!(h.app.active_tab(WIN), Some(two.tab));
+    h.app.focus_changed(WIN, true);
+    h.app.set_app_active(false);
+    term_notices(&mut h.app);
+    for pane in [one.pane, two.pane] {
+        h.app.main_message(MainMsg::CoreEvents(
+            pane,
+            vec![osc_notice(None, "done", false)],
+        ));
+    }
+    let sent: Vec<_> = term_notices(&mut h.app).into_iter().map(|n| n.1).collect();
+    assert_eq!(sent, [one.tab]);
+}
+
+/// 同一批里这个 tab 发了 agent 通知：这个 tab 里别的 pane 的终端通知也不发，agent 通知照发；之后
+/// 10 秒内发 agent 通知的那个 pane 的终端通知也不发，同 tab 别的 pane 的照发（10 秒按 pane 算）。
 #[test]
 #[cfg(target_os = "macos")]
 fn an_agent_notice_wins_over_a_terminal_one() {
@@ -167,11 +190,12 @@ fn an_agent_notice_wins_over_a_terminal_one() {
     let mut app = session(&clip, Arc::new(NoWake));
     app.set_app_active(false);
     let one = open_fake_tab(&mut app, "exec sleep 30", None);
+    let side = split_fake(&mut app, one.tab, "exec sleep 30");
     open_fake_tab(&mut app, "exec sleep 30", None);
     super::render::agent_notices(&mut app);
     report(&mut app, one.pane, AgentState::Done);
     app.main_message(MainMsg::CoreEvents(
-        one.pane,
+        side.pane,
         vec![osc_notice(None, "turn_complete", false)],
     ));
     app.sync_attention(Instant::now());
@@ -193,4 +217,10 @@ fn an_agent_notice_wins_over_a_terminal_one() {
         [],
         "within 10 s of the agent notice"
     );
+    app.main_message(MainMsg::CoreEvents(
+        side.pane,
+        vec![osc_notice(None, "again", false)],
+    ));
+    let sent: Vec<_> = term_notices(&mut app).into_iter().map(|n| n.1).collect();
+    assert_eq!(sent, [one.tab], "the other pane of the tab");
 }

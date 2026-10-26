@@ -324,11 +324,11 @@ impl Session {
             let Some((_, (win, tab))) = owner(n.pane) else {
                 continue;
             };
-            // 程序给了标题时副标题是 tab 标题，好知道是哪个 tab。
+            // 程序给了标题时副标题是 tab 标题，好知道是哪个 tab。tab 标题不会是空的（最后落到
+            // pane::DEFAULT_TITLE）。
             let tab_title = self.tab_title(tab);
             let (title, subtitle) = match n.title {
                 Some(title) => (title, tab_title),
-                None if tab_title.is_empty() => ("Kelp".to_owned(), String::new()),
                 None => (tab_title, String::new()),
             };
             self.effects.push_window(
