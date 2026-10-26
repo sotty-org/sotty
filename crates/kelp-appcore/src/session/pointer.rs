@@ -793,13 +793,20 @@ impl Session {
         let (x, y) = Self::logical(w, pos);
         let layout = self.active_layout(win);
         let id = layout.pane_at(x, y)?;
-        Some(PaneGeom::new(w, id, layout.rect_of(id)?))
+        let pane = &self.panes.get(id)?.view;
+        Some(PaneGeom::new(w, pane, id, layout.rect_of(id)?))
     }
 
     /// 活动 tab 里 `id` 的几何；不在活动 tab 里（或者放大时被藏起来）时是 None。
     pub(super) fn pane_geom(&self, win: WindowId, id: PaneId) -> Option<PaneGeom> {
         let w = self.windows.view(win)?;
-        Some(PaneGeom::new(w, id, self.active_layout(win).rect_of(id)?))
+        let pane = &self.panes.get(id)?.view;
+        Some(PaneGeom::new(
+            w,
+            pane,
+            id,
+            self.active_layout(win).rect_of(id)?,
+        ))
     }
 
     /// 物理像素坐标下可以拖的分隔线（比画出来的线宽，见 `pane_tree::DIVIDER_HIT`）。

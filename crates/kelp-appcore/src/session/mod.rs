@@ -347,12 +347,12 @@ struct View {
     /// 滑出造成的标题栏变化（`chrome::settled_input`）。
     chrome_input: ChromeInput,
     resized_at: Instant,
-    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格不居中。
+    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格两个方向都停住。
     live_resize: bool,
     /// 拖动期间下一次回来看拖动结束了没有（winit 没有结束的事件，见 `set_live_resize`）。
     live_resize_check: Option<Instant>,
-    /// 渲染器现在居不居中网格（[`Session::sync_centering`]）。
-    center_grid: bool,
+    /// 渲染器现在按方向（x、y）停住网格没有（[`Session::sync_grid_hold`]）。
+    grid_hold: [bool; 2],
     /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
     /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
     scale: f64,
@@ -1739,12 +1739,12 @@ struct PaneGeom {
 }
 
 impl PaneGeom {
-    fn new(w: &View, id: PaneId, rect: Rect) -> Self {
+    fn new(w: &View, pane: &kelp_render::PaneView, id: PaneId, rect: Rect) -> Self {
         let m = w.renderer.cell_metrics();
         PaneGeom {
             id,
             rect,
-            origin: w.renderer.grid_origin_for(rect),
+            origin: w.renderer.grid_origin_for(rect, pane),
             cell: (m.cell_w, m.cell_h),
             grid: w.renderer.grid_size_for(rect),
         }

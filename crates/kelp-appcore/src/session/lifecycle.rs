@@ -88,7 +88,7 @@ impl Session {
             resized_at: Instant::now(),
             live_resize: false,
             live_resize_check: None,
-            center_grid: true,
+            grid_hold: [false; 2],
             scale,
             focused: true,
             occluded: false,

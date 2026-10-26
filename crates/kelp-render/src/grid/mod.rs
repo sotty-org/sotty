@@ -411,6 +411,19 @@ pub struct PaneView {
     find_instances: Vec<CellInstance>,
     find_scratch: Vec<CellInstance>,
     find_buffer: Option<wgpu::Buffer>,
+    /// 网格离 pane 矩形左边、上边的留白还多出多少（物理像素），没画过是 None：没停住的方向是上一帧
+    /// 的，停住的方向是开始停时的（[`crate::Renderer::set_grid_hold`]）
+    spare: Option<[f32; 2]>,
+}
+
+impl PaneView {
+    pub(crate) fn spare(&self) -> Option<[f32; 2]> {
+        self.spare
+    }
+
+    pub(crate) fn set_spare(&mut self, spare: [f32; 2]) {
+        self.spare = Some(spare);
+    }
 }
 
 pub(crate) struct BuildCtx<'a, B: FontBackend> {
@@ -454,6 +467,9 @@ impl PaneView {
             // 新窗口的 scale 不同时这期间位置会偏，重建（`update`）以后就对了。
             ime_cell: old.ime_cell,
             origin: old.origin,
+            // 留下：指针换算（`Renderer::grid_origin_for`）不经过这里，清掉的话这一帧画的位置和
+            // 它报的不一样。
+            spare: old.spare,
             // 清掉：GPU 资源，是原来那个渲染器的 device 建的。
             buffer: None,
             buffer_len: 0,

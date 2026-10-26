@@ -1254,48 +1254,77 @@ fn a_lost_release_after_a_focus_click_does_not_eat_the_next_one() {
     assert_eq!(kinds(&left).len(), 4, "{:?}", kinds(&left));
 }
 
-/// 拖窗口边缘期间网格贴左上角（指针换算格子用同一个原点），松手重新居中并要一帧。拖动期间
-/// 拖动开始和每次改尺寸都定一个 RESIZE_SYNC 之后的唤醒；到点还在拖就接着定，松手以后不再定。
-/// 不是拖动的改尺寸照旧居中，也不定时。
+/// `pane` 的网格离留白多出的余量（物理像素）：现在的，和居中时会是多少。指针换算用的原点和
+/// 渲染器画的一致。
+#[cfg(target_os = "macos")]
+fn grid_spare(app: &Session, pane: PaneId) -> ((u32, u32), (u32, u32)) {
+    let w = app.windows.view(WIN).unwrap();
+    let s = w.scale as f32;
+    let rect = app.active_layout(WIN).rect_of(pane).unwrap();
+    let pad = (kelp_render::DEFAULT_PADDING * s).round() as u32;
+    let corner = (
+        (rect.x * s).round() as u32 + pad,
+        (rect.y * s).round() as u32 + pad,
+    );
+    let at = app.pane_geom(WIN, pane).unwrap().origin;
+    let view = &app.panes.get(pane).unwrap().view;
+    assert_eq!(at, w.renderer.grid_origin_for(rect, view));
+    let centered = w
+        .renderer
+        .grid_origin_for(rect, &kelp_render::PaneView::default());
+    (
+        (at.0 - corner.0, at.1 - corner.1),
+        (centered.0 - corner.0, centered.1 - corner.1),
+    )
+}
+
+/// 网格放下整行整列以后剩下的空白（物理像素），`[x, y]`。
+#[cfg(target_os = "macos")]
+fn grid_room(app: &Session, pane: PaneId) -> [u32; 2] {
+    let w = app.windows.view(WIN).unwrap();
+    let s = w.scale as f32;
+    let rect = app.active_layout(WIN).rect_of(pane).unwrap();
+    let pad = (kelp_render::DEFAULT_PADDING * s).round() as u32;
+    let g = w.renderer.grid_size_for(rect);
+    let m = w.renderer.cell_metrics();
+    [
+        (rect.w * s).round() as u32 - 2 * pad - u32::from(g.cols) * u32::from(m.cell_w),
+        (rect.h * s).round() as u32 - 2 * pad - u32::from(g.rows) * u32::from(m.cell_h),
+    ]
+}
+
+/// 拖窗口边缘期间网格两个方向都停在开始拖时的位置（按住还没动时不跳），尺寸变了空白落在右边和
+/// 底边；松手重新居中并要一帧。拖动开始和每次改尺寸都定一个 RESIZE_SYNC 之后的唤醒；到点还在拖
+/// 就接着定，松手以后不再定。不是拖动的改尺寸照旧居中，也不定时。
 #[test]
 #[cfg(target_os = "macos")]
-fn the_grid_hugs_the_top_left_while_the_window_edge_is_dragged() {
+fn the_grid_holds_still_while_the_window_edge_is_dragged() {
     let clip = clipboard();
     let app = session(&clip, Arc::new(NoWake));
     let mut h = offscreen_at(app, (2000, 1200), 2.0);
     let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
-    let pad = (kelp_render::DEFAULT_PADDING * 2.0).round() as u32;
-    let origin = |app: &Session| {
-        let rect = app.active_layout(WIN).rect_of(tab.pane).unwrap();
-        let corner = (
-            (rect.x * 2.0).round() as u32 + pad,
-            (rect.y * 2.0).round() as u32 + pad,
-        );
-        let at = app.pane_geom(WIN, tab.pane).unwrap().origin;
-        assert_eq!(
-            at,
-            app.windows
-                .view(WIN)
-                .unwrap()
-                .renderer
-                .grid_origin_for(rect)
-        );
-        at == corner
-    };
     let check = |app: &Session| app.windows.view(WIN).unwrap().live_resize_check;
     let wanted = |app: &Session| {
         let mut v = Vec::new();
         app.take_frames_wanted(&mut v);
         !v.is_empty()
     };
-    assert!(!origin(&h.app), "this size leaves spare room, centered");
+    h.app.render(WIN);
+    let (before, centered) = grid_spare(&h.app, tab.pane);
+    assert_eq!(before, centered);
+    assert_ne!(before, (0, 0), "this size leaves spare room");
 
     h.app.set_live_resize(WIN, true);
+    assert_eq!(grid_spare(&h.app, tab.pane).0, before, "no jump on press");
     // 按住了还没动：也要回来看，不然一直不动就松手时 winit 读不到结束。
     let held = check(&h.app).expect("comes back before any resize");
     assert!(h.app.timers().is_some_and(|t| t <= held));
-    h.app.resized(WIN, (2010, 1214));
-    assert!(origin(&h.app), "top left while dragging");
+    // 宽高各多 2 px，放不下新的一行一列：空白都落在右边和底边。
+    h.app.resized(WIN, (2002, 1202));
+    h.app.render(WIN);
+    let (now, centered) = grid_spare(&h.app, tab.pane);
+    assert_eq!(now, before, "held while dragging");
+    assert_ne!(centered, before, "the premise: centering would move it");
     let at = check(&h.app).expect("comes back to see if the drag ended");
     assert!(h.app.timers().is_some_and(|t| t <= at));
     // 停在那里不动：到点还在拖，接着定时。
@@ -1304,7 +1333,8 @@ fn the_grid_hugs_the_top_left_while_the_window_edge_is_dragged() {
     wanted(&h.app);
 
     h.app.set_live_resize(WIN, false);
-    assert!(!origin(&h.app), "centered again");
+    let (now, centered) = grid_spare(&h.app, tab.pane);
+    assert_eq!(now, centered, "centered again");
     assert!(wanted(&h.app), "redraws at the new place");
     assert_eq!(check(&h.app), None);
     h.app.set_live_resize(WIN, false);
@@ -1312,32 +1342,77 @@ fn the_grid_hugs_the_top_left_while_the_window_edge_is_dragged() {
 
     // 不是拖动的改尺寸（全屏、缩放按钮）：居中，不定时。
     h.app.resized(WIN, (2030, 1222));
-    assert!(!origin(&h.app));
+    h.app.render(WIN);
+    let (now, centered) = grid_spare(&h.app, tab.pane);
+    assert_eq!(now, centered);
     assert_eq!(check(&h.app), None);
 }
 
-/// 拖分屏的分隔线、侧栏的分隔条期间 pane 的尺寸也在连续变：同样贴左上角，松手（或者被失焦
+/// 停住的方向拖到放不下：余量夹到剩下的空白以内，网格不超出 pane 的留白；空出来了回到开始拖时
+/// 的位置。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_held_grid_is_clamped_when_it_no_longer_fits() {
+    let clip = clipboard();
+    let app = session(&clip, Arc::new(NoWake));
+    let mut h = offscreen_at(app, (2000, 1200), 2.0);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    let (before, _) = grid_spare(&h.app, tab.pane);
+    assert!(before.0 > 0, "the premise: spare room on the left");
+    h.app.set_live_resize(WIN, true);
+    let mut width = 2000;
+    while grid_room(&h.app, tab.pane)[0] >= before.0 {
+        width -= 1;
+        h.app.resized(WIN, (width, 1200));
+    }
+    h.app.render(WIN);
+    let room = grid_room(&h.app, tab.pane)[0];
+    assert_eq!(grid_spare(&h.app, tab.pane).0.0, room, "clamped");
+    h.app.resized(WIN, (2000, 1200));
+    h.app.render(WIN);
+    assert_eq!(grid_spare(&h.app, tab.pane).0, before, "back in place");
+    h.app.set_live_resize(WIN, false);
+}
+
+/// 按着往右（`axis` 是 1 时往下）一 pt 一 pt 地拖，每一步那个方向都留在按下时的位置（放不下时
+/// 夹住），直到居中会让它挪开的那一步。
+#[cfg(target_os = "macos")]
+fn drag_until_centering_moves(
+    h: &mut Offscreen,
+    pane: PaneId,
+    at: (f32, f32),
+    before: (u32, u32),
+    axis: usize,
+) {
+    let pick = |p: (u32, u32)| [p.0, p.1][axis];
+    for d in 1..=40 {
+        let d = d as f32;
+        let to = if axis == 0 {
+            (at.0 + d, at.1)
+        } else {
+            (at.0, at.1 + d)
+        };
+        h.app.pointer_moved(WIN, (f64::from(to.0), f64::from(to.1)));
+        h.app.render(WIN);
+        let (now, centered) = grid_spare(&h.app, pane);
+        let room = grid_room(&h.app, pane)[axis];
+        assert_eq!(pick(now), pick(before).min(room), "+{d} on {axis}");
+        if pick(centered) != pick(now) {
+            return;
+        }
+    }
+    panic!("centering never moved the grid");
+}
+
+/// 拖分屏的分隔线、侧栏的分隔条期间只停尺寸在变的那个方向：按下还没动时不跳；拖左右分屏的竖线、
+/// 侧栏时水平方向留在按下时的位置，垂直方向照常居中（拖着时窗口变高了也居中）；上下分屏的横线
+/// 反过来。松手（或者被失焦
 /// 打断）以后下一轮 tick 重新居中，要一帧。
 #[test]
 #[cfg(target_os = "macos")]
-fn the_grid_hugs_the_top_left_while_a_divider_is_dragged() {
+fn the_grid_holds_the_dragged_axis_while_a_divider_is_dragged() {
     use kelp_core::MouseButton::Left;
-    // 第一个格子是不是贴着 pane 的左上角（加留白）。指针换算用的原点和渲染器的一致。
-    let hugs = |app: &Session, pane: PaneId| {
-        let rect = app.active_layout(WIN).rect_of(pane).unwrap();
-        let pad = kelp_render::DEFAULT_PADDING.round() as u32;
-        let corner = (rect.x.round() as u32 + pad, rect.y.round() as u32 + pad);
-        let at = app.pane_geom(WIN, pane).unwrap().origin;
-        assert_eq!(
-            at,
-            app.windows
-                .view(WIN)
-                .unwrap()
-                .renderer
-                .grid_origin_for(rect)
-        );
-        at == corner
-    };
     let wanted = |app: &Session| {
         let mut v = Vec::new();
         app.take_frames_wanted(&mut v);
@@ -1345,30 +1420,48 @@ fn the_grid_hugs_the_top_left_while_a_divider_is_dragged() {
     };
 
     let (mut h, left, _right) = split_window();
+    h.app.render(WIN);
     let divider = h.app.active_layout(WIN).dividers[0];
     let at = center(divider.rect);
-    assert!(
-        !hugs(&h.app, left.pane),
-        "this size leaves spare room, centered"
-    );
+    let (before, _) = grid_spare(&h.app, left.pane);
     h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
     h.app.mouse_button(WIN, Some(Left), true, None);
-    h.app
-        .pointer_moved(WIN, (f64::from(at.0 + 37.0), f64::from(at.1)));
     h.app.render(WIN);
     assert!(ws(&h.app).split_drag.is_some());
-    assert!(hugs(&h.app, left.pane), "top left while the divider moves");
+    assert_eq!(grid_spare(&h.app, left.pane).0, before, "no jump on press");
+    drag_until_centering_moves(&mut h, left.pane, at, before, 0);
+    let (now, centered) = grid_spare(&h.app, left.pane);
+    assert_eq!(now.1, centered.1, "the other axis stays centered");
     h.app.mouse_button(WIN, Some(Left), false, None);
     wanted(&h.app);
     h.app.tick(Instant::now());
-    assert!(h.app.windows.view(WIN).unwrap().center_grid);
+    let (now, centered) = grid_spare(&h.app, left.pane);
+    assert_eq!(now, centered);
     assert!(wanted(&h.app), "redraws centered");
+
+    // 上下分屏的横线：反过来，停垂直方向。
+    let clip = clipboard();
+    let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+    let top = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    split_fake_to(&mut h.app, top.tab, "exec sleep 30", SplitDir::Down);
+    h.app.render(WIN);
+    let divider = h.app.active_layout(WIN).dividers[0];
+    let at = center(divider.rect);
+    let (before, _) = grid_spare(&h.app, top.pane);
+    h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+    h.app.mouse_button(WIN, Some(Left), true, None);
+    drag_until_centering_moves(&mut h, top.pane, at, before, 1);
+    let (now, centered) = grid_spare(&h.app, top.pane);
+    assert_eq!(now.0, centered.0, "the other axis stays centered");
+    h.app.mouse_button(WIN, Some(Left), false, None);
 
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
     app.config.window.tab_position = TabPlacement::Left;
     let mut h = offscreen_at(app, (1000, 600), 1.0);
     let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    let (before, _) = grid_spare(&h.app, tab.pane);
     let g = {
         let w = h.app.windows.view(WIN).unwrap();
         ws(&h.app).tab_layout(w).grip
@@ -1376,19 +1469,32 @@ fn the_grid_hugs_the_top_left_while_a_divider_is_dragged() {
     let at = (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0));
     h.app.pointer_moved(WIN, at);
     h.app.mouse_button(WIN, Some(Left), true, None);
-    h.app.pointer_moved(WIN, (at.0 + 23.0, at.1));
     h.app.render(WIN);
     assert!(ws(&h.app).sidebar_drag.is_some());
-    assert!(
-        hugs(&h.app, tab.pane),
-        "top left while the sidebar grip moves"
+    assert_eq!(grid_spare(&h.app, tab.pane).0, before, "no jump on press");
+    let at = (at.0 as f32, at.1 as f32);
+    drag_until_centering_moves(&mut h, tab.pane, at, before, 0);
+    assert_eq!(
+        grid_spare(&h.app, tab.pane).0.1,
+        before.1,
+        "the height did not change"
     );
+    // 拖着的时候窗口变高（不是拖窗口边缘）：垂直方向照常居中。
+    h.app.resized(WIN, (1000, 609));
+    h.app.render(WIN);
+    let (now, centered) = grid_spare(&h.app, tab.pane);
+    assert_ne!(
+        centered.1, before.1,
+        "the premise: the vertical spare moved"
+    );
+    assert_eq!(now.1, centered.1);
     // 拖到一半失焦：拖动结束，同样回到居中。
     h.app.focus_changed(WIN, false);
     assert!(ws(&h.app).sidebar_drag.is_none());
     wanted(&h.app);
     h.app.tick(Instant::now());
-    assert!(h.app.windows.view(WIN).unwrap().center_grid);
+    let (now, centered) = grid_spare(&h.app, tab.pane);
+    assert_eq!(now, centered);
     assert!(wanted(&h.app), "redraws centered");
 }
 
@@ -1411,7 +1517,8 @@ fn split_hit_tests_at_scale_two_beside_a_sidebar() {
     // 指针换算格子用的原点就是渲染器画网格的原点：余量在 pane 里居中，不是左上角加留白
     let renderer = &h.app.windows.view(WIN).unwrap().renderer;
     let origin = h.app.pane_geom(WIN, left.pane).unwrap().origin;
-    assert_eq!(origin, renderer.grid_origin_for(l));
+    let view = &h.app.panes.get(left.pane).unwrap().view;
+    assert_eq!(origin, renderer.grid_origin_for(l, view));
     let pad = (kelp_render::DEFAULT_PADDING * 2.0).round();
     let corner = ((l.x * 2.0).round() + pad, (l.y * 2.0).round() + pad);
     assert_ne!(
@@ -1439,7 +1546,8 @@ fn split_hit_tests_at_scale_two_beside_a_sidebar() {
     // 第 1 行第 2 列按下，拖到第 5 列
     let renderer = &h.app.windows.view(WIN).unwrap().renderer;
     let m = renderer.cell_metrics();
-    let (x0, y0) = renderer.grid_origin_for(l);
+    let view = &h.app.panes.get(left.pane).unwrap().view;
+    let (x0, y0) = renderer.grid_origin_for(l, view);
     let x0 = f64::from(x0);
     let y = f64::from(y0) + f64::from(m.cell_h) * 1.5;
     let col = |c: f64| x0 + f64::from(m.cell_w) * (c + 0.5);
