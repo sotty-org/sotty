@@ -434,6 +434,23 @@ impl Images {
         }
     }
 
+    /// UI 用的图（[`crate::ui::UiImage`]）：预乘 alpha 的 RGBA8，只有底图一级，不进缓存和显存预算
+    pub fn ui_image(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> wgpu::BindGroup {
+        let d = Decoded {
+            width,
+            height,
+            levels: vec![rgba],
+        };
+        self.upload(device, queue, &d)
+    }
+
     fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, d: &Decoded) -> wgpu::BindGroup {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),

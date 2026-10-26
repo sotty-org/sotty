@@ -528,6 +528,10 @@ struct WindowState {
     find_frame: Option<Rect>,
     /// 开始查时被查 pane 的网格大小：变了就整个重扫。
     find_grid: Option<GridSize>,
+    /// 前端交回来的恢复数据（[`Session::restore_window`]），开 tab 时用掉（`fill_new_window`）。
+    restore: Option<crate::restore::SavedWindow>,
+    /// 上次发 RESTORABLE_CHANGED 时要恢复的内容的摘要（[`Session::sync_restorable`]）。
+    restorable_sent: Option<u64>,
     view: Option<View>,
 }
 
@@ -572,6 +576,8 @@ impl WindowState {
             find_bar: None,
             find_frame: None,
             find_grid: None,
+            restore: None,
+            restorable_sent: None,
             view,
         }
     }
@@ -589,8 +595,8 @@ impl WindowState {
         Some(drag.clone().with_from(from))
     }
 
-    /// 侧栏分组了（上一帧排好的组，[`View::groups`]）。栏里拖动排序按组算落点
-    /// （[`WindowState::grouped_drag`]）；系统拖动经过时先不让出空位、不收。
+    /// 侧栏分组了（上一帧排好的组，[`View::groups`]）。拖动排序和系统拖动都按组算落点
+    /// （[`WindowState::grouped_drag`]、[`WindowState::grouped_opening`]）。
     fn grouped(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.groups.is_some())
     }
@@ -616,6 +622,9 @@ impl WindowState {
             let view = v.renderer.window_rect();
             return drag.arrange(&self.tab_layout(v), view, Instant::now());
         }
+        if let Some(grouped) = self.grouped_opening(v, torn) {
+            return grouped.layout;
+        }
         let opening = self.opening(torn, self.drop_gap());
         if opening.out.is_none() && opening.gap.is_none() {
             return self.tab_layout(v);
@@ -629,12 +638,10 @@ impl WindowState {
     fn opening(&self, torn: Option<usize>, gap: Option<usize>) -> crate::tabdrag::Opening {
         let count = self.tabs.len();
         let lone = torn.is_some() && count == 1;
-        // 分组的侧栏也不收起、不让位（[`WindowState::grouped`]）：拖出去的 tab 画淡留在原位。
-        let still = lone || self.grouped();
         crate::tabdrag::Opening {
             count,
-            out: torn.filter(|_| !still),
-            gap: gap.filter(|_| !still),
+            out: torn.filter(|_| !lone),
+            gap: gap.filter(|_| !lone),
         }
     }
 
@@ -665,7 +672,14 @@ impl WindowState {
                 Some((self.tabs.get(drag.from())?, place))
             }),
             out: opening.out.and_then(|i| self.tabs.get(i)),
-            gap: opening.gap,
+            gap: match self
+                .view
+                .as_ref()
+                .and_then(|v| self.grouped_opening(v, torn))
+            {
+                Some(grouped) => grouped.place,
+                None => opening.gap,
+            },
             torn: torn.and_then(|i| self.tabs.get(i)),
         }
     }
@@ -696,8 +710,10 @@ impl WindowState {
             let slot = drag.drop_slot(&layout)?;
             return layout.tabs.get(slot).map(|t| t.tab);
         }
-        // 系统拖动经过分组的侧栏时不让空位（[`WindowState::grouped`]）。
-        let gap = self.drop_gap().filter(|_| !self.grouped())?;
+        if let Some(grouped) = self.grouped_opening(w, torn) {
+            return grouped.slot;
+        }
+        let gap = self.drop_gap()?;
         // 只有一个 tab 的源窗口不另让空位（[`WindowState::opening`]），框就画在它自己那一格。
         let slotted = self.slotted_layout(w, self.opening(torn, Some(gap)));
         crate::tabdrag::gap_rect(&slotted, gap)
@@ -756,7 +772,8 @@ impl Windows {
             .map(|w| w.id)
     }
 
-    /// 第一个窗口。只给确实没有窗口可依的地方用：start 开第一个 tab、帧测量。
+    /// 第一个窗口。只给确实没有窗口可依的地方用：帧测量。
+    #[cfg(feature = "frame-stats")]
     fn first_id(&self) -> Option<WindowId> {
         self.0.first().map(|w| w.id)
     }
@@ -846,6 +863,13 @@ pub struct Session {
     windows: Windows,
     /// 分配 TabId，所有窗口共用一份，不撞号。
     tab_ids: TabIds,
+    /// tab 的对外编号（UUID，会话恢复时沿用）。第一次要用时才生成（[`Session::tab_uid`]）。
+    tab_uids: HashMap<TabId, String>,
+    /// 启动时读到的 `window.restore`，以后改配置不变（session-restore.md）。
+    restore_mode: config::RestoreMode,
+    /// 测试里 [`Session::spawn_pane`] 起的程序，不起用户的登录 shell（不读 rc、不写历史）。
+    #[cfg(test)]
+    test_shell: Option<(String, Vec<String>)>,
     /// 每个 tab 的 pane 树和所有 pane（[`Panes`]）。作用在 tab 上的操作落在它的焦点 pane 上。
     panes: Panes<Pane>,
     /// 按着的修饰键（前端推送，[`Session::set_modifiers`]），鼠标和滚轮用。
@@ -1042,6 +1066,7 @@ impl Session {
         version: &'static str,
     ) -> Self {
         let main_queue = MainQueue::new(waker);
+        let restore_mode = loaded.config.window.restore;
         Self {
             main_tx: main_queue.sender(),
             main_queue,
@@ -1076,6 +1101,10 @@ impl Session {
             reload_debounce: reload::Debounce::default(),
             windows: Windows::default(),
             tab_ids: TabIds::default(),
+            tab_uids: HashMap::new(),
+            restore_mode,
+            #[cfg(test)]
+            test_shell: None,
             panes: Panes::default(),
             mods: kelp_core::Modifiers::empty(),
             system_appearance: Appearance::Dark,
@@ -1930,6 +1959,7 @@ mod menus;
 mod native_tabs;
 mod pointer;
 mod render;
+mod restore;
 mod sidebar;
 mod tabs;
 #[cfg(test)]

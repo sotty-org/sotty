@@ -577,10 +577,15 @@ impl App {
         let _reset = Reset(&self.dispatching);
         let mut batch = self.batch.take();
         let mut frames = self.frames.take();
+        let mut first = true;
         loop {
             let taken = self.with_session(false, |s| {
                 // 原生 tab 栏：每次派发前比一次，变了才发（macos-shell.md §3.6 第 4a 阶段）。
                 s.sync_native_chrome();
+                // 要恢复的内容：每次派发只比一次，同一次派发里每个窗口最多发一次。
+                if std::mem::replace(&mut first, false) {
+                    s.sync_restorable();
+                }
                 EffectQueue::drain(s, |s| s.effects(), |_, effect| batch.push(effect));
                 if batch.is_empty() {
                     s.take_frames_wanted(&mut frames);
@@ -1058,6 +1063,7 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             d.rect = rect(r);
             abi::EFFECT_FIND_FRAME
         }
+        WindowEffect::RestorableChanged => abi::EFFECT_RESTORABLE_CHANGED,
         WindowEffect::AgentNotify { tab, kind, title } => {
             d.agent_notify = abi::KelpAgentNotify {
                 tab: tab.get(),

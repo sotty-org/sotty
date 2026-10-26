@@ -146,6 +146,19 @@ impl Session {
         grid: GridSize,
         cwd: Option<std::path::PathBuf>,
     ) -> Option<Pane> {
+        self.spawn_pane_as(win, id, grid, cwd, None)
+    }
+
+    /// 同 [`Session::spawn_pane`]，`uid` 给了就沿用这个对外编号（会话恢复；调用方查过格式、
+    /// 没被占用）。
+    pub(super) fn spawn_pane_as(
+        &mut self,
+        win: WindowId,
+        id: PaneId,
+        grid: GridSize,
+        cwd: Option<std::path::PathBuf>,
+        uid: Option<String>,
+    ) -> Option<Pane> {
         let core = self.new_core(win, grid)?;
         let gate = WakeupGate::default();
         let listener = ProxyListener {
@@ -171,12 +184,18 @@ impl Session {
             self.paths.zsh_dir.as_deref(),
             std::env::var_os("ZDOTDIR").as_deref(),
         ));
-        let options = SpawnOptions {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut options = SpawnOptions {
             env,
             cwd,
             ptys: self.ptys.clone(),
+            pane_id: uid,
             ..Default::default()
         };
+        #[cfg(test)]
+        {
+            options.shell = self.test_shell.clone();
+        }
         match Pane::spawn(core, grid, options, gate, listener) {
             Ok(pane) => {
                 info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
@@ -458,6 +477,7 @@ impl Session {
             ws.tabs.select(next);
         }
         let left = ws.tabs.len();
+        self.tab_uids.remove(&id);
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         for pane in self.panes.remove_tab(id) {
             self.tokens.remove(&pane.pane_id);
@@ -557,6 +577,7 @@ impl Session {
         }
         info!("grafted {tab:?} from {src:?} to {dir:?} of {target:?} in {into:?}");
         self.forget_tab_groups(tab);
+        self.tab_uids.remove(&tab);
         // 焦点上报、标题：按 dst 的活动 tab 报。
         self.pane_focus_changed(into, previous);
         self.panes_relaid(dst);

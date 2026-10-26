@@ -758,6 +758,7 @@ typedef struct {
 | 帧 | `REQUEST_FRAME` | — | 无（必须处理） |
 | 窗口 | `SET_TITLE`、`SET_MIN_SIZE`、`TOGGLE_FULLSCREEN`、`SET_APPEARANCE`、`SET_BACKGROUND`、`TITLEBAR_PRESS`、`CLOSE_WINDOW`、`NEW_WINDOW`（预留） | 字符串、尺寸、明暗、颜色 | — |
 | tab（窗口效果） | `TABS_CHANGED`、`BEGIN_TAB_DRAG`、`BEGIN_PANE_DRAG`、`BEGIN_INLINE_EDIT`、`END_INLINE_EDIT` | tab 列表快照（JSON，播报和点通知用），每次派发前比一次、没变不发；拖出 tab 条的 tab、按下抓手的 pane（开系统拖动会话）；就地改名的输入框。见本节末的"回到 Drawn" | 拖动、改名做不了 |
+| 会话恢复（窗口效果，ABI 24） | `RESTORABLE_CHANGED` | 无：调 `invalidateRestorableState()`，存什么在编码时向 Rust 要。见 `session-restore.md` §8 | 恢复的是旧的状态 |
 | 查找（窗口效果，ABI 23） | `FIND_SHOW`、`FIND_HIDE`、`FIND_STATUS`、`FIND_FRAME` | 查询串、Match Case、要不要聚焦；计数；查找栏所在的区域。见 `find.md` §4 | 查找做不了 |
 | 输入和指针 | `SET_CURSOR_SHAPE`、`SET_IME_RECT`、`IME_CANCEL`、`SET_TOOLTIP` | | |
 | 提示框（排队） | `SHOW_DIALOG`、`DISMISS_DIALOG` | id、类型（confirm、notice、text_input）、文案、按钮（JSON） | 当作取消 |

@@ -6,8 +6,8 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod draw;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
 use crate::font::ui_text::UiTextSystem;
@@ -57,6 +57,59 @@ pub struct RectStyle {
     pub fill: Option<Rgba>,
     pub border: Option<Border>,
     pub radius: f32,
+}
+
+/// 柔边阴影（[`UiCmds::shadow`]）。从形状的边往外淡出，`radius` 是淡出的宽度
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    /// 淡出的宽度（逻辑 pt），边上是 `color` 的一半
+    pub radius: f32,
+    /// 往下挪多少（逻辑 pt）
+    pub offset_y: f32,
+    pub color: Rgba,
+}
+
+static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
+
+/// 传到 GPU 的一张图（`Renderer::create_ui_image`），之后每次重建列表都用 [`UiCmds::image`] 按任意
+/// 矩形画，不再上传。拖 tab 时的缩略图用它。复制只是多一个引用，最后一个引用（包括还留着它的
+/// `UiList`）没了纹理就释放。只能交给建它的渲染器，或者共用同一个 `GpuContext` 的渲染器
+#[derive(Clone)]
+pub struct UiImage {
+    /// 比较和调试输出用：同一次上传的复制品相等
+    id: u64,
+    pub(crate) bind: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
+impl UiImage {
+    pub(crate) fn new(bind: wgpu::BindGroup, size: (u32, u32)) -> UiImage {
+        UiImage {
+            id: NEXT_IMAGE.fetch_add(1, Ordering::Relaxed),
+            bind,
+            size,
+        }
+    }
+
+    /// 像素宽高
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+}
+
+impl PartialEq for UiImage {
+    fn eq(&self, other: &UiImage) -> bool {
+        self.id == other.id
+    }
+}
+
+impl std::fmt::Debug for UiImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiImage")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,6 +188,17 @@ pub(crate) enum Cmd {
         icon: Icon,
         color: Rgba,
     },
+    Image {
+        rect: Rect,
+        image: UiImage,
+        radius: f32,
+        alpha: f32,
+    },
+    Shadow {
+        rect: Rect,
+        radius: f32,
+        shadow: Shadow,
+    },
     PushClip(Rect),
     PopClip,
 }
@@ -149,6 +213,8 @@ pub struct TextMeasurer {
     pub(crate) system: Arc<UiTextSystem>,
     /// 当前 scale factor（f32 的位），由 Renderer 在 scale 变化时更新，所有测量器共享
     pub(crate) scale: Arc<AtomicU32>,
+    /// 用这个测量器建的 UiList drop 时把 id 记在这里，渲染器下一帧开始时清掉它们的 GPU 缓存
+    pub(crate) dropped: Arc<Mutex<Vec<u64>>>,
 }
 
 impl TextMeasurer {
@@ -241,6 +307,27 @@ impl UiCmds {
 
     pub fn icon(&mut self, rect: Rect, icon: Icon, color: Rgba) {
         self.push(Cmd::Icon { rect, icon, color });
+    }
+
+    /// 把 `image` 整张缩放到 `rect`，四角按 `radius` 切圆，乘上 `alpha`（0..1）。和别的命令按调用
+    /// 顺序叠，受裁剪区域限制。缩放用线性过滤，没有 mip：缩到一半以下会有锯齿
+    pub fn image(&mut self, rect: Rect, image: &UiImage, radius: f32, alpha: f32) {
+        self.push(Cmd::Image {
+            rect,
+            image: image.clone(),
+            radius,
+            alpha,
+        });
+    }
+
+    /// 圆角矩形 `rect`（角半径 `radius`）投下的柔边阴影，画在后面命令的下面。只画阴影，形状本身
+    /// 要另外画；形状是半透明的话，透过它能看到阴影
+    pub fn shadow(&mut self, rect: Rect, radius: f32, shadow: Shadow) {
+        self.push(Cmd::Shadow {
+            rect,
+            radius,
+            shadow,
+        });
     }
 
     /// 只量不画：和 [`UiCmds::text`] 同一套排版，返回它会返回的尺寸。靠右对齐之类要先知道宽度时用
@@ -371,6 +458,20 @@ impl UiList {
 
     pub(crate) fn animated_cmds(&self) -> &[Cmd] {
         &self.animated.cmds
+    }
+}
+
+/// 告诉建测量器的渲染器：这张列表的 GPU 缓存（实例缓冲、图的纹理）下一帧就可以清掉，不用等它老化。
+/// 列表画在别的渲染器上的缓存照旧老化
+impl Drop for UiList {
+    fn drop(&mut self) {
+        let mut dropped = self
+            .base
+            .measurer
+            .dropped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dropped.push(self.id);
     }
 }
 

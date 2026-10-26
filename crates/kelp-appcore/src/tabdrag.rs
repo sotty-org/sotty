@@ -958,6 +958,15 @@ mod tests {
             0.0,
             "no tabs"
         );
+        // 收起、藏起来的 tab 没有大小，不算头尾：不管它的矩形摆在哪，放得下时都不滚。
+        let mut hidden = row();
+        let last = hidden.tabs.len() - 1;
+        let far = hidden.area.x + hidden.area.w + 1000.0;
+        hidden.tabs[last].tab = Rect::new(far, 0.0, 0.0, H);
+        let hi = hidden.area.x + hidden.area.w;
+        assert_eq!(edge_speed(&hidden, hi - 1.0, 16.0), 0.0, "a folded tab");
+        hidden.tabs[last].tab = Rect::new(-1000.0, 0.0, 0.0, H);
+        assert_eq!(edge_speed(&hidden, 1.0, 16.0), 0.0);
         // 竖排：头部里往前滚；滚到头、滚到底时那一头不滚（不再要帧）。
         let side = Rect::new(0.0, 0.0, 220.0, 300.0);
         let col = tabbar::layout_vertical(side, H, 0.0, 30, 100.0);

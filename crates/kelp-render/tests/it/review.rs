@@ -342,10 +342,12 @@ fn ui_glyph_without_room_is_retried() {
     assert!(ink(&img) > 20, "UI 文字缺字");
 }
 
-/// #8：不再画的 UiList 要释放 GPU 缓存
+/// #8：不再画的 UiList 要释放 GPU 缓存。列表留着不 drop（drop 的下一帧就清，见 chrome_layer.rs 的
+/// `dropped_lists_free_their_cache_on_the_next_frame`），这里测的是老化
 #[test]
 fn unused_ui_caches_are_released() {
     let mut r = renderer_with(GlyphConfig::default());
+    let mut idle = Vec::new();
     for _ in 0..10 {
         let mut ui = UiList::new(r.text_measurer());
         ui.icon(
@@ -356,6 +358,7 @@ fn unused_ui_caches_are_released() {
         let mut f = r.begin_frame();
         f.ui(&mut ui);
         f.present();
+        idle.push(ui);
     }
     assert_eq!(r.ui_cache_len(), 10);
     let mut keep = UiList::new(r.text_measurer());

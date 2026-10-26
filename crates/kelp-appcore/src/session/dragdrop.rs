@@ -56,6 +56,8 @@ pub(super) enum DropMark {
     Gap(usize),
     /// 分进这个 pane 的一边，或者和它换位置：画出松手后要占的地方。
     Pane(PaneId, Zone),
+    /// 分组的侧栏上：组里让出的空位，或者高亮的收起的组标题（[`WindowState::grouped_opening`]）。
+    Group(crate::group_drag::Drop),
 }
 
 /// 松手会落在哪（[`Session::drop_hover`]）。
@@ -67,6 +69,8 @@ pub enum DropAt {
     Slot(usize),
     /// 分进这个 pane 的一边，或者和它换位置（[`crate::drop_zone`]）。
     Pane(PaneId, Zone),
+    /// 分组的侧栏上：放进这个组，插在落点（§6）。和 `Slot` 一样藏起拖动图像。
+    Group(crate::group_drag::Drop),
 }
 
 /// 在 pane 顶边的控件上按下了左键（[`crate::pane_handle`]）。按在抓手上：按下就开始画缩略图，拖过
@@ -105,7 +109,7 @@ impl Session {
         let target = self.drop_at(win, at, item);
         let ws = self.windows.get_mut(win)?;
         let hint = target.map(|(_, mark)| DropHint { at, mark });
-        let follows = matches!(target, Some((DropAt::Slot(_), _)));
+        let follows = matches!(target, Some((DropAt::Slot(_) | DropAt::Group(_), _)));
         let changed = ws.drop_hint.map(|h| h.mark) != hint.map(|h| h.mark)
             || (follows && ws.drop_hint.map(|h| h.at) != Some(at));
         ws.drop_hint = hint;
@@ -116,7 +120,8 @@ impl Session {
     }
 
     /// 指针在 `at`（逻辑 pt）时松手会落在哪（kelp.h 的 kelp_window_drop_hover）：
-    /// - tab 条上：指针在哪一格就让出哪一格，tab 和 pane 都收。
+    /// - tab 条上：指针在哪一格就让出哪一格，tab 和 pane 都收。分组的侧栏上按组找落点
+    ///   （[`WindowState::group_drop_at`]）。
     /// - 别的地方落在活动 tab 的 pane 上，分隔线、留白、标题栏上取最近的 pane（用户定的 N2）。
     ///   活动 tab 放大着时不收（N1）。
     ///   - tab：按最近的边分（没有中间区）。源窗口只有这一个 tab 时显示的就是它自己，不收。
@@ -127,9 +132,14 @@ impl Session {
     fn drop_at(&self, win: WindowId, at: (f32, f32), item: Dragged) -> Option<(DropAt, DropMark)> {
         let ws = self.windows.get(win)?;
         let w = ws.view.as_ref()?;
-        // 分组的侧栏不收（[`WindowState::grouped`]）。
-        if ws.grouped() && chrome::contains(w.chrome.tab_strip, at.0, at.1) {
-            return None;
+        if ws.grouped() {
+            if let Some(drop) = ws.group_drop_at(w, self.torn_tab(ws), at) {
+                return Some((DropAt::Group(drop), DropMark::Group(drop)));
+            }
+            // 侧栏折叠着：tab 栏看不见，不收。
+            if chrome::contains(w.chrome.tab_strip, at.0, at.1) {
+                return None;
+            }
         }
         // 有空位时的排法：格子数不随空位的位置变（[`crate::tabdrag::gap_at`]）。
         let opening = ws.opening(self.torn_tab(ws), Some(0));
@@ -163,7 +173,8 @@ impl Session {
     /// 拖动会话在 `win` 上松手（`kelp_window_drop_perform`），`pos` 是物理像素：按松手的位置做
     /// [`Session::drop_hover`] 说的那件事，返回收没收。
     /// - tab 条上：tab 挪到那一格（[`Session::tab_move_to_window`]），pane 拆成那一格的新 tab
-    ///   （[`Session::pane_move_to_tab`]）；
+    ///   （[`Session::pane_move_to_tab`]）；分组的侧栏上先放进来，再挪到落点那个组里
+    ///   （[`Session::drop_in_group`]）；
     /// - tab 落在 pane 上：整棵分屏树分进那一边（[`Session::graft_tab`]）；
     /// - pane 落在 pane 上：分到那一边或者换位置（[`Session::rearrange_pane`]）。
     pub fn drop_perform(&mut self, win: WindowId, pos: (f64, f64), kind: DropKind) -> bool {
@@ -184,6 +195,26 @@ impl Session {
             }
             (Dragged::Pane(pane), DropAt::Slot(index)) => {
                 self.pane_move_to_tab(win, pane, index);
+                true
+            }
+            (item, DropAt::Group(drop)) => {
+                let end = self.windows.get(win).map_or(0, |ws| ws.tabs.len());
+                let tab = match item {
+                    // 拖回自己的窗口时不先挪到最后，组里的位置由 drop_in_group 定。
+                    Dragged::Tab(tab) => {
+                        if self.windows.of_tab(tab) != Some(win) {
+                            self.tab_move_to_window(win, tab, end);
+                        }
+                        Some(tab)
+                    }
+                    Dragged::Pane(pane) => {
+                        self.pane_move_to_tab(win, pane, end);
+                        self.panes.tab_of(pane)
+                    }
+                };
+                if let Some(tab) = tab {
+                    self.drop_in_group(win, tab, drop);
+                }
                 true
             }
             (Dragged::Tab(tab), DropAt::Pane(target, Zone::Edge(dir))) => {
@@ -640,23 +671,29 @@ impl Session {
         let count = ws.tabs.len();
         let reordering = ws.dragged_tab().is_some();
         // 拖放经过时按有空位的格子数算，最后那个空位也滚得出来。
-        let slots = if reordering {
-            count
-        } else {
-            ws.opening(torn, Some(0)).slots()
-        };
-        // 分组的侧栏按行滚；系统拖动经过时不收（[`WindowState::grouped`]），不用滚。
-        let grouped = ws.grouped();
+        let opening = ws.opening(torn, Some(0));
+        let slots = if reordering { count } else { opening.slots() };
         let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
-        let rows = sidebar_rows(w, tabs);
+        // 分组的侧栏按行滚。拖放经过时拖出去的 tab 不算一行，空位算一行（下标 `count`，
+        // 只算总高，和它在哪个组里无关）。
+        let rows = sidebar_rows(w, tabs).map(|mut rows| {
+            if !reordering {
+                rows.retain(|&r| Some(r) != opening.out.map(tabbar::Row::Tab));
+                rows.push(tabbar::Row::Tab(count));
+            }
+            rows
+        });
+        let slots = if reordering || rows.is_none() {
+            slots
+        } else {
+            count + 1
+        };
         let scroll = tab_scroll(w, tabs);
         let layout = tabbar::layout_for_rows(&w.chrome, rows.as_deref(), slots, scroll);
-        let speed = at
-            .filter(|_| reordering || !grouped)
-            .map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
+        let speed = at.map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {
             ws.edge_scroll = None;
             return;
