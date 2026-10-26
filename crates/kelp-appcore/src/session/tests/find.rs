@@ -242,21 +242,26 @@ fn a_pane_without_search_hides_the_find_bar() {
     assert!(commands::available(Action::Find, &state));
 }
 
-/// 查找栏的区域：被查 pane 的矩形；两个以上 pane 时顶边让出控件的 24 pt。布局变了只报区域。
+/// 查找栏的区域：被查 pane 的矩形；两个以上 pane、或者放大着时顶边让出控件的 24 pt。打开时和
+/// FIND_SHOW 在同一次派发里报，之后变了才报；布局变了只报区域。
 #[test]
 #[cfg(target_os = "macos")]
 fn the_find_frame_follows_the_pane_and_clears_its_handle() {
     let (mut h, wakes, tab) = needles(1);
     let mut bar = Bar::default();
     h.app.perform(WIN, Action::Find);
-    h.app.tick(Instant::now());
     take_bar(&mut h.app, &mut bar);
     let whole = h
         .app
         .active_layout(WIN)
         .rect_of(h.app.panes.focused_id(tab).unwrap())
         .unwrap();
-    assert_eq!(bar.frames, [whole]);
+    assert_eq!(bar.frames, [whole], "with FIND_SHOW, before any tick");
+    assert_eq!(bar.statuses.len(), 1);
+    h.app.tick(Instant::now());
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    assert_eq!(bar.frames.len(), 1, "only when it changes");
 
     // 分出一个能搜的 pane：换了被查的 pane，区域重报、让出 24 pt，不重发 FIND_SHOW。
     let b = split_vt(&mut h.app, tab, "echo needle; echo needle; exec sleep 30");
@@ -275,6 +280,68 @@ fn the_find_frame_follows_the_pane_and_clears_its_handle() {
     );
     assert_eq!(bar.shows.len(), 1);
     assert_eq!(ws(&h.app).find.pane, Some(b));
+
+    // 放大 b：只看得到它一个，控件还在，照样让出 24 pt。
+    h.app.perform(WIN, Action::ZoomPane);
+    h.app.tick(Instant::now());
+    take_bar(&mut h.app, &mut bar);
+    let full = h.app.active_layout(WIN).rect_of(b).unwrap();
+    assert_eq!(full.w, whole.w);
+    assert_eq!(
+        bar.frames.last(),
+        Some(&Rect::new(full.x, full.y + 24.0, full.w, full.h - 24.0))
+    );
+}
+
+/// 查找栏关着时，kelp_window_find_step 和 find_bar_rect 都丢掉（kelp.h）：不跳、不记区域，下次
+/// 打开时第一次进度不带 STEPPED。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_closed_find_bar_drops_steps_and_rects() {
+    let (mut h, wakes, _) = needles(2);
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "two needles", settled(2));
+    h.app.find_close(WIN);
+    h.app.find_step(WIN, false);
+    h.app
+        .find_bar_rect(WIN, Some(Rect::new(10.0, 10.0, 100.0, 30.0)));
+    assert_eq!(ws(&h.app).find_bar, None);
+    take_bar(&mut h.app, &mut bar);
+    let seen = bar.statuses.len();
+    h.app.perform(WIN, Action::Find);
+    pump(&mut h, &wakes, &mut bar, "two needles again", settled(2));
+    assert!(
+        bar.statuses[seen..].iter().all(|s| !s.stepped),
+        "{:?}",
+        &bar.statuses[seen..]
+    );
+}
+
+/// 切到别的 tab：在新的活动 pane 上用同一个查询串重查；切回来再重查。
+#[test]
+#[cfg(target_os = "macos")]
+fn switching_tabs_refinds_in_the_new_tab() {
+    let (mut h, wakes, tab) = needles(3);
+    let a = h.app.panes.focused_id(tab).unwrap();
+    let mut bar = Bar::default();
+    h.app.perform(WIN, Action::Find);
+    h.app.find_query(WIN, "needle", false);
+    pump(&mut h, &wakes, &mut bar, "three needles", settled(3));
+    let other = open_vt_tab(&mut h.app, "echo needle; exec sleep 30");
+    let b = h.app.panes.focused_id(other).unwrap();
+    pump(
+        &mut h,
+        &wakes,
+        &mut bar,
+        "one needle in the new tab",
+        settled(1),
+    );
+    assert_eq!(ws(&h.app).find.pane, Some(b));
+    h.app.perform(WIN, Action::PrevTab);
+    pump(&mut h, &wakes, &mut bar, "three needles again", settled(3));
+    assert_eq!(ws(&h.app).find.pane, Some(a));
 }
 
 /// tail -f 那样一直有输出：每次唤醒最多重扫一次，没有任务在飞时才起；扫到的数跟着涨。
@@ -381,7 +448,13 @@ fn highlights_follow_the_searched_pane() {
     let size = |app: &Session, id| app.panes.get(id).unwrap().size();
     assert_eq!(size(&h.app, a), size(&h.app, b));
     h.app.panes.tree_mut(tab).unwrap().focus(a);
-    pump(&mut h, &wakes, &mut bar, "three needles in a again", settled(3));
+    pump(
+        &mut h,
+        &wakes,
+        &mut bar,
+        "three needles in a again",
+        settled(3),
+    );
     h.app.render(WIN);
     assert_eq!(drawn(&h.app, b), 0);
     assert!(drawn(&h.app, a) > 0);
