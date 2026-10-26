@@ -100,7 +100,8 @@ impl Timing {
     }
 
     /// 等 GPU 做完，读出 pass 用的毫秒数。
-    pub(crate) fn read(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f64> {
+    pub(crate) fn read(&mut self, ctx: &crate::GpuContext) -> Option<f64> {
+        let (device, queue) = (&ctx.device, &ctx.queue);
         if !std::mem::take(&mut self.pending) {
             return None;
         }
@@ -114,7 +115,7 @@ impl Timing {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.resolve_query_set(&self.query, 0..2, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, 16);
-        queue.submit([encoder.finish()]);
+        ctx.submit([encoder.finish()]);
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         wait().ok()?;

@@ -23,7 +23,7 @@ const HIT_HEIGHT: f32 = 24.0;
 /// 右上角的按钮：一个胶囊里两格，每格这么宽，胶囊离 pane 右边 [`TOP`]。图标和 tab 上的 × 一样大。
 const BUTTON: f32 = 20.0;
 const ICON: f32 = 8.0;
-/// 指针离顶边多近时显示（照 Ghostty 1.3.1：靠近才出现）。往上多算 [`ABOVE`]：指针在分隔线上
+/// 指针离顶边多近时显示：只在靠近时出现，平时不挡第一行字。往上多算 [`ABOVE`]：指针在分隔线上
 /// 靠近这个 pane 时也显示。
 const SHOW_WITHIN: f32 = 24.0;
 const ABOVE: f32 = 3.0;

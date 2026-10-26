@@ -670,6 +670,49 @@ fn zoom_icons_point_out_and_in_at_1x_and_2x() {
     }
 }
 
+/// 还原的两个箭头尖都在中心旁边，中间要留一段空（尖离中心至少一个线宽，`max(k * 0.25, sw)`）：
+/// 墨迹按 8 邻接分成两块，一个箭头一块。1x 时线宽比 k / 4 宽，最容易粘在一起
+#[test]
+fn collapse_arrow_tips_do_not_touch_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Collapse]);
+        let bg = RenderConfig::default().theme.ui.tab_bar_bg;
+        let [x0, y0, iw, ih] = rects[0];
+        let inked = |x: usize, y: usize| {
+            let i = ((y0 + y) * w + x0 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+                .iter()
+                .zip([bg.r, bg.g, bg.b])
+                .any(|(a, b)| a.abs_diff(b) > 24)
+        };
+        let mut seen = vec![false; iw * ih];
+        let mut pieces = 0;
+        for start in 0..iw * ih {
+            if seen[start] || !inked(start % iw, start / iw) {
+                continue;
+            }
+            pieces += 1;
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(i) = stack.pop() {
+                let (x, y) = ((i % iw) as isize, (i / iw) as isize);
+                for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= iw as isize || ny >= ih as isize {
+                        continue;
+                    }
+                    let j = ny as usize * iw + nx as usize;
+                    if !seen[j] && inked(nx as usize, ny as usize) {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        assert_eq!(pieces, 2, "{scale}x 还原的墨迹分成 {pieces} 块");
+    }
+}
+
 fn save_sized(name: &str, w: usize, img: &[u8]) {
     let Some(dir) = std::env::var_os("KELP_SCREENSHOT_DIR") else {
         return;

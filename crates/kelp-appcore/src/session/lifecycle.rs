@@ -37,7 +37,7 @@ impl Session {
         let main_tx = self.main_tx.clone();
         let gpu_ctx = GpuContext::new()?;
         // SAFETY: 调用方保证 target 活得比 Session 久。
-        let renderer = unsafe {
+        let mut renderer = unsafe {
             Renderer::new_unsafe(
                 gpu_ctx.clone(),
                 target,
@@ -49,6 +49,10 @@ impl Session {
                 }),
             )
         }?;
+        // tab 栏和侧栏单独一层（kelp-render.md §7.8）。加不上时照旧画在网格层里。
+        if let Err(e) = renderer.add_chrome_layer() {
+            warn!("no separate chrome layer: {e:#}");
+        }
         let sent_background = background_of(&renderer);
         self.effects.push_window(id, window_background(&renderer));
         let mut ws = WindowState::new(id, &self.config, None);
@@ -110,6 +114,10 @@ impl Session {
             #[cfg(target_os = "macos")]
             sheets: Sheets::default(),
             frame_wanted: Cell::new(false),
+            layers_wanted: Cell::new(Layers::default()),
+            chrome_rect: Rect::default(),
+            chrome_drawn: None,
+            painted: [0; 2],
             held: Vec::new(),
             held_since: None,
             held_expired: 0,
