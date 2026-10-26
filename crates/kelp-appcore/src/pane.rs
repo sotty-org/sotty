@@ -59,7 +59,8 @@ impl WakeupGate {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// Debug 手写，见下面。
+#[derive(Clone, Default)]
 pub struct SpawnOptions {
     /// `None` 用用户的登录 shell（macOS 上经 `/usr/bin/login`）。
     pub shell: Option<(String, Vec<String>)>,
@@ -70,6 +71,26 @@ pub struct SpawnOptions {
     pub ptys: pty_io::PtyTracker,
     /// 沿用的对外编号（会话恢复，调用方已经查过格式和有没有被占用）；None 时新生成一个。
     pub pane_id: Option<String>,
+}
+
+// 目录、命令行、环境变量的值可能带用户的路径、密码：环境变量只给名字，其余只给字节数。
+impl std::fmt::Debug for SpawnOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shell = self.shell.as_ref().map(|(program, args)| {
+            (
+                program.len(),
+                args.iter().map(String::len).collect::<Vec<_>>(),
+            )
+        });
+        let env: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("SpawnOptions")
+            .field("shell_bytes", &shell)
+            .field("cwd_bytes", &self.cwd.as_ref().map(|d| d.as_os_str().len()))
+            .field("env_names", &env)
+            .field("ptys", &self.ptys)
+            .field("pane_id", &self.pane_id)
+            .finish()
+    }
 }
 
 pub struct Pane {
@@ -1128,6 +1149,29 @@ mod tests {
         assert_eq!(env["TERM"], "xterm-256color");
         assert_eq!(env["KELP_PANE_ID"], "pane");
         assert_eq!(env["KELP_TOKEN"], "token");
+    }
+
+    #[test]
+    fn spawn_options_debug_leaves_out_values() {
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), "echo hunter2".into()])),
+            cwd: Some(PathBuf::from("/Users/me/secret")),
+            env: vec![("API_KEY".into(), "sk-abcdef".into())],
+            pane_id: Some("pane-1".into()),
+            ..Default::default()
+        };
+        let shown = format!("{options:?}");
+        for raw in ["hunter2", "secret", "sk-abcdef", "/bin/sh"] {
+            assert!(!shown.contains(raw), "{raw} leaked: {shown}");
+        }
+        for want in [
+            "shell_bytes: Some((7, [2, 12]))",
+            "cwd_bytes: Some(16)",
+            "env_names: [\"API_KEY\"]",
+            "pane-1",
+        ] {
+            assert!(shown.contains(want), "{want} missing: {shown}");
+        }
     }
 
     use std::sync::mpsc::{self, Receiver, Sender};

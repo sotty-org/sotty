@@ -2534,3 +2534,54 @@ fn a_pane_moved_to_another_window_relays_both_and_hands_focus_over() {
     assert_eq!(focus(&a), [false]);
     assert_eq!(focus(&b), [true]);
 }
+
+/// 兜底日志里的事件只有种类和字节数：标题、目录、通知、剪贴板可能带路径、命令行、密码。
+#[test]
+fn logged_events_leave_out_the_text() {
+    use crate::session::events::LoggedEvent;
+    use kelp_core::NotifySource;
+
+    let raw = "ssh me@secret-host ~/private";
+    let n = raw.len();
+    let cases = [
+        (TermEvent::Title(raw.into()), format!("Title(<{n} bytes>)")),
+        (
+            TermEvent::IconTitle(raw.into()),
+            format!("IconTitle(<{n} bytes>)"),
+        ),
+        (TermEvent::Cwd(raw.into()), format!("Cwd(<{n} bytes>)")),
+        (
+            TermEvent::Notify {
+                title: Some(raw.into()),
+                body: raw.into(),
+                source: NotifySource::Osc9,
+            },
+            format!("Notify {{ title_bytes: Some({n}), body_bytes: {n}, source: Osc9 }}"),
+        ),
+        (
+            TermEvent::ClipboardStore {
+                kind: ClipboardKind::Clipboard,
+                data: raw.as_bytes().to_vec(),
+            },
+            format!("ClipboardStore {{ kind: Clipboard, bytes: {n} }}"),
+        ),
+        (
+            TermEvent::ProgramStatus(kelp_core::StatusChange::Set(kelp_core::ProgramStatus {
+                id: String::new(),
+                state: kelp_core::AgentState::Working,
+                kind: None,
+                progress: None,
+                app: None,
+                title: Some(raw.into()),
+                msg: Some(raw.into()),
+            })),
+            format!("title_bytes: Some({n}), msg_bytes: Some({n})"),
+        ),
+        (TermEvent::Bell, "Bell".to_owned()),
+    ];
+    for (event, want) in cases {
+        let shown = format!("{:?}", LoggedEvent(&event));
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains(&want), "{want} missing: {shown}");
+    }
+}

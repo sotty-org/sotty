@@ -1,5 +1,47 @@
 use super::*;
 
+/// 写日志用的 [`TermEvent`]：标题、目录、通知、剪贴板只给字节数（可能带路径、命令行、密码）。
+/// 每种都列出来，内核加了带文字的事件，这里不改就编译不过。
+pub(super) struct LoggedEvent<'a>(pub(super) &'a TermEvent);
+
+impl std::fmt::Debug for LoggedEvent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            TermEvent::Title(text) => write!(f, "Title(<{} bytes>)", text.len()),
+            TermEvent::IconTitle(text) => write!(f, "IconTitle(<{} bytes>)", text.len()),
+            TermEvent::Cwd(path) => write!(f, "Cwd(<{} bytes>)", path.len()),
+            // ProgramStatus 的 Debug 本身就不带 title、msg 原文。
+            TermEvent::ProgramStatus(change) => {
+                f.debug_tuple("ProgramStatus").field(change).finish()
+            }
+            TermEvent::Notify {
+                title,
+                body,
+                source,
+            } => f
+                .debug_struct("Notify")
+                .field("title_bytes", &title.as_ref().map(String::len))
+                .field("body_bytes", &body.len())
+                .field("source", source)
+                .finish(),
+            TermEvent::ClipboardStore { kind, data } => f
+                .debug_struct("ClipboardStore")
+                .field("kind", kind)
+                .field("bytes", &data.len())
+                .finish(),
+            TermEvent::Damage
+            | TermEvent::Bell
+            | TermEvent::Progress(_)
+            | TermEvent::ClipboardLoad { .. }
+            | TermEvent::PromptStart
+            | TermEvent::CommandStart
+            | TermEvent::CommandFinished { .. }
+            | TermEvent::CursorShapeChanged
+            | TermEvent::MouseModeChanged => self.0.fmt(f),
+        }
+    }
+}
+
 impl Session {
     pub(super) fn handle_core_events(&mut self, id: PaneId, events: Vec<TermEvent>) {
         for event in events {
@@ -45,7 +87,7 @@ impl Session {
                     self.title_activity(id);
                 }
                 TermEvent::Cwd(_) => self.pane_cwd_reported(id),
-                other => debug!("{id:?}: {other:?}"),
+                other => debug!("{id:?}: {:?}", LoggedEvent(&other)),
             }
         }
     }

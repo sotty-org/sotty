@@ -44,8 +44,9 @@ pub enum BlockedKind {
     Auth,
 }
 
-/// OSC 7501 的一条记录。`msg` 和 `title` 已经做过 base64 解码和安全过滤。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// OSC 7501 的一条记录。`msg` 和 `title` 已经做过 base64 解码和安全过滤。Debug 手写，
+/// 见下面。
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProgramStatus {
     /// 记录路径，例如 `""`（根）或 `"task/3"`，最多 8 层。
     pub id: String,
@@ -56,6 +57,21 @@ pub struct ProgramStatus {
     pub app: Option<String>,
     pub title: Option<String>,
     pub msg: Option<String>,
+}
+
+// title、msg 是程序写的，可能带路径、命令行：只给字节数。
+impl std::fmt::Debug for ProgramStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramStatus")
+            .field("id", &self.id)
+            .field("state", &self.state)
+            .field("kind", &self.kind)
+            .field("progress", &self.progress)
+            .field("app", &self.app)
+            .field("title_bytes", &self.title.as_ref().map(String::len))
+            .field("msg_bytes", &self.msg.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,4 +120,31 @@ pub enum TermEvent {
     CursorShapeChanged,
     /// 鼠标上报模式变了，app 据此切换光标图标、决定鼠标事件交给谁。
     MouseModeChanged,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_status_debug_leaves_out_title_and_msg() {
+        let status = ProgramStatus {
+            id: "task/3".to_owned(),
+            state: AgentState::Blocked,
+            kind: Some(BlockedKind::Permission),
+            progress: Some(40),
+            app: Some("claude-code".to_owned()),
+            title: Some("deploy ~/secret".to_owned()),
+            msg: Some("approve Bash: cat ~/.ssh/id_ed25519".to_owned()),
+        };
+        // 套在事件里打印也一样。
+        let shown = format!("{:?}", TermEvent::ProgramStatus(StatusChange::Set(status)));
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("id_ed25519"), "{shown}");
+        assert!(shown.contains("title_bytes: Some(15)"), "{shown}");
+        assert!(shown.contains("msg_bytes: Some(35)"), "{shown}");
+        for kept in ["task/3", "Blocked", "Permission", "Some(40)", "claude-code"] {
+            assert!(shown.contains(kept), "{kept} missing: {shown}");
+        }
+    }
 }
