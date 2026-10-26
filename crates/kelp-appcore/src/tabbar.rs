@@ -55,6 +55,12 @@ pub const TITLE_PT: f32 = 12.0;
 pub const ROW_HEIGHT: f32 = 30.0;
 /// 侧栏分组时组标题那一行的高度（`docs/design/sidebar-groups.md`）。
 pub const HEADER_HEIGHT: f32 = 24.0;
+/// 组标题的字号，比 tab 标题小一号。
+const HEADER_PT: f32 = 11.0;
+/// 组标题里折叠箭头、手、标题之间的距离。
+const HEADER_GAP: f32 = 4.0;
+/// 组标题的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
+const COUNT_INSET: f32 = 2.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
 const SIDE_INSET: f32 = 6.0;
 /// tab 底色和落脚点虚线框的圆角。
@@ -968,6 +974,10 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     let order = (0..count)
         .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden && shown(i))
         .chain(model.dragging.filter(|&i| i < count));
+    for (g, (header, &rect)) in model.groups.iter().zip(&layout.headers).enumerate() {
+        let hovered = model.hovered == Some(Hit::Header(g));
+        draw_header(ui, layout, header, rect, hovered, colors);
+    }
     let dim = faded(colors);
     let base = colors;
     for i in order {
@@ -1105,17 +1115,91 @@ fn draw_tab(
             SLOT - 8.0,
         );
         ui.icon(inner, Icon::Close, colors.text_dim);
-    } else {
-        let icon = rects.status_icon();
-        match item.status {
-            Some(TabStatus::Working) => ui.animated().icon(icon, Icon::Spinner, colors.text_dim),
-            Some(TabStatus::Blocked(_)) => ui.icon(icon, Icon::Dot, colors.status_blocked),
-            Some(TabStatus::Done) => ui.icon(icon, Icon::Dot, colors.status_done),
-            Some(TabStatus::DoneSeen) => ui.icon(icon, Icon::Check, colors.text_dim),
-            Some(TabStatus::Error) => ui.icon(icon, Icon::Warning, colors.status_error),
-            None => {}
-        }
+    } else if let Some(status) = item.status {
+        draw_status(ui, rects.status_icon(), status, colors);
     }
+    ui.pop_clip();
+}
+
+/// 状态图标：tab 右边那一格，收起的组标题也用。
+fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors) {
+    match status {
+        TabStatus::Working => ui.animated().icon(icon, Icon::Spinner, colors.text_dim),
+        TabStatus::Blocked(_) => ui.icon(icon, Icon::Dot, colors.status_blocked),
+        TabStatus::Done => ui.icon(icon, Icon::Dot, colors.status_done),
+        TabStatus::DoneSeen => ui.icon(icon, Icon::Check, colors.text_dim),
+        TabStatus::Error => ui.icon(icon, Icon::Warning, colors.status_error),
+    }
+}
+
+/// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
+/// Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
+/// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点。
+fn draw_header(
+    ui: &mut UiList,
+    layout: &Layout,
+    header: &GroupHeader,
+    r: Rect,
+    hovered: bool,
+    colors: &UiColors,
+) {
+    ui.push_clip(r);
+    if hovered {
+        ui.rect(
+            tab_background(layout, r),
+            RectStyle {
+                fill: Some(colors.tab_hover_bg),
+                border: None,
+                radius: TAB_RADIUS,
+            },
+        );
+    }
+    // 和 tab 用同一套格子：箭头对齐 tab 标题的开头，状态对齐 tab 的状态图标。
+    let rects = tab_rects(r);
+    let icon_at = |x: f32| Rect::new(x, r.y + (r.h - ICON) / 2.0, ICON, ICON);
+    let mut x = rects.title.x;
+    let chevron = if header.collapsed {
+        Icon::ChevronRight
+    } else {
+        Icon::Chevron
+    };
+    ui.icon(icon_at(x), chevron, colors.text_dim);
+    x += ICON + HEADER_GAP;
+    if header.attention {
+        ui.icon(icon_at(x), Icon::Hand, colors.text_dim);
+        x += ICON + HEADER_GAP;
+    }
+    if let Some(status) = header.status {
+        draw_status(ui, rects.status_icon(), status, colors);
+    }
+
+    let style = |weight| TextStyle {
+        font: UiFont::System,
+        size_pt: HEADER_PT,
+        weight,
+        color: colors.text_dim,
+    };
+    let baseline = text_baseline(r, HEADER_PT);
+    let count = header.count.to_string();
+    let count_style = style(Weight::Regular);
+    let whole = TextLayout {
+        max_width: None,
+        overflow: Overflow::Clip,
+    };
+    let count_x = rects.slot.x - COUNT_INSET - ui.measure(&count, &count_style, whole).width;
+    ui.text([count_x, baseline], &count, &count_style, whole);
+    let title = Rect::new(x, r.y, (count_x - GAP - x).max(0.0), r.h);
+    ui.push_clip(title);
+    ui.text(
+        [title.x, baseline],
+        &header.title,
+        &style(Weight::Semibold),
+        TextLayout {
+            max_width: Some(title.w),
+            overflow: Overflow::Ellipsis,
+        },
+    );
+    ui.pop_clip();
     ui.pop_clip();
 }
 
@@ -1196,7 +1280,12 @@ fn dashes(len: f32) -> Vec<(f32, f32)> {
 
 /// 文字基线大致在垂直居中偏下，不依赖 measure_text 的 ascent。
 fn baseline(r: Rect) -> f32 {
-    r.y + r.h / 2.0 + TITLE_PT * 0.36
+    text_baseline(r, TITLE_PT)
+}
+
+/// 同 [`baseline`]，字号是 `pt`。
+fn text_baseline(r: Rect, pt: f32) -> f32 {
+    r.y + r.h / 2.0 + pt * 0.36
 }
 
 #[cfg(test)]
@@ -2169,6 +2258,217 @@ mod tests {
             !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
         );
+    }
+
+    /// 离屏画分组的侧栏，看组标题：折叠箭头分展开和收起，Needs Attention 多一只手、标题往后挪，
+    /// 个数靠右对齐，收起的组画最急的状态，悬停有底色，长标题截在个数前面。
+    #[test]
+    fn group_headers_render_offscreen() {
+        crate::test_util::with_deadline(
+            "group_headers_render_offscreen_body",
+            crate::test_util::GPU_DEADLINE,
+            group_headers_render_offscreen_body,
+        );
+    }
+
+    fn group_headers_render_offscreen_body() {
+        use std::sync::Arc;
+
+        use Row::{Header, Tab};
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 300.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let header = |title: &str, count, collapsed, attention, status| GroupHeader {
+            title: title.into(),
+            count,
+            collapsed,
+            attention,
+            status,
+        };
+        let long = "W".repeat(40);
+        let groups = vec![
+            header("Working", 1, false, true, None),
+            header("Working", 12, true, false, Some(TabStatus::Blocked(None))),
+            header(&long, 3, true, false, None),
+            header("Working", 1, false, false, None),
+        ];
+        let model = TabBarModel {
+            tabs: (0..4)
+                .map(|i| TabItem {
+                    title: format!("tab {i}"),
+                    status: None,
+                    exited: false,
+                    bypass: false,
+                })
+                .collect(),
+            active: 0,
+            hovered: Some(Hit::Header(2)),
+            dragging: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups,
+        };
+        let c = chrome(TabPlacement::Left, w, h);
+        let rows = [Header(0), Tab(0), Header(1), Header(2), Header(3)];
+        let l = layout_for_rows(&c, Some(&rows), model.tabs.len(), 0.0);
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let mut ui = UiList::new(renderer.text_measurer());
+        build(&mut ui, &model, &l, &colors);
+
+        let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+        for _ in 0..200 {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut ui);
+            outcome = frame.present();
+            if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+
+        let (pw, _, px) = renderer.read_offscreen().unwrap();
+        let at = |x: u32, y: u32| {
+            let i = ((y * pw + x) * 4) as usize;
+            Rgba::rgb(px[i], px[i + 1], px[i + 2])
+        };
+        // `r`（逻辑 pt）里的物理像素，按列从左到右。
+        let pixels = |r: Rect| {
+            let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+            let (cw, ch) = ((r.w * scale) as u32, (r.h * scale) as u32);
+            (x0..x0 + cw)
+                .flat_map(move |x| (y0..y0 + ch).map(move |y| (x, y)))
+                .map(|(x, y)| (x, at(x, y)))
+                .collect::<Vec<_>>()
+        };
+        let bg = colors.tab_bar_bg;
+        let inked = |r: Rect| pixels(r).iter().filter(|(_, c)| *c != bg).count();
+        // 最右边一列有墨迹（不是 `under` 这个底色）的 x（逻辑 pt）。
+        let right_ink = |r: Rect, under: Rgba| {
+            let x = pixels(r)
+                .iter()
+                .filter(|(_, c)| *c != under)
+                .map(|(x, _)| *x)
+                .max();
+            x.map(|x| (x + 1) as f32 / scale)
+        };
+        let row = |g: usize| tab_rects(l.headers[g]);
+        let icon_at = |g: usize, x: f32| {
+            let r = l.headers[g];
+            Rect::new(x, r.y + (r.h - ICON) / 2.0, ICON, ICON)
+        };
+        let chevron = |g: usize| icon_at(g, row(g).title.x);
+        let hand = |g: usize| icon_at(g, row(g).title.x + ICON + HEADER_GAP);
+
+        // 箭头：都画了，展开和收起的不一样。
+        for g in 0..4 {
+            assert!(inked(chevron(g)) > 10, "group {g}: no chevron");
+        }
+        assert_eq!(pixels(chevron(0)), pixels(chevron(3)));
+        assert_ne!(
+            pixels(chevron(0)),
+            pixels(chevron(1)),
+            "collapsed looks expanded"
+        );
+
+        // 手：画在箭头后面，同一个标题往后挪一个图标加间距。
+        assert!(inked(hand(0)) > 10, "no hand");
+        assert_ne!(
+            pixels(hand(0)),
+            pixels(hand(3)),
+            "the hand looks like the title"
+        );
+        let title_end = |g: usize| {
+            let r = row(g).title;
+            right_ink(Rect::new(r.x, r.y, r.w - 30.0, r.h), bg).unwrap()
+        };
+        let shift = title_end(0) - title_end(3);
+        assert!(
+            (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
+            "the title moved {shift} pt"
+        );
+
+        // 个数靠右：一位数和两位数的右边对齐，墨迹离右边那一格 1.5–4 pt（不贴着状态图标）。
+        let count_end = |g: usize| {
+            let s = row(g).slot;
+            let under = if g == 2 { colors.tab_hover_bg } else { bg };
+            right_ink(Rect::new(s.x - 30.0, s.y, 30.0, s.h), under).unwrap()
+        };
+        for g in 0..4 {
+            let end = count_end(g);
+            let room = row(g).slot.x - end;
+            assert!(
+                (1.5..=4.0).contains(&room),
+                "group {g}: count ends at {end}"
+            );
+        }
+
+        // 收起的组在右边那一格画最急的状态；展开的不画。
+        let s = row(1).status_icon();
+        assert_eq!(
+            at(
+                ((s.x + s.w / 2.0) * scale) as u32,
+                ((s.y + s.h / 2.0) * scale) as u32
+            ),
+            colors.status_blocked
+        );
+        assert_eq!(inked(row(0).slot), 0, "expanded groups show no status");
+        assert_eq!(inked(row(3).slot), 0);
+
+        // 悬停的组有底色，别的没有。看底色里、文字下面的一点。
+        let below_text = |g: usize| {
+            let b = tab_background(&l, l.headers[g]);
+            (
+                ((b.x + 3.0) * scale) as u32,
+                ((b.y + b.h - 2.0) * scale) as u32,
+            )
+        };
+        let (x, y) = below_text(2);
+        assert_eq!(at(x, y), colors.tab_hover_bg);
+        let (x, y) = below_text(3);
+        assert_eq!(at(x, y), bg);
+
+        // 长标题截在个数前面，中间留着 GAP 那条缝。
+        let s = row(2).slot;
+        let count_w = renderer
+            .text_measurer()
+            .measure(
+                "3",
+                &TextStyle {
+                    font: UiFont::System,
+                    size_pt: HEADER_PT,
+                    weight: Weight::Regular,
+                    color: colors.text_dim,
+                },
+                TextLayout {
+                    max_width: None,
+                    overflow: Overflow::Clip,
+                },
+            )
+            .width;
+        let count_x = s.x - COUNT_INSET - count_w;
+        let gap = Rect::new(count_x - GAP, s.y, GAP, s.h);
+        let hover_bg = colors.tab_hover_bg;
+        let ink_on_hover = pixels(gap).iter().filter(|(_, c)| *c != hover_bg).count();
+        assert_eq!(ink_on_hover, 0, "the title runs into the count");
+        let end = Rect::new(count_x - GAP - 12.0, s.y, 12.0, s.h);
+        let title_ink = pixels(end).iter().filter(|(_, c)| *c != hover_bg).count();
+        assert!(title_ink > 10, "the title stops short of the count");
     }
 
     /// 落脚点的虚线框用 text_dim：每个自带主题在聚焦和失焦的 chrome 底色上都要看得清。
