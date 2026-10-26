@@ -24,13 +24,23 @@ impl Session {
             .clone()
     }
 
-    /// `win` 现在要存的内容（kelp.h 的 `kelp_window_restorable_state`）。restore 是 never、窗口
-    /// 里没有 tab 时是 None。每个 pane 查一次工作目录（[`Pane::working_dir`]），不拿内核的锁。
+    /// `win` 现在要存的内容（kelp.h 的 `kelp_window_restorable_state`）。restore 是 never、tab 都
+    /// 关了、还没开过 tab 也没交过恢复数据时是 None。还在等恢复（交了数据、tab 还没开出来）时
+    /// 交回交进来的那份，还没开 tab 就退出时上次存的不丢。每个 pane 查一次工作目录
+    /// （[`Pane::working_dir`]），不拿内核的锁。
     pub fn restorable_state(&mut self, win: WindowId) -> Option<String> {
         if self.restore_mode == RestoreMode::Never {
             return None;
         }
         let ws = self.windows.get(win)?;
+        if ws.tabs.is_empty() {
+            // 正在关的窗口不算：关掉最后一个窗口时不再恢复它。
+            return ws
+                .restore
+                .as_ref()
+                .filter(|_| !ws.closing)
+                .map(restore::encode);
+        }
         let ids: Vec<TabId> = ws.tabs.iter().collect();
         let active = ws.tabs.active_index();
         let collapsed = ws

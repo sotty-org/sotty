@@ -321,6 +321,92 @@ fn restored_panes_share_one_limit() {
     );
     h.app.set_titlebar(WindowId(9), TitlebarMetrics::default());
     assert_eq!(h.app.windows.get(WindowId(9)).unwrap().tabs.len(), 1);
+    // 存的是开出来的默认 tab。
+    let tab = h
+        .app
+        .windows
+        .get(WindowId(9))
+        .unwrap()
+        .tabs
+        .active()
+        .unwrap();
+    let live = h.app.panes.focused(tab).unwrap().pane_id.clone();
+    let back = decoded(&mut h.app, WindowId(9));
+    assert_eq!(back.tabs.len(), 1);
+    assert_eq!(panes_of(&back).len(), 1);
+    assert_eq!(panes_of(&back)[0].uid.as_deref(), Some(live.as_str()));
+}
+
+/// 起不来的 tab 不占额度。
+#[test]
+fn tabs_that_do_not_start_use_no_budget() {
+    let mut app = app_with(RestoreMode::System);
+    app.restore_budget = 3;
+    let mut h = started(app);
+    let good = h.app.test_shell.take();
+    h.app.test_shell = Some(("/no/such/shell/for/kelp".into(), Vec::new()));
+    let three = SavedWindow {
+        tabs: vec![tab_of(3)],
+        ..Default::default()
+    };
+    h.attach_unlaid(WIN2, 0);
+    assert!(
+        h.app
+            .restore_window(WIN2, restore::encode(&three).as_bytes())
+    );
+    h.app.set_titlebar(WIN2, TitlebarMetrics::default());
+    assert_eq!(h.app.restore_budget, 3);
+
+    h.app.test_shell = good;
+    h.attach_unlaid(WindowId(9), 0);
+    assert!(
+        h.app
+            .restore_window(WindowId(9), restore::encode(&three).as_bytes())
+    );
+    h.app.set_titlebar(WindowId(9), TitlebarMetrics::default());
+    assert_eq!(panes_of(&decoded(&mut h.app, WindowId(9))).len(), 3);
+    assert_eq!(h.app.restore_budget, 0);
+}
+
+/// 交了恢复数据、tab 还没开出来时，交回交进来的那份（还没开 tab 就退出时上次存的不丢）；开出来
+/// 以后按开出来的 tab 编码。tab 都关了、正在关、没交过数据也没开 tab、never 时什么也不存。
+#[test]
+fn a_window_waiting_to_restore_hands_back_its_state() {
+    let mut a = started(app_with(RestoreMode::System));
+    a.app.split(WIN, SplitDir::Right);
+    let state = a.app.restorable_state(WIN).unwrap();
+    let saved = restore::decode(state.as_bytes()).unwrap();
+
+    let mut h = offscreen(app_with(RestoreMode::System));
+    assert!(h.app.restore_window(WIN, state.as_bytes()));
+    let pending = h.app.restorable_state(WIN).unwrap();
+    assert_eq!(restore::decode(pending.as_bytes()).unwrap(), saved);
+    h.app.set_titlebar(WIN, TitlebarMetrics::default());
+    h.app.start();
+    let opened = decoded(&mut h.app, WIN);
+    let uids = |w: &SavedWindow| -> Vec<Option<String>> {
+        panes_of(w).iter().map(|p| p.uid.clone()).collect()
+    };
+    assert_eq!(uids(&opened), uids(&saved));
+
+    // 没交过数据、还没开 tab。
+    h.attach_unlaid(WIN2, 0);
+    assert_eq!(h.app.restorable_state(WIN2), None);
+    // 交了数据、还没开 tab 就关掉。
+    h.attach_unlaid(WindowId(9), 0);
+    assert!(h.app.restore_window(WindowId(9), state.as_bytes()));
+    assert!(h.app.restorable_state(WindowId(9)).is_some());
+    h.app.close_window(WindowId(9));
+    assert_eq!(h.app.restorable_state(WindowId(9)), None);
+    // tab 都关了。
+    for tab in h.tabs(WIN) {
+        h.app.close_tab(tab);
+    }
+    assert_eq!(h.app.restorable_state(WIN), None);
+
+    let mut never = offscreen(app_with(RestoreMode::Never));
+    assert!(!never.app.restore_window(WIN, state.as_bytes()));
+    assert_eq!(never.app.restorable_state(WIN), None);
 }
 
 /// 整份不用：never、不是 JSON、交得太晚（已经定下网格）。窗口照常开一个默认的 tab。

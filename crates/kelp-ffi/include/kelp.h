@@ -1252,7 +1252,10 @@ typedef enum {
 uint8_t kelp_app_restore_mode(kelp_app_t app);
 
 /* encodeRestorableState(with:) 里调：win 现在要存的内容，Swift 原样存进 coder。用完调
- * kelp_string_free。restore 是 never、窗口里没有 tab 时返回 {NULL, 0}，这时什么也不存。
+ * kelp_string_free。返回 {NULL, 0}（这时什么也不存）的情况：restore 是 never；窗口里的 tab 都关了；
+ * 窗口还没开过 tab，也没交过恢复数据。窗口交了恢复数据（kelp_window_restore 返回 true）、还没开出
+ * tab 时，返回交进来的那份：重新编码，按规则丢掉的项不在里面。这样还没开 tab 就退出时，上次存下的
+ * 不会丢。
  * 只在主线程调；效果回调里也可以调，同步回调里不行。会对每个 pane 查一次工作目录，每个 pane
  * 两三次系统调用，不拿终端内核的锁。 */
 kelp_string_s kelp_window_restorable_state(kelp_window_t win);
