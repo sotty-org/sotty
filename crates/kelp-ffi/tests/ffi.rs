@@ -578,7 +578,7 @@ esac
         let line = CString::new(line).unwrap();
         unsafe { kelp_window_ime_commit(win, line.as_ptr()) };
         tick_until(app, "the cd", || marker.exists());
-        assert!(unsafe { kelp_window_validate_command(win, new_window, null_mut()) });
+        assert!(unsafe { kelp_window_validate_command(win, new_window, null_mut(), null_mut()) });
 
         // New Window：等 NEW_WINDOW，交回 seed。
         let request = || {
@@ -656,7 +656,7 @@ esac
         );
 
         // 第一个窗口照常。
-        assert!(unsafe { kelp_window_validate_command(win, close, null_mut()) });
+        assert!(unsafe { kelp_window_validate_command(win, close, null_mut(), null_mut()) });
         let logins = our_login_pids();
         assert_eq!(logins.len(), 1);
         unsafe {
@@ -2165,23 +2165,25 @@ esac
         Some(text)
     }
 
-    /// 菜单 JSON 里所有命令项（菜单栏的 menus 和 app_items，右键菜单的数组）。
+    /// 菜单 JSON 里所有命令项（菜单栏的 menus 和 app_items，右键菜单的数组），包括子菜单里的。
     fn commands(items: &serde_json::Value) -> Vec<(u32, String)> {
-        let mut out = Vec::new();
-        let mut walk = |items: &serde_json::Value| {
+        fn walk(items: &serde_json::Value, out: &mut Vec<(u32, String)>) {
             for i in items.as_array().unwrap() {
                 if i["kind"] == "command" {
                     let id = i["id"].as_u64().unwrap() as u32;
                     out.push((id, i["title"].as_str().unwrap().to_owned()));
+                } else if i["kind"] == "submenu" {
+                    walk(&i["items"], out);
                 }
             }
-        };
+        }
+        let mut out = Vec::new();
         if items.is_array() {
-            walk(items);
+            walk(items, &mut out);
         } else {
-            walk(&items["app_items"]);
+            walk(&items["app_items"], &mut out);
             for m in items["menus"].as_array().unwrap() {
-                walk(&m["items"]);
+                walk(&m["items"], &mut out);
             }
         }
         out
@@ -2213,10 +2215,13 @@ esac
         unsafe { kelp_string_free(KelpString::NULL) };
 
         // validate：随状态变的标题是借用的，当场拷走；不认识的 id 是 false 和 {NULL, 0}。
+        // checked 总是写入：只有 Group Tabs 里现在的分组方式（默认 None）打勾，别的都写 false。
         let mut changing = Vec::new();
-        for (id, _) in &bar {
+        for (id, title_in_json) in &bar {
             let mut title = KelpString::NULL;
-            unsafe { kelp_window_validate_command(win, *id, &mut title) };
+            let mut checked = true;
+            unsafe { kelp_window_validate_command(win, *id, &mut title, &mut checked) };
+            assert_eq!(checked, title_in_json == "None", "{title_in_json}");
             if !title.ptr.is_null() {
                 let t = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
                 changing.push(String::from_utf8(t.to_vec()).unwrap());
@@ -2230,10 +2235,40 @@ esac
             ptr: c"x".as_ptr().cast(),
             len: 1,
         };
-        assert!(!unsafe { kelp_window_validate_command(win, 0xFFFF, &mut title) });
+        let mut checked = true;
+        assert!(!unsafe { kelp_window_validate_command(win, 0xFFFF, &mut title, &mut checked) });
         assert!(title.ptr.is_null() && title.len == 0);
-        assert!(unsafe { kelp_window_validate_command(win, select_all, std::ptr::null_mut()) });
-        assert!(unsafe { kelp_window_validate_command(win, new_window, std::ptr::null_mut()) });
+        assert!(!checked);
+        // tab 默认在上方，没有侧栏：Group Tabs 三项都是灰的，勾照报。
+        let none = id_of(&bar, "None");
+        let by_status = id_of(&bar, "By Status");
+        for (id, want) in [(none, true), (by_status, false)] {
+            let mut checked = !want;
+            assert!(!unsafe { kelp_window_validate_command(win, id, null_mut(), &mut checked) });
+            assert_eq!(checked, want);
+            checked = !want;
+            assert!(!unsafe {
+                kelp_app_validate_command(app, id, false, null_mut(), &mut checked)
+            });
+            assert_eq!(checked, want);
+        }
+        // title、checked 都可以是 NULL。
+        assert!(unsafe {
+            kelp_window_validate_command(
+                win,
+                select_all,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        });
+        assert!(unsafe {
+            kelp_window_validate_command(
+                win,
+                new_window,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        });
 
         // 不带窗口（key window 是设置窗口、Dock 菜单）：Close 交给 Swift 关 key window，
         // Select All 不执行，New Window 照常。key_window_elsewhere 传什么都一样（ABI 11）。
@@ -2247,14 +2282,27 @@ esac
                     app,
                     select_all,
                     elsewhere,
+                    std::ptr::null_mut(),
                     std::ptr::null_mut()
                 ));
+                let mut checked = true;
                 assert!(kelp_app_validate_command(
                     app,
                     new_window,
                     elsewhere,
-                    std::ptr::null_mut()
+                    std::ptr::null_mut(),
+                    &mut checked
                 ));
+                assert!(!checked);
+                checked = true;
+                assert!(!kelp_app_validate_command(
+                    app,
+                    0xFFFF,
+                    elsewhere,
+                    std::ptr::null_mut(),
+                    &mut checked
+                ));
+                assert!(!checked);
             }
         }
 

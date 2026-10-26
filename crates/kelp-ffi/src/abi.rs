@@ -453,6 +453,7 @@ pub(crate) mod tests {
         *mut KelpA11yView => "kelp_a11y_view_s *",
         *mut KelpRect => "kelp_rect_s *",
         *mut u64 => "uint64_t *",
+        *mut bool => "bool *",
         *const KelpWindowConfig => "const kelp_window_config_s *",
         *const KelpTitlebar => "const kelp_titlebar_s *",
         *const KelpKey => "const kelp_key_s *",

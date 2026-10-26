@@ -1,6 +1,6 @@
 //! Kelp 自己写的窗口状态（不是配置）：`$XDG_STATE_HOME/kelp/state.toml`，没设（或者不是绝对
-//! 路径）时 `~/.local/state/kelp/state.toml`。macOS 也一样，和配置走 XDG 的做法一致。现在只有
-//! 侧栏的宽度和是否折叠。
+//! 路径）时 `~/.local/state/kelp/state.toml`。macOS 也一样，和配置走 XDG 的做法一致。现在有
+//! 侧栏的宽度和是否折叠，以及侧栏的分组方式（`[tabs] group_by`）。
 //!
 //! 配置里的 `[window] sidebar_width` 只是默认值：配置的宽度确实改了才以配置为准，否则用状态
 //! 文件里的。运行中改的由 [`reloaded_sidebar`] 判断，同时覆盖状态文件；关着 Kelp 时改的，靠
@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use log::{debug, warn};
 
 use crate::chrome::SidebarState;
+use crate::groups::GroupBy;
 
 /// 文件第一行。
 pub const HEADER: &str =
@@ -35,15 +36,18 @@ pub struct State {
     /// 写入时配置里的 `sidebar_width`。启动时配置和它不同，说明用户关着 Kelp 改了配置，以配置
     /// 为准。
     pub config_width: Option<f32>,
+    /// 侧栏的分组方式。没有这一项（老文件）、值认不出来时是 None，按不分组算。
+    pub group_by: Option<GroupBy>,
 }
 
 impl State {
-    /// 要写进文件的状态：现在的侧栏，和现在配置里的宽度。
-    pub fn new(sidebar: SidebarState, config_width: f32) -> Self {
+    /// 要写进文件的状态：现在的侧栏、现在配置里的宽度和分组方式。
+    pub fn new(sidebar: SidebarState, config_width: f32, group_by: GroupBy) -> Self {
         State {
             sidebar_width: Some(sidebar.width),
             sidebar_collapsed: sidebar.collapsed,
             config_width: Some(config_width),
+            group_by: Some(group_by),
         }
     }
 }
@@ -141,8 +145,17 @@ pub fn parse(text: &str) -> State {
             return State::default();
         }
     };
+    let group_by = table
+        .get("tabs")
+        .and_then(toml::Value::as_table)
+        .and_then(|tabs| tabs.get("group_by"))
+        .and_then(toml::Value::as_str)
+        .and_then(GroupBy::from_name);
     let Some(sidebar) = table.get("sidebar").and_then(toml::Value::as_table) else {
-        return State::default();
+        return State {
+            group_by,
+            ..State::default()
+        };
     };
     let number = |key: &str| {
         match sidebar.get(key) {
@@ -159,6 +172,7 @@ pub fn parse(text: &str) -> State {
             .and_then(toml::Value::as_bool)
             .unwrap_or(false),
         config_width: number("config_width"),
+        group_by,
     }
 }
 
@@ -172,6 +186,9 @@ pub fn render(state: &State) -> String {
     out.push_str(&format!("collapsed = {}\n", state.sidebar_collapsed));
     if let Some(width) = state.config_width.filter(|w| w.is_finite()) {
         out.push_str(&format!("config_width = {width}\n"));
+    }
+    if let Some(by) = state.group_by {
+        out.push_str(&format!("[tabs]\ngroup_by = \"{}\"\n", by.name()));
     }
     out
 }
@@ -509,11 +526,14 @@ mod tests {
 
     #[test]
     fn render_and_parse_round_trip() {
-        let state = State::new(SidebarState::new(240.4, true), 220.5);
+        let state = State::new(SidebarState::new(240.4, true), 220.5, GroupBy::Status);
         let text = render(&state);
         assert_eq!(
             text,
-            format!("{HEADER}[sidebar]\nwidth = 240\ncollapsed = true\nconfig_width = 220.5\n")
+            format!(
+                "{HEADER}[sidebar]\nwidth = 240\ncollapsed = true\nconfig_width = 220.5\n\
+                 [tabs]\ngroup_by = \"status\"\n"
+            )
         );
         assert_eq!(
             parse(&text),
@@ -521,11 +541,16 @@ mod tests {
                 sidebar_width: Some(240.0),
                 sidebar_collapsed: true,
                 config_width: Some(220.5),
+                group_by: Some(GroupBy::Status),
             }
         );
         // 配置的宽度原样读回来，启动时才能严格比较
         for w in [220.0, 233.3, 160.0001, 399.99] {
-            let text = render(&State::new(SidebarState::new(300.0, false), w));
+            let text = render(&State::new(
+                SidebarState::new(300.0, false),
+                w,
+                GroupBy::None,
+            ));
             assert_eq!(parse(&text).config_width, Some(w), "{text}");
         }
         // 没有宽度时不写这一行
@@ -561,6 +586,29 @@ mod tests {
         assert_eq!(parse("[sidebar]\nwidth = -5\n").sidebar_width, Some(-5.0));
     }
 
+    /// 分组方式：每种都读得回来；老文件没有这一项、值认不出来、类型不对都是 None（不分组），
+    /// 不影响侧栏那几项；只有这一项也认。
+    #[test]
+    fn group_by_is_optional() {
+        for by in [GroupBy::None, GroupBy::Status, GroupBy::Folder] {
+            let text = render(&State::new(SidebarState::new(300.0, false), 220.0, by));
+            assert_eq!(parse(&text).group_by, Some(by), "{text}");
+        }
+        let old = "[sidebar]\nwidth = 300\ncollapsed = true\n";
+        assert_eq!(parse(old).group_by, None);
+        for bad in ["\"Status\"", "\"project\"", "3", "true", "[\"status\"]"] {
+            let text = format!("{old}[tabs]\ngroup_by = {bad}\n");
+            let state = parse(&text);
+            assert_eq!(state.group_by, None, "{text}");
+            assert_eq!(state.sidebar_width, Some(300.0), "{text}");
+            assert!(state.sidebar_collapsed, "{text}");
+        }
+        assert_eq!(parse("tabs = 3\n").group_by, None);
+        let only = parse("[tabs]\ngroup_by = \"folder\"\n");
+        assert_eq!(only.group_by, Some(GroupBy::Folder));
+        assert_eq!(only.sidebar_width, None);
+    }
+
     #[test]
     fn load_tolerates_missing_odd_and_huge_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -587,7 +635,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/kelp/state.toml");
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let first = State::new(SidebarState::new(260.0, false), 220.0);
+        let first = State::new(SidebarState::new(260.0, false), 220.0, GroupBy::None);
         save(&path, &first).unwrap();
         assert_eq!(load(&path), first);
         assert_eq!(mode(&path), 0o600);
@@ -595,7 +643,7 @@ mod tests {
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         assert_eq!(mode(&root.path().join("state")), 0o700);
         // 覆盖：内容换掉，没有临时文件留下
-        let second = State::new(SidebarState::new(180.0, true), 220.0);
+        let second = State::new(SidebarState::new(180.0, true), 220.0, GroupBy::None);
         save(&path, &second).unwrap();
         assert_eq!(load(&path), second);
         let names: Vec<_> = fs::read_dir(path.parent().unwrap())
@@ -628,7 +676,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let tmp = temp_path(&path, std::process::id()).unwrap();
         std::os::unix::fs::symlink(&victim, &tmp).unwrap();
-        let state = State::new(SidebarState::new(300.0, true), 220.0);
+        let state = State::new(SidebarState::new(300.0, true), 220.0, GroupBy::None);
         save(&path, &state).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         assert_eq!(load(&path), state);
@@ -649,7 +697,11 @@ mod tests {
         let other = temp_path(&path, std::process::id().wrapping_add(1)).unwrap();
         assert_ne!(other, temp_path(&path, std::process::id()).unwrap());
         fs::write(&other, "other").unwrap();
-        save(&path, &State::new(SidebarState::new(300.0, false), 220.0)).unwrap();
+        save(
+            &path,
+            &State::new(SidebarState::new(300.0, false), 220.0, GroupBy::None),
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&other).unwrap(), "other");
     }
 
@@ -747,7 +799,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
-        let state = State::new(SidebarState::new(300.0, true), 220.0);
+        let state = State::new(SidebarState::new(300.0, true), 220.0, GroupBy::None);
 
         let path = root.path().join("home/kelp/state.toml");
         save(&path, &state).unwrap();
@@ -806,7 +858,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let r = root.path();
         let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
-        let state = State::new(SidebarState::new(300.0, false), 220.0);
+        let state = State::new(SidebarState::new(300.0, false), 220.0, GroupBy::None);
 
         // ~/.local -> ../dotfiles/local（相对路径，按链接所在的目录算）
         fs::create_dir_all(r.join("home")).unwrap();
@@ -872,7 +924,7 @@ mod tests {
             initial_sidebar(&none, 300.0),
             SidebarState::new(300.0, false)
         );
-        let saved = State::new(SidebarState::new(250.0, true), 300.0);
+        let saved = State::new(SidebarState::new(250.0, true), 300.0, GroupBy::None);
         assert_eq!(
             initial_sidebar(&saved, 300.0),
             SidebarState::new(250.0, true)
@@ -911,7 +963,7 @@ mod tests {
             reloaded_sidebar(dragged, 220.0, 260.0),
             Some(SidebarState::new(260.0, true))
         );
-        let saved = State::new(SidebarState::new(260.0, true), 220.0);
+        let saved = State::new(SidebarState::new(260.0, true), 220.0, GroupBy::None);
         assert_eq!(saved.sidebar_width, Some(260.0));
         assert!(saved.sidebar_collapsed);
         assert_eq!(saved.config_width, Some(220.0));

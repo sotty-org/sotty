@@ -329,8 +329,13 @@ impl Session {
         self.config_path = Some(path);
     }
 
-    /// 侧栏状态文件换到 `path`，None 是不读不写。建窗口之前调（窗口建好时读一次）。
+    /// 侧栏状态文件换到 `path`，None 是不读不写。建窗口之前调：分组方式在这里读，侧栏的宽度和
+    /// 折叠在窗口建好时读。
     pub fn set_state_path(&mut self, path: Option<PathBuf>) {
+        self.group_by = path
+            .as_deref()
+            .and_then(|path| state_file::load(path).group_by)
+            .unwrap_or_default();
         self.state_path = path;
     }
 

@@ -27,6 +27,7 @@ mod frame_bench;
 #[cfg(feature = "frame-stats")]
 mod frame_stats;
 pub mod gpu_loss;
+pub mod groups;
 pub mod host;
 pub mod input;
 pub mod ipc;
