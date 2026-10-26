@@ -80,8 +80,7 @@ final class MenuBarTests: XCTestCase {
     final class Commands: MenuCommands {
         var fired: [(id: UInt32, isRepeat: Bool)] = []
         var fullScreen = false
-        /// Group Tabs 的三项能不能用（只看 tab 在不在侧栏里：tab 在上方时不能用，侧栏收起时照样能用），
-        /// 勾哪一项。
+        /// Group Tabs 的三项能不能用、勾哪一项。能不能用由 Rust 定；这里的桩用来测子项都不能用时父项变灰。
         var groupsEnabled = true
         var group: UInt32 = 20
 
