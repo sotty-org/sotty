@@ -17,7 +17,8 @@ final class TabsModelTests: XCTestCase {
                   {"id": 5, "title": "zsh", "status": null, "tooltip": null, "exited": false},
                   {"id": 7, "title": "claude", "status": "working",
                    "tooltip": "Working\\nPermissions bypassed", "exited": false},
-                  {"id": 9, "title": "done", "status": "done_seen", "tooltip": "Done", "exited": true}
+                  {"id": 9, "title": "done", "status": "done_seen", "tooltip": "Done", "exited": true,
+                   "detail": "Run /login to authenticate"}
                 ]}
                 """))
         XCTAssertEqual(
@@ -29,7 +30,9 @@ final class TabsModelTests: XCTestCase {
                     TabItem(
                         id: 7, title: "claude", status: .working,
                         tooltip: "Working\nPermissions bypassed"),
-                    TabItem(id: 9, title: "done", status: .doneSeen, tooltip: "Done", exited: true),
+                    TabItem(
+                        id: 9, title: "done", status: .doneSeen, tooltip: "Done", exited: true,
+                        detail: "Run /login to authenticate"),
                 ]))
     }
 

@@ -2540,6 +2540,40 @@ esac
             assert_eq!(index, 0, "outside the grid clamps to the nearest cell");
         }
 
+        // 无障碍：tab 条上的元素；动作和点了一样派发效果，找不到项时是 false。
+        let mut out = KelpString::NULL;
+        assert!(unsafe { kelp_window_a11y_chrome(win, &mut out) });
+        let chrome: serde_json::Value = serde_json::from_str(&take_string(out).unwrap()).unwrap();
+        assert_eq!(chrome["orientation"], "horizontal", "{chrome}");
+        assert!(
+            chrome["bar"].is_array() && chrome["grid"].is_array(),
+            "{chrome}"
+        );
+        let items = chrome["items"].as_array().unwrap();
+        let tab = items
+            .iter()
+            .find(|i| i["kind"] == u64::from(A11Y_ITEM_TAB))
+            .unwrap_or_else(|| panic!("{chrome}"));
+        assert_eq!(tab["visible"], true, "{chrome}");
+        assert_eq!(items.last().unwrap()["kind"], u64::from(A11Y_ITEM_NEW_TAB));
+        let tab = tab["id"].as_u64().unwrap();
+        take_seen();
+        assert!(unsafe { kelp_window_a11y_perform(win, A11Y_ITEM_TAB, tab, A11Y_SHOW_MENU) });
+        let seen = wait_for(app, EFFECT_POPUP_MENU);
+        let menu = seen.iter().find_map(|s| s.popup.clone()).unwrap();
+        id_of(&commands(&menu), "Close Tab");
+        unsafe {
+            assert!(!kelp_window_a11y_perform(
+                win,
+                A11Y_ITEM_TAB,
+                tab + 1000,
+                A11Y_PRESS
+            ));
+            assert!(!kelp_window_a11y_perform(win, A11Y_ITEM_TAB, tab, 9));
+            assert!(!kelp_window_a11y_perform(win, 9, 0, A11Y_PRESS));
+            assert!(!kelp_window_a11y_chrome(win, null_mut()));
+        }
+
         // 在网格上右键：弹菜单，选 Copy，下一次 tick 写剪贴板。
         let right_click = || {
             take_seen();

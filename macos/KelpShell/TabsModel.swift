@@ -21,16 +21,20 @@ struct TabItem: Equatable, Identifiable {
     var tooltip: String?
     /// 所有 pane 的子进程都退出了：标题用淡色。
     var exited: Bool
+    /// 一行补充说明（最多 120 字符，working 时是 nil），VoiceOver 的 help 用，不进 label、不播报。
+    /// 可能带路径，不要写进日志。
+    var detail: String?
 
     init(
         id: UInt64, title: String, status: TabStatus? = nil, tooltip: String? = nil,
-        exited: Bool = false
+        exited: Bool = false, detail: String? = nil
     ) {
         self.id = id
         self.title = title
         self.status = status
         self.tooltip = tooltip
         self.exited = exited
+        self.detail = detail
     }
 }
 
@@ -59,7 +63,7 @@ struct TabSnapshot: Equatable {
             tabs: raw.tabs.map {
                 TabItem(
                     id: $0.id, title: $0.title, status: $0.status.flatMap(TabStatus.init(rawValue:)),
-                    tooltip: $0.tooltip, exited: $0.exited)
+                    tooltip: $0.tooltip, exited: $0.exited, detail: $0.detail)
             })
     }
 
@@ -74,5 +78,6 @@ struct TabSnapshot: Equatable {
         var status: String?
         var tooltip: String?
         var exited: Bool
+        var detail: String?
     }
 }

@@ -191,6 +191,7 @@ impl Session {
         if w.groups != groups {
             w.groups = groups;
             changed = true;
+            w.renumber_a11y_groups();
         }
         // 宽度跟着组名、个数、收起和最急的状态变，这些不一定换组，所以每帧都量。
         let labels = self.group_labels(win);

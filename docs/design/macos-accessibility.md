@@ -1,6 +1,6 @@
 # macOS 外壳的无障碍（VoiceOver）计划
 
-状态：计划，kelp-ac 起草，kelp-f6 审过（2026-10-23，定下的事见 §6）。ABI 改动只是草案，号码合并时再分。A1 做完了，做了什么见 §5 下面的说明；A2 的 Rust 侧（A2a）合进了 main；A2b 的计划见 §7。
+状态：计划，kelp-ac 起草，kelp-f6 审过（2026-10-23，定下的事见 §6）。ABI 改动只是草案，号码合并时再分。A1 做完了，做了什么见 §5 下面的说明；A2 的 Rust 侧（A2a）合进了 main；A2b 的计划和做了什么见 §7。
 范围：Swift 外壳（macos-shell.md）。winit 前端不在内（mac first，2026-10-22 用户定）。
 
 ## 0. 读过的资料
@@ -275,7 +275,7 @@ Rust 要给的（草案，原文以发给 kelp-10 核的 kelp.h 为准）：
 
 - 一个查询：按画出来的顺序列出 chrome 上的元素，每个带种类、编号、矩形（点，view 左上角为原点，y 向下，和 A2a 一样）、看不看得见，组标题带 label 和展开没有，按钮带 label，分组按钮带 value；再加方向、tab 条或侧栏的整块矩形、终端区的矩形。只在被问时算，不派发效果，和 A2a 的查询一样只在主线程调。
 - 一个动作：对某个元素 press、关掉（tab）、弹菜单（tab）、滚进可见区。会派发效果（切 tab、弹菜单、确认关闭），和 `kelp_tab_select` 一样。
-- 什么时候失效：Swift 和终端文字一样在画完一帧以后作废，下次被问时再取。整份结果和上次一样时不重建元素、不发通知。【推断】结果只有几十项，重取的开销小，第一步数作废次数时一起量。
+- 什么时候失效：Swift 和终端文字一样在画完一帧以后作废，下次被问时再取。整份结果和上次一样时不重建元素、不发通知。【实测，2026-10-26】release 下 50 个 tab 按项目分 5 组，查询加拼 JSON 一次约 31–34 µs（`a11y_chrome_cost`，3 轮各取 50 次里最快的）。量的时候机器负载 7.8–9.6，超过了 4，具体数字【待验证】；负载高只会让耗时变长，所以"低于 50 µs"这个结论成立，没有另加"结构变了才换"的编号。
 
 不做的：VoiceOver 用户挪 tab 的位置。现在没有"左移、右移 tab"的命令，拖动又不能用；有需要另提。
 
@@ -283,3 +283,25 @@ Rust 要给的（草案，原文以发给 kelp-10 核的 kelp.h 为准）：
 
 - VoiceOver 光标停在 tab 条或侧栏上时，要不要像指针停在上面一样先不重排（sidebar-groups.md §11、§15：按状态分组时，指针在 tab 条或侧栏上会冻结换组）。【待验证】AppKit 能不能知道 VoiceOver 光标在哪：试在元素上覆盖 `setAccessibilityFocused` 或 `accessibilityFocused`，看 VoiceOver 移动光标时调不调到。拿得到就加一个调用告诉 Rust，拿不到就写进局限。
 - 局限要加的：scale 是 1.333、1.75 这类小数时，正好落在格子左边界的点会算到前一格（macOS 只有 1 和 2，碰不到）；tab 被整个挪到别的窗口时，排着的播报会丢掉。
+
+### 7.4 以后再看
+
+- 组标题、组标签上右键弹的是 tab 栏空白处的菜单（`session/menus.rs`：`tab_context_menu` 只认 tab 和 ×），组自己没有菜单，所以 group 不支持 SHOW_MENU。【推断】VoiceOver 用户在组上找"更多动作"时可能会困惑。这次不改（kelp-10 定，2026-10-26）。
+
+### 7.5 A2b 做了什么（dev/kelp-a2b）
+
+- 终端区（`TerminalAccessibility.swift`）：快照换成 `kelp_window_a11y_view`，缓存是 `TerminalView.accessibilityScreen`（`A11yScreen`：快照加按 `\n` 切出来的行表），作废的地方照旧（`drawFrame`、`resize` 里调 `accessibilityFrameDrawn`）。取不到时当空屏，不缓存，下次再问。
+  - 插入点、选区范围、按行的查询、`accessibilityFrame(for:)`、`accessibilityRange(for: point)` 都从这份快照算；外框和下标带着它的编号问 Rust，编号过期时给 `.zero`、`NSNotFound`。
+  - 光标藏起来、也没有选区时，插入点放在末尾。【推断】比放在开头合理；全屏程序实际读到什么【待验证】（§5.2 第二批）。
+  - `.selectedTextChanged`：画完一帧以后排一次 100 ms 的检查，期间的帧共用这一次，选区或插入点和上次发的不一样才发。VoiceOver 关着时不建定时器；窗口关了（`detach`）取消。VoiceOver 开着时最多每 100 ms 取一次快照（1000x300 一次约 585 µs，§7.1）。
+  - Debug 构建设了 `KELP_A11Y_STATS=1`：每 5 秒往 stderr 记一行次数（快照取了几次、作废了几次，外框、下标、chrome 各问了几次），§7.1 要数的两件事靠它。
+- tab 条和侧栏（`ChromeAccessibility.swift`）：照 kelp.h 的 `kelp_window_a11y_chrome`、`kelp_window_a11y_perform`。
+  - 第一次被问时才建（`TerminalView.chromeAccessibility`），画完一帧、收到 `TABS_CHANGED` 时作废。容器、每一项被问 frame、children 时都先刷新：VoiceOver 不一定先问上一层。
+  - 窗口的子元素：容器（tab group，"Tabs"）在前，终端区在后；取不到时只有终端区。终端区的 AX frame 是 `grid`，hit test 先看 chrome 上的项。
+  - 每项按 (kind, id) 复用同一个对象。顺序变了发 `.layoutChanged`；已有的项 label 变了发 `.titleChanged`，value、展开没有变了发 `.valueChanged`（同 A1 的 tab 条），新建的不发。
+  - tab：radio，label 是 `TabItem.accessibilityLabel`，value 是选没选中，help 是 `detail`，自定义动作 "Close Tab"。组：button 加 `accessibilityExpanded`。分组按钮：pop-up button，value 是分组方式。弹菜单只有 tab 和分组按钮有。
+  - 滚进可见区（AXScrollToVisible）没有对应的 `accessibilityPerform` 方法，走旧的 `accessibilityActionNames`、`accessibilityPerformAction`。【待验证】VoiceOver 移到滚出去的 tab 上时发不发它。
+  - 滚出去的项在 children 里，不在 visibleChildren 里。
+- tab 的 `detail` 进了 `TabItem`（`TabsModel.swift`）。
+- 手动验收的步骤在 macos-shell.md §5.2 的"VoiceOver 第二批"。
+

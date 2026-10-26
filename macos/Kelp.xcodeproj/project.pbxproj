@@ -10,6 +10,7 @@
 		CAC534494798251F2B777067 /* AgentNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D27D9CE35C4E587600D59A5 /* AgentNotifications.swift */; };
 		FC3E64FAB78A51A8A53070BD /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD608FCF61F42F17B2F30650 /* AppDelegate.swift */; };
 		0A3E5F7DABD89AEF6D6583E2 /* Backdrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F8A213CAD2C13B853C73663 /* Backdrop.swift */; };
+		DBD32AD92985F1D50C882BD5 /* ChromeAccessibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9DBD0DB82AD2B5AC681C8A3 /* ChromeAccessibility.swift */; };
 		D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */; };
 		4C2B66F2C0A6F80E305C7CDD /* ContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F229F365C526125AADAB2B8 /* ContextMenu.swift */; };
 		4031A17807584AE675E1217B /* Dialog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 598363FE18771D2C3BD9860E /* Dialog.swift */; };
@@ -39,6 +40,7 @@
 		3A319D28452F861D8DC0831C /* TickDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05DDBAA8B3849B29F10CE99A /* TickDriver.swift */; };
 		C102468AADD84904FFB1BCA3 /* AgentNotificationsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7A04753BCF3CD3CFC217B19 /* AgentNotificationsTests.swift */; };
 		73AC6D0876ED0478644D3A29 /* BundleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4050445D77ECCBF3C7395FEE /* BundleTests.swift */; };
+		03FAB9A4C2B3A39ED0DE1DC7 /* ChromeAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B626065136494EC72E2AA4ED /* ChromeAccessibilityTests.swift */; };
 		6A366B0555D4BA8261EBEB14 /* ClipboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */; };
 		BF467D06267D9825C55D2DE4 /* ContextMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F1332BB07E891F584823E06 /* ContextMenuTests.swift */; };
 		67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4104DB3784DA2097B6900730 /* DialogTests.swift */; };
@@ -112,6 +114,7 @@
 		8D27D9CE35C4E587600D59A5 /* AgentNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentNotifications.swift; sourceTree = "<group>"; };
 		CD608FCF61F42F17B2F30650 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		9F8A213CAD2C13B853C73663 /* Backdrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Backdrop.swift; sourceTree = "<group>"; };
+		F9DBD0DB82AD2B5AC681C8A3 /* ChromeAccessibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeAccessibility.swift; sourceTree = "<group>"; };
 		B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Clipboard.swift; sourceTree = "<group>"; };
 		6F229F365C526125AADAB2B8 /* ContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextMenu.swift; sourceTree = "<group>"; };
 		598363FE18771D2C3BD9860E /* Dialog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dialog.swift; sourceTree = "<group>"; };
@@ -141,6 +144,7 @@
 		05DDBAA8B3849B29F10CE99A /* TickDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TickDriver.swift; sourceTree = "<group>"; };
 		B7A04753BCF3CD3CFC217B19 /* AgentNotificationsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentNotificationsTests.swift; sourceTree = "<group>"; };
 		4050445D77ECCBF3C7395FEE /* BundleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BundleTests.swift; sourceTree = "<group>"; };
+		B626065136494EC72E2AA4ED /* ChromeAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromeAccessibilityTests.swift; sourceTree = "<group>"; };
 		8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardTests.swift; sourceTree = "<group>"; };
 		4F1332BB07E891F584823E06 /* ContextMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextMenuTests.swift; sourceTree = "<group>"; };
 		4104DB3784DA2097B6900730 /* DialogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogTests.swift; sourceTree = "<group>"; };
@@ -236,6 +240,7 @@
 				8D27D9CE35C4E587600D59A5 /* AgentNotifications.swift */,
 				CD608FCF61F42F17B2F30650 /* AppDelegate.swift */,
 				9F8A213CAD2C13B853C73663 /* Backdrop.swift */,
+				F9DBD0DB82AD2B5AC681C8A3 /* ChromeAccessibility.swift */,
 				B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */,
 				6F229F365C526125AADAB2B8 /* ContextMenu.swift */,
 				598363FE18771D2C3BD9860E /* Dialog.swift */,
@@ -282,6 +287,7 @@
 			children = (
 				B7A04753BCF3CD3CFC217B19 /* AgentNotificationsTests.swift */,
 				4050445D77ECCBF3C7395FEE /* BundleTests.swift */,
+				B626065136494EC72E2AA4ED /* ChromeAccessibilityTests.swift */,
 				8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */,
 				4F1332BB07E891F584823E06 /* ContextMenuTests.swift */,
 				4104DB3784DA2097B6900730 /* DialogTests.swift */,
@@ -490,6 +496,7 @@
 				CAC534494798251F2B777067 /* AgentNotifications.swift in Sources */,
 				FC3E64FAB78A51A8A53070BD /* AppDelegate.swift in Sources */,
 				0A3E5F7DABD89AEF6D6583E2 /* Backdrop.swift in Sources */,
+				DBD32AD92985F1D50C882BD5 /* ChromeAccessibility.swift in Sources */,
 				D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */,
 				4C2B66F2C0A6F80E305C7CDD /* ContextMenu.swift in Sources */,
 				4031A17807584AE675E1217B /* Dialog.swift in Sources */,
@@ -526,6 +533,7 @@
 			files = (
 				C102468AADD84904FFB1BCA3 /* AgentNotificationsTests.swift in Sources */,
 				73AC6D0876ED0478644D3A29 /* BundleTests.swift in Sources */,
+				03FAB9A4C2B3A39ED0DE1DC7 /* ChromeAccessibilityTests.swift in Sources */,
 				6A366B0555D4BA8261EBEB14 /* ClipboardTests.swift in Sources */,
 				BF467D06267D9825C55D2DE4 /* ContextMenuTests.swift in Sources */,
 				67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */,
