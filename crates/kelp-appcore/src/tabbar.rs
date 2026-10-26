@@ -2947,7 +2947,12 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
-            tabs: vec![item("~/src/kelp"), item("claude"), item("build"), item("logs")],
+            tabs: vec![
+                item("~/src/kelp"),
+                item("claude"),
+                item("build"),
+                item("logs"),
+            ],
             active: 1,
             hovered: None,
             dragging: None,
@@ -3175,7 +3180,10 @@ mod tests {
             "a separator after the active tab"
         );
         let last = l.tabs[6].tab;
-        assert!(last.x + last.w <= l.area.x + l.area.w, "the last tab is cut off");
+        assert!(
+            last.x + last.w <= l.area.x + l.area.w,
+            "the last tab is cut off"
+        );
         assert!(
             !tinted(edge(6), colors.separator),
             "a separator after the last tab"
@@ -4115,7 +4123,10 @@ mod tests {
             let dragged = arranged.tabs[1].tab;
             // hairline 是一个物理像素宽，落在最右一列 pt 的左半边。
             let edge = t2.x + t2.w - 1.0;
-            assert!(edge < dragged.x || edge > dragged.x + dragged.w, "{t2:?} {dragged:?}");
+            assert!(
+                edge < dragged.x || edge > dragged.x + dragged.w,
+                "{t2:?} {dragged:?}"
+            );
             let col = (edge * scale) as u32;
             let mut rows = ((t2.y + 12.0) * scale) as u32..((t2.y + t2.h - 12.0) * scale) as u32;
             assert!(
