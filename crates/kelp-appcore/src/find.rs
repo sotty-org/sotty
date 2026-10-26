@@ -103,6 +103,17 @@ pub enum Missed {
     Unknown,
 }
 
+impl Missed {
+    /// 和之前记下的合起来：都在某一行和它上面时取更靠下的那一行，否则说不清。
+    fn join(before: Option<Missed>, now: Missed) -> Missed {
+        match (before, now) {
+            (None, m) => m,
+            (Some(Missed::Above(a)), Missed::Above(b)) => Missed::Above(a.max(b)),
+            _ => Missed::Unknown,
+        }
+    }
+}
+
 /// 在调用线程上把 `job` 扫完，结果交给 `send`。后台线程调它；测试里直接调。
 pub fn run(job: &Job, mut send: impl FnMut(Reply)) {
     let query = SearchQuery::new(&job.text, job.case_sensitive);
@@ -134,20 +145,34 @@ pub fn run(job: &Job, mut send: impl FnMut(Reply)) {
             chunks_down(from..space.end)
         };
         let mut found = 0;
-        for (i, &(ref rows, up)) in plan.iter().enumerate() {
-            let rows = rows.clone();
+        // 交回的最老一处在哪一行：往上的块从新往旧到，最后交回的那块的第一处。
+        let mut oldest = None;
+        // 有没交回的匹配：在哪边。
+        let mut missed = None;
+        for (rows, up) in plan {
+            // 名额用完以后剩下的块只探还有没有匹配，不交回。比交回的都旧的（往上的块）有了就在那
+            // 最老一处上面，已经记下了就不用再探；说不清在哪了，什么都不用再探。
+            let probing = found >= limit;
+            if probing && (missed == Some(Missed::Unknown) || (up && missed.is_some())) {
+                continue;
+            }
             let mut out = Vec::new();
             let mut start = rows.start;
             loop {
                 if job.cancelled() {
                     return;
                 }
-                // 内核在一块里从旧往新扫。往下的块凑够了就停，留下的正是离视口近的旧的那头；往上的块
-                // 离视口近的是新的那头，要扫完整块，扫完再从旧的那头截掉超出名额的。
-                let per_call = if up {
+                // 内核在一块里从旧往新扫。往下的块比名额多要一处，凑够了就停：留下的正是离视口近的
+                // 旧的那头，多出来的那处说明还有没交回的。往上的块离视口近的是新的那头，要扫完整块，
+                // 扫完再从旧的那头截掉超出名额的。
+                let per_call = if probing {
+                    1
+                } else if up {
                     PER_CALL
                 } else {
-                    PER_CALL.min(limit.saturating_sub(found + out.len())).max(1)
+                    PER_CALL
+                        .min((limit + 1).saturating_sub(found + out.len()))
+                        .max(1)
                 };
                 let outcome =
                     job.core
@@ -163,36 +188,38 @@ pub fn run(job: &Job, mut send: impl FnMut(Reply)) {
                     }
                     FindOutcome::Done { next: None } => break,
                     FindOutcome::Done { next: Some(next) } => {
-                        if !up && found + out.len() >= limit {
+                        if (probing || !up) && found + out.len() > limit {
                             break;
                         }
                         start = next;
                     }
                 }
             }
-            if up && found + out.len() > limit {
-                // 截掉的不交回：满屏都是匹配时一块有几千处，主线程用不上。
-                out.drain(..found + out.len() - limit);
+            if found + out.len() > limit {
+                // 超出名额的不交回（满屏都是匹配时往上的一块有几千处，主线程用不上），记下在哪边：往上
+                // 的块截掉的、探到的都比交回的旧。
+                let over = found + out.len() - limit;
+                let m = if up {
+                    out.drain(..over);
+                    out.first()
+                        .map(|m| m.start.row)
+                        .or(oldest)
+                        .map_or(Missed::Unknown, Missed::Above)
+                } else {
+                    out.truncate(out.len() - over);
+                    Missed::Unknown
+                };
+                missed = Some(Missed::join(missed, m));
             }
             found += out.len();
-            let oldest = out.first().map(|m| m.start.row);
-            if !out.is_empty() {
+            if let Some(first) = out.first() {
+                if up {
+                    oldest = Some(first.start.row);
+                }
                 send(Reply::Chunk { up, matches: out });
             }
-            if found >= limit {
-                // 往上扫时停下、也没有往下的块要扫：没交回的都在交回的最老一处那一行和它上面。
-                let below = plan[i + 1..].iter().any(|&(_, up)| !up);
-                let missed = match oldest {
-                    Some(row) if up && !below => Missed::Above(row),
-                    _ => Missed::Unknown,
-                };
-                send(Reply::End {
-                    missed: Some(missed),
-                });
-                return;
-            }
         }
-        send(Reply::End { missed: None });
+        send(Reply::End { missed });
         return;
     }
 }
@@ -730,11 +757,7 @@ impl FindState {
 
     /// 记下没交回的匹配在哪边，和之前记下的合起来。
     fn miss(&mut self, missed: Missed) {
-        self.missed = Some(match (self.missed, missed) {
-            (None, m) => m,
-            (Some(Missed::Above(a)), Missed::Above(b)) => Missed::Above(a.max(b)),
-            _ => Missed::Unknown,
-        });
+        self.missed = Some(Missed::join(self.missed, missed));
     }
 
     /// 查找栏的计数带 "+"：到了上限，或者有没交回的匹配。没交回的只在修剪掉的行里时不算，
@@ -951,9 +974,9 @@ mod tests {
         assert_eq!(all, want);
     }
 
-    /// 到了上限就停，报没交回的在哪边。往下的块凑够了当场停，交回的不超过上限多少，没交回的说不清
-    /// 在哪；往上的块要扫完整块（离视口近的是新的那头），截掉旧的那头再交回，之后不再扫下一块，没交回
-    /// 的都在交回的最老一处那一行和它上面。视口下面还有行没扫时也说不清。
+    /// 到了上限就停，报没交回的在哪边。往下的块多要一处，凑够了当场停，超出上限的不交回，没交回的
+    /// 说不清在哪；往上的块要扫完整块（离视口近的是新的那头），截掉旧的那头再交回，没交回的都在交回的
+    /// 最老一处那一行和它上面，更旧的块不再扫。视口下面没扫的行只探有没有，有就说不清在哪。
     #[test]
     fn a_scan_stops_at_the_limit() {
         let c = core(40, 10);
@@ -996,7 +1019,7 @@ mod tests {
             })
         );
         let n: usize = rows_of(&r).iter().map(|(_, rows)| rows.len()).sum();
-        assert!((300..300 + 40).contains(&n), "{n}");
+        assert_eq!(n, 300);
     }
 
     /// 增量重扫：布局没变就只扫 `row` 以后的；布局变了（resize）退成整个重扫。
@@ -1397,6 +1420,109 @@ mod tests {
         rescan(&mut f, 12, 126);
         assert_eq!(f.matches.len(), 700);
         assert!(!f.status().capped, "trimmed past row 11");
+    }
+
+    /// 往上的一块正好凑满名额：更旧的块里还有匹配就记下在交回的最老一处上面，没有就不算有没交回的。
+    #[test]
+    fn a_chunk_that_just_fills_the_limit_looks_further_up() {
+        let c = core(40, 10);
+        lines(&c, 3000, |_| true);
+        let end = space(&c, "hit").end;
+        let first_chunk = |r: &[Reply]| rows_of(r)[0].1.len();
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, 10_000));
+        let n = first_chunk(&r);
+        assert!(n < 3000, "the premise: older chunks have matches");
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, n));
+        assert_eq!(first_chunk(&r), n);
+        let oldest = rows_of(&r)[0].1[0];
+        assert_eq!(
+            r.last(),
+            Some(&Reply::End {
+                missed: Some(Missed::Above(oldest))
+            })
+        );
+
+        let c = core(40, 10);
+        lines(&c, 3000, |i| i >= 2000);
+        let end = space(&c, "hit").end;
+        let r = replies(&job(&c, "hit", Scan::Full { bottom: end - 1 }, 1000));
+        assert_eq!(first_chunk(&r), 1000);
+        assert_eq!(r.last(), Some(&Reply::End { missed: None }));
+    }
+
+    /// 到了上限以后有新输出、新行里没有匹配：增量重扫把活动区原有的匹配找回来，正好凑满名额，不算
+    /// 有没交回的，没交回的照旧只在老的那头。
+    #[test]
+    fn refilling_the_room_exactly_misses_nothing_new() {
+        let c = core(40, 10);
+        lines(&c, 1500, |_| true);
+        let mut f = open("hit");
+        drive(&mut f, &c, true, space(&c, "hit").end - 1);
+        assert_eq!(f.missed, Some(Missed::Above(500)));
+        lines(&c, 3, |_| false);
+        f.output();
+        drive(&mut f, &c, false, space(&c, "hit").end - 1);
+        assert_eq!(rows_kept(&f), (500, 1499, MAX_MATCHES));
+        assert_eq!(f.missed, Some(Missed::Above(500)));
+    }
+
+    /// 和 Session 一样每次有输出都增量重扫：scrollback 满着、老匹配修剪光以后不再带 "+"，和同一时刻
+    /// 整个重扫的结果一样。
+    #[test]
+    fn rescanning_on_every_output_clears_the_cap() {
+        let c = core_with(40, 10, 512 << 10);
+        lines(&c, 5000, |_| true);
+        let mut f = open("hit");
+        drive(&mut f, &c, true, space(&c, "hit").end - 1);
+        let (oldest, ..) = rows_kept(&f);
+        let rescan = |f: &mut FindState| {
+            f.output();
+            drive(f, &c, false, space(&c, "hit").end - 1);
+        };
+        while space(&c, "hit").first <= oldest {
+            lines(&c, 10, |_| false);
+            rescan(&mut f);
+        }
+        lines(&c, 5, |_| true);
+        rescan(&mut f);
+
+        let mut fresh = open("hit");
+        drive(&mut fresh, &c, true, space(&c, "hit").end - 1);
+        assert_eq!(f.matches, fresh.matches);
+        assert!(!fresh.status().capped, "the premise");
+        assert!(!f.status().capped);
+    }
+
+    /// 增量重扫退成整个重扫（布局变了、扫到一半 Stale）只经过 `Begin`：之前记下的没交回的作废，
+    /// 按这次扫的重新算。
+    #[test]
+    fn a_rescan_turned_full_forgets_what_was_left_out() {
+        let mut f = open("hit");
+        let (id, ..) = f.begin(true, 100);
+        let begin = |full| Reply::Begin {
+            space: sp(0, 90, 130),
+            full,
+            from: 0,
+        };
+        let ten = || Reply::Chunk {
+            up: true,
+            matches: (0..10).map(|i| at(10 + i, 0, 3)).collect(),
+        };
+        f.reply(id, begin(true));
+        f.reply(id, ten());
+        f.reply(
+            id,
+            Reply::End {
+                missed: Some(Missed::Unknown),
+            },
+        );
+        assert!(f.status().capped);
+        f.output();
+        let (id, ..) = f.begin(false, 100);
+        f.reply(id, begin(true));
+        f.reply(id, ten());
+        f.reply(id, Reply::End { missed: None });
+        assert!(!f.status().capped);
     }
 
     /// 到了上限以后活动区的匹配没了（清屏），总数掉到上限以下，可没交回的老匹配还没修剪掉：照样带
