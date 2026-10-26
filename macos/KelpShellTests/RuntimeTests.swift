@@ -469,7 +469,7 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(appMenu.items.last?.tag, Int(spec.quit.id))
         XCTAssertTrue(spec.menus.contains { $0.role == .window })
         var ids: [String: UInt32] = [:]
-        for case let .command(id, title, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
+        for case let .command(id, title, _, _, _) in spec.appItems + spec.menus.flatMap(\.items) {
             ids[title] = id
         }
         let newTab = try XCTUnwrap(ids["New Tab"])
@@ -542,7 +542,7 @@ final class RuntimeTests: XCTestCase {
         // sheet 是 key 时校验走窗口：有终端窗口时 New Tab 只在窗口那条路上能用。
         let spec = try XCTUnwrap(runtime.menuSpec())
         var newTab: UInt32?
-        for case let .command(id, title, _, _) in spec.menus.flatMap(\.items) where title == "New Tab" {
+        for case let .command(id, title, _, _, _) in spec.menus.flatMap(\.items) where title == "New Tab" {
             newTab = id
         }
         let id = try XCTUnwrap(newTab)
@@ -571,7 +571,7 @@ final class RuntimeTests: XCTestCase {
     func commandID(_ runtime: Runtime, _ title: String) throws -> UInt32 {
         let spec = try XCTUnwrap(runtime.menuSpec())
         var found: UInt32?
-        for case let .command(id, name, _, _) in spec.appItems + spec.menus.flatMap(\.items)
+        for case let .command(id, name, _, _, _) in spec.appItems + spec.menus.flatMap(\.items)
         where name == title {
             found = id
         }
