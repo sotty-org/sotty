@@ -860,12 +860,16 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
   - 摆放 `set_chrome_rect(rect)`：
     - 按物理像素取整，两条边各自四舍五入；像素位置没变时什么都不做。
     - 父层的 `geometryFlipped` 每次现读，没翻转时按父层的高度换算 y。
-    - 宽或高是 0 时藏起来。
+    - 宽或高是 0 时藏起来。x 可以是负的（侧栏滑出窗口的左边），整个落在窗口外面时也藏起来。
     - `set_scale_factor` 在同一次调用里改 sublayer 的 contentsScale、重摆。
   - drawable 按台阶取整（kelp-10 2026-10-26 定，`chrome_side`）：拖侧栏、侧栏动画时矩形每帧都变，每次 configure 都要等 GPU 做完，见本节最后的"开销"。
     - 宽和高各自向上取整到 64 px 的倍数，跨过台阶才 configure。
     - 变窄时要比现在窄过一整个台阶才缩，缩完留一个台阶的余量：在台阶边上来回拖不反复 configure。drawable 最多比矩形大 127 px。
     - 换 scale 时从头取整。
+  - 拖侧栏、侧栏动画期间预留 drawable（kelp-10 2026-10-26 定，`set_chrome_rect_reserving`）：光靠台阶，拖动 900 帧里还有 56 次 configure，动画 299 次，p99 没降。
+    - appcore 的 `chrome_reserve` 给出这段时间里 canvas 最宽的时候：拖动时取按下时的宽度和侧栏最宽能拖到的宽度里大的那个（拖到待收起再松手、滑走也算在这次拖动里）；动画时取侧栏全开的宽度。不拖、不滑时是 0。
+    - 预留期间 drawable 只变大不变小，侧栏滑动时 chrome 层只挪位置。所以一次拖动或一次收起、展开只在开始时 configure 一次，中途窗口变窄也不缩。
+    - 最后一次预留之后再留 1 s（`CHROME_HOLD`），其间又开始拖或滑就接着留。到点时 `next_wakeup_of(Layer::Chrome)` 到期，tick 排上一帧，这一帧两层都画，摆放时缩回台阶。一次手势一共 2 次 configure。
     - sublayer 的 bounds 和 drawable 一样大，左上角对齐矩形的左上角。drawable 正好是 bounds 乘 contentsScale，Core Animation 不缩放，不靠 contentsGravity，也不用管父层翻不翻转。
     - 多出来的右边和底边每帧清成全透明，UI 的裁剪框是矩形，越界的东西画不进去。离屏时 `read_offscreen_of(Layer::Chrome)` 照旧读矩形那么大。
     - 【实测】Core Animation 合成以后的像素离屏拿不到：CARenderer 画到 MTLTexture、`renderInContext` 都画不出 CAMetalLayer 的 drawable（CARenderer 连普通 layer 都没画出来）。所以测试证明的是 drawable 和 bounds 1:1、纹理里的内容 1:1、多出来的部分透明，屏上的样子交给手动验收第 1 条。
@@ -905,18 +909,26 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - 矩形按物理像素取整，换 scale 时重算。
     - `the_rounded_up_drawable_is_clear_outside_the_rect`：drawable 取整到 320×384（矩形 301×360），矩形外面全透明，越过矩形画的色块被裁在矩形里。上面的两层叠加测试里矩形也不是台阶的倍数，所以内容没被缩放也由它证明。
     - `dragging_the_sidebar_resizes_the_drawable_only_across_steps`：每次拖 2 pt，220 到 260 pt 再拖回来，只改 4 次大小；在台阶边上来回 20 次不改。
+    - `a_reserved_drawable_shrinks_a_second_after_the_reserve_ends`（自己给时间）：预留时扩到 832 px，预留期间矩形变窄不缩；预留结束后不缩，唤醒时间是最后一次预留之后 1 s；1 s 内又预留就从那一次起再算；没到点不缩，到点那一次摆放缩回 512 px（440 px 的矩形取整到 448，缩完留一个台阶）。
+    - `a_chrome_layer_partly_left_of_the_window_composites_in_place`：矩形 x 是负的（[-121, 0, 301, 360] px），两层叠出来和一层里画的逐像素比。
     - 没加 chrome 层时不能在 chrome 层上画。
   - kelp-render `renderer.rs` 的 `chrome_drawables_grow_by_steps_and_shrink_late`：取整和回差的边界值。
-  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽为 0 时藏起来、drop 后摘掉。
+  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽为 0 时藏起来、x 是负的时照样摆、整个在窗口左边或右边外面时藏起来、drop 后摘掉。
   - kelp-render `image.rs` 的 `chrome_frames_do_not_age_grid_images`。
   - kelp-appcore `session/tests/layers.rs`：只画一层的每条路径都有一个测试，另一层该画的时候也有测试（标题变了、挪了位置、spinner 到点、别的请求）。还有两条用离屏渲染器读像素：有 chrome 层时网格层上没有 tab 条；加不上 chrome 层时 tab 条画在网格层上，每帧都画网格层。
   - kelp-appcore `the_canvas_covers_everything_the_tab_bar_draws`：各种布局下单独画 tab_ui，canvas 外面的像素都是清屏色。
+  - kelp-appcore `session/tests/chrome_reserve.rs`（真的 Session、离屏渲染器，左侧栏 1600×1000 px、2x）：
+    - 收起侧栏：动画第一帧改一次大小，之后每帧只挪位置、两层都画，x 一路变小到负的；放完不当场缩，没到点时 tick 不要帧，到点要一帧、两层都画、缩一次。
+    - 滑到一半反向、展开放完马上收起：都不再改大小。
+    - 拖分隔条：按下后的第一帧扩到 832 px，拖宽拖窄、拖动中窗口变窄、拖到待收起松手滑走都不改大小，滑完 1 s 后缩回。
+    - 拖到一半失焦（手势取消）：取消那一帧不缩，1 s 后缩回。
 - **变异**：
   - kelp-render 16 个，15 个被抓到：位置和裁剪框不减原点、globals 的原点写 0、清屏色不透明、离屏纹理和 surface 不跟着改大小、`next_wakeup` 不看 chrome 层、chrome 层的帧也推进图片缓存、不读 `geometryFlipped`、不设 actions、drop 不摘 sublayer、换 scale 不重摆、chrome 层不进同步 present、摆放不开同步期、宽为 0 不藏、spinner 的时间记到网格层。
   - 没抓到的 1 个：chrome 层的帧也调图片缓存的 `end_frame`。老化只看 `begin_frame` 推进的帧号，单独改 `end_frame` 结果不变，是等价变异。
   - `add_sublayer` 原来还设了 `setOpaque(false)`，变异成 true 也没差别：`chrome_surface` 要求非 Opaque 的 alpha mode，configure 时 wgpu 自己会设 opaque = false。这一行删了，测试照样查 `isOpaque`。
   - kelp-appcore 15 个全被抓到：输出和闪烁走两层都画的 `redraw`、tick 时网格层总当成到点、不看 tab_ui 的版本、不记 `chrome_drawn`、挪了位置不画网格层、到点的 spinner 不补画、canvas 不算开关和加号、不加 chrome 层、不设 chrome 层的矩形、两层时 tab_ui 也画在网格层、单层时 tab_ui 不画、没说哪层时什么都不画、tick 不管重试、单层时不画网格层、请求互相覆盖。
   - 按台阶取整（2026-10-26）11 个全被抓到：不取整、变窄没有回差、缩完不留余量、从不缩（这 4 个单元测试和集成测试各自都抓到）、每次摆放都改大小、globals 的 screen 用矩形的大小（内容被压扁）、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、换 scale 不从头取整、读回不裁成矩形、高度不取整。原来的离屏纹理不改大小、surface 不重配、不读 `geometryFlipped`、宽为 0 不藏 4 个按新代码重做，也都被抓到。
+  - 预留 drawable（2026-10-26）18 个全被抓到：结束后不留、留的时候又预留不续、到点晚一刻才算到、留的时候也缩、不设缩的唤醒、预留期间也报唤醒、不看预留的宽度、x 不许是负的、在窗口外面也显示、提前返回时不看 drawable 的大小、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、读回不裁成矩形；appcore 不给预留、拖动不算侧栏最宽能拖到的宽度、拖动按现在的宽度算、动画不预留、动画按收起后的宽度算。
   - 没有测试的：`chrome_surface` 拿不到非 Opaque alpha mode 时报错那条路（Metal 上总有 PostMultiplied，造不出来）；lifecycle 里 `add_chrome_layer` 失败只记 warn 那一句（单层的行为用离屏渲染器测了，见上面）。
 - **开销**：【实测，2026-10-25，M5，release】真的 Session（测试的 fake tab，不挂窗口的 CAMetalLayer），窗口 1440×900 pt、2x，按 60 Hz 的 vsync 走 tick 和 render。网格上方布局是 178×55，左侧栏是 151×57，屏幕写满随机字符。
   - 和 main 0bbc9c44 交错跑，顺序随机，每组 3 轮，每次 15 s。拿两个锁槽，开跑时外部负载小于 4 核，任何一秒超过 6 核就作废，48 次一次都没作废。
@@ -974,12 +986,40 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - 拖动时 configure 从每帧一次降到 900 帧 56 次，p50 和主线程 CPU 跟着降了：和 main 的比值，p50 从 3.2 倍降到 2.4 倍，CPU 从 2.0 倍降到 1.6 倍。
     - p99 和最大值基本没变（p99 仍是 main 的 2.8 倍，最大 4.5 ms）。56 次 configure 占 6% 的帧，比 1% 多，p99 落在这些帧上；每次 configure 本身还是那么贵。
     - 动画几乎没变：一次收起或展开约 12 帧扫过整个侧栏宽度，每帧跨好几个台阶，900 帧里还有 299 次 configure。
-    - 【推断】要把 p99 和最大值降下来，拖动和动画期间就不能 configure：比如开始拖、开始滑时按侧栏最大宽度预留 drawable，拖完、滑完再缩回台阶。这样每次拖动只在开始和结束各 configure 一次，代价是这段时间每个窗口暂时多占约 10 MiB。没实现，等 kelp-10 定。
+    - 【推断】要把 p99 和最大值降下来，拖动和动画期间就不能 configure。kelp-10 定了预留 drawable，复测见下面。
   - 每个窗口多用的内存（只有 spinner、静止时，同一轮两边的中位数相减）：上方 +2.2 MiB，左侧栏 +6.4 MiB。上一轮是 +1.6、+6.3，差别在噪声以内。【推断】取整多出来的 drawable 约 0.5 MiB（左侧栏 448×1856 对 440×1800 px，3 个）。拖动时 chrome 层比 main 多约 13.8 MiB：侧栏拖到最宽 360 pt，drawable 也跟着变宽。
     - main 这一轮又有 2 次多了约 23 MiB（动画组 191.2、192.5 MiB，第三次 168.7）。
+  - 拖动、动画期间预留 drawable 以后复测（【实测】2026-10-26，chrome 层 2db04802 对 main 0bbc9c44，同样的设置，左侧栏，每组 3 轮，每次 15 s，24 次一次都没作废）。每帧之后采一次 phys_footprint，报最大值。场景：
+    - 拖动、动画：和上面一样连着来。动画连着收起展开，两次之间不到 1 s，预留一直没结束。
+    - 一次一个手势：drag1 是按住拖 1 s 松手；slide1 是放一次收起或展开。每次之后停 1.5 s，过了缩的时间，每 15 s 里 7 次和 9–10 次。
+
+    | | main | chrome 层 |
+    |---|---|---|
+    | 拖动，每帧 p50 | 0.36 ms | 0.68 |
+    | 拖动，每帧 p99 | 1.38 | 2.11 |
+    | 拖动，每帧最大 | 1.79 | 2.87 |
+    | 拖动，900 帧里 configure | 0 | 0 |
+    | 拖动，主线程 CPU | 27.9 ms/s | 36.6 |
+    | 拖动，内存峰值 | 182.3 MiB（179.7–200.2） | 190.8（190.8–201.3） |
+    | 动画，每帧 p50 | 0.39 | 0.62 |
+    | 动画，每帧 p99 | 1.31 | 2.10 |
+    | 动画，每帧最大 | 1.94 | 2.90 |
+    | 动画，900 帧里 configure | 0 | 0 |
+    | 动画，主线程 CPU | 30.7 | 33.7 |
+    | 一次拖动，configure | 0 | 2（18 次里 15 次；3 次是 1） |
+    | 一次收起或展开，configure | 0 | 2（25 次全是） |
+    | 一次一个手势，每帧 p99（拖动 / 动画） | 1.29 / 0.70 | 2.49 / 3.31 |
+    | 一次一个手势，每帧最大（拖动 / 动画） | 1.83 / 2.07 | 6.39 / 4.92 |
+    | 超过 16.7 ms 的帧 | 0 | 0 |
+
+    - 连着拖、连着滑时不再 configure。和同一轮的 main 比，p99 从 2.8 倍降到 1.5–1.6 倍，最大值从 4.1–4.5 ms 降到 2.9 ms，主线程 CPU 从 1.6 倍降到 1.1–1.3 倍。
+    - 一次一个手势时，开始和结束各 configure 一次，那两帧还是贵。动画一次只有约 12 帧，2 帧 configure 占 1/6，p99 落在这些帧上，所以 p99 比连着滑时高。最大 6.4 ms，离 16.7 ms 还远。缩的那一帧本来不用画，所以 chrome 层每 15 s 多画 6–9 帧。
+    - 一次拖动只 configure 1 次的 3 回：【推断】松手时侧栏在 352 pt 以上，台阶的回差不让 832 px 缩（矩形加两个台阶已经超过 832），预留结束后不用缩。每个手势的宽度没记，没核对。
+    - 拖动、动画时还是比 main 慢，但已经不 configure 了：拖动时每帧 CPU 的 p99 是 1.68 对 1.38 ms，墙钟 2.11 ms 里还有约 0.4 ms 在等。【推断】CPU 多出来的是 chrome 层每帧多一次编码、提交和 present，等的可能是同步 present（矩形每帧都挪，同步期一直开着）。没查。
+    - 内存：两边都有双峰，main 3 次里 1 次多约 20 MiB（200.2），chrome 层也 1 次（201.3），所以只比中位数：拖动时峰值比 main 多约 8.5 MiB（上一轮按台阶跟着拖是 +13.8）。预留的 drawable 是 832×1856 px，2 到 3 个是 11.8–17.7 MiB，量到的比这个少。【未查】两边的双峰让这个差值不太可靠，要更多轮才能定。预留结束 1 s 后缩回台阶。
   - 没量到的：WindowServer 多合成一层的开销（layer 不在屏上），要真窗口看。
 - **手动验收**（真窗口，由用户操作）：
-  1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位，侧栏的内容没有被压扁或拉宽。左侧栏、右侧栏各一次，快拖和慢拖各一次。侧栏右边、tab 条下面那一条透明的余量（最多 127 px）看不出来，不挡网格。
+  1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位，侧栏的内容没有被压扁或拉宽。左侧栏、右侧栏各一次，快拖和慢拖各一次。侧栏右边、tab 条下面那一条透明的余量（最多 127 px，拖动和动画期间和之后 1 s 内更宽）看不出来，不挡网格。侧栏滑进滑出时 tab 条和网格的边对齐，不出现一帧的错位。
   2. 改窗口大小（拖角、双击标题栏放大）：tab 条和网格一起动，不闪。
   3. 把窗口拖到另一块 scale 不同的屏：tab 条的文字清楚，位置对。
   4. 进出原生全屏：tab 条的位置对。
