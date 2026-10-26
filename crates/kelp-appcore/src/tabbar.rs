@@ -2426,6 +2426,15 @@ mod tests {
             header("Working", 12, true, false, Some(TabStatus::Blocked(None))),
             header(&long, 3, true, false, None),
             header("Working", 1, false, false, None),
+            // 淡入淡出（tab_slide）：透明的不画，半透明的画淡。
+            GroupHeader {
+                fade: 0.0,
+                ..header("Working", 1, false, false, None)
+            },
+            GroupHeader {
+                fade: 0.5,
+                ..header("Working", 1, false, false, None)
+            },
         ];
         let model = TabBarModel {
             tabs: (0..4)
@@ -2450,7 +2459,15 @@ mod tests {
             groups,
         };
         let c = chrome(TabPlacement::Left, w, h);
-        let rows = [Header(0), Tab(0), Header(1), Header(2), Header(3)];
+        let rows = [
+            Header(0),
+            Tab(0),
+            Header(1),
+            Header(2),
+            Header(3),
+            Header(4),
+            Header(5),
+        ];
         let l = layout_for_rows(&c, Some(&rows), model.tabs.len(), 0.0);
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut ui = UiList::new(renderer.text_measurer());
@@ -2511,6 +2528,14 @@ mod tests {
             pixels(chevron(1)),
             "collapsed looks expanded"
         );
+
+        // 淡入淡出：透明的一点墨迹都没有；半透明的画了，但比不透明的淡。
+        // 最右边是侧栏的分隔线，不算。
+        let r = l.headers[4];
+        let inside = Rect::new(r.x, r.y, r.w - 2.0, r.h);
+        assert_eq!(inked(inside), 0, "a transparent header is drawn");
+        assert!(inked(chevron(5)) > 10, "a half-faded header is not drawn");
+        assert_ne!(pixels(chevron(5)), pixels(chevron(3)), "not faded");
 
         // 手：画在箭头后面，同一个标题往后挪一个图标加间距。
         assert!(inked(hand(0)) > 10, "no hand");

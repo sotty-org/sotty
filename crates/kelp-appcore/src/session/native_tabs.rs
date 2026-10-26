@@ -252,9 +252,10 @@ impl Session {
                 .renaming_tab()
                 .and_then(|tab| ws.tabs.iter().position(|t| t == tab)),
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
-            // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的。
+            // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的：组标题按滑动
+            // 这一帧的样子画，带淡入淡出的不透明度，正在淡出的也在里面。
             sliding: ws.tab_slide.moving(),
-            groups: self.group_headers(ws, now),
+            groups: ws.tab_slide.headers(),
         }
     }
 

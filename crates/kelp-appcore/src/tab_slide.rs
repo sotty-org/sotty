@@ -39,14 +39,6 @@ pub struct Groups<'a> {
     pub tabs: &'a [u64],
 }
 
-/// 这一帧画什么：布局，和组标题（[`GroupHeader::fade`] 是这一帧的不透明度）。正在淡出的组标题
-/// 排在最后，`layout.headers` 也多出它们的矩形；它们的下标不和任何一个现在的组对应。
-#[derive(Clone, Debug, PartialEq)]
-pub struct Frame {
-    pub layout: Layout,
-    pub headers: Vec<GroupHeader>,
-}
-
 #[derive(Debug, Default)]
 pub struct TabSlide {
     arrangement: Arrangement,
@@ -75,8 +67,9 @@ struct Moving {
 }
 
 impl TabSlide {
-    /// 这一帧画什么。`target` 是终点，`ids` 依次是它的 tab，`groups` 是它的分组；`pinned` 是
-    /// 跟着指针走的 tab，不滑。`animate` 为 false（减弱动态效果）时直接画终点。
+    /// 这一帧画的布局，组标题画什么见 [`TabSlide::headers`]。`target` 是终点，`ids` 依次是它的
+    /// tab，`groups` 是它的分组；`pinned` 是跟着指针走的 tab，不滑。`animate` 为 false（减弱动态
+    /// 效果）时直接画终点。正在淡出的组标题排在最后，布局的 `headers` 也多出它们的矩形。
     #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
@@ -87,7 +80,7 @@ impl TabSlide {
         pinned: Option<usize>,
         animate: bool,
         now: Instant,
-    ) -> Frame {
+    ) -> Layout {
         let regrouped = self.group_ids != groups.ids
             || ids.iter().zip(groups.tabs).any(|(id, g)| {
                 self.tab_groups
@@ -160,10 +153,13 @@ impl TabSlide {
                 .map(|((id, rect), header)| (*id, *rect, header.clone())),
         );
         self.headers.extend(gone);
-        Frame {
-            layout: out,
-            headers,
-        }
+        out
+    }
+
+    /// 上一帧（刚算完的这一帧）画的组标题，和那一帧布局的 `headers` 一一对应：
+    /// [`GroupHeader::fade`] 是不透明度，正在淡出的排在最后，它们的下标不和任何一个现在的组对应。
+    pub fn headers(&self) -> Vec<GroupHeader> {
+        self.headers.iter().map(|(_, _, h)| h.clone()).collect()
     }
 
     /// 排法或分组变了：从上一帧画的样子出发。
@@ -283,7 +279,7 @@ mod tests {
         animate: bool,
         now: Instant,
     ) -> Layout {
-        let frame = s.frame(
+        let layout = s.frame(
             arrangement,
             ids,
             Groups::default(),
@@ -292,8 +288,8 @@ mod tests {
             animate,
             now,
         );
-        assert!(frame.headers.is_empty());
-        frame.layout
+        assert!(s.headers().is_empty());
+        layout
     }
 
     fn xs(l: &Layout) -> Vec<f32> {
@@ -532,7 +528,14 @@ mod tests {
             &[Row::Header(0), Row::Tab(0), Row::Header(1), Row::Tab(1)],
             2,
         );
-        let before_headers = [header("A"), header("B")];
+        // A 是拖着的 tab 的落点：淡出时不再高亮。
+        let before_headers = [
+            GroupHeader {
+                drop_target: true,
+                ..header("A")
+            },
+            header("B"),
+        ];
         let first = s.frame(
             Arrangement::default(),
             &id,
@@ -546,9 +549,10 @@ mod tests {
             true,
             t0,
         );
-        assert_eq!(first.layout, before);
+        assert_eq!(first, before);
         assert_eq!(
-            first.headers, before_headers,
+            s.headers(),
+            before_headers,
             "the first frame does not fade in"
         );
         assert!(!s.moving());
@@ -565,21 +569,22 @@ mod tests {
         };
         let start = s.frame(Arrangement::default(), &id, groups, &after, None, true, t0);
         assert!(s.moving());
-        assert_eq!(start.layout.tabs[0].tab, before.tabs[0].tab);
-        assert_eq!(start.layout.tabs[1].tab, before.tabs[1].tab);
+        assert_eq!(start.tabs[0].tab, before.tabs[0].tab);
+        assert_eq!(start.tabs[1].tab, before.tabs[1].tab);
         assert_eq!(
-            start.layout.headers[0], before.headers[1],
+            start.headers[0], before.headers[1],
             "B slides from where it was"
         );
-        assert_eq!(
-            start.layout.headers[1], after.headers[1],
-            "C appears in place"
+        assert_eq!(start.headers[1], after.headers[1], "C appears in place");
+        assert_eq!(s.headers()[0].fade, 1.0);
+        assert_eq!(s.headers()[1].fade, 0.0, "C fades in from nothing");
+        assert_eq!(s.headers()[2].title, "A", "A is drawn last, fading out");
+        assert_eq!(start.headers[2], before.headers[0]);
+        assert_eq!(s.headers()[2].fade, 1.0);
+        assert!(
+            !s.headers()[2].drop_target,
+            "a fading header is not a drop target"
         );
-        assert_eq!(start.headers[0].fade, 1.0);
-        assert_eq!(start.headers[1].fade, 0.0, "C fades in from nothing");
-        assert_eq!(start.headers[2].title, "A", "A is drawn last, fading out");
-        assert_eq!(start.layout.headers[2], before.headers[0]);
-        assert_eq!(start.headers[2].fade, 1.0);
 
         let half = s.frame(
             Arrangement::default(),
@@ -592,13 +597,11 @@ mod tests {
         );
         let left = 1.0 - crate::sidebar_anim::ease_out(0.5);
         let y = |from: Rect, to: Rect| to.y + (from.y - to.y) * left;
-        assert!(
-            (half.layout.tabs[0].tab.y - y(before.tabs[0].tab, after.tabs[0].tab)).abs() < 0.01
-        );
-        assert!((half.layout.headers[0].y - y(before.headers[1], after.headers[0])).abs() < 0.01);
-        assert!((half.headers[1].fade - (1.0 - left)).abs() < 0.001);
-        assert!((half.headers[2].fade - left).abs() < 0.001);
-        assert_eq!(half.layout.headers[2], before.headers[0], "A does not move");
+        assert!((half.tabs[0].tab.y - y(before.tabs[0].tab, after.tabs[0].tab)).abs() < 0.01);
+        assert!((half.headers[0].y - y(before.headers[1], after.headers[0])).abs() < 0.01);
+        assert!((s.headers()[1].fade - (1.0 - left)).abs() < 0.001);
+        assert!((s.headers()[2].fade - left).abs() < 0.001);
+        assert_eq!(half.headers[2], before.headers[0], "A does not move");
 
         let end = s.frame(
             Arrangement::default(),
@@ -609,8 +612,8 @@ mod tests {
             true,
             t0 + DURATION,
         );
-        assert_eq!(end.layout, after);
-        assert_eq!(end.headers, after_headers);
+        assert_eq!(end, after);
+        assert_eq!(s.headers(), after_headers);
         assert!(!s.moving(), "no frames once it lands");
     }
 
@@ -642,12 +645,12 @@ mod tests {
         let half = t0 + DURATION / 2;
         s.frame(Arrangement::default(), &id, merged, &one, None, true, t0);
         let gone = s.frame(Arrangement::default(), &id, merged, &one, None, true, half);
-        let k = gone.headers[1].fade;
+        let k = s.headers()[1].fade;
         assert!(k > 0.0 && k < 1.0, "{k}");
         let back = s.frame(Arrangement::default(), &id, both, &two, None, true, half);
-        assert_eq!(back.headers.len(), 2, "B is not drawn twice");
-        assert_eq!(back.headers[1].fade, k);
-        assert_eq!(back.layout.headers[1], gone.layout.headers[1]);
+        assert_eq!(s.headers().len(), 2, "B is not drawn twice");
+        assert_eq!(s.headers()[1].fade, k);
+        assert_eq!(back.headers[1], gone.headers[1]);
     }
 
     /// 收起、展开组（组和每个 tab 所在的组都没变）不滑；减弱动态效果时换组直接到终点。藏在收起
@@ -680,7 +683,7 @@ mod tests {
             3,
         );
         let frame = s.frame(Arrangement::default(), &id, groups, &shut, None, true, t0);
-        assert_eq!(frame.layout, shut);
+        assert_eq!(frame, shut);
         assert!(!s.moving(), "collapsing is not a new arrangement");
 
         // t1 藏着的时候换到 B：它不从零大小的矩形滑出来，直接画在终点。
@@ -700,16 +703,91 @@ mod tests {
             3,
         );
         let frame = s.frame(Arrangement::default(), &id, moved, &into_b, None, true, t0);
-        assert_eq!(frame.layout.tabs[1], into_b.tabs[1]);
+        assert_eq!(frame.tabs[1], into_b.tabs[1]);
         assert_eq!(
-            frame.layout.tabs[2], shut.tabs[2],
+            frame.tabs[2], shut.tabs[2],
             "t2 slides down from where it was"
         );
         assert!(s.moving());
 
+        // t1 换回收起的 A，藏起来：直接到零大小，不缩着滑过去。
+        s.rewind(DURATION);
+        s.frame(Arrangement::default(), &id, moved, &into_b, None, true, t0);
+        let frame = s.frame(Arrangement::default(), &id, groups, &shut, None, true, t0);
+        assert_eq!(frame.tabs[1], shut.tabs[1], "hidden at once");
+        assert!(s.moving(), "t2 slides back up");
+
         let frame = s.frame(Arrangement::default(), &id, groups, &open, None, false, t0);
-        assert_eq!(frame.layout, open);
-        assert_eq!(frame.headers, headers);
+        assert_eq!(frame, open);
+        assert_eq!(s.headers(), headers);
         assert!(!s.moving());
+    }
+
+    /// 打开分组：每个 tab 所在的组以前没有记录，靠组的列表变了发现。组标题淡入，tab 滑到组里。
+    #[test]
+    fn turning_grouping_on_slides() {
+        let mut s = TabSlide::default();
+        let t0 = Instant::now();
+        let id = ids(2);
+        let plain = side(&[Row::Tab(0), Row::Tab(1)], 2);
+        ungrouped(&mut s, Arrangement::default(), &id, &plain, None, true, t0);
+        let headers = [header("A")];
+        let grouped = side(&[Row::Header(0), Row::Tab(0), Row::Tab(1)], 2);
+        let groups = Groups {
+            ids: &[1],
+            headers: &headers,
+            tabs: &[1, 1],
+        };
+        let frame = s.frame(
+            Arrangement::default(),
+            &id,
+            groups,
+            &grouped,
+            None,
+            true,
+            t0,
+        );
+        assert!(s.moving());
+        assert_eq!(frame.tabs[0], plain.tabs[0], "slides from where it was");
+        assert_eq!(s.headers()[0].fade, 0.0);
+    }
+
+    /// 只有组标题变：新开的 tab 进了一个新组（它没画过，不滑），或者最后一组的最后一个 tab
+    /// 关掉了。别的都没动，组标题照样淡入、淡出，要帧。
+    #[test]
+    fn a_header_alone_fades() {
+        let mut s = TabSlide::default();
+        let t0 = Instant::now();
+        let one = [TabId::from_raw(0)];
+        let two = ids(2);
+        let a_only = side(&[Row::Header(0), Row::Tab(0)], 1);
+        let a_headers = [header("A")];
+        let a = Groups {
+            ids: &[1],
+            headers: &a_headers,
+            tabs: &[1],
+        };
+        s.frame(Arrangement::default(), &one, a, &a_only, None, true, t0);
+        let both = side(
+            &[Row::Header(0), Row::Tab(0), Row::Header(1), Row::Tab(1)],
+            2,
+        );
+        let both_headers = [header("A"), header("C")];
+        let with_c = Groups {
+            ids: &[1, 3],
+            headers: &both_headers,
+            tabs: &[1, 3],
+        };
+        s.frame(Arrangement::default(), &two, with_c, &both, None, true, t0);
+        assert!(s.moving(), "C fades in");
+        assert_eq!(s.headers()[1].fade, 0.0);
+
+        s.rewind(DURATION);
+        s.frame(Arrangement::default(), &two, with_c, &both, None, true, t0);
+        assert!(!s.moving());
+        s.frame(Arrangement::default(), &one, a, &a_only, None, true, t0);
+        assert!(s.moving(), "C fades out");
+        assert_eq!(s.headers().len(), 2);
+        assert_eq!(s.headers()[1].title, "C");
     }
 }

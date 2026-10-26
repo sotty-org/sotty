@@ -1460,6 +1460,14 @@ fn regrouping_slides_and_then_stops_asking_for_frames() {
     report(&mut h.app, p0, AgentState::Working);
     h.app.render(WIN);
     assert!(ws(&h.app).tab_slide.moving(), "t0 slides into Working");
+    // 画的是滑动这一帧的组标题：Working 刚出现，从透明开始。
+    let model = h.app.tab_bar_model(ws(&h.app));
+    let titles: Vec<_> = model
+        .groups
+        .iter()
+        .map(|g| (g.title.as_str(), g.fade))
+        .collect();
+    assert_eq!(titles, [("Working", 0.0), ("Other", 1.0)]);
     assert_eq!(frames(&mut h.app), [WIN]);
     h.app.render(WIN);
     assert_eq!(frames(&mut h.app), [WIN], "the next frame of the slide");
@@ -1481,6 +1489,21 @@ fn regrouping_slides_and_then_stops_asking_for_frames() {
     frames(&mut h.app);
     h.app.render(WIN);
     assert_eq!(frames(&mut h.app), []);
+}
+
+/// 组的列表没变、只有一个 tab 换了组：也滑。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_changing_groups_alone_slides() {
+    use kelp_agents::AgentState;
+    let (mut h, t) = seen_in_groups();
+    // Working 是 t1 t3，Other 是 t0 t2。t0 开始跑，进 Working，两个组都还在。
+    let p0 = h.app.panes.focused_id(t[0]).unwrap();
+    report(&mut h.app, p0, AgentState::Working);
+    h.app.render(WIN);
+    let groups = h.app.sidebar_groups(WIN).unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(ws(&h.app).tab_slide.moving());
 }
 
 /// 侧栏分组时就地改名：按画出来的行滚，露出要改名的 tab。

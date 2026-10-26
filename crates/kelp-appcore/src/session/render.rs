@@ -185,12 +185,9 @@ impl Session {
             });
             let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
             let mut sliding = false;
-            if let (Some(drawn), Some(mut model)) = (drawn, model)
+            if let (Some(drawn), Some(model)) = (drawn, model)
                 && let Some(w) = self.windows.view_mut(win)
             {
-                // 组标题按滑动这一帧的样子画：淡入淡出的不透明度，正在淡出的也在里面。
-                model.groups = drawn.headers;
-                let drawn = drawn.layout;
                 tabbar::build(&mut w.tab_ui, &model, &drawn, &key.colors);
                 w.chrome_rect = tabbar::canvas(&drawn);
                 w.tab_bar = Some(key);
