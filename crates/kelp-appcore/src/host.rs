@@ -232,12 +232,21 @@ pub struct NativeTab {
 // 标题、说明可能带路径、主机名：只给字节数。
 impl std::fmt::Debug for NativeTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // tooltip 是跟着 status 的固定文字，不用打。
+        let Self {
+            id,
+            title,
+            status,
+            tooltip: _,
+            exited,
+            detail,
+        } = self;
         f.debug_struct("NativeTab")
-            .field("id", &self.id)
-            .field("title", &format_args!("<{} bytes>", self.title.len()))
-            .field("status", &self.status)
-            .field("exited", &self.exited)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .field("id", id)
+            .field("title", &format_args!("<{} bytes>", title.len()))
+            .field("status", status)
+            .field("exited", exited)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
             .finish()
     }
 }
@@ -614,6 +623,11 @@ mod tests {
         let shown = format!("{tab:?}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("detail_bytes: Some(15)"), "{shown}");
+        // 整串比对：多打一个字段也会挂。
+        assert_eq!(
+            shown,
+            "NativeTab { id: TabId(1), title: <3 bytes>, status: Some(Error), exited: false, detail_bytes: Some(15) }"
+        );
     }
 
     #[test]
