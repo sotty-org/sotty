@@ -1645,7 +1645,7 @@ fn tear_first_tab(h: &mut Offscreen) {
         .pointer_moved(WIN, px(x, l.bar.y + l.bar.h + TEAR + 1.0));
 }
 
-/// 拖 tab 的缩略图（[`crate::thumbnail`]）：过了阈值才开始画；Esc、在栏里松手、失焦时丢掉。拖出时已经
+/// 拖 tab 的缩略图（[`crate::thumbnail`]）：过了阈值才开始画；Esc、在栏里松手、失焦、双击时丢掉。拖出时已经
 /// 画好就跟着 BEGIN_TAB_DRAG 发，画的是整个网格区域（pane 从区域的左上角画起），长边 200 pt；这时
 /// 不再发 DRAG_IMAGE。
 #[test]
@@ -1668,6 +1668,15 @@ fn a_tab_drag_brings_its_thumbnail() {
     h.app.focus_changed(WIN, false);
     assert_eq!(h.app.thumbs.key(), None, "focus lost");
     h.app.focus_changed(WIN, true);
+    h.app.mouse_button(WIN, left, false, None);
+    drain(&mut h.app, |_| {});
+    // 松开没送到，接着又按同一个 tab：是双击（改名），拖动和缩略图一起丢掉。
+    h.app.set_double_click_interval(Duration::from_secs(60));
+    drag_first_tab(&mut h, a);
+    h.app.mouse_button(WIN, left, true, None);
+    assert_eq!(ws(&h.app).renaming_tab(), Some(a));
+    assert_eq!(h.app.thumbs.key(), None, "double click");
+    h.app.key(WIN, escape());
     h.app.mouse_button(WIN, left, false, None);
     drain(&mut h.app, |_| {});
 

@@ -1281,7 +1281,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             draw(ui, layout, header, rect, lit, colors);
         }
     }
-    let next = next_on_screen(layout, model.tabs.len());
+    let separated = separated(model, layout);
     let dim = faded(colors, COLLAPSE_DIM);
     let base = colors;
     for i in order {
@@ -1297,12 +1297,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
                 && matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i),
             close_hovered: model.hovered == Some(Hit::Close(i)),
             title: model.renaming != Some(i),
-            // 横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠行距就分得开。拖动时 tab
-            // 不在原来的位置上，不画。
-            separator: !layout.vertical
-                && model.dragging.is_none()
-                && !active
-                && next(i).is_some_and(|n| n != model.active),
+            separator: separated(i),
             bare: false,
         };
         draw_tab(ui, layout, &model.tabs[i], &layout.tabs[i], look, colors);
@@ -1446,21 +1441,47 @@ fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     }
 }
 
-/// 横排时画在第 `i` 个 tab 右边、紧挨着它的 tab。不分组时就是下一个 tab；分组时 tab 按组排，
-/// 和列表的顺序不同，按画出来的位置找，中间隔着组标签的不算。
-fn next_on_screen(layout: &Layout, count: usize) -> impl Fn(usize) -> Option<usize> + '_ {
+/// 第 `i` 个 tab 右边画不画分隔线：横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠
+/// 行距就分得开；拖动时 tab 不在原来的位置上，不画。边界在整排 tab 的左边上或者更左（左边那个
+/// tab 整个滚出去了）时也不画：线取整后会落在露出区的第一列，左边什么也没有。
+fn separated<'a>(model: &'a TabBarModel, layout: &'a Layout) -> impl Fn(usize) -> bool + 'a {
+    let next = next_on_screen(layout, model.tabs.len(), model.hidden);
+    move |i| {
+        let Some(t) = layout.tabs.get(i).map(|r| r.tab) else {
+            return false;
+        };
+        !layout.vertical
+            && model.dragging.is_none()
+            && i != model.active
+            && t.x + t.w > layout.area.x
+            && next(i).is_some_and(|n| n != model.active)
+    }
+}
+
+/// 横排时画在第 `i` 个 tab 右边、紧挨着它的 tab。不分组时就是后面第一个画出来的 tab；分组时 tab
+/// 按组排，和列表的顺序不同，按画出来的位置找，中间隔着组标签的不算。拖出窗口、原位收起的 tab
+/// （`hidden`，收起的动画里宽度还没到 0）和零大小的 tab 不画，不算。
+fn next_on_screen(
+    layout: &Layout,
+    count: usize,
+    hidden: Option<usize>,
+) -> impl Fn(usize) -> Option<usize> + '_ {
+    let count = count.min(layout.tabs.len());
+    let shown = move |j: usize| {
+        let r = layout.tabs[j].tab;
+        Some(j) != hidden && r.w > 0.0 && r.h > 0.0
+    };
     move |i| {
         if layout.headers.is_empty() {
-            return (i + 1 < count).then_some(i + 1);
+            return (i + 1..count).find(|&j| shown(j));
         }
         let t = layout.tabs.get(i)?.tab;
         let right = t.x + t.w;
-        let shown = |r: Rect| r.w > 0.0 && r.h > 0.0;
         let label_between = |x: f32| layout.headers.iter().any(|h| h.x >= right - 0.5 && h.x < x);
-        layout.tabs[..count.min(layout.tabs.len())]
+        layout.tabs[..count]
             .iter()
             .enumerate()
-            .filter(|&(j, r)| j != i && shown(r.tab) && r.tab.x >= right - 0.5)
+            .filter(|&(j, r)| j != i && shown(j) && r.tab.x >= right - 0.5)
             .min_by(|a, b| a.1.tab.x.total_cmp(&b.1.tab.x))
             .filter(|(_, r)| !label_between(r.tab.x))
             .map(|(j, _)| j)
@@ -2664,14 +2685,91 @@ mod tests {
         let c = top_chrome(Rect::new(0.0, 0.0, 1000.0, H), 0.0);
         let rows = [Header(0), Tab(1), Tab(0), Header(1), Tab(2), Tab(3)];
         let l = layout_for_rows(&c, Some(&rows), &[60.0, 60.0], 5, 0.0);
-        let next = next_on_screen(&l, 5);
+        let next = next_on_screen(&l, 5, None);
         assert_eq!(next(1), Some(0));
         assert_eq!(next(0), None, "a label comes next");
         assert_eq!(next(2), Some(3));
         assert_eq!(next(3), None, "the last one");
         let plain = layout_for_rows(&c, None, &[], 3, 0.0);
-        let next = next_on_screen(&plain, 3);
+        let next = next_on_screen(&plain, 3, None);
         assert_eq!((next(0), next(1), next(2)), (Some(1), Some(2), None));
+        let next = next_on_screen(&plain, 3, Some(1));
+        assert_eq!(
+            (next(0), next(2)),
+            (Some(2), None),
+            "a torn-out tab is skipped"
+        );
+    }
+
+    /// 哪些 tab 右边画分隔线（不走 GPU）：挨着活动 tab 的不画；拖出窗口、原位收起的 tab 不算
+    /// 邻居，收起的动画里宽度还不是 0 时也一样；收完是零宽，没标 hidden 也不算；竖排、拖动时
+    /// 一条也不画。
+    #[test]
+    fn which_tabs_get_a_separator() {
+        let model = TabBarModel {
+            tabs: (0..4)
+                .map(|i| TabItem {
+                    title: format!("tab {i}"),
+                    status: None,
+                    exited: false,
+                    bypass: false,
+                })
+                .collect(),
+            active: 2,
+            hovered: None,
+            dragging: None,
+            morph: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: Vec::new(),
+        };
+        let lines = |m: &TabBarModel, l: &Layout| {
+            let separated = separated(m, l);
+            (0..m.tabs.len())
+                .filter(|&i| separated(i))
+                .collect::<Vec<_>>()
+        };
+        let bar = Rect::new(0.0, 0.0, 640.0, H);
+        let l = super::layout(bar, 0.0, 4, 0.0);
+        assert_eq!(lines(&model, &l), [0]);
+        let first = TabBarModel {
+            active: 0,
+            ..model.clone()
+        };
+        assert_eq!(lines(&first, &l), [1, 2]);
+
+        let torn = TabBarModel {
+            hidden: Some(1),
+            ..model.clone()
+        };
+        let mut shrinking = l.clone();
+        shrinking.tabs[1].tab.w /= 2.0;
+        assert_eq!(lines(&torn, &shrinking), [] as [usize; 0], "collapsing");
+        let slotted = super::layout(bar, 0.0, 3, 0.0);
+        let collapsed = crate::tabdrag::open_up(
+            &slotted,
+            crate::tabdrag::Opening {
+                count: 4,
+                out: Some(1),
+                gap: None,
+            },
+        );
+        assert_eq!(lines(&torn, &collapsed), [] as [usize; 0], "collapsed");
+        assert_eq!(lines(&model, &collapsed), [] as [usize; 0], "zero width");
+
+        let side = vertical(Rect::new(0.0, 0.0, 220.0, 640.0), 0.0, 4, 3);
+        assert_eq!(lines(&first, &side), [] as [usize; 0], "vertical");
+        let dragging = TabBarModel {
+            dragging: Some(3),
+            ..first.clone()
+        };
+        assert_eq!(lines(&dragging, &l), [] as [usize; 0], "dragging");
     }
 
     #[test]
@@ -3198,7 +3296,9 @@ mod tests {
     }
 
     /// tab 多到要平移、平移到最右：滚到红绿灯那一块下面的 tab 的分隔线被整排 tab 的 clip
-    /// （`layout.area`）裁掉，那一块整段是栏的底色。
+    /// （`layout.area`）裁掉，那一块整段是栏的底色。左边那个 tab 整个滚出去、边界差一点到
+    /// 整排 tab 的左边时，线取整后会落在露出区的第一列上，也不画。拖出窗口、原位收起的 tab
+    /// 不算邻居：它左边那个挨着活动 tab 时不画线。
     #[test]
     fn top_separators_stay_in_the_tab_area() {
         crate::test_util::with_deadline(
@@ -3224,7 +3324,7 @@ mod tests {
         )
         .unwrap();
         let colors = kelp_render::theme::Theme::dark().ui;
-        let mut render = |l: &Layout, active: usize| {
+        let mut render = |l: &Layout, active: usize, hidden: Option<usize>| {
             let model = TabBarModel {
                 tabs: (0..l.tabs.len())
                     .map(|i| TabItem {
@@ -3240,7 +3340,7 @@ mod tests {
                 morph: None,
                 drop_slot: None,
                 faded: None,
-                hidden: None,
+                hidden,
                 floating: None,
                 resizing_sidebar: false,
                 renaming: None,
@@ -3275,7 +3375,7 @@ mod tests {
         let (reserve, count) = (80.0, 30);
         let l = super::layout(bar, reserve, count, f32::MAX);
         assert_eq!(l.area.x, reserve);
-        let (pw, px) = render(&l, count - 1);
+        let (pw, px) = render(&l, count - 1, None);
         // 右边界落在红绿灯那一块里的 tab（都不活动，后面那个也不活动）。
         let hidden: Vec<Rect> = l.tabs[..count - 2]
             .iter()
@@ -3290,6 +3390,44 @@ mod tests {
                 t.x + t.w
             );
         }
+
+        // 平移到第 5 个 tab 的右边界在露出区左边 0.2 pt：取整后是露出区的第一列。
+        let edge = |l: &Layout| l.tabs[5].tab.x + l.tabs[5].tab.w;
+        let start = super::layout(bar, reserve, count, 0.0);
+        let l = super::layout(bar, reserve, count, edge(&start) - (reserve - 0.2));
+        assert!((edge(&l) - (reserve - 0.2)).abs() < 1e-3, "{}", edge(&l));
+        assert_eq!(((edge(&l) * scale).round()), reserve * scale);
+        let (pw, px) = render(&l, count - 1, None);
+        assert!(
+            blank(pw, &px, l.tabs[5].tab),
+            "a separator on the area's first column"
+        );
+        assert!(
+            !blank(pw, &px, l.tabs[6].tab),
+            "the next separator is drawn"
+        );
+
+        // 4 个 tab，第 1 个拖出了窗口、原位收起，第 2 个成了活动 tab：第 0 个和它挨着。
+        let slotted = super::layout(bar, 0.0, 3, 0.0);
+        let opening = crate::tabdrag::Opening {
+            count: 4,
+            out: Some(1),
+            gap: None,
+        };
+        let l = crate::tabdrag::open_up(&slotted, opening);
+        assert_eq!(l.tabs[1].tab.w, 0.0);
+        assert_eq!(l.tabs[1].tab.x, l.tabs[2].tab.x);
+        let (pw, px) = render(&l, 2, Some(1));
+        assert!(
+            blank(pw, &px, l.tabs[0].tab),
+            "a separator against the active tab"
+        );
+        let l = super::layout(bar, 0.0, 4, 0.0);
+        let (pw, px) = render(&l, 2, None);
+        assert!(
+            !blank(pw, &px, l.tabs[0].tab),
+            "drawn when tab 1 is still there"
+        );
     }
 
     /// 侧栏最窄（160 pt）时离屏画分组的侧栏：组里 tab 的标题缩进以后用省略号截断在右边那一格
