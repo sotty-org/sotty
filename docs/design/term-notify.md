@@ -128,6 +128,7 @@
 
 1. kelp-vt：`clean_text` 去掉 C0、C1、DEL 和 bidi 控制字符，截到 4096 字节。OSC 99 的 base64 解码以后也走它。
    - 顺手改一处：通知文字里的 `\t`、`\n`、`\r` 换成空格，不直接删掉，不然两行字会粘在一起。标题的处理不变。
+   - 【读源码】OSC 9、777 的原文里到不了这几个字符：解析器在 OSC 字符串里直接丢掉 C0，`9;a\nb` 到 kelp-vt 时已经是 `ab`。换空格只对 OSC 99 base64 解出来的文字起作用。
 2. appcore：
    - 标题用 `sanitize::clean(…, 120)`：去掉看不见的字符（零宽、Cf 类），限制叠加的组合字符，超长截断加 "…"；
    - 正文用和 `detail_for_display` 同样的办法：连续的空白压成一个空格，再按 `clean` 截到 **512** 个字符；
@@ -224,7 +225,7 @@ kelp-10 10-26 定：A 改派给 kelp-d9（原来是 kelp-7e），B 是 kelp-d9�
 
 | 分支 | 谁 | 内容 | 代码 / 测试（行，估计） | 依赖 |
 |---|---|---|---|---|
-| A vt | kelp-d9 | OSC 99 子集（分段、base64、查询回复、`s=silent`）；9;1–12 不当通知；`9;4;1` 没有或不合法的百分比给 Indeterminate；通知里的空白换成空格；kelp-core 的 `Notify` 加 `silent` | 260 / 230 | 无 |
+| A vt | kelp-d9 | OSC 99 子集（分段、base64、查询回复、`s=silent`）；9;1–12 不当通知；`9;4;1` 没有或不合法的百分比给 Indeterminate；通知里的空白换成空格；RIS 时发 `Progress(Clear)`、清掉没收完的分段；kelp-core 的 `Notify` 加 `silent` | 260 / 230 | 无 |
 | B 标题和转圈 | kelp-d9 | `OscOutcome.title`；pane 的 `status_title`、`progress`；`tab_status` 合并；提示符和退出时清掉；Notify、Progress、Bell 不再落到 debug 那一行（Bell 先显式忽略，D 再接） | 120 / 160 | 无（ABI 不变） |
 | C 通知 | kelp-9c | 先和 kelp-d9 定 kelp.h 的 `TERM_NOTIFY`；`term_notice.rs`；Session 接线；host 的效果和 Debug；ffi 映射；Swift 的 `AgentNotifications` 改成通用的、`TerminalWindowController` 加一个 case；文档 | 340 / 280 | B 合进来以后开（都改 `events.rs` 和 `sync_attention` 附近）；OSC 99 的通知等 A 合进来以后自然就有了 |
 | D 响铃 | kelp-9c（`Icon::Speaker` 也是，开工前告诉 kelp-b1） | §11 全部：pane 的 `bell`、标和清、tab 上合并显示、TABS_CHANGED 的 `"bell"`；kelp-render 的 `Icon::Speaker`；kelp.h 的注释 | 100 / 90 | B 合进来以后开（同样改 `events.rs`、tab 状态合并）；图标可以先做 |
@@ -243,7 +244,7 @@ kelp-10 10-26 定：A 改派给 kelp-d9（原来是 kelp-7e），B 是 kelp-d9�
   - 超长整条丢掉，之后的分段也丢；挂着的分段超过 8 个时淘汰最早的；RIS 清空；
   - `p=?` 回复：两种终止符各一次，回显 `i`，后面跟的 DA1 照常回答；
   - `s=silent` 带出 `silent: true`，别的值和没带都是 false；
-  - `9;9;/tmp` 不产生 Notify；`9;4;1;-1` 和 `9;4;1` 都给 Indeterminate；`9;a\nb` 的正文是 "a b"。
+  - `9;9;/tmp` 不产生 Notify；`9;4;1;-1` 和 `9;4;1` 都给 Indeterminate；OSC 99 base64 正文里的 `\n` 变成空格（OSC 9 的原文到不了 `\n`，见 §4.4）；RIS 时发出 `Progress(Clear)`。
 - B（appcore）：
   - 7501 title 盖过 OSC 0/2 的标题，记录清掉、133;A、子进程退出时恢复；Rename 起的名字始终在最前面；
   - 根记录 Set 时没带 title，标题就清掉；子记录的 title 不用；

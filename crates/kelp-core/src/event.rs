@@ -109,6 +109,8 @@ pub enum TermEvent {
         title: Option<String>,
         body: String,
         source: NotifySource,
+        /// 不出声（OSC 99 的 `s=silent`）。OSC 9、777 恒为 false。
+        silent: bool,
     },
     /// OSC 52 写入。是否放行由 app 按 `ClipboardPolicy` 决定。
     ClipboardStore {
@@ -148,11 +150,13 @@ impl std::fmt::Debug for TermEvent {
                 title,
                 body,
                 source,
+                silent,
             } => f
                 .debug_struct("Notify")
                 .field("title_bytes", &title.as_ref().map(String::len))
                 .field("body_bytes", &body.len())
                 .field("source", source)
+                .field("silent", silent)
                 .finish(),
             Self::ClipboardStore { kind, data } => f
                 .debug_struct("ClipboardStore")
@@ -216,8 +220,11 @@ mod tests {
                     title: Some(raw.into()),
                     body: raw.into(),
                     source: NotifySource::Osc9,
+                    silent: true,
                 },
-                format!("Notify {{ title_bytes: Some({n}), body_bytes: {n}, source: Osc9 }}"),
+                format!(
+                    "Notify {{ title_bytes: Some({n}), body_bytes: {n}, source: Osc9, silent: true }}"
+                ),
             ),
             (
                 TermEvent::ClipboardStore {

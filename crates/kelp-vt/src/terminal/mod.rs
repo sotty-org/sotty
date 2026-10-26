@@ -10,6 +10,7 @@ mod links;
 mod measure;
 mod memory;
 mod mouse;
+mod notify;
 mod ops;
 mod osc;
 mod screen;
@@ -103,6 +104,10 @@ pub(crate) struct State {
     status: status::StatusStore,
     /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
     status_seen: bool,
+    /// 发出过还没清掉的 OSC 9;4 进度：RIS 时补一个 `Progress(Clear)`。
+    progress_shown: bool,
+    /// OSC 99 还没收完的分段。
+    notifications: notify::Notifications,
     clipboard: kelp_core::ClipboardPolicy,
     /// 还没应答的 OSC 52 读取请求（剪贴板种类、请求用的终止符），按到达顺序。
     /// app 的 `reply_clipboard` 只应答其中最早的同种请求；没有请求时不应答，
@@ -515,6 +520,8 @@ impl Terminal {
                 links: Default::default(),
                 status: Default::default(),
                 status_seen: false,
+                progress_shown: false,
+                notifications: Default::default(),
                 clipboard: config.clipboard,
                 clipboard_reads: Vec::new(),
                 modify_other_keys: 0,

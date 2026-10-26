@@ -111,6 +111,12 @@ impl Decoder {
             }
         }
     }
+
+    /// 输入结束。最后一组只剩一个字符（6 位，凑不出一个字节）说明少了字符，返回 None；
+    /// 剩下的其他位当作省略了末尾的 `=`。
+    pub(crate) fn finish(self) -> Option<()> {
+        (self.bits < 6).then_some(())
+    }
 }
 
 pub(crate) fn encode(input: &[u8]) -> String {
@@ -215,6 +221,19 @@ mod tests {
             assert_eq!(out.len(), n, "{}", String::from_utf8_lossy(text));
             assert_eq!(out.capacity(), 12, "{}", String::from_utf8_lossy(text));
         }
+    }
+
+    #[test]
+    fn finish_rejects_a_lone_trailing_character() {
+        let decode = |text: &[u8]| {
+            let (mut d, mut out) = (Decoder::default(), Vec::new());
+            d.feed(&mut out, text)?;
+            d.finish().map(|()| out)
+        };
+        assert_eq!(decode(b"Zm9vYg").unwrap(), b"foob", "no padding");
+        assert_eq!(decode(b"Zm9vYmE").unwrap(), b"fooba");
+        assert_eq!(decode(b"Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(decode(b"Zm9vY"), None, "one character short");
     }
 
     #[test]
