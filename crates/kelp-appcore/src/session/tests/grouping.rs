@@ -1447,6 +1447,103 @@ fn regrouping_keeps_the_scroll_position() {
     assert!(shown(&h.app, last), "revealed after switching tabs");
 }
 
+/// 14 个分组的 tab，活动 tab 是 `active`：先露出它，再让它开始跑、挪到最上面的 Working 组，
+/// 侧栏不跟着滚，它出了露出区。
+#[cfg(target_os = "macos")]
+fn active_moved_out_of_view(active: usize) -> (Offscreen, Vec<FakeTab>) {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 300), 1.0);
+    let tabs: Vec<FakeTab> = (0..14)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    h.app.set_group_by(GroupBy::Status);
+    h.app.switch_tab(WIN, |t| {
+        t.select_index(active);
+    });
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    assert!(active_shown(&h.app));
+    report(&mut h.app, tabs[active].pane, AgentState::Working);
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    assert!(!active_shown(&h.app), "moved to the top, out of view");
+    (h, tabs)
+}
+
+#[cfg(target_os = "macos")]
+fn active_shown(app: &Session) -> bool {
+    let w = ws(app);
+    let l = w.tab_layout(app.windows.view(WIN).unwrap());
+    visible_in(l.area, l.tabs[w.tabs.active_index()].tab)
+}
+
+/// 换组以后不跟着活动 tab 滚，但 tab 数变了（关掉别的 tab），照旧露出活动 tab。
+#[test]
+#[cfg(target_os = "macos")]
+fn closing_another_tab_reveals_the_active_tab_after_a_regroup() {
+    let (mut h, tabs) = active_moved_out_of_view(10);
+    h.app.close_tab(tabs[13].tab);
+    assert_eq!(ws(&h.app).tabs.active_index(), 10, "the same index");
+    h.app.render(WIN);
+    assert!(active_shown(&h.app));
+}
+
+/// 换组以后不跟着活动 tab 滚，但窗口布局变了（改了窗口高度），照旧露出活动 tab。
+#[test]
+#[cfg(target_os = "macos")]
+fn resizing_reveals_the_active_tab_after_a_regroup() {
+    let (mut h, _tabs) = active_moved_out_of_view(13);
+    h.app.resize_view(WIN, (1000.0, 280.0), 1.0);
+    assert!(active_shown(&h.app));
+}
+
+/// 滚到底以后收起一个组，能滚的长度变短了。往上滚一格，侧栏马上动，不先抵掉收起时多出来的那段。
+#[test]
+#[cfg(target_os = "macos")]
+fn scrolling_up_after_collapsing_moves_at_once() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 400), 1.0);
+    let tabs: Vec<FakeTab> = (0..24)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None))
+        .collect();
+    for t in &tabs[..8] {
+        report(&mut h.app, t.pane, AgentState::Working);
+    }
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let side = h.app.windows.view(WIN).unwrap().chrome.tab_strip;
+    // 缩放是 1，逻辑 pt 就是物理像素。
+    let at = (
+        f64::from(side.x + side.w / 2.0),
+        f64::from(side.y + side.h / 2.0),
+    );
+    let wheel = |app: &mut Session, y: f64| {
+        app.tab_wheel(WIN, at, crate::mouse::ScrollDelta::Pixels { x: 0.0, y });
+        app.render(WIN);
+    };
+    let last_y = |app: &Session| {
+        let l = ws(app).tab_layout(app.windows.view(WIN).unwrap());
+        l.tabs[tabs.len() - 1].tab.y
+    };
+    wheel(&mut h.app, -1.0e5);
+    assert_eq!(
+        h.app.sidebar_groups(WIN).unwrap()[0].key,
+        GroupKey::Working,
+        "Working is first"
+    );
+    h.app.toggle_group(WIN, 0);
+    h.app.render(WIN);
+    let before = last_y(&h.app);
+    wheel(&mut h.app, f64::from(tabbar::ROW_HEIGHT));
+    assert_eq!(last_y(&h.app), before + tabbar::ROW_HEIGHT);
+}
+
 /// 换组时 tab 滑过去，组标题淡入淡出：滑的时候每帧要下一帧，放完不再要帧（空闲时不唤醒）。
 /// 打开减弱动态效果时直接到位，不要帧。
 #[test]
