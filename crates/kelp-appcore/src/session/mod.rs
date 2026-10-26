@@ -595,17 +595,15 @@ impl WindowState {
         Some(drag.clone().with_from(from))
     }
 
-    /// 侧栏分组了（上一帧排好的组，[`View::groups`]）。这时侧栏里先不能拖动排序：落点按 tab
-    /// 列表的下标算，和分组后画出来的位置对不上。按下、拖出窗口照旧；在侧栏里拖不动，松开不挪，
-    /// 系统拖动经过时也不让出空位、不收。
+    /// 侧栏分组了（上一帧排好的组，[`View::groups`]）。栏里拖动排序按组算落点
+    /// （[`WindowState::grouped_drag`]）；系统拖动经过时先不让出空位、不收。
     fn grouped(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.groups.is_some())
     }
 
-    /// 栏里正在拖动排序（已经过了阈值），分组的侧栏里没有（[`WindowState::grouped`]）。
+    /// 栏里正在拖动排序（已经过了阈值）。
     fn reordering(&self) -> Option<TabDrag> {
-        self.current_tab_drag()
-            .filter(|drag| drag.dragging() && !self.grouped())
+        self.current_tab_drag().filter(TabDrag::dragging)
     }
 
     /// 正在拖动排序的 tab 的位置（[`WindowState::reordering`]）。
@@ -618,6 +616,9 @@ impl WindowState {
     /// `torn` 见 [`Session::torn_tab`]。
     fn arranged_tab_layout(&self, v: &View, torn: Option<usize>) -> tabbar::Layout {
         if let Some(drag) = self.reordering() {
+            if let Some(grouped) = self.grouped_drag(v, &drag) {
+                return grouped.layout;
+            }
             return drag.arrange(&self.tab_layout(v));
         }
         let opening = self.opening(torn, self.drop_gap());
@@ -662,10 +663,11 @@ impl WindowState {
         crate::tab_slide::Arrangement {
             reorder: self.reordering().and_then(|drag| {
                 let w = self.view.as_ref()?;
-                Some((
-                    self.tabs.get(drag.from())?,
-                    drag.target(&self.tab_layout(w)),
-                ))
+                let place = match self.grouped_drag(w, &drag) {
+                    Some(grouped) => grouped.place,
+                    None => drag.target(&self.tab_layout(w)),
+                };
+                Some((self.tabs.get(drag.from())?, place))
             }),
             out: opening.out.and_then(|i| self.tabs.get(i)),
             gap: opening.gap,
@@ -689,13 +691,17 @@ impl WindowState {
     /// 松手会落到的那一格（没让位时的位置），画虚线框：栏里拖动排序时是要落到的位置，系统拖动
     /// 经过时是让出的空位。`torn` 见 [`Session::torn_tab`]。
     fn tab_drop_slot(&self, torn: Option<usize>) -> Option<Rect> {
-        let w = self.view.as_ref().filter(|_| !self.grouped())?;
+        let w = self.view.as_ref()?;
         if let Some(drag) = self.current_tab_drag() {
+            if self.grouped() {
+                return self.grouped_drag(w, &drag).and_then(|g| g.slot);
+            }
             let layout = self.tab_layout(w);
             let slot = drag.drop_slot(&layout)?;
             return layout.tabs.get(slot).map(|t| t.tab);
         }
-        let gap = self.drop_gap()?;
+        // 系统拖动经过分组的侧栏时不让空位（[`WindowState::grouped`]）。
+        let gap = self.drop_gap().filter(|_| !self.grouped())?;
         // 只有一个 tab 的源窗口不另让空位（[`WindowState::opening`]），框就画在它自己那一格。
         let slotted = self.slotted_layout(w, self.opening(torn, Some(gap)));
         crate::tabdrag::gap_rect(&slotted, gap)
@@ -965,6 +971,12 @@ impl CommandState for WindowCommands<'_> {
         self.win
             .and_then(|win| self.session.windows.get(win))
             .map_or(0, |w| w.tabs.len())
+    }
+
+    fn shown_tab_count(&self) -> usize {
+        self.win
+            .and_then(|win| self.session.windows.get(win))
+            .map_or(0, |w| w.seen_tabs().map_or(w.tabs.len(), |seen| seen.len()))
     }
 
     /// Copy 的菜单校验用，读内核，不像 `ViewText::has_selection` 那样读快照：⌘C 先过菜单校验，

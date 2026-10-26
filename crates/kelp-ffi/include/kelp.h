@@ -281,8 +281,9 @@ typedef enum {
      * 在 view 里面越过列表的两头不算）。只在这时的 kelp_window_mouse_move 里同步发出，每次按下最多发一次；没按着键的移动、
      * 按着别的键的拖动都不发。Swift 当场用这次 leftMouseDragged 调 beginDraggingSession。
      * 发出时 Rust 就结束了 tab 条里的排序拖动（会话开起来以后 view 收不到 mouseUp），被拖的 tab
-     * 原位收起，源窗口切到相邻的 tab（右边一个，没有就左边一个）；窗口里只有它一个时留在原位、
-     * 画淡。直到 kelp_window_drag_end。Esc 这时归拖动会话管。
+     * 原位收起，源窗口切到相邻的 tab（侧栏分组时是侧栏上看到的下一行，没有就上一行；不分组时是
+     * 右边一个，没有就左边一个）；窗口里只有它一个时留在原位、画淡。直到 kelp_window_drag_end。
+     * Esc 这时归拖动会话管。
      * 窗口里只有这一个 tab 时也发：落在别的窗口上照常挪过去（源窗口空了收到 CLOSE_WINDOW），
      * 松在所有窗口外面时 kelp_tab_move_to_new_window 什么也不做。
      * Swift 不开会话（窗口没显示时的测试缝）也合法：就在这次效果回调里调 kelp_window_drag_end。
@@ -1165,8 +1166,9 @@ kelp_string_s kelp_window_visible_text(kelp_window_t win);
  * - find_step：查找栏里的 Return（backward false）、Shift-Return（true），以及栏上的 Previous
  *   Match、Next Match 按钮。往新（往下）是下一个，到头循环。菜单的 ⌘G、⇧⌘G 走 kelp_window_command。
  * - find_close：焦点在查找栏里时的 Esc、Close 按钮。Rust 收起高亮，把当前匹配设成选区（只含空白的
- *   不设），再发 FIND_HIDE；Swift 不自己收起，等 FIND_HIDE。焦点在终端 view 上时，Esc 照常发给
- *   终端程序，不收起查找栏。
+ *   不设），再发 FIND_HIDE；Swift 不自己收起，等 FIND_HIDE。焦点在终端 view 上时，Esc 照常交给
+ *   kelp_window_key：查找栏开着时，Rust 把不带修饰键的 Esc 当成 find_close，不交给终端程序；
+ *   查找栏关着、或者带修饰键时，照常交给程序。拖着 tab 时 Esc 先取消拖动。
  * - find_bar_rect：查找栏现在实际占的矩形（pt，原点在 view 左上角，伸出 FIND_FRAME 区域的部分也
  *   算）。每次放好查找栏（收到 FIND_FRAME 以后、自己改了宽度以后）调一次；NULL 表示不挡。Rust 跳到
  *   匹配时让当前项不落在这块下面（alt screen 没有历史可滚，挡住就挡住）。

@@ -618,6 +618,7 @@ impl Session {
                     }
                 }
                 Some(Hit::Plus) => self.open_tab(win),
+                Some(Hit::GroupMenu) => self.open_group_menu(win),
                 Some(Hit::Header(g)) => self.toggle_group(win, g),
                 Some(Hit::SidebarToggle) => {
                     self.toggle_sidebar(win);
