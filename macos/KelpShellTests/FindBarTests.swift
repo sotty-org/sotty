@@ -94,7 +94,8 @@ final class FindBarTests: XCTestCase {
         XCTAssertEqual(FindStatus(kelp_find_status_s(total: 4, current: 1, flags: 0)).current, 1)
     }
 
-    /// FIND_STATUS 换计数；查询串为空时不显示。带 STEPPED 时播报显示的文字一次，不带时不播报。
+    /// FIND_STATUS 换计数；查询串为空时不显示。带 STEPPED 时播报显示的文字一次，不带时不播报；计数
+    /// 不显示时（还在扫、没有当前项，或者查询串为空）带 STEPPED 也不播报。
     func testStatusShowsAndIsAnnouncedAfterAStep() {
         let bar = open("ls")
         XCTAssertTrue(bar.count.isHidden, "nothing until the first status")
@@ -106,8 +107,15 @@ final class FindBarTests: XCTestCase {
         XCTAssertEqual(announced, ["4 of 120"])
         bar.update(FindStatus(total: 0, current: nil, flags: KELP_FIND_STEPPED.rawValue))
         XCTAssertEqual(announced, ["4 of 120", "No Matches"])
+        let searching = KELP_FIND_SEARCHING.rawValue | KELP_FIND_STEPPED.rawValue
+        bar.update(FindStatus(total: 5, current: nil, flags: searching))
+        XCTAssertTrue(bar.count.isHidden)
+        XCTAssertEqual(announced.count, 2, "a hidden count is not announced")
         bar.show(query: "", caseSensitive: false, focus: false)
         XCTAssertTrue(bar.count.isHidden, "an empty query shows no count")
+        bar.update(FindStatus(total: 120, current: 3, flags: KELP_FIND_STEPPED.rawValue))
+        XCTAssertTrue(bar.count.isHidden)
+        XCTAssertEqual(announced.count, 2, "a hidden count is not announced")
     }
 
     // MARK: 摆放
@@ -220,7 +228,8 @@ final class FindBarTests: XCTestCase {
 
     // MARK: 鼠标
 
-    /// 指针移到查找栏上报一次离开、不报移动；移回终端再照常报。点在查找栏的空白处不落到终端上。
+    /// 指针移到查找栏上报一次离开、不报移动；移回终端再照常报。离开 view 以后再回到查找栏上，又报
+    /// 一次离开。点在查找栏的空白处不落到终端上。
     func testThePointerOverTheBarLeavesTheTerminal() {
         let bar = open()
         bar.place(in: CGRect(x: 0, y: 0, width: 800, height: 500))
@@ -239,6 +248,14 @@ final class FindBarTests: XCTestCase {
         XCTAssertEqual(recorder.moves, [CGPoint(x: 10, y: 490)])
         move(onBar)
         XCTAssertEqual(recorder.exits, 2)
+        view.mouseExited(
+            with: NSEvent.enterExitEvent(
+                with: .mouseExited, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0,
+                userData: nil)!)
+        XCTAssertEqual(recorder.exits, 3)
+        move(onBar)
+        XCTAssertEqual(recorder.exits, 4, "a new visit to the bar leaves the terminal again")
 
         bar.mouseDown(
             with: NSEvent.mouseEvent(
