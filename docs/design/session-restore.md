@@ -1,6 +1,6 @@
 # S2 会话恢复：方案
 
-> 开发人员 3（kelp-d9）· 2026-10-24 · 状态：方案，待用户和 orchestrator 定。不含代码。
+> 开发人员 3（kelp-d9）· 2026-10-24 · 状态：用户 2026-10-26 已定（见 §6），排在分组和查找之后。不含代码。
 > 约束：`direction.md` §2 的 S2（只恢复布局、目录、标题和 id，不恢复进程；一个状态源在 Rust），以及用户 2026-10-24 说的"尽量不往用户的机器上写文件"。
 
 ## 1. 恢复什么，不恢复什么
@@ -29,14 +29,18 @@
 
 - Rust 把会话编成一段带版本号的字节（JSON）。Swift 在 `encodeRestorableState(with:)` 里原样存进去，恢复时原样交回 Rust。
 - Kelp 自己不建文件，存哪里、什么时候删都归系统管。
-  - 【推断，未在本机核对】系统存在 `~/Library/Saved Application State/com.hjdmlabs.kelp.savedState`，窗口的位置和大小也由系统一起存。
+  - 【未验证】存在哪里。原来推断是 `~/Library/Saved Application State/com.hjdmlabs.kelp.savedState`（Debug 构建是 `com.hjdmlabs.kelp.debug`；Kelp 没开沙盒），窗口的位置和大小也由系统一起存。2026-10-26 在开发机（Darwin 27.0.0）上只看名字和数量，没读内容：
+    - 【实测】`~/Library/Saved Application State` 目录不存在；
+    - 【实测】~/Library 下（Containers 外深度 5、Containers 和 Group Containers 里深度 6）没有一个 `*.savedState`；723 个沙盒容器里有 `Data/Library/Saved Application State` 目录，都是空的；
+    - 【推断，未核】可能是 macOS 27 换了位置、用户的设置在退出时清掉，或者开发会话的 shell 看不到。要等 Kelp 真的写了恢复数据以后再找，见 §3 末尾的手动核对。
 - 默认跟系统设置走：
   - 系统设置里勾了"退出应用时关闭窗口"（默认勾上），正常退出后不恢复；
   - 崩溃、强制退出，或者重启机器时勾了"重新登录时重新打开窗口"，就恢复。
   - 【事实】Ghostty 的 `window-save-state = default` 就是这个行为，另外有 `never` 和 `always`（ghostty.org/docs/config/reference）。
 - 写的时机：Rust 在结构变了时发一个效果，Swift 调 `invalidateRestorableState()`，由系统挑时间写。
   - 不加定时器，空闲时不会唤醒（`direction.md` §1）。
-  - 【推断】系统会合并多次 invalidate，具体多久写一次要实测。
+  - 【未验证】系统会合并多次 invalidate，具体多久写一次要实测。
+  - 手动核对（要真窗口，攒进一批交给用户）：S2 分支给每次 invalidate 打时间戳，另起一个只 stat 恢复数据文件、不读内容的采样进程；用户开窗口、分屏、改 tab，对两边的时间。同时分开记三种情况：系统设置里"退出应用时关闭窗口"勾没勾；正常退出后文件删没删；崩溃以后文件在不在。
 - 好处：
   - 不加文件；
   - 用户熟悉的系统开关就能管；
@@ -85,8 +89,10 @@
   - state.toml 不放会话内容，也不为 S2 改格式；
   - 选 B 时两者共用 `state_file.rs` 里检查目录、原子写、大小上限的那些函数，但仍是两个文件。
 
-## 6. 要用户定的
+## 6. 用户定的（2026-10-26，orchestrator 转达）
 
-1. 选 A、B 还是 C（建议 A）。
-2. 默认值：跟系统（建议），还是始终恢复、始终不恢复。
-3. 程序设的标题要不要存。建议不存，理由见 §1。
+1. 选 A：交给 macOS 的窗口状态恢复，Kelp 不建文件。
+2. 默认跟系统，配置 `[window] restore = "system" | "never" | "always"`，意思照 Ghostty。
+3. 程序设的标题不存，用户自己改的标题存。
+4. agent 续接（`claude --resume` 这类）不做，以后另开。存的格式里每个 pane 留一个可选的 `agent` 字段（app 加 session id），先不写入，免得以后为它升格式版本。
+5. 顺序：先做分组和查找，S2 往后放。开工时先把 kelp.h 的改动（新效果、恢复入口、恢复数据什么时候交给 Swift）发 orchestrator 核，再和 Swift 分头写。
