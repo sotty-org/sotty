@@ -24,6 +24,10 @@ final class MenuBarTests: XCTestCase {
     static let splitRight: UInt32 = 14  // ⌘D
     static let splitDown: UInt32 = 15  // ⌘⇧D，key 写大写 "D"
     static let groups: [UInt32] = [20, 21, 22]  // View 菜单里 Group Tabs 子菜单的三项
+    static let find: UInt32 = 30  // Edit 菜单里 Find 子菜单的四项：⌘F
+    static let findNext: UInt32 = 31  // ⌘G
+    static let findPrevious: UInt32 = 32  // ⌘⇧G，key 写大写 "G"
+    static let useSelection: UInt32 = 33  // ⌘E
 
     static let json = #"""
         {
@@ -47,7 +51,13 @@ final class MenuBarTests: XCTestCase {
             {"title": "Edit", "role": "normal", "items": [
               {"kind": "text_edit", "action": "undo", "title": "Undo", "shortcut": {"key": "z", "shift": false, "option": false, "control": false}},
               {"kind": "text_edit", "action": "redo", "title": "Redo", "shortcut": {"key": "Z", "shift": true, "option": false, "control": false}},
-              {"kind": "separator"}
+              {"kind": "separator"},
+              {"kind": "submenu", "title": "Find", "items": [
+                {"kind": "command", "id": 30, "title": "Find…", "shortcut": {"key": "f", "shift": false, "option": false, "control": false}},
+                {"kind": "command", "id": 31, "title": "Find Next", "shortcut": {"key": "g", "shift": false, "option": false, "control": false}},
+                {"kind": "command", "id": 32, "title": "Find Previous", "shortcut": {"key": "G", "shift": true, "option": false, "control": false}},
+                {"kind": "command", "id": 33, "title": "Use Selection for Find", "shortcut": {"key": "e", "shift": false, "option": false, "control": false}}
+              ]}
             ]},
             {"title": "View", "role": "normal", "items": [
               {"kind": "command", "id": 11, "title": "Open", "shortcut": {"key": "\r", "shift": false, "option": false, "control": false}},
@@ -70,7 +80,8 @@ final class MenuBarTests: XCTestCase {
     final class Commands: MenuCommands {
         var fired: [(id: UInt32, isRepeat: Bool)] = []
         var fullScreen = false
-        /// Group Tabs 的三项能不能用（侧栏收起、tab 在上方时都不能用），勾哪一项。
+        /// Group Tabs 的三项能不能用（只看 tab 在不在侧栏里：tab 在上方时不能用，侧栏收起时照样能用），
+        /// 勾哪一项。
         var groupsEnabled = true
         var group: UInt32 = 20
 
@@ -185,7 +196,7 @@ final class MenuBarTests: XCTestCase {
             (",", ",", .command, Self.settings, "⌘,"),
             // ⌃⌘F：characters 是控制字符 ^F，charactersIgnoringModifiers 是 "f"。
             ("\u{6}", "f", [.command, .control], Self.fullScreen, "⌃⌘F"),
-            ("f", "f", .command, nil, "⌘F alone"),
+            ("f", "f", .command, Self.find, "⌘F is Find, not full screen"),
             ("{", "{", [.command, .shift], Self.prevTab, "⌘⇧["),
             // 修饰键要严格相等：AppKit 自己匹配时不看 Shift，⌘↩ 会触发排在前面的 ⌘⇧↩。
             ("\r", "\r", .command, Self.open, "⌘↩"),
@@ -202,6 +213,13 @@ final class MenuBarTests: XCTestCase {
             ("D", "d", [.command, .capsLock], Self.splitRight, "⌘D caps, ignoring lowercase"),
             ("D", "D", [.command, .capsLock], Self.splitRight, "⌘D caps, ignoring uppercase"),
             ("D", "D", [.command, .shift, .capsLock], Self.splitDown, "⌘⇧D caps"),
+            // 子菜单里的项同样严格匹配（Find 在 Edit 的子菜单里）。
+            ("g", "g", .command, Self.findNext, "⌘G"),
+            ("G", "G", [.command, .shift], Self.findPrevious, "⌘⇧G"),
+            ("G", "G", [.command, .capsLock], Self.findNext, "⌘G caps, ignoring uppercase"),
+            ("G", "g", [.command, .capsLock], Self.findNext, "⌘G caps, ignoring lowercase"),
+            ("G", "G", [.command, .shift, .capsLock], Self.findPrevious, "⌘⇧G caps"),
+            ("e", "e", .command, Self.useSelection, "⌘E"),
             // 没在编辑文字：Undo、Redo 的快捷键藏起来，⌘Z 落到终端。
             ("z", "z", .command, nil, "⌘Z"),
             ("Z", "Z", [.command, .shift], nil, "⌘⇧Z"),
@@ -216,6 +234,33 @@ final class MenuBarTests: XCTestCase {
             XCTAssertEqual(handled, expected != nil, name)
         }
         assertEveryKeyEquivalentIsBack()
+    }
+
+    /// Kelp 建的子菜单里的项也严格匹配：只差 Shift 时 AppKit 会把 ⌘↩ 交给排在前面的 ⌘⇧↩（字母键
+    /// 区分大小写，⌘G 和 ⌘⇧G 本来就不会串，【实测】所以这里用 ↩）。
+    func testSubmenuItemsMatchStrictly() throws {
+        let json = #"""
+            {
+              "app_name": "Kelp", "app_items": [],
+              "quit": {"id": 1, "shortcut": {"key": "q", "shift": false, "option": false, "control": false}},
+              "menus": [
+                {"title": "View", "role": "normal", "items": [
+                  {"kind": "submenu", "title": "Pane", "items": [
+                    {"kind": "command", "id": 40, "title": "Zoom Pane", "shortcut": {"key": "\r", "shift": true, "option": false, "control": false}},
+                    {"kind": "command", "id": 41, "title": "Open", "shortcut": {"key": "\r", "shift": false, "option": false, "control": false}}
+                  ]}
+                ]}
+              ]
+            }
+            """#
+        let spec = try XCTUnwrap(MenuBarSpec(json: Data(json.utf8)))
+        menu = MenuBar.make(spec, commands: commands)
+        XCTAssertTrue(menu.performKeyEquivalent(with: Self.key("\r", "\r", .command)))
+        XCTAssertEqual(commands.fired.map(\.id), [41])
+        XCTAssertTrue(menu.performKeyEquivalent(with: Self.key("\r", "\r", [.command, .shift])))
+        XCTAssertEqual(commands.fired.map(\.id), [41, 40])
+        let pane = menu.items.compactMap(\.submenu).flatMap(\.items).first { $0.title == "Pane" }?.submenu
+        XCTAssertEqual(pane?.items.map(\.keyEquivalent), ["\r", "\r"], "the keys are put back")
     }
 
     /// 变灰的项照样吃掉它的 key equivalent：返回 true，命令不执行，按键也不会再到 view。所以
@@ -338,22 +383,31 @@ final class MenuBarTests: XCTestCase {
         let top = menu.items.compactMap(\.submenu)
         let quit = MenuEntry.command(
             id: spec.quit.id, title: "Quit Kelp", shortcut: spec.quit.shortcut, enabled: true, checked: false)
-        let groups = [(top[0], spec.appItems + [quit])] + zip(top.dropFirst(), spec.menus.map(\.items))
-        for (submenu, entries) in groups {
+        var groups = [(top[0], spec.appItems + [quit])] + zip(top.dropFirst(), spec.menus.map(\.items))
+        var i = 0
+        while i < groups.count {
+            let (submenu, entries) = groups[i]
+            i += 1
             for entry in entries {
                 switch entry {
                 case let .command(id, _, shortcut, _, _):
                     // 标题可能被 validate 换过，按 tag 找。
                     let item = submenu.item(withTag: Int(id))
                     XCTAssertEqual(item?.keyEquivalent, shortcut?.key ?? "", "\(id)", file: file, line: line)
+                    // 没有快捷键的项不设 mask，AppKit 的默认是 ⌘。
                     XCTAssertEqual(
-                        item?.keyEquivalentModifierMask, shortcut?.mask, "\(id)", file: file, line: line)
+                        item?.keyEquivalentModifierMask, shortcut?.mask ?? .command, "\(id)", file: file,
+                        line: line)
                 case let .textEdit(_, title, shortcut):
                     let item = submenu.item(withTitle: title)
                     XCTAssertEqual(item?.keyEquivalent, shortcut?.key ?? "", title, file: file, line: line)
                     XCTAssertEqual(
                         item?.keyEquivalentModifierMask, shortcut?.mask, title, file: file, line: line)
-                case .separator, .submenu:
+                case let .submenu(title, _, items):
+                    let inner = submenu.item(withTitle: title)?.submenu
+                    XCTAssertNotNil(inner, title, file: file, line: line)
+                    if let inner { groups.append((inner, items)) }
+                case .separator:
                     continue
                 }
             }

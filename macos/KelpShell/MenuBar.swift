@@ -334,8 +334,8 @@ enum MenuBar {
 enum MenuKeys {
     static let relevant: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
 
-    /// 把这次不该匹配的项的快捷键清掉，返回清掉的项和原来的 key。子菜单里的子菜单（Services）
-    /// 不是 Kelp 建的，不动。
+    /// 把这次不该匹配的项的快捷键清掉，返回清掉的项和原来的 key。Kelp 建的子菜单（Edit 下的 Find
+    /// 这些，父项的 action 是 performSubmenu）里的项也看；Services 不是 Kelp 建的，不动。
     static func hide(in menubar: NSMenu, for event: NSEvent) -> [(NSMenuItem, String)] {
         // 菜单里的项都带 ⌘，不带 ⌘ 的按键（平时打字）不用看。
         guard event.type == .keyDown, event.modifierFlags.contains(.command),
@@ -349,7 +349,10 @@ enum MenuKeys {
             return value
         }
         var hidden: [(NSMenuItem, String)] = []
-        for menu in menubar.items.compactMap(\.submenu) {
+        var menus = menubar.items.compactMap(\.submenu)
+        while let menu = menus.popLast() {
+            menus += menu.items.filter { $0.action == #selector(MenuTarget.performSubmenu(_:)) }
+                .compactMap(\.submenu)
             for item in menu.items where !item.hasSubmenu && !item.keyEquivalent.isEmpty {
                 let itemKey = item.keyEquivalent
                 let mask = item.keyEquivalentModifierMask
