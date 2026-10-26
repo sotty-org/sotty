@@ -862,6 +862,13 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - 父层的 `geometryFlipped` 每次现读，没翻转时按父层的高度换算 y。
     - 宽或高是 0 时藏起来。
     - `set_scale_factor` 在同一次调用里改 sublayer 的 contentsScale、重摆。
+  - drawable 按台阶取整（kelp-10 2026-10-26 定，`chrome_side`）：拖侧栏、侧栏动画时矩形每帧都变，每次 configure 都要等 GPU 做完，见本节最后的"开销"。
+    - 宽和高各自向上取整到 64 px 的倍数，跨过台阶才 configure。
+    - 变窄时要比现在窄过一整个台阶才缩，缩完留一个台阶的余量：在台阶边上来回拖不反复 configure。drawable 最多比矩形大 127 px。
+    - 换 scale 时从头取整。
+    - sublayer 的 bounds 和 drawable 一样大，左上角对齐矩形的左上角。drawable 正好是 bounds 乘 contentsScale，Core Animation 不缩放，不靠 contentsGravity，也不用管父层翻不翻转。
+    - 多出来的右边和底边每帧清成全透明，UI 的裁剪框是矩形，越界的东西画不进去。离屏时 `read_offscreen_of(Layer::Chrome)` 照旧读矩形那么大。
+    - 【实测】Core Animation 合成以后的像素离屏拿不到：CARenderer 画到 MTLTexture、`renderInContext` 都画不出 CAMetalLayer 的 drawable（CARenderer 连普通 layer 都没画出来）。所以测试证明的是 drawable 和 bounds 1:1、纹理里的内容 1:1、多出来的部分透明，屏上的样子交给手动验收第 1 条。
   - 隐式动画：独立的 sublayer 改属性默认带 0.25 s 的动画（backing layer 没有）。sublayer 的 actions 给 position、bounds、contentsScale、hidden、contents、anchorPoint 都设 NSNull。【实测】不挂在窗口上的 layer 本来就不做隐式动画（actionForKey 是 nil），所以测试只能查设置，真窗口里有没有慢半拍交给手动验收。
   - 渲染器 drop 时摘掉 sublayer（`kelp_window_free` 返回前）。
   - 离屏渲染器的 chrome 层是第二张纹理，`read_offscreen_of(Layer::Chrome)` 读回。
@@ -896,8 +903,11 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - 只画一层时另一层不动。
     - spinner 只叫醒 chrome 层。
     - 矩形按物理像素取整，换 scale 时重算。
+    - `the_rounded_up_drawable_is_clear_outside_the_rect`：drawable 取整到 320×384（矩形 301×360），矩形外面全透明，越过矩形画的色块被裁在矩形里。上面的两层叠加测试里矩形也不是台阶的倍数，所以内容没被缩放也由它证明。
+    - `dragging_the_sidebar_resizes_the_drawable_only_across_steps`：每次拖 2 pt，220 到 260 pt 再拖回来，只改 4 次大小；在台阶边上来回 20 次不改。
     - 没加 chrome 层时不能在 chrome 层上画。
-  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽为 0 时藏起来、drop 后摘掉。
+  - kelp-render `renderer.rs` 的 `chrome_drawables_grow_by_steps_and_shrink_late`：取整和回差的边界值。
+  - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽为 0 时藏起来、drop 后摘掉。
   - kelp-render `image.rs` 的 `chrome_frames_do_not_age_grid_images`。
   - kelp-appcore `session/tests/layers.rs`：只画一层的每条路径都有一个测试，另一层该画的时候也有测试（标题变了、挪了位置、spinner 到点、别的请求）。还有两条用离屏渲染器读像素：有 chrome 层时网格层上没有 tab 条；加不上 chrome 层时 tab 条画在网格层上，每帧都画网格层。
   - kelp-appcore `the_canvas_covers_everything_the_tab_bar_draws`：各种布局下单独画 tab_ui，canvas 外面的像素都是清屏色。
@@ -906,6 +916,7 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
   - 没抓到的 1 个：chrome 层的帧也调图片缓存的 `end_frame`。老化只看 `begin_frame` 推进的帧号，单独改 `end_frame` 结果不变，是等价变异。
   - `add_sublayer` 原来还设了 `setOpaque(false)`，变异成 true 也没差别：`chrome_surface` 要求非 Opaque 的 alpha mode，configure 时 wgpu 自己会设 opaque = false。这一行删了，测试照样查 `isOpaque`。
   - kelp-appcore 15 个全被抓到：输出和闪烁走两层都画的 `redraw`、tick 时网格层总当成到点、不看 tab_ui 的版本、不记 `chrome_drawn`、挪了位置不画网格层、到点的 spinner 不补画、canvas 不算开关和加号、不加 chrome 层、不设 chrome 层的矩形、两层时 tab_ui 也画在网格层、单层时 tab_ui 不画、没说哪层时什么都不画、tick 不管重试、单层时不画网格层、请求互相覆盖。
+  - 按台阶取整（2026-10-26）11 个全被抓到：不取整、变窄没有回差、缩完不留余量、从不缩（这 4 个单元测试和集成测试各自都抓到）、每次摆放都改大小、globals 的 screen 用矩形的大小（内容被压扁）、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、换 scale 不从头取整、读回不裁成矩形、高度不取整。原来的离屏纹理不改大小、surface 不重配、不读 `geometryFlipped`、宽为 0 不藏 4 个按新代码重做，也都被抓到。
   - 没有测试的：`chrome_surface` 拿不到非 Opaque alpha mode 时报错那条路（Metal 上总有 PostMultiplied，造不出来）；lifecycle 里 `add_chrome_layer` 失败只记 warn 那一句（单层的行为用离屏渲染器测了，见上面）。
 - **开销**：【实测，2026-10-25，M5，release】真的 Session（测试的 fake tab，不挂窗口的 CAMetalLayer），窗口 1440×900 pt、2x，按 60 Hz 的 vsync 走 tick 和 render。网格上方布局是 178×55，左侧栏是 151×57，屏幕写满随机字符。
   - 和 main 0bbc9c44 交错跑，顺序随机，每组 3 轮，每次 15 s。拿两个锁槽，开跑时外部负载小于 4 核，任何一秒超过 6 核就作废，48 次一次都没作废。
@@ -944,9 +955,31 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
 
     - p99 是 main 的约 2.7–2.8 倍，绝对值多 2.1–2.3 ms，离 16.7 ms 还远。chrome 层每帧的 CPU 时间 p50 是 1.10 ms（拖动）、0.91 ms（动画），墙钟比 CPU 多出的 0.4–0.75 ms 是在等。【推断】等的是 configure 里的"等 GPU 做完"，CPU 多出来的是 configure 本身加上 chrome 层每帧重画。
     - 没量到的：真窗口里 configure 的代价（layer 在屏上，drawable 由 WindowServer 合成）；拖侧栏的同时 PTY 持续输出、GPU 忙的时候，等 GPU 做完要多久。
+  - drawable 按 64 px 台阶取整以后复测（【实测】2026-10-26，chrome 层 661d62ae 对 main 0bbc9c44，同样的设置和场景，每组 3 轮；另加只有 spinner 的上方和左侧栏两组算内存。28 次里 4 次作废、已重跑）。和上一轮不是同一段时间跑的，main 这次也快了（拖动 p50 0.58 → 0.32 ms），所以只和同一轮的 main 比：
+
+    | | main | chrome 层 |
+    |---|---|---|
+    | 拖动，每帧 p50 | 0.32 ms | 0.77 |
+    | 拖动，每帧 p99 | 1.28 | 3.55 |
+    | 拖动，每帧最大 | 1.81 | 4.52 |
+    | 拖动，900 帧里 configure | 0 | 56 |
+    | 拖动，主线程 CPU | 28.9 ms/s | 47.5 |
+    | 动画，每帧 p50 | 0.32 | 0.91 |
+    | 动画，每帧 p99 | 1.29 | 3.35 |
+    | 动画，每帧最大 | 1.45 | 4.09 |
+    | 动画，900 帧里 configure | 0 | 299 |
+    | 动画，主线程 CPU | 28.3 | 48.0 |
+    | 超过 16.7 ms 的帧 | 0 | 0 |
+
+    - 拖动时 configure 从每帧一次降到 900 帧 56 次，p50 和主线程 CPU 跟着降了：和 main 的比值，p50 从 3.2 倍降到 2.4 倍，CPU 从 2.0 倍降到 1.6 倍。
+    - p99 和最大值基本没变（p99 仍是 main 的 2.8 倍，最大 4.5 ms）。56 次 configure 占 6% 的帧，比 1% 多，p99 落在这些帧上；每次 configure 本身还是那么贵。
+    - 动画几乎没变：一次收起或展开约 12 帧扫过整个侧栏宽度，每帧跨好几个台阶，900 帧里还有 299 次 configure。
+    - 【推断】要把 p99 和最大值降下来，拖动和动画期间就不能 configure：比如开始拖、开始滑时按侧栏最大宽度预留 drawable，拖完、滑完再缩回台阶。这样每次拖动只在开始和结束各 configure 一次，代价是这段时间每个窗口暂时多占约 10 MiB。没实现，等 kelp-10 定。
+  - 每个窗口多用的内存（只有 spinner、静止时，同一轮两边的中位数相减）：上方 +2.2 MiB，左侧栏 +6.4 MiB。上一轮是 +1.6、+6.3，差别在噪声以内。【推断】取整多出来的 drawable 约 0.5 MiB（左侧栏 448×1856 对 440×1800 px，3 个）。拖动时 chrome 层比 main 多约 13.8 MiB：侧栏拖到最宽 360 pt，drawable 也跟着变宽。
+    - main 这一轮又有 2 次多了约 23 MiB（动画组 191.2、192.5 MiB，第三次 168.7）。
   - 没量到的：WindowServer 多合成一层的开销（layer 不在屏上），要真窗口看。
 - **手动验收**（真窗口，由用户操作）：
-  1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位。左侧栏、右侧栏各一次，快拖和慢拖各一次。
+  1. 拖侧栏边缘、收起侧栏的动画里，分隔线和网格不错位，侧栏的内容没有被压扁或拉宽。左侧栏、右侧栏各一次，快拖和慢拖各一次。侧栏右边、tab 条下面那一条透明的余量（最多 127 px）看不出来，不挡网格。
   2. 改窗口大小（拖角、双击标题栏放大）：tab 条和网格一起动，不闪。
   3. 把窗口拖到另一块 scale 不同的屏：tab 条的文字清楚，位置对。
   4. 进出原生全屏：tab 条的位置对。
