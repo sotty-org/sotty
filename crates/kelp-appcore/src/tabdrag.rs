@@ -657,6 +657,27 @@ mod tests {
         assert_eq!(d.release(&l), Release::Cancel);
     }
 
+    /// 竖排往上拖过了头：被拖的行停在节标题那一行的下沿，不伸进节标题行，也不压到头部。
+    #[test]
+    fn vertical_drag_stops_below_the_section_row() {
+        let l = column();
+        let row_y = |i: usize| TOP + i as f32 * tabbar::ROW_HEIGHT;
+        let mut d = TabDrag::press(&l, 2, 100.0, row_y(2) + 10.0);
+        d.moved(100.0, H + 2.0);
+        assert!(d.dragging());
+        assert_eq!(
+            d.drawn(&l, VIEW, Instant::now()).tab.y,
+            TOP,
+            "on the section row"
+        );
+        d.moved(100.0, 5.0);
+        assert_eq!(
+            d.drawn(&l, VIEW, Instant::now()).tab.y,
+            TOP,
+            "in the header"
+        );
+    }
+
     /// 拖出来：垂直于 tab 栏的方向离开 tab 栏超过 TEAR（横排看上下，竖排看左右），或者沿排列方向
     /// 越过 view 的边超过 TEAR。在 view 里沿排列方向越过列表两头、没拖起来、被 Esc 取消了都不算。
     #[test]

@@ -286,10 +286,10 @@ fn group_tabs_id(by: GroupBy) -> crate::spec::CommandId {
         .unwrap() as crate::spec::CommandId
 }
 
-/// View 菜单的 Group Tabs 三项：tab 在侧栏里时能用，Settings 在前面（不带窗口）也能用；tab 在
-/// 上方时没有侧栏，三项都是灰的。勾现在的分组方式，灰的时候也照报。
+/// View 菜单的 Group Tabs 三项：tab 在侧栏和上方时都能用，Settings 在前面（不带窗口）也能用。勾
+/// 现在的分组方式。
 #[test]
-fn group_tabs_follow_the_tab_position() {
+fn group_tabs_work_in_every_tab_position() {
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
     app.headless_window(WIN);
@@ -301,7 +301,7 @@ fn group_tabs_follow_the_tab_position() {
             for (win, elsewhere) in [(Some(WIN), false), (None, true)] {
                 for by in modes {
                     let got = app.menu_item(win, group_tabs_id(by), elsewhere);
-                    let want = (placement != TabPlacement::Top, None, by == current);
+                    let want = (true, None, by == current);
                     assert_eq!(got, want, "{placement:?} {current:?} {by:?} {win:?}");
                 }
             }

@@ -488,6 +488,7 @@ impl Session {
         let scroll = tabbar::scrolled_rows(
             &w.chrome,
             rows.as_deref(),
+            &w.group_labels,
             count,
             tab_scroll(w, tabs),
             -amount,

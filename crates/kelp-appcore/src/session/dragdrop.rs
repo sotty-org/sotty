@@ -539,6 +539,10 @@ impl Session {
         self.clear_drop_hints();
         // 收起、画淡撤掉；指针还在 tab 上的话悬停下一次移动时回来。
         self.redraw(win);
+        // 拖动中冻结的组（§15）：指针不在 tab 条上的窗口解冻。
+        for id in self.windows.ids() {
+            self.thaw_groups(id);
+        }
         if let Some(SystemDrag {
             item: Dragged::Tab(tab),
             reselect: true,
@@ -701,7 +705,8 @@ impl Session {
             count + 1
         };
         let scroll = tab_scroll(w, tabs);
-        let layout = tabbar::layout_for_rows(&w.chrome, rows.as_deref(), slots, scroll);
+        let layout =
+            tabbar::layout_for_rows(&w.chrome, rows.as_deref(), &w.group_labels, slots, scroll);
         let speed = at.map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {
             ws.edge_scroll = None;
@@ -714,6 +719,7 @@ impl Session {
         let next = tabbar::scrolled_rows(
             &w.chrome,
             rows.as_deref(),
+            &w.group_labels,
             slots,
             scroll,
             speed * step.as_secs_f32(),

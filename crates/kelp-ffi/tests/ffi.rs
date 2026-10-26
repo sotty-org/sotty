@@ -2341,17 +2341,15 @@ esac
         assert!(!unsafe { kelp_window_validate_command(win, 0xFFFF, &mut title, &mut checked) });
         assert!(title.ptr.is_null() && title.len == 0);
         assert!(!checked);
-        // tab 默认在上方，没有侧栏：Group Tabs 三项都是灰的，勾照报。
+        // tab 默认在上方，也能分组：Group Tabs 三项都能用，勾现在的分组方式。
         let none = id_of(&bar, "None");
         let by_status = id_of(&bar, "By Status");
         for (id, want) in [(none, true), (by_status, false)] {
             let mut checked = !want;
-            assert!(!unsafe { kelp_window_validate_command(win, id, null_mut(), &mut checked) });
+            assert!(unsafe { kelp_window_validate_command(win, id, null_mut(), &mut checked) });
             assert_eq!(checked, want);
             checked = !want;
-            assert!(!unsafe {
-                kelp_app_validate_command(app, id, false, null_mut(), &mut checked)
-            });
+            assert!(unsafe { kelp_app_validate_command(app, id, false, null_mut(), &mut checked) });
             assert_eq!(checked, want);
         }
         // title、checked 都可以是 NULL。
