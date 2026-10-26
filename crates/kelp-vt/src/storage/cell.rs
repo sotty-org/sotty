@@ -39,6 +39,13 @@ pub(crate) enum Wide {
 #[repr(transparent)]
 pub(crate) struct Cell(u64);
 
+// 页的格子数组用 `PageBuf`：新建时全是 0，不再逐格写 `Cell::BLANK`。下面两条在编译期确认前提。
+const _: () = assert!(size_of::<Cell>() == 8);
+const _: () = assert!(Cell::BLANK.0 == 0);
+// SAFETY: `Cell` 是 repr(transparent) 的 u64，任何位模式都是合法值，全 0 就是空格子 `Cell::BLANK`。
+#[allow(unsafe_code)]
+unsafe impl kelp_alloc::ZeroBits for Cell {}
+
 const CONTENT_MASK: u64 = 0xff_ffff;
 const TAG_SHIFT: u32 = 24;
 const WIDE_SHIFT: u32 = 26;

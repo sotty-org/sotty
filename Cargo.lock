@@ -1195,7 +1195,9 @@ dependencies = [
 name = "kelp-vt"
 version = "0.1.0"
 dependencies = [
+ "kelp-alloc",
  "kelp-core",
+ "libc",
  "memchr",
  "miniz_oxide 0.8.9",
  "simdutf8",

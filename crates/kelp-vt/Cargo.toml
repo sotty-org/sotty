@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# 页的格子数组用 `PageBuf`：释放、缩小时当场不算 footprint。
+kelp-alloc = { path = "../kelp-alloc" }
 kelp-core = { path = "../kelp-core" }
 memchr = "2.8.3"
 # kitty graphics 的 o=z（zlib）解压，带输出上限。
@@ -19,5 +21,7 @@ simdutf8 = "0.1.5"
 invariants = []
 
 [dev-dependencies]
+# tests/resize_faults.rs 用 getrusage 数缺页。
+libc = "0.2"
 # 只给 examples/parser_bench.rs 做对照：上游 vte 和 fork 的吞吐对比。
 vte = "0.15.0"

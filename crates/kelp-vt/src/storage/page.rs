@@ -4,6 +4,7 @@ use super::cell::{Cell, ContentTag};
 use super::extra::Extra;
 use super::fxhash::FxHashMap;
 use super::style::StyleTable;
+use kelp_alloc::PageBuf;
 
 /// 每行的标志位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,14 +131,15 @@ pub(crate) struct Page {
     pub(crate) rows: Vec<Row>,
     /// 空闲的格子槽位（偏移），里面的格子一定是空白。
     free: Vec<u32>,
-    cells: Box<[Cell]>,
+    /// kelp-alloc 的 `PageBuf`：新建时是 0（`Cell::BLANK`），页释放、缩小时那部分当场不算 footprint。
+    cells: PageBuf<Cell>,
     pub(crate) styles: StyleTable,
     side: Side,
 }
 
 impl Page {
     pub(crate) fn new(cols: u16, cap: u16, serial: u64) -> Page {
-        let cells = vec![Cell::BLANK; cols as usize * cap as usize].into_boxed_slice();
+        let cells = PageBuf::zeroed(cols as usize * cap as usize);
         let free = (0..cap as u32).rev().map(|i| i * cols as u32).collect();
         Page {
             serial,
@@ -182,10 +184,11 @@ impl Page {
     }
 
     /// 按容量算的占用 `[格子和行, 旁表, 样式表]`，给 `Terminal::memory_stats` 用。和 `bytes` 不同，
-    /// 旁表按哈希表的桶数算：页回到 pool、重新启用时旁表清空，但桶不还，这部分也占着内存。
+    /// 旁表按哈希表的桶数算：页回到 pool、重新启用时旁表清空，但桶不还，这部分也占着内存。格子数组和
+    /// `bytes` 一样按页取整。
     pub(crate) fn capacity_bytes(&self) -> [usize; 3] {
         [
-            self.cells.len() * size_of::<Cell>()
+            self.cells.used_bytes()
                 + self.rows.capacity() * size_of::<Row>()
                 + self.free.capacity() * size_of::<u32>(),
             self.side.capacity_bytes(),
@@ -193,25 +196,26 @@ impl Page {
         ]
     }
 
-    /// 一个新建的 `cols` 列、`cap` 行的页的 `bytes`，不算样式表和旁表。任何这个尺寸的页都不比它小。
+    /// 一个新建的 `cols` 列、`cap` 行的页的 `bytes` 的下界，不算样式表和旁表，格子数组不按页取整。任何这个
+    /// 尺寸的页都不比它小。
     pub(crate) fn empty_bytes(cols: u16, cap: u16) -> usize {
         cols as usize * cap as usize * size_of::<Cell>()
             + cap as usize * (size_of::<Row>() + size_of::<u32>())
     }
 
-    /// 估算的内存占用，用于 scrollback 的字节上限。
+    /// 估算的内存占用，用于 scrollback 的字节上限。格子数组按实际在用的页算（`PageBuf::used_bytes`，按页
+    /// 取整）：上限对的是真实的 footprint，不会因为取整悄悄超出去。
     pub(crate) fn bytes(&self) -> usize {
-        self.cells.len() * size_of::<Cell>()
+        self.cells.used_bytes()
             + self.rows.capacity() * size_of::<Row>()
             + self.free.capacity() * size_of::<u32>()
             + self.styles.heap_bytes()
             + self.side.bytes()
     }
 
-    /// 容量缩到现有的行数，多出来的格子还给分配器。resize 留下的历史页以后不会再加行，空着的行太多时
+    /// 容量缩到现有的行数，多出来的格子当场不算 footprint。resize 留下的历史页以后不会再加行，空着的行太多时
     /// 用它缩（kelp-vt.md §9 第 9 项）。占着前 `行数 × cols` 格以外槽位的行先挪进前面空着的槽位，再缩
-    /// 格子数组。缩小时 realloc 原地完成，指针不变，中位数 250 ns（macOS arm64 实测，kelp-vt-reflow.md
-    /// §6.5）。缩完页是满的。
+    /// 格子数组：尾部整页当场不算 footprint，指针不变。缩完页是满的。
     pub(crate) fn shrink_to_rows(&mut self) {
         let cols = self.cols as usize;
         let n = self.rows.len();
@@ -239,9 +243,7 @@ impl Page {
             }
             self.rows[i].off = to;
         }
-        let mut cells = std::mem::take(&mut self.cells).into_vec();
-        cells.truncate(n * cols);
-        self.cells = cells.into_boxed_slice();
+        self.cells.truncate(n * cols);
         self.free = Vec::new();
         self.rows.shrink_to_fit();
         self.cap = n as u16;
@@ -951,6 +953,39 @@ mod tests {
     use super::super::{Style, Wide};
     use super::*;
     use kelp_core::Color;
+
+    /// 新页的格子来自新映射的页（全 0），不逐格写：每一格都必须是空格子，而且是 `Cell::BLANK`。
+    /// 写过以后丢掉、再建同样大小的页，拿到的也是全新的空页。
+    #[test]
+    fn fresh_pages_are_blank_without_writing_them() {
+        for _ in 0..2 {
+            let mut p = Page::new(80, 750, 1);
+            assert!(p.cells.iter().all(|c| *c == Cell::BLANK && c.is_empty()));
+            for _ in 0..750 {
+                p.push_blank_row();
+            }
+            for i in 0..750 {
+                p.row_mut(i).fill(0, 80, Cell::new('x', Wide::Narrow, 0));
+            }
+            assert!(p.cells.iter().all(|c| c.has_text()));
+        }
+    }
+
+    /// 格子数组按实际在用的页算（scrollback 上限和 `memory_stats` 都是），不按元素个数：一页 7 列 3 行
+    /// 只有 168 字节，算的是整页。
+    #[cfg(unix)]
+    #[test]
+    fn cells_count_whole_pages() {
+        let p = Page::new(7, 3, 1);
+        let used = p.cells.used_bytes();
+        assert!(used >= 4096 && used > 7 * 3 * size_of::<Cell>(), "{used}");
+        let rows = p.rows.capacity() * size_of::<Row>() + p.free.capacity() * size_of::<u32>();
+        assert_eq!(p.capacity_bytes()[0], used + rows);
+        assert_eq!(
+            p.bytes(),
+            used + rows + p.styles.heap_bytes() + p.side.bytes()
+        );
+    }
 
     #[test]
     fn rows_and_slots() {
