@@ -2235,6 +2235,39 @@ mod tests {
         }
     }
 
+    /// 菜单栏里每个子菜单只出现一次，命令表里归它的命令都在里面：中间夹着 separator_before
+    /// 之类的项会把它拆成两个同名的子菜单。
+    #[test]
+    fn each_submenu_holds_all_its_commands() {
+        let spec = menu_bar();
+        let mut seen = Vec::new();
+        for menu in &spec.menus {
+            for item in &menu.items {
+                let MenuItemSpec::Submenu { title, items } = item else {
+                    continue;
+                };
+                assert!(!seen.contains(title), "{title} appears twice");
+                seen.push(title.clone());
+                let mut got: Vec<_> = items
+                    .iter()
+                    .map(|i| match i {
+                        MenuItemSpec::Command { id, .. } => *id,
+                        other => panic!("{title} holds {other:?}"),
+                    })
+                    .collect();
+                got.sort_unstable();
+                let want: Vec<_> = COMMANDS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.submenu == Some(title.as_str()))
+                    .map(|(id, _)| id as CommandId)
+                    .collect();
+                assert_eq!(got, want, "{title}");
+            }
+        }
+        assert!(seen.iter().any(|t| t == GROUP_TABS));
+    }
+
     /// View 菜单里 Toggle Sidebar 后面是 Group Tabs 子菜单：三项，没有快捷键，子菜单只有一层。
     #[test]
     fn group_tabs_is_a_view_submenu() {
@@ -2272,13 +2305,6 @@ mod tests {
                 (Some(Action::GroupTabs(GroupBy::Folder)), "By Folder"),
             ]
         );
-        let submenus = spec
-            .menus
-            .iter()
-            .flat_map(|m| &m.items)
-            .filter(|i| matches!(i, MenuItemSpec::Submenu { .. }))
-            .count();
-        assert_eq!(submenus, 1);
         for by in [GroupBy::None, GroupBy::Status, GroupBy::Folder] {
             assert!(is_app(Action::GroupTabs(by)));
             assert_eq!(elsewhere(Action::GroupTabs(by)), Elsewhere::Run);
