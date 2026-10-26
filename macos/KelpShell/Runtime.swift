@@ -16,6 +16,10 @@ final class Runtime {
     private(set) var app: kelp_app_t?
     let context = HostContext()
     private(set) var windows: [TerminalWindowController] = []
+    /// [window] restore，建 app 时读一次（kelp.h：以后改配置下次启动才生效）。
+    private(set) var restoreMode = RestoreMode.system
+    /// pushSystemState 调过了。恢复窗口可能在 applicationDidFinishLaunching 之前，那时先推。
+    private var systemStatePushed = false
     /// 设置窗口（⌘, 的 OPEN_SETTINGS_WINDOW），第一次打开时建。
     private(set) lazy var settings = SettingsWindowController(runtime: self)
     /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
@@ -112,11 +116,13 @@ final class Runtime {
             return nil
         }
         self.app = app
+        restoreMode = RestoreMode(kelp_app_restore_mode(app))
     }
 
     /// 系统状态里 Rust 要的几项。第一次要在建窗口之前调（kelp.h：建窗口时按明暗选主题）。
     func pushSystemState() {
         guard let app else { return }
+        systemStatePushed = true
         kelp_app_set_system_appearance(app, NSApp.effectiveAppearance.isDark)
         kelp_app_set_double_click_interval(app, NSEvent.doubleClickInterval)
         kelp_app_set_reduce_motion(app, NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
@@ -132,6 +138,9 @@ final class Runtime {
         guard let app else { return nil }
         let controller = TerminalWindowController(
             contentSize: contentSize, runtime: self)
+        controller.window.identifier = SessionRestore.windowIdentifier
+        controller.window.restorationClass = TerminalWindowRestoration.self
+        controller.window.isRestorable = restoreMode != .never
         let view = controller.view
         var config = kelp_window_config_s(
             surface_kind: UInt32(KELP_SURFACE_CA_METAL_LAYER.rawValue),
@@ -179,6 +188,26 @@ final class Runtime {
         controller.pushGeometry()
     }
 
+    /// 系统交回来的窗口（AppDelegate.restoreWindow）：建窗口，把存下的字节交给 Rust，Rust 按它开
+    /// tab（在 kelp_app_start 或第一次 set_titlebar 时）。字节没有或者 Rust 不用时，窗口照常开
+    /// 一个 tab。窗口还隐藏着，frame 和显示由 AppKit 恢复。
+    func restoreWindow(state: NSCoder) -> TerminalWindowController? {
+        if !systemStatePushed { pushSystemState() }
+        guard let controller = openWindow(contentSize: Self.defaultContentSize) else { return nil }
+        if let handle = controller.handle, let bytes = SessionRestore.decode(state) {
+            // 数据里有路径和用户写的标题，不打日志；Rust 不用时原因写在它的 debug 日志里。
+            _ = restoreBytes(handle, bytes)
+        }
+        return controller
+    }
+
+    /// kelp_window_restore。测试换成记录交了什么的闭包。
+    var restoreBytes: @MainActor (kelp_window_t, Data) -> Bool = { handle, bytes in
+        bytes.withUnsafeBytes {
+            kelp_window_restore(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+        }
+    }
+
     /// CLOSE_WINDOW（已经问过了）：先 kelp_window_free 再关 NSWindow（detach），从列表里拿掉。
     /// 可能在别的窗口的调用里派发，照样当场关（kelp.h）。
     func closeWindow(_ controller: TerminalWindowController) {
@@ -204,18 +233,24 @@ final class Runtime {
     }
 
     /// 释放全部窗口和 app。之后不会再有回调（后台线程上可能还有一个 clipboard_read_png，它不碰 app）。
-    func shutdown() {
+    /// 退出时 keepingWindows：只释放 Rust 的窗口，NSWindow 不关、返回它们的 controller，由调用的
+    /// 一方留到进程结束。关窗口在 AppKit 看来是用户关的，会丢掉这个窗口的恢复数据；之后再编码时
+    /// controller 交最后一份字节（willEncodeRestorableState）。
+    @discardableResult
+    func shutdown(keepingWindows: Bool = false) -> [TerminalWindowController] {
         settings.shutdown()
         dragSource = nil
         for window in windows {
-            window.detach()
+            window.detach(closing: !keepingWindows)
         }
+        let released = windows
         windows.removeAll()
         if let app {
             kelp_app_free(app)
             self.app = nil
         }
         invalidate()
+        return keepingWindows ? released : []
     }
 
     private func invalidate() {

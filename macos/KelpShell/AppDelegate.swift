@@ -13,6 +13,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appearanceObservation: NSKeyValueObservation?
     /// 启动前几步失败的原因，等启动完成再提示（这时还不弹模态的提示框）。
     private var launchFailure: String?
+    /// applicationDidFinishLaunching 跑过了。
+    private var launched = false
+    /// 启动完成前 AppKit 建回的窗口，didFinishLaunching 里推几何。
+    private var restored: [TerminalWindowController] = []
+    /// 退出时只释放了 Rust 的窗口：NSWindow 留到进程结束，AppKit 还能来要恢复数据
+    /// （Runtime.shutdown 的 keepingWindows）。
+    private var retiredWindows: [TerminalWindowController] = []
 
     /// 设了 KELP_FRAME_BENCH：Rust（frame-stats feature）按时间表合成按键测帧，然后退出。窗口要
     /// 显示（被遮挡就不画），但不激活、不 makeKey，不抢用户正在用的应用的焦点。
@@ -30,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         self.runtime = runtime
+        // 要在 AppKit 第一次读 NSQuitAlwaysKeepsWindows 之前放（SessionRestore.keepWindowsOnQuit）。
+        SessionRestore.keepWindowsOnQuit(runtime.restoreMode, in: .standard)
         // 点通知启动或激活时 delegate 要已经在了：在启动完成前设。
         runtime.notifications.install()
         guard let spec = runtime.menuSpec() else {
@@ -42,24 +51,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        SessionRestore.trace("applicationDidFinishLaunching")
+        launched = true
         if let launchFailure { fail(launchFailure) }
         guard let runtime else { return }
-        runtime.pushSystemState()
-        guard let controller = runtime.openWindow(contentSize: Runtime.defaultContentSize)
-        else {
-            fail("Kelp couldn't create its window. See the log for details.")
-        }
-        observeSystem(runtime)
-        controller.window.center()
-        if Self.frameBench {
-            controller.window.orderFrontRegardless()
+        if restored.isEmpty {
+            runtime.pushSystemState()
+            guard let controller = runtime.openWindow(contentSize: Runtime.defaultContentSize)
+            else {
+                fail("Kelp couldn't create its window. See the log for details.")
+            }
+            observeSystem(runtime)
+            controller.window.center()
+            if Self.frameBench {
+                controller.window.orderFrontRegardless()
+            } else {
+                controller.window.makeKeyAndOrderFront(nil)
+                NSApp.activate()
+            }
+            controller.pushGeometry()
         } else {
-            controller.window.makeKeyAndOrderFront(nil)
+            // 恢复的窗口由 AppKit 摆好、显示（frame、顺序、最小化都照上次）。
+            observeSystem(runtime)
+            for controller in restored { controller.pushGeometry() }
+            restored.removeAll()
             NSApp.activate()
         }
-        controller.pushGeometry()
         runtime.start()
     }
+
+    /// AppKit 建回上次的终端窗口（TerminalWindowRestoration）。【文档】在 willFinishLaunching 之后、
+    /// didFinishLaunching 之前；之后才来的也接得住：Rust 在第一次 set_titlebar 时开恢复的 tab
+    /// （kelp_window_restore）。never、启动失败、测帧时不恢复，照常开一个新窗口。
+    func restoreWindow(
+        state: NSCoder, completionHandler: @escaping (NSWindow?, (any Error)?) -> Void
+    ) {
+        SessionRestore.trace("restoreWindow")
+        guard let runtime, runtime.restoreMode != .never, !Self.frameBench,
+            let controller = runtime.restoreWindow(state: state)
+        else {
+            completionHandler(nil, SessionRestore.declined)
+            return
+        }
+        completionHandler(controller.window, nil)
+        if launched {
+            controller.pushGeometry()
+        } else {
+            restored.append(controller)
+        }
+    }
+
+    /// 窗口的恢复数据用 NSSecureCoding 解（SessionRestore.decode 只要 NSData）。
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     /// Dock 的 Quit、注销、关机走这里。有任务在跑时 Rust 返回 later，弹确认框后再答复。⌘Q 是菜单
     /// 命令，Rust 问过以后发 QUIT，那时这里返回 now。
@@ -74,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         observers.removeAll()
         appearanceObservation = nil
-        runtime?.shutdown()
+        retiredWindows = runtime?.shutdown(keepingWindows: true) ?? []
         runtime = nil
     }
 
