@@ -417,9 +417,11 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 3. 顺序是"先 reflow 内核，再通知子进程"。这样子进程收到 SIGWINCH 后重画时，内核已经是新尺寸。
 
 【决策，2026-10-26 改】**只当场 resize 活动 tab**（`Session::apply_pending_grid`）。后台 tab 记成落后：切过去时在画它、交给它按键之前补上；没切过去的，在停下 300 ms 没有新的 resize 以后，由 tick 每次补一个 pane，两次之间隔 16 ms，被遮挡、不在前台的窗口也补。原因：每个 pane 的 reflow 要在主线程持锁做，耗时和 scrollback 成正比（scrollback 上限要升到每个 pane 50 MiB），tab 多了拖动窗口的每一下都要把 N 个 tab 全 reflow 一遍（`kelp-vt-reflow.md` §7 第 5 条）。
-- 原来的决策是后台 tab 也立即 resize。理由是后台 tab 里的 Claude Code 这类 TUI 按自己认为的尺寸画界面，晚一点 resize，切过去时会先看到一帧错乱的画面，OSC 7501 状态的上下文也会对不上。
-- 现在的代价：只有改完尺寸 300 ms 内（加上补前面几个 pane 的时间）就切过去时才会遇到。这时里面的程序在切过去那一刻才收到 SIGWINCH，第一帧是内核 reflow 过的旧画面，等它重画以后才对。没切过去的程序晚 300 ms 左右收到新尺寸，拖动过程中只收一次 SIGWINCH，不是每一下都收。
-- 测量（frame-bench，改之前和改之后各跑 3 轮）见交审记录。
+- 原来的决策是后台 tab 也立即 resize。理由是后台 tab 里的 Claude Code 这类 TUI 按自己认为的尺寸画界面，晚一点 resize，切过去时会先看到一帧错乱的画面，OSC 7501 状态的上下文也会对不上。那条决策本身留了退路："如果太慢，后台 tab 改成防抖"，现在的做法就是这条退路。
+- 为什么改：切过去时在第一帧之前已经补好了内核的网格，所以原来担心的情况只剩一种，就是下一条说的。
+- 还剩的风险：改完尺寸 300 ms 内（加上补前面几个 pane 的时间）就切过去。这时里面的全屏程序（vim、agent）在切过去那一刻才收到 SIGWINCH，第一帧是内核 reflow 过的旧画面，等它自己重画以后才对。没切过去的程序晚 300 ms 左右收到新尺寸，拖动过程中只收一次 SIGWINCH，不是每一下都收。
+- 测量（2026-10-26，release，进程内离屏，`session/tests/resize_bench.rs`；frame-bench 要开真窗口，没用）：8 个 tab、每个 pane 的 scrollback 满 10 MiB，在锁里跑 3 轮。每一步 `resized` 的 p50 从约 9.2 ms 降到约 8.2 ms，max 从约 12.3 ms 降到约 9.4 ms；1 个 tab 时两边一样。单个 pane 来回 resize 一次约 0.8–0.9 ms。每一步的大头是画帧。50 MiB 等 scrollback 压缩合进来再量。
+- **手动验证**：后台 tab 里跑着 vim 或 agent，拖窗口边缘改尺寸，松手后立刻切到那个 tab，看第一眼有没有错乱；再等 1 s 以上切回去，应该直接是新尺寸的画面。
 
 ### 4.3 scale factor 变化
 
