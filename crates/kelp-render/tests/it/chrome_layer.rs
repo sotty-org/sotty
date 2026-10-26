@@ -290,6 +290,84 @@ fn chrome_rect_snaps_to_pixels_and_follows_the_scale() {
     assert_eq!((w, h), (101, 32));
 }
 
+/// drawable 按 64 px 的台阶取整、比矩形大：矩形里的内容 1:1 画在左上角（叠起来和一层画的一样，
+/// 见上面的 `two_layers_composite_to_the_single_layer_frame`，那里的矩形也不是台阶的倍数），矩形
+/// 外面多出来的右边和底边全透明，越过矩形画的东西也被裁掉
+#[test]
+fn the_rounded_up_drawable_is_clear_outside_the_rect() {
+    let mut r = renderer(2.0, 1.0);
+    r.add_chrome_layer().unwrap();
+    r.set_chrome_rect(SIDEBAR);
+    // 150.5×180 pt 是 301×360 px，取整到 320×384
+    assert_eq!(r.chrome_rect_px(), Some([0, 0, 301, 360]));
+    assert_eq!(r.chrome_drawable_px(), Some((320, 384)));
+    let mut c = chrome_ui(&r, SIDEBAR);
+    // 越过矩形的右边和底边
+    c.rect(
+        Rect::new(100.0, 150.0, 200.0, 100.0),
+        RectStyle {
+            fill: Some(Rgba::new(250, 250, 250, 255)),
+            ..Default::default()
+        },
+    );
+    present(&mut r, Layer::Chrome, &mut c);
+    let (w, h, all) = r.read_chrome_drawable().unwrap();
+    assert_eq!((w, h), (320, 384));
+    let outside = all
+        .chunks(4)
+        .enumerate()
+        .filter(|&(i, p)| (i % 320 >= 301 || i / 320 >= 360) && p != [0, 0, 0, 0])
+        .count();
+    assert_eq!(outside, 0, "矩形外面画上了东西");
+    // 矩形里那块就是 read_offscreen_of 读到的，右下角那块越界的色块确实画到了矩形边上
+    let (cw, ch, inside) = r.read_offscreen_of(Layer::Chrome).unwrap();
+    assert_eq!((cw, ch), (301, 360));
+    for y in 0..360 {
+        assert_eq!(
+            &inside[y * 301 * 4..(y + 1) * 301 * 4],
+            &all[y * 320 * 4..(y * 320 + 301) * 4],
+            "第 {y} 行"
+        );
+    }
+    assert_eq!(&inside[(359 * 301 + 300) * 4..], [250, 250, 250, 255]);
+}
+
+/// 拖侧栏：宽度每次变 2 pt，drawable 只在跨过台阶时改大小；变窄要窄过一整个台阶才缩；在台阶边上
+/// 来回拖不改
+#[test]
+fn dragging_the_sidebar_resizes_the_drawable_only_across_steps() {
+    let mut r = renderer(2.0, 1.0);
+    r.add_chrome_layer().unwrap();
+    let bar = |w: f32| Rect::new(0.0, 0.0, w, H);
+    r.set_chrome_rect(bar(220.0));
+    assert_eq!(r.chrome_drawable_px(), Some((448, 384)));
+    assert_eq!(r.chrome_resize_count(), Some(1));
+    let mut sizes = vec![];
+    // 220 到 260 pt（440 到 520 px）：跨过 448 和 512 各一次
+    for w in (222..=260).step_by(2) {
+        assert!(r.set_chrome_rect(bar(w as f32)));
+        sizes.push(r.chrome_drawable_px().unwrap().0);
+    }
+    assert_eq!(r.chrome_drawable_px(), Some((576, 384)));
+    assert_eq!(r.chrome_resize_count(), Some(3), "{sizes:?}");
+    // 拖回 220 pt：要窄到 448 px（224 pt）才缩，缩到 448 再加一个台阶
+    for w in (220..=258).rev().step_by(2) {
+        r.set_chrome_rect(bar(w as f32));
+    }
+    assert_eq!(r.chrome_drawable_px(), Some((512, 384)));
+    assert_eq!(r.chrome_resize_count(), Some(4));
+    // 在 448 px 的台阶边上来回（446、450 px）：不改
+    for i in 0..20 {
+        r.set_chrome_rect(bar(if i % 2 == 0 { 225.0 } else { 223.0 }));
+    }
+    assert_eq!(r.chrome_resize_count(), Some(4));
+    // 改了大小以后照样能画，读回的是矩形那么大
+    let mut c = chrome_ui(&r, bar(223.0));
+    present(&mut r, Layer::Chrome, &mut c);
+    let (w, h, _) = r.read_offscreen_of(Layer::Chrome).unwrap();
+    assert_eq!((w, h), (446, 360));
+}
+
 /// 没加 chrome 层时不能在 chrome 层上画
 #[test]
 #[should_panic(expected = "add_chrome_layer")]

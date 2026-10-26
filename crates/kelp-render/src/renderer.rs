@@ -36,6 +36,23 @@ pub enum Layer {
     Chrome,
 }
 
+/// chrome 层 drawable 的边长按这个台阶（物理像素）取整（[`chrome_side`]）
+const CHROME_STEP: u32 = 64;
+
+/// chrome 层 drawable 的一边：`need`（矩形的边长）向上取整到 [`CHROME_STEP`] 的倍数。变窄时要比
+/// 现在窄过一整个台阶才缩，缩完留一个台阶的余量，在台阶边上来回拖时不反复 configure。`cur` 是现在的
+/// 边长，还没分配时是 0
+fn chrome_side(need: u32, cur: u32) -> u32 {
+    let want = need.max(1).div_ceil(CHROME_STEP) * CHROME_STEP;
+    if want > cur {
+        want
+    } else if want + 2 * CHROME_STEP <= cur {
+        want + CHROME_STEP
+    } else {
+        cur
+    }
+}
+
 /// 所有 `surface.configure` 都走这里：wgpu 每次 configure 都会把 layer 的 colorspace 改回 nil，
 /// 之后要重设（gpu/layer.rs）
 fn configure_surface(
@@ -192,6 +209,11 @@ struct ChromeCanvas {
     rect: Rect,
     /// 对齐到物理像素的 [x, y, 宽, 高]
     px: [u32; 4],
+    /// drawable（离屏时是纹理）的宽高，按 [`chrome_side`] 取整，不小于 `px` 的宽高。比 `px` 多出来的
+    /// 右边和底边每帧清成全透明，什么都不画
+    drawable: (u32, u32),
+    /// 建好以后 drawable 改过几次大小（测试用，见 `chrome_resize_count`）
+    resizes: u32,
     globals: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     anim_deadline: Option<Instant>,
@@ -706,6 +728,8 @@ impl Renderer {
             target,
             rect: Rect::default(),
             px: [0; 4],
+            drawable: (0, 0),
+            resizes: 0,
             globals,
             bind_group,
             anim_deadline: None,
@@ -776,7 +800,23 @@ impl Renderer {
         self.chrome.as_ref().map(|c| c.px)
     }
 
-    /// 按 `rect` 和现在的 scale 摆 chrome 层；像素位置没变且不 `force` 时什么都不做。返回摆没摆
+    /// chrome 层 drawable 的宽高（物理像素，按台阶取整，[`chrome_side`]），没加时为 None（测试用）
+    #[doc(hidden)]
+    pub fn chrome_drawable_px(&self) -> Option<(u32, u32)> {
+        self.chrome.as_ref().map(|c| c.drawable)
+    }
+
+    /// 加了 chrome 层以后它的 drawable 改过几次大小（surface 时就是 configure 的次数），没加时为
+    /// None（测试用）
+    #[doc(hidden)]
+    pub fn chrome_resize_count(&self) -> Option<u32> {
+        self.chrome.as_ref().map(|c| c.resizes)
+    }
+
+    /// 按 `rect` 和现在的 scale 摆 chrome 层；像素位置没变且不 `force` 时什么都不做。返回摆没摆。
+    /// drawable 按台阶取整，跨过台阶（或 `force`）才改大小：拖侧栏、侧栏动画时矩形每帧都变，每次
+    /// configure 都要等 GPU 做完（§7.8）。sublayer 的 bounds 跟 drawable 一样大、左上角对齐矩形，
+    /// Core Animation 不缩放；多出来的部分是透明的
     fn place_chrome(&mut self, force: bool) -> bool {
         let s = self.scale as f32;
         let Some(c) = &mut self.chrome else {
@@ -794,26 +834,33 @@ impl Renderer {
         if px == c.px && !force {
             return false;
         }
-        let resized = (px[2], px[3]) != (c.px[2], c.px[3]);
         c.px = px;
-        let size = (px[2].max(1), px[3].max(1));
-        match &mut c.target {
-            Target::Surface { surface, config } => {
-                if resized || force {
+        // 换了 scale（`force`）时从头取整：像素尺寸整个变了，旧的余量没意义
+        let cur = if force { (0, 0) } else { c.drawable };
+        let size = (chrome_side(px[2], cur.0), chrome_side(px[3], cur.1));
+        if size != c.drawable || force {
+            c.drawable = size;
+            c.resizes += 1;
+            match &mut c.target {
+                Target::Surface { surface, config } => {
                     config.width = size.0;
                     config.height = size.1;
                     configure_surface(surface, &self.ctx, config);
                 }
-            }
-            Target::Offscreen { texture } => {
-                if resized || force {
+                Target::Offscreen { texture } => {
                     *texture = Self::offscreen_texture(&self.ctx.device, self.format, size);
                 }
             }
         }
         #[cfg(target_os = "macos")]
         if let Some(layer) = &c.layer {
-            crate::gpu::layer::place_sublayer(layer, px, self.scale);
+            let shown = px[2] > 0 && px[3] > 0;
+            crate::gpu::layer::place_sublayer(
+                layer,
+                [px[0], px[1], size.0, size.1],
+                shown,
+                self.scale,
+            );
         }
         let g = Globals {
             screen: [size.0 as f32, size.1 as f32],
@@ -1344,20 +1391,38 @@ impl Renderer {
         self.read_offscreen_of(Layer::Grid)
     }
 
-    /// 同 [`Renderer::read_offscreen`]，读 `layer` 那一层。chrome 层的大小是它的矩形
-    /// （[`Renderer::chrome_rect_px`]），没加时为 None
+    /// 同 [`Renderer::read_offscreen`]，读 `layer` 那一层。chrome 层读它的矩形
+    /// （[`Renderer::chrome_rect_px`]）那么大，从纹理左上角起，没加时为 None
     pub fn read_offscreen_of(&self, layer: Layer) -> Option<(u32, u32, Vec<u8>)> {
-        let target = match layer {
-            Layer::Grid => &self.target,
-            Layer::Chrome => &self.chrome.as_ref()?.target,
-        };
+        match layer {
+            Layer::Grid => self.read_texture(&self.target, None),
+            Layer::Chrome => {
+                let c = self.chrome.as_ref()?;
+                self.read_texture(&c.target, Some((c.px[2].max(1), c.px[3].max(1))))
+            }
+        }
+    }
+
+    /// 读 chrome 层整张纹理（[`Renderer::chrome_drawable_px`] 那么大，包括矩形外面透明的部分），
+    /// 没加时为 None（测试用）
+    #[doc(hidden)]
+    pub fn read_chrome_drawable(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.read_texture(&self.chrome.as_ref()?.target, None)
+    }
+
+    /// 读回离屏纹理左上角 `size` 那么大（None 是整张）
+    fn read_texture(
+        &self,
+        target: &Target,
+        size: Option<(u32, u32)>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         let Target::Offscreen { texture } = target else {
             return None;
         };
         if self.ctx.health.is_lost() {
             return None;
         }
-        let (w, h) = (texture.width(), texture.height());
+        let (w, h) = size.unwrap_or((texture.width(), texture.height()));
         let bpr = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let device = &self.ctx.device;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2263,6 +2328,33 @@ mod tests {
         assert_eq!(b.until, Some(t0 + Duration::from_secs(2)), "最多退避 2 s");
         b.on_success();
         assert!(b.allow(t0) && b.until.is_none());
+    }
+
+    /// 向上取整到 64 的倍数；变宽马上跟，变窄要窄过一整个台阶才缩，缩完留一个台阶
+    #[test]
+    fn chrome_drawables_grow_by_steps_and_shrink_late() {
+        assert_eq!(chrome_side(0, 0), 64);
+        assert_eq!(chrome_side(1, 0), 64);
+        assert_eq!(chrome_side(64, 0), 64);
+        assert_eq!(chrome_side(65, 0), 128);
+        assert_eq!(chrome_side(440, 0), 448);
+        // 变宽：跨过台阶才变，变成刚好够的台阶
+        assert_eq!(chrome_side(448, 448), 448);
+        assert_eq!(chrome_side(449, 448), 512);
+        assert_eq!(chrome_side(600, 448), 640);
+        // 变窄：在一个台阶以内不缩
+        assert_eq!(chrome_side(449, 512), 512);
+        assert_eq!(chrome_side(385, 512), 512);
+        // 窄过一整个台阶（512 的下一个台阶是 448，再窄过 448 的那一整段）：缩到刚好够的台阶再加一个
+        assert_eq!(chrome_side(384, 512), 448);
+        assert_eq!(chrome_side(383, 512), 448);
+        assert_eq!(chrome_side(100, 512), 192);
+        // 缩完以后在台阶边上来回（383、385）都不再变
+        for need in [383, 385, 383, 384, 321, 448] {
+            assert_eq!(chrome_side(need, 448), 448, "{need}");
+        }
+        assert_eq!(chrome_side(449, 448), 512);
+        assert_eq!(chrome_side(320, 448), 384);
     }
 
     #[test]

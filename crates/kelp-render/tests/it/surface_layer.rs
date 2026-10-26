@@ -249,21 +249,38 @@ fn chrome_sublayer_follows_the_contract() {
     let sub = chrome_sublayer(&layer).expect("chrome 层没挂上");
     assert!(sub.isHidden(), "摆好之前藏着");
 
-    // 左侧栏 120 pt 宽；父层没翻转（y 向上）：frame 的 y 从底边算
+    // frame 跟 drawable 一样大（按 64 px 的台阶取整，比矩形大），左上角对齐矩形的左上角；
+    // drawable 正好是 bounds 乘 contentsScale，Core Animation 不缩放
     let frame = |l: &CAMetalLayer| {
         let f = l.frame();
         [f.origin.x, f.origin.y, f.size.width, f.size.height]
     };
+    let unscaled = |l: &CAMetalLayer| {
+        let (b, d, s) = (l.bounds().size, l.drawableSize(), l.contentsScale());
+        assert_eq!(
+            (b.width * s, b.height * s),
+            (d.width, d.height),
+            "drawable 和 bounds 不是 1:1"
+        );
+    };
+    // 左侧栏 120×200 pt：240×400 px 取整到 256×448，128×224 pt。父层没翻转（y 向上）：顶边对齐
+    // 父层顶边，y 是 200 - 224
     assert!(!layer.isGeometryFlipped());
     assert!(r.set_chrome_rect(Rect::new(0.0, 0.0, 120.0, 200.0)));
-    assert_eq!(frame(&sub), [0.0, 0.0, 120.0, 200.0]);
+    assert_eq!(frame(&sub), [0.0, -24.0, 128.0, 224.0]);
+    unscaled(&sub);
     assert!(!sub.isHidden());
-    // 上方 tab 条：没翻转时 y 是 200 - 32
+    // 上方 tab 条 320×32 pt：640×64 px，高度从 448 要窄过一整个台阶才缩，缩到 64 再加一个台阶
+    // 是 128 px（64 pt）。没翻转时 y 是 200 - 64
     r.set_chrome_rect(Rect::new(0.0, 0.0, 320.0, 32.0));
-    assert_eq!(frame(&sub), [0.0, 168.0, 320.0, 32.0]);
+    assert_eq!(frame(&sub), [0.0, 136.0, 320.0, 64.0]);
+    unscaled(&sub);
+    // 翻转（y 向下）：y 就是矩形的 y。高 30 pt（60 px）还在 128 px 的余量里，drawable 不变
     layer.setGeometryFlipped(true);
+    r.set_chrome_rect(Rect::new(10.0, 4.0, 300.0, 30.0));
+    assert_eq!(frame(&sub), [10.0, 4.0, 320.0, 64.0]);
+    unscaled(&sub);
     r.set_chrome_rect(Rect::new(0.0, 0.0, 320.0, 30.0));
-    assert_eq!(frame(&sub), [0.0, 0.0, 320.0, 30.0]);
     assert_eq!(sub.contentsScale(), 2.0);
     // 改位置、大小、scale、显隐都不带隐式动画：每个键都是 NSNull。不挂在窗口上的 layer 本来就
     // 不做隐式动画（实测），所以只能查设置，真窗口里有没有慢半拍要人看（kelp-render.md §7.8）
@@ -283,7 +300,7 @@ fn chrome_sublayer_follows_the_contract() {
             "{key} 的隐式动画没关"
         );
     }
-    assert_configured(&sub, (640, 60), RenderConfig::default().frame_latency);
+    assert_configured(&sub, (640, 128), RenderConfig::default().frame_latency);
     assert!(
         !sub.isOpaque(),
         "chrome 层要非 opaque，透明的地方露出网格层"
@@ -302,12 +319,13 @@ fn chrome_sublayer_follows_the_contract() {
     assert!(!layer.presentsWithTransaction());
     assert!(!sub.presentsWithTransaction());
 
-    // 换到 1x 的屏：contentsScale 和 drawableSize 跟着变，frame（pt）不变
+    // 换到 1x 的屏：contentsScale 跟着变，drawable 从头取整（320×30 px 到 320×64），不留 2x 时的余量
     r.set_scale_factor(1.0).unwrap();
     assert_eq!(sub.contentsScale(), 1.0);
-    assert_eq!(frame(&sub), [0.0, 0.0, 320.0, 30.0]);
+    assert_eq!(frame(&sub), [0.0, 0.0, 320.0, 64.0]);
     let d = sub.drawableSize();
-    assert_eq!((d.width, d.height), (320.0, 30.0));
+    assert_eq!((d.width, d.height), (320.0, 64.0));
+    unscaled(&sub);
     // 宽或高是 0：藏起来
     r.set_chrome_rect(Rect::new(0.0, 0.0, 0.0, 30.0));
     assert!(sub.isHidden());

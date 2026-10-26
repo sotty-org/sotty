@@ -60,16 +60,17 @@ fn no_actions() -> Retained<NSDictionary<NSString, ProtocolObject<dyn CAAction>>
     NSDictionary::from_slices(&keys, &vec![none; keys.len()])
 }
 
-/// 把 sublayer 摆到 `px`（物理像素，窗口坐标，y 向下）。父层的 `geometryFlipped` 每次现读：没翻转时
-/// y 向上，要按父层的高度换算。宽或高是 0 时藏起来
-pub(crate) fn place_sublayer(layer: &CAMetalLayer, px: [u32; 4], scale: f64) {
+/// 把 sublayer 摆到 `px`（物理像素，窗口坐标，y 向下）：左上角在 (x, y)，大小和 drawable 一样，
+/// Core Animation 不缩放内容。父层的 `geometryFlipped` 每次现读：没翻转时 y 向上，要按父层的高度换算。
+/// `shown` 为 false（矩形的宽或高是 0）时藏起来
+pub(crate) fn place_sublayer(layer: &CAMetalLayer, px: [u32; 4], shown: bool, scale: f64) {
     let [x, y, w, h] = px.map(|v| v as f64 / scale);
     let flipped = layer.superlayer().is_none_or(|p| p.isGeometryFlipped());
     let parent_h = layer.superlayer().map_or(0.0, |p| p.bounds().size.height);
     let y = if flipped { y } else { parent_h - y - h };
     layer.setContentsScale(scale);
     layer.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)));
-    layer.setHidden(w <= 0.0 || h <= 0.0);
+    layer.setHidden(!shown);
 }
 
 /// 从父层上摘掉（渲染器 drop 时，kelp_window_free 返回前）
