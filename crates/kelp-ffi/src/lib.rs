@@ -1132,13 +1132,15 @@ pub unsafe extern "C" fn kelp_app_command(
 
 /// # Safety
 ///
-/// 同 [`kelp_app_free`]；`title` 指着一个可写的 `kelp_string_s`，或者是 NULL。
+/// 同 [`kelp_app_free`]；`title` 指着一个可写的 `kelp_string_s`，`checked` 指着一个可写的
+/// `bool`，都可以是 NULL。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_app_validate_command(
     app: *mut App,
     id: u32,
     _key_window_elsewhere: bool,
     title: *mut KelpString,
+    checked: *mut bool,
 ) -> bool {
     entry("kelp_app_validate_command", false, || {
         // SAFETY: 调用方保证。
@@ -1146,7 +1148,7 @@ pub unsafe extern "C" fn kelp_app_validate_command(
             return false;
         };
         // SAFETY: 调用方保证。
-        unsafe { validated(a.validate_command(None, id), title) }
+        unsafe { validated(a.validate_command(None, id), title, checked) }
     })
 }
 
@@ -1166,12 +1168,13 @@ pub unsafe extern "C" fn kelp_window_command(win: *mut Window, id: u32, repeat: 
 
 /// # Safety
 ///
-/// 同 [`kelp_window_free`]；`title` 指着一个可写的 `kelp_string_s`，或者是 NULL。
+/// 同 [`kelp_window_free`]；`title`、`checked` 同 [`kelp_app_validate_command`]。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_window_validate_command(
     win: *mut Window,
     id: u32,
     title: *mut KelpString,
+    checked: *mut bool,
 ) -> bool {
     entry("kelp_window_validate_command", false, || {
         // SAFETY: 调用方保证。
@@ -1179,22 +1182,28 @@ pub unsafe extern "C" fn kelp_window_validate_command(
             return false;
         };
         // SAFETY: 调用方保证。
-        unsafe { validated(a.validate_command(Some(win), id), title) }
+        unsafe { validated(a.validate_command(Some(win), id), title, checked) }
     })
 }
 
-/// 菜单校验的结果交给 Swift：随状态变的标题写进 `*title`（`{NULL, 0}` 是用 JSON 里的）。
+/// 菜单校验的结果交给 Swift：随状态变的标题写进 `*title`（`{NULL, 0}` 是用 JSON 里的），
+/// 要不要打勾写进 `*checked`。现在还没有能打勾的命令，总是 false。
 ///
 /// # Safety
 ///
-/// `title` 指着一个可写的 `kelp_string_s`，或者是 NULL。
+/// `title` 指着一个可写的 `kelp_string_s`，`checked` 指着一个可写的 `bool`，都可以是 NULL。
 unsafe fn validated(
     (enabled, changed): (bool, Option<&'static str>),
     title: *mut KelpString,
+    checked: *mut bool,
 ) -> bool {
     // SAFETY: 调用方保证；标题是静态的，比约定的"下一次调用 kelp_* 之前"活得久。
     if let Some(title) = unsafe { title.as_mut() } {
         *title = changed.map_or(KelpString::NULL, |t| KelpString::borrow(t.as_bytes()));
+    }
+    // SAFETY: 调用方保证。
+    if let Some(checked) = unsafe { checked.as_mut() } {
+        *checked = false;
     }
     enabled
 }
@@ -1458,11 +1467,11 @@ mod tests {
             kelp_string_free: fn(KelpString) -> ();
             kelp_app_menu_spec: fn(*mut App) -> KelpString;
             kelp_app_command: fn(*mut App, u32, bool, bool) -> u8;
-            kelp_app_validate_command: fn(*mut App, u32, bool, *mut KelpString) -> bool;
+            kelp_app_validate_command: fn(*mut App, u32, bool, *mut KelpString, *mut bool) -> bool;
             kelp_app_context_command: fn(*mut App, u32) -> ();
             kelp_app_settings_failed: fn(*mut App, *const c_char) -> ();
             kelp_window_command: fn(*mut Window, u32, bool) -> u8;
-            kelp_window_validate_command: fn(*mut Window, u32, *mut KelpString) -> bool;
+            kelp_window_validate_command: fn(*mut Window, u32, *mut KelpString, *mut bool) -> bool;
             kelp_inline_edit_ended: fn(*mut App, u64, *const c_char) -> ();
             kelp_window_has_selection: fn(*mut Window) -> bool;
             kelp_window_selection_text: fn(*mut Window) -> KelpString;

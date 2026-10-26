@@ -423,9 +423,9 @@ extension Runtime: MenuCommands {
         var title = kelp_string_s(ptr: nil, len: 0)
         let enabled: Bool
         if let handle = keyTerminal()?.handle {
-            enabled = kelp_window_validate_command(handle, id, &title)
+            enabled = kelp_window_validate_command(handle, id, &title, nil)
         } else {
-            enabled = kelp_app_validate_command(app, id, false, &title)
+            enabled = kelp_app_validate_command(app, id, false, &title, nil)
         }
         // 借用的，只到下一次调 kelp_* 之前有效：当场拷下来，不 kelp_string_free。
         return (enabled, title.ptr == nil ? nil : Clipboard.string(title))

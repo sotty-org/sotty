@@ -43,6 +43,10 @@
  *
  * ABI 21（阶段 B1c）只改了行为，布局都没变：BEGIN_PANE_DRAG 改成在抓手上按下、拖过 4 pt 就发，
  * 窗口里重排 pane 也走系统的拖动会话；pane 的会话松在不收的地方时图像不滑回去，和 tab 一样。
+ *
+ * ABI 22（侧栏分组）：菜单栏和 POPUP_MENU 的 JSON 加了 submenu 项，POPUP_MENU 的 command 项
+ * 加了 checked；kelp_app_validate_command、kelp_window_validate_command 在 title 后面加了出参
+ * bool *checked。结构体布局都没变。
  */
 
 #ifndef KELP_H
@@ -56,7 +60,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 21
+#define KELP_ABI_VERSION 22
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -348,11 +352,16 @@ typedef struct {
 
 /*
  * POPUP_MENU 的数据。x、y 是逻辑 pt，原点在 view 左上角，y 向下（菜单的左上角放在这里）。json
- * 是 UTF-8 的 JSON 数组，只在这次回调期间有效，每项是下面两种之一：
- *   {"kind": "command", "id": 3, "title": "Copy", "shortcut": <shortcut> 或 null, "enabled": true}
+ * 是 UTF-8 的 JSON 数组，只在这次回调期间有效，每项是下面三种之一：
+ *   {"kind": "command", "id": 3, "title": "Copy", "shortcut": <shortcut> 或 null, "enabled": true,
+ *    "checked": false}
  *   {"kind": "separator"}
+ *   {"kind": "submenu", "title": "Group Tabs", "enabled": true, "items": [<command 或 separator>…]}
+ * 每个 command 项都有 checked，不是可选字段；Swift 设 item.state = checked ? .on : .off。
+ * submenu 只有一层，items 里只有 command 和 separator。它的 enabled 由 Rust 算：items 里至少
+ * 一项能用时是 true。
  * shortcut 的格式见 kelp_app_menu_spec，只用来显示（菜单弹出期间按键由菜单跟踪处理）。
- * 弹出时的状态已经算进 enabled 了：autoenablesItems 设成 false，不用再问 Rust。
+ * 弹出时的状态已经算进 enabled 和 checked 了：autoenablesItems 设成 false，不用再问 Rust。
  * 终端区、tab 条、侧栏上的右键菜单都弹在这个 view 的 (x, y)。
  */
 /* kelp_popup_menu_s: size 32, align 8; x 0, y 8, json 16 */
@@ -954,6 +963,10 @@ void kelp_string_free(kelp_string_s s);
  *   {"kind": "separator"}
  *   {"kind": "text_edit", "action": "undo" 或 "redo", "title": "Undo", "shortcut": <shortcut> 或 null}
  *       发给正在编辑文字的输入框（就地改名），不走 kelp_app_command。
+ *   {"kind": "submenu", "title": "Group Tabs", "items": [<item>…]}
+ *       只有一层：items 里只有 command 和 separator，没有 submenu 和 text_edit。不带 enabled 和
+ *       勾选：子项和别的 command 项一样，在 validateMenuItem: 里问 Rust 能不能用、打不打勾。
+ *       子项里至少一项能用时父项能用，否则父项变灰；AppKit 里怎么做到由 Swift 定。
  * <shortcut>：{"key": "T", "shift": true, "option": false, "control": false}。⌘ 总是带着：不带 ⌘
  *   的快捷键（Shift+PageUp）不放进菜单，由 kelp_window_key 匹配。key 是一个字符，带 Shift 的
  *   字母已经是大写、带 Shift 的符号已经是 Shift 之后的字符（"{"），原样设成 keyEquivalent，
@@ -990,8 +1003,8 @@ typedef enum {
  * About 是 key、没有窗口、Dock 菜单）。终端窗口接住的命令走 kelp_window_command。
  * id 是 JSON 里的 id；repeat 是按住快捷键产生的自动重复（NSApp.currentEvent 是 keyDown 且
  * isARepeat）。
- * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、字号的三项）和窗口的
- * （其余）。这里 app 的命令照常执行；窗口的命令一律按"在别处"处理：Close 返回
+ * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、字号的三项、Group Tabs 的
+ * 三项）和窗口的（其余）。这里 app 的命令照常执行；窗口的命令一律按"在别处"处理：Close 返回
  * CLOSE_KEY_WINDOW（⌘W 关在前面的那个窗口），其余不执行。没有窗口时 New Tab 开一个新窗口
  * （NEW_WINDOW）。key_window_elsewhere 不再使用（ABI 11 起），传什么都一样。
  * 只往队列里发消息，任何回调里都可以调；命令在下一次 tick 执行，执行前 Rust 按自己的状态
@@ -1006,17 +1019,21 @@ uint8_t kelp_app_command(kelp_app_t app, uint32_t id, bool repeat, bool key_wind
  * 用 JSON 里的标题；和现在显示的不同时 Swift 才 setTitle:。*title 是借用的：只在这次调用返回
  * 后、下一次调用任何 kelp_* 之前有效（不是整个 run loop 周期），Swift 当场拷成 String，不要
  * kelp_string_free。不认识的 id 返回 false，*title 是 {NULL, 0}。
+ * *checked 写入这一项要不要打勾（现在只有 Group Tabs 的三项会勾当前的分组方式），总是写入：
+ * 不能勾的项、不认识的 id 都写 false。Swift 每次都设 item.state = checked ? .on : .off。title 和
+ * checked 都可以是 NULL，是 NULL 就不写。
  * 要查 Rust 的状态（会锁活动 pane 的内核看有没有选区）：效果回调里可以调，同步回调里不行。
  */
 bool kelp_app_validate_command(kelp_app_t app, uint32_t id, bool key_window_elsewhere,
-                               kelp_string_s *title);
+                               kelp_string_s *title, bool *checked);
 
 /* 终端窗口在 responder chain 上接住的菜单命令。规则同 kelp_app_command，只是命令作用在这个
  * 窗口上（tab 数、活动 pane 的选区、侧栏、全屏都读它的）；app 的命令照常执行，所以窗口可以把
  * 所有命令都转过来，不用自己分。不会返回 CLOSE_KEY_WINDOW。窗口在命令执行前关了，Rust 丢掉。 */
 uint8_t kelp_window_command(kelp_window_t win, uint32_t id, bool repeat);
 /* 终端窗口的 validateMenuItem:。规则同 kelp_app_validate_command，按这个窗口求值。 */
-bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s *title);
+bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s *title,
+                                  bool *checked);
 
 /* 右键菜单（POPUP_MENU）的项被选中。只往队列里发消息，任何回调里都可以调，窗口释放以后也
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */

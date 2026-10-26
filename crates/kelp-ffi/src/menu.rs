@@ -23,7 +23,8 @@ pub fn bar_json(spec: &MenuBarSpec) -> String {
     .to_string()
 }
 
-/// 右键菜单。每个命令项带上弹出这一刻能不能用（`context_menu::enabled`）。
+/// 右键菜单。每个命令项带上弹出这一刻能不能用（`context_menu::enabled`）和要不要打勾
+/// （现在还没有能打勾的项，都是 false）。
 pub fn popup_json(items: &[MenuItemSpec], facts: Facts) -> String {
     Value::Array(
         items
@@ -34,15 +35,15 @@ pub fn popup_json(items: &[MenuItemSpec], facts: Facts) -> String {
                         .is_some_and(|item| context_menu::enabled(item, facts)),
                     _ => false,
                 };
-                item(i, Some(enabled))
+                item(i, Some((enabled, false)))
             })
             .collect(),
     )
     .to_string()
 }
 
-/// 一项。`enabled` 只给右键菜单的命令项。
-fn item(i: &MenuItemSpec, enabled: Option<bool>) -> Value {
+/// 一项。`popup`（能不能用、要不要打勾）只给右键菜单的命令项。
+fn item(i: &MenuItemSpec, popup: Option<(bool, bool)>) -> Value {
     match i {
         MenuItemSpec::Separator => json!({"kind": "separator"}),
         MenuItemSpec::Command {
@@ -56,8 +57,9 @@ fn item(i: &MenuItemSpec, enabled: Option<bool>) -> Value {
                 "title": title,
                 "shortcut": shortcut(key.as_ref()),
             });
-            if let Some(enabled) = enabled {
+            if let Some((enabled, checked)) = popup {
                 v["enabled"] = enabled.into();
+                v["checked"] = checked.into();
             }
             v
         }
@@ -186,5 +188,15 @@ mod tests {
             ..Facts::default()
         });
         assert!(selected.contains(&(Item::Copy, true)), "{selected:?}");
+        // checked 每个命令项都有；现在没有能打勾的项。
+        let v: Value = serde_json::from_str(&popup_json(&items, Facts::default())).unwrap();
+        for i in v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "command")
+        {
+            assert_eq!(i["checked"], false, "{i}");
+        }
     }
 }

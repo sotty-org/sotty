@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 21;
+pub const ABI_VERSION: u32 = 22;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -421,6 +421,7 @@ pub(crate) mod tests {
         *mut KelpA11yView => "kelp_a11y_view_s *",
         *mut KelpRect => "kelp_rect_s *",
         *mut u64 => "uint64_t *",
+        *mut bool => "bool *",
         *const KelpWindowConfig => "const kelp_window_config_s *",
         *const KelpTitlebar => "const kelp_titlebar_s *",
         *const KelpKey => "const kelp_key_s *",
