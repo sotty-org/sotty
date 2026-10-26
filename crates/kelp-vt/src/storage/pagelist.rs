@@ -547,7 +547,7 @@ impl PageList {
     fn split_tail(&mut self) {
         let cap = self.tail().cap() as usize;
         let n = cap - (self.rows as usize - 1);
-        let page = if copies_history(cap, self.rows as usize) {
+        let mut page = if copies_history(cap, self.rows as usize) {
             let mut page = self.alloc_page_of(n as u16);
             let tail = live_tail(&mut self.pages);
             page.copy_rows_from(tail, &tail.rows[..n], &mut self.remap);
@@ -561,7 +561,7 @@ impl PageList {
             std::mem::swap(tail, &mut page);
             page
         };
-        let bytes = page.bytes();
+        let bytes = page.settle();
         let at = self.pages.len() - 1;
         self.pages.insert(at, Slot::Live(page));
         self.accounted.insert(at, bytes);
@@ -906,7 +906,7 @@ impl PageList {
             if let Slot::Live(page) = &mut self.pages[i]
                 && retire(page)
             {
-                let bytes = page.bytes();
+                let bytes = page.settle();
                 self.history_bytes = self.history_bytes - self.accounted[i] + bytes;
                 self.accounted[i] = bytes;
             }
@@ -1030,7 +1030,7 @@ impl PageList {
             {
                 // 为了让活动区落在最后一页而提前换页时，这一页没写满。
                 retire(&mut page);
-                let bytes = page.bytes();
+                let bytes = page.settle();
                 next.history_bytes += bytes;
                 next.accounted.push_back(bytes);
                 next.pages.push_back(Slot::Live(page));
@@ -1162,6 +1162,18 @@ mod tests {
         write_at(list, y, 0, text);
     }
 
+    /// 同 [`write_line`]，后面再写 20 个带组合字符的 é：旁表有内容，缩页以后按新的行数重新记账（`settle`）
+    /// 的路径才查得到。
+    fn write_marked_line(list: &mut PageList, y: usize, text: &str) {
+        write_line(list, y, text);
+        let base = list.active_base();
+        let mut r = list.tail_mut().row_mut(base + y);
+        for x in 10..30 {
+            r.set(x, Cell::new('e', Wide::Narrow, 0));
+            r.append_grapheme(x, '\u{301}');
+        }
+    }
+
     /// 从第 `x` 列起写。
     fn write_at(list: &mut PageList, y: usize, x: usize, text: &str) {
         let base = list.active_base();
@@ -1215,6 +1227,37 @@ mod tests {
         }
         assert!(l.history() > 0);
         assert!(most <= max, "历史页最多占 {most} 字节，上限 {max}");
+    }
+
+    /// 压过又解开的页，表是从空长起来的，样式 Vec 的容量是 2 的幂，比项数大。行数正好等于容量的页（拷
+    /// 历史行的尺寸，这里 400×120）解开以后格子数组一样大，样式表的账要按 2 的幂留才不低于实际占用
+    /// （`check` 查）。每行 5 种样式。
+    #[test]
+    fn unpacked_exact_pages_stay_within_the_account() {
+        if small_pages() {
+            return;
+        }
+        let mut l = PageList::new(400, 120, usize::MAX);
+        assert!(copies_history(l.page_cap as usize, 120));
+        for _ in 0..1_000 {
+            let y = l.active_base() + 119;
+            for x in 0..5 {
+                let style = super::super::Style {
+                    fg: kelp_core::Color::indexed(x as u8 + 1),
+                    ..Default::default()
+                };
+                let id = l.tail_mut().intern_style(&style);
+                l.tail_mut()
+                    .row_mut(y)
+                    .set(x, Cell::new('s', Wide::Narrow, id));
+            }
+            l.push_row();
+        }
+        while l.compress_step(&[]) {}
+        assert!(l.packed_slots().iter().filter(|&&p| p).count() >= 3);
+        l.unpack(0..l.history());
+        assert!(!l.packed_slots().iter().any(|&p| p));
+        l.check();
     }
 
     /// 不 reflow 的 resize，光标在活动区第 `y` 行。
@@ -2180,7 +2223,8 @@ mod tests {
     }
 
     /// resize 为了让活动区落在最后一页而提前换页（rebuild），或者把活动区搬进新页（reflow 的
-    /// `gather_active`）时，留下的历史页没写满，也要缩。
+    /// `gather_active`）时，留下的历史页没写满，也要缩。每格都挂超链接：缩页时旁表的项先删后插，表会长，
+    /// 记账前要 `settle`（`check` 查账不低于实际占用）。
     #[test]
     fn resize_leaves_no_sparse_history_pages() {
         let sparse = |l: &PageList| {
@@ -2194,7 +2238,13 @@ mod tests {
             for reflow in [false, true] {
                 let mut l = PageList::new(600, 30, usize::MAX);
                 for i in 0..n {
-                    write_line(&mut l, 29, &format!("{i} {}", "x".repeat(i % 700)));
+                    let text = format!("{i} {}", "x".repeat(i % 700));
+                    write_line(&mut l, 29, &text);
+                    let base = l.active_base();
+                    let mut r = l.tail_mut().row_mut(base + 29);
+                    for x in 0..text.len().min(600) {
+                        r.set_link(x, x as u32 + 1);
+                    }
                     l.push_row();
                 }
                 let mut cursor = Tracked {
@@ -2232,7 +2282,7 @@ mod tests {
         let fill = |rows: u16| {
             let mut l = PageList::new(250, rows, 10 << 20);
             for i in 0..2_000 {
-                write_line(&mut l, rows as usize - 1, &format!("{i}"));
+                write_marked_line(&mut l, rows as usize - 1, &format!("{i}"));
                 l.push_row();
             }
             l
@@ -2291,7 +2341,7 @@ mod tests {
             let mut l = PageList::new(250, rows, 10 << 20);
             let mut i = 0;
             while i < 2_000 || l.active_base() != 0 {
-                write_line(&mut l, rows as usize - 1, &format!("{i}"));
+                write_marked_line(&mut l, rows as usize - 1, &format!("{i}"));
                 l.push_row();
                 i += 1;
             }
