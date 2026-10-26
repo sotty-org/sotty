@@ -1,5 +1,6 @@
 use super::events::take_frames;
 use super::*;
+use crate::drop_zone::Zone;
 use crate::group_drag::Drop;
 use crate::groups::{self, Group, GroupKey};
 
@@ -160,6 +161,11 @@ fn tabs_group_by_their_project_root() {
         ])
     );
     assert_eq!(reported(&h.app, remote), None, "another host's directory");
+    // 文件夹组的标题画文件夹，Other 不画。
+    h.app.render(WIN);
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    let folders: Vec<bool> = heads.iter().map(|g| g.folder).collect();
+    assert_eq!(folders, [true, true, false]);
 
     // 目录变了才重画：同一个目录又报一遍不算。先取掉之前要的帧（项目根到了时要的）。
     let pane = h.app.panes.focused_id(in_repo).unwrap();
@@ -753,6 +759,57 @@ fn a_torn_tab_dropped_back_lands_in_the_group() {
     assert_eq!(h.app.overrides.count(), 1, "Working, placed in Other");
 }
 
+/// 系统拖动到一半，被拖的 tab 自己关掉了（shell 退出），再松在分组的侧栏上：什么都不挪，也不给
+/// 关掉的 tab 记覆盖。
+#[test]
+#[cfg(target_os = "macos")]
+fn letting_go_after_the_tab_closed_records_nothing() {
+    let (mut h, t) = seen_in_groups();
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None).tab;
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    // a 空闲（Other），拖到 Working 的 t3 下面。
+    h.app.start_system_drag(WIN2, Dragged::Tab(a));
+    let t3 = arranged(&h).tabs[3].tab;
+    let at = (t3.x + 10.0, t3.y + t3.h - 1.0);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 0, at: 2 })));
+    h.app.close_tab(a);
+    h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab);
+    h.app.drag_end(WIN2);
+    assert_eq!(h.tabs(WIN), t);
+    assert_eq!(h.app.overrides.count(), 0);
+}
+
+/// 侧栏分组时把 tab 拖到终端上：和不分组时一样分进 pane，不按组放，不记覆盖。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_dropped_on_the_terminal_joins_the_pane_when_grouped() {
+    let (mut h, t) = seen_in_groups();
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    let active = h.app.active_tab(WIN).unwrap();
+    let target = h.app.panes.focused_id(active).unwrap();
+    h.app.start_system_drag(WIN2, Dragged::Tab(a.tab));
+    let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
+    let at = (grid.x + grid.w - 3.0, center(grid).1);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert!(
+        matches!(over, Some(DropAt::Pane(p, Zone::Edge(_))) if p == target),
+        "{over:?}"
+    );
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN2);
+    assert_eq!(h.tabs(WIN), t, "no new tab in the sidebar");
+    assert_eq!(h.app.panes.tab_of(a.pane), Some(active));
+    assert_eq!(h.app.overrides.count(), 0);
+}
+
 /// 别的窗口的 tab、pane 拖进分组的侧栏：放进落点那个组，换了组记覆盖（覆盖跟着 tab，不分窗口）。
 #[test]
 #[cfg(target_os = "macos")]
@@ -945,15 +1002,18 @@ fn chrome_pixels(h: &mut Offscreen) -> Vec<u8> {
 }
 
 /// 分组只改分了组的侧栏：tab 在上方时换分组方式逐像素不变；侧栏分组再取消，回到原来的像素。
+/// 比的是终点，打开减弱动态效果，不滑。
 #[test]
 #[cfg(target_os = "macos")]
 fn grouping_leaves_the_top_bar_and_the_plain_sidebar_alone() {
     let (mut h, _) = window_of(3, TabPlacement::Top, GroupBy::None);
+    h.app.set_reduce_motion(true);
     let plain = chrome_pixels(&mut h);
     h.app.set_group_by(GroupBy::Status);
     assert!(chrome_pixels(&mut h) == plain, "the top bar changed");
 
     let (mut h, _) = window_of(3, TabPlacement::Left, GroupBy::None);
+    h.app.set_reduce_motion(true);
     let plain = chrome_pixels(&mut h);
     h.app.set_group_by(GroupBy::Status);
     assert!(chrome_pixels(&mut h) != plain, "grouped rows look the same");
@@ -1334,10 +1394,11 @@ fn a_done_tab_moves_as_soon_as_it_is_seen() {
     assert_eq!(l.headers.len(), 1, "Needs Attention is gone");
 }
 
-/// 换组或收起以后活动 tab 不在露出来的地方：重新露出它。
+/// 换组、收起以后侧栏的滚动位置不动，活动 tab 滑出露出来的地方也不跟着滚（§5）。之后换了活动
+/// tab，照样露出它。
 #[test]
 #[cfg(target_os = "macos")]
-fn regrouping_reveals_the_active_tab() {
+fn regrouping_keeps_the_scroll_position() {
     use kelp_agents::AgentState;
     let clip = clipboard();
     let mut app = session(&clip, Arc::new(NoWake));
@@ -1350,20 +1411,104 @@ fn regrouping_reveals_the_active_tab() {
     h.app.render(WIN);
     h.app.sync_tab_scroll(WIN);
     let last = tabs.len() - 1;
-    let active_shown = |app: &Session| {
+    let shown = |app: &Session, i: usize| {
         let l = ws(app).tab_layout(app.windows.view(WIN).unwrap());
-        visible_in(l.area, l.tabs[last].tab)
+        visible_in(l.area, l.tabs[i].tab)
     };
-    assert!(active_shown(&h.app));
-    assert!(
-        h.app.windows.view(WIN).unwrap().tab_scroll > 0.0,
-        "scrolled down"
-    );
+    let scroll = |app: &Session| app.windows.view(WIN).unwrap().tab_scroll;
+    assert!(shown(&h.app, last));
+    let before = scroll(&h.app);
+    assert!(before > 0.0, "scrolled down");
 
-    // 活动 tab 开始跑：Working 排第一，它到了最上面。
+    // 活动 tab 开始跑：Working 排第一，它到了最上面，滚动位置不动。
     report(&mut h.app, tabs[last].pane, AgentState::Working);
     h.app.render(WIN);
-    assert!(active_shown(&h.app), "moved to the top and revealed");
+    h.app.sync_tab_scroll(WIN);
+    assert_eq!(scroll(&h.app), before, "the sidebar does not follow it");
+    assert!(!shown(&h.app, last), "moved to the top, out of view");
+
+    // 收起 Working：活动 tab 那一行照样显示，也不滚。
+    h.app.toggle_group(WIN, 0);
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    assert!(l.tabs[last].tab.h > 0.0, "the active row stays");
+    assert_eq!(scroll(&h.app), before);
+
+    // 换了活动 tab：照旧露出。每轮事件都会同步一次滚动位置（`sync_tab_scroll`）。
+    h.app.switch_tab(WIN, |t| {
+        t.select_index(0);
+    });
+    h.app.sync_tab_scroll(WIN);
+    h.app.switch_tab(WIN, |t| {
+        t.select_index(last);
+    });
+    h.app.render(WIN);
+    assert!(shown(&h.app, last), "revealed after switching tabs");
+}
+
+/// 换组时 tab 滑过去，组标题淡入淡出：滑的时候每帧要下一帧，放完不再要帧（空闲时不唤醒）。
+/// 打开减弱动态效果时直接到位，不要帧。
+#[test]
+#[cfg(target_os = "macos")]
+fn regrouping_slides_and_then_stops_asking_for_frames() {
+    use kelp_agents::AgentState;
+    let (mut h, tabs) = window_of(3, TabPlacement::Left, GroupBy::Status);
+    let pane = |app: &Session, t: TabId| app.panes.focused_id(t).unwrap();
+    let frames = |app: &mut Session| {
+        let mut frames = Vec::new();
+        app.take_frames_wanted(&mut frames);
+        frames
+    };
+    frames(&mut h.app);
+    let p0 = pane(&h.app, tabs[0]);
+    report(&mut h.app, p0, AgentState::Working);
+    h.app.render(WIN);
+    assert!(ws(&h.app).tab_slide.moving(), "t0 slides into Working");
+    // 画的是滑动这一帧的组标题：Working 刚出现，从透明开始。
+    let model = h.app.tab_bar_model(ws(&h.app));
+    let titles: Vec<_> = model
+        .groups
+        .iter()
+        .map(|g| (g.title.as_str(), g.fade))
+        .collect();
+    assert_eq!(titles, [("Working", 0.0), ("Other", 1.0)]);
+    assert_eq!(frames(&mut h.app), [WIN]);
+    h.app.render(WIN);
+    assert_eq!(frames(&mut h.app), [WIN], "the next frame of the slide");
+    ws_mut(&mut h.app)
+        .tab_slide
+        .rewind(crate::tab_slide::DURATION);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving());
+    assert_eq!(frames(&mut h.app), [], "landed: no more frames");
+    h.app.render(WIN);
+    assert_eq!(frames(&mut h.app), []);
+
+    h.app.set_reduce_motion(true);
+    frames(&mut h.app);
+    report(&mut h.app, p0, AgentState::Idle);
+    h.app.render(WIN);
+    assert!(!ws(&h.app).tab_slide.moving(), "t0 leaves Working in place");
+    // 报状态时要的那一帧已经画了。
+    frames(&mut h.app);
+    h.app.render(WIN);
+    assert_eq!(frames(&mut h.app), []);
+}
+
+/// 组的列表没变、只有一个 tab 换了组：也滑。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_changing_groups_alone_slides() {
+    use kelp_agents::AgentState;
+    let (mut h, t) = seen_in_groups();
+    // Working 是 t1 t3，Other 是 t0 t2。t0 开始跑，进 Working，两个组都还在。
+    let p0 = h.app.panes.focused_id(t[0]).unwrap();
+    report(&mut h.app, p0, AgentState::Working);
+    h.app.render(WIN);
+    let groups = h.app.sidebar_groups(WIN).unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(ws(&h.app).tab_slide.moving());
 }
 
 /// 侧栏分组时就地改名：按画出来的行滚，露出要改名的 tab。
@@ -1515,7 +1660,8 @@ fn regrouping_while_dragging_leaves_the_hover_alone() {
         assert!(Instant::now() < deadline, "still sliding");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // t1 在 t0 下面换组再换回来，t0 那一行不动。
+    // t1 在 t0 下面换组再换回来，t0 那一行不动。换组本身会滑、要帧，这里只看悬停：不滑。
+    h.app.set_reduce_motion(true);
     for state in [AgentState::Idle, AgentState::Error(None)] {
         report(&mut h.app, tabs[1].pane, state.clone());
         h.app.take_frames_wanted(&mut Vec::new());

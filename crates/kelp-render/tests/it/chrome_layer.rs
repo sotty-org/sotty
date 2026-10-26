@@ -25,6 +25,10 @@ const SIDEBAR: Rect = Rect {
 };
 
 fn renderer(scale: f64, opacity: f32) -> Renderer {
+    renderer_on(GpuContext::new().unwrap(), scale, opacity)
+}
+
+fn renderer_on(ctx: Arc<GpuContext>, scale: f64, opacity: f32) -> Renderer {
     let cfg = RenderConfig {
         font: FontConfig {
             family: "Menlo".into(),
@@ -42,7 +46,7 @@ fn renderer(scale: f64, opacity: f32) -> Renderer {
         ..Default::default()
     };
     Renderer::new_offscreen(
-        GpuContext::new().unwrap(),
+        ctx,
         ((W as f64 * scale) as u32, (H as f64 * scale) as u32),
         scale,
         cfg,
@@ -700,12 +704,9 @@ fn dropped_lists_free_their_cache_on_the_next_frame() {
 /// 不报 GPU 错误
 #[test]
 fn unusable_image_sizes_become_a_blank_image() {
-    let mut r = renderer(1.0, 1.0);
-    let max = GpuContext::new()
-        .unwrap()
-        .device
-        .limits()
-        .max_texture_dimension_2d;
+    let ctx = GpuContext::new().unwrap();
+    let max = ctx.device.limits().max_texture_dimension_2d;
+    let mut r = renderer_on(ctx, 1.0, 1.0);
     // 正好是最大边长的还能用
     let edge = r.create_ui_image(max, 1, vec![0; max as usize * 4]);
     assert_eq!(edge.size(), (max, 1));

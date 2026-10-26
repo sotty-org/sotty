@@ -111,7 +111,8 @@ impl Overrides {
         }
     }
 
-    /// tab 关掉了，或者离开了这个窗口。
+    /// tab 没了（关掉，或者整个拖进别的 tab 的 pane 里）。挪到别的窗口时不删：覆盖跟着 tab 走，
+    /// 不分窗口。
     pub fn forget(&mut self, tab: TabId) {
         self.0.retain(|&(_, t), _| t != tab);
     }
