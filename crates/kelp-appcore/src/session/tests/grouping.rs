@@ -2630,6 +2630,64 @@ fn group_label_widths_last_until_the_fonts_change() {
     assert_eq!(h.app.windows.view(WIN).unwrap().group_labels, measured);
 }
 
+/// 别的窗口里的系统拖动（拖 tab 或 pane）让这个窗口冻结；源窗口关掉或者被前端释放，拖的东西
+/// 跟着没了，这个窗口要一帧、解冻，不等永远不会来的 drag_end（§15）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_closed_drag_source_stops_holding_groups() {
+    use kelp_agents::AgentState;
+    let gone: [fn(&mut Session); 2] = [|app| app.close_window(WIN2), |app| app.detach_window(WIN2)];
+    for (k, gone) in gone.into_iter().enumerate() {
+        let (mut h, t, _) = held_top_bar();
+        h.app.pointer_left(WIN);
+        h.app.render(WIN);
+        h.app.started = true;
+        h.attach(WIN2, 0);
+        let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+        open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+        // 第三个窗口也冻结着：解冻要看每个窗口，不只是第一个。
+        h.attach(WIN3, 0);
+        let c = open_fake_tab_in(&mut h.app, WIN3, "exec sleep 30", None);
+        drain(&mut h.app, |_| {});
+        let item = if k == 0 {
+            Dragged::Pane(a.pane)
+        } else {
+            Dragged::Tab(a.tab)
+        };
+        h.app.start_system_drag(WIN2, item);
+        assert!(h.app.holds_groups(WIN), "{item:?} holds");
+        h.app.render(WIN);
+        h.app.render(WIN3);
+        let p1 = h.app.panes.focused_id(t[1]).unwrap();
+        report(&mut h.app, p1, AgentState::Working);
+        report(&mut h.app, c.pane, AgentState::Working);
+        h.app.render(WIN);
+        h.app.render(WIN3);
+        assert_eq!(h.app.sidebar_groups(WIN3).unwrap()[0].key, GroupKey::Other);
+        assert_eq!(h.app.sidebar_groups(WIN).unwrap().len(), 2, "held");
+        assert_eq!(
+            h.app.sidebar_groups(WIN).unwrap()[1],
+            group(GroupKey::Other, &[t[1], t[2]])
+        );
+        h.app.take_frames_wanted(&mut Vec::new());
+        gone(&mut h.app);
+        assert!(!h.app.holds_groups(WIN), "case {k}");
+        let mut frames = Vec::new();
+        h.app.take_frames_wanted(&mut frames);
+        assert!(frames.contains(&WIN), "case {k}: {frames:?}");
+        assert!(frames.contains(&WIN3), "case {k}: {frames:?}");
+        h.app.render(WIN);
+        assert_eq!(
+            h.app.sidebar_groups(WIN),
+            Some(vec![
+                group(GroupKey::Working, &[t[0], t[1]]),
+                group(GroupKey::Other, &[t[2]]),
+            ]),
+            "case {k}"
+        );
+    }
+}
+
 /// 只在按状态分组、tab 在上方时冻结：tab 在侧栏、按项目分组时指针在 tab 栏上也不冻结。
 #[test]
 #[cfg(target_os = "macos")]

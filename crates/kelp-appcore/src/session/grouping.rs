@@ -63,8 +63,9 @@ impl Session {
     }
 
     /// `win` 的组该不该冻结（§15）：按状态分组、tab 在上方时，窗口在前台、指针停在 tab 条上，
-    /// 或者正在拖 tab（栏里拖或系统拖动），状态变了只换图标，不换组，免得要点的 tab 从指针下面
-    /// 挪走。按项目分组时组很少变，不冻结。
+    /// 或者正在拖动（栏里拖 tab，或者 tab、pane 的系统拖动），状态变了只换图标，不换组，免得要点
+    /// 的 tab、要放的落点从指针下面挪走。系统拖动只在源窗口还开着时算：源窗口关了，拖的东西也
+    /// 跟着关了。按项目分组时组很少变，不冻结。
     pub(super) fn holds_groups(&self, win: WindowId) -> bool {
         if self.group_by != GroupBy::Status {
             return false;
@@ -78,7 +79,10 @@ impl Session {
         if w.chrome.placement != TabPlacement::Top {
             return false;
         }
-        if ws.tab_drag.is_some() || self.system_drag.is_some() {
+        let dragging = self
+            .system_drag
+            .is_some_and(|d| self.windows.get(d.source).is_some_and(|s| !s.closing));
+        if ws.tab_drag.is_some() || dragging {
             return true;
         }
         w.focused
@@ -97,6 +101,13 @@ impl Session {
             .is_some_and(|w| w.held_groups.is_some());
         if held && !self.holds_groups(win) {
             self.redraw(win);
+        }
+    }
+
+    /// 对每个窗口做一次 [`Session::thaw_groups`]：拖动结束、源窗口关掉时。
+    pub(super) fn thaw_all_groups(&mut self) {
+        for id in self.windows.ids() {
+            self.thaw_groups(id);
         }
     }
 

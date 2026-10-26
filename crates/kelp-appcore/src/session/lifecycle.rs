@@ -623,6 +623,8 @@ impl Session {
             self.close_tab(tab);
         }
         self.seed_gone(waiting);
+        // 从这个窗口拖出去的东西跟着关了：别的窗口不再为这次拖动冻结组（§15）。
+        self.thaw_all_groups();
         let mut quit = None;
         #[cfg(target_os = "macos")]
         if let Some(w) = self.windows.view_mut(win) {
