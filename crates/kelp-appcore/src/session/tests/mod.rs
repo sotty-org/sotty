@@ -1659,6 +1659,7 @@ mod dialogs;
 mod dragdrop;
 mod events;
 mod grid_mouse;
+mod grouping;
 mod input;
 mod lifecycle;
 mod menus;

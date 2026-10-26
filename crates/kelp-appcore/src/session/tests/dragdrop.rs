@@ -514,9 +514,20 @@ fn a_tab_dropped_on_a_pane_joins_its_tab() {
         Some((crate::drop_zone::area(rect, right), None))
     );
     drain(&mut h.app, |_| {});
+    // 拖走的 tab 在分组里记着的东西，松手以后跟着删。
+    let derived = crate::groups::derive(GroupBy::Status, None, None).unwrap();
+    h.app.overrides.place(
+        GroupBy::Status,
+        a[0],
+        crate::groups::GroupKey::Working,
+        derived,
+    );
+    h.app.roots.of_tab(a[0], None, &mut Vec::new());
 
     assert!(h.app.drop_perform(WIN2, px(at.0, at.1), DropKind::Tab));
     h.app.drag_end(WIN);
+    assert_eq!(h.app.overrides.count(), 0);
+    assert_eq!(h.app.roots.tabs(), 0);
     let tree = h.app.panes.tree(b[1]).unwrap();
     assert_eq!(tree.panes(), [target, top, lower.pane]);
     assert_eq!(tree.focused(), lower.pane);

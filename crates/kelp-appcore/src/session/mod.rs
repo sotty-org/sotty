@@ -37,7 +37,7 @@ use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
-use crate::groups::GroupBy;
+use crate::groups::{GroupBy, Overrides};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
@@ -49,6 +49,7 @@ use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
 use crate::paths::Paths;
 use crate::probe;
+use crate::project_root;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
@@ -116,6 +117,11 @@ pub enum MainMsg {
     ConfigProblems(u64, ProblemReport),
     /// 设置窗口（SwiftUI）发回的事件，JSON。
     SettingsEvent(String),
+    /// 项目根找到了（[`Session::find_roots`]）。
+    ProjectRoot {
+        cwd: Arc<std::path::Path>,
+        root: Arc<std::path::Path>,
+    },
     /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
     #[cfg(unix)]
     ImageRead(ImageRead),
@@ -831,6 +837,12 @@ pub struct Session {
     /// 侧栏的分组方式，全 app 一个（`groups`）。启动时从状态文件读（[`Session::set_state_path`]），
     /// 改了写回去。
     group_by: GroupBy,
+    /// 用户把 tab 拖到别的组时记下的覆盖（`groups::Overrides`），全 app 一份，按 tab 存，只放内存。
+    overrides: Overrides,
+    /// 按文件夹分组时各 tab 的项目根（`project_root`）。
+    roots: project_root::Roots,
+    /// 找项目根的后台线程，第一次要找时才起；线程没了时为 None，下次要找时再起。
+    root_finder: Option<project_root::Finder>,
     /// 配置文件。用户主题在它旁边的 `themes` 目录。默认是 [`config::default_path`]（单元测试里是
     /// None），Swift 外壳的进程内测试换成临时目录（[`Session::set_config_path`]）。
     config_path: Option<PathBuf>,
@@ -979,6 +991,9 @@ impl Session {
                 state_file::default_path()
             },
             group_by: GroupBy::None,
+            overrides: Overrides::default(),
+            roots: project_root::Roots::default(),
+            root_finder: None,
             // 单元测试里没有：测试出错（或者变异核对）时也碰不到用户真实的配置目录。
             config_path: if cfg!(test) {
                 None
@@ -1770,6 +1785,7 @@ mod dialogs;
 mod dragdrop;
 mod events;
 mod grid_mouse;
+mod grouping;
 mod input;
 mod lifecycle;
 mod menus;

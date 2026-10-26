@@ -457,6 +457,7 @@ impl Session {
         for pane in self.panes.remove_tab(id) {
             self.tokens.remove(&pane.pane_id);
         }
+        self.forget_tab_groups(id);
         info!("closed {id:?}, {left} tabs");
         if left == 0 {
             self.window_emptied(win);
@@ -550,6 +551,7 @@ impl Session {
             return false;
         }
         info!("grafted {tab:?} from {src:?} to {dir:?} of {target:?} in {into:?}");
+        self.forget_tab_groups(tab);
         // 焦点上报、标题：按 dst 的活动 tab 报。
         self.pane_focus_changed(into, previous);
         self.panes_relaid(dst);

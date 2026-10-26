@@ -128,6 +128,8 @@ pub struct Pane {
     pub probe_pending: bool,
     /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
     pub composing: bool,
+    /// 上次收到 OSC 7 时的 [`Pane::cwd`]，按文件夹分组用：侧栏排组时不用每个 pane 都锁内核。
+    pub reported_cwd: Option<Arc<Path>>,
 }
 
 impl Pane {
@@ -201,6 +203,7 @@ impl Pane {
             last_probe: None,
             probe_pending: false,
             composing: false,
+            reported_cwd: None,
         })
     }
 

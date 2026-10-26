@@ -1,0 +1,197 @@
+use super::*;
+use crate::groups::{self, Group, GroupKey};
+
+fn group(key: GroupKey, tabs: &[TabId]) -> Group {
+    Group {
+        key,
+        tabs: tabs.to_vec(),
+    }
+}
+
+/// tab 在侧栏、按状态分组时，三组按固定的顺序排，组内按 tab 列表的顺序。不分组、tab 在上方时
+/// 没有组。
+#[test]
+#[cfg(unix)]
+fn tabs_group_by_their_status() {
+    use kelp_agents::{AgentState, BlockedReason};
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let idle = open_fake_tab(&mut app, "exec sleep 30", None);
+    let busy = open_fake_tab(&mut app, "exec sleep 30", None);
+    let asking = open_fake_tab(&mut app, "exec sleep 30", None);
+    assert_eq!(app.sidebar_groups(WIN), None, "not grouped");
+
+    app.set_group_by(GroupBy::Status);
+    report(&mut app, busy.pane, AgentState::Working);
+    report(
+        &mut app,
+        asking.pane,
+        AgentState::Blocked(Some(BlockedReason::Permission)),
+    );
+    assert_eq!(
+        app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::NeedsAttention, &[asking.tab]),
+            group(GroupKey::Working, &[busy.tab]),
+            group(GroupKey::Other, &[idle.tab]),
+        ])
+    );
+
+    app.config.window.tab_position = TabPlacement::Top;
+    assert_eq!(app.sidebar_groups(WIN), None, "the tab bar is not grouped");
+}
+
+/// 拖到别的组的 tab 留在那里，直到它的状态变了；tab 关掉时覆盖跟着删。
+#[test]
+#[cfg(unix)]
+fn an_override_holds_until_the_status_changes() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    app.set_group_by(GroupBy::Status);
+    let a = open_fake_tab(&mut app, "exec sleep 30", None);
+    let b = open_fake_tab(&mut app, "exec sleep 30", None);
+    let derived = groups::derive(GroupBy::Status, None, None).unwrap();
+    app.overrides
+        .place(GroupBy::Status, a.tab, GroupKey::Working, derived);
+    assert_eq!(
+        app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[a.tab]),
+            group(GroupKey::Other, &[b.tab]),
+        ])
+    );
+
+    report(&mut app, a.pane, AgentState::Error(None));
+    assert_eq!(
+        app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::NeedsAttention, &[a.tab]),
+            group(GroupKey::Other, &[b.tab]),
+        ])
+    );
+    assert_eq!(app.overrides.count(), 0, "dropped once the status changed");
+
+    let derived = groups::derive(GroupBy::Status, None, None).unwrap();
+    app.overrides
+        .place(GroupBy::Status, b.tab, GroupKey::Working, derived);
+    app.close_tab(b.tab);
+    assert_eq!(app.overrides.count(), 0, "dropped with the tab");
+}
+
+/// 跑一轮主线程队列，直到 `done` 成立，最多 5 s。
+#[cfg(unix)]
+fn pump_until(app: &mut Session, what: &str, done: impl Fn(&mut Session) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.process_main_queue();
+        if done(app) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 子进程用 OSC 7 报 `dir`（`host` 是 URL 里的主机名），再一直睡着。
+#[cfg(unix)]
+fn osc7_script(host: &str, dir: &std::path::Path) -> String {
+    format!(
+        "printf '\\033]7;file://{host}{}\\007'; exec sleep 30",
+        dir.display()
+    )
+}
+
+/// 按文件夹分组：OSC 7 报的目录交给后台找项目根，找到以前 tab 在 Other，找到以后重画、归到
+/// 项目根的组。没报目录、报的是别的主机的目录（ssh 里）都归 Other。
+#[test]
+#[cfg(target_os = "macos")]
+fn tabs_group_by_their_project_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let src = repo.join("src");
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen(app);
+    h.app.set_group_by(GroupBy::Folder);
+    let none = open_fake_tab(&mut h.app, "exec sleep 30", None).tab;
+    let in_repo = super::events::open_vt_tab(&mut h.app, &osc7_script("localhost", &src));
+    let in_plain = super::events::open_vt_tab(&mut h.app, &osc7_script("", &plain));
+    let remote = super::events::open_vt_tab(&mut h.app, &osc7_script("elsewhere.invalid", &plain));
+    let reported =
+        |app: &Session, tab: TabId| app.panes.focused(tab).and_then(|p| p.reported_cwd.clone());
+    pump_until(&mut h.app, "both local tabs report a directory", |app| {
+        reported(app, in_repo).is_some() && reported(app, in_plain).is_some()
+    });
+    assert_eq!(reported(&h.app, in_repo).as_deref(), Some(src.as_path()));
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+
+    let all_other = Some(vec![group(
+        GroupKey::Other,
+        &[none, in_repo, in_plain, remote],
+    )]);
+    assert_eq!(h.app.sidebar_groups(WIN), all_other, "roots not found yet");
+    pump_until(&mut h.app, "the project roots arrive", |app| {
+        app.sidebar_groups(WIN) != all_other
+    });
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert_eq!(frames, [WIN], "redrawn when a root arrives");
+    pump_until(&mut h.app, "both project roots arrive", |app| {
+        app.sidebar_groups(WIN).is_some_and(|g| g.len() == 3)
+    });
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Folder(Arc::from(repo.as_path())), &[in_repo]),
+            group(GroupKey::Folder(Arc::from(plain.as_path())), &[in_plain]),
+            group(GroupKey::Other, &[none, remote]),
+        ])
+    );
+    assert_eq!(reported(&h.app, remote), None, "another host's directory");
+
+    // 目录变了才重画：同一个目录又报一遍不算。先取掉之前要的帧（项目根到了时要的）。
+    let pane = h.app.panes.focused_id(in_repo).unwrap();
+    let cwd_event = |app: &mut Session| {
+        app.process_main_queue();
+        app.take_frames_wanted(&mut Vec::new());
+        app.main_message(MainMsg::CoreEvents(
+            pane,
+            vec![TermEvent::Cwd(String::new())],
+        ));
+        let mut frames = Vec::new();
+        app.take_frames_wanted(&mut frames);
+        frames
+    };
+    assert_eq!(cwd_event(&mut h.app), Vec::<WindowId>::new());
+    h.app.panes.get_mut(pane).unwrap().reported_cwd = None;
+    assert_eq!(cwd_event(&mut h.app), [WIN]);
+    assert_eq!(reported(&h.app, in_repo).as_deref(), Some(src.as_path()));
+
+    // 找到一个还在等的项目根时重画；不在等的（没人用了）不重画。
+    let elsewhere: Arc<std::path::Path> = Arc::from(dir.path());
+    let found = |app: &mut Session| {
+        app.process_main_queue();
+        app.take_frames_wanted(&mut Vec::new());
+        app.root_found(elsewhere.clone(), elsewhere.clone());
+        let mut frames = Vec::new();
+        app.take_frames_wanted(&mut frames);
+        frames
+    };
+    assert_eq!(found(&mut h.app), Vec::<WindowId>::new(), "not waited for");
+    h.app.roots.sent(elsewhere.clone());
+    assert_eq!(found(&mut h.app), [WIN]);
+
+    assert_eq!(h.app.roots.tabs(), 4);
+    h.app.close_tab(in_plain);
+    assert_eq!(h.app.roots.tabs(), 3, "forgotten with the tab");
+}
