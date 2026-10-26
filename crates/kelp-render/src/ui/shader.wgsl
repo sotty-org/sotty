@@ -45,6 +45,8 @@ const CHEVRON: u32 = 9u;
 const CHECK: u32 = 10u;
 const EXPAND: u32 = 11u;
 const COLLAPSE: u32 = 12u;
+const HAND: u32 = 13u;
+const CHEVRON_RIGHT: u32 = 14u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -106,6 +108,55 @@ fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32
     return max(max(dot(p - p0, n0), dot(p - p1, n1)), dot(p - p2, n2));
 }
 
+fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
+    return a.x * b.y - a.y * b.x;
+}
+
+// 圆弧：圆心 c、半径 r，从单位方向 d0 按角度增大的方向（y 向下时是顺时针）转到 d1，最多半圈
+fn sd_arc(p: vec2<f32>, c: vec2<f32>, r: f32, d0: vec2<f32>, d1: vec2<f32>) -> f32 {
+    let v = p - c;
+    if (cross2(d0, v) >= 0.0 && cross2(v, d1) >= 0.0) {
+        return abs(length(v) - r);
+    }
+    return min(length(v - d0 * r), length(v - d1 * r));
+}
+
+// 三次贝塞尔曲线，切成 8 段折线：图标只有十几个像素，看不出折角
+fn sd_cubic(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, e: vec2<f32>) -> f32 {
+    var d = 1e6;
+    var prev = a;
+    for (var i = 1; i <= 8; i++) {
+        let t = f32(i) / 8.0;
+        let s = 1.0 - t;
+        let next = s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * e;
+        d = min(d, sd_segment(p, prev, next));
+        prev = next;
+    }
+    return d;
+}
+
+// 一根手指的轮廓：左边从 y0 竖直往上到 top，半圆指尖，右边从 top 往下到 y1。下端开口，连着手掌
+fn sd_finger(p: vec2<f32>, x0: f32, x1: f32, top: f32, y0: f32, y1: f32) -> f32 {
+    let r = (x1 - x0) * 0.5;
+    let tip = sd_arc(p, vec2<f32>(x0 + r, top), r, vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 0.0));
+    return min(tip, min(sd_segment(p, vec2<f32>(x0, y0), vec2<f32>(x0, top)), sd_segment(p, vec2<f32>(x1, top), vec2<f32>(x1, y1))));
+}
+
+// 举起的手（手心朝前，拇指在左），坐标是 12×12 的格子、y 向下：四根手指，小指的右边沿着
+// 掌缘弯到手腕，拇指斜着伸出去，指尖是一段圆弧，再折回食指根部
+fn sd_hand(u: vec2<f32>) -> f32 {
+    var d = sd_finger(u, 3.6, 5.1, 2.9, 6.4, 5.6);
+    d = min(d, sd_finger(u, 5.1, 6.6, 1.9, 5.4, 5.4));
+    d = min(d, sd_finger(u, 6.6, 8.1, 2.5, 5.4, 5.9));
+    d = min(d, sd_finger(u, 8.1, 9.6, 3.9, 5.9, 7.1));
+    d = min(d, sd_cubic(u, vec2<f32>(9.6, 7.1), vec2<f32>(9.6, 9.3), vec2<f32>(8.2, 11.0), vec2<f32>(6.2, 11.0)));
+    d = min(d, sd_cubic(u, vec2<f32>(6.2, 11.0), vec2<f32>(4.9, 11.0), vec2<f32>(4.2, 10.5), vec2<f32>(3.4, 9.5)));
+    d = min(d, sd_segment(u, vec2<f32>(3.4, 9.5), vec2<f32>(1.9, 7.6)));
+    let c = vec2<f32>(2.611, 7.233);
+    d = min(d, sd_arc(u, c, 0.8, normalize(vec2<f32>(1.9, 7.6) - c), normalize(vec2<f32>(3.1, 6.6) - c)));
+    return min(d, sd_segment(u, vec2<f32>(3.1, 6.6), vec2<f32>(3.6, 7.2)));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos.xy;
@@ -153,6 +204,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let dot = cov(length(q - vec2<f32>(0.0, m * 0.52)) - sw * 0.7);
         return premul(in.color, tri * (1.0 - max(bar, dot)));
     }
+    if (kind == HAND) {
+        // 手指只有 1.5 格宽，线比别的图标细（0.7 倍），指缝才留得出来
+        let g = m / 6.0;
+        return premul(in.color, cov(sd_hand(q / g + vec2<f32>(6.0)) * g - sw * 0.35));
+    }
     let k = m * 0.7;
     var d: f32 = 1e6;
     if (kind == CLOSE) {
@@ -163,6 +219,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = vec2<f32>(-k, -k * 0.4);
         let b = vec2<f32>(0.0, k * 0.4);
         let c = vec2<f32>(k, -k * 0.4);
+        d = min(sd_segment(q, a, b), sd_segment(q, b, c));
+    } else if (kind == CHEVRON_RIGHT) {
+        // CHEVRON 转 -90°：尖朝右
+        let a = vec2<f32>(-k * 0.4, -k);
+        let b = vec2<f32>(k * 0.4, 0.0);
+        let c = vec2<f32>(-k * 0.4, k);
         d = min(sd_segment(q, a, b), sd_segment(q, b, c));
     } else if (kind == CHECK) {
         // 短边从左边往下到偏左的底点，长边从底点往右上
