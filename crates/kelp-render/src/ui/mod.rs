@@ -165,6 +165,8 @@ pub enum Icon {
     Collapse,
     /// 举起的手，线条画：有 tab 在等用户（Needs Attention 组标题）。和出错的三角不撞形
     Hand,
+    /// 文件夹轮廓，左上角一个小标签，不填色：侧栏按文件夹分组时的组标题
+    Folder,
 }
 
 #[derive(Clone, Debug, PartialEq)]

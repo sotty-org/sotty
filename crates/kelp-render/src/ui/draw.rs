@@ -38,6 +38,7 @@ const HAND: u16 = 13;
 const CHEVRON_RIGHT: u16 = 14;
 const IMAGE: u16 = 15;
 const SHADOW: u16 = 16;
+const FOLDER: u16 = 17;
 
 /// spinner 每秒一圈，按 8 fps 跳帧（与 kelp-app.md §6.4 一致）
 pub(crate) const SPINNER_FPS: u32 = 8;
@@ -200,6 +201,7 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Collapse => COLLAPSE,
                     Icon::Hand => HAND,
                     Icon::ChevronRight => CHEVRON_RIGHT,
+                    Icon::Folder => FOLDER,
                 };
                 out.push(UiInstance {
                     rect: snap(*rect, s),

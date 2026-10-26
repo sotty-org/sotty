@@ -52,6 +52,7 @@ const HAND: u32 = 13u;
 const CHEVRON_RIGHT: u32 = 14u;
 const IMAGE: u32 = 15u;
 const SHADOW: u32 = 16u;
+const FOLDER: u32 = 17u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -162,6 +163,19 @@ fn sd_hand(u: vec2<f32>) -> f32 {
     return min(d, sd_segment(u, vec2<f32>(3.1, 6.6), vec2<f32>(3.6, 7.2)));
 }
 
+// 文件夹的轮廓，坐标是 12×12 的格子、y 向下：左上角的标签比主体的上沿高一截，右边斜着接下去
+fn sd_folder(u: vec2<f32>) -> f32 {
+    let p0 = vec2<f32>(1.5, 2.3);
+    let p1 = vec2<f32>(4.7, 2.3);
+    let p2 = vec2<f32>(6.0, 3.8);
+    let p3 = vec2<f32>(10.5, 3.8);
+    let p4 = vec2<f32>(10.5, 9.8);
+    let p5 = vec2<f32>(1.5, 9.8);
+    var d = min(sd_segment(u, p0, p1), sd_segment(u, p1, p2));
+    d = min(d, min(sd_segment(u, p2, p3), sd_segment(u, p3, p4)));
+    return min(d, min(sd_segment(u, p4, p5), sd_segment(u, p5, p0)));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos.xy;
@@ -224,6 +238,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // 手指只有 1.5 格宽，线比别的图标细（0.7 倍），指缝才留得出来
         let g = m / 6.0;
         return premul(in.color, cov(sd_hand(q / g + vec2<f32>(6.0)) * g - sw * 0.35));
+    }
+    if (kind == FOLDER) {
+        let g = m / 6.0;
+        return premul(in.color, cov(sd_folder(q / g + vec2<f32>(6.0)) * g - sw * 0.5));
     }
     let k = m * 0.7;
     var d: f32 = 1e6;
