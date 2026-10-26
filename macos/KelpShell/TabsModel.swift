@@ -17,7 +17,7 @@ struct TabItem: Equatable, Identifiable {
     /// 已经去掉了 agent 的状态字形，原样显示。可能带路径、主机名，不要写进日志。
     var title: String
     var status: TabStatus?
-    /// 状态图标上的 tooltip（只挂在图标上），可能两行。status 为 nil 时也是 nil。
+    /// 状态的说明（VoiceOver 的 label 接上它），可能两行。status 为 nil 时也是 nil。
     var tooltip: String?
     /// 所有 pane 的子进程都退出了：标题用淡色。
     var exited: Bool

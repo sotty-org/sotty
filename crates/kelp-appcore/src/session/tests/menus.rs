@@ -197,7 +197,7 @@ fn renaming_a_background_or_scrolled_tab() {
     let first = |app: &Session| {
         let w = app.windows.view(WIN).unwrap();
         let l = ws(app).tab_layout(w);
-        (l.area, l.tabs[0].title_for(true))
+        (l.area, l.tabs[0].title)
     };
     let (area, title) = first(&h.app);
     assert!(!visible_in(area, title), "the first tab is scrolled away");

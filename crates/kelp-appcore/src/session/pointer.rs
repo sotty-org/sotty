@@ -138,7 +138,9 @@ impl Session {
                 .tooltip()
             })
             .collect();
-        let want = tabbar::tooltip_at(&layout, &tips, pointer);
+        // 拖 tab、tab 在滑的时候右边那一格不换成 ×，也不出 tooltip（kelp-10 定）。
+        let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
+        let want = tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling));
         if want == w.tooltip {
             return;
         }

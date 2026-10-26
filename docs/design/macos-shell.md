@@ -1514,7 +1514,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 拖窗口：在 tab 条的空白处（最后一格右边）按下拖动，窗口跟着走，从按下的那一点开始、不跳。侧栏在左时拖侧栏顶上红绿灯旁边的空白处，一样。点一下不拖：窗口不动。
   - 双击：在 tab 条的空白处双击，照你现在"连按窗口标题栏"的系统设置（系统设置 → 桌面与程序坞）缩放或最小化，设成"不执行任何操作"时什么也不做。只验现在这一种，不用去改设置；三种设置的分支由 `TitlebarTests` 测。双击 tab 本身是改名，不缩放。
   - 双击改名：双击一个 tab，标题上出现输入框，文字全选；打字回车提交，Esc 取消，点终端区域提交。改名的细节见下面"就地改名（第四组）"。
-  - tooltip：在一个 tab 里跑 `claude`，指针停在 tab 的状态图标上，出现状态的说明（例如 "Waiting for you"），移开就消失；停在标题、× 和终端区上不出现。侧栏在左时停在侧栏开关上，出现 "Hide Sidebar"（收起时 "Show Sidebar"）。Rust 只在这两处给 tooltip（`tabbar.rs` 的 `tooltip_at`）。
+  - tooltip：在一个 tab 里跑 `claude`，指针停在 tab 的标题上，出现状态的说明（例如 "Waiting for you"），移开就消失；停在 tab 右边那一格（悬停时是 ×）上出现 "Close Tab"；停在终端区上不出现（2026-10-26 改，kelp-app.md §6.4）。侧栏在左时停在侧栏开关上，出现 "Hide Sidebar"（收起时 "Show Sidebar"）。Rust 只在这几处给 tooltip（`tabbar.rs` 的 `tooltip_at`）。
   - 右键菜单：在一个 tab 上右键，菜单左上角在指针处，有 Rename Tab、Close Tab 等，作用于点的那个 tab（不一定是活动 tab）；在 tab 条空白处右键，弹出 tab 条的菜单；侧栏在左时在一行上、在列表下面的空白处各右键一次。Ctrl+点击 tab 和右键一样，不拖窗口。
   - 侧栏宽度：tab 放到左边，拖侧栏的右边缘改宽度，松手后退出再打开 Kelp，宽度保持。往左拖到 160 以下：侧栏停在 160 不再变窄；指针过了 120 以后，侧栏边缘只跟着走过界距离的 0.3 倍（阻尼，提示松手会收起），这时松手侧栏有动画地收起；拖回 120 以右再松手，不收起，停在 160（`chrome.rs` 的 `MIN_SIDEBAR`、`COLLAPSE_BELOW`、`COLLAPSE_DAMPING`）。收起以后退出再打开，还是收起的；菜单的 Show Sidebar 展开，宽度是收起前的。
   - tab 拖动排序：开 3 个 tab，把第一个拖到最后一个后面再松手：拖动时 tab 跟着指针走，别的 tab 让开，松手后顺序变了，被拖的还是活动 tab，键盘在它里面。拖到一半按 Esc：回到原位。侧栏在左时上下拖一行，一样。
