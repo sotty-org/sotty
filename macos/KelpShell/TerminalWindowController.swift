@@ -41,6 +41,9 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     var dragSession: NSDraggingSession?
     /// DRAG_IMAGE 来的时候图像藏着：会话的图像还没换（PaneDrag.swift 的 flushSessionImage）。
     var sessionImageStale = false
+    /// 拖动图像正在换大小（DragGrowth.swift），和每一帧走一步的定时器。会话结束时停。
+    var dragGrowth: DragGrowth?
+    var growthTimer: Timer?
     private(set) weak var runtime: Runtime?
 
     /// 显示着的查找栏（FIND_SHOW 到 FIND_HIDE）。
@@ -688,7 +691,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
                 x: rect.origin.x, y: rect.origin.y, w: rect.width, h: rect.height))
     }
 
-    private func topLeft(_ r: NSRect) -> NSRect {
+    /// 矩形在 view 的坐标（不翻转）和 kelp.h 的坐标（原点在左上角）之间换，两个方向一样。
+    func topLeft(_ r: NSRect) -> NSRect {
         NSRect(x: r.minX, y: view.bounds.height - r.maxY, width: r.width, height: r.height)
     }
 }

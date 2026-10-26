@@ -13,6 +13,7 @@
 		D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */; };
 		4C2B66F2C0A6F80E305C7CDD /* ContextMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F229F365C526125AADAB2B8 /* ContextMenu.swift */; };
 		4031A17807584AE675E1217B /* Dialog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 598363FE18771D2C3BD9860E /* Dialog.swift */; };
+		7CC90AA24ED30E21E4B1529D /* DragGrowth.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE11072AC34C8560C5A48968 /* DragGrowth.swift */; };
 		542F82F219A277095729BB63 /* Drop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E9410F56881BC9786A60DC3 /* Drop.swift */; };
 		415ECD34F36A2272AF3A2CAA /* FindBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8032FE08F29BD940D37C22AD /* FindBar.swift */; };
 		3A1DE6B39315FD499A98F213 /* FrameLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1084FB19718AE8B06B720A1 /* FrameLink.swift */; };
@@ -40,6 +41,7 @@
 		6A366B0555D4BA8261EBEB14 /* ClipboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */; };
 		BF467D06267D9825C55D2DE4 /* ContextMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F1332BB07E891F584823E06 /* ContextMenuTests.swift */; };
 		67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4104DB3784DA2097B6900730 /* DialogTests.swift */; };
+		E0A0838941CEA02298A6AB38 /* DragGrowthTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 279D5E432DA0B2315E760BF5 /* DragGrowthTests.swift */; };
 		133D13C464CD2045ACB0AFBD /* FindBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FB6C2F24EFF18D77CC44E7D /* FindBarTests.swift */; };
 		6BCF88ACDAD3DA52CE7211E3 /* FrameLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CC1E7016A4A663ACDDB19F4 /* FrameLinkTests.swift */; };
 		BA4F0E9610ED518BF01569F3 /* InlineFieldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */; };
@@ -111,6 +113,7 @@
 		B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Clipboard.swift; sourceTree = "<group>"; };
 		6F229F365C526125AADAB2B8 /* ContextMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextMenu.swift; sourceTree = "<group>"; };
 		598363FE18771D2C3BD9860E /* Dialog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dialog.swift; sourceTree = "<group>"; };
+		CE11072AC34C8560C5A48968 /* DragGrowth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragGrowth.swift; sourceTree = "<group>"; };
 		9E9410F56881BC9786A60DC3 /* Drop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Drop.swift; sourceTree = "<group>"; };
 		8032FE08F29BD940D37C22AD /* FindBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindBar.swift; sourceTree = "<group>"; };
 		E1084FB19718AE8B06B720A1 /* FrameLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameLink.swift; sourceTree = "<group>"; };
@@ -138,6 +141,7 @@
 		8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardTests.swift; sourceTree = "<group>"; };
 		4F1332BB07E891F584823E06 /* ContextMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContextMenuTests.swift; sourceTree = "<group>"; };
 		4104DB3784DA2097B6900730 /* DialogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DialogTests.swift; sourceTree = "<group>"; };
+		279D5E432DA0B2315E760BF5 /* DragGrowthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragGrowthTests.swift; sourceTree = "<group>"; };
 		2FB6C2F24EFF18D77CC44E7D /* FindBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindBarTests.swift; sourceTree = "<group>"; };
 		3CC1E7016A4A663ACDDB19F4 /* FrameLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameLinkTests.swift; sourceTree = "<group>"; };
 		184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineFieldTests.swift; sourceTree = "<group>"; };
@@ -231,6 +235,7 @@
 				B12FB4990FC7A7C7F9B5EB79 /* Clipboard.swift */,
 				6F229F365C526125AADAB2B8 /* ContextMenu.swift */,
 				598363FE18771D2C3BD9860E /* Dialog.swift */,
+				CE11072AC34C8560C5A48968 /* DragGrowth.swift */,
 				9E9410F56881BC9786A60DC3 /* Drop.swift */,
 				8032FE08F29BD940D37C22AD /* FindBar.swift */,
 				E1084FB19718AE8B06B720A1 /* FrameLink.swift */,
@@ -275,6 +280,7 @@
 				8BC3A8115D67B1B125C1A54E /* ClipboardTests.swift */,
 				4F1332BB07E891F584823E06 /* ContextMenuTests.swift */,
 				4104DB3784DA2097B6900730 /* DialogTests.swift */,
+				279D5E432DA0B2315E760BF5 /* DragGrowthTests.swift */,
 				2FB6C2F24EFF18D77CC44E7D /* FindBarTests.swift */,
 				3CC1E7016A4A663ACDDB19F4 /* FrameLinkTests.swift */,
 				184DD359D9EDA3F93C2D8106 /* InlineFieldTests.swift */,
@@ -481,6 +487,7 @@
 				D166FC0E48A6E304992C5C49 /* Clipboard.swift in Sources */,
 				4C2B66F2C0A6F80E305C7CDD /* ContextMenu.swift in Sources */,
 				4031A17807584AE675E1217B /* Dialog.swift in Sources */,
+				7CC90AA24ED30E21E4B1529D /* DragGrowth.swift in Sources */,
 				542F82F219A277095729BB63 /* Drop.swift in Sources */,
 				415ECD34F36A2272AF3A2CAA /* FindBar.swift in Sources */,
 				3A1DE6B39315FD499A98F213 /* FrameLink.swift in Sources */,
@@ -515,6 +522,7 @@
 				6A366B0555D4BA8261EBEB14 /* ClipboardTests.swift in Sources */,
 				BF467D06267D9825C55D2DE4 /* ContextMenuTests.swift in Sources */,
 				67362C4C56FDDB1EDA8FDA57 /* DialogTests.swift in Sources */,
+				E0A0838941CEA02298A6AB38 /* DragGrowthTests.swift in Sources */,
 				133D13C464CD2045ACB0AFBD /* FindBarTests.swift in Sources */,
 				6BCF88ACDAD3DA52CE7211E3 /* FrameLinkTests.swift in Sources */,
 				BA4F0E9610ED518BF01569F3 /* InlineFieldTests.swift in Sources */,
