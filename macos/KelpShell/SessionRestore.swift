@@ -46,7 +46,7 @@ enum SessionRestore {
     }
 
     /// Debug 版记恢复的几步谁先谁后（restoreWindow 是不是在 didFinishLaunching 之前），只记事件名，
-    /// 不记数据。手动核对时看（macos-shell.md §5.2）。
+    /// 不记数据。手动核对时看（session-restore.md §9）。
     static func trace(_ event: StaticString) {
         #if DEBUG
             NSLog("Kelp restore: %@", "\(event)")

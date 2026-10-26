@@ -108,7 +108,24 @@
 - `window.restore` 只认启动时读到的值。
 - 测试：`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
 
-## 8. 要用户手动核对的
+## 8. 实现（Swift）
+
+`macos/KelpShell/SessionRestore.swift`，接线在 `AppDelegate`、`Runtime`、`TerminalWindowController`。
+
+- 终端窗口设 identifier（`kelp.terminal`）和 restorationClass（`TerminalWindowRestoration`），isRestorable 在 never 时为 false。`applicationSupportsSecureRestorableState` 返回 true，恢复数据按 NSData 解。
+- 存：收到 `RESTORABLE_CHANGED` 调 `invalidateRestorableState()`，系统挑时间调 `window(_:willEncodeRestorableState:)`，这时向 Rust 要一份（`kelp_window_restorable_state`），原样存在 `kelp.session` 键下；Rust 没给时不存。
+- 退出：`applicationWillTerminate` 只释放 Rust 的窗口，NSWindow 不关、留到进程结束。关窗口在 AppKit 看来是用户关的，会丢掉这个窗口的恢复数据。释放前每个窗口再取一份，之后 AppKit 再编码就交这份，不再找 Rust 要。用户关窗口（`CLOSE_WINDOW`）照常关。
+- 恢复：AppKit 调 `restoreWindow` 时，第一次先推系统状态，建窗口，把存下的字节交给 `kelp_window_restore`，再交回窗口；frame、顺序、最小化由 AppKit 恢复。never、启动失败、测帧时不恢复。`applicationDidFinishLaunching` 里已经有恢复的窗口就不开默认窗口，给它们推标题栏几何，然后 `kelp_app_start`。`restoreWindow` 在 didFinishLaunching 之后才来也接得住（Rust 在第一次 set_titlebar 时开 tab）；先后在 Debug 版的日志里（`Kelp restore: …`，只记事件名）。
+- always：`applicationWillFinishLaunching` 一开始把 `NSQuitAlwaysKeepsWindows = true` 放进参数域（`setVolatileDomain`，只在内存里，不写偏好文件，原有的键留着）。
+  - 【实测】AppKit 经 UserDefaults 读这个键，第一次读到的值会缓存：先读一次再放就不生效，所以要放在最前面。
+  - 不放注册域：用户在系统设置里改过"退出应用时关闭窗口"，全局域里就有这个键，会盖掉注册域。参数域的优先级在全局域之上。【推断】依据是 UserDefaults 的查找顺序，进程内没有复现（要写全局偏好）。
+- 测试：
+  - `SessionRestoreTests`：模式的取值；只有 always 放这个键，原有的键留着，不写文件。
+  - `RuntimeTests`（在 `SessionRestoreTests.swift` 里）：窗口可恢复、处理 `RESTORABLE_CHANGED`；编码存的是 Rust 给的，没有就不存；退出时 Rust 的窗口都释放、NSWindow 不关、交的是释放前取的那份；用户关窗口照常关；恢复时字节原样交给 Rust，没有字节不交。
+  - `testAWindowComesBackWithItsTabs`：接真库，tab 里是真的 zsh。两个 tab 的窗口编码，换一个 app 恢复，start 以后还是两个 tab，同时开着的普通窗口照常一个。
+  - 变异 10 个都抓到。没测的：`AppDelegate` 里的顺序（放参数域、恢复的窗口不再开默认窗口、推几何），以及 `invalidateRestorableState` 真的调了（AppKit 没有公开的查法），留给手动核对。
+
+## 9. 要用户手动核对的
 
 1. 写盘时机：开窗口、分屏、改 tab 以后，系统什么时候把恢复数据写下去，存在哪里（§3 说 `~/Library/Saved Application State` 下没有）。
 2. system 模式：
@@ -120,3 +137,5 @@
 5. 编号：恢复前后在同一个 pane 里 `echo $KELP_PANE_ID`，两次一样；`kelp` CLI 列出来的 id 也一样。
 6. 目录被删了：退回 home，不报错。
 7. 把一个 tab 拖到另一个窗口，马上 `kill -9`，重开：最多多出一个重复的 tab，不崩溃。
+8. 恢复了窗口时不多开一个空窗口；恢复的窗口位置、大小和上次一样，tab 条和红绿灯的位置对。
+9. 先用 `scripts/macos-dev.sh` 编 Debug，在终端里直接运行 app，恢复时 stderr 里 `Kelp restore: restoreWindow` 出现在 `Kelp restore: applicationDidFinishLaunching` 之前；如果在之后，记下来。

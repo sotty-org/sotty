@@ -160,6 +160,39 @@ extension RuntimeTests {
         XCTAssertNil(second.handle)
     }
 
+    /// 接真库走一遍：两个 tab 的窗口编码，换一个 app 恢复，start 以后还是两个 tab；同时开着的普通
+    /// 窗口照常开一个 tab。tab 里是真的 zsh（isolateShell）。
+    func testAWindowComesBackWithItsTabs() throws {
+        let savedLink = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        defer { TerminalWindowController.usesDisplayLink = savedLink }
+        let restore = try isolateShell()
+        defer { restore() }
+        let (first, controller) = try open()
+        first.terminate = {}
+        controller.pushGeometry()
+        first.start()
+        XCTAssertTrue(waitForLine(controller, Self.prompt, seconds: 15), "no prompt on screen")
+        let keyWindow = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { controller.window }
+        defer { MenuKeys.keyWindow = keyWindow }
+        first.perform(try commandID(first, "New Tab"), isRepeat: false)
+        waitUntil("a second tab", controller.tabs.tabs.count, tick: { first.tick() }) { $0 == 2 }
+        let bytes = try XCTUnwrap(try encode(controller), "Rust has state for a window with tabs")
+        first.shutdown()
+
+        let (second, plain) = try open()
+        defer { second.shutdown() }
+        second.terminate = {}
+        let restored = try XCTUnwrap(second.restoreWindow(state: try restorableState(bytes)))
+        plain.pushGeometry()
+        restored.pushGeometry()
+        second.start()
+        waitUntil("the restored tabs", restored.tabs.tabs.count, tick: { second.tick() }) { $0 == 2 }
+        waitUntil("the plain window's tab", plain.tabs.tabs.count, tick: { second.tick() }) { $0 == 1 }
+        try assertHistoryIsOurs()
+    }
+
     /// 系统交回来的窗口：建一个可恢复的窗口，存下的字节原样交给 Rust；没有字节时不交。
     func testRestoringAWindowHandsTheBytesToRust() throws {
         let (runtime, _) = try open()
