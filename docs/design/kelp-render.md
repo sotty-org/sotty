@@ -732,6 +732,9 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
 - **图和阴影**（2026-10-26，拖 tab 长成小窗用，见 §7.8）：
   - `Renderer::create_ui_image(w, h, rgba)` 把预乘 alpha 的 RGBA8 传成纹理，返回 `UiImage` 句柄。复制只是多一个引用，最后一个引用（包括还留着它的 UiList）没了纹理就释放。只有一级，没有 mip。GPU 设备丢了不重建，app 留着像素，换了渲染器再传。
+  - 宽或高是 0、超过设备的最大纹理边长、字节数和宽高对不上时，记一条警告，换成 1×1 的透明图（`size()` 是 (1, 1)）。不夹到最大边长：那样要重新采样像素，缩略图本来就远小于上限。原来这几种情况 debug 下 panic，发布构建报 wgpu 错误、画这张列表的那一帧整帧作废。
+  - 释放（2026-10-26 复查）：渲染器按列表 id 缓存实例缓冲和图的纹理，原来列表丢掉以后要再画 600 帧（`UI_CACHE_TTL`）才老化掉，30 张临时列表各挂一张 16 MiB 的图，丢掉以后还占着 484 MiB。现在 `UiList` drop 时把 id 记在测量器共享的列表里，渲染器下一帧开始时清掉这些缓存；不 drop、只是不画的列表照旧按 600 帧老化。列表画在别的渲染器（不是建测量器的那个）上时，那边的缓存也照旧老化。
+  - 【实测】渲染器放掉纹理以后，phys_footprint 过约 0.25 s 才降下来，一次降一大截。`tests/ui_image_memory.rs`：20 张 8 MiB 的临时列表丢掉以后，两帧之内渲染器不再拿着图，3 s 内 footprint 降回去（连跑 15 次都过）；一直留着的列表连换 20 次图，footprint 不涨。
   - `ui.image(rect, &img, radius, alpha)`：和别的命令按调用顺序叠，受裁剪区域限制，线性过滤。
   - `ui.shadow(rect, radius, Shadow)`：只画阴影，形状另外画。边上是阴影色的一半，往里 `Shadow::radius` 到满，往外到 0（smoothstep），整个往下挪 `offset_y`。用来让 tab 交给系统拖动图像（自带阴影）时不跳。
   - 实现：UI 管线加了 group 1（图的纹理和采样器），没有图的 draw 绑一张 1×1 的空图。一张列表的实例按图切段，每段在图之前绑上这张图，段里别的实例不读纹理；n 张图是 n + 1 次 draw。阴影和图都是 UI 管线里的一种实例。
@@ -975,6 +978,7 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
     - `a_chrome_layer_partly_left_of_the_window_composites_in_place`：矩形 x 是负的（[-121, 0, 301, 360] px），两层叠出来和一层里画的逐像素比。
     - 没加 chrome 层时不能在 chrome 层上画。
     - 图和阴影（2026-10-26），1x 和 2x：`ui_images_scale_into_the_rect_in_command_order_on_both_layers`（2×1 的红蓝图缩放到矩形里；先画的矩形在下、后画的在上；app 丢了句柄照样能画；chrome 层原点不是 0、alpha 0.5 时是预乘的颜色）；`several_images_in_one_list_each_use_their_own_texture`（一张列表里三张图夹着矩形，每张取自己的纹理，最后一张图后面的矩形照画，裁剪区域管图）；`ui_image_corners_follow_the_radius`；`shadows_fade_out_from_the_shape_edge`（里面是阴影色、边上约一半、往外 radius 以后没有、往下挪 offset_y、后画的形状在上）。
+    - 复查后补的（2026-10-26）：三张图那条连画两帧，第二帧走缓存也查像素；`rebuilding_a_list_drops_its_old_images`（一直留着的列表红蓝红换三次，每次画的是新图，缓存里只有 1 张）；`dropped_lists_free_their_cache_on_the_next_frame`（30 张列表丢掉 29 张，下一帧缓存只剩 1 张、图 1 张）；`unusable_image_sizes_become_a_blank_image`（0×0、0×4、4×0、超过最大边长的宽和高、字节数不对，都是 1×1，同一张列表里的矩形照画、没有 GPU 错误；正好是最大边长的照常建）。原来的 `review.rs` `unused_ui_caches_are_released` 改成列表留着不 drop，测的仍是 600 帧老化。另有 `tests/ui_image_memory.rs`（见 §7.4）。
     - `reserve_view_covers_the_view_until_a_second_after_it_ends`：`View` 时矩形是整个 view、矩形外面画的图读回在窗口坐标的位置、窗口变大跟着变；回到 None 矩形回 tab 条、drawable 留 1 s，到点缩回。`a_reserved_drawable_shrinks_a_second_after_the_reserve_ends` 里也查了 `Width(0)` 同 None、`Width(∞)` 同 None。
   - kelp-render `renderer.rs` 的 `chrome_drawables_grow_by_steps_and_shrink_late`：取整和回差的边界值。
   - kelp-render `surface_layer.rs` 的 `chrome_sublayer_follows_the_contract`（真的 CAMetalLayer）：没翻转和翻转的 frame（取整后的大小，顶边对齐矩形）、drawable 和 bounds 乘 contentsScale 一样大、contentsScale、NSNull 的 actions、非 opaque、configure 的大小、两层一起进出同步 present、换 scale、宽或高为 0 时藏起来（不在窗口边上也藏）、x 是负的时照样摆、整个在窗口左边或右边外面时藏起来、drop 后摘掉。
@@ -995,6 +999,7 @@ kelp-10 派（2026-10-25，用户同意）。目的：tab 上的 spinner 转、�
   - 预留 drawable（2026-10-26）18 个全被抓到：结束后不留、留的时候又预留不续、到点晚一刻才算到、留的时候也缩、不设缩的唤醒、预留期间也报唤醒、不看预留的宽度、x 不许是负的、在窗口外面也显示、提前返回时不看 drawable 的大小、裁剪框用 drawable 的大小、sublayer 的 bounds 用矩形的大小、读回不裁成矩形；appcore 不给预留、拖动不算侧栏最宽能拖到的宽度、拖动按现在的宽度算、动画不预留、动画按收起后的宽度算。
   - 合 main 132ab18b 以后（2026-10-26）把上面还适用的 64 个按合并后的代码重做：61 个直接被抓到；"宽或高是 0 不藏"和"读回的提交不走锁"两个原来没被抓到，补了测试以后都被抓到（见上面的 surface_layer 两条）；剩下 1 个是上面说的等价变异。缩略图读回的上限改成 0 时，6 个缩略图测试失败，读回超时的测试也还在。
   - 图、阴影和 `Reserve`（2026-10-26）18 个全被抓到：图不乘 alpha、不切圆角、uv 写死；阴影的边不在中点、形状不减淡出宽度、不往下挪、实例不往外放；图不受裁剪；按图切段时漏掉图本身、段的起点重叠、丢掉最后一段、图的段绑空图；底色（Fill）不绑空图（wgpu 校验报错，5 个测试失败）；`View` 用 app 的矩形、`View` 不算预留、`Width(0)` 算预留、`Width(∞)` 不当 None、`Width(0)` 时不设缩的唤醒。
+  - 复查后的增量（2026-10-26）10 个全被抓到：缓存命中时清掉图（复查员的变异 A）、重建时不清旧图（变异 C）、下一帧不清丢掉的列表、drop 时不记 id、清的时候不删缓存；不查尺寸、不查高、不查字节数、最大边长不含、0 当成能用。
   - 没有测试的：`chrome_surface` 拿不到非 Opaque alpha mode 时报错那条路（Metal 上总有 PostMultiplied，造不出来）；lifecycle 里 `add_chrome_layer` 失败只记 warn 那一句（单层的行为用离屏渲染器测了，见上面）。
 - **开销**：【实测，2026-10-25，M5，release】真的 Session（测试的 fake tab，不挂窗口的 CAMetalLayer），窗口 1440×900 pt、2x，按 60 Hz 的 vsync 走 tick 和 render。网格上方布局是 178×55，左侧栏是 151×57，屏幕写满随机字符。
   - 和 main 0bbc9c44 交错跑，顺序随机，每组 3 轮，每次 15 s。拿两个锁槽，开跑时外部负载小于 4 核，任何一秒超过 6 核就作废，48 次一次都没作废。

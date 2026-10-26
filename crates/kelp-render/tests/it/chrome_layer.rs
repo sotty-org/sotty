@@ -629,22 +629,116 @@ fn several_images_in_one_list_each_use_their_own_texture() {
         ui.image(Rect::new(100.0, 0.0, 20.0, 20.0), &blue, 0.0, 1.0);
         ui.pop_clip();
         ui.rect(Rect::new(120.0, 0.0, 20.0, 20.0), gray);
+        // 第二帧列表没变，走缓存：图要照样画
+        for frame in ["重建", "缓存"] {
+            present(&mut r, Layer::Grid, &mut ui);
+            let (w, _, grid) = r.read_offscreen().unwrap();
+            let bg = pixel(&grid, w, scale, 200.0, 10.0);
+            let gray = [128, 128, 128, 255];
+            for (x, want) in [
+                (10.0, gray),
+                (30.0, RED),
+                (50.0, gray),
+                (70.0, BLUE),
+                (90.0, RED),
+                (105.0, BLUE),
+                (115.0, bg),
+                (130.0, gray),
+            ] {
+                assert_eq!(
+                    pixel(&grid, w, scale, x, 10.0),
+                    want,
+                    "{scale}x {frame} x = {x}"
+                );
+            }
+        }
+        assert_eq!(r.ui_cache_images(), 4);
+    }
+}
+
+/// 一直留着的列表换了图：画的是新图，缓存里只剩新图（旧图的纹理放掉）
+#[test]
+fn rebuilding_a_list_drops_its_old_images() {
+    let mut r = renderer(1.0, 1.0);
+    let mut ui = UiList::new(r.text_measurer());
+    for c in [RED, BLUE, RED] {
+        let img = solid(&r, c);
+        ui.clear();
+        ui.image(Rect::new(20.0, 20.0, 20.0, 20.0), &img, 0.0, 1.0);
+        drop(img);
         present(&mut r, Layer::Grid, &mut ui);
         let (w, _, grid) = r.read_offscreen().unwrap();
-        let bg = pixel(&grid, w, scale, 200.0, 10.0);
-        let gray = [128, 128, 128, 255];
-        for (x, want) in [
-            (10.0, gray),
-            (30.0, RED),
-            (50.0, gray),
-            (70.0, BLUE),
-            (90.0, RED),
-            (105.0, BLUE),
-            (115.0, bg),
-            (130.0, gray),
-        ] {
-            assert_eq!(pixel(&grid, w, scale, x, 10.0), want, "{scale}x x = {x}");
-        }
+        assert_eq!(pixel(&grid, w, 1.0, 30.0, 30.0), c);
+        assert_eq!(r.ui_cache_images(), 1);
+    }
+}
+
+/// 丢掉的列表下一帧就清掉缓存（包括图），不等老化
+#[test]
+fn dropped_lists_free_their_cache_on_the_next_frame() {
+    let mut r = renderer(1.0, 1.0);
+    let mut lists: Vec<UiList> = (0..30)
+        .map(|_| {
+            let mut ui = UiList::new(r.text_measurer());
+            ui.image(Rect::new(0.0, 0.0, 10.0, 10.0), &solid(&r, RED), 0.0, 1.0);
+            ui
+        })
+        .collect();
+    for ui in &mut lists {
+        present(&mut r, Layer::Grid, ui);
+    }
+    assert_eq!(r.ui_cache_len(), 30);
+    assert_eq!(r.ui_cache_images(), 30);
+    let mut keep = lists.pop().unwrap();
+    drop(lists);
+    present(&mut r, Layer::Grid, &mut keep);
+    assert_eq!(r.ui_cache_len(), 1);
+    assert_eq!(r.ui_cache_images(), 1);
+}
+
+/// 用不了的尺寸（0、超过最大纹理边长、字节数不对）换成 1×1 的空图，同一张列表里别的东西照画，
+/// 不报 GPU 错误
+#[test]
+fn unusable_image_sizes_become_a_blank_image() {
+    let mut r = renderer(1.0, 1.0);
+    let max = GpuContext::new()
+        .unwrap()
+        .device
+        .limits()
+        .max_texture_dimension_2d;
+    // 正好是最大边长的还能用
+    let edge = r.create_ui_image(max, 1, vec![0; max as usize * 4]);
+    assert_eq!(edge.size(), (max, 1));
+    let bad = [
+        r.create_ui_image(0, 0, Vec::new()),
+        r.create_ui_image(0, 4, Vec::new()),
+        r.create_ui_image(4, 0, Vec::new()),
+        r.create_ui_image(max + 1, 1, vec![255; (max as usize + 1) * 4]),
+        r.create_ui_image(1, max + 1, vec![255; (max as usize + 1) * 4]),
+        r.create_ui_image(2, 2, vec![255; 4]),
+    ];
+    let mut ui = UiList::new(r.text_measurer());
+    for (i, img) in bad.iter().enumerate() {
+        assert_eq!(img.size(), (1, 1), "第 {i} 张");
+        ui.image(Rect::new(20.0 * i as f32, 0.0, 20.0, 20.0), img, 0.0, 1.0);
+    }
+    ui.rect(
+        Rect::new(0.0, 30.0, 20.0, 20.0),
+        RectStyle {
+            fill: Some(Rgba::rgb(0, 255, 0)),
+            ..Default::default()
+        },
+    );
+    present(&mut r, Layer::Grid, &mut ui);
+    let (w, _, grid) = r.read_offscreen().unwrap();
+    let bg = pixel(&grid, w, 1.0, 200.0, 100.0);
+    assert_eq!(pixel(&grid, w, 1.0, 10.0, 40.0), [0, 255, 0, 255]);
+    for i in 0..bad.len() {
+        assert_eq!(
+            pixel(&grid, w, 1.0, 20.0 * i as f32 + 10.0, 10.0),
+            bg,
+            "第 {i} 张"
+        );
     }
 }
 

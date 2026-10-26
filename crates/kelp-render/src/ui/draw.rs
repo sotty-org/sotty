@@ -387,6 +387,5 @@ pub(crate) struct UiCache {
     pub base_glyphs: Vec<AtlasGlyph>,
     pub base_images: UiImages,
     pub animated: UiBuffer,
-    pub animated_images: UiImages,
     pub scratch: Vec<UiInstance>,
 }

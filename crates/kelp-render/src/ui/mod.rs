@@ -6,8 +6,8 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod draw;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "macos")]
 use crate::font::ui_text::UiTextSystem;
@@ -213,6 +213,8 @@ pub struct TextMeasurer {
     pub(crate) system: Arc<UiTextSystem>,
     /// 当前 scale factor（f32 的位），由 Renderer 在 scale 变化时更新，所有测量器共享
     pub(crate) scale: Arc<AtomicU32>,
+    /// 用这个测量器建的 UiList drop 时把 id 记在这里，渲染器下一帧开始时清掉它们的 GPU 缓存
+    pub(crate) dropped: Arc<Mutex<Vec<u64>>>,
 }
 
 impl TextMeasurer {
@@ -456,6 +458,20 @@ impl UiList {
 
     pub(crate) fn animated_cmds(&self) -> &[Cmd] {
         &self.animated.cmds
+    }
+}
+
+/// 告诉建测量器的渲染器：这张列表的 GPU 缓存（实例缓冲、图的纹理）下一帧就可以清掉，不用等它老化。
+/// 列表画在别的渲染器上的缓存照旧老化
+impl Drop for UiList {
+    fn drop(&mut self) {
+        let mut dropped = self
+            .base
+            .measurer
+            .dropped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dropped.push(self.id);
     }
 }
 

@@ -5,8 +5,8 @@
 //! （遮挡、Lost、Timeout）或者 Frame 直接 drop，都不会丢更新。唯一的例外是 `sync_held`：内核这时没写快照。
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -316,6 +316,8 @@ pub struct Renderer {
     /// 交给 TextMeasurer 的 scale（f32 的位），scale 变化时更新
     ui_scale: Arc<AtomicU32>,
     ui_caches: HashMap<u64, UiCache>,
+    /// drop 掉的 UiList（[`TextMeasurer`] 记的），下一帧开始时清掉它们的缓存
+    dropped_lists: Arc<Mutex<Vec<u64>>>,
     /// spinner 的时钟零点
     epoch: Instant,
     /// 下一次动画帧的时间；动画区为空时为 None
@@ -681,6 +683,7 @@ impl Renderer {
             ui_text,
             ui_scale: Arc::new(AtomicU32::new((scale as f32).to_bits())),
             ui_caches: HashMap::new(),
+            dropped_lists: Arc::default(),
             epoch: Instant::now(),
             anim_deadline: None,
             occluded: false,
@@ -1191,13 +1194,27 @@ impl Renderer {
 
     /// 把一张预乘 alpha 的 RGBA8 图（`width * height * 4` 字节，sRGB 编码，和 UI 颜色一样）传到 GPU，
     /// 之后用 [`crate::ui::UiCmds::image`] 画。只有底图一级，没有 mip。GPU 设备丢了以后不会重建，
-    /// app 留着像素，换了渲染器再传一次
+    /// app 留着像素，换了渲染器再传一次。
+    ///
+    /// 宽或高是 0、超过设备的最大纹理边长，或者字节数和宽高对不上时，记一条警告，换成一张 1×1 的
+    /// 透明图（`size()` 是 (1, 1)）：画出来什么都没有，同一帧别的东西照画
     pub fn create_ui_image(&self, width: u32, height: u32, rgba: Vec<u8>) -> UiImage {
-        assert_eq!(
-            rgba.len(),
-            width as usize * height as usize * 4,
-            "像素数和宽高对不上"
-        );
+        let max = self.ctx.device.limits().max_texture_dimension_2d;
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        let (width, height, rgba) = if (1..=max).contains(&width)
+            && (1..=max).contains(&height)
+            && bytes == Some(rgba.len())
+        {
+            (width, height, rgba)
+        } else {
+            log::warn!(
+                "UI 图 {width}×{height}（{} 字节）不能用（最大边长 {max}），换成空图",
+                rgba.len()
+            );
+            (1, 1, vec![0; 4])
+        };
         let bind = self
             .images
             .ui_image(&self.ctx.device, &self.ctx.queue, width, height, rgba);
@@ -1209,6 +1226,7 @@ impl Renderer {
         TextMeasurer {
             system: self.ui_text.clone(),
             scale: self.ui_scale.clone(),
+            dropped: self.dropped_lists.clone(),
         }
     }
 
@@ -1240,6 +1258,21 @@ impl Renderer {
 
     pub fn ui_cache_len(&self) -> usize {
         self.ui_caches.len()
+    }
+
+    /// UI 缓存里还拿着几张图的纹理（测试用）
+    #[doc(hidden)]
+    pub fn ui_cache_images(&self) -> usize {
+        self.ui_caches.values().map(|c| c.base_images.len()).sum()
+    }
+
+    /// 清掉已经 drop 的 UiList 的缓存。上一帧的 draw 已经提交，GPU 用完纹理 wgpu 才真的释放
+    fn forget_dropped_lists(&mut self) {
+        let ids =
+            std::mem::take(&mut *self.dropped_lists.lock().unwrap_or_else(|e| e.into_inner()));
+        for id in ids {
+            self.ui_caches.remove(&id);
+        }
     }
 
     /// 下一次需要重画的时间：UI 动画的下一帧，或者 acquire 退避结束。没有动画时为 None。
@@ -1416,6 +1449,7 @@ impl Renderer {
             layer == Layer::Grid || self.chrome.is_some(),
             "没加 chrome 层（add_chrome_layer）"
         );
+        self.forget_dropped_lists();
         if self.ctx.health.is_lost() {
             return Frame {
                 r: self,
@@ -1830,7 +1864,6 @@ impl Frame<'_> {
             }
         }
         let animated = list.animated_cmds();
-        cache.animated_images.clear();
         if animated.is_empty() {
             cache.animated.len = 0;
         } else {
@@ -1847,12 +1880,14 @@ impl Frame<'_> {
                 scale,
                 phase,
             };
+            // 动画区没有图（`Animated` 不能加图）
+            let mut images = Vec::new();
             if !ui_draw::build(
                 animated,
                 &mut ctx,
                 &mut cache.scratch,
                 &mut used,
-                &mut cache.animated_images,
+                &mut images,
             ) {
                 self.incomplete = true;
             }
@@ -1862,14 +1897,14 @@ impl Frame<'_> {
             self.animating = true;
         }
         for (draw, images) in [
-            (cache.base.draw(), &cache.base_images),
-            (cache.animated.draw(), &cache.animated_images),
+            (cache.base.draw(), cache.base_images.clone()),
+            (cache.animated.draw(), Vec::new()),
         ] {
             if let Some((buffer, count)) = draw {
                 self.draws.push(Draw::Ui {
                     buffer,
                     count,
-                    images: images.clone(),
+                    images,
                 });
             }
         }
