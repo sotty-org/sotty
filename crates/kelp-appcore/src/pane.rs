@@ -128,11 +128,15 @@ pub struct Pane {
     pub exited: Option<Option<ExitStatus>>,
     /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
     pub hovered_link: Option<kelp_core::Hyperlink>,
-    /// 显示出来的标题，按 [`Pane::shown_title`] 的五级取（已清理，不会是空的）。tab 栏、
+    /// 显示出来的标题，按 [`Pane::shown_title`] 的六级取（已清理，不会是空的）。tab 栏、
     /// 窗口标题、session list 读它，渲染时不用为了读标题去锁内核。
     pub title: String,
     /// 程序设的标题。有自定义标题时它照样更新，自定义标题清掉后就显示它。
     auto_title: String,
+    /// OSC 7501 根记录的 title（已清理，可能是空的），排在程序用 OSC 0/2 设的标题前面。记录
+    /// 每次整条替换，没带 title 就清掉；记录被删、回到提示符、子进程退出时也清掉
+    /// （term-notify.md §2）。
+    status_title: String,
     /// 用户给 tab 起的名字（已清理），程序再用 OSC 0/2 改标题也不覆盖。
     custom_title: Option<String>,
     /// 上面两个都没有时的后备：前台程序的名字，或者 shell 所在目录的最后一段（已清理，可能
@@ -152,6 +156,9 @@ pub struct Pane {
     /// agent 最近一次结束（shell 重新显示提示符，或者子进程退出）的时间。在这之前开始、
     /// 已经看过的 done 不再显示勾：agent 走了，不会有下一轮把它换掉。
     agent_ended: Option<std::time::Instant>,
+    /// 程序用 OSC 9;4 报的进度。没有 agent 状态时 tab 上按它显示（[`Pane::tab_status`]）；
+    /// 收到 Clear、回到提示符、子进程退出时清掉（term-notify.md §3）。
+    progress: Option<kelp_core::ProgressState>,
     /// 上次请求进程探测的时间，用来限频。
     pub last_probe: Option<std::time::Instant>,
     /// 有一次探测因为限频被推迟了：间隔一到就补上，免得最后一段输出之后的状态变化收不到。
@@ -230,6 +237,7 @@ impl Pane {
             hovered_link: None,
             title: DEFAULT_TITLE.to_owned(),
             auto_title: String::new(),
+            status_title: String::new(),
             custom_title: None,
             fallback_title: String::new(),
             last_fallback: None,
@@ -238,6 +246,7 @@ impl Pane {
             agent: kelp_agents::PaneAgent::default(),
             done_seen: None,
             agent_ended: None,
+            progress: None,
             last_probe: None,
             probe_pending: false,
             composing: false,
@@ -606,10 +615,22 @@ impl Pane {
     /// 状态被清掉（Idle、OSC 的 Cleared）或者 agent 结束为止。没看过的 done 在 agent 结束后
     /// 照规则 4 留着，看过以后什么都不显示。只用状态本身、不显示文字，所以直接读 `agent`，
     /// 不必每帧每个 tab 都清理一遍文字。
+    ///
+    /// 没有 agent 状态时按 OSC 9;4 的进度：只转圈，不显示百分比，暂停也算 Working
+    /// （term-notify.md §3）。有 agent 状态（Idle 也算）时不看进度。
     pub fn tab_status(&self, now: std::time::Instant) -> Option<crate::tabbar::TabStatus> {
         use crate::tabbar::TabStatus;
         use kelp_agents::AgentState;
-        let status = self.agent.status(now)?;
+        use kelp_core::ProgressState;
+        let Some(status) = self.agent.status(now) else {
+            return match self.progress? {
+                ProgressState::Error(_) => Some(TabStatus::Error),
+                ProgressState::Set(_) | ProgressState::Indeterminate | ProgressState::Paused(_) => {
+                    Some(TabStatus::Working)
+                }
+                ProgressState::Clear => None,
+            };
+        };
         match status.state {
             AgentState::Working => Some(TabStatus::Working),
             AgentState::Blocked(reason) => Some(TabStatus::Blocked(reason)),
@@ -653,6 +674,30 @@ impl Pane {
         self.refresh_title() || fallback
     }
 
+    /// OSC 7501 根记录变了：记录里的 title（`None`：没带，或者记录删掉了）。返回显示的标题变了
+    /// 没有。
+    pub fn set_status_title(&mut self, raw: Option<&str>) -> bool {
+        self.status_title = raw.map(crate::tabbar::display_title).unwrap_or_default();
+        let fallback = self.title_activity(std::time::Instant::now());
+        self.refresh_title() || fallback
+    }
+
+    /// OSC 9;4 的进度。返回 tab 上的状态可能变了没有（进度变了）。
+    pub fn set_progress(&mut self, state: kelp_core::ProgressState) -> bool {
+        let progress = (state != kelp_core::ProgressState::Clear).then_some(state);
+        std::mem::replace(&mut self.progress, progress) != progress
+    }
+
+    /// 前台程序结束了（回到提示符、子进程退出）：它报的 7501 标题和 9;4 进度都过时了。
+    /// 返回显示的标题变了没有。
+    pub fn program_ended(&mut self) -> bool {
+        self.progress = None;
+        if self.status_title.is_empty() {
+            return false;
+        }
+        self.set_status_title(None)
+    }
+
     /// 用户给 tab 起名字（Rename Tab）；`None` 或者清理后为空，就恢复程序设的标题，程序也没
     /// 设过就用后备标题。
     pub fn set_custom_title(&mut self, name: Option<&str>) {
@@ -692,7 +737,10 @@ impl Pane {
 
     /// 要不要后备标题：自定义标题和程序标题都没有。子进程退出以后前台不会再变，不再算。
     fn needs_fallback(&self) -> bool {
-        self.custom_title.is_none() && self.auto_title.is_empty() && self.exited.is_none()
+        self.custom_title.is_none()
+            && self.status_title.is_empty()
+            && self.auto_title.is_empty()
+            && self.exited.is_none()
     }
 
     fn recompute_fallback(&mut self, now: std::time::Instant) -> bool {
@@ -701,8 +749,8 @@ impl Pane {
         self.refresh_title()
     }
 
-    /// 后备标题：前台不是 shell 时用前台程序的名字（第 3 级），是 shell 时用工作目录的最后
-    /// 一段（第 4 级，家目录是 `~`）。目录按 [`Pane::working_dir`] 的顺序取，前台已经知道是
+    /// 后备标题：前台不是 shell 时用前台程序的名字（第 4 级），是 shell 时用工作目录的最后
+    /// 一段（第 5 级，家目录是 `~`）。目录按 [`Pane::working_dir`] 的顺序取，前台已经知道是
     /// shell，从本机的 OSC 7 开始，ssh 里远端报的 OSC 7 不用。都没有时是空的。
     fn fallback_label(&self) -> String {
         let pgid = self.foreground_pgid();
@@ -727,15 +775,17 @@ impl Pane {
 
     /// 显示哪个标题，按优先级：
     /// 1. 用户起的名字（Rename Tab）；
-    /// 2. 程序用 OSC 0/2 设的标题；
-    /// 3. 前台不是 shell 时，前台程序的名字（vim、cargo、ssh）；
-    /// 4. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`；
-    /// 5. [`DEFAULT_TITLE`]。
+    /// 2. OSC 7501 根记录的 title（会话名）；
+    /// 3. 程序用 OSC 0/2 设的标题；
+    /// 4. 前台不是 shell 时，前台程序的名字（vim、cargo、ssh）；
+    /// 5. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`；
+    /// 6. [`DEFAULT_TITLE`]。
     ///
-    /// 3、4 都是 `fallback_title`，按前台是谁二选一（[`Pane::fallback_label`]）。
+    /// 4、5 都是 `fallback_title`，按前台是谁二选一（[`Pane::fallback_label`]）。
     fn shown_title(&self) -> &str {
         [
             self.custom_title.as_deref().unwrap_or_default(),
+            &self.status_title,
             &self.auto_title,
             &self.fallback_title,
         ]
@@ -1004,7 +1054,7 @@ pub enum Foreground {
     Program { cwd: Option<PathBuf> },
 }
 
-/// 什么标题来源都没有时 tab 上显示的名字（[`Pane::shown_title`] 的第 5 级）。
+/// 什么标题来源都没有时 tab 上显示的名字（[`Pane::shown_title`] 的第 6 级）。
 pub const DEFAULT_TITLE: &str = "Shell";
 
 /// 后备标题两次查询之间至少隔这么久。查一次要读前台进程组和进程表（提交说明里有实测）。
@@ -2781,6 +2831,7 @@ mod tests {
                 state: Some(AgentState::Blocked(None)),
                 agent: Some(AgentKind::Claude),
                 detail: Some("approve Bash:\n rm \u{202E}fdp.exe\u{1b}]0;x\u{7}".into()),
+                title: None,
             },
             t0,
         );
@@ -2794,6 +2845,7 @@ mod tests {
                 state: Some(AgentState::Working),
                 agent: None,
                 detail: Some("\u{200B}\n".into()),
+                title: None,
             },
             t0,
         );
@@ -2804,6 +2856,7 @@ mod tests {
                 state: Some(AgentState::Error(Some("rate\u{202E}_limit\n".into()))),
                 agent: Some(AgentKind::Other("my\u{1b}[2Jcli".into())),
                 detail: None,
+                title: None,
             },
             t0,
         );
@@ -2839,6 +2892,7 @@ mod tests {
                 state: Some(AgentState::Idle),
                 agent: Some(AgentKind::Claude),
                 detail: None,
+                title: None,
             },
             t0 + Duration::from_millis(400),
         );
@@ -2893,6 +2947,20 @@ mod tests {
         }
     }
 
+    /// 7501 的标题和程序标题一样，有了它就不去查进程；清掉后照常查。
+    #[test]
+    fn a_status_title_skips_the_process_query() {
+        let mut run = spawn("sleep 2");
+        assert!(run.pane.set_status_title(Some("Fix the build")));
+        assert_eq!(run.pane.title, "Fix the build");
+        let later = std::time::Instant::now() + TITLE_INTERVAL;
+        assert!(!run.pane.title_activity(later));
+        assert_eq!(run.pane.last_fallback, None, "queried processes needlessly");
+        run.pane.set_status_title(None);
+        assert_ne!(run.pane.title, "Fix the build");
+        assert_ne!(run.pane.title, DEFAULT_TITLE);
+    }
+
     /// 第 2 级：程序设的标题，有了它就不去查进程。
     #[test]
     fn title_level_2_is_the_program_title() {
@@ -2908,7 +2976,7 @@ mod tests {
         assert_ne!(run.pane.title, DEFAULT_TITLE);
     }
 
-    /// 第 3 级：前台是别的程序时用它的名字。结果不变时 `title_generation` 不动。
+    /// 第 4 级：前台是别的程序时用它的名字。结果不变时 `title_generation` 不动。
     #[test]
     fn title_level_3_is_the_foreground_program() {
         let mut run = spawn("set -m; sleep 30; true");
@@ -2933,7 +3001,7 @@ mod tests {
         );
     }
 
-    /// 第 4 级：前台是 shell 时用目录的最后一段（清理过），家目录是 `~`，根目录是 `/`。
+    /// 第 5 级：前台是 shell 时用目录的最后一段（清理过），家目录是 `~`，根目录是 `/`。
     #[test]
     fn title_level_4_is_the_shell_directory() {
         let parent = tempfile::tempdir().unwrap();
@@ -2987,7 +3055,7 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
     }
 
-    /// 第 5 级：什么都没有时是 Shell。子进程退出后前台不会再变，也不再查。
+    /// 第 6 级：什么都没有时是 Shell。子进程退出后前台不会再变，也不再查。
     #[test]
     fn title_level_5_is_shell() {
         let mut run = spawn("exit 0");
