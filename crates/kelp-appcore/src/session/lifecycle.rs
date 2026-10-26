@@ -99,6 +99,8 @@ impl Session {
             tab_hover: None,
             tab_scroll: 0.0,
             tab_revealed: None,
+            groups: None,
+            collapsed: HashSet::new(),
             renames: Vec::new(),
             min_size: (0.0, 0.0),
             tooltip: None,

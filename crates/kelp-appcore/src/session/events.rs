@@ -44,6 +44,7 @@ impl Session {
                     self.maybe_probe(id);
                     self.title_activity(id);
                 }
+                TermEvent::Cwd(_) => self.pane_cwd_reported(id),
                 other => debug!("{id:?}: {other:?}"),
             }
         }
@@ -187,6 +188,7 @@ impl Session {
             }
             MainMsg::SettingsEvent(json) => self.settings_event(&json),
             MainMsg::TerminateRequested => self.quit_asking(true),
+            MainMsg::ProjectRoot { cwd, root } => self.root_found(cwd, root),
             #[cfg(unix)]
             MainMsg::ImageRead(read) => self.image_read(read),
             MainMsg::Find { win, job, reply } => self.find_reply(win, job, reply),

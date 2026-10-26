@@ -449,7 +449,7 @@ impl Session {
         let Some(drag) = drag.filter(|d| d.dragging() || d.cancelled()) else {
             return;
         };
-        if let Some(w) = ws.view.as_ref() {
+        if let Some(w) = ws.view.as_ref().filter(|_| !ws.grouped()) {
             let layout = ws.tab_layout(w);
             if let Release::Move { from, to } = drag.release(&layout) {
                 ws.tabs.move_tab(from, to);

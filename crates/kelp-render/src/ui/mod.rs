@@ -95,8 +95,10 @@ pub struct TextMetrics {
 pub enum Icon {
     Close,
     Plus,
-    /// 向下的箭头
+    /// 向下的箭头：展开的组
     Chevron,
+    /// 向右的箭头（`Chevron` 转 -90°）：收起的组
+    ChevronRight,
     Dot,
     /// 三角加叹号，error 状态用，不只靠颜色区分
     Warning,
@@ -108,6 +110,8 @@ pub enum Icon {
     Expand,
     /// 两个朝里（指向中心）的斜箭头：放大后还原
     Collapse,
+    /// 举起的手，线条画：有 tab 在等用户（Needs Attention 组标题）。和出错的三角不撞形
+    Hand,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +241,12 @@ impl UiCmds {
 
     pub fn icon(&mut self, rect: Rect, icon: Icon, color: Rgba) {
         self.push(Cmd::Icon { rect, icon, color });
+    }
+
+    /// 只量不画：和 [`UiCmds::text`] 同一套排版，返回它会返回的尺寸。靠右对齐之类要先知道宽度时用
+    #[cfg(target_os = "macos")]
+    pub fn measure(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
+        self.measurer.measure(text, style, layout)
     }
 
     pub fn push_clip(&mut self, rect: Rect) {

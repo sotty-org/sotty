@@ -5,7 +5,7 @@
 //! 每个 tab 一个 [`Pane`]：PTY 线程解析输出，经 [`MainQueue`] 把唤醒和内核事件送回来。
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::rc::Rc;
@@ -37,7 +37,7 @@ use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
 use crate::frame::{Wake, window_wake};
-use crate::groups::GroupBy;
+use crate::groups::{GroupBy, GroupKey, Overrides};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
 use crate::pane::{Pane, SpawnOptions, WakeupGate};
@@ -49,6 +49,7 @@ use crate::panes::Panes;
 use crate::paste::{self, PasteSource};
 use crate::paths::Paths;
 use crate::probe;
+use crate::project_root;
 use crate::reload;
 use crate::setup::{CoreFactory, render_config, term_config};
 use crate::shell_integration;
@@ -56,7 +57,7 @@ use crate::sidebar_anim::SidebarAnim;
 use crate::split_chrome;
 use crate::state_file;
 use crate::status;
-use crate::tabbar::{self, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabbar::{self, GroupHeader, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabIds, TabList};
 use crate::themes;
@@ -116,6 +117,11 @@ pub enum MainMsg {
     ConfigProblems(u64, ProblemReport),
     /// 设置窗口（SwiftUI）发回的事件，JSON。
     SettingsEvent(String),
+    /// 项目根找到了（[`Session::find_roots`]）。
+    ProjectRoot {
+        cwd: Arc<std::path::Path>,
+        root: Arc<std::path::Path>,
+    },
     /// ⌘V 的图片在后台读完、存好了（[`Session::read_image_later`]）。
     #[cfg(unix)]
     ImageRead(ImageRead),
@@ -364,7 +370,13 @@ struct View {
     /// tab 太多放不下时整排平移出去的长度（逻辑 pt），滚轮改它。活动 tab 或 tab 数变了
     /// 之后（`tab_revealed` 对不上）先平移到露出活动 tab，见 [`tab_scroll`]。
     tab_scroll: f32,
-    tab_revealed: Option<(usize, usize, Chrome)>,
+    /// 上次露出活动 tab 时的活动 tab、tab 数、布局和侧栏的行（[`revealed`]）。
+    tab_revealed: Option<(usize, usize, Chrome, Option<Vec<tabbar::Row>>)>,
+    /// 侧栏分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；不分组、tab 在上方
+    /// 时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
+    groups: Option<(GroupBy, Vec<crate::groups::Group>)>,
+    /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
+    collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
     /// 一个、结果还在路上时又开始下一个，会有两个。最后一个是正在编辑的。
     renames: Vec<Renaming>,
@@ -566,7 +578,7 @@ impl WindowState {
 
     /// 普通的 tab 栏布局（不算拖动）。
     fn tab_layout(&self, v: &View) -> tabbar::Layout {
-        tab_layout(v, self.tabs.len(), self.tabs.active_index())
+        tab_layout(v, &self.tabs)
     }
 
     /// 正在进行的 tab 按下或拖动，`from` 按 TabId 重新找过：拖动期间前面的 tab 可能关掉了，
@@ -577,18 +589,29 @@ impl WindowState {
         Some(drag.clone().with_from(from))
     }
 
-    /// 正在拖动（已经过了阈值）的 tab 的位置。
-    fn dragged_tab(&self) -> Option<usize> {
+    /// 侧栏分组了（上一帧排好的组，[`View::groups`]）。这时侧栏里先不能拖动排序：落点按 tab
+    /// 列表的下标算，和分组后画出来的位置对不上。按下、拖出窗口照旧；在侧栏里拖不动，松开不挪，
+    /// 系统拖动经过时也不让出空位、不收。
+    fn grouped(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.groups.is_some())
+    }
+
+    /// 栏里正在拖动排序（已经过了阈值），分组的侧栏里没有（[`WindowState::grouped`]）。
+    fn reordering(&self) -> Option<TabDrag> {
         self.current_tab_drag()
-            .filter(TabDrag::dragging)
-            .map(|drag| drag.from())
+            .filter(|drag| drag.dragging() && !self.grouped())
+    }
+
+    /// 正在拖动排序的 tab 的位置（[`WindowState::reordering`]）。
+    fn dragged_tab(&self) -> Option<usize> {
+        self.reordering().map(|drag| drag.from())
     }
 
     /// 要画的 tab 栏布局（滑动之前的终点）：栏里拖动排序时其他 tab 让位、被拖的跟着指针；系统
     /// 拖动时拖出去的 tab 收起、经过时让出空位（[`WindowState::opening`]）；都没有时就是普通布局。
     /// `torn` 见 [`Session::torn_tab`]。
     fn arranged_tab_layout(&self, v: &View, torn: Option<usize>) -> tabbar::Layout {
-        if let Some(drag) = self.current_tab_drag().filter(TabDrag::dragging) {
+        if let Some(drag) = self.reordering() {
             return drag.arrange(&self.tab_layout(v));
         }
         let opening = self.opening(torn, self.drop_gap());
@@ -604,18 +627,19 @@ impl WindowState {
     fn opening(&self, torn: Option<usize>, gap: Option<usize>) -> crate::tabdrag::Opening {
         let count = self.tabs.len();
         let lone = torn.is_some() && count == 1;
+        // 分组的侧栏也不收起、不让位（[`WindowState::grouped`]）：拖出去的 tab 画淡留在原位。
+        let still = lone || self.grouped();
         crate::tabdrag::Opening {
             count,
-            out: torn.filter(|_| !lone),
-            gap: gap.filter(|_| !lone),
+            out: torn.filter(|_| !still),
+            gap: gap.filter(|_| !still),
         }
     }
 
     /// 按 `opening` 的格子数排的 tab 栏（[`crate::tabdrag::open_up`] 往里放 tab），平移量和普通
     /// 布局一样。
     fn slotted_layout(&self, v: &View, opening: crate::tabdrag::Opening) -> tabbar::Layout {
-        let (count, active) = (self.tabs.len(), self.tabs.active_index());
-        tabbar::layout_for(&v.chrome, opening.slots(), tab_scroll(v, count, active))
+        tabbar::layout_for(&v.chrome, opening.slots(), tab_scroll(v, &self.tabs))
     }
 
     /// 拖放经过时让出的空位（[`DropMark::Gap`]）。
@@ -630,16 +654,13 @@ impl WindowState {
     fn arrangement(&self, torn: Option<usize>) -> crate::tab_slide::Arrangement {
         let opening = self.opening(torn, self.drop_gap());
         crate::tab_slide::Arrangement {
-            reorder: self
-                .current_tab_drag()
-                .filter(TabDrag::dragging)
-                .and_then(|drag| {
-                    let w = self.view.as_ref()?;
-                    Some((
-                        self.tabs.get(drag.from())?,
-                        drag.target(&self.tab_layout(w)),
-                    ))
-                }),
+            reorder: self.reordering().and_then(|drag| {
+                let w = self.view.as_ref()?;
+                Some((
+                    self.tabs.get(drag.from())?,
+                    drag.target(&self.tab_layout(w)),
+                ))
+            }),
             out: opening.out.and_then(|i| self.tabs.get(i)),
             gap: opening.gap,
         }
@@ -662,7 +683,7 @@ impl WindowState {
     /// 松手会落到的那一格（没让位时的位置），画虚线框：栏里拖动排序时是要落到的位置，系统拖动
     /// 经过时是让出的空位。`torn` 见 [`Session::torn_tab`]。
     fn tab_drop_slot(&self, torn: Option<usize>) -> Option<Rect> {
-        let w = self.view.as_ref()?;
+        let w = self.view.as_ref().filter(|_| !self.grouped())?;
         if let Some(drag) = self.current_tab_drag() {
             let layout = self.tab_layout(w);
             let slot = drag.drop_slot(&layout)?;
@@ -863,6 +884,12 @@ pub struct Session {
     /// 侧栏的分组方式，全 app 一个（`groups`）。启动时从状态文件读（[`Session::set_state_path`]），
     /// 改了写回去。
     group_by: GroupBy,
+    /// 用户把 tab 拖到别的组时记下的覆盖（`groups::Overrides`），全 app 一份，按 tab 存，只放内存。
+    overrides: Overrides,
+    /// 按文件夹分组时各 tab 的项目根（`project_root`）。
+    roots: project_root::Roots,
+    /// 找项目根的后台线程，第一次要找时才起；线程没了时为 None，下次要找时再起。
+    root_finder: Option<project_root::Finder>,
     /// 配置文件。用户主题在它旁边的 `themes` 目录。默认是 [`config::default_path`]（单元测试里是
     /// None），Swift 外壳的进程内测试换成临时目录（[`Session::set_config_path`]）。
     config_path: Option<PathBuf>,
@@ -1017,6 +1044,9 @@ impl Session {
                 state_file::default_path()
             },
             group_by: GroupBy::None,
+            overrides: Overrides::default(),
+            roots: project_root::Roots::default(),
+            root_finder: None,
             // 单元测试里没有：测试出错（或者变异核对）时也碰不到用户真实的配置目录。
             config_path: if cfg!(test) {
                 None
@@ -1510,6 +1540,9 @@ struct TabBarKey {
     sliding: Option<Instant>,
     /// 换主题时 UI 缓存不会自己失效，所以颜色也算在 key 里。
     colors: UiColors,
+    /// 侧栏分组时的行和组标题：换组、收起、个数变了都要重画。
+    rows: Option<Vec<tabbar::Row>>,
+    groups: Vec<GroupHeader>,
 }
 
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
@@ -1734,17 +1767,49 @@ fn send_background(effects: &mut EffectQueue, w: &mut View) {
     }
 }
 
-fn tab_layout(w: &View, count: usize, active: usize) -> tabbar::Layout {
-    tabbar::layout_for(&w.chrome, count, tab_scroll(w, count, active))
+fn tab_layout(w: &View, tabs: &TabList) -> tabbar::Layout {
+    let rows = sidebar_rows(w, tabs);
+    tabbar::layout_for_rows(&w.chrome, rows.as_deref(), tabs.len(), tab_scroll(w, tabs))
+}
+
+/// 侧栏分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题，组里的 tab 按 tab 列表的顺序，
+/// 收起的组只留当前 tab（§7）。上一帧以后新开的 tab 排在最后，关掉的跳过。不分组时为 None。
+fn sidebar_rows(w: &View, tabs: &TabList) -> Option<Vec<tabbar::Row>> {
+    let (by, groups) = w.groups.as_ref()?;
+    let index: HashMap<TabId, usize> = tabs.iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let active = tabs.active();
+    let mut placed = vec![false; tabs.len()];
+    let mut rows = Vec::with_capacity(tabs.len() + groups.len());
+    for (g, group) in groups.iter().enumerate() {
+        rows.push(tabbar::Row::Header(g));
+        let hide = w.collapsed.contains(&(*by, group.key.clone()));
+        for &id in &group.tabs {
+            let Some(&i) = index.get(&id) else {
+                continue;
+            };
+            placed[i] = true;
+            if !hide || Some(id) == active {
+                rows.push(tabbar::Row::Tab(i));
+            }
+        }
+    }
+    rows.extend(
+        (0..tabs.len())
+            .filter(|&i| !placed[i])
+            .map(tabbar::Row::Tab),
+    );
+    Some(rows)
 }
 
 /// tab 栏现在的平移量。活动 tab、tab 数或布局变了还没同步（[`Session::sync_tab_scroll`]）时，
 /// 按露出活动 tab 算，所以画出来的和点击时算的总是同一个布局。
-fn tab_scroll(w: &View, count: usize, active: usize) -> f32 {
-    if revealed(w, count, active) {
+fn tab_scroll(w: &View, tabs: &TabList) -> f32 {
+    let rows = sidebar_rows(w, tabs);
+    if revealed(w, tabs, rows.as_deref()) {
         w.tab_scroll
     } else {
-        tabbar::reveal(&w.chrome, count, active, w.tab_scroll)
+        let (count, active) = (tabs.len(), tabs.active_index());
+        tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, active, w.tab_scroll)
     }
 }
 
@@ -1844,6 +1909,7 @@ mod dragdrop;
 mod events;
 mod find;
 mod grid_mouse;
+mod grouping;
 mod input;
 mod lifecycle;
 mod menus;

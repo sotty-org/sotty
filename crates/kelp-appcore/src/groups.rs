@@ -115,6 +115,12 @@ impl Overrides {
     pub fn forget(&mut self, tab: TabId) {
         self.0.retain(|&(_, t), _| t != tab);
     }
+
+    /// 记着几条覆盖（测试看 tab 关掉以后删干净没有）。
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// 侧栏上的一个组：组标题和它的成员，成员按规范顺序。
@@ -166,6 +172,90 @@ pub fn visible(
                 .iter()
                 .copied()
                 .filter(move |&t| !hide || Some(t) == active)
+        })
+        .collect()
+}
+
+/// 各组标题上的文字，和 `groups` 一一对应：按状态分组是固定的三个名字，按文件夹分组是
+/// [`folder_titles`]，没有本地目录的组叫 "Other"。`home` 是家目录。
+pub fn titles(groups: &[Group], home: Option<&Path>) -> Vec<String> {
+    let roots: Vec<Arc<Path>> = groups
+        .iter()
+        .filter_map(|g| match &g.key {
+            GroupKey::Folder(root) => Some(root.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut folders = folder_titles(&roots, home).into_iter();
+    groups
+        .iter()
+        .map(|g| match &g.key {
+            GroupKey::NeedsAttention => "Needs Attention".to_owned(),
+            GroupKey::Working => "Working".to_owned(),
+            GroupKey::Other => "Other".to_owned(),
+            GroupKey::Folder(_) => folders.next().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// 按文件夹分组时各组的标题（§4），和 `roots` 一一对应：项目根的目录名，家目录写 "~"。重名时
+/// 往上加目录，直到分得开，写成 "kelp — hjdm-labs"、"kelp — myproject/hjdm-labs"。
+///
+/// 路径来自 OSC 7，内核已经丢掉了带控制字符和 bidi 字符的路径，项目根是它的上层，这里不再清理。
+pub fn folder_titles(roots: &[Arc<Path>], home: Option<&Path>) -> Vec<String> {
+    // 每个项目根从自己往上的名字，到家目录（"~"）或者根（"/"）为止。
+    let names: Vec<Vec<String>> = roots
+        .iter()
+        .map(|root| {
+            let mut names = Vec::new();
+            for dir in root.ancestors() {
+                if Some(dir) == home {
+                    names.push("~".to_owned());
+                    break;
+                }
+                match dir.file_name() {
+                    Some(name) => names.push(name.to_string_lossy().into_owned()),
+                    None => {
+                        names.push("/".to_owned());
+                        break;
+                    }
+                }
+            }
+            names
+        })
+        .collect();
+    let mut depth = vec![1; roots.len()];
+    loop {
+        let label = |i: usize| &names[i][..depth[i].min(names[i].len())];
+        let longer: Vec<usize> = (0..roots.len())
+            .filter(|&i| depth[i] < names[i].len())
+            .filter(|&i| (0..roots.len()).any(|j| j != i && label(j) == label(i)))
+            .collect();
+        if longer.is_empty() {
+            break;
+        }
+        for i in longer {
+            depth[i] += 1;
+        }
+    }
+    names
+        .iter()
+        .zip(depth)
+        .map(|(names, depth)| {
+            let (name, above) = names[..depth.min(names.len())]
+                .split_first()
+                .expect("a path has at least one name");
+            if above.is_empty() {
+                return name.clone();
+            }
+            let mut parent = String::new();
+            for (n, dir) in above.iter().rev().enumerate() {
+                if n > 0 && !parent.ends_with('/') {
+                    parent.push('/');
+                }
+                parent.push_str(dir);
+            }
+            format!("{name} \u{2014} {parent}")
         })
         .collect()
 }
@@ -390,5 +480,76 @@ mod tests {
         assert_eq!(visible(&groups, |_| false, None), [t(3), t(5), t(1), t(4)]);
         assert_eq!(visible(&groups, collapsed, Some(t(5))), [t(3), t(5)]);
         assert_eq!(visible(&groups, collapsed, Some(t(4))), [t(3), t(5), t(4)]);
+    }
+
+    /// 不重名只用目录名；重名往上加，加一级还重名就再加；家目录是 "~"，根是 "/"。
+    #[test]
+    fn folder_titles_grow_until_they_differ() {
+        let home = Path::new("/Users/me");
+        let titles = |paths: &[&str]| {
+            let roots: Vec<_> = paths.iter().map(|p| root(p)).collect();
+            folder_titles(&roots, Some(home))
+        };
+        assert_eq!(titles(&["/Users/me/src/kelp", "/opt/zed"]), ["kelp", "zed"]);
+        assert_eq!(
+            titles(&["/Users/me/a/kelp", "/Users/me/b/kelp", "/Users/me/c/other"]),
+            ["kelp \u{2014} a", "kelp \u{2014} b", "other"]
+        );
+        assert_eq!(
+            titles(&[
+                "/Users/me/x/a/kelp",
+                "/Users/me/y/a/kelp",
+                "/Users/me/z/b/kelp"
+            ]),
+            ["kelp \u{2014} x/a", "kelp \u{2014} y/a", "kelp \u{2014} b"],
+            "only the ones still alike grow"
+        );
+        assert_eq!(titles(&["/Users/me", "/"]), ["~", "/"]);
+        assert_eq!(
+            titles(&["/Users/me/kelp", "/opt/kelp", "/kelp"]),
+            ["kelp \u{2014} ~", "kelp \u{2014} opt", "kelp \u{2014} /"]
+        );
+        assert_eq!(
+            titles(&["/a/kelp", "/b/a/kelp"]),
+            ["kelp \u{2014} /a", "kelp \u{2014} b/a"],
+            "one runs out of names first"
+        );
+        assert_eq!(
+            folder_titles(&[root("/Users/me/kelp")], None),
+            ["kelp"],
+            "no home directory"
+        );
+    }
+
+    /// 按状态是固定的名字；按文件夹是目录名，重名的照 [`folder_titles`] 加上一级；没有目录的是
+    /// Other。
+    #[test]
+    fn titles_follow_the_group_keys() {
+        let g = |key: GroupKey| Group {
+            key,
+            tabs: vec![t(0)],
+        };
+        assert_eq!(
+            titles(
+                &[
+                    g(GroupKey::NeedsAttention),
+                    g(GroupKey::Working),
+                    g(GroupKey::Other)
+                ],
+                None
+            ),
+            ["Needs Attention", "Working", "Other"]
+        );
+        assert_eq!(
+            titles(
+                &[
+                    g(GroupKey::Folder(root("/a/kelp"))),
+                    g(GroupKey::Folder(root("/b/kelp"))),
+                    g(GroupKey::Other)
+                ],
+                None
+            ),
+            ["kelp \u{2014} a", "kelp \u{2014} b", "Other"]
+        );
     }
 }

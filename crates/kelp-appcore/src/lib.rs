@@ -40,6 +40,7 @@ pub mod panes;
 pub mod paste;
 pub mod paths;
 pub mod probe;
+pub mod project_root;
 pub mod reload;
 pub mod sanitize;
 pub mod scrollbar;

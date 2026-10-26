@@ -9,7 +9,7 @@ impl Session {
             active: ws.tabs.active_index(),
             hovered: w.tab_hover,
             bar: (c.placement, c.tab_strip, c.reserve_x, c.title_strip),
-            scroll: tab_scroll(w, ws.tabs.len(), ws.tabs.active_index()),
+            scroll: tab_scroll(w, &ws.tabs),
             resizing_sidebar: ws.sidebar_drag.is_some(),
             renaming: ws.renaming_tab(),
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
@@ -21,6 +21,8 @@ impl Session {
             torn: self.torn_tab(ws),
             drop: ws.drop_gap().zip(ws.drop_hint.map(|h| h.at)),
             sliding: ws.tab_slide.moving().then_some(now),
+            rows: sidebar_rows(w, &ws.tabs),
+            groups: self.group_headers(ws, now),
             colors: chrome_colors(&w.renderer.theme().ui, w.focused),
         }
     }
@@ -246,7 +248,47 @@ impl Session {
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
             // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的。
             sliding: ws.tab_slide.moving(),
+            groups: self.group_headers(ws, now),
         }
+    }
+
+    /// 侧栏分组时各组标题上显示的东西，按上一帧排好的组（`View::groups`）；不分组时是空的。
+    /// 关掉了的 tab 不算进个数。
+    pub(super) fn group_headers(&self, ws: &WindowState, now: Instant) -> Vec<GroupHeader> {
+        let Some((by, groups)) = ws.view.as_ref().and_then(|w| w.groups.as_ref()) else {
+            return Vec::new();
+        };
+        let collapsed = |key: &GroupKey| {
+            ws.view
+                .as_ref()
+                .is_some_and(|w| w.collapsed.contains(&(*by, key.clone())))
+        };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let titles = crate::groups::titles(groups, home.as_deref());
+        groups
+            .iter()
+            .zip(titles)
+            .map(|(group, title)| {
+                let tabs: Vec<TabId> = group
+                    .tabs
+                    .iter()
+                    .copied()
+                    .filter(|&t| ws.tabs.iter().any(|id| id == t))
+                    .collect();
+                let collapsed = collapsed(&group.key);
+                GroupHeader {
+                    title,
+                    count: tabs.len(),
+                    collapsed,
+                    attention: group.key == GroupKey::NeedsAttention,
+                    status: collapsed
+                        .then(|| {
+                            TabStatus::summary(tabs.iter().map(|&t| self.tab_shown(t, now).status))
+                        })
+                        .flatten(),
+                }
+            })
+            .collect()
     }
 }
 
