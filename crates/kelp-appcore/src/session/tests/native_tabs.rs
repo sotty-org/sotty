@@ -182,6 +182,37 @@ fn tabs_carry_the_agents_message_as_detail() {
     );
 }
 
+/// 分屏时几个 pane 是同一个状态：说明取第一个 pane 的。那个 pane 没有说明就不显示说明，不借
+/// 后面 pane 的，免得说明和它所属的 pane 对不上。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_split_tab_takes_the_message_from_the_first_pane_only() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let first = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let second = split_fake(&mut h.app, first.tab, "exec sleep 30");
+    report_osc(
+        &mut h.app,
+        first.pane,
+        AgentState::Error(None),
+        Some("First"),
+    );
+    report_osc(
+        &mut h.app,
+        second.pane,
+        AgentState::Error(None),
+        Some("Second"),
+    );
+    let shown = h.app.tab_shown(first.tab, Instant::now());
+    assert_eq!(shown.status, Some(TabStatus::Error));
+    assert_eq!(shown.detail.as_deref(), Some("First"));
+    report_osc(&mut h.app, first.pane, AgentState::Error(None), None);
+    let shown = h.app.tab_shown(first.tab, Instant::now());
+    assert_eq!(shown.status, Some(TabStatus::Error));
+    assert_eq!(shown.detail, None, "the message belongs to the second pane");
+}
+
 /// 建窗口时发一次空的 tab 列表；之后变了才发，每次同步最多一次。`kelp_tab_select` 当场切过去，
 /// 同一次调用就发出新的活动 tab。
 #[test]

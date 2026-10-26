@@ -590,6 +590,41 @@ fn the_status_tooltip_carries_the_agents_message() {
     assert_eq!(tip(&mut h.app).as_deref(), Some("Done"));
 }
 
+/// 指针停着不动，tooltip 也没变：动画期间每帧都会算一次 tooltip，不能每帧都重发 SetTooltip。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_resting_pointer_sends_the_tooltip_once() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (1000, 600), 1.0);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    report_osc(
+        &mut h.app,
+        tab.pane,
+        AgentState::Error(None),
+        Some("Overloaded"),
+    );
+    drain(&mut h.app, |_| {});
+    let title = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app).tab_layout(w).tabs[0].title
+    };
+    ws_mut(&mut h.app).pointer = Some((
+        f64::from(title.x + title.w / 2.0),
+        f64::from(title.y + title.h / 2.0),
+    ));
+    h.app.update_tooltip(WIN);
+    h.app.update_tooltip(WIN);
+    let mut sent = Vec::new();
+    drain(&mut h.app, |effect| {
+        if let Effect::Window(WIN, WindowEffect::SetTooltip(tip)) = effect {
+            sent.push(tip);
+        }
+    });
+    assert_eq!(sent, [Some("Error\nOverloaded".to_owned())]);
+}
+
 /// pane 上挂着粘贴确认时整个 tab 关掉：确认撤掉，之后迟到的回答不往任何 pane 里粘。
 #[test]
 #[cfg(target_os = "macos")]
