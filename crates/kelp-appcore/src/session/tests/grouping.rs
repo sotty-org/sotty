@@ -1,5 +1,6 @@
 use super::events::take_frames;
 use super::*;
+use crate::drop_zone::Zone;
 use crate::group_drag::Drop;
 use crate::groups::{self, Group, GroupKey};
 
@@ -751,6 +752,57 @@ fn a_torn_tab_dropped_back_lands_in_the_group() {
         ])
     );
     assert_eq!(h.app.overrides.count(), 1, "Working, placed in Other");
+}
+
+/// 系统拖动到一半，被拖的 tab 自己关掉了（shell 退出），再松在分组的侧栏上：什么都不挪，也不给
+/// 关掉的 tab 记覆盖。
+#[test]
+#[cfg(target_os = "macos")]
+fn letting_go_after_the_tab_closed_records_nothing() {
+    let (mut h, t) = seen_in_groups();
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None).tab;
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    // a 空闲（Other），拖到 Working 的 t3 下面。
+    h.app.start_system_drag(WIN2, Dragged::Tab(a));
+    let t3 = arranged(&h).tabs[3].tab;
+    let at = (t3.x + 10.0, t3.y + t3.h - 1.0);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 0, at: 2 })));
+    h.app.close_tab(a);
+    h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab);
+    h.app.drag_end(WIN2);
+    assert_eq!(h.tabs(WIN), t);
+    assert_eq!(h.app.overrides.count(), 0);
+}
+
+/// 侧栏分组时把 tab 拖到终端上：和不分组时一样分进 pane，不按组放，不记覆盖。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_dropped_on_the_terminal_joins_the_pane_when_grouped() {
+    let (mut h, t) = seen_in_groups();
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    let active = h.app.active_tab(WIN).unwrap();
+    let target = h.app.panes.focused_id(active).unwrap();
+    h.app.start_system_drag(WIN2, Dragged::Tab(a.tab));
+    let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
+    let at = (grid.x + grid.w - 3.0, center(grid).1);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert!(
+        matches!(over, Some(DropAt::Pane(p, Zone::Edge(_))) if p == target),
+        "{over:?}"
+    );
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN2);
+    assert_eq!(h.tabs(WIN), t, "no new tab in the sidebar");
+    assert_eq!(h.app.panes.tab_of(a.pane), Some(active));
+    assert_eq!(h.app.overrides.count(), 0);
 }
 
 /// 别的窗口的 tab、pane 拖进分组的侧栏：放进落点那个组，换了组记覆盖（覆盖跟着 tab，不分窗口）。
