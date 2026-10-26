@@ -10,7 +10,7 @@
 # KELP_XCTEST_ONLY=KelpShellTests/RuntimeTests/testKeyLatencyFromSendEventToTheTerminal。
 # release 时环境变量 KELP_SIGN_IDENTITY 给了钥匙串里的代码签名证书（名字或 SHA-1）的话用它签，重编以后
 # 系统给的权限不丢（docs/design/macos-shell.md §4.4）；不给是 ad-hoc。debug 不认它：bundle id 是
-# .debug，权限本来就和 release 分开。
+# .debug，权限本来就和 release 分开。xcodebuild 要团队号时再设 KELP_DEVELOPMENT_TEAM（证书的 OU）。
 # 产物在 cargo 的 target 目录下：xcode/{Debug,Release}/Kelp.app，DerivedData（含模块缓存）在
 # xcode/DerivedData，不写到 ~/Library/Developer/Xcode。
 set -euo pipefail
@@ -135,6 +135,7 @@ if [ -n "${KELP_SIGN_IDENTITY:-}" ] && [ "$KELP_SIGN_IDENTITY" != - ]; then
     if [ "$profile" = release ]; then
         sign_identity=$KELP_SIGN_IDENTITY
         xcode+=(CODE_SIGN_IDENTITY="$sign_identity" OTHER_CODE_SIGN_FLAGS=--timestamp=none)
+        [ -z "${KELP_DEVELOPMENT_TEAM:-}" ] || xcode+=(DEVELOPMENT_TEAM="$KELP_DEVELOPMENT_TEAM")
     else
         echo "$0: KELP_SIGN_IDENTITY is only used for release builds" >&2
     fi
