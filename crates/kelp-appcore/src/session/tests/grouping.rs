@@ -2168,6 +2168,23 @@ fn dragging_in_the_top_bar_follows_the_groups() {
         ])
     );
     assert_eq!(h.app.overrides.count(), 1);
+
+    // 中点按被拖 tab 自己的宽度算：t0 的中点刚过 t3 的左边，往右拖越过起点就算越过了 t3。
+    let i = |h: &Offscreen, tab| h.tabs(WIN).iter().position(|&x| x == tab).unwrap();
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let r = l.tabs[i(&h, t[3])].tab;
+    let (_, y) = center(r);
+    let from = i(&h, t[0]);
+    hold_tab_at(&mut h, from, (r.x + 0.1 * r.w, y));
+    release(&mut h);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[3], t[0], t[1]]),
+            group(GroupKey::Other, &[t[2]]),
+        ]),
+        "past the left edge of t3"
+    );
 }
 
 /// tab 在上方分组时收系统拖动：经过时按组找落点，指针到右端时自动滚动，取消了顺序不变。
@@ -2182,6 +2199,10 @@ fn the_grouped_top_bar_takes_drops() {
     tear(&mut h, 0);
     let over = h.app.drop_hover(WIN, px(x + 10.0, y), DropKind::Tab);
     assert!(matches!(over, Some(DropAt::Group(_))), "{over:?}");
+    // 落点沿 x 找：拖出去的 t0 收起以后，指针在原来 t2 的中点左边一点，越过了两个 tab 的中线。
+    let (x2, _) = center(l.tabs[2].tab);
+    let over = h.app.drop_hover(WIN, px(x2 - 10.0, y), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 0, at: 2 })));
     let end = (l.area.x + l.area.w - 1.0, l.area.y + 10.0);
     h.app.drop_hover(WIN, px(end.0, end.1), DropKind::Tab);
     assert!(ws(&h.app).edge_scroll.is_some(), "scrolling");
