@@ -1478,6 +1478,53 @@ pub unsafe extern "C" fn kelp_window_a11y_index_at(
     })
 }
 
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_restore_mode(app: *mut App) -> u8 {
+    entry("kelp_app_restore_mode", abi::RESTORE_SYSTEM, || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_restore_mode") }.is_none() {
+            return abi::RESTORE_SYSTEM;
+        }
+        abi::RESTORE_SYSTEM
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_restorable_state(win: *mut Window) -> KelpString {
+    entry("kelp_window_restorable_state", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        if unsafe { window_ref(win, "kelp_window_restorable_state") }.is_none() {
+            return KelpString::NULL;
+        }
+        KelpString::NULL
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]；`bytes` 是 NULL（当作空），或者指着调用期间有效的 `len` 个字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_restore(
+    win: *mut Window,
+    bytes: *const u8,
+    len: usize,
+) -> bool {
+    entry("kelp_window_restore", false, || {
+        // SAFETY: 调用方保证。
+        if unsafe { window_ref(win, "kelp_window_restore") }.is_none() {
+            return false;
+        }
+        let _ = (bytes, len);
+        false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{c_char, c_void};
@@ -1556,6 +1603,9 @@ mod tests {
             kelp_window_a11y_view: fn(*mut Window, u64, *mut KelpA11yView) -> bool;
             kelp_window_a11y_range_rect: fn(*mut Window, u64, u64, u64, u64, *mut KelpRect) -> bool;
             kelp_window_a11y_index_at: fn(*mut Window, u64, u64, f64, f64, *mut u64) -> bool;
+            kelp_app_restore_mode: fn(*mut App) -> u8;
+            kelp_window_restorable_state: fn(*mut Window) -> KelpString;
+            kelp_window_restore: fn(*mut Window, *const u8, usize) -> bool;
             kelp_config_open: fn(*mut App) -> KelpString;
             kelp_config_event: fn(*mut App, *const c_char) -> KelpString;
             kelp_config_close: fn(*mut App) -> ();

@@ -51,6 +51,9 @@
  * ABI 23 加了查找（S1）：效果 FIND_SHOW（35）、FIND_HIDE（36）、FIND_STATUS（37）、FIND_FRAME（38），
  * kelp_find_bar_s、kelp_find_status_s、KELP_FIND_* 标志位，kelp_window_find_query、find_step、
  * find_close、find_bar_rect。只追加。
+ *
+ * ABI 24 加了会话恢复（S2）：效果 RESTORABLE_CHANGED（39），kelp_restore_e、
+ * kelp_app_restore_mode、kelp_window_restorable_state、kelp_window_restore。只追加。
  */
 
 #ifndef KELP_H
@@ -64,7 +67,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 23
+#define KELP_ABI_VERSION 24
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -79,7 +82,7 @@ typedef struct kelp_window_s *kelp_window_t; /* 一个窗口（NSView + surface�
  * - host 的 clipboard_read_* 返回的：Swift 用 malloc 分配，Rust 用完调 host.free_string；
  *   没有内容一律返回 {NULL, 0}；
  * - kelp_* 返回的（kelp_app_menu_spec、kelp_window_selection_text、kelp_window_visible_text、
- *   kelp_a11y_view_s 的 text、
+ *   kelp_a11y_view_s 的 text、kelp_window_restorable_state、
  *   kelp_config_open、kelp_config_event）：Rust 分配，Swift 用完一定要调 kelp_string_free，不能
  *   用 free() 或 host.free_string。反过来，clipboard_read_* 返回给 Rust 的（Swift 分配）也不能
  *   交给 kelp_string_free。
@@ -331,6 +334,13 @@ typedef enum {
      * 打开时发一次；区域变了（分屏、关 pane、放大还原、侧栏开合、tab 条换位置、窗口大小、换了被查的
      * pane）再发。布局变了只发这个，不重发 FIND_SHOW：FIND_SHOW 会换掉输入框的文字。 */
     KELP_EFFECT_FIND_FRAME = 38,
+    /* 窗口：这个窗口要恢复的内容变了，Swift 调 window.invalidateRestorableState()，由系统挑时间
+     * 写（Rust 不加定时器）。没有数据。
+     * 什么时候发：开关 tab，tab 挪进挪出这个窗口、换顺序、换活动 tab；分屏、关 pane、换焦点 pane、
+     * 放大还原；拖分隔线松手的时候发（拖的过程中不发）；用户改 tab 标题；pane 报了新的工作目录；
+     * 侧栏里收起、展开组。同一次派发里每个窗口最多发一次。tab 在两个窗口之间挪动时，两个窗口都发。
+     * [window] restore 是 never 时不发。 */
+    KELP_EFFECT_RESTORABLE_CHANGED = 39,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -1010,7 +1020,8 @@ void kelp_window_scroll(kelp_window_t win, double x, double y, double dx, double
 /* ---- 菜单和命令 ---------------------------------------------------------------------- */
 
 /* 释放 Rust 分配的字符串（kelp_app_menu_spec、kelp_window_selection_text、
- * kelp_window_visible_text、kelp_config_open、kelp_config_event 的返回值），原样传回 ptr 和
+ * kelp_window_visible_text、kelp_window_restorable_state、kelp_config_open、kelp_config_event
+ * 的返回值），原样传回 ptr 和
  * len。{NULL, 0} 什么也不做。任意线程，任何回调里都可以调。拿错了的后果见上面"字符串"一节：
  * debug 构建当场中止，release 构建不查。 */
 void kelp_string_free(kelp_string_s s);
@@ -1206,6 +1217,56 @@ bool kelp_window_a11y_range_rect(kelp_window_t win, uint64_t pane, uint64_t stam
  * 宽字符的占位格给那个字符。stamp 对不上、坐标不是有限数时返回 false。 */
 bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp, double x,
                                double y, uint64_t *index);
+
+/* ---- 会话恢复 ------------------------------------------------------------------------ */
+
+/*
+ * 会话恢复（session-restore.md）。恢复的内容是窗口、tab、pane 的结构，每个 pane 的工作目录，
+ * 用户自己改的标题，侧栏里收起的组，以及 tab、pane 的对外编号。进程、屏幕内容、程序设的标题都
+ * 不恢复，每个 pane 在原来的目录里开新的 shell。
+ *
+ * 这段数据是 JSON，UTF-8，带版本号，里面有路径，可能还有用户写的标题：Swift 只原样存、原样交回，
+ * 不解析，也不要写进日志。
+ */
+
+/* [window] restore 的值。 */
+typedef enum {
+    KELP_RESTORE_SYSTEM = 0, /* 照系统设置：系统设置里勾了"退出应用时关闭窗口"（默认勾上）时，
+                              * 正常退出以后不恢复；崩溃、强制退出以后恢复；重启电脑时按
+                              * "重新登录时重新打开窗口"决定 */
+    KELP_RESTORE_NEVER = 1,  /* 从不恢复：窗口的 isRestorable 设成 false，系统交回来的状态也不用 */
+    KELP_RESTORE_ALWAYS = 2, /* 正常退出以后也恢复，不管系统设置里那一项：Swift 在启动时用
+                              * UserDefaults.standard.register(defaults:) 把 NSQuitAlwaysKeepsWindows
+                              * 放成 true，只放在内存里的注册域，不写偏好文件 */
+} kelp_restore_e;
+/* 返回 kelp_restore_e 的值。在 kelp_app_new 之后、applicationWillFinishLaunching 里读一次；以后改
+ * 配置要到下一次启动才生效（Rust 也只认启动时读到的值）。 */
+uint8_t kelp_app_restore_mode(kelp_app_t app);
+
+/* encodeRestorableState(with:) 里调：win 现在要存的内容，Swift 原样存进 coder。用完调
+ * kelp_string_free。restore 是 never、窗口里没有 tab 时返回 {NULL, 0}，这时什么也不存。
+ * 只在主线程调；效果回调里也可以调，同步回调里不行。会对每个 pane 查一次工作目录，每个 pane
+ * 两三次系统调用，不拿终端内核的锁。 */
+kelp_string_s kelp_window_restorable_state(kelp_window_t win);
+
+/* 恢复的窗口：在 kelp_window_new 之后、第一次 kelp_window_set_titlebar 之前调，把系统交回来的
+ * 那段字节原样交给 Rust。只在调用期间读 bytes，不留指针。
+ * 返回 true：Rust 记下了，这个窗口开的是恢复的 tab，不开默认的那个：在 kelp_app_start 之前调的，
+ * 在 kelp_app_start 时开；之后调的，在第一次 kelp_window_set_titlebar 时开（和 seed 一样）。
+ * 返回 false：当作没有恢复数据，窗口照常开一个工作目录在 home 的 tab。原因写 debug 日志，
+ * 不打内容。
+ * 这段数据来自用户目录里的文件，Rust 当它不可信：
+ * - 整份不用（返回 false）：restore 是 never；超过 256 KB；不是 JSON，或者嵌套超过 16 层；
+ *   版本对不上；按下面的规则丢完以后一个 tab 也不剩；调的时机不对（已经 set_titlebar 过了）。
+ * - 只丢那一项，其余照常恢复：超过 1024 个 tab 时，多出来的 tab 丢掉；一个 tab 的分屏还原不成
+ *   一棵树（项数不够或者多了、split 后面缺一半、ratio 不是数）时，丢掉这个 tab；一个 tab 超过
+ *   256 个 pane 时，丢掉这个 tab；标题超过 256 个字符时丢掉这个标题，没超过的也和改名一样清理；
+ *   工作目录不是绝对路径、或者已经不存在时，换成 home；编号不是合法的 UUID、或者已经被占用时，
+ *   换一个新的；收起的组超过 1024 项时多出来的丢掉；分屏比例夹到 0.05–0.95；活动 tab、焦点 pane
+ *   指不到时，取第一个。别的字段类型不对，当作这个字段没有。丢了几项只在 debug 日志里记个数。
+ * 恢复出来的 tab 和 pane，内部编号（TABS_CHANGED 的 id 等）重新分配，对外编号（KELP_PANE_ID 等）
+ * 沿用存下的。 */
+bool kelp_window_restore(kelp_window_t win, const uint8_t *bytes, size_t len);
 
 /* ---- 设置窗口 -------------------------------------------------------------------------- */
 

@@ -1058,6 +1058,7 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
             d.rect = rect(r);
             abi::EFFECT_FIND_FRAME
         }
+        WindowEffect::RestorableChanged => abi::EFFECT_RESTORABLE_CHANGED,
         WindowEffect::AgentNotify { tab, kind, title } => {
             d.agent_notify = abi::KelpAgentNotify {
                 tab: tab.get(),

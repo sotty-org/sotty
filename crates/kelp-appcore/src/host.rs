@@ -204,6 +204,9 @@ pub enum WindowEffect {
     FindStatus(crate::find::Status),
     /// 查找栏可以放的区域（FIND_FRAME），逻辑 pt，view 左上角原点。
     FindFrame(Rect),
+    /// 这个窗口要恢复的内容变了（RESTORABLE_CHANGED），前端让系统找时间重新存
+    /// （[`crate::session::Session::restorable_state`]）。
+    RestorableChanged,
     /// 关掉这个窗口：tab 已经关好，该问的也问过了。前端关窗，再
     /// [`crate::session::Session::detach_window`]。关最后一个窗口时发的是 [`AppEffect::Quit`]。
     Close,
@@ -342,6 +345,7 @@ impl std::fmt::Debug for WindowEffect {
             Self::FindHide => f.write_str("FindHide"),
             Self::FindStatus(status) => f.debug_tuple("FindStatus").field(status).finish(),
             Self::FindFrame(rect) => f.debug_tuple("FindFrame").field(rect).finish(),
+            Self::RestorableChanged => f.write_str("RestorableChanged"),
             Self::Close => f.write_str("Close"),
             Self::PopupMenu { items, at, facts } => f
                 .debug_struct("PopupMenu")
