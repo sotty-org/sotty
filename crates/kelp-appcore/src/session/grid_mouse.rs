@@ -449,11 +449,20 @@ impl Session {
         let Some(drag) = drag.filter(|d| d.dragging() || d.cancelled()) else {
             return;
         };
-        if let Some(w) = ws.view.as_ref().filter(|_| !ws.grouped()) {
-            let layout = ws.tab_layout(w);
-            if let Release::Move { from, to } = drag.release(&layout) {
-                ws.tabs.move_tab(from, to);
+        let mut grouped = None;
+        if let Some(w) = ws.view.as_ref() {
+            if ws.grouped() {
+                // 分组的侧栏按组放（§6）；Esc 取消了、指针在侧栏外面时不动。
+                grouped = ws.tabs.get(drag.from()).zip(ws.group_drop(w, &drag));
+            } else {
+                let layout = ws.tab_layout(w);
+                if let Release::Move { from, to } = drag.release(&layout) {
+                    ws.tabs.move_tab(from, to);
+                }
             }
+        }
+        if let Some((tab, drop)) = grouped {
+            self.drop_in_group(win, tab, drop);
         }
         self.sync_thumbnail();
         // 松开的地方可能悬停在另一个 tab 上。

@@ -178,6 +178,8 @@ pub struct GroupHeader {
     pub attention: bool,
     /// 收起时显示组里最急的状态（[`TabStatus::summary`]）；展开时为 None。
     pub status: Option<TabStatus>,
+    /// 拖着的 tab 现在松手会放进这个收起的组（§6）：和悬停一样画底色。
+    pub drop_target: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -975,8 +977,8 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         .filter(|&i| Some(i) != model.dragging && Some(i) != model.hidden && shown(i))
         .chain(model.dragging.filter(|&i| i < count));
     for (g, (header, &rect)) in model.groups.iter().zip(&layout.headers).enumerate() {
-        let hovered = model.hovered == Some(Hit::Header(g));
-        draw_header(ui, layout, header, rect, hovered, colors);
+        let lit = header.drop_target || model.hovered == Some(Hit::Header(g));
+        draw_header(ui, layout, header, rect, lit, colors);
     }
     let dim = faded(colors);
     let base = colors;
@@ -1134,17 +1136,17 @@ fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors
 
 /// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
 /// Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
-/// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点。
+/// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在收起的组上时也有。
 fn draw_header(
     ui: &mut UiList,
     layout: &Layout,
     header: &GroupHeader,
     r: Rect,
-    hovered: bool,
+    lit: bool,
     colors: &UiColors,
 ) {
     ui.push_clip(r);
-    if hovered {
+    if lit {
         ui.rect(
             tab_background(layout, r),
             RectStyle {
@@ -2293,6 +2295,7 @@ mod tests {
             collapsed,
             attention,
             status,
+            drop_target: false,
         };
         let long = "W".repeat(40);
         let groups = vec![

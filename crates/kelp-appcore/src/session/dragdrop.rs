@@ -603,22 +603,24 @@ impl Session {
             return;
         };
         let count = ws.tabs.len();
+        let reordering = ws.dragged_tab().is_some();
         // 拖放经过时按有空位的格子数算，最后那个空位也滚得出来。
-        let slots = if ws.dragged_tab().is_some() {
+        let slots = if reordering {
             count
         } else {
             ws.opening(torn, Some(0)).slots()
         };
-        // 分组的侧栏里拖不动、不收（[`WindowState::grouped`]），不用滚。
+        // 分组的侧栏按行滚；系统拖动经过时不收（[`WindowState::grouped`]），不用滚。
         let grouped = ws.grouped();
         let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
+        let rows = sidebar_rows(w, tabs);
         let scroll = tab_scroll(w, tabs);
-        let layout = tabbar::layout_for(&w.chrome, slots, scroll);
+        let layout = tabbar::layout_for_rows(&w.chrome, rows.as_deref(), slots, scroll);
         let speed = at
-            .filter(|_| !grouped)
+            .filter(|_| reordering || !grouped)
             .map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {
             ws.edge_scroll = None;
@@ -628,7 +630,13 @@ impl Session {
         let step = now
             .saturating_duration_since(last)
             .min(crate::tabdrag::EDGE_MAX_STEP);
-        let next = tabbar::scrolled(&w.chrome, slots, scroll, speed * step.as_secs_f32());
+        let next = tabbar::scrolled_rows(
+            &w.chrome,
+            rows.as_deref(),
+            slots,
+            scroll,
+            speed * step.as_secs_f32(),
+        );
         if next != w.tab_scroll {
             w.tab_scroll = next;
             w.tab_hover = None;
