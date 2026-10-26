@@ -1,4 +1,6 @@
+use super::events::take_frames;
 use super::*;
+use crate::group_drag::Drop;
 use crate::groups::{self, Group, GroupKey};
 
 fn group(key: GroupKey, tabs: &[TabId]) -> Group {
@@ -606,45 +608,315 @@ fn dragging_to_the_edge_scrolls_the_grouped_sidebar() {
     release(&mut h);
 }
 
-/// 分组的侧栏里拖出窗口照旧；系统拖动经过侧栏时不让位、不收，拖出去的 tab 画淡留在原位，不
-/// 自动滚动。不分组的侧栏照常收、照常滚。
+/// 分组的侧栏和不分组时一样收系统拖动：拖出去的 tab 原位收起，经过时有落点，指针在两端时自动
+/// 滚动。
 #[test]
 #[cfg(target_os = "macos")]
-fn the_grouped_sidebar_takes_no_drops() {
+fn the_grouped_sidebar_takes_drops() {
     for by in [GroupBy::None, GroupBy::Status] {
         // 放不下，侧栏滚得动。
         let (mut h, t) = window_of(12, TabPlacement::Left, by);
         h.app.tab_select(WIN, t[0]);
         h.app.render(WIN);
-        let w = h.app.windows.view(WIN).unwrap();
-        let l = ws(&h.app).tab_layout(w);
-        let (x, y) = (l.tabs[0].tab.x + 10.0, l.tabs[0].tab.y + 10.0);
-        let left = Some(kelp_core::MouseButton::Left);
-        h.app.pointer_moved(WIN, px(x, y));
-        h.app.mouse_button(WIN, left, true, None);
-        h.app.pointer_moved(WIN, px(x, y + 10.0));
-        let out = l.bar.x + l.bar.w + crate::tabdrag::TEAR + 1.0;
-        h.app.pointer_moved(WIN, px(out, y + 10.0));
-        assert!(h.app.system_drag.is_some(), "{by:?}: torn off");
-        assert_eq!(h.app.torn_tab(ws(&h.app)), Some(0));
+        let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+        let (x, y) = center(l.tabs[0].tab);
+        tear(&mut h, 0);
+        assert_eq!(h.app.torn_tab(ws(&h.app)), Some(0), "{by:?}");
 
         let over = h.app.drop_hover(WIN, px(x, y + 10.0), DropKind::Tab);
-        let opening = ws(&h.app).opening(Some(0), Some(0));
+        let opening = ws(&h.app).opening(Some(0), None);
         let bottom = (l.area.x + 10.0, l.area.y + l.area.h - 1.0);
         h.app.drop_hover(WIN, px(bottom.0, bottom.1), DropKind::Tab);
         let scrolling = ws(&h.app).edge_scroll.is_some();
-        if by == GroupBy::None {
-            assert!(matches!(over, Some(DropAt::Slot(_))), "{over:?}");
-            assert_eq!(opening.out, Some(0));
-            assert!(scrolling);
-        } else {
-            assert_eq!(over, None);
-            assert_eq!((opening.out, opening.gap), (None, None));
-            assert!(!scrolling);
+        match by {
+            GroupBy::None => assert!(matches!(over, Some(DropAt::Slot(_))), "{over:?}"),
+            _ => assert!(matches!(over, Some(DropAt::Group(_))), "{over:?}"),
         }
+        assert_eq!(opening.out, Some(0), "{by:?}");
+        assert!(scrolling, "{by:?}");
         h.app.drag_end(WIN);
         assert_eq!(h.tabs(WIN), t);
     }
+}
+
+/// 在侧栏里按住第 `i` 个 tab、拖出窗口（发 BEGIN_TAB_DRAG）。
+#[cfg(target_os = "macos")]
+fn tear(h: &mut Offscreen, i: usize) {
+    h.app.windows.get_mut(WIN).unwrap().tab_presses.interrupt();
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let (x, y) = center(l.tabs[i].tab);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(x, y + 10.0));
+    let out = l.bar.x + l.bar.w + crate::tabdrag::TEAR + 1.0;
+    h.app.pointer_moved(WIN, px(out, y + 10.0));
+    assert!(h.app.system_drag.is_some(), "torn off");
+    h.app.render(WIN);
+}
+
+/// 要画的侧栏（拖出去的 tab 收起、空位让出来以后）。
+#[cfg(target_os = "macos")]
+fn arranged(h: &Offscreen) -> tabbar::Layout {
+    let s = ws(&h.app);
+    s.arranged_tab_layout(s.view.as_ref().unwrap(), h.app.torn_tab(s))
+}
+
+/// 从分组的侧栏拖出去的 tab 原位收起（不画、不占一行），下面的行补上来，滑过去；只有它一个时
+/// 画淡留在原位。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_tab_torn_from_the_grouped_sidebar_folds_away() {
+    let (mut h, t) = seen_in_groups();
+    let old = arranged(&h);
+    tear(&mut h, 1);
+    let s = ws(&h.app);
+    assert_eq!(s.arrangement(Some(1)).out, Some(t[1]));
+    let model = h.app.tab_bar_model(s);
+    assert_eq!((model.hidden, model.faded), (Some(1), None));
+    // 看到的顺序 t1 t3 t0 t2：t3 补上 t1 的位置，Other 整组上移一行。
+    let l = arranged(&h);
+    assert_eq!(l.tabs[1].tab.h, 0.0, "folded");
+    assert_eq!(l.tabs[3].tab, old.tabs[1].tab);
+    assert_eq!(l.headers[1].y, old.headers[1].y - tabbar::ROW_HEIGHT);
+    assert!(ws(&h.app).tab_slide.moving(), "slides");
+    h.app.drag_end(WIN);
+    assert_eq!(arranged(&h), old);
+    assert_eq!(h.tabs(WIN), t);
+
+    // 只有一个 tab：画淡，不收。
+    let (mut h, _) = window_of(1, TabPlacement::Left, GroupBy::Status);
+    let old = arranged(&h);
+    tear(&mut h, 0);
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!((model.hidden, model.faded), (None, Some(0)));
+    assert_eq!(arranged(&h), old);
+    // 经过它自己：不另让空位，框画在它自己那一格。
+    let (x, y) = center(old.tabs[0].tab);
+    let over = h.app.drop_hover(WIN, px(x, y), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 0, at: 0 })));
+    assert_eq!(ws(&h.app).tab_drop_slot(Some(0)), Some(old.tabs[0].tab));
+    assert_eq!(arranged(&h), old);
+    h.app.drag_end(WIN);
+}
+
+/// 系统拖动经过分组的侧栏（§6）：按收起后的行找落点，越过一行的中线就算越过；落点所在的组里让出
+/// 一行空位，被拖的 tab 跟着指针画，和空位一样大。松在这里：挪到落点那个组里，换了组就记覆盖。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_torn_tab_dropped_back_lands_in_the_group() {
+    let (mut h, t) = seen_in_groups();
+    tear(&mut h, 1);
+    // 收起 t1 以后的行：Working 标题、t3、Other 标题、t0、t2。指针过了 t0 的中线。
+    let l = arranged(&h);
+    let t0 = l.tabs[0].tab;
+    let at = (t0.x + 10.0, t0.y + t0.h / 2.0 + 1.0);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    let drop = Drop::Row { group: 1, at: 1 };
+    assert_eq!(over, Some(DropAt::Group(drop)));
+    assert_eq!(ws(&h.app).group_mark(), Some(drop));
+    h.app.render(WIN);
+    // 空位在 t0 下面，t2 往下让一行。
+    let gap = l.tabs[2].tab;
+    let s = ws(&h.app);
+    assert_eq!(s.tab_drop_slot(Some(1)), Some(gap));
+    let mut t2 = gap;
+    t2.y += tabbar::ROW_HEIGHT;
+    assert_eq!(arranged(&h).tabs[2].tab, t2);
+    assert!(s.arrangement(Some(1)).gap.is_some());
+    let model = h.app.tab_bar_model(s);
+    let (_, float) = model.floating.unwrap();
+    assert_eq!((float.w, float.h), (gap.w, gap.h));
+    assert_eq!(center(float), at);
+    // 落点不变、指针动了：跟着指针画的 tab 要跟上，要一帧。
+    h.app.render(WIN);
+    take_frames(&h.app);
+    let nudged = (at.0 + 3.0, at.1 + 2.0);
+    let over = h.app.drop_hover(WIN, px(nudged.0, nudged.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(drop)));
+    assert_eq!(take_frames(&h.app), [WIN], "the dragged tab follows");
+    // 指针没过 t0 的中线：插在 t0 前面。
+    let above = (t0.x + 10.0, t0.y + t0.h / 2.0 - 1.0);
+    let over = h.app.drop_hover(WIN, px(above.0, above.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 1, at: 0 })));
+
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), [t[0], t[1], t[2], t[3]]);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[3]]),
+            group(GroupKey::Other, &[t[0], t[1], t[2]]),
+        ])
+    );
+    assert_eq!(h.app.overrides.count(), 1, "Working, placed in Other");
+}
+
+/// 别的窗口的 tab、pane 拖进分组的侧栏：放进落点那个组，换了组记覆盖（覆盖跟着 tab，不分窗口）。
+#[test]
+#[cfg(target_os = "macos")]
+fn drops_from_another_window_land_in_the_group() {
+    let (mut h, t) = seen_in_groups();
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None).tab;
+    let b = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None).tab;
+    drain(&mut h.app, |_| {});
+    // a 空闲（Other），拖到 Working 的 t3 下面。
+    h.app.start_system_drag(WIN2, Dragged::Tab(a));
+    let l = arranged(&h);
+    let t3 = l.tabs[3].tab;
+    let at = (t3.x + 10.0, t3.y + t3.h - 1.0);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 0, at: 2 })));
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN2);
+    assert_eq!(h.tabs(WIN), [t[0], t[1], t[2], t[3], a]);
+    let groups = h.app.sidebar_groups(WIN).unwrap();
+    assert_eq!(groups[0], group(GroupKey::Working, &[t[1], t[3], a]));
+    assert_eq!(h.app.overrides.count(), 1);
+
+    // WIN2 里拆出一个 pane，拖到 Other 的开头：成了 WIN 里的新 tab，本来就该在 Other，不记覆盖。
+    // split_fake 按 WIN 的网格分，侧栏占掉了大半宽，往下分。
+    let pane = split_fake_to(&mut h.app, b, "exec sleep 30", SplitDir::Down).pane;
+    h.app.render(WIN);
+    h.app.start_system_drag(WIN2, Dragged::Pane(pane));
+    let l = arranged(&h);
+    let other = l.headers[1];
+    let at = (other.x + 10.0, other.y + other.h - 1.0);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Pane);
+    assert_eq!(over, Some(DropAt::Group(Drop::Row { group: 1, at: 0 })));
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Pane));
+    h.app.drag_end(WIN2);
+    let new = h.app.panes.tab_of(pane).unwrap();
+    assert_ne!(new, b);
+    assert_eq!(h.app.windows.of_tab(new), Some(WIN));
+    let groups = h.app.sidebar_groups(WIN).unwrap();
+    assert_eq!(groups[1].tabs.first(), Some(&new));
+    assert_eq!(h.app.overrides.count(), 1, "no new override");
+}
+
+/// 系统拖动经过收起的组的标题（§6）：标题高亮，不让空位，被拖的东西照样跟着指针画（一行 tab
+/// 的大小）；松开放进这个组，排在最后。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_drop_on_a_collapsed_header_files_the_tab() {
+    let (mut h, t) = seen_in_groups();
+    // 当前 tab t3 在 Working；收起 Other（t0 t2），再拖出 t1。
+    h.app.toggle_group(WIN, 1);
+    h.app.render(WIN);
+    tear(&mut h, 1);
+    let l = arranged(&h);
+    let at = center(l.headers[1]);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Header(1))));
+    h.app.render(WIN);
+    let s = ws(&h.app);
+    let heads = h.app.group_headers(s, Instant::now());
+    assert_eq!(
+        heads.iter().map(|g| g.drop_target).collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(s.tab_drop_slot(Some(1)), None, "no gap");
+    assert_eq!(arranged(&h), l);
+    let model = h.app.tab_bar_model(s);
+    let (_, float) = model.floating.unwrap();
+    assert_eq!((float.w, float.h), (l.tabs[3].tab.w, l.tabs[3].tab.h));
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), [t[0], t[2], t[1], t[3]]);
+    assert_eq!(
+        h.app.sidebar_groups(WIN).unwrap()[1],
+        group(GroupKey::Other, &[t[0], t[2], t[1]])
+    );
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    assert!(heads.iter().all(|g| !g.drop_target), "lit only while over");
+}
+
+/// 系统拖动经过分组的侧栏、指针在底边：按收起后的行加一行空位滚，滚到底时最后一行和空位都露出来。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_system_drag_scrolls_the_grouped_sidebar_to_the_end() {
+    use kelp_agents::AgentState;
+    let (mut h, t) = window_of(12, TabPlacement::Left, GroupBy::Status);
+    for &tab in &t[1..] {
+        let pane = h.app.panes.focused_id(tab).unwrap();
+        report(&mut h.app, pane, AgentState::Working);
+    }
+    h.app.tab_select(WIN, t[1]);
+    h.app.render(WIN);
+    h.app.sync_tab_scroll(WIN);
+    tear(&mut h, 5);
+    let l = arranged(&h);
+    let bottom = (l.area.x + 10.0, l.area.y + l.area.h - 1.0);
+    h.app.drop_hover(WIN, px(bottom.0, bottom.1), DropKind::Tab);
+    assert!(ws(&h.app).edge_scroll.is_some(), "scrolling");
+    let mut now = Instant::now();
+    for _ in 0..1000 {
+        now += crate::tabdrag::EDGE_MAX_STEP;
+        h.app.edge_scroll(WIN, Some(bottom), now);
+    }
+    let w = h.app.windows.view(WIN).unwrap();
+    let mut rows = sidebar_rows(w, &ws(&h.app).tabs).unwrap();
+    rows.retain(|&r| r != tabbar::Row::Tab(5));
+    rows.push(tabbar::Row::Tab(12));
+    let end = tabbar::scrolled_rows(&w.chrome, Some(&rows), 13, 0.0, 1.0e6);
+    assert_eq!(w.tab_scroll, end, "down to the gap after the last row");
+    h.app.drag_end(WIN);
+}
+
+/// 当前 tab 在收起的组里（收起时它还露着）：轻拖一下、没离开自己那一行就松手，自己组的标题不亮，
+/// 顺序不变。拖出窗口再松回自己组的标题上也不挪。
+#[test]
+#[cfg(target_os = "macos")]
+fn letting_go_in_its_own_collapsed_group_moves_nothing() {
+    let (mut h, t) = seen_in_groups();
+    // 当前 tab 换成 t0（Other：t0 t2，t0 排在 tab 列表最前面）；收起 Other，只露出 t0。
+    h.app.tab_select(WIN, t[0]);
+    h.app.toggle_group(WIN, 1);
+    h.app.render(WIN);
+    let (x, y) = tab_center(&h, 0);
+    hold_tab_at(&mut h, 0, (x, y + 6.0));
+    assert!(ws(&h.app).dragged_tab().is_some(), "dragging");
+    let heads = h.app.group_headers(ws(&h.app), Instant::now());
+    assert!(
+        heads.iter().all(|g| !g.drop_target),
+        "its own header stays dark"
+    );
+    release(&mut h);
+    assert_eq!(h.tabs(WIN), t);
+    assert_eq!(h.app.overrides.count(), 0);
+
+    tear(&mut h, 0);
+    let l = arranged(&h);
+    let at = center(l.headers[1]);
+    let over = h.app.drop_hover(WIN, px(at.0, at.1), DropKind::Tab);
+    assert_eq!(over, Some(DropAt::Group(Drop::Header(1))));
+    assert!(h.app.drop_perform(WIN, px(at.0, at.1), DropKind::Tab));
+    h.app.drag_end(WIN);
+    assert_eq!(h.tabs(WIN), t, "already in that group");
+    assert_eq!(h.app.overrides.count(), 0);
+}
+
+/// 侧栏分组时右键菜单的 Close Tabs Below 关看到的、在它下面的 tab：t3 在 tab 列表的最后，但看到的
+/// 顺序是 t1 t3 t0 t2，关的是 t0、t2。
+#[test]
+#[cfg(target_os = "macos")]
+fn close_tabs_below_closes_the_rows_below() {
+    let (mut h, t) = seen_in_groups();
+    assert!(h.app.open_tab_menu(WIN, t[3], (10.0, 10.0)));
+    drain(&mut h.app, |_| {});
+    h.app
+        .context_command(context_menu::id(Item::CloseTabsAfter));
+    // 里面有在跑的任务时先问，确认了再关。
+    for (id, _, _) in confirms(&mut h.app) {
+        h.app.main_message(MainMsg::DialogResult {
+            id,
+            answer: Answer::Confirm,
+        });
+    }
+    assert_eq!(h.tabs(WIN), [t[1], t[3]]);
 }
 
 /// 读回来的 chrome 层（tab 栏、侧栏）的像素。窗口的 surface 读不回像素，换成同样大小的离屏

@@ -157,25 +157,6 @@ pub fn arrange(by: GroupBy, order: &[TabId], key_of: impl Fn(TabId) -> GroupKey)
     groups
 }
 
-/// 看到的顺序：各组成员接起来。收起的组只留当前 tab（`active`，在这个组里的话），⌘ 数字、
-/// Show Next Tab 都按这个顺序，跳过藏起来的 tab。
-pub fn visible(
-    groups: &[Group],
-    collapsed: impl Fn(&GroupKey) -> bool,
-    active: Option<TabId>,
-) -> Vec<TabId> {
-    groups
-        .iter()
-        .flat_map(|g| {
-            let hide = collapsed(&g.key);
-            g.tabs
-                .iter()
-                .copied()
-                .filter(move |&t| !hide || Some(t) == active)
-        })
-        .collect()
-}
-
 /// 各组标题上的文字，和 `groups` 一一对应：按状态分组是固定的三个名字，按文件夹分组是
 /// [`folder_titles`]，没有本地目录的组叫 "Other"。`home` 是家目录。
 pub fn titles(groups: &[Group], home: Option<&Path>) -> Vec<String> {
@@ -262,8 +243,6 @@ pub fn folder_titles(roots: &[Arc<Path>], home: Option<&Path>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use kelp_agents::BlockedReason;
 
     use super::*;
@@ -460,26 +439,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    /// 收起的组只露出当前 tab。
-    #[test]
-    fn collapsed_groups_hide_all_but_the_active_tab() {
-        let groups = [
-            Group {
-                key: GroupKey::NeedsAttention,
-                tabs: vec![t(3), t(5)],
-            },
-            Group {
-                key: GroupKey::Other,
-                tabs: vec![t(1), t(4)],
-            },
-        ];
-        let shut: HashSet<GroupKey> = [GroupKey::Other].into();
-        let collapsed = |k: &GroupKey| shut.contains(k);
-        assert_eq!(visible(&groups, |_| false, None), [t(3), t(5), t(1), t(4)]);
-        assert_eq!(visible(&groups, collapsed, Some(t(5))), [t(3), t(5)]);
-        assert_eq!(visible(&groups, collapsed, Some(t(4))), [t(3), t(5), t(4)]);
     }
 
     /// 不重名只用目录名；重名往上加，加一级还重名就再加；家目录是 "~"，根是 "/"。

@@ -943,6 +943,8 @@ void kelp_tab_select(kelp_window_t win, uint64_t id);
  * kind 是 KELP_DROP_*。返回 KELP_DROP_* 标志位，0 是不收。Rust 在 win 上画松手以后的样子（"提示"）：
  * - 指针在 tab 条上：TAB、PANE 都收，带 KELP_DROP_HIDE_IMAGE。指针在哪一格，Rust 就在那里让出一格、
  *   画虚线框；被拖的 tab 在 win 里时它原位收起，落在它前后那一格就是不动。
+ *   侧栏分组时按组找落点：指针在哪个组里，就在那个组里让出一行；指针在收起的组的标题上时标题
+ *   高亮，不让空位。
  * - 指针在 pane 上：在 pane 上铺一层新内容要占的那一半（半透明强调色、圆角边框）。
  *   - TAB：任何窗口里看得见的 pane 都收，按离指针最近的边分（没有中间区）。源窗口这时显示的是
  *     相邻的 tab，也收；源窗口只有被拖的这一个 tab 时不收。
@@ -979,6 +981,8 @@ void kelp_window_drag_end(kelp_window_t win);
  * - tab 条上，PANE：从它的 tab 里拆出来，成为 win 那一格的新 tab，新 tab 成为活动 tab，焦点在这个
  *   pane 上；原来的 tab 的焦点照关 pane 的规则交给相邻的 pane。pane 是它的 tab 里唯一的 pane 时
  *   整个 tab 挪过去。
+ * - 侧栏分组时，TAB 和 PANE 都放进落点那个组：插在让出的那一行，落在收起的组的标题上时排在这个组
+ *   的最后。和它本来该在的组不同时，记住它被放进了这个组（和在侧栏里拖动排序一样）。
  * - pane 上，TAB：tab 的整棵分屏树分进目标 pane 的那一边，tab 本身消失；目标 tab 成为活动 tab，
  *   焦点在挪进来的那棵树原来的焦点 pane 上。
  * - pane 上，PANE：从原位拿下来（兄弟占满原位），再分进目标 pane 的那一边；中间区是两个 pane 换
