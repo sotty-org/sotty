@@ -8,13 +8,19 @@
 //! - `worst`：每行都是 3 倍宽度、每个词换一种颜色，全部要折、样式不连续。
 //!
 //! 尺寸变化有四种，每种在两个尺寸之间来回切：拖动（列数差 1）、列数减半、只改行数、行列同时改。
-//! 两个内核每个来回交替跑，每个方向分开统计中位数和最大值。
+//!
+//! 另外一项"行数翻倍、光标在最后一行"：要从 scrollback 拉回行，拉回的行在前一页里时 kelp-vt 原地改
+//! 不了，要重建。会不会碰上取决于最后一页写到了哪里，所以每次来回之前先写一行，来回一整页的行数次，
+//! 扫过所有位置，报中位数和最大值（最大值就是重建的那几次）。
+//! 两个内核每个来回交替跑，每个方向分开统计中位数和最大值。kelp 一侧直接调内核的 `resize`：difftest
+//! 包装（`Kelp::resize`）每次 resize 以后还查一遍内部约定，要扫全部的页，不能算进去。
 //!
 //! 跑法：`cargo run --release -p kelp-vt-difftest --features ghostty --example resize_bench`
 //! 参数（都可省）：`-- [cols] [rows] [scrollback MiB] [来回次数]`。
 
 use std::time::{Duration, Instant};
 
+use kelp_core::{GridSize, TerminalCore};
 use kelp_vt_difftest::Reference;
 use kelp_vt_difftest::ghostty::{Ghostty, Scrollback};
 use kelp_vt_difftest::kelp::Kelp;
@@ -119,6 +125,8 @@ fn main() {
     let rows = arg(2, 120) as u16;
     let bytes = arg(3, 10) << 20;
     let cycles = arg(4, 15);
+    // kelp-vt 每页的行数（storage/pagelist.rs 的 `page_cap`）。
+    let page_rows = (60_000 / cols as usize).max(rows as usize * 2 + 8);
     let ops: [(&str, (u16, u16)); 4] = [
         ("drag", (cols - 1, rows)),
         ("half cols", (cols / 2, rows)),
@@ -159,16 +167,22 @@ fn main() {
             // samples[方向][引擎]
             let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
             for cycle in 0..cycles + 2 {
-                for (e, t) in [&mut k as &mut dyn Reference, &mut g]
-                    .into_iter()
-                    .enumerate()
-                {
+                for kelp in [true, false] {
                     for (dir, size) in [to, from].into_iter().enumerate() {
                         let t0 = Instant::now();
-                        t.resize(size.0, size.1);
+                        if kelp {
+                            k.terminal().resize(GridSize {
+                                cols: size.0,
+                                rows: size.1,
+                                cell_width_px: 8,
+                                cell_height_px: 16,
+                            });
+                        } else {
+                            g.resize(size.0, size.1);
+                        }
                         let dt = t0.elapsed();
                         if cycle >= 2 {
-                            samples[dir][e].push(dt);
+                            samples[dir][usize::from(!kelp)].push(dt);
                         }
                     }
                 }
@@ -187,6 +201,42 @@ fn main() {
                     (km / kr) / (gm / gr)
                 );
             }
+        }
+        // 行数翻倍、光标在最后一行（写完一行以后光标在最后一行的行首）。
+        let tall = (cols, rows * 2);
+        let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+        for _ in 0..page_rows {
+            k.feed(b"x\r\n");
+            g.feed(b"x\r\n");
+            for kelp in [true, false] {
+                for (dir, size) in [tall, (cols, rows)].into_iter().enumerate() {
+                    let t0 = Instant::now();
+                    if kelp {
+                        k.terminal().resize(GridSize {
+                            cols: size.0,
+                            rows: size.1,
+                            cell_width_px: 8,
+                            cell_height_px: 16,
+                        });
+                    } else {
+                        g.resize(size.0, size.1);
+                    }
+                    samples[dir][usize::from(!kelp)].push(t0.elapsed());
+                }
+            }
+        }
+        for (dir, [ks, gs]) in samples.iter_mut().enumerate() {
+            let (km, kx) = stats(ks);
+            let (gm, gx) = stats(gs);
+            let (a, b) = if dir == 0 {
+                ((cols, rows), tall)
+            } else {
+                (tall, (cols, rows))
+            };
+            println!(
+                "| rows ×2，扫 {page_rows} 个位置 | {}x{} → {}x{} | {km:.3} / {kx:.3} | {gm:.3} / {gx:.3} | | |",
+                a.0, a.1, b.0, b.1
+            );
         }
         println!(
             "resize 之后 scrollback：kelp {} 行，libghostty {} 行",
