@@ -408,3 +408,21 @@ fn dropping_a_pane_on_a_tab_strip() {
     let moved = h.app.panes.tab_of(b.pane).unwrap();
     assert_eq!(h.tabs(WIN), [moved, a.tab]);
 }
+
+/// tab 的缓存 key 都 derive Debug，里面的说明只能打出字节数，不能把原文带进日志。
+#[test]
+fn tab_keys_print_the_message_length_only() {
+    let shown = TabShown {
+        status: Some(TabStatus::Error),
+        exited: false,
+        bypass: false,
+        detail: Some("~/secret failed".into()),
+    };
+    let key = NativeTabsKey {
+        tabs: vec![(TabId::from_raw(1), None, 0, shown)],
+        active: None,
+    };
+    let printed = format!("{key:?}");
+    assert!(!printed.contains("secret"), "{printed}");
+    assert!(printed.contains("detail_bytes: Some(15)"), "{printed}");
+}
