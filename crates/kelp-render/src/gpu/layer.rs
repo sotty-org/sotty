@@ -60,10 +60,11 @@ fn no_actions() -> Retained<NSDictionary<NSString, ProtocolObject<dyn CAAction>>
     NSDictionary::from_slices(&keys, &vec![none; keys.len()])
 }
 
-/// 把 sublayer 摆到 `px`（物理像素，窗口坐标，y 向下）：左上角在 (x, y)，大小和 drawable 一样，
+/// 把 sublayer 摆到 `px`（物理像素，窗口坐标，y 向下；侧栏滑出窗口时 x 是负的，超出的部分不显示）：
+/// 左上角在 (x, y)，大小和 drawable 一样，
 /// Core Animation 不缩放内容。父层的 `geometryFlipped` 每次现读：没翻转时 y 向上，要按父层的高度换算。
 /// `shown` 为 false（矩形的宽或高是 0）时藏起来
-pub(crate) fn place_sublayer(layer: &CAMetalLayer, px: [u32; 4], shown: bool, scale: f64) {
+pub(crate) fn place_sublayer(layer: &CAMetalLayer, px: [i32; 4], shown: bool, scale: f64) {
     let [x, y, w, h] = px.map(|v| v as f64 / scale);
     let flipped = layer.superlayer().is_none_or(|p| p.isGeometryFlipped());
     let parent_h = layer.superlayer().map_or(0.0, |p| p.bounds().size.height);

@@ -326,6 +326,18 @@ fn chrome_sublayer_follows_the_contract() {
     let d = sub.drawableSize();
     assert_eq!((d.width, d.height), (320.0, 64.0));
     unscaled(&sub);
+    // 侧栏滑出窗口（还是 1x）：x 是负的，frame 跟着到窗口外（120 px 取整、缩完留一个台阶是 192）；
+    // 整个在窗口外面时藏起来，左右都是
+    r.set_chrome_rect(Rect::new(-60.0, 0.0, 120.0, 30.0));
+    assert_eq!(frame(&sub), [-60.0, 0.0, 192.0, 64.0]);
+    assert!(!sub.isHidden());
+    r.set_chrome_rect(Rect::new(-120.0, 0.0, 120.0, 30.0));
+    assert!(sub.isHidden(), "整个在窗口左边");
+    // 换 scale 以后宿主还没 resize，渲染器的窗口仍是 640 px 宽
+    r.set_chrome_rect(Rect::new(640.0, 0.0, 120.0, 30.0));
+    assert!(sub.isHidden(), "整个在窗口右边");
+    r.set_chrome_rect(Rect::new(600.0, 0.0, 120.0, 30.0));
+    assert!(!sub.isHidden());
     // 宽或高是 0：藏起来
     r.set_chrome_rect(Rect::new(0.0, 0.0, 0.0, 30.0));
     assert!(sub.isHidden());

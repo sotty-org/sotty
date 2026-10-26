@@ -96,6 +96,39 @@ impl Session {
         ))
     }
 
+    /// 拖侧栏、侧栏滑动期间 chrome 层要预留的宽度（逻辑 pt，`Renderer::set_chrome_rect_reserving`），
+    /// 别的时候是 0。drawable 开始时就按这段时间里 canvas 最宽的时候分配，中途只挪位置、不
+    /// configure（kelp-render.md §7.8）：
+    /// - 滑动：侧栏只平移，宽度不变；开关和加号走到折叠时的位置就停住。canvas 是三者的并集，
+    ///   侧栏整条滑出窗口时最宽；
+    /// - 拖动：侧栏最宽能拖到 `sidebar_limit`；拖到待收起再松手时，按按下时的宽度滑走，两者取大的。
+    pub(super) fn chrome_reserve(&self, win: WindowId) -> f32 {
+        let Some(ws) = self.windows.get(win) else {
+            return 0.0;
+        };
+        let Some(w) = ws.view.as_ref().filter(|w| w.chrome.sidebar.is_some()) else {
+            return 0.0;
+        };
+        // 宽 `width` 的侧栏整条滑出窗口时的 canvas 宽度
+        let slid_out = |width: f32| {
+            let side = |collapsed| {
+                chrome::layout(&ChromeInput {
+                    sidebar_collapsed: collapsed,
+                    sidebar_width: width,
+                    ..w.chrome_input
+                })
+            };
+            let (open, shut) = (side(false), side(true));
+            let hidden = chrome::sliding(&shut, &open, &shut, 0.0, w.scale as f32);
+            tabbar::canvas(&tabbar::layout_for(&hidden, 0, 0.0)).w
+        };
+        match &ws.sidebar_drag {
+            Some(drag) => slid_out(drag.start().width).max(chrome::sidebar_limit(&w.chrome_input)),
+            None if ws.sidebar_anim.is_some() => slid_out(w.chrome_input.sidebar_width),
+            None => 0.0,
+        }
+    }
+
     /// 按 `w.chrome` 画一帧。
     pub(super) fn paint_frame(&mut self, win: WindowId) {
         #[cfg(feature = "frame-stats")]
@@ -105,6 +138,7 @@ impl Session {
             "paint after the GPU device was lost"
         );
         self.sync_backdrop(win);
+        let reserve = self.chrome_reserve(win);
         // 先比一个便宜的 key（tab、标题版本、退出状态、活动 tab、悬停、宽度），没变就不构建
         // 模型、不克隆标题，也不碰任何 pane 的锁。
         let key = self.windows.get(win).and_then(|ws| {
@@ -230,7 +264,9 @@ impl Session {
             wanted => wanted,
         };
         let (draw_grid, draw_chrome) = if two_layers {
-            let moved = w.renderer.set_chrome_rect(w.chrome_rect);
+            let moved = w
+                .renderer
+                .set_chrome_rect_reserving(w.chrome_rect, reserve, now);
             let due = w
                 .renderer
                 .next_wakeup_of(Layer::Chrome)

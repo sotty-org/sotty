@@ -40,10 +40,10 @@ fn the_first_frame_draws_both_layers() {
     assert_eq!(
         [x, y, cw, ch],
         [
-            (bar.x * s).round() as u32,
-            (bar.y * s).round() as u32,
-            (bar.w * s).round() as u32,
-            (bar.h * s).round() as u32
+            (bar.x * s).round() as i32,
+            (bar.y * s).round() as i32,
+            (bar.w * s).round() as i32,
+            (bar.h * s).round() as i32
         ]
     );
 }
@@ -73,7 +73,7 @@ fn without_a_chrome_layer_the_tab_strip_is_drawn_on_the_grid() {
     assert!(!w.renderer.has_chrome_layer());
     let s = w.scale as f32;
     let bar = w.chrome.tab_strip;
-    let px = [bar.x, bar.y, bar.w, bar.h].map(|v| (v * s).round() as u32);
+    let px = [bar.x, bar.y, bar.w, bar.h].map(|v| (v * s).round() as i32);
     assert!(!uniform(&w.renderer, px), "tab 栏没画在网格层上");
     // spinner 在单层时也在网格层上转
     report(&mut h.app, tab.pane, kelp_agents::AgentState::Working);
@@ -108,7 +108,8 @@ fn offscreen_renderer(h: &mut Offscreen, chrome: bool) {
 
 /// 网格层上 `px`（物理像素 x、y、宽、高）里的像素都一样
 #[cfg(target_os = "macos")]
-fn uniform(r: &kelp_render::Renderer, [x, y, cw, ch]: [u32; 4]) -> bool {
+fn uniform(r: &kelp_render::Renderer, px: [i32; 4]) -> bool {
+    let [x, y, cw, ch] = px.map(|v| u32::try_from(v).expect("chrome 层在窗口里"));
     let (w, _, grid) = r.read_offscreen().unwrap();
     let at = |px: u32, py: u32| {
         let i = ((py * w + px) * 4) as usize;

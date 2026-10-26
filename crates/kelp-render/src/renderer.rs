@@ -39,6 +39,10 @@ pub enum Layer {
 /// chrome 层 drawable 的边长按这个台阶（物理像素）取整（[`chrome_side`]）
 const CHROME_STEP: u32 = 64;
 
+/// 预留结束以后 chrome 层的 drawable 再留这么久才缩（[`Renderer::set_chrome_rect_reserving`]）：
+/// 动画放完、拖动松手那一帧两层要对齐，不带 configure；连着收起再展开、松手又拖也不再扩缩
+const CHROME_HOLD: Duration = Duration::from_secs(1);
+
 /// chrome 层 drawable 的一边：`need`（矩形的边长）向上取整到 [`CHROME_STEP`] 的倍数。变窄时要比
 /// 现在窄过一整个台阶才缩，缩完留一个台阶的余量，在台阶边上来回拖时不反复 configure。`cur` 是现在的
 /// 边长，还没分配时是 0
@@ -207,8 +211,13 @@ struct ChromeCanvas {
     target: Target,
     /// app 最近一次给的位置（逻辑 pt，窗口坐标），scale 变了按它重算 `px`
     rect: Rect,
-    /// 对齐到物理像素的 [x, y, 宽, 高]
-    px: [u32; 4],
+    /// app 最近一次给的预留宽度（逻辑 pt，[`Renderer::set_chrome_rect_reserving`]），0 是不预留
+    reserve: f32,
+    /// 预留期间和结束后 [`CHROME_HOLD`] 之内 drawable 只变大不变小，到这个时候为止。预留结束以后
+    /// 它也是 chrome 层的唤醒时间，到点那一帧缩回台阶
+    hold_until: Option<Instant>,
+    /// 对齐到物理像素的 [x, y, 宽, 高]。侧栏滑出窗口时 x 是负的，宽高不小于 0
+    px: [i32; 4],
     /// drawable（离屏时是纹理）的宽高，按 [`chrome_side`] 取整，不小于 `px` 的宽高。比 `px` 多出来的
     /// 右边和底边每帧清成全透明，什么都不画
     drawable: (u32, u32),
@@ -727,6 +736,8 @@ impl Renderer {
         self.chrome = Some(ChromeCanvas {
             target,
             rect: Rect::default(),
+            reserve: 0.0,
+            hold_until: None,
             px: [0; 4],
             drawable: (0, 0),
             resizes: 0,
@@ -787,16 +798,29 @@ impl Renderer {
     /// 里 present：同一次主线程调用里画的两层，和 sublayer 的新位置一起上屏，不会错开一帧。
     /// 返回变没变（变了的话 chrome 层要重画）。没加 chrome 层时什么都不做
     pub fn set_chrome_rect(&mut self, rect: Rect) -> bool {
+        self.set_chrome_rect_reserving(rect, 0.0, Instant::now())
+    }
+
+    /// 同 [`Renderer::set_chrome_rect`]，drawable 至少 `reserve`（逻辑 pt）宽：拖侧栏、侧栏滑动期间
+    /// app 按这段时间里 chrome 层最宽的时候预留，中途只挪位置、不 configure（kelp-render.md §7.8）。
+    /// 预留期间 drawable 只变大不变小。`reserve` 回到 0 以后再留 [`CHROME_HOLD`]，其间又有预留就
+    /// 接着留；到点时 `next_wakeup_of(Layer::Chrome)` 到期，那一帧摆放时缩回台阶
+    pub fn set_chrome_rect_reserving(&mut self, rect: Rect, reserve: f32, now: Instant) -> bool {
         let Some(c) = &mut self.chrome else {
             return false;
         };
         c.rect = rect;
-        self.place_chrome(false)
+        c.reserve = if reserve.is_finite() {
+            reserve.max(0.0)
+        } else {
+            0.0
+        };
+        self.place_chrome(false, now)
     }
 
     /// chrome 层现在的 [x, y, 宽, 高]（物理像素，窗口坐标），没加时为 None（测试用）
     #[doc(hidden)]
-    pub fn chrome_rect_px(&self) -> Option<[u32; 4]> {
+    pub fn chrome_rect_px(&self) -> Option<[i32; 4]> {
         self.chrome.as_ref().map(|c| c.px)
     }
 
@@ -813,31 +837,41 @@ impl Renderer {
         self.chrome.as_ref().map(|c| c.resizes)
     }
 
-    /// 按 `rect` 和现在的 scale 摆 chrome 层；像素位置没变且不 `force` 时什么都不做。返回摆没摆。
+    /// 按 `rect`、预留宽度和现在的 scale 摆 chrome 层；像素位置和 drawable 都没变、又不 `force` 时
+    /// 什么都不做。返回摆没摆（摆了的话两层都要重画）。
     /// drawable 按台阶取整，跨过台阶（或 `force`）才改大小：拖侧栏、侧栏动画时矩形每帧都变，每次
     /// configure 都要等 GPU 做完（§7.8）。sublayer 的 bounds 跟 drawable 一样大、左上角对齐矩形，
-    /// Core Animation 不缩放；多出来的部分是透明的
-    fn place_chrome(&mut self, force: bool) -> bool {
+    /// Core Animation 不缩放；多出来的部分是透明的。矩形整个在窗口外面时藏起来
+    fn place_chrome(&mut self, force: bool, now: Instant) -> bool {
         let s = self.scale as f32;
         let Some(c) = &mut self.chrome else {
             return false;
         };
         let r = c.rect;
-        let edge = |v: f32| (v * s).round().max(0.0) as u32;
+        let edge = |v: f32| (v * s).round() as i32;
         let (x0, y0) = (edge(r.x), edge(r.y));
         let px = [
             x0,
             y0,
-            edge(r.x + r.w).saturating_sub(x0),
-            edge(r.y + r.h).saturating_sub(y0),
+            (edge(r.x + r.w) - x0).max(0),
+            (edge(r.y + r.h) - y0).max(0),
         ];
-        if px == c.px && !force {
+        if c.reserve > 0.0 {
+            c.hold_until = Some(now + CHROME_HOLD);
+        } else if c.hold_until.is_some_and(|t| t <= now) {
+            c.hold_until = None;
+        }
+        // 换了 scale（`force`）时从头取整：像素尺寸整个变了，旧的余量没意义
+        let cur = if force { (0, 0) } else { c.drawable };
+        let need = (px[2].max(edge(c.reserve)) as u32, px[3] as u32);
+        let mut size = (chrome_side(need.0, cur.0), chrome_side(need.1, cur.1));
+        if c.hold_until.is_some() {
+            size = (size.0.max(cur.0), size.1.max(cur.1));
+        }
+        if px == c.px && size == c.drawable && !force {
             return false;
         }
         c.px = px;
-        // 换了 scale（`force`）时从头取整：像素尺寸整个变了，旧的余量没意义
-        let cur = if force { (0, 0) } else { c.drawable };
-        let size = (chrome_side(px[2], cur.0), chrome_side(px[3], cur.1));
         if size != c.drawable || force {
             c.drawable = size;
             c.resizes += 1;
@@ -854,10 +888,12 @@ impl Renderer {
         }
         #[cfg(target_os = "macos")]
         if let Some(layer) = &c.layer {
-            let shown = px[2] > 0 && px[3] > 0;
+            let (win_w, win_h) = (self.size.0 as i32, self.size.1 as i32);
+            let inside = px[0] < win_w && px[0] + px[2] > 0 && px[1] < win_h && px[1] + px[3] > 0;
+            let shown = px[2] > 0 && px[3] > 0 && inside;
             crate::gpu::layer::place_sublayer(
                 layer,
-                [px[0], px[1], size.0, size.1],
+                [px[0], px[1], size.0 as i32, size.1 as i32],
                 shown,
                 self.scale,
             );
@@ -1157,7 +1193,12 @@ impl Renderer {
             Layer::Grid => (self.anim_deadline, self.backoff.until),
             Layer::Chrome => {
                 let c = self.chrome.as_ref()?;
-                (c.anim_deadline, c.backoff.until)
+                // 预留结束以后到点缩 drawable 的那一帧；预留期间 app 本来就在画
+                let shrink = c.hold_until.filter(|_| c.reserve == 0.0);
+                return [c.anim_deadline, c.backoff.until, shrink]
+                    .into_iter()
+                    .flatten()
+                    .min();
             }
         };
         [anim, backoff].into_iter().flatten().min()
@@ -1210,7 +1251,7 @@ impl Renderer {
             let font = self.cfg.font.clone();
             self.reload_fonts(font, scale)?;
             // kelp.h 的约定：sublayer 的 contentsScale 在宿主告诉我们 scale 的这次调用里改
-            self.place_chrome(true);
+            self.place_chrome(true, Instant::now());
         }
         Ok(self.grid_size())
     }
@@ -1398,7 +1439,8 @@ impl Renderer {
             Layer::Grid => self.read_texture(&self.target, None),
             Layer::Chrome => {
                 let c = self.chrome.as_ref()?;
-                self.read_texture(&c.target, Some((c.px[2].max(1), c.px[3].max(1))))
+                let size = (c.px[2].max(1) as u32, c.px[3].max(1) as u32);
+                self.read_texture(&c.target, Some(size))
             }
         }
     }
@@ -1746,7 +1788,7 @@ impl Frame<'_> {
                 // 和在网格层里接着画结果一样
                 fill_bg = r.last_clear;
                 clear = wgpu::Color::TRANSPARENT;
-                let size = (c.px[2].max(1), c.px[3].max(1));
+                let size = (c.px[2].max(1) as u32, c.px[3].max(1) as u32);
                 (&mut c.target, &mut c.backoff, &c.bind_group, size)
             }
         };

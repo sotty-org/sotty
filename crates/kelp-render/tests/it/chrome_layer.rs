@@ -172,7 +172,7 @@ fn two_layers_composite_to_the_single_layer_frame() {
             two.add_chrome_layer().unwrap();
             assert!(two.set_chrome_rect(bar));
             let [x, y, cw, ch] = two.chrome_rect_px().unwrap();
-            let px = |v: f32| (v as f64 * scale).round() as u32;
+            let px = |v: f32| (v as f64 * scale).round() as i32;
             assert_eq!(
                 [x, y, cw, ch],
                 [px(bar.x), 0, px(bar.x + bar.w) - px(bar.x), px(H)]
@@ -182,7 +182,7 @@ fn two_layers_composite_to_the_single_layer_frame() {
             present(&mut two, Layer::Chrome, &mut c);
             let (_, _, mut got) = two.read_offscreen().unwrap();
             let (tw, th, top) = two.read_offscreen_of(Layer::Chrome).unwrap();
-            assert_eq!((tw, th), (cw, ch));
+            assert_eq!((tw as i32, th as i32), (cw, ch));
             over(
                 &mut got,
                 w as usize,
@@ -366,6 +366,106 @@ fn dragging_the_sidebar_resizes_the_drawable_only_across_steps() {
     present(&mut r, Layer::Chrome, &mut c);
     let (w, h, _) = r.read_offscreen_of(Layer::Chrome).unwrap();
     assert_eq!((w, h), (446, 360));
+}
+
+/// 预留：drawable 一开始就按预留宽度分配，之后矩形怎么挪、预留怎么变小都不缩，也不再改大小。
+/// 预留结束以后再留 1 s，其间又有预留就接着留；到点时 chrome 层要醒来，那一帧缩回台阶
+#[test]
+fn a_reserved_drawable_shrinks_a_second_after_the_reserve_ends() {
+    let mut r = renderer(2.0, 1.0);
+    r.add_chrome_layer().unwrap();
+    let bar = |x: f32, w: f32| Rect::new(x, 0.0, w, H);
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    // 400 pt 是 800 px，取整到 832
+    assert!(r.set_chrome_rect_reserving(bar(0.0, 220.0), 400.0, t0));
+    assert_eq!(r.chrome_drawable_px(), Some((832, 384)));
+    assert_eq!(r.chrome_resize_count(), Some(1));
+    // 预留期间：变宽变窄、滑出窗口（x 是负的）、预留变小，都不改大小；不用定时醒来
+    for (i, (x, w, reserve)) in [
+        (0.0, 160.0, 400.0),
+        (0.0, 400.0, 400.0),
+        (-100.0, 220.0, 300.0),
+        (-220.0, 220.0, 300.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        r.set_chrome_rect_reserving(bar(x, w), reserve, ms(10 * i as u64));
+        assert_eq!(
+            r.chrome_drawable_px(),
+            Some((832, 384)),
+            "{x} {w} {reserve}"
+        );
+    }
+    assert_eq!(r.chrome_rect_px(), Some([-440, 0, 440, 360]));
+    assert_eq!(r.chrome_resize_count(), Some(1));
+    assert_eq!(r.next_wakeup_of(Layer::Chrome), None);
+    // 预留结束（最后一次预留在 30 ms）：还留着，31 ms 后到点要醒来
+    assert!(r.set_chrome_rect_reserving(bar(0.0, 220.0), 0.0, ms(100)));
+    assert_eq!(r.chrome_drawable_px(), Some((832, 384)));
+    assert_eq!(r.next_wakeup_of(Layer::Chrome), Some(ms(1030)));
+    // 1 s 之内又有预留：接着留，到点的时间从这一次算
+    r.set_chrome_rect_reserving(bar(0.0, 220.0), 400.0, ms(600));
+    r.set_chrome_rect_reserving(bar(0.0, 220.0), 0.0, ms(700));
+    assert_eq!(r.next_wakeup_of(Layer::Chrome), Some(ms(1600)));
+    assert!(
+        !r.set_chrome_rect_reserving(bar(0.0, 220.0), 0.0, ms(1599)),
+        "没到点不缩"
+    );
+    assert_eq!(r.chrome_drawable_px(), Some((832, 384)));
+    // 到点：缩回台阶（440 px 要 448，缩完留一个台阶是 512），要重画，不再醒来
+    assert!(r.set_chrome_rect_reserving(bar(0.0, 220.0), 0.0, ms(1600)));
+    assert_eq!(r.chrome_drawable_px(), Some((512, 384)));
+    assert_eq!(r.chrome_resize_count(), Some(2));
+    assert_eq!(r.next_wakeup_of(Layer::Chrome), None);
+    let mut c = chrome_ui(&r, bar(0.0, 220.0));
+    present(&mut r, Layer::Chrome, &mut c);
+    assert_eq!(r.read_offscreen_of(Layer::Chrome).unwrap().0, 440);
+}
+
+/// 侧栏滑到一半、左边在窗口外（原点是负的）：叠起来和一层里画的一样，chrome 层不是从窗口左边
+/// 截断后挤过去
+#[test]
+fn a_chrome_layer_partly_left_of_the_window_composites_in_place() {
+    let bar = Rect::new(-60.5, 0.0, 150.5, H);
+    let mut one = renderer(2.0, 1.0);
+    let (mut g, mut c) = (grid_ui(&one), chrome_ui(&one, bar));
+    for _ in 0..20 {
+        let mut f = one.begin_frame();
+        f.ui(&mut g);
+        f.ui(&mut c);
+        if let FrameOutcome::Presented(_) = f.present() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (w, h, want) = one.read_offscreen().unwrap();
+
+    let mut two = renderer(2.0, 1.0);
+    two.add_chrome_layer().unwrap();
+    two.set_chrome_rect(bar);
+    let [x, y, cw, ch] = two.chrome_rect_px().unwrap();
+    assert_eq!([x, y, cw, ch], [-121, 0, 301, 360]);
+    let (mut g, mut c) = (grid_ui(&two), chrome_ui(&two, bar));
+    present(&mut two, Layer::Grid, &mut g);
+    present(&mut two, Layer::Chrome, &mut c);
+    let (_, _, mut got) = two.read_offscreen().unwrap();
+    let (tw, _, top) = two.read_offscreen_of(Layer::Chrome).unwrap();
+    // 窗口里看得到的那一段：chrome 层的第 121 列起，叠在网格层的第 0 列起
+    let skip = (-x) as usize;
+    let visible: Vec<u8> = top
+        .chunks(tw as usize * 4)
+        .flat_map(|row| row[skip * 4..].iter().copied())
+        .collect();
+    over(&mut got, w as usize, &visible, tw as usize - skip, 0, 0);
+    let bad = got
+        .chunks(4)
+        .zip(want.chunks(4))
+        .filter(|(a, b)| a.iter().zip(*b).any(|(p, q)| p.abs_diff(*q) > 2))
+        .count();
+    assert_eq!(bad, 0, "{w}×{h} 里 {bad} 个像素不同");
+    assert!(visible.chunks(4).any(|p| p[3] > 0), "看得到的那一段是空的");
 }
 
 /// 没加 chrome 层时不能在 chrome 层上画
