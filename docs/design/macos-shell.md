@@ -812,8 +812,8 @@ Swift 调进 Rust 的其他入口：
 **第 2 步：拖动**（ABI 19；Rust 是 kelp-d9 的 dev/kelp-step2，Swift 是 kelp-e2 的 dev/kelp-step2-swift，两支一起合。阶段 A 让出一格、源 tab 收起，不改 ABI；阶段 B1 改成 ABI 20：落点交给 Rust、tab 和 pane 能分屏进 pane、缩略图，Rust 是 dev/kelp-drag-b1，Swift 是 dev/kelp-drag-b1-swift）。规则以 `kelp.h` 的"tab 和 pane 的拖放"一节为准：
 
 - 源窗口：
-  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，或者沿 tab 条的方向越过 view 的边超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的是 true）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
-  - pane 从顶边中间的抓手（看得到两个以上 pane 时 Rust 画）开始拖。窗口里的重排、拖到自己的 tab 条上拆成新 tab 都由 Rust 经 `kelp_window_mouse_*` 处理，Swift 不管；指针越过 view 的边超过 24 pt 时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_PANE_DRAG`，Swift 用这次 leftMouseDragged 开会话（`PaneDrag.swift` 的 `beginPaneDrag`）。
+  - tab 拖出 tab 条（拖过 4 pt 开始排序以后，沿垂直于 tab 条的方向离开超过 24 pt，或者沿 tab 条的方向越过 view 的边超过 24 pt，`tabdrag.rs` 的 `TEAR`）时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_TAB_DRAG`。Swift 当场用这次 leftMouseDragged 开拖动会话（`TabDrag.swift` 的 `beginTabDrag`），pasteboard 里只有 tab 的编号。tab 的会话取消、松在不收的地方时图像不滑回起点（`animatesToStartingPositionsOnCancelOrFail` 设成 false，pane 的也是）：松在 app 外面是开新窗口，滑回去再弹出窗口不对；源 tab 拖出去以后原位收起，滑回去的地方已经被邻居占了。
+  - pane 从顶边中间的抓手（三个点，看得到两个以上 pane 时 Rust 画）开始拖（ABI 21，阶段 B1c）。在抓手上按下、拖过 4 pt 时，Rust 在那次 `kelp_window_mouse_move` 里发 `BEGIN_PANE_DRAG`，Swift 用这次 leftMouseDragged 开会话（`PaneDrag.swift` 的 `beginPaneDrag`）。之后同一个 tab 里重排、拖到自己或别的窗口的 tab 条上都是这一个会话，源窗口自己的 view 也是目标；Esc 由会话取消。会话取消、松在不收的地方时图像不滑回起点，和 tab 一样：pane 本来就没动，Rust 当场画出原样。
   - 拖动图像（`DragImage`）：效果里带了缩略图（`thumb`，RGBA8、不透明、sRGB，和窗口 layer 同一个颜色空间）时拷成 CGImage，按 backingScale 换成 pt，裁圆角、描边；`thumb` 是 NULL（还没画好、GPU 丢了；Rust 不为它等）时先用标题图。锚点（kelp-10 定）：指针落在图像里的比例位置和它在被拖的 tab 里的一样，pane 是顶边中间（抓手的位置），缩略图、标题图、中途换图都按这一条，换图只变大小、不跳开（规则写在 `Drop.swift`）。开了会话就把拖的是什么、图像和锚点、会话本身记在源窗口（`dragItem`、`dragImage`、`dragSession`），会话结束时清掉。
   - 中途换图（`DRAG_IMAGE`，ABI 20 里补的效果 34）：缩略图画好了 Rust 在某次 `kelp_app_tick` 里发给源窗口，kind、id 对不上正在拖的、会话已经结束时不管。源窗口换掉记下的图像，再用 `NSDraggingSession.enumerateDraggingItems` 换会话那层的图像（目标改的图像离开时换回的是这一层）。哪个窗口正藏着图像时只记成待换，等那个窗口放回图像或者指针离开它时再换（`flushSessionImage`），免得改了会话那层把藏着的图露出来【待验证：真会话里目标层盖着时改会话层会不会露出来】。
   - 开不了会话（窗口没显示，测试里都是；当前事件不是这个窗口的那次拖动）时，Swift 就在效果回调里调 `kelp_window_drag_end`：被拖的 tab 回到原位，Rust 忘掉在拖什么。
@@ -1536,8 +1536,19 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 拖出窗口：松在桌面上：开一个新窗口放这个 tab，摆在松手的地方，原窗口少一个。松在别的 app 的窗口上也一样。
   - 唯一的 tab：窗口只有一个 tab 时拖出去：tab 留在原位画淡，不收起；拖到桌面上松开：什么也不发生，图像不滑回去，窗口还在。把它拖到另一个窗口的 tab 条上松开：tab 挪过去，原窗口关掉。
   - 确认框挂着时：在另一个窗口里跑 `sleep 600`，点它的红灯挂上 "Close window?"，不回答，把 tab 拖过去：不让出空位，指针不显示可以放，松开图像不滑回去，tab 留在原窗口。
-  - pane 在窗口里：⌘D 分屏两次（三个 pane），指针移到一个 pane 顶边中间，出现抓手（指针变成手形）。按住抓手拖到另一个 pane 上：离边不到三分之一时，那一边出现分屏预览，松开分到那一边；在中间区出现换位置的预览，松开两个 pane 换位置、大小不变。拖到自己身上不收。拖到自己窗口的 tab 条上：让出一格，松开成为新 tab。拖到一半按 Esc：取消，什么都不变。这些都没有系统的拖动图像（窗口里 Rust 自己画）。
-  - pane 拖出窗口：按住抓手拖出窗口边约 24 pt 以外：这时才出现系统的拖动图像（这个 pane 的缩略图）。拖到另一个窗口的 tab 条上：让出一格、图像藏起；松开：pane 成为那边的新 tab，原来的 tab 少一个 pane。拖到另一个窗口的终端区上松开：不收，图像滑回去（pane 滑回，tab 不滑）。
+  - pane 顶边的控件（B1c）：⌘D 分屏一次，得到两个 pane。指针移到一个 pane 的顶边附近（离顶边 24 pt 以内）：顶边中间出现一个小胶囊，里面三个点（30×12 pt，离顶边 6 pt）；右上角出现一个同高、同底色的胶囊，里面从左到右是放大、关闭两个图标。指针离开顶边附近就收起。请看样子：胶囊的大小、离顶边的距离、底色深浅、三个点的大小和间距、图标大小。觉得不合适的，记下要改成多少（数值在 `pane_handle.rs` 开头）。
+    - 指针在三个点上（以它为中心 44×24 pt 以内）变成张开的手；在两个按钮上是箭头，停一会儿出 tooltip："Zoom Pane"、"Close Pane"。指针下的那一样颜色变深。
+    - 在三个点上单击、双击：什么也不发生（三个点只管拖）。
+    - 只有一个 pane 的 tab：顶边什么都不出现。
+  - 放大和还原：点一个不是焦点的 pane 的放大按钮：放大的是被点的那个，焦点也切过去。放大以后三个点不见了，只剩两个按钮，放大图标换成还原，tooltip 变成 "Exit Zoom"。点还原：回到原来的布局。在放大按钮上按下、移开再松手：什么也不发生；按着按钮时两个按钮不消失。
+  - 关闭：点一个不是焦点的 pane 的关闭按钮：关掉的是被点的那个，别的 pane 不动。在一个 pane 里跑 `sleep 600`，点它的关闭按钮：先问 "Close pane?"，选 Cancel 不关，选 Close 关掉。
+  - 右键菜单：在一个不是焦点的 pane 的终端区右键，菜单是 Copy、Paste、Select All、分隔线、Split Right、Split Down、Move Pane to New Tab；有链接时最前面多出 Open Link、Copy Link 和一条分隔线。选 Split Right：被右键点的 pane 往右分出一个新 pane；选 Split Down：往下分；选 Move Pane to New Tab：被点的 pane 成为新 tab。
+  - pane 的拖动（ABI 21 起都走系统的拖动会话）：⌘D 分屏两次，得到三个 pane。按住一个 pane 的三个点拖过约 4 pt：马上出现系统的拖动图像（这个 pane 的缩略图；刚开始可能是标题图，很快换成缩略图）。
+    - 拖到另一个 pane 上：离边不到三分之一时，那一边出现分屏预览，松开分到那一边；在中间区出现换位置的预览，松开两个 pane 换位置、大小不变。拖到自己身上不收。
+    - 拖到自己窗口的 tab 条上：让出一格、图像藏起，松开成为新 tab。拖到另一个窗口的 tab 条上：让出一格、图像藏起；松开：pane 成为那边的新 tab，原来的 tab 少一个 pane。
+    - 拖到另一个窗口的终端区上松开、或者在所有窗口外面松开：什么也不变，图像不滑回去。
+    - 拖到一半按 Esc：会话取消，什么都不变。
+    - 放大着时，在三个点原来的位置按住拖：不出现拖动图像（放大着不能拖）。
   - 一边跑 `while :; do date; sleep 0.2; done`，一边把 tab 在两个窗口之间拖来拖去：输出照常刷新。
   - 平时开着"减弱动态效果"（系统设置 › 辅助功能 › 显示）的话：tab 不滑，直接到位。没开的跳过这条，不要为它去改系统设置。
   - 现有行为，记下来就行：tab 松在 Settings 窗口上会开新窗口（见 §3.6 "回到 Drawn" 第 2 步的"还没有的"）。

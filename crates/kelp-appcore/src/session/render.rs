@@ -156,6 +156,7 @@ impl Session {
                 self.commit_renames(win);
             }
         }
+        let zoomed = self.active_zoomed(win);
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -267,20 +268,19 @@ impl Session {
         crate::scrollbar::build(&mut w.scroll_ui, scrollbar, ws.scrollbar.thick(), &colors);
         // 画在网格之上。
         frame.ui(&mut w.scroll_ui);
-        let handle = ws
-            .handle
-            .and_then(|(id, hot)| Some((w.split_layout.rect_of(id)?, hot)));
-        crate::pane_handle::build(
-            &mut w.handle_ui,
-            handle.map(|(rect, _)| rect),
-            handle.is_some_and(|(_, hot)| hot),
-            &colors,
-        );
+        let shown = ws.handle.and_then(|(id, hot)| {
+            Some(crate::pane_handle::Shown {
+                pane: w.split_layout.rect_of(id)?,
+                zoomed,
+                hot,
+            })
+        });
+        crate::pane_handle::build(&mut w.handle_ui, shown, &colors);
         frame.ui(&mut w.handle_ui);
         // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
         let drop = match ws.drop_hint.map(|h| h.mark) {
             Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
-                let swap_with = match (zone, dragged_in(ws.pane_drag, self.system_drag)) {
+                let swap_with = match (zone, self.system_drag.map(|d| d.item)) {
                     (crate::drop_zone::Zone::Center, Some(Dragged::Pane(pane))) => {
                         w.split_layout.rect_of(pane)
                     }
