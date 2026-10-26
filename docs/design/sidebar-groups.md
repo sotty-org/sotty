@@ -107,8 +107,9 @@
    - Swift 每次都设 `item.state = checked ? .on : .off`。
    - 选这种做法而不是另加一个函数，理由（kelp-d9）：validateMenuItem 每次打开菜单都会逐项调用，窗口那个函数还要锁活动 pane 的内核；分成两个函数，锁的次数就翻倍。第 1 条加了新的 kind，本来就要升 ABI。
 4. 子菜单的父项能用的条件：子项里至少一项能用。kelp.h 只写这条规则，AppKit 里怎么做到由 kelp-e2 定。
-   - 【推断，kelp-d9，未验证】AppKit 要等子菜单展开时才验证子项；而且 autoenablesItems 打开时，带子菜单的项不走 validateMenuItem，手动设的 isEnabled 也会被覆盖。所以"等子项都不能用了再把父项设灰"来不及。
-   - 可以试的做法：给父项挂一个 action，让它也走 validateMenuItem，在里面对每个子项 id 调一次 validate。这能在 xctest 里验证：对没有显示出来的 NSMenu 调 update()，不弹窗口。
+   - 【实测，kelp-e2，10-26，对没有显示出来的 NSMenu 调 update()】父项只设 submenu 时，AppKit 把它的 action 设成 submenuAction:，不问 validateMenuItem，子项全不能用时父项照样亮着；在 menu 的 delegate 的 menuNeedsUpdate 里手动设 isEnabled，也被自动启用盖掉。先给父项设一个自己的 action 和 target，再设 submenu，action 不会被换掉，update() 时 validateMenuItem 会问到它。
+   - 做法（MenuBar.swift）：菜单栏里带子菜单的项挂 MenuTarget.performSubmenu（什么也不做），validateMenuItem 里对每个子项问一次 validate，至少一项能用时父项能用。右键菜单不自动启用，父项照 JSON 的 enabled。
+   - 【待验证，手动】挂了自己 action 的父项在真菜单里照常展开子菜单，点父项本身什么也不发生。
 5. 分组方式全 app 一份（第 2 节），所以这三个命令归 app 的命令（is_app）。Settings 窗口在最前面时也能用，kelp_app_validate_command 也报 checked。tab 在上方时三项都不能用，父项跟着变灰。
 6. ABI 号由 kelp-d9 管：B1c 用 21，这一支写 22；要是这一支先合进 main，由 kelp-d9 改号。commands.rs 是 kelp-d9 的文件，改完把 diff 发给它看。B1c 改了 menus.rs、context_menu.rs、tests/menus.rs，这一支等 B1c 合进 main 以后再 merge main。
 
