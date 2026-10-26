@@ -36,17 +36,7 @@ impl Session {
         let accepted = pane
             .agent
             .on_hook(kind, outcome, event.agent_pid, Instant::now());
-        debug!(
-            "agent.event {} {} from pane {}{}",
-            event.agent,
-            event.event,
-            pane.pane_id,
-            if accepted {
-                ""
-            } else {
-                " (ignored: nested agent)"
-            }
-        );
+        debug!("{}", event_line(&event, &pane.pane_id, accepted));
         self.pane_agent_changed(id);
     }
 
@@ -352,5 +342,53 @@ impl Session {
                 },
             );
         }
+    }
+}
+
+/// 收到 hook 事件时记的那行日志。agent 和事件名是对端发的，截到 [`kelp_ipc::MAX_QUOTED`] 字节。
+fn event_line(event: &kelp_ipc::AgentEvent, pane_id: &str, accepted: bool) -> String {
+    format!(
+        "agent.event {} {} from pane {pane_id}{}",
+        kelp_ipc::quoted(&event.agent),
+        kelp_ipc::quoted(&event.event),
+        if accepted {
+            ""
+        } else {
+            " (ignored: nested agent)"
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_lines_cut_long_names() {
+        let mut event = kelp_ipc::AgentEvent {
+            v: kelp_ipc::PROTOCOL_VERSION,
+            auth: kelp_ipc::Auth {
+                pane_id: "p".into(),
+                token: "t".into(),
+            },
+            agent: "claude".into(),
+            event: "Stop".into(),
+            agent_pid: None,
+            payload: serde_json::json!({ "msg": "~/secret" }),
+        };
+        assert_eq!(
+            event_line(&event, "p", true),
+            r#"agent.event "claude" "Stop" from pane p"#
+        );
+        event.agent = "a".repeat(1000);
+        event.event = "e".repeat(65);
+        assert_eq!(
+            event_line(&event, "p", false),
+            format!(
+                "agent.event \"{}\"… (1000 bytes) \"{}\"… (65 bytes) from pane p (ignored: nested agent)",
+                "a".repeat(64),
+                "e".repeat(64)
+            )
+        );
     }
 }
