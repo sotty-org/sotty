@@ -236,6 +236,8 @@ impl Session {
                 .renaming_tab()
                 .and_then(|tab| ws.tabs.iter().position(|t| t == tab)),
             collapsing_sidebar: ws.sidebar_collapsing.is_some(),
+            // `paint_frame` 先让 `tab_slide` 算完这一帧再建模型，这里就是这一帧的。
+            sliding: ws.tab_slide.moving(),
         }
     }
 }

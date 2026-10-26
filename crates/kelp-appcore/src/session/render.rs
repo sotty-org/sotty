@@ -115,7 +115,6 @@ impl Session {
             && let Some(ws) = self.windows.get(win)
             && let Some(w) = ws.view.as_ref()
         {
-            let model = self.tab_bar_model(ws);
             let torn = self.torn_tab(ws);
             let layout = ws.arranged_tab_layout(w, torn);
             let arrangement = ws.arrangement(torn);
@@ -128,22 +127,27 @@ impl Session {
                 .iter()
                 .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
             let animate = !self.reduce_motion;
-            let mut sliding = false;
-            if let Some(ws) = self.windows.get_mut(win)
-                && let Some(w) = ws.view.as_mut()
-            {
-                // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。
-                let drawn = ws.tab_slide.frame(
+            let dragging = ws.dragged_tab();
+            // 让位、收起时从上一帧画的位置滑过去（tab_slide），还在滑就要下一帧。先滑再建模型：
+            // 模型要知道这一帧在不在滑（`TabBarModel::sliding`），滑动开始的那一帧也算。
+            let drawn = self.windows.get_mut(win).map(|ws| {
+                ws.tab_slide.frame(
                     arrangement,
                     &ids,
                     &layout,
-                    model.dragging,
+                    dragging,
                     animate,
                     Instant::now(),
-                );
+                )
+            });
+            let model = self.windows.get(win).map(|ws| self.tab_bar_model(ws));
+            let mut sliding = false;
+            if let (Some(drawn), Some(model)) = (drawn, model)
+                && let Some(w) = self.windows.view_mut(win)
+            {
                 tabbar::build(&mut w.tab_ui, &model, &drawn, &key.colors);
                 w.tab_bar = Some(key);
-                sliding = ws.tab_slide.moving();
+                sliding = model.sliding;
             }
             if sliding {
                 self.redraw(win);

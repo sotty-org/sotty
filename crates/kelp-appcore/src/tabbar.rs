@@ -38,15 +38,15 @@ const COLLAPSE_DIM: f32 = 0.4;
 /// 待收起时侧栏中间的提示图标是开关图标的几倍大。
 const COLLAPSE_HINT_SCALE: f32 = 2.0;
 const MAX_TAB_WIDTH: f32 = 240.0;
-/// 再窄就放不下标题、状态图标和关闭按钮了；tab 太多时超出的部分被裁掉。
+/// 再窄就放不下标题和右边那一格了；tab 太多时超出的部分被裁掉。
 const MIN_TAB_WIDTH: f32 = 72.0;
 const TAB_INSET_Y: f32 = 4.0;
 const PAD_X: f32 = 10.0;
+/// 状态图标的大小，画在右边那一格的中间。
 const ICON: f32 = 12.0;
-const CLOSE: f32 = 16.0;
+/// tab 右边那一格（状态图标和 × 共用，[`TabRects::slot`]），也是 × 悬停时方框的大小。
+const SLOT: f32 = 16.0;
 const GAP: f32 = 6.0;
-/// 状态图标和关闭按钮方框之间的距离。× 的悬停方框比图标大，用 `GAP` 会显得挤。
-const BADGE_GAP: f32 = 8.0;
 /// tab 标题的字号（系统 UI 字体）。就地改名的输入框用同样的字号。
 pub const TITLE_PT: f32 = 12.0;
 /// 竖排时一行的高度。
@@ -62,6 +62,9 @@ const SLOT_GAP: f32 = 3.0;
 
 pub const HIDE_SIDEBAR_TOOLTIP: &str = "Hide Sidebar (⌃⌘S)";
 pub const SHOW_SIDEBAR_TOOLTIP: &str = "Show Sidebar (⌃⌘S)";
+/// tab 右边那一格换成 × 时的 tooltip。Close Tab 命令没有绑键，⌘W 先关 pane，× 关的也可能不是
+/// 活动 tab，所以不写快捷键。
+pub const CLOSE_TAB_TOOLTIP: &str = "Close Tab";
 
 /// tab 上显示的 agent 状态（`docs/design/kelp-app.md` §6.4）。idle 不显示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +94,8 @@ impl TabStatus {
         })
     }
 
-    /// 悬停在状态图标上时的原生 tooltip：sentence-style 的短语，不加句号。agent 带着绕过权限
+    /// 状态的说明，悬停在 tab 上（右边那一格除外）时是原生 tooltip，也是 TABS_CHANGED 的
+    /// `tooltip` 字段（VoiceOver 读它）：sentence-style 的短语，不加句号。agent 带着绕过权限
     /// 确认的参数时另起一行说明（`bypass`）。
     pub fn tooltip(self, bypass: bool) -> &'static str {
         macro_rules! text {
@@ -120,12 +124,12 @@ pub struct TabItem {
     pub title: String,
     pub status: Option<TabStatus>,
     pub exited: bool,
-    /// 前台的 agent 带着绕过权限确认的参数启动。不单独画，写在状态图标的 tooltip 里。
+    /// 前台的 agent 带着绕过权限确认的参数启动。不单独画，写在状态的 tooltip 里。
     pub bypass: bool,
 }
 
 impl TabItem {
-    /// 状态图标上的 tooltip。没有状态时不画图标，也就没有 tooltip（bypass 也看不出来，
+    /// 状态的 tooltip（[`TabStatus::tooltip`]）。没有状态就没有 tooltip（bypass 也看不出来，
     /// 用户定）。进程退出后 agent 不在了，不说 bypass。
     pub fn tooltip(&self) -> Option<&'static str> {
         self.status.map(|s| s.tooltip(self.bypass && !self.exited))
@@ -165,8 +169,11 @@ pub struct TabBarModel {
     pub resizing_sidebar: bool,
     /// 拖分隔条到了待收起（`chrome::COLLAPSE_BELOW`）：侧栏压暗，中间显示开关的图标，松手就收起。
     pub collapsing_sidebar: bool,
-    /// 正在就地改名的 tab：标题由叠在上面的输入框显示，这里不画；图标、标记和关闭按钮照画。
+    /// 正在就地改名的 tab：标题由叠在上面的输入框显示，这里不画；右边那一格照画。
     pub renaming: Option<usize>,
+    /// tab 正在滑（[`crate::tab_slide`]）：画在哪里和指针下面是哪个 tab 对不上，右边那一格照旧
+    /// 显示状态，不换成 ×。
+    pub sliding: bool,
 }
 
 /// tab 标题的字重，换成 NSFontWeight 的值给就地改名的输入框：活动 tab 是 Medium（0.23），
@@ -178,27 +185,17 @@ pub fn title_font_weight(active: bool) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TabRects {
     pub tab: Rect,
-    /// 状态图标，在关闭按钮左边；位置固定，关闭按钮出现、消失时不跳。
-    pub icon: Rect,
-    /// 没有状态图标时的标题区，一直到关闭按钮左边；有图标时右边要让给它（见
-    /// [`TabRects::title_for`]）。
+    /// 标题区，一直到右边那一格左边，不管有没有状态（就地改名的输入框也是这么宽）。
     pub title: Rect,
-    pub close: Rect,
+    /// 右边那一格：平时画状态图标（没有状态就空着），指针在这个 tab 上时画 ×，点它关 tab
+    /// （用户 10-26 定，`docs/design/kelp-app.md` §6.4）。
+    pub slot: Rect,
 }
 
 impl TabRects {
-    /// 标题能用的区域：有状态图标时截到图标左边，没有时占到图标原来的位置。
-    pub fn title_for(&self, icon: bool) -> Rect {
-        if icon {
-            Rect::new(
-                self.title.x,
-                self.title.y,
-                (self.icon.x - GAP - self.title.x).max(0.0),
-                self.title.h,
-            )
-        } else {
-            self.title
-        }
+    /// 状态图标画在哪里：右边那一格的中间。
+    pub fn status_icon(&self) -> Rect {
+        centered(self.slot, ICON, ICON)
     }
 }
 
@@ -447,25 +444,13 @@ pub fn layout_vertical(bar: Rect, header: f32, reserve: f32, count: usize, scrol
     }
 }
 
-/// 一个 tab 里各部分的位置：标题从左边内边距开始，右边是关闭按钮，状态图标在关闭按钮
-/// 左边。横排和竖排一样。
+/// 一个 tab 里各部分的位置：标题从左边内边距开始，一直到右边那一格左边。横排和竖排一样。
 pub(crate) fn tab_rects(tab: Rect) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
-    let close = Rect::new(
-        tab.x + tab.w - PAD_X - CLOSE,
-        mid - CLOSE / 2.0,
-        CLOSE,
-        CLOSE,
-    );
-    let icon = Rect::new(close.x - BADGE_GAP - ICON, mid - ICON / 2.0, ICON, ICON);
+    let slot = Rect::new(tab.x + tab.w - PAD_X - SLOT, mid - SLOT / 2.0, SLOT, SLOT);
     let title_x = tab.x + PAD_X;
-    let title = Rect::new(title_x, tab.y, (close.x - GAP - title_x).max(0.0), tab.h);
-    TabRects {
-        tab,
-        icon,
-        title,
-        close,
-    }
+    let title = Rect::new(title_x, tab.y, (slot.x - GAP - title_x).max(0.0), tab.h);
+    TabRects { tab, title, slot }
 }
 
 fn contains(r: Rect, x: f32, y: f32) -> bool {
@@ -496,7 +481,7 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
         .iter()
         .enumerate()
         .find(|(_, r)| contains(r.tab, x, y))?;
-    Some(if contains(rects.close, x, y) {
+    Some(if contains(rects.slot, x, y) {
         Hit::Close(i)
     } else {
         Hit::Tab(i)
@@ -504,8 +489,9 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 }
 
 /// 指针（逻辑像素）下面要显示的 tooltip：侧栏开关上是它会做什么（展开时 Hide，折叠时
-/// Show）；有状态图标的 tab，图标本身上是 [`TabItem::tooltip`]，其他地方没有。`tips[i]` 是
-/// 第 i 个 tab 的 [`TabItem::tooltip`]。被加号盖住的部分不算。
+/// Show）；tab 右边那一格上是 × 的 [`CLOSE_TAB_TOOLTIP`]（指针在 tab 上时那一格画的是 ×）；
+/// tab 的其余部分是状态的说明 [`TabItem::tooltip`]，没有状态就没有。`tips[i]` 是第 i 个 tab
+/// 的 [`TabItem::tooltip`]。被加号盖住的部分不算。拖 tab、tab 在滑的时候调用方传 None。
 pub fn tooltip_at(
     layout: &Layout,
     tips: &[Option<&'static str>],
@@ -522,12 +508,16 @@ pub fn tooltip_at(
     if !contains(layout.area, x, y) {
         return None;
     }
-    layout
+    let (rects, &tip) = layout
         .tabs
         .iter()
         .zip(tips)
-        .find(|(rects, _)| contains(rects.icon, x, y))
-        .and_then(|(_, &tip)| tip)
+        .find(|(rects, _)| contains(rects.tab, x, y))?;
+    if contains(rects.slot, x, y) {
+        Some(CLOSE_TAB_TOOLTIP)
+    } else {
+        tip
+    }
 }
 
 /// 标题最多保留这么多个字符，再长 tab 和窗口标题都放不下。
@@ -785,6 +775,11 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         let look = Look {
             active,
             hovered: matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i),
+            // 拖动、滑动时那一格照旧显示状态（kelp-10 定）。拖起来以后悬停已经清掉了，这里
+            // 管的是滑动。
+            close: !model.sliding
+                && model.dragging.is_none()
+                && matches!(model.hovered, Some(Hit::Tab(h) | Hit::Close(h)) if h == i),
             close_hovered: model.hovered == Some(Hit::Close(i)),
             title: model.renaming != Some(i),
             // 横排时相邻两个都不是活动 tab，中间画一条竖线隔开。竖排靠行距就分得开。拖动时 tab
@@ -814,6 +809,8 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
 struct Look {
     active: bool,
     hovered: bool,
+    /// 右边那一格画 ×，不画状态图标。
+    close: bool,
     close_hovered: bool,
     /// 画标题：就地改名时标题由输入框显示，不画。
     title: bool,
@@ -821,7 +818,7 @@ struct Look {
     separator: bool,
 }
 
-/// 画一个 tab：底色、状态图标、标题、关闭按钮。
+/// 画一个 tab：底色、标题，右边那一格画状态图标或者 ×。
 fn draw_tab(
     ui: &mut UiList,
     layout: &Layout,
@@ -856,17 +853,7 @@ fn draw_tab(
         );
     }
 
-    match item.status {
-        Some(TabStatus::Working) => ui
-            .animated()
-            .icon(rects.icon, Icon::Spinner, colors.text_dim),
-        Some(TabStatus::Blocked(_)) => ui.icon(rects.icon, Icon::Dot, colors.status_blocked),
-        Some(TabStatus::Done) => ui.icon(rects.icon, Icon::Dot, colors.status_done),
-        Some(TabStatus::DoneSeen) => ui.icon(rects.icon, Icon::Check, colors.text_dim),
-        Some(TabStatus::Error) => ui.icon(rects.icon, Icon::Warning, colors.status_error),
-        None => {}
-    }
-    let title_rect = rects.title_for(item.status.is_some());
+    let title_rect = rects.title;
 
     let style = TextStyle {
         font: UiFont::System,
@@ -892,17 +879,17 @@ fn draw_tab(
         max_width: Some(title_rect.w),
         overflow: Overflow::Ellipsis,
     };
-    // 截断量得不准时也不会画到状态图标、× 和相邻的 tab 上。
+    // 截断量得不准时也不会画到右边那一格和相邻的 tab 上。
     if look.title {
         ui.push_clip(title_rect);
         ui.text([title_rect.x, baseline], title, &style, text);
         ui.pop_clip();
     }
 
-    if look.active || look.hovered {
+    if look.close {
         if look.close_hovered {
             ui.rect(
-                rects.close,
+                rects.slot,
                 RectStyle {
                     fill: Some(colors.close_hover_bg),
                     border: None,
@@ -911,12 +898,22 @@ fn draw_tab(
             );
         }
         let inner = Rect::new(
-            rects.close.x + 4.0,
-            rects.close.y + 4.0,
-            CLOSE - 8.0,
-            CLOSE - 8.0,
+            rects.slot.x + 4.0,
+            rects.slot.y + 4.0,
+            SLOT - 8.0,
+            SLOT - 8.0,
         );
         ui.icon(inner, Icon::Close, colors.text_dim);
+    } else {
+        let icon = rects.status_icon();
+        match item.status {
+            Some(TabStatus::Working) => ui.animated().icon(icon, Icon::Spinner, colors.text_dim),
+            Some(TabStatus::Blocked(_)) => ui.icon(icon, Icon::Dot, colors.status_blocked),
+            Some(TabStatus::Done) => ui.icon(icon, Icon::Dot, colors.status_done),
+            Some(TabStatus::DoneSeen) => ui.icon(icon, Icon::Check, colors.text_dim),
+            Some(TabStatus::Error) => ui.icon(icon, Icon::Warning, colors.status_error),
+            None => {}
+        }
     }
     ui.pop_clip();
 }
@@ -1217,47 +1214,69 @@ mod tests {
             .chain(squeezed)
         {
             assert!(t.title.x >= t.tab.x);
-            // 有状态图标时标题让出位置，图标在 × 左边。
-            let shrunk = t.title_for(true);
-            assert!(shrunk.w > 0.0, "{t:?}");
-            assert!(shrunk.x + shrunk.w <= t.icon.x);
-            assert!(t.icon.x + t.icon.w <= t.close.x);
-            assert!(t.title.x + t.title.w <= t.close.x);
-            assert!(t.close.x + t.close.w <= t.tab.x + t.tab.w);
+            assert!(t.title.w > 0.0, "{t:?}");
+            assert!(t.title.x + t.title.w <= t.slot.x);
+            assert!(t.slot.x + t.slot.w <= t.tab.x + t.tab.w);
+            // 状态图标在那一格里面。
+            let icon = t.status_icon();
+            assert!(icon.x >= t.slot.x && icon.x + icon.w <= t.slot.x + t.slot.w);
+            assert!(icon.y >= t.slot.y && icon.y + icon.h <= t.slot.y + t.slot.h);
         }
     }
 
-    /// 没有状态图标时，标题占到图标原来的位置，一直到 × 左边。
+    /// 标题一直排到右边那一格左边 GAP 处，横排、竖排都一样。原来状态图标和 × 分开放时，标题
+    /// 只到图标左边（× 左边 BADGE_GAP 8 再减图标 12），省出来的 20 pt 给了标题。
     #[test]
-    fn without_a_status_the_title_takes_the_icon_slot() {
-        for t in layout(3, 700.0, 0).tabs {
-            let free = t.title_for(false);
-            assert_eq!(free, t.title);
-            assert!(free.x + free.w > t.icon.x + t.icon.w, "{t:?}");
-            assert_eq!(free.x + free.w, t.close.x - GAP);
+    fn the_title_runs_up_to_the_slot() {
+        for l in [
+            layout(3, 700.0, 0),
+            vertical(Rect::new(0.0, 0.0, 220.0, 600.0), 0.0, 3, 0),
+        ] {
+            for t in l.tabs {
+                assert_eq!(t.title.x + t.title.w, t.slot.x - GAP, "{t:?}");
+                assert_eq!(t.title.w, t.tab.w - 2.0 * PAD_X - SLOT - GAP, "{t:?}");
+            }
         }
     }
 
-    /// tooltip 只在状态图标本身上出现，并且只在有状态的 tab 上；tab 关掉、切换（布局变了）
-    /// 之后按新的布局算，不残留。
+    /// 右边那一格上只有 × 的 tooltip；tab 的其余部分（标题、左右的空白）有状态时说状态，没有
+    /// 状态就没有。tab 关掉、切换（布局变了）之后按新的布局算，不残留。
     #[test]
-    fn status_tooltip_only_over_the_icon() {
+    fn the_slot_says_close_tab_and_the_rest_of_the_tab_says_the_status() {
         let l = layout(3, 900.0, 0);
         let tips = [None, Some("Working"), None];
         let center = |r: Rect| Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+        let t = l.tabs[1];
+        assert_eq!(tooltip_at(&l, &tips, center(t.title)), Some("Working"));
+        // 标题和那一格之间的缝、tab 左边的内边距也是 tab 的其余部分。
+        let mid = t.tab.y + t.tab.h / 2.0;
         assert_eq!(
-            tooltip_at(&l, &tips, center(l.tabs[1].icon)),
+            tooltip_at(&l, &tips, Some((t.slot.x - 1.0, mid))),
             Some("Working")
         );
-        // 没状态的 tab 的同一位置、同一 tab 的标题和 ×、指针不在窗口里：都没有。
-        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[0].icon)), None);
-        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[1].title)), None);
-        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[1].close)), None);
+        assert_eq!(
+            tooltip_at(&l, &tips, Some((t.tab.x + 1.0, mid))),
+            Some("Working")
+        );
+        assert_eq!(
+            tooltip_at(&l, &tips, center(t.slot)),
+            Some(CLOSE_TAB_TOOLTIP)
+        );
+        assert_eq!(
+            tooltip_at(&l, &tips, center(t.status_icon())),
+            Some(CLOSE_TAB_TOOLTIP)
+        );
+        // 没状态的 tab：标题上没有，那一格上照样是 ×。指针不在窗口里：没有。
+        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[0].title)), None);
+        assert_eq!(
+            tooltip_at(&l, &tips, center(l.tabs[0].slot)),
+            Some(CLOSE_TAB_TOOLTIP)
+        );
         assert_eq!(tooltip_at(&l, &tips, None), None);
-        // 那个 tab 关掉了：剩下的两个都没有状态，同一个指针位置不再有 tooltip。
+        // 那个 tab 关掉了：剩下的两个都没有状态，同一个指针位置不再有状态的 tooltip。
         let after_close = layout(2, 900.0, 0);
         assert_eq!(
-            tooltip_at(&after_close, &[None, None], center(l.tabs[1].icon)),
+            tooltip_at(&after_close, &[None, None], center(t.title)),
             None
         );
         // tab 很多、切到最后一个，整排左移：按新位置算。
@@ -1265,26 +1284,36 @@ mod tests {
         let mut tips = vec![None; 30];
         tips[29] = Some("Done");
         let scrolled = layout(30, 900.0, 29);
-        let icon = center(scrolled.tabs[29].icon);
-        assert_eq!(tooltip_at(&scrolled, &tips, icon), Some("Done"));
-        assert_eq!(tooltip_at(&many, &tips, icon), None);
+        let title = center(scrolled.tabs[29].title);
+        assert_eq!(tooltip_at(&scrolled, &tips, title), Some("Done"));
+        assert_eq!(tooltip_at(&many, &tips, title), None);
     }
 
-    /// 点到状态图标是选中 tab，不是关闭；竖排的侧栏也一样。
+    /// 右边那一格整格都是 ×（指针一到 tab 上那一格就画 ×），四个角上也是；格子外面一点、标题
+    /// 上是选中 tab。竖排的侧栏也一样。
     #[test]
-    fn clicking_the_status_icon_selects_the_tab() {
+    fn the_whole_slot_is_the_close_button() {
         let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
         for l in [
             layout(3, 900.0, 0),
             vertical(Rect::new(0.0, 0.0, 220.0, 600.0), 0.0, 3, 0),
         ] {
             for (i, t) in l.tabs.iter().enumerate() {
-                let (x, y) = center(t.icon);
-                assert_eq!(hit(&l, x, y), Some(Hit::Tab(i)), "{t:?}");
-                // 图标和 × 之间的缝也不算 ×。
-                assert_eq!(hit(&l, t.close.x - 1.0, y), Some(Hit::Tab(i)));
-                let (x, y) = center(t.close);
-                assert_eq!(hit(&l, x, y), Some(Hit::Close(i)));
+                let s = t.slot;
+                for (x, y) in [
+                    center(s),
+                    (s.x, s.y),
+                    (s.x + s.w - 0.5, s.y),
+                    (s.x, s.y + s.h - 0.5),
+                    (s.x + s.w - 0.5, s.y + s.h - 0.5),
+                ] {
+                    assert_eq!(hit(&l, x, y), Some(Hit::Close(i)), "{t:?} at {x},{y}");
+                }
+                let (_, y) = center(s);
+                assert_eq!(hit(&l, s.x - 0.5, y), Some(Hit::Tab(i)));
+                assert_eq!(hit(&l, s.x + s.w + 0.5, y), Some(Hit::Tab(i)));
+                let (x, y) = center(t.title);
+                assert_eq!(hit(&l, x, y), Some(Hit::Tab(i)));
             }
         }
     }
@@ -1322,10 +1351,10 @@ mod tests {
         assert_eq!(hit(&scrolled, start - 1.0, H / 2.0), None);
         let mut tips = vec![None; n];
         tips[0] = Some("Working");
-        let icon = scrolled.tabs[0].icon;
-        assert!(icon.x + icon.w < start);
+        let slot = scrolled.tabs[0].slot;
+        assert!(slot.x + slot.w < start);
         assert_eq!(
-            tooltip_at(&scrolled, &tips, Some((icon.x + 1.0, icon.y + 1.0))),
+            tooltip_at(&scrolled, &tips, Some((slot.x + 1.0, slot.y + 1.0))),
             None
         );
     }
@@ -1336,7 +1365,7 @@ mod tests {
         let mid = H / 2.0;
         assert_eq!(hit(&l, 30.0, mid), Some(Hit::Tab(0)));
         assert_eq!(hit(&l, MAX_TAB_WIDTH + 30.0, mid), Some(Hit::Tab(1)));
-        let c = l.tabs[1].close;
+        let c = l.tabs[1].slot;
         assert_eq!(
             hit(&l, c.x + c.w / 2.0, c.y + c.h / 2.0),
             Some(Hit::Close(1))
@@ -1375,10 +1404,7 @@ mod tests {
             );
             let mid = t.tab.y + ROW_HEIGHT / 2.0;
             assert_eq!(hit(&l, 100.0, mid), Some(Hit::Tab(i)));
-            assert_eq!(
-                hit(&l, t.close.x + 2.0, t.close.y + 2.0),
-                Some(Hit::Close(i))
-            );
+            assert_eq!(hit(&l, t.slot.x + 2.0, t.slot.y + 2.0), Some(Hit::Close(i)));
         }
         // 加号在头部右端，红绿灯右边；头部其余地方和最后一行下面的空白都是拖动区或空白
         let plus_x = 220.0 - BUTTON_INSET - BUTTON_W;
@@ -1522,6 +1548,7 @@ mod tests {
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
+            sliding: false,
         };
         // 右侧布局：侧栏，加上网格上方让给红绿灯的那一条（左侧布局没有这一条，侧栏的画法一样）
         let c = chrome(TabPlacement::Right, w, h);
@@ -1615,7 +1642,7 @@ mod tests {
         };
         let model = TabBarModel {
             tabs: vec![
-                // 标题短，碰不到图标的位置（没有状态时标题可以占过去）。
+                // 标题短。活动 tab 没有状态、指针也不在上面：右边那一格空着，不画 ×。
                 TabItem {
                     bypass: true,
                     ..item("~", None)
@@ -1628,11 +1655,11 @@ mod tests {
                 item("codex", Some(TabStatus::Working)),
                 item("done", Some(TabStatus::Done)),
                 item("seen", Some(TabStatus::DoneSeen)),
-                // 长标题加状态：标题要截在图标左边，不能画到图标那里去。
+                // 长标题加状态：标题要截在右边那一格左边，不能画到图标那里去。
                 item(&"W".repeat(40), Some(TabStatus::Error)),
             ],
             active: 0,
-            hovered: Some(Hit::Close(0)),
+            hovered: None,
             dragging: None,
             drop_slot: None,
             faded: None,
@@ -1641,6 +1668,7 @@ mod tests {
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
+            sliding: false,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -1674,7 +1702,7 @@ mod tests {
         assert_eq!(at(w - 4.0, 2.0), colors.tab_bar_bg);
         // blocked 的圆点和 error 的三角在图标格子中心附近。
         let center = |r: Rect| at(r.x + r.w / 2.0, r.y + r.h / 2.0);
-        assert_eq!(center(l.tabs[1].icon), colors.status_blocked);
+        assert_eq!(center(l.tabs[1].status_icon()), colors.status_blocked);
         // 三角是空心的，中心可能正好是底色，所以数图标格子里有多少像素不是底色。
         let inked_on = |r: Rect, bg: Rgba| {
             let (x0, y0) = (r.x as u32, r.y as u32);
@@ -1686,28 +1714,34 @@ mod tests {
                 .count()
         };
         let inked = |r: Rect| inked_on(r, colors.tab_bar_bg);
-        assert!(inked(l.tabs[2].icon) > 10, "warning icon not drawn");
-        // 没有状态就不画图标，bypass 也不另画标记（第 0 个是活动 tab，底色是活动色）。
+        assert!(
+            inked(l.tabs[2].status_icon()) > 10,
+            "warning icon not drawn"
+        );
+        // 没有状态就不画图标，bypass 也不另画标记；活动 tab 平时也不画 ×（第 0 个是活动 tab，
+        // 底色是活动色）。
         assert_eq!(
-            inked_on(l.tabs[0].icon, colors.tab_active_bg),
+            inked_on(l.tabs[0].slot, colors.tab_active_bg),
             0,
-            "idle tab has no icon"
+            "the idle active tab's slot is empty"
         );
         // 没看过的 Done 是醒目的圆点，看过的是淡色的勾，不是同一种颜色。
-        assert_eq!(center(l.tabs[4].icon), colors.status_done);
-        assert!(inked(l.tabs[5].icon) > 10, "seen check not drawn");
+        assert_eq!(center(l.tabs[4].status_icon()), colors.status_done);
+        assert!(inked(l.tabs[5].status_icon()) > 10, "seen check not drawn");
         let tinted = |r: Rect, c: Rgba| {
             (0..(r.h as u32 * 2))
                 .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
                 .any(|(dx, dy)| at(r.x + dx as f32 / scale, r.y + dy as f32 / scale) == c)
         };
-        // 标题截到图标左边 GAP 处：图标和标题之间那一条里没有字。
+        // 标题截到那一格左边 GAP 处：那一格和标题之间那一条里没有字，标题一直画到那条缝。
         let t = l.tabs[6];
-        let between = Rect::new(t.icon.x - GAP, t.icon.y, GAP, t.icon.h);
+        let between = Rect::new(t.slot.x - GAP, t.slot.y, GAP, t.slot.h);
         assert_eq!(inked(between), 0, "the title runs into the status icon");
-        assert!(inked(t.title_for(true)) > 10, "long title not drawn");
+        assert!(inked(t.title) > 10, "long title not drawn");
+        let end = Rect::new(t.slot.x - GAP - 12.0, t.slot.y, 12.0, t.slot.h);
+        assert!(inked(end) > 10, "the title stops short of the slot");
         assert!(
-            !tinted(l.tabs[5].icon, colors.status_done),
+            !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
         );
     }
@@ -1810,6 +1844,7 @@ mod tests {
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
+            sliding: false,
         };
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut render = |model: &TabBarModel, l: &Layout| {
@@ -1855,18 +1890,19 @@ mod tests {
         );
         model.hidden = Some(1);
         let (_, _, hidden) = render(&model, &l);
-        let two = l.tabs[1].title_for(false);
+        let two = l.tabs[1].title;
         assert!(ink(&plain, two) > ink(&blank, two));
         assert_eq!(
             ink(&hidden, two),
             ink(&blank, two),
             "a collapsed tab is not drawn"
         );
-        let three = l.tabs[2].title_for(false);
+        let three = l.tabs[2].title;
         assert_eq!(ink(&hidden, three), ink(&plain, three));
 
         model.hidden = None;
         model.active = 1;
+        model.hovered = Some(Hit::Tab(1));
         let (_, _, active) = render(&model, &l);
         let mut narrow = l.clone();
         narrow.tabs[1] = tab_rects(Rect::new(l.tabs[1].tab.x, 0.0, 20.0, l.tabs[1].tab.h));
@@ -1878,6 +1914,7 @@ mod tests {
             "the close button stays inside the narrow tab"
         );
         model.active = 0;
+        model.hovered = None;
         model.faded = Some(1);
         let (_, _, dim) = render(&model, &l);
         let (before, after) = (ink(&plain, two), ink(&dim, two));
@@ -1903,7 +1940,7 @@ mod tests {
             "the active tab's fill"
         );
         assert_ne!(px(&floating, fx, fy), px(&plain, fx, fy));
-        let title = tab_rects(at).title_for(false);
+        let title = tab_rects(at).title;
         assert_ne!(ink(&floating, title), ink(&plain, title), "it has a title");
         let one = l.tabs[0].tab;
         assert_eq!(
@@ -1967,6 +2004,7 @@ mod tests {
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
+            sliding: false,
         };
         for colors in [
             kelp_render::theme::Theme::dark().ui,
@@ -2034,6 +2072,110 @@ mod tests {
         }
     }
 
+    /// 右边那一格：平时画状态，指针在这个 tab 上（`Hit::Tab` 或 `Hit::Close`）时换成 ×，活动
+    /// tab 也一样；指针在 × 上时 × 有方框。拖 tab、tab 在滑的时候照旧画状态（kelp-10 定）。
+    #[test]
+    fn hovering_a_tab_swaps_its_status_for_the_close_button() {
+        crate::test_util::with_deadline(
+            "hovering_a_tab_swaps_its_status_for_the_close_button_body",
+            crate::test_util::GPU_DEADLINE,
+            hovering_a_tab_swaps_its_status_for_the_close_button_body,
+        );
+    }
+
+    fn hovering_a_tab_swaps_its_status_for_the_close_button_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let w = 400.0_f32;
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (H * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: Some(TabStatus::Blocked(None)),
+            exited: false,
+            bypass: false,
+        };
+        let l = layout(2, w, 0);
+        let colors = kelp_render::theme::Theme::dark().ui;
+        // 第 i 个 tab 的那一格画的是什么："status"（蓝点）、"close"（×）、"close+box"（× 和悬停
+        // 方框），都不是时是 "empty"。
+        let mut shown = |hovered: Option<Hit>, dragging: Option<usize>, sliding: bool| {
+            let model = TabBarModel {
+                tabs: vec![item("claude"), item("codex")],
+                active: 0,
+                hovered,
+                dragging,
+                drop_slot: None,
+                faded: None,
+                hidden: None,
+                floating: None,
+                resizing_sidebar: false,
+                renaming: None,
+                collapsing_sidebar: false,
+                sliding,
+            };
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model, &l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            let (pw, _, px) = renderer.read_offscreen().unwrap();
+            let at = |x: f32, y: f32| {
+                let i = (((y * scale) as u32 * pw + (x * scale) as u32) * 4) as usize;
+                Rgba::rgb(px[i], px[i + 1], px[i + 2])
+            };
+            let backgrounds = [
+                colors.tab_bar_bg,
+                colors.tab_active_bg,
+                colors.tab_hover_bg,
+                colors.close_hover_bg,
+            ];
+            [0, 1].map(|i| {
+                let s = l.tabs[i].slot;
+                let center = at(s.x + s.w / 2.0, s.y + s.h / 2.0);
+                if center == colors.status_blocked {
+                    "status"
+                } else if backgrounds.contains(&center) {
+                    "empty"
+                } else if at(s.x + s.w / 2.0, s.y + 1.0) == colors.close_hover_bg {
+                    // 方框有圆角，看的是上边缘的中点（× 画不到那里）。
+                    "close+box"
+                } else {
+                    "close"
+                }
+            })
+        };
+        assert_eq!(shown(None, None, false), ["status", "status"]);
+        assert_eq!(shown(Some(Hit::Tab(0)), None, false), ["close", "status"]);
+        assert_eq!(shown(Some(Hit::Tab(1)), None, false), ["status", "close"]);
+        assert_eq!(
+            shown(Some(Hit::Close(1)), None, false),
+            ["status", "close+box"]
+        );
+        assert_eq!(shown(Some(Hit::Tab(1)), None, true), ["status", "status"]);
+        assert_eq!(
+            shown(Some(Hit::Tab(1)), Some(0), false),
+            ["status", "status"]
+        );
+    }
+
     /// 就地改名时那个 tab 的标题不画（输入框盖在上面），关闭按钮和别的 tab 照画。
     #[test]
     fn the_tab_being_renamed_has_no_title() {
@@ -2072,7 +2214,8 @@ mod tests {
             let model = TabBarModel {
                 tabs: vec![item(first), item("claude")],
                 active: 0,
-                hovered: None,
+                // 指针在改名的 tab 上：× 照画。
+                hovered: Some(Hit::Tab(0)),
                 dragging: None,
                 drop_slot: None,
                 faded: None,
@@ -2081,6 +2224,7 @@ mod tests {
                 resizing_sidebar: false,
                 renaming,
                 collapsing_sidebar: false,
+                sliding: false,
             };
             let mut ui = UiList::new(renderer.text_measurer());
             build(&mut ui, &model, &l, &colors);
@@ -2105,7 +2249,7 @@ mod tests {
             }
             seen.len()
         };
-        let (title, close, other) = (l.tabs[0].title, l.tabs[0].close, l.tabs[1].title);
+        let (title, close, other) = (l.tabs[0].title, l.tabs[0].slot, l.tabs[1].title);
         // 改名时标题那一块和标题为空时一样：只剩底色。
         let blank = colors_in("", None, title);
         assert!(colors_in("kelp", None, title) > blank, "the title is drawn");
@@ -2177,13 +2321,14 @@ mod tests {
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
+            sliding: false,
         };
         let l = layout(model.tabs.len(), w, model.active);
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut ui = UiList::new(renderer.text_measurer());
         build(&mut ui, &model, &l, &colors);
 
-        let icon = l.tabs[1].icon;
+        let icon = l.tabs[1].status_icon();
         let spinner_pixels = |renderer: &Renderer| -> Vec<u8> {
             let (pw, _, px) = renderer.read_offscreen().unwrap();
             let mut out = Vec::new();
@@ -2244,20 +2389,19 @@ mod tests {
     }
 
     #[test]
-    fn close_button_mirrors_the_title() {
+    fn the_slot_mirrors_the_title() {
         for tab in [
             Rect::new(100.0, 0.0, 200.0, 32.0),
             Rect::new(SIDE_INSET, 40.0, 220.0, ROW_HEIGHT),
         ] {
             let r = tab_rects(tab);
-            // × 的方框离 tab 右缘和标题离左缘一样远，状态图标贴着 × 的左边。
-            assert_eq!(r.tab.x + r.tab.w - (r.close.x + r.close.w), PAD_X);
+            // 右边那一格离 tab 右缘和标题离左缘一样远。
+            assert_eq!(r.tab.x + r.tab.w - (r.slot.x + r.slot.w), PAD_X);
             assert_eq!(r.title.x - r.tab.x, PAD_X);
-            assert_eq!(r.close.x - (r.icon.x + r.icon.w), BADGE_GAP);
-            // 图标和 × 竖直居中。
-            let mid = |r: Rect| r.y + r.h / 2.0;
-            assert_eq!(mid(r.icon), mid(r.tab));
-            assert_eq!(mid(r.close), mid(r.tab));
+            // 那一格竖直居中，状态图标在它正中间。
+            let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            assert_eq!(mid(r.slot).1, mid(r.tab).1);
+            assert_eq!(mid(r.status_icon()), mid(r.slot));
         }
     }
 
@@ -2516,6 +2660,7 @@ mod tests {
             resizing_sidebar: false,
             renaming: None,
             collapsing_sidebar: false,
+            sliding: false,
         };
         let mut render = |l: &Layout,
                           hovered: Option<Hit>,
@@ -2526,6 +2671,7 @@ mod tests {
                 hovered,
                 resizing_sidebar,
                 collapsing_sidebar: collapsing,
+                sliding: false,
                 ..model.clone()
             };
             let mut ui = UiList::new(renderer.text_measurer());

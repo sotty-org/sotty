@@ -175,7 +175,7 @@
 - 第一版左侧布局也在网格上方留了一条标题条，显示当前 pane 的标题，好让三种布局的网格顶边一致。2026-10-21 用户看了实际效果，觉得左侧的标题条没有必要（只显示一个 "~"），改成现在这样：红绿灯在侧栏头部，网格从窗口顶边开始（Arc 这类产品的做法），多出一行左右。代价是网格顶边随 tab 位置变化，在左侧和其他位置之间切换时行数会跳。原来留的 `title_strip: bool` 开关一起删掉。
 - 右侧布局还留着标题条：红绿灯在窗口左上角，不留就压在网格上。用户也觉得右侧不需要标题，比较了几种避开红绿灯的做法（`docs/research/right-sidebar-titlebar.md`），2026-10-21 用户选了 A2：这一条照旧留着、照旧是拖动区，行数不变，但不显示标题，`tabbar::build` 不给它画底色和分隔线，露出来的是帧的清屏色，也就是终端的默认背景色（和网格四周的留白同一种颜色，换主题、OSC 11 改背景、反显时一起变）。看上去就是终端的上边距，红绿灯浮在终端背景上。
 - 侧栏默认宽 220 pt，限制在 160–400 pt 之间；可以拖分隔条改宽度、折叠（§4.2）。
-- 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下状态图标、几个字和关闭按钮），再窄才挤网格。
+- 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下几个字和右边那一格（状态图标和关闭按钮共用）），再窄才挤网格。
   - 窗口有最小尺寸（`chrome::min_size`）：宽是网格的最小宽度，竖排时再加 96 pt；高是顶部横条加 4 行（`MIN_GRID_ROWS`）和留白，左侧布局的网格顶到窗口顶边，不加顶部横条。字号和 tab 位置变了，最小尺寸跟着重算，在 `relayout_if_changed` 里只在变了时才调 `set_min_inner_size`。所以"再窄才挤网格"只是兜底，正常拖不到那一步：网格不会只剩一两列，右侧布局时红绿灯也不会压到侧栏上（红绿灯在网格上方的标题条里）。【推断】当前窗口比新的最小尺寸还小时（比如调大了字号），由 winit 和 AppKit 决定是否把窗口撑大，没有实测。
 - `chrome.rs` 的接口（纯函数，单元测试覆盖三种布局、全屏、窗口很窄的情况）：
 
@@ -774,6 +774,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[cursor] blink` | 布尔 | true | 换成默认值（重载时保留旧值） |
 | `[cursor] style` | `"block"` / `"bar"` / `"underline"`；程序用 DECSCUSR 1–6 设过的优先，DECSCUSR 0、DECSTR、RIS 回到这个值（见下） | `"block"` | 换成默认值（重载时保留旧值） |
 | `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
+| `[keyboard] macos_text_editing` | 布尔，macOS 的 ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ 发 ^A ^E ^U ESC-b ESC-f（§10.7）；false 时按键盘协议编码 | true | 换成默认值（重载时保留旧值） |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
@@ -1131,6 +1132,51 @@ pub enum Place {
 - **被点的对象**：弹菜单时记下被点的 tab（终端菜单还记下链接）。菜单项发回来时，那个 tab 已经关掉（比如程序在菜单开着时退出）就什么也不做。
 - **新 tab 的目录**（kelp-f1 定，kelp-aa 实现，`app.rs` 的 `place_new_tab`、`tab_menu_action`、`new_tab_cwd`）：来源 tab 是 tab 右键菜单里被点的那个，⌘T 是活动 tab；目录依次取来源 tab 用 OSC 7 报告的目录、它的 shell 进程此刻的 cwd（`proc_pidinfo`）、主目录，取第一个还存在的；第一个 tab 用主目录。【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 按 `/etc/zshrc_$TERM_PROGRAM` 加载），所以在有 shell integration 之前，大多靠第二级。
 - 【待验证】别的平台还没有右键菜单：`pop_up_context_menu` 返回 false，按下照常处理。
+
+### 10.7 macOS 的文字编辑键（2026-10-25）
+
+用户报的问题：在 zsh 里按 ⌘← ⌘→ ⌥← ⌥→，命令行里出现 ";9D" ";3D"。【事实】kelp-vt 按 xterm 编码，⌘← 是 `CSI 1;9D`（Super 当 Meta），⌥← 是 `CSI 1;3D`，zsh 默认不认。Kelp 以前就没有这组映射，不是最近改出来的。
+
+- 命令表里加 5 条，都不进菜单，只在 macOS 上绑，按住时重复：
+
+  | id | 键 | 发的字节 |
+  |---|---|---|
+  | `move_to_line_start` | ⌘← | `\x01`（^A） |
+  | `move_to_line_end` | ⌘→ | `\x05`（^E） |
+  | `delete_to_line_start` | ⌘⌫ | `\x15`（^U） |
+  | `move_word_backward` | ⌥← | `ESC b` |
+  | `move_word_forward` | ⌥→ | `ESC f` |
+
+  键和字节取自 Ghostty 765ea37a `src/config/Config.zig` 的 macOS 默认绑定（"natural text editing"）。动作是 `Action::TextEdit(TextEdit)`，字节固定，用户不能自定义。
+- 不经过内核的键盘编码，直接写进 PTY。所以程序开着 kitty 键盘协议时也发这些，和 Ghostty 一样。
+- 只绑单个修饰键。⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）不受影响。⇧⌘←、⌥⌫ 这些没绑的照旧交给内核编码。
+- `[keyboard] macos_text_editing = false` 整组关掉。关掉以后这 5 个键不算快捷键，按 xterm 编码，开着 kitty 协议时按协议编码。通用的改键（§10.4）以后单独做。
+- 输入法在组字时，按下不交给 Session（kelp-ffi 的 `keys::reaches_session`），这些键留给输入法，不发字节。
+  - 例外：输入法用这个键先提交了预编辑（韩文输入法按方向键就是这样），Swift 的 `replaysAfterCommit`（TextInput.swift）会把 →、↑、↓ 和带修饰键的 ← 重放一次。重放时已经不在组字，所以组字中按 ⌥← ⌥→ ⌘← ⌘→ 是先提交、再发 ESC b、ESC f、^A、^E。这样合理，不改（2026-10-26 kelp-10 定）。⌘⌫ 不在重放的范围里，提交以后不发 ^U。
+- 子进程已经退出的 pane 不发，也不关 pane，和别的带修饰键的按键一样。
+- 【事实】Swift 的 `doCommand(by:)` 是空的，`interpretKeyEvents` 不会截走 ⌘⌫（`deleteToBeginningOfLine:`）这类键，它们照常交给 `kelp_window_key`。这 5 个键都没有菜单项，菜单不会先拿走。
+- 已知行为，和 Ghostty 一样：
+  - vim、tmux 这类全屏程序里也发这些字节。⌘← 在 vim 的普通模式里是 ^A，会把光标处的数字加一；tmux 的前缀设成 ^A 时，⌘← 会触发前缀。
+  - ⌘⌫ 发的 ^U 在 zsh 里删整行（emacs 键位的 `kill-whole-line`），在 bash 里只删光标左边（`unix-line-discard`）。【事实】本机 zsh 5.9 的 `bindkey "^U"`、bash 3.2.57 的 `bind -p` 是这样。
+  - 想要原来的编码，就把开关关掉。
+- 测试：
+  - `commands` 的 `text_editing_keys_on_mac`、`text_editing_keys_can_be_turned_off`；
+  - Session 的 `text_editing_keys_type_shell_bytes`、`command_option_left_still_selects_the_left_pane`、`text_editing_keys_do_nothing_in_an_exited_pane`；
+  - 真内核的 `text_editing_keys_skip_the_kitty_protocol`：程序开着 kitty 协议，在 raw 模式下记下收到的字节；
+  - kelp-ffi 的 `text_editing_keys_reach_their_commands`（keyCode 查得到命令）、`keys_while_composing_stay_with_the_input_method`。
+- 手动验证，要在真窗口里做：
+  1. 在 zsh 里输入 `echo hello world`，不按回车：
+     - ⌘← 光标到行首，⌘→ 到行尾；
+     - ⌥← ⌥→ 按词移动；
+     - ⌘⌫ 删掉光标前面的整段；
+     - 命令行里不出现 ";9D" 这类字。
+  2. 运行 `vim -u NONE -N`，进插入模式输入几个词：
+     - ⌥← ⌥→ 移动、⌘← ⌘→ 不插入乱字符。【推断】vim 插入模式把 ^A 当"插入上次输入的文字"、^E 当"插入下一行同列的字符"、^U 删掉本行已输入的部分、ESC b 是退出插入再往回跳一个词，这些是 vim 自己的行为，和 Ghostty 一致；
+     - 只确认不出现 ";9D" 之类的字，结果记下来交给 orchestrator。
+  3. 用拼音输入法打字，候选窗开着时按 ⌥←：候选窗照常处理，命令行里不多出字符。
+  4. 分屏后按 ⌘⌥←：焦点切到左边的 pane，命令行里不多出字符。
+  5. 在 zsh 和 bash 里各输入 `echo hello world`，把光标挪到 `hello` 和 `world` 之间，按一次 ⌘⌫：zsh 删掉整行，bash 只删光标左边、留下 ` world`。
+  6. 关掉开关，用临时配置，不动自己的配置：先退出 Kelp，再运行 `d=$(mktemp -d); mkdir -p $d/kelp; printf '[keyboard]\nmacos_text_editing = false\n' > $d/kelp/config.toml; XDG_CONFIG_HOME=$d target/xcode/Debug/Kelp.app/Contents/MacOS/Kelp`。在里面的 zsh 按 ⌘←：又出现 ";9D"，说明开关生效。
 
 ## 11. 打包（`scripts/package-macos.sh`）
 

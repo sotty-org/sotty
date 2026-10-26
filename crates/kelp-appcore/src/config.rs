@@ -45,6 +45,7 @@ pub struct Config {
     pub window: WindowConfig,
     pub shell: ShellConfig,
     pub selection: SelectionConfig,
+    pub keyboard: KeyboardConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +96,14 @@ pub struct SelectionConfig {
     /// 用鼠标选完（松开）时，把选区复制进系统剪贴板，和 ⌘C 一样。默认关：Terminal.app 不这么
     /// 做，悄悄换掉剪贴板会让人意外。
     pub copy_on_select: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyboardConfig {
+    /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ 发 shell 认得的 ^A ^E ^U ESC-b ESC-f（`commands::TextEdit`），只在 macOS
+    /// 上有。默认开：不开的话 zsh 会把 ⌘← 的 `CSI 1;9D` 打成 ";9D"。关掉以后按 xterm 编码，
+    /// 开着 kitty 键盘协议时按协议编码。
+    pub macos_text_editing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +169,9 @@ impl Default for Config {
             selection: SelectionConfig {
                 copy_on_select: false,
             },
+            keyboard: KeyboardConfig {
+                macos_text_editing: true,
+            },
         }
     }
 }
@@ -186,6 +198,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     ("shell", &["integration"]),
     ("selection", &["copy_on_select"]),
+    ("keyboard", &["macos_text_editing"]),
 ];
 
 /// 一项设置能取的值。解析配置用这里的常量，设置窗口的控件用 [`limits`]，两边是同一份。
@@ -701,6 +714,11 @@ fn parse_full(
         config.selection.copy_on_select = copy;
     }
 
+    let keyboard = Section::new(&table, "keyboard", p);
+    if let Some(editing) = keyboard.boolean("macos_text_editing", p) {
+        config.keyboard.macos_text_editing = editing;
+    }
+
     for &(section, key) in &report.bad {
         restore(&mut config, previous, section, key);
     }
@@ -771,6 +789,10 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("shell", "integration") => c.shell.integration = p.shell.integration,
         ("selection", "") => c.selection = p.selection.clone(),
         ("selection", "copy_on_select") => c.selection.copy_on_select = p.selection.copy_on_select,
+        ("keyboard", "") => c.keyboard = p.keyboard.clone(),
+        ("keyboard", "macos_text_editing") => {
+            c.keyboard.macos_text_editing = p.keyboard.macos_text_editing
+        }
         _ => debug_assert!(false, "no previous value for {section}.{key}"),
     }
 }
@@ -1071,6 +1093,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "copy_on_select",
         "Selecting text with the mouse copies it to the clipboard.",
     ),
+    (
+        "keyboard",
+        "macos_text_editing",
+        "On macOS, Command-Left Arrow, Command-Right Arrow, Command-Delete, Option-Left Arrow, and Option-Right Arrow move the cursor and delete text in the shell's command line, as in other Mac apps. Set to false to send them to programs as key codes.",
+    ),
 ];
 
 /// 配置文件的模板：每一项都注释掉，写的是默认值。由 [`TEMPLATE`] 和 `Config::default()`
@@ -1136,6 +1163,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
         ("window", "background_blur") => c.window.background_blur.to_string(),
         ("shell", "integration") => c.shell.integration.to_string(),
         ("selection", "copy_on_select") => c.selection.copy_on_select.to_string(),
+        ("keyboard", "macos_text_editing") => c.keyboard.macos_text_editing.to_string(),
         _ => unreachable!("no template value for {section}.{key}"),
     }
 }
@@ -1910,6 +1938,30 @@ mod tests {
             "a bad section keeps it too"
         );
         assert_eq!(parse("[shell]\nintegrate = true\n").problems.len(), 1);
+    }
+
+    /// `[keyboard] macos_text_editing` 默认开；写错类型时报问题、用默认值，重载时保留旧值，
+    /// 整节写错也一样。
+    #[test]
+    fn macos_text_editing_defaults_on_and_falls_back_when_mistyped() {
+        assert!(Config::default().keyboard.macos_text_editing);
+        let off = parse("[keyboard]\nmacos_text_editing = false\n");
+        assert!(!off.config.keyboard.macos_text_editing);
+        assert!(off.problems.is_empty(), "{:?}", off.problems);
+        let bad = parse("[keyboard]\nmacos_text_editing = \"no\"\n");
+        assert!(bad.config.keyboard.macos_text_editing);
+        assert_eq!(bad.problems.len(), 1, "{:?}", bad.problems);
+        assert!(
+            bad.problems[0].contains("keyboard.macos_text_editing"),
+            "{bad:?}"
+        );
+        let mut old = Config::default();
+        old.keyboard.macos_text_editing = false;
+        for text in ["[keyboard]\nmacos_text_editing = 0\n", "keyboard = 1\n"] {
+            let reloaded = parse_text(text, &old, KEEP_PREVIOUS).unwrap();
+            assert!(!reloaded.config.keyboard.macos_text_editing, "{text}");
+        }
+        assert_eq!(parse("[keyboard]\ntext_editing = true\n").problems.len(), 1);
     }
 
     #[test]

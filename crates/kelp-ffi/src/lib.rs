@@ -651,8 +651,7 @@ pub unsafe extern "C" fn kelp_window_key(win: *mut Window, key: *const KelpKey) 
             warn!("kelp_window_key: unknown action {}", key.action);
             return false;
         };
-        // 组字期间的按下交给输入法，不给终端；松开照常（Session 只给发过按下的键发松开）。
-        let to_core = !(key.composing && key.action != abi::ACTION_RELEASE);
+        let to_core = keys::reaches_session(key.action, key.composing);
         a.call_window(id, false, |s, _| {
             s.set_modifiers(input.mods);
             if to_core {

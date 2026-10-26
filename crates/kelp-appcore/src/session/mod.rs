@@ -614,12 +614,12 @@ impl WindowState {
         }
     }
 
-    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。一直给状态图标留着
-    /// 位置：agent 的状态随时会变，图标出现、消失时输入框不挪，也就不会因为"标题挪了位置"
+    /// 就地改名的输入框放在 `tab` 的标题区的哪里。tab 不在了时为 None。标题区不随状态变宽变窄
+    /// （状态图标和 × 共用右边那一格），agent 的状态变了输入框也不挪，不会因为"标题挪了位置"
     /// 被提交。
     fn title_rect(&self, layout: &tabbar::Layout, tab: TabId) -> Option<Rect> {
         let i = self.tabs.iter().position(|t| t == tab)?;
-        layout.tabs.get(i).map(|t| t.title_for(true))
+        layout.tabs.get(i).map(|t| t.title)
     }
 
     /// 正在就地改名的 tab：输入框盖在它的标题上，标题不画。提交了、结果还没回来时也算，免得
@@ -934,6 +934,10 @@ impl CommandState for WindowCommands<'_> {
             .and_then(|win| self.session.active_tab(win))
             .and_then(|tab| self.session.panes.tree(tab))
             .map_or(0, PaneTree::len)
+    }
+
+    fn text_editing_keys(&self) -> bool {
+        self.session.config.keyboard.macos_text_editing
     }
 }
 

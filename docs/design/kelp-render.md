@@ -689,7 +689,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 
   | 状态 | 图元 |
   |---|---|
-  | working | `Icon::Spinner`（3/4 圆弧，8 fps），放在动画区 |
+  | working | `Icon::Spinner`（8 根辐条，每秒 8 步，最亮的一根每步顺时针挪一格，往回第 k 根的不透明度乘 1 − 0.8k/8；shader 按角度只算离像素最近的那一根，2026-10-26），放在动画区 |
   | blocked | `Icon::Dot`，强调色 |
   | done 且未读 | `Icon::Dot`，中性色 |
   | done 已读 | `Icon::Check`，text_dim |
@@ -700,7 +700,7 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
 - 阴影、渐变第一版不做。
 - **IME 预编辑按 pane**：`pane.set_preedit(Option<Preedit>)`；`renderer.ime_cursor_area(&pane) -> Rect`（逻辑像素，已经计入 grid_rect 的偏移和预编辑的宽度），app 直接交给 `Window::set_ime_cursor_area`。
 
-**实现（内部）**：单独一条 UI pipeline，和网格共用 bind group 里的图集。圆角矩形、描边、圆点、圆弧在 fragment shader 里用 SDF 画，边缘抗锯齿。UI 文字按字形缓存，键是字体 id、glyph id 和 1/4 像素的亚像素位置，放进同一张 mask 图集，和网格的 cluster 键互不冲突。绘制顺序：网格 → UI，同一个 render pass，两次 draw。
+**实现（内部）**：单独一条 UI pipeline，和网格共用 bind group 里的图集。圆角矩形、描边、圆点、spinner 的辐条在 fragment shader 里用 SDF 画，边缘抗锯齿。UI 文字按字形缓存，键是字体 id、glyph id 和 1/4 像素的亚像素位置，放进同一张 mask 图集，和网格的 cluster 键互不冲突。绘制顺序：网格 → UI，同一个 render pass，两次 draw。
 
 ### 7.5 主题
 

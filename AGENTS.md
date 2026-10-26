@@ -50,4 +50,9 @@ Kelp 是闭源项目（`UNLICENSED`）。引入别人的代码时：
   - 不能用上游的名字或商标做宣传，比如不能在产品里出现 "Alacritty"。
 - **双许可**的上游（例如 vte 是 Apache-2.0 OR MIT）选 MIT。
 - 新 crate 要写 `publish = false`。**新增依赖**的许可要在 `deny.toml` 的白名单里，用 `cargo deny check licenses` 检查。发布的 app 要附带全部第三方许可的全文（由 cargo-about 生成）。
+- **不写参考来源**（2026-10-26 用户定，为以后开源做准备）：新写的代码注释、设计文档和提交信息，不写"照 Ghostty""参考 X""和 X 一样"这类说明参考来源的话，只写行为本身和理由。下面三种例外：
+  - 移植代码按上面的规定保留的版权声明；
+  - kelp-vt-difftest 里拿 libghostty 当对照的代码；
+  - kelp-import 里导入别的终端配置的功能。
+  docs/research 里比较各家终端时可以写名字。已有的文字开源前统一清理，现在不改。
 - 发布包里的第三方许可用 `scripts/third-party-licenses.sh` 生成：crate 依赖由 cargo-about 收集，**vendor 或移植进来的代码**要在脚本开头的 `vendored` 列表里登记组件名、使用方和许可文件路径。新增这类代码的提交必须同时登记。
