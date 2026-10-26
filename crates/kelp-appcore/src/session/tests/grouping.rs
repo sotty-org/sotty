@@ -342,3 +342,147 @@ fn the_grouped_sidebar_scrolls_to_its_last_row() {
         .fold(f32::MIN, f32::max);
     assert_eq!(bottom, l.area.y + l.area.h, "the last row is fully shown");
 }
+
+/// `n` 个 tab 的离屏窗口，tab 放在 `placement`，按 `by` 分组，画过一帧。
+#[cfg(target_os = "macos")]
+fn window_of(n: usize, placement: TabPlacement, by: GroupBy) -> (Offscreen, Vec<TabId>) {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = placement;
+    let mut h = offscreen(app);
+    let tabs = (0..n)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab)
+        .collect();
+    h.app.set_group_by(by);
+    h.app.render(WIN);
+    (h, tabs)
+}
+
+/// 在第一个 tab 中间按下，拖到第三个 tab 的中间再松开。返回松开前的样子：有没有在拖动排序、
+/// 要画的布局和普通布局一不一样、有没有虚线框、tab 要不要滑。
+#[cfg(target_os = "macos")]
+fn drag_first_onto_third(h: &mut Offscreen) -> [bool; 4] {
+    let w = h.app.windows.view(WIN).unwrap();
+    let l = ws(&h.app).tab_layout(w);
+    let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let ((x, y), to) = (mid(l.tabs[0].tab), mid(l.tabs[2].tab));
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    h.app.pointer_moved(WIN, px(to.0, to.1));
+    h.app.render(WIN);
+    let s = ws(&h.app);
+    let v = s.view.as_ref().unwrap();
+    let seen = [
+        s.dragged_tab().is_some(),
+        s.arranged_tab_layout(v, None) != s.tab_layout(v),
+        s.tab_drop_slot(None).is_some(),
+        s.arrangement(None).reorder.is_some(),
+    ];
+    h.app.mouse_button(WIN, left, false, None);
+    seen
+}
+
+/// 拖动排序在 tab 在上方、侧栏不分组时照旧；分组的侧栏里先不生效（C5 再开）：拖不动，松开不挪。
+#[test]
+#[cfg(target_os = "macos")]
+fn dragging_reorders_tabs_except_in_the_grouped_sidebar() {
+    for (placement, by) in [
+        (TabPlacement::Top, GroupBy::None),
+        (TabPlacement::Top, GroupBy::Status),
+        (TabPlacement::Left, GroupBy::None),
+    ] {
+        let (mut h, t) = window_of(3, placement, by);
+        let seen = drag_first_onto_third(&mut h);
+        assert_eq!(seen, [true; 4], "{placement:?} {by:?}");
+        assert_eq!(h.tabs(WIN), [t[1], t[2], t[0]], "{placement:?} {by:?}");
+    }
+
+    let (mut h, t) = window_of(3, TabPlacement::Left, GroupBy::Status);
+    let seen = drag_first_onto_third(&mut h);
+    assert_eq!(seen, [false; 4], "nothing follows the pointer");
+    assert_eq!(h.tabs(WIN), t, "released in place");
+}
+
+/// 分组的侧栏里拖出窗口照旧；系统拖动经过侧栏时不让位、不收，拖出去的 tab 画淡留在原位，不
+/// 自动滚动。不分组的侧栏照常收、照常滚。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_grouped_sidebar_takes_no_drops() {
+    for by in [GroupBy::None, GroupBy::Status] {
+        // 放不下，侧栏滚得动。
+        let (mut h, t) = window_of(12, TabPlacement::Left, by);
+        h.app.tab_select(WIN, t[0]);
+        h.app.render(WIN);
+        let w = h.app.windows.view(WIN).unwrap();
+        let l = ws(&h.app).tab_layout(w);
+        let (x, y) = (l.tabs[0].tab.x + 10.0, l.tabs[0].tab.y + 10.0);
+        let left = Some(kelp_core::MouseButton::Left);
+        h.app.pointer_moved(WIN, px(x, y));
+        h.app.mouse_button(WIN, left, true, None);
+        h.app.pointer_moved(WIN, px(x, y + 10.0));
+        let out = l.bar.x + l.bar.w + crate::tabdrag::TEAR + 1.0;
+        h.app.pointer_moved(WIN, px(out, y + 10.0));
+        assert!(h.app.system_drag.is_some(), "{by:?}: torn off");
+        assert_eq!(h.app.torn_tab(ws(&h.app)), Some(0));
+
+        let over = h.app.drop_hover(WIN, px(x, y + 10.0), DropKind::Tab);
+        let opening = ws(&h.app).opening(Some(0), Some(0));
+        let bottom = (l.area.x + 10.0, l.area.y + l.area.h - 1.0);
+        h.app.drop_hover(WIN, px(bottom.0, bottom.1), DropKind::Tab);
+        let scrolling = ws(&h.app).edge_scroll.is_some();
+        if by == GroupBy::None {
+            assert!(matches!(over, Some(DropAt::Slot(_))), "{over:?}");
+            assert_eq!(opening.out, Some(0));
+            assert!(scrolling);
+        } else {
+            assert_eq!(over, None);
+            assert_eq!((opening.out, opening.gap), (None, None));
+            assert!(!scrolling);
+        }
+        h.app.drag_end(WIN);
+        assert_eq!(h.tabs(WIN), t);
+    }
+}
+
+/// 读回来的 chrome 层（tab 栏、侧栏）的像素。窗口的 surface 读不回像素，换成同样大小的离屏
+/// 渲染器再画。
+#[cfg(target_os = "macos")]
+fn chrome_pixels(h: &mut Offscreen) -> Vec<u8> {
+    let w = h.app.windows.view_mut(WIN).unwrap();
+    if w.renderer.read_offscreen_of(Layer::Chrome).is_none() {
+        let mut off = kelp_render::Renderer::new_offscreen(
+            w.gpu_ctx.clone(),
+            (800, 500),
+            2.0,
+            crate::setup::render_config(&h.app.config),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        off.add_chrome_layer().unwrap();
+        w.renderer = off;
+    }
+    let w = h.app.windows.view_mut(WIN).unwrap();
+    w.chrome_drawn = None;
+    h.app.redraw(WIN);
+    h.app.render(WIN);
+    let r = &h.app.windows.view(WIN).unwrap().renderer;
+    r.read_offscreen_of(Layer::Chrome).unwrap().2
+}
+
+/// 分组只改分了组的侧栏：tab 在上方时换分组方式逐像素不变；侧栏分组再取消，回到原来的像素。
+#[test]
+#[cfg(target_os = "macos")]
+fn grouping_leaves_the_top_bar_and_the_plain_sidebar_alone() {
+    let (mut h, _) = window_of(3, TabPlacement::Top, GroupBy::None);
+    let plain = chrome_pixels(&mut h);
+    h.app.set_group_by(GroupBy::Status);
+    assert!(chrome_pixels(&mut h) == plain, "the top bar changed");
+
+    let (mut h, _) = window_of(3, TabPlacement::Left, GroupBy::None);
+    let plain = chrome_pixels(&mut h);
+    h.app.set_group_by(GroupBy::Status);
+    assert!(chrome_pixels(&mut h) != plain, "grouped rows look the same");
+    h.app.set_group_by(GroupBy::None);
+    assert!(chrome_pixels(&mut h) == plain, "the plain sidebar changed");
+}

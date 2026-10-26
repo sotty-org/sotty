@@ -127,6 +127,10 @@ impl Session {
     fn drop_at(&self, win: WindowId, at: (f32, f32), item: Dragged) -> Option<(DropAt, DropMark)> {
         let ws = self.windows.get(win)?;
         let w = ws.view.as_ref()?;
+        // 分组的侧栏不收（[`WindowState::grouped`]）。
+        if ws.grouped() && chrome::contains(w.chrome.tab_strip, at.0, at.1) {
+            return None;
+        }
         // 有空位时的排法：格子数不随空位的位置变（[`crate::tabdrag::gap_at`]）。
         let opening = ws.opening(self.torn_tab(ws), Some(0));
         let slotted = ws.slotted_layout(w, opening);
@@ -605,13 +609,17 @@ impl Session {
         } else {
             ws.opening(torn, Some(0)).slots()
         };
+        // 分组的侧栏里拖不动、不收（[`WindowState::grouped`]），不用滚。
+        let grouped = ws.grouped();
         let tabs = &ws.tabs;
         let Some(w) = ws.view.as_mut() else {
             return;
         };
         let scroll = tab_scroll(w, tabs);
         let layout = tabbar::layout_for(&w.chrome, slots, scroll);
-        let speed = at.map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
+        let speed = at
+            .filter(|_| !grouped)
+            .map_or(0.0, |(x, y)| crate::tabdrag::edge_speed(&layout, x, y));
         if speed == 0.0 {
             ws.edge_scroll = None;
             return;
