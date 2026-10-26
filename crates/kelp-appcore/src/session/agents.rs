@@ -179,7 +179,11 @@ impl Session {
         let Some(state) =
             ipc::report_state(&report.state, report.kind.as_deref(), report.msg.as_deref())
         else {
-            debug!("ignored agent.report with unknown state {:?}", report.state);
+            // state 是 `kelp agent report --state` 原样给的，可能是任何文字：只给字节数。
+            debug!(
+                "ignored agent.report with an unknown state of {} bytes",
+                report.state.len()
+            );
             return;
         };
         if let Some(pane) = self.panes.get_mut(id) {

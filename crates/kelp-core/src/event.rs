@@ -84,7 +84,8 @@ pub enum StatusChange {
     Cleared,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Debug 手写，见下面。
+#[derive(Clone, PartialEq, Eq)]
 pub enum TermEvent {
     /// 有新内容需要重画。宿主自行合并，不必每个都 request_redraw。
     Damage,
@@ -122,6 +123,48 @@ pub enum TermEvent {
     MouseModeChanged,
 }
 
+// 标题、目录、通知、剪贴板是程序写的，可能带路径、命令行、密码：只给字节数。每种都列出来，
+// 加了带文字的事件，这里不改就编译不过。
+impl std::fmt::Debug for TermEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Damage => f.write_str("Damage"),
+            Self::Title(text) => write!(f, "Title(<{} bytes>)", text.len()),
+            Self::IconTitle(text) => write!(f, "IconTitle(<{} bytes>)", text.len()),
+            Self::Bell => f.write_str("Bell"),
+            Self::Cwd(path) => write!(f, "Cwd(<{} bytes>)", path.len()),
+            Self::ProgramStatus(change) => f.debug_tuple("ProgramStatus").field(change).finish(),
+            Self::Progress(state) => f.debug_tuple("Progress").field(state).finish(),
+            Self::Notify {
+                title,
+                body,
+                source,
+            } => f
+                .debug_struct("Notify")
+                .field("title_bytes", &title.as_ref().map(String::len))
+                .field("body_bytes", &body.len())
+                .field("source", source)
+                .finish(),
+            Self::ClipboardStore { kind, data } => f
+                .debug_struct("ClipboardStore")
+                .field("kind", kind)
+                .field("bytes", &data.len())
+                .finish(),
+            Self::ClipboardLoad { kind } => {
+                f.debug_struct("ClipboardLoad").field("kind", kind).finish()
+            }
+            Self::PromptStart => f.write_str("PromptStart"),
+            Self::CommandStart => f.write_str("CommandStart"),
+            Self::CommandFinished { exit_code } => f
+                .debug_struct("CommandFinished")
+                .field("exit_code", exit_code)
+                .finish(),
+            Self::CursorShapeChanged => f.write_str("CursorShapeChanged"),
+            Self::MouseModeChanged => f.write_str("MouseModeChanged"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +188,49 @@ mod tests {
         assert!(shown.contains("msg_bytes: Some(35)"), "{shown}");
         for kept in ["task/3", "Blocked", "Permission", "Some(40)", "claude-code"] {
             assert!(shown.contains(kept), "{kept} missing: {shown}");
+        }
+    }
+
+    #[test]
+    fn term_event_debug_leaves_out_the_text() {
+        let raw = "ssh me@secret-host ~/private";
+        let n = raw.len();
+        let cases = [
+            (TermEvent::Title(raw.into()), format!("Title(<{n} bytes>)")),
+            (
+                TermEvent::IconTitle(raw.into()),
+                format!("IconTitle(<{n} bytes>)"),
+            ),
+            (TermEvent::Cwd(raw.into()), format!("Cwd(<{n} bytes>)")),
+            (
+                TermEvent::Notify {
+                    title: Some(raw.into()),
+                    body: raw.into(),
+                    source: NotifySource::Osc9,
+                },
+                format!("Notify {{ title_bytes: Some({n}), body_bytes: {n}, source: Osc9 }}"),
+            ),
+            (
+                TermEvent::ClipboardStore {
+                    kind: ClipboardKind::Clipboard,
+                    data: raw.as_bytes().to_vec(),
+                },
+                format!("ClipboardStore {{ kind: Clipboard, bytes: {n} }}"),
+            ),
+            (
+                TermEvent::CommandFinished { exit_code: Some(2) },
+                "CommandFinished { exit_code: Some(2) }".to_owned(),
+            ),
+            (
+                TermEvent::Progress(ProgressState::Set(30)),
+                "Progress(Set(30))".to_owned(),
+            ),
+            (TermEvent::Bell, "Bell".to_owned()),
+        ];
+        for (event, want) in cases {
+            let shown = format!("{event:?}");
+            assert!(!shown.contains("secret"), "{shown}");
+            assert_eq!(shown, want);
         }
     }
 }
