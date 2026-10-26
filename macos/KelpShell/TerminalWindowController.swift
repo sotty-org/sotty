@@ -167,12 +167,16 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     /// 释放 Rust 的窗口，再关掉 NSWindow。返回后 Rust 不会再发带这个窗口的效果。closing 是 false
     /// 时（退出）NSWindow 不关，delegate 留着，AppKit 还能来要恢复数据：释放前先取一份，最后一次
-    /// RESTORABLE_CHANGED 以后 AppKit 还没来编码的话，交的也是最新的。
+    /// RESTORABLE_CHANGED 以后 AppKit 还没来编码的话，交的也是最新的。取不到（关掉最后一个窗口引起
+    /// 的退出：Rust 先关了它所有的 tab，再发 QUIT）时这个窗口不再可恢复，下次启动不建回来。
     func detach(closing: Bool = true) {
         frameLink?.invalidate()
         frameLink = nil
         if let handle {
-            if !closing { lastRestorableState = Self.restorableState(handle) }
+            if !closing {
+                lastRestorableState = Self.restorableState(handle)
+                if lastRestorableState == nil { window.isRestorable = false }
+            }
             self.handle = nil
             kelp_window_free(handle)
         }

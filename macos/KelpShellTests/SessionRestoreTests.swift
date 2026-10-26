@@ -193,6 +193,81 @@ extension RuntimeTests {
         try assertHistoryIsOurs()
     }
 
+    /// 接真库：一个窗口，tab 里是真的 zsh，等到提示符。runtime.terminate 换成记录的，返回记没记到。
+    /// 收尾的闭包再 shutdown 一次（中途失败时 runtime 还开着；已经 shutdown 过时什么也不做）。
+    func startQuittable() throws -> (Runtime, TerminalWindowController, () -> Bool, () -> Void) {
+        let savedLink = TerminalWindowController.usesDisplayLink
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        let (runtime, controller) = try open()
+        var quit = false
+        runtime.terminate = { quit = true }
+        controller.pushGeometry()
+        runtime.start()
+        XCTAssertTrue(waitForLine(controller, Self.prompt, seconds: 15), "no prompt on screen")
+        return (runtime, controller, { quit }, {
+            runtime.shutdown()
+            restore()
+            TerminalWindowController.usesDisplayLink = savedLink
+        })
+    }
+
+    /// 关掉最后一个窗口（红按钮；没有在跑的任务，不问）引起的退出：Rust 先关了它的 tab 再发 QUIT，
+    /// 退出时取不到数据，这个窗口不再可恢复，编码什么也不存。
+    func testClosingTheLastWindowIsNotRestored() throws {
+        let (runtime, controller, quit, cleanUp) = try startQuittable()
+        defer { cleanUp() }
+        XCTAssertNotNil(try encode(controller), "a window with a tab has state")
+
+        XCTAssertFalse(controller.windowShouldClose(controller.window))
+        waitUntil("QUIT", quit(), tick: { runtime.tick() }) { $0 }
+        let released = runtime.shutdown(keepingWindows: true)
+
+        XCTAssertTrue(released.contains { $0 === controller })
+        XCTAssertFalse(controller.window.isRestorable)
+        XCTAssertNil(try encode(controller), "nothing to bring back")
+        for window in released {
+            window.window.delegate = nil
+            window.window.close()
+        }
+        try assertHistoryIsOurs()
+    }
+
+    /// Quit 命令（⌘Q）引起的退出：tab 都还在，窗口照常可恢复，编码存的是退出前取的那份。
+    func testQuittingKeepsTheWindowRestorable() throws {
+        let (runtime, controller, quit, cleanUp) = try startQuittable()
+        defer { cleanUp() }
+        let keyWindow = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { controller.window }
+        defer { MenuKeys.keyWindow = keyWindow }
+
+        // Quit 在应用菜单里，菜单标题由 Swift 拼上 app 的名字，spec 里单独一项。
+        runtime.perform(try XCTUnwrap(runtime.menuSpec()).quit.id, isRepeat: false)
+        waitUntil("QUIT", quit(), tick: { runtime.tick() }) { $0 }
+        let released = runtime.shutdown(keepingWindows: true)
+
+        XCTAssertTrue(controller.window.isRestorable)
+        XCTAssertNotNil(controller.lastRestorableState)
+        XCTAssertEqual(try encode(controller), controller.lastRestorableState)
+        for window in released {
+            window.window.delegate = nil
+            window.window.close()
+        }
+        try assertHistoryIsOurs()
+    }
+
+    /// [window] restore = "never"：终端窗口一开始就不可恢复。
+    func testNeverMakesWindowsUnrestorable() throws {
+        let config = dir.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        try "[window]\nrestore = \"never\"\n".write(
+            to: config.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        XCTAssertEqual(runtime.restoreMode, .never)
+        XCTAssertFalse(controller.window.isRestorable)
+    }
+
     /// 系统交回来的窗口：建一个可恢复的窗口，存下的字节原样交给 Rust；没有字节时不交。
     func testRestoringAWindowHandsTheBytesToRust() throws {
         let (runtime, _) = try open()
