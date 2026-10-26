@@ -37,18 +37,29 @@ if [ "$action" = install ] && [ "$profile" = debug ]; then
     echo "$0: --install needs a release build" >&2
     exit 2
 fi
-# 装到哪里，和装在那里的 Kelp 是不是正在运行：按可执行文件的完整路径找进程，只看不动它。
+# 装到哪里，和装在那里的 Kelp 是不是正在运行：只看不动它。
 install_dir=${KELP_INSTALL_DIR:-/Applications}
 case $install_dir in
     /*) ;;
     *) install_dir="$PWD/$install_dir" ;;
 esac
 installed="$install_dir/Kelp.app"
+# 比的是文件（-ef 比 inode），不是路径字符串：经 /tmp 和 /private/tmp、符号链接、多余的 / 启动的都认得出。
+# ps 给的是相对路径（在可执行文件所在目录里用 ./Kelp 启动）时，按那个进程的 cwd 补全；这要跑 lsof，
+# 所以只对名字是 Kelp 的这么做。
 refuse_if_running() {
-    local exe="$installed/Contents/MacOS/Kelp" pids
-    pids=$(ps -axo pid=,comm= | awk -v exe="$exe" '{ pid = $1; sub(/^ *[0-9]+ /, ""); if ($0 == exe) print pid }')
-    [ -z "$pids" ] && return
-    echo "$0: $installed is running (pid $(echo $pids)); quit it and run again" >&2
+    local exe="$installed/Contents/MacOS/Kelp" pid comm cwd running=
+    [ -e "$exe" ] || return 0
+    while read -r pid comm; do
+        if [ "${comm#/}" = "$comm" ]; then
+            [ "${comm##*/}" = Kelp ] || continue
+            cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p') || true
+            comm="$cwd/$comm"
+        fi
+        if [ "$comm" -ef "$exe" ]; then running="$running $pid"; fi
+    done < <(ps -axo pid=,comm=)
+    [ -z "$running" ] && return 0
+    echo "$0: $installed is running (pid$running); quit it and run again" >&2
     exit 1
 }
 [ "$action" != install ] || refuse_if_running
@@ -148,12 +159,26 @@ check_signature() {
         "$app/Contents/MacOS/kelp-cli"
 }
 # 装：先拷到目标目录里的临时目录，校验签名，再把旧的挪开、新的挪进去；哪一步失败旧的都还在。
+# 退出时（包括中途失败、Ctrl-C、kill）由 finish_install 收尾：旧的已经挪开、新的没挪进去时先挪回来；
+# 挪不回来就留着临时目录，告诉用户旧的在哪里，不删。
 stage=
+finish_install() {
+    [ -n "$stage" ] || return 0
+    if [ -e "$stage/old.app" ] && [ ! -e "$installed" ]; then
+        if ! mv "$stage/old.app" "$installed"; then
+            echo "$0: the previous Kelp.app is at $stage/old.app; move it back to $installed" >&2
+            return 0
+        fi
+    fi
+    rm -rf "$stage"
+}
 install_app() {
     local built="$target/xcode/$config/Kelp.app"
     mkdir -p "$install_dir"
+    trap 'finish_install; rm -f "$log"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     stage=$(mktemp -d "$install_dir/.Kelp.app.XXXXXX")
-    trap 'rm -rf ${stage:+"$stage"}; rm -f "$log"' EXIT
     ditto "$built" "$stage/Kelp.app"
     codesign --verify --deep --strict "$stage/Kelp.app"
     # 编的时候可能有人打开了它。
@@ -162,11 +187,11 @@ install_app() {
         mv "$installed" "$stage/old.app"
     fi
     if ! mv "$stage/Kelp.app" "$installed"; then
-        [ ! -e "$stage/old.app" ] || mv "$stage/old.app" "$installed"
         echo "$0: could not move the new Kelp.app into $install_dir" >&2
         exit 1
     fi
-    rm -rf "$stage"
+    finish_install
+    stage=
     # Finder 和 Dock 按修改时间刷新图标缓存。
     touch "$installed"
     echo "installed $installed ($version)"

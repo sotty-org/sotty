@@ -1047,7 +1047,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
   - 【推断】用证书签时，requirement 是 bundle id 加证书。只要还是同一个 bundle id、同一张证书，重编以后照样对得上。
 - **两个脚本**：都认环境变量 `KELP_SIGN_IDENTITY`，值是钥匙串里证书的名字或 SHA-1。
   - `scripts/package-macos.sh`：设了就用它签 kelp-cli、KelpShell.framework 和整个包。kelp-cli 的标识照旧是 `com.hjdmlabs.kelp.cli`。不设或设成 `-` 时是 ad-hoc，和以前一样。
-  - `scripts/macos-dev.sh release`：设了就给 xcodebuild 传 `CODE_SIGN_IDENTITY`，产物是 `target/xcode/Release/Kelp.app`。debug 不认这个变量：debug 的 bundle id 是 `com.hjdmlabs.kelp.debug`，权限本来就和 release 分开。
+  - `scripts/macos-dev.sh release`：设了就给 xcodebuild 传 `CODE_SIGN_IDENTITY`，产物是 `target/xcode/Release/Kelp.app`。不设时还是 ad-hoc，只有一处和以前不同，是有意改的：Run Script 签 kelp-cli 时也带上了 `--identifier com.hjdmlabs.kelp.cli`，以前的标识由文件名加二进制的 UUID 拼成，每次重编都变。debug 不认这个变量：debug 的 bundle id 是 `com.hjdmlabs.kelp.debug`，权限本来就和 release 分开。
   - 签完都跑 `scripts/check-signature.sh`：
     - 每个签过名的部分，designated requirement 都不能是 cdhash 形式，否则报错退出；
     - 打印证书的 SHA-1，每次打包比一下，确认用的是同一张证书。
