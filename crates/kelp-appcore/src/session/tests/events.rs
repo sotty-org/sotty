@@ -2135,6 +2135,56 @@ fn a_zoomed_pane_shows_only_the_buttons() {
     assert_eq!(tooltips(&mut h.app), [Some("Exit Zoom".to_owned())]);
 }
 
+/// 放大着：指针不在顶边附近时还原那一格也一直画；靠近时展开成整套，离开后缩回那一格。只是按着
+/// 鼠标照画，拖选区时不画。点它还原，还原以后不靠近就什么都不画。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_zoomed_pane_keeps_its_exit_zoom_cell() {
+    let (mut h, _, b, _, rb) = stacked_panes();
+    let drawn = |h: &mut Offscreen| {
+        h.app.render(WIN);
+        let shown = h.app.windows.view(WIN).unwrap().handle_drawn;
+        shown.map(|s| (s.pane, s.near))
+    };
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 40.0));
+    assert_eq!(drawn(&mut h), None, "not zoomed");
+
+    h.app.perform(WIN, Action::ZoomPane);
+    let full = h.app.active_layout(WIN).rect_of(b.pane).unwrap();
+    let (mid_x, mid_y) = (full.x + full.w / 2.0, full.y + full.h / 2.0);
+    h.app.pointer_moved(WIN, px(mid_x, mid_y));
+    assert_eq!(drawn(&mut h), Some((full, false)), "away from the edge");
+    h.app.pointer_moved(WIN, px(mid_x, full.y + 12.0));
+    assert_eq!(drawn(&mut h), Some((full, true)), "near the edge");
+    h.app.pointer_moved(WIN, px(mid_x, mid_y));
+    assert_eq!(drawn(&mut h), Some((full, false)), "shrinks back");
+    // 静止的一格：画完以后不再要帧。
+    let mut wanted = Vec::new();
+    h.app.take_frames_wanted(&mut wanted);
+    wanted.clear();
+    h.app.render(WIN);
+    h.app.tick(Instant::now());
+    h.app.take_frames_wanted(&mut wanted);
+    assert!(wanted.is_empty(), "{wanted:?}");
+
+    h.app.mouse_button(WIN, left, true, Some(1));
+    assert_eq!(drawn(&mut h), Some((full, false)), "a press alone");
+    h.app.pointer_moved(WIN, px(mid_x + 80.0, mid_y + 40.0));
+    assert!(ws_mut(&mut h.app).mouse.selecting());
+    assert_eq!(drawn(&mut h), None, "while selecting");
+    h.app.mouse_button(WIN, left, false, Some(1));
+    assert_eq!(drawn(&mut h), Some((full, false)));
+    ws_mut(&mut h.app).scrollbar.drag = Some(0.0);
+    assert_eq!(drawn(&mut h), None, "while dragging the scrollbar");
+    ws_mut(&mut h.app).scrollbar.drag = None;
+
+    click_button(&mut h, full, Part::Zoom);
+    assert!(!h.app.panes.tree(b.tab).unwrap().zoomed(), "restored");
+    h.app.pointer_moved(WIN, px(rb.x + rb.w / 2.0, rb.y + 40.0));
+    assert_eq!(drawn(&mut h), None);
+}
+
 /// 在三个点上按下：记下按下的 pane（拖的手势在 dragdrop 的测试里），还不发 BEGIN_PANE_DRAG；不开始
 /// 选区、不切焦点。在分隔线上（控件显示着，但不在命中区里）按下照常拖分隔线。
 #[test]

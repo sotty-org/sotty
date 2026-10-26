@@ -458,6 +458,7 @@ impl Session {
             None => return,
         };
         let drag = self.system_drag.take();
+        self.redraw_zoomed();
         self.sync_thumbnail();
         if let Some(ws) = self.windows.get_mut(win) {
             ws.tab_drag = None;
@@ -507,6 +508,17 @@ impl Session {
             reselect: false,
             started: Instant::now(),
         });
+        self.redraw_zoomed();
+    }
+
+    /// 放大着常驻的还原那一格在系统拖动期间不画（[`Session::zoom_badge`]）：拖动开始、结束时给每个
+    /// 放大着的窗口要一帧，不只是源窗口和有落点提示的窗口，那一格才会跟着藏起、回来。
+    fn redraw_zoomed(&self) {
+        for id in self.windows.ids() {
+            if self.active_zoomed(id) {
+                self.redraw(id);
+            }
+        }
     }
 
     /// 所有窗口的提示和自动滚动。

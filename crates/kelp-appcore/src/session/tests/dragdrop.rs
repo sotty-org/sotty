@@ -540,14 +540,31 @@ fn a_tab_dropped_on_a_pane_joins_its_tab() {
     assert_eq!(drawn(&h.app), None, "the preview is gone");
 }
 
-/// 活动 tab 放大着时 pane 上不收（N1），tab 条上照收。
+/// 活动 tab 放大着时 pane 上不收（N1），tab 条上照收。拖动会话开着时放大着常驻的还原那一格不画。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_zoomed_tab_takes_drops_only_on_its_strip() {
     let (mut h, _, b) = two_windows(1, 2);
     split_fake_to(&mut h.app, b[1], "exec sleep 30", SplitDir::Right);
     h.app.panes.tree_mut(b[1]).unwrap().toggle_zoom();
+    let badge = |h: &mut Offscreen| {
+        h.app.render(WIN2);
+        h.app.windows.view(WIN2).unwrap().handle_drawn.is_some()
+    };
+    assert!(badge(&mut h));
+    let wanted = |h: &mut Offscreen| {
+        let mut v = Vec::new();
+        h.app.tick(Instant::now());
+        h.app.take_frames_wanted(&mut v);
+        v
+    };
+    wanted(&mut h);
     tear(&mut h, WIN, 0);
+    assert!(
+        wanted(&mut h).contains(&WIN2),
+        "the other window hides its cell"
+    );
+    assert!(!badge(&mut h), "hidden during a drag session");
     let grid = center(h.app.windows.view(WIN2).unwrap().chrome.grid);
     assert_eq!(
         h.app.drop_hover(WIN2, px(grid.0, grid.1), DropKind::Tab),
@@ -559,6 +576,16 @@ fn a_zoomed_tab_takes_drops_only_on_its_strip() {
         h.app.drop_hover(WIN2, px(x, y), DropKind::Tab),
         Some(Slot(0))
     );
+    // 在 B 的 tab 条上停过又移开，再在 A 结束拖动：B 空闲着也自己要一帧，那一格回来。
+    h.app.drop_exit(WIN2);
+    assert!(!badge(&mut h));
+    wanted(&mut h);
+    h.app.drag_end(WIN);
+    assert!(
+        wanted(&mut h).contains(&WIN2),
+        "the cell comes back by itself"
+    );
+    assert!(badge(&mut h));
 }
 
 /// 分完放不下的边不算：并排两个 pane 的 tab 分不进窄窗口的左右两边（分完以后最小尺寸加起来超过

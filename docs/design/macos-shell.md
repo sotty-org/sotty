@@ -1542,6 +1542,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 在三个点上单击、双击：什么也不发生（三个点只管拖）。
     - 只有一个 pane 的 tab：顶边什么都不出现。
   - 放大和还原：点一个不是焦点的 pane 的放大按钮：放大的是被点的那个，焦点也切过去。放大以后三个点不见了，只剩两个按钮，放大图标换成还原，tooltip 变成 "Exit Zoom"。点还原：回到原来的布局。在放大按钮上按下、移开再松手：什么也不发生；按着按钮时两个按钮不消失。
+  - 放大着常驻的还原那一格：放大一个 pane 以后，把指针移到终端区中间（离顶边远）：右上角还留着一个一格宽的小胶囊，里面是还原图标。指针移回顶边附近：胶囊往右展开，多出关闭，还原图标不挪位置；再移开：缩回一格。在终端区单击：这一格不闪；按住拖选文字：拖的时候它不见，松手后回来。点它：还原，之后指针离开顶边就什么都不显示。请看样子：常驻时会不会挡字、太显眼或者看不出来。
   - 关闭：点一个不是焦点的 pane 的关闭按钮：关掉的是被点的那个，别的 pane 不动。在一个 pane 里跑 `sleep 600`，点它的关闭按钮：先问 "Close pane?"，选 Cancel 不关，选 Close 关掉。
   - 右键菜单：在一个不是焦点的 pane 的终端区右键，菜单是 Copy、Paste、Select All、分隔线、Split Right、Split Down、Move Pane to New Tab；有链接时最前面多出 Open Link、Copy Link 和一条分隔线。选 Split Right：被右键点的 pane 往右分出一个新 pane；选 Split Down：往下分；选 Move Pane to New Tab：被点的 pane 成为新 tab。
   - pane 的拖动（ABI 21 起都走系统的拖动会话）：⌘D 分屏两次，得到三个 pane。按住一个 pane 的三个点拖过约 4 pt：马上出现系统的拖动图像（这个 pane 的缩略图；刚开始可能是标题图，很快换成缩略图）。
