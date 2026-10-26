@@ -1511,9 +1511,11 @@ fn draw_tab(
             },
         );
     }
+    // 画在 tab 自己的最右一列：画在 t 外面会被上面的 clip 裁掉。底色左右各缩进 2 pt，这一列
+    // 落在两个 tab 之间的空隙里。
     if look.separator {
         ui.hairline(
-            Rect::new(t.x + t.w, t.y + 10.0, 1.0, t.h - 20.0),
+            Rect::new(t.x + t.w - 1.0, t.y + 10.0, 1.0, t.h - 20.0),
             colors.separator,
         );
     }
@@ -2945,7 +2947,7 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
-            tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
+            tabs: vec![item("~/src/kelp"), item("claude"), item("build"), item("logs")],
             active: 1,
             hovered: None,
             dragging: None,
@@ -3017,6 +3019,13 @@ mod tests {
         }
         // 侧栏和网格之间的分隔线
         assert_eq!(at(l.border.x + 0.25, 150.0), colors.separator);
+        // 竖排的 tab 之间不画竖线：第 2、3 行都不活动，第 2 行最右一列仍是栏的底色。
+        let t = l.tabs[2].tab;
+        assert_eq!(
+            at(t.x + t.w - 0.75, t.y + t.h / 2.0),
+            colors.tab_bar_bg,
+            "a separator in the sidebar"
+        );
     }
 
     /// 离屏画一次 tab 栏（不开窗口），检查活动 tab 的底色、栏的底色，以及状态图标真的画出来了。
@@ -3152,6 +3161,25 @@ mod tests {
         assert!(inked(t.title) > 10, "long title not drawn");
         let end = Rect::new(t.slot.x - GAP - 12.0, t.slot.y, 12.0, t.slot.h);
         assert!(inked(end) > 10, "the title stops short of the slot");
+        // 两个都不活动的 tab 之间有分隔线，画在左边那个 tab 的最右一列里；活动 tab 右边不画。
+        let edge = |i: usize| {
+            let t = l.tabs[i].tab;
+            Rect::new(t.x + t.w - 1.0, t.y + 12.0, 1.0, t.h - 24.0)
+        };
+        assert!(
+            tinted(edge(1), colors.separator),
+            "no separator between two inactive tabs"
+        );
+        assert!(
+            !tinted(edge(0), colors.separator),
+            "a separator after the active tab"
+        );
+        let last = l.tabs[6].tab;
+        assert!(last.x + last.w <= l.area.x + l.area.w, "the last tab is cut off");
+        assert!(
+            !tinted(edge(6), colors.separator),
+            "a separator after the last tab"
+        );
         assert!(
             !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
@@ -4082,6 +4110,18 @@ mod tests {
                 let i = ((y * pw + x) * 4) as usize;
                 Rgba::rgb(buf[i], buf[i + 1], buf[i + 2])
             };
+            // 拖动时不画分隔线：第 2、3 个都不活动，第 2 个最右一列没有被拖的 tab 盖住。
+            let t2 = arranged.tabs[2].tab;
+            let dragged = arranged.tabs[1].tab;
+            // hairline 是一个物理像素宽，落在最右一列 pt 的左半边。
+            let edge = t2.x + t2.w - 1.0;
+            assert!(edge < dragged.x || edge > dragged.x + dragged.w, "{t2:?} {dragged:?}");
+            let col = (edge * scale) as u32;
+            let mut rows = ((t2.y + 12.0) * scale) as u32..((t2.y + t2.h - 12.0) * scale) as u32;
+            assert!(
+                rows.all(|y| px(&plain, col, y) != colors.separator),
+                "a separator while dragging"
+            );
             // 框画在 tab 底色的矩形上（逻辑 pt → 物理像素）。
             let bg = tab_background(&l, slot);
             let (x0, y0) = ((bg.x * scale) as u32, (bg.y * scale) as u32);
