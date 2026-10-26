@@ -301,6 +301,7 @@ impl Session {
     pub fn pointer_moved(&mut self, win: WindowId, pos: (f64, f64)) {
         if self.is_window(win) {
             self.hover(win, pos);
+            self.thaw_groups(win);
         }
     }
 
@@ -326,6 +327,7 @@ impl Session {
         {
             self.redraw(win);
         }
+        self.thaw_groups(win);
     }
 
     pub fn scroll_wheel(&mut self, win: WindowId, delta: crate::mouse::ScrollDelta) {
@@ -375,6 +377,7 @@ impl Session {
                 }
             }
         }
+        self.thaw_groups(win);
     }
 
     /// 窗口尺寸变了（物理像素）。进出全屏也会来一次，前端在这之前推好标题栏几何。

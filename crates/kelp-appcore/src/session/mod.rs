@@ -378,6 +378,10 @@ struct View {
     /// tab 在上方分组时各组标签的宽度（[`tabbar::label_width`]），和 `groups` 一起在画帧前刷新；
     /// 侧栏和不分组时是空的。
     group_labels: Vec<f32>,
+    /// 冻结着的组成员（[`Session::sidebar_groups`]，`docs/design/sidebar-groups.md` §15）：按状态
+    /// 分组、tab 在上方、指针停在 tab 条上或正在拖 tab 时，每个 tab 留在冻结时所在的组。不冻结时
+    /// 为 None。
+    held_groups: Option<HashMap<TabId, crate::groups::GroupKey>>,
     /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
     collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了

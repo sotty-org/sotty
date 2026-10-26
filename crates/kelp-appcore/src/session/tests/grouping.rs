@@ -2209,3 +2209,240 @@ fn the_grouped_top_bar_takes_drops() {
     h.app.drag_end(WIN);
     assert_eq!(h.tabs(WIN), t);
 }
+
+/// 按状态分组、tab 在上方、宽到右边留空白的窗口，三个空闲的 tab。指针停在加号右边的空白上
+/// （不在哪个 tab 或按钮上，进出它不换悬停，不会因此重画），t0 开始干活：组冻结着，不换。
+/// 返回空白处的位置。
+#[cfg(target_os = "macos")]
+fn held_top_bar() -> (Offscreen, Vec<TabId>, (f32, f32)) {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Top;
+    let mut h = offscreen_at(app, (2400, 500), 2.0);
+    let t: Vec<TabId> = (0..3)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab)
+        .collect();
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let idle = (l.plus.x + l.plus.w + 20.0, l.bar.y + l.bar.h / 2.0);
+    assert_eq!(h.app.tab_bar_hit(WIN, px(idle.0, idle.1)), None);
+    h.app.pointer_moved(WIN, px(idle.0, idle.1));
+    let p0 = h.app.panes.focused_id(t[0]).unwrap();
+    report(&mut h.app, p0, AgentState::Working);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Other, &t)])
+    );
+    (h, t, idle)
+}
+
+/// 按状态分组、tab 在上方时，指针停在 tab 条上不换组（§15）：状态图标照常换，新开的 tab 马上
+/// 进它的组、之后也不换，键盘按冻结的顺序走。指针离开 tab 条就重画，按新的状态重排，滑过去。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_top_bar_holds_groups_under_the_pointer() {
+    use kelp_agents::AgentState;
+    let (mut h, t, idle) = held_top_bar();
+    let model = h.app.tab_bar_model(ws(&h.app));
+    assert_eq!(model.tabs[0].status, Some(TabStatus::Working), "the icon");
+    assert!(!ws(&h.app).tab_slide.moving());
+
+    let t3 = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    report(&mut h.app, t3.pane, AgentState::Working);
+    h.app.render(WIN);
+    let t3 = t3.tab;
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![group(GroupKey::Other, &[t[0], t[1], t[2], t3])]),
+        "a new tab joins its group at once and stays"
+    );
+    assert_eq!(ws(&h.app).seen_tabs(), Some(vec![t[0], t[1], t[2], t3]));
+
+    h.app.take_frames_wanted(&mut Vec::new());
+    // 网格中间：离 pane 的上沿远，抓手不出来，不会因此重画。
+    h.app.pointer_moved(WIN, px(idle.0, 200.0));
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert_eq!(frames, [WIN], "leaving the bar asks for a frame");
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0], t3]),
+            group(GroupKey::Other, &[t[1], t[2]]),
+        ])
+    );
+    assert!(
+        ws(&h.app).tab_slide.moving(),
+        "t0 and t3 slide into Working"
+    );
+}
+
+/// 冻结的组在指针离开窗口、窗口失焦时解冻；拖动中一直冻结，拖完解冻，别的窗口也一样（§15）。
+#[test]
+#[cfg(target_os = "macos")]
+fn held_groups_thaw_when_the_pointer_or_focus_leaves() {
+    use kelp_agents::AgentState;
+    let thawed = |h: &mut Offscreen, t: &[TabId]| {
+        let mut frames = Vec::new();
+        h.app.take_frames_wanted(&mut frames);
+        assert_eq!(frames, [WIN]);
+        h.app.render(WIN);
+        assert_eq!(
+            h.app.sidebar_groups(WIN),
+            Some(vec![
+                group(GroupKey::Working, &[t[0]]),
+                group(GroupKey::Other, &[t[1], t[2]]),
+            ])
+        );
+    };
+    for leave in [
+        |app: &mut Session| app.pointer_left(WIN),
+        |app: &mut Session| app.focus_changed(WIN, false),
+    ] {
+        let (mut h, t, _) = held_top_bar();
+        h.app.take_frames_wanted(&mut Vec::new());
+        leave(&mut h.app);
+        thawed(&mut h, &t);
+    }
+
+    // 从这个窗口拖出去：指针不在 tab 条上，拖动中照样冻结。
+    let (mut h, t, _) = held_top_bar();
+    tear(&mut h, 1);
+    assert!(
+        h.app.holds_groups(WIN),
+        "the pointer is off the bar, the drag holds"
+    );
+    let p2 = h.app.panes.focused_id(t[2]).unwrap();
+    report(&mut h.app, p2, AgentState::Working);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN).unwrap().len(),
+        1,
+        "held while dragging"
+    );
+    h.app.take_frames_wanted(&mut Vec::new());
+    h.app.drag_end(WIN);
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert_eq!(frames, [WIN]);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0], t[2]]),
+            group(GroupKey::Other, &[t[1]]),
+        ])
+    );
+
+    // 从别的窗口拖过来再拖走：这个窗口一直冻结，拖完也要一帧。
+    let (mut h, t, _) = held_top_bar();
+    h.app.pointer_left(WIN);
+    h.app.render(WIN);
+    h.app.started = true;
+    h.attach(WIN2, 0);
+    let a = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None).tab;
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    h.app.start_system_drag(WIN2, Dragged::Tab(a));
+    h.app.render(WIN);
+    let p1 = h.app.panes.focused_id(t[1]).unwrap();
+    report(&mut h.app, p1, AgentState::Working);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0]]),
+            group(GroupKey::Other, &[t[1], t[2]]),
+        ]),
+        "held while another window drags"
+    );
+    h.app.take_frames_wanted(&mut Vec::new());
+    h.app.drag_end(WIN2);
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert!(frames.contains(&WIN), "{frames:?}");
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0], t[1]]),
+            group(GroupKey::Other, &[t[2]]),
+        ])
+    );
+}
+
+/// 在 tab 上按下、没拖起来就滑出了 tab 条：按着时照样冻结，松开才解冻（§15）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_press_on_the_top_bar_holds_until_release() {
+    use kelp_agents::AgentState;
+    let (mut h, t, _) = held_top_bar();
+    h.app.pointer_left(WIN);
+    h.app.render(WIN);
+    let l = ws(&h.app).tab_layout(h.app.windows.view(WIN).unwrap());
+    let r = l.tabs[1].tab;
+    let bottom = r.y + r.h - 1.0;
+    h.app.pointer_moved(WIN, px(r.x + 10.0, bottom));
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+    // 往下挪 2 pt，出了 tab 条，没到拖动的阈值。
+    h.app.pointer_moved(WIN, px(r.x + 10.0, bottom + 2.0));
+    assert!(h.app.holds_groups(WIN), "the press holds");
+    let p2 = h.app.panes.focused_id(t[2]).unwrap();
+    report(&mut h.app, p2, AgentState::Working);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0]]),
+            group(GroupKey::Other, &[t[1], t[2]]),
+        ])
+    );
+    h.app.take_frames_wanted(&mut Vec::new());
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert_eq!(frames, [WIN], "the release thaws");
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0], t[2]]),
+            group(GroupKey::Other, &[t[1]]),
+        ])
+    );
+}
+
+/// 只在按状态分组、tab 在上方时冻结：tab 在侧栏、按项目分组时指针在 tab 栏上也不冻结。
+#[test]
+#[cfg(target_os = "macos")]
+fn only_the_top_bar_by_status_holds_groups() {
+    use kelp_agents::AgentState;
+    let (mut h, t) = window_of(3, TabPlacement::Left, GroupBy::Status);
+    let (x, y) = tab_center(&h, 1);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert!(!h.app.holds_groups(WIN));
+    let p0 = h.app.panes.focused_id(t[0]).unwrap();
+    report(&mut h.app, p0, AgentState::Working);
+    h.app.render(WIN);
+    assert_eq!(
+        h.app.sidebar_groups(WIN),
+        Some(vec![
+            group(GroupKey::Working, &[t[0]]),
+            group(GroupKey::Other, &[t[1], t[2]]),
+        ])
+    );
+
+    let (mut h, _) = window_of(3, TabPlacement::Top, GroupBy::Folder);
+    let (x, y) = tab_center(&h, 1);
+    h.app.pointer_moved(WIN, px(x, y));
+    assert!(!h.app.holds_groups(WIN));
+    h.app.set_group_by(GroupBy::Status);
+    assert!(h.app.holds_groups(WIN));
+}

@@ -9,9 +9,10 @@ impl Session {
     /// `win` 的 tab 分成的组，组内按 tab 列表的顺序（§2）。tab 在侧栏和上方时一样；不分组时是 None。
     ///
     /// 推导出的依据变了的覆盖在这里作废。按文件夹分组时，还没找过的项目根交给后台线程，
-    /// 找完以后重画。
+    /// 找完以后重画。冻结着时（[`Session::holds_groups`]）tab 留在冻结时的组里。
     pub(super) fn sidebar_groups(&mut self, win: WindowId) -> Option<Vec<Group>> {
         let by = self.group_by;
+        let mut held = self.hold_groups(win);
         if by == GroupBy::None {
             return None;
         }
@@ -20,14 +21,83 @@ impl Session {
         let mut wanted = Vec::new();
         let mut keys = HashMap::new();
         for &tab in &order {
-            if let Some(derived) = self.derived(by, tab, now, &mut wanted) {
-                keys.insert(tab, self.overrides.resolve(by, tab, derived));
+            if let Some(key) = held.as_ref().and_then(|held| held.get(&tab)) {
+                keys.insert(tab, key.clone());
+            } else if let Some(derived) = self.derived(by, tab, now, &mut wanted) {
+                let key = self.overrides.resolve(by, tab, derived);
+                // 冻结着时新开的 tab 马上放进它的组，之后也冻结在那里。
+                if let Some(held) = held.as_mut() {
+                    held.insert(tab, key.clone());
+                }
+                keys.insert(tab, key);
             }
+        }
+        if let Some(w) = self.windows.view_mut(win) {
+            w.held_groups = held;
         }
         self.find_roots(wanted);
         Some(groups::arrange(by, &order, |tab| {
             keys.get(&tab).cloned().unwrap_or(GroupKey::Other)
         }))
+    }
+
+    /// 取出 `win` 冻结着的组成员（`View::held_groups`），用完放回去。该冻结时还没冻结的，按上一帧
+    /// 画出来的组冻结；不该冻结时清掉，返回 None。
+    fn hold_groups(&mut self, win: WindowId) -> Option<HashMap<TabId, GroupKey>> {
+        let hold = self.holds_groups(win);
+        let w = self.windows.view_mut(win)?;
+        let held = w.held_groups.take().filter(|_| hold);
+        if !hold || held.is_some() {
+            return held;
+        }
+        let shown = match &w.groups {
+            Some((GroupBy::Status, groups)) => groups.as_slice(),
+            _ => &[],
+        };
+        Some(
+            shown
+                .iter()
+                .flat_map(|g| g.tabs.iter().map(|&tab| (tab, g.key.clone())))
+                .collect(),
+        )
+    }
+
+    /// `win` 的组该不该冻结（§15）：按状态分组、tab 在上方时，窗口在前台、指针停在 tab 条上，
+    /// 或者正在拖 tab（栏里拖或系统拖动），状态变了只换图标，不换组，免得要点的 tab 从指针下面
+    /// 挪走。按项目分组时组很少变，不冻结。
+    pub(super) fn holds_groups(&self, win: WindowId) -> bool {
+        if self.group_by != GroupBy::Status {
+            return false;
+        }
+        let Some(ws) = self.windows.get(win) else {
+            return false;
+        };
+        let Some(w) = ws.view.as_ref() else {
+            return false;
+        };
+        if w.chrome.placement != TabPlacement::Top {
+            return false;
+        }
+        if ws.tab_drag.is_some() || self.system_drag.is_some() {
+            return true;
+        }
+        w.focused
+            && ws.pointer.is_some_and(|pos| {
+                let (x, y) = Self::logical(w, pos);
+                chrome::contains(w.chrome.tab_strip, x, y)
+            })
+    }
+
+    /// 指针离开 tab 条、离开窗口，窗口失焦，或者拖完了：`win` 冻结着的组不该再冻结时重画，画帧前
+    /// 按新的状态重排，换了组的 tab 滑过去。
+    pub(super) fn thaw_groups(&mut self, win: WindowId) {
+        let held = self
+            .windows
+            .view(win)
+            .is_some_and(|w| w.held_groups.is_some());
+        if held && !self.holds_groups(win) {
+            self.redraw(win);
+        }
     }
 
     /// `tab` 按 `by` 推导出的组和依据（不管覆盖）。按文件夹分组、项目根还没找过时，cwd 放进
@@ -92,6 +162,13 @@ impl Session {
             .and_then(|anchor| group_drag::order_index(&order, tab, anchor));
         if let Some(to) = to {
             ws.tabs.move_tab(from, to);
+        }
+        // 冻结着的组跟着这次放下改，不等解冻。
+        if let Some(mut held) = self.hold_groups(win) {
+            held.insert(tab, group.key.clone());
+            if let Some(w) = self.windows.view_mut(win) {
+                w.held_groups = Some(held);
+            }
         }
         let mut wanted = Vec::new();
         if let Some(derived) = self.derived(by, tab, Instant::now(), &mut wanted) {
