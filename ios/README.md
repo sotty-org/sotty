@@ -30,7 +30,7 @@ xcodebuild -project Kelp.xcodeproj -scheme Kelp -sdk iphonesimulator \
 1. 在 Xcode 给 Kelp target 选择自己的签名 Team，安装到 iPhone。
 2. 在 Mac 上显式启动 Kelp 直连共享，安全地转交该次启动导出的配对 JSON。它包含控制凭据，不贴到日志或公开文档。
 3. iPhone 的 Pair with a Mac 中粘贴配对内容，Save and Connect。凭据保存在仅当前设备可用的 Keychain，输入区随后清空。
-4. 选择终端，先确认只读画面；Take Control 后输入英文、中文 IME、Enter、箭头、Ctrl-C 和短粘贴。
+4. 选择终端，先确认只读画面；Take Control 后输入英文、中文 IME、Enter、箭头、Ctrl-C 和短粘贴（包括系统菜单 Paste 与硬件键盘 Cmd-V，确认都按 bracketed paste 语义发送）。
 5. 旋转手机，确认实际终端按手机尺寸更新；Mac 端明确收回后，手机不再能继续输入。
 6. 手机切后台，确认连接断开；回前台必须显式连接/接管，不重放未确认输入。
 7. 修改配对指纹，确认不能连接。关闭 Mac 共享后，旧配对凭据失效。
@@ -45,3 +45,9 @@ swift run kelp-probe /private/path/pairing.json --input UNIQUE_MARKER
 ```
 
 第一条只验证认证、目录和首帧；第二条会明确接管并把 marker 输入第一个可用终端，只应对专门的测试 shell 运行。输出只有结果和输入到状态回显耗时，不打印 token、证书或终端内容。单次耗时不是性能结论。
+
+## 已完成验证（2026-10-27）
+
+7 个 Core 测试通过，generic iOS Simulator SDK 构建通过。macOS Swift probe 使用和 iOS 相同的 TLS/Core，连接 Kelp 的真实 TLS 服务与专用 PTY：认证、目录和首帧通过；接管、文本输入、终端回显、释放确认通过；错误指纹和错误 token 都被拒绝。此轮是 loopback 功能互通，不是正式延迟测量。
+
+尚未运行设备 UI 验收：中文输入法、系统菜单/硬件键盘粘贴、旋转和前后台操作仍需按上述步骤在真机检查。Core 粘贴测试验证语义与连续序号，不能替代 UIKit 事件验收。

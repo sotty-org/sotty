@@ -107,7 +107,7 @@ struct ContentView: View {
                                 backend.input(.key(text.lowercased(), mods: 4))
                             } else { backend.input(.text(text)) }
                             controlModifier = false
-                        } key: { backend.input(.key($0, mods: 0)) }
+                        } key: { backend.input(.key($0, mods: 0)) } paste: { backend.input(.paste($0)) }
                         .frame(height: 42).background(Color(.secondarySystemBackground))
                     }
                 } else {

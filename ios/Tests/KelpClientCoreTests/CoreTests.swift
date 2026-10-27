@@ -61,18 +61,20 @@ final class BackendTests: XCTestCase {
         backend.handle(.watching(id: wire.requests.last!.id, view: 8))
         backend.acquire()
         backend.handle(.control(id: wire.requests.last!.id, terminal: 7, lease: 9))
-        backend.input(.text("a")); backend.input(.text("b"))
+        backend.input(.text("a")); backend.input(.text("b")); backend.input(.paste("line one\nline two"))
         let inputs = wire.requests.filter { $0.type == "input" }
-        XCTAssertEqual(inputs.map(\.seq), [1, 2])
+        XCTAssertEqual(inputs.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(inputs.last?.input?.kind, "paste")
+        XCTAssertEqual(inputs.last?.input?.text, "line one\nline two")
         backend.handle(.catalog(id: 0, terminals: [TerminalInfo(terminal: 7, tab: 1, title: "Shell", cwd: nil, cols: 80, rows: 24, owner: "local", device: nil, connected: false, exited: false)]))
         XCTAssertFalse(backend.isControlling, "Mac explicitly reclaimed control")
         backend.input(.text("stale after host takeover"))
-        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 2)
+        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 3)
         backend.disconnect()
         XCTAssertTrue(wire.closed)
         XCTAssertFalse(backend.isControlling)
         backend.input(.text("stale"))
-        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 2)
+        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 3)
     }
     @MainActor func testLateAcquisitionAfterChangingViewIsReleased() throws {
         let wire = RecordingTransport(); let backend = DirectBackend { _, _ in wire }
