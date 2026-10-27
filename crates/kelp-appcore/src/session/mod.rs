@@ -938,6 +938,9 @@ pub struct Session {
     /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
     #[cfg(test)]
     thumb_hold: Option<mpsc::Receiver<()>>,
+    /// 测试用：[`Session::watching`] 被调了几次。
+    #[cfg(test)]
+    watch_checks: Cell<usize>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -1208,6 +1211,8 @@ impl Session {
             find_worker: Default::default(),
             #[cfg(test)]
             thumb_hold: None,
+            #[cfg(test)]
+            watch_checks: Cell::new(0),
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]

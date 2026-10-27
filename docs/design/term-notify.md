@@ -24,7 +24,7 @@
   - `9;4;1;<pr>` 的 pr 解不出（比如 `-1`）或者没带时，给的是 `Set(0)`（`osc.rs` 的 `osc_9`）。
   - OSC 9 除了 9;4 都当通知，所以 `9;9;<cwd>` 这类子命令会弹出一条正文是 "9;/path" 的通知。
   - OSC 99 没有解析；`NotifySource::Osc99` 定义了，但没有地方产生它。
-  - 每个 BEL（0x07）都 push 一个 `TermEvent::Bell`（`dispatch.rs:62`），不合并。
+  - 写这份文档时每个 BEL（0x07）都 push 一个 `TermEvent::Bell`，不合并。10-27 起同一次 advance 里连着的 BEL 只 push 一个（`State::bell`，见 §11.4）。
 - 【事实】appcore 的 `handle_core_events` 不处理 Notify、Progress、Bell，都落到 `other => debug!("{id:?}: {other:?}")`（`session/events.rs:49`）。b9b2d71c 以后 `TermEvent` 的 Debug 只打字节数（Notify 打 title、body 的字节数，Bell 打 "Bell"），不再漏正文；但每个 BEL 都会记一行 debug 日志，要显式处理。
 - 【事实】kelp-agents：`OscOutcome` 只有 state、agent、detail；detail 只取 msg，不再拿 title 顶替（10-26 已合）。title 还没有地方用。
 - 【事实】agent 通知的规则在 `attention.rs`：
@@ -93,7 +93,7 @@
 - OSC 777：`777;notify;<title>;<body>`。
 - OSC 99：子集见 §5。
 - 发给 Swift 的字段：
-  - `title`：程序给了标题就用它；没给就用 tab 标题；tab 标题也是空的就用 "Kelp"；
+  - `title`：程序给了标题就用它（OSC 99 只给了 body 时 body 就是标题，§5）；没给就用 tab 标题。tab 标题不会是空的，最后落到 pane 的默认标题；
   - `subtitle`：程序给了标题时放 tab 标题，好让人知道是哪个 tab；没给时是空的；
   - `body`：正文。标题、正文都是空的就不发。
 - 【推断】和 agent 通知不同，这类通知要放程序给的文字，不放就没有用。锁屏上露不露内容由系统的"显示预览"设置管，这里不碰。
@@ -104,16 +104,17 @@
 1. **用户正看着这个 pane**：有焦点的窗口、活动 tab、画出来的 pane。和 `sync_attention` 的 `visible` 是同一个判断，放大时被藏起来的 pane 算没在看。
 2. **Kelp 在前台**：一律不弹，发通知的 pane 在别的 tab 也不弹（用户定）。Swift 的 `willPresent` 不用改。
 3. **和 agent 通知去重**：
-   - 同一批里这个 tab 已经发了 `AGENT_NOTIFY`，丢掉；
+   - 这个 tab 有用户还没看到的 `AGENT_NOTIFY`（发过 Blocked 或 Done 的通知，之后用户还没看过发通知的 pane），丢掉，同一批里刚发的也算。两种通知共用一条横幅，终端通知会把还没看的 agent 通知替换掉（用户 10-27 定）。用户看过以后，这个 tab 的终端通知照常发；
    - 这个 pane 在最近 **10 秒**内发过 `AGENT_NOTIFY`，也丢掉；
    - 反过来，agent 通知永远不因为终端通知被丢掉：它有状态语义，还会带出跳一下。
    - 【推断】按 grok 的文档，它可以同时报 7501 的 done 和 OSC 9 的 "turn_complete"，这两条一般在同一批里，或者前后一两秒。
 4. **限频**，见 4.3。
 
+- 点通知只切到发通知的 tab，不切到 tab 里发通知的那个 pane：和 agent 通知一样按 tab 走，分屏时焦点 pane 不变。
 - 不加开关：系统设置里可以整个关掉 Kelp 的通知；有人要单独关再加（用户定）。
 - 不学 agent 的"通知过一次，要等用户看过才再发"：
   - 终端通知没有状态，一个程序可能接连报几件不同的事，防刷屏靠限频；
-  - 同一个 tab 只占一条横幅：identifier 和 agent 通知共用 `agent-<tab>`，新的替换旧的；
+  - 同一个 tab 只占一条横幅：identifier 和 agent 通知共用 `agent-<tab>`，新的替换旧的（还没看的 agent 通知不会被终端通知替换，见上面第 3 条）；
   - 代价是 OSC 99 里不同 `i` 的两条通知，同在一个 tab 时也会互相替换（§5）。
 
 ### 4.3 限频（Q7：先按估的数用，没有实测）
@@ -121,6 +122,7 @@
 - 同一个 pane：两条之间至少隔 **5 秒**；
 - 同一个 pane、标题和正文都一样的：**60 秒**内只发一次；
 - 全 app 令牌桶：最多连发 **5 条**，之后每 **12 秒**补 1 条，长时间平均每分钟不超过 5 条。
+- 时间按 `Instant` 算。【事实】Rust 的 `Instant` 在 macOS 上取的时钟在系统睡眠时不走（std 文档）。【推断】睡眠前开始的间隔、60 秒窗口、令牌桶都会顺延睡眠那段时间；影响只是醒来后少发几条，不改。
 - 超了直接丢掉，不排队：排队要加定时器，而一个 tab 只显示最新的一条，排队的意义不大。debug 日志只记丢了几条，不记内容。
 - agent 通知不受这几条限制：它已经有"看过才再发"的规则。
 
@@ -196,7 +198,7 @@ typedef struct {
     kelp_string_s title;    /* 已清理，不会是空的 */
     kelp_string_s subtitle; /* 程序给了标题时是 tab 标题，否则为空 */
     kelp_string_s body;     /* 已清理，可能为空 */
-    uint8_t silent;         /* 1：不出声（OSC 99 的 s=silent） */
+    bool silent;            /* true：不出声（OSC 99 的 s=silent） */
 } kelp_term_notify_s;       /* 都是程序给的文字或 tab 标题，不要写进日志 */
 ```
 
@@ -252,7 +254,7 @@ kelp-10 10-26 定：A 改派给 kelp-d9（原来是 kelp-7e），B 是 kelp-d9�
   - 9;4 不改角标，不发 `AGENT_NOTIFY`；
   - Notify、Progress、Bell 不再进 debug 日志。
 - C：
-  - `term_notice` 纯逻辑：正看着时不发；Kelp 在前台时不发（pane 在别的 tab 也不发）；同一批有 agent 通知的 tab 不发；10 秒内有过 agent 通知不发，过了 10 秒发；同 pane 5 秒；相同内容 60 秒；令牌桶连发 5 条以后要等 12 秒；空的不发；标题和副标题的来源；silent 原样带过去。
+  - `term_notice` 纯逻辑：正看着时不发；Kelp 在前台时不发（pane 在别的 tab 也不发）；有还没看到的 agent 通知的 tab 不发（同一批刚发的也算）；10 秒内有过 agent 通知不发，过了 10 秒发；同 pane 5 秒；相同内容 60 秒；令牌桶连发 5 条以后要等 12 秒；空的不发；标题和副标题的来源；silent 原样带过去。
   - Session 级：后台 pane 收到 OSC 9，产生 `TermNotify`；Debug 里没有正文。
   - ffi：`constants_match_the_header`；效果映射（`Seen` 收到 term_notify 的三个字符串和 silent）。
   - Swift：`TERM_NOTIFY` 交给 `AgentNotifications`，用假的 `add` 看到 title、subtitle、body、identifier、silent 时没有声音；点击切 tab。
@@ -331,11 +333,13 @@ tab 上只画一个状态图标，按下面的顺序取第一个（kelp-10 10-26
 
 - 只在"没标 → 标上"的那一下重画一次。之后同一个 pane 再响，`pane.bell` 已经是 true，不重画，也不发 TABS_CHANGED（它本来就是变了才发）。
 - 正看着的 pane 响铃：不改状态，不重画。
-- 所以程序狂响铃（比如 `yes $'\a'`）时，已经标着的 pane 每个 BEL 只在 `handle_core_events` 里看一个布尔值，正看着的 pane 每个 BEL 还要查一次在不在看。【事实】kelp-vt 每个 BEL 都 push 一个事件，不合并。D 分支里量过一次（2026-10-27，release，5 轮，按 64 KiB 一块喂、每块取一次事件）：
+- 一批事件里只处理第一个 BEL，后面的直接跳过：一批是同一个 pane 的事件，批里没有哪个会改焦点、活动 tab 或放大，结果对整批都一样。所以程序狂响铃（比如 `yes $'\a'`）时，每批只查一次在不在看（要找 pane 在哪个 tab，tab 越多越慢）。【事实】D 分支量的时候 kelp-vt 每个 BEL 都 push 一个事件，不合并；现在同一次 advance 里连着的 BEL 只 push 一个（见本节最后一条），这条跳过仍然留着：一批可能包含好几次 advance。D 分支里量过一次（2026-10-27，release，5 轮，按 64 KiB 一块喂、每块取一次事件）：
   - 【事实】kelp-vt 解析 1 MiB 的 'a' 用 1.6–3.7 ms，解析 1 MiB 的 BEL 用 8.7–11.3 ms，产生约 105 万个事件。
-  - 【事实】主线程处理这些事件：pane 已经标着时 7.0–10.2 ms；pane 正被看着时 15.6–16.3 ms（每个 BEL 都要查一次"在不在看"）。
+  - 【事实】主线程处理这些事件（当时每个 BEL 都要处理）：pane 已经标着时 7.0–10.2 ms；pane 正被看着时 15.6–16.3 ms（每个 BEL 都要查一次"在不在看"）。
+  - 【事实】复查时发现正看着的 pane 随 tab 数变慢（复查员实测 100 个 tab 70.6–74.0 ms），改成一批只处理第一个以后，正看着的 pane、1 MiB BEL（10-27，release，同一个临时测试连着量，先改后、再改前，各 3 轮）：2 个 tab 改前 17.0–22.2 ms、改后 2.3 ms（第 1 轮预热 8.5 ms）；100 个 tab 改前 110.4–117.1 ms、改后 2.25–2.27 ms。
   - 【事实】`TermEvent` 占 104 字节，一块 64 KiB 的 BEL 是约 6.8 MB 的事件数组。
   - 【推断】响铃这一路的主线程开销和 kelp-vt 产生事件的开销同量级，要省主要省在 kelp-vt：连着的 BEL 只发一个事件，时间和内存都省掉。这一改归 kelp-vt，D 不做。
+  - 【事实】kelp-vt 已改（10-27）：同一次 advance 里，上一个事件已经是 Bell 时不再推；中间隔着别的事件（标题、通知、提示符）时照推，先后不变；不跨 advance 合并。复查员实测（负载 7.2）1 MiB BEL 从 5.5–6.0 ms 降到 1.2–1.5 ms；打印字符的热路径没有变化。alacritty 后端还是每个 BEL 一个事件，接收方对连着的 Bell 做的事一样，结果不受影响。
 - 日志：不记每次响铃。
 
 ### 11.5 要不要进 kelp.h

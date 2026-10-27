@@ -54,7 +54,9 @@
 //! `lock --stall-ms N`：出帧那一轮每 `--stall-every` 帧，主线程拿着锁多待 N 毫秒（模拟改窗口大小时
 //! 重排、长时间的主线程操作）。PTY 线程这段时间读不进内核，积压最多 1 MiB，放锁后分几次持锁、每次
 //! 最多 64 KB 解析掉（§9.2）。`--type-hz H`：两轮都每秒往 PTY 写 H 次 BEL，子进程里另一个 `cat` 把输入原样写回（终端
-//! 关掉回显和行缓冲），记下写出到内核报出 Bell 事件的时间，近似"持续输出时打字"的回显延迟（不含
+//! 关掉回显和行缓冲），记下写出到内核报出 Bell 事件的时间。每个 BEL 后面跟一个设标题的序列：同一次
+//! feed 里连着的 BEL 只报一个 Bell，负载大时两次回显可能落进同一次 feed，中间隔着 Title 事件就不合并，
+//! 第 i 次写出仍然配第 i 个 Bell。量的是近似"持续输出时打字"的回显延迟（不含
 //! 画帧）。不用 tty 自己的回显：输出队列被 cat 灌满时，tty 的回显会丢（实测 34 个只回来 8–11 个），
 //! 进程写回的会排队等。
 //!
@@ -705,6 +707,9 @@ struct LockListener(
 /// `--type-hz` 时 `cat path` 结束后子进程输出的标题，见 [`spawn_cat`]
 const END_TITLE: &str = "kelp-bench-end";
 
+/// `--type-hz` 每次写的：BEL 后面跟一个设标题的序列，隔开回显里相邻的两个 BEL，见模块说明
+const TYPED: &[u8] = b"\x07\x1b]2;k\x1b\\";
+
 type Bells = Arc<std::sync::Mutex<Vec<Instant>>>;
 
 impl kelp_term::io::PtyListener for LockListener {
@@ -966,7 +971,7 @@ fn spawn_cat(a: &Args, grid: kelp_core::GridSize, path: &std::path::Path, typing
     }
 }
 
-/// `--type-hz`：到点了就往 PTY 写一个 BEL，记下时刻。`cat path` 结束以后不再写
+/// `--type-hz`：到点了就往 PTY 写一个 BEL 加 [`TYPED`] 里的标题序列，记下时刻。`cat path` 结束以后不再写
 struct Typist {
     period: Option<Duration>,
     next: Instant,
@@ -993,7 +998,7 @@ impl Typist {
             self.sent.push(now);
             cat.sender
                 .send(kelp_term::io::PtyMsg::Input(std::borrow::Cow::Borrowed(
-                    b"\x07",
+                    TYPED,
                 )))
                 .unwrap();
         }

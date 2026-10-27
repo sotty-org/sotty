@@ -367,11 +367,11 @@ typedef enum {
     KELP_EFFECT_RESTORABLE_CHANGED = 39,
     /* 窗口：终端里的程序要发一条系统通知（OSC 9、777、99）。data.term_notify 是指针（见
      * kelp_term_notify_s），它指的结构和里面的字符串只在这次回调期间有效。
-     * 发不发由 Rust 判断（appcore 的 term_notice.rs）：Kelp 在后台、这个 pane 用户没在看、没和
-     * agent 通知重复、没超限频。Swift 收到就发，不再判断。不跟着发 REQUEST_ATTENTION，Swift 也
-     * 不要自己跳 Dock。
-     * identifier 和 AGENT_NOTIFY 用同一个（"agent-<tab>"）：同一个 tab 只留一条，新的替换旧的，
-     * 终端通知和 agent 通知也互相替换。
+     * 发不发由 Rust 判断（appcore 的 term_notice.rs）：Kelp 在后台、这个 pane 用户没在看、这个
+     * tab 没有用户还没看到的 agent 通知、没和 agent 通知重复、没超限频。Swift 收到就发，不再判断。
+     * 不跟着发 REQUEST_ATTENTION，Swift 也不要自己跳 Dock。
+     * identifier 和 AGENT_NOTIFY 用同一个（"agent-<tab>"）：同一个 tab 只留一条，新的替换旧的。
+     * 还没看到的 agent 通知不会被终端通知替换（Rust 那时不发终端通知）；agent 通知会替换终端通知。
      * 点通知和 AGENT_NOTIFY 一样：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；
      * tab 已经关了的话 kelp_tab_select 什么也不做。 */
     KELP_EFFECT_TERM_NOTIFY = 40,
@@ -1335,8 +1335,9 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  *     没变）。
  * 只在被问时算，不派发效果，不改状态。Swift 在画完一帧以后作废缓存（和 kelp_window_a11y_view 一样），
  * 下次被问时再取；整份和上次一样时不重建元素、不发通知。spinner 在转时每帧都作废，每帧最多重取一次：
- * 50 个 tab 按项目分 5 组时一次约 65–70 µs（JSON 约 4 KB；release，3 轮各取 50 次里最快的，机器负载
- * 7.9，空闲时应更低）。spinner 转动不改 JSON 的字节。解码比取贵，Swift 拿到的字节和上次一样时不再
+ * 50 个 tab 按项目分 5 组时一次约 31–35 µs，按状态分组约 25–30 µs（JSON 约 4 KB；release，隔开的 3 轮
+ * 各取 50 次里最快的，开跑时 1 分钟负载低于 4；后台优先级下 51–99 µs，见 macos-accessibility.md §7.2）。
+ * spinner 转动不改 JSON 的字节。解码比取贵，Swift 拿到的字节和上次一样时不再
  * 解码，没变化的帧只付取的这一份、两次 4 KB 的拷贝和一次比较，所以没有另加"结构变了才换"的编号。
  * 整份 JSON 都不要写进日志：组的 label 里有组名，按项目分组时是项目的文件夹名。
  * 和上面 kelp_window_a11y_* 一样：只在主线程调，效果回调里可以，宿主的同步回调（clipboard_*）里不行

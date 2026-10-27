@@ -651,6 +651,64 @@ fn title_and_bell_events() {
     assert_eq!(t.title(), "win");
 }
 
+/// 喂一次，返回除 Damage 以外的事件。
+fn events_of(t: &mut Terminal, input: &[u8]) -> Vec<TermEvent> {
+    t.advance(input, Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev.retain(|e| !matches!(e, TermEvent::Damage));
+    ev
+}
+
+/// 同一次 feed 里连着的 BEL 只有一个 Bell，中间夹着打印的字和不产生事件的控制字符也算连着。
+#[test]
+fn bells_in_a_row_are_one_event() {
+    let mut t = term();
+    assert_eq!(events_of(&mut t, &[0x07; 65536]), [TermEvent::Bell]);
+    assert_eq!(
+        events_of(&mut t, b"\x07a\x07\r\n\x07\x1b[1mb\x07"),
+        [TermEvent::Bell]
+    );
+}
+
+/// 中间隔着别的事件的 BEL 各是各的，先后不变。
+#[test]
+fn bells_around_another_event_stay_apart() {
+    let mut t = term();
+    assert_eq!(
+        events_of(&mut t, b"\x07\x07\x1b]2;t\x1b\\\x07\x07"),
+        [
+            TermEvent::Bell,
+            TermEvent::Title("t".into()),
+            TermEvent::Bell
+        ]
+    );
+}
+
+/// 不跨 feed 合并：同步更新时两次 feed 之间没有 Damage，上一个事件就是上次的 Bell。
+#[test]
+fn bells_in_separate_feeds_stay_apart() {
+    let mut t = term();
+    events_of(&mut t, b"\x1b[?2026h");
+    t.advance(b"\x07", Instant::now());
+    t.advance(b"\x07", Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    assert_eq!(ev, [TermEvent::Bell, TermEvent::Bell]);
+}
+
+/// 连着两次 feed 都不取事件，取完以后再响铃：`feed_start` 要跟着事件数组变短。PTY 线程一次持锁
+/// 会 advance 好几块才取事件，就是这种情况。
+#[test]
+fn bell_after_draining_several_feeds() {
+    let mut t = term();
+    t.advance(b"a", Instant::now());
+    t.advance(b"b", Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    assert_eq!(events_of(&mut t, b"\x07\x07"), [TermEvent::Bell]);
+}
+
 /// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
 #[test]
 fn resize_ends_sync_output_even_without_grid_change() {
