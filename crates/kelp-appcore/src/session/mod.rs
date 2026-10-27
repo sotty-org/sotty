@@ -949,6 +949,9 @@ pub struct Session {
     /// 测试用：[`Session::restart_requested`] 被调了几次。
     #[cfg(test)]
     restart_requests: usize,
+    /// 测试用：有值时 [`Session::now`] 返回它，侧栏和 tab 滑动按它算，不受机器忙不忙影响。
+    #[cfg(test)]
+    clock: Option<Instant>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -1224,6 +1227,8 @@ impl Session {
             update: None,
             #[cfg(test)]
             restart_requests: 0,
+            #[cfg(test)]
+            clock: None,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]

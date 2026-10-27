@@ -1054,6 +1054,9 @@ fn the_collapse_slides_and_then_stops_asking_for_frames() {
     let moving = |app: &Session| ws(app).tab_slide.moving();
     assert!(!moving(&h.app));
 
+    // 时钟定住：下面连着两次 render 都还在滑，不看两次之间隔了多久。
+    let start = Instant::now();
+    h.app.clock = Some(start);
     tear(&mut h, WIN, 1);
     take_frames(&h.app);
     h.app.render(WIN);
@@ -1062,9 +1065,8 @@ fn the_collapse_slides_and_then_stops_asking_for_frames() {
     h.app.render(WIN);
     assert_eq!(take_frames(&h.app), [WIN]);
 
-    ws_mut(&mut h.app)
-        .tab_slide
-        .rewind(crate::tab_slide::DURATION);
+    // 时钟走过 DURATION：滑动按时钟算，到点就落地。
+    h.app.clock = Some(start + crate::tab_slide::DURATION);
     h.app.render(WIN);
     assert!(!moving(&h.app));
     assert_eq!(take_frames(&h.app), [], "landed: no more frames");
