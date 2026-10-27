@@ -13,6 +13,8 @@ mod packed;
 
 pub(crate) use packed::Packed;
 
+use crate::handoff::{self, In, Out};
+
 /// 每行的标志位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowFlags(u8);
@@ -190,6 +192,35 @@ impl Page {
 
     pub(crate) fn cap(&self) -> u16 {
         self.cap
+    }
+
+    /// 导出常驻的页（`crate::handoff`）：先用压缩页的编码压，再加容量和样式表的状态。
+    pub(crate) fn export_live(&self, out: &mut Out) {
+        self.pack().export(out);
+        out.u(self.cap.into());
+        out.u(self.styles.cap() as u64);
+        out.u(self.style_backoff.into());
+    }
+
+    /// [`Page::export_live`] 的逆过程：按原来的容量解成常驻的页。
+    pub(crate) fn import_live(r: &mut In, serial: u64) -> handoff::Result<Page> {
+        let packed = Packed::import(r, serial)?;
+        let cap = r.u16()?;
+        if packed.cols() == 0 || (cap as usize) < packed.rows.len().max(1) {
+            return handoff::corrupt("page capacity too small");
+        }
+        if cap as usize * packed.cols() as usize > handoff::MAX_PAGE_CELLS {
+            return handoff::corrupt("page capacity too large");
+        }
+        let style_cap = r.usize()?;
+        let backoff = r.u32()?;
+        let mut page = Page::new(packed.cols(), cap, serial);
+        packed.decode_into(&mut page);
+        if !page.styles.set_cap(style_cap) {
+            return handoff::corrupt("style table capacity out of range");
+        }
+        page.style_backoff = backoff;
+        Ok(page)
     }
 
     pub(crate) fn is_full(&self) -> bool {
@@ -1013,6 +1044,22 @@ mod tests {
     use super::super::{Style, Wide};
     use super::*;
     use kelp_core::Color;
+
+    /// 交接导入的常驻页：容量大得离谱（2048 列 × 65535 行，1 GiB 的格子）时返回 Err，不按它分配。
+    #[test]
+    fn import_refuses_a_huge_capacity() {
+        let p = Page::new(2048, 2, 1);
+        let live = |cap: u16| {
+            let mut out = Out::default();
+            p.pack().export(&mut out);
+            out.u(cap.into());
+            out.u(p.styles.cap() as u64);
+            out.u(0);
+            Page::import_live(&mut In::new(&out.buf), 2).map(|page| page.cap)
+        };
+        assert_eq!(live(2).ok(), Some(2));
+        assert!(live(u16::MAX).is_err());
+    }
 
     /// 新页的格子来自新映射的页（全 0），不逐格写：每一格都必须是空格子，而且是 `Cell::BLANK`。
     /// 写过以后丢掉、再建同样大小的页，拿到的也是全新的空页。

@@ -76,6 +76,14 @@ const DEC: &[(u16, Mode)] = &[
 const ANSI: &[(u16, Mode)] = &[(4, Mode::Insert), (20, Mode::Newline)];
 
 impl Mode {
+    /// 全部模式和它们的编号：(是不是 DEC 私有模式, 编号, 模式)。导出用（`crate::handoff`），不依赖枚举的
+    /// 排列。
+    pub(crate) fn numbered() -> impl Iterator<Item = (bool, u16, Mode)> {
+        ANSI.iter()
+            .map(|&(n, m)| (false, n, m))
+            .chain(DEC.iter().map(|&(n, m)| (true, n, m)))
+    }
+
     pub(crate) fn dec(n: u16) -> Option<Mode> {
         DEC.iter().find(|(k, _)| *k == n).map(|&(_, m)| m)
     }

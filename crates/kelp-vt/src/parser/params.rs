@@ -1,4 +1,5 @@
-// Vendored from vte 0.15.0 (https://github.com/alacritty/vte), file `src/params.rs`, unmodified.
+// Vendored from vte 0.15.0 (https://github.com/alacritty/vte), file `src/params.rs`.
+// Kelp: changes from upstream are marked with `Kelp:` comments (P-8).
 // Copyright (c) 2016 Joe Wilm.
 // vte is dual-licensed Apache-2.0 OR MIT; Kelp uses it under the MIT license,
 // see LICENSE-MIT in this directory.
@@ -28,6 +29,38 @@ pub struct Params {
 
     /// Total number of parameters and subparameters.
     len: usize,
+}
+
+// Kelp: raw access for exporting the parser state (P-8).
+impl Params {
+    /// The raw fields: subparameter counts, values, subparameters in the
+    /// current parameter, total length.
+    pub(crate) fn raw(&self) -> (&[u8; MAX_PARAMS], &[u16; MAX_PARAMS], u8, usize) {
+        (&self.subparams, &self.params, self.current_subparams, self.len)
+    }
+
+    /// Rebuild from [`Params::raw`]. `None` if the length is out of range.
+    pub(crate) fn from_raw(
+        subparams: [u8; MAX_PARAMS],
+        params: [u16; MAX_PARAMS],
+        current_subparams: u8,
+        len: usize,
+    ) -> Option<Params> {
+        if len > MAX_PARAMS || usize::from(current_subparams) > len {
+            return None;
+        }
+        // Every parameter's subparameter count must stay inside `len`, as
+        // `ParamsIter` slices by it.
+        let mut i = 0;
+        while i < len {
+            let n = usize::from(subparams[i]);
+            if n == 0 || i + n > len {
+                return None;
+            }
+            i += n;
+        }
+        Some(Params { subparams, params, current_subparams, len })
+    }
 }
 
 impl Params {

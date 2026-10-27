@@ -5,8 +5,8 @@
 //!     --ignored --exact session::tests::resize_bench::resize_step_cost --nocapture
 //! ```
 //!
-//! 窗口里开 N 个 kelp-vt 的 tab（默认 8 个），每个 pane 往内核里直接灌 12 MiB 的文字，
-//! scrollback 写满（上限 10 MiB，`setup::term_config`），最后开的那个是活动 tab。宽度在两档之间
+//! 窗口里开 N 个 kelp-vt 的 tab（默认 8 个），每个 pane 往内核里直接灌 60 MiB 的文字，
+//! scrollback 写满（上限 50 MiB，`setup::term_config`），最后开的那个是活动 tab。宽度在两档之间
 //! 来回改 [`STEPS`] 次，每次 `Session::resized`（应用网格、画一帧）单独计时。另外单独量一个 pane
 //! 来回 resize 的耗时，也就是后台 tab 补一个 pane 的代价。
 
@@ -16,7 +16,7 @@ use super::events::open_vt_tab;
 use super::*;
 
 const STEPS: usize = 40;
-const FILL: usize = 12 << 20;
+const FILL: usize = 60 << 20;
 
 fn percentiles(mut v: Vec<Duration>) -> String {
     v.sort();

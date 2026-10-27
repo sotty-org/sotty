@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::ops::{ControlFlow, Range};
 
 use super::page::{Packed, Page, Row, RowMut};
+use crate::handoff::{self, In, Out};
 
 mod reflow;
 
@@ -211,6 +212,145 @@ fn page_cap(cols: u16, rows: u16) -> u16 {
     by_bytes.max(rows as usize * 2 + 8).min(u16::MAX as usize) as u16
 }
 
+/// 导入时压着的页记的账的上限（1 TiB）。
+const MAX_PACKED_ACCOUNTED: u64 = 1 << 40;
+
+/// 导入一个页链表（`crate::handoff`）：头一段给出列数、行数和页数，然后一页一段。
+pub(crate) struct ListImport {
+    cols: u16,
+    rows: u16,
+    pruned: u64,
+    left: usize,
+    pages: VecDeque<Slot>,
+    accounted: VecDeque<usize>,
+    next_serial: u64,
+}
+
+impl ListImport {
+    /// 还要几页。
+    pub(crate) fn remaining(&self) -> usize {
+        self.left
+    }
+
+    /// 读一页（一段 PAGE 的正文）。
+    pub(crate) fn page(&mut self, r: &mut In) -> handoff::Result<()> {
+        if self.left == 0 {
+            return handoff::corrupt("more pages than announced");
+        }
+        let live = r.b()?;
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        let slot = if live {
+            let mut page = Page::import_live(r, serial)?;
+            // 常驻页的账只看内容（`Page::bytes`），当场重算：历史页照进 scrollback 时那样 `settle`，内存不比账多。
+            let accounted = if self.left == 1 { 0 } else { page.settle() };
+            page.serial = serial;
+            self.accounted.push_back(accounted);
+            Slot::Live(page)
+        } else {
+            // 上限只防各页相加时溢出：真的页记的账远小于它。
+            self.accounted
+                .push_back(r.upto(MAX_PACKED_ACCOUNTED)? as usize);
+            Slot::Packed(Packed::import(r, serial)?)
+        };
+        r.done()?;
+        let cols = match &slot {
+            Slot::Live(p) => p.cols(),
+            Slot::Packed(p) => p.cols(),
+        };
+        if cols != self.cols {
+            return handoff::corrupt("page width differs from the screen");
+        }
+        self.pages.push_back(slot);
+        self.left -= 1;
+        Ok(())
+    }
+
+    /// 页都读完了：拼成页链表。`max_history_bytes` 用新进程的配置，比原来的小就照正常规则修剪。
+    pub(crate) fn finish(self, max_history_bytes: usize) -> handoff::Result<PageList> {
+        if self.left != 0 {
+            return handoff::corrupt("fewer pages than announced");
+        }
+        let Some(Slot::Live(tail)) = self.pages.back() else {
+            return handoff::corrupt("the last page is not resident");
+        };
+        if tail.rows.len() < self.rows as usize {
+            return handoff::corrupt("the last page is shorter than the screen");
+        }
+        let total_rows = self.pages.iter().map(|s| s.rows().len()).sum();
+        let history_bytes = self.accounted.iter().rev().skip(1).sum();
+        let mut list = PageList {
+            pages: self.pages,
+            pool: Vec::new(),
+            cols: self.cols,
+            rows: self.rows,
+            page_cap: page_cap(self.cols, self.rows),
+            max_history_bytes,
+            history_bytes,
+            accounted: self.accounted,
+            total_rows,
+            pruned: self.pruned,
+            next_serial: self.next_serial,
+            remap: Vec::new(),
+            kept_out: 0,
+            count_from_active_top: false,
+            activity: 0,
+            unpacked: 0,
+        };
+        list.prune();
+        Ok(list)
+    }
+}
+
+impl PageList {
+    /// 导出的头一段：列数、行数、修剪掉的行数、页数。之后每页一段，见 [`PageList::export_page`]。
+    pub(crate) fn export_head(&self, out: &mut Out) {
+        out.u(self.cols.into());
+        out.u(self.rows.into());
+        out.u(self.pruned);
+        out.u(self.pages.len() as u64);
+    }
+
+    pub(crate) fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// 第 `i` 页：常驻还是压着、页本身。压着的页还写记的账；常驻页的账导入时从内容重算。
+    pub(crate) fn export_page(&self, i: usize, out: &mut Out) {
+        match &self.pages[i] {
+            Slot::Live(p) => {
+                out.b(true);
+                p.export_live(out);
+            }
+            Slot::Packed(p) => {
+                out.b(false);
+                out.u(self.accounted[i] as u64);
+                p.export(out);
+            }
+        }
+    }
+
+    /// 读 [`PageList::export_head`] 写的头，开始导入。
+    pub(crate) fn import_head(r: &mut In) -> handoff::Result<ListImport> {
+        let cols = r.u16()?;
+        let rows = r.u16()?;
+        let pruned = r.u()?;
+        let left = r.usize()?;
+        if cols == 0 || rows == 0 || left == 0 {
+            return handoff::corrupt("empty screen");
+        }
+        Ok(ListImport {
+            cols,
+            rows,
+            pruned,
+            left,
+            pages: VecDeque::new(),
+            accounted: VecDeque::new(),
+            next_serial: 1,
+        })
+    }
+}
+
 impl PageList {
     pub(crate) fn new(cols: u16, rows: u16, max_history_bytes: usize) -> PageList {
         let mut list = PageList {
@@ -243,6 +383,10 @@ impl PageList {
 
     pub(crate) fn cols(&self) -> u16 {
         self.cols
+    }
+
+    pub(crate) fn rows(&self) -> u16 {
+        self.rows
     }
 
     /// 最老一行的稳定编号。
@@ -1157,6 +1301,27 @@ fn fix_edge(page: &mut Page, i: usize, old_cols: u16, cols: u16) {
 mod tests {
     use super::super::{Cell, RowFlags, Wide};
     use super::*;
+
+    /// 交接导入：压着的页记的账大得离谱时返回 Err，不拿它去加 `history_bytes`（会溢出）。
+    #[test]
+    fn import_refuses_a_huge_packed_account() {
+        let mut page = Page::new(80, 2, 1);
+        page.push_blank_row();
+        let packed = |accounted: u64| {
+            let mut out = Out::default();
+            for v in [80, 2, 0, 2] {
+                out.u(v);
+            }
+            let head = out.buf.len();
+            out.b(false);
+            out.u(accounted);
+            page.pack().export(&mut out);
+            let mut imp = PageList::import_head(&mut In::new(&out.buf)).unwrap();
+            imp.page(&mut In::new(&out.buf[head..]))
+        };
+        assert!(packed(MAX_PACKED_ACCOUNTED).is_ok());
+        assert!(packed(u64::MAX).is_err());
+    }
 
     fn write_line(list: &mut PageList, y: usize, text: &str) {
         write_at(list, y, 0, text);

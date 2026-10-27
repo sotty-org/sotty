@@ -20,7 +20,7 @@ pub(crate) use fxhash::{FxHashMap, table_bytes, table_bytes_for};
 #[cfg(test)]
 pub(crate) use page::MAX_GRAPHEME_CODEPOINTS;
 pub(crate) use page::{Page, Row, RowFlags, RowMut};
-pub(crate) use pagelist::{PageList, Tracked};
+pub(crate) use pagelist::{ListImport, PageList, Tracked};
 pub(crate) use style::Style;
 
 /// 进 scrollback 的页的旁表留几项的空间（`Page::settle`）：项数按这页的行数放大到整页（`cap` 行），

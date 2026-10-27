@@ -524,6 +524,7 @@ esac
         reduce_transparency_turns_the_background_opaque(&env);
         a_failed_editor_shows_a_notice(&env);
         a_template_failure_goes_to_the_shell(&env);
+        handoff_stubs_and_the_restart_corner(&env);
         entry_rejects_a_held_terminal_lock();
 
         assert_not_fell_through();
@@ -2254,6 +2255,96 @@ esac
             kelp_app_free(app);
         }
         drop(layer);
+    }
+
+    /// ABI 28：交接的函数在做完以前是存根（kelp.h）。accept 在这次调用里发 HANDOFF_ABANDONED，adopt
+    /// 返回 false，其余什么也不做、不发 41–47；NULL 句柄什么也不做。kelp_app_set_installed_version 是
+    /// 真的：下一次 tick 以后角落出现重启按钮（无障碍的 kind 5，help 跟着版本），SAME 和不认识的值让
+    /// 它消失；菜单 JSON 里还没有 restart 键。
+    fn handoff_stubs_and_the_restart_corner(env: &Env) {
+        unsafe {
+            kelp_app_set_installed_version(null_mut(), c"1.2".as_ptr(), INSTALLED_NEW_VERSION);
+            kelp_app_handoff_accept(null_mut());
+            kelp_app_handoff_exit(null_mut());
+            assert!(!kelp_window_adopt(null_mut(), 0));
+        }
+        env.set_mode("idle");
+        let (app, win, layer) = started(env, &env.args, 0x5d);
+        let handoff =
+            |s: &Seen| (EFFECT_HANDOFF_LAUNCH..=EFFECT_HANDOFF_ABANDONED).contains(&s.tag);
+        take_seen();
+        unsafe {
+            kelp_app_handoff_launched(app, 1);
+            kelp_app_handoff_launch_failed(app, HANDOFF_LAUNCH_FAILED);
+            kelp_app_handoff_send(app, std::ptr::null(), 0);
+            kelp_app_handoff_windows_ready(app);
+            kelp_app_handoff_exit(app);
+            assert!(!kelp_window_adopt(win, 0));
+            kelp_app_tick(app, null_mut());
+        }
+        let seen = take_seen();
+        assert!(!seen.iter().any(handoff), "{seen:?}");
+        unsafe { kelp_app_handoff_accept(app) };
+        let seen = take_seen();
+        let tags: Vec<u32> = seen.iter().filter(|s| handoff(s)).map(|s| s.tag).collect();
+        assert_eq!(tags, [EFFECT_HANDOFF_ABANDONED], "{seen:?}");
+
+        let menu = take_string(unsafe { kelp_app_menu_spec(app) }).unwrap();
+        let menu: serde_json::Value = serde_json::from_str(&menu).unwrap();
+        assert!(menu.get("restart").is_none(), "{menu}");
+
+        let restart = || {
+            let mut out = KelpString::NULL;
+            assert!(unsafe { kelp_window_a11y_chrome(win, &mut out) });
+            let chrome: serde_json::Value =
+                serde_json::from_str(&take_string(out).unwrap()).unwrap();
+            let items = chrome["items"].as_array().unwrap().clone();
+            let found = items
+                .iter()
+                .position(|i| i["kind"] == u64::from(A11Y_ITEM_RESTART));
+            if let Some(at) = found {
+                assert_eq!(
+                    at,
+                    items.len() - 1,
+                    "the restart button comes last: {chrome}"
+                );
+            }
+            found.map(|at| items[at].clone())
+        };
+        assert!(restart().is_none());
+        let installed = |version: Option<&std::ffi::CStr>, change| unsafe {
+            let ptr = version.map_or(std::ptr::null(), |v| v.as_ptr());
+            kelp_app_set_installed_version(app, ptr, change);
+        };
+        installed(Some(c"1.2"), INSTALLED_NEW_VERSION);
+        assert!(restart().is_none(), "only a message until the next tick");
+        unsafe { kelp_app_tick(app, null_mut()) };
+        let item = restart().expect("the restart button");
+        assert_eq!(item["label"], "Restart Kelp", "{item}");
+        assert_eq!(
+            item["help"], "Kelp 1.2 is installed. Restart to use it.",
+            "{item}"
+        );
+        let new_build = "A new build of Kelp is installed. Restart to use it.";
+        for (version, change) in [(None, INSTALLED_NEW_BUILD), (None, INSTALLED_NEW_VERSION)] {
+            installed(version, change);
+            unsafe { kelp_app_tick(app, null_mut()) };
+            assert_eq!(restart().expect("the restart button")["help"], new_build);
+        }
+        for change in [INSTALLED_SAME, 9] {
+            installed(Some(c"1.2"), INSTALLED_NEW_VERSION);
+            unsafe { kelp_app_tick(app, null_mut()) };
+            assert!(restart().is_some());
+            installed(Some(c"1.2"), change);
+            unsafe { kelp_app_tick(app, null_mut()) };
+            assert!(restart().is_none(), "change {change}");
+        }
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+        take_seen();
     }
 
     /// Rust 分配的字符串 → String，然后交还（kelp_string_free）。{NULL, 0} 是 None。

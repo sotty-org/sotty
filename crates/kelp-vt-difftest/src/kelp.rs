@@ -16,28 +16,32 @@ pub struct Kelp {
     /// 像渲染端那样长期持有、每次吸收完就清 damage 的快照。
     snap: RenderSnapshot,
     now: Instant,
+    scrollback_bytes: usize,
+}
+
+fn config(cols: u16, rows: u16, scrollback_bytes: usize) -> TermConfig {
+    TermConfig {
+        size: GridSize {
+            cols,
+            rows,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        },
+        scrollback_bytes,
+        palette: Palette::xterm(),
+        identity: Identity {
+            name: "Kelp".into(),
+            version: "0.1.0".into(),
+        },
+        clipboard: Default::default(),
+        sync_timeout: Duration::from_secs(1),
+    }
 }
 
 impl Kelp {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize) -> Self {
         crate::watchdog::register();
-        let config = TermConfig {
-            size: GridSize {
-                cols,
-                rows,
-                cell_width_px: 8,
-                cell_height_px: 16,
-            },
-            scrollback_bytes,
-            palette: Palette::xterm(),
-            identity: Identity {
-                name: "Kelp".into(),
-                version: "0.1.0".into(),
-            },
-            clipboard: Default::default(),
-            sync_timeout: Duration::from_secs(1),
-        };
-        let mut term = Terminal::new(config);
+        let mut term = Terminal::new(config(cols, rows, scrollback_bytes));
         // libghostty-vt 的 C API 缺省不在 resize 时清提示符，kelp 缺省清（差异清单
         // prompt-redraw-default-on）。比较时对齐成不清，要比清的规则就发 133;A;redraw=1 或 last。
         term.set_prompt_redraw(false);
@@ -45,7 +49,29 @@ impl Kelp {
             term,
             snap: RenderSnapshot::default(),
             now: Instant::now(),
+            scrollback_bytes,
         }
+    }
+
+    /// 像升级交接那样换一个终端：导出状态，用同样的配置导入成新终端，换掉原来的。返回导出的字节和报告。
+    /// 快照也换成新的（新进程整屏重画）。
+    pub fn handoff(&mut self) -> (Vec<u8>, kelp_vt::handoff::ExportReport) {
+        let mut bytes = Vec::new();
+        let report = self.term.export_state(&mut bytes).expect("export to a Vec");
+        // 格子数用导出的，这里给的不算。
+        let config = config(1, 1, self.scrollback_bytes);
+        self.term =
+            Terminal::import_state(&mut &bytes[..], config).expect("import what was exported");
+        self.term.check_invariants(free_slots());
+        self.snap = RenderSnapshot::default();
+        (bytes, report)
+    }
+
+    /// 导出状态的字节（不换终端）。
+    pub fn export(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.term.export_state(&mut bytes).expect("export to a Vec");
+        bytes
     }
 
     pub fn terminal(&mut self) -> &mut Terminal {

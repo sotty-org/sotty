@@ -175,6 +175,12 @@ pub struct Pane {
     pub launch_cwd: Option<Arc<Path>>,
     /// 内核支持搜索（[`kelp_core::TerminalCore::search_space`]），创建时问一次。
     searchable: bool,
+    /// 上次取快照时内核的压缩活动计数（[`TerminalCore::compression_activity`]）。变了就告诉
+    /// PTY 线程重新计时（[`Pane::note_activity`]）。
+    seen_activity: u64,
+    /// 发过几次 `PtyMsg::Activity`。
+    #[cfg(test)]
+    activity_sent: Cell<u32>,
 }
 
 impl Pane {
@@ -257,6 +263,9 @@ impl Pane {
             reported_cwd: None,
             launch_cwd: None,
             searchable,
+            seen_activity: 0,
+            #[cfg(test)]
+            activity_sent: Cell::new(0),
         })
     }
 
@@ -504,11 +513,27 @@ impl Pane {
     /// 锁内把变化写进快照，放锁后由调用方交给渲染端。不管内核写没写，编号都换新的：只滚动
     /// 视口、改尺寸时内核的写入次数（`source`）不一定变，内容却变了。
     pub fn refresh_snapshot(&mut self) -> Ref<'_, RenderSnapshot> {
-        let mut core = self.core.lock();
-        core.snapshot(&mut self.snapshot.borrow_mut());
-        self.modes = core.modes();
+        let activity = {
+            let mut core = self.core.lock();
+            core.snapshot(&mut self.snapshot.borrow_mut());
+            self.modes = core.modes();
+            // 最后再读：写快照时可能解开了页，计数会变。
+            core.compression_activity()
+        };
+        self.note_activity(activity);
         self.snapshot_stamp.set(next_snapshot_stamp());
         self.snapshot.borrow()
+    }
+
+    /// 压缩活动计数变了就发 `PtyMsg::Activity`，PTY 线程把压缩的空闲计时重新开始。放锁以后再发：
+    /// PTY 线程收到以后要拿同一把锁。主线程的滚动、选区、写快照时解页都会让计数变，计数只增不减，
+    /// 下一次取快照时一定看得到，所以只在这里查。PTY 线程自己解析输出时也会看到变化，那时这一条
+    /// 是多余的，只是多重新计一次时。
+    fn note_activity(&mut self, activity: u64) {
+        if activity != self.seen_activity {
+            self.seen_activity = activity;
+            self.send(PtyMsg::Activity);
+        }
     }
 
     /// 现在的网格尺寸（最近一次交给内核和 PTY 的）。
@@ -954,6 +979,10 @@ impl Pane {
     }
 
     fn send(&self, msg: PtyMsg) {
+        #[cfg(test)]
+        if matches!(msg, PtyMsg::Activity) {
+            self.activity_sent.set(self.activity_sent.get() + 1);
+        }
         // 子进程退出后 PTY 线程已经结束，发送失败是正常的。
         if let Err(err) = self.sender.send(msg)
             && self.exited.is_none()
@@ -2178,7 +2207,7 @@ mod tests {
     }
 
     /// 基准（kelp-f6 排的第 4 项）：拖动窗口边缘时 app 同步 resize 所有 pane（app.rs 的
-    /// Resized 分支）。10 个 tab，每个 scrollback 写满默认的 10 MiB，量一次 resize 全部 10 个
+    /// Resized 分支）。10 个 tab，每个 scrollback 写到默认上限，量一次 resize 全部 10 个
     /// 内核要多久。只量内核的 resize（Pane::resize 另外只往 PTY 线程发一条消息）。kelp-vt 现在
     /// 改列数只截断、不 reflow（pagelist.rs 的 resize），开 `alacritty` feature 时同样量一遍
     /// alacritty（会 reflow）作对照。
@@ -2361,6 +2390,57 @@ mod tests {
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);
         assert_eq!(pane.link_at(origin), None, "{name}: link scrolled away");
+    }
+
+    /// 视口滚进压着的历史，取快照时解开了页：只发一次 `PtyMsg::Activity`。计数要在写完快照
+    /// 以后读，不然解页的那次变化留到下一次取快照才看到，多发一次。计数没变就不发。
+    #[test]
+    fn scrolling_into_packed_history_sends_activity_once() {
+        use kelp_core::{CompressStep, ViewportScroll};
+
+        let config = crate::setup::term_config(
+            SIZE,
+            Default::default(),
+            kelp_render::theme::Theme::dark().palette(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let gate = WakeupGate::default();
+        let (wtx, _wakeups) = mpsc::channel();
+        let (ntx, _notes) = mpsc::channel();
+        let listener = Listener {
+            gate: gate.clone(),
+            wakeups: wtx,
+            notes: ntx,
+        };
+        // 子进程不输出，计数只随这里的操作变。
+        let options = SpawnOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 30".into()])),
+            ..Default::default()
+        };
+        let core = Box::new(kelp_vt::Terminal::new(config));
+        let mut pane = Pane::spawn(core, SIZE, options, gate, listener).unwrap();
+        {
+            let mut core = pane.core.lock();
+            let mut text = Vec::new();
+            for i in 0..5000 {
+                text.extend_from_slice(format!("line {i}\r\n").as_bytes());
+            }
+            core.advance(&text, std::time::Instant::now());
+            while core.compress_step() == CompressStep::Pending {}
+        }
+        pane.refresh_snapshot();
+        let sent = pane.activity_sent.get();
+
+        pane.core.lock().scroll_viewport(ViewportScroll::Top);
+        let scrolled = pane.core.lock().compression_activity();
+        pane.refresh_snapshot();
+        assert!(
+            pane.core.lock().compression_activity() > scrolled,
+            "取快照时没有解开页，测不到读计数的时机"
+        );
+        assert_eq!(pane.activity_sent.get(), sent + 1);
+        pane.refresh_snapshot();
+        assert_eq!(pane.activity_sent.get(), sent + 1, "计数没变也发了");
     }
 
     /// 端到端：真内核里输出 100 行，滚轮往上滚视口真的离开底部，滚回去又回到底部；到顶以后

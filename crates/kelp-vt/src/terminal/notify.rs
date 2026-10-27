@@ -49,6 +49,13 @@ pub(crate) struct Notifications {
     pending: Vec<Pending>,
 }
 
+impl Notifications {
+    /// 还没收完的通知有几条（导出时丢掉，见 `crate::handoff`）。
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+}
+
 struct Pending {
     id: String,
     title: Field,

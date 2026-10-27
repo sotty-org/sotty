@@ -7,7 +7,7 @@
 //! cargo run --release -p kelp-vt-difftest --example memsoak -- --analyze soak.csv   # 判定
 //! ```
 //!
-//! 参数：`--minutes`（默认 90：默认负载约 35 分钟灌满，判定要灌满以后 50 分钟）、`--scrollback-mib`（默认 10，和 app 一样）、`--speed`（节奏的倍数，
+//! 参数：`--minutes`（默认 90：默认负载约 35 分钟灌满，判定要灌满以后 50 分钟）、`--scrollback-mib`（默认 10；app 的默认是 50，按默认负载要灌约 3 小时）、`--speed`（节奏的倍数，
 //! 默认 1）、`--seed`、`--out`（CSV，默认 `memsoak.csv`）、`--emit`；负载的比例（默认值见
 //! `agent_load::Rates`）：`--frames-per-sec`、`--content-percent`、`--content-bytes`、
 //! `--burst-permille`、`--link-percent`；`--clear-every-min`、`--ed3-every-min`（每隔几分钟 ⌘K、ED 3，

@@ -12,8 +12,9 @@
  * - 同步回调（clipboard_*）在 Rust 借用内部状态期间调用：里面不能调回 kelp_*，也不能转
  *   run loop。debug 构建检测到就 panic。只往队列里发消息的几个例外，任何回调里都可以调：
  *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_window_command、
- *   kelp_app_context_command、kelp_inline_edit_ended、kelp_app_settings_failed，以及
- *   kelp_string_free。
+ *   kelp_app_context_command、kelp_inline_edit_ended、kelp_app_settings_failed、
+ *   kelp_app_handoff_launched、kelp_app_handoff_launch_failed、kelp_app_set_installed_version，
+ *   以及 kelp_string_free。
  * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
  *   window（kelp_window_t）。例外是 kelp_window_command：菜单命令是在窗口还活着时同步发出的，
  *   它只取窗口的 id 放进消息。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
@@ -62,6 +63,16 @@
  *
  * ABI 27 加了终端通知：效果 TERM_NOTIFY（40）、kelp_term_notify_s，union 加了指针成员
  * term_notify。只追加。
+ *
+ * ABI 28 加了升级交接和角落的重启按钮（docs/design/upgrade-handoff.md）：效果 HANDOFF_LAUNCH（41）到
+ * HANDOFF_ABANDONED（47）和 QUIT_RELAUNCH（44），kelp_handoff_launch_s、kelp_handoff_window_s、
+ * kelp_handoff_window_desc_s、kelp_handoff_windows_s，union 加了指针成员 handoff_launch、
+ * handoff_windows，kelp_handoff_launch_error_e、kelp_installed_e，8 个函数（"升级交接"一节），
+ * 菜单 JSON 的 restart 键、argv_json 的 handoff 键，KELP_A11Y_ITEM_RESTART 和 a11y chrome 的 help 键。
+ * 只追加。
+ * 交接在 Rust 这边分段做：完成以前（交接设计 §9 的 H3 第 3 段之前）这些是存根，各自的注释里写着
+ * 存根时的行为：Rust 不发 41–47，不给菜单的 restart 键，不认 argv_json 的 handoff 键。
+ * kelp_app_set_installed_version 和 KELP_A11Y_ITEM_RESTART 已经是真的。
  */
 
 #ifndef KELP_H
@@ -75,7 +86,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 27
+#define KELP_ABI_VERSION 28
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -375,6 +386,57 @@ typedef enum {
      * 点通知和 AGENT_NOTIFY 一样：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；
      * tab 已经关了的话 kelp_tab_select 什么也不做。 */
     KELP_EFFECT_TERM_NOTIFY = 40,
+    /* app：起新版本的 Kelp 来接手（交接设计 §3.2）。data.handoff_launch 是指针，它指的结构和里面的
+     * 字符串只在这次回调期间有效。Swift：
+     * 1. 验 Bundle.main.bundleURL 上的包（设计 §3.2、D6）：bundle id 和自己一样；
+     *    SecStaticCodeCheckValidity 通过；自己是证书签的，就要求新包的证书和自己是同一个 team id；
+     *    自己是 ad-hoc 签的（开发构建），只要求新包签名有效。
+     * 2. NSWorkspace.openApplication(at:configuration:)：createsNewApplicationInstance = true，
+     *    activates = false，arguments = ["--kelp-handoff", socket, nonce, "<自己的 pid>"]。
+     * 3. completion handler 不在主线程上：回到主线程以后，成功调 kelp_app_handoff_launched，
+     *    失败调 kelp_app_handoff_launch_failed。每个 HANDOFF_LAUNCH 只报一次。
+     * socket、nonce，以及带着它们的 openApplication 的 arguments，都不要写进日志。
+     * Rust 收到 RESTART 命令以后先在后台建好交接 socket 再发它；建不成时不发，直接 SHOW_DIALOG。
+     * 存根：不发。 */
+    KELP_EFFECT_HANDOFF_LAUNCH = 41,
+    /* app：新进程连上来了，版本两边都认（设计 §3.4 第 2 步）。Swift 马上调 kelp_app_handoff_send，
+     * 交出每个终端窗口的几何。没有数据。
+     * Rust 发出以后等 2 s：Swift 一直不调 kelp_app_handoff_send（主线程卡住了之类）时放弃这次交接。
+     * 这时还没停读，pane 一直照常读写，所以直接放弃：按 pid 杀掉新进程，删掉 socket，按设计 §5.3
+     * 发 SHOW_DIALOG。超时以后再调 kelp_app_handoff_send，Rust 什么也不做，记 debug。存根：不发。 */
+    KELP_EFFECT_HANDOFF_COLLECT = 42,
+    /* app：新进程已经接手（收到 STARTED，设计 §3.4 第 8 步）。Swift 把所有窗口 orderOut（不 close，
+     * close 在 AppKit 看来是用户关的），然后在下一轮 run loop 调 kelp_app_handoff_exit。没有数据。
+     * 存根：不发。 */
+    KELP_EFFECT_HANDOFF_DONE = 43,
+    /* app：退出，然后再起一次 Kelp（设计 §5.3 的 "Restart Anyway"）。和 QUIT 一样已经问过了，
+     * 处理也一样（在下一轮 run loop 调 NSApp.terminate），只是 Swift 在 applicationWillTerminate 的
+     * 最后用 NSWorkspace 起
+     * Bundle.main.bundleURL（createsNewApplicationInstance = true，不带交接的参数）。起新进程是
+     * 异步的：Swift 在主线程上最多等 5 s，等 completion handler 回来再返回（handler 不在主线程上，
+     * 不会死锁）。没有数据。存根：不发。 */
+    KELP_EFFECT_QUIT_RELAUNCH = 44,
+    /* app（新进程）：收齐了，请 Swift 建窗口。data.handoff_windows 是指针，它指的结构、数组和字节
+     * 只在这次回调期间有效：在回调里拷下 index 和 bytes。不能在这个效果回调里调 kelp_window_new
+     * （同 NEW_WINDOW）：排到下一轮 run loop，对每一项：建 NSWindow（先不显示，不 orderFront）→
+     * kelp_window_new → kelp_window_adopt(win, index) → 按 bytes 恢复几何 →
+     * kelp_window_set_titlebar。都建完以后调 kelp_app_handoff_windows_ready。
+     * bytes 是旧进程的 Swift 编的那份窗口描述（可能是空的：旧进程没给，用默认的几何）。存根：不发。 */
+    KELP_EFFECT_HANDOFF_WINDOWS = 45,
+    /* app（新进程）：旧进程回了 COMMIT，Rust 已经开始读写。Swift 按窗口描述里的顺序 orderFront
+     * 所有窗口，让原来的 key 窗口成为 key，然后 NSApp.activate()；再调 kelp_app_start（交接模式下
+     * 它不开 tab，见 kelp_app_new 的 handoff 键）。之后 Rust 自己回 STARTED，Swift 不用管：可见的
+     * 窗口都画出第一帧以后再过 1 s；最小化、被遮住、在别的 Space 上的窗口不等；最多等 5 s，到时间
+     * 照样回。旧进程已经没了、状态收齐了的时候（设计 §5.2 的 D5）也发这个，Swift 不用分辨。
+     * 没有数据。存根：不发。 */
+    KELP_EFFECT_HANDOFF_COMMITTED = 46,
+    /* app（新进程）：交接放弃了（版本不认、旧进程没了而且什么都没收到、超时，设计 §5.2）。Swift
+     * 不再建窗口，在下一轮 run loop 调 NSApp.terminate，和 QUIT 一样不能在效果回调里调：
+     * applicationWillTerminate 要调 kelp_app_free，派发中调它 debug 构建 panic、release 构建 abort。
+     * 已经建了的窗口照常在 applicationWillTerminate 里 kelp_window_free。收到的 fd Rust 已经关掉，
+     * 没有挂断 shell：旧进程手里还有一份，或者旧进程已经回退接着用了。没有数据。
+     * 存根：kelp_app_handoff_accept 当场发它（Rust 还不会接手），也就是在 accept 的这次派发里。 */
+    KELP_EFFECT_HANDOFF_ABANDONED = 47,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -581,6 +643,27 @@ typedef struct {
     bool silent;            /* true：不出声（OSC 99 的 s=silent）。Swift 把 sound 设成 nil */
 } kelp_term_notify_s;
 
+/* HANDOFF_LAUNCH 的数据。 */
+/* kelp_handoff_launch_s: size 32, align 8; socket 0, nonce 16 */
+typedef struct {
+    kelp_string_s socket; /* 交接 socket 的绝对路径（UTF-8），不超过 103 字节 */
+    kelp_string_s nonce;  /* 32 个十六进制字符 */
+} kelp_handoff_launch_s;
+
+/* HANDOFF_WINDOWS 的一项。 */
+/* kelp_handoff_window_desc_s: size 24, align 8; index 0, bytes 8 */
+typedef struct {
+    uint64_t index;      /* 传给 kelp_window_adopt */
+    kelp_string_s bytes; /* 窗口描述，见 kelp_handoff_window_s；没有时是 {NULL, 0} */
+} kelp_handoff_window_desc_s;
+
+/* HANDOFF_WINDOWS 的数据。 */
+/* kelp_handoff_windows_s: size 16, align 8; items 0, count 8 */
+typedef struct {
+    const kelp_handoff_window_desc_s *items; /* 从前到后 */
+    size_t count;
+} kelp_handoff_windows_s;
+
 /* kelp_effect_s: size 40, align 8; tag 0, data 8 */
 typedef struct {
     uint32_t tag; /* kelp_effect_tag_e */
@@ -605,6 +688,8 @@ typedef struct {
         kelp_find_bar_s find_bar;
         kelp_find_status_s find_status;
         const kelp_term_notify_s *term_notify; /* 只在这次回调期间有效 */
+        const kelp_handoff_launch_s *handoff_launch;   /* 只在这次回调期间有效 */
+        const kelp_handoff_windows_s *handoff_windows; /* 只在这次回调期间有效 */
     } data;
 } kelp_effect_s;
 
@@ -672,6 +757,15 @@ uint32_t kelp_abi_version(void);
  *   "state_dir": "…"   侧栏状态读写 <state_dir>/state.toml。
  *       这两项省略时走 XDG 默认路径（~/.config/kelp、~/.local/state/kelp）。进程内测试
  *       指到临时目录，不碰用户的文件。
+ *   "handoff": {"socket": "…", "nonce": "…", "pid": 123}（ABI 28）
+ *       这个进程是升级交接起的（见"升级交接"一节）。Swift 在命令行参数里看到
+ *       --kelp-handoff <socket> <nonce> <pid> 时原样填进来。这时 argv_json 带着 nonce：Rust 不把
+ *       argv_json 写进日志（和 KELP_TOKEN 一样处理），Swift 也不打印命令行参数。有这个键时 Rust：
+ *       kelp_app_start 不开默认的 tab，不建 IPC 的 socket，不建命令行工具目录，不清别的实例留下的
+ *       目录（这些都从旧进程接过来，设计 §4.1）；kelp_window_restore 一律返回 false。
+ *       Swift 这边也一样：restoreWindow 交回来的窗口不建（completionHandler 给 nil），
+ *       applicationDidFinishLaunching 不开默认窗口，改调 kelp_app_handoff_accept。
+ *       存根：Rust 不认这个键，照没有处理（kelp_app_handoff_accept 发 HANDOFF_ABANDONED）。
  * host 在调用期间拷走，app_ud 原样传回给每个回调。失败返回 NULL，原因写日志。
  */
 kelp_app_t kelp_app_new(const kelp_host_s *host, void *app_ud, const char *argv_json);
@@ -1091,6 +1185,7 @@ void kelp_string_free(kelp_string_s s);
  *   "app_name": "Kelp",
  *   "app_items": [<item>…],              应用菜单里 About 下面那组，空就不加这组和分隔线
  *   "quit": {"id": 40, "shortcut": <shortcut> 或 null},   标题由 Swift 拼成 "Quit Kelp"
+ *   "restart": {"id": <命令号>, "shortcut": null},        （ABI 28，可以没有）见下
  *   "menus": [{"title": "Shell", "role": "normal" 或 "window", "items": [<item>…]}, …]
  * }
  * <item>：
@@ -1107,6 +1202,10 @@ void kelp_string_free(kelp_string_s s);
  *   字母已经是大写、带 Shift 的符号已经是 Shift 之后的字符（"{"），原样设成 keyEquivalent，
  *   不要转小写；方向键、翻页键是 AppKit 的功能键码位（U+F700 等）。
  * 标题按 AGENTS.md 的 HIG title-style 写，Swift 原样用。
+ * restart：Swift 在应用菜单里 Quit 的上面加一项，标题拼成 "Restart Kelp"，和 Quit 之间不加分隔线。
+ *   没有这个键时不加这一项。能不能用照常问 kelp_app_validate_command（正在交接、有模态的东西开着时
+ *   为 false），选中照常走 kelp_app_command / kelp_window_command。角落按钮和 `kelp restart` 走
+ *   同一条命令。存根：Rust 不给这个键（交接做完以前）。
  *
  * JSON 里没有系统自己的项，Swift 用 AppKit 的标准 action 自己加，标题同样是 title-style：
  *   应用菜单的 About Kelp（orderFrontStandardAboutPanel:）、Services（NSApp.servicesMenu）、
@@ -1200,7 +1299,8 @@ void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
  * - selection_text：选区的文字（writeSelectionToPasteboard）。拿着活动 pane 的内核锁拼选区
  *   文字（和 ⌘C 是同一条路径），选区越大拿锁越久。【实测，release 构建，2026-10-22，机器负载
  *   7.5–8.7】选中整个视口：200x50 约 0.1 ms，1000x300 约 0.9 ms；Select All 加满回滚
- *   （默认 10 MiB）：200x50 约 2.4 ms（1.1 MB），1000x300 带组合字符约 3.6 ms（1.5 MB）。
+ *   （上限 10 MiB 时量的）：200x50 约 2.4 ms（1.1 MB），1000x300 带组合字符约 3.6 ms（1.5 MB）。
+ *   默认上限现在是 50 MiB，【推断】回滚写满时约是这里的 5 倍，压着的页还要先解开。
  * - visible_text：屏幕上看得到的文字，行之间是 \n，行尾的空格去掉（accessibilityValue）。读的是
  *   上一帧画出来的快照，不拿终端内核的锁，所以不挡 PTY 线程。正在画这一帧时是 {NULL, 0}
  *   （AppKit 不会在画的时候问，只是兜底）。耗时【实测，release 构建，2026-10-22，两次测量，
@@ -1292,6 +1392,7 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
 #define KELP_A11Y_ITEM_NEW_TAB 2        /* 加号 */
 #define KELP_A11Y_ITEM_SIDEBAR_TOGGLE 3 /* 侧栏开关 */
 #define KELP_A11Y_ITEM_GROUP_MENU 4     /* 侧栏节标题那一行的分组按钮 */
+#define KELP_A11Y_ITEM_RESTART 5        /* 角落里的重启按钮（ABI 28） */
 
 /*
  * chrome 上现在的元素。*out 是 UTF-8 的 JSON，Rust 分配，用完调 kelp_string_free：
@@ -1304,7 +1405,9 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  *      {"kind": 4, "rect": […], "label": "Group Tabs", "value": "By Status"},
  *      {"kind": 1, "id": 3, "rect": […], "visible": true, "expanded": false,
  *       "label": "Needs Attention, 3 tabs, Waiting for you"},
- *      {"kind": 0, "id": 5, "rect": […], "visible": true}, …]}
+ *      {"kind": 0, "id": 5, "rect": […], "visible": true}, …,
+ *      {"kind": 5, "rect": […], "label": "Restart Kelp",
+ *       "help": "Kelp 1.2 is installed. Restart to use it."}]}
  * - orientation：tab 在上方时 "horizontal"，在侧栏里时 "vertical"（侧栏收起时也是）。给容器的
  *   accessibilityOrientation 用。不认识的值当 "horizontal"。
  * - bar：整条 tab 栏，或者整条侧栏（含头部和节标题那一行）。侧栏收起时是 null：tab 都看不见，
@@ -1331,6 +1434,9 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  *   - visible：tab 和 group 有。滚出了 tab 条或侧栏露出来的区域时为 false，rect 是滚过去的位置
  *     （在露出区外面），可以用 KELP_A11Y_SCROLL_TO_VISIBLE 滚进来。按钮一直是看得见的，不带这个键。
  *   - value：只有分组按钮有，是现在的分组方式的显示名："None"、"By Status"、"By Project"。
+ *   - restart（ABI 28）：角落里的重启按钮，排在最后。装了新版本时才有（kelp_app_set_installed_version），
+ *     侧栏收起时没有。help 是可选的键，现在只有它带：和它的 tooltip 一样，Swift 有就设
+ *     accessibilityHelp。
  *   - 拖 tab 期间：系统拖动会话里被拖的 tab 列在原位；tab 条里拖动排序时也列在原位（松手前顺序
  *     没变）。
  * 只在被问时算，不派发效果，不改状态。Swift 在画完一帧以后作废缓存（和 kelp_window_a11y_view 一样），
@@ -1348,7 +1454,7 @@ bool kelp_window_a11y_chrome(kelp_window_t win, kelp_string_s *out);
 typedef enum {
     /* tab：切过去（同 kelp_tab_select）。group：收起或展开（同点它）。new_tab：新 tab（同菜单的
      * New Tab）。sidebar_toggle：收起或展开侧栏（同菜单）。group_menu：在按钮下面弹分组菜单
-     * （POPUP_MENU，同点它）。 */
+     * （POPUP_MENU，同点它）。restart：同点它（RESTART 命令，同菜单的 Restart Kelp）。 */
     KELP_A11Y_PRESS = 0,
     /* 只有 tab：关掉，和点 × 一样：里面有任务在跑时先确认（SHOW_DIALOG）。 */
     KELP_A11Y_CLOSE = 1,
@@ -1459,6 +1565,103 @@ kelp_string_s kelp_config_event(kelp_app_t app, const char *json);
 /* 设置窗口关了：丢掉状态。之后的 kelp_config_event 返回 {NULL, 0}，再打开先调
  * kelp_config_open。 */
 void kelp_config_close(kelp_app_t app);
+
+/* ---- 升级交接（ABI 28，docs/design/upgrade-handoff.md） ------------------------------- */
+
+/*
+ * 旧进程把 shell（PTY 的 master fd）、终端内容、窗口和 tab 的布局交给新版本的进程，shell 不断。
+ * 流程见设计 §3。旧进程这边：RESTART 命令 → HANDOFF_LAUNCH → kelp_app_handoff_launched →
+ * HANDOFF_COLLECT → kelp_app_handoff_send → HANDOFF_DONE → kelp_app_handoff_exit。新进程这边：
+ * argv_json 的 handoff 键 → kelp_app_handoff_accept → HANDOFF_WINDOWS → kelp_window_adopt（每个
+ * 窗口）→ kelp_app_handoff_windows_ready → HANDOFF_COMMITTED（或者 HANDOFF_ABANDONED）。
+ * 失败时的提示都由 Rust 经 SHOW_DIALOG 发，Swift 不用拼文案。
+ * 存根（交接做完以前）：除 kelp_app_set_installed_version 外，下面的函数都不做事，各自写着存根时
+ * 返回什么；调了的记 warn。
+ */
+
+/* 新进程起来了。pid 是 NSRunningApplication.processIdentifier。Rust 用它核对连上来的是谁
+ * （LOCAL_PEERPID），交接放弃时按它杀掉新进程。只往队列里发消息，任何回调里都可以调。
+ * 存根：记 warn，什么也不做。 */
+void kelp_app_handoff_launched(kelp_app_t app, int32_t pid);
+
+typedef enum {
+    KELP_HANDOFF_LAUNCH_NOT_FOUND = 0, /* 包的路径上没有东西，或者读不了 Info.plist */
+    KELP_HANDOFF_LAUNCH_SIGNATURE = 1, /* 验签不过（bundle id 不同、签名无效、team 不同） */
+    KELP_HANDOFF_LAUNCH_FAILED = 2,    /* openApplication 报错 */
+} kelp_handoff_launch_error_e;
+
+/* 没能起新进程。reason 是 kelp_handoff_launch_error_e。Rust 删掉 socket，按设计 §5.3 发
+ * SHOW_DIALOG。只往队列里发消息，任何回调里都可以调。存根：记 warn，什么也不做。 */
+void kelp_app_handoff_launch_failed(kelp_app_t app, uint8_t reason);
+
+/* kelp_app_handoff_send 的一项。 */
+/* kelp_handoff_window_s: size 24, align 8; win 0, bytes 8, len 16 */
+typedef struct {
+    kelp_window_t win;
+    const uint8_t *bytes; /* Swift 自己编的窗口描述（设计 §3.5），Rust 不解析，原样交给新进程 */
+    size_t len;           /* 不超过 4 KiB */
+} kelp_handoff_window_s;
+
+/* 交出所有终端窗口的几何，然后 Rust 停读、导出、发 HELLO（设计 §3.4 第 3、4 步）。只在收到
+ * HANDOFF_COLLECT 以后调。windows 里每个活着的终端窗口一项，顺序是从前到后（第一项是最前面的
+ * 窗口）；不在里面的窗口用默认的几何。只在调用期间读 windows 和 bytes。
+ * 立即返回：停读、导出、传状态都在后台做。之后旧窗口还照常画（显示的是停读那一刻的内容），但
+ * 不再接受输入，按键和粘贴都丢掉（Rust 丢，Swift 不用管），回退以后也不补发。结果经 HANDOFF_DONE
+ * （成功）或者 SHOW_DIALOG（回退，所有 pane 已经接着读写了）回来。存根：记 warn，什么也不做。 */
+void kelp_app_handoff_send(kelp_app_t app, const kelp_handoff_window_s *windows, size_t count);
+
+/* 正常时不返回：写完日志以后直接 _exit(0)。不跑析构，不走 NSApp.terminate、
+ * applicationWillTerminate、kelp_app_free（这几条都会挂断 shell、删掉交给新进程的 socket 和目录，
+ * 设计 §3.6）。只在收到 HANDOFF_DONE 以后调；别的时候调，记 error 后返回，什么也不做。
+ * 不要在效果回调里调：要等下一轮 run loop，orderOut 才会真的生效。
+ * 存根：Rust 从来不发 HANDOFF_DONE，所以一律按"别的时候调"处理：记 error，返回。 */
+void kelp_app_handoff_exit(kelp_app_t app);
+
+/* 新进程开始接手：连 socket、发 HI、收 HELLO、导入（设计 §3.4）。立即返回，都在后台做。结果是
+ * HANDOFF_WINDOWS（收齐了，请 Swift 建窗口）或者 HANDOFF_ABANDONED（放弃）。只调一次，
+ * argv_json 里没有 handoff 时什么也不做。
+ * 存根：不管有没有 handoff 键，记 warn，在这次调用返回前发 HANDOFF_ABANDONED。 */
+void kelp_app_handoff_accept(kelp_app_t app);
+
+/* 把交接里的第 index 个窗口接到 win 上（对应 S2 的 kelp_window_restore）：tab、pane、分屏、标题
+ * 都是旧进程的，pane 接着用旧的 shell。在 kelp_window_new 之后、第一次 kelp_window_set_titlebar
+ * 之前调。index 不认识、已经接过、调的时机不对时返回 false，这个窗口照常是空的（Swift 关掉它）。
+ * 存根：返回 false。 */
+bool kelp_window_adopt(kelp_window_t win, uint64_t index);
+
+/* HANDOFF_WINDOWS 里的窗口都建好了（接没接成都算），Rust 回 READY（设计 §3.4 第 5 步）。没接上的
+ * 窗口里的 pane 挪进第一个接上的窗口；一个都没接上时，旧进程还在就回 NAK（旧进程回退），旧进程
+ * 已经没了就发 NEW_WINDOW，所有 pane 放进去。存根：记 warn，什么也不做。 */
+void kelp_app_handoff_windows_ready(kelp_app_t app);
+
+typedef enum {
+    KELP_INSTALLED_SAME = 0,        /* 磁盘上的包和自己是同一个构建（或者包不在、读不了） */
+    KELP_INSTALLED_NEW_BUILD = 1,   /* 构建不同，版本号一样（开发期间每次 --install 都是这样） */
+    KELP_INSTALLED_NEW_VERSION = 2, /* 构建不同，版本号也不同 */
+} kelp_installed_e;
+
+/*
+ * 磁盘上的 Kelp 和正在跑的自己比（设计 §2.5.1）。"是不是同一个构建"按主可执行文件的 CDHash 比，
+ * 不按版本号：开发期间每次 --install 的 CFBundleShortVersionString 和 CFBundleVersion 都一样。
+ * - change 是 kelp_installed_e，不认识的值当 SAME（记 warn）。Rust 只按 change != SAME 决定角落按钮
+ *   显示不显示。
+ * - version 是新包的 CFBundleShortVersionString（\0 结尾的 UTF-8，只在调用期间有效），只用来显示：
+ *   NEW_VERSION 时 tooltip 写 "Kelp 1.2 is installed. Restart to use it."；NEW_BUILD 时写
+ *   "A new build of Kelp is installed. Restart to use it."，不用 version。SAME 时传 NULL（传了也不看）。
+ *   NEW_VERSION 时 version 是 NULL、不是 UTF-8，或者清理以后是空的，当 NEW_BUILD。清理：去掉看不见
+ *   的字符，超过 32 个字符时截断、末尾加 …。
+ * Rust 下一次 tick 记进"有新版本"的状态，变了就重新排 chrome。只往队列里发消息，任何回调里都可以调。
+ * Swift：
+ * - 启动时尽早取一次自己的 CDHash，存起来：SecCodeCopySelf → SecCodeCopySigningInformation 的
+ *   kSecCodeInfoUnique。它读的是可执行文件现在那个路径上的签名，不是内存里正在跑的代码：旧包
+ *   被挪走还能取到，被删掉以后就取不到了（实测返回 100002）。
+ *   所以不能等到要比较时再取；
+ * - 监视 Bundle.main.bundleURL 所在的目录（DispatchSource，空闲时不唤醒），变了以后等它稳定
+ *   1 s，取新包主可执行文件的 CDHash（SecStaticCodeCreateWithPath → 同一个键）和版本号；
+ * - 和上次报的结果一样时不重复报；取不到 CDHash（没签名、包不完整）当作 SAME，不报"有新版本"。
+ * 这个函数不是存根。
+ */
+void kelp_app_set_installed_version(kelp_app_t app, const char *version, uint8_t change);
 
 #ifdef __cplusplus
 }

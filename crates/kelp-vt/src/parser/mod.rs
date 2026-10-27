@@ -42,6 +42,8 @@ use core::mem::MaybeUninit;
 use core::str;
 
 mod params;
+// Kelp: state export for the upgrade handoff (P-8).
+mod handoff;
 
 pub use params::{Params, ParamsIter};
 

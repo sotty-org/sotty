@@ -1598,6 +1598,130 @@ pub unsafe extern "C" fn kelp_window_restore(
     })
 }
 
+// ---- 升级交接（ABI 28）。交接还没做：除 kelp_app_set_installed_version 外都是存根，行为写在
+// kelp.h 里，调了的记 warn（kelp_app_handoff_exit 记 error）。
+
+/// 交接还没做时的存根：记一条 warn，名字以外什么都不记（参数里可能有 pid、窗口描述）。
+fn handoff_stub(name: &str) {
+    warn!("{name}: the upgrade handoff is not implemented yet; ignored");
+}
+
+/// # Safety
+///
+/// 同 [`kelp_dialog_result`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_handoff_launched(app: *mut App, _pid: i32) {
+    entry("kelp_app_handoff_launched", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_handoff_launched") }.is_some() {
+            handoff_stub("kelp_app_handoff_launched");
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_dialog_result`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_handoff_launch_failed(app: *mut App, _reason: u8) {
+    entry("kelp_app_handoff_launch_failed", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_handoff_launch_failed") }.is_some() {
+            handoff_stub("kelp_app_handoff_launch_failed");
+        }
+    })
+}
+
+/// # Safety
+///
+/// `app` 同 [`kelp_app_free`]。存根不读 `windows`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_handoff_send(
+    app: *mut App,
+    _windows: *const abi::KelpHandoffWindow,
+    _count: usize,
+) {
+    entry("kelp_app_handoff_send", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_handoff_send") }.is_some() {
+            handoff_stub("kelp_app_handoff_send");
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_handoff_exit(app: *mut App) {
+    entry("kelp_app_handoff_exit", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_handoff_exit") }.is_some() {
+            // 没发过 HANDOFF_DONE：照 kelp.h，"别的时候调"记 error、返回，不退出。
+            error!("kelp_app_handoff_exit: no handoff has finished; ignored");
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_handoff_accept(app: *mut App) {
+    entry("kelp_app_handoff_accept", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_handoff_accept") } {
+            a.handoff_accept();
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_adopt(win: *mut Window, _index: u64) -> bool {
+    entry("kelp_window_adopt", false, || {
+        // SAFETY: 调用方保证。
+        if unsafe { window_ref(win, "kelp_window_adopt") }.is_some() {
+            handoff_stub("kelp_window_adopt");
+        }
+        false
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_handoff_windows_ready(app: *mut App) {
+    entry("kelp_app_handoff_windows_ready", (), || {
+        // SAFETY: 调用方保证。
+        if unsafe { app_ref(app, "kelp_app_handoff_windows_ready") }.is_some() {
+            handoff_stub("kelp_app_handoff_windows_ready");
+        }
+    })
+}
+
+/// # Safety
+///
+/// `app` 同 [`kelp_dialog_result`]；`version` 是 NULL 或者以 \0 结尾、调用期间有效的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_installed_version(
+    app: *mut App,
+    version: *const c_char,
+    change: u8,
+) {
+    entry("kelp_app_set_installed_version", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_app_set_installed_version") } {
+            // SAFETY: 调用方保证。
+            let version = unsafe { c_text(version, "kelp_app_set_installed_version") };
+            a.set_installed_version(version, change);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{c_char, c_void};
@@ -1684,6 +1808,14 @@ mod tests {
             kelp_config_open: fn(*mut App) -> KelpString;
             kelp_config_event: fn(*mut App, *const c_char) -> KelpString;
             kelp_config_close: fn(*mut App) -> ();
+            kelp_app_handoff_launched: fn(*mut App, i32) -> ();
+            kelp_app_handoff_launch_failed: fn(*mut App, u8) -> ();
+            kelp_app_handoff_send: fn(*mut App, *const KelpHandoffWindow, usize) -> ();
+            kelp_app_handoff_exit: fn(*mut App) -> ();
+            kelp_app_handoff_accept: fn(*mut App) -> ();
+            kelp_window_adopt: fn(*mut Window, u64) -> bool;
+            kelp_app_handoff_windows_ready: fn(*mut App) -> ();
+            kelp_app_set_installed_version: fn(*mut App, *const c_char, u8) -> ();
         }
     }
 

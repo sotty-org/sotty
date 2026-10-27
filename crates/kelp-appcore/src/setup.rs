@@ -49,8 +49,10 @@ pub fn term_config(
     TermConfig {
         // 和 Pane 交给 PTY 的一样夹过：TerminalCore::resize 的约定是内核按原样使用。
         size: size.clamped(),
-        // libghostty 的经验：按字节限制才快（handoff §4）。默认 10 MiB，和 kelp-vt 再对。
-        scrollback_bytes: 10 << 20,
+        // 按字节限制，每个 pane 50 MiB，按没压的大小算（kelp-vt-compress.md §1）。冷的历史页压起来：
+        // 写满再压完，footprint 只剩约 7–35 MiB（§9）。全部常驻时改列数，旧页要到 reflow 写完才
+        // 全部释放，峰值约是上限的 2 倍（400×120 时 103–107 MiB），以后另做降峰值。
+        scrollback_bytes: 50 << 20,
         palette,
         identity: Identity {
             name: "Kelp".to_owned(),

@@ -7,6 +7,7 @@
 
 mod command;
 mod diacritics;
+mod handoff;
 mod payload;
 pub(crate) mod placeholder;
 mod png;

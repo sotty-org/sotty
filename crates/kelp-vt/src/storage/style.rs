@@ -49,6 +49,20 @@ impl StyleTable {
         self.styles.len()
     }
 
+    /// 现在的容量（满了先压缩再翻倍的那个数），导出用。
+    pub(crate) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// 导入时恢复容量。不能比现有的样式少，也不能超过上限。
+    pub(crate) fn set_cap(&mut self, cap: usize) -> bool {
+        let ok = (self.styles.len()..=MAX_STYLE_CAP).contains(&cap);
+        if ok {
+            self.cap = cap;
+        }
+        ok
+    }
+
     /// 清空，容量留着：页从 pool 拿回来写同样多的样式时不用再分配。
     pub(crate) fn clear(&mut self) {
         self.styles.clear();
