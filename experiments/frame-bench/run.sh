@@ -12,6 +12,9 @@
 #   experiments/frame-bench/run.sh check   无窗口自检（kelp-ffi tests/frame_bench.rs）。跑起来约 10 秒，
 #                                          第一次还要先编译带 frame-stats 的 kelp-ffi 测试（debug）
 #   experiments/frame-bench/run.sh run     先自检，过了才开窗口量。窗口会出现在屏幕上，要事先得到用户授权
+#   experiments/frame-bench/run.sh links   同 run，但比的是 cat 的内容（docs/design/url-detect.md §4）：
+#                                          项目源码（几乎没有网址和路径）和满屏网址、图片路径的文字，
+#                                          都用 app 默认的画法，交错着各跑三遍，一共 6 个窗口
 #
 # 窗口显示但不抢焦点：activation policy 是 accessory、不激活、orderFrontRegardless、不 makeKey。按键
 # 在 Session 里合成，不经过系统事件队列。shell 用临时的 HOME、ZDOTDIR（.zshrc 里 unset HISTFILE），
@@ -146,7 +149,8 @@ build)
     KELP_FFI_FEATURES=frame-stats scripts/macos-dev.sh release
     ls -l "$swift"
     ;;
-run)
+run | links)
+    mode=$1
     out=${FRAME_BENCH_OUT:?set FRAME_BENCH_OUT to an empty directory}
     mkdir -p "$out"
     [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }
@@ -163,6 +167,27 @@ run)
     file=$tmp/cat.txt
     while [ "$(stat -f %z "$file" 2>/dev/null || echo 0)" -lt 33554432 ]; do cat "$src" >>"$file"; done
     rm "$src"
+    # links 用的另一份：一样大，每行一两个网址或者图片路径，有的长到折行（只是文字，不碰文件系统）。
+    if [ "$mode" = links ]; then
+        urls=$tmp/urls.txt
+        python3 -I -c '
+import sys
+out, i, size = [], 0, int(sys.argv[1])
+total = 0
+while total < size:
+    i += 1
+    n = i * 2654435761 % 100000
+    if i % 3 == 0:
+        line = f"- PNG: /private/tmp/claude-501/run/{n}/shot.png and ~/Desktop/{n}.jpg"
+    elif i % 7 == 0:
+        line = "  saved " + "/private/tmp/claude-501/long-directory-name" * 5 + f"/shot-{n}.png"
+    else:
+        line = f"GET https://api.example.com/v1/items/{n}?page={n % 7} 200 (see https://docs.example.com/errors#E{n % 50})."
+    out.append(line)
+    total += len(line) + 1
+sys.stdout.write("\n".join(out) + "\n")
+' 33554432 >"$urls"
+    fi
 
     run_one() {
         local name=$1
@@ -250,10 +275,23 @@ run)
             run_one "swift-link-fl$2-$3" "$swift" -KelpDisplayLink YES
         fi
     }
-    # runloop 放在第一个：开关没生效的话，第一个 Swift 窗口就停下
-    swift_one runloop 2 1; swift_one link 2 1; swift_one link 1 1; swift_one runloop 1 1
-    swift_one link 1 2; swift_one runloop 1 2; swift_one runloop 2 2; swift_one link 2 2
-    swift_one runloop 1 3; swift_one link 2 3; swift_one link 1 3; swift_one runloop 2 3
+    # 一遍 links：cat 哪一份（plain、urls）、第几轮。不传画法和 frame latency，用 app 的默认值。
+    links_one() {
+        latency=
+        if [ "$1" = urls ]; then file=$urls; else file=$plain; fi
+        run_one "links-$1-$2" "$swift"
+    }
+    if [ "$mode" = links ]; then
+        plain=$file
+        links_one plain 1; links_one urls 1
+        links_one urls 2; links_one plain 2
+        links_one plain 3; links_one urls 3
+    else
+        # runloop 放在第一个：开关没生效的话，第一个 Swift 窗口就停下
+        swift_one runloop 2 1; swift_one link 2 1; swift_one link 1 1; swift_one runloop 1 1
+        swift_one link 1 2; swift_one runloop 1 2; swift_one runloop 2 2; swift_one link 2 2
+        swift_one runloop 1 3; swift_one link 2 3; swift_one link 1 3; swift_one runloop 2 3
+    fi
     rm -rf "$tmp"
     tmp=
     library_kelp >"$out/library-after.txt"
@@ -262,7 +300,7 @@ run)
     python3 -I "$here/summarize.py" "$out"/*.jsonl | tee "$out/summary.md"
     ;;
 *)
-    echo "usage: $0 build | check | run" >&2
+    echo "usage: $0 build | check | run | links" >&2
     exit 2
     ;;
 esac
