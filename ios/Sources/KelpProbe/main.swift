@@ -12,6 +12,8 @@ final class Probe {
     private var lease: UInt64?
     private var wrote = false
     private var start: DispatchTime?
+    private var observedMS: Double?
+    private var releaseID: UInt64?
     private let pairing: Pairing
     private let marker: String?
     init(pairing: Pairing, marker: String?) { self.pairing = pairing; self.marker = marker }
@@ -24,7 +26,7 @@ final class Probe {
     private func request(_ type: String) -> ClientRequest { next += 1; return ClientRequest(id: next, type: type) }
     private func finish(_ success: Bool, reason: String) {
         guard !finished else { return }; finished = true; passed = success
-        let elapsed = start.map { Double(DispatchTime.now().uptimeNanoseconds - $0.uptimeNanoseconds) / 1e6 }
+        let elapsed = observedMS
         var report: [String: Any] = ["ok": success, "reason": reason]
         if let elapsed { report["input_to_state_ms"] = elapsed }
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
@@ -51,9 +53,10 @@ final class Probe {
                 if !wrote, lease == nil {
                     wrote = true
                     var acquire = request("acquire"); acquire.view = view; acquire.setGeometry(.initial); transport?.send(acquire)
-                } else if let marker, start != nil, state.lines.map({ $0.map(\.text).joined() }).joined().contains(marker) {
-                    var release = request("release"); release.terminal = selected; release.lease = lease; transport?.send(release)
-                    finish(true, reason: "input_echoed_in_state")
+                } else if let marker, let start, releaseID == nil, state.lines.map({ $0.map(\.text).joined() }).joined().contains(marker) {
+                    observedMS = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+                    var release = request("release"); release.terminal = selected; release.lease = lease
+                    releaseID = release.id; transport?.send(release)
                 }
             case .control(_, let terminal, let lease):
                 self.lease = lease
@@ -62,7 +65,8 @@ final class Probe {
                 input.input = TerminalInput.text(marker).wirePayload
                 start = .now(); transport?.send(input)
             case .failure: finish(false, reason: "host_error")
-            case .ack: break
+            case .ack(let id, let status, _):
+                if id == releaseID && status == "ok" { finish(true, reason: "input_echoed_and_control_released") }
             }
         }
     }
