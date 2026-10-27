@@ -212,6 +212,9 @@ fn page_cap(cols: u16, rows: u16) -> u16 {
     by_bytes.max(rows as usize * 2 + 8).min(u16::MAX as usize) as u16
 }
 
+/// 导入时压着的页记的账的上限（1 TiB）。
+const MAX_PACKED_ACCOUNTED: u64 = 1 << 40;
+
 /// 导入一个页链表（`crate::handoff`）：头一段给出列数、行数和页数，然后一页一段。
 pub(crate) struct ListImport {
     cols: u16,
@@ -235,23 +238,19 @@ impl ListImport {
             return handoff::corrupt("more pages than announced");
         }
         let live = r.b()?;
-        let accounted = r.usize()?;
         let serial = self.next_serial;
         self.next_serial += 1;
         let slot = if live {
             let mut page = Page::import_live(r, serial)?;
-            // 记的账不能低于导入以后的实际占用（`check_with`），scrollback 的上限才管得住内存。
-            let real: usize = page.capacity_bytes().iter().sum();
-            let accounted = if self.left == 1 {
-                0
-            } else {
-                accounted.max(real)
-            };
+            // 常驻页的账只看内容（`Page::bytes`），当场重算：历史页照进 scrollback 时那样 `settle`，内存不比账多。
+            let accounted = if self.left == 1 { 0 } else { page.settle() };
             page.serial = serial;
             self.accounted.push_back(accounted);
             Slot::Live(page)
         } else {
-            self.accounted.push_back(accounted);
+            // 上限只防各页相加时溢出：真的页记的账远小于它。
+            self.accounted
+                .push_back(r.upto(MAX_PACKED_ACCOUNTED)? as usize);
             Slot::Packed(Packed::import(r, serial)?)
         };
         r.done()?;
@@ -316,12 +315,11 @@ impl PageList {
         self.pages.len()
     }
 
-    /// 第 `i` 页：常驻还是压着、记的账、页本身。
+    /// 第 `i` 页：常驻还是压着、页本身。压着的页还写记的账；常驻页的账导入时从内容重算。
     pub(crate) fn export_page(&self, i: usize, out: &mut Out) {
         match &self.pages[i] {
             Slot::Live(p) => {
                 out.b(true);
-                out.u(self.accounted[i] as u64);
                 p.export_live(out);
             }
             Slot::Packed(p) => {
@@ -1303,6 +1301,27 @@ fn fix_edge(page: &mut Page, i: usize, old_cols: u16, cols: u16) {
 mod tests {
     use super::super::{Cell, RowFlags, Wide};
     use super::*;
+
+    /// 交接导入：压着的页记的账大得离谱时返回 Err，不拿它去加 `history_bytes`（会溢出）。
+    #[test]
+    fn import_refuses_a_huge_packed_account() {
+        let mut page = Page::new(80, 2, 1);
+        page.push_blank_row();
+        let packed = |accounted: u64| {
+            let mut out = Out::default();
+            for v in [80, 2, 0, 2] {
+                out.u(v);
+            }
+            let head = out.buf.len();
+            out.b(false);
+            out.u(accounted);
+            page.pack().export(&mut out);
+            let mut imp = PageList::import_head(&mut In::new(&out.buf)).unwrap();
+            imp.page(&mut In::new(&out.buf[head..]))
+        };
+        assert!(packed(MAX_PACKED_ACCOUNTED).is_ok());
+        assert!(packed(u64::MAX).is_err());
+    }
 
     fn write_line(list: &mut PageList, y: usize, text: &str) {
         write_at(list, y, 0, text);

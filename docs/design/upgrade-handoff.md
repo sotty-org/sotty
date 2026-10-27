@@ -303,7 +303,7 @@
 - 格式：magic `KELPVT\0\0`、u32 格式版本，然后是一串段（标签、LEB128 长度、正文），最后是结束标签。正文用 LEB128（和压缩页同一套编码），不用 serde。同一个状态导出的字节固定。appcore 当不透明的字节。
 - 版本：读的一侧认 `OLDEST..=VERSION`，**至少还认上一个版本**。改了格式（包括压缩页的编码）就把 `VERSION` 加一，旧的读法留着。`crates/kelp-vt/tests/data/handoff-v<N>.bin` 是每个还认的版本的固定样本，格式一改测试就挂，每个样本都要读得进来。
 - 交：
-  - 两个屏幕（页、光标、样式、字符集、保存的光标、kitty 键盘栈）、alt 屏、模式和 saved_modes、滚动区和左右边距、tab stop、标题和 title_stack、cwd、只和默认值不同的调色板项、光标形状、超链接表、7501 状态记录、解析器的状态（切在序列中间也接得上）、视口位置（正在翻历史的，交接以后还停在原处）、待发的 replies、同步更新已经开了多久、每页的 accounted 字节数。
+  - 两个屏幕（页、光标、样式、字符集、保存的光标、kitty 键盘栈）、alt 屏、模式和 saved_modes、滚动区和左右边距、tab stop、标题和 title_stack、cwd、只和默认值不同的调色板项、光标形状、超链接表、7501 状态记录、解析器的状态（切在序列中间也接得上）、视口位置（正在翻历史的，交接以后还停在原处）、待发的 replies、同步更新已经开了多久、压着的页记的账（accounted 字节数）。常驻页的账只看内容，导入时 `settle` 以后重算，不交。
   - 压着的页原样拷字节；常驻的页先用压缩页的编码再写，导入时解成常驻页。
   - kitty 图片和摆放（含虚拟摆放），一张图一段原始数据。导入时一条条插回去，重建索引，每张图换新的 `ImageId`（渲染端按它缓存纹理，新进程从头解码）。Unicode placeholder 的格子本来就在页里。
 - 丢掉（不让导出失败，在 `ExportReport` 里记）：
@@ -448,7 +448,7 @@
 
 ### 10.1 每一支
 
-- **H1**（kelp-d9 方案 §8）：导出 → 导入 → 再导出字节相同；导入以后 difftest 的 Dump 和快照相同；两边再喂同一段输出，Dump、replies、events 相同；每个字节位置切一次（长语料随机 64 个切点）；变异（漏交字段、漏交 accounted、不交解析器状态、不查版本）。
+- **H1**（kelp-d9 方案 §8）：导出 → 导入 → 再导出字节相同；导入以后 difftest 的 Dump 和快照相同；两边再喂同一段输出，Dump、replies、events 相同；每个字节位置切一次（长语料随机 64 个切点）；变异（漏交字段、漏交压着的页的 accounted、导入时不重算常驻页的账、不交解析器状态、不查版本）。
 - **H2**：测试里用 `pty::new` 起写端（原型的 64 字节一行、带行号的写端，trap SIGHUP 写标记文件），读一段，`into_handoff`，经 socketpair + SCM_RIGHTS 交给测试进程 posix_spawn 起的辅助进程，辅助进程 `adopt` 接着读到 END：字节和行号守恒、SIGHUP 0 次、写端退出时辅助进程经 kqueue 或 EIO 知道。另测：注册时子进程已经退出；`into_handoff` 以后 drop `Handoff` 之外的东西不发 SIGHUP。
 - **H3**：一个测试辅助程序（cargo 的 test bin，posix_spawn 起，不经 LaunchServices）当新进程，测试进程里的 Session 当旧进程：
   - 守恒：同 H2，pane 数 1 和 50，交接点随机；
