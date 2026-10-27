@@ -1551,6 +1551,9 @@ bool kelp_window_restore(kelp_window_t win, const uint8_t *bytes, size_t len);
 
 /* ---- 设置窗口 -------------------------------------------------------------------------- */
 
+/* 快捷键编辑的 JSON 状态、录制/保存/冲突确认契约见 docs/design/shortcuts-editor.md。
+ * 使用原有 config 通道；只在持久化成功后切换运行时快照。 */
+
 /*
  * 设置窗口（docs/design/settings-window.md）。窗口和界面是 Swift 的，显示什么、改设置都由 Rust
  * 决定：整窗的状态是一段 JSON（kelp-appcore settings 模块的 SettingsWindow::view），界面上的

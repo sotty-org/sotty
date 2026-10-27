@@ -1,0 +1,61 @@
+# 快捷键编辑页契约
+
+阶段三，2026-10-27。已整合 main 的 `2ef8610b`，后续在独立开发分支完成。
+
+## 状态与事件
+
+继续使用 kelp_config_open / kelp_config_event，不新增 C ABI 函数。Settings 根状态新增 `shortcuts`，旧客户端可忽略；页列表改为 General、Appearance、Keyboard & Mouse（id=controls）、Shortcuts（id=shortcuts）、Import。Keyboard & Mouse 只保留鼠标选择与 macOS Text Editing 开关。
+
+```json
+{
+  "shortcuts": {
+    "revision": 1,
+    "editable": true,
+    "problem": null,
+    "commands": [{"id":"new_tab","title":"New Tab","group":"Windows & Tabs","bindings":[{"value":"cmd+t","display":"⌘T"}],"customized":false}],
+    "result": null,
+    "labels": {}
+  }
+}
+```
+
+revision 是本次设置窗口的乐观并发标记，与 Session 内部 revision 不同；文件路径/原文或有效快照发生变化就失效。不会把用户配置原文发给 Swift。语法错误、shortcuts/keyboard 配置错误或磁盘与有效绑定不同步时 editable=false，显示 problem，保留打开文件入口。
+
+修改事件（request_id 是 Swift 生成的字符串，每次请求唯一）：
+
+```json
+{"action":"shortcuts_set","request_id":"r1","revision":1,"command":"new_tab","shortcuts":["cmd+d"],"replace_conflicts":false}
+{"action":"shortcuts_restore","request_id":"r2","revision":1,"command":"new_tab","replace_conflicts":false}
+{"action":"shortcuts_restore_all","request_id":"r3","revision":1}
+```
+
+解绑是 set 的空数组；移除一条是 set 的剩余数组；恢复默认必须删除配置覆盖。Restore All 在 UI 确认后发出。Save 前不写盘。
+
+result 固定有 request_id、status、message、can_replace；status 为 saved、conflict、invalid、stale、save_failed。conflict 的 message 列出所有被移走组合的命令，并说明最后一个组合被移除的情况。can_replace=true 才显示 Replace；再次发送同一候选与 revision、replace_conflicts=true（新request_id），Rust 只接受曾预览过的相同提案。文件或快照变化时拒绝旧确认，不自动重试。saved 后清理编辑候选；其他结果保留候选。
+
+录制通过同一通道交 Rust 归一化，事件：
+
+```json
+{"action":"shortcuts_record","request_id":"r4","key":{"action":0,"mods":8,"keycode":17,"text":"t","unshifted_codepoint":116}}
+```
+
+key 字段与现有 KeyFields / kelp_key_s 相同（action 取 KELP_ACTION_PRESS）；FFI 转换逻辑键后调用核心解析。result.status 为 recorded 或 invalid；recorded 另外有 binding={value,display}。不持久化、不改变当前有效绑定。录制仅在控件为 firstResponder 时进行；裸 Esc 取消，裸 Tab/Shift+Tab 导航，单独修饰键与重复事件不完成录制。Command 组合在控件 performKeyEquivalent 中拦下，不触发菜单或终端。
+
+## labels（由 Rust 提供，Swift 不拼产品文案）
+
+shortcuts.labels 提供字符串：intro、search、all、customized、unassigned、add、remove、restore、restore_all、change_title、record_prompt、save、cancel、replace、restore_all_title、restore_all_message、scope_note、terminal_note、open_file、no_results。缺省只为旧fixture解码使用，不作为真实产品文案。
+
+scope_note 说明：所有组合在焦点终端生效；其他窗口仅使用菜单主组合。terminal_note 说明：自定义组合会优先于终端程序处理，只能检测Kelp已知冲突。此阶段不声称检测系统保留组合。
+
+## 搜索与交互
+
+Shortcuts 独立页按 group 分组，支持名称/稳定ID/组合搜索、All / Customized / Unassigned 筛选；行用稳定ID定位。按钮显示组合，更多菜单始终可见，支持新增、移除和恢复。侧栏全局搜索收录快捷键并跳转稳定ID；跳入时清空页内旧筛选，避免隐藏目标。Open Settings File 固定侧栏底部。
+
+录制候选与有效绑定分开；Save 才提交。Esc、失焦、窗口关闭取消录制，不保存。冲突与保存错误保留候选；恢复操作遇到冲突同样先确认。原生控件支持键盘导航与无障碍标签；测试不显示真实窗口、不注入系统键鼠。
+
+## 持久化接口（内部）
+
+先定义后分工：
+
+- `kelp_import::edit::replace_section(base: &[u8], section: &str, snippet: &str) -> Result<String, EditError>`：snippet 仅包含目标顶层表；删除目标表里未出现的键，合并其余值。保留其他节与注释/换行；删键关联注释转为独立注释，不能静默丢失。支持普通/点号/内联表，拒绝不支持的形状而不是损坏配置。
+- `config_write::replace_section_checked(path, expected: Option<&kelp_import::edit::Config>, section, snippet, check, before_write) -> Result<(), SaveError>`：expected 为预览时读到的真实路径和原文；重读有变返回 Changed。合并、整份校验、备份、再次比较、一次原子文件替换。无文件时也检查是否被并发创建；保持符号链接。保存失败不发布快照。
