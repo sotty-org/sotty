@@ -375,10 +375,13 @@ fn top_corner(bar: Rect, reserve_x: f32, items: usize) -> Rect {
     }
 }
 
-/// 侧栏展开时的角落：侧栏底部的 footer。侧栏矮到头部、节标题那一行和它放不下时宽度为 0。
+/// 侧栏展开时的角落：侧栏底部的 footer。侧栏矮到头部、节标题那一行和它放不下时宽度为 0；
+/// 比 [`SQUEEZED_SIDEBAR`] 还窄（窗口本身比它窄，[`sidebar_limit`] 夹到了窗口宽）时也是 0，
+/// 免得按钮伸出侧栏。
 fn footer(sidebar: Rect, header: f32, items: usize) -> Rect {
     let bottom = sidebar.y + sidebar.h;
-    if items > 0 && sidebar.h >= header + SECTION_HEIGHT + FOOTER_HEIGHT {
+    let tall = sidebar.h >= header + SECTION_HEIGHT + FOOTER_HEIGHT;
+    if items > 0 && tall && sidebar.w >= SQUEEZED_SIDEBAR {
         Rect::new(sidebar.x, bottom - FOOTER_HEIGHT, sidebar.w, FOOTER_HEIGHT)
     } else {
         Rect::new(sidebar.x, bottom, 0.0, 0.0)
@@ -1416,5 +1419,27 @@ mod tests {
             min_size(&with_corner(top), 20.0),
             min_size(&input(top), 20.0)
         );
+    }
+
+    /// 窗口比 [`SQUEEZED_SIDEBAR`] 还窄时侧栏被夹到窗口宽（[`sidebar_limit`]）：这时没有 footer，
+    /// 按钮不会伸出侧栏。正好挤到最窄时还有。
+    #[test]
+    fn a_sidebar_narrower_than_squeezed_has_no_footer() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let at = |width| {
+                layout(&ChromeInput {
+                    width,
+                    min_grid_width: 300.0,
+                    ..with_corner(placement)
+                })
+            };
+            for width in [20.0, 30.0, SQUEEZED_SIDEBAR - 0.5] {
+                let c = at(width);
+                assert_eq!(c.tab_strip.w, width, "{placement:?} {width}");
+                assert_eq!(c.corner.w, 0.0, "{placement:?} {width}");
+            }
+            let c = at(SQUEEZED_SIDEBAR);
+            assert_eq!(c.corner.w, SQUEEZED_SIDEBAR, "{placement:?}");
+        }
     }
 }
