@@ -4,7 +4,7 @@
 #   scripts/gen-xcodeproj.py           重新生成
 #   scripts/gen-xcodeproj.py --check   和提交的比对，不一致时退出码 1（scripts/macos-dev.sh 先跑这个）
 # 文件列表都是扫描目录、排序得到的：macos/KelpShell/*.swift、macos/KelpShellTests/*.swift、
-# macos/Config/*.xcconfig、crates/kelp-appcore/shell-integration/zsh/*。对象 ID 由名字的 md5 算出，
+# macos/Config/*.xcconfig、crates/kelp-appcore/shell-integration/{zsh,bash,fish}/*。对象 ID 由名字的 md5 算出，
 # 同一个文件在哪个分支生成 ID 都一样。只用 Python 标准库。
 import hashlib
 import sys
@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MACOS = ROOT / "macos"
 PBXPROJ = MACOS / "Kelp.xcodeproj/project.pbxproj"
-ZSH_DIR = ROOT / "crates/kelp-appcore/shell-integration/zsh"
+SCRIPTS_DIR = ROOT / "crates/kelp-appcore/shell-integration"
 
 
 def files(directory, pattern):
@@ -23,13 +23,14 @@ def files(directory, pattern):
 SHELL_SRC = files(MACOS / "KelpShell", "*.swift")
 TEST_SRC = files(MACOS / "KelpShellTests", "*.swift")
 CONFIGS = files(MACOS / "Config", "*.xcconfig")
-ZSH = files(ZSH_DIR, "*")  # pathlib 的 * 也匹配点文件
+# 每种 shell 的脚本，写成 <shell>/<文件>。pathlib 的 * 也匹配点文件。
+SCRIPTS = [f"{shell}/{f}" for shell in ("zsh", "bash", "fish") for f in files(SCRIPTS_DIR / shell, "*")]
 
 # Run Script 阶段的脚本正文。
-SCRIPT = f"""# 命令行工具和 zsh 的 shell integration 脚本放进 app（docs/design/macos-shell.md §3.9、§4.1）。
+SCRIPT = f"""# 命令行工具和 shell integration 脚本放进 app（docs/design/macos-shell.md §3.9、§4.1）。
 # Copy Files 阶段不能改名，cargo 编出来的是 kelp，包里要叫 kelp-cli（主程序叫 Kelp，APFS 默认不分
 # 大小写）。输入和输出逐个文件声明（脚本沙盒只让碰声明过的）；文件列表由 scripts/gen-xcodeproj.py
-# 扫描 shell-integration/zsh 生成，那里加了文件要重新生成，kelp-appcore 的测试会检查。
+# 扫描 shell-integration 下的 zsh、bash、fish 生成，那里加了文件要重新生成，kelp-appcore 的测试会检查。
 set -eu
 cli="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/kelp-cli"
 # 要在 app 整体签名之前签好里面的可执行文件。codesign 会在文件旁边写临时文件，沙盒不让在包里写
@@ -42,10 +43,10 @@ cp "$KELP_RUST_LIB_DIR/kelp" "$signed"
 codesign --force --sign "${{EXPANDED_CODE_SIGN_IDENTITY:--}}" --timestamp=none \\
     --identifier com.hjdmlabs.kelp.cli "$signed"
 cp "$signed" "$cli"
-src="$SRCROOT/../crates/kelp-appcore/shell-integration/zsh"
-dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/shell-integration/zsh"
-mkdir -p "$dst"
-for file in {" ".join(ZSH)}; do
+src="$SRCROOT/../crates/kelp-appcore/shell-integration"
+dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/shell-integration"
+for file in {" ".join(SCRIPTS)}; do
+    mkdir -p "$dst/${{file%/*}}"
     rm -f "$dst/$file"
     cp "$src/$file" "$dst/$file"
 done
@@ -231,8 +232,8 @@ def generate():
     w("/* End PBXResourcesBuildPhase section */")
     w("")
     w("/* Begin PBXShellScriptBuildPhase section */")
-    inputs = ["$(KELP_RUST_LIB_DIR)/kelp"] + [f"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/{z}" for z in ZSH]
-    outputs = ["$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/kelp-cli"] + [f"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/{z}" for z in ZSH]
+    inputs = ["$(KELP_RUST_LIB_DIR)/kelp"] + [f"$(SRCROOT)/../crates/kelp-appcore/shell-integration/{z}" for z in SCRIPTS]
+    outputs = ["$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/kelp-cli"] + [f"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/{z}" for z in SCRIPTS]
     w(f"\t\t{oid('phase:script:app')} /* Copy Command Line Tool and Shell Integration */ = {{")
     w("\t\t\tisa = PBXShellScriptBuildPhase;")
     w("\t\t\tbuildActionMask = 2147483647;")

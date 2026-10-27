@@ -1001,7 +1001,7 @@ fn spawn_cat(a: &Args, grid: kelp_core::GridSize, path: &std::path::Path, typing
         }),
         working_directory: None,
         drain_on_exit: true,
-        env: Default::default(),
+        ..Default::default()
     };
     let size = pty::PtySize {
         num_lines: grid.rows,

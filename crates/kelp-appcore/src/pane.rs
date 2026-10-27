@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use kelp_core::{ClearOutcome, GridSize, KeyEvent, RenderSnapshot, TerminalCore};
 use kelp_term::io::{self as pty_io, PtyListener, PtyMsg, PtySender};
-use kelp_term::pty::{self, ForegroundProbe, Options, PtySize, Shell};
+use kelp_term::pty::{self, Argv0, ForegroundProbe, Options, PtySize, Shell};
 use kelp_term::sync::FairMutex;
 use log::warn;
 
@@ -71,6 +71,10 @@ pub struct SpawnOptions {
     pub ptys: pty_io::PtyTracker,
     /// 沿用的对外编号（会话恢复，调用方已经查过格式和有没有被占用）；None 时新生成一个。
     pub pane_id: Option<String>,
+    /// `shell` 是 None 时加在默认 shell 后面的参数（shell integration）。
+    pub default_shell_args: Vec<String>,
+    /// `shell` 是 None 时默认 shell 的 argv[0]。
+    pub default_shell_argv0: Argv0,
 }
 
 // 目录、命令行、环境变量的值可能带用户的路径、密码：环境变量只给名字，其余只给字节数。
@@ -82,6 +86,8 @@ impl std::fmt::Debug for SpawnOptions {
             env,
             ptys,
             pane_id,
+            default_shell_args,
+            default_shell_argv0,
         } = self;
         let shell = shell.as_ref().map(|(program, args)| {
             (
@@ -96,6 +102,8 @@ impl std::fmt::Debug for SpawnOptions {
             .field("env_names", &env)
             .field("ptys", ptys)
             .field("pane_id", pane_id)
+            .field("default_shell_args_len", &default_shell_args.len())
+            .field("default_shell_argv0", default_shell_argv0)
             .finish()
     }
 }
@@ -274,6 +282,8 @@ impl Pane {
             working_directory: options.cwd,
             drain_on_exit: true,
             env,
+            default_shell_args: options.default_shell_args,
+            default_shell_argv0: options.default_shell_argv0,
         };
         let pty = pty::new(&pty_options, pty_size(size))?;
         let child_pid = pty.child_pid();

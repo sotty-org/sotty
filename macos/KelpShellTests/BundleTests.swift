@@ -14,10 +14,13 @@ final class BundleTests: XCTestCase {
 
     func testTheAppCarriesTheScriptsAndTheTool() throws {
         let fm = FileManager.default
-        let zsh = app.appendingPathComponent("Contents/Resources/shell-integration/zsh")
-        for file in [".zshenv", ".zprofile", ".zshrc", ".zlogin", "LICENSE-vscode.txt"] {
+        let scripts = app.appendingPathComponent("Contents/Resources/shell-integration")
+        for file in [
+            "zsh/.zshenv", "zsh/.zprofile", "zsh/.zshrc", "zsh/.zlogin", "zsh/LICENSE-vscode.txt",
+            "bash/kelp.bash", "bash/LICENSE-vscode.txt", "fish/kelp.fish",
+        ] {
             XCTAssertTrue(
-                fm.fileExists(atPath: zsh.appendingPathComponent(file).path), "\(file) is missing")
+                fm.fileExists(atPath: scripts.appendingPathComponent(file).path), "\(file) is missing")
         }
         let cli = app.appendingPathComponent("Contents/MacOS/kelp-cli")
         XCTAssertTrue(fm.isExecutableFile(atPath: cli.path), "kelp-cli is missing")

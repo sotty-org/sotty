@@ -44,12 +44,30 @@ pub struct Options {
     /// Extra environment variables.
     pub env: HashMap<String, String>,
 
+    /// Kelp: 只在 `shell` 是 [`None`]、起默认 shell 时用：加在默认 shell 后面的参数（shell
+    /// integration 用它让 bash 读 Kelp 的启动脚本）。
+    pub default_shell_args: Vec<String>,
+
+    /// Kelp: 只在 `shell` 是 [`None`] 时用：默认 shell 的 argv[0]，macOS 以外忽略。
+    pub default_shell_argv0: Argv0,
+
     /// Specifies whether the Windows shell arguments should be escaped.
     ///
     /// - When `true`: Arguments will be escaped according to the standard C runtime rules.
     /// - When `false`: Arguments will be passed raw without additional escaping.
     #[cfg(target_os = "windows")]
     pub escape_args: bool,
+}
+
+/// Kelp: 默认 shell 的 argv[0]。默认是 [`Argv0::Login`]，没写这个字段的 `..Default::default()`
+/// 仍然起登录 shell。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Argv0 {
+    /// `-` 加上 shell 的文件名，shell 按登录 shell 启动。
+    #[default]
+    Login,
+    /// 只用 shell 的文件名。bash 作为登录 shell 时不认 `--init-file`，注入时用这个。
+    Name,
 }
 
 /// Shell options.
@@ -71,6 +89,8 @@ impl std::fmt::Debug for Options {
             working_directory,
             drain_on_exit,
             env,
+            default_shell_args,
+            default_shell_argv0,
             #[cfg(target_os = "windows")]
             escape_args,
         } = self;
@@ -83,7 +103,9 @@ impl std::fmt::Debug for Options {
                 &working_directory.as_ref().map(|d| d.as_os_str().len()),
             )
             .field("drain_on_exit", drain_on_exit)
-            .field("env_names", &env);
+            .field("env_names", &env)
+            .field("default_shell_args_len", &default_shell_args.len())
+            .field("default_shell_argv0", default_shell_argv0);
         #[cfg(target_os = "windows")]
         s.field("escape_args", escape_args);
         s.finish()
@@ -182,10 +204,12 @@ mod tests {
                 ("KELP_TOKEN".to_owned(), "tok-123456".to_owned()),
                 ("TERM".to_owned(), "xterm-256color".to_owned()),
             ]),
+            default_shell_args: vec!["--init-file".to_owned(), "/Users/me/rc-dir/kelp.bash".to_owned()],
+            default_shell_argv0: Argv0::Name,
             ..Default::default()
         };
         let shown = format!("{options:?}");
-        for raw in ["tok-123456", "xterm-256color", "secret", "hunter2", "/bin/zsh"] {
+        for raw in ["tok-123456", "xterm-256color", "secret", "hunter2", "/bin/zsh", "rc-dir", "--init-file"] {
             assert!(!shown.contains(raw), "{raw} leaked: {shown}");
         }
         for want in [
@@ -194,6 +218,8 @@ mod tests {
             "program_bytes: 8",
             "args_bytes: [2, 25]",
             "drain_on_exit: true",
+            "default_shell_args_len: 2",
+            "default_shell_argv0: Name",
         ] {
             assert!(shown.contains(want), "{want} missing: {shown}");
         }

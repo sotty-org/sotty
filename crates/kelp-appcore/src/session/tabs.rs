@@ -255,14 +255,18 @@ impl Session {
         // 命令行工具所在的目录，zsh 集成把它加进 PATH（app 不改 PATH，见 bin_dir）。
         #[cfg(unix)]
         env.extend(bin_dir::env_for(self.bin_dir.as_ref()));
-        // zsh 的 shell integration（docs/design/shell-integration.md）。
+        // shell integration（docs/design/shell-integration.md）：环境变量，加上默认 shell 的参数和
+        // argv[0]。
         #[cfg(unix)]
-        env.extend(shell_integration::env(
+        let injection = shell_integration::injection(
             self.config.shell.integration,
             &kelp_term::pty::default_shell(),
-            self.paths.zsh_dir.as_deref(),
+            &self.paths.scripts,
             std::env::var_os("ZDOTDIR").as_deref(),
-        ));
+        );
+        #[cfg(not(unix))]
+        let injection = shell_integration::Injection::default();
+        env.extend(injection.env);
         let launch = cwd
             .as_deref()
             .filter(|dir| dir.is_absolute())
@@ -273,6 +277,8 @@ impl Session {
             cwd,
             ptys: self.ptys.clone(),
             pane_id: uid,
+            default_shell_args: injection.args,
+            default_shell_argv0: injection.argv0,
             ..Default::default()
         };
         #[cfg(test)]

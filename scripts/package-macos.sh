@@ -180,12 +180,12 @@ plutil -lint -s "$plist"
 [ "$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")" = "$min_macos" ] ||
     { echo "Info.plist does not have minimum system $min_macos" >&2; exit 1; }
 
-# zsh 的 shell integration 脚本，app 在 Contents/Resources/shell-integration/zsh 里找
-# （docs/design/shell-integration.md §6）。少了哪个启动文件，app 只写一条 warn、新 tab 不注入，
+# shell integration 脚本，app 在 Contents/Resources/shell-integration/<shell> 里找
+# （docs/design/shell-integration.md §6）。少了哪个文件，app 只写一条 warn、那种 shell 的新 tab 不注入，
 # 所以在这里检查，缺了就打包失败。
-for file in .zshenv .zprofile .zshrc .zlogin; do
-    [ -f "$app/Contents/Resources/shell-integration/zsh/$file" ] ||
-        { echo "missing shell integration script: zsh/$file" >&2; exit 1; }
+for file in zsh/.zshenv zsh/.zprofile zsh/.zshrc zsh/.zlogin bash/kelp.bash fish/kelp.fish; do
+    [ -f "$app/Contents/Resources/shell-integration/$file" ] ||
+        { echo "missing shell integration script: $file" >&2; exit 1; }
 done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
