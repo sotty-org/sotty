@@ -10,6 +10,7 @@
 - 包装层逐文件移植 VS Code 的 zsh 脚本（MIT）；Ghostty 的 zsh 集成是 GPLv3，不用（§2）。
 - 配置 `[shell] integration = true`，默认开。只影响新开的 tab。
 - 用户能看到的变化见 §8，要先给用户确认。
+- 2026-10-27 加了 bash 和 fish（§10）。接口从 `env()` 换成 `injection()`，除了环境变量，还能给默认 shell 加参数、选 argv[0]。
 
 ## 1. 为什么做
 
@@ -215,7 +216,7 @@
   - 前台是别的进程（命令在跑，包括 `sudo -s`、嵌套 zsh、tmux 客户端）时，先用**前台进程组**的 cwd（PTY 的 `tcgetpgrp`，再 `proc_pidinfo`），读不到（root 的进程、进程刚退出）时退回 OSC 7。不用 shell 进程的 cwd：嵌套 shell 期间外层 shell 没动，它的 cwd 和旧的 OSC 7 是同一个目录。
   - 【推断】代价：`vim` 这类程序运行时拿到的是它的 cwd，一般就是 shell 的目录，差别不大，只是丢了符号链接路径。tmux 客户端的 cwd 是启动它的目录，不是 tmux 里当前 pane 的目录，这种情况仍然不对。
   - 后续项：kelp-core 暴露当前的语义区（prompt、input、output），接口由 kelp-f6 定。有了它，C 之后收到的 OSC 7（命令里面的程序自己发的）可以照常用。
-- v1 只做 zsh。bash（Apple 的 `/bin/bash` 3.2 不读 `ENV`，Ghostty 也跳过它）、fish 以后再说。
+- v1 只做 zsh。bash 和 fish 后来加上了，见 §10。
 - **用户的 `.zprofile` 里 `setopt NO_RCS`**：zsh 读完 `.zprofile` 就停，Kelp 的 `.zshrc`、`.zlogin` 都不会读到，没有地方收尾，最后 `$ZDOTDIR` 停在 Kelp 的目录（不导出，不会泄漏给子进程），`KELP_*` 变量也留在 shell 里（同样不导出）。这是和普通 zsh 的已知差异，v1 不修（复查员 ac9b7c83 记录）。
 - **NO_UNSET**：用户的启动文件开了 `setopt nounset` 时，Kelp 脚本里所有可能读到未设变量的地方都写成 `${VAR-}`，后面的文件照常读（VS Code 原文在这里会报 "parameter not set"，后面的用户文件全都不读，HISTFILE 留在集成目录里）。测试 `nounset_in_the_users_files_does_not_stop_startup` 覆盖 `.zshenv`、`.zprofile` 两种，以及没有 `.zshrc`、读 Kelp 的 `.zlogin` 的情况；每个 PTY 测试结束时还检查集成目录里没有多出文件。
 - 【已做】`$PWD` 很长时，每个提示符多 0.46 ms（复查员实测），几乎都花在 `__kelp_update_cwd` 的逐字节百分号编码循环上。现在先用一个 glob 判断，只有安全字符时原样输出，否则用一次模式替换（ceea631b）。
@@ -256,3 +257,46 @@
 - 【已解决】p10k 在 `ITERM_SHELL_INTEGRATION_INSTALLED=Yes`、kitty、Warp 时会强制自己发 133。Kelp 现在看的是 p10k 初始化后的实际状态 `_POWERLEVEL9K_TERM_SHELL_INTEGRATION`，这些情况都包含在内，不会两边都发（§5）。
 - 已定（kelp-f1）：hook 部分移植 VS Code 的骨架（§2）；oh-my-zsh 在场或者 `DISABLE_AUTO_TITLE=true` 时 Kelp 不设标题（§5）。
 - 【待用户确认】§8 第 1 条：开启后默认显示目录和命令行作标题。
+
+## 10. bash 和 fish（2026-10-27）
+
+> 方案 kelp-10 批准，kelp-term 和 appcore 的接口 kelp-d9 定。实现 kelp-e2。【实测】项在 macOS 27.0.1 上，经 PTY、临时 HOME，用 `/bin/bash` 3.2.57、Homebrew 的 bash 5.3.20 和 fish 4.9.3。
+
+### 10.1 注入方式
+
+- **接口**：`shell_integration::injection(enabled, shell, dirs, inherited_zdotdir) -> Injection { env, args, argv0 }`。shell 按文件名认 `zsh`、`bash`、`fish`。kelp-term 的 `pty::Options` 加了 `default_shell_args` 和 `default_shell_argv0`（`Argv0::Login` 是默认值，`Argv0::Name` 不加 `-`），只在起默认 shell 时用。macOS 上交给 `/bin/zsh -fc` 的 `exec -a <argv0> <shell> <args…>` 每一项按需加单引号；不带参数、Login 时和以前逐字节相同。
+- **bash**：【实测】bash 作为登录 shell（argv[0] 是 `-bash`）时不认 `--init-file`，加 `--posix` 也不行，3.2 和 5.3 都一样。环境里设 POSIXLY_CORRECT 加 ENV，在 5.3 上能用，3.2 不行，而且会让用户的文件在 posix 模式下跑。所以改用 argv[0] `bash`（非登录）加 `--init-file <dir>/bash/kelp.bash`，macOS 上再设 `KELP_BASH_LOGIN=1`，由脚本照登录 shell 的顺序读：`/etc/profile`，再读 `~/.bash_profile`、`~/.bash_login`、`~/.profile` 里第一个可读的。没有 `KELP_BASH_LOGIN` 时（别的平台默认 shell 不是登录 shell）只读 `~/.bashrc`。
+- **fish**：【读文档】fish 4.0.0 起自己用 OSC 133 标记提示符和命令输出，OSC 7 对所有终端都发；4.3.0 起也发 B。用户可以用 `fish_features no-mark-prompt` 关掉标记。【实测】4.9.3 每个提示符发 OSC 7、OSC 0 标题、`133;A;click_events=1`、`133;B`，命令前发 `133;C;cmdline_url=…`，命令后发 `133;D;<退出码>`，空回车不发 C 和 D。kelp-vt 只看第一个字母，后面的选项不影响。所以 Kelp 不移植 fish 脚本，只用 `-C 'source <dir>/fish/kelp.fish'`（【实测】在 conf.d 和 config.fish 之后跑，argv[0] 是 `-fish` 时仍是登录 shell）把 `KELP_BIN_DIR` 加进 PATH（`set -gx`；`fish_add_path` 会写 universal 变量）。
+- **fish 3 不支持**：只加 PATH，没有提示符标记，以后有人要再做。
+- **fish 的标题和 zsh、bash 不一样**：用 fish 自己的 `fish_title`（用户可以改）。【实测】默认是命令加缩写的目录（`false /U/h/D/m/h/kelp`），提示符下是缩写的目录；zsh、bash 那边是命令本身或 `~` 开头的完整目录。
+- 脚本目录：`shell-integration/{zsh,bash,fish}`，`ScriptDirs` 按各自的入口文件（`.zshrc`、`kelp.bash`、`kelp.fish`）分别判断，缺了哪个只是那种 shell 不注入。Xcode 工程的拷贝阶段、`package-macos.sh` 的检查、`third-party-licenses.sh`（bash 也登记 VS Code）都跟着改了。
+- 来源：`bash/kelp.bash` 移植 VS Code 的 `shellIntegration-bash.sh`（同一个 commit 74481a3，MIT），文件头、`LICENSE-vscode.txt`、`Kelp:` 标注照 §2。`fish/kelp.fish` 是 Kelp 自己写的。
+
+### 10.2 bash 的 hook
+
+- 发的和 zsh 一样：提示符前后加 `133;A`、`133;B`（写进 PS1，`\[ \]` 包住）；命令前 `133;C` 和标题；跑过命令的下一个提示符发 `133;D;<退出码>`，空回车不发；每个提示符发 OSC 7（逐字节百分号编码）和标题（目录，`$HOME` 缩成 `~`）。第一个提示符时把 `KELP_BIN_DIR` 加到 PATH 最前面（已经在、带冒号、不是目录时不加）。
+- 用 PROMPT_COMMAND 加 DEBUG trap 实现：
+  - 用户的 PROMPT_COMMAND 先跑，`$?` 是命令留下的。PROMPT_COMMAND 是数组时，和 bash 自己的规则一样：5.1 起每一项都跑，更早的版本只跑第 0 项。
+  - 用户原有的 DEBUG trap 串起来，每条命令都照常跑。
+  - 装了 bash-preexec 时改挂它的 `precmd_functions`、`preexec_functions`，不碰 PROMPT_COMMAND 和 DEBUG trap。
+- `KELP_INJECTION`、`KELP_BASH_LOGIN` 在用户的文件运行之前就 unset，留在 shell 里的只有不导出的 `KELP_SHELL_INTEGRATION`。用户在启动文件里 unset 它就不装 hook，但登录 shell 的模拟照旧。
+- 用户的文件开了 `set -u` 也不会让启动停在半路：可能没设的变量都写成 `${VAR-}`。`builtin local x=$y` 会按空格拆词（3.2 和 5.3 都是），所以都加了引号。
+
+### 10.3 已知差异（bash 不是真的登录 shell）
+
+- `shopt login_shell` 是 off，启动文件里按它分支的写法会走另一边（测试 `bash_login_shell_option_is_off` 钉住了这个行为）。
+- 退出：真的登录 bash 先读 `~/.bash_logout`，再跑 EXIT trap【实测，exit 和 Ctrl-D 都是，3.2 和 5.3 一样】。Kelp 在用户的文件读完以后装一个 EXIT trap：先读 `~/.bash_logout`，再跑用户文件里设的 EXIT trap。用户之后再设 EXIT trap，会把它盖掉，`~/.bash_logout` 就不读了。没有每个提示符都检查一次：那样每个提示符要多一次命令替换，3.2 上要 fork。
+- `logout` 在非登录 shell 里会报错，所以 Kelp 定义了一个 `logout` 函数，行为和 `exit` 一样；用户自己定义了 `logout` 函数或 alias 时不覆盖。
+- 用户的 DEBUG trap 不再为 PROMPT_COMMAND 里的命令跑：那些命令现在在 Kelp 的函数里执行，DEBUG trap 不进函数。
+- 标题里的命令是 `$BASH_COMMAND`，也就是 alias 展开后的第一条简单命令（`ls | grep x` 显示 `ls`），不是整行。从 history 取整行，每条命令要多 fork 一次。
+- `KELP_BIN_DIR` 和 PATH 里已有的项按原样比较，zsh 那边会先规范化（`//`、`/.`）再比。
+
+### 10.4 测试
+
+- appcore `shell_integration.rs` 的单元测试：zsh 的 `Injection` 和以前一样（只有环境变量，Login）；bash、fish 的参数和 argv[0]；关掉、不认识的 shell、没有目录、路径不是 UTF-8 时都等于不注入；Debug 里没有路径。
+- kelp-term：默认情况的 exec 行逐字节不变；`zsh_quote` 的各种字符；经真的 `/bin/zsh -fc` 起放在带空格和单引号目录里的 shell，argv[0] 和参数原样到达。
+- `shell_integration/bash_fish_tests.rs` 经 PTY 跑真的 shell，用 `env -i`、临时 HOME。bash 设 `HISTFILE=/dev/null`，fish 设空的 `fish_history`，都不写历史。每个用例结束时检查脚本目录里没有多出文件。机器上有的 bash 都跑一遍（`/bin/bash`，以及 Homebrew 的），没有 fish 时跳过并打印 skipped。
+  - bash 覆盖：登录 shell 读文件的顺序、非登录读 `~/.bashrc`、`login_shell` 是 off、`~/.bash_logout` 和 EXIT trap 的顺序（包括 `logout`、之后再设 trap）、不覆盖用户的 `logout`、变量不泄漏（用户的文件、它们的子进程、提示符下的命令）、`set -u`、各种标记、用户的 PROMPT_COMMAND 和 DEBUG trap、PROMPT_COMMAND 数组、bash-preexec（最小替身）、unset 开关、`KELP_BIN_DIR` 的各种情况（包括像 direnv 那样在 PROMPT_COMMAND 里放回 PATH）、OSC 7 对 255 个字节值和非 UTF-8 的编码（UTF-8 和 C 两种 locale）、标题的清理和截断。
+  - fish 覆盖：自己发标记、每个提示符只有一个 `133;A`、仍是登录 shell、`KELP_BIN_DIR` 的各种情况、不写 universal 变量、`fish_quote` 经真的 fish 读回原样。
+- 【待验证】真窗口：把默认 shell 换成 bash 或 fish 以后在 Kelp 里看提示符跳转、⌘K、标题、新 tab 的目录。手动步骤交给 kelp-10。
+

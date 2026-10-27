@@ -86,8 +86,9 @@ pub struct Cursor {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellConfig {
-    /// 给新开的 zsh 注入 shell integration（OSC 7、OSC 133、标题），见
-    /// docs/design/shell-integration.md。只影响之后新开的 tab。
+    /// 给新开的 zsh、bash 注入 shell integration（OSC 7、OSC 133、标题），zsh、bash、fish 都把
+    /// `kelp` 命令所在的目录加进 PATH（fish 4 自己发那些序列），见 docs/design/shell-integration.md。
+    /// 只影响之后新开的 tab。
     pub integration: bool,
 }
 

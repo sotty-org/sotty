@@ -1,24 +1,100 @@
-//! zsh shell integration：启动 zsh 时把 `ZDOTDIR` 指到 Kelp 自带的脚本目录，脚本先照常加载
-//! 用户自己的启动文件，再装上发 OSC 7、OSC 133 和标题的 hook，最后把 `ZDOTDIR` 还原。
-//! 设计见 docs/design/shell-integration.md，脚本在 `shell-integration/zsh/`。
+//! shell integration：新 tab 起默认 shell 时注入 Kelp 的脚本，发 OSC 7、OSC 133 和标题。
+//! - zsh：把 `ZDOTDIR` 指到 Kelp 的脚本目录，脚本先照常加载用户自己的启动文件，再装上 hook，
+//!   最后把 `ZDOTDIR` 还原；
+//! - bash：作为登录 shell 时不认 `--init-file`，所以改用 argv[0] `bash` 加 `--init-file`，脚本
+//!   自己按登录 shell 的顺序读用户的文件；
+//! - fish：4.0 起自己发这些序列，`-C` 只把命令行工具的目录加进 PATH。
+//!
+//! 设计见 docs/design/shell-integration.md，脚本在 `shell-integration/<shell>/`。
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-/// 新 tab 的子进程要加的环境变量；不注入时为空。
-///
-/// `shell` 是最终会启动的 shell，basename 是 `zsh` 才注入。`dir` 是脚本目录。
-/// `inherited_zdotdir` 是 Kelp 自己环境里的 `ZDOTDIR`，空值当作没设。路径不是 UTF-8 时不注入
-/// （环境变量按 `String` 传）。
-pub fn env(
+use kelp_term::pty::Argv0;
+
+/// 各 shell 的脚本目录。找不到的是 None，那种 shell 不注入。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptDirs {
+    /// 里面有 `.zshrc`。
+    pub zsh: Option<PathBuf>,
+    /// 里面有 `kelp.bash`。
+    pub bash: Option<PathBuf>,
+    /// 里面有 `kelp.fish`。
+    pub fish: Option<PathBuf>,
+}
+
+impl ScriptDirs {
+    /// `root` 是 `shell-integration` 目录。每种 shell 的子目录里有它的入口文件才算。
+    pub fn in_root(root: &Path) -> ScriptDirs {
+        let dir = |shell: &str, entry: &str| {
+            let dir = root.join(shell);
+            dir.join(entry).is_file().then_some(dir)
+        };
+        ScriptDirs {
+            zsh: dir("zsh", ".zshrc"),
+            bash: dir("bash", "kelp.bash"),
+            fish: dir("fish", "kelp.fish"),
+        }
+    }
+
+    /// 缺了的 shell 的名字，写 warn 用。
+    pub fn missing(&self) -> Vec<&'static str> {
+        let ScriptDirs { zsh, bash, fish } = self;
+        [("zsh", zsh), ("bash", bash), ("fish", fish)]
+            .into_iter()
+            .filter(|(_, dir)| dir.is_none())
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
+/// 起默认 shell 时要加的东西：环境变量、shell 后面的参数、argv[0]。不注入时是默认值（没有
+/// 变量和参数，登录 shell），和不经过这里一样。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Injection {
+    pub env: Vec<(String, String)>,
+    pub args: Vec<String>,
+    pub argv0: Argv0,
+}
+
+// 值里有安装路径和用户的 ZDOTDIR：环境变量只给名字，参数只给个数。
+impl std::fmt::Debug for Injection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { env, args, argv0 } = self;
+        let env: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("Injection")
+            .field("env_names", &env)
+            .field("args_len", &args.len())
+            .field("argv0", argv0)
+            .finish()
+    }
+}
+
+/// 新 tab 的默认 shell 要怎么注入。`shell` 是最终会启动的 shell，按文件名认 `zsh`、`bash`、
+/// `fish`，别的不注入。`inherited_zdotdir` 是 Kelp 自己环境里的 `ZDOTDIR`，空值当作没设。路径
+/// 不是 UTF-8 时不注入（环境变量和参数按 `String` 传）。
+pub fn injection(
     enabled: bool,
     shell: &Path,
-    dir: Option<&Path>,
+    dirs: &ScriptDirs,
     inherited_zdotdir: Option<&OsStr>,
-) -> Vec<(String, String)> {
-    if !enabled || shell.file_name() != Some(OsStr::new("zsh")) {
-        return Vec::new();
+) -> Injection {
+    if !enabled {
+        return Injection::default();
     }
+    match shell.file_name().and_then(OsStr::to_str) {
+        Some("zsh") => Injection {
+            env: zsh_env(dirs.zsh.as_deref(), inherited_zdotdir),
+            ..Default::default()
+        },
+        Some("bash") => bash(dirs.bash.as_deref()),
+        Some("fish") => fish(dirs.fish.as_deref()),
+        _ => Injection::default(),
+    }
+}
+
+/// zsh 的环境变量；`dir` 是脚本目录。
+fn zsh_env(dir: Option<&Path>, inherited_zdotdir: Option<&OsStr>) -> Vec<(String, String)> {
     let Some(dir) = dir.and_then(Path::to_str) else {
         return Vec::new();
     };
@@ -35,19 +111,59 @@ pub fn env(
         .collect()
 }
 
-/// 可执行文件在 `*.app/Contents/MacOS/` 里时用 `Contents/Resources/shell-integration/zsh`，
-/// 否则用 `fallback`（编译时的 crate 目录，`cargo run`、测试；打包构建没有）下的。目录里要有 `.zshrc` 才算。
-pub(crate) fn find_zsh_dir(exe: Option<&Path>, fallback: Option<&Path>) -> Option<PathBuf> {
+/// bash：`bash --init-file <dir>/kelp.bash`。macOS 上默认 shell 本来是登录 shell，KELP_BASH_LOGIN
+/// 让脚本照登录 shell 的顺序读用户的文件；别的平台本来就不是，脚本读 `~/.bashrc`。
+fn bash(dir: Option<&Path>) -> Injection {
+    let Some(dir) = dir.and_then(Path::to_str) else {
+        return Injection::default();
+    };
+    let mut env = vec![("KELP_INJECTION".to_owned(), "1".to_owned())];
+    if cfg!(target_os = "macos") {
+        env.push(("KELP_BASH_LOGIN".to_owned(), "1".to_owned()));
+    }
+    Injection {
+        env,
+        args: vec!["--init-file".to_owned(), format!("{dir}/kelp.bash")],
+        argv0: Argv0::Name,
+    }
+}
+
+/// fish：`fish -C 'source <dir>/kelp.fish'`，仍是登录 shell（fish 作为登录 shell 也执行 `-C`）。
+fn fish(dir: Option<&Path>) -> Injection {
+    let Some(dir) = dir.and_then(Path::to_str) else {
+        return Injection::default();
+    };
+    let script = fish_quote(&format!("{dir}/kelp.fish"));
+    Injection {
+        args: vec!["-C".to_owned(), format!("source {script}")],
+        ..Default::default()
+    }
+}
+
+/// fish 的单引号串：里面只有 `\` 和 `'` 要加反斜杠。
+fn fish_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// 可执行文件在 `*.app/Contents/MacOS/` 里时用 `Contents/Resources/shell-integration`，否则用
+/// `fallback`（编译时的 crate 目录，`cargo run`、测试；打包构建没有）下的。
+pub(crate) fn find_dirs(exe: Option<&Path>, fallback: Option<&Path>) -> ScriptDirs {
     let bundle = exe
         .and_then(Path::parent)
         .filter(|dir| dir.ends_with("Contents/MacOS"))
         .and_then(Path::parent);
-    let dir = match bundle {
-        Some(contents) => contents.join("Resources/shell-integration/zsh"),
-        None => fallback?.join("shell-integration/zsh"),
+    let root = match bundle {
+        Some(contents) => contents.join("Resources/shell-integration"),
+        None => match fallback {
+            Some(fallback) => fallback.join("shell-integration"),
+            None => return ScriptDirs::default(),
+        },
     };
-    dir.join(".zshrc").is_file().then_some(dir)
+    ScriptDirs::in_root(&root)
 }
+
+#[cfg(test)]
+mod bash_fish_tests;
 
 #[cfg(test)]
 mod tests {
@@ -55,6 +171,24 @@ mod tests {
 
     fn pairs(env: &[(String, String)]) -> Vec<(&str, &str)> {
         env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
+    /// 只给了 zsh 目录时的 [`injection`] 的环境变量（原来的 `env`）。
+    fn env(
+        enabled: bool,
+        shell: &Path,
+        dir: Option<&Path>,
+        inherited_zdotdir: Option<&OsStr>,
+    ) -> Vec<(String, String)> {
+        let dirs = ScriptDirs {
+            zsh: dir.map(Path::to_owned),
+            ..Default::default()
+        };
+        injection(enabled, shell, &dirs, inherited_zdotdir).env
+    }
+
+    fn find_zsh_dir(exe: Option<&Path>, fallback: Option<&Path>) -> Option<PathBuf> {
+        find_dirs(exe, fallback).zsh
     }
 
     #[test]
@@ -115,6 +249,176 @@ mod tests {
         assert!(env(true, zsh, Some(Path::new("/ok")), Some(bad)).is_empty());
     }
 
+    fn all_dirs(root: &str) -> ScriptDirs {
+        let root = Path::new(root);
+        ScriptDirs {
+            zsh: Some(root.join("zsh")),
+            bash: Some(root.join("bash")),
+            fish: Some(root.join("fish")),
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// zsh 只加环境变量：没有参数，仍是登录 shell，和加 bash、fish 以前一样。
+    #[test]
+    fn zsh_gets_only_environment_variables() {
+        let dirs = all_dirs("/Kelp.app/Contents/Resources/shell-integration");
+        let got = injection(true, Path::new("/bin/zsh"), &dirs, None);
+        assert_eq!(
+            got,
+            Injection {
+                env: vec![
+                    (
+                        "ZDOTDIR".to_owned(),
+                        "/Kelp.app/Contents/Resources/shell-integration/zsh".to_owned()
+                    ),
+                    ("KELP_INJECTION".to_owned(), "1".to_owned()),
+                    ("KELP_ZDOTDIR_UNSET".to_owned(), "1".to_owned()),
+                ],
+                args: Vec::new(),
+                argv0: Argv0::Login,
+            }
+        );
+    }
+
+    #[test]
+    fn bash_reads_kelps_init_file_as_a_non_login_shell() {
+        let dirs = all_dirs("/a dir/shell-integration");
+        for bash in ["/bin/bash", "/opt/homebrew/bin/bash", "bash"] {
+            let got = injection(true, Path::new(bash), &dirs, Some(OsStr::new("/z")));
+            let mut env = vec![("KELP_INJECTION", "1")];
+            if cfg!(target_os = "macos") {
+                env.push(("KELP_BASH_LOGIN", "1"));
+            }
+            assert_eq!(pairs(&got.env), env, "{bash}");
+            assert_eq!(
+                got.args,
+                strings(&["--init-file", "/a dir/shell-integration/bash/kelp.bash"])
+            );
+            assert_eq!(got.argv0, Argv0::Name);
+        }
+    }
+
+    #[test]
+    fn fish_sources_kelps_file_after_its_config() {
+        let dirs = all_dirs(r"/it's \ here/shell-integration");
+        let got = injection(true, Path::new("/opt/homebrew/bin/fish"), &dirs, None);
+        assert_eq!(
+            got,
+            Injection {
+                env: Vec::new(),
+                args: strings(&[
+                    "-C",
+                    r"source '/it\'s \\ here/shell-integration/fish/kelp.fish'"
+                ]),
+                argv0: Argv0::Login,
+            }
+        );
+    }
+
+    /// 关掉、不认识的 shell、没有那种 shell 的目录、路径不是 UTF-8：都和不注入一样。
+    #[test]
+    fn no_injection_looks_like_a_plain_login_shell() {
+        use std::os::unix::ffi::OsStrExt;
+        let none = Injection::default();
+        assert_eq!(none.argv0, Argv0::Login);
+        assert!(none.env.is_empty() && none.args.is_empty());
+        let dirs = all_dirs("/r");
+        for shell in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"] {
+            assert_eq!(
+                injection(false, Path::new(shell), &dirs, None),
+                none,
+                "{shell}"
+            );
+            assert_eq!(
+                injection(true, Path::new(shell), &ScriptDirs::default(), None),
+                none,
+                "{shell}"
+            );
+        }
+        for other in [
+            "/bin/sh",
+            "/bin/zsh5",
+            "/bin/bash3",
+            "/usr/bin/nu",
+            "/bin/fish.sh",
+            "",
+        ] {
+            assert_eq!(
+                injection(true, Path::new(other), &dirs, None),
+                none,
+                "{other}"
+            );
+        }
+        let bad = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
+        let bad_dirs = ScriptDirs {
+            zsh: Some(bad.join("zsh")),
+            bash: Some(bad.join("bash")),
+            fish: Some(bad.join("fish")),
+        };
+        for shell in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"] {
+            assert_eq!(
+                injection(true, Path::new(shell), &bad_dirs, None),
+                none,
+                "{shell}"
+            );
+        }
+    }
+
+    /// Debug 进日志：不带安装路径和用户的 ZDOTDIR。
+    #[test]
+    fn injection_debug_leaves_out_paths() {
+        let dirs = all_dirs("/Users/me/secret");
+        for shell in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"] {
+            let got = injection(
+                true,
+                Path::new(shell),
+                &dirs,
+                Some(OsStr::new("/Users/me/zdot")),
+            );
+            let shown = format!("{got:?}");
+            assert!(
+                !shown.contains("secret") && !shown.contains("zdot"),
+                "{shown}"
+            );
+        }
+        let shown = format!("{:?}", injection(true, Path::new("/bin/bash"), &dirs, None));
+        assert!(
+            shown.contains("args_len: 2") && shown.contains("argv0: Name"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn each_shell_needs_its_own_entry_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        assert_eq!(ScriptDirs::in_root(root), ScriptDirs::default());
+        let entries = [
+            ("zsh", ".zshrc"),
+            ("bash", "kelp.bash"),
+            ("fish", "kelp.fish"),
+        ];
+        for (dir, own) in entries {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            // 别的 shell 的入口文件放进来不算
+            for (_, other) in entries.iter().filter(|(_, file)| *file != own) {
+                std::fs::write(root.join(dir).join(other), "").unwrap();
+            }
+        }
+        assert_eq!(ScriptDirs::in_root(root).missing(), ["zsh", "bash", "fish"]);
+        std::fs::write(root.join("bash/kelp.bash"), "").unwrap();
+        let got = ScriptDirs::in_root(root);
+        assert_eq!(got.bash, Some(root.join("bash")));
+        assert_eq!(got.missing(), ["zsh", "fish"]);
+        std::fs::write(root.join("zsh/.zshrc"), "").unwrap();
+        std::fs::write(root.join("fish/kelp.fish"), "").unwrap();
+        assert!(ScriptDirs::in_root(root).missing().is_empty());
+    }
+
     #[test]
     fn finds_the_scripts_in_the_bundle_or_the_crate() {
         let root = tempfile::tempdir().unwrap();
@@ -155,7 +459,8 @@ mod tests {
 
     #[test]
     fn the_crate_ships_the_scripts() {
-        let dir = find_zsh_dir(None, Some(Path::new(env!("CARGO_MANIFEST_DIR")))).unwrap();
+        let dirs = find_dirs(None, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        let zsh = dirs.zsh.unwrap();
         for file in [
             ".zshenv",
             ".zprofile",
@@ -163,15 +468,20 @@ mod tests {
             ".zlogin",
             "LICENSE-vscode.txt",
         ] {
-            assert!(dir.join(file).is_file(), "{file}");
+            assert!(zsh.join(file).is_file(), "{file}");
         }
+        let bash = dirs.bash.unwrap();
+        for file in ["kelp.bash", "LICENSE-vscode.txt"] {
+            assert!(bash.join(file).is_file(), "bash/{file}");
+        }
+        assert!(dirs.fish.unwrap().join("kelp.fish").is_file());
     }
 
     /// Xcode 工程拷的、许可脚本登记的都是这个 crate 下的目录：目录再挪时，不用打包就能发现脚本漏改。
     ///
-    /// 按原样匹配脚本里的文本：工程 Run Script 里的 `$SRCROOT/../<目录>/zsh`（由
-    /// scripts/gen-xcodeproj.py 生成），third-party-licenses.sh 里以 `|<目录>/zsh/LICENSE-vscode.txt`
-    /// 结尾的一行。脚本换了写法（比如换成变量），这个测试要一起改。
+    /// 按原样匹配脚本里的文本：工程 Run Script 里的 `$SRCROOT/../<目录>`（由
+    /// scripts/gen-xcodeproj.py 生成），third-party-licenses.sh 里以 `|<目录>/<shell>/LICENSE-vscode.txt`
+    /// 结尾的行（zsh 和 bash 是移植的）。脚本换了写法（比如换成变量），这个测试要一起改。
     #[test]
     fn the_scripts_point_at_this_crate() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -188,13 +498,16 @@ mod tests {
         let pbxproj =
             std::fs::read_to_string(root.join("macos/Kelp.xcodeproj/project.pbxproj")).unwrap();
         assert!(
-            pbxproj.contains(&format!("$SRCROOT/../{dir}/zsh")),
+            pbxproj.contains(&format!("src=\\\"$SRCROOT/../{dir}\\\"")),
             "the Xcode project does not copy {dir}"
         );
-        assert!(
-            read("third-party-licenses.sh").contains(&format!("|{dir}/zsh/LICENSE-vscode.txt\n")),
-            "third-party-licenses.sh does not register {dir}"
-        );
+        let licenses = read("third-party-licenses.sh");
+        for shell in ["zsh", "bash"] {
+            assert!(
+                licenses.contains(&format!("|{dir}/{shell}/LICENSE-vscode.txt\n")),
+                "third-party-licenses.sh does not register {dir}/{shell}"
+            );
+        }
     }
 
     /// Xcode 工程的 Run Script 逐个文件拷脚本，输入输出也逐个声明（脚本沙盒只让碰声明过的）。
@@ -205,9 +518,15 @@ mod tests {
         let pbxproj =
             std::fs::read_to_string(manifest.join("../../macos/Kelp.xcodeproj/project.pbxproj"))
                 .unwrap();
-        let mut files: Vec<String> = std::fs::read_dir(manifest.join("shell-integration/zsh"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
+        let mut files: Vec<String> = ["zsh", "bash", "fish"]
+            .into_iter()
+            .flat_map(|shell| {
+                std::fs::read_dir(manifest.join("shell-integration").join(shell))
+                    .unwrap()
+                    .map(move |e| {
+                        format!("{shell}/{}", e.unwrap().file_name().into_string().unwrap())
+                    })
+            })
             .collect();
         files.sort();
         // shellScript 在 pbxproj 里是一行带转义的字符串：`for file in a b c; do`。
@@ -221,9 +540,9 @@ mod tests {
         assert_eq!(copied, files);
         for file in &files {
             for declared in [
-                format!("\"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/{file}\""),
+                format!("\"$(SRCROOT)/../crates/kelp-appcore/shell-integration/{file}\""),
                 format!(
-                    "\"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/{file}\""
+                    "\"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/{file}\""
                 ),
             ] {
                 assert!(pbxproj.contains(&declared), "{declared} is not declared");
@@ -307,9 +626,8 @@ mod tests {
                 args: &[&str],
                 lines: &[&str],
             ) -> Vec<u8> {
-                let dir =
-                    super::super::find_zsh_dir(None, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
-                let injected = super::super::env(
+                let dir = super::find_zsh_dir(None, Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+                let injected = super::env(
                     true,
                     Path::new(ZSH),
                     dir.as_deref(),
@@ -336,7 +654,7 @@ mod tests {
                     shell: Some(Shell::new("/usr/bin/env".to_owned(), env_args)),
                     working_directory: Some(self.path().to_owned()),
                     drain_on_exit: true,
-                    env: Default::default(),
+                    ..Default::default()
                 };
                 let size = PtySize {
                     num_lines: 24,
