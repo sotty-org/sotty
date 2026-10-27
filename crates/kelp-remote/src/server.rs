@@ -97,6 +97,8 @@ impl Latest {
 }
 
 struct Outbox {
+    // 主线程尚未处理断连/旧请求时仍占连接额度，连接抖动不能绕过总内存上限。
+    _slot: Option<OwnedSemaphorePermit>,
     reliable: mpsc::Sender<Response>,
     latest: Mutex<Latest>,
     notify: Notify,
@@ -278,8 +280,7 @@ async fn serve(
                 let Ok(peer) = NEXT_PEER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)) else { break; };
                 let (acceptor, token, epoch, sink) = (acceptor.clone(), token.clone(), epoch.clone(), sink.clone());
                 tasks.spawn(async move {
-                    let _slot = slot;
-                    connection(stream, acceptor, token, epoch, peer, sink).await;
+                    connection(stream, acceptor, token, epoch, peer, sink, slot).await;
                 });
             }
         }
@@ -308,6 +309,7 @@ async fn connection(
     epoch: String,
     peer: PeerId,
     sink: Arc<dyn Sink>,
+    slot: OwnedSemaphorePermit,
 ) {
     let Ok(Ok(mut tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
     else {
@@ -337,6 +339,7 @@ async fn connection(
     let (tx, rx) = mpsc::channel(MAX_PENDING);
     let (close, closed) = watch::channel(false);
     let responses = Responses(Arc::new(Outbox {
+        _slot: Some(slot),
         reliable: tx,
         latest: Mutex::new(Latest::default()),
         notify: Notify::new(),

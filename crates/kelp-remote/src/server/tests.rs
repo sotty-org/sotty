@@ -106,6 +106,7 @@ fn outbox() -> (Responses, mpsc::Receiver<Response>) {
     let (close, _) = watch::channel(false);
     (
         Responses(Arc::new(Outbox {
+            _slot: None,
             reliable: tx,
             latest: Mutex::new(Latest::default()),
             notify: Notify::new(),
@@ -225,4 +226,31 @@ fn unread_host_requests_are_bounded_and_close_marks_retained_outboxes() {
     assert_eq!(sink.requests.lock().unwrap().len(), 64);
     assert!(out.is_closed());
     assert_eq!(out.replace_latest(state(1, 1)), Err(SendError::Closed));
+}
+
+#[test]
+fn disconnected_peers_still_count_until_host_releases_their_outboxes() {
+    let (tx, rx) = sync_mpsc::channel();
+    let (gone_tx, gone) = sync_mpsc::channel();
+    let sink = Arc::new(Hold {
+        connected: tx,
+        requests: Mutex::new(Vec::new()),
+        disconnected: gone_tx,
+    });
+    let server = Server::start("127.0.0.1:0".parse().unwrap(), sink).unwrap();
+    let pairing = server.pairing("127.0.0.1");
+    let mut retained = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        let client = PinnedClient::connect(&pairing, "Phone").unwrap();
+        retained.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(client);
+        gone.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(PinnedClient::connect(&pairing, "Overflow").is_err());
+    drop(retained.pop());
+    let client = PinnedClient::connect(&pairing, "Next").unwrap();
+    let next = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(client);
+    gone.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(next);
 }
