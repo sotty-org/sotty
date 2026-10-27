@@ -133,7 +133,8 @@ impl Session {
         match request {
             Request::Hello { .. } => return Err(Error::InvalidInput),
             Request::Catalog { .. } => {
-                peer.catalog = self.direct_catalog(peer.connection)?;
+                let groups = self.direct_groups();
+                peer.catalog = self.direct_catalog(peer.connection, &groups)?;
                 peer.responses
                     .send(catalog_response(
                         id,
@@ -288,9 +289,24 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn direct_catalog(&self, connection: remote::Connection) -> Result<Catalog, Error> {
+    /// 每个窗口现在的侧栏分组，按侧栏的规则现算（[`Session::sidebar_groups`]）。不用上一帧画出来
+    /// 的组：被遮挡的窗口不画帧，那份组会停在旧状态上，和 catalog 里的状态对不上。不分组时为空。
+    /// 只在有连接时调。
+    pub(super) fn direct_groups(&mut self) -> DirectGroups {
+        self.windows
+            .ids()
+            .into_iter()
+            .filter_map(|win| Some((win, self.sidebar_groups(win)?)))
+            .collect()
+    }
+
+    pub(super) fn direct_catalog(
+        &self,
+        connection: remote::Connection,
+        groups: &DirectGroups,
+    ) -> Result<Catalog, Error> {
         let now = Instant::now();
-        let (tabs, rects) = self.direct_tabs(now);
+        let (tabs, rects) = self.direct_tabs(now, groups);
         let order: HashMap<PaneId, (usize, [f64; 4])> = rects
             .into_iter()
             .enumerate()
@@ -350,8 +366,12 @@ impl Session {
 
     /// 所有窗口的 tab（窗口按最近成为 key window 的顺序），以及每个 pane 在所属 tab 布局里的
     /// 归一化矩形（按 tab、pane 树的顺序）。标题、状态、bypass 和 tab 条用同一套计算
-    /// （[`Session::tab_title`]、[`Session::tab_shown`]）；分组取侧栏上一帧排好的组（`View::groups`）。
-    fn direct_tabs(&self, now: Instant) -> (Vec<wire::Tab>, Vec<(PaneId, [f64; 4])>) {
+    /// （[`Session::tab_title`]、[`Session::tab_shown`]）；分组是 [`Session::direct_groups`] 现算的。
+    fn direct_tabs(
+        &self,
+        now: Instant,
+        groups: &DirectGroups,
+    ) -> (Vec<wire::Tab>, Vec<(PaneId, [f64; 4])>) {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let mut tabs = Vec::new();
         let mut rects = Vec::new();
@@ -360,8 +380,8 @@ impl Session {
             let Some(ws) = self.windows.get(win) else {
                 continue;
             };
-            let groups = ws.view.as_ref().and_then(|v| v.groups.as_ref());
-            let titles = groups.map(|(_, g)| crate::groups::titles(g, home.as_deref()));
+            let groups = groups.get(&win);
+            let titles = groups.map(|g| crate::groups::titles(g, home.as_deref()));
             let params = ws.view.as_ref().map_or(
                 LayoutParams {
                     area: Rect::new(0.0, 0.0, 800.0, 600.0),
@@ -373,15 +393,13 @@ impl Session {
             );
             for (index, tab) in ws.tabs.iter().enumerate() {
                 let shown = self.tab_shown(tab, now);
-                let group = groups
-                    .zip(titles.as_ref())
-                    .and_then(|((_, groups), titles)| {
-                        let g = groups.iter().position(|g| g.tabs.contains(&tab))?;
-                        Some(wire::Group {
-                            key: group_key(&groups[g].key),
-                            title: titles[g].clone(),
-                        })
-                    });
+                let group = groups.zip(titles.as_ref()).and_then(|(groups, titles)| {
+                    let g = groups.iter().position(|g| g.tabs.contains(&tab))?;
+                    Some(wire::Group {
+                        key: group_key(&groups[g].key),
+                        title: titles[g].clone(),
+                    })
+                });
                 tabs.push(wire::Tab {
                     tab: tab.get(),
                     window: win.0,
@@ -430,6 +448,11 @@ impl Session {
                 .revocations
                 .retain_terminals(&self.panes.iter().map(|(id, _)| id.get()).collect());
         }
+        let groups = if publish_catalog {
+            self.direct_groups()
+        } else {
+            DirectGroups::new()
+        };
         let mut peers = std::mem::take(&mut self.direct.peers);
         for peer in peers.values_mut() {
             peer.pending.retain(|(id, receipt)| {
@@ -461,7 +484,7 @@ impl Session {
                 });
             }
             if publish_catalog
-                && let Ok(catalog) = self.direct_catalog(peer.connection)
+                && let Ok(catalog) = self.direct_catalog(peer.connection, &groups)
                 && (catalog != peer.catalog
                     || peer.catalog_control.as_ref()
                         != Some(&self.instance_catalog_control(peer.connection)))
@@ -495,6 +518,9 @@ impl Session {
         self.direct.catalog_at.into_iter().chain(receipts).min()
     }
 }
+
+/// 窗口 → 现在的侧栏分组。
+pub(super) type DirectGroups = HashMap<WindowId, Vec<crate::groups::Group>>;
 
 fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> Response {
     Response::Catalog {

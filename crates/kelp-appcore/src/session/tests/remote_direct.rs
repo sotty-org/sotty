@@ -360,6 +360,15 @@ fn direct_instance_lease_survives_view_switches_and_uses_one_sequence() {
     app.stop_remote_direct();
 }
 
+/// 像 Session 回 catalog 请求那样，先现算分组再生成。
+fn catalog_of(
+    app: &mut Session,
+    connection: crate::remote::Connection,
+) -> crate::remote_direct::Catalog {
+    let groups = app.direct_groups();
+    app.direct_catalog(connection, &groups).unwrap()
+}
+
 fn approx(a: [f64; 4], b: [f64; 4]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
 }
@@ -392,7 +401,7 @@ fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
     h.app
         .main_message(MainMsg::CoreEvents(a.pane, vec![TermEvent::Bell]));
     let connection = h.app.remote_open("Phone").unwrap();
-    let catalog = h.app.direct_catalog(connection).unwrap();
+    let catalog = catalog_of(&mut h.app, connection);
 
     let tabs: Vec<_> = catalog
         .tabs
@@ -453,11 +462,9 @@ fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
     assert_eq!(term(lower.pane).status, None);
     assert_eq!(term(a.pane).status, None, "panes never carry the bell");
 
-    // 按状态分组：取侧栏排好的组。
+    // 按状态分组：按侧栏的规则现算，不等窗口画帧。
     h.app.set_group_by(GroupBy::Status);
-    h.app.refresh_groups(WIN);
-    h.app.refresh_groups(WIN2);
-    let catalog = h.app.direct_catalog(connection).unwrap();
+    let catalog = catalog_of(&mut h.app, connection);
     let groups: Vec<_> = catalog
         .tabs
         .iter()
@@ -473,9 +480,8 @@ fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
         ]
     );
     h.app.set_group_by(GroupBy::None);
-    h.app.refresh_groups(WIN);
     assert!(
-        h.app.direct_catalog(connection).unwrap().tabs[..2]
+        catalog_of(&mut h.app, connection).tabs[..2]
             .iter()
             .all(|t| t.group.is_none())
     );
@@ -483,7 +489,7 @@ fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
     // 另一个窗口成为 key window 后排到最前。
     h.app.focus_changed(WIN, false);
     h.app.focus_changed(WIN2, true);
-    let catalog = h.app.direct_catalog(connection).unwrap();
+    let catalog = catalog_of(&mut h.app, connection);
     assert_eq!(
         catalog
             .tabs
@@ -504,7 +510,7 @@ fn zoomed_tabs_still_report_every_pane() {
     let b = split_fake_to(&mut h.app, a.tab, "exec sleep 30", SplitDir::Down);
     h.app.panes.tree_mut(a.tab).unwrap().toggle_zoom();
     let connection = h.app.remote_open("Phone").unwrap();
-    let catalog = h.app.direct_catalog(connection).unwrap();
+    let catalog = catalog_of(&mut h.app, connection);
     let rect = |id: PaneId| {
         catalog
             .terminals
@@ -678,4 +684,107 @@ fn rects_normalize_to_the_layout_bounds() {
         normalized(&[(a, Rect::new(10.0, 10.0, 0.0, 0.0))]),
         [(a, [0.0, 0.0, 1.0, 1.0])]
     );
+}
+
+/// tab 的 bypass 和 tab 条一致：显示出来的状态所属的 pane 绕过了权限确认才是 true，没有状态时
+/// 是 false。
+#[test]
+#[cfg(target_os = "macos")]
+fn catalog_tab_bypass_follows_the_shown_status() {
+    use kelp_agents::AgentState;
+    use kelp_agents::process::DetectedAgent;
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let detected = DetectedAgent {
+        kind: kelp_agents::AgentKind::Claude,
+        pid: 10,
+        version: None,
+        bypass: true,
+    };
+    h.app
+        .panes
+        .get_mut(a.pane)
+        .unwrap()
+        .agent
+        .on_detected(Some(detected), None, Instant::now());
+    let connection = h.app.remote_open("Phone").unwrap();
+    assert!(
+        !catalog_of(&mut h.app, connection).tabs[0].bypass,
+        "no status"
+    );
+    report(&mut h.app, a.pane, AgentState::Working);
+    let tab = catalog_of(&mut h.app, connection).tabs[0].clone();
+    assert_eq!(tab.status, Some(kelp_remote::wire::Status::Working));
+    assert!(tab.bypass);
+    assert_eq!(h.app.tab_shown(a.tab, Instant::now()).bypass, tab.bypass);
+}
+
+/// 按文件夹分组：key 是 folder:<项目根>，标题是项目根的目录名；项目根在后台找到以后出现。
+#[test]
+#[cfg(target_os = "macos")]
+fn catalog_folder_groups_carry_the_project_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.app.set_group_by(GroupBy::Folder);
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.panes.get_mut(a.pane).unwrap().launch_cwd = Some(Arc::from(repo.join("src").as_path()));
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let connection = h.app.remote_open("Phone").unwrap();
+    let key = format!("folder:{}", repo.display());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let groups = loop {
+        h.app.process_main_queue();
+        let catalog = catalog_of(&mut h.app, connection);
+        let groups: Vec<_> = catalog
+            .tabs
+            .iter()
+            .map(|t| t.group.clone().map(|g| (g.key, g.title)))
+            .collect();
+        if groups[0].as_ref().is_some_and(|g| g.0 != "other") {
+            break groups;
+        }
+        assert!(Instant::now() < deadline, "the project root did not arrive");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        groups,
+        [
+            Some((key, "repo".to_owned())),
+            Some(("other".to_owned(), "Other".to_owned())),
+        ]
+    );
+    let _ = b;
+}
+
+/// 被遮挡的窗口不画帧，上一帧排好的组停在旧状态上；catalog 现算分组，状态和组一致。
+#[test]
+#[cfg(target_os = "macos")]
+fn occluded_windows_still_get_current_groups() {
+    use kelp_agents::AgentState;
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.app.set_group_by(GroupBy::Status);
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    report(&mut h.app, a.pane, AgentState::Working);
+    h.app.render(WIN);
+    h.app.occlusion_changed(WIN, true);
+    h.app.take_frames_wanted(&mut Vec::new());
+    report(&mut h.app, a.pane, AgentState::Error(None));
+    // 被遮挡时状态变了也不要帧，前端不会画，refresh_groups 不会跑。
+    let mut frames = Vec::new();
+    h.app.take_frames_wanted(&mut frames);
+    assert!(frames.is_empty(), "{frames:?}");
+    let painted = h.app.windows.view(WIN).unwrap().groups.clone();
+    assert_eq!(
+        painted.map(|(_, g)| g[0].key.clone()),
+        Some(crate::groups::GroupKey::Working),
+        "the occluded window kept its last painted groups"
+    );
+    let connection = h.app.remote_open("Phone").unwrap();
+    let tab = catalog_of(&mut h.app, connection).tabs[0].clone();
+    assert_eq!(tab.status, Some(kelp_remote::wire::Status::Error));
+    assert_eq!(tab.group.map(|g| g.key).as_deref(), Some("needs_attention"));
 }
