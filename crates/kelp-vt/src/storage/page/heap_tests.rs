@@ -86,7 +86,8 @@ fn fill(p: &mut Page, styles: usize, marks: usize, links: usize) {
 
 /// 新页、从 pool 拿回来的页（表留着上次的容量）、写过又覆盖掉一部分的页：`capacity_bytes` 的表部分等于
 /// 实际占的堆内存；`settle` 以后实际占用不超过 `bytes` 记的账，账和页是新的还是复用的无关。样式不到 4 种
-/// 的新页，样式 Vec 第一次长就是 4 项，`settle` 不缩它（缩了要重新分配，下次复用又要长回去）。
+/// 的新页，样式 Vec 第一次长就是 4 项，`settle` 不缩它（缩了要重新分配，下次复用又要长回去）。没有样式、
+/// grapheme 和超链接的页，表的账是 0。
 #[test]
 fn table_accounting_matches_the_allocator() {
     let cases = [
@@ -114,6 +115,7 @@ fn table_accounting_matches_the_allocator() {
             }
         }
         let what = format!("{styles} styles, {marks} marks, {links} links");
+        let empty = (styles, marks, links) == (0, 0, 0);
         let account = fresh.bytes();
         assert_eq!(reused.bytes(), account, "{what}");
         for (name, mut p) in [
@@ -126,6 +128,9 @@ fn table_accounting_matches_the_allocator() {
             let account = p.settle() - p.capacity_bytes()[0];
             if name == "fresh" && styles < 4 {
                 assert_eq!(p.capacity_bytes()[2], grown, "{what}");
+            }
+            if empty {
+                assert_eq!(account, 0, "{what}");
             }
             let [_, side, styles] = p.capacity_bytes();
             let heap = table_heap(&mut p);
