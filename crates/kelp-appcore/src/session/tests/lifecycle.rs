@@ -643,6 +643,7 @@ fn every_app_command_runs_from_a_window() {
         match action {
             Action::NewWindow => assert_eq!(seen, ["App(NewWindow(1))"]),
             Action::Quit => assert_eq!(seen, ["App(Quit)"]),
+            Action::Restart => assert_eq!(seen, ["App(QuitRelaunch)"]),
             Action::OpenSettings => assert_eq!(seen, ["App(OpenSettingsWindow)"]),
             Action::IncreaseFontSize => assert!(app.font_size > 13.0),
             Action::DecreaseFontSize => assert!(app.font_size < 13.0),

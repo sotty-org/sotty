@@ -88,7 +88,7 @@ fn quitting_counts_busy_tabs_not_panes() {
             .all(|&id| h.app.panes.get(id).is_some_and(Pane::is_running))
     });
     drain(&mut h.app, |_| {});
-    h.app.quit_asking(false);
+    h.app.quit_asking(false, false);
     let asked = confirms(&mut h.app);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(

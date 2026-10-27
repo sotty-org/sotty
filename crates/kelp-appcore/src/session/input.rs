@@ -82,6 +82,7 @@ impl Session {
         match action {
             Action::NewWindow
             | Action::Quit
+            | Action::Restart
             | Action::IncreaseFontSize
             | Action::DecreaseFontSize
             | Action::ResetFontSize
@@ -203,7 +204,8 @@ impl Session {
                 );
                 self.request_window(Seed::Cwd(cwd));
             }
-            Action::Quit => self.quit_asking(false),
+            Action::Quit => self.quit_asking(false, false),
+            Action::Restart => self.restart_requested(from),
             Action::IncreaseFontSize => self.set_font_size(self.font_size + FONT_SIZE_STEP),
             Action::DecreaseFontSize => self.set_font_size(self.font_size - FONT_SIZE_STEP),
             Action::ResetFontSize => self.set_font_size(self.config.font.size),

@@ -666,7 +666,10 @@ impl Session {
             let (pending, effects) = w.sheets.withdraw(|_| true);
             self.effects.push_sheets(w.id, effects);
             match pending {
-                Some(Pending::Quit { reply_terminate }) => quit = Some(reply_terminate),
+                Some(Pending::Quit {
+                    reply_terminate,
+                    relaunch,
+                }) => quit = Some((reply_terminate, relaunch)),
                 Some(pending) => self.answered(pending, Answer::Cancel),
                 None => {}
             }
@@ -677,12 +680,19 @@ impl Session {
         if self.windows.others_open(win) {
             info!("closing {win:?}");
             self.effects.push_window(win, WindowEffect::Close);
-            if let Some(reply_terminate) = quit {
-                self.quit_asking(reply_terminate);
+            if let Some((reply_terminate, relaunch)) = quit {
+                self.quit_asking(reply_terminate, relaunch);
             }
         } else {
-            let reply_terminate = quit.unwrap_or(false);
-            self.answered(Pending::Quit { reply_terminate }, Answer::Confirm);
+            // 关的是最后一个窗口：照常退出。还没答的重启不算确认过，不再打开。
+            let reply_terminate = quit.is_some_and(|(reply, _)| reply);
+            self.answered(
+                Pending::Quit {
+                    reply_terminate,
+                    relaunch: false,
+                },
+                Answer::Confirm,
+            );
         }
     }
 

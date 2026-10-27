@@ -253,3 +253,158 @@ fn right_clicking_the_restart_button_shows_the_bar_menu() {
         assert_eq!(h.app.restart_requests, 0, "{placement:?}");
     }
 }
+
+/// 收下确认框的标题和 app 的效果（Debug），别的效果丢掉。
+#[cfg(target_os = "macos")]
+fn asked_and_app_effects(app: &mut Session) -> (Vec<(WindowId, u64, String)>, Vec<String>) {
+    let (mut asked, mut seen) = (Vec::new(), Vec::new());
+    drain(app, |effect| match effect {
+        Effect::Window(
+            win,
+            WindowEffect::ShowSheet {
+                id,
+                sheet: crate::dialog::SheetSpec::Dialog(dialog),
+            },
+        ) => asked.push((win, id, dialog.title)),
+        Effect::App(app) => seen.push(format!("{app:?}")),
+        _ => {}
+    });
+    (asked, seen)
+}
+
+/// `win` 里开一个前台有任务在跑的 tab，等它真的在跑。
+#[cfg(target_os = "macos")]
+fn busy_tab(app: &mut Session, win: WindowId) -> TabId {
+    let busy = open_fake_tab_in(app, win, "set -m; sleep 30; true", None);
+    wait_until("sleep holds the foreground", || {
+        app.panes.get(busy.pane).is_some_and(Pane::is_running)
+    });
+    busy.tab
+}
+
+/// 重启和 ⌘Q 一样问：没有任务在跑时点了按钮当场 QuitRelaunch；有任务在跑时先问
+/// "Restart Kelp?"，取消什么也不发，确认以后 QuitRelaunch，不发 Quit。菜单的命令走同一条路。
+#[test]
+#[cfg(target_os = "macos")]
+fn restarting_asks_like_quitting_then_relaunches() {
+    let mut h = window(TabPlacement::Top);
+    h.app.set_update_available(update(UpdateKind::NewVersion));
+    drain(&mut h.app, |_| {});
+    let r = restart_button(&h.app);
+    click_at(&mut h.app, (r.x + r.w / 2.0, r.y + r.h / 2.0));
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!((asked, seen), (vec![], vec!["QuitRelaunch".to_owned()]));
+
+    busy_tab(&mut h.app, WIN);
+    h.app.focus_changed(WIN, true);
+    drain(&mut h.app, |_| {});
+    h.app.perform(WIN, Action::Restart);
+    let asked = confirms(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        (asked[0].1.as_str(), asked[0].2.as_str()),
+        ("Restart Kelp?", "1 tab has a running process.")
+    );
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].0,
+        answer: Answer::Cancel,
+    });
+    assert_eq!(asked_and_app_effects(&mut h.app), (vec![], vec![]));
+
+    h.app
+        .main_message(MainMsg::Command(None, command_id(Action::Restart), false));
+    let (asked, _) = asked_and_app_effects(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].2, "Restart Kelp?");
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].1,
+        answer: Answer::Confirm,
+    });
+    assert_eq!(
+        asked_and_app_effects(&mut h.app),
+        (vec![], vec!["QuitRelaunch".to_owned()])
+    );
+}
+
+/// 退出和重启算两种确认，后来的换掉先问的（换下的收起以后再弹新的）：
+/// - 退出正问着时要重启，改问重启，换下的退出按取消处理，什么也不发；
+/// - 重启正问着时再要重启，不再弹；
+/// - 系统发起的退出在重启正问着时进来，改问退出，确认以后只答复系统，不再打开。
+#[test]
+#[cfg(target_os = "macos")]
+fn quit_and_restart_prompts_replace_each_other() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    busy_tab(&mut h.app, WIN);
+    h.app.focus_changed(WIN, true);
+    drain(&mut h.app, |_| {});
+    let titles = |asked: &[(WindowId, u64, String)]| -> Vec<String> {
+        asked.iter().map(|a| a.2.clone()).collect()
+    };
+
+    // 外壳收起换下的那个以后回报一次（ffi 收到 DismissSheet 时自己回报）。
+    let ended = |app: &mut Session, id: u64| {
+        app.main_message(MainMsg::DialogResult {
+            id,
+            answer: Answer::Cancel,
+        });
+    };
+
+    h.app.perform(WIN, Action::Quit);
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!((titles(&asked), seen), (vec!["Quit Kelp?".into()], vec![]));
+
+    h.app.perform(WIN, Action::Restart);
+    ended(&mut h.app, asked[0].1);
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!(
+        (titles(&asked), seen),
+        (vec!["Restart Kelp?".into()], vec![])
+    );
+
+    h.app.perform(WIN, Action::Restart);
+    assert_eq!(asked_and_app_effects(&mut h.app), (vec![], vec![]));
+
+    h.app.main_message(MainMsg::TerminateRequested);
+    ended(&mut h.app, asked[0].1);
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!(titles(&asked), ["Quit Kelp?"]);
+    assert!(!seen.iter().any(|e| e.contains("Quit")), "{seen:?}");
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].1,
+        answer: Answer::Confirm,
+    });
+    assert_eq!(
+        asked_and_app_effects(&mut h.app),
+        (vec![], vec!["ReplyTerminate(true)".to_owned()])
+    );
+}
+
+/// 重启正问着，问的那个窗口关了：还有别的窗口时改到那里接着问重启，确认以后 QuitRelaunch；
+/// 关的是最后一个窗口时照常退出，重启没答过，不再打开。
+#[test]
+#[cfg(target_os = "macos")]
+fn closing_a_window_keeps_or_drops_the_restart_prompt() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    h.attach(WIN2, 0);
+    let idle = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let busy = busy_tab(&mut h.app, WIN2);
+    h.app.focus_changed(WIN, true);
+    drain(&mut h.app, |_| {});
+    h.app.perform(WIN, Action::Restart);
+    let (asked, _) = asked_and_app_effects(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN, "Restart Kelp?"));
+
+    h.app.close_tab(idle.tab);
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN2, "Restart Kelp?"));
+    assert_eq!(seen, [] as [String; 0]);
+
+    h.app.close_tab(busy);
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!(asked, []);
+    assert_eq!(seen, ["Quit"]);
+}

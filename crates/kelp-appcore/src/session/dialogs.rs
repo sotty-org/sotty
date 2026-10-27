@@ -25,7 +25,8 @@ impl Session {
 
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
-    pub(super) fn quit_asking(&mut self, reply_terminate: bool) {
+    /// `relaunch`：重启（角落的按钮、Restart Kelp），问法和退出一样，确认以后退出再打开。
+    pub(super) fn quit_asking(&mut self, reply_terminate: bool, relaunch: bool) {
         // 挂在 key window 上；没有时（系统发起的退出、app 在后台）挂在第一个窗口上。正在关的
         // 窗口不挂（close_window 把它上面的退出确认挪过来时就是这样）。
         let open = |win: WindowId| self.windows.get(win).is_some_and(|w| !w.closing);
@@ -33,13 +34,21 @@ impl Session {
             .key_window
             .filter(|&win| open(win))
             .or_else(|| self.windows.iter().find(|w| !w.closing).map(|w| w.id));
-        match crate::closing::quit_prompt(self.busy_tab_count()) {
-            Some((title, body)) => self.ask(
-                on,
-                Pending::Quit { reply_terminate },
-                confirm_spec(title, body, "Quit"),
-            ),
-            None => self.answered(Pending::Quit { reply_terminate }, Answer::Confirm),
+        let pending = Pending::Quit {
+            reply_terminate,
+            relaunch,
+        };
+        let busy = self.busy_tab_count();
+        let prompt = if relaunch {
+            crate::closing::restart_prompt(busy).map(|(title, body)| (title, body, "Restart"))
+        } else {
+            crate::closing::quit_prompt(busy).map(|(title, body)| (title, body, "Quit"))
+        };
+        match prompt {
+            Some((title, body, confirm)) => {
+                self.ask(on, pending, confirm_spec(title, body, confirm))
+            }
+            None => self.answered(pending, Answer::Confirm),
         }
     }
 
@@ -89,11 +98,16 @@ impl Session {
                     self.close_window(win);
                 }
             }
-            Pending::Quit { reply_terminate } => {
+            Pending::Quit {
+                reply_terminate,
+                relaunch,
+            } => {
                 if reply_terminate {
                     // 答复退出之后 AppKit 发 applicationWillTerminate（winit 调 `exiting`），
                     // 然后直接结束进程，run_app 不会返回。
                     self.effects.push_app(AppEffect::ReplyTerminate(yes));
+                } else if yes && relaunch {
+                    self.effects.push_app(AppEffect::QuitRelaunch);
                 } else if yes {
                     self.effects.push_app(AppEffect::Quit);
                 }

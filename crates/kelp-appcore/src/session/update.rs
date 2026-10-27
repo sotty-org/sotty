@@ -20,12 +20,15 @@ impl Session {
         usize::from(self.update.is_some())
     }
 
-    /// 点了角落里的重启按钮，或者 VoiceOver 按了它。
-    pub(super) fn restart_requested(&mut self, win: WindowId) {
+    /// 重启：点了角落里的重启按钮、VoiceOver 按了它，或者菜单的 Restart Kelp（`win` 是 None
+    /// 时是没有终端窗口在前面）。和 ⌘Q 一样先问，确认以后退出再打开 Kelp（[`AppEffect::QuitRelaunch`]），
+    /// 窗口和 tab 由外壳恢复。
+    pub(super) fn restart_requested(&mut self, win: Option<WindowId>) {
         #[cfg(test)]
         {
             self.restart_requests += 1;
         }
         debug!("restart requested from window {win:?}");
+        self.quit_asking(false, true);
     }
 }

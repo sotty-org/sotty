@@ -70,9 +70,10 @@
  * handoff_windows，kelp_handoff_launch_error_e、kelp_installed_e，8 个函数（"升级交接"一节），
  * 菜单 JSON 的 restart 键、argv_json 的 handoff 键，KELP_A11Y_ITEM_RESTART 和 a11y chrome 的 help 键。
  * 只追加。
- * 交接在 Rust 这边分段做：完成以前（交接设计 §9 的 H3 第 3 段之前）这些是存根，各自的注释里写着
- * 存根时的行为：Rust 不发 41–47，不给菜单的 restart 键，不认 argv_json 的 handoff 键。
- * kelp_app_set_installed_version 和 KELP_A11Y_ITEM_RESTART 已经是真的。
+ * 交接 2026-10-27 起暂停（交接设计 §12），这些还是存根，各自的注释里写着存根时的行为：Rust 不发
+ * 41–43 和 45–47，不认 argv_json 的 handoff 键。已经是真的：QUIT_RELAUNCH（44）、菜单的 restart 键、
+ * kelp_app_set_installed_version、KELP_A11Y_ITEM_RESTART。重启现在是普通重启：问过以后退出再打开，
+ * shell 不保留。
  */
 
 #ifndef KELP_H
@@ -396,8 +397,7 @@ typedef enum {
      * 3. completion handler 不在主线程上：回到主线程以后，成功调 kelp_app_handoff_launched，
      *    失败调 kelp_app_handoff_launch_failed。每个 HANDOFF_LAUNCH 只报一次。
      * socket、nonce，以及带着它们的 openApplication 的 arguments，都不要写进日志。
-     * Rust 收到 RESTART 命令以后先在后台建好交接 socket 再发它；建不成时不发，直接 SHOW_DIALOG。
-     * 存根：不发。 */
+     * 存根：不发。交接暂停期间 RESTART 命令走普通重启（QUIT_RELAUNCH）。 */
     KELP_EFFECT_HANDOFF_LAUNCH = 41,
     /* app：新进程连上来了，版本两边都认（设计 §3.4 第 2 步）。Swift 马上调 kelp_app_handoff_send，
      * 交出每个终端窗口的几何。没有数据。
@@ -409,12 +409,13 @@ typedef enum {
      * close 在 AppKit 看来是用户关的），然后在下一轮 run loop 调 kelp_app_handoff_exit。没有数据。
      * 存根：不发。 */
     KELP_EFFECT_HANDOFF_DONE = 43,
-    /* app：退出，然后再起一次 Kelp（设计 §5.3 的 "Restart Anyway"）。和 QUIT 一样已经问过了，
-     * 处理也一样（在下一轮 run loop 调 NSApp.terminate），只是 Swift 在 applicationWillTerminate 的
-     * 最后用 NSWorkspace 起
-     * Bundle.main.bundleURL（createsNewApplicationInstance = true，不带交接的参数）。起新进程是
-     * 异步的：Swift 在主线程上最多等 5 s，等 completion handler 回来再返回（handler 不在主线程上，
-     * 不会死锁）。没有数据。存根：不发。 */
+    /* app：退出，然后再起一次 Kelp。RESTART 命令（菜单的 Restart Kelp、角落的重启按钮）发它，规则
+     * 和 ⌘Q 一样：有任务在跑的 tab 时先 SHOW_DIALOG（"Restart Kelp?"，按钮 "Restart"），确认了才发；
+     * 没有就直接发。和 QUIT 一样已经问过了，处理也一样（在下一轮 run loop 调 NSApp.terminate，
+     * 之后的 kelp_app_should_terminate 返回 NOW），只是 Swift 在 applicationWillTerminate 的最后用
+     * NSWorkspace 起 Bundle.main.bundleURL（createsNewApplicationInstance = true，不带交接的参数）。
+     * 起新进程是异步的：Swift 在主线程上最多等 5 s，等 completion handler 回来再返回（handler 不在
+     * 主线程上，不会死锁）。窗口和 tab 怎么带到新进程归 Swift（交接设计 §12.1）。没有数据。 */
     KELP_EFFECT_QUIT_RELAUNCH = 44,
     /* app（新进程）：收齐了，请 Swift 建窗口。data.handoff_windows 是指针，它指的结构、数组和字节
      * 只在这次回调期间有效：在回调里拷下 index 和 bytes。不能在这个效果回调里调 kelp_window_new
@@ -1185,7 +1186,7 @@ void kelp_string_free(kelp_string_s s);
  *   "app_name": "Kelp",
  *   "app_items": [<item>…],              应用菜单里 About 下面那组，空就不加这组和分隔线
  *   "quit": {"id": 40, "shortcut": <shortcut> 或 null},   标题由 Swift 拼成 "Quit Kelp"
- *   "restart": {"id": <命令号>, "shortcut": null},        （ABI 28，可以没有）见下
+ *   "restart": {"id": <命令号>, "shortcut": null},        （ABI 28）见下
  *   "menus": [{"title": "Shell", "role": "normal" 或 "window", "items": [<item>…]}, …]
  * }
  * <item>：
@@ -1203,9 +1204,8 @@ void kelp_string_free(kelp_string_s s);
  *   不要转小写；方向键、翻页键是 AppKit 的功能键码位（U+F700 等）。
  * 标题按 AGENTS.md 的 HIG title-style 写，Swift 原样用。
  * restart：Swift 在应用菜单里 Quit 的上面加一项，标题拼成 "Restart Kelp"，和 Quit 之间不加分隔线。
- *   没有这个键时不加这一项。能不能用照常问 kelp_app_validate_command（正在交接、有模态的东西开着时
- *   为 false），选中照常走 kelp_app_command / kelp_window_command。角落按钮和 `kelp restart` 走
- *   同一条命令。存根：Rust 不给这个键（交接做完以前）。
+ *   没有这个键时不加这一项（Rust 现在一直给）。能不能用照常问 kelp_app_validate_command，选中照常走
+ *   kelp_app_command / kelp_window_command。角落按钮走同一条命令。确认和退出见 QUIT_RELAUNCH。
  *
  * JSON 里没有系统自己的项，Swift 用 AppKit 的标准 action 自己加，标题同样是 title-style：
  *   应用菜单的 About Kelp（orderFrontStandardAboutPanel:）、Services（NSApp.servicesMenu）、
@@ -1237,8 +1237,8 @@ typedef enum {
  * About 是 key、没有窗口、Dock 菜单）。终端窗口接住的命令走 kelp_window_command。
  * id 是 JSON 里的 id；repeat 是按住快捷键产生的自动重复（NSApp.currentEvent 是 keyDown 且
  * isARepeat）。
- * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、字号的三项、Group Tabs 的
- * 三项）和窗口的（其余）。这里 app 的命令照常执行；窗口的命令一律按"在别处"处理：Close 返回
+ * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、Restart Kelp、字号的三项、
+ * Group Tabs 的三项）和窗口的（其余）。这里 app 的命令照常执行；窗口的命令一律按"在别处"处理：Close 返回
  * CLOSE_KEY_WINDOW（⌘W 关在前面的那个窗口），其余不执行。没有窗口时 New Tab 开一个新窗口
  * （NEW_WINDOW）。key_window_elsewhere 不再使用（ABI 11 起），传什么都一样。
  * 只往队列里发消息，任何回调里都可以调；命令在下一次 tick 执行，执行前 Rust 按自己的状态
@@ -1570,6 +1570,7 @@ void kelp_config_close(kelp_app_t app);
 
 /*
  * 旧进程把 shell（PTY 的 master fd）、终端内容、窗口和 tab 的布局交给新版本的进程，shell 不断。
+ * 2026-10-27 起暂停（设计 §12）：RESTART 命令现在走普通重启（QUIT_RELAUNCH），下面是恢复以后的流程。
  * 流程见设计 §3。旧进程这边：RESTART 命令 → HANDOFF_LAUNCH → kelp_app_handoff_launched →
  * HANDOFF_COLLECT → kelp_app_handoff_send → HANDOFF_DONE → kelp_app_handoff_exit。新进程这边：
  * argv_json 的 handoff 键 → kelp_app_handoff_accept → HANDOFF_WINDOWS → kelp_window_adopt（每个

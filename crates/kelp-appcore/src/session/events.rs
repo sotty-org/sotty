@@ -242,7 +242,7 @@ impl Session {
                 self.finish_problems(generation, report);
             }
             MainMsg::SettingsEvent(json) => self.settings_event(&json),
-            MainMsg::TerminateRequested => self.quit_asking(true),
+            MainMsg::TerminateRequested => self.quit_asking(true, false),
             MainMsg::ProjectRoot { cwd, root } => self.root_found(cwd, root),
             #[cfg(unix)]
             MainMsg::ImageRead(read) => self.image_read(read),
