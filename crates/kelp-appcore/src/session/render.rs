@@ -264,11 +264,12 @@ impl Session {
         // 所在的 pane 里，不一定是焦点 pane。
         let hovered = w.split_layout.panes.iter().find_map(|&(id, rect)| {
             let link = self.panes.get(id)?.hovered_link.as_ref()?;
-            Some((display_uri(link.target(), 300), rect))
+            Some((display_uri(&link.status_text(), 300), rect))
         });
         let status_rect = hovered.as_ref().map_or(grid_rect, |&(_, rect)| rect);
+        let notice = w.status_notice.as_ref().map(|n| n.0.clone());
         let status = (
-            hovered.map(|(text, _)| text),
+            notice.or(hovered.map(|(text, _)| text)),
             status_rect,
             w.renderer.theme().ui.clone(),
         );

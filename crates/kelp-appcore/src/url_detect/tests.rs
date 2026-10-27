@@ -92,8 +92,96 @@ fn paths_need_a_start_boundary_and_a_listed_extension() {
         assert_eq!(paths(&format!("/x/y.{ext}")).len(), 1, "{ext}");
     }
     assert!(paths("/tmp/a.rs /tmp/b /tmp/.png").is_empty());
-    assert!(paths("a/b.png ./c.png x~/d.png").is_empty());
+    assert_eq!(paths("a/b.png ./c.png x~/d.png"), ["a/b.png", "./c.png"]);
     assert!(paths("ratio 3/4.png").is_empty());
+}
+
+/// 相对路径（§9.5）：`./`、`../` 开头的，中间带 `/` 的。开头前面的字符和绝对路径一样要在边界上。
+#[test]
+fn relative_paths_need_a_slash_and_a_boundary() {
+    assert_eq!(
+        paths("wrote ./out.png and ../notes.md, see docs/shot.png."),
+        ["./out.png", "../notes.md", "docs/shot.png"]
+    );
+    assert_eq!(paths("(.cache/a.png)"), [".cache/a.png"]);
+    assert_eq!(paths("--out=build/r.html"), ["build/r.html"]);
+    assert_eq!(paths("\"docs/my shot.png\""), ["docs/my shot.png"]);
+    assert_eq!(paths("'My Docs/a.png'"), ["My Docs/a.png"]);
+    assert_eq!(paths("截图：out/a.png。"), ["out/a.png"]);
+    assert_eq!(paths("v1.2/a.png _x/a.png"), ["v1.2/a.png", "_x/a.png"]);
+    assert_eq!(paths("café/menu.png ~a/b.png"), ["café/menu.png"]);
+    // 光名字不认（Q2）
+    assert!(paths("README.md package.json shot.png ./").is_empty());
+    // 第一段全是数字的（比例、日期）
+    assert!(paths("ratio 3/4.png on 10/27.log").is_empty());
+    // 带 `~`、`:` 的，`-` 开头的，不在边界上的
+    assert!(paths("x~/d.png host:dir/a.png foo.bar:x/a.png user@host:x/a.png").is_empty());
+    assert_eq!(paths("-d/a.png x-d/a.png"), ["x-d/a.png"]);
+    assert_eq!(paths("my-dir/a.png"), ["my-dir/a.png"]);
+    // 带能当路径开头前面的字符的：认后面的绝对路径
+    assert_eq!(
+        paths("f(/tmp/a.png) k=/tmp/b.png"),
+        ["/tmp/a.png", "/tmp/b.png"]
+    );
+    assert_eq!(
+        paths("x(/tmp/a.png y[/tmp/b.png z{/tmp/c.png"),
+        ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png"]
+    );
+    // 不带引号、目录名带空格的绝对路径：空格后面那段不当相对路径
+    assert!(paths("/Users/me/Library/Application Support/x/a.json").is_empty());
+    // 代价：前一个词是没认出来的绝对路径时，后面的相对路径也不认
+    assert!(paths("cp /tmp/build docs/a.png").is_empty());
+    assert_eq!(paths("cp /tmp/build  docs/a.png"), ["docs/a.png"]);
+    // `\ ` 在第一个 `/` 前面
+    assert_eq!(paths("open My\\ Docs/a.png"), ["My\\ Docs/a.png"]);
+    assert_eq!(
+        paths("cp /tmp/a.png docs/a.png"),
+        ["/tmp/a.png", "docs/a.png"]
+    );
+    // 网址里的不另认
+    assert_eq!(
+        found("https://example.com/docs/a.png", true),
+        [("https://example.com/docs/a.png", LinkKind::Url)]
+    );
+}
+
+/// 只有相对路径要接目录：`/`、`~/` 开头的和网址不算。
+#[test]
+fn only_relative_paths_need_a_base() {
+    let link = |kind, target: &str| DetectedLink {
+        id: 1,
+        kind,
+        target: target.into(),
+        base: None,
+    };
+    assert!(link(LinkKind::Path, "docs/a.png").is_relative());
+    assert!(link(LinkKind::Path, "./a.png:3").is_relative());
+    assert!(!link(LinkKind::Path, "/tmp/a.png").is_relative());
+    assert!(!link(LinkKind::Path, "~/a.png").is_relative());
+    assert!(!link(LinkKind::Url, "https://a.b/c.png").is_relative());
+}
+
+/// 行号（§9.4）：`:行`、`:行:列` 算在链接里，grep -n 的正文不算；打开时去掉。
+#[test]
+fn line_numbers_after_a_path() {
+    assert_eq!(
+        paths("src/a.md:12 /tmp/b.log:3:7 ./c.txt:9: done"),
+        ["src/a.md:12", "/tmp/b.log:3:7", "./c.txt:9"]
+    );
+    assert_eq!(paths("notes/a.md:12:TODO fix"), ["notes/a.md:12"]);
+    assert_eq!(paths("logs/a.log:4:5:正文"), ["logs/a.log:4:5"]);
+    assert_eq!(paths("~/a.md:1"), ["~/a.md:1"]);
+    // 冒号后面不是数字的不算行号，整段也就不是路径
+    assert_eq!(paths("docs/a.md:x /tmp/a.png:"), ["/tmp/a.png"]);
+    // 第一个前面是扩展名、后面是数字的冒号才算
+    assert_eq!(paths("a/b.md:12:c.md:3"), ["a/b.md:12"]);
+    assert_eq!(paths("/x:1/a.md:3"), ["/x:1/a.md:3"]);
+    assert_eq!(without_line("src/a.md:12"), "src/a.md");
+    assert_eq!(without_line("src/a.md:12:3"), "src/a.md");
+    assert_eq!(without_line("src/a.md"), "src/a.md");
+    assert_eq!(without_line("src/a.md:x"), "src/a.md:x");
+    assert_eq!(without_line("/x/a:1.png"), "/x/a:1.png");
+    assert_eq!(without_line("/x/a.md:1.png"), "/x/a.md:1.png");
 }
 
 /// 10-27 加的音视频、纯文本和数据（§8 P1），大小写不论。
@@ -158,13 +246,33 @@ fn paths_with_spaces_need_quotes_or_escapes() {
         paths("/Users/me/My\\ Pictures/a.png"),
         ["/Users/me/My\\ Pictures/a.png"]
     );
+    let home = Some(Path::new("/Users/me"));
     assert_eq!(
-        path_for_open("~/My\\ Pictures/a.png", Path::new("/Users/me")),
+        path_for_open("~/My\\ Pictures/a.png", home, None).unwrap(),
         Path::new("/Users/me/My Pictures/a.png")
     );
     assert_eq!(
-        path_for_open("/tmp/a.png", Path::new("/Users/me")),
+        path_for_open("/tmp/a.png", home, None).unwrap(),
         Path::new("/tmp/a.png")
+    );
+}
+
+/// 打开时：行号去掉，相对路径接到 base 上，缺了 home、base 的打不开。
+#[test]
+fn path_for_open_strips_lines_and_joins_relative_paths() {
+    let home = Some(Path::new("/Users/me"));
+    let base = Some(Path::new("/w/p"));
+    let open = |t| path_for_open(t, home, base);
+    assert_eq!(open("./a\\ b.png:3").unwrap(), Path::new("/w/p/./a b.png"));
+    assert_eq!(open("../n.md").unwrap(), Path::new("/w/p/../n.md"));
+    assert_eq!(open("docs/a.md:12:3").unwrap(), Path::new("/w/p/docs/a.md"));
+    assert_eq!(open("~/a.md:1").unwrap(), Path::new("/Users/me/a.md"));
+    assert_eq!(open("/t/a.md:1").unwrap(), Path::new("/t/a.md"));
+    assert_eq!(path_for_open("docs/a.md", home, None), None);
+    assert_eq!(path_for_open("~/a.md", None, base), None);
+    assert_eq!(
+        path_for_open("/t/a.md", None, None).unwrap(),
+        Path::new("/t/a.md")
     );
 }
 
@@ -190,7 +298,26 @@ fn a_join_marker_is_crossed_only_by_unfinished_paths() {
     assert_eq!(paths(&format!("/tmp/a.png{j}b.png")), ["/tmp/a.png"]);
     assert_eq!(paths(&format!("/tmp/a.png,{j}b.png")), ["/tmp/a.png"]);
     assert!(paths(&format!("/tmp/e18{j}words here")).is_empty());
+    // 相对路径的第一个词还没有 `/` 就碰到硬换行
+    assert_eq!(
+        paths(&format!("see docs{j}/a.png")),
+        [format!("docs{j}/a.png")]
+    );
     assert_eq!(urls(&format!("https://a.b/c{j}d")), ["https://a.b/c"]);
+}
+
+#[test]
+fn byte_classes_match_the_char_rules() {
+    for x in 0u8..0x80 {
+        let c = char::from(x);
+        let class = BYTES[usize::from(x)];
+        let start = c.is_ascii_alphanumeric() || matches!(c, '/' | '~' | '_' | '.');
+        assert_eq!(class & START != 0, start, "{x:#x}");
+        assert_eq!(class & BAIL != 0, matches!(c, '/' | '\\' | JOIN), "{x:#x}");
+        assert_eq!(class & STOP != 0, is_stop(c) && c != JOIN, "{x:#x}");
+        assert_eq!(class & WIDE, 0, "{x:#x}");
+    }
+    assert!((0x80..=0xff).all(|x| BYTES[x] == WIDE));
 }
 
 // ---- 缓存，喂真的 kelp-vt 快照 ----

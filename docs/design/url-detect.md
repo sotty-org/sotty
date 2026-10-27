@@ -513,9 +513,9 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
   - 只对路径生效，网址不用：网址没有扩展名可以核对，接错了看不出来。
   - 先核对，再决定做不做。
 
-## 9. 第 2 阶段：相对路径（方案，2026-10-27，待用户定）
+## 9. 第 2 阶段：相对路径（2026-10-27）
 
-用户选了相对路径（kelp-10 转）。这一节只是方案，还没写代码。
+用户选了相对路径（kelp-10 转）。9.1–9.6 是方案；用户的回答在 9.7，2a 已经写好的部分在 9.8，2b 的方案在 9.9。
 
 ### 9.1 效果
 
@@ -585,9 +585,108 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
 
 顺序：1 和 2 可以并行（2 先用"pane 现在的目录"接上），3 等 1，4 跟在 3 后面。
 
-### 9.7 要用户定的
+### 9.7 用户的回答（10-27，kelp-10 转）
 
-- Q1：没有集成时（bash、fish）认不认相对路径？建议照认，按 pane 现在的目录找；悬停时状态栏显示拼出来的绝对路径，点之前看得到。
-- Q2：光名字（`README.md`）认不认？建议不认：误认多，正文里蓝字也太多。
-- Q3：找不到文件时怎么提示？建议状态栏显示一句话，两秒后消失。
-- Q4：2b（编辑器、源代码、跳到那一行）要不要排？要排的话，先支持哪几个编辑器？
+- Q1：没有集成时也认，按 pane 现在的目录找，悬停时左下角显示拼出来的绝对路径。用户另外排了 bash、fish 的集成自动注入，以后没有集成的是少数。
+- Q2：光名字（`README.md`）不认。
+- Q3：找不到时左下角提示，两秒后消失："Kelp couldn't find shot.png."
+- Q4：要做源代码。第一次 ⌘点击源代码路径时弹框，让用户从本机装了的编辑器里选一个，能跳到行的排前面；勾 "Always use this app" 就记住。以后在设置里改，右键菜单也有 "Open With…"。见 9.9。
+
+### 9.8 2a：已经写好的（`dev/kelp-url-relative`）
+
+每条命令的目录（9.2 的 `command_cwd`）归 kelp-d9，还没做。2a 先全部按"pane 现在的目录"找。
+
+- **认**（`url_detect::scan_paths`）：
+  - 在 `/`、`~/` 以外，字母数字、`_`、`.` 也能开头，开头前面的字符照 §1.4。
+  - 取到的整段（去掉行号以后）要满足：
+    - 中间有 `/`；
+    - 第一段不全是数字（`3/4.png`、`10/27.log`）；
+    - 不带 `~ : = ( [ { ' "`（`x~/d.png`、`host:dir/a.png`；`out=/tmp/a.png` 里认后面的绝对路径）。
+  - 前一个词是没认出来的绝对路径、中间只隔一个空格时，不认：`/Users/me/Library/Application Support/x/a.json` 不带引号，`Support/x/a.json` 不能当相对路径。代价是 `cp /tmp/build docs/a.png` 里的 `docs/a.png` 也不认，测试里写着。
+  - 已知会误认：`and/or.txt`，不带 scheme 的 `example.com/a.png`。点了才知道不是文件，会出"找不到"的提示。
+- **行号**：`path:12`、`path:12:3`，绝对路径和相对路径都认，grep -n 的正文不算。链接（下划线、Copy Path）包括行号，打开时去掉（`url_detect::without_line`）。
+- **目录**（`Pane::path_base`），依次取：
+  1. 前台是别的程序时，它此刻的目录；
+  2. OSC 7 报的，只认本机的；
+  3. shell 进程此刻的目录；
+  4. 启动时的目录。
+  - 和新 tab 用的 `working_dir` 不同，这里不查目录在不在：悬停时就要算，不碰文件系统（§1.4 权限框）。
+- **什么时候算**：识别时不知道目录，`DetectedLink::base` 是空的。
+  - 悬停换到一个相对路径上时，由 `Pane::with_base` 填上目录。
+  - 右键菜单弹出时也填；和正悬停的是同一个链接，就沿用它的目录。
+  - 状态栏显示的、⌘点击和 Open File 打开的，是同一个文件。
+  - 悬停停在同一个链接上时目录不重算：这时程序报了新目录，点下去打开的还是悬停开始那一刻的目录，和状态栏上的一致；指针移开再回来才按新目录（测试 `relative_paths_open_from_the_pane_directory`）。
+- **状态栏**：相对路径显示接出来的绝对路径（`HoveredLink::status_text`）；别的照旧显示原文。
+- **找不到**：`lstat` 报 NotFound 时，状态栏显示 "Kelp couldn't find <文件名>."，显示 2 秒（`STATUS_NOTICE_SHOWN`），期间盖过悬停的文字。
+  - 绝对路径找不到时也提示。
+  - 别的错误（没权限之类）照旧只记日志。
+  - 到点由 `window_timers` 清掉并重画，`timers()` 里有这个时刻。
+- **Copy Path**：照旧复制屏上的原文，相对路径不展开，行号也在。
+- **识别的开销**（`link_bench`，vt-bench data 各 16 MiB，200×50；3 轮，开跑时负载 3.20、2.86、2.30，轮内 base 和 head 交替）：
+  - 每个词都可能是相对路径的开头。只这样做的第一版，纯文本慢了 4–5 倍：200×50 整份重算 22 → 109 µs，a_ascii 每份快照 p50 24 → 90 µs。
+  - 后来改成两步：
+    - 按字节找下一个能当开头的字节（开头都是 ASCII）；
+    - 一个词在停止字符前没有 `/` 就整个跳过。碰到 `\ `、硬换行时，交给原来的完整检查。
+  - 现在（7603e25c 对 360b37bd），每份快照 p50：
+    - a_ascii、b_sgr、f_sgr16、g_urls 多 4–6 µs，d_tui 多 4–7 µs；
+    - c_cjk、e_scroll、h_paths 少 1–3 µs；
+    - p99：有 7 个数单次跳到 55–100 µs（base 3 个、head 4 个），不算这几个，head 比 base 少 4.5 µs 到多 9.3 µs。
+  - 整份重算：
+    - 纯文本 20–22 → 27–30 µs；
+    - 中文一样；
+    - 折行的 36–40 → 50–53 µs。【推断】行尾的词碰到硬换行，要走完整检查。
+  - 悬停重查 p50 209–250 ns，没变。
+
+### 9.9 2b 方案：源代码交给编辑器（还没写代码）
+
+#### 9.9.1 怎么知道装了哪些编辑器
+
+- 不扫磁盘：按下面表里的 bundle id 逐个问 LaunchServices。
+  - 用 `NSWorkspace.urlForApplication(withBundleIdentifier:)`（10.6+），任何线程都能调；
+  - 同一个 bundle id 装了几份时，`urlsForApplications(withBundleIdentifier:)`（12.0+）按合适程度排好序。
+  - 来源：https://developer.apple.com/documentation/appkit/nsworkspace/urlforapplication(withbundleidentifier:)
+- 表里没有的编辑器：用 `urlsForApplications(toOpen: UTType)`（12.0+）查能打开这种文件的 app，放在列表后面，只能打开、不跳行。
+- 交给编辑器时：先按 bundle id 找到 app，再用 `NSWorkspace.open(_:withApplicationAt:configuration:)`（10.15+）把文件或 scheme 网址交给它。
+  - 不用 `open <网址>`，因为同一个 scheme 可能有好几个 app 注册：`vscode://` 各个 VS Code 分支都可能接，`txmt://` BBEdit 也接。
+  - 【推断】这个组合没有实测。
+- 【实测】（研究 agent 在本机跑的只查询脚本）`urlForApplication(toOpen:)` 也能查自定义 scheme：`zed://file/…` 返回 Zed，`xcode://` 返回 Xcode。
+
+#### 9.9.2 各家怎么跳到行
+
+【文档】是厂商的文档，【源码】是上游源码，【第三方】是 Homebrew cask 的元数据（`https://formulae.brew.sh/api/cask/<名字>.json`），【未验证】是论坛、issue 或推断。
+
+| 编辑器 | bundle id | 跳到行列 | 来源 |
+|---|---|---|---|
+| VS Code | `com.microsoft.VSCode`【第三方】 | `vscode://file/<绝对路径>:行:列`；Insiders 用 `vscode-insiders://` | 【文档】https://code.visualstudio.com/docs/configure/command-line |
+| Zed | `dev.zed.Zed`（本机实测） | `zed://file/<绝对路径>:行:列`【源码】，文档只写了 CLI `zed file:行:列` | https://zed.dev/docs/reference/cli ；https://github.com/zed-industries/zed/blob/main/crates/zed/src/zed/open_listener.rs |
+| Nova | `com.panic.Nova`【第三方】 | `nova://open?path=<绝对路径>&line=行:列`，列号要 Nova 13 起 | 【文档】https://help.nova.app/projects/url-schema/ |
+| BBEdit | `com.barebones.bbedit`【第三方】 | `x-bbedit://open?url=file://…&line=行&column=列` | 【文档】https://www.barebones.com/support/bbedit/notes-12.1.4.html |
+| TextMate | `com.macromates.TextMate`【第三方】 | `txmt://open?url=file://…&line=行&column=列` | 【文档】https://macromates.com/manual/en/using_textmate_from_terminal |
+| MacVim | `org.vim.MacVim`【第三方】 | `mvim://open?url=file://…&line=行`，特殊字符要编码两次 | 【文档】https://github.com/macvim-dev/macvim/blob/master/runtime/doc/gui_mac.txt |
+| Xcode | `com.apple.dt.Xcode`（本机实测） | 只有 CLI：`xed -l 行 file`，没有列 | 【实测】`man xed` |
+| Sublime Text | `com.sublimetext.4`【第三方】 | 只有 CLI：`subl file:行:列`，在 bundle 的 `Contents/SharedSupport/bin` | 【文档】https://www.sublimetext.com/docs/command_line.html |
+| JetBrains 各家 | `com.jetbrains.intellij`、`.pycharm`、`.WebStorm`、`.goland`、`.rustrover`、`.CLion` 等【第三方】 | CLI：`<ide> --line 行 --column 列 file`。`jetbrains://` 要装 Toolbox，装了几个 IDE 时随机选一个，没有正式文档 | 【文档】https://www.jetbrains.com/help/idea/opening-files-from-command-line.html ；https://youtrack.jetbrains.com/issue/TBX-3965 |
+| CotEditor | `com.coteditor.CotEditor`【第三方】 | 只有 CLI：`cot -l 行 -c 列 file` | 【文档】https://coteditor.com/cot |
+| Cursor | `com.todesktop.230313mzl4w4u92`【第三方】 | 官方 deeplink 没有打开文件的；`cursor://file/…` 只见于论坛【未验证】 | https://cursor.com/docs/reference/deeplinks |
+| Windsurf（已改名 Devin Desktop） | `com.exafunction.windsurf`【第三方】 | 没找到 scheme 的文档；CLI `devin-desktop`，【未验证】支持 `-g` | https://docs.devin.ai/desktop/getting-started |
+| Emacs | `org.gnu.Emacs`【第三方】 | 只有 `emacsclient -n +行:列 file`，要 Emacs server 在跑 | 【文档】https://www.gnu.org/software/emacs/manual/html_node/emacs/emacsclient-Options.html |
+| TextEdit | `com.apple.TextEdit`（本机实测） | 不能跳行：没有 URL scheme，也没有 CLI | 本机 Info.plist |
+
+- 【未验证】MacVim 的 `mvim://` 在 2017 年有过 column 参数的 shell 注入（https://research.nccgroup.com/2017/02/24/technical-advisory-shell-injection-in-macvim-mvim-uri-handler/ ），现在修没修没查到。先不带列号，或者 MacVim 走 CLI。
+
+#### 9.9.3 建议
+
+- **第一批**：走网址就能跳到行的 VS Code、Zed、Nova、BBEdit、TextMate，加上 Xcode（`xed`）、Sublime（`subl`），装了 Toolbox 以外的 JetBrains 用 bundle 里的启动程序。
+  - 走 CLI 的直接调 bundle 里的程序，不靠 PATH。这些路径来自 cask，厂商没承诺，找不到就退成只打开文件。
+  - 参数一律按数组传，不经过 shell。
+- Cursor、Windsurf：先当"只打开文件"（`open -b`）。等确认它们支持 `-g` 再加跳行。
+- 不能跳行的 app（TextEdit、表里没有的）：照样能选，只打开文件，弹框里排在后面。
+- 路径和行号放进网址前要编码。这一步写在 appcore 里，测试覆盖空格、`#`、`?`、`%`、非 ASCII。
+- **弹框**归 Swift，要和 kelp-e2 对一下。
+  - 列出编辑器、记住选择、设置项、右键 "Open With…"，都要在 kelp.h 里加接口：编辑器列表、用户的选择、打开请求。
+  - 先定 kelp.h，再分头写。
+  - 文案草稿：标题 "Open Source Files With"，勾选框 "Always use this app"。
+- **源代码扩展名**另列一张清单（`rs`、`py`、`js`、`ts`、`go`、`swift`、`c`、`h`、`cpp`、`m`、`java`、`kt`、`rb`、`sh`、`toml`、`yaml` 之类）。
+  - 这张清单上的只交给编辑器，绝不交给默认 app：`.py`、`.sh` 的默认 app 可能会直接运行。
+  - 没选编辑器、选的编辑器卸载了，就弹框，不退回默认 app。
+  - `OPEN_EXTENSIONS` 和"会运行的类型"那条测试（`types_that_run_or_install_are_not_listed`）照旧。
