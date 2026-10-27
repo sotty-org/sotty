@@ -1,12 +1,16 @@
-//! 改列数时的峰值内存：用计数分配器量 resize 期间多分配了多少。变宽时每个旧行都变成一整行新宽度，
-//! 写出来的字节可以是上限的几十倍（复查实测 10×24 → 400 列是 30 倍）。reflow 写的过程中一超过上限
-//! 就丢掉最老的输出页，所以 resize 期间额外分配的不超过上限加几页。这里量的是这个额外部分；原来的
-//! scrollback 在写完前还没全部释放，总峰值约 2 倍上限加几页（复查用计数分配器在 10 MiB 上限下实测，
-//! 各种变宽的峰值是 resize 前堆的 1.66–2.03 倍）。
+//! 改列数时的峰值内存。
 //!
-//! 单独一个测试二进制：分配计数是进程级的，别的测试线程会干扰。
+//! - 额外分配：用计数分配器量 resize 期间多分配了多少。变宽时每个旧行都变成一整行新宽度，写出来的字节
+//!   可以是上限的几十倍（复查实测 10×24 → 400 列是 30 倍）。reflow 写的过程中一超过上限就丢掉最老的
+//!   输出页，所以 resize 期间额外分配的不超过上限加几页。源页是逐页读完就释放的。
+//! - 格子数组占的 footprint：resize 期间释放的格子数组先留着不标（`kelp_alloc::recycling`），给后面新建
+//!   的页用，留着的也算 footprint。历史页拷成了大小正好的页、reflow 写的是整页时，留着的一块也用不上，
+//!   全留着的话峰值是 scrollback 的 2 倍；所以留着的有上限（`kelp_alloc::SPARE_LIMIT`）。
+//!
+//! 单独一个测试二进制：分配计数是进程级的，别的测试会干扰，这里的测试拿同一把锁轮流跑。
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,6 +69,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
+/// 计数是进程级的，测试轮流跑。
+static SERIAL: Mutex<()> = Mutex::new(());
+
 fn terminal(cols: u16, rows: u16, scrollback_bytes: usize) -> Terminal {
     Terminal::new(TermConfig {
         size: GridSize {
@@ -116,6 +123,7 @@ fn extra_peak(from: u16, rows: u16, to: u16, limit: usize) -> usize {
 
 #[test]
 fn widening_peak_stays_near_the_limit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let limit = 4 << 20;
     for (from, rows, to) in [(10, 24, 400), (120, 40, 400)] {
         let extra = extra_peak(from, rows, to, limit);
@@ -126,4 +134,29 @@ fn widening_peak_stays_near_the_limit() {
             "{from}x{rows} → {to} 列：resize 期间多分配了 {extra} 字节，上限 {limit}，允许 {bound}"
         );
     }
+}
+
+/// 400×120、默认上限 50 MiB 写满以后改一次列数：格子数组占的 footprint（在用的加上留着没标的）不超过
+/// resize 之前的 1.2 倍。不设上限时是 2 倍：400×120 的历史页拷成了大小正好的页，比 reflow 写的整页小。
+#[test]
+fn resident_peak_stays_near_the_scrollback() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = 50 << 20;
+    let mut t = terminal(400, 120, limit);
+    let line = b"0123456\r\n";
+    let n = 2 * limit / (400 * 8);
+    let mut input = Vec::with_capacity(n * line.len());
+    for _ in 0..n {
+        input.extend_from_slice(line);
+    }
+    t.advance(&input, Instant::now());
+    drop(input);
+    kelp_alloc::reset_page_buf_peak();
+    let before = kelp_alloc::page_buf_stats().in_use;
+    resize(&mut t, 399, 120);
+    let peak = kelp_alloc::page_buf_stats().resident_peak;
+    assert!(
+        peak <= before + before / 5,
+        "resize 之前格子数组 {before} 字节，resize 期间最多 {peak} 字节"
+    );
 }

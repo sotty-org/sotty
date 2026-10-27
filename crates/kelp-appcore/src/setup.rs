@@ -50,8 +50,7 @@ pub fn term_config(
         // 和 Pane 交给 PTY 的一样夹过：TerminalCore::resize 的约定是内核按原样使用。
         size: size.clamped(),
         // 按字节限制，每个 pane 50 MiB，按没压的大小算（kelp-vt-compress.md §1）。冷的历史页压起来：
-        // 写满再压完，footprint 只剩约 7–35 MiB（§9）。全部常驻时改列数，旧页要到 reflow 写完才
-        // 全部释放，峰值约是上限的 2 倍（400×120 时 103–107 MiB），以后另做降峰值。
+        // 写满再压完，footprint 只剩约 7–35 MiB；全部常驻时改列数，峰值比改之前多约 3–6 MiB（§9.1）。
         scrollback_bytes: 50 << 20,
         palette,
         identity: Identity {

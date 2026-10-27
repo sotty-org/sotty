@@ -16,7 +16,9 @@
 //! 标记一次也有代价（每页一来一回两次 `madvise`，重排时比直接复用慢三到五成）。所以 resize 期间
 //! （[`recycling`]）释放的先留在当前线程、不标，给同一次 resize 里后面新建的页用。拿到的和要的一样大时
 //! 只清零；要的比它在用的部分大，多出来的一段标回 `MADV_FREE_REUSE`；要的小，用不到的尾部标成
-//! `MADV_FREE_REUSABLE`。resize 结束时剩下的再标好放进池子。
+//! `MADV_FREE_REUSABLE`。resize 结束时剩下的再标好放进池子。留着的最多 [`SPARE_LIMIT`]，多了的当场标好
+//! 放进池子：没标的照样算 footprint，后面要的页又可能比它们都大、一块也用不上（历史页拷成了大小正好的
+//! 页，reflow 写的是整页），全留着的话 resize 期间 footprint 是 scrollback 的两倍。
 //!
 //! 别的 Unix 直接 `mmap`/`munmap`，不留池子；Unix 以外退回 `alloc_zeroed`。
 
@@ -28,6 +30,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 池子最多留这么多地址空间。
 pub const POOL_LIMIT: usize = 64 << 20;
+
+/// [`recycling`] 里最多留这么多没标的字节（每个线程）。约 5 个 400×120 的整页（248 行 × 400 列 × 8 字节，
+/// 约 0.76 MiB）：能复用时一边释放一边就被拿走，留着的只有一两页，够用；用不上时多出来的不再算 footprint。
+pub const SPARE_LIMIT: usize = 4 << 20;
 
 /// 全 0 的位是合法值的类型。
 ///
@@ -47,6 +53,8 @@ unsafe impl ZeroBits for u64 {}
 static IN_USE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static RECYCLED: AtomicUsize = AtomicUsize::new(0);
+static SPARE: AtomicUsize = AtomicUsize::new(0);
+static RESIDENT_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 /// 进程里 `PageBuf` 的内存，见 [`page_buf_stats`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +69,10 @@ pub struct PageBufStats {
     /// 累计有多少次直接拿了 [`recycling`] 里留着的数组：不经过池子。一样大时不用 `madvise`，大小不同时
     /// 只标多出来或用不到的那一段。
     pub recycled: usize,
+    /// 所有线程的 [`recycling`] 里留着、还没标的字节。没在用，但算 footprint。
+    pub spare: usize,
+    /// 上次 [`reset_page_buf_peak`] 以来 `in_use + spare` 的最大值：`PageBuf` 占的 footprint 的峰值。
+    pub resident_peak: usize,
 }
 
 pub fn page_buf_stats() -> PageBufStats {
@@ -69,17 +81,34 @@ pub fn page_buf_stats() -> PageBufStats {
         peak: PEAK.load(Ordering::Relaxed),
         pooled: sys::pooled(),
         recycled: RECYCLED.load(Ordering::Relaxed),
+        spare: SPARE.load(Ordering::Relaxed),
+        resident_peak: RESIDENT_PEAK.load(Ordering::Relaxed),
     }
 }
 
-/// 把 [`PageBufStats::peak`] 重设成现在的 `in_use`。
+/// 把 [`PageBufStats::peak`] 重设成现在的 `in_use`，[`PageBufStats::resident_peak`] 重设成现在的
+/// `in_use + spare`。
 pub fn reset_page_buf_peak() {
-    PEAK.store(IN_USE.load(Ordering::Relaxed), Ordering::Relaxed);
+    let in_use = IN_USE.load(Ordering::Relaxed);
+    PEAK.store(in_use, Ordering::Relaxed);
+    RESIDENT_PEAK.store(in_use + SPARE.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 fn grew(n: usize) {
     let now = IN_USE.fetch_add(n, Ordering::Relaxed) + n;
     PEAK.fetch_max(now, Ordering::Relaxed);
+    RESIDENT_PEAK.fetch_max(now + SPARE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn spared(n: usize) {
+    let now = SPARE.fetch_add(n, Ordering::Relaxed) + n;
+    RESIDENT_PEAK.fetch_max(now + IN_USE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn unspared(n: usize) {
+    SPARE.fetch_sub(n, Ordering::Relaxed);
 }
 
 fn shrank(n: usize) {
@@ -276,10 +305,12 @@ mod sys {
     struct Spare {
         depth: usize,
         maps: Vec<Map>,
+        /// `maps` 里没标的字节（`live` 的和），不超过 [`super::SPARE_LIMIT`]。
+        bytes: usize,
     }
 
     thread_local! {
-        static SPARE: RefCell<Spare> = const { RefCell::new(Spare { depth: 0, maps: Vec::new() }) };
+        static SPARE: RefCell<Spare> = const { RefCell::new(Spare { depth: 0, maps: Vec::new(), bytes: 0 }) };
     }
 
     pub(super) struct Scope;
@@ -296,6 +327,7 @@ mod sys {
             let maps = SPARE.with_borrow_mut(|s| {
                 s.depth -= 1;
                 if s.depth == 0 {
+                    super::unspared(std::mem::take(&mut s.bytes));
                     std::mem::take(&mut s.maps)
                 } else {
                     Vec::new()
@@ -330,7 +362,10 @@ mod sys {
         let spare = SPARE
             .try_with(|s| {
                 let mut s = s.borrow_mut();
-                take_fit(&mut s.maps, need)
+                let m = take_fit(&mut s.maps, need)?;
+                s.bytes -= m.live;
+                super::unspared(m.live);
+                Some(m)
             })
             .ok()
             .flatten();
@@ -378,7 +413,8 @@ mod sys {
         cap
     }
 
-    /// 在 `recycling` 里时先留在当前线程、不标，给后面新建的用；不在时标成 REUSABLE 放进池子。
+    /// 在 `recycling` 里、留着的没超过 [`super::SPARE_LIMIT`] 时先留在当前线程、不标，给后面新建的用；
+    /// 否则标成 REUSABLE 放进池子。
     ///
     /// # Safety
     /// `[ptr, ptr + cap)` 是 `acquire` 给的映射，之后不再用。
@@ -391,10 +427,12 @@ mod sys {
         let kept = SPARE
             .try_with(|s| {
                 let mut s = s.borrow_mut();
-                if s.depth == 0 {
+                if s.depth == 0 || s.bytes + m.live > super::SPARE_LIMIT {
                     return false;
                 }
                 s.maps.push(m);
+                s.bytes += m.live;
+                super::spared(m.live);
                 true
             })
             .unwrap_or(false);
@@ -581,6 +619,42 @@ mod tests {
         assert!(b.is_empty());
         #[cfg(unix)]
         assert_eq!(b.used_bytes(), 0);
+    }
+
+    /// `recycling` 里释放的比后面要的都小、一块也用不上时（400×120 的历史页拷成了大小正好的页，reflow
+    /// 写的是整页），留着没标的不超过 [`SPARE_LIMIT`]：`PageBuf` 占的 footprint 不会多出一整份
+    /// scrollback。照 reflow 的顺序：释放一块旧的，要一块新的。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unusable_spare_stays_under_the_limit() {
+        let _serial = crate::test_serial();
+        // 135 行和 248 行，各 400 列。40 块小的约 16 MiB，是上限的 4 倍。
+        let (small, big, n) = (135 * 400, 248 * 400, 40);
+        let mut old: Vec<PageBuf<u64>> = (0..n).map(|_| PageBuf::zeroed(small)).collect();
+        for b in &mut old {
+            b.fill(1);
+        }
+        let others = page_buf_stats().in_use - n * old[0].used_bytes();
+        reset_page_buf_peak();
+        let mut new = Vec::with_capacity(n);
+        recycling(|| {
+            for b in old.drain(..) {
+                drop(b);
+                assert!(page_buf_stats().spare > 0, "释放的没有留着");
+                new.push(PageBuf::<u64>::zeroed(big));
+                assert!(page_buf_stats().spare <= SPARE_LIMIT, "留着的超过上限");
+            }
+        });
+        let s = page_buf_stats();
+        assert_eq!(s.spare, 0, "recycling 结束以后还留着");
+        // 最后一块要到的时候在用的最多：峰值至少是这么多，留着的另算。
+        assert!(s.resident_peak >= others + n * new[0].used_bytes());
+        let bound = others + n * new[0].used_bytes() + SPARE_LIMIT;
+        assert!(
+            s.resident_peak <= bound,
+            "峰值 {} 字节，允许 {bound}",
+            s.resident_peak
+        );
     }
 
     /// 缩的时候尾部整页不再在用，留下的内容不变；再缩到更长什么也不做。

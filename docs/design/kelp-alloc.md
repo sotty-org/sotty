@@ -93,7 +93,7 @@ kelp-vt 的页（格子数组约 469 KiB，大屏幕上按行数算时更大）�
   - 新建时 `mmap`（全 0，`ZeroBits` 类型才收），缩小时尾部整页、释放时整块标 `MADV_FREE_REUSABLE`，当场不算 footprint。
   - 标过的映射放进进程级的池子，最多 `POOL_LIMIT`（64 MiB）地址空间（不是 footprint），超了 `munmap` 最早放进去的。比上限还大的一块直接 `munmap`。
   - 新建时从池子里拿容量够的最小一块：前面要用的一段标 `MADV_FREE_REUSE`，再清零；后面用不到的照样留着标记。系统收走了的页，再用时是 0，照样清零。
-  - resize 期间（`kelp_alloc::recycling`，kelp-vt 的 `PageList::resize` 用）释放的先留在当前线程、不标，给同一次 resize 里后面新建的页。一样大时只清零；要的比它在用的部分大，多出来的一段标 `MADV_FREE_REUSE`；要的小，用不到的尾部标 `MADV_FREE_REUSABLE`。resize 结束时剩下的再标好放进池子。只用池子时每页一来一回两次 `madvise`，重排比直接复用慢。
+  - resize 期间（`kelp_alloc::recycling`，kelp-vt 的 `PageList::resize` 用）释放的先留在当前线程、不标，给同一次 resize 里后面新建的页。一样大时只清零；要的比它在用的部分大，多出来的一段标 `MADV_FREE_REUSE`；要的小，用不到的尾部标 `MADV_FREE_REUSABLE`。resize 结束时剩下的再标好放进池子。只用池子时每页一来一回两次 `madvise`，重排比直接复用慢。留着的最多 `SPARE_LIMIT`（4 MiB），多了的当场标好放进池子：后面要的页可能比留着的都大、一块也用不上（400×120 的历史页拷成了大小正好的页，reflow 写的是整页），全留着的话改列数时 footprint 是 scrollback 的 2 倍（kelp-vt-compress.md §9.1）。`page_buf_stats()` 的 `spare` 是留着的字节，`resident_peak` 是在用的加留着的峰值。
   - 别的 Unix 直接 `mmap`/`munmap`，不留池子；Unix 以外退回 `alloc_zeroed`。
 - `page_buf_stats()` 给出在用的字节数、峰值、池子里的地址空间，以及直接复用 resize 里释放的数组的次数。格子数组不经过全局分配器，`kelp-vt/tests/resize_peak.rs` 把这部分加进峰值；`kelp-vt/tests/resize_faults.rs` 用复用次数检查重排走的是直接复用，不是池子。
 - **测量**【实测】：KELP_LOCK_ALL，3 轮，每轮里三种构建轮流跑，loadavg 2.1–5.1。
