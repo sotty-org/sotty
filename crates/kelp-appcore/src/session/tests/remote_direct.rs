@@ -660,3 +660,22 @@ fn catalog_pushes_changes_and_fonts_download_through_the_session() {
     client.join().unwrap();
     app.stop_remote_direct();
 }
+
+/// 归一化按外接矩形：原点不在 0、中间有分隔线时也落在 0–1，4 位小数。
+#[test]
+fn rects_normalize_to_the_layout_bounds() {
+    use crate::session::remote_direct::normalized;
+    let (a, b) = (PaneId::from_raw(1), PaneId::from_raw(2));
+    let rects = normalized(&[
+        (a, Rect::new(200.0, 40.0, 299.0, 300.0)),
+        (b, Rect::new(500.0, 40.0, 100.0, 300.0)),
+    ]);
+    assert_eq!(
+        rects,
+        [(a, [0.0, 0.0, 0.7475, 1.0]), (b, [0.75, 0.0, 0.25, 1.0])]
+    );
+    assert_eq!(
+        normalized(&[(a, Rect::new(10.0, 10.0, 0.0, 0.0))]),
+        [(a, [0.0, 0.0, 1.0, 1.0])]
+    );
+}

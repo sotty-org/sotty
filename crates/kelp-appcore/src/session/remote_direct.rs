@@ -529,7 +529,7 @@ fn group_key(key: &crate::groups::GroupKey) -> String {
 }
 
 /// 布局里 pane 的矩形按它们的外接矩形归一化到 0–1，保留 4 位小数。
-fn normalized(panes: &[(PaneId, Rect)]) -> Vec<(PaneId, [f64; 4])> {
+pub(super) fn normalized(panes: &[(PaneId, Rect)]) -> Vec<(PaneId, [f64; 4])> {
     let edges = |r: &Rect| {
         let [x, y, w, h] = [r.x, r.y, r.w, r.h].map(f64::from);
         (x, y, x + w, y + h)
