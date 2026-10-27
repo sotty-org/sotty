@@ -169,7 +169,7 @@ public struct FontRole: OptionSet, Hashable {
 }
 
 /// A font file the host offers for download. `font` is the SHA-256 of the file and its cache key.
-public struct FontInfo: Codable, Equatable, Identifiable {
+public struct HostFont: Codable, Equatable, Identifiable {
     public var id: String { font }
     public let font: String
     public let family: String
@@ -200,8 +200,8 @@ public struct HostCatalog: Equatable {
     public var terminals: [TerminalInfo]
     public var control: HostControl
     public var tabs: [TabInfo]?
-    public var fonts: [FontInfo]
-    public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [FontInfo] = []) {
+    public var fonts: [HostFont]
+    public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [HostFont] = []) {
         self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts
     }
     public static let empty = HostCatalog()
@@ -325,7 +325,7 @@ public enum ServerMessage {
             var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?
             var control: HostControl?; var terminals: [TerminalInfo]?; var view: UInt64?; var terminal: UInt64?; var lease: UInt64?
             var status: String?; var written: Int?; var code: String?; var message: String?
-            var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<FontInfo>]?
+            var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<HostFont>]?
             var font: String?; var offset: UInt64?; var total: UInt64?; var data: String?
         }
         let decoder = JSONDecoder()
@@ -341,7 +341,7 @@ public enum ServerMessage {
         case "font_chunk":
             guard let id = e.id, let font = e.font, let offset = e.offset, let total = e.total, let encoded = e.data,
                   encoded.utf8.count <= (FontChunk.maximumBytes / 3 + 1) * 4, let data = Data(base64Encoded: encoded),
-                  data.count <= FontChunk.maximumBytes, total <= FontInfo.maximumBytes, offset <= total, UInt64(data.count) <= total - offset
+                  data.count <= FontChunk.maximumBytes, total <= HostFont.maximumBytes, offset <= total, UInt64(data.count) <= total - offset
             else { throw ClientError.protocolError }
             return .fontChunk(id: id, chunk: FontChunk(font: font, offset: offset, total: total, data: data))
         case "watching": guard let id = e.id, let view = e.view else { throw ClientError.protocolError }; return .watching(id: id, view: view)

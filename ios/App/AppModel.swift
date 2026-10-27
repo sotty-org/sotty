@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreText
 import KelpClientCore
 
 enum RootTab: Hashable { case tabs, macs, settings }
@@ -18,11 +19,22 @@ enum RootTab: Hashable { case tabs, macs, settings }
     var showPairing = false
     /// The pane the phone last focused in each tab. Local only; the Mac's focus is not changed.
     private(set) var paneChoice: [UInt64: UInt64] = [:]
+    let fonts: FontStore
+    /// Drawing state shared by every terminal canvas; replaced when the font choice changes.
+    private(set) var painter = TerminalPainter()
+    @ObservationIgnored private var painterKey = "system"
+    var fontMode: FontMode {
+        didSet { defaults.set(fontMode.rawValue, forKey: "fontMode"); fontsChanged() }
+    }
+    var showIconPrompt = false
 
     init(backend: any TerminalBackend, store: PairingStore = PairingStore(), defaults: UserDefaults = .standard) {
         self.backend = backend; self.store = store; self.defaults = defaults
+        fonts = FontStore()
+        fontMode = FontMode(rawValue: defaults.string(forKey: "fontMode") ?? "") ?? .off
         loadHosts()
         if hosts.isEmpty { rootTab = .macs }
+        applyFonts()
     }
 
     var currentHost: HostRecord? { hosts.first { $0.id == currentHostID } }
@@ -69,6 +81,78 @@ enum RootTab: Hashable { case tabs, macs, settings }
     func rename(_ host: HostRecord, to name: String) {
         do { try store.rename(host.id, to: name); loadHosts() }
         catch { storeError = "The name could not be saved." }
+    }
+
+    // MARK: Fonts from the Mac
+
+    /// The icon font: the one the connected Mac offers, else the most recent cached one.
+    var symbolsFont: HostFont? {
+        FontStore.symbolsFont(in: backend.catalog.fonts) ?? fonts.cached.last { $0.roles.contains(.symbols) }
+    }
+    var primaryFont: HostFont? {
+        FontStore.primaryFont(in: backend.catalog.fonts) ?? FontStore.primaryFont(in: fonts.cached.reversed())
+    }
+    /// The font the current mode needs, if any.
+    var neededFont: HostFont? {
+        switch fontMode {
+        case .off: return nil
+        case .iconsOnly: return symbolsFont
+        case .matchMac: return primaryFont
+        }
+    }
+
+    /// Called when the mode, the host's font list or the cache changes. A mode the user chose is
+    /// consent to download its one font from the connected Mac; other styles are never fetched.
+    func fontsChanged() {
+        if let font = neededFont, backend.catalog.fonts.contains(font), !fonts.isCached(font.font) {
+            switch fonts.status(of: font.font) {
+            case .notDownloaded, .paused: fonts.download(font, from: backend)
+            default: break
+            }
+        }
+        applyFonts()
+    }
+
+    private func applyFonts() {
+        // Work out the key first; loading a 20 MB font file only happens when the choice changed.
+        let icons = symbolsFont.flatMap { fonts.isCached($0.font) ? $0 : nil }
+        var key = "system"
+        switch fontMode {
+        case .off: break
+        case .iconsOnly: if let icons { key = "icons:\(icons.font)" }
+        case .matchMac:
+            if let main = primaryFont, fonts.isCached(main.font) {
+                let extra = main.roles.contains(.symbols) ? nil : icons.flatMap { $0.font == main.font ? nil : $0 }
+                key = "main:\(main.font):\(extra?.font ?? "")"
+            }
+        }
+        guard key != painterKey else { return }
+        var set = TerminalFonts.system()
+        switch fontMode {
+        case .off: break
+        case .iconsOnly:
+            if let icons, let descriptor = fonts.descriptor(for: icons.font) { set = .system(symbols: descriptor) } else { key = "system" }
+        case .matchMac:
+            if let main = primaryFont, let descriptor = fonts.descriptor(for: main.font) {
+                // The size stays the same; new metrics change the grid and the canvas sends a resize.
+                let extra = main.roles.contains(.symbols) ? nil : icons.flatMap { $0.font == main.font ? nil : fonts.descriptor(for: $0.font) }
+                set = TerminalFonts(regular: CTFontCreateWithFontDescriptor(descriptor, TerminalFonts.defaultSize, nil), symbols: extra, synthesizeStyles: true)
+            } else { key = "system" }
+        }
+        guard key != painterKey else { return }
+        painterKey = key
+        painter = TerminalPainter(metrics: TerminalMetrics(fonts: set))
+    }
+
+    /// The one-time offer, shown when a pane has an icon no font draws and the Mac offers an icon font.
+    var canOfferIcons: Bool {
+        guard fontMode == .off, !defaults.bool(forKey: "iconPromptHandled"), let font = symbolsFont else { return false }
+        return backend.catalog.fonts.contains(font) && !fonts.isCached(font.font)
+    }
+    func answerIconPrompt(download: Bool) {
+        defaults.set(true, forKey: "iconPromptHandled")
+        showIconPrompt = false
+        if download { fontMode = .iconsOnly }
     }
 
     func focusedPane(in tab: TabSummary) -> UInt64? {

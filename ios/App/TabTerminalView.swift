@@ -34,7 +34,13 @@ struct TabTerminalView: View {
             }
         }
         .background(background.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom) { ErrorBanner(backend: backend) }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 0) {
+                if model.showIconPrompt, let font = model.symbolsFont { IconPrompt(font: font, answer: model.answerIconPrompt) }
+                ErrorBanner(backend: backend)
+            }
+        }
+        .onChange(of: state?.revision) { checkIconPrompt() }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) { title }
@@ -113,7 +119,7 @@ struct TabTerminalView: View {
 
     @ViewBuilder private var terminal: some View {
         if let focused {
-            TerminalCanvas(state: state, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
+            TerminalCanvas(state: state, painter: model.painter, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
                            tapped: { if backend.isControlling { keyboardVisible = true } },
                            swiped: { step in
                                if let tab, let next = TabLayout.adjacentPane(in: tab, from: focused, step: step) { focus(next) }
@@ -145,6 +151,10 @@ struct TabTerminalView: View {
     }
 
     private func send(_ input: TerminalInput) { backend.input(input) }
+    private func checkIconPrompt() {
+        guard !model.showIconPrompt, let state, model.canOfferIcons, model.painter.hasUnrenderableSymbols(in: state) else { return }
+        model.showIconPrompt = true
+    }
     private func focus(_ pane: UInt64) { if let tab { model.focus(pane, in: tab) } }
 }
 
@@ -169,5 +179,26 @@ struct PaneSheet: View {
         .presentationDetents([.height(320), .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
+    }
+}
+
+/// Offered once, the first time a pane shows an icon that no font on the phone draws.
+struct IconPrompt: View {
+    let font: HostFont
+    let answer: (Bool) -> Void
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Download Icons from Your Mac").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.text)
+                Text("About \(FontsSettings.size(font.bytes))").font(.system(size: 11)).foregroundStyle(Theme.text2)
+            }
+            Spacer(minLength: 4)
+            Button("Not Now") { answer(false) }.buttonStyle(PillStyle(fill: Theme.surface2, ink: Theme.text2))
+            Button("Download") { answer(true) }.buttonStyle(PillStyle(fill: Theme.accent, ink: Theme.accentInk))
+        }
+        .padding(12)
+        .background(Color(rgb: 0x1e2126).opacity(0.97), in: RoundedRectangle(cornerRadius: 12))
+        .shadow(color: .black.opacity(0.4), radius: 10, y: 6)
+        .padding(.horizontal, 10).padding(.bottom, 6)
     }
 }

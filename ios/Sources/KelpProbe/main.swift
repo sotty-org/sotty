@@ -22,13 +22,19 @@ final class Probe {
     private var samples: [Double] = []
     private var inputSequence: UInt64 = 0
     private var lastRenew = DispatchTime.now()
-    init(pairing: Pairing, marker: String?, sampleCount: Int?) {
-        self.pairing = pairing; self.marker = marker; self.sampleCount = sampleCount
+    private let fontMode: Bool
+    private var fontSession: FontDownloadSession?
+    private var fontDirectory: URL?
+    private var fontStart: DispatchTime?
+    private var fontChunks = 0
+    private var fontReport: [String: Any] = [:]
+    init(pairing: Pairing, marker: String?, sampleCount: Int?, font: Bool = false) {
+        self.pairing = pairing; self.marker = marker; self.sampleCount = sampleCount; self.fontMode = font
     }
     func run() -> Bool {
         transport = TLSTransport(pairing: pairing) { [weak self] event in self?.receive(event) }
         transport?.start()
-        if done.wait(timeout: .now() + (sampleCount == nil ? 20 : 300)) == .timedOut { transport?.close(); print("{\"ok\":false,\"reason\":\"timeout\"}"); return false }
+        if done.wait(timeout: .now() + (sampleCount == nil && !fontMode ? 20 : 300)) == .timedOut { transport?.close(); print("{\"ok\":false,\"reason\":\"timeout\"}"); return false }
         return passed
     }
     private func request(_ type: String) -> ClientRequest { next += 1; return ClientRequest(id: next, type: type) }
@@ -47,9 +53,44 @@ final class Probe {
                     report[name] = sorted[max(0, Int(ceil(percentile * Double(sorted.count))) - 1)]
                 }
             }
+        } else if fontMode {
+            report.merge(fontReport) { _, new in new }
         } else if let elapsed { report["input_to_state_ms"] = elapsed }
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
+        fontSession?.discard()
+        if let fontDirectory { try? FileManager.default.removeItem(at: fontDirectory) }
         transport?.close(); done.signal()
+    }
+    /// Downloads the first symbols font chunk by chunk and verifies its SHA-256, like the app does.
+    private func startFont(_ catalog: HostCatalog) {
+        guard let font = catalog.fonts.first(where: { $0.roles.contains(.symbols) }) else { finish(false, reason: "no_symbols_font"); return }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kelp-probe-font-\(UUID().uuidString)")
+        fontDirectory = directory
+        do { fontSession = try FontDownloadSession(info: font, directory: directory, resume: false) } catch { finish(false, reason: "font_io"); return }
+        fontReport = ["bytes": font.bytes, "format": font.format]
+        fontStart = .now()
+        requestFontChunk()
+    }
+    private func requestFontChunk() {
+        guard let fontSession else { return }
+        var request = request("font"); request.font = fontSession.info.font; request.offset = fontSession.nextOffset
+        transport?.send(request)
+    }
+    private func receiveFontChunk(_ chunk: FontChunk) {
+        guard let session = fontSession, let fontStart else { return }
+        fontChunks += 1
+        do {
+            guard try session.accept(chunk) else { requestFontChunk(); return }
+            _ = try session.finish()
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - fontStart.uptimeNanoseconds) / 1e6
+            fontReport["chunks"] = fontChunks
+            fontReport["download_ms"] = (ms * 10).rounded() / 10
+            fontReport["sha256"] = "verified"
+            fontSession = nil
+            finish(true, reason: "font_downloaded_and_verified")
+        } catch FontDownloadError.checksumMismatch {
+            fontSession = nil; finish(false, reason: "font_checksum_mismatch")
+        } catch { finish(false, reason: "font_invalid_chunk") }
     }
     private func sendInput() {
         guard let selected, let lease else { return }
@@ -74,6 +115,7 @@ final class Probe {
             case .welcome(_, let version, _):
                 guard version == 2 else { finish(false, reason: "version"); return }; transport?.send(request("catalog"))
             case .catalog(_, let catalog):
+                if fontMode { if fontStart == nil { startFont(catalog) }; return }
                 guard selected == nil else { return }
                 guard let terminal = catalog.terminals.first(where: { !$0.exited }) else { finish(false, reason: "no_terminal"); return }
                 selected = terminal.terminal
@@ -111,8 +153,11 @@ final class Probe {
                 var resize = request("resize"); resize.terminal = selected; resize.lease = lease
                 resize.seq = inputSequence; resize.setGeometry(.initial); transport?.send(resize)
                 sendInput()
-            case .failure: finish(false, reason: "host_error")
-            case .fontChunk: break
+            case .failure(_, let code, _):
+                // Error codes are fixed protocol strings; keep only their expected characters.
+                let safe = String(code.unicodeScalars.filter { CharacterSet.lowercaseLetters.contains($0) || $0 == "_" }.prefix(32).map(Character.init))
+                finish(false, reason: fontMode ? "font_error_\(safe)" : "host_error")
+            case .fontChunk(_, let chunk): receiveFontChunk(chunk)
             case .ack(let id, let status, _):
                 if id == releaseID && status == "ok" { finish(true, reason: sampleCount == nil ? "input_echoed_and_control_released" : "samples_collected_and_control_released") }
             }
@@ -122,8 +167,8 @@ final class Probe {
 
 do {
     let arguments = CommandLine.arguments
-    guard arguments.count == 2 || (arguments.count == 4 && ["--input", "--samples"].contains(arguments[2])) else {
-        fputs("usage: kelp-probe pairing.json [--input marker | --samples 1...1000]\n", stderr); exit(2)
+    guard arguments.count == 2 || (arguments.count == 3 && arguments[2] == "--font") || (arguments.count == 4 && ["--input", "--samples"].contains(arguments[2])) else {
+        fputs("usage: kelp-probe pairing.json [--input marker | --samples 1...1000 | --font]\n", stderr); exit(2)
     }
     let marker = arguments.count == 4 && arguments[2] == "--input" ? arguments[3] : nil
     var sampleCount: Int?
@@ -135,7 +180,7 @@ do {
     }
     let pairing = try Pairing(data: Data(contentsOf: URL(fileURLWithPath: arguments[1])))
     guard marker?.utf8.count ?? 0 <= 1024 else { throw ClientError.invalidFrame }
-    let probe = Probe(pairing: pairing, marker: marker, sampleCount: sampleCount)
+    let probe = Probe(pairing: pairing, marker: marker, sampleCount: sampleCount, font: arguments.count == 3)
     let success = withExtendedLifetime(probe) { probe.run() }
     exit(success ? 0 : 1)
 } catch { fputs("Pairing could not be loaded.\n", stderr); exit(2) }

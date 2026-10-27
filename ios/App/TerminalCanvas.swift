@@ -4,6 +4,7 @@ import KelpClientCore
 
 struct TerminalCanvas: UIViewRepresentable {
     let state: TerminalState?
+    var painter: TerminalPainter? = nil
     var cursor: CursorStyle = .outline
     let geometryChanged: (Geometry) -> Void
     var tapped: () -> Void = {}
@@ -12,6 +13,7 @@ struct TerminalCanvas: UIViewRepresentable {
     func makeUIView(context: Context) -> TerminalGridView { TerminalGridView() }
     func updateUIView(_ view: TerminalGridView, context: Context) {
         view.geometryChanged = geometryChanged; view.tapped = tapped; view.swiped = swiped
+        if let painter, view.painter !== painter { view.painter = painter }
         if view.state != state { view.state = state }
         if view.cursor != cursor { view.cursor = cursor }
     }
@@ -24,7 +26,8 @@ final class TerminalGridView: UIView {
     var tapped: (() -> Void)?
     var swiped: ((Int) -> Void)?
     private var lastGeometry: Geometry?
-    private let painter = TerminalPainter()
+    /// Replacing the painter (a font change) recomputes the grid, which sends a resize when controlling.
+    var painter = TerminalPainter() { didSet { lastGeometry = nil; setNeedsLayout(); setNeedsDisplay() } }
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true; backgroundColor = UIColor(red: 0.067, green: 0.071, blue: 0.086, alpha: 1)

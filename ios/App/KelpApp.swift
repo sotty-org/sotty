@@ -28,5 +28,7 @@ struct RootView: View {
         .tint(Theme.accent)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $model.showPairing) { PairingView(model: model) }
+        .onChange(of: model.backend.catalog.fonts) { model.fontsChanged() }
+        .onChange(of: model.fonts.cached) { model.fontsChanged() }
     }
 }
