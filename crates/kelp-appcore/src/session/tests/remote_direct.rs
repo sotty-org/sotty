@@ -13,6 +13,7 @@ fn response_id(response: &Response) -> Option<u64> {
         | Response::Watching { id, .. }
         | Response::Control { id, .. }
         | Response::Ack { id, .. } => Some(*id),
+        Response::FontChunk { id, .. } => Some(*id),
         Response::Error { id, .. } => *id,
         Response::State(_) => None,
     }
@@ -228,6 +229,8 @@ fn direct_interop_host() {
     let path = std::env::var("KELP_DIRECT_PAIRING").expect("pairing file path");
     let done = std::env::var("KELP_DIRECT_DONE").expect("completion marker");
     let (mut app, _) = super::remote::host();
+    // 可选：把这个文件当作清单里的字体（roles 为 symbols），给 probe 测下载。
+    app.direct.fonts.inject = std::env::var_os("KELP_DIRECT_FONT").map(Into::into);
     let pairing = app
         .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
         .unwrap();
@@ -354,5 +357,306 @@ fn direct_instance_lease_survives_view_switches_and_uses_one_sequence() {
         assert!(matches!(response(&mut c, 42), Response::Ack { .. }));
     });
     assert!(app.panes.values().all(|p| !p.control.local));
+    app.stop_remote_direct();
+}
+
+fn approx(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
+}
+
+/// catalog 的 tabs：窗口按最近成为 key window 的顺序，tab 按窗口里的顺序；active、焦点 pane、
+/// 标题和状态与 tab 条一致；分组取侧栏的组，不分组时为 null。terminals 按 tab 和 pane 树的
+/// 顺序，rect 按 tab 布局的外接矩形归一化，status 是 pane 自己的（不含响铃）。
+#[test]
+#[cfg(target_os = "macos")]
+fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
+    use kelp_agents::{AgentState, BlockedReason};
+    use kelp_remote::wire::Status;
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.attach(WIN2, 0);
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let b = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let right = split_fake(&mut h.app, b.tab, "exec sleep 30");
+    let lower = split_fake_to(&mut h.app, b.tab, "exec sleep 30", SplitDir::Down);
+    let c = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    h.app.focus_changed(WIN2, true);
+    h.app.focus_changed(WIN2, false);
+    h.app.focus_changed(WIN, true);
+    report(&mut h.app, b.pane, AgentState::Working);
+    report(
+        &mut h.app,
+        right.pane,
+        AgentState::Blocked(Some(BlockedReason::Permission)),
+    );
+    // a 在后台，响铃只标在 tab 上。
+    h.app
+        .main_message(MainMsg::CoreEvents(a.pane, vec![TermEvent::Bell]));
+    let connection = h.app.remote_open("Phone").unwrap();
+    let catalog = h.app.direct_catalog(connection).unwrap();
+
+    let tabs: Vec<_> = catalog
+        .tabs
+        .iter()
+        .map(|t| (t.tab, t.window, t.window_index, t.index, t.active))
+        .collect();
+    assert_eq!(
+        tabs,
+        [
+            (a.tab.get(), WIN.0, 0, 0, false),
+            (b.tab.get(), WIN.0, 0, 1, true),
+            (c.tab.get(), WIN2.0, 1, 0, true),
+        ]
+    );
+    let [ta, tb, tc] = &catalog.tabs[..] else {
+        panic!("three tabs")
+    };
+    assert_eq!(ta.status, Some(Status::Bell));
+    assert_eq!(tb.status, Some(Status::Blocked));
+    assert_eq!(tc.status, None);
+    assert_eq!(tb.focused, Some(lower.pane.get()));
+    assert_eq!(ta.focused, Some(a.pane.get()));
+    assert_eq!(tb.title, h.app.tab_title(b.tab));
+    assert!(!tb.bypass);
+    assert!(
+        catalog.tabs.iter().all(|t| t.group.is_none()),
+        "not grouped"
+    );
+
+    let order: Vec<_> = catalog.terminals.iter().map(|t| t.terminal).collect();
+    assert_eq!(
+        order,
+        [a.pane, b.pane, right.pane, lower.pane, c.pane].map(PaneId::get)
+    );
+    let term = |id: PaneId| {
+        catalog
+            .terminals
+            .iter()
+            .find(|t| t.terminal == id.get())
+            .unwrap()
+    };
+    assert_eq!(term(a.pane).rect, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(term(c.pane).rect, [0.0, 0.0, 1.0, 1.0]);
+    assert!(
+        approx(term(b.pane).rect, [0.0, 0.0, 0.5, 1.0]),
+        "{:?}",
+        term(b.pane).rect
+    );
+    assert!(approx(term(right.pane).rect, [0.5, 0.0, 0.5, 0.5]));
+    assert!(approx(term(lower.pane).rect, [0.5, 0.5, 0.5, 0.5]));
+    for t in &catalog.terminals {
+        assert!(t.rect.iter().all(
+            |v| (0.0..=1.0).contains(v) && ((v * 10_000.0).round() - v * 10_000.0).abs() < 1e-6
+        ));
+    }
+    assert_eq!(term(b.pane).status, Some(Status::Working));
+    assert_eq!(term(right.pane).status, Some(Status::Blocked));
+    assert_eq!(term(lower.pane).status, None);
+    assert_eq!(term(a.pane).status, None, "panes never carry the bell");
+
+    // 按状态分组：取侧栏排好的组。
+    h.app.set_group_by(GroupBy::Status);
+    h.app.refresh_groups(WIN);
+    h.app.refresh_groups(WIN2);
+    let catalog = h.app.direct_catalog(connection).unwrap();
+    let groups: Vec<_> = catalog
+        .tabs
+        .iter()
+        .map(|t| t.group.clone().map(|g| (g.key, g.title)))
+        .collect();
+    let group = |k: &str, t: &str| Some((k.to_owned(), t.to_owned()));
+    assert_eq!(
+        groups,
+        [
+            group("other", "Other"),
+            group("needs_attention", "Needs Attention"),
+            group("other", "Other"),
+        ]
+    );
+    h.app.set_group_by(GroupBy::None);
+    h.app.refresh_groups(WIN);
+    assert!(
+        h.app.direct_catalog(connection).unwrap().tabs[..2]
+            .iter()
+            .all(|t| t.group.is_none())
+    );
+
+    // 另一个窗口成为 key window 后排到最前。
+    h.app.focus_changed(WIN, false);
+    h.app.focus_changed(WIN2, true);
+    let catalog = h.app.direct_catalog(connection).unwrap();
+    assert_eq!(
+        catalog
+            .tabs
+            .iter()
+            .map(|t| (t.tab, t.window_index))
+            .collect::<Vec<_>>(),
+        [(c.tab.get(), 0), (a.tab.get(), 1), (b.tab.get(), 1)]
+    );
+    assert_eq!(catalog.terminals[0].terminal, c.pane.get());
+}
+
+/// 放大的 tab 照样给出所有 pane 的矩形。
+#[test]
+#[cfg(target_os = "macos")]
+fn zoomed_tabs_still_report_every_pane() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let b = split_fake_to(&mut h.app, a.tab, "exec sleep 30", SplitDir::Down);
+    h.app.panes.tree_mut(a.tab).unwrap().toggle_zoom();
+    let connection = h.app.remote_open("Phone").unwrap();
+    let catalog = h.app.direct_catalog(connection).unwrap();
+    let rect = |id: PaneId| {
+        catalog
+            .terminals
+            .iter()
+            .find(|t| t.terminal == id.get())
+            .unwrap()
+            .rect
+    };
+    assert!(approx(rect(a.pane), [0.0, 0.0, 1.0, 0.5]));
+    assert!(approx(rect(b.pane), [0.0, 0.5, 1.0, 0.5]));
+}
+
+fn font_bytes() -> Vec<u8> {
+    (0..kelp_remote::font::CHUNK * 3 + 9)
+        .map(|i| (i % 253) as u8)
+        .collect()
+}
+fn sha(bytes: &[u8]) -> String {
+    let path = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(path.path(), bytes).unwrap();
+    kelp_remote::font::hash_file(path.path()).unwrap().0
+}
+fn download(c: &mut PinnedClient, font: &str, first_id: u64) -> Vec<u8> {
+    use base64::Engine;
+    let mut got = Vec::new();
+    for id in first_id.. {
+        c.send(&Request::Font {
+            id,
+            font: font.into(),
+            offset: got.len() as u64,
+        })
+        .unwrap();
+        match response(c, id) {
+            Response::FontChunk { total, data, .. } => {
+                got.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .unwrap(),
+                );
+                if got.len() as u64 == total {
+                    return got;
+                }
+            }
+            _ => panic!("expected a font chunk"),
+        }
+    }
+    unreachable!()
+}
+fn pushed_catalog(c: &mut PinnedClient) -> crate::remote_direct::Catalog {
+    loop {
+        if let Response::Catalog {
+            id: 0,
+            terminals,
+            tabs,
+            fonts,
+            ..
+        } = c.receive().unwrap()
+        {
+            return crate::remote_direct::Catalog {
+                terminals,
+                tabs,
+                fonts,
+            };
+        }
+    }
+}
+
+/// 注入的字体经真实 TLS 连接完整下载，SHA-256 与清单一致；catalog 不变时不推送，tab 变了推送；
+/// 文件换了以后下载回 font_changed，Host 重新扫描并推送新的 ID。
+#[test]
+fn catalog_pushes_changes_and_fonts_download_through_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Symbols.ttf");
+    let bytes = font_bytes();
+    std::fs::write(&path, &bytes).unwrap();
+    let (mut app, pane) = super::remote::host();
+    app.direct.fonts.inject = Some(path.clone());
+    let pair = app
+        .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
+        .unwrap();
+    app.direct.fonts.wait();
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let expected = sha(&bytes);
+    let client = std::thread::spawn(move || {
+        let mut c = PinnedClient::connect(&pair, "Phone").unwrap();
+        c.send(&Request::Catalog { id: 1 }).unwrap();
+        let Response::Catalog {
+            terminals,
+            tabs,
+            fonts,
+            ..
+        } = response(&mut c, 1)
+        else {
+            panic!("catalog")
+        };
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].focused, Some(pane.get()));
+        assert_eq!(terminals[0].rect, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].font, expected);
+        assert_eq!(fonts[0].roles, [kelp_remote::wire::FontRole::Symbols]);
+        let got = download(&mut c, &fonts[0].font, 10);
+        assert_eq!(sha(&got), fonts[0].font);
+        assert_eq!(got.len() as u64, fonts[0].bytes);
+        // 没有变化：不推送。
+        c.set_read_timeout(Duration::from_millis(2500)).unwrap();
+        assert!(c.receive().is_err(), "nothing changed, nothing pushed");
+        c.set_read_timeout(Duration::from_secs(10)).unwrap();
+
+        step_tx.send("tab").unwrap();
+        go_rx.recv().unwrap();
+        let pushed = pushed_catalog(&mut c);
+        assert_eq!(pushed.tabs.len(), 2);
+        assert_eq!(pushed.terminals.len(), 2);
+
+        step_tx.send("replace").unwrap();
+        go_rx.recv().unwrap();
+        c.send(&Request::Font {
+            id: 50,
+            font: fonts[0].font.clone(),
+            offset: 0,
+        })
+        .unwrap();
+        assert!(
+            matches!(response(&mut c, 50), Response::Error { code, .. } if code == "font_changed")
+        );
+        let pushed = pushed_catalog(&mut c);
+        assert_eq!(pushed.fonts.len(), 1);
+        assert_ne!(pushed.fonts[0].font, fonts[0].font);
+        assert_eq!(pushed.fonts[0].bytes, 3);
+        let got = download(&mut c, &pushed.fonts[0].font, 60);
+        assert_eq!(got, b"new");
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !client.is_finished() {
+        app.process_main_queue();
+        app.tick(Instant::now());
+        match step_rx.try_recv() {
+            Ok("tab") => {
+                super::remote::add_terminal(&mut app);
+                go_tx.send(()).unwrap();
+            }
+            Ok(_) => {
+                std::fs::write(&path, b"new").unwrap();
+                go_tx.send(()).unwrap();
+            }
+            Err(_) => {}
+        }
+        assert!(Instant::now() < deadline, "client did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    client.join().unwrap();
     app.stop_remote_direct();
 }

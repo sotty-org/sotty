@@ -943,6 +943,9 @@ pub struct Session {
     startup_reported: bool,
     /// key window（[`Session::focus_changed`]）：退出确认挂在它上面。
     key_window: Option<WindowId>,
+    /// 窗口最近一次成为 key window 的先后，最近的在前；远程目录用它近似窗口的前后顺序。
+    /// 关掉的窗口删掉。
+    key_order: Vec<WindowId>,
     /// 没有窗口时要给的提示，下一个窗口显示出来时挂上（[`Session::notice`]）。
     #[cfg(target_os = "macos")]
     held_notices: Vec<NoticeSpec>,
@@ -1234,6 +1237,7 @@ impl Session {
             started: false,
             startup_reported: false,
             key_window: None,
+            key_order: Vec::new(),
             #[cfg(target_os = "macos")]
             held_notices: Vec::new(),
             inline_edit_id: 0,

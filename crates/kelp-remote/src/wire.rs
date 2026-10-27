@@ -53,6 +53,12 @@ pub enum Request {
         cell_width: u16,
         cell_height: u16,
     },
+    /// 下载 catalog 列出的字体文件的一块；不需要控制权。
+    Font {
+        id: u64,
+        font: String,
+        offset: u64,
+    },
 }
 impl Request {
     pub fn id(&self) -> u64 {
@@ -65,7 +71,8 @@ impl Request {
             | Self::Renew { id, .. }
             | Self::Release { id, .. }
             | Self::Input { id, .. }
-            | Self::Resize { id, .. } => *id,
+            | Self::Resize { id, .. }
+            | Self::Font { id, .. } => *id,
         }
     }
 }
@@ -91,6 +98,11 @@ pub enum Response {
         id: u64,
         terminals: Vec<Terminal>,
         control: HostControl,
+        /// 旧 Host 不发；缺省为空，客户端按 `terminals[].tab` 自行分组。
+        #[serde(default)]
+        tabs: Vec<Tab>,
+        #[serde(default)]
+        fonts: Vec<Font>,
     },
     Watching {
         id: u64,
@@ -112,6 +124,14 @@ pub enum Response {
         message: String,
     },
     State(State),
+    /// `data` 是 base64 的原始字节，最多 [`crate::font::CHUNK`]；`offset + 解码长度 == total` 即结束。
+    FontChunk {
+        id: u64,
+        font: String,
+        offset: u64,
+        total: u64,
+        data: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +153,7 @@ pub struct HostControl {
     pub mine: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Terminal {
     pub terminal: u64,
     pub tab: u64,
@@ -145,6 +165,75 @@ pub struct Terminal {
     pub device: Option<String>,
     pub connected: bool,
     pub exited: bool,
+    /// 在所属 tab 布局里的归一化矩形 `[x, y, w, h]`，0–1，4 位小数。
+    #[serde(default = "whole")]
+    pub rect: [f64; 4],
+    /// pane 自己的状态，不含 `bell`。
+    #[serde(default)]
+    pub status: Option<Status>,
+}
+fn whole() -> [f64; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+
+/// tab 和 pane 的 agent 状态，规则与 Mac tab 条相同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Working,
+    Blocked,
+    Done,
+    DoneSeen,
+    Error,
+    Bell,
+}
+
+/// Mac 上一个终端窗口里的一个 tab。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tab {
+    pub tab: u64,
+    pub window: u64,
+    /// 0 为最前。
+    pub window_index: u32,
+    pub index: u32,
+    pub active: bool,
+    pub title: String,
+    pub group: Option<Group>,
+    pub focused: Option<u64>,
+    pub status: Option<Status>,
+    pub bypass: bool,
+}
+
+/// 侧栏分组；key 不透明，只用来把同组的 tab 放在一起。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub key: String,
+    pub title: String,
+}
+
+/// 终端渲染在用、可以下载的字体文件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Font {
+    /// 文件内容的 SHA-256，小写十六进制；也是下载 ID。
+    pub font: String,
+    pub family: String,
+    pub style: String,
+    pub roles: Vec<FontRole>,
+    pub bytes: u64,
+    pub format: FontFormat,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontRole {
+    Primary,
+    Symbols,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFormat {
+    Ttf,
+    Otf,
+    Ttc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,5 +296,43 @@ mod tests {
         assert!(
             serde_json::from_str::<Request>(r#"{"type":"catalog","id":1,"token":"bad"}"#).is_err()
         );
+    }
+
+    #[test]
+    fn v2_extension_fields_are_optional_and_font_messages_are_snake_case() {
+        let old = r#"{"type":"catalog","id":1,"control":{"owner":"unowned","device":null,"connected":false,"mine":false},
+            "terminals":[{"terminal":1,"tab":2,"title":"t","cwd":null,"cols":80,"rows":24,"owner":"local","device":null,"connected":true,"exited":false}]}"#;
+        match serde_json::from_str::<Response>(old).unwrap() {
+            Response::Catalog {
+                terminals,
+                tabs,
+                fonts,
+                ..
+            } => {
+                assert!(tabs.is_empty() && fonts.is_empty());
+                assert_eq!(terminals[0].rect, [0.0, 0.0, 1.0, 1.0]);
+                assert_eq!(terminals[0].status, None);
+            }
+            _ => panic!("catalog"),
+        }
+        let request: Request =
+            serde_json::from_str(r#"{"type":"font","id":3,"font":"ab","offset":65536}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::Font {
+                id: 3,
+                offset: 65536,
+                ..
+            }
+        ));
+        let chunk = Response::FontChunk {
+            id: 3,
+            font: "ab".into(),
+            offset: 0,
+            total: 1,
+            data: "AA==".into(),
+        };
+        assert_eq!(serde_json::to_value(chunk).unwrap()["type"], "font_chunk");
+        assert_eq!(serde_json::to_value(Status::DoneSeen).unwrap(), "done_seen");
     }
 }

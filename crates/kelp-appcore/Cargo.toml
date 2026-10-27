@@ -30,6 +30,8 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 
 [dev-dependencies]
 kelp-remote = { path = "../kelp-remote", features = ["client"] }
+# 直连测试解 font_chunk 的 data。
+base64 = "0.22.1"
 # pane 的端到端测试用真的内核。
 kelp-vt = { path = "../kelp-vt" }
 tempfile = "3.23.0"

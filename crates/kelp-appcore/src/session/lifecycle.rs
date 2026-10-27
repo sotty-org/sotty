@@ -363,6 +363,7 @@ impl Session {
         if self.key_window == Some(win) {
             self.key_window = None;
         }
+        self.key_order.retain(|&w| w != win);
         // 开着的右键菜单是这个窗口的，之后选中的项不再执行。
         if self.context_target.as_ref().is_some_and(|(w, _)| *w == win) {
             self.context_target = None;

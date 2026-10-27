@@ -46,6 +46,7 @@ pub mod reload;
 pub mod remote;
 mod remote_chrome;
 mod remote_direct;
+mod remote_fonts;
 mod remote_publish;
 pub mod restore;
 pub mod sanitize;

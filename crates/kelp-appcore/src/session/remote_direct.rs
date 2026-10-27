@@ -1,6 +1,6 @@
 use super::*;
 use crate::remote::{self, Error, Operation};
-use crate::remote_direct::{Event, Message, Peer, ShareRequest};
+use crate::remote_direct::{Catalog, Event, Message, Peer, ShareRequest};
 use crate::remote_publish::Subscription;
 use kelp_remote::{
     Server,
@@ -37,6 +37,10 @@ impl Session {
             ),
         )?;
         let pairing = server.pairing(host.to_owned());
+        // 手机连上之前先开始算字体的哈希。
+        self.direct
+            .fonts
+            .refresh(&self.config.font.family, server.fonts(), Instant::now());
         self.direct.server = Some(server);
         Ok(pairing)
     }
@@ -131,13 +135,15 @@ impl Session {
             Request::Catalog { .. } => {
                 peer.catalog = self.direct_catalog(peer.connection)?;
                 peer.responses
-                    .send(Response::Catalog {
+                    .send(catalog_response(
                         id,
-                        terminals: peer.catalog.clone(),
-                        control: self.instance_catalog_control(peer.connection),
-                    })
+                        &peer.catalog,
+                        self.instance_catalog_control(peer.connection),
+                    ))
                     .map_err(|_| Error::Closed)?;
             }
+            // 网络线程直接回复，不会送到这里。
+            Request::Font { .. } => return Err(Error::Unsupported),
             Request::Watch { terminal, rows, .. } => {
                 if peer.views.len() >= 8 || *rows == 0 || *rows > 256 {
                     return Err(Error::Limit);
@@ -282,32 +288,135 @@ impl Session {
         Ok(())
     }
 
-    fn direct_catalog(&self, connection: remote::Connection) -> Result<Vec<wire::Terminal>, Error> {
-        self.remote_catalog(connection).map(|list| {
-            list.into_iter()
-                .map(|t| {
-                    let (owner, device, connected) = match t.owner {
-                        remote::Owner::Local => (wire::Owner::Local, None, true),
-                        remote::Owner::Unowned => (wire::Owner::Unowned, None, false),
-                        remote::Owner::Remote { device, connected } => {
-                            (wire::Owner::Remote, Some(device), connected)
-                        }
-                    };
-                    wire::Terminal {
-                        terminal: t.terminal.get(),
-                        tab: t.tab.get(),
-                        title: t.title,
-                        cwd: t.cwd.map(|p| p.to_string_lossy().into_owned()),
-                        cols: t.size.cols,
-                        rows: t.size.rows,
-                        owner,
-                        device,
-                        connected,
-                        exited: t.exited,
+    pub(super) fn direct_catalog(&self, connection: remote::Connection) -> Result<Catalog, Error> {
+        let now = Instant::now();
+        let (tabs, rects) = self.direct_tabs(now);
+        let order: HashMap<PaneId, (usize, [f64; 4])> = rects
+            .into_iter()
+            .enumerate()
+            .map(|(i, (pane, rect))| (pane, (i, rect)))
+            .collect();
+        let mut list = self.remote_catalog(connection)?;
+        // 按 tab 的顺序、tab 里按 pane 树的顺序；不在任何窗口里的排在最后。
+        list.sort_by_key(|t| {
+            (
+                order.get(&t.terminal).map_or(usize::MAX, |o| o.0),
+                t.terminal,
+            )
+        });
+        let terminals = list
+            .into_iter()
+            .map(|t| {
+                let (owner, device, connected) = match t.owner {
+                    remote::Owner::Local => (wire::Owner::Local, None, true),
+                    remote::Owner::Unowned => (wire::Owner::Unowned, None, false),
+                    remote::Owner::Remote { device, connected } => {
+                        (wire::Owner::Remote, Some(device), connected)
                     }
-                })
-                .collect()
+                };
+                let status = self
+                    .panes
+                    .get(t.terminal)
+                    .and_then(|p| p.tab_status(now))
+                    .map(wire_status);
+                wire::Terminal {
+                    terminal: t.terminal.get(),
+                    tab: t.tab.get(),
+                    title: t.title,
+                    cwd: t.cwd.map(|p| p.to_string_lossy().into_owned()),
+                    cols: t.size.cols,
+                    rows: t.size.rows,
+                    owner,
+                    device,
+                    connected,
+                    exited: t.exited,
+                    rect: order.get(&t.terminal).map_or([0.0, 0.0, 1.0, 1.0], |o| o.1),
+                    status,
+                }
+            })
+            .collect();
+        let fonts = self
+            .direct
+            .server
+            .as_ref()
+            .map(|s| s.fonts().list())
+            .unwrap_or_default();
+        Ok(Catalog {
+            terminals,
+            tabs,
+            fonts,
         })
+    }
+
+    /// 所有窗口的 tab（窗口按最近成为 key window 的顺序），以及每个 pane 在所属 tab 布局里的
+    /// 归一化矩形（按 tab、pane 树的顺序）。标题、状态、bypass 和 tab 条用同一套计算
+    /// （[`Session::tab_title`]、[`Session::tab_shown`]）；分组取侧栏上一帧排好的组（`View::groups`）。
+    fn direct_tabs(&self, now: Instant) -> (Vec<wire::Tab>, Vec<(PaneId, [f64; 4])>) {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let mut tabs = Vec::new();
+        let mut rects = Vec::new();
+        let mut layout = Layout::default();
+        for (window_index, win) in self.window_order().into_iter().enumerate() {
+            let Some(ws) = self.windows.get(win) else {
+                continue;
+            };
+            let groups = ws.view.as_ref().and_then(|v| v.groups.as_ref());
+            let titles = groups.map(|(_, g)| crate::groups::titles(g, home.as_deref()));
+            let params = ws.view.as_ref().map_or(
+                LayoutParams {
+                    area: Rect::new(0.0, 0.0, 800.0, 600.0),
+                    scale: 1.0,
+                    divider: SPLIT_DIVIDER,
+                    min: (1.0, 1.0),
+                },
+                layout_params,
+            );
+            for (index, tab) in ws.tabs.iter().enumerate() {
+                let shown = self.tab_shown(tab, now);
+                let group = groups
+                    .zip(titles.as_ref())
+                    .and_then(|((_, groups), titles)| {
+                        let g = groups.iter().position(|g| g.tabs.contains(&tab))?;
+                        Some(wire::Group {
+                            key: group_key(&groups[g].key),
+                            title: titles[g].clone(),
+                        })
+                    });
+                tabs.push(wire::Tab {
+                    tab: tab.get(),
+                    window: win.0,
+                    window_index: window_index as u32,
+                    index: index as u32,
+                    active: ws.tabs.active() == Some(tab),
+                    title: self.tab_title(tab),
+                    group,
+                    focused: self.panes.focused_id(tab).map(PaneId::get),
+                    status: shown.status.map(wire_status),
+                    bypass: shown.bypass,
+                });
+                if let Some(tree) = self.panes.tree(tab) {
+                    tree.layout_all(&params, &mut layout);
+                    rects.extend(normalized(&layout.panes));
+                }
+            }
+        }
+        (tabs, rects)
+    }
+
+    /// 窗口从前到后：最近成为 key window 的在前，从没成为过的按打开顺序排在后面。
+    pub(super) fn window_order(&self) -> Vec<WindowId> {
+        let mut order: Vec<WindowId> = self
+            .key_order
+            .iter()
+            .copied()
+            .filter(|&w| self.windows.get(w).is_some())
+            .collect();
+        for win in self.windows.ids() {
+            if !order.contains(&win) {
+                order.push(win);
+            }
+        }
+        order
     }
 
     pub(super) fn direct_tick(&mut self, now: Instant) {
@@ -359,16 +468,21 @@ impl Session {
             {
                 peer.catalog = catalog;
                 peer.catalog_control = Some(self.instance_catalog_control(peer.connection));
-                let _ = peer.responses.send(Response::Catalog {
-                    id: 0,
-                    terminals: peer.catalog.clone(),
-                    control: self.instance_catalog_control(peer.connection),
-                });
+                let _ = peer.responses.send(catalog_response(
+                    0,
+                    &peer.catalog,
+                    self.instance_catalog_control(peer.connection),
+                ));
             }
         }
         self.direct.peers = peers;
         if publish_catalog {
             self.direct.catalog_at = Some(now + Duration::from_secs(1));
+            if let Some(server) = &self.direct.server {
+                self.direct
+                    .fonts
+                    .refresh(&self.config.font.family, server.fonts(), now);
+            }
         }
     }
     pub(super) fn direct_deadline(&self) -> Option<Instant> {
@@ -380,6 +494,72 @@ impl Session {
             .then(|| Instant::now() + Duration::from_millis(8));
         self.direct.catalog_at.into_iter().chain(receipts).min()
     }
+}
+
+fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> Response {
+    Response::Catalog {
+        id,
+        terminals: catalog.terminals.clone(),
+        control,
+        tabs: catalog.tabs.clone(),
+        fonts: catalog.fonts.clone(),
+    }
+}
+
+fn wire_status(status: TabStatus) -> wire::Status {
+    match status {
+        TabStatus::Working => wire::Status::Working,
+        TabStatus::Blocked(_) => wire::Status::Blocked,
+        TabStatus::Done => wire::Status::Done,
+        TabStatus::DoneSeen => wire::Status::DoneSeen,
+        TabStatus::Error => wire::Status::Error,
+        TabStatus::Bell => wire::Status::Bell,
+    }
+}
+
+/// 分组的不透明 key：同一种分组方式里同组的 tab 相同。
+fn group_key(key: &crate::groups::GroupKey) -> String {
+    use crate::groups::GroupKey;
+    match key {
+        GroupKey::NeedsAttention => "needs_attention".into(),
+        GroupKey::Working => "working".into(),
+        GroupKey::Other => "other".into(),
+        GroupKey::Folder(root) => format!("folder:{}", root.to_string_lossy()),
+    }
+}
+
+/// 布局里 pane 的矩形按它们的外接矩形归一化到 0–1，保留 4 位小数。
+fn normalized(panes: &[(PaneId, Rect)]) -> Vec<(PaneId, [f64; 4])> {
+    let edges = |r: &Rect| {
+        let [x, y, w, h] = [r.x, r.y, r.w, r.h].map(f64::from);
+        (x, y, x + w, y + h)
+    };
+    let (x0, y0, x1, y1) = panes.iter().fold(
+        (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+        |(x0, y0, x1, y1), (_, r)| {
+            let (a, b, c, d) = edges(r);
+            (x0.min(a), y0.min(b), x1.max(c), y1.max(d))
+        },
+    );
+    let (w, h) = (x1 - x0, y1 - y0);
+    let round = |v: f64| ((v * 10_000.0).round() / 10_000.0).clamp(0.0, 1.0);
+    panes
+        .iter()
+        .map(|(pane, r)| {
+            let (a, b, c, d) = edges(r);
+            let rect = if w > 0.0 && h > 0.0 {
+                [
+                    round((a - x0) / w),
+                    round((b - y0) / h),
+                    round((c - a) / w),
+                    round((d - b) / h),
+                ]
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            (*pane, rect)
+        })
+        .collect()
 }
 
 fn geometry(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> GridSize {

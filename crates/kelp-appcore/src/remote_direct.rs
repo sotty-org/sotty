@@ -89,6 +89,14 @@ pub(crate) struct Direct {
     pub instance: u64,
     pub peers: HashMap<u64, Peer>,
     pub catalog_at: Option<Instant>,
+    pub fonts: crate::remote_fonts::Fonts,
+}
+/// 一次 catalog 的内容（control 另算）；推送时整体比较，变了才发。
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Catalog {
+    pub terminals: Vec<wire::Terminal>,
+    pub tabs: Vec<wire::Tab>,
+    pub fonts: Vec<wire::Font>,
 }
 pub(crate) struct Peer {
     pub id: u64,
@@ -98,7 +106,7 @@ pub(crate) struct Peer {
     pub lease: Option<Lease>,
     pub pending: Vec<(u64, InputReceipt)>,
     pub catalog_control: Option<wire::HostControl>,
-    pub catalog: Vec<wire::Terminal>,
+    pub catalog: Catalog,
 }
 impl Peer {
     pub fn new(id: u64, connection: Connection, responses: Responses) -> Self {
@@ -110,7 +118,7 @@ impl Peer {
             lease: None,
             pending: Vec::new(),
             catalog_control: None,
-            catalog: Vec::new(),
+            catalog: Catalog::default(),
         }
     }
 }

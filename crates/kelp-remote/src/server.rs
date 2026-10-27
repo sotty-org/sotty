@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 
+use crate::font::Shelf;
 use crate::wire::{self, Request, Response, State};
 
 const MAX_CONNECTIONS: usize = 16;
@@ -204,6 +205,7 @@ pub struct ServerHandle {
     fingerprint: String,
     token: String,
     stop: watch::Sender<bool>,
+    fonts: Arc<Shelf>,
 }
 impl ServerHandle {
     pub fn local_addr(&self) -> SocketAddr {
@@ -220,6 +222,10 @@ impl ServerHandle {
     }
     pub fn stop(&self) {
         self.stop.send_replace(true);
+    }
+    /// 允许下载的字体清单。`font` 请求在网络线程按它直接回复，不经宿主主线程。
+    pub fn fonts(&self) -> &Arc<Shelf> {
+        &self.fonts
     }
 }
 impl Drop for ServerHandle {
@@ -257,6 +263,8 @@ impl Server {
             .enable_all()
             .build()?;
         let secret = token.clone();
+        let fonts = Arc::new(Shelf::default());
+        let shelf = fonts.clone();
         std::thread::Builder::new()
             .name("kelp-remote".into())
             .spawn(move || {
@@ -266,6 +274,7 @@ impl Server {
                     secret,
                     epoch,
                     sink,
+                    shelf,
                     stopped,
                 ));
             })?;
@@ -274,6 +283,7 @@ impl Server {
             fingerprint,
             token,
             stop,
+            fonts,
         })
     }
 }
@@ -295,6 +305,7 @@ async fn serve(
     token: String,
     epoch: String,
     sink: Arc<dyn Sink>,
+    fonts: Arc<Shelf>,
     mut stopped: watch::Receiver<bool>,
 ) {
     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -313,9 +324,9 @@ async fn serve(
                 let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
                 if stream.set_nodelay(true).is_err() { continue; }
                 let Ok(peer) = NEXT_PEER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)) else { break; };
-                let (acceptor, token, epoch, sink) = (acceptor.clone(), token.clone(), epoch.clone(), sink.clone());
+                let (acceptor, token, epoch, sink, fonts) = (acceptor.clone(), token.clone(), epoch.clone(), sink.clone(), fonts.clone());
                 tasks.spawn(async move {
-                    connection(stream, acceptor, token, epoch, peer, sink, slot).await;
+                    connection(stream, acceptor, token, epoch, peer, sink, fonts, slot).await;
                 });
             }
         }
@@ -337,6 +348,7 @@ impl Drop for Connected {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     stream: tokio::net::TcpStream,
     acceptor: TlsAcceptor,
@@ -344,6 +356,7 @@ async fn connection(
     epoch: String,
     peer: PeerId,
     sink: Arc<dyn Sink>,
+    fonts: Arc<Shelf>,
     slot: OwnedSemaphorePermit,
 ) {
     let Ok(Ok(mut tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
@@ -399,7 +412,7 @@ async fn connection(
         return;
     }
     let (reader, writer) = tokio::io::split(tls);
-    let reads = read_requests(reader, peer, sink, responses.clone());
+    let reads = read_requests(reader, peer, sink, fonts, responses.clone());
     let writes = write_responses(writer, rx, responses.clone());
     tokio::pin!(reads, writes);
     let mut closed = closed;
@@ -415,9 +428,11 @@ async fn read_requests(
     mut reader: impl AsyncRead + Unpin,
     peer: PeerId,
     sink: Arc<dyn Sink>,
+    fonts: Arc<Shelf>,
     responses: Responses,
 ) {
     let capacity = Arc::new(Semaphore::new(MAX_PENDING));
+    let font_busy = Arc::new(AtomicBool::new(false));
     loop {
         let Ok(Ok(frame)) =
             tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut reader, MAX_REQUEST)).await
@@ -433,6 +448,12 @@ async fn read_requests(
         let Ok(permit) = capacity.clone().try_acquire_owned() else {
             return;
         };
+        if let Request::Font { id, font, offset } = request {
+            if serve_font(&fonts, &font_busy, &responses, id, font, offset, permit).is_err() {
+                return;
+            }
+            continue;
+        }
         if !sink.request(Incoming {
             peer,
             request,
@@ -443,6 +464,62 @@ async fn read_requests(
         }
     }
 }
+/// 每个连接同一时刻只读一块：已有未完成的 `font` 时回 busy。读文件在 blocking 池里，
+/// 不占网络线程，也不经宿主主线程和终端锁。回复走可靠队列，不越过 state 的 watching 屏障。
+#[allow(clippy::too_many_arguments)]
+fn serve_font(
+    fonts: &Arc<Shelf>,
+    busy: &Arc<AtomicBool>,
+    responses: &Responses,
+    id: u64,
+    font: String,
+    offset: u64,
+    permit: OwnedSemaphorePermit,
+) -> Result<(), SendError> {
+    if busy.swap(true, Ordering::AcqRel) {
+        return responses.send(font_error(id, "busy"));
+    }
+    let (fonts, busy, responses) = (fonts.clone(), busy.clone(), responses.clone());
+    tokio::spawn(async move {
+        let read = {
+            let font = font.clone();
+            tokio::task::spawn_blocking(move || fonts.read(&font, offset)).await
+        };
+        // 先清忙标志再回复：客户端收到这一块才会发下一块。
+        busy.store(false, Ordering::Release);
+        let response = match read {
+            Ok(Ok((data, total))) => {
+                use base64::Engine;
+                Response::FontChunk {
+                    id,
+                    font,
+                    offset,
+                    total,
+                    data: base64::engine::general_purpose::STANDARD.encode(data),
+                }
+            }
+            Ok(Err(code)) => font_error(id, code),
+            Err(_) => font_error(id, "font_changed"),
+        };
+        let _ = responses.send(response);
+        drop(permit);
+    });
+    Ok(())
+}
+fn font_error(id: u64, code: &str) -> Response {
+    let message = match code {
+        "unknown_font" => "The font is not listed.",
+        "busy" => "Another font request is still running.",
+        "bad_offset" => "The offset is past the end of the font.",
+        _ => "The font changed. Request the catalog again.",
+    };
+    Response::Error {
+        id: Some(id),
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
 fn valid_request(request: &Request) -> bool {
     match request {
         Request::Hello { .. } => false,

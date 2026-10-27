@@ -259,6 +259,8 @@ impl Session {
         }
         if focused {
             self.key_window = Some(win);
+            self.key_order.retain(|&w| w != win);
+            self.key_order.insert(0, win);
         } else if self.key_window == Some(win) {
             self.key_window = None;
         }

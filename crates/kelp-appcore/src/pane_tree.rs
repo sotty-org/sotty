@@ -1059,7 +1059,8 @@ impl PaneTree {
         }
     }
 
-    fn layout_all(&self, p: &LayoutParams, out: &mut Layout) {
+    /// 不管放大，算所有 pane 的布局（远程目录给出 tab 的分屏结构）。
+    pub(crate) fn layout_all(&self, p: &LayoutParams, out: &mut Layout) {
         out.panes.clear();
         out.dividers.clear();
         let m = Metrics::new(p);

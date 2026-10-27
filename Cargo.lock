@@ -1143,6 +1143,7 @@ name = "kelp-appcore"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "getrandom 0.3.4",
  "kelp-agents",
  "kelp-core",
@@ -1240,12 +1241,14 @@ dependencies = [
 name = "kelp-remote"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "rcgen",
  "ring",
  "rustls",
  "serde",
  "serde_json",
  "subtle",
+ "tempfile",
  "tokio",
  "tokio-rustls",
 ]

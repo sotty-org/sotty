@@ -323,3 +323,219 @@ fn empty_queue_race_keeps_state_blocked_until_watching_has_been_written() {
         assert_eq!(out.replace_latest(state(2, 1)), Err(SendError::Closed));
     });
 }
+
+fn shelf_font(server: &ServerHandle, path: &std::path::Path) -> String {
+    let (font, stamp) = crate::font::hash_file(path).unwrap();
+    server.fonts().set(vec![crate::font::Listed {
+        info: wire::Font {
+            font: font.clone(),
+            family: "Test".into(),
+            style: "Regular".into(),
+            roles: vec![wire::FontRole::Symbols],
+            bytes: stamp.len(),
+            format: wire::FontFormat::Ttf,
+        },
+        path: path.into(),
+        stamp,
+    }]);
+    font
+}
+fn error_code(response: Response) -> String {
+    match response {
+        Response::Error { code, .. } => code,
+        _ => panic!("expected an error"),
+    }
+}
+
+#[test]
+fn fonts_download_in_chunks_and_reject_unknown_offsets_and_changes() {
+    use base64::Engine;
+    let (server, events) = server();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Symbols.ttf");
+    let bytes: Vec<u8> = (0..crate::font::CHUNK * 3 + 5)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let font = shelf_font(&server, &path);
+    let mut client = PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").unwrap();
+    assert_eq!(event(&events), "connected");
+    let mut got = Vec::new();
+    let mut id = 1;
+    loop {
+        client
+            .send(&Request::Font {
+                id,
+                font: font.clone(),
+                offset: got.len() as u64,
+            })
+            .unwrap();
+        match client.receive().unwrap() {
+            Response::FontChunk {
+                id: n,
+                font: f,
+                offset,
+                total,
+                data,
+            } => {
+                assert_eq!((n, &f, offset), (id, &font, got.len() as u64));
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap();
+                assert!(data.len() <= crate::font::CHUNK);
+                got.extend(data);
+                if got.len() as u64 == total {
+                    break;
+                }
+            }
+            _ => panic!("expected a chunk"),
+        }
+        id += 1;
+    }
+    assert_eq!(id, 4, "three full chunks and a short last one");
+    assert_eq!(
+        crate::server::hex(digest::digest(&digest::SHA256, &got).as_ref()),
+        font
+    );
+    let mut ask = |id, font: &str, offset| {
+        client
+            .send(&Request::Font {
+                id,
+                font: font.into(),
+                offset,
+            })
+            .unwrap();
+        error_code(client.receive().unwrap())
+    };
+    assert_eq!(ask(10, &"a".repeat(64), 0), "unknown_font");
+    assert_eq!(ask(11, &font, bytes.len() as u64 + 1), "bad_offset");
+    // 同样大小的新文件原子替换进来。
+    let other = dir.path().join("Other.ttf");
+    std::fs::write(&other, &bytes).unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    assert_eq!(ask(12, &font, 0), "font_changed");
+    assert!(server.fonts().take_changed());
+    assert!(events.try_recv().is_err(), "fonts never reach the host");
+}
+
+#[test]
+fn font_requests_need_authentication() {
+    let (server, events) = server();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Symbols.ttf");
+    std::fs::write(&path, b"font").unwrap();
+    let font = shelf_font(&server, &path);
+    let mut client = PinnedClient::connect_tls(&server.pairing("127.0.0.1")).unwrap();
+    client
+        .send(&Request::Font {
+            id: 1,
+            font,
+            offset: 0,
+        })
+        .unwrap();
+    assert!(client.receive().is_err());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_second_font_request_on_one_connection_is_busy() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Symbols.ttf");
+        std::fs::write(&path, b"font").unwrap();
+        let (font, stamp) = crate::font::hash_file(&path).unwrap();
+        let shelf = Arc::new(Shelf::default());
+        shelf.set(vec![crate::font::Listed {
+            info: wire::Font {
+                font: font.clone(),
+                family: "Test".into(),
+                style: "Regular".into(),
+                roles: vec![wire::FontRole::Primary],
+                bytes: stamp.len(),
+                format: wire::FontFormat::Otf,
+            },
+            path,
+            stamp,
+        }]);
+        let (out, mut rx) = outbox();
+        let busy = Arc::new(AtomicBool::new(false));
+        let permits = Arc::new(Semaphore::new(2));
+        let permit = || permits.clone().try_acquire_owned().unwrap();
+        serve_font(&shelf, &busy, &out, 1, font.clone(), 0, permit()).unwrap();
+        // 第一块还在 blocking 池里时，同连接的第二个请求立即回 busy。
+        serve_font(&shelf, &busy, &out, 2, font.clone(), 0, permit()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first.response, Response::Error { id: Some(2), ref code, .. } if code == "busy"));
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second.response, Response::FontChunk { id: 1, total: 4, .. }));
+        assert!(!busy.load(Ordering::Acquire));
+        // 第一块完成以后可以再请求。
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while permits.available_permits() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        serve_font(&shelf, &busy, &out, 3, font, 4, permit()).unwrap();
+        let third = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(third.response, Response::FontChunk { id: 3, offset: 4, ref data, .. } if data.is_empty()));
+    });
+}
+
+#[test]
+fn a_large_font_chunk_does_not_let_state_pass_watching() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (out, rx) = outbox();
+        let chunk = Response::FontChunk {
+            id: 1,
+            font: "f".repeat(64),
+            offset: 0,
+            total: 1 << 20,
+            data: "A".repeat(crate::font::CHUNK * 4 / 3),
+        };
+        out.send(chunk.clone()).unwrap();
+        out.send(Response::Watching { id: 2, view: 1 }).unwrap();
+        out.send(chunk).unwrap();
+        out.replace_latest(state(1, 1)).unwrap();
+        // 小缓冲：大帧要分很多次写完，期间 state 不能插进来。
+        let (writer, mut reader) = tokio::io::duplex(512);
+        let task = tokio::spawn(write_responses(writer, rx, out));
+        let mut kinds = Vec::new();
+        for _ in 0..4 {
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_frame(&mut reader, wire::MAX_FRAME),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let response: Response = serde_json::from_slice(&bytes).unwrap();
+            kinds.push(match response {
+                Response::FontChunk { .. } => "chunk",
+                Response::Watching { .. } => "watching",
+                Response::State(_) => "state",
+                _ => "other",
+            });
+        }
+        assert_eq!(kinds, ["chunk", "watching", "chunk", "state"]);
+        task.abort();
+    });
+}

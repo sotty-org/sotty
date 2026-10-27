@@ -17,5 +17,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 ring = "0.17"
 subtle = "2.6"
+# font_chunk 的 data 字段。
+base64 = "0.22.1"
 
 [dev-dependencies]
+tempfile = "3.23.0"
