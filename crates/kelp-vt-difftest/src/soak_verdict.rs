@@ -14,7 +14,7 @@
 //! 压缩的跑数（`memsoak --compress`，CSV 的 `repack_ms` 不空）：改列数以后历史整个常驻，压回去以前的样本
 //! 不用，内核账目扣掉压着的字节（随内容浮动，不被上限卡住）；另判没压回去的样本变多（`DROPPED_SLACK`、
 //! `DROPPED_GAIN`）和压回去变慢（`REPACK_SLACK`），不然压不回去的泄漏正好被筛掉；常驻的页过半判一直压不
-//! 了。内核那两项允许涨的字节按上限算：扣掉压着的以后只剩几页常驻，按它的比例判会被列数带着误判。
+//! 了；压着的字节两半的中位数（`PACKED_GAIN`）判压着的那部分在漏。内核那两项允许涨的字节按上限算：扣掉压着的以后只剩几页常驻，按它的比例判会被列数带着误判。
 
 /// 灌满以后跳过这么多秒再判。内核账目过了 95% 还要再涨一段才到平台（页满了才开始修剪），按录制的速率
 /// （C）是 3–5 分钟；不跳过时，C 截到 60 分钟、开头一段还在往上爬，判成 +20%（复查员 ac7）。footprint
@@ -52,6 +52,12 @@ pub const DROPPED_GAIN: f64 = 0.15;
 /// 已经过了多久（改列数的间隔那么长），靠这一条判出不通过，不是作废。
 pub const REPACK_SLACK: f64 = 2.0;
 pub const REPACK_LIMIT_MS: f64 = 30_000.0;
+
+/// 压缩的跑数：压回去的样本里压着的字节，后一半的中位数比前一半最多多上限的这么多。压着的字节随内容和
+/// 列数浮动（每分钟改一次列数时 4.6–6.5 MB），取中位数；真实跑数两半的中位数差 −0.22 MB（每分钟改列数）
+/// 和 −0.03 MB（不改），上限 50 MiB 时门槛是 1.05 MB。判的时长 30 分钟时，两半的中位数隔 15 分钟，每分钟
+/// 漏 0.07 MB 以上抓得到。
+pub const PACKED_GAIN: f64 = 0.02;
 
 /// footprint 在跳过 `WARMUP` 以后的回归斜率，乘上这段时长、除以均值，最多是这么多。截断以后在 −21.5%
 /// 到 +12.3%（C）之间，门槛留到 30%。这一项只抓得到很大的泄漏：ac7 的伪造数据（60 分钟）线性涨 25%
@@ -208,7 +214,8 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
             .fold(f64::INFINITY, f64::min);
         let settled = |r: &Row| resident(r) <= fewest;
         // 一直压不了：没有改列数的跑数（`--resize-every-min 0`）不记压回去的时间，上面的比例两半也一样，
-        // 只能看常驻的页。
+        // 只能看常驻的页。压回去时常驻的是活动区和最新的一页（约 3 页），上限小到只有 5 页左右（约 3 MiB）
+        // 时，压回去了也过半，会误判；memsoak 默认 50 MiB。
         let mut total: Vec<f64> = judged.iter().map(|r| r.pages).collect();
         total.sort_by(f64::total_cmp);
         let median = total[total.len() / 2];
@@ -261,17 +268,26 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
                 "repacking after a resize took up to {m2:.0} ms in the second half, {m1:.0} ms in the first"
             ));
         }
+        // 压着的字节在漏：常驻的页和上面两项都看不出来。
         let (s1, s2) = halves(&settled);
-        let ratio = |rs: &[&Row]| {
-            let mut v: Vec<f64> = rs.iter().map(|r| r.packed / r.accounted).collect();
+        let median = |rs: &[&Row], f: fn(&Row) -> f64| {
+            let mut v: Vec<f64> = rs.iter().map(|r| f(r)).collect();
             v.sort_by(f64::total_cmp);
             v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
         };
+        let (q1, q2) = (median(&s1, |r| r.packed), median(&s2, |r| r.packed));
+        let ratio = |r: &Row| r.packed / r.accounted;
         report.push(format!(
-            "packed / accounted, median (not judged) {:7.3} -> {:7.3}",
-            ratio(&s1),
-            ratio(&s2)
+            "packed bytes, median                     {q1:7.2} -> {q2:7.2} MB (of the accounted {:.3} -> {:.3})",
+            median(&s1, ratio),
+            median(&s2, ratio)
         ));
+        if q2 - q1 > PACKED_GAIN * limit {
+            fails.push(format!(
+                "packed bytes grew {:.2} MB between the halves (median)",
+                q2 - q1
+            ));
+        }
         if (s1.len() + s2.len()) * 2 < judged.len() {
             return if fails.is_empty() {
                 Verdict::Invalid(
@@ -620,11 +636,46 @@ mod tests {
                 rollover: |m, i| m >= 50.0 && i % 13 == 7,
                 ..Packed::default()
             }),
-            // 真实跑数里只用压回去的样本，两半是 8.30 -> 8.58 MB（+3.4%）。
-            pages: |m, p| p * if m >= 45.0 { 1.08 } else { 1.0 },
+            // 真实跑数里只用压回去的样本，两半的峰值是 8.30 -> 8.58 MB（+3.4%，上限的 0.5%）。这里压着的
+            // 4 MB 涨 3.4% 是上限的 1.3%。
+            pages: |m, p| p * if m >= 45.0 { 1.034 } else { 1.0 },
             ..Fake::default()
         };
         assert_eq!(run.verdict(), Verdict::Pass);
+        // 每分钟改一次列数，压着的字节跟着上下 ±15%（真实跑数 4.6–6.5 MB）。
+        let widths = Fake {
+            kern: 4.0,
+            accounted: Some(10.5),
+            packed: Some(Packed::default()),
+            pages: |m, p| p * (1.0 + 0.15 * (m * 1.7).sin()),
+            ..Fake::default()
+        };
+        assert_eq!(widths.verdict(), Verdict::Pass);
+        // 只在后一半有一分钟压得差（真实跑数里压着的字节最多差 1.9 MB，上限的 3.6%；这里 4 MB 的 10%
+        // 是上限的 3.8%）：比中位数，不比最大值。
+        let once = Fake {
+            pages: |m, p| p * if (50.0..51.0).contains(&m) { 1.1 } else { 1.0 },
+            ..widths
+        };
+        assert_eq!(once.verdict(), Verdict::Pass);
+    }
+
+    /// 压着的字节在漏：扣掉压着的以后内核账目是平的，常驻的页、压回去的时间都正常，只有压着的字节在涨。
+    #[test]
+    fn compressed_runs_with_a_packed_leak_fail() {
+        // 灌满以后每分钟漏 0.2 MB（复查员的伪造数据）和 0.03 MB：50 分钟里压着的 4 MB 涨 10 MB、1.5 MB。
+        for leak in [2.5, 0.375] {
+            let v = Fake {
+                kern: 4.0,
+                accounted: Some(10.5),
+                k_leak: leak,
+                packed: Some(Packed::default()),
+                ..Fake::default()
+            }
+            .verdict();
+            assert!(fails(&v, "packed bytes grew"), "+{leak}: {v}");
+            assert!(!fails(&v, "kernel peak"), "+{leak}: {v}");
+        }
     }
 
     /// 页解开以后压不回去：只用压回去的样本的话正好被筛掉，要靠没压回去的样本变多、压回去变慢判出来。
