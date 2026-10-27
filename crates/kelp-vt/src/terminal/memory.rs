@@ -33,6 +33,9 @@ pub struct MemoryStats {
     pub images: usize,
     /// 其他：页列表本身、状态记录、标题栈、还没取走的应答和事件、标题和 cwd。
     pub other: usize,
+    /// scrollback 按上限记的账（页压之前的大小，压着的页也按这个算），和 `scrollback_bytes` 比的就是它。
+    /// 不是内存，不算进 [`MemoryStats::total`]。
+    pub accounted: usize,
 }
 
 impl MemoryStats {

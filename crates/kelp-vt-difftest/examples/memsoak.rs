@@ -11,7 +11,9 @@
 //! 默认 1）、`--seed`、`--out`（CSV，默认 `memsoak.csv`）、`--emit`；负载的比例（默认值见
 //! `agent_load::Rates`）：`--frames-per-sec`、`--content-percent`、`--content-bytes`、
 //! `--burst-permille`、`--link-percent`；`--clear-every-min`、`--ed3-every-min`（每隔几分钟 ⌘K、ED 3，
-//! 默认 0 不做）、`--resize-every-min`（每隔几分钟改一次列数，默认 1）。进程自己降到 nice 10。
+//! 默认 0 不做）、`--resize-every-min`（每隔几分钟改一次列数，默认 1）、`--compress`（另起一个线程照 PTY 线程的
+//! 规则压 scrollback：活动计数停住 250 ms 以后一次持锁压一页，压了还有就隔 1 ms 再压，锁被占着就不等，隔 250 ms 再试）。
+//! 进程自己降到 nice 10。
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +33,49 @@ const TICK: Duration = Duration::from_millis(100);
 const SAMPLE: Duration = Duration::from_secs(10);
 const FRAME: Duration = Duration::from_millis(16);
 const ROWS: u16 = 40;
+/// `--compress`：和 PTY 线程一样，活动计数停住这么久以后开始压（kelp-term `io.rs` 的 `COMPRESS_IDLE`）。
+const COMPRESS_IDLE: Duration = Duration::from_millis(250);
+/// 压了一页、可能还有时，隔这么久再压下一页（`io.rs` 的 `COMPRESS_NEXT`）。
+const COMPRESS_NEXT: Duration = Duration::from_millis(1);
+/// `--compress`：没到时间时隔这么久再看一次活动计数。
+const CHECK: Duration = Duration::from_millis(50);
+
+/// `--compress`：改列数以后多久压回去。reflow 把历史全写成常驻页，压缩线程空闲以后再一页页压回去；
+/// 压不回去的话常驻的页越积越多（判定看 CSV 的 `repack_ms`，`soak_verdict`）。
+#[derive(Default)]
+struct Repack {
+    /// 改列数的时刻和改之前常驻的页数；压回去以前一直在。
+    pending: Option<(Instant, usize)>,
+    /// 上次取样以后压回去的里面最久的，毫秒。
+    longest_ms: f64,
+}
+
+impl Repack {
+    /// 压回去了没有：压着的页到了"现在的页数减改之前常驻的"的 90%。改窄以后页数变少，所以不和改之前
+    /// 压着的页数比。
+    fn check(&mut self, s: &kelp_vt::MemoryStats) {
+        if let Some((at, resident)) = self.pending
+            && s.packed_pages * 10 >= s.pages.saturating_sub(resident) * 9
+        {
+            self.longest_ms = self.longest_ms.max(at.elapsed().as_secs_f64() * 1e3);
+            self.pending = None;
+        }
+    }
+
+    /// 改列数了。上一次还没压回去就又改的话，那次按到现在为止记。
+    fn start(&mut self, resident: usize) {
+        self.longest_ms = self.take();
+        self.pending = Some((Instant::now(), resident));
+    }
+
+    /// 给 CSV：上次取样以后压回去的里面最久的，和还没压回去的那次已经过了多久，取大的；都没有是 0。
+    fn take(&mut self) -> f64 {
+        let pending = self
+            .pending
+            .map_or(0.0, |(at, _)| at.elapsed().as_secs_f64() * 1e3);
+        std::mem::take(&mut self.longest_ms).max(pending)
+    }
+}
 
 struct Args {
     minutes: f64,
@@ -43,6 +88,7 @@ struct Args {
     seed: u64,
     out: String,
     emit: bool,
+    compress: bool,
     analyze: Option<String>,
 }
 
@@ -58,12 +104,17 @@ fn args() -> Args {
         seed: 1,
         out: "memsoak.csv".into(),
         emit: false,
+        compress: false,
         analyze: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         if k == "--emit" {
             a.emit = true;
+            continue;
+        }
+        if k == "--compress" {
+            a.compress = true;
             continue;
         }
         let v = it.next().unwrap_or_else(|| usage(&k));
@@ -193,6 +244,7 @@ fn main() {
     let fed = Arc::new(AtomicU64::new(0));
     let done_ticks = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
+    let repack = Arc::new(Mutex::new(Repack::default()));
 
     // 渲染端：每 16 ms 持锁取一次快照。
     let snapper = {
@@ -205,12 +257,49 @@ fn main() {
             }
         })
     };
+    // 压缩：照 PTY 线程的调度（kelp-vt-compress.md §8）。这里单独一个线程，按 50 ms 看一次计数，喂的
+    // 线程不用管；PTY 线程是在每次解析完输出时看，所以这里开始压得最多晚 50 ms。
+    let compressor = a.compress.then(|| {
+        let (term, done, repack) = (term.clone(), done.clone(), repack.clone());
+        std::thread::spawn(move || {
+            let (mut seen, mut due) = (u64::MAX, None::<Instant>);
+            while !done.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                let wait = match term.try_lock() {
+                    Err(_) => COMPRESS_IDLE,
+                    Ok(mut t) => {
+                        let activity = t.compression_activity();
+                        if activity != seen {
+                            seen = activity;
+                            due = Some(now + COMPRESS_IDLE);
+                        }
+                        if due.is_some_and(|d| now >= d) {
+                            due = t.compress_step().then(|| now + COMPRESS_NEXT);
+                        }
+                        // 一页页压的时候不查（要走一遍所有的页），压完了或者在等的时候查。
+                        let mut r = repack.lock().unwrap();
+                        if r.pending.is_some() && due.is_none_or(|d| d > now + COMPRESS_NEXT) {
+                            r.check(&t.memory_stats());
+                        }
+                        due.map_or(CHECK, |d| d.saturating_duration_since(now).min(CHECK))
+                    }
+                };
+                std::thread::sleep(wait);
+            }
+        })
+    });
     // PTY 读线程：按节奏喂，每块 advance 以后取走应答和事件。偶尔拖窗口、⌘K、ED 3。
     let (clear_every, ed3_every) = (every(a.clear_every_min), every(a.ed3_every_min));
     let resize_every = every(a.resize_every_min);
     let feeder = {
-        let (term, done, fed, done_ticks) =
-            (term.clone(), done.clone(), fed.clone(), done_ticks.clone());
+        let (term, done, fed, done_ticks, repack) = (
+            term.clone(),
+            done.clone(),
+            fed.clone(),
+            done_ticks.clone(),
+            repack.clone(),
+        );
+        let compress = a.compress;
         std::thread::spawn(move || {
             let (mut replies, mut events) = (Vec::new(), Vec::new());
             for k in 1..=ticks {
@@ -226,6 +315,10 @@ fn main() {
                 // 列数按 tick 号算，确定性。
                 if k.is_multiple_of(resize_every) {
                     let cols = 80 + (k / resize_every * 37 % 121) as u16;
+                    if compress {
+                        let s = t.memory_stats();
+                        repack.lock().unwrap().start(s.pages - s.packed_pages);
+                    }
                     t.resize(size(cols));
                     load.set_cols(cols);
                 }
@@ -250,7 +343,7 @@ fn main() {
     let mut out = std::fs::File::create(&a.out).expect("create the CSV file");
     writeln!(
         out,
-        "t_s,footprint,kernel_total,pages,pool_pages,links,load1,pressure,fed_bytes,ticks_done,ticks_due"
+        "t_s,footprint,kernel_total,pages,pool_pages,links,load1,pressure,fed_bytes,ticks_done,ticks_due,accounted,packed_pages,packed,repack_ms"
     )
     .unwrap();
     let mut next = start;
@@ -261,7 +354,7 @@ fn main() {
         let due = ((t.as_secs_f64() / tick.as_secs_f64()) as u64).min(ticks);
         writeln!(
             out,
-            "{:.1},{},{},{},{},{},{:.2},{},{},{},{}",
+            "{:.1},{},{},{},{},{},{:.2},{},{},{},{},{},{},{},{}",
             t.as_secs_f64(),
             footprint(),
             s.total(),
@@ -273,6 +366,15 @@ fn main() {
             fed.load(Ordering::Relaxed),
             done_ticks.load(Ordering::Relaxed),
             due,
+            s.accounted,
+            s.packed_pages,
+            s.packed,
+            // 不压缩的跑数空着，判定靠它认出压缩的跑数（一页都没压过的也认得出来）。
+            if a.compress {
+                format!("{:.0}", repack.lock().unwrap().take())
+            } else {
+                String::new()
+            },
         )
         .unwrap();
         out.flush().unwrap();
@@ -289,6 +391,9 @@ fn main() {
     }
     feeder.join().unwrap();
     snapper.join().unwrap();
+    if let Some(c) = compressor {
+        c.join().unwrap();
+    }
     eprintln!("memsoak: wrote {}", a.out);
 }
 

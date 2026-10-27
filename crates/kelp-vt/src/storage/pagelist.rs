@@ -838,6 +838,7 @@ impl PageList {
                 }
             }
         }
+        s.accounted += self.history_bytes;
         s.pool_pages += self.pool.len();
         s.pool += self
             .pool
