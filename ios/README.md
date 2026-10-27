@@ -1,0 +1,47 @@
+# Kelp iOS
+
+原生 iOS 直连客户端的第一条完整链路：配对、TLS 认证、终端列表、独立终端视图、接管、输入、尺寸更新和释放控制。项目尚未接入云中继，也不声称兼容第三方 wire 协议。
+
+## 结构
+
+- `Sources/KelpClientCore`：平台无关的模型/codec，以及 Apple 平台共用的 Network.framework TLS、Keychain 和 Backend 边界。
+- `App`：SwiftUI 导航与 UIKit 终端绘制、输入法桥接。
+- `Sources/KelpProbe`：无窗口的 macOS 互通探针，使用与 iOS 相同的 codec/TLS 实现。
+- `Tests`：帧、尺寸/字形、控制代际和输入序列验证。
+- `project.yml`：XcodeGen 工程来源，`scripts/generate-project.sh` 重建工程。
+
+不依赖第三方 Swift 包。`TerminalBackend` 是 UI 与后端的能力边界；后续后端可以单独提供实现，当前只有 Kelp 直连。
+
+## 构建和检查
+
+需要 Xcode、Swift 和 XcodeGen。工程已生成，可直接打开 `Kelp.xcodeproj`。
+
+```sh
+./scripts/generate-project.sh
+swift test
+xcodebuild -project Kelp.xcodeproj -scheme Kelp -sdk iphonesimulator \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+```
+
+共享 Kelp 开发机器上，执行构建前必须按 `kelp/scripts/check/take_lock.sh` 拿共享锁，并等待 loadavg1 < 16；Swift scratch 和 Xcode DerivedData 都放进取得的 `$KELP_TARGET` 子目录。构建不启动模拟器或真实窗口。
+
+## 手动真机验收
+
+1. 在 Xcode 给 Kelp target 选择自己的签名 Team，安装到 iPhone。
+2. 在 Mac 上显式启动 Kelp 直连共享，安全地转交该次启动导出的配对 JSON。它包含控制凭据，不贴到日志或公开文档。
+3. iPhone 的 Pair with a Mac 中粘贴配对内容，Save and Connect。凭据保存在仅当前设备可用的 Keychain，输入区随后清空。
+4. 选择终端，先确认只读画面；Take Control 后输入英文、中文 IME、Enter、箭头、Ctrl-C 和短粘贴。
+5. 旋转手机，确认实际终端按手机尺寸更新；Mac 端明确收回后，手机不再能继续输入。
+6. 手机切后台，确认连接断开；回前台必须显式连接/接管，不重放未确认输入。
+7. 修改配对指纹，确认不能连接。关闭 Mac 共享后，旧配对凭据失效。
+
+本版一屏显示一个当前终端，以手机本地选择条切换；不镜像 Mac 的 pane 布局。字形起点与宽度以 Host 为准，客户端不重新推断 Unicode 列宽。首版不显示图片，不提供远程历史滚动/选择/搜索。
+
+## 无窗口互通探针
+
+```sh
+swift run kelp-probe /private/path/pairing.json
+swift run kelp-probe /private/path/pairing.json --input UNIQUE_MARKER
+```
+
+第一条只验证认证、目录和首帧；第二条会明确接管并把 marker 输入第一个可用终端，只应对专门的测试 shell 运行。输出只有结果和输入到状态回显耗时，不打印 token、证书或终端内容。单次耗时不是性能结论。
