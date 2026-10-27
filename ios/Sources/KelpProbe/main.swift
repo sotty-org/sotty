@@ -67,13 +67,13 @@ final class Probe {
         guard !finished else { return }
         switch event {
         case .ready:
-            var hello = request("hello"); hello.version = 1; hello.token = pairing.token; hello.device = "Swift Probe"; transport?.send(hello)
+            var hello = request("hello"); hello.version = 2; hello.token = pairing.token; hello.device = "Swift Probe"; transport?.send(hello)
         case .closed: finish(false, reason: "connection_closed")
         case .message(let message):
             switch message {
             case .welcome(_, let version, _):
-                guard version == 1 else { finish(false, reason: "version"); return }; transport?.send(request("catalog"))
-            case .catalog(_, let terminals):
+                guard version == 2 else { finish(false, reason: "version"); return }; transport?.send(request("catalog"))
+            case .catalog(_, let terminals, _):
                 guard selected == nil else { return }
                 guard let terminal = terminals.first(where: { !$0.exited }) else { finish(false, reason: "no_terminal"); return }
                 selected = terminal.terminal
@@ -84,7 +84,7 @@ final class Probe {
                 if marker == nil && sampleCount == nil { finish(true, reason: "authenticated_catalog_and_state"); return }
                 if !wrote, lease == nil {
                     wrote = true
-                    var acquire = request("acquire"); acquire.view = view; acquire.setGeometry(.initial); transport?.send(acquire)
+                    transport?.send(request("acquire"))
                 } else if let activeMarker, let start, releaseID == nil {
                     let lines = state.lines.map { $0.map(\.text).joined() }
                     let matched = sampleCount == nil ? lines.joined().contains(activeMarker) : lines.contains(where: { $0.contains(activeMarker) })
@@ -95,18 +95,22 @@ final class Probe {
                         if samples.count < sampleCount {
                             let now = DispatchTime.now()
                             if now.uptimeNanoseconds - lastRenew.uptimeNanoseconds >= 3_000_000_000 {
-                                var renew = request("renew"); renew.terminal = selected; renew.lease = lease
+                                var renew = request("renew"); renew.lease = lease
                                 transport?.send(renew); lastRenew = now
                             }
                             sendInput(); return
                         }
                     }
-                    var release = request("release"); release.terminal = selected; release.lease = lease
+                    var release = request("release"); release.lease = lease
                     releaseID = release.id; transport?.send(release)
                 }
-            case .control(_, let terminal, let lease):
+            case .control(_, let lease):
                 self.lease = lease
-                selected = terminal; lastRenew = .now(); sendInput()
+                lastRenew = .now()
+                inputSequence += 1
+                var resize = request("resize"); resize.terminal = selected; resize.lease = lease
+                resize.seq = inputSequence; resize.setGeometry(.initial); transport?.send(resize)
+                sendInput()
             case .failure: finish(false, reason: "host_error")
             case .ack(let id, let status, _):
                 if id == releaseID && status == "ok" { finish(true, reason: sampleCount == nil ? "input_echoed_and_control_released" : "samples_collected_and_control_released") }

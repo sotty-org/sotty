@@ -21,8 +21,23 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(pairing.description.contains(pairing.token))
         XCTAssertThrowsError(try Pairing(data: Data("{}".utf8)))
         var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(pairing)) as! [String: Any]
+        json["version"] = 1
+        XCTAssertThrowsError(try Pairing(data: JSONSerialization.data(withJSONObject: json))) { error in
+            XCTAssertEqual(error as? ClientError, .incompatibleVersion)
+        }
+        json["version"] = 2
         json["port"] = 0
         XCTAssertThrowsError(try Pairing(data: JSONSerialization.data(withJSONObject: json)))
+    }
+    func testVersionTwoControlHasNoPaneAndCatalogIdentifiesThisController() throws {
+        let grant = Data(#"{"type":"control","id":5,"lease":9}"#.utf8)
+        guard case .control(let id, let lease) = try ServerMessage.decode(grant) else { return XCTFail() }
+        XCTAssertEqual(id, 5); XCTAssertEqual(lease, 9)
+        let catalog = Data(#"{"type":"catalog","id":0,"terminals":[],"control":{"owner":"remote","device":"Phone","connected":true,"mine":true}}"#.utf8)
+        guard case .catalog(_, _, let control) = try ServerMessage.decode(catalog) else { return XCTFail() }
+        XCTAssertTrue(control.mine)
+        let oldCatalog = Data(#"{"type":"catalog","id":0,"terminals":[]}"#.utf8)
+        XCTAssertThrowsError(try ServerMessage.decode(oldCatalog))
     }
     func testStateUsesHostWidthsAndRejectsOverlappingGlyphs() throws {
         let data = Data(#"{"type":"state","view":1,"revision":1,"cols":4,"rows":1,"foreground":16777215,"background":0,"cursor":{"row":0,"col":3,"visible":true},"lines":[[{"col":0,"text":"你","width":2,"fg":16777215,"bg":0,"flags":0},{"col":2,"text":"é","width":1,"fg":16777215,"bg":0,"flags":1}]]}"#.utf8)
@@ -35,7 +50,7 @@ final class CoreTests: XCTestCase {
 }
 
 func fixturePairing() throws -> Pairing {
-    try Pairing(data: Data("{\"version\":1,\"host\":\"127.0.0.1\",\"port\":9237,\"fingerprint\":\"\(String(repeating: "a", count: 64))\",\"token\":\"\(String(repeating: "b", count: 64))\"}".utf8))
+    try Pairing(data: Data("{\"version\":2,\"host\":\"127.0.0.1\",\"port\":9237,\"fingerprint\":\"\(String(repeating: "a", count: 64))\",\"token\":\"\(String(repeating: "b", count: 64))\"}".utf8))
 }
 
 private final class RecordingTransport: WireTransport {
@@ -47,49 +62,106 @@ private final class RecordingTransport: WireTransport {
 }
 
 final class BackendTests: XCTestCase {
-    @MainActor func testInputRequiresLeaseAndPipelinesSequenceWithoutAck() throws {
-        let wire = RecordingTransport()
-        let backend = DirectBackend { _, _ in wire }
-        backend.connect(try fixturePairing())
-        backend.input(.text("forbidden"))
-        XCTAssertTrue(wire.requests.isEmpty)
-        backend.receive(.ready)
-        backend.handle(.welcome(id: wire.requests.last!.id, version: 1, epoch: "test"))
-        let catalog = Data(#"{"type":"catalog","id":2,"terminals":[{"terminal":7,"tab":1,"title":"Shell","cwd":null,"cols":80,"rows":24,"owner":"local","device":null,"connected":false,"exited":false}]}"#.utf8)
-        backend.handle(try ServerMessage.decode(catalog))
-        backend.select(7)
-        backend.handle(.watching(id: wire.requests.last!.id, view: 8))
-        backend.acquire()
-        backend.handle(.control(id: wire.requests.last!.id, terminal: 7, lease: 9))
-        backend.input(.text("a")); backend.input(.text("b")); backend.input(.paste("line one\nline two"))
-        let inputs = wire.requests.filter { $0.type == "input" }
-        XCTAssertEqual(inputs.map(\.seq), [1, 2, 3])
-        XCTAssertEqual(inputs.last?.input?.kind, "paste")
-        XCTAssertEqual(inputs.last?.input?.text, "line one\nline two")
-        backend.handle(.catalog(id: 0, terminals: [TerminalInfo(terminal: 7, tab: 1, title: "Shell", cwd: nil, cols: 80, rows: 24, owner: "local", device: nil, connected: false, exited: false)]))
-        XCTAssertFalse(backend.isControlling, "Mac explicitly reclaimed control")
-        backend.input(.text("stale after host takeover"))
-        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 3)
-        backend.disconnect()
-        XCTAssertTrue(wire.closed)
-        XCTAssertFalse(backend.isControlling)
-        backend.input(.text("stale"))
-        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 3)
-    }
-    @MainActor func testLateAcquisitionAfterChangingViewIsReleased() throws {
+    private let terminals = [
+        TerminalInfo(terminal: 7, tab: 1, title: "Shell", cwd: nil, cols: 80, rows: 24, owner: "local", device: nil, connected: true, exited: false),
+        TerminalInfo(terminal: 8, tab: 1, title: "Editor", cwd: nil, cols: 80, rows: 24, owner: "local", device: nil, connected: true, exited: false)
+    ]
+    @MainActor private func connected() throws -> (DirectBackend, RecordingTransport) {
         let wire = RecordingTransport(); let backend = DirectBackend { _, _ in wire }
         backend.connect(try fixturePairing()); backend.receive(.ready)
-        backend.handle(.welcome(id: 1, version: 1, epoch: "test"))
-        let data = Data(#"{"type":"catalog","id":2,"terminals":[{"terminal":7,"tab":1,"title":"Shell","cwd":null,"cols":80,"rows":24,"owner":"local","device":null,"connected":false,"exited":false}]}"#.utf8)
-        backend.handle(try ServerMessage.decode(data)); backend.select(7)
-        backend.handle(.watching(id: wire.requests.last!.id, view: 8)); backend.acquire()
-        let acquireID = wire.requests.last!.id
+        backend.handle(.welcome(id: wire.requests.last!.id, version: 2, epoch: "test"))
+        backend.handle(.catalog(id: wire.requests.last!.id, terminals: terminals, control: .local))
+        return (backend, wire)
+    }
+    @MainActor func testGlobalControlSurvivesPaneSwitchAndSequenceIsShared() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.acquire()
+        XCTAssertNil(wire.requests.last!.view)
+        XCTAssertNil(wire.requests.last!.terminal)
+        backend.handle(.control(id: wire.requests.last!.id, lease: 9))
+        XCTAssertTrue(backend.isControlling, "acquisition does not require a selected pane")
+        backend.input(.text("no selected pane"))
+        XCTAssertFalse(wire.requests.contains { $0.type == "input" })
         backend.select(7)
-        backend.handle(.control(id: acquireID, terminal: 7, lease: 9))
+        backend.input(.text("watch is not ready"))
+        XCTAssertFalse(wire.requests.contains { $0.type == "input" })
+        backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+        XCTAssertEqual(wire.requests.last!.type, "resize")
+        backend.input(.text("a")); backend.input(.paste("line one\nline two"))
+        backend.select(8)
+        XCTAssertTrue(backend.isControlling)
+        XCTAssertFalse(wire.requests.contains { $0.type == "release" })
+        backend.handle(.watching(id: wire.requests.last!.id, view: 80))
+        backend.input(.text("b"))
+        let operations = wire.requests.filter { $0.type == "input" || $0.type == "resize" }
+        XCTAssertEqual(operations.map(\.seq), [1, 2, 3, 4, 5])
+        XCTAssertEqual(operations.map(\.terminal), [7, 7, 7, 8, 8])
+        XCTAssertEqual(operations[2].input?.kind, "paste")
+        XCTAssertEqual(operations[2].input?.text, "line one\nline two")
+        XCTAssertEqual(wire.requests.filter { $0.type == "acquire" }.count, 1)
+        backend.release()
+        XCTAssertNil(wire.requests.last!.terminal)
+        backend.input(.text("released"))
+        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 3)
+    }
+    @MainActor func testLateAcquisitionStillAppliesAfterChangingPane() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+        backend.acquire(); let acquireID = wire.requests.last!.id
+        backend.select(8); backend.handle(.watching(id: wire.requests.last!.id, view: 80))
+        backend.handle(.control(id: acquireID, lease: 9))
+        XCTAssertTrue(backend.isControlling)
+        XCTAssertEqual(wire.requests.last!.type, "resize")
+        XCTAssertEqual(wire.requests.last!.terminal, 8)
+        XCTAssertFalse(wire.requests.contains { $0.type == "release" })
+    }
+    @MainActor func testCanceledAcquisitionReleasesLateGrant() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.acquire(); let id = wire.requests.last!.id
+        backend.release()
+        backend.handle(.control(id: id, lease: 9))
         XCTAssertFalse(backend.isControlling)
         XCTAssertEqual(wire.requests.last!.type, "release")
         XCTAssertEqual(wire.requests.last!.lease, 9)
-        backend.disconnect()
+    }
+    @MainActor func testHostTakeoverOrAnotherPhoneRevokesGlobalControl() throws {
+        for control in [HostControl.local, HostControl(owner: "remote", device: "Other Phone", connected: true, mine: false)] {
+            let (backend, wire) = try connected()
+            backend.acquire(); backend.handle(.control(id: wire.requests.last!.id, lease: 9))
+            backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+            backend.handle(.catalog(id: 0, terminals: terminals, control: control))
+            XCTAssertFalse(backend.isControlling)
+            backend.input(.text("stale"))
+            XCTAssertFalse(wire.requests.contains { $0.type == "input" })
+            backend.disconnect(); XCTAssertTrue(wire.closed)
+        }
+    }
+    @MainActor func testClosingSelectedPaneDoesNotReleaseInstanceControl() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.acquire(); backend.handle(.control(id: wire.requests.last!.id, lease: 9))
+        backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+        backend.handle(.catalog(id: 0, terminals: [terminals[1]], control: HostControl(owner: "remote", device: "Phone", connected: true, mine: true)))
+        XCTAssertTrue(backend.isControlling)
+        XCTAssertNil(backend.selectedTerminal)
+        XCTAssertFalse(wire.requests.contains { $0.type == "release" })
+        backend.select(8); backend.handle(.watching(id: wire.requests.last!.id, view: 80))
+        XCTAssertEqual(wire.requests.last!.type, "resize")
+        XCTAssertEqual(wire.requests.last!.seq, 2)
+    }
+    @MainActor func testLateWatchCannotResizeTheWrongPane() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.acquire(); backend.handle(.control(id: wire.requests.last!.id, lease: 9))
+        backend.select(7); let old = wire.requests.last!.id
+        backend.select(8)
+        backend.handle(.watching(id: old, view: 70))
+        XCTAssertEqual(wire.requests.last!.type, "unwatch")
+        XCTAssertFalse(wire.requests.contains { $0.type == "resize" })
+        XCTAssertTrue(backend.isControlling)
     }
 }
 

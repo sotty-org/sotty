@@ -37,21 +37,22 @@ public struct BackendCapabilities: OptionSet {
     @Published public private(set) var selectedTerminal: UInt64?
     @Published public private(set) var error: String?
     @Published public private(set) var acquiring = false
+    @Published public private(set) var hostControl: HostControl = .local
     private var transport: WireTransport?
     private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
     private var connectionGeneration: UInt64 = 0
     private var selectionGeneration: UInt64 = 0
+    private var controlGeneration: UInt64 = 0
     private var nextID: UInt64 = 0
     private var view: UInt64?
     private var lease: UInt64?
     private var sequence: UInt64 = 0
     private var geometry = Geometry.initial
-    private var requestedGeometry = Geometry.initial
     private var timer: Timer?
     private var credentials: Pairing?
     private var device = "iPhone"
     private enum Action {
-        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64, UInt64), operation(UInt64), other
+        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64), operation(UInt64), other
     }
     private var pending: [UInt64: (Action, Date)] = [:]
     public init(factory: @escaping (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport = { TLSTransport(pairing: $0, callback: $1) }) { self.factory = factory }
@@ -71,10 +72,10 @@ public struct BackendCapabilities: OptionSet {
         transport.start()
     }
     public func disconnect() {
-        connectionGeneration += 1; selectionGeneration += 1
+        connectionGeneration += 1; selectionGeneration += 1; controlGeneration += 1
         transport?.close(); transport = nil
         timer?.invalidate(); timer = nil
-        pending.removeAll(); credentials = nil
+        pending.removeAll(); credentials = nil; hostControl = .local
         isConnecting = false; isConnected = false; isControlling = false; acquiring = false
         terminals = []; state = nil; selectedTerminal = nil; view = nil; lease = nil; sequence = 0
     }
@@ -88,19 +89,19 @@ public struct BackendCapabilities: OptionSet {
         send(request, action: .watch(terminal, selectionGeneration))
     }
     public func acquire() {
-        guard isConnected, !isControlling, !acquiring, let view, let terminal = selectedTerminal else { return }
-        acquiring = true; requestedGeometry = geometry
-        var request = make("acquire"); request.view = view; request.setGeometry(geometry)
-        send(request, action: .acquire(terminal, selectionGeneration))
+        guard isConnected, !isControlling, !acquiring else { return }
+        controlGeneration += 1; acquiring = true
+        send(make("acquire"), action: .acquire(controlGeneration))
     }
     public func release() {
-        guard let terminal = selectedTerminal, let lease else { return }
-        var request = make("release"); request.terminal = terminal; request.lease = lease
+        controlGeneration += 1; acquiring = false
+        guard let lease else { return }
+        var request = make("release"); request.lease = lease
         self.lease = nil; sequence = 0; isControlling = false
         send(request, action: .other)
     }
     public func input(_ input: TerminalInput) {
-        guard isConnected, isControlling, let terminal = selectedTerminal, let lease else { return }
+        guard isConnected, isControlling, view != nil, let terminal = selectedTerminal, let lease else { return }
         switch input {
         case .text(let text), .paste(let text):
             guard text.utf8.count <= 16 * 1024 else { error = "Paste is limited to 16 KiB in this version."; return }
@@ -113,7 +114,7 @@ public struct BackendCapabilities: OptionSet {
     public func resize(_ geometry: Geometry) {
         guard geometry != self.geometry else { return }
         self.geometry = geometry
-        guard isControlling, let terminal = selectedTerminal, let lease else { return }
+        guard isControlling, view != nil, let terminal = selectedTerminal, let lease else { return }
         sendResize(terminal: terminal, lease: lease)
     }
     public func refresh() {
@@ -121,15 +122,13 @@ public struct BackendCapabilities: OptionSet {
         send(make("catalog"), action: .catalog)
     }
     private func sendResize(terminal: UInt64, lease: UInt64) {
-        requestedGeometry = geometry
         var request = make("resize"); request.terminal = terminal; request.lease = lease
         sequence += 1; request.seq = sequence; request.setGeometry(geometry)
         send(request, action: .operation(lease))
     }
     private func closeView() {
-        release()
         if let view { var request = make("unwatch"); request.view = view; send(request, action: .other) }
-        view = nil; state = nil; acquiring = false
+        view = nil; state = nil
     }
     private func make(_ type: String) -> ClientRequest { nextID += 1; return ClientRequest(id: nextID, type: type) }
     private func send(_ request: ClientRequest, action: Action) {
@@ -140,8 +139,8 @@ public struct BackendCapabilities: OptionSet {
     private func fail(_ reason: ClientError) { disconnect(); error = reason.localizedDescription }
     private func tick() {
         if pending.values.contains(where: { Date().timeIntervalSince($0.1) > 10 }) { fail(.timeout); return }
-        if let terminal = selectedTerminal, let lease, isControlling {
-            var request = make("renew"); request.terminal = terminal; request.lease = lease
+        if let lease, isControlling {
+            var request = make("renew"); request.lease = lease
             send(request, action: .operation(lease))
         } else { refresh() }
     }
@@ -149,7 +148,7 @@ public struct BackendCapabilities: OptionSet {
         switch event {
         case .ready:
             guard let pairing = credentials else { fail(.protocolError); return }
-            var hello = make("hello"); hello.version = 1; hello.token = pairing.token; hello.device = device
+            var hello = make("hello"); hello.version = 2; hello.token = pairing.token; hello.device = device
             send(hello, action: .hello)
         case .closed(let error): fail(error)
         case .message(let message): handle(message)
@@ -158,17 +157,17 @@ public struct BackendCapabilities: OptionSet {
     func handle(_ message: ServerMessage) {
         switch message {
         case .welcome(let id, let version, _):
-            guard version == 1, case .hello? = pending.removeValue(forKey: id)?.0 else { fail(.protocolError); return }
+            guard version == 2, case .hello? = pending.removeValue(forKey: id)?.0 else { fail(.protocolError); return }
             credentials = nil; isConnecting = false; isConnected = true
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.tick() }
             }
             refresh()
-        case .catalog(let id, let terminals):
+        case .catalog(let id, let terminals, let control):
             if id != 0 { guard case .catalog? = pending.removeValue(forKey: id)?.0 else { return } }
             self.terminals = terminals
-            if let selected = terminals.first(where: { $0.terminal == selectedTerminal }), isControlling,
-               selected.owner != "remote" || !selected.connected {
+            hostControl = control
+            if isControlling && (!control.mine || !control.connected || control.owner != "remote") {
                 lease = nil; sequence = 0; isControlling = false
             }
             if let selectedTerminal, !terminals.contains(where: { $0.terminal == selectedTerminal && !$0.exited }) { closeView(); self.selectedTerminal = nil }
@@ -178,28 +177,29 @@ public struct BackendCapabilities: OptionSet {
                 var request = make("unwatch"); request.view = newView; send(request, action: .other); return
             }
             view = newView
-        case .control(let id, let terminal, let newLease):
-            guard case .acquire(let expected, let generation)? = pending.removeValue(forKey: id)?.0 else { return }
-            guard expected == terminal, terminal == selectedTerminal, generation == selectionGeneration, view != nil else {
-                var request = make("release"); request.terminal = terminal; request.lease = newLease; send(request, action: .other); return
+            if let lease, isControlling { sendResize(terminal: terminal, lease: lease) }
+        case .control(let id, let newLease):
+            guard case .acquire(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
+            guard generation == controlGeneration else {
+                var request = make("release"); request.lease = newLease; send(request, action: .other); return
             }
             lease = newLease; sequence = 0; isControlling = true; acquiring = false; error = nil
-            if requestedGeometry != geometry { sendResize(terminal: terminal, lease: newLease) }
+            if view != nil, let terminal = selectedTerminal { sendResize(terminal: terminal, lease: newLease) }
         case .ack(let id, let status, _):
             guard let action = pending[id]?.0 else { return }
             if status == "accepted" { return }
             pending.removeValue(forKey: id)
             if ["canceled", "partial", "failed"].contains(status), case .operation(let operationLease) = action, lease == operationLease {
-                lease = nil; sequence = 0; isControlling = false; error = "Input was not fully written. Take control again to continue."
+                release(); error = "Input was not fully written. Take control again to continue."
             }
         case .failure(let id, _, _):
             // Host error text is not trusted UI copy and could contain terminal data.
             if let id, let action = pending.removeValue(forKey: id)?.0 {
                 switch action {
                 case .hello: fail(.protocolError)
-                case .acquire(_, let generation) where generation == selectionGeneration: acquiring = false; error = "Control is unavailable. Refresh and try again."
+                case .acquire(let generation) where generation == controlGeneration: acquiring = false; error = "Control is unavailable. Refresh and try again."
                 case .operation(let failedLease) where failedLease == lease:
-                    lease = nil; isControlling = false; error = "Control expired or the host rejected the operation."
+                    release(); error = "Control expired or the host rejected the operation."
                 default: error = "The host rejected the request."
                 }
             } else { fail(.protocolError) }

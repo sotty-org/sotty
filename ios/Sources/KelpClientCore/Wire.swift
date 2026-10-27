@@ -1,9 +1,10 @@
 import Foundation
 
 public enum ClientError: Error, LocalizedError, Equatable {
-    case invalidPairing, invalidFrame, invalidState, disconnected, queueFull, timeout, tlsRejected, protocolError
+    case incompatibleVersion, invalidPairing, invalidFrame, invalidState, disconnected, queueFull, timeout, tlsRejected, protocolError
     public var errorDescription: String? {
         switch self {
+        case .incompatibleVersion: return "Update Kelp on your Mac and export new pairing information to use instance control."
         case .invalidPairing: return "The pairing information is invalid."
         case .invalidFrame: return "The host sent an invalid frame."
         case .invalidState: return "The host sent an invalid terminal state."
@@ -30,7 +31,8 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible {
     }
     public func validate() throws {
         let hex = CharacterSet(charactersIn: "0123456789abcdef")
-        guard version == 1, port != 0, !host.isEmpty, host.utf8.count <= 253,
+        guard version == 2 else { throw ClientError.incompatibleVersion }
+        guard port != 0, !host.isEmpty, host.utf8.count <= 253,
               !host.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
               [fingerprint, token].allSatisfy({ $0.utf8.count == 64 && $0.unicodeScalars.allSatisfy(hex.contains) }) else { throw ClientError.invalidPairing }
     }
@@ -60,6 +62,15 @@ public struct TerminalInfo: Codable, Identifiable, Equatable {
     public let device: String?
     public let connected: Bool
     public let exited: Bool
+}
+
+/// Instance-wide ownership; `mine` is scoped to this authenticated connection.
+public struct HostControl: Codable, Equatable {
+    public let owner: String
+    public let device: String?
+    public let connected: Bool
+    public let mine: Bool
+    public static let local = HostControl(owner: "local", device: nil, connected: true, mine: false)
 }
 
 public struct Glyph: Codable, Equatable {
@@ -140,25 +151,25 @@ public struct ClientRequest: Encodable {
 
 public enum ServerMessage {
     case welcome(id: UInt64, version: Int, epoch: String)
-    case catalog(id: UInt64, terminals: [TerminalInfo])
+    case catalog(id: UInt64, terminals: [TerminalInfo], control: HostControl)
     case watching(id: UInt64, view: UInt64)
-    case control(id: UInt64, terminal: UInt64, lease: UInt64)
+    case control(id: UInt64, lease: UInt64)
     case ack(id: UInt64, status: String, written: Int)
     case failure(id: UInt64?, code: String, message: String)
     case state(TerminalState)
     public static func decode(_ data: Data) throws -> Self {
         struct Envelope: Decodable {
             var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?
-            var terminals: [TerminalInfo]?; var view: UInt64?; var terminal: UInt64?; var lease: UInt64?
+            var control: HostControl?; var terminals: [TerminalInfo]?; var view: UInt64?; var terminal: UInt64?; var lease: UInt64?
             var status: String?; var written: Int?; var code: String?; var message: String?
         }
         let decoder = JSONDecoder()
         let e = try decoder.decode(Envelope.self, from: data)
         switch e.type {
         case "welcome": guard let id = e.id, let version = e.version, let epoch = e.host_epoch, epoch.utf8.count <= 128 else { throw ClientError.protocolError }; return .welcome(id: id, version: version, epoch: epoch)
-        case "catalog": guard let id = e.id, let terminals = e.terminals, terminals.count <= 4096 else { throw ClientError.protocolError }; return .catalog(id: id, terminals: terminals)
+        case "catalog": guard let id = e.id, let terminals = e.terminals, let control = e.control, ["local", "remote", "unowned"].contains(control.owner), terminals.count <= 4096 else { throw ClientError.protocolError }; return .catalog(id: id, terminals: terminals, control: control)
         case "watching": guard let id = e.id, let view = e.view else { throw ClientError.protocolError }; return .watching(id: id, view: view)
-        case "control": guard let id = e.id, let terminal = e.terminal, let lease = e.lease else { throw ClientError.protocolError }; return .control(id: id, terminal: terminal, lease: lease)
+        case "control": guard let id = e.id, let lease = e.lease else { throw ClientError.protocolError }; return .control(id: id, lease: lease)
         case "ack": guard let id = e.id, let status = e.status else { throw ClientError.protocolError }; return .ack(id: id, status: status, written: e.written ?? 0)
         case "error": return .failure(id: e.id, code: e.code ?? "error", message: e.message ?? "The host rejected the request.")
         case "state": let state = try decoder.decode(TerminalState.self, from: data); try state.validate(); return .state(state)
