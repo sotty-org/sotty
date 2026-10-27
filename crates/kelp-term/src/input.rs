@@ -103,10 +103,16 @@ impl InputAuthority {
 
     /// 远程租约的真实截止时间；本地为 None。未到期时可同代续期。
     /// 到期一经观察就永久取消该代；延长 deadline 不复活它，重新授予必须先 revoke()。
-    pub fn set_deadline(&self, deadline: Option<Instant>) {
+    /// 返回 false 表示该代已经到期（包括传入的截止时间已过），调用方不得报告续期成功。
+    pub fn set_deadline(&self, deadline: Option<Instant>) -> bool {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.expire();
+        if state.expired {
+            return false;
+        }
         state.deadline = deadline;
+        state.expire();
+        !state.expired
     }
 
     pub fn permit(&self) -> InputPermit {
@@ -555,5 +561,32 @@ mod deadline_tests {
                 .is_none()
         );
         assert_eq!(operation.receipt().status(), InputStatus::Canceled);
+    }
+}
+
+#[cfg(test)]
+mod deadline_result_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn renewal_reports_failure_and_write_checks_expiry_without_a_setter_call() {
+        let authority = InputAuthority::new(8);
+        let future = Instant::now() + Duration::from_secs(60);
+        assert!(authority.set_deadline(Some(future)));
+        let operation = authority.permit().reserve(8, false).unwrap();
+        // 直接移动测试时钟边界，不调用 setter 的 expire；检验真正写入前的检查。
+        authority.0.lock().unwrap().deadline = Some(Instant::now() - Duration::from_secs(1));
+        assert!(
+            operation
+                .run(|_| panic!("write after lease expiry"))
+                .is_none()
+        );
+        assert_eq!(operation.receipt().status(), InputStatus::Canceled);
+        assert!(!authority.set_deadline(Some(future)));
+        assert!(!authority.set_deadline(None));
+        authority.revoke();
+        assert!(authority.set_deadline(None));
+        assert!(!authority.set_deadline(Some(Instant::now() - Duration::from_secs(1))));
     }
 }
