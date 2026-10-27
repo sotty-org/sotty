@@ -269,6 +269,33 @@ fn drawing_at_the_bottom_never_unpacks() {
     assert_eq!(b.unpacked_pages(), 0);
 }
 
+/// `memory_stats().accounted` 是按上限记的账：压了、解开了都不变，两个终端一样，不超过上限；内核账目
+/// （`total()`）压了以后变小。memsoak 拿它判 scrollback 写满了没有。
+#[test]
+fn accounted_bytes_ignore_packing() {
+    let limit = 8 << 20;
+    let (mut a, mut b) = pair(80, 24, limit);
+    let mut g = Gen(5);
+    for i in 0..30_000 {
+        let line = g.line(i);
+        a.advance(line.as_bytes(), Instant::now());
+        b.advance(line.as_bytes(), Instant::now());
+    }
+    let (sa, sb) = (a.memory_stats(), b.memory_stats());
+    assert!(sb.packed_pages > 2);
+    assert_eq!(sb.accounted, sa.accounted, "压了改了账");
+    assert!(
+        sa.accounted <= limit && sa.accounted > limit * 9 / 10,
+        "{}",
+        sa.accounted
+    );
+    assert!(sb.total() < sa.total(), "压了以后内核账目没有变小");
+    b.scroll_viewport(ViewportScroll::Top);
+    b.snapshot(&mut RenderSnapshot::default());
+    assert!(b.unpacked_pages() > 0);
+    assert_eq!(b.memory_stats().accounted, sa.accounted, "解开改了账");
+}
+
 /// `compress_step` 不改活动计数（不然空闲计时被压缩自己一直往后推）；换页、视口移动、解开页都改。
 #[test]
 fn compress_step_leaves_activity_alone() {

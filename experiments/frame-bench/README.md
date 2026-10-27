@@ -17,4 +17,5 @@
 - **核对开关真的生效了。** 那一次 `-KelpDisplayLink NO` 没关掉 display link：启动参数在 UserDefaults 里是字符串，当时的代码用 `as? Bool` 读，读不出来就落到默认的开。标成 runloop 的两遍其实也在跟 vsync，比较作废。现在两种画法都显式传开关（`-KelpDisplayLink YES`、`NO`），默认值变了也不影响；`run.sh` 每遍 Swift 跑完都会核对：display link 的帧带 `slack`，run loop 的不带；日志里有这一遍的 `frame-bench: frame latency N`（`KELP_BENCH_FRAME_LATENCY`，只有 frame-stats 构建读）。对不上就停，不再开下一个窗口。
 - 线程优先级：runs.txt 里每遍有两次 `ps -M`。【实测】这些窗口不在前台，但主线程是 46，接近前台 app。cat 段最忙的线程（约 87% CPU，【推断】是 PTY 线程）：2026-10-23 第一次（204b4897）记成 37，第二次（3817aab1）13 遍都是 31，winit 也是，差别的原因没查。看到 4 就是被节流了，报告里要写明。
 - 锁：`run.sh` 拿全机共用的 review-target 锁的两个槽（测量期间谁都不编译），写 pid 文件。第二次测量时还是只建目录、不写 pid，跑到一半锁被别的会话当成自己的删了，最后两遍开跑时负载升到 7.5 和 8.7。
+- **scrollback 的默认上限从 06fcfbe4 起是 50 MiB**（原来 10 MiB）；冷的历史页从 d23950c2 起在后台压缩。cat 段的数字跨这个提交不能直接比：两边都写满、都在修剪（【实测】2026-10-27，这份约 35 MB、92 万行的文件直接喂进 kelp-vt，80、160、400 列下 50 MiB 在前 0–2 MB 就满了），但常驻的页数和内存不一样。
 - 开始时 1 分钟 loadavg ≥ 4 的那一遍记作待定（kelp-f6 定）。前一遍 cat 段要占 1 个多核，后一遍开始时的 loadavg 里有一部分是测量自己留下的。

@@ -1,14 +1,20 @@
 //! L2 的判定（`docs/design/kelp-vt-memsoak.md` §4）：读 `examples/memsoak.rs` 写的 CSV，给结论。放在库里，
 //! 测试拿伪造的 CSV 试判据（复查员 ac7 的 14 种，review70；33 种，review71）。
 //!
-//! 只用压力正常的样本；内核账目第一次到 scrollback 上限（`--scrollback-mib`，要和跑的时候一样）的 95% 算
-//! 灌满，不用账目自己的最大值，不然账目一直涨时灌满的时刻也跟着往后挪。灌满以后先跳过 `WARMUP`，剩下的
+//! 只用压力正常的样本；scrollback 按上限记的账第一次到上限（`--scrollback-mib`，要和跑的时候一样）的 95%
+//! 算灌满（CSV 没有 `accounted` 这一列的旧文件看内核账目：不压缩时两个差不多，压缩时内核账目只有压着的
+//! 实际字节，到不了上限），不用账目自己的最大值，不然账目一直涨时灌满的时刻也跟着往后挪。灌满以后先跳过 `WARMUP`，剩下的
 //! 至少要有 `MIN_SPAN`，不够就作废。之后看三样：
 //! - 前后两半（`KERNEL_SLACK`、`FOOTPRINT_SLACK`）：抓后半段突然涨上去的；
 //! - 内核账目开头和结尾的峰值（`KERNEL_END_SLACK`）：均匀上涨的泄漏，两半的峰值只差一半的涨幅，开头和
 //!   结尾差得多；
 //! - footprint 的回归斜率（`FOOTPRINT_TREND`）：只抓得到很大的泄漏，footprint 被重排和 malloc 留着的
 //!   内存搅得上下几十 MB。
+//!
+//! 压缩的跑数（`memsoak --compress`，CSV 的 `repack_ms` 不空）：改列数以后历史整个常驻，压回去以前的样本
+//! 不用，内核账目扣掉压着的字节（随内容浮动，不被上限卡住）；另判没压回去的样本变多（`DROPPED_SLACK`、
+//! `DROPPED_GAIN`）和压回去变慢（`REPACK_SLACK`），不然压不回去的泄漏正好被筛掉；常驻的页过半判一直压不
+//! 了。内核那两项允许涨的字节按上限算：扣掉压着的以后只剩几页常驻，按它的比例判会被列数带着误判。
 
 /// 灌满以后跳过这么多秒再判。内核账目过了 95% 还要再涨一段才到平台（页满了才开始修剪），按录制的速率
 /// （C）是 3–5 分钟；不跳过时，C 截到 60 分钟、开头一段还在往上爬，判成 +20%（复查员 ac7）。footprint
@@ -34,6 +40,18 @@ pub const FOOTPRINT_SLACK: f64 = 1.25;
 /// ac7 的伪造数据（60 分钟）：灌满后线性涨 3% 时是 +1.7%。
 pub const KERNEL_END_SLACK: f64 = 1.01;
 const END_WINDOW: f64 = 0.1;
+
+/// 压缩的跑数（`memsoak --compress`）：后一半没压回去的样本的比例比前一半大到这么多倍、并且多了
+/// `DROPPED_GAIN` 以上，判不通过（页解开以后压不回去）。只按倍数判时，正常的跑数（约 9% 的样本没压
+/// 回去，每半段约 90 个样本）两半的个数各差几个就会超过 1.5 倍。
+pub const DROPPED_SLACK: f64 = 1.5;
+pub const DROPPED_GAIN: f64 = 0.15;
+
+/// 压缩的跑数：改列数以后压回去要的时间，后一半的最大值最多是前一半的这么多倍，并且不超过
+/// `REPACK_LIMIT_MS`。上限是空闲 250 ms 加上压满一遍的时间，留足余量；一直压不回去时 `repack_ms` 记的是
+/// 已经过了多久（改列数的间隔那么长），靠这一条判出不通过，不是作废。
+pub const REPACK_SLACK: f64 = 2.0;
+pub const REPACK_LIMIT_MS: f64 = 30_000.0;
 
 /// footprint 在跳过 `WARMUP` 以后的回归斜率，乘上这段时长、除以均值，最多是这么多。截断以后在 −21.5%
 /// 到 +12.3%（C）之间，门槛留到 30%。这一项只抓得到很大的泄漏：ac7 的伪造数据（60 分钟）线性涨 25%
@@ -74,6 +92,14 @@ struct Row {
     footprint: f64,
     kernel: f64,
     links: f64,
+    /// scrollback 按上限记的账；旧的 CSV 没有这一列，是 NaN。
+    accounted: f64,
+    /// 页数、其中压着的页数和压着的字节（MB）；旧的 CSV 没有后两列，是 NaN。
+    pages: f64,
+    packed_pages: f64,
+    packed: f64,
+    /// 上次取样以后改列数以后压回去要的最长时间（毫秒），没改过是 0；不压缩的跑数和旧的 CSV 是 NaN。
+    repack_ms: f64,
     pressure: i64,
     lag: bool,
 }
@@ -97,6 +123,11 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
                 footprint: f(1) / 1e6,
                 kernel: f(2) / 1e6,
                 links: f(5) / 1e6,
+                accounted: f(11) / 1e6,
+                pages: f(3),
+                packed_pages: f(12),
+                packed: f(13) / 1e6,
+                repack_ms: f(14),
                 pressure: f(7) as i64,
                 lag: f(10) - f(9) > 10.0,
             }
@@ -118,7 +149,14 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
         return Verdict::Invalid("no samples at normal memory pressure".into());
     }
     let limit = (scrollback_mib << 20) as f64 / 1e6;
-    let filled = |r: &Row| r.kernel >= 0.95 * limit;
+    let filled = |r: &Row| {
+        let held = if r.accounted.is_nan() {
+            r.kernel
+        } else {
+            r.accounted
+        };
+        held >= 0.95 * limit
+    };
     let Some(full) = valid.iter().find(|r| filled(r)).map(|r| r.t) else {
         return Verdict::Invalid(if rows.iter().any(filled) {
             format!("the scrollback filled up ({scrollback_mib} MiB) only under memory pressure")
@@ -156,6 +194,97 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
         return Verdict::Invalid(SPARSE.into());
     }
     let mid = (from + end) / 2.0;
+    let mut fails = Vec::new();
+    // 压缩的跑数：改列数以后历史整个是常驻的，压回去以前的样本内核账目是平时的好几倍，只用压回去以后的
+    // 样本判下面各项；没压回去的样本变多、压回去变慢，各自判。
+    let compressed = rows.iter().any(|r| !r.repack_ms.is_nan());
+    let judged: Vec<&Row> = if compressed {
+        // 压回去了：常驻的页（活动区和最新的一页）是整段里最少的那么多。刚写满一页、还没等到空闲去压的
+        // 样本多一页常驻（约 0.5 MB），也不用。
+        let resident = |r: &Row| r.pages - r.packed_pages;
+        let fewest = judged
+            .iter()
+            .map(|r| resident(r))
+            .fold(f64::INFINITY, f64::min);
+        let settled = |r: &Row| resident(r) <= fewest;
+        // 一直压不了：没有改列数的跑数（`--resize-every-min 0`）不记压回去的时间，上面的比例两半也一样，
+        // 只能看常驻的页。
+        let mut total: Vec<f64> = judged.iter().map(|r| r.pages).collect();
+        total.sort_by(f64::total_cmp);
+        let median = total[total.len() / 2];
+        if fewest * 2.0 > median {
+            fails.push(format!(
+                "at least {fewest:.0} of {median:.0} pages stayed unpacked in every sample"
+            ));
+        }
+        let halves = |keep: &dyn Fn(&Row) -> bool| {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for r in judged.iter().copied().filter(|r| keep(r)) {
+                if r.t < mid { a.push(r) } else { b.push(r) }
+            }
+            (a, b)
+        };
+        let (a, b) = halves(&|_| true);
+        let dropped =
+            |rs: &[&Row]| rs.iter().filter(|r| !settled(r)).count() as f64 / rs.len().max(1) as f64;
+        let (d1, d2) = (dropped(&a), dropped(&b));
+        report.push(format!(
+            "compressed run; samples not repacked yet {:5.1}% -> {:5.1}% (dropped below)",
+            d1 * 100.0,
+            d2 * 100.0
+        ));
+        if d2 > d1 * DROPPED_SLACK && d2 - d1 > DROPPED_GAIN {
+            fails.push(format!(
+                "samples not repacked yet went from {:.1}% to {:.1}% between the halves",
+                d1 * 100.0,
+                d2 * 100.0
+            ));
+        }
+        let (r1, r2) = halves(&|r| r.repack_ms > 0.0);
+        let repack = |rs: &[&Row]| {
+            let mut v: Vec<f64> = rs.iter().map(|r| r.repack_ms).collect();
+            v.sort_by(f64::total_cmp);
+            (
+                v.get(v.len() / 2).copied().unwrap_or(0.0),
+                v.last().copied().unwrap_or(0.0),
+            )
+        };
+        let ((p1, m1), (p2, m2)) = (repack(&r1), repack(&r2));
+        report.push(format!(
+            "repacked after a resize, p50 / max      {p1:5.0} / {m1:5.0} -> {p2:5.0} / {m2:5.0} ms \
+             ({} and {} samples with a resize)",
+            r1.len(),
+            r2.len()
+        ));
+        if (!r1.is_empty() && m2 > m1 * REPACK_SLACK) || m2 > REPACK_LIMIT_MS {
+            fails.push(format!(
+                "repacking after a resize took up to {m2:.0} ms in the second half, {m1:.0} ms in the first"
+            ));
+        }
+        let (s1, s2) = halves(&settled);
+        let ratio = |rs: &[&Row]| {
+            let mut v: Vec<f64> = rs.iter().map(|r| r.packed / r.accounted).collect();
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        report.push(format!(
+            "packed / accounted, median (not judged) {:7.3} -> {:7.3}",
+            ratio(&s1),
+            ratio(&s2)
+        ));
+        if (s1.len() + s2.len()) * 2 < judged.len() {
+            return if fails.is_empty() {
+                Verdict::Invalid(
+                    "more than half of the samples after the warm-up are not repacked yet".into(),
+                )
+            } else {
+                Verdict::Fail(fails)
+            };
+        }
+        judged.iter().copied().filter(|r| settled(r)).collect()
+    } else {
+        judged
+    };
     let within = |from: f64, to: f64| -> Vec<&Row> {
         judged
             .iter()
@@ -172,8 +301,16 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
             .copied()
             .unwrap_or(0.0)
     };
-    let pages = |r: &Row| r.kernel - r.links;
+    // 压着的字节随内容和列数浮动（满账时约 ±15%），不像常驻的页那样被上限卡住，单独打出来（上面的
+    // packed / accounted），这里扣掉。
+    let pages = |r: &Row| r.kernel - r.links - if r.packed.is_nan() { 0.0 } else { r.packed };
     let (k1, k2) = (peak(&first, pages), peak(&second, pages));
+    // 下面两项允许涨的字节：按比例乘上基数。压缩的跑数扣掉压着的字节以后只剩几页常驻，这几页的大小随列数
+    // 变（每分钟改一次列数的跑数里差 0.06 MB，约 4%），按它的比例判会误判；基数用上限，和不压的跑数一样
+    // 涨这么多字节才算。
+    let grew = |from: f64, to: f64, slack: f64| {
+        to - from > (slack - 1.0) * if compressed { limit } else { from }
+    };
     let (l1, l2) = (peak(&first, |r| r.links), peak(&second, |r| r.links));
     let fp95 = |rs: &[&Row]| quantile(rs, 0.95, |r| r.footprint);
     let (f1, f2) = (fp95(&first), fp95(&second));
@@ -188,7 +325,12 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
         second.len()
     ));
     report.push(format!(
-        "kernel peak, without the hyperlink table  {k1:7.2} -> {k2:7.2} MB"
+        "kernel peak, without the hyperlink table  {k1:7.2} -> {k2:7.2} MB{}",
+        if compressed {
+            " (and packed pages)"
+        } else {
+            ""
+        }
     ));
     report.push(format!(
         "hyperlink table peak (judged by L1)       {l1:7.2} -> {l2:7.2} MB"
@@ -226,16 +368,17 @@ pub fn analyze(csv: &str, scrollback_mib: usize, report: &mut Vec<String>) -> Ve
         trend * 100.0,
         span / 60.0
     ));
-    let mut fails = Vec::new();
-    if k2 > k1 * KERNEL_SLACK {
+    if grew(k1, k2, KERNEL_SLACK) {
         fails.push(format!(
-            "kernel peak grew {:.1}% between the halves",
+            "kernel peak grew {:.2} MB ({:.1}%) between the halves",
+            k2 - k1,
             (k2 / k1 - 1.0) * 100.0
         ));
     }
-    if e2 > e1 * KERNEL_END_SLACK {
+    if grew(e1, e2, KERNEL_END_SLACK) {
         fails.push(format!(
-            "kernel peak grew {:.1}% from the start to the end",
+            "kernel peak grew {:.2} MB ({:.1}%) from the start to the end",
+            e2 - e1,
             (e2 / e1 - 1.0) * 100.0
         ));
     }
@@ -277,6 +420,35 @@ mod tests {
         /// 按分钟改页的值（在泄漏之后）。
         pages: fn(f64, f64) -> f64,
         footprint: fn(f64, f64) -> f64,
+        /// 有的话 CSV 多一列 `accounted`：灌满以后是这么多 MB，灌的时候线性涨（`--compress` 时内核账目
+        /// 只有压着的实际字节，比它小得多）。
+        accounted: Option<f64>,
+        /// 有的话是 `--compress` 的跑数，CSV 再多三列；要和 `accounted` 一起给。
+        packed: Option<Packed>,
+    }
+
+    /// `--compress` 的跑数：页（`kern`、`pages`）都是压着的，另有 `resident` MB 常驻。
+    #[derive(Clone, Copy)]
+    struct Packed {
+        /// 第 `i` 个样本（第 `m` 分钟）是不是还没压回去：内核账目是整份 `accounted` 加常驻的，压着的页是 0。
+        unpacked: fn(f64, u64) -> bool,
+        /// 每分钟改一次列数，压回去要多少毫秒。
+        repack_ms: fn(f64) -> f64,
+        resident: fn(f64) -> f64,
+        /// 刚写满一页、还没压：多一页（0.5 MB）常驻。
+        rollover: fn(f64, u64) -> bool,
+    }
+
+    impl Default for Packed {
+        /// 约 9% 的样本没压回去（真实跑数是 9.4%），1 秒压回去，常驻 1 MB。
+        fn default() -> Packed {
+            Packed {
+                unpacked: |_, i| i % 11 == 5,
+                repack_ms: |_| 1000.0,
+                resident: |_| 1.0,
+                rollover: |_, _| false,
+            }
+        }
     }
 
     impl Default for Fake {
@@ -293,6 +465,8 @@ mod tests {
                 lag: |_| 0,
                 pages: |_, p| p,
                 footprint: |_, f| f,
+                accounted: None,
+                packed: None,
             }
         }
     }
@@ -300,8 +474,13 @@ mod tests {
     impl Fake {
         fn csv(&self) -> String {
             let mut s = String::from(
-                "t_s,footprint,kernel_total,pages,pool_pages,links,load1,pressure,fed_bytes,ticks_done,ticks_due\n",
+                "t_s,footprint,kernel_total,pages,pool_pages,links,load1,pressure,fed_bytes,ticks_done,ticks_due",
             );
+            s += match (self.accounted, self.packed) {
+                (_, Some(_)) => ",accounted,packed_pages,packed,repack_ms\n",
+                (Some(_), None) => ",accounted\n",
+                (None, None) => "\n",
+            };
             for i in 0..=(self.minutes * 6.0) as u64 {
                 let t = i as f64 * 10.0;
                 let m = t / 60.0;
@@ -317,15 +496,38 @@ mod tests {
                 let (pg, f) = ((self.pages)(m, pg), (self.footprint)(m, f));
                 let l = (self.links)(m);
                 let due = (t * 10.0) as u64;
+                let acc = self.accounted.unwrap_or(0.0) * (m / self.fill_min).min(1.0);
+                // 压缩的跑数：常驻的，压着的页数、字节；没压回去时压着的是 0、页全常驻。
+                // 压缩的跑数：103 页，压回去时 3 页常驻。
+                let packed = self.packed.map(|p| {
+                    let r = (p.resident)(m);
+                    if (p.unpacked)(m, i) {
+                        (acc + r, 0, 0.0)
+                    } else if (p.rollover)(m, i) {
+                        (pg + r + 0.5, 99, pg)
+                    } else {
+                        (pg + r, 100, pg)
+                    }
+                });
+                let kernel = packed.map_or(pg, |(k, _, _)| k);
                 s += &format!(
-                    "{t:.1},{},{},10,1,{},2.0,{},{},{},{due}\n",
+                    "{t:.1},{},{},{},1,{},2.0,{},{},{},{due}",
                     (f * 1e6) as u64,
-                    ((pg + l) * 1e6) as u64,
+                    ((kernel + l) * 1e6) as u64,
+                    if packed.is_some() { 103 } else { 10 },
                     (l * 1e6) as u64,
                     (self.pressure)(m),
                     (t * 30000.0) as u64,
                     due - (self.lag)(m),
                 );
+                if self.accounted.is_some() {
+                    s += &format!(",{}", (acc * 1e6) as u64);
+                }
+                if let (Some(p), Some((_, n, bytes))) = (self.packed, packed) {
+                    let ms = if i % 6 == 0 { (p.repack_ms)(m) } else { 0.0 };
+                    s += &format!(",{n},{},{ms}", (bytes * 1e6) as u64);
+                }
+                s += "\n";
             }
             s
         }
@@ -402,6 +604,160 @@ mod tests {
         assert_eq!(spikes.verdict(), Verdict::Pass);
     }
 
+    /// `--compress`：内核账目只有压着的实际字节（这里 4 MB，到不了 10 MiB 的 95%），灌满看 `accounted`。
+    /// `--compress`：改列数以后约 9% 的样本还没压回去，内核账目是平时的几倍；压着的字节随内容和列数
+    /// 浮动约 ±15%。只用压回去的样本、扣掉压着的字节以后是平的。
+    #[test]
+    fn compressed_runs_judge_repacked_samples() {
+        let run = Fake {
+            kern: 4.0,
+            accounted: Some(10.5),
+            // 没压回去的样本是随机落的：真实跑数里头一段一个都没有，最后一段有（全部样本的头尾峰值是
+            // 8.30 -> 53.96 MB）。
+            // 刚写满一页的样本也一样（真实跑数里约 2%），这里只落在后面一段。
+            packed: Some(Packed {
+                unpacked: |m, i| m >= 33.0 && i % 11 == 5,
+                rollover: |m, i| m >= 50.0 && i % 13 == 7,
+                ..Packed::default()
+            }),
+            // 真实跑数里只用压回去的样本，两半是 8.30 -> 8.58 MB（+3.4%）。
+            pages: |m, p| p * if m >= 45.0 { 1.08 } else { 1.0 },
+            ..Fake::default()
+        };
+        assert_eq!(run.verdict(), Verdict::Pass);
+    }
+
+    /// 页解开以后压不回去：只用压回去的样本的话正好被筛掉，要靠没压回去的样本变多、压回去变慢判出来。
+    #[test]
+    fn compressed_runs_that_stop_repacking_fail() {
+        let compressed = |packed| Fake {
+            kern: 4.0,
+            accounted: Some(10.5),
+            packed: Some(packed),
+            ..Fake::default()
+        };
+        // 第 45 分钟以后一直压不回去。
+        let stuck = compressed(Packed {
+            unpacked: |m, i| m >= 45.0 || i % 11 == 5,
+            ..Packed::default()
+        });
+        assert!(
+            fails(&stuck.verdict(), "not repacked"),
+            "{:?}",
+            stuck.verdict()
+        );
+        // 压回去越来越慢，样本还没多起来。
+        let slow = compressed(Packed {
+            repack_ms: |m| if m >= 45.0 { 2500.0 } else { 1000.0 },
+            ..Packed::default()
+        });
+        assert!(fails(&slow.verdict(), "repacking"), "{:?}", slow.verdict());
+        // 正常的抖动：没压回去的样本两半差几个、压回去的时间差一点，不算。
+        let noisy = compressed(Packed {
+            unpacked: |m, i| i % if m >= 45.0 { 7 } else { 12 } == 5,
+            repack_ms: |m| if m >= 45.0 { 1800.0 } else { 1000.0 },
+            ..Packed::default()
+        });
+        assert_eq!(noisy.verdict(), Verdict::Pass);
+        // 从头到尾一直压不回去：没有压回去的样本、没压回去的比例两半一样，靠压回去的时间判（每分钟改一次
+        // 列数，记的是上一次改了以后过了多久）。
+        let never = compressed(Packed {
+            unpacked: |_, _| true,
+            repack_ms: |_| 60_000.0,
+            ..Packed::default()
+        });
+        assert!(
+            fails(&never.verdict(), "repacking"),
+            "{:?}",
+            never.verdict()
+        );
+        // 压回去的时间正常、只是样本不够（大半没压回去）：作废。
+        let sparse = compressed(Packed {
+            unpacked: |_, i| i % 3 != 0,
+            ..Packed::default()
+        });
+        assert!(
+            matches!(sparse.verdict(), Verdict::Invalid(_)),
+            "{:?}",
+            sparse.verdict()
+        );
+        // 没有改列数（不记压回去的时间），也一直压不了。
+        let unpacked = compressed(Packed {
+            unpacked: |_, _| true,
+            repack_ms: |_| 0.0,
+            ..Packed::default()
+        });
+        assert!(
+            fails(&unpacked.verdict(), "stayed unpacked"),
+            "{:?}",
+            unpacked.verdict()
+        );
+        // 常驻的部分在漏（扣掉压着的字节以后涨 0.5 MB，上限 10 MiB 的 2% 是 0.21 MB）。
+        let leak = compressed(Packed {
+            resident: |m| 1.0 + 0.5 * ((m - 10.0) / 50.0).max(0.0),
+            ..Packed::default()
+        });
+        assert!(
+            fails(&leak.verdict(), "kernel peak"),
+            "{:?}",
+            leak.verdict()
+        );
+    }
+
+    /// 常驻的几页随列数变大变小：真实跑数里最后一段正好比开头一段宽，扣掉压着的字节以后的峰值是
+    /// 1.58 -> 1.60 MB（+1.0%）。按上限算涨了 0.02 MB，不算。
+    #[test]
+    fn compressed_runs_allow_resident_pages_to_change_with_the_width() {
+        let run = Fake {
+            kern: 4.0,
+            accounted: Some(10.5),
+            packed: Some(Packed {
+                resident: |m| if m >= 55.0 { 1.04 } else { 1.0 },
+                ..Packed::default()
+            }),
+            ..Fake::default()
+        };
+        assert_eq!(run.verdict(), Verdict::Pass);
+    }
+
+    #[test]
+    fn compressed_runs_fill_by_the_accounted_bytes() {
+        let packed = Fake {
+            kern: 4.0,
+            accounted: Some(10.5),
+            ..Fake::default()
+        };
+        assert_eq!(packed.verdict(), Verdict::Pass);
+        let v = Fake {
+            kern: 4.0,
+            ..Fake::default()
+        }
+        .verdict();
+        assert!(
+            matches!(v, Verdict::Invalid(ref w) if w.contains("never filled")),
+            "{v}"
+        );
+        let v = Fake {
+            kern: 12.0,
+            accounted: Some(9.0),
+            ..Fake::default()
+        }
+        .verdict();
+        assert!(
+            matches!(v, Verdict::Invalid(ref w) if w.contains("never filled")),
+            "有 accounted 这一列时不看内核账目：{v}"
+        );
+        // 泄漏照样看内核账目抓。
+        let v = Fake {
+            kern: 4.0,
+            accounted: Some(10.5),
+            k_leak: 0.05,
+            ..Fake::default()
+        }
+        .verdict();
+        assert!(matches!(v, Verdict::Fail(_)), "{v}");
+    }
+
     /// 均匀上涨的泄漏：两半的峰值只差一半的涨幅，靠头尾和斜率抓。footprint 的门槛是按正常跑数的噪声定的，
     /// 60 分钟里要涨 70% 以上才抓得到；80% 时斜率是 +33%，斜率算小一半就抓不到了。
     #[test]
@@ -444,7 +800,10 @@ mod tests {
             ..Fake::default()
         }
         .verdict();
-        assert!(fails(&v, "kernel peak grew 5.0% between the halves"), "{v}");
+        assert!(
+            fails(&v, "kernel peak grew 0.60 MB (5.0%) between the halves"),
+            "{v}"
+        );
         let v = Fake {
             footprint: |m, f| if m >= 50.0 { f * 1.4 } else { f },
             ..Fake::default()
