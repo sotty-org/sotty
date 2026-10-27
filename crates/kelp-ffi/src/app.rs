@@ -236,9 +236,7 @@ impl App {
     pub fn config_event(&self, json: &str) -> Option<String> {
         let effect = {
             let mut settings = self.settings.borrow_mut();
-            let Some(window) = settings.as_mut() else {
-                return None;
-            };
+            let window = settings.as_mut()?;
             window.handle(json, std::time::SystemTime::now())
         };
         match effect {
