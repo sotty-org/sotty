@@ -2,6 +2,7 @@
 //!
 //! 内核本身（kelp-vt）不在这里；它实现 `kelp_core::TerminalCore`，经 [`io::PtyHandler`] 接入。
 
+pub mod input;
 pub mod io;
 #[cfg(feature = "lock-stats")]
 pub mod lock_stats;
