@@ -175,6 +175,7 @@ public final class TerminalPainter {
             return true
         }
         if let (left, right, up, down) = Self.connections[n] {
+            context.setShouldAntialias(false)
             context.setLineWidth(n == 0x2501 || n == 0x2503 ? 1.4 : 0.75)
             context.setLineCap(.square)
             let middle = CGPoint(x: box.midX, y: box.midY)

@@ -72,6 +72,14 @@ final class TerminalDrawingTests: XCTestCase {
                 XCTAssertEqual(Array(UnsafeBufferPointer(start: bytes + offset, count: 3)), [37, 41, 50])
             }
         }
+        // The horizontal border spans many fractional-width cells without light seams.
+        let borderY = Int((m.inset + 9.5 * m.cellHeight) * CGFloat(scale))
+        let left = Int(ceil((m.inset + m.cellWidth) * CGFloat(scale)))
+        let right = Int(floor((m.inset + 33 * m.cellWidth) * CGFloat(scale)))
+        for x in left..<right {
+            let offset = (borderY * w * scale + x) * 4
+            XCTAssertEqual(Array(UnsafeBufferPointer(start: bytes + offset, count: 3)), [214, 218, 226])
+        }
         let image = try XCTUnwrap(context.makeImage())
         if let path = ProcessInfo.processInfo.environment["KELP_RENDER_FIXTURE"] {
             let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil))
