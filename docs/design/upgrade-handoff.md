@@ -1,6 +1,6 @@
 # 升级时 shell 不断：设计
 
-> kelp-e2 · 2026-10-27 · 状态：D1–D6、D8、D10、D11 已定（§0），D7 等手动核对，D9 等示意页。只有文档，还没写代码。初稿 base main e9c86254，这一版 base main b06f889e。
+> kelp-e2 · 2026-10-27 · 状态：D1–D6、D8–D11 已定（§0），D7 等手动核对。只有文档，还没写代码。初稿 base main e9c86254，这一版 base main 01b46f6b。
 > 依据：原型 `docs/research/handoff-proto.md`（下文写"原型 §n"）。kelp-vt 状态的导出、导入和 kelp-term、appcore 的接口归 kelp-d9，他的方案全文在他的 scratchpad（`vt-export-plan.md`），本文第 4.3 节写的是我们对过的结果。
 >
 > 标注：【实测】原型或别的测量跑过；【读源码】看过代码（文件:行号，main e9c86254）；【推断】没验证；【待验证】要量或者要人在场；【d9 定】kelp-d9 能定的；【待定】要用户或 kelp-10 定。
@@ -24,7 +24,7 @@
 | # | 问题 | 定了什么 |
 |---|---|---|
 | D8 | 角落按钮什么时候显示 | 只在有新版本时显示。用户原话："装了新版，或者之后做了更新检查之后有新版本的时候才出现"。所以"有新版本"是一个状态，监视包和以后的更新检查都能设它（§2.5.1） |
-| D9 | 图标 | 等 kelp-9c 的示意页给用户看了再定 |
+| D9 | 图标 | a，顺时针的圆箭头（看过 kelp-9c 的对比页以后定，§2.5.2） |
 | D10 | 侧栏折叠时 | 不显示，只留菜单 |
 | D11 | 侧栏在右边时 | 右下角，跟着侧栏走 |
 
@@ -123,7 +123,7 @@
   - tooltip："Kelp 1.2 is installed. Restart to use it."（版本号是新包的 `CFBundleShortVersionString`）。以后更新检查那一行的文案到时再定；
   - 无障碍的 label 是 "Restart Kelp"，help 和 tooltip 一样。
 
-#### 2.5.2 图标（D9，等示意页）
+#### 2.5.2 图标（D9，已定）
 
 不用 sparkles。候选都是线条图标，和现有的加号、侧栏开关一个粗细，画在 kelp-render 里（`Icon` 加一项，和喇叭、文件夹一样用 SDF 画，颜色由调用方给【9c 定】）。kelp-9c 开工时先出一张示意页，经 kelp-10 给用户看，和喇叭图标那次一样：
 
@@ -133,7 +133,10 @@
 | b. 圆圈里一个向上的箭头 | 细线圆圈，中间一个朝上的箭头 | 表示"升级"；按钮只在有新版本时出现（D8），出现就是"有新版本"。不用方框加箭头：那是 macOS 的"共享" |
 | c. 文字按钮 | 圆角的小胶囊，写 "Restart"（title-style，没有图标） | 最清楚，不用猜；但比图标宽（约 60 pt），窄窗口里先挤 tab |
 
-我建议 b（只在有新版本时出现，出现就是"有新版本"），kelp-9c 倾向 a。示意页里 a 和 b 都画出来，让用户看着选。
+用户看过 kelp-9c 的对比页（`kelp-board/restart-icon.html`，仓库外）以后选了 **a**（2026-10-27，kelp-10 转达）：
+
+- 形状：顺时针的圆弧，缺口在右上，箭头在顶端、朝右；
+- 颜色和侧栏开关一样：平时 `text_dim`，悬停时 `text`，再加 `tab_hover_bg` 的底色。
 
 #### 2.5.3 各种布局下放在哪（D10、D11，已定）
 
@@ -162,7 +165,7 @@
   - 拖动窗口的区域：tab 栏、侧栏头部、title strip 现在整条都在拖动区里，由 `tabbar::hit` 把按钮排除；角落照样排除，不然在按钮上按下会拖窗口。
 - **命中和 tooltip**（tabbar.rs，【9c 定】）：tab 栏横排时露出来的区域现在是 `bar.x + bar.w - PLUS_WIDTH - start`，再减掉角落的宽度；侧栏的露出区（`area`）再减掉 footer。`Hit` 加 `Corner(CornerItem)`，`CornerItem` 先只有 `Restart`，以后加 `Account`。`tooltip_at` 加上角落。点了发 `RESTART` 命令（和菜单项同一条，§8）。
 - **和拖 tab、分组不打架**（【事实，9c】）：tab 拖到侧栏边上的自动滚动（`tabdrag::edge_speed`）按露出区的两头算，指针在整条侧栏里都算数，在 footer 上就和在头部上一样按最快速度往下滚，不用单独处理。分组标题和落点都排在露出区里。要补的只有一处：拖着 tab 在 footer 上松手落到哪，【推断】照在头部上松手的逻辑，夹到最近的一格，实现时核对。
-- **画**（tabbar.rs 和 kelp-render）：`Icon` 加 D9 选的图标，悬停、按下的样子和侧栏开关一样。动 kelp-render 的 `ui/mod.rs`、`draw.rs`、`shader.wgsl` 之前先告诉 kelp-b1。
+- **画**（tabbar.rs 和 kelp-render）：`Icon` 加 `Restart`（D9 的圆箭头），悬停、按下的样子和侧栏开关一样。动 kelp-render 的 `ui/mod.rs`、`draw.rs`、`shader.wgsl` 之前先告诉 kelp-b1。
 - **重画**：chrome 是单独的一层。"装了新版本"的状态变了，要请求 chrome 那一层重画【推断，9c】。
 - **无障碍**（【9c 定】）：A2b 的 chrome 查询（macos-accessibility.md §7.2）把角落的按钮排在最后（上方布局时它在最右，footer 时在最下，和画的顺序一致），种类是 button，label "Restart Kelp"。新种类的编号由 kelp-d9 在 kelp.h 里定。Swift 只要认这个新种类。
 - **"装了新版本"的信号**：Swift 监视 `Bundle.main.bundleURL` 所在的目录（`DispatchSource` 的文件系统对象源，底下是 kqueue，空闲时不唤醒），变了以后等它稳定（安装时会先挪走旧包、再挪进新包，§2.4），读新包 `Info.plist` 的版本，和自己的不同就经 kelp.h 告诉 Rust（`kelp_app_set_installed_version`，§8）。Rust 记进"有新版本"的状态（§2.5.1），决定角落里显示不显示。
