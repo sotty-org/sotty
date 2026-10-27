@@ -170,6 +170,7 @@ pub struct Pane {
     /// 子进程。判断"有没有任务在跑"要知道这一点。
     login_wrapped: bool,
     size: GridSize,
+    pub(crate) control: crate::remote::Control,
     pub wakeup: WakeupGate,
     /// 每个 pane 一份可复用的快照，渲染端吸收完自己清 damage。和视图扩展共用
     /// （[`Pane::shared_snapshot`]）：Services 和无障碍读最近一次画出来的内容，不另外取快照，
@@ -312,6 +313,7 @@ impl Pane {
             child_pid,
             login_wrapped,
             size,
+            control: crate::remote::Control::new(size),
             wakeup,
             snapshot: Default::default(),
             snapshot_stamp: Rc::new(Cell::new(next_snapshot_stamp())),
@@ -573,9 +575,10 @@ impl Pane {
     /// ⌘K：交给内核清屏（`TerminalCore::clear_to_start`）。光标在提示符上时内核清掉了整个
     /// 屏幕，往 PTY 写一个 FF（0x0C），让 shell 重画提示符；别的情况不写。
     pub fn clear_to_start(&self) -> ClearOutcome {
+        if !self.control.local { return ClearOutcome::Ignored; }
         let outcome = self.core.lock().clear_to_start();
         if outcome == ClearOutcome::ClearedAtPrompt {
-            self.send(PtyMsg::Input(vec![0x0c].into()));
+            let _ = self.sender.guarded_input(vec![0x0c], &self.control.authority.permit());
         }
         outcome
     }
@@ -588,12 +591,59 @@ impl Pane {
     /// 尺寸先夹到内核支持的范围（`GridSize::clamped`），同一个值交给内核和 PTY。
     pub fn resize(&mut self, size: GridSize) {
         let size = size.clamped();
+        self.control.local_size = size;
+        if !self.control.local { return; }
         if size == self.size {
             return;
         }
         self.size = size;
         self.core.lock().resize(size);
         self.send(PtyMsg::Resize(pty_size(size)));
+    }
+
+    /// 非本地控制时桌面显示的说明。设备名在连接入口已清理。
+    pub fn control_label(&self) -> Option<String> {
+        use crate::remote::Owner;
+        match self.control.owner() {
+            Owner::Local => None,
+            Owner::Remote { device, connected: true } => Some(format!("Controlled by {device}")),
+            Owner::Remote { device, connected: false } => Some(format!("{device} disconnected")),
+            Owner::Unowned => Some("No device is controlling this terminal".into()),
+        }
+    }
+
+    pub(crate) fn remote_resize(&mut self, size: GridSize) -> Result<kelp_term::input::InputReceipt, crate::remote::Error> {
+        let receipt = self.sender.guarded_resize(size, &self.control.authority.permit())
+            .map_err(remote_input_error)?;
+        self.size = size;
+        Ok(receipt)
+    }
+
+    pub(crate) fn remote_input(&self, op: crate::remote::Operation<'_>) -> Result<kelp_term::input::InputReceipt, crate::remote::Error> {
+        use crate::remote::{Operation, Error, MAX_INPUT_BYTES};
+        let mut bytes = Vec::new();
+        {
+            let core = self.core.lock();
+            match op {
+                Operation::Key(key) => { core.encode_key(key, &mut bytes); }
+                Operation::Text(text) => { core.encode_text(text, &mut bytes); }
+                Operation::Paste(text) => core.encode_paste(text, &mut bytes),
+                Operation::Resize(_) => return Err(Error::InvalidInput),
+            }
+        }
+        if bytes.len() > MAX_INPUT_BYTES { return Err(Error::Limit); }
+        self.sender.guarded_input(bytes, &self.control.authority.permit()).map_err(remote_input_error)
+    }
+
+    pub(crate) fn restore_local_control(&mut self) {
+        self.control.authority.revoke();
+        self.control.remote = None;
+        self.control.authority = kelp_term::input::InputAuthority::new(usize::MAX);
+        self.control.local = true;
+        // 即使手机最后请求的尺寸恰好等于桌面，也必须更新：该远程 resize 可能刚被撤销。
+        self.size = self.control.local_size;
+        self.core.lock().resize(self.size);
+        self.send(PtyMsg::Resize(pty_size(self.size)));
     }
 
     /// 锁内把变化写进快照，放锁后由调用方交给渲染端。不管内核写没写，编号都换新的：只滚动
@@ -1103,10 +1153,11 @@ impl Pane {
     }
 
     fn encode(&self, f: impl FnOnce(&dyn TerminalCore, &mut Vec<u8>) -> bool) -> bool {
+        if !self.control.local { return false; }
         let mut out = Vec::new();
         let wrote = f(&**self.core.lock(), &mut out);
         if wrote && !out.is_empty() {
-            self.send(PtyMsg::Input(out.into()));
+            return self.sender.guarded_input(out, &self.control.authority.permit()).is_ok();
         }
         wrote
     }
@@ -1127,6 +1178,7 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        self.control.authority.revoke();
         // PTY 线程收到后会 drop Pty（发 SIGHUP、wait 子进程）然后退出，主线程不等它。
         let _ = self.sender.send(PtyMsg::Shutdown);
     }
@@ -4008,5 +4060,14 @@ mod tests {
         assert!(!gate.arm());
         assert!(gate.reset(), "more output while held");
         assert!(gate.arm());
+    }
+}
+
+fn remote_input_error(error: kelp_term::input::InputError) -> crate::remote::Error {
+    use kelp_term::input::InputError;
+    match error {
+        InputError::Revoked => crate::remote::Error::StaleLease,
+        InputError::Full => crate::remote::Error::Limit,
+        InputError::Closed => crate::remote::Error::Closed,
     }
 }

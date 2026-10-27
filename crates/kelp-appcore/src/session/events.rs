@@ -533,6 +533,7 @@ impl Session {
     /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
     /// 醒来的时间（None 是只等事件）。
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.remote_tick(now);
         #[cfg(feature = "frame-stats")]
         {
             self.stats.tick();

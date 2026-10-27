@@ -1,0 +1,199 @@
+//! Session 主线程上的远程入口。传输、认证、编码和快照比较均留在调用方锁外。
+use super::*;
+use crate::remote::{self, Connection, Error, Lease, Operation, RemoteControl, TerminalInfo};
+use kelp_core::{ViewRead, ViewRequest};
+use kelp_term::input::InputReceipt;
+
+impl Session {
+    /// 仅供已认证的进程内适配器；当前没有网络监听器。重连必须 open 新连接。
+    pub fn remote_open(&mut self, device: &str) -> Result<Connection, Error> {
+        if self.remote.connections.len() >= remote::MAX_CONNECTIONS { return Err(Error::Limit); }
+        // 不允许设备名控制终端/布局，长度也在收集前限住。
+        let name: String = device.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(64).collect();
+        let name = if name.trim().is_empty() { "Remote device".into() } else { name };
+        let id = Connection(remote::id());
+        self.remote.connections.insert(id, name);
+        Ok(id)
+    }
+
+    pub fn remote_catalog(&self, connection: Connection) -> Result<Vec<TerminalInfo>, Error> {
+        self.remote_connection(connection)?;
+        let mut out: Vec<_> = self.panes.iter().filter_map(|(id, pane)| {
+            Some(TerminalInfo { terminal: id, tab: self.panes.tab_of(id)?, title: pane.title.clone(),
+                cwd: pane.cwd(), size: pane.size(), owner: pane.control.owner(), exited: pane.exited.is_some() })
+        }).collect();
+        out.sort_by_key(|info| info.terminal);
+        Ok(out)
+    }
+
+    pub fn remote_watch(&mut self, connection: Connection, terminal: PaneId) -> Result<remote::View, Error> {
+        self.remote_connection(connection)?;
+        if self.panes.get(terminal).is_none() { return Err(Error::MissingTerminal); }
+        if self.remote.views.len() >= remote::MAX_VIEWS { return Err(Error::Limit); }
+        let view = remote::View(remote::id());
+        self.remote.views.insert(view, (connection, terminal));
+        Ok(view)
+    }
+
+    /// 每个 view 使用自己的输出缓冲；Held 时不可把旧输出当成新范围。关闭 view 后迟到调用失败。
+    pub fn remote_read(&self, connection: Connection, view: remote::View, request: ViewRequest,
+        out: &mut kelp_core::RenderSnapshot) -> Result<ViewRead, Error> {
+        let id = self.remote_view(connection, view)?;
+        let pane = self.panes.get(id).ok_or(Error::MissingTerminal)?;
+        pane.core().lock().read_view(request, out).ok_or(Error::Unsupported)
+    }
+
+    pub fn remote_unwatch(&mut self, connection: Connection, view: remote::View) -> Result<(), Error> {
+        let id = self.remote_view(connection, view)?;
+        self.remote.views.remove(&view);
+        if !self.remote.views.values().any(|&(c, p)| c == connection && p == id) {
+            if let Some(pane) = self.panes.get_mut(id)
+                && pane.control.remote.as_ref().is_some_and(|r| r.connection == connection) {
+                pane.control.unown();
+                self.control_changed(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// 主线程授予独占控制权；必须先 watch。获得租约后序号从 1 开始。
+    /// 返回的 resize receipt 表示初始手机尺寸的排队结果；输入无需等它完成即可继续提交。
+    pub fn remote_acquire(&mut self, connection: Connection, view: remote::View, size: GridSize,
+        now: Instant) -> Result<(Lease, InputReceipt), Error> {
+        self.remote_tick(now);
+        let id = self.remote_view(connection, view)?;
+        valid_size(size)?;
+        let device = self.remote.connections.get(&connection).ok_or(Error::MissingConnection)?.clone();
+        let pane = self.panes.get_mut(id).ok_or(Error::MissingTerminal)?;
+        if pane.exited.is_some() { return Err(Error::Closed); }
+        if pane.control.remote.is_some() { return Err(Error::Busy); }
+        // 核验后端能力，不通过普通 snapshot 消费桌面增量。
+        let mut probe = kelp_core::RenderSnapshot::default();
+        if pane.core().lock().read_view(ViewRequest { start: kelp_core::ViewStart::Live, rows: 1 }, &mut probe).is_none() {
+            return Err(Error::Unsupported);
+        }
+        pane.control.authority.revoke();
+        pane.control.authority = kelp_term::input::InputAuthority::new(64 * 1024);
+        pane.control.local = false;
+        let control = RemoteControl::new(connection, device, now);
+        let lease = control.lease;
+        pane.control.remote = Some(control);
+        let result = pane.remote_resize(size);
+        if result.is_err() { pane.control.unown(); }
+        self.control_changed(id);
+        result.map(|receipt| (lease, receipt))
+    }
+
+    pub fn remote_renew(&mut self, connection: Connection, terminal: PaneId, lease: Lease,
+        now: Instant) -> Result<(), Error> {
+        self.remote_tick(now);
+        self.remote_check(connection, terminal, lease)?;
+        self.panes.get_mut(terminal).unwrap().control.remote.as_mut().unwrap().deadline = now + remote::LEASE_TIME;
+        Ok(())
+    }
+
+    /// 相同 lease + seq 至多提交一次；缓存淘汰后返回 UnknownOutcome，不重放未知输入。
+    /// 合法的下一序号即使超限/无效也消耗，避免后续消息永久被卡住。
+    pub fn remote_operate(&mut self, connection: Connection, terminal: PaneId, lease: Lease,
+        seq: u64, operation: Operation<'_>, now: Instant) -> Result<InputReceipt, Error> {
+        self.remote_tick(now);
+        self.remote_check(connection, terminal, lease)?;
+        let pane = self.panes.get_mut(terminal).unwrap();
+        let control = pane.control.remote.as_ref().unwrap();
+        if seq <= control.sequence { return control.previous(seq); }
+        if control.sequence.checked_add(1) != Some(seq) { return Err(Error::OutOfOrder); }
+        let result = validate_operation(&operation).and_then(|()| match operation {
+            Operation::Resize(size) => pane.remote_resize(size),
+            input => pane.remote_input(input),
+        });
+        pane.control.remote.as_mut().unwrap().record(seq, result.clone());
+        result
+    }
+
+    pub fn remote_release(&mut self, connection: Connection, terminal: PaneId, lease: Lease,
+        now: Instant) -> Result<(), Error> {
+        self.remote_tick(now);
+        self.remote_check(connection, terminal, lease)?;
+        self.panes.get_mut(terminal).unwrap().control.unown();
+        self.control_changed(terminal);
+        Ok(())
+    }
+
+    /// 立即使此连接和其所有操作失效。终端仍保留原尺寸，租约到期才移除设备提示。
+    pub fn remote_disconnect(&mut self, connection: Connection) -> Result<(), Error> {
+        self.remote.connections.remove(&connection).ok_or(Error::MissingConnection)?;
+        self.remote.views.retain(|_, (c, _)| *c != connection);
+        let mut changed = Vec::new();
+        for (id, pane) in self.panes.iter_mut() {
+            if let Some(r) = pane.control.remote.as_mut().filter(|r| r.connection == connection) {
+                pane.control.authority.revoke();
+                r.connected = false;
+                changed.push(id);
+            }
+        }
+        for id in changed { self.control_changed(id); }
+        Ok(())
+    }
+
+    pub fn take_local_control(&mut self, terminal: PaneId) -> Result<(), Error> {
+        let pane = self.panes.get_mut(terminal).ok_or(Error::MissingTerminal)?;
+        if !pane.control.local {
+            pane.restore_local_control();
+            self.control_changed(terminal);
+        }
+        Ok(())
+    }
+
+    pub(super) fn remote_tick(&mut self, now: Instant) {
+        let mut changed = Vec::new();
+        for (id, pane) in self.panes.iter_mut() {
+            if pane.control.remote.as_ref().is_some_and(|r| now >= r.deadline || pane.exited.is_some()) {
+                pane.control.unown();
+                changed.push(id);
+            }
+        }
+        self.remote.views.retain(|_, (_, p)| self.panes.get(*p).is_some());
+        for id in changed { self.control_changed(id); }
+    }
+
+    pub(super) fn remote_deadline(&self) -> Option<Instant> {
+        self.panes.values().filter_map(|p| p.control.remote.as_ref().map(|r| r.deadline)).min()
+    }
+
+    fn remote_connection(&self, connection: Connection) -> Result<(), Error> {
+        self.remote.connections.contains_key(&connection).then_some(()).ok_or(Error::MissingConnection)
+    }
+    fn remote_view(&self, connection: Connection, view: remote::View) -> Result<PaneId, Error> {
+        self.remote_connection(connection)?;
+        self.remote.views.get(&view).filter(|(c, _)| *c == connection).map(|(_, p)| *p).ok_or(Error::MissingView)
+    }
+    fn remote_check(&self, connection: Connection, terminal: PaneId, lease: Lease) -> Result<(), Error> {
+        self.remote_connection(connection)?;
+        let pane = self.panes.get(terminal).ok_or(Error::MissingTerminal)?;
+        if pane.exited.is_some() { return Err(Error::Closed); }
+        pane.control.remote.as_ref().filter(|r| r.connection == connection && r.lease == lease && r.connected)
+            .map(|_| ()).ok_or(Error::StaleLease)
+    }
+}
+
+fn valid_size(size: GridSize) -> Result<(), Error> {
+    if size != size.clamped() || size.cell_width_px == 0 || size.cell_height_px == 0
+        || u32::from(size.cols) * u32::from(size.cell_width_px) > u32::from(u16::MAX)
+        || u32::from(size.rows) * u32::from(size.cell_height_px) > u32::from(u16::MAX) {
+        Err(Error::InvalidGeometry)
+    } else { Ok(()) }
+}
+
+fn validate_operation(operation: &Operation<'_>) -> Result<(), Error> {
+    let limit = remote::MAX_INPUT_BYTES;
+    match operation {
+        Operation::Resize(size) => valid_size(*size),
+        Operation::Text(s) | Operation::Paste(s) if s.len() > limit => Err(Error::Limit),
+        Operation::Key(k) => {
+            if k.text.as_ref().is_some_and(|s| s.len() > limit) {
+                Err(Error::Limit)
+            } else { Ok(()) }
+        }
+        _ => Ok(()),
+    }
+}

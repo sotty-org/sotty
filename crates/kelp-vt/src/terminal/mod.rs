@@ -1016,6 +1016,10 @@ impl TerminalCore for Terminal {
         st.events.push(TermEvent::Damage);
     }
 
+    fn read_view(&self, request: ViewRequest, out: &mut RenderSnapshot) -> Option<ViewRead> {
+        Some(Terminal::read_view(self, request, out))
+    }
+
     fn snapshot(&mut self, snap: &mut RenderSnapshot) {
         self.write_snapshot(snap);
     }

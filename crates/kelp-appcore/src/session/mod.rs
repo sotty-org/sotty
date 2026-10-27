@@ -867,6 +867,7 @@ enum OpaqueHold {
 }
 
 pub struct Session {
+    remote: crate::remote::Host,
     /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
     main_queue: MainQueue<MainMsg>,
     main_tx: MainSender<MainMsg>,
@@ -1165,6 +1166,7 @@ impl Session {
         #[cfg(all(unix, test))]
         let paste_store = paste::PasteStore::in_dir(test_root.path(), std::process::id());
         Self {
+            remote: Default::default(),
             main_tx: main_queue.sender(),
             main_queue,
             main_batch: Vec::new(),
@@ -2139,6 +2141,7 @@ mod menus;
 mod native_tabs;
 mod pointer;
 mod render;
+mod remote;
 mod restore;
 mod sidebar;
 mod tabs;

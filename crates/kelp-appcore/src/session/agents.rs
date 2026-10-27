@@ -106,6 +106,7 @@ impl Session {
             self.agent_wake_at,
             self.reload_debounce.due(),
             self.seed_expiry(),
+            self.remote_deadline(),
             #[cfg(feature = "frame-stats")]
             self.bench
                 .as_ref()
