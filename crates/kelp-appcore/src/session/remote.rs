@@ -151,7 +151,8 @@ impl Session {
         }
         pane.cancel_control_input();
         pane.control.authority.set_limit(64 * 1024);
-        pane.control
+        let valid = pane
+            .control
             .authority
             .set_deadline(Some(now + remote::LEASE_TIME));
         pane.control.local = false;
@@ -159,7 +160,11 @@ impl Session {
         let lease = control.lease;
         pane.control.remote = Some(control);
         self.remote.controlled.insert(id);
-        let result = pane.remote_resize(size);
+        let result = if valid {
+            pane.remote_resize(size)
+        } else {
+            Err(Error::StaleLease)
+        };
         if result.is_err() {
             pane.unown();
             self.remote.controlled.remove(&id);
@@ -179,8 +184,13 @@ impl Session {
         self.remote_check(connection, terminal, lease)?;
         let pane = self.panes.get_mut(terminal).unwrap();
         let deadline = now + remote::LEASE_TIME;
+        if !pane.control.authority.set_deadline(Some(deadline)) {
+            pane.unown();
+            self.remote.controlled.remove(&terminal);
+            self.control_changed(terminal);
+            return Err(Error::StaleLease);
+        }
         pane.control.remote.as_mut().unwrap().deadline = deadline;
-        pane.control.authority.set_deadline(Some(deadline));
         Ok(())
     }
 

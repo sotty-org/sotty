@@ -434,3 +434,24 @@ fn remote_keys_and_focus_do_not_carry_into_another_lease() {
         Err(Error::InvalidInput)
     ));
 }
+
+#[test]
+fn remote_renew_cannot_report_success_after_pty_observes_expiry() {
+    let (mut app, id) = host();
+    let now = Instant::now();
+    let c = app.remote_open("Phone").unwrap();
+    let v = app.remote_watch(c, id).unwrap();
+    let (lease, resize) = app.remote_acquire(c, v, phone(), now).unwrap();
+    written(&resize);
+    // 模拟主线程取now后等权限锁，PTY已观察到旧期限届满。
+    app.panes
+        .get(id)
+        .unwrap()
+        .control
+        .authority
+        .set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+    assert_eq!(app.remote_renew(c, id, lease, now), Err(Error::StaleLease));
+    assert_eq!(app.remote_catalog(c).unwrap()[0].owner, Owner::Unowned);
+    let (_, resize) = app.remote_acquire(c, v, phone(), Instant::now()).unwrap();
+    written(&resize);
+}
