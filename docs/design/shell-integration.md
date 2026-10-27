@@ -287,14 +287,14 @@
 - `shopt login_shell` 是 off，启动文件里按它分支的写法会走另一边（测试 `bash_login_shell_option_is_off` 钉住了这个行为）。
 - 退出：真的登录 bash 先读 `~/.bash_logout`，再跑 EXIT trap【实测，exit 和 Ctrl-D 都是，3.2 和 5.3 一样】。Kelp 在用户的文件读完以后装一个 EXIT trap：先读 `~/.bash_logout`，再跑用户文件里设的 EXIT trap。用户之后再设 EXIT trap，会把它盖掉，`~/.bash_logout` 就不读了。没有每个提示符都检查一次：那样每个提示符要多一次命令替换，3.2 上要 fork。
 - `$0` 是 `bash`，不是 `-bash`，按 `$0` 判断登录 shell 的写法会走另一边（`bash_dollar_zero_is_bash`）。
-- 关 tab（SIGHUP）时也读 `~/.bash_logout`。【实测】真的登录 bash 这时只跑 EXIT trap，不读它（3.2、5.3）。修不了：
-  - Kelp 自己接 SIGHUP 的话，bash 要等前台命令结束才跑 trap。【实测】关 master 以后前台的 `sleep 30` 没有收到 SIGHUP，6 秒后 bash 和它都还在。默认处理时【实测】bash 0.1 秒内就退出，【读文档】bash 手册说交互式 shell 退出前把 SIGHUP 转给所有作业。
-  - 【实测】bash 5.3 在 SIGHUP 的 trap 里恢复默认处理、再给自己发 SIGHUP 时，连 EXIT trap 都不跑。
-  - 【实测】EXIT trap 里的 `$?`、`$BASH_COMMAND`、5.3 的 `BASH_TRAPSIG`，挂断和正常退出时一样，分不出来。
-  - 【实测】bash 3.2 挂断时多半连 EXIT trap 都不跑，真的登录 shell 也一样：经 kelp-term 挂断，10 次里真的登录 shell 0 次、Kelp 1 次跑了。这时两边都不读 `~/.bash_logout`。测试是 `bash_reads_bash_logout_when_its_tab_closes`。
+- 关 tab（SIGHUP）时：【实测】真的登录 bash 只跑 EXIT trap，不读 `~/.bash_logout`（3.2、5.3）。Kelp 的 EXIT trap 本身看不出 shell 为什么退出（【实测】`$?`、`$BASH_COMMAND`、5.3 的 `BASH_TRAPSIG` 在挂断和正常退出时一样），所以先往 `/dev/tty` 写一个属性复位 `\e[m`：挂断以后终端写不进去，写不进去就不读 `~/.bash_logout`。这次写放在子 shell 里，因为 3.2 上写失败的字节会留在缓冲里，跟着下一次输出一起写出去。
+  - 已知差异：手动 `kill -HUP` 一个还连着终端的 shell 时，终端还能写，所以仍会读 `~/.bash_logout`【实测，3.2、5.3；真的登录 bash 不读】。
+  - 没有改用自己接 SIGHUP 的办法：【实测】bash 5.3 在 trap 里恢复默认处理、再给自己发 SIGHUP 时，连 EXIT trap 都不跑。另外接了以后 bash 要等前台命令结束才跑 trap：【实测】当时 kelp-term 关 master 只挂断会话首进程，前台的 `sleep 30`（默认处理 SIGHUP）收不到，6 秒后 bash 和它都还在；kelp-term 改成也给前台进程组发 SIGHUP 以后，这一条不再成立。
+  - 【实测】bash 3.2 挂断时多半连 EXIT trap 都不跑，真的登录 shell 也一样：经 kelp-term 挂断 10 次，真的登录 shell 0 次跑了、Kelp 1 次。测试是 `bash_skips_bash_logout_when_its_tab_closes`，它走 kelp-term 的 `Pty` drop；3.2 上它测不稳，所以 `bash_tty_check_after_hangup_leaves_nothing_behind` 另外在挂断的终端上直接跑那个条件，3.2 上换成 `{ …; }` 时它会失败。kelp-term 关 tab 的挂断方式改了以后要再跑一遍。
 - `logout` 在非登录 shell 里会报错，所以 Kelp 定义了一个 `logout` 函数，行为和 `exit` 一样；用户自己定义了 `logout` 函数或 alias 时不覆盖。
-- 用户的 DEBUG trap 不再为 PROMPT_COMMAND 里的命令跑：那些命令现在在 Kelp 的函数里执行，DEBUG trap 不进函数。启动时它还会为 Kelp 的两条命令各跑一次：读完用户的文件以后，取下它的那两条（`bash_users_debug_trap_skips_kelps_startup`）。放进函数里取不了：bash 在函数运行期间清掉 DEBUG trap，返回时再放回去。
+- 用户的 DEBUG trap 不再为 PROMPT_COMMAND 里的命令跑：那些命令现在在 Kelp 的函数里执行，DEBUG trap 不进函数。启动时它还会为 Kelp 的两条命令各跑一次：读完用户的文件以后，取下它的那两条（`bash_users_debug_trap_skips_kelps_startup`）。每个提示符它还会为 PROMPT_COMMAND 里的 `__kelp_prompt_cmd` 跑一次；用户自己没设 PROMPT_COMMAND 时，真的 bash 这时什么都不跑。放进函数里取不了：bash 在函数运行期间清掉 DEBUG trap，返回时再放回去。
 - 在提示符下往 PROMPT_COMMAND 追加命令，追加的那一轮标记会错一次：bash 已经拿着一份旧的 PROMPT_COMMAND，在 Kelp 之后自己再跑一遍加上的命令，DEBUG trap 把它当成用户的命令，多发一个 `133;C`，下一条命令就不发了。从下一个提示符起正常（`bash_prompt_command_added_at_a_prompt`）。
+- 在提示符下把 PROMPT_COMMAND 整个换掉（比如重新 source 一个直接给它赋值的 `.bashrc`）以后，`__kelp_prompt_cmd` 不再运行，提示符和命令的标记、OSC 7、标题都不发了，新开的 tab 才恢复。Kelp 没有别的地方能在每个提示符前跑代码。
 - 在提示符下退出（Ctrl-D、关 tab）时，bash 4 及以后会多发一个 `133;C` 和标题。bash 跑 trap 时不更新 `$BASH_COMMAND`，DEBUG trap 在 EXIT trap 之前也会跑，看到的是旧值。【实测】3.2 里旧值是 Kelp 在提示符前跑的最后一条命令（`__kelp_` 开头），`__kelp_debug` 跳过它，不多发；5.3 里是用户上一条命令，还没跑过命令时是 kelp.bash 的最后一条，分不出来。只实测了 3.2 和 5.3，4.x 和 5.0–5.2 按 5.3 算（`bash_end_of_input_at_a_prompt`）。【推断】这时 tab 马上就关了，影响不大。
 - 标题里的命令是 `$BASH_COMMAND`，也就是 alias 展开后的第一条简单命令（`ls | grep x` 显示 `ls`），不是整行。从 history 取整行，每条命令要多 fork 一次。
 - `KELP_BIN_DIR` 和 PATH 里已有的项按原样比较，zsh 那边会先规范化（`//`、`/.`）再比。

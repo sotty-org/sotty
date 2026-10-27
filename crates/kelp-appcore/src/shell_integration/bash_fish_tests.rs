@@ -617,12 +617,12 @@ fn bash_dollar_zero_is_bash() {
     }
 }
 
-/// 已知差异：关 tab（SIGHUP）时也读 `~/.bash_logout`，真的登录 bash 这时只跑 EXIT trap。挂断时
-/// 也不发命令标记：bash 3.2 往挂断的终端写不出去，写不出去的会留在缓冲里，跟着
-/// `~/.bash_logout` 的下一次输出写进它重定向到的文件。bash 3.2 挂断时多半什么都不跑，真的登录
-/// shell 也一样（经 kelp-term 挂断，10 次里 0 次跑了 EXIT trap），所以 3.2 两种结果都算对。
+/// 关 tab（SIGHUP）时和真的登录 bash 一样只跑 EXIT trap，不读 `~/.bash_logout`。挂断时也不发
+/// 命令标记：bash 3.2 往挂断的终端写不出去，写不出去的会留在缓冲里，跟着下一次输出写进它
+/// 重定向到的文件。bash 3.2 挂断时多半什么都不跑，真的登录 shell 也一样（经 kelp-term 挂断，
+/// 10 次里 0 次跑了 EXIT trap），所以 3.2 两种结果都算对。
 #[test]
-fn bash_reads_bash_logout_when_its_tab_closes() {
+fn bash_skips_bash_logout_when_its_tab_closes() {
     for bash in bashes() {
         let home = Home::new();
         home.write(
@@ -635,22 +635,60 @@ fn bash_reads_bash_logout_when_its_tab_closes() {
         if bash_version(&bash) < (4, 0) && log.is_empty() {
             continue;
         }
-        assert_eq!(log, ["logout", "exittrap"], "{bash:?}");
+        assert_eq!(log, ["exittrap"], "{bash:?}");
     }
 }
 
-/// 在提示符下按 Ctrl-D 退出：bash 3.2 不多发命令标记。已知差异：bash 5.3 会多发一个 133;C 和
-/// 标题，分不出 EXIT trap 和新命令（见 kelp.bash 的 `__kelp_debug`）。只实测过 3.2 和 5.3，这里
-/// 假定 4.0 起都和 5.3 一样。
+/// 挂断以后判断终端还能不能写：写不进去，也不留下字节。bash 3.2 往挂断的终端写失败时，字节留在
+/// 缓冲里，跟着下一次输出写出去，所以这次写要在子 shell 里。挂断的情况关 tab 的用例测不稳（3.2
+/// 多半不跑 EXIT trap），这里直接在挂断的终端上跑 kelp.bash 里的那个条件。
+#[test]
+fn bash_tty_check_after_hangup_leaves_nothing_behind() {
+    let rc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("shell-integration/bash/kelp.bash"),
+    )
+    .unwrap();
+    let line = rc.lines().find(|l| l.contains(">/dev/tty")).unwrap().trim();
+    let check = line
+        .strip_prefix("if ")
+        .and_then(|l| l.strip_suffix(" && [ -r ~/.bash_logout ]; then"))
+        .unwrap_or_else(|| panic!("{line}"));
+    for bash in bashes() {
+        let home = Home::new();
+        // 等 master 关掉再判断；SIGHUP 不理，好活到那时。
+        let script = format!(
+            "trap '' HUP; sleep 1; if {check}; then echo writable >> \"$HOME/log\"; fi; \
+             echo after >> \"$HOME/log\""
+        );
+        let vars = base_env(&home);
+        let argv = [
+            bash.to_str().unwrap().to_owned(),
+            "--norc".to_owned(),
+            "--noprofile".to_owned(),
+            "-c".to_owned(),
+            script,
+        ];
+        let pty = spawn(&home, &vars, &argv);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(pty);
+        assert_eq!(home.log(), ["after"], "{bash:?}");
+    }
+}
+
+/// 在提示符下按 Ctrl-D 退出：读 `~/.bash_logout`，bash 3.2 不多发命令标记。已知差异：bash 5.3
+/// 会多发一个 133;C 和标题，分不出 EXIT trap 和新命令（见 kelp.bash 的 `__kelp_debug`）。只实测
+/// 过 3.2 和 5.3，这里假定 4.0 起都和 5.3 一样。
 #[test]
 fn bash_end_of_input_at_a_prompt() {
     for bash in bashes() {
         let home = Home::new();
         home.write(".bash_profile", "PS1='> '");
+        home.write(".bash_logout", "echo logout >> \"$HOME/log\"");
         let extra = bash_version(&bash) >= (4, 0);
         let out = run_bash(&bash, &home, true, &[], &["\x04"]);
         let want: &[&str] = if extra { &["133;C"] } else { &[] };
         assert_eq!(command_marks(&out), want, "{bash:?}: at the first prompt");
+        assert_eq!(home.log(), ["logout"], "{bash:?}");
         let out = run_bash(&bash, &home, true, &[], &["true", "\x04"]);
         let want: &[&str] = if extra {
             &["133;C", "133;D;0", "133;C"]
@@ -731,7 +769,8 @@ fn bash_prompt_command_added_at_a_prompt() {
     }
 }
 
-/// PROMPT_COMMAND 是数组时追加一项（5.1 起 bash 每一项都跑），从下一个提示符起也由 Kelp 跑。
+/// PROMPT_COMMAND 是数组时追加一项（5.1 起 bash 每一项都跑），从下一个提示符起也由 Kelp 跑，
+/// 标记也对。第 0 项没变，所以要看全部的项才知道它改了。
 #[test]
 fn bash_prompt_command_element_added_at_a_prompt() {
     for bash in bashes() {
@@ -739,7 +778,7 @@ fn bash_prompt_command_element_added_at_a_prompt() {
             continue;
         }
         let home = Home::new();
-        run_bash(
+        let out = run_bash(
             &bash,
             &home,
             true,
@@ -751,6 +790,15 @@ fn bash_prompt_command_element_added_at_a_prompt() {
             ],
         );
         assert_eq!(home.log(), ["added:0", "added:1", "added:1"], "{bash:?}");
+        assert_eq!(
+            command_marks(&out),
+            [
+                "133;C", "133;D;0",
+                // 追加的那一轮：bash 自己跑加上的那一项
+                "133;C", "133;D;1", "133;C",
+            ],
+            "{bash:?}"
+        );
     }
 }
 

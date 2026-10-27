@@ -88,12 +88,15 @@ trap - DEBUG
 # Kelp: a login bash reads ~/.bash_logout when it exits (exit, logout, end of input) and then runs
 # the EXIT trap. Do the same with an EXIT trap that reads the file and then runs the trap the
 # user's files set, if any. An EXIT trap set later replaces this one, and ~/.bash_logout is then not
-# read.
+# read. A login bash killed by SIGHUP runs only the EXIT trap. The trap cannot see why the shell
+# ends, but after a hangup the terminal no longer takes writes: write an attribute reset to it
+# first and read ~/.bash_logout only if that works. The write runs in a subshell: in bash 3.2 a
+# failed write stays buffered and would come out with the next output.
 if [[ $__kelp_injection == 1 && -n $__kelp_login ]]; then
 	__kelp_user_exit_trap=$(__kelp_get_trap EXIT)
 	__kelp_logout() {
 		builtin local __kelp_status=$?
-		if [ -r ~/.bash_logout ]; then
+		if ( builtin printf '\e[m' >/dev/tty ) 2>/dev/null && [ -r ~/.bash_logout ]; then
 			. ~/.bash_logout
 		fi
 		__kelp_restore_status "$__kelp_status"
