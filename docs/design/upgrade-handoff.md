@@ -1,6 +1,6 @@
 # 升级时 shell 不断：设计
 
-> kelp-e2 · 2026-10-27 · 状态：D1–D6、D8–D11 已定（§0），D7 等手动核对。只有文档，还没写代码。初稿 base main e9c86254，这一版 base main e07cf68b。
+> kelp-e2 · 2026-10-27 · 状态：**2026-10-27 用户定暂停**，做到哪里、留下什么见 §12；角落按钮改成普通重启（§12.1）。D1–D6、D8–D11 已定（§0），D7 等手动核对。初稿 base main e9c86254，这一版 base main e07cf68b。
 > 依据：原型 `docs/research/handoff-proto.md`（下文写"原型 §n"）。kelp-vt 状态的导出、导入和 kelp-term、appcore 的接口归 kelp-d9，他的方案全文在他的 scratchpad（`vt-export-plan.md`），本文第 4.3 节写的是我们对过的结果。
 >
 > 标注：【实测】原型或别的测量跑过；【读源码】看过代码（文件:行号，main e9c86254）；【推断】没验证；【待验证】要量或者要人在场；【d9 定】kelp-d9 能定的；【待定】要用户或 kelp-10 定。
@@ -492,3 +492,42 @@
 - 窗口在别的 Space 上（§3.5）。
 - 两个同 bundle id 的实例的窗口恢复数据（§3.5）。
 - 权限归属（§7）。
+
+## 12. 暂停时的状态
+
+2026-10-27 用户定：原地更新（升级时 shell 不断）优先级不高，先停。W2、W3、W4 和 Rust 这边没做完的段都不做了。已经合进 main 的代码留着，接口（kelp.h ABI 28）不动。
+
+### 12.1 角落按钮
+
+用户同时定了：角落的重启按钮改成**普通重启**。按了以后走现有的退出确认，有任务在跑时弹框说会话会断；确认以后退出，再打开磁盘上的新包，窗口和 tab 照 S2 恢复。尽量用 kelp.h 里现有的 QUIT_RELAUNCH，不升 ABI。方案和分工 kelp-d9、kelp-e2 对过以后另开一支，不在这一节里写。
+
+### 12.2 Swift 外壳（kelp-e2）
+
+**已经在 main 上的**（都有单元测试，没接到交接流程上的标了"没接"）：
+
+- 监视安装的包（`InstalledBuild.swift`）：启动时取自己的 CDHash；包在 `/Applications` 或 `~/Applications` 下才监视；换了包等 1 s 稳定再比，结果经 `kelp_app_set_installed_version` 交给 Rust。已接上，装了新构建角落按钮就会出现。
+- 菜单：菜单 JSON 有 `restart` 键时在 Quit 上面加 "Restart Kelp"。Rust 现在不给这个键，所以看不到。
+- 角落按钮的无障碍（kind 5 RESTART，help 设成 accessibilityHelp）。
+- 窗口几何的编解码和摆放（`HandoffGeometry.swift`）：v=1 JSON；`placedFrame` 保证标题栏拖动区至少 40×1 pt 在某块屏幕上。没接。
+- 验签和启动新进程（`HandoffLaunch.swift`）：起之前深度验签；`HandoffLauncher` 用 `openApplication` 起新实例，带 `--kelp-handoff` 参数。没接。
+
+**留下没做的**（恢复时按 W2 → W3 → W4 的顺序做）：
+
+- W2 旧进程这一侧：
+  - 效果 LAUNCH、COLLECT、DONE 接到 `HandoffLauncher`、`kelp_app_handoff_send`、`kelp_app_handoff_exit`；QUIT_RELAUNCH 在 willTerminate 最后起新进程，最多等 5 s。
+  - 要退出的（ABANDONED、QUIT_RELAUNCH）一律放到下一轮 run loop，不在效果回调里直接 terminate：派发途中 `kelp_app_free` 会 abort。
+  - 窗口几何：
+    - 进全屏时记下当时是不是 zoom（`zoomedBeforeFullScreen`）。编码时全屏用它，不在全屏用 `isZoomed`：正常窗口进全屏后 `isZoomed` 可能也是 true。
+    - `normalFrame` 在不在全屏、没 zoom 时，于 `windowDidResize`、`windowDidMove`、`windowDidEndLiveResize` 里持续更新，live resize 期间跳过。这样系统平铺的"填满"、AppKit 恢复出来的 zoom 这些不经过 `windowShouldZoom` 的路也有正常 frame。
+    - zoom 动画防护：`windowShouldZoom` 里记下目标 frame、设 `zooming` 标志，frame 到了目标（误差 0.5 pt）或 1 s 后清掉，清掉前不更新 `normalFrame`。1 s 的调度用可替换的 timer。
+    - 启动时 AppKit 恢复出来就已经是 zoom 的窗口：`restoreFrame` 交 nil。
+    - `placedFrame` 的 `dragHeight` 传 tab 条或标题栏的实际高度，precondition 大于 0。
+  - 补测试：退出（`Runtime.shutdown`）以后换包，`setInstalledVersion` 不被调。现在这个漏了，只靠回调里的判空兜着。
+- W3 新进程这一侧：认 `--kelp-handoff` 参数放进 argv_json；交接启动时不接 AppKit 的窗口恢复、不开默认窗口，改调 accept；HANDOFF_WINDOWS 逐个建窗口、adopt、摆位置，最后 windows_ready；COMMITTED 时按原来的前后顺序显示，恢复 key、全屏、zoom、最小化，再 activate、start。
+- W4 连上来以后再验签（`verify_peer`，ABI 29，【d9 定】，见 §3.2）：Swift 用 audit token 取 guest，`SecCodeCheckValidity(guest, kSecCSStrictValidate, 同一条 requirement)`，再比 guest 的 CDHash 和起之前深度验过的包一致。另外补一个带嵌套代码的假包，测 `kSecCSCheckNestedCode`。
+
+**手动核对**：角落按钮改成普通重启以后，用户手动核对页 T 节（T0–T4）里按了没反应那几步要跟着改。交接本身的真窗口核对（全屏时的 `isZoomed`、平铺"填满"后升级、端到端、别的 Space 上的窗口、D7 的权限）等恢复以后再做。
+
+### 12.3 Rust（kelp-d9）
+
+（kelp-d9 补。）
