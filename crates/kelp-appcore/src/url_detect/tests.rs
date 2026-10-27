@@ -106,6 +106,7 @@ fn relative_paths_need_a_slash_and_a_boundary() {
     assert_eq!(paths("(.cache/a.png)"), [".cache/a.png"]);
     assert_eq!(paths("--out=build/r.html"), ["build/r.html"]);
     assert_eq!(paths("\"docs/my shot.png\""), ["docs/my shot.png"]);
+    assert_eq!(paths("'My Docs/a.png'"), ["My Docs/a.png"]);
     assert_eq!(paths("截图：out/a.png。"), ["out/a.png"]);
     assert_eq!(paths("v1.2/a.png _x/a.png"), ["v1.2/a.png", "_x/a.png"]);
     // 光名字不认（Q2）
@@ -130,6 +131,8 @@ fn relative_paths_need_a_slash_and_a_boundary() {
     // 代价：前一个词是没认出来的绝对路径时，后面的相对路径也不认
     assert!(paths("cp /tmp/build docs/a.png").is_empty());
     assert_eq!(paths("cp /tmp/build  docs/a.png"), ["docs/a.png"]);
+    // `\ ` 在第一个 `/` 前面
+    assert_eq!(paths("open My\\ Docs/a.png"), ["My\\ Docs/a.png"]);
     assert_eq!(
         paths("cp /tmp/a.png docs/a.png"),
         ["/tmp/a.png", "docs/a.png"]
@@ -294,6 +297,11 @@ fn a_join_marker_is_crossed_only_by_unfinished_paths() {
     assert_eq!(paths(&format!("/tmp/a.png{j}b.png")), ["/tmp/a.png"]);
     assert_eq!(paths(&format!("/tmp/a.png,{j}b.png")), ["/tmp/a.png"]);
     assert!(paths(&format!("/tmp/e18{j}words here")).is_empty());
+    // 相对路径的第一个词还没有 `/` 就碰到硬换行
+    assert_eq!(
+        paths(&format!("see docs{j}/a.png")),
+        [format!("docs{j}/a.png")]
+    );
     assert_eq!(urls(&format!("https://a.b/c{j}d")), ["https://a.b/c"]);
 }
 

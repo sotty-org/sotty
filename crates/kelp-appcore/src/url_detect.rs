@@ -190,17 +190,24 @@ fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
             _ => relative,
         };
         let at_boundary = prev.is_none_or(path_boundary);
+        let quote = prev.filter(|q| matches!(q, '\'' | '"'));
         prev = Some(c);
         if !starts || !at_boundary || out[..urls].iter().any(|u| (u.start..u.end).contains(&i)) {
+            continue;
+        }
+        // 大多数词里没有 `/`，里面不会有路径，整个跳过。
+        if relative
+            && quote.is_none()
+            && let Some(stop) = word_without_slash(text, i)
+        {
+            while iter.peek().is_some_and(|&(k, _)| k < stop) {
+                prev = iter.next().map(|(_, c)| c);
+            }
             continue;
         }
         if relative && prev_word_from(text, i, failed_abs) {
             continue;
         }
-        let quote = text[..i]
-            .chars()
-            .next_back()
-            .filter(|q| matches!(q, '\'' | '"'));
         let Some(end) = quote
             .and_then(|q| quoted_path(text, i, q))
             .or_else(|| bare_path(text, i))
@@ -221,6 +228,19 @@ fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
             prev = iter.next().map(|(_, c)| c);
         }
     }
+}
+
+/// 从 `start` 到停止字符的这个词里没有 `/` 时，返回停止字符的位置。碰到 `\` 和硬换行（不带引号的
+/// 路径会接着取）返回 None，交给 [`bare_path`] 判断。
+fn word_without_slash(text: &str, start: usize) -> Option<usize> {
+    for (k, c) in text[start..].char_indices() {
+        match c {
+            '/' | '\\' | JOIN => return None,
+            c if is_stop(c) => return Some(start + k),
+            _ => {}
+        }
+    }
+    Some(text.len())
 }
 
 /// 引号里的路径：取到配对的引号为止，中间可以有空格；不能跨行，也不修末尾。
