@@ -92,22 +92,7 @@ fn run_pty(
     ready: &[u8],
     lines: &[&str],
 ) -> Vec<u8> {
-    let mut env_args = vec!["-i".to_owned()];
-    env_args.extend(vars.iter().map(|(k, v)| format!("{k}={v}")));
-    env_args.extend(argv.iter().cloned());
-    let options = Options {
-        shell: Some(Shell::new("/usr/bin/env".to_owned(), env_args)),
-        working_directory: Some(home.path().to_owned()),
-        drain_on_exit: true,
-        ..Default::default()
-    };
-    let size = PtySize {
-        num_lines: 24,
-        num_cols: 200,
-        cell_width: 8,
-        cell_height: 16,
-    };
-    let pty = pty::new(&options, size).unwrap();
+    let pty = spawn(home, vars, argv);
     let mut file = pty.file().try_clone().unwrap();
     let mut input: String = lines.iter().map(|l| format!("{l}\n")).collect();
     input.push_str("exit\n");
@@ -142,7 +127,64 @@ fn run_pty(
         }
     }
     assert!(sent, "no prompt: {}", String::from_utf8_lossy(&out));
-    // shell 不能往脚本目录里写东西：打包后那是签过名的 .app。
+    assert_scripts_untouched();
+    out
+}
+
+fn spawn(home: &Home, vars: &[(String, String)], argv: &[String]) -> pty::Pty {
+    let mut env_args = vec!["-i".to_owned()];
+    env_args.extend(vars.iter().map(|(k, v)| format!("{k}={v}")));
+    env_args.extend(argv.iter().cloned());
+    let options = Options {
+        shell: Some(Shell::new("/usr/bin/env".to_owned(), env_args)),
+        working_directory: Some(home.path().to_owned()),
+        drain_on_exit: true,
+        ..Default::default()
+    };
+    let size = PtySize {
+        num_lines: 24,
+        num_cols: 200,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    pty::new(&options, size).unwrap()
+}
+
+/// 和 `run_pty` 一样起 shell、等到 `ready`，然后像关 tab 那样挂断：drop `Pty` 走的就是 Kelp 关 tab
+/// 的路（给进程组发 SIGHUP、关 master），返回时 shell 已经退出。
+fn hang_up_at(home: &Home, vars: &[(String, String)], argv: &[String], ready: &[u8]) {
+    let pty = spawn(home, vars, argv);
+    let mut file = pty.file().try_clone().unwrap();
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buf = [0u8; 4096];
+    while !contains(&out, ready) {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no prompt: {}",
+                    String::from_utf8_lossy(&out)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        contains(&out, ready),
+        "no prompt: {}",
+        String::from_utf8_lossy(&out)
+    );
+    drop(file);
+    drop(pty);
+    assert_scripts_untouched();
+}
+
+/// shell 不能往脚本目录里写东西：打包后那是签过名的 .app。
+fn assert_scripts_untouched() {
     let dirs = scripts();
     for (dir, files) in [
         (dirs.bash.unwrap(), &["LICENSE-vscode.txt", "kelp.bash"][..]),
@@ -155,7 +197,6 @@ fn run_pty(
         names.sort();
         assert_eq!(names, files);
     }
-    out
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -210,10 +251,32 @@ fn run_bash_until(
     if login && !vars.iter().any(|(k, _)| k == "KELP_BASH_LOGIN") {
         vars.push(("KELP_BASH_LOGIN".to_owned(), "1".to_owned()));
     }
-    // env 起的 bash 的 argv[0] 是它的路径，不以 `-` 开头：和 Kelp 的 Argv0::Name 一样是非登录 shell。
-    let mut argv = vec![bash.to_str().unwrap().to_owned()];
-    argv.extend(injected.args);
-    run_pty(home, &vars, &argv, ready, lines)
+    run_pty(home, &vars, &bash_argv(bash, &injected.args), ready, lines)
+}
+
+/// 照 Kelp 的方式经 `/bin/zsh -fc 'exec -a bash …'` 起 bash，argv[0] 是 `bash`（Argv0::Name）。
+fn bash_argv(bash: &Path, args: &[String]) -> Vec<String> {
+    zsh_exec("bash", bash, args)
+}
+
+/// `/bin/zsh -fc 'exec -a <argv0> <program> <args…>'`，和 kelp-term 起默认 shell 一样。
+fn zsh_exec(argv0: &str, program: &Path, args: &[String]) -> Vec<String> {
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut exec = format!("exec -a {argv0} {}", quote(program.to_str().unwrap()));
+    for arg in args {
+        exec.push(' ');
+        exec.push_str(&quote(arg));
+    }
+    vec!["/bin/zsh".to_owned(), "-fc".to_owned(), exec]
+}
+
+/// 照 Kelp 的方式起登录 bash（带 KELP_BASH_LOGIN），等第一个提示符，然后关 tab。
+fn hang_up_bash(bash: &Path, home: &Home) {
+    let injected = injection(true, bash, &scripts(), None);
+    let mut vars = base_env(home);
+    vars.push(("HISTFILE".to_owned(), "/dev/null".to_owned()));
+    vars.extend(injected.env);
+    hang_up_at(home, &vars, &bash_argv(bash, &injected.args), b"\x1b]133;A");
 }
 
 /// 按顺序抽出 OSC 序列的内容（BEL 或 ST 结尾）。
@@ -493,6 +556,10 @@ fn bash_keeps_the_users_prompt_command_and_debug_trap() {
 
 /// `bash` 的版本是不是至少 5.1。
 fn at_least_5_1(bash: &Path) -> bool {
+    bash_version(bash) >= (5, 1)
+}
+
+fn bash_version(bash: &Path) -> (u32, u32) {
     let out = std::process::Command::new(bash)
         .args([
             "--norc",
@@ -504,7 +571,14 @@ fn at_least_5_1(bash: &Path) -> bool {
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let mut parts = text.split_whitespace().map(|p| p.parse::<u32>().unwrap());
-    (parts.next().unwrap(), parts.next().unwrap()) >= (5, 1)
+    (parts.next().unwrap(), parts.next().unwrap())
+}
+
+fn command_marks(out: &[u8]) -> Vec<String> {
+    oscs(out)
+        .into_iter()
+        .filter(|s| s.starts_with("133;C") || s.starts_with("133;D"))
+        .collect()
 }
 
 /// PROMPT_COMMAND 是数组时和 bash 自己一样：5.1 起每一项都跑，更早的版本只跑第 0 项。
@@ -523,6 +597,208 @@ fn bash_runs_prompt_command_arrays_like_bash() {
             &["a"]
         };
         assert_eq!(home.log(), per_prompt.repeat(2), "{bash:?}");
+    }
+}
+
+/// 已知差异：`$0` 是 `bash`，不是登录 shell 的 `-bash`，按 `$0` 判断登录 shell 的写法会走另一边。
+#[test]
+fn bash_dollar_zero_is_bash() {
+    for bash in bashes() {
+        let home = Home::new();
+        home.write(".bash_profile", "echo \"rc:$0\" >> \"$HOME/log\"");
+        run_bash(
+            &bash,
+            &home,
+            true,
+            &[],
+            &["echo \"prompt:$0\" >> \"$HOME/log\""],
+        );
+        assert_eq!(home.log(), ["rc:bash", "prompt:bash"], "{bash:?}");
+    }
+}
+
+/// 关 tab（SIGHUP）时和真的登录 bash 一样只跑 EXIT trap，不读 `~/.bash_logout`。挂断时也不发
+/// 命令标记：bash 3.2 往挂断的终端写不出去，写不出去的会留在缓冲里，跟着下一次输出写进它
+/// 重定向到的文件。bash 3.2 挂断时多半什么都不跑，真的登录 shell 也一样（经 kelp-term 挂断，
+/// 10 次里 0 次跑了 EXIT trap），所以 3.2 两种结果都算对。
+#[test]
+fn bash_skips_bash_logout_when_its_tab_closes() {
+    for bash in bashes() {
+        let home = Home::new();
+        home.write(
+            ".bash_profile",
+            "trap 'echo exittrap >> \"$HOME/log\"' EXIT",
+        );
+        home.write(".bash_logout", "echo logout >> \"$HOME/log\"");
+        hang_up_bash(&bash, &home);
+        let log = home.log();
+        if bash_version(&bash) < (4, 0) && log.is_empty() {
+            continue;
+        }
+        assert_eq!(log, ["exittrap"], "{bash:?}");
+    }
+}
+
+/// 挂断以后判断终端还能不能写：写不进去，也不留下字节。bash 3.2 往挂断的终端写失败时，字节留在
+/// 缓冲里，跟着下一次输出写出去，所以这次写要在子 shell 里。挂断的情况关 tab 的用例测不稳（3.2
+/// 多半不跑 EXIT trap），这里直接在挂断的终端上跑 kelp.bash 里的那个条件。
+#[test]
+fn bash_tty_check_after_hangup_leaves_nothing_behind() {
+    let rc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("shell-integration/bash/kelp.bash"),
+    )
+    .unwrap();
+    let line = rc.lines().find(|l| l.contains(">/dev/tty")).unwrap().trim();
+    let check = line
+        .strip_prefix("if ")
+        .and_then(|l| l.strip_suffix(" && [ -r ~/.bash_logout ]; then"))
+        .unwrap_or_else(|| panic!("{line}"));
+    for bash in bashes() {
+        let home = Home::new();
+        // 等 master 关掉再判断；SIGHUP 不理，好活到那时。
+        let script = format!(
+            "trap '' HUP; sleep 1; if {check}; then echo writable >> \"$HOME/log\"; fi; \
+             echo after >> \"$HOME/log\""
+        );
+        let vars = base_env(&home);
+        let argv = [
+            bash.to_str().unwrap().to_owned(),
+            "--norc".to_owned(),
+            "--noprofile".to_owned(),
+            "-c".to_owned(),
+            script,
+        ];
+        let pty = spawn(&home, &vars, &argv);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(pty);
+        assert_eq!(home.log(), ["after"], "{bash:?}");
+    }
+}
+
+/// 在提示符下按 Ctrl-D 退出：读 `~/.bash_logout`，bash 3.2 不多发命令标记。已知差异：bash 5.3
+/// 会多发一个 133;C 和标题，分不出 EXIT trap 和新命令（见 kelp.bash 的 `__kelp_debug`）。只实测
+/// 过 3.2 和 5.3，这里假定 4.0 起都和 5.3 一样。
+#[test]
+fn bash_end_of_input_at_a_prompt() {
+    for bash in bashes() {
+        let home = Home::new();
+        home.write(".bash_profile", "PS1='> '");
+        home.write(".bash_logout", "echo logout >> \"$HOME/log\"");
+        let extra = bash_version(&bash) >= (4, 0);
+        let out = run_bash(&bash, &home, true, &[], &["\x04"]);
+        let want: &[&str] = if extra { &["133;C"] } else { &[] };
+        assert_eq!(command_marks(&out), want, "{bash:?}: at the first prompt");
+        assert_eq!(home.log(), ["logout"], "{bash:?}");
+        let out = run_bash(&bash, &home, true, &[], &["true", "\x04"]);
+        let want: &[&str] = if extra {
+            &["133;C", "133;D;0", "133;C"]
+        } else {
+            &["133;C", "133;D;0"]
+        };
+        assert_eq!(command_marks(&out), want, "{bash:?}: after a command");
+    }
+}
+
+/// 用户启动文件里设的 DEBUG trap 不为 kelp.bash 自己的命令跑：读完用户的文件就取下来，最后再接上。
+/// 已知差异：取下来的那两条命令它还会看到。
+#[test]
+fn bash_users_debug_trap_skips_kelps_startup() {
+    for bash in bashes() {
+        let home = Home::new();
+        home.write(
+            ".bash_profile",
+            "trap 'echo \"dbg:$BASH_COMMAND\" >> \"$HOME/log\"' DEBUG\ntrue rc",
+        );
+        run_bash(&bash, &home, true, &[], &["true typed"]);
+        let log = home.log();
+        let prompt = log
+            .iter()
+            .position(|l| l == "dbg:__kelp_prompt_cmd")
+            .unwrap_or_else(|| panic!("{bash:?}: {log:?}"));
+        assert_eq!(
+            log[..prompt],
+            [
+                "dbg:true rc",
+                "dbg:__kelp_user_debug_trap=$(__kelp_get_trap DEBUG)",
+                "dbg:trap - DEBUG",
+            ],
+            "{bash:?}"
+        );
+        assert!(
+            log.iter().any(|l| l == "dbg:true typed"),
+            "{bash:?}: {log:?}"
+        );
+    }
+}
+
+/// 提示符下往 PROMPT_COMMAND 追加命令：从下一个提示符起它由 Kelp 跑，看到的 `$?` 是命令留下的，
+/// 标记也对。已知差异：追加的那个提示符上，bash 在 Kelp 之后自己再跑一遍加上的命令，这一轮会多一个
+/// 133;C，下一条命令就没有 133;C 了。
+#[test]
+fn bash_prompt_command_added_at_a_prompt() {
+    for bash in bashes() {
+        let home = Home::new();
+        home.write(".bash_profile", "PS1='> '");
+        let out = run_bash(
+            &bash,
+            &home,
+            true,
+            &[],
+            &[
+                "PROMPT_COMMAND+=$'\\n''echo \"added:$?\" >> \"$HOME/log\"'",
+                "false",
+                "false",
+                "",
+            ],
+        );
+        assert_eq!(
+            home.log(),
+            // 空回车不改 `$?`
+            ["added:0", "added:1", "added:1", "added:1"],
+            "{bash:?}"
+        );
+        assert_eq!(
+            command_marks(&out),
+            [
+                "133;C", "133;D;0",
+                // 追加的那一轮：bash 自己跑加上的命令
+                "133;C", "133;D;1", "133;C", "133;D;1", "133;C",
+            ],
+            "{bash:?}"
+        );
+    }
+}
+
+/// PROMPT_COMMAND 是数组时追加一项（5.1 起 bash 每一项都跑），从下一个提示符起也由 Kelp 跑，
+/// 标记也对。第 0 项没变，所以要看全部的项才知道它改了。
+#[test]
+fn bash_prompt_command_element_added_at_a_prompt() {
+    for bash in bashes() {
+        if !at_least_5_1(&bash) {
+            continue;
+        }
+        let home = Home::new();
+        let out = run_bash(
+            &bash,
+            &home,
+            true,
+            &[],
+            &[
+                "PROMPT_COMMAND+=('echo \"added:$?\" >> \"$HOME/log\"')",
+                "false",
+                "",
+            ],
+        );
+        assert_eq!(home.log(), ["added:0", "added:1", "added:1"], "{bash:?}");
+        assert_eq!(
+            command_marks(&out),
+            [
+                "133;C", "133;D;0",
+                // 追加的那一轮：bash 自己跑加上的那一项
+                "133;C", "133;D;1", "133;C",
+            ],
+            "{bash:?}"
+        );
     }
 }
 
@@ -586,6 +862,21 @@ fn bash_unsetting_the_flag_turns_the_hooks_off() {
             "{bash:?}"
         );
         assert_eq!(home.log(), [".bash_profile", ".bash_logout"], "{bash:?}");
+    }
+}
+
+/// unset 开关时，读完用户文件取下来的 DEBUG trap 原样放回去。
+#[test]
+fn bash_unsetting_the_flag_keeps_the_users_debug_trap() {
+    for bash in bashes() {
+        let home = Home::new();
+        home.write(
+            ".bash_profile",
+            "unset KELP_SHELL_INTEGRATION; PS1='ready> '\n\
+             trap '[[ $BASH_COMMAND == true* ]] && echo \"dbg:$BASH_COMMAND\" >> \"$HOME/log\"' DEBUG",
+        );
+        run_bash_until(&bash, &home, true, &[], b"ready> ", &["true typed"]);
+        assert_eq!(home.log(), ["dbg:true typed"], "{bash:?}");
     }
 }
 
@@ -809,13 +1100,7 @@ fn run_fish(fish: &Path, home: &Home, extra: &[(&str, &str)], lines: &[&str]) ->
     let mut vars = base_env(home);
     vars.push(("fish_history".to_owned(), String::new()));
     vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-    let mut exec = format!("exec -a -fish {}", quote(fish.to_str().unwrap()));
-    for arg in &injected.args {
-        exec.push(' ');
-        exec.push_str(&quote(arg));
-    }
-    let argv = ["/bin/zsh".to_owned(), "-fc".to_owned(), exec];
+    let argv = zsh_exec("-fish", fish, &injected.args);
     run_pty(home, &vars, &argv, b"\x1b]133;A", lines)
 }
 

@@ -1127,7 +1127,7 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     (
         "shell",
         "integration",
-        "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
+        "Let your shell report its directory, prompts and commands to Kelp. Applies to new tabs.",
     ),
     (
         "selection",

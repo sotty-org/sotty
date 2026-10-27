@@ -276,8 +276,8 @@
 
 - 发的和 zsh 一样：提示符前后加 `133;A`、`133;B`（写进 PS1，`\[ \]` 包住）；命令前 `133;C` 和标题；跑过命令的下一个提示符发 `133;D;<退出码>`，空回车不发；每个提示符发 OSC 7（逐字节百分号编码）和标题（目录，`$HOME` 缩成 `~`）。第一个提示符时把 `KELP_BIN_DIR` 加到 PATH 最前面（已经在、带冒号、不是目录时不加）。
 - 用 PROMPT_COMMAND 加 DEBUG trap 实现：
-  - 用户的 PROMPT_COMMAND 先跑，`$?` 是命令留下的。PROMPT_COMMAND 是数组时，和 bash 自己的规则一样：5.1 起每一项都跑，更早的版本只跑第 0 项。
-  - 用户原有的 DEBUG trap 串起来，每条命令都照常跑。
+  - 用户的 PROMPT_COMMAND 先跑，`$?` 是命令留下的。PROMPT_COMMAND 是数组时，和 bash 自己的规则一样：5.1 起每一项都跑，更早的版本只跑第 0 项。之后在提示符下又往 PROMPT_COMMAND 里加了东西（`PROMPT_COMMAND+=…`、后来加载的工具），Kelp 在那个提示符上把它收进来，从下一个提示符起由 Kelp 接着跑；里面带着的 `__kelp_prompt_cmd` 调用什么都不做。
+  - 用户原有的 DEBUG trap 串起来，每条命令都照常跑。用户的文件读完就把它取下来，kelp.bash 最后才接上，所以它不为 kelp.bash 自己的命令跑。
   - 装了 bash-preexec 时改挂它的 `precmd_functions`、`preexec_functions`，不碰 PROMPT_COMMAND 和 DEBUG trap。
 - `KELP_INJECTION`、`KELP_BASH_LOGIN` 在用户的文件运行之前就 unset，留在 shell 里的只有不导出的 `KELP_SHELL_INTEGRATION`。用户在启动文件里 unset 它就不装 hook，但登录 shell 的模拟照旧。
 - 用户的文件开了 `set -u` 也不会让启动停在半路：可能没设的变量都写成 `${VAR-}`。`builtin local x=$y` 会按空格拆词（3.2 和 5.3 都是），所以都加了引号。
@@ -286,8 +286,16 @@
 
 - `shopt login_shell` 是 off，启动文件里按它分支的写法会走另一边（测试 `bash_login_shell_option_is_off` 钉住了这个行为）。
 - 退出：真的登录 bash 先读 `~/.bash_logout`，再跑 EXIT trap【实测，exit 和 Ctrl-D 都是，3.2 和 5.3 一样】。Kelp 在用户的文件读完以后装一个 EXIT trap：先读 `~/.bash_logout`，再跑用户文件里设的 EXIT trap。用户之后再设 EXIT trap，会把它盖掉，`~/.bash_logout` 就不读了。没有每个提示符都检查一次：那样每个提示符要多一次命令替换，3.2 上要 fork。
+- `$0` 是 `bash`，不是 `-bash`，按 `$0` 判断登录 shell 的写法会走另一边（`bash_dollar_zero_is_bash`）。
+- 关 tab（SIGHUP）时：【实测】真的登录 bash 只跑 EXIT trap，不读 `~/.bash_logout`（3.2、5.3）。Kelp 的 EXIT trap 本身看不出 shell 为什么退出（【实测】`$?`、`$BASH_COMMAND`、5.3 的 `BASH_TRAPSIG` 在挂断和正常退出时一样），所以先往 `/dev/tty` 写一个属性复位 `\e[m`：挂断以后终端写不进去，写不进去就不读 `~/.bash_logout`。这次写放在子 shell 里，因为 3.2 上写失败的字节会留在缓冲里，跟着下一次输出一起写出去。
+  - 已知差异：手动 `kill -HUP` 一个还连着终端的 shell 时，终端还能写，所以仍会读 `~/.bash_logout`【实测，3.2、5.3；真的登录 bash 不读】。
+  - 没有改用自己接 SIGHUP 的办法：【实测】bash 5.3 在 trap 里恢复默认处理、再给自己发 SIGHUP 时，连 EXIT trap 都不跑。另外接了以后 bash 要等前台命令结束才跑 trap：【实测】当时 kelp-term 关 master 只挂断会话首进程，前台的 `sleep 30`（默认处理 SIGHUP）收不到，6 秒后 bash 和它都还在；kelp-term 改成也给前台进程组发 SIGHUP 以后，这一条不再成立。
+  - 【实测】bash 3.2 挂断时多半连 EXIT trap 都不跑，真的登录 shell 也一样：经 kelp-term 挂断 10 次，真的登录 shell 0 次跑了、Kelp 1 次。测试是 `bash_skips_bash_logout_when_its_tab_closes`，它走 kelp-term 的 `Pty` drop；3.2 上它测不稳，所以 `bash_tty_check_after_hangup_leaves_nothing_behind` 另外在挂断的终端上直接跑那个条件，3.2 上换成 `{ …; }` 时它会失败。kelp-term 关 tab 的挂断方式改了以后要再跑一遍。
 - `logout` 在非登录 shell 里会报错，所以 Kelp 定义了一个 `logout` 函数，行为和 `exit` 一样；用户自己定义了 `logout` 函数或 alias 时不覆盖。
-- 用户的 DEBUG trap 不再为 PROMPT_COMMAND 里的命令跑：那些命令现在在 Kelp 的函数里执行，DEBUG trap 不进函数。
+- 用户的 DEBUG trap 不再为 PROMPT_COMMAND 里的命令跑：那些命令现在在 Kelp 的函数里执行，DEBUG trap 不进函数。启动时它还会为 Kelp 的两条命令各跑一次：读完用户的文件以后，取下它的那两条（`bash_users_debug_trap_skips_kelps_startup`）。每个提示符它还会为 PROMPT_COMMAND 里的 `__kelp_prompt_cmd` 跑一次；用户自己没设 PROMPT_COMMAND 时，真的 bash 这时什么都不跑。放进函数里取不了：bash 在函数运行期间清掉 DEBUG trap，返回时再放回去。
+- 在提示符下往 PROMPT_COMMAND 追加命令，追加的那一轮标记会错一次：bash 已经拿着一份旧的 PROMPT_COMMAND，在 Kelp 之后自己再跑一遍加上的命令，DEBUG trap 把它当成用户的命令，多发一个 `133;C`，下一条命令就不发了。从下一个提示符起正常（`bash_prompt_command_added_at_a_prompt`）。
+- 在提示符下把 PROMPT_COMMAND 整个换掉（比如重新 source 一个直接给它赋值的 `.bashrc`）以后，`__kelp_prompt_cmd` 不再运行，提示符和命令的标记、OSC 7、标题都不发了，新开的 tab 才恢复。Kelp 没有别的地方能在每个提示符前跑代码。
+- 在提示符下退出（Ctrl-D、关 tab）时，bash 4 及以后会多发一个 `133;C` 和标题。bash 跑 trap 时不更新 `$BASH_COMMAND`，DEBUG trap 在 EXIT trap 之前也会跑，看到的是旧值。【实测】3.2 里旧值是 Kelp 在提示符前跑的最后一条命令（`__kelp_` 开头），`__kelp_debug` 跳过它，不多发；5.3 里是用户上一条命令，还没跑过命令时是 kelp.bash 的最后一条，分不出来。只实测了 3.2 和 5.3，4.x 和 5.0–5.2 按 5.3 算（`bash_end_of_input_at_a_prompt`）。【推断】这时 tab 马上就关了，影响不大。
 - 标题里的命令是 `$BASH_COMMAND`，也就是 alias 展开后的第一条简单命令（`ls | grep x` 显示 `ls`），不是整行。从 history 取整行，每条命令要多 fork 一次。
 - `KELP_BIN_DIR` 和 PATH 里已有的项按原样比较，zsh 那边会先规范化（`//`、`/.`）再比。
 
@@ -295,8 +303,8 @@
 
 - appcore `shell_integration.rs` 的单元测试：zsh 的 `Injection` 和以前一样（只有环境变量，Login）；bash、fish 的参数和 argv[0]；关掉、不认识的 shell、没有目录、路径不是 UTF-8 时都等于不注入；Debug 里没有路径。
 - kelp-term：默认情况的 exec 行逐字节不变；`zsh_quote` 的各种字符；经真的 `/bin/zsh -fc` 起放在带空格和单引号目录里的 shell，argv[0] 和参数原样到达。
-- `shell_integration/bash_fish_tests.rs` 经 PTY 跑真的 shell，用 `env -i`、临时 HOME。bash 设 `HISTFILE=/dev/null`，fish 设空的 `fish_history`，都不写历史。每个用例结束时检查脚本目录里没有多出文件。机器上有的 bash 都跑一遍（`/bin/bash`，以及 Homebrew 的），没有 fish 时跳过并打印 skipped。
-  - bash 覆盖：登录 shell 读文件的顺序、非登录读 `~/.bashrc`、`login_shell` 是 off、`~/.bash_logout` 和 EXIT trap 的顺序（包括 `logout`、之后再设 trap）、不覆盖用户的 `logout`、变量不泄漏（用户的文件、它们的子进程、提示符下的命令）、`set -u`、各种标记、用户的 PROMPT_COMMAND 和 DEBUG trap、PROMPT_COMMAND 数组、bash-preexec（最小替身）、unset 开关、`KELP_BIN_DIR` 的各种情况（包括像 direnv 那样在 PROMPT_COMMAND 里放回 PATH）、OSC 7 对 255 个字节值和非 UTF-8 的编码（UTF-8 和 C 两种 locale）、标题的清理和截断。
+- `shell_integration/bash_fish_tests.rs` 经 PTY 跑真的 shell，用 `env -i`、临时 HOME，和 Kelp 一样经 `/bin/zsh -fc 'exec -a …'` 起。关 tab 的用例 drop kelp-term 的 `Pty`，和 Kelp 关 tab 走同一条路。bash 设 `HISTFILE=/dev/null`，fish 设空的 `fish_history`，都不写历史。每个用例结束时检查脚本目录里没有多出文件。机器上有的 bash 都跑一遍（`/bin/bash`，以及 Homebrew 的），没有 fish 时跳过并打印 skipped。
+  - bash 覆盖：登录 shell 读文件的顺序、非登录读 `~/.bashrc`、`login_shell` 是 off、`$0`、`~/.bash_logout` 和 EXIT trap 的顺序（包括 `logout`、之后再设 trap、关 tab）、在提示符下 Ctrl-D 的标记、不覆盖用户的 `logout`、变量不泄漏（用户的文件、它们的子进程、提示符下的命令）、`set -u`、各种标记、用户的 PROMPT_COMMAND 和 DEBUG trap（包括启动时它跑几次）、PROMPT_COMMAND 数组、提示符下追加 PROMPT_COMMAND（字符串和数组）、bash-preexec（最小替身）、unset 开关（包括放回 DEBUG trap）、`KELP_BIN_DIR` 的各种情况（包括像 direnv 那样在 PROMPT_COMMAND 里放回 PATH）、OSC 7 对 255 个字节值和非 UTF-8 的编码（UTF-8 和 C 两种 locale）、标题的清理和截断。
   - fish 覆盖：自己发标记、每个提示符只有一个 `133;A`、仍是登录 shell、`KELP_BIN_DIR` 的各种情况、不写 universal 变量、`fish_quote` 经真的 fish 读回原样。
 - 【待验证】真窗口：把默认 shell 换成 bash 或 fish 以后在 Kelp 里看提示符跳转、⌘K、标题、新 tab 的目录。手动步骤交给 kelp-10。
 

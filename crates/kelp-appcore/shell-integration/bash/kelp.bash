@@ -37,6 +37,7 @@ __kelp_get_trap() {
 	# To parse, we splice those terms into an expression capturing them into an array.
 	# This preserves the quoting of those terms: when we `eval` that expression, they are preserved exactly.
 	# This is different than simply exploding the string, which would split everything on IFS, oblivious to quoting.
+	# Kelp: the diagram of the four terms is left out; the trap's code is terms[2].
 	builtin local -a terms
 	builtin eval "terms=( $(trap -p "${1:-DEBUG}") )"
 	builtin printf '%s' "${terms[2]-}"
@@ -46,6 +47,13 @@ __kelp_get_trap() {
 # was, since $_ becomes the last argument of the last command.
 __kelp_restore_status() {
 	builtin return "$1"
+}
+
+# Kelp: puts the DEBUG trap taken after the user's files (see below) back as it was.
+__kelp_restore_debug_trap() {
+	if [[ -n $__kelp_user_debug_trap ]]; then
+		trap -- "$__kelp_user_debug_trap" DEBUG
+	fi
 }
 
 # Run relevant rc/profile only if shell integration has been injected, not when run manually
@@ -68,33 +76,45 @@ if [ "$__kelp_injection" == "1" ]; then
 		elif [ -r ~/.profile ]; then
 			. ~/.profile
 		fi
+	fi
+fi
+# Kelp: take the DEBUG trap the user's files set, if any, and switch it off until the end of this
+# file, so it does not run for every command here. The hooks at the end run it again, or put it
+# back under bash-preexec. It still runs for these two commands. They cannot go in a function:
+# bash clears the DEBUG trap while a function runs and puts it back when the function returns.
+__kelp_user_debug_trap=$(__kelp_get_trap DEBUG)
+trap - DEBUG
 
-		# Kelp: a login bash reads ~/.bash_logout when it exits (exit, logout, end of input) and then
-		# runs the EXIT trap. Do the same with an EXIT trap that reads the file and then runs the trap
-		# the user's files set, if any. An EXIT trap set later replaces this one, and ~/.bash_logout is
-		# then not read.
-		__kelp_user_exit_trap=$(__kelp_get_trap EXIT)
-		__kelp_logout() {
-			builtin local __kelp_status=$?
-			if [ -r ~/.bash_logout ]; then
-				. ~/.bash_logout
-			fi
-			__kelp_restore_status "$__kelp_status"
-			builtin eval "${__kelp_user_exit_trap-}"
-		}
-		trap '__kelp_logout' EXIT
-		# Kelp: `logout` only works in a login shell; here it exits like it would there.
-		if ! builtin declare -F logout >/dev/null && ! builtin alias logout >/dev/null 2>&1; then
-			logout() {
-				builtin exit "$@"
-			}
+# Kelp: a login bash reads ~/.bash_logout when it exits (exit, logout, end of input) and then runs
+# the EXIT trap. Do the same with an EXIT trap that reads the file and then runs the trap the
+# user's files set, if any. An EXIT trap set later replaces this one, and ~/.bash_logout is then not
+# read. A login bash killed by SIGHUP runs only the EXIT trap. The trap cannot see why the shell
+# ends, but after a hangup the terminal no longer takes writes: write an attribute reset to it
+# first and read ~/.bash_logout only if that works. The write runs in a subshell: in bash 3.2 a
+# failed write stays buffered and would come out with the next output.
+if [[ $__kelp_injection == 1 && -n $__kelp_login ]]; then
+	__kelp_user_exit_trap=$(__kelp_get_trap EXIT)
+	__kelp_logout() {
+		builtin local __kelp_status=$?
+		if ( builtin printf '\e[m' >/dev/tty ) 2>/dev/null && [ -r ~/.bash_logout ]; then
+			. ~/.bash_logout
 		fi
+		__kelp_restore_status "$__kelp_status"
+		builtin eval "${__kelp_user_exit_trap-}"
+	}
+	trap '__kelp_logout' EXIT
+	# Kelp: `logout` only works in a login shell; here it exits like it would there.
+	if ! builtin declare -F logout >/dev/null && ! builtin alias logout >/dev/null 2>&1; then
+		logout() {
+			builtin exit "$@"
+		}
 	fi
 fi
 builtin unset __kelp_injection __kelp_login
 
 # Kelp: the user switched shell integration off by unsetting KELP_SHELL_INTEGRATION.
 if [ -z "${KELP_SHELL_INTEGRATION-}" ]; then
+	__kelp_restore_debug_trap
 	builtin return
 fi
 
@@ -188,17 +208,75 @@ __kelp_preexec() {
 }
 
 # Kelp: the first command after a prompt marks the start of output. The DEBUG trap also runs for
-# PROMPT_COMMAND (an empty Enter runs only that), which is not a command.
+# Kelp's own commands, which are not commands the user typed: PROMPT_COMMAND (an empty Enter runs
+# only that) and a trap that runs at a prompt, such as the EXIT trap when the shell ends there.
+# Bash does not update $BASH_COMMAND for a trap. In bash 3.2 it then still names the last command
+# Kelp ran for the prompt; later versions name the command typed before it. See
+# docs/design/shell-integration.md.
 __kelp_debug() {
 	if [[ $__kelp_in_command == 0 ]]; then
 		__kelp_in_command=1
-		if [[ $BASH_COMMAND != __kelp_prompt_cmd* ]]; then
+		if [[ $BASH_COMMAND != __kelp_* ]]; then
 			__kelp_preexec "$BASH_COMMAND"
 		fi
 	fi
 }
 
+# Kelp: moves what PROMPT_COMMAND holds to the end of __kelp_original_prompt_command and leaves
+# only __kelp_prompt_cmd there. bash 5.1 and later run every element of a PROMPT_COMMAND array, so
+# keep them all (VS Code kept the first); older versions run only element 0. Unset before
+# assigning: assigning a string to an array only replaces element 0.
+__kelp_take_prompt_command() {
+	builtin local __kelp_cmd
+	if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+		for __kelp_cmd in ${PROMPT_COMMAND[@]+"${PROMPT_COMMAND[@]}"}; do
+			if [[ $__kelp_cmd != __kelp_prompt_cmd ]]; then
+				__kelp_original_prompt_command+=("$__kelp_cmd")
+			fi
+		done
+	elif [[ -n ${PROMPT_COMMAND-} && ${PROMPT_COMMAND-} != __kelp_prompt_cmd ]]; then
+		__kelp_original_prompt_command+=("$PROMPT_COMMAND")
+	fi
+	builtin unset PROMPT_COMMAND
+	PROMPT_COMMAND=__kelp_prompt_cmd
+}
+
+__kelp_prompt_cmd() {
+	builtin local __kelp_s=$?
+	# Kelp: called again from the user's commands below: a string taken from PROMPT_COMMAND such as
+	# `__kelp_prompt_cmd; foo` still holds this call. Nothing to do.
+	if [[ ${FUNCNAME[1]-} == __kelp_prompt_cmd ]]; then
+		builtin return "$__kelp_s"
+	fi
+	__kelp_status=$__kelp_s
+	if (( ! __kelp_bin_dir_added )); then
+		__kelp_add_bin_dir
+	fi
+	# Kelp: run the user's PROMPT_COMMAND with $? as the command left it. Under bash-preexec there is
+	# none here; it calls this as a precmd function.
+	builtin local cmd
+	__kelp_restore_status "$__kelp_status"
+	for cmd in ${__kelp_original_prompt_command[@]+"${__kelp_original_prompt_command[@]}"}; do
+		builtin eval "${cmd}"
+	done
+	# Kelp: something was added to PROMPT_COMMAND after startup (`PROMPT_COMMAND+=...` at a prompt,
+	# a tool loaded by the commands above). Bash already holds a copy and runs it after this
+	# function at this prompt; from the next prompt on it runs above, after the earlier commands.
+	if (( __kelp_owns_prompt_command )) && [[ ${PROMPT_COMMAND[*]-} != __kelp_prompt_cmd ]]; then
+		__kelp_take_prompt_command
+	fi
+	__kelp_precmd
+}
+
+__kelp_owns_prompt_command=0
+if [[ -z "${bash_preexec_imported-}" && -z "${__bp_imported-}" ]]; then
+	__kelp_original_prompt_command=()
+	__kelp_take_prompt_command
+	__kelp_owns_prompt_command=1
+fi
+
 # Debug trapping/preexec inspired by starship (ISC)
+# Kelp: set last, so that neither this trap nor the user's runs for the commands of this file.
 if [[ -n "${bash_preexec_imported-}" || -n "${__bp_imported-}" ]]; then
 	__kelp_preexec_only() {
 		if [[ $__kelp_in_command == 0 ]]; then
@@ -208,50 +286,17 @@ if [[ -n "${bash_preexec_imported-}" || -n "${__bp_imported-}" ]]; then
 	}
 	precmd_functions+=(__kelp_prompt_cmd)
 	preexec_functions+=(__kelp_preexec_only)
+	__kelp_restore_debug_trap
+elif [[ -z "$__kelp_user_debug_trap" ]]; then
+	trap '__kelp_debug "$_"' DEBUG
 else
-	__kelp_user_debug_trap="$(__kelp_get_trap DEBUG)"
-
-	if [[ -z "$__kelp_user_debug_trap" ]]; then
-		trap '__kelp_debug "$_"' DEBUG
-	else
-		# Kelp: VS Code runs the user's DEBUG trap once per command line; Kelp runs it for every
-		# command as bash would, with $? and $_ as they were before this trap.
-		__kelp_debug_all() {
-			builtin local __kelp_status=$?
-			__kelp_debug
-			__kelp_restore_status "$__kelp_status" "$1"
-			builtin eval "${__kelp_user_debug_trap}"
-		}
-		trap '__kelp_debug_all "$_"' DEBUG
-	fi
-fi
-
-__kelp_prompt_cmd() {
-	__kelp_status=$?
-	if (( ! __kelp_bin_dir_added )); then
-		__kelp_add_bin_dir
-	fi
-	# Kelp: run the user's PROMPT_COMMAND (see below) with $? as the command left it. Under bash-preexec there is none here; it calls this as a precmd function.
-	builtin local cmd
-	__kelp_restore_status "$__kelp_status"
-	for cmd in ${__kelp_original_prompt_command[@]+"${__kelp_original_prompt_command[@]}"}; do
-		builtin eval "${cmd}"
-	done
-	__kelp_precmd
-}
-
-if [[ -z "${bash_preexec_imported-}" && -z "${__bp_imported-}" ]]; then
-	# Kelp: bash 5.1 and later run every element of a PROMPT_COMMAND array, so keep them all there
-	# (VS Code kept the first); older versions run only element 0. Unset before assigning: assigning a
-	# string to an array only replaces element 0.
-	__kelp_original_prompt_command=()
-	if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
-		if [[ -n ${PROMPT_COMMAND+x} ]]; then
-			__kelp_original_prompt_command=("${PROMPT_COMMAND[@]}")
-		fi
-	elif [[ -n ${PROMPT_COMMAND-} ]]; then
-		__kelp_original_prompt_command=("$PROMPT_COMMAND")
-	fi
-	builtin unset PROMPT_COMMAND
-	PROMPT_COMMAND=__kelp_prompt_cmd
+	# Kelp: VS Code runs the user's DEBUG trap once per command line; Kelp runs it for every
+	# command as bash would, with $? and $_ as they were before this trap.
+	__kelp_debug_all() {
+		builtin local __kelp_status=$?
+		__kelp_debug
+		__kelp_restore_status "$__kelp_status" "$1"
+		builtin eval "${__kelp_user_debug_trap}"
+	}
+	trap '__kelp_debug_all "$_"' DEBUG
 fi
