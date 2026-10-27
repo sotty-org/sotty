@@ -850,7 +850,19 @@ impl ExitWatch {
 // 出生。实测（macOS 27.0.1，kelp-d9 2026-10-22，spawn 之后 0–60 ms 内 drop，各 62 次）：只在关之前
 // 发，给 login 时 24 次、给进程组时 22 次留下 login 和 zsh；过 `HANGUP_RESEND` 再发一次，0 次。
 // 补发只给 login 也是 0 次（【推断】login 把 SIGHUP 转给了 zsh），这里仍发给进程组（setsid 之后
-// 组号就是子进程的 pid），不靠 login 的这个行为；组里的进程本来也会收到挂断的 SIGHUP。
+// 组号就是子进程的 pid），不靠 login 的这个行为。
+//
+// 前台进程组也要发：【实测】（macOS 27，2026-10-27）关 master 只挂断会话首进程，前台进程组收不到。
+// 首进程是 perl、接住 SIGHUP 不转发时，前台的 sleep 关之后一直留着（测试
+// `the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on`）。zsh、bash 平常会把 SIGHUP
+// 转给作业，所以看不出来。关之前用 tcgetpgrp 取前台进程组，和子进程的组不同时一起发、一起补发。
+// 补发之前核对它还在这个会话里（组长的 getsid 是子进程的 pid），组长已经退出的不再发：组号可能
+// 已经给了别人；会话号在子进程收尸之前占着，不会被别的会话用上。
+//
+// 发了以后行为上的变化【实测，同一天，走 login】：zsh 的后台作业（`sleep &`）也跟着没了（以前
+// 前台还没退时 zsh 就处理挂断，后台的留下；现在前台先退，zsh 退出时照它的 HUP 选项挂断后台
+// 作业），bash 的后台作业仍然留下。忽略 SIGHUP 的程序（`nohup`，或者 shell 里 `trap '' HUP`
+// 以后起的程序，忽略会继承）照样留下，不发 SIGKILL。
 //
 // 只补发一次不够：机器忙的时候 login 可能过了 100 ms 才 fork 出 zsh，两次 SIGHUP 都早于 zsh
 // 出生（2026-10-23 测试留下的孤儿：zsh 停在 `zsh -fc exec …`，还在 login 的进程组里，状态 S）。
@@ -880,10 +892,27 @@ fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<Fil
         // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。
         let pgid = child.id() as i32;
         let reaped = !matches!(child.try_wait(), Ok(None));
+        // Kelp: 前台进程组要在关 master 之前取，关了以后取不到（见上面 `HANGUP_RESEND` 那段注释）。
+        let foreground = if reaped {
+            None
+        } else {
+            // SAFETY: tcgetpgrp 没有内存方面的前置条件；`file` 这时还开着。
+            match unsafe { libc::tcgetpgrp(file.as_raw_fd()) } {
+                fg if fg > 0 && fg != pgid => Some(fg),
+                _ => None,
+            }
+        };
         let hang_up = || {
             if !reaped {
                 // SAFETY: killpg 没有内存方面的前置条件。
                 unsafe { libc::killpg(pgid, libc::SIGHUP) };
+                // Kelp: 前台进程组还在这个会话里才发。
+                // SAFETY: getsid、killpg 都没有内存方面的前置条件。
+                if let Some(fg) = foreground
+                    && unsafe { libc::getsid(fg) } == pgid
+                {
+                    unsafe { libc::killpg(fg, libc::SIGHUP) };
+                }
             }
         };
         hang_up();
@@ -894,7 +923,8 @@ fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<Fil
         // Kelp: 先关 master 再 wait（上游是 wait 完才关）。本线程是 master 唯一的读者，
         // 不关的话：忽略 SIGHUP 的 shell 一直读 tty，不会退出；会话首进程退出时要等 tty 的
         // 输出排空，没人读就卡在退出途中，SIGKILL 也解不开（kelp-app.md §9 #5 的实测）。
-        // 关掉以后内核挂断终端，前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
+        // 关掉以后内核只挂断会话首进程，前台进程组靠上面 `hang_up` 发（见 `HANGUP_RESEND` 那段
+        // 注释）；读 tty 的进程拿到 EOF。
         // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
         unsafe { ManuallyDrop::drop(file) };
 
