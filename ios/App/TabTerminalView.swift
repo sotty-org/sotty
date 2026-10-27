@@ -113,7 +113,7 @@ struct TabTerminalView: View {
 
     @ViewBuilder private var terminal: some View {
         if let focused {
-            TerminalCanvas(state: state, geometryChanged: backend.resize,
+            TerminalCanvas(state: state, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
                            tapped: { if backend.isControlling { keyboardVisible = true } },
                            swiped: { step in
                                if let tab, let next = TabLayout.adjacentPane(in: tab, from: focused, step: step) { focus(next) }

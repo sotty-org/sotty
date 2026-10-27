@@ -4,6 +4,7 @@ import KelpClientCore
 
 struct TerminalCanvas: UIViewRepresentable {
     let state: TerminalState?
+    var cursor: CursorStyle = .outline
     let geometryChanged: (Geometry) -> Void
     var tapped: () -> Void = {}
     /// +1 for the next pane (swipe left), -1 for the previous one.
@@ -12,11 +13,13 @@ struct TerminalCanvas: UIViewRepresentable {
     func updateUIView(_ view: TerminalGridView, context: Context) {
         view.geometryChanged = geometryChanged; view.tapped = tapped; view.swiped = swiped
         if view.state != state { view.state = state }
+        if view.cursor != cursor { view.cursor = cursor }
     }
 }
 
 final class TerminalGridView: UIView {
     var state: TerminalState? { didSet { setNeedsDisplay() } }
+    var cursor: CursorStyle = .outline { didSet { setNeedsDisplay() } }
     var geometryChanged: ((Geometry) -> Void)?
     var tapped: (() -> Void)?
     var swiped: ((Int) -> Void)?
@@ -56,6 +59,6 @@ final class TerminalGridView: UIView {
     }
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
-        painter.draw(state, in: bounds, context: context)
+        painter.draw(state, in: bounds, context: context, cursor: cursor)
     }
 }

@@ -60,10 +60,11 @@ final class TerminalDrawingTests: XCTestCase {
         row("└────────────────────────────────┘")
         row("\u{f007} henrylo \u{e0b0} \u{f015} ~ \u{e0b0} \u{f017} 22:42", background: 0x435d8e)
         row("\u{e0a0} main \u{f07b} src \u{e0b1} ready")
+        row("\u{e0b6}\u{e0b4} \u{e0b7}\u{e0b5} \u{e0b8}\u{e0ba} \u{e0bc}\u{e0be} \u{e0b9}\u{e0bb} \u{e0b2}\u{e0b0} \u{e62b}", background: 0x2b6e4f)
         let state = TerminalState(view: 1, revision: 1, cols: columns, rows: rows.count, foreground: fg, background: bg,
                                   cursor: TerminalCursor(row: rows.count - 1, col: 28, visible: true), lines: rows)
         try state.validate()
-        painter.draw(state, in: CGRect(x: 0, y: 0, width: w, height: h), context: context)
+        painter.draw(state, in: CGRect(x: 0, y: 0, width: w, height: h), context: context, cursor: .block)
         let bytes = try XCTUnwrap(context.data).bindMemory(to: UInt8.self, capacity: w * h * scale * scale * 4)
         // Left/right margins remain the terminal background even for wide glyphs and separators.
         for x in [0, 3, w * scale - 4, w * scale - 1] {

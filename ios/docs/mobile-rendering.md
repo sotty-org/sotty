@@ -6,6 +6,8 @@
 
 绘制器使用CoreText，与离屏测试共用Menlo及相同metrics：保留真实小数advance，8pt内边距，尺寸上报扣除边距；CJK和全角Forms以两个终端列的em排版，半角Forms不放大。共同baseline与行高由Latin、CJK、emoji和斜体重音的实际ink范围决定，不采用CJK字体过大的默认行距。背景先画完，再画字形，避免相邻cell擦掉fallback字形；背景矩形禁用边缘抗锯齿，避免分数列宽产生竖缝。字形只在整个可视内容区裁剪，不逐格裁掉斜体或重音。
 
-常见块字符、细线框、Powerline分隔符和branch/home/folder/user/clock私用图标用本地几何绘制。没有引入第三方字体资源；这不是完整Nerd Fonts字形覆盖，其他字符继续使用系统字体回退。
+常见块字符、细线框和 Powerline 分隔符 E0B0–E0BF 用本地几何绘制（分隔符移植自 MIT 许可的上游实现，见 README 的第三方许可）；分隔符的平直边对齐到设备像素，和不抗锯齿的背景格对齐，不留细缝。其他私用区图标先用字体：开了 "Fonts from Your Mac" 时由 Mac 的 symbols 字体经 cascade list 回退；字体都没有时，branch/home/folder/user/clock 五个图标用线稿，其余画一个淡色小方框，不再显示系统的问号方块。
 
-`TerminalDrawingTests`验证小数advance、尺寸扣除边距、首行CJK/全角/emoji/斜体重音的baseline边界，以及真实绘制后左右留白不被覆盖。设置`KELP_RENDER_FIXTURE`为输出PNG路径可保存相同绘制器产生的样图。样图只能验证网格绘制，不能代替UIKit布局和输入法验收。
+光标：控制状态画实心块，块内字符用终端背景色重画；只读画空心框。下载的主字体没有粗体、斜体文件，粗体用描边加粗（fillStroke），斜体用字体矩阵斜切；系统 Menlo 仍用真实字形。
+
+`TerminalDrawingTests`与`GlyphDrawingTests`验证小数advance、尺寸扣除边距、首行CJK/全角/emoji/斜体重音的baseline边界，真实绘制后左右留白不被覆盖、分隔符各自填充的半格、实心/空心光标、缺失图标检测与合成粗斜体。设置`KELP_RENDER_FIXTURE`为输出PNG路径可保存相同绘制器产生的样图。样图只能验证网格绘制，不能代替UIKit布局和输入法验收。

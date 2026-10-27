@@ -77,3 +77,11 @@ swift run kelp-probe /private/path/pairing.json --samples 100
 [绘制说明](docs/mobile-rendering.md) · [真实离屏绘制样图](docs/terminal-rendering.png)。样图采用与App相同的CoreText绘制器，13pt字体、约7.827pt列宽、19pt行高；不是手机整屏截图。手机上的IME候选、切pane取消组字、旋转与键盘切换仍需真机复测。
 
 本轮改动保留了本地Xcode签名配置。重新构建Mac开发版和iOS App后，导出v2配对信息再连接；只更新手机不能连接仍在运行的v1 Mac服务。
+
+## 第三方许可
+
+| 组件 | 使用位置 | 许可 | 许可全文 |
+| --- | --- | --- | --- |
+| Ghostty Powerline 字形绘制（`src/font/sprite/draw/powerline.zig`，commit 765ea37） | `Sources/KelpClientCore/ThirdParty/Powerline.swift`，经 Kelp 的 Rust 移植再译为 Swift | MIT，Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors | `Sources/KelpClientCore/ThirdParty/LICENSE-ghostty` |
+
+发布的 App 需要附带上表许可全文。改动处在源码里标 `Kelp:`。
