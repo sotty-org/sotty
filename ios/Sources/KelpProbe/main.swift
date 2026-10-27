@@ -16,11 +16,19 @@ final class Probe {
     private var releaseID: UInt64?
     private let pairing: Pairing
     private let marker: String?
-    init(pairing: Pairing, marker: String?) { self.pairing = pairing; self.marker = marker }
+    private let sampleCount: Int?
+    private let runID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(20))
+    private var activeMarker: String?
+    private var samples: [Double] = []
+    private var inputSequence: UInt64 = 0
+    private var lastRenew = DispatchTime.now()
+    init(pairing: Pairing, marker: String?, sampleCount: Int?) {
+        self.pairing = pairing; self.marker = marker; self.sampleCount = sampleCount
+    }
     func run() -> Bool {
         transport = TLSTransport(pairing: pairing) { [weak self] event in self?.receive(event) }
         transport?.start()
-        if done.wait(timeout: .now() + 20) == .timedOut { transport?.close(); print("{\"ok\":false,\"reason\":\"timeout\"}"); return false }
+        if done.wait(timeout: .now() + (sampleCount == nil ? 20 : 300)) == .timedOut { transport?.close(); print("{\"ok\":false,\"reason\":\"timeout\"}"); return false }
         return passed
     }
     private func request(_ type: String) -> ClientRequest { next += 1; return ClientRequest(id: next, type: type) }
@@ -28,11 +36,34 @@ final class Probe {
         guard !finished else { return }; finished = true; passed = success
         let elapsed = observedMS
         var report: [String: Any] = ["ok": success, "reason": reason]
-        if let elapsed { report["input_to_state_ms"] = elapsed }
+        if let sampleCount {
+            report["samples"] = samples.count
+            report["requested_samples"] = sampleCount
+            report["measurement"] = "input_enqueue_to_decoded_state_loopback"
+            report["percentile_method"] = "nearest_rank"
+            if !samples.isEmpty {
+                let sorted = samples.sorted()
+                for (name, percentile) in [("p50_ms", 0.50), ("p95_ms", 0.95), ("p99_ms", 0.99)] {
+                    report[name] = sorted[max(0, Int(ceil(percentile * Double(sorted.count))) - 1)]
+                }
+            }
+        } else if let elapsed { report["input_to_state_ms"] = elapsed }
         if let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
         transport?.close(); done.signal()
     }
+    private func sendInput() {
+        guard let selected, let lease else { return }
+        inputSequence += 1
+        activeMarker = sampleCount == nil ? marker : "KLP_\(runID)_\(inputSequence)"
+        guard let activeMarker else { return }
+        var input = request("input"); input.terminal = selected; input.lease = lease; input.seq = inputSequence
+        // Each short unique marker starts on a fresh line. Newline completes the shell
+        // input so the finite terminal input buffer cannot fill during long runs.
+        input.input = TerminalInput.text(sampleCount == nil ? activeMarker : "\r\n\(activeMarker)\r\n").wirePayload
+        start = .now(); transport?.send(input)
+    }
     private func receive(_ event: TLSTransport.Event) {
+        let receivedAt = DispatchTime.now()
         guard !finished else { return }
         switch event {
         case .ready:
@@ -43,30 +74,42 @@ final class Probe {
             case .welcome(_, let version, _):
                 guard version == 1 else { finish(false, reason: "version"); return }; transport?.send(request("catalog"))
             case .catalog(_, let terminals):
+                guard selected == nil else { return }
                 guard let terminal = terminals.first(where: { !$0.exited }) else { finish(false, reason: "no_terminal"); return }
                 selected = terminal.terminal
                 var watch = request("watch"); watch.terminal = terminal.terminal; watch.rows = 24; transport?.send(watch)
             case .watching(_, let view): self.view = view
             case .state(let state):
                 guard state.view == view else { return }
-                if marker == nil { finish(true, reason: "authenticated_catalog_and_state"); return }
+                if marker == nil && sampleCount == nil { finish(true, reason: "authenticated_catalog_and_state"); return }
                 if !wrote, lease == nil {
                     wrote = true
                     var acquire = request("acquire"); acquire.view = view; acquire.setGeometry(.initial); transport?.send(acquire)
-                } else if let marker, let start, releaseID == nil, state.lines.map({ $0.map(\.text).joined() }).joined().contains(marker) {
-                    observedMS = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+                } else if let activeMarker, let start, releaseID == nil {
+                    let lines = state.lines.map { $0.map(\.text).joined() }
+                    let matched = sampleCount == nil ? lines.joined().contains(activeMarker) : lines.contains(where: { $0.contains(activeMarker) })
+                    guard matched else { return }
+                    observedMS = Double(receivedAt.uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
+                    if let sampleCount {
+                        samples.append(observedMS!)
+                        if samples.count < sampleCount {
+                            let now = DispatchTime.now()
+                            if now.uptimeNanoseconds - lastRenew.uptimeNanoseconds >= 3_000_000_000 {
+                                var renew = request("renew"); renew.terminal = selected; renew.lease = lease
+                                transport?.send(renew); lastRenew = now
+                            }
+                            sendInput(); return
+                        }
+                    }
                     var release = request("release"); release.terminal = selected; release.lease = lease
                     releaseID = release.id; transport?.send(release)
                 }
             case .control(_, let terminal, let lease):
                 self.lease = lease
-                guard let marker else { return }
-                var input = request("input"); input.terminal = terminal; input.lease = lease; input.seq = 1
-                input.input = TerminalInput.text(marker).wirePayload
-                start = .now(); transport?.send(input)
+                selected = terminal; lastRenew = .now(); sendInput()
             case .failure: finish(false, reason: "host_error")
             case .ack(let id, let status, _):
-                if id == releaseID && status == "ok" { finish(true, reason: "input_echoed_and_control_released") }
+                if id == releaseID && status == "ok" { finish(true, reason: sampleCount == nil ? "input_echoed_and_control_released" : "samples_collected_and_control_released") }
             }
         }
     }
@@ -74,13 +117,20 @@ final class Probe {
 
 do {
     let arguments = CommandLine.arguments
-    guard arguments.count == 2 || (arguments.count == 4 && arguments[2] == "--input") else {
-        fputs("usage: kelp-probe pairing.json [--input marker]\n", stderr); exit(2)
+    guard arguments.count == 2 || (arguments.count == 4 && ["--input", "--samples"].contains(arguments[2])) else {
+        fputs("usage: kelp-probe pairing.json [--input marker | --samples 1...1000]\n", stderr); exit(2)
+    }
+    let marker = arguments.count == 4 && arguments[2] == "--input" ? arguments[3] : nil
+    var sampleCount: Int?
+    if arguments.count == 4 && arguments[2] == "--samples" {
+        guard let count = Int(arguments[3]), (1...1000).contains(count) else {
+            fputs("samples must be an integer in 1...1000\n", stderr); exit(2)
+        }
+        sampleCount = count
     }
     let pairing = try Pairing(data: Data(contentsOf: URL(fileURLWithPath: arguments[1])))
-    let marker = arguments.count == 4 ? arguments[3] : nil
     guard marker?.utf8.count ?? 0 <= 1024 else { throw ClientError.invalidFrame }
-    let probe = Probe(pairing: pairing, marker: marker)
+    let probe = Probe(pairing: pairing, marker: marker, sampleCount: sampleCount)
     let success = withExtendedLifetime(probe) { probe.run() }
     exit(success ? 0 : 1)
 } catch { fputs("Pairing could not be loaded.\n", stderr); exit(2) }

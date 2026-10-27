@@ -51,3 +51,15 @@ swift run kelp-probe /private/path/pairing.json --input UNIQUE_MARKER
 7 个 Core 测试通过，generic iOS Simulator SDK 构建通过。macOS Swift probe 使用和 iOS 相同的 TLS/Core，连接 Kelp 的真实 TLS 服务与专用 PTY：认证、目录和首帧通过；接管、文本输入、终端回显、释放确认通过；错误指纹和错误 token 都被拒绝。此轮是 loopback 功能互通，不是正式延迟测量。
 
 尚未运行设备 UI 验收：中文输入法、系统菜单/硬件键盘粘贴、旋转和前后台操作仍需按上述步骤在真机检查。Core 粘贴测试验证语义与连续序号，不能替代 UIKit 事件验收。
+
+## Loopback 路径采样
+
+```sh
+swift run kelp-probe /private/path/pairing.json --samples 100
+```
+
+`--samples N` 接受 1...1000，与 `--input` 互斥。一次 TLS 连接和一次接管后，顺序发送带随机运行标识的短 marker，每个 marker 前后带 CR/LF；必须在解码后的同一行找到完整 marker 才发下一个。输入序号连续，长运行期间续租，最后等释放确认。它会向专用测试终端真实输入并执行换行，不要用于正在工作的 shell。
+
+输出 `samples`、`p50_ms`、`p95_ms`、`p99_ms`，分位数用 nearest-rank。计时从应用调用 transport.send 前到匹配 state 的解码回调入口，包含客户端排队、TLS、Host PTY 和状态发布；不包含握手、接管、释放，也不包含 UIKit 绘制。失败输出 `ok:false`，不可将部分样本当作完整结果。最多等待 300 秒。
+
+本阶段 Swift probe 和 Host 测试宿主均为 Debug 构建。正式 loopback 对比由 Host 侧拿双编译槽测量锁、等待 loadavg1 < 8 后运行三轮，并保留每轮 JSON。仅反映本机实际路径，不代表 Wi-Fi、Tailscale 或真机触屏延迟。
