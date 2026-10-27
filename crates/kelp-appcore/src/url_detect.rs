@@ -4,7 +4,7 @@
 //! `~/Documents` 下的路径会弹权限框）。[`LinkCache`] 按快照的 damage 增量更新，只重算变了的行所在的
 //! 那一组（软换行连起来的，加上路径的硬换行接起来的）。
 
-use kelp_core::{Cell, CellFlags, RenderSnapshot, Row, RowFlags, ViewPoint};
+use kelp_core::{Cell, CellFlags, RenderSnapshot, Row, RowFlags, Screen, TerminalCore, ViewPoint};
 
 /// 认出来的是什么，决定打开时走哪条路。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +65,10 @@ pub const OPEN_EXTENSIONS: &[&str] = &[
 ];
 
 const SCHEMES: &[&str] = &["https", "http", "file"];
+
+/// 视口切开的链接最多往视口下面补这么多字节（网址的长度上限）。按一行一个字算，要拷
+/// `MAX_LINK_BYTES / cols + 1` 行：200 列 11 行，80 列 26 行。路径的硬换行（P6）也不会接得比这更远。
+pub const MAX_LINK_BYTES: usize = 2048;
 
 /// 硬换行接起来的地方（§1.4）：只有路径能跨过它，网址到这里就停。
 const JOIN: char = '\u{1}';
@@ -271,10 +275,30 @@ fn skipped(cell: &Cell) -> bool {
         .intersects(CellFlags::WIDE_SPACER | CellFlags::LEADING_WIDE_SPACER)
 }
 
+/// 认链接时看的行：视口里的，后面接着视口下面的几行（[`BelowViewport`]），行号连着编。
+#[derive(Clone, Copy)]
+struct Lines<'a> {
+    view: &'a [Row],
+    below: &'a [Row],
+}
+
+impl<'a> Lines<'a> {
+    fn get(&self, y: usize) -> Option<&'a Row> {
+        match y.checked_sub(self.view.len()) {
+            None => self.view.get(y),
+            Some(b) => self.below.get(b),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.view.len() + self.below.len()
+    }
+}
+
 /// 第 `y` 行接到第 `y + 1` 行：软换行，或者可能是程序插的硬换行（这一行有字，下一行开头是空格、
 /// 后面还有字）。硬换行到底接不接由 [`bare_path`] 决定。
-fn joins_next(snap: &RenderSnapshot, y: usize) -> bool {
-    let (Some(row), Some(next)) = (snap.rows.get(y), snap.rows.get(y + 1)) else {
+fn joins_next(lines: Lines<'_>, y: usize) -> bool {
+    let (Some(row), Some(next)) = (lines.get(y), lines.get(y + 1)) else {
         return false;
     };
     row.flags.contains(RowFlags::WRAPPED) || hard_join(row, next)
@@ -296,13 +320,13 @@ struct Unit {
 }
 
 impl Unit {
-    fn build(&mut self, snap: &RenderSnapshot, rows: std::ops::RangeInclusive<usize>) {
+    fn build(&mut self, lines: Lines<'_>, rows: std::ops::RangeInclusive<usize>) {
         self.text.clear();
         self.chars.clear();
         let last = *rows.end();
         for y in rows {
-            let row = &snap.rows[y];
-            let hard = y < last && hard_join(row, &snap.rows[y + 1]);
+            let row = lines.get(y).expect("组里的行都在");
+            let hard = y < last && lines.get(y + 1).is_some_and(|next| hard_join(row, next));
             let came_hard = y > 0 && self.text.ends_with(JOIN);
             // 硬换行：这一行只取到最后一个有字的格子，下一行跳过开头的空格。
             let end = if hard {
@@ -371,11 +395,53 @@ impl Unit {
     }
 }
 
+/// 回看历史时视口下面接着的几行，取快照的同一次持锁里拷（`docs/design/url-detect.md` §6）。被视口
+/// 切开的网址、路径用它补上后半截：路径看得见的那截还没有扩展名，不补就认不出来。和它同一次刷新的
+/// 快照配对使用。
+#[derive(Default)]
+pub struct BelowViewport {
+    rows: Vec<Row>,
+    /// 上次拷的时候视口在哪：(视口第一行的稳定编号, 离底部几行, 列数)
+    key: Option<(u64, usize, u16)>,
+}
+
+impl BelowViewport {
+    /// 紧跟在 `core.snapshot(snap)` 后面、还持着锁时调，只看标志和格子是不是空，不做识别。视口在底部、
+    /// alt 屏、最后一行没字时清空。视口没动、下面的行都在历史里（历史里的行不会再变）时沿用上次的，
+    /// 不再拷。
+    pub fn refresh(&mut self, core: &dyn TerminalCore, snap: &RenderSnapshot) {
+        let v = &snap.viewport;
+        let continues = snap.rows.last().is_some_and(|r| {
+            r.flags.contains(RowFlags::WRAPPED) || r.cells.iter().any(|c| !blank(c))
+        });
+        if snap.screen == Screen::Alternate || v.display_offset == 0 || !continues {
+            self.rows.clear();
+            self.key = None;
+            return;
+        }
+        let want = MAX_LINK_BYTES / (snap.cols.max(1) as usize) + 1;
+        let key = (v.top, v.display_offset, snap.cols);
+        if self.key == Some(key) && v.display_offset >= want {
+            return;
+        }
+        core.rows_below_viewport(want, &mut self.rows);
+        self.key = Some(key);
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+}
+
 /// 视口里认出来的链接，每行一份，按快照的 damage 增量更新。是从快照算出来的派生状态：交接、恢复
 /// 时不导出，导入以后第一次画时整份重算（§2.4）。
 #[derive(Default)]
 pub struct LinkCache {
     rows: Vec<Vec<LinkSpan>>,
+    /// 视口切开的链接在视口下面那几行上的段（行号接着视口编），只给 [`LinkCache::text`] 用，
+    /// 不交给渲染端；和它们所在的行
+    below_spans: Vec<LinkSpan>,
+    below: Vec<Row>,
     /// 上一次算的时候第 y 行和第 y + 1 行在同一组里。它们之后不再接着了，旧的那组也要整组重算。
     joined: Vec<bool>,
     paths: bool,
@@ -386,12 +452,22 @@ pub struct LinkCache {
 }
 
 impl LinkCache {
-    /// 吸收快照的 damage（在渲染端清掉它之前调）。`paths` 为 false 时不认路径（远端会话），它变了
+    /// 吸收快照的 damage（在渲染端清掉它之前调）。`below` 是和这份快照一起拷的视口下面的行
+    /// （[`BelowViewport::rows`]），变了就重算最后一组。`paths` 为 false 时不认路径（远端会话），它变了
     /// 整份重算。返回认出来的链接有没有变。
-    pub fn update(&mut self, snap: &RenderSnapshot, paths: bool) -> bool {
+    pub fn update(&mut self, snap: &RenderSnapshot, below: &[Row], paths: bool) -> bool {
         let n = snap.rows.len();
         self.scanned = 0;
         let d = &snap.damage;
+        let lines = Lines {
+            view: &snap.rows,
+            below,
+        };
+        let below_changed = below != self.below.as_slice();
+        if below_changed {
+            self.below.clear();
+            self.below.extend_from_slice(below);
+        }
         let mut dirty = vec![false; n];
         if d.full || self.rows.len() != n || paths != self.paths {
             self.paths = paths;
@@ -406,7 +482,7 @@ impl LinkCache {
                 self.joined.resize(n, false);
             }
             dirty.fill(true);
-            return self.rescan_dirty(snap, &dirty) || had;
+            return self.rescan_dirty(lines, &dirty) || had;
         }
         let mut changed = false;
         if d.scroll_up != 0 && n > 0 {
@@ -433,10 +509,14 @@ impl LinkCache {
         for y in d.rows.iter().filter(|&y| y < n) {
             dirty[y] = true;
         }
-        self.rescan_dirty(snap, &dirty) || changed
+        // 视口下面的行变了，或者滚动以后视口下面那几段的行号对不上了：重算最后一组
+        if n > 0 && (below_changed || (d.scroll_up != 0 && !self.below_spans.is_empty())) {
+            dirty[n - 1] = true;
+        }
+        self.rescan_dirty(lines, &dirty) || changed
     }
 
-    fn rescan_dirty(&mut self, snap: &RenderSnapshot, dirty: &[bool]) -> bool {
+    fn rescan_dirty(&mut self, lines: Lines<'_>, dirty: &[bool]) -> bool {
         let n = dirty.len();
         let mut changed = false;
         let mut y = 0;
@@ -447,52 +527,68 @@ impl LinkCache {
             }
             // 往上下扩到整组：按现在的内容接着的，加上上一次算的时候接着的。
             let mut a = y;
-            while a > 0 && (self.joined[a - 1] || joins_next(snap, a - 1)) {
+            while a > 0 && (self.joined[a - 1] || joins_next(lines, a - 1)) {
                 a -= 1;
             }
             let mut b = y;
-            while b + 1 < n && (self.joined[b] || joins_next(snap, b) || dirty[b + 1]) {
+            while b + 1 < n && (self.joined[b] || joins_next(lines, b) || dirty[b + 1]) {
                 b += 1;
             }
-            changed |= self.rescan_range(snap, a, b);
+            changed |= self.rescan_range(lines, a, b);
             y = b + 1;
         }
         changed
     }
 
-    /// 重算第 `a..=b` 行：按现在的内容切成组，每组单独认。
-    fn rescan_range(&mut self, snap: &RenderSnapshot, a: usize, b: usize) -> bool {
+    /// 重算第 `a..=b` 行：按现在的内容切成组，每组单独认。视口的最后一组接着视口下面的行。
+    fn rescan_range(&mut self, lines: Lines<'_>, a: usize, b: usize) -> bool {
+        let n = lines.view.len();
         let old: Vec<Vec<LinkSpan>> = self.rows[a..=b].iter_mut().map(std::mem::take).collect();
+        if b + 1 == n {
+            self.below_spans.clear();
+        }
         let mut start = a;
         for y in a..=b {
-            let joined = y < b && joins_next(snap, y);
+            let joined = y < b && joins_next(lines, y);
             self.joined[y] = joined;
             if joined {
                 continue;
             }
-            self.scan_unit(snap, start, y, &old, a);
+            let mut end = y;
+            if y + 1 == n {
+                while end + 1 < lines.len() && joins_next(lines, end) {
+                    end += 1;
+                }
+            }
+            self.scan_unit(lines, start, end, &old, a);
             start = y + 1;
         }
         self.scanned += b - a + 1;
+        // 视口下面那几段不交给渲染端，不算变：文字变了的话视口里那段的散列也变了
         old.iter().zip(&self.rows[a..=b]).any(|(o, n)| o != n)
     }
 
     fn scan_unit(
         &mut self,
-        snap: &RenderSnapshot,
+        lines: Lines<'_>,
         a: usize,
         b: usize,
         old: &[Vec<LinkSpan>],
         old_base: usize,
     ) {
+        let n = lines.view.len();
         let mut unit = std::mem::take(&mut self.unit);
         let mut found = std::mem::take(&mut self.found);
-        unit.build(snap, a..=b);
+        unit.build(lines, a..=b);
         scan(&unit.text, self.paths, &mut found);
         let mut pieces = Vec::new();
         for f in &found {
             pieces.clear();
             unit.pieces(f.start, f.end, |row, s, e| pieces.push((row, s, e)));
+            // 整个在视口下面的链接不算：看不见，也点不到
+            if pieces.first().is_none_or(|p| p.0 as usize >= n) {
+                continue;
+            }
             let hash = text_hash(&unit.text[f.start..f.end]);
             // 位置、种类、文字都没变的链接留着原来的 id：悬停记的是 id，同一组里别的行变了、整屏重写了
             // 都不该让它闪掉。
@@ -504,14 +600,18 @@ impl LinkCache {
                     id
                 });
             for &(row, start_col, end_col) in &pieces {
-                self.rows[row as usize].push(LinkSpan {
+                let span = LinkSpan {
                     row,
                     start_col,
                     end_col,
                     id,
                     kind: f.kind,
                     hash,
-                });
+                };
+                match self.rows.get_mut(row as usize) {
+                    Some(r) => r.push(span),
+                    None => self.below_spans.push(span),
+                }
             }
         }
         self.unit = unit;
@@ -531,12 +631,14 @@ impl LinkCache {
             .get(row as usize - base)?
             .iter()
             .find(|o| o.start_col == s && o.kind == kind && o.hash == hash)?;
+        // 视口下面那几段不比：文字的散列已经把它们算进去了
+        let n = self.rows.len();
         let same = old
             .iter()
             .flatten()
             .filter(|o| o.id == first.id)
             .map(|o| (o.row, o.start_col, o.end_col))
-            .eq(pieces.iter().copied());
+            .eq(pieces.iter().copied().filter(|p| (p.0 as usize) < n));
         same.then_some(first.id)
     }
 
@@ -564,11 +666,15 @@ impl LinkCache {
         self.rows.iter().flatten()
     }
 
-    /// `id` 那个链接在视口里的文字（几段按行接起来）。
+    /// `id` 那个链接的文字（几段按行接起来，包括视口下面补上的那几段）。
     pub fn text(&self, snap: &RenderSnapshot, id: u32) -> Option<String> {
         let mut out = String::new();
-        for s in self.spans().filter(|s| s.id == id) {
-            let row = snap.rows.get(s.row as usize)?;
+        let lines = Lines {
+            view: &snap.rows,
+            below: &self.below,
+        };
+        for s in self.spans().chain(&self.below_spans).filter(|s| s.id == id) {
+            let row = lines.get(s.row as usize)?;
             for cell in row.cells.get(s.start_col as usize..=s.end_col as usize)? {
                 if skipped(cell) {
                     continue;

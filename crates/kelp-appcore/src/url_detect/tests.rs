@@ -167,6 +167,7 @@ fn terminal(cols: u16, rows: u16) -> kelp_vt::Terminal {
 struct Screen {
     term: kelp_vt::Terminal,
     snap: RenderSnapshot,
+    below: BelowViewport,
     cache: LinkCache,
 }
 
@@ -175,14 +176,17 @@ impl Screen {
         Self {
             term: terminal(cols, rows),
             snap: RenderSnapshot::default(),
+            below: BelowViewport::default(),
             cache: LinkCache::default(),
         }
     }
 
+    /// 和 Pane 一样：取快照、紧接着拷视口下面的行，再认
     fn feed(&mut self, bytes: &str) -> bool {
         self.term.advance(bytes.as_bytes(), Instant::now());
         self.term.snapshot(&mut self.snap);
-        let changed = self.cache.update(&self.snap, true);
+        self.below.refresh(&self.term, &self.snap);
+        let changed = self.cache.update(&self.snap, self.below.rows(), true);
         self.snap.damage.clear();
         changed
     }
@@ -282,11 +286,11 @@ fn remote_sessions_find_no_paths() {
     let mut s = Screen::new(40, 3);
     s.term.advance(b"/tmp/a.png https://a.b", Instant::now());
     s.term.snapshot(&mut s.snap);
-    s.cache.update(&s.snap, false);
+    s.cache.update(&s.snap, &[], false);
     let texts: Vec<_> = s.links().into_iter().map(|(t, ..)| t).collect();
     assert_eq!(texts, ["https://a.b"]);
     // 换回本地，整份重算。
-    assert!(s.cache.update(&s.snap, true));
+    assert!(s.cache.update(&s.snap, &[], true));
     assert_eq!(s.links().len(), 2);
 }
 
@@ -297,7 +301,7 @@ fn nothing_is_scanned_without_damage() {
     assert!(s.cache.rows_scanned() > 0);
     // 只是光标闪烁、悬停变了：快照没有 damage。
     s.term.snapshot(&mut s.snap);
-    assert!(!s.cache.update(&s.snap, true));
+    assert!(!s.cache.update(&s.snap, &[], true));
     assert_eq!(s.cache.rows_scanned(), 0);
     // 改一行只重算那一组。
     s.feed("\x1b[5;1Hx");
@@ -326,7 +330,7 @@ fn a_link_keeps_its_id_across_full_rewrites_while_viewing_history() {
     s.term.advance(b"\r\n6", Instant::now());
     s.term.snapshot(&mut s.snap);
     assert!(s.snap.damage.full);
-    assert!(!s.cache.update(&s.snap, true));
+    assert!(!s.cache.update(&s.snap, &[], true));
     s.snap.damage.clear();
     assert_eq!(s.cache.at(at).unwrap().id, id);
 }
@@ -375,8 +379,16 @@ fn assert_matches_full_rescan(s: &Screen) {
     let mut full = LinkCache::default();
     let mut snap = s.snap.clone();
     snap.damage.mark_full();
-    full.update(&snap, true);
+    full.update(&snap, s.below.rows(), true);
     assert_eq!(s.links(), links_of(&full, &s.snap));
+    // 视口下面那几段也一样（id 两边各编各的，不比）
+    let below = |c: &LinkCache| -> Vec<_> {
+        c.below_spans
+            .iter()
+            .map(|l| (l.row, l.start_col, l.end_col, l.kind, l.hash))
+            .collect()
+    };
+    assert_eq!(below(&s.cache), below(&full));
 }
 
 #[test]
@@ -417,7 +429,7 @@ fn scrolling_down_out_the_tail_of_a_link_rescans_its_last_row() {
     s.snap.scroll_rows(-1);
     s.snap.rows[0].reset(20);
     assert_eq!(s.snap.damage.scroll_up, -1);
-    s.cache.update(&s.snap, true);
+    s.cache.update(&s.snap, &[], true);
     s.snap.damage.clear();
     assert_eq!(
         s.links(),
@@ -443,7 +455,7 @@ fn update_reports_moved_and_vanished_links() {
     // 换成远端会话，路径整份没了。
     let mut s = Screen::new(30, 3);
     s.feed("/tmp/a.png");
-    assert!(s.cache.update(&s.snap, false));
+    assert!(s.cache.update(&s.snap, &[], false));
     assert!(s.links().is_empty());
 }
 
@@ -481,7 +493,192 @@ fn incremental_updates_match_a_full_rescan() {
         let mut full = LinkCache::default();
         let mut snap = s.snap.clone();
         snap.damage.mark_full();
-        full.update(&snap, true);
+        full.update(&snap, s.below.rows(), true);
         assert_eq!(s.links(), links_of(&full, &s.snap), "step {step}");
     }
+}
+
+/// 回看历史时视口最后一行是折开的路径的前半截，扩展名在视口下面：拷来的行补上以后照样认出来，
+/// 只在视口里的那一段染色，打开用完整的路径。link 后面再写 `after` 行，视口往回 `after + 1` 行
+fn history_with_a_cut_link(link: &str, after: usize) -> Screen {
+    let mut s = Screen::new(40, 4);
+    let mut out = String::new();
+    for i in 0..20 {
+        out.push_str(&format!("l{i}\r\n"));
+    }
+    // link 折成两行：视口往回 after + 1 行时，最后一行是 link 的第一行
+    out.push_str(link);
+    for i in 0..after {
+        out.push_str(&format!("\r\nt{i}"));
+    }
+    s.feed(&out);
+    s.term
+        .scroll_viewport(ViewportScroll::Lines(after as i32 + 1));
+    s.feed("");
+    s
+}
+
+#[test]
+fn a_path_cut_by_the_bottom_edge_is_completed_from_below() {
+    let path = "/private/tmp/claude-501/run/screenshots/e18sk.png";
+    let s = history_with_a_cut_link(path, 6);
+    assert!(!s.below.rows().is_empty());
+    // 文字是完整的，段只有视口里那一行
+    assert_eq!(
+        s.links(),
+        [(path.to_owned(), LinkKind::Path, vec![(3, 0, 39)])]
+    );
+    let link = s
+        .cache
+        .link_at(&s.snap, ViewPoint { row: 3, col: 5 })
+        .unwrap();
+    assert_eq!(&*link.target, path);
+    // 不补的话认不出来
+    let mut bare = LinkCache::default();
+    bare.update(&s.snap, &[], true);
+    assert_eq!(bare.spans().count(), 0);
+    assert_matches_full_rescan(&s);
+}
+
+#[test]
+fn a_url_cut_by_the_bottom_edge_opens_in_full() {
+    let url = "https://example.com/aaaaaaaaaa/bbbbbbbbbb/cccccccccc";
+    let mut s = history_with_a_cut_link(url, 6);
+    let link = s
+        .cache
+        .link_at(&s.snap, ViewPoint { row: 3, col: 5 })
+        .unwrap();
+    assert_eq!(&*link.target, url);
+    assert_eq!(s.cache.spans().count(), 1, "视口下面那段不交给渲染端");
+    // 整份重算：id 不变，也不算变了
+    let id = link.id;
+    let mut snap = s.snap.clone();
+    snap.damage.mark_full();
+    assert!(!s.cache.update(&snap, s.below.rows(), true));
+    let again = s
+        .cache
+        .link_at(&s.snap, ViewPoint { row: 3, col: 5 })
+        .unwrap();
+    assert_eq!((again.id, &*again.target), (id, url));
+    // 回到底部：下面没有行了
+    s.term.scroll_viewport(ViewportScroll::Bottom);
+    s.feed("");
+    assert!(s.below.rows().is_empty());
+}
+
+/// 视口没动、要拷的行都在历史里：沿用上次拷的，不再拷。拿另一个内容不同、视口位置一样的终端来
+/// 刷新，沿用的话拿到的还是原来的行。要拷的行伸进了屏幕（还会变）时每次都拷。
+/// 40 列要拷 2048 / 40 + 1 = 52 行
+#[test]
+fn rows_below_are_copied_again_only_when_they_can_change() {
+    let a = "/private/tmp/claude-501/run/screenshots/e18sk.png";
+    let b = "/private/tmp/claude-501/run/screenshots/zzzzz.png";
+    // 往回 52 行：要拷的 52 行正好都在历史里
+    let (s, other) = (
+        history_with_a_cut_link(a, 51),
+        history_with_a_cut_link(b, 51),
+    );
+    let mut below = BelowViewport::default();
+    below.refresh(&s.term, &s.snap);
+    let first = below.rows().to_vec();
+    assert_eq!(first.len(), 52);
+    below.refresh(&other.term, &other.snap);
+    assert_eq!(below.rows(), first.as_slice(), "视口没动，沿用");
+    let mut moved = other.snap.clone();
+    moved.viewport.top += 1;
+    below.refresh(&other.term, &moved);
+    assert_ne!(below.rows(), first.as_slice(), "视口动了，重新拷");
+
+    let (s, other) = (history_with_a_cut_link(a, 6), history_with_a_cut_link(b, 6));
+    below.refresh(&s.term, &s.snap);
+    let first = below.rows().to_vec();
+    below.refresh(&other.term, &other.snap);
+    assert_ne!(below.rows(), first.as_slice(), "伸进了屏幕，重新拷");
+}
+
+/// 快照没有 damage、只有视口下面的行变了（屏幕上接着的那截被改写）：最后一组照样重算
+#[test]
+fn a_change_below_the_viewport_alone_rescans_the_last_group() {
+    let mut s = history_with_a_cut_link("/private/tmp/claude-501/run/screenshots/e18sk.png", 6);
+    let other = history_with_a_cut_link("/private/tmp/claude-501/run/screenshots/zzzzz.png", 6);
+    assert!(s.snap.damage.is_empty());
+    assert!(s.cache.update(&s.snap, other.below.rows(), true));
+    assert_eq!(
+        s.links(),
+        [(
+            "/private/tmp/claude-501/run/screenshots/zzzzz.png".to_owned(),
+            LinkKind::Path,
+            vec![(3, 0, 39)]
+        )]
+    );
+    assert!(
+        !s.cache.update(&s.snap, other.below.rows(), true),
+        "没变就不算"
+    );
+}
+
+/// 和被切开的链接同一组、整个在视口下面的链接：看不见，不认
+#[test]
+fn links_wholly_below_the_viewport_are_dropped() {
+    let url = "https://example.com/aaaaaaaaaa/bbbbbbbbbb/cccccccccc";
+    let s = history_with_a_cut_link(&format!("{url} https://example.org/z"), 6);
+    assert_eq!(
+        s.links(),
+        [(url.to_owned(), LinkKind::Url, vec![(3, 0, 39)])]
+    );
+    assert_eq!(s.cache.below_spans.len(), 1);
+    assert_matches_full_rescan(&s);
+}
+
+/// 行数变了（改了窗口大小），旧的链接一个不剩：也算变了
+#[test]
+fn losing_every_link_to_a_row_count_change_is_a_change() {
+    let mut s = Screen::new(30, 3);
+    s.feed("https://a.b");
+    let mut snap = s.snap.clone();
+    snap.rows.truncate(2);
+    snap.rows[0].reset(30);
+    snap.damage.mark_full();
+    assert!(s.cache.update(&snap, &[], true));
+    assert_eq!(s.cache.spans().count(), 0);
+}
+
+/// 视口在底部、最后一行没字：不拷视口下面的行
+#[test]
+fn rows_below_are_not_copied_at_the_bottom_or_after_a_blank_row() {
+    let mut s = Screen::new(40, 4);
+    let mut out = String::new();
+    for i in 0..60 {
+        out.push_str(&format!("l{i}\r\n"));
+    }
+    s.feed(&out);
+    // 在底部：最后一行是空的光标行，换成有字的也不拷
+    s.snap.rows[3].cells[0].ch = 'x';
+    let mut below = BelowViewport::default();
+    below.refresh(&s.term, &s.snap);
+    assert_eq!((below.rows().len(), below.key), (0, None));
+    // 回看历史、最后一行是空行（l30 后面那段由 \r\n 隔开，每行都有字，所以造一个空行）
+    s.feed("\r\n\r\n");
+    for i in 0..10 {
+        s.feed(&format!("m{i}\r\n"));
+    }
+    s.term.scroll_viewport(ViewportScroll::Lines(11));
+    s.feed("");
+    assert!(s.snap.rows[3].cells.iter().all(blank), "最后一行是空行");
+    below.refresh(&s.term, &s.snap);
+    assert_eq!((below.rows().len(), below.key), (0, None));
+}
+
+/// 内容下移，视口最后一行那截被切开的链接移出了视口：视口下面那几段也要跟着清掉（快照的约定允许
+/// 下移，kelp-vt 现在不报，这里手动转快照）
+#[test]
+fn scrolling_down_drops_the_pieces_below_the_viewport() {
+    let mut s = history_with_a_cut_link("/private/tmp/claude-501/run/screenshots/e18sk.png", 6);
+    assert_eq!(s.cache.below_spans.len(), 1);
+    s.snap.scroll_rows(-1);
+    s.snap.rows[0].reset(40);
+    s.cache.update(&s.snap, s.below.rows(), true);
+    s.snap.damage.clear();
+    assert!(s.links().is_empty());
+    assert_matches_full_rescan(&s);
 }
