@@ -349,7 +349,11 @@ impl Packed {
         let mut r = In::new(&self.data);
         let styles = r.upto(MAX_STYLE_CAP as u64)?;
         // 样式表要求表里的样式互不相同、没有默认样式（`StyleTable::adopt`）。
-        let mut seen = std::collections::HashSet::with_capacity(styles as usize);
+        // 页里样式多时这张表每页都建一次：用 Fx，不用 std 的 SipHash（量过占导入的一成多）。
+        let mut seen = std::collections::HashSet::with_capacity_and_hasher(
+            styles as usize,
+            super::super::fxhash::FxBuild::default(),
+        );
         for _ in 0..styles {
             let mut color = || {
                 Ok(match r.raw(1)?[0] {

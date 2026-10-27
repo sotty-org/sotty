@@ -5,7 +5,8 @@
 //!
 //! 场景：`empty`（80×24，没有历史）、`ascii`、`sgr`（200×50，scrollback 50 MiB，用 vt-bench 的
 //! a_ascii、b_sgr 填满，压缩关）、`ascii-packed`、`sgr-packed`（同上，能压的页全压完）、`panes`、
-//! `panes-packed`（50 个 a_ascii 的 pane，串行和 8 线程）。不给就全跑。
+//! `panes-packed`（50 个 a_ascii 的 pane，串行和 8 线程）。不给就全跑。`profile-import`、
+//! `profile-import-packed` 反复导入 10 s，给采样器（`sample <pid>`）看时间花在哪，只有点名时才跑。
 //!
 //! 内存用计数的分配器：峰值减去开始时的在用字节数。页的格子数组不走全局分配器（`PageBuf`），导入时新终端
 //! 的页另看"终端"那一项（`memory_stats`）。"整块"是导出进一个 `Vec`，"流式"是边导出边丢
@@ -257,5 +258,22 @@ fn main() {
     }
     if want("panes-packed") {
         panes("a_ascii 全压", &ascii, true);
+    }
+    // 给采样器用（不在默认的场景里）：反复导入同一份状态 10 s，看时间花在哪。
+    for (key, input, packed) in [
+        ("profile-import", &sgr, false),
+        ("profile-import-packed", &sgr, true),
+    ] {
+        if args.iter().any(|a| a == key) {
+            let bytes = export(&filled(input, packed));
+            eprintln!("pid {}，开始反复导入", std::process::id());
+            let t0 = Instant::now();
+            let mut n = 0;
+            while t0.elapsed() < Duration::from_secs(10) {
+                drop(import(&bytes));
+                n += 1;
+            }
+            println!("{key}: {n} 次，平均 {:.2} ms", ms(t0.elapsed()) / n as f64);
+        }
     }
 }
