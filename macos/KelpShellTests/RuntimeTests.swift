@@ -804,6 +804,111 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(NSPasteboard.general.changeCount, general, "the user's clipboard")
     }
 
+    /// 手动跑的测量（macos-accessibility.md §7.2）：真库开 50 个 tab、按状态分组，Swift 每次重取 chrome
+    /// 付的（a11yChrome()，chrome 没变时字节一样，只取不解码），以及只取、只解码的，各取 50 次里最快的。KELP_A11Y_BENCH 给一个文件路径（经 xcodebuild 时写成 TEST_RUNNER_KELP_A11Y_BENCH），结果
+    /// 追加一行到那里（xctest 的 stdout 不进 xcodebuild 的输出），原样的 JSON 存到 <文件>.json。没给时跳过。
+    func testChromeFetchAndDecodeCost() throws {
+        guard let out = ProcessInfo.processInfo.environment["KELP_A11Y_BENCH"] else {
+            throw XCTSkip("set KELP_A11Y_BENCH")
+        }
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        // 菜单命令发给 key window。
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        let newTab = try commandID(runtime, "New Tab")
+        for _ in 1..<50 { runtime.perform(newTab, isRepeat: false) }
+        waitUntil("50 tabs", controller.tabs.tabs.count, timeout: 60, tick: { runtime.tick() }) { $0 == 50 }
+        runtime.perform(try commandID(runtime, "By Status"), isRepeat: false)
+        runtime.tick()
+        _ = controller.drawFrame(0)
+        let handle = try XCTUnwrap(controller.handle)
+        let raw = { () -> Data in
+            var json = kelp_string_s()
+            XCTAssertTrue(kelp_window_a11y_chrome(handle, &json))
+            defer { kelp_string_free(json) }
+            return Clipboard.data(json)
+        }
+        let data = raw()
+        let decoded = try XCTUnwrap(A11yChrome(json: data))
+        XCTAssertEqual(decoded.items.filter { Int32($0.kind) == KELP_A11Y_ITEM_TAB }.count, 50)
+        XCTAssertTrue(decoded.items.contains { Int32($0.kind) == KELP_A11Y_ITEM_GROUP })
+        func best(_ body: () -> Void) -> Double {
+            var best = UInt64.max
+            for _ in 0..<50 {
+                let t = DispatchTime.now().uptimeNanoseconds
+                body()
+                best = min(best, DispatchTime.now().uptimeNanoseconds - t)
+            }
+            return Double(best) / 1000
+        }
+        let both = best { _ = controller.a11yChrome() }
+        let fetch = best { _ = raw() }
+        let decode = best { _ = A11yChrome(json: data) }
+        let serialization = best { _ = try? JSONSerialization.jsonObject(with: data) }
+        let line = String(
+            format: "a11yChrome (unchanged) %.1f us, fetch %.1f us, decode %.1f us, JSONSerialization %.1f us, %d bytes, %d items\n",
+            both, fetch, decode, serialization, data.count, decoded.items.count)
+        // 原样的 JSON 也存一份（<文件>.json），给 release 构建的解码比较用。
+        try data.write(to: URL(fileURLWithPath: out + ".json"))
+        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: out))
+        defer { try? file.close() }
+        try file.seekToEnd()
+        try file.write(contentsOf: Data(line.utf8))
+    }
+
+    /// 真库的 chrome：字节没变时 a11yChrome() 不再解码，返回上一份；开了新 tab，字节变了，才再解一次。
+    func testUnchangedChromeIsNotDecodedAgain() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        let decode = TerminalWindowController.decodeChrome
+        defer { TerminalWindowController.decodeChrome = decode }
+        var decoded = 0
+        TerminalWindowController.decodeChrome = {
+            decoded += 1
+            return decode($0)
+        }
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        _ = controller.drawFrame(0)
+        let first = try XCTUnwrap(controller.a11yChrome())
+        XCTAssertEqual(decoded, 1)
+        _ = controller.drawFrame(0)
+        XCTAssertEqual(controller.a11yChrome(), first)
+        XCTAssertEqual(controller.a11yChrome(), first)
+        XCTAssertEqual(decoded, 1, "the same bytes are not decoded again")
+
+        runtime.perform(try commandID(runtime, "New Tab"), isRepeat: false)
+        waitUntil("a second tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 2 }
+        _ = controller.drawFrame(0)
+        let second = try XCTUnwrap(controller.a11yChrome())
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(second.items.filter { Int32($0.kind) == KELP_A11Y_ITEM_TAB }.count, 2)
+        XCTAssertEqual(decoded, 2)
+        XCTAssertEqual(controller.a11yChrome(), second)
+        XCTAssertEqual(decoded, 2)
+    }
+
     /// VoiceOver 读的屏幕文字来自真库：等提示符时一直经缓存读，缓存不作废就永远是第一次取的那份；
     /// 画完一帧（drawFrame）、改完尺寸（resize 里 Rust 也画了一帧）都作废。不用 display link，显示器
     /// 睡着也照样出帧。

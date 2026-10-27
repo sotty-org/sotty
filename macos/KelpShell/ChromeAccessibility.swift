@@ -231,7 +231,8 @@ final class ChromeGroup: NSAccessibilityElement {
 
 /// 一个窗口的 tab 条或侧栏的元素。被问时才向 Rust 取（kelp_window_a11y_chrome），画完一帧作废
 /// （invalidate），下次被问时再取；整份和上次一样（连 TABS_CHANGED 也一样）时不动元素、不发通知。
-/// 顺序变了（多了、少了、挪了）发 .layoutChanged；已有的元素 label、value 变了发 .titleChanged、.valueChanged。
+/// 顺序变了（多了、少了、挪了）发 .layoutChanged；已有的元素 label、value 变了发 .titleChanged、.valueChanged；
+/// 拿掉的元素发 .uiElementDestroyed。
 @MainActor
 final class ChromeAccessibility {
     private(set) weak var view: TerminalView?
@@ -290,6 +291,8 @@ final class ChromeAccessibility {
             ordered.append(element)
             if item.visible { visible.append(element) }
         }
+        // 拿掉的项（tab 关了、组没了、按钮藏起来了）：告诉 VoiceOver，光标不停在没了的元素上。
+        let destroyed = elements.filter { kept[$0.key] == nil }.map(\.value)
         (chrome, self.tabs, elements, children) = (next, tabs, kept, ordered)
         group.setAccessibilityChildren(ordered)
         group.setAccessibilityVisibleChildren(visible)
@@ -297,6 +300,7 @@ final class ChromeAccessibility {
         group.setAccessibilityOrientation(next?.vertical == true ? .vertical : .horizontal)
         group.rect = next?.bar ?? ordered.map(\.rect).reduce(CGRect?.none) { $0?.union($1) ?? $1 }
         if let view { group.setAccessibilityParent(view.superview ?? view) }
+        for element in destroyed { Accessibility.post(element, .uiElementDestroyed, nil) }
         for (element, notification) in notices { Accessibility.post(element, notification, nil) }
         if ordered.map(\.key) != before, !before.isEmpty {
             Accessibility.post(group, .layoutChanged, nil)
@@ -339,9 +343,17 @@ extension TerminalView {
         chrome.gridFrame ?? super.accessibilityFrame()
     }
 
-    /// 指针（VoiceOver 的"跟随鼠标"）落在 tab 条、侧栏的一项上时给那一项。
+    /// 指针（VoiceOver 的"跟随鼠标"）落在 tab 条、侧栏的一项上时给那一项。盖在上面的控件（改名的
+    /// 输入框、查找栏）优先：它们是这个 view 的 subview，画在 chrome 上面。这个 view 自己是元素，
+    /// 默认的 hit test 不往 subview 里找，所以交给最上面那个盖住这一点的。
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
-        chrome.element(at: point) ?? super.accessibilityHitTest(point)
+        if let window {
+            let local = convert(window.convertPoint(fromScreen: point), from: nil)
+            if let top = subviews.last(where: { !$0.isHidden && $0.frame.contains(local) }) {
+                return top.accessibilityHitTest(point)
+            }
+        }
+        return chrome.element(at: point) ?? super.accessibilityHitTest(point)
     }
 }
 
@@ -353,7 +365,10 @@ extension TerminalContainer {
         return chrome.children.isEmpty ? [terminal] : [chrome.group, terminal]
     }
 
+    /// 终端区（连同画在里面的 chrome）交给 TerminalView 判断。
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
-        terminal.chrome.element(at: point) ?? super.accessibilityHitTest(point)
+        guard let window, terminal.frame.contains(convert(window.convertPoint(fromScreen: point), from: nil))
+        else { return super.accessibilityHitTest(point) }
+        return terminal.accessibilityHitTest(point)
     }
 }

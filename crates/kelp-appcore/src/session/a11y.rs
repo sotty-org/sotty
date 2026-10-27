@@ -65,7 +65,7 @@ impl A11yChrome {
 }
 
 /// chrome 上的一个元素。种类的编号是 kelp.h 的 `KELP_A11Y_ITEM_*`（[`A11yItem::kind`]）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum A11yItem {
     Tab {
         id: TabId,
@@ -93,6 +93,45 @@ pub enum A11yItem {
         rect: Rect,
         by: GroupBy,
     },
+}
+
+// 组的 label 只给字节数：组名可能是项目的文件夹名。A11yChrome 的 Debug 经过这里，也不带原文。
+impl std::fmt::Debug for A11yItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            A11yItem::Tab { id, rect, visible } => f
+                .debug_struct("Tab")
+                .field("id", id)
+                .field("rect", rect)
+                .field("visible", visible)
+                .finish(),
+            A11yItem::Group {
+                id,
+                rect,
+                visible,
+                expanded,
+                label,
+            } => f
+                .debug_struct("Group")
+                .field("id", id)
+                .field("rect", rect)
+                .field("visible", visible)
+                .field("expanded", expanded)
+                .field("label_bytes", &label.len())
+                .finish(),
+            A11yItem::NewTab { rect } => f.debug_struct("NewTab").field("rect", rect).finish(),
+            A11yItem::SidebarToggle { rect, collapsed } => f
+                .debug_struct("SidebarToggle")
+                .field("rect", rect)
+                .field("collapsed", collapsed)
+                .finish(),
+            A11yItem::GroupMenu { rect, by } => f
+                .debug_struct("GroupMenu")
+                .field("rect", rect)
+                .field("by", by)
+                .finish(),
+        }
+    }
 }
 
 impl A11yItem {
@@ -344,9 +383,14 @@ impl Session {
     }
 
     /// VoiceOver 对 chrome 上一个元素的动作（kelp.h 的 `kelp_window_a11y_perform`），和点了一样。
-    /// 按现在的 [`Session::a11y_chrome`] 找；找不到、这一项不支持这个动作时返回 false，记 debug
-    /// （只记种类、编号和动作）。
+    /// 按现在的 [`Session::a11y_chrome`] 找；挂着 sheet、找不到、这一项不支持这个动作时返回 false，
+    /// 记 debug（只记种类、编号和动作）。
     pub fn a11y_perform(&mut self, win: WindowId, kind: u8, id: u64, action: A11yAction) -> bool {
+        // 和拖放一样：挂着 sheet（确认框）时不动 tab，免得新的确认顶掉还没答的那个。
+        if self.sheet_shown(win) {
+            debug!("a11y_perform: a sheet is up");
+            return false;
+        }
         let item = self.a11y_chrome(win).and_then(|c| {
             c.items
                 .into_iter()
