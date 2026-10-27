@@ -282,6 +282,39 @@ fn relative_paths_open_from_the_pane_directory() {
 /// 前台在跑别的程序时，相对路径接到它此刻的目录上（agent 自己 cd 过的情况），不用 OSC 7 报的。
 #[test]
 #[cfg(target_os = "macos")]
+fn a_reused_link_id_does_not_carry_the_old_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!(
+            "cd '{}'; printf '%s\\n' 'see out/shot.png'; exec sleep 30",
+            dir.display()
+        ),
+    );
+    let link = wait_for_link(&mut h, 4);
+    let HoveredLink::Detected(d) = &link else {
+        unreachable!()
+    };
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    let pane = h.app.panes.get_mut(pane).unwrap();
+    // 正悬停的是另一个链接，只是 id 一样（id 用完一圈以后会复用）：不能沿用它的目录
+    pane.hovered_link = Some(HoveredLink::Detected(DetectedLink {
+        target: "old/shot.png".into(),
+        base: Some(Path::new("/elsewhere").into()),
+        ..d.clone()
+    }));
+    let HoveredLink::Detected(got) = pane.with_base(link.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(got.base.as_deref(), Some(dir.as_path()));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
 fn relative_paths_follow_a_program_in_the_foreground() {
     let reported = tempfile::tempdir().unwrap();
     let reported = reported.path().canonicalize().unwrap();

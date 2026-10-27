@@ -143,6 +143,23 @@ fn relative_paths_need_a_slash_and_a_boundary() {
         found("https://example.com/docs/a.png", true),
         [("https://example.com/docs/a.png", LinkKind::Url)]
     );
+    assert_eq!(
+        found(
+            "https://a.b/x.png /tmp/c.png https://d.e/f/g.png docs/h.png",
+            true
+        ),
+        [
+            ("https://a.b/x.png", LinkKind::Url),
+            ("/tmp/c.png", LinkKind::Path),
+            ("https://d.e/f/g.png", LinkKind::Url),
+            ("docs/h.png", LinkKind::Path),
+        ]
+    );
+    // 网址里 `=`、`(` 后面像路径的也不另认
+    assert_eq!(
+        found("https://a.b/?next=/tmp/x.png&f=(docs/y.png)", true),
+        [("https://a.b/?next=/tmp/x.png&f=(docs/y.png)", LinkKind::Url)]
+    );
 }
 
 /// 只有相对路径要接目录：`/`、`~/` 开头的和网址不算。
