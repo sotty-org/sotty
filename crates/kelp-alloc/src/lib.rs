@@ -24,7 +24,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 mod page_buf;
 
 pub use page_buf::{
-    POOL_LIMIT, PageBuf, PageBufStats, ZeroBits, page_buf_stats, recycling, reset_page_buf_peak,
+    POOL_LIMIT, PageBuf, PageBufStats, SPARE_LIMIT, ZeroBits, page_buf_stats, recycling,
+    reset_page_buf_peak,
 };
 
 /// 从这么大起直接向系统要页：xzone 从这里起按 huge chunk 处理、放进上面说的缓存。

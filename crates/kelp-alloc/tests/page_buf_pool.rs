@@ -1,5 +1,6 @@
 //! macOS：放进池子的格子数组不算 footprint；从池子里拿出来是全 0，写过以后重新算进去；缩小时尾部当场
-//! 不算；`recycling` 里释放的结束时才不算，复用时用不到的尾部当场不算。footprint 是 `proc_pid_rusage` 的 `ri_phys_footprint`，和 `task_info` 的 `TASK_VM_INFO`、
+//! 不算；`recycling` 里释放的留着最多 `SPARE_LIMIT`、结束时才不算，多了的当场不算；复用时用不到的尾部
+//! 当场不算。footprint 是 `proc_pid_rusage` 的 `ri_phys_footprint`，和 `task_info` 的 `TASK_VM_INFO`、
 //! 活动监视器的"内存"是同一个数。
 //!
 //! 单独一个测试二进制：footprint 是进程级的，别的测试线程会干扰。
@@ -9,7 +10,7 @@
 #[cfg(target_os = "macos")]
 #[test]
 fn pooled_pages_leave_the_footprint() {
-    use kelp_alloc::{PageBuf, page_buf_stats};
+    use kelp_alloc::{PageBuf, SPARE_LIMIT, page_buf_stats};
 
     unsafe extern "C" {
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
@@ -84,10 +85,19 @@ fn pooled_pages_leave_the_footprint() {
     for b in &mut bufs {
         b.fill(3);
     }
+    // 30 MiB 里留着不标的只有 SPARE_LIMIT，其余当场放进池子。
     kelp_alloc::recycling(|| {
         drop(bufs);
         let inside = footprint();
-        assert!(inside >= base + size * 9 / 10, "recycling 里释放的提前标了");
+        assert!(
+            inside >= base + SPARE_LIMIT * 9 / 10,
+            "recycling 里释放的提前标了"
+        );
+        assert!(
+            inside <= base + SPARE_LIMIT + slack,
+            "recycling 里留着的超过上限：footprint 多 {:.1} MiB",
+            mib(inside.saturating_sub(base))
+        );
     });
     let after = footprint();
     assert!(
@@ -103,15 +113,20 @@ fn pooled_pages_leave_the_footprint() {
         b.fill(4);
     }
     kelp_alloc::recycling(|| {
-        let mut ptrs: Vec<*const u64> = big.iter().map(|b| b.as_ptr()).collect();
+        let ptrs: Vec<*const u64> = big.iter().map(|b| b.as_ptr()).collect();
         drop(big);
+        // 留着的是上限以内的那几块，其余的进了池子。
+        let kept = page_buf_stats().spare / round(2 * len * size_of::<u64>());
+        assert!(kept > 0, "一块也没留");
         let recycled = page_buf_stats().recycled;
         let mut small: Vec<PageBuf<u64>> = (0..n).map(|_| PageBuf::zeroed(len)).collect();
-        assert_eq!(page_buf_stats().recycled, recycled + n, "没有全部复用");
-        let mut got: Vec<*const u64> = small.iter().map(|b| b.as_ptr()).collect();
-        ptrs.sort();
-        got.sort();
-        assert_eq!(got, ptrs, "拿的不是刚释放的那些");
+        assert_eq!(
+            page_buf_stats().recycled,
+            recycled + kept,
+            "留着的没有全部复用"
+        );
+        let mine = small.iter().filter(|b| ptrs.contains(&b.as_ptr())).count();
+        assert!(mine >= kept, "拿的不是刚释放的那些");
         for b in &mut small {
             b.fill(5);
         }
