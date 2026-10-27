@@ -151,31 +151,32 @@ fn a_child_that_can_only_be_hung_up_late_still_is() {
     }
 }
 
-/// 会话首进程接住 SIGHUP、不转发（这里用 perl 当首进程：把 sleep 放进自己的进程组设成前台，
-/// SIGHUP 来了什么也不做），关 tab 以后前台的 sleep 也要在期限内退出。【实测】（macOS 27）关 master
-/// 只挂断会话首进程，前台进程组收不到，所以要由 drop 自己发；不发时 sleep 一直留着。
-#[test]
-fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
-    let script = r#"
+/// 用 perl 当会话首进程起一个 PTY：它接住 SIGHUP、什么也不做（不转发），`script` 再按需要
+/// 起前台作业，打印 `FG=<pid>` 和 `READY` 以后等它退出。返回 PTY 和前台那个进程的 pid。
+fn perl_leader(script: &str, env: HashMap<String, String>) -> (pty::Pty, i32) {
+    let script = format!(
+        r#"
         use POSIX ();
-        $SIG{HUP} = sub {};
-        $SIG{TTOU} = "IGNORE";
-        my $pid = fork();
-        if ($pid == 0) { POSIX::setpgid(0, 0); exec("sleep", "30"); }
-        POSIX::setpgid($pid, $pid);
-        POSIX::tcsetpgrp(0, $pid) or die "tcsetpgrp: $!";
-        print "FG=$pid\n";
-        while (waitpid($pid, 0) != $pid) {}
-    "#;
+        use Time::HiRes ();
+        sub note {{
+            open(my $f, ">>", $ENV{{KELP_HUP_LOG}}) or die "log: $!";
+            printf $f "%s %.6f\n", $_[0], Time::HiRes::time();
+            close $f;
+        }}
+        $SIG{{HUP}} = sub {{ note("leader") if $ENV{{KELP_HUP_LOG}} }};
+        $SIG{{TTOU}} = "IGNORE";
+        {script}
+        "#
+    );
     let options = Options {
         shell: Some(pty::Shell::new(
             "/usr/bin/perl".to_owned(),
-            vec!["-e".to_owned(), script.to_owned()],
+            vec!["-e".to_owned(), script],
         )),
+        env,
         ..Options::default()
     };
     let pty = pty::new(&options, SIZE).unwrap();
-    let pgid = pty.child_pid() as i32;
     let mut out = Vec::new();
     let started = Instant::now();
     let fg = loop {
@@ -187,12 +188,14 @@ fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
                 .collect();
             digits.parse::<i32>().ok()
         });
-        if let Some(pid) = pid {
+        if let Some(pid) = pid
+            && text.contains("READY")
+        {
             break pid;
         }
         assert!(
             started.elapsed() < Duration::from_secs(10),
-            "no FG= line: {text:?}"
+            "no FG= and READY: {text:?}"
         );
         let mut buf = [0u8; 256];
         match pty.file().read(&mut buf) {
@@ -200,12 +203,15 @@ fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
             _ => std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    // 等 `exec sleep` 换上去。
-    std::thread::sleep(Duration::from_millis(100));
-    // SAFETY: 信号 0 只做检查；fg 是这个测试的 perl 刚 fork 出来的。
-    let alive = || unsafe { libc::kill(fg, 0) } == 0;
-    assert!(alive(), "sleep {fg} did not start");
+    (pty, fg)
+}
 
+/// drop `pty`，等 `fg` 在期限内退出；没退的杀掉再报失败。
+fn drop_and_expect_gone(pty: pty::Pty, fg: i32) {
+    let pgid = pty.child_pid() as i32;
+    // SAFETY: 信号 0 只做检查；fg 是这个测试的 perl 起的。
+    let alive = || unsafe { libc::kill(fg, 0) } == 0;
+    assert!(alive(), "{fg} did not start");
     let dropper = std::thread::spawn(move || drop(pty));
     let started = Instant::now();
     while alive() && started.elapsed() < GONE_WITHIN {
@@ -213,7 +219,7 @@ fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
     }
     let survived = alive();
     if survived {
-        // SAFETY: 只杀这个测试自己起的 sleep；它没了 perl 跟着退出。
+        // SAFETY: 只杀这个测试自己起的进程；它没了 perl 跟着退出。
         unsafe { libc::kill(fg, libc::SIGKILL) };
     }
     if !joins_within(&dropper, KILLED_DROP_RETURNS_WITHIN) {
@@ -224,8 +230,75 @@ fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
     dropper.join().unwrap();
     assert!(
         !survived,
-        "the foreground sleep {fg} survived closing the tab"
+        "the foreground job {fg} survived closing the tab"
     );
+}
+
+/// 会话首进程不转发 SIGHUP 时，关 tab 也要挂断前台作业，而且第一次挂断（关 master 之前那次）
+/// 就要发到，补发时也要发。【实测】（macOS 27）关 master 只挂断会话首进程，前台进程组收不到。
+/// 前台作业记下每次收到 SIGHUP 的时间，第二次才退出：只在第一次发的话它留下；只在补发时发的话，
+/// 它第一次收到比首进程晚一个补发间隔（100 ms）。
+#[test]
+fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
+    let log = std::env::temp_dir().join(format!("kelp-test-pty-hangup-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let env = HashMap::from([("KELP_HUP_LOG".to_owned(), log.to_str().unwrap().to_owned())]);
+    let (pty, fg) = perl_leader(
+        r#"
+        my $pid = fork();
+        if ($pid == 0) {
+            POSIX::setpgid(0, 0);
+            my $n = 0;
+            $SIG{HUP} = sub { note("fg"); exit 0 if ++$n == 2 };
+            print "FG=$$\n";
+            sleep 1 while 1;
+        }
+        POSIX::setpgid($pid, $pid);
+        POSIX::tcsetpgrp(0, $pid) or die "tcsetpgrp: $!";
+        print "READY\n";
+        while (waitpid($pid, 0) != $pid) {}
+        "#,
+        env,
+    );
+    drop_and_expect_gone(pty, fg);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let _ = std::fs::remove_file(&log);
+    let first = |who: &str| -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(who)?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no {who} line: {text:?}"))
+    };
+    let late = first("fg ") - first("leader ");
+    assert!(
+        late < 0.05,
+        "the foreground job got its first SIGHUP {late:.3} s after the leader: {text:?}"
+    );
+}
+
+/// 前台是流水线、组长先退出（`a | b` 里 a 先退）：组里剩下的 b 也要挂断。组长的 getsid 这时已经
+/// 查不到，只看组长的话会漏掉。
+#[test]
+fn the_rest_of_a_foreground_pipeline_is_hung_up_after_its_leader_exits() {
+    let (pty, fg) = perl_leader(
+        r#"
+        my $a = fork();
+        if ($a == 0) { POSIX::setpgid(0, 0); sleep 1 while 1; }
+        POSIX::setpgid($a, $a);
+        my $b = fork();
+        if ($b == 0) { POSIX::setpgid(0, $a); exec("sleep", "30"); }
+        POSIX::setpgid($b, $a);
+        POSIX::tcsetpgrp(0, $a) or die "tcsetpgrp: $!";
+        kill "KILL", $a;
+        waitpid($a, 0);
+        print "FG=$b\n";
+        print "READY\n";
+        while (waitpid($b, 0) != $b) {}
+        "#,
+        HashMap::new(),
+    );
+    // 等 `exec sleep` 换上去。
+    std::thread::sleep(Duration::from_millis(100));
+    drop_and_expect_gone(pty, fg);
 }
 
 /// 测量：drop 一个已经起好的 PTY 要多久（挂断、关 master、等子进程退出并收尸），以及从 drop

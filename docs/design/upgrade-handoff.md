@@ -545,6 +545,10 @@
   ee6ba079 里有修法，没复查：`partial_utf8` 必须是一个字符没写完的前缀；读的时候页先不解开，按下界记账、修剪，`finish()` 再解开留下来的页、重算账；另并进复查员的变异 fuzz（`tests/handoff_fuzz.rs`，要 feature invariants）。只跑过相关的几个测试，全套检查和变异核对都没跑。【读源码】上面说过导入在产品里走不到，所以 main 上这两处现在碰不到。
 - `dev/kelp-handoff-3b` 8a635682：`TerminalCore::export_state`（默认 Unsupported）、`ExportReport` 挪进 kelp-core；appcore 的 `CoreImporter` 和 FakeCore 的导出、导入；ffi 装上 kelp-vt 的导入；kelp-term 重起的 PTY 线程先跑一次定时器（h2-2 复查第 6 条）；去掉 drop 时再核对会话首进程那一步，靠退出监视。还缺 ffi 的往返测试、文档、变异、全套检查。
 
+**恢复时另要做的**：
+
+- `Adopted::hang_up`（接过来的子进程关 tab 时走的那条）只给会话首进程的组发 SIGHUP，没有像 `hang_up_spawned` 那样给前台进程组发（main 70af30c5 起普通 tab 有）。macOS 关 master 只挂断会话首进程，首进程不转发时前台作业会留下。恢复时照 `hang_up_spawned` 补上，连同 `group_in_session` 的核对和测试。
+
 **第 3 段（H3）的方案**（kelp-10 10-27 已同意，没开工的部分）：
 
 分四支，顺序 3b → 3a → 3c → 3d，每支单独交审。
