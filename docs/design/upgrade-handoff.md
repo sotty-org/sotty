@@ -530,4 +530,62 @@
 
 ### 12.3 Rust（kelp-d9）
 
-（kelp-d9 补。）
+**已经在 main 上的**（main 85e0f964）：
+
+- H0：kelp.h ABI 28 的交接接口，Rust 这边全是存根（c368ef4f）。`kelp_app_set_installed_version` 和 `KELP_A11Y_ITEM_RESTART` 是真的。`restart_requested` 只记 debug，命令表里没有 RESTART，菜单 JSON 不给 `restart` 键。
+- H1：kelp-vt 状态的导出、导入（87a81671），kitty 图片和摆放一起交（1774774d），所以没有单独的 H1b。【读源码】导入目前只有 kelp-vt 自己的测试、`examples/handoff_bench.rs` 和 difftest 在调，产品里走不到。
+- H2：kelp-term 的 `pause`、`into_handoff`、`adopt`（59354099）；h2-2（85e0f964）：adopt 先注册退出监视，再用 tcgetsid 核对 pid 还是会话首进程，master 设 FD_CLOEXEC。
+
+**暂停的分支**（WIP 提交，没复查，不能直接合；worktree 已删，分支留着）：
+
+- `dev/kelp-vt-export-harden` ee6ba079：导入时对坏输入加固。f8b78536 复查没过，两处必须改：
+  1. `partial_utf8` 只查了长度，不是某个字符开头的字节（例如 "ab"、一个完整的字符）也收，之后会 panic；
+  2. 50 MiB 上限下大量很大的空页逐页解开再修剪，复查员量到一共分配约 6000 MiB，release 2.73 s，debug 6.6 s。
+
+  ee6ba079 里有修法，没复查：`partial_utf8` 必须是一个字符没写完的前缀；读的时候页先不解开，按下界记账、修剪，`finish()` 再解开留下来的页、重算账；另并进复查员的变异 fuzz（`tests/handoff_fuzz.rs`，要 feature invariants）。只跑过相关的几个测试，全套检查和变异核对都没跑。【读源码】上面说过导入在产品里走不到，所以 main 上这两处现在碰不到。
+- `dev/kelp-handoff-3b` 8a635682：`TerminalCore::export_state`（默认 Unsupported）、`ExportReport` 挪进 kelp-core；appcore 的 `CoreImporter` 和 FakeCore 的导出、导入；ffi 装上 kelp-vt 的导入；kelp-term 重起的 PTY 线程先跑一次定时器（h2-2 复查第 6 条）；去掉 drop 时再核对会话首进程那一步，靠退出监视。还缺 ffi 的往返测试、文档、变异、全套检查。
+
+**第 3 段（H3）的方案**（kelp-10 10-27 已同意，没开工的部分）：
+
+分四支，顺序 3b → 3a → 3c → 3d，每支单独交审。
+
+| 支 | 内容 | 碰的 crate | 改 kelp.h |
+|---|---|---|---|
+| 3a | §4.1 的进程级资源：bin 目录、粘贴目录改成按锁判断死活；IPC 能交出、接手监听 socket 和锁；编号被占时换名字 | kelp-ipc、appcore | 不改 |
+| 3b | 终端核心经 trait 导出、导入（上面暂停的分支） | kelp-core、kelp-vt、kelp-term、appcore、ffi | 不改 |
+| 3c | 交接协议和两边的状态机、会话描述、停读、回退、新进程建 pane；测试辅助程序和 §10.1 H3 的整套测试 | appcore（新模块 `handoff/`）、kelp-term（小改） | 不改 |
+| 3d | 接到 ffi：去掉存根、argv 的 handoff 键、ABI 29 的 `verify_peer`、`_exit`、RESTART 命令、`kelp restart` | ffi、kelp.h、kelp-ipc、kelp-cli、appcore | ABI 29 |
+
+3a：
+
+- `ServerHandle` 留一份监听 socket 的 dup。`into_handoff` 停 accept 线程，不删 socket、锁文件，不动 kelp.sock；`adopt` 用交过来的 listener 起 accept 线程。
+- 发 HELLO 之前旧进程停 accept，回退时恢复。这期间的连接排在 backlog 里，COMMIT 以后由新进程 accept，回退以后由旧进程 accept，两种都要测。`request` 的读超时拉到 10 s，不重试；超时的错误信息写清楚是 Kelp 没有回应（§5.4）。
+- `kelp-<pid>.lock` 被别人锁着（交接以后的进程还拿着旧 pid 的锁）：换成 `kelp-<pid>-<n>.sock`，不报错。
+- bin 目录、粘贴目录里放锁文件，flock 着，sweep 能锁上才算没人用。没有锁文件的旧式目录照旧按 `kill(pid, 0)` 判断。交接时交锁文件的 fd，新进程沿用原来的路径。
+- 测试：锁被占时换名字；交出以后旧 handle 不删文件、新 handle 用同一个 token 能请求；第三个实例 sweep 不删交接后的目录；旧式目录按 pid 判断。变异：去掉换名字、锁判断、兼容分支。
+
+3c：
+
+- 消息：u32 小端长度、1 字节类型、正文。HI（magic、nonce、pid、协议版本集合、kelp-vt 格式版本集合）；HELLO（会话描述 JSON，fd 走 SCM_RIGHTS）；READY；NAK(原因码)；COMMIT；STARTED。协议版本从 1 开始，读的一侧至少还认上一个版本，备一份固定样本。
+- 会话描述（§4.2）：只走 socket，不落盘，Debug 和日志里不打 token、nonce、unwritten。每个窗口是 S2 的 JSON 加 Swift 的几何（base64）；每个 pane 是 pane_id、token、child_pid、login_wrapped、三种标题、agent 状态、done_seen、bell、progress、agent_ended、reported_cwd、launch_cwd、unwritten。`Instant` 都换成"多少 ms 以前"，`PaneAgent` 里信号的 `at` 要给 kelp-agents 加导出、导入。fd 在 SCM_RIGHTS 里的顺序写进描述。
+- 状态的传法：固定 8 根管道，pane i 走第 i % 8 根，两边都按 pane 编号从小到大处理；每根管道配一个 BufReader，同一根管道上的 pane 接着用同一个 BufReader 导入。不用分帧，导入读到结束标签就停。SCM_RIGHTS 按 254 个 fd 一批分开发，测试里用 260 个 pane。
+- 旧进程：RESTART → 检查 §2.3 → 后台建 socket → HANDOFF_LAUNCH → launched(pid) → accept → 核对 LOCAL_PEERPID、LOCAL_PEERTOKEN 的 pid → 后台调 `verify_peer`（5 s）→ 读 HI，核对 nonce，挑版本 → HANDOFF_COLLECT（2 s）→ send：全部 pane `pause`，停 accept，发 HELLO，并行导出，等 READY（5 s）→ COMMIT → 等 STARTED（10 s）→ HANDOFF_DONE。任何一步失败就回退：杀新进程；每个 Paused 用原来的核心重起 PTY 线程（`Pane::resume`），先写 unwritten；恢复 accept；删 socket；SHOW_DIALOG（停读前后文案不同，§5.3）。
+- 新进程：有 handoff 键时不 bind IPC、不建 bin 目录、不 sweep。后台连 socket → HI → HELLO 和 fd → 并行导入 → HANDOFF_WINDOWS；adopt 沿用 S2 的 `open_saved_tab`，建叶子换成 `Pane::adopt`；kelp-term 加 `spawn_held`，收到 Start 才开始读；windows_ready → READY → 收到 COMMIT 发 Start → HANDOFF_COMMITTED → 首帧后 1 s（最多 5 s）回 STARTED。放弃时只要旧进程还活着，每个 pane 走 `pause` → `into_handoff` → 关掉，不走 Pane 的 drop（会挂断）。旧进程已经没了（D5）：照 COMMIT 继续，状态没收齐的 pane 用空白核心接手，写一行提示。
+- 测试辅助程序：appcore 加 `[[bin]]` `kelp-appcore-handoff-helper`（test=false、doc=false），一种模式当新进程（假 host 代替 Swift），一种模式当 pane 里的写端。只起这个辅助程序，路径都在 `/private/tmp` 下。
+- 测试：守恒（pane 数 1 和 50，交接点随机，20 轮，报停顿中位数和最大值，SIGHUP 0 次，残留进程 0 个）；状态（输出、标题、agent 状态、token、cwd、时长换算）；一份用真的 kelp-vt；回退逐条注入（不认的版本、nonce 不对、peer pid 不对、`verify_peer` false/超时/NULL、Swift 2 s 不调 send、HELLO 后 abort、不回话、NAK、COMMIT 后读前 abort、读一段后 STARTED 前 abort），回退后 pane、定时器、IPC 照常；D5；新进程放弃时不挂断；交接后用旧的 KELP_SOCKET、KELP_TOKEN 请求成功；停读期间的输入丢掉、回退后不补发；日志里搜不到 token、nonce、unwritten、socket 路径；`kelp restart` 成功、busy、方法不认识。变异：不核对 nonce、peer pid，不调 `verify_peer`，回退不写 unwritten，放弃走 Pane 的 drop，不停 accept，sweep 不看锁，Instant 不换算，描述漏字段，协议版本不查。
+
+3d：
+
+- kelp.h 升 ABI 29，`kelp_host_s` 末尾加 `verify_peer`（NULL 按放弃处理，后台线程调，5 s 期限，Swift 用 kSecCSStrictValidate 加 requirement，再比 kSecCodeInfoUnique）。改动先给 kelp-10 看。
+- 解析 argv 的 handoff 键，argv_json 不进日志；去掉存根；`kelp_app_handoff_exit` 先 flush 日志再 `_exit(0)`。
+- RESTART 进命令表，菜单 JSON 给 `restart` 键（§2.3 时置灰）。
+- `kelp restart`：IPC 方法 `app.restart`，要 token；收到 STARTED 以后、发 HANDOFF_DONE 之前回成功，回复里带旧 pid；失败回原因码和英文原因；新命令行连旧版本收到"不认识的方法"时打印 "the running Kelp can't restart without closing sessions"。kelp-cli 加 `restart` 子命令，退出码区分成功、做不了、失败。
+
+**实测**（macOS，libc 0.2.191，独立的试验程序，没进仓库）：
+
+- 一条 SCM_RIGHTS 最多带 254 个 fd，255 个起 sendmsg 报 EINVAL。
+- `UnixListener` 的 backlog 是 128（`kern.ipc.somaxconn` 也是 128）。满了以后 connect 马上返回 ECONNREFUSED（errno 61，约 3 µs），不会等。
+- backlog 里还没被 accept 的连接已经能写，accept 以后读得到（128/128）。所以停 accept 期间命令行发的请求不会丢，只会等；排满 128 个以后再连会被拒。
+- 导入耗时（H1 的测量）：50 个全压着的 pane 串行 307–329 ms，8 线程 51–79 ms；单个 pane 导出 0.1–7.7 ms，50 个串行最坏约 0.4 s。【待查】8 线程比 4 线程多 10–20 ms 的原因没查。复查员的推断是 4 个 P 核加 6 个 E 核，按 7 个一组分活时墙钟取决于最慢的线程。
+
+**恢复时先做的**：harden 复查（ee6ba079 起，先跑全套和变异）→ 3b 补完交审 → 3a → 3c → 3d。和 Swift 的 W2–W4 怎么接见 12.2。
