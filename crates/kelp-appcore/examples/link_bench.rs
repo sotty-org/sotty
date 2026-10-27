@@ -7,6 +7,8 @@
 //!   Claude Code 那样的列表（每行一个图片路径，有的折行）。
 //! - 回看历史时按住滚动：每次往回 3 行，取快照、拷视口下面的行、更新。kelp-vt 这时每次都报整屏
 //!   damage，是最坏的情况。
+//! - 悬停着链接时每帧多做的一次查找（`Session::recheck_hover` 里的 `link_under`）：锁内核、
+//!   `hit_test`、在缓存里按位置找认出来的链接并取出文字。静态满屏网址，指针停在第 0 行的网址上。
 //!
 //!   cargo run --release -p kelp-appcore --example link_bench -- <vt-bench data dir> [MiB]
 
@@ -14,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use kelp_appcore::url_detect::{BelowViewport, LinkCache};
 use kelp_core::{
-    GridSize, Identity, Palette, RenderSnapshot, TermConfig, TerminalCore, ViewportScroll,
+    GridSize, Identity, Palette, RenderSnapshot, TermConfig, TerminalCore, ViewPoint,
+    ViewportScroll,
 };
 use kelp_vt::Terminal;
 
@@ -222,6 +225,35 @@ fn history_scroll() {
     );
 }
 
+/// 悬停着链接时每帧多做的一次查找，和 `Pane::link_at` 一样：先问内核有没有 OSC 8，没有再查缓存。
+fn hover_recheck() {
+    let now = Instant::now();
+    let mut t = terminal();
+    t.advance(screen("urls").as_bytes(), now);
+    let mut snap = RenderSnapshot::default();
+    t.snapshot(&mut snap);
+    let mut cache = LinkCache::default();
+    snap.damage.mark_full();
+    cache.update(&snap, &[], true);
+    let core: Box<dyn TerminalCore> = Box::new(t);
+    let core = kelp_term::sync::FairMutex::new(core);
+    // "see https://…"，第 6 列在网址里
+    let point = ViewPoint { row: 0, col: 6 };
+    assert!(cache.link_at(&snap, point).is_some());
+    let mut per = Vec::new();
+    for _ in 0..20_000 {
+        let t0 = Instant::now();
+        let osc8 = core.lock().hit_test(point).hyperlink;
+        let detected = match osc8 {
+            Some(_) => None,
+            None => cache.link_at(&snap, point),
+        };
+        std::hint::black_box((osc8, detected));
+        per.push(t0.elapsed());
+    }
+    println!("hover recheck: lock + hit_test + link_at {}", pct(per));
+}
+
 /// 滚动的访问日志，大多一行一两个网址（`tail -f` 访问日志）。
 fn url_log(bytes: usize) -> Vec<u8> {
     let mut out = String::new();
@@ -297,6 +329,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     statics();
     history_scroll();
+    hover_recheck();
     if let Some(dir) = args.get(1) {
         let mib = args.get(2).map_or(16, |s| s.parse().unwrap());
         workloads(dir, mib);

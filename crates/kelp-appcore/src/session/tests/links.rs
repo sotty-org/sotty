@@ -306,6 +306,123 @@ fn a_hovered_link_overwritten_under_a_still_pointer_is_dropped() {
     }
 }
 
+/// 指针停着不动、链接新出现在它下面：不开始悬停，等指针动了再认。悬停只由指针移动开始
+/// （`Session::hover`），画完一帧以后的重查（`Session::recheck_hover`）只跟着已有的悬停走：指针停在
+/// 网格上、输出不断滚过时，链接一经过指针就变手形、每帧都锁一次内核。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_link_appearing_under_a_still_pointer_waits_for_the_pointer_to_move() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(&mut h.app, "printf '%s' 'plain words here'; exec sleep 30");
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.app.frame(WIN);
+        let snap = h.app.panes.get(pane).unwrap().snapshot();
+        if snap.rows[0].cells.first().is_some_and(|c| c.ch == 'p') {
+            break;
+        }
+        drop(snap);
+        assert!(Instant::now() < deadline, "timed out waiting for the text");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let at = cell_px(&h.app, 3, 0);
+    h.app.pointer_moved(WIN, at);
+    let hovered = |app: &Session| app.panes.get(pane).unwrap().hovered_link.clone();
+    assert_eq!(hovered(&h.app), None);
+    shapes(&mut h.app);
+
+    h.app
+        .panes
+        .get(pane)
+        .unwrap()
+        .core()
+        .lock()
+        .advance(b"\r/tmp/still-shot.png", Instant::now());
+    h.app.frame(WIN);
+    assert_eq!(hovered(&h.app), None);
+    assert_eq!(shapes(&mut h.app), []);
+    // 指针一动（还在同一格里也算）就认出来
+    h.app.pointer_moved(WIN, at);
+    assert_eq!(
+        hovered(&h.app).as_ref().map(HoveredLink::target),
+        Some("/tmp/still-shot.png")
+    );
+}
+
+/// 先让悬停留在一个链接上（指针下面其实没有链接，重查的话会清掉它），画一帧，悬停还在。
+#[cfg(target_os = "macos")]
+fn hover_kept_through_a_frame(h: &mut Offscreen, pane: PaneId, what: &str) {
+    let link = HoveredLink::Detected(detected(LinkKind::Path, "/tmp/a.png"));
+    h.app.set_hover(WIN, Some((pane, link.clone())));
+    h.app.frame(WIN);
+    assert_eq!(
+        h.app.panes.get(pane).unwrap().hovered_link,
+        Some(link),
+        "{what}"
+    );
+    h.app.set_hover(WIN, None);
+}
+
+/// 拖分隔线、侧栏分隔条、tab，按着 pane 顶边的控件时，画完一帧也不重查悬停：`Session::hover` 这时
+/// 只管拖，不查链接，两边一致。
+#[test]
+#[cfg(target_os = "macos")]
+fn frames_during_a_drag_leave_the_hover_alone() {
+    use kelp_core::MouseButton::Left;
+    let (mut h, left, _right) = split_window();
+    h.app.render(WIN);
+    let at = center(h.app.active_layout(WIN).dividers[0].rect);
+    h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+    h.app.mouse_button(WIN, Some(Left), true, None);
+    assert!(ws(&h.app).split_drag.is_some());
+    hover_kept_through_a_frame(&mut h, left.pane, "dragging the divider");
+    h.app.mouse_button(WIN, Some(Left), false, None);
+    assert!(ws(&h.app).split_drag.is_none());
+
+    // 指针挪到左边 pane 中间（假 tab 没有字，那里没有链接），按住它的抓手
+    let mid = center(h.app.active_layout(WIN).rect_of(left.pane).unwrap());
+    h.app
+        .pointer_moved(WIN, (f64::from(mid.0), f64::from(mid.1)));
+    h.app
+        .press_pane_handle(WIN, left.pane, crate::pane_handle::Part::Grip, mid);
+    hover_kept_through_a_frame(&mut h, left.pane, "pressing the pane handle");
+    ws_mut(&mut h.app).handle_press = None;
+
+    let layout = {
+        let w = ws(&h.app);
+        w.tab_layout(w.view.as_ref().unwrap())
+    };
+    ws_mut(&mut h.app).tab_drag = Some((TabDrag::press(&layout, 0, 10.0, 10.0), left.tab));
+    hover_kept_through_a_frame(&mut h, left.pane, "dragging a tab");
+    ws_mut(&mut h.app).tab_drag = None;
+    // 都放开以后照常重查：指针下面没有链接，清掉
+    let link = HoveredLink::Detected(detected(LinkKind::Path, "/tmp/a.png"));
+    h.app.set_hover(WIN, Some((left.pane, link)));
+    h.app.frame(WIN);
+    assert_eq!(h.app.panes.get(left.pane).unwrap().hovered_link, None);
+
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let tab = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    let g = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app).tab_layout(w).grip
+    };
+    h.app.pointer_moved(
+        WIN,
+        (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0)),
+    );
+    h.app.mouse_button(WIN, Some(Left), true, None);
+    assert!(ws(&h.app).sidebar_drag.is_some());
+    hover_kept_through_a_frame(&mut h, tab.pane, "dragging the sidebar edge");
+}
+
 /// 右键在认出来的路径上：最前面是 Open File、Copy Path。Copy Path 复制屏上的原文，Open File 打开
 /// 还原了 `\ ` 的路径。
 #[test]
