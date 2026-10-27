@@ -155,12 +155,12 @@ enum Relaunch {
     }
 
     /// 旧进程 applicationWillTerminate 的最后（Rust 已经释放）：写文件，起 bundle，在这个线程上最多等
-    /// timeout。completion 不在主线程上回来，不会死锁。报错时删文件；等不到时留着：新进程可能还会起来读它，
-    /// 没起来的话下次启动清掉。
+    /// timeout。completion 不在主线程上回来，不会死锁。报错时删文件，告诉用户（report）；等不到时留着，
+    /// 不提示：新进程可能还会起来读它，没起来的话下次启动清掉。
     @discardableResult
     static func relaunch(
         _ state: RelaunchState, bundle: URL, dir: URL?, open: HandoffLauncher.Open = defaultOpen,
-        timeout: TimeInterval = launchTimeout
+        timeout: TimeInterval = launchTimeout, report: (Outcome) -> Void = reportFailure
     ) -> Outcome {
         let file = state.windows.isEmpty ? nil : dir.flatMap { write(state, in: $0) }
         let result = Result()
@@ -175,7 +175,20 @@ enum Relaunch {
         }
         if outcome == .failed, let file { unlink(file.path) }
         if outcome != .launched { NSLog("Kelp: couldn't start the new Kelp after quitting") }
+        report(outcome)
         return outcome
+    }
+
+    /// 起不来时（包不在、打不开）说一句：这时用户已经确认过结束会话，Rust 也释放了，退出照常，只是不会
+    /// 自己再打开。等不到的不说：新进程可能只是起得慢。加载了 XCTest 的进程里什么也不做（runModal 会
+    /// 接管输入）。
+    static func reportFailure(_ outcome: Outcome) {
+        guard outcome == .failed, NSClassFromString("XCTestCase") == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Kelp couldn't open again."
+        alert.informativeText = "Open Kelp from the folder you installed it in."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     /// completion 在别的线程上设一次，这边等。
@@ -223,8 +236,8 @@ enum Relaunch {
 extension Runtime {
     /// 旧进程这边（applicationWillTerminate，shutdown 之前）：每个终端窗口的恢复数据和几何，从前到后。
     /// Rust 没给数据的窗口（restore 是 never、tab 都关了、还没开过 tab）跳过。
-    func relaunchState() -> RelaunchState {
-        let ordered = NSApp.orderedWindows.compactMap { window in windows.first { $0.window === window } }
+    func relaunchState(ordered front: [NSWindow] = NSApp.orderedWindows) -> RelaunchState {
+        let ordered = front.compactMap { window in windows.first { $0.window === window } }
         let rest = windows.filter { controller in !ordered.contains { $0 === controller } }
         let items = (ordered + rest).compactMap { controller -> RelaunchState.Window? in
             guard let handle = controller.handle,
@@ -236,19 +249,19 @@ extension Runtime {
     }
 
     /// 新进程这边（applicationDidFinishLaunching）：照文件建回窗口，还不显示。Rust 不收那段字节
-    /// （版本不认、restore 改成了 never）的窗口关掉；一个都没建成时返回空，照常开默认窗口。几何认不了
-    /// 时窗口居中。
+    /// （版本不认、restore 改成了 never）的窗口关掉，不留一排只有 home tab 的窗口；全都不收时（新包改了
+    /// 恢复数据的版本）留下第一个，它在原来的位置开一个 home 的 tab（kelp_window_restore 返回 false 时
+    /// Rust 照常开）。一个都没建成时返回空，照常开默认窗口。几何认不了时窗口居中。要关的窗口在
+    /// set_titlebar 之前 free，Rust 不给它开 tab。
     func reopen(
         _ state: RelaunchState, screens: [HandoffGeometry.Screen] = NSScreen.screens.map(HandoffGeometry.Screen.init)
     ) -> [(controller: TerminalWindowController, geometry: HandoffGeometry?)] {
         if !systemStatePushed { pushSystemState() }
         var reopened: [(controller: TerminalWindowController, geometry: HandoffGeometry?)] = []
+        var rejected: [(controller: TerminalWindowController, geometry: HandoffGeometry?)] = []
         for item in state.windows {
             guard let controller = openWindow(contentSize: Self.defaultContentSize) else { continue }
-            guard let handle = controller.handle, restoreBytes(handle, item.state) else {
-                closeWindow(controller)
-                continue
-            }
+            let accepted = controller.handle.map { restoreBytes($0, item.state) } ?? false
             let geometry = HandoffGeometry.decode(item.geometry)
             if let geometry {
                 let frame = geometry.fullScreen || geometry.zoomed ? geometry.restoreFrame ?? geometry.frame : geometry.frame
@@ -259,8 +272,17 @@ extension Runtime {
             } else {
                 controller.window.center()
             }
-            reopened.append((controller, geometry))
+            if accepted {
+                reopened.append((controller, geometry))
+            } else {
+                rejected.append((controller, geometry))
+            }
         }
+        if reopened.isEmpty, let first = rejected.first {
+            reopened.append(first)
+            rejected.removeFirst()
+        }
+        for item in rejected { closeWindow(item.controller) }
         return reopened
     }
 }
