@@ -631,6 +631,13 @@ impl Session {
         if self.sync_grid_hold(win) {
             self.redraw(win);
         }
+        // 状态条上的提示到点了：清掉，重画回悬停链接的文字（或者什么都不显示）。
+        if let Some(w) = self.windows.view_mut(win)
+            && w.status_notice.as_ref().is_some_and(|n| n.1 <= now)
+        {
+            w.status_notice = None;
+            self.redraw(win);
+        }
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };

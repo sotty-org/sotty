@@ -135,6 +135,20 @@ impl HoveredLink {
     pub fn is_path(&self) -> bool {
         matches!(self, HoveredLink::Detected(link) if link.kind == crate::url_detect::LinkKind::Path)
     }
+
+    /// 悬停时左下角显示的：相对路径显示接到 base 上以后要打开的绝对路径（§9.2，点之前看得到是
+    /// 哪个文件），别的显示 [`HoveredLink::target`]。
+    pub fn status_text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            HoveredLink::Detected(link) if link.is_relative() => {
+                match crate::url_detect::path_for_open(&link.target, None, link.base.as_deref()) {
+                    Some(path) => path.to_string_lossy().into_owned().into(),
+                    None => link.target.as_ref().into(),
+                }
+            }
+            _ => self.target().into(),
+        }
+    }
 }
 
 /// 链接可能带 token、用户名：Debug 不打原文，只打长度。
@@ -1023,6 +1037,40 @@ impl Pane {
         self.links
             .link_at(&self.snapshot.borrow(), point)
             .map(HoveredLink::Detected)
+    }
+
+    /// 相对路径接在哪个目录上（§9.2，没有每条命令的目录时退一档）：前台在跑别的程序时用它此刻
+    /// 的目录，否则用 OSC 7 报的（只认本机的）、shell 进程此刻的、启动时的。和
+    /// [`Pane::working_dir`] 不同，不查目录在不在：悬停时就要算，不碰文件系统（§1.4 权限框）。
+    pub fn path_base(&self) -> Option<Arc<Path>> {
+        let program = match self.foreground_cwd() {
+            Foreground::Program { cwd } => cwd,
+            Foreground::Shell => None,
+        };
+        program
+            .or_else(|| self.cwd())
+            .or_else(|| self.shell_cwd())
+            .map(Arc::from)
+            .or_else(|| self.launch_cwd.clone())
+    }
+
+    /// 给认出来的相对路径填上 [`DetectedLink::base`](crate::url_detect::DetectedLink::base)：和
+    /// 正悬停着的是同一个链接时沿用它的，状态栏显示的和打开的是同一个文件；否则现算
+    /// （[`Pane::path_base`]）。别的链接原样返回。
+    pub fn with_base(&self, link: HoveredLink) -> HoveredLink {
+        let HoveredLink::Detected(mut d) = link else {
+            return link;
+        };
+        if d.is_relative() && d.base.is_none() {
+            d.base = match &self.hovered_link {
+                Some(HoveredLink::Detected(h)) if h.id == d.id && h.target == d.target => {
+                    h.base.clone()
+                }
+                _ => None,
+            }
+            .or_else(|| self.path_base());
+        }
+        HoveredLink::Detected(d)
     }
 
     /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。

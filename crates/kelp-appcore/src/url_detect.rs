@@ -11,7 +11,9 @@ use kelp_core::{Cell, CellFlags, RenderSnapshot, Row, RowFlags, Screen, Terminal
 pub enum LinkKind {
     /// `http://`、`https://`、`file://` 网址。
     Url,
-    /// 以 `/` 或 `~/` 开头、以 [`OPEN_EXTENSIONS`] 里的扩展名结尾的路径。
+    /// 以 [`OPEN_EXTENSIONS`] 里的扩展名结尾的路径：以 `/`、`~/` 开头的，或者相对的（`./x.png`、
+    /// `../x.png`、中间带 `/` 的 `dir/x.png`，§9.5）。后面可以跟行号 `:12`、`:12:3`（§9.4），
+    /// 算在链接里，打开时去掉（[`without_line`]）。
     Path,
 }
 
@@ -42,18 +44,36 @@ pub struct DetectedLink {
     /// [`LinkSpan::id`]：渲染端按它画悬停的下划线，悬停换没换也比它
     pub id: u32,
     pub kind: LinkKind,
-    /// 网址，或者路径的原文（`~/`、`\ ` 不展开，打开时由 [`path_for_open`] 处理）
+    /// 网址，或者路径的原文（`~/`、`\ `、行号不处理，打开时由 [`path_for_open`] 处理）
     pub target: std::sync::Arc<str>,
+    /// 相对路径接在哪个目录上（绝对路径）。识别时不知道，悬停、弹菜单时由 pane 填上
+    /// （`Pane::with_base`），状态栏和打开用同一个。
+    pub base: Option<std::sync::Arc<std::path::Path>>,
+}
+
+impl DetectedLink {
+    /// 是相对路径：打开前要接到 [`DetectedLink::base`] 上。
+    pub fn is_relative(&self) -> bool {
+        self.kind == LinkKind::Path
+            && !self.target.starts_with('/')
+            && !self.target.starts_with("~/")
+    }
 }
 
 /// 路径和网址可能带用户名、项目名，Debug 不打原文，只打长度
 impl std::fmt::Debug for DetectedLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { id, kind, target } = self;
+        let Self {
+            id,
+            kind,
+            target,
+            base,
+        } = self;
         f.debug_struct("DetectedLink")
             .field("id", id)
             .field("kind", kind)
             .field("target_bytes", &target.len())
+            .field("base_bytes", &base.as_ref().map(|b| b.as_os_str().len()))
             .finish()
     }
 }
@@ -156,16 +176,25 @@ fn scan_urls(text: &str, out: &mut Vec<Found>) {
 
 fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
     let mut prev: Option<char> = None;
+    // 最近一个没认出来的绝对路径的开头：`/Users/me/My Pictures/a.png` 不带引号，空格后面的
+    // `Pictures/a.png` 不能当相对路径认。
+    let mut failed_abs: Option<usize> = None;
     let mut iter = text.char_indices().peekable();
     while let Some((i, c)) = iter.next() {
+        // 相对路径的开头（`./`、`../`、`dir/`）：字母数字、`_`、`.`。认不认要看取到的整段
+        // （[`relative_ok`]）。
+        let relative = c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
         let starts = match c {
             '/' => true,
             '~' => text[i + 1..].starts_with('/'),
-            _ => false,
+            _ => relative,
         };
         let at_boundary = prev.is_none_or(path_boundary);
         prev = Some(c);
         if !starts || !at_boundary || out[..urls].iter().any(|u| (u.start..u.end).contains(&i)) {
+            continue;
+        }
+        if relative && prev_word_from(text, i, failed_abs) {
             continue;
         }
         let quote = text[..i]
@@ -175,7 +204,11 @@ fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
         let Some(end) = quote
             .and_then(|q| quoted_path(text, i, q))
             .or_else(|| bare_path(text, i))
+            .filter(|&end| !relative || relative_ok(without_line(&text[i..end])))
         else {
+            if !relative {
+                failed_abs = Some(i);
+            }
             continue;
         };
         out.push(Found {
@@ -225,7 +258,59 @@ fn bare_path(text: &str, start: usize) -> Option<usize> {
     let end = trim(text, start, end);
     let path = &text[start..end];
     // 停在硬换行上的（接起来也没有扩展名）最后一个字符是 JOIN，过不了扩展名的检查。
-    has_open_extension(path).then_some(end)
+    if has_open_extension(path) {
+        return Some(end);
+    }
+    line_suffix(path).map(|(_, len)| start + len)
+}
+
+/// 路径后面跟着的行号（§9.4）：找第一个前面以清单里的扩展名结尾、后面是数字的冒号，取 `:行` 或
+/// `:行:列`，后面的不要（grep -n 的 `path:12:正文`）。返回冒号的位置和到行号末尾的长度。
+fn line_suffix(text: &str) -> Option<(usize, usize)> {
+    let digits = |from: usize| {
+        let n = text[from..].bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0).then_some(from + n)
+    };
+    let colon = text
+        .match_indices(':')
+        .map(|(k, _)| k)
+        .find(|&k| has_open_extension(&text[..k]) && digits(k + 1).is_some())?;
+    let line = digits(colon + 1)?;
+    let end = match text[line..].strip_prefix(':') {
+        Some(_) => digits(line + 1).unwrap_or(line),
+        None => line,
+    };
+    Some((colon, end))
+}
+
+/// 去掉行号 `:12`、`:12:3`（[`line_suffix`]）。本身以清单里的扩展名结尾的（`a.md:1.png`）整段是
+/// 路径，原样返回。
+pub fn without_line(text: &str) -> &str {
+    match line_suffix(text) {
+        Some((colon, _)) if !has_open_extension(text) => &text[..colon],
+        _ => text,
+    }
+}
+
+/// 相对路径（去掉行号以后的）认不认（§9.5）：中间要有 `/`，光名字（`README.md`）不认；第一段
+/// 全是数字的不认（`3/4.png`、`10/27.log`）；带 `~`、`:` 的不认（`x~/d.png`、`host:dir/a.png`）；
+/// 带能当路径开头前面的字符的不认（`out=/tmp/a.png`、`f(/tmp/a.png)` 里认后面的绝对路径）。
+fn relative_ok(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or(path);
+    path.contains('/')
+        && !first.bytes().all(|b| b.is_ascii_digit())
+        && !path.contains(['~', ':', '=', '(', '[', '{', '\'', '"'])
+}
+
+/// `start` 前面紧挨着一个空格，空格前面那个词就是从 `from`（没认出来的绝对路径）开始的。
+fn prev_word_from(text: &str, start: usize, from: Option<usize>) -> bool {
+    let Some(from) = from else {
+        return false;
+    };
+    let Some(space) = start.checked_sub(1).filter(|&k| text.as_bytes()[k] == b' ') else {
+        return false;
+    };
+    from < space && !text[from..space].contains(is_stop)
 }
 
 /// 修掉末尾的标点，和比左括号多出来的右括号。
@@ -254,13 +339,21 @@ fn trim(text: &str, body: usize, mut end: usize) -> usize {
     }
 }
 
-/// 打开时用的路径：`~/` 换成 `home`，`\ ` 换回空格。
-pub fn path_for_open(text: &str, home: &std::path::Path) -> std::path::PathBuf {
-    let text = text.replace("\\ ", " ");
-    match text.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => std::path::PathBuf::from(text),
+/// 打开时用的路径：去掉行号，`\ ` 换回空格，`~/` 换成 `home`，相对路径接到 `base` 上。缺了要用的
+/// `home`、`base` 时是 None。
+pub fn path_for_open(
+    text: &str,
+    home: Option<&std::path::Path>,
+    base: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let text = without_line(text).replace("\\ ", " ");
+    if let Some(rest) = text.strip_prefix("~/") {
+        return home.map(|h| h.join(rest));
     }
+    if text.starts_with('/') {
+        return Some(std::path::PathBuf::from(text));
+    }
+    base.map(|b| b.join(text))
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -662,6 +755,7 @@ impl LinkCache {
             id: span.id,
             kind: span.kind,
             target: self.text(snap, span.id)?.into(),
+            base: None,
         })
     }
 
