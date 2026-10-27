@@ -753,3 +753,23 @@ fn a_test_session_keeps_its_socket_in_its_own_directory() {
     assert!(!socket.exists());
     assert!(!root.exists());
 }
+
+/// start 清的是 Session 自己临时目录里死掉的实例留下的命令行目录和粘贴目录：清的地方要是换成了
+/// 用户的 $TMPDIR，这里放的就还在。
+#[cfg(unix)]
+#[test]
+fn a_test_session_sweeps_only_its_own_directory() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let root = app.test_root.path().to_owned();
+    let bin = root.join(format!("kelp-{dead}"));
+    let paste = root.join("Kelp").join("paste").join(dead.to_string());
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&paste).unwrap();
+    app.start();
+    assert!(!bin.exists(), "{}", bin.display());
+    assert!(!paste.exists(), "{}", paste.display());
+}
