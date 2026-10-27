@@ -180,6 +180,9 @@ impl std::fmt::Debug for PauseReply {
 }
 
 /// Kelp: [`PtySender::pause`] 交还的东西。
+///
+/// 不用了要 drop 时交给 [`drop_in_background`]：自己起的子进程，`Pty` 的 drop 挂断以后一直补发
+/// SIGHUP，等它退出才返回。
 pub struct Paused<T> {
     pub pty: T,
     /// 还没写进 PTY 的字节：输入和应答，按原来的顺序。接着用这个 PTY 时先发出去

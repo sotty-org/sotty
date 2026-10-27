@@ -452,11 +452,20 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
 /// Kelp: 接手另一个进程交过来的 PTY（升级交接，docs/design/upgrade-handoff.md §6）：不 spawn。
 /// `child_pid` 是 PTY 上的会话首进程，不是本进程的子进程：收不到 SIGCHLD，也不能 wait，退出靠
 /// kqueue（见 [`Adopted`]）。它在交接期间已经退出时照样接手，第一次 poll 就报退出。
+///
+/// `child_pid` 不是这个 PTY 的会话首进程时（它已经退出，pid 可能给了别的进程）也当作已经退出，
+/// 之后不对这个 pid 发信号。
 pub fn adopt(master: OwnedFd, child_pid: u32) -> Result<Pty> {
     if child_pid == 0 || child_pid > i32::MAX as u32 {
         return Err(Error::new(ErrorKind::InvalidInput, "bad child pid"));
     }
-    let adopted = Adopted::new(child_pid)?;
+    // 经 SCM_RIGHTS 收到的 fd 不带 FD_CLOEXEC。不设的话它会漏进本进程以后起的子进程，master
+    // 多开着一份，关 pane 时内核不挂断。
+    // SAFETY: fcntl 只改这个 fd 的标记。
+    if unsafe { fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(Error::last_os_error());
+    }
+    let adopted = Adopted::new(child_pid, &master)?;
     unsafe {
         set_nonblocking(master.as_raw_fd());
     }
@@ -475,8 +484,15 @@ struct Adopted {
 }
 
 impl Adopted {
-    fn new(pid: u32) -> Result<Self> {
-        Ok(Self { pid, kq: watch_exit(pid)?, exited: None })
+    fn new(pid: u32, master: &OwnedFd) -> Result<Self> {
+        let mut kq = watch_exit(pid)?;
+        // 先登记再核对：登记完它还是会话首进程，登记上的就是它。不是的话，它在交接期间退出了，
+        // pid 可能给了别的进程，登记上的是那个进程：换成已经触发的事件，第一次 poll 就报退出。
+        if !leads_session(master.as_raw_fd(), pid) {
+            debug!("adopted child {pid} no longer leads the PTY's session; treating it as exited");
+            kq = exited_already()?;
+        }
+        Ok(Self { pid, kq, exited: None })
     }
 
     /// 取一个退出事件，最多等 `timeout`。退出了（这次或者以前）返回 true。
@@ -522,7 +538,14 @@ impl Adopted {
                 unsafe { libc::killpg(pgid, libc::SIGHUP) };
             }
         };
-        hang_up(self);
+        // 关 master 之前再核一次会话首进程。关了以后没法再核，补发只靠 `alive`：【推断】退出事件
+        // 在进程退出时就送进 kqueue，早于收尸，pid 给别人之前 `alive` 已经看到它退出了。
+        if leads_session(file.as_raw_fd(), self.pid) {
+            hang_up(self);
+        } else if self.exited.is_none() {
+            debug!("adopted child {} no longer leads the PTY's session; not signalling it", self.pid);
+            self.exited = Some(None);
+        }
         // SAFETY: 这之后不再用 `file`，`ManuallyDrop` 也不会再 drop 一次。
         unsafe { ManuallyDrop::drop(file) };
         let closed = Instant::now();
@@ -549,6 +572,37 @@ impl Adopted {
 /// 实测）。登记时它已经不在（ESRCH）的话，换成一个已经触发的 `EVFILT_USER`。
 #[cfg(target_os = "macos")]
 fn watch_exit(pid: u32) -> Result<OwnedFd> {
+    let kq = new_kqueue()?;
+    let proc_exit = kevent(
+        pid as usize,
+        libc::EVFILT_PROC,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+    );
+    match kevent_change(&kq, &[proc_exit]) {
+        Ok(()) => Ok(kq),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => exited_already(),
+        Err(err) => Err(err),
+    }
+}
+
+/// Kelp: 一个已经触发了 `EVFILT_USER` 的 kqueue，代替 [`watch_exit`] 的：`take_exit` 马上取到
+/// 一个拿不到退出状态的退出事件。
+#[cfg(target_os = "macos")]
+fn exited_already() -> Result<OwnedFd> {
+    let kq = new_kqueue()?;
+    kevent_change(
+        &kq,
+        &[
+            kevent(0, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT, 0),
+            kevent(0, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER),
+        ],
+    )?;
+    Ok(kq)
+}
+
+#[cfg(target_os = "macos")]
+fn new_kqueue() -> Result<OwnedFd> {
     use std::os::fd::FromRawFd;
 
     // SAFETY: kqueue 没有前置条件，返回的 fd 归这里所有。
@@ -557,39 +611,29 @@ fn watch_exit(pid: u32) -> Result<OwnedFd> {
         return Err(Error::last_os_error());
     }
     // SAFETY: 刚建出来的 fd，没有别人持有。
-    let kq = unsafe { OwnedFd::from_raw_fd(fd) };
-    let event = |ident: usize, filter: i16, flags: u16, fflags: u32| libc::kevent {
-        ident,
-        filter,
-        flags,
-        fflags,
-        data: 0,
-        udata: ptr::null_mut(),
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "macos")]
+fn kevent(ident: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
+    libc::kevent { ident, filter, flags, fflags, data: 0, udata: ptr::null_mut() }
+}
+
+/// Kelp: 只登记 `changes`，不取事件。
+#[cfg(target_os = "macos")]
+fn kevent_change(kq: &OwnedFd, changes: &[libc::kevent]) -> Result<()> {
+    // SAFETY: 只登记，不取事件，不用超时。
+    let r = unsafe {
+        libc::kevent(kq.as_raw_fd(), changes.as_ptr(), changes.len() as c_int, ptr::null_mut(), 0, ptr::null())
     };
-    let change = |changes: &[libc::kevent]| {
-        // SAFETY: 只登记，不取事件，不用超时。
-        let r = unsafe {
-            libc::kevent(kq.as_raw_fd(), changes.as_ptr(), changes.len() as c_int, ptr::null_mut(), 0, ptr::null())
-        };
-        if r < 0 { Err(Error::last_os_error()) } else { Ok(()) }
-    };
-    let proc_exit = event(
-        pid as usize,
-        libc::EVFILT_PROC,
-        libc::EV_ADD | libc::EV_ONESHOT,
-        libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
-    );
-    match change(&[proc_exit]) {
-        Ok(()) => {},
-        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
-            change(&[
-                event(0, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT, 0),
-                event(0, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER),
-            ])?;
-        },
-        Err(err) => return Err(err),
-    }
-    Ok(kq)
+    if r < 0 { Err(Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Kelp: `pid` 是不是 `master` 这个 PTY 的会话首进程。它退出以后 tcgetsid 返回 -1（ENOTTY，
+/// macOS 上实测过），pid 给了别的进程也对不上。
+fn leads_session(master: c_int, pid: u32) -> bool {
+    // SAFETY: tcgetsid 只读这个 fd。
+    unsafe { libc::tcgetsid(master) == pid as libc::pid_t }
 }
 
 /// Kelp: 从 [`watch_exit`] 的 kqueue 里取退出事件，最多等 `timeout`。没有事件时返回 None；有事件
@@ -620,6 +664,11 @@ fn take_exit(kq: &OwnedFd, timeout: Duration) -> Result<Option<Option<ExitStatus
 // Kelp: 别的平台还没做（Linux 以后用 pidfd）。
 #[cfg(not(target_os = "macos"))]
 fn watch_exit(_pid: u32) -> Result<OwnedFd> {
+    Err(Error::new(ErrorKind::Unsupported, "adopting a PTY is only implemented on macOS"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exited_already() -> Result<OwnedFd> {
     Err(Error::new(ErrorKind::Unsupported, "adopting a PTY is only implemented on macOS"))
 }
 
@@ -1038,4 +1087,25 @@ fn exit_watch_polls_quickly_after_the_exit_event() {
     let took = started.elapsed();
     child.wait().unwrap();
     assert!(took < Duration::from_secs(2), "slept {took:?}");
+}
+
+// Kelp: `into_handoff` 注销 SIGCHLD 的处理：子进程以后不归本进程管，不注销的话 signal-hook 里一直
+// 留着它和管道的写端。子进程是测试程序自己（不跑任何测试就退出），不起 shell。
+#[test]
+fn into_handoff_unregisters_sigchld() {
+    let exe = env::current_exe().unwrap().to_string_lossy().into_owned();
+    let options = Options {
+        shell: Some(crate::pty::Shell::new(exe, vec!["--exact".into(), "kelp-no-such-test".into()])),
+        ..Options::default()
+    };
+    let size = PtySize { num_lines: 24, num_cols: 80, cell_width: 8, cell_height: 16 };
+    let pty = new(&options, size).unwrap();
+    let ChildProc::Spawned { sig_id, .. } = &pty.child else { unreachable!("spawned") };
+    let sig_id = *sig_id;
+    let pid = pty.child_pid() as libc::pid_t;
+    drop(pty.into_handoff());
+    assert!(!unregister_signal(sig_id), "into_handoff left SIGCHLD registered");
+    // `into_handoff` 不收尸，这里收。
+    // SAFETY: 只收这个 pid。
+    assert_eq!(unsafe { libc::waitpid(pid, ptr::null_mut(), 0) }, pid);
 }

@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -200,8 +201,18 @@ impl Rng {
     }
 }
 
+/// 写端收到了几次 SIGHUP。
 fn hangups(marker: &Path) -> usize {
-    std::fs::read(marker).map(|b| b.len()).unwrap_or(0)
+    std::fs::read(marker)
+        .map(|b| b.len() / HANGUP_RECORD)
+        .unwrap_or(0)
+}
+
+/// 写端第一次收到 SIGHUP 时的 [`now_ns`]。
+fn first_hangup(marker: &Path) -> Option<u64> {
+    let b = std::fs::read(marker).ok()?;
+    let record = b.get(..HANGUP_RECORD)?;
+    Some(u64::from_le_bytes(record[1..].try_into().unwrap()))
 }
 
 /// 起 `panes` 个写端，各自读到随机的位置停下、交出去，读端接着读到结束标记，再让写端以 7 退出：
@@ -387,13 +398,56 @@ fn dropping_an_adopted_pty_hangs_up() {
     seen.extend(new);
     assert_eq!(seen, lines(1, 500));
     let ms = read_u64(&mut reader.sock).unwrap();
-    assert!(ms < 2000, "the PTY thread took {ms} ms to finish");
+    let sent = read_u64(&mut reader.sock).unwrap();
+    // 写端一退出就不再等：远不到宽限期（1 s）。
+    assert!(ms < 500, "the PTY thread took {ms} ms to finish");
     // 读端这时还活着，手里另有一份 master：写端退出只能是 drop 发的 SIGHUP，不是内核的挂断。
     let status = kid
         .reap_within(TIMEOUT)
         .expect("the writer exited after the hangup");
     assert_eq!(libc::WEXITSTATUS(status), 129);
-    assert!(hangups(&marker) >= 1);
+    // 关 master 之前先发一次：比关 master 以后 100 ms 的第一次补发早。
+    let first = first_hangup(&marker).expect("the writer got SIGHUP");
+    let after = Duration::from_nanos(first.saturating_sub(sent));
+    assert!(
+        after < Duration::from_millis(100),
+        "the first SIGHUP came {after:?} after the shutdown"
+    );
+}
+
+/// 接过来的子进程不理 SIGHUP：drop 补发到宽限期（1 s）就放手，不等它退出，也不杀它。
+#[test]
+fn dropping_an_adopted_pty_lets_a_stubborn_child_go() {
+    let dir = TempDir::new();
+    let marker = dir.0.join("hup");
+    let (pty, kid) = spawn_kid(&["stubborn", marker.to_str().unwrap()]);
+    let r = run(pty);
+    wait_for("the child", || {
+        r.handler.lock().output.ends_with(b"READY\n")
+    });
+    let paused = r
+        .sender
+        .pause::<Pty>()
+        .unwrap()
+        .recv_timeout(TIMEOUT)
+        .unwrap();
+    let mut reader = Reader::hand_over(&dir.0, "drop", vec![paused.pty.into_handoff()]);
+    assert_eq!(reader.bytes(), END);
+    let ms = read_u64(&mut reader.sock).unwrap();
+    assert!(
+        (1000..3000).contains(&ms),
+        "the PTY thread took {ms} ms to finish"
+    );
+    assert!(hangups(&marker) >= 2, "SIGHUP was not sent again");
+    assert_eq!(
+        kid.reap_within(Duration::ZERO),
+        None,
+        "the child is still running"
+    );
+    // 读端退出，最后几份 master 关掉：子进程读到 EOF，自己退出。
+    drop(reader);
+    let status = kid.reap_within(TIMEOUT).expect("the child exited");
+    assert_eq!(libc::WEXITSTATUS(status), 0);
 }
 
 /// 接手时子进程已经退出（交接期间刚好退出）：照样接手，马上报退出，拿不到退出码。
@@ -462,6 +516,67 @@ fn pausing_returns_unwritten_input_and_the_pty_can_resume() {
         let r = unsafe { libc::waitpid(kid.0 as i32, std::ptr::null_mut(), libc::WNOHANG) };
         r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
     });
+}
+
+/// 停下时内核里攒着还没取的应答：先取出来排进写队列，随没写出去的字节一起交还。
+#[test]
+fn pausing_collects_pending_replies() {
+    let dir = TempDir::new();
+    let marker = dir.0.join("hup");
+    let (pty, kid) = spawn_kid(&["writer", "10", "1000000", marker.to_str().unwrap(), "6"]);
+    let r = run(pty);
+    wait_for("the output", || r.handler.lock().output.ends_with(END));
+    // 线程这时闲着：写端写完了，在等输入。
+    r.handler.lock().replies.extend_from_slice(b"\x1b[0n");
+    let paused = r
+        .sender
+        .pause::<Pty>()
+        .unwrap()
+        .recv_timeout(TIMEOUT)
+        .unwrap();
+    assert_eq!(paused.unwritten, b"\x1b[0n");
+    drop(paused);
+    drop(kid);
+}
+
+/// 接手时给的 pid 不是 PTY 的会话首进程（它退出了，pid 给了别人）：当作已经退出，马上报退出，
+/// drop 时不对那个 pid 发信号。接过来的 master 设上 FD_CLOEXEC。
+#[test]
+fn adopting_a_pid_that_does_not_lead_the_session_reports_an_exit() {
+    let dir = TempDir::new();
+    let marker = dir.0.join("hup");
+    let (pty, kid) = spawn_kid(&["writer", "1", "1000000", marker.to_str().unwrap(), "0"]);
+    // 活着、但和这个 PTY 无关的进程，代替拿到了旧 pid 的进程。自成一个进程组：错发的 killpg
+    // 会打到它。
+    let mut other = Command::new(HELPER)
+        .process_group(0)
+        .args(["sink", "1", "0"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let handoff = pty.into_handoff();
+    // 经 SCM_RIGHTS 收到的 fd 不带 FD_CLOEXEC，这里去掉它来模拟。
+    // SAFETY: 只改这个 fd 的标记。
+    unsafe { libc::fcntl(handoff.master.as_raw_fd(), libc::F_SETFD, 0) };
+    let adopted = pty::adopt(handoff.master, other.id()).unwrap();
+    // SAFETY: 只读这个 fd 的标记。
+    let flags = unsafe { libc::fcntl(adopted.file().as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(
+        flags & libc::FD_CLOEXEC,
+        0,
+        "the adopted master is inherited"
+    );
+    let r = run(adopted);
+    assert_eq!(r.exits.recv_timeout(TIMEOUT).unwrap(), None);
+    assert!(
+        other.try_wait().unwrap().is_none(),
+        "the unrelated process was signalled"
+    );
+    drop(other.stdin.take());
+    other.wait().unwrap();
+    drop(kid);
 }
 
 /// 要的 PTY 类型不对：线程记 error、接着跑，`pause` 的 Receiver 断开。
