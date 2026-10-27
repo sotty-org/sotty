@@ -73,9 +73,9 @@ final class Probe {
             switch message {
             case .welcome(_, let version, _):
                 guard version == 2 else { finish(false, reason: "version"); return }; transport?.send(request("catalog"))
-            case .catalog(_, let terminals, _):
+            case .catalog(_, let catalog):
                 guard selected == nil else { return }
-                guard let terminal = terminals.first(where: { !$0.exited }) else { finish(false, reason: "no_terminal"); return }
+                guard let terminal = catalog.terminals.first(where: { !$0.exited }) else { finish(false, reason: "no_terminal"); return }
                 selected = terminal.terminal
                 var watch = request("watch"); watch.terminal = terminal.terminal; watch.rows = 24; transport?.send(watch)
             case .watching(_, let view): self.view = view
@@ -112,6 +112,7 @@ final class Probe {
                 resize.seq = inputSequence; resize.setGeometry(.initial); transport?.send(resize)
                 sendInput()
             case .failure: finish(false, reason: "host_error")
+            case .fontChunk: break
             case .ack(let id, let status, _):
                 if id == releaseID && status == "ok" { finish(true, reason: sampleCount == nil ? "input_echoed_and_control_released" : "samples_collected_and_control_released") }
             }

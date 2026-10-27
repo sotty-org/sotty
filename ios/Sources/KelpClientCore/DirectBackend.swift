@@ -1,5 +1,5 @@
 import Foundation
-import Combine
+import Observation
 
 public protocol WireTransport: AnyObject {
     func start()
@@ -12,56 +12,105 @@ public struct BackendCapabilities: OptionSet {
     public let rawValue: Int
     public init(rawValue: Int) { self.rawValue = rawValue }
     public static let exclusiveControl = Self(rawValue: 1)
+    public static let fontDownload = Self(rawValue: 2)
 }
 
-/// UI consumes terminal state and semantic actions, not a wire codec. Other backends can implement this boundary.
-@MainActor public protocol TerminalBackend: AnyObject {
+public enum ConnectionPhase: Equatable { case disconnected, connecting, connected }
+public enum ControlPhase: Equatable { case viewOnly, acquiring, controlling }
+
+public enum FontFetchError: Error, Equatable {
+    case disconnected
+    /// Error code from the host, such as `unknown_font`, `busy`, `font_changed` or `bad_offset`.
+    case host(String)
+}
+
+/// Fetches one chunk of a host font. Implementations allow one outstanding request and queue the next.
+@MainActor public protocol FontChunkSource: AnyObject {
+    func fetchFontChunk(font: String, offset: UInt64, completion: @escaping (Result<FontChunk, FontFetchError>) -> Void)
+}
+
+/// Everything the UI needs from a host connection. Views depend on this protocol only;
+/// `DirectBackend` is the one implementation today.
+@MainActor public protocol TerminalBackend: AnyObject, Observable, FontChunkSource {
     var capabilities: BackendCapabilities { get }
-    var terminals: [TerminalInfo] { get }
+    var phase: ConnectionPhase { get }
+    var control: ControlPhase { get }
+    var hostControl: HostControl { get }
+    var catalog: HostCatalog { get }
+    var sections: [TabSection] { get }
+    var selectedTerminal: UInt64? { get }
+    /// The selected terminal's newest state, or its last snapshot while a new watch starts.
     var state: TerminalState? { get }
-    var isControlling: Bool { get }
-    func select(_ terminal: UInt64)
+    /// Smoothed request round trip, when measured.
+    var latency: TimeInterval? { get }
+    var error: String? { get }
+    func connect(_ pairing: Pairing, device: String)
+    func disconnect()
+    func refresh()
+    /// Watches one terminal; nil stops watching.
+    func select(_ terminal: UInt64?)
     func acquire()
+    func release()
     func input(_ input: TerminalInput)
     func resize(_ geometry: Geometry)
-    func disconnect()
+    func clearError()
 }
 
-@MainActor public final class DirectBackend: ObservableObject, TerminalBackend {
-    public let capabilities: BackendCapabilities = [.exclusiveControl]
-    @Published public private(set) var terminals: [TerminalInfo] = []
-    @Published public private(set) var state: TerminalState?
-    @Published public private(set) var isConnected = false
-    @Published public private(set) var isControlling = false
-    @Published public private(set) var isConnecting = false
-    @Published public private(set) var selectedTerminal: UInt64?
-    @Published public private(set) var error: String?
-    @Published public private(set) var acquiring = false
-    @Published public private(set) var hostControl: HostControl = .local
-    private var transport: WireTransport?
-    private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
-    private var connectionGeneration: UInt64 = 0
-    private var selectionGeneration: UInt64 = 0
-    private var controlGeneration: UInt64 = 0
-    private var nextID: UInt64 = 0
-    private var view: UInt64?
-    private var lease: UInt64?
-    private var sequence: UInt64 = 0
-    private var geometry = Geometry.initial
-    private var timer: Timer?
-    private var credentials: Pairing?
-    private var device = "iPhone"
-    private enum Action {
-        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64), operation(UInt64), other
+extension TerminalBackend {
+    public var isConnected: Bool { phase == .connected }
+    public var isConnecting: Bool { phase == .connecting }
+    public var isControlling: Bool { control == .controlling }
+    public var terminals: [TerminalInfo] { catalog.terminals }
+    public func tab(_ id: UInt64) -> TabSummary? {
+        for section in sections { if let tab = section.tabs.first(where: { $0.tab == id }) { return tab } }
+        return nil
     }
-    private var pending: [UInt64: (Action, Date)] = [:]
+}
+
+@MainActor @Observable public final class DirectBackend: TerminalBackend {
+    public let capabilities: BackendCapabilities = [.exclusiveControl, .fontDownload]
+    public private(set) var phase: ConnectionPhase = .disconnected
+    public private(set) var control: ControlPhase = .viewOnly
+    public private(set) var hostControl: HostControl = .local
+    public private(set) var catalog: HostCatalog = .empty
+    public private(set) var sections: [TabSection] = []
+    public private(set) var selectedTerminal: UInt64?
+    public private(set) var state: TerminalState?
+    public private(set) var latency: TimeInterval?
+    public private(set) var error: String?
+
+    @ObservationIgnored private var transport: WireTransport?
+    @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
+    @ObservationIgnored private var connectionGeneration: UInt64 = 0
+    @ObservationIgnored private var selectionGeneration: UInt64 = 0
+    @ObservationIgnored private var controlGeneration: UInt64 = 0
+    @ObservationIgnored private var nextID: UInt64 = 0
+    @ObservationIgnored private var view: UInt64?
+    /// Revisions are per view; a fresh watch accepts its first state even if older than the snapshot.
+    @ObservationIgnored private var viewRevision: UInt64?
+    @ObservationIgnored private var lease: UInt64?
+    @ObservationIgnored private var sequence: UInt64 = 0
+    @ObservationIgnored private var geometry = Geometry.initial
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var credentials: Pairing?
+    @ObservationIgnored private var device = "iPhone"
+    @ObservationIgnored private var snapshots: [UInt64: TerminalState] = [:]
+    @ObservationIgnored private var snapshotOrder: [UInt64] = []
+    public static let snapshotLimit = 8
+    private enum Action {
+        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64), operation(UInt64), font, other
+    }
+    @ObservationIgnored private var pending: [UInt64: (Action, Date)] = [:]
+    @ObservationIgnored private var fontInFlight: (id: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
+    @ObservationIgnored private var fontWaiting: (font: String, offset: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
+
     public init(factory: @escaping (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport = { TLSTransport(pairing: $0, callback: $1) }) { self.factory = factory }
 
     public func connect(_ pairing: Pairing, device: String = "iPhone") {
         disconnect()
         do { try pairing.validate() } catch { self.error = ClientError.invalidPairing.localizedDescription; return }
         self.device = String(device.prefix(64)); credentials = pairing
-        isConnecting = true; error = nil
+        phase = .connecting; error = nil
         let generation = connectionGeneration
         let inbox = MainEventInbox { [weak self] event in
             guard let self, self.connectionGeneration == generation else { return }
@@ -76,28 +125,40 @@ public struct BackendCapabilities: OptionSet {
         transport?.close(); transport = nil
         timer?.invalidate(); timer = nil
         pending.removeAll(); credentials = nil; hostControl = .local
-        isConnecting = false; isConnected = false; isControlling = false; acquiring = false
-        terminals = []; state = nil; selectedTerminal = nil; view = nil; lease = nil; sequence = 0
+        if phase != .disconnected { phase = .disconnected }
+        if control != .viewOnly { control = .viewOnly }
+        catalog = .empty; sections = []; state = nil; selectedTerminal = nil; view = nil; viewRevision = nil
+        lease = nil; sequence = 0; latency = nil
+        snapshots.removeAll(); snapshotOrder.removeAll()
+        failFontRequests()
     }
-    public func select(_ terminal: UInt64) {
+    public func clearError() { error = nil }
+    public func select(_ terminal: UInt64?) {
+        guard let terminal else {
+            closeView(); selectionGeneration += 1; selectedTerminal = nil; state = nil; return
+        }
         guard isConnected, terminals.contains(where: { $0.terminal == terminal && !$0.exited }) else { return }
+        if terminal == selectedTerminal, view != nil || watchPending(for: terminal) { return }
         closeView()
         selectionGeneration += 1
         selectedTerminal = terminal
+        // Show the last snapshot of this pane until the new watch delivers, instead of a blank canvas.
+        state = snapshots[terminal]
         var request = make("watch")
         request.terminal = terminal; request.rows = 256
         send(request, action: .watch(terminal, selectionGeneration))
     }
     public func acquire() {
-        guard isConnected, !isControlling, !acquiring else { return }
-        controlGeneration += 1; acquiring = true
+        guard isConnected, control == .viewOnly else { return }
+        controlGeneration += 1; control = .acquiring
         send(make("acquire"), action: .acquire(controlGeneration))
     }
     public func release() {
-        controlGeneration += 1; acquiring = false
+        controlGeneration += 1
+        if control == .acquiring { control = .viewOnly }
         guard let lease else { return }
         var request = make("release"); request.lease = lease
-        self.lease = nil; sequence = 0; isControlling = false
+        self.lease = nil; sequence = 0; control = .viewOnly
         send(request, action: .other)
     }
     public func input(_ input: TerminalInput) {
@@ -121,15 +182,53 @@ public struct BackendCapabilities: OptionSet {
         guard isConnected else { return }
         send(make("catalog"), action: .catalog)
     }
+    public func fetchFontChunk(font: String, offset: UInt64, completion: @escaping (Result<FontChunk, FontFetchError>) -> Void) {
+        guard isConnected else { completion(.failure(.disconnected)); return }
+        if fontInFlight != nil {
+            // The host allows one font request per connection. A canceled download may still have
+            // one in flight; wait for it instead of provoking `busy`.
+            let replaced = fontWaiting
+            fontWaiting = (font, offset, completion)
+            replaced?.completion(.failure(.host("superseded")))
+            return
+        }
+        var request = make("font"); request.font = font; request.offset = offset
+        fontInFlight = (request.id, completion)
+        send(request, action: .font)
+    }
+    private func finishFontRequest(_ id: UInt64, _ result: Result<FontChunk, FontFetchError>) {
+        guard let inFlight = fontInFlight, inFlight.id == id else { return }
+        fontInFlight = nil
+        if let waiting = fontWaiting {
+            fontWaiting = nil
+            fetchFontChunk(font: waiting.font, offset: waiting.offset, completion: waiting.completion)
+        }
+        inFlight.completion(result)
+    }
+    private func failFontRequests() {
+        let callbacks = [fontInFlight?.completion, fontWaiting?.completion].compactMap { $0 }
+        fontInFlight = nil; fontWaiting = nil
+        for callback in callbacks { callback(.failure(.disconnected)) }
+    }
     private func sendResize(terminal: UInt64, lease: UInt64) {
         var request = make("resize"); request.terminal = terminal; request.lease = lease
         sequence += 1; request.seq = sequence; request.setGeometry(geometry)
         send(request, action: .operation(lease))
     }
+    private func watchPending(for terminal: UInt64) -> Bool {
+        pending.values.contains { if case .watch(terminal, selectionGeneration) = $0.0 { return true } else { return false } }
+    }
     private func closeView() {
         if let view { var request = make("unwatch"); request.view = view; send(request, action: .other) }
-        view = nil; state = nil
+        view = nil; viewRevision = nil
     }
+    private func remember(_ snapshot: TerminalState, for terminal: UInt64) {
+        snapshots[terminal] = snapshot
+        snapshotOrder.removeAll { $0 == terminal }; snapshotOrder.append(terminal)
+        while snapshotOrder.count > Self.snapshotLimit { snapshots.removeValue(forKey: snapshotOrder.removeFirst()) }
+    }
+    /// Test hook: the cached snapshot for a terminal.
+    func snapshot(for terminal: UInt64) -> TerminalState? { snapshots[terminal] }
     private func make(_ type: String) -> ClientRequest { nextID += 1; return ClientRequest(id: nextID, type: type) }
     private func send(_ request: ClientRequest, action: Action) {
         guard transport != nil else { return }
@@ -137,6 +236,10 @@ public struct BackendCapabilities: OptionSet {
         pending[request.id] = (action, Date()); transport?.send(request)
     }
     private func fail(_ reason: ClientError) { disconnect(); error = reason.localizedDescription }
+    private func sample(_ sent: Date) {
+        let rtt = Date().timeIntervalSince(sent)
+        latency = latency.map { $0 * 0.7 + rtt * 0.3 } ?? rtt
+    }
     private func tick() {
         if pending.values.contains(where: { Date().timeIntervalSince($0.1) > 10 }) { fail(.timeout); return }
         if let lease, isControlling {
@@ -158,54 +261,75 @@ public struct BackendCapabilities: OptionSet {
         switch message {
         case .welcome(let id, let version, _):
             guard version == 2, case .hello? = pending.removeValue(forKey: id)?.0 else { fail(.protocolError); return }
-            credentials = nil; isConnecting = false; isConnected = true
+            credentials = nil; phase = .connected
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.tick() }
             }
             refresh()
-        case .catalog(let id, let terminals, let control):
-            if id != 0 { guard case .catalog? = pending.removeValue(forKey: id)?.0 else { return } }
-            self.terminals = terminals
-            hostControl = control
-            if isControlling && (!control.mine || !control.connected || control.owner != "remote") {
-                lease = nil; sequence = 0; isControlling = false
+        case .catalog(let id, let newCatalog):
+            if id != 0 {
+                guard let entry = pending.removeValue(forKey: id), case .catalog = entry.0 else { return }
+                sample(entry.1)
             }
-            if let selectedTerminal, !terminals.contains(where: { $0.terminal == selectedTerminal && !$0.exited }) { closeView(); self.selectedTerminal = nil }
+            if newCatalog != catalog {
+                catalog = newCatalog
+                sections = TabLayout.sections(for: newCatalog)
+            }
+            if hostControl != newCatalog.control { hostControl = newCatalog.control }
+            let control = newCatalog.control
+            if isControlling && (!control.mine || !control.connected || control.owner != "remote") {
+                lease = nil; sequence = 0; self.control = .viewOnly
+            }
+            let live = Set(newCatalog.terminals.filter { !$0.exited }.map(\.terminal))
+            for terminal in snapshotOrder where !live.contains(terminal) { snapshots.removeValue(forKey: terminal) }
+            snapshotOrder.removeAll { !live.contains($0) }
+            if let selectedTerminal, !live.contains(selectedTerminal) {
+                closeView(); self.selectedTerminal = nil; state = nil
+            }
         case .watching(let id, let newView):
             guard case .watch(let terminal, let generation)? = pending.removeValue(forKey: id)?.0 else { return }
             guard terminal == selectedTerminal, generation == selectionGeneration else {
                 var request = make("unwatch"); request.view = newView; send(request, action: .other); return
             }
-            view = newView
+            view = newView; viewRevision = nil
             if let lease, isControlling { sendResize(terminal: terminal, lease: lease) }
         case .control(let id, let newLease):
             guard case .acquire(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
             guard generation == controlGeneration else {
                 var request = make("release"); request.lease = newLease; send(request, action: .other); return
             }
-            lease = newLease; sequence = 0; isControlling = true; acquiring = false; error = nil
+            lease = newLease; sequence = 0; control = .controlling; error = nil
             if view != nil, let terminal = selectedTerminal { sendResize(terminal: terminal, lease: newLease) }
         case .ack(let id, let status, _):
-            guard let action = pending[id]?.0 else { return }
+            guard let (action, sent) = pending[id] else { return }
             if status == "accepted" { return }
             pending.removeValue(forKey: id)
+            if case .operation = action, status == "ok" { sample(sent) }
             if ["canceled", "partial", "failed"].contains(status), case .operation(let operationLease) = action, lease == operationLease {
                 release(); error = "Input was not fully written. Take control again to continue."
             }
-        case .failure(let id, _, _):
+        case .failure(let id, let code, _):
             // Host error text is not trusted UI copy and could contain terminal data.
             if let id, let action = pending.removeValue(forKey: id)?.0 {
                 switch action {
                 case .hello: fail(.protocolError)
-                case .acquire(let generation) where generation == controlGeneration: acquiring = false; error = "Control is unavailable. Refresh and try again."
+                case .acquire(let generation) where generation == controlGeneration:
+                    control = .viewOnly; error = "Control is unavailable. Refresh and try again."
                 case .operation(let failedLease) where failedLease == lease:
                     release(); error = "Control expired or the host rejected the operation."
+                case .font: finishFontRequest(id, .failure(.host(code)))
                 default: error = "The host rejected the request."
                 }
             } else { fail(.protocolError) }
+        case .fontChunk(let id, let chunk):
+            guard case .font? = pending.removeValue(forKey: id)?.0 else { return }
+            finishFontRequest(id, .success(chunk))
         case .state(let newState):
-            guard newState.view == view, newState.revision > (state?.revision ?? 0) else { return }
+            guard newState.view == view, let terminal = selectedTerminal else { return }
+            if let last = viewRevision, newState.revision <= last { return }
+            viewRevision = newState.revision
             state = newState
+            remember(newState, for: terminal)
         }
     }
 }

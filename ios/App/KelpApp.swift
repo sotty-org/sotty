@@ -2,7 +2,7 @@ import SwiftUI
 import KelpClientCore
 
 @main struct KelpApp: App {
-    @StateObject private var backend = DirectBackend()
+    @State private var backend = DirectBackend()
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup { ContentView(backend: backend).onChange(of: scenePhase) { _, phase in
@@ -12,7 +12,7 @@ import KelpClientCore
 }
 
 struct ContentView: View {
-    @ObservedObject var backend: DirectBackend
+    var backend: DirectBackend
     @State private var pairingText = ""
     @State private var savedPairing: Pairing?
     @State private var pairingError: String?
@@ -34,8 +34,8 @@ struct ContentView: View {
                         if backend.isControlling {
                             Label("Controlling Mac", systemImage: "iphone").font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Button(backend.acquiring ? "Requesting Control" : "Take Control") { backend.acquire() }
-                                .disabled(backend.acquiring)
+                            Button(backend.control == .acquiring ? "Requesting Control" : "Take Control") { backend.acquire() }
+                                .disabled(backend.control == .acquiring)
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {

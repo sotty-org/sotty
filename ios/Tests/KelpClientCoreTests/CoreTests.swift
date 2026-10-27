@@ -34,8 +34,9 @@ final class CoreTests: XCTestCase {
         guard case .control(let id, let lease) = try ServerMessage.decode(grant) else { return XCTFail() }
         XCTAssertEqual(id, 5); XCTAssertEqual(lease, 9)
         let catalog = Data(#"{"type":"catalog","id":0,"terminals":[],"control":{"owner":"remote","device":"Phone","connected":true,"mine":true}}"#.utf8)
-        guard case .catalog(_, _, let control) = try ServerMessage.decode(catalog) else { return XCTFail() }
-        XCTAssertTrue(control.mine)
+        guard case .catalog(_, let decoded) = try ServerMessage.decode(catalog) else { return XCTFail() }
+        XCTAssertTrue(decoded.control.mine)
+        XCTAssertNil(decoded.tabs, "an older host sends no tabs")
         let oldCatalog = Data(#"{"type":"catalog","id":0,"terminals":[]}"#.utf8)
         XCTAssertThrowsError(try ServerMessage.decode(oldCatalog))
     }
@@ -70,7 +71,7 @@ final class BackendTests: XCTestCase {
         let wire = RecordingTransport(); let backend = DirectBackend { _, _ in wire }
         backend.connect(try fixturePairing()); backend.receive(.ready)
         backend.handle(.welcome(id: wire.requests.last!.id, version: 2, epoch: "test"))
-        backend.handle(.catalog(id: wire.requests.last!.id, terminals: terminals, control: .local))
+        backend.handle(.catalog(id: wire.requests.last!.id, catalog: HostCatalog(terminals: terminals, control: .local)))
         return (backend, wire)
     }
     @MainActor func testGlobalControlSurvivesPaneSwitchAndSequenceIsShared() throws {
@@ -132,7 +133,7 @@ final class BackendTests: XCTestCase {
             let (backend, wire) = try connected()
             backend.acquire(); backend.handle(.control(id: wire.requests.last!.id, lease: 9))
             backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
-            backend.handle(.catalog(id: 0, terminals: terminals, control: control))
+            backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: terminals, control: control)))
             XCTAssertFalse(backend.isControlling)
             backend.input(.text("stale"))
             XCTAssertFalse(wire.requests.contains { $0.type == "input" })
@@ -144,7 +145,7 @@ final class BackendTests: XCTestCase {
         defer { backend.disconnect() }
         backend.acquire(); backend.handle(.control(id: wire.requests.last!.id, lease: 9))
         backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
-        backend.handle(.catalog(id: 0, terminals: [terminals[1]], control: HostControl(owner: "remote", device: "Phone", connected: true, mine: true)))
+        backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: [terminals[1]], control: HostControl(owner: "remote", device: "Phone", connected: true, mine: true))))
         XCTAssertTrue(backend.isControlling)
         XCTAssertNil(backend.selectedTerminal)
         XCTAssertFalse(wire.requests.contains { $0.type == "release" })
@@ -162,6 +163,63 @@ final class BackendTests: XCTestCase {
         XCTAssertEqual(wire.requests.last!.type, "unwatch")
         XCTAssertFalse(wire.requests.contains { $0.type == "resize" })
         XCTAssertTrue(backend.isControlling)
+    }
+}
+
+private func screen(view: UInt64, revision: UInt64, text: String) -> TerminalState {
+    TerminalState(view: view, revision: revision, cols: 10, rows: 1, foreground: 0xffffff, background: 0,
+                  cursor: TerminalCursor(row: 0, col: 0, visible: true), lines: [[Glyph(col: 0, text: text, width: 1, fg: 0xffffff, bg: 0, flags: 0)]])
+}
+
+extension BackendTests {
+    @MainActor func testSwitchingPanesShowsTheLastSnapshotInsteadOfBlank() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+        backend.handle(.state(screen(view: 70, revision: 5, text: "a")))
+        backend.select(8)
+        XCTAssertNil(backend.state, "no snapshot of pane 8 yet")
+        backend.handle(.watching(id: wire.requests.last!.id, view: 80))
+        backend.handle(.state(screen(view: 80, revision: 9, text: "b")))
+        backend.select(7)
+        XCTAssertEqual(backend.state?.lines[0][0].text, "a", "the cached snapshot shows while the new watch starts")
+        backend.handle(.state(screen(view: 70, revision: 6, text: "stale view")))
+        XCTAssertEqual(backend.state?.lines[0][0].text, "a", "states of the closed view are ignored")
+        backend.handle(.watching(id: wire.requests.last!.id, view: 71))
+        backend.handle(.state(screen(view: 71, revision: 1, text: "c")))
+        XCTAssertEqual(backend.state?.lines[0][0].text, "c", "a new view starts its own revision count")
+        backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: [terminals[0]], control: .local)))
+        XCTAssertNil(backend.snapshot(for: 8), "snapshots of closed panes are dropped")
+    }
+
+    @MainActor func testSelectingTheSameTerminalTwiceSendsOneWatch() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.select(7); backend.select(7)
+        XCTAssertEqual(wire.requests.filter { $0.type == "watch" }.count, 1)
+        backend.select(nil)
+        XCTAssertNil(backend.selectedTerminal)
+    }
+
+    @MainActor func testFontRequestsAreSerializedPerConnection() throws {
+        let (backend, wire) = try connected()
+        let font = String(repeating: "c", count: 64)
+        var results: [String] = []
+        backend.fetchFontChunk(font: font, offset: 0) { results.append("first:\(($0.map(\.offset)))") }
+        let first = wire.requests.last!
+        XCTAssertEqual(first.type, "font"); XCTAssertEqual(first.offset, 0)
+        backend.fetchFontChunk(font: font, offset: 10) { results.append("second:\(($0.map(\.offset)))") }
+        XCTAssertEqual(wire.requests.filter { $0.type == "font" }.count, 1, "the second request waits for the first response")
+        backend.handle(.failure(id: first.id, code: "font_changed", message: "x"))
+        XCTAssertEqual(results, ["first:failure(KelpClientCore.FontFetchError.host(\"font_changed\"))"])
+        XCTAssertNil(backend.error, "font errors go to the downloader, not the connection banner")
+        let second = wire.requests.last!
+        XCTAssertEqual(second.offset, 10)
+        backend.handle(.fontChunk(id: second.id, chunk: FontChunk(font: font, offset: 10, total: 20, data: Data(count: 10))))
+        XCTAssertEqual(results.last, "second:success(10)")
+        backend.fetchFontChunk(font: font, offset: 0) { results.append("third:\(($0.map(\.offset)))") }
+        backend.disconnect()
+        XCTAssertEqual(results.last, "third:failure(KelpClientCore.FontFetchError.disconnected)")
     }
 }
 

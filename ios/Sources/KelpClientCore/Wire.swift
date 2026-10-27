@@ -50,7 +50,7 @@ public struct Geometry: Equatable {
     public static let initial = Geometry(cols: 40, rows: 24, cellWidth: 18, cellHeight: 36)
 }
 
-public struct TerminalInfo: Codable, Identifiable, Equatable {
+public struct TerminalInfo: Decodable, Identifiable, Equatable {
     public var id: UInt64 { terminal }
     public let terminal: UInt64
     public let tab: UInt64
@@ -62,10 +62,170 @@ public struct TerminalInfo: Codable, Identifiable, Equatable {
     public let device: String?
     public let connected: Bool
     public let exited: Bool
+    /// Normalized pane rectangle inside its tab. Nil when the host omits it or sends an invalid one.
+    public let rect: PaneRect?
+    public let status: PaneStatus?
+    public init(terminal: UInt64, tab: UInt64, title: String, cwd: String?, cols: Int, rows: Int, owner: String, device: String?,
+                connected: Bool, exited: Bool, rect: PaneRect? = nil, status: PaneStatus? = nil) {
+        self.terminal = terminal; self.tab = tab; self.title = title; self.cwd = cwd; self.cols = cols; self.rows = rows
+        self.owner = owner; self.device = device; self.connected = connected; self.exited = exited; self.rect = rect; self.status = status
+    }
+    private enum CodingKeys: String, CodingKey { case terminal, tab, title, cwd, cols, rows, owner, device, connected, exited, rect, status }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        terminal = try c.decode(UInt64.self, forKey: .terminal); tab = try c.decode(UInt64.self, forKey: .tab)
+        title = try c.decode(String.self, forKey: .title); cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        cols = try c.decode(Int.self, forKey: .cols); rows = try c.decode(Int.self, forKey: .rows)
+        owner = try c.decode(String.self, forKey: .owner); device = try c.decodeIfPresent(String.self, forKey: .device)
+        connected = try c.decode(Bool.self, forKey: .connected); exited = try c.decode(Bool.self, forKey: .exited)
+        // Optional v2 extension fields: an older host omits them, a malformed value falls back to local layout.
+        rect = (try? c.decodeIfPresent([Double].self, forKey: .rect)).flatMap(PaneRect.init(array:))
+        status = PaneStatus(wire: try? c.decodeIfPresent(String.self, forKey: .status))
+    }
+}
+
+/// Agent or command state reported by the host. Unknown values are ignored so the host can add more.
+public enum PaneStatus: String, Equatable, CaseIterable {
+    case working, blocked, done, doneSeen = "done_seen", error, bell
+    init?(wire: String?) {
+        guard let wire else { return nil }
+        self.init(rawValue: wire)
+    }
+    /// Most urgent first; used when a tab summary has to be derived from its panes.
+    public var urgency: Int {
+        switch self {
+        case .blocked: return 5
+        case .error: return 4
+        case .bell: return 3
+        case .working: return 2
+        case .done: return 1
+        case .doneSeen: return 0
+        }
+    }
+}
+
+public struct PaneRect: Equatable {
+    public let x: Double, y: Double, width: Double, height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) { self.x = x; self.y = y; self.width = width; self.height = height }
+    public static let full = PaneRect(x: 0, y: 0, width: 1, height: 1)
+    /// Accepts `[x, y, w, h]` inside the unit square, allowing the host's 4-decimal rounding.
+    public init?(array: [Double]) {
+        guard array.count == 4, array.allSatisfy(\.isFinite) else { return nil }
+        let (x, y, w, h) = (array[0], array[1], array[2], array[3])
+        let slack = 0.0002
+        guard x >= 0, y >= 0, w > 0, h > 0, x + w <= 1 + slack, y + h <= 1 + slack else { return nil }
+        self.init(x: x, y: y, width: w, height: h)
+    }
+    public func overlaps(_ other: PaneRect) -> Bool {
+        let w = min(x + width, other.x + other.width) - max(x, other.x)
+        let h = min(y + height, other.y + other.height) - max(y, other.y)
+        return w > 0.001 && h > 0.001
+    }
+}
+
+public struct TabGroupInfo: Decodable, Equatable {
+    public let key: String
+    public let title: String
+    public init(key: String, title: String) { self.key = key; self.title = title }
+}
+
+/// One tab in a Mac window, from the optional `tabs` catalog array.
+public struct TabInfo: Decodable, Equatable, Identifiable {
+    public var id: UInt64 { tab }
+    public let tab: UInt64
+    public let window: UInt64
+    public let windowIndex: Int
+    public let index: Int
+    public let active: Bool
+    public let title: String
+    public let group: TabGroupInfo?
+    public let focused: UInt64?
+    public let status: PaneStatus?
+    public let bypass: Bool
+    public init(tab: UInt64, window: UInt64, windowIndex: Int, index: Int, active: Bool = false, title: String,
+                group: TabGroupInfo? = nil, focused: UInt64? = nil, status: PaneStatus? = nil, bypass: Bool = false) {
+        self.tab = tab; self.window = window; self.windowIndex = windowIndex; self.index = index; self.active = active
+        self.title = title; self.group = group; self.focused = focused; self.status = status; self.bypass = bypass
+    }
+    private enum CodingKeys: String, CodingKey { case tab, window, window_index, index, active, title, group, focused, status, bypass }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tab = try c.decode(UInt64.self, forKey: .tab); window = try c.decode(UInt64.self, forKey: .window)
+        windowIndex = try c.decode(Int.self, forKey: .window_index); index = try c.decode(Int.self, forKey: .index)
+        active = (try? c.decodeIfPresent(Bool.self, forKey: .active)) ?? false
+        title = try c.decode(String.self, forKey: .title)
+        group = try? c.decodeIfPresent(TabGroupInfo.self, forKey: .group)
+        focused = try? c.decodeIfPresent(UInt64.self, forKey: .focused)
+        status = PaneStatus(wire: try? c.decodeIfPresent(String.self, forKey: .status))
+        bypass = (try? c.decodeIfPresent(Bool.self, forKey: .bypass)) ?? false
+    }
+}
+
+public struct FontRole: OptionSet, Hashable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let primary = Self(rawValue: 1)
+    public static let symbols = Self(rawValue: 2)
+}
+
+/// A font file the host offers for download. `font` is the SHA-256 of the file and its cache key.
+public struct FontInfo: Codable, Equatable, Identifiable {
+    public var id: String { font }
+    public let font: String
+    public let family: String
+    public let style: String
+    public let roleNames: [String]
+    public let bytes: UInt64
+    public let format: String
+    public var roles: FontRole {
+        var r: FontRole = []
+        if roleNames.contains("primary") { r.insert(.primary) }
+        if roleNames.contains("symbols") { r.insert(.symbols) }
+        return r
+    }
+    public static let maximumBytes: UInt64 = 64 * 1024 * 1024
+    public init(font: String, family: String, style: String, roles: [String], bytes: UInt64, format: String) {
+        self.font = font; self.family = family; self.style = style; self.roleNames = roles; self.bytes = bytes; self.format = format
+    }
+    private enum CodingKeys: String, CodingKey { case font, family, style, roleNames = "roles", bytes, format }
+    public var isValid: Bool {
+        font.utf8.count == 64 && font.unicodeScalars.allSatisfy { "0123456789abcdef".unicodeScalars.contains($0) }
+            && (1...Self.maximumBytes).contains(bytes) && ["ttf", "otf", "ttc"].contains(format)
+            && family.utf8.count <= 256 && style.utf8.count <= 256 && !roles.isEmpty
+    }
+}
+
+/// Everything a catalog carries. `tabs` is nil when the host predates the tab structure extension.
+public struct HostCatalog: Equatable {
+    public var terminals: [TerminalInfo]
+    public var control: HostControl
+    public var tabs: [TabInfo]?
+    public var fonts: [FontInfo]
+    public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [FontInfo] = []) {
+        self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts
+    }
+    public static let empty = HostCatalog()
+}
+
+public struct FontChunk: Equatable {
+    public let font: String
+    public let offset: UInt64
+    public let total: UInt64
+    public let data: Data
+    public init(font: String, offset: UInt64, total: UInt64, data: Data) { self.font = font; self.offset = offset; self.total = total; self.data = data }
+    public static let maximumBytes = 64 * 1024
+    public var isLast: Bool { offset + UInt64(data.count) == total }
+}
+
+/// Drops elements that do not decode instead of failing the whole array.
+struct Lossy<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) throws { value = try? T(from: decoder) }
 }
 
 /// Instance-wide ownership; `mine` is scoped to this authenticated connection.
 public struct HostControl: Codable, Equatable {
+    public init(owner: String, device: String?, connected: Bool, mine: Bool) { self.owner = owner; self.device = device; self.connected = connected; self.mine = mine }
     public let owner: String
     public let device: String?
     public let connected: Bool
@@ -143,6 +303,8 @@ public struct ClientRequest: Encodable {
     public var cell_width: Int? = nil
     public var cell_height: Int? = nil
     public var input: InputPayload? = nil
+    public var font: String? = nil
+    public var offset: UInt64? = nil
     public init(id: UInt64, type: String) { self.id = id; self.type = type }
     public mutating func setGeometry(_ size: Geometry) {
         cols = size.cols; rows = size.rows; cell_width = size.cellWidth; cell_height = size.cellHeight
@@ -151,23 +313,37 @@ public struct ClientRequest: Encodable {
 
 public enum ServerMessage {
     case welcome(id: UInt64, version: Int, epoch: String)
-    case catalog(id: UInt64, terminals: [TerminalInfo], control: HostControl)
+    case catalog(id: UInt64, catalog: HostCatalog)
     case watching(id: UInt64, view: UInt64)
     case control(id: UInt64, lease: UInt64)
     case ack(id: UInt64, status: String, written: Int)
     case failure(id: UInt64?, code: String, message: String)
     case state(TerminalState)
+    case fontChunk(id: UInt64, chunk: FontChunk)
     public static func decode(_ data: Data) throws -> Self {
         struct Envelope: Decodable {
             var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?
             var control: HostControl?; var terminals: [TerminalInfo]?; var view: UInt64?; var terminal: UInt64?; var lease: UInt64?
             var status: String?; var written: Int?; var code: String?; var message: String?
+            var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<FontInfo>]?
+            var font: String?; var offset: UInt64?; var total: UInt64?; var data: String?
         }
         let decoder = JSONDecoder()
         let e = try decoder.decode(Envelope.self, from: data)
         switch e.type {
         case "welcome": guard let id = e.id, let version = e.version, let epoch = e.host_epoch, epoch.utf8.count <= 128 else { throw ClientError.protocolError }; return .welcome(id: id, version: version, epoch: epoch)
-        case "catalog": guard let id = e.id, let terminals = e.terminals, let control = e.control, ["local", "remote", "unowned"].contains(control.owner), terminals.count <= 4096 else { throw ClientError.protocolError }; return .catalog(id: id, terminals: terminals, control: control)
+        case "catalog":
+            guard let id = e.id, let terminals = e.terminals, let control = e.control, ["local", "remote", "unowned"].contains(control.owner),
+                  terminals.count <= 4096, (e.tabs?.count ?? 0) <= 4096, (e.fonts?.count ?? 0) <= 64 else { throw ClientError.protocolError }
+            let tabs = e.tabs.map { $0.compactMap(\.value) }
+            let fonts = Array((e.fonts ?? []).compactMap(\.value).filter(\.isValid).prefix(8))
+            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts))
+        case "font_chunk":
+            guard let id = e.id, let font = e.font, let offset = e.offset, let total = e.total, let encoded = e.data,
+                  encoded.utf8.count <= (FontChunk.maximumBytes / 3 + 1) * 4, let data = Data(base64Encoded: encoded),
+                  data.count <= FontChunk.maximumBytes, total <= FontInfo.maximumBytes, offset <= total, UInt64(data.count) <= total - offset
+            else { throw ClientError.protocolError }
+            return .fontChunk(id: id, chunk: FontChunk(font: font, offset: offset, total: total, data: data))
         case "watching": guard let id = e.id, let view = e.view else { throw ClientError.protocolError }; return .watching(id: id, view: view)
         case "control": guard let id = e.id, let lease = e.lease else { throw ClientError.protocolError }; return .control(id: id, lease: lease)
         case "ack": guard let id = e.id, let status = e.status else { throw ClientError.protocolError }; return .ack(id: id, status: status, written: e.written ?? 0)
