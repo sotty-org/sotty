@@ -182,12 +182,14 @@ impl Terminal {
 
     /// 视口里的全部图片摆放：直接摆放加 Unicode placeholder，按 (layer, z) 排好序。
     fn images(&self) -> Vec<ImagePlacement> {
+        self.images_for(self.viewport_top(), self.st.rows)
+    }
+
+    pub(super) fn images_for(&self, start: usize, rows: u16) -> Vec<ImagePlacement> {
         let st = &self.st;
         let screen = st.screen();
         let pages = &screen.pages;
-        let history = pages.history();
-        let offset = st.viewport_offset();
-        let top = pages.first_stable() + (history - offset) as u64;
+        let top = pages.first_stable() + start as u64;
         let mut out = Vec::new();
         // 锚点所在的行已经被修剪掉的不画。增量快照刚 prune 过，snapshot_full 没有，两边都靠
         // visible 按 first_kept 过滤才一致。
@@ -196,21 +198,20 @@ impl Terminal {
                 st.alt_active,
                 top,
                 pages.first_kept(),
-                st.rows,
+                rows,
                 st.cell_px,
                 &mut out,
             );
         }
         // 只有带 placeholder 的行要读格子，先看行标志，压着的页没有这种行就不解。
-        let start = history - offset;
         let marked = pages
             .rows_meta_from(start)
-            .take(st.rows as usize)
+            .take(rows as usize)
             .any(|row| row.flags.contains(RowFlags::PLACEHOLDER));
         if marked {
             let mut y = 0;
             pages.scan_rows(start, |page, row| {
-                if y == st.rows as i32 {
+                if y == rows as i32 {
                     return ControlFlow::Break(());
                 }
                 if row.flags.contains(RowFlags::PLACEHOLDER) {
@@ -282,10 +283,15 @@ impl Terminal {
     }
 
     fn write_meta(&self, snap: &mut RenderSnapshot) {
-        let offset = self.st.viewport_offset();
+        self.write_view_meta(snap, self.viewport_top(), self.st.rows);
+        snap.selection = self.selection_span();
+    }
+
+    pub(super) fn write_view_meta(&self, snap: &mut RenderSnapshot, start: usize, rows: u16) {
         let st = &self.st;
         let c = st.screen().cursor;
-        let visible_row = c.y as usize + offset;
+        let pages = &st.screen().pages;
+        let visible_row = (pages.history() + c.y as usize).checked_sub(start);
         let wide = {
             let screen = st.screen();
             let tail = screen.pages.tail();
@@ -294,15 +300,16 @@ impl Terminal {
         };
         snap.cursor = CursorSnapshot {
             point: ViewPoint {
-                row: visible_row.min(u16::MAX as usize) as u16,
+                row: visible_row.unwrap_or(0).min(u16::MAX as usize) as u16,
                 col: c.x,
             },
             shape: st.cursor_shape.unwrap_or(st.default_cursor_shape),
             blinking: st.cursor_blink,
-            visible: st.modes.get(Mode::CursorVisible) && visible_row < st.rows as usize,
+            visible: st.modes.get(Mode::CursorVisible)
+                && visible_row.is_some_and(|y| y < rows as usize),
             wide,
         };
-        snap.selection = self.selection_span();
+        snap.selection = None;
         if snap.palette != st.palette {
             snap.palette = st.palette.clone();
         }
@@ -312,20 +319,17 @@ impl Terminal {
         } else {
             SnapScreen::Primary
         };
+        let history = pages.history() + (st.rows - rows) as usize;
         snap.viewport = Viewport {
-            display_offset: offset,
-            history: if st.alt_active {
-                0
-            } else {
-                st.primary.pages.history()
-            },
-            top: st.stable_row(0),
+            display_offset: history - start,
+            history,
+            top: pages.first_stable() + start as u64,
         };
     }
 }
 
 /// 把存储里的一行转成快照里的一行。
-fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
+pub(super) fn write_row(page: &Page, row: &Row, out: &mut SnapRow) {
     let cols = page.cols() as usize;
     out.reset(cols);
     out.flags = if row.flags.contains(RowFlags::WRAPPED) {

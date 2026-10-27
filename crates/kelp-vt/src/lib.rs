@@ -27,4 +27,4 @@ mod terminal;
 pub use graphics::{KittyImageInfo, KittyPlacementInfo};
 #[doc(hidden)]
 pub use terminal::MemoryStats;
-pub use terminal::Terminal;
+pub use terminal::{Terminal, ViewRead, ViewRequest, ViewStart};
