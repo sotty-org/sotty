@@ -1,7 +1,7 @@
-//! v1 JSON 值类型；帧边界和大小限制由传输层执行。输入不实现 Debug。
+//! v2 JSON 值类型；帧边界和大小限制由传输层执行。输入不实现 Debug。
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -27,20 +27,13 @@ pub enum Request {
     },
     Acquire {
         id: u64,
-        view: u64,
-        cols: u16,
-        rows: u16,
-        cell_width: u16,
-        cell_height: u16,
     },
     Renew {
         id: u64,
-        terminal: u64,
         lease: u64,
     },
     Release {
         id: u64,
-        terminal: u64,
         lease: u64,
     },
     Input {
@@ -97,6 +90,7 @@ pub enum Response {
     Catalog {
         id: u64,
         terminals: Vec<Terminal>,
+        control: HostControl,
     },
     Watching {
         id: u64,
@@ -104,7 +98,6 @@ pub enum Response {
     },
     Control {
         id: u64,
-        terminal: u64,
         lease: u64,
     },
     Ack {
@@ -130,6 +123,14 @@ pub enum AckStatus {
     Canceled,
     Partial,
     Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostControl {
+    pub owner: Owner,
+    pub device: Option<String>,
+    pub connected: bool,
+    pub mine: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

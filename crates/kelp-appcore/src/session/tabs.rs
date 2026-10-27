@@ -287,6 +287,7 @@ impl Session {
         }
         match Pane::spawn(core, grid, options, gate, listener) {
             Ok(mut pane) => {
+                self.inherit_instance_control(id, &mut pane);
                 pane.launch_cwd = launch;
                 info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
                 self.tokens.insert(&pane.pane_id, pane.token());

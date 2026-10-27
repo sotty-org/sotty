@@ -1,34 +1,34 @@
-# 直连实验协议 v1
+# 直连实验协议 v2
 
 这是首条可验证链路，不是最终公开协议。TLS 1.3/TCP，关闭 Nagle；每帧为 4 字节网络序长度加 UTF-8 JSON，最大 4 MiB。客户端凭外带配对内容固定证书 SHA256，TLS 成功之后才发送随机256位token；证书不匹配不得发送token。首次配对材料由Mac本地导出，只有当前监听实例有效；关闭共享撤销全部连接。仅显式启动监听，不默认开放端口。
 
-配对JSON：`{"version":1,"host":"192.168.1.2","port":9237,"fingerprint":"lowercase hex sha256 of DER certificate","token":"64 lowercase hex chars"}`。host允许IP或MagicDNS名；TLS服务名固定kelp.local，证书包含该SAN。token和私钥不进Debug/日志，配对文件0600；iOS凭据只存Keychain。
+配对JSON：`{"version":2,"host":"192.168.1.2","port":9237,"fingerprint":"lowercase hex sha256 of DER certificate","token":"64 lowercase hex chars"}`。host允许IP或MagicDNS名；TLS服务名固定kelp.local，证书包含该SAN。token和私钥不进Debug/日志，配对文件0600；iOS凭据只存Keychain。
 
-请求：每条带唯一整数id和type。除hello外均须已认证。输入和resize共享每lease从1开始的seq，客户端连续发送，不等待逐键ACK。
+请求：每条带唯一整数id和type。除hello外均须已认证。输入和resize共享每个实例lease从1开始的全局seq（跨pane连续），客户端连续发送，不等待逐键ACK。
 
-- `hello`: version=1, token, device
+- `hello`: version=2, token, device
 - `catalog`
 - `watch`: terminal（数字pane ID）, rows（视图高度）
 - `unwatch`: view
-- `acquire`: view, cols, rows, cell_width, cell_height（后两者物理像素）
-- `renew` / `release`: terminal, lease
+- `acquire`: 只带id，接管整个Kelp实例；不调整任何pane尺寸
+- `renew` / `release`: lease
 - `input`: terminal, lease, seq, input（见下）
 - `resize`: terminal, lease, seq, cols, rows, cell_width, cell_height
 
 input对象kind取值：`text`/`paste`带text；`key`带key字符串和mods整数（shift=1,alt=2,control=4,super=8），key支持Enter,Tab,Backspace,Escape,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,Home,End,PageUp,PageDown,Delete；也可为单个Unicode字符（用于Ctrl+C等）；按键是一次tap，由Host按终端模式编码press/release，不暴露物理键up协议；`focus`带focused布尔。
 
 响应和事件：
-- welcome: id, version=1, host_epoch（随机字符串）
-- catalog: id, terminals数组，每项terminal,tab,title,cwd（可null）,cols,rows,owner字符串（local/remote/unowned）,device（可null）,connected布尔,exited布尔
+- welcome: id, version=2, host_epoch（随机字符串）
+- catalog: id, control对象（owner/device/connected/mine，mine按接收连接计算），terminals数组，每项terminal,tab,title,cwd（可null）,cols,rows,owner字符串（local/remote/unowned）,device（可null）,connected布尔,exited布尔
 - watching: id, view
-- control: id,terminal,lease
+- control: id,lease
 - ack: id,status（ok/accepted/written/canceled/partial/failed）,written（字节数，默认0）；accepted不等于程序执行完成。输入最终receipt可再发同id的ack。
 - error: id（可null）,code,message（固定英文，不包含token/输入）
-- state: view,revision（本view单调）,cols,rows,foreground/background（RGB u32）,cursor（row,col,visible）,lines（逐行glyph数组）。glyph：col,text,width（1或2）,fg,bg（RGB u32）,flags（bold=1,italic=2,underline=4,inverse=8,strike=16）。空白默认背景格可省略；宽字续格不发；字形边界和列宽由Host决定。首版不传图片、选区。
+- state: view,revision（本view单调）,cols,rows,foreground/background（RGB u32）,cursor（row,col,visible）,lines（逐行glyph数组）。glyph：col,text,width（1或2）,fg,bg（RGB u32）,flags（bold=1,italic=2,underline=4,inverse=8,strike=16）。空白默认背景格可省略；宽字续格不发；字形边界和列宽由Host决定。首版不传图片、选区。v2与v1不兼容，升级Mac和iOS后重新导出配对信息。
 
 state均为独立完整快照，避免丢旧待发状态后破坏delta依赖。待发送状态每view最多一份，覆盖旧目标；正在传的帧必须完成。可靠响应队列有界，溢出关闭连接；读写独立，不能因大state写阻塞读取按键。超长frame、认证失败、握手/写入超时关闭连接。连接/订阅/输入都有上限。
 
-watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重放未确认输入。iOS进入后台即断连，回前台显式重连/接管。正常租约10秒，控制时每3秒renew。手机的tab布局本地持有，不同步桌面布局。
+watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重放未确认输入。iOS进入后台即断连，回前台显式重连/接管。正常租约10秒，控制时每3秒renew。watch/unwatch只订阅内容，切pane不释放实例lease；输入/resize必须已watch该pane，切换后先resize再输入。任何Mac窗口的Take Back Control都收回整个实例，所有现有及之后新建的pane均受该控制域约束。未显示pane保持原尺寸。手机的tab布局本地持有，不同步桌面布局。
 
 ## 实现边界
 

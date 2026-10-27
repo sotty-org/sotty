@@ -2162,6 +2162,7 @@ mod pointer;
 mod remote;
 mod remote_chrome;
 mod remote_direct;
+mod remote_instance;
 mod render;
 mod restore;
 mod sidebar;

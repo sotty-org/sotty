@@ -349,7 +349,13 @@ impl Session {
         let layout = ws.tab_layout(w);
         let vertical = w.chrome.placement != TabPlacement::Top;
         let mut items = Vec::new();
-        if let Some(tree) = ws.tabs.active().and_then(|tab| self.panes.tree(tab)) {
+        if let Some(help) = self.instance_control_label() {
+            items.push(A11yItem::TakeControl {
+                id: self.active_pane_id(win).unwrap_or(PaneId::from_raw(0)),
+                rect: crate::remote_chrome::button(w.chrome.grid),
+                help,
+            });
+        } else if let Some(tree) = ws.tabs.active().and_then(|tab| self.panes.tree(tab)) {
             let mut panes = crate::pane_tree::Layout::default();
             tree.layout(&layout_params(w), &mut panes);
             for (id, rect) in panes.panes {

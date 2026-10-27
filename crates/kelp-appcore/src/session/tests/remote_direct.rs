@@ -27,6 +27,7 @@ fn response(client: &mut PinnedClient, id: u64) -> Response {
 }
 fn with_client(body: impl FnOnce(PinnedClient, u64) + Send + 'static) -> (Session, PaneId) {
     let (mut app, pane) = super::remote::host();
+    super::remote::add_terminal(&mut app);
     let pair = app
         .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
         .unwrap();
@@ -75,23 +76,26 @@ fn direct_tls_controls_real_pty_and_publishes_without_desktop_present() {
             Response::Watching { view, .. } => view,
             _ => panic!("watch failed"),
         };
-        c.send(&Request::Acquire {
-            id: 4,
-            view,
+        c.send(&Request::Acquire { id: 4 }).unwrap();
+        let lease = match response(&mut c, 4) {
+            Response::Control { lease, .. } => lease,
+            _ => panic!("acquire failed"),
+        };
+        c.send(&Request::Resize {
+            id: 40,
+            terminal,
+            lease,
+            seq: 1,
             cols: 40,
             rows: 12,
             cell_width: 8,
             cell_height: 16,
         })
         .unwrap();
-        let lease = match response(&mut c, 4) {
-            Response::Control { lease, .. } => lease,
-            _ => panic!("acquire failed"),
-        };
         // 连续提交，不等逐键/逐操作ACK。
-        for seq in 1..=20 {
+        for seq in 2..=21 {
             c.send(&Request::Input {
-                id: 4 + seq,
+                id: 40 + seq,
                 terminal,
                 lease,
                 seq,
@@ -103,7 +107,7 @@ fn direct_tls_controls_real_pty_and_publishes_without_desktop_present() {
             id: 25,
             terminal,
             lease,
-            seq: 21,
+            seq: 22,
             input: Input::Text {
                 text: "DIRECT_OK".into(),
             },
@@ -124,18 +128,13 @@ fn direct_tls_controls_real_pty_and_publishes_without_desktop_present() {
                 }
             }
         }
-        c.send(&Request::Release {
-            id: 26,
-            terminal,
-            lease,
-        })
-        .unwrap();
+        c.send(&Request::Release { id: 26, lease }).unwrap();
         assert!(matches!(response(&mut c, 26), Response::Ack { .. }));
         c.send(&Request::Input {
             id: 27,
             terminal,
             lease,
-            seq: 22,
+            seq: 23,
             input: Input::Text {
                 text: "STALE".into(),
             },
@@ -152,6 +151,7 @@ fn direct_tls_controls_real_pty_and_publishes_without_desktop_present() {
 #[test]
 fn direct_disconnect_revokes_control_even_before_main_queue_runs() {
     let (mut app, pane) = super::remote::host();
+    super::remote::add_terminal(&mut app);
     let pair = app
         .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
         .unwrap();
@@ -165,19 +165,8 @@ fn direct_disconnect_revokes_control_even_before_main_queue_runs() {
             rows: 24,
         })
         .unwrap();
-        let view = match response(&mut c, 2) {
-            Response::Watching { view, .. } => view,
-            _ => panic!(),
-        };
-        c.send(&Request::Acquire {
-            id: 3,
-            view,
-            cols: 40,
-            rows: 12,
-            cell_width: 8,
-            cell_height: 16,
-        })
-        .unwrap();
+        assert!(matches!(response(&mut c, 2), Response::Watching { .. }));
+        c.send(&Request::Acquire { id: 3 }).unwrap();
         assert!(matches!(response(&mut c, 3), Response::Control { .. }));
         ready_tx.send(()).unwrap();
         close_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -190,7 +179,21 @@ fn direct_disconnect_revokes_control_even_before_main_queue_runs() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
-    let permit = app.panes.get(pane).unwrap().control.authority.permit();
+    app.core_factory = Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }));
+    app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), "exec cat".into()]));
+    let new = app.panes.alloc();
+    let new_pane = app.spawn_pane(WIN, new, GRID, None).unwrap();
+    let tab = app.tab_ids.alloc();
+    app.windows.get_mut(WIN).unwrap().tabs.open(tab);
+    app.panes.add_tab(tab, new, new_pane);
+    let permits: Vec<_> = app
+        .panes
+        .values()
+        .map(|p| p.control.authority.permit())
+        .collect();
+    assert_eq!(permits.len(), 3);
     close_tx.send(()).unwrap();
     client.join().unwrap();
     // 不再process_main_queue；网络线程须撤销捕获的旧代。用同一权限的测试PTY票据验证。
@@ -210,7 +213,7 @@ fn direct_disconnect_revokes_control_even_before_main_queue_runs() {
     let mut revoked = false;
     while !revoked {
         // 两个permit同代仅在权限未变时相等；通过专用测试探针读取有效性。
-        revoked = !permit.is_current();
+        revoked = permits.iter().all(|permit| !permit.is_current());
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -277,4 +280,79 @@ fn direct_control_accessibility_can_take_back_the_real_pane() {
             .iter()
             .any(|i| i.kind() == A11yItem::TAKE_CONTROL)
     );
+}
+
+#[test]
+fn direct_instance_lease_survives_view_switches_and_uses_one_sequence() {
+    let (mut app, _) = with_client(|mut c, first| {
+        c.send(&Request::Catalog { id: 2 }).unwrap();
+        let second = match response(&mut c, 2) {
+            Response::Catalog {
+                terminals, control, ..
+            } => {
+                assert!(!control.mine);
+                terminals
+                    .iter()
+                    .find(|t| t.terminal != first)
+                    .unwrap()
+                    .terminal
+            }
+            _ => panic!("catalog"),
+        };
+        c.send(&Request::Acquire { id: 3 }).unwrap();
+        let lease = match response(&mut c, 3) {
+            Response::Control { lease, .. } => lease,
+            _ => panic!("acquire"),
+        };
+        for (seq, terminal) in [(1, first), (2, second)] {
+            let id = seq * 10;
+            c.send(&Request::Watch {
+                id,
+                terminal,
+                rows: 24,
+            })
+            .unwrap();
+            let view = match response(&mut c, id) {
+                Response::Watching { view, .. } => view,
+                _ => panic!("watch"),
+            };
+            let marker = format!("PANE_{seq}");
+            c.send(&Request::Input {
+                id: id + 1,
+                terminal,
+                lease,
+                seq,
+                input: Input::Text {
+                    text: marker.clone(),
+                },
+            })
+            .unwrap();
+            loop {
+                if let Response::State(state) = c.receive().unwrap()
+                    && state.view == view
+                    && state
+                        .lines
+                        .iter()
+                        .flatten()
+                        .map(|g| g.text.as_str())
+                        .collect::<String>()
+                        .contains(&marker)
+                {
+                    break;
+                }
+            }
+            c.send(&Request::Unwatch { id: id + 2, view }).unwrap();
+            assert!(matches!(response(&mut c, id + 2), Response::Ack { .. }));
+        }
+        c.send(&Request::Renew { id: 40, lease }).unwrap();
+        assert!(matches!(response(&mut c, 40), Response::Ack { .. }));
+        c.send(&Request::Catalog { id: 41 }).unwrap();
+        assert!(
+            matches!(response(&mut c, 41), Response::Catalog { control, .. } if control.mine && control.connected)
+        );
+        c.send(&Request::Release { id: 42, lease }).unwrap();
+        assert!(matches!(response(&mut c, 42), Response::Ack { .. }));
+    });
+    assert!(app.panes.values().all(|p| !p.control.local));
+    app.stop_remote_direct();
 }

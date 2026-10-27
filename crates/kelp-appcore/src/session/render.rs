@@ -156,6 +156,7 @@ impl Session {
 
     /// 按 `w.chrome` 画一帧。
     pub(super) fn paint_frame(&mut self, win: WindowId) {
+        let instance_label = self.instance_control_label();
         #[cfg(feature = "frame-stats")]
         let started = Instant::now();
         debug_assert!(
@@ -408,12 +409,20 @@ impl Session {
             }
             frame.ui(&mut w.handle_ui);
             w.remote_ui.clear();
-            for &(id, rect) in &w.split_layout.panes {
-                if let Some(label) = self.panes.get(id).and_then(Pane::control_label) {
-                    let hot = pointer.is_some_and(|at| {
-                        crate::remote_chrome::contains(crate::remote_chrome::button(rect), at)
-                    });
-                    crate::remote_chrome::append(&mut w.remote_ui, rect, &label, hot, &colors);
+            if let Some(label) = &instance_label {
+                let rect = w.chrome.grid;
+                let hot = pointer.is_some_and(|at| {
+                    crate::remote_chrome::contains(crate::remote_chrome::button(rect), at)
+                });
+                crate::remote_chrome::append(&mut w.remote_ui, rect, label, hot, &colors);
+            } else {
+                for &(id, rect) in &w.split_layout.panes {
+                    if let Some(label) = self.panes.get(id).and_then(Pane::control_label) {
+                        let hot = pointer.is_some_and(|at| {
+                            crate::remote_chrome::contains(crate::remote_chrome::button(rect), at)
+                        });
+                        crate::remote_chrome::append(&mut w.remote_ui, rect, &label, hot, &colors);
+                    }
                 }
             }
             frame.ui(&mut w.remote_ui);

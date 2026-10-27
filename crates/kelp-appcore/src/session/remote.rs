@@ -89,11 +89,12 @@ impl Session {
     ) -> Result<(), Error> {
         let id = self.remote_view(connection, view)?;
         self.remote.views.remove(&view);
-        if !self
-            .remote
-            .views
-            .values()
-            .any(|&(c, p)| c == connection && p == id)
+        if self.remote.instance.is_none()
+            && !self
+                .remote
+                .views
+                .values()
+                .any(|&(c, p)| c == connection && p == id)
             && let Some(pane) = self.panes.get_mut(id)
             && pane
                 .control
@@ -118,6 +119,9 @@ impl Session {
         now: Instant,
     ) -> Result<(Lease, InputReceipt), Error> {
         self.remote_tick(now);
+        if self.remote.instance.is_some() {
+            return Err(Error::Busy);
+        }
         let id = self.remote_view(connection, view)?;
         valid_size(size)?;
         let device = self
@@ -284,6 +288,14 @@ impl Session {
             .remove(&connection)
             .ok_or(Error::MissingConnection)?;
         self.remote.views.retain(|_, (c, _)| *c != connection);
+        if let Some(control) = self
+            .remote
+            .instance
+            .as_mut()
+            .filter(|r| r.connection == connection)
+        {
+            control.connected = false;
+        }
         let mut changed = Vec::new();
         for (id, pane) in self.panes.iter_mut() {
             if let Some(r) = pane
@@ -304,6 +316,10 @@ impl Session {
     }
 
     pub fn take_local_control(&mut self, terminal: PaneId) -> Result<(), Error> {
+        if self.remote.instance.is_some() || self.remote.instance_unowned {
+            self.take_local_instance_control();
+            return Ok(());
+        }
         let pane = self.panes.get_mut(terminal).ok_or(Error::MissingTerminal)?;
         if !pane.control.local {
             pane.restore_local_control();
@@ -314,6 +330,14 @@ impl Session {
     }
 
     pub(super) fn remote_tick(&mut self, now: Instant) {
+        if self
+            .remote
+            .instance
+            .as_ref()
+            .is_some_and(|r| now >= r.deadline)
+        {
+            self.release_instance_control();
+        }
         // 未启用远程时不扫描终端，也不增加定时唤醒。
         if self.remote.controlled.is_empty() && self.remote.views.is_empty() {
             return;
@@ -350,6 +374,7 @@ impl Session {
             .iter()
             .filter_map(|id| self.panes.get(*id))
             .filter_map(|p| p.control.remote.as_ref().map(|r| r.deadline))
+            .chain(self.remote.instance.as_ref().map(|r| r.deadline))
             .min()
     }
 

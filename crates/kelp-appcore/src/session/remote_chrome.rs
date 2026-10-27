@@ -5,6 +5,15 @@ impl Session {
     pub(super) fn remote_under(&self, win: WindowId, pos: (f64, f64)) -> Option<(PaneId, bool)> {
         let w = self.windows.view(win)?;
         let at = Self::logical(w, pos);
+        if self.instance_control_label().is_some() {
+            let rect = w.chrome.grid;
+            return crate::remote_chrome::contains(rect, at).then(|| {
+                (
+                    self.active_pane_id(win).unwrap_or(PaneId::from_raw(0)),
+                    crate::remote_chrome::contains(crate::remote_chrome::button(rect), at),
+                )
+            });
+        }
         let tree = self.panes.tree(self.active_tab(win)?)?;
         if !self.panes.values().any(|pane| !pane.control.local) {
             return None;

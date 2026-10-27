@@ -134,6 +134,7 @@ impl Session {
                     .send(Response::Catalog {
                         id,
                         terminals: peer.catalog.clone(),
+                        control: self.instance_catalog_control(peer.connection),
                     })
                     .map_err(|_| Error::Closed)?;
             }
@@ -184,71 +185,39 @@ impl Session {
                 }
             }
             Request::Unwatch { view, .. } => {
-                let (handle, terminal, subscription) =
+                let (handle, _, subscription) =
                     peer.views.remove(view).ok_or(Error::MissingView)?;
                 drop(subscription);
                 peer.responses.remove_view(*view);
                 self.remote_unwatch(peer.connection, handle)?;
-                if !peer.views.values().any(|(_, t, _)| *t == terminal) {
-                    peer.leases.remove(&terminal);
-                    self.direct.revocations.remove(peer.id, terminal);
-                }
                 send_ok(peer, id)?;
             }
-            Request::Acquire {
-                view,
-                cols,
-                rows,
-                cell_width,
-                cell_height,
-                ..
-            } => {
-                let (handle, terminal, _) = peer.views.get(view).ok_or(Error::MissingView)?;
-                let terminal = *terminal;
-                if peer.acquiring.len() >= 64 {
-                    peer.responses.close();
-                    return Err(Error::Limit);
+            Request::Acquire { .. } => {
+                let lease = self.remote_acquire_instance(peer.connection, now)?;
+                peer.lease = Some(lease);
+                for (terminal, pane) in self.panes.iter() {
+                    self.direct.revocations.add(
+                        peer.id,
+                        terminal.get(),
+                        pane.remote_cancel_handle(),
+                        &peer.responses,
+                    );
                 }
-                let (lease, receipt) = self.remote_acquire(
-                    peer.connection,
-                    *handle,
-                    geometry(*cols, *rows, *cell_width, *cell_height),
-                    now,
-                )?;
-                peer.leases.insert(terminal, lease);
-                peer.acquiring.push((terminal, lease, receipt));
-                self.direct.revocations.add(
-                    peer.id,
-                    terminal,
-                    self.panes
-                        .get(PaneId::from_raw(terminal))
-                        .unwrap()
-                        .remote_cancel_handle(),
-                    &peer.responses,
-                );
                 peer.responses
-                    .send(Response::Control {
-                        id,
-                        terminal,
-                        lease: lease.0,
-                    })
+                    .send(Response::Control { id, lease: lease.0 })
                     .map_err(|_| Error::Closed)?;
                 self.direct.catalog_at = Some(now);
             }
-            Request::Renew {
-                terminal, lease, ..
-            } => {
-                let lease = check_lease(peer, *terminal, *lease)?;
-                self.remote_renew(peer.connection, PaneId::from_raw(*terminal), lease, now)?;
+            Request::Renew { lease, .. } => {
+                let lease = check_lease(peer, *lease)?;
+                self.remote_renew_instance(peer.connection, lease, now)?;
                 send_ok(peer, id)?;
             }
-            Request::Release {
-                terminal, lease, ..
-            } => {
-                let lease = check_lease(peer, *terminal, *lease)?;
-                self.remote_release(peer.connection, PaneId::from_raw(*terminal), lease, now)?;
-                peer.leases.remove(terminal);
-                self.direct.revocations.remove(peer.id, *terminal);
+            Request::Release { lease, .. } => {
+                let lease = check_lease(peer, *lease)?;
+                self.remote_release_instance(peer.connection, lease, now)?;
+                peer.lease = None;
+                self.direct.revocations.disconnected(peer.id);
                 self.direct.catalog_at = Some(now);
                 send_ok(peer, id)?;
             }
@@ -262,12 +231,12 @@ impl Session {
                 cell_height,
                 ..
             } => {
-                let lease = check_lease(peer, *terminal, *lease)?;
+                let lease = check_lease(peer, *lease)?;
                 if peer.pending.len() >= 64 {
                     peer.responses.close();
                     return Err(Error::Limit);
                 }
-                let receipt = self.remote_operate(
+                let receipt = self.remote_operate_instance(
                     peer.connection,
                     PaneId::from_raw(*terminal),
                     lease,
@@ -284,7 +253,7 @@ impl Session {
                 input,
                 ..
             } => {
-                let lease = check_lease(peer, *terminal, *lease)?;
+                let lease = check_lease(peer, *lease)?;
                 if peer.pending.len() >= 64 {
                     peer.responses.close();
                     return Err(Error::Limit);
@@ -299,7 +268,7 @@ impl Session {
                         Operation::Tap(&key)
                     }
                 };
-                let receipt = self.remote_operate(
+                let receipt = self.remote_operate_instance(
                     peer.connection,
                     PaneId::from_raw(*terminal),
                     lease,
@@ -347,35 +316,13 @@ impl Session {
             return;
         }
         let publish_catalog = self.direct.catalog_at.is_none_or(|t| t <= now);
+        if publish_catalog {
+            self.direct
+                .revocations
+                .retain_terminals(&self.panes.iter().map(|(id, _)| id.get()).collect());
+        }
         let mut peers = std::mem::take(&mut self.direct.peers);
         for peer in peers.values_mut() {
-            peer.acquiring.retain(|(terminal, lease, receipt)| {
-                match receipt.status() {
-                    InputStatus::Accepted { .. } => true,
-                    InputStatus::Written { .. } => false,
-                    _ => {
-                        // 初始resize失败也不能留下一个声称已成功接管的租约。
-                        if self
-                            .remote_release(
-                                peer.connection,
-                                PaneId::from_raw(*terminal),
-                                *lease,
-                                now,
-                            )
-                            .is_ok()
-                        {
-                            peer.leases.remove(terminal);
-                            self.direct.revocations.remove(peer.id, *terminal);
-                            let _ = peer.responses.send(Response::Error {
-                                id: None,
-                                code: "AcquireFailed".into(),
-                                message: "The terminal size could not be applied.".into(),
-                            });
-                        }
-                        false
-                    }
-                }
-            });
             peer.pending.retain(|(id, receipt)| {
                 let status = receipt.status();
                 if matches!(status, InputStatus::Accepted { .. }) {
@@ -395,7 +342,6 @@ impl Session {
             for view in gone {
                 if let Some((_, terminal, subscription)) = peer.views.remove(&view) {
                     drop(subscription);
-                    peer.leases.remove(&terminal);
                     self.direct.revocations.remove(peer.id, terminal);
                 }
                 peer.responses.remove_view(view);
@@ -407,12 +353,16 @@ impl Session {
             }
             if publish_catalog
                 && let Ok(catalog) = self.direct_catalog(peer.connection)
-                && catalog != peer.catalog
+                && (catalog != peer.catalog
+                    || peer.catalog_control.as_ref()
+                        != Some(&self.instance_catalog_control(peer.connection)))
             {
                 peer.catalog = catalog;
+                peer.catalog_control = Some(self.instance_catalog_control(peer.connection));
                 let _ = peer.responses.send(Response::Catalog {
                     id: 0,
                     terminals: peer.catalog.clone(),
+                    control: self.instance_catalog_control(peer.connection),
                 });
             }
         }
@@ -426,7 +376,7 @@ impl Session {
             .direct
             .peers
             .values()
-            .any(|p| !p.pending.is_empty() || !p.acquiring.is_empty())
+            .any(|p| !p.pending.is_empty())
             .then(|| Instant::now() + Duration::from_millis(8));
         self.direct.catalog_at.into_iter().chain(receipts).min()
     }
@@ -444,12 +394,8 @@ fn geometry(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> GridSize
         cell_height_px: cell_height,
     }
 }
-fn check_lease(peer: &Peer, terminal: u64, value: u64) -> Result<remote::Lease, Error> {
-    peer.leases
-        .get(&terminal)
-        .copied()
-        .filter(|l| l.0 == value)
-        .ok_or(Error::StaleLease)
+fn check_lease(peer: &Peer, value: u64) -> Result<remote::Lease, Error> {
+    peer.lease.filter(|l| l.0 == value).ok_or(Error::StaleLease)
 }
 fn send_ok(peer: &Peer, id: u64) -> Result<(), Error> {
     peer.responses

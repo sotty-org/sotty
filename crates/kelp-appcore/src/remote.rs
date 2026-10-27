@@ -73,6 +73,8 @@ pub(crate) struct Host {
     pub connections: HashMap<Connection, String>,
     pub views: HashMap<View, (Connection, PaneId)>,
     pub controlled: HashSet<PaneId>,
+    pub instance: Option<RemoteControl>,
+    pub instance_unowned: bool,
 }
 
 /// 进程内不复用编号，其他 Session/旧连接的句柄不能碰巧指向新对象。

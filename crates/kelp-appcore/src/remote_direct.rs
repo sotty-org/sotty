@@ -46,6 +46,12 @@ impl Revocations {
             }
         });
     }
+    pub fn retain_terminals(&self, alive: &std::collections::HashSet<u64>) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(_, terminal), _| alive.contains(terminal));
+    }
     pub fn remove(&self, peer: u64, terminal: u64) {
         self.0.lock().unwrap().remove(&(peer, terminal));
     }
@@ -89,9 +95,9 @@ pub(crate) struct Peer {
     pub connection: Connection,
     pub responses: Responses,
     pub views: HashMap<u64, (View, u64, Subscription)>,
-    pub leases: HashMap<u64, Lease>,
+    pub lease: Option<Lease>,
     pub pending: Vec<(u64, InputReceipt)>,
-    pub acquiring: Vec<(u64, Lease, InputReceipt)>,
+    pub catalog_control: Option<wire::HostControl>,
     pub catalog: Vec<wire::Terminal>,
 }
 impl Peer {
@@ -101,9 +107,9 @@ impl Peer {
             connection,
             responses,
             views: HashMap::new(),
-            leases: HashMap::new(),
+            lease: None,
             pending: Vec::new(),
-            acquiring: Vec::new(),
+            catalog_control: None,
             catalog: Vec::new(),
         }
     }
@@ -130,4 +136,28 @@ pub(crate) fn proxy(
         sender,
         revocations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_unwatched_panes_releases_their_cancellation_handles() {
+        let registry = Revocations::default();
+        let held = Arc::new(());
+        for id in 1..100 {
+            let capture = held.clone();
+            registry.0.lock().unwrap().insert(
+                (1, id),
+                Box::new(move || {
+                    let _ = &capture;
+                }),
+            );
+        }
+        assert_eq!(Arc::strong_count(&held), 100);
+        registry.retain_terminals(&[1].into_iter().collect());
+        assert_eq!(Arc::strong_count(&held), 2);
+        registry.retain_terminals(&Default::default());
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
 }
