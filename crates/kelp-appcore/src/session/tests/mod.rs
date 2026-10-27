@@ -5,6 +5,7 @@ mod frame_wake;
 mod layers;
 #[cfg(unix)]
 mod remote;
+mod remote_chrome;
 
 const GRID: GridSize = GridSize {
     cols: 80,

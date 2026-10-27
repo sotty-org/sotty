@@ -407,6 +407,7 @@ struct View {
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
     handle_ui: UiList,
+    remote_ui: UiList,
     /// 最近一帧画的顶边控件（测试看它；画成什么样由 `pane_handle` 的测试管）。
     #[cfg(test)]
     handle_drawn: Option<crate::pane_handle::Shown>,
@@ -489,6 +490,8 @@ struct WindowState {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
+    /// 收回控制按钮的按下目标；松开时必须仍在同一按钮。
+    remote_press: Option<PaneId>,
     /// tab 上的双击（重命名）。
     tab_presses: DoublePress<TabId>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -572,6 +575,7 @@ impl WindowState {
             sidebar_toggled_at: None,
             pointer: None,
             pressed_close: None,
+            remote_press: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
             handle_press: None,
@@ -2140,6 +2144,7 @@ mod lifecycle;
 mod menus;
 mod native_tabs;
 mod pointer;
+mod remote_chrome;
 mod render;
 mod remote;
 mod restore;

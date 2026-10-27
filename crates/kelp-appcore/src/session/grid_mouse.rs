@@ -253,6 +253,7 @@ impl Session {
             return;
         };
         ws.autoscroll_at = None;
+        ws.remote_press = None;
         ws.scrollbar.drag = None;
         ws.focus_click = false;
         // 按着 pane 顶边的控件也是这次按下的手势。

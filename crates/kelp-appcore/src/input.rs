@@ -82,6 +82,11 @@ impl HeldKeys {
         self.0.contains_key(&key)
     }
 
+    /// 控制权换代时只忘掉旧控制者的按下，不把松开补发给新控制者。
+    pub fn forget_pane(&mut self, pane: PaneId) {
+        self.0.retain(|_, held| held.pane != pane);
+    }
+
     /// 失焦时用：为每个还按着的键造一个松开事件（不带文字），并清空记录。
     pub fn release_all(&mut self) -> Vec<(PaneId, KeyEvent)> {
         self.0
@@ -155,6 +160,22 @@ mod tests {
                 "{mods:?}"
             );
         }
+    }
+
+    #[test]
+    fn forgetting_a_controller_preserves_other_panes_held_keys() {
+        let mut ids = PaneIds::default();
+        let (a, b) = (ids.alloc(), ids.alloc());
+        let event = input(Key::Char('a'), Modifiers::empty(), false).event;
+        let mut held = HeldKeys::default();
+        held.press(PhysicalKeyId(1), a, &event);
+        held.press(PhysicalKeyId(2), b, &event);
+        held.forget_pane(a);
+        assert_eq!(held.release(PhysicalKeyId(1)), None);
+        assert_eq!(
+            held.release(PhysicalKeyId(2)),
+            Some((b, Modifiers::empty()))
+        );
     }
 
     #[test]
