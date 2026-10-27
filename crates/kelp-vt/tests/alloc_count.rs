@@ -97,11 +97,18 @@ enum Load {
     Marks,
 }
 
-/// 1 MB 左右的一块输出。
+/// 1 MB 左右的一块输出。块在颜色、样式正好轮完一遍的行结束，一块接一块喂时轮换接得上：从头再轮的话，
+/// 跨块那几行的样式种数比别处少（小页 80 列一页 4480 格，4096 种样式时跨块那页只有 2640 种），这页的
+/// 样式表按项数缩小，复用时写满一页又要长回去。
 fn block(load: Load) -> Vec<u8> {
     let mut block = Vec::with_capacity(1 << 21);
     let mut i = 0;
-    while block.len() < 1 << 20 {
+    let turned = |i: usize| match load {
+        Load::Colored => i.is_multiple_of(8),
+        Load::Styles(n) => (i * 80).is_multiple_of(n),
+        Load::Plain | Load::Marks => true,
+    };
+    while block.len() < 1 << 20 || !turned(i) {
         match load {
             Load::Plain => block.extend_from_slice(&[b'y'; 78]),
             Load::Colored => {
