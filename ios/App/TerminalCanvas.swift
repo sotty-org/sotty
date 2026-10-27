@@ -59,5 +59,14 @@ final class TerminalGridView: UIView {
         context.restoreGState()
     }
     private func color(_ rgb: UInt32) -> UIColor { UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: 1) }
-    private func updateAccessibility() { accessibilityValue = state?.lines.map { $0.map(\.text).joined() }.joined(separator: "\n") }
+    private func updateAccessibility() {
+        accessibilityValue = state?.lines.map { glyphs in
+            var line = "", column = 0
+            for glyph in glyphs {
+                line += String(repeating: " ", count: max(0, glyph.col - column)) + glyph.text
+                column = glyph.col + glyph.width
+            }
+            return line
+        }.joined(separator: "\n")
+    }
 }
