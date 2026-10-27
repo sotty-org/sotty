@@ -231,6 +231,7 @@ impl Session {
     /// 一退出，还在补发 SIGHUP 的 PTY 线程跟着没了，之后才出生的 shell 收不到挂断，留成孤儿
     /// （kelp-term `pty::unix` 的 Drop）。到期不杀，剩下的随进程结束。
     pub fn shutdown(&mut self) {
+        self.stop_remote_direct();
         for w in self.windows.iter_mut() {
             w.sidebar_anim = None;
             w.view_text.show(None);

@@ -4,14 +4,14 @@ use crate::remote::{Error, LEASE_TIME, Operation, Owner};
 use kelp_core::{ViewRead, ViewRequest, ViewStart};
 use kelp_term::input::{InputReceipt, InputStatus};
 
-fn host() -> (Session, PaneId) {
+pub(super) fn host() -> (Session, PaneId) {
     let mut app = session(&clipboard(), Arc::new(NoWake));
     app.headless_window(WIN);
     let id = add_terminal(&mut app);
     (app, id)
 }
 
-fn add_terminal(app: &mut Session) -> PaneId {
+pub(super) fn add_terminal(app: &mut Session) -> PaneId {
     let tab = app.tab_ids.alloc();
     app.windows.get_mut(WIN).unwrap().tabs.open(tab);
     let id = app.panes.alloc();

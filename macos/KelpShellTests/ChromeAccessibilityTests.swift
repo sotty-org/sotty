@@ -299,12 +299,29 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(recorder.performed.last, "3 0 0")
     }
 
+    func testTakeControlButtonUsesPaneIDAndRemoteHelp() throws {
+        recorder.chrome = try chrome("""
+            {"orientation":"horizontal","bar":[0,0,800,32],"grid":[0,32,800,568],
+             "items":[{"kind":6,"id":42,"rect":[400,300,180,28],
+             "label":"Take Back Control","help":"Phone is controlling this terminal."}]}
+            """)
+        _ = container.accessibilityChildren()
+        let button = try XCTUnwrap(elements.first)
+        XCTAssertEqual(button.accessibilityRole(), .button)
+        XCTAssertEqual(button.accessibilityLabel(), "Take Back Control")
+        XCTAssertEqual(button.accessibilityHelp(), "Phone is controlling this terminal.")
+        XCTAssertEqual(button.accessibilityActionNames(), [.press])
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertEqual(recorder.performed, ["6 42 0"])
+        XCTAssertFalse(window.isVisible)
+    }
+
     // MARK: 重启按钮
 
     nonisolated static let installed = "Kelp 1.2 is installed. Restart to use it."
     nonisolated static let newBuild = "A new build of Kelp is installed. Restart to use it."
 
-    /// tab 在上方、1000 pt 宽的窗口：两个 tab、加号、最后是重启按钮；还有一项以后才有的种类 6。
+    /// tab 在上方、1000 pt 宽的窗口：两个 tab、加号、最后是重启按钮；还有一项以后才有的种类 7。
     nonisolated static func withRestart(help: String? = installed) -> String {
         let restart =
             help.map {
@@ -316,7 +333,7 @@ final class ChromeAccessibilityTests: XCTestCase {
                {"kind": 0, "id": 5, "rect": [0, 4, 200, 24], "visible": true},
                {"kind": 0, "id": 6, "rect": [200, 4, 200, 24], "visible": true},
                {"kind": 2, "rect": [930, 4, 28, 24], "label": "New Tab"},
-               {"kind": 6, "rect": [0, 0, 1, 1], "label": "Later"}\(restart)]}
+               {"kind": 7, "rect": [0, 0, 1, 1], "label": "Later"}\(restart)]}
             """
     }
 
@@ -343,7 +360,7 @@ final class ChromeAccessibilityTests: XCTestCase {
         useTabs()
         recorder.chrome = try chrome(Self.withRestart())
         _ = container.accessibilityChildren()
-        XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5], "kind 6 is skipped")
+        XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5], "kind 7 is skipped")
         let restart = try XCTUnwrap(elements.last)
         XCTAssertEqual(restart.accessibilityRole(), .button)
         XCTAssertEqual(restart.accessibilityLabel(), "Restart Kelp")
@@ -410,7 +427,7 @@ final class ChromeAccessibilityTests: XCTestCase {
     func testItemKindsMatchKelpH() {
         XCTAssertEqual(
             [KELP_A11Y_ITEM_TAB, KELP_A11Y_ITEM_GROUP, KELP_A11Y_ITEM_NEW_TAB, KELP_A11Y_ITEM_SIDEBAR_TOGGLE,
-             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART], [0, 1, 2, 3, 4, 5])
+             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART, KELP_A11Y_ITEM_TAKE_CONTROL], [0, 1, 2, 3, 4, 5, 6])
         XCTAssertEqual(
             [KELP_A11Y_PRESS, KELP_A11Y_CLOSE, KELP_A11Y_SHOW_MENU, KELP_A11Y_SCROLL_TO_VISIBLE].map(\.rawValue),
             [0, 1, 2, 3])

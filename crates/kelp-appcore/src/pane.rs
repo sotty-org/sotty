@@ -29,8 +29,18 @@ fn next_snapshot_stamp() -> u64 {
 /// 合并 PTY 线程的重复唤醒：主线程 [`reset`](Self::reset) 之前，同一个 pane 只发一次（设计草案
 /// §1.3）。主线程要画这个 pane 时一直拿到那一帧开画（`Session` 的 `hold_wakeup`），期间的输出
 /// 那一帧会一起取到，不用再唤醒；这期间有没有新输出也记下来，`reset` 时返回。
-#[derive(Clone, Debug, Default)]
-pub struct WakeupGate(Arc<AtomicU8>);
+#[derive(Clone, Default)]
+pub struct WakeupGate(Arc<Wakeups>);
+#[derive(Default)]
+struct Wakeups {
+    desktop: AtomicU8,
+    remote: crate::remote_publish::Signals,
+}
+impl std::fmt::Debug for WakeupGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WakeupGate")
+    }
+}
 
 /// [`WakeupGate`] 的状态：没发唤醒；发了；发了以后又有新内容。
 const GATE_CLEAR: u8 = 0;
@@ -41,8 +51,10 @@ impl WakeupGate {
     /// PTY 线程调用：返回 true 表示这次需要真的发出唤醒。
     pub fn arm(&self) -> bool {
         // 闭包总是返回 Some，结果总是 Ok(之前的状态)
+        self.0.remote.notify();
         let prev = self
             .0
+            .desktop
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
                 Some(if s == GATE_CLEAR {
                     GATE_SENT
@@ -53,9 +65,15 @@ impl WakeupGate {
         prev == Ok(GATE_CLEAR)
     }
 
+    pub(crate) fn remote_signal(&self) -> Arc<crate::remote_publish::Signal> {
+        self.0.remote.subscribe()
+    }
+    pub(crate) fn notify_remote(&self) {
+        self.0.remote.notify();
+    }
     /// 主线程调用，之后的新内容会再次唤醒。返回发出唤醒以后、放开之前有没有过新内容。
     pub fn reset(&self) -> bool {
-        self.0.swap(GATE_CLEAR, Ordering::AcqRel) == GATE_MORE
+        self.0.desktop.swap(GATE_CLEAR, Ordering::AcqRel) == GATE_MORE
     }
 }
 
@@ -428,6 +446,7 @@ impl Pane {
     /// （`TerminalCore::set_palette` 的文档，kelp-shell.md §8.4）。
     pub fn set_palette(&self, palette: &kelp_core::Palette) {
         self.core.lock().set_palette(palette);
+        self.wakeup.notify_remote();
         self.send(PtyMsg::FlushReplies);
     }
 
@@ -604,6 +623,7 @@ impl Pane {
         }
         self.size = size;
         self.core.lock().resize(size);
+        self.wakeup.notify_remote();
         self.send(PtyMsg::Resize(pty_size(size)));
     }
 
@@ -644,6 +664,12 @@ impl Pane {
         {
             let core = self.core.lock();
             match op {
+                Operation::Tap(key) => {
+                    core.encode_key(key, &mut bytes);
+                    let mut release = key.clone();
+                    release.state = kelp_core::KeyState::Release;
+                    core.encode_key(&release, &mut bytes);
+                }
                 Operation::Key(key) => {
                     core.encode_key(key, &mut bytes);
                 }
@@ -663,6 +689,15 @@ impl Pane {
         self.sender
             .guarded_input(bytes, &self.control.authority.permit())
             .map_err(remote_input_error)
+    }
+
+    pub(crate) fn remote_cancel_handle(&self) -> Box<dyn Fn() + Send + Sync> {
+        let permit = self.control.authority.permit();
+        let sender = self.sender.clone();
+        Box::new(move || {
+            permit.revoke_generation();
+            let _ = sender.send(PtyMsg::Activity);
+        })
     }
 
     pub(crate) fn cancel_control_input(&self) {
@@ -685,6 +720,7 @@ impl Pane {
         // 即使手机最后请求的尺寸恰好等于桌面，也必须更新：该远程 resize 可能刚被撤销。
         self.size = self.control.local_size;
         self.core.lock().resize(self.size);
+        self.wakeup.notify_remote();
         self.send(PtyMsg::Resize(pty_size(self.size)));
     }
 
@@ -1228,6 +1264,7 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        self.wakeup.0.remote.close();
         self.control.authority.revoke();
         // PTY 线程收到后会 drop Pty（发 SIGHUP、wait 子进程）然后退出，主线程不等它。
         let _ = self.sender.send(PtyMsg::Shutdown);

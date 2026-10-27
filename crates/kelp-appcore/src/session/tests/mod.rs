@@ -6,6 +6,8 @@ mod layers;
 #[cfg(unix)]
 mod remote;
 mod remote_chrome;
+#[cfg(unix)]
+mod remote_direct;
 
 const GRID: GridSize = GridSize {
     cols: 80,

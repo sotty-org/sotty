@@ -1148,6 +1148,7 @@ dependencies = [
  "kelp-core",
  "kelp-import",
  "kelp-ipc",
+ "kelp-remote",
  "kelp-render",
  "kelp-term",
  "kelp-vt",

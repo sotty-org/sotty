@@ -60,6 +60,8 @@ pub struct TerminalInfo {
 /// 文本是 IME commit；粘贴另走 bracketed-paste 编码。输入内容不实现 Debug。
 pub enum Operation<'a> {
     Key(&'a KeyEvent),
+    /// 完整一次按键；网络薄客户端不用维护物理按下状态。
+    Tap(&'a KeyEvent),
     Text(&'a str),
     Paste(&'a str),
     Resize(GridSize),

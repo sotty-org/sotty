@@ -1,0 +1,62 @@
+# 直连实验协议 v1
+
+这是首条可验证链路，不是最终公开协议。TLS 1.3/TCP，关闭 Nagle；每帧为 4 字节网络序长度加 UTF-8 JSON，最大 4 MiB。客户端凭外带配对内容固定证书 SHA256，TLS 成功之后才发送随机256位token；证书不匹配不得发送token。首次配对材料由Mac本地导出，只有当前监听实例有效；关闭共享撤销全部连接。仅显式启动监听，不默认开放端口。
+
+配对JSON：`{"version":1,"host":"192.168.1.2","port":9237,"fingerprint":"lowercase hex sha256 of DER certificate","token":"64 lowercase hex chars"}`。host允许IP或MagicDNS名；TLS服务名固定kelp.local，证书包含该SAN。token和私钥不进Debug/日志，配对文件0600；iOS凭据只存Keychain。
+
+请求：每条带唯一整数id和type。除hello外均须已认证。输入和resize共享每lease从1开始的seq，客户端连续发送，不等待逐键ACK。
+
+- `hello`: version=1, token, device
+- `catalog`
+- `watch`: terminal（数字pane ID）, rows（视图高度）
+- `unwatch`: view
+- `acquire`: view, cols, rows, cell_width, cell_height（后两者物理像素）
+- `renew` / `release`: terminal, lease
+- `input`: terminal, lease, seq, input（见下）
+- `resize`: terminal, lease, seq, cols, rows, cell_width, cell_height
+
+input对象kind取值：`text`/`paste`带text；`key`带key字符串和mods整数（shift=1,alt=2,control=4,super=8），key支持Enter,Tab,Backspace,Escape,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,Home,End,PageUp,PageDown,Delete；也可为单个Unicode字符（用于Ctrl+C等）；按键是一次tap，由Host按终端模式编码press/release，不暴露物理键up协议；`focus`带focused布尔。
+
+响应和事件：
+- welcome: id, version=1, host_epoch（随机字符串）
+- catalog: id, terminals数组，每项terminal,tab,title,cwd（可null）,cols,rows,owner字符串（local/remote/unowned）,device（可null）,connected布尔,exited布尔
+- watching: id, view
+- control: id,terminal,lease
+- ack: id,status（ok/accepted/written/canceled/partial/failed）,written（字节数，默认0）；accepted不等于程序执行完成。输入最终receipt可再发同id的ack。
+- error: id（可null）,code,message（固定英文，不包含token/输入）
+- state: view,revision（本view单调）,cols,rows,foreground/background（RGB u32）,cursor（row,col,visible）,lines（逐行glyph数组）。glyph：col,text,width（1或2）,fg,bg（RGB u32）,flags（bold=1,italic=2,underline=4,inverse=8,strike=16）。空白默认背景格可省略；宽字续格不发；字形边界和列宽由Host决定。首版不传图片、选区。
+
+state均为独立完整快照，避免丢旧待发状态后破坏delta依赖。待发送状态每view最多一份，覆盖旧目标；正在传的帧必须完成。可靠响应队列有界，溢出关闭连接；读写独立，不能因大state写阻塞读取按键。超长frame、认证失败、握手/写入超时关闭连接。连接/订阅/输入都有上限。
+
+watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重放未确认输入。iOS进入后台即断连，回前台显式重连/接管。正常租约10秒，控制时每3秒renew。手机的tab布局本地持有，不同步桌面布局。
+
+## 实现边界
+
+- 16条并发连接；每连接最多8个view、64个待处理请求和64条可靠响应。配额满时关闭连接，禁止无界积压。
+- 请求帧最大64 KiB；text/paste最大16 KiB；设备名最大256字节。watch高度1–256行；接管尺寸最多512列、256行且总格数不超过16,384。
+- state每view独立发布，首帧立即取快照，后续持续输出最多每8 ms取一次；空闲不轮询内容。发布不消费桌面损伤状态，也不依赖桌面完成绘制。编码在终端锁外完成。
+- 首帧须在对应watching整帧写完后发送。unwatch先停止worker，再删除待发状态；正在写入的旧帧仍可能到达，客户端按view过滤。
+- TLS/hello超时5秒；单帧写入超时5秒；请求空闲超时30秒。只读客户端也每3秒请求catalog，控制客户端每3秒renew。
+- 元数据变化通过id=0的catalog推送，最多每秒更新一次；控制权变化触发及时更新。pane/tab归属只作目录信息，手机布局自定。
+- 网络断开在网络线程撤销当前输入代际，不等待主线程；撤销保持失效，直到显式授予新的控制代际。已经写入PTY的字节不可撤回。
+- 初版仅传当前live窗口内容；不传滚动历史、图片、链接元数据或鼠标事件。全量状态的带宽开销需要后续真实网络测量，再决定是否引入增量编码。
+
+## 本地试用
+
+使用本分支构建Mac端及CLI，在该Kelp的终端中执行：
+
+```sh
+kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pairing.json"
+```
+
+`--host`填写手机可访问的Mac地址。自建Tailscale可填Mac的Tailscale IP或MagicDNS名，并把`--bind`限制到对应本机地址。这里直接使用系统网络，不内嵌VPN，不创建云服务。
+
+配对文件包含当前共享实例的访问凭据。通过用户选择的文件传递方式交给手机，在Kelp iOS的配对页面粘贴其JSON内容；不要放进代码仓库或公开链接。停止共享执行`kelp remote stop`，下次启动生成新的证书和token，需要重新导入。iOS开发、签名和运行见独立`kelp-ios`仓库README。
+
+## 真机验收（自动验证不能代替）
+
+1. 同一局域网导入配对文件：看到现有terminal目录，切换pane后显示正确内容；Mac和手机布局互不覆盖。
+2. 手机上Take Control，输入、中文组字、工具条特殊键、原生菜单粘贴及硬件Cmd-V；在支持bracketed paste的程序中检查多行粘贴不会被当作逐行键入。
+3. 转屏与键盘显示/隐藏，运行全屏终端程序检查尺寸；Mac显示控制设备，可鼠标或VoiceOver执行Take Back Control，手机旧输入立即失效。
+4. 切后台、断网、Mac停止共享，确认手机不继续输入；重新连接后须重新watch/acquire，不重放断线前输入。
+5. 在自建Tailscale两端重复连接与输入；记录网络往返延迟和手机输入到实际屏幕显示的延迟。loopback互通不能替代这一步。

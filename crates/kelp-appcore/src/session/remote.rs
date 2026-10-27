@@ -407,7 +407,7 @@ fn validate_operation(operation: &Operation<'_>) -> Result<(), Error> {
     match operation {
         Operation::Resize(size) => valid_size(*size),
         Operation::Text(s) | Operation::Paste(s) if s.len() > limit => Err(Error::Limit),
-        Operation::Key(k) => {
+        Operation::Key(k) | Operation::Tap(k) => {
             if k.text.as_ref().is_some_and(|s| s.len() > limit) {
                 Err(Error::Limit)
             } else {

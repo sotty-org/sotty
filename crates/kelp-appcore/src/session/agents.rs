@@ -107,6 +107,7 @@ impl Session {
             self.reload_debounce.due(),
             self.seed_expiry(),
             self.remote_deadline(),
+            self.direct_deadline(),
             #[cfg(feature = "frame-stats")]
             self.bench
                 .as_ref()

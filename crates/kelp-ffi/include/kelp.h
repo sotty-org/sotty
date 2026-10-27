@@ -87,7 +87,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 28
+#define KELP_ABI_VERSION 29
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -1392,6 +1392,7 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
 #define KELP_A11Y_ITEM_NEW_TAB 2        /* 加号 */
 #define KELP_A11Y_ITEM_SIDEBAR_TOGGLE 3 /* 侧栏开关 */
 #define KELP_A11Y_ITEM_GROUP_MENU 4     /* 侧栏节标题那一行的分组按钮 */
+#define KELP_A11Y_ITEM_TAKE_CONTROL 6   /* pane的收回控制按钮（ABI 29） */
 #define KELP_A11Y_ITEM_RESTART 5        /* 角落里的重启按钮（ABI 28） */
 
 /*

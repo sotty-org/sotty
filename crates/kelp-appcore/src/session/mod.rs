@@ -66,6 +66,8 @@ use crate::view_text::ViewText;
 
 #[derive(Debug)]
 pub enum MainMsg {
+    RemoteDirect(crate::remote_direct::Message),
+    RemoteShare(crate::remote_direct::ShareRequest),
     /// 拖动缩略图的后台任务画完了（[`crate::thumbnail::Thumbnailer::start`]），画不出来时为 None。
     Thumbnail {
         job: u64,
@@ -299,6 +301,17 @@ impl IpcSink for ProxySink {
 
     fn agent_report(&self, report: kelp_ipc::AgentReport) {
         self.send(MainMsg::AgentReport(report));
+    }
+
+    fn remote_share(&self, command: kelp_ipc::RemoteShare) -> Option<serde_json::Value> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(MainMsg::RemoteShare(crate::remote_direct::ShareRequest {
+            action: command,
+            reply,
+        })) {
+            return None;
+        }
+        rx.recv_timeout(Duration::from_secs(2)).ok()
     }
 
     fn session_list(&self, reveal: bool) -> Option<Vec<kelp_ipc::SessionInfo>> {
@@ -871,6 +884,7 @@ enum OpaqueHold {
 }
 
 pub struct Session {
+    direct: crate::remote_direct::Direct,
     remote: crate::remote::Host,
     /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
     main_queue: MainQueue<MainMsg>,
@@ -1170,6 +1184,7 @@ impl Session {
         #[cfg(all(unix, test))]
         let paste_store = paste::PasteStore::in_dir(test_root.path(), std::process::id());
         Self {
+            direct: Default::default(),
             remote: Default::default(),
             main_tx: main_queue.sender(),
             main_queue,
@@ -2146,6 +2161,7 @@ mod native_tabs;
 mod pointer;
 mod remote;
 mod remote_chrome;
+mod remote_direct;
 mod render;
 mod restore;
 mod sidebar;

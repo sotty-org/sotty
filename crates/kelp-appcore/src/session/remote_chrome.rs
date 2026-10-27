@@ -59,6 +59,9 @@ impl Session {
 
     /// 切换控制者只丢弃本地暂态，不给新控制代际补发旧按键或鼠标松开。
     pub(super) fn control_changed(&mut self, pane: PaneId) {
+        if !self.direct.peers.is_empty() {
+            self.direct.catalog_at = Some(Instant::now());
+        }
         self.cancel_composition_of(pane);
         #[cfg(unix)]
         for pending in &mut self.image_pastes {

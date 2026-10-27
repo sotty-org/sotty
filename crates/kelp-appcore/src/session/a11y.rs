@@ -29,7 +29,10 @@ impl A11yChrome {
             .map(|item| {
                 let mut o = serde_json::Map::new();
                 o.insert("kind".into(), item.kind().into());
-                if let A11yItem::Tab { .. } | A11yItem::Group { .. } = item {
+                if let A11yItem::Tab { .. }
+                | A11yItem::Group { .. }
+                | A11yItem::TakeControl { .. } = item
+                {
                     o.insert("id".into(), item.id().into());
                 }
                 o.insert("rect".into(), rect(item.rect()).into());
@@ -70,6 +73,11 @@ impl A11yChrome {
 /// chrome 上的一个元素。种类的编号是 kelp.h 的 `KELP_A11Y_ITEM_*`（[`A11yItem::kind`]）。
 #[derive(Clone, PartialEq)]
 pub enum A11yItem {
+    TakeControl {
+        id: PaneId,
+        rect: Rect,
+        help: String,
+    },
     Tab {
         id: TabId,
         rect: Rect,
@@ -108,6 +116,11 @@ pub enum A11yItem {
 impl std::fmt::Debug for A11yItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            A11yItem::TakeControl { id, rect, .. } => f
+                .debug_struct("TakeControl")
+                .field("id", id)
+                .field("rect", rect)
+                .finish(),
             A11yItem::Tab { id, rect, visible } => f
                 .debug_struct("Tab")
                 .field("id", id)
@@ -155,6 +168,7 @@ impl A11yItem {
     pub const SIDEBAR_TOGGLE: u8 = 3;
     pub const GROUP_MENU: u8 = 4;
     pub const RESTART: u8 = 5;
+    pub const TAKE_CONTROL: u8 = 6;
 
     pub fn kind(&self) -> u8 {
         match self {
@@ -164,6 +178,7 @@ impl A11yItem {
             A11yItem::SidebarToggle { .. } => Self::SIDEBAR_TOGGLE,
             A11yItem::GroupMenu { .. } => Self::GROUP_MENU,
             A11yItem::Restart { .. } => Self::RESTART,
+            A11yItem::TakeControl { .. } => Self::TAKE_CONTROL,
         }
     }
 
@@ -171,6 +186,7 @@ impl A11yItem {
     pub fn id(&self) -> u64 {
         match self {
             A11yItem::Tab { id, .. } => id.get(),
+            A11yItem::TakeControl { id, .. } => id.get(),
             A11yItem::Group { id, .. } => *id,
             _ => 0,
         }
@@ -183,7 +199,8 @@ impl A11yItem {
             | A11yItem::NewTab { rect }
             | A11yItem::SidebarToggle { rect, .. }
             | A11yItem::GroupMenu { rect, .. }
-            | A11yItem::Restart { rect, .. } => *rect,
+            | A11yItem::Restart { rect, .. }
+            | A11yItem::TakeControl { rect, .. } => *rect,
         }
     }
 
@@ -200,13 +217,14 @@ impl A11yItem {
             A11yItem::SidebarToggle { .. } => Some("Hide Sidebar"),
             A11yItem::GroupMenu { .. } => Some(tabbar::GROUP_TABS_TOOLTIP),
             A11yItem::Restart { .. } => Some("Restart Kelp"),
+            A11yItem::TakeControl { .. } => Some("Take Back Control"),
         }
     }
 
     /// VoiceOver 停一会儿以后读的说明（sentence-style）：重启按钮和它的 tooltip 一样。
     pub fn help(&self) -> Option<&str> {
         match self {
-            A11yItem::Restart { help, .. } => Some(help),
+            A11yItem::Restart { help, .. } | A11yItem::TakeControl { help, .. } => Some(help),
             _ => None,
         }
     }
@@ -331,6 +349,19 @@ impl Session {
         let layout = ws.tab_layout(w);
         let vertical = w.chrome.placement != TabPlacement::Top;
         let mut items = Vec::new();
+        if let Some(tree) = ws.tabs.active().and_then(|tab| self.panes.tree(tab)) {
+            let mut panes = crate::pane_tree::Layout::default();
+            tree.layout(&layout_params(w), &mut panes);
+            for (id, rect) in panes.panes {
+                if let Some(help) = self.panes.get(id).and_then(Pane::control_label) {
+                    items.push(A11yItem::TakeControl {
+                        id,
+                        rect: crate::remote_chrome::button(rect),
+                        help,
+                    });
+                }
+            }
+        }
         let shown = |r: Rect| r.w > 0.0 && r.h > 0.0;
         let mut buttons = Vec::new();
         if shown(layout.toggle) {
@@ -434,6 +465,9 @@ impl Session {
             return false;
         };
         let done = match (&item, action) {
+            (A11yItem::TakeControl { id, .. }, A11yAction::Press) => {
+                self.take_local_control(*id).is_ok()
+            }
             (A11yItem::Tab { id, .. }, A11yAction::Press) => {
                 self.tab_select(win, *id);
                 true

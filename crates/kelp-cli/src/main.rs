@@ -29,6 +29,8 @@ Usage:
   kelp import otty [<path>] [--write]                     Convert Otty's settings to Kelp's
   kelp import ghostty [<path>] [--write]                  Convert Ghostty's settings to Kelp's
   kelp import itermcolors <path> [--write]                Convert an iTerm2 color preset to a Kelp theme
+  kelp remote start --bind <ip:port> --host <phone-reachable-host> --output <pairing.json>
+  kelp remote stop
   kelp --version
 ";
 
@@ -39,6 +41,13 @@ fn main() -> ExitCode {
         ["agent", "event", rest @ ..] => quiet(agent_event(rest)),
         ["agent", "report", rest @ ..] => quiet(agent_report(rest)),
         ["session", "list", rest @ ..] => match session_list(rest) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("kelp: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        ["remote", rest @ ..] => match remote_share(rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("kelp: {err}");
@@ -239,6 +248,79 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     for pane in list.as_array().into_iter().flatten() {
         writeln!(out, "{}", session_row(pane, home.as_deref())).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn remote_share(rest: &[&str]) -> Result<(), String> {
+    let (socket, auth) = pane()?;
+    let (command, output) = match rest {
+        ["stop"] => (serde_json::json!({"action":"stop"}), None),
+        ["start", args @ ..] => {
+            if args.len() != 6 {
+                return Err("expected --bind, --host and --output".into());
+            }
+            let bind = flag(args, "--bind").ok_or("missing --bind")?;
+            let host = flag(args, "--host").ok_or("missing --host")?;
+            let output = flag(args, "--output").ok_or("missing --output")?;
+            (
+                serde_json::json!({"action":"start","bind":bind,"host":host}),
+                Some(PathBuf::from(output)),
+            )
+        }
+        _ => return Err("expected remote start or remote stop".into()),
+    };
+    // 创建而非覆盖，且在开启监听之前确认配对文件能安全写入。
+    let mut file = if let Some(path) = &output {
+        use std::os::unix::fs::OpenOptionsExt;
+        Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("could not create pairing file: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let result = kelp_ipc::request(
+        &socket,
+        kelp_ipc::METHOD_REMOTE_SHARE,
+        &serde_json::json!({"auth":auth,"command":command}),
+        Duration::from_secs(3),
+    )
+    .map_err(|_| {
+        if let Some(path) = &output {
+            let _ = std::fs::remove_file(path);
+        }
+        "Kelp did not respond; run kelp remote stop before retrying.".to_owned()
+    })?;
+    if let Some(error) = result.get("error").and_then(Value::as_str) {
+        if let Some(path) = &output {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error.into());
+    }
+    if let Some(file) = &mut file {
+        if serde_json::to_writer_pretty(&mut *file, &result).is_err() || file.sync_all().is_err() {
+            // 文件失败不把一个不知道凭据的监听器留在运行。
+            let _ = kelp_ipc::request(
+                &socket,
+                kelp_ipc::METHOD_REMOTE_SHARE,
+                &serde_json::json!({"auth":auth,"command":{"action":"stop"}}),
+                Duration::from_secs(3),
+            );
+            return Err(
+                "could not save pairing; run kelp remote stop to confirm sharing is stopped".into(),
+            );
+        }
+        println!(
+            "sharing enabled; pairing saved to {}",
+            output.unwrap().display()
+        );
+    } else {
+        println!("sharing stopped");
     }
     Ok(())
 }

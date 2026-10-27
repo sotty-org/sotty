@@ -156,6 +156,28 @@ pub struct InputPermit {
 }
 
 impl InputPermit {
+    /// 撤销这张票据所属的代际；旧连接不能撤销后来接管者的新代际。
+    /// 活PTY调用方随后应唤醒其消息队列清掉取消的操作。
+    pub fn revoke_generation(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.generation == self.generation {
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("input generation exhausted");
+            state.deadline = None;
+            state.expired = true;
+        }
+    }
+
+    /// 当前票据是否仍可提交操作；仅用于观察，实际写入仍会重新检查。
+    pub fn is_current(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allows(self.generation)
+    }
+
     pub(crate) fn current(&self) -> Self {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.expire();
@@ -588,5 +610,28 @@ mod deadline_result_tests {
         authority.revoke();
         assert!(authority.set_deadline(None));
         assert!(!authority.set_deadline(Some(Instant::now() - Duration::from_secs(1))));
+    }
+}
+
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+    #[test]
+    fn disconnect_blocks_late_requests_but_old_callback_cannot_cancel_new_owner() {
+        let authority = InputAuthority::new(32);
+        let old = authority.permit();
+        let queued = old.reserve(1, false).unwrap();
+        old.revoke_generation();
+        assert!(!old.is_current());
+        assert!(!queued.valid());
+        assert!(matches!(
+            authority.permit().reserve(1, false),
+            Err(InputError::Revoked)
+        ));
+        assert!(!authority.set_deadline(None));
+        authority.revoke();
+        let fresh = authority.permit();
+        old.revoke_generation();
+        assert!(fresh.reserve(1, false).is_ok());
     }
 }
