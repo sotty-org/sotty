@@ -163,7 +163,7 @@ mod tests {
     /// 右键菜单：能不能用按弹出时的情况算好。
     #[test]
     fn popup_items_carry_their_state() {
-        let items = context_menu::grid_menu(false);
+        let items = context_menu::grid_menu(None);
         let enabled = |facts| {
             let v: Value = serde_json::from_str(&popup_json(&items, facts)).unwrap();
             v.as_array()
@@ -235,7 +235,7 @@ mod tests {
         // 子项都不能用时子菜单也不能用。
         let greyed = [MenuItemSpec::Submenu {
             title: "Edit".to_owned(),
-            items: context_menu::grid_menu(false)[..1].to_vec(),
+            items: context_menu::grid_menu(None)[..1].to_vec(),
         }];
         let v: Value = serde_json::from_str(&popup_json(&greyed, Facts::default())).unwrap();
         assert_eq!(v[0]["items"][0]["title"], "Copy", "{v}");
@@ -243,7 +243,7 @@ mod tests {
         // 有一项能用，子菜单就能用。
         let mixed = [MenuItemSpec::Submenu {
             title: "Edit".to_owned(),
-            items: context_menu::grid_menu(false)[..2].to_vec(),
+            items: context_menu::grid_menu(None)[..2].to_vec(),
         }];
         let v: Value = serde_json::from_str(&popup_json(&mixed, Facts::default())).unwrap();
         let states: Vec<_> = v[0]["items"]

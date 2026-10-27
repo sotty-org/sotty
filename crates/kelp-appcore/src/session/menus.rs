@@ -399,15 +399,22 @@ impl Session {
         }
     }
 
-    /// 用默认 app 打开本机文件（§8 P4）。是符号链接就先问：LaunchServices 按链接指向的文件选 app，
-    /// 一个叫 `a.png` 的链接可能指向脚本。用户点了才 lstat，这时弹权限框可以接受。日志不写路径原文。
+    /// 用默认 app 打开本机的普通文件（§8 P4）。是符号链接就先问：LaunchServices 按链接最终指向的
+    /// 文件选 app，一个叫 `a.png` 的链接可能指向脚本。目录（哪怕叫 `x.png`）、最终指向的不是普通
+    /// 文件的都不开。用户点了才 lstat，这时弹权限框可以接受。日志不写路径原文。
     pub(super) fn open_path(&mut self, win: WindowId, path: PathBuf) {
         match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let spec = confirm_spec("Open this symbolic link?", symlink_detail(&path), "Open");
-                self.ask(Some(win), Pending::OpenPath(path), spec);
-            }
-            Ok(_) => launch_path(&path),
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(&path) {
+                Ok(target) if target.is_file() => {
+                    let detail = symlink_detail(&path, &target);
+                    let spec = confirm_spec("Open this symbolic link?", detail, "Open");
+                    self.ask(Some(win), Pending::OpenPath(path), spec);
+                }
+                Ok(_) => warn!("refused to open a symbolic link that doesn't point to a file"),
+                Err(err) => warn!("can't open a detected path: {err}"),
+            },
+            Ok(meta) if meta.is_file() => launch_path(&path),
+            Ok(_) => warn!("refused to open a detected path that isn't a file"),
             Err(err) => warn!("can't open a detected path: {err}"),
         }
     }
@@ -420,7 +427,7 @@ pub(super) enum DetectedOpen {
     Path(PathBuf),
     /// 网址，和 OSC 8 一样交给 [`link_action`]。
     Link,
-    /// `~/` 开头但不知道 home 在哪。
+    /// `~/` 开头但不知道 home 在哪，或者扩展名不在清单里。
     Refuse,
 }
 
@@ -431,11 +438,20 @@ pub(super) fn detected_open(
     use crate::url_detect::{LinkKind, has_open_extension, path_for_open};
     match link.kind {
         // 认出来的路径都以 `/` 或 `~/` 开头；不是绝对路径的（`HOME` 是相对的）由 `launch_path` 拦下。
-        LinkKind::Path => match home {
-            Some(home) => DetectedOpen::Path(path_for_open(&link.target, home)),
-            None if link.target.starts_with("~/") => DetectedOpen::Refuse,
-            None => DetectedOpen::Path(path_for_open(&link.target, std::path::Path::new("/"))),
-        },
+        // 扩展名在识别时查过，这里按展开以后的路径再查一次：识别结果和屏上的字对不上时，不能让
+        // 别的文字（比如一个 `.app`）当路径交给 open。
+        LinkKind::Path => {
+            let path = match home {
+                Some(home) => path_for_open(&link.target, home),
+                None if link.target.starts_with("~/") => return DetectedOpen::Refuse,
+                None => path_for_open(&link.target, std::path::Path::new("/")),
+            };
+            if path.to_str().is_some_and(has_open_extension) {
+                DetectedOpen::Path(path)
+            } else {
+                DetectedOpen::Refuse
+            }
+        }
         // 只有本机的（host 为空或 localhost，解码后没有 NUL，见 `file_path`）、以清单里的扩展名结尾的
         // `file://` 才当路径；别的 `file://` 照旧在 Finder 里显示。
         LinkKind::Url => match link.target.split_once(':') {
@@ -447,15 +463,13 @@ pub(super) fn detected_open(
     }
 }
 
-/// 打开符号链接前的确认框正文：路径（清理过的）、它指向哪里，再说明为什么要问。
-fn symlink_detail(path: &std::path::Path) -> String {
-    let mut lines = vec![display_uri(&path.to_string_lossy(), 300)];
-    if let Ok(to) = std::fs::read_link(path) {
-        lines.push(format!(
-            "Points to: {}",
-            display_uri(&to.to_string_lossy(), 300)
-        ));
-    }
+/// 打开符号链接前的确认框正文：路径和它最终指向的文件（链接套链接时是最后一个，清理过的），再
+/// 说明为什么要问。
+fn symlink_detail(path: &std::path::Path, target: &std::path::Path) -> String {
+    let mut lines = vec![
+        display_uri(&path.to_string_lossy(), 300),
+        format!("Points to: {}", display_uri(&target.to_string_lossy(), 300)),
+    ];
     lines.push(String::new());
     lines.push(
         "The app that opens it is chosen by the file it points to, not by its name.".to_owned(),

@@ -2084,6 +2084,14 @@ fn launch_path(path: &std::path::Path) {
         warn!("refused to open a relative path");
         return;
     }
+    // 交给 open 之前再查一次扩展名：`.app`、`.command` 这类会被直接运行的不能从这里打开。
+    if !path
+        .to_str()
+        .is_some_and(crate::url_detect::has_open_extension)
+    {
+        warn!("refused to open a path without a listed extension");
+        return;
+    }
     #[cfg(test)]
     {
         // 测试不真的打开（会弹出 Preview 之类的窗口），记下来给断言用。

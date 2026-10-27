@@ -185,6 +185,9 @@ pub struct Pane {
     /// 从普通文字里认出来的网址和路径（`docs/design/url-detect.md`），画之前按快照的 damage
     /// 更新（[`Pane::draw_with_find`]），行号是最近一次画出来的快照的。
     links: crate::url_detect::LinkCache,
+    /// `links` 是按哪一份快照（`snapshot_stamp`）更新的。从 0 起，快照的编号从 1 起，所以还没更新过
+    /// 时对不上。
+    links_stamp: u64,
     /// 认出来的链接每变一次加一，交给 `PaneView::set_url_spans`。
     link_generation: u64,
     link_spans: Vec<kelp_render::UrlSpan>,
@@ -308,6 +311,7 @@ impl Pane {
             hovered_link: None,
             below: Default::default(),
             links: Default::default(),
+            links_stamp: 0,
             link_generation: 0,
             link_spans: Vec::new(),
             local_paths: true,
@@ -998,7 +1002,11 @@ impl Pane {
         if let Some(link) = self.core.lock().hit_test(point).hyperlink {
             return Some(HoveredLink::Osc8(link));
         }
-        // 认出来的按最近一次画出来的快照找，和屏上看到的一致。
+        // 认出来的按最近一次画出来的快照找，和屏上看到的一致。查找、拖滚动条、拖 tab 会只刷新快照
+        // 不画，这时缓存的位置和快照里的字对不上，按位置取字会拼出别的文字，所以不认，等下一次画。
+        if self.links_stamp != self.snapshot_stamp.get() {
+            return None;
+        }
         self.links
             .link_at(&self.snapshot.borrow(), point)
             .map(HoveredLink::Detected)
@@ -1044,6 +1052,7 @@ impl Pane {
     /// 里被渲染端吸收、清掉，所以每画一次调一次，不放进 `refresh_snapshot`（取了快照不一定画）。
     fn update_links(&mut self) {
         let snap = self.snapshot.borrow();
+        self.links_stamp = self.snapshot_stamp.get();
         if self
             .links
             .update(&snap, self.below.rows(), self.local_paths)

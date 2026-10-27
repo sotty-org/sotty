@@ -69,6 +69,12 @@ fn detected_links_open_as_files_or_links() {
         detected_open(&detected(LinkKind::Path, "/tmp/a.png"), None),
         DetectedOpen::Path("/tmp/a.png".into())
     );
+    // 识别时查过扩展名，这里再查一次：不在清单里的不当路径开。
+    assert_eq!(
+        open(LinkKind::Path, "/System/Applications/Calculator.app"),
+        DetectedOpen::Refuse
+    );
+    assert_eq!(open(LinkKind::Path, "~/run.command"), DetectedOpen::Refuse);
     // 本机的 `file://`，扩展名在清单里：当路径，百分号解开。
     assert_eq!(
         open(LinkKind::Url, "file:///tmp/a%20b.PNG"),
@@ -152,14 +158,17 @@ fn hovering_and_command_clicking_a_detected_path() {
     assert_eq!(confirms(&mut h.app), []);
 }
 
-/// 符号链接：先问，连点两次只有一个问题；确认了才打开，取消不开。
+/// 符号链接：先问，框里写最终指向的文件（链接套链接时不写中间那个），连点两次只有一个问题；确认了
+/// 才打开，取消不开。
 #[test]
 #[cfg(target_os = "macos")]
 fn a_symlinked_path_asks_before_opening() {
     let dir = tempfile::tempdir().unwrap();
     let link_path = dir.path().join("shot.png");
-    // 指向一个不存在的文件：万一真的交给了 open，也只是打不开。
-    std::os::unix::fs::symlink(dir.path().join("missing.command"), &link_path).unwrap();
+    // 测试构建不真的调 open，最终指向的 `.command` 是个空文件
+    std::fs::write(dir.path().join("x.command"), b"").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("x.command"), dir.path().join("hop.png")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("hop.png"), &link_path).unwrap();
     let clip = clipboard();
     let mut h = offscreen(session(&clip, Arc::new(NoWake)));
     open_vt_tab(&mut h.app, "exec sleep 30");
@@ -171,7 +180,11 @@ fn a_symlinked_path_asks_before_opening() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     let (id, title, body) = &asked[0];
     assert_eq!(title, "Open this symbolic link?");
-    assert!(body.contains("missing.command"), "{body}");
+    assert!(
+        body.contains("Points to: ") && body.contains("x.command"),
+        "{body}"
+    );
+    assert!(!body.contains("hop.png"), "{body}");
     assert!(launched().is_empty());
     h.app.main_message(MainMsg::DialogResult {
         id: *id,
@@ -187,13 +200,58 @@ fn a_symlinked_path_asks_before_opening() {
     });
     assert!(launched().is_empty());
 
-    // 文件不存在：什么也不做
-    let gone = HoveredLink::Detected(detected(
-        LinkKind::Path,
-        dir.path().join("gone.png").to_str().unwrap(),
-    ));
-    h.app.open_hovered(WIN, &gone);
-    assert_eq!((launched(), confirms(&mut h.app)), (vec![], vec![]));
+    // 文件不存在、链接指向不存在的文件、叫 `x.png` 的目录、链接指向目录：什么也不做
+    std::os::unix::fs::symlink(
+        dir.path().join("missing.png"),
+        dir.path().join("dangling.png"),
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("folder.png")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("folder.png"), dir.path().join("to-dir.png"))
+        .unwrap();
+    for name in ["gone.png", "dangling.png", "folder.png", "to-dir.png"] {
+        let path = dir.path().join(name);
+        let link = HoveredLink::Detected(detected(LinkKind::Path, path.to_str().unwrap()));
+        h.app.open_hovered(WIN, &link);
+        assert_eq!(
+            (launched(), confirms(&mut h.app)),
+            (vec![], vec![]),
+            "{name}"
+        );
+    }
+}
+
+/// 只刷新了快照、还没画（查找、拖滚动条、拖 tab 时）：缓存里的链接位置是上一份快照的，不能按它到
+/// 新快照里取字。这里同一行先是一个认出来的 `.png` 路径，再被等长的 `.app` 路径盖掉。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_snapshot_refreshed_without_drawing_finds_no_stale_link() {
+    let shown = format!("/tmp/{}.png", "a".repeat(26));
+    let app = "/System/Applications/Calculator.app";
+    assert_eq!(shown.len(), app.len());
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(&mut h.app, &format!("printf '%s' '{shown}'; exec sleep 30"));
+    assert_eq!(wait_for_link(&mut h, 3).target(), shown);
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    {
+        let p = h.app.panes.get_mut(pane).unwrap();
+        p.core()
+            .lock()
+            .advance(format!("\r{app}").as_bytes(), Instant::now());
+        p.refresh_snapshot();
+    }
+    let at = cell_px(&h.app, 3, 0);
+    assert_eq!(h.app.link_under(WIN, at), None);
+    launched();
+    h.app.set_modifiers(kelp_core::Modifiers::SUPER);
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+    assert!(launched().is_empty());
+    // 画过以后按新的字重认：`.app` 不在清单里
+    h.app.frame(WIN);
+    assert_eq!(h.app.link_under(WIN, at), None);
 }
 
 /// 右键在认出来的路径上：最前面是 Open File、Copy Path。Copy Path 复制屏上的原文，Open File 打开
@@ -292,7 +350,7 @@ fn a_path_cut_by_the_bottom_edge_opens_in_full() {
     assert_eq!(link.target(), path);
 }
 
-/// 只给 `open` 绝对路径：相对的（`HOME` 是相对路径时展开出来的）不开。
+/// 只给 `open` 绝对路径、扩展名在清单里的：相对的（`HOME` 是相对路径时展开出来的）不开。
 #[test]
 fn only_absolute_paths_are_launched() {
     launched();
@@ -300,6 +358,10 @@ fn only_absolute_paths_are_launched() {
     assert!(launched().is_empty());
     launch_path(Path::new("/tmp/a.png"));
     assert_eq!(launched(), [PathBuf::from("/tmp/a.png")]);
+    // 扩展名不在清单里的也不开
+    launch_path(Path::new("/System/Applications/Calculator.app"));
+    launch_path(Path::new("/tmp/run.command"));
+    assert!(launched().is_empty());
 }
 
 /// OSC 7 报的主机不是本机（ssh 里）：输出里的路径是远端机器上的，不认；网址照认。
