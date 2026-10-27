@@ -10,13 +10,19 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     /// "Choose File…" 的面板挂在这个窗口上。
     var window: () -> NSWindow?
+    /// 离屏性能测量用；默认不安装观测视图。
+    var didLayoutPage: ((String) -> Void)? = nil
 
     var body: some View {
         NavigationSplitView {
             SettingsSidebar(model: model)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
         } detail: {
-            detail
+            detail.background {
+                if let didLayoutPage {
+                    SettingsLayoutProbe(page: model.page ?? "", callback: didLayoutPage)
+                }
+            }
         }
         .frame(minWidth: 700, idealWidth: 780, minHeight: 480, idealHeight: 580)
     }
@@ -478,4 +484,24 @@ private func color(_ hex: String) -> NSColor {
         green: CGFloat((value >> 8) & 0xff) / 255,
         blue: CGFloat(value & 0xff) / 255,
         alpha: 1)
+}
+
+/// 在 SwiftUI 已提交目标页之后，从实际 NSView 布局回调报告身份。
+private struct SettingsLayoutProbe: NSViewRepresentable {
+    var page: String
+    var callback: (String) -> Void
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.page = page
+        view.callback = callback
+        view.needsLayout = true
+    }
+    final class Probe: NSView {
+        var page = ""
+        var callback: (String) -> Void = { _ in }
+        override func layout() {
+            super.layout()
+            callback(page)
+        }
+    }
 }
