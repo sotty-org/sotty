@@ -18,11 +18,14 @@ struct SettingsView: View {
             SettingsSidebar(model: model)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
         } detail: {
-            detail.background {
+            SettingsDetailHost(page: model.page ?? "", content: AnyView(detail.background {
                 if let didLayoutPage {
-                    SettingsLayoutProbe(page: model.page ?? "", callback: didLayoutPage)
+                    SettingsLayoutProbe(page: model.page ?? "") { page in
+                        if model.page == page { didLayoutPage(page) }
+                    }
                 }
-            }
+            }))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 700, idealWidth: 780, minHeight: 480, idealHeight: 580)
     }
@@ -41,6 +44,69 @@ struct SettingsView: View {
 
     private func title(_ id: String) -> String {
         model.state.pages.first(where: { $0.id == id })?.title ?? ""
+    }
+}
+
+/// 只创建已访问的页；离开的页保留实例，但从原生视图树移除。
+/// Form 内的原生控件不必在每次返回时重建，隐藏页也不参与输入、布局和无障碍。
+private struct SettingsDetailHost: NSViewRepresentable {
+    var page: String
+    var content: AnyView
+    func makeNSView(context: Context) -> SettingsPageContainer { SettingsPageContainer() }
+    func updateNSView(_ view: SettingsPageContainer, context: Context) {
+        view.selectPage(page, content: content)
+    }
+}
+
+final class SettingsPageContainer: NSView {
+    private var pages: [String: NSHostingView<AnyView>] = [:]
+    private var current: String?
+    private var switching = false
+    private var pending: (String, AnyView)?
+
+    func selectPage(_ page: String, content: AnyView) {
+        // 旧输入框失焦可同步写配置、刷新模型；重入只留最新请求，等本次挂载完成。
+        guard !switching else { pending = (page, content); return }
+        switching = true
+        defer {
+            switching = false
+            if let (page, content) = pending {
+                pending = nil
+                selectPage(page, content: content)
+            }
+        }
+        if current == page, let host = pages[page] {
+            host.rootView = content
+            return
+        }
+        let old = current.flatMap { pages[$0] }
+        current = page
+        if let old, let window, belongs(window.firstResponder, to: old) {
+            window.makeFirstResponder(nil)
+        }
+        old?.removeFromSuperview()
+        let host: NSHostingView<AnyView>
+        if let cached = pages[page] {
+            host = cached
+            host.rootView = content
+        } else {
+            host = NSHostingView(rootView: content)
+            pages[page] = host
+        }
+        host.frame = bounds
+        host.autoresizingMask = [.width, .height]
+        addSubview(host)
+        window?.recalculateKeyViewLoop()
+    }
+
+    private func belongs(_ responder: NSResponder?, to host: NSView) -> Bool {
+        guard let view = responder as? NSView else { return false }
+        if view.isDescendant(of: host) { return true }
+        // 共享 field editor 的宿主可能在窗口层级，用它正在编辑的控件判断归属。
+        if let editor = view as? NSTextView, let control = editor.delegate as? NSView {
+            return control.isDescendant(of: host)
+        }
+        return false
     }
 }
 
