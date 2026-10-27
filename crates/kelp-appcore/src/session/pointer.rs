@@ -532,9 +532,18 @@ impl Session {
         let (Some(pos), Some(w)) = (ws.pointer, &ws.view) else {
             return;
         };
-        if ws.split_drag.is_some() || ws.sidebar_drag.is_some() || ws.tab_drag.is_some() {
+        // 拖分隔线、侧栏分隔条、tab，按着 pane 顶边的控件：[`Session::hover`] 这时不查链接，
+        // 这里也不查。
+        if ws.split_drag.is_some()
+            || ws.sidebar_drag.is_some()
+            || ws.tab_drag.is_some()
+            || ws.handle_press.is_some()
+        {
             return;
         }
+        // 只跟着已有的悬停走（清掉或者换成指针下面的另一个），不新开一个：悬停只由指针移动开始
+        // （[`Session::hover`]）。指针停在网格上、输出不断滚过时，链接一经过指针就变手形、每帧都
+        // 锁一次内核，所以没有悬停的链接时不查。
         let hovering = w
             .split_layout
             .panes
