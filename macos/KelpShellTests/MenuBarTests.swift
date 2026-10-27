@@ -235,6 +235,27 @@ final class MenuBarTests: XCTestCase {
         assertEveryKeyEquivalentIsBack()
     }
 
+    /// restart 键（ABI 28）：有它时在 Quit 上面加 "Restart Kelp"，中间没有分隔线，没有快捷键，选中照常
+    /// 交给 Rust；没有它（存根）时不加。
+    func testTheRestartItemSitsAboveQuit() throws {
+        let top = { (menu: NSMenu) in try XCTUnwrap(menu.items.first?.submenu) }
+        XCTAssertNil(try top(menu).items.first { $0.title.hasPrefix("Restart") })
+
+        let json = Self.json.replacingOccurrences(
+            of: #""quit": {"#, with: #""restart": {"id": 50, "shortcut": null}, "quit": {"#)
+        let spec = try XCTUnwrap(MenuBarSpec(json: Data(json.utf8)))
+        XCTAssertEqual(spec.restart?.id, 50)
+        menu = MenuBar.make(spec, commands: commands)
+        let app = try top(menu)
+        XCTAssertEqual(Array(app.items.map(\.title).suffix(4)), ["Show All", "", "Restart Kelp", "Quit Kelp"])
+        let restart = try XCTUnwrap(app.item(withTag: 50))
+        XCTAssertEqual(restart.keyEquivalent, "")
+        app.update()
+        XCTAssertTrue(restart.isEnabled)
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(restart.action), to: restart.target, from: restart))
+        XCTAssertEqual(commands.fired.map(\.id), [50])
+    }
+
     /// Kelp 建的子菜单里的项也严格匹配：只差 Shift 时 AppKit 会把 ⌘↩ 交给排在前面的 ⌘⇧↩（字母键
     /// 区分大小写，⌘G 和 ⌘⇧G 本来就不会串，【实测】所以这里用 ↩）。
     func testSubmenuItemsMatchStrictly() throws {

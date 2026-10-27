@@ -20,6 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 退出时只释放了 Rust 的窗口：NSWindow 留到进程结束，AppKit 还能来要恢复数据
     /// （Runtime.shutdown 的 keepingWindows）。
     private var retiredWindows: [TerminalWindowController] = []
+    /// 自己的 CDHash，建 delegate 时就取：读的是可执行文件路径上的签名，包被删以后就取不到了
+    /// （BuildIdentity.running）。
+    private let ownBuild = BuildIdentity.running()
 
     /// 设了 KELP_FRAME_BENCH：Rust（frame-stats feature）按时间表合成按键测帧，然后退出。窗口要
     /// 显示（被遮挡就不画），但不激活、不 makeKey，不抢用户正在用的应用的焦点。
@@ -78,6 +81,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate()
         }
         runtime.start()
+        watchInstalledBuild(runtime)
+    }
+
+    /// 装在 Applications 里时监视自己的包，装了新构建角落里出现重启按钮。开发时从构建目录跑的不监视：
+    /// 每次构建都会换。
+    private func watchInstalledBuild(_ runtime: Runtime) {
+        let bundle = Bundle.main.bundleURL
+        guard BuildIdentity.watchable(bundle, home: FileManager.default.homeDirectoryForCurrentUser)
+        else { return }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        runtime.watchInstalledBuild(bundle: bundle, own: ownBuild, ownVersion: version)
     }
 
     /// AppKit 建回上次的终端窗口（TerminalWindowRestoration）。【文档】在 willFinishLaunching 之后、

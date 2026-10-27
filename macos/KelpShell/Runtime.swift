@@ -238,6 +238,8 @@ final class Runtime {
     /// controller 交最后一份字节（willEncodeRestorableState）。
     @discardableResult
     func shutdown(keepingWindows: Bool = false) -> [TerminalWindowController] {
+        installedWatcher?.stop()
+        installedWatcher = nil
         settings.shutdown()
         dragSource = nil
         for window in windows {
@@ -255,6 +257,40 @@ final class Runtime {
 
     private func invalidate() {
         context.driver?.invalidate()
+    }
+
+    // MARK: 装了新版本
+
+    /// 监视磁盘上的包（InstalledBuild.swift）。
+    private var installedWatcher: InstalledBuildWatcher?
+
+    /// kelp_app_set_installed_version。测试换成记录的闭包。SAME 时 version 传 NULL（kelp.h）。
+    var setInstalledVersion: @MainActor (kelp_app_t, InstalledBuild) -> Void = { app, build in
+        guard build.change != .same, let version = build.version else {
+            kelp_app_set_installed_version(app, nil, build.change.rawValue)
+            return
+        }
+        version.withCString { kelp_app_set_installed_version(app, $0, build.change.rawValue) }
+    }
+
+    /// 开始监视 bundle 上的包，换了就告诉 Rust（角落的重启按钮）。own 是启动时取的自己的 CDHash，
+    /// 取不到时不监视：说不出换没换。已经在监视、目录打不开时也返回 false。
+    @discardableResult
+    func watchInstalledBuild(
+        bundle: URL, own: Data?, ownVersion: String?, settle: TimeInterval = 1
+    ) -> Bool {
+        guard let own, installedWatcher == nil, app != nil else { return false }
+        // 在主队列上报（InstalledBuildWatcher 的默认队列）。
+        let watcher = InstalledBuildWatcher(bundle: bundle, own: own, ownVersion: ownVersion, settle: settle) {
+            [weak self] build in
+            MainActor.assumeIsolated {
+                guard let self, let app = self.app else { return }
+                self.setInstalledVersion(app, build)
+            }
+        }
+        guard watcher.start() else { return false }
+        installedWatcher = watcher
+        return true
     }
 
     // MARK: 菜单

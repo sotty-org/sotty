@@ -25,7 +25,8 @@ struct InstalledBuild: Equatable {
 }
 
 enum BuildIdentity {
-    /// 正在跑的代码的 CDHash。用正在跑的代码取，不读磁盘：磁盘上的包可能在启动途中就换了。
+    /// 自己的 CDHash。启动时尽早取一次存起来：SecCodeCopySelf 读的是可执行文件现在那个路径上的签名，
+    /// 不是内存里正在跑的代码，旧包被挪走还能取到，被删掉以后就取不到了（实测返回 100002）。
     static func running() -> Data? {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
@@ -76,8 +77,23 @@ enum BuildIdentity {
             let hash = onDisk(bundle.appendingPathComponent("Contents/MacOS").appendingPathComponent(name))
         else { return .same }
         if hash == own { return .same }
+        // 新包没写版本号时说不出"装的是哪个版本"，按只是构建不同报。
         let version = plist["CFBundleShortVersionString"] as? String
-        return InstalledBuild(change: version == ownVersion ? .newBuild : .newVersion, version: version)
+        let change: InstalledChange = version == nil || version == ownVersion ? .newBuild : .newVersion
+        return InstalledBuild(change: change, version: version)
+    }
+
+    /// 包在 /Applications 或 ~/Applications 下面（按 realpath 解析以后看）才监视：别处（比如
+    /// ~/Documents 下的构建目录）打开父目录可能弹出访问权限的询问，开发时直接跑的构建也不需要按钮。
+    static func watchable(_ bundle: URL, home: URL) -> Bool {
+        func real(_ url: URL) -> String? {
+            guard let resolved = realpath(url.path, nil) else { return nil }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        guard let path = real(bundle) else { return false }
+        let roots = ["/Applications"] + (real(home).map { [$0 + "/Applications"] } ?? [])
+        return roots.contains { path.hasPrefix($0 + "/") }
     }
 }
 
