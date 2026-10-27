@@ -410,13 +410,15 @@ typedef enum {
      * 存根：不发。 */
     KELP_EFFECT_HANDOFF_DONE = 43,
     /* app：退出，然后再起一次 Kelp（设计 §5.3 的 "Restart Anyway"）。和 QUIT 一样已经问过了，
-     * 处理也一样，只是 Swift 在 applicationWillTerminate 的最后用 NSWorkspace 起
+     * 处理也一样（在下一轮 run loop 调 NSApp.terminate），只是 Swift 在 applicationWillTerminate 的
+     * 最后用 NSWorkspace 起
      * Bundle.main.bundleURL（createsNewApplicationInstance = true，不带交接的参数）。起新进程是
      * 异步的：Swift 在主线程上最多等 5 s，等 completion handler 回来再返回（handler 不在主线程上，
      * 不会死锁）。没有数据。存根：不发。 */
     KELP_EFFECT_QUIT_RELAUNCH = 44,
     /* app（新进程）：收齐了，请 Swift 建窗口。data.handoff_windows 是指针，它指的结构、数组和字节
-     * 只在这次回调期间有效。Swift 对每一项：建 NSWindow（先不显示，不 orderFront）→
+     * 只在这次回调期间有效：在回调里拷下 index 和 bytes。不能在这个效果回调里调 kelp_window_new
+     * （同 NEW_WINDOW）：排到下一轮 run loop，对每一项：建 NSWindow（先不显示，不 orderFront）→
      * kelp_window_new → kelp_window_adopt(win, index) → 按 bytes 恢复几何 →
      * kelp_window_set_titlebar。都建完以后调 kelp_app_handoff_windows_ready。
      * bytes 是旧进程的 Swift 编的那份窗口描述（可能是空的：旧进程没给，用默认的几何）。存根：不发。 */
@@ -429,9 +431,11 @@ typedef enum {
      * 没有数据。存根：不发。 */
     KELP_EFFECT_HANDOFF_COMMITTED = 46,
     /* app（新进程）：交接放弃了（版本不认、旧进程没了而且什么都没收到、超时，设计 §5.2）。Swift
-     * 不建窗口（已经建了的关掉），NSApp.terminate。收到的 fd Rust 已经关掉，没有挂断 shell：旧进程
-     * 手里还有一份，或者旧进程已经回退接着用了。没有数据。
-     * 存根：kelp_app_handoff_accept 当场发它（Rust 还不会接手）。 */
+     * 不再建窗口，在下一轮 run loop 调 NSApp.terminate，和 QUIT 一样不能在效果回调里调：
+     * applicationWillTerminate 要调 kelp_app_free，派发中调它 debug 构建 panic、release 构建 abort。
+     * 已经建了的窗口照常在 applicationWillTerminate 里 kelp_window_free。收到的 fd Rust 已经关掉，
+     * 没有挂断 shell：旧进程手里还有一份，或者旧进程已经回退接着用了。没有数据。
+     * 存根：kelp_app_handoff_accept 当场发它（Rust 还不会接手），也就是在 accept 的这次派发里。 */
     KELP_EFFECT_HANDOFF_ABANDONED = 47,
 } kelp_effect_tag_e;
 
