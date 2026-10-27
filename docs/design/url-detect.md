@@ -611,6 +611,7 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
   3. shell 进程此刻的目录；
   4. 启动时的目录。
   - 和新 tab 用的 `working_dir` 不同，这里不查目录在不在：悬停时就要算，不碰文件系统（§1.4 权限框）。
+  - 远端会话：ssh 到另一台机器、远端没装 shell integration 时，收不到远端的 OSC 7。ssh 是前台程序，第 1 步取到的是本机 ssh 进程的目录；取不到时，后面几步给的也都是本机的目录。远端输出里的相对路径会接到这个本机目录上，可能打开本机一个同名的文件。绝对路径的同类限制见 §1.4 的"远端会话"。
 - **什么时候算**：识别时不知道目录，`DetectedLink::base` 是空的。
   - 悬停换到一个相对路径上时，由 `Pane::with_base` 填上目录。
   - 右键菜单弹出时也填；和正悬停的是同一个链接，就沿用它的目录。
@@ -653,12 +654,12 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
 
 #### 9.9.2 各家怎么跳到行
 
-【文档】是厂商的文档，【源码】是上游源码，【第三方】是 Homebrew cask 的元数据（`https://formulae.brew.sh/api/cask/<名字>.json`），【未验证】是论坛、issue 或推断。
+【文档】是厂商的文档，【第三方】是 Homebrew cask 的元数据（`https://formulae.brew.sh/api/cask/<名字>.json`），【未验证】是论坛、issue 或推断。
 
 | 编辑器 | bundle id | 跳到行列 | 来源 |
 |---|---|---|---|
 | VS Code | `com.microsoft.VSCode`【第三方】 | `vscode://file/<绝对路径>:行:列`；Insiders 用 `vscode-insiders://` | 【文档】https://code.visualstudio.com/docs/configure/command-line |
-| Zed | `dev.zed.Zed`（本机实测） | `zed://file/<绝对路径>:行:列`【源码】，文档只写了 CLI `zed file:行:列` | https://zed.dev/docs/reference/cli ；https://github.com/zed-industries/zed/blob/main/crates/zed/src/zed/open_listener.rs |
+| Zed | `dev.zed.Zed`（本机实测） | 文档只写了 CLI `zed file:行:列`；网址 `zed://file/<绝对路径>:行:列` 文档没写【未验证】 | 【文档】https://zed.dev/docs/reference/cli |
 | Nova | `com.panic.Nova`【第三方】 | `nova://open?path=<绝对路径>&line=行:列`，列号要 Nova 13 起 | 【文档】https://help.nova.app/projects/url-schema/ |
 | BBEdit | `com.barebones.bbedit`【第三方】 | `x-bbedit://open?url=file://…&line=行&column=列` | 【文档】https://www.barebones.com/support/bbedit/notes-12.1.4.html |
 | TextMate | `com.macromates.TextMate`【第三方】 | `txmt://open?url=file://…&line=行&column=列` | 【文档】https://macromates.com/manual/en/using_textmate_from_terminal |
@@ -676,7 +677,7 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
 
 #### 9.9.3 建议
 
-- **第一批**：走网址就能跳到行的 VS Code、Zed、Nova、BBEdit、TextMate，加上 Xcode（`xed`）、Sublime（`subl`），装了 Toolbox 以外的 JetBrains 用 bundle 里的启动程序。
+- **第一批**：走网址就能跳到行的 VS Code、Nova、BBEdit、TextMate，加上 Xcode（`xed`）、Sublime（`subl`）、Zed（`zed`，网址的格式文档没写，先走 CLI；CLI 在 bundle 里的位置【待验证】），装了 Toolbox 以外的 JetBrains 用 bundle 里的启动程序。
   - 走 CLI 的直接调 bundle 里的程序，不靠 PATH。这些路径来自 cask，厂商没承诺，找不到就退成只打开文件。
   - 参数一律按数组传，不经过 shell。
 - Cursor、Windsurf：先当"只打开文件"（`open -b`）。等确认它们支持 `-g` 再加跳行。
