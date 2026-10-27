@@ -1,5 +1,7 @@
 # 进程内远程会话与控制权
 
+> 更新：本文记录第一阶段逐pane底层API。当前移动产品已采用整实例控制；订阅的取消不再释放实例租约。现行行为见`remote-direct-wire.md`（v2）和`remote-instance-validation.md`。
+
 本阶段把现有终端接入远程会话接口，并用本地模拟手机调用真实 Session、VT 和 PTY。没有网络监听器，没有创建 iOS/server 项目，也不冻结 wire 格式。
 
 ## 接口与生命周期
