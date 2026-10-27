@@ -65,5 +65,6 @@ pub mod term_notice;
 pub mod test_util;
 pub mod themes;
 pub mod thumbnail;
+pub mod update;
 pub mod view_text;
 pub mod window;

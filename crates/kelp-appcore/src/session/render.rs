@@ -777,6 +777,7 @@ impl Session {
     }
 
     pub(super) fn apply_titlebar(&mut self, win: WindowId, metrics: TitlebarMetrics) {
+        let corner = self.corner_items();
         let config = &self.config.window;
         let Some(ws) = self.windows.get_mut(win) else {
             return;
@@ -790,7 +791,7 @@ impl Session {
             return;
         }
         w.laid_out = true;
-        w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar);
+        w.chrome_input = chrome_input(&w.titlebar, w.scale, &w.renderer, config, sidebar, corner);
         w.chrome = chrome::layout(&w.chrome_input);
         // 走 update：前端先调了 start 的话，已经开出来的 pane 也会在下一次 tick 改到这个网格。
         let grid = w.sync_grid();

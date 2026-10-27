@@ -1676,3 +1676,4 @@ mod resize;
 mod resize_bench;
 mod restore;
 mod tabs;
+mod update;

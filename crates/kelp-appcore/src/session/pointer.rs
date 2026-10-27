@@ -167,7 +167,9 @@ impl Session {
         // 拖 tab、tab 在滑的时候右边那一格不换成 ×，也不出 tooltip（kelp-10 定）。
         let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
         let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
-        tabbar::tooltip_at(&layout, &tips, pointer.filter(|_| !settling)).map(str::to_owned)
+        let restart = self.update.as_ref().map(UpdateInfo::tooltip);
+        let pointer = pointer.filter(|_| !settling);
+        tabbar::tooltip_at(&layout, &tips, restart.as_deref(), pointer).map(str::to_owned)
     }
 
     /// 物理像素坐标换成逻辑 pt。
@@ -194,6 +196,7 @@ impl Session {
 
     /// 窗口尺寸、全屏状态或 scale 变了：重读标题栏几何，重算各区域，tab 栏要重建。
     pub(super) fn relayout(&mut self, win: WindowId) {
+        let corner = self.corner_items();
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -204,6 +207,7 @@ impl Session {
                 &w.renderer,
                 &self.config.window,
                 ws.sidebar,
+                corner,
             );
             w.chrome = chrome::layout(&w.chrome_input);
             w.resized_at = Instant::now();
@@ -226,6 +230,7 @@ impl Session {
     /// 标题栏几何可能在没有 `Resized` 的时候变：进出全屏的动画结束、窗口刚显示出来。
     /// 每轮事件之后重读一次（几次 objc 调用），变了才重排、重算网格。
     pub(super) fn relayout_if_changed(&mut self, win: WindowId) {
+        let corner = self.corner_items();
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -240,6 +245,7 @@ impl Session {
                 &w.renderer,
                 &self.config.window,
                 ws.sidebar,
+                corner,
             ),
             w.resized_at.elapsed(),
         );
@@ -626,6 +632,7 @@ impl Session {
                 }
                 Some(Hit::Plus) => self.open_tab(win),
                 Some(Hit::GroupMenu) => self.open_group_menu(win),
+                Some(Hit::Corner(CornerItem::Restart)) => self.restart_requested(win),
                 Some(Hit::Header(g)) => self.toggle_group(win, g),
                 Some(Hit::SidebarToggle) => {
                     self.toggle_sidebar(win);

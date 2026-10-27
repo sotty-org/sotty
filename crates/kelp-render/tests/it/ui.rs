@@ -850,6 +850,50 @@ fn speaker_is_solid_and_faces_right_with_one_wave_at_1x_and_2x() {
     }
 }
 
+/// 角落里的重启按钮（顺时针的圆箭头）在 1x 和 2x 下都和参考图一致
+#[test]
+fn restart_icon_matches_the_golden_images_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, _) = icons_drawn(scale, &[Icon::Restart]);
+        let name = format!("restart_icon_{scale}x.png");
+        save_sized(&name, w, &img);
+        golden(&name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 重启：一圈圆弧，左右两边都有墨迹；右上方有缺口；圆弧在顶端收成朝右的箭头，上半部分最靠右的
+/// 墨迹是箭头尖，在箭头两翼之间那一行，不在翼梢上
+#[test]
+fn restart_is_a_clockwise_arrow_open_at_the_top_right_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Restart]);
+        let ink = icon_ink(w, &img, rects[0]);
+        let n = rects[0][2];
+        let k = n / 12;
+        let row = &ink[6 * k];
+        assert!((0..3 * k).any(|x| row[x]), "{scale}x 左边没有圆弧");
+        assert!((9 * k..n).any(|x| row[x]), "{scale}x 右边没有圆弧");
+        assert!(
+            (0..n).any(|x| ink[n - 1 - k][x] || ink[n - 2 * k][x]),
+            "{scale}x 下边没有圆弧"
+        );
+        let gap = (8 * k + k / 2..10 * k).flat_map(|x| (2 * k..3 * k + k / 2).map(move |y| (x, y)));
+        for (x, y) in gap {
+            assert!(!ink[y][x], "{scale}x 右上 ({x}, {y}) 有墨迹，没有缺口");
+        }
+        let ink = &ink;
+        let (tip_x, tip_y) = (0..4 * k)
+            .flat_map(|y| (0..n).filter(move |&x| ink[y][x]).map(move |x| (x, y)))
+            .max_by_key(|&(x, y)| (x, std::cmp::Reverse(y.abs_diff(2 * k))))
+            .expect("上半部分没有墨迹");
+        assert!(tip_x >= 7 * k, "{scale}x 箭头尖在第 {tip_x} 列");
+        assert!(
+            (k..=5 * k / 2).contains(&tip_y),
+            "{scale}x 最靠右的墨迹在第 {tip_y} 行，不在箭头尖上"
+        );
+    }
+}
+
 /// 朝右的箭头就是朝下的转 -90°：右箭头的 (x, y) 等于下箭头的 (n - 1 - y, x)
 #[test]
 fn chevron_right_is_the_chevron_turned_a_quarter_at_1x_and_2x() {
