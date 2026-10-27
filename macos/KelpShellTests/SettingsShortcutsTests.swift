@@ -270,7 +270,26 @@ final class SettingsShortcutsTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        // ScrollView 的透明画布真实显示时由窗口背景承接；导出时也用同一外观合成，
+        // 不能让不保留 alpha 的预览器把低透明度白色卡片显示成不透明白色。
+        let opaque = try XCTUnwrap(NSBitmapImageRep(
+          bitmapDataPlanes: nil, pixelsWide: bitmap.pixelsWide, pixelsHigh: bitmap.pixelsHigh,
+          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: opaque))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+          let rect = NSRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh)
+          NSColor.windowBackgroundColor.setFill()
+          rect.fill()
+          let image = NSImage(size: host.bounds.size)
+          image.addRepresentation(bitmap)
+          image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        XCTAssertEqual(opaque.colorAt(x: 0, y: 0)?.alphaComponent, 1)
+        let png = try XCTUnwrap(opaque.representation(using: .png, properties: [:]))
         try png.write(to: directory.appendingPathComponent(name + ".png"))
       }
     }
