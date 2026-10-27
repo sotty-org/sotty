@@ -169,7 +169,7 @@
 - **画**（tabbar.rs 和 kelp-render）：`Icon` 加 `Restart`（D9 的圆箭头），悬停、按下的样子和侧栏开关一样。动 kelp-render 的 `ui/mod.rs`、`draw.rs`、`shader.wgsl` 之前先告诉 kelp-b1。
 - **重画**：chrome 是单独的一层。"装了新版本"的状态变了，要请求 chrome 那一层重画【推断，9c】。
 - **无障碍**（【9c 定】）：A2b 的 chrome 查询（macos-accessibility.md §7.2）把角落的按钮排在最后（上方布局时它在最右，footer 时在最下，和画的顺序一致），种类是 button，label "Restart Kelp"。新种类的编号由 kelp-d9 在 kelp.h 里定。Swift 只要认这个新种类。
-- **"装了新版本"的信号**：Swift 监视 `Bundle.main.bundleURL` 所在的目录（`DispatchSource` 的文件系统对象源，底下是 kqueue，空闲时不唤醒），变了以后等它稳定（安装时会先挪走旧包、再挪进新包，§2.4），取新包主可执行文件的 CDHash，和启动时取的自己的比（自己的用正在跑的代码取，`SecCodeCopySelf`，不读磁盘），不同就经 kelp.h 告诉 Rust（`kelp_app_set_installed_version`，§8），带上新包的版本号和"只是构建不同"还是"版本也不同"。取不到 CDHash（没签名、包不完整）当作没换。Rust 记进"有新版本"的状态（§2.5.1），决定角落里显示不显示。
+- **"装了新版本"的信号**：Swift 监视 `Bundle.main.bundleURL` 所在的目录（`DispatchSource` 的文件系统对象源，底下是 kqueue，空闲时不唤醒），变了以后等它稳定（安装时会先挪走旧包、再挪进新包，§2.4），取新包主可执行文件的 CDHash，和启动时取的自己的比。自己的 CDHash 在启动时尽早取一次存起来：`SecCodeCopySelf` 读的是可执行文件现在那个路径上的签名，不是内存里正在跑的代码，旧包被挪走还能取到，被删掉以后就取不到了（【实测】返回 100002），所以不能等到要比较时再取。取不到时不监视。不同就经 kelp.h 告诉 Rust（`kelp_app_set_installed_version`，§8），带上新包的版本号和"只是构建不同"还是"版本也不同"。取不到 CDHash（没签名、包不完整）当作没换；新包没写版本号时按"只是构建不同"报。只有包（按 realpath 解析以后）在 `/Applications` 或 `~/Applications` 下才监视：开发时从构建目录直接跑的不需要按钮，监视 `~/Documents` 之类的目录还可能弹出访问权限的询问（§7）。Rust 记进"有新版本"的状态（§2.5.1），决定角落里显示不显示。
 - **归属**（kelp-9c 同意）：chrome.rs、tabbar.rs、kelp-render 的图标归 kelp-9c，【推断，9c】连测试约 300–500 行；`RESTART` 命令和"装了新版本"的状态归 kelp-d9（appcore 的 session）；Swift 的菜单项、监视包、无障碍的新种类归 kelp-e2。
 - **自动验证**：都是纯函数和进程内的测试。chrome 的布局对每种位置、滑动中途、全屏（含 `shift_down`）、挤到最窄、窄窗口都断言角落的矩形，折叠时宽度为 0，tab 区不和它重叠，拖动区不含它，最小尺寸放得下 footer；拖 tab 在 footer 上松手的落点；命中和 tooltip 对角落的每个控件各测一次；A2b 的查询里角落的元素排在最后；Swift 的监视用临时目录（`/private/tmp` 下）里挪包、换 `Info.plist` 来测，不碰 /Applications。
 
@@ -206,7 +206,10 @@
   - 不 `bind_instance`（IPC 的 socket 从旧进程接过来，§4.1），不 sweep 别的实例的目录，直到交接成功或者放弃；
   - 交接放弃（§5）时直接退出，不开窗口。
 - 起之前验新包（D6）：同一个 bundle id；`SecStaticCodeCheckValidity` 通过；旧进程是证书签的，新包要满足"同一个团队的证书"（取旧进程签名里的 team id 拼 requirement）；旧进程是 ad-hoc 签的（开发构建），新包也只要求 ad-hoc 有效。理由：交过去的是所有 shell、屏幕内容和 IPC 的 token，不能交给路径上随便换进来的程序。验签在停读之前做，不算进停顿。深度验签（嵌套代码、严格模式、不许指向包外的符号链接）对真包要 57–68 ms【实测，复查员，5 次，缓存热】；kelp-e2 量的 /Applications 里 18 MB 的包 29–55 ms、82 MB 的 Debug 包 125–205 ms【实测，各 6 次】。
-- 验签和 `openApplication` 之间路径上的包还可能被换掉。新进程连上来以后（§3.3），旧进程按 `LOCAL_PEERPID` 用 `SecCodeCopyGuestWithAttributes` 取它正在跑的代码，用同一条 requirement 再验一次，不过就放弃交接。和接 socket 的那一段一起做。
+- 验签和 `openApplication` 之间路径上的包还可能被换掉。新进程连上来以后（§3.3），旧进程再验一次它正在跑的代码，不过就放弃交接（【d9 定】，kelp.h 第 3 段，ABI 29）：
+  - Rust 依次核对：`LOCAL_PEERPID` 等于 launched 报的 pid；`LOCAL_PEERTOKEN` 的 `audit_token_to_pid` 也等于它；然后调 host 回调 `verify_peer(app_ud, audit_token, len)`。哪一步对不上都放弃，文案用签名那一条。在收到 HI 之后、发 COLLECT 之前调；Rust 在后台线程上同步调，5 s 不返回按放弃处理。回调是 NULL 时也放弃。
+  - Swift 的 `verify_peer`：a. `SecCodeCopyGuestWithAttributes`（`kSecGuestAttributeAudit`）取代码，`SecCodeCheckValidity(guest, kSecCSStrictValidate, 同一条 requirement)`；b. guest 的 `kSecCodeInfoUnique` 要等于起之前深度验过的那个包的 CDHash（起的时候记下，读的时候加锁），保证连上来的就是验过的那个包。
+  - 对运行中的进程（guest）只能做到 a 这个程度：`SecCodeCheckValidity` 只接受不传 flags 或 `kSecCSStrictValidate`，`kSecCSCheckNestedCode`、`kSecCSRestrictSymlinks`、`kSecCSCheckAllArchitectures` 都返回 -67070（flags 无效）；requirement 不对返回 -67050。耗时第一次 2.6–3.8 ms，之后不到 0.1 ms【实测，kelp-e2，对 /Applications 里的 Kelp 和 Finder，只读签名】。嵌套代码和符号链接靠起之前的深度验签，b 保证两次验的是同一个包。
 - 新进程也可以反过来查旧进程：用 socket 的 `LOCAL_PEERPID` 核对是参数里的 pid，再按它的 audit token 查签名。【推断】主要防有人用假的交接参数起 Kelp、往窗口里塞假内容，危害小，第一版只核对 pid。
 
 ### 3.3 socket 路径

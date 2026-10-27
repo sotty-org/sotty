@@ -947,6 +947,95 @@ final class RuntimeTests: XCTestCase {
         XCTAssertNil(view.accessibilityScreen, "a resize draws a frame too")
     }
 
+    /// 在 /private/tmp 下建一个假的 Kelp.app，可执行文件拷 binary（系统自带、已经签好名的程序）。
+    /// 返回包和它的 CDHash。用完删 dir。
+    func installedBundle(_ binary: String, version: String = "0.1.0") throws -> (URL, Data, URL) {
+        let made = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("kelp-rt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: made, withIntermediateDirectories: false)
+        let real = try XCTUnwrap(realpath(made.path, nil))
+        defer { free(real) }
+        let dir = URL(fileURLWithPath: String(cString: real))
+        guard dir.path.hasPrefix("/private/tmp/") else {
+            try? FileManager.default.removeItem(at: made)
+            throw NSError(domain: "RuntimeTests", code: 1)
+        }
+        let app = dir.appendingPathComponent("Kelp.app")
+        let macos = app.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: macos, withIntermediateDirectories: true)
+        let plist: [String: Any] = ["CFBundleExecutable": "Kelp", "CFBundleShortVersionString": version]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try FileManager.default.copyItem(
+            at: URL(fileURLWithPath: binary), to: macos.appendingPathComponent("Kelp"))
+        let own = try XCTUnwrap(BuildIdentity.onDisk(URL(fileURLWithPath: "/usr/bin/true")))
+        return (app, own, dir)
+    }
+
+    /// 磁盘上的包换了：监视器报的结果交给 set_installed_version，只起一个；自己的 CDHash 取不到时不起。
+    func testANewInstalledBuildReachesTheLibrary() throws {
+        let (runtime, _) = try open()
+        defer { runtime.shutdown() }
+        var seen: [InstalledBuild] = []
+        runtime.setInstalledVersion = { app, build in
+            XCTAssertEqual(app, runtime.app)
+            seen.append(build)
+        }
+        let (app, own, dir) = try installedBundle("/bin/ls")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertFalse(runtime.watchInstalledBuild(bundle: app, own: nil, ownVersion: "0.1.0", settle: 0.05))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        XCTAssertEqual(seen, [], "no CDHash of its own: nothing to compare with")
+
+        XCTAssertTrue(runtime.watchInstalledBuild(bundle: app, own: own, ownVersion: "0.1.0", settle: 0.05))
+        waitUntil("the report at start", seen) { !$0.isEmpty }
+        XCTAssertEqual(seen, [InstalledBuild(change: .newBuild, version: "0.1.0")])
+        XCTAssertFalse(
+            runtime.watchInstalledBuild(bundle: app, own: own, ownVersion: "0.1.0", settle: 0.05),
+            "already watching")
+
+        // 装回自己这个构建：same 也要报，Rust 才收起按钮。
+        let stage = dir.appendingPathComponent("stage")
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        let staged = stage.appendingPathComponent("Kelp.app")
+        try FileManager.default.copyItem(at: app, to: staged)
+        let exe = staged.appendingPathComponent("Contents/MacOS/Kelp")
+        try FileManager.default.removeItem(at: exe)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: exe)
+        try FileManager.default.moveItem(at: app, to: stage.appendingPathComponent("old.app"))
+        try FileManager.default.moveItem(at: staged, to: app)
+        waitUntil("same again", seen) { $0.count == 2 }
+        XCTAssertEqual(seen.last, .same)
+    }
+
+    /// 用真库：报了新版本以后，侧栏的无障碍项里出现重启按钮（kind 5），tooltip 带着版本号；报 same 以后
+    /// 按钮收起来。走的是 setInstalledVersion 的默认实现（withCString 交版本号）。
+    func testTheRestartButtonFollowsTheInstalledBuild() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        controller.pushGeometry()
+        runtime.start()
+        let app = try XCTUnwrap(runtime.app)
+        func restart() -> A11yChrome.Item? {
+            controller.a11yChrome()?.items.first { $0.kind == UInt8(KELP_A11Y_ITEM_RESTART) }
+        }
+        let tick = { _ = controller.drawFrame(0) }
+
+        runtime.setInstalledVersion(app, InstalledBuild(change: .newVersion, version: "9.8.7"))
+        waitUntil("the restart button", restart(), tick: tick) { $0 != nil }
+        XCTAssertEqual(restart()?.label, "Restart Kelp")
+        XCTAssertTrue(restart()?.help?.contains("9.8.7") == true, "\(String(describing: restart()?.help))")
+
+        runtime.setInstalledVersion(app, .same)
+        waitUntil("the button gone", restart(), tick: tick) { $0 == nil }
+    }
+
     /// AGENT_NOTIFY 效果：发一条通知，带 tab、kind 和 tab 标题。标题在回调里拷下来
     /// （回调以后改掉原来的字节，通知不变）；kind 不认识的值当 blocked（kelp.h）。
     func testAnAgentNotifyEffectPostsANotice() throws {

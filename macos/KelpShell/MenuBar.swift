@@ -107,6 +107,8 @@ struct MenuBarSpec: Decodable {
     var appName: String
     var appItems: [MenuEntry]
     var quit: Quit
+    /// "Restart Kelp"（ABI 28）。Rust 还不能交接时不给，这时不加这一项。
+    var restart: Quit?
     var menus: [Menu]
 
     init?(json: Data) {
@@ -267,6 +269,13 @@ enum MenuBar {
                 [.command, .option]))
         menu.addItem(item("Show All", #selector(NSApplication.unhideAllApplications(_:))))
         menu.addItem(.separator())
+        // 紧挨着 Quit，中间不加分隔线（kelp.h）。能不能用照常问 Rust（正在交接时不能用）。
+        if let restart = spec.restart {
+            let entry = MenuEntry.command(
+                id: restart.id, title: "Restart \(name)", shortcut: restart.shortcut, enabled: true,
+                checked: false)
+            menu.addItem(item(for: entry, target: target))
+        }
         let quit = MenuEntry.command(
             id: spec.quit.id, title: "Quit \(name)", shortcut: spec.quit.shortcut, enabled: true,
             checked: false)
