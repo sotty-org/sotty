@@ -4,13 +4,14 @@
 
 ## 结构
 
-- `Sources/KelpClientCore`：平台无关的模型/codec，以及 Apple 平台共用的 Network.framework TLS、Keychain 和 Backend 边界。
-- `App`：SwiftUI 导航与 UIKit 终端绘制、输入法桥接。
-- `Sources/KelpProbe`：无窗口的 macOS 互通探针，使用与 iOS 相同的 codec/TLS 实现。
-- `Tests`：帧、尺寸/字形、控制代际和输入序列验证。
-- `project.yml`：XcodeGen 工程来源，`scripts/generate-project.sh` 重建工程。
+- `Sources/KelpClientCore`：平台无关的模型和 codec（`Wire`、`TabModel` 的 tab 分组与 pane 布局、`KeyInput` 的单次修饰键和硬件键映射），以及 Apple 平台共用的 Network.framework TLS、Keychain（`PairingStore`，每台 Mac 一条）、`FontStore`（字体下载与缓存）和 CoreText 绘制（`TerminalDrawing`、`ThirdParty/Powerline`）。
+- `TerminalBackend`（`DirectBackend.swift`）是 UI 唯一依赖的后端协议，`DirectBackend` 是目前唯一的实现：连接、catalog、单 pane watch、每个 pane 的最近快照、整实例控制、输入、字体分块请求。
+- `App`：`AppModel`（已配对的 Mac、当前连接、导航、手机本地的 pane 选择、字体设置）；`RootView` 底部 Tabs / Macs / Settings；`TabsView`、`HostBar`、`ControlPill`、`PaneMap`；`TabTerminalView`（聚焦 pane、pane chip、`PaneSheet`、图标下载提示）；`TerminalCanvas`、`TerminalKeyboard`（输入法与硬件键）、`KeyBar`；`MacsView`、`PairingView`；`SettingsView` 里的 `FontsSettings`。
+- `Sources/KelpProbe`：无窗口的 macOS 互通探针，使用与 iOS 相同的 codec/TLS/字体下载实现。
+- `Tests`：帧与 catalog 解码、tab 分组、Keychain 迁移、字体下载、按键、离屏绘制。
+- `project.yml`：XcodeGen 工程来源，`scripts/generate-project.sh` 重建工程；加删 App 文件后重新生成并提交 pbxproj。
 
-不依赖第三方 Swift 包。`TerminalBackend` 是 UI 与后端的能力边界；后续后端可以单独提供实现，当前只有 Kelp 直连。
+不依赖第三方 Swift 包。
 
 ## 构建和检查
 
@@ -25,17 +26,43 @@ xcodebuild -project Kelp.xcodeproj -scheme Kelp -sdk iphonesimulator \
 
 共享 Kelp 开发机器上，执行构建前必须按 `kelp/scripts/check/take_lock.sh` 拿共享锁，并等待 loadavg1 < 16；Swift scratch 和 Xcode DerivedData 都放进取得的 `$KELP_TARGET` 子目录。构建不启动模拟器或真实窗口。
 
+### 签名 Team
+
+Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），写一行 `DEVELOPMENT_TEAM = <你的 Team ID>`。`Config/Signing.xcconfig` 用 `#include?` 读它，工程通过 `configFiles` 引用 `Signing.xcconfig`；不要在 Xcode 的 Signing 页改 Team，否则会写进 pbxproj。以前在 pbxproj 里设过 Team 的检出，合并后把 Team 移到 `Local.xcconfig`。
+
+## 使用
+
+- **Macs**：粘贴 Mac 导出的配对 JSON 添加；每台 Mac 一条 Keychain 记录（按证书指纹），同一时间只连一台。同一地址和端口重新配对会替换旧证书并保留名字。旧版的单条记录首次启动时迁移。
+- **Tabs**：顶部主机条显示名字、往返延迟和 View Only / Controlling；Take Control 接管整个 Mac 实例。tab 按 Mac 的窗口和侧栏分组，每行有按 Mac 分屏比例画的缩略图（绿框是手机聚焦的 pane）、标题、目录、pane 数和状态。旧 Host 不发 `tabs` 时按 `terminal.tab` 分组，缩略图按等宽列。
+- **tab 内**：一次只 watch 一个 pane，全屏显示；默认取 Mac 上该 tab 的焦点 pane，之后记住手机自己的选择（不改 Mac 的焦点）。点 chip、点小地图里的格子、在终端上左右滑切换；点小地图或下拉头部打开 pane 面板。切回看过的 pane 先显示上次的快照。控制时光标为实心块，只读为空心框。
+- **键盘工具条**：esc、ctrl、alt、tab、方向键、`~`、`|`、`/`、粘贴、收起键盘。ctrl/alt 只作用于下一个键。粘贴键是系统 `PasteButton`（不触发每次的"允许粘贴"提示），只能改颜色和形状，外观尽量贴近其他键。硬件键盘：方向键、Esc、Tab、Home/End/PageUp/PageDown/Delete 带 Shift/Alt/Ctrl 走 key command（按住会重复）；Ctrl/Alt 加字符键走 `pressesBegan`；Cmd 组合、普通输入和输入法组字留给系统。Option 一律当 Alt 发送，依赖 Option 输入特殊字符的键盘布局会受影响。
+- **Settings › Fonts from Your Mac**：Off / Icons Only（Mac 的 symbols 字体挂到 Menlo 的 cascade list）/ Match Mac Font（Mac 的主样式作终端字体，字号不变，格子尺寸变化后重新上报尺寸）。只下载所选模式需要的一个文件；粗体、斜体用描边和斜切合成。字体按 SHA-256 存在 Application Support/Fonts（不进备份），每次只有一个块请求，整体校验 SHA-256，不过就删除。断线保留 `.part`，下次从已有长度续传；取消会删除 `.part`。首次在画面里遇到画不出的图标、Mac 又提供 symbols 字体时，底部提示一次 "Download Icons from Your Mac"。
+
 ## 手动真机验收
 
-1. 在 Xcode 给 Kelp target 选择自己的签名 Team，安装到 iPhone。
-2. 在 Mac 上显式启动 Kelp 直连共享，安全地转交该次启动导出的配对 JSON。它包含控制凭据，不贴到日志或公开文档。
-3. iPhone 的 Pair with a Mac 中粘贴配对内容，Save and Connect。凭据保存在仅当前设备可用的 Keychain，输入区随后清空。
-4. 点一次 Take Control 接管整个 Kelp；切换终端时控制权保留。点击终端画布唤起键盘，输入英文、中文 IME、Enter、箭头、Ctrl-C 和短粘贴（包括系统菜单 Paste 与硬件键盘 Cmd-V）。组字时应能看见未提交的文字。
-5. 旋转手机，确认当前显示的终端按手机尺寸更新；未显示的 pane 保持原尺寸。Mac 上只有统一控制提示，任一窗口 Take Back Control 都收回整个实例。
-6. 手机切后台，确认连接断开；回前台必须显式连接/接管，不重放未确认输入。
-7. 修改配对指纹，确认不能连接。关闭 Mac 共享后，旧配对凭据失效。
+先在 Mac 上用带 tab 结构与字体扩展的 Kelp 开启共享并导出配对 JSON（含控制凭据，不贴进日志）。
 
-本版一屏显示一个当前终端，以手机本地选择条切换；不镜像 Mac 的 pane 布局。接管不依赖当前选择，关闭当前pane也不会释放实例控制权；新建pane继承同一权限。字形起点与宽度以 Host 为准，客户端不重新推断 Unicode 列宽。首版不显示图片，不提供远程历史滚动/选择/搜索。
+**Macs**
+1. 添加两台 Mac（或同一台 Mac 两次不同端口），列表都在；连接第二台时第一台断开。改名、删除生效，重启 App 后仍在。
+2. 从旧版本升级安装：旧的那台 Mac 仍在列表里。
+
+**Tabs 列表**
+3. 分组与 Mac 侧栏一致；多窗口时每组标题带 Window 编号。缩略图比例与 Mac 分屏一致，绿框跟随手机上次聚焦的 pane。
+4. agent 状态（Needs Input / Running / Done / Error）与 Mac tab 条一致；主机条显示延迟和 View Only。
+5. Take Control 后主机条显示 Controlling；从 Controlling 菜单 Release Control。Mac 上 Take Back Control 后变回 View Only。
+
+**tab 内**
+6. 头部和状态栏是终端背景色，没有黑色条；标题下显示目录和 "Pane i of n"。
+7. chip、小地图、左右滑切换 pane，不出现空白帧；下拉头部或点小地图打开面板，面板显示标题和目录。
+8. 控制时光标为实心块且字符反色；只读为空心框。powerline 状态行没有问号方块和细缝。
+9. 键盘工具条：键帽一致；ctrl 后按 c 发 Ctrl-C，再按 c 是普通字符；alt+b 在 shell 里按词后退；方向键盘、`~|/`、粘贴（含多行、bracketed paste）、收起键盘。中文输入法组字正常。
+10. 硬件键盘：Ctrl-C、Ctrl-R、Alt-B/F、Shift-Tab、Shift/Alt+方向键、按住方向键重复；Cmd-V 粘贴。
+11. 旋转与键盘显隐后尺寸正确；切后台断开，回前台需显式连接。
+
+**字体**
+12. Off 状态下打开有 Nerd 图标的 pane，底部出现一次 "Download Icons from Your Mac"（约 21 MB）；Not Now 后不再出现。
+13. Icons Only：下载进度、取消、删除缓存；下载中断网后 Resume 从断点继续；完成后图标正确、格子尺寸不变。
+14. Match Mac Font：终端字体变为 Mac 字体，Mac 上收到新的尺寸；粗体、斜体可辨认，不下载其他样式。
 
 ## 实例控制版本升级
 
@@ -50,7 +77,11 @@ swift run kelp-probe /private/path/pairing.json
 swift run kelp-probe /private/path/pairing.json --input UNIQUE_MARKER
 ```
 
-第一条只验证认证、目录和首帧；第二条会明确接管并把 marker 输入第一个可用终端，只应对专门的测试 shell 运行。输出只有结果和输入到状态回显耗时，不打印 token、证书或终端内容。单次耗时不是性能结论。
+```sh
+swift run kelp-probe /private/path/pairing.json --font
+```
+
+第一条只验证认证、目录和首帧；第二条会明确接管并把 marker 输入第一个可用终端，只应对专门的测试 shell 运行。`--font` 取 catalog 里第一个 roles 含 `symbols` 的字体，按块下载到临时目录、校验 SHA-256 后删除，输出 `bytes`、`chunks`、`download_ms`，不需要控制权。输出只有结果和耗时，不打印 token、证书、字体内容或终端内容。单次耗时不是性能结论。
 
 ## 首版v1验证记录（2026-10-27）
 

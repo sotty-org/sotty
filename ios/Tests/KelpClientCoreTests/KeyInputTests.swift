@@ -40,6 +40,8 @@ final class KeyInputTests: XCTestCase {
         XCTAssertNil(HardwareKeyMap.map(usage: 0x04, ignoringModifiers: "a", modifiers: [], composing: false))
         XCTAssertNil(HardwareKeyMap.map(usage: 0x04, ignoringModifiers: "a", modifiers: [.shift], composing: false))
         XCTAssertNil(HardwareKeyMap.map(usage: 0x19, ignoringModifiers: "v", modifiers: [.super], composing: false), "Cmd-V goes to paste")
+        XCTAssertNil(HardwareKeyMap.map(usage: 0x06, ignoringModifiers: "c", modifiers: [.super, .control], composing: false), "any Command shortcut stays with the system")
+        XCTAssertNil(HardwareKeyMap.map(usage: 0x52, ignoringModifiers: "", modifiers: [.super], composing: false))
         XCTAssertNil(HardwareKeyMap.map(usage: 0x52, ignoringModifiers: "", modifiers: [], composing: true), "arrows move within the IME candidate list")
         XCTAssertNil(HardwareKeyMap.map(usage: 0x28, ignoringModifiers: "\r", modifiers: [], composing: false))
         XCTAssertNil(HardwareKeyMap.map(usage: 0x2a, ignoringModifiers: "", modifiers: [], composing: false))
