@@ -11,6 +11,12 @@ import XCTest
 @MainActor
 final class Recorder: TerminalInput {
     var keys: [KeyFields] = []
+    var equivalents: [KeyFields] = []
+    var takesEquivalent = false
+    func performKeyEquivalent(_ key: KeyFields) -> Bool {
+        equivalents.append(key)
+        return takesEquivalent
+    }
     var buttons: [(press: Bool, button: UInt8, point: CGPoint, clicks: UInt8)] = []
     var moves: [CGPoint] = []
     var resizes: [(size: CGSize, scale: CGFloat)] = []
@@ -162,6 +168,49 @@ final class TerminalViewTests: XCTestCase {
             recorder.keys.map(\.action),
             [KELP_ACTION_PRESS, KELP_ACTION_RELEASE, KELP_ACTION_PRESS].map { UInt8($0.rawValue) })
         XCTAssertEqual(recorder.keys.map(\.text), ["a", "a", "\r"])
+    }
+
+    func testCommandBindingsReachTheCoreBeforeTheInputMethod() {
+        var interpreted = 0
+        view.interpret = { _ in interpreted += 1 }
+        recorder.takesEquivalent = true
+        XCTAssertTrue(view.performKeyEquivalent(with: key(.keyDown, 0x0B, "b", flags: [.command, .shift])))
+        XCTAssertEqual(recorder.equivalents.count, 1)
+        XCTAssertEqual(recorder.equivalents.first?.mods, UInt32(KELP_MOD_SUPER | KELP_MOD_SHIFT))
+        XCTAssertTrue(recorder.keys.isEmpty)
+        XCTAssertEqual(interpreted, 0)
+        XCTAssertEqual(recorder.began, 0, "a rejected equivalent must not reset composition state")
+
+        recorder.takesEquivalent = false
+        XCTAssertFalse(view.performKeyEquivalent(with: key(.keyDown, 0x0B, "b", flags: .command)))
+        XCTAssertEqual(recorder.equivalents.count, 2)
+        XCTAssertTrue(recorder.keys.isEmpty, "an unbound equivalent is not sent to the PTY here")
+    }
+
+    func testEquivalentsPreserveRepeatAndComposition() throws {
+        recorder.takesEquivalent = true
+        view.markedText = "ni"
+        let repeated = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "t",
+            charactersIgnoringModifiers: "t", isARepeat: true, keyCode: 0x11))
+        XCTAssertTrue(view.performKeyEquivalent(with: repeated))
+        XCTAssertEqual(recorder.equivalents.first?.action, UInt8(KELP_ACTION_REPEAT.rawValue))
+        XCTAssertEqual(recorder.equivalents.first?.composing, true)
+    }
+
+    func testEquivalentsDoNotStealNativeFieldInput() {
+        recorder.takesEquivalent = true
+        let field = NSTextField(frame: NSRect(x: 10, y: 10, width: 100, height: 24))
+        view.addSubview(field)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        XCTAssertTrue(window.firstResponder is NSText)
+        _ = view.performKeyEquivalent(with: key(.keyDown, 0x00, "a", flags: .command))
+        XCTAssertTrue(recorder.equivalents.isEmpty)
+        XCTAssertTrue(window.makeFirstResponder(view))
+        _ = view.performKeyEquivalent(with: key(.keyUp, 0x08, "c", flags: .command))
+        _ = view.performKeyEquivalent(with: key(.keyDown, 0x08, "c", flags: .control))
+        XCTAssertTrue(recorder.equivalents.isEmpty)
     }
 
     func testModifierKeysReachTheInput() {

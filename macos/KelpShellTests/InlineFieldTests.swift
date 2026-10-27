@@ -240,7 +240,7 @@ final class InlineFieldTests: XCTestCase {
     }
 
     func menu(_ items: String, commands: Commands) throws -> KelpMainMenu {
-        let json = #"{"app_name": "Kelp", "app_items": [], "quit": {"id": 99}, "menus": [{"title": "Edit", "role": "normal", "items": \#(items)}]}"#
+        let json = #"{"app_name": "Kelp", "native_edit_commands": {"copy": 5, "paste": 7, "select_all": 6}, "app_items": [], "quit": {"id": 99}, "menus": [{"title": "Edit", "role": "normal", "items": \#(items)}]}"#
         return MenuBar.make(try XCTUnwrap(MenuBarSpec(json: Data(json.utf8))), commands: commands)
     }
 
@@ -342,6 +342,33 @@ final class InlineFieldTests: XCTestCase {
             menu.items.compactMap(\.submenu).first { $0.title == "Edit" }?.item(withTag: 7))
         XCTAssertEqual(MenuKeys.textEditingAction(for: paste), #selector(NSText.paste(_:)))
         XCTAssertTrue(MenuKeys.editingResponder() === field?.currentEditor())
+    }
+
+    /// 菜单按命令身份编辑原生输入框，快捷键重绑不改变 Copy / Paste 的含义。
+    func testRemappedEditCommandsKeepTheirNativeActions() throws {
+        let commands = Commands()
+        let menu = try menu(
+            #"""
+            [{"kind": "command", "id": 5, "title": "Copy", "shortcut": {"key": "b", "shift": false, "option": false, "control": false}},
+             {"kind": "command", "id": 6, "title": "Select All", "shortcut": null},
+             {"kind": "command", "id": 7, "title": "Paste", "shortcut": {"key": "a", "shift": false, "option": false, "control": false}},
+             {"kind": "command", "id": 8, "title": "New Tab", "shortcut": {"key": "c", "shift": false, "option": false, "control": false}}]
+            """#, commands: commands)
+        let edit = try start("zsh")
+        let saved = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { [unowned self] in window }
+        defer { MenuKeys.keyWindow = saved }
+        let section = try XCTUnwrap(menu.items.compactMap(\.submenu).first { $0.title == "Edit" })
+        XCTAssertEqual(MenuKeys.textEditingAction(for: try XCTUnwrap(section.item(withTag: 5))), #selector(NSText.copy(_:)))
+        XCTAssertEqual(MenuKeys.textEditingAction(for: try XCTUnwrap(section.item(withTag: 7))), #selector(NSText.paste(_:)))
+        XCTAssertNil(MenuKeys.textEditingAction(for: try XCTUnwrap(section.item(withTag: 8))))
+        let editor = try XCTUnwrap(field?.currentEditor() as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 1, length: 0))
+        // ⌘A 仍然全选，不能因终端 Paste 被改为 ⌘A 就向输入框粘贴。
+        XCTAssertTrue(try menuKey(menu, "a", 0, .command))
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 3))
+        XCTAssertTrue(commands.fired.isEmpty)
+        edit.commit()
     }
 
     /// 编辑时只带 ⌘ 的 A 发 selectAll: 给输入框，不交给 Rust。⌘C 这些同样改路，只核对选的方法

@@ -84,6 +84,66 @@ final class SettingsTests: XCTestCase {
         model.state.pages.flatMap(\.sections).flatMap(\.items).first { $0.key == key }?.value
     }
 
+    /// SHORTCUTS_CHANGED 只刷新已打开的 Settings，不新建窗口、不改变焦点或选中的页。
+    func testShortcutChangesRefreshWithoutOpeningOrFocusingSettings() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        var installed = 0
+        runtime.applyMenuShortcuts = { _ in installed += 1 }
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SHORTCUTS_CHANGED.rawValue
+        XCTAssertTrue(runtime.handle(appEffect: effect))
+        XCTAssertEqual(installed, 1)
+        XCTAssertNil(runtime.settings.window)
+        XCTAssertNil(runtime.settings.model)
+
+        runtime.settings.open()
+        let window = try XCTUnwrap(runtime.settings.window)
+        let model = try XCTUnwrap(runtime.settings.model)
+        model.page = "controls"
+        model.query = "Copy"
+        let focus = window.firstResponder
+        try FileManager.default.createDirectory(at: configFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "[font]\nsize = 17\n".write(to: configFile, atomically: true, encoding: .utf8)
+        XCTAssertTrue(runtime.handle(appEffect: effect))
+        XCTAssertEqual(installed, 2)
+        XCTAssertEqual(value(model, "font.size"), .number(17))
+        XCTAssertEqual(model.page, "controls")
+        XCTAssertEqual(model.query, "Copy")
+        XCTAssertTrue(runtime.settings.window === window)
+        XCTAssertTrue(window.firstResponder === focus)
+        XCTAssertFalse(window.isVisible)
+
+        window.close()
+        XCTAssertFalse(runtime.settings.isOpen)
+        try "[font]\nsize = 19\n".write(to: configFile, atomically: true, encoding: .utf8)
+        XCTAssertTrue(runtime.handle(appEffect: effect))
+        XCTAssertFalse(runtime.settings.isOpen)
+        XCTAssertEqual(value(model, "font.size"), .number(17), "closed settings are not refreshed")
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// 备用 Command 组合直接由有效快照处理，不依赖菜单展示的第一个组合。
+    func testAlternateShortcutOpensSettingsThroughTheCore() throws {
+        try FileManager.default.createDirectory(at: configFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "[shortcuts]\nopen_settings = ['cmd+,', 'cmd+ctrl+o']\n".write(to: configFile, atomically: true, encoding: .utf8)
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        XCTAssertTrue(controller.window.makeFirstResponder(controller.view))
+        var interpreted = 0
+        controller.view.interpret = { _ in interpreted += 1 }
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .control], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, characters: "o",
+            charactersIgnoringModifiers: "o", isARepeat: false, keyCode: 0x1F))
+        XCTAssertTrue(controller.view.performKeyEquivalent(with: event))
+        XCTAssertTrue(runtime.settings.isOpen)
+        XCTAssertEqual(interpreted, 0)
+        XCTAssertFalse(controller.window.isVisible)
+        XCTAssertFalse(try XCTUnwrap(runtime.settings.window).isVisible)
+    }
+
     /// "Open Settings File" 经 OPEN_TEXT_EDITOR 交给文本编辑器；编辑器打不开时，Rust 在终端窗口上
     /// 弹提示，正文是外壳给的原因。
     func testAFailedEditorShowsANotice() throws {

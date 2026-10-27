@@ -34,6 +34,11 @@ final class Runtime {
     /// 把窗口带到前面、成为 key：NEW_WINDOW 开的窗口建好、摆好以后，pane 从别的窗口拖进来以后
     /// （焦点跟着 pane 走）。测试换成记录调用的闭包：自动测试不弹真窗口。
     var present: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }
+    /// 只更新现有菜单的快捷键，不重建系统菜单、不改变焦点。测试换掉，不操作进程主菜单。
+    var applyMenuShortcuts: @MainActor (MenuBarSpec) -> Void = { spec in
+        guard let menu = NSApp.mainMenu as? KelpMainMenu else { return }
+        MenuBar.updateShortcuts(spec, in: menu)
+    }
     /// ACTIVATE、REQUEST_ATTENTION、OPEN_TEXT_EDITOR：抢焦点、跳 Dock 图标、打开别的 app。测试换掉
     /// （silenceForTests）。
     var activate: @MainActor () -> Void = { NSApp.activate() }
@@ -356,6 +361,9 @@ final class Runtime {
             settingsFailed(Clipboard.string(effect.data.string))
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
+        case KELP_EFFECT_SHORTCUTS_CHANGED:
+            if let spec = menuSpec() { applyMenuShortcuts(spec) }
+            settings.refreshIfOpen()
         case KELP_EFFECT_NEW_WINDOW:
             // 不在派发途中建：派发中调回 kelp_window_new 时外观效果要等它返回以后才发（kelp.h）。
             let seed = effect.data.id
