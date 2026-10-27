@@ -1580,6 +1580,11 @@ mod fixture {
         );
         let event = json!({ "action": "set", "key": "font.size", "value": 900 });
         problems.handle(&event.to_string(), SystemTime::UNIX_EPOCH);
+        // 录制结果也覆盖 Swift 的可选字段解码，不写入配置。
+        problems.record_shortcut(
+            "fixture-record",
+            crate::shortcuts::Stroke::parse("cmd+shift+t").map_err(str::to_owned),
+        );
         let problems = problems.view();
         // 语法错误。
         let broken = window(&home("c"), Some("[font\n")).view();

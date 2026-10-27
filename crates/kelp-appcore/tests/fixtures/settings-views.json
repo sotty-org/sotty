@@ -2059,7 +2059,16 @@
         "unbind": "Unassign All Shortcuts"
       },
       "problem": null,
-      "result": null,
+      "result": {
+        "binding": {
+          "display": "⇧⌘T",
+          "value": "shift+cmd+t"
+        },
+        "can_replace": false,
+        "message": "",
+        "request_id": "fixture-record",
+        "status": "recorded"
+      },
       "revision": 1
     }
   },
