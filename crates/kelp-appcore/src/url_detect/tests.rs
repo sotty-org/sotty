@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use kelp_core::{ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TerminalCore};
+use kelp_core::{
+    ClipboardPolicy, GridSize, Identity, Palette, TermConfig, TerminalCore, ViewportScroll,
+};
 
 use super::*;
 
@@ -310,6 +312,53 @@ fn a_link_keeps_its_id_while_other_rows_of_its_group_change() {
     // 改的是同一条逻辑行（软换行）的第二行。
     s.feed("\x1b[2;5HZZ");
     assert_eq!(s.cache.at(ViewPoint { row: 0, col: 2 }).unwrap().id, id);
+}
+
+#[test]
+fn a_link_keeps_its_id_across_full_rewrites_while_viewing_history() {
+    let mut s = Screen::new(30, 4);
+    s.feed("https://a.b/c\r\n1\r\n2\r\n3\r\n4\r\n5");
+    s.term.scroll_viewport(ViewportScroll::Lines(2));
+    s.feed("");
+    let at = ViewPoint { row: 0, col: 2 };
+    let id = s.cache.at(at).unwrap().id;
+    // 回看历史时视口钉在原来的行上，新的输出不改看得见的内容，kelp-vt 照样报 full。
+    s.term.advance(b"\r\n6", Instant::now());
+    s.term.snapshot(&mut s.snap);
+    assert!(s.snap.damage.full);
+    assert!(!s.cache.update(&s.snap, true));
+    s.snap.damage.clear();
+    assert_eq!(s.cache.at(at).unwrap().id, id);
+}
+
+#[test]
+fn same_place_different_text_is_a_new_link() {
+    let mut s = Screen::new(30, 3);
+    s.feed("https://a.b/c");
+    let at = ViewPoint { row: 0, col: 2 };
+    let id = s.cache.at(at).unwrap().id;
+    s.feed("\x1b[1;13Hd");
+    assert_ne!(s.cache.at(at).unwrap().id, id);
+}
+
+#[test]
+fn link_at_carries_the_text_and_debug_hides_it() {
+    let mut s = Screen::new(20, 3);
+    s.feed("go https://example.com/abcdefghijklmnop");
+    let link = s
+        .cache
+        .link_at(&s.snap, ViewPoint { row: 1, col: 3 })
+        .unwrap();
+    assert_eq!(&*link.target, "https://example.com/abcdefghijklmnop");
+    assert_eq!(link.kind, LinkKind::Url);
+    let debug = format!("{link:?}");
+    assert!(!debug.contains("example"), "{debug}");
+    assert!(debug.contains("target_bytes: 36"), "{debug}");
+    assert!(
+        s.cache
+            .link_at(&s.snap, ViewPoint { row: 0, col: 0 })
+            .is_none()
+    );
 }
 
 #[test]

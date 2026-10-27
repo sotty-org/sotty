@@ -1744,6 +1744,7 @@ impl Frame<'_> {
                 generation: r.generation,
                 min_contrast: r.cfg.minimum_contrast,
                 bold_is_bright: r.cfg.bold_is_bright,
+                link: r.cfg.theme.terminal.link,
             };
             stats = pane.update(snap, &mut build);
             snap.damage.clear();

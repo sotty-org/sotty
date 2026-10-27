@@ -20,7 +20,7 @@ pub use font::installed_font_families;
 pub use font::{CellMetrics, FontConfig};
 pub use glyph::{GlyphConfig, Waker};
 pub use gpu::{GpuContext, GpuErrorPolicy};
-pub use grid::{FindSpan, PaneStats, PaneView, Preedit};
+pub use grid::{FindSpan, PaneStats, PaneView, Preedit, UrlSpan};
 pub use image::{ImageConfig, ImageStats};
 pub use opacity::quantize_opacity;
 

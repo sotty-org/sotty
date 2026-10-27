@@ -18,9 +18,11 @@ use crate::glyph::{Glyphs, Lookup};
 use crate::sprite::Special;
 
 mod find;
+mod links;
 mod preedit;
 
 pub use find::FindSpan;
+pub use links::UrlSpan;
 pub use preedit::Preedit;
 
 #[repr(C)]
@@ -201,8 +203,10 @@ impl<'a> CellColors<'a> {
         }
     }
 
-    /// 格子本身的前景和背景：粗体提亮、反显、Dim 在这里处理，选区和光标由调用方再覆盖
-    fn cell(&self, cell: &Cell) -> Resolved {
+    /// 格子本身的前景和背景：粗体提亮、反显、Dim 在这里处理，选区和光标由调用方再覆盖。
+    /// 格子落在认出来的链接里时传链接色：程序没设前景色、也没反显的格子用它，当主题色看待（照常受
+    /// minimum_contrast 调整、Dim 照常混色）
+    fn cell(&self, cell: &Cell, link: Option<Rgb>) -> Resolved {
         let mut fg_color = cell.fg;
         if self.bold_is_bright
             && cell.flags.contains(CellFlags::BOLD)
@@ -218,6 +222,11 @@ impl<'a> CellColors<'a> {
         };
         if cell.flags.contains(CellFlags::INVERSE) {
             c.swap();
+        } else if let Some(link) = link
+            && cell.fg.is_default()
+        {
+            c.fg = link;
+            c.fg_named = true;
         }
         if cell.flags.contains(CellFlags::DIM) {
             c.fg = mix(c.fg, c.bg, 2, 1);
@@ -373,6 +382,17 @@ pub struct PaneView {
     /// app 设置的悬停超链接，和上次画出来的那个
     hovered: Option<HyperlinkId>,
     hovered_drawn: Option<HyperlinkId>,
+    /// app 设的认出来的链接（`set_url_spans`）：代际、最新的一份，和下一次 update 要不要重新分到各行
+    url_generation: u64,
+    url_spans: Vec<UrlSpan>,
+    url_changed: bool,
+    /// 每行画进实例里的链接段，跟着行环转
+    url_rows: Vec<Vec<links::RowLink>>,
+    /// app 设的悬停的认出来的链接，和上次画出来的那个
+    hovered_url: Option<u32>,
+    hovered_url_drawn: Option<u32>,
+    /// 上次建行用的链接色（`BuildCtx::link`），变了整屏重建
+    link_drawn: Rgb,
     /// app 的光标闪烁处在"灭"相位
     blink_off: bool,
     /// 分屏时不是活动 pane（`set_focused(false)`）。默认 false，只有一个 pane 时不用管
@@ -436,6 +456,8 @@ pub(crate) struct BuildCtx<'a, B: FontBackend> {
     /// 见 `RenderConfig::minimum_contrast`
     pub min_contrast: f32,
     pub bold_is_bright: bool,
+    /// 认出来的链接的颜色（`TerminalColors::link`）
+    pub link: Rgb,
 }
 
 impl PaneView {
@@ -455,6 +477,10 @@ impl PaneView {
             // 留下：app 设了就不再重复设的。悬停的链接只在变了时设，预编辑只在输入法有变化时设
             // （留着的预编辑要在新的实例里重画）。
             hovered: old.hovered,
+            // 留下：认出来的链接只在变了时设，要在新的实例里重画。
+            url_generation: old.url_generation,
+            url_spans: old.url_spans,
+            hovered_url: old.hovered_url,
             preedit_changed: old.preedit.is_some(),
             preedit: old.preedit,
             // 留下：查找高亮只在变了时设，要在新的缓冲里重画。
@@ -487,6 +513,11 @@ impl PaneView {
             cursor: None,
             selection: None,
             hovered_drawn: None,
+            // 清掉：`cols` 是 0，第一次 update 走 `resize`，在那里重新分到各行。
+            url_changed: false,
+            url_rows: Vec::new(),
+            hovered_url_drawn: None,
+            link_drawn: Rgb::default(),
             text_blink_drawn: false,
             blink_rows: Vec::new(),
             preedit_row: None,
@@ -527,6 +558,8 @@ impl PaneView {
         self.dirty = vec![true; rows];
         self.pending = vec![false; rows];
         self.blink_rows = vec![false; rows];
+        self.url_rows = vec![Vec::new(); rows];
+        self.url_changed = true;
         self.row_pages = vec![0; rows];
         self.deco_gpu = vec![[false; 2]; rows];
         self.deco_new = vec![[false; 2]; rows];
@@ -597,6 +630,7 @@ impl PaneView {
         self.dirty.rotate_left(k);
         self.pending.rotate_left(k);
         self.blink_rows.rotate_left(k);
+        self.url_rows.rotate_left(k);
         self.deco_gpu.rotate_left(k);
         self.deco_new.rotate_left(k);
         self.row_pages.rotate_left(k);
@@ -632,7 +666,9 @@ impl PaneView {
         let mut full = ctx.glyphs.atlas_epoch() != self.atlas_epoch
             || ctx.generation != self.generation
             || ctx.origin != self.origin
+            || ctx.link != self.link_drawn
             || snap.damage.full;
+        self.link_drawn = ctx.link;
         if cols != self.cols || rows != self.rows || self.instances.is_empty() {
             self.resize(cols, rows);
             full = true;
@@ -728,6 +764,7 @@ impl PaneView {
             }
             self.hovered_drawn = self.hovered;
         }
+        self.absorb_links();
         if ctx.glyphs.ready_seq() != self.ready_seq {
             for (d, p) in self.dirty.iter_mut().zip(&self.pending) {
                 *d |= *p;
@@ -834,6 +871,13 @@ impl PaneView {
         let under_row = &mut under_seg[base..base + cols];
         // block 光标只可能在这一行。行判断只是提前剪枝：`covers` 自己也判断行，去掉它结果不变，只是每格多算一次
         let cursor_here = cursor.block() && cursor.cursor.point.row as usize == r;
+        // 有预编辑的那一行（`build_any_row`）盖住的格子不是原来的文字，不画认出来的链接
+        let composed = self.preedit.is_some() && r == cursor.cursor.point.row as usize;
+        let row_links: &[links::RowLink] = match self.url_rows.get(r) {
+            Some(l) if !composed => l,
+            _ => &[],
+        };
+        let mut li = 0;
         for (c, ((cell, bg_out), fg_out)) in row
             .cells
             .iter()
@@ -842,7 +886,11 @@ impl PaneView {
             .enumerate()
         {
             let x = ctx.origin[0] + c as f32 * cw;
-            let mut colors = theme.cell(cell);
+            while row_links.get(li).is_some_and(|l| (l.1 as usize) < c) {
+                li += 1;
+            }
+            let link = row_links.get(li).filter(|l| l.0 as usize <= c);
+            let mut colors = theme.cell(cell, link.map(|_| ctx.link));
             let is_selected = selected(sel, r as u16, c as u16);
             if is_selected {
                 match theme.palette.selection_bg {
@@ -935,8 +983,9 @@ impl PaneView {
             };
 
             let extra = row.extra(cell);
-            let hovered =
-                self.hovered.is_some() && extra.is_some_and(|e| e.hyperlink == self.hovered);
+            let hovered = (self.hovered.is_some()
+                && extra.is_some_and(|e| e.hyperlink == self.hovered))
+                || link.is_some_and(|l| Some(l.2) == self.hovered_url);
             let underline = cell.flags.underline();
             let want_under = (underline != UnderlineStyle::None || hovered)
                 && !cell.flags.contains(CellFlags::HIDDEN);
@@ -1458,14 +1507,14 @@ mod tests {
             ..Cell::BLANK
         };
         let pair = |c: Resolved| (c.fg, c.bg);
-        assert_eq!(pair(t.cell(&cell)), (p.indexed[1], p.bg));
+        assert_eq!(pair(t.cell(&cell, None)), (p.indexed[1], p.bg));
         cell.flags = CellFlags::INVERSE;
-        assert_eq!(pair(t.cell(&cell)), (p.bg, p.indexed[1]));
+        assert_eq!(pair(t.cell(&cell, None)), (p.bg, p.indexed[1]));
         cell.flags = CellFlags::DIM;
-        let fg = t.cell(&cell).fg;
+        let fg = t.cell(&cell, None).fg;
         assert!(fg.r < p.indexed[1].r);
         let rev = CellColors::new(&p, true, 1.0, false);
-        assert_eq!(pair(rev.cell(&Cell::BLANK)), (p.bg, p.fg));
+        assert_eq!(pair(rev.cell(&Cell::BLANK, None)), (p.bg, p.fg));
     }
 
     /// Nerd Font 图标占几格（Ghostty `constraintWidth` 的规则）

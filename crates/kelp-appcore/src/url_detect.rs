@@ -32,6 +32,30 @@ pub struct LinkSpan {
     pub end_col: u16,
     pub id: u32,
     pub kind: LinkKind,
+    /// 整个链接的文字的散列：重算以后位置、种类、文字都没变才沿用原来的 id
+    pub hash: u64,
+}
+
+/// 指针下认出来的链接，给悬停、状态栏、菜单和打开用（`pane::HoveredLink::Detected`）
+#[derive(Clone, PartialEq, Eq)]
+pub struct DetectedLink {
+    /// [`LinkSpan::id`]：渲染端按它画悬停的下划线，悬停换没换也比它
+    pub id: u32,
+    pub kind: LinkKind,
+    /// 网址，或者路径的原文（`~/`、`\ ` 不展开，打开时由 [`path_for_open`] 处理）
+    pub target: std::sync::Arc<str>,
+}
+
+/// 路径和网址可能带用户名、项目名，Debug 不打原文，只打长度
+impl std::fmt::Debug for DetectedLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { id, kind, target } = self;
+        f.debug_struct("DetectedLink")
+            .field("id", id)
+            .field("kind", kind)
+            .field("target_bytes", &target.len())
+            .finish()
+    }
 }
 
 /// 第 1 阶段认的路径扩展名（§8 P1）：图片、PDF、网页。⌘点击交给系统默认的 app。
@@ -231,6 +255,13 @@ pub fn path_for_open(text: &str, home: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
 fn blank(cell: &Cell) -> bool {
     (cell.ch == ' ' || cell.ch == '\0') && cell.extra == 0
 }
@@ -364,11 +395,16 @@ impl LinkCache {
         let mut dirty = vec![false; n];
         if d.full || self.rows.len() != n || paths != self.paths {
             self.paths = paths;
-            let had = self.rows.iter().any(|r| !r.is_empty());
-            self.rows.clear();
-            self.rows.resize_with(n, Vec::new);
-            self.joined.clear();
-            self.joined.resize(n, false);
+            // 回看历史时 kelp-vt 每次都报 full：旧的留着给 `reuse_id` 比，悬停的 id 才不会每帧都换。
+            // 行数变了的旧结果对不上，扔掉。
+            let mut had = false;
+            if self.rows.len() != n {
+                had = self.rows.iter().any(|r| !r.is_empty());
+                self.rows.clear();
+                self.rows.resize_with(n, Vec::new);
+                self.joined.clear();
+                self.joined.resize(n, false);
+            }
             dirty.fill(true);
             return self.rescan_dirty(snap, &dirty) || had;
         }
@@ -457,9 +493,11 @@ impl LinkCache {
         for f in &found {
             pieces.clear();
             unit.pieces(f.start, f.end, |row, s, e| pieces.push((row, s, e)));
-            // 位置和种类都没变的链接留着原来的 id：悬停记的是 id，同一组里别的行变了不该让它闪掉。
+            let hash = text_hash(&unit.text[f.start..f.end]);
+            // 位置、种类、文字都没变的链接留着原来的 id：悬停记的是 id，同一组里别的行变了、整屏重写了
+            // 都不该让它闪掉。
             let id = self
-                .reuse_id(old, old_base, f.kind, &pieces)
+                .reuse_id(old, old_base, f.kind, hash, &pieces)
                 .unwrap_or_else(|| {
                     let id = self.next_id.max(1);
                     self.next_id = id.wrapping_add(1);
@@ -472,6 +510,7 @@ impl LinkCache {
                     end_col,
                     id,
                     kind: f.kind,
+                    hash,
                 });
             }
         }
@@ -484,13 +523,14 @@ impl LinkCache {
         old: &[Vec<LinkSpan>],
         base: usize,
         kind: LinkKind,
+        hash: u64,
         pieces: &[(u16, u16, u16)],
     ) -> Option<u32> {
         let &(row, s, _) = pieces.first()?;
         let first = old
             .get(row as usize - base)?
             .iter()
-            .find(|o| o.start_col == s && o.kind == kind)?;
+            .find(|o| o.start_col == s && o.kind == kind && o.hash == hash)?;
         let same = old
             .iter()
             .flatten()
@@ -507,6 +547,16 @@ impl LinkCache {
             .iter()
             .find(|s| (s.start_col..=s.end_col).contains(&point.col))
             .copied()
+    }
+
+    /// 这一格上认出来的链接，带上它的文字。
+    pub fn link_at(&self, snap: &RenderSnapshot, point: ViewPoint) -> Option<DetectedLink> {
+        let span = self.at(point)?;
+        Some(DetectedLink {
+            id: span.id,
+            kind: span.kind,
+            target: self.text(snap, span.id)?.into(),
+        })
     }
 
     /// 全部的段，按行排好。

@@ -35,6 +35,9 @@ pub struct TerminalColors {
     pub ansi: [Rgb; 16],
     /// 主题改过的 16–255 号色；其余用 xterm 的色立方和灰阶
     pub indexed: BTreeMap<u8, Rgb>,
+    /// 从普通文字里认出来的网址和路径的颜色（`link_foreground`），没写时用 4 号色。只用在默认前景色的
+    /// 格子上。不交给内核：OSC 4、10、11 改不到它
+    pub link: Rgb,
 }
 
 /// UI 图层的颜色。括号里是主题文件 `[ui]` 的键（docs/research/theming.md §10.2），
@@ -703,6 +706,48 @@ overlay_text = "#cdd6f4"
         );
         assert_eq!(t.palette().indexed[16], Rgb::new(0x12, 0x34, 0x56));
         assert_eq!(t.palette().indexed[17], Palette::xterm().indexed[17]);
+    }
+
+    #[test]
+    fn link_color_defaults_to_blue_and_follows_overrides() {
+        let src = minimal("#e5e5e5", "#000000", XTERM16);
+        let t = Theme::from_toml(&src, &none()).unwrap().0;
+        assert_eq!(t.terminal.link, t.terminal.ansi[4], "没写时用 4 号色");
+        let own = format!("{src}link_foreground = \"#123456\"\n");
+        let t = Theme::from_toml(&own, &none()).unwrap().0;
+        assert_eq!(t.terminal.link, Rgb::new(0x12, 0x34, 0x56));
+        // config 的 [colors] 能改链接色；只改了 4 号色时，没写链接色的主题跟着变
+        let table: toml::Table = "[terminal]\nlink_foreground = \"#abcdef\"\n"
+            .parse()
+            .unwrap();
+        let (o, problems) = ThemeOverrides::from_table(&table);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            Theme::from_toml(&own, &o).unwrap().0.terminal.link,
+            Rgb::new(0xab, 0xcd, 0xef)
+        );
+        let table: toml::Table = "[terminal]\npalette = { 4 = \"#5c8aff\" }\n"
+            .parse()
+            .unwrap();
+        let o = ThemeOverrides::from_table(&table).0;
+        assert_eq!(
+            Theme::from_toml(&src, &o).unwrap().0.terminal.link,
+            Rgb::new(0x5c, 0x8a, 0xff)
+        );
+    }
+
+    /// 自带的 Kelp 主题写了链接色（和 kelp-b1 定的）：对背景至少 4.5:1，和正文分得开
+    #[test]
+    fn kelp_link_colors_are_readable() {
+        for (t, link) in [
+            (Theme::dark(), Rgb::new(0x7f, 0x95, 0xff)),
+            (Theme::light(), Rgb::new(0x09, 0x69, 0xda)),
+        ] {
+            let t = t.terminal;
+            assert_eq!(t.link, link);
+            assert!(contrast(t.link, t.bg) >= 4.5);
+            assert!(contrast(t.link, t.fg) >= 2.0);
+        }
     }
 
     /// 失焦时文字和状态色画在 chrome_inactive 上，对它也要达标

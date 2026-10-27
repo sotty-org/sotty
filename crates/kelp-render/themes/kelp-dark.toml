@@ -8,6 +8,8 @@ foreground = "#e5e5e5"
 background = "#000000"
 palette = ["#000000", "#cd0000", "#00cd00", "#cdcd00", "#4466ff", "#cd00cd", "#00cdcd", "#e5e5e5",
            "#7f7f7f", "#ff0000", "#00ff00", "#ffff00", "#7f95ff", "#ff00ff", "#00ffff", "#ffffff"]
+# 认出来的网址和路径：12 号色，对背景 7.65:1（4 号只有 4.59:1）
+link_foreground = "#7f95ff"
 
 [ui]
 chrome_background = "#1c1c20"
