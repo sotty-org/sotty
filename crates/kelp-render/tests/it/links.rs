@@ -310,3 +310,23 @@ fn the_preedit_row_draws_no_links() {
     let (_, img) = draw(&mut r, &mut pane, &mut snap);
     assert_eq!(center(&r, &img, 9, 1), p.fg);
 }
+
+/// 有链接的行滚出视口、app 还没给新的一份：新露出的行不能带上滚出去那几行的链接
+#[test]
+fn rows_exposed_by_a_scroll_carry_no_old_links() {
+    let mut r = renderer();
+    let mut snap = base();
+    for r_ in 0..3 {
+        set_row(&mut snap, r_, &BLOCK.to_string().repeat(4));
+    }
+    let mut pane = PaneView::default();
+    pane.set_url_spans(1, &[span(0, 0, 3, 1), span(1, 0, 3, 2), span(2, 0, 3, 3)]);
+    draw(&mut r, &mut pane, &mut snap);
+    snap.scroll_rows(3);
+    for r_ in 7..10 {
+        set_row(&mut snap, r_, &BLOCK.to_string().repeat(4));
+    }
+    let (_, img) = draw(&mut r, &mut pane, &mut snap);
+    assert_eq!(center(&r, &img, 7, 1), snap.palette.fg);
+    assert_eq!(diff(&img, &reference(&mut r, &snap, &[], None)), 0);
+}

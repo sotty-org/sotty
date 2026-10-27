@@ -17,17 +17,17 @@ pub struct UrlSpan {
 pub(super) type RowLink = (u16, u16, u32);
 
 impl PaneView {
-    /// 设整份认出来的链接，按行排好。`generation` 和上次一样时什么都不做：app 只在认出来的链接变了时
-    /// 加一，平常的帧不用比。超出网格的行不画。
+    /// 设整份认出来的链接，按行、行里按列排好，同一行的段不重叠。`generation` 和上次一样时什么都不做：
+    /// app 只在认出来的链接变了时加一，平常的帧不用比。超出网格的行不画。
     ///
     /// 行号是这一帧快照里的：快照报了滚动时，app 那边的结果已经跟着转过。下一次 `update` 先吸收
     /// 滚动，再逐行和上次画的比，只重建列区间变了的行。
     pub fn set_url_spans(&mut self, generation: u64, spans: &[UrlSpan]) {
-        if generation == self.url_generation {
+        if Some(generation) == self.url_generation {
             return;
         }
-        debug_assert!(spans.is_sorted_by_key(|s| s.row));
-        self.url_generation = generation;
+        debug_assert!(spans.is_sorted_by_key(|s| (s.row, s.start_col)));
+        self.url_generation = Some(generation);
         self.url_spans.clear();
         self.url_spans.extend_from_slice(spans);
         self.url_changed = true;

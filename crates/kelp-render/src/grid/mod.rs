@@ -383,7 +383,7 @@ pub struct PaneView {
     hovered: Option<HyperlinkId>,
     hovered_drawn: Option<HyperlinkId>,
     /// app 设的认出来的链接（`set_url_spans`）：代际、最新的一份，和下一次 update 要不要重新分到各行
-    url_generation: u64,
+    url_generation: Option<u64>,
     url_spans: Vec<UrlSpan>,
     url_changed: bool,
     /// 每行画进实例里的链接段，跟着行环转
@@ -631,6 +631,15 @@ impl PaneView {
         self.pending.rotate_left(k);
         self.blink_rows.rotate_left(k);
         self.url_rows.rotate_left(k);
+        // 转进来的是新露出的行，留着的是滚出去那几行的链接，不能等 app 给新的一份才清
+        let exposed = if n > 0 {
+            self.rows - k..self.rows
+        } else {
+            0..(-n) as usize
+        };
+        for r in &mut self.url_rows[exposed] {
+            r.clear();
+        }
         self.deco_gpu.rotate_left(k);
         self.deco_new.rotate_left(k);
         self.row_pages.rotate_left(k);
