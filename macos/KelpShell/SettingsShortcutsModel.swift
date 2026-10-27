@@ -75,6 +75,7 @@ extension SettingsModel {
   }
 
   func removeShortcut(_ command: ShortcutCommand, at index: Int?) {
+    guard state.shortcuts?.editable == true else { return }
     editShortcut(command)
     guard shortcutDraft != nil else { return }
     shortcutDraft?.isCapturing = false
@@ -82,6 +83,7 @@ extension SettingsModel {
   }
 
   func restoreShortcut(_ command: ShortcutCommand) {
+    guard state.shortcuts?.editable == true else { return }
     editShortcut(command)
     shortcutDraft?.isCapturing = false
     shortcutDraft?.action = "shortcuts_restore"

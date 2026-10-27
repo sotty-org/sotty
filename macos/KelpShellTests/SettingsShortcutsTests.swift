@@ -193,6 +193,19 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertEqual(model.shortcutMessage, "invalid")
   }
 
+  func testStaleMenuActionsPreserveDraftAfterEditingBecomesUnavailable() throws {
+    model.removeShortcut(command, at: 0)
+    let draft = try XCTUnwrap(model.shortcutDraft)
+    XCTAssertEqual(draft.bindings.count, 1)
+    model.state.shortcuts?.editable = false
+    // 菜单打开后状态可能变化；旧菜单的索引不能用于已有的另一份候选。
+    model.removeShortcut(command, at: 1)
+    XCTAssertEqual(model.shortcutDraft, draft)
+    model.restoreShortcut(command)
+    XCTAssertEqual(model.shortcutDraft, draft)
+    XCTAssertTrue(events.isEmpty)
+  }
+
   func testRemovalDoesNotStartRecordingAndEscapeCancelsInlineDraft() {
     model.removeShortcut(command, at: 0)
     XCTAssertFalse(model.shortcutDraft!.isCapturing)
