@@ -514,6 +514,7 @@ esac
         live_resize_holds_the_grid_until_the_drag_ends(&env);
         menus_and_text_queries(&env);
         quit_from_the_menu_asks_once(&env);
+        restart_from_the_menu_asks_then_relaunches(&env);
         drops_paste_escaped_paths_and_text(&env);
         tabs_through_the_c_abi(&env);
         panes_move_into_tabs_through_the_c_abi(&env);
@@ -2168,6 +2169,53 @@ esac
         drop(layer);
     }
 
+    /// 菜单的 Restart Kelp（菜单 JSON 的 restart 键，没有快捷键）：和 Quit 一样有任务在跑先问，
+    /// 取消什么也不发；确认以后发 QUIT_RELAUNCH，不发 QUIT。之后 applicationShouldTerminate: 不再问。
+    fn restart_from_the_menu_asks_then_relaunches(env: &Env) {
+        env.set_mode("busy");
+        let (app, win, layer) = started(env, &env.args, 0x5C);
+        let spec: serde_json::Value =
+            serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
+                .unwrap();
+        assert!(spec["restart"]["shortcut"].is_null(), "{spec}");
+        let restart = spec["restart"]["id"].as_u64().unwrap() as u32;
+        assert_ne!(restart, spec["quit"]["id"].as_u64().unwrap() as u32);
+        let mut restart_dialog = quit_dialog();
+        restart_dialog["title"] = "Restart Kelp?".into();
+        restart_dialog["confirm"] = "Restart".into();
+
+        take_seen();
+        assert_eq!(
+            unsafe { kelp_app_command(app, restart, false, false) },
+            COMMAND_DONE
+        );
+        let (id, json) = wait_dialog(app);
+        assert_eq!(json, restart_dialog);
+        unsafe {
+            kelp_dialog_result(app, id, ANSWER_CANCEL);
+            kelp_app_tick(app, null_mut());
+        }
+        let seen = take_seen();
+        assert!(
+            seen.iter()
+                .all(|s| s.tag != EFFECT_QUIT && s.tag != EFFECT_QUIT_RELAUNCH),
+            "{seen:?}"
+        );
+
+        unsafe { kelp_window_command(win, restart, false) };
+        let (id, json) = wait_dialog(app);
+        assert_eq!(json, restart_dialog);
+        unsafe { kelp_dialog_result(app, id, ANSWER_CONFIRM) };
+        let seen = wait_for(app, EFFECT_QUIT_RELAUNCH);
+        assert!(seen.iter().all(|s| s.tag != EFFECT_QUIT), "{seen:?}");
+        assert_eq!(unsafe { kelp_app_should_terminate(app) }, TERMINATE_NOW);
+        unsafe {
+            kelp_window_free(win);
+            kelp_app_free(app);
+        }
+        drop(layer);
+    }
+
     /// 拖放（`include/kelp.h` 的 `kelp_window_drop_files`、`drop_text`）：拖进来的路径转义后
     /// 粘贴，shell 按它建出来的文件就是原来那个路径；拖进来的文字照粘贴处理。分屏时落点按 scale
     /// 换算后落进右边的 pane；坏的一批整批不粘，返回 false。
@@ -2260,7 +2308,8 @@ esac
     /// ABI 28：交接的函数在做完以前是存根（kelp.h）。accept 在这次调用里发 HANDOFF_ABANDONED，adopt
     /// 返回 false，其余什么也不做、不发 41–47；NULL 句柄什么也不做。kelp_app_set_installed_version 是
     /// 真的：下一次 tick 以后角落出现重启按钮（无障碍的 kind 5，help 跟着版本），SAME 和不认识的值让
-    /// 它消失；菜单 JSON 里还没有 restart 键。
+    /// 它消失。菜单 JSON 的 restart 键不看这个，一直都有（普通重启，见
+    /// `restart_from_the_menu_asks_then_relaunches`）。
     fn handoff_stubs_and_the_restart_corner(env: &Env) {
         unsafe {
             kelp_app_set_installed_version(null_mut(), c"1.2".as_ptr(), INSTALLED_NEW_VERSION);
@@ -2291,7 +2340,7 @@ esac
 
         let menu = take_string(unsafe { kelp_app_menu_spec(app) }).unwrap();
         let menu: serde_json::Value = serde_json::from_str(&menu).unwrap();
-        assert!(menu.get("restart").is_none(), "{menu}");
+        assert!(menu["restart"]["id"].is_u64(), "{menu}");
 
         let restart = || {
             let mut out = KelpString::NULL;

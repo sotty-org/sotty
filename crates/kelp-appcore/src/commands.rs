@@ -68,6 +68,8 @@ pub enum Action {
     /// 侧栏按什么分组（View 菜单的 Group Tabs 子菜单），全 app 一个。
     GroupTabs(GroupBy),
     Quit,
+    /// 退出再打开 Kelp（应用菜单的 Restart Kelp，和角落的重启按钮一样）。
+    Restart,
     /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→：给焦点 pane 发 shell 认得的按键（[`TextEdit::bytes`]），不进菜单。
     TextEdit(TextEdit),
 }
@@ -946,6 +948,8 @@ pub static COMMANDS: &[Command] = &[
         ),
     ),
     cmd(A::Quit, "quit", "Quit", None, &[ch("q", CMD)], &[]),
+    // 应用菜单里 Quit 上面那一项，由外壳按 MenuBarSpec::restart 加，标题拼成 "Restart Kelp"。
+    cmd(A::Restart, "restart", "Restart", None, &[], &[]),
     // macOS 的文字编辑键（[`TextEdit`]）。不进菜单：菜单项的 key equivalent 在设置窗口这类别的
     // 窗口里也会截走这些键。只绑单个修饰键，⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）
     // 这些多一个修饰键的不受影响。按住时跟着重复。
@@ -1065,6 +1069,7 @@ pub fn is_app(action: Action) -> bool {
             | Action::OpenSettings
             | Action::ReloadConfiguration
             | Action::Quit
+            | Action::Restart
             | Action::IncreaseFontSize
             | Action::DecreaseFontSize
             | Action::ResetFontSize
@@ -1239,6 +1244,10 @@ pub fn menu_bar() -> MenuBarSpec {
         .enumerate()
         .find(|(_, c)| c.action == A::Quit)
         .expect("command table has Quit");
+    let restart = COMMANDS
+        .iter()
+        .position(|c| c.action == A::Restart)
+        .expect("command table has Restart");
     let app_items = COMMANDS
         .iter()
         .enumerate()
@@ -1256,6 +1265,7 @@ pub fn menu_bar() -> MenuBarSpec {
             quit_id as CommandId,
             quit.mac.first().and_then(key_equivalent),
         ),
+        restart: restart as CommandId,
         menus,
     }
 }

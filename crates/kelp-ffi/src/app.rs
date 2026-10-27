@@ -649,7 +649,7 @@ impl App {
 
     fn emit(&self, effect: &Effect) {
         match effect {
-            Effect::App(AppEffect::Quit) => self.quitting.set(true),
+            Effect::App(AppEffect::Quit | AppEffect::QuitRelaunch) => self.quitting.set(true),
             // 先关上再交给 Swift：discardMarkedText 期间输入法同步回调进来的也挡住。
             Effect::Window(id, WindowEffect::ImeCancel) => self.close_ime(*id),
             _ => {}
@@ -819,6 +819,7 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
             (abi::EFFECT_REPLY_TERMINATE, d)
         }
         AppEffect::Quit => (abi::EFFECT_QUIT, none()),
+        AppEffect::QuitRelaunch => (abi::EFFECT_QUIT_RELAUNCH, none()),
         AppEffect::HandoffAbandoned => (abi::EFFECT_HANDOFF_ABANDONED, none()),
         AppEffect::NewWindow(seed) => {
             let mut d = none();

@@ -472,7 +472,7 @@ impl Session {
                 true
             }
             (A11yItem::Restart { .. }, A11yAction::Press) => {
-                self.restart_requested(win);
+                self.restart_requested(Some(win));
                 true
             }
             (

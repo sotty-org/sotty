@@ -36,9 +36,11 @@ pub enum Pending {
     },
     /// 关一个窗口（红灯、Close Window）：窗口里有任务在跑的 tab 时问。
     CloseWindow(WindowId),
-    /// `reply_terminate`：要答复系统发起的退出（Dock 的 Quit、注销、关机）。
+    /// `reply_terminate`：要答复系统发起的退出（Dock 的 Quit、注销、关机）。`relaunch`：退出以后
+    /// 再打开 Kelp（角落的重启按钮、Restart Kelp）。
     Quit {
         reply_terminate: bool,
+        relaunch: bool,
     },
     OpenLink(String),
     /// 用默认 app 打开认出来的路径，它是一个符号链接（`docs/design/url-detect.md` §8 P4）。存的是
@@ -69,9 +71,13 @@ impl fmt::Debug for Pending {
                 .field("kind", kind)
                 .finish(),
             Pending::CloseWindow(win) => f.debug_tuple("CloseWindow").field(win).finish(),
-            Pending::Quit { reply_terminate } => f
+            Pending::Quit {
+                reply_terminate,
+                relaunch,
+            } => f
                 .debug_struct("Quit")
                 .field("reply_terminate", reply_terminate)
+                .field("relaunch", relaunch)
                 .finish(),
             Pending::OpenLink(uri) => f
                 .debug_tuple("OpenLink")
@@ -92,7 +98,7 @@ impl fmt::Debug for Pending {
 }
 
 impl Pending {
-    /// 种类和目标都相同。退出只有一个目标；粘贴看 pane，不看内容。
+    /// 种类和目标都相同。退出只有一个目标，退出和重启算两种；粘贴看 pane，不看内容。
     fn same_as(&self, other: &Pending) -> bool {
         match (self, other) {
             (Pending::CloseTab(a), Pending::CloseTab(b)) => a == b,
@@ -101,7 +107,7 @@ impl Pending {
                 ka == kb && a == b
             }
             (Pending::CloseWindow(a), Pending::CloseWindow(b)) => a == b,
-            (Pending::Quit { .. }, Pending::Quit { .. }) => true,
+            (Pending::Quit { relaunch: a, .. }, Pending::Quit { relaunch: b, .. }) => a == b,
             (Pending::OpenLink(a), Pending::OpenLink(b)) => a == b,
             (Pending::OpenPath(a), Pending::OpenPath(b)) => a == b,
             (Pending::Paste { pane: a, .. }, Pending::Paste { pane: b, .. }) => a == b,
@@ -258,7 +264,8 @@ impl Sheets {
         let system_quit = matches!(
             pending,
             Pending::Quit {
-                reply_terminate: true
+                reply_terminate: true,
+                ..
             }
         );
         if system_quit {
@@ -267,7 +274,10 @@ impl Sheets {
         if let Some((_, current)) = &mut self.dialog
             && current.same_as(&pending)
         {
-            if let Pending::Quit { reply_terminate } = current {
+            if let Pending::Quit {
+                reply_terminate, ..
+            } = current
+            {
                 *reply_terminate |= system_quit;
             }
             return out;
@@ -466,12 +476,14 @@ mod tests {
         sheets.confirm(
             Pending::Quit {
                 reply_terminate: false,
+                relaunch: false,
             },
             spec("quit"),
         );
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: false,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -486,6 +498,7 @@ mod tests {
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: false,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -547,6 +560,7 @@ mod tests {
                 .confirm(
                     Pending::Quit {
                         reply_terminate: false,
+                        relaunch: false,
                     },
                     spec("quit"),
                 )
@@ -555,6 +569,7 @@ mod tests {
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: true,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -566,7 +581,8 @@ mod tests {
             answered,
             Some((
                 Pending::Quit {
-                    reply_terminate: true
+                    reply_terminate: true,
+                    relaunch: false,
                 },
                 Answer::Confirm
             ))
@@ -577,6 +593,7 @@ mod tests {
                 .confirm(
                     Pending::Quit {
                         reply_terminate: true,
+                        relaunch: false,
                     },
                     spec("quit"),
                 )
@@ -585,6 +602,7 @@ mod tests {
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: false,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -593,7 +611,8 @@ mod tests {
             sheets.resolve(id, Answer::Cancel).0,
             Some((
                 Pending::Quit {
-                    reply_terminate: true
+                    reply_terminate: true,
+                    relaunch: false,
                 },
                 Answer::Cancel
             ))
@@ -607,6 +626,7 @@ mod tests {
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: true,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -618,6 +638,7 @@ mod tests {
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: false,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -631,6 +652,7 @@ mod tests {
         sheets.confirm(
             Pending::Quit {
                 reply_terminate: true,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -638,7 +660,8 @@ mod tests {
         assert!(matches!(
             r.replaced,
             Some(Pending::Quit {
-                reply_terminate: true
+                reply_terminate: true,
+                relaunch: false,
             })
         ));
     }
@@ -845,6 +868,7 @@ mod tests {
         let r = sheets.confirm(
             Pending::Quit {
                 reply_terminate: false,
+                relaunch: false,
             },
             spec("quit"),
         );
@@ -894,7 +918,8 @@ mod tests {
         );
         assert_eq!(
             Pending::Quit {
-                reply_terminate: false
+                reply_terminate: false,
+                relaunch: false,
             }
             .answer_without_ui(),
             Answer::Confirm

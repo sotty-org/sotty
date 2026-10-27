@@ -11,6 +11,7 @@ pub fn bar_json(spec: &MenuBarSpec) -> String {
         "app_name": spec.app_name,
         "app_items": spec.app_items.iter().map(|i| item(i, None)).collect::<Vec<_>>(),
         "quit": {"id": quit_id, "shortcut": shortcut(quit_key.as_ref())},
+        "restart": {"id": spec.restart, "shortcut": null},
         "menus": spec.menus.iter().map(|m| json!({
             "title": m.title,
             "role": match m.role {
@@ -103,7 +104,7 @@ mod tests {
         serde_json::from_str(&bar_json(&commands::menu_bar())).unwrap()
     }
 
-    /// 菜单栏的每个命令项都能经 kelp_app_command 回到命令表。
+    /// 菜单栏的每个命令项（包括 quit、restart）都能经 kelp_app_command 回到命令表。
     #[test]
     fn every_command_id_maps_back_to_the_table() {
         let bar = bar();
@@ -124,6 +125,11 @@ mod tests {
             Some(commands::Action::Quit)
         );
         assert_eq!(bar["quit"]["shortcut"]["key"], "q");
+        assert_eq!(
+            commands::action(bar["restart"]["id"].as_u64().unwrap() as u32),
+            Some(commands::Action::Restart)
+        );
+        assert!(bar["restart"]["shortcut"].is_null());
         assert_eq!(bar["app_name"], "Kelp");
     }
 
