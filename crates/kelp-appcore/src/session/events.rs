@@ -257,9 +257,7 @@ impl Session {
             // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(win, self.active_pane_id(win));
-            if let Some(ws) = self.windows.get_mut(win) {
-                ws.tab_drag = None;
-            }
+            self.cancel_tab_drag(win);
             self.sync_thumbnail();
             self.end_sidebar_drag(win, false);
             let held = self
