@@ -943,6 +943,8 @@ fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<Fil
                 }
             }
         };
+        // Kelp: 先发 SIGHUP 再关 master，不要倒过来：先关的话 bash 5.3 偶尔连 EXIT trap 都不跑
+        // （docs/design/shell-integration.md §10.3 的实测）。
         hang_up();
 
         // Clear signal-hook handler.
