@@ -132,6 +132,15 @@
   - `testClosingTheLastWindowIsNotRestored`、`testQuittingKeepsTheWindowRestorable`、`testNeverMakesWindowsUnrestorable`：接真库，关最后一个窗口引起的退出以后窗口不可恢复、编码不存东西；Quit 命令以后照常可恢复、存的是 Rust 给的；配置成 never 时窗口不可恢复。
   - 变异 10 个都抓到。没测的：`AppDelegate` 里的顺序（放参数域、恢复的窗口不再开默认窗口、推几何），以及 `invalidateRestorableState` 真的调了（AppKit 没有公开的查法），留给手动核对。
 
+### 8.1 普通重启（菜单的 Restart Kelp、角落的按钮）
+
+Rust 问过以后发 `QUIT_RELAUNCH`，退出以后再打开磁盘上的包（kelp.h，upgrade-handoff.md §12.1）。这条路不用 AppKit 的恢复：系统设置里"退出应用时关闭窗口"勾着时（默认）正常退出以后 AppKit 不恢复，重启以后就只剩一个空窗口；新进程起来的时候旧进程还没退完，AppKit 的恢复数据也可能还没写完。`macos/KelpShell/Relaunch.swift`：
+
+- 旧进程：`applicationWillTerminate` 里在释放 Rust 之前，从前到后取每个窗口的 `kelp_window_restorable_state` 和几何（`HandoffGeometry`），Rust 没给数据的窗口跳过；释放以后写进这个用户的临时目录（`/var/folders/…/T`）里一个新文件（`O_EXCL`、0600），写完才用 `openApplication` 起包，参数 `--kelp-relaunch <路径>`，最多等 5 s。起不来就删文件；等不到就留着，新进程可能还会起来读。没有窗口要恢复时不写文件。
+- 新进程：`applicationWillFinishLaunching` 一开始读，读完就删（读失败也删）。只认临时目录下、名字对的；不是普通文件、不是这个用户的、权限不是 0600、超过 4 MiB、格式不对的都不用。这次不接 AppKit 的 `restoreWindow`，自己建窗口，把字节交给 `kelp_window_restore`（Rust 不收的窗口关掉，一个都没建成就照常开默认窗口），摆到原来的位置（全屏、zoom 的先摆到之前的 frame，摆不到屏幕上的挪回来），从后到前显示，原来的 key 窗口 makeKey，再恢复全屏、zoom、最小化。每次启动顺手清掉超过 10 分钟的旧文件。
+- 文件里有工作目录和 tab 标题，路径和内容都不写日志。正常退出不经过这里，行为不变。
+- 测试：`RelaunchTests`（文件的读写、只认私有文件、清旧文件、起包的参数和失败、超时）和 `RuntimeTests` 里的四个（`QUIT_RELAUNCH` 在下一轮退出、取数据跳过没数据的窗口、建回窗口和摆放、一个都没建成）。变异 10 个都抓到。没测的：`AppDelegate` 的接线（这次拒掉 AppKit 的恢复、退出时取数据和起包的先后）和真窗口的显示、全屏，留给手动核对。
+
 ## 9. 要用户手动核对的
 
 下面都不用改系统设置。

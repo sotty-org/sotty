@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 自己的 CDHash，建 delegate 时就取：读的是可执行文件路径上的签名，包被删以后就取不到了
     /// （BuildIdentity.running）。
     private let ownBuild = BuildIdentity.running()
+    /// 普通重启起来的：旧进程写下的窗口（Relaunch.swift）。这次不接 AppKit 的窗口恢复。
+    private var relaunched: RelaunchState?
 
     /// 设了 KELP_FRAME_BENCH：Rust（frame-stats feature）按时间表合成按键测帧，然后退出。窗口要
     /// 显示（被遮挡就不画），但不激活、不 makeKey，不抢用户正在用的应用的焦点。
@@ -31,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 建 app 和主菜单。菜单要在启动完成前设好，Services 和窗口列表才由 AppKit 接上（kelp.h 的
     /// kelp_app_menu_spec）。
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // 先读：启动失败也要把文件删掉。
+        relaunched = Relaunch.takeAtLaunch()
         guard kelp_abi_version() == UInt32(KELP_ABI_VERSION) else {
             launchFailure = "The app and its core library come from different builds."
             return
@@ -58,7 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launched = true
         if let launchFailure { fail(launchFailure) }
         guard let runtime else { return }
-        if restored.isEmpty {
+        if let relaunched, reopen(relaunched, runtime) {
+            self.relaunched = nil
+        } else if restored.isEmpty {
             runtime.pushSystemState()
             guard let controller = runtime.openWindow(contentSize: Runtime.defaultContentSize)
             else {
@@ -101,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state: NSCoder, completionHandler: @escaping (NSWindow?, (any Error)?) -> Void
     ) {
         SessionRestore.trace("restoreWindow")
-        guard let runtime, runtime.restoreMode != .never, !Self.frameBench,
+        guard let runtime, runtime.restoreMode != .never, !Self.frameBench, relaunched == nil,
             let controller = runtime.restoreWindow(state: state)
         else {
             completionHandler(nil, SessionRestore.declined)
@@ -131,8 +137,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         observers.removeAll()
         appearanceObservation = nil
+        // 普通重启：Rust 释放之前取窗口的恢复数据，释放之后再起新包（kelp.h 的 QUIT_RELAUNCH）。
+        let relaunch = runtime?.relaunchRequested == true ? runtime?.relaunchState() : nil
         retiredWindows = runtime?.shutdown(keepingWindows: true) ?? []
         runtime = nil
+        if let relaunch {
+            Relaunch.relaunch(relaunch, bundle: Bundle.main.bundleURL, dir: Relaunch.directory())
+        }
+    }
+
+    /// 普通重启起来的：照旧进程写下的建回窗口，显示，推几何。一个都没建成时返回 false，照常开默认窗口。
+    private func reopen(_ state: RelaunchState, _ runtime: Runtime) -> Bool {
+        let reopened = runtime.reopen(state)
+        guard !reopened.isEmpty else { return false }
+        observeSystem(runtime)
+        runtime.showRelaunched(reopened.map { (window: $0.controller.window, geometry: $0.geometry) })
+        for item in reopened {
+            item.controller.pushGeometry()
+            // 新进程的窗口要有自己的恢复数据，下次正常退出时 AppKit 存的是这些。
+            item.controller.window.invalidateRestorableState()
+        }
+        NSApp.activate()
+        return true
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

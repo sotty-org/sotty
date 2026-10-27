@@ -107,7 +107,7 @@ struct MenuBarSpec: Decodable {
     var appName: String
     var appItems: [MenuEntry]
     var quit: Quit
-    /// "Restart Kelp"（ABI 28）。Rust 还不能交接时不给，这时不加这一项。
+    /// "Restart Kelp"（ABI 28，普通重启）。Rust 一直给；没有这个键时不加这一项。
     var restart: Quit?
     var menus: [Menu]
 
