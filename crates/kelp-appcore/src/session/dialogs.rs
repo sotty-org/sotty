@@ -103,6 +103,11 @@ impl Session {
                     launch_link(&uri);
                 }
             }
+            Pending::OpenPath(path) => {
+                if yes {
+                    launch_path(&path);
+                }
+            }
             Pending::Paste { tab, pane, text } => {
                 let active = self
                     .windows

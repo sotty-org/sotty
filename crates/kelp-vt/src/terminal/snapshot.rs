@@ -95,6 +95,31 @@ impl Terminal {
 }
 
 impl Terminal {
+    /// 见 `TerminalCore::rows_below_viewport`。压着的页解进临时页读，不改页的状态。
+    pub(super) fn write_rows_below_viewport(&self, max: usize, out: &mut Vec<SnapRow>) {
+        let st = &self.st;
+        // alt 屏没有历史，`viewport_offset` 是 0
+        let n = st.viewport_offset().min(max);
+        out.resize_with(n, SnapRow::default);
+        if n == 0 {
+            return;
+        }
+        // 视口下面正好有 offset 行，读得满 n 行
+        let screen = st.screen();
+        let start = screen.pages.history() - st.viewport_offset() + st.rows as usize;
+        let mut y = 0;
+        screen.pages.scan_rows(start, |page, row| {
+            write_row(page, row, &mut out[y]);
+            y += 1;
+            if y == n {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        debug_assert_eq!(y, n);
+    }
+
     /// 视口坐标上的超链接和语义区。
     pub(super) fn hit(&self, point: ViewPoint) -> HitInfo {
         let screen = self.st.screen();

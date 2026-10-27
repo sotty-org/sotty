@@ -931,7 +931,7 @@ fn paste_right_after_copy_link_reads_the_link() {
         WIN,
         ContextTarget::Grid {
             tab,
-            link: Some("https://example.com/a".into()),
+            link: Some(osc8_link("https://example.com/a")),
         },
     ));
     app.main_message(MainMsg::ContextCommand(context_menu::id(Item::CopyLink)));
@@ -1553,14 +1553,14 @@ fn a_hovered_link_moves_with_its_pane_until_the_pointer_moves() {
     let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
     let c = split_fake(&mut h.app, a.tab, "exec sleep 30");
     drain(&mut h.app, |_| {});
-    let link = kelp_core::Hyperlink {
+    let link = crate::pane::HoveredLink::Osc8(kelp_core::Hyperlink {
         id: kelp_core::HyperlinkId(std::num::NonZeroU32::new(7).unwrap()),
         uri: "https://example.com/a".into(),
-    };
+    });
     h.app.set_hover(WIN, Some((c.pane, link)));
     let hovered = |app: &Session| {
         let pane = app.panes.get(c.pane).unwrap();
-        pane.hovered_link.as_ref().map(|l| l.uri.to_string())
+        pane.hovered_link.as_ref().map(|l| l.target().to_owned())
     };
     let uri = Some("https://example.com/a".to_owned());
     assert_eq!(hovered(&h.app), uri);
@@ -1639,6 +1639,14 @@ fn stacked_panes() -> (Offscreen, FakeTab, FakeTab, Rect, Rect) {
     (h, a, b, ra, rb)
 }
 
+/// 右键菜单目标里的 OSC 8 链接。
+fn osc8_link(uri: &str) -> crate::pane::HoveredLink {
+    crate::pane::HoveredLink::Osc8(kelp_core::Hyperlink {
+        id: kelp_core::HyperlinkId(std::num::NonZeroU32::new(1).unwrap()),
+        uri: uri.into(),
+    })
+}
+
 /// 逻辑 pt 换成这个窗口（scale 2）的物理像素。
 fn px(x: f32, y: f32) -> (f64, f64) {
     (f64::from(x) * 2.0, f64::from(y) * 2.0)
@@ -1668,6 +1676,7 @@ mod grid_mouse;
 mod grouping;
 mod input;
 mod lifecycle;
+mod links;
 mod menus;
 mod native_tabs;
 mod pointer;

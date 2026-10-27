@@ -50,8 +50,9 @@
 - 视口边上的逻辑行：
   - 第 0 行可能接着视口上面的历史，最后一行可能接到视口下面（回看历史时）。快照里只有视口，看不见这部分。
   - 染色：只按视口里的部分认。上面接过来的那截没有 scheme，所以不染色，滚动到能看见开头时才染。
-  - 打开、复制、状态栏显示的网址：问内核要整条逻辑行（§6 的 `line_at`），重新认一遍，所以不会打开半截网址。
-  - 定了（§8 Q3）：用 `line_at`。
+  - 视口最后一行接着下面（回看历史时）：取快照的同一次持锁里，问内核要视口下面接着的几行（§6 的 `rows_below_viewport`），和视口里的几行一起认。染色、打开、复制、状态栏都用拼完整的结果，所以被视口切开的路径（看得见的那截还没有扩展名）照样染色，也不会打开半截网址。
+  - 定了（§8 Q3）。方案原来写的是 `line_at`（内核拼好整条逻辑行的文字），2026-10-27 和 kelp-d9、kelp-10 改成只拷行，理由见 §6。
+  - 边界：开头在视口上面的链接，露进视口的那截不染色、不能点，路径也一样（硬换行接过来的那截没有 `/` 开头）。所以只往下补，不往上拿。
 
 ### 1.4 文件路径
 
@@ -79,14 +80,26 @@
 TCC（权限）：
 
 - 识别和染色只看文字和扩展名，不 stat、不打开、不列目录。所以 Kelp 不会因为屏上有一个 `~/Documents/…` 的路径，就弹"想访问文稿"的权限框。
-- ⌘点击时，`~/` 换成 `$HOME`，然后直接执行 `open <路径>`（`std::process::Command`，和 `launch_link` 一样），不在 Kelp 里先检查文件在不在。文件不存在时，`open` 自己报错退出，Kelp 只记日志。
+- ⌘点击时，`~/` 换成 `$HOME`，`\ ` 换回空格，先 `lstat` 一次（§8 P4）：
+  - 是符号链接：用 `canonicalize` 顺着链接找到最终的文件，是普通文件才弹确认框，问过再开；
+  - 不是符号链接：普通文件直接执行 `open <路径>`（`std::process::Command`，和 `launch_link` 一样）；
+  - 目录（哪怕叫 `x.png`）、链接最终指向的不是普通文件、文件不存在：只记日志，什么也不开。
+  - 交给 `open` 之前再查一次扩展名（`detected_open` 和 `launch_path` 各查一次）。识别结果和屏上的字对不上时（§2.2），也不会把 `.app` 这类文字当路径交给 `open`。
+- 识别、悬停、右键都不碰文件系统，只有用户点了打开才 `lstat`。
 - 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的文件时，谁会被要求授权：Kelp、`open`，还是打开它的 app，还是都不用？放进手动核对（§7）。
-- 打开前不 stat，也就没法发现"路径是一个指向脚本的符号链接"。【推断】LaunchServices 会顺着符号链接按目标的类型选 app，所以一个叫 `a.png`、实际指向 `.command` 的链接，可能会被交给终端去执行。怎么处理见 §8 P4。
+- 【推断】LaunchServices 会顺着符号链接按目标的类型选 app，所以一个叫 `a.png`、实际指向 `.command` 的链接，可能会被交给终端去执行。所以打开前 `lstat`，是符号链接先问（§8 P4）。确认框的正文是路径、它最终指向的文件（链接套链接时写最后一个，不写中间那个），和"The app that opens it is chosen by the file it points to, not by its name."。
 
 折行：
 
-- 软换行（`WRAPPED`）和网址一样，按 §1.3 拼成逻辑行，视口外面的部分在点开时用 `line_at` 补上。
-- 【待验证】Claude Code 输出的长路径是终端自己折的（软换行），还是程序自己插了换行（硬换行）。如果是后者，内核不会标 `WRAPPED`，按 §1.3 拼不起来。可以加一条只对路径生效的规则，见 §8 P6。用户截图里的那个例子放进手动核对。
+- 软换行（`WRAPPED`）和网址一样，按 §1.3 拼成逻辑行，视口下面的部分在点开时用 `rows_below_viewport` 补上（§1.3）。
+- 硬换行（§8 P6，第 1 阶段做）：【推断，kelp-10 读用户截图】Claude Code 的列表项 `- PNG: /private/tmp/claude-501/…/e18…` 折到下一行时，开头空两格再接 `sk.png`。这是程序按自己的框宽插的换行和缩进，内核不标 `WRAPPED`。规则：
+  - 第 r 行（没有 `WRAPPED`）上的路径一直写到这一行最后一个非空的格子。不一定是终端的最后一列，因为程序的框可能比 pane 窄；
+  - 第 r + 1 行开头是一个或几个空格，后面紧跟着不是停止字符的字；
+  - 这条路径到第 r 行末还没以清单里的扩展名结尾；
+  - 满足这三条，就把第 r + 1 行开头的空格跳过去接上，接起来以后以扩展名结尾才算。可以连着接好几行，每一行都按同样的规则判断；
+  - 只对路径这样接，网址不接：网址没有扩展名可以核对，接错了看不出来；
+  - 缓存：这样接起来的几行算一组，组里任何一行变了，整组重算。原来接着、现在不接了的，旧的那组也重算。
+- 真窗口里的效果放进手动核对。
 
 ## 2. 在哪一层做、什么时候算
 
@@ -109,6 +122,7 @@ TCC（权限）：
   - damage 是空的（只是光标闪烁、悬停变了）：什么都不做。
 - 不画的 pane 不算，比如后台 tab。快照的 damage 会一直攒着，等它下一次画的时候一起算。
 - 每次重算一个 id 都换新的。悬停记的是 id，id 不见了就当没有悬停。
+- 缓存记下它是按哪一份快照（快照编号）更新的。查找跳到匹配、拖滚动条、拖 tab 会只刷新快照不画，这时缓存里的位置是上一份快照的，按位置去新快照里取字会拼出别的文字。编号对不上时，指针下的查询（`Pane::link_at`）不认认出来的链接，所以不悬停、不打开、右键菜单里没有链接项，等下一次画。
 
 ### 2.3 滚动、resize、reflow
 
@@ -127,20 +141,57 @@ TCC（权限）：
 
 | | A：渲染端另加一层（推荐） | B：appcore 改快照的前景色 |
 |---|---|---|
-| 怎么做 | `PaneView::set_url_spans(&[UrlSpan])`、`set_hovered_url(Option<u32>)`。建行时，默认前景色的格子落在 span 里就用 `theme.ui.link`；悬停的那个 id 画单下划线 | appcore 在快照里，把认出来的、默认前景色的格子改成链接色 |
+| 怎么做 | `PaneView::set_url_spans(&[UrlSpan])`、`set_hovered_url(Option<u32>)`。建行时，默认前景色的格子落在 span 里就用 `TerminalColors::link`；悬停的那个 id 画单下划线 | appcore 在快照里，把认出来的、默认前景色的格子改成链接色 |
 | 改哪 | kelp-render 的 grid（新的一层，加上建行时的判断）、主题加一种颜色 | kelp-core 的 `Color` 要加一种"链接色"，否则下次重算时分不清原来是不是默认色 |
 | 程序的前景色 | 原样留着，建行时才判断 | 被覆盖，只能靠特殊颜色值还原 |
 | 换主题 | 自动跟着变 | 要整份重写 |
 | 悬停下划线 | 跟着 span 的 id，和 OSC 8 的 `hovered` 一样，只重建新旧两段所在的行 | 要另造假的 `HyperlinkId`，和内核的 id 混在一个空间里 |
 
-推荐 A。具体做法：
+定了 A。具体做法（2026-10-27 和 kelp-b1 对过）：
 
-- 渲染端比较新旧 span，只把变了的行标脏重建，做法和现在比 `hovered`、比选区一样。
-- 判断"默认前景色"：看格子的 `fg == Color::DEFAULT`，并且没有 INVERSE。下面几种情况照常覆盖链接色：
-  - 选区、实心块光标盖住的格子；
-  - 开了 `min_contrast` 时，照常做对比度调整。
-- 链接色：主题的 `ui` 里加 `link`，主题文件的键是 `link_foreground`。默认值浅色、深色各一个，用户能在主题里改。appcore 的 `tabbar.rs` 会把 `UiColors` 整个解构（`faded`），加字段时那里要跟着改。
+- 按行存，跟着滚动转：
+  - 渲染端按行存 span，放进和 `dirty`、`pending`、`blink_rows` 同一个行环，`PaneView::scroll` 里一起 `rotate_left`。
+  - `set_url_spans(generation, &spans)` 只记下新的一份；`update()` 吸收完 scroll 以后，再按行和旧的比较，变了的行标脏。
+  - 这样滚动时，只有新露出来的行（内核本来就标脏）和真的变了的行重建。appcore 的缓存（§2.2）也跟着转，两边送来的行号对得上。
+- 比较时只比列的范围，不比 id：颜色只取决于范围。
+- 悬停：`set_hovered_url(Option<u32>)`，做法和 OSC 8 的 `hovered`、`hovered_drawn` 一样。变了的时候，把新旧两个 id 所在的行都标脏；软换行、硬换行接起来的链接跨几行，这几行都要标。
+- `generation` 没变就跳过比较，平常的帧（光标闪烁）什么都不做。appcore 只在 `LinkCache::update` 返回"变了"时加一。存 span 的 Vec 重复使用，不每帧分配。
+- 判断"默认前景色"：
+  - 看原始的 `cell.fg == Color::DEFAULT`，并且没有 INVERSE。判断放在 `CellColors::cell` 解析之前，也就是 bold_is_bright、INVERSE 处理之前。
+  - 换成链接色以后 `fg_named = true`，`min_contrast` 照常调整，DIM 照常和背景混色。
+  - DECSCNM（整屏反显）时链接色照用，对比度交给 `min_contrast`。
+  - 选区、实心块光标照常盖在上面。
+- 链接色放在主题的 `TerminalColors` 里（主题文件的 `[terminal]` 一节，键 `link_foreground`），作为 `CellColors` 或 `BuildCtx` 的一个字段进网格。理由：
+  - 不放进 `UiColors`：那是 chrome 用的；
+  - 不放进 `kelp_core::Palette`：它要过内核，改它就是改接口 crate，OSC 4、10、11 也不该改到链接色。
 - 下划线的颜色：用格子的前景色，也就是改过以后的链接色。程序设了下划线的格子，留着程序的样式。
+- 色值（2026-10-27 和 kelp-b1 定，对比度按 WCAG 2 算【实测】）：
+
+  | 主题 | `link_foreground` | 对背景 | 对正文 |
+  |---|---|---|---|
+  | Kelp Dark | `#7f95ff`（12 号） | 7.65 | 2.18 |
+  | Kelp Light | `#0969da`（4 号） | 5.19 | 3.04 |
+
+  - 都取主题调色板里的蓝，符合 Q6"跟着主题的蓝色"。Kelp Dark 不用 4 号 `#4466ff`：对背景 4.59，只比 4.5 高一点。
+  - 别的内置主题，4 号色对背景够 4.5 的不写 `link_foreground`，回退到 `palette[4]`。不按对比度在 4 号、12 号里挑：solarized 的 12 号就是正文色，gruvbox-dark 的 12 号几乎是灰的，挑出来的不是蓝。
+  - `min_contrast` 默认 1.1，上面这些颜色都不会被它调。
+  - 回退到 `palette[4]` 以后，对背景不到 4.5 的有七个。程序输出的蓝字在这些主题里也是这个对比度。已定（10-27 用户，§8 Q7）：这七个都写 `link_foreground`，用下面的值。取法：主题里有对比度够的蓝就用它，没有就只调 4 号色的亮度（色相、饱和度不变），调到刚过 4.5。测试 `builtin_link_colors_are_readable` 检查每个内置主题的链接色对背景都不低于 4.5。
+
+    | 主题 | 4 号色，对背景 | `link_foreground` | 对背景 | 对正文 | 来源 |
+    |---|---|---|---|---|---|
+    | everforest-light | `#3a94c5` 3.13 | `#2f78a0` | 4.51 | 1.15 | 4 号调暗 |
+    | rose-pine-dawn | `#56949f` 3.14 | `#286983` | 5.59 | 1.19 | 主题的 2 号（pine） |
+    | solarized-light | `#268bd2` 3.41 | `#2076b3` | 4.52 | 1.10 | 4 号调暗 |
+    | gruvbox-dark | `#458588` 3.48 | `#509a9d` | 4.53 | 2.37 | 4 号调亮 |
+    | gruvbox-light | `#458588` 3.73 | `#076678` | 5.82 | 1.76 | 主题的 12 号 |
+    | solarized-dark | `#268bd2` 4.08 | `#2f93d9` | 4.50 | 1.05 | 4 号调亮 |
+    | catppuccin-latte | `#1e66f5` 4.34 | `#1962f5` | 4.52 | 1.56 | 4 号调暗 |
+
+    - 不用的同主题颜色：solarized 的 12 号是正文色，gruvbox-dark 的 12 号几乎是灰的，solarized-dark 的 6 号是青色。
+    - 代价：链接对正文的对比度在六个主题里变低了。everforest-light 1.65→1.15，rose-pine-dawn 2.12→1.19，gruvbox-light 2.74→1.76，gruvbox-dark 3.08→2.37，solarized-light 1.21→1.10，catppuccin-latte 1.63→1.56。
+  - 风险：链接对正文低于 1.3 的有八个主题，亮度和正文差不多，只能靠色相分辨：solarized-dark 1.05、solarized-light 1.10、one-dark 1.11、everforest-light 1.15、rose-pine-dawn 1.19，everforest-dark、rose-pine、rose-pine-moon 都是 1.29。
+    - 只用颜色区分链接时，常用的要求是对正文 3:1。19 个内置主题里只有 kelp-light（3.04）和 gruvbox-dark 的 4 号色（3.08）够，按主题划界线加下划线会很随意。
+    - 下划线照 §0 只在悬停时加，不常显（10-27 kelp-10 确认，不再问）。
 
 ## 4. 性能
 
@@ -199,7 +250,64 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 
 - 【推断】建行时每格多一次区间判断。span 按列排好，一行顺着走一遍就行。比起每格查字形缓存，这点开销可以忽略。
 - 悬停换链接只重建新旧两段所在的行，和 OSC 8 一样。【实测，kelp-render.md 安静窗口复测】200×50 单行变化，构建加上传 2.9 µs。
-- 第 1 阶段做完以后，用 kelp-render 的 `bench/run.sh` 量"满屏网址整屏重建"和"满屏普通文字"两种，两边比较；超过 5% 再看。
+- 第 1 阶段做完以后，用 kelp-render 的 `bench/run.sh` 量三种："满屏网址整屏重建"、"满屏普通文字"、"满屏网址时持续滚动"。最后一种用来验证 span 跟着行环转以后，滚动时不会整屏重建。两边比较，超过 5% 再看。
+
+### 4.4 第 1 阶段做完以后重量
+
+【实测，2026-10-27，提交 0c43d33d，release。3 轮，每轮先拿 `KELP_LOCK_ALL`，拿到以后等 1 分钟负载低于 4 才开跑。开跑时的 1 分钟负载是 2.76、2.63、3.10；第 3 轮跑完时升到 5.70，这一轮的几个大 p99 标【待验证】】
+
+工具：`crates/kelp-vt/examples/rows_below_bench.rs`、`crates/kelp-appcore/examples/link_bench.rs`、`crates/kelp-render/examples/render-bench.rs`（`--content urls`、`--links`）。三轮依次是 r1、r2、r3。
+
+持锁多出来的时间（`rows_below_viewport`，200×50，视口下面是压着的页；200 列时要拷 11 行）：
+
+| 情况 | p50（r1、r2、r3） | p99 | 对照：取快照 p50 |
+|---|---|---|---|
+| 停住，11 行 | 2.71、3.92、3.92 µs | 18.3、27.9、27.6 µs | 15–23 µs |
+| 按住滚动，11 行 | 2.67、2.54、2.54 µs | 18.9、19.6、20.5 µs | 14.4–14.8 µs |
+| 停住，64 行（对照） | 15.2、19.2、19.1 µs | 32.7、40.8、44.0 µs | |
+
+- 每次刷新快照（`Pane::refresh_snapshot`）最多调一次。刷新快照的有：每次画（每个画出来的 pane 每帧一次），以及不画、只刷新快照的三处：查找跳到匹配、拖滚动条时每次移动、拖 tab 时生成缩略图。在底部、alt 屏、最后一行接不下去时不调；视口没动、要拷的行都在历史里时沿用上次的，不调。
+- 按住滚动时视口每帧都在动，所以每帧都拷：`link_bench` 的 history scroll 里，3000 步都拷了。
+
+识别（`LinkCache`，真代码，200×50）：
+
+| 屏上 | 整份重算，最快（r1、r2、r3） | 只重算一行 |
+|---|---|---|
+| 满屏网址（250 个） | 80.8、73.8、72.2 µs | 1.13、1.00、1.04 µs |
+| 满屏路径（200 个） | 74.3、70.0、70.4 µs | 1.17、1.13、1.17 µs |
+| 满屏英文 | 23.0、21.4、21.0 µs | 0.50、0.42、0.46 µs |
+| 满屏中文 | 16.7、14.9、14.8 µs | 0.38、0.29、0.33 µs |
+| 折行网址（24 个） | 40.3、36.7、40.3 µs | 1.58、1.54、1.63 µs |
+
+| 负载（每 64 KiB 取一次快照） | 识别 p50（r1、r2、r3） | p99 |
+|---|---|---|
+| a_ascii | 24.2、24.7、23.6 µs | 26.6、31.1、33.8 µs |
+| b_sgr | 19.5、19.5、19.5 µs | 45.5、29.6、28.0 µs |
+| c_cjk | 33.0、32.3、31.8 µs | 41.1、39.5、42.0 µs |
+| d_tui（每个 ESU 一次） | 14.2、13.8、13.8 µs | 26.7、26.4、26.6 µs |
+| e_scroll | 24.9、25.0、24.9 µs | 26.7、31.1、73.5 µs【r3 待验证】 |
+| f_sgr16 | 24.7、24.8、24.9 µs | 27.0、32.4、64.9 µs【r3 待验证】 |
+| g_urls（访问日志） | 33.9、33.1、35.2 µs | 38.6、39.1、142.9 µs【r3 待验证】 |
+| h_paths（Claude Code 那样的路径列表） | 34.3、34.9、35.7 µs | 37.6、40.7、135.2 µs【r3 待验证】 |
+| 回看历史时按住滚动（每步都整份重算） | 35.6、34.8、34.5 µs | 39.9、42.0、41.2 µs |
+
+- 比原型（§4.2）慢：满屏网址整份重算从约 48 µs 变成约 73–81 µs，持续输出的 p50 从约 15 µs 变成约 24 µs。【推断】多出来的是路径（每个 `/` 都要看一次能不能开头）、文字散列和沿用 id 时的比较。没有拆开量。
+- 【推断】换算：持续输出 120 Hz 时约 3–4 ms/s；回看历史按住滚动时每帧约 35 µs 识别，加 2.5 µs 持锁拷行。
+- 能不能更省（按行内容比较、跳过没变的行），等真窗口的帧时间量完再看。
+
+渲染端（`render-bench steady`，200×50，离屏，每种 4 秒，有链接、没链接挨着跑，先后顺序每轮换一次）。build+upload 是每帧建实例加上传的 CPU 时间：
+
+| 情况 | 没链接 p50（r1、r2、r3） | 有链接 p50 | 每帧上传 |
+|---|---|---|---|
+| 满屏网址，每帧整屏重建 | 92.3、89.2、89.7 µs | 93.6、92.1、91.7 µs | 都是 390.7 KB |
+| 满屏英文，每帧整屏重建（链接是空的） | 94.1、88.3、87.4 µs | 93.0、87.4、87.1 µs | 都是 390.7 KB |
+| 满屏网址，持续滚动 | 6.1、5.8、5.9 µs | 6.4、6.5、13.8 µs【r3 待验证】 | 都是 15.9 KB |
+
+- 整屏重建多 1.4–3.2%。满屏英文、链接为空时看不出差别。
+- 持续滚动时，每帧上传有没有链接一样（15.9 KB，只重建露出来的一行），span 跟着行环转，没有整屏重建。r1、r2 多 0.3–0.7 µs（5–12%）。【推断】是每帧把整份 span 拷进来、逐行比较的开销：app 里只有链接变了才给新的一份，滚动时每帧都变。按 §4.3 定的"超过 5% 再看"看过，不省（10-27 kelp-b1）：绝对值不到 1 µs/帧，按 120 帧/秒算，不到一个核的 0.01%。下面两种情况再看：
+  - span 个数多很多：大网格、满屏链接；
+  - 滚动路径的帧时间要压到个位数 µs。
+- 真窗口的帧时间（frame-bench）要开窗口，放进手动批，等用户授权。
 
 ## 5. 无障碍
 
@@ -222,15 +330,42 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 |---|---|---|---|
 | 识别器和缓存 | appcore 新文件 `url_detect.rs` | kelp-ac 写，kelp-d9 看 | `scan(&str) -> spans`、`UrlCache::update(&RenderSnapshot)`、`span_at(ViewPoint)`；纯函数，不碰别的 |
 | 接到 Pane 上 | `pane.rs`（`draw_with_find`、缓存字段）、`session/pointer.rs`（`link_under` 后面接上认出来的）、`session/render.rs`（状态栏）、`session/menus.rs`（右键的 Open Link、Copy Link） | kelp-d9 定，kelp-ac 写 | 悬停的链接从 `Hyperlink` 改成"OSC 8 或认出来的"两种。pointer.rs 正在被 kelp-9c 的 H6（`Hit::Corner`）改，要先和 9c 对一下 |
-| 渲染层 | kelp-render `grid/mod.rs`、主题 `theme/` | kelp-b1 定，kelp-ac 写 | `UrlSpan { row, start_col, end_col, id }`、`PaneView::set_url_spans`、`set_hovered_url`，`UiColors::link`，主题键 `link_foreground` |
-| 整条逻辑行 | kelp-core `TerminalCore` 加一个方法，kelp-vt 实现 | kelp-ac 写，kelp-d9 看（kelp-vt 现在归 d9，2026-10-27） | `line_at(point) -> Option<LineText>`：point 所在的整条逻辑行的文字，每个字符带上相对视口的行号（可以是负数）和列。只在悬停换格子、点击、右键时调，持锁一次 |
-| 打开路径 | `session/menus.rs`（`open_link` 旁边加 `open_path`） | kelp-d9 定，kelp-ac 写 | `~/` 展开，`\ ` 还原，交给 `open`。不 stat |
+| 渲染层 | kelp-render `grid/mod.rs`、主题 `theme/` | kelp-b1 定，kelp-ac 写 | `UrlSpan { row, start_col, end_col, id }`、`PaneView::set_url_spans(generation, &spans)`、`set_hovered_url`，`TerminalColors::link`，主题 `[terminal]` 的 `link_foreground`（§3） |
+| 整条逻辑行 | kelp-core `TerminalCore` 加一个方法，kelp-vt 实现 | kelp-ac 写，kelp-d9 看（kelp-vt 现在归 d9，2026-10-27） | `rows_below_viewport(&self, max, out: &mut Vec<Row>)`，默认实现什么都不给。见下面 |
+| 打开路径 | `session/menus.rs`（`open_link` 旁边加 `open_hovered`、`open_path`），`dialog.rs` 的 `Pending::OpenPath`，`context_menu.rs` 的 Open File、Copy Path | kelp-d9 定，kelp-ac 写 | `~/` 展开，`\ ` 还原；`lstat`：只开普通文件；是符号链接就先问，框里写最终指向的文件（§8 P4）；交给 `open` 前再查一次扩展名。`Pending::OpenPath` 存 `lstat` 之前的路径，连点两次是同一个问题；Debug 只给字节数 |
 
+- `rows_below_viewport`（2026-10-27 和 kelp-d9、kelp-10 定，替换原来的 `line_at`）：
+  - 把 `out` 换成视口下面接着的最多 `max` 行，格式和快照的行一样（`WRAPPED`、grapheme、OSC 8 的 extra），复用 `out` 里已有 `Row` 的容量。视口在底部时 `out` 是空的。持锁调，不改状态。
+  - 每行拷一整行，开销和 `max × cols` 成正比。`max` 由调用方定，kelp-vt 不另设上限。appcore 取 2 KiB / cols + 1（网址长度上限暂定 2 KiB）。
+  - 为什么只拷行、不拼文字：软换行、硬换行（P6 要看下一行开头是不是空格）的规则都留在 appcore，用和视口里同一套代码拼；`line_at` 拿不到硬换行接着的那一行。
+  - kelp-vt 的实现：`scan_rows` 加上现有的 `write_row`，和 `snapshot_from` 一样，压着的页解进临时页读。
+  - 什么时候调（2026-10-27 kelp-10 指出：链接一直染色，只在悬停时补的话，被视口切开的路径平时不染色）：取快照的同一次持锁里，紧接着 `snapshot` 调，并且同时满足：视口不在底部；这次快照的 damage 碰到了最后一行（或者 `full`）；最后一行接着下面（`WRAPPED`，或者可能是硬换行，`hard_join` 的前半）。
+    - 在实时的底部，视口下面没有行，不调。
+    - 回看历史时，新的输出不改视口里的行，没有 damage，也不调。每次滚动视口（kelp-vt 报 `full`）最多调一次。交审时写明每帧调几次。
+    - 拿到的行交给 `LinkCache::update` 一起认。视口下面那几行上的段只留在缓存里给打开、复制用，不交给渲染端。
+  - 和快照在同一次持锁里，拿到的行一定接得上快照，不会因为中间来了输出、碰上修剪而错开（kelp-d9 提的风险）。测试照样写：滚到历史里，最后一行是折开的网址和路径，喂输出、触发修剪以后再取快照，认出来的和整份重算的一致。
+  - 交审时补（kelp-10）：
+    - `max` 写成常量，写明依据（网址长度上限、P6 硬换行最多接几行）。
+    - 视口下面的行可能在压过的页里，这时主线程持锁解压。附上翻到压过的历史里、每次滚动多出来的持锁时间（p50、p99、max）。和 kelp-b1 对：这样解开的页会不会常驻，会不会再压回去。【读源码，kelp-d9】`scan_rows` 解进临时页读，不改页的状态，【待验证】。
+    - 接进 `refresh_snapshot`（kelp-d9 同意，pane.rs 持锁调 `core.snapshot` 的地方）：
+      - 持锁时只做便宜的判断（最后一行的 `WRAPPED`、最后一格空不空），识别放到解锁以后；
+      - 补来的行和快照编号（`snapshot_stamp`）绑在一起。这次没调时清空，只有视口位置没变、damage 没碰最后一行时才沿用上次的，不然视口回到底部以后旧的行还会被拿去拼。视图扩展要用的话随 `shared_snapshot` 一起共用，写进字段说明；
+      - 视口在底部、alt 屏都不调。
+      - 布局（kelp-d9 定）：`refresh_snapshot` 里 `core.snapshot`、取 `modes` 之后，`core.compression_activity()`（kelp-b1）之前加一行 `self.below.refresh(&*core, &snap)`。`below` 是 Pane 的字段，三个条件在 `refresh` 里判断，不满足就清空。kelp-b1 的改动先合，这边 rebase 时插进去，两边都不改 `refresh_snapshot` 的签名和返回值。
+      - kelp-vt 的实现不能让 `compression_activity` 变（用临时页读，不改页的状态），要有断言测试：调用前后相等。不然每帧发一条 Activity，空闲压缩永远等不到空闲。
+    - 量持锁时间的两种情况（kelp-d9）：200×50、视口下面是压着的页；按住滚动连续翻。
+- 接线（第 1 阶段做完的样子）：
+  - `Pane::refresh_snapshot` 持锁时拷视口下面的行（`BelowViewport::refresh`），顺便记下 OSC 7 的主机是不是本机（不是就不认路径）；
+  - `Pane::draw_with_find` 在 `frame.pane` 之前调 `LinkCache::update`：快照的 damage 由渲染端在 `frame.pane` 里吸收、清掉，每画一次只能吸收一次。变了就把 generation 加一，交给 `set_url_spans`；
+  - `Pane::link_at` 先问内核有没有 OSC 8 链接，没有再按最近一次画出来的快照找认出来的，和屏上看到的一致；
+  - 悬停的链接是 `HoveredLink { Osc8, Detected }`，按 `key()` 判断换没换。换成 OSC 8 的设 `set_hovered_link`、清 `set_hovered_url`，换成认出来的反过来；
+  - 右键菜单：认出来的路径出 Open File、Copy Path，别的出 Open Link、Copy Link。两项接在 `ITEMS` 末尾，已有的编号不动（Swift 只按 JSON 里的 id 回传，没有写死的编号）。Copy Path 复制屏上的原文（`~/`、`\ ` 不展开）；
+  - 认出来的 `file://` 网址：本机的（host 为空或 `localhost`，解码后没有 NUL）、扩展名在清单里的，走打开路径那条路；别的照旧交给 `link_action`（在 Finder 里显示）。OSC 8 给的 `file://` 不变。见 §8 P5（10-27 已定）。
 - 每条线先由归属的人把接口定下来（这份方案里写的签名就是草稿），再开工。
 - 顺序：
   1. 识别器和缓存，纯 appcore 的新文件，能自己测；
   2. 渲染层；
-  3. `line_at`；
+  3. `rows_below_viewport`；
   4. 把它们接到 Pane、指针、菜单上。
 - 1、2、3 互不依赖，可以并行，但按 AGENTS.md 同时最多 2–3 条。
 
@@ -259,7 +394,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 
 - OSC 8 和认出来的网址叠在一起时，OSC 8 优先；
 - ⌘点击走 `open_link`，要先问的照样先问；
-- 右键菜单出 Open Link、Copy Link，复制的是 `line_at` 拼好的完整网址；
+- 右键菜单出 Open Link、Copy Link，复制的是补上视口下面几行以后的完整网址；
 - 状态栏显示完整网址。
 
 变异，每条至少一个：
@@ -271,13 +406,15 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - damage 为空时也重算；
 - 改色不看"默认前景色"；
 - OSC 8 不优先；
-- ⌘点击用缓存里那段文字，不问 `line_at`。
+- ⌘点击用缓存里那段文字，不问 `rows_below_viewport`。
 
 路径（单元测试）：
 
 - `/private/tmp/claude-501/…/dusk.png`、`~/Desktop/a.PNG`、`截图：/tmp/a.png。`、`` `/tmp/a.png` ``、`(/tmp/a.png)` 都能认出来，末尾的标点不算；
 - `/tmp/a.txt`（扩展名不在清单里）、`a/b.png`（不是开头）、`/Users/me/My Pictures/a.png`（没加引号）都不认；
 - 引号里带空格的、`\ ` 转义的空格都认，打开前还原成真空格；
+- 硬换行：`- PNG: /private/tmp/claude-501/x/e18` 下一行 `  sk.png`，认成一个 `…/e18sk.png`；下一行开头没有空格、接起来不以扩展名结尾、上一行的路径已经以扩展名结尾，这三种都不接；网址不这样接；
+- 改了硬换行那一组里的任何一行，整组重算；
 - 远端会话（OSC 7 的主机不是本机）一个都不认；
 - 识别路径时不碰文件系统：测试用一个不存在的目录，结果照样认出来。
 
@@ -299,6 +436,10 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的图片时，有没有弹权限框，弹的是谁（Kelp、`open`，还是看图的 app）；
 - 屏上只是显示 `~/Documents/…` 的路径、不点它时，不弹任何权限框；
 - ssh 到另一台机器（装了 shell integration）以后，输出里的路径不变色。
+- 在认出来的路径上右键，最前面是 "Open File"、"Copy Path"；在网址上是 "Open Link"、"Copy Link"。Copy Path 粘出来是屏上的原文；
+- 做一个指向别的文件的符号链接 `a.png`，⌘点击先弹 "Open this symbolic link?"，正文写的是它最终指向的文件（`a.png` → `b.png` → `x.command` 时写 `x.command`）；取消不开，确认才开；叫 `x.png` 的目录 ⌘点击什么也不开；
+- 回看历史，把一个折成两行的图片路径滚到只剩第一行在视口最下面：它照样是链接色，⌘点击打开的是完整路径；
+- 输出一个 `file:///…/a.png` 网址，⌘点击用看图 app 打开；同样的地址用 OSC 8 标出来（`printf '\e]8;;file:///…/a.png\e\\x\e]8;;\e\\'`），⌘点击是在 Finder 里显示（§8 P5）。
 
 ## 8. 已定和还要定的
 
@@ -306,10 +447,28 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 
 - Q1：认 http、https、file://；另外认图片和 HTML 文件的路径（§1.4）。
 - Q2：网址里的中文算进去，碰到中文标点就停。
-- Q3：视口边上的网址用 `line_at` 拼出完整的。kelp-vt 现在归 kelp-d9，`line_at` 由 kelp-ac 写，d9 看。
+- Q3：视口边上的网址拼出完整的。kelp-vt 现在归 kelp-d9，新方法由 kelp-ac 写，d9 看。方法从 `line_at` 改成了 `rows_below_viewport`（§6）。
 - Q4：先不放开关。
 - Q5：第 1 阶段 VoiceOver 不把它们当链接报；标成 `.link` 另开一支，以后再做。
 - Q6：链接色跟着主题的蓝色，浅色、深色各取一个对比度够的。具体色值和 kelp-b1 定，交审时附上对比度的数字。
+
+路径这一节（2026-10-27 kelp-10 定）：
+
+- P1：第 1 阶段认 `png` `jpg` `jpeg` `gif` `webp` `heic` `heif` `svg` `bmp` `tif` `tiff` `avif` `ico` `pdf` `html` `htm`。
+- P2：相对路径第 1 阶段不认。
+- P3：路径里有空格、又没加引号的，第 1 阶段不认。
+- P4：第 1 阶段 ⌘点击时 `lstat`，是符号链接就先问再开。这时是用户自己点了打开，弹权限框可以接受。按扩展名找默认 app、用 `open -b` 打开的做法，以后和 H3 的 ABI 一起再排。
+- P5：`file://` 指向清单里的扩展名时，和路径一样用默认 app 打开；别的 `file://` 照旧在 Finder 里显示。第 1 阶段只对认出来的 `file://` 这样做，OSC 8 给的不变。这样同一个地址，认出来的用 app 打开，OSC 8 给的在 Finder 里显示，用户看得出不一样。这一点是产品行为（kelp-d9 提），10-27 kelp-10 按建议定了。
+- P6：硬换行接路径，第 1 阶段做，规则见 §1.4。
+
+交审以后定的（2026-10-27）：
+
+- Q7 已定（10-27 用户）：§3 列的七个主题，链接色对背景不到 4.5，选 b，各写一个 `link_foreground`，用 §3 表里的值。另一个选项 a 是照用主题作者的蓝。
+- Q8 已定（用户，§0）：一直显示链接色，悬停时才加下划线。对正文对比度低的主题也不另加（10-27 kelp-10）。
+- 符号链接确认框（10-27 kelp-10 定）：标题 "Open this symbolic link?"，正文是路径、"Points to: " 加最终指向的文件，再加 "The app that opens it is chosen by the file it points to, not by its name."。
+- Copy Path 复制屏上的原文，`~/`、`\ ` 不展开（10-27 kelp-10 定）：多半是粘回 shell，原文能直接用。
+
+下面是当时列的选项，留作记录。
 
 路径这一节还要定的：
 

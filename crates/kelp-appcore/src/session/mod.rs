@@ -40,7 +40,7 @@ use crate::frame::{Wake, window_wake};
 use crate::groups::{GroupBy, GroupKey, Overrides};
 use crate::host::NativeTab;
 use crate::ipc::{self, IpcSink, Tokens};
-use crate::pane::{Pane, SpawnOptions, WakeupGate};
+use crate::pane::{HoveredLink, Pane, SpawnOptions, WakeupGate};
 use crate::pane_handle::Part;
 use crate::pane_tree::{
     Axis, Direction, Divider, DividerId, Layout, LayoutParams, PaneId, PaneTree, SplitDir,
@@ -1563,7 +1563,7 @@ enum ContextTarget {
     /// 终端区域；`link` 是右键时指针下的链接。
     Grid {
         tab: TabId,
-        link: Option<Arc<str>>,
+        link: Option<HoveredLink>,
     },
 }
 
@@ -2074,6 +2074,45 @@ fn launch_link(uri: &str) {
             crate::sanitize::uri_for_log(uri)
         );
     }
+}
+
+/// 用默认 app 打开本机文件（认出来的路径），是符号链接的已经问过（[`Session::open_path`]）。
+/// 日志不写路径原文，可能带用户名、项目名。
+fn launch_path(path: &std::path::Path) {
+    // 只给绝对路径：以 `/` 开头，不会被 open 当成命令行选项。
+    if !path.is_absolute() {
+        warn!("refused to open a relative path");
+        return;
+    }
+    // 交给 open 之前再查一次扩展名：`.app`、`.command` 这类会被直接运行的不能从这里打开。
+    if !path
+        .to_str()
+        .is_some_and(crate::url_detect::has_open_extension)
+    {
+        warn!("refused to open a path without a listed extension");
+        return;
+    }
+    #[cfg(test)]
+    {
+        // 测试不真的打开（会弹出 Preview 之类的窗口），记下来给断言用。
+        LAUNCHED_PATHS.with(|l| l.borrow_mut().push(path.to_owned()));
+    }
+    #[cfg(not(test))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if let Err(err) = std::process::Command::new(opener).arg(path).spawn() {
+            warn!("failed to open a detected path: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAUNCHED_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]

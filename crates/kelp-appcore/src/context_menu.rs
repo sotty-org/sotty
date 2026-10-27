@@ -35,6 +35,18 @@ pub enum Item {
     SplitDown,
     /// 侧栏的分组方式，同 View 菜单的 Group Tabs（sidebar-groups.md §8）。
     GroupTabs(GroupBy),
+    /// 指针下是认出来的路径时，代替 Open Link、Copy Link（`docs/design/url-detect.md`）。
+    OpenFile,
+    CopyPath,
+}
+
+/// 右键时指针下的链接是哪一种，决定菜单最前面的两项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkMenu {
+    /// OSC 8 的链接，或者认出来的网址。
+    Link,
+    /// 认出来的路径。
+    Path,
 }
 
 /// 菜单项的编号就是这里的下标。
@@ -59,6 +71,9 @@ const ITEMS: &[Item] = &[
     Item::GroupTabs(GroupBy::None),
     Item::GroupTabs(GroupBy::Status),
     Item::GroupTabs(GroupBy::Folder),
+    // 新的项接在后面，已有的编号不动。
+    Item::OpenFile,
+    Item::CopyPath,
 ];
 
 pub fn item(id: CommandId) -> Option<Item> {
@@ -96,6 +111,8 @@ fn title(item: Item, vertical: bool) -> &'static str {
         Item::GroupTabs(GroupBy::None) => "None",
         Item::GroupTabs(GroupBy::Status) => "By Status",
         Item::GroupTabs(GroupBy::Folder) => "By Project",
+        Item::OpenFile => "Open File",
+        Item::CopyPath => "Copy Path",
     }
 }
 
@@ -195,11 +212,15 @@ pub fn group_menu() -> Vec<MenuItemSpec> {
 }
 
 /// 在终端区域右键。指针下有链接时，链接的两项放在最前面。
-pub fn grid_menu(link: bool) -> Vec<MenuItemSpec> {
+pub fn grid_menu(link: Option<LinkMenu>) -> Vec<MenuItemSpec> {
     let mut items = Vec::new();
-    if link {
-        items.push(entry(Item::OpenLink, false));
-        items.push(entry(Item::CopyLink, false));
+    if let Some(link) = link {
+        let (open, copy) = match link {
+            LinkMenu::Link => (Item::OpenLink, Item::CopyLink),
+            LinkMenu::Path => (Item::OpenFile, Item::CopyPath),
+        };
+        items.push(entry(open, false));
+        items.push(entry(copy, false));
         items.push(MenuItemSpec::Separator);
     }
     items.extend(
@@ -351,7 +372,7 @@ mod tests {
     #[test]
     fn grid_menu_contents() {
         assert_eq!(
-            titles(&grid_menu(false)),
+            titles(&grid_menu(None)),
             [
                 "Copy",
                 "Paste",
@@ -363,7 +384,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            titles(&grid_menu(true)),
+            titles(&grid_menu(Some(LinkMenu::Link))),
             [
                 "Open Link",
                 "Copy Link",
@@ -376,6 +397,10 @@ mod tests {
                 "Split Down",
                 "Move Pane to New Tab"
             ]
+        );
+        assert_eq!(
+            titles(&grid_menu(Some(LinkMenu::Path)))[..3],
+            ["Open File", "Copy Path", "-"]
         );
     }
 
@@ -393,12 +418,12 @@ mod tests {
         );
         // Close Tab 关的是被点的 tab，不一定是 Cmd+W 关的活动 tab。
         assert_eq!(shortcut(tab_menu(TabPlacement::Top), 4), None);
-        assert_eq!(shortcut(grid_menu(false), 0).as_deref(), Some("c"));
-        assert_eq!(shortcut(grid_menu(false), 2).as_deref(), Some("a"));
-        assert_eq!(shortcut(grid_menu(true), 0), None);
+        assert_eq!(shortcut(grid_menu(None), 0).as_deref(), Some("c"));
+        assert_eq!(shortcut(grid_menu(None), 2).as_deref(), Some("a"));
+        assert_eq!(shortcut(grid_menu(Some(LinkMenu::Link)), 0), None);
         // 分屏两项作用在被点的 pane 上，右键已经把焦点切过去了，和 ⌘D、⇧⌘D 一样。
-        assert_eq!(shortcut(grid_menu(false), 4).as_deref(), Some("d"));
-        assert_eq!(shortcut(grid_menu(false), 5).as_deref(), Some("D"));
+        assert_eq!(shortcut(grid_menu(None), 4).as_deref(), Some("d"));
+        assert_eq!(shortcut(grid_menu(None), 5).as_deref(), Some("D"));
     }
 
     #[test]

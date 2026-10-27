@@ -1,7 +1,7 @@
 //! 离屏压测，口径与 render-proto 的 `bench --offscreen` 一致，方便两边交错跑、直接对比（§8）。
 //! 不开窗口。每次运行输出一行 JSON（前缀 `JSON `）。
 //!
-//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll|static [--secs 4] [--panes 1|2|4] [--opacity 1] [--content random|sparse|ascii|cjk] [--probe all|bg|text] [--compact]
+//!   render-bench steady --cols 400 --rows 120 --font-size 10 --offscreen 4800x2880 --mode full|line|scroll|static [--secs 4] [--panes 1|2|4] [--opacity 1] [--content random|sparse|ascii|cjk|urls] [--links] [--probe all|bg|text] [--compact]
 //!   render-bench cold --kind cjk|emoji|sym [--cols 200 --rows 50 --font-size 12 --offscreen 2800x1400]
 //!   render-bench startup
 //!   render-bench lock [--cols 200 --rows 50 --offscreen 2800x1400] [--mb 64] [--stall-ms 0 --stall-every 12] [--type-hz 0] [--load 0] [--pty-qos default|initiated|interactive] [--lease wide|narrow] [--role app|cli]
@@ -14,7 +14,8 @@
 //!
 //! `--content`：屏幕内容。random（默认）是随机 ASCII、随机前景和背景色，每格都有背景和字形；sparse 是
 //! 提示符加十来行输出，其余空白；ascii 是满屏 ASCII；cjk 是满屏汉字（每个占两格，后一格是 spacer）。
-//! 后三种都用默认前景、背景色，背景段全是空槽。`--mode static` 内容不变、每帧照画，等字形都画好
+//! urls 是满屏网址（每行几个固定位置的 `https://…`，编号每次重新生成）。
+//! 后四种都用默认前景、背景色，背景段全是空槽。`--mode static` 内容不变、每帧照画，等字形都画好
 //! （连续 10 帧没有占位）才开始计时，只看 GPU 的开销；full 每帧按 `--content` 重新生成整屏；scroll、
 //! line 只支持 random。
 //!
@@ -22,6 +23,10 @@
 //! `gpu_pass_p50/p99`（GPU 上的时间，不是 CPU 等的墙钟）和要画的背景段、文字段实例数及其中的空槽数。
 //! `--probe bg|text` 只画背景段或文字段，`--compact` 把空槽挤掉再画（上限对照），见 kelp-render 的
 //! `gpu_timing`。
+//!
+//! `--links`：每帧把认出来的链接交给渲染端（`PaneView::set_url_spans`），和 app 一样，内容变了就换一个
+//! generation。urls 内容给每个网址的列区间，别的内容给空的一份。不带时不调，作对照
+//! （`docs/design/url-detect.md` §4.3）。scroll 支持 random 和 urls。
 //!
 //! `--opacity`：默认背景的不透明度（`RenderConfig::background_opacity`）。离屏只量得到渲染器这边的开销，
 //! 窗口合成（WindowServer）多出来的开销要开真实窗口量，见 kelp-render.md §7.6。
@@ -91,6 +96,7 @@ struct Args {
     lease: String,
     role: String,
     content: String,
+    links: bool,
     probe: String,
     compact: bool,
     stall_ms: f64,
@@ -119,6 +125,7 @@ fn args() -> Args {
         lease: "wide".into(),
         role: "app".into(),
         content: "random".into(),
+        links: false,
         probe: "all".into(),
         compact: false,
         stall_ms: 0.0,
@@ -139,6 +146,7 @@ fn args() -> Args {
             "--panes" => a.panes = v().parse().unwrap(),
             "--opacity" => a.opacity = v().parse().unwrap(),
             "--content" => a.content = v(),
+            "--links" => a.links = true,
             "--probe" => a.probe = v(),
             "--compact" => a.compact = true,
             "--mb" => a.mb = v().parse().unwrap(),
@@ -213,7 +221,48 @@ fn randomize_row(cells: &mut [Cell], rng: &mut Rng, pool: &[char]) {
     }
 }
 
-/// `--content` 生成一屏。random 和以前一样；其余三种用默认颜色，见模块文档
+/// `--content urls` 每行重复的一段：网址在 4..41 列，编号 4 位
+const URL_UNIT: &str = "see https://example.com/items/0000?page=2 ok ";
+const URL_START: usize = 4;
+const URL_LEN: usize = 37;
+
+/// 一行网址，编号随机，位置固定（见 [`url_spans`]）
+fn url_row(cells: &mut [Cell], rng: &mut Rng) {
+    let unit: Vec<char> = URL_UNIT.chars().collect();
+    for (i, cell) in cells.iter_mut().enumerate() {
+        let k = i % unit.len();
+        let ch = if (URL_START + 26..URL_START + 30).contains(&k) {
+            char::from(b'0' + (rng.next() % 10) as u8)
+        } else {
+            unit[k]
+        };
+        *cell = Cell {
+            ch,
+            ..Cell::default()
+        };
+    }
+}
+
+/// urls 内容里每个整段落在行里的网址的列区间，id 按位置编
+fn url_spans(cols: u16, rows: u16) -> Vec<kelp_render::UrlSpan> {
+    let unit = URL_UNIT.chars().count();
+    let mut out = Vec::new();
+    for row in 0..rows {
+        let mut start = URL_START;
+        while start + URL_LEN <= cols as usize {
+            out.push(kelp_render::UrlSpan {
+                row,
+                start_col: start as u16,
+                end_col: (start + URL_LEN - 1) as u16,
+                id: u32::from(row) * 1000 + start as u32,
+            });
+            start += unit;
+        }
+    }
+    out
+}
+
+/// `--content` 生成一屏。random 和以前一样；其余四种用默认颜色，见模块文档
 fn fill_screen(snap: &mut RenderSnapshot, content: &str, rng: &mut Rng, pool: &[char]) {
     let blank = |cells: &mut [Cell]| cells.fill(Cell::default());
     let text = |ch: char| Cell {
@@ -276,7 +325,12 @@ fn fill_screen(snap: &mut RenderSnapshot, content: &str, rng: &mut Rng, pool: &[
             }
             put(&mut snap.rows[11].cells, prompt);
         }
-        other => panic!("--content 只认 random、sparse、ascii、cjk，收到 {other}"),
+        "urls" => {
+            for row in &mut snap.rows {
+                url_row(&mut row.cells, rng);
+            }
+        }
+        other => panic!("--content 只认 random、sparse、ascii、cjk、urls，收到 {other}"),
     }
 }
 
@@ -345,9 +399,23 @@ fn steady(a: &Args) {
         .collect();
     let (cols, rows) = (panes[0].0.cols, panes[0].0.rows_count);
     assert!(
-        a.content == "random" || matches!(a.mode.as_str(), "full" | "static"),
-        "--mode scroll、line 只支持 --content random"
+        a.content == "random"
+            || matches!(a.mode.as_str(), "full" | "static")
+            || (a.mode == "scroll" && a.content == "urls"),
+        "--mode line 只支持 --content random，scroll 只支持 random、urls"
     );
+    // 每个 pane 一份链接的列区间（urls 以外是空的），generation 每次内容变了加一
+    let spans: Vec<Vec<kelp_render::UrlSpan>> = panes
+        .iter()
+        .map(|(snap, _, _)| {
+            if a.content == "urls" {
+                url_spans(snap.cols, snap.rows_count)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let mut generation = 0u64;
     #[cfg(feature = "gpu-timing")]
     {
         use kelp_render::gpu_timing::{Probe, Segments};
@@ -412,7 +480,11 @@ fn steady(a: &Args) {
                     // cat 大文件：每帧整屏上移一行，底部露出一行新内容（走行槽滚动，§5.2）
                     "scroll" => {
                         snap.scroll_rows(1);
-                        randomize_row(&mut snap.rows[rows - 1].cells, &mut rng, &pool);
+                        if a.content == "urls" {
+                            url_row(&mut snap.rows[rows - 1].cells, &mut rng);
+                        } else {
+                            randomize_row(&mut snap.rows[rows - 1].cells, &mut rng, &pool);
+                        }
                     }
                     "line" if k == 0 => {
                         let rr = line % rows;
@@ -431,6 +503,15 @@ fn steady(a: &Args) {
             }
         }
         let tb = Instant::now();
+        // app 每次内容变了（滚动也算，链接挪了行）都给新的一份；static 不变
+        if a.links {
+            if a.mode != "static" || n == 0 {
+                generation += 1;
+            }
+            for ((_, pane, _), spans) in panes.iter_mut().zip(&spans) {
+                pane.set_url_spans(generation, spans);
+            }
+        }
         let mut f = r.begin_frame();
         let mut bytes = 0;
         for (snap, pane, rect) in &mut panes {
@@ -483,7 +564,8 @@ fn steady(a: &Args) {
     #[cfg(not(feature = "gpu-timing"))]
     let timing = String::new();
     println!(
-        "JSON {{\"cmd\":\"steady\",\"content\":\"{}\",\"probe\":\"{}\",\"compact\":{},\"mode\":\"{}\",\"panes\":{},\"opacity\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}{}}}",
+        "JSON {{\"cmd\":\"steady\",\"links\":{},\"content\":\"{}\",\"probe\":\"{}\",\"compact\":{},\"mode\":\"{}\",\"panes\":{},\"opacity\":{},\"cols\":{},\"rows\":{},\"cell\":[{},{}],\"surface\":[{},{}],\"frames\":{},\"fps\":{:.1},\"frame_p50\":{:.3},\"frame_p99\":{:.3},\"build_upload_p50\":{:.4},\"build_upload_p99\":{:.4},\"gpu_wait_p50\":{:.3},\"upload_kb_per_frame\":{:.2}{}}}",
+        a.links,
         a.content,
         a.probe,
         a.compact,

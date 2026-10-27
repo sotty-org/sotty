@@ -41,6 +41,9 @@ pub enum Pending {
         reply_terminate: bool,
     },
     OpenLink(String),
+    /// 用默认 app 打开认出来的路径，它是一个符号链接（`docs/design/url-detect.md` §8 P4）。存的是
+    /// lstat 之前的路径，同一个链接连点两次认成同一个问题。
+    OpenPath(std::path::PathBuf),
     /// 粘到发起时的那个 pane（`tab` 里的）。
     Paste {
         tab: TabId,
@@ -49,7 +52,8 @@ pub enum Pending {
     },
 }
 
-/// 粘贴的原文可能是密码，链接里可能带 token：Debug 只给字节数，链接另给 scheme。
+/// 粘贴的原文可能是密码，链接里可能带 token：Debug 只给字节数，链接另给 scheme。路径可能带用户名、
+/// 项目名，只给字节数。
 impl fmt::Debug for Pending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -73,6 +77,10 @@ impl fmt::Debug for Pending {
                 .debug_tuple("OpenLink")
                 .field(&format_args!("{}", crate::sanitize::uri_for_log(uri)))
                 .finish(),
+            Pending::OpenPath(path) => f
+                .debug_tuple("OpenPath")
+                .field(&format_args!("<{} bytes>", path.as_os_str().len()))
+                .finish(),
             Pending::Paste { tab, pane, text } => f
                 .debug_struct("Paste")
                 .field("tab", tab)
@@ -95,6 +103,7 @@ impl Pending {
             (Pending::CloseWindow(a), Pending::CloseWindow(b)) => a == b,
             (Pending::Quit { .. }, Pending::Quit { .. }) => true,
             (Pending::OpenLink(a), Pending::OpenLink(b)) => a == b,
+            (Pending::OpenPath(a), Pending::OpenPath(b)) => a == b,
             (Pending::Paste { pane: a, .. }, Pending::Paste { pane: b, .. }) => a == b,
             _ => false,
         }
@@ -127,7 +136,7 @@ impl Pending {
             | Pending::CloseTabs { .. }
             | Pending::CloseWindow(_)
             | Pending::Quit { .. } => Answer::Confirm,
-            Pending::OpenLink(_) | Pending::Paste { .. } => Answer::Cancel,
+            Pending::OpenLink(_) | Pending::OpenPath(_) | Pending::Paste { .. } => Answer::Cancel,
         }
     }
 }
@@ -782,6 +791,11 @@ mod tests {
         );
         assert!(!link.contains("abc123"), "{link}");
         assert!(link.contains("https: <31 bytes>"), "{link}");
+        let path = format!(
+            "{:?}",
+            Pending::OpenPath("/Users/someone/secret/a.png".into())
+        );
+        assert_eq!(path, "OpenPath(<27 bytes>)");
         // 交给前端的效果里也一样：正文有链接全文。
         let effect = Effect::Show {
             id: 1,
@@ -887,6 +901,10 @@ mod tests {
         );
         assert_eq!(
             Pending::OpenLink("ssh://x".into()).answer_without_ui(),
+            Answer::Cancel
+        );
+        assert_eq!(
+            Pending::OpenPath("/tmp/a.png".into()).answer_without_ui(),
             Answer::Cancel
         );
         assert_eq!(

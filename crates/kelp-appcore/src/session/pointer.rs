@@ -515,7 +515,7 @@ impl Session {
         &self,
         win: WindowId,
         pos: (f64, f64),
-    ) -> Option<(PaneId, kelp_core::Hyperlink)> {
+    ) -> Option<(PaneId, HoveredLink)> {
         let g = self.pane_geom_at(win, pos)?;
         let point = cell_at(pos, g.origin, g.cell, g.grid)?;
         Some((g.id, self.panes.get(g.id)?.link_at(point)?))
@@ -523,18 +523,21 @@ impl Session {
 
     /// 悬停的链接记在它所在的 pane 上，别的 pane 的清掉（指针从一个 pane 挪到另一个，或者到了
     /// 别的窗口）。
-    pub(super) fn set_hover(
-        &mut self,
-        win: WindowId,
-        link: Option<(PaneId, kelp_core::Hyperlink)>,
-    ) {
+    pub(super) fn set_hover(&mut self, win: WindowId, link: Option<(PaneId, HoveredLink)>) {
         let mut changed = false;
         for (id, pane) in self.panes.iter_mut() {
             let want = link.as_ref().filter(|(at, _)| *at == id).map(|(_, l)| l);
-            if pane.hovered_link.as_ref().map(|l| l.id) == want.map(|l| l.id) {
+            if pane.hovered_link.as_ref().map(HoveredLink::key) == want.map(HoveredLink::key) {
                 continue;
             }
-            pane.view.set_hovered_link(want.map(|l| l.id));
+            // 两种链接的下划线分开画，换成一种时另一种清掉。
+            let (osc8, detected) = match want {
+                Some(HoveredLink::Osc8(l)) => (Some(l.id), None),
+                Some(HoveredLink::Detected(l)) => (None, Some(l.id)),
+                None => (None, None),
+            };
+            pane.view.set_hovered_link(osc8);
+            pane.view.set_hovered_url(detected);
             pane.hovered_link = want.cloned();
             changed = true;
         }
@@ -686,7 +689,7 @@ impl Session {
         let link = self.link_under(win, pos);
         self.set_hover(win, link.clone());
         if let Some((_, link)) = link {
-            self.open_link(win, &link.uri);
+            self.open_hovered(win, &link);
         }
     }
 

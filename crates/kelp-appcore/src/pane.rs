@@ -100,6 +100,57 @@ impl std::fmt::Debug for SpawnOptions {
     }
 }
 
+/// 指针下的链接：程序用 OSC 8 标的，或者从普通文字里认出来的（`docs/design/url-detect.md`）。
+/// 两种不会重叠：OSC 8 的格子不参与识别。
+#[derive(Clone, PartialEq, Eq)]
+pub enum HoveredLink {
+    Osc8(kelp_core::Hyperlink),
+    Detected(crate::url_detect::DetectedLink),
+}
+
+/// 悬停换没换链接按它比：OSC 8 的 id 和认出来的 id 各编各的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKey {
+    Osc8(kelp_core::HyperlinkId),
+    Detected(u32),
+}
+
+impl HoveredLink {
+    /// 打开、复制、状态栏显示的目标：OSC 8 的 URI，认出来的网址或路径原文。
+    pub fn target(&self) -> &str {
+        match self {
+            HoveredLink::Osc8(link) => &link.uri,
+            HoveredLink::Detected(link) => &link.target,
+        }
+    }
+
+    pub fn key(&self) -> LinkKey {
+        match self {
+            HoveredLink::Osc8(link) => LinkKey::Osc8(link.id),
+            HoveredLink::Detected(link) => LinkKey::Detected(link.id),
+        }
+    }
+
+    /// 认出来的路径（不是网址）：打开走 `open_path`，菜单是 Open File、Copy Path。
+    pub fn is_path(&self) -> bool {
+        matches!(self, HoveredLink::Detected(link) if link.kind == crate::url_detect::LinkKind::Path)
+    }
+}
+
+/// 链接可能带 token、用户名：Debug 不打原文，只打长度。
+impl std::fmt::Debug for HoveredLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HoveredLink::Osc8(kelp_core::Hyperlink { id, uri }) => f
+                .debug_struct("Osc8")
+                .field("id", id)
+                .field("uri_bytes", &uri.len())
+                .finish(),
+            HoveredLink::Detected(link) => f.debug_tuple("Detected").field(link).finish(),
+        }
+    }
+}
+
 pub struct Pane {
     pub pane_id: String,
     token: String,
@@ -126,8 +177,22 @@ pub struct Pane {
     pub view: kelp_render::PaneView,
     /// 子进程退出后 tab 保留，显示 "Process Exited"（设计草案 §4.5）。
     pub exited: Option<Option<ExitStatus>>,
-    /// 鼠标当前悬停的超链接，Cmd+点击时打开它。
-    pub hovered_link: Option<kelp_core::Hyperlink>,
+    /// 鼠标当前悬停的链接（OSC 8 的或认出来的），Cmd+点击时打开它。
+    pub hovered_link: Option<HoveredLink>,
+    /// 视口下面接着的几行，和快照在同一次持锁里拷（[`Pane::refresh_snapshot`]），只配这一份快照
+    /// 用：没拷的那次就清空。视图扩展不用，不随 `shared_snapshot` 共用。
+    below: crate::url_detect::BelowViewport,
+    /// 从普通文字里认出来的网址和路径（`docs/design/url-detect.md`），画之前按快照的 damage
+    /// 更新（[`Pane::draw_with_find`]），行号是最近一次画出来的快照的。
+    links: crate::url_detect::LinkCache,
+    /// `links` 是按哪一份快照（`snapshot_stamp`）更新的。从 0 起，快照的编号从 1 起，所以还没更新过
+    /// 时对不上。
+    links_stamp: u64,
+    /// 认出来的链接每变一次加一，交给 `PaneView::set_url_spans`。
+    link_generation: u64,
+    link_spans: Vec<kelp_render::UrlSpan>,
+    /// 上次取快照时 OSC 7 报的主机是本机（或者没报过）。不是的话是 ssh 里的会话，路径不认。
+    local_paths: bool,
     /// 显示出来的标题，按 [`Pane::shown_title`] 的六级取（已清理，不会是空的）。tab 栏、
     /// 窗口标题、session list 读它，渲染时不用为了读标题去锁内核。
     pub title: String,
@@ -244,6 +309,12 @@ impl Pane {
             view: kelp_render::PaneView::default(),
             exited: None,
             hovered_link: None,
+            below: Default::default(),
+            links: Default::default(),
+            links_stamp: 0,
+            link_generation: 0,
+            link_spans: Vec::new(),
+            local_paths: true,
             title: DEFAULT_TITLE.to_owned(),
             auto_title: String::new(),
             status_title: String::new(),
@@ -513,10 +584,15 @@ impl Pane {
     /// 锁内把变化写进快照，放锁后由调用方交给渲染端。不管内核写没写，编号都换新的：只滚动
     /// 视口、改尺寸时内核的写入次数（`source`）不一定变，内容却变了。
     pub fn refresh_snapshot(&mut self) -> Ref<'_, RenderSnapshot> {
+        // 主机名第一次要调 gethostname，放在锁外。
+        let local = local_hostname();
         let activity = {
             let mut core = self.core.lock();
-            core.snapshot(&mut self.snapshot.borrow_mut());
+            let mut snap = self.snapshot.borrow_mut();
+            core.snapshot(&mut snap);
             self.modes = core.modes();
+            self.below.refresh(&**core, &snap);
+            self.local_paths = osc7_is_local(core.cwd_host(), local);
             // 最后再读：写快照时可能解开了页，计数会变。
             core.compression_activity()
         };
@@ -922,8 +998,18 @@ impl Pane {
     }
 
     /// 视口里某个格子上现在的超链接。
-    pub fn link_at(&self, point: kelp_core::ViewPoint) -> Option<kelp_core::Hyperlink> {
-        self.core.lock().hit_test(point).hyperlink
+    pub fn link_at(&self, point: kelp_core::ViewPoint) -> Option<HoveredLink> {
+        if let Some(link) = self.core.lock().hit_test(point).hyperlink {
+            return Some(HoveredLink::Osc8(link));
+        }
+        // 认出来的按最近一次画出来的快照找，和屏上看到的一致。查找、拖滚动条、拖 tab 会只刷新快照
+        // 不画，这时缓存的位置和快照里的字对不上，按位置取字会拼出别的文字，所以不认，等下一次画。
+        if self.links_stamp != self.snapshot_stamp.get() {
+            return None;
+        }
+        self.links
+            .link_at(&self.snapshot.borrow(), point)
+            .map(HoveredLink::Detected)
     }
 
     /// 取快照（持锁只做这一件事），放锁后把这个 pane 画进 `frame` 里的 `rect`（逻辑像素）。
@@ -958,7 +1044,31 @@ impl Pane {
             f.spans(snap.viewport.top, snap.rows_count, snap.cols)
         });
         self.view.set_find_highlights(&spans);
+        self.update_links();
         frame.pane(&mut self.view, &mut self.snapshot.borrow_mut(), rect);
+    }
+
+    /// 按这一帧的快照更新认出来的链接，变了就把新的一份交给渲染端。快照的 damage 在 `frame.pane`
+    /// 里被渲染端吸收、清掉，所以每画一次调一次，不放进 `refresh_snapshot`（取了快照不一定画）。
+    fn update_links(&mut self) {
+        let snap = self.snapshot.borrow();
+        self.links_stamp = self.snapshot_stamp.get();
+        if self
+            .links
+            .update(&snap, self.below.rows(), self.local_paths)
+        {
+            self.link_generation += 1;
+            self.link_spans.clear();
+            self.link_spans
+                .extend(self.links.spans().map(|s| kelp_render::UrlSpan {
+                    row: s.row,
+                    start_col: s.start_col,
+                    end_col: s.end_col,
+                    id: s.id,
+                }));
+        }
+        self.view
+            .set_url_spans(self.link_generation, &self.link_spans);
     }
 
     /// 先刷新快照，再按这一帧的快照决定光标亮灭：反过来的话程序刚打开或关掉闪烁的那一帧
@@ -2385,7 +2495,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(&*link.uri, "file:///tmp/x.command", "{name}");
+        assert_eq!(link.target(), "file:///tmp/x.command", "{name}");
 
         assert!(pane.commit_text("\n"));
         wait_exit(&notes);

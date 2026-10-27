@@ -1605,7 +1605,7 @@ mod tests {
 
         let mut scratch = Scratch::default();
         let popup = WindowEffect::PopupMenu {
-            items: context_menu::grid_menu(false),
+            items: context_menu::grid_menu(None),
             at: (12.5, 40.0),
             facts: Facts::default(),
         };

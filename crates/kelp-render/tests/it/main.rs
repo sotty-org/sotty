@@ -12,6 +12,7 @@ mod gpu_errors;
 mod gpu_timing;
 mod image;
 mod image_vt;
+mod links;
 mod nerd_icons;
 mod offscreen;
 mod resize;

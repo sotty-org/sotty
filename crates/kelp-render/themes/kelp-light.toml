@@ -23,6 +23,8 @@ palette = ["#000000", "#b31d28", "#1a7f37", "#8a6a00", "#0969da", "#8250df", "#1
 cursor = "#1f2328"
 cursor_text = "#ffffff"
 selection_background = "#b4d5fe"
+# 认出来的网址和路径：4 号色，对背景 5.19:1
+link_foreground = "#0969da"
 
 [ui]
 chrome_background = "#ececf0"

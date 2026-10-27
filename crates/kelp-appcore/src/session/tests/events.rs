@@ -427,7 +427,7 @@ fn a_late_menu_choice_or_rename_after_detach_is_dropped() {
         WIN,
         ContextTarget::Grid {
             tab: fake.tab,
-            link: Some("https://example.com/a".into()),
+            link: Some(osc8_link("https://example.com/a")),
         },
     ));
 

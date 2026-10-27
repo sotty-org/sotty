@@ -124,6 +124,7 @@ pub struct TerminalOverrides {
     pub cursor_text: Option<Rgb>,
     pub selection_background: Option<Rgb>,
     pub selection_foreground: Option<Rgb>,
+    pub link_foreground: Option<Rgb>,
     /// 下标 0–255
     pub palette: BTreeMap<u8, Rgb>,
 }
@@ -164,6 +165,7 @@ impl TerminalOverrides {
                 "cursor_text" => set(&mut self.cursor_text),
                 "selection_background" => set(&mut self.selection_background),
                 "selection_foreground" => set(&mut self.selection_foreground),
+                "link_foreground" => set(&mut self.link_foreground),
                 "palette" if !palette_table => {
                     let Some(a) = v.as_array() else {
                         problems.push(problem(&path, "should be a list of 16 colors"));
@@ -223,6 +225,7 @@ impl TerminalOverrides {
         pick(&mut self.cursor_text, o.cursor_text);
         pick(&mut self.selection_background, o.selection_background);
         pick(&mut self.selection_foreground, o.selection_foreground);
+        pick(&mut self.link_foreground, o.link_foreground);
         self.palette.extend(&o.palette);
     }
 }
@@ -320,6 +323,7 @@ pub(super) fn parse(
         selection_fg: term.selection_foreground,
         ansi,
         indexed: term.palette.range(16..).map(|(&i, &c)| (i, c)).collect(),
+        link: term.link_foreground.unwrap_or(ansi[4]),
     };
     let appearance = appearance.unwrap_or_else(|| Appearance::from_background(terminal.bg));
     let ui = derive_ui(&terminal, appearance, &ui, &mut problems);
