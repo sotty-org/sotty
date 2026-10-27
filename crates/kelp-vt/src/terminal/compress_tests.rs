@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use kelp_core::{
-    GridSize, RenderSnapshot, SearchMatch, SearchQuery, SelectOp, SelectionKind, TerminalCore,
-    ViewPoint, ViewportScroll,
+    CompressStep, GridSize, RenderSnapshot, SearchMatch, SearchQuery, SelectOp, SelectionKind,
+    TerminalCore, ViewPoint, ViewportScroll,
 };
 
 use super::Terminal;
@@ -304,6 +304,30 @@ fn compress_step_leaves_activity_alone() {
     let activity = t.compression_activity();
     t.snapshot(&mut snap);
     assert_eq!(t.compression_activity(), activity, "什么都没变也算了活动");
+}
+
+/// 经过 `TerminalCore`（宿主用的接口）：还有能压的报 `Pending`，压完报 `Complete`；活动计数和
+/// `Terminal` 上的一样。
+#[test]
+fn the_core_interface_reports_pending_until_complete() {
+    let mut c = config();
+    c.size.cols = 60;
+    c.scrollback_bytes = 8 << 20;
+    let mut t = Terminal::new(c);
+    t.set_compress_all(false);
+    feed(&mut t, &mut Gen(5), 0..6000);
+    let activity = t.compression_activity();
+    let core: &mut dyn TerminalCore = &mut t;
+    assert_eq!(core.compression_activity(), activity);
+    let mut steps = 0;
+    while core.compress_step() == CompressStep::Pending {
+        steps += 1;
+        assert!(steps < 10_000);
+    }
+    assert!(steps > 2, "只压了 {steps} 页");
+    assert_eq!(core.compress_step(), CompressStep::Complete);
+    let packed = t.st.primary.pages.packed_slots();
+    assert_eq!(packed.iter().filter(|&&p| !p).count(), 2, "{packed:?}");
 }
 
 /// 视口里的行、选区两端所在的页不压。

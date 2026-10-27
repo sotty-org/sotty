@@ -28,10 +28,10 @@ use std::ops::{ControlFlow, Range};
 use std::time::{Duration, Instant};
 
 use kelp_core::{
-    ClearOutcome, ClipboardKind, CursorShape, FindOutcome, GridSize, HitInfo, Identity, KeyEvent,
-    Modes, MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot, SearchMatch,
-    SearchQuery, SearchSpace, SelectOp, SelectionKind, TermConfig, TermEvent, TerminalCore,
-    TextCluster, ViewPoint, ViewportScroll,
+    ClearOutcome, ClipboardKind, CompressStep, CursorShape, FindOutcome, GridSize, HitInfo,
+    Identity, KeyEvent, Modes, MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot,
+    SearchMatch, SearchQuery, SearchSpace, SelectOp, SelectionKind, TermConfig, TermEvent,
+    TerminalCore, TextCluster, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -1195,5 +1195,17 @@ impl TerminalCore for Terminal {
 
     fn title(&self) -> &str {
         &self.st.title
+    }
+
+    fn compression_activity(&self) -> u64 {
+        Terminal::compression_activity(self)
+    }
+
+    fn compress_step(&mut self) -> CompressStep {
+        if Terminal::compress_step(self) {
+            CompressStep::Pending
+        } else {
+            CompressStep::Complete
+        }
     }
 }
