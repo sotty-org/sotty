@@ -289,6 +289,8 @@
 - `$0` 是 `bash`，不是 `-bash`，按 `$0` 判断登录 shell 的写法会走另一边（`bash_dollar_zero_is_bash`）。
 - 关 tab（SIGHUP）时：【实测】真的登录 bash 只跑 EXIT trap，不读 `~/.bash_logout`（3.2、5.3）。Kelp 的 EXIT trap 本身看不出 shell 为什么退出（【实测】`$?`、`$BASH_COMMAND`、5.3 的 `BASH_TRAPSIG` 在挂断和正常退出时一样），所以先往 `/dev/tty` 写一个属性复位 `\e[m`：挂断以后终端写不进去，写不进去就不读 `~/.bash_logout`。这次写放在子 shell 里，因为 3.2 上写失败的字节会留在缓冲里，跟着下一次输出一起写出去。
   - 已知差异：手动 `kill -HUP` 一个还连着终端的 shell 时，终端还能写，所以仍会读 `~/.bash_logout`【实测，3.2、5.3；真的登录 bash 不读】。
+  - 已知差异：没有控制终端时（`setsid` 起的、stdin 是管道），`/dev/tty` 打不开，kelp.bash 不读 `~/.bash_logout`，真的登录 bash 会读【复查员实测】。【推断】产品里走不到：kelp.bash 只注入 Kelp 自己在 PTY 上起的 shell。
+  - 这个判断依赖时序：kelp-term 关 tab 时先发 SIGHUP，紧接着关 master（`hang_up_spawned`、`Adopted::hang_up`），bash 跑 EXIT trap 时终端已经写不进去。【复查员实测】bash 3.2 上关 master 晚 2 ms 以上就会读 `~/.bash_logout`；5.3 上 master 一直没关、也没人读时也会读。以后在发 SIGHUP 和关 master 之间加了耗时的步骤，这个判断就会失效，要先跑 `bash_skips_bash_logout_when_its_tab_closes`。
   - 没有改用自己接 SIGHUP 的办法：【实测】bash 5.3 在 trap 里恢复默认处理、再给自己发 SIGHUP 时，连 EXIT trap 都不跑。另外接了以后 bash 要等前台命令结束才跑 trap：【实测】当时 kelp-term 关 master 只挂断会话首进程，前台的 `sleep 30`（默认处理 SIGHUP）收不到，6 秒后 bash 和它都还在；kelp-term 改成也给前台进程组发 SIGHUP 以后，这一条不再成立。
   - 【实测】bash 3.2 挂断时多半连 EXIT trap 都不跑，真的登录 shell 也一样：经 kelp-term 挂断 10 次，真的登录 shell 0 次跑了、Kelp 1 次。测试是 `bash_skips_bash_logout_when_its_tab_closes`，它走 kelp-term 的 `Pty` drop；3.2 上它测不稳，所以 `bash_tty_check_after_hangup_leaves_nothing_behind` 另外在挂断的终端上直接跑那个条件，3.2 上换成 `{ …; }` 时它会失败。kelp-term 关 tab 的挂断方式改了以后要再跑一遍。
 - `logout` 在非登录 shell 里会报错，所以 Kelp 定义了一个 `logout` 函数，行为和 `exit` 一样；用户自己定义了 `logout` 函数或 alias 时不覆盖。
