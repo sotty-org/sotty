@@ -66,25 +66,28 @@ extension SettingsModel {
     }
   }
 
-  func editShortcut(_ command: ShortcutCommand, replacing: Int? = nil) {
-    guard let state = state.shortcuts, state.editable else { return }
+  @discardableResult
+  func editShortcut(_ command: ShortcutCommand, replacing: Int? = nil) -> Bool {
+    guard let state = state.shortcuts, state.editable,
+      state.commands.first(where: { $0.id == command.id }) == command,
+      replacing.map({ command.bindings.indices.contains($0) }) ?? true
+    else { return false }
     cancelShortcut()
     shortcutDraft = ShortcutDraft(
       command: command.id, title: command.title,
       revision: state.revision, bindings: command.bindings, replacing: replacing)
+    return true
   }
 
   func removeShortcut(_ command: ShortcutCommand, at index: Int?) {
-    guard state.shortcuts?.editable == true else { return }
-    editShortcut(command)
-    guard shortcutDraft != nil else { return }
+    guard index.map({ command.bindings.indices.contains($0) }) ?? true,
+      editShortcut(command) else { return }
     shortcutDraft?.isCapturing = false
     if let index { shortcutDraft?.bindings.remove(at: index) } else { shortcutDraft?.bindings = [] }
   }
 
   func restoreShortcut(_ command: ShortcutCommand) {
-    guard state.shortcuts?.editable == true else { return }
-    editShortcut(command)
+    guard editShortcut(command) else { return }
     shortcutDraft?.isCapturing = false
     shortcutDraft?.action = "shortcuts_restore"
     saveShortcut()

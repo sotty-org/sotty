@@ -206,6 +206,23 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertTrue(events.isEmpty)
   }
 
+  func testStaleCommandAndInvalidIndicesDoNotStartANewTransaction() throws {
+    model.removeShortcut(command, at: 0)
+    let draft = try XCTUnwrap(model.shortcutDraft)
+    XCTAssertFalse(model.editShortcut(command, replacing: 9))
+    model.removeShortcut(command, at: 9)
+    XCTAssertEqual(model.shortcutDraft, draft)
+
+    // 可编辑状态和新 revision 不能把旧菜单里的绑定重新包装成新提案。
+    model.state.shortcuts?.revision = 8
+    model.state.shortcuts?.commands[0].bindings = []
+    XCTAssertFalse(model.editShortcut(command))
+    model.removeShortcut(command, at: 1)
+    model.restoreShortcut(command)
+    XCTAssertEqual(model.shortcutDraft, draft)
+    XCTAssertTrue(events.isEmpty)
+  }
+
   func testRemovalDoesNotStartRecordingAndEscapeCancelsInlineDraft() {
     model.removeShortcut(command, at: 0)
     XCTAssertFalse(model.shortcutDraft!.isCapturing)
