@@ -697,6 +697,18 @@ fn bells_in_separate_feeds_stay_apart() {
     assert_eq!(ev, [TermEvent::Bell, TermEvent::Bell]);
 }
 
+/// 连着两次 feed 都不取事件，取完以后再响铃：`feed_start` 要跟着事件数组变短。PTY 线程一次持锁
+/// 会 advance 好几块才取事件，就是这种情况。
+#[test]
+fn bell_after_draining_several_feeds() {
+    let mut t = term();
+    t.advance(b"a", Instant::now());
+    t.advance(b"b", Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    assert_eq!(events_of(&mut t, b"\x07\x07"), [TermEvent::Bell]);
+}
+
 /// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
 #[test]
 fn resize_ends_sync_output_even_without_grid_change() {
