@@ -70,6 +70,8 @@ pub enum AppEffect {
     NewWindow(u64),
     /// 退出 app。
     Quit,
+    /// 新进程放弃了这次升级交接（kelp.h 的 HANDOFF_ABANDONED）：外壳不建窗口，直接退出。
+    HandoffAbandoned,
 }
 
 impl std::fmt::Debug for AppEffect {
@@ -88,6 +90,7 @@ impl std::fmt::Debug for AppEffect {
             Self::ReplyTerminate(ok) => f.debug_tuple("ReplyTerminate").field(ok).finish(),
             Self::NewWindow(seed) => f.debug_tuple("NewWindow").field(seed).finish(),
             Self::Quit => f.write_str("Quit"),
+            Self::HandoffAbandoned => f.write_str("HandoffAbandoned"),
         }
     }
 }

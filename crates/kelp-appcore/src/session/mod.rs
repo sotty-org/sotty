@@ -132,6 +132,8 @@ pub enum MainMsg {
         job: u64,
         reply: crate::find::Reply,
     },
+    /// 外壳报的磁盘上装的 Kelp（`kelp_app_set_installed_version`）：None 是和自己同一个构建。
+    UpdateAvailable(Option<crate::update::UpdateInfo>),
 }
 
 /// 后台读剪贴板图片、存文件的结果。`id` 对应 [`Session::image_pastes`] 里的那一次读。

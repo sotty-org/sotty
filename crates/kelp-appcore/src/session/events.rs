@@ -247,6 +247,7 @@ impl Session {
             #[cfg(unix)]
             MainMsg::ImageRead(read) => self.image_read(read),
             MainMsg::Find { win, job, reply } => self.find_reply(win, job, reply),
+            MainMsg::UpdateAvailable(update) => self.set_update_available(update),
         }
     }
 

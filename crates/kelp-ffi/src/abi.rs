@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 27;
+pub const ABI_VERSION: u32 = 28;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -171,6 +171,39 @@ pub struct KelpTermNotify {
     pub silent: bool,
 }
 
+/// `kelp_handoff_launch_s`：HANDOFF_LAUNCH 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpHandoffLaunch {
+    pub socket: KelpString,
+    pub nonce: KelpString,
+}
+
+/// `kelp_handoff_window_desc_s`：HANDOFF_WINDOWS 的一项。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpHandoffWindowDesc {
+    pub index: u64,
+    pub bytes: KelpString,
+}
+
+/// `kelp_handoff_windows_s`：HANDOFF_WINDOWS 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpHandoffWindows {
+    pub items: *const KelpHandoffWindowDesc,
+    pub count: usize,
+}
+
+/// `kelp_handoff_window_s`：`kelp_app_handoff_send` 的一项。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpHandoffWindow {
+    pub win: *mut crate::Window,
+    pub bytes: *const u8,
+    pub len: usize,
+}
+
 /// `kelp_effect_s` 的 `data`。读哪一项看 `tag`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -195,6 +228,8 @@ pub union EffectData {
     pub find_bar: KelpFindBar,
     pub find_status: KelpFindStatus,
     pub term_notify: *const KelpTermNotify,
+    pub handoff_launch: *const KelpHandoffLaunch,
+    pub handoff_windows: *const KelpHandoffWindows,
 }
 
 impl EffectData {
@@ -250,6 +285,21 @@ pub const EFFECT_FIND_STATUS: u32 = 37;
 pub const EFFECT_FIND_FRAME: u32 = 38;
 pub const EFFECT_RESTORABLE_CHANGED: u32 = 39;
 pub const EFFECT_TERM_NOTIFY: u32 = 40;
+pub const EFFECT_HANDOFF_LAUNCH: u32 = 41;
+pub const EFFECT_HANDOFF_COLLECT: u32 = 42;
+pub const EFFECT_HANDOFF_DONE: u32 = 43;
+pub const EFFECT_QUIT_RELAUNCH: u32 = 44;
+pub const EFFECT_HANDOFF_WINDOWS: u32 = 45;
+pub const EFFECT_HANDOFF_COMMITTED: u32 = 46;
+pub const EFFECT_HANDOFF_ABANDONED: u32 = 47;
+
+pub const HANDOFF_LAUNCH_NOT_FOUND: u8 = 0;
+pub const HANDOFF_LAUNCH_SIGNATURE: u8 = 1;
+pub const HANDOFF_LAUNCH_FAILED: u8 = 2;
+
+pub const INSTALLED_SAME: u8 = 0;
+pub const INSTALLED_NEW_BUILD: u8 = 1;
+pub const INSTALLED_NEW_VERSION: u8 = 2;
 
 pub const FIND_SEARCHING: u32 = 1;
 pub const FIND_CAPPED: u32 = 2;
@@ -311,6 +361,7 @@ pub const A11Y_ITEM_GROUP: u8 = kelp_appcore::session::A11yItem::GROUP;
 pub const A11Y_ITEM_NEW_TAB: u8 = kelp_appcore::session::A11yItem::NEW_TAB;
 pub const A11Y_ITEM_SIDEBAR_TOGGLE: u8 = kelp_appcore::session::A11yItem::SIDEBAR_TOGGLE;
 pub const A11Y_ITEM_GROUP_MENU: u8 = kelp_appcore::session::A11yItem::GROUP_MENU;
+pub const A11Y_ITEM_RESTART: u8 = kelp_appcore::session::A11yItem::RESTART;
 /// `kelp_a11y_action_e`（`A11yAction::from_raw` 认的值）。
 pub const A11Y_PRESS: u8 = 0;
 pub const A11Y_CLOSE: u8 = 1;
@@ -447,6 +498,7 @@ pub(crate) mod tests {
         u16 => "uint16_t",
         u32 => "uint32_t",
         u64 => "uint64_t",
+        i32 => "int32_t",
         i64 => "int64_t",
         f32 => "float",
         f64 => "double",
@@ -477,6 +529,14 @@ pub(crate) mod tests {
         KelpFindStatus => "kelp_find_status_s",
         KelpTermNotify => "kelp_term_notify_s",
         *const KelpTermNotify => "const kelp_term_notify_s *",
+        KelpHandoffLaunch => "kelp_handoff_launch_s",
+        *const KelpHandoffLaunch => "const kelp_handoff_launch_s *",
+        KelpHandoffWindowDesc => "kelp_handoff_window_desc_s",
+        *const KelpHandoffWindowDesc => "const kelp_handoff_window_desc_s *",
+        KelpHandoffWindows => "kelp_handoff_windows_s",
+        *const KelpHandoffWindows => "const kelp_handoff_windows_s *",
+        KelpHandoffWindow => "kelp_handoff_window_s",
+        *const KelpHandoffWindow => "const kelp_handoff_window_s *",
         *const KelpRect => "const kelp_rect_s *",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
@@ -641,6 +701,26 @@ pub(crate) mod tests {
                     silent: bool,
                 ]
             ),
+            layout!(
+                "kelp_handoff_launch_s",
+                KelpHandoffLaunch,
+                [socket: KelpString, nonce: KelpString]
+            ),
+            layout!(
+                "kelp_handoff_window_desc_s",
+                KelpHandoffWindowDesc,
+                [index: u64, bytes: KelpString]
+            ),
+            layout!(
+                "kelp_handoff_windows_s",
+                KelpHandoffWindows,
+                [items: *const KelpHandoffWindowDesc, count: usize]
+            ),
+            layout!(
+                "kelp_handoff_window_s",
+                KelpHandoffWindow,
+                [win: *mut crate::Window, bytes: *const u8, len: usize]
+            ),
             layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -730,6 +810,8 @@ pub(crate) mod tests {
             find_bar: KelpFindBar,
             find_status: KelpFindStatus,
             term_notify: *const KelpTermNotify,
+            handoff_launch: *const KelpHandoffLaunch,
+            handoff_windows: *const KelpHandoffWindows,
         ]
     }
 
@@ -818,6 +900,19 @@ pub(crate) mod tests {
             c("KELP_EFFECT_FIND_FRAME", EFFECT_FIND_FRAME),
             c("KELP_EFFECT_RESTORABLE_CHANGED", EFFECT_RESTORABLE_CHANGED),
             c("KELP_EFFECT_TERM_NOTIFY", EFFECT_TERM_NOTIFY),
+            c("KELP_EFFECT_HANDOFF_LAUNCH", EFFECT_HANDOFF_LAUNCH),
+            c("KELP_EFFECT_HANDOFF_COLLECT", EFFECT_HANDOFF_COLLECT),
+            c("KELP_EFFECT_HANDOFF_DONE", EFFECT_HANDOFF_DONE),
+            c("KELP_EFFECT_QUIT_RELAUNCH", EFFECT_QUIT_RELAUNCH),
+            c("KELP_EFFECT_HANDOFF_WINDOWS", EFFECT_HANDOFF_WINDOWS),
+            c("KELP_EFFECT_HANDOFF_COMMITTED", EFFECT_HANDOFF_COMMITTED),
+            c("KELP_EFFECT_HANDOFF_ABANDONED", EFFECT_HANDOFF_ABANDONED),
+            b("KELP_HANDOFF_LAUNCH_NOT_FOUND", HANDOFF_LAUNCH_NOT_FOUND),
+            b("KELP_HANDOFF_LAUNCH_SIGNATURE", HANDOFF_LAUNCH_SIGNATURE),
+            b("KELP_HANDOFF_LAUNCH_FAILED", HANDOFF_LAUNCH_FAILED),
+            b("KELP_INSTALLED_SAME", INSTALLED_SAME),
+            b("KELP_INSTALLED_NEW_BUILD", INSTALLED_NEW_BUILD),
+            b("KELP_INSTALLED_NEW_VERSION", INSTALLED_NEW_VERSION),
             c("KELP_FIND_SEARCHING", FIND_SEARCHING),
             c("KELP_FIND_CAPPED", FIND_CAPPED),
             c("KELP_FIND_TOO_LONG", FIND_TOO_LONG),
@@ -855,6 +950,7 @@ pub(crate) mod tests {
             b("KELP_A11Y_ITEM_NEW_TAB", A11Y_ITEM_NEW_TAB),
             b("KELP_A11Y_ITEM_SIDEBAR_TOGGLE", A11Y_ITEM_SIDEBAR_TOGGLE),
             b("KELP_A11Y_ITEM_GROUP_MENU", A11Y_ITEM_GROUP_MENU),
+            b("KELP_A11Y_ITEM_RESTART", A11Y_ITEM_RESTART),
             b("KELP_A11Y_PRESS", A11Y_PRESS),
             b("KELP_A11Y_CLOSE", A11Y_CLOSE),
             b("KELP_A11Y_SHOW_MENU", A11Y_SHOW_MENU),
