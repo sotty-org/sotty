@@ -1,21 +1,32 @@
 # 升级时 shell 不断：设计
 
-> kelp-e2 · 2026-10-27 · 状态：草案，只有文档，等用户定第 0 节的几项。base main e9c86254。
+> kelp-e2 · 2026-10-27 · 状态：D1–D6 用户和 kelp-10 已定（§0），D7 等手动核对，§2.5 的角落按钮等用户选。只有文档，还没写代码。初稿 base main e9c86254，这一版 base main 94af0d63。
 > 依据：原型 `docs/research/handoff-proto.md`（下文写"原型 §n"）。kelp-vt 状态的导出、导入和 kelp-term、appcore 的接口归 kelp-d9，他的方案全文在他的 scratchpad（`vt-export-plan.md`），本文第 4.3 节写的是我们对过的结果。
 >
 > 标注：【实测】原型或别的测量跑过；【读源码】看过代码（文件:行号，main e9c86254）；【推断】没验证；【待验证】要量或者要人在场；【d9 定】kelp-d9 能定的；【待定】要用户或 kelp-10 定。
 
-## 0. 要用户定的
+## 0. 已定的和要定的
 
-| # | 问题 | 选项 | 建议 |
-|---|---|---|---|
-| D1 | 谁来触发交接（§2） | A 菜单 "Restart Kelp"；B `kelp restart` 命令；C 发现磁盘上的包换了就提示 | 先做 A 和 B，C 等有了自动更新再做 |
-| D2 | `scripts/macos-dev.sh --install` 发现 Kelp 在跑（§2.4） | 照旧拒绝；照装，再提示用户自己选 Restart Kelp；照装并且自动交接 | 照装；加 `--restart` 时自动交接，不加只提示 |
-| D3 | 交接做不了时问不问用户（§5.3） | 每次都问；不问，直接退回普通退出 | 问，见 §5.3 的提示框 |
-| D4 | 有 kitty 图片的 pane 怎么办（§4.3） | 图片丢掉，其余照交（已实现，kelp-d9 的原型）；第一版把图片也完整交过去 | 图片和第一版一起做（kelp-d9 推断约 1 天），上线前不留这个缺口 |
-| D5 | 旧进程在交接途中崩溃，新进程已经收齐了状态（§5.2） | 新进程接手；新进程也退出 | 接手 |
-| D6 | 新包要不要验签名（§3.2） | 验：同一个 bundle id，签名有效，证书和旧的同一个团队；不验 | 验 |
-| D7 | 权限归属（TCC）的手动核对结果出来以后怎么走（§7） | 见 §7 的两条路 | 等结果 |
+2026-10-27 用户定（kelp-10 转达），D5、D6 由 kelp-10 按建议定：
+
+| # | 问题 | 定了什么 |
+|---|---|---|
+| D1 | 谁来触发交接（§2） | A 菜单 "Restart Kelp"，另外在 chrome 上加一个按钮（§2.5）。B `kelp restart` 照做，给 `--install --restart` 用，不在 app 的界面上出现。C（发现包换了就提示）没单独定，§2.5 的"只在需要时显示"会用到它 |
+| D2 | `scripts/macos-dev.sh --install` 发现 Kelp 在跑（§2.4） | 照装；加 `--restart` 时自动交接，不加只提示 |
+| D3 | 交接做不了时问不问用户（§5.3） | 弹框问 |
+| D4 | 有 kitty 图片的 pane 怎么办（§4.3） | 上线的第一版就要把图片完整交过去。H1 的原型可以先丢图片（已经实现），上线前必须补上 |
+| D5 | 旧进程在交接途中崩溃，新进程已经收齐了状态（§5.2） | 新进程接手 |
+| D6 | 新包要不要验签名（§3.2） | 验：同一个 bundle id，签名有效，证书和旧的同一个团队 |
+| D7 | 权限归属（TCC）的结果出来以后怎么走（§7） | 等用户做手动核对 |
+
+还要用户选的：
+
+| # | 问题 | 见 |
+|---|---|---|
+| D8 | 角落按钮一直显示，还是只在装了新版本、需要重启时才显示 | §2.5.1 |
+| D9 | 角落按钮的图标 | §2.5.2 |
+| D10 | 侧栏折叠时角落放在哪 | §2.5.3 |
+| D11 | 侧栏在右边时角落放右下（跟着侧栏）还是右上 | §2.5.3 |
 
 ## 1. 范围
 
@@ -56,14 +67,14 @@
   - 要一处不打扰的提示 UI（不是 alert），和 Rust 自绘的 chrome 怎么放还没设计；
   - 以后有了自动更新，更新器装完会直接走 B，C 的用处就小了。
 
-### 2.2 建议
+### 2.2 定了的
 
-先做 A 和 B（D1）。两条共用一套交接，A 只多一个菜单项，B 只多一个 IPC 方法。C 等有了更新机制再定。
+做 A 和 B，再加 §2.5 的角落按钮（D1）。三条共用一套交接：A 是一个菜单项，B 是一个 IPC 方法，角落按钮和菜单项走同一条命令。B 不在 app 的界面上出现（菜单、按钮、设置里都没有），只给脚本和以后的更新器用。C 不单做提示 UI；D8 选"只在需要时显示"的话，C 的监视就是这个按钮的信号来源。
 
 ### 2.3 什么时候不该交接
 
 - 有 pane 正在交接（不重入）。
-- 有模态的东西开着：提示框、sheet、改名输入框、拖 tab 的会话。【推断】这些状态没法交，等它们结束再开始；A 的菜单项此时置灰，B 回 "busy"。
+- 有模态的东西开着：提示框、sheet、改名输入框、拖 tab 的会话。【推断】这些状态没法交，等它们结束再开始；A 的菜单项和角落按钮此时置灰，B 回 "busy"。
 - 输入法正在组字：组字取消（和切 tab 一样，`Pane::composing`）。
 
 ### 2.4 `scripts/macos-dev.sh --install`
@@ -72,7 +83,7 @@
 
 不能直接把拒绝去掉：旧包会被删掉，而旧进程还在用它。【推断】已经映射进内存的可执行文件和 framework 没事（inode 还在），但之后按路径懒加载的资源（图标、Assets.car、本地化字符串）会找不到，或者因为路径没变，读到的是新包里的。
 
-建议（D2）：
+定了的（D2）：
 
 1. Kelp 在跑时照装，但旧包不删：留在 `$install_dir/.Kelp.app.XXXXXX/old.app`，打印这个路径。
 2. 不加 `--restart`：打印 "Kelp is running; choose Restart Kelp in the Kelp menu to switch to the new version"，结束。
@@ -80,6 +91,84 @@
 4. 下次 `--install` 开始时，删掉目标目录里的 `.Kelp.app.*`，但跳过 old.app 还是某个在跑的进程的可执行文件的那些（复用 `refuse_if_running` 判断"在跑"的那段，取不到时当作在跑）。
 
 这一项归 kelp-e2（脚本），依赖 B。
+
+### 2.5 角落按钮（app 级控件的角落）
+
+用户定了要在 chrome 上加一个按钮：侧栏在左边时放左下角，tab 条在顶部时放右上角。以后的账号入口也放在这里，所以这一块按"放 app 级控件的角落"来设计，不是只放一个按钮。布局、命中、画法和 kelp-9c 对过（tab 条和侧栏归他），标【9c 定】的是他定的。下面的现状都是【读源码】main 94af0d63：
+
+- tab 在上方：加号跟在最后一个 tab 后面，tab 多了贴着 tab 栏右边（`crates/kelp-appcore/src/tabbar.rs` 的 `row_layout`）。右上角现在没有东西。
+- 侧栏（左或右）：头部是红绿灯、开关、加号，下面一行是节标题 "Tabs" 和分组按钮，再往下是 tab 列表，一直到窗口底边（`tabbar::Layout`）。侧栏底部现在没有东西。
+- 侧栏折叠：网格上方留一条（A2 的 title strip），开关和加号挪到这一条里（`chrome.rs` 开头的注释）：左侧布局在这一条的左端，紧跟红绿灯；右侧布局在右端（`Anchor::End`），因为侧栏从右边滑出来。
+- 没有"隐藏 tab 条"的配置项：tab 条或侧栏总有一个在。
+- 按钮都是 Rust 画的图标（`kelp_render::ui::Icon`），命中是 `tabbar::Hit`，tooltip 由 `tabbar::tooltip_at` 给，无障碍元素经 A2b 的 chrome 查询交给 Swift（`docs/design/macos-accessibility.md` §7.2）。
+
+#### 2.5.1 什么时候显示（D8）
+
+| 选项 | 做法 | 好处 | 代价 |
+|---|---|---|---|
+| a. 一直显示 | 角落里一直有一个重启按钮 | 简单，不用监视包；同版本重启也随手可点 | 绝大多数时间用不到，占一个位置；用户可能误以为要经常点 |
+| b. 只在需要时显示 | 发现磁盘上装了别的版本（§2.1 的 C）才出现，平时角落是空的 | 出现就说明有事要做，不打扰 | 要做 C 的监视（Swift，kqueue 盯包所在的目录，空闲时不唤醒）；同版本重启只能走菜单 |
+| c. 一直显示，需要时加标记 | 平时是普通的重启按钮；装了新版本时按钮上加一个强调色的点，tooltip 换成说明 | 位置固定，不跳；有事时看得出来 | a 和 b 的代价都有 |
+
+- 建议 **b**。理由：重启本身没有用处，只有装了新版本才有；角落以后还要放账号，平时少一个按钮更干净。同版本重启（开发时用）走菜单就够了。
+- 角落里没有控件时宽度为 0，不占位置，也不固定留着【9c 定】：按钮出现时 tab 变窄一次，和新开一个 tab 一样；一直留着的话大部分时间空着浪费。等账号入口来了，角落就一直有东西。
+- 按钮的文案（title-style 和 sentence-style 按 AGENTS.md）：
+  - tooltip：b 和 c 是 "Kelp 1.2 is installed. Restart to use it."（版本号是新包的 `CFBundleShortVersionString`）；a 是 "Restart Kelp"；
+  - 无障碍的 label 是 "Restart Kelp"，b 和 c 的 help 和 tooltip 一样。
+
+#### 2.5.2 图标（D9）
+
+不用 sparkles。候选都是线条图标，和现有的加号、侧栏开关一个粗细，画在 kelp-render 里（`Icon` 加一项，和喇叭、文件夹一样用 SDF 画，颜色由调用方给【9c 定】）。kelp-9c 开工时先出一张示意页，经 kelp-10 给用户看，和喇叭图标那次一样：
+
+| 选项 | 样子 | 说明 |
+|---|---|---|
+| a. 圆箭头 | 一个顺时针、带箭头的圆弧 | 最常见的"重新开始"；但浏览器里它是"刷新页面"，用户可能以为是刷新终端 |
+| b. 圆圈里一个向上的箭头 | 细线圆圈，中间一个朝上的箭头 | 表示"升级"；和 D8 的 b 配合，出现就是"有新版本"。不用方框加箭头：那是 macOS 的"共享" |
+| c. 文字按钮 | 圆角的小胶囊，写 "Restart"（title-style，没有图标） | 最清楚，不用猜；但比图标宽（约 60 pt），窄窗口里先挤 tab |
+
+建议 **b**（配合 D8 选 b）。D8 选 a 的话用 a。kelp-9c 倾向 a；示意页里 a 和 b 都画出来，让用户看着选。
+
+#### 2.5.3 各种布局下放在哪（D10）
+
+| 布局 | 位置 | 说明 |
+|---|---|---|
+| tab 在上方 | tab 栏右端 | 【9c 定】加号和 tab 露出来的区域在角落左边结束，tab 多了贴着角落的左边，不是窗口的右边 |
+| 侧栏在左、展开 | 侧栏底部新加一行（footer），固定 28 pt | 【9c 定】不跟头部一样高：头部跟着标题栏的高度变。tab 列表露出来的区域在 footer 上面结束。footer 只在角落有东西时出现 |
+| 侧栏在右、展开（D11） | 建议同上：侧栏底部的 footer，在窗口的右下角 | 角落跟着侧栏走：用户换侧栏的位置，账号入口也跟着侧栏。另一种是右上：网格上方那一条的右端，但这一条在右侧布局里是窗口的拖动区，kelp-9c 不建议 |
+| 侧栏折叠（左或右） | 见下面的选项（D10） | 侧栏没了，footer 也没了 |
+| 侧栏正在滑进滑出 | 【9c 定】footer 是侧栏的一部分，跟着一起滑；title strip 里的角落等滑完再出现，不单做角落自己的平移动画 | |
+| 侧栏挤到最窄（96 pt） | footer 里账号名先截断、再藏，重启图标最后藏 | |
+| 全屏 | 同上面各行 | 全屏时 tab 条和侧栏还在（Rust 自绘）。全屏而且菜单栏一直显示时整个布局往下挪（`Chrome::shift_down`），角落也要跟着挪【9c 定】 |
+
+侧栏折叠时的选项（D10）：
+
+- a. 网格上方那一条（title strip）里：左侧布局放在这一条的右端（开关和加号在左端）；右侧布局放在开关和加号的左边，开关和加号仍然贴着最右边【9c 定】。和 tab 在上方时差不多是同一个角，用户好找。
+- b. 不显示，只留菜单。折叠的用户要的就是干净；但 D8 选 b 时用户会看不到"有新版本"。
+- c. 浮在网格的右下角。会盖住终端的内容（最后一行的右端常常就是光标所在），不建议。
+
+建议 **a**。
+
+#### 2.5.4 以后加上账号入口
+
+- 横排（tab 在上方、title strip）：从右往左是 [账号][重启]。账号一直在，放在最外侧，位置固定；重启是临时的，放在它里侧，出现和消失都不会挪动账号。
+- footer（侧栏展开）：账号靠左（图标加名字，侧栏有宽度放得下名字）；重启靠右。
+- 窗口太窄时：tab 本来就不藏，只缩到最窄（`MIN_TAB_WIDTH`）再整排平移；然后加号先藏（还有 ⌘T），角落最后才藏【9c 定】。角落里先藏重启（还有菜单），账号最后。【推断，9c】上方布局的最小宽度就是网格的最小宽度，一般窄不到这一步。
+- 其他 app 级的东西（例如以后的通知中心）照同样的规矩往里排；超过两个以后再看要不要收进一个菜单。
+
+#### 2.5.5 实现和归属
+
+- **布局**（chrome.rs，【9c 定】）：`Chrome` 加一块 `corner` 矩形，`chrome::layout` 按位置、折叠、全屏算，输入里加"角落里有几个控件"（0 时宽度为 0）。另外要改的：
+  - `Chrome::shift_down` 跟着平移 corner；
+  - `chrome::min_size`：左右布局的最小高度现在是 `max(网格最小高度, 头部)`，加了 footer 以后要放得下头部、节标题那一行和 footer【推断，9c】；
+  - 拖动窗口的区域：tab 栏、侧栏头部、title strip 现在整条都在拖动区里，由 `tabbar::hit` 把按钮排除；角落照样排除，不然在按钮上按下会拖窗口。
+- **命中和 tooltip**（tabbar.rs，【9c 定】）：tab 栏横排时露出来的区域现在是 `bar.x + bar.w - PLUS_WIDTH - start`，再减掉角落的宽度；侧栏的露出区（`area`）再减掉 footer。`Hit` 加 `Corner(CornerItem)`，`CornerItem` 先只有 `Restart`，以后加 `Account`。`tooltip_at` 加上角落。点了发 `RESTART` 命令（和菜单项同一条，§8）。
+- **和拖 tab、分组不打架**（【事实，9c】）：tab 拖到侧栏边上的自动滚动（`tabdrag::edge_speed`）按露出区的两头算，指针在整条侧栏里都算数，在 footer 上就和在头部上一样按最快速度往下滚，不用单独处理。分组标题和落点都排在露出区里。要补的只有一处：拖着 tab 在 footer 上松手落到哪，【推断】照在头部上松手的逻辑，夹到最近的一格，实现时核对。
+- **画**（tabbar.rs 和 kelp-render）：`Icon` 加 D9 选的图标，悬停、按下的样子和侧栏开关一样。动 kelp-render 的 `ui/mod.rs`、`draw.rs`、`shader.wgsl` 之前先告诉 kelp-b1。
+- **重画**：chrome 是单独的一层。"装了新版本"的状态变了，要请求 chrome 那一层重画【推断，9c】。
+- **无障碍**（【9c 定】）：A2b 的 chrome 查询（macos-accessibility.md §7.2）把角落的按钮排在最后（上方布局时它在最右，footer 时在最下，和画的顺序一致），种类是 button，label "Restart Kelp"。新种类的编号由 kelp-d9 在 kelp.h 里定。Swift 只要认这个新种类。
+- **"装了新版本"的信号**（D8 选 b 或 c 时）：Swift 监视 `Bundle.main.bundleURL` 所在的目录（`DispatchSource` 的文件系统对象源，底下是 kqueue，空闲时不唤醒），变了以后等它稳定（安装时会先挪走旧包、再挪进新包，§2.4），读新包 `Info.plist` 的版本，和自己的不同就经 kelp.h 告诉 Rust（`kelp_app_set_installed_version`，§8）。Rust 记下来，决定角落里显示不显示。
+- **归属**（kelp-9c 同意）：chrome.rs、tabbar.rs、kelp-render 的图标归 kelp-9c，【推断，9c】连测试约 300–500 行；`RESTART` 命令和"装了新版本"的状态归 kelp-d9（appcore 的 session）；Swift 的菜单项、监视包、无障碍的新种类归 kelp-e2。
+- **自动验证**：都是纯函数和进程内的测试。chrome 的布局对每种位置、折叠、滑动中途、全屏（含 `shift_down`）、挤到最窄、窄窗口都断言角落的矩形，tab 区不和它重叠，拖动区不含它，最小尺寸放得下 footer；拖 tab 在 footer 上松手的落点；命中和 tooltip 对角落的每个控件各测一次；A2b 的查询里角落的元素排在最后；Swift 的监视用临时目录（`/private/tmp` 下）里挪包、换 `Info.plist` 来测，不碰 /Applications。
 
 ## 3. 流程
 
@@ -213,7 +302,7 @@
   - 压着的页原样拷字节；常驻的页先用压缩页的编码，太慢就改成直接拷格子数组。
 - 不交：跟配置走的（identity、默认调色板、scrollback 上限、OSC 长度上限、sync_timeout、剪贴板策略、默认光标形状）用新进程的配置；selection、搜索、events、没应答的 OSC 52 读请求（等于用户拒绝）。
   - 新的 scrollback 上限变小：导入以后照常从最老的页修剪；变大：照收。解析到一半的 OSC 超过新的上限：按溢出整条丢掉。
-- kitty 图片：第一阶段（kelp-10 定）导出不失败，丢掉图片和摆放，其余照交，丢了几张、几个摆放写在导出报告里；原型已经这样做。图片完整交接【推断】约 1 天，等原型的数出来，连同 unicode placeholder 在丢图以后的样子一起报给 kelp-10。第一版要不要把图片一起做是 D4。
+- kitty 图片：第一阶段（kelp-10 定）导出不失败，丢掉图片和摆放，其余照交，丢了几张、几个摆放写在导出报告里；原型已经这样做。图片完整交接【推断】约 1 天，等原型的数出来，连同 unicode placeholder 在丢图以后的样子一起报给 kelp-10。D4 定了：上线的第一版要把图片完整交过去，图片单独一支（§9 的 H1b，kelp-d9），在用户能用到这个功能之前合进去。
 
 ## 5. 失败
 
@@ -242,12 +331,11 @@
 ### 5.3 什么时候问用户
 
 - 交接成功：不问，也不提示。旧版本的 "Quit Kelp?"（有进程在跑时问，`crates/kelp-appcore/src/closing.rs:123`）不弹：shell 不会断。
-- 停读之前就知道交接做不了（§5.1）：建议问（D3）。提示框：
+- 停读之前就知道交接做不了（§5.1）：弹框问（D3 已定）。提示框：
   - 标题 "Kelp can't keep your sessions while restarting."；
   - 说明写原因，例如 "The installed version can't read this version's sessions." 或 "The installed copy of Kelp isn't signed by the same developer."；
   - 按钮 "Restart Anyway"（走普通退出，再起新版本；有进程在跑时照常再问一次 "Quit Kelp?"）和 "Cancel"。
   - B 的命令行入口不弹框，返回失败和原因；脚本按 §2.4 提示。
-  - 另一种做法（D3 的第二个选项）：不问，直接退回普通退出。省一个提示框，但用户会意外丢掉会话。不建议。
 - 停读以后回退（§5.2）：不弹框，在窗口里给一条不打断的提示 "Kelp couldn't restart. Your sessions are still open."【待定：放在哪里要和 chrome 一起设计；第一版可以先用 alert】。
 
 ### 5.4 旧版本没有交接能力
@@ -297,6 +385,8 @@
 | `KELP_EFFECT_HANDOFF_DONE` | 收到 STARTED。Swift 隐藏窗口，再调下面的退出 |
 | `kelp_app_handoff_exit(app)` | 不返回：写完日志 `_exit(0)` |
 | `KELP_EFFECT_HANDOFF_FAILED` | 带原因码和是不是已经停过读；Swift 按 §5.3 决定弹框还是提示 |
+| `kelp_app_set_installed_version(app, version)` | D8 选 b 或 c 时：Swift 发现磁盘上的包换成了别的版本，告诉 Rust（空表示和自己一样）；Rust 决定角落按钮显示不显示、tooltip 写什么（§2.5） |
+| A2b chrome 查询里的新种类 | 角落的按钮（§2.5.5）；随 A2b 的 ABI 一起排，不单独加号 |
 
 新进程这边：
 
@@ -317,14 +407,17 @@
 
 | 支 | 内容 | 归属 | 依赖 |
 |---|---|---|---|
-| H0 | kelp.h 草案（§8），kelp-10 核 | kelp-d9 起草，kelp-e2 看 Swift 那一半 | 本文定了以后 |
-| H1 | kelp-vt 的 export/import 原型和测量（`dev/kelp-vt-export`，方案已发 kelp-10） | kelp-d9 | 无，可以先做 |
+| H0 | kelp.h 草案（§8），kelp-10 核 | kelp-d9 起草，kelp-e2 看 Swift 那一半 | D8–D10 定了以后（角落按钮要不要 `kelp_app_set_installed_version`） |
+| H1 | kelp-vt 的 export/import 原型和测量（`dev/kelp-vt-export`，方案已发 kelp-10）；图片先丢 | kelp-d9 | 无，可以先做 |
+| H1b | kelp-vt：kitty 图片完整交接（D4） | kelp-d9 | H1 |
 | H2 | kelp-term：`Pty::into_handoff`、`Pty::adopt`、对非子进程的退出检测 | kelp-d9 | 无 |
-| H3 | kelp-ipc、appcore、ffi：交接协议、会话描述、§4.1 的锁和接管、`_exit` 退出、kelp-vt 接进 `TerminalCore`、`kelp restart` 的 IPC 方法和 kelp-cli 命令 | kelp-d9 | H0、H1、H2 |
-| H4 | Swift：菜单项、验签、`openApplication`、窗口描述的编解码、`kelp_window_adopt`、交接起的实例跳过 AppKit 恢复、退出顺序、§5.3 的提示 | kelp-e2 | H0；接真库的测试要 H3 |
+| H3 | kelp-ipc、appcore、ffi：交接协议、会话描述、§4.1 的锁和接管、`_exit` 退出、kelp-vt 接进 `TerminalCore`、`RESTART` 命令、"装了新版本"的状态、`kelp restart` 的 IPC 方法和 kelp-cli 命令 | kelp-d9 | H0、H1、H2 |
+| H4 | Swift：菜单项 "Restart Kelp"、验签、`openApplication`、窗口描述的编解码、`kelp_window_adopt`、交接起的实例跳过 AppKit 恢复、退出顺序、§5.3 的提示 | kelp-e2 | H0；接真库的测试要 H3 |
 | H5 | `scripts/macos-dev.sh --install` 和 `--restart`（§2.4） | kelp-e2 | H3 的 `kelp restart` |
-| H6 | 包换了就提示（C，如果 D1 选了） | 以后再排 | 更新机制 |
+| H6 | 角落按钮的 chrome：`Chrome::corner`、`Hit::Corner`、tooltip、图标、A2b 查询里的新种类（§2.5.5） | kelp-9c | D8–D10；点了要发的 `RESTART` 命令在 H3 |
+| H7 | Swift：监视包有没有换，经 `kelp_app_set_installed_version` 告诉 Rust；无障碍认角落按钮这个新种类（D8 选 a 时只做后一半） | kelp-e2 | H0、H6 |
 
+- 上线的顺序：H1b 和 H6、H7 都合进去以后，用户才能用到这个功能（D4 要图片，D1 要按钮）。没合齐之前菜单项和角落按钮都不出现，`kelp restart` 只给开发用。
 - H1、H2 可以和 H0 并行（只碰各自 crate 内部，不改 kelp.h）。
 - 每人同时 1 支在做、1 支在复查，照旧。
 - 上线前的手动核对攒成一批交给用户（§10.3）。
@@ -357,7 +450,7 @@
 
 ### 10.3 留给用户的手动核对（攒一批）
 
-真实的 .app 经 LaunchServices 起、真窗口、真的权限框只能人来：Restart Kelp 前后 shell 和 vim、正在跑的 agent 不断；窗口位置、全屏、多块屏幕、别的 Space；Dock 和菜单栏的样子；§7 的权限归属（就是原型 §3.2）；`--install --restart`。
+真实的 .app 经 LaunchServices 起、真窗口、真的权限框只能人来：Restart Kelp 前后 shell 和 vim、正在跑的 agent 不断；窗口位置、全屏、多块屏幕、别的 Space；Dock 和菜单栏的样子；§7 的权限归属（就是原型 §3.2）；`--install --restart`；角落按钮在每种布局（上方、左右侧栏、折叠、全屏、窄窗口）里的位置和样子，装了新版本以后出现（D8 选 b 时），点了能重启，VoiceOver 读得到。
 
 ## 11. 待验证汇总
 
