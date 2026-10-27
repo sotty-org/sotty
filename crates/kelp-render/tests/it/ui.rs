@@ -800,6 +800,56 @@ fn folder_is_an_outline_with_a_tab_on_the_top_left_at_1x_and_2x() {
     }
 }
 
+/// tab 上的响铃标记（实心喇叭加一道声波）在 1x 和 2x 下都和参考图一致，和同一格里的圆点放在一起
+#[test]
+fn speaker_icon_matches_the_golden_images_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, _) = icons_drawn(scale, &[Icon::Dot, Icon::Speaker]);
+        let name = format!("speaker_icon_{scale}x.png");
+        save_sized(&name, w, &img);
+        golden(&name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 喇叭：中间那一行是两段分开的墨迹，左边一段是实心的喇叭（从左边三分之一里起，没有空心），
+/// 右边一段是声波，在右边三分之一里；喇叭口比左边的方块高，最上面的墨迹在喇叭口，不在声波上
+#[test]
+fn speaker_is_solid_and_faces_right_with_one_wave_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Speaker]);
+        let ink = icon_ink(w, &img, rects[0]);
+        let n = rects[0][2];
+        let k = n / 12;
+        let row = &ink[6 * k];
+        let runs: Vec<(usize, usize)> = (0..n)
+            .filter(|&x| row[x] && (x == 0 || !row[x - 1]))
+            .map(|x0| (x0, (x0..n).find(|&x| !row[x]).unwrap_or(n)))
+            .collect();
+        let [(b0, b1), (w0, _)] = runs[..] else {
+            panic!("{scale}x 中间一行的墨迹 {runs:?} 不是喇叭和声波两段");
+        };
+        assert!(b0 < n / 3, "{scale}x 喇叭从第 {b0} 列起");
+        assert!(
+            b1 - b0 >= 5 * k,
+            "{scale}x 喇叭这一段只有 {} 列，不像实心的",
+            b1 - b0
+        );
+        assert!(w0 >= 2 * n / 3, "{scale}x 声波从第 {w0} 列起");
+        let column = |x: usize| (0..n).filter(|&y| ink[y][x]).count();
+        assert!(
+            column(5 * k) > column(2 * k) + 2 * k,
+            "{scale}x 喇叭口 {} 行，方块 {} 行",
+            column(5 * k),
+            column(2 * k)
+        );
+        let top = (0..n).find(|&y| ink[y].iter().any(|&i| i)).unwrap();
+        assert!(
+            (0..n).filter(|&x| ink[top][x]).all(|x| x < 7 * k),
+            "{scale}x 最上面一行（第 {top} 行）的墨迹在声波上"
+        );
+    }
+}
+
 /// 朝右的箭头就是朝下的转 -90°：右箭头的 (x, y) 等于下箭头的 (n - 1 - y, x)
 #[test]
 fn chevron_right_is_the_chevron_turned_a_quarter_at_1x_and_2x() {

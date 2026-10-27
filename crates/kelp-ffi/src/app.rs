@@ -814,6 +814,7 @@ fn tabs_json(tabs: &[NativeTab], active: Option<TabId>) -> String {
         TabStatus::Done => "done",
         TabStatus::DoneSeen => "done_seen",
         TabStatus::Error => "error",
+        TabStatus::Bell => "bell",
     };
     let tabs: Vec<_> = tabs
         .iter()
@@ -1485,6 +1486,14 @@ mod tests {
                     exited: false,
                     detail: None,
                 },
+                NativeTab {
+                    id: TabId::from_raw(8),
+                    title: "make".into(),
+                    status: Some(TabStatus::Bell),
+                    tooltip: Some("Bell rang"),
+                    exited: false,
+                    detail: None,
+                },
             ],
             active: Some(TabId::from_raw(u64::MAX)),
         };
@@ -1504,6 +1513,8 @@ mod tests {
                      "tooltip": "Waiting for you", "detail": "Run /login to authenticate",
                      "exited": false},
                     {"id": 7, "title": "", "status": "done_seen", "tooltip": "Done",
+                     "detail": null, "exited": false},
+                    {"id": 8, "title": "make", "status": "bell", "tooltip": "Bell rang",
                      "detail": null, "exited": false},
                 ],
             })
