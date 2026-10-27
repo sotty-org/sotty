@@ -36,14 +36,14 @@ result 固定有 request_id、status、message、can_replace；status 为 saved�
 录制通过同一通道交 Rust 归一化，事件：
 
 ```json
-{"action":"shortcuts_record","request_id":"r4","key":{"action":0,"mods":8,"keycode":17,"text":"t","unshifted_codepoint":116}}
+{"action":"shortcuts_record","request_id":"r4","key":{"action":1,"mods":8,"keycode":17,"text":"t","unshifted_codepoint":116}}
 ```
 
 key 字段与现有 KeyFields / kelp_key_s 相同（action 取 KELP_ACTION_PRESS）；FFI 转换逻辑键后调用核心解析。result.status 为 recorded 或 invalid；recorded 另外有 binding={value,display}。不持久化、不改变当前有效绑定。录制仅在控件为 firstResponder 时进行；裸 Esc 取消，裸 Tab/Shift+Tab 导航，单独修饰键与重复事件不完成录制。Command 组合在控件 performKeyEquivalent 中拦下，不触发菜单或终端。
 
 ## labels（由 Rust 提供，Swift 不拼产品文案）
 
-shortcuts.labels 提供字符串：intro、search、all、customized、unassigned、add、remove、restore、restore_all、change_title、record_prompt、save、cancel、replace、restore_all_title、restore_all_message、scope_note、terminal_note、open_file、no_results。缺省只为旧fixture解码使用，不作为真实产品文案。
+shortcuts.labels 提供字符串：intro、search、all、customized、unassigned、add、remove、restore、restore_all、change_title、record_prompt、save、cancel、replace、restore_all_title、restore_all_message、scope_note、terminal_note、open_file、no_results、more、unbind。缺省只为旧fixture解码使用，不作为真实产品文案。
 
 scope_note 说明：所有组合在焦点终端生效；其他窗口仅使用菜单主组合。terminal_note 说明：自定义组合会优先于终端程序处理，只能检测Kelp已知冲突。此阶段不声称检测系统保留组合。
 
@@ -57,5 +57,20 @@ Shortcuts 独立页按 group 分组，支持名称/稳定ID/组合搜索、All /
 
 先定义后分工：
 
-- `kelp_import::edit::replace_section(base: &[u8], section: &str, snippet: &str) -> Result<String, EditError>`：snippet 仅包含目标顶层表；删除目标表里未出现的键，合并其余值。保留其他节与注释/换行；删键关联注释转为独立注释，不能静默丢失。支持普通/点号/内联表，拒绝不支持的形状而不是损坏配置。
+- `kelp_import::edit::replace_section(base: &[u8], section: &str, snippet: &str) -> Result<String, EditError>`：snippet 仅包含目标顶层表；删除目标表里未出现的键，合并其余值。保留其他节与注释/换行；删键关联注释转为独立注释，不能静默丢失。支持普通顶层表；点号、内联及嵌套目标表明确拒绝，并提示打开配置文件修改，避免损坏配置。
 - `config_write::replace_section_checked(path, expected: Option<&kelp_import::edit::Config>, section, snippet, check, before_write) -> Result<(), SaveError>`：expected 为预览时读到的真实路径和原文；重读有变返回 Changed。合并、整份校验、备份、再次比较、一次原子文件替换。无文件时也检查是否被并发创建；保持符号链接。保存失败不发布快照。
+
+## 验收边界
+
+自动验证使用临时配置文件、进程内按键事件和不显示的测试窗口。真实窗口、非 US 键盘布局与输入法需手动验收，未完成前不记为通过。
+
+手动验收集中为一批：
+
+1. 打开 Settings → Shortcuts，用名称和组合搜索；侧栏全局搜索命中后应跳到对应命令。切换 Customized / Unassigned，确认结果与绑定一致。
+2. 修改 New Tab 的主组合并添加备用组合。录制时组合不执行菜单；Save 前不生效，Save 后菜单及焦点终端立即同步。取消、离开录制控件、关闭窗口不写盘。
+3. 给 New Tab 设置 Split Right 已占用的组合。首次 Save 显示被影响命令和解绑后果，Cancel 保持原样；再次操作并 Replace 才迁移组合。
+4. 移除一条组合、整条解绑、恢复单项及恢复全部；重开 Settings 验证保存结果。恢复默认后配置不应留下该命令的覆盖。
+5. 保留编辑候选时从外部编辑器修改 config.toml，再 Save 应提示已变化并保留候选，不覆盖外部修改。修复配置语法错误后刷新，应恢复可编辑。
+6. 在中文输入法组字状态、非 US 键盘布局、普通文本字段及 Settings 窗口分别检查焦点行为。应用备用组合仅在焦点终端生效，其他窗口使用菜单主组合。
+
+检查结果另记完成的受检树和日志；没有跑完的项目保持待验证。
