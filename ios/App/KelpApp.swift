@@ -58,7 +58,7 @@ struct ContentView: View {
         .onChange(of: backend.isControlling) { _, controlling in
             controlModifier = false; keyboardVisible = controlling; if !controlling { composition = "" }
         }
-        .task { do { savedPairing = try PairingStore.load() } catch let error as ClientError { pairingError = error.localizedDescription } catch { pairingError = "Saved pairing information could not be loaded." } }
+        .task { do { savedPairing = try PairingStore().load().last?.pairing } catch let error as ClientError { pairingError = error.localizedDescription } catch { pairingError = "Saved pairing information could not be loaded." } }
     }
     private var connectionForm: some View {
         Form {
@@ -66,7 +66,7 @@ struct ContentView: View {
                 Section("Saved Host") {
                     Text(pairing.host)
                     Button("Connect") { backend.connect(pairing, device: UIDevice.current.name) }.disabled(backend.isConnecting)
-                    Button("Forget Host", role: .destructive) { PairingStore.remove(); savedPairing = nil; backend.disconnect() }
+                    Button("Forget Host", role: .destructive) { if let pairing = savedPairing { PairingStore().remove(pairing.fingerprint) }; savedPairing = nil; backend.disconnect() }
                 }
             }
             Section("Pair with a Mac") {
@@ -77,7 +77,7 @@ struct ContentView: View {
                 Button("Save and Connect") {
                     do {
                         let pairing = try Pairing(data: Data(pairingText.utf8))
-                        try PairingStore.save(pairing); savedPairing = pairing; pairingText = ""; pairingError = nil
+                        try PairingStore().save(pairing); savedPairing = pairing; pairingText = ""; pairingError = nil
                         backend.connect(pairing, device: UIDevice.current.name)
                     } catch let error as ClientError { pairingError = error.localizedDescription } catch { pairingError = "The pairing information could not be saved. Check it and try again." }
                 }.disabled(pairingText.isEmpty || backend.isConnecting)
