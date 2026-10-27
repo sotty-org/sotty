@@ -172,8 +172,8 @@ memsoak --minutes 120 --out C.csv                                              #
    ```
 
    `footprint` 是 macOS 自带的命令行工具，只读。【实测】这组参数输出 `phys_footprint: <字节数> B` 一行，单位是字节。
-4. 在 Ghostty 里用同样的窗口大小、同样的命令照样跑一遍。两边的 scrollback 设置记下来（Kelp 默认 10 MiB）。
-5. 交回两份 log。涨了先对照同一时段的 L1、L2：内核没涨，再交给 kelp-d9（appcore）和 kelp-b1（渲染）。按录制的速率，10 MiB 的 scrollback 约 35 分钟灌满（§4.1），之前 footprint 跟着涨是正常的；拖窗口以后 footprint 会多出一块、过一会儿才降（§4.2）。
+4. 在 Ghostty 里用同样的窗口大小、同样的命令照样跑一遍。两边的 scrollback 设置记下来（Kelp 默认 50 MiB）。
+5. 交回两份 log。涨了先对照同一时段的 L1、L2：内核没涨，再交给 kelp-d9（appcore）和 kelp-b1（渲染）。按录制的速率，10 MiB 的 scrollback 约 35 分钟灌满（§4.1），默认的 50 MiB【推断】要约 3 小时，灌满之前 footprint 跟着涨是正常的；拖窗口以后 footprint 会多出一块、过一会儿才降（§4.2）。
 
 ## 6. 文件
 

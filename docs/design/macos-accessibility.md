@@ -40,7 +40,7 @@
   - 放在哪：放在 TWC 的 `drawFrame` 闭包里（注释写着"两条路都经过它"），`kelp_window_frame` 返回以后作废。【事实】改尺寸时 Rust 在 `kelp_window_resize` 里就画好了这一帧，不经过 `drawFrame`（TWC `resize(size:scale:)` 的注释），所以 `resize` 返回以后也要作废。A1 里再查一遍有没有别的出帧点。另一个办法是让 Rust 在 `a11y_view` 里带上快照的写入次数（`source.1`），Swift 比较它，不在 Swift 里找出帧点。A1 先用前一种，漏了再换。
 - 插入点：`accessibilitySelectedTextRange` 没有选区时是 `(光标下标, 0)`，`accessibilityInsertionPointLineNumber` 是光标所在行。下标是 UTF-16（NSRange 的单位），由 Rust 算（§2）。
 - 行和范围：`accessibilityLine(for:)`、`accessibilityRange(forLine:)`、`accessibilityString(for:)`、`accessibilityFrame(for:)`、`accessibilityRange(for: point)`。frame 要知道宽字符和组合字符占几格，交给 Rust，不在 Swift 里按字符数估。
-- 只暴露视口，不暴露回滚。【事实】Ghostty 的 value 取的是 `GHOSTTY_POINT_SCREEN`（含回滚）。【推断】Kelp 回滚默认 10 MiB，每次被问都拼整份太贵；用户滚动视口就能读回滚。
+- 只暴露视口，不暴露回滚。【事实】Ghostty 的 value 取的是 `GHOSTTY_POINT_SCREEN`（含回滚）。【推断】Kelp 回滚默认 50 MiB（没压的大小），每次被问都拼整份太贵；用户滚动视口就能读回滚。
 - 光标移动时发 `.selectedTextChanged`，去抖 100 ms（Ghostty 对选区变化这么做）。只在 VoiceOver 开着时发（`NSWorkspace.shared.isVoiceOverEnabled`，macOS 10.13 起，可以 KVO）。
 
 ### 1.4 新输出的播报

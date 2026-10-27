@@ -1200,7 +1200,8 @@ void kelp_inline_edit_ended(kelp_app_t app, uint64_t id, const char *text);
  * - selection_text：选区的文字（writeSelectionToPasteboard）。拿着活动 pane 的内核锁拼选区
  *   文字（和 ⌘C 是同一条路径），选区越大拿锁越久。【实测，release 构建，2026-10-22，机器负载
  *   7.5–8.7】选中整个视口：200x50 约 0.1 ms，1000x300 约 0.9 ms；Select All 加满回滚
- *   （默认 10 MiB）：200x50 约 2.4 ms（1.1 MB），1000x300 带组合字符约 3.6 ms（1.5 MB）。
+ *   （上限 10 MiB 时量的）：200x50 约 2.4 ms（1.1 MB），1000x300 带组合字符约 3.6 ms（1.5 MB）。
+ *   默认上限现在是 50 MiB，【推断】回滚写满时约是这里的 5 倍，压着的页还要先解开。
  * - visible_text：屏幕上看得到的文字，行之间是 \n，行尾的空格去掉（accessibilityValue）。读的是
  *   上一帧画出来的快照，不拿终端内核的锁，所以不挡 PTY 线程。正在画这一帧时是 {NULL, 0}
  *   （AppKit 不会在画的时候问，只是兜底）。耗时【实测，release 构建，2026-10-22，两次测量，

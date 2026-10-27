@@ -2178,7 +2178,7 @@ mod tests {
     }
 
     /// 基准（kelp-f6 排的第 4 项）：拖动窗口边缘时 app 同步 resize 所有 pane（app.rs 的
-    /// Resized 分支）。10 个 tab，每个 scrollback 写满默认的 10 MiB，量一次 resize 全部 10 个
+    /// Resized 分支）。10 个 tab，每个 scrollback 写到默认上限，量一次 resize 全部 10 个
     /// 内核要多久。只量内核的 resize（Pane::resize 另外只往 PTY 线程发一条消息）。kelp-vt 现在
     /// 改列数只截断、不 reflow（pagelist.rs 的 resize），开 `alacritty` feature 时同样量一遍
     /// alacritty（会 reflow）作对照。
