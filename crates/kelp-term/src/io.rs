@@ -21,7 +21,9 @@
 //! - macOS 上本线程的 QoS 是 user-initiated（见 `set_pty_thread_qos`）。
 //! - [`PtyTracker`] 数着还没收完尸的 PTY 线程，退出前可以等它们。
 //! - 空闲时压 scrollback：内核的活动计数停住一段时间以后，一次持锁压一页（见 `Compress`）。
+//! - 升级交接时可以停下线程、把 `Pty` 和没写出去的字节交还，不挂断（[`PtySender::pause`]）。
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
@@ -163,6 +165,36 @@ pub enum PtyMsg {
     /// 空闲计时重新开始。PTY 线程自己解析输出时看到的变化不用发。
     Activity,
     Shutdown,
+    /// Kelp: 停下线程，把 PTY 交还，见 [`PtySender::pause`]。
+    Pause(PauseReply),
+}
+
+/// Kelp: [`PtyMsg::Pause`] 的回信地址：`Sender<Paused<T>>`，`T` 是线程里的 PTY 类型。`PtyMsg` 不带
+/// 类型参数，所以装箱，线程里按自己的 `T` 取出来。
+pub struct PauseReply(Box<dyn Any + Send>);
+
+impl std::fmt::Debug for PauseReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PauseReply")
+    }
+}
+
+/// Kelp: [`PtySender::pause`] 交还的东西。
+pub struct Paused<T> {
+    pub pty: T,
+    /// 还没写进 PTY 的字节：输入和应答，按原来的顺序。接着用这个 PTY 时先发出去
+    /// （[`PtyMsg::Input`]），交给新进程时随状态一起交。
+    pub unwritten: Vec<u8>,
+}
+
+// Kelp: 没写出去的字节里可能有用户敲的密码，只给字节数。
+impl<T> std::fmt::Debug for Paused<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { pty: _, unwritten } = self;
+        f.debug_struct("Paused")
+            .field("unwritten_bytes", &unwritten.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// 往 PTY 线程发消息，顺便唤醒它的 poll。
@@ -182,6 +214,19 @@ impl PtySender {
             .send(msg)
             .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "PTY thread has exited"))?;
         self.poller.notify()
+    }
+
+    /// Kelp: 让 PTY 线程停下来，把 PTY 和还没写出去的字节交还（升级交接，
+    /// docs/design/upgrade-handoff.md §3.4、§4.2）。不挂断子进程，也不调 `child_exit`。
+    ///
+    /// 这条消息之前发的消息照常处理（输入排进写队列），之后发的丢掉。线程停下以前把内核里攒着
+    /// 的应答也取出来排进队列。停下以后不再读 PTY，还没读的输出留在内核的缓冲里，接手的一方
+    /// 接着读。`T` 要和起线程时的 PTY 类型一样，不一样时线程记 error、接着跑，返回的
+    /// `Receiver` 收不到东西（断开）。线程已经结束时（子进程退出了）也是断开。
+    pub fn pause<T: Send + 'static>(&self) -> io::Result<Receiver<Paused<T>>> {
+        let (tx, rx) = mpsc::channel::<Paused<T>>();
+        self.send(PtyMsg::Pause(PauseReply(Box::new(tx))))?;
+        Ok(rx)
     }
 }
 
@@ -453,8 +498,10 @@ where
                 self.dispatch(&mut state);
             }
 
-            if !self.drain_recv_channel(&mut state) {
-                break;
+            match self.drain_recv_channel(&mut state) {
+                None => {}
+                Some(Stop::Shutdown) => break,
+                Some(Stop::Pause(reply)) => return self.pause(state, reply),
             }
 
             for event in events.iter() {
@@ -537,8 +584,8 @@ where
         // 字段。
     }
 
-    /// 返回 `false` 表示收到了 `Shutdown`。
-    fn drain_recv_channel(&mut self, state: &mut State) -> bool {
+    /// 返回 `Some` 表示收到了 `Shutdown` 或 `Pause`，剩下的消息不再处理。
+    fn drain_recv_channel(&mut self, state: &mut State) -> Option<Stop<T>> {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 PtyMsg::Input(input) => state.write_list.push_back(Queued::input(input)),
@@ -554,10 +601,30 @@ where
                         state.queue_reply(replies);
                     }
                 }
-                PtyMsg::Shutdown => return false,
+                PtyMsg::Shutdown => return Some(Stop::Shutdown),
+                PtyMsg::Pause(reply) => match reply.0.downcast::<Sender<Paused<T>>>() {
+                    Ok(reply) => return Some(Stop::Pause(*reply)),
+                    Err(_) => error!("pause asked for a different PTY type; ignored"),
+                },
             }
         }
-        true
+        None
+    }
+
+    /// Kelp: [`PtySender::pause`]：取出内核里攒着的应答，把 PTY 和没写出去的字节交还。PTY 不在这里
+    /// drop（不挂断）；收信的一方已经不在了时才在这里 drop，照常挂断。
+    fn pause(mut self, mut state: State, reply: Sender<Paused<T>>) {
+        let _ = self.pty.deregister(&self.poll);
+        {
+            let mut handler = self.handler.lock();
+            collect(&mut *handler, Instant::now(), &mut state);
+        }
+        self.dispatch(&mut state);
+        let unwritten = state.unwritten();
+        let PtyIo { pty, .. } = self;
+        if reply.send(Paused { pty, unwritten }).is_err() {
+            error!("nobody took the paused PTY; hanging it up");
+        }
     }
 
     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<()> {
@@ -977,11 +1044,45 @@ impl State {
     fn set_current(&mut self, new: Option<Writing>) {
         self.writing = new;
     }
+
+    /// Kelp: 写队列里还没写出去的字节（正在写的那块剩下的，加上排着的），按顺序拼起来。
+    fn unwritten(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(writing) = &self.writing {
+            out.extend_from_slice(writing.remaining_bytes());
+        }
+        for queued in &self.write_list {
+            out.extend_from_slice(&queued.bytes);
+        }
+        out
+    }
+}
+
+/// Kelp: [`PtyIo::drain_recv_channel`] 收到的让线程停下的消息。
+enum Stop<T> {
+    Shutdown,
+    Pause(Sender<Paused<T>>),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 停下时交还的字节：正在写的那块剩下的，加上排着的输入和应答，按顺序。
+    #[test]
+    fn unwritten_bytes_keep_their_order() {
+        let mut s = State::default();
+        assert!(s.unwritten().is_empty());
+        s.write_list
+            .push_back(Queued::input(Cow::Borrowed(b"abcdef")));
+        s.queue_reply(b"R1".to_vec());
+        s.write_list.push_back(Queued::input(Cow::Borrowed(b"gh")));
+        s.ensure_next();
+        let mut current = s.take_current().unwrap();
+        current.advance(4);
+        s.set_current(Some(current));
+        assert_eq!(s.unwritten(), b"efR1gh");
+    }
 
     /// 只有 `Damage` 的一批：事件 Vec 留着下一批用（不重新分配），只报 `damaged`。
     #[test]

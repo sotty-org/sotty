@@ -120,7 +120,7 @@ fn spawn(program: &str, args: &[&str], env: &[(&str, &str)]) -> Running {
         ..Default::default()
     };
     let pty = pty::new(&options, SIZE).expect("spawn pty");
-    let child_pid = pty.child().id();
+    let child_pid = pty.child_pid();
     let probe = pty.foreground_probe().expect("probe");
     let handler = Arc::new(FairMutex::new(Recorder::default()));
     let (tx, notes) = mpsc::channel();
@@ -177,7 +177,7 @@ fn a_shell_that_cannot_start_is_an_error() {
     };
     match pty::new(&options, SIZE) {
         Ok(pty) => {
-            let pid = pty.child().id();
+            let pid = pty.child_pid();
             io::drop_in_background(pty);
             panic!("spawning a missing program succeeded (pid {pid})");
         }
