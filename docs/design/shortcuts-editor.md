@@ -101,4 +101,17 @@ Shortcuts 独立页按 group 分组，支持名称/稳定ID/组合搜索、All /
 - 切换页面清理候选、撤销录制焦点；隐藏页面不能截获快捷键。Tab 导航、Esc 取消仍保留。
 - 用隐藏窗口和离屏布局验证切页路径，区分首次进入与重复切换。测量至少三轮，未复现的真实窗口现象不得写成已解决。
 
-本节验证结果待本轮实现与独立复查完成后补记。
+实现已包括原位编辑、行级惰性列表、已访问页实例复用，以及随候选消费一次的录制焦点许可。非当前页从原生视图树移除，旧页 field editor 结束，侧栏输入焦点保留。菜单事件也会拒绝已过期命令快照，不能用旧菜单覆盖新配置。
+
+功能验证记录：
+
+- 行内编辑初版受检树 `47fd51a888994cfa2607b811524e5fa4f91cd81a`：Swift 全套 348 passed、0 failed、2 skipped。
+- 含惰性列表、缓存和焦点保护的产品树 `f578f90eb76d43bd23483dc45f0055fae0137074`：SettingsUITests、SettingsShortcutsTests、SettingsTests、SettingsPageCacheTests 共 40 passed、0 failed、0 skipped。本轮未改 Rust，未重复运行前阶段已通过的 Rust 全套。
+- 补充真实缓存跨页与离屏预览测试后，受检树 `00f8a6b5512638adf09382a4cb0487b556b7b018`：2 passed、0 failed、0 skipped。截图在实际窗口背景上合成透明内容，普通、录制与冲突状态已目视检查；这是测试捕获修正，没有改变产品配色。
+- 日志分别在 `/tmp/kelp-shortcuts-inline-review/`、`/tmp/kelp-shortcuts-inline-final/` 与 `/tmp/kelp-shortcuts-inline-capture/`。稳定的测试 app 位于 `/tmp/kelp-shortcuts-inline-preview/Kelp.app`，构建身份由该目录内 `build-tree.txt` 记录；没有自动启动或替换用户正在运行的 app。
+
+性能结论：**待验证，不能宣布卡顿已解决。** 最初测量脚本遗漏了拿共享锁后刷新全源 mtime，无法排除混入其他分支旧产物；旧 baseline、inline 与 cache 探测数字已全部作废，包括此前口头报告的耗时。修正后的重测因共享锁持续被其他任务占用，达到排队上限后只停止了自身任务，未得到可信三轮结果。
+
+保留的复测入口为 `bash /tmp/kelp-settings-switch/trusted/run.sh`：一次获取全锁，分别固定 baseline/final 源树，每次换树 touch 全源并预构建；再等低负载稳定 60 秒，启动三个独立测试进程。测量通过实际目标页 NSView 布局回调确认完成，使用真实 Runtime 的完整设置数据，只反映隐藏窗口主线程布局，不等同于屏幕呈现延迟。后续结论只能使用可信重测的新日志。
+
+2026-10-27 用户另提出跨平台 UI 选型问题。本轮没有改变平台分层或迁移 Settings 渲染技术；共享 UI 底座仍是后续需要单独决策与验证的工作。
