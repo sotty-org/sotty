@@ -1,8 +1,10 @@
-//! 刚开出来就关的 PTY：默认的 login 启动方式下，子进程的进程组要在几秒内清空，不能留下
-//! login 和还没 exec 的 zsh（`Drop for Pty` 的注释）。
+//! 关 PTY（关 tab）时的挂断：默认的 login 启动方式下，刚开出来就关的，子进程的进程组要在几秒内
+//! 清空，不能留下 login 和还没 exec 的 zsh；会话首进程不转发 SIGHUP 时，前台作业也要挂断
+//! （`Drop for Pty` 的注释）。
 #![cfg(target_os = "macos")]
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,7 +31,9 @@ fn group_alive(pgid: i32) -> bool {
     r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// 临时的 HOME 和 ZDOTDIR：zsh 读的 rc 在这里，不读用户的；`HISTFILE` 清掉，不写历史。
+/// 临时的 ZDOTDIR：zsh 读的 rc 在这里，不读用户的；`.zshrc` 清掉 `HISTFILE`，不写历史。HOME 也给了
+/// 临时目录，但走 login 时不起作用：【实测】（macOS 27，2026-10-27）login 把它换回用户真实的家目录，
+/// ZDOTDIR、HISTFILE 这些照常传下去。所以挡住用户文件的是 ZDOTDIR，不是 HOME。
 fn env(root: &Path) -> HashMap<String, String> {
     let home = root.join("home");
     let zdot = root.join("zdot");
@@ -145,6 +149,83 @@ fn a_child_that_can_only_be_hung_up_late_still_is() {
         );
         assert!(!group_alive(pgid));
     }
+}
+
+/// 会话首进程接住 SIGHUP、不转发（这里用 perl 当首进程：把 sleep 放进自己的进程组设成前台，
+/// SIGHUP 来了什么也不做），关 tab 以后前台的 sleep 也要在期限内退出。【实测】（macOS 27）关 master
+/// 只挂断会话首进程，前台进程组收不到，所以要由 drop 自己发；不发时 sleep 一直留着。
+#[test]
+fn the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on() {
+    let script = r#"
+        use POSIX ();
+        $SIG{HUP} = sub {};
+        $SIG{TTOU} = "IGNORE";
+        my $pid = fork();
+        if ($pid == 0) { POSIX::setpgid(0, 0); exec("sleep", "30"); }
+        POSIX::setpgid($pid, $pid);
+        POSIX::tcsetpgrp(0, $pid) or die "tcsetpgrp: $!";
+        print "FG=$pid\n";
+        while (waitpid($pid, 0) != $pid) {}
+    "#;
+    let options = Options {
+        shell: Some(pty::Shell::new(
+            "/usr/bin/perl".to_owned(),
+            vec!["-e".to_owned(), script.to_owned()],
+        )),
+        ..Options::default()
+    };
+    let pty = pty::new(&options, SIZE).unwrap();
+    let pgid = pty.child_pid() as i32;
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let fg = loop {
+        let text = String::from_utf8_lossy(&out);
+        let pid = text.find("FG=").and_then(|i| {
+            let digits: String = text[i + 3..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse::<i32>().ok()
+        });
+        if let Some(pid) = pid {
+            break pid;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no FG= line: {text:?}"
+        );
+        let mut buf = [0u8; 256];
+        match pty.file().read(&mut buf) {
+            Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    // 等 `exec sleep` 换上去。
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: 信号 0 只做检查；fg 是这个测试的 perl 刚 fork 出来的。
+    let alive = || unsafe { libc::kill(fg, 0) } == 0;
+    assert!(alive(), "sleep {fg} did not start");
+
+    let dropper = std::thread::spawn(move || drop(pty));
+    let started = Instant::now();
+    while alive() && started.elapsed() < GONE_WITHIN {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let survived = alive();
+    if survived {
+        // SAFETY: 只杀这个测试自己起的 sleep；它没了 perl 跟着退出。
+        unsafe { libc::kill(fg, libc::SIGKILL) };
+    }
+    if !joins_within(&dropper, KILLED_DROP_RETURNS_WITHIN) {
+        // SAFETY: 只杀这个测试自己起的进程组。
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        panic!("the drop did not return");
+    }
+    dropper.join().unwrap();
+    assert!(
+        !survived,
+        "the foreground sleep {fg} survived closing the tab"
+    );
 }
 
 /// 测量：drop 一个已经起好的 PTY 要多久（挂断、关 master、等子进程退出并收尸），以及从 drop
