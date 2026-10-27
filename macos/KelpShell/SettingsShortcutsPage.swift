@@ -9,59 +9,39 @@ struct ShortcutsPage: View {
   var body: some View {
     if let state = model.state.shortcuts {
       ScrollViewReader { proxy in
-        Form {
-          Section {
-            Text(state.label("intro")).foregroundStyle(.secondary)
-            if let problem = state.problem { Text(problem).foregroundStyle(.red) }
-            TextField(state.label("search"), text: $model.shortcutQuery)
-            Picker(state.label("search"), selection: $model.shortcutFilter) {
-              ForEach(ShortcutFilter.allCases, id: \.self) { filter in
-                Text(state.label(filter.rawValue)).tag(filter)
-              }
-            }.pickerStyle(.segmented).labelsHidden()
-          } header: {
-            Text(title).font(.title2.bold())
-          }
-          let commands = model.visibleShortcutCommands
-          if commands.isEmpty { Text(state.label("no_results")).foregroundStyle(.secondary) }
-          ForEach(Array(Set(commands.map(\.group))).sorted(), id: \.self) { group in
-            Section(group) {
-              ForEach(commands.filter { $0.group == group }) { command in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            pageHeader(state: state)
+            let entries = entries(model.visibleShortcutCommands)
+            if entries.isEmpty {
+              Text(state.label("no_results")).foregroundStyle(.secondary).padding(.vertical, 24)
+            }
+            // 每一条命令都是 LazyVStack 的直接子项；分组只提供标题和首尾圆角。
+            ForEach(entries) { entry in
+              switch entry {
+              case .heading(let group):
+                Text(group).font(.headline).accessibilityAddTraits(.isHeader)
+                  .padding(.top, 24).padding(.bottom, 8).padding(.leading, 2)
+              case .command(let command, let first, let last):
                 shortcutRow(command, state: state)
-                  .id("shortcuts/" + command.id)
-                  .listRowBackground(
-                    model.highlight == "shortcuts/" + command.id
-                      ? Color.accentColor.opacity(0.12) : nil)
+                  .padding(.horizontal, 14).padding(.vertical, 7)
+                  .background {
+                    UnevenRoundedRectangle(
+                      topLeadingRadius: first ? 9 : 0, bottomLeadingRadius: last ? 9 : 0,
+                      bottomTrailingRadius: last ? 9 : 0, topTrailingRadius: first ? 9 : 0)
+                      .fill(model.highlight == entry.id
+                        ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.045))
+                  }
+                  .overlay(alignment: .bottom) {
+                    if !last { Divider().padding(.horizontal, 14) }
+                  }
+                  .id(entry.id)
               }
             }
+            pageFooter(state: state).padding(.top, 24)
           }
-          Section {
-            Text(state.label("scope_note")).font(.caption).foregroundStyle(.secondary)
-            Text(state.label("terminal_note")).font(.caption).foregroundStyle(.secondary)
-            if confirmRestore {
-              VStack(alignment: .leading, spacing: 8) {
-                Text(state.label("restore_all_title")).fontWeight(.medium)
-                Text(state.label("restore_all_message")).foregroundStyle(.secondary)
-                HStack {
-                  Button(state.label("cancel")) { confirmRestore = false }
-                  Button(state.label("restore_all"), role: .destructive) {
-                    confirmRestore = false
-                    model.restoreAllShortcuts()
-                  }.disabled(!state.editable)
-                }.controlSize(.small)
-              }.padding(.vertical, 4)
-            } else {
-              Button(state.label("restore_all")) {
-                model.cancelShortcut()
-                confirmRestore = true
-              }.disabled(!state.editable)
-            }
-            if model.shortcutDraft?.action == "shortcuts_restore_all" {
-              editActions(state: state)
-            }
-          }
+          .padding(24)
         }
-        .formStyle(.grouped)
         .onChange(of: model.highlight, initial: true) { _, id in
           if let id { proxy.scrollTo(id, anchor: .center) }
         }
@@ -73,6 +53,67 @@ struct ShortcutsPage: View {
       .onChange(of: model.shortcutFilter) { _, _ in model.cancelShortcut() }
       .onDisappear { cancelEditing() }
       .onExitCommand { cancelEditing() }
+    }
+  }
+
+  private enum Entry: Identifiable {
+    case heading(String)
+    case command(ShortcutCommand, first: Bool, last: Bool)
+    var id: String {
+      switch self {
+      case .heading(let group): return "shortcut-group/" + group
+      case .command(let command, _, _): return "shortcuts/" + command.id
+      }
+    }
+  }
+
+  private func entries(_ commands: [ShortcutCommand]) -> [Entry] {
+    let groups = Dictionary(grouping: commands, by: \.group)
+    return groups.keys.sorted().flatMap { group -> [Entry] in
+      let rows = groups[group] ?? []
+      return [.heading(group)] + rows.enumerated().map { index, command in
+        .command(command, first: index == 0, last: index == rows.count - 1)
+      }
+    }
+  }
+
+  private func pageHeader(state: ShortcutsState) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+      Text(state.label("intro")).foregroundStyle(.secondary)
+      if let problem = state.problem { Text(problem).foregroundStyle(.red) }
+      TextField(state.label("search"), text: $model.shortcutQuery).textFieldStyle(.roundedBorder)
+      Picker(state.label("search"), selection: $model.shortcutFilter) {
+        ForEach(ShortcutFilter.allCases, id: \.self) { filter in
+          Text(state.label(filter.rawValue)).tag(filter)
+        }
+      }.pickerStyle(.segmented).labelsHidden()
+    }
+  }
+
+  private func pageFooter(state: ShortcutsState) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text(state.label("scope_note")).font(.caption).foregroundStyle(.secondary)
+      Text(state.label("terminal_note")).font(.caption).foregroundStyle(.secondary)
+      if confirmRestore {
+        VStack(alignment: .leading, spacing: 8) {
+          Text(state.label("restore_all_title")).fontWeight(.medium)
+          Text(state.label("restore_all_message")).foregroundStyle(.secondary)
+          HStack {
+            Button(state.label("cancel")) { confirmRestore = false }
+            Button(state.label("restore_all"), role: .destructive) {
+              confirmRestore = false
+              model.restoreAllShortcuts()
+            }.disabled(!state.editable)
+          }.controlSize(.small)
+        }.padding(.vertical, 4)
+      } else {
+        Button(state.label("restore_all")) {
+          model.cancelShortcut()
+          confirmRestore = true
+        }.disabled(!state.editable)
+      }
+      if model.shortcutDraft?.action == "shortcuts_restore_all" { editActions(state: state) }
     }
   }
 
