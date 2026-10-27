@@ -6,7 +6,7 @@
 
 mod common;
 
-use kelp_core::{TermEvent, TerminalCore};
+use kelp_core::{TermEvent, TerminalCore, ViewportScroll};
 use kelp_vt_difftest::{Reference, kelp::Kelp};
 
 const SCROLLBACK: usize = 10 << 20;
@@ -185,5 +185,81 @@ fn vt_bench_workloads_survive_a_handoff() {
             let cut = input.len() * i / 17 + i * 7;
             check_cut(w, 200, 50, input, cut.min(input.len()), b"\x1b[6n");
         }
+    }
+}
+
+/// 用户正在翻历史时交接：视口停在原处，之后来了新输出也一样。
+#[test]
+fn scrolled_viewport_survives_a_handoff() {
+    let mut input = Vec::new();
+    for i in 0..200 {
+        input.extend_from_slice(format!("line {i}\r\n").as_bytes());
+    }
+    for scroll in [ViewportScroll::Lines(3), ViewportScroll::Top] {
+        let mut a = Kelp::new(common::COLS, common::ROWS, SCROLLBACK);
+        let mut b = Kelp::new(common::COLS, common::ROWS, SCROLLBACK);
+        for k in [&mut a, &mut b] {
+            k.feed(&input);
+            k.scroll_viewport(scroll);
+        }
+        b.handoff();
+        assert_eq!(a.viewport_top(), b.viewport_top(), "{scroll:?}");
+        assert_eq!(a.dump(), b.dump(), "{scroll:?}");
+        a.feed(b"more\r\nmore\r\n");
+        b.feed(b"more\r\nmore\r\n");
+        assert_eq!(a.viewport_top(), b.viewport_top(), "{scroll:?} 之后");
+        assert_eq!(a.dump(), b.dump(), "{scroll:?} 之后");
+    }
+}
+
+/// scrollback 到了上限、在修剪的时候交接：之后修剪掉的行和不交接时一样（每页记的账交过去了）。
+/// 先写满整行都是超链接的行，页的旁表长得很大；修剪下来的页回到池子里，再拿来写普通的行时旁表的容量
+/// 还在，记的账比导入以后新建的页大。压缩关、开各一次。
+#[test]
+fn pruning_after_a_handoff_keeps_the_same_rows() {
+    let linked = |from: usize, to: usize| {
+        let mut v = Vec::new();
+        for i in from..to {
+            v.extend_from_slice(
+                format!("\x1b]8;;https://e.com/{i}\x07{:0200}\x1b]8;;\x07\r\n", i).as_bytes(),
+            );
+        }
+        v
+    };
+    let plain = |from: usize, to: usize| {
+        let mut v = Vec::new();
+        for i in from..to {
+            v.extend_from_slice(
+                format!(
+                    "\x1b[38;5;{}m{i:06}\x1b[m e\u{301} {}\r\n",
+                    i % 200,
+                    "x".repeat(i % 150)
+                )
+                .as_bytes(),
+            );
+        }
+        v
+    };
+    for compress in [false, true] {
+        let mut a = Kelp::new(200, 50, 2 << 20);
+        let mut b = Kelp::new(200, 50, 2 << 20);
+        for k in [&mut a, &mut b] {
+            k.terminal().set_compress_all(compress);
+            k.feed(&linked(0, 3000));
+            k.feed(&plain(0, 3000));
+        }
+        b.handoff();
+        b.terminal().set_compress_all(compress);
+        for k in [&mut a, &mut b] {
+            k.feed(&plain(3000, 9000));
+        }
+        let (ha, hb) = (a.history_lines(), b.history_lines());
+        assert!(
+            ha.len() < 6000,
+            "压缩 {compress}：没有修剪，{} 行",
+            ha.len()
+        );
+        assert_eq!(ha.len(), hb.len(), "压缩 {compress}：留下的行数不一样");
+        assert_eq!(ha, hb, "压缩 {compress}");
     }
 }
