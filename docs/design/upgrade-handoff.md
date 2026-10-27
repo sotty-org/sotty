@@ -300,16 +300,26 @@
 
 `Instant` 都换成"多久以前"或者"还剩多久"再交。
 
-### 4.3 kelp-vt 的状态（【d9 定】，细节见 kelp-d9 的方案）
+### 4.3 kelp-vt 的状态（【d9 定】）
 
-- 接口：先在 `kelp_vt::Terminal` 上加 `export_state(&self, &mut Vec<u8>)` 和 `import_state(bytes, TermConfig) -> Result<Terminal, ImportError>`；原型量完再接进 kelp-core 的 `TerminalCore`，到时 `export_state` 返回 `Result<(), ExportError>`【待定，kelp-10 核】。
+- 接口：`kelp_vt::Terminal::export_state<W: Write>(&self, &mut W) -> io::Result<ExportReport>`，边导出边写，不用把整个终端攒在一块内存里；`import_state<R: Read>(&mut R, TermConfig) -> Result<Terminal, ImportError>`，读到结束标签就停，状态可以嵌在交接消息中间。接进 kelp-core 的 `TerminalCore` 另做【待定，kelp-10 核】。
 - 前提：PTY 已经停读，读到的字节全部 advance 完。导出不改终端，交接放弃时旧进程照常用。
-- 格式：magic `KELPVT\0\0`、u32 格式版本、u64 正文长度，正文用 LEB128（和压缩页同一套编码），不用 serde。只认自己能读的版本集合，不做向前兼容；压缩页的编码也算在格式版本里。appcore 当不透明的字节。
-- 交：两个屏幕（页、光标、样式、字符集、保存的光标、kitty 键盘栈）、alt 屏、模式和 saved_modes、滚动区和左右边距、tab stop、标题和 title_stack、cwd、只和默认值不同的调色板项、光标形状、超链接表、7501 状态记录、OSC 99 没收完的分段、解析到一半的序列（解析器状态、正在收的 APC 和 DCS）、视口位置（正在翻历史的，交接以后还停在原处）、待发的 replies（新进程先写出去）、同步更新还剩多久、每页的 accounted 字节数。
-  - 压着的页原样拷字节；常驻的页先用压缩页的编码，太慢就改成直接拷格子数组。
-- 不交：跟配置走的（identity、默认调色板、scrollback 上限、OSC 长度上限、sync_timeout、剪贴板策略、默认光标形状）用新进程的配置；selection、搜索、events、没应答的 OSC 52 读请求（等于用户拒绝）。
+- 格式：magic `KELPVT\0\0`、u32 格式版本，然后是一串段（标签、LEB128 长度、正文），最后是结束标签。正文用 LEB128（和压缩页同一套编码），不用 serde。同一个状态导出的字节固定。appcore 当不透明的字节。
+- 版本：读的一侧认 `OLDEST..=VERSION`，**至少还认上一个版本**。改了格式（包括压缩页的编码）就把 `VERSION` 加一，旧的读法留着。`crates/kelp-vt/tests/data/handoff-v<N>.bin` 是每个还认的版本的固定样本，格式一改测试就挂，每个样本都要读得进来。
+- 交：
+  - 两个屏幕（页、光标、样式、字符集、保存的光标、kitty 键盘栈）、alt 屏、模式和 saved_modes、滚动区和左右边距、tab stop、标题和 title_stack、cwd、只和默认值不同的调色板项、光标形状、超链接表、7501 状态记录、解析器的状态（切在序列中间也接得上）、视口位置（正在翻历史的，交接以后还停在原处）、待发的 replies、同步更新已经开了多久、压着的页记的账（accounted 字节数）。常驻页的账只看内容，导入时 `settle` 以后重算，不交。
+  - 压着的页原样拷字节；常驻的页先用压缩页的编码再写，导入时解成常驻页。
+  - kitty 图片和摆放（含虚拟摆放），一张图一段原始数据。导入时一条条插回去，重建索引，每张图换新的 `ImageId`（渲染端按它缓存纹理，新进程从头解码）。Unicode placeholder 的格子本来就在页里。
+- 丢掉（不让导出失败，在 `ExportReport` 里记）：
+  - 收到一半的 APC：剩下的字节到了以后整条忽略；收到一半的 DCS（XTGETTCAP、DECRQSS）：不应答；
+  - 没收完的 OSC 99 分段；
+  - 还没传完的分块图片传输：后续的块到了找不到这次传输，按协议报错。
+  - 【读源码】图片要是丢了（退路），Unicode placeholder 的格子显示成空白（只有背景色），周围的文字不受影响；之后程序要是用同一个图片号发了新图和虚拟摆放，这些格子会显示成新图。
+- 不交：跟配置走的（identity、默认调色板、scrollback 上限、OSC 长度上限、sync_timeout、剪贴板策略、默认光标形状、图片的上限）用新进程的；selection、搜索、events、没应答的 OSC 52 读请求（等于用户拒绝）。
   - 新的 scrollback 上限变小：导入以后照常从最老的页修剪；变大：照收。解析到一半的 OSC 超过新的上限：按溢出整条丢掉。
-- kitty 图片：第一阶段（kelp-10 定）导出不失败，丢掉图片和摆放，其余照交，丢了几张、几个摆放写在导出报告里；原型已经这样做。图片完整交接【推断】约 1 天，等原型的数出来，连同 unicode placeholder 在丢图以后的样子一起报给 kelp-10。D4 定了：上线的第一版要把图片完整交过去，图片单独一支（§9 的 H1b，kelp-d9），在用户能用到这个功能之前合进去。
+  - 图片：宽高超过新上限的连同摆放丢掉；字节数、张数超过新上限的照常按最久没用到的淘汰。
+- 坏数据：版本不认、长度不对、取值越界一律返回 Err，不 panic，不做部分导入。屏幕尺寸照常夹在 2048×1024 以内，和导出的不一样就 Err；常驻页最多约 2^23 格；段的长度按实际读到的分配，坏的长度不会先分配几十 GiB。
+- 耗时【实测，10-27，负载 6–11，release，详见交审说明】：200×50、50 MiB 的 pane 导出 0.1–7.7 ms，导入 5–16 ms；50 个全压着的 pane 8 线程导入 52–107 ms。
 
 ## 5. 失败
 
@@ -442,7 +452,7 @@
 
 ### 10.1 每一支
 
-- **H1**（kelp-d9 方案 §8）：导出 → 导入 → 再导出字节相同；导入以后 difftest 的 Dump 和快照相同；两边再喂同一段输出，Dump、replies、events 相同；每个字节位置切一次（长语料随机 64 个切点）；变异（漏交字段、漏交 accounted、不交解析器状态、不查版本）。
+- **H1**（kelp-d9 方案 §8）：导出 → 导入 → 再导出字节相同；导入以后 difftest 的 Dump 和快照相同；两边再喂同一段输出，Dump、replies、events 相同；每个字节位置切一次（长语料随机 64 个切点）；变异（漏交字段、漏交压着的页的 accounted、导入时不重算常驻页的账、不交解析器状态、不查版本）。
 - **H2**：测试里用 `pty::new` 起写端（原型的 64 字节一行、带行号的写端，trap SIGHUP 写标记文件），读一段，`into_handoff`，经 socketpair + SCM_RIGHTS 交给测试进程 posix_spawn 起的辅助进程，辅助进程 `adopt` 接着读到 END：字节和行号守恒、SIGHUP 0 次、写端退出时辅助进程经 kqueue 或 EIO 知道。另测：注册时子进程已经退出；`into_handoff` 以后 drop `Handoff` 之外的东西不发 SIGHUP。
 - **H3**：一个测试辅助程序（cargo 的 test bin，posix_spawn 起，不经 LaunchServices）当新进程，测试进程里的 Session 当旧进程：
   - 守恒：同 H2，pane 数 1 和 50，交接点随机；

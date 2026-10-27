@@ -112,6 +112,16 @@ impl Links {
         Some(id)
     }
 
+    /// 同 [`Links::uri`]，id 是 0 或者超出表时也返回 None（导入时查外来的 id）。
+    pub(crate) fn uri_checked(&self, id: u32) -> Option<Arc<str>> {
+        (id != 0).then(|| {
+            self.uris
+                .get(id as usize - 1)?
+                .as_ref()
+                .map(|(_, uri)| uri.clone())
+        })?
+    }
+
     pub(crate) fn uri(&self, id: u32) -> Option<Arc<str>> {
         self.uris
             .get(id as usize - 1)?
@@ -182,6 +192,71 @@ impl Links {
 
     pub(crate) fn clear(&mut self) {
         *self = Links::default();
+    }
+}
+
+/// 导出、导入（`crate::handoff`）：id 不变，格子里存的 id 原样能用。
+impl Links {
+    pub(crate) fn export(&self, out: &mut crate::handoff::Out) {
+        out.u(self.uris.len() as u64);
+        for entry in &self.uris {
+            out.b(entry.is_some());
+            if let Some((param, uri)) = entry {
+                out.opt_str(param.as_deref());
+                out.str(uri);
+            }
+        }
+        out.u(self.free.len() as u64);
+        for &id in &self.free {
+            out.u(id.into());
+        }
+        out.u(self.bytes as u64);
+        out.u(self.gc_at as u64);
+        out.b(self.backoff.is_some());
+        if let Some(b) = &self.backoff {
+            out.u(b.rejected as u64);
+            out.u(b.retry as u64);
+            out.u(b.cells_at_gc as u64);
+        }
+        out.u(self.collections.into());
+    }
+
+    pub(crate) fn import(r: &mut crate::handoff::In) -> crate::handoff::Result<Links> {
+        use crate::handoff::corrupt;
+        let n = r.usize()?;
+        let mut links = Links::default();
+        for i in 0..n {
+            let entry = if r.b()? {
+                let key: Key = (r.opt_str()?.map(Box::from), Arc::from(r.str()?));
+                if links.index.insert(key.clone(), i as u32 + 1).is_some() {
+                    return corrupt("duplicate hyperlink");
+                }
+                Some(key)
+            } else {
+                None
+            };
+            links.uris.push(entry);
+        }
+        for _ in 0..r.usize()? {
+            let id = r.u32()?;
+            if id == 0 || links.uris.get(id as usize - 1).is_none_or(Option::is_some) {
+                return corrupt("bad free hyperlink id");
+            }
+            links.free.push(id);
+        }
+        links.bytes = r.usize()?;
+        links.gc_at = r.usize()?;
+        links.backoff = if r.b()? {
+            Some(Backoff {
+                rejected: r.usize()?,
+                retry: r.usize()?,
+                cells_at_gc: r.usize()?,
+            })
+        } else {
+            None
+        };
+        links.collections = r.u32()?;
+        Ok(links)
     }
 }
 
