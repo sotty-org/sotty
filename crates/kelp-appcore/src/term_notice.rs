@@ -3,7 +3,7 @@
 //!
 //! 按顺序检查，碰到一条就丢掉：
 //! 1. 标题和正文都是空的；
-//! 2. 用户正看着这个 pane，或者同一批里这个 pane 所在的 tab 已经发了 agent 通知（调用方判断）；
+//! 2. 用户正看着这个 pane，或者这个 pane 所在的 tab 有用户还没看到的 agent 通知（调用方判断）；
 //! 3. Kelp 在前台：pane 在别的 tab 也不发（用户 10-26 定）；
 //! 4. 这个 pane 在 [`AGENT_QUIET`] 内发过 agent 通知：agent 报了 done 又用 OSC 9 报一遍时只留一条；
 //! 5. 限频：同一个 pane 两条之间至少隔 [`PANE_GAP`]；同一个 pane 标题和正文都一样的
@@ -79,11 +79,13 @@ impl<K> Default for TermNotices<K> {
 impl<K: Copy + Eq + Hash> TermNotices<K> {
     /// `pane` 这时发了一条 agent 通知。
     pub fn agent_notified(&mut self, pane: K, now: Instant) {
+        // 一直没有终端通知时 `select` 不会跑，在这里也清一次，关掉的 pane 不会一直留着。
+        self.forget_old(now);
         self.agent.insert(pane, now);
     }
 
-    /// 从 `pending` 里挑出要发的，按原来的顺序。`skip(pane)`：用户正看着它，或者同一批里它所在的
-    /// tab 已经发了 agent 通知。`app_active`：Kelp 在前台。
+    /// 从 `pending` 里挑出要发的，按原来的顺序。`skip(pane)`：用户正看着它，或者它所在的 tab 有
+    /// 用户还没看到的 agent 通知。`app_active`：Kelp 在前台。
     pub fn select(
         &mut self,
         pending: Vec<Notice<K>>,
@@ -297,6 +299,12 @@ mod tests {
             sent(&mut t, vec![notice(1, None, "c")], now + PANE_GAP),
             [1]
         );
+        // 间隔从上一条算，不从第一条算。
+        let later = now + PANE_GAP + Duration::from_secs(1);
+        assert_eq!(
+            sent(&mut t, vec![notice(1, None, "d")], later),
+            [] as [u32; 0]
+        );
     }
 
     #[test]
@@ -350,6 +358,16 @@ mod tests {
         sent(&mut t, vec![], now + REPEAT_WINDOW);
         assert!(t.agent.is_empty());
         assert!(t.sent.is_empty());
+    }
+
+    /// 一直没有终端通知（`select` 不跑）时，记 agent 通知也会扔掉过时的记录。
+    #[test]
+    fn agent_notices_alone_forget_old_records() {
+        let mut t = TermNotices::default();
+        let now = Instant::now();
+        t.agent_notified(1, now);
+        t.agent_notified(2, now + AGENT_QUIET);
+        assert_eq!(t.agent.keys().collect::<Vec<_>>(), [&2]);
     }
 
     #[test]

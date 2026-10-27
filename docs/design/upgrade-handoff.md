@@ -1,0 +1,368 @@
+# 升级时 shell 不断：设计
+
+> kelp-e2 · 2026-10-27 · 状态：草案，只有文档，等用户定第 0 节的几项。base main e9c86254。
+> 依据：原型 `docs/research/handoff-proto.md`（下文写"原型 §n"）。kelp-vt 状态的导出、导入和 kelp-term、appcore 的接口归 kelp-d9，他的方案全文在他的 scratchpad（`vt-export-plan.md`），本文第 4.3 节写的是我们对过的结果。
+>
+> 标注：【实测】原型或别的测量跑过；【读源码】看过代码（文件:行号，main e9c86254）；【推断】没验证；【待验证】要量或者要人在场；【d9 定】kelp-d9 能定的；【待定】要用户或 kelp-10 定。
+
+## 0. 要用户定的
+
+| # | 问题 | 选项 | 建议 |
+|---|---|---|---|
+| D1 | 谁来触发交接（§2） | A 菜单 "Restart Kelp"；B `kelp restart` 命令；C 发现磁盘上的包换了就提示 | 先做 A 和 B，C 等有了自动更新再做 |
+| D2 | `scripts/macos-dev.sh --install` 发现 Kelp 在跑（§2.4） | 照旧拒绝；照装，再提示用户自己选 Restart Kelp；照装并且自动交接 | 照装；加 `--restart` 时自动交接，不加只提示 |
+| D3 | 交接做不了时问不问用户（§5.3） | 每次都问；不问，直接退回普通退出 | 问，见 §5.3 的提示框 |
+| D4 | 有 kitty 图片的 pane 怎么办（§4.3） | 图片丢掉，其余照交（已实现，kelp-d9 的原型）；第一版把图片也完整交过去 | 图片和第一版一起做（kelp-d9 推断约 1 天），上线前不留这个缺口 |
+| D5 | 旧进程在交接途中崩溃，新进程已经收齐了状态（§5.2） | 新进程接手；新进程也退出 | 接手 |
+| D6 | 新包要不要验签名（§3.2） | 验：同一个 bundle id，签名有效，证书和旧的同一个团队；不验 | 验 |
+| D7 | 权限归属（TCC）的手动核对结果出来以后怎么走（§7） | 见 §7 的两条路 | 等结果 |
+
+## 1. 范围
+
+- 做：Kelp 自己换成新版本（或者同一个版本重启）时，所有 pane 里的 shell 和它下面的程序不断、不挂断，屏幕、scrollback、标题、编号接着用。旧进程把 PTY master 经 Unix socket 交给新进程（原型 §1 的做法，提交方式 B）。
+- 不做：
+  - 自动下载更新（没有更新机制，`docs/design/kelp-shell.md` §11）；
+  - 崩溃、⌘Q、重启机器以后的恢复，那是 S2（`session-restore.md`，只恢复布局和目录）；
+  - 从没有交接能力的旧版本升级（§5.4）。
+
+## 2. 谁来触发
+
+三条入口最后都走同一条路：旧进程起新进程，按 §3 交接。
+
+### 2.1 选项
+
+**A. 菜单 "Restart Kelp"**（Kelp 菜单里，放在 "Quit Kelp" 上面）
+
+- 用户自己点，时机由用户定（通常是 shell 空闲的时候）。
+- 代价：
+  - Swift 加一个菜单项，Rust 的命令表加一条命令（`macos-shell.md` §10 的表）；
+  - 磁盘上的包没换时也能点，这时就是同版本重启。开发时有用，用户点了也无害；
+  - 用户得知道有新版本可以重启，菜单本身不提示。
+
+**B. `kelp restart` 命令**
+
+- 给脚本用：`scripts/macos-dev.sh --install --restart`（§2.4）、以后的更新器。
+- 代价：
+  - kelp-cli 和 kelp-ipc 各加一个方法；
+  - 【读源码】在 Kelp 外面运行时没有 pane 的 token（`crates/kelp-cli/src/main.rs:80-91`），所以这条命令和现在的 `session list` 一样不要 token：同一个用户的任何进程都能让 Kelp 重启。socket 是 0600、目录 0700（`crates/kelp-ipc/src/server.rs:57`、`:341-352`），别的用户连不上。交接失败时旧进程照跑（§5），所以被人乱触发的后果只是多一次停顿；
+  - 命令要等交接结束再返回，并报结果（成功、退回、新版本不认），脚本才知道下一步。
+
+**C. 发现磁盘上的包换了，就提示用户**
+
+- Kelp 监视自己所在的 bundle 路径，发现换成了别的版本，在窗口里提示 "A new version of Kelp is installed." 和一个 "Restart" 按钮。
+- 代价：
+  - 要监视：kqueue 的 `EVFILT_VNODE` 盯父目录（不唤醒空闲的 run loop，符合 `direction.md` §1），或者每次 app 激活时比一次 `Info.plist` 的版本。前一种实时，后一种简单但晚；
+  - 安装是挪进去的（`scripts/macos-dev.sh:195-206`），中途会看到"没有包"或者"临时目录"，要等稳定以后再读版本；
+  - 要一处不打扰的提示 UI（不是 alert），和 Rust 自绘的 chrome 怎么放还没设计；
+  - 以后有了自动更新，更新器装完会直接走 B，C 的用处就小了。
+
+### 2.2 建议
+
+先做 A 和 B（D1）。两条共用一套交接，A 只多一个菜单项，B 只多一个 IPC 方法。C 等有了更新机制再定。
+
+### 2.3 什么时候不该交接
+
+- 有 pane 正在交接（不重入）。
+- 有模态的东西开着：提示框、sheet、改名输入框、拖 tab 的会话。【推断】这些状态没法交，等它们结束再开始；A 的菜单项此时置灰，B 回 "busy"。
+- 输入法正在组字：组字取消（和切 tab 一样，`Pane::composing`）。
+
+### 2.4 `scripts/macos-dev.sh --install`
+
+【读源码】现在：编好以后先拷进目标目录里的临时目录，旧包挪进临时目录，新包挪到 `/Applications/Kelp.app`，最后删掉临时目录（`scripts/macos-dev.sh:189-215`）；发现 Kelp 在跑就拒绝（`refuse_if_running`，:51-75，装之前和挪之前各查一次）。
+
+不能直接把拒绝去掉：旧包会被删掉，而旧进程还在用它。【推断】已经映射进内存的可执行文件和 framework 没事（inode 还在），但之后按路径懒加载的资源（图标、Assets.car、本地化字符串）会找不到，或者因为路径没变，读到的是新包里的。
+
+建议（D2）：
+
+1. Kelp 在跑时照装，但旧包不删：留在 `$install_dir/.Kelp.app.XXXXXX/old.app`，打印这个路径。
+2. 不加 `--restart`：打印 "Kelp is running; choose Restart Kelp in the Kelp menu to switch to the new version"，结束。
+3. 加 `--restart`：用新包里的 `kelp-cli restart` 让正在跑的 Kelp 交接，等它返回。成功了、而且旧进程（按 pid）退出了，再删 old.app；失败照第 2 条提示，old.app 留着。
+4. 下次 `--install` 开始时，删掉目标目录里的 `.Kelp.app.*`，但跳过 old.app 还是某个在跑的进程的可执行文件的那些（复用 `refuse_if_running` 判断"在跑"的那段，取不到时当作在跑）。
+
+这一项归 kelp-e2（脚本），依赖 B。
+
+## 3. 流程
+
+### 3.1 总览
+
+和原型的区别：原型是旧进程先停读、再起新进程，停顿里含起 app 的约 33 ms（原型 §3.1，最大 69 ms），冷启动还会更长。这里改成先起新进程、等它连上并报出它认的版本，**旧进程再停读**。起 app 的时间不算进停顿，版本不认也在停读之前就知道了。
+
+```
+旧进程                                    新进程
+  验新包签名（§3.2）
+  建交接 socket，起新进程 ─────────────→  启动（不开窗口、不恢复窗口）
+  照常读写                                 连 socket
+                    ←────────────── HI：认的协议版本、kelp-vt 格式版本
+  选版本；不认 → 杀掉新进程，结束（§5.1）
+  所有 pane 停读停写，导出状态
+  HELLO：会话描述 + 所有 fd ───────────→  校验、导入、建 pane（不读）
+  状态的大块字节走另一根管道 ─────────→   按 Swift 给的窗口描述建窗口（先不显示）
+                    ←────────────── READY（或 NAK：导入失败）
+  COMMIT ──────────────────────────────→  开始读写，显示窗口，激活
+                                           每个窗口画出第一帧，再稳定 1 s
+                    ←────────────── STARTED
+  隐藏窗口，直接退出（§3.6）
+```
+
+### 3.2 起新进程
+
+- 由 Swift 起：`NSWorkspace.openApplication(at:configuration:)`，`createsNewApplicationInstance = true`，`activates = false`（窗口建好以后新进程自己激活）。不用 `open` 命令，不多起一个子进程。
+- 起哪个包：`Bundle.main.bundleURL`，也就是旧进程启动时的那个路径。装过新版本以后这个路径上已经是新包（§2.4）。
+- 参数：`--kelp-handoff <socket 路径> <nonce> <旧进程 pid>`。nonce 是 16 字节随机数（hex），新进程在 HI 里原样带回。
+- 新进程看到这个参数就：
+  - 不开默认窗口，不接 AppKit 的窗口恢复（`restoreWindow` 来了也丢掉），窗口全按交接的内容建；
+  - 不 `bind_instance`（IPC 的 socket 从旧进程接过来，§4.1），不 sweep 别的实例的目录，直到交接成功或者放弃；
+  - 交接放弃（§5）时直接退出，不开窗口。
+- 起之前验新包（D6）：同一个 bundle id；`SecStaticCodeCheckValidity` 通过；旧进程是证书签的，新包要满足"同一个团队的证书"（取旧进程签名里的 team id 拼 requirement）；旧进程是 ad-hoc 签的（开发构建），新包也只要求 ad-hoc 有效。理由：交过去的是所有 shell、屏幕内容和 IPC 的 token，不能交给路径上随便换进来的程序。验签在停读之前做，不算进停顿。【推断】深度验签可能要几十到几百 ms，要量。
+- 新进程也可以反过来查旧进程：用 socket 的 `LOCAL_PEERPID` 核对是参数里的 pid，再按它的 audit token 查签名。【推断】主要防有人用假的交接参数起 Kelp、往窗口里塞假内容，危害小，第一版只核对 pid。
+
+### 3.3 socket 路径
+
+- 放在 IPC 的运行目录：`~/Library/Application Support/Kelp/run/handoff-<旧 pid>.sock`（【读源码】`crates/kelp-ipc/src/path.rs:13-20`）。目录已经是 0700，socket 建成 0600。这个目录不在需要授权的那几个目录里。
+- 长度：`sockaddr_un.sun_path` 在 macOS 上 104 字节含结尾的 NUL（`path.rs:8`）。`/Users/` 加用户名加 `/Library/Application Support/Kelp/run/handoff-99999.sock`，用户名 40 个字节以内都放得下。超了用 `kelp_ipc::path::checked` 报错（不截断），退到 `$TMPDIR`（`/var/folders/…/T/`，约 49 字节）；还放不下就不交接，按 §5.3 问用户。
+- 只接一个连接，接到以后马上 unlink 这个路径。旧进程退出、交接放弃时也删。
+- 对方是谁：旧进程用 `LOCAL_PEERPID` 核对连上来的是自己起的那个 pid（`openApplication` 回调里的 `NSRunningApplication.processIdentifier`），nonce 对得上，才往下走。
+
+### 3.4 消息
+
+外层是 kelp-appcore 的交接协议，自己的版本号；kelp-vt 的 blob 有它自己的版本（§4.3），两层各管各的【d9 定】。
+
+1. **HI**（新 → 旧）：magic、nonce、新进程 pid、它能读的交接协议版本集合、能读的 kelp-vt 格式版本集合（`kelp_vt::handoff` 的 `OLDEST..=VERSION`【d9 定】）。
+2. 旧进程挑一个两边都认的版本。没有就关连接、按 pid 杀掉新进程（这时它手里还没有 fd），交接结束，按 §5.3 处理。**到这里为止旧进程一直照常读写。**
+3. 旧进程停所有 pane：每个 PTY 线程处理完手里已经读到的字节（全部 advance 进内核），把没写出去的输入（粘贴到一半的 `write_list`，【读源码】`crates/kelp-term/src/io.rs:809`）和 `Pty` 交回主线程，然后退出线程；`Pty` 不 drop（§3.6）。停下以后旧窗口不再接受输入（§3.7）。
+4. **HELLO**（旧 → 新）：会话描述（§4.2）和这些 fd，一条 SCM_RIGHTS 消息带完（原型 50 个 fd 0.034–0.038 ms，§4）：
+   - 每个 pane 的 PTY master；
+   - IPC 的监听 socket 和它的实例锁（§4.1）；
+   - 命令行工具目录、粘贴图片目录的锁（§4.1）；
+   - 一根管道的读端。kelp-vt 的状态（可能很大）从这根管道走：原型里 50 × 50 MiB 走管道 207–237 ms，走 socket 1.32–1.35 s（原型 §4）。
+5. 新进程读完、校验、导入、建 pane（`Pty::adopt`，不读），把窗口描述交给 Swift 建窗口（先不显示）。都成功回 **READY**；任何一步失败回 **NAK**（带原因码），关掉收到的 fd 退出。
+6. **COMMIT**（旧 → 新）。新进程开始读写，Swift 显示窗口、激活 app。
+7. 每个窗口画出第一帧以后再稳定 1 s【待定，原型用的 1 s】，新进程回 **STARTED**。
+8. 旧进程隐藏窗口，按 §3.6 退出。
+
+超时（旧进程这边）：等 HI 15 s（这期间旧进程照常工作，宽一点没有代价）；停读以后等 READY 5 s【待验证：要等 kelp-vt 导入的测量，§4.3】；COMMIT 以后等 STARTED 10 s。新进程这边：发出 READY 以后 10 s 等不到 COMMIT 就当作放弃（§5.2）。
+
+### 3.5 窗口、tab、pane 的布局
+
+- 布局复用 S2：会话描述里嵌一份原样的 S2 JSON（`crates/kelp-appcore/src/restore.rs`，`"kelp_session": 1`），每个窗口一份，管 tab 顺序、活动 tab、分屏和比例、焦点、放大、用户改的标题、项目根、收起的组。新进程用 S2 的解析（显式栈还原 pane 树）和 `session/restore.rs` 里建 tab 的那段，区别只在叶子：S2 是在存下的目录里开新 shell，交接是按 pane_id 找到对应的 master 和状态，`Pane::adopt`。S2 里"编号被占了就换新的""目录不在了退回 home"这两条在交接里用不上：新进程是空的，pane 也不重开。
+- 窗口的几何由 Swift 交：每个窗口一份 Swift 自己编的描述，Rust 当不透明的字节放进会话描述，原样交回新进程的 Swift。内容：frame（屏幕坐标）、在哪块屏幕、全屏、最小化、zoom、前后顺序、哪个是 key 窗口。S2 里这些由 AppKit 存，交接不经过 AppKit（§3.2 新进程不接 AppKit 的恢复）。
+- 【待验证】窗口在别的 Space 上：公开的 API 没法把窗口放到指定的 Space，新窗口可能都出现在当前 Space。要手动核对，核对结果写进 §9。
+- 两个实例的 bundle id 一样。【待验证】AppKit 存窗口恢复数据时两个实例会不会互相覆盖；旧进程不走正常退出（§3.6），它的恢复数据会不会留下来，下次冷启动时多恢复出一份。新进程交接成功以后马上给每个窗口 `invalidateRestorableState()`，让存下的是新进程的。
+
+### 3.6 旧进程怎么退出
+
+- 【读源码】现在的退出路径会挂断 shell，交接以后一条都不能走：
+  - `Pty` 的 drop 先对子进程的进程组发 SIGHUP、关 master，再一直补发（`crates/kelp-term/src/pty/unix.rs:511-601`）；
+  - `Session::shutdown` 放掉所有 pane 并等 PTY 线程（`crates/kelp-appcore/src/session/lifecycle.rs:224`）；
+  - IPC 的 `ServerHandle` drop 删掉 socket 文件和锁文件，改 `kelp.sock`（`crates/kelp-ipc/src/server.rs:164-200`）；
+  - 命令行工具目录、粘贴图片目录退出时删掉；
+  - Swift 的 `applicationWillTerminate` 走 `Runtime.shutdown` → `kelp_app_free`（`macos/KelpShell/AppDelegate.swift:113-121`）。
+- 所以收到 STARTED 以后：
+  1. Swift 把所有窗口 `orderOut`（不 close：close 在 AppKit 看来是用户关的）；
+  2. 调 Rust 的交接退出入口（§8），它写完日志就 `_exit(0)`：不跑析构，不走 `NSApp.terminate`。fd 由内核随进程关掉，新进程手里有自己的一份，shell 不会挂断（原型 B 的 80 轮，0 次 SIGHUP）。
+- 交接放弃（§5）时旧进程不退出，所有 pane 接着读写，窗口照常。
+
+### 3.7 停顿和用户能看到的
+
+- 停读到 READY = 停 PTY 线程 + 导出 + HELLO + 传状态 + 导入 + 建 pane 和窗口。起 app 不在里面（§3.1）。
+  - 原型（不含序列化，单个 pane）中位数 3–4 ms，50 个 pane 4.3 ms【实测】；50 × 50 MiB 的状态走管道再加约 0.2 s【实测】；
+  - kelp-vt 的导出、导入【待验证】：kelp-d9 推断压着的页基本是 memcpy，常驻页逐格编码可能几十 ms，要量；
+  - 建窗口和第一帧【待验证】。
+- 这段时间 shell 的输出堵在 PTY 约 1 KiB 的缓冲上（原型 §2），不丢；用户在旧窗口里敲的键丢掉。【推断】停顿在 100 ms 以内时基本察觉不到；要是量出来更长，旧进程可以在停读时把窗口变暗一点，告诉用户在切换。
+- COMMIT 以后新窗口盖在旧窗口上（同样的 frame），STARTED 以后旧窗口才隐藏。中间约 1 s 里 Dock 上有两个 Kelp 图标。
+- 新进程读的是新版本的配置。字体、主题变了的话窗口会按新配置重画，网格变了就照常 resize，给 shell 发 SIGWINCH。
+
+## 4. 交过去的状态
+
+### 4.1 进程级的东西（必须交）
+
+这几样现在都按旧进程的 pid 命名或者判断存活，旧进程一退出，新进程或者别的 Kelp 实例就会把它们当成残留删掉，而旧 shell 的环境变量还指着它们：
+
+| 资源 | 旧 shell 里的引用 | 现在怎么判断主人还在 | 交接时 |
+|---|---|---|---|
+| IPC socket `kelp-<pid>.sock` | `KELP_SOCKET`（`session/tabs.rs:248-252`） | 锁文件上的 flock（`kelp-ipc/src/server.rs:374-400`） | 交监听 socket 和锁文件的 fd。flock 跟着打开的文件走，fd 交过去锁就还在。新进程不再另建 socket，新开的 tab 也用这个路径 |
+| `$TMPDIR/kelp-<pid>/bin/kelp` | `KELP_BIN_DIR`（`bin_dir.rs`） | `kill(pid, 0)`（`bin_dir.rs:208-218`） | 要改：存活判断改成锁文件（和 IPC 一样），交锁的 fd |
+| 粘贴图片目录 `paste/<pid>/` | 已经粘贴进命令行的路径 | 同上，`paste.rs:405-407` 用 `bin_dir::alive` | 同上 |
+| pane 的 token 表 | `KELP_TOKEN` | Session 的 `tokens` | 放进会话描述 |
+
+- 改成锁以后还解决一个老问题：pid 被别的进程复用时，按 pid 判断会把残留当成活的。
+- 【推断】pid 复用的另一面：以后有个新的 Kelp 实例碰巧拿到旧进程的 pid，它要建的 `kelp-<pid>.sock` 的锁被交接后的进程拿着，`bind_in` 会失败。要在锁被占时换一个名字（例如加后缀），归 kelp-d9 的 appcore 那一支。
+
+### 4.2 会话描述（appcore，【d9 定】）
+
+不扩 S2 的 JSON，另起一份只走 socket、不写文件的结构，自己有版本号。理由：S2 的数据交给 AppKit 写盘，交接要带 KELP_TOKEN，token 不能落盘，也不能进日志。
+
+| 必须交 | 可以丢 |
+|---|---|
+| 每个窗口：原样的 S2 JSON（布局）、Swift 的窗口描述（§3.5） | 渲染缓存（`PaneView`、快照、damage）：新进程整屏重画 |
+| 每个 pane：pane_id、token、子进程 pid、是不是经 login 起的（`login_wrapped`）、kelp-vt blob 的长度 | 鼠标悬停的超链接、组字状态 |
+| 标题：自定义的、程序设的、7501 的 title；后备标题可以重算 | 后备标题的限频时间、进程探测的限频时间 |
+| agent 状态、看过的 done、bell、progress、agent 结束的时间 | 查找栏的状态（S1）、选区 |
+| reported_cwd、launch_cwd、exited | 拖动、动画、侧栏动画 |
+| 没写出去的输入（`write_list` 剩下的字节） | 正在开的菜单、提示框（§2.3 已经排除） |
+| 进程级：token 表、§4.1 的几把锁 | |
+
+`Instant` 都换成"多久以前"或者"还剩多久"再交。
+
+### 4.3 kelp-vt 的状态（【d9 定】，细节见 kelp-d9 的方案）
+
+- 接口：先在 `kelp_vt::Terminal` 上加 `export_state(&self, &mut Vec<u8>)` 和 `import_state(bytes, TermConfig) -> Result<Terminal, ImportError>`；原型量完再接进 kelp-core 的 `TerminalCore`，到时 `export_state` 返回 `Result<(), ExportError>`【待定，kelp-10 核】。
+- 前提：PTY 已经停读，读到的字节全部 advance 完。导出不改终端，交接放弃时旧进程照常用。
+- 格式：magic `KELPVT\0\0`、u32 格式版本、u64 正文长度，正文用 LEB128（和压缩页同一套编码），不用 serde。只认自己能读的版本集合，不做向前兼容；压缩页的编码也算在格式版本里。appcore 当不透明的字节。
+- 交：两个屏幕（页、光标、样式、字符集、保存的光标、kitty 键盘栈）、alt 屏、模式和 saved_modes、滚动区和左右边距、tab stop、标题和 title_stack、cwd、只和默认值不同的调色板项、光标形状、超链接表、7501 状态记录、OSC 99 没收完的分段、解析到一半的序列（解析器状态、正在收的 APC 和 DCS）、视口位置（正在翻历史的，交接以后还停在原处）、待发的 replies（新进程先写出去）、同步更新还剩多久、每页的 accounted 字节数。
+  - 压着的页原样拷字节；常驻的页先用压缩页的编码，太慢就改成直接拷格子数组。
+- 不交：跟配置走的（identity、默认调色板、scrollback 上限、OSC 长度上限、sync_timeout、剪贴板策略、默认光标形状）用新进程的配置；selection、搜索、events、没应答的 OSC 52 读请求（等于用户拒绝）。
+  - 新的 scrollback 上限变小：导入以后照常从最老的页修剪；变大：照收。解析到一半的 OSC 超过新的上限：按溢出整条丢掉。
+- kitty 图片：第一阶段（kelp-10 定）导出不失败，丢掉图片和摆放，其余照交，丢了几张、几个摆放写在导出报告里；原型已经这样做。图片完整交接【推断】约 1 天，等原型的数出来，连同 unicode placeholder 在丢图以后的样子一起报给 kelp-10。第一版要不要把图片一起做是 D4。
+
+## 5. 失败
+
+### 5.1 停读之前（旧进程一个字节都没少读）
+
+| 情况 | 处理 |
+|---|---|
+| 新包验签不过、路径上没有包 | 不起新进程，按 §5.3 |
+| 起不来（`openApplication` 报错）、15 s 等不到 HI | 按 pid 杀掉（起来了的话），按 §5.3 |
+| HI 里没有两边都认的版本 | 同上。这就是"新版本不认格式"最常见的样子，停读之前就知道 |
+
+### 5.2 停读之后
+
+| 情况 | 处理 | 丢失 |
+|---|---|---|
+| 新进程回 NAK、READY 前崩溃、5 s 不回话 | 旧进程按 pid 杀掉它（它手里有 fd 的副本，不能留着它读），所有 pane 接着读写，没写完的输入接着写。窗口一直没隐藏 | 0（原型 §5，各 5/5） |
+| COMMIT 以后、STARTED 以前新进程崩溃或者 10 s 不回话 | 同上 | 新进程已经读走的那段：shell 空闲时为 0；全速输出时原型约 150 MB/s【实测，读端不解析】。旧屏幕上缺这一段，【推断】旧进程在恢复的 pane 上打一行提示更好，要不要做待定 |
+| STARTED 以后新进程崩溃 | 旧进程已经退出，和平时崩溃一样，pane 丢了。下次启动按 S2 恢复布局 | 整个会话 |
+| 旧进程在停读以后、HELLO 发完以前崩溃 | 新进程拿不全，退出。shell 挂断 | 整个会话（和旧进程平时崩溃一样） |
+| 旧进程在 HELLO 发完以后、COMMIT 以前崩溃（D5） | 新进程从 socket 读到 EOF，再用 kqueue 确认旧 pid 已经退出：东西都在手里，没有人跟它抢着读，**照 COMMIT 继续**。不接手的话 shell 全部挂断 | 建议接手：0 |
+| 新进程发出 READY 以后 10 s 等不到 COMMIT，旧进程还活着 | 新进程关掉收到的 fd，退出；旧进程（多半卡住了）不管 | — |
+
+- 回退以后 replies 可能写两次：新进程在 COMMIT 以后已经写出去的，旧进程恢复时又写一次（旧进程的状态没变）。【推断】只有几种查询的应答，重复一次程序一般会忽略，不处理。
+- 新进程被杀以前开的窗口：COMMIT 之前窗口没显示；COMMIT 之后崩溃的进程窗口跟着没了。
+
+### 5.3 什么时候问用户
+
+- 交接成功：不问，也不提示。旧版本的 "Quit Kelp?"（有进程在跑时问，`crates/kelp-appcore/src/closing.rs:123`）不弹：shell 不会断。
+- 停读之前就知道交接做不了（§5.1）：建议问（D3）。提示框：
+  - 标题 "Kelp can't keep your sessions while restarting."；
+  - 说明写原因，例如 "The installed version can't read this version's sessions." 或 "The installed copy of Kelp isn't signed by the same developer."；
+  - 按钮 "Restart Anyway"（走普通退出，再起新版本；有进程在跑时照常再问一次 "Quit Kelp?"）和 "Cancel"。
+  - B 的命令行入口不弹框，返回失败和原因；脚本按 §2.4 提示。
+  - 另一种做法（D3 的第二个选项）：不问，直接退回普通退出。省一个提示框，但用户会意外丢掉会话。不建议。
+- 停读以后回退（§5.2）：不弹框，在窗口里给一条不打断的提示 "Kelp couldn't restart. Your sessions are still open."【待定：放在哪里要和 chrome 一起设计；第一版可以先用 alert】。
+
+### 5.4 旧版本没有交接能力
+
+- 交接要旧进程配合：停读、交 fd。不带这套代码的旧版本做不到，外面也没有办法把它的 PTY 拿出来。所以**第一个带交接的版本本身只能普通升级**，从它往后的升级才不断。
+- 这时 A 的菜单项不存在；B 的命令连上旧实例会报"不认识的方法"，`kelp restart` 打印 "the running Kelp can't restart without closing sessions"，脚本退回 §2.4 第 2 条。
+- 反过来，新版本以后也要一直能读之前版本的交接格式（HI 里报一个集合）。kelp-vt 的格式：kelp-10 定了读的一侧至少还认上一个版本，另有一个固定的导出样本测试，格式一变就挂。appcore 的交接协议照同样的规矩。
+
+## 6. 新进程怎么知道 shell 退出了
+
+- 新进程不是 shell（macOS 上是外面那层 login）的父进程，不能 `waitpid`。旧进程退出以后 login 归 launchd，由 launchd 收尸，不会留僵尸（原型里经 open 起的进程父进程是 1，15/15）。
+- 两路信号，哪个先到都算：
+  - kqueue `EVFILT_PROC` + `NOTE_EXIT | NOTE_EXITSTATUS` 盯子进程 pid。【实测】对不是自己子进程的进程也能注册，login 是 root 的也行；退出时 `data` 带 wait 状态（经 login 时是 login 的退出码，总是 0）。现在的 `ExitWatch` 已经在用 kqueue 等子进程（`pty/unix.rs:414-441`），交接以后只是对象不是子进程；
+  - master 读到 EIO：从端没有人开着了。
+- 注册时子进程已经退出（交接期间刚好退出）：kevent 返回 ESRCH（【读源码】现在的 `ExitWatch` 已经这样处理，`pty/unix.rs:458-460`），当作已经退出。
+- 退出码：经 login 起的 shell 本来就拿不到真实的退出码，Kelp 也只用"退没退出"（原型 §6，【读源码】`session/events.rs:140-144`），交接以后不变。用户自己指定了 shell（不经 login）的，kqueue 的 `data` 就是真实的 wait 状态，按 `ExitStatusExt::from_raw` 转。
+- 接口【d9 定名字】：`Pty::into_handoff(self) -> Handoff { master, child_pid }`（不发 SIGHUP、不关 master，PTY 线程先停）；`Pty::adopt(master, child_pid) -> io::Result<Pty>`（不 spawn）。`ForegroundProbe` 由 adopt 出来的 `Pty` 照常 dup master 得到。
+
+## 7. 权限归属（TCC）
+
+【待验证：要人在场】原型 §3.2 的手动核对还没做，kelp-10 去请用户做。问题：shell 访问 Documents 这类目录时，系统记在 shell 的 responsible process（起它的那个 Kelp）头上；旧 Kelp 退出以后，旧 shell 里的程序再访问，系统算谁的。
+
+结果会把方案分成两条路：
+
+1. **授权跟着 bundle 走**（第二次读 `ok`，没弹框）：方案不变。
+   - 注意：ad-hoc 签名每次构建的身份都变，授权本来每次重装都会丢（`scripts/macos-dev.sh:214` 已经提示）。用证书签（Personal Team 那张）时授权留得住，和交接无关。
+2. **旧 shell 失去授权**（弹框、框里的名字不对，或者 `errno=1`）：旧 shell 里的程序以后访问 Documents 等会失败或者再要一次授权，而且框里可能写着别的名字（用户看不懂）。可以选：
+   - a. 照样交接，交接前提示一次 "Programs in open tabs may ask for folder access again."。代价：体验差，框里的名字可能不是 Kelp；
+   - b. 不交 shell：新进程按 S2 重新开 shell，只留屏幕内容和 scrollback 当作历史。代价：进程断了，这就不是"shell 不断"了；
+   - c. 换架构：一个常驻的小进程持有所有 PTY，当 shell 的 responsible process，界面进程升级时它不退出。代价：大改（进程间传输出、输入、调整大小），这个小进程本身也要能升级，还是绕回交接；
+   - 【推断】b 和 c 都改变这个功能的价值，结果是 2 的话要先回到用户这里定方向，不直接选。
+- 不管哪条路，新进程自己起的 shell 都算新进程的，不受影响。
+
+## 8. kelp.h 要加的（先只列名字和用途，不写定）
+
+写文档时 main 的 ABI 是 27（`crates/kelp-ffi/include/kelp.h:78`），A2b 可能先占 28，号到时再排。
+
+旧进程这边：
+
+| 名字 | 用途 |
+|---|---|
+| 命令 `RESTART`（命令表里一条） | 菜单 "Restart Kelp" 和 `kelp restart` 都走它；§2.3 的情况下不可用（菜单置灰） |
+| `KELP_EFFECT_HANDOFF_LAUNCH` | Rust 建好交接 socket，请 Swift 验签、起新进程；带 socket 路径和 nonce |
+| `kelp_app_handoff_launched(app, pid)` / `kelp_app_handoff_launch_failed(app, reason)` | Swift 报起新进程的结果 |
+| `KELP_EFFECT_HANDOFF_COLLECT` | 收到 HI、版本对得上，Rust 请 Swift 交窗口描述 |
+| `kelp_app_handoff_send(app, windows, len)` | Swift 交每个窗口的描述；Rust 停读、导出、发 HELLO |
+| `KELP_EFFECT_HANDOFF_DONE` | 收到 STARTED。Swift 隐藏窗口，再调下面的退出 |
+| `kelp_app_handoff_exit(app)` | 不返回：写完日志 `_exit(0)` |
+| `KELP_EFFECT_HANDOFF_FAILED` | 带原因码和是不是已经停过读；Swift 按 §5.3 决定弹框还是提示 |
+
+新进程这边：
+
+| 名字 | 用途 |
+|---|---|
+| `kelp_app_new` 的 argv 里的 `--kelp-handoff` | Rust 认出这是交接起的，不 bind IPC、不 sweep |
+| `kelp_app_handoff_accept(app, …)` | 连 socket、发 HI、收 HELLO、导入；成功时交给 Swift 每个窗口的描述（Swift 编的那份）和 Rust 的窗口编号 |
+| `kelp_window_adopt(window, index)` | Swift 建好 `kelp_window_new` 以后，把交接里的第 index 个窗口接到这个窗口上（对应 S2 的 `kelp_window_restore`）；全部接完 Rust 回 READY |
+| `KELP_EFFECT_HANDOFF_COMMITTED` | 收到 COMMIT，Swift 显示窗口、激活 |
+| `kelp_window_presented(window)` | Swift 报这个窗口画出了第一帧；都画出来、再稳定 1 s，Rust 回 STARTED |
+| `KELP_EFFECT_HANDOFF_ABANDONED` | 新进程放弃（§5.2 的最后两行），Swift 不开窗口，直接退出 |
+
+【待定】Swift 的窗口描述是不是放 Rust 的会话描述里当不透明字节（本文的写法），还是 Swift 自己另走一根 fd。前者简单，一条消息管完。
+
+## 9. 分支和归属
+
+按"先定 kelp.h，再分头实现"：
+
+| 支 | 内容 | 归属 | 依赖 |
+|---|---|---|---|
+| H0 | kelp.h 草案（§8），kelp-10 核 | kelp-d9 起草，kelp-e2 看 Swift 那一半 | 本文定了以后 |
+| H1 | kelp-vt 的 export/import 原型和测量（`dev/kelp-vt-export`，方案已发 kelp-10） | kelp-d9 | 无，可以先做 |
+| H2 | kelp-term：`Pty::into_handoff`、`Pty::adopt`、对非子进程的退出检测 | kelp-d9 | 无 |
+| H3 | kelp-ipc、appcore、ffi：交接协议、会话描述、§4.1 的锁和接管、`_exit` 退出、kelp-vt 接进 `TerminalCore`、`kelp restart` 的 IPC 方法和 kelp-cli 命令 | kelp-d9 | H0、H1、H2 |
+| H4 | Swift：菜单项、验签、`openApplication`、窗口描述的编解码、`kelp_window_adopt`、交接起的实例跳过 AppKit 恢复、退出顺序、§5.3 的提示 | kelp-e2 | H0；接真库的测试要 H3 |
+| H5 | `scripts/macos-dev.sh --install` 和 `--restart`（§2.4） | kelp-e2 | H3 的 `kelp restart` |
+| H6 | 包换了就提示（C，如果 D1 选了） | 以后再排 | 更新机制 |
+
+- H1、H2 可以和 H0 并行（只碰各自 crate 内部，不改 kelp.h）。
+- 每人同时 1 支在做、1 支在复查，照旧。
+- 上线前的手动核对攒成一批交给用户（§10.3）。
+
+## 10. 自动验证
+
+规矩：不弹真实窗口（Swift 的测试设 activationPolicy prohibited，不 orderFront、不 makeKey、不 activate）；不往系统注入键鼠事件；**不用 `open` 或 LaunchServices 起 .app**；测试里的路径（cwd、socket、结果、日志）全放 `/private/tmp` 下，先 realpath，在 ~/Documents、~/Desktop、~/Downloads 里就拒绝；socket 目录要短（长 `$TMPDIR` 会超 104 字节）。
+
+### 10.1 每一支
+
+- **H1**（kelp-d9 方案 §8）：导出 → 导入 → 再导出字节相同；导入以后 difftest 的 Dump 和快照相同；两边再喂同一段输出，Dump、replies、events 相同；每个字节位置切一次（长语料随机 64 个切点）；变异（漏交字段、漏交 accounted、不交解析器状态、不查版本）。
+- **H2**：测试里用 `pty::new` 起写端（原型的 64 字节一行、带行号的写端，trap SIGHUP 写标记文件），读一段，`into_handoff`，经 socketpair + SCM_RIGHTS 交给测试进程 posix_spawn 起的辅助进程，辅助进程 `adopt` 接着读到 END：字节和行号守恒、SIGHUP 0 次、写端退出时辅助进程经 kqueue 或 EIO 知道。另测：注册时子进程已经退出；`into_handoff` 以后 drop `Handoff` 之外的东西不发 SIGHUP。
+- **H3**：一个测试辅助程序（cargo 的 test bin，posix_spawn 起，不经 LaunchServices）当新进程，测试进程里的 Session 当旧进程：
+  - 守恒：同 H2，pane 数 1 和 50，交接点随机；
+  - 不挂断：SIGHUP 0 次，残留进程 0 个；
+  - 回退：辅助进程按环境变量注入故障——收到 HELLO 后 abort、不回话、回 NAK、COMMIT 后读前 abort、读一段后 STARTED 前 abort、HI 里报不认的版本、HELLO 发完旧进程"崩溃"（测试里关掉旧的一端并让旧 pid 退出）——每种都核对 §5.2 表里的结果和丢失量；
+  - 进程级资源：交接以后用旧 pane 的 `KELP_SOCKET` 和 `KELP_TOKEN` 发 IPC 请求照样成功；另起一个"第三个实例"跑 sweep，交接后的 bin 目录和粘贴目录不被删；锁被占时换名字；
+  - token 不进日志：捕获日志，搜不到 token。
+- **H4**：XCTest，进程内：
+  - 起新进程、验签都走测试替身（替身在隐藏窗口和测试里默认什么都不做，不会碰到真的系统 UI），不真的调 `openApplication`；`_exit` 也走替身；
+  - 窗口描述编了再解，frame、全屏、最小化、顺序不变；
+  - `kelp_window_adopt` 接真库（H3 合了以后）：两个窗口的会话，旧的一份 Session 交给新的一份（同一个测试进程里两个 app 实例，或者 H3 提供的进程内替身），窗口数、tab 数、frame 对得上，窗口不显示；
+  - 收到 DONE 的顺序：先 orderOut 再退出，不走 `NSApp.terminate`；
+  - 收到 FAILED：窗口留着，按原因弹框或者提示（弹框走替身，不真的弹）。
+- **H5**：脚本用 `KELP_INSTALL_DIR` 指到 `/private/tmp` 下：在跑的判断（用一个改了名的假可执行文件当"在跑的 Kelp"）、old.app 留着、下次清掉不在跑的、`--restart` 时 `kelp-cli` 用替身。
+
+### 10.2 合进 main 以前
+
+复查员在合并树上跑一次全套（照旧）。H3 的守恒和回退各跑 20 轮（原型的轮数），报中位数和最大的停顿。
+
+### 10.3 留给用户的手动核对（攒一批）
+
+真实的 .app 经 LaunchServices 起、真窗口、真的权限框只能人来：Restart Kelp 前后 shell 和 vim、正在跑的 agent 不断；窗口位置、全屏、多块屏幕、别的 Space；Dock 和菜单栏的样子；§7 的权限归属（就是原型 §3.2）；`--install --restart`。
+
+## 11. 待验证汇总
+
+- kelp-vt 导出、导入要多久（H1 量）；建窗口和第一帧要多久；停读到 READY 的总停顿。
+- 深度验签要多久（§3.2）。
+- 窗口在别的 Space 上（§3.5）。
+- 两个同 bundle id 的实例的窗口恢复数据（§3.5）。
+- 权限归属（§7）。

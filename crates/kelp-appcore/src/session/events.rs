@@ -2,6 +2,9 @@ use super::*;
 
 impl Session {
     pub(super) fn handle_core_events(&mut self, id: PaneId, events: Vec<TermEvent>) {
+        // 一批是同一个 pane 的事件，批里没有哪个会改焦点、活动 tab 或放大，响铃的结果对整批都
+        // 一样：程序狂响铃时只有第一个 BEL 查 `watching`（它要找 pane 在哪个 tab，tab 多了慢）。
+        let mut bell_seen = false;
         for event in events {
             match event {
                 TermEvent::Title(title) => {
@@ -43,16 +46,31 @@ impl Session {
                     }
                 }
                 // 程序要发系统通知：清理好排着，这一轮事件处理完由 `sync_attention` 判断发不发
-                // （term-notify.md §4）。
+                // （term-notify.md §4）。OSC 99 只给了 body 时按协议把它当标题（§5）。
                 TermEvent::Notify {
                     title,
                     body,
-                    source: _,
+                    source,
                     silent,
-                } => self.queue_term_notice(id, title.as_deref(), &body, silent),
-                // 响铃标记还没接（term-notify.md §8 的 D）。显式丢掉，不落到下面那行 debug：程序
-                // 狂响铃时每个 BEL 一行日志。
-                TermEvent::Bell => {}
+                } => match (title, source) {
+                    (None, kelp_core::NotifySource::Osc99) => {
+                        self.queue_term_notice(id, Some(&body), "", silent)
+                    }
+                    (title, _) => self.queue_term_notice(id, title.as_deref(), &body, silent),
+                },
+                // 用户没在看这个 pane 时响铃：tab 上标一个喇叭，看到时清掉（term-notify.md §11）。
+                // 一批里只看第一个：已经标着的什么也不做，不重画、不记日志。
+                TermEvent::Bell => {
+                    if std::mem::replace(&mut bell_seen, true) {
+                        continue;
+                    }
+                    if self.panes.get(id).is_some_and(|p| !p.rang()) && !self.watching(id) {
+                        if let Some(pane) = self.panes.get_mut(id) {
+                            pane.ring();
+                        }
+                        self.pane_agent_changed(id);
+                    }
+                }
                 // shell 重新显示提示符：前台的 agent 结束了，前台程序报的标题和进度也过时了。
                 TermEvent::PromptStart => {
                     let mut retitled = false;
@@ -253,7 +271,6 @@ impl Session {
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(win, self.active_pane_id(win));
             self.cancel_tab_drag(win);
-            self.sync_thumbnail();
             self.end_sidebar_drag(win, false);
             let held = self
                 .windows

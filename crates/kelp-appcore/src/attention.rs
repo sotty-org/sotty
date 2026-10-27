@@ -157,6 +157,13 @@ impl<K: Copy + Eq + Hash> Attention<K> {
         }
         notices
     }
+
+    /// 发过 agent 通知（Blocked 或 Done），用户还没看到这个 tab（分屏时是 pane）。
+    pub fn unseen_notice(&self, tab: K) -> bool {
+        self.tabs
+            .get(&tab)
+            .is_some_and(|m| !m.armed || !m.done_armed)
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +414,29 @@ mod tests {
         assert_eq!(a.update(&w.views(), false), []);
         w.set(1, Some(TabStatus::Done));
         assert_eq!(a.update(&w.views(), false), [(w.ids[1], Notice::Done)]);
+    }
+
+    /// 通知过的 Blocked、Done 都算"还没看到"，用户看到这个 tab 以后不算。
+    #[test]
+    fn notices_stay_unseen_until_the_tab_is_seen() {
+        let mut w = World::new(3);
+        let mut a = Attention::default();
+        w.focused = false;
+        w.blocked(1);
+        w.set(2, Some(TabStatus::Done));
+        assert_eq!(a.update(&w.views(), false).len(), 2);
+        let unseen = |a: &Attention| {
+            (0..3)
+                .map(|i| a.unseen_notice(w.ids[i]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unseen(&a), [false, true, true]);
+        w.focused = true;
+        w.active = 1;
+        a.update(&w.views(), true);
+        w.active = 2;
+        a.update(&w.views(), true);
+        assert_eq!(unseen(&a), [false, false, false]);
     }
 
     /// Done 和 Blocked 各记各的"通知过"（kelp-f6 2026-10-23 定）：Blocked 通知过、没去看，

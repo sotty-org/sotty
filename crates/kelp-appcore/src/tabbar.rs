@@ -117,19 +117,25 @@ pub enum TabStatus {
     /// agent 结束为止（`Pane::tab_status`）。
     DoneSeen,
     Error,
+    /// 后台的 pane 响过铃，用户还没看到：喇叭（term-notify.md §11）。不是 pane 的状态，只在画
+    /// tab、发 TABS_CHANGED 时合进去（`Pane::tab_status` 不会给它）。
+    Bell,
 }
 
 impl TabStatus {
     /// 分屏后 tab 上只显示一个状态，取 tab 里所有 pane 里最要紧的：等用户处理的 Blocked，
-    /// 然后是没看过的 Done、Error、Working，最后是看过的 Done。Done 排在 Error 前面：Error
+    /// 然后是没看过的 Done、Error、响铃、Working，最后是看过的 Done。Done 排在 Error 前面：Error
     /// 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它（kelp-f6 定）。
+    /// 响铃排在 Working 前面：转圈是常态，响铃是新发生的事；前三个本身就在说"来看看"
+    /// （kelp-10 定）。
     pub fn summary(statuses: impl IntoIterator<Item = Option<TabStatus>>) -> Option<TabStatus> {
         statuses.into_iter().flatten().max_by_key(|s| match s {
             TabStatus::DoneSeen => 0,
             TabStatus::Working => 1,
-            TabStatus::Error => 2,
-            TabStatus::Done => 3,
-            TabStatus::Blocked(_) => 4,
+            TabStatus::Bell => 2,
+            TabStatus::Error => 3,
+            TabStatus::Done => 4,
+            TabStatus::Blocked(_) => 5,
         })
     }
 
@@ -154,6 +160,7 @@ impl TabStatus {
             TabStatus::Blocked(None) => text!("Waiting for you"),
             TabStatus::Done | TabStatus::DoneSeen => text!("Done"),
             TabStatus::Error => text!("Error"),
+            TabStatus::Bell => text!("Bell rang"),
         }
     }
 
@@ -1606,6 +1613,8 @@ fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors
         TabStatus::Done => ui.icon(icon, Icon::Dot, colors.status_done),
         TabStatus::DoneSeen => ui.icon(icon, Icon::Check, colors.text_dim),
         TabStatus::Error => ui.icon(icon, Icon::Warning, colors.status_error),
+        // 比转圈、淡勾醒目，又没有 Blocked 急：不带颜色、但不淡（term-notify.md §11.6）。
+        TabStatus::Bell => ui.icon(icon, Icon::Speaker, colors.text),
     }
 }
 
@@ -2678,6 +2687,21 @@ mod tests {
         assert_eq!(width(&header("a")), LABEL_MIN);
     }
 
+    /// 一个 tab 上只画一个状态，按 Blocked、没看过的 Done、Error、响铃、Working、看过的 Done 取第一个
+    /// （term-notify.md §11.3）。响铃的说明是 "Bell rang"。
+    #[test]
+    fn the_bell_ranks_below_the_urgent_states_and_above_working() {
+        use TabStatus::*;
+        let order = [Blocked(None), Done, Error, Bell, Working, DoneSeen];
+        for (i, &high) in order.iter().enumerate() {
+            for &low in &order[i + 1..] {
+                assert_eq!(TabStatus::summary([Some(low), Some(high)]), Some(high));
+                assert_eq!(TabStatus::summary([Some(high), Some(low)]), Some(high));
+            }
+        }
+        assert_eq!(Bell.tooltip(false), "Bell rang");
+    }
+
     /// 横排时 tab 之间的竖线画在画面上挨着的两个 tab 之间：分组时按位置找，中间隔着组标签的不算。
     #[test]
     fn top_group_separators_follow_the_screen_order() {
@@ -2743,6 +2767,15 @@ mod tests {
             ..model.clone()
         };
         assert_eq!(lines(&first, &l), [1, 2]);
+        // 第 0 个的右边正好落在整排 tab 的左边上：线会落在露出区的第一列，不画。
+        let mut scrolled = l.clone();
+        let t0 = scrolled.tabs[0].tab;
+        scrolled.area.x = t0.x + t0.w;
+        assert_eq!(
+            lines(&model, &scrolled),
+            [] as [usize; 0],
+            "edge on the area"
+        );
 
         let torn = TabBarModel {
             hidden: Some(1),
@@ -3293,6 +3326,95 @@ mod tests {
             !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
         );
+    }
+
+    /// 响过铃的 tab 上画喇叭（term-notify.md §11.6），上方的 tab 条和侧栏都画在右边那一格：用不淡的
+    /// 文字色（实心的部分正好是这个颜色），不用转圈、淡勾的淡色。
+    #[test]
+    fn a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar() {
+        crate::test_util::with_deadline(
+            "a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar_body",
+            crate::test_util::GPU_DEADLINE,
+            a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar_body,
+        );
+    }
+
+    fn a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (640.0_f32, 400.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let item = |title: &str, status| TabItem {
+            title: title.into(),
+            status,
+            exited: false,
+            bypass: false,
+        };
+        let model = TabBarModel {
+            tabs: vec![item("~", None), item("make", Some(TabStatus::Bell))],
+            active: 0,
+            hovered: None,
+            dragging: None,
+            morph: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: Vec::new(),
+        };
+        let top = layout(2, w, 0);
+        let side = vertical(Rect::new(0.0, 0.0, 220.0, h), 0.0, 2, 0);
+        for (what, l) in [("top", top), ("sidebar", side)] {
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model, &l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            let (pw, _, px) = renderer.read_offscreen().unwrap();
+            let r = l.tabs[1].status_icon();
+            let (w, h) = ((r.w * scale) as u32, (r.h * scale) as u32);
+            let count = |c: Rgba, columns: std::ops::Range<u32>| {
+                let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+                (0..h)
+                    .flat_map(|dy| columns.clone().map(move |dx| (dx, dy)))
+                    .filter(|&(dx, dy)| {
+                        let i = (((y0 + dy) * pw + x0 + dx) * 4) as usize;
+                        Rgba::rgb(px[i], px[i + 1], px[i + 2]) == c
+                    })
+                    .count()
+            };
+            let (left, right) = (count(colors.text, 0..w / 2), count(colors.text, w / 2..w));
+            assert!(left + right > 40, "{what}: no speaker in the text color");
+            // 左半边是实心的喇叭，右半边只有一道声波：左右对称的图标（圆点）过不了。
+            assert!(
+                left > 2 * right,
+                "{what}: {left} vs {right} is not a speaker"
+            );
+            assert_eq!(count(colors.text_dim, 0..w), 0, "{what}: drawn dim");
+        }
     }
 
     /// tab 多到要平移、平移到最右：滚到红绿灯那一块下面的 tab 的分隔线被整排 tab 的 clip
