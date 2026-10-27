@@ -254,7 +254,7 @@ kelp-10 10-26 定：A 改派给 kelp-d9（原来是 kelp-7e），B 是 kelp-d9�
   - 9;4 不改角标，不发 `AGENT_NOTIFY`；
   - Notify、Progress、Bell 不再进 debug 日志。
 - C：
-  - `term_notice` 纯逻辑：正看着时不发；Kelp 在前台时不发（pane 在别的 tab 也不发）；同一批有 agent 通知的 tab 不发；10 秒内有过 agent 通知不发，过了 10 秒发；同 pane 5 秒；相同内容 60 秒；令牌桶连发 5 条以后要等 12 秒；空的不发；标题和副标题的来源；silent 原样带过去。
+  - `term_notice` 纯逻辑：正看着时不发；Kelp 在前台时不发（pane 在别的 tab 也不发）；有还没看到的 agent 通知的 tab 不发（同一批刚发的也算）；10 秒内有过 agent 通知不发，过了 10 秒发；同 pane 5 秒；相同内容 60 秒；令牌桶连发 5 条以后要等 12 秒；空的不发；标题和副标题的来源；silent 原样带过去。
   - Session 级：后台 pane 收到 OSC 9，产生 `TermNotify`；Debug 里没有正文。
   - ffi：`constants_match_the_header`；效果映射（`Seen` 收到 term_notify 的三个字符串和 silent）。
   - Swift：`TERM_NOTIFY` 交给 `AgentNotifications`，用假的 `add` 看到 title、subtitle、body、identifier、silent 时没有声音；点击切 tab。

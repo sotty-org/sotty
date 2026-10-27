@@ -367,11 +367,11 @@ typedef enum {
     KELP_EFFECT_RESTORABLE_CHANGED = 39,
     /* 窗口：终端里的程序要发一条系统通知（OSC 9、777、99）。data.term_notify 是指针（见
      * kelp_term_notify_s），它指的结构和里面的字符串只在这次回调期间有效。
-     * 发不发由 Rust 判断（appcore 的 term_notice.rs）：Kelp 在后台、这个 pane 用户没在看、没和
-     * agent 通知重复、没超限频。Swift 收到就发，不再判断。不跟着发 REQUEST_ATTENTION，Swift 也
-     * 不要自己跳 Dock。
-     * identifier 和 AGENT_NOTIFY 用同一个（"agent-<tab>"）：同一个 tab 只留一条，新的替换旧的，
-     * 终端通知和 agent 通知也互相替换。
+     * 发不发由 Rust 判断（appcore 的 term_notice.rs）：Kelp 在后台、这个 pane 用户没在看、这个
+     * tab 没有用户还没看到的 agent 通知、没和 agent 通知重复、没超限频。Swift 收到就发，不再判断。
+     * 不跟着发 REQUEST_ATTENTION，Swift 也不要自己跳 Dock。
+     * identifier 和 AGENT_NOTIFY 用同一个（"agent-<tab>"）：同一个 tab 只留一条，新的替换旧的。
+     * 还没看到的 agent 通知不会被终端通知替换（Rust 那时不发终端通知）；agent 通知会替换终端通知。
      * 点通知和 AGENT_NOTIFY 一样：把 app 带到前面，调 kelp_tab_select(win, tab)。窗口已经 free 了就别调；
      * tab 已经关了的话 kelp_tab_select 什么也不做。 */
     KELP_EFFECT_TERM_NOTIFY = 40,
