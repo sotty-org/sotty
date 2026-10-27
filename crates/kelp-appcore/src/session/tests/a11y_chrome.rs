@@ -469,7 +469,7 @@ fn the_json_follows_kelp_h() {
     assert_eq!(tab["visible"], true);
 }
 
-/// 一次查询加拼 JSON 的耗时：50 个 tab、按项目分 5 组。手动跑：
+/// 一次查询加拼 JSON 的耗时：50 个 tab，按项目分 5 组和按状态分组。手动跑：
 /// `cargo test -p kelp-appcore --release --lib -- --ignored a11y_chrome_cost --nocapture`。
 #[test]
 #[ignore]
@@ -508,13 +508,24 @@ fn a11y_chrome_cost() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut best = Duration::MAX;
-    let mut len = 0;
-    for _ in 0..50 {
-        let t = Instant::now();
-        let json = chrome(&h.app).to_json();
-        best = best.min(t.elapsed());
-        len = json.len();
-    }
+    let cost = |app: &Session| {
+        let mut best = Duration::MAX;
+        let mut len = 0;
+        for _ in 0..50 {
+            let t = Instant::now();
+            let json = chrome(app).to_json();
+            best = best.min(t.elapsed());
+            len = json.len();
+        }
+        (best, len)
+    };
+    let (best, len) = cost(&h.app);
     println!("a11y_chrome + json, 50 tabs in 5 projects: {best:?} (best of 50), {len} bytes");
+    h.app.set_group_by(GroupBy::Status);
+    h.app.render(WIN);
+    let (best, len) = cost(&h.app);
+    let items = chrome(&h.app).items.len();
+    println!(
+        "a11y_chrome + json, 50 tabs by status: {best:?} (best of 50), {len} bytes, {items} items"
+    );
 }

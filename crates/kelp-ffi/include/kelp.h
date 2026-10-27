@@ -1335,8 +1335,9 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  *     没变）。
  * 只在被问时算，不派发效果，不改状态。Swift 在画完一帧以后作废缓存（和 kelp_window_a11y_view 一样），
  * 下次被问时再取；整份和上次一样时不重建元素、不发通知。spinner 在转时每帧都作废，每帧最多重取一次：
- * 50 个 tab 按项目分 5 组时一次约 65–70 µs（JSON 约 4 KB；release，3 轮各取 50 次里最快的，机器负载
- * 7.9，空闲时应更低）。spinner 转动不改 JSON 的字节。解码比取贵，Swift 拿到的字节和上次一样时不再
+ * 50 个 tab 按项目分 5 组时一次约 31–35 µs，按状态分组约 25–30 µs（JSON 约 4 KB；release，隔开的 3 轮
+ * 各取 50 次里最快的，开跑时 1 分钟负载低于 4；后台优先级下 51–99 µs，见 macos-accessibility.md §7.2）。
+ * spinner 转动不改 JSON 的字节。解码比取贵，Swift 拿到的字节和上次一样时不再
  * 解码，没变化的帧只付取的这一份、两次 4 KB 的拷贝和一次比较，所以没有另加"结构变了才换"的编号。
  * 整份 JSON 都不要写进日志：组的 label 里有组名，按项目分组时是项目的文件夹名。
  * 和上面 kelp_window_a11y_* 一样：只在主线程调，效果回调里可以，宿主的同步回调（clipboard_*）里不行
