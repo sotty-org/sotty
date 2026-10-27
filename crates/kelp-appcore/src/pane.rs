@@ -1469,6 +1469,15 @@ type ShownStatus = (
     Option<String>,
 );
 
+fn remote_input_error(error: kelp_term::input::InputError) -> crate::remote::Error {
+    use kelp_term::input::InputError;
+    match error {
+        InputError::Revoked => crate::remote::Error::StaleLease,
+        InputError::Full => crate::remote::Error::Limit,
+        InputError::Closed => crate::remote::Error::Closed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4110,14 +4119,5 @@ mod tests {
         assert!(!gate.arm());
         assert!(gate.reset(), "more output while held");
         assert!(gate.arm());
-    }
-}
-
-fn remote_input_error(error: kelp_term::input::InputError) -> crate::remote::Error {
-    use kelp_term::input::InputError;
-    match error {
-        InputError::Revoked => crate::remote::Error::StaleLease,
-        InputError::Full => crate::remote::Error::Limit,
-        InputError::Closed => crate::remote::Error::Closed,
     }
 }
