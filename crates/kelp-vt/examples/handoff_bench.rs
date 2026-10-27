@@ -4,7 +4,8 @@
 //!   KELP_VT_BENCH_DATA=… cargo run --release -p kelp-vt --example handoff_bench [-- 场景…]
 //!
 //! 场景：`empty`（80×24，没有历史）、`ascii`、`sgr`（200×50，scrollback 50 MiB，用 vt-bench 的
-//! a_ascii、b_sgr 填满，压缩关）、`ascii-packed`、`sgr-packed`（同上，能压的页全压完）、`panes`、
+//! a_ascii、b_sgr 填满，压缩关）、`ascii-packed`、`sgr-packed`（同上，能压的页全压完）、`images`（80×24，
+//! 20 张 256×256 的 RGBA 图，共 5 MiB）、`panes`、
 //! `panes-packed`（50 个 a_ascii 的 pane，串行和 8 线程）。不给就全跑。`profile-import`、
 //! `profile-import-packed` 反复导入 10 s，给采样器（`sample <pid>`）看时间花在哪，只有点名时才跑。
 //!
@@ -115,6 +116,52 @@ fn filled(input: &[u8], packed: bool) -> Terminal {
     }
     if packed {
         while t.compress_step() {}
+    }
+    t
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// 80×24，20 张 256×256 的 RGBA 图（每张 256 KiB），分块传进来，每张摆一次。
+fn with_images() -> Terminal {
+    let mut t = Terminal::new(config(80, 24));
+    let now = Instant::now();
+    for id in 1..=20u32 {
+        let pixels: Vec<u8> = (0..256 * 256 * 4)
+            .map(|i| (i as u32 * 7 + id) as u8)
+            .collect();
+        let data = b64(&pixels);
+        let chunks: Vec<&str> = data
+            .as_bytes()
+            .chunks(4096)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        for (i, c) in chunks.iter().enumerate() {
+            let more = u8::from(i + 1 < chunks.len());
+            let keys = if i == 0 {
+                format!("a=T,f=32,s=256,v=256,i={id},q=2,m={more}")
+            } else {
+                format!("m={more}")
+            };
+            t.advance(format!("\x1b_G{keys};{c}\x1b\\").as_bytes(), now);
+        }
     }
     t
 }
@@ -240,6 +287,9 @@ fn main() {
     let want = |s: &str| args.is_empty() || args.iter().any(|a| a == s);
     if want("empty") {
         one("80×24 空", Terminal::new(config(80, 24)));
+    }
+    if want("images") {
+        one("80×24 20 张图", with_images());
     }
     let ascii = data("a_ascii");
     let sgr = data("b_sgr");

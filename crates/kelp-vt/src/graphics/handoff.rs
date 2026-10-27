@@ -259,6 +259,10 @@ mod tests {
         let same = handed_over(&g, ImagePolicy::default());
         assert_eq!(ids(&same), [1, 2, 3, 4]);
         assert_eq!(same.placements.len(), g.placements.len());
+        // 读的时候多长出来的容量不跟着图片留下。
+        for img in same.images.values() {
+            assert_eq!(img.data.data.capacity(), img.data.data.len());
+        }
 
         let small = handed_over(
             &g,

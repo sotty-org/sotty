@@ -325,6 +325,8 @@ impl<'a, R: Read> Source<'a, R> {
         }
         let mut buf = Vec::new();
         self.read_body(&mut buf)?;
+        // 读的时候容量翻倍长，最多是长度的两倍；这块内存要一直留着（图片数据），多的还掉。
+        buf.shrink_to_fit();
         Ok(buf)
     }
 
