@@ -188,8 +188,8 @@ pub enum Status {
     Bell,
 }
 
-/// Mac 上一个终端窗口里的一个 tab。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Mac 上一个终端窗口里的一个 tab。标题和组名可能带路径，不实现 Debug。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tab {
     pub tab: u64,
     pub window: u64,
@@ -205,7 +205,7 @@ pub struct Tab {
 }
 
 /// 侧栏分组；key 不透明，只用来把同组的 tab 放在一起。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub key: String,
     pub title: String,

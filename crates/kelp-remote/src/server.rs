@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,9 @@ const MAX_REQUEST: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 每个连接同时在途的 `font` 请求。一块整帧写出去才算结束；客户端收到一块再发下一块时
+/// 留一个余量，不会撞上 busy。
+const MAX_FONT_REQUESTS: usize = 2;
 
 pub type PeerId = u64;
 
@@ -113,8 +116,25 @@ impl Latest {
 
 struct Reliable {
     response: Response,
-    // Watching整帧写完才解除对应state的屏障；与队列优先级无关。
-    ready: Option<Arc<AtomicBool>>,
+    done: Option<Written>,
+}
+
+/// 可靠响应整帧写完以后才做的事；与队列优先级无关。
+enum Written {
+    /// Watching：解除对应 view 的 state 屏障。
+    Ready(Arc<AtomicBool>),
+    /// `font` 的回复：写完（或连接关了、回复被丢掉）时 drop，让出在途名额和请求额度。
+    /// 这样连发的请求最多让 [`MAX_FONT_REQUESTS`] 个大块排在可靠队列里。
+    Font(FontSlot),
+}
+struct FontSlot {
+    in_flight: Arc<AtomicUsize>,
+    _permit: OwnedSemaphorePermit,
+}
+impl Drop for FontSlot {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct Outbox {
@@ -137,7 +157,7 @@ impl Responses {
         if let Response::State(state) = response {
             return self.replace_latest(state);
         }
-        let ready = if let Response::Watching { view, .. } = &response {
+        let done = if let Response::Watching { view, .. } = &response {
             let result = self
                 .0
                 .latest
@@ -145,7 +165,7 @@ impl Responses {
                 .unwrap_or_else(|e| e.into_inner())
                 .register(*view);
             match result {
-                Ok(ready) => Some(ready),
+                Ok(ready) => Some(Written::Ready(ready)),
                 Err(error) => {
                     self.close();
                     return Err(error);
@@ -154,16 +174,19 @@ impl Responses {
         } else {
             None
         };
-        self.0
-            .reliable
-            .try_send(Reliable { response, ready })
-            .map_err(|e| {
-                self.close();
-                match e {
-                    mpsc::error::TrySendError::Full(_) => SendError::Full,
-                    mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-                }
-            })
+        self.enqueue(Reliable { response, done })
+    }
+    fn enqueue(&self, reliable: Reliable) -> Result<(), SendError> {
+        if *self.0.close.borrow() {
+            return Err(SendError::Closed);
+        }
+        self.0.reliable.try_send(reliable).map_err(|e| {
+            self.close();
+            match e {
+                mpsc::error::TrySendError::Full(_) => SendError::Full,
+                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+            }
+        })
     }
     pub fn replace_latest(&self, state: State) -> Result<(), SendError> {
         if *self.0.close.borrow() {
@@ -432,7 +455,7 @@ async fn read_requests(
     responses: Responses,
 ) {
     let capacity = Arc::new(Semaphore::new(MAX_PENDING));
-    let font_busy = Arc::new(AtomicBool::new(false));
+    let font_requests = Arc::new(AtomicUsize::new(0));
     loop {
         let Ok(Ok(frame)) =
             tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut reader, MAX_REQUEST)).await
@@ -449,7 +472,15 @@ async fn read_requests(
             return;
         };
         if let Request::Font { id, font, offset } = request {
-            if serve_font(&fonts, &font_busy, &responses, id, font, offset, permit).is_err() {
+            if serve_font(
+                &fonts,
+                &font_requests,
+                &responses,
+                (id, font, offset),
+                permit,
+            )
+            .is_err()
+            {
                 return;
             }
             continue;
@@ -464,29 +495,35 @@ async fn read_requests(
         }
     }
 }
-/// 每个连接同一时刻只读一块：已有未完成的 `font` 时回 busy。读文件在 blocking 池里，
-/// 不占网络线程，也不经宿主主线程和终端锁。回复走可靠队列，不越过 state 的 watching 屏障。
-#[allow(clippy::too_many_arguments)]
+/// 每个连接最多 [`MAX_FONT_REQUESTS`] 个 `font` 请求在途，再多的回 busy。一次请求在它的回复
+/// 整帧写出去以后才结束（[`Written::Font`]），所以不等回复连发的客户端也只能让这么多个大块排在
+/// 可靠队列里，挡不住 state。读文件在 blocking 池里，不占网络线程，也不经宿主主线程和终端锁。
 fn serve_font(
     fonts: &Arc<Shelf>,
-    busy: &Arc<AtomicBool>,
+    in_flight: &Arc<AtomicUsize>,
     responses: &Responses,
-    id: u64,
-    font: String,
-    offset: u64,
+    request: (u64, String, u64),
     permit: OwnedSemaphorePermit,
 ) -> Result<(), SendError> {
-    if busy.swap(true, Ordering::AcqRel) {
+    let (id, font, offset) = request;
+    if in_flight
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_FONT_REQUESTS).then_some(n + 1)
+        })
+        .is_err()
+    {
         return responses.send(font_error(id, "busy"));
     }
-    let (fonts, busy, responses) = (fonts.clone(), busy.clone(), responses.clone());
+    let slot = FontSlot {
+        in_flight: in_flight.clone(),
+        _permit: permit,
+    };
+    let (fonts, responses) = (fonts.clone(), responses.clone());
     tokio::spawn(async move {
         let read = {
             let font = font.clone();
             tokio::task::spawn_blocking(move || fonts.read(&font, offset)).await
         };
-        // 先清忙标志再回复：客户端收到这一块才会发下一块。
-        busy.store(false, Ordering::Release);
         let response = match read {
             Ok(Ok((data, total))) => {
                 use base64::Engine;
@@ -501,15 +538,17 @@ fn serve_font(
             Ok(Err(code)) => font_error(id, code),
             Err(_) => font_error(id, "font_changed"),
         };
-        let _ = responses.send(response);
-        drop(permit);
+        let _ = responses.enqueue(Reliable {
+            response,
+            done: Some(Written::Font(slot)),
+        });
     });
     Ok(())
 }
 fn font_error(id: u64, code: &str) -> Response {
     let message = match code {
         "unknown_font" => "The font is not listed.",
-        "busy" => "Another font request is still running.",
+        "busy" => "Too many font requests are still running.",
         "bad_offset" => "The offset is past the end of the font.",
         _ => "The font changed. Request the catalog again.",
     };
@@ -577,8 +616,11 @@ async fn send_reliable(
     reliable: Reliable,
 ) -> io::Result<()> {
     send_frame(writer, &reliable.response).await?;
-    if let Some(ready) = reliable.ready {
-        ready.store(true, Ordering::Release);
+    match reliable.done {
+        Some(Written::Ready(ready)) => ready.store(true, Ordering::Release),
+        // drop 即结束这次 font 请求。
+        Some(Written::Font(slot)) => drop(slot),
+        None => {}
     }
     Ok(())
 }

@@ -437,8 +437,10 @@ fn font_requests_need_authentication() {
     assert!(events.try_recv().is_err());
 }
 
+/// 不等回复连发 font 请求：最多 MAX_FONT_REQUESTS 块排在可靠队列里，其余回 busy；一块整帧写出去
+/// 以后才让出名额。
 #[test]
-fn a_second_font_request_on_one_connection_is_busy() {
+fn queued_font_chunks_per_connection_are_bounded_until_written() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -446,7 +448,7 @@ fn a_second_font_request_on_one_connection_is_busy() {
     rt.block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Symbols.ttf");
-        std::fs::write(&path, b"font").unwrap();
+        std::fs::write(&path, vec![7u8; crate::font::CHUNK * 3]).unwrap();
         let (font, stamp) = crate::font::hash_file(&path).unwrap();
         let shelf = Arc::new(Shelf::default());
         shelf.set(vec![crate::font::Listed {
@@ -462,37 +464,55 @@ fn a_second_font_request_on_one_connection_is_busy() {
             stamp,
         }]);
         let (out, mut rx) = outbox();
-        let busy = Arc::new(AtomicBool::new(false));
-        let permits = Arc::new(Semaphore::new(2));
-        let permit = || permits.clone().try_acquire_owned().unwrap();
-        serve_font(&shelf, &busy, &out, 1, font.clone(), 0, permit()).unwrap();
-        // 第一块还在 blocking 池里时，同连接的第二个请求立即回 busy。
-        serve_font(&shelf, &busy, &out, 2, font.clone(), 0, permit()).unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let permits = Arc::new(Semaphore::new(MAX_PENDING));
+        let ask = |id: u64| {
+            let permit = permits.clone().try_acquire_owned().unwrap();
+            serve_font(&shelf, &in_flight, &out, (id, font.clone(), 0), permit).unwrap();
+        };
+        for id in 1..=10 {
+            ask(id);
+        }
+        // 让读文件的任务跑完、回复入队。
+        let mut queued = Vec::new();
+        while queued.len() < 10 {
+            let next = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            queued.push(next);
+        }
+        let chunks = queued
+            .iter()
+            .filter(|r| matches!(r.response, Response::FontChunk { .. }))
+            .count();
+        let busy = queued
+            .iter()
+            .filter(|r| matches!(&r.response, Response::Error { code, .. } if code == "busy"))
+            .count();
+        assert_eq!((chunks, busy), (MAX_FONT_REQUESTS, 10 - MAX_FONT_REQUESTS));
+        // 还没写出去：仍然 busy，名额和请求额度都还占着。
+        ask(11);
+        let next = rx.recv().await.unwrap();
+        assert!(
+            matches!(&next.response, Response::Error { id: Some(11), code, .. } if code == "busy")
+        );
+        assert_eq!(permits.available_permits(), MAX_PENDING - MAX_FONT_REQUESTS);
+        // 写出一块，让出一个名额。
+        let (mut chunks, _busy): (Vec<_>, Vec<_>) = queued
+            .into_iter()
+            .partition(|r| matches!(r.response, Response::FontChunk { .. }));
+        let written = chunks.pop().unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(1 << 20);
+        send_reliable(&mut writer, written).await.unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), MAX_FONT_REQUESTS - 1);
+        read_frame(&mut reader, wire::MAX_FRAME).await.unwrap();
+        ask(12);
+        let next = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(first.response, Response::Error { id: Some(2), ref code, .. } if code == "busy"));
-        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(second.response, Response::FontChunk { id: 1, total: 4, .. }));
-        assert!(!busy.load(Ordering::Acquire));
-        // 第一块完成以后可以再请求。
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while permits.available_permits() < 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        serve_font(&shelf, &busy, &out, 3, font, 4, permit()).unwrap();
-        let third = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(third.response, Response::FontChunk { id: 3, offset: 4, ref data, .. } if data.is_empty()));
+        assert!(matches!(next.response, Response::FontChunk { id: 12, .. }));
     });
 }
 
