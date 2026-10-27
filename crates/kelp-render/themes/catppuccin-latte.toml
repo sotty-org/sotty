@@ -17,3 +17,5 @@ selection_background = "#d8dae1"
 selection_foreground = "#4c4f69"
 palette = ["#5c5f77", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#ea76cb", "#179299", "#acb0be",
            "#6c6f85", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#ea76cb", "#179299", "#bcc0cc"]
+# Kelp: 认出来的网址和路径的颜色，上游没有。4 号色调暗，对背景 4.52:1（4 号色不到 4.5:1）。
+link_foreground = "#1962f5"

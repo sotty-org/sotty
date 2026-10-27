@@ -981,6 +981,16 @@ overlay_text = "#cdd6f4"
         }
     }
 
+    /// 认出来的链接对背景至少 4.5:1（`docs/design/url-detect.md` §3，10-27 用户定）
+    #[test]
+    fn builtin_link_colors_are_readable() {
+        for (name, src) in builtin_themes() {
+            let t = Theme::from_toml(src, &none()).unwrap().0.terminal;
+            let ratio = contrast(t.link, t.bg);
+            assert!(ratio >= 4.5, "{name}: {ratio:.2}");
+        }
+    }
+
     #[test]
     fn cached_builtin_themes_match_a_fresh_parse() {
         for (theme, src) in [
