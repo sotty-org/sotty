@@ -279,10 +279,11 @@ pub(crate) struct Source<'a, R: Read> {
 /// 一段最多多少字节：比最大的页（u16 行 × u16 列的格子，压缩后）还大。
 const MAX_SECTION: u64 = 1 << 34;
 
-/// 导入的屏幕最多多少格（例如 2048×2048）。坏的尺寸不能让导入一次分配几十 GiB。
-pub(crate) const MAX_CELLS: usize = 1 << 22;
-/// 导入的常驻页最多多少格：页的容量最多是两屏多 8 行（`page_cap`），列数最多 u16，四倍屏幕够了。
-pub(crate) const MAX_PAGE_CELLS: usize = 4 * MAX_CELLS;
+/// 导入的常驻页最多多少格：坏的容量不能让导入一次分配几十 GiB。页的容量最多是两屏多 8 行
+/// （`page_cap`），屏幕最大是 `MAX_COLS` × `MAX_ROWS`（屏幕尺寸本身由 `Terminal::new` 夹住，导入时
+/// 和导出的比对），四倍够了。
+pub(crate) const MAX_PAGE_CELLS: usize =
+    4 * crate::terminal::MAX_COLS as usize * crate::terminal::MAX_ROWS as usize;
 
 impl<'a, R: Read> Source<'a, R> {
     pub(crate) fn new(r: &'a mut R) -> Result<Self> {

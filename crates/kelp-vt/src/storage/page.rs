@@ -1015,6 +1015,22 @@ mod tests {
     use super::*;
     use kelp_core::Color;
 
+    /// 交接导入的常驻页：容量大得离谱（2048 列 × 65535 行，1 GiB 的格子）时返回 Err，不按它分配。
+    #[test]
+    fn import_refuses_a_huge_capacity() {
+        let p = Page::new(2048, 2, 1);
+        let live = |cap: u16| {
+            let mut out = Out::default();
+            p.pack().export(&mut out);
+            out.u(cap.into());
+            out.u(p.styles.cap() as u64);
+            out.u(0);
+            Page::import_live(&mut In::new(&out.buf), 2).map(|page| page.cap)
+        };
+        assert_eq!(live(2).ok(), Some(2));
+        assert!(live(u16::MAX).is_err());
+    }
+
     /// 新页的格子来自新映射的页（全 0），不逐格写：每一格都必须是空格子，而且是 `Cell::BLANK`。
     /// 写过以后丢掉、再建同样大小的页，拿到的也是全新的空页。
     #[test]

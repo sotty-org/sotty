@@ -321,9 +321,6 @@ impl TermPart {
     fn import(r: &mut In) -> handoff::Result<TermPart> {
         let cols = r.u16()?;
         let rows = r.u16()?;
-        if cols == 0 || rows == 0 || cols as usize * rows as usize > handoff::MAX_CELLS {
-            return corrupt("screen size out of range");
-        }
         let alt_active = r.b()?;
         let modes = import_modes(r)?;
         let saved_modes = import_modes(r)?;

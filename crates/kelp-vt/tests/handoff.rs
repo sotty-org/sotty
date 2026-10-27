@@ -331,13 +331,47 @@ fn bad_section_length_does_not_allocate_it() {
     assert!(largest < 1 << 20, "按声明的长度分配了 {largest} 字节");
 }
 
-/// 屏幕尺寸是坏的（65535×65535）：不建这么大的终端，返回 Err。
+/// LEB128。
+fn leb(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// 屏幕尺寸是坏的（65535×65535），其余照常：新终端的尺寸夹到上限，和导出的对不上，返回 Err，不按
+/// 65535×65535 分配。改的是一份完整导出里 TERM 段开头的列数、行数。
 #[test]
 fn oversized_screen_is_refused() {
-    let mut b = export(&sample())[..12].to_vec();
-    b.extend_from_slice(&[1, 6, 0xff, 0xff, 0x03, 0xff, 0xff, 0x03]);
+    let good = export(&sample());
+    assert_eq!(good[12], 1, "第一段是 TERM");
+    let (mut len, mut at) = (0u64, 13);
+    for shift in (0..).step_by(7) {
+        len |= u64::from(good[at] & 0x7f) << shift;
+        at += 1;
+        if good[at - 1] < 0x80 {
+            break;
+        }
+    }
+    let body = &good[at..at + len as usize];
+    // 200 列、10 行。
+    assert_eq!(body[..3], [0xc8, 0x01, 0x0a]);
+    let mut new_body = vec![0xff, 0xff, 0x03, 0xff, 0xff, 0x03];
+    new_body.extend_from_slice(&body[3..]);
+    let mut b = good[..13].to_vec();
+    leb(new_body.len() as u64, &mut b);
+    b.extend_from_slice(&new_body);
+    b.extend_from_slice(&good[at + len as usize..]);
     let mut result = None;
     let largest = largest_allocation(|| result = Some(import(&b)));
-    assert!(matches!(result, Some(Err(ImportError::Corrupt(_)))));
+    assert!(
+        matches!(
+            result,
+            Some(Err(ImportError::Corrupt("screen size out of range")))
+        ),
+        "{:?}",
+        result.map(|r| r.map(|_| ()))
+    );
     assert!(largest < 1 << 20, "分配了 {largest} 字节");
 }
