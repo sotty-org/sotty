@@ -52,7 +52,7 @@ swift run kelp-probe /private/path/pairing.json --input UNIQUE_MARKER
 
 第一条只验证认证、目录和首帧；第二条会明确接管并把 marker 输入第一个可用终端，只应对专门的测试 shell 运行。输出只有结果和输入到状态回显耗时，不打印 token、证书或终端内容。单次耗时不是性能结论。
 
-## 已完成验证（2026-10-27）
+## 首版v1验证记录（2026-10-27）
 
 7 个 Core 测试通过，generic iOS Simulator SDK 构建通过。macOS Swift probe 使用和 iOS 相同的 TLS/Core，连接 Kelp 的真实 TLS 服务与专用 PTY：认证、目录和首帧通过；接管、文本输入、终端回显、释放确认通过；错误指纹和错误 token 都被拒绝。此轮是 loopback 功能互通，不是正式延迟测量。
 
@@ -69,3 +69,11 @@ swift run kelp-probe /private/path/pairing.json --samples 100
 输出 `samples`、`p50_ms`、`p95_ms`、`p99_ms`，分位数用 nearest-rank。计时从应用调用 transport.send 前到匹配 state 的解码回调入口，包含客户端排队、TLS、Host PTY 和状态发布；不包含握手、接管、释放，也不包含 UIKit 绘制。失败输出 `ok:false`，不可将部分样本当作完整结果。最多等待 300 秒。
 
 本阶段 Swift probe 和 Host 测试宿主均为 Debug 构建。正式 loopback 对比由 Host 侧拿双编译槽测量锁、等待 loadavg1 < 8 后运行三轮，并保留每轮 JSON。仅反映本机实际路径，不代表 Wi-Fi、Tailscale 或真机触屏延迟。
+
+## 实例控制与绘制适配验证（v2）
+
+整合代码`73ffc8e`：15项Core/绘制测试全部通过，generic iOS Simulator SDK build成功。真实Swift TLS客户端与Mac v2宿主完成目录、状态、整实例接管、尺寸、输入回显与释放确认。Mac完整复查Rust 2,571项通过，macOS Swift 330项通过。
+
+[绘制说明](docs/mobile-rendering.md) · [真实离屏绘制样图](docs/terminal-rendering.png)。样图采用与App相同的CoreText绘制器，13pt字体、约7.827pt列宽、19pt行高；不是手机整屏截图。手机上的IME候选、切pane取消组字、旋转与键盘切换仍需真机复测。
+
+本轮改动保留了本地Xcode签名配置。重新构建Mac开发版和iOS App后，导出v2配对信息再连接；只更新手机不能连接仍在运行的v1 Mac服务。
