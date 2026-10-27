@@ -236,14 +236,16 @@ typedef enum {
      * id 是 tab 的编号（uint64），之后的 kelp_tab_* 都按它。active 是活动 tab，没有 tab 时是
      * null。title 已经去掉了 agent 的状态字形，原样显示；可能带路径、主机名，不要写进日志。
      * status：null 不显示图标，"working" spinner（开了 Reduce Motion 换成静态图标），"blocked"
-     * 强调色的圆点，"done" 中性色的圆点，"done_seen" 淡色的勾，"error" 叹号三角；不认识的值
-     * 当 null。tooltip 是状态的说明（Rust 画的 tab 上，指针停在 tab 上、右边那一格以外时显示），
-     * 可能两行，status 为 null 时也是 null；
+     * 强调色的圆点，"done" 中性色的圆点，"done_seen" 淡色的勾，"error" 叹号三角，"bell" 喇叭
+     * （tab 里有 pane 响过铃，用户还没看到；tooltip 是 "Bell rang"）；不认识的值当 null。tab 上
+     * 只有一个状态，先后顺序由 Rust 定，Swift 照 status 显示。旧版的 Swift 不认识 "bell"：当
+     * null，tooltip 照样接进 VoiceOver 的 label。"bell" 不播报。tooltip 是状态的说明（Rust 画的
+     * tab 上，指针停在 tab 上、右边那一格以外时显示），可能两行，status 为 null 时也是 null；
      * VoiceOver 读的 label 是 title 接上 tooltip 的每一行（TabAccessibility.swift）。detail 是 agent
      * 给的说明（OSC 7501 的 msg 等），清理过的一行字，最多 120 个字符，是程序给的原文，不翻译；
-     * status 为 null 或 "working" 时是 null。tooltip 不带它：Rust 画的 tooltip 在状态那一行后面
-     * 另起一行显示它；无障碍放进 tab 元素的 help，不放进 label，也不播报（A2b）。detail 和 title
-     * 一样可能带路径、命令行、主机名，不要写进日志。旧版的 Rust 不发这个键：没有这个键时当
+     * status 为 null、"working" 或 "bell" 时是 null。tooltip 不带它：Rust 画的 tooltip 在状态
+     * 那一行后面另起一行显示它；无障碍放进 tab 元素的 help，不放进 label，也不播报（A2b）。
+     * detail 和 title 一样可能带路径、命令行、主机名，不要写进日志。旧版的 Rust 不发这个键：没有这个键时当
      * null（decodeIfPresent）。exited：所有 pane 都退出了，标题用淡色。
      * 整份替换 Swift 的模型，按 id 对比。每次派发前 Rust 比一次，变了才发，所以每次 kelp_* 调用
      * 最多发一次。拖 tab（BEGIN_TAB_DRAG）期间被拖的 tab 原位收起（窗口里只有它一个时画淡），列表
@@ -1333,9 +1335,9 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  *     没变）。
  * 只在被问时算，不派发效果，不改状态。Swift 在画完一帧以后作废缓存（和 kelp_window_a11y_view 一样），
  * 下次被问时再取；整份和上次一样时不重建元素、不发通知。spinner 在转时每帧都作废，每帧最多重取一次：
- * 50 个 tab 按项目分 5 组时一次约 31–34 µs（JSON 约 4 KB；release，3 轮各取 50 次里最快的，机器负载
- * 7.8–9.6，空闲时应更低）。解码比这贵，Swift 拿到的字节和上次一样时不再解码，只付取的这一份，所以
- * 没有另加"结构变了才换"的编号。
+ * 50 个 tab 按项目分 5 组时一次约 65–70 µs（JSON 约 4 KB；release，3 轮各取 50 次里最快的，机器负载
+ * 7.9，空闲时应更低）。spinner 转动不改 JSON 的字节。解码比取贵，Swift 拿到的字节和上次一样时不再
+ * 解码，没变化的帧只付取的这一份、两次 4 KB 的拷贝和一次比较，所以没有另加"结构变了才换"的编号。
  * 整份 JSON 都不要写进日志：组的 label 里有组名，按项目分组时是项目的文件夹名。
  * 和上面 kelp_window_a11y_* 一样：只在主线程调，效果回调里可以，宿主的同步回调（clipboard_*）里不行
  * （debug panic，release 返回 false）。win 不认识、正在关、out 是 NULL 时返回 false，*out 不动。

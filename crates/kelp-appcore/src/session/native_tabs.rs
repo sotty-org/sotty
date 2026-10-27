@@ -157,10 +157,10 @@ impl Session {
     }
 
     /// tab 上除了标题以外显示的东西，分屏时汇总 tab 里所有的 pane：状态取最要紧的
-    /// （[`TabStatus::summary`]），所有 pane 都退出了才算退出。bypass 只看显示出来的那个状态
-    /// 所属的 pane：别的 pane 在绕过权限确认，不能让 "Waiting for permission" 后面跟一行
-    /// "Permissions bypassed"。说明也一样，取显示出来的那个状态所属的第一个 pane 的；状态不显示
-    /// 说明时（Working）不取。
+    /// （[`TabStatus::summary`]），有 pane 响过铃、还没看到时把响铃也算进去比，所有 pane 都退出了
+    /// 才算退出。bypass 只看显示出来的那个状态所属的 pane：别的 pane 在绕过权限确认，不能让
+    /// "Waiting for permission" 后面跟一行 "Permissions bypassed"。说明也一样，取显示出来的那个
+    /// 状态所属的第一个 pane 的；状态不显示说明时（Working）不取。显示的是响铃时两样都没有。
     pub(super) fn tab_shown(&self, tab: TabId, now: Instant) -> TabShown {
         let panes: Vec<_> = self
             .panes
@@ -174,13 +174,16 @@ impl Session {
                 )
             })
             .collect();
-        let status = TabStatus::summary(panes.iter().map(|p| p.0));
+        let pane_status = TabStatus::summary(panes.iter().map(|p| p.0));
+        let rang = panes.iter().any(|p| p.3.rang());
+        let status = TabStatus::summary([pane_status, rang.then_some(TabStatus::Bell)]);
         let detail = status
             .filter(|s| s.shows_detail())
             .and_then(|_| panes.iter().find(|p| p.0 == status))
             .and_then(|p| p.3.agent_status(now)?.detail);
         TabShown {
             status,
+            pane_status,
             exited: !panes.is_empty() && panes.iter().all(|p| p.2),
             bypass: status.is_some() && panes.iter().any(|p| p.0 == status && p.1),
             detail,
@@ -312,7 +315,9 @@ impl Session {
                     folder: matches!(group.key, GroupKey::Folder(_)),
                     status: collapsed
                         .then(|| {
-                            TabStatus::summary(tabs.iter().map(|&t| self.tab_shown(t, now).status))
+                            TabStatus::summary(
+                                tabs.iter().map(|&t| self.tab_shown(t, now).pane_status),
+                            )
                         })
                         .flatten(),
                     drop_target: target == Some(g),

@@ -70,7 +70,9 @@ pub fn derive(
                     GroupKey::NeedsAttention
                 }
                 Some(TabStatus::Working) => GroupKey::Working,
-                Some(TabStatus::DoneSeen) | None => GroupKey::Other,
+                // 响铃不让 tab 换组（term-notify.md §11.3），分组时传进来的是 pane 的状态，
+                // 不会是它。
+                Some(TabStatus::DoneSeen | TabStatus::Bell) | None => GroupKey::Other,
             };
             Some((key, Basis::Status(status)))
         }

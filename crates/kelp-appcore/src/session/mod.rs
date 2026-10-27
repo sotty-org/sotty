@@ -1683,7 +1683,10 @@ struct TabBarKey {
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
 #[derive(Clone, PartialEq)]
 struct TabShown {
+    /// tab 上画的状态：pane 的状态合上响铃（[`TabStatus::summary`]）。
     status: Option<TabStatus>,
+    /// 只看 pane 的状态，不算响铃：组标签上最急的状态用它（term-notify.md §11.3）。
+    pane_status: Option<TabStatus>,
     exited: bool,
     bypass: bool,
     /// agent 给的说明（7501 的 msg 等），已经清理过；状态不显示说明时是 None
@@ -1696,12 +1699,14 @@ impl std::fmt::Debug for TabShown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             status,
+            pane_status,
             exited,
             bypass,
             detail,
         } = self;
         f.debug_struct("TabShown")
             .field("status", status)
+            .field("pane_status", pane_status)
             .field("exited", exited)
             .field("bypass", bypass)
             .field("detail_bytes", &detail.as_ref().map(String::len))

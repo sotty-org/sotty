@@ -55,9 +55,16 @@ impl Session {
                     }
                     (title, _) => self.queue_term_notice(id, title.as_deref(), &body, silent),
                 },
-                // 响铃标记还没接（term-notify.md §8 的 D）。显式丢掉，不落到下面那行 debug：程序
-                // 狂响铃时每个 BEL 一行日志。
-                TermEvent::Bell => {}
+                // 用户没在看这个 pane 时响铃：tab 上标一个喇叭，看到时清掉（term-notify.md §11）。
+                // 已经标着的什么也不做：程序狂响铃时每个 BEL 只看一个布尔值，不重画、不记日志。
+                TermEvent::Bell => {
+                    if self.panes.get(id).is_some_and(|p| !p.rang()) && !self.watching(id) {
+                        if let Some(pane) = self.panes.get_mut(id) {
+                            pane.ring();
+                        }
+                        self.pane_agent_changed(id);
+                    }
+                }
                 // shell 重新显示提示符：前台的 agent 结束了，前台程序报的标题和进度也过时了。
                 TermEvent::PromptStart => {
                     let mut retitled = false;

@@ -167,6 +167,8 @@ pub enum Icon {
     Hand,
     /// 文件夹轮廓，左上角一个小标签，不填色：侧栏按文件夹分组时的组标题
     Folder,
+    /// 实心的喇叭，口朝右，外面一道声波线：后台的 pane 响过铃（tab 上的状态图标）
+    Speaker,
 }
 
 #[derive(Clone, Debug, PartialEq)]
