@@ -287,6 +287,47 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertNil(model.shortcutDraft)
   }
 
+  func testCachedSettingsPageCancelsDraftWhenLeavingAndRevisiting() throws {
+    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
+    model.page = "shortcuts"
+    let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "open_settings" })
+    let window = makeSettingsWindow(model: model)
+    defer { window.close() }
+    var laidOut = ""
+    window.contentViewController = NSHostingController(rootView: SettingsView(
+      model: model, window: { [weak window] in window }, didLayoutPage: { laidOut = $0 }))
+    window.setContentSize(NSSize(width: 780, height: 580))
+    let content = try XCTUnwrap(window.contentView)
+    func finishLayout(_ page: String) throws {
+      let deadline = CACurrentMediaTime() + 2
+      repeat {
+        _ = CFRunLoopRunInMode(.defaultMode, 0.001, false)
+        content.layoutSubtreeIfNeeded()
+      } while laidOut != page && CACurrentMediaTime() < deadline
+      XCTAssertEqual(laidOut, page, "the actual cached page did not reach layout")
+      XCTAssertLessThanOrEqual(CACurrentMediaTime(), deadline)
+      guard laidOut == page, CACurrentMediaTime() <= deadline else {
+        throw NSError(domain: "CachedShortcutPage", code: 1)
+      }
+      XCTAssertFalse(window.isVisible)
+      XCTAssertFalse(window.isKeyWindow)
+      XCTAssertNil(window.attachedSheet)
+    }
+    try finishLayout("shortcuts")
+    XCTAssertTrue(model.editShortcut(target, replacing: 0))
+    laidOut = ""
+    try finishLayout("shortcuts")
+    XCTAssertNotNil(model.shortcutDraft)
+    laidOut = ""
+    model.page = "general"
+    try finishLayout("general")
+    XCTAssertNil(model.shortcutDraft)
+    laidOut = ""
+    model.page = "shortcuts"
+    try finishLayout("shortcuts")
+    XCTAssertNil(model.shortcutDraft, "reattaching the cached page must not revive an old proposal")
+  }
+
   func testRecordingFocusPermissionSurvivesLazyViewRemount() throws {
     model.editShortcut(command, replacing: 0)
     let request = try XCTUnwrap(model.shortcutDraft?.focusRequest)
