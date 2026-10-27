@@ -526,8 +526,11 @@ impl Pane {
     pub fn select_all(&mut self) {
         use kelp_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
         let rows = self.size.rows.max(1);
-        let mut core = self.core.lock();
-        core.snapshot(&mut self.snapshot.borrow_mut());
+        let local = local_hostname();
+        let core = self.core.clone();
+        let mut core = core.lock();
+        // 视口原来的位置从快照里读，快照照常经 `fill_snapshot` 写，编号跟着换。
+        let activity = self.fill_snapshot(&mut **core, local);
         let offset = self.snapshot.borrow().viewport.display_offset;
         core.scroll_viewport(ViewportScroll::Top);
         core.select(SelectOp::Start {
@@ -546,6 +549,8 @@ impl Pane {
                 i32::try_from(offset).unwrap_or(i32::MAX),
             ));
         }
+        drop(core);
+        self.note_activity(activity);
     }
 
     pub fn paste(&self, text: &str) {
@@ -587,18 +592,26 @@ impl Pane {
         // 主机名第一次要调 gethostname，放在锁外。
         let local = local_hostname();
         let activity = {
-            let mut core = self.core.lock();
-            let mut snap = self.snapshot.borrow_mut();
-            core.snapshot(&mut snap);
-            self.modes = core.modes();
-            self.below.refresh(&**core, &snap);
-            self.local_paths = osc7_is_local(core.cwd_host(), local);
-            // 最后再读：写快照时可能解开了页，计数会变。
-            core.compression_activity()
+            let core = self.core.clone();
+            let mut core = core.lock();
+            self.fill_snapshot(&mut **core, local)
         };
         self.note_activity(activity);
-        self.snapshot_stamp.set(next_snapshot_stamp());
         self.snapshot.borrow()
+    }
+
+    /// 持锁时把内核写进快照，连同跟着这一份快照的东西：模式、视口下面接着的行、是不是本机会话、
+    /// 快照的编号。写快照只走这里：编号不换的话，认出来的链接会按旧的位置去新快照里取字
+    /// （[`Pane::link_at`]）。返回压缩活动计数，放锁以后交给 [`Pane::note_activity`]。
+    fn fill_snapshot(&mut self, core: &mut dyn TerminalCore, local: Option<&str>) -> u64 {
+        let mut snap = self.snapshot.borrow_mut();
+        core.snapshot(&mut snap);
+        self.modes = core.modes();
+        self.below.refresh(core, &snap);
+        self.local_paths = osc7_is_local(core.cwd_host(), local);
+        self.snapshot_stamp.set(next_snapshot_stamp());
+        // 最后再读：写快照时可能解开了页，计数会变。
+        core.compression_activity()
     }
 
     /// 压缩活动计数变了就发 `PtyMsg::Activity`，PTY 线程把压缩的空闲计时重新开始。放锁以后再发：
