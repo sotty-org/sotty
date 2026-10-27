@@ -52,3 +52,28 @@ Settings 先释放窗口模型借用，再同步配置重载。刷新效果重�
 6. 在设置框和查找/重命名输入框中编辑，标准复制粘贴不触发被重绑到相同组合的终端命令。
 
 以上实际窗口和输入法行为仍待验证；本阶段不宣称全键盘布局兼容。
+
+## 已完成的验证（2026-10-27）
+
+【已验证】独立复查先修正了带修饰 Escape 的重复触发问题并补回归测试。检查冻结在基线 `44a3802ec4751eee9978c8a327ca2f158784dfa8`，未将检查期间新合入 main 的其他开发线混进结论。最终受检树为 `675c470909865fb3d9765a07ea11097c35136f82`（对应代码提交 `a9a4b47f`）；之后仅补写本验证记录。
+
+| 检查 | 结果与范围 |
+| --- | --- |
+| 首轮 Rust quick 全套 | 2384 passed、1 failed；clippy 还报一处 question_mark；原日志保留 exit 1 / VERDICT FAIL |
+| 修正后补 clippy | rc 0 |
+| 修正后模板一致性测试 | 1 passed、0 failed |
+| 修正后 kelp-import 全 features 测试 | 126 passed、0 failed |
+| fmt、release ffi-cli、licenses、snapshot_bench | 首轮通过 |
+| 冻结修复树 Swift | 331 passed、0 failed、7 skipped，脚本 exit 0 |
+
+首轮问题分别是配置模板测试副本未同步和等价分支的 Clippy 写法，均已修复并通过对应补检，没有重复跑全套。新增的 7 项 Swift 测试在 xcresult 中全部为 Passed，跳过项不包含它们。
+
+补检首次因共享 target 混入另一开发线产物而编译失败；按仓库规则在锁内 touch 整棵导出树后重跑受影响项，得到上述补检结果。没有为缓存问题修改源码。自动验证没有显示真实窗口或注入系统键鼠事件。
+
+原始证据（本机临时目录）：
+
+- `/tmp/kelp-shortcuts-review-c5eb4b2/logs/rust.log`：首次全套，保留失败历史。
+- `/tmp/kelp-shortcuts-review-c5eb4b2/logs/fix2.verdict.log`、`fix2.clippy.log`、`fix2.template.log`、`fix2.import.log`：最终补检查。
+- `/tmp/kelp-shortcuts-review-c5eb4b2/logs/swift.log`、`swift-tests.json`：Swift 检查和逐项结果。
+
+【待验证】本分支尚未与最新 main 整合；下一阶段先处理集成，再接原生快捷键编辑页。上文的真实窗口、非美式布局和输入法验收仍待最后统一完成。
