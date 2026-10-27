@@ -142,6 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         retiredWindows = runtime?.shutdown(keepingWindows: true) ?? []
         runtime = nil
         if let relaunch {
+            // 等新包起来的这段（最多 5 s）旧窗口先看不见。不 orderOut：那会改 AppKit 存的窗口状态。
+            for controller in retiredWindows { controller.window.alphaValue = 0 }
             Relaunch.relaunch(relaunch, bundle: Bundle.main.bundleURL, dir: Relaunch.directory())
         }
     }

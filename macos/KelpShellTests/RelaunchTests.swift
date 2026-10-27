@@ -124,6 +124,33 @@ final class RelaunchTests: XCTestCase {
         XCTAssertTrue(exists(target), "the link's target stays")
     }
 
+    /// 名字对的 FIFO：不能卡在 open 上（O_NONBLOCK），不用，删掉。在别的线程上读，卡住时这里失败，
+    /// 再从写的一端打开一次把它放出来。
+    func testAFifoDoesNotHangTheLaunch() throws {
+        let fifo = dir.appendingPathComponent(Relaunch.prefix + "fifo.json")
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        let dir = self.dir!
+        let done = DispatchSemaphore(value: 0)
+        let result = Taken()
+        DispatchQueue.global().async {
+            result.state = Relaunch.take(fifo.path, in: dir)
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 2) == .timedOut {
+            XCTFail("take blocked on a FIFO")
+            let writer = Darwin.open(fifo.path, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+            _ = done.wait(timeout: .now() + 2)
+            return
+        }
+        XCTAssertNil(result.state)
+        XCTAssertFalse(exists(fifo))
+    }
+
+    private final class Taken: @unchecked Sendable {
+        var state: RelaunchState?
+    }
+
     func testTheArgumentNamesTheFile() {
         XCTAssertEqual(Relaunch.path(in: ["/Kelp", "--kelp-relaunch", "/p"]), "/p")
         XCTAssertNil(Relaunch.path(in: ["/Kelp", "--kelp-relaunch"]))
@@ -188,7 +215,11 @@ final class RelaunchTests: XCTestCase {
     /// 先写完文件再起：起的时候文件已经在，参数指向它；起来了就留给新进程去删。
     func testTheFileIsWrittenBeforeTheBundleOpens() throws {
         let seen = Opened()
-        XCTAssertEqual(Relaunch.relaunch(sample, bundle: bundle, dir: dir, open: opener(seen)), .launched)
+        var reported: [Relaunch.Outcome] = []
+        XCTAssertEqual(
+            Relaunch.relaunch(sample, bundle: bundle, dir: dir, open: opener(seen), report: { reported.append($0) }),
+            .launched)
+        XCTAssertEqual(reported, [.launched])
         XCTAssertEqual(seen.url, bundle)
         XCTAssertTrue(seen.newInstance)
         XCTAssertTrue(seen.activates)
@@ -199,10 +230,16 @@ final class RelaunchTests: XCTestCase {
         XCTAssertEqual(Relaunch.take(path, in: dir), sample)
     }
 
-    func testAFailedLaunchDeletesTheFile() throws {
+    /// 起不来（包不在、打不开）：删文件，报出去（默认实现弹一句提示，测试里不弹）。
+    func testAFailedLaunchDeletesTheFileAndIsReported() throws {
         let seen = Opened()
         let error = NSError(domain: "test", code: 1)
-        XCTAssertEqual(Relaunch.relaunch(sample, bundle: bundle, dir: dir, open: opener(seen, answer: error)), .failed)
+        var reported: [Relaunch.Outcome] = []
+        XCTAssertEqual(
+            Relaunch.relaunch(
+                sample, bundle: bundle, dir: dir, open: opener(seen, answer: error), report: { reported.append($0) }),
+            .failed)
+        XCTAssertEqual(reported, [.failed])
         let path = try XCTUnwrap(Relaunch.path(in: seen.arguments))
         XCTAssertFalse(exists(URL(fileURLWithPath: path)))
     }
@@ -211,9 +248,13 @@ final class RelaunchTests: XCTestCase {
     func testALaunchThatDoesNotAnswerKeepsTheFile() throws {
         let seen = Opened()
         let start = Date()
+        var reported: [Relaunch.Outcome] = []
         XCTAssertEqual(
-            Relaunch.relaunch(sample, bundle: bundle, dir: dir, open: opener(seen, answer: .none), timeout: 0.2),
+            Relaunch.relaunch(
+                sample, bundle: bundle, dir: dir, open: opener(seen, answer: .none), timeout: 0.2,
+                report: { reported.append($0) }),
             .timedOut)
+        XCTAssertEqual(reported, [.timedOut])
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
         let path = try XCTUnwrap(Relaunch.path(in: seen.arguments))
         XCTAssertTrue(exists(URL(fileURLWithPath: path)))
@@ -265,6 +306,22 @@ extension RuntimeTests {
         _ = first
     }
 
+    /// 从前到后：先是 AppKit 给的顺序里的，再是不在里面的（按建的先后）。
+    func testTheRelaunchStateKeepsTheFrontToBackOrder() throws {
+        let (runtime, first) = try open()
+        defer { runtime.shutdown() }
+        let second = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 300, height: 200)))
+        let third = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 300, height: 200)))
+        let saved = TerminalWindowController.restorableState
+        defer { TerminalWindowController.restorableState = saved }
+        let names = [(first.handle, "first"), (second.handle, "second"), (third.handle, "third")]
+        TerminalWindowController.restorableState = { handle in
+            names.first { $0.0 == handle }.map { Data($0.1.utf8) }
+        }
+        let state = runtime.relaunchState(ordered: [third.window, first.window])
+        XCTAssertEqual(state.windows.map { String(decoding: $0.state, as: UTF8.self) }, ["third", "first", "second"])
+    }
+
     /// 新进程这边：照文件建窗口，字节交给 Rust；Rust 不收的窗口关掉；全屏、zoom 的摆在之前的 frame；
     /// 摆不到屏幕上的挪回来；几何认不了的居中。都还不显示。
     func testReopeningBuildsTheWindowsTheLibraryAccepts() throws {
@@ -281,36 +338,60 @@ extension RuntimeTests {
         let full = HandoffGeometry(
             frame: CGRect(x: 0, y: 0, width: 1600, height: 1000), restoreFrame: CGRect(x: 200, y: 150, width: 640, height: 400),
             fullScreen: true)
+        let zoomed = HandoffGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1600, height: 975), restoreFrame: CGRect(x: 300, y: 250, width: 660, height: 420),
+            zoomed: true)
         let offscreen = HandoffGeometry(frame: CGRect(x: 5000, y: 5000, width: 700, height: 450))
         let state = RelaunchState(windows: [
             .init(state: Data("a".utf8), geometry: plain.encoded()),
             .init(state: Data("rejected".utf8), geometry: plain.encoded()),
             .init(state: Data("b".utf8), geometry: full.encoded()),
+            .init(state: Data("z".utf8), geometry: zoomed.encoded()),
             .init(state: Data("c".utf8), geometry: offscreen.encoded()),
             .init(state: Data("d".utf8), geometry: Data("garbage".utf8)),
         ])
         let before = runtime.windows.count
 
         let reopened = runtime.reopen(state, screens: [screen])
-        XCTAssertEqual(handed.map { String(decoding: $0, as: UTF8.self) }, ["a", "rejected", "b", "c", "d"])
-        XCTAssertEqual(reopened.count, 4)
-        XCTAssertEqual(runtime.windows.count, before + 4, "the rejected window is closed")
-        XCTAssertEqual(reopened.map { $0.geometry }, [plain, full, offscreen, nil])
+        XCTAssertEqual(handed.map { String(decoding: $0, as: UTF8.self) }, ["a", "rejected", "b", "z", "c", "d"])
+        XCTAssertEqual(reopened.count, 5)
+        XCTAssertEqual(runtime.windows.count, before + 5, "the rejected window is closed")
+        XCTAssertEqual(reopened.map { $0.geometry }, [plain, full, zoomed, offscreen, nil])
         let frames = reopened.map { $0.controller.window.frame }
         XCTAssertEqual(frames[0], plain.frame)
         XCTAssertEqual(frames[1], full.restoreFrame, "full screen goes back to its earlier frame")
-        XCTAssertTrue(screen.visibleFrame.contains(frames[2]), "\(frames[2]) moved onto the screen")
+        XCTAssertEqual(frames[2], zoomed.restoreFrame, "a zoomed window goes back to its earlier frame")
+        XCTAssertTrue(screen.visibleFrame.contains(frames[3]), "\(frames[3]) moved onto the screen")
         XCTAssertTrue(reopened.allSatisfy { !$0.controller.window.isVisible })
     }
 
-    /// 一个都没建成：返回空，AppDelegate 照常开默认窗口。
-    func testReopeningNothingTheLibraryAcceptsReturnsNoWindows() throws {
+    /// Rust 全都不收（新包改了恢复数据的版本）：留下第一个，摆在它原来的位置，别的关掉。
+    func testWhenTheLibraryAcceptsNoneTheFirstWindowStays() throws {
         let (runtime, _) = try open()
         defer { runtime.shutdown() }
         runtime.restoreBytes = { _, _ in false }
         let before = runtime.windows.count
-        let state = RelaunchState(windows: [.init(state: Data("a".utf8), geometry: Data())])
-        XCTAssertTrue(runtime.reopen(state).isEmpty)
+        let screen = HandoffGeometry.Screen(
+            frame: CGRect(x: 0, y: 0, width: 1600, height: 1000), visibleFrame: CGRect(x: 0, y: 0, width: 1600, height: 975))
+        let first = HandoffGeometry(frame: CGRect(x: 120, y: 90, width: 700, height: 450), key: true)
+        let second = HandoffGeometry(frame: CGRect(x: 400, y: 300, width: 500, height: 300))
+        let state = RelaunchState(windows: [
+            .init(state: Data("a".utf8), geometry: first.encoded()),
+            .init(state: Data("b".utf8), geometry: second.encoded()),
+        ])
+        let reopened = runtime.reopen(state, screens: [screen])
+        XCTAssertEqual(reopened.count, 1)
+        XCTAssertEqual(reopened.first?.geometry, first)
+        XCTAssertEqual(reopened.first?.controller.window.frame, first.frame)
+        XCTAssertEqual(runtime.windows.count, before + 1, "the others are closed")
+    }
+
+    /// 文件里没有窗口：返回空，AppDelegate 照常开默认窗口。
+    func testReopeningNoWindowsReturnsNone() throws {
+        let (runtime, _) = try open()
+        defer { runtime.shutdown() }
+        let before = runtime.windows.count
+        XCTAssertTrue(runtime.reopen(RelaunchState(windows: [])).isEmpty)
         XCTAssertEqual(runtime.windows.count, before)
     }
 }

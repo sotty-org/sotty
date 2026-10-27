@@ -136,10 +136,11 @@
 
 Rust 问过以后发 `QUIT_RELAUNCH`，退出以后再打开磁盘上的包（kelp.h，upgrade-handoff.md §12.1）。这条路不用 AppKit 的恢复：系统设置里"退出应用时关闭窗口"勾着时（默认）正常退出以后 AppKit 不恢复，重启以后就只剩一个空窗口；新进程起来的时候旧进程还没退完，AppKit 的恢复数据也可能还没写完。`macos/KelpShell/Relaunch.swift`：
 
-- 旧进程：`applicationWillTerminate` 里在释放 Rust 之前，从前到后取每个窗口的 `kelp_window_restorable_state` 和几何（`HandoffGeometry`），Rust 没给数据的窗口跳过；释放以后写进这个用户的临时目录（`/var/folders/…/T`）里一个新文件（`O_EXCL`、0600），写完才用 `openApplication` 起包，参数 `--kelp-relaunch <路径>`，最多等 5 s。起不来就删文件；等不到就留着，新进程可能还会起来读。没有窗口要恢复时不写文件。
-- 新进程：`applicationWillFinishLaunching` 一开始读，读完就删（读失败也删）。只认临时目录下、名字对的；不是普通文件、不是这个用户的、权限不是 0600、超过 4 MiB、格式不对的都不用。这次不接 AppKit 的 `restoreWindow`，自己建窗口，把字节交给 `kelp_window_restore`（Rust 不收的窗口关掉，一个都没建成就照常开默认窗口），摆到原来的位置（全屏、zoom 的先摆到之前的 frame，摆不到屏幕上的挪回来），从后到前显示，原来的 key 窗口 makeKey，再恢复全屏、zoom、最小化。每次启动顺手清掉超过 10 分钟的旧文件。
+- 旧进程：`applicationWillTerminate` 里在释放 Rust 之前，从前到后取每个窗口的 `kelp_window_restorable_state` 和几何（`HandoffGeometry`），Rust 没给数据的窗口跳过；释放以后写进这个用户的临时目录（`/var/folders/…/T`）里一个新文件（`O_EXCL`、0600），写完才用 `openApplication` 起包，参数 `--kelp-relaunch <路径>`，最多等 5 s；等的时候旧窗口先设成全透明（不 orderOut，那会改 AppKit 存的窗口状态）。起不来就删文件，弹一句 "Kelp couldn't open again."；等不到就留着、不提示，新进程可能只是起得慢。没有窗口要恢复时不写文件。
+- 起之前不先验新包能不能起：Rust 发 `QUIT_RELAUNCH` 时已经记下在退出，kelp.h 没有撤回的办法，这时不退的话，之后 Dock 的 Quit 就不再问有任务在跑。用户已经确认过结束会话，所以照常退，只在起不来时说一句。
+- 新进程：`applicationWillFinishLaunching` 一开始读，读完就删（读失败也删）。只认临时目录下、名字对的；不是普通文件、不是这个用户的、权限不是 0600、超过 4 MiB、格式不对的都不用。这次不接 AppKit 的 `restoreWindow`，自己建窗口，把字节交给 `kelp_window_restore`（Rust 不收的窗口在 set_titlebar 之前关掉，不留一排只有 home tab 的窗口；全都不收时，比如新包改了恢复数据的版本，留下第一个，它在原来的位置开 home 的 tab；文件里没有窗口就照常开默认窗口），摆到原来的位置（全屏、zoom 的先摆到之前的 frame，摆不到屏幕上的挪回来），从后到前显示，原来的 key 窗口 makeKey，再恢复全屏、zoom、最小化。每次启动顺手清掉超过 10 分钟的旧文件。
 - 文件里有工作目录和 tab 标题，路径和内容都不写日志。正常退出不经过这里，行为不变。
-- 测试：`RelaunchTests`（文件的读写、只认私有文件、清旧文件、起包的参数和失败、超时）和 `RuntimeTests` 里的四个（`QUIT_RELAUNCH` 在下一轮退出、取数据跳过没数据的窗口、建回窗口和摆放、一个都没建成）。变异 10 个都抓到。没测的：`AppDelegate` 的接线（这次拒掉 AppKit 的恢复、退出时取数据和起包的先后）和真窗口的显示、全屏，留给手动核对。
+- 测试：`RelaunchTests`（文件的读写、只认私有文件、FIFO 不卡、清旧文件、起包的参数、失败和超时报出去）和 `RuntimeTests` 里的六个（`QUIT_RELAUNCH` 在下一轮退出、取数据跳过没数据的窗口、从前到后的顺序、建回窗口和摆放（全屏、zoom 摆回之前的 frame）、全都不收时留第一个、文件里没窗口）。变异 16 个都抓到。没测的：`AppDelegate` 的接线（这次拒掉 AppKit 的恢复、退出时取数据和起包的先后）和真窗口的显示、全屏，留给手动核对。
 
 ## 9. 要用户手动核对的
 
