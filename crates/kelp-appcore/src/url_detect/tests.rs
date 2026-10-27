@@ -91,9 +91,59 @@ fn paths_need_a_start_boundary_and_a_listed_extension() {
     for ext in OPEN_EXTENSIONS {
         assert_eq!(paths(&format!("/x/y.{ext}")).len(), 1, "{ext}");
     }
-    assert!(paths("/tmp/a.txt /tmp/b /tmp/.png").is_empty());
+    assert!(paths("/tmp/a.rs /tmp/b /tmp/.png").is_empty());
     assert!(paths("a/b.png ./c.png x~/d.png").is_empty());
     assert!(paths("ratio 3/4.png").is_empty());
+}
+
+/// 10-27 加的音视频、纯文本和数据（§8 P1），大小写不论。
+#[test]
+fn media_text_and_data_types_are_listed() {
+    for ext in [
+        "mp4", "mov", "m4v", "mp3", "m4a", "wav", "md", "txt", "log", "csv", "json", "TXT",
+    ] {
+        assert_eq!(
+            paths(&format!("see /x/y.{ext}")),
+            [format!("/x/y.{ext}")],
+            "{ext}"
+        );
+    }
+}
+
+/// 默认 app 打开就会运行代码、安装东西、导入数据，或者跳到任意网址的类型，不认。
+#[test]
+fn types_that_run_or_install_are_not_listed() {
+    for ext in [
+        "app",
+        "command",
+        "tool",
+        "sh",
+        "zsh",
+        "py",
+        "rb",
+        "pl",
+        "js",
+        "jar",
+        "scpt",
+        "applescript",
+        "workflow",
+        "shortcut",
+        "terminal",
+        "pkg",
+        "mpkg",
+        "dmg",
+        "webloc",
+        "inetloc",
+        "fileloc",
+        "url",
+        "mobileconfig",
+        "ics",
+        "vcf",
+        "docm",
+        "xlsm",
+    ] {
+        assert!(!has_open_extension(&format!("/x/y.{ext}")), "{ext}");
+    }
 }
 
 #[test]

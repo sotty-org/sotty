@@ -462,6 +462,18 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 路径这一节（2026-10-27 kelp-10 定）：
 
 - P1：第 1 阶段认 `png` `jpg` `jpeg` `gif` `webp` `heic` `heif` `svg` `bmp` `tif` `tiff` `avif` `ico` `pdf` `html` `htm`。
+  - 2026-10-27 加（用户选了这一项，kelp-10 转）。规则：只加默认 app 打开以后只显示、播放的类型。
+    - 视频 `mp4` `mov` `m4v`、音频 `mp3` `m4a` `wav`：播放器只播放。
+    - 文本 `md` `txt`：用户定的，默认 app 可能是编辑器，选的时候已经知道。
+    - `log` `csv` `json`：工具和 agent 的输出里常见，默认 app 是文本编辑器、表格或浏览器，只显示。【推断】`csv` 用 Excel 打开时，单元格里的公式会算，有人拿这一点做"CSV 注入"；macOS 上的 Excel 没有 DDE，最多是一个要再点一下的链接，风险可以接受。
+  - `svg` 留着：它在浏览器里打开时能跑脚本，但脚本在浏览器的沙盒里跑，和 `.html` 是同一类。`.html` 第 1 阶段就认了。
+  - 不加：打开就会运行代码、安装东西、导入数据，或者跳到任意网址的类型。测试 `types_that_run_or_install_are_not_listed` 列着这些类型，以后加扩展名时，这条测试会挡住它们。
+    - 运行代码：`.app` `.command` `.tool` `.sh` `.py`（可能交给 Python Launcher 运行）、`.jar` `.scpt` `.workflow` `.shortcut` `.terminal`；
+    - 安装：`.pkg` `.dmg` `.mobileconfig`；
+    - 导入：`.ics` `.vcf`；
+    - 跳转：`.webloc` `.inetloc` `.fileloc` `.url`；
+    - 带宏的 Office 文档：`.docm` `.xlsm`。
+  - 源代码（`.rs` `.ts` 之类）也先不加：默认 app 因机器而异，有的会交给解释器；和第 2 阶段的 `path:行号` 一起定。
 - P2：相对路径第 1 阶段不认。
 - P3：路径里有空格、又没加引号的，第 1 阶段不认。
 - P4：第 1 阶段 ⌘点击时 `lstat`，是符号链接就先问再开。这时是用户自己点了打开，弹权限框可以接受。按扩展名找默认 app、用 `open -b` 打开的做法，以后和 H3 的 ABI 一起再排。
