@@ -57,10 +57,11 @@ use crate::sidebar_anim::SidebarAnim;
 use crate::split_chrome;
 use crate::state_file;
 use crate::status;
-use crate::tabbar::{self, GroupHeader, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabbar::{self, CornerItem, GroupHeader, Hit, TabBarModel, TabItem, TabStatus};
 use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabIds, TabList};
 use crate::themes;
+use crate::update::UpdateInfo;
 use crate::view_text::ViewText;
 
 #[derive(Debug)]
@@ -941,6 +942,11 @@ pub struct Session {
     /// 测试用：[`Session::watching`] 被调了几次。
     #[cfg(test)]
     watch_checks: Cell<usize>,
+    /// 磁盘上装了别的构建（[`Session::set_update_available`]）：角落里显示重启按钮。
+    update: Option<UpdateInfo>,
+    /// 测试用：[`Session::restart_requested`] 被调了几次。
+    #[cfg(test)]
+    restart_requests: usize,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -1213,6 +1219,9 @@ impl Session {
             thumb_hold: None,
             #[cfg(test)]
             watch_checks: Cell::new(0),
+            update: None,
+            #[cfg(test)]
+            restart_requests: 0,
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]
@@ -1879,13 +1888,15 @@ fn pane_min(cell: (u16, u16), scale: f64) -> (f32, f32) {
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
 /// 换字体、字号之后 `relayout_if_changed` 会跟着重排。侧栏的宽度和折叠用 `sidebar`
-/// （拖出来的、状态文件里的），不直接用配置的 `sidebar_width`。
+/// （拖出来的、状态文件里的），不直接用配置的 `sidebar_width`。`corner_items` 是角落里有几个控件
+/// （[`Session::corner_items`]）。
 fn chrome_input(
     titlebar: &TitlebarMetrics,
     scale: f64,
     renderer: &Renderer,
     config: &WindowConfig,
     sidebar: SidebarState,
+    corner_items: usize,
 ) -> ChromeInput {
     let buttons = titlebar
         .buttons
@@ -1903,6 +1914,7 @@ fn chrome_input(
         sidebar_width: sidebar.width,
         sidebar_collapsed: sidebar.collapsed,
         min_grid_width: chrome::MIN_GRID_COLUMNS * cell_w + 2.0 * padding,
+        corner_items,
     }
 }
 
@@ -2084,6 +2096,7 @@ mod render;
 mod restore;
 mod sidebar;
 mod tabs;
+mod update;
 pub use self::a11y::{A11yAction, A11yChrome, A11yItem};
 #[cfg(test)]
 use self::clipboard::*;

@@ -169,6 +169,8 @@ pub enum Icon {
     Folder,
     /// 实心的喇叭，口朝右，外面一道声波线：后台的 pane 响过铃（tab 上的状态图标）
     Speaker,
+    /// 顺时针的圆箭头，缺口在右上，箭头在顶端朝右：重启用新装的版本
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq)]

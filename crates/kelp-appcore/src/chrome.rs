@@ -11,10 +11,16 @@
 //! 左右布局的侧栏可以折叠（[`ChromeInput::sidebar_collapsed`]，原型见 `docs/research/sidebar-collapse.html`）：
 //! 折叠后侧栏宽度为 0，网格上方也留出 A2 那一条，侧栏开关和 "+" 挪到这一条里。所以左侧布局
 //! 折叠、展开时网格的高度会差一条（行数跟着变）。
+//!
+//! 角落（[`Chrome::corner`]）放 app 级的控件，现在只有"重启用新版本"
+//! （`docs/design/upgrade-handoff.md` §2.5）：tab 在上方时在 tab 栏右端，侧栏展开时是侧栏底部的
+//! footer，侧栏折叠时没有。角落里没有控件时宽度为 0。
 
 use std::time::Duration;
 
 use kelp_render::ui::Rect;
+
+use crate::tabbar::{BUTTON_GAP, BUTTON_INSET_STRIP, BUTTON_W, SECTION_HEIGHT};
 
 /// 没有系统标题栏（全屏、以后的其他平台）时顶部横条的高度，和 macOS 的标题栏一样高。
 pub const FALLBACK_STRIP: f32 = 32.0;
@@ -40,6 +46,8 @@ pub const MIN_GRID_COLUMNS: f32 = 20.0;
 pub const MIN_GRID_ROWS: f32 = 4.0;
 /// 全屏时，标题栏高度只在 `Resized` 之后这么久里的变化才算数（见 [`settled_input`]）。
 pub const FULLSCREEN_SETTLE: Duration = Duration::from_secs(1);
+/// 侧栏底部 footer 的高度。不跟着标题栏变，和节标题那一行一样高。
+pub const FOOTER_HEIGHT: f32 = SECTION_HEIGHT;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TabPlacement {
@@ -66,6 +74,8 @@ pub struct ChromeInput {
     /// 网格至少要多宽（逻辑 pt，[`MIN_GRID_COLUMNS`] 列加留白）。窗口窄到侧栏加网格放不下时，
     /// 侧栏先从配置的宽度缩到 [`SQUEEZED_SIDEBAR`]，再不够才挤网格。0 表示不限。
     pub min_grid_width: f32,
+    /// 角落里有几个控件（[`Chrome::corner`]）。
+    pub corner_items: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +96,11 @@ pub struct Chrome {
     pub drag: Vec<Rect>,
     /// 侧栏的开关和分隔条；上方布局时是 None。
     pub sidebar: Option<SidebarChrome>,
+    /// 角落：tab 在上方时是 tab 栏右端的一段，侧栏展开时是侧栏底部 [`FOOTER_HEIGHT`] 高的一行
+    /// （footer）。角落里没有控件、侧栏折叠、或者放不下时宽度为 0（tab 栏放不下时加号先藏，
+    /// `tabbar::layout_for`，角落最后藏）。上方布局时它在 `tab_strip` 和拖动区里，按钮由
+    /// `tabbar::hit` 排除；footer 不在拖动区里。
+    pub corner: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,8 +296,10 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             grid: Rect::new(0.0, strip, w, h - strip),
             drag: vec![title],
             sidebar: side(0.0, 0.0),
+            corner: Rect::new(x, h, 0.0, 0.0),
         };
     }
+    let items = input.corner_items;
 
     match input.placement {
         TabPlacement::Top => {
@@ -296,6 +313,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 grid: Rect::new(0.0, strip, w, h - strip),
                 drag: vec![tab_strip],
                 sidebar: None,
+                corner: top_corner(tab_strip, reserve_x, items),
             }
         }
         TabPlacement::Left => {
@@ -312,6 +330,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 drag: vec![header],
                 // 分隔线是侧栏最右边那 1 pt（`tabbar::Layout::border`），分隔条从它往左。
                 sidebar: side(sidebar - gw, gw),
+                corner: footer(tab_strip, strip, items),
             }
         }
         TabPlacement::Right => {
@@ -330,14 +349,46 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 drag: vec![title, header],
                 // 分隔线是侧栏最左边那 1 pt，分隔条从它往右。
                 sidebar: side(rest, gw),
+                corner: footer(tab_strip, strip, items),
             }
         }
     }
 }
 
+/// tab 在上方时角落里 `items` 个控件排成一行要多宽：按钮之间、按钮和左边的加号之间各一个间距，
+/// 右边再留离窗口边的距离。没有控件时为 0。
+fn corner_width(items: usize) -> f32 {
+    if items == 0 {
+        return 0.0;
+    }
+    items as f32 * (BUTTON_GAP + BUTTON_W) + BUTTON_INSET_STRIP
+}
+
+/// tab 在上方时的角落：tab 栏右端。红绿灯右边放不下时宽度为 0。
+fn top_corner(bar: Rect, reserve_x: f32, items: usize) -> Rect {
+    let end = bar.x + bar.w;
+    let w = corner_width(items);
+    if w > 0.0 && end - (bar.x + reserve_x) >= w {
+        Rect::new(end - w, bar.y, w, bar.h)
+    } else {
+        Rect::new(end, bar.y, 0.0, bar.h)
+    }
+}
+
+/// 侧栏展开时的角落：侧栏底部的 footer。侧栏矮到头部、节标题那一行和它放不下时宽度为 0。
+fn footer(sidebar: Rect, header: f32, items: usize) -> Rect {
+    let bottom = sidebar.y + sidebar.h;
+    if items > 0 && sidebar.h >= header + SECTION_HEIGHT + FOOTER_HEIGHT {
+        Rect::new(sidebar.x, bottom - FOOTER_HEIGHT, sidebar.w, FOOTER_HEIGHT)
+    } else {
+        Rect::new(sidebar.x, bottom, 0.0, 0.0)
+    }
+}
+
 /// 窗口的最小尺寸（逻辑 pt）：网格留得下 `input.min_grid_width` 和 `min_grid_height`，竖排时
 /// 侧栏缩到 [`SQUEEZED_SIDEBAR`]。再窄的话网格只剩一两列，右侧布局时红绿灯还会压到侧栏上。
-/// 左侧布局的网格从窗口顶边开始，高度不用再加顶部横条，只要放得下侧栏头部。
+/// 左侧布局的网格从窗口顶边开始，高度不用再加顶部横条，只要放得下侧栏头部。角落里有控件时，
+/// 左右布局还要放得下头部、节标题那一行和 footer。
 pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
     let finite = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let grid_w = finite(input.min_grid_width);
@@ -354,7 +405,14 @@ pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
         TabPlacement::Left => finite(min_grid_height).max(strip),
         TabPlacement::Top | TabPlacement::Right => strip + finite(min_grid_height),
     };
-    (width, height)
+    let sidebar = match input.placement {
+        TabPlacement::Top => 0.0,
+        TabPlacement::Left | TabPlacement::Right if input.corner_items > 0 => {
+            strip + SECTION_HEIGHT + FOOTER_HEIGHT
+        }
+        TabPlacement::Left | TabPlacement::Right => strip,
+    };
+    (width, height.max(sidebar))
 }
 
 /// 侧栏展开、收起动画中途画出来的布局（[`crate::sidebar_anim`]），只用来画，点击照旧按
@@ -366,7 +424,8 @@ pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
 ///   盖在它上面滑；
 /// - 网格的 y 按 `shown` 在两端之间走：左侧布局折叠后网格上方多一条，展开时网格从顶边开始；
 ///   右侧布局两端一样，不动；
-/// - 开关和 "+" 跟着侧栏走，到了折叠时的位置停住（[`SidebarChrome::parked`]）。
+/// - 开关和 "+" 跟着侧栏走，到了折叠时的位置停住（[`SidebarChrome::parked`]）；
+/// - 角落（footer）是侧栏的一部分，跟着一起平移。
 ///
 /// 平移量取整到物理像素（`scale`），pane 的矩形只是整体挪动，大小不会因为取整变。上方布局
 /// 没有侧栏，原样返回 `target`。
@@ -387,6 +446,7 @@ pub fn sliding(target: &Chrome, open: &Chrome, shut: &Chrome, shown: f32, scale:
     };
     let mut chrome = open.clone();
     chrome.tab_strip.x += dx;
+    chrome.corner.x += dx;
     if let Some(side) = chrome.sidebar.as_mut() {
         if let Some(grip) = side.grip.as_mut() {
             grip.x += dx;
@@ -414,6 +474,7 @@ impl Chrome {
             down(t);
         }
         down(&mut self.grid);
+        down(&mut self.corner);
         self.drag.iter_mut().for_each(down);
         if let Some(g) = self.sidebar.as_mut().and_then(|s| s.grip.as_mut()) {
             down(g);
@@ -485,6 +546,7 @@ mod tests {
             sidebar_width: DEFAULT_SIDEBAR,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
+            corner_items: 0,
         }
     }
 
@@ -1189,5 +1251,170 @@ mod tests {
         assert_eq!(d.moved(450.0, 129.0, sidebar_limit(&i)).width, MIN_SIDEBAR);
         assert_eq!(d.overshoot(450.0, 129.0), None);
         assert!(d.overshoot(450.0, 118.0).is_some());
+    }
+
+    fn with_corner(placement: TabPlacement) -> ChromeInput {
+        ChromeInput {
+            corner_items: 1,
+            ..input(placement)
+        }
+    }
+
+    /// 角落的位置：tab 在上方时是 tab 栏右端 38 pt（间距、按钮、离窗口边的距离），在 tab 栏和拖动区
+    /// 里；侧栏展开时是侧栏底部 28 pt 的一行，不在拖动区里、不碰网格。角落里没有控件时宽度为 0，
+    /// 区域还是正好铺满窗口。
+    #[test]
+    fn the_corner_ends_the_tab_strip_or_the_sidebar() {
+        let top = layout(&with_corner(TabPlacement::Top));
+        assert_eq!(top.corner, Rect::new(962.0, 0.0, 38.0, 32.0));
+        let left = layout(&with_corner(TabPlacement::Left));
+        assert_eq!(left.corner, Rect::new(0.0, 612.0, 220.0, FOOTER_HEIGHT));
+        let right = layout(&with_corner(TabPlacement::Right));
+        assert_eq!(right.corner, Rect::new(780.0, 612.0, 220.0, FOOTER_HEIGHT));
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            let i = with_corner(placement);
+            let c = layout(&i);
+            assert_tiles(&c, &i);
+            assert_eq!(
+                overlap(c.corner, c.tab_strip),
+                area(c.corner),
+                "{placement:?}"
+            );
+            assert_eq!(overlap(c.corner, c.grid), 0.0, "{placement:?}");
+            if placement != TabPlacement::Top {
+                for &d in &c.drag {
+                    assert_eq!(overlap(d, c.corner), 0.0, "{placement:?} drag {d:?}");
+                }
+            }
+            let none = layout(&input(placement));
+            assert_eq!(none.corner.w, 0.0, "{placement:?} without items");
+            assert_eq!(
+                Chrome {
+                    corner: none.corner,
+                    ..c
+                },
+                none,
+                "{placement:?}: the corner moves nothing else"
+            );
+        }
+    }
+
+    /// 侧栏折叠时没有角落（D10），网格上方那一条里也不放。
+    #[test]
+    fn a_collapsed_sidebar_has_no_corner() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let c = layout_sidebar(&with_corner(placement), true);
+            assert_eq!(c.corner.w, 0.0, "{placement:?}");
+            assert_eq!(c.corner.h, 0.0, "{placement:?}");
+        }
+    }
+
+    /// 全屏、菜单栏一直显示时整个布局往下挪，角落也跟着挪：tab 栏右端往下 28，footer 的底边
+    /// 还是窗口的底边。
+    #[test]
+    fn fullscreen_moves_the_corner_down() {
+        let full = |placement| ChromeInput {
+            titlebar_height: 28.0,
+            fullscreen: true,
+            buttons: None,
+            ..with_corner(placement)
+        };
+        let top = layout(&full(TabPlacement::Top));
+        assert_eq!(top.corner, Rect::new(962.0, 28.0, 38.0, FALLBACK_STRIP));
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let c = layout(&full(placement));
+            assert_eq!(c.corner.y, 640.0 - FOOTER_HEIGHT, "{placement:?}");
+            assert_eq!(c.corner.h, FOOTER_HEIGHT, "{placement:?}");
+            assert_eq!(c.corner.x, c.tab_strip.x, "{placement:?}");
+        }
+    }
+
+    /// 侧栏滑进滑出时 footer 是侧栏的一部分，跟着一起平移，高度和位置不变。
+    #[test]
+    fn the_footer_slides_with_the_sidebar() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let i = with_corner(placement);
+            let (open, shut) = (layout_sidebar(&i, false), layout_sidebar(&i, true));
+            for shown in [0.0, 0.3, 0.5, 1.0] {
+                let c = sliding(&shut, &open, &shut, shown, 2.0);
+                assert_eq!(c.corner.x, c.tab_strip.x, "{placement:?} {shown}");
+                assert_eq!(
+                    (c.corner.y, c.corner.w, c.corner.h),
+                    (open.corner.y, open.corner.w, open.corner.h),
+                    "{placement:?} {shown}"
+                );
+            }
+        }
+    }
+
+    /// 窄窗口：侧栏挤到最窄时 footer 跟着变窄；tab 在上方时窗口窄到红绿灯右边放不下角落，角落才
+    /// 藏（加号先藏，见 `tabbar`）。侧栏矮到放不下头部、节标题那一行和 footer 时 footer 藏起来。
+    #[test]
+    fn narrow_and_short_windows_squeeze_the_corner() {
+        let squeezed = layout(&ChromeInput {
+            width: 380.0,
+            min_grid_width: 300.0,
+            ..with_corner(TabPlacement::Left)
+        });
+        assert_eq!(squeezed.tab_strip.w, SQUEEZED_SIDEBAR);
+        assert_eq!(
+            squeezed.corner,
+            Rect::new(0.0, 612.0, SQUEEZED_SIDEBAR, 28.0)
+        );
+        let top = |width| {
+            layout(&ChromeInput {
+                width,
+                ..with_corner(TabPlacement::Top)
+            })
+        };
+        // 红绿灯右缘加间距是 77。
+        assert_eq!(top(77.0 + 38.0).corner, Rect::new(77.0, 0.0, 38.0, 32.0));
+        assert_eq!(top(77.0 + 37.0).corner.w, 0.0);
+        let tall = 32.0 + SECTION_HEIGHT + FOOTER_HEIGHT;
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let at = |height| {
+                layout(&ChromeInput {
+                    height,
+                    ..with_corner(placement)
+                })
+                .corner
+            };
+            assert_eq!(
+                at(tall),
+                Rect::new(at(tall).x, 32.0 + SECTION_HEIGHT, 220.0, 28.0)
+            );
+            assert_eq!(at(tall - 1.0).w, 0.0, "{placement:?}");
+        }
+    }
+
+    /// 角落里有控件时，左右布局的最小高度放得下头部、节标题那一行和 footer；最小尺寸的窗口里
+    /// footer 是出来的。网格本来就更高时不变，tab 在上方时不变。
+    #[test]
+    fn the_minimum_size_leaves_room_for_the_footer() {
+        let footer = 32.0 + SECTION_HEIGHT + FOOTER_HEIGHT;
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let i = with_corner(placement);
+            let (w, h) = min_size(&i, 20.0);
+            assert_eq!(h, footer, "{placement:?}");
+            let c = layout(&ChromeInput {
+                width: w,
+                height: h,
+                ..i
+            });
+            assert_eq!(c.corner.h, FOOTER_HEIGHT, "{placement:?}");
+            assert_eq!(
+                min_size(&input(placement), 20.0).1,
+                match placement {
+                    TabPlacement::Left => 32.0,
+                    _ => 52.0,
+                }
+            );
+            assert_eq!(min_size(&i, 200.0), min_size(&input(placement), 200.0));
+        }
+        let top = TabPlacement::Top;
+        assert_eq!(
+            min_size(&with_corner(top), 20.0),
+            min_size(&input(top), 20.0)
+        );
     }
 }

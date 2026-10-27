@@ -1,0 +1,31 @@
+//! 角落里的重启按钮（`docs/design/upgrade-handoff.md` §2.5）："装了新版本"的状态和点了以后做什么。
+
+use super::*;
+
+impl Session {
+    /// 磁盘上装着的包换成了别的构建（`update` 是 Some），或者又和正在跑的一样了（None）。变了才
+    /// 重排：角落里多了或少了控件，各窗口的 chrome 跟着变，变了的窗口重画。
+    pub fn set_update_available(&mut self, update: Option<UpdateInfo>) {
+        if self.update == update {
+            return;
+        }
+        self.update = update;
+        for win in self.windows.ids() {
+            self.relayout_if_changed(win);
+        }
+    }
+
+    /// 角落里有几个控件（`chrome::ChromeInput::corner_items`）：现在只有重启按钮。
+    pub(super) fn corner_items(&self) -> usize {
+        usize::from(self.update.is_some())
+    }
+
+    /// 点了角落里的重启按钮，或者 VoiceOver 按了它。
+    pub(super) fn restart_requested(&mut self, win: WindowId) {
+        #[cfg(test)]
+        {
+            self.restart_requests += 1;
+        }
+        debug!("restart requested from window {win:?}");
+    }
+}

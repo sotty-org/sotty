@@ -10,6 +10,9 @@
 //! tab 宽度按可用宽度均分再夹在上下限之间，不看标题有多长；标题超长时交给渲染器用省略号截断。
 //! 分组时（`docs/design/sidebar-groups.md`）侧栏每组前面一行组标题；tab 在上方时每组前面一个组
 //! 标签，宽度按内容量（[`label_width`]，用 `UiList::measure`，和画的时候同一套排版）。
+//!
+//! 角落（`Chrome::corner`）里的控件也在这里排、命中和画：tab 在上方时 tab 和加号在它左边结束，
+//! 侧栏展开时 tab 列表在 footer 上面结束。
 
 use std::borrow::Cow;
 
@@ -23,14 +26,14 @@ use kelp_render::ui::{
 };
 
 const PLUS_WIDTH: f32 = 34.0;
-/// 侧栏头部（和折叠后网格上方那一条）里的按钮：开关和加号，并排，开关在前。
-const BUTTON_W: f32 = 28.0;
+/// 侧栏头部（和折叠后网格上方那一条）里的按钮：开关和加号，并排，开关在前。角落里的按钮也一样大。
+pub(crate) const BUTTON_W: f32 = 28.0;
 const BUTTON_H: f32 = 24.0;
-const BUTTON_GAP: f32 = 2.0;
+pub(crate) const BUTTON_GAP: f32 = 2.0;
 /// 按钮离侧栏边缘的距离。
 const BUTTON_INSET: f32 = 6.0;
-/// 右侧布局折叠后，按钮离窗口右边的距离。
-const BUTTON_INSET_STRIP: f32 = 8.0;
+/// 右侧布局折叠后、和 tab 在上方时角落里，按钮离窗口右边的距离。
+pub(crate) const BUTTON_INSET_STRIP: f32 = 8.0;
 /// 侧栏开关图标的方框和描边。
 const SIDEBAR_ICON_W: f32 = 14.0;
 const SIDEBAR_ICON_H: f32 = 12.0;
@@ -235,6 +238,15 @@ pub enum Hit {
     Grip,
     /// 分组时第几个组的标题或标签，点了收起或展开。
     Header(usize),
+    /// 角落里的控件（`Chrome::corner`）。
+    Corner(CornerItem),
+}
+
+/// 角落里的控件（`docs/design/upgrade-handoff.md` §2.5）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CornerItem {
+    /// 磁盘上装了新的构建，点了重启用它。
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,6 +354,11 @@ pub struct Layout {
     pub headers: Vec<Rect>,
     /// tab 的标题往里缩的长度：侧栏分组时是 [`GROUP_INDENT`]，否则是 0。
     pub indent: f32,
+    /// 角落（`Chrome::corner`）：tab 在上方时 tab 栏右端那一段，侧栏展开时底部的 footer；没有时
+    /// 宽度为 0。
+    pub corner: Rect,
+    /// 角落里的重启按钮；没有或放不下时宽度为 0。
+    pub restart: Rect,
 }
 
 /// 分组时的一行（[`layout_rows`]）或一项（tab 在上方，[`layout_groups`]）：组标题，或者 tab 列表里的
@@ -383,12 +400,21 @@ pub fn layout_for_rows(
     scroll: f32,
 ) -> Layout {
     let bar = chrome.tab_strip;
+    // tab 排在角落以外：先按去掉角落的那一段排，再换回整条（底色、命中、分隔线都按整条）。
+    let tabs = tabs_bar(chrome);
     let plain;
     let rows = match (rows, chrome.placement) {
-        (Some(rows), TabPlacement::Top) => {
-            return layout_groups(bar, chrome.reserve_x, rows, labels, count, scroll);
+        (_, TabPlacement::Top) => {
+            let mut l = match rows {
+                Some(rows) => layout_groups(tabs, chrome.reserve_x, rows, labels, count, scroll),
+                None => layout(tabs, chrome.reserve_x, count, scroll),
+            };
+            l.bar = bar;
+            l.border = Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0);
+            l.corner = chrome.corner;
+            l.restart = corner_button(chrome.corner, false);
+            return l;
         }
-        (None, TabPlacement::Top) => return layout(bar, chrome.reserve_x, count, scroll),
         (Some(rows), _) => rows,
         (None, _) => {
             plain = plain_rows(count);
@@ -399,7 +425,7 @@ pub fn layout_for_rows(
     let mut l = match chrome.placement {
         TabPlacement::Top | TabPlacement::Left => {
             let mut l = layout_rows(
-                bar,
+                tabs,
                 chrome.strip_height,
                 chrome.reserve_x,
                 rows,
@@ -411,12 +437,15 @@ pub fn layout_for_rows(
         }
         TabPlacement::Right => {
             // 红绿灯在窗口左上角，网格上方那一条里，不在侧栏里。
-            let mut l = layout_rows(bar, chrome.strip_height, 0.0, rows, count, scroll);
+            let mut l = layout_rows(tabs, chrome.strip_height, 0.0, rows, count, scroll);
             l.border = Rect::new(bar.x, bar.y, 1.0, bar.h);
             l.right = true;
             l
         }
     };
+    l.bar = bar;
+    l.corner = chrome.corner;
+    l.restart = corner_button(chrome.corner, true);
     let Some(side) = chrome.sidebar else {
         return l;
     };
@@ -466,6 +495,39 @@ pub fn layout_for_rows(
         l.group.w = 0.0;
     }
     l
+}
+
+/// 去掉角落以后排 tab 的那一段：tab 在上方时到角落的左边为止，侧栏到 footer 的上面为止。
+fn tabs_bar(chrome: &Chrome) -> Rect {
+    let (bar, c) = (chrome.tab_strip, chrome.corner);
+    match chrome.placement {
+        TabPlacement::Top if c.w > 0.0 => Rect {
+            w: (c.x - bar.x).clamp(0.0, bar.w),
+            ..bar
+        },
+        TabPlacement::Left | TabPlacement::Right if c.w > 0.0 && c.h > 0.0 => Rect {
+            h: (c.y - bar.y).clamp(0.0, bar.h),
+            ..bar
+        },
+        _ => bar,
+    }
+}
+
+/// 角落里的按钮，靠右：tab 在上方时离窗口右边 [`BUTTON_INSET_STRIP`]（和 `chrome::layout` 算角落
+/// 宽度时一样），footer 里离侧栏边 [`BUTTON_INSET`]。角落有宽度时总放得下：上方布局放不下时角落
+/// 宽度为 0，footer 至少是 `chrome::SQUEEZED_SIDEBAR` 宽。没有角落时就是角落本身（宽度为 0）。
+fn corner_button(corner: Rect, footer: bool) -> Rect {
+    if corner.w <= 0.0 {
+        return corner;
+    }
+    let bh = BUTTON_H.min(corner.h.max(0.0));
+    let y = corner.y + (corner.h - bh) / 2.0;
+    let inset = if footer {
+        BUTTON_INSET
+    } else {
+        BUTTON_INSET_STRIP
+    };
+    Rect::new(corner.x + corner.w - inset - BUTTON_W, y, BUTTON_W, bh)
 }
 
 /// tab 栏画到的范围，chrome 层摆在这里（`Renderer::set_chrome_rect`）：没折叠时是整条 tab 栏或
@@ -555,7 +617,7 @@ fn track(
     count: usize,
     active: usize,
 ) -> Track {
-    let bar = chrome.tab_strip;
+    let bar = tabs_bar(chrome);
     let active = active.min(count.saturating_sub(1));
     match chrome.placement {
         TabPlacement::Top => {
@@ -815,6 +877,8 @@ fn row_layout(
         border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
         headers,
         indent: 0.0,
+        corner: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
+        restart: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
     }
 }
 
@@ -890,6 +954,8 @@ pub fn layout_rows(
         border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
         headers,
         indent,
+        corner: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
+        restart: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
     }
 }
 
@@ -919,8 +985,12 @@ fn contains(r: Rect, x: f32, y: f32) -> bool {
 
 /// 逻辑像素坐标落在 tab 栏的哪里。加号优先：tab 太多时它盖在最后几个 tab 上面；侧栏折叠后
 /// 它和侧栏开关在网格上方那一条里，不在栏里。分隔条伸进网格留白的那一段也算（和开关、tab
-/// 都不重叠）。栏里返回 None 的地方（空白、红绿灯让出的那一段）是拖动窗口的区域。
+/// 都不重叠）。栏里返回 None 的地方（空白、红绿灯让出的那一段、角落里按钮以外的地方）是拖动
+/// 窗口的区域。
 pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
+    if contains(layout.restart, x, y) {
+        return Some(Hit::Corner(CornerItem::Restart));
+    }
     if contains(layout.plus, x, y) {
         return Some(Hit::Plus);
     }
@@ -957,14 +1027,18 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 /// 指针（逻辑像素）下面要显示的 tooltip：侧栏开关上是它会做什么（展开时 Hide，折叠时
 /// Show）；tab 右边那一格上是 × 的 [`CLOSE_TAB_TOOLTIP`]（指针在 tab 上时那一格画的是 ×）；
 /// tab 的其余部分是状态的说明，没有状态就没有。`tips[i]` 是第 i 个 tab 的说明
-/// （[`TabStatus::tooltip_with_detail`]）。被加号盖住的部分不算。拖 tab、tab 在滑的时候调用方
-/// 传 None。
+/// （[`TabStatus::tooltip_with_detail`]）。被加号盖住的部分不算。角落的重启按钮上是 `restart`
+/// （`crate::update::UpdateInfo::tooltip`）。拖 tab、tab 在滑的时候调用方传 None。
 pub fn tooltip_at<'a>(
     layout: &Layout,
     tips: &[Option<&'a str>],
+    restart: Option<&'a str>,
     pointer: Option<(f32, f32)>,
 ) -> Option<&'a str> {
     let (x, y) = pointer?;
+    if contains(layout.restart, x, y) {
+        return restart;
+    }
     if contains(layout.toggle, x, y) {
         return Some(if layout.collapsed {
             SHOW_SIDEBAR_TOOLTIP
@@ -1035,6 +1109,16 @@ fn build_chrome(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &
     let colors = faded.as_ref().unwrap_or(base);
     if !layout.collapsed {
         build_bar(ui, model, layout, colors);
+    }
+    if layout.restart.w > 0.0 {
+        let hovered = model.hovered == Some(Hit::Corner(CornerItem::Restart));
+        header_button(ui, layout.restart, hovered, colors);
+        let color = if hovered {
+            colors.text
+        } else {
+            colors.text_dim
+        };
+        ui.icon(centered(layout.restart, ICON, ICON), Icon::Restart, color);
     }
     if layout.vertical {
         let toggle_hovered = model.hovered == Some(Hit::SidebarToggle);
@@ -2011,6 +2095,7 @@ mod tests {
             grid: Rect::new(0.0, bar.h, bar.w, 400.0),
             drag: vec![bar],
             sidebar: None,
+            corner: Rect::new(bar.x + bar.w, bar.y, 0.0, bar.h),
         }
     }
 
@@ -2025,6 +2110,7 @@ mod tests {
             grid: Rect::new(bar.x + bar.w, 0.0, 400.0, bar.h),
             drag: vec![],
             sidebar: None,
+            corner: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
         };
         layout_vertical(bar, H, reserve, count, reveal(&chrome, count, active, 0.0))
     }
@@ -2265,36 +2351,39 @@ mod tests {
         let tips = [None, Some("Working"), None];
         let center = |r: Rect| Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
         let t = l.tabs[1];
-        assert_eq!(tooltip_at(&l, &tips, center(t.title)), Some("Working"));
+        assert_eq!(
+            tooltip_at(&l, &tips, None, center(t.title)),
+            Some("Working")
+        );
         // 标题和那一格之间的缝、tab 左边的内边距也是 tab 的其余部分。
         let mid = t.tab.y + t.tab.h / 2.0;
         assert_eq!(
-            tooltip_at(&l, &tips, Some((t.slot.x - 1.0, mid))),
+            tooltip_at(&l, &tips, None, Some((t.slot.x - 1.0, mid))),
             Some("Working")
         );
         assert_eq!(
-            tooltip_at(&l, &tips, Some((t.tab.x + 1.0, mid))),
+            tooltip_at(&l, &tips, None, Some((t.tab.x + 1.0, mid))),
             Some("Working")
         );
         assert_eq!(
-            tooltip_at(&l, &tips, center(t.slot)),
+            tooltip_at(&l, &tips, None, center(t.slot)),
             Some(CLOSE_TAB_TOOLTIP)
         );
         assert_eq!(
-            tooltip_at(&l, &tips, center(t.status_icon())),
+            tooltip_at(&l, &tips, None, center(t.status_icon())),
             Some(CLOSE_TAB_TOOLTIP)
         );
         // 没状态的 tab：标题上没有，那一格上照样是 ×。指针不在窗口里：没有。
-        assert_eq!(tooltip_at(&l, &tips, center(l.tabs[0].title)), None);
+        assert_eq!(tooltip_at(&l, &tips, None, center(l.tabs[0].title)), None);
         assert_eq!(
-            tooltip_at(&l, &tips, center(l.tabs[0].slot)),
+            tooltip_at(&l, &tips, None, center(l.tabs[0].slot)),
             Some(CLOSE_TAB_TOOLTIP)
         );
-        assert_eq!(tooltip_at(&l, &tips, None), None);
+        assert_eq!(tooltip_at(&l, &tips, None, None), None);
         // 那个 tab 关掉了：剩下的两个都没有状态，同一个指针位置不再有状态的 tooltip。
         let after_close = layout(2, 900.0, 0);
         assert_eq!(
-            tooltip_at(&after_close, &[None, None], center(t.title)),
+            tooltip_at(&after_close, &[None, None], None, center(t.title)),
             None
         );
         // tab 很多、切到最后一个，整排左移：按新位置算。
@@ -2303,8 +2392,8 @@ mod tests {
         tips[29] = Some("Done");
         let scrolled = layout(30, 900.0, 29);
         let title = center(scrolled.tabs[29].title);
-        assert_eq!(tooltip_at(&scrolled, &tips, title), Some("Done"));
-        assert_eq!(tooltip_at(&many, &tips, title), None);
+        assert_eq!(tooltip_at(&scrolled, &tips, None, title), Some("Done"));
+        assert_eq!(tooltip_at(&many, &tips, None, title), None);
     }
 
     /// 右边那一格整格都是 ×（指针一到 tab 上那一格就画 ×），四个角上也是；格子外面一点、标题
@@ -2372,7 +2461,7 @@ mod tests {
         let slot = scrolled.tabs[0].slot;
         assert!(slot.x + slot.w < start);
         assert_eq!(
-            tooltip_at(&scrolled, &tips, Some((slot.x + 1.0, slot.y + 1.0))),
+            tooltip_at(&scrolled, &tips, None, Some((slot.x + 1.0, slot.y + 1.0))),
             None
         );
     }
@@ -2406,6 +2495,7 @@ mod tests {
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
+            corner_items: 0,
         })
     }
 
@@ -2989,6 +3079,7 @@ mod tests {
                 sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
                 sidebar_collapsed: collapsed,
                 min_grid_width: 0.0,
+                corner_items: 0,
             })
         };
         let mut cases = vec![(
@@ -3595,6 +3686,7 @@ mod tests {
             sidebar_width: crate::chrome::MIN_SIDEBAR,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
+            corner_items: 0,
         });
         let rows = [Header(0), Tab(0), Tab(1)];
         let l = layout_for_rows(&c, Some(&rows), &[], 2, 0.0);
@@ -5079,6 +5171,7 @@ mod tests {
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
             sidebar_collapsed: collapsed,
             min_grid_width: 300.0,
+            corner_items: 0,
         })
     }
 
@@ -5182,7 +5275,7 @@ mod tests {
                     assert!(!c.in_drag(cx, cy), "{what}: not in the drag region");
                     assert_eq!(overlap(l.group, LIGHTS), 0.0, "{what}");
                     assert_eq!(
-                        tooltip_at(&l, &[], Some((cx, cy))),
+                        tooltip_at(&l, &[], None, Some((cx, cy))),
                         Some(GROUP_TABS_TOOLTIP),
                         "{what}"
                     );
@@ -5254,7 +5347,7 @@ mod tests {
             let (cx, cy) = (l.group.x + l.group.w / 2.0, l.group.y + l.group.h / 2.0);
             assert_eq!(hit(&l, cx, cy), Some(Hit::GroupMenu), "{what}");
             assert_eq!(
-                tooltip_at(&l, &[], Some((cx, cy))),
+                tooltip_at(&l, &[], None, Some((cx, cy))),
                 Some(GROUP_TABS_TOOLTIP),
                 "{what}"
             );
@@ -5335,15 +5428,15 @@ mod tests {
         let open = layout_for(&side_chrome(TabPlacement::Left, 1000.0, false), 2, 0.0);
         let shut = layout_for(&side_chrome(TabPlacement::Left, 1000.0, true), 2, 0.0);
         assert_eq!(
-            tooltip_at(&open, &[], Some(center(open.toggle))),
+            tooltip_at(&open, &[], None, Some(center(open.toggle))),
             Some(HIDE_SIDEBAR_TOOLTIP)
         );
         assert_eq!(
-            tooltip_at(&shut, &[], Some(center(shut.toggle))),
+            tooltip_at(&shut, &[], None, Some(center(shut.toggle))),
             Some(SHOW_SIDEBAR_TOOLTIP)
         );
-        assert_eq!(tooltip_at(&open, &[], Some(center(open.plus))), None);
-        assert_eq!(tooltip_at(&open, &[], None), None);
+        assert_eq!(tooltip_at(&open, &[], None, Some(center(open.plus))), None);
+        assert_eq!(tooltip_at(&open, &[], None, None), None);
     }
 
     /// 离屏画侧栏的四种状态，逐项看像素：展开时侧栏有底色、分隔线、开关和加号；折叠后侧栏
@@ -5439,6 +5532,7 @@ mod tests {
                 sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
                 sidebar_collapsed: collapsed,
                 min_grid_width: 0.0,
+                corner_items: 0,
             })
         };
         for placement in [TabPlacement::Left, TabPlacement::Right] {
@@ -5603,6 +5697,314 @@ mod tests {
                     "{what}"
                 );
             }
+        }
+    }
+
+    /// 角落里有重启按钮的布局（`chrome::layout`，1000×640，红绿灯在 9..69，侧栏 220）。
+    fn corner_chrome(placement: TabPlacement, collapsed: bool) -> Chrome {
+        crate::chrome::layout(&crate::chrome::ChromeInput {
+            width: 1000.0,
+            height: 640.0,
+            placement,
+            titlebar_height: H,
+            fullscreen: false,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: 220.0,
+            sidebar_collapsed: collapsed,
+            min_grid_width: 0.0,
+            corner_items: 1,
+        })
+    }
+
+    /// tab 在上方：tab、加号和露出区在角落左边结束，tab 多到要平移、平移到底也一样；底色和底边的
+    /// 线还是整条。重启按钮在角落里靠右，点它是 Corner(Restart)；角落里按钮以外的地方是拖动区。
+    /// 没有角落时 tab 一直排到加号贴着窗口右边。
+    #[test]
+    fn top_tabs_end_before_the_corner() {
+        let c = corner_chrome(TabPlacement::Top, false);
+        assert_eq!(c.corner, Rect::new(962.0, 0.0, 38.0, H));
+        for count in [1, 3, 40] {
+            let l = layout_for(&c, count, f32::MAX);
+            assert_eq!((l.bar, l.corner), (c.tab_strip, c.corner), "{count}");
+            assert_eq!(l.border, Rect::new(0.0, H - 1.0, 1000.0, 1.0), "{count}");
+            assert!(l.plus.w > 0.0, "{count}");
+            for r in [l.area, l.plus, l.tabs[count - 1].tab] {
+                assert!(r.x + r.w <= c.corner.x, "{count}: {r:?}");
+            }
+            assert_eq!(
+                l.restart,
+                Rect::new(964.0, 4.0, BUTTON_W, BUTTON_H),
+                "{count}"
+            );
+            let (x, y) = center(l.restart);
+            assert_eq!(hit(&l, x, y), Some(Hit::Corner(CornerItem::Restart)));
+            assert_eq!(hit(&l, l.restart.x + l.restart.w + 2.0, y), None);
+            assert_eq!(hit(&l, l.corner.x + 0.5, y), None);
+            assert_eq!(hit(&l, x, 1.0), None);
+        }
+        let full = layout_for(
+            &top_chrome(Rect::new(0.0, 0.0, 1000.0, H), 77.0),
+            40,
+            f32::MAX,
+        );
+        assert_eq!(full.plus.x + full.plus.w, 1000.0);
+        assert_eq!(full.restart.w, 0.0);
+        assert_eq!(hit(&full, 980.0, 16.0), Some(Hit::Plus));
+    }
+
+    /// 窗口窄到角落左边放不下加号时加号先藏（还有 ⌘T），重启按钮还在。
+    #[test]
+    fn the_plus_hides_before_the_corner() {
+        let c = crate::chrome::layout(&crate::chrome::ChromeInput {
+            width: 77.0 + 38.0 + 20.0,
+            ..crate::chrome::ChromeInput {
+                corner_items: 1,
+                ..corner_input(TabPlacement::Top)
+            }
+        });
+        let l = layout_for(&c, 2, 0.0);
+        assert_eq!(l.plus.w, 0.0);
+        assert_eq!(l.restart.w, BUTTON_W);
+        assert!(l.area.x + l.area.w <= c.corner.x);
+    }
+
+    fn corner_input(placement: TabPlacement) -> crate::chrome::ChromeInput {
+        crate::chrome::ChromeInput {
+            width: 1000.0,
+            height: 640.0,
+            placement,
+            titlebar_height: H,
+            fullscreen: false,
+            buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
+            sidebar_width: 220.0,
+            sidebar_collapsed: false,
+            min_grid_width: 0.0,
+            corner_items: 1,
+        }
+    }
+
+    /// 侧栏：tab 列表在 footer 上面结束，平移到底时最后一个 tab 贴着 footer 的上沿；底色、分隔线
+    /// 还是整条侧栏。重启按钮在 footer 里靠右，footer 的其余地方点了什么也不是（不拖窗口：footer
+    /// 不在拖动区里）。侧栏折叠时没有按钮。
+    #[test]
+    fn sidebar_rows_end_above_the_footer() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let c = corner_chrome(placement, false);
+            let f = c.corner;
+            assert_eq!((f.y, f.h), (612.0, 28.0), "{placement:?}");
+            let l = layout_for(&c, 40, f32::MAX);
+            assert_eq!((l.bar, l.corner), (c.tab_strip, f), "{placement:?}");
+            assert_eq!(l.border.h, 640.0, "{placement:?}");
+            assert_eq!(l.area.y + l.area.h, f.y, "{placement:?}");
+            let last = l.tabs[39].tab;
+            assert_eq!(last.y + last.h, f.y, "{placement:?}");
+            let shown = layout_for(&c, 40, reveal(&c, 40, 39, 0.0)).tabs[39].tab;
+            assert_eq!(shown.y + shown.h, f.y, "{placement:?}");
+            assert_eq!(
+                l.restart,
+                Rect::new(
+                    f.x + f.w - BUTTON_INSET - BUTTON_W,
+                    f.y + 2.0,
+                    BUTTON_W,
+                    BUTTON_H
+                ),
+                "{placement:?}"
+            );
+            let (x, y) = center(l.restart);
+            assert_eq!(hit(&l, x, y), Some(Hit::Corner(CornerItem::Restart)));
+            assert_eq!(hit(&l, f.x + 20.0, y), None, "{placement:?}");
+            let shut = layout_for(&corner_chrome(placement, true), 3, 0.0);
+            assert_eq!(shut.restart.w, 0.0, "{placement:?}");
+        }
+    }
+
+    /// 侧栏滑进滑出的中途，重启按钮跟着 footer 一起平移。
+    #[test]
+    fn the_restart_button_slides_with_the_footer() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let (open, shut) = (
+                corner_chrome(placement, false),
+                corner_chrome(placement, true),
+            );
+            let at = layout_for(&open, 3, 0.0).restart;
+            for shown in [0.25, 0.5, 0.75] {
+                let c = crate::chrome::sliding(&shut, &open, &shut, shown, 2.0);
+                let r = layout_for(&c, 3, 0.0).restart;
+                assert_eq!(
+                    r.x - c.corner.x,
+                    at.x - open.corner.x,
+                    "{placement:?} {shown}"
+                );
+                assert_eq!((r.y, r.w), (at.y, at.w), "{placement:?} {shown}");
+            }
+        }
+    }
+
+    /// 重启按钮上的 tooltip 是调用方给的那句（按新版本算的），按钮以外的角落没有。
+    #[test]
+    fn the_restart_button_has_its_tooltip() {
+        for placement in [TabPlacement::Top, TabPlacement::Left] {
+            let l = layout_for(&corner_chrome(placement, false), 2, 0.0);
+            let tips = [None, None];
+            let at = Some(center(l.restart));
+            assert_eq!(tooltip_at(&l, &tips, Some("restart"), at), Some("restart"));
+            assert_eq!(tooltip_at(&l, &tips, None, at), None);
+            let beside = Some((l.restart.x - 3.0, center(l.restart).1));
+            assert_eq!(tooltip_at(&l, &tips, Some("restart"), beside), None);
+        }
+    }
+
+    /// 拖着 tab 在角落上松手：落到最近的一格（最后一格），和拖到头部里一样夹住；被拖的 tab 画在
+    /// 露出区里，不压到 footer 上。
+    #[test]
+    fn dropping_a_tab_on_the_corner_lands_on_the_nearest_slot() {
+        use crate::tabdrag::{Release, TabDrag};
+        let view = Rect::new(0.0, 0.0, 1000.0, 640.0);
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            let c = corner_chrome(placement, false);
+            let l = layout_for(&c, 5, 0.0);
+            let (x, y) = center(l.tabs[0].title);
+            let mut d = TabDrag::press(&l, 0, x, y);
+            let (cx, cy) = center(c.corner);
+            d.moved(cx, cy);
+            assert!(d.dragging(), "{placement:?}");
+            assert_eq!(d.drop_slot(&l), Some(4), "{placement:?}");
+            assert_eq!(
+                d.release(&l),
+                Release::Move { from: 0, to: 4 },
+                "{placement:?}"
+            );
+            let drawn = d.drawn(&l, view, std::time::Instant::now()).tab;
+            if placement == TabPlacement::Top {
+                assert!(drawn.x + drawn.w <= l.area.x + l.area.w + 0.01, "{drawn:?}");
+            } else {
+                assert!(
+                    (drawn.y + drawn.h - c.corner.y).abs() < 0.01,
+                    "{placement:?} {drawn:?}"
+                );
+            }
+        }
+    }
+
+    /// 画出来的重启按钮：平时是暗一点的文字色，悬停时是文字色加悬停底色；侧栏折叠时不画。
+    #[test]
+    fn the_restart_button_is_drawn_in_the_corner() {
+        crate::test_util::with_deadline(
+            "the_restart_button_is_drawn_in_the_corner_body",
+            crate::test_util::GPU_DEADLINE,
+            the_restart_button_is_drawn_in_the_corner_body,
+        );
+    }
+
+    fn the_restart_button_is_drawn_in_the_corner_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (1000.0_f32, 640.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let model = |hovered| TabBarModel {
+            tabs: vec![item("~"), item("make")],
+            active: 0,
+            hovered,
+            dragging: None,
+            morph: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: Vec::new(),
+        };
+        let mut draw = |l: &Layout, hovered| {
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model(hovered), l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            renderer.read_offscreen().unwrap()
+        };
+        // `r` 里各种颜色的像素数。
+        let count = |(pw, _, px): &(u32, u32, Vec<u8>), r: Rect, c: Rgba| {
+            let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+            let (rw, rh) = ((r.w * scale) as u32, (r.h * scale) as u32);
+            (0..rh)
+                .flat_map(|dy| (0..rw).map(move |dx| (dx, dy)))
+                .filter(|&(dx, dy)| {
+                    let i = (((y0 + dy) * pw + x0 + dx) * 4) as usize;
+                    Rgba::rgb(px[i], px[i + 1], px[i + 2]) == c
+                })
+                .count()
+        };
+        let hover = Some(Hit::Corner(CornerItem::Restart));
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            let l = layout_for(&corner_chrome(placement, false), 2, 0.0);
+            let icon = centered(l.restart, ICON, ICON);
+            let plain = draw(&l, None);
+            assert!(
+                count(&plain, icon, colors.text_dim) > 20,
+                "{placement:?}: no icon"
+            );
+            assert_eq!(count(&plain, icon, colors.text), 0, "{placement:?}");
+            assert_eq!(
+                count(&plain, l.restart, colors.tab_hover_bg),
+                0,
+                "{placement:?}"
+            );
+            let lit = draw(&l, hover);
+            assert!(
+                count(&lit, icon, colors.text) > 20,
+                "{placement:?}: hovered"
+            );
+            assert!(
+                count(&lit, l.restart, colors.tab_hover_bg) > 100,
+                "{placement:?}"
+            );
+            // 角落里按钮以外是栏的底色，tab 不画进来。
+            // 横排是按钮左边的间距；侧栏避开靠网格那一边的分隔线。
+            let x = l.corner.x
+                + if placement == TabPlacement::Top {
+                    0.0
+                } else {
+                    4.0
+                };
+            let gap = Rect::new(x, l.corner.y + 1.0, 2.0, l.corner.h - 2.0);
+            let bg = count(&plain, gap, colors.tab_bar_bg);
+            assert_eq!(
+                bg,
+                (gap.w * gap.h * scale * scale) as usize,
+                "{placement:?}"
+            );
+        }
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            let l = layout_for(&corner_chrome(placement, true), 2, 0.0);
+            assert_eq!(l.restart.w, 0.0);
         }
     }
 }
