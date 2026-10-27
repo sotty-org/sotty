@@ -101,7 +101,7 @@ fn state(view: u64, revision: u64) -> State {
         lines: vec![vec![]],
     }
 }
-fn outbox() -> (Responses, mpsc::Receiver<Response>) {
+fn outbox() -> (Responses, mpsc::Receiver<Reliable>) {
     let (tx, rx) = mpsc::channel(MAX_PENDING);
     let (close, _) = watch::channel(false);
     (
@@ -117,7 +117,8 @@ fn outbox() -> (Responses, mpsc::Receiver<Response>) {
 }
 #[test]
 fn pending_state_is_latest_only_and_reliable_overflow_closes() {
-    let (out, _rx) = outbox();
+    let (out, mut rx) = outbox();
+    out.send(Response::Watching { id: 1, view: 1 }).unwrap();
     for revision in 0..1000 {
         out.replace_latest(state(1, revision)).unwrap();
     }
@@ -125,6 +126,7 @@ fn pending_state_is_latest_only_and_reliable_overflow_closes() {
     assert_eq!(out.0.latest.lock().unwrap().states[&1].revision, 999);
     out.remove_view(1);
     assert!(out.0.latest.lock().unwrap().states.is_empty());
+    drop(rx.try_recv().unwrap());
     for id in 0..MAX_PENDING {
         out.send(Response::Ack {
             id: id as u64,
@@ -182,6 +184,8 @@ fn writes_have_a_deadline_and_partial_frames_do_not_count_as_complete() {
 #[test]
 fn latest_state_rotates_views_instead_of_starving_higher_ids() {
     let mut latest = Latest::default();
+    latest.register(1).unwrap().store(true, Ordering::Release);
+    latest.register(2).unwrap().store(true, Ordering::Release);
     latest.states.insert(1, state(1, 1));
     latest.states.insert(2, state(2, 1));
     assert_eq!(latest.pop().unwrap().view, 1);
@@ -253,4 +257,69 @@ fn disconnected_peers_still_count_until_host_releases_their_outboxes() {
     drop(client);
     gone.recv_timeout(Duration::from_secs(5)).unwrap();
     drop(next);
+}
+
+#[test]
+fn state_never_overtakes_watching_behind_more_than_eight_responses() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (out, rx) = outbox();
+        for id in 0..9 {
+            out.send(Response::Ack {
+                id,
+                status: wire::AckStatus::Ok,
+                written: 0,
+            })
+            .unwrap();
+        }
+        out.send(Response::Watching { id: 9, view: 1 }).unwrap();
+        out.replace_latest(state(1, 1)).unwrap();
+        let (writer, mut reader) = tokio::io::duplex(4096);
+        let task = tokio::spawn(write_responses(writer, rx, out));
+        for expected in 0..11 {
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_frame(&mut reader, wire::MAX_FRAME),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let response: Response = serde_json::from_slice(&bytes).unwrap();
+            match expected {
+                0..=8 => assert!(matches!(response, Response::Ack { id, .. } if id == expected)),
+                9 => assert!(matches!(response, Response::Watching { view: 1, .. })),
+                _ => assert!(matches!(response, Response::State(State { view: 1, .. }))),
+            }
+        }
+        task.abort();
+    });
+}
+
+#[test]
+fn empty_queue_race_keeps_state_blocked_until_watching_has_been_written() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (out, mut rx) = outbox();
+        // writer刚确认可靠队列为空，producer随后一次投递Watching和state。
+        assert!(rx.try_recv().is_err());
+        out.send(Response::Watching { id: 1, view: 1 }).unwrap();
+        out.replace_latest(state(1, 1)).unwrap();
+        assert!(out.0.latest.lock().unwrap().pop().is_none());
+        let watching = rx.try_recv().unwrap();
+        let (mut writer, _reader) = tokio::io::duplex(4096);
+        send_reliable(&mut writer, watching).await.unwrap();
+        assert_eq!(out.0.latest.lock().unwrap().pop().unwrap().view, 1);
+        // remove不允许迟到的Watching完成回调重新激活view。
+        out.send(Response::Watching { id: 2, view: 2 }).unwrap();
+        let watching = rx.try_recv().unwrap();
+        out.remove_view(2);
+        send_reliable(&mut writer, watching).await.unwrap();
+        assert_eq!(out.replace_latest(state(2, 1)), Err(SendError::Closed));
+    });
 }

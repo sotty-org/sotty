@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,28 +79,47 @@ impl std::error::Error for SendError {}
 #[derive(Default)]
 struct Latest {
     states: BTreeMap<u64, State>,
+    views: BTreeMap<u64, Arc<AtomicBool>>,
     after: Option<u64>,
 }
 impl Latest {
+    fn register(&mut self, view: u64) -> Result<Arc<AtomicBool>, SendError> {
+        if !self.views.contains_key(&view) && self.views.len() >= MAX_VIEWS {
+            return Err(SendError::Full);
+        }
+        Ok(self
+            .views
+            .entry(view)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone())
+    }
     fn pop(&mut self) -> Option<State> {
+        let eligible = || {
+            self.states.keys().copied().filter(|id| {
+                self.views
+                    .get(id)
+                    .is_some_and(|ready| ready.load(Ordering::Acquire))
+            })
+        };
         let next = self
             .after
-            .and_then(|last| {
-                self.states
-                    .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
-                    .next()
-                    .map(|(&id, _)| id)
-            })
-            .or_else(|| self.states.first_key_value().map(|(&id, _)| id))?;
+            .and_then(|last| eligible().find(|&id| id > last))
+            .or_else(|| eligible().next())?;
         self.after = Some(next);
         self.states.remove(&next)
     }
 }
 
+struct Reliable {
+    response: Response,
+    // Watching整帧写完才解除对应state的屏障；与队列优先级无关。
+    ready: Option<Arc<AtomicBool>>,
+}
+
 struct Outbox {
     // 主线程尚未处理断连/旧请求时仍占连接额度，连接抖动不能绕过总内存上限。
     _slot: Option<OwnedSemaphorePermit>,
-    reliable: mpsc::Sender<Response>,
+    reliable: mpsc::Sender<Reliable>,
     latest: Mutex<Latest>,
     notify: Notify,
     close: watch::Sender<bool>,
@@ -116,13 +136,33 @@ impl Responses {
         if let Response::State(state) = response {
             return self.replace_latest(state);
         }
-        self.0.reliable.try_send(response).map_err(|e| {
-            self.close();
-            match e {
-                mpsc::error::TrySendError::Full(_) => SendError::Full,
-                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+        let ready = if let Response::Watching { view, .. } = &response {
+            let result = self
+                .0
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register(*view);
+            match result {
+                Ok(ready) => Some(ready),
+                Err(error) => {
+                    self.close();
+                    return Err(error);
+                }
             }
-        })
+        } else {
+            None
+        };
+        self.0
+            .reliable
+            .try_send(Reliable { response, ready })
+            .map_err(|e| {
+                self.close();
+                match e {
+                    mpsc::error::TrySendError::Full(_) => SendError::Full,
+                    mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+                }
+            })
     }
     pub fn replace_latest(&self, state: State) -> Result<(), SendError> {
         if *self.0.close.borrow() {
@@ -136,10 +176,8 @@ impl Responses {
             return Err(SendError::TooLarge);
         }
         let mut latest = self.0.latest.lock().unwrap_or_else(|e| e.into_inner());
-        if !latest.states.contains_key(&state.view) && latest.states.len() >= MAX_VIEWS {
-            drop(latest);
-            self.close();
-            return Err(SendError::Full);
+        if !latest.views.contains_key(&state.view) {
+            return Err(SendError::Closed);
         }
         latest.states.insert(state.view, state);
         drop(latest);
@@ -148,12 +186,9 @@ impl Responses {
     }
     /// 取消未开始发送的状态；已开始的一帧仍须完整发送，客户端用关闭的view过滤。
     pub fn remove_view(&self, view: u64) {
-        self.0
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .states
-            .remove(&view);
+        let mut latest = self.0.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest.states.remove(&view);
+        latest.views.remove(&view);
     }
     pub fn close(&self) {
         self.0.close.send_replace(true);
@@ -422,7 +457,7 @@ fn valid_request(request: &Request) -> bool {
 
 async fn write_responses(
     mut writer: impl AsyncWrite + Unpin,
-    mut reliable: mpsc::Receiver<Response>,
+    mut reliable: mpsc::Receiver<Reliable>,
     responses: Responses,
 ) {
     loop {
@@ -431,7 +466,7 @@ async fn write_responses(
             let Ok(response) = reliable.try_recv() else {
                 break;
             };
-            if send_frame(&mut writer, &response).await.is_err() {
+            if send_reliable(&mut writer, response).await.is_err() {
                 return;
             }
         }
@@ -453,11 +488,22 @@ async fn write_responses(
         tokio::select! {
             response = reliable.recv() => {
                 let Some(response) = response else { return; };
-                if send_frame(&mut writer, &response).await.is_err() { return; }
+                if send_reliable(&mut writer, response).await.is_err() { return; }
             },
             _ = responses.0.notify.notified() => {},
         }
     }
+}
+
+async fn send_reliable(
+    writer: &mut (impl AsyncWrite + Unpin),
+    reliable: Reliable,
+) -> io::Result<()> {
+    send_frame(writer, &reliable.response).await?;
+    if let Some(ready) = reliable.ready {
+        ready.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 pub(crate) async fn read_frame(
