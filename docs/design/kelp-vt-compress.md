@@ -1,6 +1,6 @@
 # kelp-vt：scrollback 压缩
 
-> 2026-10-26 · R3（kelp-vt 部分）、R4（kelp-core 接口和 kelp-term 的调度，§8）、R5（测量，§9）。appcore 发 `PtyMsg::Activity` 的部分和把默认上限改成 50 MiB 另做。
+> 2026-10-26 · R3（kelp-vt 部分）、R4（kelp-core 接口和 kelp-term 的调度，§8）、R5（测量，§9）。默认上限 50 MiB 在 appcore 的 `setup::term_config`。appcore 发 `PtyMsg::Activity` 的部分另做。
 > 标注：【事实】读过代码或测过；【推断】没验证；【待验证】要等测量。
 
 ## 1. 做什么
@@ -173,4 +173,5 @@ appcore 的部分（另做）：`refresh_snapshot` 写完快照、放锁以后�
 ## 10. 还没做
 
 - appcore：`refresh_snapshot` 里发 `PtyMsg::Activity`（§8）。在这之前，空闲的 shell 里翻完历史，解开的页一直常驻，要等下一次有输出才重新计时。
-- 把默认上限改成 50 MiB（appcore `setup.rs`）。
+- 改列数的峰值：全部常驻时 reflow 写完以前旧页没有全部释放，400×120 时 footprint 到上限的 2 倍多（§9）。用户 2026-10-27 同意先把默认改成 50 MiB，降峰值另开一支：reflow 边写边释放旧页。
+- 翻历史时解页太慢：rgb 这种每格一种颜色的内容，一步最多 6.5 ms（§9），120 Hz 下会掉帧。现在不修。
