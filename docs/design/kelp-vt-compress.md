@@ -1,6 +1,6 @@
 # kelp-vt：scrollback 压缩
 
-> 2026-10-26 · R3（kelp-vt 部分）。调度（kelp-core 接口、kelp-term 的 PTY 线程、appcore 的 Activity）在 R4，测量和把默认上限改成 50 MiB 在 R5。
+> 2026-10-26 · R3（kelp-vt 部分）、R4（kelp-core 接口和 kelp-term 的调度，§8）。appcore 发 `PtyMsg::Activity` 的部分另做，测量和把默认上限改成 50 MiB 在 R5。
 > 标注：【事实】读过代码或测过；【推断】没验证；【待验证】要等测量。
 
 ## 1. 做什么
@@ -81,7 +81,7 @@
 - 主屏页列表的计数：换页、修剪、清 scrollback、resize、解开页；
 - 视口移动的次数。
 
-只改活动区格子的输出不算。不然 agent 的 TUI 一直在原地重画，永远等不到空闲。宿主（R4）看到计数变了，就把空闲计时重新开始。
+只改活动区格子的输出不算。不然 agent 的 TUI 一直在原地重画，永远等不到空闲。宿主（§8）看到计数变了，就把空闲计时重新开始。
 
 ## 7. 测试
 
@@ -106,7 +106,33 @@
   - `compress_step` 算活动；选区两端的页不保留；选词前不解开；解开页不计数；压着的页里的链接不放弃。
 - 没做成变异：修剪时把压着的页解开再放回池子。结果一样，只是慢，测不出来。
 
-## 8. 还没做
+## 8. 调度（R4）
 
-- R4：kelp-core 的 `compress_step` / `compression_activity` 接口，kelp-term PTY 线程空闲 250 ms 以后一步压一页，appcore 的 `PtyMsg::Activity`。
+接口在 kelp-core 的 `TerminalCore` 上，两个都有默认实现，不压 scrollback 的内核（联调用的 alacritty 后端、测试里的假内核）不用改：
+- `compression_activity() -> u64`：§6 的活动计数，默认一直是 0；
+- `compress_step() -> CompressStep`：压一页。`Pending` 是压了一页、可能还有，`Complete` 是没有能压的了，`Unsupported` 是默认实现。
+
+kelp-term 的 PTY 线程（`io.rs` 的 `Compress`）调用它们：
+- **什么时候开始**：活动计数停住 250 ms（`COMPRESS_IDLE`）以后。计数在两个地方看到：
+  - 本线程解析完输出、持着锁取应答和事件时顺便读一次，变了就重新计时；
+  - 主线程那边的变化（resize、滚动、选区、写快照时解开了页）由 `PtyMsg::Resize` 和新加的 `PtyMsg::Activity` 告诉本线程，收到就重新计时。到期压的时候记下当时的计数，所以主线程的变化只等一轮，不会因为本线程后来才读到又多等一轮。
+- **怎么压**：到期以后一次持锁压一页。压了还有（`Pending`）就隔 1 ms 压下一页，中间让读 PTY 和主线程的消息先走；`Complete` 或 `Unsupported` 以后不再醒，等计数再变。
+- **不等锁**：用 `FairMutex::try_lock`（新加的）。主线程拿着锁或者在排队就不压，过 250 ms 再试，本线程照样读写 PTY。
+- **先读**：这一轮有 PTY 可读时不压。读的时候计数变了就重新计时；没变（全屏程序在原地重画）就下一轮再压，所以持续重画的 TUI 也能压。这一条没有测试：测试分不出"这一轮可读"。
+- poll 的超时取 DEC 2026 这类定时器和压缩到期时间里早的那个。
+
+appcore 的部分（另做）：`refresh_snapshot` 写完快照、放锁以后读 `compression_activity()`，和上次发过的不一样就发 `PtyMsg::Activity`。
+
+测试：
+- kelp-term `io.rs` 的单元测试：计数没变不往后推、没拿到锁 250 ms 后再试、`Pending` 隔 1 ms、`Complete`/`Unsupported` 以后不醒、压的时候记下计数；
+- kelp-term `tests/pty_compress.rs`，真的子进程，假内核装进 `Box<dyn TerminalCore>`：
+  - 输出每 50 ms 一行时不压；停了以后压到 `Complete`，之后不再醒；每次压的时候离上一次解析至少 250 ms；
+  - 测试拿着锁过了到期时间：PTY 线程照样把输入写给子进程，放锁以后再压；
+  - 计数不变时不压；`Activity`、`Resize` 以后过 250 ms 压；
+- `FairMutex::try_lock` 碰到有人占着 lease 时拿不到；
+- kelp-vt 经过 `TerminalCore` 报 `Pending` 直到 `Complete`，最后剩两页常驻。
+
+## 9. 还没做
+
+- appcore：`refresh_snapshot` 里发 `PtyMsg::Activity`（§8）。
 - R5：压缩前后的 footprint（50 MiB 写满、resize、再压回去，±3 MiB），每页压缩和解开的耗时，把默认上限改成 50 MiB。

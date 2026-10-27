@@ -205,7 +205,8 @@
   - 不开默认窗口，不接 AppKit 的窗口恢复（`restoreWindow` 来了也丢掉），窗口全按交接的内容建；
   - 不 `bind_instance`（IPC 的 socket 从旧进程接过来，§4.1），不 sweep 别的实例的目录，直到交接成功或者放弃；
   - 交接放弃（§5）时直接退出，不开窗口。
-- 起之前验新包（D6）：同一个 bundle id；`SecStaticCodeCheckValidity` 通过；旧进程是证书签的，新包要满足"同一个团队的证书"（取旧进程签名里的 team id 拼 requirement）；旧进程是 ad-hoc 签的（开发构建），新包也只要求 ad-hoc 有效。理由：交过去的是所有 shell、屏幕内容和 IPC 的 token，不能交给路径上随便换进来的程序。验签在停读之前做，不算进停顿。【推断】深度验签可能要几十到几百 ms，要量。
+- 起之前验新包（D6）：同一个 bundle id；`SecStaticCodeCheckValidity` 通过；旧进程是证书签的，新包要满足"同一个团队的证书"（取旧进程签名里的 team id 拼 requirement）；旧进程是 ad-hoc 签的（开发构建），新包也只要求 ad-hoc 有效。理由：交过去的是所有 shell、屏幕内容和 IPC 的 token，不能交给路径上随便换进来的程序。验签在停读之前做，不算进停顿。深度验签（嵌套代码、严格模式、不许指向包外的符号链接）对真包要 57–68 ms【实测，复查员，5 次，缓存热】；kelp-e2 量的 /Applications 里 18 MB 的包 29–55 ms、82 MB 的 Debug 包 125–205 ms【实测，各 6 次】。
+- 验签和 `openApplication` 之间路径上的包还可能被换掉。新进程连上来以后（§3.3），旧进程按 `LOCAL_PEERPID` 用 `SecCodeCopyGuestWithAttributes` 取它正在跑的代码，用同一条 requirement 再验一次，不过就放弃交接。和接 socket 的那一段一起做。
 - 新进程也可以反过来查旧进程：用 socket 的 `LOCAL_PEERPID` 核对是参数里的 pid，再按它的 audit token 查签名。【推断】主要防有人用假的交接参数起 Kelp、往窗口里塞假内容，危害小，第一版只核对 pid。
 
 ### 3.3 socket 路径
@@ -237,7 +238,10 @@
 ### 3.5 窗口、tab、pane 的布局
 
 - 布局复用 S2：会话描述里嵌一份原样的 S2 JSON（`crates/kelp-appcore/src/restore.rs`，`"kelp_session": 1`），每个窗口一份，管 tab 顺序、活动 tab、分屏和比例、焦点、放大、用户改的标题、项目根、收起的组。新进程用 S2 的解析（显式栈还原 pane 树）和 `session/restore.rs` 里建 tab 的那段，区别只在叶子：S2 是在存下的目录里开新 shell，交接是按 pane_id 找到对应的 master 和状态，`Pane::adopt`。S2 里"编号被占了就换新的""目录不在了退回 home"这两条在交接里用不上：新进程是空的，pane 也不重开。
-- 窗口的几何由 Swift 交：每个窗口一份 Swift 自己编的描述，Rust 当不透明的字节放进会话描述，原样交回新进程的 Swift。内容：frame（屏幕坐标）、在哪块屏幕、全屏、最小化、zoom、前后顺序、哪个是 key 窗口。S2 里这些由 AppKit 存，交接不经过 AppKit（§3.2 新进程不接 AppKit 的恢复）。
+- 窗口的几何由 Swift 交：每个窗口一份 Swift 自己编的描述（`macos/KelpShell/HandoffGeometry.swift`），Rust 当不透明的字节放进会话描述，原样交回新进程的 Swift。S2 里这些由 AppKit 存，交接不经过 AppKit（§3.2 新进程不接 AppKit 的恢复）。
+  - 现在编进去的：frame（屏幕坐标）；全屏或 zoom 之前的 frame（新进程先摆到这里再进全屏、zoom，退出时回到原来的大小）；全屏；zoom；最小化；哪个是 key 窗口。
+  - 还没编进去的：在哪块屏幕、窗口的前后顺序。以后在版本 1 里加成可选字段，旧的读法忽略不认识的键。
+  - 新进程摆窗口时，窗口顶上的拖动区（标题栏或 tab 条那么高）要在某块屏幕的可见区域（不含菜单栏、Dock）里露出至少 40 pt 宽、1 pt 高，用户才拖得回来；达不到（外接屏拔了，或者只剩菜单栏、Dock 后面的一条）就挪到主屏可见区域的正中，放不下就缩小。宽或高超过 100000 pt 的描述当作认不出来。
 - 【待验证】窗口在别的 Space 上：公开的 API 没法把窗口放到指定的 Space，新窗口可能都出现在当前 Space。要手动核对，核对结果写进 §9。
 - 两个实例的 bundle id 一样。【待验证】AppKit 存窗口恢复数据时两个实例会不会互相覆盖；旧进程不走正常退出（§3.6），它的恢复数据会不会留下来，下次冷启动时多恢复出一份。新进程交接成功以后马上给每个窗口 `invalidateRestorableState()`，让存下的是新进程的。
 

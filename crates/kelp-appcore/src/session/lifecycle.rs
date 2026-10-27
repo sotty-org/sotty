@@ -65,8 +65,15 @@ impl Session {
             );
         }
         let titlebar = TitlebarMetrics::default();
-        let chrome_input =
-            chrome_input(&titlebar, scale, &renderer, &self.config.window, ws.sidebar);
+        let corner = self.corner_items();
+        let chrome_input = chrome_input(
+            &titlebar,
+            scale,
+            &renderer,
+            &self.config.window,
+            ws.sidebar,
+            corner,
+        );
         let chrome = chrome::layout(&chrome_input);
         let grid = renderer.grid_size_for(chrome.grid);
         let tab_ui = UiList::new(renderer.text_measurer());

@@ -990,6 +990,55 @@ fn reordering_scrolls_near_the_ends_too() {
     assert_eq!(super::ws(&h.app).edge_scroll, None);
 }
 
+/// 按着 tab、指针在栏的一端正在自动滚时，按下被丢掉（双击的第二下改名、窗口失焦）：自动滚动一起
+/// 停下，不再要帧。tab 被拖到最左边那一格附近：前面还有 tab，往前滚。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_dropped_tab_press_stops_the_edge_scroll() {
+    for how in ["double click", "focus lost"] {
+        let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+        let tabs: Vec<TabId> = (0..12)
+            .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab)
+            .collect();
+        h.app.focus_changed(WIN, true);
+        h.app.set_double_click_interval(Duration::from_secs(60));
+        // 滚到最后，再选露出来的第一个 tab：它贴着露出区的左边，前面还有 tab。
+        h.app.tab_select(WIN, tabs[11]);
+        h.app.sync_tab_scroll(WIN);
+        let l = strip(&h.app, WIN);
+        let lo = l.area.x;
+        let j = l
+            .tabs
+            .iter()
+            .position(|t| t.tab.x + t.tab.w > lo + 1.0)
+            .unwrap();
+        assert!(j > 0, "{how}");
+        h.app.tab_select(WIN, tabs[j]);
+        h.app.sync_tab_scroll(WIN);
+        let l = strip(&h.app, WIN);
+        assert!((l.tabs[j].tab.x - lo).abs() < 0.5, "{how}: {:?}", l.tabs[j]);
+        let y = center(l.tabs[j].tab).1;
+        let left = Some(kelp_core::MouseButton::Left);
+        h.app.pointer_moved(WIN, px(lo + 12.0, y));
+        h.app.mouse_button(WIN, left, true, None);
+        h.app
+            .pointer_moved(WIN, px(lo + 12.0 - crate::tabdrag::THRESHOLD - 2.0, y));
+        assert!(ws(&h.app).edge_scroll.is_some(), "{how}: near the start");
+        // 松开没送到。
+        match how {
+            "double click" => {
+                h.app.mouse_button(WIN, left, true, None);
+                assert_eq!(ws(&h.app).renaming_tab(), Some(tabs[j]), "{how}");
+            }
+            _ => h.app.focus_changed(WIN, false),
+        }
+        assert_eq!(ws(&h.app).edge_scroll, None, "{how}");
+        take_frames(&h.app);
+        h.app.tick_edge_scroll(WIN);
+        assert_eq!(take_frames(&h.app), [] as [WindowId; 0], "{how}");
+    }
+}
+
 /// 拖出去收起时其他 tab 滑过去：滑的时候每一帧都要下一帧；滑完画一次终点，之后不再要帧（空闲时
 /// 不醒）。减弱动态效果时不滑。
 #[test]

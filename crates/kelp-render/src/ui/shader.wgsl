@@ -54,6 +54,7 @@ const IMAGE: u32 = 15u;
 const SHADOW: u32 = 16u;
 const FOLDER: u32 = 17u;
 const SPEAKER: u32 = 18u;
+const RESTART: u32 = 19u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -260,6 +261,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (kind == FOLDER) {
         let g = m / 6.0;
         return premul(in.color, cov(sd_folder(q / g + vec2<f32>(6.0)) * g - sw * 0.5));
+    }
+    if (kind == RESTART) {
+        // 顺时针的圆箭头（y 向下）：从正右方经下方、左方绕到正上方，缺口在右上；箭头在顶端，
+        // 朝右。圆弧超过半圈，拆成两段
+        let g = m / 6.0;
+        let u = q / g + vec2<f32>(6.0);
+        let c = vec2<f32>(6.0, 6.0);
+        let r = 4.3;
+        let a1 = radians(135.0);
+        let mid = vec2<f32>(cos(a1), sin(a1));
+        var d = min(sd_arc(u, c, r, vec2<f32>(1.0, 0.0), mid), sd_arc(u, c, r, mid, vec2<f32>(0.0, -1.0)));
+        let tip = vec2<f32>(7.3, 1.7);
+        d = min(d, min(sd_segment(u, tip, tip + vec2<f32>(-1.6, -1.5)), sd_segment(u, tip, tip + vec2<f32>(-1.6, 1.5))));
+        return premul(in.color, cov(d * g - sw * 0.5));
     }
     if (kind == SPEAKER) {
         // 实心的喇叭描半个线宽的边，和声波线一样粗；声波是喇叭口外面 ±46° 的一段圆弧

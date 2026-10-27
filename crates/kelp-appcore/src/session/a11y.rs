@@ -51,6 +51,9 @@ impl A11yChrome {
                 if let Some(value) = item.value() {
                     o.insert("value".into(), value.into());
                 }
+                if let Some(help) = item.help() {
+                    o.insert("help".into(), help.into());
+                }
                 serde_json::Value::Object(o)
             })
             .collect();
@@ -93,6 +96,12 @@ pub enum A11yItem {
         rect: Rect,
         by: GroupBy,
     },
+    /// 角落里的重启按钮。
+    Restart {
+        rect: Rect,
+        /// 和 tooltip 一样（[`UpdateInfo::tooltip`]）。
+        help: String,
+    },
 }
 
 // 组的 label 只给字节数：组名可能是项目的文件夹名。A11yChrome 的 Debug 经过这里，也不带原文。
@@ -130,6 +139,11 @@ impl std::fmt::Debug for A11yItem {
                 .field("rect", rect)
                 .field("by", by)
                 .finish(),
+            A11yItem::Restart { rect, help } => f
+                .debug_struct("Restart")
+                .field("rect", rect)
+                .field("help", help)
+                .finish(),
         }
     }
 }
@@ -140,6 +154,7 @@ impl A11yItem {
     pub const NEW_TAB: u8 = 2;
     pub const SIDEBAR_TOGGLE: u8 = 3;
     pub const GROUP_MENU: u8 = 4;
+    pub const RESTART: u8 = 5;
 
     pub fn kind(&self) -> u8 {
         match self {
@@ -148,6 +163,7 @@ impl A11yItem {
             A11yItem::NewTab { .. } => Self::NEW_TAB,
             A11yItem::SidebarToggle { .. } => Self::SIDEBAR_TOGGLE,
             A11yItem::GroupMenu { .. } => Self::GROUP_MENU,
+            A11yItem::Restart { .. } => Self::RESTART,
         }
     }
 
@@ -166,7 +182,8 @@ impl A11yItem {
             | A11yItem::Group { rect, .. }
             | A11yItem::NewTab { rect }
             | A11yItem::SidebarToggle { rect, .. }
-            | A11yItem::GroupMenu { rect, .. } => *rect,
+            | A11yItem::GroupMenu { rect, .. }
+            | A11yItem::Restart { rect, .. } => *rect,
         }
     }
 
@@ -182,6 +199,15 @@ impl A11yItem {
             } => Some("Show Sidebar"),
             A11yItem::SidebarToggle { .. } => Some("Hide Sidebar"),
             A11yItem::GroupMenu { .. } => Some(tabbar::GROUP_TABS_TOOLTIP),
+            A11yItem::Restart { .. } => Some("Restart Kelp"),
+        }
+    }
+
+    /// VoiceOver 停一会儿以后读的说明（sentence-style）：重启按钮和它的 tooltip 一样。
+    pub fn help(&self) -> Option<&str> {
+        match self {
+            A11yItem::Restart { help, .. } => Some(help),
+            _ => None,
         }
     }
 
@@ -374,6 +400,13 @@ impl Session {
             }
         }
         items.append(&mut buttons);
+        // 角落排在最后：上方布局时它在最右，footer 在侧栏最下面，和画的顺序一致。
+        if let Some(update) = self.update.as_ref().filter(|_| shown(layout.restart)) {
+            items.push(A11yItem::Restart {
+                rect: layout.restart,
+                help: update.tooltip(),
+            });
+        }
         Some(A11yChrome {
             vertical,
             bar: Some(layout.bar),
@@ -436,6 +469,10 @@ impl Session {
             }
             (A11yItem::GroupMenu { .. }, A11yAction::Press | A11yAction::ShowMenu) => {
                 self.open_group_menu(win);
+                true
+            }
+            (A11yItem::Restart { .. }, A11yAction::Press) => {
+                self.restart_requested(win);
                 true
             }
             (
