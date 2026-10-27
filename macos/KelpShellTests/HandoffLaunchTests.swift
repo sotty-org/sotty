@@ -211,10 +211,18 @@ final class HandoffLaunchTests: XCTestCase {
         XCTAssertTrue(got.isEmpty, "nothing is reported before openApplication calls back")
     }
 
+    /// 随便一个正在跑、有 pid 的 app，当成"起来了的 app"：NSRunningApplication 没法自己建，xctest 进程
+    /// 自己的 current 不是 app，没有 pid。一个都没有（没有图形界面的环境）时跳过。
+    private func someRunningApp() throws -> NSRunningApplication {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.processIdentifier > 0 }) else {
+            throw XCTSkip("no running application to stand in for the new instance")
+        }
+        return app
+    }
+
     /// 起来了报新进程的 pid。回调从别的线程来，报告在主线程上。
     func testALaunchedInstanceReportsItsPid() throws {
-        let dock = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first)
-        XCTAssertGreaterThan(dock.processIdentifier, 0)
+        let app = try someRunningApp()
         let (launcher, opened) = launcher()
         let got = reports { report in
             launcher.launch(socket: "s", nonce: "n", pid: 1) { result in
@@ -222,17 +230,14 @@ final class HandoffLaunchTests: XCTestCase {
                 report(result)
             }
             let done = opened()[0].done
-            // 拿 Dock 当成"起来了的 app"：NSRunningApplication 没法自己建，xctest 进程自己的 current
-            // 不是 app，没有 pid。
-            DispatchQueue.global().async { done(dock, nil) }
+            DispatchQueue.global().async { done(app, nil) }
         }
-        XCTAssertEqual(got, [.success(dock.processIdentifier)])
+        XCTAssertEqual(got, [.success(app.processIdentifier)])
     }
 
     /// 报了错就算没起来，带着 app 也一样（不该有）。
     func testAnOpenErrorReportsFailed() throws {
-        let dock = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first)
-        for app in [nil, dock] {
+        for app in [nil, try someRunningApp()] {
             let (launcher, opened) = launcher()
             let got = reports { report in
                 launcher.launch(socket: "s", nonce: "n", pid: 1, report: report)

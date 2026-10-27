@@ -446,6 +446,23 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 拖它的宽度经 kelp_window_mouse_* 由 Rust 处理（appcore 的 sidebar_drag），不经过这里。
     func windowDidEndLiveResize(_ notification: Notification) { liveResize(false) }
 
+    /// 全屏或 zoom 之前的 frame，交接时交给新进程（HandoffGeometry.restoreFrame），退出全屏、取消 zoom
+    /// 以后窗口回到这么大。进全屏、zoom 之前记；已经 zoom 了再进全屏时留着 zoom 之前的。
+    private(set) var normalFrame: CGRect?
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if !Self.isZoomed(window) { normalFrame = window.frame }
+    }
+
+    /// zoom 和取消 zoom 都走这里（标题栏双击、绿色按钮、菜单），这时 frame 还没变。
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+        if !Self.isZoomed(window) { normalFrame = window.frame }
+        return true
+    }
+
+    /// 交接时这个窗口的几何。
+    var handoffGeometry: HandoffGeometry { HandoffGeometry(window: window, normalFrame: normalFrame) }
+
     /// 进去以后才推：标题栏几何（系统标题栏盖住的高度、红绿灯挪走了）要等全屏以后才对。
     func windowDidEnterFullScreen(_ notification: Notification) { pushGeometry() }
     func windowDidExitFullScreen(_ notification: Notification) { pushGeometry() }
@@ -694,6 +711,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
 
     /// 在全屏里。测试换掉：不显示的窗口进不了全屏。
     static var isFullScreen: (NSWindow) -> Bool = { $0.styleMask.contains(.fullScreen) }
+    /// zoom 了。测试换掉：isZoomed 要和屏幕比，不显示的窗口说不准。
+    static var isZoomed: (NSWindow) -> Bool = { $0.isZoomed }
 
     /// 读系统设置（defaults 的全局域）。测试换成字典：不读用户真的设置。
     static var titlebarDefault: (String) -> Any? = { UserDefaults.standard.object(forKey: $0) }
