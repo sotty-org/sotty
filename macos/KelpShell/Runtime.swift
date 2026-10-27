@@ -19,11 +19,15 @@ final class Runtime {
     /// [window] restore，建 app 时读一次（kelp.h：以后改配置下次启动才生效）。
     private(set) var restoreMode = RestoreMode.system
     /// pushSystemState 调过了。恢复窗口可能在 applicationDidFinishLaunching 之前，那时先推。
-    private var systemStatePushed = false
+    private(set) var systemStatePushed = false
     /// 设置窗口（⌘, 的 OPEN_SETTINGS_WINDOW），第一次打开时建。
     private(set) lazy var settings = SettingsWindowController(runtime: self)
     /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
     var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
+    /// QUIT_RELAUNCH 来过：applicationWillTerminate 把窗口写进文件、再起新包（Relaunch.swift）。
+    private(set) var relaunchRequested = false
+    /// 普通重启以后建回来的窗口怎么显示（Relaunch.show）。测试换成记录的闭包：自动测试不显示窗口。
+    var showRelaunched: @MainActor ([(window: NSWindow, geometry: HandoffGeometry?)]) -> Void = Relaunch.show
     var replyToTerminate: @MainActor (Bool) -> Void = {
         NSApp.reply(toApplicationShouldTerminate: $0)
     }
@@ -325,6 +329,10 @@ final class Runtime {
         case KELP_EFFECT_QUIT:
             // 不在派发途中退出：applicationWillTerminate 里的 kelp_app_free 不能在派发循环里调。
             // 这时 kelp_app_should_terminate 返回 NOW，不会再问。
+            Self.nextTurn(terminate)
+        case KELP_EFFECT_QUIT_RELAUNCH:
+            // 和 QUIT 一样已经问过了，下一轮退出；退出的最后再起新包。
+            relaunchRequested = true
             Self.nextTurn(terminate)
         case KELP_EFFECT_REPLY_TERMINATE:
             // 答复 applicationShouldTerminate 返回的 later。ok 时 AppKit 接着调
