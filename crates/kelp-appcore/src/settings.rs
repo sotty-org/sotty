@@ -133,6 +133,14 @@ impl SettingsWindow {
 
     /// 给界面的 JSON。
     pub fn view(&self) -> Value {
+        self.view_with_effective_shortcuts(None)
+    }
+
+    /// 运行中的 Settings 必须显示 Session 已采用的绑定，不能展示无效配置的默认回退值。
+    pub fn view_with_effective_shortcuts(
+        &self,
+        effective: Option<(&crate::shortcuts::Snapshot, u64)>,
+    ) -> Value {
         let file = self.read();
         let (config, problems, problem) = match file {
             Ok(checked) => (checked.config, checked.problems, None),
@@ -142,13 +150,20 @@ impl SettingsWindow {
             config: &config,
             problems: &problems,
         };
+        let shortcut_problems = problems
+            .iter()
+            .filter(|p| p.key == "shortcuts")
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shortcut_notice = (!shortcut_problems.is_empty()).then_some(shortcut_problems);
         json!({
             "problem": problem,
-            "notice": self.notice,
+            "notice": self.notice.as_ref().or(shortcut_notice.as_ref()),
             "pages": [
                 self.general(&page),
                 self.appearance(&page),
-                controls(&page),
+                controls(&page, effective.map(|(s, _)| s)),
                 // Import 页的内容在 `import` 里，这里只给侧栏的名字。
                 { "id": "import", "title": "Import", "sections": [] },
             ],
@@ -639,7 +654,7 @@ fn theme_view(entry: &ThemeEntry) -> Value {
 
 /// Controls 页：最上面是鼠标选区的设置，下面是菜单栏上的命令和快捷键，按菜单分节，只列有快捷键
 /// 的。v1 的快捷键写死，只读。
-fn controls(page: &Page) -> Value {
+fn controls(page: &Page, effective: Option<&crate::shortcuts::Snapshot>) -> Value {
     let bar = commands::menu_bar();
     // 子菜单里的（Edit > Find）照样列，排在子菜单所在的位置。
     fn rows(items: &[MenuItemSpec]) -> Vec<Value> {
@@ -673,6 +688,30 @@ fn controls(page: &Page) -> Value {
         section(&bar.app_name, app),
     ];
     sections.extend(bar.menus.iter().map(|m| section(&m.title, rows(&m.items))));
+    if let Some(snapshot) = effective {
+        // 保留 Selection 表单，其余行来自有效快照，包含备用组合和未绑定命令。
+        sections.truncate(1);
+        sections.push(section(
+            "Shortcuts",
+            commands::COMMANDS
+                .iter()
+                .filter(|c| !matches!(c.action, commands::Action::TextEdit(_)))
+                .map(|c| {
+                    let bindings = snapshot.bindings(c.id).unwrap_or_default();
+                    let label = if bindings.is_empty() {
+                        "Unassigned".to_owned()
+                    } else {
+                        bindings
+                            .iter()
+                            .map(|s| s.display())
+                            .collect::<Vec<_>>()
+                            .join("  /  ")
+                    };
+                    json!({ "kind": "shortcut", "title": c.title, "value": label })
+                })
+                .collect(),
+        ));
+    }
     json!({ "id": "controls", "title": "Controls", "sections": sections })
 }
 
@@ -712,6 +751,25 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn shortcuts_view_keeps_effective_bindings_when_file_conflicts() {
+        let home = Home::new(Some("[shortcuts]\nnew_tab=['cmd+d']"));
+        let loaded = config::parse("[shortcuts]\nnew_tab=['ctrl+t','cmd+ctrl+t']");
+        let effective = crate::shortcuts::Snapshot::compile(loaded.config.shortcuts, true).unwrap();
+        let view = home
+            .window()
+            .view_with_effective_shortcuts(Some((&effective, 4)));
+        assert!(
+            view["notice"]
+                .as_str()
+                .unwrap()
+                .contains("already assigned")
+        );
+        let rows = view["pages"][2]["sections"][1]["items"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["title"] == "New Tab").unwrap();
+        assert_eq!(row["value"], "⌃T  /  ⌃⌘T");
+    }
 
     /// 临时的家目录，`~/.config/kelp/` 已经建好，config.toml 可选。
     struct Home {

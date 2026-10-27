@@ -137,6 +137,43 @@ impl Stroke {
         parts.join("+")
     }
 
+    /// 设置页的可读标注；配置持久化使用 text。
+    pub fn display(&self) -> String {
+        let mut out = String::new();
+        for (flag, symbol) in [
+            (M::CTRL, "⌃"),
+            (M::ALT, "⌥"),
+            (M::SHIFT, "⇧"),
+            (M::SUPER, "⌘"),
+        ] {
+            if self.mods.contains(flag) {
+                out.push_str(symbol);
+            }
+        }
+        let key = match self.key {
+            Key::Char(' ') => "Space".into(),
+            Key::Char(c) => c.to_ascii_uppercase().to_string(),
+            Key::Named(N::Enter) => "↩".into(),
+            Key::Named(N::Tab) => "⇥".into(),
+            Key::Named(N::Escape) => "⎋".into(),
+            Key::Named(N::Backspace) => "⌫".into(),
+            Key::Named(N::Delete) => "⌦".into(),
+            Key::Named(N::Home) => "↖".into(),
+            Key::Named(N::End) => "↘".into(),
+            Key::Named(N::PageUp) => "⇞".into(),
+            Key::Named(N::PageDown) => "⇟".into(),
+            Key::Named(N::ArrowUp) => "↑".into(),
+            Key::Named(N::ArrowDown) => "↓".into(),
+            Key::Named(N::ArrowLeft) => "←".into(),
+            Key::Named(N::ArrowRight) => "→".into(),
+            Key::Named(N::F(n)) => format!("F{n}"),
+            Key::Named(N::Insert) => "Insert".into(),
+            _ => "Unknown".into(),
+        };
+        out.push_str(&key);
+        out
+    }
+
     pub fn key_equivalent(&self) -> Option<KeyEquivalent> {
         if !self.mods.contains(M::SUPER) {
             return None;

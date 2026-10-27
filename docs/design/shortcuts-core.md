@@ -1,8 +1,8 @@
 # 快捷键：绑定核心与接入契约
 
-状态：2026-10-27，用户已同意设计方向；本阶段实现纯 Rust 核心，运行时接入尚未完成。
+状态：2026-10-27，阶段一核心已完成；阶段二已接入配置和运行时，见 [运行时记录](shortcuts-runtime.md)。下文保留阶段一契约与验证范围，后续实现状态以运行时记录为准。
 
-界面提案见 [Settings 设计稿](shortcuts-settings.html)。本阶段没有把 `[shortcuts]` 加进应用配置解析器，现有 app 仍使用默认绑定；不能将下面的配置示例当成已经可用的用户功能。
+界面提案见 [Settings 设计稿](shortcuts-settings.html)。阶段一没有接入 `[shortcuts]`；阶段二已开放配置文件改键，原生编辑控件尚未实现。
 
 ## 1. 已实现的核心
 
@@ -43,7 +43,7 @@ split_right = []
 
 这里只检测 Kelp 内部已知占用，不声称能列出系统设置、输入法、第三方应用注册的全局快捷键。Swift 接入时仍需处理原生文本编辑的 responder 优先级，保证设置页和文本框中的 Copy / Paste / Select All 不被终端改键影响。
 
-Restart 暂不接受覆盖：当前 MenuBarSpec.restart 只携带 ID，FFI 固定输出空快捷键；下一阶段需一起升级 Rust 描述与 FFI JSON 投影后再开放。
+阶段一暂不接受 Restart 覆盖；阶段二已升级 MenuBarSpec.restart 与 FFI JSON 投影，开放该命令。
 
 菜单显示该命令第一个能安装为 Command key equivalent 的组合；无 Command 的组合仅走终端分发。多个组合不是多个菜单项。其他 Command 组合必须由终端视图路由补上，否则它们在输入法之前的行为会与主组合不同。
 

@@ -169,6 +169,21 @@ fn same_as(item: Item) -> Option<Action> {
     }
 }
 
+/// 右键菜单编号独立于菜单栏，先映射到 Action 再查有效快捷键。
+pub fn apply_shortcuts(items: &mut [MenuItemSpec], snapshot: &crate::shortcuts::Snapshot) {
+    for entry in items {
+        match entry {
+            MenuItemSpec::Command { id, shortcut, .. } => {
+                *shortcut = item(*id)
+                    .and_then(same_as)
+                    .and_then(|action| snapshot.mac_shortcut(action));
+            }
+            MenuItemSpec::Submenu { items, .. } => apply_shortcuts(items, snapshot),
+            _ => {}
+        }
+    }
+}
+
 fn entry(item: Item, vertical: bool) -> MenuItemSpec {
     MenuItemSpec::Command {
         id: id(item),

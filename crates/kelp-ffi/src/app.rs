@@ -213,34 +213,45 @@ impl App {
 
     /// `kelp_config_open`：重新读配置、探测导入来源，旧的状态丢掉。返回整窗状态的 JSON。
     pub fn config_open(&self) -> String {
+        self.call((), Session::refresh_configuration);
         let window = SettingsWindow::current(self.config_path.clone());
-        let view = window.view().to_string();
         *self.settings.borrow_mut() = Some(window);
-        view
+        self.settings_view().unwrap_or_else(|| "{}".into())
     }
 
-    /// `kelp_config_event`：要刷新时返回新的整窗状态。"Open Settings File" 交给 Session，效果在
-    /// 返回前派发。事件的原文不进日志：里面可能有路径。
+    fn settings_view(&self) -> Option<String> {
+        self.with_session(None, |session| {
+            self.settings.borrow().as_ref().map(|window| {
+                window
+                    .view_with_effective_shortcuts(Some((
+                        session.shortcuts(),
+                        session.shortcuts_revision(),
+                    )))
+                    .to_string()
+            })
+        })
+    }
+
+    /// 先释放 Settings 的借用再同步配置；刷新效果可安全地重入读取最新状态。
     pub fn config_event(&self, json: &str) -> Option<String> {
         let effect = {
             let mut settings = self.settings.borrow_mut();
             let Some(window) = settings.as_mut() else {
-                debug!("kelp_config_event before kelp_config_open; ignored");
                 return None;
             };
-            match window.handle(json, std::time::SystemTime::now()) {
-                settings::Effect::Update => return Some(window.view().to_string()),
-                effect => effect,
-            }
+            window.handle(json, std::time::SystemTime::now())
         };
         match effect {
+            settings::Effect::Update => {
+                self.call((), Session::refresh_configuration);
+                self.settings_view()
+            }
             settings::Effect::OpenSettingsFile => {
                 self.call((), Session::open_settings_file);
+                None
             }
-            settings::Effect::Ignore => debug!("kelp_config_event: unknown event; ignored"),
-            settings::Effect::Update => {}
+            settings::Effect::Ignore => None,
         }
-        None
     }
 
     /// `kelp_config_close`：窗口关了。
@@ -813,6 +824,7 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
             (abi::EFFECT_SETTINGS_FAILED, string(Some(reason.as_bytes())))
         }
         AppEffect::OpenSettingsWindow => (abi::EFFECT_OPEN_SETTINGS_WINDOW, none()),
+        AppEffect::ShortcutsChanged => (abi::EFFECT_SHORTCUTS_CHANGED, none()),
         AppEffect::ReplyTerminate(ok) => {
             let mut d = none();
             d.ok = *ok;
@@ -1263,6 +1275,48 @@ mod tests {
             ..Args::default()
         };
         App::new(test_fns(), &args)
+    }
+
+    #[test]
+    fn shortcuts_settings_refresh_uses_the_same_live_snapshot_as_menus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[shortcuts]\nnew_tab=['ctrl+t']").unwrap();
+        let app = test_app(dir.path());
+        let view: serde_json::Value = serde_json::from_str(&app.config_open()).unwrap();
+        let new_tab = |view: &serde_json::Value| {
+            view["pages"][2]["sections"][1]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["title"] == "New Tab")
+                .unwrap()["value"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(new_tab(&view), "⌃T");
+        std::fs::write(&path, "[shortcuts]\nnew_tab=['ctrl+cmd+t']").unwrap();
+        let view: serde_json::Value =
+            serde_json::from_str(&app.config_event(r#"{"action":"refresh"}"#).unwrap()).unwrap();
+        assert_eq!(new_tab(&view), "⌃⌘T");
+        assert!(app.with_session(false, |s| {
+            s.shortcuts()
+                .mac_shortcut(kelp_appcore::commands::Action::NewTab)
+                .unwrap()
+                .control
+        }));
+        std::fs::write(&path, "[shortcuts]\nnew_tab=['cmd+d']").unwrap();
+        let view: serde_json::Value =
+            serde_json::from_str(&app.config_event(r#"{"action":"refresh"}"#).unwrap()).unwrap();
+        assert_eq!(new_tab(&view), "⌃⌘T");
+        assert!(
+            view["notice"]
+                .as_str()
+                .unwrap()
+                .contains("already assigned")
+        );
+        app.shutdown();
     }
 
     /// 同步回调（剪贴板）在借着 Session 时调用，Swift 在里面调回 kelp_* 就借不到：debug 构建

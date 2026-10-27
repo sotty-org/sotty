@@ -370,10 +370,24 @@ fn appkit_private_characters_cannot_alias_named_keys() {
 }
 
 #[test]
-fn restart_is_rejected_until_menu_contract_carries_its_shortcut() {
-    assert!(
-        snapshot("")
-            .edit(set("restart", &["cmd+ctrl+r"]), false)
-            .is_err()
-    );
+fn restart_menu_carries_its_effective_shortcut() {
+    let snapshot = snapshot("")
+        .edit(set("restart", &["cmd+ctrl+r"]), false)
+        .unwrap();
+    assert_eq!(snapshot.menu_bar().restart.1.unwrap().key, "r");
+}
+
+#[test]
+fn shortcuts_context_menu_uses_its_own_ids() {
+    let snapshot = snapshot("")
+        .edit(set("new_tab", &["cmd+ctrl+t"]), false)
+        .unwrap();
+    let mut items = crate::context_menu::tab_menu(crate::chrome::TabPlacement::Top);
+    crate::context_menu::apply_shortcuts(&mut items, &snapshot);
+    let MenuItemSpec::Command { shortcut, .. } = &items[0] else {
+        panic!("New Tab first")
+    };
+    let shortcut = shortcut.as_ref().unwrap();
+    assert_eq!(shortcut.key, "t");
+    assert!(shortcut.control);
 }

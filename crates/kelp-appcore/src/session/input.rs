@@ -219,6 +219,31 @@ impl Session {
         }
     }
 
+    /// 原生终端 view 的 Command 组合优先路由。匹配和执行同一快照，未命中绝不写 PTY。
+    pub fn perform_key_equivalent(
+        &mut self,
+        win: WindowId,
+        input: KeyInput,
+        composing: bool,
+    ) -> bool {
+        if !self.is_window(win)
+            || !input.mods.contains(kelp_core::Modifiers::SUPER)
+            || input.event.state == KeyState::Release
+            || input.modifier_only
+        {
+            return false;
+        }
+        let Some(action) = self.shortcuts.lookup(input.event.logical, input.mods) else {
+            return false;
+        };
+        if composing && matches!(action, Action::TextEdit(_)) {
+            return false;
+        }
+        self.set_modifiers(input.mods);
+        self.key(win, input);
+        true
+    }
+
     pub(super) fn handle_key(&mut self, win: WindowId, input: KeyInput) {
         // 松开：只有按下交给过内核的键才把松开交给它，并且交给当时收到按下的 pane。
         // 被快捷键或原生菜单吃掉的按下从没交给内核，它们的松开也就不会发出去（review #7）。
@@ -264,21 +289,32 @@ impl Session {
                 self.find_close(win);
                 return;
             }
-            if input.event.state == KeyState::Repeat && !ws.held_keys.holds(input.physical) {
+            if plain && input.event.state == KeyState::Repeat && !ws.held_keys.holds(input.physical)
+            {
                 return;
             }
         }
         // 修饰键用原样的，不用去掉右 Option 之后的。
-        let dispatch = commands::dispatch(
-            Platform::current(),
-            &input.event.logical,
-            input.mods,
-            input.event.state == KeyState::Repeat,
-            &WindowCommands {
-                session: self,
-                win: Some(win),
-            },
-        );
+        let state = WindowCommands {
+            session: self,
+            win: Some(win),
+        };
+        let dispatch = if cfg!(target_os = "macos") {
+            self.shortcuts.dispatch(
+                input.event.logical,
+                input.mods,
+                input.event.state == KeyState::Repeat,
+                &state,
+            )
+        } else {
+            commands::dispatch(
+                Platform::current(),
+                &input.event.logical,
+                input.mods,
+                input.event.state == KeyState::Repeat,
+                &state,
+            )
+        };
         match key_command(Platform::current(), dispatch, || self.clear_to_start(win)) {
             KeyCommand::Perform(action) => return self.perform(win, action),
             KeyCommand::Done => return,

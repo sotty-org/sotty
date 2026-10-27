@@ -26,6 +26,21 @@ pub enum ProblemKind {
     Conflict { stroke: Stroke, owner: String },
 }
 
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let command = crate::sanitize::clean(&self.command, 64);
+        match &self.kind {
+            ProblemKind::Invalid(reason) => write!(f, "{command}: {reason}"),
+            ProblemKind::Conflict { stroke, owner } => write!(
+                f,
+                "{command}: {} is already assigned to {}.",
+                stroke.text(),
+                crate::sanitize::clean(owner, 64)
+            ),
+        }
+    }
+}
+
 fn invalid(command: &str, message: impl Into<String>) -> Problem {
     Problem {
         command: command.to_owned(),
@@ -115,11 +130,6 @@ fn editable(id: &str) -> Result<usize, Problem> {
             id,
             "Use the macOS Text Editing setting for this command.",
         ));
-    }
-    // Restart 的现有 MenuBarSpec 只有命令 ID，没有可携带快捷键的字段。
-    // 跨层协议升级前不接受一个无法完整投影到菜单的覆盖。
-    if COMMANDS[index].action == Action::Restart {
-        return Err(invalid(id, "Restart shortcuts are not supported yet."));
     }
     Ok(index)
 }
@@ -244,6 +254,7 @@ impl Snapshot {
             self.update_items(&mut entry.items);
         }
         menu.quit.1 = self.mac_shortcut(Action::Quit);
+        menu.restart.1 = self.mac_shortcut(Action::Restart);
         menu
     }
 

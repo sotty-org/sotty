@@ -1,0 +1,54 @@
+# 快捷键运行时接入
+
+2026-10-27。阶段二实现记录；原生快捷键编辑控件留到下一阶段。本阶段通过配置文件改键，Controls 页只读显示有效组合。
+
+## 配置与生效
+
+```toml
+[shortcuts]
+new_tab = ["cmd+t", "ctrl+shift+t"]
+split_right = []
+restart = ["ctrl+cmd+r"]
+```
+
+未写出的命令继承默认值；空数组解绑；删除该命令的覆盖条目恢复默认。沿用原有空文件保护：如果删除后文件完全为空，会保留旧配置；恢复时保留空的 `[shortcuts]` 表或一行注释。按键语法与冲突规则见 [核心契约](shortcuts-core.md)。不支持多步序列或物理键位。没有 Command 的组合只在焦点终端的按键路径执行，不安装为原生菜单快捷键。本阶段备用 Command 组合也仅在焦点终端执行；Settings 等非终端窗口仍使用菜单上显示的主组合。原生编辑器阶段需明确展示或补齐这一作用范围。
+
+配置解析先恢复类型错误的普通设置，再一起校验 shortcuts 与 macOS Text Editing。快捷键语法、类型、未知命令或冲突导致整份映射失效：启动时使用默认映射与默认兼容编辑状态，重载时同时保留这两者的上一份有效值。无关的有效配置项仍可更新。
+
+Session 持有唯一有效快照与 revision，正常输入、Command 优先路径、菜单栏、右键菜单和运行中的 Settings 均读取它。更换映射时先更新 Session，再发 ShortcutsChanged；重复加载相同快照不重复通知。单个窗口不保存自己的绑定副本。
+
+## 跨层接口
+
+ABI 从 28 升为 29，数据结构布局不变，追加：
+
+- `KELP_EFFECT_SHORTCUTS_CHANGED = 48`：无数据。Swift 在效果回调中重读菜单 JSON，按命令 ID 原位更新快捷键，保留 Services 和系统窗口菜单。随后刷新已经打开的 Settings，不开新窗口、不改变焦点。
+- `kelp_window_perform_key_equivalent(win, key)`：终端 view 为 firstResponder 时，在 `performKeyEquivalent` 先尝试 Command press/repeat。未绑定返回 false，不发 PTY；命中返回 true，执行或按可用性/重复规则吞掉，前端不再把同一事件送到菜单或 keyDown。release、无 Command、修饰键单独事件拒绝。组字时兼容文字编辑映射交回输入法。
+- 菜单 JSON `native_edit_commands`：Copy/Paste/SelectAll 的命令身份。原生文本框的操作由身份决定，不能从可配置快捷键猜测。文本框的标准 Command+C/V/X/A 独立于终端自定义绑定。
+- 菜单 JSON `restart.shortcut` 现在可携带实际组合，Restart 开放配置覆盖。
+
+Settings 先释放窗口模型借用，再同步配置重载。刷新效果重入时可以读取最新快照；相同快照不再产生刷新效果，避免递归循环。文件中有快捷键错误时显示错误，快捷键行保留运行时实际使用的值。
+
+## 实现位置
+
+- `config.rs`：解析、整组回退、模板说明。
+- `session/config_apply.rs`、`session/input.rs`：快照切换、Command 优先与一般输入分发。
+- `context_menu.rs`：右键菜单有独立 ID，先映射 Action 再查快捷键。
+- `settings.rs`：有效快捷键和错误展示，含备用组合及 Unassigned。
+- `kelp-ffi`：ABI、菜单序列化、Settings 同步入口。
+- Swift `TerminalView` / `TerminalWindowController`：焦点判断与事件转发。
+- Swift `MenuBar` / `Runtime` / `SettingsWindowController`：原生编辑路由、原位菜单刷新及 Settings 更新。
+
+## 验证与人工验收
+
+自动验证使用纯函数、Session 假内核、离屏窗口及进程内 NSEvent，不注入系统事件，不显示真实窗口。验证结果待检查完成后填写，不能把静态复查当作通过。
+
+后续真窗口验收合成一批，不需要用户逐项配合开发：
+
+1. 保存配置，新组合和备用组合均触发一次；菜单与 Controls 页同步，无需重启。
+2. 解绑后旧组合交给终端；删除覆盖后恢复默认。
+3. 写入冲突/无效组合，显示错误并保留旧键；其他有效设置照常更新。
+4. 两个终端窗口使用同一映射；Settings 打开、关闭、重新聚焦不改变原生文本框复制粘贴。
+5. 中文组字、非美式键盘布局下验证主组合和备用组合；原生菜单中的 Shift 符号需实机确认。
+6. 在设置框和查找/重命名输入框中编辑，标准复制粘贴不触发被重绑到相同组合的终端命令。
+
+以上实际窗口和输入法行为仍待验证；本阶段不宣称全键盘布局兼容。
