@@ -60,3 +60,51 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 3. 转屏与键盘显示/隐藏，运行全屏终端程序检查尺寸；Mac显示控制设备，可鼠标或VoiceOver执行Take Back Control，手机旧输入立即失效。
 4. 切后台、断网、Mac停止共享，确认手机不继续输入；重新连接后须重新watch/acquire，不重放断线前输入。
 5. 在自建Tailscale两端重复连接与输入；记录网络往返延迟和手机输入到实际屏幕显示的延迟。loopback互通不能替代这一步。
+
+## v2 扩展：tab 结构与字体（2026-10-27）
+
+只加可选字段和一个新请求，`version` 仍是 2。旧客户端忽略不认识的字段；旧 Host 不发这些字段，客户端按缺省处理（没有 `tabs` 时按 `terminal.tab` 自行分组，没有 `fonts` 时不提供下载）。
+
+### catalog 新增
+
+`catalog` 响应（含 id=0 的推送）新增两个数组；内容变化参与现有的"变了才推送、最多每秒一次"判断。
+
+`tabs`：Mac 上所有终端窗口的 tab，每项：
+
+- `tab`：与 `terminals[].tab` 相同的 ID
+- `window`：窗口 ID（同一进程内稳定，整数）；`window_index`：窗口前后顺序，0 为最前
+- `index`：在该窗口 tab 列表里的位置，从 0 起
+- `active`：是否是该窗口当前的 tab
+- `title`：tab 标题（与 Mac tab 条显示的相同，已去掉 agent 状态字形）
+- `group`：Mac 侧栏当前分组，`{"key":"<不透明字符串>","title":"kelp"}`；该窗口没有开分组时为 null。key 只用于把同组的 tab 放在一起，不解析
+- `focused`：该 tab 里有焦点的 pane ID（可 null）
+- `status`：tab 汇总状态，取值 `working` / `blocked` / `done` / `done_seen` / `error` / `bell`，无状态为 null；规则与 Mac tab 条一致
+- `bypass`：前台 agent 是否以绕过权限确认的方式启动
+
+`terminals[]` 每项新增：
+
+- `rect`：`[x, y, w, h]`，该 pane 在所属 tab 布局里的归一化矩形（0–1，保留 4 位小数），按 pane 树顺序。tab 只有一个 pane 时为 `[0,0,1,1]`
+- `status`：该 pane 自己的状态，取值同上（不含 `bell`），无状态为 null
+
+`fonts`：Host 终端实际使用、手机可以下载的字体文件，最多 8 项。只列出终端渲染正在用的字体（主字体、自动探测到的 Nerd Font），不开放其他系统字体。每项：
+
+- `font`：文件内容的 SHA-256（64 位小写十六进制），同时作为下载 ID 和客户端缓存键
+- `family`、`style`：显示用名字
+- `roles`：数组，`primary`（终端主字体）和/或 `symbols`（提供私用区图标的 Nerd Font）
+- `bytes`：文件大小，上限 64 MiB；超过的不列出
+- `format`：`ttf` / `otf` / `ttc`
+
+哈希在 Host 后台线程计算并按路径加修改时间缓存；还没算完的字体先不列出，算完后随下一次 catalog 推送出现。
+
+### 新请求 `font`
+
+`{"type":"font","id":N,"font":"<sha256>","offset":<u64>}`，需已认证，不需要控制权。
+
+响应 `{"type":"font_chunk","id":N,"font":"<sha256>","offset":<u64>,"total":<u64>,"data":"<base64>"}`。每块原始数据最多 64 KiB，最后一块可以更短；`offset + 解码长度 == total` 表示结束。
+
+- `font` 必须是当前 catalog 列出的 ID，否则 `error`，code `unknown_font`。Host 只按自己的清单映射到文件路径，客户端给不出路径。
+- 每个连接同一时刻最多一个未完成的 `font` 请求；第二个返回 `error`，code `busy`。客户端收到一块再请求下一块，天然限速，单块写入最多让其他响应晚一块的时间。
+- 文件读取在终端锁外、主线程外完成。读取失败或文件在下载中被替换，返回 `error`，code `font_changed`；客户端以整体 SHA-256 校验为准，校验不过就丢弃。
+- `offset` 超出文件大小返回 `error`，code `bad_offset`。
+
+客户端只在用户确认后下载，缓存按 SHA-256 存，不再重复下载。
