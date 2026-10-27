@@ -891,10 +891,13 @@ where
         'write_many: while let Some(mut current) = state.take_current() {
             'write_one: loop {
                 let result = if let Some(operation) = &current.operation {
-                    operation.run(|| {
+                    operation.run(|deadline| {
                         if let Some(size) = current.resize {
                             // 权限锁 -> 内核锁；app 端不得在内核锁内获取权限锁。
                             let mut handler = self.handler.lock();
+                            if deadline.is_some_and(|at| Instant::now() >= at) {
+                                return Err(ErrorKind::TimedOut.into());
+                            }
                             handler.resize(size)?;
                             collect(&mut *handler, Instant::now(), state);
                             self.pty.on_resize(PtySize {

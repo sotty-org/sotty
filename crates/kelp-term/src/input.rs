@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 /// 已提交操作的状态；Written 只表示进入 PTY，不表示程序执行完成。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,10 +47,33 @@ impl std::error::Error for InputError {}
 
 struct State {
     generation: u64,
+    deadline: Option<Instant>,
+    expired: bool,
     bytes: usize,
     inputs: usize,
     resizes: usize,
     max_bytes: usize,
+}
+
+impl State {
+    fn expire(&mut self) {
+        if !self.expired
+            && self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("input generation exhausted");
+            self.expired = true;
+        }
+    }
+
+    fn allows(&mut self, generation: u64) -> bool {
+        self.expire();
+        !self.expired && self.generation == generation
+    }
 }
 
 /// 一个 pane 的输入权限。所有人类输入必须共用它，内核的协议应答不受它限制。
@@ -60,6 +84,8 @@ impl InputAuthority {
     pub fn new(max_pending_bytes: usize) -> Self {
         Self(Arc::new(Mutex::new(State {
             generation: 1,
+            deadline: None,
+            expired: false,
             bytes: 0,
             inputs: 0,
             resizes: 0,
@@ -75,6 +101,14 @@ impl InputAuthority {
             .max_bytes = max_pending_bytes;
     }
 
+    /// 远程租约的真实截止时间；本地为 None。未到期时可同代续期。
+    /// 到期一经观察就永久取消该代；延长 deadline 不复活它，重新授予必须先 revoke()。
+    pub fn set_deadline(&self, deadline: Option<Instant>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.expire();
+        state.deadline = deadline;
+    }
+
     pub fn permit(&self) -> InputPermit {
         self.make_permit(false)
     }
@@ -85,13 +119,11 @@ impl InputAuthority {
     }
 
     fn make_permit(&self, handoff: bool) -> InputPermit {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.expire();
         InputPermit {
             handoff,
-            generation: self
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .generation,
+            generation: state.generation,
             state: self.0.clone(),
         }
     }
@@ -105,6 +137,8 @@ impl InputAuthority {
             .generation
             .checked_add(1)
             .expect("input generation exhausted");
+        state.deadline = None;
+        state.expired = false;
     }
 }
 
@@ -117,12 +151,10 @@ pub struct InputPermit {
 
 impl InputPermit {
     pub(crate) fn current(&self) -> Self {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.expire();
         let mut current = self.clone();
-        current.generation = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation;
+        current.generation = state.generation;
         current
     }
 
@@ -132,7 +164,7 @@ impl InputPermit {
 
     pub(crate) fn reserve(&self, bytes: usize, resize: bool) -> Result<Operation, InputError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.generation {
+        if !state.allows(self.generation) {
             return Err(InputError::Revoked);
         }
         // 空输入也算一个操作，防止无字节消息把 channel 填满；尺寸有独立额度。
@@ -169,13 +201,13 @@ pub struct InputReceipt {
 
 impl InputReceipt {
     pub fn status(&self) -> InputStatus {
-        let state = self
+        let mut state = self
             .permit
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let status = *self.status.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.permit.generation {
+        if !state.allows(self.permit.generation) {
             canceled(status)
         } else {
             status
@@ -224,7 +256,7 @@ impl Operation {
         if !self.receipt.permit.handoff || self.resize {
             return;
         }
-        let state = self
+        let mut state = self
             .receipt
             .permit
             .state
@@ -235,7 +267,7 @@ impl Operation {
             .status
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.receipt.permit.generation {
+        if !state.allows(self.receipt.permit.generation) {
             *status = canceled(*status);
             return;
         }
@@ -258,16 +290,15 @@ impl Operation {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .generation
-            == self.receipt.permit.generation
+            .allows(self.receipt.permit.generation)
     }
 
     /// None 表示已撤销。回调必须是非阻塞写或尺寸更新，不得再获取权限锁。
     pub(crate) fn run(
         &self,
-        action: impl FnOnce() -> io::Result<usize>,
+        action: impl FnOnce(Option<Instant>) -> io::Result<usize>,
     ) -> Option<io::Result<usize>> {
-        let state = self
+        let mut state = self
             .receipt
             .permit
             .state
@@ -278,14 +309,25 @@ impl Operation {
             .status
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.receipt.permit.generation {
+        if !state.allows(self.receipt.permit.generation) {
             *status = canceled(*status);
             return None;
         }
         let InputStatus::Accepted { written } = *status else {
             return None;
         };
-        let result = action();
+        let result = action(state.deadline);
+        // resize 等内核锁以后需要重查传入的 deadline；超时返回 TimedOut，整项取消。
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        {
+            state.expire();
+            if state.expired {
+                *status = canceled(*status);
+                return None;
+            }
+        }
         match &result {
             Ok(n) => {
                 let total = written + n;
@@ -319,7 +361,7 @@ impl Drop for Operation {
             .status
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.receipt.permit.generation {
+        if !state.allows(self.receipt.permit.generation) {
             *status = canceled(*status);
         } else if let InputStatus::Accepted { written } = *status {
             *status = InputStatus::Failed { written };
@@ -345,12 +387,12 @@ mod tests {
         let second = permit.reserve(4, false).unwrap();
         let one = first.receipt();
         let two = second.receipt();
-        assert_eq!(first.run(|| Ok(2)).unwrap().unwrap(), 2);
+        assert_eq!(first.run(|_| Ok(2)).unwrap().unwrap(), 2);
         authority.revoke();
         assert_eq!(one.status(), InputStatus::Partial { written: 2 });
         assert_eq!(two.status(), InputStatus::Canceled);
-        assert!(first.run(|| panic!("old write")).is_none());
-        assert!(second.run(|| panic!("old write")).is_none());
+        assert!(first.run(|_| panic!("old write")).is_none());
+        assert!(second.run(|_| panic!("old write")).is_none());
         assert!(matches!(permit.reserve(1, false), Err(InputError::Revoked)));
         assert!(matches!(
             authority.permit().reserve(1, false),
@@ -359,7 +401,7 @@ mod tests {
         drop((first, second));
         let fresh = authority.permit().reserve(8, false).unwrap();
         let receipt = fresh.receipt();
-        fresh.run(|| Ok(8)).unwrap().unwrap();
+        fresh.run(|_| Ok(8)).unwrap().unwrap();
         drop(fresh);
         authority.revoke();
         assert_eq!(receipt.status(), InputStatus::Written { bytes: 8 });
@@ -385,10 +427,10 @@ mod tests {
         let authority = InputAuthority::new(8);
         let operation = authority.permit().reserve(8, false).unwrap();
         let receipt = operation.receipt();
-        operation.run(|| Ok(3)).unwrap().unwrap();
+        operation.run(|_| Ok(3)).unwrap().unwrap();
         assert!(
             operation
-                .run(|| Err(io::ErrorKind::WouldBlock.into()))
+                .run(|_| Err(io::ErrorKind::WouldBlock.into()))
                 .unwrap()
                 .is_err()
         );
@@ -406,7 +448,7 @@ mod tests {
         let (finish_tx, finish_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             operation
-                .run(|| {
+                .run(|_| {
                     entered_tx.send(()).unwrap();
                     finish_rx.recv().unwrap();
                     Ok(2)
@@ -421,7 +463,7 @@ mod tests {
         finish_tx.send(()).unwrap();
         let operation = worker.join().unwrap();
         authority.revoke();
-        assert!(operation.run(|| panic!("write after revoke")).is_none());
+        assert!(operation.run(|_| panic!("write after revoke")).is_none());
         assert_eq!(receipt.status(), InputStatus::Partial { written: 2 });
     }
 }
@@ -447,5 +489,71 @@ mod limit_tests {
         assert!(matches!(remote.reserve(1, false), Err(InputError::Full)));
         drop((old, another));
         assert!(remote.reserve(1024, false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn expired_inputs_are_canceled_at_write_and_cannot_be_revived_by_renewal() {
+        let authority = InputAuthority::new(32);
+        authority.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        let permit = authority.permit();
+        let partial = permit.reserve(8, false).unwrap();
+        partial.run(|_| Ok(2)).unwrap().unwrap();
+        let waiting = permit.reserve(8, false).unwrap();
+        let first = partial.receipt();
+        let second = waiting.receipt();
+        authority.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+        assert!(partial.run(|_| panic!("expired write")).is_none());
+        assert_eq!(first.status(), InputStatus::Partial { written: 2 });
+        assert_eq!(second.status(), InputStatus::Canceled);
+        assert!(!waiting.valid());
+        authority.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(waiting.run(|_| panic!("revived write")).is_none());
+        assert!(matches!(permit.reserve(1, false), Err(InputError::Revoked)));
+        assert!(matches!(
+            authority.permit().reserve(1, false),
+            Err(InputError::Revoked)
+        ));
+        authority.revoke(); // 新控制代际，本地 deadline 为 None。
+        let fresh = authority.local_permit().reserve(1, false).unwrap();
+        fresh.run(|_| Ok(1)).unwrap().unwrap();
+        assert_eq!(fresh.receipt().status(), InputStatus::Written { bytes: 1 });
+        assert_eq!(first.status(), InputStatus::Partial { written: 2 });
+    }
+
+    #[test]
+    fn renewal_before_expiry_keeps_the_same_generation() {
+        let authority = InputAuthority::new(8);
+        authority.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        let permit = authority.permit();
+        let operation = permit.reserve(8, false).unwrap();
+        authority.set_deadline(Some(Instant::now() + Duration::from_secs(120)));
+        assert!(permit.same_generation(&permit.current()));
+        operation.run(|_| Ok(8)).unwrap().unwrap();
+        authority.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+        assert_eq!(
+            operation.receipt().status(),
+            InputStatus::Written { bytes: 8 }
+        );
+    }
+
+    #[test]
+    fn an_expired_deadline_is_observed_even_if_renewal_is_the_first_caller() {
+        let authority = InputAuthority::new(8);
+        let permit = authority.permit();
+        let operation = permit.reserve(8, false).unwrap();
+        authority.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+        authority.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+        assert!(
+            operation
+                .run(|_| panic!("revived expired generation"))
+                .is_none()
+        );
+        assert_eq!(operation.receipt().status(), InputStatus::Canceled);
     }
 }

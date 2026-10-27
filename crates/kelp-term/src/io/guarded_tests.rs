@@ -266,3 +266,46 @@ fn explicit_wakeup_clears_revoked_full_resize_queue() {
     assert!(!state.needs_write());
     assert!(sender.guarded_resize(size(), &authority.permit()).is_ok());
 }
+
+#[test]
+fn expired_lease_blocks_actual_write_without_a_session_tick() {
+    let (mut io, sender) = harness();
+    let authority = InputAuthority::new(32);
+    authority.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+    let permit = authority.permit();
+    let input = sender.guarded_input(b"blocked".to_vec(), &permit).unwrap();
+    let resize = sender.guarded_resize(size(), &permit).unwrap();
+    let mut state = State::default();
+    io.drain_recv_channel(&mut state);
+    io.pty.allowance = 2;
+    io.pty_write(&mut state).unwrap();
+    authority.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+    // 没有 Session tick、revoke 或 drain；PTY 变可写时必须自行拒绝过期的输入和尺寸。
+    io.pty.allowance = 100;
+    io.pty_write(&mut state).unwrap();
+    assert_eq!(io.pty.written, b"bl");
+    assert!(io.pty.sizes.is_empty());
+    assert_eq!(input.status(), InputStatus::Partial { written: 2 });
+    assert_eq!(resize.status(), InputStatus::Canceled);
+}
+
+#[test]
+fn expiry_changes_the_cached_generation_and_clears_pending_budget() {
+    let (mut io, sender) = harness();
+    let authority = InputAuthority::new(8);
+    authority.set_deadline(Some(Instant::now() + Duration::from_secs(60)));
+    let permit = authority.permit();
+    let receipt = sender.guarded_input(b"fullfull".to_vec(), &permit).unwrap();
+    let mut state = State::default();
+    io.drain_recv_channel(&mut state);
+    authority.set_deadline(Some(Instant::now() - Duration::from_secs(1)));
+    io.drain_recv_channel(&mut state);
+    assert!(!state.needs_write());
+    assert_eq!(receipt.status(), InputStatus::Canceled);
+    authority.revoke();
+    assert!(
+        sender
+            .guarded_input(vec![0; 8], &authority.permit())
+            .is_ok()
+    );
+}
