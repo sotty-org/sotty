@@ -1017,6 +1017,10 @@ impl TerminalCore for Terminal {
         self.write_snapshot(snap);
     }
 
+    fn rows_below_viewport(&self, max: usize, out: &mut Vec<kelp_core::Row>) {
+        self.write_rows_below_viewport(max, out);
+    }
+
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool {
         keys::encode(event, &self.key_modes(), out)
     }

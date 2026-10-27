@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::color::Palette;
 use crate::event::{ClipboardKind, ProgramStatus, TermEvent};
-use crate::grid::HyperlinkId;
+use crate::grid::{HyperlinkId, Row};
 use crate::image::ImagePolicy;
 use crate::input::{KeyEvent, MouseEvent};
 use crate::search::{FindOutcome, GridPos, SearchMatch, SearchQuery, SearchSpace};
@@ -240,6 +240,16 @@ pub trait TerminalCore: Send {
     fn resize(&mut self, size: GridSize);
     /// 把变化写进快照，规则见 `snapshot` 模块的文档。
     fn snapshot(&mut self, snap: &mut RenderSnapshot);
+    /// 把 `out` 换成视口下面接着的最多 `max` 行，格式和快照的行一样（`WRAPPED`、grapheme、超链接），
+    /// 复用 `out` 里已有 `Row` 的容量。视口在底部（下面没有行）时 `out` 是空的。回看历史时，认出来的
+    /// 网址、路径被视口切开，app 用它把后半截补上（`docs/design/url-detect.md` §6）。
+    ///
+    /// 持锁调用，紧跟在 `snapshot` 后面，拿到的行和快照接得上。不改任何状态，`compression_activity`
+    /// 也不变。每行拷一整行，开销和 `max × cols` 成正比，压着的页要临时解开读；`max` 由调用方定。
+    /// 默认实现（不支持回看历史的内核）什么都不给。
+    fn rows_below_viewport(&self, _max: usize, out: &mut Vec<Row>) {
+        out.clear();
+    }
 
     /// 以下编码方法根据当前模式把输入写进 `out`；当前模式下不该发送时返回 false。
     fn encode_key(&self, event: &KeyEvent, out: &mut Vec<u8>) -> bool;

@@ -513,3 +513,87 @@ fn viewports_across_page_edges_stay_resident() {
         assert!(!t.st.primary.pages.row_is_packed(head.0), "终点 {y}");
     }
 }
+
+/// 视口下面接着的行（`rows_below_viewport`）：压着的页解进临时页读，和不压的终端、和整份快照读出来的
+/// 一样；不解开页，也不算活动，不然宿主每帧都以为有活动，空闲压缩永远等不到空闲。
+#[test]
+fn rows_below_the_viewport_read_packed_pages_without_activity() {
+    let (mut a, mut b) = pair(60, 20, 8 << 20);
+    feed_both(&mut a, &mut b, 9, 0..6000);
+    let mut snap = RenderSnapshot::default();
+    for t in [&mut a, &mut b] {
+        t.scroll_viewport(ViewportScroll::Lines(2000));
+        t.snapshot(&mut snap);
+    }
+    // 一页 60 000 格，60 列是 1000 行：读 1500 行一定走进视口所在那页后面的、压着的页
+    let packed = b.memory_stats().packed_pages;
+    assert!(packed > 0);
+    let (activity, unpacked) = (b.compression_activity(), b.unpacked_pages());
+    // 先放几行别的东西进去：要整个换掉，不是往后加
+    let mut below_b = vec![kelp_core::Row::default(); 300];
+    b.rows_below_viewport(1500, &mut below_b);
+    assert_eq!(
+        b.compression_activity(),
+        activity,
+        "读视口下面的行不该算活动"
+    );
+    assert_eq!(b.unpacked_pages(), unpacked, "压着的页要解进临时页读");
+    assert_eq!(b.memory_stats().packed_pages, packed);
+    let mut below_a = Vec::new();
+    a.rows_below_viewport(1500, &mut below_a);
+    assert_eq!(below_b.len(), 1500);
+    assert_eq!(below_a, below_b);
+    // 和从视口底下开始的整份快照一样
+    let mut full = RenderSnapshot::default();
+    for (i, chunk) in below_a.chunks(20).enumerate() {
+        a.snapshot_from(a.viewport_top() + 20 * (i + 1), &mut full);
+        assert_eq!(chunk, &full.rows[..chunk.len()], "第 {i} 屏");
+    }
+}
+
+#[test]
+fn rows_below_the_viewport_stop_at_the_bottom() {
+    let (mut a, _) = pair(40, 10, 1 << 20);
+    feed(&mut a, &mut Gen(3), 0..500);
+    let mut out = vec![kelp_core::Row::default(); 4];
+    a.rows_below_viewport(50, &mut out);
+    assert!(out.is_empty(), "在底部时下面没有行");
+    a.scroll_viewport(ViewportScroll::Lines(7));
+    a.rows_below_viewport(50, &mut out);
+    assert_eq!(out.len(), 7, "只有 7 行在视口下面");
+    a.rows_below_viewport(3, &mut out);
+    assert_eq!(out.len(), 3);
+    // alt 屏没有历史
+    a.advance(b"\x1b[?1049h", Instant::now());
+    a.rows_below_viewport(50, &mut out);
+    assert!(out.is_empty());
+}
+
+/// 回看历史时来了大量输出、修剪把视口夹住：紧跟在快照后面读，拿到的行照样接得上快照
+#[test]
+fn rows_below_the_viewport_follow_the_snapshot_after_pruning() {
+    let (mut a, mut b) = pair(50, 10, 256 << 10);
+    feed_both(&mut a, &mut b, 4, 0..3000);
+    let mut snap = RenderSnapshot::default();
+    let mut full = RenderSnapshot::default();
+    for t in [&mut a, &mut b] {
+        t.scroll_viewport(ViewportScroll::Lines(1500));
+        t.snapshot(&mut snap);
+    }
+    feed_both(&mut a, &mut b, 5, 0..3000);
+    for t in [&a, &b] {
+        assert!(t.history() > 0);
+    }
+    let mut below = [Vec::new(), Vec::new()];
+    for (t, out) in [&mut a, &mut b].into_iter().zip(&mut below) {
+        t.snapshot(&mut snap);
+        t.rows_below_viewport(15, out);
+        t.snapshot_from(t.viewport_top(), &mut full);
+        assert_eq!(snap.rows, full.rows, "快照就是视口");
+        t.snapshot_from(t.viewport_top() + 10, &mut full);
+        assert!(!out.is_empty());
+        let k = out.len().min(10);
+        assert_eq!(&out[..k], &full.rows[..k]);
+    }
+    assert_eq!(below[0], below[1]);
+}
