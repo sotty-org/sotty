@@ -73,5 +73,9 @@
 # On macOS, Command-Left Arrow, Command-Right Arrow, Command-Delete, Option-Left Arrow, and Option-Right Arrow move the cursor and delete text in the shell's command line, as in other Mac apps. Set to false to send them to programs as key codes.
 # macos_text_editing = true
 
+# Override command shortcuts; [] unbinds a command. Remove an entry to restore its default.
+# [shortcuts]
+# new_tab = ["cmd+t", "ctrl+shift+t"]
+
 # [colors.terminal] and [colors.ui] override single colors of the theme,
 # with the same keys as a theme file.
