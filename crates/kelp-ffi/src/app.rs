@@ -234,6 +234,34 @@ impl App {
 
     /// 先释放 Settings 的借用再同步配置；刷新效果可安全地重入读取最新状态。
     pub fn config_event(&self, json: &str) -> Option<String> {
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(json) {
+            match event["action"].as_str() {
+                Some("shortcuts_record") => {
+                    let request_id = event["request_id"].as_str().unwrap_or("");
+                    let result = recorded_shortcut(&event["key"]);
+                    self.settings
+                        .borrow_mut()
+                        .as_mut()?
+                        .record_shortcut(request_id, result);
+                    return self.settings_view();
+                }
+                Some("shortcuts_set" | "shortcuts_restore" | "shortcuts_restore_all") => {
+                    // 不跨保存或效果派发持有 Session / Settings 的借用。
+                    let (snapshot, revision) = self.with_session(None, |session| {
+                        Some((session.shortcuts().clone(), session.shortcuts_revision()))
+                    })?;
+                    {
+                        let mut settings = self.settings.borrow_mut();
+                        settings
+                            .as_mut()?
+                            .handle_shortcut_event(&event, &snapshot, revision);
+                    }
+                    self.call((), Session::refresh_configuration);
+                    return self.settings_view();
+                }
+                _ => {}
+            }
+        }
         let effect = {
             let mut settings = self.settings.borrow_mut();
             let window = settings.as_mut()?;
@@ -1170,6 +1198,57 @@ fn window_effect(e: &WindowEffect, scratch: &mut Scratch) -> (u32, EffectData) {
     (tag, d)
 }
 
+/// JSON 录制与原生终端输入使用同一逻辑键转换；窄整数和 modifier 位不允许截断。
+fn recorded_shortcut(key: &serde_json::Value) -> Result<kelp_appcore::shortcuts::Stroke, String> {
+    let number = |name: &str, optional: bool| -> Result<u64, String> {
+        match key.get(name) {
+            None if optional => Ok(0),
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| format!("Invalid shortcut key field: {name}.")),
+            None => Err(format!("Missing shortcut key field: {name}.")),
+        }
+    };
+    let action =
+        u8::try_from(number("action", false)?).map_err(|_| "Invalid shortcut key action.")?;
+    if action != abi::ACTION_PRESS {
+        return Err("Press a key to record a shortcut.".into());
+    }
+    let mods = u32::try_from(number("mods", false)?).map_err(|_| "Invalid shortcut modifiers.")?;
+    let consumed_mods =
+        u32::try_from(number("consumed_mods", true)?).map_err(|_| "Invalid consumed modifiers.")?;
+    let allowed = abi::MOD_SHIFT | abi::MOD_CTRL | abi::MOD_ALT | abi::MOD_SUPER;
+    if (mods | consumed_mods) & !allowed != 0 {
+        return Err("Unsupported shortcut modifier.".into());
+    }
+    let keycode =
+        u16::try_from(number("keycode", false)?).map_err(|_| "Invalid shortcut key code.")?;
+    let unshifted_codepoint = u32::try_from(number("unshifted_codepoint", true)?)
+        .map_err(|_| "Invalid shortcut code point.")?;
+    let text = match key.get("text") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => Some(text.as_str()),
+        _ => return Err("Invalid shortcut key text.".into()),
+    };
+    match key.get("composing") {
+        None | Some(serde_json::Value::Bool(false)) => {}
+        _ => return Err("Finish text composition before recording a shortcut.".into()),
+    }
+    let input = crate::keys::key_input(&crate::keys::Parts {
+        action,
+        mods,
+        consumed_mods,
+        keycode,
+        text,
+        unshifted_codepoint,
+    })
+    .ok_or("Invalid shortcut key.")?;
+    if input.modifier_only {
+        return Err("Press a non-modifier key to record a shortcut.".into());
+    }
+    kelp_appcore::shortcuts::Stroke::record(input.event.logical, input.mods).map_err(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,12 +1362,12 @@ mod tests {
         let app = test_app(dir.path());
         let view: serde_json::Value = serde_json::from_str(&app.config_open()).unwrap();
         let new_tab = |view: &serde_json::Value| {
-            view["pages"][2]["sections"][1]["items"]
+            view["shortcuts"]["commands"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|r| r["title"] == "New Tab")
-                .unwrap()["value"]
+                .find(|r| r["id"] == "new_tab")
+                .unwrap()["bindings"][0]["display"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -1314,6 +1393,125 @@ mod tests {
                 .unwrap()
                 .contains("already assigned")
         );
+        app.shutdown();
+    }
+
+    fn shortcut_event(app: &App, event: serde_json::Value) -> serde_json::Value {
+        serde_json::from_str(&app.config_event(&event.to_string()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn shortcut_record_normalizes_without_writing_or_refreshing_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# original\n").unwrap();
+        let app = test_app(dir.path());
+        app.config_open();
+        let revision = app.with_session(0, |s| s.shortcuts_revision());
+        let external = "[shortcuts]\nnew_tab=['ctrl+t']\n";
+        std::fs::write(&path, external).unwrap();
+        let view = shortcut_event(
+            &app,
+            serde_json::json!({
+                "action": "shortcuts_record", "request_id": "record-1",
+                "key": {"action": 1, "mods": abi::MOD_SUPER, "keycode": 17, "text": "t", "unshifted_codepoint": 116}
+            }),
+        );
+        assert_eq!(view["shortcuts"]["result"]["status"], "recorded");
+        assert_eq!(view["shortcuts"]["result"]["request_id"], "record-1");
+        assert_eq!(view["shortcuts"]["result"]["binding"]["value"], "cmd+t");
+        assert_eq!(app.with_session(0, |s| s.shortcuts_revision()), revision);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        app.shutdown();
+    }
+
+    #[test]
+    fn shortcut_record_rejects_repeat_modifiers_and_lossy_numeric_fields() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.config_open();
+        for (index, (field, value)) in [
+            ("action", json!(abi::ACTION_REPEAT)),
+            ("action", json!(257)),
+            ("action", json!(1.5)),
+            ("mods", json!(1_u64 << 32)),
+            ("mods", json!(128)),
+            ("mods", json!(-1)),
+            ("mods", json!(true)),
+            ("consumed_mods", json!(128)),
+            ("keycode", json!(65536)),
+            ("keycode", json!(56)),
+            ("unshifted_codepoint", json!(1_u64 << 32)),
+            ("text", json!(1)),
+            ("composing", json!(true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut key = json!({"action": 1, "mods": abi::MOD_SUPER, "keycode": 17, "text": "t", "unshifted_codepoint": 116});
+            key[field] = value;
+            let id = format!("invalid-{index}");
+            let view = shortcut_event(
+                &app,
+                json!({"action": "shortcuts_record", "request_id": id, "key": key}),
+            );
+            assert_eq!(view["shortcuts"]["result"]["status"], "invalid", "{field}");
+            assert_eq!(view["shortcuts"]["result"]["request_id"], id);
+        }
+        assert!(!dir.path().join("config.toml").exists());
+        app.shutdown();
+    }
+
+    #[test]
+    fn shortcut_save_conflict_replace_and_stale_use_one_live_snapshot() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# keep this comment\n").unwrap();
+        let app = test_app(dir.path());
+        let opened: serde_json::Value = serde_json::from_str(&app.config_open()).unwrap();
+        let saved = shortcut_event(
+            &app,
+            json!({"action": "shortcuts_set", "request_id": "save",
+            "revision": opened["shortcuts"]["revision"], "command": "new_tab", "shortcuts": ["ctrl+cmd+t"], "replace_conflicts": false}),
+        );
+        assert_eq!(saved["shortcuts"]["result"]["status"], "saved");
+        assert!(app.with_session(false, |s| {
+            s.shortcuts()
+                .mac_shortcut(commands::Action::NewTab)
+                .unwrap()
+                .control
+        }));
+        let before_conflict = std::fs::read_to_string(&path).unwrap();
+        let mut proposal = json!({"action": "shortcuts_set", "request_id": "conflict",
+            "revision": saved["shortcuts"]["revision"], "command": "new_tab", "shortcuts": ["cmd+d"], "replace_conflicts": false});
+        let conflict = shortcut_event(&app, proposal.clone());
+        assert_eq!(conflict["shortcuts"]["result"]["status"], "conflict");
+        assert_eq!(conflict["shortcuts"]["result"]["can_replace"], true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_conflict);
+        proposal["request_id"] = json!("replace");
+        proposal["replace_conflicts"] = json!(true);
+        let replaced = shortcut_event(&app, proposal);
+        assert_eq!(replaced["shortcuts"]["result"]["status"], "saved");
+        let after_replace = std::fs::read_to_string(&path).unwrap();
+        assert!(after_replace.contains("# keep this comment"));
+        let external = format!("{after_replace}\n# external edit\n");
+        std::fs::write(&path, &external).unwrap();
+        let stale = shortcut_event(
+            &app,
+            json!({"action": "shortcuts_restore", "request_id": "stale",
+            "revision": replaced["shortcuts"]["revision"], "command": "new_tab", "replace_conflicts": false}),
+        );
+        assert_eq!(stale["shortcuts"]["result"]["status"], "stale");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        let restored = shortcut_event(
+            &app,
+            json!({"action": "shortcuts_restore_all", "request_id": "restore-all",
+            "revision": stale["shortcuts"]["revision"]}),
+        );
+        assert_eq!(restored["shortcuts"]["result"]["status"], "saved");
+        assert!(!app.with_session(false, |s| s.shortcuts().customized("new_tab")));
         app.shutdown();
     }
 
