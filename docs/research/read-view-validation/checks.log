@@ -1,0 +1,11 @@
+locked 0 (0s)
+fmt 0 (1s)
+clippy rc 0
+clippy done (17s)
+test rc 0
+passed 2468 failed 0
+(281s)
+release ffi-cli 0 (300s)
+licenses ok
+snapshot_bench 0 (308s)
+VERDICT ok

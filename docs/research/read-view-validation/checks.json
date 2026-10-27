@@ -1,0 +1,24 @@
+{
+  "branch_head": "d58757756c801cfe2a973d5247db77e55ea7a98b",
+  "main": "9093759d06be97e3ac3d50df83a1059fcc453c9d",
+  "tree": "28ab2930397567b3cc97e38a634225149995bcce",
+  "verdict": "ok",
+  "passed": 2468,
+  "failed": 0,
+  "checks": {
+    "locked": 0,
+    "fmt": 0,
+    "clippy_all_targets_all_features": 0,
+    "test_workspace_all_features": 0,
+    "release_ffi_cli": 0,
+    "licenses": "ok",
+    "snapshot_bench": 0
+  },
+  "unexpected_errors": false,
+  "read_view_tests": 8,
+  "log_sha256": {
+    "checks.log.test": "8b01b10360a305dc10e1ba3835c191abad29a3036a1007a0328643085c66c762",
+    "checks.log.clippy": "d3b71164ce2691496d05a66b3d5216bcae4ca68f95f6fedc69bb4274f52cd955",
+    "checks.log": "be318e25c17983d27c7413208aa2977a4e72bcedb41cf05bacb864a57ad4f31e"
+  }
+}
