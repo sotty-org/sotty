@@ -380,6 +380,44 @@ fn quit_and_restart_prompts_replace_each_other() {
     );
 }
 
+/// 系统发起的退出正问着时用户要重启：改问重启，换下的退出当场答复系统不退（只答一次，外壳收起
+/// 换下的那个后回报的取消不再答复），确认以后 QuitRelaunch。
+#[test]
+#[cfg(target_os = "macos")]
+fn restarting_while_the_system_asks_to_quit_answers_the_system_first() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    busy_tab(&mut h.app, WIN);
+    h.app.focus_changed(WIN, true);
+    drain(&mut h.app, |_| {});
+
+    h.app.main_message(MainMsg::TerminateRequested);
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].2, "Quit Kelp?");
+    // 系统发起时 app 可能在后台，先带到前面。
+    assert_eq!(seen, ["Activate"]);
+
+    h.app.perform(WIN, Action::Restart);
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].1,
+        answer: Answer::Cancel,
+    });
+    let (asked, seen) = asked_and_app_effects(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].2, "Restart Kelp?");
+    assert_eq!(seen, ["ReplyTerminate(false)"]);
+
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].1,
+        answer: Answer::Confirm,
+    });
+    assert_eq!(
+        asked_and_app_effects(&mut h.app),
+        (vec![], vec!["QuitRelaunch".to_owned()])
+    );
+}
+
 /// 重启正问着，问的那个窗口关了：还有别的窗口时改到那里接着问重启，确认以后 QuitRelaunch；
 /// 关的是最后一个窗口时照常退出，重启没答过，不再打开。
 #[test]
