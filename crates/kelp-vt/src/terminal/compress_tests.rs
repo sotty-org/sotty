@@ -398,3 +398,118 @@ fn full_link_table_drops_links_in_packed_pages() {
     }
     assert_same(&a, &b, "放弃旧链接以后");
 }
+
+/// 视口顶行滚到第 `r` 行。
+fn at_top(t: &mut Terminal, r: usize) {
+    t.scroll_viewport(ViewportScroll::Top);
+    t.scroll_viewport(ViewportScroll::Lines(-(r as i32)));
+    assert_eq!(t.viewport_top(), r);
+}
+
+/// 清掉选区（两端所在的页不压）、回到底部把能压的全压掉，再把视口顶行滚到第 `r` 行，不写快照：`r` 所在的页
+/// 和 `packed` 行所在的页都压着。
+fn packed_at(t: &mut Terminal, r: usize, packed: usize) {
+    t.select(SelectOp::Clear);
+    t.scroll_viewport(ViewportScroll::Bottom);
+    while t.compress_step() {}
+    at_top(t, r);
+    let pages = &t.st.primary.pages;
+    assert!(
+        pages.row_is_packed(r) && pages.row_is_packed(packed),
+        "第 {r} 行"
+    );
+}
+
+/// 每一页第一行的行号，去掉最后两页（不压）。
+fn packable_page_starts(t: &Terminal) -> Vec<usize> {
+    let starts = t.st.primary.pages.page_starts();
+    starts[..starts.len() - 2].to_vec()
+}
+
+/// 选词起点在第 0 列，这一行是某页的第一行，上一页压着，选词前没写快照：往前扩要看上一行是不是软换行，
+/// 那一行也要先解开（debug 构建里读到压着的页会 panic）。选出来的和不压的一样。
+#[test]
+fn word_at_column_zero_after_a_packed_page() {
+    let (mut a, mut b) = pair(60, 12, 8 << 20);
+    feed_both(&mut a, &mut b, 21, 0..6000);
+    let starts = packable_page_starts(&b);
+    assert!(starts.len() > 3, "{starts:?}");
+    let word = |t: &mut Terminal| {
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 0 },
+            kind: SelectionKind::Word,
+        });
+        t.selection_text()
+    };
+    for &r in &starts[1..] {
+        at_top(&mut a, r);
+        packed_at(&mut b, r, r - 1);
+        assert_eq!(word(&mut a), word(&mut b), "第 {r} 行");
+    }
+}
+
+/// 选词终点在某页最后一行，下一页压着：往后扩要看下一行，那一行也要先解开。
+#[test]
+fn word_forward_before_a_packed_page() {
+    let (mut a, mut b) = pair(60, 12, 8 << 20);
+    feed_both(&mut a, &mut b, 21, 0..6000);
+    let starts = packable_page_starts(&b);
+    assert!(starts.len() > 3, "{starts:?}");
+    for &next in &starts[1..] {
+        let r = next - 1;
+        for col in [0, 30, 59] {
+            let word = |t: &mut Terminal| {
+                t.select(SelectOp::Start {
+                    point: ViewPoint { row: 0, col },
+                    kind: SelectionKind::Word,
+                });
+                t.selection_text()
+            };
+            at_top(&mut a, r);
+            packed_at(&mut b, r, next);
+            assert_eq!(word(&mut a), word(&mut b), "第 {r} 行第 {col} 列");
+        }
+    }
+}
+
+/// 视口跨过页的边界、或者顶行正好是某页最后一行时：画一帧以后全压，再画一帧不再解开页（视口里的页一页都没
+/// 压）。选区两端在不同的页上时，两端所在的页都不压。
+#[test]
+fn viewports_across_page_edges_stay_resident() {
+    let (_, mut t) = pair(60, 12, 8 << 20);
+    t.set_compress_all(false);
+    feed(&mut t, &mut Gen(17), 0..6000);
+    while t.compress_step() {}
+    let hist = t.history();
+    let mut snap = RenderSnapshot::default();
+    let starts = t.st.primary.pages.page_starts();
+    assert!(starts.len() > 4, "{starts:?}");
+    for &edge in &starts[1..] {
+        for r in edge.saturating_sub(12)..=edge.min(hist) {
+            at_top(&mut t, r);
+            t.snapshot(&mut snap);
+            while t.compress_step() {}
+            let unpacked = t.unpacked_pages();
+            t.snapshot(&mut snap);
+            assert_eq!(unpacked, t.unpacked_pages(), "视口顶行 {r}：压了视口里的页");
+        }
+    }
+    for (x, y) in [(5, 4000), (999, 1000), (1000, 2999), (0, 5999)] {
+        at_top(&mut t, x);
+        t.snapshot(&mut snap);
+        t.select(SelectOp::Start {
+            point: ViewPoint { row: 0, col: 0 },
+            kind: SelectionKind::Char,
+        });
+        at_top(&mut t, y.min(hist));
+        t.snapshot(&mut snap);
+        t.select(SelectOp::Update {
+            point: ViewPoint { row: 0, col: 3 },
+        });
+        t.scroll_viewport(ViewportScroll::Bottom);
+        while t.compress_step() {}
+        let (anchor, head) = t.selection_ends().unwrap();
+        assert!(!t.st.primary.pages.row_is_packed(anchor.0), "起点 {x}");
+        assert!(!t.st.primary.pages.row_is_packed(head.0), "终点 {y}");
+    }
+}

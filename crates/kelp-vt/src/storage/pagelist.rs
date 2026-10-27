@@ -10,6 +10,9 @@ mod reflow;
 /// 每页大约放这么多格子（480 KB）。不超过 u16 样式 id 能表示的数量，所以一页里的
 /// 样式再多也装得下。
 const PAGE_CELLS: usize = 60_000;
+/// 测试用的小页，见 [`page_cells`]。
+#[cfg(any(test, feature = "invariants"))]
+const SMALL_PAGE_CELLS: usize = 1_000;
 /// 池里最多留几页备用。
 const POOL_MAX: usize = 2;
 /// resize 留下的历史页空着的行超过容量的 1/SPARSE 时，原地缩到实际行数（`retire`）。取 8：只在 resize
@@ -182,8 +185,28 @@ fn copies_history(cap: usize, rows: usize) -> bool {
     n * 10 <= COPY_TENTHS * (rows - 1)
 }
 
+/// 每页的格子数。测试用：设了环境变量 `KELP_VT_SMALL_PAGES`，用 [`SMALL_PAGE_CELLS`]（每页还是要放得下
+/// 活动区，见 [`page_cap`]）。默认的页大，历史不长的测试和差分测试在 `KELP_VT_COMPRESS_ALL` 下几乎没有页
+/// 能压，两个一起设才真的在压缩下跑。产品构建里总是 [`PAGE_CELLS`]。
+fn page_cells() -> usize {
+    #[cfg(any(test, feature = "invariants"))]
+    {
+        static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SMALL.get_or_init(|| std::env::var_os("KELP_VT_SMALL_PAGES").is_some()) {
+            return SMALL_PAGE_CELLS;
+        }
+    }
+    PAGE_CELLS
+}
+
+/// 测试用：开着 `KELP_VT_SMALL_PAGES`。断言默认页大小下的几何（每页几行、哪几页要搬）的测试这时跳过。
+#[cfg(test)]
+fn small_pages() -> bool {
+    page_cells() != PAGE_CELLS
+}
+
 fn page_cap(cols: u16, rows: u16) -> u16 {
-    let by_bytes = PAGE_CELLS / cols.max(1) as usize;
+    let by_bytes = page_cells() / cols.max(1) as usize;
     // 活动区必须放得进一页，并且留出余量，避免每滚一行就换页。
     by_bytes.max(rows as usize * 2 + 8).min(u16::MAX as usize) as u16
 }
@@ -384,13 +407,24 @@ impl PageList {
         }
     }
 
-    /// 页结构的变化计数：换页、修剪、清 scrollback、resize、页被解开时加一。只改活动区格子的输出不算，
-    /// 否则一直在原地重画的程序（spinner、agent 的 TUI）永远等不到空闲。宿主看到它变了，就把压缩的空闲
-    /// 计时重新开始。[`PageList::compress_step`] 不改它。
     /// 测试用：第 `row` 行所在的页压着。
     #[cfg(test)]
     pub(crate) fn row_is_packed(&self, row: usize) -> bool {
         matches!(self.pages.get(self.locate(row).0), Some(Slot::Packed(_)))
+    }
+
+    /// 测试用：每一页第一行的行号。
+    #[cfg(test)]
+    pub(crate) fn page_starts(&self) -> Vec<usize> {
+        let mut first = 0;
+        self.pages
+            .iter()
+            .map(|s| {
+                let at = first;
+                first += s.rows().len();
+                at
+            })
+            .collect()
     }
 
     /// 测试用：每一页是不是压着。
@@ -408,6 +442,9 @@ impl PageList {
         self.pages.iter().map(|s| s.live().expect("压着的页"))
     }
 
+    /// 页结构的变化计数：换页、修剪、清 scrollback、resize、页被解开时加一。只改活动区格子的输出不算，
+    /// 否则一直在原地重画的程序（spinner、agent 的 TUI）永远等不到空闲。宿主看到它变了，就把压缩的空闲
+    /// 计时重新开始。[`PageList::compress_step`] 不改它。
     pub(crate) fn activity(&self) -> u64 {
         self.activity
     }
@@ -510,7 +547,7 @@ impl PageList {
     fn split_tail(&mut self) {
         let cap = self.tail().cap() as usize;
         let n = cap - (self.rows as usize - 1);
-        let page = if copies_history(cap, self.rows as usize) {
+        let mut page = if copies_history(cap, self.rows as usize) {
             let mut page = self.alloc_page_of(n as u16);
             let tail = live_tail(&mut self.pages);
             page.copy_rows_from(tail, &tail.rows[..n], &mut self.remap);
@@ -524,7 +561,7 @@ impl PageList {
             std::mem::swap(tail, &mut page);
             page
         };
-        let bytes = page.bytes();
+        let bytes = page.settle();
         let at = self.pages.len() - 1;
         self.pages.insert(at, Slot::Live(page));
         self.accounted.insert(at, bytes);
@@ -869,7 +906,7 @@ impl PageList {
             if let Slot::Live(page) = &mut self.pages[i]
                 && retire(page)
             {
-                let bytes = page.bytes();
+                let bytes = page.settle();
                 self.history_bytes = self.history_bytes - self.accounted[i] + bytes;
                 self.accounted[i] = bytes;
             }
@@ -993,7 +1030,7 @@ impl PageList {
             {
                 // 为了让活动区落在最后一页而提前换页时，这一页没写满。
                 retire(&mut page);
-                let bytes = page.bytes();
+                let bytes = page.settle();
                 next.history_bytes += bytes;
                 next.accounted.push_back(bytes);
                 next.pages.push_back(Slot::Live(page));
@@ -1029,11 +1066,19 @@ impl PageList {
     pub(crate) fn check_with(&self, free_slots: bool) {
         let mut total = 0;
         let mut scratch = None;
-        for slot in &self.pages {
+        let last = self.pages.len() - 1;
+        for (i, slot) in self.pages.iter().enumerate() {
             total += slot.rows().len();
             let p = match slot {
                 Slot::Live(page) => {
                     page.check_with(free_slots);
+                    // 历史页记的账不低于实际占用，上限才管得住内存。
+                    let real: usize = page.capacity_bytes().iter().sum();
+                    assert!(
+                        i == last || self.accounted[i] >= real,
+                        "第 {i} 页记账 {} 字节，实际占 {real}",
+                        self.accounted[i]
+                    );
                     continue;
                 }
                 Slot::Packed(p) => p,
@@ -1117,6 +1162,18 @@ mod tests {
         write_at(list, y, 0, text);
     }
 
+    /// 同 [`write_line`]，后面再写 20 个带组合字符的 é：旁表有内容，缩页以后按新的行数重新记账（`settle`）
+    /// 的路径才查得到。
+    fn write_marked_line(list: &mut PageList, y: usize, text: &str) {
+        write_line(list, y, text);
+        let base = list.active_base();
+        let mut r = list.tail_mut().row_mut(base + y);
+        for x in 10..30 {
+            r.set(x, Cell::new('e', Wide::Narrow, 0));
+            r.append_grapheme(x, '\u{301}');
+        }
+    }
+
     /// 从第 `x` 列起写。
     fn write_at(list: &mut PageList, y: usize, x: usize, text: &str) {
         let base = list.active_base();
@@ -1124,6 +1181,83 @@ mod tests {
         for (i, c) in text.chars().enumerate() {
             r.set(x + i, Cell::new(c, Wide::Narrow, 0));
         }
+    }
+
+    /// 每格一种颜色、每 4 格一个组合字符写满上限，再写纯文本：历史页实际占的内存（按容量算）一直不超过
+    /// 上限，从 pool 拿回来的页不留着上一轮长大的样式表和旁表。
+    #[test]
+    fn styled_history_stays_within_the_limit() {
+        let max = 2 << 20;
+        let mut l = PageList::new(200, 50, max);
+        let real = |l: &PageList| -> usize {
+            let n = l.pages.len() - 1;
+            l.pages
+                .range(..n)
+                .map(|s| match s {
+                    Slot::Live(p) => p.capacity_bytes().iter().sum::<usize>(),
+                    Slot::Packed(_) => unreachable!(),
+                })
+                .sum()
+        };
+        let mut most = 0;
+        for i in 0..3000u32 {
+            let y = l.active_base() + 49;
+            if i < 1500 {
+                for x in 0..200u32 {
+                    let [_, r, g, b] = (i * 200 + x).to_be_bytes();
+                    let style = super::super::Style {
+                        fg: kelp_core::Color::rgb(kelp_core::Rgb { r, g, b }),
+                        ..Default::default()
+                    };
+                    let id = l.tail_mut().intern_style(&style);
+                    let mut row = l.tail_mut().row_mut(y);
+                    row.set(x as usize, Cell::new('x', Wide::Narrow, id));
+                    if x % 4 == 0 {
+                        row.append_grapheme(x as usize, '\u{301}');
+                    }
+                }
+            } else {
+                write_line(&mut l, 49, "plain");
+            }
+            l.push_row();
+            most = most.max(real(&l));
+            if i % 100 == 0 {
+                l.check();
+            }
+        }
+        assert!(l.history() > 0);
+        assert!(most <= max, "历史页最多占 {most} 字节，上限 {max}");
+    }
+
+    /// 压过又解开的页，表是从空长起来的，样式 Vec 的容量是 2 的幂，比项数大。行数正好等于容量的页（拷
+    /// 历史行的尺寸，这里 400×120）解开以后格子数组一样大，样式表的账要按 2 的幂留才不低于实际占用
+    /// （`check` 查）。每行 5 种样式。
+    #[test]
+    fn unpacked_exact_pages_stay_within_the_account() {
+        if small_pages() {
+            return;
+        }
+        let mut l = PageList::new(400, 120, usize::MAX);
+        assert!(copies_history(l.page_cap as usize, 120));
+        for _ in 0..1_000 {
+            let y = l.active_base() + 119;
+            for x in 0..5 {
+                let style = super::super::Style {
+                    fg: kelp_core::Color::indexed(x as u8 + 1),
+                    ..Default::default()
+                };
+                let id = l.tail_mut().intern_style(&style);
+                l.tail_mut()
+                    .row_mut(y)
+                    .set(x, Cell::new('s', Wide::Narrow, id));
+            }
+            l.push_row();
+        }
+        while l.compress_step(&[]) {}
+        assert!(l.packed_slots().iter().filter(|&&p| p).count() >= 3);
+        l.unpack(0..l.history());
+        assert!(!l.packed_slots().iter().any(|&p| p));
+        l.check();
     }
 
     /// 不 reflow 的 resize，光标在活动区第 `y` 行。
@@ -1275,6 +1409,9 @@ mod tests {
     /// 的行数之和，正好凑够，前一页不用搬。
     #[test]
     fn rows_only_rebuild_moves_only_the_last_pages() {
+        if small_pages() {
+            return;
+        }
         // 2000 列：一页 30 行，40 行以上按 2 × 行数 + 8 算，最后一页放不下新的活动区，要重建。
         let cases = [
             (3, Some(45), 2),
@@ -1317,7 +1454,21 @@ mod tests {
             let sa = a.rebuild(2000, to, cursor, cursor);
             let sb = b.rebuild_from(0, 2000, to, cursor, cursor);
             let after: Vec<u64> = a.pages.iter().map(|p| p.live().unwrap().serial).collect();
-            assert_eq!(after[..untouched], before[..untouched], "{from} → {to}");
+            // 有上限时重搬出来的页可能比原来的多记一点账，超出上限，最前面的页被修剪掉；留下来的不动的页
+            // 原样。
+            let gone = before
+                .iter()
+                .position(|&s| s == after[0])
+                .unwrap_or(before.len());
+            assert!(
+                gone < untouched && (gone == 0 || max != usize::MAX),
+                "{from} → {to}"
+            );
+            assert_eq!(
+                after[..untouched - gone],
+                before[gone..untouched],
+                "{from} → {to}"
+            );
             assert_eq!(sa, sb, "{from} → {to}：光标偏移");
             let dump = |l: &PageList| {
                 let rows: Vec<String> =
@@ -1834,6 +1985,9 @@ mod tests {
     /// 这些点才落在 `first_stable` 之下、算修剪掉，不然会复活成活行，或者和新写出的行撞号（复查员 ac7）。
     #[test]
     fn points_in_skipped_rows_are_pruned() {
+        if small_pages() {
+            return;
+        }
         let (rows, to) = (24u16, 200u16);
         let mut l = PageList::new(80, rows, 3_000_000);
         for i in 0..40_000 {
@@ -1967,6 +2121,9 @@ mod tests {
     /// = 132。
     #[test]
     fn copies_history_only_where_copying_is_cheap() {
+        if small_pages() {
+            return;
+        }
         let at = |cols, rows| copies_history(page_cap(cols, rows) as usize, rows as usize);
         assert!(at(400, 120));
         assert!(at(250, 111));
@@ -2066,7 +2223,8 @@ mod tests {
     }
 
     /// resize 为了让活动区落在最后一页而提前换页（rebuild），或者把活动区搬进新页（reflow 的
-    /// `gather_active`）时，留下的历史页没写满，也要缩。
+    /// `gather_active`）时，留下的历史页没写满，也要缩。每格都挂超链接：缩页时旁表的项先删后插，表会长，
+    /// 记账前要 `settle`（`check` 查账不低于实际占用）。
     #[test]
     fn resize_leaves_no_sparse_history_pages() {
         let sparse = |l: &PageList| {
@@ -2080,7 +2238,13 @@ mod tests {
             for reflow in [false, true] {
                 let mut l = PageList::new(600, 30, usize::MAX);
                 for i in 0..n {
-                    write_line(&mut l, 29, &format!("{i} {}", "x".repeat(i % 700)));
+                    let text = format!("{i} {}", "x".repeat(i % 700));
+                    write_line(&mut l, 29, &text);
+                    let base = l.active_base();
+                    let mut r = l.tail_mut().row_mut(base + 29);
+                    for x in 0..text.len().min(600) {
+                        r.set_link(x, x as u32 + 1);
+                    }
                     l.push_row();
                 }
                 let mut cursor = Tracked {
@@ -2106,6 +2270,9 @@ mod tests {
     /// 之后 5 页一直半空）。换到不拷的尺寸时不缩：原路径的历史页本来就留着空行，缩了页池就用不上了。
     #[test]
     fn rows_only_resize_retires_sparse_history() {
+        if small_pages() {
+            return;
+        }
         let sparse = |l: &PageList| {
             l.live_pages()
                 .take(l.pages.len() - 1)
@@ -2115,7 +2282,7 @@ mod tests {
         let fill = |rows: u16| {
             let mut l = PageList::new(250, rows, 10 << 20);
             for i in 0..2_000 {
-                write_line(&mut l, rows as usize - 1, &format!("{i}"));
+                write_marked_line(&mut l, rows as usize - 1, &format!("{i}"));
                 l.push_row();
             }
             l
@@ -2160,6 +2327,9 @@ mod tests {
     /// 一行要拉回的行在前一页里。换到拷历史行的尺寸时原样留着的页也缩；换到不拷的尺寸时不缩。
     #[test]
     fn rows_only_rebuild_retires_sparse_history() {
+        if small_pages() {
+            return;
+        }
         let sparse = |l: &PageList| {
             l.live_pages()
                 .take(l.pages.len() - 1)
@@ -2171,7 +2341,7 @@ mod tests {
             let mut l = PageList::new(250, rows, 10 << 20);
             let mut i = 0;
             while i < 2_000 || l.active_base() != 0 {
-                write_line(&mut l, rows as usize - 1, &format!("{i}"));
+                write_marked_line(&mut l, rows as usize - 1, &format!("{i}"));
                 l.push_row();
                 i += 1;
             }
@@ -2243,5 +2413,37 @@ mod tests {
         l.check();
         assert_eq!(shift, 0);
         assert_eq!(active(&l), ["line", "line", "line", "line", "line", "", ""]);
+    }
+
+    /// 250×110、4096 种样式轮着用、上限 4 MiB：scrollback 留下的行数不少于样式表按项数记账时的 655 行。
+    /// 换页时旧页留下 131 行当历史，样式表里已经是整页的样式（搬走的行不删样式）；样式表的账再按
+    /// 行数放大到整页、取 2 的幂，就记成实际的两倍，只留 524 行。
+    #[test]
+    fn many_styles_keep_as_many_rows() {
+        if small_pages() {
+            return;
+        }
+        let mut l = PageList::new(250, 110, 4 << 20);
+        let mut fewest = usize::MAX;
+        for i in 0..3000usize {
+            let y = l.active_base() + 109;
+            for x in 0..80 {
+                let k = (i * 80 + x) % 4096;
+                let style = super::super::Style {
+                    fg: kelp_core::Color::indexed((k % 256) as u8),
+                    bg: kelp_core::Color::indexed((k / 256) as u8),
+                    ..Default::default()
+                };
+                let id = l.tail_mut().intern_style(&style);
+                l.tail_mut()
+                    .row_mut(y)
+                    .set(x, Cell::new('y', Wide::Narrow, id));
+            }
+            l.push_row();
+            if i >= 2700 {
+                fewest = fewest.min(l.history());
+            }
+        }
+        assert!(fewest >= 655, "留下 {fewest} 行，少于 655 行");
     }
 }

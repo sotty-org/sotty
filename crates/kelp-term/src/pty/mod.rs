@@ -27,7 +27,8 @@ pub mod windows;
 pub use self::windows::*;
 
 /// Configuration for the `Pty` interface.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+// Kelp: Debug 手写，见下面。
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Options {
     /// Shell options.
     ///
@@ -52,12 +53,55 @@ pub struct Options {
 }
 
 /// Shell options.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+// Kelp: Debug 手写，见下面。
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Shell {
     /// Path to a shell program to run on startup.
     pub(crate) program: String,
     /// Arguments passed to shell.
     pub(crate) args: Vec<String>,
+}
+
+// Kelp: 环境变量里有 KELP_TOKEN，目录、参数可能带用户的路径和命令行：环境变量只给名字，
+// 目录和参数只给字节数。
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            shell,
+            working_directory,
+            drain_on_exit,
+            env,
+            #[cfg(target_os = "windows")]
+            escape_args,
+        } = self;
+        let mut env: Vec<&str> = env.keys().map(String::as_str).collect();
+        env.sort_unstable();
+        let mut s = f.debug_struct("Options");
+        s.field("shell", shell)
+            .field(
+                "working_directory_bytes",
+                &working_directory.as_ref().map(|d| d.as_os_str().len()),
+            )
+            .field("drain_on_exit", drain_on_exit)
+            .field("env_names", &env);
+        #[cfg(target_os = "windows")]
+        s.field("escape_args", escape_args);
+        s.finish()
+    }
+}
+
+// Kelp: 见 Options 的 Debug。
+impl std::fmt::Debug for Shell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { program, args } = self;
+        f.debug_struct("Shell")
+            .field("program_bytes", &program.len())
+            .field(
+                "args_bytes",
+                &args.iter().map(String::len).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl Shell {
@@ -116,4 +160,64 @@ pub struct PtySize {
 /// Kelp: 替代上游 `crate::event::OnResize`。
 pub trait OnResize {
     fn on_resize(&mut self, size: PtySize);
+}
+
+// Kelp: Debug 不带出 token、目录和命令行。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    // Windows 上还有 escape_args。
+    #[cfg_attr(not(windows), allow(clippy::needless_update))]
+    fn debug_leaves_out_env_values_paths_and_args() {
+        let options = Options {
+            shell: Some(Shell::new(
+                "/bin/zsh".to_owned(),
+                vec!["-c".to_owned(), "deploy --password hunter2".to_owned()],
+            )),
+            working_directory: Some(PathBuf::from("/Users/me/secret")),
+            drain_on_exit: true,
+            env: HashMap::from([
+                ("KELP_TOKEN".to_owned(), "tok-123456".to_owned()),
+                ("TERM".to_owned(), "xterm-256color".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        let shown = format!("{options:?}");
+        for raw in ["tok-123456", "xterm-256color", "secret", "hunter2", "/bin/zsh"] {
+            assert!(!shown.contains(raw), "{raw} leaked: {shown}");
+        }
+        for want in [
+            "env_names: [\"KELP_TOKEN\", \"TERM\"]",
+            "working_directory_bytes: Some(16)",
+            "program_bytes: 8",
+            "args_bytes: [2, 25]",
+            "drain_on_exit: true",
+        ] {
+            assert!(shown.contains(want), "{want} missing: {shown}");
+        }
+    }
+
+    /// 起不来时的错误会写进日志：只带程序的文件名，不带它所在的目录。
+    #[test]
+    #[cfg(unix)]
+    fn a_spawn_error_names_only_the_program_file() {
+        let options = Options {
+            shell: Some(Shell::new("/nonexistent/secret-dir/myshell".to_owned(), vec![])),
+            ..Default::default()
+        };
+        let size = PtySize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let Err(err) = new(&options, size) else {
+            panic!("a missing program started");
+        };
+        let shown = err.to_string();
+        assert!(!shown.contains("secret-dir"), "{shown}");
+        assert!(shown.contains("'myshell'"), "{shown}");
+    }
 }

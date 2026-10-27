@@ -414,6 +414,7 @@ fn dropping_a_pane_on_a_tab_strip() {
 fn tab_keys_print_the_message_length_only() {
     let shown = TabShown {
         status: Some(TabStatus::Error),
+        pane_status: Some(TabStatus::Error),
         exited: false,
         bypass: false,
         detail: Some("~/secret failed".into()),
@@ -425,4 +426,10 @@ fn tab_keys_print_the_message_length_only() {
     let printed = format!("{key:?}");
     assert!(!printed.contains("secret"), "{printed}");
     assert!(printed.contains("detail_bytes: Some(15)"), "{printed}");
+    let tab_shown = format!("{:?}", key.tabs[0].3);
+    assert_eq!(
+        tab_shown,
+        "TabShown { status: Some(Error), pane_status: Some(Error), exited: false, bypass: false, \
+         detail_bytes: Some(15) }"
+    );
 }

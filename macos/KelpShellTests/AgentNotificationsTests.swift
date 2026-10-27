@@ -1,4 +1,4 @@
-// agent 的系统通知（AgentNotifications.swift）：权限只问一次、拒绝了不发、通知的内容、点通知切 tab。
+// 系统通知（AgentNotifications.swift）：权限只问一次、拒绝了不发、通知的内容、点通知切 tab。
 // 不碰 UNUserNotificationCenter：授权和发送都换成记录的闭包（xctest 不是 app，默认实现什么也不做）。
 
 import AppKit
@@ -90,6 +90,30 @@ final class AgentNotificationsTests: XCTestCase {
         XCTAssertNil(added[0].trigger, "delivered right away")
         XCTAssertEqual(AgentNotice.target(first.userInfo), 7)
         XCTAssertNil(AgentNotice.target(["tab": NSNumber(value: 7)]), "not ours")
+    }
+
+    /// 终端程序的通知：标题、副标题、正文照给的放；silent 的不出声；和 agent 通知用同一个
+    /// identifier（同一个 tab 的互相替换），点了一样切 tab。
+    func testATerminalNotice() throws {
+        status = .authorized
+        notifications.post(
+            SystemNotice(tab: 7, title: "claude", subtitle: "Build", body: "Tests passed.", silent: false))
+        notifications.post(SystemNotice(tab: 7, title: "", body: "Done.", silent: true))
+        notifications.post(blocked)
+        let (loud, quiet) = (added[0].content, added[1].content)
+        XCTAssertEqual(loud.title, "claude")
+        XCTAssertEqual(loud.subtitle, "Build")
+        XCTAssertEqual(loud.body, "Tests passed.")
+        XCTAssertNotNil(loud.sound)
+        XCTAssertEqual(quiet.title, "Kelp")
+        XCTAssertEqual(quiet.subtitle, "")
+        XCTAssertEqual(quiet.body, "Done.")
+        XCTAssertNil(quiet.sound, "silent")
+        XCTAssertNotNil(added[2].content.sound, "agent notices make a sound")
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-7", "agent-7"])
+        XCTAssertEqual(loud.threadIdentifier, "agent-7")
+        XCTAssertEqual(AgentNotice.target(quiet.userInfo), 7)
+        XCTAssertEqual(notifications.posted, [7])
     }
 
     /// 点通知：清掉这一条，交给 open；关掉通知（dismiss）不算。不是这次运行发的（posted 里没有）也清。

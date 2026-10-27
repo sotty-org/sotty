@@ -12,6 +12,7 @@ mod links;
 mod measure;
 mod memory;
 mod mouse;
+mod notify;
 mod ops;
 mod osc;
 mod screen;
@@ -64,6 +65,8 @@ pub(crate) struct State {
     tabs: Vec<bool>,
     replies: Vec<u8>,
     events: Vec<TermEvent>,
+    /// 这次 feed 开始时 `events` 的长度：BEL 只和这之后的 Bell 合并（[`State::bell`]）。
+    feed_start: usize,
     palette: Palette,
     default_palette: Palette,
     title: String,
@@ -109,6 +112,10 @@ pub(crate) struct State {
     compress_all: bool,
     /// 收到过 OSC 7501：之后忽略 OSC 9;4 进度（规范要求 7501 优先）。
     status_seen: bool,
+    /// 发出过还没清掉的 OSC 9;4 进度：RIS 时补一个 `Progress(Clear)`。
+    progress_shown: bool,
+    /// OSC 99 还没收完的分段。
+    notifications: notify::Notifications,
     clipboard: kelp_core::ClipboardPolicy,
     /// 还没应答的 OSC 52 读取请求（剪贴板种类、请求用的终止符），按到达顺序。
     /// app 的 `reply_clipboard` 只应答其中最早的同种请求；没有请求时不应答，
@@ -526,6 +533,7 @@ impl Terminal {
                 tabs: default_tabs(cols),
                 replies: Vec::new(),
                 events: Vec::new(),
+                feed_start: 0,
                 palette: config.palette.clone(),
                 default_palette: config.palette,
                 title: String::new(),
@@ -554,6 +562,8 @@ impl Terminal {
                 viewport_moves: 0,
                 compress_all: compress_all_from_env(),
                 status_seen: false,
+                progress_shown: false,
+                notifications: Default::default(),
                 clipboard: config.clipboard,
                 clipboard_reads: Vec::new(),
                 modify_other_keys: 0,
@@ -822,6 +832,7 @@ impl TerminalCore for Terminal {
             return;
         }
         let was_held = self.st.sync_active();
+        self.st.feed_start = self.st.events.len();
         self.parser.advance(&mut self.st, bytes);
         if !self.st.sync_active() || !was_held {
             self.st.events.push(TermEvent::Damage);

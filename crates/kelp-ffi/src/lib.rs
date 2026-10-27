@@ -18,7 +18,7 @@ use std::ptr::NonNull;
 
 use kelp_appcore::config::RestoreMode;
 use kelp_appcore::mouse::ScrollDelta;
-use kelp_appcore::session::{DropAt, DropKind, Session};
+use kelp_appcore::session::{A11yAction, DropAt, DropKind, Session};
 use kelp_appcore::tabs::TabId;
 use kelp_appcore::window::{Rect, SurfaceTargetUnsafe, TitlebarMetrics, WindowId};
 use kelp_core::Appearance;
@@ -1498,6 +1498,51 @@ pub unsafe extern "C" fn kelp_window_a11y_index_at(
 
 /// # Safety
 ///
+/// 同 [`kelp_window_free`]；`out` 指着一个可写的 `kelp_string_s`，或者是 NULL（返回 false）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_a11y_chrome(win: *mut Window, out: *mut KelpString) -> bool {
+    entry("kelp_window_a11y_chrome", false, || {
+        if out.is_null() {
+            return false;
+        }
+        // SAFETY: 调用方保证。
+        let Some((a, id)) = (unsafe { window_ref(win, "kelp_window_a11y_chrome") }) else {
+            return false;
+        };
+        let Some(json) = a.a11y_chrome(id) else {
+            return false;
+        };
+        // SAFETY: 调用方保证 out 可写；上面查过不是 NULL。
+        unsafe { out.write(strings::give(json.into_bytes())) };
+        true
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_window_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_a11y_perform(
+    win: *mut Window,
+    kind: u8,
+    id: u64,
+    action: u8,
+) -> bool {
+    entry("kelp_window_a11y_perform", false, || {
+        let Some(action) = A11yAction::from_raw(action) else {
+            debug!("kelp_window_a11y_perform: action {action}");
+            return false;
+        };
+        // SAFETY: 调用方保证。
+        let Some((a, win)) = (unsafe { window_ref(win, "kelp_window_a11y_perform") }) else {
+            return false;
+        };
+        a.call_window(win, false, |s, _| s.a11y_perform(win, kind, id, action))
+    })
+}
+
+/// # Safety
+///
 /// 同 [`kelp_app_free`]。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_app_restore_mode(app: *mut App) -> u8 {
@@ -1631,6 +1676,8 @@ mod tests {
             kelp_window_a11y_view: fn(*mut Window, u64, *mut KelpA11yView) -> bool;
             kelp_window_a11y_range_rect: fn(*mut Window, u64, u64, u64, u64, *mut KelpRect) -> bool;
             kelp_window_a11y_index_at: fn(*mut Window, u64, u64, f64, f64, *mut u64) -> bool;
+            kelp_window_a11y_chrome: fn(*mut Window, *mut KelpString) -> bool;
+            kelp_window_a11y_perform: fn(*mut Window, u8, u64, u8) -> bool;
             kelp_app_restore_mode: fn(*mut App) -> u8;
             kelp_window_restorable_state: fn(*mut Window) -> KelpString;
             kelp_window_restore: fn(*mut Window, *const u8, usize) -> bool;

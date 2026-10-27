@@ -49,7 +49,7 @@ pub enum BlockedReason {
 }
 
 /// agent 当前的状态（设计草案 §6.8 的状态机）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentState {
     Idle,
     Working,
@@ -58,6 +58,20 @@ pub enum AgentState {
     Done,
     /// 出错结束，可能带原因（比如 `rate_limit`）。
     Error(Option<String>),
+}
+
+// 原因可能是 `kelp agent report` 的 msg 原文：只给字节数。
+impl std::fmt::Debug for AgentState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::Working => f.write_str("Working"),
+            Self::Blocked(reason) => f.debug_tuple("Blocked").field(reason).finish(),
+            Self::Done => f.write_str("Done"),
+            Self::Error(None) => f.write_str("Error(None)"),
+            Self::Error(Some(reason)) => write!(f, "Error(<{} bytes>)", reason.len()),
+        }
+    }
 }
 
 /// 信号来源，按可信度从高到低排列。
@@ -72,7 +86,7 @@ pub enum Source {
 }
 
 /// 一路信号说的一件事。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Signal {
     pub source: Source,
     /// `None` 表示这一路不再有状态（OSC 的 `state=clear`、会话结束）。
@@ -80,4 +94,22 @@ pub struct Signal {
     pub at: Instant,
     /// 给人看的补充说明，比如 Claude 7501 的 msg（"approve Bash: …"）。显示前 app 要清理。
     pub detail: Option<String>,
+}
+
+// 说明可能带路径、命令行：只给字节数。
+impl std::fmt::Debug for Signal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            source,
+            state,
+            at,
+            detail,
+        } = self;
+        f.debug_struct("Signal")
+            .field("source", source)
+            .field("state", state)
+            .field("at", at)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
+            .finish()
+    }
 }

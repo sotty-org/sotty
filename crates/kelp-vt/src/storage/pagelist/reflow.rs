@@ -566,7 +566,11 @@ impl PageList {
         let n = self.pages.len();
         self.history_bytes = 0;
         for i in 0..n {
-            let bytes = if i + 1 < n { self.page(i).bytes() } else { 0 };
+            let bytes = if i + 1 < n {
+                self.page_mut(i).settle()
+            } else {
+                0
+            };
             self.accounted[i] = bytes;
             self.history_bytes += bytes;
         }

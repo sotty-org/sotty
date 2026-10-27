@@ -25,7 +25,7 @@ use crate::{AgentKind, AgentState, Signal, Source};
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(1);
 
 /// tab 上要显示的东西。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Status {
     pub agent: Option<AgentKind>,
     pub state: AgentState,
@@ -38,7 +38,31 @@ pub struct Status {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+// 说明可能带路径、命令行，会话名可能是用户写的：都只给字节数。
+impl std::fmt::Debug for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            agent,
+            state,
+            since,
+            detail,
+            bypass,
+            session_id,
+            name,
+        } = self;
+        f.debug_struct("Status")
+            .field("agent", agent)
+            .field("state", state)
+            .field("since", since)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
+            .field("bypass", bypass)
+            .field("session_id", session_id)
+            .field("name_bytes", &name.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct PaneAgent {
     agent: Option<AgentKind>,
     pid: Option<u32>,
@@ -47,6 +71,28 @@ pub struct PaneAgent {
     bypass: bool,
     /// 按 [`Source`] 的值下标，每路最近的一条。
     signals: [Option<Signal>; 3],
+}
+
+// 会话名只给字节数，理由同 [`Status`]。
+impl std::fmt::Debug for PaneAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            agent,
+            pid,
+            session_id,
+            name,
+            bypass,
+            signals,
+        } = self;
+        f.debug_struct("PaneAgent")
+            .field("agent", agent)
+            .field("pid", pid)
+            .field("session_id", session_id)
+            .field("name_bytes", &name.as_ref().map(String::len))
+            .field("bypass", bypass)
+            .field("signals", signals)
+            .finish()
+    }
 }
 
 impl PaneAgent {
@@ -268,6 +314,7 @@ mod tests {
             state,
             agent: Some(AgentKind::Claude),
             detail: None,
+            title: None,
         }
     }
 
@@ -502,6 +549,7 @@ mod tests {
                 state: Some(AgentState::Blocked(Some(BlockedReason::Permission))),
                 agent: Some(AgentKind::Claude),
                 detail: Some("approve Bash: ls".into()),
+                title: None,
             },
             t0,
         );
@@ -602,5 +650,74 @@ mod tests {
             t0
         ));
         assert_eq!(state(&a), Some(AgentState::Working));
+    }
+
+    /// 说明、会话名、出错原因可能带路径和命令行，Debug 里只有字节数。
+    #[test]
+    fn debug_leaves_out_details_and_names() {
+        let t0 = Instant::now();
+        let mut a = PaneAgent::default();
+        let detected = DetectedAgent {
+            kind: AgentKind::Claude,
+            pid: 10,
+            version: None,
+            bypass: false,
+        };
+        let session = ClaudeSession {
+            session_id: Some("s-1".into()),
+            name: Some("fix ~/secret-repo".into()),
+            cwd: None,
+            state: Some(AgentState::Working),
+        };
+        a.on_detected(Some(detected), Some(session), t0);
+        a.on_osc(
+            OscOutcome {
+                state: Some(AgentState::Blocked(None)),
+                agent: Some(AgentKind::Claude),
+                detail: Some("approve Bash: cat ~/.ssh/id_ed25519".into()),
+                title: None,
+            },
+            t0,
+        );
+        a.on_report(
+            Some(AgentState::Error(Some("quota for ~/work".into()))),
+            Some(10),
+            t0,
+        );
+        let shown = format!("{a:?}");
+        for raw in ["secret-repo", ".ssh", "~/work"] {
+            assert!(!shown.contains(raw), "{raw} leaked: {shown}");
+        }
+        for want in [
+            "name_bytes: Some(17)",
+            "detail_bytes: Some(35)",
+            "Error(<16 bytes>)",
+            "s-1",
+        ] {
+            assert!(shown.contains(want), "{want} missing: {shown}");
+        }
+
+        let status = Status {
+            agent: Some(AgentKind::Claude),
+            state: AgentState::Error(Some("quota for ~/work".into())),
+            since: t0,
+            detail: Some("approve Bash: cat ~/.ssh/id_ed25519".into()),
+            bypass: true,
+            session_id: Some("s-1".into()),
+            name: Some("fix ~/secret-repo".into()),
+        };
+        let shown = format!("{status:?}");
+        for raw in ["secret-repo", ".ssh", "~/work"] {
+            assert!(!shown.contains(raw), "{raw} leaked: {shown}");
+        }
+        for want in [
+            "name_bytes: Some(17)",
+            "detail_bytes: Some(35)",
+            "Error(<16 bytes>)",
+            "bypass: true",
+            "s-1",
+        ] {
+            assert!(shown.contains(want), "{want} missing: {shown}");
+        }
     }
 }

@@ -6,13 +6,14 @@ use crate::group_drag::{self, Drop};
 use crate::groups::{self, Basis, Group, GroupKey};
 
 impl Session {
-    /// `win` 的侧栏分成的组，组内按 tab 列表的顺序（§2）。不分组、tab 在上方时是 None。
+    /// `win` 的 tab 分成的组，组内按 tab 列表的顺序（§2）。tab 在侧栏和上方时一样；不分组时是 None。
     ///
     /// 推导出的依据变了的覆盖在这里作废。按文件夹分组时，还没找过的项目根交给后台线程，
-    /// 找完以后重画。
+    /// 找完以后重画。冻结着时（[`Session::holds_groups`]）tab 留在冻结时的组里。
     pub(super) fn sidebar_groups(&mut self, win: WindowId) -> Option<Vec<Group>> {
         let by = self.group_by;
-        if by == GroupBy::None || self.config.window.tab_position == TabPlacement::Top {
+        let mut held = self.hold_groups(win);
+        if by == GroupBy::None {
             return None;
         }
         let order: Vec<TabId> = self.windows.get(win)?.tabs.iter().collect();
@@ -20,14 +21,94 @@ impl Session {
         let mut wanted = Vec::new();
         let mut keys = HashMap::new();
         for &tab in &order {
-            if let Some(derived) = self.derived(by, tab, now, &mut wanted) {
-                keys.insert(tab, self.overrides.resolve(by, tab, derived));
+            if let Some(key) = held.as_ref().and_then(|held| held.get(&tab)) {
+                keys.insert(tab, key.clone());
+            } else if let Some(derived) = self.derived(by, tab, now, &mut wanted) {
+                let key = self.overrides.resolve(by, tab, derived);
+                // 冻结着时新开的 tab 马上放进它的组，之后也冻结在那里。
+                if let Some(held) = held.as_mut() {
+                    held.insert(tab, key.clone());
+                }
+                keys.insert(tab, key);
             }
+        }
+        if let Some(w) = self.windows.view_mut(win) {
+            w.held_groups = held;
         }
         self.find_roots(wanted);
         Some(groups::arrange(by, &order, |tab| {
             keys.get(&tab).cloned().unwrap_or(GroupKey::Other)
         }))
+    }
+
+    /// 取出 `win` 冻结着的组成员（`View::held_groups`），用完放回去。该冻结时还没冻结的，按上一帧
+    /// 画出来的组冻结；不该冻结时清掉，返回 None。
+    fn hold_groups(&mut self, win: WindowId) -> Option<HashMap<TabId, GroupKey>> {
+        let hold = self.holds_groups(win);
+        let w = self.windows.view_mut(win)?;
+        let held = w.held_groups.take().filter(|_| hold);
+        if !hold || held.is_some() {
+            return held;
+        }
+        let shown = match &w.groups {
+            Some((GroupBy::Status, groups)) => groups.as_slice(),
+            _ => &[],
+        };
+        Some(
+            shown
+                .iter()
+                .flat_map(|g| g.tabs.iter().map(|&tab| (tab, g.key.clone())))
+                .collect(),
+        )
+    }
+
+    /// `win` 的组该不该冻结（§15）：按状态分组、tab 在上方时，窗口在前台、指针停在 tab 条上，
+    /// 或者正在拖动（栏里拖 tab，或者 tab、pane 的系统拖动），状态变了只换图标，不换组，免得要点
+    /// 的 tab、要放的落点从指针下面挪走。系统拖动只在源窗口还开着时算：源窗口关了，拖的东西也
+    /// 跟着关了。按项目分组时组很少变，不冻结。
+    pub(super) fn holds_groups(&self, win: WindowId) -> bool {
+        if self.group_by != GroupBy::Status {
+            return false;
+        }
+        let Some(ws) = self.windows.get(win) else {
+            return false;
+        };
+        let Some(w) = ws.view.as_ref() else {
+            return false;
+        };
+        if w.chrome.placement != TabPlacement::Top {
+            return false;
+        }
+        let dragging = self
+            .system_drag
+            .is_some_and(|d| self.windows.get(d.source).is_some_and(|s| !s.closing));
+        if ws.tab_drag.is_some() || dragging {
+            return true;
+        }
+        w.focused
+            && ws.pointer.is_some_and(|pos| {
+                let (x, y) = Self::logical(w, pos);
+                chrome::contains(w.chrome.tab_strip, x, y)
+            })
+    }
+
+    /// 指针离开 tab 条、离开窗口，窗口失焦，或者拖完了：`win` 冻结着的组不该再冻结时重画，画帧前
+    /// 按新的状态重排，换了组的 tab 滑过去。
+    pub(super) fn thaw_groups(&mut self, win: WindowId) {
+        let held = self
+            .windows
+            .view(win)
+            .is_some_and(|w| w.held_groups.is_some());
+        if held && !self.holds_groups(win) {
+            self.redraw(win);
+        }
+    }
+
+    /// 对每个窗口做一次 [`Session::thaw_groups`]：拖动结束、源窗口关掉时。
+    pub(super) fn thaw_all_groups(&mut self) {
+        for id in self.windows.ids() {
+            self.thaw_groups(id);
+        }
     }
 
     /// `tab` 按 `by` 推导出的组和依据（不管覆盖）。按文件夹分组、项目根还没找过时，cwd 放进
@@ -93,6 +174,13 @@ impl Session {
         if let Some(to) = to {
             ws.tabs.move_tab(from, to);
         }
+        // 冻结着的组跟着这次放下改，不等解冻。
+        if let Some(mut held) = self.hold_groups(win) {
+            held.insert(tab, group.key.clone());
+            if let Some(w) = self.windows.view_mut(win) {
+                w.held_groups = Some(held);
+            }
+        }
         let mut wanted = Vec::new();
         if let Some(derived) = self.derived(by, tab, Instant::now(), &mut wanted) {
             self.overrides.place(by, tab, group.key, derived);
@@ -101,8 +189,8 @@ impl Session {
         self.redraw(win);
     }
 
-    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）。点击、悬停、滚动都按它排。组变了，
-    /// 指针下面可能换了一行，重新算悬停。
+    /// 画帧前刷新 `win` 上一帧排好的组（`View::groups`）和组标签的宽度（`View::group_labels`）。
+    /// 点击、悬停、滚动都按它们排。变了的话指针下面可能换了一行，重新算悬停。
     pub(super) fn refresh_groups(&mut self, win: WindowId) {
         let groups = self
             .sidebar_groups(win)
@@ -110,10 +198,51 @@ impl Session {
         let Some(w) = self.windows.view_mut(win) else {
             return;
         };
+        let mut changed = false;
         if w.groups != groups {
             w.groups = groups;
+            changed = true;
+            w.renumber_a11y_groups();
+        }
+        // 宽度跟着组名、个数、收起和最急的状态变，这些不一定换组，所以每帧都量。
+        let labels = self.group_labels(win);
+        if let Some(w) = self.windows.view_mut(win)
+            && w.group_labels != labels
+        {
+            w.group_labels = labels;
+            changed = true;
+        }
+        if changed {
             self.rehover(win);
         }
+    }
+
+    /// tab 在上方分组时各组标签的宽度，按 `View::groups` 量，内容没变的标签用上次量的
+    /// （`View::label_widths`）；侧栏和不分组时是空的。
+    fn group_labels(&mut self, win: WindowId) -> Vec<f32> {
+        let Some(w) = self.windows.view_mut(win) else {
+            return Vec::new();
+        };
+        if w.chrome.placement != TabPlacement::Top {
+            return Vec::new();
+        }
+        let mut cache = std::mem::take(&mut w.label_widths);
+        // tab 栏要重建：字体、scale 可能变了，之前量的不算数。
+        if w.tab_bar.is_none() {
+            cache.clear();
+        }
+        let Some(ws) = self.windows.get(win) else {
+            return Vec::new();
+        };
+        let Some(w) = ws.view.as_ref() else {
+            return Vec::new();
+        };
+        let headers = self.group_headers(ws, Instant::now());
+        let widths = cache.widths(&headers, |h| tabbar::label_width(&w.tab_ui, h));
+        if let Some(w) = self.windows.view_mut(win) {
+            w.label_widths = cache;
+        }
+        widths
     }
 
     /// 侧栏的行变了（换组、收起、展开）：按指针现在的位置重新算 tab 栏的悬停，变了才重画。
@@ -311,20 +440,17 @@ impl WindowState {
             .collect()
     }
 
-    /// 分组的侧栏里栏内拖动时现在松手会落在哪（§6），按没有空位的布局找。不分组、没在拖、指针
-    /// 在侧栏外面（松开就是取消）时为 None。
+    /// 分组时栏内拖动时现在松手会落在哪（§6），按没有空位的布局找。不分组、没在拖、指针在 tab 栏
+    /// 外面（松开就是取消）时为 None。
     pub(super) fn group_drop(&self, v: &View, drag: &TabDrag) -> Option<Drop> {
         let rows = sidebar_rows(v, &self.tabs)?;
         let layout = self.tab_layout(v);
         let lead = drag.lead(&layout)?;
+        // 被拖的 tab 沿排列方向的一半：侧栏是行高，横排是 tab 宽。
+        let t = layout.tabs.get(drag.from())?.tab;
+        let half = if layout.vertical { t.h } else { t.w } / 2.0;
         let collapsed = |g: usize| self.group_collapsed(v, g);
-        group_drag::target(
-            &layout,
-            &rows,
-            collapsed,
-            Some(drag.from()),
-            lead + tabbar::ROW_HEIGHT / 2.0,
-        )
+        group_drag::target(&layout, &rows, collapsed, Some(drag.from()), lead + half)
     }
 
     /// 第 `g` 个组收起着（按上一帧排好的组）。
@@ -348,7 +474,7 @@ impl WindowState {
 
     /// 系统拖动经过分组侧栏、指针在 `at`（逻辑 pt）时松手会落在哪（§6）：按没有空位的行找，拖的
     /// 东西不在这些行里，指针越过一行的中线就算越过了它。窗口里只有拖出去的那个 tab 时它还占着
-    /// 一行，跳过这一行，和栏里拖它一样。不分组、侧栏折叠着、指针不在侧栏上时为 None。
+    /// 一行，跳过这一行，和栏里拖它一样。不分组、侧栏折叠着、指针不在 tab 栏上时为 None。
     pub(super) fn group_drop_at(
         &self,
         v: &View,
@@ -357,12 +483,19 @@ impl WindowState {
     ) -> Option<Drop> {
         let rows = self.rows_without(v, torn)?;
         let scroll = tab_scroll(v, &self.tabs);
-        let layout = tabbar::layout_for_rows(&v.chrome, Some(&rows), self.tabs.len(), scroll);
+        let layout = tabbar::layout_for_rows(
+            &v.chrome,
+            Some(&rows),
+            &v.group_labels,
+            self.tabs.len(),
+            scroll,
+        );
         if layout.collapsed || !chrome::contains(layout.bar, at.0, at.1) {
             return None;
         }
         let collapsed = |g: usize| self.group_collapsed(v, g);
-        group_drag::target(&layout, &rows, collapsed, torn, at.1)
+        let center = if layout.vertical { at.1 } else { at.0 };
+        group_drag::target(&layout, &rows, collapsed, torn, center)
     }
 
     /// 系统拖动经过时的落点（[`DropMark::Group`]）。
@@ -394,8 +527,10 @@ impl WindowState {
             _ => None,
         };
         let mut layout = match &moved {
-            Some(moved) => tabbar::layout_for_rows(&v.chrome, Some(moved), count + 1, scroll),
-            None => tabbar::layout_for_rows(&v.chrome, Some(&rows), count, scroll),
+            Some(moved) => {
+                tabbar::layout_for_rows(&v.chrome, Some(moved), &v.group_labels, count + 1, scroll)
+            }
+            None => tabbar::layout_for_rows(&v.chrome, Some(&rows), &v.group_labels, count, scroll),
         };
         let slot = match (drop, &moved) {
             (Some(Drop::Row { .. }), Some(_)) => layout.tabs.get(gap).map(|t| t.tab),
@@ -408,7 +543,13 @@ impl WindowState {
             (None, Some(_)) => {
                 let mut sized = rows.clone();
                 sized.push(tabbar::Row::Tab(gap));
-                let l = tabbar::layout_for_rows(&v.chrome, Some(&sized), count + 1, scroll);
+                let l = tabbar::layout_for_rows(
+                    &v.chrome,
+                    Some(&sized),
+                    &v.group_labels,
+                    count + 1,
+                    scroll,
+                );
                 l.tabs.get(gap).map(|t| (t.tab.w, t.tab.h))
             }
             (None, None) => None,
@@ -437,6 +578,7 @@ impl WindowState {
             Some(moved) => tabbar::layout_for_rows(
                 &v.chrome,
                 Some(moved),
+                &v.group_labels,
                 self.tabs.len(),
                 tab_scroll(v, &self.tabs),
             ),

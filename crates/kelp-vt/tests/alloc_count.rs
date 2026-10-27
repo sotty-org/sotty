@@ -84,24 +84,59 @@ fn terminal(cols: u16, rows: u16, scrollback_bytes: usize) -> Terminal {
     })
 }
 
-/// 每行 80 字节的输出（PTY 把 \n 换成 \r\n）：`plain` 是 `yes` 那样的纯文本，否则每行换一种前景色。
-/// 按 PTY 线程每次持锁的 64 KiB 一块喂，每块之后像宿主那样取走事件。返回每 MB 的分配次数和喂完时的 scrollback 行数。
-fn per_mb(t: &mut Terminal, mb: usize, plain: bool) -> Vec<(u64, usize)> {
-    let mut block = Vec::with_capacity(1 << 20);
+/// 喂的输出，每行 80 格（PTY 把 \n 换成 \r\n）。
+#[derive(Clone, Copy, Debug)]
+enum Load {
+    /// `yes` 那样的纯文本。
+    Plain,
+    /// 每行换一种前景色（8 种）。
+    Colored,
+    /// 每格一种样式，`n` 种轮着用（前景 256 种 × 背景 16 种）。
+    Styles(usize),
+    /// 每 4 格一个带组合字符的 é。
+    Marks,
+}
+
+/// 1 MB 左右的一块输出。
+fn block(load: Load) -> Vec<u8> {
+    let mut block = Vec::with_capacity(1 << 21);
     let mut i = 0;
     while block.len() < 1 << 20 {
-        if plain {
-            block.extend_from_slice(&[b'y'; 78]);
-        } else {
-            block.extend_from_slice(format!("\x1b[3{}m", i % 8).as_bytes());
-            block.extend_from_slice(&[b'y'; 73]);
+        match load {
+            Load::Plain => block.extend_from_slice(&[b'y'; 78]),
+            Load::Colored => {
+                block.extend_from_slice(format!("\x1b[3{}m", i % 8).as_bytes());
+                block.extend_from_slice(&[b'y'; 73]);
+            }
+            Load::Styles(n) => {
+                for x in 0..80 {
+                    let k = (i * 80 + x) % n;
+                    block.extend_from_slice(
+                        format!("\x1b[38;5;{};48;5;{}my", k % 256, k / 256 % 16).as_bytes(),
+                    );
+                }
+                block.extend_from_slice(b"\x1b[m");
+            }
+            Load::Marks => {
+                for _ in 0..20 {
+                    block.extend_from_slice("e\u{301}yyy".as_bytes());
+                }
+            }
         }
         block.extend_from_slice(b"\r\n");
         i += 1;
     }
+    block
+}
+
+/// 按 PTY 线程每次持锁的 64 KiB 一块喂，每块之后像宿主那样取走事件。每块约 1 MB，返回每块的分配次数、
+/// 喂完时的 scrollback 行数和用时。
+fn per_mb(t: &mut Terminal, mb: usize, load: Load) -> Vec<(u64, usize, Duration)> {
+    let block = block(load);
     let mut events = Vec::with_capacity(16);
     (0..mb)
         .map(|_| {
+            let start = Instant::now();
             let n = count(|| {
                 for chunk in block.chunks(u16::MAX as usize) {
                     t.advance(chunk, Instant::now());
@@ -109,25 +144,40 @@ fn per_mb(t: &mut Terminal, mb: usize, plain: bool) -> Vec<(u64, usize)> {
                     events.clear();
                 }
             });
-            (n, t.history())
+            let took = start.elapsed() * (1 << 20) / block.len() as u32;
+            (n, t.history(), took)
         })
         .collect()
 }
 
 const SIZES: [(u16, u16); 4] = [(80, 24), (120, 40), (200, 50), (400, 120)];
+const LOADS: [Load; 5] = [
+    Load::Plain,
+    Load::Colored,
+    Load::Styles(64),
+    Load::Styles(4096),
+    Load::Marks,
+];
 
 #[test]
 #[ignore = "量数用：cargo test --release -p kelp-vt --test alloc_count -- --ignored --nocapture"]
 fn report_scrollback_allocs() {
-    for plain in [true, false] {
+    for load in LOADS {
         for (cols, rows) in SIZES {
             let mut t = terminal(cols, rows, 10 << 20);
-            let r = per_mb(&mut t, 40, plain);
-            let line: Vec<String> = r.iter().map(|(n, _)| n.to_string()).collect();
-            let h: Vec<String> = r.iter().step_by(10).map(|(_, h)| h.to_string()).collect();
-            let kind = if plain { "纯文本" } else { "带颜色" };
+            let r = per_mb(&mut t, 40, load);
+            let line: Vec<String> = r.iter().map(|(n, _, _)| n.to_string()).collect();
+            let h: Vec<String> = r
+                .iter()
+                .step_by(10)
+                .map(|(_, h, _)| h.to_string())
+                .collect();
+            // 后一半 scrollback 已经满了，按它算吞吐。
+            let full = &r[20..];
+            let secs: f64 = full.iter().map(|(_, _, d)| d.as_secs_f64()).sum();
             println!(
-                "{kind} {cols}x{rows}：每 MB {}；scrollback 行数（每 10 MB）{}",
+                "{load:?} {cols}x{rows}：满了以后 {:.0} MB/s；每 MB 分配 {}；scrollback 行数（每 10 MB）{}",
+                full.len() as f64 / secs,
                 line.join(" "),
                 h.join(" ")
             );
@@ -136,19 +186,24 @@ fn report_scrollback_allocs() {
 }
 
 /// scrollback 满了以后换页不分配：修剪下来的页留着行数组、样式 id 查数组重用。原来每换一页分配 10 次
-/// （行数组从空长回去 9 次，查数组 1 次），80×24 每 MB 180 次，400×120 每 MB 816 次。
+/// （行数组从空长回去 9 次，查数组 1 次），80×24 每 MB 180 次，400×120 每 MB 816 次。样式表和旁表的
+/// 容量也留着（页进 scrollback 时按整页留，见 `storage::Room`），样式表压缩时原地挪。
 #[test]
 fn full_scrollback_does_not_allocate() {
-    for plain in [true, false] {
-        for (cols, rows) in [(80, 24), (400, 120)] {
-            // 1 MiB 的上限，喂 2 MB 就满了。
+    // 全压模式（开 invariants、设 KELP_VT_COMPRESS_ALL）每次 advance 以后都把历史页压掉，压缩本来就要
+    // 分配编码缓冲，修剪掉的压着的页也不回 pool，"满了以后不分配"在这个模式下不成立。
+    if cfg!(feature = "invariants") && std::env::var_os("KELP_VT_COMPRESS_ALL").is_some() {
+        eprintln!("全压模式下跳过");
+        return;
+    }
+    for load in LOADS {
+        // 250×110 换页时旧页留下 131 行当历史，最后一页写满是它的 1.8 倍；400×120 换页时拷历史行。
+        for (cols, rows) in [(80, 24), (250, 110), (400, 120)] {
+            // 1 MiB 的上限：纯文本喂 2 MB 就满了，每格换样式的输出一行的字节多，要喂 5 MB，pool 里也有页。
             let mut t = terminal(cols, rows, 1 << 20);
-            per_mb(&mut t, 2, plain);
-            let n = per_mb(&mut t, 1, plain)[0].0;
-            assert_eq!(
-                n, 0,
-                "{cols}x{rows}，plain {plain}：满了以后每 MB 分配 {n} 次"
-            );
+            per_mb(&mut t, 5, load);
+            let n = per_mb(&mut t, 1, load)[0].0;
+            assert_eq!(n, 0, "{cols}x{rows}，{load:?}：满了以后每 MB 分配 {n} 次");
         }
     }
 }

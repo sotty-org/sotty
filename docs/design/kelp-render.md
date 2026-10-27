@@ -288,13 +288,13 @@ enum Slot {
 
 - 每个 pane 的矩形先扣掉四周的留白（`DEFAULT_PADDING` 6 pt），能放下几行几列由 `grid_size_for` 定。放下整行整列以后剩下的空白（不到一格）上下、左右平分，奇数的那 1 px 给底边和右边。
   - 以前网格贴左上角，余量全在底边和右边。底边空白最多是 6 pt 加上将近一行，一眼看得出不对称。
-- 第一个格子的左上角只在一处算：`Renderer::grid_origin_for(rect)`。`Frame::pane` 画网格、光标、选区、图片、IME 候选窗的位置都从这里来；session 把指针换算成格子（选区、上报鼠标、自动滚动的上下边、URL 悬停）用的 `PaneGeom` 也调它，不另算。滚动条按 pane 的矩形算，不受影响。
+- 第一个格子的左上角只在一处算：`Renderer::grid_origin_for(rect, pane)`。`Frame::pane` 画网格、光标、选区、图片、IME 候选窗的位置都从这里来；session 把指针换算成格子（选区、上报鼠标、自动滚动的上下边、URL 悬停）用的 `PaneGeom` 也调它，不另算。滚动条按 pane 的矩形算，不受影响。
 - 默认就这样，没有设置项。别的终端里 ghostty 的 `window-padding-balance`、alacritty 的 `window.dynamic_padding` 是同一个做法，它们默认都是关的：
   - ghostty：【事实，读源码 `experiments/.tools/ghostty` 765ea37a，`src/config/Config.zig:2048`】`window-padding-balance` 的默认值是 `.false`。
   - alacritty：【事实，读 crates.io 上 alacritty 0.17.0 的源码 `src/config/window.rs`】`dynamic_padding` 是 `bool`，`Default` 里取 `Default::default()`，也就是 false。
 - 1.5 倍、矩形的边落在半个像素上时，`grid_origin_for` 和画出来的第一个格子也对得上（`tests/it/splits.rs` 的 `the_grid_origin_matches_the_drawing_at_one_and_a_half`）。这时左右的余量可能差 −1 到 +2 px，是取整造成的【推断，a5b 复查时的估算，没量过】，不处理。
 - 分屏时每个 pane 在自己的矩形里各自居中，分隔线两边的留白可能差几个像素。
-- 代价：拖动改窗口大小时，窗口每变 2 px 内容挪 1 px，多放下一行或一列时再往回跳半格。以前只有底边和右边在变。现在拖动期间贴左上角、松手再居中，见下面“拖窗口边缘期间贴左上角”。
+- 代价：拖动改窗口大小时，窗口每变 2 px 内容挪 1 px，多放下一行或一列时再往回跳半格。以前只有底边和右边在变。现在拖动期间网格停在开始拖时的位置、松手再居中，见下面“拖动改尺寸期间停住网格”。
 - **拖动改尺寸时内容锯齿挪动**（backlog，2026-10-22 调查，只读代码加离屏计算，没开窗口）：
   - 【实测】离屏渲染器，2x，按 1 pt 一步扫窗口的宽和高，看 `grid_origin_for`。默认字体的格子是 16×31 px：
     - 宽 604→611 pt 时原点 12→19 px，每 1 pt 右移 1 px；到 612 pt 多出一列，跳回 12 px。
@@ -309,26 +309,28 @@ enum Slot {
   - 【推断】原因是居中公式本身：`spare = floor((宽 − 2·留白 − 列数·格宽) / 2)`。就算每一帧都按时、按新尺寸画对，原点也是一条锯齿线，和 present 同不同步无关。
   - 【推断】`contentsGravity = topLeft` 只在旧帧露出来时起作用：旧帧贴左上角，带着旧的居中偏移；新帧居中，两者差一段挪动量。同步 present 起作用的话旧帧不会露出来，在真实窗口里是否如此还没确认（§8.2 C 没做）。所以手动看时要分清两种现象：连续的锯齿是公式造成的；单独闪一下的错位，说明同步没起作用。
   - 当时的两个选项：a. 拖动期间贴左上角、松手再居中；b. 默认不居中，做成设置项（等于退回用户报过的“下面的空间留太大了”）。`contentResizeIncrements` 不行，理由见下一条。orchestrator 选了 a。
-- **拖窗口边缘期间贴左上角**（kelp-f6 2026-10-22 定）：最终的布局还是居中，只是拖动期间不居中，余量都留在右边和底边。
-  - 代价：拖动的第一帧从居中跳到左上角，松手再跳回居中，每次最多半格。两次跳动换掉了拖动中连续的锯齿，orchestrator 认可。
-  - 渲染器：`Renderer::set_center_grid(false)` 时 `grid_origin_for` 不平分余量。原点变了，`PaneView` 本来就会整屏重建。
-  - session：`Session::set_live_resize(win, bool)`。true 时关掉居中；变回 false 时重新居中，并要一帧。指针换算格子的 `PaneGeom` 也按 `grid_origin_for` 算，跟着一起变。
+- **拖动改尺寸期间停住网格**（2026-10-22 定拖动期间不居中；2026-10-26 改成停在开始拖时的位置、只停在变的方向）：最终的布局还是居中，只是拖动期间不按居中公式挪。
+  - 停住的方向上，网格离留白的距离沿用这个 pane 开始停时（上一帧）的：按下还没动时不跳，开始拖时也不跳。尺寸变了，多出或少掉的空白都落在右边或底边。放不下时（剩下的空白比那段距离小）夹到剩下的空白以内，网格不超出 pane 的留白；空出来了再回到原处。
+  - 只停尺寸在变的方向：拖侧栏分隔条、左右分屏的竖线时只有宽度在变，只停水平方向，垂直方向照常居中（这期间窗口变高也居中）；拖上下分屏的横线反过来；拖窗口边缘两个方向都停。
+    - 原因：以前一按下就两个方向都贴左上角，拖侧栏时鼠标还没动，内容就往上挪约 6 pt、往左挪约 1.5 pt，高度根本没变也挪。
+  - 代价：松手跳回居中，最多半格。拖动中连续的锯齿没有了。
+  - 渲染器：`Renderer::set_grid_hold([x, y])` 按方向停住。每个 `PaneView` 记着网格离留白多出的距离（没停的方向每帧更新，停住的方向保持开始停时的），`Frame::pane` 和 `grid_origin_for(rect, pane)` 都按它算，两边一致；pane 挪到别的窗口时也留着。原点变了，`PaneView` 本来就会整屏重建。
+  - session：`Session::sync_grid_hold` 合起 `live_resize`、`split_drag`（按分隔线的方向）、`sidebar_drag` 算出停哪个方向。有方向放开时要一帧。指针换算格子的 `PaneGeom` 拿同一个 pane 的 `PaneView` 调 `grid_origin_for`，跟着一起变。
+  - 拖窗口边缘的开始和结束：`Session::set_live_resize(win, bool)`。
   - Swift：`TerminalView` 在 `viewWillStartLiveResize` 和 `viewDidEndLiveResize` 里调 `kelp_window_live_resize`（kelp.h）。
   - winit：没有拖动开始和结束的事件，kelp-app 在 Resized 里和每轮 `about_to_wait` 读 `NSView.inLiveResize`（kelp-platform `in_live_resize`），推给 `set_live_resize`。
     - 拖动期间每次改尺寸，session 都定一个 `RESIZE_SYNC`（300 ms）之后的唤醒；到点还在拖就接着定。所以松手以后就算没有别的事件，最迟 300 ms 也会醒来，读到拖动结束，重新居中。
     - 【推断】松手以后 winit 多半马上就有一轮 `about_to_wait`，那时就会居中，300 ms 只是保底。没在真实窗口里看过。
-    - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中，不会先贴左上角、再跳回来。【待验证】按代码是这样（这些改尺寸不经过 live resize），真实窗口里没看过，见 §8.2 C。
+    - 读 `inLiveResize` 的另一个好处：进出全屏、缩放按钮这些不是拖动的改尺寸照旧直接居中。【待验证】按代码是这样（这些改尺寸不经过 live resize），真实窗口里没看过，见 §8.2 C。
     - 拖动开始时（`set_live_resize(true)`）也定一个唤醒：按住边缘一直没动就松手时，之后一次改尺寸都没有，靠它读到拖动结束。
     - 这些唤醒本身不画。起初每次醒来都多画一帧（【实测】Swift 测试里按住不动约 300 ms 后出一帧），原因是 `timer_fired` 不管变没变一律重画，已经去掉，见 macos-shell.md §3.5"空闲时不要帧"。
   - Swift 保底：`TerminalWindowController.windowDidEndLiveResize` 也调 `kelp_window_live_resize(false)`，view 的结束事件没到（比如拖动中 view 换了位置）时网格照样回到居中。拖动的开始和结束只靠这两个回调，Swift 不在 tick 之前读 `view.inLiveResize`。
-  - 已知的小偏差：拖动开始时指针换算（`PaneGeom`）当场换成左上角的原点，屏幕上还是上一帧居中的画面，下一帧才跟上。这一帧之内点击、选择会偏最多半格。拖动中用户在拖边缘，不会同时点终端，所以没处理。
-  - 拖分屏的分隔线、拖 Rust 画的侧栏分隔条时 pane 的尺寸也在连续变，同样处理（kelp-f6 2026-10-22 定，不改 ABI）：session 内部判断 `split_drag`、`sidebar_drag`，和 `live_resize` 合起来决定居不居中（`Session::sync_centering`）。
-    - `render()` 每帧先同步一次，所以拖动的第一帧就贴左上角。
-    - 松手、关 tab、失焦都会结束拖动，下一轮 `tick` 发现变回居中，要一帧。
+  - 拖分隔线、分隔条的开始和结束散在好几处（按下、松手、关 tab、失焦……），不在每处切换：`render()` 每帧先同步一次，`tick` 里也同步，发现有方向放开就要一帧。
   - 测试：
-    - kelp-render `splits::the_grid_hugs_the_top_left_while_centering_is_off`：关掉居中时，第一个格子贴着留白画；打开后同一个 `PaneView` 回到居中的位置。
-    - kelp-appcore `the_grid_hugs_the_top_left_while_the_window_edge_is_dragged`：拖动期间原点贴左上角，`PaneGeom` 和渲染器一致；定时和续定；松手居中并要一帧；状态没变时不要帧；不是拖动的改尺寸居中、不定时。
-    - kelp-appcore `the_grid_hugs_the_top_left_while_a_divider_is_dragged`：拖分隔线、拖侧栏分隔条期间都贴左上角；松手、失焦以后 tick 重新居中并要一帧。【实测】4 个变异都被抓到：判断里漏掉分隔线、漏掉侧栏分隔条、tick 不要帧、`render()` 不先同步。
+    - kelp-render `splits::a_held_axis_keeps_its_place_and_is_clamped`：停住水平方向时 x 留在原处、y 照常居中；放不下时夹住，宽回来回到原处；放开回到居中；`grid_origin_for` 和画出来的第一个格子一致。
+    - kelp-appcore `the_grid_holds_still_while_the_window_edge_is_dragged`：按住边缘不跳；拖动中两个方向都停在原处，`PaneGeom` 和渲染器一致；定时和续定；松手居中并要一帧；状态没变时不要帧；不是拖动的改尺寸居中、不定时。
+    - kelp-appcore `a_held_grid_is_clamped_when_it_no_longer_fits`：拖窄到放不下时余量等于剩下的空白，放回原宽度回到原处。
+    - kelp-appcore `the_grid_holds_the_dragged_axis_while_a_divider_is_dragged`：左右分屏的竖线、侧栏分隔条按下不跳，拖动中只停水平方向（拖侧栏时窗口变高，垂直方向照常居中）；上下分屏的横线只停垂直方向；松手、失焦以后 tick 重新居中并要一帧。
     - kelp-platform `macos_live_resize`：读的是 `inLiveResize`；不在主线程时返回 false。
     - kelp-ffi `live_resize_holds_the_grid_until_the_drag_ends`：开始时不要帧，结束时要一帧，状态没变时什么也不发，NULL 窗口不崩。
     - Swift：`TerminalViewTests.testLiveResizeStartAndEndReachRust`、`RuntimeTests.testTheEndOfALiveResizeAsksForAFrame`、`RuntimeTests.testTheWindowsEndOfALiveResizeReachesRust`（窗口的 `windowDidEndLiveResize` 保底）。
@@ -613,7 +615,7 @@ pub enum FrameOutcome {
     2. 用系统的"数码测色计"取同一块颜色，选"以 sRGB 显示"，修改前、修改后各记一次读数；
     3. 预期修改后 #cd0000 那一块读数接近 205, 0, 0；
     4. 外接屏上再看一遍。
-- Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格贴左上角，剩下的像素用默认背景色（clear color）填。
+- Resized：`renderer.resize(px)` 返回新的 (cols, rows)；有变化时 app 通知内核 resize 和 PTY `TIOCSWINSZ`。内核在下一份快照里把 generation 加 1，渲染端全量重建。网格在 pane 里居中（拖动改尺寸期间停住的方向除外，见 §5），四周剩下的像素用默认背景色（clear color）填。
 - 拖动改尺寸的拉伸和抖动（用户在真实窗口里确认过"有些许拉伸、忽大忽小的抖动"）。原因【事实，读 wgpu-hal 30.0.1、raw-window-metal 1.1.0 源码】：
   - surface 背后的 CAMetalLayer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`。app 在 `Resized` 里立刻调 `renderer.resize`，但要等到 about_to_wait 或 RedrawRequested 才画帧，这段时间里旧尺寸的帧被拉伸到新的 bounds 上（拉伸）。
   - wgpu 默认在命令缓冲里异步 present，新帧和窗口尺寸变化不在同一个 Core Animation 事务里，内容跟窗口一前一后地跳（抖动）。
@@ -1278,8 +1280,8 @@ MTL_HUD_ENABLED=1 cargo run -p kelp-app --release
 
 网格居中以后（§5 开头）加两项：
 
-- 拖动改大小时网格贴左上角（§5“拖窗口边缘期间贴左上角”）：拖动的第一帧跳到左上角，之后内容不动，松手再跳回居中，每次最多半格。看两次跳动能不能接受，松手后是不是马上居中（winit 版最迟 300 ms）。拖分屏的分隔线、拖侧栏的分隔条也一样。
-- 不是拖动的改尺寸，网格不先贴左上角再跳回来，直接居中：用绿灯进出全屏、双击标题栏缩放、按住 Option 点绿灯、程序改窗口大小（比如拖到屏幕边缘平铺、用"窗口"菜单里的平铺和居中）。
+- 拖动改大小时网格停在开始拖时的位置（§5“拖动改尺寸期间停住网格”）：按住边缘、开始拖时内容都不跳，之后内容不动，松手再跳回居中，最多半格。看松手那一下能不能接受，松手后是不是马上居中（winit 版最迟 300 ms）。拖分屏的分隔线、拖侧栏的分隔条也一样，而且只有尺寸在变的方向停住：按住侧栏分隔条不动时内容不挪，拖侧栏、左右分屏的竖线时内容上下不动。
+- 不是拖动的改尺寸，网格不先停住再跳回来，直接居中：用绿灯进出全屏、双击标题栏缩放、按住 Option 点绿灯、程序改窗口大小（比如拖到屏幕边缘平铺、用"窗口"菜单里的平铺和居中）。
 - 上方布局：tab 栏和第一行之间多出最多半行的空隙，看着协不协调。侧栏在左时网格顶上的空隙也看一下。
 
 【用户手动，2026-10-22】还没做，包括抖动的确认。用户说之后实际使用时再测。

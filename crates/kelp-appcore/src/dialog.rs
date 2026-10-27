@@ -151,11 +151,17 @@ pub struct DialogSpec {
 /// [`SheetSpec`]、[`Effect`] 的 Debug 经过这里，也不会带出原文。
 impl fmt::Debug for DialogSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            title,
+            body,
+            confirm_label,
+            cancel_label,
+        } = self;
         f.debug_struct("DialogSpec")
-            .field("title", &self.title)
-            .field("body", &format_args!("<{} bytes>", self.body.len()))
-            .field("confirm_label", &self.confirm_label)
-            .field("cancel_label", &self.cancel_label)
+            .field("title", title)
+            .field("body", &format_args!("<{} bytes>", body.len()))
+            .field("confirm_label", confirm_label)
+            .field("cancel_label", cancel_label)
             .finish()
     }
 }
@@ -173,11 +179,23 @@ pub enum NoticeKind {
     PasteFailed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NoticeSpec {
     pub kind: NoticeKind,
     pub title: String,
     pub body: String,
+}
+
+/// 正文里可能有配置文件的路径、出错的原文：和 [`DialogSpec`] 一样只给字节数。
+impl fmt::Debug for NoticeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { kind, title, body } = self;
+        f.debug_struct("NoticeSpec")
+            .field("kind", kind)
+            .field("title", title)
+            .field("body", &format_args!("<{} bytes>", body.len()))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -727,6 +745,33 @@ mod tests {
         let shown = format!("{p:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("<7 bytes>"), "{shown}");
+    }
+
+    /// 提示的正文可能有配置文件的路径、出错的原文。
+    #[test]
+    fn debug_output_hides_notice_bodies() {
+        let effect = Effect::Show {
+            id: 1,
+            sheet: SheetSpec::Notice(notice(NoticeKind::Config, "/Users/me/secret.toml")),
+        };
+        let shown = format!("{effect:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("body: <21 bytes>"), "{shown}");
+        assert!(shown.contains("Kelp noted something."), "{shown}");
+        assert!(shown.contains("Config"), "{shown}");
+    }
+
+    /// 整串比对：多打一个字段、把正文换成原文都会挂。
+    #[test]
+    fn dialog_spec_debug_is_exact() {
+        let spec = DialogSpec {
+            body: "https://x/?t=1".to_owned(),
+            ..spec("Quit?")
+        };
+        assert_eq!(
+            format!("{spec:?}"),
+            r#"DialogSpec { title: "Quit?", body: <14 bytes>, confirm_label: "OK", cancel_label: "Cancel" }"#
+        );
     }
 
     #[test]

@@ -36,17 +36,7 @@ impl Session {
         let accepted = pane
             .agent
             .on_hook(kind, outcome, event.agent_pid, Instant::now());
-        debug!(
-            "agent.event {} {} from pane {}{}",
-            event.agent,
-            event.event,
-            pane.pane_id,
-            if accepted {
-                ""
-            } else {
-                " (ignored: nested agent)"
-            }
-        );
+        debug!("{}", event_line(&event, &pane.pane_id, accepted));
         self.pane_agent_changed(id);
     }
 
@@ -179,7 +169,11 @@ impl Session {
         let Some(state) =
             ipc::report_state(&report.state, report.kind.as_deref(), report.msg.as_deref())
         else {
-            debug!("ignored agent.report with unknown state {:?}", report.state);
+            // state 是 `kelp agent report --state` 原样给的，可能是任何文字：只给字节数。
+            debug!(
+                "ignored agent.report with an unknown state of {} bytes",
+                report.state.len()
+            );
             return;
         };
         if let Some(pane) = self.panes.get_mut(id) {
@@ -257,9 +251,6 @@ impl Session {
             self.dock_badge = label;
         }
         let notices = self.attention.update(&panes, self.app_active);
-        if notices.is_empty() {
-            return;
-        }
         // 一个 tab 最多发一条通知：几个 pane 同时有时 Blocked 优先。
         let mut notified: Vec<TabId> = Vec::new();
         for kind in [Notice::Blocked, Notice::Done] {
@@ -277,8 +268,134 @@ impl Session {
                     .push_window(win, WindowEffect::AgentNotify { tab, kind, title });
             }
         }
+        for &(pane, _) in &notices {
+            self.term_notices.agent_notified(pane, now);
+        }
         if notices.iter().any(|&(_, n)| n == Notice::Blocked) {
             self.effects.push_app(AppEffect::RequestAttention);
         }
+        self.send_term_notices(&panes, &owners, now);
+    }
+
+    /// 程序要发的系统通知（OSC 9、777、99）：清理好排着，等 [`Session::sync_attention`] 判断。
+    pub(super) fn queue_term_notice(
+        &mut self,
+        pane: PaneId,
+        title: Option<&str>,
+        body: &str,
+        silent: bool,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.pending_term_notices.push(crate::term_notice::Notice {
+            pane,
+            title: title.and_then(crate::sanitize::notice_title),
+            body: crate::sanitize::notice_body(body),
+            silent,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let _ = (pane, title, body, silent);
+    }
+
+    /// 排着的终端通知交给 [`crate::term_notice`] 判断，要发的变成 TERM_NOTIFY。`panes`、`owners`
+    /// 同 [`Session::sync_attention`]。
+    #[cfg(target_os = "macos")]
+    fn send_term_notices(
+        &mut self,
+        panes: &[crate::attention::TabView<PaneId>],
+        owners: &[(WindowId, TabId)],
+        now: Instant,
+    ) {
+        let pending = std::mem::take(&mut self.pending_term_notices);
+        if pending.is_empty() {
+            return;
+        }
+        let owner = |pane: PaneId| {
+            let i = panes.iter().position(|p| p.tab == pane)?;
+            Some((panes[i].visible, owners[i]))
+        };
+        // 这个 tab 有用户还没看到的 agent 通知（包括这一批刚发的）：两种通知共用一条横幅，终端
+        // 通知会把它替换掉，不发（用户 10-27 定，term-notify.md §4.2）。
+        let unseen: Vec<TabId> = panes
+            .iter()
+            .zip(owners)
+            .filter(|(p, _)| self.attention.unseen_notice(p.tab))
+            .map(|(_, &(_, tab))| tab)
+            .collect();
+        // pane 已经关了（不在任何窗口里）的也丢掉。
+        let send = self
+            .term_notices
+            .select(pending, self.app_active, now, |pane| {
+                owner(pane).is_none_or(|(visible, (_, tab))| visible || unseen.contains(&tab))
+            });
+        for n in send {
+            let Some((_, (win, tab))) = owner(n.pane) else {
+                continue;
+            };
+            // 程序给了标题时副标题是 tab 标题，好知道是哪个 tab。tab 标题不会是空的（最后落到
+            // pane::DEFAULT_TITLE）。
+            let tab_title = self.tab_title(tab);
+            let (title, subtitle) = match n.title {
+                Some(title) => (title, tab_title),
+                None => (tab_title, String::new()),
+            };
+            self.effects.push_window(
+                win,
+                WindowEffect::TermNotify {
+                    tab,
+                    title,
+                    subtitle,
+                    body: n.body,
+                    silent: n.silent,
+                },
+            );
+        }
+    }
+}
+
+/// 收到 hook 事件时记的那行日志。agent 和事件名是对端发的，截到 [`kelp_ipc::MAX_QUOTED`] 字节。
+fn event_line(event: &kelp_ipc::AgentEvent, pane_id: &str, accepted: bool) -> String {
+    format!(
+        "agent.event {} {} from pane {pane_id}{}",
+        kelp_ipc::quoted(&event.agent),
+        kelp_ipc::quoted(&event.event),
+        if accepted {
+            ""
+        } else {
+            " (ignored: nested agent)"
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_lines_cut_long_names() {
+        let mut event = kelp_ipc::AgentEvent {
+            v: kelp_ipc::PROTOCOL_VERSION,
+            auth: kelp_ipc::Auth {
+                pane_id: "p".into(),
+                token: "t".into(),
+            },
+            agent: "claude".into(),
+            event: "Stop".into(),
+            agent_pid: None,
+            payload: serde_json::json!({ "msg": "~/secret" }),
+        };
+        assert_eq!(
+            event_line(&event, "p", true),
+            r#"agent.event "claude" "Stop" from pane p"#
+        );
+        event.agent = "a".repeat(1000);
+        event.event = "e".repeat(65);
+        assert_eq!(
+            event_line(&event, "p", false),
+            format!(
+                "agent.event \"{}\"… (1000 bytes) \"{}\"… (65 bytes) from pane p (ignored: nested agent)",
+                "a".repeat(64),
+                "e".repeat(64)
+            )
+        );
     }
 }

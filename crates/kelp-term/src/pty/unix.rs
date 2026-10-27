@@ -381,11 +381,12 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
 
             Ok(Pty { child, file: ManuallyDrop::new(File::from(master)), signals, sig_id })
         },
+        // Kelp: 只带程序的文件名。路径可能在用户目录下，这个错误会写进日志。
         Err(err) => Err(Error::new(
             err.kind(),
             format!(
                 "Failed to spawn command '{}': {}",
-                builder.get_program().to_string_lossy(),
+                Path::new(builder.get_program()).file_name().unwrap_or_default().to_string_lossy(),
                 err
             ),
         )),

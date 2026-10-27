@@ -68,12 +68,18 @@ pub struct SavedPane {
 
 impl std::fmt::Debug for SavedWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            active,
+            tabs,
+            collapsed,
+            dropped,
+        } = self;
         f.debug_struct("SavedWindow")
-            .field("active", &self.active)
-            .field("tabs", &self.tabs)
+            .field("active", active)
+            .field("tabs", tabs)
             // 按文件夹分的组是路径：只给个数。
-            .field("collapsed", &self.collapsed.len())
-            .field("dropped", &self.dropped)
+            .field("collapsed", &collapsed.len())
+            .field("dropped", dropped)
             .finish()
     }
 }
@@ -81,15 +87,19 @@ impl std::fmt::Debug for SavedWindow {
 /// 项目根只给字节数。
 impl std::fmt::Debug for SavedTab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            uid,
+            layout,
+            focus,
+            zoomed,
+            root,
+        } = self;
         f.debug_struct("SavedTab")
-            .field("uid", &self.uid)
-            .field("layout", &self.layout)
-            .field("focus", &self.focus)
-            .field("zoomed", &self.zoomed)
-            .field(
-                "root_bytes",
-                &self.root.as_ref().map(|p| p.as_os_str().len()),
-            )
+            .field("uid", uid)
+            .field("layout", layout)
+            .field("focus", focus)
+            .field("zoomed", zoomed)
+            .field("root_bytes", &root.as_ref().map(|p| p.as_os_str().len()))
             .finish()
     }
 }
@@ -97,10 +107,11 @@ impl std::fmt::Debug for SavedTab {
 /// 只给路径和标题的字节数。
 impl std::fmt::Debug for SavedPane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { uid, cwd, title } = self;
         f.debug_struct("SavedPane")
-            .field("uid", &self.uid)
-            .field("cwd_bytes", &self.cwd.as_ref().map(|p| p.as_os_str().len()))
-            .field("title_bytes", &self.title.as_ref().map(String::len))
+            .field("uid", uid)
+            .field("cwd_bytes", &cwd.as_ref().map(|p| p.as_os_str().len()))
+            .field("title_bytes", &title.as_ref().map(String::len))
             .finish()
     }
 }
@@ -862,6 +873,35 @@ mod tests {
         assert!(!is_uuid(&A.replace('-', "0")));
         assert!(!is_uuid("0a1b2c3d-0000-4000-8000-00000000000g"));
         assert!(is_uuid(&crate::pane::random_uuid()));
+    }
+
+    /// 整串比对：多打一个字段、把路径或标题换成原文都会挂。
+    #[test]
+    fn debug_is_exact() {
+        let window = SavedWindow {
+            active: 0,
+            tabs: vec![SavedTab {
+                uid: Some("u".into()),
+                layout: vec![Flat::Leaf(SavedPane {
+                    uid: Some("p".into()),
+                    cwd: Some("/w".into()),
+                    title: Some("t".into()),
+                })],
+                focus: 0,
+                zoomed: true,
+                root: Some("/w".into()),
+            }],
+            collapsed: Vec::new(),
+            dropped: 2,
+        };
+        assert_eq!(
+            format!("{window:?}"),
+            concat!(
+                r#"SavedWindow { active: 0, tabs: [SavedTab { uid: Some("u"), layout: [Leaf(SavedPane { "#,
+                r#"uid: Some("p"), cwd_bytes: Some(2), title_bytes: Some(1) })], focus: 0, zoomed: true, "#,
+                r#"root_bytes: Some(2) }], collapsed: 0, dropped: 2 }"#,
+            )
+        );
     }
 
     /// Debug 不带路径和标题。

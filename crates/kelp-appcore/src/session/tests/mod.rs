@@ -443,6 +443,7 @@ fn report_osc(app: &mut Session, pane: PaneId, state: kelp_agents::AgentState, m
         state: Some(state),
         agent: None,
         detail: msg.map(Into::into),
+        title: None,
     };
     app.panes
         .get_mut(pane)
@@ -1654,7 +1655,9 @@ fn shapes(app: &mut Session) -> Vec<CursorShape> {
     out
 }
 
+mod a11y_chrome;
 mod agents;
+mod bell;
 mod clipboard;
 mod config_apply;
 mod dialogs;

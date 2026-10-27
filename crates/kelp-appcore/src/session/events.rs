@@ -2,6 +2,9 @@ use super::*;
 
 impl Session {
     pub(super) fn handle_core_events(&mut self, id: PaneId, events: Vec<TermEvent>) {
+        // 一批是同一个 pane 的事件，批里没有哪个会改焦点、活动 tab 或放大，响铃的结果对整批都
+        // 一样：程序狂响铃时只有第一个 BEL 查 `watching`（它要找 pane 在哪个 tab，tab 多了慢）。
+        let mut bell_seen = false;
         for event in events {
             match event {
                 TermEvent::Title(title) => {
@@ -23,17 +26,63 @@ impl Session {
                     if let Some(outcome) = kelp_agents::osc::interpret(&change)
                         && let Some(pane) = self.panes.get_mut(id)
                     {
+                        // 根记录的 title 当 tab 标题（term-notify.md §2）。
+                        let retitled = pane.set_status_title(outcome.title.as_deref());
                         pane.agent.on_osc(outcome, Instant::now());
+                        self.pane_agent_changed(id);
+                        if retitled {
+                            self.pane_title_changed(id);
+                        }
+                    }
+                }
+                // OSC 9;4：没有 agent 状态时 tab 上转圈（term-notify.md §3）。
+                TermEvent::Progress(state) => {
+                    if self
+                        .panes
+                        .get_mut(id)
+                        .is_some_and(|pane| pane.set_progress(state, Instant::now()))
+                    {
                         self.pane_agent_changed(id);
                     }
                 }
-                // shell 重新显示提示符：前台的 agent 结束了。
+                // 程序要发系统通知：清理好排着，这一轮事件处理完由 `sync_attention` 判断发不发
+                // （term-notify.md §4）。OSC 99 只给了 body 时按协议把它当标题（§5）。
+                TermEvent::Notify {
+                    title,
+                    body,
+                    source,
+                    silent,
+                } => match (title, source) {
+                    (None, kelp_core::NotifySource::Osc99) => {
+                        self.queue_term_notice(id, Some(&body), "", silent)
+                    }
+                    (title, _) => self.queue_term_notice(id, title.as_deref(), &body, silent),
+                },
+                // 用户没在看这个 pane 时响铃：tab 上标一个喇叭，看到时清掉（term-notify.md §11）。
+                // 一批里只看第一个：已经标着的什么也不做，不重画、不记日志。
+                TermEvent::Bell => {
+                    if std::mem::replace(&mut bell_seen, true) {
+                        continue;
+                    }
+                    if self.panes.get(id).is_some_and(|p| !p.rang()) && !self.watching(id) {
+                        if let Some(pane) = self.panes.get_mut(id) {
+                            pane.ring();
+                        }
+                        self.pane_agent_changed(id);
+                    }
+                }
+                // shell 重新显示提示符：前台的 agent 结束了，前台程序报的标题和进度也过时了。
                 TermEvent::PromptStart => {
+                    let mut retitled = false;
                     if let Some(pane) = self.panes.get_mut(id) {
                         pane.agent_prompt_start(Instant::now());
                         pane.last_probe = None;
+                        retitled = pane.program_ended();
                     }
                     self.pane_agent_changed(id);
+                    if retitled {
+                        self.pane_title_changed(id);
+                    }
                     self.title_activity(id);
                 }
                 // 开始跑一条命令：可能就是 claude / codex，马上探测一次。
@@ -45,6 +94,7 @@ impl Session {
                     self.title_activity(id);
                 }
                 TermEvent::Cwd(_) => self.pane_cwd_reported(id),
+                // TermEvent 的 Debug 不带标题、目录、通知的原文。
                 other => debug!("{id:?}: {other:?}"),
             }
         }
@@ -99,10 +149,15 @@ impl Session {
             }
             MainMsg::CoreEvents(id, events) => self.handle_core_events(id, events),
             MainMsg::ChildExit(id, status) => {
+                let mut retitled = false;
                 if let Some(pane) = self.panes.get_mut(id) {
                     info!("pane {} exited: {status:?}", pane.pane_id);
                     pane.exited = Some(status);
                     pane.agent_child_exit(Instant::now());
+                    retitled = pane.program_ended();
+                }
+                if retitled {
+                    self.pane_title_changed(id);
                 }
                 if let Some(win) = self
                     .panes
@@ -215,10 +270,7 @@ impl Session {
             // 按着鼠标切走应用时可能收不到松开：结束手势，免得之后不按键移动也在
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(win, self.active_pane_id(win));
-            if let Some(ws) = self.windows.get_mut(win) {
-                ws.tab_drag = None;
-            }
-            self.sync_thumbnail();
+            self.cancel_tab_drag(win);
             self.end_sidebar_drag(win, false);
             let held = self
                 .windows
@@ -301,6 +353,7 @@ impl Session {
     pub fn pointer_moved(&mut self, win: WindowId, pos: (f64, f64)) {
         if self.is_window(win) {
             self.hover(win, pos);
+            self.thaw_groups(win);
         }
     }
 
@@ -326,6 +379,7 @@ impl Session {
         {
             self.redraw(win);
         }
+        self.thaw_groups(win);
     }
 
     pub fn scroll_wheel(&mut self, win: WindowId, delta: crate::mouse::ScrollDelta) {
@@ -375,6 +429,7 @@ impl Session {
                 }
             }
         }
+        self.thaw_groups(win);
     }
 
     /// 窗口尺寸变了（物理像素）。进出全屏也会来一次，前端在这之前推好标题栏几何。
@@ -571,7 +626,7 @@ impl Session {
             self.autoscroll(win, now);
         }
         // 分隔线、分隔条松手（或者被关 tab、失焦打断）以后回到居中。
-        if self.sync_centering(win) {
+        if self.sync_grid_hold(win) {
             self.redraw(win);
         }
         let Some(ws) = self.windows.get_mut(win) else {

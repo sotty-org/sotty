@@ -19,7 +19,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     /// 画一帧（kelp_window_frame），返回下一帧还要不要画。两条路都经过它；测试换成计数的闭包。
     lazy var drawFrame: (CFTimeInterval) -> Bool = { [unowned self] ts in
         guard let handle = self.handle else { return false }
-        defer { self.view.accessibilityText = nil }
+        defer { self.view.accessibilityFrameDrawn() }
         return kelp_window_frame(handle, ts)
     }
     /// tab 状态变了时播报（TABS_CHANGED）。
@@ -186,6 +186,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         }
         dialogs.dismissAll()
         announcer.cancel()
+        view.cancelSelectionCheck()
         // Rust 那边窗口已经没了，不回报。
         inlineEdit?.field.abandon()
         inlineEdit = nil
@@ -301,12 +302,60 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         return text.ptr == nil ? nil : Clipboard.string(text)
     }
 
-    func visibleText() -> String {
-        guard let handle else { return "" }
-        // NULL（正在画，或者没有活动 pane，不是空屏）由 Clipboard.string 给成空串，见协议的注释。
-        let text = kelp_window_visible_text(handle)
-        defer { kelp_string_free(text) }
-        return Clipboard.string(text)
+    func a11yView() -> A11yView? {
+        guard let handle else { return nil }
+        var out = kelp_a11y_view_s()
+        guard kelp_window_a11y_view(handle, KELP_PANE_ACTIVE, &out) else { return nil }
+        defer { kelp_string_free(out.text) }
+        // 视口是 0 行时 text 是 {NULL, 0}，Clipboard.string 给成空串。
+        return A11yView(
+            text: Clipboard.string(out.text), stamp: out.stamp,
+            cursor: out.cursor == UInt64.max ? nil : Int(out.cursor),
+            selection: out.sel_location == UInt64.max
+                ? nil : NSRange(location: Int(out.sel_location), length: Int(out.sel_length)))
+    }
+
+    func a11yRect(stamp: UInt64, range: NSRange) -> CGRect? {
+        guard let handle, range.location >= 0, range.length >= 0 else { return nil }
+        var rect = kelp_rect_s()
+        guard
+            kelp_window_a11y_range_rect(
+                handle, KELP_PANE_ACTIVE, stamp, UInt64(range.location), UInt64(range.length), &rect)
+        else { return nil }
+        return CGRect(x: rect.x, y: rect.y, width: rect.w, height: rect.h)
+    }
+
+    func a11yIndex(stamp: UInt64, at point: CGPoint) -> Int? {
+        guard let handle else { return nil }
+        var index: UInt64 = 0
+        guard kelp_window_a11y_index_at(handle, KELP_PANE_ACTIVE, stamp, point.x, point.y, &index) else {
+            return nil
+        }
+        return Int(index)
+    }
+
+    /// 上一份 chrome 的原样 JSON 和解出来的结果。一帧作废以后重取时，字节一样就不再解码，解码比取贵
+    /// （macos-accessibility.md §7.2）。
+    private var lastChrome: (json: Data, chrome: A11yChrome)?
+
+    func a11yChrome() -> A11yChrome? {
+        guard let handle else { return nil }
+        var json = kelp_string_s()
+        guard kelp_window_a11y_chrome(handle, &json) else { return nil }
+        let data = Clipboard.data(json)
+        kelp_string_free(json)
+        if let lastChrome, lastChrome.json == data { return lastChrome.chrome }
+        guard let chrome = Self.decodeChrome(data) else { return nil }
+        lastChrome = (data, chrome)
+        return chrome
+    }
+
+    /// A11yChrome(json:)。测试换成数次数的。
+    static var decodeChrome: (Data) -> A11yChrome? = A11yChrome.init(json:)
+
+    func a11yPerform(kind: UInt8, id: UInt64, action: UInt8) -> Bool {
+        guard let handle else { return false }
+        return kelp_window_a11y_perform(handle, kind, id, action)
     }
 
     func dropFiles(_ urls: [URL], at point: CGPoint) -> Bool {
@@ -364,7 +413,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         Self.setTitlebar(handle, titlebarMetrics())
         kelp_window_resize(handle, size.width, size.height, scale)
         // 这里也画了一帧，不经过 drawFrame。
-        view.accessibilityText = nil
+        view.accessibilityFrameDrawn()
     }
 
     // MARK: NSWindowDelegate
@@ -465,6 +514,8 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             // 只在回调期间有效：先拷出来。坏的 JSON 留着旧的列表。
             if let snapshot = TabSnapshot(json: Clipboard.data(data.string)) {
                 tabs = snapshot
+                // tab 的 label、选没选中照 TABS_CHANGED：chrome 的元素下次被问时重取。
+                view.chromeAccessibility?.invalidate()
                 announcer.show(snapshot)
                 runtime?.agentTabsChanged()
             }
@@ -499,6 +550,14 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
             let notice = data.agent_notify
             runtime?.notifyAgent(
                 tab: notice.tab, kind: AgentNotice.Kind(notice.kind), title: Clipboard.string(notice.title))
+        case KELP_EFFECT_TERM_NOTIFY:
+            // 文字只在这次回调期间有效：先拷下来。是程序给的文字和 tab 标题，不写日志。
+            if let n = data.term_notify?.pointee {
+                runtime?.notifications.post(
+                    SystemNotice(
+                        tab: n.tab, title: Clipboard.string(n.title), subtitle: Clipboard.string(n.subtitle),
+                        body: Clipboard.string(n.body), silent: n.silent))
+            }
         default:
             return false
         }

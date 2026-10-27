@@ -48,6 +48,20 @@ pub(super) fn param0(params: &Params, i: usize) -> u16 {
         .unwrap_or(0)
 }
 
+impl State {
+    /// BEL。同一次 feed 里，上一个事件就是 Bell（中间只有打印的字和不产生事件的控制序列）时不再
+    /// 推：接收方对连着的两个 Bell 做的事一样（标一下响过铃），每个 BEL 一个事件的话，1 MiB 的
+    /// BEL 就是一百多万个事件，分配和主线程处理都按事件数算。中间隔着别的事件（标题、通知、
+    /// 提示符……）时照推，接收方按顺序处理，不改变先后。不跨 feed 合并：两次 feed 之间可能隔着
+    /// 很长时间，接收方的状态（用户在不在看）可能已经变了。
+    fn bell(&mut self) {
+        let this_feed = &self.events[self.feed_start..];
+        if !matches!(this_feed.last(), Some(TermEvent::Bell)) {
+            self.events.push(TermEvent::Bell);
+        }
+    }
+}
+
 impl Perform for State {
     fn print(&mut self, c: char) {
         self.put_char(c);
@@ -59,7 +73,7 @@ impl Perform for State {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            0x07 => self.events.push(TermEvent::Bell),
+            0x07 => self.bell(),
             0x08 => self.backspace(),
             0x09 => self.tab(1),
             0x0a..=0x0c => self.linefeed(),
@@ -793,6 +807,13 @@ impl State {
             self.events.push(TermEvent::ProgramStatus(change));
         }
         self.status_seen = false;
+        // 前台程序报的进度也不算数了：宿主那边的转圈要收起来。
+        if self.progress_shown {
+            self.progress_shown = false;
+            self.events
+                .push(TermEvent::Progress(kelp_core::ProgressState::Clear));
+        }
+        self.notifications.clear();
         self.clipboard_reads.clear();
         self.graphics.reset();
         self.apc = None;

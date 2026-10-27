@@ -245,7 +245,14 @@ impl Session {
             return;
         };
         let rows = sidebar_rows(w, tabs);
-        let scroll = tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, i, w.tab_scroll);
+        let scroll = tabbar::reveal_rows(
+            &w.chrome,
+            rows.as_deref(),
+            &w.group_labels,
+            count,
+            i,
+            w.tab_scroll,
+        );
         if scroll != w.tab_scroll {
             w.tab_scroll = scroll;
             // 指针下面换了一个 tab。

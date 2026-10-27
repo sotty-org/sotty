@@ -5,8 +5,9 @@
 
 #![deny(unsafe_code)]
 
-/// VT 解析器，vendor 自 vte 0.15（见 `parser/README.md`）。允许 `unsafe` 的只有这个模块，和
-/// `storage/cell.rs` 里给 `Cell` 实现 `ZeroBits` 的那一行。
+/// VT 解析器，vendor 自 vte 0.15（见 `parser/README.md`）。允许 `unsafe` 的只有这个模块、
+/// `storage/cell.rs` 里给 `Cell` 实现 `ZeroBits` 的那一行，和只在测试里编的计数分配器
+/// （`storage/page/heap_tests.rs`）。
 /// 保留上游格式，方便以后和 vte 对比。
 #[allow(unsafe_code)]
 #[rustfmt::skip]

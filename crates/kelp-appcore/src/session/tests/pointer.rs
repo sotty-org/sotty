@@ -212,3 +212,65 @@ fn only_two_presses_on_the_divider_make_a_double_click() {
     click(&mut h.app, d, None);
     assert!(!even(&h.app), "a right click on the divider in between");
 }
+
+/// 双击 tab 的第二下按住不放再移动：是在改名，不开始拖动排序，tab 的顺序不变。
+/// `lost_up`：第一下的松开没送到，第一下按下时记的拖动不能留到改名以后。
+#[cfg(target_os = "macos")]
+fn hold_the_second_press_of_a_double_click(placement: TabPlacement, lost_up: bool) {
+    let mut app = session(&clipboard(), Arc::new(NoWake));
+    app.config.window.tab_position = placement;
+    let mut h = offscreen(app);
+    let tabs: Vec<TabId> = (0..3)
+        .map(|_| open_fake_tab(&mut h.app, "exec sleep 30", None).tab)
+        .collect();
+    h.app.render(WIN);
+    let l = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app).tab_layout(w)
+    };
+    assert_eq!(l.vertical, placement != TabPlacement::Top);
+    let (x, y) = center(l.tabs[0].tab);
+    let left = Some(kelp_core::MouseButton::Left);
+    h.app.pointer_moved(WIN, px(x, y));
+    h.app.mouse_button(WIN, left, true, None);
+    if !lost_up {
+        h.app.mouse_button(WIN, left, false, None);
+    }
+    h.app.mouse_button(WIN, left, true, None);
+    assert_eq!(ws(&h.app).renaming_tab(), Some(tabs[0]));
+    // 先挪过拖动的阈值，再挪到第 2 个 tab 的中间：真在拖的话第 0 个会排到后面去。
+    h.app.pointer_moved(
+        WIN,
+        px(
+            x + crate::tabdrag::THRESHOLD + 1.0,
+            y + crate::tabdrag::THRESHOLD + 1.0,
+        ),
+    );
+    let (x2, y2) = center(l.tabs[2].tab);
+    h.app.pointer_moved(WIN, px(x2, y2));
+    let what = format!("{placement:?}, lost up {lost_up}");
+    assert_eq!(ws(&h.app).renaming_tab(), Some(tabs[0]), "{what}");
+    assert!(ws(&h.app).current_tab_drag().is_none(), "{what}");
+    h.app.mouse_button(WIN, left, false, None);
+    assert_eq!(ws(&h.app).tabs.iter().collect::<Vec<_>>(), tabs, "{what}");
+    assert_eq!(ws(&h.app).renaming_tab(), Some(tabs[0]), "{what}");
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn holding_a_double_click_on_a_top_tab_renames_without_dragging() {
+    hold_the_second_press_of_a_double_click(TabPlacement::Top, false);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn holding_a_double_click_on_a_sidebar_tab_renames_without_dragging() {
+    hold_the_second_press_of_a_double_click(TabPlacement::Left, false);
+}
+
+/// 第一下的 mouseUp 没送到（不是失焦、弹菜单这些会清掉按下的情况）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_double_click_with_a_lost_first_release_does_not_drag() {
+    hold_the_second_press_of_a_double_click(TabPlacement::Top, true);
+}

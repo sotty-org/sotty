@@ -99,6 +99,11 @@ fn title(item: Item, vertical: bool) -> &'static str {
     }
 }
 
+/// 分组方式的显示名，和 Group Tabs 菜单里的项同名（分组按钮的无障碍值）。
+pub fn group_by_title(by: GroupBy) -> &'static str {
+    title(Item::GroupTabs(by), false)
+}
+
 /// 挪 tab 栏的项要挪到哪里。
 pub fn placement(item: Item) -> Option<TabPlacement> {
     match item {
@@ -109,22 +114,20 @@ pub fn placement(item: Item) -> Option<TabPlacement> {
     }
 }
 
-/// 侧栏右键菜单里的 Group Tabs 子菜单，单独一段，放在挪 tab 栏那一段前面。tab 在上方时没有
-/// 侧栏，不放。
-fn group_entries(current: TabPlacement) -> Option<[MenuItemSpec; 2]> {
-    (current != TabPlacement::Top).then(|| {
-        let items = [GroupBy::None, GroupBy::Status, GroupBy::Folder]
-            .into_iter()
-            .map(|by| entry(Item::GroupTabs(by), true))
-            .collect();
-        [
-            MenuItemSpec::Submenu {
-                title: commands::GROUP_TABS.to_owned(),
-                items,
-            },
-            MenuItemSpec::Separator,
-        ]
-    })
+/// tab 栏右键菜单里的 Group Tabs 子菜单，单独一段，放在挪 tab 栏那一段前面。tab 在侧栏和上方时
+/// 都有。
+fn group_entries() -> [MenuItemSpec; 2] {
+    let items = [GroupBy::None, GroupBy::Status, GroupBy::Folder]
+        .into_iter()
+        .map(|by| entry(Item::GroupTabs(by), true))
+        .collect();
+    [
+        MenuItemSpec::Submenu {
+            title: commands::GROUP_TABS.to_owned(),
+            items,
+        },
+        MenuItemSpec::Separator,
+    ]
 }
 
 /// 挪 tab 栏的两项：只列另外两个位置，不做子菜单、不打勾。
@@ -171,14 +174,14 @@ pub fn tab_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
             .map(|i| entry(i, vertical)),
     );
     items.push(MenuItemSpec::Separator);
-    items.extend(group_entries(current).into_iter().flatten());
+    items.extend(group_entries());
     items.extend(move_entries(current));
     items
 }
 
-/// 在 tab 栏的空白处右键：挪 tab 栏的两项，侧栏里前面再加 Group Tabs。
+/// 在 tab 栏的空白处右键：Group Tabs，再加挪 tab 栏的两项。
 pub fn bar_menu(current: TabPlacement) -> Vec<MenuItemSpec> {
-    let mut items: Vec<_> = group_entries(current).into_iter().flatten().collect();
+    let mut items: Vec<_> = group_entries().into();
     items.extend(move_entries(current));
     items
 }
@@ -299,6 +302,8 @@ mod tests {
                 "Close Other Tabs",
                 "Close Tabs to the Right",
                 "-",
+                "Group Tabs",
+                "-",
                 "Move Tabs to the Left",
                 "Move Tabs to the Right",
             ]
@@ -417,9 +422,10 @@ mod tests {
         assert!(ITEMS.iter().all(|&i| enabled(i, all)));
     }
 
-    /// 侧栏的右键菜单有 Group Tabs 子菜单，单独一段，在挪 tab 栏那一段前面；tab 在上方时没有。
+    /// tab 栏的右键菜单有 Group Tabs 子菜单，单独一段，在挪 tab 栏那一段前面；tab 在侧栏和上方时
+    /// 都有。
     #[test]
-    fn the_sidebar_menus_offer_group_tabs() {
+    fn the_tab_bar_menus_offer_group_tabs() {
         let group_tabs = MenuItemSpec::Submenu {
             title: "Group Tabs".to_owned(),
             items: [GroupBy::None, GroupBy::Status, GroupBy::Folder]
@@ -431,21 +437,13 @@ mod tests {
             unreachable!()
         };
         assert_eq!(titles(items), ["None", "By Status", "By Project"]);
-        for side in [TabPlacement::Left, TabPlacement::Right] {
+        for side in [TabPlacement::Left, TabPlacement::Right, TabPlacement::Top] {
             let bar = bar_menu(side);
             assert_eq!(bar[..2], [group_tabs.clone(), MenuItemSpec::Separator]);
             assert_eq!(titles(&bar).len(), 4, "{side:?}");
             let tab = tab_menu(side);
             assert_eq!(tab[8..10], [group_tabs.clone(), MenuItemSpec::Separator]);
             assert_eq!(titles(&tab)[7], "-", "{side:?}");
-        }
-        for menu in [bar_menu(TabPlacement::Top), tab_menu(TabPlacement::Top)] {
-            assert!(
-                !menu
-                    .iter()
-                    .any(|i| matches!(i, MenuItemSpec::Submenu { .. })),
-                "{menu:?}"
-            );
         }
     }
 

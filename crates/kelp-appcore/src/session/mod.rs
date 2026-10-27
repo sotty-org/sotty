@@ -347,12 +347,12 @@ struct View {
     /// 滑出造成的标题栏变化（`chrome::settled_input`）。
     chrome_input: ChromeInput,
     resized_at: Instant,
-    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格不居中。
+    /// 用户正在拖窗口边缘改尺寸（[`Session::set_live_resize`]）：这期间网格两个方向都停住。
     live_resize: bool,
     /// 拖动期间下一次回来看拖动结束了没有（winit 没有结束的事件，见 `set_live_resize`）。
     live_resize_check: Option<Instant>,
-    /// 渲染器现在居不居中网格（[`Session::sync_centering`]）。
-    center_grid: bool,
+    /// 渲染器现在按方向（x、y）停住网格没有（[`Session::sync_grid_hold`]）。
+    grid_hold: [bool; 2],
     /// 渲染器正在用的 scale factor。物理像素和逻辑 pt 的换算都用它，不用
     /// `window.scale_factor()`：`set_scale_factor` 失败时渲染器还停在旧值，两边要一致。
     scale: f64,
@@ -372,11 +372,24 @@ struct View {
     tab_scroll: f32,
     /// 上次露出活动 tab 时的活动 tab、tab 数和布局（[`revealed`]）。
     tab_revealed: Option<(usize, usize, Chrome)>,
-    /// 侧栏分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；不分组、tab 在上方
-    /// 时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
+    /// 分组时上一帧排好的组（[`Session::sidebar_groups`]），按 TabId 存；tab 在侧栏和上方时一样，
+    /// 不分组时为 None。画帧前刷新，点击、悬停、滚动都按它排，和画出来的一致（[`sidebar_rows`]）。
     groups: Option<(GroupBy, Vec<crate::groups::Group>)>,
+    /// tab 在上方分组时各组标签的宽度（[`tabbar::label_width`]），和 `groups` 一起在画帧前刷新；
+    /// 侧栏和不分组时是空的。
+    group_labels: Vec<f32>,
+    /// 冻结着的组成员（[`Session::sidebar_groups`]，`docs/design/sidebar-groups.md` §15）：按状态
+    /// 分组、tab 在上方、指针停在 tab 条上或正在拖 tab 时，每个 tab 留在冻结时所在的组。不冻结时
+    /// 为 None。
+    held_groups: Option<HashMap<TabId, crate::groups::GroupKey>>,
+    /// 量过的组标签宽度（[`tabbar::LabelWidths`]），tab 栏要重建（`tab_bar` 为 None：换了主题、
+    /// 字体、窗口布局或 scale）时作废。
+    label_widths: tabbar::LabelWidths,
     /// 收起的组，按窗口存，只放内存（`docs/design/sidebar-groups.md` §7）。
     collapsed: HashSet<(GroupBy, crate::groups::GroupKey)>,
+    /// 无障碍给组的编号（[`Session::a11y_chrome`]），和 `groups` 一起刷新：只留现在有的组，组消失
+    /// 以后再出现拿新号。
+    a11y_group_ids: HashMap<(GroupBy, crate::groups::GroupKey), u64>,
     /// 就地改名（[`Session::begin_rename`]）：开始了、还没收到结果的编辑。通常最多一个；提交了
     /// 一个、结果还在路上时又开始下一个，会有两个。最后一个是正在编辑的。
     renames: Vec<Renaming>,
@@ -925,6 +938,9 @@ pub struct Session {
     /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
     #[cfg(test)]
     thumb_hold: Option<mpsc::Receiver<()>>,
+    /// 测试用：[`Session::watching`] 被调了几次。
+    #[cfg(test)]
+    watch_checks: Cell<usize>,
     /// 系统设置的"减弱动态效果"（前端推送，[`Session::set_reduce_motion`]）：开着时侧栏直接到位。
     reduce_motion: bool,
     /// 系统设置的"减少透明度"（前端推送，[`Session::set_reduce_transparency`]）。
@@ -969,6 +985,11 @@ pub struct Session {
     attention: crate::attention::Attention<PaneId>,
     #[cfg(target_os = "macos")]
     dock_badge: Option<String>,
+    /// 程序要发的系统通知，清理过、还没判断发不发（`sync_attention` 取走），和限频的记录。
+    #[cfg(target_os = "macos")]
+    pending_term_notices: Vec<crate::term_notice::Notice<PaneId>>,
+    #[cfg(target_os = "macos")]
+    term_notices: crate::term_notice::TermNotices<PaneId>,
     /// 帧的统计（[`crate::frame_stats`]），和按时间表合成按键的一次性测量。
     #[cfg(feature = "frame-stats")]
     stats: crate::frame_stats::FrameStats,
@@ -989,6 +1010,46 @@ pub struct Session {
     next_image_paste: u64,
     /// 所有 pane 的 PTY 线程，退出时等它们收完尸（[`Session::shutdown`]）。
     ptys: kelp_term::io::PtyTracker,
+    /// 单元测试里 socket、粘贴图片、命令行工具目录都放在这里，不碰用户的目录。放在最后：字段按
+    /// 声明的顺序 drop，socket（`ipc`）要先关，目录后删。
+    #[cfg(test)]
+    test_root: TestRoot,
+}
+
+/// 单元测试的 Session 自己的临时目录。drop 时 socket 应该已经关了：还在说明它比 `ipc` 先
+/// drop，目录删掉以后服务线程还在跑。
+#[cfg(test)]
+struct TestRoot(tempfile::TempDir);
+
+#[cfg(test)]
+impl TestRoot {
+    fn new() -> Self {
+        Self(tempfile::tempdir().expect("a temporary directory for the session"))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let sockets: Vec<_> = std::fs::read_dir(self.path().join("run"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".sock"))
+            .collect();
+        assert!(
+            sockets.is_empty(),
+            "the test root went before the socket closed: {sockets:?}"
+        );
+    }
 }
 
 /// 对一个窗口求值的命令状态（按键分发、菜单校验）：tab 数、选区、侧栏、全屏都读这个窗口的。
@@ -1086,6 +1147,12 @@ impl Session {
     ) -> Self {
         let main_queue = MainQueue::new(waker);
         let restore_mode = loaded.config.window.restore;
+        #[cfg(test)]
+        let test_root = TestRoot::new();
+        #[cfg(all(unix, not(test)))]
+        let paste_store = paste::PasteStore::new();
+        #[cfg(all(unix, test))]
+        let paste_store = paste::PasteStore::in_dir(test_root.path(), std::process::id());
         Self {
             main_tx: main_queue.sender(),
             main_queue,
@@ -1144,6 +1211,8 @@ impl Session {
             find_worker: Default::default(),
             #[cfg(test)]
             thumb_hold: None,
+            #[cfg(test)]
+            watch_checks: Cell::new(0),
             clipboard_policy: ClipboardPolicy::default(),
             ipc: None,
             #[cfg(unix)]
@@ -1158,12 +1227,16 @@ impl Session {
             attention: Default::default(),
             #[cfg(target_os = "macos")]
             dock_badge: None,
+            #[cfg(target_os = "macos")]
+            pending_term_notices: Vec::new(),
+            #[cfg(target_os = "macos")]
+            term_notices: Default::default(),
             #[cfg(feature = "frame-stats")]
             stats: crate::frame_stats::FrameStats::new(),
             #[cfg(feature = "frame-stats")]
             bench: None,
             #[cfg(unix)]
-            paste_store: paste::PasteStore::new(),
+            paste_store,
             #[cfg(unix)]
             image_pastes: Vec::new(),
             #[cfg(unix)]
@@ -1171,6 +1244,8 @@ impl Session {
             ptys: Default::default(),
             #[cfg(unix)]
             image_worker: None,
+            #[cfg(test)]
+            test_root,
         }
     }
 
@@ -1613,7 +1688,10 @@ struct TabBarKey {
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
 #[derive(Clone, PartialEq)]
 struct TabShown {
+    /// tab 上画的状态：pane 的状态合上响铃（[`TabStatus::summary`]）。
     status: Option<TabStatus>,
+    /// 只看 pane 的状态，不算响铃：组标签上最急的状态用它（term-notify.md §11.3）。
+    pane_status: Option<TabStatus>,
     exited: bool,
     bypass: bool,
     /// agent 给的说明（7501 的 msg 等），已经清理过；状态不显示说明时是 None
@@ -1624,11 +1702,19 @@ struct TabShown {
 // 说明只给字节数：TabBarKey、NativeTabsKey 打印出来时不带原文。
 impl std::fmt::Debug for TabShown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            status,
+            pane_status,
+            exited,
+            bypass,
+            detail,
+        } = self;
         f.debug_struct("TabShown")
-            .field("status", &self.status)
-            .field("exited", &self.exited)
-            .field("bypass", &self.bypass)
-            .field("detail_bytes", &self.detail.as_ref().map(String::len))
+            .field("status", status)
+            .field("pane_status", pane_status)
+            .field("exited", exited)
+            .field("bypass", bypass)
+            .field("detail_bytes", &detail.as_ref().map(String::len))
             .finish()
     }
 }
@@ -1739,12 +1825,12 @@ struct PaneGeom {
 }
 
 impl PaneGeom {
-    fn new(w: &View, id: PaneId, rect: Rect) -> Self {
+    fn new(w: &View, pane: &kelp_render::PaneView, id: PaneId, rect: Rect) -> Self {
         let m = w.renderer.cell_metrics();
         PaneGeom {
             id,
             rect,
-            origin: w.renderer.grid_origin_for(rect),
+            origin: w.renderer.grid_origin_for(rect, pane),
             cell: (m.cell_w, m.cell_h),
             grid: w.renderer.grid_size_for(rect),
         }
@@ -1834,11 +1920,18 @@ fn send_background(effects: &mut EffectQueue, w: &mut View) {
 
 fn tab_layout(w: &View, tabs: &TabList) -> tabbar::Layout {
     let rows = sidebar_rows(w, tabs);
-    tabbar::layout_for_rows(&w.chrome, rows.as_deref(), tabs.len(), tab_scroll(w, tabs))
+    tabbar::layout_for_rows(
+        &w.chrome,
+        rows.as_deref(),
+        &w.group_labels,
+        tabs.len(),
+        tab_scroll(w, tabs),
+    )
 }
 
-/// 侧栏分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题，组里的 tab 按 tab 列表的顺序，
-/// 收起的组只留当前 tab（§7）。上一帧以后新开的 tab 排在最后，关掉的跳过。不分组时为 None。
+/// 分组时的行（[`tabbar::layout_for_rows`]）：每组一个标题（tab 在上方时是组标签），组里的 tab
+/// 按 tab 列表的顺序，收起的组只留当前 tab（§7）。上一帧以后新开的 tab 排在最后，关掉的跳过。
+/// 不分组时为 None。
 fn sidebar_rows(w: &View, tabs: &TabList) -> Option<Vec<tabbar::Row>> {
     let (by, groups) = w.groups.as_ref()?;
     let index: HashMap<TabId, usize> = tabs.iter().enumerate().map(|(i, id)| (id, i)).collect();
@@ -1874,7 +1967,14 @@ fn tab_scroll(w: &View, tabs: &TabList) -> f32 {
     } else {
         let rows = sidebar_rows(w, tabs);
         let (count, active) = (tabs.len(), tabs.active_index());
-        tabbar::reveal_rows(&w.chrome, rows.as_deref(), count, active, w.tab_scroll)
+        tabbar::reveal_rows(
+            &w.chrome,
+            rows.as_deref(),
+            &w.group_labels,
+            count,
+            active,
+            w.tab_scroll,
+        )
     }
 }
 
@@ -1984,6 +2084,7 @@ mod render;
 mod restore;
 mod sidebar;
 mod tabs;
+pub use self::a11y::{A11yAction, A11yChrome, A11yItem};
 #[cfg(test)]
 use self::clipboard::*;
 use self::config_apply::*;

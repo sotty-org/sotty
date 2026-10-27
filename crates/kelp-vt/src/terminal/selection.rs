@@ -197,15 +197,15 @@ impl State {
         out
     }
 
-    /// 选词要读 `a`、`b` 两点所在的逻辑行（软换行连着的行，最多 [`State::word_rows`] 行）和下一行：这些行
-    /// 所在的压着的页先解开，`word_edge` 才读得到。
+    /// 选词要读 `a`、`b` 两点所在的逻辑行（软换行连着的行，最多 [`State::word_rows`] 行），还有它的上一行
+    /// （往前扩到第 0 列时看它是不是软换行）和下一行：这些行所在的压着的页先解开，`word_edge` 才读得到。
     fn unpack_word_rows(&mut self, a: Point, b: Point) {
         let pages = &self.screen().pages;
         let first = pages.first_stable();
         let at = |p: Point| p.0.saturating_sub(first) as usize;
         let (top, bottom) = (at(a).min(at(b)), at(a).max(at(b)));
         let (up, down) = wrapped_extent(pages, top, bottom, self.word_rows());
-        let rows = top - up..bottom + down + 2;
+        let rows = (top - up).saturating_sub(1)..bottom + down + 2;
         self.screen_mut().pages.unpack(rows);
     }
 

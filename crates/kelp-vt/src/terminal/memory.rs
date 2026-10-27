@@ -59,6 +59,7 @@ impl Terminal {
         s.links = st.links.heap_bytes();
         s.images = st.graphics.stored_bytes();
         s.other += st.status.heap_bytes()
+            + st.notifications.heap_bytes()
             + st.title_stack.capacity() * size_of::<super::dispatch::SavedTitle>()
             + st.title_stack.iter().map(|t| t.heap_bytes()).sum::<usize>()
             + st.replies.capacity()

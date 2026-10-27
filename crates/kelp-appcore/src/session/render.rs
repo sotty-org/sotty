@@ -8,8 +8,8 @@ impl Session {
         // 反过来的话，取完快照到放开之间来的输出既没画进这一帧，也不会再唤醒。
         // 这一帧最后画不画（GPU 丢了、尺寸是 0）都放：拿着的理由是"马上要画"，不管画没画成。
         self.release_wakeups(win);
-        // 拖动的第一帧就贴左上角，松手后的第一帧就居中（这一帧本来就要画，不用另要）。
-        self.sync_centering(win);
+        // 拖动的第一帧就停住，松手后的第一帧就居中（这一帧本来就要画，不用另要）。
+        self.sync_grid_hold(win);
         // RedrawRequested 比 about_to_wait 先到。先应用新网格再取快照，这一帧就是新尺寸，
         // 不用等子进程下一次输出（前台跑着 sleep、tail -f 时它可能一直不输出）。
         self.apply_pending_grid(win);
@@ -636,9 +636,9 @@ impl Session {
         }
     }
 
-    /// 用户在不在拖窗口边缘改尺寸（kelp-render.md §5）。拖动期间网格贴着 pane 的左上角，不然居中
-    /// 会让内容跟着拖动锯齿状地挪；结束时重新居中（[`Session::sync_centering`]），要一帧。没变时
-    /// 什么也不做。
+    /// 用户在不在拖窗口边缘改尺寸（kelp-render.md §5）。拖动期间网格两个方向都停在开始拖时的位置，
+    /// 不然居中会让内容跟着拖动锯齿状地挪；结束时重新居中（[`Session::sync_grid_hold`]），要一帧。
+    /// 没变时什么也不做。
     ///
     /// Swift 外壳在 viewWillStartLiveResize 和 viewDidEndLiveResize 里调（`kelp_window_live_resize`）。
     /// winit 没有这两个事件：前端在 Resized 里和每轮推一次 `NSView.inLiveResize`，拖动期间
@@ -658,30 +658,37 @@ impl Session {
         w.live_resize = active;
         // 按住边缘还没动时也定一个：之后一次改尺寸都没有，松手也能读到（winit 没有结束事件）。
         w.live_resize_check = active.then(|| Instant::now() + kelp_render::RESIZE_SYNC);
-        if self.sync_centering(win) {
+        if self.sync_grid_hold(win) {
             self.redraw(win);
         }
     }
 
-    /// 网格居不居中（kelp-render.md §5）：拖窗口边缘、分屏的分隔线、侧栏的分隔条期间，pane 的
-    /// 尺寸在连续变，居中会让内容锯齿状地挪，这时贴左上角；都松手了再居中。拖动的开始和结束散在
-    /// 好几处（按下、松手、关 tab、失焦……），所以不在每处切换，而是在 tick、画帧之前和
-    /// `set_live_resize` 里看一次。返回 true 表示刚回到居中，调用方要一帧（画帧时不用）。
-    pub(super) fn sync_centering(&mut self, win: WindowId) -> bool {
+    /// 网格停不停、停哪个方向（kelp-render.md §5）：拖窗口边缘、分屏的分隔线、侧栏的分隔条期间，
+    /// pane 的尺寸在连续变，居中会让内容锯齿状地挪，这时停住尺寸在变的方向（渲染器让网格留在开始
+    /// 停时的位置，见 [`kelp_render::Renderer::set_grid_hold`]）：拖侧栏、左右分屏的竖线只有宽度在
+    /// 变，停水平方向；上下分屏的横线停垂直方向；窗口边缘两个方向都停。都松手了再居中。拖动的开始
+    /// 和结束散在好几处（按下、松手、关 tab、失焦……），所以不在每处切换，而是在 tick、画帧之前和
+    /// `set_live_resize` 里看一次。返回 true 表示有方向刚放开、回到居中，调用方要一帧（画帧时不用）。
+    pub(super) fn sync_grid_hold(&mut self, win: WindowId) -> bool {
         let Some(ws) = self.windows.get_mut(win) else {
             return false;
         };
-        let dragging = ws.split_drag.is_some() || ws.sidebar_drag.is_some();
+        let split = ws.split_drag.map(|d| d.axis);
+        let sidebar = ws.sidebar_drag.is_some();
         let Some(w) = ws.view.as_mut() else {
             return false;
         };
-        let center = !(w.live_resize || dragging);
-        if w.center_grid == center {
+        let hold = [
+            w.live_resize || sidebar || split == Some(Axis::LeftRight),
+            w.live_resize || split == Some(Axis::TopBottom),
+        ];
+        if w.grid_hold == hold {
             return false;
         }
-        w.center_grid = center;
-        w.renderer.set_center_grid(center);
-        center
+        let released = w.grid_hold.iter().zip(hold).any(|(&was, now)| was && !now);
+        w.grid_hold = hold;
+        w.renderer.set_grid_hold(hold);
+        released
     }
 
     /// 把生效的背景不透明度（配置的值，暂时退回不透明时是 1）交给渲染器；变了就让窗口跟着切换

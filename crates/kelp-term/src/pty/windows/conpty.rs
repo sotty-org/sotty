@@ -268,10 +268,8 @@ fn convert_custom_env(custom_env: &HashMap<String, String>) -> Option<Vec<u16>> 
                 OsStr::new(&custom_value),
             );
         } else {
-            warn!(
-                "Omitting environment variable pair with duplicate key: \
-                 '{custom_key}={custom_value}'"
-            );
+            // Kelp: 只打名字，值里可能有 KELP_TOKEN。没在 Windows 上编译过。
+            warn!("Omitting environment variable with duplicate key: '{custom_key}'");
         }
     }
 

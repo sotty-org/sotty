@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 25;
+pub const ABI_VERSION: u32 = 27;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -160,6 +160,17 @@ pub struct KelpAgentNotify {
     pub title: KelpString,
 }
 
+/// `kelp_term_notify_s`：TERM_NOTIFY 的数据，效果里放的是指向它的指针。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KelpTermNotify {
+    pub tab: u64,
+    pub title: KelpString,
+    pub subtitle: KelpString,
+    pub body: KelpString,
+    pub silent: bool,
+}
+
 /// `kelp_effect_s` 的 `data`。读哪一项看 `tag`。
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -183,6 +194,7 @@ pub union EffectData {
     pub drag_image: *const KelpDragImage,
     pub find_bar: KelpFindBar,
     pub find_status: KelpFindStatus,
+    pub term_notify: *const KelpTermNotify,
 }
 
 impl EffectData {
@@ -237,6 +249,7 @@ pub const EFFECT_FIND_HIDE: u32 = 36;
 pub const EFFECT_FIND_STATUS: u32 = 37;
 pub const EFFECT_FIND_FRAME: u32 = 38;
 pub const EFFECT_RESTORABLE_CHANGED: u32 = 39;
+pub const EFFECT_TERM_NOTIFY: u32 = 40;
 
 pub const FIND_SEARCHING: u32 = 1;
 pub const FIND_CAPPED: u32 = 2;
@@ -290,6 +303,19 @@ pub struct KelpClipboardSnapshot {
 /// `KELP_PANE_ACTIVE`：无障碍查询的 pane 参数，指活动 pane。pane 的编号从 0 起（`PaneId`），所以用
 /// 最大值。常量表是 i64，放不下它，由 [`tests`] 里单独和头文件核对。
 pub const PANE_ACTIVE: u64 = u64::MAX;
+
+/// `KELP_A11Y_ITEM_*`：tab 条和侧栏上的元素是哪一种（`kelp_window_a11y_chrome`、
+/// `kelp_window_a11y_perform`）。编号由 appcore 定，这里只是转述。
+pub const A11Y_ITEM_TAB: u8 = kelp_appcore::session::A11yItem::TAB;
+pub const A11Y_ITEM_GROUP: u8 = kelp_appcore::session::A11yItem::GROUP;
+pub const A11Y_ITEM_NEW_TAB: u8 = kelp_appcore::session::A11yItem::NEW_TAB;
+pub const A11Y_ITEM_SIDEBAR_TOGGLE: u8 = kelp_appcore::session::A11yItem::SIDEBAR_TOGGLE;
+pub const A11Y_ITEM_GROUP_MENU: u8 = kelp_appcore::session::A11yItem::GROUP_MENU;
+/// `kelp_a11y_action_e`（`A11yAction::from_raw` 认的值）。
+pub const A11Y_PRESS: u8 = 0;
+pub const A11Y_CLOSE: u8 = 1;
+pub const A11Y_SHOW_MENU: u8 = 2;
+pub const A11Y_SCROLL_TO_VISIBLE: u8 = 3;
 
 /// `kelp_a11y_view_s`（`kelp_window_a11y_view`）。
 #[repr(C)]
@@ -449,6 +475,8 @@ pub(crate) mod tests {
         KelpAgentNotify => "kelp_agent_notify_s",
         KelpFindBar => "kelp_find_bar_s",
         KelpFindStatus => "kelp_find_status_s",
+        KelpTermNotify => "kelp_term_notify_s",
+        *const KelpTermNotify => "const kelp_term_notify_s *",
         *const KelpRect => "const kelp_rect_s *",
         *mut KelpString => "kelp_string_s *",
         KelpClipboardSnapshot => "kelp_clipboard_snapshot_s",
@@ -602,6 +630,17 @@ pub(crate) mod tests {
                 KelpFindStatus,
                 [total: u32, current: u32, flags: u32]
             ),
+            layout!(
+                "kelp_term_notify_s",
+                KelpTermNotify,
+                [
+                    tab: u64,
+                    title: KelpString,
+                    subtitle: KelpString,
+                    body: KelpString,
+                    silent: bool,
+                ]
+            ),
             layout!("kelp_effect_s", KelpEffect, [tag: u32, data: EffectData]),
             layout!(
                 "kelp_clipboard_snapshot_s",
@@ -690,6 +729,7 @@ pub(crate) mod tests {
             drag_image: *const KelpDragImage,
             find_bar: KelpFindBar,
             find_status: KelpFindStatus,
+            term_notify: *const KelpTermNotify,
         ]
     }
 
@@ -777,6 +817,7 @@ pub(crate) mod tests {
             c("KELP_EFFECT_FIND_STATUS", EFFECT_FIND_STATUS),
             c("KELP_EFFECT_FIND_FRAME", EFFECT_FIND_FRAME),
             c("KELP_EFFECT_RESTORABLE_CHANGED", EFFECT_RESTORABLE_CHANGED),
+            c("KELP_EFFECT_TERM_NOTIFY", EFFECT_TERM_NOTIFY),
             c("KELP_FIND_SEARCHING", FIND_SEARCHING),
             c("KELP_FIND_CAPPED", FIND_CAPPED),
             c("KELP_FIND_TOO_LONG", FIND_TOO_LONG),
@@ -809,6 +850,15 @@ pub(crate) mod tests {
             b("KELP_CLIPBOARD_TEXT", CLIPBOARD_TEXT),
             b("KELP_CLIPBOARD_PNG", CLIPBOARD_PNG),
             b("KELP_CLIPBOARD_TIFF", CLIPBOARD_TIFF),
+            b("KELP_A11Y_ITEM_TAB", A11Y_ITEM_TAB),
+            b("KELP_A11Y_ITEM_GROUP", A11Y_ITEM_GROUP),
+            b("KELP_A11Y_ITEM_NEW_TAB", A11Y_ITEM_NEW_TAB),
+            b("KELP_A11Y_ITEM_SIDEBAR_TOGGLE", A11Y_ITEM_SIDEBAR_TOGGLE),
+            b("KELP_A11Y_ITEM_GROUP_MENU", A11Y_ITEM_GROUP_MENU),
+            b("KELP_A11Y_PRESS", A11Y_PRESS),
+            b("KELP_A11Y_CLOSE", A11Y_CLOSE),
+            b("KELP_A11Y_SHOW_MENU", A11Y_SHOW_MENU),
+            b("KELP_A11Y_SCROLL_TO_VISIBLE", A11Y_SCROLL_TO_VISIBLE),
             b("KELP_PNG_REFUSED_NONE", PNG_REFUSED_NONE),
             b("KELP_PNG_REFUSED_TOO_LARGE", PNG_REFUSED_TOO_LARGE),
             b(

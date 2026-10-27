@@ -434,6 +434,18 @@ impl Session {
         }
     }
 
+    /// 丢掉 tab 上的按下，tab 不挪：拖动的缩略图、自动滚动一起收掉（双击的第二下、失焦）。
+    pub(super) fn cancel_tab_drag(&mut self, win: WindowId) {
+        let Some(ws) = self.windows.get_mut(win) else {
+            return;
+        };
+        ws.edge_scroll = None;
+        if ws.tab_drag.take().is_some() {
+            self.sync_thumbnail();
+            self.redraw(win);
+        }
+    }
+
     /// 松开鼠标，结束 tab 上的按下：拖过阈值、落在 tab 栏里别的位置就挪过去；拖到外面或者
     /// 放回原位什么也不做。
     pub(super) fn end_tab_drag(&mut self, win: WindowId) {

@@ -81,11 +81,34 @@ pub fn clean(text: &str, max_chars: usize) -> String {
 /// agent 状态附带的提示（比如 Claude OSC 7501 的 msg "approve Bash: …"）最多显示这么多字符。
 pub const MAX_DETAIL_CHARS: usize = 120;
 
-/// 清理 agent 状态的 detail：换行、制表符等空白压成一个空格（直接删掉会把两行字粘在一起），
-/// 再按 [`clean`] 去掉控制字符和 bidi 字符、截断。清理完是空的就当没有。
+/// 终端通知（OSC 9、777、99）的标题最多显示这么多字符（`docs/design/term-notify.md` §4.4）。
+pub const MAX_NOTICE_TITLE_CHARS: usize = 120;
+/// 终端通知的正文最多显示这么多字符。
+pub const MAX_NOTICE_BODY_CHARS: usize = 512;
+
+/// 清理 agent 状态的 detail：见 [`one_line`]，最多 [`MAX_DETAIL_CHARS`] 个字符。
 pub fn detail_for_display(detail: &str) -> Option<String> {
-    let spaced = detail.split_whitespace().collect::<Vec<_>>().join(" ");
-    let shown = clean(&spaced, MAX_DETAIL_CHARS);
+    one_line(detail, MAX_DETAIL_CHARS)
+}
+
+/// 终端通知的标题：按 [`clean`] 去掉看不见的字符、截到 [`MAX_NOTICE_TITLE_CHARS`]，去掉两端的空白。
+/// 清理完是空的就当没有。
+pub fn notice_title(title: &str) -> Option<String> {
+    let shown = clean(title, MAX_NOTICE_TITLE_CHARS);
+    let shown = shown.trim();
+    (!shown.is_empty()).then(|| shown.to_owned())
+}
+
+/// 终端通知的正文：见 [`one_line`]，最多 [`MAX_NOTICE_BODY_CHARS`] 个字符。空的是空字符串。
+pub fn notice_body(body: &str) -> String {
+    one_line(body, MAX_NOTICE_BODY_CHARS).unwrap_or_default()
+}
+
+/// 换行、制表符等空白压成一个空格（直接删掉会把两行字粘在一起），再按 [`clean`] 去掉控制字符和
+/// bidi 字符、截到 `max_chars`。清理完是空的就当没有。
+fn one_line(text: &str, max_chars: usize) -> Option<String> {
+    let spaced = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = clean(&spaced, max_chars);
     // 去掉看不见的字符后，原来隔着它们的空格可能挨在一起或留在两端。
     let shown = shown
         .split(' ')

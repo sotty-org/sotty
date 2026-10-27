@@ -804,6 +804,111 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(NSPasteboard.general.changeCount, general, "the user's clipboard")
     }
 
+    /// 手动跑的测量（macos-accessibility.md §7.2）：真库开 50 个 tab、按状态分组，Swift 每次重取 chrome
+    /// 付的（a11yChrome()，chrome 没变时字节一样，只取不解码），以及只取、只解码的，各取 50 次里最快的。KELP_A11Y_BENCH 给一个文件路径（经 xcodebuild 时写成 TEST_RUNNER_KELP_A11Y_BENCH），结果
+    /// 追加一行到那里（xctest 的 stdout 不进 xcodebuild 的输出），原样的 JSON 存到 <文件>.json。没给时跳过。
+    func testChromeFetchAndDecodeCost() throws {
+        guard let out = ProcessInfo.processInfo.environment["KELP_A11Y_BENCH"] else {
+            throw XCTSkip("set KELP_A11Y_BENCH")
+        }
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        // 菜单命令发给 key window。
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        let newTab = try commandID(runtime, "New Tab")
+        for _ in 1..<50 { runtime.perform(newTab, isRepeat: false) }
+        waitUntil("50 tabs", controller.tabs.tabs.count, timeout: 60, tick: { runtime.tick() }) { $0 == 50 }
+        runtime.perform(try commandID(runtime, "By Status"), isRepeat: false)
+        runtime.tick()
+        _ = controller.drawFrame(0)
+        let handle = try XCTUnwrap(controller.handle)
+        let raw = { () -> Data in
+            var json = kelp_string_s()
+            XCTAssertTrue(kelp_window_a11y_chrome(handle, &json))
+            defer { kelp_string_free(json) }
+            return Clipboard.data(json)
+        }
+        let data = raw()
+        let decoded = try XCTUnwrap(A11yChrome(json: data))
+        XCTAssertEqual(decoded.items.filter { Int32($0.kind) == KELP_A11Y_ITEM_TAB }.count, 50)
+        XCTAssertTrue(decoded.items.contains { Int32($0.kind) == KELP_A11Y_ITEM_GROUP })
+        func best(_ body: () -> Void) -> Double {
+            var best = UInt64.max
+            for _ in 0..<50 {
+                let t = DispatchTime.now().uptimeNanoseconds
+                body()
+                best = min(best, DispatchTime.now().uptimeNanoseconds - t)
+            }
+            return Double(best) / 1000
+        }
+        let both = best { _ = controller.a11yChrome() }
+        let fetch = best { _ = raw() }
+        let decode = best { _ = A11yChrome(json: data) }
+        let serialization = best { _ = try? JSONSerialization.jsonObject(with: data) }
+        let line = String(
+            format: "a11yChrome (unchanged) %.1f us, fetch %.1f us, decode %.1f us, JSONSerialization %.1f us, %d bytes, %d items\n",
+            both, fetch, decode, serialization, data.count, decoded.items.count)
+        // 原样的 JSON 也存一份（<文件>.json），给 release 构建的解码比较用。
+        try data.write(to: URL(fileURLWithPath: out + ".json"))
+        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: out))
+        defer { try? file.close() }
+        try file.seekToEnd()
+        try file.write(contentsOf: Data(line.utf8))
+    }
+
+    /// 真库的 chrome：字节没变时 a11yChrome() 不再解码，返回上一份；开了新 tab，字节变了，才再解一次。
+    func testUnchangedChromeIsNotDecodedAgain() throws {
+        let saved = TerminalWindowController.usesDisplayLink
+        defer { TerminalWindowController.usesDisplayLink = saved }
+        TerminalWindowController.usesDisplayLink = false
+        let restore = try isolateShell()
+        defer { restore() }
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        runtime.terminate = {}
+        let keyWindow = MenuKeys.keyWindow
+        defer { MenuKeys.keyWindow = keyWindow }
+        MenuKeys.keyWindow = { controller.window }
+        let decode = TerminalWindowController.decodeChrome
+        defer { TerminalWindowController.decodeChrome = decode }
+        var decoded = 0
+        TerminalWindowController.decodeChrome = {
+            decoded += 1
+            return decode($0)
+        }
+        controller.pushGeometry()
+        runtime.start()
+        waitUntil("the first tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 1 }
+        _ = controller.drawFrame(0)
+        let first = try XCTUnwrap(controller.a11yChrome())
+        XCTAssertEqual(decoded, 1)
+        _ = controller.drawFrame(0)
+        XCTAssertEqual(controller.a11yChrome(), first)
+        XCTAssertEqual(controller.a11yChrome(), first)
+        XCTAssertEqual(decoded, 1, "the same bytes are not decoded again")
+
+        runtime.perform(try commandID(runtime, "New Tab"), isRepeat: false)
+        waitUntil("a second tab", controller.tabs.tabs.count, tick: { runtime.tick() }) { $0 == 2 }
+        _ = controller.drawFrame(0)
+        let second = try XCTUnwrap(controller.a11yChrome())
+        XCTAssertNotEqual(second, first)
+        XCTAssertEqual(second.items.filter { Int32($0.kind) == KELP_A11Y_ITEM_TAB }.count, 2)
+        XCTAssertEqual(decoded, 2)
+        XCTAssertEqual(controller.a11yChrome(), second)
+        XCTAssertEqual(decoded, 2)
+    }
+
     /// VoiceOver 读的屏幕文字来自真库：等提示符时一直经缓存读，缓存不作废就永远是第一次取的那份；
     /// 画完一帧（drawFrame）、改完尺寸（resize 里 Rust 也画了一帧）都作废。不用 display link，显示器
     /// 睡着也照样出帧。
@@ -825,12 +930,21 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(view.accessibilityValue() as? String, view.screenText)
         XCTAssertNil(view.accessibilitySelectedText())
 
-        view.accessibilityText = "stale"
+        // 快照和查询出自真库：插入点在提示符那一行，那一格有外框，外框中心的点落回插入点。
+        let caret = view.accessibilitySelectedTextRange()
+        XCTAssertEqual(caret.length, 0)
+        XCTAssertLessThanOrEqual(caret.location, view.accessibilityNumberOfCharacters())
+        let frame = view.accessibilityFrame(for: caret)
+        XCTAssertGreaterThan(frame.width, 0)
+        XCTAssertEqual(view.accessibilityRange(for: NSPoint(x: frame.midX, y: frame.midY)).location, caret.location)
+
+        let stale = A11yScreen(A11yView(text: "stale", stamp: 0, cursor: nil, selection: nil))
+        view.accessibilityScreen = stale
         _ = controller.drawFrame(0)
-        XCTAssertNil(view.accessibilityText, "a frame clears the cache")
-        view.accessibilityText = "stale"
+        XCTAssertNil(view.accessibilityScreen, "a frame clears the cache")
+        view.accessibilityScreen = stale
         controller.resize(size: NSSize(width: 400, height: 300), scale: view.scale)
-        XCTAssertNil(view.accessibilityText, "a resize draws a frame too")
+        XCTAssertNil(view.accessibilityScreen, "a resize draws a frame too")
     }
 
     /// AGENT_NOTIFY 效果：发一条通知，带 tab、kind 和 tab 标题。标题在回调里拷下来
@@ -862,6 +976,52 @@ final class RuntimeTests: XCTestCase {
             added.map(\.content.body),
             ["The agent is waiting for you.", "The agent finished.", "The agent is waiting for you."])
         XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8, 9])
+    }
+
+    /// TERM_NOTIFY 效果：发一条通知，标题、副标题、正文在回调里拷下来（回调以后改掉原来的字节，
+    /// 通知不变）；空字符串（NULL）是空的；silent 不出声。
+    func testATermNotifyEffectPostsANotice() throws {
+        let (runtime, controller) = try open()
+        defer { runtime.shutdown() }
+        var added: [UNNotificationRequest] = []
+        runtime.notifications.authorization = { $0(.authorized) }
+        runtime.notifications.add = { added.append($0) }
+        func notify(tab: UInt64, title: String, subtitle: String, body: String, silent: Bool) {
+            var bytes = [Array(title.utf8), Array(subtitle.utf8), Array(body.utf8)]
+            func string(_ buf: UnsafeBufferPointer<UInt8>) -> kelp_string_s {
+                buf.isEmpty ? kelp_string_s(ptr: nil, len: 0) : kelp_string_s(ptr: buf.baseAddress, len: buf.count)
+            }
+            bytes[0].withUnsafeBufferPointer { t in
+                bytes[1].withUnsafeBufferPointer { s in
+                    bytes[2].withUnsafeBufferPointer { b in
+                        var effect = kelp_effect_s()
+                        effect.tag = KELP_EFFECT_TERM_NOTIFY.rawValue
+                        var notice = kelp_term_notify_s()
+                        notice.tab = tab
+                        notice.title = string(t)
+                        notice.subtitle = string(s)
+                        notice.body = string(b)
+                        notice.silent = silent
+                        withUnsafePointer(to: &notice) { ptr in
+                            effect.data.term_notify = ptr
+                            XCTAssertTrue(controller.handle(effect: effect))
+                        }
+                    }
+                }
+            }
+            for k in bytes.indices {
+                for i in bytes[k].indices { bytes[k][i] = UInt8(ascii: "x") }
+            }
+        }
+        notify(tab: 7, title: "claude ~/src", subtitle: "Build", body: "Tests passed.", silent: false)
+        notify(tab: 8, title: "", subtitle: "", body: "Done.", silent: true)
+
+        XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "Kelp"])
+        XCTAssertEqual(added.map(\.content.subtitle), ["Build", ""])
+        XCTAssertEqual(added.map(\.content.body), ["Tests passed.", "Done."])
+        XCTAssertEqual(added.map { $0.content.sound == nil }, [false, true])
+        XCTAssertEqual(added.compactMap { AgentNotice.target($0.content.userInfo) }, [7, 8])
     }
 
     /// 通知跟着 tab 走（真库；Drawn 的窗口也发 TABS_CHANGED）。点通知（openNotice）：Kelp 到前台，到各个

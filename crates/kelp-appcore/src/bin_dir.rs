@@ -127,7 +127,21 @@ pub fn env_for(dir: Option<&BinDir>) -> Option<(String, String)> {
 /// 没有命令行工具、或者建不了，返回 None，子进程不设 `KELP_BIN_DIR`。没有工具的 warn 由
 /// `Paths` 写过了。
 pub fn setup(cli: Option<&Path>) -> Option<BinDir> {
-    let tmp = std::env::temp_dir();
+    setup_in(&real_tmp(), cli)
+}
+
+/// 用户的 $TMPDIR。单元测试不能在这里建、清 `kelp-<pid>`：一律用 Session 自己的临时目录
+/// （session/mod.rs 的 TestRoot），新写的测试一碰这里就挂。
+fn real_tmp() -> PathBuf {
+    if cfg!(test) {
+        panic!("unit tests must not use the real temporary directory; use the session's test root");
+    }
+    std::env::temp_dir()
+}
+
+/// 同 [`setup`]，在 `tmp` 下建、清（测试用临时目录）。
+pub fn setup_in(tmp: &Path, cli: Option<&Path>) -> Option<BinDir> {
+    let tmp = tmp.to_owned();
     let pid = std::process::id();
     let swept = sweep(&tmp, pid, alive);
     if swept > 0 {
@@ -249,6 +263,12 @@ fn remove(root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "must not use the real temporary directory")]
+    fn unit_tests_cannot_use_the_real_tmpdir() {
+        real_tmp();
+    }
 
     /// 假的命令行工具：一个普通文件。
     fn fake_tool(dir: &Path, name: &str) -> PathBuf {

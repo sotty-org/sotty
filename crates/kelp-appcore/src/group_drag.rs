@@ -1,6 +1,7 @@
-//! 分组的侧栏里拖动排序（`docs/design/sidebar-groups.md` §6）。纯函数，不碰窗口和 tab 列表：
+//! 分组时拖动排序（`docs/design/sidebar-groups.md` §6）。纯函数，不碰窗口和 tab 列表：
 //! app 交进来按 [`Row`] 排好的布局和被拖 tab 现在的位置，这里算落点、拖动中的行、松手后在
-//! tab 列表里挪到哪。
+//! tab 列表里挪到哪。侧栏沿 y 算，tab 在上方时沿 x 算，规则一样（下面说的"上""下"在横排时是
+//! "左""右"）。
 //!
 //! - 落点按没有空位的布局算（被拖的 tab 还在原位），所以空位出现以后指针不动时落点不会来回跳；
 //! - 只在落点所在的组里让出一格：被拖的那一行挪到落点，它原来占的位置并掉；
@@ -30,7 +31,7 @@ impl Drop {
     }
 }
 
-/// 被拖的东西的中点在 `center`（逻辑 pt）时落在哪。`layout` 是按 `rows` 排的、没有空位的布局。
+/// 被拖的东西的中点在 `center`（逻辑 pt，沿排列方向）时落在哪。`layout` 是按 `rows` 排的、没有空位的布局。
 /// 栏里拖第 `from` 个 tab 时，它的中点越过一行靠近它的那条边（上面的行看下边，下面的行看上边）
 /// 就算越过了这一行，和不分组时拖动排序一样；拖的东西不在 `rows` 里（`from` 是 None）时看中线。
 /// 越过了哪个组标题就落在哪个组，在组里越过了几个成员就插在第几个后面；在第一个组标题上面算
@@ -44,10 +45,20 @@ pub fn target(
     center: f32,
 ) -> Option<Drop> {
     let here = from.and_then(|from| rows.iter().position(|&r| r == Row::Tab(from)));
-    let edge = |k: usize, r: Rect| match here {
-        Some(here) if k < here => r.y + r.h,
-        Some(_) => r.y,
-        None => r.y + r.h / 2.0,
+    let span = |r: Rect| {
+        if layout.vertical {
+            (r.y, r.h)
+        } else {
+            (r.x, r.w)
+        }
+    };
+    let edge = |k: usize, r: Rect| {
+        let (start, len) = span(r);
+        match here {
+            Some(here) if k < here => start + len,
+            Some(_) => start,
+            None => start + len / 2.0,
+        }
     };
     let mut group = None;
     let mut at = 0;

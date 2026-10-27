@@ -37,6 +37,23 @@ fn clean_text(b: &[u8], max: usize) -> String {
     out
 }
 
+/// 通知的文字：`\t`、`\n`、`\r` 先换成空格（不然两行字会粘在一起），再按 [`clean_text`] 清理。
+/// OSC 9、777 的原文里到不了这几个字符（解析器在 OSC 字符串里丢掉 C0），OSC 99 base64 解出来的
+/// 文字里有。
+fn clean_notify(text: &[u8], max: usize) -> String {
+    let spaced: Vec<u8> = text
+        .iter()
+        .map(|&b| {
+            if matches!(b, b'\t' | b'\n' | b'\r') {
+                b' '
+            } else {
+                b
+            }
+        })
+        .collect();
+    clean_text(&spaced, max)
+}
+
 /// 同时挂着的 OSC 52 读取请求最多几个，再多的直接忽略。
 const MAX_CLIPBOARD_READS: usize = 4;
 
@@ -46,6 +63,15 @@ fn rest(params: &[&[u8]], from: usize) -> Vec<u8> {
         .get(from..)
         .map(|p| p.join(&b';'))
         .unwrap_or_default()
+}
+
+/// `OSC 9;<n>` 的 n 是 1 到 12（写法规范，没有前导 0）：OSC 9 的子命令，不是通知正文。
+/// 代价：正文恰好是这些数字、或者以 `1;` 到 `12;` 开头的通知会被吞掉。
+fn is_subcommand(p: &[u8]) -> bool {
+    std::str::from_utf8(p)
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok().filter(|n| n.to_string() == s))
+        .is_some_and(|n| (1..=12).contains(&n))
 }
 
 impl State {
@@ -83,18 +109,20 @@ impl State {
             b"110" => self.osc_reset_dynamic(params, 10),
             b"111" => self.osc_reset_dynamic(params, 11),
             b"112" => self.osc_reset_dynamic(params, 12),
+            b"99" => self.osc_99(params, st),
             b"133" => self.osc_semantic(params),
             b"777" => {
                 if params.get(1) == Some(&&b"notify"[..]) {
                     let title = params
                         .get(2)
-                        .map(|t| clean_text(t, MAX_NOTIFY))
+                        .map(|t| clean_notify(t, MAX_NOTIFY))
                         .filter(|t| !t.is_empty());
-                    let body = clean_text(&rest(params, 3), MAX_NOTIFY);
+                    let body = clean_notify(&rest(params, 3), MAX_NOTIFY);
                     self.events.push(TermEvent::Notify {
                         title,
                         body,
                         source: NotifySource::Osc777,
+                        silent: false,
                     });
                 }
             }
@@ -358,20 +386,56 @@ impl State {
             let pr = num(3).map(|p| p.min(100));
             let state = match num(2).unwrap_or(0) {
                 0 => ProgressState::Clear,
-                1 => ProgressState::Set(pr.unwrap_or(0)),
+                // 没带百分比或者解不出（有的程序发 `1;-1`）：只知道在忙。
+                1 => pr.map_or(ProgressState::Indeterminate, ProgressState::Set),
                 2 => ProgressState::Error(pr),
                 3 => ProgressState::Indeterminate,
                 4 => ProgressState::Paused(pr),
                 _ => return,
             };
+            self.progress_shown = state != ProgressState::Clear;
             self.events.push(TermEvent::Progress(state));
+        } else if params.get(1).is_some_and(|p| is_subcommand(p)) {
+            // 9;1 到 9;12 是 OSC 9 的子命令（设目录、跳转之类），不是通知。不认，也不弹。
         } else {
-            let body = clean_text(&rest(params, 1), MAX_NOTIFY);
+            let body = clean_notify(&rest(params, 1), MAX_NOTIFY);
             self.events.push(TermEvent::Notify {
                 title: None,
                 body,
                 source: NotifySource::Osc9,
+                silent: false,
             });
+        }
+    }
+
+    // ---------------------------------------------------------------- OSC 99
+
+    fn osc_99(&mut self, params: &[&[u8]], st: &[u8]) {
+        let Some(meta) = params.get(1) else { return };
+        match self.notifications.apply(meta, &rest(params, 2)) {
+            super::notify::Action::Nothing => {}
+            super::notify::Action::Reply(reply) => {
+                self.reply(b"\x1b]");
+                self.reply(reply.as_bytes());
+                self.reply(st);
+            }
+            super::notify::Action::Notify {
+                title,
+                body,
+                silent,
+            } => {
+                let title = clean_notify(title.as_bytes(), MAX_NOTIFY);
+                let body = clean_notify(body.as_bytes(), MAX_NOTIFY);
+                if title.is_empty() && body.is_empty() {
+                    return;
+                }
+                self.events.push(TermEvent::Notify {
+                    title: (!title.is_empty()).then_some(title),
+                    body,
+                    source: NotifySource::Osc99,
+                    silent,
+                });
+            }
         }
     }
 

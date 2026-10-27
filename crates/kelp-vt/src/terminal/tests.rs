@@ -651,6 +651,64 @@ fn title_and_bell_events() {
     assert_eq!(t.title(), "win");
 }
 
+/// 喂一次，返回除 Damage 以外的事件。
+fn events_of(t: &mut Terminal, input: &[u8]) -> Vec<TermEvent> {
+    t.advance(input, Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    ev.retain(|e| !matches!(e, TermEvent::Damage));
+    ev
+}
+
+/// 同一次 feed 里连着的 BEL 只有一个 Bell，中间夹着打印的字和不产生事件的控制字符也算连着。
+#[test]
+fn bells_in_a_row_are_one_event() {
+    let mut t = term();
+    assert_eq!(events_of(&mut t, &[0x07; 65536]), [TermEvent::Bell]);
+    assert_eq!(
+        events_of(&mut t, b"\x07a\x07\r\n\x07\x1b[1mb\x07"),
+        [TermEvent::Bell]
+    );
+}
+
+/// 中间隔着别的事件的 BEL 各是各的，先后不变。
+#[test]
+fn bells_around_another_event_stay_apart() {
+    let mut t = term();
+    assert_eq!(
+        events_of(&mut t, b"\x07\x07\x1b]2;t\x1b\\\x07\x07"),
+        [
+            TermEvent::Bell,
+            TermEvent::Title("t".into()),
+            TermEvent::Bell
+        ]
+    );
+}
+
+/// 不跨 feed 合并：同步更新时两次 feed 之间没有 Damage，上一个事件就是上次的 Bell。
+#[test]
+fn bells_in_separate_feeds_stay_apart() {
+    let mut t = term();
+    events_of(&mut t, b"\x1b[?2026h");
+    t.advance(b"\x07", Instant::now());
+    t.advance(b"\x07", Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    assert_eq!(ev, [TermEvent::Bell, TermEvent::Bell]);
+}
+
+/// 连着两次 feed 都不取事件，取完以后再响铃：`feed_start` 要跟着事件数组变短。PTY 线程一次持锁
+/// 会 advance 好几块才取事件，就是这种情况。
+#[test]
+fn bell_after_draining_several_feeds() {
+    let mut t = term();
+    t.advance(b"a", Instant::now());
+    t.advance(b"b", Instant::now());
+    let mut ev = Vec::new();
+    t.drain_events(&mut ev);
+    assert_eq!(events_of(&mut t, b"\x07\x07"), [TermEvent::Bell]);
+}
+
 /// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
 #[test]
 fn resize_ends_sync_output_even_without_grid_change() {
@@ -1228,12 +1286,14 @@ fn notifications_and_progress() {
             TermEvent::Notify {
                 title: None,
                 body: "done; really".into(),
-                source: NotifySource::Osc9
+                source: NotifySource::Osc9,
+                silent: false
             },
             TermEvent::Notify {
                 title: Some("Claude".into()),
                 body: "needs input".into(),
-                source: NotifySource::Osc777
+                source: NotifySource::Osc777,
+                silent: false
             },
         ]
     );
@@ -1446,7 +1506,11 @@ fn word_selection_crosses_soft_wraps() {
 #[test]
 fn word_selection_stops_after_max_cells() {
     use super::selection::WORD_MAX_CELLS;
-    let mut t = term();
+    // scrollback 要放得下整个词，页大小换了（`KELP_VT_SMALL_PAGES`）也一样。
+    let mut t = Terminal::new(TermConfig {
+        scrollback_bytes: 100 << 20,
+        ..config()
+    });
     let max_rows = WORD_MAX_CELLS / 20;
     let word: String = (0..(max_rows + 50) * 20)
         .map(|i| (b'a' + (i % 26) as u8) as char)
@@ -2129,6 +2193,118 @@ fn links_register_again_soon_after_the_screen_is_cleared() {
     t.st.primary.pages.check();
 }
 
+/// OSC 99：分段拼起来；base64 解出来的换行、制表符换成空格；`s=silent` 带出去；清理和别的通知
+/// 一样；清理完是空的不发；RIS 清掉挂着的分段。
+#[test]
+fn osc_99_notifications() {
+    use kelp_core::NotifySource;
+    let mut t = term();
+    let notify = |title: Option<&str>, body: &str, silent| TermEvent::Notify {
+        title: title.map(Into::into),
+        body: body.into(),
+        source: NotifySource::Osc99,
+        silent,
+    };
+    let body = crate::base64::encode("line one\nline\ttwo\r".as_bytes());
+    let input = format!("\x1b]99;i=a:d=0;Hello\x1b\\\x1b]99;i=a:e=1:p=body:s=silent;{body}\x07");
+    assert_eq!(
+        events(&mut t, input.as_bytes()),
+        [notify(Some("Hello"), "line one line two ", true)]
+    );
+    assert_eq!(
+        events(&mut t, "\x1b]99;p=body;a\u{202e}b\x07".as_bytes()),
+        [notify(None, "ab", false)]
+    );
+    assert!(events(&mut t, "\x1b]99;;\u{202e}\x07".as_bytes()).is_empty());
+    assert!(events(&mut t, b"\x1b]99\x07").is_empty(), "no metadata");
+
+    events(&mut t, b"\x1b]99;i=r:d=0;old\x07\x1bc");
+    assert_eq!(
+        events(&mut t, b"\x1b]99;i=r;new\x07"),
+        [notify(Some("new"), "", false)]
+    );
+}
+
+/// 没收完的 OSC 99 分段算进内存账目，收完就退回去。
+#[test]
+fn osc_99_pending_chunks_count_in_memory() {
+    let mut t = term();
+    let before = t.memory_stats().other;
+    let chunk = "x".repeat(900);
+    events(&mut t, format!("\x1b]99;i=m:d=0;{chunk}\x07").as_bytes());
+    let pending = t.memory_stats().other;
+    assert!(pending >= before + 900, "{before} -> {pending}");
+    events(&mut t, b"\x1b]99;i=m;end\x07");
+    let after = t.memory_stats().other;
+    assert!(after + 900 <= pending, "{pending} -> {after}");
+}
+
+#[test]
+fn osc_99_query_matches_terminator_and_precedes_da1() {
+    let mut t = term();
+    let q = "\x1b]99;i=q:p=?;a=focus:o=unfocused:p=?,title,body:s=system,silent";
+    assert_eq!(
+        replies(&mut t, "\x1b]99;i=q:p=?;\x07\x1b[c"),
+        format!("{q}\x07\x1b[?62;22;52c")
+    );
+    assert_eq!(
+        replies(&mut t, "\x1b]99;i=q:p=?;\x1b\\"),
+        format!("{q}\x1b\\")
+    );
+    assert!(events(&mut t, b"\x1b]99;i=q:p=?;\x07").is_empty());
+}
+
+/// OSC 9 的子命令（9;1 到 9;12，9;4 除外）不当通知；9;4;1 没有百分比或者解不出时是
+/// Indeterminate；RIS 时把发出过的进度清掉。
+#[test]
+fn osc_9_subcommands_and_progress() {
+    use kelp_core::{NotifySource, ProgressState};
+    let mut t = term();
+    for sub in ["9;9;/tmp", "9;12", "9;1;10", "9;5"] {
+        let input = format!("\x1b]{sub}\x07");
+        assert!(events(&mut t, input.as_bytes()).is_empty(), "{sub}");
+    }
+    for (body, input) in [("13;x", "9;13;x"), ("01;x", "9;01;x"), ("0;x", "9;0;x")] {
+        assert_eq!(
+            events(&mut t, format!("\x1b]{input}\x07").as_bytes()),
+            [TermEvent::Notify {
+                title: None,
+                body: body.into(),
+                source: NotifySource::Osc9,
+                silent: false,
+            }],
+            "{input}"
+        );
+    }
+    for (input, want) in [
+        ("9;4;1;-1", ProgressState::Indeterminate),
+        ("9;4;1", ProgressState::Indeterminate),
+        ("9;4;1;", ProgressState::Indeterminate),
+        ("9;4;1;150", ProgressState::Set(100)),
+        ("9;4;1;0", ProgressState::Set(0)),
+    ] {
+        assert_eq!(
+            events(&mut t, format!("\x1b]{input}\x07").as_bytes()),
+            [TermEvent::Progress(want)],
+            "{input}"
+        );
+    }
+
+    let progress = |t: &mut Terminal, input: &[u8]| {
+        let mut ev = events(t, input);
+        ev.retain(|e| matches!(e, TermEvent::Progress(_)));
+        ev
+    };
+    assert_eq!(
+        progress(&mut t, b"\x1bc"),
+        [TermEvent::Progress(ProgressState::Clear)],
+        "RIS clears a shown progress"
+    );
+    assert!(progress(&mut t, b"\x1bc").is_empty(), "nothing to clear");
+    progress(&mut t, b"\x1b]9;4;3\x07\x1b]9;4;0\x07");
+    assert!(progress(&mut t, b"\x1bc").is_empty(), "already cleared");
+}
+
 /// 回归（M2 审查问题 3）：标题和通知去掉控制字符和 bidi 字符，并限制长度。
 #[test]
 fn titles_and_notifications_are_sanitised() {
@@ -2139,7 +2315,8 @@ fn titles_and_notifications_are_sanitised() {
         [TermEvent::Notify {
             title: None,
             body: "safetxt.exe".into(),
-            source: NotifySource::Osc9
+            source: NotifySource::Osc9,
+            silent: false
         }]
     );
     let long = "标".repeat(1000);
@@ -2160,7 +2337,8 @@ fn titles_and_notifications_are_sanitised() {
         [TermEvent::Notify {
             title: Some("T".into()),
             body: "body".into(),
-            source: NotifySource::Osc777
+            source: NotifySource::Osc777,
+            silent: false
         }]
     );
 }

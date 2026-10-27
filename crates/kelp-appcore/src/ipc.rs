@@ -49,6 +49,11 @@ pub trait IpcSink: Send + Sync + 'static {
 
 /// 在默认运行目录下启动这个实例的 socket。
 pub fn start(tokens: Tokens, sink: impl IpcSink) -> io::Result<ServerHandle> {
+    // 单元测试不能在用户的运行目录里建 socket、改 kelp.sock、清别的实例：不管 HOME 指到哪里，
+    // 一律用 [`start_in`]（Session 用它自己的临时目录，session/mod.rs 的 TestRoot）。
+    if cfg!(test) {
+        panic!("unit tests must not use the default run directory; use start_in");
+    }
     serve(Server::bind_instance()?, tokens, sink)
 }
 
@@ -69,7 +74,7 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
                 sink.agent_event(event);
             } else {
                 // 只记 pane_id，token 不进日志（Auth 的 Debug 也会打码）。
-                debug!("rejected agent.event for pane {}", event.auth.pane_id);
+                debug!("{}", rejected("agent.event", &event.auth));
             }
             None
         }
@@ -77,7 +82,7 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
             if tokens.authorized(&report.auth) {
                 sink.agent_report(report);
             } else {
-                debug!("rejected agent.report for pane {}", report.auth.pane_id);
+                debug!("{}", rejected("agent.report", &report.auth));
             }
             None
         }
@@ -127,6 +132,15 @@ pub fn report_state(
     }))
 }
 
+/// 没过校验的消息记的那行日志。pane_id 是没过鉴权的对端随便发的，长度不限：截到
+/// [`kelp_ipc::MAX_QUOTED`] 字节。
+fn rejected(method: &str, auth: &Auth) -> String {
+    format!(
+        "rejected {method} for pane {}",
+        kelp_ipc::quoted(&auth.pane_id)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::{self, Sender};
@@ -139,6 +153,21 @@ mod tests {
     struct Recorder {
         reports: Mutex<Sender<AgentReport>>,
         reveals: Mutex<Sender<bool>>,
+    }
+
+    /// 兜底没了的话这条会在默认运行目录里建 socket：变异只在临时 HOME 下跑。
+    #[test]
+    #[should_panic(expected = "must not use the default run directory")]
+    fn unit_tests_cannot_use_the_default_run_directory() {
+        let (reports, _) = mpsc::channel();
+        let (reveals, _) = mpsc::channel();
+        let _ = start(
+            Tokens::default(),
+            Recorder {
+                reports: Mutex::new(reports),
+                reveals: Mutex::new(reveals),
+            },
+        );
     }
 
     impl IpcSink for Recorder {
@@ -276,5 +305,26 @@ mod tests {
         );
         assert_eq!(report_state("clear", None, None), Some(None));
         assert_eq!(report_state("bogus", None, None), None);
+    }
+
+    #[test]
+    fn rejected_pane_ids_are_cut() {
+        let auth = |pane_id: String| Auth {
+            pane_id,
+            token: "secret-token".into(),
+        };
+        assert_eq!(
+            rejected("agent.event", &auth("p1".into())),
+            r#"rejected agent.event for pane "p1""#
+        );
+        let line = rejected("agent.report", &auth("x".repeat(1 << 20)));
+        assert_eq!(
+            line,
+            format!(
+                "rejected agent.report for pane \"{}\"… (1048576 bytes)",
+                "x".repeat(64)
+            )
+        );
+        assert!(!line.contains("secret"), "{line}");
     }
 }

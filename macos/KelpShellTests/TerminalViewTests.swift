@@ -35,12 +35,41 @@ final class Recorder: TerminalInput {
     }
     func imeCommit(_ text: String) { log.append("commit \(text)") }
     func selectionText() -> String? { selection }
-    /// 屏幕文字，和被问了几次。
-    var visible = ""
+    /// 无障碍快照（屏幕文字、光标、选区、编号），和被问了几次。nil 时 a11yView 返回 nil。
+    var visible: String? = ""
+    var cursor: Int?
+    var selected: NSRange?
+    var stamp: UInt64 = 1
     var visibleAsked = 0
-    func visibleText() -> String {
+    func a11yView() -> A11yView? {
         visibleAsked += 1
-        return visible
+        return visible.map { A11yView(text: $0, stamp: stamp, cursor: cursor, selection: selected) }
+    }
+    /// 按范围、按点的查询，一次一行："rect 编号 位置,长度"、"index 编号 x,y"。编号对不上 stamp 时 nil。
+    var queries: [String] = []
+    var rect = CGRect(x: 10, y: 20, width: 8, height: 16)
+    var index = 0
+    func a11yRect(stamp: UInt64, range: NSRange) -> CGRect? {
+        queries.append("rect \(stamp) \(range.location),\(range.length)")
+        return stamp == self.stamp ? rect : nil
+    }
+    func a11yIndex(stamp: UInt64, at point: CGPoint) -> Int? {
+        queries.append("index \(stamp) \(Int(point.x)),\(Int(point.y))")
+        return stamp == self.stamp ? index : nil
+    }
+    /// tab 条、侧栏（ChromeAccessibilityTests）：Rust 给的 chrome，被问了几次，交回去的动作。
+    var tabs = TabSnapshot.empty
+    var chrome: A11yChrome?
+    var chromeAsked = 0
+    var performed: [String] = []
+    var performTakes = true
+    func a11yChrome() -> A11yChrome? {
+        chromeAsked += 1
+        return chrome
+    }
+    func a11yPerform(kind: UInt8, id: UInt64, action: UInt8) -> Bool {
+        performed.append("\(kind) \(id) \(action)")
+        return performTakes
     }
     /// 拖放，一次一行："files x,y 路径|路径" 或 "text x,y 文字"。
     var drops: [String] = []
@@ -168,7 +197,7 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(seen, window.backingScaleFactor, "set before Rust is told")
     }
 
-    /// 拖窗口边缘的开始和结束交给 Rust（拖动期间网格贴左上角）。真的拖动要用户来做，这里直接调
+    /// 拖窗口边缘的开始和结束交给 Rust（拖动期间网格停在开始拖时的位置）。真的拖动要用户来做，这里直接调
     /// AppKit 会调的那两个方法。
     func testLiveResizeStartAndEndReachRust() {
         view.viewWillStartLiveResize()
@@ -512,7 +541,7 @@ final class TerminalViewTests: XCTestCase {
         }
     }
 
-    /// VoiceOver：终端区是 text area，value 是屏幕文字。被问时才取，画完一帧（accessibilityText 清掉）
+    /// VoiceOver：终端区是 text area，value 是屏幕文字。被问时才取，画完一帧（accessibilityFrameDrawn）
     /// 之前不再问 Rust。
     func testVoiceOverReadsTheScreen() {
         XCTAssertTrue(view.isAccessibilityElement())
@@ -526,9 +555,15 @@ final class TerminalViewTests: XCTestCase {
         recorder.visible = "kelp> ls"
         XCTAssertEqual(view.accessibilityValue() as? String, "kelp>\n你好 ok", "kept until a frame")
         XCTAssertEqual(recorder.visibleAsked, 1)
-        view.accessibilityText = nil
+        view.accessibilityFrameDrawn()
         XCTAssertEqual(view.accessibilityValue() as? String, "kelp> ls")
         XCTAssertEqual(recorder.visibleAsked, 2)
+        // 取不到（正在画）时是空屏，不缓存：下次再问。
+        view.accessibilityFrameDrawn()
+        recorder.visible = nil
+        XCTAssertEqual(view.accessibilityValue() as? String, "")
+        recorder.visible = "back"
+        XCTAssertEqual(view.accessibilityValue() as? String, "back")
     }
 
     /// 按范围取的文字从同一份缓存截（UTF-16 的范围），越界的部分截掉。
@@ -540,6 +575,111 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(view.accessibilityString(for: NSRange(location: 11, length: 0)), "")
         XCTAssertNil(view.accessibilityString(for: NSRange(location: 12, length: 1)))
         XCTAssertEqual(recorder.visibleAsked, 1)
+        // 两头落在 surrogate pair、组合字符中间时扩到完整的字符。
+        recorder.visible = "a😀e\u{301}b"
+        view.accessibilityFrameDrawn()
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 2, length: 1)), "😀")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 4, length: 1)), "e\u{301}")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 0, length: 2)), "a😀")
+    }
+
+    /// 插入点、选区、按行的查询都从同一份快照算。行尾的 \n 算这一行；光标藏起来时插入点在末尾。
+    func testVoiceOverFindsTheCaretAndLines() {
+        recorder.visible = "kelp>\n你好 ok\n"
+        recorder.cursor = 9
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 9, length: 0))
+        XCTAssertEqual(view.accessibilityInsertionPointLineNumber(), 1)
+        XCTAssertEqual(view.accessibilityLine(for: 0), 0)
+        XCTAssertEqual(view.accessibilityLine(for: 5), 0, "the newline ends its line")
+        XCTAssertEqual(view.accessibilityLine(for: 6), 1)
+        XCTAssertEqual(view.accessibilityLine(for: 12), 2, "the end is the last line")
+        XCTAssertEqual(view.accessibilityRange(forLine: 0), NSRange(location: 0, length: 6))
+        XCTAssertEqual(view.accessibilityRange(forLine: 1), NSRange(location: 6, length: 6))
+        XCTAssertEqual(view.accessibilityRange(forLine: 2), NSRange(location: 12, length: 0))
+        XCTAssertEqual(view.accessibilityRange(forLine: 3).location, NSNotFound)
+        XCTAssertEqual(recorder.visibleAsked, 1)
+
+        recorder.selected = NSRange(location: 2, length: 7)
+        view.accessibilityFrameDrawn()
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 2, length: 7))
+        XCTAssertEqual(view.accessibilityInsertionPointLineNumber(), 0)
+        (recorder.selected, recorder.cursor) = (nil, nil)
+        view.accessibilityFrameDrawn()
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 12, length: 0))
+    }
+
+    /// 按范围的外框、按点的下标带着快照的编号问；Rust 的坐标原点在左上角，换成屏幕坐标。
+    func testVoiceOverAsksForFramesAndPoints() throws {
+        recorder.visible = "kelp>\n😀 ok"
+        recorder.stamp = 7
+        let frame = view.accessibilityFrame(for: NSRange(location: 6, length: 2))
+        let window = try XCTUnwrap(view.window)
+        let local = view.convert(window.convertFromScreen(frame), from: nil)
+        XCTAssertEqual(local, NSRect(x: 10, y: 300 - 36, width: 8, height: 16))
+        XCTAssertEqual(recorder.queries, ["rect 7 6,2"])
+
+        recorder.index = 6
+        let point = window.convertPoint(toScreen: view.convert(NSPoint(x: 15, y: 290), to: nil))
+        XCTAssertEqual(view.accessibilityRange(for: point), NSRange(location: 6, length: 2), "the whole emoji")
+        XCTAssertEqual(recorder.queries.last, "index 7 15,10")
+        recorder.index = 11
+        XCTAssertEqual(view.accessibilityRange(for: point), NSRange(location: 11, length: 0), "the end")
+
+        // 画过一帧以后 Rust 换了编号：用的是新快照的编号。旧编号对不上时给 .zero、NSNotFound。
+        recorder.stamp = 8
+        XCTAssertEqual(view.accessibilityFrame(for: NSRange(location: 0, length: 1)), .zero)
+        XCTAssertEqual(view.accessibilityRange(for: point).location, NSNotFound)
+        view.accessibilityFrameDrawn()
+        XCTAssertNotEqual(view.accessibilityFrame(for: NSRange(location: 0, length: 1)), .zero)
+        XCTAssertEqual(recorder.queries.last, "rect 8 0,1")
+    }
+
+    /// 选区、插入点变了：VoiceOver 开着时，画完帧 100 ms 后看一次，变了才发 .selectedTextChanged；这期间
+    /// 再画的帧不再排。VoiceOver 关着时不建定时器。
+    func testVoiceOverHearsTheCaretMove() {
+        let saved = (Accessibility.voiceOverEnabled, Accessibility.schedule, Accessibility.post)
+        defer { (Accessibility.voiceOverEnabled, Accessibility.schedule, Accessibility.post) = saved }
+        var voiceOver = false
+        var timers: [(delay: TimeInterval, fire: @MainActor () -> Void)] = []
+        var cancelled = 0
+        var posted: [NSAccessibility.Notification] = []
+        Accessibility.voiceOverEnabled = { voiceOver }
+        Accessibility.schedule = { delay, body in
+            timers.append((delay, body))
+            return { cancelled += 1 }
+        }
+        Accessibility.post = { element, notification, _ in
+            XCTAssertTrue(element as AnyObject === self.view)
+            posted.append(notification)
+        }
+        recorder.visible = "kelp> ls"
+        recorder.cursor = 6
+
+        view.accessibilityFrameDrawn()
+        XCTAssertTrue(timers.isEmpty, "no timer while VoiceOver is off")
+        XCTAssertEqual(recorder.visibleAsked, 0)
+
+        voiceOver = true
+        view.accessibilityFrameDrawn()
+        view.accessibilityFrameDrawn()
+        XCTAssertEqual(timers.map(\.delay), [0.1], "frames in the window share one check")
+        timers.removeFirst().fire()
+        XCTAssertEqual(posted, [.selectedTextChanged])
+        // 光标没动：不再发。
+        view.accessibilityFrameDrawn()
+        timers.removeFirst().fire()
+        XCTAssertEqual(posted, [.selectedTextChanged])
+        recorder.cursor = 7
+        view.accessibilityFrameDrawn()
+        timers.removeFirst().fire()
+        XCTAssertEqual(posted, [.selectedTextChanged, .selectedTextChanged])
+
+        // 排着的时候窗口关了：取消，之后照样能再排。
+        view.accessibilityFrameDrawn()
+        view.cancelSelectionCheck()
+        XCTAssertEqual(cancelled, 1)
+        view.accessibilityFrameDrawn()
+        XCTAssertEqual(timers.count, 2)
     }
 
     /// 选区的文字只在有选区时取（取要拿内核锁）。
