@@ -1652,8 +1652,10 @@ typedef enum {
  *   的字符，超过 32 个字符时截断、末尾加 …。
  * Rust 下一次 tick 记进"有新版本"的状态，变了就重新排 chrome。只往队列里发消息，任何回调里都可以调。
  * Swift：
- * - 启动时取一次自己的 CDHash：SecCodeCopySelf → SecCodeCopySigningInformation 的
- *   kSecCodeInfoUnique（正在跑的代码，不读磁盘，磁盘上的包可能在启动途中就换了）；
+ * - 启动时尽早取一次自己的 CDHash，存起来：SecCodeCopySelf → SecCodeCopySigningInformation 的
+ *   kSecCodeInfoUnique。它读的是可执行文件现在那个路径上的签名，不是内存里正在跑的代码：旧包
+ *   被挪走还能取到，被删掉以后就取不到了（实测返回 100002）。
+ *   所以不能等到要比较时再取；
  * - 监视 Bundle.main.bundleURL 所在的目录（DispatchSource，空闲时不唤醒），变了以后等它稳定
  *   1 s，取新包主可执行文件的 CDHash（SecStaticCodeCreateWithPath → 同一个键）和版本号；
  * - 和上次报的结果一样时不重复报；取不到 CDHash（没签名、包不完整）当作 SAME，不报"有新版本"。
