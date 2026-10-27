@@ -34,10 +34,6 @@ pub(crate) struct StyleTable {
 
 /// 新页的样式表容量。满了先压缩，压缩后仍然超过 3/4 就翻倍。
 pub(crate) const INITIAL_STYLE_CAP: usize = 256;
-/// 页回 pool（[`StyleTable::clear`]）时样式表的内存缩到这么多项，scrollback 的账也至少按这么大的表记
-/// （[`StyleTable::accounted_bytes`]）。取 32：普通的彩色输出（`ls`、`git diff` 一页里十几种样式）重用时
-/// 不用再分配；空表也按它记账，每页多记不到 2 KB。
-const POOLED_STYLE_CAP: usize = 32;
 pub(crate) const MAX_STYLE_CAP: usize = u16::MAX as usize;
 
 impl StyleTable {
@@ -67,12 +63,10 @@ impl StyleTable {
         ok
     }
 
-    /// 清空，内存缩到 [`POOLED_STYLE_CAP`] 项：上一轮长大的表不跟着页一直留在 pool 里。
+    /// 清空，容量留着：页从 pool 拿回来写同样多的样式时不用再分配。
     pub(crate) fn clear(&mut self) {
         self.styles.clear();
-        self.styles.shrink_to(POOLED_STYLE_CAP);
         self.index.clear();
-        self.index.shrink_to(POOLED_STYLE_CAP);
         self.cap = INITIAL_STYLE_CAP;
     }
 
@@ -124,23 +118,24 @@ impl StyleTable {
         id
     }
 
-    /// 用 `keep` 里的样式重建表（按旧 id 顺序），返回旧 id → 新 id 的映射（下标是旧 id）。
-    pub(crate) fn rebuild(&mut self, used: &[bool]) -> Vec<u16> {
-        let mut remap = vec![0u16; self.styles.len() + 1];
-        let old = std::mem::take(&mut self.styles);
-        self.index.clear();
-        for (i, style) in old.into_iter().enumerate() {
-            if used.get(i + 1).copied().unwrap_or(false) {
-                self.styles.push(style);
-                let id = self.styles.len() as u16;
-                self.index.insert(style, id);
-                remap[i + 1] = id;
+    /// 只留 `used` 里的样式（按旧 id 的顺序），新 id 是 [`UsedStyles::new_id`]。原地挪，不分配：页满了
+    /// 反复压缩时，表的容量是从 pool 拿的页留着的。
+    pub(crate) fn retain(&mut self, used: &UsedStyles) {
+        let mut n = 0;
+        for i in 0..self.styles.len() {
+            if used.contains(i as u16 + 1) {
+                self.styles[n] = self.styles[i];
+                n += 1;
             }
+        }
+        self.styles.truncate(n);
+        self.index.clear();
+        for (i, style) in self.styles.iter().enumerate() {
+            self.index.insert(*style, i as u16 + 1);
         }
         if self.styles.len() * 4 > self.cap * 3 {
             self.cap = (self.cap * 2).min(MAX_STYLE_CAP);
         }
-        remap
     }
 
     /// 检查内部约定，测试用：不超过容量，反查表和 id 一一对应。
@@ -159,15 +154,65 @@ impl StyleTable {
         self.styles.capacity() * size_of::<Style>() + super::table_bytes(&self.index)
     }
 
-    /// scrollback 字节上限用的账（`Page::bytes`）：按容量算，不低于实际占用；但每部分至少按
-    /// [`POOLED_STYLE_CAP`] 项的表算。新页的表从空长起来，从 pool 拿的页的表 `clear` 时缩到
-    /// `POOLED_STYLE_CAP` 项，两边按同样的规则长（Vec 翻倍、哈希表的桶数是 2 的幂），所以登记同样的样式以后
-    /// 记的账一样，scrollback 留多少行不跟着 pool 里有没有页变（压缩以后修剪掉的页不回 pool）。
+    /// 内存缩到不超过 [`StyleTable::accounted_bytes`] 记的账，见 `Page::settle`。
+    pub(crate) fn settle(&mut self) {
+        let room = super::style_room(self.styles.len());
+        self.styles.shrink_to(vec_room(room));
+        self.index.shrink_to(room);
+    }
+
+    /// scrollback 字节上限用的账：只看登记的样式个数，按 [`super::style_room`] 留的 Vec 和哈希表算。
+    /// `settle` 以后实际占用不比它多。
     pub(crate) fn accounted_bytes(&self) -> usize {
-        self.styles.capacity().max(POOLED_STYLE_CAP) * size_of::<Style>()
-            + super::table_bytes(&self.index).max(super::fxhash::table_bytes_for::<Style, u16>(
-                POOLED_STYLE_CAP,
-            ))
+        let room = super::style_room(self.styles.len());
+        vec_room(room) * size_of::<Style>() + super::table_bytes_for::<Style, u16>(room)
+    }
+}
+
+/// 样式 Vec 留的容量：取到 2 的幂。Vec 一项一项长时容量是 2 的幂，新页、从压缩状态解开的页都不用缩。
+fn vec_room(room: usize) -> usize {
+    match room {
+        0 => 0,
+        n => n.next_power_of_two(),
+    }
+}
+
+/// 页里还在用的样式 id（位图），压缩样式表用。新 id 是旧 id 在其中的名次，按 64 位一组先数好前缀。
+/// 一共 10 KB，放在栈上。
+pub(crate) struct UsedStyles {
+    bits: [u64; WORDS],
+    /// 前 `i` 组里的个数。
+    before: [u16; WORDS],
+}
+
+const WORDS: usize = (MAX_STYLE_CAP + 1).div_ceil(64);
+
+impl UsedStyles {
+    /// 由 `ids` 里出现过的非 0 id 组成。
+    pub(crate) fn new(ids: impl Iterator<Item = u16>) -> Self {
+        let mut bits = [0u64; WORDS];
+        for id in ids {
+            bits[id as usize / 64] |= 1 << (id % 64);
+        }
+        bits[0] &= !1;
+        let mut before = [0u16; WORDS];
+        let mut n = 0;
+        for (b, w) in before.iter_mut().zip(&bits) {
+            *b = n;
+            n += w.count_ones() as u16;
+        }
+        Self { bits, before }
+    }
+
+    pub(crate) fn contains(&self, id: u16) -> bool {
+        self.bits[id as usize / 64] >> (id % 64) & 1 != 0
+    }
+
+    /// 在用的旧 id 压缩后的 id。
+    pub(crate) fn new_id(&self, id: u16) -> u16 {
+        let w = id as usize / 64;
+        let below = self.bits[w] & ((1u64 << (id % 64)) - 1);
+        self.before[w] + below.count_ones() as u16 + 1
     }
 }
 
@@ -212,8 +257,10 @@ mod tests {
         for i in 1..=4 {
             t.intern(&red(i));
         }
-        let remap = t.rebuild(&[false, false, true, false, true]);
-        assert_eq!(remap, vec![0, 0, 1, 0, 2]);
+        let used = UsedStyles::new([2, 4, 0].into_iter());
+        t.retain(&used);
+        assert_eq!((used.new_id(2), used.new_id(4)), (1, 2));
+        assert!(!used.contains(0) && !used.contains(3));
         assert_eq!((t.len(), t.get(1), t.get(2)), (2, red(2), red(4)));
         assert_eq!(t.intern(&red(4)), Some(2));
     }

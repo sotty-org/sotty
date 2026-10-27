@@ -69,13 +69,27 @@ const GROUP_WIDTH: usize = if cfg!(all(
 /// 时是桶数减 1），删过项以后还会变小：删出来的墓碑占着位置，桶不还。所以按它的 8/7 向上取到 2 的幂，
 /// 只要墓碑没吃掉一半以上都算得对；会大量删项的表（超链接表）要自己重建，见 `Links::retain`。
 pub(crate) fn table_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
-    table_bytes_for::<K, V>(m.capacity())
+    bucket_bytes::<K, V>(match m.capacity() {
+        0 => 0,
+        cap => (cap * 8).div_ceil(7).next_power_of_two(),
+    })
 }
 
-/// `capacity()` 是 `cap` 的表占的字节，算法同 [`table_bytes`]。
-pub(crate) fn table_bytes_for<K, V>(cap: usize) -> usize {
-    match cap {
+/// 装得下 `items` 项的最小的表占的字节。【按 std 里 hashbrown 的实现】桶数：少于 4 项 4 桶，少于 8 项
+/// 8 桶，少于 15 项 16 桶，再多是 8/7 倍取到 2 的幂。`shrink_to(items)` 以后表不比它大。
+pub(crate) fn table_bytes_for<K, V>(items: usize) -> usize {
+    bucket_bytes::<K, V>(match items {
         0 => 0,
-        cap => (cap * 8).div_ceil(7).next_power_of_two() * (size_of::<(K, V)>() + 1) + GROUP_WIDTH,
+        1..4 => 4,
+        4..8 => 8,
+        8..15 => 16,
+        n => (n * 8 / 7).next_power_of_two(),
+    })
+}
+
+fn bucket_bytes<K, V>(buckets: usize) -> usize {
+    match buckets {
+        0 => 0,
+        b => b * (size_of::<(K, V)>() + 1) + GROUP_WIDTH,
     }
 }
