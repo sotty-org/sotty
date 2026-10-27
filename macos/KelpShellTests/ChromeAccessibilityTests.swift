@@ -313,6 +313,7 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(button.accessibilityActionNames(), [.press])
         XCTAssertTrue(button.accessibilityPerformPress())
         XCTAssertEqual(recorder.performed, ["6 42 0"])
+        XCTAssertEqual(view.chrome.group.rect, CGRect(x: 0, y: 0, width: 800, height: 328))
         XCTAssertFalse(window.isVisible)
     }
 

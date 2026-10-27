@@ -303,7 +303,7 @@ final class ChromeAccessibility {
         group.setAccessibilityVisibleChildren(visible)
         group.setAccessibilityTabs(ordered.filter { Int32($0.key.kind) == KELP_A11Y_ITEM_TAB })
         group.setAccessibilityOrientation(next?.vertical == true ? .vertical : .horizontal)
-        group.rect = ordered.map(\.rect).reduce(next?.bar) { $0?.union($1) ?? $1 }
+        group.rect = visible.map(\.rect).reduce(next?.bar) { $0?.union($1) ?? $1 }
         if let view { group.setAccessibilityParent(view.superview ?? view) }
         for element in destroyed { Accessibility.post(element, .uiElementDestroyed, nil) }
         for (element, notification) in notices { Accessibility.post(element, notification, nil) }
