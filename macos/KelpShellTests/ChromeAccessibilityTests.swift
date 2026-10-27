@@ -299,11 +299,118 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(recorder.performed.last, "3 0 0")
     }
 
+    // MARK: 重启按钮
+
+    nonisolated static let installed = "Kelp 1.2 is installed. Restart to use it."
+    nonisolated static let newBuild = "A new build of Kelp is installed. Restart to use it."
+
+    /// tab 在上方、1000 pt 宽的窗口：两个 tab、加号、最后是重启按钮；还有一项以后才有的种类 6。
+    nonisolated static func withRestart(help: String? = installed) -> String {
+        let restart =
+            help.map {
+                #", {"kind": 5, "rect": [964.0, 4.0, 28.0, 24.0], "label": "Restart Kelp", "help": "\#($0)"}"#
+            } ?? ""
+        return """
+            {"orientation": "horizontal", "bar": [0, 0, 1000, 32], "grid": [0, 32, 1000, 568],
+             "items": [
+               {"kind": 0, "id": 5, "rect": [0, 4, 200, 24], "visible": true},
+               {"kind": 0, "id": 6, "rect": [200, 4, 200, 24], "visible": true},
+               {"kind": 2, "rect": [930, 4, 28, 24], "label": "New Tab"},
+               {"kind": 6, "rect": [0, 0, 1, 1], "label": "Later"}\(restart)]}
+            """
+    }
+
+    /// 重启按钮照 kelp.h：没有 id 和 visible，带 help；侧栏展开时在侧栏底下那一条里。
+    func testDecodesTheRestartButton() throws {
+        let c = try chrome(Self.withRestart())
+        XCTAssertEqual(
+            c.items.last,
+            A11yChrome.Item(
+                kind: 5, rect: CGRect(x: 964, y: 4, width: 28, height: 24), label: "Restart Kelp",
+                help: Self.installed))
+        let sidebar = try chrome(
+            #"{"orientation": "vertical", "bar": [0, 0, 220, 640], "grid": [220, 0, 780, 640], "items": ["#
+                + #"{"kind": 5, "rect": [186.0, 614.0, 28.0, 24.0], "label": "Restart Kelp", "help": "\#(Self.newBuild)"}]}"#)
+        XCTAssertEqual(sidebar.items.first?.rect, CGRect(x: 186, y: 614, width: 28, height: 24))
+        XCTAssertEqual(sidebar.items.first?.help, Self.newBuild)
+        XCTAssertEqual(sidebar.items.first?.id, 0)
+        XCTAssertEqual(sidebar.items.first?.visible, true)
+        XCTAssertNil(try chrome().items.first?.help, "only the restart button carries help")
+    }
+
+    /// 是个按钮：label 和 help 照 Rust；只能按，按了交给 Rust；以后才有的种类照样跳过。
+    func testTheRestartButtonIsAButton() throws {
+        useTabs()
+        recorder.chrome = try chrome(Self.withRestart())
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5], "kind 6 is skipped")
+        let restart = try XCTUnwrap(elements.last)
+        XCTAssertEqual(restart.accessibilityRole(), .button)
+        XCTAssertEqual(restart.accessibilityLabel(), "Restart Kelp")
+        XCTAssertEqual(restart.accessibilityHelp(), Self.installed)
+        XCTAssertEqual(restart.accessibilityActionNames(), [.press])
+        XCTAssertFalse(restart.isAccessibilitySelectorAllowed(#selector(ChromeElement.accessibilityPerformShowMenu)))
+        XCTAssertNil(restart.accessibilityCustomActions())
+        XCTAssertTrue(restart.accessibilityPerformPress())
+        restart.accessibilityPerformAction(.showMenu)
+        restart.accessibilityPerformAction(ChromeElement.scrollToVisible)
+        XCTAssertEqual(recorder.performed, ["5 0 0"])
+    }
+
+    /// tab 的 help 只照 TABS_CHANGED 的 detail：没有 detail 的 tab 没有 help，拿不到重启按钮的。
+    func testATabWithoutDetailHasNoHelp() throws {
+        useTabs()
+        recorder.chrome = try chrome(Self.withRestart())
+        _ = container.accessibilityChildren()
+        let tabs = elements.filter { $0.key.kind == 0 }
+        XCTAssertEqual(tabs.map(\.key.id), [5, 6])
+        XCTAssertNil(tabs[0].accessibilityHelp())
+        XCTAssertEqual(tabs[1].accessibilityHelp(), "Run /login to authenticate")
+        // 别的按钮也没有。
+        XCTAssertNil(elements.first { $0.key.kind == 2 }?.accessibilityHelp())
+        // tab 那一项就算带了 help（kelp.h 说不会），也不用。
+        recorder.chrome = try chrome(
+            Self.withRestart().replacingOccurrences(
+                of: #""id": 5, "rect": [0, 4, 200, 24], "visible": true"#,
+                with: #""id": 5, "rect": [0, 4, 200, 24], "visible": true, "help": "Stray""#))
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(recorder.chrome?.items.first?.help, "Stray")
+        XCTAssertNil(elements.first { $0.key == ChromeElement.Key(kind: 0, id: 5) }?.accessibilityHelp())
+    }
+
+    /// 文案换了（装的从新版本变成新构建）：还是同一个元素，help 跟着变，不发通知。装回同一个构建
+    /// （侧栏收起也一样）时这一项没了：发 .uiElementDestroyed。
+    func testTheRestartButtonUpdatesInPlaceAndGoes() throws {
+        useTabs()
+        recorder.chrome = try chrome(Self.withRestart())
+        _ = container.accessibilityChildren()
+        let before = try XCTUnwrap(elements.last)
+
+        posts.clear()
+        recorder.chrome = try chrome(Self.withRestart(help: Self.newBuild))
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        let after = try XCTUnwrap(elements.last)
+        XCTAssertTrue(after === before, "the same element across the text change")
+        XCTAssertEqual(after.accessibilityHelp(), Self.newBuild)
+        XCTAssertEqual(posts.titleChanges(after), 0)
+        XCTAssertEqual(posts.valueChanges(after), 0)
+
+        posts.clear()
+        recorder.chrome = try chrome(Self.withRestart(help: nil))
+        view.accessibilityFrameDrawn()
+        _ = container.accessibilityChildren()
+        XCTAssertFalse(elements.contains { $0 === before })
+        XCTAssertEqual(
+            posts.all.filter { $0.notification == .uiElementDestroyed }.map(\.element), [ObjectIdentifier(before)])
+    }
+
     /// 编号和 kelp.h 一致（Rust 那边由 constants_match_the_header 核对）。
     func testItemKindsMatchKelpH() {
         XCTAssertEqual(
             [KELP_A11Y_ITEM_TAB, KELP_A11Y_ITEM_GROUP, KELP_A11Y_ITEM_NEW_TAB, KELP_A11Y_ITEM_SIDEBAR_TOGGLE,
-             KELP_A11Y_ITEM_GROUP_MENU], [0, 1, 2, 3, 4])
+             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART], [0, 1, 2, 3, 4, 5])
         XCTAssertEqual(
             [KELP_A11Y_PRESS, KELP_A11Y_CLOSE, KELP_A11Y_SHOW_MENU, KELP_A11Y_SCROLL_TO_VISIBLE].map(\.rawValue),
             [0, 1, 2, 3])
