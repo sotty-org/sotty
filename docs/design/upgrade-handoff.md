@@ -376,10 +376,12 @@
   - 【实测，macOS 27.0.1，H2 的试验，5/5】对不是自己子进程的进程也给退出状态：孙进程（中间进程先退出，归 launchd）以 7 退出，登记了 `NOTE_EXITSTATUS` 时 `data` 是 0x700；只登记 `NOTE_EXIT` 时 `data` 是 0。所以必须带 `NOTE_EXITSTATUS`。只测了同一个用户的进程；login 是 root 的也能注册（原型），它的退出码总是 0。
   - 不另走"读 master 出错"那一路：【实测】从端都关了以后读 master 得到 0（EOF），不是 EIO；PTY 线程读到 0 本来就停下等退出事件。
 - 注册时子进程已经退出（交接期间刚好退出，僵尸也一样）：kevent 返回 ESRCH，换成一个已经触发的 `EVFILT_USER`，第一次 poll 就报退出，退出状态是 None。
+- pid 复用：注册以后用 `tcgetsid(master)` 核对 `child_pid` 还是这个 PTY 的会话首进程（【实测，H2 复查】首进程退出以后返回 -1，ENOTTY）。对不上就当已经退出，同样换成已经触发的 `EVFILT_USER`，之后不对这个 pid 发信号。drop 时关 master 之前再核一次；关了以后没法核，补发只靠 kqueue：【推断】退出事件在进程退出时就送进 kqueue，早于收尸，pid 给别人之前已经看到退出。
+- 经 SCM_RIGHTS 收到的 master 不带 FD_CLOEXEC，`adopt` 给它设上，不漏进新进程以后起的子进程。
 - 退出码：经 login 起的 shell 本来就拿不到真实的退出码，Kelp 也只用"退没退出"（原型 §6，【读源码】`session/events.rs:140-144`），交接以后不变。用户自己指定了 shell（不经 login）的，kqueue 的 `data` 就是真实的 wait 状态，按 `ExitStatusExt::from_raw` 转。
 - 接口（kelp-term，H2）：
   - `PtySender::pause::<Pty>() -> Receiver<Paused { pty, unwritten }>`：PTY 线程停下，把 `Pty` 和还没写进 PTY 的字节（输入和应答，§4.2 的"没写出去的输入"）交还，不挂断，不调 `child_exit`。之后不再读 PTY，没读的输出留在内核里。
-  - 旧进程：`Pty::dup_master()` 发给新进程，自己那份留着。交接失败回退时用同一个 `Pty` 重新起 PTY 线程，先把 `unwritten` 写出去；子进程还是自己的，收尸照旧。
+  - 旧进程：`Pty::dup_master()` 发给新进程，自己那份留着。交接失败回退时用同一个 `Pty` 重新起 PTY 线程，先把 `unwritten` 写出去；子进程还是自己的，收尸照旧。新线程的状态是新的：内核的定时器（`tick`）和 scrollback 压缩的计时要等下一次输出才接上，H3 第 3 段接线时处理。`Paused` 不用了要 drop 时交给 `drop_in_background`：自己起的子进程 drop 时一直补发 SIGHUP 等它退出。
   - 新进程：`pty::adopt(master, child_pid) -> io::Result<Pty>`（不 spawn）。`ForegroundProbe`、`dup_master` 照常。关 tab 时 drop 照常挂断（先 SIGHUP 进程组再关 master，宽限期 1 s 里补发），但不等它退出：不是子进程，不用收尸。
   - 新进程放弃（`HANDOFF_ABANDONED`）：`Pty::into_handoff(self) -> Handoff { master, child_pid }` 再 drop，只关 fd，不发信号。旧进程不用它：自己起的子进程交出去以后没人收尸。
 

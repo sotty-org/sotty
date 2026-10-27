@@ -4,7 +4,9 @@
 //! - `writer <行数> <交接点> <标记文件> <退出码>`：当 PTY 的子进程。写 [`common::lines`] 的前
 //!   `交接点` 个字节，等一行 `go` 再写剩下的（交接点不小于总长时一口气写完）；然后一行一行读输入：
 //!   `exit` 按退出码退出，`more <n>` 接着写 n 行和结束标记，读到 EOF 退出。收到 SIGHUP 往标记文件写
-//!   一个 `H` 再以 129 退出。
+//!   一条记录（[`common::HANGUP_RECORD`]）再以 129 退出。
+//! - `stubborn <标记文件>`：当 PTY 的子进程，不理 SIGHUP（每次照样写一条记录）。写 `READY`，等一行
+//!   `go` 再写结束标记，读到 EOF 以 0 退出。
 //! - `sink <字节数> <退出码>`：当 PTY 的子进程。设好原样输入以后写 `READY`，先睡 300 ms（让输入
 //!   堵在写队列里），再按原样读够
 //!   字节数，写一行 `GOT <字节数> <fnv>`，按退出码退出。
@@ -13,7 +15,8 @@
 //!   子进程 pid，`pty::adopt` 以后给每个写端发 `go`，读到结束标记，把读到的字节报回去；再按模式：
 //!   - `exit`：给每个 pane 写 `exit`，等子进程退出，报退出状态；
 //!   - `abandon`：停下线程、`into_handoff`、drop，报一个字节；
-//!   - `drop`：发 `Shutdown`（线程里照常 drop，挂断），报线程结束用了多少 ms。
+//!   - `drop`：发 `Shutdown`（线程里照常 drop，挂断），报线程结束用了多少 ms，再报发 `Shutdown`
+//!     之前的 [`common::now_ns`]。
 //!
 //!   每个 pane 另留一份 master（和 appcore 的 `ForegroundProbe` 一样），等测试发一个字节或者关掉
 //!   socket 才退出。
@@ -33,6 +36,7 @@ fn main() {
             code.parse().unwrap(),
         ),
         ["sink", n, code] => unix::sink(n.parse().unwrap(), code.parse().unwrap()),
+        ["stubborn", marker] => unix::stubborn(marker),
         ["quit", code] => std::process::exit(code.parse().unwrap()),
         ["reader", sock, mode] => unix::reader(sock, mode),
         _ => {
@@ -53,7 +57,7 @@ mod unix {
     use std::mem::ManuallyDrop;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
@@ -65,15 +69,35 @@ mod unix {
 
     static MARKER: AtomicI32 = AtomicI32::new(-1);
 
+    /// 收到 SIGHUP 不退出（`stubborn`）。
+    static STUBBORN: AtomicBool = AtomicBool::new(false);
+
     extern "C" fn on_hangup(_: libc::c_int) {
         let fd = MARKER.load(Ordering::Relaxed);
-        // SAFETY: write 和 _exit 都是 async-signal-safe。
+        let mut record = [b'H'; HANGUP_RECORD];
+        record[1..].copy_from_slice(&now_ns().to_le_bytes());
+        // SAFETY: clock_gettime、write 和 _exit 都是 async-signal-safe。
         unsafe {
             if fd >= 0 {
-                libc::write(fd, b"H".as_ptr().cast(), 1);
+                libc::write(fd, record.as_ptr().cast(), record.len());
             }
-            libc::_exit(129);
+            if !STUBBORN.load(Ordering::Relaxed) {
+                libc::_exit(129);
+            }
         }
+    }
+
+    /// 打开标记文件，装上 SIGHUP 的处理函数。
+    fn record_hangups(marker: &str) {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marker)
+            .unwrap();
+        MARKER.store(file.as_raw_fd(), Ordering::Relaxed);
+        std::mem::forget(file);
+        // SAFETY: 装一个只做 async-signal-safe 调用的处理函数。
+        unsafe { libc::signal(libc::SIGHUP, on_hangup as *const () as libc::sighandler_t) };
     }
 
     /// 标准输入输出是 PTY 的从端。关掉回显和输出处理（`\n` 不换成 `\r\n`）；`raw` 时再关掉行编辑、
@@ -101,15 +125,7 @@ mod unix {
     }
 
     pub fn writer(n: u64, split: usize, marker: &str, code: i32) {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(marker)
-            .unwrap();
-        MARKER.store(file.as_raw_fd(), Ordering::Relaxed);
-        std::mem::forget(file);
-        // SAFETY: 装一个只做 async-signal-safe 调用的处理函数。
-        unsafe { libc::signal(libc::SIGHUP, on_hangup as *const () as libc::sighandler_t) };
+        record_hangups(marker);
         set_tty(false);
         let mut out = stdout();
         let mut input = BufReader::new(std::io::stdin()).lines();
@@ -136,6 +152,27 @@ mod unix {
                 let k: u64 = k.parse().unwrap();
                 out.write_all(&lines(next, k)).unwrap();
                 next += k;
+            }
+        }
+        std::process::exit(0);
+    }
+
+    pub fn stubborn(marker: &str) {
+        STUBBORN.store(true, Ordering::Relaxed);
+        record_hangups(marker);
+        set_tty(false);
+        let mut out = stdout();
+        out.write_all(b"READY\n").unwrap();
+        let mut input = BufReader::new(std::io::stdin()).lines();
+        match input.next() {
+            Some(Ok(go)) if go == "go" => {}
+            _ => std::process::exit(3),
+        }
+        out.write_all(END).unwrap();
+        // 收到 SIGHUP 以后接着读（std 的读遇到 EINTR 会重来）。
+        for line in input {
+            if line.is_err() {
+                break;
             }
         }
         std::process::exit(0);
@@ -221,6 +258,7 @@ mod unix {
                     sock.write_all(b"B").unwrap();
                 }
                 "drop" => {
+                    let sent = now_ns();
                     let started = Instant::now();
                     pane.sender.send(PtyMsg::Shutdown).unwrap();
                     while !pane.thread.is_finished() && started.elapsed() < Duration::from_secs(5) {
@@ -232,6 +270,7 @@ mod unix {
                         u64::MAX
                     };
                     write_u64(&mut sock, ms).unwrap();
+                    write_u64(&mut sock, sent).unwrap();
                 }
                 _ => panic!("unknown mode {mode}"),
             }

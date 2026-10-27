@@ -119,6 +119,11 @@ pub fn recv_fd(sock: &UnixStream, len: usize) -> io::Result<(OwnedFd, Vec<u8>)> 
         }
         OwnedFd::from_raw_fd(ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>()))
     };
+    // 收到的 fd 不带 FD_CLOEXEC。
+    // SAFETY: fcntl 只改这个 fd 的标记。
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok((fd, payload))
 }
 
@@ -131,6 +136,20 @@ pub fn read_u64(r: &mut impl Read) -> io::Result<u64> {
     r.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
+
+/// 单调时钟的纳秒数，各个进程用的是同一个钟，可以互相比。只调 clock_gettime，信号处理函数里也能用。
+pub fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: 只写 ts。
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// 写端每收到一次 SIGHUP 往标记文件写的一条记录：`H` 加收到时的 [`now_ns`]（8 字节小端）。
+pub const HANGUP_RECORD: usize = 9;
 
 /// 退出状态编成一个数：退出码是 0–255，被信号杀掉是 1000 + 信号，拿不到是 [`NO_STATUS`]，等不到是
 /// [`NO_EXIT`]。
@@ -149,10 +168,11 @@ pub fn encode_status(status: Option<ExitStatus>) -> u64 {
     }
 }
 
-/// 只记输出的内核。
+/// 只记输出的内核。应答由测试直接放进 `replies`。
 #[derive(Default)]
 pub struct Recorder {
     pub output: Vec<u8>,
+    pub replies: Vec<u8>,
     damaged: bool,
 }
 
@@ -162,7 +182,9 @@ impl PtyHandler for Recorder {
         self.damaged = true;
     }
 
-    fn take_replies(&mut self, _out: &mut Vec<u8>) {}
+    fn take_replies(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.replies);
+    }
 
     fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
         if std::mem::take(&mut self.damaged) {
