@@ -372,12 +372,16 @@
 ## 6. 新进程怎么知道 shell 退出了
 
 - 新进程不是 shell（macOS 上是外面那层 login）的父进程，不能 `waitpid`。旧进程退出以后 login 归 launchd，由 launchd 收尸，不会留僵尸（原型里经 open 起的进程父进程是 1，15/15）。
-- 两路信号，哪个先到都算：
-  - kqueue `EVFILT_PROC` + `NOTE_EXIT | NOTE_EXITSTATUS` 盯子进程 pid。【实测】对不是自己子进程的进程也能注册，login 是 root 的也行；退出时 `data` 带 wait 状态（经 login 时是 login 的退出码，总是 0）。现在的 `ExitWatch` 已经在用 kqueue 等子进程（`pty/unix.rs:414-441`），交接以后只是对象不是子进程；
-  - master 读到 EIO：从端没有人开着了。
-- 注册时子进程已经退出（交接期间刚好退出）：kevent 返回 ESRCH（【读源码】现在的 `ExitWatch` 已经这样处理，`pty/unix.rs:458-460`），当作已经退出。
+- 只靠 kqueue：`EVFILT_PROC` + `NOTE_EXIT | NOTE_EXITSTATUS` 盯子进程 pid，kqueue 的 fd 注册进 PTY 线程的 Poller（kqueue 放进 kqueue 能正常醒，【实测】）。
+  - 【实测，macOS 27.0.1，H2 的试验，5/5】对不是自己子进程的进程也给退出状态：孙进程（中间进程先退出，归 launchd）以 7 退出，登记了 `NOTE_EXITSTATUS` 时 `data` 是 0x700；只登记 `NOTE_EXIT` 时 `data` 是 0。所以必须带 `NOTE_EXITSTATUS`。只测了同一个用户的进程；login 是 root 的也能注册（原型），它的退出码总是 0。
+  - 不另走"读 master 出错"那一路：【实测】从端都关了以后读 master 得到 0（EOF），不是 EIO；PTY 线程读到 0 本来就停下等退出事件。
+- 注册时子进程已经退出（交接期间刚好退出，僵尸也一样）：kevent 返回 ESRCH，换成一个已经触发的 `EVFILT_USER`，第一次 poll 就报退出，退出状态是 None。
 - 退出码：经 login 起的 shell 本来就拿不到真实的退出码，Kelp 也只用"退没退出"（原型 §6，【读源码】`session/events.rs:140-144`），交接以后不变。用户自己指定了 shell（不经 login）的，kqueue 的 `data` 就是真实的 wait 状态，按 `ExitStatusExt::from_raw` 转。
-- 接口【d9 定名字】：`Pty::into_handoff(self) -> Handoff { master, child_pid }`（不发 SIGHUP、不关 master，PTY 线程先停）；`Pty::adopt(master, child_pid) -> io::Result<Pty>`（不 spawn）。`ForegroundProbe` 由 adopt 出来的 `Pty` 照常 dup master 得到。
+- 接口（kelp-term，H2）：
+  - `PtySender::pause::<Pty>() -> Receiver<Paused { pty, unwritten }>`：PTY 线程停下，把 `Pty` 和还没写进 PTY 的字节（输入和应答，§4.2 的"没写出去的输入"）交还，不挂断，不调 `child_exit`。之后不再读 PTY，没读的输出留在内核里。
+  - 旧进程：`Pty::dup_master()` 发给新进程，自己那份留着。交接失败回退时用同一个 `Pty` 重新起 PTY 线程，先把 `unwritten` 写出去；子进程还是自己的，收尸照旧。
+  - 新进程：`pty::adopt(master, child_pid) -> io::Result<Pty>`（不 spawn）。`ForegroundProbe`、`dup_master` 照常。关 tab 时 drop 照常挂断（先 SIGHUP 进程组再关 master，宽限期 1 s 里补发），但不等它退出：不是子进程，不用收尸。
+  - 新进程放弃（`HANDOFF_ABANDONED`）：`Pty::into_handoff(self) -> Handoff { master, child_pid }` 再 drop，只关 fd，不发信号。旧进程不用它：自己起的子进程交出去以后没人收尸。
 
 ## 7. 权限归属（TCC）
 

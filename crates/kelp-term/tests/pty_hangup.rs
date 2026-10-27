@@ -81,7 +81,7 @@ fn a_pty_dropped_right_after_spawn_leaves_no_processes() {
     let mut stuck = Vec::new();
     for delay_ms in (0..=40).step_by(2) {
         let pty = pty::new(&options, SIZE).unwrap();
-        let pgid = pty.child().id() as i32;
+        let pgid = pty.child_pid() as i32;
         std::thread::sleep(Duration::from_millis(delay_ms));
         let dropper = std::thread::spawn(move || drop(pty));
         let started = Instant::now();
@@ -125,7 +125,7 @@ fn a_child_that_can_only_be_hung_up_late_still_is() {
             ..Options::default()
         };
         let pty = pty::new(&options, SIZE).unwrap();
-        let pgid = pty.child().id() as i32;
+        let pgid = pty.child_pid() as i32;
         // 等 sh 设好 trap：太早 drop 的话，挂断在 trap 之前就到了，测不到补发。
         std::thread::sleep(Duration::from_millis(100));
         let dropper = std::thread::spawn(move || drop(pty));
@@ -172,7 +172,7 @@ fn drop_timing() {
         let mut gone = Vec::with_capacity(RUNS);
         for _ in 0..RUNS {
             let pty = pty::new(options, SIZE).unwrap();
-            let pgid = pty.child().id() as i32;
+            let pgid = pty.child_pid() as i32;
             // 等 shell 起好、停在提示符。
             std::thread::sleep(Duration::from_millis(500));
             let started = Instant::now();

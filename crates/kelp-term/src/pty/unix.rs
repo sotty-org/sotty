@@ -13,11 +13,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+// Kelp: for the exit status of an adopted child (`take_exit`).
+#[cfg(target_os = "macos")]
+use std::os::unix::process::ExitStatusExt;
 #[cfg(target_os = "macos")]
 use std::path::Path;
 // Kelp: for `default_shell`.
 use std::path::PathBuf;
-use std::process::{Child, Command};
+// Kelp: `ExitStatus` for adopted children.
+use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
 // Kelp: for the hangup grace period in `Drop for Pty`.
 use std::time::{Duration, Instant};
@@ -26,8 +30,7 @@ use std::{env, ptr};
 use libc::{F_GETFL, F_SETFL, O_NONBLOCK, TIOCSCTTY, c_int, fcntl};
 // Kelp: `warn` for children that ignore the hangup.
 use log::{error, warn};
-// Kelp: for `ExitWatch`, whose kqueue code is macOS only.
-#[cfg(target_os = "macos")]
+// Kelp: for `ExitWatch` and `Adopted`.
 use log::debug;
 use polling::{Event, PollMode, Poller};
 use rustix_openpty::openpty;
@@ -112,21 +115,71 @@ fn get_pw_entry(buf: &mut [i8; 1024]) -> Result<Passwd<'_>> {
 }
 
 pub struct Pty {
-    child: Child,
+    // Kelp: 自己起的子进程，或者升级交接时接过来的（见 `adopt`）。上游是 `Child` 加 SIGCHLD 的
+    // 两个字段，挪进了 `ChildProc::Spawned`。
+    child: ChildProc,
     // Kelp: `ManuallyDrop` so that `Drop for Pty` can close the master before waiting
     // (hence the `&*self.file` below).
     file: ManuallyDrop<File>,
-    signals: UnixStream,
-    sig_id: SigId,
+}
+
+/// Kelp: PTY 上的会话首进程（macOS 上默认是 login）。
+enum ChildProc {
+    /// 本进程起的：退出靠 SIGCHLD 加 `try_wait`，drop 时收尸。
+    Spawned { child: Child, signals: UnixStream, sig_id: SigId },
+    /// 升级交接时从旧进程接过来的（docs/design/upgrade-handoff.md §6）。
+    Adopted(Adopted),
+}
+
+impl ChildProc {
+    fn pid(&self) -> u32 {
+        match self {
+            ChildProc::Spawned { child, .. } => child.id(),
+            ChildProc::Adopted(adopted) => adopted.pid,
+        }
+    }
+}
+
+/// Kelp: 交接时交给另一个进程的 PTY（见 [`Pty::into_handoff`]、[`adopt`]）。drop 只关 master，
+/// 不发信号：另一个进程手里还有一份时 shell 照常；这是最后一份时内核挂断终端。
+#[derive(Debug)]
+pub struct Handoff {
+    pub master: OwnedFd,
+    /// PTY 上的会话首进程，也是它的进程组号（子进程里 setsid 过）。
+    pub child_pid: u32,
 }
 
 impl Pty {
-    pub fn child(&self) -> &Child {
-        &self.child
+    /// Kelp: 子进程（会话首进程）的 pid。上游的 `child()` 交出 `Child`，接过来的子进程没有，
+    /// 所以换成只给 pid。
+    pub fn child_pid(&self) -> u32 {
+        self.child.pid()
     }
 
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Kelp: dup 一份 master，交接时发给新进程（经 SCM_RIGHTS）。自己这份照常读写，交接失败
+    /// 时接着用（docs/design/upgrade-handoff.md §5.2）。
+    pub fn dup_master(&self) -> Result<OwnedFd> {
+        Ok(self.file.try_clone()?.into())
+    }
+
+    /// Kelp: 不挂断地交出 master：不发 SIGHUP，不关 master，不等子进程。先停掉 PTY 线程（见
+    /// `crate::io::PtySender::pause`）。自己起的子进程这之后没人收尸：退出以后留成僵尸，直到本
+    /// 进程退出。所以只在不会再管它的时候用：新进程放弃交接时，把接过来的 PTY 交出来关掉。
+    pub fn into_handoff(self) -> Handoff {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` 不会再 drop，两个字段各取一次，之后不再碰 `this`。
+        let (child, file) = unsafe { (ptr::read(&this.child), ManuallyDrop::take(&mut this.file)) };
+        let child_pid = child.pid();
+        if let ChildProc::Spawned { sig_id, .. } = &child {
+            unregister_signal(*sig_id);
+        }
+        // `Child` 的 drop 不 kill 也不 wait；`Adopted` 的只关 kqueue。
+        drop(child);
+        Handoff { master: file.into(), child_pid }
     }
 
     /// Kelp: dup 一份 master fd，供其他线程查询前台进程组（设计草案 §6.3）。
@@ -379,7 +432,10 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
                 set_nonblocking(master_fd);
             }
 
-            Ok(Pty { child, file: ManuallyDrop::new(File::from(master)), signals, sig_id })
+            Ok(Pty {
+                child: ChildProc::Spawned { child, signals, sig_id },
+                file: ManuallyDrop::new(File::from(master)),
+            })
         },
         // Kelp: 只带程序的文件名。路径可能在用户目录下，这个错误会写进日志。
         Err(err) => Err(Error::new(
@@ -391,6 +447,185 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
             ),
         )),
     }
+}
+
+/// Kelp: 接手另一个进程交过来的 PTY（升级交接，docs/design/upgrade-handoff.md §6）：不 spawn。
+/// `child_pid` 是 PTY 上的会话首进程，不是本进程的子进程：收不到 SIGCHLD，也不能 wait，退出靠
+/// kqueue（见 [`Adopted`]）。它在交接期间已经退出时照样接手，第一次 poll 就报退出。
+pub fn adopt(master: OwnedFd, child_pid: u32) -> Result<Pty> {
+    if child_pid == 0 || child_pid > i32::MAX as u32 {
+        return Err(Error::new(ErrorKind::InvalidInput, "bad child pid"));
+    }
+    let adopted = Adopted::new(child_pid)?;
+    unsafe {
+        set_nonblocking(master.as_raw_fd());
+    }
+    Ok(Pty { child: ChildProc::Adopted(adopted), file: ManuallyDrop::new(File::from(master)) })
+}
+
+/// Kelp: 接过来的子进程。由 launchd 收尸（旧进程退出以后它归 launchd），这里只盯它退出。
+struct Adopted {
+    pid: u32,
+    /// 登记了这个进程的 `EVFILT_PROC`；登记时它已经不在了的话，换成一个已经触发的
+    /// `EVFILT_USER`。注册进 PTY 线程的 Poller，有事件就可读。
+    kq: OwnedFd,
+    /// 收到退出事件以后是 `Some`，里面是退出状态（拿不到时是 None）。之后不再对这个 pid 发信号：
+    /// launchd 收了尸，pid 可能给了别人。
+    exited: Option<Option<ExitStatus>>,
+}
+
+impl Adopted {
+    fn new(pid: u32) -> Result<Self> {
+        Ok(Self { pid, kq: watch_exit(pid)?, exited: None })
+    }
+
+    /// 取一个退出事件，最多等 `timeout`。退出了（这次或者以前）返回 true。
+    fn check(&mut self, timeout: Duration) -> Result<bool> {
+        if self.exited.is_none()
+            && let Some(status) = take_exit(&self.kq, timeout)?
+        {
+            self.exited = Some(status);
+        }
+        Ok(self.exited.is_some())
+    }
+
+    /// `next_child_event`：这次刚知道退出了时返回退出状态，只报一次。
+    fn next_exit(&mut self) -> Option<Option<ExitStatus>> {
+        if self.exited.is_some() {
+            return None;
+        }
+        match self.check(Duration::ZERO) {
+            Ok(true) => self.exited,
+            Ok(false) => None,
+            Err(err) => {
+                error!("could not check adopted child {}: {err}", self.pid);
+                None
+            },
+        }
+    }
+
+    /// 和 `hang_up_spawned` 一样先挂断再关 master、宽限期里补发 SIGHUP，但不等它退出：不是本
+    /// 进程的子进程，不用收尸，宽限期过了还在就记 warn 返回。
+    fn hang_up(&mut self, file: &mut ManuallyDrop<File>) {
+        let pgid = self.pid as i32;
+        let alive = |a: &mut Self| match a.check(Duration::ZERO) {
+            Ok(exited) => !exited,
+            // 不知道它还在不在：不再发信号。
+            Err(err) => {
+                debug!("could not check adopted child {} ({err}); not signalling it", a.pid);
+                false
+            },
+        };
+        let hang_up = |a: &mut Self| {
+            if alive(a) {
+                // SAFETY: killpg 没有内存方面的前置条件。
+                unsafe { libc::killpg(pgid, libc::SIGHUP) };
+            }
+        };
+        hang_up(self);
+        // SAFETY: 这之后不再用 `file`，`ManuallyDrop` 也不会再 drop 一次。
+        unsafe { ManuallyDrop::drop(file) };
+        let closed = Instant::now();
+        let mut next_hangup = HANGUP_RESEND;
+        loop {
+            if !alive(self) {
+                return;
+            }
+            let waited = closed.elapsed();
+            if waited >= HANGUP_GRACE {
+                warn!("adopted child {} ignored the hangup; leaving it", self.pid);
+                return;
+            }
+            if waited >= next_hangup {
+                hang_up(self);
+                next_hangup = waited + HANGUP_RESEND;
+            }
+            let _ = self.check(next_hangup.min(HANGUP_GRACE).saturating_sub(waited));
+        }
+    }
+}
+
+/// Kelp: 建 kqueue、登记 `pid` 的退出（带退出状态：对不是子进程的进程也给，macOS 27.0.1
+/// 实测）。登记时它已经不在（ESRCH）的话，换成一个已经触发的 `EVFILT_USER`。
+#[cfg(target_os = "macos")]
+fn watch_exit(pid: u32) -> Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: kqueue 没有前置条件，返回的 fd 归这里所有。
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: 刚建出来的 fd，没有别人持有。
+    let kq = unsafe { OwnedFd::from_raw_fd(fd) };
+    let event = |ident: usize, filter: i16, flags: u16, fflags: u32| libc::kevent {
+        ident,
+        filter,
+        flags,
+        fflags,
+        data: 0,
+        udata: ptr::null_mut(),
+    };
+    let change = |changes: &[libc::kevent]| {
+        // SAFETY: 只登记，不取事件，不用超时。
+        let r = unsafe {
+            libc::kevent(kq.as_raw_fd(), changes.as_ptr(), changes.len() as c_int, ptr::null_mut(), 0, ptr::null())
+        };
+        if r < 0 { Err(Error::last_os_error()) } else { Ok(()) }
+    };
+    let proc_exit = event(
+        pid as usize,
+        libc::EVFILT_PROC,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+    );
+    match change(&[proc_exit]) {
+        Ok(()) => {},
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+            change(&[
+                event(0, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT, 0),
+                event(0, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER),
+            ])?;
+        },
+        Err(err) => return Err(err),
+    }
+    Ok(kq)
+}
+
+/// Kelp: 从 [`watch_exit`] 的 kqueue 里取退出事件，最多等 `timeout`。没有事件时返回 None；有事件
+/// 时返回退出状态，拿不到（登记时已经不在了）是 `Some(None)`。
+#[cfg(target_os = "macos")]
+fn take_exit(kq: &OwnedFd, timeout: Duration) -> Result<Option<Option<ExitStatus>>> {
+    let timeout = libc::timespec {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_nsec: timeout.subsec_nanos() as libc::c_long,
+    };
+    let mut event = MaybeUninit::<libc::kevent>::uninit();
+    // SAFETY: 最多写一个事件到 `event`，不登记新的。
+    let n = unsafe { libc::kevent(kq.as_raw_fd(), ptr::null(), 0, event.as_mut_ptr(), 1, &timeout) };
+    if n < 0 {
+        let err = Error::last_os_error();
+        return if err.kind() == ErrorKind::Interrupted { Ok(None) } else { Err(err) };
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    // SAFETY: kevent 返回 1，写好了一个事件。
+    let event = unsafe { event.assume_init() };
+    let status = (event.filter == libc::EVFILT_PROC && event.fflags & libc::NOTE_EXITSTATUS != 0)
+        .then(|| ExitStatus::from_raw(event.data as c_int));
+    Ok(Some(status))
+}
+
+// Kelp: 别的平台还没做（Linux 以后用 pidfd）。
+#[cfg(not(target_os = "macos"))]
+fn watch_exit(_pid: u32) -> Result<OwnedFd> {
+    Err(Error::new(ErrorKind::Unsupported, "adopting a PTY is only implemented on macOS"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn take_exit(_kq: &OwnedFd, _timeout: Duration) -> Result<Option<Option<ExitStatus>>> {
+    Err(Error::new(ErrorKind::Unsupported, "adopting a PTY is only implemented on macOS"))
 }
 
 /// Kelp: 挂断之后等子进程自己退出的时间，过了就记一条 warn 再接着等。
@@ -534,9 +769,20 @@ impl ExitWatch {
 // 所以退出时大约只能盖住关 master 之后 200 ms 内出生的 zsh。
 impl Drop for Pty {
     fn drop(&mut self) {
+        // Kelp: 接过来的子进程另走一条，见 `Adopted::hang_up`。
+        match &mut self.child {
+            ChildProc::Spawned { child, sig_id, .. } => hang_up_spawned(child, *sig_id, &mut self.file),
+            ChildProc::Adopted(adopted) => adopted.hang_up(&mut self.file),
+        }
+    }
+}
+
+// Kelp: 上游 `Drop for Pty` 的本体，`self.child`、`self.sig_id`、`self.file` 换成参数。
+fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<File>) {
+    {
         // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。
-        let pgid = self.child.id() as i32;
-        let reaped = !matches!(self.child.try_wait(), Ok(None));
+        let pgid = child.id() as i32;
+        let reaped = !matches!(child.try_wait(), Ok(None));
         let hang_up = || {
             if !reaped {
                 // SAFETY: killpg 没有内存方面的前置条件。
@@ -546,14 +792,14 @@ impl Drop for Pty {
         hang_up();
 
         // Clear signal-hook handler.
-        unregister_signal(self.sig_id);
+        unregister_signal(sig_id);
 
         // Kelp: 先关 master 再 wait（上游是 wait 完才关）。本线程是 master 唯一的读者，
         // 不关的话：忽略 SIGHUP 的 shell 一直读 tty，不会退出；会话首进程退出时要等 tty 的
         // 输出排空，没人读就卡在退出途中，SIGKILL 也解不开（kelp-app.md §9 #5 的实测）。
         // 关掉以后内核挂断终端，前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
         // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
-        unsafe { ManuallyDrop::drop(&mut self.file) };
+        unsafe { ManuallyDrop::drop(file) };
 
         // Kelp: 子进程还活着就一直补发 SIGHUP（见上面 `HANGUP_RESEND` 那段注释），不再阻塞
         // `wait()`：晚出生的 zsh 在宽限期以后也能收到。不发 SIGKILL：忽略 SIGHUP 是子进程自己的
@@ -564,13 +810,13 @@ impl Drop for Pty {
         let mut exit = if reaped {
             ExitWatch::polling()
         } else {
-            ExitWatch::new(self.child.id())
+            ExitWatch::new(child.id())
         };
         let mut next_hangup = HANGUP_RESEND;
         let mut every = HANGUP_RESEND;
         let mut warned = false;
         loop {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(None) => {},
                 _ => return,
             }
@@ -586,7 +832,7 @@ impl Drop for Pty {
                 warned = true;
                 warn!(
                     "child {} ignored the hangup; its PTY thread waits until it exits",
-                    self.child.id()
+                    child.id()
                 );
             }
             // Kelp: 等到下一次补发；子进程退出就提前醒。轮询时宽限期里每 `HANGUP_POLL` 看一次。
@@ -617,12 +863,14 @@ impl EventedReadWrite for Pty {
             poll.add_with_mode(&*self.file, interest, poll_opts)?;
         }
 
-        unsafe {
-            poll.add_with_mode(
-                &self.signals,
-                Event::readable(PTY_CHILD_EVENT_TOKEN),
-                PollMode::Level,
-            )
+        // Kelp: 自己起的子进程等 SIGCHLD 的管道，接过来的等 kqueue。
+        match &self.child {
+            ChildProc::Spawned { signals, .. } => unsafe {
+                poll.add_with_mode(signals, Event::readable(PTY_CHILD_EVENT_TOKEN), PollMode::Level)
+            },
+            ChildProc::Adopted(adopted) => unsafe {
+                poll.add_with_mode(&adopted.kq, Event::readable(PTY_CHILD_EVENT_TOKEN), PollMode::Level)
+            },
         }
     }
 
@@ -636,17 +884,20 @@ impl EventedReadWrite for Pty {
         interest.key = PTY_READ_WRITE_TOKEN;
         poll.modify_with_mode(&*self.file, interest, poll_opts)?;
 
-        poll.modify_with_mode(
-            &self.signals,
-            Event::readable(PTY_CHILD_EVENT_TOKEN),
-            PollMode::Level,
-        )
+        let event = Event::readable(PTY_CHILD_EVENT_TOKEN);
+        match &self.child {
+            ChildProc::Spawned { signals, .. } => poll.modify_with_mode(signals, event, PollMode::Level),
+            ChildProc::Adopted(adopted) => poll.modify_with_mode(&adopted.kq, event, PollMode::Level),
+        }
     }
 
     #[inline]
     fn deregister(&mut self, poll: &Arc<Poller>) -> Result<()> {
         poll.delete(&*self.file)?;
-        poll.delete(&self.signals)
+        match &self.child {
+            ChildProc::Spawned { signals, .. } => poll.delete(signals),
+            ChildProc::Adopted(adopted) => poll.delete(&adopted.kq),
+        }
     }
 
     #[inline]
@@ -663,9 +914,15 @@ impl EventedReadWrite for Pty {
 impl EventedPty for Pty {
     #[inline]
     fn next_child_event(&mut self) -> Option<ChildEvent> {
+        // Kelp: 接过来的子进程见 `Adopted::next_exit`。
+        let (child, signals) = match &mut self.child {
+            ChildProc::Spawned { child, signals, .. } => (child, signals),
+            ChildProc::Adopted(adopted) => return adopted.next_exit().map(ChildEvent::Exited),
+        };
+
         // See if there has been a SIGCHLD.
         let mut buf = [0u8; 1];
-        if let Err(err) = self.signals.read(&mut buf) {
+        if let Err(err) = signals.read(&mut buf) {
             if err.kind() != ErrorKind::WouldBlock {
                 error!("Error reading from signal pipe: {err}");
             }
@@ -673,7 +930,7 @@ impl EventedPty for Pty {
         }
 
         // Match on the child process.
-        match self.child.try_wait() {
+        match child.try_wait() {
             Err(err) => {
                 error!("Error checking child process termination: {err}");
                 None

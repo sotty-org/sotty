@@ -211,7 +211,7 @@ impl Pane {
             env,
         };
         let pty = pty::new(&pty_options, pty_size(size))?;
-        let child_pid = pty.child().id();
+        let child_pid = pty.child_pid();
         let probe = match pty.foreground_probe() {
             Ok(probe) => probe,
             Err(err) => {
