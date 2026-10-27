@@ -84,6 +84,35 @@ final class SettingsTests: XCTestCase {
         model.state.pages.flatMap(\.sections).flatMap(\.items).first { $0.key == key }?.value
     }
 
+    func testReopeningSettingsClearsShortcutDraftButRefreshPreservesIt() throws {
+        let runtime = try runtime()
+        runtime.settings.showsWindow = false
+        defer { runtime.shutdown() }
+        runtime.settings.open()
+        let model = try XCTUnwrap(runtime.settings.model)
+        let window = try XCTUnwrap(runtime.settings.window)
+        // 验证模型生命周期，不让 SwiftUI 根据候选挂起真实 sheet。
+        window.contentViewController = nil
+        let command = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "new_tab" })
+        model.editShortcut(command)
+        let draft = try XCTUnwrap(model.shortcutDraft)
+        model.shortcutRequest = "old-request"
+        model.shortcutCanReplace = true
+        model.shortcutMessage = "old-conflict"
+        model.refresh()
+        XCTAssertEqual(model.shortcutDraft, draft)
+        XCTAssertEqual(model.shortcutRequest, "old-request")
+
+        runtime.settings.open()
+        XCTAssertTrue(runtime.settings.model === model)
+        XCTAssertTrue(runtime.settings.window === window)
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertNil(model.shortcutRequest)
+        XCTAssertNil(model.shortcutMessage)
+        XCTAssertFalse(model.shortcutCanReplace)
+        XCTAssertFalse(window.isVisible)
+    }
+
     /// SHORTCUTS_CHANGED 只刷新已打开的 Settings，不新建窗口、不改变焦点或选中的页。
     func testShortcutChangesRefreshWithoutOpeningOrFocusingSettings() throws {
         let runtime = try runtime()

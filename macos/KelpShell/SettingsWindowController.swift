@@ -50,6 +50,8 @@ final class SettingsWindowController {
         let text = Clipboard.string(json)
         let send: (String) -> Void = { [weak self] event in self?.send(event) }
         if let model {
+            // config_open 重建 Rust 设置事务，旧候选不能复用新事务的 revision。
+            model.cancelShortcut()
             model.update(json: text, send: send)
         } else {
             let model = SettingsModel(json: text, send: send)
