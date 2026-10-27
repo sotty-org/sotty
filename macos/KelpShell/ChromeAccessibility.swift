@@ -22,13 +22,15 @@ struct A11yChrome: Equatable {
         var label: String?
         /// 只有分组按钮有：现在的分组方式。
         var value: String?
+        /// 只有重启按钮有：和它的 tooltip 一样，设成 accessibilityHelp。tab 的 help 照 TABS_CHANGED。
+        var help: String?
 
         init(
             kind: UInt8, id: UInt64 = 0, rect: CGRect, visible: Bool = true, expanded: Bool? = nil,
-            label: String? = nil, value: String? = nil
+            label: String? = nil, value: String? = nil, help: String? = nil
         ) {
             (self.kind, self.id, self.rect, self.visible) = (kind, id, rect, visible)
-            (self.expanded, self.label, self.value) = (expanded, label, value)
+            (self.expanded, self.label, self.value, self.help) = (expanded, label, value, help)
         }
     }
 
@@ -61,7 +63,7 @@ struct A11yChrome: Equatable {
             items.append(
                 Item(
                     kind: item.kind, id: item.id ?? 0, rect: rect, visible: item.visible ?? true,
-                    expanded: item.expanded, label: item.label, value: item.value))
+                    expanded: item.expanded, label: item.label, value: item.value, help: item.help))
         }
         self.init(vertical: raw.orientation == "vertical", bar: raw.bar.flatMap(Self.rect), grid: grid, items: items)
     }
@@ -85,6 +87,7 @@ struct A11yChrome: Equatable {
         var expanded: Bool?
         var label: String?
         var value: String?
+        var help: String?
     }
 }
 
@@ -135,7 +138,9 @@ final class ChromeElement: NSAccessibilityElement {
         let expandedChanged = item.expanded.map { $0 != isAccessibilityExpanded() } ?? false
         if let expanded = item.expanded { setAccessibilityExpanded(expanded) }
         if valueChanged || expandedChanged { changed.append(.valueChanged) }
-        if tab != nil { setAccessibilityHelp(tab?.detail) }
+        // tab 只用 TABS_CHANGED 的 detail，没有就是没有，不退到这一项的 help；别的项用 help。提示不播报，
+        // 变了也不发通知：VoiceOver 读到这一项时再取。
+        setAccessibilityHelp(tab.map(\.detail) ?? item.help)
         return changed
     }
 
@@ -272,7 +277,7 @@ final class ChromeAccessibility {
         var ordered: [ChromeElement] = []
         var visible: [ChromeElement] = []
         var notices: [(ChromeElement, NSAccessibility.Notification)] = []
-        let known = KELP_A11Y_ITEM_TAB...KELP_A11Y_ITEM_GROUP_MENU
+        let known = KELP_A11Y_ITEM_TAB...KELP_A11Y_ITEM_RESTART
         for item in next?.items ?? [] where known.contains(Int32(item.kind)) {
             var tab: TabItem?
             if Int32(item.kind) == KELP_A11Y_ITEM_TAB {
