@@ -32,6 +32,16 @@ final class SettingsModel: ObservableObject {
     @Published var query = ""
     /// 从搜索结果跳过去的那一行，高亮一会儿。
     @Published var highlight: String?
+    /// 快捷键页的查询和未提交候选。
+    @Published var shortcutQuery = ""
+    @Published var shortcutFilter = ShortcutFilter.all
+    @Published var shortcutDraft: ShortcutDraft?
+    @Published var shortcutMessage: String?
+    @Published var shortcutCanReplace = false
+    var shortcutKey: (NSEvent) -> [String: Any]? = { _ in nil }
+    var shortcutRequest: String?
+    var shortcutRecording = false
+    var shortcutNeedsReview = false
     /// 把一个事件（JSON 文本）交给 Rust。
     private var sendEvent: (String) -> Void
 
@@ -51,6 +61,7 @@ final class SettingsModel: ObservableObject {
         if next != state {
             state = next
         }
+        receiveShortcutResult(next.shortcuts?.result)
     }
 
     /// 改一项。`value` 是 Bool、Double、String、[String] 或 [String: String]。
@@ -105,12 +116,17 @@ final class SettingsModel: ObservableObject {
                 }
             }
         }
+        let title = state.pages.first { $0.id == "shortcuts" }?.title ?? ""
+        for command in state.shortcuts?.commands ?? [] where command.matches(query) {
+            results.append(SearchResult(id: "shortcuts/" + command.id, page: "shortcuts", pageTitle: title, title: command.title))
+        }
         return results
     }
 
     /// 点了搜索结果：换到那一页，滚到那一行并高亮。
     func jump(_ result: SearchResult) {
         page = result.page
+        if result.page == "shortcuts" { shortcutQuery = ""; shortcutFilter = .all }
         guard result.id != result.page else { return }
         highlight = result.id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -118,7 +134,7 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    private func send(_ event: [String: Any]) {
+    func send(_ event: [String: Any]) {
         guard
             let data = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys]),
             let text = String(data: data, encoding: .utf8)

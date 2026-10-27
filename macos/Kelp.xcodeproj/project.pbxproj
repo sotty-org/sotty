@@ -32,6 +32,8 @@
 		5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D690A99DC220880362E2842 /* SettingsImportPage.swift */; };
 		453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */; };
 		84BB038D3B0D80FC86FDB5D9 /* SettingsPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */; };
+		57FFF65B7E44C82BE31EE634 /* SettingsShortcutsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED10E8AB4BF5647A461B6EFA /* SettingsShortcutsModel.swift */; };
+		59231C5E36A5C410A8BB6BEF /* SettingsShortcutsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00CD67D5B449E9DB68EB0877 /* SettingsShortcutsPage.swift */; };
 		1E920064A2390F8AE53AA510 /* SettingsState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A9445E7F8422DF448D6492 /* SettingsState.swift */; };
 		CAF808E949F9139189344BAA /* SettingsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */; };
 		65F070E222201DDCAEFFAAC8 /* TabAccessibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12B5417FEA58185A2E4C9115 /* TabAccessibility.swift */; };
@@ -61,6 +63,7 @@
 		8A6DA5244F12118D6CC9D62C /* RelaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
 		1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40DE33C576EBA53390163975 /* SessionRestoreTests.swift */; };
+		EFFFAA23ED27EC7D50995686 /* SettingsShortcutsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B64C4F0A630A893358A1A26 /* SettingsShortcutsTests.swift */; };
 		2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */; };
 		3DF35E6B15932AB1C61DCAA1 /* SettingsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D32F325974CD40A4CF613189 /* SettingsUITests.swift */; };
 		67CD9B10445AF82E26427022 /* TabAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */; };
@@ -144,6 +147,8 @@
 		7D690A99DC220880362E2842 /* SettingsImportPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsImportPage.swift; sourceTree = "<group>"; };
 		DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsModel.swift; sourceTree = "<group>"; };
 		5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPages.swift; sourceTree = "<group>"; };
+		ED10E8AB4BF5647A461B6EFA /* SettingsShortcutsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsShortcutsModel.swift; sourceTree = "<group>"; };
+		00CD67D5B449E9DB68EB0877 /* SettingsShortcutsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsShortcutsPage.swift; sourceTree = "<group>"; };
 		59A9445E7F8422DF448D6492 /* SettingsState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsState.swift; sourceTree = "<group>"; };
 		9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowController.swift; sourceTree = "<group>"; };
 		12B5417FEA58185A2E4C9115 /* TabAccessibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabAccessibility.swift; sourceTree = "<group>"; };
@@ -173,6 +178,7 @@
 		4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelaunchTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
 		40DE33C576EBA53390163975 /* SessionRestoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestoreTests.swift; sourceTree = "<group>"; };
+		6B64C4F0A630A893358A1A26 /* SettingsShortcutsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsShortcutsTests.swift; sourceTree = "<group>"; };
 		90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTests.swift; sourceTree = "<group>"; };
 		D32F325974CD40A4CF613189 /* SettingsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsUITests.swift; sourceTree = "<group>"; };
 		EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabAccessibilityTests.swift; sourceTree = "<group>"; };
@@ -278,6 +284,8 @@
 				7D690A99DC220880362E2842 /* SettingsImportPage.swift */,
 				DC0D9EC236AE49CB29A562F1 /* SettingsModel.swift */,
 				5ADF5CB802B8C60D1470C60D /* SettingsPages.swift */,
+				ED10E8AB4BF5647A461B6EFA /* SettingsShortcutsModel.swift */,
+				00CD67D5B449E9DB68EB0877 /* SettingsShortcutsPage.swift */,
 				59A9445E7F8422DF448D6492 /* SettingsState.swift */,
 				9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */,
 				12B5417FEA58185A2E4C9115 /* TabAccessibility.swift */,
@@ -324,6 +332,7 @@
 				4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
 				40DE33C576EBA53390163975 /* SessionRestoreTests.swift */,
+				6B64C4F0A630A893358A1A26 /* SettingsShortcutsTests.swift */,
 				90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */,
 				D32F325974CD40A4CF613189 /* SettingsUITests.swift */,
 				EF2998C0A47532EAED5E3B90 /* TabAccessibilityTests.swift */,
@@ -548,6 +557,8 @@
 				5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */,
 				453B0335ABCC9415B13B9EB6 /* SettingsModel.swift in Sources */,
 				84BB038D3B0D80FC86FDB5D9 /* SettingsPages.swift in Sources */,
+				57FFF65B7E44C82BE31EE634 /* SettingsShortcutsModel.swift in Sources */,
+				59231C5E36A5C410A8BB6BEF /* SettingsShortcutsPage.swift in Sources */,
 				1E920064A2390F8AE53AA510 /* SettingsState.swift in Sources */,
 				CAF808E949F9139189344BAA /* SettingsWindowController.swift in Sources */,
 				65F070E222201DDCAEFFAAC8 /* TabAccessibility.swift in Sources */,
@@ -584,6 +595,7 @@
 				8A6DA5244F12118D6CC9D62C /* RelaunchTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
 				1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */,
+				EFFFAA23ED27EC7D50995686 /* SettingsShortcutsTests.swift in Sources */,
 				2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */,
 				3DF35E6B15932AB1C61DCAA1 /* SettingsUITests.swift in Sources */,
 				67CD9B10445AF82E26427022 /* TabAccessibilityTests.swift in Sources */,

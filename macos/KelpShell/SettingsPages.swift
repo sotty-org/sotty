@@ -24,6 +24,8 @@ struct SettingsView: View {
     @ViewBuilder private var detail: some View {
         if model.page == "import" {
             ImportPageView(model: model, title: title("import"), window: window)
+        } else if model.page == "shortcuts" {
+            ShortcutsPage(model: model, title: title("shortcuts"))
         } else if let page = model.state.pages.first(where: { $0.id == model.page }) {
             FormPage(model: model, page: page)
         } else {
@@ -41,7 +43,8 @@ private func icon(_ page: String) -> String {
     switch page {
     case "general": return "gearshape"
     case "appearance": return "circle.lefthalf.filled"
-    case "controls": return "keyboard"
+    case "controls": return "computermouse"
+    case "shortcuts": return "keyboard"
     case "import": return "square.and.arrow.down"
     default: return "circle"
     }
@@ -80,6 +83,11 @@ struct SettingsSidebar: View {
             }
         }
         .searchable(text: $model.query, placement: .sidebar)
+        .safeAreaInset(edge: .bottom) {
+            Button(model.state.shortcuts?.label("open_file") ?? model.state.import.labels.openSettingsFile,
+                action: model.openSettingsFile)
+                .frame(maxWidth: .infinity).padding(12)
+        }
     }
 }
 

@@ -194,7 +194,7 @@ final class SettingsUITests: XCTestCase {
     /// 每一页都排一次，最后回到 General。SwiftUI 在下一轮 run loop 才按新的 page 重画，所以先转一下
     /// 再排。排出来的内容不小于窗口的最小尺寸。
     func layOutEveryPage(file: StaticString = #filePath, line: UInt = #line) {
-        for page in ["general", "appearance", "controls", "import", "general"] {
+        for page in ["general", "appearance", "controls", "shortcuts", "import", "general"] {
             model.page = page
             _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
             let view = window.contentView!
@@ -254,9 +254,9 @@ final class SettingsUITests: XCTestCase {
     func testSearchAndJump() throws {
         model.query = "size"
         XCTAssertEqual(model.results.first?.id, "appearance/Font/Size")
-        XCTAssertTrue(model.results.map(\.id).contains("controls/View/Increase Font Size"), "\(model.results)")
+        XCTAssertTrue(model.results.map(\.id).contains("shortcuts/increase_font_size"), "\(model.results)")
         model.query = "⌘C"
-        XCTAssertEqual(model.results.map(\.id), ["controls/Edit/Copy"])
+        XCTAssertEqual(model.results.map(\.id), ["shortcuts/copy"])
         model.query = "copy on"
         XCTAssertEqual(model.results.map(\.id), ["controls/Selection/Copy on Select"])
         model.query = "IMPORT"

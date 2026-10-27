@@ -53,6 +53,14 @@ final class SettingsWindowController {
             model.update(json: text, send: send)
         } else {
             let model = SettingsModel(json: text, send: send)
+            model.shortcutKey = { event in
+                guard let key = KeyTranslation.fields(for: event) else { return nil }
+                var fields: [String: Any] = ["action": key.action, "mods": key.mods,
+                    "consumed_mods": key.consumedMods, "keycode": key.keycode,
+                    "unshifted_codepoint": key.unshiftedCodepoint, "composing": key.composing]
+                if let text = key.text { fields["text"] = text }
+                return fields
+            }
             let window = makeSettingsWindow(model: model)
             let center = NotificationCenter.default
             // 回到前面时：配置文件可能在编辑器里改过。
@@ -116,6 +124,7 @@ final class SettingsWindowController {
     private func closed() {
         guard isOpen else { return }
         isOpen = false
+        model?.cancelShortcut()
         if let app = runtime?.app {
             kelp_config_close(app)
         }

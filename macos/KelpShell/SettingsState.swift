@@ -81,6 +81,7 @@ struct WindowState: Codable, Equatable {
     var problem: String?
     /// 上一次改设置没成功的原因。
     var notice: String?
+    var shortcuts: ShortcutsState?
     var pages: [Page] = []
     var `import` = ImportState()
     var labels = Labels()
