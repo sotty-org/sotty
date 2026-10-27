@@ -1,5 +1,6 @@
 import AppKit
 import XCTest
+import SwiftUI
 
 @testable import KelpShell
 
@@ -167,6 +168,93 @@ final class SettingsShortcutsTests: XCTestCase {
     second.keyDown(with: key(code: 48, flags: .shift))
     XCTAssertTrue(window.firstResponder === first)
     XCTAssertEqual(count, 0)
+  }
+
+  func testInlineCaptureKeepsOtherCandidatesAndOriginalRevision() {
+    model.editShortcut(command, replacing: 0)
+    model.shortcutKey = { _ in ["action": 1] }
+    model.recordShortcut(key(code: 2, flags: .command))
+    model.receiveShortcutResult(result("recorded", binding: ShortcutBinding(value: "cmd+d", display: "⌘D")))
+    XCTAssertFalse(model.shortcutDraft!.isCapturing)
+    model.recordShortcut(key(code: 3, flags: .command))
+    XCTAssertEqual(events.count, 1, "a second non-repeat key before redraw must not overwrite the candidate")
+    XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
+    let focus = model.shortcutDraft!.focusRequest
+    model.state.shortcuts?.revision = 8
+    model.captureShortcut(at: 1)
+    XCTAssertTrue(model.shortcutDraft!.isCapturing)
+    XCTAssertEqual(model.shortcutDraft?.revision, 7)
+    XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
+    XCTAssertNotEqual(model.shortcutDraft?.focusRequest, focus)
+    XCTAssertEqual(events.count, 1, "editing another candidate must not save")
+    model.recordShortcut(key(code: 3, flags: .command))
+    model.receiveShortcutResult(result("invalid"))
+    XCTAssertTrue(model.shortcutDraft!.isCapturing, "invalid keys keep the recorder available")
+    XCTAssertEqual(model.shortcutMessage, "invalid")
+  }
+
+  func testRemovalDoesNotStartRecordingAndEscapeCancelsInlineDraft() {
+    model.removeShortcut(command, at: 0)
+    XCTAssertFalse(model.shortcutDraft!.isCapturing)
+    XCTAssertTrue(events.isEmpty)
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let recorder = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 170, height: 28))
+    window.contentView = recorder
+    recorder.cancel = model.cancelShortcut
+    XCTAssertTrue(window.makeFirstResponder(recorder))
+    recorder.keyDown(with: key(code: 53))
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertTrue(events.isEmpty)
+    XCTAssertFalse(window.isVisible)
+  }
+
+  /// 同一行三种状态都在隐藏窗口里排版；可选导出 PNG 给设计复查，不显示窗口。
+  func testInlineEditorNeverPresentsSheetOrFocusesHiddenWindow() throws {
+    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
+    model.page = "shortcuts"
+    model.state.shortcuts?.commands.removeAll {
+      !["open_settings", "reload_configuration", "increase_font_size", "new_tab"].contains($0.id)
+    }
+    let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "new_tab" })
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 660, height: 720),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    window.appearance = NSAppearance(named: .darkAqua)
+    let host = NSHostingView(rootView: ShortcutsPage(model: model, title: "Shortcuts"))
+    window.contentView = host
+    func layout(_ name: String) throws {
+      for _ in 0..<3 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
+      host.layoutSubtreeIfNeeded()
+      XCTAssertFalse(window.isVisible)
+      XCTAssertNil(window.attachedSheet)
+      XCTAssertFalse(window.isKeyWindow)
+      XCTAssertFalse(window.firstResponder is ShortcutRecorderView, "hidden recording must not take focus")
+      if let path = ProcessInfo.processInfo.environment["KELP_SHORTCUT_PREVIEW_DIR"] {
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: directory.appendingPathComponent(name + ".png"))
+      }
+    }
+    try layout("shortcuts-normal")
+    model.editShortcut(target, replacing: 0)
+    try layout("shortcuts-recording")
+    model.shortcutDraft?.isCapturing = false
+    model.shortcutDraft?.bindings = [ShortcutBinding(value: "cmd+d", display: "⌘D")]
+    model.shortcutMessage = "⌘D will be removed from Split Right. This command will have no shortcut."
+    model.shortcutCanReplace = true
+    try layout("shortcuts-conflict")
+    model.page = "general"
+    try layout("shortcuts-left-page")
+    XCTAssertNil(model.shortcutDraft)
   }
 
   private func key(code: UInt16, flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false)

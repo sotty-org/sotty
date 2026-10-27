@@ -51,6 +51,8 @@ struct ShortcutDraft: Identifiable, Equatable {
   var bindings: [ShortcutBinding]
   var replacing: Int?
   var action = "shortcuts_set"
+  var isCapturing = true
+  var focusRequest = UUID()
 }
 
 extension SettingsModel {
@@ -75,11 +77,13 @@ extension SettingsModel {
   func removeShortcut(_ command: ShortcutCommand, at index: Int?) {
     editShortcut(command)
     guard shortcutDraft != nil else { return }
+    shortcutDraft?.isCapturing = false
     if let index { shortcutDraft?.bindings.remove(at: index) } else { shortcutDraft?.bindings = [] }
   }
 
   func restoreShortcut(_ command: ShortcutCommand) {
     editShortcut(command)
+    shortcutDraft?.isCapturing = false
     shortcutDraft?.action = "shortcuts_restore"
     saveShortcut()
   }
@@ -93,8 +97,20 @@ extension SettingsModel {
     saveShortcut()
   }
 
+  /// 保留这一行的候选和 revision，只把指定组合重新切到录制态。
+  func captureShortcut(at index: Int?) {
+    guard var draft = shortcutDraft, draft.action == "shortcuts_set" else { return }
+    draft.replacing = index
+    draft.isCapturing = true
+    draft.focusRequest = UUID()
+    shortcutDraft = draft
+    shortcutCanReplace = false
+    shortcutMessage = nil
+  }
+
   func recordShortcut(_ event: NSEvent) {
-    guard shortcutDraft?.action == "shortcuts_set", let key = shortcutKey(event) else { return }
+    guard shortcutDraft?.action == "shortcuts_set", shortcutDraft?.isCapturing == true,
+      let key = shortcutKey(event) else { return }
     shortcutCanReplace = false
     shortcutMessage = nil
     shortcutRecording = true
@@ -138,6 +154,7 @@ extension SettingsModel {
           draft.bindings.append(binding)
           draft.replacing = draft.bindings.count - 1
         }
+        draft.isCapturing = false
         shortcutDraft = draft
         shortcutMessage = nil
       } else {
