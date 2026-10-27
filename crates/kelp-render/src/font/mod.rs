@@ -13,6 +13,8 @@ pub mod ui_text;
 
 #[cfg(target_os = "macos")]
 pub use coretext::installed_families as installed_font_families;
+#[cfg(target_os = "macos")]
+pub use coretext::{TerminalFontFile, terminal_font_files};
 pub use metrics::CellMetrics;
 
 /// 字体配置。字号用 pt，乘以 scale factor 得到物理像素。
