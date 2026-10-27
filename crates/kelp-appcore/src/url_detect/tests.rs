@@ -109,6 +109,7 @@ fn relative_paths_need_a_slash_and_a_boundary() {
     assert_eq!(paths("'My Docs/a.png'"), ["My Docs/a.png"]);
     assert_eq!(paths("截图：out/a.png。"), ["out/a.png"]);
     assert_eq!(paths("v1.2/a.png _x/a.png"), ["v1.2/a.png", "_x/a.png"]);
+    assert_eq!(paths("café/menu.png ~a/b.png"), ["café/menu.png"]);
     // 光名字不认（Q2）
     assert!(paths("README.md package.json shot.png ./").is_empty());
     // 第一段全是数字的（比例、日期）
@@ -303,6 +304,20 @@ fn a_join_marker_is_crossed_only_by_unfinished_paths() {
         [format!("docs{j}/a.png")]
     );
     assert_eq!(urls(&format!("https://a.b/c{j}d")), ["https://a.b/c"]);
+}
+
+#[test]
+fn byte_classes_match_the_char_rules() {
+    for x in 0u8..0x80 {
+        let c = char::from(x);
+        let class = BYTES[usize::from(x)];
+        let start = c.is_ascii_alphanumeric() || matches!(c, '/' | '~' | '_' | '.');
+        assert_eq!(class & START != 0, start, "{x:#x}");
+        assert_eq!(class & BAIL != 0, matches!(c, '/' | '\\' | JOIN), "{x:#x}");
+        assert_eq!(class & STOP != 0, is_stop(c) && c != JOIN, "{x:#x}");
+        assert_eq!(class & WIDE, 0, "{x:#x}");
+    }
+    assert!((0x80..=0xff).all(|x| BYTES[x] == WIDE));
 }
 
 // ---- 缓存，喂真的 kelp-vt 快照 ----

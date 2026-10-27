@@ -175,34 +175,36 @@ fn scan_urls(text: &str, out: &mut Vec<Found>) {
 }
 
 fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
-    let mut prev: Option<char> = None;
+    let b = text.as_bytes();
     // 最近一个没认出来的绝对路径的开头：`/Users/me/My Pictures/a.png` 不带引号，空格后面的
     // `Pictures/a.png` 不能当相对路径认。
     let mut failed_abs: Option<usize> = None;
-    let mut iter = text.char_indices().peekable();
-    while let Some((i, c)) = iter.next() {
-        // 相对路径的开头（`./`、`../`、`dir/`）：字母数字、`_`、`.`。认不认要看取到的整段
-        // （[`relative_ok`]）。
-        let relative = c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
-        let starts = match c {
-            '/' => true,
-            '~' => text[i + 1..].starts_with('/'),
-            _ => relative,
-        };
-        let at_boundary = prev.is_none_or(path_boundary);
-        let quote = prev.filter(|q| matches!(q, '\'' | '"'));
-        prev = Some(c);
-        if !starts || !at_boundary || out[..urls].iter().any(|u| (u.start..u.end).contains(&i)) {
+    let mut next = 0;
+    // 能当开头的都是 ASCII：`/`、`~/`，相对路径（`./`、`../`、`dir/`）是字母数字、`_`、`.`，
+    // 认不认要看取到的整段（[`relative_ok`]）。别的字节直接跳过。
+    while let Some(k) = b[next..]
+        .iter()
+        .position(|&x| BYTES[x as usize] & START != 0)
+    {
+        let i = next + k;
+        next = i + 1;
+        let relative = !matches!(b[i], b'/' | b'~');
+        if b[i] == b'~' && b.get(i + 1) != Some(&b'/') {
             continue;
         }
+        let before = text[..i].chars().next_back();
+        if !before.is_none_or(path_boundary)
+            || out[..urls].iter().any(|u| (u.start..u.end).contains(&i))
+        {
+            continue;
+        }
+        let quote = before.filter(|q| matches!(q, '\'' | '"'));
         // 大多数词里没有 `/`，里面不会有路径，整个跳过。
         if relative
             && quote.is_none()
             && let Some(stop) = word_without_slash(text, i)
         {
-            while iter.peek().is_some_and(|&(k, _)| k < stop) {
-                prev = iter.next().map(|(_, c)| c);
-            }
+            next = stop;
             continue;
         }
         if relative && prev_word_from(text, i, failed_abs) {
@@ -224,23 +226,66 @@ fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
             kind: LinkKind::Path,
         });
         // 接着从路径后面找。
-        while iter.peek().is_some_and(|&(k, _)| k < end) {
-            prev = iter.next().map(|(_, c)| c);
-        }
+        next = end;
     }
 }
+
+/// 扫路径时每个字节算什么，按位：能当开头的、ASCII 的停止字符、词里碰到就要交给 [`bare_path`]
+/// 的（`/`、`\`、硬换行）、非 ASCII 的（要解出字符再看）。
+const START: u8 = 1;
+const STOP: u8 = 2;
+const BAIL: u8 = 4;
+const WIDE: u8 = 8;
+static BYTES: [u8; 256] = {
+    let mut t = [0; 256];
+    let mut x = 0;
+    while x < 256 {
+        let b = x as u8;
+        t[x] = if b >= 0x80 {
+            WIDE
+        } else if b == b'/' {
+            START | BAIL
+        } else if b == b'\\' || b == JOIN as u8 {
+            BAIL
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'~' | b'_' | b'.') {
+            START
+        } else if b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'<' | b'>' | b'"' | b'`')
+        {
+            STOP
+        } else {
+            0
+        };
+        x += 1;
+    }
+    t
+};
 
 /// 从 `start` 到停止字符的这个词里没有 `/` 时，返回停止字符的位置。碰到 `\` 和硬换行（不带引号的
 /// 路径会接着取）返回 None，交给 [`bare_path`] 判断。
 fn word_without_slash(text: &str, start: usize) -> Option<usize> {
-    for (k, c) in text[start..].char_indices() {
-        match c {
-            '/' | '\\' | JOIN => return None,
-            c if is_stop(c) => return Some(start + k),
-            _ => {}
+    let b = text.as_bytes();
+    let mut k = start;
+    while k < b.len() {
+        let class = BYTES[b[k] as usize];
+        if class & BAIL != 0 {
+            return None;
         }
+        if class & STOP != 0 {
+            return Some(k);
+        }
+        if class & WIDE == 0 {
+            k += 1;
+            continue;
+        }
+        let c = text[k..].chars().next()?;
+        if is_stop(c) {
+            return Some(k);
+        }
+        k += c.len_utf8();
     }
-    Some(text.len())
+    Some(b.len())
 }
 
 /// 引号里的路径：取到配对的引号为止，中间可以有空格；不能跨行，也不修末尾。
