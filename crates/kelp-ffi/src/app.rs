@@ -23,6 +23,7 @@ use kelp_appcore::spec::CommandId;
 use kelp_appcore::tabbar::TabStatus;
 use kelp_appcore::tabs::TabId;
 use kelp_appcore::thumbnail::Thumbnail;
+use kelp_appcore::update::{UpdateInfo, UpdateKind};
 use kelp_appcore::view_text::ViewText;
 use kelp_appcore::window::WindowId;
 use kelp_appcore::{config, sanitize, setup};
@@ -527,6 +528,19 @@ impl App {
         self.main_tx.send(MainMsg::InlineEditEnded { id, text });
     }
 
+    /// 磁盘上装的 Kelp（`kelp_app_set_installed_version`）。只发消息，任何回调里都可以调。
+    pub fn set_installed_version(&self, version: Option<&str>, change: u8) {
+        let update = installed_update(version, change);
+        self.main_tx.send(MainMsg::UpdateAvailable(update));
+    }
+
+    /// `kelp_app_handoff_accept`。交接还没做（ABI 28 的存根）：当场发 HANDOFF_ABANDONED，外壳照
+    /// 放弃处理（退出），不会一直等。
+    pub fn handoff_accept(&self) {
+        warn!("kelp_app_handoff_accept: the upgrade handoff is not implemented yet; abandoned");
+        self.call((), |s| s.effects().push_app(AppEffect::HandoffAbandoned));
+    }
+
     /// 无障碍：`[loc, loc + len)` 在视图里的外框，点（Session 给的是物理像素，按窗口的 scale 换）。
     /// 只读 Session，不派发效果。
     pub fn a11y_range_rect(
@@ -756,6 +770,32 @@ fn thumb_parts(thumb: Option<&Thumbnail>) -> (*const u8, u32, u32, u32) {
     }
 }
 
+/// 版本号显示在 tooltip 和无障碍的 help 里，最多这么多字符。
+const MAX_VERSION_CHARS: usize = 32;
+
+/// `kelp_app_set_installed_version` 的参数 → "有新版本"的状态（规则见 kelp.h）。
+fn installed_update(version: Option<&str>, change: u8) -> Option<UpdateInfo> {
+    let kind = match change {
+        abi::INSTALLED_SAME => return None,
+        abi::INSTALLED_NEW_BUILD => UpdateKind::NewBuild,
+        abi::INSTALLED_NEW_VERSION => UpdateKind::NewVersion,
+        other => {
+            warn!("kelp_app_set_installed_version: unknown change {other}; taken as same");
+            return None;
+        }
+    };
+    // 版本号来自新包的 Info.plist，照样清理：去掉看不见的字符，限长。
+    let version = version
+        .map(|v| sanitize::clean(v, MAX_VERSION_CHARS))
+        .unwrap_or_default();
+    let kind = if version.is_empty() {
+        UpdateKind::NewBuild
+    } else {
+        kind
+    };
+    Some(UpdateInfo { version, kind })
+}
+
 fn app_effect(e: &AppEffect) -> (u32, EffectData) {
     let none = EffectData::zeroed;
     match e {
@@ -779,6 +819,7 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
             (abi::EFFECT_REPLY_TERMINATE, d)
         }
         AppEffect::Quit => (abi::EFFECT_QUIT, none()),
+        AppEffect::HandoffAbandoned => (abi::EFFECT_HANDOFF_ABANDONED, none()),
         AppEffect::NewWindow(seed) => {
             let mut d = none();
             d.id = *seed;
@@ -1798,5 +1839,44 @@ mod tests {
         // SAFETY: SET_BACKDROP 填的是 backdrop。
         let b = unsafe { d.backdrop };
         assert!(b.blur);
+    }
+
+    /// kelp_app_set_installed_version 的换算：SAME 和不认识的值是没有新版本；NEW_VERSION 没有版本号
+    /// （NULL、空的、清理完是空的）时当 NEW_BUILD；版本号去掉看不见的字符、限长。
+    #[test]
+    fn installed_versions_map_to_updates() {
+        let update = |version: &str, kind| {
+            Some(UpdateInfo {
+                version: version.into(),
+                kind,
+            })
+        };
+        assert_eq!(installed_update(Some("1.2"), abi::INSTALLED_SAME), None);
+        assert_eq!(installed_update(Some("1.2"), 9), None);
+        assert_eq!(
+            installed_update(Some("1.2"), abi::INSTALLED_NEW_VERSION),
+            update("1.2", UpdateKind::NewVersion)
+        );
+        assert_eq!(
+            installed_update(Some("1.2"), abi::INSTALLED_NEW_BUILD),
+            update("1.2", UpdateKind::NewBuild)
+        );
+        for empty in [None, Some(""), Some("\u{200B}")] {
+            assert_eq!(
+                installed_update(empty, abi::INSTALLED_NEW_VERSION),
+                update("", UpdateKind::NewBuild)
+            );
+        }
+        assert_eq!(
+            installed_update(Some("1.\u{202E}2"), abi::INSTALLED_NEW_VERSION),
+            update("1.2", UpdateKind::NewVersion)
+        );
+        let long = "9".repeat(40);
+        let got = installed_update(Some(&long), abi::INSTALLED_NEW_VERSION).unwrap();
+        assert_eq!(
+            got.version.chars().count(),
+            MAX_VERSION_CHARS + 1,
+            "ends with …"
+        );
     }
 }
