@@ -24,7 +24,7 @@
   - `9;4;1;<pr>` 的 pr 解不出（比如 `-1`）或者没带时，给的是 `Set(0)`（`osc.rs` 的 `osc_9`）。
   - OSC 9 除了 9;4 都当通知，所以 `9;9;<cwd>` 这类子命令会弹出一条正文是 "9;/path" 的通知。
   - OSC 99 没有解析；`NotifySource::Osc99` 定义了，但没有地方产生它。
-  - 每个 BEL（0x07）都 push 一个 `TermEvent::Bell`（`dispatch.rs:62`），不合并。
+  - 写这份文档时每个 BEL（0x07）都 push 一个 `TermEvent::Bell`，不合并。10-27 起同一次 advance 里连着的 BEL 只 push 一个（`State::bell`，见 §11.4）。
 - 【事实】appcore 的 `handle_core_events` 不处理 Notify、Progress、Bell，都落到 `other => debug!("{id:?}: {other:?}")`（`session/events.rs:49`）。b9b2d71c 以后 `TermEvent` 的 Debug 只打字节数（Notify 打 title、body 的字节数，Bell 打 "Bell"），不再漏正文；但每个 BEL 都会记一行 debug 日志，要显式处理。
 - 【事实】kelp-agents：`OscOutcome` 只有 state、agent、detail；detail 只取 msg，不再拿 title 顶替（10-26 已合）。title 还没有地方用。
 - 【事实】agent 通知的规则在 `attention.rs`：
@@ -333,12 +333,13 @@ tab 上只画一个状态图标，按下面的顺序取第一个（kelp-10 10-26
 
 - 只在"没标 → 标上"的那一下重画一次。之后同一个 pane 再响，`pane.bell` 已经是 true，不重画，也不发 TABS_CHANGED（它本来就是变了才发）。
 - 正看着的 pane 响铃：不改状态，不重画。
-- 一批事件里只处理第一个 BEL，后面的直接跳过：一批是同一个 pane 的事件，批里没有哪个会改焦点、活动 tab 或放大，结果对整批都一样。所以程序狂响铃（比如 `yes $'\a'`）时，每批只查一次在不在看（要找 pane 在哪个 tab，tab 越多越慢）。【事实】kelp-vt 每个 BEL 都 push 一个事件，不合并。D 分支里量过一次（2026-10-27，release，5 轮，按 64 KiB 一块喂、每块取一次事件）：
+- 一批事件里只处理第一个 BEL，后面的直接跳过：一批是同一个 pane 的事件，批里没有哪个会改焦点、活动 tab 或放大，结果对整批都一样。所以程序狂响铃（比如 `yes $'\a'`）时，每批只查一次在不在看（要找 pane 在哪个 tab，tab 越多越慢）。【事实】D 分支量的时候 kelp-vt 每个 BEL 都 push 一个事件，不合并；现在同一次 advance 里连着的 BEL 只 push 一个（见本节最后一条），这条跳过仍然留着：一批可能包含好几次 advance。D 分支里量过一次（2026-10-27，release，5 轮，按 64 KiB 一块喂、每块取一次事件）：
   - 【事实】kelp-vt 解析 1 MiB 的 'a' 用 1.6–3.7 ms，解析 1 MiB 的 BEL 用 8.7–11.3 ms，产生约 105 万个事件。
   - 【事实】主线程处理这些事件（当时每个 BEL 都要处理）：pane 已经标着时 7.0–10.2 ms；pane 正被看着时 15.6–16.3 ms（每个 BEL 都要查一次"在不在看"）。
   - 【事实】复查时发现正看着的 pane 随 tab 数变慢（复查员实测 100 个 tab 70.6–74.0 ms），改成一批只处理第一个以后，正看着的 pane、1 MiB BEL（10-27，release，同一个临时测试连着量，先改后、再改前，各 3 轮）：2 个 tab 改前 17.0–22.2 ms、改后 2.3 ms（第 1 轮预热 8.5 ms）；100 个 tab 改前 110.4–117.1 ms、改后 2.25–2.27 ms。
   - 【事实】`TermEvent` 占 104 字节，一块 64 KiB 的 BEL 是约 6.8 MB 的事件数组。
   - 【推断】响铃这一路的主线程开销和 kelp-vt 产生事件的开销同量级，要省主要省在 kelp-vt：连着的 BEL 只发一个事件，时间和内存都省掉。这一改归 kelp-vt，D 不做。
+  - 【事实】kelp-vt 已改（10-27）：同一次 advance 里，上一个事件已经是 Bell 时不再推；中间隔着别的事件（标题、通知、提示符）时照推，先后不变；不跨 advance 合并。复查员实测（负载 7.2）1 MiB BEL 从 5.5–6.0 ms 降到 1.2–1.5 ms；打印字符的热路径没有变化。alacritty 后端还是每个 BEL 一个事件，接收方对连着的 Bell 做的事一样，结果不受影响。
 - 日志：不记每次响铃。
 
 ### 11.5 要不要进 kelp.h

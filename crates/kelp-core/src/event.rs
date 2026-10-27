@@ -100,6 +100,8 @@ pub enum TermEvent {
     Damage,
     Title(String),
     IconTitle(String),
+    /// BEL。kelp-vt 在同一次 advance 里连着的 BEL（中间没有别的事件）只发一个；alacritty 后端每个
+    /// BEL 发一个。接收方对连着的两个 Bell 做的事一样，所以两个后端结果相同。
     Bell,
     /// OSC 7。
     Cwd(String),
