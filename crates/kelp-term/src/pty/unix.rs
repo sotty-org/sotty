@@ -856,8 +856,10 @@ impl ExitWatch {
 // 首进程是 perl、接住 SIGHUP 不转发时，前台的 sleep 关之后一直留着（测试
 // `the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on`）。zsh、bash 平常会把 SIGHUP
 // 转给作业，所以看不出来。关之前用 tcgetpgrp 取前台进程组，和子进程的组不同时一起发、一起补发。
-// 补发之前核对它还在这个会话里（组长的 getsid 是子进程的 pid），组长已经退出的不再发：组号可能
-// 已经给了别人；会话号在子进程收尸之前占着，不会被别的会话用上。
+// 每次发之前核对组里还有成员在这个会话里（[`group_in_session`]），一个都没有就不发：组号可能已经
+// 给了别人；会话号在子进程收尸之前占着，不会被别的会话用上。这道核对第一次也要：【复查员实测】
+// 前台组全部退出以后 tcgetpgrp 仍然返回原来的组号（会话首进程退出以后返回 0），取到的组号不一定
+// 还有人。只看组长不够：`a | b` 里组长 a 先退出、b 还在时，组长的 getsid 已经查不到了。
 //
 // 发了以后行为上的变化【实测，同一天，走 login】：zsh 的后台作业（`sleep &`）也跟着没了（以前
 // 前台还没退时 zsh 就处理挂断，后台的留下；现在前台先退，zsh 退出时照它的 HUP 选项挂断后台
@@ -886,6 +888,32 @@ impl Drop for Pty {
     }
 }
 
+/// Kelp: 进程组 `pgrp` 里还有成员在会话 `sid` 里（见 `HANGUP_RESEND` 那段注释）。组里超过 64 个
+/// 进程时只看前 64 个，有一个在就够。
+#[cfg(target_os = "macos")]
+fn group_in_session(pgrp: i32, sid: i32) -> bool {
+    let mut pids = [0 as libc::pid_t; 64];
+    // SAFETY: 缓冲区和给的字节数对应，内核只往里面写。
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            pgrp,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as c_int,
+        )
+    };
+    let n = usize::try_from(n).unwrap_or(0).min(pids.len());
+    // SAFETY: getsid 没有内存方面的前置条件。
+    pids[..n].iter().any(|&pid| pid > 0 && unsafe { libc::getsid(pid) } == sid)
+}
+
+/// Kelp: 别的平台只看组长。
+#[cfg(not(target_os = "macos"))]
+fn group_in_session(pgrp: i32, sid: i32) -> bool {
+    // SAFETY: getsid 没有内存方面的前置条件。
+    let leader_sid = unsafe { libc::getsid(pgrp) };
+    leader_sid == sid
+}
+
 // Kelp: 上游 `Drop for Pty` 的本体，`self.child`、`self.sig_id`、`self.file` 换成参数。
 fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<File>) {
     {
@@ -906,11 +934,11 @@ fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<Fil
             if !reaped {
                 // SAFETY: killpg 没有内存方面的前置条件。
                 unsafe { libc::killpg(pgid, libc::SIGHUP) };
-                // Kelp: 前台进程组还在这个会话里才发。
-                // SAFETY: getsid、killpg 都没有内存方面的前置条件。
+                // Kelp: 前台进程组还有成员在这个会话里才发。
                 if let Some(fg) = foreground
-                    && unsafe { libc::getsid(fg) } == pgid
+                    && group_in_session(fg, pgid)
                 {
+                    // SAFETY: killpg 没有内存方面的前置条件。
                     unsafe { libc::killpg(fg, libc::SIGHUP) };
                 }
             }
@@ -1258,4 +1286,18 @@ fn default_shell_exec_passes_argv_through_zsh_unchanged() {
     let exec = default_shell_exec(shell, &args, Argv0::Name);
     let out = Command::new("/bin/zsh").args(["-fc", &exec]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "<a b><it's><$HOME><`id`><x\ny><>");
+}
+
+// Kelp: 组里有成员在这个会话里才算；收过尸、组里一个都不剩的组号不算。
+#[cfg(target_os = "macos")]
+#[test]
+fn group_in_session_needs_a_member_in_the_session() {
+    // SAFETY: getpgrp、getsid 没有内存方面的前置条件。
+    let (pgrp, sid) = unsafe { (libc::getpgrp(), libc::getsid(0)) };
+    assert!(group_in_session(pgrp, sid));
+    assert!(!group_in_session(pgrp, sid + 1));
+    let mut child = Command::new("/usr/bin/true").process_group(0).spawn().unwrap();
+    let gone = child.id() as i32;
+    child.wait().unwrap();
+    assert!(!group_in_session(gone, sid));
 }
