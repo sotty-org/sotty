@@ -1195,6 +1195,14 @@ fn zsh_quote_quotes_only_when_needed() {
 fn default_shell_exec_passes_argv_through_zsh_unchanged() {
     let dir = std::env::temp_dir().join(format!("kelp exec 'q' {}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // 断言失败时也删掉目录。
+    struct Rm(std::path::PathBuf);
+    impl Drop for Rm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _rm = Rm(dir.clone());
     let shell = dir.join("my sh");
     let _ = std::fs::remove_file(&shell);
     std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
@@ -1220,5 +1228,4 @@ fn default_shell_exec_passes_argv_through_zsh_unchanged() {
     let exec = default_shell_exec(shell, &args, Argv0::Name);
     let out = Command::new("/bin/zsh").args(["-fc", &exec]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "<a b><it's><$HOME><`id`><x\ny><>");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
