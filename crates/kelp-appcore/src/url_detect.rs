@@ -180,6 +180,7 @@ fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
     // `Pictures/a.png` 不能当相对路径认。
     let mut failed_abs: Option<usize> = None;
     let mut next = 0;
+    let mut url = 0;
     // 能当开头的都是 ASCII：`/`、`~/`，相对路径（`./`、`../`、`dir/`）是字母数字、`_`、`.`，
     // 认不认要看取到的整段（[`relative_ok`]）。别的字节直接跳过。
     while let Some(k) = b[next..]
@@ -188,14 +189,20 @@ fn scan_paths(text: &str, out: &mut Vec<Found>, urls: usize) {
     {
         let i = next + k;
         next = i + 1;
+        // 网址里的不另认，直接跳到网址后面。网址按开头排好、不重叠，`url` 只往前走。
+        while url < urls && out[url].end <= i {
+            url += 1;
+        }
+        if url < urls && out[url].start <= i {
+            next = out[url].end;
+            continue;
+        }
         let relative = !matches!(b[i], b'/' | b'~');
         if b[i] == b'~' && b.get(i + 1) != Some(&b'/') {
             continue;
         }
         let before = text[..i].chars().next_back();
-        if !before.is_none_or(path_boundary)
-            || out[..urls].iter().any(|u| (u.start..u.end).contains(&i))
-        {
+        if !before.is_none_or(path_boundary) {
             continue;
         }
         let quote = before.filter(|q| matches!(q, '\'' | '"'));
