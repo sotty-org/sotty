@@ -42,6 +42,19 @@ struct ShortcutsState: Codable, Equatable {
 
 enum ShortcutFilter: String, CaseIterable { case all, customized, unassigned }
 
+/// 用户的一次录制手势持有一次焦点许可；LazyVStack 重建 view 不能重新消费。
+final class ShortcutFocusRequest: Equatable {
+  private(set) var consumed = false
+
+  func consume() -> Bool {
+    guard !consumed else { return false }
+    consumed = true
+    return true
+  }
+
+  static func == (lhs: ShortcutFocusRequest, rhs: ShortcutFocusRequest) -> Bool { lhs === rhs }
+}
+
 /// 候选只在 Swift 保留；revision 从用户开始编辑时捕获。
 struct ShortcutDraft: Identifiable, Equatable {
   var id = UUID()
@@ -52,7 +65,7 @@ struct ShortcutDraft: Identifiable, Equatable {
   var replacing: Int?
   var action = "shortcuts_set"
   var isCapturing = true
-  var focusRequest = UUID()
+  var focusRequest = ShortcutFocusRequest()
 }
 
 extension SettingsModel {
@@ -107,7 +120,7 @@ extension SettingsModel {
     guard var draft = shortcutDraft, draft.action == "shortcuts_set" else { return }
     draft.replacing = index
     draft.isCapturing = true
-    draft.focusRequest = UUID()
+    draft.focusRequest = ShortcutFocusRequest()
     shortcutDraft = draft
     shortcutCanReplace = false
     shortcutMessage = nil

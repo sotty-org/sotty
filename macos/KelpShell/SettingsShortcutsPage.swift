@@ -232,7 +232,7 @@ private struct ShortcutKeycapStyle: ButtonStyle {
 
 struct ShortcutRecorder: NSViewRepresentable {
   var prompt: String
-  var focusRequest: UUID
+  var focusRequest: ShortcutFocusRequest
   var record: (NSEvent) -> Void
   var cancel: () -> Void
 
@@ -255,7 +255,7 @@ final class ShortcutRecorderView: NSView {
   }
   var record: (NSEvent) -> Void = { _ in }
   var cancel: () -> Void = {}
-  private var focusRequest: UUID?
+  private var focusRequest: ShortcutFocusRequest?
   private var pendingFocus = false
   override var acceptsFirstResponder: Bool { true }
   override var intrinsicContentSize: NSSize { NSSize(width: 170, height: 28) }
@@ -267,7 +267,7 @@ final class ShortcutRecorderView: NSView {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-  func requestFocus(_ request: UUID) {
+  func requestFocus(_ request: ShortcutFocusRequest) {
     guard focusRequest != request else { return }
     focusRequest = request
     pendingFocus = true
@@ -282,6 +282,8 @@ final class ShortcutRecorderView: NSView {
   private func focusIfVisible() {
     guard pendingFocus, let window else { return }
     pendingFocus = false
+    guard focusRequest?.consume() == true else { return }
+    // 许可由候选持有，滚回重建录制框不重新聚焦；隐藏窗口同样消费但不聚焦。
     // 用户点行内组合才创建请求；隐藏窗口测试和缓存页不抢焦点。
     guard window.isVisible, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
     window.makeFirstResponder(self)

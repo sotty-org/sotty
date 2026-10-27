@@ -287,6 +287,31 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertNil(model.shortcutDraft)
   }
 
+  func testRecordingFocusPermissionSurvivesLazyViewRemount() throws {
+    model.editShortcut(command, replacing: 0)
+    let request = try XCTUnwrap(model.shortcutDraft?.focusRequest)
+    XCTAssertTrue(request.consume())
+    XCTAssertFalse(request.consume(), "a lazy remount must not regain a consumed focus permission")
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    for _ in 0..<2 {
+      let recorder = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 170, height: 28))
+      recorder.requestFocus(request)
+      window.contentView = recorder
+      XCTAssertFalse(window.firstResponder === recorder)
+      XCTAssertFalse(window.isVisible)
+      XCTAssertFalse(window.isKeyWindow)
+      window.contentView = nil
+    }
+    model.captureShortcut(at: 0)
+    let retry = try XCTUnwrap(model.shortcutDraft?.focusRequest)
+    XCTAssertNotEqual(request, retry)
+    XCTAssertTrue(retry.consume(), "only a new user gesture creates another focus permission")
+  }
+
   private func key(code: UInt16, flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false)
     -> NSEvent
   {
