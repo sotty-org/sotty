@@ -221,11 +221,10 @@ fn a_symlinked_path_asks_before_opening() {
     }
 }
 
-/// 只刷新了快照、还没画（查找、拖滚动条、拖 tab 时）：缓存里的链接位置是上一份快照的，不能按它到
-/// 新快照里取字。这里同一行先是一个认出来的 `.png` 路径，再被等长的 `.app` 路径盖掉。
-#[test]
+/// 只刷新了快照、还没画（查找、拖滚动条、拖 tab、全选时）：缓存里的链接位置是上一份快照的，不能按
+/// 它到新快照里取字。这里同一行先是一个认出来的 `.png` 路径，再被等长的 `.app` 路径盖掉。
 #[cfg(target_os = "macos")]
-fn a_snapshot_refreshed_without_drawing_finds_no_stale_link() {
+fn no_stale_link_after(refresh: fn(&mut crate::pane::Pane)) {
     let shown = format!("/tmp/{}.png", "a".repeat(26));
     let app = "/System/Applications/Calculator.app";
     assert_eq!(shown.len(), app.len());
@@ -240,7 +239,7 @@ fn a_snapshot_refreshed_without_drawing_finds_no_stale_link() {
         p.core()
             .lock()
             .advance(format!("\r{app}").as_bytes(), Instant::now());
-        p.refresh_snapshot();
+        refresh(p);
     }
     let at = cell_px(&h.app, 3, 0);
     assert_eq!(h.app.link_under(WIN, at), None);
@@ -252,6 +251,59 @@ fn a_snapshot_refreshed_without_drawing_finds_no_stale_link() {
     // 画过以后按新的字重认：`.app` 不在清单里
     h.app.frame(WIN);
     assert_eq!(h.app.link_under(WIN, at), None);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_snapshot_refreshed_without_drawing_finds_no_stale_link() {
+    no_stale_link_after(|p| {
+        p.refresh_snapshot();
+    });
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn select_all_leaves_no_stale_link() {
+    no_stale_link_after(crate::pane::Pane::select_all);
+}
+
+/// 指针没动、悬停的链接被输出盖掉：画完下一帧，悬停、下划线清掉，指针变回箭头，状态栏不再显示它。
+/// 认出来的和 OSC 8 的都一样。内容没变的帧什么也不改。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_hovered_link_overwritten_under_a_still_pointer_is_dropped() {
+    for script in [
+        "printf '%s' '/tmp/hover-shot.png'; exec sleep 30",
+        "printf '\\033]8;;https://example.com/x\\033\\\\osc8 link text\\033]8;;\\033\\\\'; exec sleep 30",
+    ] {
+        let clip = clipboard();
+        let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+        open_vt_tab(&mut h.app, script);
+        let link = wait_for_link(&mut h, 3);
+        let at = cell_px(&h.app, 3, 0);
+        h.app.pointer_moved(WIN, at);
+        let tab = h.app.active_tab(WIN).unwrap();
+        let pane = h.app.panes.focused_id(tab).unwrap();
+        let hovered = |app: &Session| app.panes.get(pane).unwrap().hovered_link.clone();
+        assert_eq!(hovered(&h.app), Some(link.clone()), "{script}");
+        shapes(&mut h.app);
+        h.app.frame(WIN);
+        assert_eq!(hovered(&h.app), Some(link.clone()), "{script}");
+        assert_eq!(shapes(&mut h.app), [], "{script}");
+
+        h.app
+            .panes
+            .get(pane)
+            .unwrap()
+            .core()
+            .lock()
+            .advance(format!("\r{}", " ".repeat(20)).as_bytes(), Instant::now());
+        h.app.frame(WIN);
+        assert_eq!(hovered(&h.app), None, "{script}");
+        assert_eq!(shapes(&mut h.app), [CursorShape::Default], "{script}");
+        let view = &h.app.panes.get(pane).unwrap().view;
+        assert_eq!(view.hovered_url(), None, "{script}");
+    }
 }
 
 /// 右键在认出来的路径上：最前面是 Open File、Copy Path。Copy Path 复制屏上的原文，Open File 打开

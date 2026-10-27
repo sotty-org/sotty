@@ -508,6 +508,7 @@ impl Session {
     pub fn frame(&mut self, win: WindowId) {
         if self.is_window(win) {
             self.render(win);
+            self.recheck_hover(win);
         }
     }
 

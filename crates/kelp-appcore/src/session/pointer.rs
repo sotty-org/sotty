@@ -521,6 +521,36 @@ impl Session {
         Some((g.id, self.panes.get(g.id)?.link_at(point)?))
     }
 
+    /// 画完一帧以后，这个窗口里有悬停着的链接，就按指针现在的位置重新查一次：指针没动、内容变了
+    /// （输出盖掉了、滚走了）时，下划线和状态栏不留着旧的链接。没有悬停的链接时不查，平常的帧
+    /// 不多锁内核。认出来的链接这时已经按这一帧的快照更新过。拖动时 [`Session::hover`] 不查
+    /// 链接，这里也不查。
+    pub(super) fn recheck_hover(&mut self, win: WindowId) {
+        let Some(ws) = self.windows.get(win) else {
+            return;
+        };
+        let (Some(pos), Some(w)) = (ws.pointer, &ws.view) else {
+            return;
+        };
+        if ws.split_drag.is_some() || ws.sidebar_drag.is_some() || ws.tab_drag.is_some() {
+            return;
+        }
+        let hovering = w
+            .split_layout
+            .panes
+            .iter()
+            .any(|&(id, _)| self.panes.get(id).is_some_and(|p| p.hovered_link.is_some()));
+        if !hovering {
+            return;
+        }
+        let link = if self.in_chrome(win, pos) {
+            None
+        } else {
+            self.link_under(win, pos)
+        };
+        self.set_hover(win, link);
+    }
+
     /// 悬停的链接记在它所在的 pane 上，别的 pane 的清掉（指针从一个 pane 挪到另一个，或者到了
     /// 别的窗口）。
     pub(super) fn set_hover(&mut self, win: WindowId, link: Option<(PaneId, HoveredLink)>) {
