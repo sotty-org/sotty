@@ -2414,4 +2414,36 @@ mod tests {
         assert_eq!(shift, 0);
         assert_eq!(active(&l), ["line", "line", "line", "line", "line", "", ""]);
     }
+
+    /// 250×110、4096 种样式轮着用、上限 4 MiB：scrollback 留下的行数不少于样式表按项数记账时的 655 行。
+    /// 换页时旧页留下 131 行当历史，样式表里已经是整页的样式（搬走的行不删样式）；样式表的账再按
+    /// 行数放大到整页、取 2 的幂，就记成实际的两倍，只留 524 行。
+    #[test]
+    fn many_styles_keep_as_many_rows() {
+        if small_pages() {
+            return;
+        }
+        let mut l = PageList::new(250, 110, 4 << 20);
+        let mut fewest = usize::MAX;
+        for i in 0..3000usize {
+            let y = l.active_base() + 109;
+            for x in 0..80 {
+                let k = (i * 80 + x) % 4096;
+                let style = super::super::Style {
+                    fg: kelp_core::Color::indexed((k % 256) as u8),
+                    bg: kelp_core::Color::indexed((k / 256) as u8),
+                    ..Default::default()
+                };
+                let id = l.tail_mut().intern_style(&style);
+                l.tail_mut()
+                    .row_mut(y)
+                    .set(x, Cell::new('y', Wide::Narrow, id));
+            }
+            l.push_row();
+            if i >= 2700 {
+                fewest = fewest.min(l.history());
+            }
+        }
+        assert!(fewest >= 655, "留下 {fewest} 行，少于 655 行");
+    }
 }

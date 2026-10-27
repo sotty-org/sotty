@@ -141,16 +141,16 @@ impl StyleTable {
     }
 
     /// 内存缩到不超过 [`StyleTable::accounted_bytes`] 记的账，见 `Page::settle`。
-    pub(crate) fn settle(&mut self, room: super::Room) {
-        let room = room.of(self.styles.len());
+    pub(crate) fn settle(&mut self) {
+        let room = super::style_room(self.styles.len());
         self.styles.shrink_to(vec_room(room));
         self.index.shrink_to(room);
     }
 
-    /// scrollback 字节上限用的账：只看登记的样式个数，按 [`super::Room`] 留的 Vec 和哈希表算。`settle`
-    /// 以后实际占用不比它多。
-    pub(crate) fn accounted_bytes(&self, room: super::Room) -> usize {
-        let room = room.of(self.styles.len());
+    /// scrollback 字节上限用的账：只看登记的样式个数，按 [`super::style_room`] 留的 Vec 和哈希表算。
+    /// `settle` 以后实际占用不比它多。
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        let room = super::style_room(self.styles.len());
         vec_room(room) * size_of::<Style>() + super::table_bytes_for::<Style, u16>(room)
     }
 }

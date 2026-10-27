@@ -232,13 +232,13 @@ impl Page {
     }
 
     /// scrollback 字节上限记的账。格子数组按实际在用的页算（`PageBuf::used_bytes`，按页取整）：上限对的是
-    /// 真实的 footprint，不会因为取整悄悄超出去。样式表和旁表只看项数，按 `Room` 留的表算：同样的
-    /// 内容不管页是新的还是从 pool 拿的，记的账一样。
+    /// 真实的 footprint，不会因为取整悄悄超出去。样式表和旁表只看项数，按 `style_room`、`Room` 留的
+    /// 表算：同样的内容不管页是新的还是从 pool 拿的，记的账一样。
     pub(crate) fn bytes(&self) -> usize {
         self.cells.used_bytes()
             + self.rows.capacity() * size_of::<Row>()
             + self.free.capacity() * size_of::<u32>()
-            + self.styles.accounted_bytes(self.room())
+            + self.styles.accounted_bytes()
             + self.side.accounted_bytes(self.room())
     }
 
@@ -252,7 +252,7 @@ impl Page {
     /// 页进 scrollback 时调：样式表和旁表多出 `bytes` 记的账的内存缩掉，返回 `bytes`。页从 pool 拿来时表
     /// 留着上次的容量，可能比这页的内容要的大；不缩的话实际占用会比账多。
     pub(crate) fn settle(&mut self) -> usize {
-        self.styles.settle(self.room());
+        self.styles.settle();
         self.side.settle(self.room());
         self.bytes()
     }
@@ -1043,7 +1043,7 @@ mod tests {
         assert_eq!(p.capacity_bytes()[0], used + rows);
         assert_eq!(
             p.bytes(),
-            used + rows + p.styles.accounted_bytes(p.room()) + p.side.accounted_bytes(p.room())
+            used + rows + p.styles.accounted_bytes() + p.side.accounted_bytes(p.room())
         );
     }
 
