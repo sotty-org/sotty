@@ -179,8 +179,90 @@ fn the_watched_pane_sends_no_term_notice() {
     assert_eq!(sent, [one.tab]);
 }
 
-/// 同一批里这个 tab 发了 agent 通知：这个 tab 里别的 pane 的终端通知也不发，agent 通知照发；之后
-/// 10 秒内发 agent 通知的那个 pane 的终端通知也不发，同 tab 别的 pane 的照发（10 秒按 pane 算）。
+/// OSC 99 只给了 body：按协议把它当程序给的标题（副标题是 tab 标题，标题截到 120 个字符），正文
+/// 空着。OSC 99 给了标题的、OSC 9 只有正文的照旧。
+#[test]
+#[cfg(target_os = "macos")]
+fn an_osc_99_body_alone_is_the_title() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.set_app_active(false);
+    let tabs: Vec<_> = (0..3)
+        .map(|_| open_fake_tab(&mut app, "exec sleep 30", None))
+        .collect();
+    term_notices(&mut app);
+    let osc99 = |title: Option<&str>, body: &str| TermEvent::Notify {
+        title: title.map(Into::into),
+        body: body.into(),
+        source: kelp_core::NotifySource::Osc99,
+        silent: false,
+    };
+    let long = "a".repeat(200);
+    let events = [
+        osc99(None, &long),
+        osc99(Some("Tests"), "All passed"),
+        osc_notice(None, "Build finished", false),
+    ];
+    for (tab, event) in tabs.iter().zip(events) {
+        app.main_message(MainMsg::CoreEvents(tab.pane, vec![event]));
+    }
+    let titles: Vec<_> = tabs.iter().map(|t| app.tab_title(t.tab)).collect();
+    assert_eq!(
+        term_notices(&mut app),
+        [
+            (
+                WIN,
+                tabs[0].tab,
+                format!("{}…", "a".repeat(120)),
+                titles[0].clone(),
+                String::new(),
+                false
+            ),
+            (
+                WIN,
+                tabs[1].tab,
+                "Tests".into(),
+                titles[1].clone(),
+                "All passed".into(),
+                false
+            ),
+            (
+                WIN,
+                tabs[2].tab,
+                titles[2].clone(),
+                String::new(),
+                "Build finished".into(),
+                false
+            ),
+        ]
+    );
+}
+
+/// pane 关了以后，它排着的通知不发，也不占全 app 的连发名额：后面几个 tab 的照样全发。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_closed_pane_spends_no_notice_token() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.set_app_active(false);
+    let tabs: Vec<_> = (0..=crate::term_notice::BURST)
+        .map(|_| open_fake_tab(&mut app, "exec sleep 30", None))
+        .collect();
+    term_notices(&mut app);
+    for tab in &tabs {
+        app.main_message(MainMsg::CoreEvents(
+            tab.pane,
+            vec![osc_notice(None, "done", false)],
+        ));
+    }
+    app.close_tab(tabs[0].tab);
+    let sent: Vec<_> = term_notices(&mut app).into_iter().map(|n| n.1).collect();
+    let open: Vec<_> = tabs[1..].iter().map(|t| t.tab).collect();
+    assert_eq!(sent, open);
+}
+
+/// 同一批里这个 tab 发了 agent 通知：这个 tab 里别的 pane 的终端通知也不发，agent 通知照发。用户
+/// 还没看过这个 tab，之后它的终端通知也都不发；别的 tab 的照发。
 #[test]
 #[cfg(target_os = "macos")]
 fn an_agent_notice_wins_over_a_terminal_one() {
@@ -191,7 +273,7 @@ fn an_agent_notice_wins_over_a_terminal_one() {
     app.set_app_active(false);
     let one = open_fake_tab(&mut app, "exec sleep 30", None);
     let side = split_fake(&mut app, one.tab, "exec sleep 30");
-    open_fake_tab(&mut app, "exec sleep 30", None);
+    let two = open_fake_tab(&mut app, "exec sleep 30", None);
     super::render::agent_notices(&mut app);
     report(&mut app, one.pane, AgentState::Done);
     app.main_message(MainMsg::CoreEvents(
@@ -208,19 +290,43 @@ fn an_agent_notice_wins_over_a_terminal_one() {
     });
     assert_eq!(agent, [(one.tab, Notice::Done)]);
     assert_eq!(term, 0);
-    app.main_message(MainMsg::CoreEvents(
-        one.pane,
-        vec![osc_notice(None, "again", false)],
-    ));
-    assert_eq!(
-        term_notices(&mut app),
-        [],
-        "within 10 s of the agent notice"
-    );
-    app.main_message(MainMsg::CoreEvents(
-        side.pane,
-        vec![osc_notice(None, "again", false)],
-    ));
+    for pane in [one.pane, side.pane, two.pane] {
+        app.main_message(MainMsg::CoreEvents(
+            pane,
+            vec![osc_notice(None, "again", false)],
+        ));
+    }
     let sent: Vec<_> = term_notices(&mut app).into_iter().map(|n| n.1).collect();
-    assert_eq!(sent, [one.tab], "the other pane of the tab");
+    assert_eq!(sent, [two.tab], "the agent notice is unseen");
+}
+
+/// 用户看过发了 agent 通知的 tab 以后，那个 tab 的终端通知又可以发；发 agent 通知的 pane 自己还要
+/// 等满 10 秒（按 pane 算）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_seen_agent_notice_lets_its_tab_notify_again() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let one = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let side = split_fake(&mut h.app, one.tab, "exec sleep 30");
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.focus_changed(WIN, true);
+    h.app.set_app_active(false);
+    super::render::agent_notices(&mut h.app);
+    report(&mut h.app, one.pane, AgentState::Done);
+    assert_eq!(super::render::agent_notices(&mut h.app).len(), 1);
+    // 看一眼再切走。
+    h.app.perform(WIN, Action::SelectTab(0));
+    term_notices(&mut h.app);
+    h.app.perform(WIN, Action::SelectTab(1));
+    term_notices(&mut h.app);
+    for pane in [one.pane, side.pane] {
+        h.app.main_message(MainMsg::CoreEvents(
+            pane,
+            vec![osc_notice(None, "again", false)],
+        ));
+    }
+    let sent: Vec<_> = term_notices(&mut h.app).into_iter().map(|n| n.1).collect();
+    assert_eq!(sent, [one.tab], "only the other pane, within 10 s");
 }

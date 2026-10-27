@@ -274,7 +274,7 @@ impl Session {
         if notices.iter().any(|&(_, n)| n == Notice::Blocked) {
             self.effects.push_app(AppEffect::RequestAttention);
         }
-        self.send_term_notices(&panes, &owners, &notified, now);
+        self.send_term_notices(&panes, &owners, now);
     }
 
     /// 程序要发的系统通知（OSC 9、777、99）：清理好排着，等 [`Session::sync_attention`] 判断。
@@ -297,13 +297,12 @@ impl Session {
     }
 
     /// 排着的终端通知交给 [`crate::term_notice`] 判断，要发的变成 TERM_NOTIFY。`panes`、`owners`
-    /// 同 [`Session::sync_attention`]；`notified` 是这一批发了 agent 通知的 tab。
+    /// 同 [`Session::sync_attention`]。
     #[cfg(target_os = "macos")]
     fn send_term_notices(
         &mut self,
         panes: &[crate::attention::TabView<PaneId>],
         owners: &[(WindowId, TabId)],
-        notified: &[TabId],
         now: Instant,
     ) {
         let pending = std::mem::take(&mut self.pending_term_notices);
@@ -314,11 +313,19 @@ impl Session {
             let i = panes.iter().position(|p| p.tab == pane)?;
             Some((panes[i].visible, owners[i]))
         };
+        // 这个 tab 有用户还没看到的 agent 通知（包括这一批刚发的）：两种通知共用一条横幅，终端
+        // 通知会把它替换掉，不发（用户 10-27 定，term-notify.md §4.2）。
+        let unseen: Vec<TabId> = panes
+            .iter()
+            .zip(owners)
+            .filter(|(p, _)| self.attention.unseen_notice(p.tab))
+            .map(|(_, &(_, tab))| tab)
+            .collect();
         // pane 已经关了（不在任何窗口里）的也丢掉。
         let send = self
             .term_notices
             .select(pending, self.app_active, now, |pane| {
-                owner(pane).is_none_or(|(visible, (_, tab))| visible || notified.contains(&tab))
+                owner(pane).is_none_or(|(visible, (_, tab))| visible || unseen.contains(&tab))
             });
         for n in send {
             let Some((_, (win, tab))) = owner(n.pane) else {
