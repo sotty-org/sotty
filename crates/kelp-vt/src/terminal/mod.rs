@@ -1016,6 +1016,15 @@ impl TerminalCore for Terminal {
         st.events.push(TermEvent::Damage);
     }
 
+    fn grid_size(&self) -> Option<GridSize> {
+        Some(GridSize {
+            cols: self.st.cols,
+            rows: self.st.rows,
+            cell_width_px: self.st.cell_px.0,
+            cell_height_px: self.st.cell_px.1,
+        })
+    }
+
     fn read_view(&self, request: ViewRequest, out: &mut RenderSnapshot) -> Option<ViewRead> {
         Some(Terminal::read_view(self, request, out))
     }

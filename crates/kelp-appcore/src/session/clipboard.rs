@@ -110,7 +110,7 @@ impl Session {
         }
         self.panes
             .get(pane)
-            .is_some_and(|pane| pane.exited.is_none() && pane.control_label().is_none())
+            .is_some_and(|pane| pane.exited.is_none() && pane.control.local)
     }
 
     /// 剪贴板里只有图片：在读图线程上读出来（只有 TIFF 时转成 PNG）、存成临时文件，存好了
@@ -390,11 +390,7 @@ impl Session {
 
     /// 粘贴进 `pane_id`（不一定是活动的 pane：后台读完的图片回到发起时的 pane）。
     pub(super) fn paste_text_into(&mut self, pane_id: PaneId, text: String) {
-        if self
-            .panes
-            .get(pane_id)
-            .is_none_or(|p| p.control_label().is_some())
-        {
+        if self.panes.get(pane_id).is_none_or(|p| !p.control.local) {
             return;
         }
         let Some(tab) = self.panes.tab_of(pane_id) else {

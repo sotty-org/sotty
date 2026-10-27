@@ -341,7 +341,7 @@ impl Session {
                 let Some(pane) = self.panes.get_mut(id) else {
                     continue;
                 };
-                if pane.control_label().is_some() {
+                if !pane.control.local {
                     continue;
                 }
                 pane.view.set_focused(Some(id) == focused);
@@ -355,11 +355,11 @@ impl Session {
                     .panes
                     .iter()
                     .filter_map(|&(id, _)| self.panes.get(id))
-                    .filter(|pane| pane.control_label().is_none()),
+                    .filter(|pane| pane.control.local),
             );
             let pane = focused
                 .and_then(|id| self.panes.get(id))
-                .filter(|p| p.control_label().is_none());
+                .filter(|p| p.control.local);
             ws.view_text.show(focused.zip(pane));
             // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
             let scrollbar = pane.and_then(|pane| {

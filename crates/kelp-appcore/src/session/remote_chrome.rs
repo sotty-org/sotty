@@ -6,25 +6,19 @@ impl Session {
         let w = self.windows.view(win)?;
         let at = Self::logical(w, pos);
         let tree = self.panes.tree(self.active_tab(win)?)?;
-        if !self
-            .panes
-            .values()
-            .any(|pane| pane.control_label().is_some())
-        {
+        if !self.panes.values().any(|pane| !pane.control.local) {
             return None;
         }
         let mut layout = crate::pane_tree::Layout::default();
         tree.layout(&layout_params(w), &mut layout);
         layout.panes.iter().find_map(|&(id, rect)| {
             let pane = self.panes.get(id)?;
-            (pane.control_label().is_some() && crate::remote_chrome::contains(rect, at)).then(
-                || {
-                    (
-                        id,
-                        crate::remote_chrome::contains(crate::remote_chrome::button(rect), at),
-                    )
-                },
-            )
+            (!pane.control.local && crate::remote_chrome::contains(rect, at)).then(|| {
+                (
+                    id,
+                    crate::remote_chrome::contains(crate::remote_chrome::button(rect), at),
+                )
+            })
         })
     }
 

@@ -267,6 +267,11 @@ pub trait TerminalCore: Send {
     fn resize(&mut self, size: GridSize);
     /// 把变化写进快照，规则见 `snapshot` 模块的文档。
     fn snapshot(&mut self, snap: &mut RenderSnapshot);
+    /// 已生效的内核尺寸。支持远程视图的后端应实现，排队 resize 不能冒充已生效。
+    fn grid_size(&self) -> Option<GridSize> {
+        None
+    }
+
     /// 独立只读视图，不消费桌面的增量状态。不支持此能力的后端返回 None，输出不变。
     fn read_view(&self, _request: ViewRequest, _out: &mut RenderSnapshot) -> Option<ViewRead> {
         None
