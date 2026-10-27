@@ -2743,6 +2743,15 @@ mod tests {
             ..model.clone()
         };
         assert_eq!(lines(&first, &l), [1, 2]);
+        // 第 0 个的右边正好落在整排 tab 的左边上：线会落在露出区的第一列，不画。
+        let mut scrolled = l.clone();
+        let t0 = scrolled.tabs[0].tab;
+        scrolled.area.x = t0.x + t0.w;
+        assert_eq!(
+            lines(&model, &scrolled),
+            [] as [usize; 0],
+            "edge on the area"
+        );
 
         let torn = TabBarModel {
             hidden: Some(1),

@@ -3,7 +3,7 @@
 //!
 //! 按顺序检查，碰到一条就丢掉：
 //! 1. 标题和正文都是空的；
-//! 2. 用户正看着这个 pane，或者同一批里这个 pane 所在的 tab 已经发了 agent 通知（调用方判断）；
+//! 2. 用户正看着这个 pane，或者这个 pane 所在的 tab 有用户还没看到的 agent 通知（调用方判断）；
 //! 3. Kelp 在前台：pane 在别的 tab 也不发（用户 10-26 定）；
 //! 4. 这个 pane 在 [`AGENT_QUIET`] 内发过 agent 通知：agent 报了 done 又用 OSC 9 报一遍时只留一条；
 //! 5. 限频：同一个 pane 两条之间至少隔 [`PANE_GAP`]；同一个 pane 标题和正文都一样的
@@ -84,8 +84,8 @@ impl<K: Copy + Eq + Hash> TermNotices<K> {
         self.agent.insert(pane, now);
     }
 
-    /// 从 `pending` 里挑出要发的，按原来的顺序。`skip(pane)`：用户正看着它，或者同一批里它所在的
-    /// tab 已经发了 agent 通知。`app_active`：Kelp 在前台。
+    /// 从 `pending` 里挑出要发的，按原来的顺序。`skip(pane)`：用户正看着它，或者它所在的 tab 有
+    /// 用户还没看到的 agent 通知。`app_active`：Kelp 在前台。
     pub fn select(
         &mut self,
         pending: Vec<Notice<K>>,

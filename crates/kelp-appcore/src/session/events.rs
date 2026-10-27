@@ -258,7 +258,6 @@ impl Session {
             // 扩展选区、或者自动滚动一直重画。拖到一半的 tab 回到原位。
             self.end_mouse_gesture(win, self.active_pane_id(win));
             self.cancel_tab_drag(win);
-            self.sync_thumbnail();
             self.end_sidebar_drag(win, false);
             let held = self
                 .windows

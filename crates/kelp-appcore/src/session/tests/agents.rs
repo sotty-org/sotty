@@ -261,8 +261,8 @@ fn a_closed_pane_spends_no_notice_token() {
     assert_eq!(sent, open);
 }
 
-/// 同一批里这个 tab 发了 agent 通知：这个 tab 里别的 pane 的终端通知也不发，agent 通知照发；之后
-/// 10 秒内发 agent 通知的那个 pane 的终端通知也不发，同 tab 别的 pane 的照发（10 秒按 pane 算）。
+/// 同一批里这个 tab 发了 agent 通知：这个 tab 里别的 pane 的终端通知也不发，agent 通知照发。用户
+/// 还没看过这个 tab，之后它的终端通知也都不发；别的 tab 的照发。
 #[test]
 #[cfg(target_os = "macos")]
 fn an_agent_notice_wins_over_a_terminal_one() {
@@ -273,7 +273,7 @@ fn an_agent_notice_wins_over_a_terminal_one() {
     app.set_app_active(false);
     let one = open_fake_tab(&mut app, "exec sleep 30", None);
     let side = split_fake(&mut app, one.tab, "exec sleep 30");
-    open_fake_tab(&mut app, "exec sleep 30", None);
+    let two = open_fake_tab(&mut app, "exec sleep 30", None);
     super::render::agent_notices(&mut app);
     report(&mut app, one.pane, AgentState::Done);
     app.main_message(MainMsg::CoreEvents(
@@ -290,19 +290,43 @@ fn an_agent_notice_wins_over_a_terminal_one() {
     });
     assert_eq!(agent, [(one.tab, Notice::Done)]);
     assert_eq!(term, 0);
-    app.main_message(MainMsg::CoreEvents(
-        one.pane,
-        vec![osc_notice(None, "again", false)],
-    ));
-    assert_eq!(
-        term_notices(&mut app),
-        [],
-        "within 10 s of the agent notice"
-    );
-    app.main_message(MainMsg::CoreEvents(
-        side.pane,
-        vec![osc_notice(None, "again", false)],
-    ));
+    for pane in [one.pane, side.pane, two.pane] {
+        app.main_message(MainMsg::CoreEvents(
+            pane,
+            vec![osc_notice(None, "again", false)],
+        ));
+    }
     let sent: Vec<_> = term_notices(&mut app).into_iter().map(|n| n.1).collect();
-    assert_eq!(sent, [one.tab], "the other pane of the tab");
+    assert_eq!(sent, [two.tab], "the agent notice is unseen");
+}
+
+/// 用户看过发了 agent 通知的 tab 以后，那个 tab 的终端通知又可以发；发 agent 通知的 pane 自己还要
+/// 等满 10 秒（按 pane 算）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_seen_agent_notice_lets_its_tab_notify_again() {
+    use kelp_agents::AgentState;
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    let one = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let side = split_fake(&mut h.app, one.tab, "exec sleep 30");
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.focus_changed(WIN, true);
+    h.app.set_app_active(false);
+    super::render::agent_notices(&mut h.app);
+    report(&mut h.app, one.pane, AgentState::Done);
+    assert_eq!(super::render::agent_notices(&mut h.app).len(), 1);
+    // 看一眼再切走。
+    h.app.perform(WIN, Action::SelectTab(0));
+    term_notices(&mut h.app);
+    h.app.perform(WIN, Action::SelectTab(1));
+    term_notices(&mut h.app);
+    for pane in [one.pane, side.pane] {
+        h.app.main_message(MainMsg::CoreEvents(
+            pane,
+            vec![osc_notice(None, "again", false)],
+        ));
+    }
+    let sent: Vec<_> = term_notices(&mut h.app).into_iter().map(|n| n.1).collect();
+    assert_eq!(sent, [one.tab], "only the other pane, within 10 s");
 }
