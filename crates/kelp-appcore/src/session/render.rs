@@ -255,7 +255,7 @@ impl Session {
         // 所在的 pane 里，不一定是焦点 pane。
         let hovered = w.split_layout.panes.iter().find_map(|&(id, rect)| {
             let link = self.panes.get(id)?.hovered_link.as_ref()?;
-            Some((display_uri(&link.uri, 300), rect))
+            Some((display_uri(link.target(), 300), rect))
         });
         let status_rect = hovered.as_ref().map_or(grid_rect, |&(_, rect)| rect);
         let status = (

@@ -38,6 +38,16 @@ impl PaneView {
         self.hovered_url = id;
     }
 
+    /// 最近一次 [`PaneView::set_url_spans`] 给的那份。
+    pub fn url_spans(&self) -> &[UrlSpan] {
+        &self.url_spans
+    }
+
+    /// 最近一次 [`PaneView::set_hovered_url`] 给的 id。
+    pub fn hovered_url(&self) -> Option<u32> {
+        self.hovered_url
+    }
+
     /// `update` 里、吸收完滚动以后调：把 app 新给的一份分到各行，和上次画的不一样的行标脏；悬停变了
     /// 的话，新旧两个 id 所在的行标脏
     pub(super) fn absorb_links(&mut self) {

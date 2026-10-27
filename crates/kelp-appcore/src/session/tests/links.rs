@@ -1,0 +1,320 @@
+//! 认出来的网址和路径接到悬停、⌘点击、右键菜单和打开上（`docs/design/url-detect.md` §6）。打开
+//! 不真的调 `open`：测试构建里 `launch_path` 只记下路径。
+
+use std::path::Path;
+
+use super::events::open_vt_tab;
+use super::*;
+use crate::pane::HoveredLink;
+use crate::url_detect::{DetectedLink, LinkKind};
+
+fn launched() -> Vec<PathBuf> {
+    LAUNCHED_PATHS.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
+/// 活动 pane 第 `row` 行第 `col` 列那格的中心（物理像素）。
+#[cfg(target_os = "macos")]
+fn cell_px(app: &Session, col: u16, row: u16) -> (f64, f64) {
+    let tab = app.active_tab(WIN).unwrap();
+    let g = app
+        .pane_geom(WIN, app.panes.focused_id(tab).unwrap())
+        .unwrap();
+    (
+        f64::from(g.origin.0) + (f64::from(col) + 0.5) * f64::from(g.cell.0),
+        f64::from(g.origin.1) + (f64::from(row) + 0.5) * f64::from(g.cell.1),
+    )
+}
+
+/// 一直画，直到第 0 行第 `col` 列认出了链接（认链接是在画的时候）。
+#[cfg(target_os = "macos")]
+fn wait_for_link(h: &mut Offscreen, col: u16) -> HoveredLink {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.app.frame(WIN);
+        let at = cell_px(&h.app, col, 0);
+        if let Some((_, link)) = h.app.link_under(WIN, at) {
+            return link;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for a link");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn detected(kind: LinkKind, target: &str) -> DetectedLink {
+    DetectedLink {
+        id: 1,
+        kind,
+        target: target.into(),
+    }
+}
+
+#[test]
+fn detected_links_open_as_files_or_links() {
+    let home = Path::new("/Users/someone");
+    let open = |kind, target| detected_open(&detected(kind, target), Some(home));
+    assert_eq!(
+        open(LinkKind::Path, "~/shots/a\\ b.png"),
+        DetectedOpen::Path("/Users/someone/shots/a b.png".into())
+    );
+    assert_eq!(
+        open(LinkKind::Path, "/tmp/a.png"),
+        DetectedOpen::Path("/tmp/a.png".into())
+    );
+    // 不知道 home 在哪：`~/` 的不开，绝对路径照开。
+    assert_eq!(
+        detected_open(&detected(LinkKind::Path, "~/a.png"), None),
+        DetectedOpen::Refuse
+    );
+    assert_eq!(
+        detected_open(&detected(LinkKind::Path, "/tmp/a.png"), None),
+        DetectedOpen::Path("/tmp/a.png".into())
+    );
+    // 本机的 `file://`，扩展名在清单里：当路径，百分号解开。
+    assert_eq!(
+        open(LinkKind::Url, "file:///tmp/a%20b.PNG"),
+        DetectedOpen::Path("/tmp/a b.PNG".into())
+    );
+    assert_eq!(
+        open(LinkKind::Url, "FILE://localhost/tmp/a.pdf"),
+        DetectedOpen::Path("/tmp/a.pdf".into())
+    );
+    // 别的主机、解开以后有 NUL、扩展名不在清单里：照旧交给 link_action（拒绝，或在 Finder 里显示）。
+    assert_eq!(
+        open(LinkKind::Url, "file://evil.example/tmp/a.png"),
+        DetectedOpen::Link
+    );
+    assert_eq!(
+        open(LinkKind::Url, "file:///tmp/a%00.png"),
+        DetectedOpen::Link
+    );
+    assert_eq!(
+        open(LinkKind::Url, "file:///tmp/run.command"),
+        DetectedOpen::Link
+    );
+    assert_eq!(
+        open(LinkKind::Url, "https://example.com/a.png"),
+        DetectedOpen::Link
+    );
+    // 只有 file: 才当本机文件，http 的 localhost 也是网址
+    assert_eq!(
+        open(LinkKind::Url, "https://localhost/a.png"),
+        DetectedOpen::Link
+    );
+}
+
+/// 悬停：认出来的路径记在 pane 上，状态栏显示它；⌘点击是普通文件就直接打开。
+#[test]
+#[cfg(target_os = "macos")]
+fn hovering_and_command_clicking_a_detected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("shot.png");
+    std::fs::write(&file, b"").unwrap();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!("printf '%s\\n' '{}'; exec sleep 30", file.display()),
+    );
+    let link = wait_for_link(&mut h, 3);
+    assert!(link.is_path(), "{link:?}");
+    assert_eq!(link.target(), file.to_str().unwrap());
+
+    let at = cell_px(&h.app, 3, 0);
+    h.app.pointer_moved(WIN, at);
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    assert_eq!(
+        h.app.panes.get(pane).unwrap().hovered_link.as_ref(),
+        Some(&link)
+    );
+    assert_eq!(shapes(&mut h.app), [CursorShape::Pointer]);
+    // 认出来的那份交给了渲染端，悬停的画下划线
+    let view = &h.app.panes.get(pane).unwrap().view;
+    let HoveredLink::Detected(d) = &link else {
+        unreachable!()
+    };
+    assert_eq!(view.hovered_url(), Some(d.id));
+    assert!(
+        view.url_spans().iter().any(|s| s.id == d.id && s.row == 0),
+        "{:?}",
+        view.url_spans()
+    );
+    // 移开：下划线清掉
+    h.app.pointer_moved(WIN, cell_px(&h.app, 0, 3));
+    assert_eq!(h.app.panes.get(pane).unwrap().view.hovered_url(), None);
+    h.app.pointer_moved(WIN, at);
+
+    launched();
+    h.app.set_modifiers(kelp_core::Modifiers::SUPER);
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+    assert_eq!(launched(), std::slice::from_ref(&file));
+    assert_eq!(confirms(&mut h.app), []);
+}
+
+/// 符号链接：先问，连点两次只有一个问题；确认了才打开，取消不开。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_symlinked_path_asks_before_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let link_path = dir.path().join("shot.png");
+    // 指向一个不存在的文件：万一真的交给了 open，也只是打不开。
+    std::os::unix::fs::symlink(dir.path().join("missing.command"), &link_path).unwrap();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(&mut h.app, "exec sleep 30");
+    launched();
+    let link = HoveredLink::Detected(detected(LinkKind::Path, link_path.to_str().unwrap()));
+    h.app.open_hovered(WIN, &link);
+    h.app.open_hovered(WIN, &link);
+    let asked = confirms(&mut h.app);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let (id, title, body) = &asked[0];
+    assert_eq!(title, "Open this symbolic link?");
+    assert!(body.contains("missing.command"), "{body}");
+    assert!(launched().is_empty());
+    h.app.main_message(MainMsg::DialogResult {
+        id: *id,
+        answer: Answer::Confirm,
+    });
+    assert_eq!(launched(), std::slice::from_ref(&link_path));
+
+    h.app.open_hovered(WIN, &link);
+    let asked = confirms(&mut h.app);
+    h.app.main_message(MainMsg::DialogResult {
+        id: asked[0].0,
+        answer: Answer::Cancel,
+    });
+    assert!(launched().is_empty());
+
+    // 文件不存在：什么也不做
+    let gone = HoveredLink::Detected(detected(
+        LinkKind::Path,
+        dir.path().join("gone.png").to_str().unwrap(),
+    ));
+    h.app.open_hovered(WIN, &gone);
+    assert_eq!((launched(), confirms(&mut h.app)), (vec![], vec![]));
+}
+
+/// 右键在认出来的路径上：最前面是 Open File、Copy Path。Copy Path 复制屏上的原文，Open File 打开
+/// 还原了 `\ ` 的路径。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_grid_menu_on_a_detected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a b.png");
+    std::fs::write(&file, b"").unwrap();
+    let shown = format!("{}/a\\ b.png", dir.path().display());
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!("printf '%s\\n' '{shown}'; exec sleep 30"),
+    );
+    wait_for_link(&mut h, 2);
+    drain(&mut h.app, |_| {});
+    let at = cell_px(&h.app, 2, 0);
+    assert!(h.app.grid_context_menu(WIN, at, false));
+    let mut titles = Vec::new();
+    drain(&mut h.app, |effect| {
+        if let Effect::Window(_, WindowEffect::PopupMenu { items, .. }) = effect {
+            titles = items
+                .iter()
+                .filter_map(|i| match i {
+                    crate::spec::MenuItemSpec::Command { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
+    });
+    assert_eq!(titles[..2], ["Open File", "Copy Path"]);
+    h.app.context_command(context_menu::id(Item::CopyPath));
+    assert_eq!(clip.borrow().text.as_deref(), Some(shown.as_str()));
+
+    launched();
+    assert!(h.app.grid_context_menu(WIN, at, false));
+    drain(&mut h.app, |_| {});
+    h.app.context_command(context_menu::id(Item::OpenFile));
+    assert_eq!(launched(), std::slice::from_ref(&file));
+}
+
+/// 回看历史，视口最后一行是折开的路径的第一行，扩展名在视口下面：照样认出来，打开用完整的路径。
+/// 视口下面的行是取快照时一起拷的（`Pane::refresh_snapshot`）。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_path_cut_by_the_bottom_edge_opens_in_full() {
+    let path = format!("/private/tmp/{}/shot.png", "d".repeat(200));
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!(
+            "i=0; while [ $i -lt 60 ]; do echo l$i; i=$((i+1)); done; \
+             printf '%s\\n' '{path}'; printf 'a\\nb\\nc\\n'; exec sleep 30"
+        ),
+    );
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    // 网格和窗口里的一样大，指针按格子算的位置才对得上
+    let grid = h.app.pane_geom(WIN, pane).unwrap().grid;
+    h.app.panes.get_mut(pane).unwrap().resize(grid);
+    // 等到整段都画出来：底部的状态下路径整个在屏上
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        h.app.frame(WIN);
+        let snap = h.app.panes.get(pane).unwrap().snapshot();
+        let text: Vec<String> = snap
+            .rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect())
+            .collect();
+        if text.iter().any(|t| t.starts_with('c')) {
+            break text.iter().position(|t| t.starts_with("/private")).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the output"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let rows = h.app.panes.get(pane).unwrap().snapshot().rows.len();
+    let below = (rows - 1 - first) as i32;
+    h.app
+        .panes
+        .get(pane)
+        .unwrap()
+        .core()
+        .lock()
+        .scroll_viewport(ViewportScroll::Lines(below));
+    h.app.frame(WIN);
+    let at = cell_px(&h.app, 3, (rows - 1) as u16);
+    let (_, link) = h.app.link_under(WIN, at).expect("the cut path is found");
+    assert_eq!(link.target(), path);
+}
+
+/// 只给 `open` 绝对路径：相对的（`HOME` 是相对路径时展开出来的）不开。
+#[test]
+fn only_absolute_paths_are_launched() {
+    launched();
+    launch_path(Path::new("shots/a.png"));
+    assert!(launched().is_empty());
+    launch_path(Path::new("/tmp/a.png"));
+    assert_eq!(launched(), [PathBuf::from("/tmp/a.png")]);
+}
+
+/// OSC 7 报的主机不是本机（ssh 里）：输出里的路径是远端机器上的，不认；网址照认。
+#[test]
+#[cfg(target_os = "macos")]
+fn remote_sessions_detect_urls_but_not_paths() {
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        "printf '\\033]7;file://elsewhere.example/tmp\\007'; \
+         printf '%s\\n' 'https://example.com/a' '/tmp/remote.png'; exec sleep 30",
+    );
+    let link = wait_for_link(&mut h, 3);
+    assert_eq!(link.target(), "https://example.com/a");
+    h.app.frame(WIN);
+    assert_eq!(h.app.link_under(WIN, cell_px(&h.app, 3, 1)), None);
+}

@@ -80,9 +80,9 @@
 TCC（权限）：
 
 - 识别和染色只看文字和扩展名，不 stat、不打开、不列目录。所以 Kelp 不会因为屏上有一个 `~/Documents/…` 的路径，就弹"想访问文稿"的权限框。
-- ⌘点击时，`~/` 换成 `$HOME`，然后直接执行 `open <路径>`（`std::process::Command`，和 `launch_link` 一样），不在 Kelp 里先检查文件在不在。文件不存在时，`open` 自己报错退出，Kelp 只记日志。
+- ⌘点击时，`~/` 换成 `$HOME`，`\ ` 换回空格，先 `lstat` 一次（§8 P4）：是符号链接就弹确认框，问过再开；文件不存在只记日志，什么也不开；别的情况直接执行 `open <路径>`（`std::process::Command`，和 `launch_link` 一样）。识别、悬停、右键都不碰文件系统，只有用户点了打开才 `lstat`。
 - 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的文件时，谁会被要求授权：Kelp、`open`，还是打开它的 app，还是都不用？放进手动核对（§7）。
-- 打开前不 stat，也就没法发现"路径是一个指向脚本的符号链接"。【推断】LaunchServices 会顺着符号链接按目标的类型选 app，所以一个叫 `a.png`、实际指向 `.command` 的链接，可能会被交给终端去执行。怎么处理见 §8 P4。
+- 【推断】LaunchServices 会顺着符号链接按目标的类型选 app，所以一个叫 `a.png`、实际指向 `.command` 的链接，可能会被交给终端去执行。所以打开前 `lstat`，是符号链接先问（§8 P4）。确认框的正文是路径、它指向哪里，和"The app that opens it is chosen by the file it points to, not by its name."。
 
 折行：
 
@@ -267,7 +267,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 | 接到 Pane 上 | `pane.rs`（`draw_with_find`、缓存字段）、`session/pointer.rs`（`link_under` 后面接上认出来的）、`session/render.rs`（状态栏）、`session/menus.rs`（右键的 Open Link、Copy Link） | kelp-d9 定，kelp-ac 写 | 悬停的链接从 `Hyperlink` 改成"OSC 8 或认出来的"两种。pointer.rs 正在被 kelp-9c 的 H6（`Hit::Corner`）改，要先和 9c 对一下 |
 | 渲染层 | kelp-render `grid/mod.rs`、主题 `theme/` | kelp-b1 定，kelp-ac 写 | `UrlSpan { row, start_col, end_col, id }`、`PaneView::set_url_spans(generation, &spans)`、`set_hovered_url`，`TerminalColors::link`，主题 `[terminal]` 的 `link_foreground`（§3） |
 | 整条逻辑行 | kelp-core `TerminalCore` 加一个方法，kelp-vt 实现 | kelp-ac 写，kelp-d9 看（kelp-vt 现在归 d9，2026-10-27） | `rows_below_viewport(&self, max, out: &mut Vec<Row>)`，默认实现什么都不给。见下面 |
-| 打开路径 | `session/menus.rs`（`open_link` 旁边加 `open_path`） | kelp-d9 定，kelp-ac 写 | `~/` 展开，`\ ` 还原，交给 `open`。不 stat |
+| 打开路径 | `session/menus.rs`（`open_link` 旁边加 `open_hovered`、`open_path`），`dialog.rs` 的 `Pending::OpenPath`，`context_menu.rs` 的 Open File、Copy Path | kelp-d9 定，kelp-ac 写 | `~/` 展开，`\ ` 还原；`lstat` 是符号链接就先问（§8 P4），再交给 `open`。`Pending::OpenPath` 存 `lstat` 之前的路径，连点两次是同一个问题；Debug 只给字节数 |
 
 - `rows_below_viewport`（2026-10-27 和 kelp-d9、kelp-10 定，替换原来的 `line_at`）：
   - 把 `out` 换成视口下面接着的最多 `max` 行，格式和快照的行一样（`WRAPPED`、grapheme、OSC 8 的 extra），复用 `out` 里已有 `Row` 的容量。视口在底部时 `out` 是空的。持锁调，不改状态。
@@ -289,6 +289,13 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
       - 布局（kelp-d9 定）：`refresh_snapshot` 里 `core.snapshot`、取 `modes` 之后，`core.compression_activity()`（kelp-b1）之前加一行 `self.below.refresh(&*core, &snap)`。`below` 是 Pane 的字段，三个条件在 `refresh` 里判断，不满足就清空。kelp-b1 的改动先合，这边 rebase 时插进去，两边都不改 `refresh_snapshot` 的签名和返回值。
       - kelp-vt 的实现不能让 `compression_activity` 变（用临时页读，不改页的状态），要有断言测试：调用前后相等。不然每帧发一条 Activity，空闲压缩永远等不到空闲。
     - 量持锁时间的两种情况（kelp-d9）：200×50、视口下面是压着的页；按住滚动连续翻。
+- 接线（第 1 阶段做完的样子）：
+  - `Pane::refresh_snapshot` 持锁时拷视口下面的行（`BelowViewport::refresh`），顺便记下 OSC 7 的主机是不是本机（不是就不认路径）；
+  - `Pane::draw_with_find` 在 `frame.pane` 之前调 `LinkCache::update`：快照的 damage 由渲染端在 `frame.pane` 里吸收、清掉，每画一次只能吸收一次。变了就把 generation 加一，交给 `set_url_spans`；
+  - `Pane::link_at` 先问内核有没有 OSC 8 链接，没有再按最近一次画出来的快照找认出来的，和屏上看到的一致；
+  - 悬停的链接是 `HoveredLink { Osc8, Detected }`，按 `key()` 判断换没换。换成 OSC 8 的设 `set_hovered_link`、清 `set_hovered_url`，换成认出来的反过来；
+  - 右键菜单：认出来的路径出 Open File、Copy Path，别的出 Open Link、Copy Link。两项接在 `ITEMS` 末尾，已有的编号不动（Swift 只按 JSON 里的 id 回传，没有写死的编号）。Copy Path 复制屏上的原文（`~/`、`\ ` 不展开）；
+  - 认出来的 `file://` 网址：本机的（host 为空或 `localhost`，解码后没有 NUL）、扩展名在清单里的，走打开路径那条路；别的照旧交给 `link_action`（在 Finder 里显示）。OSC 8 给的 `file://` 不变。见 §8 P5，待用户确认。
 - 每条线先由归属的人把接口定下来（这份方案里写的签名就是草稿），再开工。
 - 顺序：
   1. 识别器和缓存，纯 appcore 的新文件，能自己测；
@@ -364,6 +371,10 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的图片时，有没有弹权限框，弹的是谁（Kelp、`open`，还是看图的 app）；
 - 屏上只是显示 `~/Documents/…` 的路径、不点它时，不弹任何权限框；
 - ssh 到另一台机器（装了 shell integration）以后，输出里的路径不变色。
+- 在认出来的路径上右键，最前面是 "Open File"、"Copy Path"；在网址上是 "Open Link"、"Copy Link"。Copy Path 粘出来是屏上的原文；
+- 做一个指向别的文件的符号链接 `a.png`，⌘点击先弹 "Open this symbolic link?"，正文里有它指向哪里；取消不开，确认才开；
+- 回看历史，把一个折成两行的图片路径滚到只剩第一行在视口最下面：它照样是链接色，⌘点击打开的是完整路径；
+- 输出一个 `file:///…/a.png` 网址，⌘点击用看图 app 打开；同样的地址用 OSC 8 标出来（`printf '\e]8;;file:///…/a.png\e\\x\e]8;;\e\\'`），⌘点击是在 Finder 里显示（§8 P5，看用户觉得两者不一样是不是可以接受）。
 
 ## 8. 已定和还要定的
 
@@ -382,7 +393,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - P2：相对路径第 1 阶段不认。
 - P3：路径里有空格、又没加引号的，第 1 阶段不认。
 - P4：第 1 阶段 ⌘点击时 `lstat`，是符号链接就先问再开。这时是用户自己点了打开，弹权限框可以接受。按扩展名找默认 app、用 `open -b` 打开的做法，以后和 H3 的 ABI 一起再排。
-- P5：`file://` 指向清单里的扩展名时，和路径一样用默认 app 打开；别的 `file://` 照旧在 Finder 里显示。
+- P5：`file://` 指向清单里的扩展名时，和路径一样用默认 app 打开；别的 `file://` 照旧在 Finder 里显示。第 1 阶段只对认出来的 `file://` 这样做，OSC 8 给的不变。这样同一个地址，认出来的用 app 打开，OSC 8 给的在 Finder 里显示，用户看得出不一样。这一点是产品行为，交审时请用户确认（kelp-d9 提）。
 - P6：硬换行接路径，第 1 阶段做，规则见 §1.4。
 
 还要用户定（交审时一起问）：

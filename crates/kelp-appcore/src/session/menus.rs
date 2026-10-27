@@ -89,8 +89,14 @@ impl Session {
         let Some(tab) = self.active_tab(win) else {
             return false;
         };
-        let link = self.link_under(win, pos).map(|(_, l)| l.uri);
-        let items = context_menu::grid_menu(link.is_some());
+        let link = self.link_under(win, pos).map(|(_, l)| l);
+        let items = context_menu::grid_menu(link.as_ref().map(|l| {
+            if l.is_path() {
+                context_menu::LinkMenu::Path
+            } else {
+                context_menu::LinkMenu::Link
+            }
+        }));
         let facts = Facts {
             has_selection,
             splits: self.panes.tree(tab).is_some_and(|tree| tree.len() > 1),
@@ -196,9 +202,9 @@ impl Session {
                     return;
                 }
                 match (item, link) {
-                    (Item::OpenLink, Some(uri)) => self.open_link(win, &uri),
-                    (Item::CopyLink, Some(uri)) => {
-                        self.host.clipboard_write(uri.to_string());
+                    (Item::OpenLink | Item::OpenFile, Some(link)) => self.open_hovered(win, &link),
+                    (Item::CopyLink | Item::CopyPath, Some(link)) => {
+                        self.host.clipboard_write(link.target().to_owned());
                     }
                     _ => {}
                 }
@@ -378,6 +384,83 @@ impl Session {
             launch_link(uri);
         }
     }
+
+    /// ⌘点击、右键菜单打开指针下的链接。OSC 8 的照旧按 URI 处理；认出来的路径，和指向清单里
+    /// 扩展名的本机 `file://` 网址（`docs/design/url-detect.md` §8 P5），用默认 app 打开。
+    pub(super) fn open_hovered(&mut self, win: WindowId, link: &HoveredLink) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match link {
+            HoveredLink::Osc8(l) => self.open_link(win, &l.uri),
+            HoveredLink::Detected(l) => match detected_open(l, home.as_deref()) {
+                DetectedOpen::Path(path) => self.open_path(win, path),
+                DetectedOpen::Link => self.open_link(win, &l.target),
+                DetectedOpen::Refuse => warn!("refused to open a detected path"),
+            },
+        }
+    }
+
+    /// 用默认 app 打开本机文件（§8 P4）。是符号链接就先问：LaunchServices 按链接指向的文件选 app，
+    /// 一个叫 `a.png` 的链接可能指向脚本。用户点了才 lstat，这时弹权限框可以接受。日志不写路径原文。
+    pub(super) fn open_path(&mut self, win: WindowId, path: PathBuf) {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let spec = confirm_spec("Open this symbolic link?", symlink_detail(&path), "Open");
+                self.ask(Some(win), Pending::OpenPath(path), spec);
+            }
+            Ok(_) => launch_path(&path),
+            Err(err) => warn!("can't open a detected path: {err}"),
+        }
+    }
+}
+
+/// 认出来的链接打开时走哪条路（[`Session::open_hovered`]）。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DetectedOpen {
+    /// 本机文件，用默认 app 打开（[`Session::open_path`]）。
+    Path(PathBuf),
+    /// 网址，和 OSC 8 一样交给 [`link_action`]。
+    Link,
+    /// `~/` 开头但不知道 home 在哪。
+    Refuse,
+}
+
+pub(super) fn detected_open(
+    link: &crate::url_detect::DetectedLink,
+    home: Option<&std::path::Path>,
+) -> DetectedOpen {
+    use crate::url_detect::{LinkKind, has_open_extension, path_for_open};
+    match link.kind {
+        // 认出来的路径都以 `/` 或 `~/` 开头；不是绝对路径的（`HOME` 是相对的）由 `launch_path` 拦下。
+        LinkKind::Path => match home {
+            Some(home) => DetectedOpen::Path(path_for_open(&link.target, home)),
+            None if link.target.starts_with("~/") => DetectedOpen::Refuse,
+            None => DetectedOpen::Path(path_for_open(&link.target, std::path::Path::new("/"))),
+        },
+        // 只有本机的（host 为空或 localhost，解码后没有 NUL，见 `file_path`）、以清单里的扩展名结尾的
+        // `file://` 才当路径；别的 `file://` 照旧在 Finder 里显示。
+        LinkKind::Url => match link.target.split_once(':') {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => file_path(rest)
+                .filter(|p| p.to_str().is_some_and(has_open_extension))
+                .map_or(DetectedOpen::Link, DetectedOpen::Path),
+            _ => DetectedOpen::Link,
+        },
+    }
+}
+
+/// 打开符号链接前的确认框正文：路径（清理过的）、它指向哪里，再说明为什么要问。
+fn symlink_detail(path: &std::path::Path) -> String {
+    let mut lines = vec![display_uri(&path.to_string_lossy(), 300)];
+    if let Ok(to) = std::fs::read_link(path) {
+        lines.push(format!(
+            "Points to: {}",
+            display_uri(&to.to_string_lossy(), 300)
+        ));
+    }
+    lines.push(String::new());
+    lines.push(
+        "The app that opens it is chosen by the file it points to, not by its name.".to_owned(),
+    );
+    lines.join("\n")
 }
 
 pub(super) fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuAction> {
@@ -392,6 +475,8 @@ pub(super) fn tab_menu_action(item: Item, clicked: TabId) -> Option<TabMenuActio
         | Item::SelectAll
         | Item::OpenLink
         | Item::CopyLink
+        | Item::OpenFile
+        | Item::CopyPath
         | Item::MoveTabsTop
         | Item::MoveTabsLeft
         | Item::MoveTabsRight
