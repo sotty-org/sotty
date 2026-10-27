@@ -1,6 +1,6 @@
 # kelp-vt：scrollback 压缩
 
-> 2026-10-26 · R3（kelp-vt 部分）。调度（kelp-core 接口、kelp-term 的 PTY 线程、appcore 的 Activity）在 R4，测量和把默认上限改成 50 MiB 在 R5。
+> 2026-10-26 · R3（kelp-vt 部分）、R4（kelp-core 接口和 kelp-term 的调度，§8）。appcore 发 `PtyMsg::Activity` 的部分另做，测量和把默认上限改成 50 MiB 在 R5。
 > 标注：【事实】读过代码或测过；【推断】没验证；【待验证】要等测量。
 
 ## 1. 做什么
@@ -73,7 +73,7 @@
 - **超链接表回收**：压着的页里有链接时，先解开，去掉链接，再压回去。这条路很少走：链接表至少 4096 项才回收一次。
 - **resize 改列数（reflow）**：逐页取出旧页的循环里，碰到压着的页就解进一个共用的临时页，再照旧写进新页。所以峰值大约是"压着的数据加一份上限大小的输出"，不是两份上限。写出来的新页都是常驻的，空闲以后再压。
 - **只改行数的重建**：从要重建的那一页起，压着的页先解开。
-- **记账**：scrollback 上限按页压之前记的字节数算，压了不变（`accounted`）。修剪下来的页压着时不回 pool，之后换页拿的是新页，所以新页和从 pool 拿的页写同样的内容必须记一样的账，不然压不压会让 scrollback 留下的行数不同；账也不能低于实际占用，不然上限管不住内存。还有第三条：从 pool 拿的页写同样的内容不再分配。做法：样式表和旁表的账只看项数。旁表按 `storage::Room` 留的表算：项数按页的行数放大到整页（`cap` 行），至少 4 项。样式表按 `storage::style_room` 算，项数本身、至少 4 项，样式 Vec 再取到 2 的幂；它不放大，因为换页时搬走的行的 grapheme 和超链接会删掉，样式不删，旧页的样式表里已经是整页的样式，再放大就翻倍（250×110、4096 种样式时留下的行少 20–28%，`many_styles_keep_as_many_rows`）。页进 scrollback 时 `Page::settle` 把多出这个大小的内存缩掉；回 pool 时表清空、容量留着。这样新页和复用页记的账一样，账不低于实际占用，复用的页拿去当最后一页、写满一整页时表也不用长（活动区最多占到将近半页，例如 250×110，所以按整页留，只按历史行留不够）。样式表满了压缩时在原地挪，id 的新旧对照用栈上的位图，不分配。核对：`storage/page/heap_tests.rs` 用计数分配器量表实际占的堆内存，和记账的公式比（公式里漏了控制字节能抓到）；`PageList::check` 查每个历史页的账不低于按容量算的占用；`tests/alloc_count.rs` 查纯文本、彩色、64 种和 4096 种样式、每 4 格一个组合字符这几种输出，scrollback 满了以后都不分配。探针 `tests/scrollback_memory.rs`（200×50，上限 10 MiB，不压缩，release）报页内存（在用的页加 pool）的最大值和上限的比：先每格 RGB 再 4 万行纯文本 1.28×，一直每格 RGB 1.28×，4096 种样式 1.10×，纯文本 1.13×。超出上限的部分是活动区那一页和 pool 里的页，它们不算在上限里。`memory_stats` 另记 `packed_pages` 和 `packed`（压着的页实际占的字节），`total()` 算的是 `packed`。
+- **记账**：scrollback 上限按页压之前记的字节数算，压了不变（`accounted`）。修剪下来的页压着时不回 pool，之后换页拿的是新页，所以新页和从 pool 拿的页写同样的内容必须记一样的账，不然压不压会让 scrollback 留下的行数不同；账也不能低于实际占用，不然上限管不住内存。还有第三条：从 pool 拿的页写同样的内容不再分配。做法：样式表和旁表的账只看项数。旁表按 `storage::Room` 留的表算：项数按页的行数放大到整页（`cap` 行），至少 4 项。样式表按 `storage::style_room` 算，项数本身、至少 4 项，样式 Vec 再取到 2 的幂；它不放大，因为换页时搬走的行的 grapheme 和超链接会删掉，样式不删，旧页的样式表里已经是整页的样式，再放大就翻倍（250×110、4096 种样式时留下的行少 20–28%，`many_styles_keep_as_many_rows`）。页进 scrollback 时 `Page::settle` 把多出这个大小的内存缩掉；回 pool 时表清空、容量留着。这样新页和复用页记的账一样，账不低于实际占用，复用的页拿去当最后一页、写满一整页时表也不用长；只有这一页的样式种数比上次用它时多，样式表才要长（活动区最多占到将近半页，例如 250×110，所以按整页留，只按历史行留不够）。样式表满了压缩时在原地挪，id 的新旧对照用栈上的位图，不分配。核对：`storage/page/heap_tests.rs` 用计数分配器量表实际占的堆内存，和记账的公式比（公式里漏了控制字节能抓到）；`PageList::check` 查每个历史页的账不低于按容量算的占用；`tests/alloc_count.rs` 查纯文本、彩色、64 种和 4096 种样式、每 4 格一个组合字符这几种输出，scrollback 满了以后都不分配。探针 `tests/scrollback_memory.rs`（200×50，上限 10 MiB，不压缩，release）报页内存（在用的页加 pool）的最大值和上限的比：先每格 RGB 再 4 万行纯文本 1.69×，一直每格 RGB 1.69×，4096 种样式 1.17×，纯文本 1.13×（main 89a785af 上量，和改记账之前的 main 一样）。超出上限的部分是活动区那一页和 pool 里的页，它们不算在上限里。`memory_stats` 另记 `packed_pages` 和 `packed`（压着的页实际占的字节），`total()` 算的是 `packed`。
 
 ## 6. 活动计数
 
@@ -81,7 +81,7 @@
 - 主屏页列表的计数：换页、修剪、清 scrollback、resize、解开页；
 - 视口移动的次数。
 
-只改活动区格子的输出不算。不然 agent 的 TUI 一直在原地重画，永远等不到空闲。宿主（R4）看到计数变了，就把空闲计时重新开始。
+只改活动区格子的输出不算。不然 agent 的 TUI 一直在原地重画，永远等不到空闲。宿主（§8）看到计数变了，就把空闲计时重新开始。
 
 ## 7. 测试
 
@@ -106,7 +106,33 @@
   - `compress_step` 算活动；选区两端的页不保留；选词前不解开；解开页不计数；压着的页里的链接不放弃。
 - 没做成变异：修剪时把压着的页解开再放回池子。结果一样，只是慢，测不出来。
 
-## 8. 还没做
+## 8. 调度（R4）
 
-- R4：kelp-core 的 `compress_step` / `compression_activity` 接口，kelp-term PTY 线程空闲 250 ms 以后一步压一页，appcore 的 `PtyMsg::Activity`。
+接口在 kelp-core 的 `TerminalCore` 上，两个都有默认实现，不压 scrollback 的内核（联调用的 alacritty 后端、测试里的假内核）不用改：
+- `compression_activity() -> u64`：§6 的活动计数，默认一直是 0；
+- `compress_step() -> CompressStep`：压一页。`Pending` 是压了一页、可能还有，`Complete` 是没有能压的了，`Unsupported` 是默认实现。
+
+kelp-term 的 PTY 线程（`io.rs` 的 `Compress`）调用它们：
+- **什么时候开始**：活动计数停住 250 ms（`COMPRESS_IDLE`）以后。计数在两个地方看到：
+  - 本线程解析完输出、持着锁取应答和事件时顺便读一次，变了就重新计时；
+  - 主线程那边的变化（resize、滚动、选区、写快照时解开了页）由 `PtyMsg::Resize` 和新加的 `PtyMsg::Activity` 告诉本线程，收到就重新计时。到期压的时候记下当时的计数，所以主线程的变化只等一轮，不会因为本线程后来才读到又多等一轮。
+- **怎么压**：到期以后一次持锁压一页。压了还有（`Pending`）就隔 1 ms 压下一页，中间让读 PTY 和主线程的消息先走；`Complete` 或 `Unsupported` 以后不再醒，等计数再变。
+- **不等锁**：用 `FairMutex::try_lock`（新加的）。主线程拿着锁或者在排队就不压，过 250 ms 再试，本线程照样读写 PTY。
+- **先读**：这一轮有 PTY 可读时不压。读的时候计数变了就重新计时；没变（全屏程序在原地重画）就下一轮再压，所以持续重画的 TUI 也能压。这一条没有测试：测试分不出"这一轮可读"。
+- poll 的超时取 DEC 2026 这类定时器和压缩到期时间里早的那个。
+
+appcore 的部分（另做）：`refresh_snapshot` 写完快照、放锁以后读 `compression_activity()`，和上次发过的不一样就发 `PtyMsg::Activity`。
+
+测试：
+- kelp-term `io.rs` 的单元测试：计数没变不往后推、没拿到锁 250 ms 后再试、`Pending` 隔 1 ms、`Complete`/`Unsupported` 以后不醒、压的时候记下计数；
+- kelp-term `tests/pty_compress.rs`，真的子进程，假内核装进 `Box<dyn TerminalCore>`：
+  - 输出每 50 ms 一行时不压；停了以后压到 `Complete`，之后不再醒；每次压的时候离上一次解析至少 250 ms；
+  - 测试拿着锁过了到期时间：PTY 线程照样把输入写给子进程，放锁以后再压；
+  - 计数不变时不压；`Activity`、`Resize` 以后过 250 ms 压；
+- `FairMutex::try_lock` 碰到有人占着 lease 时拿不到；
+- kelp-vt 经过 `TerminalCore` 报 `Pending` 直到 `Complete`，最后剩两页常驻。
+
+## 9. 还没做
+
+- appcore：`refresh_snapshot` 里发 `PtyMsg::Activity`（§8）。
 - R5：压缩前后的 footprint（50 MiB 写满、resize、再压回去，±3 MiB），每页压缩和解开的耗时，把默认上限改成 50 MiB。

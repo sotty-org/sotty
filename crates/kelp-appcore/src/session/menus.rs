@@ -28,8 +28,8 @@ impl Session {
         self.pop_up_context_menu(win, ContextTarget::Tab(tab), &items, facts, pos)
     }
 
-    /// 在 tab 栏的空白处（包括 +）右键：弹挪 tab 栏的两项，侧栏里还有 Group Tabs。返回 false
-    /// 表示不在 tab 栏里。
+    /// 在 tab 栏的空白处右键：弹挪 tab 栏的两项，侧栏里还有 Group Tabs。返回 false 表示不在 tab
+    /// 栏里。栏里的按钮（+、侧栏开关、角落的重启按钮）没有自己的菜单，右键也是这一份。
     pub(super) fn bar_context_menu(&mut self, win: WindowId, pos: (f64, f64)) -> bool {
         let in_strip = self.windows.view(win).is_some_and(|w| {
             let (x, y) = Self::logical(w, pos);

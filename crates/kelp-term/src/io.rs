@@ -20,6 +20,7 @@
 //! - 待写的应答有字节上限（[`MAX_PENDING_REPLIES`]）；
 //! - macOS 上本线程的 QoS 是 user-initiated（见 `set_pty_thread_qos`）。
 //! - [`PtyTracker`] 数着还没收完尸的 PTY 线程，退出前可以等它们。
+//! - 空闲时压 scrollback：内核的活动计数停住一段时间以后，一次持锁压一页（见 `Compress`）。
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -29,9 +30,9 @@ use std::process::ExitStatus;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{Builder, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use kelp_core::{TermEvent, TerminalCore};
+use kelp_core::{CompressStep, TermEvent, TerminalCore};
 use log::{debug, error};
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
@@ -80,6 +81,13 @@ pub const MAX_PENDING_REPLIES: usize = 1 << 20;
 /// 取 4 MiB 和它中较大的那个，现在就是 4 MiB。剪贴板上限改成可配置的话，这里要跟着改。
 pub const MAX_REPLY_BATCH: usize = 4 << 20;
 
+/// Kelp: 内核的压缩活动计数停住这么久以后开始压 scrollback（`docs/design/kelp-vt-compress.md` §8）。
+/// 拿不到锁时也隔这么久再试。
+pub const COMPRESS_IDLE: Duration = Duration::from_millis(250);
+
+/// Kelp: 压完一页、内核说还有时，隔这么久压下一页，中间让读 PTY 和主线程的消息先走。
+const COMPRESS_NEXT: Duration = Duration::from_millis(1);
+
 /// PTY 线程用到的内核方法，是 [`TerminalCore`] 的子集。
 ///
 /// 单独成 trait 是为了测试 I/O 线程时不必实现整个内核；app 持有的
@@ -90,6 +98,14 @@ pub trait PtyHandler: Send + 'static {
     fn drain_events(&mut self, out: &mut Vec<TermEvent>);
     fn tick(&mut self, now: Instant) -> Option<Instant>;
     fn on_child_exit(&mut self);
+    /// Kelp: 见 [`TerminalCore::compression_activity`]。
+    fn compression_activity(&self) -> u64 {
+        0
+    }
+    /// Kelp: 见 [`TerminalCore::compress_step`]。
+    fn compress_step(&mut self) -> CompressStep {
+        CompressStep::Unsupported
+    }
 }
 
 impl PtyHandler for Box<dyn TerminalCore> {
@@ -111,6 +127,14 @@ impl PtyHandler for Box<dyn TerminalCore> {
 
     fn on_child_exit(&mut self) {
         (**self).on_child_exit()
+    }
+
+    fn compression_activity(&self) -> u64 {
+        (**self).compression_activity()
+    }
+
+    fn compress_step(&mut self) -> CompressStep {
+        (**self).compress_step()
     }
 }
 
@@ -135,6 +159,9 @@ pub enum PtyMsg {
     /// 主线程调用了会产生应答的内核方法（目前只有 `reply_clipboard`）之后发送。PTY 线程
     /// 持锁取走应答写出，应答顺序始终由 PTY 线程决定，也不用等子进程的下一次输出。
     FlushReplies,
+    /// Kelp: 主线程看到内核的压缩活动计数变了（滚动、选区、写快照时解开了页）。PTY 线程把压缩的
+    /// 空闲计时重新开始。PTY 线程自己解析输出时看到的变化不用发。
+    Activity,
     Shutdown,
 }
 
@@ -401,9 +428,12 @@ where
         let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
 
         'event_loop: loop {
-            let timeout = state
-                .next_tick
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            // Kelp: 定时器和压缩，哪个先到等哪个。
+            let wake = match (state.next_tick, state.compress.due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let timeout = wake.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
             if let Err(err) = self.poll.wait(&mut events, timeout) {
@@ -419,11 +449,7 @@ where
             // Kelp: 按 `tick` 给的时间判断定时器到期。主线程的 `notify()` 也会让 poll
             // 返回空事件，不能拿"没有事件"当作超时。
             if state.next_tick.is_some_and(|d| Instant::now() >= d) {
-                state.next_tick = collect(
-                    &mut *self.handler.lock(),
-                    Instant::now(),
-                    &mut state.collected,
-                );
+                collect(&mut *self.handler.lock(), Instant::now(), &mut state);
                 self.dispatch(&mut state);
             }
 
@@ -441,7 +467,7 @@ where
                             {
                                 let mut handler = self.handler.lock();
                                 handler.on_child_exit();
-                                collect(&mut *handler, Instant::now(), &mut state.collected);
+                                collect(&mut *handler, Instant::now(), &mut state);
                             }
                             self.dispatch(&mut state);
                             self.listener.child_exit(status);
@@ -479,6 +505,20 @@ where
                 }
             }
 
+            // Kelp: 到期了就压一页。这一轮有 PTY 可读时不压，先读：读的时候看到活动计数变了会重新计时，
+            // 没变（全屏程序在原地重画）就下一轮再压。没有测试：level 模式下数据什么时候算可读取决于
+            // 子进程和调度，测试分不出"这一轮可读"。
+            let readable = events
+                .iter()
+                .any(|e| e.key == pty::PTY_READ_WRITE_TOKEN && e.readable);
+            if !readable && state.compress.is_due(Instant::now()) {
+                let step = self
+                    .handler
+                    .try_lock()
+                    .map(|mut h| (h.compression_activity(), h.compress_step()));
+                state.compress.stepped(step, Instant::now());
+            }
+
             // 有待写数据时才关注可写事件。
             let needs_write = state.needs_write();
             if needs_write != interest.writable {
@@ -502,7 +542,11 @@ where
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 PtyMsg::Input(input) => state.write_list.push_back(Queued::input(input)),
-                PtyMsg::Resize(size) => self.pty.on_resize(size),
+                PtyMsg::Resize(size) => {
+                    self.pty.on_resize(size);
+                    state.compress.restart(Instant::now());
+                }
+                PtyMsg::Activity => state.compress.restart(Instant::now()),
                 PtyMsg::FlushReplies => {
                     let mut replies = Vec::new();
                     self.handler.lock().take_replies(&mut replies);
@@ -643,7 +687,7 @@ where
                 }
 
                 if let Some(handler) = &mut handler {
-                    state.next_tick = collect(&mut **handler, Instant::now(), &mut state.collected);
+                    collect(&mut **handler, Instant::now(), state);
                 }
                 // Kelp: 还有积压时公平地放掉 lease：排队的主线程直接拿到，不会被我们马上抢回去。
                 // 普通的放锁只唤醒它，我们接着搬积压、再要 lease，可能在它醒来之前就抢到，它再等
@@ -752,12 +796,63 @@ impl Collected {
     }
 }
 
-/// 持锁时调用：先处理到期的定时器（可能产生事件），再取走应答和事件。返回下次 tick 的时间。
-fn collect<H: PtyHandler>(handler: &mut H, now: Instant, out: &mut Collected) -> Option<Instant> {
-    let next = handler.tick(now);
-    handler.take_replies(&mut out.replies);
-    handler.drain_events(&mut out.events);
-    next
+/// 持锁时调用：先处理到期的定时器（可能产生事件），再取走应答和事件，记下次 tick 的时间。
+/// Kelp: 顺便看一眼压缩的活动计数。
+fn collect<H: PtyHandler>(handler: &mut H, now: Instant, state: &mut State) {
+    state.next_tick = handler.tick(now);
+    handler.take_replies(&mut state.collected.replies);
+    handler.drain_events(&mut state.collected.events);
+    state.compress.observe(handler.compression_activity(), now);
+}
+
+/// Kelp: scrollback 压缩的调度。内核的活动计数（[`PtyHandler::compression_activity`]）停住
+/// [`COMPRESS_IDLE`] 以后，一次持锁压一页（[`PtyHandler::compress_step`]），隔 [`COMPRESS_NEXT`]
+/// 再压下一页，直到内核说压完。
+///
+/// 计数的变化有两个来源：
+/// - 本线程解析输出，在 `collect` 里看到；
+/// - 主线程（resize、滚动、选区、写快照时解开了页），由 `PtyMsg::Resize` 和 `PtyMsg::Activity`
+///   告诉本线程，这里直接重新计时。到期压的时候顺手记下当时的计数，不再因为它变了多等一轮。
+///
+/// 加锁用 `try_lock`：主线程占着或者排着队就不压，隔 [`COMPRESS_IDLE`] 再试，本线程不等锁。
+#[derive(Default)]
+struct Compress {
+    /// 上次看到的活动计数。
+    seen: u64,
+    /// 到这个时间压下一页。None 是没有要压的。
+    due: Option<Instant>,
+}
+
+impl Compress {
+    /// 持锁时看到的活动计数，变了就重新计时。
+    fn observe(&mut self, activity: u64, now: Instant) {
+        if activity != self.seen {
+            self.seen = activity;
+            self.restart(now);
+        }
+    }
+
+    fn restart(&mut self, now: Instant) {
+        self.due = Some(now + COMPRESS_IDLE);
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    /// 到期试过一次。`step` 是 None 时没拿到锁，否则是持锁时的活动计数和这一步的结果。
+    fn stepped(&mut self, step: Option<(u64, CompressStep)>, now: Instant) {
+        self.due = match step {
+            None => Some(now + COMPRESS_IDLE),
+            Some((activity, step)) => {
+                self.seen = activity;
+                match step {
+                    CompressStep::Pending => Some(now + COMPRESS_NEXT),
+                    CompressStep::Complete | CompressStep::Unsupported => None,
+                }
+            }
+        };
+    }
 }
 
 /// Kelp: 写队列里的一块，记下它是不是应答（应答计入 [`MAX_PENDING_REPLIES`]）。
@@ -816,6 +911,8 @@ struct State {
     next_tick: Option<Instant>,
     /// Kelp: 每批从内核取出的东西，复用（见 [`Collected`]）。
     collected: Collected,
+    /// Kelp: scrollback 压缩的调度。
+    compress: Compress,
 }
 
 impl State {
@@ -1025,6 +1122,55 @@ mod tests {
         // `ESC ] 52 ; c ;`、base64、`ESC \`。
         let reply = 7 + max.div_ceil(3) * 4 + 2;
         assert!(reply <= MAX_REPLY_BATCH, "{reply}");
+    }
+
+    /// 活动计数变了才重新计时，没变时不往后推。
+    #[test]
+    fn compression_waits_for_the_activity_to_settle() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut c = Compress::default();
+        c.observe(0, t0);
+        assert_eq!(c.due, None);
+        c.observe(3, ms(10));
+        assert_eq!(c.due, Some(ms(10) + COMPRESS_IDLE));
+        c.observe(3, ms(200));
+        assert_eq!(c.due, Some(ms(10) + COMPRESS_IDLE));
+        assert!(!c.is_due(ms(200)));
+        c.observe(4, ms(200));
+        assert_eq!(c.due, Some(ms(200) + COMPRESS_IDLE));
+        assert!(!c.is_due(ms(200) + COMPRESS_IDLE - Duration::from_millis(1)));
+        assert!(c.is_due(ms(200) + COMPRESS_IDLE));
+    }
+
+    /// 还有能压的就隔 `COMPRESS_NEXT` 接着压；压完或者内核不支持就不再醒；没拿到锁隔
+    /// `COMPRESS_IDLE` 再试。
+    #[test]
+    fn compression_steps_until_the_core_is_done() {
+        let t0 = Instant::now();
+        let mut c = Compress::default();
+        c.restart(t0);
+        c.stepped(None, t0);
+        assert_eq!(c.due, Some(t0 + COMPRESS_IDLE));
+        c.stepped(Some((0, CompressStep::Pending)), t0);
+        assert_eq!(c.due, Some(t0 + COMPRESS_NEXT));
+        c.stepped(Some((0, CompressStep::Complete)), t0);
+        assert_eq!(c.due, None);
+        c.restart(t0);
+        c.stepped(Some((0, CompressStep::Unsupported)), t0);
+        assert_eq!(c.due, None);
+    }
+
+    /// 主线程的活动已经重新计过时，到期压的时候记下当时的计数，下一次看到同样的计数不再多等一轮。
+    #[test]
+    fn a_step_takes_the_activity_it_saw() {
+        let t0 = Instant::now();
+        let mut c = Compress::default();
+        c.restart(t0);
+        c.stepped(Some((7, CompressStep::Pending)), t0 + COMPRESS_IDLE);
+        let due = c.due;
+        c.observe(7, t0 + COMPRESS_IDLE);
+        assert_eq!(c.due, due);
     }
 
     /// 起不来的线程：栈大到分配不出来（1 PiB，超过 macOS 用户态的地址空间）。
