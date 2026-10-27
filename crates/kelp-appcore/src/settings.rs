@@ -2,13 +2,14 @@
 //!
 //! 界面在 Swift 外壳（`macos/KelpShell` 的 Settings*.swift，SwiftUI），只负责画。整个窗口一份状态 JSON（[`SettingsWindow::view`]），
 //! 每页一节，给用户看的文案都在这里写好；界面上的操作编成 JSON 事件发回来
-//! （[`SettingsWindow::handle`]）。改设置只有一种事件 `{"action":"set","key":…,"value":…}`，
-//! Import 页的事件交给 [`ImportPage`]。
+//! （[`SettingsWindow::handle`]）。普通设置使用 `{"action":"set","key":…,"value":…}`；
+//! Import 页交给 [`ImportPage`]，快捷键事务交给 [`SettingsWindow::handle_shortcut_event`]。
 //!
 //! 设置项的值每次都从配置文件读：文件就是唯一的状态，在编辑器里改了文件，重新推一次状态窗口里
 //! 就跟着变。写文件走 [`config_write`]，只改这一个键。
 
 mod import;
+mod shortcuts;
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -19,10 +20,8 @@ use kelp_import::session::display_path;
 use kelp_render::theme::{Theme, ThemeOverrides};
 use serde_json::{Value, json};
 
-use crate::commands;
 use crate::config::{self, Config, Limits, ThemeSpec};
 use crate::config_write::{self, SaveError};
-use crate::spec::{KeyEquivalent, MenuItemSpec};
 use crate::themes;
 
 pub use import::ImportPage;
@@ -51,6 +50,7 @@ pub struct SettingsWindow {
     /// config.toml。None：HOME 和 XDG_CONFIG_HOME 都没设。
     path: Option<PathBuf>,
     import: ImportPage,
+    shortcut_editor: shortcuts::Editor,
     /// 打开时列出的主题（自带的加用户目录里的）。
     themes: Vec<ThemeEntry>,
     /// 这次打开以后备份过没有。
@@ -73,6 +73,7 @@ impl SettingsWindow {
         let themes = list_themes(dir.as_deref().map(|d| d.join("themes")).as_deref());
         SettingsWindow {
             import: ImportPage::new(env.clone(), dir),
+            shortcut_editor: shortcuts::Editor::default(),
             env,
             path,
             themes,
@@ -157,17 +158,27 @@ impl SettingsWindow {
             .collect::<Vec<_>>()
             .join("\n");
         let shortcut_notice = (!shortcut_problems.is_empty()).then_some(shortcut_problems);
+        let fallback = crate::shortcuts::Snapshot::compile(
+            config.shortcuts.clone(),
+            config.keyboard.macos_text_editing,
+        )
+        .unwrap_or_else(|_| {
+            crate::shortcuts::Snapshot::compile(Default::default(), true).expect("valid defaults")
+        });
+        let (snapshot, revision) = effective.unwrap_or((&fallback, 0));
         json!({
             "problem": problem,
             "notice": self.notice.as_ref().or(shortcut_notice.as_ref()),
             "pages": [
                 self.general(&page),
                 self.appearance(&page),
-                controls(&page, effective.map(|(s, _)| s)),
+                controls(&page),
+                { "id": "shortcuts", "title": "Shortcuts", "sections": [] },
                 // Import 页的内容在 `import` 里，这里只给侧栏的名字。
                 { "id": "import", "title": "Import", "sections": [] },
             ],
             "import": self.import.view(),
+            "shortcuts": self.shortcuts_view(snapshot, revision),
             // Settings 窗口自己弹的提示框（Swift 外壳在 Settings 窗口上弹打不开编辑器的提示）。
             "labels": { "open_failed": OPEN_FAILED_TITLE, "ok": "OK" },
         })
@@ -213,7 +224,7 @@ impl SettingsWindow {
         if c.window.tab_position != crate::chrome::TabPlacement::Top {
             tabs.push(text_item(
                 "Sidebar",
-                "Drag the edge of the sidebar to resize it. Press ⌃⌘S to hide or show it.",
+                "Drag the edge of the sidebar to resize it.",
             ));
         }
         let file = self.path.as_deref().map(|p| display_path(p, &self.env));
@@ -261,7 +272,7 @@ impl SettingsWindow {
                         "Size",
                         c.font.size,
                         POINTS,
-                        Some("Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size."),
+                        Some("Use the View menu for temporary font size changes."),
                     ),
                     page.number("font.cell_height", "Line Height", c.font.cell_height, TIMES, None),
                     {
@@ -465,6 +476,15 @@ fn problems_about<'a>(
 /// 用的是不截断的那份：文件里一堆不认识的键挤不掉这一项的问题。
 fn check_merged(text: &str, key: &str) -> Result<(), String> {
     let checked = config::parse_checked(text).map_err(|p| p.join("; "))?;
+    // 打开文本编辑映射可能与自定义命令争用组合，冲突归在 shortcuts 下。
+    if key == "keyboard.macos_text_editing"
+        && let Some(problem) = checked
+            .problems
+            .iter()
+            .find(|problem| problem.key == "shortcuts")
+    {
+        return Err(problem.text.clone());
+    }
     match problems_about(&checked.problems, key).next() {
         Some(problem) => Err(problem),
         None => Ok(()),
@@ -509,6 +529,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("window.background_blur", Kind::Bool),
     ("shell.integration", Kind::Bool),
     ("selection.copy_on_select", Kind::Bool),
+    ("keyboard.macos_text_editing", Kind::Bool),
 ];
 
 /// `key = value` 转成要合并的 TOML 片段，比如 `[font]\nsize = 14\n`。不能写时是 None。
@@ -652,98 +673,18 @@ fn theme_view(entry: &ThemeEntry) -> Value {
     })
 }
 
-/// Controls 页：最上面是鼠标选区的设置，下面是菜单栏上的命令和快捷键，按菜单分节，只列有快捷键
-/// 的。v1 的快捷键写死，只读。
-fn controls(page: &Page, effective: Option<&crate::shortcuts::Snapshot>) -> Value {
-    let bar = commands::menu_bar();
-    // 子菜单里的（Edit > Find）照样列，排在子菜单所在的位置。
-    fn rows(items: &[MenuItemSpec]) -> Vec<Value> {
-        items
-            .iter()
-            .flat_map(|item| match item {
-                MenuItemSpec::Command {
-                    title,
-                    shortcut: Some(shortcut),
-                    ..
-                } => vec![shortcut_item(title, shortcut)],
-                MenuItemSpec::Submenu { items, .. } => rows(items),
-                _ => Vec::new(),
-            })
-            .collect()
-    }
-    let mut app = rows(&bar.app_items);
-    if let (_, Some(quit)) = &bar.quit {
-        app.push(shortcut_item(&format!("Quit {}", bar.app_name), quit));
-    }
-    let mut sections = vec![
-        section(
-            "Selection",
-            vec![page.toggle(
-                "selection.copy_on_select",
-                "Copy on Select",
-                page.config.selection.copy_on_select,
-                Some("Selecting text with the mouse copies it to the clipboard."),
-            )],
-        ),
-        section(&bar.app_name, app),
-    ];
-    sections.extend(bar.menus.iter().map(|m| section(&m.title, rows(&m.items))));
-    if let Some(snapshot) = effective {
-        // 保留 Selection 表单，其余行来自有效快照，包含备用组合和未绑定命令。
-        sections.truncate(1);
-        sections.push(section(
-            "Shortcuts",
-            commands::COMMANDS
-                .iter()
-                .filter(|c| !matches!(c.action, commands::Action::TextEdit(_)))
-                .map(|c| {
-                    let bindings = snapshot.bindings(c.id).unwrap_or_default();
-                    let label = if bindings.is_empty() {
-                        "Unassigned".to_owned()
-                    } else {
-                        bindings
-                            .iter()
-                            .map(|s| s.display())
-                            .collect::<Vec<_>>()
-                            .join("  /  ")
-                    };
-                    json!({ "kind": "shortcut", "title": c.title, "value": label })
-                })
-                .collect(),
-        ));
-    }
-    json!({ "id": "controls", "title": "Controls", "sections": sections })
-}
-
-fn shortcut_item(title: &str, key: &KeyEquivalent) -> Value {
-    json!({ "kind": "shortcut", "title": title, "value": shortcut_text(key) })
-}
-
-/// 照 macOS 菜单的写法：⌃⌥⇧⌘ 的顺序，字母大写，功能键用符号。
-fn shortcut_text(key: &KeyEquivalent) -> String {
-    let mut text = String::new();
-    for (on, symbol) in [
-        (key.control, '⌃'),
-        (key.option, '⌥'),
-        (key.shift, '⇧'),
-        (key.command, '⌘'),
-    ] {
-        if on {
-            text.push(symbol);
-        }
-    }
-    match key.key.as_str() {
-        "\u{F72C}" => text.push('⇞'),
-        "\u{F72D}" => text.push('⇟'),
-        "\u{F700}" => text.push('↑'),
-        "\u{F701}" => text.push('↓'),
-        "\u{F702}" => text.push('←'),
-        "\u{F703}" => text.push('→'),
-        "\t" => text.push('⇥'),
-        "\r" => text.push('↩'),
-        k => text.extend(k.chars().flat_map(char::to_uppercase)),
-    }
-    text
+/// 鼠标选区与系统文本编辑习惯；命令绑定在独立的 Shortcuts 页。
+fn controls(page: &Page) -> Value {
+    json!({ "id": "controls", "title": "Controls", "sections": [
+        section("Selection", vec![page.toggle(
+            "selection.copy_on_select", "Copy on Select", page.config.selection.copy_on_select,
+            Some("Selecting text with the mouse copies it to the clipboard."),
+        )]),
+        section("Keyboard", vec![page.toggle(
+            "keyboard.macos_text_editing", "macOS Text Editing", page.config.keyboard.macos_text_editing,
+            Some("Use standard macOS text editing shortcuts in the terminal."),
+        )]),
+    ] })
 }
 
 #[cfg(test)]
@@ -766,9 +707,11 @@ mod tests {
                 .unwrap()
                 .contains("already assigned")
         );
-        let rows = view["pages"][2]["sections"][1]["items"].as_array().unwrap();
-        let row = rows.iter().find(|row| row["title"] == "New Tab").unwrap();
-        assert_eq!(row["value"], "⌃T  /  ⌃⌘T");
+        let rows = view["shortcuts"]["commands"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == "new_tab").unwrap();
+        assert_eq!(row["bindings"][0]["display"], "⌃T");
+        assert_eq!(row["bindings"][1]["display"], "⌃⌘T");
+        assert_eq!(view["shortcuts"]["editable"], false);
     }
 
     /// 临时的家目录，`~/.config/kelp/` 已经建好，config.toml 可选。
@@ -851,7 +794,10 @@ mod tests {
             .iter()
             .map(|p| p["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["general", "appearance", "controls", "import"]);
+        assert_eq!(
+            ids,
+            ["general", "appearance", "controls", "shortcuts", "import"]
+        );
         assert_eq!(
             titles(&view, 0),
             ["Tab Position", "Shell Integration", "Settings File"]
@@ -1413,8 +1359,17 @@ mod tests {
                             ("labels", Value::Object(labels)) => {
                                 for (label, text) in labels {
                                     // open_failed 是提示框的标题，整句（下面单独查）。
-                                    if !["intro", "no_source", "open_failed"]
-                                        .contains(&label.as_str())
+                                    if ![
+                                        "intro",
+                                        "no_source",
+                                        "open_failed",
+                                        "no_results",
+                                        "record_prompt",
+                                        "restore_all_message",
+                                        "scope_note",
+                                        "terminal_note",
+                                    ]
+                                    .contains(&label.as_str())
                                     {
                                         out.extend(text.as_str().map(str::to_owned));
                                     }
@@ -1443,110 +1398,67 @@ mod tests {
     }
 
     #[test]
-    fn controls_list_the_menu_shortcuts() {
-        let view = Home::new(None).window().view();
-        let controls = &view["pages"][2];
-        let find = |title: &str| {
-            controls["sections"]
-                .as_array()
+    fn enabling_text_editing_rejects_conflicting_shortcuts_without_writing() {
+        let before =
+            "[keyboard]\nmacos_text_editing = false\n[shortcuts]\nnew_tab = ['cmd+left']\n";
+        let home = Home::new(Some(before));
+        let mut window = home.window();
+        set(&mut window, "keyboard.macos_text_editing", json!(true));
+        assert_eq!(home.text(), before);
+        assert!(
+            window.view()["notice"]
+                .as_str()
                 .unwrap()
-                .iter()
-                .flat_map(|s| s["items"].as_array().unwrap())
-                .find(|i| i["title"] == title)
-                .unwrap_or_else(|| panic!("no {title}"))["value"]
-                .clone()
-        };
-        assert_eq!(find("Copy"), "⌘C");
-        assert_eq!(find("Quit Kelp"), "⌘Q");
-        let sections: Vec<&str> = controls["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["title"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            sections,
-            ["Selection", "Kelp", "Shell", "Edit", "View", "Window"]
+                .contains("already assigned")
         );
-        let copy = item(&view, "selection.copy_on_select");
-        assert_eq!(copy["kind"], "toggle");
-        assert_eq!(copy["title"], "Copy on Select");
-        assert_eq!(copy["value"], false);
-    }
-
-    #[test]
-    fn shortcuts_are_spelled_like_the_menu() {
-        let key = |key: &str, control, option, shift| KeyEquivalent {
-            key: key.to_owned(),
-            command: true,
-            shift,
-            option,
-            control,
-        };
-        assert_eq!(shortcut_text(&key("t", false, false, false)), "⌘T");
-        assert_eq!(shortcut_text(&key("f", true, false, false)), "⌃⌘F");
-        assert_eq!(shortcut_text(&key("\u{F72C}", false, true, true)), "⌥⇧⌘⇞");
-        assert_eq!(shortcut_text(&key("\t", false, false, true)), "⇧⌘⇥");
-        assert_eq!(shortcut_text(&key("\u{F702}", false, true, false)), "⌥⌘←");
-        assert_eq!(shortcut_text(&key("\u{F703}", true, false, false)), "⌃⌘→");
-        assert_eq!(shortcut_text(&key("\r", false, false, false)), "⌘↩");
-    }
-
-    /// 子菜单里带快捷键的项（Edit > Find）也列在 Controls 页上，排在子菜单所在的位置。
-    #[test]
-    fn submenu_shortcuts_are_on_the_controls_page() {
-        let view = Home::new(None).window().view();
-        let edit = view["pages"][2]["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["title"] == "Edit")
-            .unwrap();
-        let rows: Vec<(&str, &str)> = edit["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| (i["title"].as_str().unwrap(), i["value"].as_str().unwrap()))
-            .collect();
-        let at = rows
-            .iter()
-            .position(|(title, _)| *title == "Find…")
-            .expect("Find… is listed");
-        assert_eq!(rows[at - 1].0, "Select All");
         assert_eq!(
-            rows[at..at + 4],
-            [
-                ("Find…", "⌘F"),
-                ("Find Next", "⌘G"),
-                ("Find Previous", "⇧⌘G"),
-                ("Use Selection for Find", "⌘E"),
-            ]
+            item(&window.view(), "keyboard.macos_text_editing")["value"],
+            false
+        );
+        assert_eq!(home.backup(), None);
+    }
+
+    #[test]
+    fn controls_only_contain_behavior_toggles() {
+        let home = Home::new(None);
+        let mut window = home.window();
+        let view = window.view();
+        let sections = view["pages"][2]["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(item(&view, "selection.copy_on_select")["value"], false);
+        assert_eq!(item(&view, "keyboard.macos_text_editing")["value"], true);
+        assert_eq!(
+            set(&mut window, "keyboard.macos_text_editing", json!(false)),
+            Effect::Update
+        );
+        assert_eq!(
+            item(&window.view(), "keyboard.macos_text_editing")["value"],
+            false
         );
     }
 
-    /// Controls 页上的快捷键都印得出来：AppKit 的功能键码位（私用区）和控制字符要换成符号，
-    /// 漏掉的话界面上只剩修饰键。
     #[test]
-    fn every_shortcut_on_the_controls_page_is_printable() {
+    fn shortcuts_have_their_own_page_and_stable_command_ids() {
         let view = Home::new(None).window().view();
-        let items: Vec<&Value> = view["pages"][2]["sections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|s| s["items"].as_array().unwrap())
-            .filter(|i| i["kind"] == "shortcut")
-            .collect();
-        assert!(items.len() > 30, "{items:?}");
-        for item in items {
-            let text = item["value"].as_str().unwrap();
-            let key = text.trim_start_matches(['⌃', '⌥', '⇧', '⌘']);
-            assert_eq!(key.chars().count(), 1, "{}: {text:?}", item["title"]);
-            assert!(
-                !key.chars()
-                    .any(|c| c.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&c)),
-                "{}: {text:?}",
-                item["title"]
-            );
+        assert_eq!(view["pages"][3]["id"], "shortcuts");
+        let commands = view["shortcuts"]["commands"].as_array().unwrap();
+        assert!(commands.len() > 30);
+        for id in ["copy", "quit", "find", "find_next", "find_previous"] {
+            assert!(commands.iter().any(|row| row["id"] == id), "{id}");
+        }
+        for row in commands {
+            for binding in row["bindings"].as_array().unwrap() {
+                let text = binding["display"].as_str().unwrap();
+                assert!(
+                    !text
+                        .chars()
+                        .any(|c| c.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&c)),
+                    "{text}"
+                );
+                assert!(
+                    crate::shortcuts::Stroke::parse(binding["value"].as_str().unwrap()).is_ok()
+                );
+            }
         }
     }
 

@@ -197,6 +197,10 @@ impl Snapshot {
         }
     }
 
+    pub fn text_editing(&self) -> bool {
+        self.text_editing
+    }
+
     pub fn overrides(&self) -> &Overrides {
         &self.overrides
     }
@@ -209,10 +213,7 @@ impl Snapshot {
     }
 
     pub fn customized(&self, command: &str) -> bool {
-        COMMANDS
-            .iter()
-            .position(|c| c.id == command)
-            .is_some_and(|i| self.bindings[i] != defaults(&COMMANDS[i]))
+        self.overrides.get(command).is_some()
     }
 
     pub fn lookup(&self, key: Key, mods: Modifiers) -> Option<Action> {
@@ -325,6 +326,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
 pub enum Edit<'a> {
     Set {
         command: &'a str,

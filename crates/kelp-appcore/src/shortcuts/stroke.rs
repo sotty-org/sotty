@@ -80,6 +80,15 @@ impl Stroke {
         Ok(Self::from_event(key, mods))
     }
 
+    /// 录制与配置解析走同一套验证，禁止以事件编码绕过字符输入保护。
+    pub fn record(key: Key, mods: M) -> Result<Self, &'static str> {
+        if !(mods - M::CAPS_LOCK - M::NUM_LOCK - M::SUPER - M::CTRL - M::ALT - M::SHIFT).is_empty()
+        {
+            return Err("Unsupported shortcut modifier.");
+        }
+        Self::parse(&Self::from_event(key, mods).text())
+    }
+
     pub(super) fn from_event(key: Key, mods: M) -> Self {
         // 只忽略锁定状态；Hyper / Meta 不能误触发一个更短的组合。
         let mods = mods - M::CAPS_LOCK - M::NUM_LOCK;
@@ -252,4 +261,42 @@ fn shifted(c: char) -> char {
         .iter()
         .find(|(base, _)| *base == c)
         .map_or(c.to_ascii_uppercase(), |(_, shifted)| *shifted)
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn recording_rejects_unknown_navigation_and_bare_characters() {
+        for key in [
+            Key::Unidentified,
+            Key::Named(N::Shift),
+            Key::Named(N::F(36)),
+        ] {
+            assert!(Stroke::record(key, M::SUPER).is_err());
+        }
+        for key in [Key::Char('a'), Key::Named(N::Tab), Key::Named(N::Escape)] {
+            for mods in [M::empty(), M::SHIFT] {
+                assert!(Stroke::record(key, mods).is_err());
+            }
+        }
+        assert!(Stroke::record(Key::Char('a'), M::HYPER).is_err());
+    }
+
+    #[test]
+    fn recording_normalizes_named_keys_lock_flags_and_shifted_symbols() {
+        for (key, mods, expected) in [
+            (Key::Named(N::F(5)), M::empty(), "f5"),
+            (Key::Named(N::Tab), M::SUPER, "cmd+tab"),
+            (Key::Named(N::Escape), M::CTRL, "ctrl+escape"),
+            (Key::Char('T'), M::SUPER | M::CAPS_LOCK, "cmd+t"),
+            (Key::Char('+'), M::SUPER | M::SHIFT, "shift+cmd+="),
+        ] {
+            assert_eq!(
+                Stroke::record(key, mods).unwrap(),
+                Stroke::parse(expected).unwrap()
+            );
+        }
+    }
 }
