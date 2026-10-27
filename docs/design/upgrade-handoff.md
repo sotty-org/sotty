@@ -372,6 +372,8 @@
 
 写文档时 main 的 ABI 是 27（`crates/kelp-ffi/include/kelp.h:78`），A2b 可能先占 28，号到时再排。
 
+起草 H0 时这张表收了一下（2026-10-27，草案交 kelp-10 核，以草案为准）：失败不另加效果，弹框都由 Rust 经 SHOW_DIALOG 发；不要 `kelp_window_presented`，Rust 按自己画的第一帧判断；加了 `QUIT_RELAUNCH`（"Restart Anyway" 先普通退出再起新版本）和 `kelp_app_handoff_windows_ready`（新进程的窗口都建好了）。
+
 旧进程这边：
 
 | 名字 | 用途 |
