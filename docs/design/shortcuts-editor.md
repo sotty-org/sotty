@@ -74,3 +74,17 @@ Shortcuts 独立页按 group 分组，支持名称/稳定ID/组合搜索、All /
 6. 在中文输入法组字状态、非 US 键盘布局、普通文本字段及 Settings 窗口分别检查焦点行为。应用备用组合仅在焦点终端生效，其他窗口使用菜单主组合。
 
 检查结果另记完成的受检树和日志；没有跑完的项目保持待验证。
+
+## 阶段三完成与验证（2026-10-27）
+
+已在 `dev/shortcuts-core` 完成，尚未合入 main。最终实现提交 `3fd1d663`，受检树 `290715011e89ce3b3cef147ea182ab83d1a9c118`，冻结主分支基线 `2ef8610b`。受检之后本分支仅补验证文档。其他会话随后更新的 main 不在本次验证结论内。
+
+独立复查修复了三处行为问题：显式覆盖默认组合也应允许恢复；重新打开 Settings 清理旧候选，普通刷新仍保留；开启 macOS Text Editing 与自定义组合冲突时拒绝写入。另补齐跨语言 fixture 中非空录制结果的覆盖。
+
+已完成的检查：
+
+- Rust workspace 检查采用 quick（相对冻结基线未改 core/vt/rec/Cargo，仅跳过 kelp-vt-difftest）：2,442 passed、0 failed、21 ignored。依赖锁、格式、全特性 clippy、release ffi-cli、许可证与 snapshot_bench 均通过，最终 `VERDICT ok`。
+- macOS 首次全套受检树 `f71203102d67457715ad39adf4149399d4040a63`：344 passed、1 failed、2 skipped。唯一失败是 fixture 的录制结果始终为空，现已补齐；两个跳过用例为运行时性能测量。
+- 修复后在最终受检树定向重跑 SettingsUITests、SettingsShortcutsTests、SettingsTests：31 passed、0 failed、0 skipped。未把首次全套与定向数字相加作为新的全套计数。构建有既有 Relaunch.swift actor 隔离及 Xcode 诊断警告，没有编译错误。
+
+原始日志与逐用例结果保存在 `/tmp/kelp-shortcuts-editor-review/logs/`；独立复查说明为 `/tmp/kelp-shortcuts-editor-review/review.md`。自动测试只使用隐藏窗口、进程内事件和离屏检查，没有注入系统键鼠或打开真实窗口。上面的真窗口手动验收仍待完成。
