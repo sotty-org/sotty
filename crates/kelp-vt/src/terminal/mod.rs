@@ -7,6 +7,7 @@ mod checksum;
 mod compress_tests;
 mod dcs;
 mod dispatch;
+mod handoff;
 mod keys;
 mod links;
 mod measure;

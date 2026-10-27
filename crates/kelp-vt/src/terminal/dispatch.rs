@@ -921,6 +921,18 @@ pub(super) struct SavedTitle {
 }
 
 impl SavedTitle {
+    /// 导出用（`crate::handoff`）：窗口标题、icon 标题（外层 None 表示只入栈了窗口标题）。
+    pub(super) fn parts(&self) -> (Option<&str>, Option<Option<&str>>) {
+        (
+            self.title.as_deref(),
+            self.icon.as_ref().map(Option::as_deref),
+        )
+    }
+
+    pub(super) fn from_parts(title: Option<String>, icon: Option<Option<String>>) -> Self {
+        SavedTitle { title, icon }
+    }
+
     pub(super) fn heap_bytes(&self) -> usize {
         self.title.as_ref().map_or(0, String::capacity)
             + self

@@ -1,7 +1,8 @@
 //! 一个屏幕（主屏或 alt screen）：存储、光标、字符集、保存的光标。
 
-use crate::charset::Charsets;
-use crate::storage::{Cell, PageList, RowFlags, RowMut, Semantic, Style, Tracked};
+use crate::charset::{Charset, Charsets};
+use crate::handoff::{self, In, Out};
+use crate::storage::{Cell, ListImport, PageList, RowFlags, RowMut, Semantic, Style, Tracked};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cursor {
@@ -204,4 +205,186 @@ impl Screen {
     pub(crate) fn row_index(&self, y: u16) -> usize {
         self.pages.active_base() + y as usize
     }
+}
+
+/// 导出、导入（`crate::handoff`）。
+impl Screen {
+    /// SCREEN 段：光标、字符集、保存的光标、kitty 键盘栈、保护模式、视口 pin、页链表的头。页另外一页
+    /// 一段（[`PageList::export_page`]）。
+    pub(crate) fn export(&self, out: &mut Out) {
+        export_cursor(out, &self.cursor);
+        export_charsets(out, &self.charsets);
+        out.b(self.saved.is_some());
+        if let Some(s) = &self.saved {
+            export_cursor(out, &s.cursor);
+            export_charsets(out, &s.charsets);
+            out.b(s.origin);
+        }
+        out.u(self.kitty.flags.into());
+        out.bytes(&self.kitty.stack);
+        out.u(match self.protection {
+            Protection::Off => 0,
+            Protection::Iso => 1,
+            Protection::Dec => 2,
+        });
+        out.u(self.viewport_pin.row);
+        out.u(self.viewport_pin.col.into());
+        self.pages.export_head(out);
+    }
+
+    /// 读 SCREEN 段。页链表要接着一页一页读（[`ListImport`]），读完用 [`Screen::with_pages`] 装上。
+    pub(crate) fn import(r: &mut In) -> handoff::Result<(ScreenImport, ListImport)> {
+        let cursor = import_cursor(r)?;
+        let charsets = import_charsets(r)?;
+        let saved = if r.b()? {
+            Some(Saved {
+                cursor: import_cursor(r)?,
+                charsets: import_charsets(r)?,
+                origin: r.b()?,
+            })
+        } else {
+            None
+        };
+        let flags = r.u8()?;
+        let stack = r.bytes()?;
+        if flags > 0b1_1111 || stack.len() > KITTY_STACK_MAX || stack.iter().any(|&f| f > 0b1_1111)
+        {
+            return handoff::corrupt("bad kitty keyboard flags");
+        }
+        let kitty = KittyKeyboard {
+            flags,
+            stack: stack.to_vec(),
+        };
+        let protection = match r.u()? {
+            0 => Protection::Off,
+            1 => Protection::Iso,
+            2 => Protection::Dec,
+            _ => return handoff::corrupt("bad protection mode"),
+        };
+        let viewport_pin = Tracked {
+            row: r.u()?,
+            col: r.u16()?,
+        };
+        let list = PageList::import_head(r)?;
+        Ok((
+            ScreenImport {
+                cursor,
+                charsets,
+                saved,
+                kitty,
+                protection,
+                viewport_pin,
+            },
+            list,
+        ))
+    }
+}
+
+/// [`Screen::import`] 读到的、页以外的部分。
+pub(crate) struct ScreenImport {
+    cursor: Cursor,
+    charsets: Charsets,
+    saved: Option<Saved>,
+    kitty: KittyKeyboard,
+    protection: Protection,
+    viewport_pin: Tracked,
+}
+
+impl ScreenImport {
+    /// 装上页链表。光标不在屏幕里就是坏数据。
+    pub(crate) fn with_pages(self, pages: PageList, rows: u16) -> handoff::Result<Screen> {
+        // DECSC 存的光标可以在屏外（`Terminal::check_invariants` 的文档），只查当前的光标。
+        if self.cursor.x >= pages.cols() || self.cursor.y >= rows {
+            return handoff::corrupt("cursor outside the screen");
+        }
+        Ok(Screen {
+            pages,
+            cursor: self.cursor,
+            charsets: self.charsets,
+            saved: self.saved,
+            pen_cache: None,
+            scrolled: 0,
+            kitty: self.kitty,
+            protection: self.protection,
+            viewport_pin: self.viewport_pin,
+        })
+    }
+
+    /// 光标和保存的光标用到的超链接 id，导入以后要查它们在表里。
+    pub(crate) fn link_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(&self.cursor)
+            .chain(self.saved.as_ref().map(|s| &s.cursor))
+            .filter_map(|c| c.link)
+    }
+}
+
+fn export_cursor(out: &mut Out, c: &Cursor) {
+    let Cursor {
+        x,
+        y,
+        pending_wrap,
+        pen,
+        link,
+        semantic,
+        input_ends_at_eol,
+        protected,
+    } = *c;
+    out.u(x.into());
+    out.u(y.into());
+    out.b(pending_wrap);
+    out.style(&pen);
+    out.u(link.map_or(0, u64::from));
+    out.u(semantic as u64);
+    out.b(input_ends_at_eol);
+    out.b(protected);
+}
+
+fn import_cursor(r: &mut In) -> handoff::Result<Cursor> {
+    Ok(Cursor {
+        x: r.u16()?,
+        y: r.u16()?,
+        pending_wrap: r.b()?,
+        pen: r.style()?,
+        link: Some(r.u32()?).filter(|&id| id != 0),
+        semantic: match r.u()? {
+            0 => Semantic::Output,
+            1 => Semantic::Input,
+            2 => Semantic::Prompt,
+            _ => return handoff::corrupt("bad semantic zone"),
+        },
+        input_ends_at_eol: r.b()?,
+        protected: r.b()?,
+    })
+}
+
+fn export_charsets(out: &mut Out, c: &Charsets) {
+    for g in c.g {
+        out.u(match g {
+            Charset::Ascii => 0,
+            Charset::DecSpecial => 1,
+        });
+    }
+    out.u(c.gl.into());
+    out.u(c.single_shift.map_or(0, |s| u64::from(s) + 1));
+}
+
+fn import_charsets(r: &mut In) -> handoff::Result<Charsets> {
+    let mut g = [Charset::Ascii; 4];
+    for slot in &mut g {
+        *slot = match r.u()? {
+            0 => Charset::Ascii,
+            1 => Charset::DecSpecial,
+            _ => return handoff::corrupt("bad charset"),
+        };
+    }
+    let gl = r.upto(3)? as u8;
+    let single_shift = match r.upto(4)? {
+        0 => None,
+        n => Some(n as u8 - 1),
+    };
+    Ok(Charsets {
+        g,
+        gl,
+        single_shift,
+    })
 }

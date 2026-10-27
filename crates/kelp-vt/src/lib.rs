@@ -17,6 +17,7 @@ pub mod unicode;
 mod base64;
 mod charset;
 mod graphics;
+pub mod handoff;
 mod modes;
 mod storage;
 mod terminal;

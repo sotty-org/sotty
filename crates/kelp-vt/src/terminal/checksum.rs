@@ -29,6 +29,11 @@ use crate::storage::{Cell, Style, Wide};
 pub(super) struct Flags(u8);
 
 impl Flags {
+    /// 导出用（`crate::handoff`）。
+    pub(super) fn bits(self) -> u8 {
+        self.0
+    }
+
     /// 不取负。
     const POSITIVE: u8 = 1;
     /// 不加 VT100 的视频属性。

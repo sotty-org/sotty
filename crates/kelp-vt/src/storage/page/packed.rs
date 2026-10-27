@@ -15,6 +15,8 @@ use super::super::Style;
 use super::super::cell::{Cell, ContentTag};
 use super::super::extra::Extra;
 use super::{Page, Row, RowFlags};
+use crate::handoff::{self, In, Out};
+use crate::storage::style::MAX_STYLE_CAP;
 
 /// 格子的低 24 位：内容。
 const CONTENT_BITS: u32 = 24;
@@ -140,7 +142,7 @@ impl Packed {
     }
 
     /// `page` 是空的、列数一样、装得下。
-    fn decode_into(&self, page: &mut Page) {
+    pub(super) fn decode_into(&self, page: &mut Page) {
         debug_assert!(page.rows.is_empty() && page.cols == self.cols);
         page.style_epoch = self.style_epoch;
         let mut r = Reader {
@@ -195,6 +197,10 @@ impl Packed {
 
     pub(crate) fn link_cells(&self) -> usize {
         self.link_cells as usize
+    }
+
+    pub(crate) fn cols(&self) -> u16 {
+        self.cols
     }
 
     /// 实际占的内存。
@@ -271,6 +277,137 @@ impl Reader<'_> {
             underline_color: self.color(),
             flags: CellFlags::from_bits_retain(self.get() as u16),
         }
+    }
+}
+
+/// 导出、导入（`crate::handoff`）：压着的页原样交，不解码。
+impl Packed {
+    /// 除了 `serial`（进程内的编号）以外的全部字段。行的 `off` 是 `i × cols`，不写。
+    pub(crate) fn export(&self, out: &mut Out) {
+        out.u(self.style_epoch.into());
+        out.u(self.cols.into());
+        out.u(self.rows.len() as u64);
+        for (row, &end) in self.rows.iter().zip(self.text_end.iter()) {
+            out.u(row.len.into());
+            out.u(row.flags.0.into());
+            out.u(end.into());
+        }
+        out.u(self.link_ids.len() as u64);
+        for &id in self.link_ids.iter() {
+            out.u(id.into());
+        }
+        out.u(self.link_cells.into());
+        out.bytes(&self.data);
+    }
+
+    /// [`Packed::export`] 的逆过程。`data` 先整个走一遍查过（[`Packed::verify`]），以后解码不会因为
+    /// 导入的字节不对而 panic。
+    pub(crate) fn import(r: &mut In, serial: u64) -> handoff::Result<Packed> {
+        let style_epoch = r.u32()?;
+        let cols = r.u16()?;
+        let n = r.u16()? as usize;
+        let mut rows = Vec::with_capacity(n);
+        let mut text_end = Vec::with_capacity(n);
+        for i in 0..n {
+            let len = r.u16()?;
+            let flags = RowFlags(r.u8()?);
+            let end = r.u32()?;
+            if len > cols || end & 0xffff > u32::from(cols) || end >> 17 != 0 {
+                return handoff::corrupt("packed row out of range");
+            }
+            rows.push(Row {
+                off: (i * cols as usize) as u32,
+                len,
+                flags,
+            });
+            text_end.push(end);
+        }
+        let ids = r.usize()?;
+        let mut link_ids = Vec::with_capacity(ids.min(n * cols as usize));
+        for _ in 0..ids {
+            link_ids.push(r.u32()?);
+        }
+        let link_cells = r.u32()?;
+        let data = r.bytes()?.into();
+        let p = Packed {
+            serial,
+            style_epoch,
+            cols,
+            rows,
+            text_end: text_end.into_boxed_slice(),
+            link_ids: link_ids.into_boxed_slice(),
+            link_cells,
+            data,
+        };
+        p.verify()?;
+        Ok(p)
+    }
+
+    /// 按 [`Packed::decode_into`] 的读法把 `data` 走一遍，不写格子：段长、样式 id、grapheme 和超链接的
+    /// 位置都在范围里，正好读完。
+    fn verify(&self) -> handoff::Result<()> {
+        let mut r = In::new(&self.data);
+        let styles = r.upto(MAX_STYLE_CAP as u64)?;
+        // 样式表要求表里的样式互不相同、没有默认样式（`StyleTable::adopt`）。
+        let mut seen = std::collections::HashSet::with_capacity(styles as usize);
+        for _ in 0..styles {
+            let mut color = || {
+                Ok(match r.raw(1)?[0] {
+                    0 => Color::DEFAULT,
+                    1 => Color::indexed(r.raw(1)?[0]),
+                    2 => {
+                        let c = r.raw(3)?;
+                        Color::rgb(Rgb::new(c[0], c[1], c[2]))
+                    }
+                    _ => return handoff::corrupt("bad color"),
+                })
+            };
+            let style = Style {
+                fg: color()?,
+                bg: color()?,
+                underline_color: color()?,
+                flags: CellFlags::from_bits_retain(r.u16()?),
+            };
+            if style.is_default() || !seen.insert(style) {
+                return handoff::corrupt("style table has a default or repeated style");
+            }
+        }
+        for row in &self.rows {
+            let mut x = 0;
+            while x < row.len() {
+                let run = r.usize()?;
+                let head = r.u()?;
+                if run == 0 || run > row.len() - x || head >> 40 != 0 {
+                    return handoff::corrupt("bad cell run");
+                }
+                if (head >> (32 - CONTENT_BITS)) & 0xffff > styles {
+                    return handoff::corrupt("style id out of range");
+                }
+                for _ in 0..run {
+                    r.upto((1 << CONTENT_BITS) - 1)?;
+                }
+                x += run;
+            }
+        }
+        let n = self.rows.len() as u64;
+        for _ in 0..r.u()? {
+            let (row, col) = (r.upto(n.saturating_sub(1))?, r.u16()?);
+            if col >= self.cols || n == 0 {
+                return handoff::corrupt("grapheme out of range");
+            }
+            let _ = row;
+            if std::str::from_utf8(r.bytes()?).is_err() {
+                return handoff::corrupt("grapheme is not UTF-8");
+            }
+        }
+        for _ in 0..r.u()? {
+            let (_row, col) = (r.upto(n.saturating_sub(1))?, r.u16()?);
+            if col >= self.cols || n == 0 {
+                return handoff::corrupt("link out of range");
+            }
+            r.u32()?;
+        }
+        r.done()
     }
 }
 

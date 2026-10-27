@@ -258,6 +258,82 @@ pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// 导出、导入（`crate::handoff`）：记录按原来的先后。
+impl StatusStore {
+    pub(crate) fn export(&self, out: &mut crate::handoff::Out) {
+        use kelp_core::{AgentState, BlockedKind};
+        out.u(self.records.len() as u64);
+        for s in &self.records {
+            let ProgramStatus {
+                id,
+                state,
+                kind,
+                progress,
+                app,
+                title,
+                msg,
+            } = s;
+            out.str(id);
+            out.u(match state {
+                AgentState::Idle => 0,
+                AgentState::Working => 1,
+                AgentState::Blocked => 2,
+                AgentState::Done => 3,
+                AgentState::Error => 4,
+            });
+            out.u(match kind {
+                None => 0,
+                Some(BlockedKind::Permission) => 1,
+                Some(BlockedKind::Question) => 2,
+                Some(BlockedKind::Auth) => 3,
+            });
+            out.u(progress.map_or(0, |p| u64::from(p) + 1));
+            out.opt_str(app.as_deref());
+            out.opt_str(title.as_deref());
+            out.opt_str(msg.as_deref());
+        }
+    }
+
+    pub(crate) fn import(r: &mut crate::handoff::In) -> crate::handoff::Result<StatusStore> {
+        use crate::handoff::corrupt;
+        use kelp_core::{AgentState, BlockedKind};
+        let n = r.usize()?;
+        let mut records = Vec::with_capacity(n.min(256));
+        for _ in 0..n {
+            let id = r.str()?.to_owned();
+            let state = match r.u()? {
+                0 => AgentState::Idle,
+                1 => AgentState::Working,
+                2 => AgentState::Blocked,
+                3 => AgentState::Done,
+                4 => AgentState::Error,
+                _ => return corrupt("bad program state"),
+            };
+            let kind = match r.u()? {
+                0 => None,
+                1 => Some(BlockedKind::Permission),
+                2 => Some(BlockedKind::Question),
+                3 => Some(BlockedKind::Auth),
+                _ => return corrupt("bad blocked kind"),
+            };
+            let progress = match r.upto(101)? {
+                0 => None,
+                p => Some(p as u8 - 1),
+            };
+            records.push(ProgramStatus {
+                id,
+                state,
+                kind,
+                progress,
+                app: r.opt_str()?.map(str::to_owned),
+                title: r.opt_str()?.map(str::to_owned),
+                msg: r.opt_str()?.map(str::to_owned),
+            });
+        }
+        Ok(StatusStore { records })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

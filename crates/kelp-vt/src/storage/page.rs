@@ -10,6 +10,8 @@ mod packed;
 
 pub(crate) use packed::Packed;
 
+use crate::handoff::{self, In, Out};
+
 /// 每行的标志位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowFlags(u8);
@@ -175,6 +177,35 @@ impl Page {
 
     pub(crate) fn cap(&self) -> u16 {
         self.cap
+    }
+
+    /// 导出常驻的页（`crate::handoff`）：先用压缩页的编码压，再加容量和样式表的状态。
+    pub(crate) fn export_live(&self, out: &mut Out) {
+        self.pack().export(out);
+        out.u(self.cap.into());
+        out.u(self.styles.cap() as u64);
+        out.u(self.style_backoff.into());
+    }
+
+    /// [`Page::export_live`] 的逆过程：按原来的容量解成常驻的页。
+    pub(crate) fn import_live(r: &mut In, serial: u64) -> handoff::Result<Page> {
+        let packed = Packed::import(r, serial)?;
+        let cap = r.u16()?;
+        if packed.cols() == 0 || (cap as usize) < packed.rows.len().max(1) {
+            return handoff::corrupt("page capacity too small");
+        }
+        if cap as usize * packed.cols() as usize > handoff::MAX_PAGE_CELLS {
+            return handoff::corrupt("page capacity too large");
+        }
+        let style_cap = r.usize()?;
+        let backoff = r.u32()?;
+        let mut page = Page::new(packed.cols(), cap, serial);
+        packed.decode_into(&mut page);
+        if !page.styles.set_cap(style_cap) {
+            return handoff::corrupt("style table capacity out of range");
+        }
+        page.style_backoff = backoff;
+        Ok(page)
     }
 
     pub(crate) fn is_full(&self) -> bool {
