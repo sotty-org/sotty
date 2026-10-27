@@ -1,6 +1,6 @@
 # kelp-vt：scrollback 压缩
 
-> 2026-10-26 · R3（kelp-vt 部分）、R4（kelp-core 接口和 kelp-term 的调度，§8）、R5（测量，§9）。默认上限 50 MiB 在 appcore 的 `setup::term_config`。appcore 发 `PtyMsg::Activity` 的部分另做。
+> 2026-10-26 · R3（kelp-vt 部分）、R4（kelp-core 接口和 kelp-term 的调度，§8）、R5（测量，§9）。默认上限 50 MiB 在 appcore 的 `setup::term_config`。appcore 发 `PtyMsg::Activity` 见 §8。
 > 标注：【事实】读过代码或测过；【推断】没验证；【待验证】要等测量。
 
 ## 1. 做什么
@@ -121,7 +121,10 @@ kelp-term 的 PTY 线程（`io.rs` 的 `Compress`）调用它们：
 - **先读**：这一轮有 PTY 可读时不压。读的时候计数变了就重新计时；没变（全屏程序在原地重画）就下一轮再压，所以持续重画的 TUI 也能压。这一条没有测试：测试分不出"这一轮可读"。
 - poll 的超时取 DEC 2026 这类定时器和压缩到期时间里早的那个。
 
-appcore 的部分（另做）：`refresh_snapshot` 写完快照、放锁以后读 `compression_activity()`，和上次发过的不一样就发 `PtyMsg::Activity`。
+appcore 的部分：`Pane::refresh_snapshot` 在锁里写完快照以后读 `compression_activity()`（写快照时解开了页，计数会变，所以最后读），放锁以后和上次看到的比，变了就发 `PtyMsg::Activity`（`note_activity`）。
+- 只在这里查：主线程解页只发生在写快照和选词时，之后都会重画；resize 另发 `PtyMsg::Resize`；不画的 pane 不写快照，没有解开的页。计数只增不减，下一帧一定看得到。
+- 有大量输出时每次换页计数都变，基本每帧发一条。【实测】2026-10-27，release，loadavg 6–15：一次发送（channel 加唤醒 poll）p50 1.5–2.3 µs，p99 9–43 µs，最大 2.5 ms（6000 次里一次，负载升到 15 时）。p50 不到 120 Hz 一帧的 0.03%，不加过滤。
+- 测试：`pane.rs` 的 `scrolling_into_packed_history_sends_activity_once`，视口滚进压着的页、取快照解开了页，只发一条；再取快照、计数没变，不发。
 
 测试：
 - kelp-term `io.rs` 的单元测试：计数没变不往后推、没拿到锁 250 ms 后再试、`Pending` 隔 1 ms、`Complete`/`Unsupported` 以后不醒、压的时候记下计数；
@@ -172,6 +175,5 @@ appcore 的部分（另做）：`refresh_snapshot` 写完快照、放锁以后�
 
 ## 10. 还没做
 
-- appcore：`refresh_snapshot` 里发 `PtyMsg::Activity`（§8）。在这之前，空闲的 shell 里翻完历史，解开的页一直常驻，要等下一次有输出才重新计时。
 - 改列数的峰值：全部常驻时 reflow 写完以前旧页没有全部释放，400×120 时 footprint 到上限的 2 倍多（§9）。用户 2026-10-27 同意先把默认改成 50 MiB，降峰值另开一支：reflow 边写边释放旧页。
 - 翻历史时解页太慢：rgb 这种每格一种颜色的内容，一步最多 6.5 ms（§9），120 Hz 下会掉帧。现在不修。
