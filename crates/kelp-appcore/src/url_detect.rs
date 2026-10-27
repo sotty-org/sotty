@@ -58,10 +58,14 @@ impl std::fmt::Debug for DetectedLink {
     }
 }
 
-/// 第 1 阶段认的路径扩展名（§8 P1）：图片、PDF、网页。⌘点击交给系统默认的 app。
+/// 认的路径扩展名（§8 P1）：图片、PDF、网页、音视频、纯文本和数据。⌘点击交给系统默认的 app。
+/// 只放默认 app 打开以后只显示、播放的类型；打开就会运行代码、安装东西、导入数据的不放（`.app`、
+/// `.command`、`.sh`、`.py`、`.pkg`、`.webloc` 之类，测试里列着）。网页（含 SVG）里的脚本在浏览器
+/// 里跑，和 `.html` 一样算显示。
 pub const OPEN_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "svg", "bmp", "tif", "tiff", "avif",
-    "ico", "pdf", "html", "htm",
+    "ico", "pdf", "html", "htm", "mp4", "mov", "m4v", "mp3", "m4a", "wav", "md", "txt", "log",
+    "csv", "json",
 ];
 
 const SCHEMES: &[&str] = &["https", "http", "file"];
