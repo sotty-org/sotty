@@ -16,6 +16,7 @@ mod mouse;
 mod notify;
 mod ops;
 mod osc;
+mod read_view;
 mod screen;
 mod search;
 mod selection;
@@ -39,6 +40,7 @@ use crate::modes::{Mode, ModeSet};
 use crate::parser::Parser;
 use crate::storage::{Cell, FxHashMap, PageList, Semantic, Tracked};
 pub use memory::MemoryStats;
+pub use read_view::{ViewRead, ViewRequest, ViewStart};
 use screen::{Cursor, Screen};
 
 /// 解析器之外的全部状态。

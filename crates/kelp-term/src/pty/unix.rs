@@ -41,7 +41,7 @@ use signal_hook::low_level::{pipe as signal_pipe, unregister as unregister_signa
 use signal_hook::{SigId, consts as sigconsts};
 
 use crate::pty::{OnResize, PtySize};
-use crate::pty::{ChildEvent, EventedPty, EventedReadWrite, Options};
+use crate::pty::{Argv0, ChildEvent, EventedPty, EventedReadWrite, Options};
 
 // Interest in PTY read/writes.
 pub(crate) const PTY_READ_WRITE_TOKEN: usize = 0;
@@ -257,21 +257,35 @@ pub fn default_shell() -> PathBuf {
     ShellUser::from_env().map(|user| PathBuf::from(user.shell)).unwrap_or_default()
 }
 
+// Kelp: 加了 args，argv0 在这里不管。
 #[cfg(not(target_os = "macos"))]
-fn default_shell_command(shell: &str, _user: &str, _home: &str) -> Command {
-    Command::new(shell)
+fn default_shell_command(
+    shell: &str,
+    _user: &str,
+    _home: &str,
+    args: &[String],
+    _argv0: Argv0,
+) -> Command {
+    let mut command = Command::new(shell);
+    command.args(args);
+    command
 }
 
 #[cfg(target_os = "macos")]
-fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
-    let shell_name = shell.rsplit('/').next().unwrap();
-
+fn default_shell_command(
+    shell: &str,
+    user: &str,
+    home: &str,
+    args: &[String],
+    argv0: Argv0,
+) -> Command {
     // On macOS, use the `login` command so the shell will appear as a tty session.
     let mut login_command = Command::new("/usr/bin/login");
 
     // Exec the shell with argv[0] prepended by '-' so it becomes a login shell.
     // `login` normally does this itself, but `-l` disables this.
-    let exec = format!("exec -a -{} {}", shell_name, shell);
+    // Kelp: argv[0] 不一定带 '-'，后面可以跟参数；每一项都经 zsh_quote。
+    let exec = default_shell_exec(shell, args, argv0);
 
     // Since we use -l, `login` will not change directory to the user's home. However,
     // `login` only checks the current working directory for a .hushlogin file, causing
@@ -288,6 +302,33 @@ fn default_shell_command(shell: &str, user: &str, home: &str) -> Command {
     let flags = if has_home_hushlogin { "-qflp" } else { "-flp" };
     login_command.args([flags, user, "/bin/zsh", "-fc", &exec]);
     login_command
+}
+
+/// Kelp: macOS 上交给 `/bin/zsh -fc` 的那一行：`exec -a <argv0> <shell> <args…>`。
+#[cfg(target_os = "macos")]
+fn default_shell_exec(shell: &str, args: &[String], argv0: Argv0) -> String {
+    let shell_name = shell.rsplit('/').next().unwrap();
+    let argv0 = match argv0 {
+        Argv0::Login => format!("-{shell_name}"),
+        Argv0::Name => shell_name.to_owned(),
+    };
+    let mut exec = format!("exec -a {} {}", zsh_quote(&argv0), zsh_quote(shell));
+    for arg in args {
+        exec.push(' ');
+        exec.push_str(&zsh_quote(arg));
+    }
+    exec
+}
+
+/// Kelp: 让 zsh 把 `s` 原样当成一个词。只含 `[A-Za-z0-9_./+-]` 的串不加引号（默认的
+/// `exec -a -zsh /bin/zsh` 因此和以前一样），其余的用单引号包起来，里面的 `'` 写成 `'\''`。
+#[cfg(target_os = "macos")]
+fn zsh_quote(s: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"_./+-".contains(&b);
+    if !s.is_empty() && s.bytes().all(plain) {
+        return s.into();
+    }
+    format!("'{}'", s.replace('\'', "'\\''")).into()
 }
 
 // Kelp: 子进程要检查的 fd 号的上界（不含）。
@@ -346,7 +387,14 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
         cmd.args(shell.args.as_slice());
         cmd
     } else {
-        default_shell_command(&user.shell, &user.user, &user.home)
+        // Kelp: 默认 shell 也能带参数、选 argv[0]（shell integration）。
+        default_shell_command(
+            &user.shell,
+            &user.user,
+            &user.home,
+            &config.default_shell_args,
+            config.default_shell_argv0,
+        )
     };
 
     // Setup child stdin/stdout/stderr as slave fd of PTY.
@@ -1108,4 +1156,69 @@ fn into_handoff_unregisters_sigchld() {
     // `into_handoff` 不收尸，这里收。
     // SAFETY: 只收这个 pid。
     assert_eq!(unsafe { libc::waitpid(pid, ptr::null_mut(), 0) }, pid);
+}
+
+// Kelp: 默认情况（不带参数、登录 shell）的 exec 行和加参数以前逐字节相同。
+#[cfg(target_os = "macos")]
+#[test]
+fn default_shell_exec_is_unchanged_without_args() {
+    assert_eq!(default_shell_exec("/bin/zsh", &[], Argv0::Login), "exec -a -zsh /bin/zsh");
+    assert_eq!(
+        default_shell_exec("/opt/homebrew/bin/fish", &[], Argv0::Login),
+        "exec -a -fish /opt/homebrew/bin/fish"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn zsh_quote_quotes_only_when_needed() {
+    for plain in ["/bin/zsh", "-bash", "a_b.c+d-e/f"] {
+        assert_eq!(zsh_quote(plain), plain);
+    }
+    for (raw, quoted) in [
+        ("", "''"),
+        ("/Applications/My Shells/bash", "'/Applications/My Shells/bash'"),
+        ("it's", r"'it'\''s'"),
+        ("$HOME", "'$HOME'"),
+        ("`id`", "'`id`'"),
+        ("a\nb", "'a\nb'"),
+        ("~", "'~'"),
+    ] {
+        assert_eq!(zsh_quote(raw), quoted);
+    }
+}
+
+// Kelp: 真的交给 `/bin/zsh -fc`，shell 收到的 argv[0] 和参数要和给的一字不差。shell 是指向 /bin/sh
+// 的符号链接，放在名字带空格和单引号的目录里；`sh -c` 不带多余参数时 `$0` 就是 argv[0]。
+#[cfg(target_os = "macos")]
+#[test]
+fn default_shell_exec_passes_argv_through_zsh_unchanged() {
+    let dir = std::env::temp_dir().join(format!("kelp exec 'q' {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shell = dir.join("my sh");
+    let _ = std::fs::remove_file(&shell);
+    std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+    let shell = shell.to_str().unwrap();
+    let print = r#"printf '%s|' "$0"; printf '%s\n' "$KELP_ARGS""#.to_owned();
+    for argv0 in [Argv0::Login, Argv0::Name] {
+        let exec = default_shell_exec(shell, &["-c".to_owned(), print.clone()], argv0);
+        let out = Command::new("/bin/zsh")
+            .args(["-fc", &exec])
+            .env("KELP_ARGS", "ok")
+            .output()
+            .unwrap();
+        let want = match argv0 {
+            Argv0::Login => "-my sh|ok\n",
+            Argv0::Name => "my sh|ok\n",
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{exec}");
+    }
+    // 参数逐个原样到达：用 `sh -c '…' zero a b …`，$@ 是后面那些。
+    let args: Vec<String> = ["-c", r#"printf '<%s>' "$@""#, "zero", "a b", "it's", "$HOME", "`id`", "x\ny", ""]
+        .map(str::to_owned)
+        .to_vec();
+    let exec = default_shell_exec(shell, &args, Argv0::Name);
+    let out = Command::new("/bin/zsh").args(["-fc", &exec]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "<a b><it's><$HOME><`id`><x\ny><>");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -1,0 +1,137 @@
+[
+  {
+    "label": "round1-base",
+    "load_before": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "load_after": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "output": "== 200x50\nfull rewrite                 p50  65.42\u00b5s  p99 119.50\u00b5s  max 234.62\u00b5s\nall rows dirty, reused       p50  24.12\u00b5s  p99  57.75\u00b5s  max  65.25\u00b5s\none row dirty (typing)       p50 625.00ns  p99 833.00ns  max 958.00ns\nscroll one line              p50 667.00ns  p99 875.00ns  max   2.42\u00b5s\n== 400x120\nfull rewrite                 p50 132.67\u00b5s  p99 211.92\u00b5s  max 266.33\u00b5s\nall rows dirty, reused       p50 112.83\u00b5s  p99 188.96\u00b5s  max 402.62\u00b5s\none row dirty (typing)       p50   1.12\u00b5s  p99   1.42\u00b5s  max   1.79\u00b5s\nscroll one line              p50   1.21\u00b5s  p99   1.42\u00b5s  max   3.12\u00b5s\n",
+    "stderr": ""
+  },
+  {
+    "label": "round1-head",
+    "load_before": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "load_after": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "output": "== 200x50\nfull rewrite                 p50  27.17\u00b5s  p99  44.96\u00b5s  max  63.38\u00b5s\nall rows dirty, reused       p50  22.88\u00b5s  p99  28.33\u00b5s  max  31.79\u00b5s\none row dirty (typing)       p50 625.00ns  p99 792.00ns  max   1.08\u00b5s\nscroll one line              p50 708.00ns  p99 917.00ns  max   3.88\u00b5s\n== 400x120\nfull rewrite                 p50 128.67\u00b5s  p99 143.79\u00b5s  max 173.17\u00b5s\nall rows dirty, reused       p50 113.88\u00b5s  p99 291.79\u00b5s  max   1.89ms\none row dirty (typing)       p50   1.17\u00b5s  p99   2.67\u00b5s  max  10.62\u00b5s\nscroll one line              p50   2.29\u00b5s  p99   4.67\u00b5s  max  46.54\u00b5s\n",
+    "stderr": ""
+  },
+  {
+    "label": "round1-read-view",
+    "load_before": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "load_after": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "output": "size=120x40\nlive_read: p50_ns=14958 p99_ns=34458 allocations_per_read=78.00 allocated_bytes_per_read=936.00\ndesktop_after_remote=false: p50_ns=583 p99_ns=625\ndesktop_after_remote=true: p50_ns=667 p99_ns=2375\nlive_read_large_history: p50_ns=14584 p99_ns=49459 allocations_per_read=78.00 allocated_bytes_per_read=936.00\ncompressed_history_read: p50_ns=133083 p99_ns=325083 allocations_per_read=97.00 allocated_bytes_per_read=989844.00\nsize=400x120\nlive_read: p50_ns=153041 p99_ns=186875 allocations_per_read=238.00 allocated_bytes_per_read=2856.00\ndesktop_after_remote=false: p50_ns=1583 p99_ns=2542\ndesktop_after_remote=true: p50_ns=1625 p99_ns=2083\nlive_read_large_history: p50_ns=154750 p99_ns=208458 allocations_per_read=238.00 allocated_bytes_per_read=2856.00\ncompressed_history_read: p50_ns=263750 p99_ns=307209 allocations_per_read=255.00 allocated_bytes_per_read=957864.00\n",
+    "stderr": ""
+  },
+  {
+    "label": "round2-head",
+    "load_before": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "load_after": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "output": "== 200x50\nfull rewrite                 p50  27.25\u00b5s  p99  40.71\u00b5s  max  52.50\u00b5s\nall rows dirty, reused       p50  23.12\u00b5s  p99  27.33\u00b5s  max  33.54\u00b5s\none row dirty (typing)       p50 625.00ns  p99 750.00ns  max   1.17\u00b5s\nscroll one line              p50 667.00ns  p99   1.00\u00b5s  max   1.96\u00b5s\n== 400x120\nfull rewrite                 p50 131.42\u00b5s  p99 150.29\u00b5s  max 181.62\u00b5s\nall rows dirty, reused       p50 110.38\u00b5s  p99 127.79\u00b5s  max 159.29\u00b5s\none row dirty (typing)       p50   1.17\u00b5s  p99   1.46\u00b5s  max   1.67\u00b5s\nscroll one line              p50   1.21\u00b5s  p99   1.67\u00b5s  max   2.12\u00b5s\n",
+    "stderr": ""
+  },
+  {
+    "label": "round2-base",
+    "load_before": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "load_after": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "output": "== 200x50\nfull rewrite                 p50  27.46\u00b5s  p99  34.62\u00b5s  max  43.46\u00b5s\nall rows dirty, reused       p50  23.54\u00b5s  p99  30.67\u00b5s  max  39.75\u00b5s\none row dirty (typing)       p50 625.00ns  p99 792.00ns  max   1.17\u00b5s\nscroll one line              p50 708.00ns  p99   1.00\u00b5s  max   1.88\u00b5s\n== 400x120\nfull rewrite                 p50 130.21\u00b5s  p99 144.92\u00b5s  max 170.58\u00b5s\nall rows dirty, reused       p50 114.21\u00b5s  p99 230.79\u00b5s  max 269.17\u00b5s\none row dirty (typing)       p50   1.12\u00b5s  p99   1.29\u00b5s  max   2.33\u00b5s\nscroll one line              p50   1.29\u00b5s  p99   1.54\u00b5s  max   3.04\u00b5s\n",
+    "stderr": ""
+  },
+  {
+    "label": "round2-read-view",
+    "load_before": [
+      7.23291015625,
+      10.09326171875,
+      9.8447265625
+    ],
+    "load_after": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "output": "size=120x40\nlive_read: p50_ns=14625 p99_ns=32791 allocations_per_read=78.00 allocated_bytes_per_read=936.00\ndesktop_after_remote=true: p50_ns=667 p99_ns=1041\ndesktop_after_remote=false: p50_ns=584 p99_ns=750\nlive_read_large_history: p50_ns=13625 p99_ns=31708 allocations_per_read=78.00 allocated_bytes_per_read=936.00\ncompressed_history_read: p50_ns=133166 p99_ns=218583 allocations_per_read=97.00 allocated_bytes_per_read=989844.00\nsize=400x120\nlive_read: p50_ns=152500 p99_ns=197625 allocations_per_read=238.00 allocated_bytes_per_read=2856.00\ndesktop_after_remote=true: p50_ns=1666 p99_ns=2333\ndesktop_after_remote=false: p50_ns=1584 p99_ns=2000\nlive_read_large_history: p50_ns=156666 p99_ns=366334 allocations_per_read=238.00 allocated_bytes_per_read=2856.00\ncompressed_history_read: p50_ns=263458 p99_ns=304125 allocations_per_read=255.00 allocated_bytes_per_read=957864.00\n",
+    "stderr": ""
+  },
+  {
+    "label": "round3-base",
+    "load_before": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "load_after": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "output": "== 200x50\nfull rewrite                 p50  27.67\u00b5s  p99  37.58\u00b5s  max  45.46\u00b5s\nall rows dirty, reused       p50  23.62\u00b5s  p99  29.25\u00b5s  max  31.58\u00b5s\none row dirty (typing)       p50 625.00ns  p99 792.00ns  max 958.00ns\nscroll one line              p50 708.00ns  p99   1.08\u00b5s  max   1.67\u00b5s\n== 400x120\nfull rewrite                 p50 131.79\u00b5s  p99 162.46\u00b5s  max 182.46\u00b5s\nall rows dirty, reused       p50 112.38\u00b5s  p99 128.42\u00b5s  max 163.12\u00b5s\none row dirty (typing)       p50   1.12\u00b5s  p99   1.42\u00b5s  max   1.79\u00b5s\nscroll one line              p50   1.25\u00b5s  p99   3.12\u00b5s  max   5.46\u00b5s\n",
+    "stderr": ""
+  },
+  {
+    "label": "round3-head",
+    "load_before": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "load_after": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "output": "== 200x50\nfull rewrite                 p50  26.75\u00b5s  p99  32.88\u00b5s  max  39.88\u00b5s\nall rows dirty, reused       p50  22.79\u00b5s  p99  27.54\u00b5s  max  39.04\u00b5s\none row dirty (typing)       p50 625.00ns  p99 792.00ns  max   1.29\u00b5s\nscroll one line              p50 667.00ns  p99 916.00ns  max   1.54\u00b5s\n== 400x120\nfull rewrite                 p50 130.54\u00b5s  p99 150.12\u00b5s  max 176.88\u00b5s\nall rows dirty, reused       p50 111.46\u00b5s  p99 130.42\u00b5s  max 153.08\u00b5s\none row dirty (typing)       p50   1.12\u00b5s  p99   1.42\u00b5s  max   2.00\u00b5s\nscroll one line              p50   1.29\u00b5s  p99   1.75\u00b5s  max   2.21\u00b5s\n",
+    "stderr": ""
+  },
+  {
+    "label": "round3-read-view",
+    "load_before": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "load_after": [
+      7.7744140625,
+      10.15771484375,
+      9.86865234375
+    ],
+    "output": "size=120x40\nlive_read: p50_ns=14625 p99_ns=21958 allocations_per_read=78.00 allocated_bytes_per_read=936.00\ndesktop_after_remote=false: p50_ns=584 p99_ns=792\ndesktop_after_remote=true: p50_ns=625 p99_ns=833\nlive_read_large_history: p50_ns=14500 p99_ns=21167 allocations_per_read=78.00 allocated_bytes_per_read=936.00\ncompressed_history_read: p50_ns=130125 p99_ns=149167 allocations_per_read=97.00 allocated_bytes_per_read=989844.00\nsize=400x120\nlive_read: p50_ns=153584 p99_ns=224333 allocations_per_read=238.00 allocated_bytes_per_read=2856.00\ndesktop_after_remote=false: p50_ns=1584 p99_ns=1750\ndesktop_after_remote=true: p50_ns=1625 p99_ns=5833\nlive_read_large_history: p50_ns=153750 p99_ns=181708 allocations_per_read=238.00 allocated_bytes_per_read=2856.00\ncompressed_history_read: p50_ns=260167 p99_ns=299333 allocations_per_read=255.00 allocated_bytes_per_read=957864.00\n",
+    "stderr": ""
+  }
+]

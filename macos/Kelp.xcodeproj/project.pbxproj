@@ -486,6 +486,9 @@
 				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/.zshenv",
 				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/.zshrc",
 				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/zsh/LICENSE-vscode.txt",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/bash/LICENSE-vscode.txt",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/bash/kelp.bash",
+				"$(SRCROOT)/../crates/kelp-appcore/shell-integration/fish/kelp.fish",
 			);
 			name = "Copy Command Line Tool and Shell Integration";
 			outputFileListPaths = (
@@ -497,10 +500,13 @@
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/.zshenv",
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/.zshrc",
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/zsh/LICENSE-vscode.txt",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/bash/LICENSE-vscode.txt",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/bash/kelp.bash",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/shell-integration/fish/kelp.fish",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# 命令行工具和 zsh 的 shell integration 脚本放进 app（docs/design/macos-shell.md §3.9、§4.1）。\n# Copy Files 阶段不能改名，cargo 编出来的是 kelp，包里要叫 kelp-cli（主程序叫 Kelp，APFS 默认不分\n# 大小写）。输入和输出逐个文件声明（脚本沙盒只让碰声明过的）；文件列表由 scripts/gen-xcodeproj.py\n# 扫描 shell-integration/zsh 生成，那里加了文件要重新生成，kelp-appcore 的测试会检查。\nset -eu\ncli=\"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/kelp-cli\"\n# 要在 app 整体签名之前签好里面的可执行文件。codesign 会在文件旁边写临时文件，沙盒不让在包里写\n# 没声明的文件，所以先在 TEMP_DIR 里签好再拷进去。先删再拷：沙盒里 ditto 不能覆盖已有的文件。\n# 标识写死：不写时 codesign 按文件名加二进制的 UUID 取，每次重编都变；用证书签时它进 designated\n# requirement，变了系统给的权限就对不上（docs/design/macos-shell.md §4.4）。\nsigned=\"$TEMP_DIR/kelp-cli\"\nrm -f \"$signed\" \"$cli\"\ncp \"$KELP_RUST_LIB_DIR/kelp\" \"$signed\"\ncodesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \\\n    --identifier com.hjdmlabs.kelp.cli \"$signed\"\ncp \"$signed\" \"$cli\"\nsrc=\"$SRCROOT/../crates/kelp-appcore/shell-integration/zsh\"\ndst=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/shell-integration/zsh\"\nmkdir -p \"$dst\"\nfor file in .zlogin .zprofile .zshenv .zshrc LICENSE-vscode.txt; do\n    rm -f \"$dst/$file\"\n    cp \"$src/$file\" \"$dst/$file\"\ndone\n";
+			shellScript = "# 命令行工具和 shell integration 脚本放进 app（docs/design/macos-shell.md §3.9、§4.1）。\n# Copy Files 阶段不能改名，cargo 编出来的是 kelp，包里要叫 kelp-cli（主程序叫 Kelp，APFS 默认不分\n# 大小写）。输入和输出逐个文件声明（脚本沙盒只让碰声明过的）；文件列表由 scripts/gen-xcodeproj.py\n# 扫描 shell-integration 下的 zsh、bash、fish 生成，那里加了文件要重新生成，kelp-appcore 的测试会检查。\nset -eu\ncli=\"$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/kelp-cli\"\n# 要在 app 整体签名之前签好里面的可执行文件。codesign 会在文件旁边写临时文件，沙盒不让在包里写\n# 没声明的文件，所以先在 TEMP_DIR 里签好再拷进去。先删再拷：沙盒里 ditto 不能覆盖已有的文件。\n# 标识写死：不写时 codesign 按文件名加二进制的 UUID 取，每次重编都变；用证书签时它进 designated\n# requirement，变了系统给的权限就对不上（docs/design/macos-shell.md §4.4）。\nsigned=\"$TEMP_DIR/kelp-cli\"\nrm -f \"$signed\" \"$cli\"\ncp \"$KELP_RUST_LIB_DIR/kelp\" \"$signed\"\ncodesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --timestamp=none \\\n    --identifier com.hjdmlabs.kelp.cli \"$signed\"\ncp \"$signed\" \"$cli\"\nsrc=\"$SRCROOT/../crates/kelp-appcore/shell-integration\"\ndst=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/shell-integration\"\nfor file in zsh/.zlogin zsh/.zprofile zsh/.zshenv zsh/.zshrc zsh/LICENSE-vscode.txt bash/LICENSE-vscode.txt bash/kelp.bash fish/kelp.fish; do\n    mkdir -p \"$dst/${file%/*}\"\n    rm -f \"$dst/$file\"\n    cp \"$src/$file\" \"$dst/$file\"\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

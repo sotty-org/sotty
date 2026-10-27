@@ -1,0 +1,18 @@
+{
+  "date": "2026-10-27",
+  "cpu": "Apple M5",
+  "os": "macOS 27.0.1",
+  "rustc": "1.98.1 (48a229cea 2026-09-01)",
+  "profile": "release",
+  "baseline": "9093759d06be97e3ac3d50df83a1059fcc453c9d",
+  "implementation": "d58757756c801cfe2a973d5247db77e55ea7a98b",
+  "rounds": 3,
+  "shared_slots": "both held during all timing runs",
+  "measurements_sha256": "d6e56043f7924e73e0137676c1c70b367cc86b9f5a0c5b87a699a1f59d726e0a",
+  "binaries_sha256": {
+    "snapshot-base": "2e154afd8e54bd4cd9630e0b7a06aac1b018fa9fda4533a1c9c658e4e05a044b",
+    "snapshot-head": "82dda18655764ae4fdca1edeb25e02ecdbd74ba3e0f9d1800e1493a7fa324b0f",
+    "read-view": "2f24c5f5e1894940c5cb1576859fce0c9fb2bcaa5445d776edddfc9950782433"
+  },
+  "scope": "synchronous kernel calls; not lock acquisition, network or rendering; allocator counter is System heap only"
+}
