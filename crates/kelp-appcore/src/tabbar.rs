@@ -515,7 +515,8 @@ fn tabs_bar(chrome: &Chrome) -> Rect {
 
 /// 角落里的按钮，靠右：tab 在上方时离窗口右边 [`BUTTON_INSET_STRIP`]（和 `chrome::layout` 算角落
 /// 宽度时一样），footer 里离侧栏边 [`BUTTON_INSET`]。角落有宽度时总放得下：上方布局放不下时角落
-/// 宽度为 0，footer 至少是 `chrome::SQUEEZED_SIDEBAR` 宽。没有角落时就是角落本身（宽度为 0）。
+/// 宽度为 0，footer 比 `chrome::SQUEEZED_SIDEBAR` 窄时也是 0（`chrome::layout`）。没有角落时就是
+/// 角落本身（宽度为 0）。
 fn corner_button(corner: Rect, footer: bool) -> Rect {
     if corner.w <= 0.0 {
         return corner;
@@ -6005,6 +6006,26 @@ mod tests {
         for placement in [TabPlacement::Left, TabPlacement::Right] {
             let l = layout_for(&corner_chrome(placement, true), 2, 0.0);
             assert_eq!(l.restart.w, 0.0);
+        }
+    }
+
+    /// 不管窗口多窄，重启按钮都在侧栏里（复查实测过：没有保护时窗口宽 20 pt 的按钮 x 是 −14）。
+    #[test]
+    fn the_restart_button_stays_inside_a_tiny_sidebar() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            for width in [20.0, 30.0, 60.0, 95.5, 96.0, 120.0, 400.0] {
+                let c = crate::chrome::layout(&crate::chrome::ChromeInput {
+                    width,
+                    min_grid_width: 300.0,
+                    ..corner_input(placement)
+                });
+                let r = layout_for(&c, 2, 0.0).restart;
+                if r.w > 0.0 {
+                    let s = c.tab_strip;
+                    let what = format!("{placement:?} {width}: {r:?} in {s:?}");
+                    assert!(r.x >= s.x && r.x + r.w <= s.x + s.w, "{what}");
+                }
+            }
         }
     }
 }

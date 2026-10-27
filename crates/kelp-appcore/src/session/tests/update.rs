@@ -197,3 +197,59 @@ fn voiceover_finds_the_restart_button_last() {
         );
     }
 }
+
+/// 改窗口大小（`resized` 走 `relayout`）和换 scale 时角落还在，跟着新的尺寸走：这一帧就画对，不等
+/// 下一轮的 `relayout_if_changed`。
+#[test]
+#[cfg(target_os = "macos")]
+fn resizing_keeps_the_corner() {
+    for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+        let mut h = window(placement);
+        h.app.set_update_available(update(UpdateKind::NewBuild));
+        h.app.resized(WIN, (900, 560));
+        let w = h.app.windows.view(WIN).unwrap();
+        assert_eq!(w.chrome_input.corner_items, 1, "{placement:?}");
+        let c = w.chrome.corner;
+        match placement {
+            TabPlacement::Top => assert_eq!((c.x + c.w, c.w), (900.0, 38.0)),
+            _ => assert_eq!(
+                (c.y + c.h, c.h),
+                (560.0, chrome::FOOTER_HEIGHT),
+                "{placement:?}"
+            ),
+        }
+        h.app.scale_changed(WIN, 2.0);
+        let w = h.app.windows.view(WIN).unwrap();
+        assert_eq!(
+            w.chrome_input.corner_items, 1,
+            "{placement:?} after the scale"
+        );
+        assert!(w.chrome.corner.w > 0.0, "{placement:?} after the scale");
+    }
+}
+
+/// 在重启按钮上右键（Ctrl+点击走同一处）弹的是 tab 栏空白处的菜单，和 +、侧栏开关一样；不重启。
+#[test]
+#[cfg(target_os = "macos")]
+fn right_clicking_the_restart_button_shows_the_bar_menu() {
+    for placement in [TabPlacement::Top, TabPlacement::Left] {
+        let mut h = window(placement);
+        h.app.set_update_available(update(UpdateKind::NewBuild));
+        drain(&mut h.app, |_| {});
+        let r = restart_button(&h.app);
+        let at = (f64::from(r.x + r.w / 2.0), f64::from(r.y + r.h / 2.0));
+        assert!(h.app.chrome_context_menu(WIN, at), "{placement:?}");
+        let mut menus = Vec::new();
+        drain(&mut h.app, |e| {
+            if let Effect::Window(WIN, WindowEffect::PopupMenu { items, .. }) = e {
+                menus.push(items);
+            }
+        });
+        assert_eq!(
+            menus,
+            [crate::context_menu::bar_menu(placement)],
+            "{placement:?}"
+        );
+        assert_eq!(h.app.restart_requests, 0, "{placement:?}");
+    }
+}
