@@ -112,6 +112,128 @@ pub fn merge(base: &[u8], snippet: &str) -> Result<String, EditError> {
     Ok(keep_layout(base, &doc.to_string()))
 }
 
+/// 精确替换一个顶层普通表。省略的键删除，删键上的注释留在原位置附近。
+/// 点号、内联、嵌套表暂不编辑；明确拒绝，避免重排这些写法时丢失注释。
+pub fn replace_section(base: &[u8], section: &str, snippet: &str) -> Result<String, EditError> {
+    let text = std::str::from_utf8(base).map_err(|_| EditError::NotUtf8)?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| EditError::Syntax(e.to_string()))?;
+    let imported: DocumentMut = snippet
+        .parse()
+        .map_err(|e: toml_edit::TomlError| EditError::Snippet(e.to_string()))?;
+    if imported.as_table().len() != 1 || !imported.contains_key(section) {
+        return Err(EditError::Snippet(
+            "expected only the requested top-level table".into(),
+        ));
+    }
+    let unsupported = || {
+        EditError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this settings section uses dotted, inline, or nested tables; edit it in the settings file",
+        ))
+    };
+    let wanted = ordinary_section(&imported[section]).ok_or_else(unsupported)?;
+    if let Some(existing) = doc.get(section) {
+        ordinary_section(existing).ok_or_else(unsupported)?;
+    } else {
+        let mut item = imported[section].clone();
+        fresh(&mut item);
+        doc.as_table_mut().insert(section, item);
+        after_trailing(&mut doc);
+        return Ok(keep_layout(text, &doc.to_string()));
+    }
+    let table = doc[section].as_table_mut().expect("checked");
+    let keys: Vec<String> = table.iter().map(|(key, _)| key.to_owned()).collect();
+    let mut carried = String::new();
+    let mut removed = false;
+    for key in keys {
+        if !wanted.contains_key(&key) {
+            if let Some(key) = table.key(&key) {
+                section_decor_comments(key.leaf_decor(), &mut carried);
+            }
+            let item = table.remove(&key).expect("collected key");
+            section_value_comments(item.as_value().expect("checked"), &mut carried);
+            removed = true;
+        } else {
+            // 数组内部的注释不能随着整个值的替换消失。
+            if !same(&table[&key], &wanted[&key]) {
+                section_inner_comments(table[&key].as_value().expect("checked"), &mut carried);
+            }
+            if !carried.is_empty() {
+                let mut key = table.key_mut(&key).expect("collected key");
+                let prefix = prefix_text(key.leaf_decor());
+                key.leaf_decor_mut()
+                    .set_prefix(format!("{carried}{prefix}"));
+                carried.clear();
+            }
+        }
+    }
+    let position = table.position();
+    let mut changes = Vec::new();
+    merge_tables(table, wanted, section, &mut changes, &mut Vec::new());
+    if !carried.is_empty() {
+        leave_in_place(&mut doc, position, &carried, None);
+    }
+    if !removed && changes.is_empty() {
+        return Ok(text.to_owned());
+    }
+    Ok(keep_layout(text, &doc.to_string()))
+}
+
+fn ordinary_section(item: &Item) -> Option<&toml_edit::Table> {
+    item.as_table().filter(|table| {
+        !table.is_dotted()
+            && !table.is_implicit()
+            && table
+                .iter()
+                .all(|(_, item)| item.as_value().is_some_and(section_value))
+    })
+}
+
+fn section_value(value: &Value) -> bool {
+    match value {
+        Value::InlineTable(_) => false,
+        Value::Array(array) => array.iter().all(section_value),
+        _ => true,
+    }
+}
+
+fn section_comment(raw: &str, out: &mut String) {
+    // 这里只读解析器分离出来的 decor，不会把字符串里的 # 当成注释。
+    for line in raw.lines() {
+        if let Some(at) = line.find('#') {
+            out.push_str(&line[at..]);
+            out.push('\n');
+        }
+    }
+}
+
+fn section_decor_comments(decor: &Decor, out: &mut String) {
+    for raw in [decor.prefix(), decor.suffix()].into_iter().flatten() {
+        section_comment(raw.as_str().unwrap_or(""), out);
+    }
+}
+
+fn section_value_comments(value: &Value, out: &mut String) {
+    if let Some(raw) = value.decor().prefix() {
+        section_comment(raw.as_str().unwrap_or(""), out);
+    }
+    section_inner_comments(value, out);
+    if let Some(raw) = value.decor().suffix() {
+        section_comment(raw.as_str().unwrap_or(""), out);
+    }
+}
+
+fn section_inner_comments(value: &Value, out: &mut String) {
+    if let Value::Array(array) = value {
+        for value in array.iter() {
+            section_value_comments(value, out);
+        }
+        section_comment(array.trailing().as_str().unwrap_or(""), out);
+    }
+}
+
 /// 一个键的改动。`key` 是点分的全名（`font.family`），值是 TOML 的写法（字符串带引号）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyChange {
@@ -1425,5 +1547,84 @@ mod tests {
                 "{base:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    #[test]
+    fn removes_overrides_and_keeps_every_comment_and_other_sections() {
+        let base = "\u{feff}# config\r\n[shortcuts] # title\r\n# explain\r\na = [\r\n  \"Super+A\", # inside\r\n] # after\r\nb = [\"Super+B\"] # keep\r\n\r\n[font]\r\nsize = 14";
+        let out = replace_section(
+            base.as_bytes(),
+            "shortcuts",
+            "[shortcuts]\nb = [\"Super+K\"]\n",
+        )
+        .unwrap();
+        let parsed: toml::Table = out.parse().unwrap();
+        assert_eq!(parsed["shortcuts"].as_table().unwrap().len(), 1);
+        assert_eq!(parsed["shortcuts"]["b"][0].as_str(), Some("Super+K"));
+        for comment in [
+            "# config",
+            "# title",
+            "# explain",
+            "# inside",
+            "# after",
+            "# keep",
+        ] {
+            assert_eq!(out.matches(comment).count(), 1, "{out}");
+        }
+        assert!(out.starts_with('\u{feff}'));
+        assert!(out.ends_with("[font]\r\nsize = 14"));
+        assert!(!out.replace("\r\n", "").contains('\n'));
+    }
+
+    #[test]
+    fn restore_all_keeps_an_explicit_empty_table_and_comments() {
+        let out =
+            replace_section(b"[shortcuts]\na = [] # old\n", "shortcuts", "[shortcuts]\n").unwrap();
+        let parsed: toml::Table = out.parse().unwrap();
+        assert!(parsed["shortcuts"].as_table().unwrap().is_empty());
+        assert!(out.contains("# old"));
+        assert_eq!(
+            replace_section(out.as_bytes(), "shortcuts", "[shortcuts]\n").unwrap(),
+            out
+        );
+    }
+
+    #[test]
+    fn unsupported_shapes_and_unrelated_snippets_are_rejected() {
+        for base in [
+            "shortcuts.a = []\n",
+            "shortcuts = { a = [] }\n",
+            "[shortcuts.a]\nx = 1\n",
+            "[[shortcuts]]\na = []\n",
+        ] {
+            assert!(replace_section(base.as_bytes(), "shortcuts", "[shortcuts]\n").is_err());
+        }
+        for snippet in [
+            "",
+            "[font]\n",
+            "[shortcuts]\n[font]\n",
+            "shortcuts.a = []\n",
+        ] {
+            assert!(replace_section(b"", "shortcuts", snippet).is_err());
+        }
+    }
+
+    #[test]
+    fn replaces_multiple_keys_and_preserves_inner_comments_on_changed_arrays() {
+        let out = replace_section(
+            b"[shortcuts]\na = [\n# note\n'A',\n]\nb = ['B']\n",
+            "shortcuts",
+            "[shortcuts]\na = []\nb = ['A']\n",
+        )
+        .unwrap();
+        let parsed: toml::Table = out.parse().unwrap();
+        assert!(parsed["shortcuts"]["a"].as_array().unwrap().is_empty());
+        assert_eq!(parsed["shortcuts"]["b"][0].as_str(), Some("A"));
+        assert_eq!(out.matches("# note").count(), 1);
     }
 }
