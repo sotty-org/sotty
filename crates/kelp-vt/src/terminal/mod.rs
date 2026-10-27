@@ -65,6 +65,8 @@ pub(crate) struct State {
     tabs: Vec<bool>,
     replies: Vec<u8>,
     events: Vec<TermEvent>,
+    /// 这次 feed 开始时 `events` 的长度：BEL 只和这之后的 Bell 合并（[`State::bell`]）。
+    feed_start: usize,
     palette: Palette,
     default_palette: Palette,
     title: String,
@@ -531,6 +533,7 @@ impl Terminal {
                 tabs: default_tabs(cols),
                 replies: Vec::new(),
                 events: Vec::new(),
+                feed_start: 0,
                 palette: config.palette.clone(),
                 default_palette: config.palette,
                 title: String::new(),
@@ -829,6 +832,7 @@ impl TerminalCore for Terminal {
             return;
         }
         let was_held = self.st.sync_active();
+        self.st.feed_start = self.st.events.len();
         self.parser.advance(&mut self.st, bytes);
         if !self.st.sync_active() || !was_held {
             self.st.events.push(TermEvent::Damage);
