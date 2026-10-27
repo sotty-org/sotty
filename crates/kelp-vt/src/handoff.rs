@@ -1,8 +1,8 @@
 //! 终端状态的导出和导入（升级时把 pane 交给新进程，`docs/design/upgrade-handoff.md`）。
 //!
 //! 字节流：8 字节 magic、u32 格式版本（小端），然后是一串段，每段是标签（1 字节）、正文长度
-//! （LEB128）和正文，最后是结束标签 0。段按固定的顺序出现：边写边往 `Write` 里送，一段最大约一页，
-//! 导出、导入都不用把整个终端攒在一块内存里。正文里的整数都是 LEB128，字符串是
+//! （LEB128）和正文，最后是结束标签 0。段按固定的顺序出现：边写边往 `Write` 里送，一段最大约一页
+//! （图片的原始数据一张一段），导出、导入都不用把整个终端攒在一块内存里。正文里的整数都是 LEB128，字符串是
 //! 字节数加 UTF-8，枚举写固定的编号。
 //!
 //! 同一个状态导出的字节是固定的（哈希表按键排序后写），"导出 → 导入 → 再导出"可以逐字节比较。
@@ -28,17 +28,20 @@ pub(crate) mod tag {
     pub(crate) const STATUS: u8 = 4;
     pub(crate) const SCREEN: u8 = 5;
     pub(crate) const PAGE: u8 = 6;
+    /// kitty 图片：头一段给出图片数，然后每张图一段元数据、一段原始数据，最后一段是全部摆放。
+    pub(crate) const IMAGES: u8 = 7;
+    pub(crate) const IMAGE: u8 = 8;
+    pub(crate) const IMAGE_DATA: u8 = 9;
+    pub(crate) const PLACEMENTS: u8 = 10;
 }
 
-/// 导出时丢掉的东西：第一阶段不交 kitty 图片，也不交收到一半的 APC、DCS 和 OSC 99 分段。
+/// 导出时丢掉的东西：收到一半的 APC、DCS 和 OSC 99 分段，以及还没传完的分块图片。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportReport {
-    /// 丢掉的图片。
-    pub images: usize,
-    /// 丢掉的摆放（含虚拟摆放）。
-    pub placements: usize,
     /// 丢掉了一条收到一半的 APC：剩下的字节到了以后整条忽略。
     pub apc: bool,
+    /// 丢掉的还没传完的分块图片传输：后续的块到了以后找不到这次传输，按协议报错。
+    pub transfers: usize,
     /// 丢掉了一条收到一半的 DCS（XTGETTCAP、DECRQSS）：这条不应答。
     pub dcs: bool,
     /// 丢掉的还没收完的 OSC 99 通知。
@@ -157,6 +160,15 @@ impl<'a, W: Write> Sink<'a, W> {
         self.out.buf = body;
         self.out.buf.clear();
         r
+    }
+
+    /// 把 `data` 原样当作标签为 `tag` 的一段写出去，不经过 `self.out`：大的图片不多拷一份。
+    pub(crate) fn section_raw(&mut self, tag: u8, data: &[u8]) -> io::Result<()> {
+        let mut head = Out::default();
+        head.buf.push(tag);
+        head.u(data.len() as u64);
+        self.write(&head.buf)?;
+        self.write(data)
     }
 
     pub(crate) fn end(&mut self) -> io::Result<()> {
@@ -299,6 +311,23 @@ impl<'a, R: Read> Source<'a, R> {
 
     /// 读完标签以后读正文。
     pub(crate) fn body(&mut self) -> Result<In<'_>> {
+        let mut buf = std::mem::take(&mut self.buf);
+        self.read_body(&mut buf)?;
+        self.buf = buf;
+        Ok(In::new(&self.buf))
+    }
+
+    /// 读一段，标签必须是 `want`，正文整个交出来（大的图片不多拷一份）。
+    pub(crate) fn expect_owned(&mut self, want: u8) -> Result<Vec<u8>> {
+        if self.tag()? != want {
+            return corrupt("sections out of order");
+        }
+        let mut buf = Vec::new();
+        self.read_body(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn read_body(&mut self, buf: &mut Vec<u8>) -> Result<()> {
         let (mut len, mut shift) = (0u64, 0u32);
         loop {
             let b = self.byte()?;
@@ -315,12 +344,12 @@ impl<'a, R: Read> Source<'a, R> {
             return corrupt("section too long");
         }
         // 不按声明的长度先分配：坏的长度最多读到流的末尾。
-        self.buf.clear();
-        let got = (&mut *self.r).take(len).read_to_end(&mut self.buf)?;
+        buf.clear();
+        let got = (&mut *self.r).take(len).read_to_end(buf)?;
         if got as u64 != len {
             return Err(ImportError::Io(io::ErrorKind::UnexpectedEof.into()));
         }
-        Ok(In::new(&self.buf))
+        Ok(())
     }
 
     /// 读一段，标签必须是 `want`。

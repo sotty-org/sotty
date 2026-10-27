@@ -680,4 +680,36 @@ mod tests {
             p.bytes()
         );
     }
+
+    /// 交接导入的压缩页：样式表里有重复的样式时返回 Err。解码（`StyleTable::adopt`）要求表里的样式
+    /// 互不相同，以前没查，改坏的数据会在解码时 panic。
+    #[test]
+    fn import_refuses_repeated_styles() {
+        let mut p = Page::new(4, 4, 1);
+        let r = p.push_blank_row();
+        for (x, i) in [1u8, 2].into_iter().enumerate() {
+            let id = p.intern_style(&Style {
+                fg: Color::indexed(i),
+                ..Style::default()
+            });
+            p.row_mut(r).set(
+                x,
+                Cell::template(id, Semantic::Output).with_char('a', Wide::Narrow),
+            );
+        }
+        let packed = p.pack();
+        // 两个样式：前景是索引色 1、2，其余默认。
+        assert_eq!(packed.data[..11], [2, 1, 1, 0, 0, 0, 1, 2, 0, 0, 0]);
+        let import = |data: &[u8]| {
+            let mut copy = p.pack();
+            copy.data = data.into();
+            let mut out = Out::default();
+            copy.export(&mut out);
+            Packed::import(&mut In::new(&out.buf), 2)
+        };
+        assert!(import(&packed.data).is_ok());
+        let mut repeated = packed.data.to_vec();
+        repeated[7] = 1;
+        assert!(import(&repeated).is_err());
+    }
 }

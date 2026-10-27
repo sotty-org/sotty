@@ -1,12 +1,15 @@
 //! 升级交接：导出 → 导入以后，终端和原来的一样（`kelp_vt::handoff`）。
 //!
-//! 每个用例查三件事：再导出一次的字节和第一次一样；导入以后屏幕、scrollback 和原来的一样；两边再喂
-//! 同一段输出，屏幕、应答和事件也一样。再在字节流中间切开交接（解析到一半的序列），结果要和一口气喂完
-//! 的一样。用到 kitty 图片的用例第一阶段不交图片，跳过，个数打印出来。
+//! 每个用例查三件事：再导出一次的字节和第一次一样；导入以后屏幕、scrollback、图片和摆放和原来的一样；
+//! 两边再喂同一段输出，屏幕、图片、应答和事件也一样。再在字节流中间切开交接（解析到一半的序列），结果
+//! 要和一口气喂完的一样；切在图片传输中间时那张图按约定丢掉，这种切点跳过，个数打印出来。
 
 mod common;
 
-use kelp_core::{TermEvent, TerminalCore, ViewportScroll};
+use kelp_core::{
+    ImageFormat, ImagePolicy, PixelRect, RenderSnapshot, TermEvent, TerminalCore, ViewportScroll,
+};
+use kelp_vt::{KittyImageInfo, KittyPlacementInfo};
 use kelp_vt_difftest::{Reference, kelp::Kelp};
 
 const SCROLLBACK: usize = 10 << 20;
@@ -18,15 +21,47 @@ fn tail(input: &[u8]) -> Vec<u8> {
     t
 }
 
-fn uses_images(input: &[u8]) -> bool {
-    input.windows(3).any(|w| w == b"\x1b_G")
+/// 画到屏幕上的一张图（快照里的 `ImagePlacement`），不含 `ImageId`：导入以后图片换了新的 id。
+#[derive(Debug, PartialEq)]
+struct Drawn {
+    format: ImageFormat,
+    size: (u32, u32),
+    data: Vec<u8>,
+    at: (i32, i32),
+    offset_px: (u16, u16),
+    size_px: (u32, u32),
+    cells: (u16, u16),
+    src: PixelRect,
+    z: i32,
 }
 
-/// 屏幕、scrollback、应答和事件（应答和事件取走）。
+fn drawn(k: &mut Kelp) -> Vec<Drawn> {
+    let mut snap = RenderSnapshot::default();
+    k.terminal().snapshot_full(&mut snap);
+    snap.images
+        .iter()
+        .map(|p| Drawn {
+            format: p.image.format,
+            size: (p.image.width, p.image.height),
+            data: p.image.data.to_vec(),
+            at: (p.row, p.col),
+            offset_px: p.offset_px,
+            size_px: p.size_px,
+            cells: (p.cols, p.rows),
+            src: p.src,
+            z: p.z,
+        })
+        .collect()
+}
+
+/// 屏幕、scrollback、图片、应答和事件（应答和事件取走）。
 #[derive(Debug, PartialEq)]
 struct Seen {
     dump: kelp_vt_difftest::Dump,
     history: Vec<kelp_vt_difftest::Line>,
+    images: Vec<KittyImageInfo>,
+    placements: Vec<KittyPlacementInfo>,
+    drawn: Vec<Drawn>,
     replies: Vec<u8>,
     events: Vec<TermEvent>,
 }
@@ -34,6 +69,10 @@ struct Seen {
 fn seen(k: &mut Kelp) -> Seen {
     let dump = k.dump();
     let history = k.history_lines();
+    let mut images = k.terminal().kitty_images();
+    images.sort_by_key(|i| i.id);
+    let placements = k.terminal().kitty_placements();
+    let drawn = drawn(k);
     let mut replies = Vec::new();
     k.terminal().take_replies(&mut replies);
     let mut events = Vec::new();
@@ -41,13 +80,17 @@ fn seen(k: &mut Kelp) -> Seen {
     Seen {
         dump,
         history,
+        images,
+        placements,
+        drawn,
         replies,
         events,
     }
 }
 
-/// 喂 `input`，交接，再喂 `rest`；另一个不交接，一口气喂。两边最后看到的要一样。
-fn check_cut(name: &str, cols: u16, rows: u16, input: &[u8], cut: usize, rest: &[u8]) {
+/// 喂 `input`，交接，再喂 `rest`；另一个不交接，一口气喂。两边最后看到的要一样。切在图片传输中间时
+/// （导出报告里丢了 APC 或者分块传输）那张图按约定丢掉，结果不比，返回 false。
+fn check_cut(name: &str, cols: u16, rows: u16, input: &[u8], cut: usize, rest: &[u8]) -> bool {
     let mut a = Kelp::new(cols, rows, SCROLLBACK);
     let mut b = Kelp::new(cols, rows, SCROLLBACK);
     a.feed(input);
@@ -56,7 +99,9 @@ fn check_cut(name: &str, cols: u16, rows: u16, input: &[u8], cut: usize, rest: &
     seen(&mut b);
     let (bytes, report) = b.handoff();
     assert_eq!(b.export(), bytes, "{name} @ {cut}: 再导出一次，字节不一样");
-    assert_eq!(report.images + report.placements, 0, "{name}");
+    if report.apc || report.transfers > 0 {
+        return false;
+    }
     b.feed(&input[cut..]);
     a.feed(rest);
     b.feed(rest);
@@ -70,6 +115,10 @@ fn check_cut(name: &str, cols: u16, rows: u16, input: &[u8], cut: usize, rest: &
     );
     assert_eq!(sa.dump, sb.dump, "{name} @ {cut}: 屏幕不一样");
     assert_eq!(sa.history, sb.history, "{name} @ {cut}: scrollback 不一样");
+    assert_eq!(sa.images, sb.images, "{name} @ {cut}: 图片不一样");
+    assert_eq!(sa.placements, sb.placements, "{name} @ {cut}: 摆放不一样");
+    assert_eq!(sa.drawn, sb.drawn, "{name} @ {cut}: 画出来的图不一样");
+    true
 }
 
 /// 导出 → 导入：字节、屏幕一样，再喂同一段输出也一样。
@@ -91,6 +140,15 @@ fn check_round_trip(name: &str, cols: u16, rows: u16, input: &[u8]) {
         before.history, after.history,
         "{name}: 导入以后 scrollback 不一样"
     );
+    assert_eq!(before.images, after.images, "{name}: 导入以后图片不一样");
+    assert_eq!(
+        before.placements, after.placements,
+        "{name}: 导入以后摆放不一样"
+    );
+    assert_eq!(
+        before.drawn, after.drawn,
+        "{name}: 导入以后画出来的图不一样"
+    );
     assert!(
         after.replies.is_empty() && after.events.is_empty(),
         "{name}"
@@ -104,37 +162,80 @@ fn check_round_trip(name: &str, cols: u16, rows: u16, input: &[u8]) {
 
 #[test]
 fn cases_survive_a_handoff() {
-    let mut skipped = Vec::new();
     for &(name, input) in common::CASES {
-        if uses_images(input) {
-            skipped.push(name);
-            continue;
-        }
         check_round_trip(name, common::COLS, common::ROWS, input);
     }
-    eprintln!("跳过（kitty 图片）{} 条：{skipped:?}", skipped.len());
 }
 
 /// 每个字节位置都切一次：转义序列、OSC、UTF-8 字符解析到一半时交接。
 #[test]
 fn cases_survive_a_handoff_at_every_byte() {
     for &(name, input) in common::CASES {
-        if uses_images(input) {
-            continue;
-        }
         for cut in 0..=input.len() {
-            check_cut(name, common::COLS, common::ROWS, input, cut, b"\x1b[6n");
+            assert!(check_cut(
+                name,
+                common::COLS,
+                common::ROWS,
+                input,
+                cut,
+                b"\x1b[6n"
+            ));
         }
     }
+}
+
+/// kitty 图片的用例（和 libghostty 对照的那一套）：图片、直接摆放、虚拟摆放、按号码、分块、删除……
+/// 再喂一遍同样的输入，id 的分配（最小空闲 id、终端分配的 id）和应答也要一样。
+fn graphics_inputs() -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = common::graphics_cases()
+        .into_iter()
+        .map(|(n, s)| (n.to_owned(), s))
+        .collect();
+    all.extend(common::graphics_delete_cases());
+    all
+}
+
+#[test]
+fn graphics_cases_survive_a_handoff() {
+    for (name, input) in graphics_inputs() {
+        check_round_trip(&name, 40, 10, input.as_bytes());
+    }
+}
+
+/// 切在图片的各处：开头 256 个字节每个都切，每条 APC 结束的地方切，后面再均匀取 64 个切点。切在 APC
+/// 中间、分块之间的丢掉那张图，不比（`check_cut`）；每个用例至少比到开头、结尾和每条 APC 之后
+/// （分块传输进行中的除外）。
+#[test]
+fn graphics_cases_survive_a_handoff_at_many_bytes() {
+    let (mut compared, mut skipped) = (0, 0);
+    for (name, input) in graphics_inputs() {
+        let input = input.as_bytes();
+        let n = input.len();
+        let ends = (2..=n).filter(|&i| &input[i - 2..i] == b"\x1b\\");
+        let mut cuts: Vec<usize> = (0..=n.min(256))
+            .chain(ends)
+            .chain((1..=64).map(|i| n * i / 64))
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut here = 0;
+        for cut in cuts {
+            if check_cut(&name, 40, 10, input, cut, b"\x1b[6n") {
+                here += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        assert!(here >= 2, "{name}：只比到 {here} 个切点");
+        compared += here;
+    }
+    eprintln!("比了 {compared} 个切点，切在图片传输中间跳过 {skipped} 个");
 }
 
 /// 交接以后接着 resize：交接前后各做一次。
 #[test]
 fn resize_cases_survive_a_handoff() {
     for &(name, input, sizes, after) in common::RESIZE_CASES {
-        if uses_images(input) {
-            continue;
-        }
         for handoff_at in 0..=sizes.len() {
             let mut a = Kelp::new(common::COLS, common::ROWS, SCROLLBACK);
             let mut b = Kelp::new(common::COLS, common::ROWS, SCROLLBACK);
@@ -262,4 +363,89 @@ fn pruning_after_a_handoff_keeps_the_same_rows() {
         assert_eq!(ha.len(), hb.len(), "压缩 {compress}：留下的行数不一样");
         assert_eq!(ha, hb, "压缩 {compress}");
     }
+}
+
+/// 一个 40×10 的终端，摆好一张 RGBA、一张 PNG 和一个虚拟摆放加一行 Unicode placeholder。
+fn with_images() -> Kelp {
+    let mut k = Kelp::new(40, 10, SCROLLBACK);
+    let png = kelp_vt_difftest::png::encode(4, 2, 4, &common::rgba(4, 2));
+    k.feed(
+        format!(
+            "{}{}\x1b[5;1H{}\x1b[38;5;3m{ph}{ph}{ph}{ph}\x1b[m",
+            common::apc("a=T,f=32,s=3,v=2,i=1", &common::rgba(3, 2)),
+            common::apc("a=T,f=100,i=2,p=7,z=-3", &png),
+            common::apc("a=T,U=1,f=32,s=2,v=2,i=3,c=4,r=1", &common::rgba(2, 2)),
+            ph = '\u{10EEEE}',
+        )
+        .as_bytes(),
+    );
+    k
+}
+
+/// 导入以后每张图换了新的 `ImageId`（渲染端按它缓存纹理，新进程从头解码），数据和原来的一样；
+/// Unicode placeholder 换算出的摆放也在。
+#[test]
+fn imported_images_get_new_ids() {
+    let mut k = with_images();
+    let mut snap = RenderSnapshot::default();
+    k.terminal().snapshot_full(&mut snap);
+    let before: Vec<_> = snap
+        .images
+        .iter()
+        .map(|p| (p.image.id, p.image.data.clone()))
+        .collect();
+    assert_eq!(
+        before.len(),
+        3,
+        "两张直接摆放加一段 placeholder：{before:?}"
+    );
+    k.handoff();
+    let mut snap = RenderSnapshot::default();
+    k.terminal().snapshot_full(&mut snap);
+    assert_eq!(snap.images.len(), before.len());
+    for (p, (old_id, old_data)) in snap.images.iter().zip(&before) {
+        assert_ne!(p.image.id, *old_id, "导入以后还用旧的 ImageId");
+        assert_eq!(p.image.data, *old_data);
+    }
+    let mut ids: Vec<_> = snap.images.iter().map(|p| p.image.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "三张图三个不同的 ImageId");
+}
+
+/// 新进程的上限照样管：宽高超过新上限的图连同摆放丢掉；导入以后宿主设更小的字节上限，照常淘汰。
+#[test]
+fn images_over_the_new_limits_are_dropped() {
+    let mut k = Kelp::new(40, 10, SCROLLBACK);
+    k.terminal().set_image_policy(ImagePolicy {
+        max_dimension: 9000,
+        ..ImagePolicy::default()
+    });
+    k.feed(
+        format!(
+            "{}{}",
+            common::apc("a=T,f=32,s=8193,v=1,i=1", &common::rgba(8193, 1)),
+            common::apc("a=T,f=32,s=2,v=2,i=2", &common::rgba(2, 2)),
+        )
+        .as_bytes(),
+    );
+    let ids = |k: &mut Kelp| {
+        let mut v: Vec<u32> = k.terminal().kitty_images().iter().map(|i| i.id).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ids(&mut k), [1, 2]);
+    k.handoff();
+    assert_eq!(ids(&mut k), [2], "超过 8192 的图没丢");
+    assert!(
+        k.terminal()
+            .kitty_placements()
+            .iter()
+            .all(|p| p.image_id == 2)
+    );
+    k.terminal().set_image_policy(ImagePolicy {
+        max_total_bytes: 1,
+        ..ImagePolicy::default()
+    });
+    assert!(ids(&mut k).is_empty(), "字节上限没管住导入的图");
 }

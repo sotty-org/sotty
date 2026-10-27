@@ -1,9 +1,12 @@
 //! 交接格式（`kelp_vt::handoff`）：固定样本和坏数据。
 //!
 //! `tests/data/handoff-v<N>.bin` 是 [`sample`] 在格式版本 N 下导出的字节。格式一变（包括压缩页的编码），
-//! 当前版本的样本就对不上，这条测试挂：这时把 `VERSION` 加一，设 `KELP_VT_BLESS_HANDOFF=1` 跑一次写出
-//! 新版本的样本，旧版本的样本留着，`OLDEST` 到 `VERSION` 之间每个版本都要读得进来。
+//! 当前版本的样本就对不上，这条测试挂：这时把 `VERSION` 加一，设 `KELP_VT_BLESS_HANDOFF=1` 只跑
+//! `export_matches_the_fixture` 写出新版本的样本（别的测试同时在读它），旧版本的样本留着，`OLDEST` 到
+//! `VERSION` 之间每个版本都要读得进来。
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -11,6 +14,70 @@ use std::time::{Duration, Instant};
 use kelp_core::{GridSize, Identity, Palette, TermConfig, TerminalCore};
 use kelp_vt::Terminal;
 use kelp_vt::handoff::{ImportError, OLDEST, VERSION};
+
+/// 记本线程在 [`largest_allocation`] 期间单次分配的最大字节数。超过 1 GiB 的分配直接拒绝（返回 null，
+/// 进程中止），不让坏数据的测试真的去要几十 GiB。
+struct Largest;
+
+thread_local! {
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
+
+const REFUSE: usize = 1 << 30;
+
+fn watched(size: usize) -> bool {
+    // try_with：线程退出时 TLS 已经销毁，分配器仍可能被调用。
+    let on = WATCHING.try_with(Cell::get).unwrap_or(false);
+    if on {
+        let _ = LARGEST.try_with(|l| l.set(l.get().max(size)));
+    }
+    on && size > REFUSE
+}
+
+// SAFETY: 只在 System 的分配前后记数；拒绝时返回 null，是 GlobalAlloc 允许的失败。
+unsafe impl GlobalAlloc for Largest {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if watched(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: 原样转给 System。
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if watched(layout.size()) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: 原样转给 System。
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: 原样转给 System。
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if watched(new_size) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: 原样转给 System。
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Largest = Largest;
+
+/// 跑 `f`，返回它期间本线程单次分配的最大字节数。
+fn largest_allocation(f: impl FnOnce()) -> usize {
+    LARGEST.with(|l| l.set(0));
+    WATCHING.with(|w| w.set(true));
+    f();
+    WATCHING.with(|w| w.set(false));
+    LARGEST.with(Cell::get)
+}
 
 fn config(cols: u16, rows: u16) -> TermConfig {
     TermConfig {
@@ -31,9 +98,51 @@ fn config(cols: u16, rows: u16) -> TermConfig {
     }
 }
 
+/// kitty 图片命令：`ESC _ G <control> ; <base64(payload)> ESC \`。
+fn apc(control: &str, payload: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in payload.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            b64.push(if i <= c.len() {
+                T[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    format!("\x1b_G{control};{b64}\x1b\\")
+}
+
+/// 只有文件头的 PNG：内核只读宽高，解码在渲染端。
+fn png_header(w: u32, h: u32) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    v
+}
+
+/// 图片：RGBA 直接摆放（带摆放 id、偏移、裁剪、z）、只有号码没摆放的 RGB、PNG、虚拟摆放加一行
+/// Unicode placeholder。
+fn images() -> String {
+    format!(
+        "{}{}{}{}{}\x1b[38;5;7m{ph}{ph}{ph}\x1b[m",
+        apc("a=T,f=32,s=2,v=2,i=5,p=3,X=2,Y=1,z=-4,C=1", &[9; 16]),
+        apc("a=t,f=24,s=1,v=1,I=9", &[1, 2, 3]),
+        apc("a=T,f=100,i=6,c=2,r=1,C=1", &png_header(3, 1)),
+        apc("a=t,f=32,s=1,v=1,i=7", &[4; 4]),
+        apc("a=p,U=1,i=7,c=3,r=1", &[]),
+        ph = '\u{10EEEE}',
+    )
+}
+
 /// 尽量多地用到导出的字段：几页压着的历史、样式、宽字符、组合字符、超链接、标题和标题栈、cwd、
-/// 改过的调色板、模式、tab stop、滚动区、保存的光标、字符集、提示符标记、进度，主屏停在行尾等着
-/// 换行，切到 alt 屏，最后留半条 CSI 在解析器里。
+/// 改过的调色板、模式、tab stop、滚动区、保存的光标、字符集、提示符标记、进度、两个屏幕上的图片，
+/// 主屏停在行尾等着换行，切到 alt 屏，最后留半条 CSI 在解析器里。
 fn sample() -> Terminal {
     let mut t = Terminal::new(config(200, 10));
     t.set_compress_all(true);
@@ -51,8 +160,12 @@ fn sample() -> Terminal {
          \x1b]8;id=x;https://example.com/a\x07link\x1b]8;;\x07\x1b[m\r\n"
             .as_bytes(),
     );
+    input.extend_from_slice(images().as_bytes());
+    input.extend_from_slice(b"\r\n");
     input.extend_from_slice(&[b'w'; 200]);
-    input.extend_from_slice(b"\x1b[?1049halt screen\x1b[2;3H\x1b[3");
+    input.extend_from_slice(b"\x1b[?1049halt screen\x1b[2;3H");
+    input.extend_from_slice(apc("a=p,i=5,C=1", &[]).as_bytes());
+    input.extend_from_slice(b"\x1b[3");
     t.advance(&input, now);
     t
 }
@@ -132,8 +245,14 @@ fn unknown_versions_are_refused() {
 fn small() -> Vec<u8> {
     let mut t = Terminal::new(config(20, 4));
     t.advance(
-        "\x1b]2;t\x07\x1b[1;31mab\x1b]8;;u\x07宽\x1b]8;;\x07\x1b[m\r\nc\r\nd\r\ne\r\nf\x1b]9;4;1;5\x07\x1b["
-            .as_bytes(),
+        format!(
+            "\x1b]2;t\x07\x1b[1;31mab\x1b]8;;u\x07宽\x1b]8;;\x07\x1b[m\r\nc\r\nd\r\n{}{}{}\x1b[38;5;2m{ph}\x1b[m\r\nf\x1b]9;4;1;5\x07\x1b[",
+            apc("a=T,f=32,s=1,v=1,i=1,p=1", &[1, 2, 3, 4]),
+            apc("a=t,f=24,s=1,v=1,i=2,q=1", &[5, 6, 7]),
+            apc("a=p,U=1,i=2,c=1,r=1,q=1", &[]),
+            ph = '\u{10EEEE}',
+        )
+        .as_bytes(),
         Instant::now(),
     );
     export(&t)
@@ -191,4 +310,34 @@ fn import_stops_at_the_end_tag() {
     let mut r = Cursor::new(&bytes[..]);
     Terminal::import_state(&mut r, config(80, 24)).unwrap();
     assert_eq!(r.position(), len as u64);
+}
+
+/// 段的长度是坏的（声明 16 GiB，后面只有几个字节）：按实际读到的分配，返回 Err。以前按声明的长度先
+/// 分配，一次要 16 GiB。
+#[test]
+fn bad_section_length_does_not_allocate_it() {
+    let mut b = export(&sample())[..12].to_vec();
+    b.push(1); // TERM
+    let mut len = (1u64 << 34) - 1;
+    while len >= 0x80 {
+        b.push(len as u8 | 0x80);
+        len >>= 7;
+    }
+    b.push(len as u8);
+    b.extend_from_slice(b"short");
+    let mut result = None;
+    let largest = largest_allocation(|| result = Some(import(&b).is_err()));
+    assert_eq!(result, Some(true));
+    assert!(largest < 1 << 20, "按声明的长度分配了 {largest} 字节");
+}
+
+/// 屏幕尺寸是坏的（65535×65535）：不建这么大的终端，返回 Err。
+#[test]
+fn oversized_screen_is_refused() {
+    let mut b = export(&sample())[..12].to_vec();
+    b.extend_from_slice(&[1, 6, 0xff, 0xff, 0x03, 0xff, 0xff, 0x03]);
+    let mut result = None;
+    let largest = largest_allocation(|| result = Some(import(&b)));
+    assert!(matches!(result, Some(Err(ImportError::Corrupt(_)))));
+    assert!(largest < 1 << 20, "分配了 {largest} 字节");
 }

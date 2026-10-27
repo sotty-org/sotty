@@ -7,6 +7,7 @@
 
 mod command;
 mod diacritics;
+mod handoff;
 mod payload;
 pub(crate) mod placeholder;
 mod png;
@@ -1080,10 +1081,12 @@ impl Graphics {
         self.images.get(kitty_id).map(|s| &s.data.data[..])
     }
 
+    #[cfg(test)]
     pub(crate) fn image_count(&self) -> usize {
         self.images.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn placement_count(&self) -> usize {
         self.placements.len()
     }

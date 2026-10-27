@@ -1,12 +1,12 @@
 //! 整个终端的导出和导入（格式见 `crate::handoff`）。
 //!
 //! State 的字段分三类：程序设的导出；跟配置走的（identity、默认调色板、scrollback 上限、剪贴板策略、
-//! 同步更新的时限、OSC 长度上限，以及宿主用 setter 设的默认光标形状、checksum 的开关和默认值、差分
-//! 测试的开关）用新进程的，不导出；派生的、临时的（events、选区、搜索的 layout、还没应答的 OSC 52
+//! 同步更新的时限、OSC 长度上限，以及宿主用 setter 设的默认光标形状、checksum 的开关和默认值、图片
+//! 的上限、差分测试的开关）用新进程的，不导出；派生的、临时的（events、选区、搜索的 layout、还没应答的 OSC 52
 //! 读请求、压缩的计数、页的 serial）导入时重建或者清空，整屏重画。
 //!
-//! 第一阶段不交 kitty 图片，也不交收到一半的 APC、DCS 和 OSC 99 分段：丢掉，记进 [`ExportReport`]，
-//! 其余照常导出。
+//! kitty 图片和摆放照常交（`graphics::handoff`）。收到一半的 APC、DCS、OSC 99 分段和还没传完的分块
+//! 图片不交：丢掉，记进 [`ExportReport`]，其余照常导出。
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use crate::parser::Parser;
 
 impl Terminal {
     /// 导出终端状态，写进 `w`。前提：这个 pane 的 PTY 已经停读，读到的字节都 advance 完了。只读，
-    /// 不改终端：交接失败的话照常接着用。丢掉的东西（图片……）在返回的报告里。
+    /// 不改终端：交接失败的话照常接着用。丢掉的东西（收到一半的序列……）在返回的报告里。
     pub fn export_state<W: Write>(&self, w: &mut W) -> io::Result<ExportReport> {
         let st = &self.st;
         let mut s = Sink::new(w)?;
@@ -41,11 +41,11 @@ impl Terminal {
                 s.section(tag::PAGE)?;
             }
         }
+        st.graphics.export(&mut s)?;
         s.end()?;
         Ok(ExportReport {
-            images: st.graphics.image_count(),
-            placements: st.graphics.placement_count(),
             apc: st.apc.is_some(),
+            transfers: st.graphics.pending_transfers(),
             dcs: st.dcs.is_some(),
             notifications: st.notifications.pending_count(),
             bytes: s.bytes,
@@ -119,6 +119,8 @@ impl Terminal {
             }
             screens.push(part.with_pages(pages, term.rows)?);
         }
+        let cell_px = t.st.cell_px;
+        t.st.graphics.import(&mut src, cell_px)?;
         if src.tag()? != tag::END {
             return corrupt("missing end of state");
         }
