@@ -214,6 +214,33 @@ pub struct TextCluster {
     pub width: u8,
 }
 
+/// 在当前屏幕中定位视图。稳定行号只在同一屏幕、未发生 reflow/清屏重置时适用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewStart {
+    /// 视图底部跟随最新一行，不跟随桌面的滚动位置。
+    Live,
+    /// 顶行的稳定编号。被裁剪的行向下夹取，超过可读范围的行向上夹取。
+    Row(u64),
+}
+
+/// 只读视图的范围，不改变 PTY 的行列数。列宽始终使用当前终端列宽。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewRequest {
+    pub start: ViewStart,
+    /// 夹取到 1..=终端行数；大段历史应分批读，避免一次持锁复制任意多行。
+    pub rows: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum ViewRead {
+    /// 输出是一份完整视图；实际范围见输出的 viewport.top 和 rows_count。
+    Ready,
+    /// 同步更新尚未提交。除 sync_held 外，输出保持原样（可能还是其他范围/终端的旧内容）。
+    /// 调用方必须等待后重读，不能把旧内容当成这次请求的结果。
+    Held,
+}
+
 /// 终端内核。实现方是 kelp-vt，联调期还有 kelp-term 里的 alacritty 后端。
 ///
 /// 内核本身不带锁，由宿主（kelp-term）放在公平锁里。约定：
@@ -240,6 +267,16 @@ pub trait TerminalCore: Send {
     fn resize(&mut self, size: GridSize);
     /// 把变化写进快照，规则见 `snapshot` 模块的文档。
     fn snapshot(&mut self, snap: &mut RenderSnapshot);
+    /// 已生效的内核尺寸。支持远程视图的后端应实现，排队 resize 不能冒充已生效。
+    fn grid_size(&self) -> Option<GridSize> {
+        None
+    }
+
+    /// 独立只读视图，不消费桌面的增量状态。不支持此能力的后端返回 None，输出不变。
+    fn read_view(&self, _request: ViewRequest, _out: &mut RenderSnapshot) -> Option<ViewRead> {
+        None
+    }
+
     /// 把 `out` 换成视口下面接着的最多 `max` 行，格式和快照的行一样（`WRAPPED`、grapheme、超链接），
     /// 复用 `out` 里已有 `Row` 的容量。视口在底部（下面没有行）时 `out` 是空的。回看历史时，认出来的
     /// 网址、路径被视口切开，app 用它把后半截补上（`docs/design/url-detect.md` §6）。

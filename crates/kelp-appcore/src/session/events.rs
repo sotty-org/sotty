@@ -384,6 +384,15 @@ impl Session {
     }
 
     pub fn scroll_wheel(&mut self, win: WindowId, delta: crate::mouse::ScrollDelta) {
+        if self
+            .windows
+            .get(win)
+            .and_then(|w| w.pointer)
+            .and_then(|pos| self.remote_under(win, pos))
+            .is_some()
+        {
+            return;
+        }
         if self.is_window(win) {
             self.wheel(win, delta);
         }
@@ -408,6 +417,9 @@ impl Session {
         if pressed {
             self.commit_renames(win);
             self.forget_drag_from(win);
+        }
+        if self.remote_mouse_button(win, button, pressed) {
+            return;
         }
         match (button, pressed) {
             (Some(kelp_core::MouseButton::Left), true) => self.click(win, click_count),
@@ -533,6 +545,7 @@ impl Session {
     /// 每轮事件处理完调一次：处理到点的定时事情，同步 tab 栏、tooltip、Dock 等，返回下次要
     /// 醒来的时间（None 是只等事件）。
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
+        self.remote_tick(now);
         #[cfg(feature = "frame-stats")]
         {
             self.stats.tick();

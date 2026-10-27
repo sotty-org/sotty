@@ -339,6 +339,9 @@ impl Session {
     /// 换掉活动 pane 的预编辑；None 是清掉。预编辑每变一次在内核锁里量一次簇（`measure_text`），
     /// 渲染端照着排，和上屏以后的网格一致。组字途中模式（2027）或宽度表变了不重算，等下一次变化。
     pub(super) fn ime_preedit(&mut self, win: WindowId, mut preedit: Option<Preedit>) {
+        if preedit.is_some() && self.active_pane(win).is_some_and(|p| !p.control.local) {
+            return;
+        }
         if let Some(pane) = self
             .active_tab(win)
             .and_then(|id| self.panes.focused_mut(id))

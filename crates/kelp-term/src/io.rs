@@ -34,10 +34,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kelp_core::{CompressStep, TermEvent, TerminalCore};
+use kelp_core::{CompressStep, GridSize, TermEvent, TerminalCore};
+
 use log::{debug, error};
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
+use crate::input::{InputError, InputPermit, InputReceipt, Operation};
 use crate::pty::{self, EventedPty, OnResize, PtySize};
 use crate::sync::FairMutex;
 
@@ -95,6 +97,13 @@ const COMPRESS_NEXT: Duration = Duration::from_millis(1);
 /// 单独成 trait 是为了测试 I/O 线程时不必实现整个内核；app 持有的
 /// `Box<dyn TerminalCore>` 已经实现了它。
 pub trait PtyHandler: Send + 'static {
+    /// 有序的远程尺寸更新；不支持的测试/备用内核明确拒绝。
+    fn resize(&mut self, _size: GridSize) -> io::Result<()> {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "ordered resize unsupported",
+        ))
+    }
     fn advance(&mut self, bytes: &[u8], now: Instant);
     fn take_replies(&mut self, out: &mut Vec<u8>);
     fn drain_events(&mut self, out: &mut Vec<TermEvent>);
@@ -111,6 +120,10 @@ pub trait PtyHandler: Send + 'static {
 }
 
 impl PtyHandler for Box<dyn TerminalCore> {
+    fn resize(&mut self, size: GridSize) -> io::Result<()> {
+        (**self).resize(size);
+        Ok(())
+    }
     fn advance(&mut self, bytes: &[u8], now: Instant) {
         (**self).advance(bytes, now)
     }
@@ -157,6 +170,8 @@ pub trait PtyListener: Send + 'static {
 pub enum PtyMsg {
     /// 已经编码好的字节：按键、粘贴、IME 提交等。
     Input(Cow<'static, [u8]>),
+    /// 带控制代际和预算的输入/尺寸，使用 PtySender 的 guarded 方法构造。
+    Guarded(Guarded),
     Resize(PtySize),
     /// 主线程调用了会产生应答的内核方法（目前只有 `reply_clipboard`）之后发送。PTY 线程
     /// 持锁取走应答写出，应答顺序始终由 PTY 线程决定，也不用等子进程的下一次输出。
@@ -167,6 +182,22 @@ pub enum PtyMsg {
     Shutdown,
     /// Kelp: 停下线程，把 PTY 交还，见 [`PtySender::pause`]。
     Pause(PauseReply),
+}
+
+/// 受权限约束的操作；字段不公开，不能绕过预算构造。
+pub struct Guarded {
+    bytes: Vec<u8>,
+    operation: Operation,
+    resize: Option<GridSize>,
+}
+
+impl std::fmt::Debug for Guarded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guarded")
+            .field("bytes", &self.bytes.len())
+            .field("resize", &self.resize)
+            .finish()
+    }
 }
 
 /// Kelp: [`PtyMsg::Pause`] 的回信地址：`Sender<Paused<T>>`，`T` 是线程里的 PTY 类型。`PtyMsg` 不带
@@ -185,7 +216,9 @@ impl std::fmt::Debug for PauseReply {
 /// SIGHUP，等它退出才返回。
 pub struct Paused<T> {
     pub pty: T,
-    /// 还没写进 PTY 的字节：输入和应答，按原来的顺序。接着用这个 PTY 时先发出去
+    /// 还没写进 PTY 的输入和应答，按原来的顺序。仅未撤销的 local_permit 输入可以交接，
+    /// 其 receipt 变为 Transferred；远程输入不交接，变为 Failed（已撤销的为 Canceled/Partial）。
+    /// 接着用这个 PTY 时先发出去
     /// （[`PtyMsg::Input`]），交给新进程时随状态一起交。
     pub unwritten: Vec<u8>,
 }
@@ -208,6 +241,45 @@ pub struct PtySender {
 }
 
 impl PtySender {
+    /// 有界入队，不等待上一键完成。撤销后不会重放；结果通过 receipt 查询。
+    pub fn guarded_input(
+        &self,
+        bytes: Vec<u8>,
+        permit: &InputPermit,
+    ) -> Result<InputReceipt, InputError> {
+        let operation = permit.reserve(bytes.len(), false)?;
+        self.send_guarded(Guarded {
+            bytes,
+            operation,
+            resize: None,
+        })
+    }
+
+    /// 和 guarded_input 同一个队列；在先前输入写完/取消后更新内核和 PTY。
+    /// Written{bytes:0} 表示内核更新且 on_resize 返回；底层 on_resize 不报告 ioctl 错误。
+    pub fn guarded_resize(
+        &self,
+        size: GridSize,
+        permit: &InputPermit,
+    ) -> Result<InputReceipt, InputError> {
+        let operation = permit.reserve(0, true)?;
+        self.send_guarded(Guarded {
+            bytes: Vec::new(),
+            operation,
+            resize: Some(size.clamped()),
+        })
+    }
+
+    fn send_guarded(&self, guarded: Guarded) -> Result<InputReceipt, InputError> {
+        let receipt = guarded.operation.receipt();
+        // 入 channel 已算 accepted；notify 失败不能声称没接收，否则调用方可能重发。
+        self.sender
+            .send(PtyMsg::Guarded(guarded))
+            .map_err(|_| InputError::Closed)?;
+        let _ = self.poller.notify();
+        Ok(receipt)
+    }
+
     pub fn send(&self, msg: PtyMsg) -> io::Result<()> {
         // 发 0 字节会让终端卡住（上游注释）。
         if matches!(&msg, PtyMsg::Input(bytes) if bytes.is_empty()) {
@@ -443,15 +515,16 @@ where
         .expect("thread spawn works")
 }
 
-// Kelp: 字段按 drop 的顺序排：内核（连同 scrollback）和 listener 排在 `pty` 前面。`pty` 的
+// Kelp: 字段按 drop 的顺序排：内核（连同 scrollback）、listener 和消息接收端排在 `pty` 前面。
+// 接收端先关闭，待写 guarded 操作及时报告失败，不等子进程退出。`pty` 的
 // drop 会挂断子进程并阻塞 wait，子进程不理挂断时可能一直不返回，先放掉前两样，卡住的就只剩
 // 这个线程。panic 展开时也是这个顺序。
 struct PtyIo<T, H, L> {
     handler: Arc<FairMutex<H>>,
     listener: L,
+    rx: Receiver<PtyMsg>,
     pty: T,
     poll: Arc<Poller>,
-    rx: Receiver<PtyMsg>,
     drain_on_exit: bool,
 }
 
@@ -589,9 +662,23 @@ where
 
     /// 返回 `Some` 表示收到了 `Shutdown` 或 `Pause`，剩下的消息不再处理。
     fn drain_recv_channel(&mut self, state: &mut State) -> Option<Stop<T>> {
+        state.discard_revoked();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 PtyMsg::Input(input) => state.write_list.push_back(Queued::input(input)),
+                PtyMsg::Guarded(guarded) => {
+                    if guarded.operation.valid() {
+                        state
+                            .control
+                            .get_or_insert_with(|| guarded.operation.permit());
+                        state.write_list.push_back(Queued {
+                            bytes: guarded.bytes.into(),
+                            reply: false,
+                            operation: Some(guarded.operation),
+                            resize: guarded.resize,
+                        });
+                    }
+                }
                 PtyMsg::Resize(size) => {
                     self.pty.on_resize(size);
                     state.compress.restart(Instant::now());
@@ -803,7 +890,52 @@ where
 
         'write_many: while let Some(mut current) = state.take_current() {
             'write_one: loop {
-                match self.pty.writer().write(current.remaining_bytes()) {
+                let result = if let Some(operation) = &current.operation {
+                    operation.run(|deadline| {
+                        if let Some(size) = current.resize {
+                            // 权限锁 -> 内核锁；app 端不得在内核锁内获取权限锁。
+                            let mut handler = self.handler.lock();
+                            if deadline.is_some_and(|at| Instant::now() >= at) {
+                                return Err(ErrorKind::TimedOut.into());
+                            }
+                            handler.resize(size)?;
+                            collect(&mut *handler, Instant::now(), state);
+                            self.pty.on_resize(PtySize {
+                                num_cols: size.cols,
+                                num_lines: size.rows,
+                                cell_width: size.cell_width_px,
+                                cell_height: size.cell_height_px,
+                            });
+                            state.compress.restart(Instant::now());
+                            Ok(0)
+                        } else if current.remaining_bytes().is_empty() {
+                            Ok(0)
+                        } else {
+                            self.pty.writer().write(current.remaining_bytes())
+                        }
+                    })
+                } else {
+                    Some(self.pty.writer().write(current.remaining_bytes()))
+                };
+                if current.resize.is_some() {
+                    // resize 可以打破同步事务、产生 Damage；放开权限/内核锁再通知宿主。
+                    self.dispatch(state);
+                }
+                let Some(result) = result else {
+                    state.goto_next();
+                    break 'write_one;
+                };
+                // 不支持有序尺寸更新只让这一操作失败，不结束整个 PTY。
+                if current.resize.is_some() && result.is_err() {
+                    state.goto_next();
+                    break 'write_one;
+                }
+                if current.finished() && result.is_ok() {
+                    state.written(&current);
+                    state.goto_next();
+                    break 'write_one;
+                }
+                match result {
                     Ok(0) => {
                         state.set_current(Some(current));
                         break 'write_many;
@@ -929,6 +1061,8 @@ impl Compress {
 struct Queued {
     bytes: Cow<'static, [u8]>,
     reply: bool,
+    operation: Option<Operation>,
+    resize: Option<GridSize>,
 }
 
 impl Queued {
@@ -936,6 +1070,8 @@ impl Queued {
         Queued {
             bytes,
             reply: false,
+            operation: None,
+            resize: None,
         }
     }
 }
@@ -945,6 +1081,8 @@ struct Writing {
     source: Cow<'static, [u8]>,
     written: usize,
     reply: bool,
+    operation: Option<Operation>,
+    resize: Option<GridSize>,
 }
 
 impl Writing {
@@ -953,6 +1091,8 @@ impl Writing {
             source: queued.bytes,
             written: 0,
             reply: queued.reply,
+            operation: queued.operation,
+            resize: queued.resize,
         }
     }
 
@@ -971,6 +1111,8 @@ impl Writing {
 
 #[derive(Default)]
 struct State {
+    /// 最近检查过的控制代际；只有撤销时才遍历清理积压。
+    control: Option<InputPermit>,
     write_list: VecDeque<Queued>,
     writing: Option<Writing>,
     /// Kelp: 写队列里（含正在写的那块）应答的字节数，写完一块才减掉。
@@ -986,6 +1128,30 @@ struct State {
 }
 
 impl State {
+    fn discard_revoked(&mut self) {
+        if !self.needs_write() {
+            self.control = None;
+            return;
+        }
+        let Some(previous) = &self.control else {
+            return;
+        };
+        let current = previous.current();
+        if previous.same_generation(&current) {
+            return;
+        }
+        self.write_list
+            .retain(|q| q.operation.as_ref().is_none_or(|op| op.valid_for(&current)));
+        if self.writing.as_ref().is_some_and(|w| {
+            w.operation
+                .as_ref()
+                .is_some_and(|op| !op.valid_for(&current))
+        }) {
+            self.writing = None;
+        }
+        self.control = self.needs_write().then_some(current);
+    }
+
     fn ensure_next(&mut self) {
         if self.writing.is_none() {
             self.goto_next();
@@ -994,6 +1160,9 @@ impl State {
 
     fn goto_next(&mut self) {
         self.writing = self.write_list.pop_front().map(Writing::new);
+        if self.writing.is_none() {
+            self.control = None;
+        }
     }
 
     /// Kelp: 一块写完了。
@@ -1033,6 +1202,8 @@ impl State {
         self.write_list.push_back(Queued {
             bytes: Cow::Owned(bytes),
             reply: true,
+            operation: None,
+            resize: None,
         });
     }
 
@@ -1052,10 +1223,18 @@ impl State {
     fn unwritten(&self) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(writing) = &self.writing {
-            out.extend_from_slice(writing.remaining_bytes());
+            if let Some(operation) = &writing.operation {
+                operation.handoff(writing.remaining_bytes(), &mut out);
+            } else {
+                out.extend_from_slice(writing.remaining_bytes());
+            }
         }
         for queued in &self.write_list {
-            out.extend_from_slice(&queued.bytes);
+            if let Some(operation) = &queued.operation {
+                operation.handoff(&queued.bytes, &mut out);
+            } else {
+                out.extend_from_slice(&queued.bytes);
+            }
         }
         out
     }
@@ -1343,3 +1522,6 @@ mod tests {
         assert_eq!(tracker.live(), 0);
     }
 }
+
+#[cfg(test)]
+mod guarded_tests;

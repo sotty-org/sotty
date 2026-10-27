@@ -1,0 +1,28 @@
+{
+  "reviewer": "/root/remote_review2",
+  "base_main": "fe90b1aaa0df8779a02caa5e9aa64885a65336ed",
+  "full_check_head": "17d2aea25447b64239148c0c2bee9eefe5fb0c6a",
+  "full_check_tree": "a1f3ce8875f9d6ca1c23e8b55dfe38bc1089f498",
+  "full_check_original_verdict": "FAIL",
+  "full_check_only_failure": "clippy::items_after_test_module in pane.rs; helper appeared after tests",
+  "passed": 2531,
+  "failed": 0,
+  "test_error_or_panic_lines": 0,
+  "release_ffi_cli": 0,
+  "licenses": "ok",
+  "snapshot_bench": 0,
+  "final_head": "47e4e50d0d5bb52098c160a005a5051489789183",
+  "final_tree": "f19c8a4771b976b988dfc2421a8a0289c635d27d",
+  "final_diff": "only move remote_input_error helper before test module; no behavior change",
+  "supplement_fmt": 0,
+  "supplement_clippy": 0,
+  "supplement_verdict": "PASS",
+  "unresolved_blocking_findings": 0,
+  "scope_limitations": [
+    "no network transport/authentication implementation",
+    "pull views only; no independent publisher/diff loop",
+    "new control button not yet exposed through Swift/FFI accessibility",
+    "offscreen tests do not establish real-window/mobile-network behavior",
+    "performance measurements are supplied separately by root"
+  ]
+}

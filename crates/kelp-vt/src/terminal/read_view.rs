@@ -6,32 +6,7 @@ use kelp_core::RenderSnapshot;
 
 use super::{Terminal, snapshot::write_row};
 
-/// 在当前屏幕中定位视图。稳定行号只在同一屏幕、未发生 reflow/清屏重置时适用。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ViewStart {
-    /// 视图底部跟随最新一行，不跟随桌面的滚动位置。
-    Live,
-    /// 顶行的稳定编号。被裁剪的行向下夹取，超过可读范围的行向上夹取。
-    Row(u64),
-}
-
-/// 只读视图的范围，不改变 PTY 的行列数。列宽始终使用当前终端列宽。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ViewRequest {
-    pub start: ViewStart,
-    /// 夹取到 1..=终端行数；大段历史应分批读，避免一次持锁复制任意多行。
-    pub rows: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use]
-pub enum ViewRead {
-    /// 输出是一份完整视图；实际范围见输出的 viewport.top 和 rows_count。
-    Ready,
-    /// 同步更新尚未提交。除 sync_held 外，输出保持原样（可能还是其他范围/终端的旧内容）。
-    /// 调用方必须等待后重读，不能把旧内容当成这次请求的结果。
-    Held,
-}
+pub use kelp_core::{ViewRead, ViewRequest, ViewStart};
 
 impl Terminal {
     /// 读取独立视图。调用方复用自己的输出缓冲；本方法不记住消费者或上一帧。

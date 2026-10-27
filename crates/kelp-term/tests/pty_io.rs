@@ -36,6 +36,9 @@ struct Recorder {
 }
 
 impl PtyHandler for Recorder {
+    fn resize(&mut self, _size: kelp_core::GridSize) -> std::io::Result<()> {
+        Ok(())
+    }
     fn advance(&mut self, bytes: &[u8], _now: Instant) {
         self.output.extend_from_slice(bytes);
         if bytes.windows(4).any(|w| w == b"PING") {
@@ -641,4 +644,38 @@ fn drop_in_background_does_not_block_the_caller() {
         .recv_timeout(TIMEOUT)
         .expect("value is dropped eventually");
     assert_ne!(dropped_on, std::thread::current().id());
+}
+
+/// 真实 PTY 验证：尺寸在输入前生效，应用看到同一个行列，receipt 仅确认 PTY 写入。
+#[test]
+fn guarded_resize_and_input_reach_the_real_child_in_order() {
+    use kelp_term::input::{InputAuthority, InputStatus};
+    let run = spawn_sh(
+        r#"stty -echo; printf READY; read -r x; printf 'got:%s\n' "$x"; stty size"#,
+        &[],
+    );
+    wait_output(&run.handler, "READY");
+    let authority = InputAuthority::new(1024);
+    let permit = authority.permit();
+    let resize = run
+        .sender
+        .guarded_resize(
+            kelp_core::GridSize {
+                cols: 41,
+                rows: 13,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            },
+            &permit,
+        )
+        .unwrap();
+    let input = run
+        .sender
+        .guarded_input(b"phone\n".to_vec(), &permit)
+        .unwrap();
+    let (_, output) = run.wait_exit();
+    assert!(output.contains("got:phone"), "{output:?}");
+    assert!(output.contains("13 41"), "{output:?}");
+    assert_eq!(resize.status(), InputStatus::Written { bytes: 0 });
+    assert_eq!(input.status(), InputStatus::Written { bytes: 6 });
 }

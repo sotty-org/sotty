@@ -80,6 +80,7 @@ impl Session {
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
         let handle_ui = UiList::new(renderer.text_measurer());
+        let remote_ui = UiList::new(renderer.text_measurer());
         let drop_ui = UiList::new(renderer.text_measurer());
         let split_ui = UiList::new(renderer.text_measurer());
         ws.view = Some(View {
@@ -119,6 +120,7 @@ impl Session {
             status: None,
             scroll_ui,
             handle_ui,
+            remote_ui,
             #[cfg(test)]
             handle_drawn: None,
             drop_ui,

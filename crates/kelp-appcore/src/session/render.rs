@@ -333,6 +333,7 @@ impl Session {
         };
         let mut outcomes = Vec::with_capacity(2);
         if draw_grid {
+            let pointer = ws.pointer.map(|pos| Self::logical(w, pos));
             let mut frame = w.renderer.begin_frame();
             let blink = &ws.blink;
             let text_on = blink.text_on(now);
@@ -340,6 +341,9 @@ impl Session {
                 let Some(pane) = self.panes.get_mut(id) else {
                     continue;
                 };
+                if !pane.control.local {
+                    continue;
+                }
                 pane.view.set_focused(Some(id) == focused);
                 let find = Some(&ws.find).filter(|f| f.open && f.pane == Some(id));
                 pane.draw_with_find(&mut frame, rect, |b| blink.on(b, now), text_on, find);
@@ -350,9 +354,12 @@ impl Session {
                 w.split_layout
                     .panes
                     .iter()
-                    .filter_map(|&(id, _)| self.panes.get(id)),
+                    .filter_map(|&(id, _)| self.panes.get(id))
+                    .filter(|pane| pane.control.local),
             );
-            let pane = focused.and_then(|id| self.panes.get(id));
+            let pane = focused
+                .and_then(|id| self.panes.get(id))
+                .filter(|p| p.control.local);
             ws.view_text.show(focused.zip(pane));
             // 浮层滚动条：视口偏移和上一帧不同（同一个 pane）就是滚动过，显示一会儿。
             let scrollbar = pane.and_then(|pane| {
@@ -400,6 +407,16 @@ impl Session {
                 w.handle_drawn = shown;
             }
             frame.ui(&mut w.handle_ui);
+            w.remote_ui.clear();
+            for &(id, rect) in &w.split_layout.panes {
+                if let Some(label) = self.panes.get(id).and_then(Pane::control_label) {
+                    let hot = pointer.is_some_and(|at| {
+                        crate::remote_chrome::contains(crate::remote_chrome::button(rect), at)
+                    });
+                    crate::remote_chrome::append(&mut w.remote_ui, rect, &label, hot, &colors);
+                }
+            }
+            frame.ui(&mut w.remote_ui);
             // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
             let drop = match ws.drop_hint.map(|h| h.mark) {
                 Some(DropMark::Pane(target, zone)) => w.split_layout.rect_of(target).map(|rect| {
