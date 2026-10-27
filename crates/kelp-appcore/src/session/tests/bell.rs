@@ -208,3 +208,16 @@ fn a_thousand_bells_cost_one_frame() {
     assert_eq!(take_frames(&h.app), [] as [WindowId; 0]);
     assert_eq!(sent(&mut h.app), [] as [Vec<_>; 0]);
 }
+
+/// 一批 BEL 只有第一个查"在不在看"（要找 pane 在哪个 tab，tab 多了慢）：正看着的 pane 狂响铃时
+/// 每批查一次。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_batch_of_bells_checks_the_watched_pane_once() {
+    let (mut h, _, two) = two_tabs();
+    ring(&mut h.app, two.pane, 1000);
+    assert_eq!(h.app.watch_checks.get(), 1);
+    ring(&mut h.app, two.pane, 1000);
+    assert_eq!(h.app.watch_checks.get(), 2);
+    assert_eq!(shown(&h.app, two.tab), None);
+}
