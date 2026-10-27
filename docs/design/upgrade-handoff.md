@@ -1,6 +1,6 @@
 # 升级时 shell 不断：设计
 
-> kelp-e2 · 2026-10-27 · 状态：D1–D6、D8–D11 已定（§0），D7 等手动核对。只有文档，还没写代码。初稿 base main e9c86254，这一版 base main 01b46f6b。
+> kelp-e2 · 2026-10-27 · 状态：D1–D6、D8–D11 已定（§0），D7 等手动核对。只有文档，还没写代码。初稿 base main e9c86254，这一版 base main e07cf68b。
 > 依据：原型 `docs/research/handoff-proto.md`（下文写"原型 §n"）。kelp-vt 状态的导出、导入和 kelp-term、appcore 的接口归 kelp-d9，他的方案全文在他的 scratchpad（`vt-export-plan.md`），本文第 4.3 节写的是我们对过的结果。
 >
 > 标注：【实测】原型或别的测量跑过；【读源码】看过代码（文件:行号，main e9c86254）；【推断】没验证；【待验证】要量或者要人在场；【d9 定】kelp-d9 能定的；【待定】要用户或 kelp-10 定。
@@ -110,17 +110,18 @@
 
 | 来源 | 什么时候设 | 点按钮做什么 |
 |---|---|---|
-| 磁盘上的包换了（现在做） | Swift 监视自己所在的包，发现换成了别的版本（§2.5.5），经 `kelp_app_set_installed_version` 告诉 Rust | 重启，走 §3 的交接（`RESTART` 命令） |
+| 磁盘上的包换了（现在做） | Swift 监视自己所在的包，发现换成了别的构建（§2.5.5），经 `kelp_app_set_installed_version` 告诉 Rust | 重启，走 §3 的交接（`RESTART` 命令） |
 | 更新检查（以后做） | 检查到服务器上有新版本，还没下载、没装 | 以后定：大概是下载、装好，再走上面那一行。现在不设计，只留状态里的位置 |
 
 - 两个来源都有时按"已经装好"那个显示：点了马上能用。
+- "换了"按构建身份比，不按版本号（kelp-10 定）：【实测，kelp-10】`/Applications/Kelp.app` 的 `CFBundleShortVersionString` 和 `CFBundleVersion` 都是 0.1.0，开发期间每次 `--install` 都一样，按版本号比的话按钮永远不出现。构建身份用主可执行文件的 CDHash（Security 框架的 `kSecCodeInfoUnique`）。版本号只用来显示。
 - 状态在 Rust 里（d9），角落显示不显示、tooltip 写什么都由它算；Swift 和以后的更新检查只负责报。
 
 被选掉的两种（留个记录）：一直显示（大部分时间用不到，占位置）；一直显示、有新版本时加标记（两边的代价都有）。
 
 - 角落里没有控件时宽度为 0，不占位置，也不固定留着【9c 定】：按钮出现时 tab 变窄一次，和新开一个 tab 一样；一直留着的话大部分时间空着浪费。等账号入口来了，角落就一直有东西。
 - 按钮的文案（title-style 和 sentence-style 按 AGENTS.md）：
-  - tooltip："Kelp 1.2 is installed. Restart to use it."（版本号是新包的 `CFBundleShortVersionString`）。以后更新检查那一行的文案到时再定；
+  - tooltip：版本号也不同时 "Kelp 1.2 is installed. Restart to use it."（版本号是新包的 `CFBundleShortVersionString`）；版本号一样、构建不同时 "A new build of Kelp is installed. Restart to use it."。以后更新检查那一行的文案到时再定；
   - 无障碍的 label 是 "Restart Kelp"，help 和 tooltip 一样。
 
 #### 2.5.2 图标（D9，已定）
@@ -168,7 +169,7 @@
 - **画**（tabbar.rs 和 kelp-render）：`Icon` 加 `Restart`（D9 的圆箭头），悬停、按下的样子和侧栏开关一样。动 kelp-render 的 `ui/mod.rs`、`draw.rs`、`shader.wgsl` 之前先告诉 kelp-b1。
 - **重画**：chrome 是单独的一层。"装了新版本"的状态变了，要请求 chrome 那一层重画【推断，9c】。
 - **无障碍**（【9c 定】）：A2b 的 chrome 查询（macos-accessibility.md §7.2）把角落的按钮排在最后（上方布局时它在最右，footer 时在最下，和画的顺序一致），种类是 button，label "Restart Kelp"。新种类的编号由 kelp-d9 在 kelp.h 里定。Swift 只要认这个新种类。
-- **"装了新版本"的信号**：Swift 监视 `Bundle.main.bundleURL` 所在的目录（`DispatchSource` 的文件系统对象源，底下是 kqueue，空闲时不唤醒），变了以后等它稳定（安装时会先挪走旧包、再挪进新包，§2.4），读新包 `Info.plist` 的版本，和自己的不同就经 kelp.h 告诉 Rust（`kelp_app_set_installed_version`，§8）。Rust 记进"有新版本"的状态（§2.5.1），决定角落里显示不显示。
+- **"装了新版本"的信号**：Swift 监视 `Bundle.main.bundleURL` 所在的目录（`DispatchSource` 的文件系统对象源，底下是 kqueue，空闲时不唤醒），变了以后等它稳定（安装时会先挪走旧包、再挪进新包，§2.4），取新包主可执行文件的 CDHash，和启动时取的自己的比（自己的用正在跑的代码取，`SecCodeCopySelf`，不读磁盘），不同就经 kelp.h 告诉 Rust（`kelp_app_set_installed_version`，§8），带上新包的版本号和"只是构建不同"还是"版本也不同"。取不到 CDHash（没签名、包不完整）当作没换。Rust 记进"有新版本"的状态（§2.5.1），决定角落里显示不显示。
 - **归属**（kelp-9c 同意）：chrome.rs、tabbar.rs、kelp-render 的图标归 kelp-9c，【推断，9c】连测试约 300–500 行；`RESTART` 命令和"装了新版本"的状态归 kelp-d9（appcore 的 session）；Swift 的菜单项、监视包、无障碍的新种类归 kelp-e2。
 - **自动验证**：都是纯函数和进程内的测试。chrome 的布局对每种位置、滑动中途、全屏（含 `shift_down`）、挤到最窄、窄窗口都断言角落的矩形，折叠时宽度为 0，tab 区不和它重叠，拖动区不含它，最小尺寸放得下 footer；拖 tab 在 footer 上松手的落点；命中和 tooltip 对角落的每个控件各测一次；A2b 的查询里角落的元素排在最后；Swift 的监视用临时目录（`/private/tmp` 下）里挪包、换 `Info.plist` 来测，不碰 /Applications。
 
@@ -231,7 +232,7 @@
 7. 可见的窗口都画出第一帧以后再稳定 1 s【待定，原型用的 1 s】，新进程回 **STARTED**。最小化、被完全遮住、在别的 Space 上的窗口 display link 可能停着，第一帧可能一直不来（【推断，kelp-d9】没量过），不等它们；另外总共最多等 5 s，到时间照样回。旧进程等 STARTED 的超时是 10 s，比它长。
 8. 旧进程隐藏窗口，按 §3.6 退出。
 
-超时（旧进程这边）：等 HI 15 s（这期间旧进程照常工作，宽一点没有代价）；停读以后等 READY 5 s【待验证：要等 kelp-vt 导入的测量，§4.3】；COMMIT 以后等 STARTED 10 s。新进程这边：发出 READY 以后 10 s 等不到 COMMIT 就当作放弃（§5.2）。
+超时（旧进程这边）：等 HI 15 s（这期间旧进程照常工作，宽一点没有代价）；收到 HI 以后请 Swift 交窗口几何，等 2 s，Swift 卡住不交就放弃（还没停读，杀掉新进程，按 §5.3）；停读以后等 READY 5 s【待验证：要等 kelp-vt 导入的测量，§4.3】；COMMIT 以后等 STARTED 10 s。新进程这边：发出 READY 以后 10 s 等不到 COMMIT 就当作放弃（§5.2）。
 
 ### 3.5 窗口、tab、pane 的布局
 
@@ -323,13 +324,13 @@
 | 新进程回 NAK、READY 前崩溃、5 s 不回话 | 旧进程按 pid 杀掉它（它手里有 fd 的副本，不能留着它读），所有 pane 接着读写，没写完的输入接着写。窗口一直没隐藏 | 0（原型 §5，各 5/5） |
 | COMMIT 以后、STARTED 以前新进程崩溃或者 10 s 不回话 | 同上 | 新进程已经读走的那段：shell 空闲时为 0；全速输出时原型约 150 MB/s【实测，读端不解析】。旧屏幕上缺这一段，【推断】旧进程在恢复的 pane 上打一行提示更好，要不要做待定 |
 | STARTED 以后新进程崩溃 | 旧进程已经退出，和平时崩溃一样，pane 丢了。下次启动按 S2 恢复布局 | 整个会话 |
-| 旧进程在停读以后、HELLO 发完以前崩溃 | 见表下面"旧进程没了时不放弃"：带着 fd 的那条消息收到了，就照样接手；那条消息都没收到，新进程退出，shell 挂断 | 收到了 fd：没收齐状态的 pane 丢屏幕内容，shell 不断（【待定】）；没收到 fd：整个会话（和旧进程平时崩溃一样） |
+| 旧进程在停读以后、HELLO 发完以前崩溃 | 见表下面"旧进程没了时不放弃"：带着 fd 的那条消息收到了，就照样接手；那条消息都没收到，新进程退出，shell 挂断 | 收到了 fd：没收齐状态的 pane 丢屏幕内容，shell 不断；没收到 fd：整个会话（和旧进程平时崩溃一样） |
 | 旧进程在 HELLO 发完以后、COMMIT 以前崩溃（D5，已定接手） | 新进程从 socket 读到 EOF，再用 kqueue 确认旧 pid 已经退出：东西都在手里，没有人跟它抢着读，**照 COMMIT 继续**。不接手的话 shell 全部挂断 | 0 |
 | 新进程发出 READY 以后 10 s 等不到 COMMIT，旧进程还活着 | 新进程关掉收到的 fd，退出；旧进程（多半卡住了）不管 | — |
 
-- **旧进程没了时不放弃**（【待定，kelp-d9 提醒，交 kelp-10 定】）：旧进程已经退出时，新进程手里就是最后一份 master fd，一关掉，内核就会挂断 shell。所以这时新进程不走"放弃"（kelp.h 草案的 HANDOFF_ABANDONED），能接的都接：
+- **旧进程没了时不放弃**（kelp-d9 提醒，kelp-10 2026-10-27 定）：旧进程已经退出时，新进程手里就是最后一份 master fd，一关掉，内核就会挂断 shell。所以这时新进程不走"放弃"（kelp.h 草案的 HANDOFF_ABANDONED），能接的都接：
   - 状态收齐了的 pane：照常接手；
-  - 收到了 fd、状态没收齐的 pane：建议用空白的终端接手，shell 和程序不断，只丢屏幕内容和 scrollback。另一种做法是丢掉这个 pane，代价是 shell 挂断；
+  - 收到了 fd、状态没收齐的 pane：用空白的终端接手，shell 和程序不断，只丢屏幕内容和 scrollback。Kelp 在这个 pane 里用自己的提示样式（不经过 shell）写一行，例如 "Kelp restarted; earlier output in this tab was lost."，文案到时再定。不选"丢掉这个 pane"：这个功能就是为了 shell 不断；
   - 窗口一个都没接上（几何坏了）：开一个默认的窗口，把所有 pane 放进去。
   - 旧进程还活着的时候不受影响：照旧回 NAK 或者放弃，旧进程回退。
 - 回退以后 replies 可能写两次：新进程在 COMMIT 以后已经写出去的，旧进程恢复时又写一次（旧进程的状态没变）。【推断】只有几种查询的应答，重复一次程序一般会忽略，不处理。
@@ -394,7 +395,7 @@
 | `KELP_EFFECT_HANDOFF_DONE` | 收到 STARTED。Swift 隐藏窗口，再调下面的退出 |
 | `kelp_app_handoff_exit(app)` | 不返回：写完日志 `_exit(0)` |
 | `KELP_EFFECT_HANDOFF_FAILED` | 带原因码和是不是已经停过读；Swift 按 §5.3 决定弹框还是提示 |
-| `kelp_app_set_installed_version(app, version)` | Swift 发现磁盘上的包换成了别的版本，告诉 Rust（NULL 表示又和自己一样了）；Rust 记进"有新版本"的状态，决定角落按钮显示不显示、tooltip 写什么（§2.5.1）。以后的更新检查另加一个入口设同一个状态 |
+| `kelp_app_set_installed_version(app, version, change)` | Swift 发现磁盘上的包换成了别的构建（按 CDHash 比），告诉 Rust：`change` 是同一个构建、只是构建不同、版本也不同三种之一，`version` 只用来显示；Rust 记进"有新版本"的状态，决定角落按钮显示不显示、tooltip 写什么（§2.5.1）。以后的更新检查另加一个入口设同一个状态 |
 | A2b chrome 查询里的新种类 | 角落的按钮（§2.5.5）；随 A2b 的 ABI 一起排，不单独加号 |
 
 新进程这边：
