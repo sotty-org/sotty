@@ -7,17 +7,37 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0504ADC04F00E0ED8115A9B9 /* ControlPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D57B56E9B13815EFC46793C /* ControlPill.swift */; };
+		101EA863F2819319C1E6390A /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6208429C7673334171709AD /* SettingsView.swift */; };
+		2C94BF2685DC7975262A3252 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27B0664C97D8274E1AD15794 /* Theme.swift */; };
+		40A697297BC0067C88A52B6E /* TabsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DE476BA6E3832701D92B023 /* TabsView.swift */; };
+		681A0F987ADDA7169AF9256C /* KeyBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC7D904FFAFDB61EB818A1C7 /* KeyBar.swift */; };
+		68FFDB9340F934E7A483D592 /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9E548BD2D5CFE9F8A0FCD21 /* PairingView.swift */; };
+		8C96D598F2208072043CED3A /* MacsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 929B5CE9893C1B406502A101 /* MacsView.swift */; };
+		9D639B0440394465EBF9F78D /* PaneMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C796A07989C5C65452D3F6 /* PaneMap.swift */; };
+		A8B3049BF59896105E8284F4 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34C2F8BEC78654929ACAA519 /* AppModel.swift */; };
 		AE200D70CC968E8AFFCBC439 /* TerminalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA9B8733F79F73161C02F1F4 /* TerminalKeyboard.swift */; };
 		B4ADFCCEDA3257A95477E670 /* TerminalCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE18323C182DFF9BF365486C /* TerminalCanvas.swift */; };
+		F519237B249870E6DD719156 /* TabTerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFE476DA8EB5A298A6E09679 /* TabTerminalView.swift */; };
 		FB9445A2E4879D269BEB18A8 /* KelpClientCore in Frameworks */ = {isa = PBXBuildFile; productRef = 65334202B7B829D2236A5255 /* KelpClientCore */; };
 		FE8B059E7502E44BFC259224 /* KelpApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KelpApp.swift; sourceTree = "<group>"; };
+		27B0664C97D8274E1AD15794 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		34C2F8BEC78654929ACAA519 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		4DE476BA6E3832701D92B023 /* TabsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabsView.swift; sourceTree = "<group>"; };
+		63C796A07989C5C65452D3F6 /* PaneMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneMap.swift; sourceTree = "<group>"; };
+		6D57B56E9B13815EFC46793C /* ControlPill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlPill.swift; sourceTree = "<group>"; };
+		929B5CE9893C1B406502A101 /* MacsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacsView.swift; sourceTree = "<group>"; };
+		96D5D3FABA4178C38DB94CC0 /* tabs-ui */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "tabs-ui"; path = .; sourceTree = SOURCE_ROOT; };
+		A6208429C7673334171709AD /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		A9E548BD2D5CFE9F8A0FCD21 /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
 		BAA68437AF2EE2D16502ED13 /* Kelp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Kelp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CA9B8733F79F73161C02F1F4 /* TerminalKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalKeyboard.swift; sourceTree = "<group>"; };
-		FB80B84DA369D5B0BBA7B691 /* kelp-ios */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "kelp-ios"; path = .; sourceTree = SOURCE_ROOT; };
+		DC7D904FFAFDB61EB818A1C7 /* KeyBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyBar.swift; sourceTree = "<group>"; };
+		DFE476DA8EB5A298A6E09679 /* TabTerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabTerminalView.swift; sourceTree = "<group>"; };
 		FE18323C182DFF9BF365486C /* TerminalCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalCanvas.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -36,7 +56,7 @@
 		13DE72FBCE63ECD1AEF2527E /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				FB80B84DA369D5B0BBA7B691 /* kelp-ios */,
+				96D5D3FABA4178C38DB94CC0 /* tabs-ui */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -61,9 +81,19 @@
 		CC4026AC5A9CD32A92ED09B7 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				34C2F8BEC78654929ACAA519 /* AppModel.swift */,
+				6D57B56E9B13815EFC46793C /* ControlPill.swift */,
 				221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */,
+				DC7D904FFAFDB61EB818A1C7 /* KeyBar.swift */,
+				929B5CE9893C1B406502A101 /* MacsView.swift */,
+				A9E548BD2D5CFE9F8A0FCD21 /* PairingView.swift */,
+				63C796A07989C5C65452D3F6 /* PaneMap.swift */,
+				A6208429C7673334171709AD /* SettingsView.swift */,
+				4DE476BA6E3832701D92B023 /* TabsView.swift */,
+				DFE476DA8EB5A298A6E09679 /* TabTerminalView.swift */,
 				FE18323C182DFF9BF365486C /* TerminalCanvas.swift */,
 				CA9B8733F79F73161C02F1F4 /* TerminalKeyboard.swift */,
+				27B0664C97D8274E1AD15794 /* Theme.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -132,9 +162,19 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A8B3049BF59896105E8284F4 /* AppModel.swift in Sources */,
+				0504ADC04F00E0ED8115A9B9 /* ControlPill.swift in Sources */,
 				FE8B059E7502E44BFC259224 /* KelpApp.swift in Sources */,
+				681A0F987ADDA7169AF9256C /* KeyBar.swift in Sources */,
+				8C96D598F2208072043CED3A /* MacsView.swift in Sources */,
+				68FFDB9340F934E7A483D592 /* PairingView.swift in Sources */,
+				9D639B0440394465EBF9F78D /* PaneMap.swift in Sources */,
+				101EA863F2819319C1E6390A /* SettingsView.swift in Sources */,
+				F519237B249870E6DD719156 /* TabTerminalView.swift in Sources */,
+				40A697297BC0067C88A52B6E /* TabsView.swift in Sources */,
 				B4ADFCCEDA3257A95477E670 /* TerminalCanvas.swift in Sources */,
 				AE200D70CC968E8AFFCBC439 /* TerminalKeyboard.swift in Sources */,
+				2C94BF2685DC7975262A3252 /* Theme.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
