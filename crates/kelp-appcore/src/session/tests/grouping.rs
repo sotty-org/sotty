@@ -2050,6 +2050,9 @@ fn scrolling_up_after_collapsing_moves_at_once() {
 fn regrouping_slides_and_then_stops_asking_for_frames() {
     use kelp_agents::AgentState;
     let (mut h, tabs) = window_of(3, TabPlacement::Left, GroupBy::Status);
+    // 时钟定住：两次 render 之间隔多久都还在滑（机器忙时隔过 DURATION 会滑完）。
+    let start = Instant::now();
+    h.app.clock = Some(start);
     let pane = |app: &Session, t: TabId| app.panes.focused_id(t).unwrap();
     let frames = |app: &mut Session| {
         let mut frames = Vec::new();
@@ -2072,9 +2075,8 @@ fn regrouping_slides_and_then_stops_asking_for_frames() {
     assert_eq!(frames(&mut h.app), [WIN]);
     h.app.render(WIN);
     assert_eq!(frames(&mut h.app), [WIN], "the next frame of the slide");
-    ws_mut(&mut h.app)
-        .tab_slide
-        .rewind(crate::tab_slide::DURATION);
+    // 时钟走过 DURATION：滑动按时钟算，到点就落地。
+    h.app.clock = Some(start + crate::tab_slide::DURATION);
     h.app.render(WIN);
     assert!(!ws(&h.app).tab_slide.moving());
     assert_eq!(frames(&mut h.app), [], "landed: no more frames");

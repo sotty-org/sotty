@@ -11,6 +11,7 @@ impl Session {
             return;
         }
         let reduce_motion = self.reduce_motion;
+        let now = self.now();
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -20,9 +21,8 @@ impl Session {
         } else {
             ws.sidebar_drag = None;
             let next = ws.sidebar.toggled();
-            ws.sidebar_anim = (!reduce_motion).then(|| {
-                SidebarAnim::toward(ws.sidebar_anim.as_ref(), !next.collapsed, Instant::now())
-            });
+            ws.sidebar_anim = (!reduce_motion)
+                .then(|| SidebarAnim::toward(ws.sidebar_anim.as_ref(), !next.collapsed, now));
             self.set_sidebar(win, next);
             self.save_sidebar(next);
         }
@@ -84,6 +84,7 @@ impl Session {
     /// 宽度回到按下时的值；取消的话不收起，停在最小宽度。
     pub(super) fn end_sidebar_drag(&mut self, win: WindowId, release: bool) {
         let reduce_motion = self.reduce_motion;
+        let now = self.now();
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };
@@ -93,7 +94,6 @@ impl Session {
         if let Some(over) = ws.sidebar_collapsing.take()
             && release
         {
-            let now = Instant::now();
             ws.sidebar_anim = ws.view.as_ref().filter(|_| !reduce_motion).map(|w| {
                 let width = w.chrome.tab_strip.w;
                 let shown = if width > 0.0 {

@@ -3,6 +3,15 @@ use kelp_render::Reserve;
 use super::*;
 
 impl Session {
+    /// 侧栏、tab 滑动用的当前时刻。测试可以用 `clock` 定住它，滑没滑完不看测试跑得快不快。
+    pub(super) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        Instant::now()
+    }
+
     pub(super) fn render(&mut self, win: WindowId) {
         // 先放唤醒闸、再取快照（paint 里），顺序不能反：放开以后来的输出会再唤醒、画进下一帧；
         // 反过来的话，取完快照到放开之间来的输出既没画进这一帧，也不会再唤醒。
@@ -40,7 +49,7 @@ impl Session {
         );
         // 在换成滑到一半的布局之前：组变了要按终点的布局重新算悬停，和点击一致。
         self.refresh_groups(win);
-        let Some(sliding) = self.sliding_chrome(win, Instant::now()) else {
+        let Some(sliding) = self.sliding_chrome(win, self.now()) else {
             self.paint_frame(win);
             return;
         };
@@ -177,7 +186,7 @@ impl Session {
                 .any(|r| !r.ending && ws.title_rect(&layout, r.tab) != Some(r.rect));
             let animate = !self.reduce_motion;
             // 跟着指针的 tab 和它变形的进度；缩略图刚画好、拖动图像还在长时要下一帧。
-            let now = Instant::now();
+            let now = self.now();
             let view = w.renderer.window_rect();
             let dragging = ws.reordering().map(|drag| {
                 let t = drag.progress(&ws.tab_layout(w), view);

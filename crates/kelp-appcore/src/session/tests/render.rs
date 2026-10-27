@@ -415,7 +415,10 @@ fn the_sidebar_slides_with_one_resize() {
     let open_x = pane_x(&h.app);
     assert!(open_x > 100.0, "{open_x}");
 
-    // 收起：网格马上是最终尺寸（左侧布局收起后从 x 0 开始），画出来的还在侧栏右边。
+    // 收起：网格马上是最终尺寸（左侧布局收起后从 x 0 开始），画出来的还在侧栏右边。时钟定住：
+    // 下面几次 render 都在动画中途，"放完"的时刻也按它算，不看测试跑得快不快。
+    let start = Instant::now();
+    h.app.clock = Some(start);
     h.app.perform(WIN, Action::ToggleSidebar);
     // 切换本身要的那一帧先收掉，下面看的是画完这一帧以后动画自己要的。
     assert!(frame_wanted(&h.app));
@@ -442,16 +445,18 @@ fn the_sidebar_slides_with_one_resize() {
     assert!(!h.app.take_frame_wanted(id));
 
     // 中途再按：从当前位置往回走，不跳到收起的那一端再出发。
-    let now = Instant::now();
+    let now = start + crate::sidebar_anim::DURATION / 2;
+    h.app.clock = Some(now);
     let shown = ws(&h.app).sidebar_anim.unwrap().shown(now);
     h.app.perform(WIN, Action::ToggleSidebar);
     let back = ws(&h.app).sidebar_anim.unwrap();
     assert!((back.shown(now) - shown).abs() < 0.05, "{shown}");
     assert!(!back.finished(now));
 
-    // 放完：清掉动画，按最终的布局画，不再要帧；PTY 一共 resize 两次（两次切换各一次）。
-    let done = now + crate::sidebar_anim::DURATION;
-    assert!(h.app.sliding_chrome(WIN, done).is_none());
+    // 放完：时钟走过 DURATION，画这一帧时清掉动画，按最终的布局画，不再要帧；PTY 一共 resize
+    // 两次（两次切换各一次）。
+    h.app.clock = Some(now + crate::sidebar_anim::DURATION);
+    h.app.render(WIN);
     assert!(ws(&h.app).sidebar_anim.is_none());
     // tick 里应用新网格时会要一帧，先收掉。
     h.app.tick(Instant::now());
@@ -626,7 +631,9 @@ fn dragging_past_the_threshold_collapses_on_release() {
     // 再过界后松手：收起（宽度回到按下时的），从松手时画的位置滑过去，PTY 只 resize 一次。
     move_to(&mut h.app, 60.0);
     let shown = (chrome::MIN_SIDEBAR - over) / chrome::MIN_SIDEBAR;
-    let now = Instant::now();
+    // 时钟拨到一秒以后：动画从时钟的这一刻出发；按真实时间出发的话，到这一刻早已放完。
+    let now = Instant::now() + Duration::from_secs(1);
+    h.app.clock = Some(now);
     press(&mut h.app, false);
     assert_eq!(ws(&h.app).sidebar, SidebarState::new(start.width, true));
     assert_eq!(ws(&h.app).sidebar_collapsing, None);
