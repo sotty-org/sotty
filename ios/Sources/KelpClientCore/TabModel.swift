@@ -32,6 +32,10 @@ public struct TabSection: Identifiable, Equatable {
     public let id: String
     public let title: String?
     public let tabs: [TabSummary]
+    /// The Mac window the section's tabs are in; nil when the host sends no tab structure.
+    public var window: UInt64? = nil
+    /// The Mac sidebar group key; a folder group's key matches `HostFolder.key`.
+    public var groupKey: String? = nil
 }
 
 public enum TabLayout {
@@ -43,7 +47,7 @@ public enum TabLayout {
             let fallback = fallbackTabs(catalog.terminals)
             return fallback.isEmpty ? [] : [TabSection(id: "tabs", title: nil, tabs: fallback)]
         }
-        let ordered = tabs.filter { byTab[$0.tab] != nil }.sorted { ($0.windowIndex, $0.index, $0.tab) < ($1.windowIndex, $1.index, $1.tab) }
+        let ordered = orderedTabs(catalog)
         let windows = orderedUnique(ordered.map(\.window))
         var keys: [String] = []
         var members: [String: [TabInfo]] = [:]
@@ -62,12 +66,35 @@ public enum TabLayout {
             case let (group?, nil): title = group
             case let (nil, window): title = window
             }
-            return TabSection(id: key, title: title, tabs: infos.map { summary($0, panes: byTab[$0.tab] ?? []) })
+            return TabSection(id: key, title: title, tabs: infos.map { summary($0, panes: byTab[$0.tab] ?? []) },
+                              window: first.window, groupKey: first.group?.key)
         }
         let known = Set(tabs.map(\.tab))
         let orphans = fallbackTabs(catalog.terminals.filter { !known.contains($0.tab) })
         if !orphans.isEmpty { sections.append(TabSection(id: "other", title: "Other Tabs", tabs: orphans)) }
         return sections
+    }
+
+    /// Tabs that have terminals, front window first, in tab strip order.
+    static func orderedTabs(_ catalog: HostCatalog) -> [TabInfo] {
+        let present = Set(catalog.terminals.map(\.tab))
+        return (catalog.tabs ?? []).filter { present.contains($0.tab) }
+            .sorted { ($0.windowIndex, $0.index, $0.tab) < ($1.windowIndex, $1.index, $1.tab) }
+    }
+
+    /// Mac windows in the order the tab list numbers them ("Window 1" is the first).
+    public static func windows(for catalog: HostCatalog) -> [UInt64] { orderedUnique(orderedTabs(catalog).map(\.window)) }
+
+    /// The folder a new tab opens in by default: the folder group of the tab the phone last
+    /// showed, else of the Mac's current tab in its front window, else the first folder.
+    public static func defaultFolder(in catalog: HostCatalog, lastTab: UInt64?) -> HostFolder? {
+        guard let folders = catalog.folders, !folders.isEmpty else { return nil }
+        let tabs = catalog.tabs ?? []
+        let front = orderedTabs(catalog).first { $0.active }
+        for tab in [tabs.first { $0.tab == lastTab }, front] {
+            if let key = tab?.group?.key, let folder = folders.first(where: { $0.key == key }) { return folder }
+        }
+        return folders.first
     }
 
     static func summary(_ info: TabInfo, panes: [TerminalInfo]) -> TabSummary {
@@ -153,17 +180,19 @@ public enum TabLayout {
         case disconnected, connecting
         /// Connected, waiting for the first catalog; the tab cannot be judged closed yet.
         case loading
+        /// The phone just opened this tab and the catalog does not list it yet.
+        case opening
         case closed
         case noLivePanes
         case open
     }
-    public static func screen(phase: ConnectionPhase, catalogLoaded: Bool, tab: TabSummary?) -> Screen {
+    public static func screen(phase: ConnectionPhase, catalogLoaded: Bool, tab: TabSummary?, opening: Bool = false) -> Screen {
         switch phase {
         case .disconnected: return .disconnected
         case .connecting: return .connecting
         case .connected:
             guard catalogLoaded else { return .loading }
-            guard let tab else { return .closed }
+            guard let tab else { return opening ? .opening : .closed }
             return tab.livePanes.isEmpty ? .noLivePanes : .open
         }
     }
@@ -185,6 +214,8 @@ public struct PaneFocusMemory: Equatable {
     public mutating func pin(_ tab: TabSummary) {
         if let pane = focusedPane(in: tab) { choice[tab.tab] = pane }
     }
+    /// Focuses a pane of a tab the catalog may not list yet, such as one the phone just opened.
+    public mutating func prefer(_ pane: UInt64, inTab tab: UInt64) { choice[tab] = pane }
     public mutating func choose(_ pane: UInt64, in tab: TabSummary) -> Bool {
         guard let summary = tab.pane(pane), !summary.exited else { return false }
         choice[tab.tab] = pane

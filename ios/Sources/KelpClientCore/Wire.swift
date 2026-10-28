@@ -232,14 +232,33 @@ public struct HostFont: Codable, Equatable, Identifiable {
     }
 }
 
-/// Everything a catalog carries. `tabs` is nil when the host predates the tab structure extension.
+/// A folder the host can open a new tab in, from the optional `folders` catalog array. `key` is
+/// opaque and is the only thing sent back; `path` is for display only.
+public struct HostFolder: Decodable, Equatable, Identifiable {
+    public var id: String { key }
+    public let key: String
+    public let title: String
+    public let path: String
+    public init(key: String, title: String, path: String) { self.key = key; self.title = title; self.path = path }
+    public static let homeKey = "home"
+    public static let limit = 32
+    var isValid: Bool {
+        (1...1024).contains(key.utf8.count) && title.utf8.count <= 256 && path.utf8.count <= 4096
+            && !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+}
+
+/// Everything a catalog carries. `tabs` is nil when the host predates the tab structure extension;
+/// `folders` is nil when it cannot open or close tabs.
 public struct HostCatalog: Equatable {
     public var terminals: [TerminalInfo]
     public var control: HostControl
     public var tabs: [TabInfo]?
     public var fonts: [HostFont]
-    public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [HostFont] = []) {
-        self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts
+    public var folders: [HostFolder]?
+    public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [HostFont] = [],
+                folders: [HostFolder]? = nil) {
+        self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts; self.folders = folders
     }
     public static let empty = HostCatalog()
 }
@@ -342,9 +361,27 @@ public struct ClientRequest: Encodable {
     public var input: InputPayload? = nil
     public var font: String? = nil
     public var offset: UInt64? = nil
+    public var folder: String? = nil
+    /// Set only on `new_tab`, where `.any` is sent as an explicit null.
+    public var window: WindowChoice? = nil
+    public var tab: UInt64? = nil
     public init(id: UInt64, type: String) { self.id = id; self.type = type }
     public mutating func setGeometry(_ size: Geometry) {
         cols = size.cols; rows = size.rows; cell_width = size.cellWidth; cell_height = size.cellHeight
+    }
+}
+
+/// The window a new tab opens in: a `tabs[].window` ID, or the host's choice (null on the wire).
+public enum WindowChoice: Encodable, Equatable {
+    case any, window(UInt64)
+    public init(_ window: UInt64?) { self = window.map(Self.window) ?? .any }
+    public var id: UInt64? { if case .window(let id) = self { return id } else { return nil } }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .any: try c.encodeNil()
+        case .window(let id): try c.encode(id)
+        }
     }
 }
 
@@ -357,12 +394,14 @@ public enum ServerMessage {
     case failure(id: UInt64?, code: String, message: String)
     case state(TerminalState)
     case fontChunk(id: UInt64, chunk: FontChunk)
+    case tabOpened(id: UInt64, tab: UInt64, terminal: UInt64)
+    case tabClosed(id: UInt64, tab: UInt64)
     public static func decode(_ data: Data) throws -> Self {
         struct Envelope: Decodable {
             var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?
             var control: HostControl?; var terminals: [TerminalInfo]?; var view: UInt64?; var terminal: UInt64?; var lease: UInt64?
             var status: String?; var written: Int?; var code: String?; var message: String?
-            var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<HostFont>]?
+            var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<HostFont>]?; var folders: [Lossy<HostFolder>]?; var tab: UInt64?
             var font: String?; var offset: UInt64?; var total: UInt64?; var data: String?
         }
         let decoder = JSONDecoder()
@@ -371,10 +410,22 @@ public enum ServerMessage {
         case "welcome": guard let id = e.id, let version = e.version, let epoch = e.host_epoch, epoch.utf8.count <= 128 else { throw ClientError.protocolError }; return .welcome(id: id, version: version, epoch: epoch)
         case "catalog":
             guard let id = e.id, let terminals = e.terminals, let control = e.control, ["local", "remote", "unowned"].contains(control.owner),
-                  terminals.count <= 4096, (e.tabs?.count ?? 0) <= 4096, (e.fonts?.count ?? 0) <= 64 else { throw ClientError.protocolError }
+                  terminals.count <= 4096, (e.tabs?.count ?? 0) <= 4096, (e.fonts?.count ?? 0) <= 64,
+                  (e.folders?.count ?? 0) <= 256 else { throw ClientError.protocolError }
             let tabs = e.tabs.map { $0.compactMap(\.value) }
             let fonts = Array((e.fonts ?? []).compactMap(\.value).filter(\.isValid).prefix(8))
-            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts))
+            // Present, even empty, means the host understands new_tab and close_tab.
+            let folders = e.folders.map { list in
+                var keys = Set<String>()
+                return Array(list.compactMap(\.value).filter { $0.isValid && keys.insert($0.key).inserted }.prefix(HostFolder.limit))
+            }
+            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts, folders: folders))
+        case "tab_opened":
+            guard let id = e.id, let tab = e.tab, let terminal = e.terminal else { throw ClientError.protocolError }
+            return .tabOpened(id: id, tab: tab, terminal: terminal)
+        case "tab_closed":
+            guard let id = e.id, let tab = e.tab else { throw ClientError.protocolError }
+            return .tabClosed(id: id, tab: tab)
         case "font_chunk":
             guard let id = e.id, let font = e.font, let offset = e.offset, let total = e.total, let encoded = e.data,
                   encoded.utf8.count <= (FontChunk.maximumBytes / 3 + 1) * 4, let data = Data(base64Encoded: encoded),

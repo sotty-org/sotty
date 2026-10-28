@@ -61,6 +61,23 @@ public enum FontFetchError: Error, Equatable {
     func input(_ input: TerminalInput)
     func resize(_ geometry: Geometry)
     func clearError()
+
+    /// The tab operation in progress; one at a time.
+    var tabRequest: TabRequestPhase { get }
+    /// The last finished tab operation, for navigation.
+    var tabEvent: TabOperationEvent? { get }
+    /// Tabs the phone opened that the tab list still highlights.
+    var newTabs: Set<UInt64> { get }
+    /// Tabs the phone opened that the catalog does not list yet.
+    var openingTabs: Set<UInt64> { get }
+    /// Opens a tab in a folder from `catalog.folders`; nil `window` lets the host choose. Takes
+    /// control first when the phone is view only.
+    func openTab(folder: String, window: UInt64?)
+    /// Closes a tab on the Mac, ending its processes; the caller has asked the user first. Takes
+    /// control first when the phone is view only.
+    func closeTab(_ tab: UInt64)
+    /// Whether the tab list is on screen, which is when new-tab highlights count as seen.
+    func tabListVisible(_ visible: Bool)
 }
 
 extension TerminalBackend {
@@ -68,6 +85,10 @@ extension TerminalBackend {
     public var isConnecting: Bool { phase == .connecting }
     public var isControlling: Bool { control == .controlling }
     public var terminals: [TerminalInfo] { catalog.terminals }
+    /// The host can open and close tabs: its catalog lists `folders`. Older hosts drop the
+    /// connection on requests they do not know, so nothing is offered without it.
+    public var canManageTabs: Bool { isConnected && catalog.folders != nil }
+    public var canOpenTabs: Bool { canManageTabs && !(catalog.folders ?? []).isEmpty }
     public func tab(_ id: UInt64) -> TabSummary? {
         for section in sections { if let tab = section.tabs.first(where: { $0.tab == id }) { return tab } }
         return nil
@@ -88,6 +109,10 @@ extension TerminalBackend {
     public private(set) var latency: TimeInterval?
     public private(set) var error: String?
     public private(set) var failure: ClientError?
+    public private(set) var tabRequest: TabRequestPhase = .idle
+    public private(set) var tabEvent: TabOperationEvent?
+    public private(set) var newTabs: Set<UInt64> = []
+    public private(set) var openingTabs: Set<UInt64> = []
 
     @ObservationIgnored private var transport: WireTransport?
     @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
@@ -108,13 +133,40 @@ extension TerminalBackend {
     @ObservationIgnored private var snapshotOrder: [UInt64] = []
     public static let snapshotLimit = 8
     private enum Action {
-        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64), operation(UInt64), font, other
+        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64), operation(UInt64), font, tab(UInt64), other
     }
     @ObservationIgnored private var pending: [UInt64: (Action, Date)] = [:]
+    @ObservationIgnored private let clock: () -> Date
+    @ObservationIgnored private let schedule: (TimeInterval, @escaping @MainActor () -> Void) -> Void
+    /// Bumped when a tab operation starts or is abandoned; late timers and responses of an older one are ignored.
+    @ObservationIgnored private var tabGeneration: UInt64 = 0
+    @ObservationIgnored private var limiter = TabRequestLimiter()
+    /// Each operation takes control again at most once after `not_controlling`, and retries `busy` once.
+    @ObservationIgnored private var reacquired = false
+    @ObservationIgnored private var busyRetried = false
+    /// The Mac or another device took control while the operation was under way; it is not taken back.
+    @ObservationIgnored private var revokedDuringTabRequest = false
+    @ObservationIgnored private var eventSerial: UInt64 = 0
+    /// Tabs opened here that the catalog has not listed yet, with their first pane and how many
+    /// catalogs have arrived without them.
+    @ObservationIgnored private var awaiting: [UInt64: (terminal: UInt64, misses: Int)] = [:]
+    public static let awaitingCatalogs = 3
+    @ObservationIgnored private var marks = NewTabMarks()
+    @ObservationIgnored private var listVisible = false
+    public static let busyRetryDelay: TimeInterval = 1
     @ObservationIgnored private var fontInFlight: (id: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
     @ObservationIgnored private var fontWaiting: (font: String, offset: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
 
-    public init(factory: @escaping (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport = { TLSTransport(pairing: $0, callback: $1) }) { self.factory = factory }
+    public convenience init(factory: @escaping (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport = { TLSTransport(pairing: $0, callback: $1) }) {
+        self.init(factory: factory, clock: Date.init) { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { work() } }
+        }
+    }
+    /// `clock` and `schedule` time the rate limit and the retry after `busy`.
+    public init(factory: @escaping (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport,
+                clock: @escaping () -> Date, schedule: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void) {
+        self.factory = factory; self.clock = clock; self.schedule = schedule
+    }
 
     public func connect(_ pairing: Pairing, device: String = "iPhone") {
         disconnect()
@@ -142,13 +194,17 @@ extension TerminalBackend {
         lease = nil; sequence = 0; latency = nil
         snapshots.removeAll(); snapshotOrder.removeAll()
         failFontRequests()
+        tabGeneration += 1; limiter = TabRequestLimiter(); awaiting.removeAll(); marks = NewTabMarks()
+        if tabRequest != .idle { tabRequest = .idle }
+        if !openingTabs.isEmpty { openingTabs = [] }
+        if !newTabs.isEmpty { newTabs = [] }
     }
     public func clearError() { error = nil }
     public func select(_ terminal: UInt64?) {
         guard let terminal else {
             closeView(); selectionGeneration += 1; selectedTerminal = nil; state = nil; return
         }
-        guard isConnected, terminals.contains(where: { $0.terminal == terminal && !$0.exited }) else { return }
+        guard isConnected, terminals.contains(where: { $0.terminal == terminal && !$0.exited }) || isAwaited(terminal) else { return }
         if terminal == selectedTerminal, view != nil || watchPending(for: terminal) { return }
         closeView()
         selectionGeneration += 1
@@ -165,6 +221,8 @@ extension TerminalBackend {
         send(make("acquire"), action: .acquire(controlGeneration))
     }
     public func release() {
+        // Giving up control also gives up an operation that was going to use it.
+        if tabRequest != .idle { tabGeneration += 1; tabRequest = .idle }
         controlGeneration += 1
         if control == .acquiring { control = .viewOnly }
         guard let lease else { return }
@@ -220,6 +278,118 @@ extension TerminalBackend {
         let callbacks = [fontInFlight?.completion, fontWaiting?.completion].compactMap { $0 }
         fontInFlight = nil; fontWaiting = nil
         for callback in callbacks { callback(.failure(.disconnected)) }
+    }
+    // MARK: Opening and closing tabs
+
+    public func openTab(folder: String, window: UInt64?) {
+        guard isConnected, tabRequest == .idle, catalog.folders?.contains(where: { $0.key == folder }) == true else { return }
+        startTabRequest(.open(folder: folder, window: window))
+    }
+    public func closeTab(_ tab: UInt64) {
+        guard isConnected, tabRequest == .idle, catalog.folders != nil, terminals.contains(where: { $0.tab == tab }) else { return }
+        startTabRequest(.close(tab: tab))
+    }
+    public func tabListVisible(_ visible: Bool) {
+        listVisible = visible
+        updateMarks()
+    }
+    private func startTabRequest(_ operation: TabOperation) {
+        tabGeneration += 1; reacquired = false; busyRetried = false; revokedDuringTabRequest = false
+        error = nil
+        proceed(operation)
+    }
+    /// Sends now if this connection holds the lease; otherwise takes control and sends once it arrives.
+    private func proceed(_ operation: TabOperation) {
+        if isControlling, lease != nil { dispatch(operation); return }
+        tabRequest = .acquiring(operation)
+        if control == .viewOnly { acquire() }
+    }
+    private func dispatch(_ operation: TabOperation) {
+        let wait = limiter.delay(at: clock())
+        guard wait <= 0 else {
+            tabRequest = .waiting(operation)
+            later(wait) { [weak self] in self?.dispatch(operation) }
+            return
+        }
+        // Control can lapse while waiting for the rate limit or a retry.
+        guard isControlling, let lease else { proceed(operation); return }
+        var request: ClientRequest
+        switch operation {
+        case .open(let folder, let window):
+            request = make("new_tab"); request.folder = folder; request.window = WindowChoice(window)
+        case .close(let tab):
+            request = make("close_tab"); request.tab = tab
+        }
+        request.lease = lease
+        limiter.record(clock())
+        tabRequest = .sending(operation)
+        send(request, action: .tab(tabGeneration))
+    }
+    private func later(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {
+        let generation = tabGeneration, connection = connectionGeneration
+        schedule(delay) { [weak self] in
+            guard let self, self.tabGeneration == generation, self.connectionGeneration == connection else { return }
+            work()
+        }
+    }
+    private func finishTabRequest(error message: String? = nil) {
+        tabRequest = .idle
+        if let message { error = message }
+    }
+    private func emit(_ kind: TabOperationEvent.Kind) {
+        eventSerial += 1
+        tabEvent = TabOperationEvent(kind: kind, serial: eventSerial)
+    }
+    private func tabOpened(_ tab: UInt64, terminal: UInt64, generation: UInt64) {
+        guard generation == tabGeneration else { refresh(); return }
+        finishTabRequest()
+        if !terminals.contains(where: { $0.tab == tab }) { awaiting[tab] = (terminal, 0) }
+        syncOpening()
+        marks.add(tab); updateMarks()
+        select(terminal)
+        emit(.opened(tab: tab, terminal: terminal))
+        refresh()
+    }
+    private func tabClosed(_ tab: UInt64, generation: UInt64) {
+        guard generation == tabGeneration else { refresh(); return }
+        finishTabRequest()
+        awaiting.removeValue(forKey: tab); syncOpening()
+        marks.remove(tab); updateMarks()
+        emit(.closed(tab: tab))
+        refresh()
+    }
+    private func tabFailed(_ code: String, generation: UInt64) {
+        guard generation == tabGeneration, let operation = tabRequest.operation else { return }
+        switch code {
+        case "not_controlling" where !reacquired && !revokedDuringTabRequest:
+            // The lease lapsed between the catalog and the request: take control once more.
+            reacquired = true
+            lease = nil; sequence = 0; control = .viewOnly
+            proceed(operation)
+        case "not_controlling": finishTabRequest(error: TabOperationMessage.controlFailed)
+        case "busy" where !busyRetried:
+            busyRetried = true
+            tabRequest = .waiting(operation)
+            later(Self.busyRetryDelay) { [weak self] in self?.dispatch(operation) }
+        case "busy": finishTabRequest(error: TabOperationMessage.busy)
+        case "unknown_folder": finishTabRequest(error: TabOperationMessage.unknownFolder); refresh()
+        case "unknown_window": finishTabRequest(error: TabOperationMessage.unknownWindow); refresh()
+        case "unknown_tab": finishTabRequest(error: TabOperationMessage.unknownTab); refresh()
+        default:
+            if case .open = operation { finishTabRequest(error: TabOperationMessage.openFailed) }
+            else { finishTabRequest(error: TabOperationMessage.closeFailed) }
+        }
+    }
+    private func isAwaited(_ terminal: UInt64) -> Bool { awaiting.values.contains { $0.terminal == terminal } }
+    private func syncOpening() {
+        let keys = Set(awaiting.keys)
+        if keys != openingTabs { openingTabs = keys }
+    }
+    private func updateMarks() {
+        let listed = Set(terminals.map(\.tab))
+        marks.prune(known: listed, pending: openingTabs)
+        marks.update(listVisible: listVisible, present: listed)
+        if marks.marked != newTabs { newTabs = marks.marked }
     }
     private func sendResize(terminal: UInt64, lease: UInt64) {
         var request = make("resize"); request.terminal = terminal; request.lease = lease
@@ -297,11 +467,19 @@ extension TerminalBackend {
             let control = newCatalog.control
             if isControlling && (!control.mine || !control.connected || control.owner != "remote") {
                 lease = nil; sequence = 0; self.control = .viewOnly
+                if tabRequest != .idle { revokedDuringTabRequest = true }
             }
+            let listedTabs = Set(newCatalog.terminals.map(\.tab))
+            for (tab, entry) in awaiting {
+                if listedTabs.contains(tab) || entry.misses + 1 >= Self.awaitingCatalogs { awaiting.removeValue(forKey: tab) }
+                else { awaiting[tab] = (entry.terminal, entry.misses + 1) }
+            }
+            syncOpening()
+            updateMarks()
             let live = Set(newCatalog.terminals.filter { !$0.exited }.map(\.terminal))
             for terminal in snapshotOrder where !live.contains(terminal) { snapshots.removeValue(forKey: terminal) }
             snapshotOrder.removeAll { !live.contains($0) }
-            if let selectedTerminal, !live.contains(selectedTerminal) {
+            if let selectedTerminal, !live.contains(selectedTerminal), !isAwaited(selectedTerminal) {
                 closeView(); self.selectedTerminal = nil; state = nil
             }
         case .watching(let id, let newView):
@@ -318,6 +496,7 @@ extension TerminalBackend {
             }
             lease = newLease; sequence = 0; control = .controlling; error = nil
             if view != nil, let terminal = selectedTerminal { sendResize(terminal: terminal, lease: newLease) }
+            if case .acquiring(let operation) = tabRequest { dispatch(operation) }
         case .ack(let id, let status, _):
             guard let (action, sent) = pending[id] else { return }
             if status == "accepted" { return }
@@ -333,12 +512,20 @@ extension TerminalBackend {
                 case .hello: fail(.protocolError)
                 case .acquire(let generation) where generation == controlGeneration:
                     control = .viewOnly; error = "Control is unavailable. Refresh and try again."
+                    if case .acquiring = tabRequest { finishTabRequest(error: TabOperationMessage.controlFailed) }
+                case .tab(let generation): tabFailed(code, generation: generation)
                 case .operation(let failedLease) where failedLease == lease:
                     release(); error = "Control expired or the host rejected the operation."
                 case .font: finishFontRequest(id, .failure(.host(code)))
                 default: error = "The host rejected the request."
                 }
             } else { fail(.protocolError) }
+        case .tabOpened(let id, let tab, let terminal):
+            guard case .tab(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
+            tabOpened(tab, terminal: terminal, generation: generation)
+        case .tabClosed(let id, let tab):
+            guard case .tab(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
+            tabClosed(tab, generation: generation)
         case .fontChunk(let id, let chunk):
             guard case .font? = pending.removeValue(forKey: id)?.0 else { return }
             finishFontRequest(id, .success(chunk))

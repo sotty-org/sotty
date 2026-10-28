@@ -160,6 +160,7 @@ final class Probe {
                 let safe = String(code.unicodeScalars.filter { CharacterSet.lowercaseLetters.contains($0) || $0 == "_" }.prefix(32).map(Character.init))
                 finish(false, reason: fontMode ? "font_error_\(safe)" : "host_error")
             case .fontChunk(_, let chunk): receiveFontChunk(chunk)
+            case .tabOpened, .tabClosed: break // the probe never opens or closes tabs
             case .ack(let id, let status, _):
                 if id == releaseID && status == "ok" { finish(true, reason: sampleCount == nil ? "input_echoed_and_control_released" : "samples_collected_and_control_released") }
             }
