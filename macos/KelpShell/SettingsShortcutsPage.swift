@@ -119,12 +119,12 @@ struct ShortcutRow: View {
             cancelTitle: state.label("cancel"), focusRequest: draft.focusRequest,
             windowIsActive: model.recorderWindowIsActive,
             record: model.recordShortcut,
-            cancel: { [weak model] in model?.cancelRecording(draft.id) })
+            cancel: { [weak model] click in model?.cancelRecording(draft.id, click: click) })
             .frame(width: ShortcutRecorderView.size.width, height: ShortcutRecorderView.size.height)
         }
       } else {
         Button {
-          model.changeShortcut(command)
+          model.clickShortcutRow(command, event: NSApp.currentEvent)
         } label: {
           HStack(spacing: 8) {
             Text(command.title).lineLimit(1).foregroundStyle(.primary)
@@ -184,7 +184,7 @@ struct ShortcutRecorder: NSViewRepresentable {
   var focusRequest: ShortcutFocusRequest
   var windowIsActive: (NSWindow) -> Bool
   var record: (NSEvent) -> Void
-  var cancel: () -> Void
+  var cancel: (Int?) -> Void
 
   func makeNSView(context: Context) -> ShortcutRecorderView { ShortcutRecorderView() }
   func updateNSView(_ view: ShortcutRecorderView, context: Context) {
@@ -222,13 +222,16 @@ final class ShortcutRecorderView: NSView {
   }
   var cancelTitle = "" {
     didSet {
+      // 无障碍树里代表按钮的是它的 cell，不设的话读的是符号图片自带的描述（"Close"）。
       cancelButton.setAccessibilityLabel(cancelTitle)
+      cancelButton.cell?.setAccessibilityLabel(cancelTitle)
       cancelButton.toolTip = cancelTitle.isEmpty ? nil : cancelTitle
     }
   }
   var record: (NSEvent) -> Void = { _ in }
-  /// 取消这次录制，不写盘。模型那边按候选 id 判断，晚到的调用不会取消下一次录制。
-  var cancel: () -> Void = {}
+  /// 取消这次录制，不写盘。参数是取消它的那次鼠标按下的事件号，别的路径是 nil。模型那边按候选
+  /// id 判断，晚到的调用不会取消下一次录制。
+  var cancel: (Int?) -> Void = { _ in }
   /// 窗口能不能把键盘交给录制框（显示着并且是 key）。测试里的窗口不显示，换成 true。
   var windowIsActive: (NSWindow) -> Bool = { $0.isVisible && $0.isKeyWindow }
   private(set) var cancelButton: NSButton!
@@ -275,7 +278,7 @@ final class ShortcutRecorderView: NSView {
     // 调到这里，改模型留到下一轮。
     if newWindow !== window, isRecording {
       stopRecording()
-      DispatchQueue.main.async { [cancel] in cancel() }
+      DispatchQueue.main.async { [cancel] in cancel(nil) }
     }
     super.viewWillMove(toWindow: newWindow)
   }
@@ -296,7 +299,7 @@ final class ShortcutRecorderView: NSView {
       startRecording(in: window)
     } else {
       // SwiftUI 正在更新界面时调到这里，改模型留到下一轮。
-      DispatchQueue.main.async { [cancel] in cancel() }
+      DispatchQueue.main.async { [cancel] in cancel(nil) }
     }
   }
 
@@ -335,14 +338,14 @@ final class ShortcutRecorderView: NSView {
   /// 那一行开始录制。
   func mouseDownSomewhere(_ event: NSEvent) {
     guard isRecording, let window, event.window === window else { return }
-    if !bounds.contains(convert(event.locationInWindow, from: nil)) { end() }
+    if !bounds.contains(convert(event.locationInWindow, from: nil)) { end(click: event.eventNumber) }
   }
 
-  /// 结束录制、不写盘。
-  private func end() {
+  /// 结束录制、不写盘。`click` 见 `cancel`。
+  private func end(click: Int? = nil) {
     stopRecording()
     if window?.firstResponder === self { window?.makeFirstResponder(nil) }
-    cancel()
+    cancel(click)
   }
 
   @objc private func cancelPressed() { end() }
@@ -360,7 +363,7 @@ final class ShortcutRecorderView: NSView {
     // 等 AppKit 换完 first responder 再通知。
     let recording = isRecording
     stopRecording()
-    if recording { DispatchQueue.main.async { [cancel] in cancel() } }
+    if recording { DispatchQueue.main.async { [cancel] in cancel(nil) } }
     return true
   }
   override func flagsChanged(with event: NSEvent) {}

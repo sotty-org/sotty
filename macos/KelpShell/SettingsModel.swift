@@ -55,6 +55,8 @@ final class SettingsModel: ObservableObject {
     /// 录制框所在的窗口能不能把键盘交给它（显示着并且是 key）。不能时录制直接取消。测试里的窗口
     /// 不显示，换成 true。
     var recorderWindowIsActive: (NSWindow) -> Bool = { $0.isVisible && $0.isKeyWindow }
+    /// 刚才按下鼠标取消了哪一行的录制、是哪一次点击（鼠标事件号，按下和松开相同）。
+    var shortcutCancellingClick: (command: String?, number: Int)?
     /// 把一个事件（JSON 文本）交给 Rust。
     private var sendEvent: (String) -> Void
 

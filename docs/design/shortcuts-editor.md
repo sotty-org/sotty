@@ -133,7 +133,9 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 - **右键菜单**：Change Shortcut（有组合时）、Add Shortcut、每条组合一项 "Remove ⌘T"、Remove All Shortcuts（两条及以上时；只有一条时就是 "Remove ⌘T"）、Restore Default（customized 时）。不能编辑时没有菜单。
 - **键盘和 VoiceOver**：行是一个 plain 样式的按钮，打开"键盘导航"后 Tab 能走到，Space 按下，Return 由 `onKeyPress` 接住；VoiceOver 读命令名（label）和当前组合（value），提示是 record_hint，右键菜单的各项在 VoiceOver 的操作（VO-⌘-空格）里。没有给不开 VoiceOver 的键盘用户单独做弹出菜单的键。录制框的 VoiceOver 名字是命令名，值是 record_prompt。
 - **录制框**：自绘的 NSView，里面是文本框底色和次要颜色的 record_prompt，右边是取消按钮（`xmark.circle.fill`，次要颜色，不拿键盘焦点，VoiceOver 名字和 tooltip 是 cancel）。只有真的是 first responder 时才算录制中，才画 `keyboardFocusIndicatorColor` 的环；拿不到焦点（窗口没显示或不是 key、焦点给不出去）就取消这次录制，不留下画着环却收不到键的框。⌘ 组合在 `performKeyEquivalent` 里拦下；不在窗口里（页面被切走）的录制框不拦。"焦点许可只消费一次"保留：许可已经被用过的录制框（行被重建）什么都不做，录制归拿到许可的那个框管，它离开窗口时取消。
-- **结束录制的路径**（用户真窗口反馈"开始录制后不能取消"，2026-10-28 修）：点表单空白、行的文字、节标题不会改变 first responder，只靠失焦取消不了。录制期间装一个本地鼠标监视器（左、右、其他键按下，只看设置窗口里的事件，不吞事件），按在录制框外就取消；点在别的行上时先取消这一行，那一行的按钮照常开始录制。另外观察设置窗口的 didResignKey，失去 key 就取消。Esc 在 keyDown 里取消，`cancelOperation(_:)` 也取消。失去 first responder、离开窗口时取消，这两种在 AppKit 换焦点、SwiftUI 更新界面中途调到，改模型留到下一轮。所有路径都拆掉监视器和观察者。取消一律按候选 id 交给模型（`cancelRecording`），不会取消后来开始的另一次录制；在等 shortcuts_record 结果时也能取消（录到的键还没存，晚到的结果按 request_id 丢掉），已经在保存时不取消。
+- **结束录制的路径**（用户真窗口反馈"开始录制后不能取消"，2026-10-28 修）：点表单空白、行的文字、节标题不会改变 first responder，只靠失焦取消不了。录制期间装一个本地鼠标监视器（左、右、其他键按下，只看设置窗口里的事件，不吞事件），按在录制框外就取消；点在别的行上时先取消这一行，那一行的按钮照常开始录制。另外观察设置窗口的 didResignKey，失去 key 就取消。Esc 在 keyDown 里取消，`cancelOperation(_:)` 也取消。失去 first responder、离开窗口时取消，这两种在 AppKit 换焦点、SwiftUI 更新界面中途调到，改模型留到下一轮。所有路径都拆掉监视器和观察者。取消一律按候选 id 交给模型（`cancelRecording`），不会取消后来开始的另一次录制；在等 shortcuts_record 结果时也能取消（录到的键还没存，晚到的结果按 request_id 丢掉），已经在保存时不取消（冲突提示框弹出、设置窗口失去 key 时，等决定的候选不会被录制框的取消丢掉）。
+- **取消录制的那次点击**：按下鼠标时录制框取消、行换回按钮，同一次点击的松开可能让这个新按钮执行，录制又开始，看起来还是取消不了。点击取消时记下行和鼠标事件号（按下和松开相同），行按钮的动作遇到同一次点击的松开、同一行就不开始；别的行、下一次点击、键盘照常开始。按下时行下面的红字也不清：清掉的话下面的行在按下和松开之间往上挪，松开会落到别的行上；红字等下一次开始录制时再清，和 stale、save_failed 的红字一样留在原处。
+- **取消按钮的无障碍**：无障碍树里代表按钮的是它的 cell，名字要设在 cell 上，不然读的是符号图片自带的描述（【实测】中文系统下是"关闭"）。
 - **Restore All Defaults…** 在最后一节的 footer 右下角，确认用提示框（restore_all_title、restore_all_message、Restore All Defaults 是默认按钮并标成破坏性操作、Cancel 接 Esc）。这里确认作默认：用户已经主动点了 Restore All Defaults…，提示框只是再确认一次；要不要也改成 Cancel 默认，待定。
 - **editable=false**：第一节显示 problem（红字），行和 Restore All 灰掉，没有右键菜单，不显示录制框；侧栏底部的 Open Settings File 照旧可用。录制中途或等冲突决定时变成不能编辑（例如外部把 config.toml 改出语法错误，Rust 下一份状态 editable=false）：候选丢掉、不发 set，行回到有效组合，原因看第一节的 problem。复查发现的问题，2026-10-28 修。
 
@@ -160,7 +162,7 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 
 ### 验证
 
-- Swift：SettingsUITests、SettingsShortcutsTests、SettingsTests、SettingsPageCacheTests、SettingsSwitchTests（无环境变量时跳过）、InlineFieldTests、MenuBarTests。新流程的测试：录制后直接发 set 并带开始编辑时的 revision、新增和重复组合、冲突提示框的按钮和 Replace 重发、Cancel 和窗口没显示时不写、invalid 留住录制框、stale/save_failed 不重试、右键菜单各项背后的方法、Restore All 的确认、Esc（直接给录制框，也经真设置窗口的 sendEvent）、cancelOperation、取消按钮、点框外（经 app 事件队列派发，先过本地监视器；别的窗口里的点击不算）、点别的行切过去（不显示的窗口里 SwiftUI 的按钮不响应合成的点击【实测】，测试里按下由监视器取消，按钮这一步直接调它的 action）、窗口失去 key、失焦取消（只取消自己那次）、等录制结果时取消、拿不到焦点时不留在录制状态、每条结束路径都拆掉监视器和观察者、切页后缓存页不复活候选、不在窗口里的录制框不拦 ⌘ 组合、前进后退的历史。`SettingsTests.testRecordedShortcutSavesAndConflictAsksThroughTheAlert` 经真的 Rust 走一遍：⌘D 和 Split Right 冲突，窗口没显示时当作取消、Cancel 不写、Replace 写进 config.toml，录制中关窗口不写。
+- Swift：SettingsUITests、SettingsShortcutsTests、SettingsTests、SettingsPageCacheTests、SettingsSwitchTests（无环境变量时跳过）、InlineFieldTests、MenuBarTests。新流程的测试：录制后直接发 set 并带开始编辑时的 revision、新增和重复组合、冲突提示框的按钮和 Replace 重发、Cancel 和窗口没显示时不写、invalid 留住录制框、stale/save_failed 不重试、右键菜单各项背后的方法、Restore All 的确认、Esc（直接给录制框，也经真设置窗口的 sendEvent）、cancelOperation、取消按钮、点框外（经 app 事件队列派发，先过本地监视器；别的窗口里的点击不算）、点别的行切过去（不显示的窗口里 SwiftUI 的按钮不响应合成的点击【实测】，测试里按下由监视器取消，按钮这一步直接调它的 action）、窗口失去 key、失焦取消（只取消自己那次）、等录制结果时取消、冲突提示框让窗口失去 key 时候选还在且 Replace 照常重发、监视器不吞事件（在窗口的 sendEvent 上数；不显示的窗口不把鼠标按下交给视图）、取消录制的那次点击不让同一行重新开始、点击取消时红字留到下次录制、取消按钮在无障碍树里可达且名字是 cancel、拿不到焦点时不留在录制状态、每条结束路径都拆掉监视器和观察者、切页后缓存页不复活候选、不在窗口里的录制框不拦 ⌘ 组合、前进后退的历史。`SettingsTests.testRecordedShortcutSavesAndConflictAsksThroughTheAlert` 经真的 Rust 走一遍：⌘D 和 Split Right 冲突，窗口没显示时当作取消、Cancel 不写、Replace 写进 config.toml，录制中关窗口不写。
 - 右键菜单、提示框本身是 SwiftUI / AppKit 画的，进程内点不到，只测了背后的方法和提示框的按钮。
 - 截图：`SettingsShortcutsTests.testWindowStatesLayOutInAHiddenWindow` 设了 `TEST_RUNNER_KELP_SETTINGS_PREVIEW_DIR` 时把整窗浅色、深色各导出一套。侧栏的行在透到窗口后面的材质上，不显示的窗口里画不出来（深色时搜索框也画成一块白），所以图标另外排一列导出；侧栏真实的样子要手动看。
 
@@ -173,7 +175,7 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 4. Shortcuts 录制：点 New Tab 一行，右边出现带强调色环的录制框；按 ⌘D 以外的未占用组合（比如 ⌃⌥⌘T）立即生效，菜单里的 New Tab 跟着变；录制时按 ⌘W、⌘Q、⌘, 不关窗、不退出、不开设置，录进去的是这个组合。
 5. 冲突：给 New Tab 录 ⌘D，弹出挂在设置窗口上的提示框，正文写明 Split Right 会失去 ⌘D，Cancel 是高亮的默认按钮；按回车、按 Esc 都是 Cancel，config.toml 不变；再录一次点 Replace，New Tab 变成 ⌘D、Split Right 没有它。
 5a. 录制中途改坏配置：开始录 New Tab，在编辑器里把 config.toml 改出语法错误并保存，回到设置窗口按 ⌘D：不写盘，行回到原来的组合，第一节出现红字。
-6. 取消：开始录制后分别试——按 Esc、点录制框右边的取消按钮、点表单空白处、点这一行的名字、点节标题、点侧栏、点工具栏、切到别的 app（⌘Tab 或点别的窗口）、按 Tab、切到别的页、⌘W 关窗——每次录制框都消失、行回到原来的组合，不写盘。点别的行：这一行取消，那一行开始录制（录制框带焦点环）。录制框只在真的能收键时画焦点环。
+6. 取消：开始录制后分别试——按 Esc、点录制框右边的取消按钮、点表单空白处、点这一行的名字、点节标题、点侧栏、点工具栏、切到别的 app（⌘Tab 或点别的窗口）、按 Tab、切到别的页、⌘W 关窗——每次录制框都消失、行回到原来的组合，不写盘。点别的行：这一行取消，那一行开始录制（录制框带焦点环）。点这一行自己的名字：录制框消失后不会立刻又出现（同一次点击的松开不重新开始），再点一次才开始。先按一个无效键让行下面出现红字，再点它下面的另一行：开始录的是点的那一行。VoiceOver 移到取消按钮读 "Cancel"。录制框只在真的能收键时画焦点环。
 7. 右键菜单：有两个组合的行（Increase Font Size）菜单里有 Change Shortcut、Add Shortcut、每条一项 "Remove ⌘="、Remove All Shortcuts；改过的行有 Restore Default；Restore All Defaults… 弹确认框。
 8. VoiceOver：行读出命令名和组合（例如 "Increase Font Size, ⌘=, ⌘+, ⇧⌘="），VO-⌘-空格能看到和右键菜单一样的操作；录制框读出命令名和提示。打开"键盘导航"后 Tab 能走到行，Space、Return 开始录制。
 9. 中文输入法：切到拼音，在录制框里按普通字母键看会不会出候选窗、会不会录进组字中的键；按 ⌘ 组合是否正常录制。【推断】录制框不是文本输入客户端，输入法不应介入，但没验证。

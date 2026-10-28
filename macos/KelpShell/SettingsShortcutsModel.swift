@@ -224,11 +224,35 @@ extension SettingsModel {
   /// 取消，不写盘。在等 shortcuts_record 的结果也取消（录到的键还没存，晚到的结果按 request_id
   /// 丢掉）；已经在保存就不管，结果照常处理。`draft` 是录制框所属的候选：有的通知是异步到的，
   /// 这时可能已经开始了另一次录制，不能取消它。
-  func cancelRecording(_ draft: UUID) {
+  ///
+  /// `click` 是取消它的那次鼠标按下的事件号。这时行下面的红字留着：按下和松开之间清掉红字，下面
+  /// 的行会往上挪，松开就落到别的行上。红字等下一次开始录制时再清（stale、save_failed 的红字本来
+  /// 也是这样留着）。
+  func cancelRecording(_ draft: UUID, click: Int? = nil) {
     guard shortcutDraft?.id == draft, shortcutDraft?.isCapturing == true,
       shortcutRequest == nil || shortcutRecording
     else { return }
+    let command = shortcutDraft?.command
+    let notice = shortcutNotice
     cancelShortcut()
+    if let click {
+      shortcutCancellingClick = (command, click)
+      shortcutNotice = notice
+    }
+  }
+
+  /// 点行上的按钮。按下鼠标时这一行的录制框被取消、换回按钮，松开时 SwiftUI 可能让新按钮执行
+  /// 动作：松开的是同一次点击、点的是同一行时不重新开始录制，不然用户看起来是取消不了。点别的行
+  /// 照常开始录那一行。`event` 是触发按钮的事件（NSApp.currentEvent）。
+  func clickShortcutRow(_ command: ShortcutCommand, event: NSEvent?) {
+    let cancelling = shortcutCancellingClick
+    shortcutCancellingClick = nil
+    if let cancelling, cancelling.command == command.id, let event, event.type == .leftMouseUp,
+      event.eventNumber == cancelling.number
+    {
+      return
+    }
+    changeShortcut(command)
   }
 
   func saveShortcut(replace: Bool = false) {

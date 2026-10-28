@@ -549,7 +549,7 @@ final class SettingsShortcutsTests: XCTestCase {
       var cancelled = 0
       let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
       recorder.windowIsActive = { _ in true }
-      recorder.cancel = { cancelled += 1 }
+      recorder.cancel = { _ in cancelled += 1 }
       recorder.requestFocus(request)
       window.contentView = recorder
       XCTAssertFalse(window.firstResponder === recorder)
@@ -648,6 +648,138 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertTrue(events.isEmpty)
   }
 
+  /// 本地监视器不吞事件：点在框外的那一下照常交给窗口往下派发（点别的行时那一行的按钮靠它）。
+  /// 不显示的窗口不把鼠标按下交给视图（【实测】hitTest 找得到，视图收不到），所以在窗口的
+  /// sendEvent 上数。
+  func testTheMonitorPassesTheClickOn() throws {
+    let window = EventCountingWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 400, height: 100), styleMask: [.titled],
+      backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    window.mouseDowns = 0
+    click(window, at: NSPoint(x: 390, y: 90))
+    XCTAssertFalse(recorder.isRecording)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertEqual(window.mouseDowns, 1, "the click that cancels recording must still reach the window")
+  }
+
+  /// 按下鼠标取消了这一行的录制，同一次点击的松开不让这一行重新开始；别的行、下一次点击、
+  /// 键盘照常开始。
+  func testTheCancellingClickDoesNotRestartTheSameRow() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let other = ShortcutCommand(
+      id: "close_tab", title: "Close Tab", group: "Windows & Tabs",
+      bindings: [ShortcutBinding(value: "cmd+w", display: "⌘W")], customized: false)
+    model.state.shortcuts?.commands.append(other)
+    let outside = NSPoint(x: 390, y: 90)
+
+    _ = try recordingRecorder(in: window)
+    let number = click(window, at: outside)
+    XCTAssertNil(model.shortcutDraft)
+    let up = mouse(window, at: outside, number: number)[1]
+    model.clickShortcutRow(command, event: up)
+    XCTAssertNil(model.shortcutDraft, "the mouse-up of the cancelling click must not restart the row")
+
+    // 松开的是另一次点击（事件号不同）：开始录制。
+    window.contentView = nil
+    _ = try recordingRecorder(in: window)
+    let earlier = click(window, at: outside)
+    model.clickShortcutRow(command, event: mouse(window, at: outside, number: earlier + 1)[1])
+    XCTAssertEqual(model.shortcutDraft?.command, command.id, "a later click on the row records it")
+
+    // 同一次点击松开在别的行上：开始录那一行。
+    window.contentView = nil
+    _ = try recordingRecorder(in: window)
+    let second = click(window, at: outside)
+    model.clickShortcutRow(other, event: mouse(window, at: outside, number: second)[1])
+    XCTAssertEqual(model.shortcutDraft?.command, other.id)
+
+    // 键盘（Space 按下按钮）不是点击：开始录制。
+    window.contentView = nil
+    _ = try recordingRecorder(in: window)
+    click(window, at: outside)
+    model.clickShortcutRow(command, event: key(code: 49, characters: " "))
+    XCTAssertEqual(model.shortcutDraft?.command, command.id)
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  /// 点框外取消时行下面的红字留着（按下和松开之间不让下面的行挪位），下一次开始录制时清掉；
+  /// Esc 取消照旧清掉。
+  func testAClickCancelKeepsTheNoticeUntilTheNextRecording() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let invalid = "Add at least one modifier key, such as Command or Control."
+    func recordInvalid(_ recorder: ShortcutRecorderView) {
+      recorder.keyDown(with: key(code: 0))
+      model.receiveShortcutResult(ShortcutResult(
+        requestId: model.shortcutRequest ?? "", status: "invalid", message: invalid, canReplace: false))
+      XCTAssertEqual(model.shortcutNotice?.message, invalid)
+    }
+    recordInvalid(try recordingRecorder(in: window))
+    click(window, at: NSPoint(x: 390, y: 90))
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertEqual(model.shortcutNotice, ShortcutNotice(command: command.id, message: invalid))
+    XCTAssertTrue(model.changeShortcut(command))
+    XCTAssertNil(model.shortcutNotice)
+
+    window.contentView = nil
+    model.cancelShortcut()
+    recordInvalid(try recordingRecorder(in: window))
+    (window.contentView?.subviews.first as? ShortcutRecorderView)?.keyDown(with: key(code: 53))
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertNil(model.shortcutNotice)
+  }
+
+  /// 冲突提示框弹出时 sheet 成为 key、设置窗口 resignKey：录制框的取消不能丢掉等冲突决定的
+  /// 候选，Replace 照常带 replace_conflicts 重发。
+  func testTheConflictAlertTakingKeyKeepsTheProposal() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    model.presentAlert = { [weak self] alert, done in
+      NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+      self?.alerts.append(alert)
+      self?.answers.append(done)
+    }
+    recorder.keyDown(with: key(code: 2, flags: .command))
+    model.receiveShortcutResult(result("recorded", binding: cmdD))
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_set")
+    model.receiveShortcutResult(result("conflict", replace: true))
+    for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
+    XCTAssertFalse(recorder.isRecording)
+    XCTAssertNotNil(model.shortcutConflict, "the window resigning key must not drop the conflict")
+    try XCTUnwrap(answers.first)(true)
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_set")
+    XCTAssertEqual(events.last?["replace_conflicts"] as? Bool, true)
+  }
+
+  /// 取消按钮在无障碍树里：是录制框的子元素（NSButton 在树里由它的 cell 代表），名字是 cancel，
+  /// 按下就取消。
+  func testTheCancelButtonIsReachableByVoiceOver() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    recorder.cancelTitle = "Cancel"
+    let children = NSAccessibility.unignoredChildren(from: recorder.accessibilityChildren() ?? [])
+    XCTAssertEqual(children.count, 1, "children: \(children)")
+    let element = try XCTUnwrap(children.first as? NSObject & NSAccessibilityProtocol)
+    XCTAssertTrue(element === recorder.cancelButton || element === recorder.cancelButton.cell)
+    XCTAssertEqual(element.accessibilityRole(), .button)
+    XCTAssertEqual(element.accessibilityLabel(), "Cancel")
+    // cell 的父元素是按钮（树里不出现），再往上是录制框。
+    var parent = element.accessibilityParent() as? NSObject
+    if parent === recorder.cancelButton { parent = recorder.cancelButton.accessibilityParent() as? NSObject }
+    XCTAssertTrue(parent === recorder, "parent: \(String(describing: parent))")
+    // cell 的 accessibilityPerformPress 按下了也返回 false（【实测】），只看效果。
+    _ = element.accessibilityPerformPress()
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(recorder.isRecording)
+    XCTAssertTrue(events.isEmpty)
+  }
+
   // MARK: 页面
 
   /// 真的设置窗口里：Esc 经窗口的完整派发到录制框；点行名字取消；点别的行切到那一行录制。
@@ -686,6 +818,12 @@ final class SettingsShortcutsTests: XCTestCase {
     let secondRecorder = try recording(second)
     let secondPoint = secondRecorder.convert(
       NSPoint(x: secondRecorder.bounds.midX - 30, y: secondRecorder.bounds.midY), to: nil)
+    // 取消按钮在录制框里面，点得到。
+    let button = secondRecorder.cancelButton!
+    XCTAssertTrue(secondRecorder.bounds.contains(button.frame), "\(button.frame) in \(secondRecorder.bounds)")
+    let middle = NSPoint(x: button.frame.midX, y: button.frame.midY)
+    XCTAssertTrue(
+      secondRecorder.hitTest(secondRecorder.convert(middle, to: secondRecorder.superview)) === button)
     secondRecorder.cancelButton.performClick(nil)
     try finishLayout("shortcuts")
     XCTAssertNil(model.shortcutDraft)
@@ -694,6 +832,9 @@ final class SettingsShortcutsTests: XCTestCase {
     let firstRecorder = try recording(first)
     click(window, at: firstRecorder.convert(NSPoint(x: -120, y: firstRecorder.bounds.midY), to: nil))
     XCTAssertNil(model.shortcutDraft)
+    // 按钮要是在这次点击的松开上执行（行已经换回按钮）：不重新开始。
+    model.clickShortcutRow(first, event: NSApp.currentEvent)
+    XCTAssertNil(model.shortcutDraft, "current event: \(String(describing: NSApp.currentEvent))")
     // click 等事件时已经转过 run loop，界面可能已经排好：这里只再转几圈，不等新的排版。
     settle(window)
     XCTAssertNil(recorderView(in: window))
@@ -851,9 +992,9 @@ final class SettingsShortcutsTests: XCTestCase {
       frame: NSRect(origin: NSPoint(x: 10, y: 10), size: ShortcutRecorderView.size))
     recorder.windowIsActive = { _ in true }
     recorder.record = model.recordShortcut
-    recorder.cancel = { [weak self] in
+    recorder.cancel = { [weak self] click in
       self?.recorderCancels += 1
-      self?.model.cancelRecording(draft.id)
+      self?.model.cancelRecording(draft.id, click: click)
     }
     container.addSubview(recorder)
     window.contentView = container
@@ -864,21 +1005,31 @@ final class SettingsShortcutsTests: XCTestCase {
   }
 
   /// 一次左键点击（按下、松开），放进 app 的事件队列再取出来派发：和真的点击一样先经过本地
-  /// 监视器，再交给窗口。只发给自己进程里的窗口。
-  private func click(_ window: NSWindow, at point: NSPoint) {
-    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-      NSApp.postEvent(
-        NSEvent.mouseEvent(
-          with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
-          pressure: type == .leftMouseDown ? 1 : 0)!,
-        atStart: false)
-    }
+  /// 监视器，再交给窗口。只发给自己进程里的窗口。按下和松开用同一个事件号（真的点击也是），
+  /// 每次点击换一个；返回这个号。
+  @discardableResult
+  private func click(_ window: NSWindow, at point: NSPoint) -> Int {
+    Self.clicks += 1
+    let number = Self.clicks
+    for event in mouse(window, at: point, number: number) { NSApp.postEvent(event, atStart: false) }
     while let event = NSApp.nextEvent(
       matching: [.leftMouseDown, .leftMouseUp], until: Date(timeIntervalSinceNow: 0.05),
       inMode: .default, dequeue: true)
     {
       NSApp.sendEvent(event)
+    }
+    return number
+  }
+
+  private static var clicks = 1000
+
+  /// 同一次点击的按下和松开。
+  private func mouse(_ window: NSWindow, at point: NSPoint, number: Int) -> [NSEvent] {
+    [NSEvent.EventType.leftMouseDown, .leftMouseUp].map { type in
+      NSEvent.mouseEvent(
+        with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil, eventNumber: number, clickCount: 1,
+        pressure: type == .leftMouseDown ? 1 : 0)!
     }
   }
 
@@ -980,5 +1131,14 @@ final class SettingsShortcutsTests: XCTestCase {
       with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
       windowNumber: 0, context: nil, characters: characters,
       charactersIgnoringModifiers: characters, isARepeat: repeatKey, keyCode: code)!
+  }
+}
+
+/// 记下 app 交给它几次鼠标按下的窗口。
+private final class EventCountingWindow: NSWindow {
+  var mouseDowns = 0
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDown { mouseDowns += 1 }
+    super.sendEvent(event)
   }
 }
