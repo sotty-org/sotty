@@ -122,19 +122,19 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 
 ## 原生化修订（2026-10-28，dev/settings-native）
 
-用户定：Settings 整体走 macOS 系统设置的样子，Shortcuts 页改成系统设置式的列表。本轮只改 Swift 的呈现和交互、加 Rust 的 labels；保存事务、冲突判定和 C ABI 没改。窗口骨架的改动见 `settings-window.md` §4.2。
+用户 2026-10-28 定的方向：Settings 的页名和导航放进窗口工具栏；Shortcuts 页改成和其他页同一种分组表单，每行是命令名加组合文字，编辑在行内完成。本轮只改 Swift 的呈现和交互、加 Rust 的 labels；保存事务、冲突判定和 C ABI 没改。窗口骨架的改动见 `settings-window.md` §4.2。
 
 ### 交互
 
-- **录完即存**（有意改的交互）：以前录到组合先放进候选，按 Save 才发 set；现在录到合法组合就发 set。为什么：系统设置的快捷键录制框也是录完即生效，两步提交多一次点击；真正有后果的情况（抢走别的命令的组合）仍由冲突提示框拦一次。
-- **冲突用提示框**：conflict 时在设置窗口上挂 NSAlert（sheet）。标题是 conflict_title，正文是 Rust 给的 message，按钮 Replace（只有 can_replace=true 时有，默认按钮，标成破坏性操作）和 Cancel（接 Esc）。Replace 用同一份候选和 revision、replace_conflicts=true、新的 request_id 再发；Cancel 丢掉候选，不写盘。窗口没显示、或者上面已经挂着别的 sheet 时不弹，当作 Cancel。
+- **录完即存**（有意改的交互）：以前录到组合先放进候选，按 Save 才发 set；现在录到合法组合就发 set。为什么：按下组合本身就是明确的操作，再按一次 Save 只是多一次点击；真正有后果的情况（抢走别的命令的组合）仍由冲突提示框拦一次。
+- **冲突用提示框**：conflict 时在设置窗口上挂 NSAlert（sheet）。标题是 conflict_title，正文是 Rust 给的 message，按钮 Cancel（默认按钮，回车和 Esc 都是它）和 Replace（只有 can_replace=true 时有，标成破坏性操作，没有快捷键）。为什么 Cancel 作默认：回车不应该一键移走别的命令的组合。NSAlert 一个按钮只能挂一个键：Cancel 接回车，Esc 由提示框显示期间装的本地键盘监视器（`SettingsAlert.escapeCancels`，只看发给这个提示框的事件）交给 Cancel。Replace 用同一份候选和 revision、replace_conflicts=true、新的 request_id 再发；Cancel 丢掉候选，不写盘。窗口没显示、或者上面已经挂着别的 sheet 时不弹，当作 Cancel。
 - **其他错误放在行下方**：invalid（录到的键不能用）、stale、save_failed 用红色 caption 显示在那一行下面，Restore All 的错误显示在那个按钮上面。不用提示框的理由：这几种不需要用户做选择；录制时按错键会连续出 invalid，每次弹框打断太重，红字留在原处、录制框还在，可以直接再按。stale、save_failed 不自动重试，用户再点这一行就是重新开始。
-- **筛选放在表单第一节**，不放工具栏。理由：每页在自己的 NSHostingView 里（页缓存，`SettingsPageContainer`），页里写的 `.toolbar` 到不了窗口的工具栏；要放工具栏就得由根视图按当前页切换工具栏项，还得处理缓存页。表单里的 menu Picker 和系统设置里各页的下拉是同一类控件。
+- **筛选放在表单第一节**，不放工具栏。理由：每页在自己的 NSHostingView 里（页缓存，`SettingsPageContainer`），页里写的 `.toolbar` 到不了窗口的工具栏；要放工具栏就得由根视图按当前页切换工具栏项，还得处理缓存页。menu Picker 和其他页的下拉是同一种控件。
 - **右键菜单**：Change Shortcut（有组合时）、Add Shortcut、每条组合一项 "Remove ⌘T"、Remove All Shortcuts（两条及以上时；只有一条时就是 "Remove ⌘T"）、Restore Default（customized 时）。不能编辑时没有菜单。
 - **键盘和 VoiceOver**：行是一个 plain 样式的按钮，打开"键盘导航"后 Tab 能走到，Space 按下，Return 由 `onKeyPress` 接住；VoiceOver 读命令名（label）和当前组合（value），提示是 record_hint，右键菜单的各项在 VoiceOver 的操作（VO-⌘-空格）里。没有给不开 VoiceOver 的键盘用户单独做弹出菜单的键。录制框的 VoiceOver 名字是命令名，值是 record_prompt。
-- **录制框**：自绘的 NSView，一直画强调色的环（系统焦点环的颜色 `keyboardFocusIndicatorColor`），里面是文本框底色和次要颜色的 record_prompt。失去 first responder 时异步通知模型，模型只取消这个录制框所属的那次录制（按候选 id 比较），免得点另一行时把新开始的录制取消掉。⌘ 组合在 `performKeyEquivalent` 里拦下；不在窗口里（页面被切走）的录制框不拦。"焦点许可只消费一次"保留。
-- **Restore All Defaults…** 在最后一节的 footer 右下角，确认用提示框（restore_all_title、restore_all_message、Restore All Defaults 标成破坏性操作、Cancel）。
-- **editable=false**：第一节显示 problem（红字），行和 Restore All 灰掉，没有右键菜单；侧栏底部的 Open Settings File 照旧可用。
+- **录制框**：自绘的 NSView，一直画 `keyboardFocusIndicatorColor` 的环，表示这一行正在录制，里面是文本框底色和次要颜色的 record_prompt。失去 first responder 时异步通知模型，模型只取消这个录制框所属的那次录制（按候选 id 比较），免得点另一行时把新开始的录制取消掉。⌘ 组合在 `performKeyEquivalent` 里拦下；不在窗口里（页面被切走）的录制框不拦。"焦点许可只消费一次"保留。
+- **Restore All Defaults…** 在最后一节的 footer 右下角，确认用提示框（restore_all_title、restore_all_message、Restore All Defaults 是默认按钮并标成破坏性操作、Cancel 接 Esc）。这里确认作默认：用户已经主动点了 Restore All Defaults…，提示框只是再确认一次；要不要也改成 Cancel 默认，待定。
+- **editable=false**：第一节显示 problem（红字），行和 Restore All 灰掉，没有右键菜单，不显示录制框；侧栏底部的 Open Settings File 照旧可用。录制中途或等冲突决定时变成不能编辑（例如外部把 config.toml 改出语法错误，Rust 下一份状态 editable=false）：候选丢掉、不发 set，行回到有效组合，原因看第一节的 problem。复查发现的问题，2026-10-28 修。
 
 ### 列表里的标题和分组（2026-10-28 修）
 
@@ -155,7 +155,7 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 
 ### 行是不是按需建的
 
-【实测，2026-10-28，debug 构建，没拿共享锁，机器负载约 6，只跑了 1 次进程、每种 4 轮，**待验证**】隐藏窗口 590×580 里放 56 条命令：分组的 `Form` 第一次排版就建了全部 56 行（每行的 onAppear 都触发了）；同样的行放进 `List { Section }` 只建了 20 行。首次排版用时 Form 227 / 65 / 54 / 52 ms，List 80 / 40 / 39 / 38 ms（第一轮含 SwiftUI 冷启动）。所以"grouped Form 底下是列表、本身按需建行"在 macOS 上**不成立**。页缓存还在，只有第一次进 Shortcuts 页付这份代价。是否改用 List（按需建行，但外观不是系统设置那种分组卡片）待定，见汇报。测量用的临时测试没有提交。
+【实测，2026-10-28，debug 构建，没拿共享锁，机器负载约 6，只跑了 1 次进程、每种 4 轮，**待验证**】隐藏窗口 590×580 里放 56 条命令：分组的 `Form` 第一次排版就建了全部 56 行（每行的 onAppear 都触发了）；同样的行放进 `List { Section }` 只建了 20 行。首次排版用时 Form 227 / 65 / 54 / 52 ms，List 80 / 40 / 39 / 38 ms（第一轮含 SwiftUI 冷启动）。所以"grouped Form 底下是列表、本身按需建行"在 macOS 上**不成立**。页缓存还在，只有第一次进 Shortcuts 页付这份代价。是否改用 List（按需建行，但外观不是分组卡片）待定，见汇报。测量用的临时测试没有提交。
 
 ### 验证
 
@@ -170,7 +170,8 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 2a. 侧栏宽度：第一次打开（没有记住的窗口大小时）窗口约 780×580、侧栏约 190pt，底部 "Open Settings File…" 不截断；把侧栏拖到最窄（170pt）时看按钮文字是否截断；关掉再开，窗口和侧栏的大小是否保持。
 3. 内容里不再有大标题（General、Appearance、Controls、Shortcuts、Import 五页）。
 4. Shortcuts 录制：点 New Tab 一行，右边出现带强调色环的录制框；按 ⌘D 以外的未占用组合（比如 ⌃⌥⌘T）立即生效，菜单里的 New Tab 跟着变；录制时按 ⌘W、⌘Q、⌘, 不关窗、不退出、不开设置，录进去的是这个组合。
-5. 冲突：给 New Tab 录 ⌘D，弹出挂在设置窗口上的提示框，正文写明 Split Right 会失去 ⌘D；Cancel 后 config.toml 不变；再录一次点 Replace，New Tab 变成 ⌘D、Split Right 没有它。
+5. 冲突：给 New Tab 录 ⌘D，弹出挂在设置窗口上的提示框，正文写明 Split Right 会失去 ⌘D，Cancel 是高亮的默认按钮；按回车、按 Esc 都是 Cancel，config.toml 不变；再录一次点 Replace，New Tab 变成 ⌘D、Split Right 没有它。
+5a. 录制中途改坏配置：开始录 New Tab，在编辑器里把 config.toml 改出语法错误并保存，回到设置窗口按 ⌘D：不写盘，行回到原来的组合，第一节出现红字。
 6. 取消：录制时按 Esc、按 Tab、点别的行、切到别的页、⌘W 关窗，都不写盘，回来看组合没变。
 7. 右键菜单：有两个组合的行（Increase Font Size）菜单里有 Change Shortcut、Add Shortcut、每条一项 "Remove ⌘="、Remove All Shortcuts；改过的行有 Restore Default；Restore All Defaults… 弹确认框。
 8. VoiceOver：行读出命令名和组合（例如 "Increase Font Size, ⌘=, ⌘+, ⇧⌘="），VO-⌘-空格能看到和右键菜单一样的操作；录制框读出命令名和提示。打开"键盘导航"后 Tab 能走到行，Space、Return 开始录制。
