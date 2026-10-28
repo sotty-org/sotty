@@ -58,6 +58,13 @@ fn new_tabs_open_in_the_source_tab_directory_or_home() {
     assert_eq!(new_tab_cwd(s.clone(), h.clone()), s);
     // 来源 tab 各级都读不到，或者第一个 tab（没有来源）：主目录。
     assert_eq!(new_tab_cwd(None, h.clone()), h);
+    // `$HOME` 带结尾斜杠和中间的 `.`：同一个目录，存不带的写法（Path 比不出斜杠，比字符串）。
+    let mut slashed = home.path().join(".").into_os_string();
+    slashed.push("/");
+    assert_eq!(
+        new_tab_cwd(None, Some(slashed.into())).unwrap().as_os_str(),
+        home.path().as_os_str()
+    );
     assert_eq!(
         new_tab_cwd(None, Some(home.path().join("gone"))),
         None,

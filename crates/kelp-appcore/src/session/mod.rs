@@ -1667,12 +1667,16 @@ enum KeyCommand {
 
 /// 新 tab（⌘T、New Tab、Duplicate Tab）的工作目录：来源 tab 的工作目录
 /// （[`Pane::working_dir`]），没有来源（第一个 tab）或者都读不到时用主目录。主目录也不在时
-/// 是 None（继承 Kelp 进程的）。
+/// 是 None（继承 Kelp 进程的）。主目录去掉 `$HOME` 结尾的斜杠和中间的 `.`（同一个目录）：它会
+/// 当启动目录存下来，在 OSC 7 之前做分组的项目根，catalog 的 key 和路径都不带结尾斜杠。
 fn new_tab_cwd(
     source: Option<std::path::PathBuf>,
     home: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
-    source.or_else(|| home.filter(|p| p.is_dir()))
+    source.or_else(|| {
+        home.filter(|p| p.is_dir())
+            .map(|p| p.components().collect())
+    })
 }
 
 /// ⌘V 从剪贴板读到的内容（[`Session::paste`]）。Debug 里不带内容：可能是密码。

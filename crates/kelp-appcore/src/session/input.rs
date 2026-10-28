@@ -200,10 +200,7 @@ impl Session {
         match action {
             Action::NewWindow => {
                 let source = from.and_then(|win| self.active_pane(win));
-                let cwd = new_tab_cwd(
-                    source.and_then(Pane::working_dir),
-                    std::env::var_os("HOME").map(std::path::PathBuf::from),
-                );
+                let cwd = new_tab_cwd(source.and_then(Pane::working_dir), self.home_dir());
                 self.request_window(Seed::Cwd(cwd));
             }
             Action::Quit => self.quit_asking(false, false),

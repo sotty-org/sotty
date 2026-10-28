@@ -937,6 +937,137 @@ fn a_home_group_key_still_opens_after_home_stops_being_a_group() {
     }
 }
 
+/// `$HOME` 带结尾斜杠，Mac 自己开的第一个 tab（没有来源，从主目录起）：启动目录存成不带斜杠的
+/// 写法，shell 报 OSC 7 之前分组的 key 和 Home 的路径也不带。主目录不再是分组以后，按旧 key
+/// 发的 new_tab 照样开在主目录里，catalog 的 key 和路径全程不带斜杠。
+#[test]
+fn a_mac_tab_in_a_slashed_home_keys_home_without_the_slash() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.app.core_factory = Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }));
+    h.app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), "exec cat".into()]));
+    let home = fake_home(&mut h, &base, true);
+    h.app.set_group_by(GroupBy::Folder);
+    h.app.open_tab(WIN);
+    let tab = h.tabs(WIN)[0];
+    let first = h.app.panes.focused_id(tab).unwrap();
+    // Path 按组成部分比，结尾的斜杠比不出来：比字符串。
+    let launch = h.app.panes.get(first).unwrap().launch_cwd.clone().unwrap();
+    assert_eq!(launch.as_os_str(), home.as_os_str());
+    wait_roots(&mut h.app, WIN, &[&home]);
+    let (home_key, path) = (key(&home), home.display().to_string());
+    let repo_entry = (key(&repo), "repo".to_owned(), repo.display().to_string());
+    let wanted = home.clone();
+    phone(
+        &mut h,
+        move |c, step| {
+            let grouped = catalog(c, 1);
+            assert_eq!(
+                listed(&grouped.folders),
+                [(home_key.clone(), "Home".into(), path.clone())]
+            );
+            assert_eq!(
+                grouped.tabs[0].group.as_ref().map(|g| g.key.as_str()),
+                Some(home_key.as_str())
+            );
+            let lease = acquire(c, 2);
+            step("leave home");
+            let ungrouped = pushed(c, |l| l.folders.last().is_some_and(|f| f.key == "home"));
+            assert_eq!(
+                listed(&ungrouped.folders),
+                [repo_entry, ("home".into(), "Home".into(), path.clone())]
+            );
+            assert_eq!(
+                code(tab_request(c, &new_tab(3, lease, &home_key, Some(WIN.0)))),
+                "tab_opened"
+            );
+            step("opened");
+        },
+        move |h, name| match name {
+            "leave home" => {
+                put_in(&mut h.app, first, &repo);
+                wait_roots(&mut h.app, WIN, &[&repo]);
+            }
+            "opened" => {
+                let tabs = h.tabs(WIN);
+                assert_eq!(tabs.len(), 2);
+                let pane = h.app.panes.focused(tabs[1]).unwrap();
+                let launch = pane.launch_cwd.as_deref().unwrap();
+                assert_eq!(launch.as_os_str(), wanted.as_os_str());
+            }
+            _ => unreachable!(),
+        },
+    );
+}
+
+/// 调用方给的启动目录（命令行的 `--cwd`、拖进来的文件夹、恢复的目录）带结尾斜杠和中间的 `.`：
+/// 存下的启动目录（OSC 7 之前分组用的）也去掉。
+#[test]
+fn a_given_launch_directory_is_stored_without_the_slash() {
+    let (_tmp, base) = temp_base();
+    let (mut h, _) = host("exec cat");
+    let dir = base.join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    let mut given = dir.join(".").into_os_string();
+    given.push("/");
+    let tab = h
+        .app
+        .open_tab_placed(WIN, TabPlace::End, Some(given.into()))
+        .unwrap();
+    let pane = h.app.panes.focused(tab).unwrap();
+    let launch = pane.launch_cwd.as_deref().unwrap();
+    assert_eq!(launch.as_os_str(), dir.as_os_str());
+}
+
+/// 项目根是主目录、写法带结尾斜杠（`folder:<主目录>/`，不该再出现，防万一）：主目录不再是分组
+/// 以后，按这个 key 发的 new_tab 也按路径认作主目录，开在主目录里。
+#[test]
+fn a_home_group_key_with_a_slash_still_opens_home() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let (mut h, first) = host("exec cat");
+    let home = fake_home(&mut h, &base, true);
+    let mut slashed = home.clone().into_os_string();
+    slashed.push("/");
+    let slashed = PathBuf::from(slashed);
+    put_in(&mut h.app, first, &slashed);
+    wait_roots(&mut h.app, WIN, &[&home]);
+    let old_key = format!("{}/", key(&home));
+    let wanted = home.clone();
+    phone(
+        &mut h,
+        move |c, step| {
+            let last = catalog(c, 1).folders.pop().unwrap();
+            assert_eq!(last.key, old_key);
+            let lease = acquire(c, 2);
+            step("leave home");
+            pushed(c, |l| l.folders.last().is_some_and(|f| f.key == "home"));
+            assert_eq!(
+                code(tab_request(c, &new_tab(3, lease, &old_key, Some(WIN.0)))),
+                "tab_opened"
+            );
+            step("opened");
+        },
+        move |h, name| match name {
+            "leave home" => {
+                put_in(&mut h.app, first, &repo);
+                wait_roots(&mut h.app, WIN, &[&repo]);
+            }
+            "opened" => {
+                let tabs = h.tabs(WIN);
+                assert_eq!(tabs.len(), 2);
+                let pane = h.app.panes.focused(tabs[1]).unwrap();
+                let launch = pane.launch_cwd.as_deref().unwrap();
+                assert_eq!(launch.as_os_str(), wanted.as_os_str());
+            }
+            _ => unreachable!(),
+        },
+    );
+}
+
 /// 没有 `HOME` 时 folders 里没有 Home，"home" 不是能开 tab 的文件夹：回 unknown_folder，不开。
 #[test]
 fn without_home_the_home_key_is_unknown() {
