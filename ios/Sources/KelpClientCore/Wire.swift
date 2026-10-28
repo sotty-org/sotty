@@ -17,13 +17,17 @@ public enum ClientError: Error, LocalizedError, Equatable {
     }
 }
 
-public struct Pairing: Codable, Equatable, CustomStringConvertible {
+public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflectable {
     public let version: Int
     public let host: String
     public let port: UInt16
     public let fingerprint: String
     public let token: String
     public var description: String { "Pairing(<redacted>)" }
+    /// `dump` and debugger summaries go through the mirror; keep the token out of them too.
+    public var customMirror: Mirror {
+        Mirror(self, children: ["version": version, "host": host, "port": port, "fingerprint": fingerprint, "token": "<redacted>"], displayStyle: .struct)
+    }
     public init(data: Data) throws {
         guard data.count <= 4096 else { throw ClientError.invalidPairing }
         do { self = try JSONDecoder().decode(Self.self, from: data) } catch { throw ClientError.invalidPairing }

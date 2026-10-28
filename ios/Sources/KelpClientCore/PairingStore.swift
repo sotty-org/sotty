@@ -2,11 +2,15 @@ import Foundation
 import Security
 
 /// A paired Mac. The certificate fingerprint identifies it and is its Keychain account.
-public struct HostRecord: Codable, Equatable, Identifiable {
+public struct HostRecord: Codable, Equatable, Identifiable, CustomReflectable {
     public var id: String { pairing.fingerprint }
     public var pairing: Pairing
     public var name: String
     public var addedAt: Date
+    /// The pairing's own mirror redacts the token.
+    public var customMirror: Mirror {
+        Mirror(self, children: ["name": name, "addedAt": addedAt, "pairing": pairing], displayStyle: .struct)
+    }
     public init(pairing: Pairing, name: String? = nil, addedAt: Date = Date()) {
         self.pairing = pairing; self.addedAt = addedAt
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

@@ -55,4 +55,14 @@ final class PairingStoreTests: XCTestCase {
         try store.rename(record.id, to: "   ")
         XCTAssertEqual(try store.load()[0].name, "10.0.0.2")
     }
+
+    func testDumpRedactsTheToken() throws {
+        let record = HostRecord(pairing: try pairing(), name: "Studio")
+        var pairingDump = "", recordDump = ""
+        dump(record.pairing, to: &pairingDump); dump(record, to: &recordDump)
+        for text in [pairingDump, recordDump, String(reflecting: record), "\(record)"] {
+            XCTAssertFalse(text.contains(String(repeating: "b", count: 64)), text)
+        }
+        XCTAssertTrue(recordDump.contains("Studio"))
+    }
 }
