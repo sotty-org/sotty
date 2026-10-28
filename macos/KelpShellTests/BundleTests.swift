@@ -38,5 +38,31 @@ final class BundleTests: XCTestCase {
         XCTAssertEqual(
             paths["cli_path"] as? String, app.appendingPathComponent("Contents/MacOS/kelp-cli").path)
         XCTAssertNil(argv["config_dir"])
+        // 测试不传 remote_store：Rust 只放内存，不碰钥匙串和文件。
+        XCTAssertNil(argv["remote_store"])
+    }
+
+    /// app 传 remote_store：Debug 是 "file"，Release 是 "keychain"。测试只能跑 Debug，Release 那一支读源码
+    /// 核对。
+    func testTheAppPassesTheRemoteStore() throws {
+        XCTAssertEqual(HostPaths.appRemoteStore, "file")
+        let json = HostPaths.argvJSON(bundle: .main, remoteStore: HostPaths.appRemoteStore)
+        let argv = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(argv["remote_store"] as? String, "file")
+
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("KelpShell/AppDelegate.swift")
+        let text = try String(contentsOf: source, encoding: .utf8)
+        let body = try XCTUnwrap(text.range(of: "static var appRemoteStore: String {"))
+        let rest = text[body.upperBound...]
+        let end = try XCTUnwrap(rest.range(of: "#endif"))
+        let branches = rest[..<end.lowerBound].components(separatedBy: "#else")
+        XCTAssertEqual(branches.count, 2)
+        XCTAssertTrue(branches[0].contains("#if DEBUG") && branches[0].contains(#""file""#), branches[0])
+        XCTAssertEqual(branches[1].trimmingCharacters(in: .whitespacesAndNewlines), #""keychain""#)
+        XCTAssertTrue(
+            text.contains("HostPaths.argvJSON(bundle: .main, remoteStore: HostPaths.appRemoteStore)"),
+            "the app passes it")
     }
 }
