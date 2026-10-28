@@ -1,7 +1,7 @@
 //! 手机新建、关闭 tab（`remote-direct-wire.md`"v2 扩展：新建和关闭 tab"）。在途和速率的额度
 //! 在网络线程执行（kelp-remote 的 `TabGate`），这里只校验、执行和回复；回复带着在途名额，写出去
 //! 以后才让出。错误回复不带目录、标题和设备名。
-use super::remote_direct::{HOME_KEY, home_group_key};
+use super::remote_direct::{HOME_KEY, is_home_group_key};
 use super::*;
 use crate::remote::{self, Error};
 use crate::remote_direct::Peer;
@@ -55,7 +55,7 @@ impl Session {
         let home = || {
             let last = catalog.folders.len().checked_sub(1)?;
             let dir = catalog.folder_dirs.get(last)?;
-            (catalog.home && (folder == HOME_KEY || folder == home_group_key(dir))).then_some(last)
+            (catalog.home && (folder == HOME_KEY || is_home_group_key(folder, dir))).then_some(last)
         };
         let Some(dir) = catalog
             .folders

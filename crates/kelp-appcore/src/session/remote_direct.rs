@@ -522,7 +522,8 @@ impl Session {
             }
         }
     }
-    /// 主目录（`$HOME`）。catalog 的 Home 和分组标题都按它；测试里换成 [`Session::test_home`]。
+    /// 主目录（`$HOME`）。新 tab 没有来源时的目录、catalog 的 Home 和分组标题都按它；测试里换成
+    /// [`Session::test_home`]。
     pub(super) fn home_dir(&self) -> Option<PathBuf> {
         #[cfg(test)]
         if let Some(home) = &self.test_home {
@@ -554,13 +555,17 @@ pub(super) struct DirectGroups {
 pub(super) const MAX_FOLDERS: usize = 32;
 
 /// 主目录不是哪个 tab 的文件夹分组时，`folders` 最后那项的 key。`new_tab` 对主目录一直认它和
-/// `folder:<主目录>` 两种 key（[`Catalog::home`]、[`home_group_key`]）：主目录成为或者不再是分组、
+/// `folder:<主目录>` 两种 key（[`Catalog::home`]、[`is_home_group_key`]）：主目录成为或者不再是分组、
 /// key 换了以后，按旧 catalog 发的请求也找得到。
 pub(super) const HOME_KEY: &str = "home";
 
-/// 主目录 `home` 成为文件夹分组时的 key（`folder:<主目录>`）。
-pub(super) fn home_group_key(home: &std::path::Path) -> String {
-    group_key(&GroupKey::Folder(Arc::from(home)))
+/// `key` 是不是主目录 `home` 成为文件夹分组时的 key（`folder:<主目录>`，[`group_key`]）。按路径
+/// 的组成部分比：写法带结尾斜杠或者中间 `.` 的 key 也认。两边都按 key 的规则替换过非 UTF-8 的
+/// 字节再比。
+pub(super) fn is_home_group_key(key: &str, home: &std::path::Path) -> bool {
+    key.strip_prefix("folder:").is_some_and(|path| {
+        std::path::Path::new(path) == std::path::Path::new(&*home.to_string_lossy())
+    })
 }
 
 /// catalog 的 `folders` 和对应的目录：项目根按 `roots` 的顺序，最多 [`MAX_FOLDERS`] - 1 个，
@@ -570,8 +575,7 @@ pub(super) fn home_group_key(home: &std::path::Path) -> String {
 /// 总能对上 `folders` 里的一项；否则 key 是 [`HOME_KEY`]。
 ///
 /// 主目录按组成部分比（`$HOME` 结尾的斜杠不算）。是分组时 key、路径和目录都用那个项目根，不用
-/// `$HOME` 的原样写法；不是分组时去掉结尾的斜杠和中间的 `.`，[`home_group_key`] 才和它当分组时
-/// 一样。
+/// `$HOME` 的原样写法；不是分组时去掉结尾的斜杠和中间的 `.`，和它当分组时的 key、路径一样。
 pub(super) fn direct_folders(
     roots: &[Arc<std::path::Path>],
     home: Option<&std::path::Path>,

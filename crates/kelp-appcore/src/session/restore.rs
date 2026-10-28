@@ -158,7 +158,7 @@ impl Session {
         };
         let params = layout_params(w);
         let grid = w.grid.current();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = self.home_dir();
         let SavedWindow {
             active,
             tabs,

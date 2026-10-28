@@ -176,10 +176,7 @@ impl Session {
         let count = ws.tabs.len();
         let cwd = cwd.or_else(|| {
             let source = source.and_then(|id| self.panes.focused(id));
-            new_tab_cwd(
-                source.and_then(Pane::working_dir),
-                std::env::var_os("HOME").map(std::path::PathBuf::from),
-            )
+            new_tab_cwd(source.and_then(Pane::working_dir), self.home_dir())
         });
         if self.core_factory.is_some() {
             let pane_id = self.panes.alloc();
@@ -283,10 +280,12 @@ impl Session {
         #[cfg(not(unix))]
         let injection = shell_integration::Injection::default();
         env.extend(injection.env);
+        // 启动目录在 OSC 7 之前做分组的项目根（catalog 的 key、路径）：存去掉结尾斜杠和中间 `.`
+        // 的写法，和以后 OSC 7 报的、主目录的 key 对得上。shell 照原样的 `cwd` 起，是同一个目录。
         let launch = cwd
             .as_deref()
             .filter(|dir| dir.is_absolute())
-            .map(Arc::from);
+            .map(|dir| Arc::from(dir.components().collect::<std::path::PathBuf>()));
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut options = SpawnOptions {
             env,
@@ -344,10 +343,7 @@ impl Session {
             .map_or(w.grid.current(), |rect| w.renderer.grid_size_for(rect));
         let source_pane = self.panes.get(source);
         let custom = source_pane.and_then(Pane::custom_title).map(str::to_owned);
-        let cwd = new_tab_cwd(
-            source_pane.and_then(Pane::working_dir),
-            std::env::var_os("HOME").map(std::path::PathBuf::from),
-        );
+        let cwd = new_tab_cwd(source_pane.and_then(Pane::working_dir), self.home_dir());
         match self.spawn_pane(win, id, grid, cwd) {
             Some(mut pane) => {
                 if custom.is_some() {
