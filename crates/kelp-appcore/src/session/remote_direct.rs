@@ -28,14 +28,17 @@ impl Session {
             ));
         }
         self.direct.instance = remote::id();
-        let server = Server::start(
-            bind,
+        let mut server = Server::start(
+            &kelp_remote::Identity::generate()?,
             crate::remote_direct::proxy(
                 self.direct.instance,
                 self.main_tx.clone(),
                 self.direct.revocations.clone(),
             ),
         )?;
+        if let Some((_, Err(err))) = server.set_listeners(&[bind]).pop() {
+            return Err(err);
+        }
         let pairing = server.pairing(host.to_owned());
         // 手机连上之前先开始算字体的哈希。
         self.direct

@@ -1,29 +1,39 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ring::{
-    digest,
-    rand::{SecureRandom, SystemRandom},
-};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::font::Shelf;
+use crate::identity::Identity;
 use crate::wire::{self, Request, Response, State};
 
 const MAX_CONNECTIONS: usize = 16;
 const MAX_PENDING: usize = 64;
 const MAX_VIEWS: usize = 8;
 const MAX_REQUEST: usize = 64 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// TLS 握手加读 hello 合计多久。
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// 未认证的连接最多几个，同一个来源 IP 最多几个；认证过以后才占 [`MAX_CONNECTIONS`] 的名额。
+const MAX_UNAUTHENTICATED: usize = 8;
+const MAX_UNAUTHENTICATED_PER_IP: usize = 2;
+/// 认证失败以后按来源 IP 退避：第一次 1 秒，之后翻倍，最多 60 秒；10 分钟没再失败就忘掉。表里
+/// 最多记这么多个 IP，满了丢最久没失败的。
+const BACKOFF_FIRST: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const BACKOFF_FORGET: Duration = Duration::from_secs(600);
+const BACKOFF_TABLE: usize = 256;
+/// accept 出错（文件描述符用完之类）以后歇多久再接。
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// 关监听、停服务时最多等网络线程多久。网络线程不阻塞，正常是零点几毫秒。
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 每个连接同时在途的 `font` 请求。一块整帧写出去才算结束；客户端收到一块再发下一块时
@@ -55,6 +65,10 @@ pub struct Pairing {
     pub port: u16,
     pub fingerprint: String,
     pub token: String,
+    /// 连不上 `host` 时按顺序试的 IP（局域网的 `.local` 解析不了时用），主网卡的在前。空的时候
+    /// 序列化省略这个键，旧客户端忽略它，`version` 不变。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
 }
 impl std::fmt::Debug for Pairing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,6 +76,7 @@ impl std::fmt::Debug for Pairing {
             .field("version", &self.version)
             .field("port", &self.port)
             .field("host_bytes", &self.host.len())
+            .field("addresses", &self.addresses.len())
             .field("token", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -223,28 +238,108 @@ impl Responses {
 }
 
 pub struct Server;
+
+/// 一个在监听的地址：要求绑的（端口可能是 0）、实际绑上的，和让它的 accept task 关掉监听的口子。
+struct Bound {
+    requested: SocketAddr,
+    local: SocketAddr,
+    close: oneshot::Sender<std::sync::mpsc::Sender<()>>,
+}
+
+/// 网络线程收的命令。
+enum Command {
+    /// 开始在这个（已经 bind 好的）监听上 accept。收到关闭的口子时关掉监听，再回一声。
+    Listen(
+        std::net::TcpListener,
+        oneshot::Receiver<std::sync::mpsc::Sender<()>>,
+    ),
+}
+
 pub struct ServerHandle {
-    address: SocketAddr,
     fingerprint: String,
     token: String,
+    listeners: Vec<Bound>,
+    commands: mpsc::UnboundedSender<Command>,
     stop: watch::Sender<bool>,
+    /// 网络线程关掉所有监听以后发一声（[`ServerHandle::stop`] 等它）。
+    closed: Option<std::sync::mpsc::Receiver<()>>,
     fonts: Arc<Shelf>,
 }
-impl ServerHandle {
-    pub fn local_addr(&self) -> SocketAddr {
-        self.address
+impl std::fmt::Debug for ServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerHandle")
+            .field("listeners", &self.local_addrs())
+            .finish_non_exhaustive()
     }
+}
+impl ServerHandle {
+    /// 现在在监听的地址（实际绑上的），按 [`ServerHandle::set_listeners`] 给的顺序。
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.listeners.iter().map(|b| b.local).collect()
+    }
+    /// 换成在 `addrs` 上监听：不在里面的关掉（等它真的关了才返回，最多 [`CLOSE_WAIT`]），新的
+    /// bind，已经在听的不动。已有的连接不受影响。每个地址的结果按 `addrs` 的顺序给出（重复的
+    /// 只算一次），成功时是实际绑上的地址。
+    pub fn set_listeners(
+        &mut self,
+        addrs: &[SocketAddr],
+    ) -> Vec<(SocketAddr, io::Result<SocketAddr>)> {
+        let mut wanted: Vec<SocketAddr> = Vec::new();
+        for addr in addrs {
+            if !wanted.contains(addr) {
+                wanted.push(*addr);
+            }
+        }
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.listeners)
+            .into_iter()
+            .partition(|b| wanted.contains(&b.requested));
+        close_all(gone);
+        self.listeners = keep;
+        let mut results = Vec::new();
+        for addr in wanted {
+            if let Some(bound) = self.listeners.iter().find(|b| b.requested == addr) {
+                results.push((addr, Ok(bound.local)));
+                continue;
+            }
+            let result = self.listen(addr);
+            results.push((addr, result));
+        }
+        results
+    }
+    fn listen(&mut self, addr: SocketAddr) -> io::Result<SocketAddr> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?;
+        let (close, closing) = oneshot::channel();
+        self.commands
+            .send(Command::Listen(listener, closing))
+            .map_err(|_| io::Error::other("remote server stopped"))?;
+        self.listeners.push(Bound {
+            requested: addr,
+            local,
+            close,
+        });
+        Ok(local)
+    }
+    /// 配对内容：`host` 和监听的端口（第一个监听的地址的端口，没在听时是 0）。`addresses` 由
+    /// 宿主按需要填。
     pub fn pairing(&self, host: impl Into<String>) -> Pairing {
         Pairing {
             version: wire::VERSION,
             host: host.into(),
-            port: self.address.port(),
+            port: self.listeners.first().map_or(0, |b| b.local.port()),
             fingerprint: self.fingerprint.clone(),
             token: self.token.clone(),
+            addresses: Vec::new(),
         }
     }
-    pub fn stop(&self) {
+    /// 停止：关掉所有监听（等它们真的关了才返回，最多 [`CLOSE_WAIT`]），断开所有连接。
+    pub fn stop(&mut self) {
         self.stop.send_replace(true);
+        self.listeners.clear();
+        if let Some(closed) = self.closed.take() {
+            let _ = closed.recv_timeout(CLOSE_WAIT);
+        }
     }
     /// 允许下载的字体清单。`font` 请求在网络线程按它直接回复，不经宿主主线程。
     pub fn fonts(&self) -> &Arc<Shelf> {
@@ -257,105 +352,160 @@ impl Drop for ServerHandle {
     }
 }
 
-impl Server {
-    /// 只有调用本函数才监听。调用方决定可达地址，并显式展示/保存配对材料。
-    pub fn start(bind: SocketAddr, sink: Arc<dyn Sink>) -> io::Result<ServerHandle> {
-        let key = rcgen::generate_simple_self_signed(vec!["kelp.local".into()])
-            .map_err(io::Error::other)?;
-        let cert: CertificateDer<'static> = key.cert.der().clone();
-        let fingerprint = hex(digest::digest(&digest::SHA256, cert.as_ref()).as_ref());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert],
-            PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
-        )
-        .map_err(io::Error::other)?;
-        let token = random_hex(32)?;
-        let epoch = random_hex(16)?;
-        let listener = std::net::TcpListener::bind(bind)?;
-        listener.set_nonblocking(true)?;
-        let address = listener.local_addr()?;
-        let (stop, stopped) = watch::channel(false);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        let secret = token.clone();
-        let fonts = Arc::new(Shelf::default());
-        let shelf = fonts.clone();
-        std::thread::Builder::new()
-            .name("kelp-remote".into())
-            .spawn(move || {
-                runtime.block_on(serve(
-                    listener,
-                    TlsAcceptor::from(Arc::new(config)),
-                    secret,
-                    epoch,
-                    sink,
-                    shelf,
-                    stopped,
-                ));
-            })?;
-        Ok(ServerHandle {
-            address,
-            fingerprint,
-            token,
-            stop,
-            fonts,
+/// 让这些监听关掉，等它们都回过一声（或者网络线程已经没了），最多 [`CLOSE_WAIT`]。
+fn close_all(listeners: Vec<Bound>) {
+    let deadline = std::time::Instant::now() + CLOSE_WAIT;
+    let acks: Vec<_> = listeners
+        .into_iter()
+        .filter_map(|b| {
+            let (ack, acked) = std::sync::mpsc::channel();
+            b.close.send(ack).ok().map(|()| acked)
         })
+        .collect();
+    for acked in acks {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let _ = acked.recv_timeout(left);
     }
 }
 
-fn random_hex(bytes: usize) -> io::Result<String> {
-    let mut value = vec![0; bytes];
-    SystemRandom::new()
-        .fill(&mut value)
-        .map_err(|_| io::Error::other("random source unavailable"))?;
-    Ok(hex(&value))
-}
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-async fn serve(
-    listener: std::net::TcpListener,
+/// 网络线程上各个连接共用的东西。
+struct Shared {
     acceptor: TlsAcceptor,
     token: String,
     epoch: String,
     sink: Arc<dyn Sink>,
     fonts: Arc<Shelf>,
+    /// 认证过的连接的名额（[`MAX_CONNECTIONS`]）。
+    slots: Arc<Semaphore>,
+    /// 还没认证的连接和失败的退避（[`Gate`]）。
+    gate: Arc<Mutex<Gate>>,
+}
+
+impl Server {
+    /// 用 `identity` 的证书和 token 起网络线程，还不监听：调 [`ServerHandle::set_listeners`] 才
+    /// 开始。调用方决定可达地址，并显式展示/保存配对材料。
+    pub fn start(identity: &Identity, sink: Arc<dyn Sink>) -> io::Result<ServerHandle> {
+        let config = identity.server_config()?;
+        let epoch = crate::identity::random_hex(16)?;
+        let (stop, stopped) = watch::channel(false);
+        let (commands, received) = mpsc::unbounded_channel();
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        // 单线程：一个连接的读和写本来就在同一个 task 里，多线程只让几台手机之间并行；空闲时
+        // 只有这一个线程（remote-qr-pairing.md §6.1）。读字体文件在 blocking 池。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let fonts = Arc::new(Shelf::default());
+        let shared = Arc::new(Shared {
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            token: identity.token().to_owned(),
+            epoch,
+            sink,
+            fonts: fonts.clone(),
+            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            gate: Arc::default(),
+        });
+        std::thread::Builder::new()
+            .name("kelp-remote".into())
+            .spawn(move || {
+                runtime.block_on(serve(shared, received, stopped, closed_tx));
+            })?;
+        Ok(ServerHandle {
+            fingerprint: identity.fingerprint().to_owned(),
+            token: identity.token().to_owned(),
+            listeners: Vec::new(),
+            commands,
+            stop,
+            closed: Some(closed),
+            fonts,
+        })
+    }
+}
+
+async fn serve(
+    shared: Arc<Shared>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
     mut stopped: watch::Receiver<bool>,
+    closed: std::sync::mpsc::Sender<()>,
 ) {
-    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
-        return;
-    };
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let (accepted_tx, mut accepted) = mpsc::channel(16);
+    let mut acceptors = tokio::task::JoinSet::new();
     let mut tasks = tokio::task::JoinSet::new();
-    static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     loop {
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
+            command = commands.recv() => match command {
+                Some(Command::Listen(listener, close)) => {
+                    acceptors.spawn(accept(listener, close, accepted_tx.clone()));
+                }
+                None => break,
+            },
+            Some(_) = acceptors.join_next(), if !acceptors.is_empty() => {},
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { break; };
-                let Ok(slot) = slots.clone().try_acquire_owned() else { continue; };
-                if stream.set_nodelay(true).is_err() { continue; }
-                let Ok(peer) = NEXT_PEER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)) else { break; };
-                let (acceptor, token, epoch, sink, fonts) = (acceptor.clone(), token.clone(), epoch.clone(), sink.clone(), fonts.clone());
-                tasks.spawn(async move {
-                    connection(stream, acceptor, token, epoch, peer, sink, fonts, slot).await;
-                });
-            }
+            Some((stream, from)) = accepted.recv() => admit(&shared, &mut tasks, stream, from),
         }
     }
+    // join_next 在 task 的 future 析构以后才返回：这时监听都关了。
+    acceptors.abort_all();
+    while acceptors.join_next().await.is_some() {}
+    let _ = closed.send(());
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+}
+
+/// 一个地址上的 accept。收到关闭的口子（或者口子的另一头没了）就关掉监听，回一声再结束。
+async fn accept(
+    listener: std::net::TcpListener,
+    mut close: oneshot::Receiver<std::sync::mpsc::Sender<()>>,
+    accepted: mpsc::Sender<(tokio::net::TcpStream, SocketAddr)>,
+) {
+    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            ack = &mut close => {
+                drop(listener);
+                if let Ok(ack) = ack {
+                    let _ = ack.send(());
+                }
+                return;
+            }
+            next = listener.accept() => match next {
+                Ok(pair) => {
+                    if accepted.send(pair).await.is_err() {
+                        return;
+                    }
+                }
+                // 文件描述符用完之类：歇一下再接，不空转。
+                Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
+            },
+        }
+    }
+}
+
+/// 新连接：退避中、未认证的连接太多、或者同一个来源已经有 [`MAX_UNAUTHENTICATED_PER_IP`] 个在
+/// 认证时，接了就关，不做 TLS。
+fn admit(
+    shared: &Arc<Shared>,
+    tasks: &mut tokio::task::JoinSet<()>,
+    stream: tokio::net::TcpStream,
+    from: SocketAddr,
+) {
+    let Some(ticket) = Ticket::admit(&shared.gate, from.ip(), std::time::Instant::now()) else {
+        return;
+    };
+    if stream.set_nodelay(true).is_err() {
+        return;
+    }
+    static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let Ok(peer) =
+        NEXT_PEER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    else {
+        return;
+    };
+    tasks.spawn(connection(stream, shared.clone(), peer, ticket));
 }
 
 /// 已通知connected后，无论socket错误、超时、cancel还是shutdown，都恰好通知一次disconnect。
@@ -371,26 +521,21 @@ impl Drop for Connected {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connection(
-    stream: tokio::net::TcpStream,
-    acceptor: TlsAcceptor,
-    token: String,
-    epoch: String,
-    peer: PeerId,
-    sink: Arc<dyn Sink>,
-    fonts: Arc<Shelf>,
-    slot: OwnedSemaphorePermit,
-) {
-    let Ok(Ok(mut tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-    else {
-        return;
+/// TLS 握手加读 hello，合计 [`AUTH_TIMEOUT`]。成功时返回 TLS 流、hello 的 id 和设备名。
+async fn authenticate<S>(
+    stream: S,
+    acceptor: &TlsAcceptor,
+    token: &str,
+) -> Option<(tokio_rustls::server::TlsStream<S>, u64, String)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let hello = async {
+        let mut tls = acceptor.accept(stream).await.ok()?;
+        let frame = read_frame(&mut tls, MAX_REQUEST).await.ok()?;
+        Some((tls, frame))
     };
-    let Ok(Ok(frame)) =
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut tls, MAX_REQUEST)).await
-    else {
-        return;
-    };
+    let (tls, frame) = tokio::time::timeout(AUTH_TIMEOUT, hello).await.ok()??;
     let Ok(Request::Hello {
         id,
         version,
@@ -398,15 +543,36 @@ async fn connection(
         device,
     }) = serde_json::from_slice::<Request>(&frame)
     else {
-        return;
+        return None;
     };
     if version != wire::VERSION
         || device.len() > 256
         || supplied.len() != token.len()
         || !bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
     {
-        return;
+        return None;
     }
+    Some((tls, id, device))
+}
+
+async fn connection(
+    stream: tokio::net::TcpStream,
+    shared: Arc<Shared>,
+    peer: PeerId,
+    ticket: Ticket,
+) {
+    let Some((tls, id, device)) = authenticate(stream, &shared.acceptor, &shared.token).await
+    else {
+        if let Some(count) = ticket.failed(std::time::Instant::now()) {
+            log::warn!("remote sharing: {count} failed connection attempts");
+        }
+        return;
+    };
+    // 认证过了：让出未认证的名额，再占认证过的。满了就关，不算失败。
+    ticket.succeeded();
+    let Ok(slot) = shared.slots.clone().try_acquire_owned() else {
+        return;
+    };
     let (tx, rx) = mpsc::channel(MAX_PENDING);
     let (close, closed) = watch::channel(false);
     let responses = Responses(Arc::new(Outbox {
@@ -416,6 +582,7 @@ async fn connection(
         notify: Notify::new(),
         close,
     }));
+    let sink = shared.sink.clone();
     if !sink.connected(peer, device, responses.clone()) {
         return;
     }
@@ -428,14 +595,14 @@ async fn connection(
         .send(Response::Welcome {
             id,
             version: wire::VERSION,
-            host_epoch: epoch,
+            host_epoch: shared.epoch.clone(),
         })
         .is_err()
     {
         return;
     }
     let (reader, writer) = tokio::io::split(tls);
-    let reads = read_requests(reader, peer, sink, fonts, responses.clone());
+    let reads = read_requests(reader, peer, sink, shared.fonts.clone(), responses.clone());
     let writes = write_responses(writer, rx, responses.clone());
     tokio::pin!(reads, writes);
     let mut closed = closed;
@@ -445,6 +612,119 @@ async fn connection(
         _ = closed.changed() => {},
     }
     responses.close();
+}
+
+/// 未认证的连接（总数和每个来源）和认证失败的退避，按来源 IP 记。时间由调用方给，测试不用真等。
+#[derive(Default)]
+struct Gate {
+    pending: HashMap<IpAddr, usize>,
+    total: usize,
+    failures: HashMap<IpAddr, Failures>,
+    /// 上次记 warn 以后又失败了几次，和上次记的时间：每分钟最多一条。
+    unlogged: u64,
+    logged_at: Option<std::time::Instant>,
+}
+struct Failures {
+    count: u32,
+    last: std::time::Instant,
+}
+impl Gate {
+    fn admit(&mut self, ip: IpAddr, now: std::time::Instant) -> bool {
+        if let Some(f) = self.failures.get(&ip) {
+            if now.saturating_duration_since(f.last) >= BACKOFF_FORGET {
+                self.failures.remove(&ip);
+            } else if now < f.last + backoff(f.count) {
+                return false;
+            }
+        }
+        let here = self.pending.get(&ip).copied().unwrap_or(0);
+        if self.total >= MAX_UNAUTHENTICATED || here >= MAX_UNAUTHENTICATED_PER_IP {
+            return false;
+        }
+        self.total += 1;
+        self.pending.insert(ip, here + 1);
+        true
+    }
+    fn release(&mut self, ip: IpAddr) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(n) = self.pending.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                self.pending.remove(&ip);
+            }
+        }
+    }
+    /// 记一次失败。返回要记进日志的失败次数（距上次记过一分钟以上时）。
+    fn failed(&mut self, ip: IpAddr, now: std::time::Instant) -> Option<u64> {
+        if !self.failures.contains_key(&ip) && self.failures.len() >= BACKOFF_TABLE {
+            let oldest = self
+                .failures
+                .iter()
+                .min_by_key(|(_, f)| f.last)
+                .map(|(ip, _)| *ip);
+            if let Some(oldest) = oldest {
+                self.failures.remove(&oldest);
+            }
+        }
+        let entry = self.failures.entry(ip).or_insert(Failures {
+            count: 0,
+            last: now,
+        });
+        // 早就该忘掉的旧记录从头算。
+        if now.saturating_duration_since(entry.last) >= BACKOFF_FORGET {
+            entry.count = 0;
+        }
+        entry.count = entry.count.saturating_add(1);
+        entry.last = now;
+        self.unlogged += 1;
+        if self
+            .logged_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.logged_at = Some(now);
+        Some(std::mem::take(&mut self.unlogged))
+    }
+    fn succeeded(&mut self, ip: IpAddr) {
+        self.failures.remove(&ip);
+    }
+}
+
+/// 第 `count` 次失败以后要等多久：1 秒起，每次翻倍，最多 [`BACKOFF_MAX`]。
+fn backoff(count: u32) -> Duration {
+    let doublings = count.saturating_sub(1).min(16);
+    (BACKOFF_FIRST * (1u32 << doublings)).min(BACKOFF_MAX)
+}
+
+/// 一个还没认证的连接占着的名额。drop 时让出；认证的结果经 [`Ticket::failed`]、
+/// [`Ticket::succeeded`] 记进 [`Gate`]。
+struct Ticket {
+    gate: Arc<Mutex<Gate>>,
+    ip: IpAddr,
+}
+impl Ticket {
+    fn admit(gate: &Arc<Mutex<Gate>>, ip: IpAddr, now: std::time::Instant) -> Option<Ticket> {
+        let ip = ip.to_canonical();
+        lock(gate).admit(ip, now).then(|| Ticket {
+            gate: gate.clone(),
+            ip,
+        })
+    }
+    fn failed(self, now: std::time::Instant) -> Option<u64> {
+        lock(&self.gate).failed(self.ip, now)
+    }
+    fn succeeded(self) {
+        lock(&self.gate).succeeded(self.ip);
+    }
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        lock(&self.gate).release(self.ip);
+    }
+}
+fn lock(gate: &Mutex<Gate>) -> std::sync::MutexGuard<'_, Gate> {
+    gate.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 async fn read_requests(

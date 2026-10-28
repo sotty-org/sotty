@@ -2,7 +2,9 @@
 #[cfg(any(test, feature = "client"))]
 pub mod client;
 pub mod font;
+mod identity;
 mod server;
 pub mod wire;
 
+pub use identity::Identity;
 pub use server::{Incoming, Pairing, PeerId, Responses, SendError, Server, ServerHandle, Sink};

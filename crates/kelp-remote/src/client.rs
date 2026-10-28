@@ -51,27 +51,13 @@ impl PinnedClient {
                 "invalid pairing",
             ));
         }
-        let address = (pairing.host.as_str(), pairing.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no remote address"))?;
-        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
+        let socket = connect(pairing)?;
         socket.set_read_timeout(Some(Duration::from_secs(6)))?;
         socket.set_write_timeout(Some(Duration::from_secs(6)))?;
         socket.set_nodelay(true)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pin {
-                fingerprint: pairing.fingerprint.clone(),
-                provider,
-            }))
-            .with_no_client_auth();
         let conn = rustls::ClientConnection::new(
-            Arc::new(config),
-            ServerName::try_from("kelp.local").unwrap(),
+            Arc::new(pinned_config(&pairing.fingerprint)?),
+            ServerName::try_from(crate::identity::SERVER_NAME).unwrap(),
         )
         .map_err(io::Error::other)?;
         let mut stream = rustls::StreamOwned::new(conn, socket);
@@ -108,6 +94,45 @@ impl PinnedClient {
     }
 }
 
+/// 先连 `host`，连不上时按顺序试 `addresses`（和 iOS 的做法一样）。返回最后一个错误。
+fn connect(pairing: &Pairing) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no remote address");
+    let hosts =
+        std::iter::once(pairing.host.as_str()).chain(pairing.addresses.iter().map(String::as_str));
+    for host in hosts {
+        let addresses = match (host, pairing.port).to_socket_addrs() {
+            Ok(addresses) => addresses,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+                Ok(socket) => return Ok(socket),
+                Err(e) => last = e,
+            }
+        }
+    }
+    Err(last)
+}
+
+/// 只认指纹是 `fingerprint` 的证书的 TLS 1.3 客户端配置。
+pub(crate) fn pinned_config(fingerprint: &str) -> io::Result<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pin {
+                fingerprint: fingerprint.to_owned(),
+                provider,
+            }))
+            .with_no_client_auth(),
+    )
+}
+
 #[derive(Debug)]
 struct Pin {
     fingerprint: String,
@@ -123,7 +148,7 @@ impl ServerCertVerifier for Pin {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let actual =
-            crate::server::hex(digest::digest(&digest::SHA256, end_entity.as_ref()).as_ref());
+            crate::identity::hex(digest::digest(&digest::SHA256, end_entity.as_ref()).as_ref());
         if bool::from(actual.as_bytes().ct_eq(self.fingerprint.as_bytes())) {
             Ok(ServerCertVerified::assertion())
         } else {

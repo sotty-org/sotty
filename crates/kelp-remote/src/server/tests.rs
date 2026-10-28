@@ -1,5 +1,6 @@
 use super::*;
 use crate::client::PinnedClient;
+use ring::digest;
 use std::sync::mpsc as sync_mpsc;
 
 struct Echo {
@@ -25,14 +26,20 @@ impl Sink for Echo {
         let _ = self.events.send("disconnected");
     }
 }
+/// 在 127.0.0.1 的随机端口上听。
+fn listening(identity: &Identity, sink: Arc<dyn Sink>) -> ServerHandle {
+    let mut server = Server::start(identity, sink).unwrap();
+    let results = server.set_listeners(&["127.0.0.1:0".parse().unwrap()]);
+    results[0].1.as_ref().unwrap();
+    server
+}
 fn server() -> (ServerHandle, sync_mpsc::Receiver<&'static str>) {
     let (tx, rx) = sync_mpsc::channel();
     (
-        Server::start(
-            "127.0.0.1:0".parse().unwrap(),
+        listening(
+            &Identity::generate().unwrap(),
             Arc::new(Echo { events: tx }),
-        )
-        .unwrap(),
+        ),
         rx,
     )
 }
@@ -58,19 +65,26 @@ fn pinned_tls_authenticates_and_pipelines_requests() {
 
 #[test]
 fn bad_pin_and_bad_token_never_reach_the_host() {
-    let (server, events) = server();
-    let mut pairing = server.pairing("127.0.0.1");
+    // 各用一个服务端：同一个来源失败一次以后就要退避，第二次连不到 token 那一步。
+    let (first, events) = server();
+    let mut pairing = first.pairing("127.0.0.1");
     pairing.fingerprint = "0".repeat(64);
     assert!(PinnedClient::connect(&pairing, "Phone").is_err());
-    let mut pairing = server.pairing("127.0.0.1");
+    assert!(events.try_recv().is_err());
+    let (second, events) = server();
+    let mut pairing = second.pairing("127.0.0.1");
     pairing.token = "0".repeat(64);
+    assert!(
+        PinnedClient::connect_tls(&pairing).is_ok(),
+        "the pin itself is right"
+    );
     assert!(PinnedClient::connect(&pairing, "Phone").is_err());
     assert!(events.try_recv().is_err());
 }
 
 #[test]
 fn oversized_frames_and_shutdown_revoke_connections() {
-    let (server, events) = server();
+    let (mut server, events) = server();
     let mut client = PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").unwrap();
     assert_eq!(event(&events), "connected");
     client
@@ -220,7 +234,7 @@ fn unread_host_requests_are_bounded_and_close_marks_retained_outboxes() {
         requests: Mutex::new(Vec::new()),
         disconnected: gone_tx,
     });
-    let server = Server::start("127.0.0.1:0".parse().unwrap(), sink.clone()).unwrap();
+    let server = listening(&Identity::generate().unwrap(), sink.clone());
     let mut client = PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").unwrap();
     let out = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     for id in 1..=65 {
@@ -241,7 +255,7 @@ fn disconnected_peers_still_count_until_host_releases_their_outboxes() {
         requests: Mutex::new(Vec::new()),
         disconnected: gone_tx,
     });
-    let server = Server::start("127.0.0.1:0".parse().unwrap(), sink).unwrap();
+    let server = listening(&Identity::generate().unwrap(), sink);
     let pairing = server.pairing("127.0.0.1");
     let mut retained = Vec::new();
     for _ in 0..MAX_CONNECTIONS {
@@ -394,7 +408,7 @@ fn fonts_download_in_chunks_and_reject_unknown_offsets_and_changes() {
     }
     assert_eq!(id, 4, "three full chunks and a short last one");
     assert_eq!(
-        crate::server::hex(digest::digest(&digest::SHA256, &got).as_ref()),
+        crate::identity::hex(digest::digest(&digest::SHA256, &got).as_ref()),
         font
     );
     let mut ask = |id, font: &str, offset| {
@@ -557,5 +571,378 @@ fn a_large_font_chunk_does_not_let_state_pass_watching() {
         }
         assert_eq!(kinds, ["chunk", "watching", "chunk", "state"]);
         task.abort();
+    });
+}
+
+/// 一个两边都空着的端口：先在 127.0.0.1 上随机拿一个，再看 [::1] 上同一个端口能不能绑。
+fn free_port_on_both() -> u16 {
+    for _ in 0..50 {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("::1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port free on both loopback addresses");
+}
+
+/// 下一个连上或断开（跳过 Echo 记的 request）。
+fn link(rx: &sync_mpsc::Receiver<&'static str>) -> &'static str {
+    loop {
+        match event(rx) {
+            "request" => continue,
+            other => return other,
+        }
+    }
+}
+
+fn catalog_round_trip(client: &mut PinnedClient, id: u64) {
+    client.send(&Request::Catalog { id }).unwrap();
+    assert!(matches!(client.receive().unwrap(), Response::Ack { id: n, .. } if n == id));
+}
+
+#[test]
+fn listens_on_several_addresses_and_rebinding_keeps_connections() {
+    let (tx, events) = sync_mpsc::channel();
+    let identity = Identity::generate().unwrap();
+    let mut server = Server::start(&identity, Arc::new(Echo { events: tx })).unwrap();
+    let port = free_port_on_both();
+    let v4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let v6: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+    let bound = server.set_listeners(&[v4, v6, v4]);
+    assert_eq!(bound.len(), 2, "duplicates count once");
+    assert!(bound.iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(server.local_addrs(), [v4, v6]);
+    let mut over_v4 = PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+    let over_v6 = PinnedClient::connect(&server.pairing("::1"), "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+    drop(over_v6);
+    assert_eq!(link(&events), "disconnected");
+
+    // 去掉 127.0.0.1：已有的连接照常，新的连不上；端口当场就放掉了，别人能绑。
+    let bound = server.set_listeners(&[v6]);
+    assert_eq!(bound.len(), 1);
+    catalog_round_trip(&mut over_v4, 1);
+    assert!(PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").is_err());
+    drop(std::net::TcpListener::bind(v4).expect("the removed listener is closed"));
+    PinnedClient::connect(&server.pairing("::1"), "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+    assert_eq!(link(&events), "disconnected");
+
+    // 加回来。
+    let bound = server.set_listeners(&[v4, v6]);
+    assert!(bound.iter().all(|(_, r)| r.is_ok()));
+    catalog_round_trip(&mut over_v4, 2);
+    PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+    assert_eq!(link(&events), "disconnected");
+
+    // 停了以后两个地址都放掉。
+    server.stop();
+    assert_eq!(link(&events), "disconnected");
+    drop(std::net::TcpListener::bind(v4).expect("stop closes the listeners"));
+    drop(std::net::TcpListener::bind(v6).expect("stop closes the listeners"));
+}
+
+#[test]
+fn a_busy_address_reports_its_error_and_the_rest_still_listen() {
+    let (tx, _events) = sync_mpsc::channel();
+    let mut server = Server::start(
+        &Identity::generate().unwrap(),
+        Arc::new(Echo { events: tx }),
+    )
+    .unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = taken.local_addr().unwrap();
+    let results = server.set_listeners(&[busy, "[::1]:0".parse().unwrap()]);
+    assert_eq!(
+        results[0].1.as_ref().unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    assert!(results[1].1.is_ok());
+    assert_eq!(server.local_addrs().len(), 1);
+}
+
+#[test]
+fn a_persistent_identity_gives_the_same_pairing_after_a_restart() {
+    let identity = Identity::generate().unwrap();
+    let (tx, events) = sync_mpsc::channel();
+    let sink: Arc<dyn Sink> = Arc::new(Echo { events: tx });
+    let mut first = listening(&identity, sink.clone());
+    let pairing = first.pairing("127.0.0.1");
+    assert_eq!(pairing.fingerprint, identity.fingerprint());
+    assert_eq!(
+        pairing.fingerprint,
+        crate::identity::hex(digest::digest(&digest::SHA256, identity.cert_der()).as_ref())
+    );
+    assert_eq!(pairing.token, identity.token());
+    let port = first.local_addrs()[0];
+    first.stop();
+    let mut second = Server::start(&identity, sink).unwrap();
+    assert!(second.set_listeners(&[port])[0].1.is_ok());
+    PinnedClient::connect(&pairing, "Phone").expect("the old pairing still works");
+    assert_eq!(link(&events), "connected");
+}
+
+#[test]
+fn the_client_falls_back_to_the_listed_addresses() {
+    let (server, events) = server();
+    let mut pairing = server.pairing("::1");
+    assert!(
+        PinnedClient::connect(&pairing, "Phone").is_err(),
+        "nothing on ::1"
+    );
+    pairing.addresses = vec!["127.0.0.1".into()];
+    PinnedClient::connect(&pairing, "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+}
+
+#[test]
+fn pairing_addresses_are_optional_on_the_wire() {
+    let mut pairing = Pairing {
+        version: wire::VERSION,
+        host: "HenrydeMacBook-Pro.local".into(),
+        port: 9237,
+        fingerprint: "a".repeat(64),
+        token: "b".repeat(64),
+        addresses: Vec::new(),
+    };
+    let bare = serde_json::to_string(&pairing).unwrap();
+    assert!(!bare.contains("addresses"));
+    let old: Pairing = serde_json::from_str(&bare).unwrap();
+    assert!(old.addresses.is_empty());
+    pairing.addresses = vec!["192.168.1.20".into()];
+    let with = serde_json::to_string(&pairing).unwrap();
+    assert!(
+        with.ends_with(r#","addresses":["192.168.1.20"]}"#),
+        "{with}"
+    );
+    let shown = format!("{pairing:?}");
+    assert!(!shown.contains(&pairing.token) && !shown.contains("192.168"));
+}
+
+/// 二维码的字节数（remote-qr-pairing.md §8 引用这几个数）。
+#[test]
+fn pairing_lengths() {
+    let length = |host: &str, addresses: &[&str]| {
+        serde_json::to_string(&Pairing {
+            version: wire::VERSION,
+            host: host.into(),
+            port: 9237,
+            fingerprint: "a".repeat(64),
+            token: "b".repeat(64),
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        })
+        .unwrap()
+        .len()
+    };
+    let name = "HenrydeMacBook-Pro.local";
+    let long = format!("{}.local", "a".repeat(63));
+    let mixed = ["192.168.100.200", "172.16.100.200", "10.100.100.200"];
+    let widest = [
+        "192.168.100.200",
+        "192.168.100.201",
+        "192.168.200.200",
+        "192.168.200.201",
+    ];
+    assert_eq!(length("100.101.102.103", &[]), 206);
+    assert_eq!(length("192.168.1.20", &[]), 203);
+    assert_eq!(length(name, &["192.168.1.20"]), 244);
+    assert_eq!(length(name, &["192.168.1.20", "192.168.1.21"]), 259);
+    assert_eq!(length(name, &mixed), 281);
+    assert_eq!(length(&long, &widest), 346);
+}
+
+#[test]
+fn the_gate_limits_unauthenticated_connections_in_total_and_per_source() {
+    let now = std::time::Instant::now();
+    let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+    let mut gate = Gate::default();
+    assert!(gate.admit(ip(1), now));
+    assert!(gate.admit(ip(1), now));
+    assert!(!gate.admit(ip(1), now), "a third one from the same source");
+    for n in 2..=7 {
+        assert!(gate.admit(ip(n), now));
+    }
+    assert!(!gate.admit(ip(8), now), "the ninth one in total");
+    gate.release(ip(1));
+    assert!(gate.admit(ip(8), now));
+    assert!(!gate.admit(ip(9), now));
+    gate.release(ip(5));
+    assert!(
+        gate.admit(ip(1), now),
+        "a slot from another source frees one for anyone"
+    );
+}
+
+#[test]
+fn failures_back_off_by_doubling_and_are_forgotten() {
+    let start = std::time::Instant::now();
+    let ip = IpAddr::from([192, 168, 1, 9]);
+    let mut gate = Gate::default();
+    let mut now = start;
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        gate.failed(ip, now);
+        let mut wait = Duration::ZERO;
+        while !gate.admit(ip, now + wait) {
+            wait += Duration::from_millis(250);
+        }
+        gate.release(ip);
+        waits.push(wait.as_secs());
+        now += wait;
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    // 10 分钟没再失败：从头算。
+    gate.failed(ip, now);
+    let later = now + BACKOFF_FORGET;
+    assert!(gate.admit(ip, later));
+    gate.release(ip);
+    gate.failed(ip, later);
+    assert!(!gate.admit(ip, later + Duration::from_millis(900)));
+    assert!(
+        gate.admit(ip, later + Duration::from_secs(1)),
+        "back to one second"
+    );
+    gate.release(ip);
+    // 认证成功清掉记录。
+    gate.failed(ip, later);
+    gate.succeeded(ip);
+    assert!(gate.admit(ip, later));
+}
+
+#[test]
+fn the_backoff_table_keeps_the_most_recent_failures() {
+    let start = std::time::Instant::now();
+    let mut gate = Gate::default();
+    let ip = |n: u16| IpAddr::from([10, 1, (n >> 8) as u8, n as u8]);
+    for n in 0..=BACKOFF_TABLE as u16 {
+        gate.failed(ip(n), start + Duration::from_millis(u64::from(n)));
+    }
+    assert_eq!(gate.failures.len(), BACKOFF_TABLE);
+    assert!(!gate.failures.contains_key(&ip(0)), "the oldest one went");
+    assert!(gate.failures.contains_key(&ip(1)));
+    assert!(gate.failures.contains_key(&ip(BACKOFF_TABLE as u16)));
+}
+
+#[test]
+fn failure_logs_are_at_most_one_a_minute() {
+    let start = std::time::Instant::now();
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    let mut gate = Gate::default();
+    assert_eq!(gate.failed(ip, start), Some(1));
+    for s in 1..60 {
+        assert_eq!(gate.failed(ip, start + Duration::from_secs(s)), None);
+    }
+    assert_eq!(gate.failed(ip, start + Duration::from_secs(60)), Some(60));
+}
+
+/// 读一下：对方关了（0 字节或出错）返回 true，超时还开着返回 false。
+fn closed_by_peer(stream: &mut std::net::TcpStream) -> bool {
+    use std::io::Read;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    match stream.read(&mut [0; 1]) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+#[test]
+fn a_third_unauthenticated_connection_from_one_address_is_closed_at_once() {
+    let (server, events) = server();
+    let addr = server.local_addrs()[0];
+    let mut first = std::net::TcpStream::connect(addr).unwrap();
+    let mut second = std::net::TcpStream::connect(addr).unwrap();
+    // 让服务端先把前两个收下。
+    std::thread::sleep(Duration::from_millis(100));
+    let mut third = std::net::TcpStream::connect(addr).unwrap();
+    assert!(closed_by_peer(&mut third));
+    assert!(!closed_by_peer(&mut first));
+    assert!(!closed_by_peer(&mut second));
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_failed_attempt_backs_off_new_connections_but_not_authenticated_ones() {
+    let (server, events) = server();
+    let pairing = server.pairing("127.0.0.1");
+    let mut phone = PinnedClient::connect(&pairing, "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+    let mut wrong = pairing.clone();
+    wrong.token = "0".repeat(64);
+    assert!(PinnedClient::connect(&wrong, "Guess").is_err());
+    let failed_at = std::time::Instant::now();
+    // 退避中：TLS 都不做就关了。连着的手机不受影响。
+    let mut early = std::net::TcpStream::connect(server.local_addrs()[0]).unwrap();
+    assert!(closed_by_peer(&mut early));
+    catalog_round_trip(&mut phone, 1);
+    // 一秒以后可以再连。
+    std::thread::sleep(
+        Duration::from_secs(1).saturating_sub(failed_at.elapsed()) + Duration::from_millis(50),
+    );
+    let mut again = PinnedClient::connect(&pairing, "Phone").unwrap();
+    assert_eq!(link(&events), "connected");
+    catalog_round_trip(&mut again, 2);
+    catalog_round_trip(&mut phone, 3);
+}
+
+/// TLS 握手和 hello 合计 5 秒：各自都不到 5 秒、加起来超过也不行。用暂停的时钟，不真等。
+#[test]
+fn tls_and_hello_share_one_five_second_deadline() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let identity = Identity::generate().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(identity.server_config().unwrap()));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            crate::client::pinned_config(identity.fingerprint()).unwrap(),
+        ));
+        let hello = encode(&Request::Hello {
+            id: 1,
+            version: wire::VERSION,
+            token: identity.token().into(),
+            device: "Phone".into(),
+        })
+        .unwrap();
+        // (TLS 之前等多久, hello 之前再等多久, 能不能认证)
+        for (before_tls, before_hello, ok) in
+            [(0, 0, true), (2, 2, true), (3, 3, false), (0, 6, false)]
+        {
+            let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+            let (connector, hello) = (connector.clone(), hello.clone());
+            let client = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(before_tls)).await;
+                let name =
+                    rustls::pki_types::ServerName::try_from(crate::identity::SERVER_NAME).unwrap();
+                let Ok(mut tls) = connector.connect(name, client_end).await else {
+                    return;
+                };
+                tokio::time::sleep(Duration::from_secs(before_hello)).await;
+                let _ = tls.write_u32(hello.len() as u32).await;
+                let _ = tls.write_all(&hello).await;
+                let _ = tls.flush().await;
+                // 拿着连接，等服务端决定。
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let started = tokio::time::Instant::now();
+            let got = authenticate(server_end, &acceptor, identity.token()).await;
+            assert_eq!(
+                got.is_some(),
+                ok,
+                "tls after {before_tls} s, hello {before_hello} s later"
+            );
+            assert!(started.elapsed() <= AUTH_TIMEOUT + Duration::from_millis(1));
+            client.abort();
+        }
     });
 }

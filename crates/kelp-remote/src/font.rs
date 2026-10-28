@@ -71,7 +71,7 @@ pub fn hash_file(path: &Path) -> io::Result<(String, Stamp)> {
     if read != stamp.len || Stamp::of(&std::fs::metadata(path)?) != stamp {
         return Err(io::Error::other("font changed"));
     }
-    Ok((crate::server::hex(context.finish().as_ref()), stamp))
+    Ok((crate::identity::hex(context.finish().as_ref()), stamp))
 }
 
 /// 清单里的一个字体：catalog 上的描述加上只在 Host 内部用的路径。
@@ -177,7 +177,7 @@ mod tests {
         let id = entry.info.font.clone();
         assert_eq!(
             id,
-            crate::server::hex(digest::digest(&digest::SHA256, &bytes).as_ref())
+            crate::identity::hex(digest::digest(&digest::SHA256, &bytes).as_ref())
         );
         shelf.set(vec![entry]);
         let mut got = Vec::new();

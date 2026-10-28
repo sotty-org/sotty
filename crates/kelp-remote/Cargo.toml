@@ -19,6 +19,10 @@ ring = "0.17"
 subtle = "2.6"
 # font_chunk 的 data 字段。
 base64 = "0.22.1"
+# 认证失败的计数（每分钟最多一条 warn）。
+log = "0.4.34"
 
 [dev-dependencies]
 tempfile = "3.23.0"
+# 认证超时的测试用暂停的时钟，不真等。
+tokio = { version = "1.53.3", features = ["test-util"] }
