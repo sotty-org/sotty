@@ -588,6 +588,59 @@ fn a_command_line_share_uses_the_same_identity_and_is_not_resumed() {
     next.stop_remote_direct();
 }
 
+/// 拖侧栏、开关侧栏、换分组都只改自己的那几项：`[remote]` 和 `[remote_debug]` 照原样留着。
+#[test]
+#[cfg(target_os = "macos")]
+fn sidebar_writes_keep_the_sharing_tables() {
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.config.window.tab_position = TabPlacement::Left;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.toml");
+    let release = state_file::RemotePrefs {
+        sharing: true,
+        network: Some(state_file::RemoteNetwork::Lan),
+    };
+    let debug = state_file::RemotePrefs {
+        sharing: false,
+        network: Some(state_file::RemoteNetwork::Tailscale),
+    };
+    let mut saved = state_file::State::default();
+    RemoteTable::Remote.set(&mut saved, release);
+    RemoteTable::RemoteDebug.set(&mut saved, debug);
+    state_file::save(&path, &saved).unwrap();
+    app.state_path = Some(path.clone());
+    let mut h = offscreen_at(app, (1000, 600), 1.0);
+    let kept = |what: &str| {
+        let state = state_file::load(&path);
+        assert_eq!(state.remote, Some(release), "after {what}");
+        assert_eq!(state.remote_debug, Some(debug), "after {what}");
+        state
+    };
+
+    let g = {
+        let w = h.app.windows.view(WIN).unwrap();
+        ws(&h.app).tab_layout(w).grip
+    };
+    assert!(g.w > 0.0);
+    h.app.pointer_moved(
+        WIN,
+        (f64::from(g.x + g.w / 2.0), f64::from(g.y + g.h / 2.0)),
+    );
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, None);
+    h.app.pointer_moved(WIN, (300.0, 300.0));
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+    let dragged = ws(&h.app).sidebar.width;
+    assert_eq!(kept("dragging").sidebar_width, Some(dragged.round()));
+
+    h.app.perform(WIN, Action::ToggleSidebar);
+    assert!(kept("hiding the sidebar").sidebar_collapsed);
+    h.app.set_group_by(GroupBy::Folder);
+    assert_eq!(kept("grouping").group_by, Some(GroupBy::Folder));
+}
+
 #[test]
 fn the_panel_state_is_pushed_only_while_open_and_only_when_it_changes() {
     let mut app = host_in_memory();
