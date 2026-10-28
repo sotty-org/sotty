@@ -77,7 +77,11 @@ public final class TerminalPainter {
     public let metrics: TerminalMetrics
     private var lines: [LineKey: CachedLine] = [:]
     private struct LineKey: Hashable { let text: String; let flags: UInt32; let width: Int }
-    private struct CachedLine { let line: CTLine; let syntheticBold: Bool; let missing: Bool }
+    /// `colorBounds`: the image bounds of a line with a color (emoji) run, which is scaled uniformly
+    /// to fit the cell; nil for text.
+    private struct CachedLine { let line: CTLine; let syntheticBold: Bool; let missing: Bool; let colorBounds: CGRect? }
+    private var sprites: [SpriteKey: CGImage] = [:]
+    private struct SpriteKey: Hashable { let cp: UInt32; let width: Int; let height: Int; let thickness: Int }
     public init(metrics: TerminalMetrics = TerminalMetrics()) { self.metrics = metrics }
     private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     public static func color(_ rgb: UInt32) -> CGColor {
@@ -135,12 +139,19 @@ public final class TerminalPainter {
             if cached.missing, let scalar = glyph.text.unicodeScalars.first, Self.isPrivateUse(scalar) {
                 if !drawIcon(scalar.value, in: box, context: context) { drawPlaceholder(in: box, context: context) }
             } else {
-                let advance = CGFloat(CTLineGetTypographicBounds(cached.line, nil, nil, nil))
-                let widthScale = min(1, box.width / max(1, advance))
-                let offset = max(0, (box.width - advance * widthScale) / 2)
                 context.saveGState()
-                context.translateBy(x: box.minX + offset, y: box.minY + m.baseline)
-                context.scaleBy(x: widthScale, y: -1)
+                if let image = cached.colorBounds {
+                    // Color glyphs fill the cell's width and one row, keeping their aspect ratio, centered.
+                    let k = min(box.width / image.width, box.height / image.height) * Self.colorFill
+                    context.translateBy(x: box.midX - k * image.midX, y: box.midY + k * image.midY)
+                    context.scaleBy(x: k, y: -k)
+                } else {
+                    // Text wider than its cells shrinks by the same factor in both directions, on the baseline.
+                    let advance = CGFloat(CTLineGetTypographicBounds(cached.line, nil, nil, nil))
+                    let k = min(1, box.width / max(1, advance))
+                    context.translateBy(x: box.minX + max(0, (box.width - advance * k) / 2), y: box.minY + m.baseline)
+                    context.scaleBy(x: k, y: -k)
+                }
                 context.textMatrix = .identity
                 context.textPosition = .zero
                 if cached.syntheticBold {
@@ -193,16 +204,51 @@ public final class TerminalPainter {
             NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
             NSAttributedString.Key(kCTLigatureAttributeName as String): 0,
         ]
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: glyph.text, attributes: attributes))
-        let missing = (CTLineGetGlyphRuns(line) as? [CTRun] ?? []).contains { run in
-            let attributes = CTRunGetAttributes(run) as NSDictionary
-            guard let runFont = attributes[kCTFontAttributeName as String] else { return false }
-            return (CTFontCopyPostScriptName(runFont as! CTFont) as String).contains("LastResort")
+        var line = CTLineCreateWithAttributedString(NSAttributedString(string: glyph.text, attributes: attributes))
+        var runFonts = Self.runFonts(line)
+        if runFonts.contains(where: Self.isColor), let text = Self.textFont(for: glyph.text, size: CTFontGetSize(font)) {
+            // A text-default symbol landed in the emoji font, as on the phone, which has no text font
+            // for some of them: draw it from a text font in the foreground color instead.
+            var textAttributes = attributes
+            textAttributes[NSAttributedString.Key(kCTFontAttributeName as String)] = text
+            line = CTLineCreateWithAttributedString(NSAttributedString(string: glyph.text, attributes: textAttributes))
+            runFonts = Self.runFonts(line)
         }
-        let cached = CachedLine(line: line, syntheticBold: syntheticBold, missing: missing)
+        let missing = runFonts.contains { (CTFontCopyPostScriptName($0) as String).contains("LastResort") }
+        var colorBounds: CGRect?
+        if runFonts.contains(where: Self.isColor) {
+            let image = CTLineGetImageBounds(line, nil)
+            if !image.isNull, image.width > 0, image.height > 0 { colorBounds = image }
+        }
+        let cached = CachedLine(line: line, syntheticBold: syntheticBold, missing: missing, colorBounds: colorBounds)
         if lines.count >= 2048 { lines.removeAll(keepingCapacity: true) }
         lines[key] = cached
         return cached
+    }
+    private static func runFonts(_ line: CTLine) -> [CTFont] {
+        (CTLineGetGlyphRuns(line) as? [CTRun] ?? []).compactMap { run in
+            (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String].map { $0 as! CTFont }
+        }
+    }
+    private static func isColor(_ font: CTFont) -> Bool { CTFontGetSymbolicTraits(font).contains(.traitColorGlyphs) }
+    /// Share of the cell a color glyph fills, the same as on the Mac.
+    static let colorFill: CGFloat = 0.96
+    /// Text fonts that have symbols the emoji font also has, in the order the Mac's fallback tries them.
+    static let textSymbolFonts = ["AppleSymbols", "STIXTwoMath-Regular"]
+    /// A text font for a single character whose default presentation is text (Emoji_Presentation=No
+    /// and no VS16), or nil when the character is meant as an emoji or no text font has it.
+    static func textFont(for text: String, size: CGFloat) -> CTFont? {
+        let scalars = text.unicodeScalars.filter { $0.value != 0xfe0e }
+        guard scalars.count == 1, let scalar = scalars.first, scalar.properties.isEmoji, !scalar.properties.isEmojiPresentation else { return nil }
+        var characters = Array(String(scalar).utf16), glyphs = [CGGlyph](repeating: 0, count: characters.count)
+        for name in textSymbolFonts {
+            let font = CTFontCreateWithName(name as CFString, size, nil)
+            // A missing font is replaced by a default one; only use the font that was asked for.
+            guard CTFontCopyPostScriptName(font) as String == name, !isColor(font),
+                  CTFontGetGlyphsForCharacters(font, &characters, &glyphs, characters.count) else { continue }
+            return font
+        }
+        return nil
     }
     func inkBounds(of glyph: Glyph) -> CGRect {
         CTLineGetBoundsWithOptions(textLine(glyph).line, [.useGlyphPathBounds])
@@ -237,50 +283,50 @@ public final class TerminalPainter {
         context.restoreGState()
     }
 
-    private static let connections: [UInt32: (Bool, Bool, Bool, Bool)] = [
-            0x2500: (true,true,false,false), 0x2501: (true,true,false,false),
-            0x2502: (false,false,true,true), 0x2503: (false,false,true,true),
-            0x250c: (false,true,false,true), 0x2510: (true,false,false,true),
-            0x2514: (false,true,true,false), 0x2518: (true,false,true,false),
-            0x251c: (false,true,true,true), 0x2524: (true,false,true,true),
-            0x252c: (true,true,false,true), 0x2534: (true,true,true,false),
-            0x253c: (true,true,true,true),
-        ]
-
     /// Small geometric terminal symbols are drawn on grid boundaries, without font seams.
     private func drawSymbol(_ text: String, in box: CGRect, context: CGContext) -> Bool {
-        guard text.unicodeScalars.count == 1, let n = text.unicodeScalars.first?.value, n >= 0x2500 else { return false }
-        context.saveGState(); defer { context.restoreGState() }
-        if (0x2580...0x2590).contains(n) {
-            var rect = box
-            switch n {
-            case 0x2580: rect.size.height /= 2
-            case 0x2581...0x2588:
-                rect.size.height *= CGFloat(n - 0x2580) / 8; rect.origin.y = box.maxY - rect.height
-            case 0x2589...0x258f: rect.size.width *= CGFloat(0x2590 - n) / 8
-            case 0x2590: rect.origin.x += box.width / 2; rect.size.width /= 2
-            default: break
+        guard text.unicodeScalars.count == 1, let n = text.unicodeScalars.first?.value, n >= 0x23f8 else { return false }
+        if Sprite.covers(n) {
+            guard let pixels = Sprite.pixelBox(box, context) else { return true }
+            let deviceScale = abs(context.userSpaceToDeviceSpaceTransform.d)
+            let thickness = Sprite.lineThickness(underline: CTFontGetUnderlineThickness(metrics.font), deviceScale: deviceScale)
+            let key = SpriteKey(cp: n, width: pixels.width, height: pixels.height, thickness: thickness)
+            var image = sprites[key]
+            if image == nil, let drawn = Sprite.render(n, width: pixels.width, height: pixels.height, thickness: thickness) {
+                if sprites.count >= 1024 { sprites.removeAll(keepingCapacity: true) }
+                sprites[key] = drawn; image = drawn
             }
-            context.saveGState(); context.setShouldAntialias(false); context.fill(rect); context.restoreGState(); return true
+            if let image { Sprite.draw(image, in: pixels.rect, context: context) }
+            return true
         }
         if Powerline.contains(n) {
             Powerline.draw(n, in: box, cell: CGSize(width: metrics.cellWidth, height: metrics.cellHeight), lineWidth: Self.lightLine, context: context)
             return true
         }
-        if let (left, right, up, down) = Self.connections[n] {
-            context.setShouldAntialias(false)
-            context.setLineWidth(n == 0x2501 || n == 0x2503 ? 1.4 : Self.lightLine)
-            context.setLineCap(.square)
-            let middle = CGPoint(x: box.midX, y: box.midY)
-            for end in [(left, CGPoint(x: box.minX, y: box.midY)),
-                        (right, CGPoint(x: box.maxX, y: box.midY)),
-                        (up, CGPoint(x: box.midX, y: box.minY)),
-                        (down, CGPoint(x: box.midX, y: box.maxY))] where end.0 {
-                context.move(to: middle); context.addLine(to: end.1)
-            }
-            context.strokePath(); return true
+        if (0x23f8...0x23fa).contains(n) {
+            drawMediaSymbol(n, in: box, context: context); return true
         }
         return false
+    }
+    /// ⏸ ⏹ ⏺ without VS16 are text symbols; the phone's only font with them is the emoji font. Draw them
+    /// in the foreground color with the proportions of the text glyph the Mac uses: the record disc is
+    /// 0.55 em across, the pause and stop square 0.486 em, centered 0.3375 em above the baseline.
+    private func drawMediaSymbol(_ n: UInt32, in box: CGRect, context: CGContext) {
+        let em = CTFontGetSize(metrics.font)
+        let center = CGPoint(x: box.midX, y: box.minY + metrics.baseline - 0.3375 * em)
+        context.saveGState(); defer { context.restoreGState() }
+        context.setShouldAntialias(true)
+        if n == 0x23fa {
+            let d = min(0.55 * em, box.width * 0.95, box.height * 0.95)
+            context.fillEllipse(in: CGRect(x: center.x - d / 2, y: center.y - d / 2, width: d, height: d))
+            return
+        }
+        let side = min(0.486 * em, box.width * 0.95, box.height * 0.95)
+        let square = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+        if n == 0x23f9 { context.fill(square); return }
+        let bar = side * 165 / 486
+        context.fill(CGRect(x: square.minX, y: square.minY, width: bar, height: side))
+        context.fill(CGRect(x: square.maxX - bar, y: square.minY, width: bar, height: side))
     }
     static let lightLine: CGFloat = 0.75
     static let builtInIcons: Set<UInt32> = [0xe0a0, 0xf126, 0xf418, 0xf015, 0xf46d, 0xf02dc, 0xf07b, 0xf07c, 0xf115, 0xf114, 0xe5ff,

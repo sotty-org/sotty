@@ -4,7 +4,7 @@
 
 ## 结构
 
-- `Sources/KelpClientCore`：平台无关的模型和 codec（`Wire`、`TabModel` 的 tab 分组与 pane 布局、`KeyInput` 的单次修饰键和硬件键映射），以及 Apple 平台共用的 Network.framework TLS（`TLSTransport`，按 `AddressDialer` 的顺序逐个地址连接）、Keychain（`PairingStore`，每台 Mac 一条）、`ScanGate`（扫码页跳过哪些码）、`FontStore`（字体下载与缓存）和 CoreText 绘制（`TerminalDrawing`、`ThirdParty/Powerline`）。
+- `Sources/KelpClientCore`：平台无关的模型和 codec（`Wire`、`TabModel` 的 tab 分组与 pane 布局、`KeyInput` 的单次修饰键和硬件键映射），以及 Apple 平台共用的 Network.framework TLS（`TLSTransport`，按 `AddressDialer` 的顺序逐个地址连接）、Keychain（`PairingStore`，每台 Mac 一条）、`ScanGate`（扫码页跳过哪些码）、`FontStore`（字体下载与缓存）和 CoreText 绘制（`TerminalDrawing`、`SpriteCanvas`、`ThirdParty` 里的 Powerline、框线、块元素、盲文）。
 - `TerminalBackend`（`DirectBackend.swift`）是 UI 唯一依赖的后端协议，`DirectBackend` 是目前唯一的实现：连接、catalog、单 pane watch、每个 pane 的最近快照、整实例控制、输入、字体分块请求。
 - `App`：`AppModel`（已配对的 Mac、当前连接、导航、手机本地的 pane 选择、字体设置）；`RootView` 底部 Tabs / Macs / Settings；`TabsView`、`HostBar`、`ControlPill`、`PaneMap`；`TabTerminalView`（聚焦 pane、pane chip、`PaneSheet`、图标下载提示）；`TerminalCanvas`、`TerminalKeyboard`（输入法与硬件键）、`KeyBar`；`MacsView`、`PairingView`、`PairingScanner`（扫码）；`SettingsView` 里的 `FontsSettings`。
 - `Sources/KelpProbe`：无窗口的 macOS 互通探针，使用与 iOS 相同的 codec/TLS/字体下载实现。
@@ -62,7 +62,7 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 **tab 内**
 11. 头部和状态栏是终端背景色，没有黑色条；标题下显示目录和 "Pane i of n"。
 12. chip、小地图、左右滑切换 pane，不出现空白帧；下拉头部或点小地图打开面板，面板显示标题和目录。
-13. 控制时光标为实心块且字符反色；只读为空心框。powerline 状态行没有问号方块和细缝。
+13. 控制时光标为实心块且字符反色；只读为空心框。powerline 状态行没有问号方块和细缝。Claude Code 启动画面的小怪物和 Mac 上一样（眼睛位置对、顶部没有黑缝、块之间对齐），每条回复前的 ⏺ 是白色实心圆点，框线、圆角框连成一体。
 14. 键盘工具条：键帽一致；ctrl 后按 c 发 Ctrl-C，再按 c 是普通字符；alt+b 在 shell 里按词后退；方向键盘、`~|/`、粘贴（含多行、bracketed paste）、收起键盘。中文输入法组字正常。
 15. 硬件键盘：Ctrl-C、Ctrl-R、Alt-B/F、Shift-Tab、Shift/Alt+方向键、按住方向键重复；Cmd-V 粘贴。
 16. 旋转与键盘显隐后尺寸正确；切后台断开，回前台 tab 页显示 Not Connected，点 Reconnect 回到同一个 tab 和 pane。
@@ -134,5 +134,6 @@ swift run kelp-probe /private/path/pairing.json --samples 100
 | 组件 | 使用位置 | 许可 | 许可全文 |
 | --- | --- | --- | --- |
 | Ghostty Powerline 字形绘制（`src/font/sprite/draw/powerline.zig`，commit 765ea37） | `Sources/KelpClientCore/ThirdParty/Powerline.swift`，经 Kelp 的 Rust 移植再译为 Swift | MIT，Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors | `Sources/KelpClientCore/ThirdParty/LICENSE-ghostty` |
+| Ghostty 框线、块元素、盲文绘制（`src/font/sprite/draw/box.zig`、`block.zig`、`braille.zig`、`common.zig`，commit 765ea37） | `Sources/KelpClientCore/ThirdParty/BoxDrawing.swift`、`BlockElements.swift`、`Braille.swift`，经 Kelp 的 Rust 移植再译为 Swift | MIT，Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors | `Sources/KelpClientCore/ThirdParty/LICENSE-ghostty` |
 
 发布的 App 需要附带上表许可全文。改动处在源码里标 `Kelp:`。
