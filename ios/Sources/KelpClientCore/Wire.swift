@@ -233,14 +233,15 @@ public struct HostFont: Codable, Equatable, Identifiable {
 }
 
 /// A folder the host can open a new tab in, from the optional `folders` catalog array. `key` is
-/// opaque and is the only thing sent back; `path` is for display only.
+/// opaque and is the only thing sent back; `path` is for display only. The last folder is always
+/// the Mac's home folder, whose key is either "home" or, when a tab's folder group is the home
+/// folder, that group's key; so the key can change from one catalog to the next.
 public struct HostFolder: Decodable, Equatable, Identifiable {
     public var id: String { key }
     public let key: String
     public let title: String
     public let path: String
     public init(key: String, title: String, path: String) { self.key = key; self.title = title; self.path = path }
-    public static let homeKey = "home"
     public static let limit = 32
     var isValid: Bool {
         (1...1024).contains(key.utf8.count) && title.utf8.count <= 256 && path.utf8.count <= 4096
@@ -256,6 +257,8 @@ public struct HostCatalog: Equatable {
     public var tabs: [TabInfo]?
     public var fonts: [HostFont]
     public var folders: [HostFolder]?
+    /// The Mac's home folder: the last of `folders`.
+    public var homeFolder: HostFolder? { folders?.last }
     public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [HostFont] = [],
                 folders: [HostFolder]? = nil) {
         self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts; self.folders = folders

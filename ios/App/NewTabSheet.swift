@@ -5,12 +5,12 @@ import KelpClientCore
 struct NewTabSheet: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @State private var folderKey: String?
+    @State private var choice: FolderChoice?
     @State private var window: UInt64?
     private var backend: any TerminalBackend { model.backend }
     private var actions: TabActions { model.tabActions }
     private var folder: HostFolder? {
-        actions.folders.first { $0.key == folderKey } ?? actions.defaultFolder(lastTab: model.lastViewedTab)
+        actions.selectedFolder(choice, lastTab: model.lastViewedTab)
     }
     private var busy: Bool { actions.isBusy }
 
@@ -22,7 +22,7 @@ struct NewTabSheet: View {
                 Section {
                     ForEach(actions.folders) { item in
                         let selected = item.key == folder?.key
-                        Button { folderKey = item.key } label: {
+                        Button { choice = FolderChoice(item) } label: {
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title.isEmpty ? "Folder" : item.title).font(.system(size: 15)).foregroundStyle(Theme.text).lineLimit(1)
@@ -76,7 +76,7 @@ struct NewTabSheet: View {
         .presentationBackground(Theme.sheet)
         .onAppear {
             backend.clearError()
-            folderKey = actions.defaultFolder(lastTab: model.lastViewedTab)?.key
+            choice = actions.defaultFolder(lastTab: model.lastViewedTab).map(FolderChoice.init)
             window = actions.windowChoices.first?.window
         }
     }

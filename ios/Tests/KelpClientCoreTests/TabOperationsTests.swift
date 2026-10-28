@@ -760,6 +760,46 @@ final class TabActionsTests: XCTestCase {
         XCTAssertNil(backend.error, "cleared when the first operation is sent")
     }
 
+    /// The Mac's home folder is listed last with the key "home", or with the key of a folder group
+    /// when a tab's group is the home folder; the key switches as tabs come and go. A choice in
+    /// the New Tab sheet stays on the same folder either way.
+    @MainActor func testAChosenFolderStaysChosenWhenTheHomeKeyChanges() {
+        let (backend, _) = connected()
+        defer { backend.disconnect() }
+        let actions = TabActions(backend: backend)
+        let homeAsGroup = HostFolder(key: "folder:/Users/h", title: "Home", path: "/Users/h")
+        func push(_ list: [HostFolder]) {
+            backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: shells, control: .local, tabs: tabInfos, folders: list)))
+        }
+        XCTAssertEqual(actions.defaultFolder(lastTab: nil)?.key, "folder:/Users/h/kelp", "the default is another folder")
+        let home = FolderChoice(folders[1])
+        XCTAssertEqual(actions.selectedFolder(home, lastTab: nil)?.key, "home")
+        push([folders[0], homeAsGroup])
+        XCTAssertEqual(actions.selectedFolder(home, lastTab: nil), homeAsGroup, "\"home\" became the group's key")
+        let homeGroup = FolderChoice(homeAsGroup)
+        push(folders)
+        XCTAssertEqual(actions.selectedFolder(homeGroup, lastTab: nil)?.key, "home", "and back")
+        XCTAssertEqual(actions.selectedFolder(FolderChoice(folders[0]), lastTab: nil)?.key, "folder:/Users/h/kelp")
+        let gone = FolderChoice(HostFolder(key: "folder:/gone", title: "gone", path: "/gone"))
+        XCTAssertEqual(actions.selectedFolder(gone, lastTab: nil)?.key, "folder:/Users/h/kelp", "a folder no longer listed falls back")
+        XCTAssertEqual(actions.selectedFolder(nil, lastTab: nil)?.key, "folder:/Users/h/kelp")
+    }
+
+    @MainActor func testHomePathIsTheLastFolderWhateverItsKey() {
+        let (backend, _) = connected()
+        defer { backend.disconnect() }
+        let actions = TabActions(backend: backend)
+        let other = TerminalInfo(terminal: 9, tab: 3, title: "sh", cwd: "/Users/other", cols: 80, rows: 24, owner: "local", device: nil, connected: true, exited: false)
+        let homeAsGroup = HostFolder(key: "folder:/Users/h", title: "Home", path: "/Users/h")
+        backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: shells + [other], control: .local, tabs: tabInfos,
+                                                             folders: [folders[0], homeAsGroup])))
+        XCTAssertNil(backend.homeDirectory, "two homes in the working directories: nothing to infer")
+        XCTAssertEqual(actions.homePath, "/Users/h", "the home folder is a folder group here")
+        backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: shells, control: .local, tabs: tabInfos, folders: nil)))
+        XCTAssertEqual(actions.homePath, "/Users/h", "an older Mac: inferred from the working directories")
+        XCTAssertEqual(actions.homePath, backend.homeDirectory)
+    }
+
     @MainActor func testOpenTitleWhileControlling() {
         let (backend, wire) = connected()
         defer { backend.disconnect() }

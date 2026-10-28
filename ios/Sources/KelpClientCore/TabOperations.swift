@@ -94,6 +94,18 @@ public enum TabOperationMessage {
     public static let inProgress = "Another tab is still opening or closing. Try again in a moment."
 }
 
+/// A folder chosen in the New Tab sheet. The key of the Mac's home folder changes between "home"
+/// and a folder group's key as tabs come and go, so a choice is found again by key first, then
+/// by path.
+public struct FolderChoice: Equatable {
+    public let key: String
+    public let path: String
+    public init(_ folder: HostFolder) { key = folder.key; path = folder.path }
+    public func resolve(in folders: [HostFolder]) -> HostFolder? {
+        folders.first { $0.key == key } ?? folders.first { $0.path == path }
+    }
+}
+
 /// The confirmation shown before a tab is closed on the Mac.
 public struct CloseTabPrompt: Equatable, Identifiable {
     public var id: UInt64 { tab }
@@ -122,7 +134,7 @@ public struct CloseTabPrompt: Equatable, Identifiable {
     }
     public var folders: [HostFolder] { backend.catalog.folders ?? [] }
     /// The Mac's home directory, for showing paths with `~`: the Home folder's path when listed.
-    public var homePath: String? { folders.first { $0.key == HostFolder.homeKey }?.path ?? backend.homeDirectory }
+    public var homePath: String? { backend.catalog.homeFolder?.path ?? backend.homeDirectory }
     /// Mac windows as the tab list labels them; empty when there is only one, so no choice is shown.
     public var windowChoices: [(window: UInt64, label: String)] {
         let windows = TabLayout.windows(for: backend.catalog)
@@ -130,6 +142,11 @@ public struct CloseTabPrompt: Equatable, Identifiable {
         return windows.enumerated().map { ($0.element, "Window \($0.offset + 1)") }
     }
     public func defaultFolder(lastTab: UInt64?) -> HostFolder? { TabLayout.defaultFolder(in: backend.catalog, lastTab: lastTab) }
+    /// The folder the New Tab sheet has selected: the user's choice while the Mac still lists it,
+    /// otherwise the default.
+    public func selectedFolder(_ choice: FolderChoice?, lastTab: UInt64?) -> HostFolder? {
+        choice?.resolve(in: folders) ?? defaultFolder(lastTab: lastTab)
+    }
     public var openTitle: String { backend.isControlling ? "Open" : "Take Control and Open" }
     /// The close confirmation's button: a view-only phone takes control to close.
     public var closeTitle: String { backend.isControlling ? "Close Tab" : "Take Control and Close" }
