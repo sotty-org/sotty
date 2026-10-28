@@ -570,6 +570,14 @@ extension TerminalBackend {
                     control = .viewOnly; error = "Control is unavailable. Refresh and try again."
                     if case .acquiring = tabRequest { finishTabRequest(error: TabOperationMessage.controlFailed) }
                 case .tab(let generation): tabFailed(code, generation: generation)
+                case .watch(let terminal, let generation) where code == "MissingTerminal":
+                    // The pane closed before the watch arrived, for example a tab the Mac closed
+                    // after the phone gave up closing it. Nothing to show; the catalog catches up.
+                    if terminal == selectedTerminal, generation == selectionGeneration {
+                        snapshots.removeValue(forKey: terminal); snapshotOrder.removeAll { $0 == terminal }
+                        selectionGeneration += 1; selectedTerminal = nil; state = nil
+                    }
+                    refresh()
                 case .operation(let failedLease) where failedLease == lease:
                     release(); error = "Control expired or the host rejected the operation."
                 case .font: finishFontRequest(id, .failure(.host(code)))

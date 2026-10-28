@@ -347,6 +347,37 @@ final class TabOperationTests: XCTestCase {
         XCTAssertEqual(wire.last("watch")?.terminal, 7)
     }
 
+    /// The Mac closes the tab anyway after the user released control during the close: the pane
+    /// watched again is gone, and that is no error to show.
+    @MainActor func testAReleasedCloseThatHappensAnywayShowsNoError() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        watch(backend, wire, 7, view: 3)
+        backend.closeTab(1)
+        let close = wire.last("close_tab")!
+        backend.release()
+        let rewatch = wire.last("watch")!
+        XCTAssertEqual(rewatch.terminal, 7)
+        backend.handle(.tabClosed(id: close.id, tab: 1))
+        let catalogs = wire.count("catalog")
+        backend.handle(.failure(id: rewatch.id, code: "MissingTerminal", message: "x"))
+        XCTAssertTrue(backend.isConnected)
+        XCTAssertNil(backend.error)
+        XCTAssertNil(backend.selectedTerminal)
+        XCTAssertNil(backend.state)
+        XCTAssertGreaterThanOrEqual(wire.count("catalog"), catalogs + 1)
+    }
+
+    /// Other failed watches still say so.
+    @MainActor func testOtherFailedWatchesStillShowAnError() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        backend.select(7)
+        backend.handle(.failure(id: wire.last("watch")!.id, code: "Limit", message: "x"))
+        XCTAssertEqual(backend.error, "The host rejected the request.")
+    }
+
     /// Closing another tab leaves the watch alone.
     @MainActor func testClosingAnotherTabKeepsTheWatch() {
         let (backend, wire, _) = connected()
