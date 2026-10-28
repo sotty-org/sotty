@@ -116,9 +116,10 @@ struct ShortcutRow: View {
           Spacer(minLength: 12)
           ShortcutRecorder(
             title: command.title, prompt: state.label("record_prompt"),
-            focusRequest: draft.focusRequest,
-            record: model.recordShortcut, cancel: model.cancelShortcut,
-            resigned: { [weak model] in model?.recorderResigned(draft.id) })
+            cancelTitle: state.label("cancel"), focusRequest: draft.focusRequest,
+            windowIsActive: model.recorderWindowIsActive,
+            record: model.recordShortcut,
+            cancel: { [weak model] in model?.cancelRecording(draft.id) })
             .frame(width: ShortcutRecorderView.size.width, height: ShortcutRecorderView.size.height)
         }
       } else {
@@ -179,26 +180,36 @@ struct ShortcutRow: View {
 struct ShortcutRecorder: NSViewRepresentable {
   var title: String
   var prompt: String
+  var cancelTitle: String
   var focusRequest: ShortcutFocusRequest
+  var windowIsActive: (NSWindow) -> Bool
   var record: (NSEvent) -> Void
   var cancel: () -> Void
-  var resigned: () -> Void
 
   func makeNSView(context: Context) -> ShortcutRecorderView { ShortcutRecorderView() }
   func updateNSView(_ view: ShortcutRecorderView, context: Context) {
     view.title = title
     view.prompt = prompt
+    view.cancelTitle = cancelTitle
+    view.windowIsActive = windowIsActive
     view.record = record
     view.cancel = cancel
-    view.resigned = resigned
     view.requestFocus(focusRequest)
   }
 }
 
-/// 录制框：只处理交给自己的事件，不监听系统键盘。一直画强调色的环，表示这一行正在录制；
-/// 离开 first responder 就停止录制（resigned）。
+/// 录制框：只处理交给自己的事件，不监听系统键盘。只在真的是 first responder 时算"录制中"：
+/// 拿不到焦点就取消，不留下画着环却收不到键的框。录制期间装两样东西，任何一条结束路径都拆掉：
+/// - 这个窗口里的鼠标按下（本地监视器，不吞事件）：点在录制框外就取消。点表单空白、行的文字、
+///   节标题都不会改变 first responder，只靠失焦取消不了；点别的行时先取消这一行，按钮照常开始那一行。
+/// - 窗口失去 key（切到别的 app、别的窗口）：取消。
+/// 另外 Esc、右边的取消按钮、失去 first responder（Tab 走开）、离开窗口（切页）也取消。
 final class ShortcutRecorderView: NSView {
   static let size = NSSize(width: 180, height: 22)
+  /// 正在录制（装着监视器）的录制框个数，和监视器被调用的次数。测试用它们确认每条结束路径都
+  /// 拆掉了监视器。
+  private(set) static var recordingCount = 0
+  private(set) static var monitorCalls = 0
 
   var title = "" {
     didSet { setAccessibilityLabel(title) }
@@ -209,11 +220,23 @@ final class ShortcutRecorderView: NSView {
       needsDisplay = true
     }
   }
+  var cancelTitle = "" {
+    didSet {
+      cancelButton.setAccessibilityLabel(cancelTitle)
+      cancelButton.toolTip = cancelTitle.isEmpty ? nil : cancelTitle
+    }
+  }
   var record: (NSEvent) -> Void = { _ in }
+  /// 取消这次录制，不写盘。模型那边按候选 id 判断，晚到的调用不会取消下一次录制。
   var cancel: () -> Void = {}
-  var resigned: () -> Void = {}
+  /// 窗口能不能把键盘交给录制框（显示着并且是 key）。测试里的窗口不显示，换成 true。
+  var windowIsActive: (NSWindow) -> Bool = { $0.isVisible && $0.isKeyWindow }
+  private(set) var cancelButton: NSButton!
   private var focusRequest: ShortcutFocusRequest?
   private var pendingFocus = false
+  private var mouseMonitor: Any?
+  private var keyObserver: NSObjectProtocol?
+  var isRecording: Bool { mouseMonitor != nil }
   override var acceptsFirstResponder: Bool { true }
   override var intrinsicContentSize: NSSize { Self.size }
 
@@ -221,41 +244,123 @@ final class ShortcutRecorderView: NSView {
     super.init(frame: frame)
     setAccessibilityElement(true)
     setAccessibilityRole(.button)
+    let image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: nil)
+      ?? NSImage()
+    let button = NSButton(image: image, target: self, action: #selector(cancelPressed))
+    button.isBordered = false
+    button.imagePosition = .imageOnly
+    button.contentTintColor = .secondaryLabelColor
+    button.refusesFirstResponder = true
+    button.frame = NSRect(x: frame.width - 20, y: (frame.height - 16) / 2, width: 16, height: 16)
+    button.autoresizingMask = [.minXMargin, .minYMargin, .maxYMargin]
+    addSubview(button)
+    cancelButton = button
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+  override func layout() {
+    super.layout()
+    cancelButton.frame = NSRect(x: bounds.width - 20, y: (bounds.height - 16) / 2, width: 16, height: 16)
+  }
 
   func requestFocus(_ request: ShortcutFocusRequest) {
     guard focusRequest != request else { return }
     focusRequest = request
     pendingFocus = true
-    focusIfVisible()
+    focusIfAttached()
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    // 录制中被拿出窗口（切页、关窗、行被过滤掉）：不再收得到键，取消。SwiftUI 正在更新界面时
+    // 调到这里，改模型留到下一轮。
+    if newWindow !== window, isRecording {
+      stopRecording()
+      DispatchQueue.main.async { [cancel] in cancel() }
+    }
+    super.viewWillMove(toWindow: newWindow)
   }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    focusIfVisible()
+    focusIfAttached()
   }
 
-  private func focusIfVisible() {
+  /// 每次用户手势（点行、选菜单项）给一次焦点许可，只有先拿到许可的录制框去拿焦点。拿到焦点才
+  /// 开始录制；窗口不是 key、焦点给不出去时取消这次录制。许可已经被用过（行被重建、同一个候选还有
+  /// 别的录制框）时什么都不做：录制归拿到许可的那个框管，它离开窗口时会取消。
+  private func focusIfAttached() {
     guard pendingFocus, let window else { return }
     pendingFocus = false
     guard focusRequest?.consume() == true else { return }
-    // 许可由候选持有，行被重建时不重新聚焦；隐藏窗口同样消费但不聚焦。
-    // 用户点行或选菜单项才创建请求；隐藏窗口测试和缓存页不抢焦点。
-    guard window.isVisible, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
-    window.makeFirstResponder(self)
+    if windowIsActive(window), !isHiddenOrHasHiddenAncestor, window.makeFirstResponder(self) {
+      startRecording(in: window)
+    } else {
+      // SwiftUI 正在更新界面时调到这里，改模型留到下一轮。
+      DispatchQueue.main.async { [cancel] in cancel() }
+    }
   }
 
-  override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self) }
+  private func startRecording(in window: NSWindow) {
+    guard mouseMonitor == nil else { return }
+    Self.recordingCount += 1
+    mouseMonitor = NSEvent.addLocalMonitorForEvents(
+      matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+    ) { [weak self] event in
+      MainActor.assumeIsolated {
+        Self.monitorCalls += 1
+        self?.mouseDownSomewhere(event)
+      }
+      return event
+    }
+    keyObserver = NotificationCenter.default.addObserver(
+      forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.end() }
+    }
+    needsDisplay = true
+  }
+
+  private func stopRecording() {
+    if let mouseMonitor {
+      NSEvent.removeMonitor(mouseMonitor)
+      Self.recordingCount -= 1
+    }
+    mouseMonitor = nil
+    if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+    keyObserver = nil
+    needsDisplay = true
+  }
+
+  /// 鼠标在这个窗口里按下：在录制框（含取消按钮）外就取消。事件照常往下走，点到别的行时
+  /// 那一行开始录制。
+  func mouseDownSomewhere(_ event: NSEvent) {
+    guard isRecording, let window, event.window === window else { return }
+    if !bounds.contains(convert(event.locationInWindow, from: nil)) { end() }
+  }
+
+  /// 结束录制、不写盘。
+  private func end() {
+    stopRecording()
+    if window?.firstResponder === self { window?.makeFirstResponder(nil) }
+    cancel()
+  }
+
+  @objc private func cancelPressed() { end() }
+
+  override func mouseDown(with event: NSEvent) {
+    if window?.firstResponder !== self { window?.makeFirstResponder(self) }
+  }
   override func accessibilityPerformPress() -> Bool { window?.makeFirstResponder(self) ?? false }
   override func becomeFirstResponder() -> Bool {
     needsDisplay = true
     return true
   }
   override func resignFirstResponder() -> Bool {
-    needsDisplay = true
-    // 等 AppKit 换完 first responder 再通知：回调里会把这个 view 从界面上拿掉。
-    DispatchQueue.main.async { [resigned] in resigned() }
+    // Tab 走开、焦点被别的控件拿走：不再收得到键，停止录制。回调里会把这个 view 从界面上拿掉，
+    // 等 AppKit 换完 first responder 再通知。
+    let recording = isRecording
+    stopRecording()
+    if recording { DispatchQueue.main.async { [cancel] in cancel() } }
     return true
   }
   override func flagsChanged(with event: NSEvent) {}
@@ -272,8 +377,7 @@ final class ShortcutRecorderView: NSView {
     guard window?.firstResponder === self, event.type == .keyDown, !event.isARepeat else { return }
     let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
     if event.keyCode == 53 && mods.isEmpty {
-      window?.makeFirstResponder(nil)
-      cancel()
+      end()
     } else if event.keyCode == 48 && mods.subtracting(.shift).isEmpty {
       if mods.contains(.shift) { window?.selectPreviousKeyView(self) }
       else { window?.selectNextKeyView(self) }
@@ -283,16 +387,27 @@ final class ShortcutRecorderView: NSView {
     }
   }
 
+  /// Esc 经文本系统走到这里时（例如别的视图把按键转成命令）也是取消。
+  override func cancelOperation(_ sender: Any?) { end() }
+
   override func draw(_ dirtyRect: NSRect) {
-    // 外圈是 keyboardFocusIndicatorColor 的环，表示这一行正在录制；里面是文本框的底色，提示字用
-    // 次要颜色。
-    let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 6, yRadius: 6)
-    NSColor.keyboardFocusIndicatorColor.setStroke()
-    ring.lineWidth = 3
-    ring.stroke()
+    // 真的在录制（是 first responder）时外圈是 keyboardFocusIndicatorColor 的环；否则只画细边。
+    // 里面是文本框的底色，提示字用次要颜色，右边留给取消按钮。
+    let focused = isRecording && window?.firstResponder === self
+    if focused {
+      let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 6, yRadius: 6)
+      NSColor.keyboardFocusIndicatorColor.setStroke()
+      ring.lineWidth = 3
+      ring.stroke()
+    }
     let field = NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 3), xRadius: 4, yRadius: 4)
     NSColor.textBackgroundColor.setFill()
     field.fill()
+    if !focused {
+      NSColor.separatorColor.setStroke()
+      field.lineWidth = 1
+      field.stroke()
+    }
     let text = NSAttributedString(
       string: prompt,
       attributes: [
@@ -300,6 +415,7 @@ final class ShortcutRecorderView: NSView {
         .foregroundColor: NSColor.secondaryLabelColor,
       ])
     let size = text.size()
-    text.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+    let room = bounds.width - 22
+    text.draw(at: NSPoint(x: max(6, (room - size.width) / 2), y: (bounds.height - size.height) / 2))
   }
 }

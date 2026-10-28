@@ -52,6 +52,9 @@ final class SettingsModel: ObservableObject {
     /// 在设置窗口上弹提示框，回答"确认"（true）或"取消"（false）。入口换成挂在窗口上的 sheet；
     /// 默认（单元测试里没有窗口）当作取消，不弹任何东西。
     var presentAlert: (SettingsAlert, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
+    /// 录制框所在的窗口能不能把键盘交给它（显示着并且是 key）。不能时录制直接取消。测试里的窗口
+    /// 不显示，换成 true。
+    var recorderWindowIsActive: (NSWindow) -> Bool = { $0.isVisible && $0.isKeyWindow }
     /// 把一个事件（JSON 文本）交给 Rust。
     private var sendEvent: (String) -> Void
 

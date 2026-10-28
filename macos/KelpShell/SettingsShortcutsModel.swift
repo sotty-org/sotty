@@ -220,10 +220,13 @@ extension SettingsModel {
     send(["action": "shortcuts_record", "request_id": id, "key": key])
   }
 
-  /// 录制框失去焦点（Tab 走开、点了别处、切页、关窗）：还在录制、没有等结果时取消，不写盘。
-  /// `draft` 是录制框所属的候选：通知是异步到的，这时可能已经开始了另一次录制，不能取消它。
-  func recorderResigned(_ draft: UUID) {
-    guard shortcutDraft?.id == draft, shortcutDraft?.isCapturing == true, shortcutRequest == nil
+  /// 录制框结束录制（Esc、取消按钮、点了框外、窗口失去 key、失去焦点、拿不到焦点）：还在录制时
+  /// 取消，不写盘。在等 shortcuts_record 的结果也取消（录到的键还没存，晚到的结果按 request_id
+  /// 丢掉）；已经在保存就不管，结果照常处理。`draft` 是录制框所属的候选：有的通知是异步到的，
+  /// 这时可能已经开始了另一次录制，不能取消它。
+  func cancelRecording(_ draft: UUID) {
+    guard shortcutDraft?.id == draft, shortcutDraft?.isCapturing == true,
+      shortcutRequest == nil || shortcutRecording
     else { return }
     cancelShortcut()
   }

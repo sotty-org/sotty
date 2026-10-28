@@ -1,6 +1,7 @@
 // Shortcuts 页的模型和录制框：录到合法组合直接发 shortcuts_set、冲突走提示框再 Replace、Esc /
-// 失焦 / 切页 / 关窗不写盘、右键菜单各项背后的方法发出的事件、隐藏页不截获快捷键。窗口只建
-// 不显示，按键是进程内合成的 NSEvent，直接交给录制框。提示框换成记录调用的闭包，不挂真的 sheet。
+// 取消按钮 / 点框外 / 窗口失去 key / 失焦 / 切页 / 关窗不写盘、右键菜单各项背后的方法发出的事件、
+// 隐藏页不截获快捷键。窗口只建不显示，按键和点击是进程内合成的 NSEvent，交给录制框、自己的窗口
+// 或自己进程的事件队列。提示框换成记录调用的闭包，不挂真的 sheet。
 
 import AppKit
 import XCTest
@@ -15,6 +16,8 @@ final class SettingsShortcutsTests: XCTestCase {
   /// 提示框的回答：测试里先存下，再按需要回答。
   private var answers: [(Bool) -> Void] = []
   private var model: SettingsModel!
+  /// recordingRecorder 造的录制框调用取消的次数。
+  private var recorderCancels = 0
   private let labels = [
     "conflict_title": "This shortcut is already in use.", "replace": "Replace",
     "cancel": "Cancel", "restore_all_title": "Restore All Shortcut Defaults",
@@ -45,6 +48,8 @@ final class SettingsShortcutsTests: XCTestCase {
       self?.answers.append(done)
     }
     model.shortcutKey = { _ in ["action": 1, "mods": 8, "keycode": 2] }
+    // 测试里的窗口不显示也不是 key：让录制框照常拿焦点。拿不到焦点的情况另有测试。
+    model.recorderWindowIsActive = { _ in true }
     model.state.shortcuts = ShortcutsState(
       revision: 7, editable: true, commands: [command], labels: labels)
   }
@@ -398,43 +403,86 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertEqual(model.visibleShortcutCommands.map(\.id), [command.id])
   }
 
-  func testEscapeCancelsWithoutWriting() {
+  func testEscapeCancelsWithoutWriting() throws {
     let window = hiddenWindow()
     defer { window.close() }
-    model.changeShortcut(command)
-    let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
-    window.contentView = recorder
-    recorder.cancel = model.cancelShortcut
-    XCTAssertTrue(window.makeFirstResponder(recorder))
+    let recorder = try recordingRecorder(in: window)
     recorder.keyDown(with: key(code: 53))
     XCTAssertNil(model.shortcutDraft)
     XCTAssertFalse(window.firstResponder === recorder)
+    XCTAssertFalse(recorder.isRecording)
     XCTAssertTrue(events.isEmpty)
     XCTAssertFalse(window.isVisible)
+    // Esc 经文本系统变成 cancelOperation(_:) 时也取消。
+    let again = try recordingRecorder(in: window)
+    again.cancelOperation(nil)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(again.isRecording)
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  func testCancelButtonCancelsWithoutWriting() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    recorder.cancelTitle = "Cancel"
+    XCTAssertEqual(recorder.cancelButton.accessibilityLabel(), "Cancel")
+    XCTAssertTrue(recorder.cancelButton.refusesFirstResponder)
+    XCTAssertTrue(recorder.bounds.contains(recorder.cancelButton.frame))
+    recorder.cancelButton.performClick(nil)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(recorder.isRecording)
+    XCTAssertFalse(window.firstResponder === recorder)
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  /// 切到别的 app、别的窗口：设置窗口失去 key，录制取消。
+  func testWindowLosingKeyCancels() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    // 别的窗口失去 key 不算。
+    let other = hiddenWindow()
+    defer { other.close() }
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: other)
+    XCTAssertTrue(recorder.isRecording)
+    NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(recorder.isRecording)
+    XCTAssertTrue(events.isEmpty)
   }
 
   /// 录制框失去焦点就取消；通知是异步的，只取消它自己那次录制。
   func testLosingFocusCancelsOnlyItsOwnRecording() throws {
     let window = hiddenWindow()
     defer { window.close() }
-    model.changeShortcut(command)
-    let first = try XCTUnwrap(model.shortcutDraft?.id)
-    let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
-    window.contentView = recorder
-    recorder.resigned = { [unowned self] in model.recorderResigned(first) }
-    XCTAssertTrue(window.makeFirstResponder(recorder))
+    let recorder = try recordingRecorder(in: window)
     XCTAssertTrue(window.makeFirstResponder(nil))
+    XCTAssertFalse(recorder.isRecording)
     spin { self.model.shortcutDraft == nil }
     XCTAssertNil(model.shortcutDraft)
 
     // 先失焦、在通知到之前开始了另一次录制：新的不被取消。
-    model.changeShortcut(command)
-    XCTAssertTrue(window.makeFirstResponder(recorder))
+    _ = try recordingRecorder(in: window)
     XCTAssertTrue(window.makeFirstResponder(nil))
     model.changeShortcut(command)
     for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
     XCTAssertEqual(model.shortcutDraft?.isCapturing, true)
     XCTAssertTrue(events.isEmpty)
+  }
+
+  /// 在等 shortcuts_record 的结果时取消：不再保存，晚到的结果丢掉。
+  func testCancellingWhileAwaitingTheRecordedKeyWritesNothing() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    recorder.keyDown(with: key(code: 2, flags: .command))
+    XCTAssertEqual(events.map { $0["action"] as? String }, ["shortcuts_record"])
+    let late = result("recorded", binding: cmdD)
+    recorder.keyDown(with: key(code: 53))
+    XCTAssertNil(model.shortcutDraft)
+    model.receiveShortcutResult(late)
+    XCTAssertEqual(events.map { $0["action"] as? String }, ["shortcuts_record"])
   }
 
   func testRecorderConsumesCommandKeysOnlyWhenFocused() {
@@ -498,10 +546,17 @@ final class SettingsShortcutsTests: XCTestCase {
     let window = hiddenWindow()
     defer { window.close() }
     for _ in 0..<2 {
+      var cancelled = 0
       let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
+      recorder.windowIsActive = { _ in true }
+      recorder.cancel = { cancelled += 1 }
       recorder.requestFocus(request)
       window.contentView = recorder
       XCTAssertFalse(window.firstResponder === recorder)
+      XCTAssertFalse(recorder.isRecording)
+      // 录制归拿到许可的那个框管：重建出来的框不取消它。
+      for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
+      XCTAssertEqual(cancelled, 0)
       XCTAssertFalse(window.isVisible)
       XCTAssertFalse(window.isKeyWindow)
       window.contentView = nil
@@ -512,7 +567,156 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertTrue(retry.consume(), "only a new user gesture creates another focus permission")
   }
 
+  /// 窗口不能把键盘交给录制框（不显示、不是 key）时不留在录制状态：候选丢掉，不写盘。
+  func testRecordingInAWindowThatIsNotKeyCancels() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    XCTAssertFalse(SettingsModel(json: "{}") { _ in }.recorderWindowIsActive(window))
+    XCTAssertFalse(ShortcutRecorderView().windowIsActive(window))
+    model.recorderWindowIsActive = { $0.isVisible && $0.isKeyWindow }
+    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
+    model.page = "shortcuts"
+    let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "open_settings" })
+    let (settings, finishLayout) = try settingsWindow()
+    defer { closeSettings(settings) }
+    try finishLayout("shortcuts")
+    XCTAssertTrue(model.changeShortcut(target))
+    try finishLayout("shortcuts")
+    spin { self.model.shortcutDraft == nil }
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(settings.firstResponder is ShortcutRecorderView)
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  /// 每条结束录制的路径都拆掉监视器：之后的鼠标按下不再进到录制框。
+  func testEveryWayOutRemovesTheMonitor() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
+    let ways: [(String, (ShortcutRecorderView) -> Void)] = [
+      ("escape", { [unowned self] in $0.keyDown(with: key(code: 53)) }),
+      ("cancelOperation", { $0.cancelOperation(nil) }),
+      ("cancel button", { $0.cancelButton.performClick(nil) }),
+      ("click outside", { [unowned self] _ in click(window, at: NSPoint(x: 390, y: 90)) }),
+      ("window resigns key", { _ in
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+      }),
+      ("focus moves away", { _ in _ = window.makeFirstResponder(nil) }),
+      ("view leaves the window", { _ in window.contentView = nil }),
+    ]
+    for (name, end) in ways {
+      let recorder = try recordingRecorder(in: window)
+      XCTAssertEqual(ShortcutRecorderView.recordingCount, 1, name)
+      end(recorder)
+      XCTAssertFalse(recorder.isRecording, name)
+      XCTAssertEqual(ShortcutRecorderView.recordingCount, 0, name)
+      spin { self.model.shortcutDraft == nil }
+      XCTAssertNil(model.shortcutDraft, name)
+      window.contentView = nil
+      let calls = ShortcutRecorderView.monitorCalls
+      let cancels = recorderCancels
+      click(window, at: NSPoint(x: 390, y: 90))
+      XCTAssertEqual(ShortcutRecorderView.monitorCalls, calls, "\(name): the monitor is still installed")
+      NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+      for _ in 0..<3 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
+      XCTAssertEqual(recorderCancels, cancels, "\(name): the key observer is still installed")
+    }
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  /// 点录制框外（行的名字、表单空白）取消录制；点框里不取消。事件经 app 的事件队列派发，
+  /// 和真的点击走同一条路。
+  func testClickingOutsideTheRecorderCancels() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    let recorder = try recordingRecorder(in: window)
+    let calls = ShortcutRecorderView.monitorCalls
+    click(window, at: recorder.convert(NSPoint(x: 20, y: 11), to: nil))
+    XCTAssertGreaterThan(ShortcutRecorderView.monitorCalls, calls, "the monitor did not see the click")
+    XCTAssertTrue(recorder.isRecording, "a click inside the recorder keeps recording")
+    XCTAssertNotNil(model.shortcutDraft)
+    // 别的窗口里的点击不算。
+    let other = hiddenWindow()
+    defer { other.close() }
+    click(other, at: NSPoint(x: 390, y: 90))
+    XCTAssertTrue(recorder.isRecording)
+    click(window, at: NSPoint(x: 390, y: 90))
+    XCTAssertFalse(recorder.isRecording)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(window.firstResponder === recorder)
+    XCTAssertTrue(events.isEmpty)
+  }
+
   // MARK: 页面
+
+  /// 真的设置窗口里：Esc 经窗口的完整派发到录制框；点行名字取消；点别的行切到那一行录制。
+  func testRecorderInTheSettingsWindow() throws {
+    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
+    model.page = "shortcuts"
+    let commands = try XCTUnwrap(model.state.shortcuts?.commands)
+    let first = try XCTUnwrap(commands.first { $0.id == "open_settings" })
+    let second = try XCTUnwrap(commands.first { $0.id == "reload_configuration" })
+    let (window, finishLayout) = try settingsWindow()
+    defer { closeSettings(window) }
+    try finishLayout("shortcuts")
+
+    func recording(_ command: ShortcutCommand) throws -> ShortcutRecorderView {
+      XCTAssertTrue(model.changeShortcut(command))
+      try finishLayout("shortcuts")
+      let recorder = try XCTUnwrap(recorderView(in: window), "no recorder for \(command.id)")
+      XCTAssertTrue(window.firstResponder === recorder, "the recorder must hold focus")
+      XCTAssertTrue(recorder.isRecording)
+      XCTAssertEqual(ShortcutRecorderView.recordingCount, 1)
+      return recorder
+    }
+
+    // Esc 经 window.sendEvent 走完整的派发。
+    _ = try recording(first)
+    window.sendEvent(NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+      windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+      charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!)
+    XCTAssertNil(model.shortcutDraft)
+    try finishLayout("shortcuts")
+    XCTAssertNil(recorderView(in: window))
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
+
+    // 第二行录制框的位置，就是点第二行时点到的地方。
+    let secondRecorder = try recording(second)
+    let secondPoint = secondRecorder.convert(
+      NSPoint(x: secondRecorder.bounds.midX - 30, y: secondRecorder.bounds.midY), to: nil)
+    secondRecorder.cancelButton.performClick(nil)
+    try finishLayout("shortcuts")
+    XCTAssertNil(model.shortcutDraft)
+
+    // 点行的名字（框外、没有别的控件）：取消。
+    let firstRecorder = try recording(first)
+    click(window, at: firstRecorder.convert(NSPoint(x: -120, y: firstRecorder.bounds.midY), to: nil))
+    XCTAssertNil(model.shortcutDraft)
+    // click 等事件时已经转过 run loop，界面可能已经排好：这里只再转几圈，不等新的排版。
+    settle(window)
+    XCTAssertNil(recorderView(in: window))
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
+
+    // 点别的行：按下时这一行取消，按钮再让那一行开始录制。不显示、不是 key 的窗口里 SwiftUI
+    // 的按钮不响应合成的点击（【实测】），按钮这一步直接调它的 action；真窗口里的点击在手动验收里。
+    _ = try recording(first)
+    click(window, at: secondPoint)
+    XCTAssertNil(model.shortcutDraft, "pressing the mouse on another row cancels this one")
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
+    XCTAssertTrue(model.changeShortcut(second))
+    settle(window)
+    XCTAssertEqual(model.shortcutDraft?.command, second.id, "clicking another row records that row")
+    XCTAssertEqual(model.shortcutDraft?.isCapturing, true)
+    let switched = try XCTUnwrap(recorderView(in: window))
+    XCTAssertTrue(window.firstResponder === switched)
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 1)
+    model.cancelShortcut()
+    settle(window)
+    XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
+    XCTAssertTrue(events.isEmpty)
+  }
 
   /// 切走再回来：缓存的页还在，候选没了，录制框不会复活。
   func testCachedSettingsPageCancelsDraftWhenLeavingAndRevisiting() throws {
@@ -520,7 +724,7 @@ final class SettingsShortcutsTests: XCTestCase {
     model.page = "shortcuts"
     let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "open_settings" })
     let (window, finishLayout) = try settingsWindow()
-    defer { window.close() }
+    defer { closeSettings(window) }
     try finishLayout("shortcuts")
     XCTAssertTrue(model.changeShortcut(target))
     try finishLayout("shortcuts")
@@ -545,13 +749,19 @@ final class SettingsShortcutsTests: XCTestCase {
       model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
       model.page = "general"
       let (window, finishLayout) = try settingsWindow()
-      defer { window.close() }
+      defer { closeSettings(window) }
       window.appearance = NSAppearance(named: appearance)
       let suffix = appearance == .aqua ? "light" : "dark"
       func shot(_ name: String) throws {
         XCTAssertFalse(window.isVisible)
         XCTAssertNil(window.attachedSheet)
-        XCTAssertFalse(window.firstResponder is ShortcutRecorderView, "hidden recording must not take focus")
+        // 录制中的截图里录制框真的是 first responder（画着焦点环），其余截图里没有录制框。
+        let recorder = recorderView(in: window)
+        XCTAssertEqual(recorder != nil, name.hasPrefix("shortcuts-recording"), name)
+        if let recorder {
+          XCTAssertTrue(window.firstResponder === recorder, name)
+          XCTAssertTrue(recorder.isRecording, name)
+        }
         guard let preview else { return }
         try capture(window, to: URL(fileURLWithPath: preview).appendingPathComponent("\(name)-\(suffix).png"))
       }
@@ -617,6 +827,7 @@ final class SettingsShortcutsTests: XCTestCase {
       try finishLayout("general")
       XCTAssertNil(model.shortcutDraft)
       XCTAssertNil(model.shortcutNotice)
+      XCTAssertEqual(ShortcutRecorderView.recordingCount, 0)
       XCTAssertEqual(events.compactMap { $0["action"] as? String }, ["shortcuts_record"])
     }
   }
@@ -629,6 +840,62 @@ final class SettingsShortcutsTests: XCTestCase {
       styleMask: [.titled], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     return window
+  }
+
+  /// 隐藏窗口里一个正在录制的录制框（放在窗口左下角，四周留空），取消接到模型。
+  private func recordingRecorder(in window: NSWindow) throws -> ShortcutRecorderView {
+    model.changeShortcut(command)
+    let draft = try XCTUnwrap(model.shortcutDraft)
+    let container = NSView(frame: window.contentLayoutRect)
+    let recorder = ShortcutRecorderView(
+      frame: NSRect(origin: NSPoint(x: 10, y: 10), size: ShortcutRecorderView.size))
+    recorder.windowIsActive = { _ in true }
+    recorder.record = model.recordShortcut
+    recorder.cancel = { [weak self] in
+      self?.recorderCancels += 1
+      self?.model.cancelRecording(draft.id)
+    }
+    container.addSubview(recorder)
+    window.contentView = container
+    recorder.requestFocus(draft.focusRequest)
+    XCTAssertTrue(window.firstResponder === recorder)
+    XCTAssertTrue(recorder.isRecording)
+    return recorder
+  }
+
+  /// 一次左键点击（按下、松开），放进 app 的事件队列再取出来派发：和真的点击一样先经过本地
+  /// 监视器，再交给窗口。只发给自己进程里的窗口。
+  private func click(_ window: NSWindow, at point: NSPoint) {
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      NSApp.postEvent(
+        NSEvent.mouseEvent(
+          with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+          pressure: type == .leftMouseDown ? 1 : 0)!,
+        atStart: false)
+    }
+    while let event = NSApp.nextEvent(
+      matching: [.leftMouseDown, .leftMouseUp], until: Date(timeIntervalSinceNow: 0.05),
+      inMode: .default, dequeue: true)
+    {
+      NSApp.sendEvent(event)
+    }
+  }
+
+  private func settle(_ window: NSWindow) {
+    for _ in 0..<10 {
+      _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
+      window.contentView?.layoutSubtreeIfNeeded()
+    }
+  }
+
+  private func recorderView(in window: NSWindow) -> ShortcutRecorderView? {
+    func find(_ view: NSView) -> ShortcutRecorderView? {
+      if let recorder = view as? ShortcutRecorderView { return recorder }
+      for sub in view.subviews { if let found = find(sub) { return found } }
+      return nil
+    }
+    return (window.contentView?.superview ?? window.contentView).flatMap(find)
   }
 
   private func spin(until ready: () -> Bool) {
@@ -667,6 +934,13 @@ final class SettingsShortcutsTests: XCTestCase {
       XCTAssertNil(window.attachedSheet)
     }
     return (window, finishLayout)
+  }
+
+  /// 关掉测试的设置窗口，同时拆掉它的 SwiftUI 界面：否则关掉的窗口还跟着同一个模型更新，下一个
+  /// 窗口里的录制框会被它抢走焦点许可。
+  private func closeSettings(_ window: NSWindow) {
+    window.contentViewController = nil
+    window.close()
   }
 
   /// 整窗导出 PNG：画窗口的边框视图（含标题栏、工具栏）。不显示的窗口里，透到窗口后面的材质
