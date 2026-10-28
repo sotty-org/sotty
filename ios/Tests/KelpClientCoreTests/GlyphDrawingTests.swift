@@ -127,6 +127,17 @@ final class GlyphDrawingTests: XCTestCase {
         XCTAssertEqual(render(empty, cursor: .outline).pixel(cell(3).midX, cell(3).midY), black)
     }
 
+    func testBlockCursorOverASpriteDrawsItInTheBackgroundColor() {
+        for (text, expected) in [("░", 191), ("█", 0)] {
+            let bitmap = render(state([glyph(0, text)], cursor: TerminalCursor(row: 0, col: 0, visible: true)), cursor: .block)
+            let v = Int(bitmap.pixel(cell(0).midX, cell(0).midY)[0])
+            XCTAssertLessThanOrEqual(abs(v - expected), 3, "\(text) under the cursor: \(v), expected \(expected)")
+        }
+        let bitmap = render(state([glyph(0, "│")], cursor: TerminalCursor(row: 0, col: 0, visible: true)), cursor: .block)
+        XCTAssertEqual(bitmap.pixel(cell(0).midX, cell(0).midY), black, "│ under the cursor is in the background color")
+        XCTAssertEqual(bitmap.pixel(cell(0).minX + 1, cell(0).midY), white)
+    }
+
     func testMissingIconsAreDetectedAndAvailableFontsClearIt() throws {
         // U+F041 is in Webdings' private-use range and in no font on the default cascade.
         let icon = state([glyph(0, "\u{f041}")])
@@ -302,6 +313,87 @@ final class GlyphDrawingTests: XCTestCase {
         } } }
     }
 
+    func testVerticalDashesStartAtTheTopAndLeaveTheGapAtTheBottom() throws {
+        // A whole gap at the bottom, none at the top: stacked cells keep an even rhythm and the first
+        // dash meets a line above.
+        for (cp, count) in [(0x2506, 3), (0x2507, 3), (0x250a, 4), (0x250b, 4), (0x254e, 2), (0x254f, 2)] as [(UInt32, Int)] {
+            for h in [40, 51, 57, 70] {
+                let w = 24, pixels = try spritePixels(cp, w, h, 2)
+                let column = (0..<h).map { pixels[$0 * w + w / 2] }
+                let name = "U+\(String(cp, radix: 16)) h\(h)"
+                XCTAssertEqual(column.first, 255, "\(name) starts at the top edge")
+                XCTAssertEqual(column.last, 0, "\(name) ends in a gap")
+                XCTAssertEqual((0..<h).filter { column[$0] == 255 && ($0 == 0 || column[$0 - 1] == 0) }.count, count, "\(name) dashes")
+            }
+        }
+    }
+
+    func testArcsRunStraightIntoTheirLines() throws {
+        // Where a rounded corner leaves the cell through its top or bottom, it starts as a straight
+        // line: the pixel rows just inside that edge are the same as │'s, not only the edge row.
+        for w in stride(from: 5, through: 40, by: 3) { for h in stride(from: 10, through: 70, by: 5) { for t in 1...3 where 3 * t < w {
+            // The curve starts half the cell's shorter side from the line's center.
+            let straight = Int(CGFloat((h - t) / 2) + CGFloat(t) / 2 - CGFloat(min(w, h)) / 2)
+            guard straight >= 2 else { continue }
+            let vertical = try spritePixels(0x2502, w, h, t)
+            for (cp, down) in [(0x256d, true), (0x256e, true), (0x256f, false), (0x2570, false)] as [(UInt32, Bool)] {
+                let arc = try spritePixels(cp, w, h, t)
+                for inset in 1..<straight {
+                    let y = down ? h - 1 - inset : inset
+                    XCTAssertEqual((0..<w).map { arc[y * w + $0] }, (0..<w).map { vertical[y * w + $0] }, "U+\(String(cp, radix: 16)) \(w)x\(h) t\(t) row \(y)")
+                }
+            }
+        } } }
+    }
+
+    func testPainterDrawsEachSpriteExactlyAsItsCoverage() throws {
+        // Every box-drawing, block and sample braille character side by side, white on black: each
+        // cell must equal the character's coverage bitmap at that cell's pixel size, so filling boxes
+        // in batches, joining boxes across cells, shades and the cropped bitmaps of rounded corners
+        // and diagonals all land on the same pixels.
+        let codepoints = (0x2500...0x259f).map { UInt32($0) } + stride(from: 0x2800, through: 0x28ff, by: 17).map { UInt32($0) }
+        let bitmap = render(state(codepoints.enumerated().map { glyph($0.offset, String(UnicodeScalar($0.element)!)) }, cols: codepoints.count))
+        let t = max(1, Int((CTFontGetUnderlineThickness(m.font) * 3).rounded()))
+        var widths = Set<Int>()
+        for (col, cp) in codepoints.enumerated() {
+            let px = Bitmap.pixels(cell(col)), (w, h) = (px.x.count, px.y.count)
+            widths.insert(w)
+            let expected = try spritePixels(cp, w, h, t)
+            var worst = 0, at = (0, 0)
+            for y in 0..<h { for x in 0..<w {
+                let v = Int(bitmap.pixel(CGFloat(px.x.lowerBound + x) / 3 + 0.01, CGFloat(px.y.lowerBound + y) / 3 + 0.01)[0])
+                let d = abs(v - Int(expected[y * w + x]))
+                if d > worst { (worst, at) = (d, (x, y)) }
+            } }
+            XCTAssertLessThanOrEqual(worst, 1, "U+\(String(cp, radix: 16)) in a \(w)x\(h) cell differs by \(worst) at \(at)")
+        }
+        XCTAssertGreaterThan(widths.count, 1, "cells of more than one pixel width")
+    }
+
+    func testSpritesFitCellsOfDifferentPixelWidths() {
+        // A cell is a fractional number of points wide, so at 3x neighbouring cells are 23 or 24
+        // pixels. Each is drawn at its own size: │ stays crisp and centered, ─ and █ have no gaps.
+        let n = 12
+        let bitmap = render(rows([String(repeating: "│", count: n), String(repeating: "─", count: n), String(repeating: "█", count: n)], cols: n + 2))
+        let light = max(1, Int((CTFontGetUnderlineThickness(m.font) * 3).rounded()))
+        func value(_ x: Int, _ y: Int) -> UInt8 { bitmap.pixel(CGFloat(x) / 3 + 0.01, CGFloat(y) / 3 + 0.01)[0] }
+        var widths = Set<Int>()
+        for col in 0..<n {
+            let px = Bitmap.pixels(cell(col))
+            widths.insert(px.x.count)
+            let line = px.x.map { value($0, px.y.lowerBound + px.y.count / 2) }
+            XCTAssertEqual(line.filter { $0 == 255 }.count, light, "│ in column \(col) (\(px.x.count) px): \(line)")
+            XCTAssertEqual(line.filter { $0 != 0 && $0 != 255 }.count, 0, "│ in column \(col) is crisp: \(line)")
+            XCTAssertEqual(line.firstIndex(of: 255), (px.x.count - light) / 2, "│ is centered in column \(col) (\(px.x.count) px): \(line)")
+        }
+        XCTAssertGreaterThan(widths.count, 1, "cells of more than one pixel width")
+        let xs = Bitmap.pixels(cell(0)).x.lowerBound..<Bitmap.pixels(cell(n - 1)).x.upperBound
+        let horizontal = Bitmap.pixels(cell(0, row: 1)).y, block = Bitmap.pixels(cell(0, row: 2)).y
+        let y = horizontal.lowerBound + (horizontal.count - light) / 2
+        XCTAssertEqual(xs.filter { value($0, y) != 255 }, [], "─ runs across every cell")
+        XCTAssertEqual(xs.filter { value($0, block.lowerBound + block.count / 2) != 255 }, [], "█ runs across every cell")
+    }
+
     func testBrailleDotsLandInTheirPositions() {
         let bitmap = render(state([glyph(0, "\u{2801}"), glyph(2, "\u{2880}"), glyph(4, "\u{28ff}")], cols: 8))
         let one = cell(0), seven = cell(2), all = cell(4)
@@ -333,12 +425,15 @@ final class GlyphDrawingTests: XCTestCase {
     /// The phone's font fallback has no text font with U+23FA and picks Apple Color Emoji. A painter
     /// whose regular font is the emoji font reproduces that on the Mac.
     private lazy var emojiFallback = TerminalPainter(metrics: TerminalMetrics(fonts: TerminalFonts(regular: CTFontCreateWithName("AppleColorEmoji" as CFString, 13, nil))))
+    /// As `emojiFallback`, with no text font to redraw symbols from either: the emoji font is the only
+    /// one with ⏸ ⏹ ⏺.
+    private lazy var emojiOnly = TerminalPainter(metrics: emojiFallback.metrics, textSymbolFonts: [])
 
     func testRecordSymbolIsARoundDiscInTheForegroundColor() throws {
-        for painter in [painter, emojiFallback] {
+        for painter in [painter, emojiFallback, emojiOnly] {
             let metrics = painter.metrics, box = cell(0, metrics: metrics)
             let bitmap = render(state([glyph(0, "\u{23fa}")]), painter: painter)
-            let name = CTFontCopyPostScriptName(metrics.font) as String
+            let name = "\(CTFontCopyPostScriptName(metrics.font)), text fonts \(painter.textSymbolFonts)"
             XCTAssertFalse(hasColor(bitmap, box), "\(name): ⏺ is drawn in the foreground color, not as an emoji")
             let ink = try XCTUnwrap(bitmap.ink(box), name)
             XCTAssertLessThanOrEqual(abs(ink.width - ink.height), 2, "\(name): ⏺ is round, \(ink.size)")
@@ -366,6 +461,14 @@ final class GlyphDrawingTests: XCTestCase {
             XCTAssertTrue(hasColor(render(state([glyph(0, text)]), painter: emojiFallback), cell(0, metrics: emojiFallback.metrics)), text)
             XCTAssertTrue(hasColor(render(state([glyph(0, text)])), cell(0)), text)
         }
+    }
+
+    func testTextWiderThanItsCellShrinksInBothDirections() throws {
+        let bitmap = render(state([glyph(0, "M"), glyph(2, "MMM")], cols: 4))
+        let one = try XCTUnwrap(bitmap.ink(cell(0))), three = try XCTUnwrap(bitmap.ink(cell(2)))
+        XCTAssertEqual(three.height / one.height, 1.0 / 3, accuracy: 0.08, "MMM in one cell is a third as tall as M: \(three.size) vs \(one.size)")
+        XCTAssertLessThanOrEqual(three.maxX, cell(2).maxX * 3 + 1, "MMM fits its cell")
+        XCTAssertEqual(three.maxY, one.maxY, accuracy: 1.5, "MMM stays on the baseline")
     }
 
     func testColorGlyphsScaleUniformlyIntoTheirCells() throws {
