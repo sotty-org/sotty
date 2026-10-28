@@ -248,6 +248,23 @@ impl App {
         self.settings.borrow_mut().take();
     }
 
+    /// `kelp_remote_open`。appcore 那边还没接上：没有状态。
+    pub fn remote_open(&self) -> Option<String> {
+        None
+    }
+
+    /// `kelp_remote_event`。appcore 那边还没接上：没有状态。
+    pub fn remote_event(&self, _json: &str) -> Option<String> {
+        debug!("kelp_remote_event: sharing to an iPhone is not wired up yet; ignored");
+        None
+    }
+
+    /// `kelp_remote_close`。
+    pub fn remote_close(&self) {}
+
+    /// `kelp_app_set_network`。appcore 那边还没接上：丢掉。
+    pub fn set_network(&self, _json: Option<&str>) {}
+
     /// 借 Session 调 `f`。借不到说明是在同步回调（剪贴板）里调回了 `kelp_*`：debug 构建 panic，
     /// release 构建记日志，返回 `fallback`。
     pub fn with_session<R>(&self, fallback: R, f: impl FnOnce(&mut Session) -> R) -> R {
