@@ -203,7 +203,9 @@ final class TabOperationTests: XCTestCase {
         defer { backend.disconnect() }
         takeControl(backend, wire)
         backend.openTab(folder: "home", window: nil)
+        let catalogs = wire.count("catalog")
         backend.handle(.failure(id: wire.last("new_tab")!.id, code: "not_controlling", message: "x"))
+        XCTAssertEqual(wire.count("catalog"), catalogs + 1, "the catalog shows who has control now")
         time.advance(5)
         XCTAssertEqual(wire.count("acquire"), 1, "only the user's Take Control takes control")
         XCTAssertEqual(wire.count("new_tab"), 1)
@@ -232,6 +234,44 @@ final class TabOperationTests: XCTestCase {
         XCTAssertEqual(wire.count("new_tab"), 0)
         XCTAssertEqual(backend.tabRequest, .idle)
         XCTAssertEqual(backend.error, TabOperationMessage.controlFailed)
+    }
+
+    /// The Mac takes control back while a third operation waits for the rate limit, and the user
+    /// takes control again before the wait is over: the old operation is not sent with the new lease.
+    @MainActor func testAnOperationEndedByTakeBackIsNotSentAfterControlIsRetaken() {
+        let (backend, wire, time) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        backend.closeTab(1); backend.handle(.tabClosed(id: wire.last("close_tab")!.id, tab: 1))
+        backend.closeTab(2); backend.handle(.tabClosed(id: wire.last("close_tab")!.id, tab: 2))
+        backend.openTab(folder: "home", window: nil)
+        backend.handle(.catalog(id: 0, catalog: catalog(control: .local)))
+        time.advance(0.3)
+        takeControl(backend, wire, lease: 10)
+        time.advance(2)
+        XCTAssertEqual(wire.count("new_tab"), 0, "the ended operation's timer does nothing")
+        XCTAssertEqual(backend.tabRequest, .idle)
+    }
+
+    /// The Mac takes control back during the send and the user takes control again before the
+    /// host's `not_controlling` for the old lease arrives: the new lease is kept.
+    @MainActor func testALateNotControllingKeepsTheNewLease() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        backend.closeTab(1)
+        let close = wire.last("close_tab")!
+        backend.handle(.catalog(id: 0, catalog: catalog(control: .local)))
+        XCTAssertFalse(backend.isControlling)
+        takeControl(backend, wire, lease: 10)
+        backend.handle(.failure(id: close.id, code: "not_controlling", message: "x"))
+        XCTAssertTrue(backend.isControlling, "the new lease is not dropped")
+        XCTAssertEqual(wire.count("acquire"), 2, "only the user's two acquires")
+        backend.input(.text("x"))
+        XCTAssertEqual(wire.count("input"), 0, "no view yet, but the lease stands")
+        backend.select(7); backend.handle(.watching(id: wire.last("watch")!.id, view: 3))
+        backend.input(.text("x"))
+        XCTAssertEqual(wire.last("input")?.lease, 10)
     }
 
     /// The same while waiting to retry after `busy`.
