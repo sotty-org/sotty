@@ -13,6 +13,7 @@ struct TabTerminalView: View {
     @State private var session = TerminalInputSession()
     private var backend: any TerminalBackend { model.backend }
     private var tab: TabSummary? { backend.tab(tabID) }
+    private var screen: TabLayout.Screen { TabLayout.screen(phase: backend.phase, catalogLoaded: backend.catalogLoaded, tab: tab) }
     private var focused: UInt64? { tab.flatMap { model.focusedPane(in: $0) } }
     /// The state on screen belongs to the focused pane only; another pane's state is never shown under its title.
     private var state: TerminalState? { backend.selectedTerminal == focused ? backend.state : nil }
@@ -51,9 +52,12 @@ struct TabTerminalView: View {
         .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .sheet(isPresented: $showPanes) {
-            if let tab { PaneSheet(tab: tab, focused: focused) { pane in focus(pane); showPanes = false } }
+            if let tab { PaneSheet(tab: tab, focused: focused, home: backend.homeDirectory) { pane in focus(pane); showPanes = false } }
         }
-        .onAppear { if let focused { backend.select(focused) } }
+        .onAppear {
+            if let tab { model.pinFocus(in: tab) }
+            if let focused { backend.select(focused) }
+        }
         .onChange(of: focused) { _, pane in
             session.cancelComposition(); composition = ""; modifiers.clear()
             if let pane { backend.select(pane) }
@@ -62,7 +66,14 @@ struct TabTerminalView: View {
             modifiers.clear(); keyboardVisible = controlling
             if !controlling { composition = "" }
         }
-        .onChange(of: tab == nil) { _, gone in if gone && backend.isConnected { dismiss() } }
+        // Closed means the Mac closed the tab; a lost connection keeps the screen with a reconnect button.
+        .onChange(of: screen) { _, screen in
+            switch screen {
+            case .closed: dismiss()
+            case .open: if let tab { model.pinFocus(in: tab) }
+            default: break
+            }
+        }
         .onDisappear { session.cancelComposition(); backend.select(nil) }
     }
 
@@ -71,7 +82,7 @@ struct TabTerminalView: View {
             Text(tab?.title.isEmpty == false ? tab!.title : "Terminal").font(.system(size: 15, weight: .semibold)).lineLimit(1)
             if let tab, let focused, let index = tab.livePanes.firstIndex(where: { $0.terminal == focused }) {
                 let place = tab.livePanes.count > 1 ? "Pane \(index + 1) of \(tab.livePanes.count)" : nil
-                let cwd = TabLayout.displayPath(tab.pane(focused)?.cwd)
+                let cwd = TabLayout.displayPath(tab.pane(focused)?.cwd, home: backend.homeDirectory)
                 Text([cwd, place].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 11)).foregroundStyle(Theme.text2).lineLimit(1).truncationMode(.middle)
             }
@@ -82,7 +93,7 @@ struct TabTerminalView: View {
     private func header(_ tab: TabSummary) -> some View {
         HStack(spacing: 8) {
             Button { showPanes = true } label: {
-                PaneMap(tab: tab, focused: focused, style: .header).frame(width: 64, height: 40)
+                PaneMap(tab: tab, focused: focused, style: .header, home: backend.homeDirectory).frame(width: 64, height: 40)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Show Panes")
@@ -118,7 +129,29 @@ struct TabTerminalView: View {
     }
 
     @ViewBuilder private var terminal: some View {
-        if let focused {
+        switch screen {
+        case .disconnected:
+            ContentUnavailableView {
+                Label("Not Connected", systemImage: "bolt.horizontal")
+            } description: {
+                Text("The connection to your Mac ended. Reconnect to continue in this tab.")
+            } actions: {
+                Button("Reconnect") { model.reconnect() }.buttonStyle(.borderedProminent)
+            }
+            .frame(maxHeight: .infinity)
+        case .connecting, .loading:
+            ProgressView("Connecting Securely").frame(maxHeight: .infinity).frame(maxWidth: .infinity)
+        case .closed, .noLivePanes:
+            ContentUnavailableView("No Open Panes", systemImage: "rectangle.split.2x1",
+                                   description: Text("The panes in this tab have exited."))
+                .frame(maxHeight: .infinity)
+        case .open:
+            if let focused { canvas(focused) }
+        }
+    }
+
+    private func canvas(_ focused: UInt64) -> some View {
+        Group {
             TerminalCanvas(state: state, painter: model.painter, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
                            tapped: { if backend.isControlling { keyboardVisible = true } },
                            swiped: { step in
@@ -144,10 +177,6 @@ struct TabTerminalView: View {
                         .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
-        } else {
-            ContentUnavailableView("No Open Panes", systemImage: "rectangle.split.2x1",
-                                   description: Text("The panes in this tab have exited."))
-                .frame(maxHeight: .infinity)
         }
     }
 
@@ -163,6 +192,7 @@ struct TabTerminalView: View {
 struct PaneSheet: View {
     let tab: TabSummary
     let focused: UInt64?
+    var home: String? = nil
     let select: (UInt64) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -171,7 +201,7 @@ struct PaneSheet: View {
                 Spacer()
                 Text(tab.layoutFromHost ? "Layout from Your Mac" : "Panes Side by Side").font(.caption).foregroundStyle(Theme.text2)
             }
-            PaneMap(tab: tab, focused: focused, style: .sheet, select: select).frame(height: 170)
+            PaneMap(tab: tab, focused: focused, style: .sheet, home: home, select: select).frame(height: 170)
             Text("The highlighted pane is the one you see and type into. Other panes keep their size on your Mac.")
                 .font(.footnote).foregroundStyle(Theme.text2)
             Spacer(minLength: 0)

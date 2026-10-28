@@ -124,20 +124,71 @@ public enum TabLayout {
         return live.indices.contains(next) ? live[next].terminal : nil
     }
 
-    /// Shortens a Mac home directory to `~`; the phone does not know the remote user name otherwise.
-    public static func displayPath(_ path: String?) -> String? {
+    /// Shortens the Mac's home directory to `~`: only the home directory itself or paths below it,
+    /// never a sibling such as `/Users/Shared`. Without a known home the path is shown as is.
+    public static func displayPath(_ path: String?, home: String?) -> String? {
         guard let path, !path.isEmpty else { return nil }
-        for prefix in ["/Users/", "/home/"] where path.hasPrefix(prefix) {
-            let rest = path.dropFirst(prefix.count)
-            guard let slash = rest.firstIndex(of: "/") else { return "~" }
-            return "~" + rest[slash...]
-        }
+        guard let home, !home.isEmpty else { return path }
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
         return path
+    }
+
+    /// The protocol does not send the Mac's home directory. It is inferred from the working
+    /// directories: the `/Users/<name>` (or `/home/<name>`) that they share, if exactly one appears.
+    /// `/Users/Shared` is never a home.
+    public static func inferredHome(_ terminals: [TerminalInfo]) -> String? {
+        var homes = Set<String>()
+        for cwd in terminals.compactMap(\.cwd) {
+            for prefix in ["/Users/", "/home/"] where cwd.hasPrefix(prefix) {
+                let name = cwd.dropFirst(prefix.count).prefix { $0 != "/" }
+                if !name.isEmpty, !(prefix == "/Users/" && name == "Shared") { homes.insert(prefix + name) }
+            }
+        }
+        return homes.count == 1 ? homes.first : nil
+    }
+
+    /// What a tab screen shows, from the connection state and whether the tab still exists.
+    public enum Screen: Equatable {
+        case disconnected, connecting
+        /// Connected, waiting for the first catalog; the tab cannot be judged closed yet.
+        case loading
+        case closed
+        case noLivePanes
+        case open
+    }
+    public static func screen(phase: ConnectionPhase, catalogLoaded: Bool, tab: TabSummary?) -> Screen {
+        switch phase {
+        case .disconnected: return .disconnected
+        case .connecting: return .connecting
+        case .connected:
+            guard catalogLoaded else { return .loading }
+            guard let tab else { return .closed }
+            return tab.livePanes.isEmpty ? .noLivePanes : .open
+        }
     }
 
     private static func orderedUnique<T: Hashable>(_ values: [T]) -> [T] {
         var seen = Set<T>()
         return values.filter { seen.insert($0).inserted }
+    }
+}
+
+/// The phone's own pane choice per tab. Entering a tab pins the pane shown at that moment, so a
+/// later focus change on the Mac does not switch the pane the phone is typing into.
+public struct PaneFocusMemory: Equatable {
+    public private(set) var choice: [UInt64: UInt64] = [:]
+    public init() {}
+    public func focusedPane(in tab: TabSummary) -> UInt64? {
+        TabLayout.focusedPane(in: tab, preferred: choice[tab.tab])
+    }
+    public mutating func pin(_ tab: TabSummary) {
+        if let pane = focusedPane(in: tab) { choice[tab.tab] = pane }
+    }
+    public mutating func choose(_ pane: UInt64, in tab: TabSummary) -> Bool {
+        guard let summary = tab.pane(pane), !summary.exited else { return false }
+        choice[tab.tab] = pane
+        return true
     }
 }
 

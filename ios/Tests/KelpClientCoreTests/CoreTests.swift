@@ -192,6 +192,32 @@ extension BackendTests {
         XCTAssertNil(backend.snapshot(for: 8), "snapshots of closed panes are dropped")
     }
 
+    @MainActor func testQuickSwitchBackUnwatchesTheEarlierWatchOfTheSamePane() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.select(7); let first = wire.requests.last!.id
+        backend.select(8); let second = wire.requests.last!.id
+        backend.select(7); let third = wire.requests.last!.id
+        backend.handle(.watching(id: first, view: 70))
+        XCTAssertEqual(wire.requests.last!.type, "unwatch", "the first watch of pane 7 is stale even though pane 7 is selected again")
+        XCTAssertEqual(wire.requests.last!.view, 70)
+        backend.handle(.state(screen(view: 70, revision: 1, text: "stale")))
+        XCTAssertNil(backend.state)
+        backend.handle(.watching(id: second, view: 80))
+        XCTAssertEqual(wire.requests.last!.view, 80)
+        backend.handle(.watching(id: third, view: 71))
+        backend.handle(.state(screen(view: 71, revision: 1, text: "current")))
+        XCTAssertEqual(backend.state?.lines[0][0].text, "current")
+    }
+
+    @MainActor func testCatalogLoadedResetsOnDisconnect() throws {
+        let (backend, _) = try connected()
+        XCTAssertTrue(backend.catalogLoaded)
+        backend.disconnect()
+        XCTAssertFalse(backend.catalogLoaded)
+        XCTAssertTrue(backend.sections.isEmpty)
+    }
+
     @MainActor func testSelectingTheSameTerminalTwiceSendsOneWatch() throws {
         let (backend, wire) = try connected()
         defer { backend.disconnect() }

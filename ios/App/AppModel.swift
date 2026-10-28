@@ -17,8 +17,8 @@ enum RootTab: Hashable { case tabs, macs, settings }
     var rootTab: RootTab = .tabs
     var tabsPath: [UInt64] = []
     var showPairing = false
-    /// The pane the phone last focused in each tab. Local only; the Mac's focus is not changed.
-    private(set) var paneChoice: [UInt64: UInt64] = [:]
+    /// The pane the phone focuses in each tab. Local only; the Mac's focus is not changed.
+    private(set) var panes = PaneFocusMemory()
     /// Hardware Option sends Alt (Meta). Off leaves Option to the text system for dead keys and
     /// layouts that type symbols with Option; Ctrl+Option and Option with named keys still send Alt.
     var optionAsAlt: Bool {
@@ -72,10 +72,18 @@ enum RootTab: Hashable { case tabs, macs, settings }
         rootTab = .tabs
     }
 
+    /// Leaves any open tab on screen; it shows Not Connected with a way to reconnect.
     func disconnect() {
-        tabsPath = []
         backend.disconnect()
         currentHostID = nil
+    }
+
+    /// Connects again to the Mac the open screens belong to.
+    func reconnect() {
+        guard let host = currentHost ?? preferredHost else { return }
+        let path = tabsPath
+        connect(host)
+        if host.id == currentHostID { tabsPath = path }
     }
 
     func remove(_ host: HostRecord) {
@@ -161,13 +169,14 @@ enum RootTab: Hashable { case tabs, macs, settings }
         if download { fontMode = .iconsOnly }
     }
 
-    func focusedPane(in tab: TabSummary) -> UInt64? {
-        TabLayout.focusedPane(in: tab, preferred: paneChoice[tab.tab])
-    }
+    func focusedPane(in tab: TabSummary) -> UInt64? { panes.focusedPane(in: tab) }
+
+    /// Entering a tab keeps the pane shown then, so a focus change on the Mac cannot switch
+    /// the pane being typed into and cancel IME composition.
+    func pinFocus(in tab: TabSummary) { panes.pin(tab) }
 
     func focus(_ pane: UInt64, in tab: TabSummary) {
-        guard tab.pane(pane).map({ !$0.exited }) == true else { return }
-        paneChoice[tab.tab] = pane
+        guard panes.choose(pane, in: tab) else { return }
         backend.select(pane)
     }
 }

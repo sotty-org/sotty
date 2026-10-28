@@ -54,7 +54,7 @@ struct TabsView: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 ForEach(section.tabs) { tab in
-                    NavigationLink(value: tab.tab) { TabRow(tab: tab, focused: model.focusedPane(in: tab)) }
+                    NavigationLink(value: tab.tab) { TabRow(tab: tab, focused: model.focusedPane(in: tab), home: backend.homeDirectory) }
                         .buttonStyle(.plain)
                         .disabled(tab.livePanes.isEmpty)
                 }
@@ -66,9 +66,10 @@ struct TabsView: View {
 struct TabRow: View {
     let tab: TabSummary
     let focused: UInt64?
+    let home: String?
     var body: some View {
         HStack(spacing: 11) {
-            PaneMap(tab: tab, focused: focused).frame(width: 42, height: 30)
+            PaneMap(tab: tab, focused: focused, home: home).frame(width: 42, height: 30)
             VStack(alignment: .leading, spacing: 2) {
                 Text(tab.title.isEmpty ? "Terminal" : tab.title)
                     .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.text).lineLimit(1)
@@ -94,7 +95,7 @@ struct TabRow: View {
         .accessibilityElement(children: .combine)
     }
     private var subtitle: String {
-        let cwd = TabLayout.displayPath(tab.pane(focused)?.cwd ?? tab.panes.first?.cwd)
+        let cwd = TabLayout.displayPath(tab.pane(focused)?.cwd ?? tab.panes.first?.cwd, home: home)
         let count = tab.panes.count > 1 ? "\(tab.panes.count) panes" : nil
         let parts = [cwd, count].compactMap { $0 }
         return parts.isEmpty ? "Terminal" : parts.joined(separator: " · ")

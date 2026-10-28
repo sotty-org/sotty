@@ -139,11 +139,48 @@ final class TabLayoutTests: XCTestCase {
         XCTAssertNil(TabLayout.adjacentPane(in: tab, from: 2, step: -1), "exited panes are skipped and there is no wrap")
     }
 
-    func testDisplayPathShortensHomeDirectories() {
-        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo/Documents/kelp"), "~/Documents/kelp")
-        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo"), "~")
-        XCTAssertEqual(TabLayout.displayPath("/opt/homebrew"), "/opt/homebrew")
-        XCTAssertNil(TabLayout.displayPath(""))
+    func testDisplayPathShortensOnlyTheHomeDirectory() {
+        let home = "/Users/henrylo"
+        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo/Documents/kelp", home: home), "~/Documents/kelp")
+        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo", home: home), "~")
+        XCTAssertEqual(TabLayout.displayPath("/Users/Shared/x", home: home), "/Users/Shared/x")
+        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo2/x", home: home), "/Users/henrylo2/x", "a longer name is not the home")
+        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo/x", home: nil), "/Users/henrylo/x")
+        XCTAssertEqual(TabLayout.displayPath("/opt/homebrew", home: home), "/opt/homebrew")
+        XCTAssertNil(TabLayout.displayPath("", home: home))
+    }
+
+    func testHomeIsInferredOnlyWhenOneUserDirectoryAppears() {
+        XCTAssertEqual(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/h/kelp"), pane(2, tab: 1, cwd: "/Users/Shared/x"), pane(3, tab: 1, cwd: "/tmp")]), "/Users/h")
+        XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/a/x"), pane(2, tab: 1, cwd: "/Users/b")]), "two users: do not guess")
+        XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/Shared/x")]))
+    }
+
+    func testTabScreenWaitsForTheCatalogAndOffersReconnecting() {
+        let catalog = HostCatalog(terminals: [pane(1, tab: 1)], tabs: [TabInfo(tab: 1, window: 1, windowIndex: 0, index: 0, title: "t")])
+        let tab = TabLayout.sections(for: catalog)[0].tabs[0]
+        XCTAssertEqual(TabLayout.screen(phase: .disconnected, catalogLoaded: false, tab: nil), .disconnected,
+                       "a lost connection is not an exited tab")
+        XCTAssertEqual(TabLayout.screen(phase: .connecting, catalogLoaded: false, tab: nil), .connecting)
+        XCTAssertEqual(TabLayout.screen(phase: .connected, catalogLoaded: false, tab: nil), .loading, "not closed before the first catalog")
+        XCTAssertEqual(TabLayout.screen(phase: .connected, catalogLoaded: true, tab: nil), .closed)
+        XCTAssertEqual(TabLayout.screen(phase: .connected, catalogLoaded: true, tab: tab), .open)
+        let exited = TabLayout.sections(for: HostCatalog(terminals: [pane(1, tab: 1, exited: true)]))[0].tabs[0]
+        XCTAssertEqual(TabLayout.screen(phase: .connected, catalogLoaded: true, tab: exited), .noLivePanes)
+    }
+
+    func testEnteringATabPinsThePaneAgainstLaterMacFocusChanges() {
+        func tab(focused: UInt64) -> TabSummary {
+            TabLayout.sections(for: HostCatalog(terminals: [pane(1, tab: 1), pane(2, tab: 1)],
+                                                tabs: [TabInfo(tab: 1, window: 1, windowIndex: 0, index: 0, title: "t", focused: focused)]))[0].tabs[0]
+        }
+        var memory = PaneFocusMemory()
+        XCTAssertEqual(memory.focusedPane(in: tab(focused: 2)), 2, "follows the Mac until the tab is entered")
+        memory.pin(tab(focused: 2))
+        XCTAssertEqual(memory.focusedPane(in: tab(focused: 1)), 2, "the Mac moving focus does not switch the phone")
+        XCTAssertTrue(memory.choose(1, in: tab(focused: 1)))
+        XCTAssertEqual(memory.focusedPane(in: tab(focused: 2)), 1)
+        XCTAssertFalse(memory.choose(9, in: tab(focused: 2)))
     }
 
     func testAccessibleTextKeepsColumnGaps() {

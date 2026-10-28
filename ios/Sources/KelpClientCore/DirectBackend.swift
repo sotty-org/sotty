@@ -38,6 +38,10 @@ public enum FontFetchError: Error, Equatable {
     var hostControl: HostControl { get }
     var catalog: HostCatalog { get }
     var sections: [TabSection] { get }
+    /// True once a catalog has arrived on this connection.
+    var catalogLoaded: Bool { get }
+    /// The Mac's home directory, inferred from working directories, for shortening paths.
+    var homeDirectory: String? { get }
     var selectedTerminal: UInt64? { get }
     /// The selected terminal's newest state, or its last snapshot while a new watch starts.
     var state: TerminalState? { get }
@@ -74,6 +78,8 @@ extension TerminalBackend {
     public private(set) var hostControl: HostControl = .local
     public private(set) var catalog: HostCatalog = .empty
     public private(set) var sections: [TabSection] = []
+    public private(set) var catalogLoaded = false
+    public private(set) var homeDirectory: String?
     public private(set) var selectedTerminal: UInt64?
     public private(set) var state: TerminalState?
     public private(set) var latency: TimeInterval?
@@ -127,7 +133,7 @@ extension TerminalBackend {
         pending.removeAll(); credentials = nil; hostControl = .local
         if phase != .disconnected { phase = .disconnected }
         if control != .viewOnly { control = .viewOnly }
-        catalog = .empty; sections = []; state = nil; selectedTerminal = nil; view = nil; viewRevision = nil
+        catalog = .empty; sections = []; catalogLoaded = false; homeDirectory = nil; state = nil; selectedTerminal = nil; view = nil; viewRevision = nil
         lease = nil; sequence = 0; latency = nil
         snapshots.removeAll(); snapshotOrder.removeAll()
         failFontRequests()
@@ -274,7 +280,10 @@ extension TerminalBackend {
             if newCatalog != catalog {
                 catalog = newCatalog
                 sections = TabLayout.sections(for: newCatalog)
+                let home = TabLayout.inferredHome(newCatalog.terminals)
+                if home != homeDirectory { homeDirectory = home }
             }
+            if !catalogLoaded { catalogLoaded = true }
             if hostControl != newCatalog.control { hostControl = newCatalog.control }
             let control = newCatalog.control
             if isControlling && (!control.mine || !control.connected || control.owner != "remote") {
