@@ -97,6 +97,43 @@ fn instance_lease_covers_existing_and_new_panes_without_resizing_them() {
     ));
 }
 
+/// 手机改过尺寸的终端不跟桌面布局；收回控制后这个记录要清掉，下次被控制但手机没改尺寸时，
+/// 终端照常跟着桌面布局（控制条会占掉网格区顶部一条）。
+#[test]
+fn a_phone_size_is_forgotten_after_taking_back_control() {
+    let (mut app, first) = super::remote::host();
+    let now = Instant::now();
+    let phone = app.remote_open("Phone").unwrap();
+    let lease = app.remote_acquire_instance(phone, now).unwrap();
+    app.remote_watch(phone, first).unwrap();
+    let mobile = GridSize {
+        cols: 40,
+        rows: 12,
+        ..GRID
+    };
+    written(
+        app.remote_operate_instance(phone, first, lease, 1, Operation::Resize(mobile), now)
+            .unwrap(),
+    );
+    let desktop = GridSize {
+        cols: GRID.cols - 2,
+        rows: GRID.rows - 3,
+        ..GRID
+    };
+    app.panes.get_mut(first).unwrap().resize(desktop);
+    assert_eq!(app.panes.get(first).unwrap().size(), mobile);
+
+    app.take_local_control(first).unwrap();
+    assert_eq!(app.panes.get(first).unwrap().size(), desktop);
+    let lease = app.remote_acquire_instance(phone, Instant::now()).unwrap();
+    assert!(!app.panes.get(first).unwrap().control.local);
+    app.panes.get_mut(first).unwrap().resize(GRID);
+    assert_eq!(app.panes.get(first).unwrap().size(), GRID);
+    assert_eq!(app.panes.get(first).unwrap().control.sized_by, None);
+    app.remote_release_instance(phone, lease, Instant::now())
+        .unwrap();
+}
+
 #[test]
 fn instance_disconnect_expiry_and_release_never_implicitly_grant_local_input() {
     let (mut app, first) = super::remote::host();
