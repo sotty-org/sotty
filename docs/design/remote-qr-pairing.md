@@ -11,7 +11,7 @@
 3. iOS 只在 app 内扫码。二维码内容就是现有的 `Pairing` JSON。
 4. 一直监听（经 orchestrator 转达）：共享开过一次以后，Kelp 每次启动都自动监听，用上次的网络和端口，直到用户点 Stop。控制权不恢复，手机重连后是 View Only。上次的网络这次没连上时先不监听，等它连上自动开始，不换到另一个网络。
 5. 局域网 host 用 `.local`，连不上时退到 IP（2026-10-28）：`Pairing` 加可选的 `addresses`（§4.2）。
-6. 侧栏底部加一个共享的小图标（2026-10-28），这次不做，见 §6。
+6. 侧栏底部加一个共享的小图标（2026-10-28），已实现，见 §6.3。
 
 ## 2. 结论一览
 
@@ -35,9 +35,9 @@
 
 一个进程一个，普通 NSWindow（不可改大小），内容用 SwiftUI，和 Settings 窗口一样。窗口标题 "Share to iPhone"。菜单项放在应用菜单 Settings 那一组后面，自成一组，是 app 命令（没有终端窗口时也能用），由 Rust 的命令表给出；选中后 Rust 发 `OPEN_REMOTE_PANEL`。
 
-- 分段控件 "Local Network" | "Tailscale"。没在共享时两段都不选，中间写 "Choose how your iPhone reaches this Mac."；点一段就开始在那个网络上共享。共享中点另一段是切换（重绑，身份不变，手机要重扫）。用 CLI 开的共享两段都不选，状态写 "Started from the command line."。
+- 分段控件 "Local Network" | "Tailscale"。没在共享时两段都不选，中间写 "Choose how your iPhone reaches this Mac."；点一段就开始在那个网络上共享。共享中点另一段是切换（重绑，身份不变，手机要重扫）。用 CLI 开的共享两段都不选，二维码下面提示 "Started from the command line."。
 - 中间：在监听时显示二维码，下面 "Scan with Kelp on your iPhone."；其余时候显示 Rust 给的 message 和 detail（sentence-style），例如 "Tailscale isn't connected." / "Connect to Tailscale on this Mac. Sharing starts when it connects."，"No local network found." / "Connect this Mac to Wi-Fi or Ethernet."，"Port 9237 is in use by another app." / "Quit the other app, or reset the pairing to choose another port."，"Kelp couldn't read the pairing from the keychain."，"Waiting for keychain access."。
-- 旁边：标签 "Address"、"Port"、"Status"（title-style）。Address 局域网显示 `HenrydeMacBook-Pro.local`，下一行小字主网卡 IP；Tailscale 显示 100.x。Status 的值："Waiting for iPhone"、"Connected to <设备名>"、"Stopped"。
+- 旁边：标签 "Address"、"Port"、"Status"（title-style）。Address 局域网显示 `HenrydeMacBook-Pro.local`，下一行小字主网卡 IP；Tailscale 显示 100.x。Status 的值："Stopped"、"Starting"（loading）、"Waiting for Network"（waiting）、"Not Sharing"（error）、"Waiting for iPhone"、"Connected to <设备名>"；拿着控制权的那台后面标 " (In Control)"，例如 "Connected to Henry's iPhone (In Control)"，多台时只标它（orchestrator 定）。
 - 底部 "Reset Pairing"（有身份时可用）、"Stop"（在共享时可用；点了以后下次启动也不再监听）。Reset 先在面板上弹 sheet 确认：标题 "Reset the pairing with your iPhone?"，正文 "Your iPhone disconnects and needs to scan the new code."，按钮 "Reset" / "Cancel"（Esc 取消，回车不确认）。
 - 文案（message、detail、设备名以外的）由 Rust 给的放在状态 JSON 里，Swift 原样显示；静态标签在 Swift。
 - 关面板只藏二维码，不停共享。
@@ -120,7 +120,7 @@
 - 启动时 `sharing = true`：后台读身份，按上次的网络和端口监听，不等面板打开。CLI 开的（custom）不记、不恢复。
 - 控制权不恢复：租约本来只在连接里，重启后没有任何租约【代码：wire 文档"不能恢复旧lease"】。手机重连后是 View Only，要 Take Control 才能输入。
 - 上次的网络这次没连上（Tailscale 没开、没有局域网）：phase 是 waiting，不监听，不换到另一个网络；SCDynamicStore 报地址出现后自动开始。监听中网络断了也一样回到 waiting。
-- 一直监听时用户要能看见正在共享。这一版只有面板里有状态。后续（2026-10-28 用户定，这次不做）：侧栏底部 iPhone 图标，Rust 画，监听时灰色、有手机连着时高亮，点击打开面板（复用 OPEN_REMOTE_PANEL）。要的信息 Session 里已经有：phase 和连着的设备。
+- 一直监听时用户要能看见正在共享：侧栏底部有共享图标（§6.3）。
 
 ### 6.1 空闲开销和测量计划
 
@@ -171,6 +171,15 @@
 - bind：只绑所选网络的具体地址（§4.4），不绑 `0.0.0.0`。公共 Wi‑Fi 上这和 `0.0.0.0` 一样暴露在那个网络上，区别是不顺带开在 VPN、虚拟机网卡和公网 IPv6 上。
 - 防火墙：macOS 应用防火墙打开时，第一次在非回环地址上监听会弹 "Do you want the application "Kelp.app" to accept incoming network connections?"【文档】。用证书签名的 Release 允许一次以后按签名记住【推断】；ad-hoc 签名的 Debug 每次重编 cdhash 都变（§5.3 实测），【推断】每次重编后第一次监听都会再弹，一直监听时就是每次启动 Debug 都弹。本机防火墙现在是关的【实测：socketfilterfw --getglobalstate】，没法离线确认，列为手动 M10。Debug 的进程内测试只绑 127.0.0.1，【推断】回环不触发提示。
 - 不按子网收紧（2026-10-28 定）：拿不到 SSID，子网是弱判断，家里和咖啡馆都可能是 192.168.1.0/24。靠上面的限额和退避。
+### 6.3 侧栏底部的共享图标（用户定，已实现）
+
+- 在角落（`Chrome::corner`：侧栏展开时是底部 footer，tab 在上方时是 tab 栏右端；侧栏折叠时没有）里，和重启按钮一行。共享图标在最右，重启按钮在它左边：图标可能一直开着，重启按钮出现、消失不挪动它。Rust 画（`Icon::Phone`，竖着的圆角矩形轮廓加一道细的 home 横线，线宽、尺寸和别的图标一样）。
+- 样子按 phase：off 不显示；loading、listening 没有手机时用 `text_dim`（悬停时 `text`，和重启按钮一样）；有手机连着时 `accent`；waiting 用 `status_blocked`、error 用 `status_error`（tab 状态里表示"在等""出错"的颜色，不新加颜色）。
+- tooltip（也是 VoiceOver 的 help）："Starting to share with iPhone."、"Sharing with iPhone. No iPhone is connected."、"Connected to <设备名>."（多台按面板的写法列出）、"Waiting for Tailscale."、"Waiting for a local network."、"Not sharing with iPhone. <面板上那句原因>"。设备名只显示，不进日志和 Debug。
+- 点击、VoiceOver 的 Press：发 `OPEN_REMOTE_PANEL`（和菜单一样）。无障碍种类 `KELP_A11Y_ITEM_SHARE`（7），label "Share to iPhone"，排在重启按钮后面；ABI 30 还没离开这个分支，追加时不升版本号。
+- 重画：每轮 tick 比一次图标的样子，变了才要帧；出现、消失时角落变了，走已有的重排。tab 栏缓存的 key 带着样子。没有变化时不要帧（离屏测试：开始共享以后连转 5 轮都不要帧）。
+- 面板的 `devices[].control` 改成按现在谁拿着控制权算（和清单的 `mine` 同一个判断）。原来读手机的 `lease`，只有手机发 Release 才清：Mac 上收回控制权以后还报 true【实测：测试先失败后通过】。
+
 ## 7. Reset Pairing
 
 - 证书和 token 都换，端口重新找。只换 token 已经能挡住旧手机，但手机反正要重扫，一起换没有额外代价，还能应对钥匙串内容外泄。
@@ -294,6 +303,7 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 - 状态机（Session 测试，Memory 存储，绑 127.0.0.1 当"局域网地址"，网络环境用假的输入）：选网络 → listening；地址消失 → waiting，回来 → listening 且指纹不变；切网络重绑；端口被占（测试里先占住）→ 第一次生成取下一个、已记住的报 error；Stop 写 `sharing = false`；Reset 后旧连接被关、指纹和 token 变、旧 token 连不上；`sharing = true` 启动后按记下的网络和端口监听、custom 不恢复；记下的是 tailscale 而只有局域网地址时停在 waiting、不绑局域网地址；重启后重连的手机没有控制权，输入被拒；面板关着时不发 REMOTE_STATE、状态里没有 pairing；字体哈希在第一台手机认证前不开始。
 - kelp-remote：多地址监听；`set_listeners` 增删不断已有连接；用持久身份启动后指纹等于身份证书的哈希；未认证限额（第 9 个未认证连接、同 IP 第 3 个被关）、TLS 加 hello 合计 5 秒超时（用 tokio 的暂停时钟，不真等）、失败退避的翻倍和清零、退避表上限；认证成功的连接不受退避影响。
 - FFI：abi.rs 布局和常量测试；`kelp_remote_open` 在 memory 存储下的 JSON。
+- 共享图标（§6.3）：图标的形状（离屏渲染、参考图）；角落里两个按钮的位置、命中、tooltip；每种样子画出来的颜色；各 phase 的样子和 tooltip；状态不变时不要帧，只换样子时下一帧就是新颜色；点击和 VoiceOver 的 Press 发 OPEN_REMOTE_PANEL；真手机连上、断开时样子和 tooltip 跟着变。
 - Swift（xctest，不建窗口或只建不显示的 view）：二维码生成后用 `CIDetector(ofType: CIDetectorTypeQRCode)` 解回来，和输入字节相等；放大倍数是整数、白边够宽；状态 JSON 到界面模型的映射（哪种 phase 显示什么、按钮能不能用）。
 - Keychain 实现本身不进自动测试。
 
@@ -313,11 +323,12 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 - M9 关面板后二维码不再显示；VoiceOver 读得出分段控件、地址、状态和按钮。
 - M10 打开系统防火墙（系统设置 › 网络 › 防火墙），分别启动签名的 Release 和重编过的 Debug，看是否弹入站连接提示、Release 允许一次后是否还弹（核实 §6.2 的推断）。
 - M11 §6.1 里要 sudo 的 `powermetrics` 那一项。
+- M12 共享图标（§6.3）：侧栏展开、tab 在上方时各看一次，图标在角落最右；开始共享出现、Stop 消失；手机连上变强调色、断开变回灰；关掉网络变"在等"的颜色；悬停的 tooltip 按状态说；点它打开面板；侧栏折叠时没有；VoiceOver 读 "Share to iPhone" 和 help，按下打开面板。手机拿到控制权时面板 Status 带 "(In Control)"，Mac 上收回后去掉。
 
 ## 14. 已定（2026-10-28，orchestrator 和用户）
 
 1. 局域网 host 用 `.local`，连不上时退到 IP（用户定）：`Pairing` 加可选的 `addresses`（§4.2）。
-2. 侧栏底部的共享图标（用户定）：这次不做，见 §6 的"后续"。
+2. 侧栏底部的共享图标（用户定）：已实现，见 §6.3。
 3. 钥匙串由 Rust 存取，加 security-framework（§5.2）。
 4. CLI 用同一份持久身份（§11）。
 5. Tailscale 没有 fd7a 地址时不退回 100.64/10，detail 加 IPv6 的提示（§4.3）。
