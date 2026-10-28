@@ -45,6 +45,7 @@ fn detected(kind: LinkKind, target: &str) -> DetectedLink {
         id: 1,
         kind,
         target: target.into(),
+        base: None,
     }
 }
 
@@ -156,6 +157,233 @@ fn hovering_and_command_clicking_a_detected_path() {
         .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
     assert_eq!(launched(), std::slice::from_ref(&file));
     assert_eq!(confirms(&mut h.app), []);
+}
+
+/// 状态条上现在的文字（画一帧以后）。
+#[cfg(target_os = "macos")]
+fn status_text(h: &mut Offscreen) -> Option<String> {
+    h.app.frame(WIN);
+    ws(&h.app).view.as_ref()?.status.as_ref()?.0.clone()
+}
+
+#[cfg(target_os = "macos")]
+fn command_click(h: &mut Offscreen, at: (f64, f64)) {
+    h.app.pointer_moved(WIN, at);
+    h.app.set_modifiers(kelp_core::Modifiers::SUPER);
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), true, Some(1));
+    h.app
+        .mouse_button(WIN, Some(kelp_core::MouseButton::Left), false, None);
+    h.app.set_modifiers(kelp_core::Modifiers::empty());
+}
+
+/// 相对路径（§9.2）：接到 pane 现在的目录上，OSC 7 报的比 shell 进程的目录先用。悬停时状态条显示
+/// 接出来的绝对路径，⌘点击打开的就是它，行号去掉；悬停没换链接时目录不重算。找不到时状态条说一声，
+/// 两秒后回到悬停的路径。
+#[test]
+#[cfg(target_os = "macos")]
+fn relative_paths_open_from_the_pane_directory() {
+    let shell_dir = tempfile::tempdir().unwrap();
+    let shell = shell_dir.path().canonicalize().unwrap();
+    let reported = tempfile::tempdir().unwrap();
+    let reported = reported.path().canonicalize().unwrap();
+    // 两个目录里都有 out/shot.png，打开的应该是 OSC 7 报的那个
+    for dir in [shell.as_path(), reported.as_path()] {
+        std::fs::create_dir(dir.join("out")).unwrap();
+        std::fs::write(dir.join("out/shot.png"), b"").unwrap();
+    }
+    let file = reported.join("out/shot.png");
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!(
+            "cd '{}'; printf '\\033]7;file://localhost%s\\007' '{}'; \
+             printf '%s\\n' 'see out/shot.png:3 out/gone.png'; exec sleep 30",
+            shell.display(),
+            reported.display()
+        ),
+    );
+    let link = wait_for_link(&mut h, 4);
+    assert_eq!(link.target(), "out/shot.png:3");
+    // 识别时不知道目录，悬停时才接上
+    let HoveredLink::Detected(d) = &link else {
+        unreachable!()
+    };
+    assert_eq!(d.base, None);
+
+    let at = cell_px(&h.app, 4, 0);
+    h.app.pointer_moved(WIN, at);
+    assert_eq!(status_text(&mut h).as_deref(), file.to_str());
+    launched();
+    command_click(&mut h, at);
+    assert_eq!(launched(), std::slice::from_ref(&file));
+    assert_eq!(confirms(&mut h.app), []);
+
+    // 程序报了新目录，指针没离开这个链接：还按悬停开始时的目录开，和状态条上的一致
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    let report = |h: &mut Offscreen, dir: &Path| {
+        let osc7 = format!("\x1b]7;file://localhost{}\x07", dir.display());
+        h.app
+            .panes
+            .get(pane)
+            .unwrap()
+            .core()
+            .lock()
+            .advance(osc7.as_bytes(), Instant::now());
+    };
+    report(&mut h, &shell);
+    assert_eq!(status_text(&mut h).as_deref(), file.to_str());
+    command_click(&mut h, at);
+    assert_eq!(launched(), std::slice::from_ref(&file));
+    // 移开再回来：按新目录
+    h.app.pointer_moved(WIN, cell_px(&h.app, 0, 3));
+    h.app.pointer_moved(WIN, at);
+    assert_eq!(
+        status_text(&mut h).as_deref(),
+        shell.join("out/shot.png").to_str()
+    );
+    report(&mut h, &reported);
+
+    let gone = reported.join("out/gone.png");
+    let at = cell_px(&h.app, 19, 0);
+    h.app.pointer_moved(WIN, at);
+    assert_eq!(status_text(&mut h).as_deref(), gone.to_str());
+    command_click(&mut h, at);
+    assert!(launched().is_empty());
+    assert_eq!(
+        status_text(&mut h).as_deref(),
+        Some("Kelp couldn't find gone.png.")
+    );
+    let until = ws(&h.app)
+        .view
+        .as_ref()
+        .unwrap()
+        .status_notice
+        .as_ref()
+        .unwrap()
+        .1;
+    let left = until.saturating_duration_since(Instant::now());
+    assert!(
+        left > Duration::from_millis(1500) && left <= Duration::from_secs(2),
+        "{left:?}"
+    );
+    assert!(h.app.timers().is_some_and(|t| t <= until));
+    h.app.tick(until - Duration::from_millis(1));
+    assert_eq!(
+        status_text(&mut h).as_deref(),
+        Some("Kelp couldn't find gone.png.")
+    );
+    h.app.tick(until);
+    assert_eq!(status_text(&mut h).as_deref(), gone.to_str());
+}
+
+/// 前台在跑别的程序时，相对路径接到它此刻的目录上（agent 自己 cd 过的情况），不用 OSC 7 报的。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_reused_link_id_does_not_carry_the_old_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!(
+            "cd '{}'; printf '%s\\n' 'see out/shot.png'; exec sleep 30",
+            dir.display()
+        ),
+    );
+    let link = wait_for_link(&mut h, 4);
+    let HoveredLink::Detected(d) = &link else {
+        unreachable!()
+    };
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    let pane = h.app.panes.get_mut(pane).unwrap();
+    // 正悬停的是另一个链接，只是 id 一样（id 用完一圈以后会复用）：不能沿用它的目录
+    pane.hovered_link = Some(HoveredLink::Detected(DetectedLink {
+        target: "old/shot.png".into(),
+        base: Some(Path::new("/elsewhere").into()),
+        ..d.clone()
+    }));
+    let HoveredLink::Detected(got) = pane.with_base(link.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(got.base.as_deref(), Some(dir.as_path()));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn relative_paths_follow_a_program_in_the_foreground() {
+    let reported = tempfile::tempdir().unwrap();
+    let reported = reported.path().canonicalize().unwrap();
+    let program = tempfile::tempdir().unwrap();
+    let program = program.path().canonicalize().unwrap();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    // `set -m` 让 sh 把子 shell 放进自己的进程组，交给终端当前台
+    open_vt_tab(
+        &mut h.app,
+        &format!(
+            "printf '\\033]7;file://localhost%s\\007' '{}'; printf '%s\\n' 'see out/shot.png'; \
+             set -m; (cd '{}' && exec sleep 30)",
+            reported.display(),
+            program.display()
+        ),
+    );
+    wait_for_link(&mut h, 4);
+    let tab = h.app.active_tab(WIN).unwrap();
+    let pane = h.app.panes.focused_id(tab).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.app.panes.get(pane).unwrap().foreground_cwd()
+        != (crate::pane::Foreground::Program {
+            cwd: Some(program.clone()),
+        })
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the program never took the foreground"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.app.pointer_moved(WIN, cell_px(&h.app, 4, 0));
+    assert_eq!(
+        status_text(&mut h).as_deref(),
+        program.join("out/shot.png").to_str()
+    );
+}
+
+/// 右键菜单：Open File 接上 pane 的目录、去掉行号；Copy Path 复制屏上的原文，行号也在。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_grid_menu_on_a_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    std::fs::write(dir.join("a.md"), b"").unwrap();
+    let clip = clipboard();
+    let mut h = offscreen(session(&clip, Arc::new(NoWake)));
+    open_vt_tab(
+        &mut h.app,
+        &format!(
+            "cd '{}'; printf '%s\\n' 'see ./a.md:12'; exec sleep 30",
+            dir.display()
+        ),
+    );
+    wait_for_link(&mut h, 4);
+    drain(&mut h.app, |_| {});
+    // 没悬停过：弹菜单时现接目录
+    let at = cell_px(&h.app, 4, 0);
+    assert!(h.app.grid_context_menu(WIN, at, false));
+    drain(&mut h.app, |_| {});
+    h.app.context_command(context_menu::id(Item::CopyPath));
+    assert_eq!(clip.borrow().text.as_deref(), Some("./a.md:12"));
+
+    launched();
+    assert!(h.app.grid_context_menu(WIN, at, false));
+    drain(&mut h.app, |_| {});
+    h.app.context_command(context_menu::id(Item::OpenFile));
+    assert_eq!(launched(), [dir.join("./a.md")]);
 }
 
 /// 符号链接：先问，框里写最终指向的文件（链接套链接时不写中间那个），连点两次只有一个问题；确认了
@@ -441,6 +669,10 @@ fn the_grid_menu_on_a_detected_path() {
     wait_for_link(&mut h, 2);
     drain(&mut h.app, |_| {});
     let at = cell_px(&h.app, 2, 0);
+    // 绝对路径的状态条照旧显示原文
+    h.app.pointer_moved(WIN, at);
+    assert_eq!(status_text(&mut h).as_deref(), Some(shown.as_str()));
+    drain(&mut h.app, |_| {});
     assert!(h.app.grid_context_menu(WIN, at, false));
     let mut titles = Vec::new();
     drain(&mut h.app, |effect| {
@@ -546,6 +778,11 @@ fn remote_sessions_detect_urls_but_not_paths() {
     );
     let link = wait_for_link(&mut h, 3);
     assert_eq!(link.target(), "https://example.com/a");
+    h.app.pointer_moved(WIN, cell_px(&h.app, 3, 0));
+    assert_eq!(
+        status_text(&mut h).as_deref(),
+        Some("https://example.com/a")
+    );
     h.app.frame(WIN);
     assert_eq!(h.app.link_under(WIN, cell_px(&h.app, 3, 1)), None);
 }

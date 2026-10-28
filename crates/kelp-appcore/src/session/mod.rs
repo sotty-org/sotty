@@ -403,10 +403,14 @@ struct View {
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
+    /// 状态条上的一句提示（找不到要打开的文件，`docs/design/url-detect.md` §9.5）和它消失的时刻：
+    /// 显示期间盖过悬停链接的文字。
+    status_notice: Option<(String, Instant)>,
     /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
     handle_ui: UiList,
+    remote_ui: UiList,
     /// 最近一帧画的顶边控件（测试看它；画成什么样由 `pane_handle` 的测试管）。
     #[cfg(test)]
     handle_drawn: Option<crate::pane_handle::Shown>,
@@ -489,6 +493,8 @@ struct WindowState {
     pointer: Option<(f64, f64)>,
     /// 在哪个 tab 的 × 上按下了鼠标，松开时用来确认。
     pressed_close: Option<TabId>,
+    /// 收回控制按钮的按下目标；松开时必须仍在同一按钮。
+    remote_press: Option<PaneId>,
     /// tab 上的双击（重命名）。
     tab_presses: DoublePress<TabId>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -572,6 +578,7 @@ impl WindowState {
             sidebar_toggled_at: None,
             pointer: None,
             pressed_close: None,
+            remote_press: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
             handle_press: None,
@@ -845,6 +852,9 @@ const SEED_TTL: Duration = Duration::from_secs(10);
 /// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。
 const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
 
+/// 状态条上的提示显示多久（[`Session::show_status_notice`]）。
+const STATUS_NOTICE_SHOWN: Duration = Duration::from_secs(2);
+
 /// 唤醒闸最多拿多久（[`Session::hold_wakeup`]）。正常时下一个 vsync（120 Hz 8.3 ms、60 Hz
 /// 16.7 ms）就放；到这个时间还没画，就是前端不画了，放掉免得输出一直不唤醒。
 const WAKEUP_HOLD_MAX: Duration = Duration::from_millis(100);
@@ -867,6 +877,7 @@ enum OpaqueHold {
 }
 
 pub struct Session {
+    remote: crate::remote::Host,
     /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
     main_queue: MainQueue<MainMsg>,
     main_tx: MainSender<MainMsg>,
@@ -1172,6 +1183,7 @@ impl Session {
         #[cfg(all(unix, test))]
         let paste_store = paste::PasteStore::in_dir(test_root.path(), std::process::id());
         Self {
+            remote: Default::default(),
             main_tx: main_queue.sender(),
             main_queue,
             main_batch: Vec::new(),
@@ -2164,6 +2176,8 @@ mod lifecycle;
 mod menus;
 mod native_tabs;
 mod pointer;
+mod remote;
+mod remote_chrome;
 mod render;
 mod restore;
 mod sidebar;

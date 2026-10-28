@@ -98,6 +98,10 @@ impl Session {
                 w.view.as_ref().and_then(|v| v.live_resize_check),
                 w.view
                     .as_ref()
+                    .and_then(|v| v.status_notice.as_ref())
+                    .map(|n| n.1),
+                w.view
+                    .as_ref()
                     .and_then(|v| v.held_since)
                     .map(|t| t + WAKEUP_HOLD_MAX),
             ]
@@ -106,6 +110,7 @@ impl Session {
             self.agent_wake_at,
             self.reload_debounce.due(),
             self.seed_expiry(),
+            self.remote_deadline(),
             #[cfg(feature = "frame-stats")]
             self.bench
                 .as_ref()

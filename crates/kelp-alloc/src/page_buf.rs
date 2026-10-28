@@ -16,9 +16,11 @@
 //! 标记一次也有代价（每页一来一回两次 `madvise`，重排时比直接复用慢三到五成）。所以 resize 期间
 //! （[`recycling`]）释放的先留在当前线程、不标，给同一次 resize 里后面新建的页用。拿到的和要的一样大时
 //! 只清零；要的比它在用的部分大，多出来的一段标回 `MADV_FREE_REUSE`；要的小，用不到的尾部标成
-//! `MADV_FREE_REUSABLE`。resize 结束时剩下的再标好放进池子。留着的最多 [`SPARE_LIMIT`]，多了的当场标好
-//! 放进池子：没标的照样算 footprint，后面要的页又可能比它们都大、一块也用不上（历史页拷成了大小正好的
-//! 页，reflow 写的是整页），全留着的话 resize 期间 footprint 是 scrollback 的两倍。
+//! `MADV_FREE_REUSABLE`。resize 结束时剩下的再标好放进池子。留着的最多 [`SPARE_LIMIT`]：没标的照样算
+//! footprint，后面要的页又可能比它们都大、一块也用不上（历史页拷成了大小正好的页，reflow 写的是整页），
+//! 全留着的话 resize 期间 footprint 是 scrollback 的两倍。多了的，比这次 resize 要过的最大一块小就当场
+//! `munmap`：这次用不上，标记也要一次 `madvise`，进了池子还会把早先放进去的大块挤出去；够大的标好放进
+//! 池子，给后面要的页用。
 //!
 //! 别的 Unix 直接 `mmap`/`munmap`，不留池子；Unix 以外退回 `alloc_zeroed`。
 
@@ -55,6 +57,10 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static RECYCLED: AtomicUsize = AtomicUsize::new(0);
 static SPARE: AtomicUsize = AtomicUsize::new(0);
 static RESIDENT_PEAK: AtomicUsize = AtomicUsize::new(0);
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+static POOL_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+static UNMAPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// 进程里 `PageBuf` 的内存，见 [`page_buf_stats`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +79,12 @@ pub struct PageBufStats {
     pub spare: usize,
     /// 上次 [`reset_page_buf_peak`] 以来 `in_use + spare` 的最大值：`PageBuf` 占的 footprint 的峰值。
     pub resident_peak: usize,
+    /// 累计新要了多少块内存（新映射；Unix 以外是新分配）：第一次写每页都要缺页、由内核清零。
+    pub mapped: usize,
+    /// 累计有多少次从池子里拿：要标回 `MADV_FREE_REUSE`、清零，不缺页。
+    pub pool_hits: usize,
+    /// 累计有多少块在 [`recycling`] 里放不下、又比这次要过的都小，当场还给了系统（macOS）。
+    pub unmapped: usize,
 }
 
 pub fn page_buf_stats() -> PageBufStats {
@@ -83,6 +95,9 @@ pub fn page_buf_stats() -> PageBufStats {
         recycled: RECYCLED.load(Ordering::Relaxed),
         spare: SPARE.load(Ordering::Relaxed),
         resident_peak: RESIDENT_PEAK.load(Ordering::Relaxed),
+        mapped: MAPPED.load(Ordering::Relaxed),
+        pool_hits: POOL_HITS.load(Ordering::Relaxed),
+        unmapped: UNMAPPED.load(Ordering::Relaxed),
     }
 }
 
@@ -307,10 +322,12 @@ mod sys {
         maps: Vec<Map>,
         /// `maps` 里没标的字节（`live` 的和），不超过 [`super::SPARE_LIMIT`]。
         bytes: usize,
+        /// 这次 `recycling` 里要过的最大的字节数。
+        need: usize,
     }
 
     thread_local! {
-        static SPARE: RefCell<Spare> = const { RefCell::new(Spare { depth: 0, maps: Vec::new(), bytes: 0 }) };
+        static SPARE: RefCell<Spare> = const { RefCell::new(Spare { depth: 0, maps: Vec::new(), bytes: 0, need: 0 }) };
     }
 
     pub(super) struct Scope;
@@ -327,6 +344,7 @@ mod sys {
             let maps = SPARE.with_borrow_mut(|s| {
                 s.depth -= 1;
                 if s.depth == 0 {
+                    s.need = 0;
                     super::unspared(std::mem::take(&mut s.bytes));
                     std::mem::take(&mut s.maps)
                 } else {
@@ -362,6 +380,9 @@ mod sys {
         let spare = SPARE
             .try_with(|s| {
                 let mut s = s.borrow_mut();
+                if s.depth > 0 {
+                    s.need = s.need.max(need);
+                }
                 let m = take_fit(&mut s.maps, need)?;
                 s.bytes -= m.live;
                 super::unspared(m.live);
@@ -376,9 +397,11 @@ mod sys {
             let mut pool = pool();
             let m = take_fit(&mut pool.maps, need)?;
             pool.bytes -= m.cap;
+            super::POOL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(m)
         });
         let Some(m) = hit else {
+            super::MAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return (pages::map(layout.size()), need, need);
         };
         let p = m.addr as *mut u8;
@@ -427,8 +450,17 @@ mod sys {
         let kept = SPARE
             .try_with(|s| {
                 let mut s = s.borrow_mut();
-                if s.depth == 0 || s.bytes + m.live > super::SPARE_LIMIT {
+                if s.depth == 0 {
                     return false;
+                }
+                if s.bytes + m.live > super::SPARE_LIMIT {
+                    if m.cap >= s.need {
+                        return false;
+                    }
+                    // SAFETY: 调用方保证。
+                    unsafe { pages::unmap(ptr, cap) };
+                    super::UNMAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
                 }
                 s.maps.push(m);
                 s.bytes += m.live;
@@ -511,6 +543,7 @@ mod sys {
     pub(super) fn acquire(layout: Layout) -> (*mut u8, usize, usize) {
         assert!(layout.align() <= pages::size(), "PageBuf 的对齐超过一页");
         let bytes = pages::round(layout.size()).unwrap_or(0);
+        super::MAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (pages::map(layout.size()), bytes, bytes)
     }
 
@@ -550,6 +583,7 @@ mod sys {
     }
 
     pub(super) fn acquire(layout: Layout) -> (*mut u8, usize, usize) {
+        super::MAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: 大小非零（调用方先排除了 0）。
         let p = unsafe { std::alloc::alloc_zeroed(layout) };
         (p, layout.size(), layout.size())
@@ -657,6 +691,70 @@ mod tests {
         );
     }
 
+    /// macOS：`recycling` 里留不下的，比这次要过的最大一块还小时当场还掉，不标、不进池子（进了池子会把
+    /// 早先放进去的大块挤出去）；够大的照样放进池子，给后面要的页用。要过的大小每次 `recycling` 重新算。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn overflow_is_unmapped_only_when_too_small_for_this_resize() {
+        let _serial = crate::test_serial();
+        sys::drain_pool();
+        // 照 reflow 的顺序：释放一块旧的，要一块新的。旧的（135 行）比新的（248 行）小，一块也用不上。
+        let (small, big, n) = (135 * 400, 248 * 400, 40);
+        let old: Vec<PageBuf<u64>> = (0..n).map(|_| PageBuf::zeroed(small)).collect();
+        let cap = old[0].used_bytes();
+        let before = page_buf_stats();
+        let mut new = Vec::with_capacity(n);
+        recycling(|| {
+            for b in old {
+                drop(b);
+                new.push(PageBuf::<u64>::zeroed(big));
+            }
+        });
+        let s = page_buf_stats();
+        // 结束时放进池子的只有留着的那几块，其余当场还掉了。
+        let kept = s.pooled / cap;
+        assert_eq!(s.pooled, kept * cap);
+        assert!(kept > 0 && kept * cap <= SPARE_LIMIT, "留了 {kept} 块");
+        assert_eq!(s.unmapped - before.unmapped, n - kept, "留不下的没有还掉");
+        assert_eq!(s.pool_hits, before.pool_hits);
+        drop(new);
+        sys::drain_pool();
+
+        // 先要过一块，之后释放的映射都一样大（在用的只有小的那么多：历史页从池子里拿了大的映射）：
+        // 留不下的放进池子，一块也不还。
+        let bufs: Vec<PageBuf<u64>> = (0..n)
+            .map(|_| {
+                let mut b = PageBuf::zeroed(big);
+                b.truncate(small);
+                b
+            })
+            .collect();
+        let before = page_buf_stats();
+        recycling(|| {
+            drop(PageBuf::<u64>::zeroed(big));
+            drop(bufs);
+        });
+        let s = page_buf_stats();
+        assert_eq!(s.unmapped, before.unmapped, "够大的也还掉了");
+        assert_eq!(s.pooled, (n + 1) * new_cap(big));
+        sys::drain_pool();
+
+        // 新的一次 recycling 没要过：留不下的照样放进池子，不按上一次要过的大小还掉。
+        let bufs: Vec<PageBuf<u64>> = (0..n).map(|_| PageBuf::zeroed(small)).collect();
+        let before = page_buf_stats();
+        recycling(|| drop(bufs));
+        let s = page_buf_stats();
+        assert_eq!(s.unmapped, before.unmapped, "用了上一次要过的大小");
+        assert_eq!(s.pooled, n * cap);
+        sys::drain_pool();
+    }
+
+    /// `len` 个 `u64` 的映射有多大（按页取整）。
+    #[cfg(target_os = "macos")]
+    fn new_cap(len: usize) -> usize {
+        crate::pages::round(len * size_of::<u64>()).unwrap()
+    }
+
     /// 缩的时候尾部整页不再在用，留下的内容不变；再缩到更长什么也不做。
     #[cfg(unix)]
     #[test]
@@ -735,6 +833,33 @@ mod tests {
         drop((b, c, d));
         // 用 5 页的那块放回去时还是整块 8 页。
         assert_eq!(page_buf_stats().pooled, page * (4 + 8 + 1));
+        sys::drain_pool();
+    }
+
+    /// macOS：新映射、从池子拿、拿 `recycling` 里留着的，各记各的。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn counters_tell_where_each_buffer_came_from() {
+        let _serial = crate::test_serial();
+        sys::drain_pool();
+        let page = crate::pages::size();
+        let s0 = page_buf_stats();
+        let a = PageBuf::<u8>::zeroed(page * 4);
+        let s1 = page_buf_stats();
+        assert_eq!((s1.mapped, s1.pool_hits), (s0.mapped + 1, s0.pool_hits));
+        drop(a);
+        let b = PageBuf::<u8>::zeroed(page * 2);
+        let s2 = page_buf_stats();
+        assert_eq!((s2.mapped, s2.pool_hits), (s1.mapped, s1.pool_hits + 1));
+        recycling(|| {
+            drop(b);
+            drop(PageBuf::<u8>::zeroed(page * 3));
+        });
+        let s3 = page_buf_stats();
+        assert_eq!(
+            (s3.mapped, s3.pool_hits, s3.recycled),
+            (s2.mapped, s2.pool_hits, s2.recycled + 1)
+        );
         sys::drain_pool();
     }
 

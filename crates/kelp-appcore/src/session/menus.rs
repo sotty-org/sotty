@@ -89,7 +89,9 @@ impl Session {
         let Some(tab) = self.active_tab(win) else {
             return false;
         };
-        let link = self.link_under(win, pos).map(|(_, l)| l);
+        let link = self
+            .link_under(win, pos)
+            .and_then(|(id, l)| Some(self.panes.get(id)?.with_base(l)));
         let items = context_menu::grid_menu(link.as_ref().map(|l| {
             if l.is_path() {
                 context_menu::LinkMenu::Path
@@ -411,8 +413,23 @@ impl Session {
             },
             Ok(meta) if meta.is_file() => launch_path(&path),
             Ok(_) => warn!("refused to open a detected path that isn't a file"),
+            // 相对路径接错了目录、文件已经删了：左下角说一声（§9.5），只写文件名。
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                let name = display_uri(&name.to_string_lossy(), 80);
+                self.show_status_notice(win, format!("Kelp couldn't find {name}."));
+            }
             Err(err) => warn!("can't open a detected path: {err}"),
         }
+    }
+
+    /// 在状态条上显示一句提示，[`STATUS_NOTICE_SHOWN`] 以后消失（`window_timers`）。
+    pub(super) fn show_status_notice(&mut self, win: WindowId, text: String) {
+        let Some(w) = self.windows.view_mut(win) else {
+            return;
+        };
+        w.status_notice = Some((text, Instant::now() + STATUS_NOTICE_SHOWN));
+        self.redraw(win);
     }
 }
 
@@ -423,7 +440,7 @@ pub(super) enum DetectedOpen {
     Path(PathBuf),
     /// 网址，和 OSC 8 一样交给 [`link_action`]。
     Link,
-    /// `~/` 开头但不知道 home 在哪，或者扩展名不在清单里。
+    /// `~/` 开头但不知道 home 在哪，相对路径不知道接在哪个目录上，或者扩展名不在清单里。
     Refuse,
 }
 
@@ -433,21 +450,13 @@ pub(super) fn detected_open(
 ) -> DetectedOpen {
     use crate::url_detect::{LinkKind, has_open_extension, path_for_open};
     match link.kind {
-        // 认出来的路径都以 `/` 或 `~/` 开头；不是绝对路径的（`HOME` 是相对的）由 `launch_path` 拦下。
-        // 扩展名在识别时查过，这里按展开以后的路径再查一次：识别结果和屏上的字对不上时，不能让
-        // 别的文字（比如一个 `.app`）当路径交给 open。
-        LinkKind::Path => {
-            let path = match home {
-                Some(home) => path_for_open(&link.target, home),
-                None if link.target.starts_with("~/") => return DetectedOpen::Refuse,
-                None => path_for_open(&link.target, std::path::Path::new("/")),
-            };
-            if path.to_str().is_some_and(has_open_extension) {
-                DetectedOpen::Path(path)
-            } else {
-                DetectedOpen::Refuse
-            }
-        }
+        // 展开以后不是绝对路径的（`HOME` 是相对的）由 `launch_path` 拦下。扩展名在识别时查过，这里
+        // 按展开、去掉行号以后的路径再查一次：识别结果和屏上的字对不上时，不能让别的文字（比如
+        // 一个 `.app`）当路径交给 open。
+        LinkKind::Path => match path_for_open(&link.target, home, link.base.as_deref()) {
+            Some(path) if path.to_str().is_some_and(has_open_extension) => DetectedOpen::Path(path),
+            _ => DetectedOpen::Refuse,
+        },
         // 只有本机的（host 为空或 localhost，解码后没有 NUL，见 `file_path`）、以清单里的扩展名结尾的
         // `file://` 才当路径；别的 `file://` 照旧在 Finder 里显示。
         LinkKind::Url => match link.target.split_once(':') {
