@@ -597,23 +597,7 @@ fn without_a_window_the_phone_gets_a_new_one() {
                 effects(&mut h.app);
             }
             "open it" => {
-                // 请求在主线程队列里，转到它发出 NEW_WINDOW。
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let seed = loop {
-                    h.app.process_main_queue();
-                    let seen = effects(&mut h.app);
-                    assert_quiet(&seen);
-                    if let Some(seed) = seen.iter().find_map(|e| {
-                        e.strip_prefix("App(NewWindow(")?
-                            .strip_suffix("))")?
-                            .parse::<u64>()
-                            .ok()
-                    }) {
-                        break seed;
-                    }
-                    assert!(Instant::now() < deadline, "no NEW_WINDOW");
-                    std::thread::sleep(Duration::from_millis(1));
-                };
+                let seed = new_window_seed(h);
                 h.attach(WIN2, seed);
             }
             "opened" => {
@@ -648,6 +632,26 @@ fn without_a_window_the_phone_gets_a_new_one() {
             _ => unreachable!(),
         },
     );
+}
+
+/// 手机的请求在主线程队列里：转到它发出 NEW_WINDOW，返回 seed。
+fn new_window_seed(h: &mut Offscreen) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.app.process_main_queue();
+        let seen = effects(&mut h.app);
+        assert_quiet(&seen);
+        if let Some(seed) = seen.iter().find_map(|e| {
+            e.strip_prefix("App(NewWindow(")?
+                .strip_suffix("))")?
+                .parse::<u64>()
+                .ok()
+        }) {
+            return seed;
+        }
+        assert!(Instant::now() < deadline, "no NEW_WINDOW");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// folders 参与"变了才推送"：只是多了一个项目根（tab 和 terminal 都没变）也推一次新的 catalog。
@@ -745,6 +749,13 @@ fn a_taken_back_lease_or_a_removed_folder_is_refused() {
     assert_eq!(h.tabs(WIN).len(), 2, "the first tab is still open");
 }
 
+/// 关掉 WIN（唯一的窗口）并释放，清掉效果。
+fn close_all(h: &mut Offscreen) {
+    h.app.close_window(WIN);
+    h.app.detach_window(WIN);
+    assert!(h.app.windows.ids().is_empty());
+    effects(&mut h.app);
+}
 
 /// 手机在开着的窗口里开出来的 pane 也登记撤销（和 acquire 时已有的 pane 一样）：连接断了，
 /// 网络线程当场撤掉它排着的输入，不等主线程。
@@ -788,4 +799,49 @@ fn home_is_listed_once() {
     );
     assert_eq!(folders[0].title, "kelp");
     assert_eq!(dirs, [Arc::from(Path::new("/p/kelp")), Arc::from(home)]);
+}
+
+/// 等新窗口的时候 Mac 收回了控制：窗口出来时不再在手机要的文件夹里开 tab，照普通的 New Window
+/// 开；手机收到 not_controlling，在途名额跟着让出。
+#[test]
+fn control_taken_back_while_the_window_opens() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let (mut h, first) = host("exec cat");
+    h.app.started = true;
+    h.app.set_can_open_windows(true);
+    put_in(&mut h.app, first, &repo.join("src"));
+    wait_roots(&mut h.app, WIN, &[&repo]);
+    let folder = key(&repo);
+    phone(
+        &mut h,
+        move |c, step| {
+            assert_eq!(catalog(c, 1).folders[0].key, folder);
+            let lease = acquire(c, 2);
+            // 停住主线程：关掉窗口以后不推新的 catalog，这个连接的清单里还有 repo。
+            step("hold");
+            c.send(&new_tab(3, lease, &folder, None)).unwrap();
+            step("take back, then open");
+            assert_eq!(code(response(c, 3)), "not_controlling");
+            // 名额已经让出：等过速率的一秒，下一个不是在途的 busy。
+            std::thread::sleep(Duration::from_millis(1050));
+            c.send(&new_tab(4, lease, "home", None)).unwrap();
+            assert_eq!(code(response(c, 4)), "not_controlling");
+        },
+        move |h, name| match name {
+            "hold" => close_all(h),
+            "take back, then open" => {
+                let seed = new_window_seed(h);
+                h.app.take_local_instance_control();
+                h.attach(WIN2, seed);
+                let tabs = h.tabs(WIN2);
+                assert_eq!(tabs.len(), 1, "opened like New Window");
+                let pane = h.app.panes.focused(tabs[0]).unwrap();
+                assert_ne!(pane.launch_cwd.as_deref(), Some(repo.as_path()));
+                assert!(pane.control.local);
+                assert!(!h.app.windows.view(WIN2).unwrap().control_bar);
+            }
+            _ => unreachable!(),
+        },
+    );
 }

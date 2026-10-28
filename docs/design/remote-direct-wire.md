@@ -137,6 +137,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 - 需要控制权：`lease` 必须是本连接当前有效的实例租约，否则 `error`，code `not_controlling`。客户端在只读时先 `acquire`，拿到 lease 再发。
 - `folder` 必须是当前 catalog 里列出的 key，否则 `error`，code `unknown_folder`。Host 只按自己的清单映射到路径，客户端给不出路径。目录已不存在时也是 `unknown_folder`。
 - `window` 为 null 时用最近成为 key window 的终端窗口（`window_index` 为 0）；给了但不存在时 `error`，code `unknown_window`；没有任何终端窗口时新开一个窗口。
+- 没有终端窗口时，等新窗口开好才回复；那时本连接已经不控制实例（Mac 收回了控制、租约过期）的话不开这个 tab，回 `error`，code `not_controlling`，窗口照 Mac 上的 New Window 开。
 - 新 tab 加在窗口 tab 列表末尾并成为该窗口的当前 tab，shell 按用户配置启动，工作目录是该文件夹。不把 Kelp 切到前台、不改变 key window。新 pane 和其他 pane 一样归当前控制者所有。
 - 成功响应 `{"type":"tab_opened","id":N,"tab":T,"terminal":P}`；新 tab 随下一次 catalog 推送出现，客户端可以先 `watch` P。
 

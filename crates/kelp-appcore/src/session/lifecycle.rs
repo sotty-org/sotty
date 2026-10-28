@@ -468,10 +468,7 @@ impl Session {
                 self.move_tab(tab, win, 0);
             }
             Some(Seed::Cwd(cwd)) => self.open_tab_in(win, None, cwd),
-            Some(Seed::Remote(seed)) => {
-                let opened = self.open_tab_placed(win, TabPlace::End, Some(seed.cwd.clone()));
-                self.remote_seed_opened(seed, opened);
-            }
+            Some(Seed::Remote(seed)) => self.fill_remote_window(win, seed),
             Some(Seed::Tab { tab, .. }) => {
                 debug!("{tab:?} left its window before the new one opened; opening a new tab");
                 self.open_tab_in(win, None, None);

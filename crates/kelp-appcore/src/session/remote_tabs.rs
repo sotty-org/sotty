@@ -74,6 +74,7 @@ impl Session {
                 cwd: dir,
                 peer: peer.id,
                 instance: self.direct.instance,
+                lease,
                 request: id,
                 slot,
             };
@@ -143,10 +144,43 @@ impl Session {
             && self.holds_instance(peer.connection, remote::Lease(lease), now)
     }
 
-    /// [`Seed::Remote`] 有了结果：`opened` 是新窗口里开出来的 tab，没开成是 None。连接还在、
-    /// 还是同一轮共享时回复手机。
-    pub(super) fn remote_seed_opened(&mut self, mut seed: RemoteSeed, opened: Option<TabId>) {
+    /// [`Seed::Remote`] 的窗口第一次定下网格：发请求的连接现在还凭请求带的租约控制着实例时，在
+    /// 手机要的文件夹里开 tab，回复 tab_opened；等窗口的时候 Mac 收回了控制（或者租约过期、
+    /// 连接断了）就不开，回复 not_controlling，窗口照普通的 New Window 开 tab。
+    pub(super) fn fill_remote_window(&mut self, win: WindowId, seed: RemoteSeed) {
+        if self.remote_seed_controls(&seed) {
+            // 连接这时在连接表里：新 pane 继承控制时照常登记撤销。
+            let opened = self.open_tab_placed(win, TabPlace::End, Some(seed.cwd.clone()));
+            self.remote_seed_opened(seed, opened);
+        } else {
+            let response = tab_error(seed.request, "not_controlling");
+            self.remote_seed_reply(seed, response);
+            self.open_tab_in(win, None, None);
+        }
+    }
+
+    /// 发 `seed` 的连接还在这一轮共享里，凭 seed 的租约控制着整个实例。
+    fn remote_seed_controls(&mut self, seed: &RemoteSeed) -> bool {
+        if seed.instance != self.direct.instance {
+            return false;
+        }
+        let Some(peer) = self.direct.peers.get(&seed.peer) else {
+            return false;
+        };
+        let connection = peer.connection;
+        peer.lease.is_some_and(|l| l.0 == seed.lease)
+            && self.holds_instance(connection, remote::Lease(seed.lease), Instant::now())
+    }
+
+    /// [`Seed::Remote`] 有了结果：`opened` 是新窗口里开出来的 tab，没开成是 None。
+    pub(super) fn remote_seed_opened(&mut self, seed: RemoteSeed, opened: Option<TabId>) {
         let response = opened_response(self, seed.request, opened);
+        self.remote_seed_reply(seed, response);
+    }
+
+    /// 连接还在、还是同一轮共享时把回复交给手机，在途名额跟着回复写出去才让出；不回复时名额随
+    /// seed 丢掉。
+    fn remote_seed_reply(&mut self, mut seed: RemoteSeed, response: Response) {
         if seed.instance != self.direct.instance {
             return;
         }
