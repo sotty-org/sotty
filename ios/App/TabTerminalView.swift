@@ -55,7 +55,7 @@ struct TabTerminalView: View {
                             session.cancelComposition(); keyboardVisible = false
                             model.tabActions.askToClose(tab)
                         } label: { Label("Close Tab", systemImage: "xmark") }
-                        .disabled(backend.tabRequest.isBusy)
+                        .disabled(model.tabActions.isBusy)
                     } label: { Image(systemName: "ellipsis.circle") }
                     .accessibilityLabel("More")
                 }

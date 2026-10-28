@@ -24,7 +24,7 @@ struct TabsView: View {
                     if actions.showsNewTab {
                         Button { model.showNewTab = true } label: { Image(systemName: "plus") }
                             .accessibilityLabel("New Tab")
-                            .disabled(backend.tabRequest.isBusy)
+                            .disabled(actions.isBusy)
                     }
                 }
             }
@@ -35,7 +35,7 @@ struct TabsView: View {
         // On the stack, so the tab screen's Close Tab uses the same confirmation.
         .alert(actions.closePrompt?.heading ?? "", isPresented: Binding(get: { actions.closePrompt != nil }, set: { if !$0 { actions.cancelClose() } }),
                presenting: actions.closePrompt) { prompt in
-            Button(CloseTabPrompt.confirm, role: .destructive) { actions.confirmClose(prompt) }
+            Button(actions.closeTitle, role: .destructive) { actions.confirmClose(prompt) }
             Button("Cancel", role: .cancel) { actions.cancelClose() }
         } message: { _ in
             Text(CloseTabPrompt.message)
@@ -81,6 +81,7 @@ struct TabsView: View {
                             // Not the destructive role: that animates the row away before the user confirms.
                             Button { actions.askToClose(tab) } label: { Label("Close", systemImage: "xmark") }
                                 .tint(Theme.red)
+                                .disabled(actions.isBusy)
                         }
                     }
                 }
@@ -99,7 +100,7 @@ struct TabsView: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(Theme.text2)
-                .disabled(backend.tabRequest.isBusy)
+                .disabled(actions.isBusy)
                 .accessibilityLabel("New Tab in \(folder.title)")
             }
         }

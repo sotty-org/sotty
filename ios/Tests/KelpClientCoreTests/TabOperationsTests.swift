@@ -587,6 +587,34 @@ final class TabActionsTests: XCTestCase {
         XCTAssertTrue(actions.showsClose)
     }
 
+    @MainActor func testTheCloseButtonSaysItTakesControlWhenViewOnly() {
+        let (backend, wire) = connected()
+        defer { backend.disconnect() }
+        let actions = TabActions(backend: backend)
+        XCTAssertEqual(actions.closeTitle, "Take Control and Close")
+        backend.acquire(); backend.handle(.control(id: wire.last("acquire")!.id, lease: 9))
+        XCTAssertEqual(actions.closeTitle, "Close Tab")
+    }
+
+    /// While an operation is under way the entries are disabled; a close confirmed anyway (its
+    /// prompt was already open) says why nothing happened.
+    @MainActor func testACloseConfirmedWhileBusySaysWhy() {
+        let (backend, wire) = connected()
+        defer { backend.disconnect() }
+        let actions = TabActions(backend: backend)
+        XCTAssertFalse(actions.isBusy)
+        actions.askToClose(backend.tab(2)!)
+        backend.openTab(folder: "home", window: nil)
+        XCTAssertTrue(actions.isBusy)
+        actions.confirmClose(actions.closePrompt!)
+        XCTAssertEqual(backend.error, TabOperationMessage.inProgress)
+        XCTAssertEqual(wire.count("acquire"), 1)
+        XCTAssertEqual(wire.count("close_tab"), 0)
+        XCTAssertEqual(backend.tabRequest, .acquiring(.open(folder: "home", window: nil)), "the first operation goes on")
+        backend.handle(.control(id: wire.last("acquire")!.id, lease: 9))
+        XCTAssertNil(backend.error, "cleared when the first operation is sent")
+    }
+
     @MainActor func testOpenTitleWhileControlling() {
         let (backend, wire) = connected()
         defer { backend.disconnect() }

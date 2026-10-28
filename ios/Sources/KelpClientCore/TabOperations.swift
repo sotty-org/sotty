@@ -88,6 +88,7 @@ public enum TabOperationMessage {
     public static let busy = "Your Mac is busy. Try again in a moment."
     public static let openFailed = "Your Mac couldn't open the tab."
     public static let closeFailed = "Your Mac couldn't close the tab."
+    public static let inProgress = "Another tab is still opening or closing. Try again in a moment."
 }
 
 /// The confirmation shown before a tab is closed on the Mac.
@@ -98,7 +99,6 @@ public struct CloseTabPrompt: Equatable, Identifiable {
     public init(tab: TabSummary) { self.tab = tab.tab; self.title = tab.title.isEmpty ? "Terminal" : tab.title }
     public var heading: String { "Close \u{201C}\(title)\u{201D}?" }
     public static let message = "Any process running in this tab is ended on your Mac."
-    public static let confirm = "Close Tab"
 }
 
 /// What the tab list and tab screen offer for opening and closing tabs, and the one way they
@@ -128,6 +128,10 @@ public struct CloseTabPrompt: Equatable, Identifiable {
     }
     public func defaultFolder(lastTab: UInt64?) -> HostFolder? { TabLayout.defaultFolder(in: backend.catalog, lastTab: lastTab) }
     public var openTitle: String { backend.isControlling ? "Open" : "Take Control and Open" }
+    /// The close confirmation's button: a view-only phone takes control to close.
+    public var closeTitle: String { backend.isControlling ? "Close Tab" : "Take Control and Close" }
+    /// An operation is under way; New Tab, the folder +, swipe to close and Close Tab are disabled.
+    public var isBusy: Bool { backend.tabRequest.isBusy }
 
     public func open(_ folder: HostFolder, window: UInt64?) {
         guard showsNewTab else { return }

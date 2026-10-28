@@ -12,7 +12,7 @@ struct NewTabSheet: View {
     private var folder: HostFolder? {
         actions.folders.first { $0.key == folderKey } ?? actions.defaultFolder(lastTab: model.lastViewedTab)
     }
-    private var busy: Bool { backend.tabRequest.isBusy }
+    private var busy: Bool { actions.isBusy }
 
     var body: some View {
         NavigationStack {

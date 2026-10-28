@@ -288,12 +288,17 @@ extension TerminalBackend {
     // MARK: Opening and closing tabs
 
     public func openTab(folder: String, window: UInt64?) {
-        guard isConnected, tabRequest == .idle, catalog.folders?.contains(where: { $0.key == folder }) == true else { return }
+        guard isConnected, catalog.folders?.contains(where: { $0.key == folder }) == true, notBusy() else { return }
         startTabRequest(.open(folder: folder, window: window))
     }
     public func closeTab(_ tab: UInt64) {
-        guard isConnected, tabRequest == .idle, catalog.folders != nil, terminals.contains(where: { $0.tab == tab }) else { return }
+        guard isConnected, catalog.folders != nil, terminals.contains(where: { $0.tab == tab }), notBusy() else { return }
         startTabRequest(.close(tab: tab))
+    }
+    /// One operation at a time; a second one is refused with a message rather than dropped silently.
+    private func notBusy() -> Bool {
+        guard tabRequest == .idle else { error = TabOperationMessage.inProgress; return false }
+        return true
     }
     public func tabListVisible(_ visible: Bool) {
         listVisible = visible
