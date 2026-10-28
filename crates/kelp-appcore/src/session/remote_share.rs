@@ -573,9 +573,11 @@ impl Session {
         let devices: Vec<_> = devices
             .into_iter()
             .map(|p| {
+                // 按现在谁拿着控制权算，和清单里的 mine 一样：Mac 上收回、租约过期以后手机的
+                // `lease` 还留着（只有 Release 清它），不能用它。
                 serde_json::json!({
                     "name": crate::sanitize::clean(&p.device, 64),
-                    "control": p.lease.is_some(),
+                    "control": self.instance_catalog_control(p.connection).mine,
                 })
             })
             .collect();

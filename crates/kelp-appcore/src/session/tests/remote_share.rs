@@ -1040,3 +1040,46 @@ fn a_connected_phone_lights_the_icon_and_names_itself() {
     assert!(tick_frames(app).contains(&WIN), "disconnected");
     app.stop_remote_direct();
 }
+
+/// 面板的 devices[].control 跟着控制权走：手机拿到控制权时是 true，Mac 上收回控制权以后是
+/// false（手机还连着、没有发 Release）。
+#[test]
+fn the_panel_shows_control_only_while_the_phone_holds_it() {
+    let mut app = host_in_memory();
+    open(&mut app);
+    let pair = pairing(&select(&mut app, "lan"));
+    let terminal = super::remote::add_terminal(&mut app);
+    let id = terminal.get();
+    let (lease_tx, lease_rx) = mpsc::channel();
+    let (quit_tx, quit_rx) = mpsc::channel::<()>();
+    let phone = std::thread::spawn(move || {
+        let mut c = PinnedClient::connect(&pair, "Phone").unwrap();
+        c.send(&Request::Watch {
+            id: 2,
+            terminal: id,
+            rows: 24,
+        })
+        .unwrap();
+        assert!(matches!(response(&mut c, 2), Response::Watching { .. }));
+        c.send(&Request::Acquire { id: 3 }).unwrap();
+        assert!(matches!(response(&mut c, 3), Response::Control { .. }));
+        lease_tx.send(()).unwrap();
+        quit_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lease_rx.try_recv().is_err() {
+        app.process_main_queue();
+        app.tick(Instant::now());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let view = event(&mut app, r#"{"action":"refresh"}"#);
+    assert_eq!(view["devices"][0]["control"], true, "{}", view["devices"]);
+    app.take_local_control(terminal).unwrap();
+    let view = event(&mut app, r#"{"action":"refresh"}"#);
+    assert_eq!(view["devices"][0]["control"], false, "{}", view["devices"]);
+    quit_tx.send(()).unwrap();
+    phone.join().unwrap();
+    wait_disconnected(&mut app);
+    app.stop_remote_direct();
+}
