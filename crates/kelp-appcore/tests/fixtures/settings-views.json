@@ -43,7 +43,8 @@
       "back": "Back",
       "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": null,
     "pages": [
@@ -626,7 +627,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "increase_font_size",
           "title": "Increase Font Size"
         },
@@ -638,7 +639,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "decrease_font_size",
           "title": "Decrease Font Size"
         },
@@ -650,7 +651,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "reset_font_size",
           "title": "Reset Font Size"
         },
@@ -662,9 +663,9 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_full_screen",
-          "title": "Toggle Full Screen"
+          "title": "Enter or Exit Full Screen"
         },
         {
           "bindings": [
@@ -674,30 +675,30 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_sidebar",
-          "title": "Toggle Sidebar"
+          "title": "Show or Hide Sidebar"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_none",
-          "title": "None"
+          "title": "Don't Group Tabs"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_status",
-          "title": "By Status"
+          "title": "Group Tabs by Status"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_folder",
-          "title": "By Project"
+          "title": "Group Tabs by Project"
         },
         {
           "bindings": [
@@ -1069,7 +1070,8 @@
       "back": "Back",
       "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": "Kelp can't set font.size to 900.",
     "pages": [
@@ -1668,7 +1670,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "increase_font_size",
           "title": "Increase Font Size"
         },
@@ -1680,7 +1682,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "decrease_font_size",
           "title": "Decrease Font Size"
         },
@@ -1692,7 +1694,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "reset_font_size",
           "title": "Reset Font Size"
         },
@@ -1704,9 +1706,9 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_full_screen",
-          "title": "Toggle Full Screen"
+          "title": "Enter or Exit Full Screen"
         },
         {
           "bindings": [
@@ -1716,30 +1718,30 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_sidebar",
-          "title": "Toggle Sidebar"
+          "title": "Show or Hide Sidebar"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_none",
-          "title": "None"
+          "title": "Don't Group Tabs"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_status",
-          "title": "By Status"
+          "title": "Group Tabs by Status"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_folder",
-          "title": "By Project"
+          "title": "Group Tabs by Project"
         },
         {
           "bindings": [
@@ -2120,7 +2122,8 @@
       "back": "Back",
       "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": null,
     "pages": [
@@ -2703,7 +2706,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "increase_font_size",
           "title": "Increase Font Size"
         },
@@ -2715,7 +2718,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "decrease_font_size",
           "title": "Decrease Font Size"
         },
@@ -2727,7 +2730,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "reset_font_size",
           "title": "Reset Font Size"
         },
@@ -2739,9 +2742,9 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_full_screen",
-          "title": "Toggle Full Screen"
+          "title": "Enter or Exit Full Screen"
         },
         {
           "bindings": [
@@ -2751,30 +2754,30 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_sidebar",
-          "title": "Toggle Sidebar"
+          "title": "Show or Hide Sidebar"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_none",
-          "title": "None"
+          "title": "Don't Group Tabs"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_status",
-          "title": "By Status"
+          "title": "Group Tabs by Status"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_folder",
-          "title": "By Project"
+          "title": "Group Tabs by Project"
         },
         {
           "bindings": [
@@ -3146,7 +3149,8 @@
       "back": "Back",
       "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": null,
     "pages": [
@@ -3729,7 +3733,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "increase_font_size",
           "title": "Increase Font Size"
         },
@@ -3741,7 +3745,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "decrease_font_size",
           "title": "Decrease Font Size"
         },
@@ -3753,7 +3757,7 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "reset_font_size",
           "title": "Reset Font Size"
         },
@@ -3765,9 +3769,9 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_full_screen",
-          "title": "Toggle Full Screen"
+          "title": "Enter or Exit Full Screen"
         },
         {
           "bindings": [
@@ -3777,30 +3781,30 @@
             }
           ],
           "customized": false,
-          "group": "Application",
+          "group": "View",
           "id": "toggle_sidebar",
-          "title": "Toggle Sidebar"
+          "title": "Show or Hide Sidebar"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_none",
-          "title": "None"
+          "title": "Don't Group Tabs"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_status",
-          "title": "By Status"
+          "title": "Group Tabs by Status"
         },
         {
           "bindings": [],
           "customized": false,
-          "group": "Application",
+          "group": "Windows & Tabs",
           "id": "group_tabs_by_folder",
-          "title": "By Project"
+          "title": "Group Tabs by Project"
         },
         {
           "bindings": [

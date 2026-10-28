@@ -180,8 +180,11 @@ impl SettingsWindow {
             "import": self.import.view(),
             "shortcuts": self.shortcuts_view(snapshot, revision),
             // Settings 窗口自己弹的提示框（Swift 外壳在 Settings 窗口上弹打不开编辑器的提示）；
-            // back、forward 是工具栏上前进后退按钮的无障碍名字。
-            "labels": { "open_failed": OPEN_FAILED_TITLE, "ok": "OK", "back": "Back", "forward": "Forward" },
+            // back、forward 是工具栏上前进后退按钮的无障碍名字，search 是侧栏搜索框的占位符。
+            "labels": {
+                "open_failed": OPEN_FAILED_TITLE, "ok": "OK", "back": "Back", "forward": "Forward",
+                "search": "Search",
+            },
         })
     }
 

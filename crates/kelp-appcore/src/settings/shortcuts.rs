@@ -6,9 +6,10 @@ use kelp_import::edit;
 use serde_json::{Value, json};
 
 use super::{SettingsWindow, backup};
-use crate::commands::{Action, COMMANDS};
+use crate::commands::{Action, COMMANDS, Command};
 use crate::config;
 use crate::config_write::{self, SaveError};
+use crate::groups::GroupBy;
 use crate::shortcuts::{Edit, ProblemKind, Snapshot, Stroke};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -42,7 +43,7 @@ impl SettingsWindow {
         let rows: Vec<_> = COMMANDS.iter().filter(|c| !matches!(c.action, Action::TextEdit(_))).map(|command| {
             json!({
                 "id": command.id,
-                "title": match command.action { Action::Quit => "Quit Kelp", Action::Restart => "Restart Kelp", _ => command.title },
+                "title": list_title(command),
                 "group": group(command.action),
                 "bindings": snapshot.bindings(command.id).unwrap_or_default().iter().map(binding).collect::<Vec<_>>(),
                 "customized": snapshot.customized(command.id),
@@ -304,16 +305,36 @@ fn replacement_message(before: &Snapshot, after: &Snapshot, target: &str) -> Str
     lines.join("\n")
 }
 
+/// 快捷键列表（和侧栏搜索）里的标题。菜单里的标题有的要靠所在的菜单、子菜单才看得懂（Group Tabs
+/// 子菜单里的 "None"），有的随状态变（Show/Hide Sidebar）；列表里没有这些上下文，在这里写全。
+/// 菜单栏照旧用 [`Command::title`]。
+fn list_title(command: &Command) -> &'static str {
+    match command.action {
+        Action::Quit => "Quit Kelp",
+        Action::Restart => "Restart Kelp",
+        Action::GroupTabs(GroupBy::None) => "Don't Group Tabs",
+        Action::GroupTabs(GroupBy::Status) => "Group Tabs by Status",
+        Action::GroupTabs(GroupBy::Folder) => "Group Tabs by Project",
+        Action::ToggleSidebar => "Show or Hide Sidebar",
+        Action::ToggleFullScreen => "Enter or Exit Full Screen",
+        _ => command.title,
+    }
+}
+
 fn group(action: Action) -> &'static str {
     use Action::*;
     match action {
         NewWindow | NewTab | Close | CloseTab | SelectTab(_) | SelectLastTab | NextTab
-        | PrevTab => "Windows & Tabs",
+        | PrevTab | GroupTabs(_) => "Windows & Tabs",
         Split(_) | PrevPane | NextPane | FocusPane(_) | MoveDivider(_) | EqualizePanes
         | ZoomPane | MovePaneToNewTab => "Panes",
         Copy | Paste | SelectAll | Find | FindNext | FindPrevious | UseSelectionForFind
         | ClearToStart | TextEdit(_) => "Editing",
         ScrollPageUp | ScrollPageDown | ScrollToTop | ScrollToBottom => "Navigation",
+        // 和菜单栏的 View 菜单对应。
+        IncreaseFontSize | DecreaseFontSize | ResetFontSize | ToggleFullScreen | ToggleSidebar => {
+            "View"
+        }
         _ => "Application",
     }
 }
@@ -492,6 +513,43 @@ mod tests {
         let next = Snapshot::compile(checked.config.shortcuts, true).unwrap();
         assert!(!next.customized("new_tab"));
         assert!(next.bindings("split_right").unwrap().is_empty());
+    }
+
+    /// 列表里的标题脱离菜单也看得懂：Group Tabs 子菜单的三项写全、换到 Windows & Tabs；随状态变的
+    /// 两项写出两种结果；标题不重复。菜单栏的标题不变。
+    #[test]
+    fn list_titles_make_sense_outside_the_menu() {
+        let (_dir, window, snapshot) = setup("");
+        let view = window.shortcuts_view(&snapshot, 1);
+        let rows = view["commands"].as_array().unwrap();
+        let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+        for (id, title, group) in [
+            ("group_tabs_none", "Don't Group Tabs", "Windows & Tabs"),
+            (
+                "group_tabs_by_status",
+                "Group Tabs by Status",
+                "Windows & Tabs",
+            ),
+            (
+                "group_tabs_by_folder",
+                "Group Tabs by Project",
+                "Windows & Tabs",
+            ),
+            ("toggle_sidebar", "Show or Hide Sidebar", "View"),
+            ("toggle_full_screen", "Enter or Exit Full Screen", "View"),
+            ("increase_font_size", "Increase Font Size", "View"),
+            ("quit", "Quit Kelp", "Application"),
+        ] {
+            assert_eq!(row(id)["title"], title, "{id}");
+            assert_eq!(row(id)["group"], group, "{id}");
+        }
+        let mut titles: Vec<_> = rows.iter().map(|r| r["title"].as_str().unwrap()).collect();
+        titles.sort_unstable();
+        let count = titles.len();
+        titles.dedup();
+        assert_eq!(titles.len(), count, "duplicate list titles");
+        let menu = COMMANDS.iter().find(|c| c.id == "group_tabs_none").unwrap();
+        assert_eq!(menu.title, "None");
     }
 
     #[test]
