@@ -815,21 +815,62 @@ fn home_is_listed_once() {
     }
 }
 
+/// `$HOME` 带结尾斜杠：主目录是分组时，Home 的 key、路径和目录都用那个项目根，key 和
+/// tabs[].group.key 一样是 `folder:/Users/someone`；不是分组时路径和目录也不带斜杠。
+#[test]
+fn home_with_a_trailing_slash_keys_like_its_group() {
+    use crate::session::remote_direct::direct_folders;
+    let root: Arc<Path> = Arc::from(Path::new("/Users/someone"));
+    let kelp: Arc<Path> = Arc::from(Path::new("/p/kelp"));
+    for (roots, home_key) in [
+        (vec![root.clone(), kelp.clone()], "folder:/Users/someone"),
+        (vec![kelp.clone()], "home"),
+    ] {
+        let (folders, dirs) = direct_folders(&roots, Some(Path::new("/Users/someone/")));
+        assert_eq!(
+            listed(&folders).last().unwrap(),
+            &(home_key.into(), "Home".into(), "/Users/someone".into()),
+        );
+        // Path 按组成部分比，结尾的斜杠比不出来：比字符串。
+        assert_eq!(
+            dirs.last().unwrap().as_os_str(),
+            "/Users/someone",
+            "{home_key}"
+        );
+    }
+}
+
+/// 测试用的主目录：临时目录下的 home（没有 .git，项目根就是它自己）。`slash` 时 `$HOME` 带结尾
+/// 斜杠。
+fn fake_home(h: &mut Offscreen, base: &Path, slash: bool) -> PathBuf {
+    let home = base.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let mut raw = home.clone().into_os_string();
+    if slash {
+        raw.push("/");
+    }
+    h.app.test_home = Some(Some(raw.into()));
+    home
+}
+
 /// 主目录成了文件夹分组（key 是 `folder:<主目录>`）以后，new_tab 用这个 key 和 "home" 都开在
-/// 主目录里。主目录或者上面有 .git 的机器上主目录不会成为分组，跳过。
+/// 主目录里。
 #[test]
 fn both_home_keys_open_in_home() {
+    let (_tmp, base) = temp_base();
     let (mut h, first) = host("exec cat");
-    put_in(&mut h.app, first, &home());
-    let home_key = key(&home());
-    if !wait_folders(&mut h, &home_key) {
-        eprintln!("skipped: the home directory is inside a repository");
-        return;
-    }
+    let home = fake_home(&mut h, &base, false);
+    put_in(&mut h.app, first, &home);
+    wait_roots(&mut h.app, WIN, &[&home]);
+    let home_key = key(&home);
+    let wanted = home.clone();
     phone(
         &mut h,
         move |c, step| {
-            assert_eq!(catalog(c, 1).folders.last().unwrap().key, home_key);
+            assert_eq!(
+                listed(&catalog(c, 1).folders),
+                [(home_key.clone(), "Home".into(), home.display().to_string())]
+            );
             let lease = acquire(c, 2);
             for (id, folder) in [(3, home_key.as_str()), (4, "home")] {
                 assert_eq!(
@@ -840,30 +881,86 @@ fn both_home_keys_open_in_home() {
             }
             step("opened");
         },
-        |h, _| {
+        move |h, _| {
             let tabs = h.tabs(WIN);
             assert_eq!(tabs.len(), 3);
             for tab in &tabs[1..] {
                 let pane = h.app.panes.focused(*tab).unwrap();
-                assert_eq!(pane.launch_cwd.as_deref(), Some(home().as_path()));
+                assert_eq!(pane.launch_cwd.as_deref(), Some(wanted.as_path()));
             }
         },
     );
 }
 
-/// 等 WIN 按文件夹分组时出现 `home_key` 这一组。主目录里有 .git 或者上面有的话，项目根不是主
-/// 目录，返回 false。
-fn wait_folders(h: &mut Offscreen, home_key: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        h.app.process_main_queue();
-        let groups = h.app.folder_groups(WIN);
-        if let Some(group) = groups.iter().find(|g| matches!(g.key, GroupKey::Folder(_))) {
-            return matches!(&group.key, GroupKey::Folder(r) if key(r) == home_key);
-        }
-        assert!(Instant::now() < deadline, "the folder group did not arrive");
-        std::thread::sleep(Duration::from_millis(10));
+/// 手机按主目录是分组时的 catalog（key `folder:<主目录>`）发 new_tab，在途时 ~ 里的 tab 离开了
+/// 主目录、catalog 改推 "home"：这个 key 照样开在主目录里。`$HOME` 带结尾斜杠时也一样。
+#[test]
+fn a_home_group_key_still_opens_after_home_stops_being_a_group() {
+    for slash in [false, true] {
+        let (_tmp, base) = temp_base();
+        let repo = project(&base, "repo");
+        let (mut h, first) = host("exec cat");
+        let home = fake_home(&mut h, &base, slash);
+        put_in(&mut h.app, first, &home);
+        wait_roots(&mut h.app, WIN, &[&home]);
+        let home_key = key(&home);
+        let wanted = home.clone();
+        phone(
+            &mut h,
+            move |c, step| {
+                let last = catalog(c, 1).folders.pop().unwrap();
+                assert_eq!(last.key, home_key, "slash {slash}");
+                let lease = acquire(c, 2);
+                step("leave home");
+                pushed(c, |l| l.folders.last().is_some_and(|f| f.key == "home"));
+                assert_eq!(
+                    code(tab_request(c, &new_tab(3, lease, &home_key, Some(WIN.0)))),
+                    "tab_opened",
+                    "slash {slash}"
+                );
+                step("opened");
+            },
+            move |h, name| match name {
+                "leave home" => {
+                    put_in(&mut h.app, first, &repo);
+                    wait_roots(&mut h.app, WIN, &[&repo]);
+                }
+                "opened" => {
+                    let tabs = h.tabs(WIN);
+                    assert_eq!(tabs.len(), 2);
+                    let pane = h.app.panes.focused(tabs[1]).unwrap();
+                    assert_eq!(pane.launch_cwd.as_deref(), Some(wanted.as_path()));
+                }
+                _ => unreachable!(),
+            },
+        );
     }
+}
+
+/// 没有 `HOME` 时 folders 里没有 Home，"home" 不是能开 tab 的文件夹：回 unknown_folder，不开。
+#[test]
+fn without_home_the_home_key_is_unknown() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let (mut h, first) = host("exec cat");
+    h.app.test_home = Some(None);
+    put_in(&mut h.app, first, &repo);
+    wait_roots(&mut h.app, WIN, &[&repo]);
+    let folder = key(&repo);
+    phone(
+        &mut h,
+        move |c, step| {
+            let keys: Vec<String> = catalog(c, 1).folders.into_iter().map(|f| f.key).collect();
+            assert_eq!(keys, [folder]);
+            let lease = acquire(c, 2);
+            assert_eq!(
+                code(tab_request(c, &new_tab(3, lease, "home", Some(WIN.0)))),
+                "unknown_folder"
+            );
+            step("check");
+        },
+        |h, _| assert_eq!(h.tabs(WIN).len(), 1),
+    );
 }
 
 /// 等新窗口的时候 Mac 收回了控制：窗口出来时不再在手机要的文件夹里开 tab，照普通的 New Window

@@ -126,7 +126,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 
 可以在里面新建 tab 的文件夹，按 Mac 侧栏文件夹分组的顺序，最后一项总是主目录，标题 Home；最多 32 项。不管侧栏当前按什么分组都照样给（从现有 tab 的项目根推出，规则与侧栏按文件夹分组相同）。项目根就是主目录的（在 ~ 里、上面没有 .git 的 tab）不另列一项，归到最后的主目录。每项：
 
-- `key`：不透明字符串。文件夹分组的 key 与 `tabs[].group.key` 相同。主目录的 key 是 `"home"`；若某个 tab 的文件夹分组就是主目录，则用该分组的 key（`folder:<主目录>`），使 `group.key` 总能匹配。`new_tab` 对主目录的两种 key 都接受
+- `key`：不透明字符串。文件夹分组的 key 与 `tabs[].group.key` 相同。主目录的 key 是 `"home"`；若某个 tab 的文件夹分组就是主目录，则用该分组的 key（`folder:<主目录>`），使 `group.key` 总能匹配。判断项目根是不是主目录时按路径比，`$HOME` 结尾的斜杠不算；主目录这一项的 key 和 `path` 都不带结尾斜杠（是分组时照该项目根的写法）。`new_tab` 对主目录的两种 key 都接受，不管当前 catalog 列的是哪一个：主目录成为或不再是分组时，按旧 catalog 发出的请求照样开在主目录
 - `title`：显示用名字，与侧栏分组标题相同；Home 是 `"Home"`
 - `path`：绝对路径，只用于显示
 
@@ -135,7 +135,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 `{"type":"new_tab","id":N,"lease":L,"folder":"<folders[].key>","window":<tabs[].window>|null}`
 
 - 需要控制权：`lease` 必须是本连接当前有效的实例租约，否则 `error`，code `not_controlling`。客户端在只读时先 `acquire`，拿到 lease 再发。
-- `folder` 必须是当前 catalog 里列出的 key，否则 `error`，code `unknown_folder`。Host 只按自己的清单映射到路径，客户端给不出路径。目录已不存在时也是 `unknown_folder`。
+- `folder` 必须是当前 catalog 里列出的 key（主目录的两种 key 都算，见上），否则 `error`，code `unknown_folder`；catalog 里没有主目录（Host 没有 `HOME`）时 `"home"` 也是 `unknown_folder`。Host 只按自己的清单映射到路径，客户端给不出路径。目录已不存在时也是 `unknown_folder`。
 - `window` 为 null 时用最近成为 key window 的终端窗口（`window_index` 为 0）；给了但不存在时 `error`，code `unknown_window`；没有任何终端窗口时新开一个窗口。
 - 没有终端窗口时，等新窗口开好才回复；那时本连接已经不控制实例（Mac 收回了控制、租约过期）的话不开这个 tab，回 `error`，code `not_controlling`，窗口照 Mac 上的 New Window 开。
 - 新 tab 加在窗口 tab 列表末尾并成为该窗口的当前 tab，shell 按用户配置启动，工作目录是该文件夹。不把 Kelp 切到前台、不改变 key window。新 pane 和其他 pane 一样归当前控制者所有。

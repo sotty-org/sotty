@@ -990,6 +990,10 @@ pub struct Session {
     /// 测试里 [`Session::spawn_pane`] 起的程序，不起用户的登录 shell（不读 rc、不写历史）。
     #[cfg(test)]
     test_shell: Option<(String, Vec<String>)>,
+    /// 测试里代替 `$HOME` 的主目录，`Some(None)` 是没有 `HOME`（[`Session::home_dir`]）。测试
+    /// 是多线程的，不改进程的环境变量。
+    #[cfg(test)]
+    test_home: Option<Option<PathBuf>>,
     /// 每个 tab 的 pane 树和所有 pane（[`Panes`]）。作用在 tab 上的操作落在它的焦点 pane 上。
     panes: Panes<Pane>,
     /// 按着的修饰键（前端推送，[`Session::set_modifiers`]），鼠标和滚轮用。
@@ -1306,6 +1310,8 @@ impl Session {
             restore_budget: crate::restore::MAX_RESTORED_PANES,
             #[cfg(test)]
             test_shell: None,
+            #[cfg(test)]
+            test_home: None,
             panes: Panes::default(),
             mods: kelp_core::Modifiers::empty(),
             system_appearance: Appearance::Dark,

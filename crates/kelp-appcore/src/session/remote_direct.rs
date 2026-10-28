@@ -366,7 +366,7 @@ impl Session {
             .as_ref()
             .map(|s| s.fonts().list())
             .unwrap_or_default();
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = self.home_dir();
         let (folders, folder_dirs) = direct_folders(&groups.folders, home.as_deref());
         Ok(Catalog {
             home: home.is_some(),
@@ -386,7 +386,7 @@ impl Session {
         now: Instant,
         groups: &DirectGroups,
     ) -> (Vec<wire::Tab>, Vec<(PaneId, [f64; 4])>) {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = self.home_dir();
         let mut tabs = Vec::new();
         let mut rects = Vec::new();
         let mut layout = Layout::default();
@@ -522,6 +522,14 @@ impl Session {
             }
         }
     }
+    /// 主目录（`$HOME`）。catalog 的 Home 和分组标题都按它；测试里换成 [`Session::test_home`]。
+    pub(super) fn home_dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(home) = &self.test_home {
+            return home.clone();
+        }
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
     pub(super) fn direct_deadline(&self) -> Option<Instant> {
         let receipts = self
             .direct
@@ -545,21 +553,31 @@ pub(super) struct DirectGroups {
 /// catalog 最多列几个文件夹，含最后的 Home。
 pub(super) const MAX_FOLDERS: usize = 32;
 
-/// 主目录不是哪个 tab 的文件夹分组时，`folders` 最后那项的 key。`new_tab` 一直认它
-/// （[`Catalog::home`]）：主目录成为分组、key 换了以后，按旧 catalog 发的请求也找得到。
+/// 主目录不是哪个 tab 的文件夹分组时，`folders` 最后那项的 key。`new_tab` 对主目录一直认它和
+/// `folder:<主目录>` 两种 key（[`Catalog::home`]、[`home_group_key`]）：主目录成为或者不再是分组、
+/// key 换了以后，按旧 catalog 发的请求也找得到。
 pub(super) const HOME_KEY: &str = "home";
+
+/// 主目录 `home` 成为文件夹分组时的 key（`folder:<主目录>`）。
+pub(super) fn home_group_key(home: &std::path::Path) -> String {
+    group_key(&GroupKey::Folder(Arc::from(home)))
+}
 
 /// catalog 的 `folders` 和对应的目录：项目根按 `roots` 的顺序，最多 [`MAX_FOLDERS`] - 1 个，
 /// key 与按文件夹分组时 `tabs[].group.key` 相同，标题按侧栏的规则（重名的往上加目录，这里在
 /// 所有窗口的项目根之间区分）；最后是主目录，标题 Home。没有 `HOME` 时不列。项目根就是主目录
 /// （在 ~ 里、上面没有 .git 的 tab）时不单列，最后那项的 key 换成这个分组的 key，`tabs[].group.key`
 /// 总能对上 `folders` 里的一项；否则 key 是 [`HOME_KEY`]。
+///
+/// 主目录按组成部分比（`$HOME` 结尾的斜杠不算）。是分组时 key、路径和目录都用那个项目根，不用
+/// `$HOME` 的原样写法；不是分组时去掉结尾的斜杠和中间的 `.`，[`home_group_key`] 才和它当分组时
+/// 一样。
 pub(super) fn direct_folders(
     roots: &[Arc<std::path::Path>],
     home: Option<&std::path::Path>,
 ) -> (Vec<wire::Folder>, Vec<Arc<std::path::Path>>) {
     let mut keys = HashSet::new();
-    let home_grouped = home.is_some_and(|home| roots.iter().any(|root| **root == *home));
+    let home_root = home.and_then(|home| roots.iter().find(|root| ***root == *home));
     let roots: Vec<Arc<std::path::Path>> = roots
         .iter()
         .filter(|root| Some(&***root) != home)
@@ -580,13 +598,15 @@ pub(super) fn direct_folders(
         .collect();
     let mut dirs = roots;
     if let Some(home) = home {
-        let home: Arc<std::path::Path> = Arc::from(home);
+        let (key, home) = match home_root {
+            Some(root) => (group_key(&GroupKey::Folder(root.clone())), root.clone()),
+            None => (
+                HOME_KEY.into(),
+                Arc::from(home.components().collect::<std::path::PathBuf>()),
+            ),
+        };
         folders.push(wire::Folder {
-            key: if home_grouped {
-                group_key(&GroupKey::Folder(home.clone()))
-            } else {
-                HOME_KEY.into()
-            },
+            key,
             title: "Home".into(),
             path: home.to_string_lossy().into_owned(),
         });
