@@ -203,6 +203,8 @@ func makeSettingsWindow(model: SettingsModel) -> NSWindow {
     window.toolbarStyle = .unified
     window.titleVisibility = .visible
     window.isReleasedWhenClosed = false
+    // 按内容建出来的窗口是最小尺寸（700×512）；第一次打开用建议的尺寸，以后由 autosave 记住的为准。
+    window.setContentSize(NSSize(width: 780, height: 580))
     window.center()
     return window
 }

@@ -16,9 +16,11 @@ struct SettingsView: View {
     var body: some View {
         NavigationSplitView {
             SettingsSidebar(model: model)
-                .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
-                // 和系统设置一样，侧栏不能收起。
+                // 和系统设置一样，工具栏上没有收起侧栏的按钮。要写在列宽前面：写在后面时列宽到不了
+                // 分栏，侧栏退回默认的 140 最小宽度，初始只有约 144pt（【实测】隐藏窗口里的
+                // NSSplitViewItem），底部的 Open Settings File… 被截断。
                 .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
         } detail: {
             SettingsDetailHost(page: model.page ?? "", content: AnyView(detail.background {
                 if let didLayoutPage {
@@ -194,7 +196,10 @@ struct SettingsSidebar: View {
                 ContentUnavailableView.search(text: model.query)
             }
         }
-        .searchable(text: $model.query, placement: .sidebar)
+        // 占位符用 Rust 给的英文；不给时系统按系统语言写 "搜索"。
+        .searchable(
+            text: $model.query, placement: .sidebar,
+            prompt: model.state.labels.search.map { Text(verbatim: $0) })
         .safeAreaInset(edge: .bottom) {
             Button(model.state.shortcuts?.label("open_file") ?? model.state.import.labels.openSettingsFile,
                 action: model.openSettingsFile)

@@ -520,7 +520,7 @@ final class SettingsShortcutsTests: XCTestCase {
       try shot("shortcuts-recording-invalid")
       model.cancelShortcut()
       model.shortcutNotice = ShortcutNotice(
-        command: "increase_font_size",
+        command: "open_settings",
         message: "The settings file changed after you started editing. Try again.")
       try finishLayout("shortcuts")
       try shot("shortcuts-error")

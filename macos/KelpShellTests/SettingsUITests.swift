@@ -273,6 +273,32 @@ final class SettingsUITests: XCTestCase {
         XCTAssertEqual(events, [], "search sent events")
     }
 
+    // MARK: 侧栏
+
+    /// 第一次打开：窗口是建议的 780×580，侧栏是列宽的建议值（不小于 170），不是分栏默认的约 144pt；
+    /// 搜索框的占位符来自 Rust。
+    func testSidebarStartsAtItsIdealWidth() throws {
+        let content = try XCTUnwrap(window.contentView)
+        for _ in 0..<10 {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
+            content.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(content.frame.size, NSSize(width: 780, height: 580))
+        func splitViews(_ view: NSView) -> [NSSplitView] {
+            if let split = view as? NSSplitView { return [split] }
+            return view.subviews.flatMap(splitViews)
+        }
+        let split = try XCTUnwrap(splitViews(try XCTUnwrap(content.superview)).first)
+        let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
+        XCTAssertGreaterThanOrEqual(sidebar.frame.width, 170, "\(split.arrangedSubviews.map(\.frame))")
+        XCTAssertEqual(model.state.labels.search, "Search")
+        // 只在 Group Tabs 子菜单里看得懂的标题，在列表和搜索结果里写全了。
+        model.query = "group tabs"
+        XCTAssertEqual(
+            model.results.map(\.title),
+            ["Don't Group Tabs", "Group Tabs by Status", "Group Tabs by Project"])
+    }
+
     // MARK: 后退、前进
 
     /// 点侧栏、点搜索结果都算一次访问；后退、前进按历史走，新的访问清掉前进的历史；同一页、
