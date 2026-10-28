@@ -184,7 +184,7 @@ pub enum ApplyError {
 
 ## 4. 窗口和交互
 
-- 窗口：标题 "Settings"（标题栏透明、不显示标题），可以改大小（最小 700×480）。左边是侧栏，列出 General、Appearance、Controls、Import 四页，上面有搜索框。前三页的内容、接口和测试见 `docs/research/settings-pages.md` §4.4，这一节只讲 Import 页。
+- 窗口：可以改大小（最小 700×480）。左边是侧栏，列出各页，上面有搜索框。2026-10-28 起窗口骨架改了（统一工具栏、页名在工具栏里、后退和前进、彩色图标），见 §4.2；这一条原来写的"标题栏透明、不显示标题"是旧样子。前三页的内容、接口和测试见 `docs/research/settings-pages.md` §4.4，这一节只讲 Import 页。
 - Import 页从上到下：
   1. 来源列表：每一行写来源名和它的文件路径（家目录缩写成 `~`；Ghostty 读好几个文件时写 "… and 2 more files"）。没探测到的来源灰着显示 "Not Found"，点了没反应；iTerm2 那一行带 "Choose File…" 按钮（NSOpenPanel，只能选 `.itermcolors`，挂在设置窗口上），选过的文件留在这一行，可以再选回来。打开窗口时选中第一个找到的来源。
   2. 预览，分三组，空的组不显示：
@@ -236,3 +236,17 @@ pub enum ApplyError {
      - Appearance 页 Cursor Style 下面的说明是 "Programs such as editors can still change it."（控制序列只写在配置模板的注释里）。
   10. Window 一节（dev/kelp-appearance-window、dev/kelp-appearance-followups）：
      - 默认（不透明）时 "Blur Background" 是灰的；把 "Background Opacity" 拖到 0.8，松手后 config.toml 写进 `background_opacity = 0.8`，终端背景变半透明，"Blur Background" 变成可点；打开它，桌面在背景后面变模糊；拖回 1，它又灰掉；在编辑器里把 config.toml 改成 `background_opacity = 0.999` 保存，切回设置窗口后它也是灰的（画出来就是不透明），改成 0.998 再切回来就可点。
+
+### 4.2 窗口骨架（2026-10-28，dev/settings-native）
+
+用户 2026-10-28 定的方向：页名和导航放进窗口工具栏，内容区只放设置项；侧栏用彩色图标区分各页。
+
+- **工具栏和标题**：窗口是统一工具栏（`toolbarStyle = .unified`，`fullSizeContentView`，侧栏通到顶上，红绿灯在侧栏里）。当前页的名字用 `navigationTitle` 放进工具栏，同时是窗口标题；内容里不再画大标题（General、Appearance、Controls、Shortcuts、Import 都去掉了）。工具栏上没有收起侧栏的按钮（`.toolbar(removing: .sidebarToggle)`）。`NSHostingController.sceneBridgingOptions = [.title, .toolbars]`，标题和工具栏才交给窗口。
+- **后退、前进**：工具栏左边两个按钮（chevron.left / chevron.right），名字（无障碍、tooltip）来自 Rust 整窗 `labels` 的 back、forward（旧状态里没有时为 nil）。历史在 `SettingsModel`：换到别的页（点侧栏、点搜索结果）算一次访问，上一页进后退的历史、前进的历史清掉；同一页、nil 不算；后退、前进自己换页不记。没有可去的方向时按钮灰掉。没有给它们配键盘快捷键：⌘[ ⌘] 会不会和现有绑定冲突没查，要配的话另定。
+- **页名和工具栏只能在根视图设**：每页在自己的 NSHostingView 里（页缓存 `SettingsPageContainer`），页里的 `.navigationTitle`、`.toolbar` 到不了窗口。所以 Shortcuts 页的筛选放在表单里，不放工具栏。
+- **侧栏图标**：彩色圆角方块（20×20，圆角 5）里的白色 SF Symbol，每页一个系统色：General gearshape.fill / 灰，Appearance circle.lefthalf.filled / 蓝，Controls computermouse.fill / 青，Shortcuts command / 靛蓝，Import square.and.arrow.down.fill / 绿。系统色在深浅色下自己换。
+- 侧栏的列表点空白处不会取消选中（选中的页一直有一个）。
+- **侧栏宽度**（2026-10-28 修）：`.toolbar(removing: .sidebarToggle)` 要写在 `.navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)` 前面。【实测】写在后面时列宽到不了分栏：隐藏窗口里侧栏的 NSSplitViewItem 是 min 140、宽约 144pt，和完全不写列宽一样，侧栏底部的 "Open Settings File…" 被截断；换过顺序后是 min 170 / max 260、宽 190。另外按内容建出来的窗口是最小尺寸 700×512，`makeSettingsWindow` 现在先设成建议的 780×580 再居中；以后打开由 autosave 记住的位置和大小为准。`SettingsUITests.testSidebarStartsAtItsIdealWidth` 检查这两点。真窗口里拖动分隔线、以及 autosave 恢复旧大小以后的侧栏宽度没验证，在手动验收清单里。
+- **侧栏搜索框的占位符**用整窗 `labels.search`（"Search"），经 `.searchable(text:placement:prompt:)` 传进去；不传时系统按系统语言写（中文系统上是"搜索"）。
+- 保留：侧栏搜索、底部 "Open Settings File…"、已访问页的缓存、问题/提示的红字（FormPage 只在有问题或提示时多出一节）。
+- 测试：`SettingsUITests.testBackAndForwardFollowTheVisitHistory`（历史、旧状态里没有 back/forward 也解得开）；`SettingsShortcutsTests.testWindowStatesLayOutInAHiddenWindow` 在不显示的真设置窗口里检查窗口标题跟着页变（"General"、"Appearance"）、窗口有工具栏，可选导出整窗截图（侧栏的行和搜索框在离屏截图里画不出来，见 shortcuts-editor.md）。真窗口里的样子在 shortcuts-editor.md 的手动验收清单里。

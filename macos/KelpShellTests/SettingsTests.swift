@@ -84,6 +84,162 @@ final class SettingsTests: XCTestCase {
         model.state.pages.flatMap(\.sections).flatMap(\.items).first { $0.key == key }?.value
     }
 
+    func testReopeningSettingsClearsShortcutDraftButRefreshPreservesIt() throws {
+        let runtime = try runtime()
+        runtime.settings.showsWindow = false
+        defer { runtime.shutdown() }
+        runtime.settings.open()
+        let model = try XCTUnwrap(runtime.settings.model)
+        let window = try XCTUnwrap(runtime.settings.window)
+        // 验证模型生命周期，不让 SwiftUI 根据候选挂起真实 sheet。
+        window.contentViewController = nil
+        let command = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "new_tab" })
+        model.editShortcut(command)
+        let draft = try XCTUnwrap(model.shortcutDraft)
+        model.shortcutRequest = "old-request"
+        model.shortcutConflict = ShortcutConflict(message: "old-conflict", canReplace: true)
+        model.shortcutNotice = ShortcutNotice(command: command.id, message: "old-notice")
+        model.refresh()
+        XCTAssertEqual(model.shortcutDraft, draft)
+        XCTAssertEqual(model.shortcutRequest, "old-request")
+
+        runtime.settings.open()
+        XCTAssertTrue(runtime.settings.model === model)
+        XCTAssertTrue(runtime.settings.window === window)
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertNil(model.shortcutRequest)
+        XCTAssertNil(model.shortcutNotice)
+        XCTAssertNil(model.shortcutConflict)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// 经真的 Rust：录到 ⌘D 直接保存，和 Split Right 冲突时弹提示框；Cancel 不写盘，Replace 才写。
+    /// 窗口没显示时（windowState 说没显示）不弹，当作取消。关窗口取消录制。
+    func testRecordedShortcutSavesAndConflictAsksThroughTheAlert() throws {
+        let runtime = try runtime()
+        runtime.settings.showsWindow = false
+        defer { runtime.shutdown() }
+        runtime.settings.open()
+        let settings = runtime.settings
+        let model = try XCTUnwrap(settings.model)
+        let window = try XCTUnwrap(settings.window)
+        window.contentViewController = nil
+        var alerts: [(title: String, text: String, buttons: [String])] = []
+        // 冲突提示框的按钮是 Cancel、Replace：第一个是 Cancel。
+        var answer = NSApplication.ModalResponse.alertFirstButtonReturn
+        settings.presentAlert = { alert, presentedOn, done in
+            XCTAssertTrue(presentedOn === window)
+            alerts.append((alert.messageText, alert.informativeText, alert.buttons.map(\.title)))
+            done(answer)
+        }
+        let cmdD = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0,
+            context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false,
+            keyCode: 2))
+        func newTab() throws -> ShortcutCommand {
+            try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "new_tab" })
+        }
+        func written() -> String? { try? String(contentsOf: configFile, encoding: .utf8) }
+        let before = written()
+
+        // 不显示：当作取消。
+        settings.windowState = { _ in (visible: false, hasSheet: false) }
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        model.recordShortcut(cmdD)
+        XCTAssertTrue(alerts.isEmpty)
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertEqual(written(), before)
+
+        // 显示着：弹提示框，Cancel 不写。
+        settings.windowState = { _ in (visible: true, hasSheet: false) }
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        model.recordShortcut(cmdD)
+        XCTAssertEqual(alerts.count, 1)
+        XCTAssertEqual(alerts.last?.title, "This shortcut is already in use.")
+        XCTAssertTrue(alerts.last?.text.contains("Split Right") == true, "\(alerts)")
+        XCTAssertEqual(alerts.last?.buttons, ["Cancel", "Replace"])
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertEqual(written(), before)
+
+        // Replace：写进配置，新的组合生效。
+        answer = .alertSecondButtonReturn
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        model.recordShortcut(cmdD)
+        XCTAssertEqual(alerts.count, 2)
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertNil(model.shortcutNotice)
+        XCTAssertEqual(try newTab().bindings.first?.value, "cmd+d")
+        XCTAssertTrue(written()?.contains("cmd+d") == true, "\(written() ?? "nil")")
+
+        // 录制中关窗口：取消，不写。
+        let after = written()
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        window.close()
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertEqual(written(), after)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// SHORTCUTS_CHANGED 只刷新已打开的 Settings，不新建窗口、不改变焦点或选中的页。
+    func testShortcutChangesRefreshWithoutOpeningOrFocusingSettings() throws {
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        var installed = 0
+        runtime.applyMenuShortcuts = { _ in installed += 1 }
+        var effect = kelp_effect_s()
+        effect.tag = KELP_EFFECT_SHORTCUTS_CHANGED.rawValue
+        XCTAssertTrue(runtime.handle(appEffect: effect))
+        XCTAssertEqual(installed, 1)
+        XCTAssertNil(runtime.settings.window)
+        XCTAssertNil(runtime.settings.model)
+
+        runtime.settings.open()
+        let window = try XCTUnwrap(runtime.settings.window)
+        let model = try XCTUnwrap(runtime.settings.model)
+        model.page = "controls"
+        model.query = "Copy"
+        let focus = window.firstResponder
+        try FileManager.default.createDirectory(at: configFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "[font]\nsize = 17\n".write(to: configFile, atomically: true, encoding: .utf8)
+        XCTAssertTrue(runtime.handle(appEffect: effect))
+        XCTAssertEqual(installed, 2)
+        XCTAssertEqual(value(model, "font.size"), .number(17))
+        XCTAssertEqual(model.page, "controls")
+        XCTAssertEqual(model.query, "Copy")
+        XCTAssertTrue(runtime.settings.window === window)
+        XCTAssertTrue(window.firstResponder === focus)
+        XCTAssertFalse(window.isVisible)
+
+        window.close()
+        XCTAssertFalse(runtime.settings.isOpen)
+        try "[font]\nsize = 19\n".write(to: configFile, atomically: true, encoding: .utf8)
+        XCTAssertTrue(runtime.handle(appEffect: effect))
+        XCTAssertFalse(runtime.settings.isOpen)
+        XCTAssertEqual(value(model, "font.size"), .number(17), "closed settings are not refreshed")
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// 备用 Command 组合直接由有效快照处理，不依赖菜单展示的第一个组合。
+    func testAlternateShortcutOpensSettingsThroughTheCore() throws {
+        try FileManager.default.createDirectory(at: configFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "[shortcuts]\nopen_settings = ['cmd+,', 'cmd+ctrl+o']\n".write(to: configFile, atomically: true, encoding: .utf8)
+        let runtime = try runtime()
+        defer { runtime.shutdown() }
+        let controller = try XCTUnwrap(runtime.openWindow(contentSize: NSSize(width: 480, height: 320)))
+        XCTAssertTrue(controller.window.makeFirstResponder(controller.view))
+        var interpreted = 0
+        controller.view.interpret = { _ in interpreted += 1 }
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .control], timestamp: 0,
+            windowNumber: controller.window.windowNumber, context: nil, characters: "o",
+            charactersIgnoringModifiers: "o", isARepeat: false, keyCode: 0x1F))
+        XCTAssertTrue(controller.view.performKeyEquivalent(with: event))
+        XCTAssertTrue(runtime.settings.isOpen)
+        XCTAssertEqual(interpreted, 0)
+        XCTAssertFalse(controller.window.isVisible)
+        XCTAssertFalse(try XCTUnwrap(runtime.settings.window).isVisible)
+    }
+
     /// "Open Settings File" 经 OPEN_TEXT_EDITOR 交给文本编辑器；编辑器打不开时，Rust 在终端窗口上
     /// 弹提示，正文是外壳给的原因。
     func testAFailedEditorShowsANotice() throws {
@@ -124,7 +280,7 @@ final class SettingsTests: XCTestCase {
         runtime.openTextEditor = { url, failed in failed("\(url.path): No application.") }
         var alerts: [(title: String, text: String, buttons: [String], window: NSWindow)] = []
         let settings = runtime.settings
-        settings.presentAlert = { alert, window in
+        settings.presentAlert = { alert, window, _ in
             alerts.append(
                 (alert.messageText, alert.informativeText, alert.buttons.map(\.title), window))
         }
@@ -199,7 +355,7 @@ final class SettingsTests: XCTestCase {
         runtime.openTextEditor = { url, _ in opened.append(url.path) }
         var alerts: [(title: String, text: String, window: NSWindow)] = []
         let settings = runtime.settings
-        settings.presentAlert = { alert, window in
+        settings.presentAlert = { alert, window, _ in
             alerts.append((alert.messageText, alert.informativeText, window))
         }
         runtime.perform(try settingsCommand(runtime), isRepeat: false)

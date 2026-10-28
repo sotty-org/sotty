@@ -121,14 +121,10 @@ impl Session {
         #[cfg(target_os = "macos")]
         if let Some(w) = self.windows.view(win) {
             let at = (pos.0 / w.scale, pos.1 / w.scale);
-            self.effects.push_window(
-                w.id,
-                WindowEffect::PopupMenu {
-                    items: items.to_vec(),
-                    at,
-                    facts,
-                },
-            );
+            let mut items = items.to_vec();
+            context_menu::apply_shortcuts(&mut items, &self.shortcuts);
+            self.effects
+                .push_window(w.id, WindowEffect::PopupMenu { items, at, facts });
             self.context_target = Some((win, target));
             // 菜单接管鼠标，正在进行的手势收不到松开了：现在就结束。
             self.end_mouse_gesture(win, self.active_pane_id(win));

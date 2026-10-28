@@ -40,8 +40,11 @@
       "status": null
     },
     "labels": {
+      "back": "Back",
+      "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": null,
     "pages": [
@@ -212,7 +215,7 @@
                 "kind": "number",
                 "max": 200.0,
                 "min": 4.0,
-                "note": "Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size.",
+                "note": "Use the View menu for temporary font size changes.",
                 "problem": null,
                 "step": 1.0,
                 "title": "Size",
@@ -325,270 +328,23 @@
           {
             "items": [
               {
-                "kind": "shortcut",
-                "title": "Settings…",
-                "value": "⌘,"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reload Configuration",
-                "value": "⇧⌘<"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Quit Kelp",
-                "value": "⌘Q"
+                "key": "keyboard.macos_text_editing",
+                "kind": "toggle",
+                "note": "Use standard macOS text editing shortcuts in the terminal.",
+                "problem": null,
+                "title": "macOS Text Editing",
+                "value": true
               }
             ],
-            "title": "Kelp"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "New Window",
-                "value": "⌘N"
-              },
-              {
-                "kind": "shortcut",
-                "title": "New Tab",
-                "value": "⌘T"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Right",
-                "value": "⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Down",
-                "value": "⇧⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Close",
-                "value": "⌘W"
-              }
-            ],
-            "title": "Shell"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Copy",
-                "value": "⌘C"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Paste",
-                "value": "⌘V"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select All",
-                "value": "⌘A"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find…",
-                "value": "⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Next",
-                "value": "⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Previous",
-                "value": "⇧⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Use Selection for Find",
-                "value": "⌘E"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Clear to Start",
-                "value": "⌘K"
-              }
-            ],
-            "title": "Edit"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Scroll Up One Page",
-                "value": "⇧⇞"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll Down One Page",
-                "value": "⇧⇟"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Top",
-                "value": "⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Bottom",
-                "value": "⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Increase Font Size",
-                "value": "⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Decrease Font Size",
-                "value": "⌘-"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reset Font Size",
-                "value": "⌘0"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Full Screen",
-                "value": "⌃⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Sidebar",
-                "value": "⌃⌘S"
-              }
-            ],
-            "title": "View"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Show Previous Tab",
-                "value": "⇧⌘{"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Show Next Tab",
-                "value": "⇧⌘}"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Previous Pane",
-                "value": "⌘["
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Next Pane",
-                "value": "⌘]"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Left",
-                "value": "⌥⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Right",
-                "value": "⌥⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Above",
-                "value": "⌥⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Below",
-                "value": "⌥⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Left",
-                "value": "⌃⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Right",
-                "value": "⌃⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Up",
-                "value": "⌃⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Down",
-                "value": "⌃⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Equalize Panes",
-                "value": "⌃⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Zoom Pane",
-                "value": "⇧⌘↩"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 1",
-                "value": "⌘1"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 2",
-                "value": "⌘2"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 3",
-                "value": "⌘3"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 4",
-                "value": "⌘4"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 5",
-                "value": "⌘5"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 6",
-                "value": "⌘6"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 7",
-                "value": "⌘7"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 8",
-                "value": "⌘8"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Last Tab",
-                "value": "⌘9"
-              }
-            ],
-            "title": "Window"
+            "title": "Keyboard"
           }
         ],
         "title": "Controls"
+      },
+      {
+        "id": "shortcuts",
+        "sections": [],
+        "title": "Shortcuts"
       },
       {
         "id": "import",
@@ -596,7 +352,679 @@
         "title": "Import"
       }
     ],
-    "problem": null
+    "problem": null,
+    "shortcuts": {
+      "commands": [
+        {
+          "bindings": [
+            {
+              "display": "⌘,",
+              "value": "cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "open_settings",
+          "title": "Settings…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘,",
+              "value": "shift+cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "reload_configuration",
+          "title": "Reload Configuration"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘N",
+              "value": "cmd+n"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_window",
+          "title": "New Window"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘T",
+              "value": "cmd+t"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_tab",
+          "title": "New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘D",
+              "value": "cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_right",
+          "title": "Split Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘D",
+              "value": "shift+cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_down",
+          "title": "Split Down"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_left",
+          "title": "Split Left"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_up",
+          "title": "Split Up"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_pane_to_new_tab",
+          "title": "Move Pane to New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘W",
+              "value": "cmd+w"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close",
+          "title": "Close"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close_tab",
+          "title": "Close Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘C",
+              "value": "cmd+c"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "copy",
+          "title": "Copy"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘V",
+              "value": "cmd+v"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "paste",
+          "title": "Paste"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘A",
+              "value": "cmd+a"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "select_all",
+          "title": "Select All"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘F",
+              "value": "cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find",
+          "title": "Find…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘G",
+              "value": "cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_next",
+          "title": "Find Next"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘G",
+              "value": "shift+cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_previous",
+          "title": "Find Previous"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘E",
+              "value": "cmd+e"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "use_selection_for_find",
+          "title": "Use Selection for Find"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘K",
+              "value": "cmd+k"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "clear_to_start",
+          "title": "Clear to Start"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇞",
+              "value": "shift+pageup"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_up",
+          "title": "Scroll Up One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇟",
+              "value": "shift+pagedown"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_down",
+          "title": "Scroll Down One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↑",
+              "value": "cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_top",
+          "title": "Scroll to Top"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↓",
+              "value": "cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_bottom",
+          "title": "Scroll to Bottom"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘=",
+              "value": "cmd+="
+            },
+            {
+              "display": "⌘+",
+              "value": "cmd+plus"
+            },
+            {
+              "display": "⇧⌘=",
+              "value": "shift+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "increase_font_size",
+          "title": "Increase Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘-",
+              "value": "cmd+-"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "decrease_font_size",
+          "title": "Decrease Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘0",
+              "value": "cmd+0"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "reset_font_size",
+          "title": "Reset Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘F",
+              "value": "ctrl+cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_full_screen",
+          "title": "Enter or Exit Full Screen"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘S",
+              "value": "ctrl+cmd+s"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_sidebar",
+          "title": "Show or Hide Sidebar"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_none",
+          "title": "Don't Group Tabs"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_status",
+          "title": "Group Tabs by Status"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_folder",
+          "title": "Group Tabs by Project"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘[",
+              "value": "shift+cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "previous_tab",
+          "title": "Show Previous Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘]",
+              "value": "shift+cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "next_tab",
+          "title": "Show Next Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘[",
+              "value": "cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "previous_pane",
+          "title": "Select Previous Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘]",
+              "value": "cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "next_pane",
+          "title": "Select Next Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘←",
+              "value": "alt+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_left",
+          "title": "Select Pane on the Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘→",
+              "value": "alt+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_right",
+          "title": "Select Pane on the Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↑",
+              "value": "alt+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_above",
+          "title": "Select Pane Above"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↓",
+              "value": "alt+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_below",
+          "title": "Select Pane Below"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘←",
+              "value": "ctrl+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_left",
+          "title": "Move Divider Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘→",
+              "value": "ctrl+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_right",
+          "title": "Move Divider Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↑",
+              "value": "ctrl+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_up",
+          "title": "Move Divider Up"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↓",
+              "value": "ctrl+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_down",
+          "title": "Move Divider Down"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘=",
+              "value": "ctrl+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "equalize_panes",
+          "title": "Equalize Panes"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘↩",
+              "value": "shift+cmd+enter"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "zoom_pane",
+          "title": "Zoom Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘1",
+              "value": "cmd+1"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_1",
+          "title": "Select Tab 1"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘2",
+              "value": "cmd+2"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_2",
+          "title": "Select Tab 2"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘3",
+              "value": "cmd+3"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_3",
+          "title": "Select Tab 3"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘4",
+              "value": "cmd+4"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_4",
+          "title": "Select Tab 4"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘5",
+              "value": "cmd+5"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_5",
+          "title": "Select Tab 5"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘6",
+              "value": "cmd+6"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_6",
+          "title": "Select Tab 6"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘7",
+              "value": "cmd+7"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_7",
+          "title": "Select Tab 7"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘8",
+              "value": "cmd+8"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_8",
+          "title": "Select Tab 8"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘9",
+              "value": "cmd+9"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_last_tab",
+          "title": "Select Last Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘Q",
+              "value": "cmd+q"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "quit",
+          "title": "Quit Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "restart",
+          "title": "Restart Kelp"
+        }
+      ],
+      "editable": true,
+      "labels": {
+        "add": "Add Shortcut",
+        "all": "All Shortcuts",
+        "cancel": "Cancel",
+        "change": "Change Shortcut",
+        "conflict_title": "This shortcut is already in use.",
+        "customized": "Customized",
+        "no_results": "No shortcuts found.",
+        "open_file": "Open Settings File…",
+        "record_hint": "Records a new shortcut.",
+        "record_prompt": "Press a key combination.",
+        "remove_one": "Remove {shortcut}",
+        "replace": "Replace",
+        "restore": "Restore Default",
+        "restore_all": "Restore All Defaults…",
+        "restore_all_confirm": "Restore All Defaults",
+        "restore_all_message": "This removes all custom shortcut assignments. Other settings are kept.",
+        "restore_all_title": "Restore All Shortcut Defaults",
+        "scope_note": "All shortcuts work in the focused terminal. Other windows use only the primary shortcut shown in the menu.",
+        "show": "Show",
+        "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Kelp conflicts can be detected.",
+        "unassigned": "Unassigned",
+        "unbind": "Remove All Shortcuts"
+      },
+      "problem": null,
+      "result": null,
+      "revision": 1
+    }
   },
   {
     "import": {
@@ -639,8 +1067,11 @@
       "status": null
     },
     "labels": {
+      "back": "Back",
+      "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": "Kelp can't set font.size to 900.",
     "pages": [
@@ -674,7 +1105,7 @@
               {
                 "kind": "text",
                 "title": "Sidebar",
-                "value": "Drag the edge of the sidebar to resize it. Press ⌃⌘S to hide or show it."
+                "value": "Drag the edge of the sidebar to resize it."
               }
             ],
             "title": "Tabs"
@@ -827,7 +1258,7 @@
                 "kind": "number",
                 "max": 200.0,
                 "min": 4.0,
-                "note": "Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size.",
+                "note": "Use the View menu for temporary font size changes.",
                 "problem": "font.size 900 is outside 4–200",
                 "step": 1.0,
                 "title": "Size",
@@ -940,270 +1371,23 @@
           {
             "items": [
               {
-                "kind": "shortcut",
-                "title": "Settings…",
-                "value": "⌘,"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reload Configuration",
-                "value": "⇧⌘<"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Quit Kelp",
-                "value": "⌘Q"
+                "key": "keyboard.macos_text_editing",
+                "kind": "toggle",
+                "note": "Use standard macOS text editing shortcuts in the terminal.",
+                "problem": null,
+                "title": "macOS Text Editing",
+                "value": true
               }
             ],
-            "title": "Kelp"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "New Window",
-                "value": "⌘N"
-              },
-              {
-                "kind": "shortcut",
-                "title": "New Tab",
-                "value": "⌘T"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Right",
-                "value": "⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Down",
-                "value": "⇧⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Close",
-                "value": "⌘W"
-              }
-            ],
-            "title": "Shell"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Copy",
-                "value": "⌘C"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Paste",
-                "value": "⌘V"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select All",
-                "value": "⌘A"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find…",
-                "value": "⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Next",
-                "value": "⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Previous",
-                "value": "⇧⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Use Selection for Find",
-                "value": "⌘E"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Clear to Start",
-                "value": "⌘K"
-              }
-            ],
-            "title": "Edit"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Scroll Up One Page",
-                "value": "⇧⇞"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll Down One Page",
-                "value": "⇧⇟"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Top",
-                "value": "⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Bottom",
-                "value": "⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Increase Font Size",
-                "value": "⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Decrease Font Size",
-                "value": "⌘-"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reset Font Size",
-                "value": "⌘0"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Full Screen",
-                "value": "⌃⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Sidebar",
-                "value": "⌃⌘S"
-              }
-            ],
-            "title": "View"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Show Previous Tab",
-                "value": "⇧⌘{"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Show Next Tab",
-                "value": "⇧⌘}"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Previous Pane",
-                "value": "⌘["
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Next Pane",
-                "value": "⌘]"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Left",
-                "value": "⌥⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Right",
-                "value": "⌥⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Above",
-                "value": "⌥⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Below",
-                "value": "⌥⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Left",
-                "value": "⌃⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Right",
-                "value": "⌃⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Up",
-                "value": "⌃⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Down",
-                "value": "⌃⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Equalize Panes",
-                "value": "⌃⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Zoom Pane",
-                "value": "⇧⌘↩"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 1",
-                "value": "⌘1"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 2",
-                "value": "⌘2"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 3",
-                "value": "⌘3"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 4",
-                "value": "⌘4"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 5",
-                "value": "⌘5"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 6",
-                "value": "⌘6"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 7",
-                "value": "⌘7"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 8",
-                "value": "⌘8"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Last Tab",
-                "value": "⌘9"
-              }
-            ],
-            "title": "Window"
+            "title": "Keyboard"
           }
         ],
         "title": "Controls"
+      },
+      {
+        "id": "shortcuts",
+        "sections": [],
+        "title": "Shortcuts"
       },
       {
         "id": "import",
@@ -1211,7 +1395,688 @@
         "title": "Import"
       }
     ],
-    "problem": null
+    "problem": null,
+    "shortcuts": {
+      "commands": [
+        {
+          "bindings": [
+            {
+              "display": "⌘,",
+              "value": "cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "open_settings",
+          "title": "Settings…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘,",
+              "value": "shift+cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "reload_configuration",
+          "title": "Reload Configuration"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘N",
+              "value": "cmd+n"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_window",
+          "title": "New Window"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘T",
+              "value": "cmd+t"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_tab",
+          "title": "New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘D",
+              "value": "cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_right",
+          "title": "Split Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘D",
+              "value": "shift+cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_down",
+          "title": "Split Down"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_left",
+          "title": "Split Left"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_up",
+          "title": "Split Up"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_pane_to_new_tab",
+          "title": "Move Pane to New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘W",
+              "value": "cmd+w"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close",
+          "title": "Close"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close_tab",
+          "title": "Close Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘C",
+              "value": "cmd+c"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "copy",
+          "title": "Copy"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘V",
+              "value": "cmd+v"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "paste",
+          "title": "Paste"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘A",
+              "value": "cmd+a"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "select_all",
+          "title": "Select All"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘F",
+              "value": "cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find",
+          "title": "Find…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘G",
+              "value": "cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_next",
+          "title": "Find Next"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘G",
+              "value": "shift+cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_previous",
+          "title": "Find Previous"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘E",
+              "value": "cmd+e"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "use_selection_for_find",
+          "title": "Use Selection for Find"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘K",
+              "value": "cmd+k"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "clear_to_start",
+          "title": "Clear to Start"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇞",
+              "value": "shift+pageup"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_up",
+          "title": "Scroll Up One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇟",
+              "value": "shift+pagedown"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_down",
+          "title": "Scroll Down One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↑",
+              "value": "cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_top",
+          "title": "Scroll to Top"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↓",
+              "value": "cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_bottom",
+          "title": "Scroll to Bottom"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘=",
+              "value": "cmd+="
+            },
+            {
+              "display": "⌘+",
+              "value": "cmd+plus"
+            },
+            {
+              "display": "⇧⌘=",
+              "value": "shift+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "increase_font_size",
+          "title": "Increase Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘-",
+              "value": "cmd+-"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "decrease_font_size",
+          "title": "Decrease Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘0",
+              "value": "cmd+0"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "reset_font_size",
+          "title": "Reset Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘F",
+              "value": "ctrl+cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_full_screen",
+          "title": "Enter or Exit Full Screen"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘S",
+              "value": "ctrl+cmd+s"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_sidebar",
+          "title": "Show or Hide Sidebar"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_none",
+          "title": "Don't Group Tabs"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_status",
+          "title": "Group Tabs by Status"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_folder",
+          "title": "Group Tabs by Project"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘[",
+              "value": "shift+cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "previous_tab",
+          "title": "Show Previous Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘]",
+              "value": "shift+cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "next_tab",
+          "title": "Show Next Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘[",
+              "value": "cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "previous_pane",
+          "title": "Select Previous Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘]",
+              "value": "cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "next_pane",
+          "title": "Select Next Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘←",
+              "value": "alt+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_left",
+          "title": "Select Pane on the Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘→",
+              "value": "alt+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_right",
+          "title": "Select Pane on the Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↑",
+              "value": "alt+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_above",
+          "title": "Select Pane Above"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↓",
+              "value": "alt+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_below",
+          "title": "Select Pane Below"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘←",
+              "value": "ctrl+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_left",
+          "title": "Move Divider Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘→",
+              "value": "ctrl+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_right",
+          "title": "Move Divider Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↑",
+              "value": "ctrl+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_up",
+          "title": "Move Divider Up"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↓",
+              "value": "ctrl+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_down",
+          "title": "Move Divider Down"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘=",
+              "value": "ctrl+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "equalize_panes",
+          "title": "Equalize Panes"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘↩",
+              "value": "shift+cmd+enter"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "zoom_pane",
+          "title": "Zoom Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘1",
+              "value": "cmd+1"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_1",
+          "title": "Select Tab 1"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘2",
+              "value": "cmd+2"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_2",
+          "title": "Select Tab 2"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘3",
+              "value": "cmd+3"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_3",
+          "title": "Select Tab 3"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘4",
+              "value": "cmd+4"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_4",
+          "title": "Select Tab 4"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘5",
+              "value": "cmd+5"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_5",
+          "title": "Select Tab 5"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘6",
+              "value": "cmd+6"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_6",
+          "title": "Select Tab 6"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘7",
+              "value": "cmd+7"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_7",
+          "title": "Select Tab 7"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘8",
+              "value": "cmd+8"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_8",
+          "title": "Select Tab 8"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘9",
+              "value": "cmd+9"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_last_tab",
+          "title": "Select Last Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘Q",
+              "value": "cmd+q"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "quit",
+          "title": "Quit Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "restart",
+          "title": "Restart Kelp"
+        }
+      ],
+      "editable": true,
+      "labels": {
+        "add": "Add Shortcut",
+        "all": "All Shortcuts",
+        "cancel": "Cancel",
+        "change": "Change Shortcut",
+        "conflict_title": "This shortcut is already in use.",
+        "customized": "Customized",
+        "no_results": "No shortcuts found.",
+        "open_file": "Open Settings File…",
+        "record_hint": "Records a new shortcut.",
+        "record_prompt": "Press a key combination.",
+        "remove_one": "Remove {shortcut}",
+        "replace": "Replace",
+        "restore": "Restore Default",
+        "restore_all": "Restore All Defaults…",
+        "restore_all_confirm": "Restore All Defaults",
+        "restore_all_message": "This removes all custom shortcut assignments. Other settings are kept.",
+        "restore_all_title": "Restore All Shortcut Defaults",
+        "scope_note": "All shortcuts work in the focused terminal. Other windows use only the primary shortcut shown in the menu.",
+        "show": "Show",
+        "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Kelp conflicts can be detected.",
+        "unassigned": "Unassigned",
+        "unbind": "Remove All Shortcuts"
+      },
+      "problem": null,
+      "result": {
+        "binding": {
+          "display": "⇧⌘T",
+          "value": "shift+cmd+t"
+        },
+        "can_replace": false,
+        "message": "",
+        "request_id": "fixture-record",
+        "status": "recorded"
+      },
+      "revision": 1
+    }
   },
   {
     "import": {
@@ -1254,8 +2119,11 @@
       "status": null
     },
     "labels": {
+      "back": "Back",
+      "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": null,
     "pages": [
@@ -1426,7 +2294,7 @@
                 "kind": "number",
                 "max": 200.0,
                 "min": 4.0,
-                "note": "Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size.",
+                "note": "Use the View menu for temporary font size changes.",
                 "problem": null,
                 "step": 1.0,
                 "title": "Size",
@@ -1539,270 +2407,23 @@
           {
             "items": [
               {
-                "kind": "shortcut",
-                "title": "Settings…",
-                "value": "⌘,"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reload Configuration",
-                "value": "⇧⌘<"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Quit Kelp",
-                "value": "⌘Q"
+                "key": "keyboard.macos_text_editing",
+                "kind": "toggle",
+                "note": "Use standard macOS text editing shortcuts in the terminal.",
+                "problem": null,
+                "title": "macOS Text Editing",
+                "value": true
               }
             ],
-            "title": "Kelp"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "New Window",
-                "value": "⌘N"
-              },
-              {
-                "kind": "shortcut",
-                "title": "New Tab",
-                "value": "⌘T"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Right",
-                "value": "⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Down",
-                "value": "⇧⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Close",
-                "value": "⌘W"
-              }
-            ],
-            "title": "Shell"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Copy",
-                "value": "⌘C"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Paste",
-                "value": "⌘V"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select All",
-                "value": "⌘A"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find…",
-                "value": "⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Next",
-                "value": "⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Previous",
-                "value": "⇧⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Use Selection for Find",
-                "value": "⌘E"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Clear to Start",
-                "value": "⌘K"
-              }
-            ],
-            "title": "Edit"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Scroll Up One Page",
-                "value": "⇧⇞"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll Down One Page",
-                "value": "⇧⇟"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Top",
-                "value": "⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Bottom",
-                "value": "⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Increase Font Size",
-                "value": "⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Decrease Font Size",
-                "value": "⌘-"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reset Font Size",
-                "value": "⌘0"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Full Screen",
-                "value": "⌃⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Sidebar",
-                "value": "⌃⌘S"
-              }
-            ],
-            "title": "View"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Show Previous Tab",
-                "value": "⇧⌘{"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Show Next Tab",
-                "value": "⇧⌘}"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Previous Pane",
-                "value": "⌘["
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Next Pane",
-                "value": "⌘]"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Left",
-                "value": "⌥⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Right",
-                "value": "⌥⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Above",
-                "value": "⌥⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Below",
-                "value": "⌥⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Left",
-                "value": "⌃⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Right",
-                "value": "⌃⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Up",
-                "value": "⌃⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Down",
-                "value": "⌃⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Equalize Panes",
-                "value": "⌃⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Zoom Pane",
-                "value": "⇧⌘↩"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 1",
-                "value": "⌘1"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 2",
-                "value": "⌘2"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 3",
-                "value": "⌘3"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 4",
-                "value": "⌘4"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 5",
-                "value": "⌘5"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 6",
-                "value": "⌘6"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 7",
-                "value": "⌘7"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 8",
-                "value": "⌘8"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Last Tab",
-                "value": "⌘9"
-              }
-            ],
-            "title": "Window"
+            "title": "Keyboard"
           }
         ],
         "title": "Controls"
+      },
+      {
+        "id": "shortcuts",
+        "sections": [],
+        "title": "Shortcuts"
       },
       {
         "id": "import",
@@ -1810,7 +2431,679 @@
         "title": "Import"
       }
     ],
-    "problem": "config.toml has a syntax error (TOML parse error at line 1, column 6). Fix it to change settings here."
+    "problem": "config.toml has a syntax error (TOML parse error at line 1, column 6). Fix it to change settings here.",
+    "shortcuts": {
+      "commands": [
+        {
+          "bindings": [
+            {
+              "display": "⌘,",
+              "value": "cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "open_settings",
+          "title": "Settings…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘,",
+              "value": "shift+cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "reload_configuration",
+          "title": "Reload Configuration"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘N",
+              "value": "cmd+n"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_window",
+          "title": "New Window"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘T",
+              "value": "cmd+t"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_tab",
+          "title": "New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘D",
+              "value": "cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_right",
+          "title": "Split Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘D",
+              "value": "shift+cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_down",
+          "title": "Split Down"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_left",
+          "title": "Split Left"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_up",
+          "title": "Split Up"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_pane_to_new_tab",
+          "title": "Move Pane to New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘W",
+              "value": "cmd+w"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close",
+          "title": "Close"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close_tab",
+          "title": "Close Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘C",
+              "value": "cmd+c"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "copy",
+          "title": "Copy"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘V",
+              "value": "cmd+v"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "paste",
+          "title": "Paste"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘A",
+              "value": "cmd+a"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "select_all",
+          "title": "Select All"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘F",
+              "value": "cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find",
+          "title": "Find…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘G",
+              "value": "cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_next",
+          "title": "Find Next"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘G",
+              "value": "shift+cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_previous",
+          "title": "Find Previous"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘E",
+              "value": "cmd+e"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "use_selection_for_find",
+          "title": "Use Selection for Find"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘K",
+              "value": "cmd+k"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "clear_to_start",
+          "title": "Clear to Start"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇞",
+              "value": "shift+pageup"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_up",
+          "title": "Scroll Up One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇟",
+              "value": "shift+pagedown"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_down",
+          "title": "Scroll Down One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↑",
+              "value": "cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_top",
+          "title": "Scroll to Top"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↓",
+              "value": "cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_bottom",
+          "title": "Scroll to Bottom"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘=",
+              "value": "cmd+="
+            },
+            {
+              "display": "⌘+",
+              "value": "cmd+plus"
+            },
+            {
+              "display": "⇧⌘=",
+              "value": "shift+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "increase_font_size",
+          "title": "Increase Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘-",
+              "value": "cmd+-"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "decrease_font_size",
+          "title": "Decrease Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘0",
+              "value": "cmd+0"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "reset_font_size",
+          "title": "Reset Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘F",
+              "value": "ctrl+cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_full_screen",
+          "title": "Enter or Exit Full Screen"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘S",
+              "value": "ctrl+cmd+s"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_sidebar",
+          "title": "Show or Hide Sidebar"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_none",
+          "title": "Don't Group Tabs"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_status",
+          "title": "Group Tabs by Status"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_folder",
+          "title": "Group Tabs by Project"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘[",
+              "value": "shift+cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "previous_tab",
+          "title": "Show Previous Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘]",
+              "value": "shift+cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "next_tab",
+          "title": "Show Next Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘[",
+              "value": "cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "previous_pane",
+          "title": "Select Previous Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘]",
+              "value": "cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "next_pane",
+          "title": "Select Next Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘←",
+              "value": "alt+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_left",
+          "title": "Select Pane on the Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘→",
+              "value": "alt+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_right",
+          "title": "Select Pane on the Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↑",
+              "value": "alt+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_above",
+          "title": "Select Pane Above"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↓",
+              "value": "alt+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_below",
+          "title": "Select Pane Below"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘←",
+              "value": "ctrl+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_left",
+          "title": "Move Divider Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘→",
+              "value": "ctrl+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_right",
+          "title": "Move Divider Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↑",
+              "value": "ctrl+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_up",
+          "title": "Move Divider Up"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↓",
+              "value": "ctrl+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_down",
+          "title": "Move Divider Down"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘=",
+              "value": "ctrl+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "equalize_panes",
+          "title": "Equalize Panes"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘↩",
+              "value": "shift+cmd+enter"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "zoom_pane",
+          "title": "Zoom Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘1",
+              "value": "cmd+1"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_1",
+          "title": "Select Tab 1"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘2",
+              "value": "cmd+2"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_2",
+          "title": "Select Tab 2"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘3",
+              "value": "cmd+3"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_3",
+          "title": "Select Tab 3"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘4",
+              "value": "cmd+4"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_4",
+          "title": "Select Tab 4"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘5",
+              "value": "cmd+5"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_5",
+          "title": "Select Tab 5"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘6",
+              "value": "cmd+6"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_6",
+          "title": "Select Tab 6"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘7",
+              "value": "cmd+7"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_7",
+          "title": "Select Tab 7"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘8",
+              "value": "cmd+8"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_8",
+          "title": "Select Tab 8"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘9",
+              "value": "cmd+9"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_last_tab",
+          "title": "Select Last Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘Q",
+              "value": "cmd+q"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "quit",
+          "title": "Quit Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "restart",
+          "title": "Restart Kelp"
+        }
+      ],
+      "editable": false,
+      "labels": {
+        "add": "Add Shortcut",
+        "all": "All Shortcuts",
+        "cancel": "Cancel",
+        "change": "Change Shortcut",
+        "conflict_title": "This shortcut is already in use.",
+        "customized": "Customized",
+        "no_results": "No shortcuts found.",
+        "open_file": "Open Settings File…",
+        "record_hint": "Records a new shortcut.",
+        "record_prompt": "Press a key combination.",
+        "remove_one": "Remove {shortcut}",
+        "replace": "Replace",
+        "restore": "Restore Default",
+        "restore_all": "Restore All Defaults…",
+        "restore_all_confirm": "Restore All Defaults",
+        "restore_all_message": "This removes all custom shortcut assignments. Other settings are kept.",
+        "restore_all_title": "Restore All Shortcut Defaults",
+        "scope_note": "All shortcuts work in the focused terminal. Other windows use only the primary shortcut shown in the menu.",
+        "show": "Show",
+        "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Kelp conflicts can be detected.",
+        "unassigned": "Unassigned",
+        "unbind": "Remove All Shortcuts"
+      },
+      "problem": "unclosed table, expected `]`",
+      "result": null,
+      "revision": 1
+    }
   },
   {
     "import": {
@@ -1853,8 +3146,11 @@
       "status": null
     },
     "labels": {
+      "back": "Back",
+      "forward": "Forward",
       "ok": "OK",
-      "open_failed": "Kelp couldn't open the settings file."
+      "open_failed": "Kelp couldn't open the settings file.",
+      "search": "Search"
     },
     "notice": null,
     "pages": [
@@ -2025,7 +3321,7 @@
                 "kind": "number",
                 "max": 200.0,
                 "min": 4.0,
-                "note": "Also: ⌘+ and ⌘− change the size for now. ⌘0 goes back to this size.",
+                "note": "Use the View menu for temporary font size changes.",
                 "problem": null,
                 "step": 1.0,
                 "title": "Size",
@@ -2138,270 +3434,23 @@
           {
             "items": [
               {
-                "kind": "shortcut",
-                "title": "Settings…",
-                "value": "⌘,"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reload Configuration",
-                "value": "⇧⌘<"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Quit Kelp",
-                "value": "⌘Q"
+                "key": "keyboard.macos_text_editing",
+                "kind": "toggle",
+                "note": "Use standard macOS text editing shortcuts in the terminal.",
+                "problem": null,
+                "title": "macOS Text Editing",
+                "value": true
               }
             ],
-            "title": "Kelp"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "New Window",
-                "value": "⌘N"
-              },
-              {
-                "kind": "shortcut",
-                "title": "New Tab",
-                "value": "⌘T"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Right",
-                "value": "⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Split Down",
-                "value": "⇧⌘D"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Close",
-                "value": "⌘W"
-              }
-            ],
-            "title": "Shell"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Copy",
-                "value": "⌘C"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Paste",
-                "value": "⌘V"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select All",
-                "value": "⌘A"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find…",
-                "value": "⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Next",
-                "value": "⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Find Previous",
-                "value": "⇧⌘G"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Use Selection for Find",
-                "value": "⌘E"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Clear to Start",
-                "value": "⌘K"
-              }
-            ],
-            "title": "Edit"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Scroll Up One Page",
-                "value": "⇧⇞"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll Down One Page",
-                "value": "⇧⇟"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Top",
-                "value": "⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Scroll to Bottom",
-                "value": "⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Increase Font Size",
-                "value": "⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Decrease Font Size",
-                "value": "⌘-"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Reset Font Size",
-                "value": "⌘0"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Full Screen",
-                "value": "⌃⌘F"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Toggle Sidebar",
-                "value": "⌃⌘S"
-              }
-            ],
-            "title": "View"
-          },
-          {
-            "items": [
-              {
-                "kind": "shortcut",
-                "title": "Show Previous Tab",
-                "value": "⇧⌘{"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Show Next Tab",
-                "value": "⇧⌘}"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Previous Pane",
-                "value": "⌘["
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Next Pane",
-                "value": "⌘]"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Left",
-                "value": "⌥⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane on the Right",
-                "value": "⌥⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Above",
-                "value": "⌥⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Pane Below",
-                "value": "⌥⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Left",
-                "value": "⌃⌘←"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Right",
-                "value": "⌃⌘→"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Up",
-                "value": "⌃⌘↑"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Move Divider Down",
-                "value": "⌃⌘↓"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Equalize Panes",
-                "value": "⌃⌘="
-              },
-              {
-                "kind": "shortcut",
-                "title": "Zoom Pane",
-                "value": "⇧⌘↩"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 1",
-                "value": "⌘1"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 2",
-                "value": "⌘2"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 3",
-                "value": "⌘3"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 4",
-                "value": "⌘4"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 5",
-                "value": "⌘5"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 6",
-                "value": "⌘6"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 7",
-                "value": "⌘7"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Tab 8",
-                "value": "⌘8"
-              },
-              {
-                "kind": "shortcut",
-                "title": "Select Last Tab",
-                "value": "⌘9"
-              }
-            ],
-            "title": "Window"
+            "title": "Keyboard"
           }
         ],
         "title": "Controls"
+      },
+      {
+        "id": "shortcuts",
+        "sections": [],
+        "title": "Shortcuts"
       },
       {
         "id": "import",
@@ -2409,6 +3458,678 @@
         "title": "Import"
       }
     ],
-    "problem": "Neither XDG_CONFIG_HOME nor HOME is set."
+    "problem": "Neither XDG_CONFIG_HOME nor HOME is set.",
+    "shortcuts": {
+      "commands": [
+        {
+          "bindings": [
+            {
+              "display": "⌘,",
+              "value": "cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "open_settings",
+          "title": "Settings…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘,",
+              "value": "shift+cmd+,"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "reload_configuration",
+          "title": "Reload Configuration"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘N",
+              "value": "cmd+n"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_window",
+          "title": "New Window"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘T",
+              "value": "cmd+t"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "new_tab",
+          "title": "New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘D",
+              "value": "cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_right",
+          "title": "Split Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘D",
+              "value": "shift+cmd+d"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_down",
+          "title": "Split Down"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_left",
+          "title": "Split Left"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "split_up",
+          "title": "Split Up"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_pane_to_new_tab",
+          "title": "Move Pane to New Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘W",
+              "value": "cmd+w"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close",
+          "title": "Close"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "close_tab",
+          "title": "Close Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘C",
+              "value": "cmd+c"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "copy",
+          "title": "Copy"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘V",
+              "value": "cmd+v"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "paste",
+          "title": "Paste"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘A",
+              "value": "cmd+a"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "select_all",
+          "title": "Select All"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘F",
+              "value": "cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find",
+          "title": "Find…"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘G",
+              "value": "cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_next",
+          "title": "Find Next"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘G",
+              "value": "shift+cmd+g"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "find_previous",
+          "title": "Find Previous"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘E",
+              "value": "cmd+e"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "use_selection_for_find",
+          "title": "Use Selection for Find"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘K",
+              "value": "cmd+k"
+            }
+          ],
+          "customized": false,
+          "group": "Editing",
+          "id": "clear_to_start",
+          "title": "Clear to Start"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇞",
+              "value": "shift+pageup"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_up",
+          "title": "Scroll Up One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⇟",
+              "value": "shift+pagedown"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_page_down",
+          "title": "Scroll Down One Page"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↑",
+              "value": "cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_top",
+          "title": "Scroll to Top"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘↓",
+              "value": "cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Navigation",
+          "id": "scroll_to_bottom",
+          "title": "Scroll to Bottom"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘=",
+              "value": "cmd+="
+            },
+            {
+              "display": "⌘+",
+              "value": "cmd+plus"
+            },
+            {
+              "display": "⇧⌘=",
+              "value": "shift+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "increase_font_size",
+          "title": "Increase Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘-",
+              "value": "cmd+-"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "decrease_font_size",
+          "title": "Decrease Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘0",
+              "value": "cmd+0"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "reset_font_size",
+          "title": "Reset Font Size"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘F",
+              "value": "ctrl+cmd+f"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_full_screen",
+          "title": "Enter or Exit Full Screen"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘S",
+              "value": "ctrl+cmd+s"
+            }
+          ],
+          "customized": false,
+          "group": "View",
+          "id": "toggle_sidebar",
+          "title": "Show or Hide Sidebar"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_none",
+          "title": "Don't Group Tabs"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_status",
+          "title": "Group Tabs by Status"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "group_tabs_by_folder",
+          "title": "Group Tabs by Project"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘[",
+              "value": "shift+cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "previous_tab",
+          "title": "Show Previous Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘]",
+              "value": "shift+cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "next_tab",
+          "title": "Show Next Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘[",
+              "value": "cmd+["
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "previous_pane",
+          "title": "Select Previous Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘]",
+              "value": "cmd+]"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "next_pane",
+          "title": "Select Next Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘←",
+              "value": "alt+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_left",
+          "title": "Select Pane on the Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘→",
+              "value": "alt+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_right",
+          "title": "Select Pane on the Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↑",
+              "value": "alt+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_above",
+          "title": "Select Pane Above"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌥⌘↓",
+              "value": "alt+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "select_pane_below",
+          "title": "Select Pane Below"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘←",
+              "value": "ctrl+cmd+left"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_left",
+          "title": "Move Divider Left"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘→",
+              "value": "ctrl+cmd+right"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_right",
+          "title": "Move Divider Right"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↑",
+              "value": "ctrl+cmd+up"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_up",
+          "title": "Move Divider Up"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘↓",
+              "value": "ctrl+cmd+down"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "move_divider_down",
+          "title": "Move Divider Down"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌃⌘=",
+              "value": "ctrl+cmd+="
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "equalize_panes",
+          "title": "Equalize Panes"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⇧⌘↩",
+              "value": "shift+cmd+enter"
+            }
+          ],
+          "customized": false,
+          "group": "Panes",
+          "id": "zoom_pane",
+          "title": "Zoom Pane"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘1",
+              "value": "cmd+1"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_1",
+          "title": "Select Tab 1"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘2",
+              "value": "cmd+2"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_2",
+          "title": "Select Tab 2"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘3",
+              "value": "cmd+3"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_3",
+          "title": "Select Tab 3"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘4",
+              "value": "cmd+4"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_4",
+          "title": "Select Tab 4"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘5",
+              "value": "cmd+5"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_5",
+          "title": "Select Tab 5"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘6",
+              "value": "cmd+6"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_6",
+          "title": "Select Tab 6"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘7",
+              "value": "cmd+7"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_7",
+          "title": "Select Tab 7"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘8",
+              "value": "cmd+8"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_tab_8",
+          "title": "Select Tab 8"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘9",
+              "value": "cmd+9"
+            }
+          ],
+          "customized": false,
+          "group": "Windows & Tabs",
+          "id": "select_last_tab",
+          "title": "Select Last Tab"
+        },
+        {
+          "bindings": [
+            {
+              "display": "⌘Q",
+              "value": "cmd+q"
+            }
+          ],
+          "customized": false,
+          "group": "Application",
+          "id": "quit",
+          "title": "Quit Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "restart",
+          "title": "Restart Kelp"
+        }
+      ],
+      "editable": false,
+      "labels": {
+        "add": "Add Shortcut",
+        "all": "All Shortcuts",
+        "cancel": "Cancel",
+        "change": "Change Shortcut",
+        "conflict_title": "This shortcut is already in use.",
+        "customized": "Customized",
+        "no_results": "No shortcuts found.",
+        "open_file": "Open Settings File…",
+        "record_hint": "Records a new shortcut.",
+        "record_prompt": "Press a key combination.",
+        "remove_one": "Remove {shortcut}",
+        "replace": "Replace",
+        "restore": "Restore Default",
+        "restore_all": "Restore All Defaults…",
+        "restore_all_confirm": "Restore All Defaults",
+        "restore_all_message": "This removes all custom shortcut assignments. Other settings are kept.",
+        "restore_all_title": "Restore All Shortcut Defaults",
+        "scope_note": "All shortcuts work in the focused terminal. Other windows use only the primary shortcut shown in the menu.",
+        "show": "Show",
+        "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Kelp conflicts can be detected.",
+        "unassigned": "Unassigned",
+        "unbind": "Remove All Shortcuts"
+      },
+      "problem": "Neither XDG_CONFIG_HOME nor HOME is set.",
+      "result": null,
+      "revision": 1
+    }
   }
 ]

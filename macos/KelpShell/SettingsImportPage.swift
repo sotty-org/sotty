@@ -6,14 +6,13 @@ import UniformTypeIdentifiers
 
 struct ImportPageView: View {
     @ObservedObject var model: SettingsModel
-    var title: String
     var window: () -> NSWindow?
 
     var body: some View {
         let labels = model.state.import.labels
         ScrollView {
+            // 页名在窗口的工具栏里。
             VStack(alignment: .leading, spacing: 16) {
-                Text(title).font(.title2.bold())
                 VStack(alignment: .leading, spacing: 4) {
                     Text(labels.title).font(.headline)
                     Text(labels.intro).foregroundStyle(.secondary)

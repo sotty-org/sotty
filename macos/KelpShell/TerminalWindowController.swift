@@ -214,22 +214,29 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
     // MARK: TerminalInput
 
     func key(_ key: KeyFields) {
-        guard let handle else { return }
-        let send = { (text: UnsafePointer<CChar>?) in
+        _ = sendKey(key) { kelp_window_key($0, $1) }
+    }
+
+    func performKeyEquivalent(_ key: KeyFields) -> Bool {
+        sendKey(key) { kelp_window_perform_key_equivalent($0, $1) }
+    }
+
+    /// 两条输入路径共用转换，CString 只在这次同步调用期间有效。
+    private func sendKey(
+        _ fields: KeyFields,
+        using send: (kelp_window_t, UnsafePointer<kelp_key_s>) -> Bool
+    ) -> Bool {
+        guard let handle else { return false }
+        return (fields.text ?? "").withCString { text in
             var key = kelp_key_s(
-                action: key.action,
-                mods: key.mods,
-                consumed_mods: key.consumedMods,
-                keycode: key.keycode,
-                text: text,
-                unshifted_codepoint: key.unshiftedCodepoint,
-                composing: key.composing)
-            _ = kelp_window_key(handle, &key)
-        }
-        if let text = key.text {
-            text.withCString(send)
-        } else {
-            send(nil)
+                action: fields.action,
+                mods: fields.mods,
+                consumed_mods: fields.consumedMods,
+                keycode: fields.keycode,
+                text: fields.text == nil ? nil : text,
+                unshifted_codepoint: fields.unshiftedCodepoint,
+                composing: fields.composing)
+            return send(handle, &key)
         }
     }
 

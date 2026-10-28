@@ -889,6 +889,8 @@ pub struct Session {
     host: Unlocked,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
+    shortcuts: crate::shortcuts::Snapshot,
+    shortcuts_revision: u64,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
     /// 配置问题的提示：报过什么、哪一次报告是最新的（[`ProblemNotices`]）。
@@ -1169,6 +1171,11 @@ impl Session {
     ) -> Self {
         let main_queue = MainQueue::new(waker);
         let restore_mode = loaded.config.window.restore;
+        let shortcuts = crate::shortcuts::Snapshot::compile(
+            loaded.config.shortcuts.clone(),
+            loaded.config.keyboard.macos_text_editing,
+        )
+        .expect("loaded shortcut configuration is valid");
         #[cfg(test)]
         let test_root = TestRoot::new();
         #[cfg(all(unix, not(test)))]
@@ -1202,6 +1209,8 @@ impl Session {
                 config::default_path()
             },
             config: loaded.config,
+            shortcuts,
+            shortcuts_revision: 0,
             notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
             config_problems: loaded.problems,
             theme_problems: Vec::new(),
@@ -1292,6 +1301,23 @@ impl Session {
             commands::menu_item_title(id, &state),
             commands::menu_item_checked(id, &state),
         )
+    }
+
+    pub fn shortcuts(&self) -> &crate::shortcuts::Snapshot {
+        &self.shortcuts
+    }
+
+    pub fn shortcuts_revision(&self) -> u64 {
+        self.shortcuts_revision
+    }
+
+    pub fn menu_bar(&self) -> crate::spec::MenuBarSpec {
+        self.shortcuts.menu_bar()
+    }
+
+    /// Settings 与外部配置热重载使用同一条提交路径。
+    pub fn refresh_configuration(&mut self) {
+        self.reload_config(false);
     }
 
     /// 对 `win` 求值的菜单状态（`None`、窗口已经不在或者正在关：没有窗口）。

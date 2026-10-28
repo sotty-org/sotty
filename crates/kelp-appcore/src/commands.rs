@@ -1265,7 +1265,7 @@ pub fn menu_bar() -> MenuBarSpec {
             quit_id as CommandId,
             quit.mac.first().and_then(key_equivalent),
         ),
-        restart: restart as CommandId,
+        restart: (restart as CommandId, None),
         menus,
     }
 }

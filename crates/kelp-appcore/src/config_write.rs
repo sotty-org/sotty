@@ -76,6 +76,66 @@ pub(crate) fn set_with(
         .map_err(|e| SaveError::Other(e.to_string()))
 }
 
+/// 按预览时的文件版本精确替换一个节。校验和备份成功、再读仍相同时才写入。
+/// 缺失文件先在内存中填模板，最后排他创建；失败不留下半成品配置。
+pub fn replace_section_checked(
+    path: &Path,
+    expected: Option<&edit::Config>,
+    section: &str,
+    snippet: &str,
+    check: impl FnOnce(&str) -> Result<(), String>,
+    before_write: impl FnOnce(Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), SaveError> {
+    if edit::read(path).map_err(read_error)?.as_ref() != expected {
+        return Err(SaveError::Changed);
+    }
+    let template;
+    let base = match expected {
+        Some(config) => config.bytes.as_slice(),
+        None => {
+            template = config::template();
+            template.as_bytes()
+        }
+    };
+    let text = edit::replace_section(base, section, snippet).map_err(read_error)?;
+    check(&text).map_err(SaveError::Other)?;
+    if expected.is_some_and(|config| config.bytes == text.as_bytes()) {
+        return if edit::read(path).map_err(read_error)?.as_ref() == expected {
+            Ok(())
+        } else {
+            Err(SaveError::Changed)
+        };
+    }
+    // 备份之前和之后都比较真实路径与内容，拒绝备份期间换掉的链接或文件。
+    if edit::read(path).map_err(read_error)?.as_ref() != expected {
+        return Err(SaveError::Changed);
+    }
+    before_write(expected.map(|config| config.bytes.as_slice())).map_err(SaveError::Other)?;
+    if edit::read(path).map_err(read_error)?.as_ref() != expected {
+        return Err(SaveError::Changed);
+    }
+    // 乐观检查与 rename 之间仍有极短空档，不是跨进程的文件锁。
+    match expected {
+        Some(config) => kelp_import::write::replace(&config.path, text.as_bytes())
+            .map_err(|err| SaveError::Other(err.to_string())),
+        None => {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent).map_err(|err| SaveError::Other(err.to_string()))?;
+            }
+            kelp_import::write::install_new(path, text.as_bytes()).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    SaveError::Changed
+                } else {
+                    SaveError::Other(err.to_string())
+                }
+            })
+        }
+    }
+}
+
 /// 语法错误单独分出来（交给重载报）；别的用 kelp-import 写好的那句话。
 fn read_error(err: EditError) -> SaveError {
     match err {
@@ -196,5 +256,215 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[font]\nsize = 16\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+    use std::fs;
+
+    const OLD: &str = "[shortcuts]\na = ['Super+A'] # old\nb = ['Super+B']\n[font]\nsize = 14\n";
+    const NEW: &str = "[shortcuts]\na = []\nb = ['Super+A']\n";
+
+    #[test]
+    fn multiple_overrides_are_checked_backed_up_and_written_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, OLD).unwrap();
+        let expected = edit::read(&path).unwrap().unwrap();
+        replace_section_checked(
+            &path,
+            Some(&expected),
+            "shortcuts",
+            NEW,
+            |text| {
+                assert_eq!(fs::read_to_string(&path).unwrap(), OLD);
+                let doc: toml::Table = text.parse().unwrap();
+                assert!(doc["shortcuts"]["a"].as_array().unwrap().is_empty());
+                assert_eq!(doc["shortcuts"]["b"][0].as_str(), Some("Super+A"));
+                Ok(())
+            },
+            |bytes| {
+                assert_eq!(bytes, Some(OLD.as_bytes()));
+                assert_eq!(fs::read_to_string(&path).unwrap(), OLD);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let out = fs::read_to_string(&path).unwrap();
+        assert!(out.contains("# old"));
+        assert!(out.ends_with("[font]\nsize = 14\n"));
+        let expected = edit::read(&path).unwrap().unwrap();
+        replace_section_checked(
+            &path,
+            Some(&expected),
+            "shortcuts",
+            "[shortcuts]\n",
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let doc: toml::Table = fs::read_to_string(path).unwrap().parse().unwrap();
+        assert!(doc["shortcuts"].as_table().unwrap().is_empty());
+    }
+
+    #[test]
+    fn validation_and_backup_failures_never_write() {
+        for exists in [false, true] {
+            for reject_check in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("config.toml");
+                if exists {
+                    fs::write(&path, OLD).unwrap();
+                }
+                let expected = edit::read(&path).unwrap();
+                let result = replace_section_checked(
+                    &path,
+                    expected.as_ref(),
+                    "shortcuts",
+                    NEW,
+                    |_| {
+                        if reject_check {
+                            Err("rejected".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| Err("rejected".into()),
+                );
+                assert_eq!(result, Err(SaveError::Other("rejected".into())));
+                assert_eq!(edit::read(&path).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn detects_edits_during_validation_and_backup_and_stale_preview() {
+        for phase in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, OLD).unwrap();
+            let expected = edit::read(&path).unwrap();
+            if phase == 0 {
+                fs::write(&path, "# edited").unwrap();
+            }
+            let result = replace_section_checked(
+                &path,
+                expected.as_ref(),
+                "shortcuts",
+                NEW,
+                |_| {
+                    if phase == 1 {
+                        fs::write(&path, "# edited").unwrap();
+                    }
+                    Ok(())
+                },
+                |_| {
+                    if phase == 2 {
+                        fs::write(&path, "# edited").unwrap();
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(SaveError::Changed));
+            assert_eq!(fs::read_to_string(path).unwrap(), "# edited");
+        }
+    }
+
+    #[test]
+    fn creates_missing_file_but_never_overwrites_concurrent_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        replace_section_checked(
+            &path,
+            None,
+            "shortcuts",
+            NEW,
+            |_| Ok(()),
+            |old| {
+                assert!(old.is_none());
+                assert!(!path.exists());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let parsed: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(parsed["shortcuts"].as_table().unwrap().len(), 2);
+        fs::remove_file(&path).unwrap();
+        let result = replace_section_checked(
+            &path,
+            None,
+            "shortcuts",
+            NEW,
+            |_| Ok(()),
+            |_| {
+                fs::write(&path, "# concurrent").unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(SaveError::Changed));
+        assert_eq!(fs::read_to_string(path).unwrap(), "# concurrent");
+    }
+
+    #[test]
+    fn failed_new_file_write_does_not_create_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        let result = replace_section_checked(
+            &path,
+            None,
+            "shortcuts",
+            NEW,
+            |_| Ok(()),
+            |_| {
+                fs::write(dir.path().join("nested"), "blocks directory").unwrap();
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(SaveError::Other(_))));
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_symlink_and_rejects_same_bytes_at_a_new_target() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let a = dir.path().join("a.toml");
+        let b = dir.path().join("b.toml");
+        fs::write(&a, OLD).unwrap();
+        fs::write(&b, OLD).unwrap();
+        symlink(&a, &path).unwrap();
+        let expected = edit::read(&path).unwrap();
+        let result = replace_section_checked(
+            &path,
+            expected.as_ref(),
+            "shortcuts",
+            NEW,
+            |_| Ok(()),
+            |_| {
+                fs::remove_file(&path).unwrap();
+                symlink(&b, &path).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(SaveError::Changed));
+        assert_eq!(fs::read_to_string(&a).unwrap(), OLD);
+        assert_eq!(fs::read_to_string(&b).unwrap(), OLD);
+        let expected = edit::read(&path).unwrap();
+        replace_section_checked(
+            &path,
+            expected.as_ref(),
+            "shortcuts",
+            NEW,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_link(&path).unwrap(), b);
+        assert_eq!(fs::read_to_string(&a).unwrap(), OLD);
+        assert_ne!(fs::read_to_string(&path).unwrap(), OLD);
     }
 }

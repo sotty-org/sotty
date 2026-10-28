@@ -63,6 +63,8 @@ pub enum AppEffect {
     SettingsFailed(String),
     /// 打开设置窗口。前端开不了（不是 macOS）时改调 Session 的 open_settings_file。
     OpenSettingsWindow,
+    /// 有效绑定已更新，前端同步刷新菜单和已打开的设置窗口。
+    ShortcutsChanged,
     /// 答复系统发起的退出（`applicationShouldTerminate` 返回过 later）。
     ReplyTerminate(bool),
     /// 开一个新窗口（New Window）。数字是 seed：前端建窗口时原样交回
@@ -89,6 +91,7 @@ impl std::fmt::Debug for AppEffect {
                 .field(&format_args!("<{} bytes>", reason.len()))
                 .finish(),
             Self::OpenSettingsWindow => f.write_str("OpenSettingsWindow"),
+            Self::ShortcutsChanged => f.write_str("ShortcutsChanged"),
             Self::ReplyTerminate(ok) => f.debug_tuple("ReplyTerminate").field(ok).finish(),
             Self::NewWindow(seed) => f.debug_tuple("NewWindow").field(seed).finish(),
             Self::Quit => f.write_str("Quit"),
