@@ -548,6 +548,12 @@ fn every_mask_follows_the_phone() {
         // WIN 里的画面跟着换。
         settle(h);
         assert_eq!(scene(h).masks[0].1.working.as_deref(), Some("vim notes.md"));
+        // 两个 view 同时开着（关旧的那个还在路上）：算最近打开的。
+        let back = h.app.remote_watch(phone.connection, id).unwrap();
+        assert_eq!(working(&h.app).as_deref(), Some("renamed"));
+        h.app.remote_unwatch(phone.connection, back).unwrap();
+        assert_eq!(working(&h.app).as_deref(), Some("vim notes.md"));
+        frames(&mut h.app);
         // 关掉手机在看的终端：WIN 的遮罩去掉那一行。
         h.app.close_tab(there.tab);
         assert_eq!(working(&h.app), None);
@@ -602,13 +608,25 @@ fn taking_back_control_draws_the_terminal_again() {
     scenario("instance-restored", false, move |h, _, panes| {
         let id = panes[0];
         control_instance(h, id, Some(PHONE));
-        // 遮着时来的输出：不画。
+        // 遮着时来的输出：不画，连快照也不取。
         fill(&h.app, id);
         let img = pixels(h);
         assert_masked(h, &img, grid_area(h), "before");
+        let shown = |app: &Session| {
+            let snap = app.panes.get(id).unwrap().snapshot();
+            snap.rows
+                .iter()
+                .flat_map(|r| r.cells.iter().map(|c| c.ch))
+                .collect::<String>()
+        };
+        assert!(!shown(&h.app).contains("Compiling"), "drawn under the mask");
         h.app.take_local_control(id).unwrap();
         assert_eq!(frames(&mut h.app), [WIN], "taking back asks for a frame");
         settle(h);
+        assert!(
+            shown(&h.app).contains("Compiling"),
+            "not drawn after taking back"
+        );
         let img = pixels(h);
         save("instance-restored-dark", &img);
         assert!(scene(h).masks.is_empty());
