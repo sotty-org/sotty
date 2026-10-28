@@ -588,6 +588,33 @@ fn a_command_line_share_uses_the_same_identity_and_is_not_resumed() {
     next.stop_remote_direct();
 }
 
+/// `kelp remote start` 的回复发不出去（命令行已经超时走了）：停掉，不留一个没人知道凭据的监听。
+#[test]
+fn a_command_line_share_stops_when_its_reply_cannot_be_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.toml");
+    let mut app = host_with(
+        Arc::new(MemoryStore::default()),
+        Some(RemoteTable::Remote),
+        lan(),
+    );
+    app.set_state_path(Some(state.clone()));
+    let (reply, gone) = mpsc::channel();
+    drop(gone);
+    app.share_custom("127.0.0.1:0".parse().unwrap(), "127.0.0.1".into(), reply);
+    assert_eq!(app.share.phase, Phase::Off);
+    assert_eq!(app.share.desired, None);
+    assert!(app.share.reply.is_none());
+    assert!(app.direct.server.is_none(), "not listening");
+    assert!(!state.exists(), "nothing remembered");
+    // 之后照常能开。
+    let pair = app
+        .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
+        .unwrap();
+    assert!(reaches(&mut app, &pair));
+    app.stop_remote_direct();
+}
+
 /// 拖侧栏、开关侧栏、换分组都只改自己的那几项：`[remote]` 和 `[remote_debug]` 照原样留着。
 #[test]
 #[cfg(target_os = "macos")]
