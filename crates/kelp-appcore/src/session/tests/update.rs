@@ -45,7 +45,7 @@ fn the_corner_follows_the_update_and_redraws_only_on_change() {
         assert!(restart_button(&h.app).w > 0.0, "{placement:?}");
         assert_eq!(
             h.app.windows.view(WIN).unwrap().chrome_input.corner_items,
-            1
+            chrome::CornerItems::RESTART
         );
         h.app.set_update_available(update(UpdateKind::NewBuild));
         assert_eq!(take_frames(&h.app), [] as [WindowId; 0], "{placement:?}");
@@ -83,7 +83,7 @@ fn the_first_titlebar_lays_out_the_corner() {
     h.app.set_titlebar(WIN, TitlebarMetrics::default());
     let w = h.app.windows.view(WIN).unwrap();
     assert!(w.laid_out);
-    assert_eq!(w.chrome_input.corner_items, 1);
+    assert_eq!(w.chrome_input.corner_items, chrome::CornerItems::RESTART);
     assert_eq!(w.chrome.corner.h, chrome::FOOTER_HEIGHT);
 }
 
@@ -208,7 +208,11 @@ fn resizing_keeps_the_corner() {
         h.app.set_update_available(update(UpdateKind::NewBuild));
         h.app.resized(WIN, (900, 560));
         let w = h.app.windows.view(WIN).unwrap();
-        assert_eq!(w.chrome_input.corner_items, 1, "{placement:?}");
+        assert_eq!(
+            w.chrome_input.corner_items,
+            chrome::CornerItems::RESTART,
+            "{placement:?}"
+        );
         let c = w.chrome.corner;
         match placement {
             TabPlacement::Top => assert_eq!((c.x + c.w, c.w), (900.0, 38.0)),
@@ -221,7 +225,8 @@ fn resizing_keeps_the_corner() {
         h.app.scale_changed(WIN, 2.0);
         let w = h.app.windows.view(WIN).unwrap();
         assert_eq!(
-            w.chrome_input.corner_items, 1,
+            w.chrome_input.corner_items,
+            chrome::CornerItems::RESTART,
             "{placement:?} after the scale"
         );
         assert!(w.chrome.corner.w > 0.0, "{placement:?} after the scale");

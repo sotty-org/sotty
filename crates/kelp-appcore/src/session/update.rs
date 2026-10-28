@@ -15,9 +15,12 @@ impl Session {
         }
     }
 
-    /// 角落里有几个控件（`chrome::ChromeInput::corner_items`）：现在只有重启按钮。
-    pub(super) fn corner_items(&self) -> usize {
-        usize::from(self.update.is_some())
+    /// 角落里有哪些控件（`chrome::ChromeInput::corner_items`）：重启按钮和共享图标。
+    pub(super) fn corner_items(&self) -> CornerItems {
+        CornerItems {
+            restart: self.update.is_some(),
+            share: false,
+        }
     }
 
     /// 重启：点了角落里的重启按钮、VoiceOver 按了它，或者菜单的 Restart Kelp（`win` 是 None

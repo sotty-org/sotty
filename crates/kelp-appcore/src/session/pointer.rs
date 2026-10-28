@@ -177,7 +177,11 @@ impl Session {
         let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
         let restart = self.update.as_ref().map(UpdateInfo::tooltip);
         let pointer = pointer.filter(|_| !settling);
-        tabbar::tooltip_at(&layout, &tips, restart.as_deref(), pointer).map(str::to_owned)
+        let corner = tabbar::CornerTips {
+            restart: restart.as_deref(),
+            share: None,
+        };
+        tabbar::tooltip_at(&layout, &tips, corner, pointer).map(str::to_owned)
     }
 
     /// 物理像素坐标换成逻辑 pt。
@@ -683,6 +687,9 @@ impl Session {
                 Some(Hit::Plus) => self.open_tab(win),
                 Some(Hit::GroupMenu) => self.open_group_menu(win),
                 Some(Hit::Corner(CornerItem::Restart)) => self.restart_requested(Some(win)),
+                Some(Hit::Corner(CornerItem::Share)) => {
+                    self.effects.push_app(AppEffect::OpenRemotePanel);
+                }
                 Some(Hit::Header(g)) => self.toggle_group(win, g),
                 Some(Hit::SidebarToggle) => {
                     self.toggle_sidebar(win);

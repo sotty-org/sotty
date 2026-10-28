@@ -269,6 +269,7 @@ impl Session {
             // 这一帧的样子画，带淡入淡出的不透明度，正在淡出的也在里面。
             sliding: ws.tab_slide.moving(),
             groups: ws.tab_slide.headers(),
+            share: None,
         }
     }
 

@@ -32,7 +32,9 @@ use kelp_render::{FontConfig, FrameOutcome, GpuContext, Layer, Preedit, Renderer
 
 #[cfg(unix)]
 use crate::bin_dir;
-use crate::chrome::{self, Chrome, ChromeInput, SidebarDrag, SidebarState, TabPlacement};
+use crate::chrome::{
+    self, Chrome, ChromeInput, CornerItems, SidebarDrag, SidebarState, TabPlacement,
+};
 use crate::commands::{self, Action, CommandState, Dispatch, Platform};
 use crate::config::{self, Config, SplitFill, ThemeSpec, WindowConfig};
 use crate::context_menu::{self, Facts, Item};
@@ -1929,7 +1931,7 @@ fn pane_min(cell: (u16, u16), scale: f64) -> (f32, f32) {
 
 /// 读标题栏几何，拼出 [`chrome::layout`] 的输入。网格的最小宽度按现在的格子宽度算，
 /// 换字体、字号之后 `relayout_if_changed` 会跟着重排。侧栏的宽度和折叠用 `sidebar`
-/// （拖出来的、状态文件里的），不直接用配置的 `sidebar_width`。`corner_items` 是角落里有几个控件
+/// （拖出来的、状态文件里的），不直接用配置的 `sidebar_width`。`corner_items` 是角落里有哪些控件
 /// （[`Session::corner_items`]）。
 fn chrome_input(
     titlebar: &TitlebarMetrics,
@@ -1937,7 +1939,7 @@ fn chrome_input(
     renderer: &Renderer,
     config: &WindowConfig,
     sidebar: SidebarState,
-    corner_items: usize,
+    corner_items: CornerItems,
 ) -> ChromeInput {
     let buttons = titlebar
         .buttons
