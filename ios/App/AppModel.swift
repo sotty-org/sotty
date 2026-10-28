@@ -8,6 +8,8 @@ enum RootTab: Hashable { case tabs, macs, settings }
 /// App-wide state: paired Macs, the one live connection, navigation and the phone's pane choices.
 @MainActor @Observable final class AppModel {
     let backend: any TerminalBackend
+    /// Opening and closing tabs on the Mac; closing always asks first.
+    let tabActions: TabActions
     @ObservationIgnored private let store: PairingStore
     @ObservationIgnored private let defaults: UserDefaults
     private(set) var hosts: [HostRecord] = []
@@ -22,6 +24,13 @@ enum RootTab: Hashable { case tabs, macs, settings }
         get { screens.path }
         set { screens.path = newValue }
     }
+    var showNewTab = false
+    /// The tab screen shown last, for the default folder of a new tab.
+    var lastViewedTab: UInt64?
+    /// A tab the phone just opened: its screen shows the keyboard when it appears.
+    var keyboardTab: UInt64?
+    /// The tab list is on screen, so the highlight of a new tab counts as seen.
+    var tabListVisible: Bool { rootTab == .tabs && tabsPath.isEmpty }
     var showPairing = false
     var showScanner = false
     /// Hardware Option sends Alt (Meta). Off leaves Option to the text system for dead keys and
@@ -40,6 +49,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
 
     init(backend: any TerminalBackend, store: PairingStore = PairingStore(), defaults: UserDefaults = .standard) {
         self.backend = backend; self.store = store; self.defaults = defaults
+        tabActions = TabActions(backend: backend)
         fonts = FontStore()
         fontMode = FontMode(rawValue: defaults.string(forKey: "fontMode") ?? "") ?? .off
         optionAsAlt = defaults.object(forKey: "optionAsAlt") as? Bool ?? true
@@ -192,6 +202,22 @@ enum RootTab: Hashable { case tabs, macs, settings }
     }
 
     func focusedPane(in tab: TabSummary) -> UInt64? { screens.panes.focusedPane(in: tab) }
+
+    /// A tab opened from the phone is shown at once, on its new pane, with the keyboard up; a
+    /// closed tab leaves the screen it was on.
+    func handle(_ event: TabOperationEvent?) {
+        guard let event else { return }
+        switch event.kind {
+        case .opened(let tab, let terminal):
+            screens.panes.prefer(terminal, inTab: tab)
+            showNewTab = false
+            keyboardTab = tab
+            rootTab = .tabs
+            tabsPath = [tab]
+        case .closed(let tab):
+            tabsPath.removeAll { $0 == tab }
+        }
+    }
 
     /// Entering a tab keeps the pane shown then, so a focus change on the Mac cannot switch
     /// the pane being typed into and cancel IME composition.

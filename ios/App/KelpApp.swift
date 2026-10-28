@@ -31,5 +31,7 @@ struct RootView: View {
         .fullScreenCover(isPresented: $model.showScanner) { PairingScanner(model: model) }
         .onChange(of: model.backend.catalog.fonts) { model.fontsChanged() }
         .onChange(of: model.fonts.cached) { model.fontsChanged() }
+        .onChange(of: model.backend.tabEvent) { _, event in model.handle(event) }
+        .onChange(of: model.tabListVisible, initial: true) { _, visible in model.backend.tabListVisible(visible) }
     }
 }

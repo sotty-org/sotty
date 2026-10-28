@@ -13,7 +13,9 @@ struct TabTerminalView: View {
     @State private var session = TerminalInputSession()
     private var backend: any TerminalBackend { model.backend }
     private var tab: TabSummary? { backend.tab(tabID) }
-    private var screen: TabLayout.Screen { TabLayout.screen(phase: backend.phase, catalogLoaded: backend.catalogLoaded, tab: tab) }
+    private var screen: TabLayout.Screen {
+        TabLayout.screen(phase: backend.phase, catalogLoaded: backend.catalogLoaded, tab: tab, opening: backend.openingTabs.contains(tabID))
+    }
     private var focused: UInt64? { tab.flatMap { model.focusedPane(in: $0) } }
     /// The state on screen belongs to the focused pane only; another pane's state is never shown under its title.
     private var state: TerminalState? { backend.selectedTerminal == focused ? backend.state : nil }
@@ -46,6 +48,18 @@ struct TabTerminalView: View {
         .toolbar {
             ToolbarItem(placement: .principal) { title }
             ToolbarItem(placement: .topBarTrailing) { ControlPill(backend: backend) { session.cancelComposition() } }
+            ToolbarItem(placement: .topBarTrailing) {
+                if model.tabActions.showsClose, let tab {
+                    Menu {
+                        Button(role: .destructive) {
+                            session.cancelComposition(); keyboardVisible = false
+                            model.tabActions.askToClose(tab)
+                        } label: { Label("Close Tab", systemImage: "xmark") }
+                        .disabled(backend.tabRequest.isBusy)
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel("More")
+                }
+            }
         }
         .toolbarBackground(background, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
@@ -55,6 +69,8 @@ struct TabTerminalView: View {
             if let tab { PaneSheet(tab: tab, focused: focused, home: backend.homeDirectory) { pane in focus(pane); showPanes = false } }
         }
         .onAppear {
+            model.lastViewedTab = tabID
+            if model.keyboardTab == tabID { model.keyboardTab = nil; keyboardVisible = true }
             if let tab { model.pinFocus(in: tab) }
             if let focused { backend.select(focused) }
         }
@@ -153,6 +169,8 @@ struct TabTerminalView: View {
             .frame(maxHeight: .infinity)
         case .connecting, .loading:
             ProgressView("Connecting Securely").frame(maxHeight: .infinity).frame(maxWidth: .infinity)
+        case .opening:
+            ProgressView("Opening Tab").frame(maxHeight: .infinity).frame(maxWidth: .infinity)
         case .closed, .noLivePanes:
             ContentUnavailableView("No Open Panes", systemImage: "rectangle.split.2x1",
                                    description: Text("The panes in this tab have exited."))
