@@ -515,6 +515,37 @@ mod tests {
         assert!(next.bindings("split_right").unwrap().is_empty());
     }
 
+    /// 文件 A→B→A：内容和打开时一样，但中间有人改过。打开时拿到的 revision 已经过期，只靠 revision
+    /// 的比对拦下，回 stale、不写盘；用现在的 revision 才能保存。
+    #[test]
+    fn a_revision_from_before_an_a_b_a_edit_is_stale() {
+        let (_dir, mut window, snapshot) = setup("# a\n");
+        let path = window.path.clone().unwrap();
+        let old = window.shortcuts_view(&snapshot, 1)["revision"].clone();
+        fs::write(&path, "# b\n").unwrap();
+        window.shortcuts_view(&snapshot, 1);
+        fs::write(&path, "# a\n").unwrap();
+        let current = window.shortcuts_view(&snapshot, 1)["revision"].clone();
+        assert_ne!(old, current);
+        let mut request = json!({
+            "action": "shortcuts_set", "request_id": "old", "revision": old,
+            "command": "new_tab", "shortcuts": ["cmd+ctrl+alt+t"], "replace_conflicts": false,
+        });
+        assert!(window.handle_shortcut_event(&request, &snapshot, 1));
+        assert_eq!(status(&window), "stale");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# a\n");
+        request["revision"] = current;
+        request["request_id"] = json!("current");
+        window.handle_shortcut_event(&request, &snapshot, 1);
+        assert_eq!(status(&window), "saved");
+        let saved = config::load(&path);
+        let compiled = Snapshot::compile(saved.config.shortcuts, true).unwrap();
+        assert_eq!(
+            compiled.bindings("new_tab").unwrap(),
+            &[Stroke::parse("cmd+ctrl+alt+t").unwrap()]
+        );
+    }
+
     /// 列表里的标题脱离菜单也看得懂：Group Tabs 子菜单的三项写全、换到 Windows & Tabs；随状态变的
     /// 两项写出两种结果；标题不重复。菜单栏的标题不变。
     #[test]
