@@ -36,6 +36,7 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 - **地址回退**：配对里可选的 `addresses`（Mac 的 IP，主网卡在前；旧版 Mac 和 Tailscale 配对没有）是 `host` 连不上时的备用地址。连接顺序：本次运行里上次连通的地址（仍属于这份配对时），然后 `host`，然后最多 4 个不重复的 `addresses`（host 不算在这 4 个里），总共最多 5 个。每个地址都单独做证书指纹校验，指纹不对的地址不会收到 token。一个地址 3 秒内没连上（`.local` 解析不了时 NWConnection 多半停在 waiting，不会 failed）、连接失败、或带 DNS 错误等待时换下一个；最后一个地址一直等到开始后 10 秒（和以前单地址的超时一样），且至少有 3 秒。证书被拒后连接停在 waiting（TLS 错误），不会 failed，这种情况当作证书不匹配，立即换下一个。最坏情况（5 个地址都 3 秒没反应）约 15 秒。全部失败时，任一地址指纹不符就报证书不匹配，否则有超时报超时。上次连通的地址只记在内存里：App 每次进后台都会断开，同一次运行里重连最常见，记住它能省掉 `.local` 的 3 秒等待；不写盘，换了网络、重启 App 后不会先去试旧网络的 IP。
 - **扫码**：设备支持时用 VisionKit 的 `DataScannerViewController`，否则（`isSupported` 或 `isAvailable` 为 false）用 AVFoundation 的 `AVCaptureMetadataOutput`，只识别 QR。相机权限只在第一次扫码时由系统询问一次；被拒后扫码页显示说明和 Open Settings，不再弹框；受限（屏幕使用时间）或没有相机时只显示说明，提示改用粘贴。回到前台时重新读权限，在设置里打开后回来扫码页自己更新。扫到的不是 Kelp 配对码时底部提示 "This QR code isn't a Kelp pairing code." 并继续扫，同一个码留在画面里不重复处理；保存失败时提示，同一个码 2 秒后再扫会重试；替换确认框里选 Cancel 后，这个码在本次扫码页里不再处理。Live Text 扫描在扫码页进入窗口后才开始（之前开始会失败）。旧版 Mac 的配对码提示更新 Mac 上的 Kelp。成功后震动、关闭扫码页并连接。扫到的内容不进日志也不显示。
 - **Tabs**：顶部主机条显示名字、往返延迟和 View Only / Controlling；Take Control 接管整个 Mac 实例。tab 按 Mac 的窗口和侧栏分组，每行有按 Mac 分屏比例画的缩略图（绿框是手机聚焦的 pane）、标题、目录、pane 数和状态。旧 Host 不发 `tabs` 时按 `terminal.tab` 分组，缩略图按等宽列。
+- **新建和关闭 tab**（Mac 的 catalog 列出 `folders` 才有，旧版 Mac 什么都不显示）：Tabs 页右上角 + 打开 New Tab，选文件夹，Mac 有多个窗口时再选窗口；文件夹分组标题右边的 + 直接在该文件夹新建。新 tab 打开后直接进入它的 pane、键盘弹出，列表里这一行带框，在列表里看过、离开列表后消失。列表里左滑一行点 Close，或 tab 内右上角 ··· › Close Tab，都先确认（Mac 上该 tab 的进程会结束）。只读时新建按钮是 Take Control and Open、关闭确认按钮是 Take Control and Close，点了先接管再操作；只有这一下会接管，之后 Mac 上 Take Back Control 或租约失效时，正在等的操作直接结束并提示，不会自己再接管。关掉的是正在看的 tab 时先停止 watch 再关，回到列表，连接不断。一次只做一个操作，进行中 +、分组 +、左滑 Close 和 Close Tab 都不可用；每秒最多发两个，Mac 回 busy 时等 1 秒重试一次。Mac 没有终端窗口时新建要先开窗口，最多等 15 秒。
 - **tab 内**：一次只 watch 一个 pane，全屏显示；默认取 Mac 上该 tab 的焦点 pane，之后记住手机自己的选择（不改 Mac 的焦点）。点 chip、点小地图里的格子、在终端上左右滑切换；点小地图或下拉头部打开 pane 面板。切回看过的 pane 先显示上次的快照。进入 tab 时固定当时显示的 pane，Mac 上焦点再变也不会换掉手机正在输入的 pane。断线后 tab 页保留，显示 Not Connected 和 Reconnect；断线原因是证书不匹配时，正文改为 "This Mac's pairing code has changed. Scan the new code to reconnect."，主按钮是 Scan QR Code，Reconnect 留作次要按钮。App 不会自己发起连接（不在回到前台、断线或证书不匹配后重试），只有 Macs 列表点一台 Mac、Connect、Reconnect 和新配对会连：Mac 对握手失败按来源 IP 退避（1 秒起翻倍，最长 60 秒），用旧配对反复重试会让之后扫新码的连接也被拒；重连后 tab 已关闭才退回列表。tab 和 pane 编号只在发出它们的 Mac 上有意义：Reconnect 连回 tab 页所属的 Mac，保留打开的 tab 和 pane 选择；那台 Mac 已删除、改连别的 Mac 时回到列表并清空 pane 选择。从 Macs 列表连接总是回到 tab 列表，同一台 Mac 的 pane 选择保留。路径只在推断出 Mac 的 home（所有目录里只出现一个 `/Users/<名字>`，`/Users/Shared` 不分大小写都不算）时缩写成 `~`，协议本身不传 home。控制时光标为实心块，只读为空心框。
 - **键盘工具条**：esc、ctrl、alt、tab、方向键、`~`、`|`、`/`、粘贴、收起键盘。ctrl/alt 只作用于下一个键。粘贴键是系统 `PasteButton`（不触发每次的"允许粘贴"提示），只能改颜色和形状，外观尽量贴近其他键。硬件键盘：方向键、Esc、Tab、Home/End/PageUp/PageDown/Delete 带 Shift/Alt/Ctrl 走 key command（按住会重复）；Ctrl/Alt 加字符键走 `pressesBegan`；Cmd 组合、普通输入和输入法组字留给系统。Settings › Hardware Keyboard 的 "Use Option as Alt" 默认开（Option 当 Alt 发送）；关掉后 Option 加字符键交给文本系统（死键、德语法语布局的 `@ [ ]`），Ctrl+Option 和 Option+方向键仍带 Alt 发送。默认值待定。
 - **Settings › Fonts from Your Mac**：Off / Icons Only（Mac 的 symbols 字体挂到 Menlo 的 cascade list）/ Match Mac Font（Mac 的主样式作终端字体，字号固定为手机的 13pt，不跟 Mac 的字号；格子尺寸变化后重新上报尺寸）。只下载所选模式需要的一个文件；粗体、斜体用描边和斜切合成。字体按 SHA-256 存在 Application Support/Fonts（不进备份），每次只有一个块请求，整体校验 SHA-256（在后台线程算），不过或读不出文件就删除，两种情况提示不同。断线保留 `.part`，下次从已有长度续传；取消会删除 `.part`；启动时删除超过 7 天、或对应字体已缓存的 `.part`。首次在画面里遇到画不出的图标、Mac 又提供 symbols 字体时，底部提示一次 "Download Icons from Your Mac"。
@@ -73,6 +74,15 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 20. Off 状态下打开有 Nerd 图标的 pane，底部出现一次 "Download Icons from Your Mac"（约 21 MB）；Not Now 后不再出现。
 21. Icons Only：下载进度、取消、删除缓存；下载中断网后 Resume 从断点继续；完成后图标正确、格子尺寸不变。
 22. Match Mac Font：终端字体变为 Mac 字体，Mac 上收到新的尺寸；粗体、斜体可辨认，不下载其他样式。
+
+**新建和关闭 tab**（Mac 用带 tab 操作的 Kelp）
+23. Tabs 页 + 打开 New Tab：文件夹与 Mac 侧栏的文件夹分组一致，最后一项是 Home；Mac 有多个窗口时有窗口选择。只读时按钮是 Take Control and Open，点了主机条变 Controlling，新 tab 加在 Mac 对应窗口末尾、工作目录是所选文件夹，手机直接进入它的 pane、键盘弹出；回到列表这一行带框，离开列表后框消失。
+24. 文件夹分组标题右边的 + 直接在该文件夹新建。
+25. 只读时左滑一行点 Close：确认框标题是 Close “<标题>”?，确认按钮是 Take Control and Close；Cancel 什么都不发生；确认后接管并关闭，Mac 上该 tab 消失、进程结束。控制时确认按钮是 Close Tab。
+26. 在 tab 内 ··· › Close Tab 关掉正在看的 tab：回到列表，不显示 Not Connected，能继续进别的 tab。
+27. Mac 上关掉所有终端窗口后在手机上新建：Mac 开出新窗口和 tab，手机进入新 tab；等待期间 +、分组 +、左滑 Close、Close Tab 都是灰的。
+28. 手机控制时在 Mac 上 Take Back Control，随即在手机上新建或关闭 tab：提示 "Kelp couldn't get control of your Mac. Take control and try again."，主机条是 View Only，手机不会自己再接管。
+29. 旧版 Mac（不发 `folders`）：没有 +、左滑没有 Close、tab 内没有 Close Tab。
 
 ## 实例控制版本升级
 
