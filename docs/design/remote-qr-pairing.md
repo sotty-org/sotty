@@ -1,6 +1,6 @@
 # 扫码配对 iPhone（Mac 端）
 
-状态：规格草案，待 orchestrator 审，未实现。协议仍是 `remote-direct-wire.md` 的 v2，不改线上格式。
+状态：orchestrator 审过，第 14 节的问题已定（2026-10-28），实现中。协议仍是 `remote-direct-wire.md` 的 v2，`Pairing` 加一个可选字段 `addresses`（§4.2），`version` 不变。
 
 标注：【实测】本机跑过命令看到的；【代码】读当前分支代码确认的；【文档】Apple 文档或通行做法，没在本机验证；【推断】由前两者推出来的；【待验证】要真机或用户手动确认；【待用户定】产品决定。
 
@@ -10,24 +10,26 @@
 2. 配对跨重启保留：证书（含私钥）和 token 存钥匙串；Reset Pairing 作废旧的。
 3. iOS 只在 app 内扫码。二维码内容就是现有的 `Pairing` JSON。
 4. 一直监听（经 orchestrator 转达）：共享开过一次以后，Kelp 每次启动都自动监听，用上次的网络和端口，直到用户点 Stop。控制权不恢复，手机重连后是 View Only。上次的网络这次没连上时先不监听，等它连上自动开始，不换到另一个网络。
+5. 局域网 host 用 `.local`，连不上时退到 IP（2026-10-28）：`Pairing` 加可选的 `addresses`（§4.2）。
+6. 侧栏底部加一个共享的小图标（2026-10-28），这次不做，见 §6。
 
 ## 2. 结论一览
 
 | 问题 | 选择 |
 |---|---|
 | 局域网地址 | 非隧道、非虚拟机网卡上的 RFC 1918 IPv4，全部监听；面板显示主网卡的那个 |
-| 局域网 host | `<LocalHostName>.local`；取不到 LocalHostName 时退回主网卡 IP 【待用户定 §4.2】 |
-| Tailscale 判断 | 网卡上有 `fd7a:115c:a1e0::/48` 地址；host 和 bind 用同一网卡上的 `100.64.0.0/10` IPv4。不调 tailscale CLI |
+| 局域网 host | `<LocalHostName>.local`，`addresses` 带各候选 IP（主网卡的在前），连不上 `.local` 时手机按顺序试；取不到 LocalHostName 时 host 是主网卡 IP、不带 `addresses` |
+| Tailscale 判断 | 网卡上有 `fd7a:115c:a1e0::/48` 地址；host 和 bind 用同一网卡上的 `100.64.0.0/10` IPv4。不调 tailscale CLI；没有 fd7a 时不退回只看 100.64/10 |
 | bind | 只绑所选网络的具体地址，网络变了重绑；不绑 `0.0.0.0` |
 | 端口 | 第一次生成身份时从 9237 起找空闲端口（最多到 9246），记进身份；以后固定，被占时报错 |
-| 钥匙串 | Rust 存取（新依赖 security-framework，MIT OR Apache-2.0，在白名单里），只在 Release 用；Debug 用 state 目录里的 0600 文件；测试用内存 |
+| 钥匙串 | Rust 存取（新依赖 security-framework，MIT OR Apache-2.0，在白名单里），只在 Release 用（ad-hoc 签的 Release 接受授权框）；Debug 用 state 目录里的 0600 文件；测试用内存 |
 | CLI | `kelp remote start` 用同一份身份，IPC 格式不变 |
 | 自动恢复 | 一直监听到 Stop（用户定）；控制权不恢复；上次的网络没连上就等，不换网络（§6） |
-| 未认证连接 | TLS 加 hello 合计 5 秒；未认证的单独限额、按来源 IP 限并发和退避（§6.2） |
-| 空闲开销 | 先测再定；空闲时降成单线程 runtime，字体哈希推迟到第一台手机连上（§6.1） |
-| Reset Pairing | 证书和 token 都换，端口重新找；连着的手机立刻断开、收回控制权 |
+| 未认证连接 | TLS 加 hello 合计 5 秒；未认证的单独限额、按来源 IP 限并发和退避（§6.2）；不按子网收紧 |
+| 空闲开销 | 单线程 runtime（§6.1），字体哈希推迟到第一台手机认证成功；验收线：监听无连接和不共享比，唤醒、CPU 在噪声内，线程只多 1 个，RSS 多不超过 2 MiB |
+| Reset Pairing | 证书和 token 都换，端口重新找，退避表清空；连着的手机立刻断开、收回控制权 |
 | 二维码 | CoreImage `CIQRCodeGenerator`，纠错 M，整数倍放大、最近邻；只在面板开着时生成 |
-| ABI | 30：追加 2 个效果、4 个函数、argv_json 一个键 |
+| ABI | 30：追加 2 个效果、4 个函数、argv_json 一个键（§10） |
 
 ## 3. 面板（Swift）
 
@@ -40,7 +42,7 @@
 - 文案（message、detail、设备名以外的）由 Rust 给的放在状态 JSON 里，Swift 原样显示；静态标签在 Swift。
 - 关面板只藏二维码，不停共享。
 
-【待用户定】没有 Start 按钮：没在共享时靠"点一段开始"（用户给的布局里只有 Reset Pairing 和 Stop），请确认。
+不加 Start 按钮（2026-10-28 定）：没在共享时点一段就开始。
 
 ## 4. 环境检测和地址
 
@@ -54,17 +56,16 @@
 
 - 候选：UP 且 RUNNING、非 LOOPBACK、非 POINTOPOINT 的网卡上的 10/8、172.16/12、192.168/16 IPv4。排除名字以 `utun`、`ipsec`、`ppp`、`awdl`、`llw`、`bridge`、`vmnet`、`anpi`、`ap` 开头的（隧道、AirDrop、虚拟机和网络共享），这些手机连不到或不该开放。169.254/16 不要（没有 DHCP 时的自分配地址，换一次就变）。
 - 多网卡（Wi‑Fi 和网线同时接在同一个局域网）：全部候选都监听，同一端口。手机经 mDNS 解析 `.local` 时拿到的是它所在那块网卡的地址【文档：mDNSResponder 在每个网卡上回答本网卡的地址】，只绑主网卡的话会连不上。面板显示主网卡的地址；主网卡不在候选里时显示第一个候选。
-- host：`<LocalHostName>.local`。理由：DHCP 换 IP 后配对还能用；TLS 靠指纹固定，服务名固定 `kelp.local`【代码 server.rs】，host 写什么不影响 TLS。风险：
+- host：`<LocalHostName>.local`（2026-10-28 定），`addresses` 带当前各候选 IPv4（主网卡的排第一，最多 4 个，和监听的地址一致）。iOS 先连 host，解析不了或连不上时按顺序试 `addresses`；两者用同一个指纹和 token。取不到（或不是合法的 DNS 标签）LocalHostName 时 host 是主网卡 IP，不带 `addresses`；Tailscale 下 host 是 100.x，不带 `addresses`。`addresses` 为空时序列化省略，旧 iOS 忽略这个键（Swift 合成的 Codable 不拒绝多余的键），`version` 不变。理由：DHCP 换 IP 后配对还能用；TLS 靠指纹固定，服务名固定 `kelp.local`【代码 server.rs】，host 写什么不影响 TLS。`.local` 的风险（`addresses` 兜住了第一条，IP 也变了时仍要重扫）：
   - 访客网络、部分公司网络和 mesh 路由器挡组播，`.local` 解析不了，用 IP 却能连。
   - 用户改了电脑名，或者局域网里重名被系统改成 `-2`，旧配对失效，要重扫。
   - `.local` 也解析出 IPv6，我们只绑 IPv4：客户端要做 Happy Eyeballs（iOS 用 NWConnection 时自带【文档】），否则先试 IPv6 失败。要告诉 iOS 那边。
-  - 【待用户定】`.local`（推荐）还是 IP。另一种做法是面板加一个 "Use IP Address" 开关，第一版不做。
 
 ### 4.3 Tailscale
 
 - 判断已连接：某块网卡上有 `fd7a:115c:a1e0::/48` 的地址。这个前缀是 Tailscale 自己的 ULA，别家不用；`100.64.0.0/10` 是运营商 NAT 段，别的 VPN 也用（例如 Cloudflare WARP 的设备地址在 `100.96.0.0/12`【推断，未核对】），只看它会误判。
 - host 和 bind：同一网卡上的 `100.64.0.0/10` IPv4。每个节点固定，重启不变。不用 MagicDNS 名：要 CLI 或 LocalAPI 才拿得到。
-- 风险：tailnet 关了 IPv6（策略 `disableIPv6`）时没有 fd7a 地址，会判成没连。【待用户定】这种情况要不要退回"utun 上有 100.64/10 就算"（会把 WARP 一类误认成 Tailscale）。我倾向不退，提示写 "Tailscale isn't connected."，detail 里加一句 "If Tailscale is on, make sure IPv6 is enabled for this tailnet."。
+- 风险：tailnet 关了 IPv6（策略 `disableIPv6`）时没有 fd7a 地址，会判成没连。不退回"utun 上有 100.64/10 就算"（2026-10-28 定，会把 WARP 一类误认成 Tailscale）：提示写 "Tailscale isn't connected."，detail 是 "Connect to Tailscale on this Mac. Sharing starts when it connects. If Tailscale is on, make sure IPv6 is enabled for this tailnet."。
 - 断开时关监听，状态 waiting；地址回来自动重新监听，手机重连即可，不用重扫。
 
 ### 4.4 bind 和端口
@@ -81,7 +82,7 @@
 
 身份：`{"v":1,"cert":"<base64 DER>","key":"<base64 PKCS#8>","token":"<64 hex>","port":9237}`。指纹由证书算，不存。rcgen 默认有效期 1975–4096【代码：rcgen 0.14.10 的 CertificateParams::default】，长期保留不会过期。
 
-非机密的"上次选的网络"和"退出时在不在共享"放 `state.toml` 的 `[remote]`（Debug 放在它自己的文件里，见 5.3，免得 Debug 和 Release 互相恢复）。
+非机密的"上次选的网络"和"退出时在不在共享"放 `state.toml`：钥匙串存储（Release）用 `[remote]` 表，文件存储（Debug）用 `[remote_debug]` 表，免得 Debug 和 Release 互相恢复；内存存储不记。放在同一个文件、分两张表，而不是 Debug 再建一个文件：用户机器上少一个文件，写入沿用 state_file 的临时文件加 rename。侧栏的写入改成先读再改，不丢掉这两张表。
 
 ### 5.2 谁来存：Rust
 
@@ -109,7 +110,7 @@
 
 - Debug：File 存储，`<state_dir>/remote-debug.json`，0600，目录检查沿用 state_file 的"别人能改的目录不读不写"。私钥落盘只在开发构建，和现在 CLI 的 0600 配对文件同一级别。
 - Release 用证书签：不弹。证书续期后 CN 不变，条件仍满足【推断】。
-- Release 不带 `KELP_SIGN_IDENTITY`（ad-hoc）：每次重装后第一次读会弹，要输登录密码。【待用户定】接受（推荐，正式发布都是签名的），还是检测到 ad-hoc 时也改用文件。
+- Release 不带 `KELP_SIGN_IDENTITY`（ad-hoc）：每次重装后第一次读会弹，要输登录密码。接受（2026-10-28 定，正式发布都是签名的），不改用文件。
 - 钥匙串锁着（很少见，登录钥匙串登录时就解锁）：读时系统要密码，同样走后台线程。
 
 ## 6. 一直监听（用户定）
@@ -118,7 +119,7 @@
 - 启动时 `sharing = true`：后台读身份，按上次的网络和端口监听，不等面板打开。CLI 开的（custom）不记、不恢复。
 - 控制权不恢复：租约本来只在连接里，重启后没有任何租约【代码：wire 文档"不能恢复旧lease"】。手机重连后是 View Only，要 Take Control 才能输入。
 - 上次的网络这次没连上（Tailscale 没开、没有局域网）：phase 是 waiting，不监听，不换到另一个网络；SCDynamicStore 报地址出现后自动开始。监听中网络断了也一样回到 waiting。
-- 一直监听时用户要能看见正在共享。现在只有面板里有状态；终端窗口里要不要加一个小图标（Rust 画，例如侧栏底部）【待用户定】，第一版可以先不加。
+- 一直监听时用户要能看见正在共享。这一版只有面板里有状态。后续（2026-10-28 用户定，这次不做）：侧栏底部 iPhone 图标，Rust 画，监听时灰色、有手机连着时高亮，点击打开面板（复用 OPEN_REMOTE_PANEL）。要的信息 Session 里已经有：phase 和连着的设备。
 
 ### 6.1 空闲开销和测量计划
 
@@ -129,7 +130,7 @@
 改动提议：
 
 - 字体哈希推迟到第一台手机认证成功以后再开始（手机通常连上以后才请求字体，catalog 里没算完的先不列，现有协议允许）。
-- runtime 改成 `current_thread`，跑在 `kelp-remote` 线程上：空闲时 1 个线程。有手机连着时要不要回到多线程看下面的测量：state 编码在终端锁外、在 worker 里做，单线程可能让大 state 的写和读按键互相等。如果测出单线程连着时有差别，就"没连接时单线程、第一个连接起来时换多线程"不好做（runtime 不能热换），改成固定 1 个 worker。
+- runtime 改成 `current_thread`，跑在 `kelp-remote` 线程上：空闲时 1 个线程。担心的是单线程让大 state 的写和读按键互相等。【代码】一个连接的读和写本来就在同一个 task 里（`connection` 用一个 `select!` 同时等 `read_requests` 和 `write_responses`），多线程 runtime 也不会让同一个连接的读写并行；state 从终端取快照在 appcore 的 view worker 线程里做，tokio 线程只做 JSON 编码、TLS 加密和写；字体读文件在 blocking 池。多线程只在多台手机同时连着时让不同连接并行。所以改成单线程，测量见实现报告。
 
 测量（离屏，不开真实窗口；按 cpu-probe 的做法跳过第一个窗口期、同显示状态比较，跑 3 轮以上，单轮的只报【待验证】）：
 
@@ -142,7 +143,7 @@
 | catalog 每秒开销 | 1 台手机连着，10 / 50 / 200 个 pane | appcore 里给 catalog 的构建、比较、编码各计时（测量用 feature，不进默认构建），取 p50/p99；同时看主线程每秒多花多少 |
 | 启动开销 | `sharing = true` 启动 vs 关着 | 启动到第一帧的时间；字体哈希推迟前后各测 |
 
-验收线【待 orchestrator 定】：监听无连接时和不共享相比，唤醒、CPU 在噪声内，线程只多 1 个，RSS 多不超过 2 MiB。
+验收线（2026-10-28 定）：监听无连接时和不共享相比，唤醒、CPU 在噪声内，线程只多 1 个，RSS 多不超过 2 MiB。
 
 ### 6.2 暴露面
 
@@ -158,11 +159,11 @@
 
 - TLS 握手加 hello 合计 5 秒（一个超时包住两步）。
 - 未认证连接单独限额：最多 8 个，同一来源 IP 最多 2 个；认证成功后才占 16 个里的名额。超额的接了就关，不做 TLS。
-- 认证失败（证书校验后断开、token 或版本不对、超时）按来源 IP 退避：第一次 1 秒，之后翻倍到 60 秒，10 分钟没失败清零；退避期间接了就关。表最多 256 个 IP，满了丢最旧的。Reset 以后旧手机重连也会退避，不影响新配对的手机（不同 IP 时）；同一台手机扫了新码后第一次连接最多等 60 秒【推断】，可以接受，或者 Reset 时清表。
+- 认证失败（证书校验后断开、token 或版本不对、超时）按来源 IP 退避：第一次 1 秒，之后翻倍到 60 秒，10 分钟没失败清零；退避期间接了就关。认证成功清掉这个 IP 的记录。表最多 256 个 IP，满了丢最久没失败的。Reset 时清空退避表（2026-10-28 定）：Reset 换新的 Server，表随旧的一起丢掉。认证失败以外的关闭（16 个名额满了）不算失败。
 - 只记失败次数，每分钟最多一条 warn，不记 IP 以外的内容。
 - bind：只绑所选网络的具体地址（§4.4），不绑 `0.0.0.0`。公共 Wi‑Fi 上这和 `0.0.0.0` 一样暴露在那个网络上，区别是不顺带开在 VPN、虚拟机网卡和公网 IPv6 上。
 - 防火墙：macOS 应用防火墙打开时，第一次在非回环地址上监听会弹 "Do you want the application "Kelp.app" to accept incoming network connections?"【文档】。用证书签名的 Release 允许一次以后按签名记住【推断】；ad-hoc 签名的 Debug 每次重编 cdhash 都变（§5.3 实测），【推断】每次重编后第一次监听都会再弹，一直监听时就是每次启动 Debug 都弹。本机防火墙现在是关的【实测：socketfilterfw --getglobalstate】，没法离线确认，列为手动 M10。Debug 的进程内测试只绑 127.0.0.1，【推断】回环不触发提示。
-- 【待用户定】可选再收紧：Local Network 模式下，主网卡的子网和开始共享时不同就先不监听（拿不到 SSID，子网是弱判断，家里和咖啡馆都可能是 192.168.1.0/24）。我倾向第一版不做，靠上面的限额和退避。
+- 不按子网收紧（2026-10-28 定）：拿不到 SSID，子网是弱判断，家里和咖啡馆都可能是 192.168.1.0/24。靠上面的限额和退避。
 ## 7. Reset Pairing
 
 - 证书和 token 都换，端口重新找。只换 token 已经能挡住旧手机，但手机反正要重扫，一起换没有额外代价，还能应对钥匙串内容外泄。
@@ -172,8 +173,8 @@
 
 ## 8. 二维码
 
-- 内容：`serde_json::to_string(&Pairing)`（紧凑格式）的原始字节，Rust 生成，Swift 不重新序列化。不改格式：iOS 按 `version` 字段认，和 CLI 写的文件同一结构（CLI 是 pretty 格式，iOS 两种都要能解析）。长度 206（100.x）到 215（`HenrydeMacBook-Pro.local`）字节，63 字符的主机名时 260 字节【实测：按这几个 host 拼出来量的】。
-- `CIQRCodeGenerator`，`inputCorrectionLevel` 设 "M"。拍 Retina 屏有反光和摩尔纹，L 太紧；按 ISO 18004 字节模式容量，215 字节在 M 下是 version 11（61×61 模块）【推断，按记忆中的容量表】。
+- 内容：`serde_json::to_string(&Pairing)`（紧凑格式）的原始字节，Rust 生成，Swift 不重新序列化。iOS 按 `version` 字段认，和 CLI 写的文件同一结构（CLI 是 pretty 格式，不带 `addresses`，iOS 两种都要能解析）。长度【实测：Rust 测试按这几种输入序列化后量的，见 kelp-remote 的 `pairing_lengths`】：Tailscale `100.101.102.103` 206 字节；没有 LocalHostName、host 是 `192.168.1.20` 203；`HenrydeMacBook-Pro.local` 带 1 个 IP 244、2 个 259、3 个最长的 IP 281；63 字符的主机名带 4 个最长的 IP 346。
+- `CIQRCodeGenerator`，`inputCorrectionLevel` 设 "M"。拍 Retina 屏有反光和摩尔纹，L 太紧；按 ISO 18004 字节模式容量，244 字节在 M 下是 version 11（61×61 模块），259–287 是 version 12（65×65），346 是 version 14（73×73）【推断，按记忆中的容量表；Swift 测试解码时核对】。
 - 尺寸：显示 240 pt 见方。模块数乘整数倍放大到不小于 240 pt × backingScaleFactor，用最近邻（`samplingNearest`），四周留至少 4 个模块的白边（【待验证】生成器自带的边距有多宽）。深色模式也是白底黑码。
 - 面板关了就丢掉 CIImage 和 pairing 字符串；之后 Rust 不再在状态里给 pairing。
 - token 不进日志和 Debug：`Pairing` 的 Debug 已打码【代码】，保持；新的身份和状态类型同样手写 Debug，只出阶段、网络、端口；Swift 不打印状态 JSON。
@@ -263,7 +264,7 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 - 面板在共享时 CLI start 照旧报 "remote sharing is already running"；CLI stop 和面板 Stop 一样。
 - wire 文档"本地试用"里"下次启动生成新的证书和token，需要重新导入"的说法实现时改掉。
 - 不加 `kelp remote reset`：Reset 在面板里。需要的话以后再加 RemoteShare::Reset。
-- 【待 orchestrator 定】CLI 也可以保持每次生成临时身份。那样面板和 CLI 是两套身份，面板显示 CLI 开的共享时二维码是临时的，容易混，所以我选同一份。
+- CLI 用同一份持久身份（2026-10-28 定）：面板和 CLI 一套身份，不会混。端口按 CLI 给的 `--bind`，不用身份里记的。
 
 ## 12. kelp-remote 的改动（实现时）
 
@@ -300,12 +301,16 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 - M10 打开系统防火墙（系统设置 › 网络 › 防火墙），分别启动签名的 Release 和重编过的 Debug，看是否弹入站连接提示、Release 允许一次后是否还弹（核实 §6.2 的推断）。
 - M11 §6.1 里要 sudo 的 `powermetrics` 那一项。
 
-## 14. 要用户或 orchestrator 拍板的
+## 14. 已定（2026-10-28，orchestrator 和用户）
 
-1. 终端窗口里要不要有"正在共享"的提示（§6）；Local Network 要不要按子网收紧（§6.2）；§6.1 的验收线。
-2. 局域网 host：`.local` 还是 IP（§4.2）。
-3. Tailscale 关了 IPv6 时要不要退回只看 100.64/10（§4.3）。
-4. 没在共享时"点一段开始"、不加 Start 按钮（§3）。
-5. Release ad-hoc 时接受钥匙串框，还是改用文件（§5.3）。
-6. 钥匙串由 Rust（加 security-framework）还是 Swift 存（§5.2）。
-7. CLI 用同一份身份还是保持临时（§11）。
+1. 局域网 host 用 `.local`，连不上时退到 IP（用户定）：`Pairing` 加可选的 `addresses`（§4.2）。
+2. 侧栏底部的共享图标（用户定）：这次不做，见 §6 的"后续"。
+3. 钥匙串由 Rust 存取，加 security-framework（§5.2）。
+4. CLI 用同一份持久身份（§11）。
+5. Tailscale 没有 fd7a 地址时不退回 100.64/10，detail 加 IPv6 的提示（§4.3）。
+6. Release ad-hoc 时接受钥匙串授权框（§5.3）。
+7. 不加 Start 按钮，点分段就开始（§3）。
+8. Reset Pairing 时清空退避表（§6.2）。
+9. 不按子网收紧（§6.2）。
+10. 验收线按 §6.1：监听无连接和不共享比，唤醒、CPU 在噪声内，线程只多 1 个，RSS 多不超过 2 MiB。
+11. 面板 `sharingType = .none` 是 Swift 的事，保留在 §8。
