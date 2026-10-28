@@ -599,8 +599,11 @@ fn without_a_window_the_phone_gets_a_new_one() {
             "open it" => {
                 let seed = new_window_seed(h);
                 h.attach(WIN2, seed);
-                // 整个 Kelp 被手机控制：新窗口一出来就让出控制条，不等下一轮 tick。
-                assert!(h.app.windows.view(WIN2).unwrap().control_bar);
+                // 整个 Kelp 被手机控制：新窗口一出来终端区就归遮罩管，不等下一轮 tick。
+                let grid = h.app.windows.view(WIN2).unwrap().chrome.grid;
+                let at = ((grid.x + 10.0) as f64 * 2.0, (grid.y + 10.0) as f64 * 2.0);
+                assert_eq!(h.app.remote_under(WIN2, at).map(|(_, b)| b), Some(false));
+                assert!(h.app.instance_mask().is_some());
             }
             "opened" => {
                 let tabs = h.tabs(WIN2);
@@ -1132,7 +1135,9 @@ fn control_taken_back_while_the_window_opens() {
                 let pane = h.app.panes.focused(tabs[0]).unwrap();
                 assert_ne!(pane.launch_cwd.as_deref(), Some(repo.as_path()));
                 assert!(pane.control.local);
-                assert!(!h.app.windows.view(WIN2).unwrap().control_bar);
+                let grid = h.app.windows.view(WIN2).unwrap().chrome.grid;
+                let at = ((grid.x + 10.0) as f64 * 2.0, (grid.y + 10.0) as f64 * 2.0);
+                assert_eq!(h.app.remote_under(WIN2, at), None);
             }
             _ => unreachable!(),
         },

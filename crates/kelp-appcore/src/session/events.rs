@@ -125,9 +125,11 @@ impl Session {
                 self.maybe_probe(id);
                 self.find_output(id);
                 self.title_activity(id);
-                // 后台 tab 照常解析，但不画。所在窗口的活动 tab 有输出：光标重新开始闪。
+                // 后台 tab 照常解析，但不画；被遮罩盖住的 pane（不在本地控制）也一样。所在窗口的
+                // 活动 tab 有输出：光标重新开始闪。
                 let panes = &self.panes;
-                let shown = self.windows.iter_mut().find(|w| {
+                let drawn = panes.get(id).is_some_and(|p| p.control.local);
+                let shown = self.windows.iter_mut().filter(|_| drawn).find(|w| {
                     w.tabs
                         .active()
                         .and_then(|tab| panes.tree(tab))
@@ -146,7 +148,7 @@ impl Session {
                         held = true;
                     }
                 }
-                // 不画（后台 tab、窗口被遮挡）：马上放开，之后的输出照常唤醒（标题的活动标记、
+                // 不画（后台 tab、遮罩下、窗口被遮挡）：马上放开，之后的输出照常唤醒（标题的活动标记、
                 // agent 探测要它）。
                 if !held && let Some(pane) = self.panes.get(id) {
                     pane.wakeup.reset();
@@ -577,7 +579,6 @@ impl Session {
         }
         self.apply_font_size();
         for &win in &wins {
-            self.sync_control_bar(win);
             self.relayout_if_changed(win);
             self.sync_tab_scroll(win);
             self.update_tooltip(win);
@@ -678,7 +679,10 @@ impl Session {
         if expired || ws.blink_wake_at.is_some_and(|t| t <= now) {
             self.redraw_layer(win, Layer::Grid);
         }
-        let blinking = self.active_pane(win).is_some_and(Pane::cursor_blinks);
+        // 遮罩下的光标不画，不为它定时。
+        let blinking = self
+            .active_pane(win)
+            .is_some_and(|p| p.control.local && p.cursor_blinks());
         let Some(ws) = self.windows.get_mut(win) else {
             return;
         };

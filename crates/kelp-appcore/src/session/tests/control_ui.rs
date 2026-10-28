@@ -1,10 +1,10 @@
-//! 被手机控制时桌面上的样子（方案 A）：终端照常画，网格区或 pane 顶部一条控制条，手机改过尺寸的
-//! 终端框出手机看到的范围，外圈描边。画在真实大小、有侧栏和 tab 的窗口里。设了
-//! `KELP_CONTROL_PREVIEW`（一个目录）时把每种情况存成 PNG，给人对照设计稿看。
+//! 被手机控制时桌面上的样子：终端区盖一块不透明的遮罩，写明谁在控制、手机在哪个终端，放一个
+//! Take Back Control 按钮；下面的终端不画。画在真实大小、有侧栏和 tab 的窗口里。设了
+//! `KELP_CONTROL_PREVIEW`（一个目录）时把每种情况存成 PNG，给人对照看。
 
 use super::*;
 use crate::remote::Operation;
-use crate::remote_chrome::{BAR_HEIGHT, bar, below_bar, button, contains};
+use crate::remote_chrome::{Mask, Notice, button, contains, place};
 use kelp_render::ui::{Rgba, TextLayout, TextStyle, UiFont, Weight};
 use kelp_term::input::{InputReceipt, InputStatus};
 
@@ -62,16 +62,20 @@ fn real_pane(app: &mut Session, id: PaneId) -> Pane {
     .unwrap()
 }
 
+fn set_title(app: &mut Session, id: PaneId, title: &str) {
+    app.main_message(MainMsg::CoreEvents(
+        id,
+        vec![TermEvent::Title(title.into())],
+    ));
+}
+
 fn open_real_tab(app: &mut Session, title: &str) -> (TabId, PaneId) {
     let tab = app.tab_ids.alloc();
     app.windows.get_mut(WIN).unwrap().tabs.open(tab);
     let id = app.panes.alloc();
     let pane = real_pane(app, id);
     app.panes.add_tab(tab, id, pane);
-    app.main_message(MainMsg::CoreEvents(
-        id,
-        vec![TermEvent::Title(title.into())],
-    ));
+    set_title(app, id, title);
     (tab, id)
 }
 
@@ -180,6 +184,13 @@ fn settle(h: &mut Offscreen) {
     panic!("the window kept asking for frames");
 }
 
+fn frames(app: &mut Session) -> Vec<WindowId> {
+    let mut v = Vec::new();
+    app.take_frames_wanted(&mut v);
+    v.sort_by_key(|w| w.0);
+    v
+}
+
 fn rect_of(h: &Offscreen, id: PaneId) -> Rect {
     let w = h.app.windows.view(WIN).unwrap();
     let mut layout = crate::pane_tree::Layout::default();
@@ -196,6 +207,17 @@ fn grid_area(h: &Offscreen) -> Rect {
     h.app.windows.view(WIN).unwrap().chrome.grid
 }
 
+/// 最近一帧画的遮罩。
+fn scene(h: &Offscreen) -> crate::session::remote_chrome::RemoteScene {
+    h.app
+        .windows
+        .view(WIN)
+        .unwrap()
+        .remote_drawn
+        .clone()
+        .unwrap()
+}
+
 /// 逻辑 pt 换成 `remote_under` 要的物理像素。
 fn px(at: (f32, f32)) -> (f64, f64) {
     (f64::from(at.0) * SCALE, f64::from(at.1) * SCALE)
@@ -205,25 +227,32 @@ fn center(r: Rect) -> (f32, f32) {
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
 }
 
-/// 把整个 Kelp 交给手机控制，手机打开 `id`、改成 `size`。返回连接。
-fn control_instance(
-    h: &mut Offscreen,
-    id: PaneId,
-    size: Option<GridSize>,
-) -> crate::remote::Connection {
+/// 手机连上并控制整个 Kelp。
+struct Phone {
+    connection: crate::remote::Connection,
+    view: crate::remote::View,
+    lease: crate::remote::Lease,
+}
+
+/// 把整个 Kelp 交给手机控制，手机打开 `id`、改成 `size`。
+fn control_instance(h: &mut Offscreen, id: PaneId, size: Option<GridSize>) -> Phone {
     let now = Instant::now();
-    let c = h.app.remote_open(DEVICE).unwrap();
-    let lease = h.app.remote_acquire_instance(c, now).unwrap();
-    h.app.remote_watch(c, id).unwrap();
+    let connection = h.app.remote_open(DEVICE).unwrap();
+    let lease = h.app.remote_acquire_instance(connection, now).unwrap();
+    let view = h.app.remote_watch(connection, id).unwrap();
     if let Some(size) = size {
         written(
             &h.app
-                .remote_operate_instance(c, id, lease, 1, Operation::Resize(size), now)
+                .remote_operate_instance(connection, id, lease, 1, Operation::Resize(size), now)
                 .unwrap(),
         );
     }
     settle(h);
-    c
+    Phone {
+        connection,
+        view,
+        lease,
+    }
 }
 
 /// 只把 `id` 交给手机控制，尺寸是 `size`。
@@ -268,6 +297,13 @@ fn colors_in(img: &(u32, u32, Vec<u8>), r: Rect) -> usize {
     seen.len()
 }
 
+/// 逻辑坐标 `at` 处的像素。
+fn pixel(img: &(u32, u32, Vec<u8>), at: (f32, f32)) -> [u8; 3] {
+    let (x, y) = ((at.0 as f64 * SCALE) as u32, (at.1 as f64 * SCALE) as u32);
+    let i = ((y * img.0 + x) * 4) as usize;
+    [img.2[i], img.2[i + 1], img.2[i + 2]]
+}
+
 fn save(name: &str, img: &(u32, u32, Vec<u8>)) {
     let Some(dir) = std::env::var_os("KELP_CONTROL_PREVIEW").map(PathBuf::from) else {
         return;
@@ -289,20 +325,39 @@ fn theme_name(light: bool) -> &'static str {
     if light { "light" } else { "dark" }
 }
 
-/// 终端第一行在控制条下面：控制条那一条里没有终端的字，第一行的字在控制条下面画出来。
-fn assert_bar_above_text(img: &(u32, u32, Vec<u8>), top: Rect, text: Rect, what: &str) {
-    // 控制条中间（图标和标题之间的空白）是淡强调色的底，不是终端背景。
-    let w = text.w.min(top.w);
-    assert!(
-        colors_in(
-            img,
-            Rect::new(top.x + 200.0, top.y + 2.0, (w - 400.0).max(10.0), 4.0)
-        ) <= 2,
-        "{what}: the bar's middle should be plain"
+/// 遮罩盖住了 `area`：左上角终端第一行的位置只有遮罩的底色（终端没画），颜色是终端背景混一点
+/// 强调色；中间画了字和按钮。
+fn assert_masked(h: &Offscreen, img: &(u32, u32, Vec<u8>), area: Rect, what: &str) {
+    let corner = Rect::new(
+        area.x + 2.0,
+        area.y + 2.0,
+        280.0_f32.min(area.w / 3.0),
+        40.0,
     );
+    assert_eq!(
+        colors_in(img, corner),
+        1,
+        "{what}: the terminal shows through"
+    );
+    let w = h.app.windows.view(WIN).unwrap();
+    let bg = w.renderer.theme().terminal.bg;
+    let want = crate::remote_chrome::fill(Rgba::rgb(bg.r, bg.g, bg.b), &w.renderer.theme().ui);
+    let got = pixel(img, (corner.x + 10.0, corner.y + 10.0));
+    for (g, w) in got.into_iter().zip([want.r, want.g, want.b]) {
+        assert!(
+            g.abs_diff(w) <= 3,
+            "{what}: {got:?} is not the mask {want:?}"
+        );
+    }
+    let mid = Rect::new(area.x + area.w / 2.0 - 80.0, area.y, 160.0, area.h);
+    assert!(colors_in(img, mid) > 2, "{what}: nothing drawn on the mask");
+}
+
+/// 终端的第一行画出来了（左上角有字）。
+fn assert_text(img: &(u32, u32, Vec<u8>), area: Rect, what: &str) {
     assert!(
-        colors_in(img, Rect::new(text.x, text.y, text.w.min(300.0), 40.0)) > 2,
-        "{what}: no terminal text below the bar"
+        colors_in(img, Rect::new(area.x, area.y, area.w.min(300.0), 40.0)) > 2,
+        "{what}: no terminal text"
     );
 }
 
@@ -318,262 +373,209 @@ fn scenario(
     });
 }
 
-/// 整个 Kelp 被控制，手机比 pane 小：控制条在网格区顶部，pane 排在它下面；终端靠左上画手机的
-/// 45×14，框起来，框外调暗。
+/// 整个 Kelp 被控制：一块遮罩盖住整个网格区，写着设备、说明和手机在看的终端；终端不画，
+/// 仍是手机的尺寸。
 #[test]
 #[cfg(target_os = "macos")]
-fn instance_control_with_a_smaller_phone() {
+fn instance_control_masks_the_terminal_area() {
     for light in [false, true] {
-        scenario("instance-smaller", light, move |h, _, panes| {
+        scenario("instance", light, move |h, _, panes| {
             let id = panes[0];
+            fill(&h.app, id);
             control_instance(h, id, Some(PHONE));
-            fill(&h.app, id);
             let img = pixels(h);
-            save(&format!("instance-smaller-{}", theme_name(light)), &img);
+            save(&format!("instance-{}", theme_name(light)), &img);
             let area = grid_area(h);
-            let top = bar(area);
-            let pane = rect_of(h, id);
-            assert_eq!(pane.y, top.y + BAR_HEIGHT, "panes sit below the bar");
+            assert_masked(h, &img, area, "instance");
             assert_eq!(h.app.panes.get(id).unwrap().size(), PHONE);
-            assert_bar_above_text(&img, top, pane, "instance smaller");
-            let w = h.app.windows.view(WIN).unwrap();
-            let scene = w.remote_drawn.as_ref().unwrap();
-            assert_eq!(scene.frames.len(), 1);
-            assert_eq!(scene.frames[0].2, format!("{DEVICE} · 45×14"));
-            assert!(scene.frames[0].1.w < pane.w && scene.frames[0].1.h < pane.h);
-            // 只有网格区顶部那一条，被控制的 pane 自己不再画控制条。
-            assert_eq!(scene.bars.len(), 1);
-            assert_eq!(scene.bars[0].0, top);
-            assert_eq!(scene.ring, Some(area));
-        });
-    }
-}
-
-/// 手机的尺寸和 pane 一样：框围着整个网格，没有调暗的地方也照样标出尺寸。
-#[test]
-#[cfg(target_os = "macos")]
-fn instance_control_with_a_phone_as_large_as_the_pane() {
-    for light in [false, true] {
-        scenario("instance-equal", light, move |h, _, panes| {
-            let id = panes[0];
-            control_instance(h, id, None);
-            let pane = rect_of(h, id);
-            let size = h
-                .app
-                .windows
-                .view(WIN)
-                .unwrap()
-                .renderer
-                .grid_size_for(pane);
-            let c = h.app.remote.instance.as_ref().unwrap().connection;
-            let lease = h.app.remote.instance.as_ref().unwrap().lease;
-            written(
-                &h.app
-                    .remote_operate_instance(
-                        c,
-                        id,
-                        lease,
-                        1,
-                        Operation::Resize(size),
-                        Instant::now(),
-                    )
-                    .unwrap(),
-            );
-            settle(h);
-            fill(&h.app, id);
-            let img = pixels(h);
-            save(&format!("instance-equal-{}", theme_name(light)), &img);
-            assert_eq!(h.app.panes.get(id).unwrap().size(), size.clamped());
-            assert_bar_above_text(&img, bar(grid_area(h)), pane, "instance equal");
-            let w = h.app.windows.view(WIN).unwrap();
-            let frame = &w.remote_drawn.as_ref().unwrap().frames[0];
-            assert_eq!(frame.2, format!("{DEVICE} · {}×{}", size.cols, size.rows));
-        });
-    }
-}
-
-/// 只控制一个 pane，手机比它小：控制条在那个 pane 顶部，旁边本地的 pane 不受影响。
-#[test]
-#[cfg(target_os = "macos")]
-fn pane_control_with_a_smaller_phone() {
-    for light in [false, true] {
-        scenario("pane-smaller", light, move |h, _, panes| {
-            let (id, other) = (panes[0], panes[1]);
-            fill(&h.app, other);
-            control_pane(h, id, PHONE);
-            fill(&h.app, id);
-            let img = pixels(h);
-            save(&format!("pane-smaller-{}", theme_name(light)), &img);
-            let rect = rect_of(h, id);
-            assert_bar_above_text(&img, bar(rect), below_bar(rect), "pane smaller");
-            // 终端的第一行在 pane 的控制条下面。
-            let frame = h
-                .app
-                .windows
-                .view(WIN)
-                .unwrap()
-                .remote_drawn
-                .as_ref()
-                .unwrap()
-                .frames[0]
-                .clone();
-            assert!(frame.1.y >= rect.y + BAR_HEIGHT, "{frame:?}");
-            let w = h.app.windows.view(WIN).unwrap();
-            let scene = w.remote_drawn.as_ref().unwrap();
-            assert_eq!(scene.bars.len(), 1);
-            assert_eq!(scene.bars[0].0, bar(rect));
+            let scene = scene(h);
+            assert_eq!(scene.masks.len(), 1);
+            let (rect, mask, hot) = &scene.masks[0];
+            assert_eq!(*rect, area);
+            assert!(!hot);
             assert_eq!(
-                scene.bars[0].1.title,
-                format!("{DEVICE} is controlling this terminal")
+                *mask,
+                Mask::full(
+                    Notice {
+                        title: format!("{DEVICE} is controlling Kelp"),
+                        detail: "Typing on this Mac is paused.",
+                    },
+                    Some("Claude Code".into())
+                )
             );
-            // 本地的 pane 照常：没有控制条，第一行就在 pane 顶上。
-            let local = rect_of(h, other);
-            assert!(colors_in(&img, Rect::new(local.x, local.y, 300.0, 30.0)) > 2);
-            assert!(h.app.panes.get(other).unwrap().control.local);
+            // pane 从网格区顶上开始：没有让出任何一条。
+            assert_eq!(rect_of(h, id).y, area.y);
         });
     }
 }
 
-/// 只控制一个 pane，手机和 pane 去掉控制条以后的区域一样大。
-#[test]
-#[cfg(target_os = "macos")]
-fn pane_control_with_a_phone_as_large_as_the_pane() {
-    for light in [false, true] {
-        scenario("pane-equal", light, move |h, _, panes| {
-            let (id, other) = (panes[0], panes[1]);
-            fill(&h.app, other);
-            let rect = rect_of(h, id);
-            let size = h
-                .app
-                .windows
-                .view(WIN)
-                .unwrap()
-                .renderer
-                .grid_size_for(below_bar(rect));
-            control_pane(h, id, size);
-            fill(&h.app, id);
-            let img = pixels(h);
-            save(&format!("pane-equal-{}", theme_name(light)), &img);
-            assert_bar_above_text(&img, bar(rect), below_bar(rect), "pane equal");
-            // 终端的第一行在 pane 的控制条下面。
-            let frame = h
-                .app
-                .windows
-                .view(WIN)
-                .unwrap()
-                .remote_drawn
-                .as_ref()
-                .unwrap()
-                .frames[0]
-                .clone();
-            assert!(frame.1.y >= rect.y + BAR_HEIGHT, "{frame:?}");
-            assert_eq!(h.app.panes.get(id).unwrap().size(), size.clamped());
-        });
-    }
-}
-
-/// 手机断开：标题换成断开，按钮不变，终端仍是手机的尺寸。
+/// 手机断开：标题换成断开，手机不再看任何终端，"Working in" 那一行去掉。
 #[test]
 #[cfg(target_os = "macos")]
 fn instance_control_after_the_phone_disconnects() {
     for light in [false, true] {
         scenario("instance-disconnected", light, move |h, _, panes| {
             let id = panes[0];
-            let c = control_instance(h, id, Some(PHONE));
-            h.app.remote_disconnect(c).unwrap();
-            settle(h);
             fill(&h.app, id);
+            let phone = control_instance(h, id, Some(PHONE));
+            h.app.remote_disconnect(phone.connection).unwrap();
+            settle(h);
             let img = pixels(h);
             save(
                 &format!("instance-disconnected-{}", theme_name(light)),
                 &img,
             );
-            let w = h.app.windows.view(WIN).unwrap();
-            let scene = w.remote_drawn.as_ref().unwrap();
-            assert_eq!(scene.bars[0].1.title, format!("{DEVICE} disconnected"));
-            assert_eq!(scene.frames[0].2, format!("{DEVICE} · 45×14"));
+            assert_masked(h, &img, grid_area(h), "disconnected");
+            let (_, mask, _) = scene(h).masks[0].clone();
+            assert_eq!(mask.notice.title, format!("{DEVICE} disconnected"));
+            assert_eq!(
+                mask.notice.detail,
+                "Typing on this Mac stays paused until you take back control."
+            );
+            assert_eq!(mask.working, None);
+            assert_eq!(h.app.panes.get(id).unwrap().size(), PHONE);
         });
     }
 }
 
-/// 实例租约放掉了、谁也没在控制：控制条写明，终端仍不能输入，收回按钮照旧。
+/// 实例租约放掉了、谁也没在控制：遮罩写明，终端仍不能输入，收回按钮照旧。
 #[test]
 #[cfg(target_os = "macos")]
 fn no_device_is_controlling_kelp() {
     for light in [false, true] {
         scenario("instance-unowned", light, move |h, _, panes| {
             let id = panes[0];
-            let c = control_instance(h, id, Some(PHONE));
-            let lease = h.app.remote.instance.as_ref().unwrap().lease;
+            fill(&h.app, id);
+            let phone = control_instance(h, id, Some(PHONE));
             h.app
-                .remote_release_instance(c, lease, Instant::now())
+                .remote_release_instance(phone.connection, phone.lease, Instant::now())
                 .unwrap();
             settle(h);
-            fill(&h.app, id);
             let img = pixels(h);
             save(&format!("instance-unowned-{}", theme_name(light)), &img);
-            let w = h.app.windows.view(WIN).unwrap();
-            let scene = w.remote_drawn.as_ref().unwrap();
-            assert_eq!(scene.bars[0].1.title, "No device is controlling Kelp");
-            // 框还在（终端仍是手机的尺寸），但谁也没在控制，不写设备名。
-            assert_eq!(scene.frames[0].2, "45×14");
-            assert!(w.control_bar);
+            assert_masked(h, &img, grid_area(h), "unowned");
+            let (_, mask, _) = scene(h).masks[0].clone();
+            assert_eq!(mask.notice.title, "No device is controlling Kelp");
+            assert_eq!(mask.working, None);
             assert!(!h.app.panes.get(id).unwrap().commit_text("x"));
         });
     }
 }
 
-/// 第一台设备的租约过期、第二台接管：框上的设备名跟着换成第二台，终端仍是第一台改的尺寸。
+/// 只控制一个 pane：紧凑的遮罩只盖那个 pane（标题和按钮），旁边本地的 pane 照常画。
 #[test]
 #[cfg(target_os = "macos")]
-fn the_frame_names_the_device_in_control() {
-    scenario("instance-second-device", false, move |h, _, panes| {
+fn pane_control_masks_only_that_pane() {
+    for light in [false, true] {
+        scenario("pane", light, move |h, _, panes| {
+            let (id, other) = (panes[0], panes[1]);
+            fill(&h.app, other);
+            fill(&h.app, id);
+            control_pane(h, id, PHONE);
+            let img = pixels(h);
+            save(&format!("pane-{}", theme_name(light)), &img);
+            let rect = rect_of(h, id);
+            assert_masked(h, &img, rect, "pane");
+            let scene = scene(h);
+            assert_eq!(scene.masks.len(), 1);
+            let (area, mask, _) = &scene.masks[0];
+            assert_eq!(*area, rect);
+            assert!(mask.compact && mask.working.is_none());
+            assert_eq!(
+                mask.notice.title,
+                format!("{DEVICE} is controlling this terminal")
+            );
+            let p = place(rect, true, false);
+            assert!(p.title.is_some() && p.detail.is_none() && p.badge.is_none());
+            // 本地的 pane 照常：第一行就在 pane 顶上。
+            assert_text(&img, rect_of(h, other), "local pane");
+            assert!(h.app.panes.get(other).unwrap().control.local);
+        });
+    }
+}
+
+/// 手机在看的终端标题很长："Working in" 那一行在文字宽度里省略，不伸到遮罩两边。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_long_title_is_truncated() {
+    scenario("instance-long-title", false, move |h, _, panes| {
         let id = panes[0];
         control_instance(h, id, Some(PHONE));
-        let deadline = h.app.remote.instance.as_ref().unwrap().deadline;
-        let label = |h: &mut Offscreen| {
-            settle(h);
-            let w = h.app.windows.view(WIN).unwrap();
-            let scene = w.remote_drawn.as_ref().unwrap();
-            (scene.bars[0].1.title.clone(), scene.frames[0].2.clone())
-        };
-        h.app.remote_tick(deadline);
-        assert!(h.app.remote.instance_unowned);
-        assert_eq!(
-            label(h),
-            (
-                "No device is controlling Kelp".to_owned(),
-                "45×14".to_owned()
-            )
-        );
-        let ipad = h.app.remote_open("Henry's iPad").unwrap();
-        h.app.remote_acquire_instance(ipad, deadline).unwrap();
-        assert_eq!(
-            label(h),
-            (
-                "Henry's iPad is controlling Kelp".to_owned(),
-                "Henry's iPad · 45×14".to_owned()
-            )
-        );
-        assert_eq!(h.app.panes.get(id).unwrap().size(), PHONE);
+        let long = "cargo run --release --bin kelp-remote-bench -- --iterations 100000 \
+                    --payload large --compare previous --report target/bench/remote.json";
+        set_title(&mut h.app, id, long);
+        settle(h);
+        let img = pixels(h);
+        save("instance-long-title-dark", &img);
+        let area = grid_area(h);
+        let (_, mask, _) = scene(h).masks[0].clone();
+        assert_eq!(mask.working.as_deref(), Some(long));
+        let y = place(area, false, true).working.unwrap();
+        let cx = area.x + area.w / 2.0;
+        // 文字最宽 520 pt，居中：两边各留出一段只有底色。
+        let band = |x0: f32, x1: f32| Rect::new(x0, y - 12.0, x1 - x0, 16.0);
+        assert!(colors_in(&img, band(cx - 200.0, cx + 200.0)) > 2, "no text");
+        assert_eq!(colors_in(&img, band(area.x + 2.0, cx - 262.0)), 1);
+        assert_eq!(colors_in(&img, band(cx + 262.0, area.x + area.w - 2.0)), 1);
     });
 }
 
-/// 谁也没在控制时控制条上的 Take Back Control 一样能按：命中测试按整个 Kelp 算（按钮在网格区
-/// 顶部那一条上），按下松开就收回。指针离开窗口时按钮的高亮跟着清掉。
+/// 手机换了终端、改了标题、关掉了它在看的终端：每个窗口的遮罩都跟着重画，不只是那个终端
+/// 所在的窗口；不在看任何终端时没有 "Working in" 那一行。
+#[test]
+#[cfg(target_os = "macos")]
+fn every_mask_follows_the_phone() {
+    scenario("instance-follow", false, move |h, _, panes| {
+        let id = panes[0];
+        h.attach(WIN2, 0);
+        let there = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+        let phone = control_instance(h, id, Some(PHONE));
+        let working = |app: &Session| app.instance_mask().unwrap().working;
+        assert_eq!(working(&h.app).as_deref(), Some("Claude Code"));
+        frames(&mut h.app);
+        // 手机换到 WIN2 的终端：先关旧的 view，再开新的。
+        h.app.remote_unwatch(phone.connection, phone.view).unwrap();
+        assert_eq!(working(&h.app), None);
+        assert_eq!(frames(&mut h.app), [WIN, WIN2], "unwatch");
+        let view = h.app.remote_watch(phone.connection, there.pane).unwrap();
+        assert_eq!(frames(&mut h.app), [WIN, WIN2], "watch");
+        set_title(&mut h.app, there.pane, "vim notes.md");
+        assert_eq!(working(&h.app).as_deref(), Some("vim notes.md"));
+        assert!(frames(&mut h.app).contains(&WIN), "WIN shows the new title");
+        // 别的终端改标题不碰 WIN2 的遮罩。
+        set_title(&mut h.app, id, "renamed");
+        assert_eq!(frames(&mut h.app), [WIN]);
+        // WIN 里的画面跟着换。
+        settle(h);
+        assert_eq!(scene(h).masks[0].1.working.as_deref(), Some("vim notes.md"));
+        // 关掉手机在看的终端：WIN 的遮罩去掉那一行。
+        h.app.close_tab(there.tab);
+        assert_eq!(working(&h.app), None);
+        assert!(frames(&mut h.app).contains(&WIN), "WIN after the close");
+        // 别的连接开 view 不影响遮罩。
+        let other = h.app.remote_open("Henry's iPad").unwrap();
+        h.app.remote_watch(other, id).unwrap();
+        assert_eq!(frames(&mut h.app), []);
+        assert_eq!(working(&h.app), None);
+        let _ = view;
+    });
+}
+
+/// 谁也没在控制时遮罩上的 Take Back Control 一样能按：命中测试按整个 Kelp 算，按下松开就
+/// 收回。指针离开窗口时按钮的高亮跟着清掉。
 #[test]
 #[cfg(target_os = "macos")]
 fn the_button_takes_back_when_no_device_controls() {
     scenario("instance-unowned-hit", false, move |h, _, panes| {
         let id = panes[0];
-        let c = control_instance(h, id, Some(PHONE));
-        let lease = h.app.remote.instance.as_ref().unwrap().lease;
+        let phone = control_instance(h, id, Some(PHONE));
         h.app
-            .remote_release_instance(c, lease, Instant::now())
+            .remote_release_instance(phone.connection, phone.lease, Instant::now())
             .unwrap();
         settle(h);
         assert!(h.app.remote.instance_unowned);
-        let b = button(bar(grid_area(h)));
+        let mask = h.app.instance_mask().unwrap();
+        let b = button(grid_area(h), &mask);
         assert_eq!(
             h.app.remote_under(WIN, px(center(b))).map(|(_, b)| b),
             Some(true)
@@ -589,31 +591,30 @@ fn the_button_takes_back_when_no_device_controls() {
         assert!(!h.app.remote.instance_unowned);
         assert!(h.app.panes.get(id).unwrap().control.local);
         settle(h);
-        assert!(!h.app.windows.view(WIN).unwrap().control_bar);
+        assert!(scene(h).masks.is_empty());
     });
 }
 
-/// 收回以后控制条、框和描边都没了，pane 回到整个网格区，终端回到桌面的尺寸。
+/// 收回以后遮罩没了，终端立刻整个画出来（遮着时来的输出也在），回到桌面的尺寸。
 #[test]
 #[cfg(target_os = "macos")]
-fn taking_back_control_restores_the_full_grid() {
+fn taking_back_control_draws_the_terminal_again() {
     scenario("instance-restored", false, move |h, _, panes| {
         let id = panes[0];
         control_instance(h, id, Some(PHONE));
+        // 遮着时来的输出：不画。
+        fill(&h.app, id);
+        let img = pixels(h);
+        assert_masked(h, &img, grid_area(h), "before");
         h.app.take_local_control(id).unwrap();
+        assert_eq!(frames(&mut h.app), [WIN], "taking back asks for a frame");
         settle(h);
-        assert!(!h.app.windows.view(WIN).unwrap().control_bar);
-        assert_eq!(rect_of(h, id).y, grid_area(h).y);
-        let scene = h
-            .app
-            .windows
-            .view(WIN)
-            .unwrap()
-            .remote_drawn
-            .clone()
-            .unwrap();
-        assert!(scene.bars.is_empty() && scene.frames.is_empty() && scene.ring.is_none());
+        let img = pixels(h);
+        save("instance-restored-dark", &img);
+        assert!(scene(h).masks.is_empty());
         let pane = rect_of(h, id);
+        assert_eq!(pane.y, grid_area(h).y);
+        assert_text(&img, pane, "restored");
         let size = h
             .app
             .windows
@@ -625,71 +626,34 @@ fn taking_back_control_restores_the_full_grid() {
     });
 }
 
-/// 手机没打开的 pane 在整个 Kelp 被控制时仍然跟着布局：控制条让出的高度不会裁掉它的最后几行。
+/// 命中测试只认遮罩上的按钮；遮罩的其余地方（标题、空白）吃掉鼠标、不收回。
 #[test]
 #[cfg(target_os = "macos")]
-fn unwatched_panes_follow_the_layout_below_the_bar() {
-    scenario("instance-unwatched", false, move |h, _, panes| {
-        let id = panes[0];
-        let before = h.app.panes.get(id).unwrap().size();
-        control_instance(h, id, None);
-        let pane = rect_of(h, id);
-        let fit = h
-            .app
-            .windows
-            .view(WIN)
-            .unwrap()
-            .renderer
-            .grid_size_for(pane);
-        let now = h.app.panes.get(id).unwrap().size();
-        assert_eq!(now, fit.clamped());
-        assert!(
-            now.rows < before.rows,
-            "{now:?} should be shorter than {before:?}"
-        );
-        assert!(h.app.panes.get(id).unwrap().phone_frame().is_none());
-        assert!(
-            h.app
-                .windows
-                .view(WIN)
-                .unwrap()
-                .remote_drawn
-                .as_ref()
-                .unwrap()
-                .frames
-                .is_empty()
-        );
-    });
-}
-
-/// 命中测试只认控制条上的按钮；终端区（包括以前按钮所在的 pane 中间）吃掉鼠标、不收回。
-#[test]
-#[cfg(target_os = "macos")]
-fn only_the_new_button_takes_back_control() {
+fn only_the_button_takes_back_control() {
     scenario("instance-hit", false, move |h, _, panes| {
         let id = panes[0];
         control_instance(h, id, Some(PHONE));
         let area = grid_area(h);
-        let b = button(bar(area));
+        let mask = h.app.instance_mask().unwrap();
+        let placed = place(area, false, true);
+        let b = button(area, &mask);
+        assert_eq!(b, placed.button);
         assert_eq!(
             h.app.remote_under(WIN, px(center(b))).map(|(_, b)| b),
             Some(true)
         );
-        // 以前的按钮在网格区正中偏下；现在那里是终端区，不是按钮。
-        let old = crate::remote_chrome::contains(area, center(area));
-        assert!(old);
-        assert_eq!(
-            h.app.remote_under(WIN, px(center(area))).map(|(_, b)| b),
-            Some(false)
-        );
-        // 控制条上按钮以外的地方也不是按钮。
-        let title = (area.x + 80.0, area.y + BAR_HEIGHT / 2.0);
-        assert_eq!(
-            h.app.remote_under(WIN, px(title)).map(|(_, b)| b),
-            Some(false)
-        );
+        let title = (center(area).0, placed.title.unwrap() - 5.0);
+        let corner = (area.x + 10.0, area.y + 10.0);
+        let below = (center(b).0, b.y + b.h + 4.0);
+        for spot in [title, corner, below] {
+            assert_eq!(
+                h.app.remote_under(WIN, px(spot)).map(|(_, b)| b),
+                Some(false),
+                "{spot:?}"
+            );
+        }
         let left = Some(kelp_core::MouseButton::Left);
-        for spot in [center(area), title] {
+        for spot in [title, corner, below] {
             ws_mut(&mut h.app).pointer = Some(px(spot));
             assert!(h.app.remote_mouse_button(WIN, left, true));
             assert!(h.app.remote_mouse_button(WIN, left, false));
@@ -698,6 +662,11 @@ fn only_the_new_button_takes_back_control() {
                 "a click away from the button took back"
             );
         }
+        // 网格区外（侧栏）不归遮罩管。
+        assert_eq!(
+            h.app.remote_under(WIN, px((area.x - 5.0, center(area).1))),
+            None
+        );
         ws_mut(&mut h.app).pointer = Some(px(center(b)));
         assert!(h.app.remote_mouse_button(WIN, left, true));
         assert!(h.app.remote_mouse_button(WIN, left, false));
@@ -706,34 +675,29 @@ fn only_the_new_button_takes_back_control() {
     });
 }
 
-/// 按 pane 控制时按钮在那个 pane 的控制条上；别的 pane 不归它管。
+/// 按 pane 控制时按钮在那个 pane 的遮罩上；别的 pane 不归它管。
 #[test]
 #[cfg(target_os = "macos")]
-fn the_pane_button_is_on_the_pane_bar() {
+fn the_pane_button_is_on_the_pane_mask() {
     scenario("pane-hit", false, move |h, _, panes| {
         let (id, other) = (panes[0], panes[1]);
         control_pane(h, id, PHONE);
         let rect = rect_of(h, id);
-        let b = button(bar(rect));
+        let b = place(rect, true, false).button;
         assert_eq!(h.app.remote_under(WIN, px(center(b))), Some((id, true)));
-        assert_eq!(
-            h.app.remote_under(WIN, px(center(below_bar(rect)))),
-            Some((id, false))
-        );
+        let corner = (rect.x + 10.0, rect.y + 10.0);
+        assert_eq!(h.app.remote_under(WIN, px(corner)), Some((id, false)));
         assert_eq!(h.app.remote_under(WIN, px(center(rect_of(h, other)))), None);
         // 按钮的高亮跟着指针，变了才要帧。
         h.app.hover(WIN, px(center(b)));
         assert_eq!(ws(&h.app).remote_hot, Some(id));
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(!v.is_empty(), "the button lit up");
+        assert!(!frames(&mut h.app).is_empty(), "the button lit up");
         h.app.render(WIN);
-        h.app.take_frames_wanted(&mut Vec::new());
+        frames(&mut h.app);
+        assert!(scene(h).masks[0].2, "drawn lit");
         h.app.hover(WIN, px((center(b).0 + 1.0, center(b).1)));
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(v.is_empty(), "moving on the same button");
-        h.app.hover(WIN, px(center(below_bar(rect))));
+        assert!(frames(&mut h.app).is_empty(), "moving on the same button");
+        h.app.hover(WIN, px(corner));
         assert_eq!(ws(&h.app).remote_hot, None);
         // 收回控制后按钮不在了，高亮也要清掉，下次再被控制时不会带着旧高亮。
         h.app.hover(WIN, px(center(b)));
@@ -766,7 +730,7 @@ fn the_menu_command_is_available_only_while_controlled() {
         h.app.perform(WIN, Action::TakeBackControl);
         assert!(h.app.panes.get(id).unwrap().control.local);
         assert!(!available(&h.app));
-        let c = control_instance(h, id, None);
+        control_instance(h, id, None);
         assert!(available(&h.app));
         assert!(
             !commands::available(
@@ -781,52 +745,88 @@ fn the_menu_command_is_available_only_while_controlled() {
         h.app.perform(WIN, Action::TakeBackControl);
         assert!(h.app.remote.instance.is_none());
         assert!(!available(&h.app));
-        let _ = c;
+        settle(h);
+        assert!(scene(h).masks.is_empty(), "the menu cleared the mask");
     });
 }
 
-/// 被控制的窗口闲着：状态没变时不重建控制条、不要帧；指针在终端区里挪动也不要帧。
+/// 被控制的窗口闲着：状态没变时不重建遮罩、不要帧；指针在遮罩上挪动、终端有输出、光标该闪时
+/// 都不要帧。收回以后输出照常要帧。
 #[test]
 #[cfg(target_os = "macos")]
 fn an_idle_controlled_window_stays_asleep() {
     scenario("instance-idle", false, move |h, _, panes| {
         let id = panes[0];
+        // 闪烁的光标：收回以后要定时醒来，遮着时不要。
+        h.app
+            .panes
+            .get(id)
+            .unwrap()
+            .core()
+            .lock()
+            .advance(b"\x1b[1 q", Instant::now());
+        settle(h);
         control_instance(h, id, Some(PHONE));
         // 测试的钟拨到以后：开窗口时的动画（tab 滑动之类）按这个钟早就结束了。
         h.app.clock = Some(Instant::now() + Duration::from_secs(10));
         settle(h);
-        // 不变就不重建：再画一帧，控制条的列表还是那一版，也不再要帧。
+        // 不变就不重建：再画一帧，遮罩的列表还是那一版，也不再要帧。
         let before = h.app.windows.view_mut(WIN).unwrap().remote_ui.revision();
         // 要这一帧的是测试自己：先取走，画完再看有没有新要的。
         h.app.redraw(WIN);
-        h.app.take_frames_wanted(&mut Vec::new());
+        frames(&mut h.app);
         h.app.render(WIN);
         assert_eq!(
             h.app.windows.view_mut(WIN).unwrap().remote_ui.revision(),
             before
         );
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(v.is_empty(), "an idle controlled window asked for a frame");
-        // 指针在终端区里挪动不要帧（不在按钮上，高亮没变）。
-        let pane = rect_of(h, id);
-        h.app.hover(WIN, px(center(pane)));
-        h.app.hover(WIN, px((center(pane).0 + 5.0, center(pane).1)));
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(v.is_empty(), "hovering the terminal asked for a frame");
-        // tick 的时间用真的钟：测试的钟在租约到期以后，到期会收回控制、要一帧。
+        assert!(
+            frames(&mut h.app).is_empty(),
+            "an idle window asked for a frame"
+        );
+        // 指针在遮罩上（不在按钮上）挪动不要帧。
+        let area = grid_area(h);
+        h.app.hover(WIN, px((area.x + 20.0, area.y + 20.0)));
+        h.app.hover(WIN, px((area.x + 25.0, area.y + 20.0)));
+        assert!(frames(&mut h.app).is_empty(), "hovering asked for a frame");
+        // 终端有输出：不为它画，唤醒闸马上放开（后面的输出照常唤醒标题的活动标记）。
+        let gate = &h.app.panes.get(id).unwrap().wakeup;
+        gate.reset();
+        assert!(gate.arm());
+        h.app.main_message(MainMsg::Wakeup(id));
+        assert!(frames(&mut h.app).is_empty(), "output under the mask");
+        let gate = &h.app.panes.get(id).unwrap().wakeup;
+        assert!(gate.arm(), "gate released");
+        gate.reset();
+        // 光标闪烁打开（10 s 没有输入输出才停，从现在算）。tick 的时间用真的钟：测试的钟在租约
+        // 到期以后，到期会收回控制、要一帧。
+        ws_mut(&mut h.app).blink = crate::blink::Blink::new(true, Instant::now());
         h.app.tick(Instant::now());
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(v.is_empty(), "a tick asked for a frame");
+        assert!(frames(&mut h.app).is_empty(), "a tick asked for a frame");
+        assert_eq!(ws(&h.app).blink_wake_at, None, "the hidden cursor blinks");
+        // 收回：光标重新定时闪，输出要帧。
+        h.app.take_local_control(id).unwrap();
+        h.app.clock = None;
+        settle(h);
+        ws_mut(&mut h.app).blink = crate::blink::Blink::new(true, Instant::now());
+        h.app.tick(Instant::now());
+        assert!(
+            ws(&h.app).blink_wake_at.is_some(),
+            "the cursor blinks again"
+        );
+        frames(&mut h.app);
+        let gate = &h.app.panes.get(id).unwrap().wakeup;
+        gate.reset();
+        assert!(gate.arm());
+        h.app.main_message(MainMsg::Wakeup(id));
+        assert_eq!(frames(&mut h.app), [WIN], "output after taking back");
     });
 }
 
-/// 被控制时按键：不进终端，控制条闪一下；闪完不再要帧。
+/// 被控制时按键：不进终端，遮罩上的按钮闪一下；闪完不再要帧。
 #[test]
 #[cfg(target_os = "macos")]
-fn a_blocked_key_flashes_the_bar_once() {
+fn a_blocked_key_flashes_the_button_once() {
     scenario("instance-flash", false, move |h, _, panes| {
         let id = panes[0];
         control_instance(h, id, Some(PHONE));
@@ -852,62 +852,46 @@ fn a_blocked_key_flashes_the_bar_once() {
             let mut held = key('Z');
             held.event.state = state;
             h.app.handle_key(WIN, held);
-            assert_eq!(ws(&h.app).control_flash, None, "{state:?} flashed the bar");
+            assert_eq!(ws(&h.app).control_flash, None, "{state:?} flashed");
         }
         // 按键和输入法提交的字各自都会闪。
         h.app.handle_key(WIN, key('Z'));
-        assert_eq!(ws(&h.app).control_flash, Some(t0), "a key flashes the bar");
+        assert_eq!(ws(&h.app).control_flash, Some(t0), "a key flashes");
         ws_mut(&mut h.app).control_flash = None;
         h.app.ime_commit(WIN, "Q");
-        assert_eq!(
-            ws(&h.app).control_flash,
-            Some(t0),
-            "committed text flashes the bar"
-        );
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert_eq!(v, [WIN], "the flash starts");
+        assert_eq!(ws(&h.app).control_flash, Some(t0), "committed text flashes");
+        assert_eq!(frames(&mut h.app), [WIN], "the flash starts");
         let mut flashed = Vec::new();
         for ms in [0, 100, 200, 300, 400] {
             h.app.clock = Some(t0 + Duration::from_millis(ms));
             h.app.render(WIN);
-            flashed.push(
-                h.app
-                    .windows
-                    .view(WIN)
-                    .unwrap()
-                    .remote_drawn
-                    .as_ref()
-                    .unwrap()
-                    .flash,
-            );
-            let mut v = Vec::new();
-            h.app.take_frames_wanted(&mut v);
-            assert_eq!(v, [WIN], "the flash is still running at {ms} ms");
+            flashed.push(scene(h).flash);
+            assert_eq!(frames(&mut h.app), [WIN], "still flashing at {ms} ms");
         }
         assert!(flashed.windows(2).all(|p| p[0] > p[1]), "{flashed:?}");
+        // 闪的时候按钮外面有一圈，和不闪时画的不一样。
+        h.app.clock = Some(t0);
+        let lit = pixels(h);
+        save("instance-flash-dark", &lit);
+        frames(&mut h.app);
         h.app.clock = Some(t0 + crate::remote_chrome::FLASH);
         h.app.render(WIN);
-        assert_eq!(
-            h.app
-                .windows
-                .view(WIN)
-                .unwrap()
-                .remote_drawn
-                .as_ref()
-                .unwrap()
-                .flash,
-            0
-        );
+        assert_eq!(scene(h).flash, 0);
         assert_eq!(ws(&h.app).control_flash, None);
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(v.is_empty(), "the flash ended but frames keep coming");
+        assert!(frames(&mut h.app).is_empty(), "frames after the flash");
+        let calm = pixels(h);
+        frames(&mut h.app);
+        let b = button(grid_area(h), &h.app.instance_mask().unwrap());
+        let ring = Rect::new(b.x - 5.0, b.y + b.h / 2.0 - 2.0, 4.0, 4.0);
+        assert_eq!(colors_in(&calm, ring), 1);
+        assert_ne!(
+            pixel(&lit, (b.x - 4.0, b.y + b.h / 2.0)),
+            pixel(&calm, (b.x - 4.0, b.y + b.h / 2.0)),
+            "no ring while flashing"
+        );
         // tick 的时间用真的钟：测试的钟在租约到期以后，到期会收回控制、要一帧。
         h.app.tick(Instant::now());
-        let mut v = Vec::new();
-        h.app.take_frames_wanted(&mut v);
-        assert!(v.is_empty(), "a tick after the flash asked for a frame");
+        assert!(frames(&mut h.app).is_empty(), "a tick after the flash");
         // 按键没有进终端：内核里没有回显出来的字。
         std::thread::sleep(Duration::from_millis(100));
         let mut out = kelp_core::RenderSnapshot::default();
@@ -927,10 +911,10 @@ fn a_blocked_key_flashes_the_bar_once() {
     });
 }
 
-/// VoiceOver：收回按钮是新的矩形，说明读控制条上的标题和说明；网格那一块不含控制条。
+/// VoiceOver：收回按钮是遮罩上的那个矩形，说明读遮罩上的每一行；网格那一块是整个网格区。
 #[test]
 #[cfg(target_os = "macos")]
-fn voiceover_reads_the_bar() {
+fn voiceover_reads_the_mask() {
     scenario("instance-a11y", false, |h, _, panes| {
         let id = panes[0];
         control_instance(h, id, Some(PHONE));
@@ -941,18 +925,43 @@ fn voiceover_reads_the_bar() {
             .iter()
             .find(|i| matches!(i, A11yItem::TakeControl { .. }))
             .unwrap();
-        assert_eq!(item.rect(), button(bar(area)));
+        assert_eq!(item.rect(), place(area, false, true).button);
         assert_eq!(item.label(), Some("Take Back Control"));
         assert_eq!(
             item.help(),
-            Some("Henry's iPhone is controlling Kelp. Typing on this Mac is paused.")
+            Some(
+                "Henry's iPhone is controlling Kelp. Typing on this Mac is paused. \
+                 Working in Claude Code."
+            )
         );
-        assert_eq!(chrome.grid, below_bar(area));
+        assert_eq!(chrome.grid, area);
         assert!(
             h.app
                 .a11y_perform(WIN, item.kind(), item.id(), A11yAction::Press)
         );
         assert!(h.app.remote.instance.is_none());
+    });
+}
+
+/// 按 pane 控制时 VoiceOver 的按钮在那个 pane 的遮罩上，说明照样读全（紧凑版画不下说明）。
+#[test]
+#[cfg(target_os = "macos")]
+fn voiceover_reads_the_pane_mask() {
+    scenario("pane-a11y", false, |h, _, panes| {
+        let id = panes[0];
+        control_pane(h, id, PHONE);
+        let chrome = h.app.a11y_chrome(WIN).unwrap();
+        let item = chrome
+            .items
+            .iter()
+            .find(|i| matches!(i, A11yItem::TakeControl { .. }))
+            .unwrap();
+        assert_eq!(item.id(), id.get());
+        assert_eq!(item.rect(), place(rect_of(h, id), true, false).button);
+        assert_eq!(
+            item.help(),
+            Some("Henry's iPhone is controlling this terminal. Typing in this terminal is paused.")
+        );
     });
 }
 
@@ -964,7 +973,7 @@ fn the_button_title_fits() {
     let w = h.app.windows.view(WIN).unwrap();
     let style = TextStyle {
         font: UiFont::System,
-        size_pt: 11.5,
+        size_pt: crate::remote_chrome::LABEL_PT,
         weight: Weight::Semibold,
         color: Rgba::rgb(0, 0, 0),
     };
@@ -973,13 +982,11 @@ fn the_button_title_fits() {
         &style,
         TextLayout::default(),
     );
-    assert!(
-        m.width + 16.0 <= button(bar(grid_area(&h))).w,
-        "{} does not fit",
-        m.width
+    let mask = Mask::full(
+        Notice::for_instance(&crate::remote::Owner::Unowned).unwrap(),
+        None,
     );
-    assert!(contains(
-        button(bar(grid_area(&h))),
-        center(button(bar(grid_area(&h))))
-    ));
+    let b = button(grid_area(&h), &mask);
+    assert!(m.width + 16.0 <= b.w, "{} does not fit", m.width);
+    assert!(contains(b, center(b)));
 }

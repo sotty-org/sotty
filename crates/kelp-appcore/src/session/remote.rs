@@ -63,6 +63,7 @@ impl Session {
         }
         let view = remote::View(remote::id());
         self.remote.views.insert(view, (connection, terminal));
+        self.watched_changed(connection);
         Ok(view)
     }
 
@@ -89,6 +90,7 @@ impl Session {
     ) -> Result<(), Error> {
         let id = self.remote_view(connection, view)?;
         self.remote.views.remove(&view);
+        self.watched_changed(connection);
         if self.remote.instance.is_none()
             && !self
                 .remote

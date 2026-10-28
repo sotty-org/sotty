@@ -338,8 +338,8 @@ impl Session {
             }
             return;
         }
-        // 别的设备在控制：按键不进终端，也不记成按着（松开时没有要交的）。控制条闪一下，提醒
-        // 用 Take Back Control；按住不放的重复不再闪。
+        // 别的设备在控制：按键不进终端，也不记成按着（松开时没有要交的）。遮罩上的按钮闪一下，
+        // 提醒用 Take Back Control；按住不放的重复不再闪。
         if !pane.control.local {
             if input.event.state == KeyState::Press {
                 self.flash_control(win);

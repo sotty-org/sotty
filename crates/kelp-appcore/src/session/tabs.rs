@@ -481,9 +481,14 @@ impl Session {
             self.end_split_drag(win);
         }
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
+        let watched = self.phone_pane() == Some(id);
         let (outcome, pane) = self.panes.close(id);
         if let Some(pane) = pane {
             self.tokens.remove(&pane.pane_id);
+        }
+        // 手机在看的终端关了：每个窗口遮罩上的 "Working in" 那一行跟着去掉。
+        if watched {
+            self.instance_mask_changed();
         }
         self.forget_unused_roots();
         info!("closed {id:?} in {tab:?}: {outcome:?}");
@@ -581,9 +586,16 @@ impl Session {
         }
         let left = ws.tabs.len();
         self.tab_uids.remove(&id);
+        let watched = self
+            .phone_pane()
+            .is_some_and(|pane| self.panes.tab_of(pane) == Some(id));
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         for pane in self.panes.remove_tab(id) {
             self.tokens.remove(&pane.pane_id);
+        }
+        // 手机在看的终端关了：每个窗口遮罩上的 "Working in" 那一行跟着去掉。
+        if watched {
+            self.instance_mask_changed();
         }
         self.forget_tab_groups(id);
         info!("closed {id:?}, {left} tabs");

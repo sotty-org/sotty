@@ -1,26 +1,23 @@
 use super::*;
-use crate::remote_chrome::Notice;
+use crate::remote_chrome::Mask;
+use kelp_render::ui::Rgba;
 
 impl Session {
     /// 指针下是不是被控制的区域、在不在收回按钮上。按当前的布局找，不用上一帧的缓存；resize 或
-    /// 拖动 pane 后不会命中旧按钮。整个 Kelp 被控制时是整个网格区（控制条和下面的 pane），
-    /// 按 pane 控制时是那个 pane。按钮只认控制条上的那个矩形；区域里的其余地方吃掉鼠标，不交给
-    /// 终端，也不能选中文字。
+    /// 拖动 pane 后不会命中旧按钮。整个 Kelp 被控制时是整个网格区，按 pane 控制时是那个 pane。
+    /// 按钮只认遮罩上的那个矩形；区域里的其余地方吃掉鼠标，不交给终端，也不能选中文字。
     pub(super) fn remote_under(&self, win: WindowId, pos: (f64, f64)) -> Option<(PaneId, bool)> {
         let w = self.windows.view(win)?;
         let at = Self::logical(w, pos);
-        let on_button = |area: Rect| {
-            crate::remote_chrome::contains(
-                crate::remote_chrome::button(crate::remote_chrome::bar(area)),
-                at,
-            )
+        let on_button = |area: Rect, mask: &Mask| {
+            crate::remote_chrome::contains(crate::remote_chrome::button(area, mask), at)
         };
-        if self.remote.instance.is_some() || self.remote.instance_unowned {
+        if let Some(mask) = self.instance_mask() {
             let area = w.chrome.grid;
             return crate::remote_chrome::contains(area, at).then(|| {
                 (
                     self.active_pane_id(win).unwrap_or(PaneId::from_raw(0)),
-                    on_button(area),
+                    on_button(area, &mask),
                 )
             });
         }
@@ -31,9 +28,8 @@ impl Session {
         let mut layout = crate::pane_tree::Layout::default();
         tree.layout(&layout_params(w), &mut layout);
         layout.panes.iter().find_map(|&(id, rect)| {
-            let pane = self.panes.get(id)?;
-            (!pane.control.local && crate::remote_chrome::contains(rect, at))
-                .then(|| (id, on_button(rect)))
+            let mask = self.panes.get(id)?.control_notice().map(Mask::compact)?;
+            crate::remote_chrome::contains(rect, at).then(|| (id, on_button(rect, &mask)))
         })
     }
 
@@ -48,19 +44,51 @@ impl Session {
         }
     }
 
-    /// 整个 Kelp 被控制的状态变了：控制条出现或消失，pane 让开或收回那一条高度（下一轮按新的
-    /// 网格区 resize 手机没改过尺寸的 pane）。
-    pub(super) fn sync_control_bar(&mut self, win: WindowId) {
-        let want = self.remote.instance.is_some() || self.remote.instance_unowned;
-        if let Some(w) = self.windows.view_mut(win)
-            && w.control_bar != want
+    /// 控制实例的手机正在看的终端：这条连接最近打开的 view。手机一次只看一个终端，换终端时先
+    /// 关掉旧的 view；view 的编号只增不减，最大的就是最近打开的。
+    pub(super) fn phone_pane(&self) -> Option<PaneId> {
+        let connection = self.remote.instance.as_ref()?.connection;
+        self.remote
+            .views
+            .iter()
+            .filter(|(_, (c, _))| *c == connection)
+            .max_by_key(|(view, _)| view.0)
+            .map(|(_, &(_, pane))| pane)
+    }
+
+    /// 整个 Kelp 被控制、或者实例租约放掉以后谁也没在控制时，每个窗口终端区上的遮罩。
+    pub(super) fn instance_mask(&self) -> Option<Mask> {
+        let working = self
+            .phone_pane()
+            .and_then(|id| self.panes.get(id))
+            .map(|pane| pane.title.clone());
+        Some(Mask::full(self.instance_notice()?, working))
+    }
+
+    /// `connection` 打开或关掉了一个 view：它控制着整个 Kelp 时，遮罩上写的终端可能换了。
+    pub(super) fn watched_changed(&self, connection: crate::remote::Connection) {
+        if self
+            .remote
+            .instance
+            .as_ref()
+            .is_some_and(|r| r.connection == connection)
         {
-            w.control_bar = want;
-            self.grid_changed(win);
+            self.instance_mask_changed();
         }
     }
 
-    /// 被控制的窗口里按了键：按键不进终端，控制条闪一下。只要一帧，之后每帧按剩下的强度画，
+    /// 遮罩上的字变了（手机换了终端、手机在看的终端改了标题或关掉了）：整个 Kelp 被控制时每个
+    /// 窗口都有遮罩，都要重画网格层。
+    pub(super) fn instance_mask_changed(&self) {
+        if self.remote.instance.is_none() && !self.remote.instance_unowned {
+            return;
+        }
+        for win in self.windows.ids() {
+            self.redraw_layer(win, Layer::Grid);
+        }
+    }
+
+    /// 被控制的窗口里按了键：按键不进终端，遮罩上的按钮闪一下。只要一帧，之后每帧按剩下的强度画，
     /// 闪完就不再要帧（`paint_frame`）。
     pub(super) fn flash_control(&mut self, win: WindowId) {
         let now = self.now();
@@ -150,9 +178,6 @@ impl Session {
         for pending in &mut self.image_pastes {
             pending.panes.retain(|&id| id != pane);
         }
-        for win in self.windows.ids() {
-            self.sync_control_bar(win);
-        }
         let Some(win) = self
             .panes
             .tab_of(pane)
@@ -192,103 +217,66 @@ impl Session {
     }
 }
 
-/// 这一帧被控制的标记要画成什么样。和上一帧一样就不重建 `remote_ui`。
+/// 这一帧的遮罩要画成什么样。和上一帧一样就不重建 `remote_ui`。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct RemoteScene {
-    /// 控制条：矩形、说明、按钮高亮。
-    pub(super) bars: Vec<(Rect, Notice, bool)>,
-    /// 手机看到的范围：pane 里画终端的那一块、手机尺寸的网格、角上的标签。
-    pub(super) frames: Vec<(Rect, Rect, String)>,
-    /// 外圈描边围着的网格区。
-    pub(super) ring: Option<Rect>,
+    /// 每块遮罩：盖住的区域、写什么、按钮高亮。
+    pub(super) masks: Vec<(Rect, Mask, bool)>,
     /// 闪烁的强度，量化到 0–255，闪完是 0。
     pub(super) flash: u8,
+    /// 终端的背景色：遮罩的底色从它来。
+    pub(super) bg: Rgba,
     pub(super) colors: UiColors,
 }
 
 impl RemoteScene {
-    /// 按这一帧的布局（`w.split_layout`）和 pane 的控制状态排。`draw_rect` 是 pane 的终端画在
-    /// 哪一块（和画网格时用的同一个）。
+    /// 按这一帧的布局（`w.split_layout`）和 pane 的控制状态排。整个 Kelp 被控制（`instance`）时
+    /// 一块遮罩盖住整个网格区，否则每个不在本地控制的 pane 一块紧凑的。
     pub(super) fn new(
         panes: &crate::panes::Panes<Pane>,
         hot: Option<PaneId>,
         w: &View,
-        instance: Option<Notice>,
-        draw_rect: impl Fn(&Pane, Rect) -> Rect,
+        instance: Option<Mask>,
         flash: f32,
+        bg: Rgba,
         colors: &UiColors,
     ) -> RemoteScene {
-        let mut bars = Vec::new();
-        let mut frames = Vec::new();
-        let whole = instance.is_some();
-        let mut controlled = whole;
-        if let Some(notice) = instance {
-            bars.push((
-                crate::remote_chrome::bar(w.chrome.grid),
-                notice,
-                hot.is_some(),
-            ));
-        }
-        let m = w.renderer.cell_metrics();
-        let scale = w.scale as f32;
-        for &(id, rect) in &w.split_layout.panes {
-            let Some(pane) = panes.get(id) else {
-                continue;
-            };
-            if pane.control.local {
-                continue;
-            }
-            controlled = true;
-            if !whole && let Some(notice) = pane.control_notice() {
-                bars.push((crate::remote_chrome::bar(rect), notice, hot == Some(id)));
-            }
-            if let Some((device, size)) = pane.phone_frame() {
-                let area = draw_rect(pane, rect);
-                let (x, y) = w.renderer.grid_origin_for(area, &pane.view);
-                let grid = Rect::new(
-                    x as f32 / scale,
-                    y as f32 / scale,
-                    f32::from(size.cols) * f32::from(m.cell_w) / scale,
-                    f32::from(size.rows) * f32::from(m.cell_h) / scale,
-                );
-                let size = format!("{}×{}", size.cols, size.rows);
-                let label = match device {
-                    Some(device) => format!("{device} · {size}"),
-                    None => size,
-                };
-                frames.push((area, grid, label));
-            }
-        }
+        let masks = match instance {
+            Some(mask) => vec![(w.chrome.grid, mask, hot.is_some())],
+            None => w
+                .split_layout
+                .panes
+                .iter()
+                .filter_map(|&(id, rect)| {
+                    let notice = panes.get(id)?.control_notice()?;
+                    Some((rect, Mask::compact(notice), hot == Some(id)))
+                })
+                .collect(),
+        };
         RemoteScene {
-            bars,
-            frames,
-            ring: controlled.then_some(w.chrome.grid),
+            masks,
             flash: if flash > 0.0 {
                 ((flash * 255.0).round() as u8).max(1)
             } else {
                 0
             },
+            bg,
             colors: colors.clone(),
         }
     }
 
     pub(super) fn build(&self, ui: &mut UiList) {
         ui.clear();
-        for (area, grid, label) in &self.frames {
-            crate::remote_chrome::append_phone_frame(ui, *area, *grid, label, &self.colors);
-        }
-        for (bar, notice, hot) in &self.bars {
-            crate::remote_chrome::append_bar(
+        for (area, mask, hot) in &self.masks {
+            crate::remote_chrome::append_mask(
                 ui,
-                *bar,
-                notice,
+                *area,
+                mask,
                 *hot,
                 f32::from(self.flash) / 255.0,
+                self.bg,
                 &self.colors,
             );
-        }
-        if let Some(area) = self.ring {
-            crate::remote_chrome::append_ring(ui, area, &self.colors);
         }
     }
 }
