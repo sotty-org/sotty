@@ -46,6 +46,9 @@ watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重
 - `window_index`按窗口最近成为key window的先后排，从没成为过的按打开顺序排在后面；不是真实的窗口层级。
 - `terminals`按`tabs`的顺序、tab内按pane树的顺序排；不在任何窗口里的排在最后。`rect`不受放大影响，始终给出全部pane的分屏位置。tab的`bypass`与tab条相同：只在有状态时、且是显示出来的那个状态所属的pane绕过权限确认时为true。
 - 分组`key`：按状态为`needs_attention`/`working`/`other`，按文件夹为`folder:<项目根路径>`。
+- `folders`：重名的项目根在所有窗口的文件夹之间区分标题（侧栏只在本窗口里区分），手机看到的是一份清单。`new_tab`的`folder`按发给这个连接的最后一份catalog查，Host只用自己登记的目录。
+- `new_tab`/`close_tab`的额度在网络线程执行，超出的直接回`busy`，不进主线程；一次请求在它的回复整帧写出去以后才算完成。没有终端窗口时走New Window的路径，回复等窗口开好、tab开出来；窗口10秒内没开出来、前端不能开窗口、shell起不来时回通用错误（`code`为`Unsupported`，与其他请求失败时相同），名额随之让出。
+- `close_tab`关掉最后一个窗口的最后一个tab时，按Mac的规则Kelp退出，共享随之停止；`tab_closed`在退出之前入队，但不保证写出去。
 
 ## 本地试用
 
