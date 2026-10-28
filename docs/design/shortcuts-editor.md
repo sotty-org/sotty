@@ -136,6 +136,23 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 - **Restore All Defaults…** 在最后一节的 footer 右下角，确认用提示框（restore_all_title、restore_all_message、Restore All Defaults 标成破坏性操作、Cancel）。
 - **editable=false**：第一节显示 problem（红字），行和 Restore All 灰掉，没有右键菜单；侧栏底部的 Open Settings File 照旧可用。
 
+### 列表里的标题和分组（2026-10-28 修）
+
+列表（以及侧栏搜索结果）里的标题由 `settings/shortcuts.rs` 的 `list_title` 给，菜单栏照旧用 `Command::title`。逐个看过 56 条命令的标题，改了这些：
+
+| id | 菜单里的标题 | 列表里的标题 | 分组（原 → 新） | 原因 |
+|---|---|---|---|---|
+| group_tabs_none | None（Group Tabs 子菜单） | Don't Group Tabs | Application → Windows & Tabs | 离开子菜单看不懂；是 tab 的事 |
+| group_tabs_by_status | By Status（同上） | Group Tabs by Status | Application → Windows & Tabs | 同上 |
+| group_tabs_by_folder | By Project（同上） | Group Tabs by Project | Application → Windows & Tabs | 同上 |
+| toggle_sidebar | Show Sidebar / Hide Sidebar（随状态变） | Show or Hide Sidebar | Application → View | 列表里没有状态，写出两种结果，不用 "Toggle" |
+| toggle_full_screen | Enter Full Screen / Exit Full Screen | Enter or Exit Full Screen | Application → View | 同上 |
+| increase_font_size、decrease_font_size、reset_font_size | 不变 | 不变 | Application → View | 和菜单栏的 View 菜单对应 |
+
+已有的 Quit Kelp、Restart Kelp 保持。Application 组里剩 Settings…、Reload Configuration、Quit Kelp、Restart Kelp。新加了 View 组，组按名字排序：Application、Editing、Navigation、Panes、View、Windows & Tabs。
+
+看过但没改的：Find 子菜单里的 Find…、Find Next、Find Previous、Use Selection for Find 离开子菜单也看得懂；"Close"（⌘W：先关 pane，最后一个 pane 时关 tab，别的窗口里关窗口）和 "Clear to Start"（清掉提示符以上的内容）在菜单里同样简短，不是子菜单造成的问题；要不要在列表里改写待定（见汇报），没自己定名字。
+
 ### 行是不是按需建的
 
 【实测，2026-10-28，debug 构建，没拿共享锁，机器负载约 6，只跑了 1 次进程、每种 4 轮，**待验证**】隐藏窗口 590×580 里放 56 条命令：分组的 `Form` 第一次排版就建了全部 56 行（每行的 onAppear 都触发了）；同样的行放进 `List { Section }` 只建了 20 行。首次排版用时 Form 227 / 65 / 54 / 52 ms，List 80 / 40 / 39 / 38 ms（第一轮含 SwiftUI 冷启动）。所以"grouped Form 底下是列表、本身按需建行"在 macOS 上**不成立**。页缓存还在，只有第一次进 Shortcuts 页付这份代价。是否改用 List（按需建行，但外观不是系统设置那种分组卡片）待定，见汇报。测量用的临时测试没有提交。
@@ -149,7 +166,8 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 ### 手动验收（真窗口，交给用户）
 
 1. 工具栏：标题是当前页名，Window 菜单里的窗口名跟着变；点侧栏 General → Appearance → Shortcuts，后退两次回到 General，前进回到 Appearance；第一页时后退是灰的，新点一页后前进变灰；侧栏搜索点结果也算一次访问。工具栏上没有收起侧栏的按钮。
-2. 侧栏图标：彩色圆角方块里的白色符号，浅色、深色各看一次，选中行时图标不变色。
+2. 侧栏图标：彩色圆角方块里的白色符号，浅色、深色各看一次，选中行时图标不变色。侧栏搜索框的占位符是英文 "Search"（中文系统上也是）。
+2a. 侧栏宽度：第一次打开（没有记住的窗口大小时）窗口约 780×580、侧栏约 190pt，底部 "Open Settings File…" 不截断；把侧栏拖到最窄（170pt）时看按钮文字是否截断；关掉再开，窗口和侧栏的大小是否保持。
 3. 内容里不再有大标题（General、Appearance、Controls、Shortcuts、Import 五页）。
 4. Shortcuts 录制：点 New Tab 一行，右边出现带强调色环的录制框；按 ⌘D 以外的未占用组合（比如 ⌃⌥⌘T）立即生效，菜单里的 New Tab 跟着变；录制时按 ⌘W、⌘Q、⌘, 不关窗、不退出、不开设置，录进去的是这个组合。
 5. 冲突：给 New Tab 录 ⌘D，弹出挂在设置窗口上的提示框，正文写明 Split Right 会失去 ⌘D；Cancel 后 config.toml 不变；再录一次点 Replace，New Tab 变成 ⌘D、Split Right 没有它。

@@ -246,5 +246,7 @@ pub enum ApplyError {
 - **页名和工具栏只能在根视图设**：每页在自己的 NSHostingView 里（页缓存 `SettingsPageContainer`），页里的 `.navigationTitle`、`.toolbar` 到不了窗口。所以 Shortcuts 页的筛选放在表单里，不放工具栏。
 - **侧栏图标**：彩色圆角方块（20×20，圆角 5）里的白色 SF Symbol，每页一个系统色：General gearshape.fill / 灰，Appearance circle.lefthalf.filled / 蓝，Controls computermouse.fill / 青，Shortcuts command / 靛蓝，Import square.and.arrow.down.fill / 绿。系统色在深浅色下自己换。
 - 侧栏的列表点空白处不会取消选中（选中的页一直有一个）。
+- **侧栏宽度**（2026-10-28 修）：`.toolbar(removing: .sidebarToggle)` 要写在 `.navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)` 前面。【实测】写在后面时列宽到不了分栏：隐藏窗口里侧栏的 NSSplitViewItem 是 min 140、宽约 144pt，和完全不写列宽一样，侧栏底部的 "Open Settings File…" 被截断；换过顺序后是 min 170 / max 260、宽 190。另外按内容建出来的窗口是最小尺寸 700×512，`makeSettingsWindow` 现在先设成建议的 780×580 再居中；以后打开由 autosave 记住的位置和大小为准。`SettingsUITests.testSidebarStartsAtItsIdealWidth` 检查这两点。真窗口里拖动分隔线、以及 autosave 恢复旧大小以后的侧栏宽度没验证，在手动验收清单里。
+- **侧栏搜索框的占位符**用整窗 `labels.search`（"Search"），经 `.searchable(text:placement:prompt:)` 传进去；不传时系统按系统语言写（中文系统上是"搜索"）。
 - 保留：侧栏搜索、底部 "Open Settings File…"、已访问页的缓存、问题/提示的红字（FormPage 只在有问题或提示时多出一节）。
 - 测试：`SettingsUITests.testBackAndForwardFollowTheVisitHistory`（历史、旧状态里没有 back/forward 也解得开）；`SettingsShortcutsTests.testWindowStatesLayOutInAHiddenWindow` 在不显示的真设置窗口里检查窗口标题跟着页变（"General"、"Appearance"）、窗口有工具栏，可选导出整窗截图（侧栏的行和搜索框在离屏截图里画不出来，见 shortcuts-editor.md）。真窗口里的样子在 shortcuts-editor.md 的手动验收清单里。
