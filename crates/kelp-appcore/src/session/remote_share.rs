@@ -118,6 +118,11 @@ impl Session {
         Some(view)
     }
 
+    /// 点了角落里的共享图标，或者 VoiceOver 按了它：打开面板，和菜单的 Share to iPhone… 一样。
+    pub(super) fn share_icon_pressed(&mut self) {
+        self.effects.push_app(AppEffect::OpenRemotePanel);
+    }
+
     /// `kelp_remote_close`：不再发状态。不停共享。
     pub fn remote_panel_close(&mut self) {
         self.share.panel = None;
@@ -135,6 +140,15 @@ impl Session {
             self.share_scan();
             self.share_apply();
         }
+        // 共享图标换了样子（开始、停止、手机连上或断开、阶段变了）才重画；出现、消失时角落变了，
+        // 同一轮的 relayout_if_changed 重排、重画。没变时什么也不做，不按帧、不定时重画。
+        let look = self.share_look();
+        if look != self.share.icon {
+            self.share.icon = look;
+            for win in self.windows.ids() {
+                self.redraw(win);
+            }
+        }
         if self.share.panel.is_some() {
             let view = self.share_view();
             if self.share.panel.as_ref() != Some(&view) {
@@ -142,6 +156,27 @@ impl Session {
                 self.share.panel = Some(view);
             }
         }
+    }
+
+    /// 角落里的共享图标（§6）现在的样子。
+    pub(super) fn share_look(&self) -> Option<ShareLook> {
+        crate::remote_share::icon_look(self.share.phase, !self.direct.peers.is_empty())
+    }
+
+    /// 共享图标的 tooltip（VoiceOver 的 help 也用它）。带手机给的设备名，不写日志。
+    pub(super) fn share_tooltip(&self) -> Option<String> {
+        let mut peers: Vec<_> = self.direct.peers.values().collect();
+        peers.sort_by_key(|p| p.id);
+        let names: Vec<String> = peers
+            .into_iter()
+            .map(|p| crate::sanitize::clean(&p.device, 64))
+            .collect();
+        crate::remote_share::icon_tooltip(
+            self.share.phase,
+            self.share.desired,
+            self.share.problem.as_ref(),
+            &names,
+        )
     }
 
     pub(super) fn share_deadline(&self) -> Option<Instant> {

@@ -428,7 +428,8 @@ final class ChromeAccessibilityTests: XCTestCase {
     func testItemKindsMatchKelpH() {
         XCTAssertEqual(
             [KELP_A11Y_ITEM_TAB, KELP_A11Y_ITEM_GROUP, KELP_A11Y_ITEM_NEW_TAB, KELP_A11Y_ITEM_SIDEBAR_TOGGLE,
-             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART, KELP_A11Y_ITEM_TAKE_CONTROL], [0, 1, 2, 3, 4, 5, 6])
+             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART, KELP_A11Y_ITEM_TAKE_CONTROL,
+             KELP_A11Y_ITEM_SHARE], [0, 1, 2, 3, 4, 5, 6, 7])
         XCTAssertEqual(
             [KELP_A11Y_PRESS, KELP_A11Y_CLOSE, KELP_A11Y_SHOW_MENU, KELP_A11Y_SCROLL_TO_VISIBLE].map(\.rawValue),
             [0, 1, 2, 3])

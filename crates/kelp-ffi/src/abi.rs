@@ -365,6 +365,7 @@ pub const A11Y_ITEM_SIDEBAR_TOGGLE: u8 = kelp_appcore::session::A11yItem::SIDEBA
 pub const A11Y_ITEM_GROUP_MENU: u8 = kelp_appcore::session::A11yItem::GROUP_MENU;
 pub const A11Y_ITEM_TAKE_CONTROL: u8 = kelp_appcore::session::A11yItem::TAKE_CONTROL;
 pub const A11Y_ITEM_RESTART: u8 = kelp_appcore::session::A11yItem::RESTART;
+pub const A11Y_ITEM_SHARE: u8 = kelp_appcore::session::A11yItem::SHARE;
 /// `kelp_a11y_action_e`（`A11yAction::from_raw` 认的值）。
 pub const A11Y_PRESS: u8 = 0;
 pub const A11Y_CLOSE: u8 = 1;
@@ -957,6 +958,7 @@ pub(crate) mod tests {
             b("KELP_A11Y_ITEM_GROUP_MENU", A11Y_ITEM_GROUP_MENU),
             b("KELP_A11Y_ITEM_RESTART", A11Y_ITEM_RESTART),
             b("KELP_A11Y_ITEM_TAKE_CONTROL", A11Y_ITEM_TAKE_CONTROL),
+            b("KELP_A11Y_ITEM_SHARE", A11Y_ITEM_SHARE),
             b("KELP_A11Y_PRESS", A11Y_PRESS),
             b("KELP_A11Y_CLOSE", A11Y_CLOSE),
             b("KELP_A11Y_SHOW_MENU", A11Y_SHOW_MENU),

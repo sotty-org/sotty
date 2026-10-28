@@ -1413,6 +1413,7 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
 #define KELP_A11Y_ITEM_GROUP_MENU 4     /* 侧栏节标题那一行的分组按钮 */
 #define KELP_A11Y_ITEM_TAKE_CONTROL 6   /* pane的收回控制按钮（ABI 29） */
 #define KELP_A11Y_ITEM_RESTART 5        /* 角落里的重启按钮（ABI 28） */
+#define KELP_A11Y_ITEM_SHARE 7          /* 角落里的共享图标，按下打开 Share to iPhone 面板（ABI 30） */
 
 /*
  * chrome 上现在的元素。*out 是 UTF-8 的 JSON，Rust 分配，用完调 kelp_string_free：

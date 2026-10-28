@@ -277,7 +277,7 @@ final class ChromeAccessibility {
         var ordered: [ChromeElement] = []
         var visible: [ChromeElement] = []
         var notices: [(ChromeElement, NSAccessibility.Notification)] = []
-        let known = KELP_A11Y_ITEM_TAB...KELP_A11Y_ITEM_TAKE_CONTROL
+        let known = KELP_A11Y_ITEM_TAB...KELP_A11Y_ITEM_SHARE
         for item in next?.items ?? [] where known.contains(Int32(item.kind)) {
             var tab: TabItem?
             if Int32(item.kind) == KELP_A11Y_ITEM_TAB {

@@ -110,6 +110,12 @@ pub enum A11yItem {
         /// 和 tooltip 一样（[`UpdateInfo::tooltip`]）。
         help: String,
     },
+    /// 角落里的共享图标。
+    Share {
+        rect: Rect,
+        /// 和 tooltip 一样（`remote_share::icon_tooltip`）。可能带手机给的设备名，Debug 只给字节数。
+        help: String,
+    },
 }
 
 // 组的 label 只给字节数：组名可能是项目的文件夹名。A11yChrome 的 Debug 经过这里，也不带原文。
@@ -157,6 +163,11 @@ impl std::fmt::Debug for A11yItem {
                 .field("rect", rect)
                 .field("help", help)
                 .finish(),
+            A11yItem::Share { rect, help } => f
+                .debug_struct("Share")
+                .field("rect", rect)
+                .field("help_bytes", &help.len())
+                .finish(),
         }
     }
 }
@@ -169,6 +180,7 @@ impl A11yItem {
     pub const GROUP_MENU: u8 = 4;
     pub const RESTART: u8 = 5;
     pub const TAKE_CONTROL: u8 = 6;
+    pub const SHARE: u8 = 7;
 
     pub fn kind(&self) -> u8 {
         match self {
@@ -179,6 +191,7 @@ impl A11yItem {
             A11yItem::GroupMenu { .. } => Self::GROUP_MENU,
             A11yItem::Restart { .. } => Self::RESTART,
             A11yItem::TakeControl { .. } => Self::TAKE_CONTROL,
+            A11yItem::Share { .. } => Self::SHARE,
         }
     }
 
@@ -200,6 +213,7 @@ impl A11yItem {
             | A11yItem::SidebarToggle { rect, .. }
             | A11yItem::GroupMenu { rect, .. }
             | A11yItem::Restart { rect, .. }
+            | A11yItem::Share { rect, .. }
             | A11yItem::TakeControl { rect, .. } => *rect,
         }
     }
@@ -217,14 +231,17 @@ impl A11yItem {
             A11yItem::SidebarToggle { .. } => Some("Hide Sidebar"),
             A11yItem::GroupMenu { .. } => Some(tabbar::GROUP_TABS_TOOLTIP),
             A11yItem::Restart { .. } => Some("Restart Kelp"),
+            A11yItem::Share { .. } => Some("Share to iPhone"),
             A11yItem::TakeControl { .. } => Some("Take Back Control"),
         }
     }
 
-    /// VoiceOver 停一会儿以后读的说明（sentence-style）：重启按钮和它的 tooltip 一样。
+    /// VoiceOver 停一会儿以后读的说明（sentence-style）：重启按钮、共享图标和各自的 tooltip 一样。
     pub fn help(&self) -> Option<&str> {
         match self {
-            A11yItem::Restart { help, .. } | A11yItem::TakeControl { help, .. } => Some(help),
+            A11yItem::Restart { help, .. }
+            | A11yItem::Share { help, .. }
+            | A11yItem::TakeControl { help, .. } => Some(help),
             _ => None,
         }
     }
@@ -437,11 +454,20 @@ impl Session {
             }
         }
         items.append(&mut buttons);
-        // 角落排在最后：上方布局时它在最右，footer 在侧栏最下面，和画的顺序一致。
+        // 角落排在最后：上方布局时它在最右，footer 在侧栏最下面，和画的顺序一致。角落里从左到右：
+        // 重启按钮，共享图标。
         if let Some(update) = self.update.as_ref().filter(|_| shown(layout.restart)) {
             items.push(A11yItem::Restart {
                 rect: layout.restart,
                 help: update.tooltip(),
+            });
+        }
+        if shown(layout.share)
+            && let Some(help) = self.share_tooltip()
+        {
+            items.push(A11yItem::Share {
+                rect: layout.share,
+                help,
             });
         }
         Some(A11yChrome {
@@ -513,6 +539,10 @@ impl Session {
             }
             (A11yItem::Restart { .. }, A11yAction::Press) => {
                 self.restart_requested(Some(win));
+                true
+            }
+            (A11yItem::Share { .. }, A11yAction::Press) => {
+                self.share_icon_pressed();
                 true
             }
             (

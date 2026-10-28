@@ -771,3 +771,272 @@ fn response(client: &mut PinnedClient, id: u64) -> Response {
         }
     }
 }
+
+// ---- 角落里的共享图标（§6） ----
+
+/// 离屏窗口（800×500 物理像素、scale 2，和 `grouping::chrome_pixels` 的渲染器一样大），一个 tab，tab 在
+/// `placement`；身份在内存里，地址是假的 127.0.0.1。画过一帧、转过一轮，要帧清掉了。
+#[cfg(target_os = "macos")]
+fn sharing_window(placement: TabPlacement) -> Offscreen {
+    let mut app = session(&clipboard(), Arc::new(NoWake));
+    app.config.window.tab_position = placement;
+    app.set_remote_store_for_test(Arc::new(MemoryStore::default()), None);
+    app.share.fake = Some(lan());
+    app.share.first_port = free_ports();
+    let mut h = offscreen(app);
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    h.app.render(WIN);
+    h.app.tick(Instant::now());
+    super::events::take_frames(&h.app);
+    h
+}
+
+#[cfg(target_os = "macos")]
+fn share_button(app: &Session) -> Rect {
+    let w = app.windows.view(WIN).unwrap();
+    ws(app).tab_layout(w).share
+}
+
+/// 转一轮主循环，返回要了帧的窗口。
+#[cfg(target_os = "macos")]
+fn tick_frames(app: &mut Session) -> Vec<WindowId> {
+    app.tick(Instant::now());
+    super::events::take_frames(app)
+}
+
+/// 指针停在共享图标上时的 tooltip。
+#[cfg(target_os = "macos")]
+fn share_tip(app: &mut Session) -> Option<String> {
+    let r = share_button(app);
+    let at = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    ws_mut(app).pointer = Some((f64::from(at.0) * 2.0, f64::from(at.1) * 2.0));
+    app.update_tooltip(WIN);
+    app.windows.view(WIN).unwrap().tooltip.clone()
+}
+
+/// 不共享时角落里没有图标；开始共享（面板上选了网络）那一轮出现、要一帧；之后状态不变时转多少轮
+/// 都不再要帧。网络没了（waiting）、回来（listening）只换样子，各要一帧；Stop 以后图标没了，再要
+/// 一帧。各状态的 tooltip 按状态说。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_share_icon_follows_the_sharing_and_redraws_only_on_change() {
+    for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+        let mut h = sharing_window(placement);
+        let app = &mut h.app;
+        assert_eq!(share_button(app).w, 0.0, "{placement:?}");
+        assert!(!app.corner_items().share);
+        assert_eq!(tick_frames(app), [] as [WindowId; 0], "{placement:?} off");
+
+        open(app);
+        select(app, "lan");
+        assert_eq!(tick_frames(app), [WIN], "{placement:?} started");
+        assert!(share_button(app).w > 0.0, "{placement:?}");
+        assert_eq!(app.share_look(), Some(ShareLook::Idle));
+        for _ in 0..5 {
+            assert_eq!(tick_frames(app), [] as [WindowId; 0], "{placement:?} idle");
+        }
+        assert_eq!(
+            share_tip(app).as_deref(),
+            Some("Sharing with iPhone. No iPhone is connected.")
+        );
+
+        network_changed(app, Available::default());
+        assert_eq!(app.share.phase, Phase::Waiting);
+        assert_eq!(tick_frames(app), [WIN], "{placement:?} waiting");
+        assert_eq!(app.share_look(), Some(ShareLook::Waiting));
+        assert!(share_button(app).w > 0.0, "{placement:?} still shown");
+        assert_eq!(tick_frames(app), [] as [WindowId; 0], "{placement:?}");
+        assert_eq!(
+            share_tip(app).as_deref(),
+            Some("Waiting for a local network.")
+        );
+
+        network_changed(app, lan());
+        settle(app, lan());
+        assert_eq!(app.share.phase, Phase::Listening);
+        assert_eq!(tick_frames(app), [WIN], "{placement:?} back");
+        assert_eq!(app.share_look(), Some(ShareLook::Idle));
+
+        event(app, r#"{"action":"stop"}"#);
+        assert_eq!(tick_frames(app), [WIN], "{placement:?} stopped");
+        assert_eq!(share_button(app).w, 0.0, "{placement:?}");
+        assert_eq!(app.share_look(), None);
+        assert_eq!(tick_frames(app), [] as [WindowId; 0], "{placement:?}");
+        app.stop_remote_direct();
+    }
+}
+
+/// 只换样子（listening → waiting）时，下一帧画出来的图标就是新颜色：tab 栏的缓存把样子算在 key
+/// 里，不会接着用旧的图。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_new_look_is_drawn_on_the_next_frame() {
+    let mut h = sharing_window(TabPlacement::Left);
+    open(&mut h.app);
+    select(&mut h.app, "lan");
+    h.app.tick(Instant::now());
+    let r = share_button(&h.app);
+    let icon = Rect::new(r.x + 8.0, r.y + 6.0, 12.0, 12.0);
+    // chrome 层只有侧栏那么宽（左侧布局时从窗口左边起），500 像素高。
+    let count = |px: &[u8], c: kelp_render::ui::Rgba| {
+        let stride = px.len() / 4 / 500;
+        let (x0, y0) = ((icon.x * 2.0) as usize, (icon.y * 2.0) as usize);
+        (0..24)
+            .flat_map(|dy| (0..24).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| {
+                let i = ((y0 + dy) * stride + x0 + dx) * 4;
+                kelp_render::ui::Rgba::rgb(px[i], px[i + 1], px[i + 2]) == c
+            })
+            .count()
+    };
+    let idle = super::grouping::chrome_pixels(&mut h);
+    let colors = h
+        .app
+        .windows
+        .view(WIN)
+        .unwrap()
+        .tab_bar
+        .as_ref()
+        .unwrap()
+        .colors
+        .clone();
+    assert!(count(&idle, colors.text_dim) > 20);
+    assert_eq!(count(&idle, colors.status_blocked), 0);
+
+    network_changed(&mut h.app, Available::default());
+    h.app.tick(Instant::now());
+    let waiting = super::grouping::chrome_pixels(&mut h);
+    assert!(count(&waiting, colors.status_blocked) > 20);
+    assert_eq!(count(&waiting, colors.text_dim), 0);
+    h.app.stop_remote_direct();
+}
+
+/// 点共享图标打开面板（OPEN_REMOTE_PANEL），不开 tab、不拖窗口；tab 在上方时按在图标左边一点是
+/// 拖窗口。
+#[test]
+#[cfg(target_os = "macos")]
+fn clicking_the_share_icon_opens_the_panel() {
+    for placement in [TabPlacement::Top, TabPlacement::Left] {
+        let mut h = sharing_window(placement);
+        open(&mut h.app);
+        select(&mut h.app, "lan");
+        h.app.tick(Instant::now());
+        let r = share_button(&h.app);
+        let tabs = ws(&h.app).tabs.len();
+        let _ = effects(&mut h.app);
+        // click_at 给的是物理像素，这个窗口的 scale 是 2。
+        click_at(
+            &mut h.app,
+            ((r.x + r.w / 2.0) * 2.0, (r.y + r.h / 2.0) * 2.0),
+        );
+        let seen = effects(&mut h.app);
+        let opened = seen.iter().filter(|e| *e == "App(OpenRemotePanel)").count();
+        assert_eq!(opened, 1, "{placement:?}: {seen:?}");
+        assert!(
+            !seen.iter().any(|e| e.contains("TitlebarPress")),
+            "{seen:?}"
+        );
+        assert_eq!(ws(&h.app).tabs.len(), tabs, "{placement:?}");
+        h.app.stop_remote_direct();
+    }
+}
+
+/// 无障碍：共享图标排在最后（在重启按钮后面，和画的从左到右一样），label "Share to iPhone"，help
+/// 和 tooltip 一样；Press 打开面板，别的动作不接。不共享、侧栏折叠时没有它。
+#[test]
+#[cfg(target_os = "macos")]
+fn voiceover_finds_the_share_icon_after_the_restart_button() {
+    use crate::session::{A11yAction, A11yItem};
+    let mut h = sharing_window(TabPlacement::Left);
+    let app = &mut h.app;
+    let none = app.a11y_chrome(WIN).unwrap();
+    assert!(none.items.iter().all(|i| i.kind() != A11yItem::SHARE));
+    open(app);
+    select(app, "lan");
+    app.set_update_available(Some(crate::update::UpdateInfo {
+        version: "1.2".into(),
+        kind: crate::update::UpdateKind::NewBuild,
+    }));
+    app.tick(Instant::now());
+    let c = app.a11y_chrome(WIN).unwrap();
+    let kinds: Vec<u8> = c.items.iter().map(A11yItem::kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [A11yItem::RESTART, A11yItem::SHARE],
+        "{:?}",
+        c.items
+    );
+    let last = c.items.last().unwrap();
+    assert_eq!(last.rect(), share_button(app));
+    assert_eq!(last.label(), Some("Share to iPhone"));
+    let help = "Sharing with iPhone. No iPhone is connected.";
+    assert_eq!(last.help(), Some(help));
+    let v: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
+    let item = v["items"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(item["kind"], u64::from(A11yItem::SHARE));
+    assert_eq!(item["label"], "Share to iPhone");
+    assert_eq!(item["help"], help);
+    assert!(item.get("id").is_none());
+
+    let _ = effects(app);
+    assert!(!app.a11y_perform(WIN, A11yItem::SHARE, 0, A11yAction::ShowMenu));
+    assert!(effects(app).is_empty());
+    assert!(app.a11y_perform(WIN, A11yItem::SHARE, 0, A11yAction::Press));
+    assert_eq!(effects(app), ["App(OpenRemotePanel)"]);
+
+    app.toggle_sidebar(WIN);
+    app.tick(Instant::now());
+    let c = app.a11y_chrome(WIN).unwrap();
+    assert!(c.items.iter().all(|i| i.kind() != A11yItem::SHARE));
+    assert!(!app.a11y_perform(WIN, A11yItem::SHARE, 0, A11yAction::Press));
+    app.stop_remote_direct();
+}
+
+/// 手机连上：图标换成"连着"的样子、要一帧，tooltip 和 VoiceOver 的 help 带上手机给的名字；断开
+/// 以后回到没有手机的样子，再要一帧。设备名不出现在 Debug 里。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_connected_phone_lights_the_icon_and_names_itself() {
+    use crate::session::A11yItem;
+    let mut h = sharing_window(TabPlacement::Left);
+    open(&mut h.app);
+    let pair = pairing(&select(&mut h.app, "lan"));
+    let _ = tick_frames(&mut h.app);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (quit_tx, quit_rx) = mpsc::channel::<()>();
+    let phone = std::thread::spawn(move || {
+        let mut c = PinnedClient::connect(&pair, "Henry's iPhone").unwrap();
+        c.send(&Request::Catalog { id: 1 }).unwrap();
+        assert!(matches!(response(&mut c, 1), Response::Catalog { .. }));
+        ready_tx.send(()).unwrap();
+        quit_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ready_rx.try_recv().is_err() {
+        h.app.process_main_queue();
+        h.app.tick(Instant::now());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let app = &mut h.app;
+    assert_eq!(app.share_look(), Some(ShareLook::Connected));
+    assert!(super::events::take_frames(app).contains(&WIN));
+    let tip = "Connected to Henry's iPhone.";
+    assert_eq!(share_tip(app).as_deref(), Some(tip));
+    let c = app.a11y_chrome(WIN).unwrap();
+    let item = c
+        .items
+        .iter()
+        .find(|i| i.kind() == A11yItem::SHARE)
+        .unwrap();
+    assert_eq!(item.help(), Some(tip));
+    assert!(!format!("{c:?}").contains("Henry"), "{c:?}");
+    assert_eq!(tick_frames(app), [] as [WindowId; 0], "still connected");
+
+    quit_tx.send(()).unwrap();
+    phone.join().unwrap();
+    wait_disconnected(app);
+    assert_eq!(app.share_look(), Some(ShareLook::Idle));
+    assert!(tick_frames(app).contains(&WIN), "disconnected");
+    app.stop_remote_direct();
+}

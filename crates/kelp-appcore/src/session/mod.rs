@@ -59,7 +59,9 @@ use crate::sidebar_anim::SidebarAnim;
 use crate::split_chrome;
 use crate::state_file;
 use crate::status;
-use crate::tabbar::{self, CornerItem, GroupHeader, Hit, TabBarModel, TabItem, TabStatus};
+use crate::tabbar::{
+    self, CornerItem, GroupHeader, Hit, ShareLook, TabBarModel, TabItem, TabStatus,
+};
 use crate::tabdrag::{Release, TabDrag};
 use crate::tabs::{TabId, TabIds, TabList};
 use crate::themes;
@@ -1735,6 +1737,8 @@ struct TabBarKey {
     /// 侧栏分组时的行和组标题：换组、收起、个数变了都要重画。
     rows: Option<Vec<tabbar::Row>>,
     groups: Vec<GroupHeader>,
+    /// 角落里共享图标的样子。
+    share: Option<ShareLook>,
 }
 
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。

@@ -176,10 +176,13 @@ impl Session {
         let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
         let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
         let restart = self.update.as_ref().map(UpdateInfo::tooltip);
+        let share = (layout.share.w > 0.0)
+            .then(|| self.share_tooltip())
+            .flatten();
         let pointer = pointer.filter(|_| !settling);
         let corner = tabbar::CornerTips {
             restart: restart.as_deref(),
-            share: None,
+            share: share.as_deref(),
         };
         tabbar::tooltip_at(&layout, &tips, corner, pointer).map(str::to_owned)
     }
@@ -687,9 +690,7 @@ impl Session {
                 Some(Hit::Plus) => self.open_tab(win),
                 Some(Hit::GroupMenu) => self.open_group_menu(win),
                 Some(Hit::Corner(CornerItem::Restart)) => self.restart_requested(Some(win)),
-                Some(Hit::Corner(CornerItem::Share)) => {
-                    self.effects.push_app(AppEffect::OpenRemotePanel);
-                }
+                Some(Hit::Corner(CornerItem::Share)) => self.share_icon_pressed(),
                 Some(Hit::Header(g)) => self.toggle_group(win, g),
                 Some(Hit::SidebarToggle) => {
                     self.toggle_sidebar(win);

@@ -19,7 +19,7 @@ impl Session {
     pub(super) fn corner_items(&self) -> CornerItems {
         CornerItems {
             restart: self.update.is_some(),
-            share: false,
+            share: self.share_look().is_some(),
         }
     }
 

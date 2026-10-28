@@ -11,6 +11,7 @@ use crate::remote_net::{Available, NetworkEnv};
 use crate::remote_store::{IdentityStore, LoadError, MemoryStore, Stored};
 use crate::session::MainMsg;
 use crate::state_file::{RemoteNetwork, RemoteTable};
+use crate::tabbar::ShareLook;
 
 /// 网络环境报了变化以后等多久再重新列地址：一次换网常常连着报好几次。
 pub const RESCAN_DELAY: Duration = Duration::from_millis(300);
@@ -269,6 +270,8 @@ pub struct Share {
     pub listening: Option<Listening>,
     /// 面板开着：上次交给它的状态，变了才再发。
     pub panel: Option<String>,
+    /// 角落里的共享图标上次是什么样子（[`icon_look`]）：变了才重画。
+    pub icon: Option<ShareLook>,
     pub first_port: u16,
     /// 测试用：有值时不列本机的网卡，按它算。
     #[cfg(test)]
@@ -296,6 +299,7 @@ impl Default for Share {
             reply: None,
             listening: None,
             panel: None,
+            icon: None,
             first_port: FIRST_PORT,
             #[cfg(test)]
             fake: None,
@@ -314,5 +318,137 @@ impl std::fmt::Debug for Share {
     }
 }
 
+/// 角落里共享图标的样子（§6）：off 时没有图标；在开始、在监听、没有手机连着时暗，有手机连着时
+/// 亮；要共享但等网络、出错时用 tab 状态的颜色。
+pub fn icon_look(phase: Phase, connected: bool) -> Option<ShareLook> {
+    match phase {
+        Phase::Off => None,
+        Phase::Loading => Some(ShareLook::Idle),
+        Phase::Listening if connected => Some(ShareLook::Connected),
+        Phase::Listening => Some(ShareLook::Idle),
+        Phase::Waiting => Some(ShareLook::Waiting),
+        Phase::Error => Some(ShareLook::Error),
+    }
+}
+
+/// 共享图标的 tooltip，VoiceOver 的 help 也是它（sentence-style）。`devices` 是连着的手机给的设备
+/// 名（清理过的），按连上的先后：带设备名，不写日志。off 时没有。
+pub fn icon_tooltip(
+    phase: Phase,
+    network: Option<Network>,
+    problem: Option<&Notice>,
+    devices: &[String],
+) -> Option<String> {
+    Some(match phase {
+        Phase::Off => return None,
+        Phase::Loading => "Starting to share with iPhone.".into(),
+        Phase::Listening if devices.is_empty() => {
+            "Sharing with iPhone. No iPhone is connected.".into()
+        }
+        Phase::Listening => format!("Connected to {}.", device_list(devices)),
+        Phase::Waiting => match network {
+            Some(Network::Tailscale) => "Waiting for Tailscale.".into(),
+            _ => "Waiting for a local network.".into(),
+        },
+        Phase::Error => match problem {
+            Some(notice) => format!("Not sharing with iPhone. {}", notice.message),
+            None => "Not sharing with iPhone.".into(),
+        },
+    })
+}
+
+/// "A"、"A and B"、"A, B, and C"，和面板的 Status 一样；没给名字的是 "an iPhone"。
+fn device_list(names: &[String]) -> String {
+    let names: Vec<&str> = names
+        .iter()
+        .map(|n| if n.is_empty() { "an iPhone" } else { n })
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
 /// 读身份的结果（后台线程经 [`MainMsg::RemoteIdentity`] 送回来）。
 pub type IdentityResult = Result<crate::remote_store::Loaded, LoadError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 各阶段的图标：off 没有；开始和监听时暗，有手机连着才亮；等网络、出错各用自己的样子。连着
+    /// 手机但阶段不是 listening 时按阶段。
+    #[test]
+    fn the_icon_follows_the_phase_and_the_phones() {
+        use ShareLook::*;
+        let cases = [
+            (Phase::Off, false, None),
+            (Phase::Off, true, None),
+            (Phase::Loading, false, Some(Idle)),
+            (Phase::Listening, false, Some(Idle)),
+            (Phase::Listening, true, Some(Connected)),
+            (Phase::Waiting, false, Some(Waiting)),
+            (Phase::Waiting, true, Some(Waiting)),
+            (Phase::Error, false, Some(Error)),
+            (Phase::Error, true, Some(Error)),
+        ];
+        for (phase, connected, look) in cases {
+            assert_eq!(icon_look(phase, connected), look, "{phase:?} {connected}");
+        }
+    }
+
+    /// tooltip 按阶段说，连着的手机按名字列出来（和面板一样），等网络时说等哪个网络，出错时带上
+    /// 面板上那句原因。
+    #[test]
+    fn the_tooltip_says_what_the_sharing_is_doing() {
+        let tip = |phase, network, problem: Option<&Notice>, devices: &[&str]| {
+            let devices: Vec<String> = devices.iter().map(|d| (*d).to_owned()).collect();
+            icon_tooltip(phase, network, problem, &devices)
+        };
+        let lan = Some(Network::Lan);
+        assert_eq!(tip(Phase::Off, None, None, &[]), None);
+        assert_eq!(
+            tip(Phase::Loading, lan, None, &[]).as_deref(),
+            Some("Starting to share with iPhone.")
+        );
+        assert_eq!(
+            tip(Phase::Listening, lan, None, &[]).as_deref(),
+            Some("Sharing with iPhone. No iPhone is connected.")
+        );
+        assert_eq!(
+            tip(Phase::Listening, lan, None, &["Henry's iPhone"]).as_deref(),
+            Some("Connected to Henry's iPhone.")
+        );
+        assert_eq!(
+            tip(Phase::Listening, lan, None, &["A", "B"]).as_deref(),
+            Some("Connected to A and B.")
+        );
+        assert_eq!(
+            tip(Phase::Listening, lan, None, &["A", "", "C"]).as_deref(),
+            Some("Connected to A, an iPhone, and C.")
+        );
+        assert_eq!(
+            tip(Phase::Listening, lan, None, &[""]).as_deref(),
+            Some("Connected to an iPhone.")
+        );
+        assert_eq!(
+            tip(Phase::Waiting, Some(Network::Tailscale), None, &[]).as_deref(),
+            Some("Waiting for Tailscale.")
+        );
+        assert_eq!(
+            tip(Phase::Waiting, lan, None, &[]).as_deref(),
+            Some("Waiting for a local network.")
+        );
+        let busy = Notice::port_in_use(9237);
+        assert_eq!(
+            tip(Phase::Error, lan, Some(&busy), &[]).as_deref(),
+            Some("Not sharing with iPhone. Port 9237 is in use by another app.")
+        );
+        assert_eq!(
+            tip(Phase::Error, lan, None, &[]).as_deref(),
+            Some("Not sharing with iPhone.")
+        );
+    }
+}
