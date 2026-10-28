@@ -85,8 +85,32 @@ impl Session {
             return;
         };
         let opened = self.open_tab_placed(win, TabPlace::End, Some(dir));
+        if let Some(tab) = opened {
+            self.revoke_on_disconnect(peer, tab);
+        }
         let response = opened_response(self, id, opened);
         reply(peer, response, slot);
+    }
+
+    /// 登记 `tab` 里的 pane：连接断了，网络线程当场撤掉它们排着的输入（`Revocations`）。新 pane
+    /// 继承控制时（[`Session::inherit_instance_control`]）按连接表找控制者来登记，但处理这个
+    /// 连接的请求时它不在表里，所以手机自己开出来的 pane 在这里补上。
+    fn revoke_on_disconnect(&self, peer: &Peer, tab: TabId) {
+        let Some(tree) = self.panes.tree(tab) else {
+            return;
+        };
+        for id in tree.panes() {
+            if let Some(pane) = self.panes.get(id)
+                && pane.control.remote.is_some()
+            {
+                self.direct.revocations.add(
+                    peer.id,
+                    id.get(),
+                    pane.remote_cancel_handle(),
+                    &peer.responses,
+                );
+            }
+        }
     }
 
     /// 关 `tab`：和 Mac 上关 tab 同一条路径（[`Session::close_tab`]：挂断进程、清掉它的确认和

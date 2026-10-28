@@ -746,6 +746,35 @@ fn a_taken_back_lease_or_a_removed_folder_is_refused() {
 }
 
 
+/// 手机在开着的窗口里开出来的 pane 也登记撤销（和 acquire 时已有的 pane 一样）：连接断了，
+/// 网络线程当场撤掉它排着的输入，不等主线程。
+#[test]
+fn a_pane_the_phone_opens_is_registered_for_revocation() {
+    let (mut h, first) = host("exec cat");
+    let opened = Arc::new(std::sync::Mutex::new(0u64));
+    let out = opened.clone();
+    phone(
+        &mut h,
+        move |c, step| {
+            catalog(c, 1);
+            let lease = acquire(c, 2);
+            let terminal = match tab_request(c, &new_tab(3, lease, "home", Some(WIN.0))) {
+                Response::TabOpened { terminal, .. } => terminal,
+                other => panic!("expected tab_opened, got {}", code(other)),
+            };
+            *out.lock().unwrap() = terminal;
+            step("opened");
+        },
+        move |h, _| {
+            let peer = *h.app.direct.peers.keys().next().unwrap();
+            let terminal = *opened.lock().unwrap();
+            let revocations = &h.app.direct.revocations;
+            assert!(revocations.contains(peer, first.get()), "open at acquire");
+            assert!(revocations.contains(peer, terminal), "opened by the phone");
+        },
+    );
+}
+
 /// 项目根就是主目录（在 ~ 里、上面没有 .git 的 tab）时不单列：主目录只以最后的 Home 出现一次。
 #[test]
 fn home_is_listed_once() {

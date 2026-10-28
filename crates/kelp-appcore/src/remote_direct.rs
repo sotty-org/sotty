@@ -55,6 +55,10 @@ impl Revocations {
     pub fn remove(&self, peer: u64, terminal: u64) {
         self.0.lock().unwrap().remove(&(peer, terminal));
     }
+    #[cfg(test)]
+    pub fn contains(&self, peer: u64, terminal: u64) -> bool {
+        self.0.lock().unwrap().contains_key(&(peer, terminal))
+    }
 }
 pub(crate) struct Proxy {
     pub revocations: Revocations,
