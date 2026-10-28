@@ -75,7 +75,14 @@ impl Session {
             corner,
         );
         let chrome = chrome::layout(&chrome_input);
-        let grid = renderer.grid_size_for(chrome.grid);
+        // 整个 Kelp 被控制时新窗口也让出控制条（`View::pane_area`）。
+        let control_bar = self.instance_notice().is_some();
+        let area = if control_bar {
+            crate::remote_chrome::below_bar(chrome.grid)
+        } else {
+            chrome.grid
+        };
+        let grid = renderer.grid_size_for(area);
         let tab_ui = UiList::new(renderer.text_measurer());
         let status_ui = UiList::new(renderer.text_measurer());
         let scroll_ui = UiList::new(renderer.text_measurer());
@@ -87,7 +94,7 @@ impl Session {
             id,
             renderer,
             gpu_ctx,
-            grid: GridState::new(grid, chrome.grid),
+            grid: GridState::new(grid, area),
             sent_tabs: None,
             chrome,
             chrome_input,
@@ -122,6 +129,8 @@ impl Session {
             scroll_ui,
             handle_ui,
             remote_ui,
+            remote_drawn: None,
+            control_bar,
             #[cfg(test)]
             handle_drawn: None,
             drop_ui,

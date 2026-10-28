@@ -433,7 +433,13 @@ struct View {
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
     handle_ui: UiList,
+    /// 不在本地控制时的控制条、手机范围的框和外圈描边（`remote_chrome`），和上次据以构建它的
+    /// 场景。场景没变就不重建。
     remote_ui: UiList,
+    remote_drawn: Option<remote_chrome::RemoteScene>,
+    /// 整个 Kelp 被控制（实例租约）：网格区顶部让出控制条的高度，pane 排在下面
+    /// （[`View::pane_area`]）。
+    control_bar: bool,
     /// 最近一帧画的顶边控件（测试看它；画成什么样由 `pane_handle` 的测试管）。
     #[cfg(test)]
     handle_drawn: Option<crate::pane_handle::Shown>,
@@ -518,6 +524,10 @@ struct WindowState {
     pressed_close: Option<TabId>,
     /// 收回控制按钮的按下目标；松开时必须仍在同一按钮。
     remote_press: Option<PaneId>,
+    /// 指针停在哪个收回按钮上（按钮的高亮）。变了才重画。
+    remote_hot: Option<PaneId>,
+    /// 被控制时按了键：控制条从这一刻开始闪一下（[`crate::remote_chrome::FLASH`]），闪完清掉。
+    control_flash: Option<Instant>,
     /// tab 上的双击（重命名）。
     tab_presses: DoublePress<TabId>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -602,6 +612,8 @@ impl WindowState {
             pointer: None,
             pressed_close: None,
             remote_press: None,
+            remote_hot: None,
+            control_flash: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
             handle_press: None,
@@ -1208,6 +1220,11 @@ impl CommandState for WindowCommands<'_> {
 
     fn group_by(&self) -> GroupBy {
         self.session.group_by
+    }
+
+    fn controlled(&self) -> bool {
+        self.win
+            .is_some_and(|win| self.session.window_controlled(win))
     }
 
     fn can_search(&self) -> bool {
@@ -1884,9 +1901,19 @@ impl GridState {
 impl View {
     /// 按现在的网格区域和格子大小重算整个区域的网格，返回它。变了的话下一帧 resize pane。
     fn sync_grid(&mut self) -> GridSize {
-        let grid = self.renderer.grid_size_for(self.chrome.grid);
-        self.grid.update(grid, self.chrome.grid);
+        let area = self.pane_area();
+        let grid = self.renderer.grid_size_for(area);
+        self.grid.update(grid, area);
         grid
+    }
+
+    /// pane 排在哪一块：网格区，整个 Kelp 被控制时去掉顶部的控制条。
+    fn pane_area(&self) -> Rect {
+        if self.control_bar {
+            crate::remote_chrome::below_bar(self.chrome.grid)
+        } else {
+            self.chrome.grid
+        }
     }
 
     /// 要画一帧（[`Session::redraw`]）：被遮挡、GPU 设备丢了时不画。返回要没要。
@@ -1980,7 +2007,7 @@ const SPLIT_DIVIDER: f32 = 1.0;
 fn layout_params(w: &View) -> LayoutParams {
     let m = w.renderer.cell_metrics();
     LayoutParams {
-        area: w.chrome.grid,
+        area: w.pane_area(),
         scale: w.scale as f32,
         divider: SPLIT_DIVIDER,
         min: pane_min((m.cell_w, m.cell_h), w.scale),

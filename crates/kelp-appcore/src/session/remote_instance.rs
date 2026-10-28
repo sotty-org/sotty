@@ -190,18 +190,19 @@ impl Session {
         }
     }
 
-    pub(super) fn instance_control_label(&self) -> Option<String> {
-        if let Some(r) = &self.remote.instance {
-            Some(if r.connected {
-                format!("Kelp is controlled by {}", r.device)
-            } else {
-                format!("{} disconnected from Kelp", r.device)
-            })
+    /// 整个 Kelp 被控制、或者实例租约放掉以后谁也没在控制时，网格区顶部控制条上的说明。
+    pub(super) fn instance_notice(&self) -> Option<crate::remote_chrome::Notice> {
+        let owner = if let Some(r) = &self.remote.instance {
+            remote::Owner::Remote {
+                device: r.device.clone(),
+                connected: r.connected,
+            }
         } else if self.remote.instance_unowned {
-            Some("No device is controlling Kelp".into())
+            remote::Owner::Unowned
         } else {
-            None
-        }
+            return None;
+        };
+        crate::remote_chrome::Notice::for_instance(&owner)
     }
 
     pub(super) fn instance_catalog_control(&self, connection: Connection) -> wire::HostControl {

@@ -52,12 +52,13 @@ impl Session {
         {
             return;
         }
-        if self.remote_under(win, pos).is_some() {
+        let remote = self.remote_under(win, pos);
+        self.remote_hover(win, remote);
+        if remote.is_some() {
             self.set_hover(win, None);
             if let Some(ws) = self.windows.get_mut(win) {
                 ws.handle = None;
             }
-            self.redraw_layer(win, Layer::Grid);
             return;
         }
         let tab_hit = self.tab_bar_hit(win, pos);

@@ -72,6 +72,9 @@ pub enum Action {
     Restart,
     /// 打开 Share to iPhone 面板（应用菜单，docs/design/remote-qr-pairing.md）。
     ShareToIPhone,
+    /// 从控制着的设备手里收回控制（和控制条上的按钮一样）：整个 Kelp 被控制时收回全部，否则
+    /// 收回活动 tab 里被控制的 pane。
+    TakeBackControl,
     /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→：给焦点 pane 发 shell 认得的按键（[`TextEdit::bytes`]），不进菜单。
     TextEdit(TextEdit),
 }
@@ -168,6 +171,8 @@ pub enum When {
     MultiplePanes,
     /// 活动 pane 能查找（内核支持搜索）。
     CanSearch,
+    /// 窗口里有被别的设备控制的地方（[`CommandState::controlled`]）。
+    Controlled,
 }
 
 /// 判断启用条件要用的状态。选区要锁内核才知道，所以做成按需查询。
@@ -205,6 +210,10 @@ pub trait CommandState {
     fn can_search(&self) -> bool {
         false
     }
+    /// 整个 Kelp、或者窗口活动 tab 里的某个 pane 正被别的设备控制。
+    fn controlled(&self) -> bool {
+        false
+    }
 }
 
 impl When {
@@ -221,6 +230,7 @@ impl When {
             When::CanOpenTab => state.can_open_tab(),
             When::MultiplePanes => state.pane_count() > 1,
             When::CanSearch => state.can_search(),
+            When::Controlled => state.controlled(),
         }
     }
 }
@@ -1020,6 +1030,18 @@ pub static COMMANDS: &[Command] = &[
         &[],
         &[],
     )),
+    // 紧跟在 Share to iPhone… 后面，同一组。只在被控制时可用；没有默认快捷键，Settings 里可以绑。
+    when(
+        When::Controlled,
+        cmd(
+            A::TakeBackControl,
+            "take_back_control",
+            "Take Back Control",
+            Some(M::App),
+            &[],
+            &[],
+        ),
+    ),
 ];
 
 fn command(action: Action) -> Option<&'static Command> {
@@ -1653,7 +1675,7 @@ mod tests {
             }
         }
         // 应用菜单：Settings…（Cmd+,）在前，Reload Configuration（Cmd+Shift+,）在后；分隔线以后
-        // 是 Share to iPhone…，没有快捷键。
+        // 是 Share to iPhone… 和 Take Back Control，都没有快捷键。
         let app_items: Vec<_> = spec
             .app_items
             .iter()
@@ -1673,6 +1695,7 @@ mod tests {
                 Some((Some(Action::ReloadConfiguration), Some(("<", true)))),
                 None,
                 Some((Some(Action::ShareToIPhone), None)),
+                Some((Some(Action::TakeBackControl), None)),
             ]
         );
         for (i, title, letter) in [(0, "New Window", "n"), (1, "New Tab", "t")] {

@@ -1001,6 +1001,13 @@
           "group": "Application",
           "id": "share_to_iphone",
           "title": "Share to iPhone…"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "take_back_control",
+          "title": "Take Back Control"
         }
       ],
       "editable": true,
@@ -2051,6 +2058,13 @@
           "group": "Application",
           "id": "share_to_iphone",
           "title": "Share to iPhone…"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "take_back_control",
+          "title": "Take Back Control"
         }
       ],
       "editable": true,
@@ -3094,6 +3108,13 @@
           "group": "Application",
           "id": "share_to_iphone",
           "title": "Share to iPhone…"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "take_back_control",
+          "title": "Take Back Control"
         }
       ],
       "editable": false,
@@ -4128,6 +4149,13 @@
           "group": "Application",
           "id": "share_to_iphone",
           "title": "Share to iPhone…"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "take_back_control",
+          "title": "Take Back Control"
         }
       ],
       "editable": false,

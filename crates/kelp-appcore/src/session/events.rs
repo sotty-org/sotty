@@ -372,6 +372,7 @@ impl Session {
         if let Some(ws) = self.windows.get_mut(win) {
             ws.pointer = None;
         }
+        self.remote_hover(win, None);
         self.set_hover(win, None);
         self.update_handle(win, None);
         self.update_grip_cursor(win);
@@ -576,6 +577,7 @@ impl Session {
         }
         self.apply_font_size();
         for &win in &wins {
+            self.sync_control_bar(win);
             self.relayout_if_changed(win);
             self.sync_tab_scroll(win);
             self.update_tooltip(win);
