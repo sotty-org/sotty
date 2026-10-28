@@ -77,6 +77,42 @@ final class MenuBarTests: XCTestCase {
         }
         """#
 
+    /// 原位热更新包含子菜单、解绑和 Quit / Restart，保留系统管理的 Services / Window 菜单。
+    func testShortcutRefreshPreservesMenuObjectsAndUpdatesEveryCommand() throws {
+        let commands = Commands()
+        var spec = try XCTUnwrap(MenuBarSpec(json: Data(Self.json.utf8)))
+        spec.restart = MenuBarSpec.Quit(id: 50, shortcut: nil)
+        let menu = MenuBar.make(spec, commands: commands)
+        let appMenu = try XCTUnwrap(menu.items.first?.submenu)
+        let services = try XCTUnwrap(appMenu.items.first { $0.title == "Services" }?.submenu)
+        let windowMenu = try XCTUnwrap(menu.items.last?.submenu)
+        let changed = MenuShortcut(key: "B", shift: true, option: false, control: true)
+        spec.appItems = [.command(id: 7, title: "Settings…", shortcut: changed, enabled: true, checked: false)]
+        spec.menus[0].items = [.command(id: 2, title: "New Tab", shortcut: nil, enabled: true, checked: false)]
+        spec.menus[1].items = [.submenu(title: "Find", enabled: true, items: [
+            .command(id: 30, title: "Find…", shortcut: changed, enabled: true, checked: false)
+        ])]
+        spec.quit.shortcut = changed
+        spec.restart?.shortcut = changed
+        MenuBar.updateShortcuts(spec, in: menu)
+        func find(_ id: Int, in section: NSMenu) -> NSMenuItem? {
+            for item in section.items {
+                if let child = item.submenu, let found = find(id, in: child) { return found }
+                if item.action == #selector(MenuTarget.performKelpCommand(_:)), item.tag == id { return item }
+            }
+            return nil
+        }
+        XCTAssertEqual(find(2, in: menu)?.keyEquivalent, "")
+        for id in [7, 30, 1, 50] {
+            XCTAssertEqual(find(id, in: menu)?.keyEquivalent, "B")
+            XCTAssertEqual(find(id, in: menu)?.keyEquivalentModifierMask, changed.mask)
+        }
+        XCTAssertTrue(menu.items.first?.submenu === appMenu)
+        XCTAssertTrue(appMenu.items.first { $0.title == "Services" }?.submenu === services)
+        XCTAssertTrue(menu.items.last?.submenu === windowMenu)
+        XCTAssertEqual(windowMenu.items.first { $0.title == "Minimize" }?.keyEquivalent, "m")
+    }
+
     final class Commands: MenuCommands {
         var fired: [(id: UInt32, isRepeat: Bool)] = []
         var fullScreen = false

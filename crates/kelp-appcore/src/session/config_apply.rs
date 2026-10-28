@@ -322,6 +322,16 @@ impl Session {
     /// 把新配置里变了的部分用上。返回字体的问题；主题的问题记在 `theme_problems` 里。
     pub(super) fn apply_config(&mut self, changes: &reload::Changes) -> FontOutcome {
         let mut font = FontOutcome::default();
+        let next = crate::shortcuts::Snapshot::compile(
+            self.config.shortcuts.clone(),
+            self.config.keyboard.macos_text_editing,
+        )
+        .expect("reloaded shortcut configuration is valid");
+        if next != self.shortcuts {
+            self.shortcuts = next;
+            self.shortcuts_revision = self.shortcuts_revision.wrapping_add(1);
+            self.effects.push_app(AppEffect::ShortcutsChanged);
+        }
         // 配置里的字号没变时保留 Cmd+=/- 调过的字号。
         if changes.font_size {
             self.set_font_size(self.config.font.size);

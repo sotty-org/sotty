@@ -9,8 +9,8 @@ pub struct MenuBarSpec {
     pub app_name: String,
     /// 应用菜单的 "Quit" 项。退出走 app 自己的命令，这样能先清理 pane。
     pub quit: (CommandId, Option<KeyEquivalent>),
-    /// 应用菜单的 "Restart …" 项，在 Quit 上面，没有快捷键。
-    pub restart: CommandId,
+    /// 应用菜单的 "Restart …" 项，在 Quit 上面。
+    pub restart: (CommandId, Option<KeyEquivalent>),
     /// 应用菜单里 "About …" 下面的项（比如 Reload Configuration），空就不加这一组。
     pub app_items: Vec<MenuItemSpec>,
     /// 应用菜单之后的各个菜单，按顺序排列。

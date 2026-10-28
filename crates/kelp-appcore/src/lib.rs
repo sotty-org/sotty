@@ -58,6 +58,7 @@ pub mod session;
 pub mod settings;
 pub mod setup;
 pub mod shell_integration;
+pub mod shortcuts;
 pub mod sidebar_anim;
 pub mod spec;
 pub mod split_chrome;

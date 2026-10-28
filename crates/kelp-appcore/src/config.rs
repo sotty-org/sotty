@@ -46,6 +46,7 @@ pub struct Config {
     pub shell: ShellConfig,
     pub selection: SelectionConfig,
     pub keyboard: KeyboardConfig,
+    pub shortcuts: crate::shortcuts::Overrides,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +185,7 @@ impl Default for Config {
             selection: SelectionConfig {
                 copy_on_select: false,
             },
+            shortcuts: crate::shortcuts::Overrides::default(),
             keyboard: KeyboardConfig {
                 macos_text_editing: true,
             },
@@ -215,6 +217,7 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("shell", &["integration"]),
     ("selection", &["copy_on_select"]),
     ("keyboard", &["macos_text_editing"]),
+    ("shortcuts", &[]),
 ];
 
 /// 一项设置能取的值。解析配置用这里的常量，设置窗口的控件用 [`limits`]，两边是同一份。
@@ -757,6 +760,21 @@ fn parse_full(
     for &(section, key) in &report.bad {
         restore(&mut config, previous, section, key);
     }
+    // 快捷键与兼容编辑开关形成一份映射，不能只恢复其中一半。
+    let shortcuts =
+        crate::shortcuts::Overrides::parse(table.get("shortcuts")).and_then(|overrides| {
+            crate::shortcuts::Snapshot::compile(overrides, config.keyboard.macos_text_editing)
+        });
+    match shortcuts {
+        Ok(snapshot) => config.shortcuts = snapshot.overrides().clone(),
+        Err(problems) => {
+            for problem in problems {
+                report.bad("shortcuts", "", format!("shortcuts: {problem}"));
+            }
+            config.shortcuts = previous.shortcuts.clone();
+            config.keyboard = previous.keyboard.clone();
+        }
+    }
     let about = report
         .about
         .into_iter()
@@ -1038,6 +1056,10 @@ fn unknown_keys(table: &toml::Table) -> Vec<String> {
             problems.push(format!("unknown key `{}` is ignored", key_name(key)));
             continue;
         };
+        // 动态命令 ID 由 shortcuts 解析器检查，未知 ID 会使整份映射被拒绝。
+        if key == "shortcuts" {
+            continue;
+        }
         if let toml::Value::Table(section) = value {
             for field in section.keys() {
                 if !fields.contains(&field.as_str()) {
@@ -1127,7 +1149,7 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     (
         "shell",
         "integration",
-        "Let zsh report its directory, prompts and commands to Kelp. Applies to new tabs.",
+        "Let your shell report its directory, prompts and commands to Kelp. Applies to new tabs.",
     ),
     (
         "selection",
@@ -1166,6 +1188,7 @@ fn render_template(commented: bool) -> String {
             default_text(&defaults, sec, key)
         ));
     }
+    out.push_str(&format!("\n# Override command shortcuts; [] unbinds a command. Remove an entry to restore its default.\n{prefix}[shortcuts]\n# new_tab = [\"cmd+t\", \"ctrl+shift+t\"]\n"));
     out.push_str(
         "\n# [colors.terminal] and [colors.ui] override single colors of the theme,\n\
          # with the same keys as a theme file.\n",
@@ -2244,5 +2267,62 @@ mod tests {
         assert_eq!(load(&binary).problems.len(), 1);
         // 一个目录也不是配置文件。
         assert_eq!(load(tmp.path()).problems.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use crate::commands::Action;
+    use crate::shortcuts::Snapshot;
+    use kelp_core::{Key, Modifiers};
+
+    #[test]
+    fn shortcuts_load_with_explicit_unbind_and_alternatives() {
+        let loaded = parse(
+            "[shortcuts]\nnew_tab=['cmd+d','ctrl+t']\nsplit_right=[]\nrestart=['ctrl+cmd+r']",
+        );
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let snapshot = Snapshot::compile(loaded.config.shortcuts, true).unwrap();
+        assert_eq!(
+            snapshot.lookup(Key::Char('d'), Modifiers::SUPER),
+            Some(Action::NewTab)
+        );
+        assert_eq!(snapshot.lookup(Key::Char('t'), Modifiers::SUPER), None);
+        assert_eq!(snapshot.bindings("split_right"), Some([].as_slice()));
+    }
+
+    #[test]
+    fn shortcuts_invalid_reload_keeps_mapping_and_keyboard_but_applies_other_settings() {
+        let old =
+            parse("[keyboard]\nmacos_text_editing=false\n[shortcuts]\nnew_tab=['cmd+left']").config;
+        let loaded = parse_text("[font]\nsize=17\n[keyboard]\nmacos_text_editing=true\n[shortcuts]\nnew_tab=['cmd+left']", &old, KEEP_PREVIOUS).unwrap();
+        assert!(!loaded.problems.is_empty());
+        assert_eq!(loaded.config.shortcuts, old.shortcuts);
+        assert_eq!(loaded.config.keyboard, old.keyboard);
+        assert_eq!(loaded.config.font.size, 17.0);
+    }
+
+    #[test]
+    fn shortcuts_invalid_startup_is_wholly_default() {
+        for text in [
+            "shortcuts=1",
+            "[shortcuts]\nnew_tab=['cmd+d']",
+            "[shortcuts]\nunknown=[]",
+            "[shortcuts]\nnew_tab=[1]",
+        ] {
+            let loaded = parse(text);
+            assert!(!loaded.problems.is_empty(), "{text}");
+            assert_eq!(loaded.config.shortcuts, Config::default().shortcuts);
+            assert_eq!(loaded.config.keyboard, Config::default().keyboard);
+        }
+    }
+
+    #[test]
+    fn shortcuts_removing_section_restores_defaults_on_reload() {
+        let old = parse("[shortcuts]\nnew_tab=[]").config;
+        let loaded = parse_text("# defaults again\n", &old, KEEP_PREVIOUS).unwrap();
+        assert_eq!(loaded.config.shortcuts, Config::default().shortcuts);
+        assert!(loaded.problems.is_empty());
     }
 }

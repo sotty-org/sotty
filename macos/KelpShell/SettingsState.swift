@@ -75,12 +75,17 @@ struct WindowState: Codable, Equatable {
         /// 打不开配置文件时的标题（整句）。
         var openFailed = ""
         var ok = ""
+        /// 工具栏后退、前进按钮的名字，侧栏搜索框的占位符。旧的状态里没有。
+        var back: String?
+        var forward: String?
+        var search: String?
     }
 
     /// 配置文件读不了、有语法错误：能改的项（带 `key` 的）灰掉。
     var problem: String?
     /// 上一次改设置没成功的原因。
     var notice: String?
+    var shortcuts: ShortcutsState?
     var pages: [Page] = []
     var `import` = ImportState()
     var labels = Labels()

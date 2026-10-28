@@ -10,20 +10,53 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     /// "Choose File…" 的面板挂在这个窗口上。
     var window: () -> NSWindow?
+    /// 离屏性能测量用；默认不安装观测视图。
+    var didLayoutPage: ((String) -> Void)? = nil
 
     var body: some View {
         NavigationSplitView {
             SettingsSidebar(model: model)
+                // 工具栏上不放收起侧栏的按钮：侧栏是在页之间走的唯一入口（还有搜索和 Open Settings
+                // File…），收起后只剩后退、前进。要写在列宽前面：写在后面时列宽到不了分栏，侧栏退回
+                // 默认的 140 最小宽度，初始只有约 144pt（【实测】隐藏窗口里的 NSSplitViewItem），底部的
+                // Open Settings File… 被截断。
+                .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
         } detail: {
-            detail
+            SettingsDetailHost(page: model.page ?? "", content: AnyView(detail.background {
+                if let didLayoutPage {
+                    SettingsLayoutProbe(page: model.page ?? "") { page in
+                        if model.page == page { didLayoutPage(page) }
+                    }
+                }
+            }))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 页名在工具栏里（也是窗口标题），内容里不再画大标题。页面各在自己的 NSHostingView
+            // 里（页缓存），标题和工具栏只能在这一层设。
+            .navigationTitle(title(model.page ?? ""))
+            .toolbar {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button(action: model.goBack) {
+                        Label(model.state.labels.back ?? "", systemImage: "chevron.left")
+                    }
+                    .disabled(!model.canGoBack)
+                    .help(model.state.labels.back ?? "")
+                    Button(action: model.goForward) {
+                        Label(model.state.labels.forward ?? "", systemImage: "chevron.right")
+                    }
+                    .disabled(!model.canGoForward)
+                    .help(model.state.labels.forward ?? "")
+                }
+            }
         }
         .frame(minWidth: 700, idealWidth: 780, minHeight: 480, idealHeight: 580)
     }
 
     @ViewBuilder private var detail: some View {
         if model.page == "import" {
-            ImportPageView(model: model, title: title("import"), window: window)
+            ImportPageView(model: model, window: window)
+        } else if model.page == "shortcuts" {
+            ShortcutsPage(model: model)
         } else if let page = model.state.pages.first(where: { $0.id == model.page }) {
             FormPage(model: model, page: page)
         } else {
@@ -36,14 +69,93 @@ struct SettingsView: View {
     }
 }
 
-/// 页的图标（SF Symbols，单色，跟随强调色）。
-private func icon(_ page: String) -> String {
+/// 只创建已访问的页；离开的页保留实例，但从原生视图树移除。
+/// Form 内的原生控件不必在每次返回时重建，隐藏页也不参与输入、布局和无障碍。
+private struct SettingsDetailHost: NSViewRepresentable {
+    var page: String
+    var content: AnyView
+    func makeNSView(context: Context) -> SettingsPageContainer { SettingsPageContainer() }
+    func updateNSView(_ view: SettingsPageContainer, context: Context) {
+        view.selectPage(page, content: content)
+    }
+}
+
+final class SettingsPageContainer: NSView {
+    private var pages: [String: NSHostingView<AnyView>] = [:]
+    private var current: String?
+    private var switching = false
+    private var pending: (String, AnyView)?
+
+    func selectPage(_ page: String, content: AnyView) {
+        // 旧输入框失焦可同步写配置、刷新模型；重入只留最新请求，等本次挂载完成。
+        guard !switching else { pending = (page, content); return }
+        switching = true
+        defer {
+            switching = false
+            if let (page, content) = pending {
+                pending = nil
+                selectPage(page, content: content)
+            }
+        }
+        if current == page, let host = pages[page] {
+            host.rootView = content
+            return
+        }
+        let old = current.flatMap { pages[$0] }
+        current = page
+        if let old, let window, belongs(window.firstResponder, to: old) {
+            window.makeFirstResponder(nil)
+        }
+        old?.removeFromSuperview()
+        let host: NSHostingView<AnyView>
+        if let cached = pages[page] {
+            host = cached
+            host.rootView = content
+        } else {
+            host = NSHostingView(rootView: content)
+            pages[page] = host
+        }
+        host.frame = bounds
+        host.autoresizingMask = [.width, .height]
+        addSubview(host)
+        window?.recalculateKeyViewLoop()
+    }
+
+    private func belongs(_ responder: NSResponder?, to host: NSView) -> Bool {
+        guard let view = responder as? NSView else { return false }
+        if view.isDescendant(of: host) { return true }
+        // 共享 field editor 的宿主可能在窗口层级，用它正在编辑的控件判断归属。
+        if let editor = view as? NSTextView, let control = editor.delegate as? NSView {
+            return control.isDescendant(of: host)
+        }
+        return false
+    }
+}
+
+/// 页的图标：彩色圆角方块里的白色 SF Symbol，每页一个系统色（深浅色下系统色自己换）。
+func settingsIcon(_ page: String) -> (symbol: String, color: NSColor) {
     switch page {
-    case "general": return "gearshape"
-    case "appearance": return "circle.lefthalf.filled"
-    case "controls": return "keyboard"
-    case "import": return "square.and.arrow.down"
-    default: return "circle"
+    case "general": return ("gearshape.fill", .systemGray)
+    case "appearance": return ("circle.lefthalf.filled", .systemBlue)
+    case "controls": return ("computermouse.fill", .systemTeal)
+    case "shortcuts": return ("command", .systemIndigo)
+    case "import": return ("square.and.arrow.down.fill", .systemGreen)
+    default: return ("circle", .systemGray)
+    }
+}
+
+struct SettingsSidebarIcon: View {
+    var page: String
+
+    var body: some View {
+        let icon = settingsIcon(page)
+        Image(systemName: icon.symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 20, height: 20)
+            .background(Color(nsColor: icon.color).gradient,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 
@@ -51,10 +163,16 @@ struct SettingsSidebar: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
-        List(selection: $model.page) {
+        // 点空白处不会取消选中：总有一页。
+        List(selection: Binding(get: { model.page }, set: { if let page = $0 { model.page = page } })) {
             if model.query.trimmingCharacters(in: .whitespaces).isEmpty {
                 ForEach(model.state.pages) { page in
-                    Label(page.title, systemImage: icon(page.id)).tag(Optional(page.id))
+                    Label {
+                        Text(page.title)
+                    } icon: {
+                        SettingsSidebarIcon(page: page.id)
+                    }
+                    .tag(Optional(page.id))
                 }
             } else {
                 ForEach(model.results) { result in
@@ -79,7 +197,15 @@ struct SettingsSidebar: View {
                 ContentUnavailableView.search(text: model.query)
             }
         }
-        .searchable(text: $model.query, placement: .sidebar)
+        // 占位符用 Rust 给的英文；不给时系统按系统语言写 "搜索"。
+        .searchable(
+            text: $model.query, placement: .sidebar,
+            prompt: model.state.labels.search.map { Text(verbatim: $0) })
+        .safeAreaInset(edge: .bottom) {
+            Button(model.state.shortcuts?.label("open_file") ?? model.state.import.labels.openSettingsFile,
+                action: model.openSettingsFile)
+                .frame(maxWidth: .infinity).padding(12)
+        }
     }
 }
 
@@ -95,7 +221,7 @@ func isDisabled(_ item: Item, in state: WindowState) -> Bool {
     return false
 }
 
-/// 一页设置：大标题，下面每节一张卡片。
+/// 一页设置：每节一张卡片。页名在窗口的工具栏里。
 struct FormPage: View {
     @ObservedObject var model: SettingsModel
     var page: Page
@@ -105,19 +231,19 @@ struct FormPage: View {
     var body: some View {
         ScrollViewReader { proxy in
             Form {
-                Section {
-                    if let problem = model.state.problem {
-                        Label(problem, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
+                if model.state.problem != nil || model.state.notice != nil {
+                    Section {
+                        if let problem = model.state.problem {
+                            Label(problem, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                        if let notice = model.state.notice {
+                            Label(notice, systemImage: "exclamationmark.circle")
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
                     }
-                    if let notice = model.state.notice {
-                        Label(notice, systemImage: "exclamationmark.circle")
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
-                    }
-                } header: {
-                    Text(page.title).font(.title2.bold()).foregroundStyle(.primary)
                 }
                 ForEach(page.sections, id: \.title) { section in
                     Section(section.title) {
@@ -470,4 +596,24 @@ private func color(_ hex: String) -> NSColor {
         green: CGFloat((value >> 8) & 0xff) / 255,
         blue: CGFloat(value & 0xff) / 255,
         alpha: 1)
+}
+
+/// 在 SwiftUI 已提交目标页之后，从实际 NSView 布局回调报告身份。
+private struct SettingsLayoutProbe: NSViewRepresentable {
+    var page: String
+    var callback: (String) -> Void
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.page = page
+        view.callback = callback
+        view.needsLayout = true
+    }
+    final class Probe: NSView {
+        var page = ""
+        var callback: (String) -> Void = { _ in }
+        override func layout() {
+            super.layout()
+            callback(page)
+        }
+    }
 }

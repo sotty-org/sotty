@@ -426,6 +426,9 @@ struct View {
     /// 左下角显示悬停链接真实 URI 的状态条，和上次据以构建它的文字、窗口尺寸。
     status_ui: UiList,
     status: Option<(Option<String>, Rect, UiColors)>,
+    /// 状态条上的一句提示（找不到要打开的文件，`docs/design/url-detect.md` §9.5）和它消失的时刻：
+    /// 显示期间盖过悬停链接的文字。
+    status_notice: Option<(String, Instant)>,
     /// 浮层滚动条的绘制命令（每帧按状态重建，命令只有一两条）。
     scroll_ui: UiList,
     /// pane 的抓手（`pane_handle`），每帧按 `WindowState::handle` 重建。
@@ -872,6 +875,9 @@ const SEED_TTL: Duration = Duration::from_secs(10);
 /// 只能盖住关 master 之后约 200 ms 内出生的 shell（kelp-term `pty::unix` 的 Drop）。
 const PTY_EXIT_WAIT: Duration = Duration::from_millis(300);
 
+/// 状态条上的提示显示多久（[`Session::show_status_notice`]）。
+const STATUS_NOTICE_SHOWN: Duration = Duration::from_secs(2);
+
 /// 唤醒闸最多拿多久（[`Session::hold_wakeup`]）。正常时下一个 vsync（120 Hz 8.3 ms、60 Hz
 /// 16.7 ms）就放；到这个时间还没画，就是前端不画了，放掉免得输出一直不唤醒。
 const WAKEUP_HOLD_MAX: Duration = Duration::from_millis(100);
@@ -909,6 +915,8 @@ pub struct Session {
     host: Unlocked,
     /// 启动时读到的用户配置。以后热重载时换成新的，再按差异重建字体、主题。
     config: Config,
+    shortcuts: crate::shortcuts::Snapshot,
+    shortcuts_revision: u64,
     /// 读配置时发现的问题，窗口出来后告诉用户一次。
     config_problems: Vec<String>,
     /// 配置问题的提示：报过什么、哪一次报告是最新的（[`ProblemNotices`]）。
@@ -1192,6 +1200,11 @@ impl Session {
     ) -> Self {
         let main_queue = MainQueue::new(waker);
         let restore_mode = loaded.config.window.restore;
+        let shortcuts = crate::shortcuts::Snapshot::compile(
+            loaded.config.shortcuts.clone(),
+            loaded.config.keyboard.macos_text_editing,
+        )
+        .expect("loaded shortcut configuration is valid");
         #[cfg(test)]
         let test_root = TestRoot::new();
         #[cfg(all(unix, not(test)))]
@@ -1227,6 +1240,8 @@ impl Session {
                 config::default_path()
             },
             config: loaded.config,
+            shortcuts,
+            shortcuts_revision: 0,
             notices: ProblemNotices::new(config::problem_keys(&loaded.problems)),
             config_problems: loaded.problems,
             theme_problems: Vec::new(),
@@ -1318,6 +1333,23 @@ impl Session {
             commands::menu_item_title(id, &state),
             commands::menu_item_checked(id, &state),
         )
+    }
+
+    pub fn shortcuts(&self) -> &crate::shortcuts::Snapshot {
+        &self.shortcuts
+    }
+
+    pub fn shortcuts_revision(&self) -> u64 {
+        self.shortcuts_revision
+    }
+
+    pub fn menu_bar(&self) -> crate::spec::MenuBarSpec {
+        self.shortcuts.menu_bar()
+    }
+
+    /// Settings 与外部配置热重载使用同一条提交路径。
+    pub fn refresh_configuration(&mut self) {
+        self.reload_config(false);
     }
 
     /// 对 `win` 求值的菜单状态（`None`、窗口已经不在或者正在关：没有窗口）。

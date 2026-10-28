@@ -75,10 +75,15 @@
  * kelp_app_set_installed_version、KELP_A11Y_ITEM_RESTART。重启现在是普通重启：问过以后退出再打开，
  * shell 不保留。
  *
- * ABI 30 加了扫码配对 iPhone（docs/design/remote-qr-pairing.md）：效果 OPEN_REMOTE_PANEL（48）、
- * REMOTE_STATE（49），kelp_remote_open、kelp_remote_event、kelp_remote_close、kelp_app_set_network，
- * argv_json 的 remote_store 键，应用菜单多一项 "Share to iPhone…"（菜单 JSON 的格式不变，app_items
- * 里可以有 separator）。只追加。
+ * ABI 29 加了可配置的快捷键（docs/design/shortcuts-runtime.md）：效果 SHORTCUTS_CHANGED（48），
+ * kelp_window_perform_key_equivalent，菜单 JSON 的 native_edit_commands 键，restart 项可以带快捷键。
+ * 只追加。
+ *
+ * ABI 30 加了共享给 iPhone：远程控制的收回按钮 KELP_A11Y_ITEM_TAKE_CONTROL（6）；扫码配对
+ * （docs/design/remote-qr-pairing.md）的效果 OPEN_REMOTE_PANEL（49）、REMOTE_STATE（50），
+ * KELP_A11Y_ITEM_SHARE（7），kelp_remote_open、kelp_remote_event、kelp_remote_close、
+ * kelp_app_set_network，argv_json 的 remote_store 键，应用菜单多一项 "Share to iPhone…"（菜单 JSON
+ * 的格式不变，app_items 里可以有 separator）。只追加。
  */
 
 #ifndef KELP_H
@@ -443,14 +448,17 @@ typedef enum {
      * 没有挂断 shell：旧进程手里还有一份，或者旧进程已经回退接着用了。没有数据。
      * 存根：kelp_app_handoff_accept 当场发它（Rust 还不会接手），也就是在 accept 的这次派发里。 */
     KELP_EFFECT_HANDOFF_ABANDONED = 47,
+    /* app：有效快捷键已经切换。无数据；Swift 在当前回调中重新获取 kelp_app_menu_spec，
+     * 同步更新菜单快捷键，并刷新已打开的 Settings（refresh 事件）。不得打开新窗口或改变焦点。 */
+    KELP_EFFECT_SHORTCUTS_CHANGED = 48,
     /* app：打开 Share to iPhone 面板，开着时提到前面（应用菜单的 "Share to iPhone…"）。没有数据。
      * 面板显示出来以后调 kelp_remote_open 取状态。 */
-    KELP_EFFECT_OPEN_REMOTE_PANEL = 48,
+    KELP_EFFECT_OPEN_REMOTE_PANEL = 49,
     /* app：面板的状态变了。data.string 是整窗状态（UTF-8 JSON，格式同 kelp_remote_open 的返回），
      * 只在这次回调期间有效。只在 kelp_remote_open 之后、kelp_remote_close 之前发；一次 tick 里
      * 的变化合并成一次，和上次给出的状态（kelp_remote_open、kelp_remote_event 的返回也算）一样时不发。
      * 可能带配对 token：不要写进日志。 */
-    KELP_EFFECT_REMOTE_STATE = 49,
+    KELP_EFFECT_REMOTE_STATE = 50,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -1008,6 +1016,14 @@ typedef struct {
 
 /* 返回是否处理了。第 1 阶段窗口在就返回 true。 */
 bool kelp_window_key(kelp_window_t win, const kelp_key_s *key);
+/* ABI 29：仅在终端 view 是 firstResponder 时，于 performKeyEquivalent 中调用。
+ * 只处理带 Command 的 press/repeat；未绑定返回 false，且不向 PTY 写入。命中返回 true，
+ * 执行或吞掉（不可用/不允许重复）这次事件，Swift 不得再交给菜单或 keyDown。
+ * composing 原样传入：普通应用命令可执行；兼容文字编辑映射交还输入法。
+ * 功能键/字符转换与 kelp_window_key 相同；该调用可同步产生窗口效果，返回后不再用旧窗口句柄。
+ * 无副作用的拒绝也返回 false（无效句柄/输入、非 Command、release）。 */
+bool kelp_window_perform_key_equivalent(kelp_window_t win, const kelp_key_s *key);
+
 
 /*
  * 输入法的预编辑（setMarkedText:selectedRange:replacementRange:）。text 是 marked text 的
@@ -1200,12 +1216,14 @@ void kelp_string_free(kelp_string_s s);
 
 /*
  * 菜单栏的 JSON（UTF-8），用完调 kelp_string_free。kelp_app_new 之后、建菜单时（
- * applicationWillFinishLaunching）调一次；内容现在不随配置变。
+ * applicationWillFinishLaunching）调一次；SHORTCUTS_CHANGED 后重新读取。
  * {
  *   "app_name": "Kelp",
+ *   "native_edit_commands": {"copy": <id>, "paste": <id>, "select_all": <id>},
+ *       原生文本框的编辑命令身份，不得按用户修改后的快捷键猜测操作。
  *   "app_items": [<item>…],              应用菜单里 About 下面那组，空就不加这组和分隔线
  *   "quit": {"id": 40, "shortcut": <shortcut> 或 null},   标题由 Swift 拼成 "Quit Kelp"
- *   "restart": {"id": <命令号>, "shortcut": null},        （ABI 28）见下
+ *   "restart": {"id": <命令号>, "shortcut": <shortcut> 或 null},        （ABI 28）见下
  *   "menus": [{"title": "Shell", "role": "normal" 或 "window", "items": [<item>…]}, …]
  * }
  * <item>：
@@ -1240,9 +1258,8 @@ void kelp_string_free(kelp_string_s s);
  * 怎么建（只差 Shift 的项严格匹配、编辑文字时的快捷键）见 docs/design/macos-shell.md §3
  * 第四组，照 kelp-platform 的 macos/menu.rs。
  *
- * 没有 kelp_window_key_is_binding：⌘ 的快捷键都在菜单上（变灰的项也吃掉快捷键），菜单没接住的
- * 落到 keyDown，由 kelp_window_key 判断交给终端还是吞掉。Ghostty 要它是因为快捷键可以绑到任意
- * 组合；Kelp 的快捷键可以配置以后要重新评估。
+ * 终端视图优先调用 kelp_window_perform_key_equivalent，支持同一命令的备用 Command 组合。
+ * Settings 和原生文本框不调用该入口，保留 responder 的原生编辑行为。
  */
 kelp_string_s kelp_app_menu_spec(kelp_app_t app);
 
@@ -1411,7 +1428,7 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
 #define KELP_A11Y_ITEM_NEW_TAB 2        /* 加号 */
 #define KELP_A11Y_ITEM_SIDEBAR_TOGGLE 3 /* 侧栏开关 */
 #define KELP_A11Y_ITEM_GROUP_MENU 4     /* 侧栏节标题那一行的分组按钮 */
-#define KELP_A11Y_ITEM_TAKE_CONTROL 6   /* pane的收回控制按钮（ABI 29） */
+#define KELP_A11Y_ITEM_TAKE_CONTROL 6   /* pane的收回控制按钮（ABI 30） */
 #define KELP_A11Y_ITEM_RESTART 5        /* 角落里的重启按钮（ABI 28） */
 #define KELP_A11Y_ITEM_SHARE 7          /* 角落里的共享图标，按下打开 Share to iPhone 面板（ABI 30） */
 
@@ -1559,6 +1576,9 @@ kelp_string_s kelp_window_restorable_state(kelp_window_t win);
 bool kelp_window_restore(kelp_window_t win, const uint8_t *bytes, size_t len);
 
 /* ---- 设置窗口 -------------------------------------------------------------------------- */
+
+/* 快捷键编辑的 JSON 状态、录制/保存/冲突确认契约见 docs/design/shortcuts-editor.md。
+ * 使用原有 config 通道；只在持久化成功后切换运行时快照。 */
 
 /*
  * 设置窗口（docs/design/settings-window.md）。窗口和界面是 Swift 的，显示什么、改设置都由 Rust

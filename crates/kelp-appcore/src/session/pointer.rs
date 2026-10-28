@@ -592,7 +592,8 @@ impl Session {
             };
             pane.view.set_hovered_link(osc8);
             pane.view.set_hovered_url(detected);
-            pane.hovered_link = want.cloned();
+            // 相对路径这时接上目录：状态栏显示的就是之后打开的。
+            pane.hovered_link = want.cloned().map(|l| pane.with_base(l));
             changed = true;
         }
         if !changed {
@@ -743,7 +744,10 @@ impl Session {
         // 按点击这一刻指针下的内容来，不用悬停时缓存的链接：之后内容可能滚动过了。
         let link = self.link_under(win, pos);
         self.set_hover(win, link.clone());
-        if let Some((_, link)) = link {
+        if let Some((id, link)) = link
+            && let Some(pane) = self.panes.get(id)
+        {
+            let link = pane.with_base(link);
             self.open_hovered(win, &link);
         }
     }

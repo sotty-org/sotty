@@ -493,3 +493,111 @@ fn notice_titles_are_sentences() {
         "the rest wait in line"
     );
 }
+
+#[test]
+fn shortcuts_hot_reload_publishes_once_and_rejects_an_invalid_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    app.set_config_path(path.clone());
+    let changed = |app: &mut Session| {
+        let mut count = 0;
+        drain(app, |effect| {
+            if matches!(effect, Effect::App(AppEffect::ShortcutsChanged)) {
+                count += 1;
+            }
+        });
+        count
+    };
+    std::fs::write(&path, "[shortcuts]\nnew_tab=['ctrl+t']\n").unwrap();
+    app.refresh_configuration();
+    assert_eq!(changed(&mut app), 1);
+    let revision = app.shortcuts_revision();
+    assert!(revision > 0);
+    assert!(app.shortcuts().mac_shortcut(Action::NewTab).is_none());
+    app.refresh_configuration();
+    assert_eq!(changed(&mut app), 0);
+    assert_eq!(app.shortcuts_revision(), revision);
+    let previous = app.shortcuts().clone();
+    std::fs::write(&path, "[shortcuts]\nnew_tab=['cmd+d']\n").unwrap();
+    app.refresh_configuration();
+    assert_eq!(app.shortcuts(), &previous);
+    assert_eq!(changed(&mut app), 0);
+    assert_eq!(app.shortcuts_revision(), revision);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn shortcuts_primary_and_alternative_use_same_runtime_and_unbound_does_nothing() {
+    use kelp_core::{Key, Modifiers as M, NamedKey};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[shortcuts]\nopen_settings=['cmd+ctrl+u','cmd+ctrl+i']\n",
+    )
+    .unwrap();
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let tab = open_fake_tab(&mut app, "exec sleep 30", None);
+    app.set_config_path(path);
+    app.refresh_configuration();
+    drain(&mut app, |_| {});
+    let input = |c| {
+        let mut input = plain_key(c);
+        input.mods = M::SUPER | M::CTRL;
+        input.event.mods = input.mods;
+        input
+    };
+    for key in ['u', 'i'] {
+        assert!(app.perform_key_equivalent(WIN, input(key), true));
+        let mut opened = 0;
+        drain(&mut app, |effect| {
+            if matches!(effect, Effect::App(AppEffect::OpenSettingsWindow)) {
+                opened += 1;
+            }
+        });
+        assert_eq!(opened, 1);
+    }
+    let before = tab.calls.lock().unwrap().len();
+    assert!(!app.perform_key_equivalent(WIN, input('j'), false));
+    assert!(!app.perform_key_equivalent(WIN, plain_key('u'), false));
+    let mut release = input('u');
+    release.event.state = KeyState::Release;
+    assert!(!app.perform_key_equivalent(WIN, release, false));
+    let mut arrow = input('u');
+    arrow.event.logical = Key::Named(NamedKey::ArrowLeft);
+    arrow.mods = M::SUPER;
+    assert!(
+        !app.perform_key_equivalent(WIN, arrow, true),
+        "composition owns text editing"
+    );
+    assert_eq!(tab.calls.lock().unwrap().len(), before);
+    app.shutdown();
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn shortcuts_modified_escape_obeys_command_repeat_policy() {
+    use kelp_core::{Key, Modifiers as M, NamedKey};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, "[shortcuts]\nincrease_font_size=['cmd+escape']").unwrap();
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let _tab = open_fake_tab(&mut app, "exec sleep 30", None);
+    app.set_config_path(path);
+    app.refresh_configuration();
+    let before = app.font_size;
+    for state in [KeyState::Press, KeyState::Repeat] {
+        let mut input = plain_key('x');
+        input.event.logical = Key::Named(NamedKey::Escape);
+        input.mods = M::SUPER;
+        input.event.mods = input.mods;
+        input.event.state = state;
+        assert!(app.perform_key_equivalent(WIN, input, false));
+    }
+    assert_eq!(app.font_size, before + 2.0 * FONT_SIZE_STEP);
+    app.shutdown();
+}

@@ -9,9 +9,14 @@ pub fn bar_json(spec: &MenuBarSpec) -> String {
     let (quit_id, quit_key) = &spec.quit;
     json!({
         "app_name": spec.app_name,
+        "native_edit_commands": {
+            "copy": native_edit_id(kelp_appcore::commands::Action::Copy),
+            "paste": native_edit_id(kelp_appcore::commands::Action::Paste),
+            "select_all": native_edit_id(kelp_appcore::commands::Action::SelectAll),
+        },
         "app_items": spec.app_items.iter().map(|i| item(i, None)).collect::<Vec<_>>(),
         "quit": {"id": quit_id, "shortcut": shortcut(quit_key.as_ref())},
-        "restart": {"id": spec.restart, "shortcut": null},
+        "restart": {"id": spec.restart.0, "shortcut": shortcut(spec.restart.1.as_ref())},
         "menus": spec.menus.iter().map(|m| json!({
             "title": m.title,
             "role": match m.role {
@@ -22,6 +27,13 @@ pub fn bar_json(spec: &MenuBarSpec) -> String {
         })).collect::<Vec<_>>(),
     })
     .to_string()
+}
+
+fn native_edit_id(action: kelp_appcore::commands::Action) -> usize {
+    kelp_appcore::commands::COMMANDS
+        .iter()
+        .position(|c| c.action == action)
+        .expect("native editing command exists")
 }
 
 /// 右键菜单。每个命令项带上弹出这一刻能不能用（`context_menu::enabled`）和要不要打勾

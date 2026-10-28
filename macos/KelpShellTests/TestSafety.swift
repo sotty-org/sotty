@@ -15,6 +15,7 @@ extension Runtime {
         showRelaunched = { _ in }
         activate = {}
         requestAttention = {}
+        applyMenuShortcuts = { _ in }
         openTextEditor = { _, _ in }
         notifications.authorization = { _ in }
         notifications.requestAuthorization = { _ in }

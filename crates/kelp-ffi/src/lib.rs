@@ -664,6 +664,42 @@ pub unsafe extern "C" fn kelp_window_key(win: *mut Window, key: *const KelpKey) 
 }
 
 /// # Safety
+/// 同 kelp_window_key；仅由焦点终端视图的 performKeyEquivalent 调用。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_window_perform_key_equivalent(
+    win: *mut Window,
+    key: *const KelpKey,
+) -> bool {
+    entry("kelp_window_perform_key_equivalent", false, || {
+        // SAFETY: 调用方保证句柄和按键字符串在本次调用内有效。
+        let Some((app, id)) = (unsafe { window_ref(win, "kelp_window_perform_key_equivalent") })
+        else {
+            return false;
+        };
+        // SAFETY: 同上。
+        let Some(key) = (unsafe { key.as_ref() }) else {
+            return false;
+        };
+        // SAFETY: 同上。
+        let text = unsafe { c_text(key.text, "kelp_window_perform_key_equivalent") };
+        let parts = keys::Parts {
+            action: key.action,
+            mods: key.mods,
+            consumed_mods: key.consumed_mods,
+            keycode: key.keycode,
+            text,
+            unshifted_codepoint: key.unshifted_codepoint,
+        };
+        let Some(input) = keys::key_input(&parts) else {
+            return false;
+        };
+        app.call_window(id, false, |session, _| {
+            session.perform_key_equivalent(id, input, key.composing)
+        })
+    })
+}
+
+/// # Safety
 ///
 /// 同 [`kelp_window_free`]；`text` 是 NULL 或者以 \0 结尾的字符串（调用期间有效）。
 #[unsafe(no_mangle)]
@@ -1075,10 +1111,12 @@ pub unsafe extern "C" fn kelp_string_free(s: KelpString) {
 pub unsafe extern "C" fn kelp_app_menu_spec(app: *mut App) -> KelpString {
     entry("kelp_app_menu_spec", KelpString::NULL, || {
         // SAFETY: 调用方保证。
-        if unsafe { app_ref(app, "kelp_app_menu_spec") }.is_none() {
+        let Some(app) = (unsafe { app_ref(app, "kelp_app_menu_spec") }) else {
             return KelpString::NULL;
-        }
-        strings::give(menu::bar_json(&kelp_appcore::commands::menu_bar()).into_bytes())
+        };
+        app.with_session(KelpString::NULL, |s| {
+            strings::give(menu::bar_json(&s.menu_bar()).into_bytes())
+        })
     })
 }
 
@@ -1831,6 +1869,7 @@ mod tests {
             kelp_window_set_focus: fn(*mut Window, bool) -> ();
             kelp_window_set_occluded: fn(*mut Window, bool) -> ();
             kelp_window_key: fn(*mut Window, *const KelpKey) -> bool;
+            kelp_window_perform_key_equivalent: fn(*mut Window, *const KelpKey) -> bool;
             kelp_window_ime_preedit: fn(*mut Window, *const c_char, u64, u64) -> ();
             kelp_window_ime_commit: fn(*mut Window, *const c_char) -> ();
             kelp_window_key_began: fn(*mut Window) -> ();

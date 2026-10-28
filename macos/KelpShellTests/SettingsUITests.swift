@@ -194,7 +194,7 @@ final class SettingsUITests: XCTestCase {
     /// 每一页都排一次，最后回到 General。SwiftUI 在下一轮 run loop 才按新的 page 重画，所以先转一下
     /// 再排。排出来的内容不小于窗口的最小尺寸。
     func layOutEveryPage(file: StaticString = #filePath, line: UInt = #line) {
-        for page in ["general", "appearance", "controls", "import", "general"] {
+        for page in ["general", "appearance", "controls", "shortcuts", "import", "general"] {
             model.page = page
             _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
             let view = window.contentView!
@@ -254,9 +254,9 @@ final class SettingsUITests: XCTestCase {
     func testSearchAndJump() throws {
         model.query = "size"
         XCTAssertEqual(model.results.first?.id, "appearance/Font/Size")
-        XCTAssertTrue(model.results.map(\.id).contains("controls/View/Increase Font Size"), "\(model.results)")
+        XCTAssertTrue(model.results.map(\.id).contains("shortcuts/increase_font_size"), "\(model.results)")
         model.query = "⌘C"
-        XCTAssertEqual(model.results.map(\.id), ["controls/Edit/Copy"])
+        XCTAssertEqual(model.results.map(\.id), ["shortcuts/copy"])
         model.query = "copy on"
         XCTAssertEqual(model.results.map(\.id), ["controls/Selection/Copy on Select"])
         model.query = "IMPORT"
@@ -271,6 +271,79 @@ final class SettingsUITests: XCTestCase {
         model.query = ""
         XCTAssertEqual(model.results, [])
         XCTAssertEqual(events, [], "search sent events")
+    }
+
+    // MARK: 侧栏
+
+    /// 第一次打开：窗口是建议的 780×580，侧栏是列宽的建议值（不小于 170），不是分栏默认的约 144pt；
+    /// 搜索框的占位符来自 Rust。
+    func testSidebarStartsAtItsIdealWidth() throws {
+        let content = try XCTUnwrap(window.contentView)
+        for _ in 0..<10 {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
+            content.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(content.frame.size, NSSize(width: 780, height: 580))
+        func splitViews(_ view: NSView) -> [NSSplitView] {
+            if let split = view as? NSSplitView { return [split] }
+            return view.subviews.flatMap(splitViews)
+        }
+        let split = try XCTUnwrap(splitViews(try XCTUnwrap(content.superview)).first)
+        let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
+        XCTAssertGreaterThanOrEqual(sidebar.frame.width, 170, "\(split.arrangedSubviews.map(\.frame))")
+        XCTAssertEqual(model.state.labels.search, "Search")
+        // 只在 Group Tabs 子菜单里看得懂的标题，在列表和搜索结果里写全了。
+        model.query = "group tabs"
+        XCTAssertEqual(
+            model.results.map(\.title),
+            ["Don't Group Tabs", "Group Tabs by Status", "Group Tabs by Project"])
+    }
+
+    // MARK: 后退、前进
+
+    /// 点侧栏、点搜索结果都算一次访问；后退、前进按历史走，新的访问清掉前进的历史；同一页、
+    /// 侧栏给的 nil 不算。按钮的名字来自 Rust。
+    func testBackAndForwardFollowTheVisitHistory() throws {
+        XCTAssertEqual(model.state.labels.back, "Back")
+        XCTAssertEqual(model.state.labels.forward, "Forward")
+        XCTAssertFalse(model.canGoBack)
+        XCTAssertFalse(model.canGoForward)
+        model.page = "appearance"
+        model.page = "appearance"
+        model.page = nil
+        model.page = "controls"
+        XCTAssertEqual(model.backPages, ["general", "appearance"])
+        model.query = "copy on"
+        model.jump(try XCTUnwrap(model.results.first))
+        XCTAssertEqual(model.page, "controls", "a result on the same page is not a new visit")
+        model.query = "import"
+        model.jump(try XCTUnwrap(model.results.first { $0.id == "import" }))
+        XCTAssertEqual(model.backPages, ["general", "appearance", "controls"])
+        model.goBack()
+        model.goBack()
+        XCTAssertEqual(model.page, "appearance")
+        XCTAssertTrue(model.canGoForward)
+        model.goForward()
+        XCTAssertEqual(model.page, "controls")
+        XCTAssertEqual(model.forwardPages, ["import"])
+        model.page = "shortcuts"
+        XCTAssertFalse(model.canGoForward, "a new visit drops the forward history")
+        model.goForward()
+        XCTAssertEqual(model.page, "shortcuts")
+        model.goBack()
+        model.goBack()
+        model.goBack()
+        XCTAssertEqual(model.page, "general")
+        XCTAssertFalse(model.canGoBack)
+        model.goBack()
+        XCTAssertEqual(model.page, "general")
+        XCTAssertEqual(events, [], "navigation sends no events")
+        // 旧的状态里没有按钮的名字：解得开，名字是 nil。
+        var old = try XCTUnwrap(before.object)
+        old["labels"] = .object(["open_failed": .string("x"), "ok": .string("OK")])
+        model.update(json: Self.text(.object(old)))
+        XCTAssertEqual(model.state.labels.ok, "OK")
+        XCTAssertNil(model.state.labels.back)
     }
 
     // MARK: 换状态

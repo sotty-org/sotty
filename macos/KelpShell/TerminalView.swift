@@ -10,6 +10,8 @@ import QuartzCore
 @MainActor
 protocol TerminalInput: AnyObject {
     func key(_ key: KeyFields)
+    /// 终端有焦点时先匹配 Command 组合。true 表示已经执行或吞掉，不再交给菜单和输入法。
+    func performKeyEquivalent(_ key: KeyFields) -> Bool
     func mouseButton(press: Bool, button: UInt8, mods: UInt32, at point: CGPoint, clickCount: UInt8)
     func mouseMove(at point: CGPoint, mods: UInt32)
     func mouseExit()
@@ -57,6 +59,10 @@ protocol TerminalInput: AnyObject {
     func dropExit()
     /// 在 point 松手：Rust 按落点做（插进 tab 条、分屏进 pane、换位置），返回收了没有。
     func dropPerform(_ item: ChromeDrop, at point: CGPoint) -> Bool
+}
+
+extension TerminalInput {
+    func performKeyEquivalent(_ key: KeyFields) -> Bool { false }
 }
 
 final class TerminalView: NSView {
@@ -153,6 +159,17 @@ final class TerminalView: NSView {
     }
 
     // MARK: 键盘
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 终端上的原生输入框也在这棵 view 树里；它们编辑时不查终端绑定。
+        guard window?.firstResponder === self, event.type == .keyDown,
+            event.modifierFlags.contains(.command),
+            var fields = KeyTranslation.fields(for: event)
+        else { return super.performKeyEquivalent(with: event) }
+        fields.composing = !markedText.isEmpty
+        if input?.performKeyEquivalent(fields) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
 
     override func keyDown(with event: NSEvent) { keyDownWithInputMethod(event) }
     override func keyUp(with event: NSEvent) { sendKey(event) }

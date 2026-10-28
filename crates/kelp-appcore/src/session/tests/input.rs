@@ -957,6 +957,8 @@ fn text_editing_keys_type_shell_bytes() {
         );
     }
     app.config.keyboard.macos_text_editing = false;
+    app.shortcuts =
+        crate::shortcuts::Snapshot::compile(app.config.shortcuts.clone(), false).unwrap();
     app.handle_key(WIN, chord_key(ArrowLeft, M::SUPER));
     app.handle_key(WIN, chord_key(ArrowRight, M::ALT));
     assert_eq!(typed(&fake), (Vec::new(), 2), "encoded by the core");
@@ -1055,6 +1057,8 @@ fn text_editing_keys_skip_the_kitty_protocol() {
         app.handle_key(WIN, chord_key(key, mods));
     }
     app.config.keyboard.macos_text_editing = false;
+    app.shortcuts =
+        crate::shortcuts::Snapshot::compile(app.config.shortcuts.clone(), false).unwrap();
     app.handle_key(WIN, chord_key(Backspace, M::SUPER));
     wait_until("the program to read every byte", || {
         std::fs::metadata(&out).is_ok_and(|m| m.len() >= want.len() as u64)

@@ -211,7 +211,7 @@
 
 ## 10. kelp.h 草案（ABI 30）
 
-当前分支是 29（remote-direct 的 TAKE_CONTROL），main 是 28【代码】。只追加；如果 main 上先有别的改动占了 29/30，合并时顺延。
+main 的 ABI 29 是可配置的快捷键（效果 SHORTCUTS_CHANGED = 48）。这个分支原来的 29（remote-direct 的 TAKE_CONTROL）和扫码配对合并时一起算作 ABI 30，排在 main 的 29 后面；效果号顺延到 49、50，无障碍种类 6、7 没有冲突，不变。只追加。
 
 ```c
 /* argv_json 新键（ABI 30）：
@@ -220,13 +220,13 @@
  *       com.hjdmlabs.kelp.remote），Debug 传 "file"（<state_dir>/remote-debug.json，0600）；省略、
  *       null、不认识的值是 "memory"：不保存，退出就丢（测试用，不碰用户的钥匙串和文件）。 */
 
-/* 效果（接在 HANDOFF_ABANDONED = 47 后面） */
+/* 效果（接在 SHORTCUTS_CHANGED = 48 后面） */
     /* app：打开或提到前面 Share to iPhone 面板。面板开出来以后调 kelp_remote_open。 */
-    KELP_EFFECT_OPEN_REMOTE_PANEL = 48,
+    KELP_EFFECT_OPEN_REMOTE_PANEL = 49,
     /* app：面板的状态变了。data.string 是整窗状态，格式同 kelp_remote_open 的返回；只在
      * kelp_remote_open 之后、kelp_remote_close 之前发，同一次 tick 里合并成一次。可能带配对 token，
      * 不要写进日志。 */
-    KELP_EFFECT_REMOTE_STATE = 49,
+    KELP_EFFECT_REMOTE_STATE = 50,
 
 /* ---- 共享给 iPhone（ABI 30，docs/design/remote-qr-pairing.md） -------------------------- */
 

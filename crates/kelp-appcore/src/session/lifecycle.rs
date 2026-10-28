@@ -118,6 +118,7 @@ impl Session {
             tooltip: None,
             status_ui,
             status: None,
+            status_notice: None,
             scroll_ui,
             handle_ui,
             remote_ui,

@@ -110,6 +110,8 @@ struct MenuBarSpec: Decodable {
     /// "Restart Kelp"（ABI 28，普通重启）。Rust 一直给；没有这个键时不加这一项。
     var restart: Quit?
     var menus: [Menu]
+    /// 原生文字编辑命令的稳定映射，与用户设置的快捷键无关。
+    var nativeEditCommands: [String: UInt32]?
 
     init?(json: Data) {
         let decoder = JSONDecoder()
@@ -139,6 +141,14 @@ final class KelpMainMenu: NSMenu {
     /// 结束才装回。Kelp 的对话框都是 sheet，kelp_app_command 只发消息。回调里抛 ObjC 异常时 Swift
     /// 不跑 defer，快捷键就装不回来了：两个回调都不抛（menu.rs 在 Rust 里能装回，这里做不到）。
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // 输入框的标准编辑键独立于终端改键；即使 ⌘C 被绑定到别的命令，也仍然是复制。
+        if event.type == .keyDown,
+            let key = event.charactersIgnoringModifiers,
+            let action = MenuKeys.standardEditAction(key.lowercased(), event.modifierFlags),
+            let responder = MenuKeys.editingResponder(for: event)
+        {
+            return responder.tryToPerform(action, with: self)
+        }
         let hidden = MenuKeys.hide(in: self, for: event)
         defer {
             for (item, key) in hidden { item.keyEquivalent = key }
@@ -151,9 +161,20 @@ final class KelpMainMenu: NSMenu {
 @MainActor
 final class MenuTarget: NSObject, NSMenuItemValidation {
     weak var commands: MenuCommands?
+    var nativeEditActions: [UInt32: Selector] = [:]
 
     init(commands: MenuCommands?) {
         self.commands = commands
+    }
+
+    func setNativeEditCommands(_ commands: [String: UInt32]) {
+        let actions: [String: Selector] = [
+            "copy": #selector(NSText.copy(_:)),
+            "paste": #selector(NSText.paste(_:)),
+            "select_all": #selector(NSText.selectAll(_:)),
+        ]
+        nativeEditActions = [:]
+        for (name, id) in commands { nativeEditActions[id] = actions[name] }
     }
 
     @objc func performKelpCommand(_ sender: NSMenuItem) {
@@ -215,10 +236,11 @@ extension MenuEntry.TextAction {
 
 @MainActor
 enum MenuBar {
-    /// 建主菜单，并设好 NSApp 的 servicesMenu 和 windowsMenu（不设 mainMenu，由调用方设）。只建一次：
-    /// 【实测】servicesMenu 再设的话 getter 还是第一次设的那个。
+    /// 建主菜单，并设好 NSApp 的 servicesMenu 和 windowsMenu（不设 mainMenu，由调用方设）。
+    /// 热更新调用 updateShortcuts，保留 Services 与系统维护的窗口列表。
     static func make(_ spec: MenuBarSpec, commands: MenuCommands?) -> KelpMainMenu {
         let target = MenuTarget(commands: commands)
+        target.setNativeEditCommands(spec.nativeEditCommands ?? [:])
         let main = KelpMainMenu(target: target)
         main.addItem(submenuItem(appMenu(spec, target: target)))
         for menu in spec.menus {
@@ -242,6 +264,44 @@ enum MenuBar {
             main.addItem(submenuItem(submenu))
         }
         return main
+    }
+
+    /// 命令集合在进程中不变，配置只改组合。原位更新避免替换 Services 或系统窗口列表。
+    static func updateShortcuts(_ spec: MenuBarSpec, in menu: KelpMainMenu) {
+        var shortcuts: [UInt32: MenuShortcut] = [:]
+        var ids: Set<UInt32> = []
+        func collect(_ entries: [MenuEntry]) {
+            for entry in entries {
+                switch entry {
+                case let .command(id, _, shortcut, _, _):
+                    ids.insert(id)
+                    shortcuts[id] = shortcut
+                case let .submenu(_, _, items): collect(items)
+                default: break
+                }
+            }
+        }
+        collect(spec.appItems)
+        for section in spec.menus { collect(section.items) }
+        ids.insert(spec.quit.id)
+        shortcuts[spec.quit.id] = spec.quit.shortcut
+        if let restart = spec.restart {
+            ids.insert(restart.id)
+            shortcuts[restart.id] = restart.shortcut
+        }
+        func update(_ section: NSMenu) {
+            for item in section.items {
+                if let submenu = item.submenu { update(submenu) }
+                guard item.target === menu.target,
+                    item.action == #selector(MenuTarget.performKelpCommand(_:)),
+                    let id = UInt32(exactly: item.tag), ids.contains(id)
+                else { continue }
+                item.keyEquivalent = shortcuts[id]?.key ?? ""
+                item.keyEquivalentModifierMask = shortcuts[id]?.mask ?? .command
+            }
+        }
+        menu.target.setNativeEditCommands(spec.nativeEditCommands ?? [:])
+        update(menu)
     }
 
     private static func appMenu(_ spec: MenuBarSpec, target: MenuTarget) -> NSMenu {
@@ -382,11 +442,11 @@ enum MenuKeys {
         return hidden
     }
 
-    /// 输入框自己用的 ⌘ 加方向键（带 Shift 是连带选中）：⌘↑、⌘↓ 移到开头、结尾，⌘←、⌘→ 移到行首、
-    /// 行尾。带 Option、Control 的输入框不用，照常执行命令。
+    /// 输入框自己用的 ⌘ 加方向键或退格（带 Shift 的方向键连带选中）：不能被终端改键拿走。
+    /// 带 Option、Control 的组合照常执行菜单命令。
     static func textNavigationKey(_ key: String, _ mask: NSEvent.ModifierFlags) -> Bool {
         let arrows: Set<String> = ["\u{F700}", "\u{F701}", "\u{F702}", "\u{F703}"]
-        return arrows.contains(key) && mask.contains(.command)
+        return (arrows.contains(key) || key == "\u{7F}") && mask.contains(.command)
             && mask.isDisjoint(with: [.option, .control])
     }
 
@@ -413,10 +473,12 @@ enum MenuKeys {
         }
     }
 
-    /// 正在编辑文字时，标准编辑快捷键的项该发给输入框的方法；否则 nil，照常走 Rust 的命令。
+    /// 正在编辑文字时，按命令身份决定 Copy / Paste / Select All，不用当前组合键猜。
+    /// 其他命令返回 nil，照常走 Rust。
     static func textEditingAction(for item: NSMenuItem) -> Selector? {
-        guard let action = standardEditAction(item.keyEquivalent, item.keyEquivalentModifierMask),
-            editingResponder() != nil
+        guard let id = UInt32(exactly: item.tag),
+            let target = item.target as? MenuTarget,
+            let action = target.nativeEditActions[id], editingResponder() != nil
         else { return nil }
         return action
     }

@@ -850,7 +850,21 @@ impl ExitWatch {
 // 出生。实测（macOS 27.0.1，kelp-d9 2026-10-22，spawn 之后 0–60 ms 内 drop，各 62 次）：只在关之前
 // 发，给 login 时 24 次、给进程组时 22 次留下 login 和 zsh；过 `HANGUP_RESEND` 再发一次，0 次。
 // 补发只给 login 也是 0 次（【推断】login 把 SIGHUP 转给了 zsh），这里仍发给进程组（setsid 之后
-// 组号就是子进程的 pid），不靠 login 的这个行为；组里的进程本来也会收到挂断的 SIGHUP。
+// 组号就是子进程的 pid），不靠 login 的这个行为。
+//
+// 前台进程组也要发：【实测】（macOS 27，2026-10-27）关 master 只挂断会话首进程，前台进程组收不到。
+// 首进程是 perl、接住 SIGHUP 不转发时，前台的 sleep 关之后一直留着（测试
+// `the_foreground_job_is_hung_up_when_the_leader_does_not_pass_it_on`）。zsh、bash 平常会把 SIGHUP
+// 转给作业，所以看不出来。关之前用 tcgetpgrp 取前台进程组，和子进程的组不同时一起发、一起补发。
+// 每次发之前核对组里还有成员在这个会话里（[`group_in_session`]），一个都没有就不发：组号可能已经
+// 给了别人；会话号在子进程收尸之前占着，不会被别的会话用上。这道核对第一次也要：【复查员实测】
+// 前台组全部退出以后 tcgetpgrp 仍然返回原来的组号（会话首进程退出以后返回 0），取到的组号不一定
+// 还有人。只看组长不够：`a | b` 里组长 a 先退出、b 还在时，组长的 getsid 已经查不到了。
+//
+// 发了以后行为上的变化【实测，同一天，走 login】：zsh 的后台作业（`sleep &`）也跟着没了（以前
+// 前台还没退时 zsh 就处理挂断，后台的留下；现在前台先退，zsh 退出时照它的 HUP 选项挂断后台
+// 作业），bash 的后台作业仍然留下。忽略 SIGHUP 的程序（`nohup`，或者 shell 里 `trap '' HUP`
+// 以后起的程序，忽略会继承）照样留下，不发 SIGKILL。
 //
 // 只补发一次不够：机器忙的时候 login 可能过了 100 ms 才 fork 出 zsh，两次 SIGHUP 都早于 zsh
 // 出生（2026-10-23 测试留下的孤儿：zsh 停在 `zsh -fc exec …`，还在 login 的进程组里，状态 S）。
@@ -874,18 +888,63 @@ impl Drop for Pty {
     }
 }
 
+/// Kelp: 进程组 `pgrp` 里还有成员在会话 `sid` 里（见 `HANGUP_RESEND` 那段注释）。组里超过 64 个
+/// 进程时只看前 64 个，有一个在就够。
+#[cfg(target_os = "macos")]
+fn group_in_session(pgrp: i32, sid: i32) -> bool {
+    let mut pids = [0 as libc::pid_t; 64];
+    // SAFETY: 缓冲区和给的字节数对应，内核只往里面写。
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            pgrp,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as c_int,
+        )
+    };
+    let n = usize::try_from(n).unwrap_or(0).min(pids.len());
+    // SAFETY: getsid 没有内存方面的前置条件。
+    pids[..n].iter().any(|&pid| pid > 0 && unsafe { libc::getsid(pid) } == sid)
+}
+
+/// Kelp: 别的平台只看组长。
+#[cfg(not(target_os = "macos"))]
+fn group_in_session(pgrp: i32, sid: i32) -> bool {
+    // SAFETY: getsid 没有内存方面的前置条件。
+    let leader_sid = unsafe { libc::getsid(pgrp) };
+    leader_sid == sid
+}
+
 // Kelp: 上游 `Drop for Pty` 的本体，`self.child`、`self.sig_id`、`self.file` 换成参数。
 fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<File>) {
     {
         // Kelp: 已经收过尸的子进程不再发信号：pid 可能已经给了别的进程。
         let pgid = child.id() as i32;
         let reaped = !matches!(child.try_wait(), Ok(None));
+        // Kelp: 前台进程组要在关 master 之前取，关了以后取不到（见上面 `HANGUP_RESEND` 那段注释）。
+        let foreground = if reaped {
+            None
+        } else {
+            // SAFETY: tcgetpgrp 没有内存方面的前置条件；`file` 这时还开着。
+            match unsafe { libc::tcgetpgrp(file.as_raw_fd()) } {
+                fg if fg > 0 && fg != pgid => Some(fg),
+                _ => None,
+            }
+        };
         let hang_up = || {
             if !reaped {
                 // SAFETY: killpg 没有内存方面的前置条件。
                 unsafe { libc::killpg(pgid, libc::SIGHUP) };
+                // Kelp: 前台进程组还有成员在这个会话里才发。
+                if let Some(fg) = foreground
+                    && group_in_session(fg, pgid)
+                {
+                    // SAFETY: killpg 没有内存方面的前置条件。
+                    unsafe { libc::killpg(fg, libc::SIGHUP) };
+                }
             }
         };
+        // Kelp: 先发 SIGHUP 再关 master，不要倒过来：先关的话 bash 5.3 偶尔连 EXIT trap 都不跑
+        // （docs/design/shell-integration.md §10.3 的实测）。
         hang_up();
 
         // Clear signal-hook handler.
@@ -894,7 +953,8 @@ fn hang_up_spawned(child: &mut Child, sig_id: SigId, file: &mut ManuallyDrop<Fil
         // Kelp: 先关 master 再 wait（上游是 wait 完才关）。本线程是 master 唯一的读者，
         // 不关的话：忽略 SIGHUP 的 shell 一直读 tty，不会退出；会话首进程退出时要等 tty 的
         // 输出排空，没人读就卡在退出途中，SIGKILL 也解不开（kelp-app.md §9 #5 的实测）。
-        // 关掉以后内核挂断终端，前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
+        // 关掉以后内核只挂断会话首进程，前台进程组靠上面 `hang_up` 发（见 `HANGUP_RESEND` 那段
+        // 注释）；读 tty 的进程拿到 EOF。
         // SAFETY: 这之后不再用 `self.file`，`ManuallyDrop` 也不会再 drop 一次。
         unsafe { ManuallyDrop::drop(file) };
 
@@ -1195,6 +1255,14 @@ fn zsh_quote_quotes_only_when_needed() {
 fn default_shell_exec_passes_argv_through_zsh_unchanged() {
     let dir = std::env::temp_dir().join(format!("kelp exec 'q' {}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // 断言失败时也删掉目录。
+    struct Rm(std::path::PathBuf);
+    impl Drop for Rm {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _rm = Rm(dir.clone());
     let shell = dir.join("my sh");
     let _ = std::fs::remove_file(&shell);
     std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
@@ -1220,5 +1288,18 @@ fn default_shell_exec_passes_argv_through_zsh_unchanged() {
     let exec = default_shell_exec(shell, &args, Argv0::Name);
     let out = Command::new("/bin/zsh").args(["-fc", &exec]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "<a b><it's><$HOME><`id`><x\ny><>");
-    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// Kelp: 组里有成员在这个会话里才算；收过尸、组里一个都不剩的组号不算。
+#[cfg(target_os = "macos")]
+#[test]
+fn group_in_session_needs_a_member_in_the_session() {
+    // SAFETY: getpgrp、getsid 没有内存方面的前置条件。
+    let (pgrp, sid) = unsafe { (libc::getpgrp(), libc::getsid(0)) };
+    assert!(group_in_session(pgrp, sid));
+    assert!(!group_in_session(pgrp, sid + 1));
+    let mut child = Command::new("/usr/bin/true").process_group(0).spawn().unwrap();
+    let gone = child.id() as i32;
+    child.wait().unwrap();
+    assert!(!group_in_session(gone, sid));
 }
