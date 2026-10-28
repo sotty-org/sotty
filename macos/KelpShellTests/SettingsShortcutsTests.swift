@@ -1,3 +1,7 @@
+// Shortcuts 页的模型和录制框：录到合法组合直接发 shortcuts_set、冲突走提示框再 Replace、Esc /
+// 失焦 / 切页 / 关窗不写盘、右键菜单各项背后的方法发出的事件、隐藏页不截获快捷键。窗口只建
+// 不显示，按键是进程内合成的 NSEvent，直接交给录制框。提示框换成记录调用的闭包，不挂真的 sheet。
+
 import AppKit
 import XCTest
 import SwiftUI
@@ -7,7 +11,16 @@ import SwiftUI
 @MainActor
 final class SettingsShortcutsTests: XCTestCase {
   private var events: [[String: Any]] = []
+  private var alerts: [SettingsAlert] = []
+  /// 提示框的回答：测试里先存下，再按需要回答。
+  private var answers: [(Bool) -> Void] = []
   private var model: SettingsModel!
+  private let labels = [
+    "conflict_title": "This shortcut is already in use.", "replace": "Replace",
+    "cancel": "Cancel", "restore_all_title": "Restore All Shortcut Defaults",
+    "restore_all_message": "This removes all custom shortcut assignments.",
+    "restore_all_confirm": "Restore All Defaults", "remove_one": "Remove {shortcut}",
+  ]
   private let command = ShortcutCommand(
     id: "new_tab", title: "New Tab", group: "Windows & Tabs",
     bindings: [
@@ -18,6 +31,8 @@ final class SettingsShortcutsTests: XCTestCase {
   override func setUp() async throws {
     NSApplication.shared.setActivationPolicy(.prohibited)
     events = []
+    alerts = []
+    answers = []
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
     model = SettingsModel(json: String(decoding: try encoder.encode(WindowState()), as: UTF8.self))
@@ -25,8 +40,13 @@ final class SettingsShortcutsTests: XCTestCase {
       self?.events.append(
         (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:])
     }
+    model.presentAlert = { [weak self] alert, done in
+      self?.alerts.append(alert)
+      self?.answers.append(done)
+    }
+    model.shortcutKey = { _ in ["action": 1, "mods": 8, "keycode": 2] }
     model.state.shortcuts = ShortcutsState(
-      revision: 7, editable: true, commands: [command], labels: [:])
+      revision: 7, editable: true, commands: [command], labels: labels)
   }
 
   private func result(_ status: String, replace: Bool = false, binding: ShortcutBinding? = nil)
@@ -37,90 +57,309 @@ final class SettingsShortcutsTests: XCTestCase {
       canReplace: replace, binding: binding)
   }
 
-  func testCandidateWaitsForSaveAndKeepsCapturedRevision() {
-    model.removeShortcut(command, at: 0)
-    XCTAssertTrue(events.isEmpty)
-    model.state.shortcuts?.revision = 8
-    model.saveShortcut()
-    XCTAssertEqual(events.last?["revision"] as? UInt64, 7)
-    XCTAssertEqual(events.last?["shortcuts"] as? [String], ["cmd+n"])
-    XCTAssertEqual(model.shortcutDraft?.bindings.count, 1)
+  private let cmdD = ShortcutBinding(value: "cmd+d", display: "⌘D")
+
+  /// 录一个组合：发 shortcuts_record，Rust 回 recorded。
+  private func record(_ binding: ShortcutBinding) {
+    model.recordShortcut(key(code: 2, flags: .command))
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_record")
+    model.receiveShortcutResult(result("recorded", binding: binding))
   }
 
-  func testConflictReplacementUsesSameProposalAndFreshRequest() {
-    model.removeShortcut(command, at: nil)
-    model.saveShortcut()
-    let first = events.last?["request_id"] as? String
-    model.receiveShortcutResult(result("conflict", replace: true))
-    XCTAssertTrue(model.shortcutCanReplace)
-    model.state.shortcuts?.revision = 9
-    model.saveShortcut(replace: true)
+  // MARK: 录完即存
+
+  func testRecordingSavesDirectlyWithTheCapturedRevision() {
+    XCTAssertTrue(model.changeShortcut(command))
+    XCTAssertEqual(model.shortcutDraft?.replacing, 0, "clicking a row replaces the primary shortcut")
+    XCTAssertTrue(events.isEmpty, "starting to record does not write")
+    model.state.shortcuts?.revision = 8
+    record(cmdD)
+    XCTAssertEqual(events.count, 2)
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_set")
     XCTAssertEqual(events.last?["revision"] as? UInt64, 7)
-    XCTAssertEqual(events.last?["shortcuts"] as? [String], [])
+    XCTAssertEqual(events.last?["command"] as? String, "new_tab")
+    XCTAssertEqual(events.last?["shortcuts"] as? [String], ["cmd+d", "cmd+n"])
+    XCTAssertEqual(events.last?["replace_conflicts"] as? Bool, false)
+    XCTAssertEqual(model.shortcutDraft?.isCapturing, false, "the recorder goes away while saving")
+    model.receiveShortcutResult(result("saved"))
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertNil(model.shortcutNotice)
+    XCTAssertTrue(alerts.isEmpty)
+  }
+
+  func testAddAppendsAndAnUnchangedListIsNotSaved() {
+    var unassigned = command
+    unassigned.bindings = []
+    model.state.shortcuts?.commands = [unassigned]
+    XCTAssertTrue(model.changeShortcut(unassigned))
+    XCTAssertNil(model.shortcutDraft?.replacing, "a row without shortcuts adds one")
+    record(cmdD)
+    XCTAssertEqual(events.last?["shortcuts"] as? [String], ["cmd+d"])
+
+    model.cancelShortcut()
+    model.state.shortcuts?.commands = [command]
+    events = []
+    XCTAssertTrue(model.editShortcut(command))
+    record(command.bindings[1])
+    XCTAssertEqual(events.count, 1, "adding a shortcut the command already has writes nothing")
+    XCTAssertNil(model.shortcutDraft)
+    // 换主组合时录到同一个组合也不写。
+    XCTAssertTrue(model.changeShortcut(command))
+    record(command.bindings[0])
+    XCTAssertEqual(events.count, 2)
+    XCTAssertNil(model.shortcutDraft)
+  }
+
+  func testReplacingWithAnExistingAlternateKeepsOneCopy() {
+    model.changeShortcut(command)
+    record(command.bindings[1])
+    XCTAssertEqual(events.last?["shortcuts"] as? [String], ["cmd+n"])
+  }
+
+  func testOnlyOneRecordingResultIsAwaitedAndStaleResultsAreIgnored() {
+    model.changeShortcut(command)
+    model.recordShortcut(key(code: 2, flags: .command))
+    model.recordShortcut(key(code: 3, flags: .command))
+    XCTAssertEqual(events.count, 1, "a second key before the result must not start another request")
+    let old = result("recorded", binding: cmdD)
+    model.cancelShortcut()
+    model.changeShortcut(command)
+    model.receiveShortcutResult(old)
+    XCTAssertEqual(model.shortcutDraft?.isCapturing, true, "an old result does not finish a new draft")
+    XCTAssertEqual(events.count, 1)
+  }
+
+  func testInvalidKeysKeepTheRecorderAndShowUnderTheRow() {
+    model.changeShortcut(command)
+    model.recordShortcut(key(code: 3, flags: .command))
+    model.receiveShortcutResult(result("invalid"))
+    XCTAssertEqual(model.shortcutDraft?.isCapturing, true, "invalid keys keep the recorder available")
+    XCTAssertEqual(model.shortcutNotice, ShortcutNotice(command: "new_tab", message: "invalid"))
+    record(cmdD)
+    XCTAssertNil(model.shortcutNotice, "a new key clears the message")
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_set")
+    XCTAssertTrue(alerts.isEmpty)
+  }
+
+  /// invalid、stale、save_failed 在行下面显示，候选丢掉，不自动重试；再点这一行用 Rust 现在的
+  /// revision。
+  func testSaveErrorsShowUnderTheRowWithoutRetrying() {
+    for status in ["invalid", "stale", "save_failed"] {
+      events = []
+      model.state.shortcuts?.revision = 7
+      model.changeShortcut(command)
+      model.state.shortcuts?.revision = 8
+      record(cmdD)
+      XCTAssertEqual(events.last?["revision"] as? UInt64, 7, status)
+      model.receiveShortcutResult(result(status))
+      XCTAssertNil(model.shortcutDraft, status)
+      XCTAssertEqual(model.shortcutNotice, ShortcutNotice(command: "new_tab", message: status))
+      XCTAssertEqual(events.count, 2, "\(status) must not retry")
+      XCTAssertTrue(alerts.isEmpty, status)
+      model.changeShortcut(command)
+      XCTAssertNil(model.shortcutNotice, "starting again clears the message")
+      XCTAssertEqual(model.shortcutDraft?.revision, 8, status)
+      model.cancelShortcut()
+    }
+  }
+
+  // MARK: 冲突
+
+  func testConflictAlertReplaceResendsTheSameProposal() throws {
+    model.changeShortcut(command)
+    record(cmdD)
+    let first = try XCTUnwrap(events.last?["request_id"] as? String)
+    model.state.shortcuts?.revision = 9
+    model.receiveShortcutResult(result("conflict", replace: true))
+    XCTAssertEqual(
+      alerts,
+      [SettingsAlert(
+        title: "This shortcut is already in use.", message: "conflict", confirm: "Replace",
+        cancel: "Cancel", destructive: true)])
+    XCTAssertNotNil(model.shortcutConflict)
+    XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
+    XCTAssertEqual(events.count, 2, "nothing is written before the answer")
+    try XCTUnwrap(answers.first)(true)
+    XCTAssertNil(model.shortcutConflict)
+    XCTAssertEqual(events.count, 3)
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_set")
+    XCTAssertEqual(events.last?["revision"] as? UInt64, 7)
+    XCTAssertEqual(events.last?["shortcuts"] as? [String], ["cmd+d", "cmd+n"])
     XCTAssertEqual(events.last?["replace_conflicts"] as? Bool, true)
     XCTAssertNotEqual(events.last?["request_id"] as? String, first)
-  }
-
-  func testStalePreservesDraftUntilExplicitReviewAndDoesNotConsumeOldResult() {
-    model.removeShortcut(command, at: nil)
-    model.saveShortcut()
-    let stale = result("stale")
-    model.state.shortcuts?.revision = 8
-    model.receiveShortcutResult(stale)
-    XCTAssertEqual(model.shortcutDraft?.revision, 7)
-    XCTAssertFalse(model.shortcutCanReplace)
-    XCTAssertEqual(events.count, 1)
-    model.saveShortcut()
-    XCTAssertEqual(events.last?["revision"] as? UInt64, 8)
-    let pending = model.shortcutRequest
-    model.receiveShortcutResult(stale)
-    XCTAssertEqual(model.shortcutRequest, pending)
+    // 迟到的第二次回答不再发。
+    try XCTUnwrap(answers.first)(true)
+    XCTAssertEqual(events.count, 3)
     model.receiveShortcutResult(result("saved"))
     XCTAssertNil(model.shortcutDraft)
   }
 
-  func testRestoresUseRestoreActions() {
+  func testConflictCancelWritesNothing() throws {
+    model.changeShortcut(command)
+    record(cmdD)
+    model.receiveShortcutResult(result("conflict", replace: true))
+    try XCTUnwrap(answers.first)(false)
+    XCTAssertEqual(events.count, 2)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertNil(model.shortcutConflict)
+  }
+
+  func testAConflictThatCannotBeReplacedOffersOnlyCancel() throws {
+    model.changeShortcut(command)
+    record(cmdD)
+    model.receiveShortcutResult(result("conflict", replace: false))
+    XCTAssertNil(alerts.first?.confirm)
+    try XCTUnwrap(answers.first)(true)
+    XCTAssertEqual(events.count, 2)
+    XCTAssertNil(model.shortcutDraft)
+  }
+
+  /// 没有窗口（默认的 presentAlert）时当作取消。
+  func testWithoutAWindowAConflictIsCancelled() {
+    model.presentAlert = { _, done in done(false) }
+    model.changeShortcut(command)
+    record(cmdD)
+    model.receiveShortcutResult(result("conflict", replace: true))
+    XCTAssertEqual(events.count, 2)
+    XCTAssertNil(model.shortcutDraft)
+  }
+
+  func testAlertButtons() {
+    let alert = SettingsAlert(
+      title: "Title", message: "Message", confirm: "Replace", cancel: "Cancel", destructive: true
+    ).makeAlert()
+    XCTAssertEqual(alert.messageText, "Title")
+    XCTAssertEqual(alert.informativeText, "Message")
+    XCTAssertEqual(alert.buttons.map(\.title), ["Replace", "Cancel"])
+    XCTAssertTrue(alert.buttons[0].hasDestructiveAction)
+    XCTAssertEqual(alert.buttons[1].keyEquivalent, "\u{1b}")
+    let only = SettingsAlert(title: "T", message: "M", confirm: nil, cancel: "Cancel").makeAlert()
+    XCTAssertEqual(only.buttons.map(\.title), ["Cancel"])
+  }
+
+  // MARK: 右键菜单
+
+  /// 右键菜单（和 VoiceOver 的操作）每一项背后的方法发出的事件。菜单本身是 SwiftUI 画的，
+  /// 进程内点不到，留给手动验证。
+  func testContextMenuActionsSendEvents() throws {
+    let state = try XCTUnwrap(model.state.shortcuts)
+    XCTAssertEqual(command.bindings.map(state.removeLabel), ["Remove ⌘T", "Remove ⌘N"])
+
+    model.removeShortcut(command, at: 0)
+    XCTAssertEqual(events.last?["action"] as? String, "shortcuts_set")
+    XCTAssertEqual(events.last?["shortcuts"] as? [String], ["cmd+n"])
+    model.receiveShortcutResult(result("saved"))
+
+    model.removeShortcut(command, at: nil)
+    XCTAssertEqual(events.last?["shortcuts"] as? [String], [])
+    model.receiveShortcutResult(result("saved"))
+
     model.restoreShortcut(command)
     XCTAssertEqual(events.last?["action"] as? String, "shortcuts_restore")
     XCTAssertNil(events.last?["shortcuts"])
-    model.receiveShortcutResult(result("save_failed"))
-    XCTAssertNotNil(model.shortcutDraft)
-    model.restoreAllShortcuts()
+    model.receiveShortcutResult(result("saved"))
+    XCTAssertEqual(events.count, 3)
+
+    // Change 换主组合，Add 新增；都只开始录制。
+    XCTAssertTrue(model.changeShortcut(command))
+    XCTAssertEqual(model.shortcutDraft?.replacing, 0)
+    XCTAssertTrue(model.editShortcut(command))
+    XCTAssertNil(model.shortcutDraft?.replacing)
+    XCTAssertEqual(model.shortcutDraft?.isCapturing, true)
+    XCTAssertEqual(events.count, 3)
+  }
+
+  func testRestoreAllAsksFirst() throws {
+    model.confirmRestoreAll()
+    XCTAssertEqual(
+      alerts,
+      [SettingsAlert(
+        title: "Restore All Shortcut Defaults",
+        message: "This removes all custom shortcut assignments.",
+        confirm: "Restore All Defaults", cancel: "Cancel", destructive: true)])
+    try XCTUnwrap(answers.last)(false)
+    XCTAssertTrue(events.isEmpty)
+    model.confirmRestoreAll()
+    try XCTUnwrap(answers.last)(true)
     XCTAssertEqual(events.last?["action"] as? String, "shortcuts_restore_all")
     XCTAssertNil(events.last?["command"])
+    model.receiveShortcutResult(result("save_failed"))
+    XCTAssertEqual(model.shortcutNotice, ShortcutNotice(command: nil, message: "save_failed"))
   }
 
-  func testRecordingOnlyUpdatesLocalCandidateAndIgnoresDuplicateResults() {
-    model.editShortcut(command, replacing: 0)
-    model.shortcutKey = { _ in ["action": 1, "mods": 8, "keycode": 2] }
-    model.recordShortcut(key(code: 2, flags: .command))
-    let recorded = result("recorded", binding: ShortcutBinding(value: "cmd+d", display: "⌘D"))
-    model.receiveShortcutResult(recorded)
-    XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
-    XCTAssertEqual(events.count, 1)
-    model.cancelShortcut()
-    model.editShortcut(command)
-    model.receiveShortcutResult(recorded)
-    XCTAssertEqual(model.shortcutDraft?.bindings, command.bindings)
+  /// 菜单是旧状态弹出来的：命令变了、索引不对、不能编辑时都不开始新的事务。
+  func testStaleMenuActionsDoNothing() {
+    XCTAssertFalse(model.editShortcut(command, replacing: 9))
+    model.removeShortcut(command, at: 9)
+    model.state.shortcuts?.revision = 8
+    model.state.shortcuts?.commands[0].bindings = []
+    XCTAssertFalse(model.changeShortcut(command))
+    model.removeShortcut(command, at: 1)
+    model.restoreShortcut(command)
+    model.state.shortcuts?.commands = [command]
+    model.state.shortcuts?.editable = false
+    XCTAssertFalse(model.changeShortcut(command))
+    model.removeShortcut(command, at: 0)
+    model.confirmRestoreAll()
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertTrue(events.isEmpty)
+    XCTAssertTrue(alerts.isEmpty)
   }
 
-  func testStableSearchJumpClearsPageFilters() throws {
+  // MARK: 取消
+
+  func testStableSearchJumpClearsTheFilter() throws {
     model.query = "new_tab"
-    let result = try XCTUnwrap(model.results.first)
-    XCTAssertEqual(result.id, "shortcuts/new_tab")
+    let found = try XCTUnwrap(model.results.first)
+    XCTAssertEqual(found.id, "shortcuts/new_tab")
     model.shortcutFilter = .unassigned
-    model.shortcutQuery = "hidden"
-    model.jump(result)
-    XCTAssertEqual(model.shortcutQuery, "")
+    XCTAssertEqual(model.visibleShortcutCommands.map(\.id), [])
+    model.jump(found)
     XCTAssertEqual(model.shortcutFilter, .all)
     XCTAssertEqual(model.visibleShortcutCommands.map(\.id), [command.id])
   }
 
+  func testEscapeCancelsWithoutWriting() {
+    let window = hiddenWindow()
+    defer { window.close() }
+    model.changeShortcut(command)
+    let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
+    window.contentView = recorder
+    recorder.cancel = model.cancelShortcut
+    XCTAssertTrue(window.makeFirstResponder(recorder))
+    recorder.keyDown(with: key(code: 53))
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertFalse(window.firstResponder === recorder)
+    XCTAssertTrue(events.isEmpty)
+    XCTAssertFalse(window.isVisible)
+  }
+
+  /// 录制框失去焦点就取消；通知是异步的，只取消它自己那次录制。
+  func testLosingFocusCancelsOnlyItsOwnRecording() throws {
+    let window = hiddenWindow()
+    defer { window.close() }
+    model.changeShortcut(command)
+    let first = try XCTUnwrap(model.shortcutDraft?.id)
+    let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
+    window.contentView = recorder
+    recorder.resigned = { [unowned self] in model.recorderResigned(first) }
+    XCTAssertTrue(window.makeFirstResponder(recorder))
+    XCTAssertTrue(window.makeFirstResponder(nil))
+    spin { self.model.shortcutDraft == nil }
+    XCTAssertNil(model.shortcutDraft)
+
+    // 先失焦、在通知到之前开始了另一次录制：新的不被取消。
+    model.changeShortcut(command)
+    XCTAssertTrue(window.makeFirstResponder(recorder))
+    XCTAssertTrue(window.makeFirstResponder(nil))
+    model.changeShortcut(command)
+    for _ in 0..<5 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
+    XCTAssertEqual(model.shortcutDraft?.isCapturing, true)
+    XCTAssertTrue(events.isEmpty)
+  }
+
   func testRecorderConsumesCommandKeysOnlyWhenFocused() {
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 400, height: 100),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
+    let window = hiddenWindow()
     defer {
       XCTAssertFalse(window.isVisible)
       window.close()
@@ -140,13 +379,15 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertFalse(window.firstResponder === recorder)
     XCTAssertFalse(recorder.performKeyEquivalent(with: key(code: 13, flags: .command)))
     XCTAssertEqual(received, [13])
+    // 页面切走后录制框不在窗口里：不截获 ⌘ 组合。
+    XCTAssertTrue(window.makeFirstResponder(recorder))
+    window.contentView = nil
+    XCTAssertFalse(recorder.performKeyEquivalent(with: key(code: 13, flags: .command)))
+    XCTAssertEqual(received, [13])
   }
 
   func testRecorderTabNavigatesWithoutRecording() {
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 400, height: 120),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
+    let window = hiddenWindow(height: 120)
     defer {
       XCTAssertFalse(window.isVisible)
       window.close()
@@ -170,195 +411,15 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertEqual(count, 0)
   }
 
-  func testInlineCaptureKeepsOtherCandidatesAndOriginalRevision() {
-    model.editShortcut(command, replacing: 0)
-    model.shortcutKey = { _ in ["action": 1] }
-    model.recordShortcut(key(code: 2, flags: .command))
-    model.receiveShortcutResult(result("recorded", binding: ShortcutBinding(value: "cmd+d", display: "⌘D")))
-    XCTAssertFalse(model.shortcutDraft!.isCapturing)
-    model.recordShortcut(key(code: 3, flags: .command))
-    XCTAssertEqual(events.count, 1, "a second non-repeat key before redraw must not overwrite the candidate")
-    XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
-    let focus = model.shortcutDraft!.focusRequest
-    model.state.shortcuts?.revision = 8
-    model.captureShortcut(at: 1)
-    XCTAssertTrue(model.shortcutDraft!.isCapturing)
-    XCTAssertEqual(model.shortcutDraft?.revision, 7)
-    XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
-    XCTAssertNotEqual(model.shortcutDraft?.focusRequest, focus)
-    XCTAssertEqual(events.count, 1, "editing another candidate must not save")
-    model.recordShortcut(key(code: 3, flags: .command))
-    model.receiveShortcutResult(result("invalid"))
-    XCTAssertTrue(model.shortcutDraft!.isCapturing, "invalid keys keep the recorder available")
-    XCTAssertEqual(model.shortcutMessage, "invalid")
-  }
-
-  func testStaleMenuActionsPreserveDraftAfterEditingBecomesUnavailable() throws {
-    model.removeShortcut(command, at: 0)
-    let draft = try XCTUnwrap(model.shortcutDraft)
-    XCTAssertEqual(draft.bindings.count, 1)
-    model.state.shortcuts?.editable = false
-    // 菜单打开后状态可能变化；旧菜单的索引不能用于已有的另一份候选。
-    model.removeShortcut(command, at: 1)
-    XCTAssertEqual(model.shortcutDraft, draft)
-    model.restoreShortcut(command)
-    XCTAssertEqual(model.shortcutDraft, draft)
-    XCTAssertTrue(events.isEmpty)
-  }
-
-  func testStaleCommandAndInvalidIndicesDoNotStartANewTransaction() throws {
-    model.removeShortcut(command, at: 0)
-    let draft = try XCTUnwrap(model.shortcutDraft)
-    XCTAssertFalse(model.editShortcut(command, replacing: 9))
-    model.removeShortcut(command, at: 9)
-    XCTAssertEqual(model.shortcutDraft, draft)
-
-    // 可编辑状态和新 revision 不能把旧菜单里的绑定重新包装成新提案。
-    model.state.shortcuts?.revision = 8
-    model.state.shortcuts?.commands[0].bindings = []
-    XCTAssertFalse(model.editShortcut(command))
-    model.removeShortcut(command, at: 1)
-    model.restoreShortcut(command)
-    XCTAssertEqual(model.shortcutDraft, draft)
-    XCTAssertTrue(events.isEmpty)
-  }
-
-  func testRemovalDoesNotStartRecordingAndEscapeCancelsInlineDraft() {
-    model.removeShortcut(command, at: 0)
-    XCTAssertFalse(model.shortcutDraft!.isCapturing)
-    XCTAssertTrue(events.isEmpty)
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    defer { window.close() }
-    let recorder = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 170, height: 28))
-    window.contentView = recorder
-    recorder.cancel = model.cancelShortcut
-    XCTAssertTrue(window.makeFirstResponder(recorder))
-    recorder.keyDown(with: key(code: 53))
-    XCTAssertNil(model.shortcutDraft)
-    XCTAssertTrue(events.isEmpty)
-    XCTAssertFalse(window.isVisible)
-  }
-
-  /// 同一行三种状态都在隐藏窗口里排版；可选导出 PNG 给设计复查，不显示窗口。
-  func testInlineEditorNeverPresentsSheetOrFocusesHiddenWindow() throws {
-    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
-    model.page = "shortcuts"
-    model.state.shortcuts?.commands.removeAll {
-      !["open_settings", "reload_configuration", "increase_font_size", "new_tab"].contains($0.id)
-    }
-    let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "new_tab" })
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 660, height: 720),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    defer { window.close() }
-    window.appearance = NSAppearance(named: .darkAqua)
-    let host = NSHostingView(rootView: ShortcutsPage(model: model, title: "Shortcuts"))
-    window.contentView = host
-    func layout(_ name: String) throws {
-      for _ in 0..<3 { _ = CFRunLoopRunInMode(.defaultMode, 0.01, false) }
-      host.layoutSubtreeIfNeeded()
-      XCTAssertFalse(window.isVisible)
-      XCTAssertNil(window.attachedSheet)
-      XCTAssertFalse(window.isKeyWindow)
-      XCTAssertFalse(window.firstResponder is ShortcutRecorderView, "hidden recording must not take focus")
-      if let path = ProcessInfo.processInfo.environment["KELP_SHORTCUT_PREVIEW_DIR"] {
-        let directory = URL(fileURLWithPath: path, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        // ScrollView 的透明画布真实显示时由窗口背景承接；导出时也用同一外观合成，
-        // 不能让不保留 alpha 的预览器把低透明度白色卡片显示成不透明白色。
-        let opaque = try XCTUnwrap(NSBitmapImageRep(
-          bitmapDataPlanes: nil, pixelsWide: bitmap.pixelsWide, pixelsHigh: bitmap.pixelsHigh,
-          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: opaque))
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        window.effectiveAppearance.performAsCurrentDrawingAppearance {
-          let rect = NSRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh)
-          NSColor.windowBackgroundColor.setFill()
-          rect.fill()
-          let image = NSImage(size: host.bounds.size)
-          image.addRepresentation(bitmap)
-          image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        XCTAssertEqual(opaque.colorAt(x: 0, y: 0)?.alphaComponent, 1)
-        let png = try XCTUnwrap(opaque.representation(using: .png, properties: [:]))
-        try png.write(to: directory.appendingPathComponent(name + ".png"))
-      }
-    }
-    try layout("shortcuts-normal")
-    model.editShortcut(target, replacing: 0)
-    try layout("shortcuts-recording")
-    model.shortcutDraft?.isCapturing = false
-    model.shortcutDraft?.bindings = [ShortcutBinding(value: "cmd+d", display: "⌘D")]
-    model.shortcutMessage = "⌘D will be removed from Split Right. This command will have no shortcut."
-    model.shortcutCanReplace = true
-    try layout("shortcuts-conflict")
-    model.page = "general"
-    try layout("shortcuts-left-page")
-    XCTAssertNil(model.shortcutDraft)
-  }
-
-  func testCachedSettingsPageCancelsDraftWhenLeavingAndRevisiting() throws {
-    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
-    model.page = "shortcuts"
-    let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "open_settings" })
-    let window = makeSettingsWindow(model: model)
-    defer { window.close() }
-    var laidOut = ""
-    window.contentViewController = NSHostingController(rootView: SettingsView(
-      model: model, window: { [weak window] in window }, didLayoutPage: { laidOut = $0 }))
-    window.setContentSize(NSSize(width: 780, height: 580))
-    let content = try XCTUnwrap(window.contentView)
-    func finishLayout(_ page: String) throws {
-      let deadline = CACurrentMediaTime() + 2
-      repeat {
-        _ = CFRunLoopRunInMode(.defaultMode, 0.001, false)
-        content.layoutSubtreeIfNeeded()
-      } while laidOut != page && CACurrentMediaTime() < deadline
-      XCTAssertEqual(laidOut, page, "the actual cached page did not reach layout")
-      XCTAssertLessThanOrEqual(CACurrentMediaTime(), deadline)
-      guard laidOut == page, CACurrentMediaTime() <= deadline else {
-        throw NSError(domain: "CachedShortcutPage", code: 1)
-      }
-      XCTAssertFalse(window.isVisible)
-      XCTAssertFalse(window.isKeyWindow)
-      XCTAssertNil(window.attachedSheet)
-    }
-    try finishLayout("shortcuts")
-    XCTAssertTrue(model.editShortcut(target, replacing: 0))
-    laidOut = ""
-    try finishLayout("shortcuts")
-    XCTAssertNotNil(model.shortcutDraft)
-    laidOut = ""
-    model.page = "general"
-    try finishLayout("general")
-    XCTAssertNil(model.shortcutDraft)
-    laidOut = ""
-    model.page = "shortcuts"
-    try finishLayout("shortcuts")
-    XCTAssertNil(model.shortcutDraft, "reattaching the cached page must not revive an old proposal")
-  }
-
-  func testRecordingFocusPermissionSurvivesLazyViewRemount() throws {
-    model.editShortcut(command, replacing: 0)
+  func testRecordingFocusPermissionIsConsumedOnce() throws {
+    model.changeShortcut(command)
     let request = try XCTUnwrap(model.shortcutDraft?.focusRequest)
     XCTAssertTrue(request.consume())
-    XCTAssertFalse(request.consume(), "a lazy remount must not regain a consumed focus permission")
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
-      styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
+    XCTAssertFalse(request.consume(), "a remount must not regain a consumed focus permission")
+    let window = hiddenWindow()
     defer { window.close() }
     for _ in 0..<2 {
-      let recorder = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 170, height: 28))
+      let recorder = ShortcutRecorderView(frame: NSRect(origin: .zero, size: ShortcutRecorderView.size))
       recorder.requestFocus(request)
       window.contentView = recorder
       XCTAssertFalse(window.firstResponder === recorder)
@@ -366,10 +427,196 @@ final class SettingsShortcutsTests: XCTestCase {
       XCTAssertFalse(window.isKeyWindow)
       window.contentView = nil
     }
-    model.captureShortcut(at: 0)
+    model.changeShortcut(command)
     let retry = try XCTUnwrap(model.shortcutDraft?.focusRequest)
     XCTAssertNotEqual(request, retry)
     XCTAssertTrue(retry.consume(), "only a new user gesture creates another focus permission")
+  }
+
+  // MARK: 页面
+
+  /// 切走再回来：缓存的页还在，候选没了，录制框不会复活。
+  func testCachedSettingsPageCancelsDraftWhenLeavingAndRevisiting() throws {
+    model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
+    model.page = "shortcuts"
+    let target = try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "open_settings" })
+    let (window, finishLayout) = try settingsWindow()
+    defer { window.close() }
+    try finishLayout("shortcuts")
+    XCTAssertTrue(model.changeShortcut(target))
+    try finishLayout("shortcuts")
+    XCTAssertNotNil(model.shortcutDraft)
+    model.page = "general"
+    try finishLayout("general")
+    XCTAssertNil(model.shortcutDraft)
+    model.page = "shortcuts"
+    try finishLayout("shortcuts")
+    XCTAssertNil(model.shortcutDraft, "reattaching the cached page must not revive an old proposal")
+    XCTAssertTrue(events.isEmpty)
+  }
+
+  /// 隐藏窗口里排版各种状态，不弹 sheet、不抢焦点。设了 KELP_SETTINGS_PREVIEW_DIR（经 xcodebuild
+  /// 时写成 TEST_RUNNER_KELP_SETTINGS_PREVIEW_DIR）时把整窗（含侧栏和工具栏）浅色、深色各导出一套 PNG
+  /// 给设计复查。
+  func testWindowStatesLayOutInAHiddenWindow() throws {
+    let preview = ProcessInfo.processInfo.environment["KELP_SETTINGS_PREVIEW_DIR"]
+    for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+      events = []
+      model.cancelShortcut()
+      model.update(json: SettingsUITests.text(SettingsUITests.views[0]))
+      model.page = "general"
+      let (window, finishLayout) = try settingsWindow()
+      defer { window.close() }
+      window.appearance = NSAppearance(named: appearance)
+      let suffix = appearance == .aqua ? "light" : "dark"
+      func shot(_ name: String) throws {
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertFalse(window.firstResponder is ShortcutRecorderView, "hidden recording must not take focus")
+        guard let preview else { return }
+        try capture(window, to: URL(fileURLWithPath: preview).appendingPathComponent("\(name)-\(suffix).png"))
+      }
+      try finishLayout("general")
+      XCTAssertEqual(window.title, "General", "the page name is the window title")
+      XCTAssertNotNil(window.toolbar, "back and forward live in the window toolbar")
+      try shot("general")
+      if let preview {
+        // 侧栏的行在透到窗口后面的材质上，不显示的窗口里画不出来：图标另外排一列导出。
+        let icons = NSHostingView(rootView: VStack(alignment: .leading, spacing: 10) {
+          ForEach(model.state.pages) { page in
+            Label { Text(page.title) } icon: { SettingsSidebarIcon(page: page.id) }
+          }
+        }.padding(16).frame(width: 220, alignment: .leading))
+        let strip = NSWindow(
+          contentRect: NSRect(x: 0, y: 0, width: 220, height: 200), styleMask: [.titled],
+          backing: .buffered, defer: false)
+        strip.isReleasedWhenClosed = false
+        defer { strip.close() }
+        strip.appearance = window.appearance
+        strip.contentView = icons
+        icons.layoutSubtreeIfNeeded()
+        try capture(strip, view: icons, to: URL(fileURLWithPath: preview)
+          .appendingPathComponent("sidebar-icons-\(suffix).png"))
+      }
+      model.page = "appearance"
+      try finishLayout("appearance")
+      XCTAssertEqual(window.title, "Appearance")
+      XCTAssertTrue(model.canGoBack)
+      try shot("appearance")
+      model.page = "shortcuts"
+      try finishLayout("shortcuts")
+      try shot("shortcuts")
+      // 第一组里的行，不用滚动就在截图里。
+      let target = try XCTUnwrap(
+        model.state.shortcuts?.commands.first { $0.id == "reload_configuration" })
+      XCTAssertTrue(model.changeShortcut(target))
+      try finishLayout("shortcuts")
+      try shot("shortcuts-recording")
+      model.recordShortcut(key(code: 0))
+      model.receiveShortcutResult(ShortcutResult(
+        requestId: model.shortcutRequest ?? "", status: "invalid",
+        message: "Add at least one modifier key, such as Command or Control.", canReplace: false))
+      try finishLayout("shortcuts")
+      try shot("shortcuts-recording-invalid")
+      model.cancelShortcut()
+      model.shortcutNotice = ShortcutNotice(
+        command: "increase_font_size",
+        message: "The settings file changed after you started editing. Try again.")
+      try finishLayout("shortcuts")
+      try shot("shortcuts-error")
+      // 滚到底：最后一节的说明和 Restore All Defaults…。
+      let commands = model.visibleShortcutCommands
+      let lastGroup = try XCTUnwrap(commands.map(\.group).max())
+      let last = try XCTUnwrap(commands.last { $0.group == lastGroup })
+      model.highlight = "shortcuts/" + last.id
+      try finishLayout("shortcuts")
+      let until = CACurrentMediaTime() + 0.6
+      while CACurrentMediaTime() < until { _ = CFRunLoopRunInMode(.defaultMode, 0.02, false) }
+      try shot("shortcuts-bottom")
+      model.highlight = nil
+      model.page = "general"
+      try finishLayout("general")
+      XCTAssertNil(model.shortcutDraft)
+      XCTAssertNil(model.shortcutNotice)
+      XCTAssertEqual(events.compactMap { $0["action"] as? String }, ["shortcuts_record"])
+    }
+  }
+
+  // MARK: 工具
+
+  private func hiddenWindow(width: CGFloat = 400, height: CGFloat = 100) -> NSWindow {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    return window
+  }
+
+  private func spin(until ready: () -> Bool) {
+    let deadline = CACurrentMediaTime() + 2
+    while !ready() && CACurrentMediaTime() < deadline {
+      _ = CFRunLoopRunInMode(.defaultMode, 0.005, false)
+    }
+  }
+
+  /// 真的设置窗口（makeSettingsWindow，只建不显示），加上排版完成的探针。
+  private func settingsWindow() throws -> (NSWindow, (String) throws -> Void) {
+    let window = makeSettingsWindow(model: model)
+    var laidOut = ""
+    let controller = NSHostingController(rootView: SettingsView(
+      model: model, window: { [weak window] in window }, didLayoutPage: { laidOut = $0 }))
+    controller.sceneBridgingOptions = [.title, .toolbars]
+    window.contentViewController = controller
+    window.setContentSize(NSSize(width: 780, height: 580))
+    let content = try XCTUnwrap(window.contentView)
+    func finishLayout(_ page: String) throws {
+      laidOut = ""
+      let deadline = CACurrentMediaTime() + 2
+      repeat {
+        _ = CFRunLoopRunInMode(.defaultMode, 0.001, false)
+        content.layoutSubtreeIfNeeded()
+      } while laidOut != page && CACurrentMediaTime() < deadline
+      // 再转几圈，让标题、工具栏和行的变化都落到界面上。
+      for _ in 0..<3 {
+        _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
+        content.layoutSubtreeIfNeeded()
+      }
+      XCTAssertEqual(laidOut, page, "the actual page did not reach layout")
+      guard laidOut == page else { throw NSError(domain: "SettingsShortcutsTests", code: 1) }
+      XCTAssertFalse(window.isVisible)
+      XCTAssertFalse(window.isKeyWindow)
+      XCTAssertNil(window.attachedSheet)
+    }
+    return (window, finishLayout)
+  }
+
+  /// 整窗导出 PNG：画窗口的边框视图（含标题栏、工具栏）。不显示的窗口里，透到窗口后面的材质
+  /// （侧栏）画不出来，先铺一层同一外观的窗口背景色再叠上去。
+  private func capture(_ window: NSWindow, view: NSView? = nil, to url: URL) throws {
+    try FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let frame = try XCTUnwrap(view ?? window.contentView?.superview)
+    frame.layoutSubtreeIfNeeded()
+    let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+    frame.cacheDisplay(in: frame.bounds, to: bitmap)
+    let opaque = try XCTUnwrap(NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: bitmap.pixelsWide, pixelsHigh: bitmap.pixelsHigh,
+      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+    let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: opaque))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = context
+    window.effectiveAppearance.performAsCurrentDrawingAppearance {
+      let rect = NSRect(x: 0, y: 0, width: bitmap.pixelsWide, height: bitmap.pixelsHigh)
+      NSColor.windowBackgroundColor.setFill()
+      rect.fill()
+      let image = NSImage(size: frame.bounds.size)
+      image.addRepresentation(bitmap)
+      image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    let png = try XCTUnwrap(opaque.representation(using: .png, properties: [:]))
+    try png.write(to: url)
   }
 
   private func key(code: UInt16, flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false)

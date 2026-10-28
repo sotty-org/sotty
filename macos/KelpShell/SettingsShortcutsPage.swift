@@ -1,264 +1,220 @@
+// Shortcuts 页（docs/design/shortcuts-editor.md）：和别的页一样是分组的表单，每组一节。行的右边
+// 用次要颜色的文字列出组合；点整行（或者行有键盘焦点时按 Return、Space）就在原处录制，录到合法组合
+// 直接保存。冲突、Restore All 的确认用挂在窗口上的提示框（SettingsModel.presentAlert）。增删、恢复
+// 在行的右键菜单里，VoiceOver 的操作里也有一份。
+
 import AppKit
 import SwiftUI
 
 struct ShortcutsPage: View {
   @ObservedObject var model: SettingsModel
-  var title: String
-  @State private var confirmRestore = false
+
+  private struct CommandGroup: Identifiable {
+    var name: String
+    var commands: [ShortcutCommand]
+    var id: String { name }
+  }
 
   var body: some View {
     if let state = model.state.shortcuts {
+      let groups = groups(model.visibleShortcutCommands)
       ScrollViewReader { proxy in
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 0) {
-            pageHeader(state: state)
-            let entries = entries(model.visibleShortcutCommands)
-            if entries.isEmpty {
-              Text(state.label("no_results")).foregroundStyle(.secondary).padding(.vertical, 24)
+        Form {
+          Section {
+            if let problem = state.problem {
+              Label(problem, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.red).textSelection(.enabled)
             }
-            // 每一条命令都是 LazyVStack 的直接子项；分组只提供标题和首尾圆角。
-            ForEach(entries) { entry in
-              switch entry {
-              case .heading(let group):
-                Text(group).font(.headline).accessibilityAddTraits(.isHeader)
-                  .padding(.top, 24).padding(.bottom, 8).padding(.leading, 2)
-              case .command(let command, let first, let last):
-                shortcutRow(command, state: state)
-                  .padding(.horizontal, 14).padding(.vertical, 7)
-                  .background {
-                    UnevenRoundedRectangle(
-                      topLeadingRadius: first ? 9 : 0, bottomLeadingRadius: last ? 9 : 0,
-                      bottomTrailingRadius: last ? 9 : 0, topTrailingRadius: first ? 9 : 0)
-                      .fill(model.highlight == entry.id
-                        ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.045))
-                  }
-                  .overlay(alignment: .bottom) {
-                    if !last { Divider().padding(.horizontal, 14) }
-                  }
-                  .id(entry.id)
+            // 筛选放在表单第一节，不放工具栏：页面在自己的 NSHostingView 里（页缓存），它的
+            // toolbar 修饰到不了窗口的工具栏。
+            Picker(state.label("show"), selection: $model.shortcutFilter) {
+              ForEach(ShortcutFilter.allCases, id: \.self) { filter in
+                Text(state.label(filter.rawValue)).tag(filter)
               }
             }
-            pageFooter(state: state).padding(.top, 24)
+            .pickerStyle(.menu)
+            if groups.isEmpty {
+              Text(state.label("no_results")).foregroundStyle(.secondary)
+            }
+          } footer: {
+            if groups.isEmpty { footer(state) }
           }
-          .padding(24)
+          ForEach(groups) { group in
+            Section {
+              ForEach(group.commands) { command in
+                let id = "shortcuts/" + command.id
+                ShortcutRow(model: model, command: command, state: state)
+                  .id(id)
+                  .listRowBackground(
+                    model.highlight == id ? Color.accentColor.opacity(0.18) : nil)
+              }
+            } header: {
+              Text(group.name)
+            } footer: {
+              if group.id == groups.last?.id { footer(state) }
+            }
+          }
         }
+        .formStyle(.grouped)
         .onChange(of: model.highlight, initial: true) { _, id in
-          if let id { proxy.scrollTo(id, anchor: .center) }
+          guard let id else { return }
+          withAnimation { proxy.scrollTo(id, anchor: .center) }
         }
       }
       .onChange(of: model.page) { _, page in
-        if page != "shortcuts" { cancelEditing() }
+        if page != "shortcuts" { model.cancelShortcut() }
       }
-      .onChange(of: model.shortcutQuery) { _, _ in model.cancelShortcut() }
       .onChange(of: model.shortcutFilter) { _, _ in model.cancelShortcut() }
-      .onDisappear { cancelEditing() }
-      .onExitCommand { cancelEditing() }
+      .onDisappear { model.cancelShortcut() }
     }
   }
 
-  private enum Entry: Identifiable {
-    case heading(String)
-    case command(ShortcutCommand, first: Bool, last: Bool)
-    var id: String {
-      switch self {
-      case .heading(let group): return "shortcut-group/" + group
-      case .command(let command, _, _): return "shortcuts/" + command.id
+  private func groups(_ commands: [ShortcutCommand]) -> [CommandGroup] {
+    let byGroup = Dictionary(grouping: commands, by: \.group)
+    return byGroup.keys.sorted().map { CommandGroup(name: $0, commands: byGroup[$0] ?? []) }
+  }
+
+  /// 最后一节下面：两句说明，Restore All 的红字，右下角的 Restore All Defaults…。
+  private func footer(_ state: ShortcutsState) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(state.label("scope_note"))
+      Text(state.label("terminal_note"))
+      if let notice = model.shortcutNotice, notice.command == nil {
+        Text(notice.message).foregroundStyle(.red).textSelection(.enabled)
       }
-    }
-  }
-
-  private func entries(_ commands: [ShortcutCommand]) -> [Entry] {
-    let groups = Dictionary(grouping: commands, by: \.group)
-    return groups.keys.sorted().flatMap { group -> [Entry] in
-      let rows = groups[group] ?? []
-      return [.heading(group)] + rows.enumerated().map { index, command in
-        .command(command, first: index == 0, last: index == rows.count - 1)
-      }
-    }
-  }
-
-  private func pageHeader(state: ShortcutsState) -> some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-      Text(state.label("intro")).foregroundStyle(.secondary)
-      if let problem = state.problem { Text(problem).foregroundStyle(.red) }
-      TextField(state.label("search"), text: $model.shortcutQuery).textFieldStyle(.roundedBorder)
-      Picker(state.label("search"), selection: $model.shortcutFilter) {
-        ForEach(ShortcutFilter.allCases, id: \.self) { filter in
-          Text(state.label(filter.rawValue)).tag(filter)
-        }
-      }.pickerStyle(.segmented).labelsHidden()
-    }
-  }
-
-  private func pageFooter(state: ShortcutsState) -> some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text(state.label("scope_note")).font(.caption).foregroundStyle(.secondary)
-      Text(state.label("terminal_note")).font(.caption).foregroundStyle(.secondary)
-      if confirmRestore {
-        VStack(alignment: .leading, spacing: 8) {
-          Text(state.label("restore_all_title")).fontWeight(.medium)
-          Text(state.label("restore_all_message")).foregroundStyle(.secondary)
-          HStack {
-            Button(state.label("cancel")) { confirmRestore = false }
-            Button(state.label("restore_all"), role: .destructive) {
-              confirmRestore = false
-              model.restoreAllShortcuts()
-            }.disabled(!state.editable)
-          }.controlSize(.small)
-        }.padding(.vertical, 4)
-      } else {
-        Button(state.label("restore_all")) {
-          model.cancelShortcut()
-          confirmRestore = true
-        }.disabled(!state.editable)
-      }
-      if model.shortcutDraft?.action == "shortcuts_restore_all" { editActions(state: state) }
-    }
-  }
-
-  private func cancelEditing() {
-    confirmRestore = false
-    model.cancelShortcut()
-  }
-
-  private func shortcutRow(_ command: ShortcutCommand, state: ShortcutsState) -> some View {
-    let draft = model.shortcutDraft.flatMap { $0.command == command.id ? $0 : nil }
-    let bindings = draft.map { $0.action == "shortcuts_set" ? $0.bindings : command.bindings }
-      ?? command.bindings
-    return VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 8) {
-        Text(command.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-        if bindings.isEmpty && draft?.isCapturing != true {
-          Text(state.label("unassigned")).font(.callout).foregroundStyle(.tertiary)
-        }
-        ForEach(Array(bindings.enumerated()), id: \.offset) { index, binding in
-          if let draft, draft.isCapturing && draft.replacing == index {
-            recorder(draft, state: state)
-          } else {
-            Button {
-              if draft != nil { model.captureShortcut(at: index) }
-              else { model.editShortcut(command, replacing: index) }
-            } label: {
-              Text(binding.display)
-            }
-            .buttonStyle(ShortcutKeycapStyle(selected: draft?.replacing == index))
-            .accessibilityLabel(command.title + ": " + binding.display)
-            .disabled(!state.editable)
-          }
-        }
-        if let draft, draft.isCapturing && draft.replacing == nil {
-          recorder(draft, state: state)
-        }
-        Menu {
-          Button(state.label("add")) { model.editShortcut(command) }
-          ForEach(Array(command.bindings.enumerated()), id: \.offset) { index, binding in
-            Button(state.label("remove") + " " + binding.display) {
-              model.removeShortcut(command, at: index)
-            }
-          }
-          Button(state.label("unbind")) { model.removeShortcut(command, at: nil) }
-            .disabled(command.bindings.isEmpty)
-          Divider()
-          Button(state.label("restore")) { model.restoreShortcut(command) }
-            .disabled(!command.customized)
-        } label: {
-          Image(systemName: "ellipsis").font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary).frame(width: 20, height: 26)
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel(state.label("more"))
-        .disabled(!state.editable)
-      }
-      .frame(minHeight: 30)
-      if draft != nil { editActions(state: state) }
-    }
-    .padding(.vertical, draft == nil ? 1 : 5)
-  }
-
-  private func recorder(_ draft: ShortcutDraft, state: ShortcutsState) -> some View {
-    ShortcutRecorder(
-      prompt: state.label("record_prompt"), focusRequest: draft.focusRequest,
-      record: model.recordShortcut, cancel: model.cancelShortcut)
-      .frame(width: 170, height: 28)
-      .disabled(!state.editable)
-  }
-
-  private func editActions(state: ShortcutsState) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if let message = model.shortcutMessage {
-        Label(message, systemImage: "exclamationmark.circle")
-          .font(.callout).foregroundStyle(.red).textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      HStack(spacing: 8) {
+      HStack {
         Spacer()
-        Button(state.label("cancel")) { model.cancelShortcut() }
-          .buttonStyle(.borderless)
-        if model.shortcutCanReplace {
-          Button(state.label("replace"), role: .destructive) { model.saveShortcut(replace: true) }
-            .disabled(!state.editable)
-        } else {
-          Button(state.label("save")) { model.saveShortcut() }
-            .disabled(!state.editable || (model.shortcutDraft?.isCapturing == true
-              && model.shortcutDraft?.action == "shortcuts_set"))
-        }
-      }.controlSize(.small)
+        Button(state.label("restore_all"), action: model.confirmRestoreAll)
+          .font(.body)
+          .disabled(!state.editable)
+      }
+      .padding(.top, 6)
     }
+    .font(.caption)
+    .foregroundStyle(.secondary)
+    .fixedSize(horizontal: false, vertical: true)
   }
 }
 
-/// 固定尺寸、轻描边的组合键，避免系统按钮外观把相邻组合画成大胶囊。
-private struct ShortcutKeycapStyle: ButtonStyle {
-  @Environment(\.isEnabled) private var isEnabled
-  var selected: Bool
-  func makeBody(configuration: Configuration) -> some View {
-    configuration.label
-      .font(.system(size: 13, weight: .medium, design: .monospaced))
-      .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.85))
-      .padding(.horizontal, 9).frame(minWidth: 38, minHeight: 26)
-      .background(
-        selected ? Color.accentColor.opacity(configuration.isPressed ? 0.2 : 0.09)
-          : Color.primary.opacity(configuration.isPressed ? 0.11 : 0.045),
-        in: RoundedRectangle(cornerRadius: 5))
-      .overlay {
-        RoundedRectangle(cornerRadius: 5)
-          .strokeBorder(selected ? Color.accentColor.opacity(0.5) : Color.primary.opacity(0.12))
+/// 一条命令：左边名字，右边组合（或录制框），下面是这一行的红字。
+struct ShortcutRow: View {
+  @ObservedObject var model: SettingsModel
+  var command: ShortcutCommand
+  var state: ShortcutsState
+
+  var body: some View {
+    let draft = model.shortcutDraft.flatMap { $0.command == command.id ? $0 : nil }
+    // 等冲突的决定时显示候选，其余时候显示 Rust 给的有效组合。
+    let bindings = draft?.bindings ?? command.bindings
+    let shown = bindings.isEmpty
+      ? state.label("unassigned") : bindings.map(\.display).joined(separator: ", ")
+    VStack(alignment: .leading, spacing: 4) {
+      if let draft, draft.isCapturing {
+        HStack(spacing: 8) {
+          Text(command.title).lineLimit(1)
+          Spacer(minLength: 12)
+          ShortcutRecorder(
+            title: command.title, prompt: state.label("record_prompt"),
+            focusRequest: draft.focusRequest,
+            record: model.recordShortcut, cancel: model.cancelShortcut,
+            resigned: { [weak model] in model?.recorderResigned(draft.id) })
+            .frame(width: ShortcutRecorderView.size.width, height: ShortcutRecorderView.size.height)
+        }
+      } else {
+        Button {
+          model.changeShortcut(command)
+        } label: {
+          HStack(spacing: 8) {
+            Text(command.title).lineLimit(1).foregroundStyle(.primary)
+            Spacer(minLength: 12)
+            Text(shown).lineLimit(1).foregroundStyle(.secondary)
+          }
+          .frame(minHeight: ShortcutRecorderView.size.height)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!state.editable)
+        // 按钮有键盘焦点时 Space 会按下它；Return 也开始录制。
+        .onKeyPress(.return) {
+          model.changeShortcut(command) ? .handled : .ignored
+        }
+        .accessibilityLabel(command.title)
+        .accessibilityValue(shown)
+        .accessibilityHint(state.label("record_hint"))
+        .accessibilityActions { actions(dividers: false) }
       }
-      .contentShape(RoundedRectangle(cornerRadius: 5))
-      .opacity(isEnabled ? 1 : 0.4)
+      if let notice = model.shortcutNotice, notice.command == command.id {
+        Text(notice.message)
+          .font(.caption).foregroundStyle(.red).textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .contextMenu { if state.editable { actions(dividers: true) } }
+  }
+
+  /// 右键菜单和 VoiceOver 的操作是同一份（VoiceOver 的没有分隔线）。没有组合时只能新增；只有
+  /// 一条时 "Remove ⌘T" 就是全部去掉，不再列 Remove All Shortcuts。
+  @ViewBuilder private func actions(dividers: Bool) -> some View {
+    if !command.bindings.isEmpty {
+      Button(state.label("change")) { model.changeShortcut(command) }
+    }
+    Button(state.label("add")) { model.editShortcut(command) }
+    if !command.bindings.isEmpty {
+      if dividers { Divider() }
+      ForEach(Array(command.bindings.enumerated()), id: \.offset) { index, binding in
+        Button(state.removeLabel(binding)) { model.removeShortcut(command, at: index) }
+      }
+      if command.bindings.count > 1 {
+        Button(state.label("unbind")) { model.removeShortcut(command, at: nil) }
+      }
+    }
+    if command.customized {
+      if dividers { Divider() }
+      Button(state.label("restore")) { model.restoreShortcut(command) }
+    }
   }
 }
 
 struct ShortcutRecorder: NSViewRepresentable {
+  var title: String
   var prompt: String
   var focusRequest: ShortcutFocusRequest
   var record: (NSEvent) -> Void
   var cancel: () -> Void
+  var resigned: () -> Void
 
   func makeNSView(context: Context) -> ShortcutRecorderView { ShortcutRecorderView() }
   func updateNSView(_ view: ShortcutRecorderView, context: Context) {
+    view.title = title
     view.prompt = prompt
     view.record = record
     view.cancel = cancel
+    view.resigned = resigned
     view.requestFocus(focusRequest)
   }
 }
 
-/// 只处理交给自己的事件，不监听系统键盘。离开 first responder 就停止录制。
+/// 录制框：只处理交给自己的事件，不监听系统键盘。一直画强调色的环，表示这一行正在录制；
+/// 离开 first responder 就停止录制（resigned）。
 final class ShortcutRecorderView: NSView {
+  static let size = NSSize(width: 180, height: 22)
+
+  var title = "" {
+    didSet { setAccessibilityLabel(title) }
+  }
   var prompt = "" {
     didSet {
-      setAccessibilityLabel(prompt)
+      setAccessibilityValue(prompt)
       needsDisplay = true
     }
   }
   var record: (NSEvent) -> Void = { _ in }
   var cancel: () -> Void = {}
+  var resigned: () -> Void = {}
   private var focusRequest: ShortcutFocusRequest?
   private var pendingFocus = false
   override var acceptsFirstResponder: Bool { true }
-  override var intrinsicContentSize: NSSize { NSSize(width: 170, height: 28) }
+  override var intrinsicContentSize: NSSize { Self.size }
 
   override init(frame: NSRect) {
     super.init(frame: frame)
@@ -283,8 +239,8 @@ final class ShortcutRecorderView: NSView {
     guard pendingFocus, let window else { return }
     pendingFocus = false
     guard focusRequest?.consume() == true else { return }
-    // 许可由候选持有，滚回重建录制框不重新聚焦；隐藏窗口同样消费但不聚焦。
-    // 用户点行内组合才创建请求；隐藏窗口测试和缓存页不抢焦点。
+    // 许可由候选持有，行被重建时不重新聚焦；隐藏窗口同样消费但不聚焦。
+    // 用户点行或选菜单项才创建请求；隐藏窗口测试和缓存页不抢焦点。
     guard window.isVisible, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
     window.makeFirstResponder(self)
   }
@@ -297,6 +253,8 @@ final class ShortcutRecorderView: NSView {
   }
   override func resignFirstResponder() -> Bool {
     needsDisplay = true
+    // 等 AppKit 换完 first responder 再通知：回调里会把这个 view 从界面上拿掉。
+    DispatchQueue.main.async { [resigned] in resigned() }
     return true
   }
   override func flagsChanged(with event: NSEvent) {}
@@ -319,25 +277,27 @@ final class ShortcutRecorderView: NSView {
       if mods.contains(.shift) { window?.selectPreviousKeyView(self) }
       else { window?.selectNextKeyView(self) }
     } else {
-      // 成功后 SwiftUI 用候选 keycap 换掉录制框；无效按键时保留焦点供重试。
+      // 合法组合由 Rust 归一化后直接保存，SwiftUI 用组合文字换掉录制框；无效按键时保留焦点重试。
       record(event)
     }
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    let focused = window?.firstResponder === self
-    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 5, yRadius: 5)
-    NSColor.controlAccentColor.withAlphaComponent(focused ? 0.1 : 0.04).setFill()
-    path.fill()
-    (focused ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
-    path.lineWidth = 1
-    path.stroke()
+    // 外圈是强调色的环（和系统的焦点环同色），里面是输入框的底色，提示字用次要颜色。
+    let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 6, yRadius: 6)
+    NSColor.keyboardFocusIndicatorColor.setStroke()
+    ring.lineWidth = 3
+    ring.stroke()
+    let field = NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 3), xRadius: 4, yRadius: 4)
+    NSColor.textBackgroundColor.setFill()
+    field.fill()
     let text = NSAttributedString(
       string: prompt,
       attributes: [
-        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-        .foregroundColor: focused ? NSColor.controlAccentColor : NSColor.secondaryLabelColor,
+        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+        .foregroundColor: NSColor.secondaryLabelColor,
       ])
-    text.draw(at: NSPoint(x: 10, y: (bounds.height - text.size().height) / 2))
+    let size = text.size()
+    text.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
   }
 }

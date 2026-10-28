@@ -17,6 +17,8 @@ struct SettingsView: View {
         NavigationSplitView {
             SettingsSidebar(model: model)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
+                // 和系统设置一样，侧栏不能收起。
+                .toolbar(removing: .sidebarToggle)
         } detail: {
             SettingsDetailHost(page: model.page ?? "", content: AnyView(detail.background {
                 if let didLayoutPage {
@@ -26,15 +28,32 @@ struct SettingsView: View {
                 }
             }))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 页名在工具栏里（也是窗口标题），内容里不再画大标题。页面各在自己的 NSHostingView
+            // 里（页缓存），标题和工具栏只能在这一层设。
+            .navigationTitle(title(model.page ?? ""))
+            .toolbar {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button(action: model.goBack) {
+                        Label(model.state.labels.back ?? "", systemImage: "chevron.left")
+                    }
+                    .disabled(!model.canGoBack)
+                    .help(model.state.labels.back ?? "")
+                    Button(action: model.goForward) {
+                        Label(model.state.labels.forward ?? "", systemImage: "chevron.right")
+                    }
+                    .disabled(!model.canGoForward)
+                    .help(model.state.labels.forward ?? "")
+                }
+            }
         }
         .frame(minWidth: 700, idealWidth: 780, minHeight: 480, idealHeight: 580)
     }
 
     @ViewBuilder private var detail: some View {
         if model.page == "import" {
-            ImportPageView(model: model, title: title("import"), window: window)
+            ImportPageView(model: model, window: window)
         } else if model.page == "shortcuts" {
-            ShortcutsPage(model: model, title: title("shortcuts"))
+            ShortcutsPage(model: model)
         } else if let page = model.state.pages.first(where: { $0.id == model.page }) {
             FormPage(model: model, page: page)
         } else {
@@ -110,15 +129,30 @@ final class SettingsPageContainer: NSView {
     }
 }
 
-/// 页的图标（SF Symbols，单色，跟随强调色）。
-private func icon(_ page: String) -> String {
+/// 页的图标：彩色圆角方块里的白色 SF Symbol，每页一个系统色（深浅色下系统色自己换）。
+func settingsIcon(_ page: String) -> (symbol: String, color: NSColor) {
     switch page {
-    case "general": return "gearshape"
-    case "appearance": return "circle.lefthalf.filled"
-    case "controls": return "computermouse"
-    case "shortcuts": return "keyboard"
-    case "import": return "square.and.arrow.down"
-    default: return "circle"
+    case "general": return ("gearshape.fill", .systemGray)
+    case "appearance": return ("circle.lefthalf.filled", .systemBlue)
+    case "controls": return ("computermouse.fill", .systemTeal)
+    case "shortcuts": return ("command", .systemIndigo)
+    case "import": return ("square.and.arrow.down.fill", .systemGreen)
+    default: return ("circle", .systemGray)
+    }
+}
+
+struct SettingsSidebarIcon: View {
+    var page: String
+
+    var body: some View {
+        let icon = settingsIcon(page)
+        Image(systemName: icon.symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 20, height: 20)
+            .background(Color(nsColor: icon.color).gradient,
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .accessibilityHidden(true)
     }
 }
 
@@ -126,10 +160,16 @@ struct SettingsSidebar: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
-        List(selection: $model.page) {
+        // 点空白处不会取消选中：总有一页。
+        List(selection: Binding(get: { model.page }, set: { if let page = $0 { model.page = page } })) {
             if model.query.trimmingCharacters(in: .whitespaces).isEmpty {
                 ForEach(model.state.pages) { page in
-                    Label(page.title, systemImage: icon(page.id)).tag(Optional(page.id))
+                    Label {
+                        Text(page.title)
+                    } icon: {
+                        SettingsSidebarIcon(page: page.id)
+                    }
+                    .tag(Optional(page.id))
                 }
             } else {
                 ForEach(model.results) { result in
@@ -175,7 +215,7 @@ func isDisabled(_ item: Item, in state: WindowState) -> Bool {
     return false
 }
 
-/// 一页设置：大标题，下面每节一张卡片。
+/// 一页设置：每节一张卡片。页名在窗口的工具栏里。
 struct FormPage: View {
     @ObservedObject var model: SettingsModel
     var page: Page
@@ -185,19 +225,19 @@ struct FormPage: View {
     var body: some View {
         ScrollViewReader { proxy in
             Form {
-                Section {
-                    if let problem = model.state.problem {
-                        Label(problem, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
+                if model.state.problem != nil || model.state.notice != nil {
+                    Section {
+                        if let problem = model.state.problem {
+                            Label(problem, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                        if let notice = model.state.notice {
+                            Label(notice, systemImage: "exclamationmark.circle")
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
                     }
-                    if let notice = model.state.notice {
-                        Label(notice, systemImage: "exclamationmark.circle")
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
-                    }
-                } header: {
-                    Text(page.title).font(.title2.bold()).foregroundStyle(.primary)
                 }
                 ForEach(page.sections, id: \.title) { section in
                     Section(section.title) {

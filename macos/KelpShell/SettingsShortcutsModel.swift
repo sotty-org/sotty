@@ -37,12 +37,18 @@ struct ShortcutsState: Codable, Equatable {
   var result: ShortcutResult?
   var labels: [String: String]
 
+  /// 旧 fixture 里没有的键给空串，界面上不显示这一项文案。
   func label(_ key: String) -> String { labels[key] ?? "" }
+
+  /// "Remove ⌘T"：Rust 的模板里 `{shortcut}` 换成组合。
+  func removeLabel(_ binding: ShortcutBinding) -> String {
+    label("remove_one").replacingOccurrences(of: "{shortcut}", with: binding.display)
+  }
 }
 
 enum ShortcutFilter: String, CaseIterable { case all, customized, unassigned }
 
-/// 用户的一次录制手势持有一次焦点许可；LazyVStack 重建 view 不能重新消费。
+/// 用户的一次录制手势持有一次焦点许可；行被重建时不能重新消费。
 final class ShortcutFocusRequest: Equatable {
   private(set) var consumed = false
 
@@ -55,7 +61,8 @@ final class ShortcutFocusRequest: Equatable {
   static func == (lhs: ShortcutFocusRequest, rhs: ShortcutFocusRequest) -> Bool { lhs === rhs }
 }
 
-/// 候选只在 Swift 保留；revision 从用户开始编辑时捕获。
+/// 候选只在 Swift 保留；revision 从用户开始编辑时捕获。录到合法组合就直接发 shortcuts_set，
+/// 候选只活到 Rust 回结果（冲突时活到用户在提示框里选完）。
 struct ShortcutDraft: Identifiable, Equatable {
   var id = UUID()
   var command: String?
@@ -68,17 +75,55 @@ struct ShortcutDraft: Identifiable, Equatable {
   var focusRequest = ShortcutFocusRequest()
 }
 
+/// 行下方的红字：录到的键不能用，或者保存没成功（invalid、stale、save_failed）。`command` 为 nil
+/// 时是 Restore All 的结果，显示在那个按钮旁边。
+struct ShortcutNotice: Equatable {
+  var command: String?
+  var message: String
+}
+
+/// 等用户在提示框里决定的冲突。`id` 防止迟到的回答作用到下一次冲突上。
+struct ShortcutConflict: Equatable {
+  var id = UUID()
+  var message: String
+  var canReplace: Bool
+}
+
+/// 挂在设置窗口上的提示框（NSAlert 的 sheet）。文案都来自 Rust；`confirm` 为 nil 时只有取消。
+struct SettingsAlert: Equatable {
+  var title: String
+  var message: String
+  var confirm: String?
+  var cancel: String
+  var destructive = false
+
+  /// 第一个按钮是默认按钮（回车），取消按钮接 Esc。
+  @MainActor
+  func makeAlert() -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = message
+    if let confirm {
+      let button = alert.addButton(withTitle: confirm)
+      button.hasDestructiveAction = destructive
+    }
+    let cancel = alert.addButton(withTitle: cancel)
+    cancel.keyEquivalent = "\u{1b}"
+    return alert
+  }
+}
+
 extension SettingsModel {
   var visibleShortcutCommands: [ShortcutCommand] {
-    let query = shortcutQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    return (state.shortcuts?.commands ?? []).filter {
-      $0.matches(query)
-        && (shortcutFilter == .all
-          || shortcutFilter == .customized && $0.customized
-          || shortcutFilter == .unassigned && $0.bindings.isEmpty)
+    (state.shortcuts?.commands ?? []).filter {
+      shortcutFilter == .all
+        || shortcutFilter == .customized && $0.customized
+        || shortcutFilter == .unassigned && $0.bindings.isEmpty
     }
   }
 
+  /// 开始录制一个组合：`replacing` 是要换掉的那条，nil 是新增。命令和 Rust 现在给的不一样
+  /// （菜单是旧状态弹出来的）或者不能编辑时不开始。
   @discardableResult
   func editShortcut(_ command: ShortcutCommand, replacing: Int? = nil) -> Bool {
     guard let state = state.shortcuts, state.editable,
@@ -92,11 +137,19 @@ extension SettingsModel {
     return true
   }
 
+  /// 点整行：有组合时换掉主组合，没有时新增。
+  @discardableResult
+  func changeShortcut(_ command: ShortcutCommand) -> Bool {
+    editShortcut(command, replacing: command.bindings.isEmpty ? nil : 0)
+  }
+
+  /// 去掉一条（`index`）或全部（nil），直接保存。
   func removeShortcut(_ command: ShortcutCommand, at index: Int?) {
     guard index.map({ command.bindings.indices.contains($0) }) ?? true,
       editShortcut(command) else { return }
     shortcutDraft?.isCapturing = false
     if let index { shortcutDraft?.bindings.remove(at: index) } else { shortcutDraft?.bindings = [] }
+    saveShortcut()
   }
 
   func restoreShortcut(_ command: ShortcutCommand) {
@@ -106,51 +159,52 @@ extension SettingsModel {
     saveShortcut()
   }
 
+  /// Restore All Defaults… 先在提示框里确认。
+  func confirmRestoreAll() {
+    guard let state = state.shortcuts, state.editable else { return }
+    cancelShortcut()
+    let alert = SettingsAlert(
+      title: state.label("restore_all_title"), message: state.label("restore_all_message"),
+      confirm: state.label("restore_all_confirm"), cancel: state.label("cancel"),
+      destructive: true)
+    presentAlert(alert) { [weak self] confirmed in
+      if confirmed { self?.restoreAllShortcuts() }
+    }
+  }
+
   func restoreAllShortcuts() {
     guard let state = state.shortcuts, state.editable else { return }
     cancelShortcut()
     shortcutDraft = ShortcutDraft(
       command: nil, title: state.label("restore_all"),
-      revision: state.revision, bindings: [], action: "shortcuts_restore_all")
+      revision: state.revision, bindings: [], action: "shortcuts_restore_all", isCapturing: false)
     saveShortcut()
   }
 
-  /// 保留这一行的候选和 revision，只把指定组合重新切到录制态。
-  func captureShortcut(at index: Int?) {
-    guard var draft = shortcutDraft, draft.action == "shortcuts_set" else { return }
-    draft.replacing = index
-    draft.isCapturing = true
-    draft.focusRequest = ShortcutFocusRequest()
-    shortcutDraft = draft
-    shortcutCanReplace = false
-    shortcutMessage = nil
-  }
-
   func recordShortcut(_ event: NSEvent) {
+    // 一次只等一个录制结果：重绘前连按的第二个键不能盖掉第一个。
     guard shortcutDraft?.action == "shortcuts_set", shortcutDraft?.isCapturing == true,
-      let key = shortcutKey(event) else { return }
-    shortcutCanReplace = false
-    shortcutMessage = nil
+      shortcutRequest == nil, let key = shortcutKey(event) else { return }
+    shortcutNotice = nil
     shortcutRecording = true
     let id = UUID().uuidString
     shortcutRequest = id
     send(["action": "shortcuts_record", "request_id": id, "key": key])
   }
 
-  func saveShortcut(replace: Bool = false) {
-    guard var draft = shortcutDraft, state.shortcuts?.editable == true,
-      !replace || shortcutCanReplace
+  /// 录制框失去焦点（Tab 走开、点了别处、切页、关窗）：还在录制、没有等结果时取消，不写盘。
+  /// `draft` 是录制框所属的候选：通知是异步到的，这时可能已经开始了另一次录制，不能取消它。
+  func recorderResigned(_ draft: UUID) {
+    guard shortcutDraft?.id == draft, shortcutDraft?.isCapturing == true, shortcutRequest == nil
     else { return }
-    // stale 后必须由用户再次按 Save；这次才接受新的 revision。
-    if shortcutNeedsReview && !replace, let revision = state.shortcuts?.revision {
-      draft.revision = revision
-      shortcutDraft = draft
-      shortcutNeedsReview = false
-    }
+    cancelShortcut()
+  }
+
+  func saveShortcut(replace: Bool = false) {
+    guard let draft = shortcutDraft, state.shortcuts?.editable == true else { return }
     let id = UUID().uuidString
     shortcutRequest = id
     shortcutRecording = false
-    shortcutCanReplace = false
     var event: [String: Any] = [
       "action": draft.action, "request_id": id,
       "revision": draft.revision, "replace_conflicts": replace,
@@ -160,41 +214,76 @@ extension SettingsModel {
     send(event)
   }
 
+  /// 冲突提示框里的选择。Replace 用同一份候选和 revision、新的 request_id 再发一次。
+  func resolveConflict(_ conflict: ShortcutConflict, replace: Bool) {
+    guard shortcutConflict?.id == conflict.id else { return }
+    shortcutConflict = nil
+    if replace && conflict.canReplace {
+      saveShortcut(replace: true)
+    } else {
+      cancelShortcut()
+    }
+  }
+
   func receiveShortcutResult(_ result: ShortcutResult?) {
     guard let result, result.requestId == shortcutRequest else { return }
     shortcutRequest = nil
     if shortcutRecording {
       shortcutRecording = false
-      if result.status == "recorded", let binding = result.binding, var draft = shortcutDraft {
-        if let index = draft.replacing, draft.bindings.indices.contains(index) {
-          draft.bindings[index] = binding
-        } else if !draft.bindings.contains(where: { $0.value == binding.value }) {
-          draft.bindings.append(binding)
-          draft.replacing = draft.bindings.count - 1
-        }
-        draft.isCapturing = false
-        shortcutDraft = draft
-        shortcutMessage = nil
-      } else {
-        shortcutMessage = result.message
+      guard result.status == "recorded", let binding = result.binding, var draft = shortcutDraft
+      else {
+        // 录到的键不能用：录制框留着，可以再按。
+        shortcutNotice = ShortcutNotice(command: shortcutDraft?.command, message: result.message)
+        return
       }
+      var bindings = draft.bindings
+      if let index = draft.replacing, bindings.indices.contains(index) {
+        bindings[index] = binding
+        // 换成了本来就有的另一条：留在换的位置上，去掉原来那条，不出现两条一样的。
+        if let other = bindings.indices.first(where: { $0 != index && bindings[$0] == binding }) {
+          bindings.remove(at: other)
+        }
+      } else if !bindings.contains(binding) {
+        bindings.append(binding)
+      }
+      guard bindings != draft.bindings else {
+        cancelShortcut()
+        return
+      }
+      draft.bindings = bindings
+      draft.isCapturing = false
+      shortcutDraft = draft
+      saveShortcut()
       return
     }
-    if result.status == "saved" {
+    switch result.status {
+    case "saved":
       cancelShortcut()
-      return
+    case "conflict":
+      let conflict = ShortcutConflict(message: result.message, canReplace: result.canReplace)
+      shortcutConflict = conflict
+      let labels = state.shortcuts
+      let alert = SettingsAlert(
+        title: labels?.label("conflict_title") ?? "", message: result.message,
+        confirm: result.canReplace ? labels?.label("replace") : nil,
+        cancel: labels?.label("cancel") ?? "", destructive: true)
+      presentAlert(alert) { [weak self] replace in
+        self?.resolveConflict(conflict, replace: replace)
+      }
+    default:
+      // invalid、stale、save_failed：不自动重试。候选丢掉，红字留在行下面；用户再点这一行时
+      // 按 Rust 现在的 revision 重新开始。
+      let command = shortcutDraft?.command
+      cancelShortcut()
+      shortcutNotice = ShortcutNotice(command: command, message: result.message)
     }
-    shortcutMessage = result.message
-    shortcutCanReplace = result.status == "conflict" && result.canReplace
-    shortcutNeedsReview = result.status == "stale"
   }
 
   func cancelShortcut() {
     shortcutDraft = nil
-    shortcutMessage = nil
+    shortcutNotice = nil
+    shortcutConflict = nil
     shortcutRequest = nil
-    shortcutCanReplace = false
     shortcutRecording = false
-    shortcutNeedsReview = false
   }
 }

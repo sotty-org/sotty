@@ -18,10 +18,12 @@ final class SettingsWindowController {
     private(set) var isOpen = false
     /// 打开时显示窗口。测试设成 false：只建不显示，不抢焦点。
     var showsWindow = true
-    /// 打不开配置文件的提示框挂到 Settings 窗口上。测试换成记录调用的闭包：不挂真的 sheet。
-    var presentAlert: @MainActor (NSAlert, NSWindow) -> Void = { alert, window in
-        alert.beginSheetModal(for: window)
-    }
+    /// Settings 窗口上的提示框（打不开配置文件、快捷键冲突、Restore All 的确认）挂成 sheet，用户点了
+    /// 哪个按钮交给最后一个参数。测试换成记录调用的闭包：不挂真的 sheet。
+    var presentAlert: @MainActor (NSAlert, NSWindow, @escaping (NSApplication.ModalResponse) -> Void)
+        -> Void = { alert, window, done in
+            alert.beginSheetModal(for: window, completionHandler: done)
+        }
     /// 窗口是不是显示着（最小化的窗口 isVisible 是 false）、上面有没有挂着 sheet（例如 Import 页
     /// Choose File 的面板）。测试的窗口不显示，换成给定的值。
     var windowState: @MainActor (NSWindow) -> (visible: Bool, hasSheet: Bool) = {
@@ -62,6 +64,16 @@ final class SettingsWindowController {
                     "unshifted_codepoint": key.unshiftedCodepoint, "composing": key.composing]
                 if let text = key.text { fields["text"] = text }
                 return fields
+            }
+            // 快捷键页要确认的事：窗口显示着、没挂别的 sheet 时弹在窗口上；否则当作取消，不写盘。
+            model.presentAlert = { [weak self] alert, done in
+                guard let self, self.isOpen, let window = self.window else { return done(false) }
+                let state = self.windowState(window)
+                guard state.visible, !state.hasSheet else { return done(false) }
+                let hasConfirm = alert.confirm != nil
+                self.presentAlert(alert.makeAlert(), window) { response in
+                    done(hasConfirm && response == .alertFirstButtonReturn)
+                }
             }
             let window = makeSettingsWindow(model: model)
             let center = NotificationCenter.default
@@ -110,7 +122,7 @@ final class SettingsWindowController {
         alert.messageText = labels.openFailed
         alert.informativeText = reason
         alert.addButton(withTitle: labels.ok)
-        presentAlert(alert, window)
+        presentAlert(alert, window) { _ in }
         return true
     }
 

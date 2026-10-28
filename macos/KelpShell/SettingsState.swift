@@ -75,6 +75,9 @@ struct WindowState: Codable, Equatable {
         /// 打不开配置文件时的标题（整句）。
         var openFailed = ""
         var ok = ""
+        /// 工具栏后退、前进按钮的名字。旧的状态里没有。
+        var back: String?
+        var forward: String?
     }
 
     /// 配置文件读不了、有语法错误：能改的项（带 `key` 的）灰掉。

@@ -27,21 +27,31 @@ func rowID(_ page: Page, _ section: PageSection, _ item: Item) -> String {
 
 final class SettingsModel: ObservableObject {
     @Published var state = WindowState()
-    /// 侧栏选中的页。
-    @Published var page: String? = "general"
+    /// 侧栏选中的页。换页（点侧栏、点搜索结果）记进访问历史，工具栏的后退、前进按它走。
+    @Published var page: String? = "general" {
+        didSet { visited() }
+    }
+    /// 上一次选中的页（不算 nil）。
+    private var lastPage = "general"
+    /// 访问历史：后退会回到的页（最近的在最后）和前进会去的页（最近的在最后）。
+    @Published private(set) var backPages: [String] = []
+    @Published private(set) var forwardPages: [String] = []
+    /// 后退、前进自己换页时不记历史。
+    private var traversing = false
     @Published var query = ""
     /// 从搜索结果跳过去的那一行，高亮一会儿。
     @Published var highlight: String?
-    /// 快捷键页的查询和未提交候选。
-    @Published var shortcutQuery = ""
+    /// 快捷键页的筛选、正在录制或保存的候选、行下方的红字和等用户决定的冲突。
     @Published var shortcutFilter = ShortcutFilter.all
     @Published var shortcutDraft: ShortcutDraft?
-    @Published var shortcutMessage: String?
-    @Published var shortcutCanReplace = false
+    @Published var shortcutNotice: ShortcutNotice?
+    @Published var shortcutConflict: ShortcutConflict?
     var shortcutKey: (NSEvent) -> [String: Any]? = { _ in nil }
     var shortcutRequest: String?
     var shortcutRecording = false
-    var shortcutNeedsReview = false
+    /// 在设置窗口上弹提示框，回答"确认"（true）或"取消"（false）。入口换成挂在窗口上的 sheet；
+    /// 默认（单元测试里没有窗口）当作取消，不弹任何东西。
+    var presentAlert: (SettingsAlert, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
     /// 把一个事件（JSON 文本）交给 Rust。
     private var sendEvent: (String) -> Void
 
@@ -123,10 +133,42 @@ final class SettingsModel: ObservableObject {
         return results
     }
 
+    var canGoBack: Bool { !backPages.isEmpty }
+    var canGoForward: Bool { !forwardPages.isEmpty }
+
+    func goBack() {
+        guard let target = backPages.popLast() else { return }
+        forwardPages.append(lastPage)
+        traverse(to: target)
+    }
+
+    func goForward() {
+        guard let target = forwardPages.popLast() else { return }
+        backPages.append(lastPage)
+        traverse(to: target)
+    }
+
+    private func traverse(to target: String) {
+        traversing = true
+        defer { traversing = false }
+        page = target
+    }
+
+    /// 换到别的页算一次访问：上一页进后退的历史，前进的历史清掉。同一页、nil 不算。
+    private func visited() {
+        guard let page, page != lastPage else { return }
+        if !traversing {
+            backPages.append(lastPage)
+            forwardPages.removeAll()
+        }
+        lastPage = page
+    }
+
     /// 点了搜索结果：换到那一页，滚到那一行并高亮。
     func jump(_ result: SearchResult) {
         page = result.page
-        if result.page == "shortcuts" { shortcutQuery = ""; shortcutFilter = .all }
+        // 筛选可能把目标行藏起来。
+        if result.page == "shortcuts" { shortcutFilter = .all }
         guard result.id != result.page else { return }
         highlight = result.id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -150,13 +192,16 @@ final class SettingsModel: ObservableObject {
 func makeSettingsWindow(model: SettingsModel) -> NSWindow {
     let holder = WeakWindow()
     let controller = NSHostingController(rootView: SettingsView(model: model, window: { holder.window }))
+    // 页名（navigationTitle）和后退、前进按钮（toolbar）交给窗口的标题和工具栏。
+    controller.sceneBridgingOptions = [.title, .toolbars]
     let window = NSWindow(contentViewController: controller)
     holder.window = window
+    // SwiftUI 换成当前页的名字；这是还没排版时的标题。
     window.title = "Settings"
-    // 侧栏一直通到窗口顶上，红绿灯落在侧栏里，和系统设置一样。
+    // 统一的工具栏：侧栏一直通到窗口顶上，红绿灯落在侧栏里，页名和后退、前进按钮在内容上面的工具栏里。
     window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
-    window.titlebarAppearsTransparent = true
-    window.titleVisibility = .hidden
+    window.toolbarStyle = .unified
+    window.titleVisibility = .visible
     window.isReleasedWhenClosed = false
     window.center()
     return window

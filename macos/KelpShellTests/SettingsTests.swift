@@ -97,8 +97,8 @@ final class SettingsTests: XCTestCase {
         model.editShortcut(command)
         let draft = try XCTUnwrap(model.shortcutDraft)
         model.shortcutRequest = "old-request"
-        model.shortcutCanReplace = true
-        model.shortcutMessage = "old-conflict"
+        model.shortcutConflict = ShortcutConflict(message: "old-conflict", canReplace: true)
+        model.shortcutNotice = ShortcutNotice(command: command.id, message: "old-notice")
         model.refresh()
         XCTAssertEqual(model.shortcutDraft, draft)
         XCTAssertEqual(model.shortcutRequest, "old-request")
@@ -108,8 +108,74 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(runtime.settings.window === window)
         XCTAssertNil(model.shortcutDraft)
         XCTAssertNil(model.shortcutRequest)
-        XCTAssertNil(model.shortcutMessage)
-        XCTAssertFalse(model.shortcutCanReplace)
+        XCTAssertNil(model.shortcutNotice)
+        XCTAssertNil(model.shortcutConflict)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    /// 经真的 Rust：录到 ⌘D 直接保存，和 Split Right 冲突时弹提示框；Cancel 不写盘，Replace 才写。
+    /// 窗口没显示时（windowState 说没显示）不弹，当作取消。关窗口取消录制。
+    func testRecordedShortcutSavesAndConflictAsksThroughTheAlert() throws {
+        let runtime = try runtime()
+        runtime.settings.showsWindow = false
+        defer { runtime.shutdown() }
+        runtime.settings.open()
+        let settings = runtime.settings
+        let model = try XCTUnwrap(settings.model)
+        let window = try XCTUnwrap(settings.window)
+        window.contentViewController = nil
+        var alerts: [(title: String, text: String, buttons: [String])] = []
+        var answer = NSApplication.ModalResponse.alertSecondButtonReturn
+        settings.presentAlert = { alert, presentedOn, done in
+            XCTAssertTrue(presentedOn === window)
+            alerts.append((alert.messageText, alert.informativeText, alert.buttons.map(\.title)))
+            done(answer)
+        }
+        let cmdD = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0,
+            context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false,
+            keyCode: 2))
+        func newTab() throws -> ShortcutCommand {
+            try XCTUnwrap(model.state.shortcuts?.commands.first { $0.id == "new_tab" })
+        }
+        func written() -> String? { try? String(contentsOf: configFile, encoding: .utf8) }
+        let before = written()
+
+        // 不显示：当作取消。
+        settings.windowState = { _ in (visible: false, hasSheet: false) }
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        model.recordShortcut(cmdD)
+        XCTAssertTrue(alerts.isEmpty)
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertEqual(written(), before)
+
+        // 显示着：弹提示框，Cancel 不写。
+        settings.windowState = { _ in (visible: true, hasSheet: false) }
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        model.recordShortcut(cmdD)
+        XCTAssertEqual(alerts.count, 1)
+        XCTAssertEqual(alerts.last?.title, "This shortcut is already in use.")
+        XCTAssertTrue(alerts.last?.text.contains("Split Right") == true, "\(alerts)")
+        XCTAssertEqual(alerts.last?.buttons, ["Replace", "Cancel"])
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertEqual(written(), before)
+
+        // Replace：写进配置，新的组合生效。
+        answer = .alertFirstButtonReturn
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        model.recordShortcut(cmdD)
+        XCTAssertEqual(alerts.count, 2)
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertNil(model.shortcutNotice)
+        XCTAssertEqual(try newTab().bindings.first?.value, "cmd+d")
+        XCTAssertTrue(written()?.contains("cmd+d") == true, "\(written() ?? "nil")")
+
+        // 录制中关窗口：取消，不写。
+        let after = written()
+        XCTAssertTrue(model.changeShortcut(try newTab()))
+        window.close()
+        XCTAssertNil(model.shortcutDraft)
+        XCTAssertEqual(written(), after)
         XCTAssertFalse(window.isVisible)
     }
 
@@ -213,7 +279,7 @@ final class SettingsTests: XCTestCase {
         runtime.openTextEditor = { url, failed in failed("\(url.path): No application.") }
         var alerts: [(title: String, text: String, buttons: [String], window: NSWindow)] = []
         let settings = runtime.settings
-        settings.presentAlert = { alert, window in
+        settings.presentAlert = { alert, window, _ in
             alerts.append(
                 (alert.messageText, alert.informativeText, alert.buttons.map(\.title), window))
         }
@@ -288,7 +354,7 @@ final class SettingsTests: XCTestCase {
         runtime.openTextEditor = { url, _ in opened.append(url.path) }
         var alerts: [(title: String, text: String, window: NSWindow)] = []
         let settings = runtime.settings
-        settings.presentAlert = { alert, window in
+        settings.presentAlert = { alert, window, _ in
             alerts.append((alert.messageText, alert.informativeText, window))
         }
         runtime.perform(try settingsCommand(runtime), isRepeat: false)

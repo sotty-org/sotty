@@ -273,6 +273,53 @@ final class SettingsUITests: XCTestCase {
         XCTAssertEqual(events, [], "search sent events")
     }
 
+    // MARK: 后退、前进
+
+    /// 点侧栏、点搜索结果都算一次访问；后退、前进按历史走，新的访问清掉前进的历史；同一页、
+    /// 侧栏给的 nil 不算。按钮的名字来自 Rust。
+    func testBackAndForwardFollowTheVisitHistory() throws {
+        XCTAssertEqual(model.state.labels.back, "Back")
+        XCTAssertEqual(model.state.labels.forward, "Forward")
+        XCTAssertFalse(model.canGoBack)
+        XCTAssertFalse(model.canGoForward)
+        model.page = "appearance"
+        model.page = "appearance"
+        model.page = nil
+        model.page = "controls"
+        XCTAssertEqual(model.backPages, ["general", "appearance"])
+        model.query = "copy on"
+        model.jump(try XCTUnwrap(model.results.first))
+        XCTAssertEqual(model.page, "controls", "a result on the same page is not a new visit")
+        model.query = "import"
+        model.jump(try XCTUnwrap(model.results.first { $0.id == "import" }))
+        XCTAssertEqual(model.backPages, ["general", "appearance", "controls"])
+        model.goBack()
+        model.goBack()
+        XCTAssertEqual(model.page, "appearance")
+        XCTAssertTrue(model.canGoForward)
+        model.goForward()
+        XCTAssertEqual(model.page, "controls")
+        XCTAssertEqual(model.forwardPages, ["import"])
+        model.page = "shortcuts"
+        XCTAssertFalse(model.canGoForward, "a new visit drops the forward history")
+        model.goForward()
+        XCTAssertEqual(model.page, "shortcuts")
+        model.goBack()
+        model.goBack()
+        model.goBack()
+        XCTAssertEqual(model.page, "general")
+        XCTAssertFalse(model.canGoBack)
+        model.goBack()
+        XCTAssertEqual(model.page, "general")
+        XCTAssertEqual(events, [], "navigation sends no events")
+        // 旧的状态里没有按钮的名字：解得开，名字是 nil。
+        var old = try XCTUnwrap(before.object)
+        old["labels"] = .object(["open_failed": .string("x"), "ok": .string("OK")])
+        model.update(json: Self.text(.object(old)))
+        XCTAssertEqual(model.state.labels.ok, "OK")
+        XCTAssertNil(model.state.labels.back)
+    }
+
     // MARK: 换状态
 
     /// Rust 处理完以后换成新的状态：导入后有状态行。
