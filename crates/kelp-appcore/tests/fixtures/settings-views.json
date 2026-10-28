@@ -994,6 +994,13 @@
           "group": "Application",
           "id": "restart",
           "title": "Restart Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "share_to_iphone",
+          "title": "Share to iPhone…"
         }
       ],
       "editable": true,
@@ -2037,6 +2044,13 @@
           "group": "Application",
           "id": "restart",
           "title": "Restart Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "share_to_iphone",
+          "title": "Share to iPhone…"
         }
       ],
       "editable": true,
@@ -3073,6 +3087,13 @@
           "group": "Application",
           "id": "restart",
           "title": "Restart Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "share_to_iphone",
+          "title": "Share to iPhone…"
         }
       ],
       "editable": false,
@@ -4100,6 +4121,13 @@
           "group": "Application",
           "id": "restart",
           "title": "Restart Kelp"
+        },
+        {
+          "bindings": [],
+          "customized": false,
+          "group": "Application",
+          "id": "share_to_iphone",
+          "title": "Share to iPhone…"
         }
       ],
       "editable": false,
