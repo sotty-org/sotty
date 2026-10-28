@@ -120,7 +120,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 
 ## v2 扩展：新建和关闭 tab（2026-10-28）
 
-只加可选字段和两个新请求，`version` 仍是 2。旧 Host 不发 `folders`，客户端据此不显示新建入口；旧 Host 收到不认识的请求返回 `error`，客户端按"不支持"处理。
+只加可选字段和两个新请求，`version` 仍是 2。旧 Host 不发 `folders`；旧 Host 解析不了的请求（不认识的 `type`、多出的字段）不回 `error`，直接断开连接。所以客户端只在 catalog 里有 `folders` 时才显示新建入口、才发 `new_tab` 和 `close_tab`。
 
 ### catalog 新增 `folders`
 
