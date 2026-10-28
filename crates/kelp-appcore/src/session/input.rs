@@ -88,6 +88,7 @@ impl Session {
             | Action::ResetFontSize
             | Action::ReloadConfiguration
             | Action::OpenSettings
+            | Action::ShareToIPhone
             | Action::GroupTabs(_) => {
                 // 走到这里是 is_app 和这份名单对不上。只是分派错了，照样执行；panic 会把正在
                 // 用的终端一起崩掉（winit 版）。
@@ -178,6 +179,7 @@ impl Session {
                 }
             }
             Action::ToggleSidebar => self.toggle_sidebar(win),
+            Action::TakeBackControl => self.take_back_control(win),
             Action::Find
             | Action::FindNext
             | Action::FindPrevious
@@ -211,6 +213,7 @@ impl Session {
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
             Action::OpenSettings => self.effects.push_app(AppEffect::OpenSettingsWindow),
+            Action::ShareToIPhone => self.effects.push_app(AppEffect::OpenRemotePanel),
             Action::GroupTabs(by) => self.set_group_by(by),
             Action::NewTab if from.is_none() && self.opens_window_for_new_tab() => {
                 self.request_window(Seed::Cwd(None));
@@ -338,6 +341,14 @@ impl Session {
             }
             return;
         }
+        // 别的设备在控制：按键不进终端，也不记成按着（松开时没有要交的）。控制条闪一下，提醒
+        // 用 Take Back Control；按住不放的重复不再闪。
+        if !pane.control.local {
+            if input.event.state == KeyState::Press {
+                self.flash_control(win);
+            }
+            return;
+        }
         if let Some(ws) = self.windows.get_mut(win) {
             ws.held_keys.press(input.physical, pane_id, &input.event);
         }
@@ -361,6 +372,10 @@ impl Session {
 
     /// 把文字原样发给活动 pane（不按键盘协议编码），和打字一样滚回底部、光标重新开始闪。
     fn type_text(&mut self, win: WindowId, text: &str) {
+        if self.active_pane(win).is_some_and(|p| !p.control.local) {
+            self.flash_control(win);
+            return;
+        }
         if let Some(pane) = self.active_pane(win) {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             pane.commit_text(text);

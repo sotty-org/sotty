@@ -277,7 +277,7 @@ final class ChromeAccessibility {
         var ordered: [ChromeElement] = []
         var visible: [ChromeElement] = []
         var notices: [(ChromeElement, NSAccessibility.Notification)] = []
-        let known = KELP_A11Y_ITEM_TAB...KELP_A11Y_ITEM_RESTART
+        let known = KELP_A11Y_ITEM_TAB...KELP_A11Y_ITEM_SHARE
         for item in next?.items ?? [] where known.contains(Int32(item.kind)) {
             var tab: TabItem?
             if Int32(item.kind) == KELP_A11Y_ITEM_TAB {
@@ -303,7 +303,7 @@ final class ChromeAccessibility {
         group.setAccessibilityVisibleChildren(visible)
         group.setAccessibilityTabs(ordered.filter { Int32($0.key.kind) == KELP_A11Y_ITEM_TAB })
         group.setAccessibilityOrientation(next?.vertical == true ? .vertical : .horizontal)
-        group.rect = next?.bar ?? ordered.map(\.rect).reduce(CGRect?.none) { $0?.union($1) ?? $1 }
+        group.rect = visible.map(\.rect).reduce(next?.bar) { $0?.union($1) ?? $1 }
         if let view { group.setAccessibilityParent(view.superview ?? view) }
         for element in destroyed { Accessibility.post(element, .uiElementDestroyed, nil) }
         for (element, notification) in notices { Accessibility.post(element, notification, nil) }

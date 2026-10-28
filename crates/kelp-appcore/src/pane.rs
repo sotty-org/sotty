@@ -29,8 +29,18 @@ fn next_snapshot_stamp() -> u64 {
 /// 合并 PTY 线程的重复唤醒：主线程 [`reset`](Self::reset) 之前，同一个 pane 只发一次（设计草案
 /// §1.3）。主线程要画这个 pane 时一直拿到那一帧开画（`Session` 的 `hold_wakeup`），期间的输出
 /// 那一帧会一起取到，不用再唤醒；这期间有没有新输出也记下来，`reset` 时返回。
-#[derive(Clone, Debug, Default)]
-pub struct WakeupGate(Arc<AtomicU8>);
+#[derive(Clone, Default)]
+pub struct WakeupGate(Arc<Wakeups>);
+#[derive(Default)]
+struct Wakeups {
+    desktop: AtomicU8,
+    remote: crate::remote_publish::Signals,
+}
+impl std::fmt::Debug for WakeupGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WakeupGate")
+    }
+}
 
 /// [`WakeupGate`] 的状态：没发唤醒；发了；发了以后又有新内容。
 const GATE_CLEAR: u8 = 0;
@@ -41,8 +51,10 @@ impl WakeupGate {
     /// PTY 线程调用：返回 true 表示这次需要真的发出唤醒。
     pub fn arm(&self) -> bool {
         // 闭包总是返回 Some，结果总是 Ok(之前的状态)
+        self.0.remote.notify();
         let prev = self
             .0
+            .desktop
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
                 Some(if s == GATE_CLEAR {
                     GATE_SENT
@@ -53,9 +65,15 @@ impl WakeupGate {
         prev == Ok(GATE_CLEAR)
     }
 
+    pub(crate) fn remote_signal(&self) -> Arc<crate::remote_publish::Signal> {
+        self.0.remote.subscribe()
+    }
+    pub(crate) fn notify_remote(&self) {
+        self.0.remote.notify();
+    }
     /// 主线程调用，之后的新内容会再次唤醒。返回发出唤醒以后、放开之前有没有过新内容。
     pub fn reset(&self) -> bool {
-        self.0.swap(GATE_CLEAR, Ordering::AcqRel) == GATE_MORE
+        self.0.desktop.swap(GATE_CLEAR, Ordering::AcqRel) == GATE_MORE
     }
 }
 
@@ -442,6 +460,7 @@ impl Pane {
     /// （`TerminalCore::set_palette` 的文档，kelp-shell.md §8.4）。
     pub fn set_palette(&self, palette: &kelp_core::Palette) {
         self.core.lock().set_palette(palette);
+        self.wakeup.notify_remote();
         self.send(PtyMsg::FlushReplies);
     }
 
@@ -607,10 +626,13 @@ impl Pane {
 
     /// 先在锁内让内核 reflow，再通知子进程，这样子进程收到 SIGWINCH 重画时内核已经是新尺寸。
     /// 尺寸先夹到内核支持的范围（`GridSize::clamped`），同一个值交给内核和 PTY。
+    ///
+    /// 不在本地控制时，手机改过尺寸的终端保持手机的尺寸；手机没改过的（实例控制下手机没打开的
+    /// 终端）照常跟着桌面的布局：控制条占掉网格区顶部一条以后，它们仍然整个画得下。
     pub fn resize(&mut self, size: GridSize) {
         let size = size.clamped();
         self.control.local_size = size;
-        if !self.control.local {
+        if !self.control.local && self.control.sized_by.is_some() {
             return;
         }
         if size == self.size {
@@ -618,24 +640,24 @@ impl Pane {
         }
         self.size = size;
         self.core.lock().resize(size);
+        self.wakeup.notify_remote();
         self.send(PtyMsg::Resize(pty_size(size)));
     }
 
-    /// 非本地控制时桌面显示的说明。设备名在连接入口已清理。
-    pub fn control_label(&self) -> Option<String> {
-        use crate::remote::Owner;
-        match self.control.owner() {
-            Owner::Local => None,
-            Owner::Remote {
-                device,
-                connected: true,
-            } => Some(format!("Controlled by {device}")),
-            Owner::Remote {
-                device,
-                connected: false,
-            } => Some(format!("{device} disconnected")),
-            Owner::Unowned => Some("No device is controlling this terminal".into()),
+    /// 非本地控制时这个 pane 顶部控制条上的说明。设备名在连接入口已清理。
+    pub fn control_notice(&self) -> Option<crate::remote_chrome::Notice> {
+        crate::remote_chrome::Notice::for_terminal(&self.control.owner())
+    }
+
+    /// 手机改过尺寸、不在本地控制时：控制它的设备名和终端现在的尺寸，桌面上把手机看到的范围
+    /// 框出来。谁也没在控制（租约放掉、过期）时没有设备名。
+    pub fn phone_frame(&self) -> Option<(Option<&str>, GridSize)> {
+        if self.control.local {
+            return None;
         }
+        let device = self.control.sized_by.as_deref()?;
+        let device = self.control.remote.is_some().then_some(device);
+        Some((device, self.size()))
     }
 
     pub(crate) fn remote_resize(
@@ -646,6 +668,10 @@ impl Pane {
             .sender
             .guarded_resize(size, &self.control.authority.permit())
             .map_err(remote_input_error)?;
+        // 排进队列以后桌面的布局不再改它（`resize`）：同一个 channel 里桌面早先的 resize 排在前面。
+        if let Some(r) = &self.control.remote {
+            self.control.sized_by = Some(r.device.clone());
+        }
         Ok(receipt)
     }
 
@@ -658,6 +684,12 @@ impl Pane {
         {
             let core = self.core.lock();
             match op {
+                Operation::Tap(key) => {
+                    core.encode_key(key, &mut bytes);
+                    let mut release = key.clone();
+                    release.state = kelp_core::KeyState::Release;
+                    core.encode_key(&release, &mut bytes);
+                }
                 Operation::Key(key) => {
                     core.encode_key(key, &mut bytes);
                 }
@@ -679,6 +711,15 @@ impl Pane {
             .map_err(remote_input_error)
     }
 
+    pub(crate) fn remote_cancel_handle(&self) -> Box<dyn Fn() + Send + Sync> {
+        let permit = self.control.authority.permit();
+        let sender = self.sender.clone();
+        Box::new(move || {
+            permit.revoke_generation();
+            let _ = sender.send(PtyMsg::Activity);
+        })
+    }
+
     pub(crate) fn cancel_control_input(&self) {
         // 子进程不读输入时也要清掉撤销队列，释放旧代占用的额度。
         self.control.authority.revoke();
@@ -694,11 +735,13 @@ impl Pane {
     pub(crate) fn restore_local_control(&mut self) {
         self.cancel_control_input();
         self.control.remote = None;
+        self.control.sized_by = None;
         self.control.authority.set_limit(usize::MAX);
         self.control.local = true;
         // 即使手机最后请求的尺寸恰好等于桌面，也必须更新：该远程 resize 可能刚被撤销。
         self.size = self.control.local_size;
         self.core.lock().resize(self.size);
+        self.wakeup.notify_remote();
         self.send(PtyMsg::Resize(pty_size(self.size)));
     }
 
@@ -1276,6 +1319,7 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        self.wakeup.0.remote.close();
         self.control.authority.revoke();
         // PTY 线程收到后会 drop Pty（发 SIGHUP、wait 子进程）然后退出，主线程不等它。
         let _ = self.sender.send(PtyMsg::Shutdown);

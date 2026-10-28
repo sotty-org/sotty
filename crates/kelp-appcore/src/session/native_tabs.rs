@@ -26,6 +26,7 @@ impl Session {
             rows: sidebar_rows(w, &ws.tabs),
             groups: self.group_headers(ws, now),
             colors: chrome_colors(&w.renderer.theme().ui, w.focused),
+            share: self.share_look(),
         }
     }
 
@@ -269,6 +270,7 @@ impl Session {
             // 这一帧的样子画，带淡入淡出的不透明度，正在淡出的也在里面。
             sliding: ws.tab_slide.moving(),
             groups: ws.tab_slide.headers(),
+            share: self.share_look(),
         }
     }
 

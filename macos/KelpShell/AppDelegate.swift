@@ -39,11 +39,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             launchFailure = "The app and its core library come from different builds."
             return
         }
-        guard let runtime = Runtime(argvJSON: HostPaths.argvJSON(bundle: .main)) else {
+        let argv = HostPaths.argvJSON(bundle: .main, remoteStore: HostPaths.appRemoteStore)
+        guard let runtime = Runtime(argvJSON: argv) else {
             launchFailure = "See the log for details."
             return
         }
         self.runtime = runtime
+        // kelp_app_start 之前报一次网络环境（kelp.h），之后变化时再报。
+        runtime.watchNetwork()
         // 要在 AppKit 第一次读 NSQuitAlwaysKeepsWindows 之前放（SessionRestore.keepWindowsOnQuit）。
         SessionRestore.keepWindowsOnQuit(runtime.restoreMode, in: .standard)
         // 点通知启动或激活时 delegate 要已经在了：在启动完成前设。
@@ -212,14 +215,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// 交给 kelp_app_new 的 argv_json（§3.9）：脚本和命令行工具在 bundle 里的位置。
 enum HostPaths {
-    /// configDir、stateDir 只给测试用：配置和状态文件都落在临时目录，不碰用户的。
-    static func argvJSON(bundle: Bundle, configDir: URL? = nil, stateDir: URL? = nil) -> String {
+    /// 配对身份存在哪里（kelp.h 的 remote_store）：Release 存钥匙串；Debug 是 ad-hoc 签名，每次重编
+    /// 钥匙串都会弹授权框，存 state 目录里的文件。测试不传，Rust 只放内存。
+    static var appRemoteStore: String {
+        #if DEBUG
+            "file"
+        #else
+            "keychain"
+        #endif
+    }
+
+    /// configDir、stateDir 只给测试用：配置和状态文件都落在临时目录，不碰用户的。remoteStore 只有
+    /// app 自己传（appRemoteStore）。
+    static func argvJSON(
+        bundle: Bundle, configDir: URL? = nil, stateDir: URL? = nil, remoteStore: String? = nil
+    ) -> String {
         var paths: [String: Any] = [:]
         paths["resources_dir"] = bundle.resourceURL?.path ?? NSNull()
         paths["cli_path"] = bundle.url(forAuxiliaryExecutable: "kelp-cli")?.path ?? NSNull()
         var argv: [String: Any] = ["paths": paths]
         if let configDir { argv["config_dir"] = configDir.path }
         if let stateDir { argv["state_dir"] = stateDir.path }
+        if let remoteStore { argv["remote_store"] = remoteStore }
         // 只有字符串、null 和字典，不会失败。
         let data = try! JSONSerialization.data(withJSONObject: argv, options: [.sortedKeys])
         return String(decoding: data, as: UTF8.self)

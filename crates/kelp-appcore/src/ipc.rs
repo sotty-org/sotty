@@ -40,6 +40,9 @@ impl Tokens {
 
 /// 校验通过的消息交给谁。在 IPC 连接线程上调用。
 pub trait IpcSink: Send + Sync + 'static {
+    fn remote_share(&self, _command: kelp_ipc::RemoteShare) -> Option<serde_json::Value> {
+        None
+    }
     fn agent_event(&self, event: AgentEvent);
     fn agent_report(&self, report: AgentReport);
     /// 主线程汇总的会话列表；主线程没及时回复时返回 None。`reveal` 为 false（调用方没带有效
@@ -69,6 +72,12 @@ pub fn start_in(
 
 fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<ServerHandle> {
     server.spawn(move |incoming| match incoming.request {
+        Request::RemoteShare { auth, command } => Some(Ok(if tokens.authorized(&auth) {
+            sink.remote_share(command)
+                .unwrap_or_else(|| serde_json::json!({"error":"Kelp did not respond."}))
+        } else {
+            serde_json::json!({"error":"Authentication required."})
+        })),
         Request::AgentEvent(event) => {
             if tokens.authorized(&event.auth) {
                 sink.agent_event(event);

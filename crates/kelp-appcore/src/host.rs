@@ -76,6 +76,10 @@ pub enum AppEffect {
     QuitRelaunch,
     /// 新进程放弃了这次升级交接（kelp.h 的 HANDOFF_ABANDONED）：外壳不建窗口，直接退出。
     HandoffAbandoned,
+    /// 打开 Share to iPhone 面板（kelp.h 的 OPEN_REMOTE_PANEL）。
+    OpenRemotePanel,
+    /// 面板的整窗状态变了（kelp.h 的 REMOTE_STATE）。可能带配对 token，Debug 只给字节数。
+    RemoteState(String),
 }
 
 impl std::fmt::Debug for AppEffect {
@@ -97,6 +101,11 @@ impl std::fmt::Debug for AppEffect {
             Self::Quit => f.write_str("Quit"),
             Self::QuitRelaunch => f.write_str("QuitRelaunch"),
             Self::HandoffAbandoned => f.write_str("HandoffAbandoned"),
+            Self::OpenRemotePanel => f.write_str("OpenRemotePanel"),
+            Self::RemoteState(view) => f
+                .debug_tuple("RemoteState")
+                .field(&format_args!("<{} bytes>", view.len()))
+                .finish(),
         }
     }
 }

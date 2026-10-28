@@ -143,21 +143,36 @@ impl Session {
         after: Option<TabId>,
         cwd: Option<std::path::PathBuf>,
     ) {
+        self.open_tab_placed(win, TabPlace::After(after), cwd);
+    }
+
+    /// 同 [`Session::open_tab_in`]，新 tab 放在 `place`。返回开出来的 tab；窗口在关、没有视图、
+    /// shell 起不来时是 None。
+    pub(super) fn open_tab_placed(
+        &mut self,
+        win: WindowId,
+        place: TabPlace,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Option<TabId> {
         if self.closing(win) {
             debug!("no tab opened: {win:?} is closing");
-            return;
+            return None;
         }
         // 生产代码里窗口都有视图（[`WindowState`]），走到这里是调用方给错了窗口。
         let Some(grid) = self.windows.view(win).map(|w| w.grid.current()) else {
             warn!("no tab opened: {win:?} has no view");
-            return;
+            return None;
         };
         let id = self.tab_ids.alloc();
-        let Some(ws) = self.windows.get_mut(win) else {
-            return;
-        };
+        let ws = self.windows.get_mut(win)?;
         let previous = ws.tabs.active();
-        let source = place_new_tab(&mut ws.tabs, after, id);
+        let source = match place {
+            TabPlace::After(after) => place_new_tab(&mut ws.tabs, after, id),
+            TabPlace::End => {
+                ws.tabs.insert(usize::MAX, id);
+                None
+            }
+        };
         let count = ws.tabs.len();
         let cwd = cwd.or_else(|| {
             let source = source.and_then(|id| self.panes.focused(id));
@@ -185,12 +200,13 @@ impl Session {
                     if emptied {
                         self.window_emptied(win);
                     }
-                    return;
+                    return None;
                 }
             }
         }
         info!("opened {id:?}, {count} tabs");
         self.tab_switched(win, previous);
+        Some(id)
     }
 
     /// 新 pane 的内核：颜色和 `win` 的渲染器当前的主题一致，光标形状用配置的。没有内核后端时 None。
@@ -287,6 +303,7 @@ impl Session {
         }
         match Pane::spawn(core, grid, options, gate, listener) {
             Ok(mut pane) => {
+                self.inherit_instance_control(id, &mut pane);
                 pane.launch_cwd = launch;
                 info!("pane {} started, pid {}", pane.pane_id, pane.child_pid());
                 self.tokens.insert(&pane.pane_id, pane.token());
@@ -911,6 +928,15 @@ impl Session {
             && self.active_tab(win) == Some(tab)
             && self.panes.tree(tab).is_some_and(|tree| shown(tree, pane))
     }
+}
+
+/// 新 tab 放在哪（[`Session::open_tab_placed`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabPlace {
+    /// 插在这个 tab 右边，None 时插在活动 tab 右边（[`place_new_tab`]）。
+    After(Option<TabId>),
+    /// 放在最后（手机的 `new_tab`）。
+    End,
 }
 
 /// 把新 tab `id` 放进 `tabs`，返回取工作目录的来源 tab。`after` 是 tab 右键菜单里被点的 tab

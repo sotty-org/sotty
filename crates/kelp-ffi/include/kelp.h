@@ -14,7 +14,7 @@
  *   kelp_dialog_result、kelp_sheet_ended、kelp_app_command、kelp_window_command、
  *   kelp_app_context_command、kelp_inline_edit_ended、kelp_app_settings_failed、
  *   kelp_app_handoff_launched、kelp_app_handoff_launch_failed、kelp_app_set_installed_version，
- *   以及 kelp_string_free。
+ *   kelp_app_set_network，以及 kelp_string_free。
  * - 句柄：只往队列里发消息的函数传 app（kelp_app_t）和 id，作用在某个窗口上的同步调用才传
  *   window（kelp_window_t）。例外是 kelp_window_command：菜单命令是在窗口还活着时同步发出的，
  *   它只取窗口的 id 放进消息。这样窗口释放以后迟到的回报（sheet 的完成回调等）不会用到已经
@@ -74,6 +74,16 @@
  * 41–43 和 45–47，不认 argv_json 的 handoff 键。已经是真的：QUIT_RELAUNCH（44）、菜单的 restart 键、
  * kelp_app_set_installed_version、KELP_A11Y_ITEM_RESTART。重启现在是普通重启：问过以后退出再打开，
  * shell 不保留。
+ *
+ * ABI 29 加了可配置的快捷键（docs/design/shortcuts-runtime.md）：效果 SHORTCUTS_CHANGED（48），
+ * kelp_window_perform_key_equivalent，菜单 JSON 的 native_edit_commands 键，restart 项可以带快捷键。
+ * 只追加。
+ *
+ * ABI 30 加了共享给 iPhone：远程控制的收回按钮 KELP_A11Y_ITEM_TAKE_CONTROL（6）；扫码配对
+ * （docs/design/remote-qr-pairing.md）的效果 OPEN_REMOTE_PANEL（49）、REMOTE_STATE（50），
+ * KELP_A11Y_ITEM_SHARE（7），kelp_remote_open、kelp_remote_event、kelp_remote_close、
+ * kelp_app_set_network，argv_json 的 remote_store 键，应用菜单多一项 "Share to iPhone…"（菜单 JSON
+ * 的格式不变，app_items 里可以有 separator）。只追加。
  */
 
 #ifndef KELP_H
@@ -87,7 +97,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 29
+#define KELP_ABI_VERSION 30
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -441,6 +451,14 @@ typedef enum {
     /* app：有效快捷键已经切换。无数据；Swift 在当前回调中重新获取 kelp_app_menu_spec，
      * 同步更新菜单快捷键，并刷新已打开的 Settings（refresh 事件）。不得打开新窗口或改变焦点。 */
     KELP_EFFECT_SHORTCUTS_CHANGED = 48,
+    /* app：打开 Share to iPhone 面板，开着时提到前面（应用菜单的 "Share to iPhone…"）。没有数据。
+     * 面板显示出来以后调 kelp_remote_open 取状态。 */
+    KELP_EFFECT_OPEN_REMOTE_PANEL = 49,
+    /* app：面板的状态变了。data.string 是整窗状态（UTF-8 JSON，格式同 kelp_remote_open 的返回），
+     * 只在这次回调期间有效。只在 kelp_remote_open 之后、kelp_remote_close 之前发；一次 tick 里
+     * 的变化合并成一次，和上次给出的状态（kelp_remote_open、kelp_remote_event 的返回也算）一样时不发。
+     * 可能带配对 token：不要写进日志。 */
+    KELP_EFFECT_REMOTE_STATE = 50,
 } kelp_effect_tag_e;
 
 typedef enum {
@@ -761,6 +779,12 @@ uint32_t kelp_abi_version(void);
  *   "state_dir": "…"   侧栏状态读写 <state_dir>/state.toml。
  *       这两项省略时走 XDG 默认路径（~/.config/kelp、~/.local/state/kelp）。进程内测试
  *       指到临时目录，不碰用户的文件。
+ *   "remote_store": "keychain" | "file" | "memory"（ABI 30）
+ *       共享给 iPhone 的配对身份（证书、私钥、token）存在哪里。Release 传 "keychain"（登录钥匙串的
+ *       generic password，service com.hjdmlabs.kelp.remote，account identity），"上次在不在共享、
+ *       用哪个网络"记在 state.toml 的 [remote]；Debug 传 "file"（<state_dir>/remote-debug.json，
+ *       0600，状态目录别人能改时不读不写），记在 state.toml 的 [remote_debug]。省略、null、不认识的
+ *       值是 "memory"：都只放内存，退出就丢，不碰用户的钥匙串和文件（测试用）。
  *   "handoff": {"socket": "…", "nonce": "…", "pid": 123}（ABI 28）
  *       这个进程是升级交接起的（见"升级交接"一节）。Swift 在命令行参数里看到
  *       --kelp-handoff <socket> <nonce> <pid> 时原样填进来。这时 argv_json 带着 nonce：Rust 不把
@@ -1404,7 +1428,9 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
 #define KELP_A11Y_ITEM_NEW_TAB 2        /* 加号 */
 #define KELP_A11Y_ITEM_SIDEBAR_TOGGLE 3 /* 侧栏开关 */
 #define KELP_A11Y_ITEM_GROUP_MENU 4     /* 侧栏节标题那一行的分组按钮 */
+#define KELP_A11Y_ITEM_TAKE_CONTROL 6   /* pane的收回控制按钮（ABI 30） */
 #define KELP_A11Y_ITEM_RESTART 5        /* 角落里的重启按钮（ABI 28） */
+#define KELP_A11Y_ITEM_SHARE 7          /* 角落里的共享图标，按下打开 Share to iPhone 面板（ABI 30） */
 
 /*
  * chrome 上现在的元素。*out 是 UTF-8 的 JSON，Rust 分配，用完调 kelp_string_free：
@@ -1580,6 +1606,69 @@ kelp_string_s kelp_config_event(kelp_app_t app, const char *json);
 /* 设置窗口关了：丢掉状态。之后的 kelp_config_event 返回 {NULL, 0}，再打开先调
  * kelp_config_open。 */
 void kelp_config_close(kelp_app_t app);
+
+/* ---- 共享给 iPhone（ABI 30，docs/design/remote-qr-pairing.md） -------------------------- */
+
+/*
+ * Share to iPhone 面板。窗口和界面是 Swift 的，状态和操作都在 Rust：整窗的状态是一段 JSON，面板上的
+ * 操作编成 JSON 交给 kelp_remote_event。面板一个进程一个，挂在 app 上。关面板不停共享。
+ *
+ * 都在主线程上调，不能在同步回调（clipboard_*）里调，效果回调里可以。返回的字符串是 UTF-8，用完调
+ * kelp_string_free；"没有"是 {NULL, 0}。状态里可能有配对 token 和手机给的设备名：Swift 不打印、
+ * 不写日志。
+ *
+ * 状态 JSON（键都在，值可能是 null）：
+ * {
+ *   "network": null | "lan" | "tailscale" | "custom",
+ *       在用（或者在等）的网络；没在共享时 null。"custom" 是 `kelp remote start` 开的，两段都不选。
+ *   "phase": "off" | "loading" | "waiting" | "listening" | "error",
+ *       off：没在共享。loading：在读配对身份（钥匙串可能在等用户授权）。waiting：要共享，但这个网络
+ *       现在没有地址，连上后自动开始。listening：在监听。error：端口被占、钥匙串读不了、绑不上。
+ *   "message": null | "Tailscale isn't connected.",
+ *   "detail": null | "Connect to Tailscale on this Mac. …",
+ *       sentence-style，原样显示。listening 以外的 phase 显示在二维码的位置；listening 时一般是 null，
+ *       不是 null 时是提醒（例如 "Kelp couldn't save the pairing to the keychain."），显示在二维码
+ *       下面。
+ *   "host": null | "HenrydeMacBook-Pro.local",           Address 那一行
+ *   "address": null | "192.168.1.20",                    Address 下面那行小字（主网卡或 Tailscale 的
+ *                                                        IP）；和 host 一样时 Swift 可以不显示
+ *   "port": null | 9237,
+ *   "available": {"lan": true, "tailscale": false},      两个网络现在有没有地址
+ *   "devices": [{"name": "…", "control": true}],         认证过的手机；control 是拿着控制权
+ *   "can_reset": true,                                   Reset Pairing 能不能点
+ *   "can_stop": true,                                    Stop 能不能点（phase 不是 off）
+ *   "pairing": null | "<紧凑的 Pairing JSON>"
+ *       二维码的内容，原样编码成 QR（字节模式），不要重新序列化。只在 listening、面板开着时有。
+ * }
+ */
+/* 面板显示了（或者再次到前面）：返回整窗状态。之后状态变了发 REMOTE_STATE。不会因为这一下去读
+ * 钥匙串。 */
+kelp_string_s kelp_remote_open(kelp_app_t app);
+/*
+ * 面板上的操作，以 \0 结尾的 JSON，只在调用期间有效：
+ *   {"action": "select", "network": "lan" | "tailscale"}   开始，或者切到这个网络（重绑，身份不变）；
+ *                                                           选的就是现在的网络时重试一次
+ *   {"action": "stop"}                                      停止，下次启动也不再监听
+ *   {"action": "reset"}                                     换新的配对身份（Swift 已经确认过）
+ *   {"action": "refresh"}                                   面板回到前面
+ * 返回新的整窗状态（同 kelp_remote_open），之后的异步变化走 REMOTE_STATE。没有 kelp_remote_open 过、
+ * json 是 NULL、不是 UTF-8 或者认不出来时返回 {NULL, 0}，记 debug（不记原文）。
+ */
+kelp_string_s kelp_remote_event(kelp_app_t app, const char *json);
+/* 面板关了：不再发 REMOTE_STATE。不停共享。 */
+void kelp_remote_close(kelp_app_t app);
+
+/*
+ * 网络环境。启动时在 kelp_app_start 之前调一次：kelp_app_start 先用上排着的最后一份，再按上次的
+ * 网络恢复共享（没调过时按两项都是 null 恢复，局域网的 host 是 IP，之后报来时再换成 .local）。之后
+ * SCDynamicStore 报 IPv4、IPv6、主网卡或主机名变化时调，面板回到前面时也调一次。json 以 \0 结尾，
+ * 只在调用期间有效：
+ *   {"local_host_name": "HenrydeMacBook-Pro" | null, "primary_interface": "en0" | null}
+ * local_host_name 是 SCDynamicStoreCopyLocalHostName（不带 ".local"），primary_interface 是
+ * State:/Network/Global/IPv4 的 PrimaryInterface。地址由 Rust 自己用 getifaddrs 列，300 ms 去抖。
+ * 只往队列里发消息，任何回调里都可以调。json 是 NULL 或解析不了时按两项都是 null 处理。
+ */
+void kelp_app_set_network(kelp_app_t app, const char *json);
 
 /* ---- 升级交接（ABI 28，docs/design/upgrade-handoff.md） ------------------------------- */
 

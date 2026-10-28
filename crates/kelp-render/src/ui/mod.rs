@@ -171,6 +171,8 @@ pub enum Icon {
     Speaker,
     /// 顺时针的圆箭头，缺口在右上，箭头在顶端朝右：重启用新装的版本
     Restart,
+    /// 手机的轮廓：竖着的圆角矩形，靠下一道短横线，不填色：共享给 iPhone
+    Phone,
 }
 
 #[derive(Clone, Debug, PartialEq)]

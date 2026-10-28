@@ -60,6 +60,8 @@ pub struct TerminalInfo {
 /// 文本是 IME commit；粘贴另走 bracketed-paste 编码。输入内容不实现 Debug。
 pub enum Operation<'a> {
     Key(&'a KeyEvent),
+    /// 完整一次按键；网络薄客户端不用维护物理按下状态。
+    Tap(&'a KeyEvent),
     Text(&'a str),
     Paste(&'a str),
     Resize(GridSize),
@@ -71,6 +73,8 @@ pub(crate) struct Host {
     pub connections: HashMap<Connection, String>,
     pub views: HashMap<View, (Connection, PaneId)>,
     pub controlled: HashSet<PaneId>,
+    pub instance: Option<RemoteControl>,
+    pub instance_unowned: bool,
 }
 
 /// 进程内不复用编号，其他 Session/旧连接的句柄不能碰巧指向新对象。
@@ -133,6 +137,10 @@ pub(crate) struct Control {
     pub local: bool,
     pub remote: Option<RemoteControl>,
     pub local_size: GridSize,
+    /// 手机改过这个终端的尺寸：现在控制它的设备的名字（改尺寸的那台，换一台设备接管时换成新的）。
+    /// 本地收回以前一直留着（断开、无人控制时终端仍是手机的尺寸）；没改过的终端跟着桌面的布局变
+    /// 尺寸（[`crate::pane::Pane::resize`]）。
+    pub sized_by: Option<String>,
 }
 
 impl Control {
@@ -142,6 +150,7 @@ impl Control {
             local: true,
             remote: None,
             local_size: size,
+            sized_by: None,
         }
     }
     pub fn owner(&self) -> Owner {

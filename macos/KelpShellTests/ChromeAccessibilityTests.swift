@@ -299,12 +299,30 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(recorder.performed.last, "3 0 0")
     }
 
+    func testTakeControlButtonUsesPaneIDAndRemoteHelp() throws {
+        recorder.chrome = try chrome("""
+            {"orientation":"horizontal","bar":[0,0,800,32],"grid":[0,32,800,568],
+             "items":[{"kind":6,"id":42,"rect":[400,300,180,28],
+             "label":"Take Back Control","help":"Phone is controlling this terminal."}]}
+            """)
+        _ = container.accessibilityChildren()
+        let button = try XCTUnwrap(elements.first)
+        XCTAssertEqual(button.accessibilityRole(), .button)
+        XCTAssertEqual(button.accessibilityLabel(), "Take Back Control")
+        XCTAssertEqual(button.accessibilityHelp(), "Phone is controlling this terminal.")
+        XCTAssertEqual(button.accessibilityActionNames(), [.press])
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertEqual(recorder.performed, ["6 42 0"])
+        XCTAssertEqual(view.chrome.group.rect, CGRect(x: 0, y: 0, width: 800, height: 328))
+        XCTAssertFalse(window.isVisible)
+    }
+
     // MARK: 重启按钮
 
     nonisolated static let installed = "Kelp 1.2 is installed. Restart to use it."
     nonisolated static let newBuild = "A new build of Kelp is installed. Restart to use it."
 
-    /// tab 在上方、1000 pt 宽的窗口：两个 tab、加号、最后是重启按钮；还有一项以后才有的种类 6。
+    /// tab 在上方、1000 pt 宽的窗口：两个 tab、加号、最后是重启按钮；还有一项以后才有的种类 99。
     nonisolated static func withRestart(help: String? = installed) -> String {
         let restart =
             help.map {
@@ -316,7 +334,7 @@ final class ChromeAccessibilityTests: XCTestCase {
                {"kind": 0, "id": 5, "rect": [0, 4, 200, 24], "visible": true},
                {"kind": 0, "id": 6, "rect": [200, 4, 200, 24], "visible": true},
                {"kind": 2, "rect": [930, 4, 28, 24], "label": "New Tab"},
-               {"kind": 6, "rect": [0, 0, 1, 1], "label": "Later"}\(restart)]}
+               {"kind": 99, "rect": [0, 0, 1, 1], "label": "Later"}\(restart)]}
             """
     }
 
@@ -343,7 +361,7 @@ final class ChromeAccessibilityTests: XCTestCase {
         useTabs()
         recorder.chrome = try chrome(Self.withRestart())
         _ = container.accessibilityChildren()
-        XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5], "kind 6 is skipped")
+        XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5], "kind 99 is skipped")
         let restart = try XCTUnwrap(elements.last)
         XCTAssertEqual(restart.accessibilityRole(), .button)
         XCTAssertEqual(restart.accessibilityLabel(), "Restart Kelp")
@@ -355,6 +373,28 @@ final class ChromeAccessibilityTests: XCTestCase {
         restart.accessibilityPerformAction(.showMenu)
         restart.accessibilityPerformAction(ChromeElement.scrollToVisible)
         XCTAssertEqual(recorder.performed, ["5 0 0"])
+    }
+
+    /// 角落里的共享图标（种类 7）也是按钮：label 和 help 照 Rust，按了交给 Rust，不弹菜单。
+    func testTheShareIconIsAButton() throws {
+        useTabs()
+        let help = "Sharing with iPhone. No iPhone is connected."
+        // withRestart() 以 "]}" 结尾：把共享图标接在重启按钮后面。
+        let base = Self.withRestart()
+        XCTAssertTrue(base.hasSuffix("]}"))
+        recorder.chrome = try chrome(
+            String(base.dropLast(2))
+                + #", {"kind": 7, "rect": [966.0, 4.0, 28.0, 24.0], "label": "Share to iPhone", "help": "\#(help)"}]}"#)
+        _ = container.accessibilityChildren()
+        XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5, 7])
+        let share = try XCTUnwrap(elements.last)
+        XCTAssertEqual(share.accessibilityRole(), .button)
+        XCTAssertEqual(share.accessibilityLabel(), "Share to iPhone")
+        XCTAssertEqual(share.accessibilityHelp(), help)
+        XCTAssertEqual(share.accessibilityActionNames(), [.press])
+        XCTAssertTrue(share.accessibilityPerformPress())
+        share.accessibilityPerformAction(.showMenu)
+        XCTAssertEqual(recorder.performed, ["7 0 0"])
     }
 
     /// tab 的 help 只照 TABS_CHANGED 的 detail：没有 detail 的 tab 没有 help，拿不到重启按钮的。
@@ -410,7 +450,8 @@ final class ChromeAccessibilityTests: XCTestCase {
     func testItemKindsMatchKelpH() {
         XCTAssertEqual(
             [KELP_A11Y_ITEM_TAB, KELP_A11Y_ITEM_GROUP, KELP_A11Y_ITEM_NEW_TAB, KELP_A11Y_ITEM_SIDEBAR_TOGGLE,
-             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART], [0, 1, 2, 3, 4, 5])
+             KELP_A11Y_ITEM_GROUP_MENU, KELP_A11Y_ITEM_RESTART, KELP_A11Y_ITEM_TAKE_CONTROL,
+             KELP_A11Y_ITEM_SHARE], [0, 1, 2, 3, 4, 5, 6, 7])
         XCTAssertEqual(
             [KELP_A11Y_PRESS, KELP_A11Y_CLOSE, KELP_A11Y_SHOW_MENU, KELP_A11Y_SCROLL_TO_VISIBLE].map(\.rawValue),
             [0, 1, 2, 3])

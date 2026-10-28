@@ -140,7 +140,7 @@ const MINOR: &[&str] = &[
 const EITHER: &[&str] = &["in", "on", "up", "down", "out", "off", "over"];
 
 /// 以小写字母开头的专名，照原样写。
-const LOWERCASE_NAMES: &[&str] = &["macOS", "iCloud", "iTerm2", "zsh", "bash", "fish"];
+const LOWERCASE_NAMES: &[&str] = &["macOS", "iCloud", "iPhone", "iTerm2", "zsh", "bash", "fish"];
 
 #[test]
 fn title_style_follows_the_hig_rules() {
@@ -156,6 +156,7 @@ fn title_style_follows_the_hig_rules() {
         "Paste",
         "Import from iTerm2",
         "Open in macOS",
+        "Share to iPhone…",
         "Log In",
         "Sign in with Passkey",
         "Built-In Themes",
@@ -178,6 +179,7 @@ fn title_style_follows_the_hig_rules() {
         "Copy With Formatting",
         "Pre-installed Themes",
         "Macos Settings",
+        "Share to Iphone",
         "Up-To-Date",
         "Use the Login Shell (Zsh)",
         // 空格多了，或者最后一个词后面只剩标点，都不能让最后一个词躲过检查

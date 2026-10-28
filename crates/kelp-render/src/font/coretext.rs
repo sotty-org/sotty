@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, bail};
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFIndex, CFNotificationCenter, CFNotificationName,
-    CFNotificationSuspensionBehavior, CFRange, CFRetained, CFString, CFType, CGAffineTransform,
-    CGFloat, CGPoint, CGRect, Type,
+    CFNotificationSuspensionBehavior, CFRange, CFRetained, CFString, CFType, CFURL,
+    CGAffineTransform, CGFloat, CGPoint, CGRect, Type,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGGlyph, CGImageAlphaInfo, CGRectIsNull,
@@ -25,6 +25,7 @@ use objc2_core_graphics::{
 use objc2_core_text::{
     CTFont, CTFontManagerCopyAvailableFontFamilyNames, CTFontOrientation, CTFontSymbolicTraits,
     CTLine, kCTFontAttributeName, kCTFontManagerRegisteredFontsChangedNotification,
+    kCTFontStyleNameKey, kCTFontURLAttribute,
 };
 use unicode_script::{Script, UnicodeScript};
 
@@ -338,6 +339,69 @@ fn load_nerd_fonts(names: &[String], px: CGFloat) -> Vec<[Face; 4]> {
         .take(MAX_NERD_FONTS)
         .map(|f| STYLES.map(|s| Face::styled(&f, s)))
         .collect()
+}
+
+/// 终端渲染会用到的一个字体文件（[`terminal_font_files`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalFontFile {
+    pub path: PathBuf,
+    pub family: String,
+    pub style: String,
+    /// 是主字体的某个样式。
+    pub primary: bool,
+    /// 提供私用区图标（Nerd Font）。
+    pub symbols: bool,
+}
+
+/// 按 `family`（`[font] family`）找出终端渲染实际会用到的字体文件，规则和 [`CoreTextFonts::new`]、
+/// [`CoreTextFonts::nerd_face`] 相同：主字体找不到时是 Menlo，四种样式里真实存在的字重各一个文件；
+/// 主字体自己没有 Nerd 图标时，加上自动探测到的第一个 Nerd Font 的常规字重。文件路径取
+/// `kCTFontURLAttribute`，同一个文件只列一次。要枚举字体、可能经 fontd，不要在主线程调。
+pub fn terminal_font_files(family: &str) -> Vec<TerminalFontFile> {
+    // 字号不影响文件。
+    let px = 12.0;
+    let Some(base) = load_font(family, px).or_else(|| load_font(DEFAULT_FAMILY, px)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<TerminalFontFile> = Vec::new();
+    let mut add = |font: &CTFont, primary: bool, symbols: bool| {
+        let Some(path) = font_path(font) else {
+            return;
+        };
+        if let Some(seen) = out.iter_mut().find(|f| f.path == path) {
+            seen.primary |= primary;
+            seen.symbols |= symbols;
+            return;
+        }
+        let style = unsafe { font.name(kCTFontStyleNameKey) }
+            .map_or_else(|| "Regular".to_owned(), |s| s.to_string());
+        out.push(TerminalFontFile {
+            path,
+            family: unsafe { font.family_name() }.to_string(),
+            style,
+            primary,
+            symbols,
+        });
+    };
+    // Font Awesome 的文件夹图标，每个完整的 Nerd Font 都有。
+    let own_icons = has_glyphs(&base, NERD_PROBE);
+    for style in STYLES {
+        let face = Face::styled(&base, style);
+        add(&face.0.font, true, own_icons && style == Style::REGULAR);
+    }
+    if !own_icons && let Some(nerd) = nerd_families().iter().find_map(|name| load_font(name, px)) {
+        add(&nerd, false, true);
+    }
+    out
+}
+
+/// 判断字体有没有 Nerd 图标时查的码点。
+const NERD_PROBE: &str = "\u{f07b}";
+
+/// 字体文件的路径（`kCTFontURLAttribute`）。内存里注册的字体没有路径。
+fn font_path(font: &CTFont) -> Option<PathBuf> {
+    let url = unsafe { font.attribute(kCTFontURLAttribute) }?;
+    url.downcast::<CFURL>().ok()?.to_file_path()
 }
 
 /// 已安装的 Nerd Font 族名（[`nerd_font_families`] 排好序的），进程里共用一份。每建一次字体后端
@@ -1023,6 +1087,29 @@ fn compute_metrics(font: &CTFont, font_px: f32) -> anyhow::Result<CellMetrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 主字体的文件按 kCTFontURLAttribute 找到；找不到的族名和渲染一样退回 Menlo。Menlo 没有
+    /// Nerd 图标，所以主字体不带 symbols。
+    #[test]
+    fn terminal_font_files_follow_the_renderer() {
+        let menlo = terminal_font_files("Menlo");
+        assert!(!menlo.is_empty());
+        let regular = &menlo[0];
+        assert!(regular.primary && !regular.symbols);
+        assert_eq!(regular.family, "Menlo");
+        assert!(regular.path.is_file(), "{:?}", regular.path);
+        assert!(
+            menlo
+                .iter()
+                .filter(|f| f.primary)
+                .all(|f| f.family == "Menlo")
+        );
+        let mut paths: Vec<_> = menlo.iter().map(|f| &f.path).collect();
+        paths.dedup();
+        assert_eq!(paths.len(), menlo.len(), "one entry per file");
+        let missing = terminal_font_files("No Such Font Family 9f2c");
+        assert_eq!(missing[0], menlo[0]);
+    }
 
     fn fonts(thicken: bool) -> CoreTextFonts {
         let cfg = FontConfig {

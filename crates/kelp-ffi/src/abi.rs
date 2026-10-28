@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 29;
+pub const ABI_VERSION: u32 = 30;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -293,6 +293,8 @@ pub const EFFECT_HANDOFF_WINDOWS: u32 = 45;
 pub const EFFECT_HANDOFF_COMMITTED: u32 = 46;
 pub const EFFECT_HANDOFF_ABANDONED: u32 = 47;
 pub const EFFECT_SHORTCUTS_CHANGED: u32 = 48;
+pub const EFFECT_OPEN_REMOTE_PANEL: u32 = 49;
+pub const EFFECT_REMOTE_STATE: u32 = 50;
 
 pub const HANDOFF_LAUNCH_NOT_FOUND: u8 = 0;
 pub const HANDOFF_LAUNCH_SIGNATURE: u8 = 1;
@@ -362,7 +364,9 @@ pub const A11Y_ITEM_GROUP: u8 = kelp_appcore::session::A11yItem::GROUP;
 pub const A11Y_ITEM_NEW_TAB: u8 = kelp_appcore::session::A11yItem::NEW_TAB;
 pub const A11Y_ITEM_SIDEBAR_TOGGLE: u8 = kelp_appcore::session::A11yItem::SIDEBAR_TOGGLE;
 pub const A11Y_ITEM_GROUP_MENU: u8 = kelp_appcore::session::A11yItem::GROUP_MENU;
+pub const A11Y_ITEM_TAKE_CONTROL: u8 = kelp_appcore::session::A11yItem::TAKE_CONTROL;
 pub const A11Y_ITEM_RESTART: u8 = kelp_appcore::session::A11yItem::RESTART;
+pub const A11Y_ITEM_SHARE: u8 = kelp_appcore::session::A11yItem::SHARE;
 /// `kelp_a11y_action_e`（`A11yAction::from_raw` 认的值）。
 pub const A11Y_PRESS: u8 = 0;
 pub const A11Y_CLOSE: u8 = 1;
@@ -909,6 +913,8 @@ pub(crate) mod tests {
             c("KELP_EFFECT_HANDOFF_COMMITTED", EFFECT_HANDOFF_COMMITTED),
             c("KELP_EFFECT_HANDOFF_ABANDONED", EFFECT_HANDOFF_ABANDONED),
             c("KELP_EFFECT_SHORTCUTS_CHANGED", EFFECT_SHORTCUTS_CHANGED),
+            c("KELP_EFFECT_OPEN_REMOTE_PANEL", EFFECT_OPEN_REMOTE_PANEL),
+            c("KELP_EFFECT_REMOTE_STATE", EFFECT_REMOTE_STATE),
             b("KELP_HANDOFF_LAUNCH_NOT_FOUND", HANDOFF_LAUNCH_NOT_FOUND),
             b("KELP_HANDOFF_LAUNCH_SIGNATURE", HANDOFF_LAUNCH_SIGNATURE),
             b("KELP_HANDOFF_LAUNCH_FAILED", HANDOFF_LAUNCH_FAILED),
@@ -953,6 +959,8 @@ pub(crate) mod tests {
             b("KELP_A11Y_ITEM_SIDEBAR_TOGGLE", A11Y_ITEM_SIDEBAR_TOGGLE),
             b("KELP_A11Y_ITEM_GROUP_MENU", A11Y_ITEM_GROUP_MENU),
             b("KELP_A11Y_ITEM_RESTART", A11Y_ITEM_RESTART),
+            b("KELP_A11Y_ITEM_TAKE_CONTROL", A11Y_ITEM_TAKE_CONTROL),
+            b("KELP_A11Y_ITEM_SHARE", A11Y_ITEM_SHARE),
             b("KELP_A11Y_PRESS", A11Y_PRESS),
             b("KELP_A11Y_CLOSE", A11Y_CLOSE),
             b("KELP_A11Y_SHOW_MENU", A11Y_SHOW_MENU),

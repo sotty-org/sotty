@@ -1465,7 +1465,7 @@ fn close_tabs_below_closes_the_rows_below() {
 /// 读回来的 chrome 层（tab 栏、侧栏）的像素。窗口的 surface 读不回像素，换成同样大小的离屏
 /// 渲染器再画。
 #[cfg(target_os = "macos")]
-fn chrome_pixels(h: &mut Offscreen) -> Vec<u8> {
+pub(super) fn chrome_pixels(h: &mut Offscreen) -> Vec<u8> {
     let w = h.app.windows.view_mut(WIN).unwrap();
     if w.renderer.read_offscreen_of(Layer::Chrome).is_none() {
         let mut off = kelp_render::Renderer::new_offscreen(

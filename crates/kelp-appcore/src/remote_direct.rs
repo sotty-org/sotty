@@ -1,0 +1,184 @@
+//! TLS线程与主线程之间只传有界消息；每个view的内容读取在独立worker完成。
+use crate::main_queue::MainSender;
+use crate::remote::{Connection, Lease, View};
+use crate::remote_publish::Subscription;
+use crate::session::MainMsg;
+use kelp_remote::{Incoming, Responses, ServerHandle, Sink, wire};
+use kelp_term::input::InputReceipt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+
+pub(crate) enum Event {
+    Connected(u64, String, Responses),
+    Request(Incoming),
+    Disconnected(u64),
+}
+pub struct Message {
+    pub(crate) instance: u64,
+    pub(crate) event: Event,
+}
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteDirectMessage")
+    }
+}
+type Cancel = Box<dyn Fn() + Send + Sync>;
+#[derive(Clone, Default)]
+pub(crate) struct Revocations(Arc<Mutex<HashMap<(u64, u64), Cancel>>>);
+impl Revocations {
+    pub fn add(&self, peer: u64, terminal: u64, cancel: Cancel, responses: &Responses) {
+        let mut entries = self.0.lock().unwrap();
+        if responses.is_closed() {
+            cancel();
+        } else {
+            entries.insert((peer, terminal), cancel);
+        }
+    }
+    pub fn disconnected(&self, peer: u64) {
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|(p, _), cancel| {
+            if *p == peer {
+                cancel();
+                false
+            } else {
+                true
+            }
+        });
+    }
+    pub fn retain_terminals(&self, alive: &std::collections::HashSet<u64>) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(_, terminal), _| alive.contains(terminal));
+    }
+    pub fn remove(&self, peer: u64, terminal: u64) {
+        self.0.lock().unwrap().remove(&(peer, terminal));
+    }
+    #[cfg(test)]
+    pub fn contains(&self, peer: u64, terminal: u64) -> bool {
+        self.0.lock().unwrap().contains_key(&(peer, terminal))
+    }
+}
+pub(crate) struct Proxy {
+    pub revocations: Revocations,
+    pub instance: u64,
+    pub sender: MainSender<MainMsg>,
+}
+impl Sink for Proxy {
+    fn connected(&self, peer: u64, device: String, responses: Responses) -> bool {
+        self.sender.send(MainMsg::RemoteDirect(Message {
+            instance: self.instance,
+            event: Event::Connected(peer, device, responses),
+        }))
+    }
+    fn request(&self, incoming: Incoming) -> bool {
+        self.sender.send(MainMsg::RemoteDirect(Message {
+            instance: self.instance,
+            event: Event::Request(incoming),
+        }))
+    }
+    fn disconnected(&self, peer: u64) {
+        self.revocations.disconnected(peer);
+        self.sender.send(MainMsg::RemoteDirect(Message {
+            instance: self.instance,
+            event: Event::Disconnected(peer),
+        }));
+    }
+}
+#[derive(Default)]
+pub(crate) struct Direct {
+    pub revocations: Revocations,
+    pub server: Option<ServerHandle>,
+    pub instance: u64,
+    pub peers: HashMap<u64, Peer>,
+    pub catalog_at: Option<Instant>,
+    pub fonts: crate::remote_fonts::Fonts,
+}
+/// 一次 catalog 的内容（control 另算）；推送时整体比较，变了才发。
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Catalog {
+    pub terminals: Vec<wire::Terminal>,
+    pub tabs: Vec<wire::Tab>,
+    pub fonts: Vec<wire::Font>,
+    pub folders: Vec<wire::Folder>,
+    /// 和 `folders` 一一对应的目录。`new_tab` 只按这里找目录：客户端给的是 key，给不出路径；
+    /// `folders[].path` 是给人看的（非 UTF-8 的路径经过替换）。
+    pub folder_dirs: Vec<std::sync::Arc<std::path::Path>>,
+    /// `folders` 的最后一项是主目录（它的 key 也可能是 `folder:<主目录>`）。
+    pub home: bool,
+}
+pub(crate) struct Peer {
+    pub id: u64,
+    /// 手机给的设备名（hello 的 device）。面板上显示，不进日志。
+    pub device: String,
+    pub connection: Connection,
+    pub responses: Responses,
+    pub views: HashMap<u64, (View, u64, Subscription)>,
+    pub lease: Option<Lease>,
+    pub pending: Vec<(u64, InputReceipt)>,
+    pub catalog_control: Option<wire::HostControl>,
+    pub catalog: Catalog,
+}
+impl Peer {
+    pub fn new(id: u64, device: String, connection: Connection, responses: Responses) -> Self {
+        Self {
+            id,
+            device,
+            connection,
+            responses,
+            views: HashMap::new(),
+            lease: None,
+            pending: Vec::new(),
+            catalog_control: None,
+            catalog: Catalog::default(),
+        }
+    }
+}
+
+/// 本地CLI控制请求，Debug不包含配对结果。响应通道的Value可能有token，不写日志。
+pub struct ShareRequest {
+    pub action: kelp_ipc::RemoteShare,
+    pub reply: mpsc::Sender<serde_json::Value>,
+}
+impl std::fmt::Debug for ShareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteShareRequest")
+    }
+}
+
+pub(crate) fn proxy(
+    instance: u64,
+    sender: MainSender<MainMsg>,
+    revocations: Revocations,
+) -> Arc<dyn Sink> {
+    Arc::new(Proxy {
+        instance,
+        sender,
+        revocations,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_unwatched_panes_releases_their_cancellation_handles() {
+        let registry = Revocations::default();
+        let held = Arc::new(());
+        for id in 1..100 {
+            let capture = held.clone();
+            registry.0.lock().unwrap().insert(
+                (1, id),
+                Box::new(move || {
+                    let _ = &capture;
+                }),
+            );
+        }
+        assert_eq!(Arc::strong_count(&held), 100);
+        registry.retain_terminals(&[1].into_iter().collect());
+        assert_eq!(Arc::strong_count(&held), 2);
+        registry.retain_terminals(&Default::default());
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+}

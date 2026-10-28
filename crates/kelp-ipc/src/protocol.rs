@@ -8,6 +8,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const METHOD_AGENT_EVENT: &str = "agent.event";
 pub const METHOD_AGENT_REPORT: &str = "agent.report";
 pub const METHOD_SESSION_LIST: &str = "session.list";
+pub const METHOD_REMOTE_SHARE: &str = "remote.share";
 
 /// 每条上报都带上，app 用 token 确认消息确实来自这个 pane 里的进程。
 ///
@@ -241,8 +242,26 @@ impl std::fmt::Debug for SessionInfo {
     }
 }
 
+/// 仅本地经过pane token校验的CLI可启停共享，不包含配对秘密。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteShare {
+    Start { bind: String, host: String },
+    Stop,
+}
+
+#[derive(Deserialize)]
+struct ShareParams {
+    auth: Auth,
+    command: RemoteShare,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
+    RemoteShare {
+        auth: Auth,
+        command: RemoteShare,
+    },
     AgentEvent(AgentEvent),
     AgentReport(AgentReport),
     /// 列出 pane。带了任意一个有效 pane 的 `auth`，才在结果里给出标题（标题可能含有
@@ -281,6 +300,13 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
     }
     let version = env.params.get("v").and_then(Value::as_u64);
     let request = match env.method.as_str() {
+        METHOD_REMOTE_SHARE => {
+            let p: ShareParams = params(env.params)?;
+            Request::RemoteShare {
+                auth: p.auth,
+                command: p.command,
+            }
+        }
         METHOD_SESSION_LIST => Request::SessionList {
             auth: serde_json::from_value::<Auth>(env.params.clone()).ok(),
         },

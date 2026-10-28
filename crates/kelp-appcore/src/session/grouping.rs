@@ -41,6 +41,31 @@ impl Session {
         }))
     }
 
+    /// `win` 按文件夹分组时的组，侧栏现在按什么分组都照样算，规则与 [`Session::sidebar_groups`]
+    /// 相同（推导、拖动留下的覆盖、组的顺序）；正按文件夹分组时就是侧栏的组。按文件夹分组不冻结。
+    /// 项目根还没找过的交给后台线程，先用上一次的。
+    pub(super) fn folder_groups(&mut self, win: WindowId) -> Vec<Group> {
+        if self.group_by == GroupBy::Folder {
+            return self.sidebar_groups(win).unwrap_or_default();
+        }
+        let Some(ws) = self.windows.get(win) else {
+            return Vec::new();
+        };
+        let order: Vec<TabId> = ws.tabs.iter().collect();
+        let now = Instant::now();
+        let mut wanted = Vec::new();
+        let mut keys = HashMap::new();
+        for &tab in &order {
+            if let Some(derived) = self.derived(GroupBy::Folder, tab, now, &mut wanted) {
+                keys.insert(tab, self.overrides.resolve(GroupBy::Folder, tab, derived));
+            }
+        }
+        self.find_roots(wanted);
+        groups::arrange(GroupBy::Folder, &order, |tab| {
+            keys.get(&tab).cloned().unwrap_or(GroupKey::Other)
+        })
+    }
+
     /// 取出 `win` 冻结着的组成员（`View::held_groups`），用完放回去。该冻结时还没冻结的，按上一帧
     /// 画出来的组冻结；不该冻结时清掉，返回 None。
     fn hold_groups(&mut self, win: WindowId) -> Option<HashMap<TabId, GroupKey>> {

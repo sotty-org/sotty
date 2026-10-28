@@ -13,7 +13,7 @@ fn grid_sits_below_the_tab_bar() {
         sidebar_width: chrome::DEFAULT_SIDEBAR,
         sidebar_collapsed: false,
         min_grid_width: 0.0,
-        corner_items: 0,
+        corner_items: chrome::CornerItems::NONE,
     });
     assert_eq!((chrome.grid.y, chrome.grid.h), (32.0, 568.0));
     // 2x 屏：tab 栏 32 逻辑像素 = 64 物理像素，再加 6 逻辑像素的留白（没有余量时）。

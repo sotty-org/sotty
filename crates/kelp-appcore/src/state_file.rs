@@ -1,6 +1,7 @@
 //! Kelp 自己写的窗口状态（不是配置）：`$XDG_STATE_HOME/kelp/state.toml`，没设（或者不是绝对
 //! 路径）时 `~/.local/state/kelp/state.toml`。macOS 也一样，和配置走 XDG 的做法一致。现在有
-//! 侧栏的宽度和是否折叠，以及侧栏的分组方式（`[tabs] group_by`）。
+//! 侧栏的宽度和是否折叠，侧栏的分组方式（`[tabs] group_by`），以及共享给 iPhone 时"上次在不在
+//! 共享、用哪个网络"（`[remote]`，Debug 构建是 `[remote_debug]`，见 [`RemotePrefs`]）。
 //!
 //! 配置里的 `[window] sidebar_width` 只是默认值：配置的宽度确实改了才以配置为准，否则用状态
 //! 文件里的。运行中改的由 [`reloaded_sidebar`] 判断，同时覆盖状态文件；关着 Kelp 时改的，靠
@@ -38,6 +39,73 @@ pub struct State {
     pub config_width: Option<f32>,
     /// 侧栏的分组方式。没有这一项（老文件）、值认不出来时是 None，按不分组算。
     pub group_by: Option<GroupBy>,
+    /// `[remote]`：钥匙串存配对的构建（Release）的共享状态。
+    pub remote: Option<RemotePrefs>,
+    /// `[remote_debug]`：文件存配对的构建（Debug）的，和 Release 分开，免得互相恢复。
+    pub remote_debug: Option<RemotePrefs>,
+}
+
+/// 共享给 iPhone 的非机密状态（`docs/design/remote-qr-pairing.md` §6）。在面板上开始、切网络、
+/// Stop 时写，不在退出时写。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemotePrefs {
+    /// 在共享：下次启动自动监听。
+    pub sharing: bool,
+    /// 上次选的网络。认不出来时是 None。
+    pub network: Option<RemoteNetwork>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteNetwork {
+    Lan,
+    Tailscale,
+}
+
+impl RemoteNetwork {
+    pub fn name(self) -> &'static str {
+        match self {
+            RemoteNetwork::Lan => "lan",
+            RemoteNetwork::Tailscale => "tailscale",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "lan" => Some(RemoteNetwork::Lan),
+            "tailscale" => Some(RemoteNetwork::Tailscale),
+            _ => None,
+        }
+    }
+}
+
+/// 共享状态记在哪张表里。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteTable {
+    Remote,
+    RemoteDebug,
+}
+
+impl RemoteTable {
+    fn key(self) -> &'static str {
+        match self {
+            RemoteTable::Remote => "remote",
+            RemoteTable::RemoteDebug => "remote_debug",
+        }
+    }
+
+    pub fn get(self, state: &State) -> Option<RemotePrefs> {
+        match self {
+            RemoteTable::Remote => state.remote,
+            RemoteTable::RemoteDebug => state.remote_debug,
+        }
+    }
+
+    pub fn set(self, state: &mut State, prefs: RemotePrefs) {
+        match self {
+            RemoteTable::Remote => state.remote = Some(prefs),
+            RemoteTable::RemoteDebug => state.remote_debug = Some(prefs),
+        }
+    }
 }
 
 impl State {
@@ -48,6 +116,17 @@ impl State {
             sidebar_collapsed: sidebar.collapsed,
             config_width: Some(config_width),
             group_by: Some(group_by),
+            remote: None,
+            remote_debug: None,
+        }
+    }
+
+    /// 换掉侧栏的那几项（宽度、折叠、配置的宽度、分组），别的表照旧。
+    pub fn with_sidebar(self, sidebar: SidebarState, config_width: f32, group_by: GroupBy) -> Self {
+        State {
+            remote: self.remote,
+            remote_debug: self.remote_debug,
+            ..State::new(sidebar, config_width, group_by)
         }
     }
 }
@@ -72,7 +151,7 @@ fn path_from(
 /// 读 `path`。不存在、不是普通文件、太大、读不了，都当作空的。目录或文件别人能改时也当作空的，
 /// 记一次 warn（[`check_dir`]）。
 pub fn load(path: &Path) -> State {
-    match read(path) {
+    match read_text(path) {
         Ok(Some(text)) => parse(&text),
         Ok(None) => State::default(),
         Err(err) if is_untrusted(&err) => {
@@ -86,7 +165,9 @@ pub fn load(path: &Path) -> State {
     }
 }
 
-fn read(path: &Path) -> io::Result<Option<String>> {
+/// 读 `path` 的文字：不存在时 None。目录或文件别人能改、不是普通文件、超过 64 KiB 时是错误，
+/// 别人能改时 [`is_untrusted`] 为真（warn 由调用方决定记不记）。
+pub(crate) fn read_text(path: &Path) -> io::Result<Option<String>> {
     let not_found = |err: io::Error| match err.kind() {
         io::ErrorKind::NotFound => Ok(None),
         _ => Err(err),
@@ -151,9 +232,25 @@ pub fn parse(text: &str) -> State {
         .and_then(|tabs| tabs.get("group_by"))
         .and_then(toml::Value::as_str)
         .and_then(GroupBy::from_name);
+    let remote = |key: &str| {
+        let t = table.get(key).and_then(toml::Value::as_table)?;
+        Some(RemotePrefs {
+            sharing: t
+                .get("sharing")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+            network: t
+                .get("network")
+                .and_then(toml::Value::as_str)
+                .and_then(RemoteNetwork::from_name),
+        })
+    };
+    let (remote, remote_debug) = (remote("remote"), remote("remote_debug"));
     let Some(sidebar) = table.get("sidebar").and_then(toml::Value::as_table) else {
         return State {
             group_by,
+            remote,
+            remote_debug,
             ..State::default()
         };
     };
@@ -173,6 +270,8 @@ pub fn parse(text: &str) -> State {
             .unwrap_or(false),
         config_width: number("config_width"),
         group_by,
+        remote,
+        remote_debug,
     }
 }
 
@@ -190,6 +289,14 @@ pub fn render(state: &State) -> String {
     if let Some(by) = state.group_by {
         out.push_str(&format!("[tabs]\ngroup_by = \"{}\"\n", by.name()));
     }
+    for table in [RemoteTable::Remote, RemoteTable::RemoteDebug] {
+        if let Some(prefs) = table.get(state) {
+            out.push_str(&format!("[{}]\nsharing = {}\n", table.key(), prefs.sharing));
+            if let Some(network) = prefs.network {
+                out.push_str(&format!("network = \"{}\"\n", network.name()));
+            }
+        }
+    }
     out
 }
 
@@ -200,6 +307,11 @@ pub fn render(state: &State) -> String {
 /// 进程一次），调用方不用再记。先查已经存在的那一段，过了才建缺的目录（不在别人能改的地方建、
 /// 不顺着别人放的链接到别处去建），建完再把整条路径查一遍。
 pub fn save(path: &Path, state: &State) -> io::Result<()> {
+    save_text(path, render(state).as_bytes())
+}
+
+/// 同 [`save`]，写的是给定的字节（文件 0600）。
+pub(crate) fn save_text(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("state file has no parent directory"))?;
@@ -218,7 +330,7 @@ pub fn save(path: &Path, state: &State) -> io::Result<()> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    let result = write_new(&tmp, render(state).as_bytes()).and_then(|()| fs::rename(&tmp, path));
+    let result = write_new(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -542,6 +654,7 @@ mod tests {
                 sidebar_collapsed: true,
                 config_width: Some(220.5),
                 group_by: Some(GroupBy::Status),
+                ..State::default()
             }
         );
         // 配置的宽度原样读回来，启动时才能严格比较
@@ -564,6 +677,44 @@ mod tests {
             parse("[sidebar]\nwidth = 250.5\n").sidebar_width,
             Some(250.5)
         );
+    }
+
+    #[test]
+    fn remote_prefs_round_trip_in_their_own_tables() {
+        let lan = RemotePrefs {
+            sharing: true,
+            network: Some(RemoteNetwork::Lan),
+        };
+        let stopped = RemotePrefs {
+            sharing: false,
+            network: Some(RemoteNetwork::Tailscale),
+        };
+        let mut state = State::new(SidebarState::new(240.0, false), 220.0, GroupBy::None);
+        RemoteTable::Remote.set(&mut state, lan);
+        RemoteTable::RemoteDebug.set(&mut state, stopped);
+        let text = render(&state);
+        assert!(
+            text.ends_with(
+                "[remote]\nsharing = true\nnetwork = \"lan\"\n\
+                 [remote_debug]\nsharing = false\nnetwork = \"tailscale\"\n"
+            ),
+            "{text}"
+        );
+        let back = parse(&text);
+        assert_eq!(back, state);
+        assert_eq!(RemoteTable::Remote.get(&back), Some(lan));
+        assert_eq!(RemoteTable::RemoteDebug.get(&back), Some(stopped));
+        // 侧栏换了，两张表照旧。
+        let moved = back.with_sidebar(SidebarState::new(300.0, true), 220.0, GroupBy::Status);
+        assert_eq!(
+            (moved.remote, moved.remote_debug),
+            (Some(lan), Some(stopped))
+        );
+        assert_eq!(moved.sidebar_width, Some(300.0));
+        // 认不出的网络、类型不对的值。
+        let odd = parse("[remote]\nsharing = \"yes\"\nnetwork = \"wifi\"\n");
+        assert_eq!(odd.remote, Some(RemotePrefs::default()));
+        assert_eq!(parse("[sidebar]\n").remote, None);
     }
 
     #[test]

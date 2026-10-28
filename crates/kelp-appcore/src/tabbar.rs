@@ -242,11 +242,33 @@ pub enum Hit {
     Corner(CornerItem),
 }
 
-/// 角落里的控件（`docs/design/upgrade-handoff.md` §2.5）。
+/// 角落里的控件（`docs/design/upgrade-handoff.md` §2.5、`docs/design/remote-qr-pairing.md` §6）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CornerItem {
     /// 磁盘上装了新的构建，点了重启用它。
     Restart,
+    /// 在共享给 iPhone，点了打开 Share to iPhone 面板。
+    Share,
+}
+
+/// 角落里共享图标的样子（`docs/design/remote-qr-pairing.md` §6）。颜色都是主题里已有的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareLook {
+    /// 在监听（或者正在开始），没有手机连着：和别的按钮一样暗，悬停时是文字色。
+    Idle,
+    /// 有手机连着：强调色。
+    Connected,
+    /// 要共享，但选的网络现在没有地址：tab 上"在等"的颜色。
+    Waiting,
+    /// 出错了，没在共享：tab 上出错的颜色。
+    Error,
+}
+
+/// 角落里各控件的 tooltip（[`tooltip_at`]），没有的是 None。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CornerTips<'a> {
+    pub restart: Option<&'a str>,
+    pub share: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -281,6 +303,8 @@ pub struct TabBarModel {
     pub sliding: bool,
     /// 分组时各组的标题或标签，和 `Layout::headers` 一一对应；不分组时是空的。
     pub groups: Vec<GroupHeader>,
+    /// 角落里的共享图标画成什么样；没在共享时是 None（角落里也没有它）。
+    pub share: Option<ShareLook>,
 }
 
 /// 变着形的 tab（[`TabBarModel::morph`]）。
@@ -359,6 +383,8 @@ pub struct Layout {
     pub corner: Rect,
     /// 角落里的重启按钮；没有或放不下时宽度为 0。
     pub restart: Rect,
+    /// 角落里的共享图标，在最右；没有或放不下时宽度为 0。
+    pub share: Rect,
 }
 
 /// 分组时的一行（[`layout_rows`]）或一项（tab 在上方，[`layout_groups`]）：组标题，或者 tab 列表里的
@@ -412,7 +438,7 @@ pub fn layout_for_rows(
             l.bar = bar;
             l.border = Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0);
             l.corner = chrome.corner;
-            l.restart = corner_button(chrome.corner, false);
+            (l.restart, l.share) = corner_buttons(chrome, false);
             return l;
         }
         (Some(rows), _) => rows,
@@ -445,7 +471,7 @@ pub fn layout_for_rows(
     };
     l.bar = bar;
     l.corner = chrome.corner;
-    l.restart = corner_button(chrome.corner, true);
+    (l.restart, l.share) = corner_buttons(chrome, true);
     let Some(side) = chrome.sidebar else {
         return l;
     };
@@ -513,13 +539,16 @@ fn tabs_bar(chrome: &Chrome) -> Rect {
     }
 }
 
-/// 角落里的按钮，靠右：tab 在上方时离窗口右边 [`BUTTON_INSET_STRIP`]（和 `chrome::layout` 算角落
-/// 宽度时一样），footer 里离侧栏边 [`BUTTON_INSET`]。角落有宽度时总放得下：上方布局放不下时角落
-/// 宽度为 0，footer 比 `chrome::SQUEEZED_SIDEBAR` 窄时也是 0（`chrome::layout`）。没有角落时就是
-/// 角落本身（宽度为 0）。
-fn corner_button(corner: Rect, footer: bool) -> Rect {
+/// 角落里的按钮（重启、共享），排成一行靠右，中间隔 [`BUTTON_GAP`]：共享图标在最右，重启按钮在
+/// 它左边（`chrome::CornerItems`）。tab 在上方时离窗口右边 [`BUTTON_INSET_STRIP`]（和
+/// `chrome::layout` 算角落宽度时一样），footer 里离侧栏边 [`BUTTON_INSET`]。角落有宽度时总放得下：
+/// 上方布局放不下时角落宽度为 0，footer 比 `chrome::SQUEEZED_SIDEBAR` 窄时也是 0
+/// （`chrome::layout`）。没有的按钮、没有角落时就是角落本身（宽度为 0）。
+fn corner_buttons(chrome: &Chrome, footer: bool) -> (Rect, Rect) {
+    let (corner, items) = (chrome.corner, chrome.corner_items);
+    let none = Rect { w: 0.0, ..corner };
     if corner.w <= 0.0 {
-        return corner;
+        return (none, none);
     }
     let bh = BUTTON_H.min(corner.h.max(0.0));
     let y = corner.y + (corner.h - bh) / 2.0;
@@ -528,7 +557,17 @@ fn corner_button(corner: Rect, footer: bool) -> Rect {
     } else {
         BUTTON_INSET_STRIP
     };
-    Rect::new(corner.x + corner.w - inset - BUTTON_W, y, BUTTON_W, bh)
+    let slot = |i: usize| {
+        let x = corner.x + corner.w - inset - BUTTON_W - i as f32 * (BUTTON_W + BUTTON_GAP);
+        Rect::new(x, y, BUTTON_W, bh)
+    };
+    let share = if items.share { slot(0) } else { none };
+    let restart = if items.restart {
+        slot(usize::from(items.share))
+    } else {
+        none
+    };
+    (restart, share)
 }
 
 /// tab 栏画到的范围，chrome 层摆在这里（`Renderer::set_chrome_rect`）：没折叠时是整条 tab 栏或
@@ -880,6 +919,7 @@ fn row_layout(
         indent: 0.0,
         corner: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
         restart: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
+        share: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
     }
 }
 
@@ -957,6 +997,7 @@ pub fn layout_rows(
         indent,
         corner: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
         restart: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
+        share: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
     }
 }
 
@@ -991,6 +1032,9 @@ fn contains(r: Rect, x: f32, y: f32) -> bool {
 pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
     if contains(layout.restart, x, y) {
         return Some(Hit::Corner(CornerItem::Restart));
+    }
+    if contains(layout.share, x, y) {
+        return Some(Hit::Corner(CornerItem::Share));
     }
     if contains(layout.plus, x, y) {
         return Some(Hit::Plus);
@@ -1028,17 +1072,21 @@ pub fn hit(layout: &Layout, x: f32, y: f32) -> Option<Hit> {
 /// 指针（逻辑像素）下面要显示的 tooltip：侧栏开关上是它会做什么（展开时 Hide，折叠时
 /// Show）；tab 右边那一格上是 × 的 [`CLOSE_TAB_TOOLTIP`]（指针在 tab 上时那一格画的是 ×）；
 /// tab 的其余部分是状态的说明，没有状态就没有。`tips[i]` 是第 i 个 tab 的说明
-/// （[`TabStatus::tooltip_with_detail`]）。被加号盖住的部分不算。角落的重启按钮上是 `restart`
-/// （`crate::update::UpdateInfo::tooltip`）。拖 tab、tab 在滑的时候调用方传 None。
+/// （[`TabStatus::tooltip_with_detail`]）。被加号盖住的部分不算。角落的按钮上是 `corner` 里的那
+/// 一句：重启按钮按新版本说（`crate::update::UpdateInfo::tooltip`），共享图标按共享的状态说
+/// （`crate::remote_share::share_tooltip`）。拖 tab、tab 在滑的时候调用方传 None。
 pub fn tooltip_at<'a>(
     layout: &Layout,
     tips: &[Option<&'a str>],
-    restart: Option<&'a str>,
+    corner: CornerTips<'a>,
     pointer: Option<(f32, f32)>,
 ) -> Option<&'a str> {
     let (x, y) = pointer?;
     if contains(layout.restart, x, y) {
-        return restart;
+        return corner.restart;
+    }
+    if contains(layout.share, x, y) {
+        return corner.share;
     }
     if contains(layout.toggle, x, y) {
         return Some(if layout.collapsed {
@@ -1120,6 +1168,18 @@ fn build_chrome(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &
             colors.text_dim
         };
         ui.icon(centered(layout.restart, ICON, ICON), Icon::Restart, color);
+    }
+    if layout.share.w > 0.0 {
+        let hovered = model.hovered == Some(Hit::Corner(CornerItem::Share));
+        header_button(ui, layout.share, hovered, colors);
+        let color = match model.share.unwrap_or(ShareLook::Idle) {
+            ShareLook::Idle if hovered => colors.text,
+            ShareLook::Idle => colors.text_dim,
+            ShareLook::Connected => colors.accent,
+            ShareLook::Waiting => colors.status_blocked,
+            ShareLook::Error => colors.status_error,
+        };
+        ui.icon(centered(layout.share, ICON, ICON), Icon::Phone, color);
     }
     if layout.vertical {
         let toggle_hovered = model.hovered == Some(Hit::SidebarToggle);
@@ -1986,7 +2046,7 @@ fn tab_background(layout: &Layout, t: Rect) -> Rect {
 
 /// 圆角虚线框。kelp-render 没有虚线图元，用现有的拼：直边是一段段短矩形，四个角各画一次
 /// 圆角描边，裁到靠角的一小块，只留中间一段弧当作一段虚线。
-fn dashed_outline(ui: &mut UiList, r: Rect, radius: f32, color: Rgba) {
+pub(crate) fn dashed_outline(ui: &mut UiList, r: Rect, radius: f32, color: Rgba) {
     let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     // 角上留的弧，两端离直边起点各 (1 - CORNER) × radius。
     const CORNER: f32 = 0.7;
@@ -2054,6 +2114,8 @@ fn text_baseline(r: Rect, pt: f32) -> f32 {
 mod tests {
     use kelp_render::ui::Rgba;
 
+    use crate::chrome::CornerItems;
+
     use super::*;
 
     /// macOS 27 的透明标题栏高 32 pt（设计文档 §2.2）。
@@ -2097,6 +2159,7 @@ mod tests {
             drag: vec![bar],
             sidebar: None,
             corner: Rect::new(bar.x + bar.w, bar.y, 0.0, bar.h),
+            corner_items: CornerItems::NONE,
         }
     }
 
@@ -2112,6 +2175,7 @@ mod tests {
             drag: vec![],
             sidebar: None,
             corner: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
+            corner_items: CornerItems::NONE,
         };
         layout_vertical(bar, H, reserve, count, reveal(&chrome, count, active, 0.0))
     }
@@ -2353,38 +2417,51 @@ mod tests {
         let center = |r: Rect| Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
         let t = l.tabs[1];
         assert_eq!(
-            tooltip_at(&l, &tips, None, center(t.title)),
+            tooltip_at(&l, &tips, CornerTips::default(), center(t.title)),
             Some("Working")
         );
         // 标题和那一格之间的缝、tab 左边的内边距也是 tab 的其余部分。
         let mid = t.tab.y + t.tab.h / 2.0;
         assert_eq!(
-            tooltip_at(&l, &tips, None, Some((t.slot.x - 1.0, mid))),
+            tooltip_at(
+                &l,
+                &tips,
+                CornerTips::default(),
+                Some((t.slot.x - 1.0, mid))
+            ),
             Some("Working")
         );
         assert_eq!(
-            tooltip_at(&l, &tips, None, Some((t.tab.x + 1.0, mid))),
+            tooltip_at(&l, &tips, CornerTips::default(), Some((t.tab.x + 1.0, mid))),
             Some("Working")
         );
         assert_eq!(
-            tooltip_at(&l, &tips, None, center(t.slot)),
+            tooltip_at(&l, &tips, CornerTips::default(), center(t.slot)),
             Some(CLOSE_TAB_TOOLTIP)
         );
         assert_eq!(
-            tooltip_at(&l, &tips, None, center(t.status_icon())),
+            tooltip_at(&l, &tips, CornerTips::default(), center(t.status_icon())),
             Some(CLOSE_TAB_TOOLTIP)
         );
         // 没状态的 tab：标题上没有，那一格上照样是 ×。指针不在窗口里：没有。
-        assert_eq!(tooltip_at(&l, &tips, None, center(l.tabs[0].title)), None);
         assert_eq!(
-            tooltip_at(&l, &tips, None, center(l.tabs[0].slot)),
+            tooltip_at(&l, &tips, CornerTips::default(), center(l.tabs[0].title)),
+            None
+        );
+        assert_eq!(
+            tooltip_at(&l, &tips, CornerTips::default(), center(l.tabs[0].slot)),
             Some(CLOSE_TAB_TOOLTIP)
         );
-        assert_eq!(tooltip_at(&l, &tips, None, None), None);
+        assert_eq!(tooltip_at(&l, &tips, CornerTips::default(), None), None);
         // 那个 tab 关掉了：剩下的两个都没有状态，同一个指针位置不再有状态的 tooltip。
         let after_close = layout(2, 900.0, 0);
         assert_eq!(
-            tooltip_at(&after_close, &[None, None], None, center(t.title)),
+            tooltip_at(
+                &after_close,
+                &[None, None],
+                CornerTips::default(),
+                center(t.title)
+            ),
             None
         );
         // tab 很多、切到最后一个，整排左移：按新位置算。
@@ -2393,8 +2470,11 @@ mod tests {
         tips[29] = Some("Done");
         let scrolled = layout(30, 900.0, 29);
         let title = center(scrolled.tabs[29].title);
-        assert_eq!(tooltip_at(&scrolled, &tips, None, title), Some("Done"));
-        assert_eq!(tooltip_at(&many, &tips, None, title), None);
+        assert_eq!(
+            tooltip_at(&scrolled, &tips, CornerTips::default(), title),
+            Some("Done")
+        );
+        assert_eq!(tooltip_at(&many, &tips, CornerTips::default(), title), None);
     }
 
     /// 右边那一格整格都是 ×（指针一到 tab 上那一格就画 ×），四个角上也是；格子外面一点、标题
@@ -2462,7 +2542,12 @@ mod tests {
         let slot = scrolled.tabs[0].slot;
         assert!(slot.x + slot.w < start);
         assert_eq!(
-            tooltip_at(&scrolled, &tips, None, Some((slot.x + 1.0, slot.y + 1.0))),
+            tooltip_at(
+                &scrolled,
+                &tips,
+                CornerTips::default(),
+                Some((slot.x + 1.0, slot.y + 1.0))
+            ),
             None
         );
     }
@@ -2496,7 +2581,7 @@ mod tests {
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
-            corner_items: 0,
+            corner_items: CornerItems::NONE,
         })
     }
 
@@ -2822,6 +2907,7 @@ mod tests {
     #[test]
     fn which_tabs_get_a_separator() {
         let model = TabBarModel {
+            share: None,
             tabs: (0..4)
                 .map(|i| TabItem {
                     title: format!("tab {i}"),
@@ -2890,6 +2976,7 @@ mod tests {
         let side = vertical(Rect::new(0.0, 0.0, 220.0, 640.0), 0.0, 4, 3);
         assert_eq!(lines(&first, &side), [] as [usize; 0], "vertical");
         let dragging = TabBarModel {
+            share: None,
             dragging: Some(3),
             ..first.clone()
         };
@@ -3054,6 +3141,7 @@ mod tests {
             bypass: false,
         };
         let model = |hovered, collapsing_sidebar| TabBarModel {
+            share: None,
             tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
             active: 1,
             hovered,
@@ -3080,7 +3168,7 @@ mod tests {
                 sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
                 sidebar_collapsed: collapsed,
                 min_grid_width: 0.0,
-                corner_items: 0,
+                corner_items: CornerItems::NONE,
             })
         };
         let mut cases = vec![(
@@ -3184,6 +3272,7 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
+            share: None,
             tabs: vec![item("~/src/kelp"), item("claude"), item("build")],
             active: 1,
             hovered: None,
@@ -3290,6 +3379,7 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
+            share: None,
             tabs: vec![
                 // 标题短。活动 tab 没有状态、指针也不在上面：右边那一格空着，不画 ×。
                 TabItem {
@@ -3454,6 +3544,7 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
+            share: None,
             tabs: vec![item("~", None), item("make", Some(TabStatus::Bell))],
             active: 0,
             hovered: None,
@@ -3540,6 +3631,7 @@ mod tests {
         let colors = kelp_render::theme::Theme::dark().ui;
         let mut render = |l: &Layout, active: usize, hidden: Option<usize>| {
             let model = TabBarModel {
+                share: None,
                 tabs: (0..l.tabs.len())
                     .map(|i| TabItem {
                         title: format!("tab {i}"),
@@ -3687,7 +3779,7 @@ mod tests {
             sidebar_width: crate::chrome::MIN_SIDEBAR,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
-            corner_items: 0,
+            corner_items: CornerItems::NONE,
         });
         let rows = [Header(0), Tab(0), Tab(1)];
         let l = layout_for_rows(&c, Some(&rows), &[], 2, 0.0);
@@ -3696,6 +3788,7 @@ mod tests {
         let last = l.tabs[1].tab;
         let floating = Rect::new(last.x, last.y + 2.0 * ROW_HEIGHT, last.w, ROW_HEIGHT);
         let model = TabBarModel {
+            share: None,
             tabs: vec![item.clone(), item.clone()],
             active: 1,
             hovered: None,
@@ -3859,6 +3952,7 @@ mod tests {
             header("a", 5, false, false, None),
         ];
         let model = TabBarModel {
+            share: None,
             tabs: (0..4)
                 .map(|i| TabItem {
                     title: format!("tab {i}"),
@@ -4060,6 +4154,7 @@ mod tests {
             },
         ];
         let model = TabBarModel {
+            share: None,
             tabs: (0..4)
                 .map(|i| TabItem {
                     title: format!("tab {i}"),
@@ -4364,6 +4459,7 @@ mod tests {
         };
         let l = layout(4, w, 0);
         let mut model = TabBarModel {
+            share: None,
             tabs: vec![item("one"), item("two"), item("three"), item("four")],
             active: 0,
             hovered: None,
@@ -4526,6 +4622,7 @@ mod tests {
         let arranged = drag.arrange(&l, Rect::new(0.0, 0.0, w, 400.0), std::time::Instant::now());
         let slot = l.tabs[3].tab;
         let mut model = TabBarModel {
+            share: None,
             tabs: vec![item("one"), item("two"), item("three"), item("four")],
             active: 1,
             hovered: None,
@@ -4661,6 +4758,7 @@ mod tests {
         let mut arranged = l.clone();
         arranged.tabs[1] = tab_rects(shape);
         let mut model = TabBarModel {
+            share: None,
             tabs: vec![item("one"), item("two"), item("three")],
             active: 1,
             hovered: None,
@@ -4859,6 +4957,7 @@ mod tests {
         // 方框），都不是时是 "empty"。
         let mut shown = |hovered: Option<Hit>, dragging: Option<usize>, sliding: bool| {
             let model = TabBarModel {
+                share: None,
                 tabs: vec![item("claude"), item("codex")],
                 active: 0,
                 hovered,
@@ -4963,6 +5062,7 @@ mod tests {
         // 一块矩形里有几种颜色（底色、活动 tab 的底色和它的圆角边）。`first` 是第一个 tab 的标题。
         let mut colors_in = |first: &str, renaming: Option<usize>, r: Rect| {
             let model = TabBarModel {
+                share: None,
                 tabs: vec![item(first), item("claude")],
                 active: 0,
                 // 指针在改名的 tab 上：× 照画。
@@ -5050,6 +5150,7 @@ mod tests {
         )
         .unwrap();
         let model = TabBarModel {
+            share: None,
             tabs: vec![
                 TabItem {
                     title: "shell".into(),
@@ -5172,7 +5273,7 @@ mod tests {
             sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
             sidebar_collapsed: collapsed,
             min_grid_width: 300.0,
-            corner_items: 0,
+            corner_items: CornerItems::NONE,
         })
     }
 
@@ -5276,7 +5377,7 @@ mod tests {
                     assert!(!c.in_drag(cx, cy), "{what}: not in the drag region");
                     assert_eq!(overlap(l.group, LIGHTS), 0.0, "{what}");
                     assert_eq!(
-                        tooltip_at(&l, &[], None, Some((cx, cy))),
+                        tooltip_at(&l, &[], CornerTips::default(), Some((cx, cy))),
                         Some(GROUP_TABS_TOOLTIP),
                         "{what}"
                     );
@@ -5348,7 +5449,7 @@ mod tests {
             let (cx, cy) = (l.group.x + l.group.w / 2.0, l.group.y + l.group.h / 2.0);
             assert_eq!(hit(&l, cx, cy), Some(Hit::GroupMenu), "{what}");
             assert_eq!(
-                tooltip_at(&l, &[], None, Some((cx, cy))),
+                tooltip_at(&l, &[], CornerTips::default(), Some((cx, cy))),
                 Some(GROUP_TABS_TOOLTIP),
                 "{what}"
             );
@@ -5429,15 +5530,18 @@ mod tests {
         let open = layout_for(&side_chrome(TabPlacement::Left, 1000.0, false), 2, 0.0);
         let shut = layout_for(&side_chrome(TabPlacement::Left, 1000.0, true), 2, 0.0);
         assert_eq!(
-            tooltip_at(&open, &[], None, Some(center(open.toggle))),
+            tooltip_at(&open, &[], CornerTips::default(), Some(center(open.toggle))),
             Some(HIDE_SIDEBAR_TOOLTIP)
         );
         assert_eq!(
-            tooltip_at(&shut, &[], None, Some(center(shut.toggle))),
+            tooltip_at(&shut, &[], CornerTips::default(), Some(center(shut.toggle))),
             Some(SHOW_SIDEBAR_TOOLTIP)
         );
-        assert_eq!(tooltip_at(&open, &[], None, Some(center(open.plus))), None);
-        assert_eq!(tooltip_at(&open, &[], None, None), None);
+        assert_eq!(
+            tooltip_at(&open, &[], CornerTips::default(), Some(center(open.plus))),
+            None
+        );
+        assert_eq!(tooltip_at(&open, &[], CornerTips::default(), None), None);
     }
 
     /// 离屏画侧栏的四种状态，逐项看像素：展开时侧栏有底色、分隔线、开关和加号；折叠后侧栏
@@ -5480,6 +5584,7 @@ mod tests {
             bypass: false,
         };
         let model = TabBarModel {
+            share: None,
             tabs: vec![item("~/src/kelp"), item("claude")],
             active: 0,
             hovered: None,
@@ -5533,7 +5638,7 @@ mod tests {
                 sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
                 sidebar_collapsed: collapsed,
                 min_grid_width: 0.0,
-                corner_items: 0,
+                corner_items: CornerItems::NONE,
             })
         };
         for placement in [TabPlacement::Left, TabPlacement::Right] {
@@ -5703,6 +5808,11 @@ mod tests {
 
     /// 角落里有重启按钮的布局（`chrome::layout`，1000×640，红绿灯在 9..69，侧栏 220）。
     fn corner_chrome(placement: TabPlacement, collapsed: bool) -> Chrome {
+        corner_chrome_with(placement, collapsed, CornerItems::RESTART)
+    }
+
+    /// 同 [`corner_chrome`]，角落里是 `items`。
+    fn corner_chrome_with(placement: TabPlacement, collapsed: bool, items: CornerItems) -> Chrome {
         crate::chrome::layout(&crate::chrome::ChromeInput {
             width: 1000.0,
             height: 640.0,
@@ -5713,8 +5823,106 @@ mod tests {
             sidebar_width: 220.0,
             sidebar_collapsed: collapsed,
             min_grid_width: 0.0,
-            corner_items: 1,
+            corner_items: items,
         })
+    }
+
+    /// 共享图标在角落最右，和只有重启按钮时重启按钮的位置一样；两个都在时重启按钮在它左边，隔一个
+    /// [`BUTTON_GAP`]，共享图标不挪。点它是 Corner(Share)，两个按钮之间的空隙什么也不是。侧栏折叠
+    /// 时没有。tab 在上方时 tab 和加号在两个按钮左边结束。
+    #[test]
+    fn the_share_button_sits_rightmost_in_the_corner() {
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            let lone = layout_for(&corner_chrome(placement, false), 3, 0.0).restart;
+            let only = layout_for(
+                &corner_chrome_with(placement, false, CornerItems::SHARE),
+                3,
+                0.0,
+            );
+            assert_eq!(only.share, lone, "{placement:?}");
+            assert_eq!(only.restart.w, 0.0, "{placement:?}");
+            let c = corner_chrome_with(placement, false, CornerItems::BOTH);
+            let both = layout_for(&c, 40, f32::MAX);
+            assert_eq!(both.share, lone, "{placement:?}");
+            assert_eq!(
+                both.restart,
+                Rect {
+                    x: lone.x - BUTTON_GAP - BUTTON_W,
+                    ..lone
+                },
+                "{placement:?}"
+            );
+            let (x, y) = center(both.share);
+            assert_eq!(hit(&both, x, y), Some(Hit::Corner(CornerItem::Share)));
+            let (rx, ry) = center(both.restart);
+            assert_eq!(hit(&both, rx, ry), Some(Hit::Corner(CornerItem::Restart)));
+            let between = both.restart.x + both.restart.w + BUTTON_GAP / 2.0;
+            assert_eq!(hit(&both, between, y), None, "{placement:?}");
+            if placement == TabPlacement::Top {
+                assert!(c.corner.x <= both.restart.x, "{c:?}");
+                for r in [both.area, both.plus, both.tabs[39].tab] {
+                    assert!(r.x + r.w <= c.corner.x, "{r:?}");
+                }
+            } else {
+                let shut = corner_chrome_with(placement, true, CornerItems::BOTH);
+                let l = layout_for(&shut, 3, 0.0);
+                assert_eq!((l.share.w, l.restart.w), (0.0, 0.0), "{placement:?}");
+            }
+        }
+    }
+
+    /// 共享图标上是调用方给的那句（按共享的状态算的），重启按钮上还是重启的那句，按钮以外没有。
+    #[test]
+    fn the_share_button_has_its_tooltip() {
+        for placement in [TabPlacement::Top, TabPlacement::Left] {
+            let l = layout_for(
+                &corner_chrome_with(placement, false, CornerItems::BOTH),
+                2,
+                0.0,
+            );
+            let tips = [None, None];
+            let corner = CornerTips {
+                restart: Some("restart"),
+                share: Some("share"),
+            };
+            let at = |r: Rect| Some(center(r));
+            assert_eq!(tooltip_at(&l, &tips, corner, at(l.share)), Some("share"));
+            assert_eq!(
+                tooltip_at(&l, &tips, corner, at(l.restart)),
+                Some("restart")
+            );
+            let none = CornerTips::default();
+            assert_eq!(tooltip_at(&l, &tips, none, at(l.share)), None);
+            let beside = Some((l.share.x - 1.0, center(l.share).1));
+            assert_eq!(tooltip_at(&l, &tips, corner, beside), None);
+        }
+    }
+
+    /// 两个按钮都在时，侧栏再窄也都在侧栏里，不叠在一起。
+    #[test]
+    fn both_corner_buttons_stay_inside_a_tiny_sidebar() {
+        for placement in [TabPlacement::Left, TabPlacement::Right] {
+            for width in [20.0, 60.0, 95.5, 96.0, 120.0, 400.0] {
+                let c = crate::chrome::layout(&crate::chrome::ChromeInput {
+                    width,
+                    min_grid_width: 300.0,
+                    corner_items: CornerItems::BOTH,
+                    ..corner_input(placement)
+                });
+                let l = layout_for(&c, 2, 0.0);
+                let s = c.tab_strip;
+                let what = format!(
+                    "{placement:?} {width}: {:?} {:?} in {s:?}",
+                    l.restart, l.share
+                );
+                assert_eq!(l.restart.w > 0.0, l.share.w > 0.0, "{what}");
+                if l.share.w > 0.0 {
+                    assert!(l.restart.x >= s.x, "{what}");
+                    assert!(l.share.x + l.share.w <= s.x + s.w, "{what}");
+                    assert!(l.restart.x + l.restart.w < l.share.x, "{what}");
+                }
+            }
+        }
     }
 
     /// tab 在上方：tab、加号和露出区在角落左边结束，tab 多到要平移、平移到底也一样；底色和底边的
@@ -5759,7 +5967,7 @@ mod tests {
         let c = crate::chrome::layout(&crate::chrome::ChromeInput {
             width: 77.0 + 38.0 + 20.0,
             ..crate::chrome::ChromeInput {
-                corner_items: 1,
+                corner_items: CornerItems::RESTART,
                 ..corner_input(TabPlacement::Top)
             }
         });
@@ -5780,7 +5988,7 @@ mod tests {
             sidebar_width: 220.0,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
-            corner_items: 1,
+            corner_items: CornerItems::RESTART,
         }
     }
 
@@ -5847,11 +6055,15 @@ mod tests {
         for placement in [TabPlacement::Top, TabPlacement::Left] {
             let l = layout_for(&corner_chrome(placement, false), 2, 0.0);
             let tips = [None, None];
+            let restart = CornerTips {
+                restart: Some("restart"),
+                share: None,
+            };
             let at = Some(center(l.restart));
-            assert_eq!(tooltip_at(&l, &tips, Some("restart"), at), Some("restart"));
-            assert_eq!(tooltip_at(&l, &tips, None, at), None);
+            assert_eq!(tooltip_at(&l, &tips, restart, at), Some("restart"));
+            assert_eq!(tooltip_at(&l, &tips, CornerTips::default(), at), None);
             let beside = Some((l.restart.x - 3.0, center(l.restart).1));
-            assert_eq!(tooltip_at(&l, &tips, Some("restart"), beside), None);
+            assert_eq!(tooltip_at(&l, &tips, restart, beside), None);
         }
     }
 
@@ -5920,6 +6132,7 @@ mod tests {
             bypass: false,
         };
         let model = |hovered| TabBarModel {
+            share: None,
             tabs: vec![item("~"), item("make")],
             active: 0,
             hovered,
@@ -6006,6 +6219,161 @@ mod tests {
         for placement in [TabPlacement::Left, TabPlacement::Right] {
             let l = layout_for(&corner_chrome(placement, true), 2, 0.0);
             assert_eq!(l.restart.w, 0.0);
+        }
+    }
+
+    /// 画出来的共享图标：没有手机连着时和重启按钮一样暗（悬停时是文字色加悬停底色），有手机连着时
+    /// 是强调色，等网络时是"在等"的颜色，出错时是出错的颜色；每种样子里只有它自己的颜色。
+    /// `KELP_SHARE_PREVIEW=<目录>` 时把每种样子的侧栏底部存成 PNG。
+    #[test]
+    fn the_share_button_is_drawn_in_each_look() {
+        crate::test_util::with_deadline(
+            "the_share_button_is_drawn_in_each_look_body",
+            crate::test_util::GPU_DEADLINE,
+            the_share_button_is_drawn_in_each_look_body,
+        );
+    }
+
+    fn the_share_button_is_drawn_in_each_look_body() {
+        use std::sync::Arc;
+
+        use kelp_render::{FrameOutcome, GpuContext, Renderer};
+
+        let scale = 2.0;
+        let (w, h) = (1000.0_f32, 640.0_f32);
+        let mut renderer = Renderer::new_offscreen(
+            GpuContext::new().unwrap(),
+            ((w * scale) as u32, (h * scale) as u32),
+            f64::from(scale),
+            crate::setup::render_config(&crate::config::Config::default()),
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        let colors = kelp_render::theme::Theme::dark().ui;
+        let item = |title: &str| TabItem {
+            title: title.into(),
+            status: None,
+            exited: false,
+            bypass: false,
+        };
+        let model = |hovered, share| TabBarModel {
+            share: Some(share),
+            tabs: vec![item("~"), item("make")],
+            active: 0,
+            hovered,
+            dragging: None,
+            morph: None,
+            drop_slot: None,
+            faded: None,
+            hidden: None,
+            floating: None,
+            resizing_sidebar: false,
+            renaming: None,
+            collapsing_sidebar: false,
+            sliding: false,
+            groups: Vec::new(),
+        };
+        let mut draw = |l: &Layout, hovered, share| {
+            let mut ui = UiList::new(renderer.text_measurer());
+            build(&mut ui, &model(hovered, share), l, &colors);
+            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
+            for _ in 0..200 {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut ui);
+                outcome = frame.present();
+                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
+            renderer.read_offscreen().unwrap()
+        };
+        let count = |(pw, _, px): &(u32, u32, Vec<u8>), r: Rect, c: Rgba| {
+            let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
+            let (rw, rh) = ((r.w * scale) as u32, (r.h * scale) as u32);
+            (0..rh)
+                .flat_map(|dy| (0..rw).map(move |dx| (dx, dy)))
+                .filter(|&(dx, dy)| {
+                    let i = (((y0 + dy) * pw + x0 + dx) * 4) as usize;
+                    Rgba::rgb(px[i], px[i + 1], px[i + 2]) == c
+                })
+                .count()
+        };
+        let preview = std::env::var_os("KELP_SHARE_PREVIEW").map(std::path::PathBuf::from);
+        let save = |name: &str, (pw, _, px): &(u32, u32, Vec<u8>), r: Rect| {
+            let Some(dir) = &preview else {
+                return;
+            };
+            let (x0, y0) = ((r.x * scale) as usize, (r.y * scale) as usize);
+            let (rw, rh) = ((r.w * scale) as usize, (r.h * scale) as usize);
+            let mut crop = Vec::with_capacity(rw * rh * 4);
+            for y in y0..y0 + rh {
+                let i = (y * *pw as usize + x0) * 4;
+                crop.extend_from_slice(&px[i..i + rw * 4]);
+            }
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join(name);
+            let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            let mut enc = png::Encoder::new(file, rw as u32, rh as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&crop).unwrap();
+            eprintln!("preview: {}", path.display());
+        };
+        let looks = [
+            (ShareLook::Idle, colors.text_dim, "idle"),
+            (ShareLook::Connected, colors.accent, "connected"),
+            (ShareLook::Waiting, colors.status_blocked, "waiting"),
+            (ShareLook::Error, colors.status_error, "error"),
+        ];
+        let hover = Some(Hit::Corner(CornerItem::Share));
+        for placement in [TabPlacement::Top, TabPlacement::Left] {
+            let l = layout_for(
+                &corner_chrome_with(placement, false, CornerItems::BOTH),
+                2,
+                0.0,
+            );
+            let icon = centered(l.share, ICON, ICON);
+            for (look, color, name) in looks {
+                let what = format!("{placement:?} {look:?}");
+                let plain = draw(&l, None, look);
+                assert!(count(&plain, icon, color) > 20, "{what}: no icon");
+                for (_, other, _) in looks.iter().filter(|(o, _, _)| *o != look) {
+                    assert_eq!(count(&plain, icon, *other), 0, "{what}");
+                }
+                assert_eq!(count(&plain, icon, colors.text), 0, "{what}");
+                assert_eq!(count(&plain, l.share, colors.tab_hover_bg), 0, "{what}");
+                // 重启按钮照旧是暗的文字色。
+                let restart = centered(l.restart, ICON, ICON);
+                assert!(count(&plain, restart, colors.text_dim) > 20, "{what}");
+                if placement == TabPlacement::Left {
+                    save(&format!("share-{name}.png"), &plain, l.corner);
+                }
+            }
+            let lit = draw(&l, hover, ShareLook::Idle);
+            assert!(
+                count(&lit, icon, colors.text) > 20,
+                "{placement:?}: hovered"
+            );
+            assert!(
+                count(&lit, l.share, colors.tab_hover_bg) > 100,
+                "{placement:?}"
+            );
+            assert_eq!(
+                count(&lit, l.restart, colors.tab_hover_bg),
+                0,
+                "{placement:?}"
+            );
+            if placement == TabPlacement::Left {
+                save("share-idle-hovered.png", &lit, l.corner);
+            }
+            let lit = draw(&l, hover, ShareLook::Connected);
+            assert!(count(&lit, icon, colors.accent) > 20, "{placement:?}");
+            assert!(
+                count(&lit, l.share, colors.tab_hover_bg) > 100,
+                "{placement:?}"
+            );
         }
     }
 

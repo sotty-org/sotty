@@ -1169,6 +1169,71 @@ pub unsafe extern "C" fn kelp_config_close(app: *mut App) {
 
 /// # Safety
 ///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_remote_open(app: *mut App) -> KelpString {
+    entry("kelp_remote_open", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        match unsafe { app_ref(app, "kelp_remote_open") } {
+            Some(a) => a
+                .remote_open()
+                .map_or(KelpString::NULL, |view| strings::give(view.into_bytes())),
+            None => KelpString::NULL,
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]；`json` 是 NULL，或者以 \0 结尾、调用期间有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_remote_event(app: *mut App, json: *const c_char) -> KelpString {
+    entry("kelp_remote_event", KelpString::NULL, || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_remote_event") }) else {
+            return KelpString::NULL;
+        };
+        // SAFETY: 调用方保证。
+        let Some(json) = (unsafe { c_text(json, "kelp_remote_event") }) else {
+            debug!("kelp_remote_event: NULL or non-UTF-8 event; ignored");
+            return KelpString::NULL;
+        };
+        a.remote_event(json)
+            .map_or(KelpString::NULL, |view| strings::give(view.into_bytes()))
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_remote_close(app: *mut App) {
+    entry("kelp_remote_close", (), || {
+        // SAFETY: 调用方保证。
+        if let Some(a) = unsafe { app_ref(app, "kelp_remote_close") } {
+            a.remote_close();
+        }
+    })
+}
+
+/// # Safety
+///
+/// 同 [`kelp_app_free`]；`json` 是 NULL，或者以 \0 结尾、调用期间有效。只发消息，可以在任何回调里调。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kelp_app_set_network(app: *mut App, json: *const c_char) {
+    entry("kelp_app_set_network", (), || {
+        // SAFETY: 调用方保证。
+        let Some(a) = (unsafe { app_ref(app, "kelp_app_set_network") }) else {
+            return;
+        };
+        // SAFETY: 调用方保证。
+        let json = unsafe { c_text(json, "kelp_app_set_network") };
+        a.set_network(json);
+    })
+}
+
+/// # Safety
+///
 /// 同 [`kelp_app_free`]。可以在任何回调里调。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kelp_app_command(
@@ -1847,6 +1912,10 @@ mod tests {
             kelp_config_open: fn(*mut App) -> KelpString;
             kelp_config_event: fn(*mut App, *const c_char) -> KelpString;
             kelp_config_close: fn(*mut App) -> ();
+            kelp_remote_open: fn(*mut App) -> KelpString;
+            kelp_remote_event: fn(*mut App, *const c_char) -> KelpString;
+            kelp_remote_close: fn(*mut App) -> ();
+            kelp_app_set_network: fn(*mut App, *const c_char) -> ();
             kelp_app_handoff_launched: fn(*mut App, i32) -> ();
             kelp_app_handoff_launch_failed: fn(*mut App, u8) -> ();
             kelp_app_handoff_send: fn(*mut App, *const KelpHandoffWindow, usize) -> ();

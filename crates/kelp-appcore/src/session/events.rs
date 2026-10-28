@@ -115,6 +115,11 @@ impl Session {
     /// 后台线程和原生回调经 [`MainSender`] 发来的一条消息。
     pub(super) fn main_message(&mut self, event: MainMsg) {
         match event {
+            MainMsg::RemoteDirect(message) => self.direct_message(message),
+            MainMsg::RemoteShare(request) => self.direct_share(request),
+            MainMsg::RemoteNetwork(env) => self.share_network(env),
+            MainMsg::RemoteIdentity(generation, result) => self.share_loaded(generation, result),
+            MainMsg::RemoteSaved(seq, ok) => self.share_saved(seq, ok),
             MainMsg::Wakeup(id) => {
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
                 self.maybe_probe(id);
@@ -257,6 +262,8 @@ impl Session {
         }
         if focused {
             self.key_window = Some(win);
+            self.key_order.retain(|&w| w != win);
+            self.key_order.insert(0, win);
         } else if self.key_window == Some(win) {
             self.key_window = None;
         }
@@ -365,6 +372,7 @@ impl Session {
         if let Some(ws) = self.windows.get_mut(win) {
             ws.pointer = None;
         }
+        self.remote_hover(win, None);
         self.set_hover(win, None);
         self.update_handle(win, None);
         self.update_grip_cursor(win);
@@ -546,6 +554,8 @@ impl Session {
     /// 醒来的时间（None 是只等事件）。
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.remote_tick(now);
+        self.direct_tick(now);
+        self.share_tick(now);
         #[cfg(feature = "frame-stats")]
         {
             self.stats.tick();
@@ -567,6 +577,7 @@ impl Session {
         }
         self.apply_font_size();
         for &win in &wins {
+            self.sync_control_bar(win);
             self.relayout_if_changed(win);
             self.sync_tab_scroll(win);
             self.update_tooltip(win);

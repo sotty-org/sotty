@@ -1,0 +1,439 @@
+//! v2 JSON 值类型；帧边界和大小限制由传输层执行。输入不实现 Debug。
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: u32 = 2;
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Hello {
+        id: u64,
+        version: u32,
+        token: String,
+        device: String,
+    },
+    Catalog {
+        id: u64,
+    },
+    Watch {
+        id: u64,
+        terminal: u64,
+        rows: u16,
+    },
+    Unwatch {
+        id: u64,
+        view: u64,
+    },
+    Acquire {
+        id: u64,
+    },
+    Renew {
+        id: u64,
+        lease: u64,
+    },
+    Release {
+        id: u64,
+        lease: u64,
+    },
+    Input {
+        id: u64,
+        terminal: u64,
+        lease: u64,
+        seq: u64,
+        input: Input,
+    },
+    Resize {
+        id: u64,
+        terminal: u64,
+        lease: u64,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+    },
+    /// 下载 catalog 列出的字体文件的一块；不需要控制权。
+    Font {
+        id: u64,
+        font: String,
+        offset: u64,
+    },
+    /// 在 catalog 列出的文件夹里新建 tab；`window` 为 null 时用最前面的终端窗口。需要控制权。
+    NewTab {
+        id: u64,
+        lease: u64,
+        folder: String,
+        window: Option<u64>,
+    },
+    /// 关一个 tab，Mac 上不再确认。需要控制权。
+    CloseTab {
+        id: u64,
+        lease: u64,
+        tab: u64,
+    },
+}
+impl Request {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Hello { id, .. }
+            | Self::Catalog { id }
+            | Self::Watch { id, .. }
+            | Self::Unwatch { id, .. }
+            | Self::Acquire { id, .. }
+            | Self::Renew { id, .. }
+            | Self::Release { id, .. }
+            | Self::Input { id, .. }
+            | Self::Resize { id, .. }
+            | Self::Font { id, .. }
+            | Self::NewTab { id, .. }
+            | Self::CloseTab { id, .. } => *id,
+        }
+    }
+    /// 新建、关闭 tab：每个连接共用一份在途和速率额度。
+    pub fn is_tab_op(&self) -> bool {
+        matches!(self, Self::NewTab { .. } | Self::CloseTab { .. })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Input {
+    Text { text: String },
+    Paste { text: String },
+    Key { key: String, mods: u8 },
+    Focus { focused: bool },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Welcome {
+        id: u64,
+        version: u32,
+        host_epoch: String,
+    },
+    Catalog {
+        id: u64,
+        terminals: Vec<Terminal>,
+        control: HostControl,
+        /// 旧 Host 不发；缺省为空，客户端按 `terminals[].tab` 自行分组。
+        #[serde(default)]
+        tabs: Vec<Tab>,
+        #[serde(default)]
+        fonts: Vec<Font>,
+        /// 旧 Host 不发；缺省为空，客户端据此不显示新建入口。
+        #[serde(default)]
+        folders: Vec<Folder>,
+    },
+    Watching {
+        id: u64,
+        view: u64,
+    },
+    Control {
+        id: u64,
+        lease: u64,
+    },
+    Ack {
+        id: u64,
+        status: AckStatus,
+        #[serde(default)]
+        written: usize,
+    },
+    Error {
+        id: Option<u64>,
+        code: String,
+        message: String,
+    },
+    State(State),
+    /// `data` 是 base64 的原始字节，最多 [`crate::font::CHUNK`]；`offset + 解码长度 == total` 即结束。
+    FontChunk {
+        id: u64,
+        font: String,
+        offset: u64,
+        total: u64,
+        data: String,
+    },
+    /// `new_tab` 成功：新 tab 和它唯一的 pane。
+    TabOpened {
+        id: u64,
+        tab: u64,
+        terminal: u64,
+    },
+    /// `close_tab` 成功。
+    TabClosed {
+        id: u64,
+        tab: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckStatus {
+    Ok,
+    Accepted,
+    Written,
+    Canceled,
+    Partial,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostControl {
+    pub owner: Owner,
+    pub device: Option<String>,
+    pub connected: bool,
+    pub mine: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Terminal {
+    pub terminal: u64,
+    pub tab: u64,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub owner: Owner,
+    pub device: Option<String>,
+    pub connected: bool,
+    pub exited: bool,
+    /// 在所属 tab 布局里的归一化矩形 `[x, y, w, h]`，0–1，4 位小数。
+    #[serde(default = "whole")]
+    pub rect: [f64; 4],
+    /// pane 自己的状态，不含 `bell`。
+    #[serde(default)]
+    pub status: Option<Status>,
+}
+fn whole() -> [f64; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+
+/// tab 和 pane 的 agent 状态，规则与 Mac tab 条相同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Working,
+    Blocked,
+    Done,
+    DoneSeen,
+    Error,
+    Bell,
+}
+
+/// Mac 上一个终端窗口里的一个 tab。标题和组名可能带路径，不实现 Debug。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tab {
+    pub tab: u64,
+    pub window: u64,
+    /// 0 为最前。
+    pub window_index: u32,
+    pub index: u32,
+    pub active: bool,
+    pub title: String,
+    pub group: Option<Group>,
+    pub focused: Option<u64>,
+    pub status: Option<Status>,
+    pub bypass: bool,
+}
+
+/// 侧栏分组；key 不透明，只用来把同组的 tab 放在一起。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub key: String,
+    pub title: String,
+}
+
+/// 可以在里面新建 tab 的文件夹。路径和标题可能暴露目录结构，Debug 只给字节数。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// 不透明；文件夹分组的 key 与 `tabs[].group.key` 相同，Home 是 `"home"`。
+    pub key: String,
+    pub title: String,
+    /// 只用于显示，客户端不能拿它指定目录。
+    pub path: String,
+}
+impl std::fmt::Debug for Folder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Folder")
+            .field("key_bytes", &self.key.len())
+            .field("title_bytes", &self.title.len())
+            .field("path_bytes", &self.path.len())
+            .finish()
+    }
+}
+
+/// 终端渲染在用、可以下载的字体文件。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Font {
+    /// 文件内容的 SHA-256，小写十六进制；也是下载 ID。
+    pub font: String,
+    pub family: String,
+    pub style: String,
+    pub roles: Vec<FontRole>,
+    pub bytes: u64,
+    pub format: FontFormat,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontRole {
+    Primary,
+    Symbols,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFormat {
+    Ttf,
+    Otf,
+    Ttc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    Local,
+    Remote,
+    Unowned,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub view: u64,
+    pub revision: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: Cursor,
+    pub lines: Vec<Vec<Glyph>>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+    pub visible: bool,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Glyph {
+    pub col: u16,
+    pub text: String,
+    pub width: u8,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn state_is_flat_and_requests_reject_unknown_fields() {
+        let state = State {
+            view: 2,
+            revision: 3,
+            cols: 2,
+            rows: 1,
+            foreground: 0xffffff,
+            background: 0,
+            cursor: Cursor {
+                row: 0,
+                col: 0,
+                visible: true,
+            },
+            lines: vec![vec![]],
+        };
+        let value = serde_json::to_value(Response::State(state)).unwrap();
+        assert_eq!(value["type"], "state");
+        assert_eq!(value["view"], 2);
+        assert!(
+            serde_json::from_str::<Request>(r#"{"type":"catalog","id":1,"token":"bad"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn v2_extension_fields_are_optional_and_font_messages_are_snake_case() {
+        let old = r#"{"type":"catalog","id":1,"control":{"owner":"unowned","device":null,"connected":false,"mine":false},
+            "terminals":[{"terminal":1,"tab":2,"title":"t","cwd":null,"cols":80,"rows":24,"owner":"local","device":null,"connected":true,"exited":false}]}"#;
+        match serde_json::from_str::<Response>(old).unwrap() {
+            Response::Catalog {
+                terminals,
+                tabs,
+                fonts,
+                ..
+            } => {
+                assert!(tabs.is_empty() && fonts.is_empty());
+                assert_eq!(terminals[0].rect, [0.0, 0.0, 1.0, 1.0]);
+                assert_eq!(terminals[0].status, None);
+            }
+            _ => panic!("catalog"),
+        }
+        let request: Request =
+            serde_json::from_str(r#"{"type":"font","id":3,"font":"ab","offset":65536}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::Font {
+                id: 3,
+                offset: 65536,
+                ..
+            }
+        ));
+        let chunk = Response::FontChunk {
+            id: 3,
+            font: "ab".into(),
+            offset: 0,
+            total: 1,
+            data: "AA==".into(),
+        };
+        assert_eq!(serde_json::to_value(chunk).unwrap()["type"], "font_chunk");
+        assert_eq!(serde_json::to_value(Status::DoneSeen).unwrap(), "done_seen");
+    }
+
+    #[test]
+    fn tab_requests_and_folders_use_the_documented_names() {
+        let open: Request = serde_json::from_str(
+            r#"{"type":"new_tab","id":5,"lease":9,"folder":"home","window":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &open,
+            Request::NewTab { id: 5, lease: 9, folder, window: None } if folder == "home"
+        ));
+        assert!(open.is_tab_op());
+        let close: Request =
+            serde_json::from_str(r#"{"type":"close_tab","id":6,"lease":9,"tab":3}"#).unwrap();
+        assert!(matches!(close, Request::CloseTab { id: 6, tab: 3, .. }));
+        assert!(
+            serde_json::from_str::<Request>(
+                r#"{"type":"close_tab","id":6,"lease":9,"tab":3,"path":"/"}"#
+            )
+            .is_err(),
+            "unknown fields are refused"
+        );
+        let opened = serde_json::to_value(Response::TabOpened {
+            id: 5,
+            tab: 2,
+            terminal: 4,
+        })
+        .unwrap();
+        assert_eq!(
+            opened,
+            serde_json::json!({"type":"tab_opened","id":5,"tab":2,"terminal":4})
+        );
+        let closed = serde_json::to_value(Response::TabClosed { id: 6, tab: 3 }).unwrap();
+        assert_eq!(
+            closed,
+            serde_json::json!({"type":"tab_closed","id":6,"tab":3})
+        );
+        let folder = Folder {
+            key: "folder:/Users/someone/secret".into(),
+            title: "secret".into(),
+            path: "/Users/someone/secret".into(),
+        };
+        let shown = format!("{folder:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(
+            serde_json::to_value(&folder).unwrap(),
+            serde_json::json!({"key":"folder:/Users/someone/secret","title":"secret","path":"/Users/someone/secret"})
+        );
+    }
+}

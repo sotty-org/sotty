@@ -12,9 +12,10 @@
 //! 折叠后侧栏宽度为 0，网格上方也留出 A2 那一条，侧栏开关和 "+" 挪到这一条里。所以左侧布局
 //! 折叠、展开时网格的高度会差一条（行数跟着变）。
 //!
-//! 角落（[`Chrome::corner`]）放 app 级的控件，现在只有"重启用新版本"
-//! （`docs/design/upgrade-handoff.md` §2.5）：tab 在上方时在 tab 栏右端，侧栏展开时是侧栏底部的
-//! footer，侧栏折叠时没有。角落里没有控件时宽度为 0。
+//! 角落（[`Chrome::corner`]）放 app 级的控件（[`CornerItems`]）："重启用新版本"
+//! （`docs/design/upgrade-handoff.md` §2.5）和共享给 iPhone 的图标（`docs/design/remote-qr-pairing.md`
+//! §6）：tab 在上方时在 tab 栏右端，侧栏展开时是侧栏底部的 footer，侧栏折叠时没有。角落里没有控件时
+//! 宽度为 0。
 
 use std::time::Duration;
 
@@ -74,8 +75,41 @@ pub struct ChromeInput {
     /// 网格至少要多宽（逻辑 pt，[`MIN_GRID_COLUMNS`] 列加留白）。窗口窄到侧栏加网格放不下时，
     /// 侧栏先从配置的宽度缩到 [`SQUEEZED_SIDEBAR`]，再不够才挤网格。0 表示不限。
     pub min_grid_width: f32,
-    /// 角落里有几个控件（[`Chrome::corner`]）。
-    pub corner_items: usize,
+    /// 角落里有哪些控件（[`Chrome::corner`]）。
+    pub corner_items: CornerItems,
+}
+
+/// 角落里有哪些控件。排成一行靠右：共享图标在最右，重启按钮在它左边（`tabbar::layout_for`）。
+/// 共享图标一直开着时位置不变，重启按钮出现、消失不挪动它。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CornerItems {
+    /// 装了新的构建：重启按钮。
+    pub restart: bool,
+    /// 在共享给 iPhone（不是 off）：共享图标。
+    pub share: bool,
+}
+
+impl CornerItems {
+    pub const NONE: CornerItems = CornerItems {
+        restart: false,
+        share: false,
+    };
+    pub const RESTART: CornerItems = CornerItems {
+        restart: true,
+        share: false,
+    };
+    pub const SHARE: CornerItems = CornerItems {
+        restart: false,
+        share: true,
+    };
+    pub const BOTH: CornerItems = CornerItems {
+        restart: true,
+        share: true,
+    };
+
+    pub fn count(self) -> usize {
+        usize::from(self.restart) + usize::from(self.share)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +135,8 @@ pub struct Chrome {
     /// `tabbar::layout_for`，角落最后藏）。上方布局时它在 `tab_strip` 和拖动区里，按钮由
     /// `tabbar::hit` 排除；footer 不在拖动区里。
     pub corner: Rect,
+    /// 角落里有哪些控件（照 [`ChromeInput::corner_items`]）。角落宽度为 0 时一个也不画。
+    pub corner_items: CornerItems,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -297,9 +333,10 @@ pub fn layout(input: &ChromeInput) -> Chrome {
             drag: vec![title],
             sidebar: side(0.0, 0.0),
             corner: Rect::new(x, h, 0.0, 0.0),
+            corner_items: input.corner_items,
         };
     }
-    let items = input.corner_items;
+    let items = input.corner_items.count();
 
     match input.placement {
         TabPlacement::Top => {
@@ -314,6 +351,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 drag: vec![tab_strip],
                 sidebar: None,
                 corner: top_corner(tab_strip, reserve_x, items),
+                corner_items: input.corner_items,
             }
         }
         TabPlacement::Left => {
@@ -331,6 +369,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 // 分隔线是侧栏最右边那 1 pt（`tabbar::Layout::border`），分隔条从它往左。
                 sidebar: side(sidebar - gw, gw),
                 corner: footer(tab_strip, strip, items),
+                corner_items: input.corner_items,
             }
         }
         TabPlacement::Right => {
@@ -350,6 +389,7 @@ pub fn layout(input: &ChromeInput) -> Chrome {
                 // 分隔线是侧栏最左边那 1 pt，分隔条从它往右。
                 sidebar: side(rest, gw),
                 corner: footer(tab_strip, strip, items),
+                corner_items: input.corner_items,
             }
         }
     }
@@ -410,7 +450,7 @@ pub fn min_size(input: &ChromeInput, min_grid_height: f32) -> (f32, f32) {
     };
     let sidebar = match input.placement {
         TabPlacement::Top => 0.0,
-        TabPlacement::Left | TabPlacement::Right if input.corner_items > 0 => {
+        TabPlacement::Left | TabPlacement::Right if input.corner_items.count() > 0 => {
             strip + SECTION_HEIGHT + FOOTER_HEIGHT
         }
         TabPlacement::Left | TabPlacement::Right => strip,
@@ -549,7 +589,7 @@ mod tests {
             sidebar_width: DEFAULT_SIDEBAR,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
-            corner_items: 0,
+            corner_items: CornerItems::NONE,
         }
     }
 
@@ -1258,7 +1298,7 @@ mod tests {
 
     fn with_corner(placement: TabPlacement) -> ChromeInput {
         ChromeInput {
-            corner_items: 1,
+            corner_items: CornerItems::RESTART,
             ..input(placement)
         }
     }
@@ -1294,12 +1334,39 @@ mod tests {
             assert_eq!(
                 Chrome {
                     corner: none.corner,
+                    corner_items: none.corner_items,
                     ..c
                 },
                 none,
                 "{placement:?}: the corner moves nothing else"
             );
         }
+    }
+
+    /// 两个控件时上方的角落宽两个按钮加一个间距（68 pt），footer 还是一行、一样高；只有共享图标时
+    /// 和只有重启按钮时一样大。
+    #[test]
+    fn two_corner_items_widen_only_the_top_corner() {
+        let with = |placement, items| {
+            layout(&ChromeInput {
+                corner_items: items,
+                ..input(placement)
+            })
+        };
+        let top = with(TabPlacement::Top, CornerItems::BOTH);
+        assert_eq!(top.corner, Rect::new(932.0, 0.0, 68.0, 32.0));
+        assert_eq!(top.corner_items, CornerItems::BOTH);
+        for placement in [TabPlacement::Top, TabPlacement::Left, TabPlacement::Right] {
+            let share = with(placement, CornerItems::SHARE);
+            let restart = with(placement, CornerItems::RESTART);
+            assert_eq!(share.corner, restart.corner, "{placement:?}");
+            if placement != TabPlacement::Top {
+                assert_eq!(with(placement, CornerItems::BOTH).corner, restart.corner);
+            }
+        }
+        assert_eq!(CornerItems::NONE.count(), 0);
+        assert_eq!(CornerItems::SHARE.count(), 1);
+        assert_eq!(CornerItems::BOTH.count(), 2);
     }
 
     /// 侧栏折叠时没有角落（D10），网格上方那一条里也不放。

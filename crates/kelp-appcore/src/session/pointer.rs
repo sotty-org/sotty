@@ -52,12 +52,13 @@ impl Session {
         {
             return;
         }
-        if self.remote_under(win, pos).is_some() {
+        let remote = self.remote_under(win, pos);
+        self.remote_hover(win, remote);
+        if remote.is_some() {
             self.set_hover(win, None);
             if let Some(ws) = self.windows.get_mut(win) {
                 ws.handle = None;
             }
-            self.redraw_layer(win, Layer::Grid);
             return;
         }
         let tab_hit = self.tab_bar_hit(win, pos);
@@ -176,8 +177,15 @@ impl Session {
         let settling = ws.dragged_tab().is_some() || ws.tab_slide.moving();
         let tips: Vec<_> = tips.iter().map(Option::as_deref).collect();
         let restart = self.update.as_ref().map(UpdateInfo::tooltip);
+        let share = (layout.share.w > 0.0)
+            .then(|| self.share_tooltip())
+            .flatten();
         let pointer = pointer.filter(|_| !settling);
-        tabbar::tooltip_at(&layout, &tips, restart.as_deref(), pointer).map(str::to_owned)
+        let corner = tabbar::CornerTips {
+            restart: restart.as_deref(),
+            share: share.as_deref(),
+        };
+        tabbar::tooltip_at(&layout, &tips, corner, pointer).map(str::to_owned)
     }
 
     /// 物理像素坐标换成逻辑 pt。
@@ -684,6 +692,7 @@ impl Session {
                 Some(Hit::Plus) => self.open_tab(win),
                 Some(Hit::GroupMenu) => self.open_group_menu(win),
                 Some(Hit::Corner(CornerItem::Restart)) => self.restart_requested(Some(win)),
+                Some(Hit::Corner(CornerItem::Share)) => self.share_icon_pressed(),
                 Some(Hit::Header(g)) => self.toggle_group(win, g),
                 Some(Hit::SidebarToggle) => {
                     self.toggle_sidebar(win);

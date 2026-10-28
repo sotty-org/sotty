@@ -29,7 +29,10 @@ impl A11yChrome {
             .map(|item| {
                 let mut o = serde_json::Map::new();
                 o.insert("kind".into(), item.kind().into());
-                if let A11yItem::Tab { .. } | A11yItem::Group { .. } = item {
+                if let A11yItem::Tab { .. }
+                | A11yItem::Group { .. }
+                | A11yItem::TakeControl { .. } = item
+                {
                     o.insert("id".into(), item.id().into());
                 }
                 o.insert("rect".into(), rect(item.rect()).into());
@@ -70,6 +73,11 @@ impl A11yChrome {
 /// chrome 上的一个元素。种类的编号是 kelp.h 的 `KELP_A11Y_ITEM_*`（[`A11yItem::kind`]）。
 #[derive(Clone, PartialEq)]
 pub enum A11yItem {
+    TakeControl {
+        id: PaneId,
+        rect: Rect,
+        help: String,
+    },
     Tab {
         id: TabId,
         rect: Rect,
@@ -102,12 +110,23 @@ pub enum A11yItem {
         /// 和 tooltip 一样（[`UpdateInfo::tooltip`]）。
         help: String,
     },
+    /// 角落里的共享图标。
+    Share {
+        rect: Rect,
+        /// 和 tooltip 一样（`remote_share::icon_tooltip`）。可能带手机给的设备名，Debug 只给字节数。
+        help: String,
+    },
 }
 
 // 组的 label 只给字节数：组名可能是项目的文件夹名。A11yChrome 的 Debug 经过这里，也不带原文。
 impl std::fmt::Debug for A11yItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            A11yItem::TakeControl { id, rect, .. } => f
+                .debug_struct("TakeControl")
+                .field("id", id)
+                .field("rect", rect)
+                .finish(),
             A11yItem::Tab { id, rect, visible } => f
                 .debug_struct("Tab")
                 .field("id", id)
@@ -144,6 +163,11 @@ impl std::fmt::Debug for A11yItem {
                 .field("rect", rect)
                 .field("help", help)
                 .finish(),
+            A11yItem::Share { rect, help } => f
+                .debug_struct("Share")
+                .field("rect", rect)
+                .field("help_bytes", &help.len())
+                .finish(),
         }
     }
 }
@@ -155,6 +179,8 @@ impl A11yItem {
     pub const SIDEBAR_TOGGLE: u8 = 3;
     pub const GROUP_MENU: u8 = 4;
     pub const RESTART: u8 = 5;
+    pub const TAKE_CONTROL: u8 = 6;
+    pub const SHARE: u8 = 7;
 
     pub fn kind(&self) -> u8 {
         match self {
@@ -164,6 +190,8 @@ impl A11yItem {
             A11yItem::SidebarToggle { .. } => Self::SIDEBAR_TOGGLE,
             A11yItem::GroupMenu { .. } => Self::GROUP_MENU,
             A11yItem::Restart { .. } => Self::RESTART,
+            A11yItem::TakeControl { .. } => Self::TAKE_CONTROL,
+            A11yItem::Share { .. } => Self::SHARE,
         }
     }
 
@@ -171,6 +199,7 @@ impl A11yItem {
     pub fn id(&self) -> u64 {
         match self {
             A11yItem::Tab { id, .. } => id.get(),
+            A11yItem::TakeControl { id, .. } => id.get(),
             A11yItem::Group { id, .. } => *id,
             _ => 0,
         }
@@ -183,7 +212,9 @@ impl A11yItem {
             | A11yItem::NewTab { rect }
             | A11yItem::SidebarToggle { rect, .. }
             | A11yItem::GroupMenu { rect, .. }
-            | A11yItem::Restart { rect, .. } => *rect,
+            | A11yItem::Restart { rect, .. }
+            | A11yItem::Share { rect, .. }
+            | A11yItem::TakeControl { rect, .. } => *rect,
         }
     }
 
@@ -200,13 +231,17 @@ impl A11yItem {
             A11yItem::SidebarToggle { .. } => Some("Hide Sidebar"),
             A11yItem::GroupMenu { .. } => Some(tabbar::GROUP_TABS_TOOLTIP),
             A11yItem::Restart { .. } => Some("Restart Kelp"),
+            A11yItem::Share { .. } => Some("Share to iPhone"),
+            A11yItem::TakeControl { .. } => Some("Take Back Control"),
         }
     }
 
-    /// VoiceOver 停一会儿以后读的说明（sentence-style）：重启按钮和它的 tooltip 一样。
+    /// VoiceOver 停一会儿以后读的说明（sentence-style）：重启按钮、共享图标和各自的 tooltip 一样。
     pub fn help(&self) -> Option<&str> {
         match self {
-            A11yItem::Restart { help, .. } => Some(help),
+            A11yItem::Restart { help, .. }
+            | A11yItem::Share { help, .. }
+            | A11yItem::TakeControl { help, .. } => Some(help),
             _ => None,
         }
     }
@@ -331,6 +366,27 @@ impl Session {
         let layout = ws.tab_layout(w);
         let vertical = w.chrome.placement != TabPlacement::Top;
         let mut items = Vec::new();
+        // 控制条上的收回按钮：VoiceOver 读按钮的标题，说明读控制条上的两行字。
+        let take_back = |rect: Rect| crate::remote_chrome::button(crate::remote_chrome::bar(rect));
+        if let Some(notice) = self.instance_notice() {
+            items.push(A11yItem::TakeControl {
+                id: self.active_pane_id(win).unwrap_or(PaneId::from_raw(0)),
+                rect: take_back(w.chrome.grid),
+                help: notice.spoken(),
+            });
+        } else if let Some(tree) = ws.tabs.active().and_then(|tab| self.panes.tree(tab)) {
+            let mut panes = crate::pane_tree::Layout::default();
+            tree.layout(&layout_params(w), &mut panes);
+            for (id, rect) in panes.panes {
+                if let Some(notice) = self.panes.get(id).and_then(Pane::control_notice) {
+                    items.push(A11yItem::TakeControl {
+                        id,
+                        rect: take_back(rect),
+                        help: notice.spoken(),
+                    });
+                }
+            }
+        }
         let shown = |r: Rect| r.w > 0.0 && r.h > 0.0;
         let mut buttons = Vec::new();
         if shown(layout.toggle) {
@@ -352,7 +408,7 @@ impl Session {
             return Some(A11yChrome {
                 vertical,
                 bar: None,
-                grid: w.chrome.grid,
+                grid: w.pane_area(),
                 items,
             });
         }
@@ -400,17 +456,26 @@ impl Session {
             }
         }
         items.append(&mut buttons);
-        // 角落排在最后：上方布局时它在最右，footer 在侧栏最下面，和画的顺序一致。
+        // 角落排在最后：上方布局时它在最右，footer 在侧栏最下面，和画的顺序一致。角落里从左到右：
+        // 重启按钮，共享图标。
         if let Some(update) = self.update.as_ref().filter(|_| shown(layout.restart)) {
             items.push(A11yItem::Restart {
                 rect: layout.restart,
                 help: update.tooltip(),
             });
         }
+        if shown(layout.share)
+            && let Some(help) = self.share_tooltip()
+        {
+            items.push(A11yItem::Share {
+                rect: layout.share,
+                help,
+            });
+        }
         Some(A11yChrome {
             vertical,
             bar: Some(layout.bar),
-            grid: w.chrome.grid,
+            grid: w.pane_area(),
             items,
         })
     }
@@ -434,6 +499,9 @@ impl Session {
             return false;
         };
         let done = match (&item, action) {
+            (A11yItem::TakeControl { id, .. }, A11yAction::Press) => {
+                self.take_local_control(*id).is_ok()
+            }
             (A11yItem::Tab { id, .. }, A11yAction::Press) => {
                 self.tab_select(win, *id);
                 true
@@ -473,6 +541,10 @@ impl Session {
             }
             (A11yItem::Restart { .. }, A11yAction::Press) => {
                 self.restart_requested(Some(win));
+                true
+            }
+            (A11yItem::Share { .. }, A11yAction::Press) => {
+                self.share_icon_pressed();
                 true
             }
             (

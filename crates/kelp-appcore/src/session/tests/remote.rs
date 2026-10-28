@@ -4,14 +4,14 @@ use crate::remote::{Error, LEASE_TIME, Operation, Owner};
 use kelp_core::{ViewRead, ViewRequest, ViewStart};
 use kelp_term::input::{InputReceipt, InputStatus};
 
-fn host() -> (Session, PaneId) {
+pub(super) fn host() -> (Session, PaneId) {
     let mut app = session(&clipboard(), Arc::new(NoWake));
     app.headless_window(WIN);
     let id = add_terminal(&mut app);
     (app, id)
 }
 
-fn add_terminal(app: &mut Session) -> PaneId {
+pub(super) fn add_terminal(app: &mut Session) -> PaneId {
     let tab = app.tab_ids.alloc();
     app.windows.get_mut(WIN).unwrap().tabs.open(tab);
     let id = app.panes.alloc();
@@ -351,7 +351,8 @@ fn remote_overlay_requires_explicit_button_release_and_only_covers_owned_pane() 
             .tree(tab)
             .unwrap()
             .layout(&layout_params(w), &mut layout);
-        let button = crate::remote_chrome::button(layout.rect_of(id).unwrap());
+        let button =
+            crate::remote_chrome::button(crate::remote_chrome::bar(layout.rect_of(id).unwrap()));
         let scale = w.scale;
         let at = (
             f64::from(button.x + button.w / 2.0) * scale,
@@ -375,12 +376,12 @@ fn remote_overlay_requires_explicit_button_release_and_only_covers_owned_pane() 
             h.app
                 .remote_mouse_button(WIN, Some(kelp_core::MouseButton::Left), true)
         );
-        assert!(h.app.panes.get(id).unwrap().control_label().is_some());
+        assert!(h.app.panes.get(id).unwrap().control_notice().is_some());
         assert!(
             h.app
                 .remote_mouse_button(WIN, Some(kelp_core::MouseButton::Left), false)
         );
-        assert!(h.app.panes.get(id).unwrap().control_label().is_none());
+        assert!(h.app.panes.get(id).unwrap().control_notice().is_none());
         h.app.render(WIN);
     });
 }

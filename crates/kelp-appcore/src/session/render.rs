@@ -156,6 +156,8 @@ impl Session {
 
     /// 按 `w.chrome` 画一帧。
     pub(super) fn paint_frame(&mut self, win: WindowId) {
+        let instance_notice = self.instance_notice();
+        let clock = self.now();
         #[cfg(feature = "frame-stats")]
         let started = Instant::now();
         debug_assert!(
@@ -333,8 +335,32 @@ impl Session {
             (true, false)
         };
         let mut outcomes = Vec::with_capacity(2);
+        // 控制条闪烁还剩多少；闪完的这一帧清掉，之后不再为它要帧。
+        let flash = ws
+            .control_flash
+            .map_or(0.0, |start| crate::remote_chrome::flash_level(start, clock));
+        if flash <= 0.0 {
+            ws.control_flash = None;
+        }
         if draw_grid {
-            let pointer = ws.pointer.map(|pos| Self::logical(w, pos));
+            // 不在本地控制的 pane 照常画终端：按 pane 控制时画在 pane 顶部的控制条下面；整个
+            // Kelp 被控制时控制条在网格区顶部，布局已经让开了。手机改过尺寸的网格靠左上，比 pane 小。
+            let draw_rect = |pane: &Pane, rect: Rect| {
+                if pane.control.local || instance_notice.is_some() {
+                    rect
+                } else {
+                    crate::remote_chrome::below_bar(rect)
+                }
+            };
+            let scene = remote_chrome::RemoteScene::new(
+                &self.panes,
+                ws.remote_hot,
+                w,
+                instance_notice.clone(),
+                draw_rect,
+                flash,
+                &colors,
+            );
             let mut frame = w.renderer.begin_frame();
             let blink = &ws.blink;
             let text_on = blink.text_on(now);
@@ -342,9 +368,7 @@ impl Session {
                 let Some(pane) = self.panes.get_mut(id) else {
                     continue;
                 };
-                if !pane.control.local {
-                    continue;
-                }
+                let rect = draw_rect(pane, rect);
                 pane.view.set_focused(Some(id) == focused);
                 let find = Some(&ws.find).filter(|f| f.open && f.pane == Some(id));
                 pane.draw_with_find(&mut frame, rect, |b| blink.on(b, now), text_on, find);
@@ -355,8 +379,7 @@ impl Session {
                 w.split_layout
                     .panes
                     .iter()
-                    .filter_map(|&(id, _)| self.panes.get(id))
-                    .filter(|pane| pane.control.local),
+                    .filter_map(|&(id, _)| self.panes.get(id)),
             );
             let pane = focused
                 .and_then(|id| self.panes.get(id))
@@ -408,14 +431,9 @@ impl Session {
                 w.handle_drawn = shown;
             }
             frame.ui(&mut w.handle_ui);
-            w.remote_ui.clear();
-            for &(id, rect) in &w.split_layout.panes {
-                if let Some(label) = self.panes.get(id).and_then(Pane::control_label) {
-                    let hot = pointer.is_some_and(|at| {
-                        crate::remote_chrome::contains(crate::remote_chrome::button(rect), at)
-                    });
-                    crate::remote_chrome::append(&mut w.remote_ui, rect, &label, hot, &colors);
-                }
+            if w.remote_drawn.as_ref() != Some(&scene) {
+                scene.build(&mut w.remote_ui);
+                w.remote_drawn = Some(scene);
             }
             frame.ui(&mut w.remote_ui);
             // 拖放的落点预览：按这一帧的布局摆，在网格、分隔线和抓手上面，tab 栏下面。
@@ -499,6 +517,9 @@ impl Session {
             && w.retry.failed(Instant::now())
         {
             w.frame_wanted.set(true);
+        }
+        if ws.control_flash.is_some() {
+            w.request_layers(Layers::of(Layer::Grid));
         }
     }
 

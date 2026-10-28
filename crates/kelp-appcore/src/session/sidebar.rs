@@ -46,12 +46,16 @@ impl Session {
         self.redraw(win);
     }
 
-    /// 把侧栏状态写进状态文件（一份，记最后一次改动）。写不了只记日志：下次启动回到配置的
-    /// 宽度。目录别人能改时 state_file 自己记过一次，这里不再记。
+    /// 把侧栏状态写进状态文件（一份，记最后一次改动）。文件里别的表（共享给 iPhone 的状态）
+    /// 照原样写回去。写不了只记日志：下次启动回到配置的宽度。目录别人能改时 state_file 自己记过
+    /// 一次，这里不再记。
     pub(super) fn save_sidebar(&self, sidebar: SidebarState) {
         let Some(path) = &self.state_path else { return };
-        let state =
-            state_file::State::new(sidebar, self.config.window.sidebar_width, self.group_by);
+        let state = state_file::load(path).with_sidebar(
+            sidebar,
+            self.config.window.sidebar_width,
+            self.group_by,
+        );
         if let Err(err) = state_file::save(path, &state)
             && !state_file::is_untrusted(&err)
         {

@@ -22,6 +22,8 @@ final class Runtime {
     private(set) var systemStatePushed = false
     /// 设置窗口（⌘, 的 OPEN_SETTINGS_WINDOW），第一次打开时建。
     private(set) lazy var settings = SettingsWindowController(runtime: self)
+    /// Share to iPhone 面板（OPEN_REMOTE_PANEL），第一次打开时建。
+    private(set) lazy var remotePanel = RemotePanelController(runtime: self)
     /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
     var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
     /// QUIT_RELAUNCH 来过：applicationWillTerminate 把窗口写进文件、再起新包（Relaunch.swift）。
@@ -249,7 +251,10 @@ final class Runtime {
     func shutdown(keepingWindows: Bool = false) -> [TerminalWindowController] {
         installedWatcher?.stop()
         installedWatcher = nil
+        networkWatcher?.stop()
+        networkWatcher = nil
         settings.shutdown()
+        remotePanel.shutdown()
         dragSource = nil
         for window in windows {
             window.detach(closing: !keepingWindows)
@@ -300,6 +305,36 @@ final class Runtime {
         guard watcher.start() else { return false }
         installedWatcher = watcher
         return true
+    }
+
+    // MARK: 网络环境
+
+    /// SCDynamicStore 和 NWPathMonitor（NetworkEnvironment.swift）。
+    private var networkWatcher: NetworkWatcher?
+
+    /// kelp_app_set_network。测试换成记录的闭包。
+    var setNetwork: @MainActor (kelp_app_t, String) -> Void = { app, json in
+        json.withCString { kelp_app_set_network(app, $0) }
+    }
+    /// 读现在的网络环境。nil 时读系统的；测试换成固定的值，不读本机的主机名。
+    var readNetwork: (@MainActor () -> NetworkEnvironment)?
+
+    /// 把现在的网络环境报给 Rust：启动时（kelp_app_start 之前）、变化时、面板到前面时。
+    func pushNetwork() {
+        guard let app else { return }
+        let environment = readNetwork?() ?? NetworkEnvironment.read(networkWatcher?.store)
+        setNetwork(app, environment.json)
+    }
+
+    /// 开始监听网络环境，先报一次现在的。已经在监听时什么也不做。
+    func watchNetwork() {
+        guard app != nil, networkWatcher == nil else { return }
+        let watcher = NetworkWatcher { [weak self] in self?.pushNetwork() }
+        if !watcher.start() {
+            NSLog("Kelp: couldn't watch the network configuration")
+        }
+        networkWatcher = watcher
+        pushNetwork()
     }
 
     // MARK: 菜单
@@ -361,6 +396,11 @@ final class Runtime {
             settingsFailed(Clipboard.string(effect.data.string))
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
+        case KELP_EFFECT_OPEN_REMOTE_PANEL:
+            remotePanel.open()
+        case KELP_EFFECT_REMOTE_STATE:
+            // 带配对 token：不写日志。
+            remotePanel.update(effect.data.string)
         case KELP_EFFECT_SHORTCUTS_CHANGED:
             if let spec = menuSpec() { applyMenuShortcuts(spec) }
             settings.refreshIfOpen()

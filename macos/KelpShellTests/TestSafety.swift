@@ -8,7 +8,7 @@ import XCTest
 
 extension Runtime {
     /// 测试里建的 Runtime 都调：present、showRelaunched、activate、requestAttention、openTextEditor、系统通知换成什么也不做，
-    /// 设置窗口不显示，host 的剪贴板回调改用测试自己的剪贴板。要断言调用的用例在这之后再换成记录的。
+    /// 设置窗口和 Share to iPhone 面板不显示、面板不挂 sheet，网络环境不读本机的，host 的剪贴板回调改用测试自己的剪贴板。要断言调用的用例在这之后再换成记录的。
     /// terminate 不换：退出的是 xctest 自己，不碰用户，用例也会当场失败。
     func silenceForTests() {
         present = { _ in }
@@ -22,6 +22,9 @@ extension Runtime {
         notifications.add = { _ in }
         notifications.removeDelivered = { _ in }
         settings.showsWindow = false
+        remotePanel.showsWindow = false
+        remotePanel.presentAlert = { _, _, _ in }
+        readNetwork = { NetworkEnvironment() }
         Clipboard.host = TestPasteboard.shared.board
     }
 }
