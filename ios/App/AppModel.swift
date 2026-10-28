@@ -15,10 +15,14 @@ enum RootTab: Hashable { case tabs, macs, settings }
     private(set) var currentHostID: String?
     var storeError: String?
     var rootTab: RootTab = .tabs
-    var tabsPath: [UInt64] = []
+    /// The open tab and the pane the phone focuses in each tab, with the Mac they belong to.
+    /// Pane choices are local only; the Mac's focus is not changed.
+    private(set) var screens = HostScreens()
+    var tabsPath: [UInt64] {
+        get { screens.path }
+        set { screens.path = newValue }
+    }
     var showPairing = false
-    /// The pane the phone focuses in each tab. Local only; the Mac's focus is not changed.
-    private(set) var panes = PaneFocusMemory()
     /// Hardware Option sends Alt (Meta). Off leaves Option to the text system for dead keys and
     /// layouts that type symbols with Option; Ctrl+Option and Option with named keys still send Alt.
     var optionAsAlt: Bool {
@@ -64,8 +68,12 @@ enum RootTab: Hashable { case tabs, macs, settings }
     }
 
     func connect(_ host: HostRecord) {
+        screens.connect(to: host.id)
+        start(host)
+    }
+
+    private func start(_ host: HostRecord) {
         // One Mac at a time: connecting replaces any current connection.
-        tabsPath = []
         currentHostID = host.id
         defaults.set(host.id, forKey: "lastHost")
         backend.connect(host.pairing, device: UIDevice.current.name)
@@ -78,12 +86,12 @@ enum RootTab: Hashable { case tabs, macs, settings }
         currentHostID = nil
     }
 
-    /// Connects again to the Mac the open screens belong to.
+    /// Connects again to the Mac the open screens belong to, keeping the open tab. When that Mac
+    /// is no longer paired, another Mac is used and the screens start over.
     func reconnect() {
-        guard let host = currentHost ?? preferredHost else { return }
-        let path = tabsPath
-        connect(host)
-        if host.id == currentHostID { tabsPath = path }
+        guard let host = hosts.first(where: { $0.id == screens.host }) ?? currentHost ?? preferredHost else { return }
+        screens.reconnect(to: host.id)
+        start(host)
     }
 
     func remove(_ host: HostRecord) {
@@ -169,14 +177,14 @@ enum RootTab: Hashable { case tabs, macs, settings }
         if download { fontMode = .iconsOnly }
     }
 
-    func focusedPane(in tab: TabSummary) -> UInt64? { panes.focusedPane(in: tab) }
+    func focusedPane(in tab: TabSummary) -> UInt64? { screens.panes.focusedPane(in: tab) }
 
     /// Entering a tab keeps the pane shown then, so a focus change on the Mac cannot switch
     /// the pane being typed into and cancel IME composition.
-    func pinFocus(in tab: TabSummary) { panes.pin(tab) }
+    func pinFocus(in tab: TabSummary) { screens.panes.pin(tab) }
 
     func focus(_ pane: UInt64, in tab: TabSummary) {
-        guard panes.choose(pane, in: tab) else { return }
+        guard screens.panes.choose(pane, in: tab) else { return }
         backend.select(pane)
     }
 }

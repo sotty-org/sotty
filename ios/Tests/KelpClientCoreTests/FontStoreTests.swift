@@ -78,6 +78,16 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("eeee") }, [])
     }
 
+    func testUnreadableFileIsNotReportedAsAMismatch() async {
+        let store = FontStore(directory: directory), source = FakeSource(file)
+        store.hasher = { _ in nil }
+        store.download(info(file), from: source)
+        source.drain(); await settle(store)
+        XCTAssertEqual(store.status(of: sha(file)), .failed("The downloaded font could not be read and was discarded. Try again."))
+        XCTAssertFalse(store.isCached(sha(file)))
+        XCTAssertFalse(partExists)
+    }
+
     func testCancelDeletesThePartialFileAndIgnoresTheLateChunk() async {
         let store = FontStore(directory: directory), source = FakeSource(file)
         store.download(info(file), from: source)

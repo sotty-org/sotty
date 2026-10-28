@@ -156,6 +156,12 @@ final class TabLayoutTests: XCTestCase {
         XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/Shared/x")]))
     }
 
+    func testSharedIsNeverAHomeWhateverItsCase() {
+        // The default APFS volume ignores case, so `cd /users/shared` lands in the same folder.
+        XCTAssertEqual(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/h/kelp"), pane(2, tab: 1, cwd: "/Users/shared/x")]), "/Users/h")
+        XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/SHARED")]))
+    }
+
     func testTabScreenWaitsForTheCatalogAndOffersReconnecting() {
         let catalog = HostCatalog(terminals: [pane(1, tab: 1)], tabs: [TabInfo(tab: 1, window: 1, windowIndex: 0, index: 0, title: "t")])
         let tab = TabLayout.sections(for: catalog)[0].tabs[0]
@@ -181,6 +187,48 @@ final class TabLayoutTests: XCTestCase {
         XCTAssertTrue(memory.choose(1, in: tab(focused: 1)))
         XCTAssertEqual(memory.focusedPane(in: tab(focused: 2)), 1)
         XCTAssertFalse(memory.choose(9, in: tab(focused: 2)))
+    }
+
+    private func twoPaneTab() -> TabSummary {
+        TabLayout.sections(for: HostCatalog(terminals: [pane(1, tab: 1), pane(2, tab: 1)],
+                                            tabs: [TabInfo(tab: 1, window: 1, windowIndex: 0, index: 0, title: "t", focused: 1)]))[0].tabs[0]
+    }
+
+    /// Opens tab 1 on Mac a and picks its second pane, then the connection drops.
+    private func screensOnMacA() -> HostScreens {
+        var screens = HostScreens()
+        screens.connect(to: "a")
+        screens.path = [1]
+        XCTAssertTrue(screens.panes.choose(2, in: twoPaneTab()))
+        return screens
+    }
+
+    func testReconnectingTheSameMacKeepsTheOpenTabAndPanes() {
+        var screens = screensOnMacA()
+        screens.reconnect(to: "a")
+        XCTAssertEqual(screens.host, "a")
+        XCTAssertEqual(screens.path, [1])
+        XCTAssertEqual(screens.panes.focusedPane(in: twoPaneTab()), 2)
+    }
+
+    func testReconnectingAnotherMacDropsTheOpenTabAndPanes() {
+        var screens = screensOnMacA()
+        screens.reconnect(to: "b")
+        XCTAssertEqual(screens.host, "b")
+        XCTAssertEqual(screens.path, [], "tab 1 on Mac b is a different tab")
+        XCTAssertEqual(screens.panes, PaneFocusMemory())
+        XCTAssertEqual(screens.panes.focusedPane(in: twoPaneTab()), 1, "follows Mac b's focus")
+    }
+
+    func testConnectingFromTheMacListStartsAtTheTabList() {
+        var same = screensOnMacA()
+        same.connect(to: "a")
+        XCTAssertEqual(same.path, [])
+        XCTAssertEqual(same.panes.focusedPane(in: twoPaneTab()), 2, "pane choices stay for the same Mac")
+        var other = screensOnMacA()
+        other.connect(to: "b")
+        XCTAssertEqual(other.path, [])
+        XCTAssertEqual(other.panes, PaneFocusMemory())
     }
 
     func testAccessibleTextKeepsColumnGaps() {

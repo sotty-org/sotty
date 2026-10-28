@@ -7,6 +7,8 @@ public enum FontDownloadError: Error, Equatable {
     /// A chunk did not continue the file as requested.
     case invalidChunk
     case checksumMismatch
+    /// The finished file could not be read back to compute its checksum.
+    case unreadable
     case io
 }
 
@@ -61,8 +63,10 @@ public final class FontDownloadSession {
     public func close() { try? handle?.close(); handle = nil }
 
     /// Moves the verified file into the cache, or deletes it when the digest does not match.
+    /// A nil digest means the file could not be read.
     public func install(digest: String?) throws -> URL {
         close()
+        guard let digest else { discard(); throw FontDownloadError.unreadable }
         guard digest == info.font else { discard(); throw FontDownloadError.checksumMismatch }
         let fm = FileManager.default
         do {
@@ -313,6 +317,8 @@ public enum FontMode: String, CaseIterable, Identifiable {
             end()
         } catch FontDownloadError.checksumMismatch {
             end(failure: "The downloaded font did not match and was discarded. Try again.")
+        } catch FontDownloadError.unreadable {
+            end(failure: "The downloaded font could not be read and was discarded. Try again.")
         } catch {
             end(failure: "The font could not be saved on this device.")
         }

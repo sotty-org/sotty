@@ -136,13 +136,13 @@ public enum TabLayout {
 
     /// The protocol does not send the Mac's home directory. It is inferred from the working
     /// directories: the `/Users/<name>` (or `/home/<name>`) that they share, if exactly one appears.
-    /// `/Users/Shared` is never a home.
+    /// `/Users/Shared` is never a home, in any case: the default APFS volume ignores case.
     public static func inferredHome(_ terminals: [TerminalInfo]) -> String? {
         var homes = Set<String>()
         for cwd in terminals.compactMap(\.cwd) {
             for prefix in ["/Users/", "/home/"] where cwd.hasPrefix(prefix) {
                 let name = cwd.dropFirst(prefix.count).prefix { $0 != "/" }
-                if !name.isEmpty, !(prefix == "/Users/" && name == "Shared") { homes.insert(prefix + name) }
+                if !name.isEmpty, !(prefix == "/Users/" && name.lowercased() == "shared") { homes.insert(prefix + name) }
             }
         }
         return homes.count == 1 ? homes.first : nil
@@ -189,6 +189,30 @@ public struct PaneFocusMemory: Equatable {
         guard let summary = tab.pane(pane), !summary.exited else { return false }
         choice[tab.tab] = pane
         return true
+    }
+}
+
+/// The tab screen and the pane choices, with the Mac they belong to. Tab and pane numbers only
+/// mean something on the Mac that issued them, so they outlive a disconnect but not a change of Mac.
+public struct HostScreens: Equatable {
+    /// The Mac the screens belong to; still set after a disconnect.
+    public private(set) var host: String?
+    public var path: [UInt64] = []
+    public var panes = PaneFocusMemory()
+    public init() {}
+
+    /// Connecting from the list of Macs starts at the tab list; pane choices stay for the same Mac.
+    public mutating func connect(to host: String) {
+        own(host)
+        path = []
+    }
+
+    /// Reconnecting keeps the open tab, unless the screens belong to another Mac.
+    public mutating func reconnect(to host: String) { own(host) }
+
+    private mutating func own(_ host: String) {
+        if host != self.host { path = []; panes = PaneFocusMemory() }
+        self.host = host
     }
 }
 

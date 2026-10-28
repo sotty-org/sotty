@@ -90,6 +90,8 @@ final class Probe {
             finish(true, reason: "font_downloaded_and_verified")
         } catch FontDownloadError.checksumMismatch {
             fontSession = nil; finish(false, reason: "font_checksum_mismatch")
+        } catch FontDownloadError.unreadable {
+            fontSession = nil; finish(false, reason: "font_unreadable")
         } catch { finish(false, reason: "font_invalid_chunk") }
     }
     private func sendInput() {
