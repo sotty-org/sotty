@@ -141,11 +141,11 @@ extension TerminalBackend {
     /// Bumped when a tab operation starts or is abandoned; late timers and responses of an older one are ignored.
     @ObservationIgnored private var tabGeneration: UInt64 = 0
     @ObservationIgnored private var limiter = TabRequestLimiter()
-    /// Each operation takes control again at most once after `not_controlling`, and retries `busy` once.
-    @ObservationIgnored private var reacquired = false
+    /// Each operation retries `busy` once. Control is taken only by the user's tap that started the
+    /// operation; once the Mac or the host takes it away, nothing takes it again on its own.
     @ObservationIgnored private var busyRetried = false
-    /// The Mac or another device took control while the operation was under way; it is not taken back.
-    @ObservationIgnored private var revokedDuringTabRequest = false
+    /// The lease the operation in flight was sent with.
+    @ObservationIgnored private var tabLease: UInt64?
     @ObservationIgnored private var eventSerial: UInt64 = 0
     /// Tabs opened here that the catalog has not listed yet, with their first pane and how many
     /// catalogs have arrived without them.
@@ -300,7 +300,7 @@ extension TerminalBackend {
         updateMarks()
     }
     private func startTabRequest(_ operation: TabOperation) {
-        tabGeneration += 1; reacquired = false; busyRetried = false; revokedDuringTabRequest = false
+        tabGeneration += 1; busyRetried = false
         error = nil
         proceed(operation)
     }
@@ -317,8 +317,9 @@ extension TerminalBackend {
             later(wait) { [weak self] in self?.dispatch(operation) }
             return
         }
-        // Control can lapse while waiting for the rate limit or a retry.
-        guard isControlling, let lease else { proceed(operation); return }
+        // Control taken away while waiting for the rate limit or a retry ends the operation; it is
+        // not taken again without the user.
+        guard isControlling, let lease else { finishTabRequest(error: TabOperationMessage.controlFailed); return }
         var request: ClientRequest
         switch operation {
         case .open(let folder, let window):
@@ -329,7 +330,7 @@ extension TerminalBackend {
             if let selectedTerminal, terminals.first(where: { $0.terminal == selectedTerminal })?.tab == tab { closeView() }
             request = make("close_tab"); request.tab = tab
         }
-        request.lease = lease
+        request.lease = lease; tabLease = lease
         limiter.record(clock())
         tabRequest = .sending(operation)
         send(request, action: .tab(tabGeneration))
@@ -379,12 +380,12 @@ extension TerminalBackend {
     private func tabFailed(_ code: String, generation: UInt64) {
         guard generation == tabGeneration, let operation = tabRequest.operation else { return }
         switch code {
-        case "not_controlling" where !reacquired && !revokedDuringTabRequest:
-            // The lease lapsed between the catalog and the request: take control once more.
-            reacquired = true
-            lease = nil; sequence = 0; control = .viewOnly
-            proceed(operation)
-        case "not_controlling": finishTabRequest(error: TabOperationMessage.controlFailed)
+        case "not_controlling":
+            // The Mac took control back, or the lease lapsed, possibly before its catalog push
+            // arrived. The phone is view only now and stays so until the user takes control.
+            if let sent = tabLease, sent == lease { lease = nil; sequence = 0; control = .viewOnly }
+            finishTabRequest(error: TabOperationMessage.controlFailed)
+            refresh()
         case "busy" where !busyRetried:
             busyRetried = true
             tabRequest = .waiting(operation)
@@ -503,7 +504,9 @@ extension TerminalBackend {
             let control = newCatalog.control
             if isControlling && (!control.mine || !control.connected || control.owner != "remote") {
                 lease = nil; sequence = 0; self.control = .viewOnly
-                if tabRequest != .idle { revokedDuringTabRequest = true }
+                // An operation waiting for the rate limit or a retry ends now; one already sent
+                // gets `not_controlling` from the host.
+                if case .waiting = tabRequest { tabGeneration += 1; finishTabRequest(error: TabOperationMessage.controlFailed) }
             }
             let listedTabs = Set(newCatalog.terminals.map(\.tab))
             for (tab, entry) in awaiting {

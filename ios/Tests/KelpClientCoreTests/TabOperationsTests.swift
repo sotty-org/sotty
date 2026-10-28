@@ -186,23 +186,55 @@ final class TabOperationTests: XCTestCase {
         XCTAssertEqual(wire.count("close_tab"), 2, "a tab the catalog does not list is not sent")
     }
 
-    @MainActor func testNotControllingTakesControlOnceMoreThenReports() {
+    /// The Mac's catalog push after Take Back Control can arrive after the host has already refused
+    /// the request; the phone is view only from then on and does not take control again.
+    @MainActor func testNotControllingEndsTheOperationWithoutTakingControlAgain() {
         let (backend, wire, time) = connected()
         defer { backend.disconnect() }
         takeControl(backend, wire)
         backend.openTab(folder: "home", window: nil)
         backend.handle(.failure(id: wire.last("new_tab")!.id, code: "not_controlling", message: "x"))
-        XCTAssertEqual(wire.count("acquire"), 2, "the lease lapsed: take control again")
-        XCTAssertEqual(wire.count("new_tab"), 1, "and wait for it before resending")
-        XCTAssertNil(backend.error)
-        time.advance(1)
-        backend.handle(.control(id: wire.last("acquire")!.id, lease: 10))
-        XCTAssertEqual(wire.last("new_tab")?.lease, 10)
-        XCTAssertEqual(wire.count("new_tab"), 2)
-        backend.handle(.failure(id: wire.last("new_tab")!.id, code: "not_controlling", message: "x"))
-        XCTAssertEqual(wire.count("acquire"), 2, "only once")
+        time.advance(5)
+        XCTAssertEqual(wire.count("acquire"), 1, "only the user's Take Control takes control")
+        XCTAssertEqual(wire.count("new_tab"), 1)
+        XCTAssertEqual(backend.control, .viewOnly, "the host says this phone has no lease")
         XCTAssertEqual(backend.error, TabOperationMessage.controlFailed)
         XCTAssertEqual(backend.tabRequest, .idle)
+        backend.input(.text("x"))
+        XCTAssertEqual(wire.count("input"), 0, "the old lease is not used again")
+    }
+
+    /// The Mac takes control back while a third operation waits for the rate limit.
+    @MainActor func testControlTakenBackWhileWaitingForTheRateLimitIsNotRetaken() {
+        let (backend, wire, time) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        backend.closeTab(1); backend.handle(.tabClosed(id: wire.last("close_tab")!.id, tab: 1))
+        backend.closeTab(2); backend.handle(.tabClosed(id: wire.last("close_tab")!.id, tab: 2))
+        backend.openTab(folder: "home", window: nil)
+        XCTAssertEqual(backend.tabRequest, .waiting(.open(folder: "home", window: nil)))
+        backend.handle(.catalog(id: 0, catalog: catalog(control: .local)))
+        XCTAssertFalse(backend.isControlling)
+        time.advance(2)
+        XCTAssertEqual(wire.count("acquire"), 1, "not taken back after the Mac took control")
+        XCTAssertEqual(wire.count("new_tab"), 0)
+        XCTAssertEqual(backend.tabRequest, .idle)
+        XCTAssertEqual(backend.error, TabOperationMessage.controlFailed)
+    }
+
+    /// The same while waiting to retry after `busy`.
+    @MainActor func testControlTakenBackWhileWaitingToRetryBusyIsNotRetaken() {
+        let (backend, wire, time) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        backend.openTab(folder: "home", window: nil)
+        backend.handle(.failure(id: wire.last("new_tab")!.id, code: "busy", message: "x"))
+        backend.handle(.catalog(id: 0, catalog: catalog(control: .local)))
+        time.advance(DirectBackend.busyRetryDelay + 1)
+        XCTAssertEqual(wire.count("acquire"), 1, "not taken back after the Mac took control")
+        XCTAssertEqual(wire.count("new_tab"), 1)
+        XCTAssertEqual(backend.tabRequest, .idle)
+        XCTAssertEqual(backend.error, TabOperationMessage.controlFailed)
     }
 
     @MainActor private func watch(_ backend: DirectBackend, _ wire: Wire, _ terminal: UInt64, view: UInt64) {
