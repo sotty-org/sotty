@@ -44,7 +44,10 @@ public enum HardwareKeyMap {
         0x4a: "Home", 0x4b: "PageUp", 0x4c: "Delete", 0x4d: "End", 0x4e: "PageDown",
     ]
 
-    public static func map(usage: Int, ignoringModifiers: String, modifiers: KeyModifiers, composing: Bool) -> TerminalInput? {
+    /// With `optionAsAlt` off, Option with a character key goes to the text system, so dead keys and
+    /// layouts that type `@`, `[` or `]` with Option still work; Ctrl+Option and Option with named
+    /// keys such as arrows are still sent with the Alt bit.
+    public static func map(usage: Int, ignoringModifiers: String, modifiers: KeyModifiers, composing: Bool, optionAsAlt: Bool = true) -> TerminalInput? {
         guard !composing, !modifiers.contains(.super) else { return nil }
         if let name = named[usage] {
             // Unmodified Return and Backspace stay with the text system, which already sends them
@@ -52,7 +55,7 @@ public enum HardwareKeyMap {
             if modifiers.isEmpty, name == "Enter" || name == "Backspace" { return nil }
             return .key(name, mods: modifiers.rawValue)
         }
-        guard modifiers.contains(.control) || modifiers.contains(.alt), ignoringModifiers.count == 1 else { return nil }
+        guard modifiers.contains(.control) || (modifiers.contains(.alt) && optionAsAlt), ignoringModifiers.count == 1 else { return nil }
         let key = modifiers.contains(.control) ? ignoringModifiers.lowercased() : ignoringModifiers
         return .key(key, mods: modifiers.rawValue)
     }

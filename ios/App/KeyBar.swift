@@ -14,7 +14,7 @@ struct KeyBar: View {
                 HStack(spacing: 5) {
                     key("esc", label: "Escape") { send(modifiers.consume(key: "Escape")) }
                     modifier("ctrl", .control, label: "Control")
-                    modifier("alt", .alt, label: "Option")
+                    modifier("alt", .alt, label: "Alt")
                     key("tab", label: "Tab") { send(modifiers.consume(key: "Tab")) }
                     ArrowPad { send(modifiers.consume(key: $0)) }
                     ForEach(["~", "|", "/"], id: \.self) { character in

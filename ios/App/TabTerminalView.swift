@@ -139,7 +139,8 @@ struct TabTerminalView: View {
                                      compositionChanged: { composition = $0 },
                                      text: { text in if backend.selectedTerminal == focused { send(modifiers.consume(text: text)) } },
                                      key: { name, held in if backend.selectedTerminal == focused { send(modifiers.consume(key: name, held: held)) } },
-                                     paste: { text in if backend.selectedTerminal == focused { modifiers.clear(); backend.input(.paste(text)) } })
+                                     paste: { text in if backend.selectedTerminal == focused { modifiers.clear(); backend.input(.paste(text)) } },
+                                     optionAsAlt: model.optionAsAlt)
                         .frame(width: 1, height: 1).allowsHitTesting(false).accessibilityHidden(true)
                 }
             }

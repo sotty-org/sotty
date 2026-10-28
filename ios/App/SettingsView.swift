@@ -7,6 +7,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 FontsSettings(model: model)
+                KeyboardSettings(model: model)
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                 }
@@ -109,5 +110,16 @@ struct FontsSettings: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+struct KeyboardSettings: View {
+    @Bindable var model: AppModel
+    var body: some View {
+        Section {
+            Toggle("Use Option as Alt", isOn: $model.optionAsAlt)
+        } header: { Text("Hardware Keyboard") } footer: {
+            Text("When this is off, Option types characters as it does in other apps, such as accented letters or @ on some layouts. Control-Option and Option with arrow keys still reach the terminal as Alt.")
+        }
     }
 }

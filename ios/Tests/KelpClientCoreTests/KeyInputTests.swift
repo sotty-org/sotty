@@ -46,4 +46,14 @@ final class KeyInputTests: XCTestCase {
         XCTAssertNil(HardwareKeyMap.map(usage: 0x28, ignoringModifiers: "\r", modifiers: [], composing: false))
         XCTAssertNil(HardwareKeyMap.map(usage: 0x2a, ignoringModifiers: "", modifiers: [], composing: false))
     }
+
+    func testOptionCanBeLeftToTheTextSystem() {
+        XCTAssertNil(HardwareKeyMap.map(usage: 0x0f, ignoringModifiers: "l", modifiers: [.alt], composing: false, optionAsAlt: false),
+                     "Option-L types @ on a German layout")
+        XCTAssertEqual(HardwareKeyMap.map(usage: 0x06, ignoringModifiers: "c", modifiers: [.control, .alt], composing: false, optionAsAlt: false),
+                       .key("c", mods: 6), "Ctrl+Option still reaches the terminal")
+        XCTAssertEqual(HardwareKeyMap.map(usage: 0x50, ignoringModifiers: "", modifiers: [.alt], composing: false, optionAsAlt: false),
+                       .key("ArrowLeft", mods: 2), "named keys keep the Alt bit")
+        XCTAssertEqual(HardwareKeyMap.map(usage: 0x0f, ignoringModifiers: "l", modifiers: [.alt], composing: false), .key("l", mods: 2), "on by default")
+    }
 }

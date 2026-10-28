@@ -18,6 +18,7 @@ struct TerminalKeyboard: UIViewRepresentable {
     /// Named keys from the software keyboard (Enter, Backspace) and hardware presses with modifiers.
     let key: (String, KeyModifiers) -> Void
     let paste: (String) -> Void
+    var optionAsAlt = true
     func makeUIView(context: Context) -> TerminalTextView {
         let view = TerminalTextView(); session.receiver = view; return view
     }
@@ -25,6 +26,7 @@ struct TerminalKeyboard: UIViewRepresentable {
         if view.terminal != terminal { view.cancelComposition(); view.terminal = terminal }
         view.onText = text; view.onKey = key; view.onPaste = paste
         view.onComposition = compositionChanged; view.onFocus = focusChanged
+        view.optionAsAlt = optionAsAlt
         view.wantsFocus = focused
         view.updateFocus()
     }
@@ -49,6 +51,7 @@ final class TerminalTextView: UITextView, UITextViewDelegate {
     var onFocus: ((Bool) -> Void)?
     var terminal: UInt64?
     var wantsFocus = false
+    var optionAsAlt = true
     var readPasteText: () -> String? = { UIPasteboard.general.string }
     private var suppressCommit = false
     private var handledPresses = Set<UIPress>()
@@ -154,7 +157,8 @@ final class TerminalTextView: UITextView, UITextViewDelegate {
         for press in presses {
             if let key = press.key, HardwareKeyMap.named[key.keyCode.rawValue] == nil,
                case .key(let name, let mods)? = HardwareKeyMap.map(usage: key.keyCode.rawValue, ignoringModifiers: key.charactersIgnoringModifiers,
-                                                                  modifiers: KeyModifiers(key.modifierFlags), composing: markedTextRange != nil) {
+                                                                  modifiers: KeyModifiers(key.modifierFlags), composing: markedTextRange != nil,
+                                                                  optionAsAlt: optionAsAlt) {
                 handledPresses.insert(press)
                 onKey?(name, KeyModifiers(rawValue: mods))
             } else { rest.insert(press) }

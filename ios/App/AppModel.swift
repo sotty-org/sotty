@@ -19,6 +19,11 @@ enum RootTab: Hashable { case tabs, macs, settings }
     var showPairing = false
     /// The pane the phone last focused in each tab. Local only; the Mac's focus is not changed.
     private(set) var paneChoice: [UInt64: UInt64] = [:]
+    /// Hardware Option sends Alt (Meta). Off leaves Option to the text system for dead keys and
+    /// layouts that type symbols with Option; Ctrl+Option and Option with named keys still send Alt.
+    var optionAsAlt: Bool {
+        didSet { defaults.set(optionAsAlt, forKey: "optionAsAlt") }
+    }
     let fonts: FontStore
     /// Drawing state shared by every terminal canvas; replaced when the font choice changes.
     private(set) var painter = TerminalPainter()
@@ -32,6 +37,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
         self.backend = backend; self.store = store; self.defaults = defaults
         fonts = FontStore()
         fontMode = FontMode(rawValue: defaults.string(forKey: "fontMode") ?? "") ?? .off
+        optionAsAlt = defaults.object(forKey: "optionAsAlt") as? Bool ?? true
         loadHosts()
         if hosts.isEmpty { rootTab = .macs }
         applyFonts()
