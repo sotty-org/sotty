@@ -668,6 +668,48 @@ fn the_pane_button_is_on_the_pane_bar() {
     });
 }
 
+/// 菜单的 Take Back Control 只在被控制时可用，执行了就收回。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_menu_command_is_available_only_while_controlled() {
+    scenario("pane-menu", false, move |h, _, panes| {
+        let available = |app: &Session| {
+            commands::available(
+                Action::TakeBackControl,
+                &WindowCommands {
+                    session: app,
+                    win: Some(WIN),
+                },
+            )
+        };
+        assert!(!available(&h.app));
+        let (id, other) = (panes[0], panes[1]);
+        control_pane(h, id, PHONE);
+        assert!(available(&h.app));
+        // 焦点在本地的 pane 上也一样：同一个 tab 里有被控制的。
+        assert!(h.app.panes.get(other).unwrap().control.local);
+        h.app.perform(WIN, Action::TakeBackControl);
+        assert!(h.app.panes.get(id).unwrap().control.local);
+        assert!(!available(&h.app));
+        let c = control_instance(h, id, None);
+        assert!(available(&h.app));
+        assert!(
+            !commands::available(
+                Action::TakeBackControl,
+                &WindowCommands {
+                    session: &h.app,
+                    win: None,
+                },
+            ),
+            "without a window"
+        );
+        h.app.perform(WIN, Action::TakeBackControl);
+        assert!(h.app.remote.instance.is_none());
+        assert!(!available(&h.app));
+        let _ = c;
+    });
+}
+
 /// 被控制的窗口闲着：状态没变时不重建控制条、不要帧；指针在终端区里挪动也不要帧。
 #[test]
 #[cfg(target_os = "macos")]

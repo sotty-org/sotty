@@ -1187,6 +1187,11 @@ impl CommandState for WindowCommands<'_> {
         self.session.group_by
     }
 
+    fn controlled(&self) -> bool {
+        self.win
+            .is_some_and(|win| self.session.window_controlled(win))
+    }
+
     fn can_search(&self) -> bool {
         self.win
             .and_then(|win| self.session.active_pane(win))

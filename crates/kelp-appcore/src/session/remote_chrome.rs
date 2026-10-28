@@ -60,6 +60,41 @@ impl Session {
         }
     }
 
+    /// `win` 里有没有被控制的地方：整个 Kelp，或者活动 tab 里的某个 pane。
+    pub(super) fn window_controlled(&self, win: WindowId) -> bool {
+        self.remote.instance.is_some()
+            || self.remote.instance_unowned
+            || self
+                .active_tab(win)
+                .and_then(|tab| self.panes.tree(tab))
+                .is_some_and(|tree| {
+                    tree.panes()
+                        .into_iter()
+                        .any(|id| self.panes.get(id).is_some_and(|p| !p.control.local))
+                })
+    }
+
+    /// 菜单的 Take Back Control：整个 Kelp 被控制时收回全部；否则收回活动 tab 里被控制的 pane。
+    pub(super) fn take_back_control(&mut self, win: WindowId) {
+        if self.remote.instance.is_some() || self.remote.instance_unowned {
+            self.take_local_instance_control();
+            return;
+        }
+        let ids: Vec<PaneId> = self
+            .active_tab(win)
+            .and_then(|tab| self.panes.tree(tab))
+            .map(|tree| {
+                tree.panes()
+                    .into_iter()
+                    .filter(|&id| self.panes.get(id).is_some_and(|p| !p.control.local))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            let _ = self.take_local_control(id);
+        }
+    }
+
     /// 被控制的区域里的鼠标键不进入终端；只有左键在同一个按钮上按下、松开才收回。
     pub(super) fn remote_mouse_button(
         &mut self,

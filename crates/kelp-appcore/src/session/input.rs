@@ -179,6 +179,7 @@ impl Session {
                 }
             }
             Action::ToggleSidebar => self.toggle_sidebar(win),
+            Action::TakeBackControl => self.take_back_control(win),
             Action::Find
             | Action::FindNext
             | Action::FindPrevious
