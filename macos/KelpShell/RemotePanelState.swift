@@ -151,7 +151,8 @@ struct RemotePanelContent: Equatable {
         canStop = state.canStop
     }
 
-    /// Status 那一行。Rust 不给这一句，按阶段和连着的手机拼。
+    /// Status 那一行。Rust 不给这一句，按阶段和连着的手机拼。拿着控制权的那台手机名字后面标
+    /// "(In Control)"：手机在打字时 Mac 上的人看得出是谁。控制权同时只在一台手机上。
     static func status(_ state: RemoteState) -> String {
         switch state.phase {
         case .off:
@@ -163,7 +164,10 @@ struct RemotePanelContent: Equatable {
         case .error, .unknown:
             return "Not Sharing"
         case .listening:
-            let names = state.devices.map { $0.name.isEmpty ? "iPhone" : $0.name }
+            let names = state.devices.map { device in
+                let name = device.name.isEmpty ? "iPhone" : device.name
+                return device.control ? "\(name) (In Control)" : name
+            }
             guard !names.isEmpty else { return "Waiting for iPhone" }
             return "Connected to \(list(names))"
         }
