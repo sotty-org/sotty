@@ -341,6 +341,9 @@ fn instance_control_with_a_smaller_phone() {
             assert_eq!(scene.frames.len(), 1);
             assert_eq!(scene.frames[0].2, format!("{DEVICE} · 45×14"));
             assert!(scene.frames[0].1.w < pane.w && scene.frames[0].1.h < pane.h);
+            // 只有网格区顶部那一条，被控制的 pane 自己不再画控制条。
+            assert_eq!(scene.bars.len(), 1);
+            assert_eq!(scene.bars[0].0, top);
             assert_eq!(scene.ring, Some(area));
         });
     }
@@ -553,6 +556,40 @@ fn the_frame_names_the_device_in_control() {
             )
         );
         assert_eq!(h.app.panes.get(id).unwrap().size(), PHONE);
+    });
+}
+
+/// 谁也没在控制时控制条上的 Take Back Control 一样能按：命中测试按整个 Kelp 算（按钮在网格区
+/// 顶部那一条上），按下松开就收回。指针离开窗口时按钮的高亮跟着清掉。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_button_takes_back_when_no_device_controls() {
+    scenario("instance-unowned-hit", false, move |h, _, panes| {
+        let id = panes[0];
+        let c = control_instance(h, id, Some(PHONE));
+        let lease = h.app.remote.instance.as_ref().unwrap().lease;
+        h.app
+            .remote_release_instance(c, lease, Instant::now())
+            .unwrap();
+        settle(h);
+        assert!(h.app.remote.instance_unowned);
+        let b = button(bar(grid_area(h)));
+        assert_eq!(
+            h.app.remote_under(WIN, px(center(b))).map(|(_, b)| b),
+            Some(true)
+        );
+        h.app.hover(WIN, px(center(b)));
+        assert!(ws(&h.app).remote_hot.is_some(), "the button lit up");
+        h.app.pointer_left(WIN);
+        assert_eq!(ws(&h.app).remote_hot, None, "left the window");
+        let left = Some(kelp_core::MouseButton::Left);
+        ws_mut(&mut h.app).pointer = Some(px(center(b)));
+        assert!(h.app.remote_mouse_button(WIN, left, true));
+        assert!(h.app.remote_mouse_button(WIN, left, false));
+        assert!(!h.app.remote.instance_unowned);
+        assert!(h.app.panes.get(id).unwrap().control.local);
+        settle(h);
+        assert!(!h.app.windows.view(WIN).unwrap().control_bar);
     });
 }
 
@@ -810,6 +847,13 @@ fn a_blocked_key_flashes_the_bar_once() {
             mods: kelp_core::Modifiers::empty(),
             modifier_only: false,
         };
+        // 按住不放的重复和松开不闪。
+        for state in [KeyState::Repeat, KeyState::Release] {
+            let mut held = key('Z');
+            held.event.state = state;
+            h.app.handle_key(WIN, held);
+            assert_eq!(ws(&h.app).control_flash, None, "{state:?} flashed the bar");
+        }
         // 按键和输入法提交的字各自都会闪。
         h.app.handle_key(WIN, key('Z'));
         assert_eq!(ws(&h.app).control_flash, Some(t0), "a key flashes the bar");

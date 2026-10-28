@@ -1365,3 +1365,37 @@ fn tab_requests_are_limited_on_the_network_thread() {
     assert_eq!(next().request.id(), 7);
     assert!(rx.try_recv().is_err());
 }
+
+/// tab 回复只是排进可靠队列时名额还占着，整帧写出去才让出；连接关了、回复被丢掉时也让出。
+#[test]
+fn a_tab_slot_is_released_when_the_reply_is_written() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (out, mut rx) = outbox();
+        let mut gate = TabGate::default();
+        let t0 = std::time::Instant::now();
+        let slot = gate.admit(t0).unwrap();
+        out.send_after_write(Response::TabClosed { id: 1, tab: 7 }, Some(slot))
+            .unwrap();
+        assert!(gate.admit(t0).is_none(), "queued but not written");
+        let queued = rx.try_recv().unwrap();
+        assert!(gate.admit(t0).is_none(), "taken by the writer");
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        send_reliable(&mut writer, queued).await.unwrap();
+        let bytes = read_frame(&mut reader, wire::MAX_FRAME).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&bytes).unwrap(),
+            Response::TabClosed { id: 1, tab: 7 }
+        ));
+        let slot = gate.admit(t0).expect("released once written");
+        // 写不出去：队列连同回复一起丢掉，名额跟着让出。
+        out.send_after_write(Response::TabClosed { id: 2, tab: 7 }, Some(slot))
+            .unwrap();
+        assert!(gate.admit(t0 + Duration::from_secs(1)).is_none());
+        drop(rx);
+        assert!(gate.admit(t0 + Duration::from_secs(1)).is_some(), "dropped");
+    });
+}

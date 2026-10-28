@@ -599,13 +599,18 @@ fn without_a_window_the_phone_gets_a_new_one() {
             "open it" => {
                 let seed = new_window_seed(h);
                 h.attach(WIN2, seed);
+                // 整个 Kelp 被手机控制：新窗口一出来就让出控制条，不等下一轮 tick。
+                assert!(h.app.windows.view(WIN2).unwrap().control_bar);
             }
             "opened" => {
                 let tabs = h.tabs(WIN2);
                 assert_eq!(tabs.len(), 1);
-                let pane = h.app.panes.focused(tabs[0]).unwrap();
+                let id = h.app.panes.focused_id(tabs[0]).unwrap();
+                let pane = h.app.panes.get(id).unwrap();
                 assert_eq!(pane.launch_cwd.as_deref(), Some(home().as_path()));
                 assert!(!pane.control.local, "the phone owns the new pane");
+                let peer = *h.app.direct.peers.keys().next().unwrap();
+                assert!(h.app.direct.revocations.contains(peer, id.get()));
             }
             "no windows again" => {
                 h.app.close_window(WIN2);
@@ -840,6 +845,83 @@ fn control_taken_back_while_the_window_opens() {
                 assert_ne!(pane.launch_cwd.as_deref(), Some(repo.as_path()));
                 assert!(pane.control.local);
                 assert!(!h.app.windows.view(WIN2).unwrap().control_bar);
+            }
+            _ => unreachable!(),
+        },
+    );
+}
+
+/// 前端在新窗口第一次定下网格之前就释放了它：不开 tab，手机收到通用错误，名额让出。
+#[test]
+fn a_window_freed_before_its_layout_answers_the_phone() {
+    let (mut h, _) = host("exec cat");
+    h.app.started = true;
+    h.app.set_can_open_windows(true);
+    phone(
+        &mut h,
+        |c, step| {
+            catalog(c, 1);
+            let lease = acquire(c, 2);
+            step("no windows");
+            c.send(&new_tab(3, lease, "home", None)).unwrap();
+            step("free it");
+            assert_eq!(code(response(c, 3)), "Unsupported");
+            std::thread::sleep(Duration::from_millis(1050));
+            c.send(&Request::CloseTab {
+                id: 4,
+                lease,
+                tab: 4242,
+            })
+            .unwrap();
+            assert_eq!(code(response(c, 4)), "unknown_tab", "the slot was released");
+        },
+        |h, name| match name {
+            "no windows" => close_all(h),
+            "free it" => {
+                let seed = new_window_seed(h);
+                h.attach_unlaid(WIN2, seed);
+                h.app.detach_window(WIN2);
+                assert!(h.app.windows.ids().is_empty());
+            }
+            _ => unreachable!(),
+        },
+    );
+}
+
+/// 正在关的窗口（前端还没释放）不算开着：指定它时回 unknown_window，不指定时开在后面开着的
+/// 窗口里。
+#[test]
+fn a_closing_window_is_not_a_target() {
+    let (mut h, _) = host("exec cat");
+    h.attach(WIN2, 0);
+    h.app.focus_changed(WIN, true);
+    h.app.focus_changed(WIN, false);
+    h.app.focus_changed(WIN2, true);
+    phone(
+        &mut h,
+        |c, step| {
+            catalog(c, 1);
+            let lease = acquire(c, 2);
+            step("close WIN2");
+            assert_eq!(
+                code(tab_request(c, &new_tab(3, lease, "home", Some(WIN2.0)))),
+                "unknown_window"
+            );
+            assert_eq!(
+                code(tab_request(c, &new_tab(4, lease, "home", None))),
+                "tab_opened"
+            );
+            step("check");
+        },
+        |h, name| match name {
+            "close WIN2" => {
+                h.app.close_window(WIN2);
+                assert!(h.app.windows.get(WIN2).unwrap().closing);
+                assert_eq!(h.app.window_order().first(), Some(&WIN2));
+            }
+            "check" => {
+                assert_eq!(h.tabs(WIN).len(), 2, "opened in the open window");
+                assert!(h.tabs(WIN2).is_empty());
             }
             _ => unreachable!(),
         },

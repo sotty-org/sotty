@@ -196,3 +196,15 @@ fn instance_accessibility_has_one_control_and_reclaims_all_panes() {
     assert!(h.app.panes.get(first).unwrap().control.local);
     assert!(h.app.panes.get(second).unwrap().control.local);
 }
+
+/// 租约到点就不再算控制着实例，不等下一轮 tick 收回（手机的 new_tab、close_tab 按这个判断）。
+#[test]
+fn an_expired_lease_no_longer_holds_the_instance() {
+    let (mut app, _) = super::remote::host();
+    let phone = app.remote_open("Phone").unwrap();
+    let now = Instant::now();
+    let lease = app.remote_acquire_instance(phone, now).unwrap();
+    assert!(app.holds_instance(phone, lease, now));
+    assert!(!app.holds_instance(phone, lease, now + LEASE_TIME));
+    assert!(app.remote.instance.is_none());
+}
