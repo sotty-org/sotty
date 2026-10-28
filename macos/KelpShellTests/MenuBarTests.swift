@@ -184,6 +184,33 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(splitDown.keyEquivalentModifierMask, [.command, .shift])
     }
 
+    /// app_items 里的分隔线（ABI 30："Share to iPhone…" 自成一组）照原样建成分隔线，前后的项不变。
+    func testSeparatorsInTheAppItems() throws {
+        var json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(Self.json.utf8)) as? [String: Any])
+        var items = try XCTUnwrap(json["app_items"] as? [Any])
+        items.append(["kind": "separator"])
+        items.append(["kind": "command", "id": 40, "title": "Share to iPhone…", "shortcut": NSNull()])
+        json["app_items"] = items
+        let spec = try XCTUnwrap(MenuBarSpec(json: try JSONSerialization.data(withJSONObject: json)))
+        XCTAssertEqual(spec.appItems.count, 4)
+        XCTAssertEqual(spec.appItems[2], .separator)
+        XCTAssertEqual(
+            spec.appItems[3],
+            .command(id: 40, title: "Share to iPhone…", shortcut: nil, enabled: true, checked: false))
+        let commands = Commands()
+        let app = try XCTUnwrap(MenuBar.make(spec, commands: commands).items.first?.submenu)
+        XCTAssertEqual(
+            app.items.map(\.title),
+            [
+                "About Kelp", "", "Settings…", "Reload Configuration", "", "Share to iPhone…", "",
+                "Services", "", "Hide Kelp", "Hide Others", "Show All", "", "Quit Kelp",
+            ])
+        XCTAssertEqual(app.items.map(\.isSeparatorItem).filter { $0 }.count, 5)
+        let share = try XCTUnwrap(app.item(withTag: 40))
+        XCTAssertEqual(share.keyEquivalent, "")
+    }
+
     // MARK: 快捷键匹配
 
     func testKeyEquivalents() {

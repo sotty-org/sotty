@@ -22,6 +22,8 @@ final class Runtime {
     private(set) var systemStatePushed = false
     /// 设置窗口（⌘, 的 OPEN_SETTINGS_WINDOW），第一次打开时建。
     private(set) lazy var settings = SettingsWindowController(runtime: self)
+    /// Share to iPhone 面板（OPEN_REMOTE_PANEL），第一次打开时建。
+    private(set) lazy var remotePanel = RemotePanelController(runtime: self)
     /// QUIT、REPLY_TERMINATE 时调。测试换成记录调用的闭包：真的 terminate 会把 xctest 进程退掉。
     var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
     /// QUIT_RELAUNCH 来过：applicationWillTerminate 把窗口写进文件、再起新包（Relaunch.swift）。
@@ -247,6 +249,7 @@ final class Runtime {
         networkWatcher?.stop()
         networkWatcher = nil
         settings.shutdown()
+        remotePanel.shutdown()
         dragSource = nil
         for window in windows {
             window.detach(closing: !keepingWindows)
@@ -388,6 +391,11 @@ final class Runtime {
             settingsFailed(Clipboard.string(effect.data.string))
         case KELP_EFFECT_OPEN_SETTINGS_WINDOW:
             settings.open()
+        case KELP_EFFECT_OPEN_REMOTE_PANEL:
+            remotePanel.open()
+        case KELP_EFFECT_REMOTE_STATE:
+            // 带配对 token：不写日志。
+            remotePanel.update(effect.data.string)
         case KELP_EFFECT_NEW_WINDOW:
             // 不在派发途中建：派发中调回 kelp_window_new 时外观效果要等它返回以后才发（kelp.h）。
             let seed = effect.data.id

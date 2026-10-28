@@ -29,6 +29,9 @@
 		AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867345697B895C1C5B5B35CD /* PaneDrag.swift */; };
 		E6E4E817EE55DD9B0C379B9B /* QRCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 178B2E04AAB53E90AE5E5CE6 /* QRCode.swift */; };
 		70FC1C9A8FD123DA4F76CCD3 /* Relaunch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 647D5F116D98EC78FF168B0F /* Relaunch.swift */; };
+		DC938AFDE251D55157FF1336 /* RemotePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5050562933D5A0BF04C19B8C /* RemotePanel.swift */; };
+		072EF1CBEAF9F0ACE85808F2 /* RemotePanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 125B8DAD02496F7BCC2DA835 /* RemotePanelController.swift */; };
+		99C650BB820EAA6826C6125C /* RemotePanelState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 067176EB1E0C2B18CCC8BB0F /* RemotePanelState.swift */; };
 		10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49371BFBB91F2DCC5A6A95CE /* Runtime.swift */; };
 		5FA0474BE1EB873255A3E3AD /* SessionRestore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 312615F33A0FCE4E7699D470 /* SessionRestore.swift */; };
 		5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D690A99DC220880362E2842 /* SettingsImportPage.swift */; };
@@ -63,6 +66,7 @@
 		4CDDB5E6B526AC79672B4E63 /* NetworkEnvironmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 255E40B3CEDD3E0328334E8D /* NetworkEnvironmentTests.swift */; };
 		0FD88A1E740B2DB0C440E6C0 /* QRCodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 638E88DD41E686AC651FDF56 /* QRCodeTests.swift */; };
 		8A6DA5244F12118D6CC9D62C /* RelaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */; };
+		6C5F4000E791D6E972F840F3 /* RemotePanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F48F953BB1ACAAB8BEF96402 /* RemotePanelTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
 		1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40DE33C576EBA53390163975 /* SessionRestoreTests.swift */; };
 		2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */; };
@@ -145,6 +149,9 @@
 		867345697B895C1C5B5B35CD /* PaneDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneDrag.swift; sourceTree = "<group>"; };
 		178B2E04AAB53E90AE5E5CE6 /* QRCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCode.swift; sourceTree = "<group>"; };
 		647D5F116D98EC78FF168B0F /* Relaunch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Relaunch.swift; sourceTree = "<group>"; };
+		5050562933D5A0BF04C19B8C /* RemotePanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePanel.swift; sourceTree = "<group>"; };
+		125B8DAD02496F7BCC2DA835 /* RemotePanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePanelController.swift; sourceTree = "<group>"; };
+		067176EB1E0C2B18CCC8BB0F /* RemotePanelState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePanelState.swift; sourceTree = "<group>"; };
 		49371BFBB91F2DCC5A6A95CE /* Runtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime.swift; sourceTree = "<group>"; };
 		312615F33A0FCE4E7699D470 /* SessionRestore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestore.swift; sourceTree = "<group>"; };
 		7D690A99DC220880362E2842 /* SettingsImportPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsImportPage.swift; sourceTree = "<group>"; };
@@ -179,6 +186,7 @@
 		255E40B3CEDD3E0328334E8D /* NetworkEnvironmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkEnvironmentTests.swift; sourceTree = "<group>"; };
 		638E88DD41E686AC651FDF56 /* QRCodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeTests.swift; sourceTree = "<group>"; };
 		4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelaunchTests.swift; sourceTree = "<group>"; };
+		F48F953BB1ACAAB8BEF96402 /* RemotePanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePanelTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
 		40DE33C576EBA53390163975 /* SessionRestoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestoreTests.swift; sourceTree = "<group>"; };
 		90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTests.swift; sourceTree = "<group>"; };
@@ -283,6 +291,9 @@
 				867345697B895C1C5B5B35CD /* PaneDrag.swift */,
 				178B2E04AAB53E90AE5E5CE6 /* QRCode.swift */,
 				647D5F116D98EC78FF168B0F /* Relaunch.swift */,
+				5050562933D5A0BF04C19B8C /* RemotePanel.swift */,
+				125B8DAD02496F7BCC2DA835 /* RemotePanelController.swift */,
+				067176EB1E0C2B18CCC8BB0F /* RemotePanelState.swift */,
 				49371BFBB91F2DCC5A6A95CE /* Runtime.swift */,
 				312615F33A0FCE4E7699D470 /* SessionRestore.swift */,
 				7D690A99DC220880362E2842 /* SettingsImportPage.swift */,
@@ -334,6 +345,7 @@
 				255E40B3CEDD3E0328334E8D /* NetworkEnvironmentTests.swift */,
 				638E88DD41E686AC651FDF56 /* QRCodeTests.swift */,
 				4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */,
+				F48F953BB1ACAAB8BEF96402 /* RemotePanelTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
 				40DE33C576EBA53390163975 /* SessionRestoreTests.swift */,
 				90A71FA06A5A0D7F91DD4D2A /* SettingsTests.swift */,
@@ -557,6 +569,9 @@
 				AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */,
 				E6E4E817EE55DD9B0C379B9B /* QRCode.swift in Sources */,
 				70FC1C9A8FD123DA4F76CCD3 /* Relaunch.swift in Sources */,
+				DC938AFDE251D55157FF1336 /* RemotePanel.swift in Sources */,
+				072EF1CBEAF9F0ACE85808F2 /* RemotePanelController.swift in Sources */,
+				99C650BB820EAA6826C6125C /* RemotePanelState.swift in Sources */,
 				10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */,
 				5FA0474BE1EB873255A3E3AD /* SessionRestore.swift in Sources */,
 				5C02281EF108D32D17E4F3F0 /* SettingsImportPage.swift in Sources */,
@@ -598,6 +613,7 @@
 				4CDDB5E6B526AC79672B4E63 /* NetworkEnvironmentTests.swift in Sources */,
 				0FD88A1E740B2DB0C440E6C0 /* QRCodeTests.swift in Sources */,
 				8A6DA5244F12118D6CC9D62C /* RelaunchTests.swift in Sources */,
+				6C5F4000E791D6E972F840F3 /* RemotePanelTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
 				1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */,
 				2863BD57752114DB62278ADF /* SettingsTests.swift in Sources */,
