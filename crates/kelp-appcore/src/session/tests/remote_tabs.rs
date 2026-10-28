@@ -1,0 +1,307 @@
+//! 手机新建、关闭 tab，和 catalog 的 `folders`。请求都经真实 TLS 连接（loopback）走到 Session；
+//! 窗口是离屏的，不显示。
+use super::remote_direct::{catalog_of, response};
+use super::*;
+use crate::groups::GroupKey;
+use kelp_remote::client::PinnedClient;
+use kelp_remote::wire::{self, Request, Response};
+use std::path::Path;
+
+/// 离屏窗口 WIN，里面一个真内核的 tab。新 tab 的 shell 是 `/bin/sh -c script`，内核也是真的
+/// （watch 要读得出内容）。
+fn host(script: &str) -> (Offscreen, PaneId) {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.app.core_factory = Some(Box::new(|config| {
+        Box::new(kelp_vt::Terminal::new(config.clone()))
+    }));
+    h.app.test_shell = Some(("/bin/sh".into(), vec!["-c".into(), script.into()]));
+    let first = super::remote::add_terminal(&mut h.app);
+    (h, first)
+}
+
+/// 临时目录（规范化过：/var 是 /private/var 的链接）下的项目 `name`（有 .git）。
+fn project(base: &Path, name: &str) -> PathBuf {
+    let dir = base.join(name);
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    dir
+}
+fn temp_base() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    (dir, base)
+}
+
+/// 让 `pane` 的目录在 `dir` 里（按文件夹分组看的是它）。
+fn put_in(app: &mut Session, pane: PaneId, dir: &Path) {
+    app.panes.get_mut(pane).unwrap().launch_cwd = Some(Arc::from(dir));
+}
+
+/// 等到 `win` 按文件夹分组时有 `roots` 这些组（项目根在后台线程找）。
+fn wait_roots(app: &mut Session, win: WindowId, roots: &[&Path]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.process_main_queue();
+        let groups = app.folder_groups(win);
+        let found = roots.iter().all(|root| {
+            groups
+                .iter()
+                .any(|g| matches!(&g.key, GroupKey::Folder(r) if &**r == *root))
+        });
+        if found {
+            return;
+        }
+        assert!(Instant::now() < deadline, "project roots did not arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap()
+}
+fn key(root: &Path) -> String {
+    format!("folder:{}", root.display())
+}
+fn listed(folders: &[wire::Folder]) -> Vec<(String, String, String)> {
+    folders
+        .iter()
+        .map(|f| (f.key.clone(), f.title.clone(), f.path.clone()))
+        .collect()
+}
+fn home_entry() -> (String, String, String) {
+    ("home".into(), "Home".into(), home().display().to_string())
+}
+
+/// folders 按文件夹分组的规则从所有窗口的 tab 推出：窗口从前到后、窗口里按侧栏的组序，去重，
+/// 没有目录的 tab（Other）不列，最后是 Home。按状态分组、不分组时照样给；按文件夹分组时 key 和
+/// tabs[].group.key 相同。
+#[test]
+fn folders_follow_the_folder_grouping_in_every_grouping() {
+    let (_tmp, base) = temp_base();
+    let (a, b, c) = (
+        project(&base, "a"),
+        project(&base, "b"),
+        project(&base, "c"),
+    );
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.attach(WIN2, 0);
+    let ta = open_fake_tab(&mut h.app, "exec sleep 30", Some(a.join("src")));
+    let tb = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let ta2 = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let other = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let tc = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    let tb2 = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    put_in(&mut h.app, ta.pane, &a.join("src"));
+    put_in(&mut h.app, tb.pane, &b);
+    put_in(&mut h.app, ta2.pane, &a);
+    put_in(&mut h.app, tc.pane, &c);
+    put_in(&mut h.app, tb2.pane, &b.join("src"));
+    let _ = other;
+    // WIN2 先成为 key window，再换成 WIN：WIN 在前。
+    h.app.focus_changed(WIN2, true);
+    h.app.focus_changed(WIN2, false);
+    h.app.focus_changed(WIN, true);
+    h.app.set_group_by(GroupBy::Status);
+    wait_roots(&mut h.app, WIN, &[&a, &b]);
+    wait_roots(&mut h.app, WIN2, &[&c, &b]);
+    let connection = h.app.remote_open("Phone").unwrap();
+    let expected = vec![
+        (key(&a), "a".to_owned(), a.display().to_string()),
+        (key(&b), "b".to_owned(), b.display().to_string()),
+        (key(&c), "c".to_owned(), c.display().to_string()),
+        home_entry(),
+    ];
+    let catalog = catalog_of(&mut h.app, connection);
+    assert_eq!(listed(&catalog.folders), expected, "grouped by status");
+    assert_eq!(
+        catalog.folder_dirs,
+        [&a, &b, &c, &home()].map(|p| Arc::<Path>::from(p.as_path()))
+    );
+    h.app.set_group_by(GroupBy::None);
+    assert_eq!(
+        listed(&catalog_of(&mut h.app, connection).folders),
+        expected,
+        "not grouped"
+    );
+    h.app.set_group_by(GroupBy::Folder);
+    let catalog = catalog_of(&mut h.app, connection);
+    assert_eq!(listed(&catalog.folders), expected, "grouped by folder");
+    let group_of = |tab: TabId| {
+        catalog
+            .tabs
+            .iter()
+            .find(|t| t.tab == tab.get())
+            .and_then(|t| t.group.clone())
+            .map(|g| g.key)
+    };
+    assert_eq!(group_of(ta.tab), Some(key(&a)));
+    assert_eq!(group_of(ta2.tab), Some(key(&a)));
+    assert_eq!(group_of(tb2.tab), Some(key(&b)));
+    assert_eq!(group_of(tc.tab), Some(key(&c)));
+    assert_eq!(group_of(other.tab).as_deref(), Some("other"));
+
+    // WIN2 到前面：它的组先列。
+    h.app.focus_changed(WIN, false);
+    h.app.focus_changed(WIN2, true);
+    let catalog = catalog_of(&mut h.app, connection);
+    assert_eq!(
+        catalog
+            .folders
+            .iter()
+            .map(|f| f.key.clone())
+            .collect::<Vec<_>>(),
+        [key(&c), key(&b), key(&a), "home".into()]
+    );
+}
+
+/// 最多 32 项，最后一项是 Home；key 重复的只留第一个；同名的项目根标题往上加目录区分。
+#[test]
+fn folders_are_capped_with_home_last() {
+    use crate::session::remote_direct::{MAX_FOLDERS, direct_folders};
+    let roots: Vec<Arc<Path>> = (0..40)
+        .map(|i| Arc::from(Path::new(&format!("/p/{i}/kelp"))))
+        .collect();
+    let mut with_dup = roots.clone();
+    with_dup.insert(1, roots[0].clone());
+    let (folders, dirs) = direct_folders(&with_dup, Some(Path::new("/Users/someone")));
+    assert_eq!(folders.len(), MAX_FOLDERS);
+    assert_eq!(MAX_FOLDERS, 32);
+    assert_eq!(dirs.len(), MAX_FOLDERS);
+    assert_eq!(dirs[..31], roots[..31]);
+    assert_eq!(folders[0].key, "folder:/p/0/kelp");
+    assert_eq!(
+        folders[1].key, "folder:/p/1/kelp",
+        "the duplicate is dropped"
+    );
+    assert_eq!(folders[0].title, "kelp — 0");
+    let last = folders.last().unwrap();
+    assert_eq!(
+        (last.key.as_str(), last.title.as_str(), last.path.as_str()),
+        ("home", "Home", "/Users/someone")
+    );
+    assert_eq!(&*dirs[31], Path::new("/Users/someone"));
+    let (folders, _) = direct_folders(&roots[..2], None);
+    assert_eq!(folders.len(), 2, "no HOME, no Home");
+}
+
+/// 客户端线程跑 `body`；它调 `step(name)` 时停下，主线程跑 `on(h, name)` 再放行。主线程平时一直
+/// 转 Session；`hold` 这一步之后不转（请求在主线程队列里等着），到下一步再转。
+fn phone(
+    h: &mut Offscreen,
+    body: impl FnOnce(&mut PinnedClient, &dyn Fn(&'static str)) + Send + 'static,
+    mut on: impl FnMut(&mut Offscreen, &'static str),
+) {
+    let pair = h
+        .app
+        .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
+        .unwrap();
+    let (step_tx, step_rx) = mpsc::channel::<&'static str>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let client = std::thread::spawn(move || {
+        let mut c = PinnedClient::connect(&pair, "Test phone").unwrap();
+        let step = |name| {
+            step_tx.send(name).unwrap();
+            go_rx.recv().unwrap();
+        };
+        body(&mut c, &step);
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut held = false;
+    while !client.is_finished() {
+        if !held {
+            h.app.process_main_queue();
+            h.app.tick(Instant::now());
+        }
+        if let Ok(name) = step_rx.try_recv() {
+            held = name == "hold";
+            on(h, name);
+            go_tx.send(()).unwrap();
+        }
+        assert!(Instant::now() < deadline, "the phone did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    client.join().unwrap();
+    while !h.app.direct.peers.is_empty() {
+        h.app.process_main_queue();
+        h.app.tick(Instant::now());
+        assert!(Instant::now() < deadline, "disconnect was not delivered");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.app.stop_remote_direct();
+}
+
+struct Listed {
+    folders: Vec<wire::Folder>,
+    tabs: Vec<wire::Tab>,
+    terminals: Vec<wire::Terminal>,
+}
+fn catalog(c: &mut PinnedClient, id: u64) -> Listed {
+    c.send(&Request::Catalog { id }).unwrap();
+    match response(c, id) {
+        Response::Catalog {
+            folders,
+            tabs,
+            terminals,
+            ..
+        } => Listed {
+            folders,
+            tabs,
+            terminals,
+        },
+        _ => panic!("catalog"),
+    }
+}
+/// 等一份满足 `wanted` 的推送（id 0）。
+fn pushed(c: &mut PinnedClient, wanted: impl Fn(&Listed) -> bool) -> Listed {
+    loop {
+        if let Response::Catalog {
+            id: 0,
+            folders,
+            tabs,
+            terminals,
+            ..
+        } = c.receive().unwrap()
+        {
+            let listed = Listed {
+                folders,
+                tabs,
+                terminals,
+            };
+            if wanted(&listed) {
+                return listed;
+            }
+        }
+    }
+}
+/// folders 参与"变了才推送"：只是多了一个项目根（tab 和 terminal 都没变）也推一次新的 catalog。
+#[test]
+fn a_new_folder_alone_is_pushed() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let (mut h, first) = host("exec cat");
+    let folder = key(&repo);
+    phone(
+        &mut h,
+        move |c, step| {
+            let before = catalog(c, 1);
+            assert_eq!(
+                before
+                    .folders
+                    .iter()
+                    .map(|f| f.key.as_str())
+                    .collect::<Vec<_>>(),
+                ["home"]
+            );
+            step("move");
+            let after = pushed(c, |l| l.folders.len() == 2);
+            assert_eq!(after.folders[0].key, folder);
+            assert_eq!(after.folders[0].title, "repo");
+            assert!(after.tabs == before.tabs, "tabs unchanged");
+            assert!(after.terminals == before.terminals, "terminals unchanged");
+        },
+        |h, _| {
+            put_in(&mut h.app, first, &repo.join("src"));
+            wait_roots(&mut h.app, WIN, &[&repo]);
+        },
+    );
+}

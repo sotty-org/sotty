@@ -269,14 +269,31 @@ impl Session {
     }
 
     /// 每个窗口现在的侧栏分组，按侧栏的规则现算（[`Session::sidebar_groups`]）。不用上一帧画出来
-    /// 的组：被遮挡的窗口不画帧，那份组会停在旧状态上，和 catalog 里的状态对不上。不分组时为空。
-    /// 只在有连接时调。
+    /// 的组：被遮挡的窗口不画帧，那份组会停在旧状态上，和 catalog 里的状态对不上。不分组的窗口
+    /// 没有。另外按文件夹分组的规则推出 catalog 的 `folders`（[`Session::folder_groups`]），
+    /// 侧栏按什么分组都给。只在有连接时调。
     pub(super) fn direct_groups(&mut self) -> DirectGroups {
-        self.windows
+        let sidebar: HashMap<WindowId, Vec<crate::groups::Group>> = self
+            .windows
             .ids()
             .into_iter()
             .filter_map(|win| Some((win, self.sidebar_groups(win)?)))
-            .collect()
+            .collect();
+        let mut folders: Vec<Arc<std::path::Path>> = Vec::new();
+        for win in self.window_order() {
+            let groups = match sidebar.get(&win) {
+                Some(groups) if self.group_by == GroupBy::Folder => groups.clone(),
+                _ => self.folder_groups(win),
+            };
+            for group in groups {
+                if let GroupKey::Folder(root) = group.key
+                    && !folders.contains(&root)
+                {
+                    folders.push(root);
+                }
+            }
+        }
+        DirectGroups { sidebar, folders }
     }
 
     pub(super) fn direct_catalog(
@@ -336,10 +353,14 @@ impl Session {
             .as_ref()
             .map(|s| s.fonts().list())
             .unwrap_or_default();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let (folders, folder_dirs) = direct_folders(&groups.folders, home.as_deref());
         Ok(Catalog {
             terminals,
             tabs,
             fonts,
+            folders,
+            folder_dirs,
         })
     }
 
@@ -359,7 +380,7 @@ impl Session {
             let Some(ws) = self.windows.get(win) else {
                 continue;
             };
-            let groups = groups.get(&win);
+            let groups = groups.sidebar.get(&win);
             let titles = groups.map(|g| crate::groups::titles(g, home.as_deref()));
             let params = ws.view.as_ref().map_or(
                 LayoutParams {
@@ -430,7 +451,7 @@ impl Session {
         let groups = if publish_catalog {
             self.direct_groups()
         } else {
-            DirectGroups::new()
+            DirectGroups::default()
         };
         let mut peers = std::mem::take(&mut self.direct.peers);
         for peer in peers.values_mut() {
@@ -498,8 +519,54 @@ impl Session {
     }
 }
 
-/// 窗口 → 现在的侧栏分组。
-pub(super) type DirectGroups = HashMap<WindowId, Vec<crate::groups::Group>>;
+/// 现算的分组（[`Session::direct_groups`]）。
+#[derive(Default)]
+pub(super) struct DirectGroups {
+    /// 窗口 → 现在的侧栏分组；不分组的窗口没有。
+    sidebar: HashMap<WindowId, Vec<crate::groups::Group>>,
+    /// 按文件夹分组的项目根：窗口从前到后，窗口里按侧栏的组序，去重。
+    folders: Vec<Arc<std::path::Path>>,
+}
+
+/// catalog 最多列几个文件夹，含最后的 Home。
+pub(super) const MAX_FOLDERS: usize = 32;
+
+/// catalog 的 `folders` 和对应的目录：项目根按 `roots` 的顺序，最多 [`MAX_FOLDERS`] - 1 个，
+/// key 与按文件夹分组时 `tabs[].group.key` 相同，标题按侧栏的规则（重名的往上加目录，这里在
+/// 所有窗口的项目根之间区分）；最后是 Home。没有 `HOME` 时不列 Home。
+pub(super) fn direct_folders(
+    roots: &[Arc<std::path::Path>],
+    home: Option<&std::path::Path>,
+) -> (Vec<wire::Folder>, Vec<Arc<std::path::Path>>) {
+    let mut keys = HashSet::new();
+    let roots: Vec<Arc<std::path::Path>> = roots
+        .iter()
+        // 非 UTF-8 的路径替换以后可能撞 key；撞了只留第一个，key 才能对回唯一的目录。
+        .filter(|root| keys.insert(group_key(&GroupKey::Folder((*root).clone()))))
+        .take(MAX_FOLDERS - 1)
+        .cloned()
+        .collect();
+    let titles = crate::groups::folder_titles(&roots, home);
+    let mut folders: Vec<wire::Folder> = roots
+        .iter()
+        .zip(titles)
+        .map(|(root, title)| wire::Folder {
+            key: group_key(&GroupKey::Folder(root.clone())),
+            title,
+            path: root.to_string_lossy().into_owned(),
+        })
+        .collect();
+    let mut dirs = roots;
+    if let Some(home) = home {
+        folders.push(wire::Folder {
+            key: "home".into(),
+            title: "Home".into(),
+            path: home.to_string_lossy().into_owned(),
+        });
+        dirs.push(Arc::from(home));
+    }
+    (folders, dirs)
+}
 
 fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> Response {
     Response::Catalog {
@@ -508,7 +575,7 @@ fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> R
         control,
         tabs: catalog.tabs.clone(),
         fonts: catalog.fonts.clone(),
-        folders: Vec::new(),
+        folders: catalog.folders.clone(),
     }
 }
 

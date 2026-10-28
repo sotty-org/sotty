@@ -97,6 +97,10 @@ pub(crate) struct Catalog {
     pub terminals: Vec<wire::Terminal>,
     pub tabs: Vec<wire::Tab>,
     pub fonts: Vec<wire::Font>,
+    pub folders: Vec<wire::Folder>,
+    /// 和 `folders` 一一对应的目录。`new_tab` 只按这里找目录：客户端给的是 key，给不出路径；
+    /// `folders[].path` 是给人看的（非 UTF-8 的路径经过替换）。
+    pub folder_dirs: Vec<std::sync::Arc<std::path::Path>>,
 }
 pub(crate) struct Peer {
     pub id: u64,

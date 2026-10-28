@@ -6,7 +6,7 @@ use kelp_remote::{
     wire::{Input, Request, Response},
 };
 
-fn response_id(response: &Response) -> Option<u64> {
+pub(super) fn response_id(response: &Response) -> Option<u64> {
     match response {
         Response::Welcome { id, .. }
         | Response::Catalog { id, .. }
@@ -20,7 +20,7 @@ fn response_id(response: &Response) -> Option<u64> {
         Response::State(_) => None,
     }
 }
-fn response(client: &mut PinnedClient, id: u64) -> Response {
+pub(super) fn response(client: &mut PinnedClient, id: u64) -> Response {
     loop {
         let next = client.receive().unwrap();
         if response_id(&next) == Some(id) {
@@ -363,7 +363,7 @@ fn direct_instance_lease_survives_view_switches_and_uses_one_sequence() {
 }
 
 /// 像 Session 回 catalog 请求那样，先现算分组再生成。
-fn catalog_of(
+pub(super) fn catalog_of(
     app: &mut Session,
     connection: crate::remote::Connection,
 ) -> crate::remote_direct::Catalog {
@@ -568,6 +568,7 @@ fn pushed_catalog(c: &mut PinnedClient) -> crate::remote_direct::Catalog {
             terminals,
             tabs,
             fonts,
+            folders,
             ..
         } = c.receive().unwrap()
         {
@@ -575,6 +576,8 @@ fn pushed_catalog(c: &mut PinnedClient) -> crate::remote_direct::Catalog {
                 terminals,
                 tabs,
                 fonts,
+                folders,
+                folder_dirs: Vec::new(),
             };
         }
     }

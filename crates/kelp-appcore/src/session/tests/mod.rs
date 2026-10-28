@@ -12,6 +12,8 @@ mod remote_direct;
 mod remote_instance;
 #[cfg(unix)]
 mod remote_share;
+#[cfg(target_os = "macos")]
+mod remote_tabs;
 
 const GRID: GridSize = GridSize {
     cols: 80,
