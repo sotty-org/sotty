@@ -184,7 +184,9 @@ impl Session {
             self.fill_new_window(win);
         }
         self.started = true;
-        // 上次退出时在共享给 iPhone：接着监听（身份在后台读）。
+        // 上次退出时在共享给 iPhone：接着监听（身份在后台读）。前端在 kelp_app_start 之前报的
+        // 网络环境这时还在队列里，先用上，主机名和主网卡才是真的。
+        self.take_queued_network();
         self.share_resume();
     }
 

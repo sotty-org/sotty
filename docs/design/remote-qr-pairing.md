@@ -264,7 +264,8 @@ kelp_string_s kelp_remote_event(kelp_app_t app, const char *json);
 void kelp_remote_close(kelp_app_t app);
 
 /*
- * 网络环境（ABI 30）。启动时在 kelp_app_start 之前调一次，之后 SCDynamicStore 报变化时调。
+ * 网络环境（ABI 30）。启动时在 kelp_app_start 之前调一次（kelp_app_start 先用上排着的，再恢复
+ * 共享），之后 SCDynamicStore 报变化时调。
  * json 以 \0 结尾：{"local_host_name": "HenrydeMacBook-Pro" | null, "primary_interface": "en0" | null}
  * 地址由 Rust 自己用 getifaddrs 列。只往队列里发消息，任何回调里都可以调。
  */
@@ -273,7 +274,7 @@ void kelp_app_set_network(kelp_app_t app, const char *json);
 
 菜单：`kelp_app_menu_spec` 的 `app_items` 里多一项 command "Share to iPhone…"（新命令号），JSON 格式不变。
 
-实现时和草案的差别（以 kelp.h 为准）：状态里多了 `can_stop`（Stop 能不能点）；phase 是 listening 时 `message` 不是 null 表示提醒（例如身份没存进钥匙串），显示在二维码下面，不是错误。菜单项前面有分隔线：`app_items` 现在会出现 separator 项。
+实现时和草案的差别（以 kelp.h 为准）：`kelp_app_set_network` 只往队列里发消息，`kelp_app_start` 末尾恢复共享时这条消息还没处理；所以 start 先把队列里的网络消息当场取出来、用上最后一份，别的消息按原来的顺序留到下一轮（取舍见实现报告：比"等第一份网络信息到了再恢复"少一个永远等不到的情况，不加定时）。状态里多了 `can_stop`（Stop 能不能点）；phase 是 listening 时 `message` 不是 null 表示提醒（例如身份没存进钥匙串），显示在二维码下面，不是错误。菜单项前面有分隔线：`app_items` 现在会出现 separator 项。
 
 Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `string` 或不带数据）；abi.rs 的布局测试加两个效果号。kelp-ffi 的 `kelp_remote_*` 只把 JSON 转给 appcore 的 RemoteShare 模块。
 

@@ -63,6 +63,24 @@ impl Session {
         self.share_apply();
     }
 
+    /// 启动时：队列里已经有的网络环境（`kelp_app_set_network` 只发消息）当场用上最后一份，别的
+    /// 消息按原来的顺序留到下一轮。不排去抖的重扫：接着的恢复自己扫一次，没在恢复时也不用扫。
+    pub(super) fn take_queued_network(&mut self) {
+        self.main_queue.take_into(&mut self.main_batch);
+        let mut env = None;
+        let mut rest = Vec::with_capacity(self.main_batch.len());
+        for msg in self.main_batch.drain(..) {
+            match msg {
+                MainMsg::RemoteNetwork(latest) => env = Some(latest),
+                other => rest.push(other),
+            }
+        }
+        self.main_batch = rest;
+        if let Some(env) = env {
+            self.share.env = env;
+        }
+    }
+
     fn share_prefs(&self) -> Option<RemotePrefs> {
         let table = self.share.table?;
         table.get(&state_file::load(self.state_path.as_deref()?))

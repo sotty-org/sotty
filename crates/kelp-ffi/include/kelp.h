@@ -1639,8 +1639,10 @@ kelp_string_s kelp_remote_event(kelp_app_t app, const char *json);
 void kelp_remote_close(kelp_app_t app);
 
 /*
- * 网络环境。启动时在 kelp_app_start 之前调一次，之后 SCDynamicStore 报 IPv4、IPv6、主网卡或主机名
- * 变化时调，面板回到前面时也调一次。json 以 \0 结尾，只在调用期间有效：
+ * 网络环境。启动时在 kelp_app_start 之前调一次：kelp_app_start 先用上排着的最后一份，再按上次的
+ * 网络恢复共享（没调过时按两项都是 null 恢复，局域网的 host 是 IP，之后报来时再换成 .local）。之后
+ * SCDynamicStore 报 IPv4、IPv6、主网卡或主机名变化时调，面板回到前面时也调一次。json 以 \0 结尾，
+ * 只在调用期间有效：
  *   {"local_host_name": "HenrydeMacBook-Pro" | null, "primary_interface": "en0" | null}
  * local_host_name 是 SCDynamicStoreCopyLocalHostName（不带 ".local"），primary_interface 是
  * State:/Network/Global/IPv4 的 PrimaryInterface。地址由 Rust 自己用 getifaddrs 列，300 ms 去抖。

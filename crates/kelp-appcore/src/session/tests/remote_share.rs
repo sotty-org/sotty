@@ -88,10 +88,11 @@ fn pairing(view: &serde_json::Value) -> Pairing {
     serde_json::from_str(view["pairing"].as_str().expect("pairing while listening")).unwrap()
 }
 
-/// 网络环境报了变化，过了去抖的时间。
+/// 网络环境报了变化（主机名、主网卡照旧），过了去抖的时间。
 fn network_changed(app: &mut Session, available: Available) {
     app.share.fake = Some(available);
-    app.share_network(Default::default());
+    let env = app.share.env.clone();
+    app.share_network(env);
     app.share_tick(Instant::now() + RESCAN_DELAY * 2);
 }
 
@@ -612,6 +613,47 @@ fn a_command_line_share_stops_when_its_reply_cannot_be_sent() {
         .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
         .unwrap();
     assert!(reaches(&mut app, &pair));
+    app.stop_remote_direct();
+}
+
+/// 启动时恢复共享，用的是 kelp_app_start 之前报的网络环境（那时还在队列里）；别的排着的消息
+/// 照原来的顺序留到下一轮。
+#[test]
+fn resuming_at_start_uses_the_network_reported_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.toml");
+    let mut saved = state_file::State::default();
+    RemoteTable::Remote.set(
+        &mut saved,
+        state_file::RemotePrefs {
+            sharing: true,
+            network: Some(state_file::RemoteNetwork::Lan),
+        },
+    );
+    state_file::save(&state, &saved).unwrap();
+    let mut app = session(&clipboard(), Arc::new(NoWake));
+    app.set_state_path(Some(state));
+    app.set_remote_store_for_test(Arc::new(MemoryStore::default()), Some(RemoteTable::Remote));
+    app.share.fake = Some(lan());
+    app.share.first_port = free_ports();
+    let (list_tx, list_rx) = mpsc::channel();
+    app.main_tx().send(MainMsg::SessionList(list_tx, false));
+    for name in ["kelp-old-name", "kelp-test-host"] {
+        let json = format!(r#"{{"local_host_name":"{name}","primary_interface":null}}"#);
+        app.main_tx().send(MainMsg::RemoteNetwork(
+            crate::remote_net::NetworkEnv::parse(Some(&json)),
+        ));
+    }
+    app.start();
+    settle(&mut app, lan());
+    assert_eq!(app.share.phase, Phase::Listening);
+    assert_eq!(app.share_deadline(), None, "no extra rescan was queued");
+    let view = open(&mut app);
+    assert_eq!(view["host"], "kelp-test-host.local", "the latest report");
+    assert_eq!(pairing(&view).host, "kelp-test-host.local");
+    assert!(list_rx.try_recv().is_err(), "left for the next turn");
+    app.process_main_queue();
+    assert!(list_rx.try_recv().is_ok());
     app.stop_remote_direct();
 }
 
