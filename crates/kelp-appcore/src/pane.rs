@@ -644,21 +644,19 @@ impl Pane {
         self.send(PtyMsg::Resize(pty_size(size)));
     }
 
-    /// 非本地控制时桌面显示的说明。设备名在连接入口已清理。
-    pub fn control_label(&self) -> Option<String> {
-        use crate::remote::Owner;
-        match self.control.owner() {
-            Owner::Local => None,
-            Owner::Remote {
-                device,
-                connected: true,
-            } => Some(format!("Controlled by {device}")),
-            Owner::Remote {
-                device,
-                connected: false,
-            } => Some(format!("{device} disconnected")),
-            Owner::Unowned => Some("No device is controlling this terminal".into()),
+    /// 非本地控制时这个 pane 顶部控制条上的说明。设备名在连接入口已清理。
+    pub fn control_notice(&self) -> Option<crate::remote_chrome::Notice> {
+        crate::remote_chrome::Notice::for_terminal(&self.control.owner())
+    }
+
+    /// 手机改过尺寸、不在本地控制时：改尺寸的设备名和终端现在的尺寸，桌面上把手机看到的范围
+    /// 框出来。
+    pub fn phone_frame(&self) -> Option<(&str, GridSize)> {
+        if self.control.local {
+            return None;
         }
+        let device = self.control.sized_by.as_deref()?;
+        Some((device, self.size()))
     }
 
     pub(crate) fn remote_resize(

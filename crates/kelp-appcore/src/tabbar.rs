@@ -2046,7 +2046,7 @@ fn tab_background(layout: &Layout, t: Rect) -> Rect {
 
 /// 圆角虚线框。kelp-render 没有虚线图元，用现有的拼：直边是一段段短矩形，四个角各画一次
 /// 圆角描边，裁到靠角的一小块，只留中间一段弧当作一段虚线。
-fn dashed_outline(ui: &mut UiList, r: Rect, radius: f32, color: Rgba) {
+pub(crate) fn dashed_outline(ui: &mut UiList, r: Rect, radius: f32, color: Rgba) {
     let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     // 角上留的弧，两端离直边起点各 (1 - CORNER) × radius。
     const CORNER: f32 = 0.7;

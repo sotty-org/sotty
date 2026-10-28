@@ -1,6 +1,8 @@
 use super::*;
 
 mod chrome_reserve;
+#[cfg(unix)]
+mod control_ui;
 mod frame_wake;
 mod layers;
 #[cfg(unix)]
