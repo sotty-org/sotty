@@ -1,6 +1,6 @@
 # 扫码配对 iPhone（Mac 端）
 
-状态：orchestrator 审过，第 14 节的问题已定（2026-10-28），实现中。协议仍是 `remote-direct-wire.md` 的 v2，`Pairing` 加一个可选字段 `addresses`（§4.2），`version` 不变。
+状态：orchestrator 审过，第 14 节的问题已定（2026-10-28）。Rust 部分已实现（dev/kelp-remote-qr），Swift 面板未做。协议仍是 `remote-direct-wire.md` 的 v2，`Pairing` 加一个可选字段 `addresses`（§4.2），`version` 不变。
 
 标注：【实测】本机跑过命令看到的；【代码】读当前分支代码确认的；【文档】Apple 文档或通行做法，没在本机验证；【推断】由前两者推出来的；【待验证】要真机或用户手动确认；【待用户定】产品决定。
 
@@ -74,6 +74,7 @@
 - 地址集合变了（DHCP 换址、切 Wi‑Fi、Tailscale 断开）就重绑：kelp-remote 的 Server 改成可以增删监听地址，身份和已有连接不动。地址消失的连接靠现有的 30 秒空闲超时收掉。
 - 端口：第一次生成身份时从 9237 试到 9246，找所有要绑的地址上都空闲的那个，记进身份（端口是配对的一部分）。以后固定；被占时报 "Port 9237 is in use by another app."，不悄悄换端口（换了手机反正连不上）。Reset Pairing 重新从 9237 找。Debug 和 Release 同时开时，后开的那个第一次生成身份会拿到 9238，各自记住。
 - std 的 `TcpListener::bind` 在 Unix 上设 SO_REUSEADDR，别的程序占着 `0.0.0.0:9237` 时我们绑具体地址可能成功，抢走那个地址上的连接【推断，BSD 语义】。少见，记一笔，不处理。
+- 刚关掉的监听要等所有持有它的进程都关了才真的释放：开 tab 时 fork 出来的子进程在 exec 之前拿着 Kelp 全部 fd 的副本，这一小段时间里重绑同一个端口会报端口被占【实测：appcore 测试并行跑、别的测试在开终端时，这组测试 20 轮里 7 轮重绑失败；这组测试不开终端时 30 轮 0 次】。产品里开 tab 和重绑都在主线程，窗口在亚毫秒级，撞上时显示端口被占，下次网络变化或再选一次网络就恢复【推断】。不加定时重试（会在 error 时多出唤醒）。
 - 防火墙提示见 §6.2。
 
 ## 5. 身份和钥匙串
@@ -123,7 +124,7 @@
 
 ### 6.1 空闲开销和测量计划
 
-现状【代码】：`Server::start` 起一个 `kelp-remote` 线程跑 `block_on`，加上 `worker_threads(2)` 的多线程 tokio runtime（server.rs:285），共 3 个线程，blocking 池按需起。`direct_tick` 在 `peers` 为空时直接返回，不跑每秒一次的 catalog（session/remote_direct.rs:440）。`start_remote_direct` 一开始共享就在后台算字体哈希。
+改动前【代码】：`Server::start` 起一个 `kelp-remote` 线程跑 `block_on`，加上 `worker_threads(2)` 的多线程 tokio runtime（server.rs:285），共 3 个线程，blocking 池按需起。`direct_tick` 在 `peers` 为空时直接返回，不跑每秒一次的 catalog（session/remote_direct.rs:440）。`start_remote_direct` 一开始共享就在后台算字体哈希。
 
 【推断】没有连接时 `serve` 只在 `accept` 和 stop 信号上等，没有定时器，tokio 的 worker 应该都停在 park 里，唤醒接近 0；要测。一直监听以后，字体哈希会变成每次启动都算一遍（几 MB 到几十 MB 的读和 SHA-256），这一项是确定的启动开销。
 
@@ -144,6 +145,12 @@
 | 启动开销 | `sharing = true` 启动 vs 关着 | 启动到第一帧的时间；字体哈希推迟前后各测 |
 
 验收线（2026-10-28 定）：监听无连接时和不共享相比，唤醒、CPU 在噪声内，线程只多 1 个，RSS 多不超过 2 MiB。
+
+实现后（`current_thread` runtime，字体哈希推迟到第一台手机认证后）：
+
+- 【实测】离屏、只量 kelp-remote 的服务端（`server/tests.rs` 的 `idle_listening_cost`，debug 构建，测试进程里只有它；显示器醒着），不共享和监听 127.0.0.1 无连接交替 3 轮，每段先等 5 s 再用 `top -l 2 -s 30` 量 30 s：线程 2 → 3（每轮都是只多 `kelp-remote` 一个）；CPU 每段都是 0.0%；空闲唤醒（top 的 IDLEW，累计值）整个 3.5 分钟一共 2 次，第 1 轮监听那段 1 次，之后各段 0 次；RSS 不共享 4976/5888/5936 KiB、监听 5776/5952/5520 KiB，差 +800/+64/−416 KiB，在噪声里，没超过 2 MiB。
+- 没量的：整个 Kelp.app 里的同样对比（要开真窗口）、`powermetrics` 的唤醒（要 sudo）、catalog 每秒开销、启动开销。前两项是手动 M11；后两项只在有手机连着时、或者启动时发生，这次没做。
+- 【代码】Session 一侧空闲时不加线程：读写身份的线程（钥匙串、文件）做完就退出；`direct_tick` 没有手机时直接返回；`share_deadline` 只在网络变化的 300 ms 去抖期间有值。
 
 ### 6.2 暴露面
 
@@ -256,6 +263,8 @@ void kelp_app_set_network(kelp_app_t app, const char *json);
 
 菜单：`kelp_app_menu_spec` 的 `app_items` 里多一项 command "Share to iPhone…"（新命令号），JSON 格式不变。
 
+实现时和草案的差别（以 kelp.h 为准）：状态里多了 `can_stop`（Stop 能不能点）；phase 是 listening 时 `message` 不是 null 表示提醒（例如身份没存进钥匙串），显示在二维码下面，不是错误。菜单项前面有分隔线：`app_items` 现在会出现 separator 项。
+
 Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `string` 或不带数据）；abi.rs 的布局测试加两个效果号。kelp-ffi 的 `kelp_remote_*` 只把 JSON 转给 appcore 的 RemoteShare 模块。
 
 ## 11. IPC 和 CLI
@@ -268,8 +277,10 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 
 ## 12. kelp-remote 的改动（实现时）
 
-- `Identity { cert_der, key_pkcs8, token }`，`Identity::generate()`；Debug 打码。
-- `Server::start(listeners: &[SocketAddr], identity: &Identity, sink)`，`ServerHandle::set_listeners(&[SocketAddr]) -> 每个地址的结果`。
+实现后的接口（和上面草案的差别：`start` 不带地址，先起服务端，再 `set_listeners`）：
+
+- `Identity::generate()` / `Identity::from_parts(cert_der, key_pkcs8, token)`，`fingerprint()`；Debug 打码。
+- `Server::start(&Identity, sink)` 不监听；`ServerHandle::set_listeners(&[SocketAddr]) -> Vec<(SocketAddr, io::Result<SocketAddr>)>`（去重；移除的等它关掉再返回，最多 1 s）；`local_addrs()`；`pairing(host)` 的端口取第一个监听。
 - 加载时校验私钥和证书配对，不配对按"解析不了"处理。
 - 未认证限额、合计超时、按 IP 退避（§6.2）；runtime 改 `current_thread`（§6.1，按测量定）。
 - appcore：字体哈希从"开始共享"挪到"第一台手机认证成功"。
@@ -293,6 +304,8 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 - M3 退出 Kelp（在共享），重开：不开面板就在监听，手机不用重扫，连上后是 View Only；全程没有钥匙串框。Stop 后重开不监听。
 - M3b 上次选 Tailscale，关掉 Tailscale 再开 Kelp：不监听、面板显示 "Tailscale isn't connected."，局域网上连不上；打开 Tailscale 后自动开始。
 - M4 换 Wi‑Fi 或续租换 IP：手机重连成功（`.local`）。
+- M4b `.local` 解析不了的网络（访客 Wi‑Fi、或手机上临时关掉 mDNS 不方便时，用改过电脑名的旧配对）：手机按 `addresses` 里的 IP 连上。这一条要 iOS 那边实现了回退才能测。
+- M4c 手机连着时关掉 Wi‑Fi 再打开：面板先显示 "No local network found."，地址回来后自动监听，手机重连成功、指纹不变。
 - M5 Reset Pairing，手机连着：手机立刻断开、旧配对连不上、新二维码能连。
 - M6 先在终端里 `nc -l 9237`，再全新配对：端口是 9238；关掉 nc、Reset 后回到 9237。
 - M7 钥匙串授权框（核实 §5.3 的推断）：Release 不带 KELP_SIGN_IDENTITY 装一次，开共享（第一次写入，不应弹）；重编再装，开面板选网络，应弹 "wants to use your confidential information"。点 Deny 时面板显示错误、不崩。
