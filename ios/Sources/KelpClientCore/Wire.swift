@@ -23,10 +23,15 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
     public let port: UInt16
     public let fingerprint: String
     public let token: String
+    /// Other addresses of the same Mac, tried in order when `host` cannot be reached. On a local
+    /// network `host` is the Mac's `.local` name and these are its IP addresses, primary interface
+    /// first; older Macs and Tailscale pairings leave it out.
+    public let addresses: [String]?
     public var description: String { "Pairing(<redacted>)" }
     /// `dump` and debugger summaries go through the mirror; keep the token out of them too.
     public var customMirror: Mirror {
-        Mirror(self, children: ["version": version, "host": host, "port": port, "fingerprint": fingerprint, "token": "<redacted>"], displayStyle: .struct)
+        Mirror(self, children: ["version": version, "host": host, "port": port, "addresses": addresses as Any, "fingerprint": fingerprint,
+                                "token": "<redacted>"], displayStyle: .struct)
     }
     public init(data: Data) throws {
         guard data.count <= 4096 else { throw ClientError.invalidPairing }
@@ -41,9 +46,26 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
     public func validate() throws {
         let hex = CharacterSet(charactersIn: "0123456789abcdef")
         guard version == 2 else { throw ClientError.incompatibleVersion }
-        guard port != 0, !host.isEmpty, host.utf8.count <= 253,
-              !host.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+        guard port != 0, Self.isAddress(host), (addresses ?? []).count <= 16, (addresses ?? []).allSatisfy(Self.isAddress),
               [fingerprint, token].allSatisfy({ $0.utf8.count == 64 && $0.unicodeScalars.allSatisfy(hex.contains) }) else { throw ClientError.invalidPairing }
+    }
+    private static func isAddress(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 253
+            && !name.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) })
+    }
+
+    /// At most this many addresses are tried per connection. Each one that cannot be reached costs
+    /// up to `DialTiming.attempt`, so the worst case stays close to the single-address deadline.
+    public static let dialLimit = 4
+
+    /// The addresses to try, in order: the one that last worked (when it still belongs to this
+    /// pairing), then `host`, then `addresses`, without repeats.
+    public func dialOrder(preferring reached: String? = nil) -> [String] {
+        let own = [host] + (addresses ?? [])
+        var order: [String] = []
+        for address in (own.contains(where: { $0.lowercased() == reached?.lowercased() }) ? [reached!] : []) + own
+        where !order.contains(where: { $0.lowercased() == address.lowercased() }) { order.append(address) }
+        return Array(order.prefix(Self.dialLimit))
     }
 }
 

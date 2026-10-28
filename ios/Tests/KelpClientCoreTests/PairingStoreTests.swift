@@ -94,6 +94,17 @@ final class PairingStoreTests: XCTestCase {
         XCTAssertEqual(other.replaced, [])
     }
 
+    func testSharedFallbackAddressesDoNotMakeTwoMacsOne() throws {
+        let json = { (host: String, fingerprint: Character, addresses: String) in
+            "{\"version\":2,\"host\":\"\(host)\",\"port\":9237,\"addresses\":\(addresses),\"fingerprint\":\"\(String(repeating: fingerprint, count: 64))\",\"token\":\"\(String(repeating: "b", count: 64))\"}"
+        }
+        let store = PairingStore(items: MemorySecretItems())
+        try store.save(Pairing(text: json("home.local", "a", "[\"192.168.1.5\"]")), name: "Home")
+        try store.save(Pairing(text: json("office.local", "c", "[\"192.168.1.5\"]")), name: "Office")
+        try store.save(Pairing(text: json("192.168.1.5", "d", "[]")))
+        XCTAssertEqual(try store.load().map(\.name), ["Home", "Office", "192.168.1.5"])
+    }
+
     func testDamagedOrMismatchedItemsAreSkipped() throws {
         let items = MemorySecretItems(), store = PairingStore(items: items)
         try store.save(pairing(fingerprint: "a"))

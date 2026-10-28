@@ -16,10 +16,13 @@ public final class TLSTransport: @unchecked Sendable {
     private var writing = false
     private var closed = false
     private var verified = false
-    private var established = false
+    private var dialer: AddressDialer<NetworkAttempt>?
+    private let reached: ReachedAddresses
     private var writeGeneration: UInt64 = 0
-    public init(pairing: Pairing, callback: @escaping (Event) -> Void) {
-        self.pairing = pairing; self.callback = callback
+    /// The addresses each Mac was reached at, shared by every connection in this run of the app.
+    public static let reachedAddresses = ReachedAddresses()
+    public init(pairing: Pairing, reached: ReachedAddresses = TLSTransport.reachedAddresses, callback: @escaping (Event) -> Void) {
+        self.pairing = pairing; self.reached = reached; self.callback = callback
     }
     public func start() { queue.async { self.startOnQueue() } }
     public func close() { queue.async { self.finish(.disconnected) } }
@@ -35,51 +38,40 @@ public final class TLSTransport: @unchecked Sendable {
         }
     }
     private func startOnQueue() {
-        guard connection == nil, !closed else { return }
+        guard dialer == nil, connection == nil, !closed else { return }
         do { try pairing.validate() } catch { finish(.invalidPairing); return }
-        let tls = NWProtocolTLS.Options()
-        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv13)
-        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, "kelp.local")
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, complete in
-            guard let self, !self.closed else { complete(false); return }
-            let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
-            guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate], let leaf = chain.first else { complete(false); return }
-            let der = SecCertificateCopyData(leaf) as Data
-            let fingerprint = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
-            guard fingerprint == self.pairing.fingerprint else { complete(false); self.finish(.tlsRejected); return }
-            // The externally pinned leaf is the sole anchor. Still check TLS policy, name and certificate validity.
-            guard SecTrustSetPolicies(secTrust, SecPolicyCreateSSL(true, "kelp.local" as CFString)) == errSecSuccess,
-                  SecTrustSetAnchorCertificates(secTrust, [leaf] as CFArray) == errSecSuccess,
-                  SecTrustSetAnchorCertificatesOnly(secTrust, true) == errSecSuccess,
-                  SecTrustSetNetworkFetchAllowed(secTrust, false) == errSecSuccess,
-                  SecTrustEvaluateWithError(secTrust, nil) else { complete(false); self.finish(.tlsRejected); return }
-            self.verified = true
-            complete(true)
-        }, queue)
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let parameters = NWParameters(tls: tls, tcp: tcp)
         guard let port = NWEndpoint.Port(rawValue: pairing.port) else { finish(.invalidPairing); return }
-        let conn = NWConnection(host: NWEndpoint.Host(pairing.host), port: port, using: parameters)
+        let pairing = pairing, queue = queue, reached = reached
+        let dialer = AddressDialer<NetworkAttempt>(
+            addresses: pairing.dialOrder(preferring: reached.address(for: pairing.fingerprint)),
+            schedule: { delay, work in queue.asyncAfter(deadline: .now() + delay, execute: work) },
+            makeAttempt: { address, events in
+                NetworkAttempt(host: address, port: port, fingerprint: pairing.fingerprint, queue: queue, events: events)
+            },
+            completion: { [weak self] result in
+                guard let self, !self.closed else { return }
+                self.dialer = nil
+                switch result {
+                case .success(let (address, attempt)):
+                    reached.record(address, for: pairing.fingerprint)
+                    self.established(attempt.connection)
+                case .failure(let error): self.finish(error)
+                }
+            })
+        self.dialer = dialer
+        dialer.start()
+    }
+    private func established(_ conn: NWConnection) {
         connection = conn
+        verified = true
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, !self.closed else { return }
             switch state {
-            case .ready:
-                guard self.verified else { self.finish(.tlsRejected); return }
-                guard !self.established else { return }
-                self.established = true
-                self.callback(.ready); self.receive()
-            case .failed: self.finish(.disconnected)
-            case .cancelled: self.finish(.disconnected)
+            case .failed, .cancelled: self.finish(.disconnected)
             default: break
             }
         }
-        conn.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard let self, !self.closed, !self.established else { return }
-            self.finish(.timeout)
-        }
+        callback(.ready); receive()
     }
     private func receive() {
         guard !closed else { return }
@@ -112,9 +104,70 @@ public final class TLSTransport: @unchecked Sendable {
     private func finish(_ reason: ClientError) {
         guard !closed else { return }
         closed = true; verified = false
+        dialer?.cancel(); dialer = nil
         pending.removeAll(); pendingBytes = 0
         connection?.stateUpdateHandler = nil
         connection?.cancel(); connection = nil
         callback(.closed(reason))
+    }
+}
+
+/// One TCP and TLS 1.3 connection to one address. The certificate is pinned to the pairing's
+/// fingerprint during the handshake; the attempt reports `.ready` only after that check passed.
+final class NetworkAttempt: DialAttempt {
+    private(set) var connection: NWConnection!
+    private let fingerprint: String
+    private let queue: DispatchQueue
+    private let events: (DialEvent) -> Void
+    private var verified = false
+    private var rejected = false
+    private var cancelled = false
+
+    init(host: String, port: NWEndpoint.Port, fingerprint: String, queue: DispatchQueue, events: @escaping (DialEvent) -> Void) {
+        self.fingerprint = fingerprint; self.queue = queue; self.events = events
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv13)
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, "kelp.local")
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, complete in
+            guard let self, !self.cancelled else { complete(false); return }
+            let ok = Self.trusts(sec_trust_copy_ref(trust).takeRetainedValue(), fingerprint: self.fingerprint)
+            self.verified = ok; self.rejected = !ok
+            complete(ok)
+        }, queue)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: NWParameters(tls: tls, tcp: tcp))
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.cancelled else { return }
+            switch state {
+            case .ready: self.events(self.verified ? .ready : .failed(.tlsRejected))
+            case .waiting(let error):
+                if case .dns = error { self.events(.unresolved) }
+            case .failed: self.events(.failed(self.rejected ? .tlsRejected : .disconnected))
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    func cancel() {
+        cancelled = true
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+    }
+
+    private static func trusts(_ trust: SecTrust, fingerprint: String) -> Bool {
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else { return false }
+        let der = SecCertificateCopyData(leaf) as Data
+        guard SHA256.hash(data: der).map({ String(format: "%02x", $0) }).joined() == fingerprint else { return false }
+        // The externally pinned leaf is the sole anchor. Still check TLS policy, name and certificate validity.
+        return SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, "kelp.local" as CFString)) == errSecSuccess
+            && SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess
+            && SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess
+            && SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess
+            && SecTrustEvaluateWithError(trust, nil)
     }
 }

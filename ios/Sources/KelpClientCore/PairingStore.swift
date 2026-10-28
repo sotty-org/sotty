@@ -108,6 +108,9 @@ public struct PairingStore {
     /// A pairing belongs to a stored Mac with the same certificate fingerprint (a new token, or the
     /// Mac moved to another address) or the same address and port (the Mac reset its pairing and made
     /// a new certificate). The new record keeps that Mac's name and date unless a name is given.
+    /// The fallback `addresses` are not compared: they are DHCP addresses that repeat across
+    /// networks, so a match on them could delete another Mac's pairing, while a missed match only
+    /// leaves an extra row the user can remove.
     public static func update(for pairing: Pairing, name: String?, existing: [HostRecord], now: Date = Date()) -> PairingUpdate {
         let same = existing.first { $0.id == pairing.fingerprint }
         let atAddress = existing.filter {
