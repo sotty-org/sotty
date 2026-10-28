@@ -231,6 +231,7 @@ fn phone(
 }
 
 struct Listed {
+    fonts: Vec<wire::Font>,
     folders: Vec<wire::Folder>,
     tabs: Vec<wire::Tab>,
     terminals: Vec<wire::Terminal>,
@@ -239,11 +240,13 @@ fn catalog(c: &mut PinnedClient, id: u64) -> Listed {
     c.send(&Request::Catalog { id }).unwrap();
     match response(c, id) {
         Response::Catalog {
+            fonts,
             folders,
             tabs,
             terminals,
             ..
         } => Listed {
+            fonts,
             folders,
             tabs,
             terminals,
@@ -256,6 +259,7 @@ fn pushed(c: &mut PinnedClient, wanted: impl Fn(&Listed) -> bool) -> Listed {
     loop {
         if let Response::Catalog {
             id: 0,
+            fonts,
             folders,
             tabs,
             terminals,
@@ -263,6 +267,7 @@ fn pushed(c: &mut PinnedClient, wanted: impl Fn(&Listed) -> bool) -> Listed {
         } = c.receive().unwrap()
         {
             let listed = Listed {
+                fonts,
                 folders,
                 tabs,
                 terminals,
@@ -331,6 +336,9 @@ fn a_phone_opens_and_closes_tabs_over_tls() {
     let (mut h, first) = host("set -m; sleep 30; true");
     put_in(&mut h.app, first, &repo.join("src"));
     wait_roots(&mut h.app, WIN, &[&repo]);
+    // WIN 里两个 tab，当前的是第一个：新 tab 要放在最后，不是当前 tab 的右边。
+    super::remote::add_terminal(&mut h.app);
+    assert!(ws_mut(&mut h.app).tabs.select_index(0));
     // WIN2 是 key window（最前面），手机指定开在 WIN。没 start 过，WIN2 不自己开 tab。
     h.attach(WIN2, 0);
     assert!(h.tabs(WIN2).is_empty());
@@ -547,6 +555,15 @@ fn without_a_window_the_phone_gets_a_new_one() {
             let lease = acquire(c, 2);
             step("no windows");
             c.send(&new_tab(3, lease, "home", None)).unwrap();
+            // 等窗口的时候这个请求还在途：下一个回 busy。
+            std::thread::sleep(Duration::from_millis(1050));
+            c.send(&Request::CloseTab {
+                id: 30,
+                lease,
+                tab: 4242,
+            })
+            .unwrap();
+            assert_eq!(code(response(c, 30)), "busy", "waiting for the window");
             step("open it");
             let tab = match response(c, 3) {
                 Response::TabOpened { tab, .. } => tab,
@@ -639,6 +656,10 @@ fn a_new_folder_alone_is_pushed() {
     let (_tmp, base) = temp_base();
     let repo = project(&base, "repo");
     let (mut h, first) = host("exec cat");
+    // 字体清单固定成一个文件：它算完哈希也会推送一次，等它到了再改目录。
+    let font = base.join("Symbols.ttf");
+    std::fs::write(&font, b"font").unwrap();
+    h.app.direct.fonts.inject = Some(font);
     let folder = key(&repo);
     phone(
         &mut h,
@@ -652,10 +673,23 @@ fn a_new_folder_alone_is_pushed() {
                     .collect::<Vec<_>>(),
                 ["home"]
             );
+            // 等字体算完（算完也会推送一次）。之后用请求取：请求也更新这个连接上次拿到的
+            // catalog，所以 move 以后的推送只能是 folders 变了。
+            let mut id = 2;
+            let settled = loop {
+                let listed = catalog(c, id);
+                if !listed.fonts.is_empty() {
+                    break listed;
+                }
+                id += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(settled.folders.len(), 1);
             step("move");
             let after = pushed(c, |l| l.folders.len() == 2);
             assert_eq!(after.folders[0].key, folder);
             assert_eq!(after.folders[0].title, "repo");
+            assert_eq!(after.fonts, settled.fonts, "fonts unchanged");
             assert!(after.tabs == before.tabs, "tabs unchanged");
             assert!(after.terminals == before.terminals, "terminals unchanged");
         },
@@ -664,4 +698,49 @@ fn a_new_folder_alone_is_pushed() {
             wait_roots(&mut h.app, WIN, &[&repo]);
         },
     );
+}
+
+/// 租约要现在还控制着实例：Mac 上收回控制以后，手机手里的旧租约开不了也关不了 tab。目录在
+/// catalog 发出以后被删掉时回 unknown_folder。
+#[test]
+fn a_taken_back_lease_or_a_removed_folder_is_refused() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let (mut h, first) = host("exec cat");
+    put_in(&mut h.app, first, &repo.join("src"));
+    wait_roots(&mut h.app, WIN, &[&repo]);
+    let folder = key(&repo);
+    let gone = repo.clone();
+    let tab = h.tabs(WIN)[0].get();
+    phone(
+        &mut h,
+        move |c, step| {
+            assert_eq!(catalog(c, 1).folders[0].key, folder);
+            let lease = acquire(c, 2);
+            step("remove the folder");
+            assert_eq!(
+                code(tab_request(c, &new_tab(3, lease, &folder, None))),
+                "unknown_folder"
+            );
+            assert_eq!(
+                code(tab_request(c, &new_tab(4, lease, "home", None))),
+                "tab_opened"
+            );
+            step("take back");
+            assert_eq!(
+                code(tab_request(c, &new_tab(5, lease, "home", None))),
+                "not_controlling"
+            );
+            assert_eq!(
+                code(tab_request(c, &Request::CloseTab { id: 6, lease, tab })),
+                "not_controlling"
+            );
+        },
+        |h, name| match name {
+            "remove the folder" => std::fs::remove_dir_all(&gone).unwrap(),
+            "take back" => h.app.take_local_instance_control(),
+            _ => unreachable!(),
+        },
+    );
+    assert_eq!(h.tabs(WIN).len(), 2, "the first tab is still open");
 }
