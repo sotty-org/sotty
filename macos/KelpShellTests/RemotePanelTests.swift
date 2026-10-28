@@ -147,7 +147,7 @@ final class RemotePanelModelTests: XCTestCase {
         XCTAssertEqual(status(["Henry's iPhone"]), "Connected to Henry's iPhone")
         XCTAssertEqual(status(["A", "B"]), "Connected to A and B")
         XCTAssertEqual(status(["A", "B", "C"]), "Connected to A, B, and C")
-        XCTAssertEqual(status([""]), "Connected to iPhone")
+        XCTAssertEqual(status([""]), "Connected to an iPhone")
     }
 
     /// 拿着控制权的那台在名字后面标 (In Control)，别的不标；没有名字的也一样标。
@@ -162,7 +162,7 @@ final class RemotePanelModelTests: XCTestCase {
         XCTAssertEqual(status([("A", false), ("B", true)]), "Connected to A and B (In Control)")
         XCTAssertEqual(
             status([("A", true), ("B", false), ("C", false)]), "Connected to A (In Control), B, and C")
-        XCTAssertEqual(status([("", true)]), "Connected to iPhone (In Control)")
+        XCTAssertEqual(status([("", true)]), "Connected to an iPhone (In Control)")
     }
 
     /// 在监听但没有 pairing（不该出现）：不画码，显示 message（这里没有）。

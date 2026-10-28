@@ -165,7 +165,8 @@ struct RemotePanelContent: Equatable {
             return "Not Sharing"
         case .listening:
             let names = state.devices.map { device in
-                let name = device.name.isEmpty ? "iPhone" : device.name
+                // 没给名字的：在 "Connected to …" 这句里，按 HIG 冠词小写，和共享图标的 tooltip 一样。
+                let name = device.name.isEmpty ? "an iPhone" : device.name
                 return device.control ? "\(name) (In Control)" : name
             }
             guard !names.isEmpty else { return "Waiting for iPhone" }
