@@ -522,10 +522,10 @@ final class TabOperationTests: XCTestCase {
         backend.openTab(folder: "home", window: nil)
         XCTAssertEqual(wire.count("new_tab"), 0, "a third within a second waits")
         XCTAssertEqual(backend.tabRequest, .waiting(.open(folder: "home", window: nil)))
-        time.advance(0.5)
-        XCTAssertEqual(wire.count("new_tab"), 0)
+        time.advance(0.6)
+        XCTAssertEqual(wire.count("new_tab"), 0, "not yet one second plus the margin")
         time.advance(0.1)
-        XCTAssertEqual(wire.count("new_tab"), 1, "sent one second after the first")
+        XCTAssertEqual(wire.count("new_tab"), 1, "sent 1.1 seconds after the first")
     }
 
     @MainActor func testAnOlderHostOffersNothingAndIsSentNothing() {
@@ -800,10 +800,11 @@ final class NewTabMarksTests: XCTestCase {
         let start = Date(timeIntervalSinceReferenceDate: 0)
         XCTAssertEqual(limiter.delay(at: start), 0)
         limiter.record(start); limiter.record(start.addingTimeInterval(0.2))
-        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(0.3)), 0.7, accuracy: 1e-9)
-        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(1)), 0)
-        limiter.record(start.addingTimeInterval(1))
-        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(1)), 0.2, accuracy: 1e-9)
+        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(0.3)), 0.8, accuracy: 1e-9)
+        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(1)), 0.1, accuracy: 1e-9, "a margin over the host's one second")
+        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(1.1)), 0)
+        limiter.record(start.addingTimeInterval(1.1))
+        XCTAssertEqual(limiter.delay(at: start.addingTimeInterval(1.1)), 0.2, accuracy: 1e-9)
     }
     func testOpeningScreenWaitsInsteadOfClosing() {
         XCTAssertEqual(TabLayout.screen(phase: .connected, catalogLoaded: true, tab: nil, opening: true), .opening)

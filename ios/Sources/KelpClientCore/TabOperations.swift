@@ -35,16 +35,19 @@ public struct TabOperationEvent: Equatable {
     public let serial: UInt64
 }
 
-/// The host accepts at most two tab operations per second per connection; sends are spaced so the
-/// phone never provokes `busy` on its own.
+/// The host accepts at most two tab operations in any second per connection; sends are spaced so
+/// the phone never provokes `busy` on its own. The host counts from when each request arrives, and
+/// network delay can bring two sends closer together on the way, so the phone keeps two per 1.1
+/// seconds (about one every 0.55 s) rather than exactly two per second.
 public struct TabRequestLimiter: Equatable {
     public static let perSecond = 2
+    public static let window: TimeInterval = 1.1
     private var sent: [Date] = []
     public init() {}
     /// Seconds to wait before the next send is allowed.
     public func delay(at now: Date) -> TimeInterval {
         guard sent.count >= Self.perSecond else { return 0 }
-        return max(0, sent[sent.count - Self.perSecond].addingTimeInterval(1).timeIntervalSince(now))
+        return max(0, sent[sent.count - Self.perSecond].addingTimeInterval(Self.window).timeIntervalSince(now))
     }
     public mutating func record(_ date: Date) {
         sent.append(date)
