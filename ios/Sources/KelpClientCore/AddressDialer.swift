@@ -10,17 +10,19 @@ public protocol DialAttempt: AnyObject {
     func cancel()
 }
 
-public enum DialTiming {
+public struct DialTiming: Equatable {
     /// How long an address may take to become ready before the next one is tried. A reachable Mac
     /// on the same network finishes TCP and TLS 1.3 in well under a second, and 3 s leaves room for
     /// the first mDNS retries. A `.local` name that cannot be resolved (multicast blocked, Local
     /// Network access off) usually leaves the connection waiting rather than failed, so without
     /// this limit the IP addresses would never be tried.
-    public static let attempt: TimeInterval = 3
+    public var attempt: TimeInterval
     /// The last address keeps trying until this long after the start, the limit a connection had
     /// before there were fallbacks, so a slow single path such as a relayed Tailscale connection
     /// still gets the full time. A last address started close to the deadline still gets `attempt`.
-    public static let deadline: TimeInterval = 10
+    public var deadline: TimeInterval
+    public init(attempt: TimeInterval, deadline: TimeInterval) { self.attempt = attempt; self.deadline = deadline }
+    public static let standard = DialTiming(attempt: 3, deadline: 10)
 }
 
 /// Tries a Mac's addresses one at a time until one is ready. Every attempt pins the certificate
@@ -29,6 +31,7 @@ public enum DialTiming {
 public final class AddressDialer<Attempt: DialAttempt> {
     public typealias Schedule = (TimeInterval, @escaping () -> Void) -> Void
     private let addresses: [String]
+    private let timing: DialTiming
     private let schedule: Schedule
     private let makeAttempt: (String, @escaping (DialEvent) -> Void) -> Attempt
     private let completion: (Result<(address: String, attempt: Attempt), ClientError>) -> Void
@@ -36,20 +39,20 @@ public final class AddressDialer<Attempt: DialAttempt> {
     private var current: Attempt?
     private var finished = false
     private var pastDeadline = false
-    /// The current attempt has had its `DialTiming.attempt`.
+    /// The current attempt has had its `timing.attempt`.
     private var attemptExpired = false
     private var rejected = false
     private var timedOut = false
 
-    public init(addresses: [String], schedule: @escaping Schedule,
+    public init(addresses: [String], timing: DialTiming = .standard, schedule: @escaping Schedule,
                 makeAttempt: @escaping (String, @escaping (DialEvent) -> Void) -> Attempt,
                 completion: @escaping (Result<(address: String, attempt: Attempt), ClientError>) -> Void) {
-        self.addresses = addresses; self.schedule = schedule; self.makeAttempt = makeAttempt; self.completion = completion
+        self.addresses = addresses; self.timing = timing; self.schedule = schedule; self.makeAttempt = makeAttempt; self.completion = completion
     }
 
     public func start() {
         guard index < 0, !finished else { return }
-        schedule(DialTiming.deadline) { [weak self] in
+        schedule(timing.deadline) { [weak self] in
             guard let self, !self.finished else { return }
             self.pastDeadline = true
             if self.isLast && self.attemptExpired { self.timedOut = true; self.fail() }
@@ -73,7 +76,7 @@ public final class AddressDialer<Attempt: DialAttempt> {
         let attemptIndex = index
         let attempt = makeAttempt(addresses[index]) { [weak self] event in self?.handle(event, from: attemptIndex) }
         current = attempt
-        schedule(DialTiming.attempt) { [weak self] in
+        schedule(timing.attempt) { [weak self] in
             guard let self, !self.finished, self.index == attemptIndex else { return }
             self.attemptExpired = true
             if !self.isLast { self.timedOut = true; self.next() }

@@ -1,4 +1,5 @@
 import XCTest
+import Network
 @testable import KelpClientCore
 
 /// Runs scheduled work when the test moves time forward; nothing waits on a real clock.
@@ -21,8 +22,13 @@ private final class ManualClock {
 private final class FakeAttempt: DialAttempt {
     let address: String
     let events: (DialEvent) -> Void
+    let startedAt: TimeInterval
     var started = false, cancelled = false
-    init(address: String, events: @escaping (DialEvent) -> Void) { self.address = address; self.events = events }
+    /// Whether this attempt itself reported failing or an unresolved name.
+    var gaveUp = false
+    init(address: String, startedAt: TimeInterval, events: @escaping (DialEvent) -> Void) {
+        self.address = address; self.startedAt = startedAt; self.events = events
+    }
     func start() { started = true }
     func cancel() { cancelled = true }
 }
@@ -31,18 +37,20 @@ private final class Harness {
     let clock = ManualClock()
     var attempts: [FakeAttempt] = []
     var results: [Result<String, ClientError>] = []
+    var resultTimes: [TimeInterval] = []
     lazy var dialer = AddressDialer<FakeAttempt>(
         addresses: addresses, schedule: { [clock] in clock.schedule($0, $1) },
         makeAttempt: { [unowned self] address, events in
-            let attempt = FakeAttempt(address: address, events: events); attempts.append(attempt); return attempt
+            let attempt = FakeAttempt(address: address, startedAt: clock.now, events: events); attempts.append(attempt); return attempt
         },
-        completion: { [unowned self] in results.append($0.map { $0.address }) })
+        completion: { [unowned self] in results.append($0.map { $0.address }); resultTimes.append(clock.now) })
     let addresses: [String]
     init(_ addresses: [String]) { self.addresses = addresses }
     var tried: [String] { attempts.map(\.address) }
     /// Delivers an event from attempt `i`; a missing attempt fails the test instead of crashing it.
     func send(_ i: Int, _ event: DialEvent, file: StaticString = #filePath, line: UInt = #line) {
         guard attempts.indices.contains(i) else { XCTFail("attempt \(i) was never started; tried \(tried)", file: file, line: line); return }
+        if event != .ready, !attempts[i].cancelled { attempts[i].gaveUp = true }
         attempts[i].events(event)
     }
     func cancelled(_ i: Int) -> Bool { attempts.indices.contains(i) && attempts[i].cancelled }
@@ -148,10 +156,108 @@ final class AddressDialerTests: XCTestCase {
         XCTAssertEqual(pairing.dialOrder(preferring: "Studio.local"), ["Studio.local", "192.168.1.5", "10.0.0.7"])
         XCTAssertEqual(pairing.dialOrder(preferring: "192.168.9.9"), ["studio.local", "192.168.1.5", "10.0.0.7"],
                        "an address that is no longer in the pairing is not tried")
-        let many = try Pairing(text: lanPairing.replacingOccurrences(of: "[\"192.168.1.5\",\"10.0.0.7\"]",
-                                                                      with: "[\"STUDIO.local\",\"10.0.0.1\",\"10.0.0.2\",\"10.0.0.1\",\"10.0.0.3\",\"10.0.0.4\"]"))
-        XCTAssertEqual(many.dialOrder(), ["studio.local", "10.0.0.1", "10.0.0.2", "10.0.0.3"], "no repeats, at most four")
+        let with = { (list: String) in try Pairing(text: lanPairing.replacingOccurrences(of: "[\"192.168.1.5\",\"10.0.0.7\"]", with: list)) }
+        let many = try with("[\"STUDIO.local\",\"10.0.0.1\",\"10.0.0.2\",\"10.0.0.1\",\"10.0.0.3\",\"10.0.0.4\",\"10.0.0.5\"]")
+        XCTAssertEqual(many.dialOrder(), ["studio.local", "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"],
+                       "the host plus four distinct addresses; repeats do not use up the four")
+        XCTAssertEqual(many.dialOrder(preferring: "10.0.0.3"), ["10.0.0.3", "studio.local", "10.0.0.1", "10.0.0.2", "10.0.0.4"])
+        XCTAssertEqual(many.dialOrder(preferring: "10.0.0.5"), ["10.0.0.5", "studio.local", "10.0.0.1", "10.0.0.2", "10.0.0.3"],
+                       "never more than five")
     }
+
+    func testHostMustBeASingleName() throws {
+        for host in ["", "studio local", "studio.local\\n", "studio\\u0007.local", String(repeating: "a", count: 254)] {
+            let text = lanPairing.replacingOccurrences(of: "\"host\":\"studio.local\"", with: "\"host\":\"\(host)\"")
+            XCTAssertThrowsError(try Pairing(text: text), host) { XCTAssertEqual($0 as? ClientError, .invalidPairing) }
+        }
+        let longest = lanPairing.replacingOccurrences(of: "\"host\":\"studio.local\"", with: "\"host\":\"\(String(repeating: "a", count: 253))\"")
+        XCTAssertNoThrow(try Pairing(text: longest))
+    }
+
+    func testAReadyAttemptEndsTheDialForGood() {
+        let h = Harness(["studio.local", "192.168.1.5"])
+        h.dialer.start()
+        h.send(0, .ready)
+        h.send(0, .ready)
+        h.send(0, .failed(.disconnected))
+        h.clock.advance(by: 30)
+        XCTAssertEqual(h.results, [.success("studio.local")], "one result, and no timer reports again later")
+        XCTAssertEqual(h.tried, ["studio.local"])
+        XCTAssertFalse(h.attempts[0].cancelled, "the winning connection is handed over, not cancelled")
+    }
+
+    func testAnEarlierAttemptsTimerDoesNotCutTheNextOneShort() {
+        let h = Harness(["studio.local", "192.168.1.5", "10.0.0.7"])
+        h.dialer.start()
+        h.clock.advance(by: 1)
+        h.send(0, .failed(.disconnected))
+        h.clock.advance(by: 2.9)
+        XCTAssertEqual(h.tried.count, 2, "the second address started at 1 s and has until 4 s")
+        h.clock.advance(by: 0.1)
+        XCTAssertEqual(h.tried.count, 3)
+    }
+
+    /// Random interleavings of events, stale events and time. Whatever the order, there is exactly
+    /// one result, nothing starts after it, no address is abandoned for time before it had
+    /// `DialTiming.attempt`, and a timeout is never reported before the deadline.
+    func testRandomEventOrdersKeepTheDialInvariants() {
+        var rng = SplitMix64(seed: 0x6b656c70)
+        for run in 0..<2000 {
+            let count = Int(rng.next() % 5) + 1
+            let h = Harness((0..<count).map { "10.0.0.\($0)" })
+            h.dialer.start()
+            var attemptsAtResult: Int?
+            for _ in 0..<Int(rng.next() % 12) {
+                switch rng.next() % 6 {
+                case 0, 1: h.clock.advance(by: Double(rng.next() % 40) / 10)
+                default:
+                    guard !h.attempts.isEmpty else { continue }
+                    let target = Int(rng.next() % UInt64(h.attempts.count))
+                    let event: DialEvent = [.ready, .unresolved, .failed(.disconnected), .failed(.tlsRejected)][Int(rng.next() % 4)]
+                    h.send(target, event)
+                }
+                if attemptsAtResult == nil, !h.results.isEmpty { attemptsAtResult = h.attempts.count }
+                XCTAssertLessThanOrEqual(h.results.count, 1, "run \(run)")
+            }
+            h.clock.advance(by: 30)
+            if attemptsAtResult == nil { attemptsAtResult = h.attempts.count }
+            XCTAssertEqual(h.results.count, 1, "run \(run): exactly one result")
+            XCTAssertEqual(h.attempts.count, attemptsAtResult, "run \(run): nothing starts after the result")
+            XCTAssertEqual(h.tried, Array(h.addresses.prefix(h.attempts.count)), "run \(run): addresses are tried in order")
+            for (i, attempt) in h.attempts.enumerated() where i + 1 < h.attempts.count && !attempt.gaveUp {
+                XCTAssertGreaterThanOrEqual(h.attempts[i + 1].startedAt - attempt.startedAt, DialTiming.standard.attempt - 1e-9,
+                                            "run \(run): attempt \(i) was cut short")
+            }
+            // A timeout the clock produced (the last address did not fail by itself) waits for both limits.
+            if case .failure(.timeout)? = h.results.first, h.attempts.count == h.addresses.count, !h.attempts.last!.gaveUp {
+                XCTAssertGreaterThanOrEqual(h.resultTimes[0], DialTiming.standard.deadline, "run \(run): timed out early")
+                XCTAssertGreaterThanOrEqual(h.resultTimes[0] - h.attempts.last!.startedAt, DialTiming.standard.attempt - 1e-9,
+                                            "run \(run): the last address was cut short")
+            }
+            if case .success(let address)? = h.results.first {
+                let winner = h.attempts.lastIndex { $0.address == address }!
+                XCTAssertFalse(h.attempts[winner].cancelled, "run \(run)")
+                XCTAssertTrue(h.attempts.enumerated().allSatisfy { $0.offset == winner || $0.element.cancelled }, "run \(run): the others are cancelled")
+            } else {
+                XCTAssertTrue(h.attempts.allSatisfy(\.cancelled), "run \(run): a failed dial leaves nothing open")
+            }
+        }
+    }
+
+    func testConnectionStatesMapToDialEvents() {
+        typealias A = NetworkAttempt
+        XCTAssertEqual(A.event(for: .ready, verified: true, rejected: false), .ready)
+        XCTAssertEqual(A.event(for: .ready, verified: false, rejected: false), .failed(.tlsRejected), "ready without a passed check is not ready")
+        XCTAssertEqual(A.event(for: .failed(.tls(errSSLBadCert)), verified: false, rejected: true), .failed(.tlsRejected))
+        XCTAssertEqual(A.event(for: .failed(.posix(.ECONNREFUSED)), verified: false, rejected: false), .failed(.disconnected))
+        XCTAssertEqual(A.event(for: .waiting(.tls(errSSLBadCert)), verified: false, rejected: true), .failed(.tlsRejected),
+                       "a refused certificate leaves the connection waiting; it is a mismatch, not a slow address")
+        XCTAssertEqual(A.event(for: .waiting(.dns(-65554)), verified: false, rejected: false), .unresolved)
+        XCTAssertNil(A.event(for: .waiting(.posix(.ENETDOWN)), verified: false, rejected: false), "other waits keep the timer in charge")
+        XCTAssertNil(A.event(for: .preparing, verified: false, rejected: false))
+        XCTAssertNil(A.event(for: .cancelled, verified: false, rejected: false))
+    }
+
 
     func testReachedAddressesAreKeptPerMac() {
         let reached = ReachedAddresses()
@@ -197,5 +303,18 @@ final class AddressDialerTests: XCTestCase {
         let updated = try PairingStore(items: items).save(try Pairing(text: lanPairing))
         XCTAssertEqual(updated.name, "Studio")
         XCTAssertEqual(try PairingStore(items: items).load()[0].pairing.addresses, ["192.168.1.5", "10.0.0.7"])
+    }
+}
+
+/// A small seeded generator so the random test is the same on every run.
+private struct SplitMix64 {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
     }
 }

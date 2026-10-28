@@ -54,18 +54,24 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
             && !name.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) })
     }
 
-    /// At most this many addresses are tried per connection. Each one that cannot be reached costs
-    /// up to `DialTiming.attempt`, so the worst case stays close to the single-address deadline.
-    public static let dialLimit = 4
+    /// At most this many of `addresses` are tried after `host`, so at most five addresses per
+    /// connection. Each one that cannot be reached costs up to `DialTiming.attempt` (3 s), which
+    /// puts the worst case at about 15 s.
+    public static let fallbackLimit = 4
 
     /// The addresses to try, in order: the one that last worked (when it still belongs to this
-    /// pairing), then `host`, then `addresses`, without repeats.
+    /// pairing), then `host`, then up to `fallbackLimit` distinct `addresses`; no repeats, at most
+    /// `fallbackLimit + 1` in all.
     public func dialOrder(preferring reached: String? = nil) -> [String] {
-        let own = [host] + (addresses ?? [])
-        var order: [String] = []
-        for address in (own.contains(where: { $0.lowercased() == reached?.lowercased() }) ? [reached!] : []) + own
-        where !order.contains(where: { $0.lowercased() == address.lowercased() }) { order.append(address) }
-        return Array(order.prefix(Self.dialLimit))
+        func distinct(_ list: [String]) -> [String] {
+            var seen: [String] = []
+            for address in list where !seen.contains(where: { $0.lowercased() == address.lowercased() }) { seen.append(address) }
+            return seen
+        }
+        let own = distinct([host] + (addresses ?? []))
+        let first = Array(own.prefix(Self.fallbackLimit + 1))
+        let lead = own.contains(where: { $0.lowercased() == reached?.lowercased() }) ? [reached!] : []
+        return Array(distinct(lead + first).prefix(Self.fallbackLimit + 1))
     }
 }
 

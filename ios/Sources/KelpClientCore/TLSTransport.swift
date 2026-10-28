@@ -18,11 +18,13 @@ public final class TLSTransport: @unchecked Sendable {
     private var verified = false
     private var dialer: AddressDialer<NetworkAttempt>?
     private let reached: ReachedAddresses
+    private let timing: DialTiming
     private var writeGeneration: UInt64 = 0
     /// The addresses each Mac was reached at, shared by every connection in this run of the app.
     public static let reachedAddresses = ReachedAddresses()
-    public init(pairing: Pairing, reached: ReachedAddresses = TLSTransport.reachedAddresses, callback: @escaping (Event) -> Void) {
-        self.pairing = pairing; self.reached = reached; self.callback = callback
+    public init(pairing: Pairing, reached: ReachedAddresses = TLSTransport.reachedAddresses, timing: DialTiming = .standard,
+                callback: @escaping (Event) -> Void) {
+        self.pairing = pairing; self.reached = reached; self.timing = timing; self.callback = callback
     }
     public func start() { queue.async { self.startOnQueue() } }
     public func close() { queue.async { self.finish(.disconnected) } }
@@ -43,7 +45,7 @@ public final class TLSTransport: @unchecked Sendable {
         guard let port = NWEndpoint.Port(rawValue: pairing.port) else { finish(.invalidPairing); return }
         let pairing = pairing, queue = queue, reached = reached
         let dialer = AddressDialer<NetworkAttempt>(
-            addresses: pairing.dialOrder(preferring: reached.address(for: pairing.fingerprint)),
+            addresses: pairing.dialOrder(preferring: reached.address(for: pairing.fingerprint)), timing: timing,
             schedule: { delay, work in queue.asyncAfter(deadline: .now() + delay, execute: work) },
             makeAttempt: { address, events in
                 NetworkAttempt(host: address, port: port, fingerprint: pairing.fingerprint, queue: queue, events: events)
@@ -130,9 +132,7 @@ final class NetworkAttempt: DialAttempt {
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, "kelp.local")
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, complete in
             guard let self, !self.cancelled else { complete(false); return }
-            let ok = Self.trusts(sec_trust_copy_ref(trust).takeRetainedValue(), fingerprint: self.fingerprint)
-            self.verified = ok; self.rejected = !ok
-            complete(ok)
+            complete(self.check(sec_trust_copy_ref(trust).takeRetainedValue()))
         }, queue)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -142,15 +142,32 @@ final class NetworkAttempt: DialAttempt {
     func start() {
         connection.stateUpdateHandler = { [weak self] state in
             guard let self, !self.cancelled else { return }
-            switch state {
-            case .ready: self.events(self.verified ? .ready : .failed(.tlsRejected))
-            case .waiting(let error):
-                if case .dns = error { self.events(.unresolved) }
-            case .failed: self.events(.failed(self.rejected ? .tlsRejected : .disconnected))
-            default: break
-            }
+            if let event = Self.event(for: state, verified: self.verified, rejected: self.rejected) { self.events(event) }
         }
         connection.start(queue: queue)
+    }
+
+    /// Runs during the handshake; the result is the TLS verdict, so a mismatch aborts the handshake.
+    func check(_ trust: SecTrust) -> Bool {
+        let ok = Self.trusts(trust, fingerprint: fingerprint)
+        verified = ok; rejected = !ok
+        return ok
+    }
+
+    /// The dial event for a connection state. Ready counts only after the certificate check passed.
+    /// A refused certificate leaves the connection waiting with a TLS error, not failed, so it is
+    /// reported as a mismatch here; a waiting connection with a DNS error is reported so the next
+    /// address can be tried at once.
+    static func event(for state: NWConnection.State, verified: Bool, rejected: Bool) -> DialEvent? {
+        switch state {
+        case .ready: return verified ? .ready : .failed(.tlsRejected)
+        case .waiting(let error):
+            if rejected { return .failed(.tlsRejected) }
+            if case .dns = error { return .unresolved }
+            return nil
+        case .failed: return .failed(rejected ? .tlsRejected : .disconnected)
+        default: return nil
+        }
     }
 
     func cancel() {
@@ -159,7 +176,7 @@ final class NetworkAttempt: DialAttempt {
         connection.cancel()
     }
 
-    private static func trusts(_ trust: SecTrust, fingerprint: String) -> Bool {
+    static func trusts(_ trust: SecTrust, fingerprint: String) -> Bool {
         guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else { return false }
         let der = SecCertificateCopyData(leaf) as Data
         guard SHA256.hash(data: der).map({ String(format: "%02x", $0) }).joined() == fingerprint else { return false }
