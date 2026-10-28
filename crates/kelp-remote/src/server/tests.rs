@@ -777,7 +777,7 @@ fn the_gate_limits_unauthenticated_connections_in_total_and_per_source() {
 }
 
 #[test]
-fn failures_back_off_by_doubling_and_are_forgotten() {
+fn failures_back_off_by_doubling() {
     let start = std::time::Instant::now();
     let ip = IpAddr::from([192, 168, 1, 9]);
     let mut gate = Gate::default();
@@ -794,48 +794,95 @@ fn failures_back_off_by_doubling_and_are_forgotten() {
         now += wait;
     }
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
-    // 10 分钟没再失败：从头算。
-    gate.failed(ip, now);
-    let later = now + BACKOFF_FORGET;
-    assert!(gate.admit(ip, later));
-    gate.release(ip);
-    gate.failed(ip, later);
-    assert!(!gate.admit(ip, later + Duration::from_millis(900)));
-    assert!(
-        gate.admit(ip, later + Duration::from_secs(1)),
-        "back to one second"
-    );
-    gate.release(ip);
     // 认证成功清掉记录。
-    gate.failed(ip, later);
+    gate.failed(ip, now);
     gate.succeeded(ip);
-    assert!(gate.admit(ip, later));
+    assert!(gate.admit(ip, now));
+}
+
+/// 10 分钟没再失败就从头算：差一秒时还记着。
+#[test]
+fn failures_are_forgotten_after_ten_minutes() {
+    let start = std::time::Instant::now();
+    let ip = IpAddr::from([192, 168, 1, 9]);
+    let mut gate = Gate::default();
+    gate.failed(ip, start);
+    // 9 分 59 秒后又失败：第二次，等 2 秒。
+    let second = start + Duration::from_secs(599);
+    gate.failed(ip, second);
+    assert!(!gate.admit(ip, second + Duration::from_millis(1900)));
+    assert!(gate.admit(ip, second + Duration::from_secs(2)));
+    gate.release(ip);
+    // 整 10 分钟后又失败：从头算，等 1 秒。
+    let fresh = second + Duration::from_secs(600);
+    gate.failed(ip, fresh);
+    assert!(!gate.admit(ip, fresh + Duration::from_millis(900)));
+    assert!(gate.admit(ip, fresh + Duration::from_secs(1)));
+    gate.release(ip);
+    // 不再失败：9 分 59 秒时记录还在，整 10 分钟时进来的连接把它清掉。
+    assert!(gate.admit(ip, fresh + Duration::from_secs(599)));
+    gate.release(ip);
+    assert!(gate.failures.contains_key(&ip));
+    assert!(gate.admit(ip, fresh + Duration::from_secs(600)));
+    gate.release(ip);
+    assert!(!gate.failures.contains_key(&ip));
 }
 
 #[test]
-fn the_backoff_table_keeps_the_most_recent_failures() {
+fn the_backoff_table_keeps_the_256_most_recent_failures() {
     let start = std::time::Instant::now();
     let mut gate = Gate::default();
     let ip = |n: u16| IpAddr::from([10, 1, (n >> 8) as u8, n as u8]);
-    for n in 0..=BACKOFF_TABLE as u16 {
+    for n in 0..=256u16 {
         gate.failed(ip(n), start + Duration::from_millis(u64::from(n)));
     }
-    assert_eq!(gate.failures.len(), BACKOFF_TABLE);
+    assert_eq!(gate.failures.len(), 256);
     assert!(!gate.failures.contains_key(&ip(0)), "the oldest one went");
     assert!(gate.failures.contains_key(&ip(1)));
-    assert!(gate.failures.contains_key(&ip(BACKOFF_TABLE as u16)));
+    assert!(gate.failures.contains_key(&ip(256)));
 }
 
+/// 每分钟最多写一条；压下的到一分钟时补写，下一次失败已经自己写了就不补；停的时候写剩下的。
 #[test]
-fn failure_logs_are_at_most_one_a_minute() {
+fn failure_logs_are_at_most_one_a_minute_and_none_are_lost() {
     let start = std::time::Instant::now();
+    let at = |s: u64| start + Duration::from_secs(s);
     let ip = IpAddr::from([10, 0, 0, 1]);
     let mut gate = Gate::default();
-    assert_eq!(gate.failed(ip, start), Some(1));
-    for s in 1..60 {
-        assert_eq!(gate.failed(ip, start + Duration::from_secs(s)), None);
+    assert_eq!(gate.failed(ip, start), Report::Now(1));
+    assert_eq!(
+        gate.failed(ip, at(1)),
+        Report::Later {
+            due: at(60),
+            round: 1
+        }
+    );
+    for s in 2..60 {
+        assert_eq!(gate.failed(ip, at(s)), Report::Queued);
     }
-    assert_eq!(gate.failed(ip, start + Duration::from_secs(60)), Some(60));
+    assert_eq!(gate.flush(1, at(60)), Some(59));
+    assert_eq!(gate.flush(1, at(60)), None, "written once");
+    // 补写也算一条：之后一分钟里的又压下。
+    assert_eq!(
+        gate.failed(ip, at(61)),
+        Report::Later {
+            due: at(120),
+            round: 2
+        }
+    );
+    // 一分钟到了时正好又失败：这一次连同压下的一起写，约好的补写不再写。
+    assert_eq!(gate.failed(ip, at(120)), Report::Now(2));
+    assert_eq!(gate.flush(2, at(120)), None);
+    assert_eq!(
+        gate.failed(ip, at(121)),
+        Report::Later {
+            due: at(180),
+            round: 3
+        }
+    );
+    assert_eq!(gate.drain(), Some(1), "stopping writes what is left");
+    assert_eq!(gate.drain(), None);
+    assert_eq!(gate.flush(3, at(180)), None);
 }
 
 /// 读一下：对方关了（0 字节或出错）返回 true，超时还开着返回 false。
@@ -893,57 +940,273 @@ fn a_failed_attempt_backs_off_new_connections_but_not_authenticated_ones() {
     catalog_round_trip(&mut phone, 3);
 }
 
-/// TLS 握手和 hello 合计 5 秒：各自都不到 5 秒、加起来超过也不行。用暂停的时钟，不真等。
-#[test]
-fn tls_and_hello_share_one_five_second_deadline() {
-    let rt = tokio::runtime::Builder::new_current_thread()
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
         .build()
-        .unwrap();
-    rt.block_on(async {
+        .unwrap()
+}
+
+/// 手机这一头：按 `fingerprint` 固定证书握 TLS。
+async fn tls_to(
+    fingerprint: &str,
+    end: tokio::io::DuplexStream,
+) -> io::Result<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>> {
+    let connector =
+        tokio_rustls::TlsConnector::from(Arc::new(crate::client::pinned_config(fingerprint)?));
+    let name = rustls::pki_types::ServerName::try_from(crate::identity::SERVER_NAME).unwrap();
+    connector.connect(name, end).await
+}
+
+async fn send_hello(tls: &mut (impl AsyncWrite + Unpin), token: &str, version: u32) {
+    let hello = encode(&Request::Hello {
+        id: 1,
+        version,
+        token: token.into(),
+        device: "Phone".into(),
+    })
+    .unwrap();
+    let _ = tls.write_u32(hello.len() as u32).await;
+    let _ = tls.write_all(&hello).await;
+    let _ = tls.flush().await;
+}
+
+/// TLS 握手和 hello 合计 5 秒：各自都不到 5 秒、加起来超过也不行。用暂停的时钟，不真等。
+#[test]
+fn tls_and_hello_share_one_five_second_deadline() {
+    paused_runtime().block_on(async {
         let identity = Identity::generate().unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(identity.server_config().unwrap()));
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(
-            crate::client::pinned_config(identity.fingerprint()).unwrap(),
-        ));
-        let hello = encode(&Request::Hello {
-            id: 1,
-            version: wire::VERSION,
-            token: identity.token().into(),
-            device: "Phone".into(),
-        })
-        .unwrap();
-        // (TLS 之前等多久, hello 之前再等多久, 能不能认证)
-        for (before_tls, before_hello, ok) in
-            [(0, 0, true), (2, 2, true), (3, 3, false), (0, 6, false)]
-        {
+        // (TLS 之前等多少毫秒, hello 之前再等多少毫秒, 能不能认证)
+        for (before_tls, before_hello, ok) in [
+            (0, 0, true),
+            (2000, 2000, true),
+            (2400, 2500, true),
+            (2500, 3000, false),
+            (3000, 3000, false),
+            (0, 6000, false),
+        ] {
             let (server_end, client_end) = tokio::io::duplex(64 * 1024);
-            let (connector, hello) = (connector.clone(), hello.clone());
+            let (fingerprint, token) = (
+                identity.fingerprint().to_owned(),
+                identity.token().to_owned(),
+            );
             let client = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(before_tls)).await;
-                let name =
-                    rustls::pki_types::ServerName::try_from(crate::identity::SERVER_NAME).unwrap();
-                let Ok(mut tls) = connector.connect(name, client_end).await else {
+                tokio::time::sleep(Duration::from_millis(before_tls)).await;
+                let Ok(mut tls) = tls_to(&fingerprint, client_end).await else {
                     return;
                 };
-                tokio::time::sleep(Duration::from_secs(before_hello)).await;
-                let _ = tls.write_u32(hello.len() as u32).await;
-                let _ = tls.write_all(&hello).await;
-                let _ = tls.flush().await;
+                tokio::time::sleep(Duration::from_millis(before_hello)).await;
+                send_hello(&mut tls, &token, wire::VERSION).await;
                 // 拿着连接，等服务端决定。
                 tokio::time::sleep(Duration::from_secs(60)).await;
             });
             let started = tokio::time::Instant::now();
             let got = authenticate(server_end, &acceptor, identity.token()).await;
-            assert_eq!(
-                got.is_some(),
-                ok,
-                "tls after {before_tls} s, hello {before_hello} s later"
-            );
-            assert!(started.elapsed() <= AUTH_TIMEOUT + Duration::from_millis(1));
+            let took = started.elapsed();
+            let case = format!("tls after {before_tls} ms, hello {before_hello} ms later");
+            if ok {
+                assert!(matches!(got, Auth::Passed(..)), "{case}");
+                assert!(took < Duration::from_secs(5), "{case}: {took:?}");
+            } else {
+                assert!(matches!(got, Auth::TimedOut), "{case}");
+                assert!(
+                    took >= Duration::from_secs(5)
+                        && took <= Duration::from_secs(5) + Duration::from_millis(1),
+                    "{case}: {took:?}"
+                );
+            }
             client.abort();
         }
+    });
+}
+
+const PHONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 30));
+
+/// 网络线程上的共用部分，宿主是 [`Echo`]。返回的接收端要拿着：Echo 往里面报事件。
+fn shared_for(identity: &Identity) -> (Arc<Shared>, sync_mpsc::Receiver<&'static str>) {
+    let (tx, rx) = sync_mpsc::channel();
+    let sink = Arc::new(Echo { events: tx });
+    let shared = Shared::new(identity, sink, Arc::default()).unwrap();
+    (Arc::new(shared), rx)
+}
+
+/// 超时（什么也不发、hello 来得太晚）不记失败；token 不对、版本不对、手机拒绝我们的证书记一次。
+/// 都让出未认证的名额。
+#[test]
+fn timeouts_do_not_back_off_but_rejections_do() {
+    #[derive(Clone, Copy, Debug)]
+    enum Phone {
+        Silent,
+        LateHello,
+        WrongToken,
+        WrongVersion,
+        RejectsCertificate,
+    }
+    paused_runtime().block_on(async {
+        let identity = Identity::generate().unwrap();
+        let other = Identity::generate().unwrap();
+        for (phone, counted) in [
+            (Phone::Silent, false),
+            (Phone::LateHello, false),
+            (Phone::WrongToken, true),
+            (Phone::WrongVersion, true),
+            (Phone::RejectsCertificate, true),
+        ] {
+            let (shared, _events) = shared_for(&identity);
+            let ticket = Ticket::admit(&shared.gate, PHONE, std::time::Instant::now()).unwrap();
+            let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+            let pin = match phone {
+                Phone::RejectsCertificate => other.fingerprint(),
+                _ => identity.fingerprint(),
+            }
+            .to_owned();
+            let token = identity.token().to_owned();
+            let client = tokio::spawn(async move {
+                let hold = Duration::from_secs(60);
+                if let Phone::Silent = phone {
+                    let _held = client_end;
+                    return tokio::time::sleep(hold).await;
+                }
+                let Ok(mut tls) = tls_to(&pin, client_end).await else {
+                    return;
+                };
+                match phone {
+                    Phone::LateHello => {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        send_hello(&mut tls, &token, wire::VERSION).await;
+                    }
+                    Phone::WrongToken => send_hello(&mut tls, &"0".repeat(64), wire::VERSION).await,
+                    Phone::WrongVersion => send_hello(&mut tls, &token, wire::VERSION + 1).await,
+                    Phone::Silent | Phone::RejectsCertificate => {}
+                }
+                tokio::time::sleep(hold).await;
+            });
+            connection(server_end, shared.clone(), 1, ticket).await;
+            client.abort();
+            let gate = lock(&shared.gate);
+            assert_eq!(gate.failures.contains_key(&PHONE), counted, "{phone:?}");
+            assert_eq!(gate.total, 0, "{phone:?}: the unauthenticated slot is free");
+            assert!(gate.pending.is_empty(), "{phone:?}");
+        }
+    });
+}
+
+/// 认证成功的那一刻（连接还开着）：让出未认证的名额，清掉这个来源的失败记录。
+#[test]
+fn authenticating_frees_the_unauthenticated_slot_and_forgets_failures() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let identity = Identity::generate().unwrap();
+        let (shared, events) = shared_for(&identity);
+        let now = std::time::Instant::now();
+        // 两秒前失败过一次：1 秒的退避已经过了，记录还在。
+        lock(&shared.gate).failed(PHONE, now.checked_sub(Duration::from_secs(2)).unwrap());
+        let ticket = Ticket::admit(&shared.gate, PHONE, now).unwrap();
+        assert_eq!(lock(&shared.gate).total, 1);
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(connection(server_end, shared.clone(), 1, ticket));
+        let mut tls = tls_to(identity.fingerprint(), client_end).await.unwrap();
+        send_hello(&mut tls, identity.token(), wire::VERSION).await;
+        let welcome = read_frame(&mut tls, wire::MAX_FRAME).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&welcome).unwrap(),
+            Response::Welcome { .. }
+        ));
+        assert_eq!(events.try_recv(), Ok("connected"));
+        {
+            let gate = lock(&shared.gate);
+            assert_eq!(gate.total, 0, "the unauthenticated slot is free");
+            assert!(gate.pending.is_empty());
+            assert!(
+                !gate.failures.contains_key(&PHONE),
+                "the failure is forgotten"
+            );
+        }
+        assert!(!server.is_finished(), "still connected");
+        drop(tls);
+        server.await.unwrap();
+    });
+}
+
+/// 16 个名额只给认证过的：认证途中不占；占满时认证过的连接被关，不算失败，宿主不知道它。
+#[test]
+fn authenticated_slots_are_taken_only_after_authenticating() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let identity = Identity::generate().unwrap();
+        let (shared, events) = shared_for(&identity);
+        let connect = |peer| {
+            let ticket = Ticket::admit(&shared.gate, PHONE, std::time::Instant::now()).unwrap();
+            let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(connection(server_end, shared.clone(), peer, ticket));
+            (server, client_end)
+        };
+
+        let (first, end) = connect(1);
+        let mut tls = tls_to(identity.fingerprint(), end).await.unwrap();
+        assert_eq!(shared.slots.available_permits(), 16, "authenticating");
+        send_hello(&mut tls, identity.token(), wire::VERSION).await;
+        read_frame(&mut tls, wire::MAX_FRAME).await.unwrap();
+        assert_eq!(events.try_recv(), Ok("connected"));
+        assert_eq!(shared.slots.available_permits(), 15);
+        drop(tls);
+        first.await.unwrap();
+        assert_eq!(events.try_recv(), Ok("disconnected"));
+
+        let full = shared.slots.clone().try_acquire_many_owned(16).unwrap();
+        let (second, end) = connect(2);
+        let mut tls = tls_to(identity.fingerprint(), end)
+            .await
+            .expect("TLS goes ahead while the slots are full");
+        send_hello(&mut tls, identity.token(), wire::VERSION).await;
+        assert!(
+            read_frame(&mut tls, wire::MAX_FRAME).await.is_err(),
+            "closed"
+        );
+        second.await.unwrap();
+        assert!(events.try_recv().is_err(), "the host never saw it");
+        assert!(!lock(&shared.gate).failures.contains_key(&PHONE));
+        drop(full);
+    });
+}
+
+/// 压下的失败次数到一分钟时补写（一次性的定时），不等下一次失败。
+#[test]
+fn suppressed_failures_are_written_when_their_minute_is_up() {
+    paused_runtime().block_on(async {
+        let identity = Identity::generate().unwrap();
+        let (shared, _events) = shared_for(&identity);
+        let start = std::time::Instant::now();
+        for n in 0..2 {
+            // 第二次在第一次的退避过了以后进来。
+            let at = start + Duration::from_secs(10 * n);
+            let ticket = Ticket::admit(&shared.gate, PHONE, at).unwrap();
+            let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+            let pin = identity.fingerprint().to_owned();
+            let client = tokio::spawn(async move {
+                if let Ok(mut tls) = tls_to(&pin, client_end).await {
+                    send_hello(&mut tls, &"0".repeat(64), wire::VERSION).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            });
+            connection(server_end, shared.clone(), n + 1, ticket).await;
+            client.abort();
+        }
+        assert_eq!(lock(&shared.gate).unlogged, 1, "the second one waits");
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        assert_eq!(
+            lock(&shared.gate).unlogged,
+            0,
+            "written when the minute was up"
+        );
     });
 }
 

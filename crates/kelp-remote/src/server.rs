@@ -25,11 +25,13 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UNAUTHENTICATED: usize = 8;
 const MAX_UNAUTHENTICATED_PER_IP: usize = 2;
 /// 认证失败以后按来源 IP 退避：第一次 1 秒，之后翻倍，最多 60 秒；10 分钟没再失败就忘掉。表里
-/// 最多记这么多个 IP，满了丢最久没失败的。
+/// 最多记这么多个 IP，满了丢最久没失败的。超时不算失败（[`Auth::TimedOut`]）。
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const BACKOFF_FORGET: Duration = Duration::from_secs(600);
 const BACKOFF_TABLE: usize = 256;
+/// 失败的 warn 最多多久写一条。中间压下的次数到时候补写（[`Gate::flush`]），停的时候也写。
+const LOG_EVERY: Duration = Duration::from_secs(60);
 /// accept 出错（文件描述符用完之类）以后歇多久再接。
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 /// 关监听、停服务时最多等网络线程多久。网络线程不阻塞，正常是零点几毫秒。
@@ -381,12 +383,26 @@ struct Shared {
     gate: Arc<Mutex<Gate>>,
 }
 
+impl Shared {
+    fn new(identity: &Identity, sink: Arc<dyn Sink>, fonts: Arc<Shelf>) -> io::Result<Shared> {
+        Ok(Shared {
+            acceptor: TlsAcceptor::from(Arc::new(identity.server_config()?)),
+            token: identity.token().to_owned(),
+            epoch: crate::identity::random_hex(16)?,
+            sink,
+            fonts,
+            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            gate: Arc::default(),
+        })
+    }
+}
+
 impl Server {
     /// 用 `identity` 的证书和 token 起网络线程，还不监听：调 [`ServerHandle::set_listeners`] 才
     /// 开始。调用方决定可达地址，并显式展示/保存配对材料。
     pub fn start(identity: &Identity, sink: Arc<dyn Sink>) -> io::Result<ServerHandle> {
-        let config = identity.server_config()?;
-        let epoch = crate::identity::random_hex(16)?;
+        let fonts = Arc::new(Shelf::default());
+        let shared = Arc::new(Shared::new(identity, sink, fonts.clone())?);
         let (stop, stopped) = watch::channel(false);
         let (commands, received) = mpsc::unbounded_channel();
         let (closed_tx, closed) = std::sync::mpsc::channel();
@@ -395,16 +411,6 @@ impl Server {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let fonts = Arc::new(Shelf::default());
-        let shared = Arc::new(Shared {
-            acceptor: TlsAcceptor::from(Arc::new(config)),
-            token: identity.token().to_owned(),
-            epoch,
-            sink,
-            fonts: fonts.clone(),
-            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            gate: Arc::default(),
-        });
         std::thread::Builder::new()
             .name("kelp-remote".into())
             .spawn(move || {
@@ -452,6 +458,10 @@ async fn serve(
     let _ = closed.send(());
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    // 压着没写的失败次数（还没到补写的时候）停的时候写出来。
+    if let Some(count) = lock(&shared.gate).drain() {
+        log_failures(count);
+    }
 }
 
 /// 一个地址上的 accept。收到关闭的口子（或者口子的另一头没了）就关掉监听，回一声再结束。
@@ -521,12 +531,20 @@ impl Drop for Connected {
     }
 }
 
-/// TLS 握手加读 hello，合计 [`AUTH_TIMEOUT`]。成功时返回 TLS 流、hello 的 id 和设备名。
-async fn authenticate<S>(
-    stream: S,
-    acceptor: &TlsAcceptor,
-    token: &str,
-) -> Option<(tokio_rustls::server::TlsStream<S>, u64, String)>
+/// 认证的结果。
+enum Auth<S> {
+    /// TLS 流、hello 的 id 和设备名。流装箱：比另外两个变体大得多，一个连接只装一次。
+    Passed(Box<tokio_rustls::server::TlsStream<S>>, u64, String),
+    /// 明确的失败：TLS 没握成（包括客户端拒绝我们的证书）、hello 不对、token 或版本不对。
+    /// 按来源 IP 退避。
+    Failed,
+    /// 合计 [`AUTH_TIMEOUT`] 没走完。不算失败：慢网络上合法的手机也会超时；占着连接不放靠
+    /// 未认证的限额（总数、每个来源）挡。
+    TimedOut,
+}
+
+/// TLS 握手加读 hello，合计 [`AUTH_TIMEOUT`]。
+async fn authenticate<S>(stream: S, acceptor: &TlsAcceptor, token: &str) -> Auth<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -535,7 +553,12 @@ where
         let frame = read_frame(&mut tls, MAX_REQUEST).await.ok()?;
         Some((tls, frame))
     };
-    let (tls, frame) = tokio::time::timeout(AUTH_TIMEOUT, hello).await.ok()??;
+    let Ok(done) = tokio::time::timeout(AUTH_TIMEOUT, hello).await else {
+        return Auth::TimedOut;
+    };
+    let Some((tls, frame)) = done else {
+        return Auth::Failed;
+    };
     let Ok(Request::Hello {
         id,
         version,
@@ -543,32 +566,29 @@ where
         device,
     }) = serde_json::from_slice::<Request>(&frame)
     else {
-        return None;
+        return Auth::Failed;
     };
     if version != wire::VERSION
         || device.len() > 256
         || supplied.len() != token.len()
         || !bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
     {
-        return None;
+        return Auth::Failed;
     }
-    Some((tls, id, device))
+    Auth::Passed(Box::new(tls), id, device)
 }
 
-async fn connection(
-    stream: tokio::net::TcpStream,
-    shared: Arc<Shared>,
-    peer: PeerId,
-    ticket: Ticket,
-) {
-    let Some((tls, id, device)) = authenticate(stream, &shared.acceptor, &shared.token).await
-    else {
-        if let Some(count) = ticket.failed(std::time::Instant::now()) {
-            log::warn!("remote sharing: {count} failed connection attempts");
-        }
-        return;
+async fn connection<S>(stream: S, shared: Arc<Shared>, peer: PeerId, ticket: Ticket)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (tls, id, device) = match authenticate(stream, &shared.acceptor, &shared.token).await {
+        Auth::Passed(tls, id, device) => (*tls, id, device),
+        // 让出未认证的名额（ticket drop），不记失败。
+        Auth::TimedOut => return,
+        Auth::Failed => return failed(&shared, ticket),
     };
-    // 认证过了：让出未认证的名额，再占认证过的。满了就关，不算失败。
+    // 认证过了：让出未认证的名额，清掉这个来源的失败记录，再占认证过的。满了就关，不算失败。
     ticket.succeeded();
     let Ok(slot) = shared.slots.clone().try_acquire_owned() else {
         return;
@@ -614,19 +634,54 @@ async fn connection(
     responses.close();
 }
 
+/// 认证失败了：记进退避，按 [`Gate::failed`] 的安排写日志。压下的那一批到时候由一个一次性的
+/// 定时补写，没有压下的失败时不定时，空闲不多唤醒。
+fn failed(shared: &Arc<Shared>, ticket: Ticket) {
+    match ticket.failed(std::time::Instant::now()) {
+        Report::Now(count) => log_failures(count),
+        Report::Later { due, round } => {
+            let gate = shared.gate.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+                if let Some(count) = lock(&gate).flush(round, std::time::Instant::now()) {
+                    log_failures(count);
+                }
+            });
+        }
+        Report::Queued => {}
+    }
+}
+
+fn log_failures(count: u64) {
+    log::warn!("remote sharing: {count} failed connection attempts");
+}
+
 /// 未认证的连接（总数和每个来源）和认证失败的退避，按来源 IP 记。时间由调用方给，测试不用真等。
 #[derive(Default)]
 struct Gate {
     pending: HashMap<IpAddr, usize>,
     total: usize,
     failures: HashMap<IpAddr, Failures>,
-    /// 上次记 warn 以后又失败了几次，和上次记的时间：每分钟最多一条。
+    /// 上次写 warn 以后又失败了几次，和上次写的时间：每分钟最多一条。
     unlogged: u64,
     logged_at: Option<std::time::Instant>,
+    /// 写过几条 warn。补写的定时只认它约好时的那一轮：那以后已经写过（下一次失败正好过了
+    /// 一分钟、自己写了）就不再写。
+    round: u64,
 }
 struct Failures {
     count: u32,
     last: std::time::Instant,
+}
+/// 一次失败以后日志怎么写（[`Gate::failed`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    /// 现在写这么多次（包括之前压下的）。
+    Now(u64),
+    /// 压下了，是这一分钟里第一次压：到 `due` 时调 [`Gate::flush`]（带上 `round`）补写。
+    Later { due: std::time::Instant, round: u64 },
+    /// 压下了，补写已经约过。
+    Queued,
 }
 impl Gate {
     fn admit(&mut self, ip: IpAddr, now: std::time::Instant) -> bool {
@@ -654,8 +709,8 @@ impl Gate {
             }
         }
     }
-    /// 记一次失败。返回要记进日志的失败次数（距上次记过一分钟以上时）。
-    fn failed(&mut self, ip: IpAddr, now: std::time::Instant) -> Option<u64> {
+    /// 记一次失败。距上次写 warn 一分钟以上时现在写，否则压下，第一次压下时约好补写的时间。
+    fn failed(&mut self, ip: IpAddr, now: std::time::Instant) -> Report {
         if !self.failures.contains_key(&ip) && self.failures.len() >= BACKOFF_TABLE {
             let oldest = self
                 .failures
@@ -677,14 +732,32 @@ impl Gate {
         entry.count = entry.count.saturating_add(1);
         entry.last = now;
         self.unlogged += 1;
-        if self
-            .logged_at
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(60))
-        {
-            return None;
+        match self.logged_at {
+            Some(at) if now.saturating_duration_since(at) < LOG_EVERY => {
+                if self.unlogged == 1 {
+                    Report::Later {
+                        due: at + LOG_EVERY,
+                        round: self.round,
+                    }
+                } else {
+                    Report::Queued
+                }
+            }
+            _ => Report::Now(self.wrote(now)),
         }
+    }
+    /// 补写（[`Report::Later`] 约的时间到了）：约好以后还没写过、也还有压着的才写。
+    fn flush(&mut self, round: u64, now: std::time::Instant) -> Option<u64> {
+        (round == self.round && self.unlogged > 0).then(|| self.wrote(now))
+    }
+    /// 停的时候：压着的都写出来。
+    fn drain(&mut self) -> Option<u64> {
+        (self.unlogged > 0).then(|| std::mem::take(&mut self.unlogged))
+    }
+    fn wrote(&mut self, now: std::time::Instant) -> u64 {
         self.logged_at = Some(now);
-        Some(std::mem::take(&mut self.unlogged))
+        self.round += 1;
+        std::mem::take(&mut self.unlogged)
     }
     fn succeeded(&mut self, ip: IpAddr) {
         self.failures.remove(&ip);
@@ -711,7 +784,7 @@ impl Ticket {
             ip,
         })
     }
-    fn failed(self, now: std::time::Instant) -> Option<u64> {
+    fn failed(self, now: std::time::Instant) -> Report {
         lock(&self.gate).failed(self.ip, now)
     }
     fn succeeded(self) {
