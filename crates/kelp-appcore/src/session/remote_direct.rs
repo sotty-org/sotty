@@ -123,6 +123,7 @@ impl Session {
             }
             // 网络线程直接回复，不会送到这里。
             Request::Font { .. } => return Err(Error::Unsupported),
+            Request::NewTab { .. } | Request::CloseTab { .. } => return Err(Error::Unsupported),
             Request::Watch { terminal, rows, .. } => {
                 if peer.views.len() >= 8 || *rows == 0 || *rows > 256 {
                     return Err(Error::Limit);
@@ -507,6 +508,7 @@ fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> R
         control,
         tabs: catalog.tabs.clone(),
         fonts: catalog.fonts.clone(),
+        folders: Vec::new(),
     }
 }
 

@@ -41,6 +41,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 每个连接同时在途的 `font` 请求。一块整帧写出去才算结束；客户端收到一块再发下一块时
 /// 留一个余量，不会撞上 busy。
 const MAX_FONT_REQUESTS: usize = 2;
+/// `new_tab`/`close_tab` 共用：每个连接同时在途几个、每秒最多几个。一次请求在宿主的回复整帧写
+/// 出去以后才算结束（[`Written::Tab`]）。超出的在网络线程直接回 busy，不送到宿主主线程。
+const MAX_TAB_OPS: usize = 1;
+const TAB_OPS_PER_SECOND: usize = 2;
+const TAB_OP_WINDOW: Duration = Duration::from_secs(1);
 
 pub type PeerId = u64;
 
@@ -58,6 +63,61 @@ pub struct Incoming {
     pub request: Request,
     pub responses: Responses,
     _permit: OwnedSemaphorePermit,
+    tab_slot: Option<TabSlot>,
+}
+impl Incoming {
+    /// `new_tab`/`close_tab` 的在途名额（别的请求没有）。宿主把它和回复一起交给
+    /// [`Responses::send_after_write`]，回复写出去才让出；不取走的话随 Incoming drop 让出。
+    pub fn take_tab_slot(&mut self) -> Option<TabSlot> {
+        self.tab_slot.take()
+    }
+}
+
+/// 一次 `new_tab`/`close_tab` 占着的在途名额，drop 时让出。宿主要晚一点才能回复时（新开窗口）
+/// 留着它，回复时交回 [`Responses::send_after_write`]。
+pub struct TabSlot {
+    in_flight: Arc<AtomicUsize>,
+}
+impl Drop for TabSlot {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+impl std::fmt::Debug for TabSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TabSlot")
+    }
+}
+
+/// 一个连接的 `new_tab`/`close_tab` 额度：同时在途 [`MAX_TAB_OPS`] 个，任意 1 秒内最多
+/// [`TAB_OPS_PER_SECOND`] 个。只在这个连接的读循环里用。
+#[derive(Default)]
+struct TabGate {
+    in_flight: Arc<AtomicUsize>,
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+impl TabGate {
+    fn admit(&mut self, now: std::time::Instant) -> Option<TabSlot> {
+        while self
+            .recent
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) >= TAB_OP_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= TAB_OPS_PER_SECOND {
+            return None;
+        }
+        self.in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_TAB_OPS).then_some(n + 1)
+            })
+            .ok()?;
+        self.recent.push_back(now);
+        Some(TabSlot {
+            in_flight: self.in_flight.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -143,6 +203,8 @@ enum Written {
     /// `font` 的回复：写完（或连接关了、回复被丢掉）时 drop，让出在途名额和请求额度。
     /// 这样连发的请求最多让 [`MAX_FONT_REQUESTS`] 个大块排在可靠队列里。
     Font(FontSlot),
+    /// `new_tab`/`close_tab` 的回复：写完（或丢掉）时让出在途名额。
+    Tab(TabSlot),
 }
 struct FontSlot {
     in_flight: Arc<AtomicUsize>,
@@ -192,6 +254,21 @@ impl Responses {
             None
         };
         self.enqueue(Reliable { response, done })
+    }
+    /// 同 [`Responses::send`]，`slot` 等这条回复整帧写出去（或连接关了、回复被丢掉）才让出。
+    /// 只用于普通的可靠回复，不用于 state 和 watching。
+    pub fn send_after_write(
+        &self,
+        response: Response,
+        slot: Option<TabSlot>,
+    ) -> Result<(), SendError> {
+        match slot {
+            None => self.send(response),
+            Some(slot) => self.enqueue(Reliable {
+                response,
+                done: Some(Written::Tab(slot)),
+            }),
+        }
     }
     fn enqueue(&self, reliable: Reliable) -> Result<(), SendError> {
         if *self.0.close.borrow() {
@@ -809,6 +886,7 @@ async fn read_requests(
 ) {
     let capacity = Arc::new(Semaphore::new(MAX_PENDING));
     let font_requests = Arc::new(AtomicUsize::new(0));
+    let mut tabs = TabGate::default();
     loop {
         let Ok(Ok(frame)) =
             tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut reader, MAX_REQUEST)).await
@@ -838,11 +916,23 @@ async fn read_requests(
             }
             continue;
         }
+        let tab_slot = if request.is_tab_op() {
+            let Some(slot) = tabs.admit(std::time::Instant::now()) else {
+                if responses.send(tab_busy(request.id())).is_err() {
+                    return;
+                }
+                continue;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         if !sink.request(Incoming {
             peer,
             request,
             responses: responses.clone(),
             _permit: permit,
+            tab_slot,
         }) {
             return;
         }
@@ -912,6 +1002,14 @@ fn font_error(id: u64, code: &str) -> Response {
     }
 }
 
+fn tab_busy(id: u64) -> Response {
+    Response::Error {
+        id: Some(id),
+        code: "busy".into(),
+        message: "Too many tab requests are still running.".into(),
+    }
+}
+
 fn valid_request(request: &Request) -> bool {
     match request {
         Request::Hello { .. } => false,
@@ -973,6 +1071,7 @@ async fn send_reliable(
         Some(Written::Ready(ready)) => ready.store(true, Ordering::Release),
         // drop 即结束这次 font 请求。
         Some(Written::Font(slot)) => drop(slot),
+        Some(Written::Tab(slot)) => drop(slot),
         None => {}
     }
     Ok(())

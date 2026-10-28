@@ -892,7 +892,9 @@ fn response(client: &mut PinnedClient, id: u64) -> Response {
             | Response::Watching { id: got, .. }
             | Response::Control { id: got, .. }
             | Response::Ack { id: got, .. }
-            | Response::FontChunk { id: got, .. } => *got == id,
+            | Response::FontChunk { id: got, .. }
+            | Response::TabOpened { id: got, .. }
+            | Response::TabClosed { id: got, .. } => *got == id,
             Response::Error { id: got, .. } => *got == Some(id),
             Response::State(_) => false,
         };

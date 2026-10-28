@@ -59,6 +59,19 @@ pub enum Request {
         font: String,
         offset: u64,
     },
+    /// 在 catalog 列出的文件夹里新建 tab；`window` 为 null 时用最前面的终端窗口。需要控制权。
+    NewTab {
+        id: u64,
+        lease: u64,
+        folder: String,
+        window: Option<u64>,
+    },
+    /// 关一个 tab，Mac 上不再确认。需要控制权。
+    CloseTab {
+        id: u64,
+        lease: u64,
+        tab: u64,
+    },
 }
 impl Request {
     pub fn id(&self) -> u64 {
@@ -72,8 +85,14 @@ impl Request {
             | Self::Release { id, .. }
             | Self::Input { id, .. }
             | Self::Resize { id, .. }
-            | Self::Font { id, .. } => *id,
+            | Self::Font { id, .. }
+            | Self::NewTab { id, .. }
+            | Self::CloseTab { id, .. } => *id,
         }
+    }
+    /// 新建、关闭 tab：每个连接共用一份在途和速率额度。
+    pub fn is_tab_op(&self) -> bool {
+        matches!(self, Self::NewTab { .. } | Self::CloseTab { .. })
     }
 }
 
@@ -103,6 +122,9 @@ pub enum Response {
         tabs: Vec<Tab>,
         #[serde(default)]
         fonts: Vec<Font>,
+        /// 旧 Host 不发；缺省为空，客户端据此不显示新建入口。
+        #[serde(default)]
+        folders: Vec<Folder>,
     },
     Watching {
         id: u64,
@@ -131,6 +153,17 @@ pub enum Response {
         offset: u64,
         total: u64,
         data: String,
+    },
+    /// `new_tab` 成功：新 tab 和它唯一的 pane。
+    TabOpened {
+        id: u64,
+        tab: u64,
+        terminal: u64,
+    },
+    /// `close_tab` 成功。
+    TabClosed {
+        id: u64,
+        tab: u64,
     },
 }
 
@@ -209,6 +242,25 @@ pub struct Tab {
 pub struct Group {
     pub key: String,
     pub title: String,
+}
+
+/// 可以在里面新建 tab 的文件夹。路径和标题可能暴露目录结构，Debug 只给字节数。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    /// 不透明；文件夹分组的 key 与 `tabs[].group.key` 相同，Home 是 `"home"`。
+    pub key: String,
+    pub title: String,
+    /// 只用于显示，客户端不能拿它指定目录。
+    pub path: String,
+}
+impl std::fmt::Debug for Folder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Folder")
+            .field("key_bytes", &self.key.len())
+            .field("title_bytes", &self.title.len())
+            .field("path_bytes", &self.path.len())
+            .finish()
+    }
 }
 
 /// 终端渲染在用、可以下载的字体文件。
@@ -334,5 +386,54 @@ mod tests {
         };
         assert_eq!(serde_json::to_value(chunk).unwrap()["type"], "font_chunk");
         assert_eq!(serde_json::to_value(Status::DoneSeen).unwrap(), "done_seen");
+    }
+
+    #[test]
+    fn tab_requests_and_folders_use_the_documented_names() {
+        let open: Request = serde_json::from_str(
+            r#"{"type":"new_tab","id":5,"lease":9,"folder":"home","window":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &open,
+            Request::NewTab { id: 5, lease: 9, folder, window: None } if folder == "home"
+        ));
+        assert!(open.is_tab_op());
+        let close: Request =
+            serde_json::from_str(r#"{"type":"close_tab","id":6,"lease":9,"tab":3}"#).unwrap();
+        assert!(matches!(close, Request::CloseTab { id: 6, tab: 3, .. }));
+        assert!(
+            serde_json::from_str::<Request>(
+                r#"{"type":"close_tab","id":6,"lease":9,"tab":3,"path":"/"}"#
+            )
+            .is_err(),
+            "unknown fields are refused"
+        );
+        let opened = serde_json::to_value(Response::TabOpened {
+            id: 5,
+            tab: 2,
+            terminal: 4,
+        })
+        .unwrap();
+        assert_eq!(
+            opened,
+            serde_json::json!({"type":"tab_opened","id":5,"tab":2,"terminal":4})
+        );
+        let closed = serde_json::to_value(Response::TabClosed { id: 6, tab: 3 }).unwrap();
+        assert_eq!(
+            closed,
+            serde_json::json!({"type":"tab_closed","id":6,"tab":3})
+        );
+        let folder = Folder {
+            key: "folder:/Users/someone/secret".into(),
+            title: "secret".into(),
+            path: "/Users/someone/secret".into(),
+        };
+        let shown = format!("{folder:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert_eq!(
+            serde_json::to_value(&folder).unwrap(),
+            serde_json::json!({"key":"folder:/Users/someone/secret","title":"secret","path":"/Users/someone/secret"})
+        );
     }
 }

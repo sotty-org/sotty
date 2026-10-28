@@ -1264,3 +1264,104 @@ fn idle_listening_cost() {
         drop(server);
     }
 }
+
+/// tab 请求的额度：同时在途一个，名额在 TabSlot drop 时让出；任意 1 秒内最多两个，被拒的不算数。
+#[test]
+fn tab_gate_allows_one_in_flight_and_two_per_second() {
+    let mut gate = TabGate::default();
+    let t0 = std::time::Instant::now();
+    let first = gate.admit(t0).expect("first");
+    assert!(gate.admit(t0).is_none(), "one in flight");
+    drop(first);
+    let second = gate.admit(t0 + Duration::from_millis(10)).expect("second");
+    drop(second);
+    assert!(
+        gate.admit(t0 + Duration::from_millis(500)).is_none(),
+        "two per second"
+    );
+    assert!(gate.admit(t0 + Duration::from_millis(999)).is_none());
+    let third = gate
+        .admit(t0 + Duration::from_millis(1000))
+        .expect("window moved");
+    drop(third);
+    assert!(gate.admit(t0 + Duration::from_millis(1009)).is_none());
+    assert!(gate.admit(t0 + Duration::from_millis(1010)).is_some());
+}
+
+/// 把请求原样交给测试线程，测试自己决定什么时候回复。
+struct Forward(sync_mpsc::Sender<Incoming>);
+impl Sink for Forward {
+    fn connected(&self, _: PeerId, _: String, _: Responses) -> bool {
+        true
+    }
+    fn request(&self, incoming: Incoming) -> bool {
+        self.0.send(incoming).is_ok()
+    }
+    fn disconnected(&self, _: PeerId) {}
+}
+
+/// 经真实 TLS：宿主还没回复时第二个 tab 请求在网络线程回 busy，不送到宿主；回复写出去以后才
+/// 让出名额；1 秒内第三个也是 busy。别的请求不受影响。
+#[test]
+fn tab_requests_are_limited_on_the_network_thread() {
+    let (tx, rx) = sync_mpsc::channel();
+    let server = listening(&Identity::generate().unwrap(), Arc::new(Forward(tx)));
+    let mut client = PinnedClient::connect(&server.pairing("127.0.0.1"), "Phone").unwrap();
+    let new_tab = |id| Request::NewTab {
+        id,
+        lease: 1,
+        folder: "home".into(),
+        window: None,
+    };
+    let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    client.send(&new_tab(1)).unwrap();
+    let mut held = next();
+    assert_eq!(held.request.id(), 1);
+    let slot = held.take_tab_slot().expect("tab requests carry a slot");
+    let responses = held.responses.clone();
+    drop(held);
+    client
+        .send(&Request::CloseTab {
+            id: 2,
+            lease: 1,
+            tab: 0,
+        })
+        .unwrap();
+    assert_eq!(error_code(client.receive().unwrap()), "busy");
+    // 别的请求照常送到宿主，不占名额。
+    client.send(&Request::Catalog { id: 3 }).unwrap();
+    let mut catalog = next();
+    assert_eq!(catalog.request.id(), 3);
+    assert!(catalog.take_tab_slot().is_none());
+    drop(catalog);
+    client.send(&new_tab(4)).unwrap();
+    assert_eq!(
+        error_code(client.receive().unwrap()),
+        "busy",
+        "still in flight"
+    );
+    assert!(rx.try_recv().is_err(), "busy requests never reach the host");
+    // 宿主回复，名额跟着回复写出去才让出。
+    responses
+        .send_after_write(Response::TabClosed { id: 1, tab: 0 }, Some(slot))
+        .unwrap();
+    assert!(matches!(
+        client.receive().unwrap(),
+        Response::TabClosed { id: 1, .. }
+    ));
+    client.send(&new_tab(5)).unwrap();
+    let mut second = next();
+    assert_eq!(second.request.id(), 5);
+    drop(second.take_tab_slot());
+    drop(second);
+    client.send(&new_tab(6)).unwrap();
+    assert_eq!(
+        error_code(client.receive().unwrap()),
+        "busy",
+        "two per second"
+    );
+    std::thread::sleep(Duration::from_millis(1100));
+    client.send(&new_tab(7)).unwrap();
+    assert_eq!(next().request.id(), 7);
+    assert!(rx.try_recv().is_err());
+}

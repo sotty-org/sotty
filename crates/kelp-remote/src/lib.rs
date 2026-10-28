@@ -7,4 +7,6 @@ mod server;
 pub mod wire;
 
 pub use identity::Identity;
-pub use server::{Incoming, Pairing, PeerId, Responses, SendError, Server, ServerHandle, Sink};
+pub use server::{
+    Incoming, Pairing, PeerId, Responses, SendError, Server, ServerHandle, Sink, TabSlot,
+};

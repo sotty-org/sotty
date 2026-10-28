@@ -13,7 +13,9 @@ fn response_id(response: &Response) -> Option<u64> {
         | Response::Watching { id, .. }
         | Response::Control { id, .. }
         | Response::Ack { id, .. } => Some(*id),
-        Response::FontChunk { id, .. } => Some(*id),
+        Response::FontChunk { id, .. }
+        | Response::TabOpened { id, .. }
+        | Response::TabClosed { id, .. } => Some(*id),
         Response::Error { id, .. } => *id,
         Response::State(_) => None,
     }
