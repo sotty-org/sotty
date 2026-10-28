@@ -32,7 +32,7 @@ extension FontMode {
         switch self {
         case .off: return "Terminals use Menlo. Icons that Menlo lacks are drawn as small outlines."
         case .iconsOnly: return "Terminals use Menlo, and icons come from the icon font on your Mac."
-        case .matchMac: return "Terminals use your Mac's terminal font at the same size. Bold and italic are drawn from the main style."
+        case .matchMac: return "Terminals use your Mac's terminal font at the phone's terminal text size. Bold and italic are drawn from the main style."
         }
     }
 }
@@ -88,7 +88,7 @@ struct FontsSettings: View {
                 switch status {
                 case .cached:
                     Button("Delete", role: .destructive) { store.delete(font.font) }.buttonStyle(.borderless)
-                case .downloading, .queued:
+                case .downloading, .queued, .verifying:
                     Button("Cancel") { store.cancel(font.font) }.buttonStyle(.borderless)
                 case .notDownloaded, .paused, .failed:
                     if offered {
@@ -102,6 +102,7 @@ struct FontsSettings: View {
                 ProgressView(value: Double(received), total: Double(max(1, total))).tint(Theme.accent)
                 if case .paused = status { Text("Paused. Reconnect to continue.").font(.caption).foregroundStyle(Theme.text2) }
             case .queued: Text("Waiting").font(.caption).foregroundStyle(Theme.text2)
+            case .verifying: Text("Verifying").font(.caption).foregroundStyle(Theme.text2)
             case .failed(let message): Text(message).font(.caption).foregroundStyle(Theme.red)
             case .cached: Text("Downloaded").font(.caption).foregroundStyle(Theme.text2)
             case .notDownloaded: EmptyView()

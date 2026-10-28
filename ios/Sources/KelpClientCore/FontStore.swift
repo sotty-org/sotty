@@ -50,9 +50,20 @@ public final class FontDownloadSession {
     }
 
     /// Checks the SHA-256 of the whole file and moves it into the cache; a mismatch deletes it.
+    /// Hashes on the calling thread; the app uses `close()`, hashes `partFile` in the background,
+    /// then calls `install(digest:)`.
     public func finish() throws -> URL {
-        try? handle?.close(); handle = nil
-        guard Self.sha256(of: partURL) == info.font else { discard(); throw FontDownloadError.checksumMismatch }
+        close()
+        return try install(digest: Self.sha256(of: partURL))
+    }
+
+    public var partFile: URL { partURL }
+    public func close() { try? handle?.close(); handle = nil }
+
+    /// Moves the verified file into the cache, or deletes it when the digest does not match.
+    public func install(digest: String?) throws -> URL {
+        close()
+        guard digest == info.font else { discard(); throw FontDownloadError.checksumMismatch }
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: finalURL)
@@ -96,6 +107,8 @@ public enum FontMode: String, CaseIterable, Identifiable {
         case notDownloaded
         case queued
         case downloading(received: UInt64, total: UInt64)
+        /// All bytes arrived; the SHA-256 is being computed off the main thread.
+        case verifying
         /// The connection closed; the partial file is kept and the next download resumes from it.
         case paused(received: UInt64, total: UInt64)
         case failed(String)
@@ -110,8 +123,12 @@ public enum FontMode: String, CaseIterable, Identifiable {
     @ObservationIgnored private var retries = 0
     @ObservationIgnored private var restartedFromZero = false
     @ObservationIgnored public var retryDelay: Duration = .milliseconds(500)
+    /// Computes a file's SHA-256. Runs on a background task, never on the main actor.
+    @ObservationIgnored public var hasher: @Sendable (URL) -> String? = { FontDownloadSession.sha256(of: $0) }
+    /// Partial files of fonts that are not cached are deleted after this long without progress.
+    public static let partialLifetime: TimeInterval = 7 * 24 * 3600
 
-    public init(directory: URL = FontStore.defaultDirectory()) {
+    public init(directory: URL = FontStore.defaultDirectory(), now: Date = Date()) {
         self.directory = directory
         // A cache that can be downloaded again does not belong in device backups.
         var url = directory
@@ -121,6 +138,22 @@ public enum FontMode: String, CaseIterable, Identifiable {
         let index = (try? Data(contentsOf: indexURL)).flatMap { try? JSONDecoder().decode([HostFont].self, from: $0) } ?? []
         cached = index.filter { FileManager.default.fileExists(atPath: Self.fileURL(for: $0, in: directory).path) }
         for info in cached { statuses[info.font] = .cached }
+        removeStalePartials(now: now)
+    }
+
+    /// A partial download stays for resuming, but not forever: a Mac may stop offering the font,
+    /// and a partial file can be up to 64 MiB. Leftovers of fonts that are already cached go at once.
+    private func removeStalePartials(now: Date) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasSuffix(".part") {
+            let url = directory.appendingPathComponent(name)
+            let font = String(name.dropLast(".part".count))
+            let modified = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? nil
+            if isCached(font) || modified.map({ now.timeIntervalSince($0) > Self.partialLifetime }) ?? true {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     public nonisolated static func defaultDirectory() -> URL {
@@ -217,11 +250,7 @@ public enum FontMode: String, CaseIterable, Identifiable {
             retries = 0
             do {
                 guard try session.accept(chunk) else { requestNext(); return }
-                _ = try session.finish()
-                cached.removeAll { $0.font == font }; cached.append(session.info)
-                statuses[font] = .cached
-                saveIndex()
-                end()
+                verify(session)
             } catch FontDownloadError.checksumMismatch {
                 end(failure: "The downloaded font did not match and was discarded. Try again.")
             } catch FontDownloadError.io {
@@ -257,6 +286,35 @@ public enum FontMode: String, CaseIterable, Identifiable {
             session.discard(); end(failure: "The font changed on your Mac. Try again.")
         case .failure:
             session.discard(); end(failure: "Your Mac could not send the font. Try again.")
+        }
+    }
+
+    /// Hashes up to 64 MiB in the background, then installs the file on the main actor.
+    private func verify(_ session: FontDownloadSession) {
+        guard let generation = active?.generation else { return }
+        session.close()
+        statuses[session.info.font] = .verifying
+        let url = session.partFile, hasher = self.hasher
+        Task.detached(priority: .utility) {
+            let digest = hasher(url)
+            await MainActor.run { [weak self] in self?.install(session, digest: digest, generation: generation) }
+        }
+    }
+
+    private func install(_ session: FontDownloadSession, digest: String?, generation: UInt64) {
+        // A cancel during hashing already deleted the file and moved on.
+        guard active?.generation == generation else { return }
+        let font = session.info.font
+        do {
+            _ = try session.install(digest: digest)
+            cached.removeAll { $0.font == font }; cached.append(session.info)
+            statuses[font] = .cached
+            saveIndex()
+            end()
+        } catch FontDownloadError.checksumMismatch {
+            end(failure: "The downloaded font did not match and was discarded. Try again.")
+        } catch {
+            end(failure: "The font could not be saved on this device.")
         }
     }
 

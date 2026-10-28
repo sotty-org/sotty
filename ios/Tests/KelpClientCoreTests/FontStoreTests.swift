@@ -30,6 +30,15 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
     HostFont(font: font ?? sha(data), family: "Test", style: style, roles: roles, bytes: UInt64(data.count), format: "ttf")
 }
 
+/// Waits until no font is being verified in the background.
+@MainActor private func settle(_ store: FontStore) async {
+    for _ in 0..<1000 {
+        if !store.statuses.values.contains(.verifying) { return }
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    XCTFail("verification did not finish")
+}
+
 @MainActor final class FontStoreTests: XCTestCase {
     private var directory: URL!
     private let file = Data((0..<2500).map { UInt8(truncatingIfNeeded: $0 &* 7) })
@@ -39,13 +48,13 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
     override func tearDown() async throws { try? FileManager.default.removeItem(at: directory) }
     private var partExists: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent("\(sha(file)).part").path) }
 
-    func testDownloadsChunkByChunkVerifiesAndPersists() throws {
+    func testDownloadsChunkByChunkVerifiesAndPersists() async throws {
         let store = FontStore(directory: directory), source = FakeSource(file)
         store.download(info(file), from: source)
         XCTAssertEqual(source.requests, [0], "one request at a time")
         source.respond()
         XCTAssertEqual(store.status(of: sha(file)), .downloading(received: 1000, total: 2500))
-        source.drain()
+        source.drain(); await settle(store)
         XCTAssertEqual(source.requests, [0, 1000, 2000])
         XCTAssertEqual(store.status(of: sha(file)), .cached)
         XCTAssertEqual(try Data(contentsOf: FontStore.fileURL(for: info(file), in: directory)), file)
@@ -58,17 +67,18 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         XCTAssertFalse(FontStore(directory: directory).isCached(sha(file)))
     }
 
-    func testChecksumMismatchDiscardsTheFile() {
+    func testChecksumMismatchDiscardsTheFile() async {
         let store = FontStore(directory: directory), source = FakeSource(file)
         let wrong = String(repeating: "e", count: 64)
         store.download(info(file, font: wrong), from: source)
         while source.respond(font: wrong) {}
+        await settle(store)
         guard case .failed = store.status(of: wrong) else { return XCTFail("\(store.status(of: wrong))") }
         XCTAssertFalse(store.isCached(wrong))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("eeee") }, [])
     }
 
-    func testCancelDeletesThePartialFileAndIgnoresTheLateChunk() {
+    func testCancelDeletesThePartialFileAndIgnoresTheLateChunk() async {
         let store = FontStore(directory: directory), source = FakeSource(file)
         store.download(info(file), from: source)
         source.respond()
@@ -80,7 +90,7 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         XCTAssertEqual(store.status(of: sha(file)), .notDownloaded)
     }
 
-    func testDisconnectPausesAndTheNextDownloadResumes() {
+    func testDisconnectPausesAndTheNextDownloadResumes() async {
         let store = FontStore(directory: directory), source = FakeSource(file)
         store.download(info(file), from: source)
         source.respond()
@@ -90,11 +100,11 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         let next = FakeSource(file)
         FontStore(directory: directory).download(info(file), from: next)
         XCTAssertEqual(next.requests, [1000], "the partial file is resumed")
-        store.download(info(file), from: next); next.drain()
+        store.download(info(file), from: next); next.drain(); await settle(store)
         XCTAssertEqual(store.status(of: sha(file)), .cached)
     }
 
-    func testCompletePartialFileFinishesWithAnEmptyLastChunk() {
+    func testCompletePartialFileFinishesWithAnEmptyLastChunk() async {
         let store = FontStore(directory: directory), source = FakeSource(file)
         source.chunk = 2500
         store.download(info(file), from: source)
@@ -103,11 +113,11 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         FileManager.default.createFile(atPath: directory.appendingPathComponent("\(sha(file)).part").path, contents: file)
         store.download(info(file), from: source)
         XCTAssertEqual(source.requests.last, 2500)
-        source.respond()
+        source.respond(); await settle(store)
         XCTAssertEqual(store.status(of: sha(file)), .cached)
     }
 
-    func testHostErrorCodes() {
+    func testHostErrorCodes() async {
         let store = FontStore(directory: directory)
         store.retryDelay = .zero
         let busy = FakeSource(file)
@@ -119,9 +129,9 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
             while busy.requests.count < 2 { await Task.yield() }
             retried.fulfill()
         }
-        wait(for: [retried], timeout: 2)
+        await fulfillment(of: [retried], timeout: 2)
         XCTAssertEqual(busy.requests, [0, 0])
-        busy.drain()
+        busy.drain(); await settle(store)
         XCTAssertEqual(store.status(of: sha(file)), .cached)
 
         let other = Data(file.reversed())
@@ -136,11 +146,11 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         let offset = FakeSource(other); offset.failures = [.host("bad_offset")]
         store.download(info(other), from: offset); offset.respond()
         XCTAssertEqual(offset.requests, [0, 0], "bad_offset restarts from zero once")
-        offset.drain()
+        offset.drain(); await settle(store)
         XCTAssertEqual(store.status(of: sha(other)), .cached)
     }
 
-    func testInvalidChunkIsRejected() {
+    func testInvalidChunkIsRejected() async {
         let store = FontStore(directory: directory), source = FakeSource(file)
         store.download(info(file), from: source)
         source.respond(offset: 500)
@@ -148,18 +158,18 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         XCTAssertFalse(partExists)
     }
 
-    func testDownloadsRunOneAtATime() {
+    func testDownloadsRunOneAtATime() async {
         let store = FontStore(directory: directory), a = FakeSource(file), other = Data(file.reversed()), b = FakeSource(other)
         store.download(info(file), from: a); store.download(info(other), from: b)
         XCTAssertEqual(store.status(of: sha(other)), .queued)
         XCTAssertTrue(b.requests.isEmpty)
-        a.drain()
+        a.drain(); await settle(store)
         XCTAssertEqual(b.requests, [0])
-        b.drain()
+        b.drain(); await settle(store)
         XCTAssertEqual(store.status(of: sha(other)), .cached)
     }
 
-    func testPicksTheMainStyleAndTheIconFont() {
+    func testPicksTheMainStyleAndTheIconFont() async {
         let medium = HostFont(font: String(repeating: "1", count: 64), family: "Maple Mono NF CN", style: "Medium", roles: ["primary", "symbols"], bytes: 20_553_556, format: "ttf")
         let bold = HostFont(font: String(repeating: "2", count: 64), family: "Maple Mono NF CN", style: "Bold", roles: ["primary"], bytes: 20_000_000, format: "ttf")
         let italic = HostFont(font: String(repeating: "3", count: 64), family: "Maple Mono NF CN", style: "Medium Italic", roles: ["primary"], bytes: 20_000_000, format: "ttf")
@@ -171,13 +181,90 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
         XCTAssertEqual(FontStore.symbolsFont(in: [bold, regular, nerd])?.family, "Symbols Nerd Font")
     }
 
-    func testCachedCollectionLoadsWithoutRegistering() throws {
+    func testCachedCollectionLoadsWithoutRegistering() async throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: "/System/Library/Fonts/Menlo.ttc"))
         let font = HostFont(font: sha(data), family: "Menlo", style: "Bold", roles: ["primary"], bytes: UInt64(data.count), format: "ttc")
         let store = FontStore(directory: directory), source = FakeSource(data)
         source.chunk = 64 * 1024
-        store.download(font, from: source); source.drain()
+        store.download(font, from: source); source.drain(); await settle(store)
         let descriptor = try XCTUnwrap(store.descriptor(for: font.font))
         XCTAssertEqual(CTFontDescriptorCopyAttribute(descriptor, kCTFontStyleNameAttribute) as? String, "Bold", "the matching face of the collection")
     }
+
+    func testOversizedPartialFileStartsOver() async {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: directory.appendingPathComponent("\(sha(file)).part").path, contents: Data(count: file.count + 100))
+        let store = FontStore(directory: directory), source = FakeSource(file)
+        store.download(info(file), from: source)
+        XCTAssertEqual(source.requests, [0], "a partial file longer than the font is not resumed")
+        source.drain(); await settle(store)
+        XCTAssertEqual(store.status(of: sha(file)), .cached)
+    }
+
+    func testStalePartialFilesAreRemovedAtLaunch() async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let old = directory.appendingPathComponent(String(repeating: "a", count: 64) + ".part")
+        let fresh = directory.appendingPathComponent(String(repeating: "b", count: 64) + ".part")
+        fm.createFile(atPath: old.path, contents: Data(count: 10)); fm.createFile(atPath: fresh.path, contents: Data(count: 10))
+        let now = Date()
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-8 * 24 * 3600)], ofItemAtPath: old.path)
+        try fm.setAttributes([.modificationDate: now.addingTimeInterval(-6 * 24 * 3600)], ofItemAtPath: fresh.path)
+        _ = FontStore(directory: directory, now: now)
+        XCTAssertFalse(fm.fileExists(atPath: old.path), "older than seven days")
+        XCTAssertTrue(fm.fileExists(atPath: fresh.path), "kept for resuming")
+        // A partial of a font that is already cached is a leftover.
+        let store = FontStore(directory: directory), source = FakeSource(file)
+        store.download(info(file), from: source); source.drain(); await settle(store)
+        fm.createFile(atPath: directory.appendingPathComponent("\(sha(file)).part").path, contents: Data(count: 10))
+        _ = FontStore(directory: directory, now: now)
+        XCTAssertFalse(partExists)
+    }
+
+    func testChecksumIsComputedOffTheMainThread() async {
+        let store = FontStore(directory: directory), source = FakeSource(file)
+        let onMain = Locked<Bool?>(nil)
+        store.hasher = { url in onMain.set(Thread.isMainThread); return FontDownloadSession.sha256(of: url) }
+        store.download(info(file), from: source)
+        source.drain()
+        XCTAssertEqual(store.status(of: sha(file)), .verifying, "the main actor does not wait for the hash")
+        await settle(store)
+        XCTAssertEqual(onMain.get(), false)
+        XCTAssertEqual(store.status(of: sha(file)), .cached)
+    }
+
+    func testCancelDuringVerificationDropsTheResult() async {
+        let store = FontStore(directory: directory), source = FakeSource(file)
+        let other = Data((0..<1800).map { UInt8(truncatingIfNeeded: $0 &* 13) }), otherSource = FakeSource(other)
+        // The hash is done before the cancel lands; only the install comes late.
+        let gate = DispatchSemaphore(value: 0), returned = Locked(false)
+        store.hasher = { url in
+            let digest = FontDownloadSession.sha256(of: url)
+            // A timeout, so hashing on the main actor fails the test instead of hanging it.
+            _ = gate.wait(timeout: .now() + 2)
+            returned.set(true)
+            return digest
+        }
+        store.download(info(file), from: source); source.drain()
+        store.cancel(sha(file))
+        store.download(info(other), from: otherSource)
+        otherSource.respond()
+        gate.signal()
+        for _ in 0..<500 where !returned.get() { try? await Task.sleep(for: .milliseconds(2)) }
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(store.status(of: sha(file)), .notDownloaded)
+        XCTAssertFalse(store.isCached(sha(file)))
+        XCTAssertEqual(store.status(of: sha(other)), .downloading(received: 1000, total: 1800), "the late result leaves the next download alone")
+        gate.signal()  // for the second font's hash
+        otherSource.drain(); await settle(store)
+        XCTAssertEqual(store.status(of: sha(other)), .cached)
+    }
+}
+
+final class Locked<T>: @unchecked Sendable {
+    private var value: T
+    private let lock = NSLock()
+    init(_ value: T) { self.value = value }
+    func set(_ new: T) { lock.lock(); value = new; lock.unlock() }
+    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
 }

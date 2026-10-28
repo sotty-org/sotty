@@ -134,7 +134,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
             if let icons, let descriptor = fonts.descriptor(for: icons.font) { set = .system(symbols: descriptor) } else { key = "system" }
         case .matchMac:
             if let main = primaryFont, let descriptor = fonts.descriptor(for: main.font) {
-                // The size stays the same; new metrics change the grid and the canvas sends a resize.
+                // Drawn at the phone's fixed size; new metrics change the grid and the canvas sends a resize.
                 let extra = main.roles.contains(.symbols) ? nil : icons.flatMap { $0.font == main.font ? nil : fonts.descriptor(for: $0.font) }
                 set = TerminalFonts(regular: CTFontCreateWithFontDescriptor(descriptor, TerminalFonts.defaultSize, nil), symbols: extra, synthesizeStyles: true)
             } else { key = "system" }
