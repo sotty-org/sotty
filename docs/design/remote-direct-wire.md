@@ -114,3 +114,38 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 - `offset` 超出文件大小返回 `error`，code `bad_offset`。
 
 客户端只在用户确认后下载，缓存按 SHA-256 存，不再重复下载。
+
+## v2 扩展：新建和关闭 tab（2026-10-28）
+
+只加可选字段和两个新请求，`version` 仍是 2。旧 Host 不发 `folders`，客户端据此不显示新建入口；旧 Host 收到不认识的请求返回 `error`，客户端按"不支持"处理。
+
+### catalog 新增 `folders`
+
+可以在里面新建 tab 的文件夹，按 Mac 侧栏文件夹分组的顺序，最后一项总是 Home；最多 32 项。不管侧栏当前按什么分组都照样给（从现有 tab 的项目根推出，规则与侧栏按文件夹分组相同）。每项：
+
+- `key`：不透明字符串。文件夹分组的 key 与 `tabs[].group.key` 相同；Home 是 `"home"`
+- `title`：显示用名字，与侧栏分组标题相同；Home 是 `"Home"`
+- `path`：绝对路径，只用于显示
+
+### 新请求 `new_tab`
+
+`{"type":"new_tab","id":N,"lease":L,"folder":"<folders[].key>","window":<tabs[].window>|null}`
+
+- 需要控制权：`lease` 必须是本连接当前有效的实例租约，否则 `error`，code `not_controlling`。客户端在只读时先 `acquire`，拿到 lease 再发。
+- `folder` 必须是当前 catalog 里列出的 key，否则 `error`，code `unknown_folder`。Host 只按自己的清单映射到路径，客户端给不出路径。目录已不存在时也是 `unknown_folder`。
+- `window` 为 null 时用最近成为 key window 的终端窗口（`window_index` 为 0）；给了但不存在时 `error`，code `unknown_window`；没有任何终端窗口时新开一个窗口。
+- 新 tab 加在窗口 tab 列表末尾并成为该窗口的当前 tab，shell 按用户配置启动，工作目录是该文件夹。不把 Kelp 切到前台、不改变 key window。新 pane 和其他 pane 一样归当前控制者所有。
+- 成功响应 `{"type":"tab_opened","id":N,"tab":T,"terminal":P}`；新 tab 随下一次 catalog 推送出现，客户端可以先 `watch` P。
+
+### 新请求 `close_tab`
+
+`{"type":"close_tab","id":N,"lease":L,"tab":T}`
+
+- 需要控制权，同上（`not_controlling`）。
+- `tab` 不存在时 `error`，code `unknown_tab`。
+- 和在 Mac 上关闭 tab 走同一条路径（挂断进程等），但 Mac 上不弹关闭确认：确认由手机负责。关掉窗口最后一个 tab 时窗口跟着关，规则与 Mac 相同。
+- 成功响应 `{"type":"tab_closed","id":N,"tab":T}`。
+
+### 限速
+
+`new_tab` 和 `close_tab` 共用：每个连接同一时刻最多一个未完成的请求，每秒最多 2 个；超出返回 `error`，code `busy`。
