@@ -121,6 +121,14 @@ struct PendingPairing: Identifiable {
     let existing: HostRecord
     /// The scanned payload, so the scanner can skip it after Cancel. Empty for pasted text.
     var code = ""
+
+    /// What Replace does to the name: a name typed on the pairing page is used, a blank one keeps
+    /// the stored Mac's name, the same rule the store applies.
+    var replaceOutcome: String {
+        let given = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return given.isEmpty ? "Replacing removes the old pairing and keeps its name."
+            : "Replacing removes the old pairing and names the Mac \u{201C}\(given)\u{201D}."
+    }
 }
 
 extension View {
@@ -134,7 +142,7 @@ extension View {
             Button("Add as New") { answer(choice, false) }
             Button("Cancel", role: .cancel) { answer(choice, nil) }
         } message: { choice in
-            Text("The pairing code for the Mac at \(choice.existing.pairing.host) has changed. Replacing removes the old pairing and keeps its name.")
+            Text("The pairing code for the Mac at \(choice.existing.pairing.host) has changed. \(choice.replaceOutcome)")
         }
     }
 }

@@ -48,6 +48,9 @@ public enum FontFetchError: Error, Equatable {
     /// Smoothed request round trip, when measured.
     var latency: TimeInterval? { get }
     var error: String? { get }
+    /// Why the last connection ended on its own; nil while connecting or connected and after
+    /// `disconnect()`. Not cleared by `clearError()`, so the screen can still say what happened.
+    var failure: ClientError? { get }
     func connect(_ pairing: Pairing, device: String)
     func disconnect()
     func refresh()
@@ -84,6 +87,7 @@ extension TerminalBackend {
     public private(set) var state: TerminalState?
     public private(set) var latency: TimeInterval?
     public private(set) var error: String?
+    public private(set) var failure: ClientError?
 
     @ObservationIgnored private var transport: WireTransport?
     @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
@@ -132,6 +136,7 @@ extension TerminalBackend {
         timer?.invalidate(); timer = nil
         pending.removeAll(); credentials = nil; hostControl = .local
         if phase != .disconnected { phase = .disconnected }
+        if failure != nil { failure = nil }
         if control != .viewOnly { control = .viewOnly }
         catalog = .empty; sections = []; catalogLoaded = false; homeDirectory = nil; state = nil; selectedTerminal = nil; view = nil; viewRevision = nil
         lease = nil; sequence = 0; latency = nil
@@ -241,7 +246,11 @@ extension TerminalBackend {
         guard pending.count < 256 else { fail(.queueFull); return }
         pending[request.id] = (action, Date()); transport?.send(request)
     }
-    private func fail(_ reason: ClientError) { disconnect(); error = reason.localizedDescription }
+    /// Ends the connection and reports why. Nothing connects again on its own, a certificate
+    /// mismatch included: the Mac counts every refused handshake against this device's address and
+    /// makes it wait longer each time, which would also hold back the connection from a new pairing
+    /// code. Only the user's Connect, Reconnect or a new pairing starts another connection.
+    private func fail(_ reason: ClientError) { disconnect(); error = reason.localizedDescription; failure = reason }
     private func sample(_ sent: Date) {
         let rtt = Date().timeIntervalSince(sent)
         latency = latency.map { $0 * 0.7 + rtt * 0.3 } ?? rtt

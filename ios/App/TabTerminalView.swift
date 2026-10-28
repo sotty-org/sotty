@@ -130,6 +130,18 @@ struct TabTerminalView: View {
 
     @ViewBuilder private var terminal: some View {
         switch screen {
+        case .disconnected where backend.failure == .tlsRejected:
+            // Reconnecting with the old pairing fails again and makes the Mac hold off this device
+            // for longer, so the new code comes first.
+            ContentUnavailableView {
+                Label("Not Connected", systemImage: "bolt.horizontal")
+            } description: {
+                Text(ClientError.tlsRejected.localizedDescription)
+            } actions: {
+                Button("Scan QR Code") { model.showScanner = true }.buttonStyle(.borderedProminent)
+                Button("Reconnect") { model.reconnect() }
+            }
+            .frame(maxHeight: .infinity)
         case .disconnected:
             ContentUnavailableView {
                 Label("Not Connected", systemImage: "bolt.horizontal")

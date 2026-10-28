@@ -252,6 +252,8 @@ final class AddressDialerTests: XCTestCase {
         XCTAssertEqual(A.event(for: .failed(.posix(.ECONNREFUSED)), verified: false, rejected: false), .failed(.disconnected))
         XCTAssertEqual(A.event(for: .waiting(.tls(errSSLBadCert)), verified: false, rejected: true), .failed(.tlsRejected),
                        "a refused certificate leaves the connection waiting; it is a mismatch, not a slow address")
+        XCTAssertNil(A.event(for: .waiting(.tls(errSSLClosedAbort)), verified: false, rejected: false),
+                     "a TLS wait without a refused certificate is not a mismatch")
         XCTAssertEqual(A.event(for: .waiting(.dns(-65554)), verified: false, rejected: false), .unresolved)
         XCTAssertNil(A.event(for: .waiting(.posix(.ENETDOWN)), verified: false, rejected: false), "other waits keep the timer in charge")
         XCTAssertNil(A.event(for: .preparing, verified: false, rejected: false))
