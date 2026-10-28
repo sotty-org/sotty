@@ -116,6 +116,17 @@ impl Session {
         Ok(())
     }
 
+    /// `connection` 现在凭 `lease` 控制着整个实例（过期、被收回、断线都不算）。
+    pub(super) fn holds_instance(
+        &mut self,
+        connection: Connection,
+        lease: Lease,
+        now: Instant,
+    ) -> bool {
+        self.remote_tick(now);
+        self.check_instance(connection, lease).is_ok()
+    }
+
     fn check_instance(&self, connection: Connection, lease: Lease) -> Result<(), Error> {
         if !self.remote.connections.contains_key(&connection) {
             return Err(Error::MissingConnection);

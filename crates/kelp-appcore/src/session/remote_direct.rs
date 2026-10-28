@@ -83,19 +83,25 @@ impl Session {
                     let _ = self.remote_disconnect(peer.connection);
                 }
             }
-            Event::Request(incoming) => {
+            Event::Request(mut incoming) => {
                 if incoming.responses.is_closed() {
                     return;
                 }
+                // tab 请求的在途名额跟着它的回复走，回复写出去才让出。
+                let mut slot = incoming.take_tab_slot();
                 // 先取出peer，Session方法就不与连接表借用重叠。Incoming的容量票据处理后释放。
                 if let Some(mut peer) = self.direct.peers.remove(&incoming.peer) {
                     let id = incoming.request.id();
-                    if let Err(error) = self.direct_request(&mut peer, &incoming.request) {
-                        let _ = peer.responses.send(Response::Error {
-                            id: Some(id),
-                            code: format!("{error:?}"),
-                            message: "The request could not be completed.".into(),
-                        });
+                    if let Err(error) = self.direct_request(&mut peer, &incoming.request, &mut slot)
+                    {
+                        let _ = peer.responses.send_after_write(
+                            Response::Error {
+                                id: Some(id),
+                                code: format!("{error:?}"),
+                                message: "The request could not be completed.".into(),
+                            },
+                            slot.take(),
+                        );
                     }
                     self.direct.peers.insert(incoming.peer, peer);
                 } else {
@@ -105,7 +111,12 @@ impl Session {
         }
     }
 
-    fn direct_request(&mut self, peer: &mut Peer, request: &Request) -> Result<(), Error> {
+    fn direct_request(
+        &mut self,
+        peer: &mut Peer,
+        request: &Request,
+        slot: &mut Option<kelp_remote::TabSlot>,
+    ) -> Result<(), Error> {
         let id = request.id();
         let now = Instant::now();
         match request {
@@ -123,7 +134,9 @@ impl Session {
             }
             // 网络线程直接回复，不会送到这里。
             Request::Font { .. } => return Err(Error::Unsupported),
-            Request::NewTab { .. } | Request::CloseTab { .. } => return Err(Error::Unsupported),
+            Request::NewTab { .. } | Request::CloseTab { .. } => {
+                self.direct_tab_op(peer, request, slot.take(), now)
+            }
             Request::Watch { terminal, rows, .. } => {
                 if peer.views.len() >= 8 || *rows == 0 || *rows > 256 {
                     return Err(Error::Limit);

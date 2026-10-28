@@ -273,6 +273,366 @@ fn pushed(c: &mut PinnedClient, wanted: impl Fn(&Listed) -> bool) -> Listed {
         }
     }
 }
+fn acquire(c: &mut PinnedClient, id: u64) -> u64 {
+    c.send(&Request::Acquire { id }).unwrap();
+    match response(c, id) {
+        Response::Control { lease, .. } => lease,
+        _ => panic!("acquire"),
+    }
+}
+fn code(response: Response) -> String {
+    match response {
+        Response::Error { code, .. } => code,
+        Response::TabOpened { .. } => "tab_opened".into(),
+        Response::TabClosed { .. } => "tab_closed".into(),
+        _ => panic!("unexpected response"),
+    }
+}
+/// 发一个 tab 请求，等它的回复；被限速（busy）时过一会儿重发。
+fn tab_request(c: &mut PinnedClient, request: &Request) -> Response {
+    loop {
+        c.send(request).unwrap();
+        let reply = response(c, request.id());
+        if matches!(&reply, Response::Error { code, .. } if code == "busy") {
+            std::thread::sleep(Duration::from_millis(550));
+            continue;
+        }
+        return reply;
+    }
+}
+fn new_tab(id: u64, lease: u64, folder: &str, window: Option<u64>) -> Request {
+    Request::NewTab {
+        id,
+        lease,
+        folder: folder.into(),
+        window,
+    }
+}
+
+/// 窗口效果、app 效果里有没有把窗口带到前面、弹确认的。
+fn assert_quiet(seen: &[String]) {
+    for effect in seen {
+        assert!(
+            !effect.contains("Activate") && !effect.contains("ShowSheet"),
+            "{effect}"
+        );
+    }
+}
+
+/// 经真实 TLS：没有控制权、文件夹不在清单里、窗口和 tab 不存在各回各的错误码。拿到控制权以后
+/// 在项目文件夹里开 tab：放在窗口最后、成为当前 tab，工作目录是那个文件夹，新 pane 归手机，
+/// key window 不变，不把 app 带到前面；window 为 null 时开在最前面的窗口。随后的 catalog 推送里
+/// 有它，可以 watch。关掉跑着进程的 tab 不弹确认，进程跟着 tab 结束；关掉窗口最后一个 tab 时
+/// 窗口跟着关。
+#[test]
+fn a_phone_opens_and_closes_tabs_over_tls() {
+    let (_tmp, base) = temp_base();
+    let repo = project(&base, "repo");
+    let (mut h, first) = host("set -m; sleep 30; true");
+    put_in(&mut h.app, first, &repo.join("src"));
+    wait_roots(&mut h.app, WIN, &[&repo]);
+    // WIN2 是 key window（最前面），手机指定开在 WIN。没 start 过，WIN2 不自己开 tab。
+    h.attach(WIN2, 0);
+    assert!(h.tabs(WIN2).is_empty());
+    h.app.focus_changed(WIN, true);
+    h.app.focus_changed(WIN, false);
+    h.app.focus_changed(WIN2, true);
+    let repo_key = key(&repo);
+    let ids = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let seen = ids.clone();
+    let folder = repo_key.clone();
+    let lease_out = Arc::new(std::sync::Mutex::new(0u64));
+    let lease_in = lease_out.clone();
+    phone(
+        &mut h,
+        move |c, step| {
+            let listed = catalog(c, 1);
+            assert_eq!(listed.folders.len(), 2);
+            assert_eq!(listed.folders[0].key, folder);
+            assert_eq!(listed.folders[1].key, "home");
+            assert_eq!(
+                code(tab_request(c, &new_tab(2, 0, &folder, None))),
+                "not_controlling",
+                "read-only"
+            );
+            let lease = acquire(c, 3);
+            *lease_in.lock().unwrap() = lease;
+            assert_eq!(
+                code(tab_request(c, &new_tab(4, lease + 1, &folder, None))),
+                "not_controlling",
+                "someone else's lease"
+            );
+            assert_eq!(
+                code(tab_request(c, &new_tab(5, lease, "folder:/nowhere", None))),
+                "unknown_folder"
+            );
+            assert_eq!(
+                code(tab_request(c, &new_tab(6, lease, &folder, Some(4242)))),
+                "unknown_window"
+            );
+            assert_eq!(
+                code(tab_request(
+                    c,
+                    &Request::CloseTab {
+                        id: 7,
+                        lease,
+                        tab: 4242
+                    }
+                )),
+                "unknown_tab"
+            );
+            let (tab, terminal) = match tab_request(c, &new_tab(8, lease, &folder, Some(WIN.0))) {
+                Response::TabOpened { tab, terminal, .. } => (tab, terminal),
+                other => panic!("expected tab_opened, got {}", code(other)),
+            };
+            seen.lock().unwrap().extend([tab, terminal]);
+            step("opened");
+            let listed = pushed(c, |l| l.tabs.iter().any(|t| t.tab == tab));
+            let new = listed.tabs.iter().find(|t| t.tab == tab).unwrap();
+            assert_eq!((new.window, new.active), (WIN.0, true));
+            assert_eq!(
+                new.index as usize,
+                listed.tabs.iter().filter(|t| t.window == WIN.0).count() - 1
+            );
+            let pane = listed
+                .terminals
+                .iter()
+                .find(|t| t.terminal == terminal)
+                .unwrap();
+            assert_eq!(pane.owner, wire::Owner::Remote);
+            assert_eq!(pane.tab, tab);
+            c.send(&Request::Watch {
+                id: 9,
+                terminal,
+                rows: 24,
+            })
+            .unwrap();
+            assert!(matches!(response(c, 9), Response::Watching { .. }));
+            // window 为 null：最前面的窗口（WIN2）。
+            let (front, _) = match tab_request(c, &new_tab(10, lease, "home", None)) {
+                Response::TabOpened { tab, terminal, .. } => (tab, terminal),
+                other => panic!("expected tab_opened, got {}", code(other)),
+            };
+            seen.lock().unwrap().push(front);
+            step("front");
+            match tab_request(c, &Request::CloseTab { id: 11, lease, tab }) {
+                Response::TabClosed {
+                    id: 11,
+                    tab: closed,
+                } => assert_eq!(closed, tab),
+                other => panic!("expected tab_closed, got {}", code(other)),
+            }
+            step("closed");
+            pushed(c, |l| l.tabs.iter().all(|t| t.tab != tab));
+            assert_eq!(
+                code(tab_request(
+                    c,
+                    &Request::CloseTab {
+                        id: 12,
+                        lease,
+                        tab: front
+                    }
+                )),
+                "tab_closed"
+            );
+            step("last");
+        },
+        |h, name| {
+            let ids = ids.lock().unwrap().clone();
+            let seen = effects(&mut h.app);
+            assert_quiet(&seen);
+            assert_eq!(h.app.key_window, Some(WIN2), "{name}: key window kept");
+            assert_eq!(h.app.key_order.first(), Some(&WIN2));
+            match name {
+                "opened" => {
+                    let (tab, terminal) = (TabId::from_raw(ids[0]), PaneId::from_raw(ids[1]));
+                    let ws = ws(&h.app);
+                    assert_eq!(ws.tabs.iter().last(), Some(tab), "appended");
+                    assert_eq!(ws.tabs.active(), Some(tab), "made current");
+                    assert_eq!(h.app.panes.focused_id(tab), Some(terminal));
+                    let pane = h.app.panes.get(terminal).unwrap();
+                    assert!(!pane.control.local, "the phone owns the new pane");
+                    assert_eq!(
+                        pane.control.remote.as_ref().map(|r| r.lease.0),
+                        Some(*lease_out.lock().unwrap())
+                    );
+                    assert_eq!(pane.launch_cwd.as_deref(), Some(repo.as_path()));
+                    wait_until("sleep runs in the folder", || {
+                        let pane = h.app.panes.get(terminal).unwrap();
+                        pane.running_process().as_deref() == Some("sleep")
+                            && pane.working_dir().as_deref() == Some(repo.as_path())
+                    });
+                }
+                "front" => {
+                    let front = TabId::from_raw(ids[2]);
+                    assert_eq!(h.tabs(WIN2), [front]);
+                    let pane = h.app.panes.focused(front).unwrap();
+                    assert_eq!(pane.launch_cwd.as_deref(), Some(home().as_path()));
+                }
+                "closed" => {
+                    let (tab, terminal) = (TabId::from_raw(ids[0]), PaneId::from_raw(ids[1]));
+                    assert!(h.app.windows.of_tab(tab).is_none());
+                    assert!(h.app.panes.get(terminal).is_none());
+                    assert!(confirms(&mut h.app).is_empty(), "no close confirmation");
+                    assert!(
+                        !seen.iter().any(|e| e.contains("Close)")),
+                        "no window closed: {seen:?}"
+                    );
+                }
+                "last" => {
+                    // WIN2 的最后一个 tab：窗口跟着关（还有 WIN，不退出）。
+                    assert!(h.app.windows.get(WIN2).unwrap().closing);
+                    assert!(
+                        seen.iter().any(|e| e == "Window(WindowId(8), Close)"),
+                        "{seen:?}"
+                    );
+                    assert!(!seen.iter().any(|e| e.contains("Quit")), "{seen:?}");
+                }
+                _ => unreachable!(),
+            }
+        },
+    );
+    assert!(h.app.windows.get(WIN).is_some_and(|w| !w.closing));
+}
+
+/// 不等回复连发：前一个还在途时下一个回 busy，不送到主线程；任意 1 秒内最多两个。守规矩的
+/// 客户端（收到回复再发）不会碰到在途的 busy。
+#[test]
+fn tab_requests_wait_for_the_previous_reply_and_two_per_second() {
+    let (mut h, _) = host("exec cat");
+    phone(
+        &mut h,
+        |c, step| {
+            let listed = catalog(c, 1);
+            assert_eq!(listed.folders.last().unwrap().key, "home");
+            let lease = acquire(c, 2);
+            step("hold");
+            c.send(&new_tab(10, lease, "home", None)).unwrap();
+            c.send(&new_tab(11, lease, "home", None)).unwrap();
+            assert_eq!(code(response(c, 11)), "busy", "one in flight");
+            step("release");
+            let tab = match response(c, 10) {
+                Response::TabOpened { tab, .. } => tab,
+                other => panic!("expected tab_opened, got {}", code(other)),
+            };
+            c.send(&Request::CloseTab { id: 12, lease, tab }).unwrap();
+            assert_eq!(code(response(c, 12)), "tab_closed", "the reply ended it");
+            c.send(&new_tab(13, lease, "home", None)).unwrap();
+            assert_eq!(code(response(c, 13)), "busy", "two per second");
+            std::thread::sleep(Duration::from_millis(1050));
+            c.send(&new_tab(14, lease, "home", None)).unwrap();
+            assert_eq!(code(response(c, 14)), "tab_opened");
+        },
+        |h, name| {
+            if name == "release" {
+                // 主线程停着的时候只有第一个请求排在队列里。
+                assert_eq!(h.tabs(WIN).len(), 1);
+            }
+        },
+    );
+    assert_eq!(h.tabs(WIN).len(), 2);
+}
+
+/// 没有终端窗口：和 New Window 一样请前端开一个，不把 app 带到前面；窗口第一次定下网格时 tab
+/// 开在里面，这时才回复 tab_opened。开不了窗口、窗口一直没来时回通用错误，在途名额跟着让出。
+#[test]
+fn without_a_window_the_phone_gets_a_new_one() {
+    let (mut h, _) = host("exec cat");
+    h.app.started = true;
+    h.app.set_can_open_windows(true);
+    phone(
+        &mut h,
+        |c, step| {
+            catalog(c, 1);
+            let lease = acquire(c, 2);
+            step("no windows");
+            c.send(&new_tab(3, lease, "home", None)).unwrap();
+            step("open it");
+            let tab = match response(c, 3) {
+                Response::TabOpened { tab, .. } => tab,
+                other => panic!("expected tab_opened, got {}", code(other)),
+            };
+            assert!(tab > 0);
+            step("opened");
+            step("no windows again");
+            assert_eq!(
+                code(tab_request(c, &new_tab(4, lease, "home", None))),
+                "Unsupported",
+                "this frontend cannot open windows"
+            );
+            step("windows allowed");
+            // 等过这一秒的速率额度，这个请求要等到 seed 过期才有回复。
+            std::thread::sleep(Duration::from_millis(1050));
+            c.send(&new_tab(5, lease, "home", None)).unwrap();
+            step("never opened");
+            assert_eq!(code(response(c, 5)), "Unsupported", "the seed expired");
+            // 名额已经让出：下一个不是在途的 busy（速率满了就等一等）。
+            assert_eq!(
+                code(tab_request(c, &new_tab(6, lease, "home", None))),
+                "Unsupported"
+            );
+        },
+        |h, name| match name {
+            "no windows" => {
+                h.app.close_window(WIN);
+                h.app.detach_window(WIN);
+                assert!(h.app.windows.ids().is_empty());
+                effects(&mut h.app);
+            }
+            "open it" => {
+                // 请求在主线程队列里，转到它发出 NEW_WINDOW。
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let seed = loop {
+                    h.app.process_main_queue();
+                    let seen = effects(&mut h.app);
+                    assert_quiet(&seen);
+                    if let Some(seed) = seen.iter().find_map(|e| {
+                        e.strip_prefix("App(NewWindow(")?
+                            .strip_suffix("))")?
+                            .parse::<u64>()
+                            .ok()
+                    }) {
+                        break seed;
+                    }
+                    assert!(Instant::now() < deadline, "no NEW_WINDOW");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                h.attach(WIN2, seed);
+            }
+            "opened" => {
+                let tabs = h.tabs(WIN2);
+                assert_eq!(tabs.len(), 1);
+                let pane = h.app.panes.focused(tabs[0]).unwrap();
+                assert_eq!(pane.launch_cwd.as_deref(), Some(home().as_path()));
+                assert!(!pane.control.local, "the phone owns the new pane");
+            }
+            "no windows again" => {
+                h.app.close_window(WIN2);
+                h.app.detach_window(WIN2);
+                h.app.set_can_open_windows(false);
+                effects(&mut h.app);
+            }
+            "windows allowed" => h.app.set_can_open_windows(true),
+            "never opened" => {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while h.app.window_seeds.is_empty() {
+                    h.app.process_main_queue();
+                    assert!(Instant::now() < deadline, "no seed");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // 前端一直没来建窗口：把登记时间往前拨过 SEED_TTL，tick 到点丢掉。
+                for (_, at) in h.app.window_seeds.values_mut() {
+                    *at -= SEED_TTL;
+                }
+                h.app.tick(Instant::now());
+                assert!(h.app.window_seeds.is_empty());
+                h.app.set_can_open_windows(false);
+            }
+            _ => unreachable!(),
+        },
+    );
+}
+
 /// folders 参与"变了才推送"：只是多了一个项目根（tab 和 terminal 都没变）也推一次新的 catalog。
 #[test]
 fn a_new_folder_alone_is_pushed() {

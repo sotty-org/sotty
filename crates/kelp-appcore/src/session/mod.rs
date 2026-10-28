@@ -858,6 +858,38 @@ enum Seed {
     /// 把这个 tab 挪过来，不另开 tab。用掉之前 tab 一直在原来的窗口 `from` 里；新窗口出来时
     /// 它已经不在 `from` 里（关了，或者被拖进了别的窗口）就不去抢，当作没有 seed。
     Tab { tab: TabId, from: WindowId },
+    /// 手机的 `new_tab`，当时没有终端窗口：开一个 tab，开好（或者窗口没开成）以后回复手机。
+    Remote(RemoteSeed),
+}
+
+/// 等新窗口回复的 `new_tab`（[`Seed::Remote`]）。Debug 不带目录。
+struct RemoteSeed {
+    /// 新 tab 的工作目录（catalog 里那个文件夹）。
+    cwd: PathBuf,
+    /// 发请求的连接（[`crate::remote_direct::Peer::id`]）和共享的那一轮（`Direct::instance`）：
+    /// 回复时连接已经断了、共享已经停了就不回。
+    peer: u64,
+    instance: u64,
+    /// 请求的 id。
+    request: u64,
+    /// 回复写出去以后才让出的在途名额。
+    slot: Option<kelp_remote::TabSlot>,
+}
+
+impl std::fmt::Debug for RemoteSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSeed")
+            .field("peer", &self.peer)
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for RemoteSeed {
+    fn eq(&self, other: &Self) -> bool {
+        (self.peer, self.instance, self.request, &self.cwd)
+            == (other.peer, other.instance, other.request, &other.cwd)
+    }
 }
 
 /// 同时等着建窗口的 seed 最多几个；超过 [`SEED_TTL`] 没用掉的丢掉。前端建窗口一直失败时，
@@ -2215,6 +2247,7 @@ mod remote_chrome;
 mod remote_direct;
 mod remote_instance;
 mod remote_share;
+mod remote_tabs;
 mod render;
 mod restore;
 mod sidebar;
@@ -2240,5 +2273,6 @@ use self::menus::*;
 use self::native_tabs::*;
 use self::pointer::*;
 use self::render::*;
+use self::tabs::TabPlace;
 #[cfg(test)]
 use self::tabs::*;

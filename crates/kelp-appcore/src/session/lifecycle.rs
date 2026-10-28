@@ -459,6 +459,10 @@ impl Session {
                 self.move_tab(tab, win, 0);
             }
             Some(Seed::Cwd(cwd)) => self.open_tab_in(win, None, cwd),
+            Some(Seed::Remote(seed)) => {
+                let opened = self.open_tab_placed(win, TabPlace::End, Some(seed.cwd.clone()));
+                self.remote_seed_opened(seed, opened);
+            }
             Some(Seed::Tab { tab, .. }) => {
                 debug!("{tab:?} left its window before the new one opened; opening a new tab");
                 self.open_tab_in(win, None, None);
@@ -468,30 +472,42 @@ impl Session {
     }
 
     /// 登记一个 seed，发 [`AppEffect::NewWindow`] 让前端建窗口。前端开不了新窗口（winit）、
-    /// 或者已经有 [`MAX_SEEDS`] 个在等时不开，记一条日志。
+    /// 或者已经有 [`MAX_SEEDS`] 个在等时不开，记一条日志，seed 当作没用上（[`Session::seed_gone`]）。
     pub(super) fn request_window(&mut self, seed: Seed) {
+        if let Err(seed) = self.try_request_window(seed) {
+            self.seed_gone(Some(seed));
+        }
+    }
+
+    /// 同 [`Session::request_window`]，开不了时把 seed 交回来，由调用方处理。
+    pub(super) fn try_request_window(&mut self, seed: Seed) -> Result<(), Seed> {
         if !self.can_open_windows {
             debug!("New Window ignored: this frontend has one window");
-            return;
+            return Err(seed);
         }
         let now = Instant::now();
-        let before = self.window_seeds.len();
-        self.window_seeds
-            .retain(|_, (_, at)| now.duration_since(*at) < SEED_TTL);
-        if self.window_seeds.len() < before {
-            warn!(
-                "{} new windows were never opened; dropped",
-                before - self.window_seeds.len()
-            );
+        let expired: Vec<u64> = self
+            .window_seeds
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) >= SEED_TTL)
+            .map(|(id, _)| *id)
+            .collect();
+        if !expired.is_empty() {
+            warn!("{} new windows were never opened; dropped", expired.len());
+        }
+        for id in expired {
+            let seed = self.window_seeds.remove(&id).map(|(seed, _)| seed);
+            self.seed_gone(seed);
         }
         if self.window_seeds.len() >= MAX_SEEDS {
             warn!("{MAX_SEEDS} new windows are still opening; New Window ignored");
-            return;
+            return Err(seed);
         }
         let id = self.next_seed;
         self.next_seed += 1;
         self.window_seeds.insert(id, (seed, now));
         self.effects.push_app(AppEffect::NewWindow(id));
+        Ok(())
     }
 
     /// 前端建窗口时交回的 seed（0 是没有）。取走，过期的不算。
@@ -521,22 +537,27 @@ impl Session {
     }
 
     /// 一个 seed 没用上就丢了：是 [`Seed::Tab`] 的话，那个 tab 留在原来的窗口里，不再收起
-    /// （[`Session::leaving_tab`]），原来的窗口重画。
-    fn seed_gone(&mut self, seed: Option<Seed>) {
-        if let Some(Seed::Tab { from, .. }) = seed {
-            self.redraw(from);
+    /// （[`Session::leaving_tab`]），原来的窗口重画；是 [`Seed::Remote`] 的话告诉手机没开成。
+    pub(super) fn seed_gone(&mut self, seed: Option<Seed>) {
+        match seed {
+            Some(Seed::Tab { from, .. }) => {
+                self.redraw(from);
+            }
+            Some(Seed::Remote(seed)) => self.remote_seed_opened(seed, None),
+            _ => {}
         }
     }
 
     /// 前端一直没来建窗口：过了 [`SEED_TTL`] 的 [`Seed::Tab`] 到点丢掉，tab 在原来的窗口里重新
-    /// 露出来（[`Session::tick`] 按 [`Session::seed_expiry`] 醒来）。别的 seed 照旧等下一次登记时
-    /// 再清。
+    /// 露出来；[`Seed::Remote`] 也到点丢掉，告诉手机没开成（[`Session::tick`] 按
+    /// [`Session::seed_expiry`] 醒来）。别的 seed 照旧等下一次登记时再清。
     pub(super) fn expire_tab_seeds(&mut self, now: Instant) {
         let expired: Vec<u64> = self
             .window_seeds
             .iter()
             .filter(|(_, (seed, at))| {
-                matches!(seed, Seed::Tab { .. }) && now.duration_since(*at) >= SEED_TTL
+                matches!(seed, Seed::Tab { .. } | Seed::Remote(_))
+                    && now.duration_since(*at) >= SEED_TTL
             })
             .map(|(id, _)| *id)
             .collect();
@@ -547,11 +568,11 @@ impl Session {
         }
     }
 
-    /// 最早过期的 [`Seed::Tab`]：到时候要醒来把 tab 露出来。
+    /// 最早过期的 [`Seed::Tab`]、[`Seed::Remote`]：到时候要醒来把 tab 露出来、回复手机。
     pub(super) fn seed_expiry(&self) -> Option<Instant> {
         self.window_seeds
             .values()
-            .filter(|(seed, _)| matches!(seed, Seed::Tab { .. }))
+            .filter(|(seed, _)| matches!(seed, Seed::Tab { .. } | Seed::Remote(_)))
             .map(|(_, at)| *at + SEED_TTL)
             .min()
     }
