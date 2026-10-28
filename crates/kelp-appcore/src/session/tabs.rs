@@ -930,9 +930,6 @@ impl Session {
     }
 }
 
-/// 把新 tab `id` 放进 `tabs`，返回取工作目录的来源 tab。`after` 是 tab 右键菜单里被点的 tab
-/// （New Tab、Duplicate Tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有 `after`：插在
-/// 活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
 /// 新 tab 放在哪（[`Session::open_tab_placed`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TabPlace {
@@ -942,6 +939,9 @@ pub(super) enum TabPlace {
     End,
 }
 
+/// 把新 tab `id` 放进 `tabs`，返回取工作目录的来源 tab。`after` 是 tab 右键菜单里被点的 tab
+/// （New Tab、Duplicate Tab）：插在它右边，目录也从它取，不是活动 tab。⌘T 没有 `after`：插在
+/// 活动 tab 右边，从开之前的活动 tab 取。第一个 tab 没有来源。
 pub(super) fn place_new_tab(tabs: &mut TabList, after: Option<TabId>, id: TabId) -> Option<TabId> {
     let source = after.or(tabs.active());
     match after {
