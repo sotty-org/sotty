@@ -179,8 +179,9 @@ impl SettingsWindow {
             ],
             "import": self.import.view(),
             "shortcuts": self.shortcuts_view(snapshot, revision),
-            // Settings 窗口自己弹的提示框（Swift 外壳在 Settings 窗口上弹打不开编辑器的提示）。
-            "labels": { "open_failed": OPEN_FAILED_TITLE, "ok": "OK" },
+            // Settings 窗口自己弹的提示框（Swift 外壳在 Settings 窗口上弹打不开编辑器的提示）；
+            // back、forward 是工具栏上前进后退按钮的无障碍名字。
+            "labels": { "open_failed": OPEN_FAILED_TITLE, "ok": "OK", "back": "Back", "forward": "Forward" },
         })
     }
 
@@ -1359,19 +1360,26 @@ mod tests {
                             ("labels", Value::Object(labels)) => {
                                 for (label, text) in labels {
                                     // open_failed 是提示框的标题，整句（下面单独查）。
+                                    // conflict_title 也是提示框的标题，整句；record_hint 是
+                                    // VoiceOver 的提示，整句。
                                     if ![
                                         "intro",
                                         "no_source",
                                         "open_failed",
                                         "no_results",
                                         "record_prompt",
+                                        "record_hint",
+                                        "conflict_title",
                                         "restore_all_message",
                                         "scope_note",
                                         "terminal_note",
                                     ]
                                     .contains(&label.as_str())
                                     {
-                                        out.extend(text.as_str().map(str::to_owned));
+                                        // remove_one 是模板，代入一个组合再查。
+                                        out.extend(
+                                            text.as_str().map(|t| t.replace("{shortcut}", "⌘T")),
+                                        );
                                     }
                                 }
                             }
@@ -1389,6 +1397,20 @@ mod tests {
         assert_eq!(view["labels"]["open_failed"], OPEN_FAILED_TITLE);
         assert!(OPEN_FAILED_TITLE.ends_with('.'));
         assert!(crate::test_util::title_style(OPEN_FAILED_TITLE).is_err());
+        for key in ["conflict_title", "record_hint"] {
+            let text = view["shortcuts"]["labels"][key].as_str().unwrap();
+            assert!(text.ends_with('.'), "{key}: {text:?}");
+            assert!(
+                crate::test_util::title_style(text).is_err(),
+                "{key}: {text:?}"
+            );
+        }
+        assert!(
+            view["shortcuts"]["labels"]["remove_one"]
+                .as_str()
+                .unwrap()
+                .contains("{shortcut}")
+        );
         let mut labels = Vec::new();
         walk(&view, &mut labels);
         assert!(labels.len() > 40, "{labels:?}");

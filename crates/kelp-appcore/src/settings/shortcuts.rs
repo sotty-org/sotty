@@ -318,14 +318,15 @@ fn group(action: Action) -> &'static str {
     }
 }
 
+/// 快捷键页的文案。`remove_one` 里的 `{shortcut}` 由界面换成那条组合的 display。
 fn labels() -> Value {
     json!({
-        "intro": "Choose a shortcut to change it. Changes apply after saving.",
-        "search": "Search Shortcuts", "all": "All Shortcuts", "customized": "Customized", "unassigned": "Unassigned",
-        "more": "More Actions", "unbind": "Unassign All Shortcuts",
-        "add": "Add Shortcut…", "remove": "Remove Shortcut", "restore": "Restore Default", "restore_all": "Restore All Defaults…",
-        "change_title": "Change Shortcut", "record_prompt": "Press a key combination.",
-        "save": "Save", "cancel": "Cancel", "replace": "Replace", "restore_all_title": "Restore All Shortcut Defaults",
+        "show": "Show", "all": "All Shortcuts", "customized": "Customized", "unassigned": "Unassigned",
+        "change": "Change Shortcut", "add": "Add Shortcut", "remove_one": "Remove {shortcut}",
+        "unbind": "Remove All Shortcuts", "restore": "Restore Default", "restore_all": "Restore All Defaults…",
+        "record_prompt": "Press a key combination.", "record_hint": "Records a new shortcut.",
+        "cancel": "Cancel", "replace": "Replace", "conflict_title": "This shortcut is already in use.",
+        "restore_all_title": "Restore All Shortcut Defaults", "restore_all_confirm": "Restore All Defaults",
         "restore_all_message": "This removes all custom shortcut assignments. Other settings are kept.",
         "scope_note": "All shortcuts work in the focused terminal. Other windows use only the primary shortcut shown in the menu.",
         "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Kelp conflicts can be detected.",
