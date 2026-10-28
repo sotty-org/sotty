@@ -26,6 +26,7 @@
 		227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6755581E7E8158533F7C921E /* KeyTranslation.swift */; };
 		AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CF1FC0C160A931D7F098BEF /* MenuBar.swift */; };
 		AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867345697B895C1C5B5B35CD /* PaneDrag.swift */; };
+		E6E4E817EE55DD9B0C379B9B /* QRCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 178B2E04AAB53E90AE5E5CE6 /* QRCode.swift */; };
 		70FC1C9A8FD123DA4F76CCD3 /* Relaunch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 647D5F116D98EC78FF168B0F /* Relaunch.swift */; };
 		10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49371BFBB91F2DCC5A6A95CE /* Runtime.swift */; };
 		5FA0474BE1EB873255A3E3AD /* SessionRestore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 312615F33A0FCE4E7699D470 /* SessionRestore.swift */; };
@@ -58,6 +59,7 @@
 		497509E621A79677E8DDB2E2 /* KeyLatency.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1DFF1E6C4F342C856C119E5 /* KeyLatency.swift */; };
 		32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 468883915BBA8FCD3928492A /* KeyTranslationTests.swift */; };
 		75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E374D24044F5972C63DA5BE /* MenuBarTests.swift */; };
+		0FD88A1E740B2DB0C440E6C0 /* QRCodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 638E88DD41E686AC651FDF56 /* QRCodeTests.swift */; };
 		8A6DA5244F12118D6CC9D62C /* RelaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */; };
 		F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */; };
 		1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40DE33C576EBA53390163975 /* SessionRestoreTests.swift */; };
@@ -138,6 +140,7 @@
 		6755581E7E8158533F7C921E /* KeyTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslation.swift; sourceTree = "<group>"; };
 		5CF1FC0C160A931D7F098BEF /* MenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBar.swift; sourceTree = "<group>"; };
 		867345697B895C1C5B5B35CD /* PaneDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneDrag.swift; sourceTree = "<group>"; };
+		178B2E04AAB53E90AE5E5CE6 /* QRCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCode.swift; sourceTree = "<group>"; };
 		647D5F116D98EC78FF168B0F /* Relaunch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Relaunch.swift; sourceTree = "<group>"; };
 		49371BFBB91F2DCC5A6A95CE /* Runtime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Runtime.swift; sourceTree = "<group>"; };
 		312615F33A0FCE4E7699D470 /* SessionRestore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestore.swift; sourceTree = "<group>"; };
@@ -170,6 +173,7 @@
 		C1DFF1E6C4F342C856C119E5 /* KeyLatency.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyLatency.swift; sourceTree = "<group>"; };
 		468883915BBA8FCD3928492A /* KeyTranslationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyTranslationTests.swift; sourceTree = "<group>"; };
 		4E374D24044F5972C63DA5BE /* MenuBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarTests.swift; sourceTree = "<group>"; };
+		638E88DD41E686AC651FDF56 /* QRCodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeTests.swift; sourceTree = "<group>"; };
 		4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelaunchTests.swift; sourceTree = "<group>"; };
 		5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeTests.swift; sourceTree = "<group>"; };
 		40DE33C576EBA53390163975 /* SessionRestoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionRestoreTests.swift; sourceTree = "<group>"; };
@@ -272,6 +276,7 @@
 				6755581E7E8158533F7C921E /* KeyTranslation.swift */,
 				5CF1FC0C160A931D7F098BEF /* MenuBar.swift */,
 				867345697B895C1C5B5B35CD /* PaneDrag.swift */,
+				178B2E04AAB53E90AE5E5CE6 /* QRCode.swift */,
 				647D5F116D98EC78FF168B0F /* Relaunch.swift */,
 				49371BFBB91F2DCC5A6A95CE /* Runtime.swift */,
 				312615F33A0FCE4E7699D470 /* SessionRestore.swift */,
@@ -321,6 +326,7 @@
 				C1DFF1E6C4F342C856C119E5 /* KeyLatency.swift */,
 				468883915BBA8FCD3928492A /* KeyTranslationTests.swift */,
 				4E374D24044F5972C63DA5BE /* MenuBarTests.swift */,
+				638E88DD41E686AC651FDF56 /* QRCodeTests.swift */,
 				4F38BAE569E7F336825A86E1 /* RelaunchTests.swift */,
 				5E0E6087CC57F7C98497B022 /* RuntimeTests.swift */,
 				40DE33C576EBA53390163975 /* SessionRestoreTests.swift */,
@@ -542,6 +548,7 @@
 				227623F8DEF885AA67C7CD0A /* KeyTranslation.swift in Sources */,
 				AA84BCDAD5082195F4E63674 /* MenuBar.swift in Sources */,
 				AE40157D74EAD1D0416595CA /* PaneDrag.swift in Sources */,
+				E6E4E817EE55DD9B0C379B9B /* QRCode.swift in Sources */,
 				70FC1C9A8FD123DA4F76CCD3 /* Relaunch.swift in Sources */,
 				10962B046B9424EAD7E392E3 /* Runtime.swift in Sources */,
 				5FA0474BE1EB873255A3E3AD /* SessionRestore.swift in Sources */,
@@ -581,6 +588,7 @@
 				497509E621A79677E8DDB2E2 /* KeyLatency.swift in Sources */,
 				32B183DFF4DA6F4C224879B6 /* KeyTranslationTests.swift in Sources */,
 				75179EECF8C58F3F6B4A4372 /* MenuBarTests.swift in Sources */,
+				0FD88A1E740B2DB0C440E6C0 /* QRCodeTests.swift in Sources */,
 				8A6DA5244F12118D6CC9D62C /* RelaunchTests.swift in Sources */,
 				F8526CBCD656EBEF2E0D48DE /* RuntimeTests.swift in Sources */,
 				1ED03B43F324DE2567A4FEBB /* SessionRestoreTests.swift in Sources */,
