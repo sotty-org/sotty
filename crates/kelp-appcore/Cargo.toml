@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
+# 共享给 iPhone 的配对身份存进文件或钥匙串时编码证书和私钥（remote_store）。
+base64 = "0.22.1"
 # pane 给每个 pane 生成 id（UUID v4）和 IPC 的 KELP_TOKEN。
 getrandom = "0.3.4"
 kelp-agents = { path = "../kelp-agents" }
@@ -28,10 +30,13 @@ unicode-normalization = "0.1.25"
 wgpu = "30.0.1"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 
+# 共享给 iPhone 的配对身份存在登录钥匙串里（remote_store 的 KeychainStore，MIT OR Apache-2.0）。
+# 只用 passwords 模块，不要 TLS 的那些 feature。
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7.0", default-features = false }
+
 [dev-dependencies]
 kelp-remote = { path = "../kelp-remote", features = ["client"] }
-# 直连测试解 font_chunk 的 data。
-base64 = "0.22.1"
 # pane 的端到端测试用真的内核。
 kelp-vt = { path = "../kelp-vt" }
 tempfile = "3.23.0"
