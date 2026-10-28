@@ -88,6 +88,7 @@ impl Session {
             | Action::ResetFontSize
             | Action::ReloadConfiguration
             | Action::OpenSettings
+            | Action::ShareToIPhone
             | Action::GroupTabs(_) => {
                 // 走到这里是 is_app 和这份名单对不上。只是分派错了，照样执行；panic 会把正在
                 // 用的终端一起崩掉（winit 版）。
@@ -211,6 +212,7 @@ impl Session {
             Action::ResetFontSize => self.set_font_size(self.config.font.size),
             Action::ReloadConfiguration => self.reload_config(true),
             Action::OpenSettings => self.effects.push_app(AppEffect::OpenSettingsWindow),
+            Action::ShareToIPhone => self.effects.push_app(AppEffect::OpenRemotePanel),
             Action::GroupTabs(by) => self.set_group_by(by),
             Action::NewTab if from.is_none() && self.opens_window_for_new_tab() => {
                 self.request_window(Seed::Cwd(None));

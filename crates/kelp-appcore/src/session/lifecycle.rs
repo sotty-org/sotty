@@ -184,6 +184,8 @@ impl Session {
             self.fill_new_window(win);
         }
         self.started = true;
+        // 上次退出时在共享给 iPhone：接着监听（身份在后台读）。
+        self.share_resume();
     }
 
     #[cfg(all(unix, not(test)))]

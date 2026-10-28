@@ -49,6 +49,7 @@ mod remote_direct;
 mod remote_fonts;
 pub mod remote_net;
 mod remote_publish;
+pub mod remote_share;
 pub mod remote_store;
 pub mod restore;
 pub mod sanitize;

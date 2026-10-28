@@ -98,6 +98,12 @@ impl Fonts {
         }
     }
 
+    /// 要求过扫描没有（测试用）。
+    #[cfg(test)]
+    pub fn started(&self) -> bool {
+        self.scanned.is_some()
+    }
+
     /// 等后台扫描（包括补扫）结束（测试用）。
     #[cfg(test)]
     pub fn wait(&self) {

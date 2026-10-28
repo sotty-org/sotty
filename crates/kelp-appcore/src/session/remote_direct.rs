@@ -2,50 +2,29 @@ use super::*;
 use crate::remote::{self, Error, Operation};
 use crate::remote_direct::{Catalog, Event, Message, Peer, ShareRequest};
 use crate::remote_publish::Subscription;
-use kelp_remote::{
-    Server,
-    wire::{self, AckStatus, Request, Response},
-};
+use kelp_remote::wire::{self, AckStatus, Request, Response};
 use kelp_term::input::{InputReceipt, InputStatus};
 
 impl Session {
-    /// 显式启用共享；配对材料仅通过返回值交给本地调用者。默认不监听网络。
+    /// 同 `kelp remote start`（[`Session::share_custom`]），配对材料经返回值交给调用者。身份
+    /// 要当场读得到（内存存储）；还在后台读时返回 WouldBlock。
     pub fn start_remote_direct(
         &mut self,
         bind: std::net::SocketAddr,
         host: &str,
     ) -> std::io::Result<kelp_remote::Pairing> {
-        if self.direct.server.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "remote sharing is already running",
-            ));
+        let (tx, rx) = mpsc::channel();
+        self.share_custom(bind, host.to_owned(), tx);
+        let value = rx.try_recv().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the pairing is still loading",
+            )
+        })?;
+        if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+            return Err(std::io::Error::other(error.to_owned()));
         }
-        if host.is_empty() || host.len() > 253 || host.chars().any(char::is_whitespace) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid advertised host",
-            ));
-        }
-        self.direct.instance = remote::id();
-        let mut server = Server::start(
-            &kelp_remote::Identity::generate()?,
-            crate::remote_direct::proxy(
-                self.direct.instance,
-                self.main_tx.clone(),
-                self.direct.revocations.clone(),
-            ),
-        )?;
-        if let Some((_, Err(err))) = server.set_listeners(&[bind]).pop() {
-            return Err(err);
-        }
-        let pairing = server.pairing(host.to_owned());
-        // 手机连上之前先开始算字体的哈希。
-        self.direct
-            .fonts
-            .refresh(&self.config.font.family, server.fonts(), Instant::now());
-        self.direct.server = Some(server);
-        Ok(pairing)
+        serde_json::from_value(value).map_err(std::io::Error::other)
     }
 
     pub fn stop_remote_direct(&mut self) {
@@ -60,28 +39,22 @@ impl Session {
         self.direct.catalog_at = None;
     }
 
+    /// `remote.share`（IPC）。Start 用持久身份，监听上了才回复（[`Session::share_custom`]）；
+    /// 回复发不出去（CLI 已经超时走了）时停掉共享。Stop 和面板的 Stop 一样。
     pub(super) fn direct_share(&mut self, request: ShareRequest) {
-        let starting = matches!(request.action, kelp_ipc::RemoteShare::Start { .. });
-        let result = match request.action {
-            kelp_ipc::RemoteShare::Start { bind, host } => bind
-                .parse()
-                .map_err(|_| "invalid bind address".to_owned())
-                .and_then(|bind| {
-                    self.start_remote_direct(bind, &host)
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|pair| {
-                    serde_json::to_value(pair).map_err(|_| "could not create pairing".to_owned())
-                }),
+        match request.action {
+            kelp_ipc::RemoteShare::Start { bind, host } => match bind.parse() {
+                Ok(bind) => self.share_custom(bind, host, request.reply),
+                Err(_) => {
+                    let _ = request
+                        .reply
+                        .send(serde_json::json!({"error": "invalid bind address"}));
+                }
+            },
             kelp_ipc::RemoteShare::Stop => {
-                self.stop_remote_direct();
-                Ok(serde_json::json!({"stopped":true}))
+                self.share_stop();
+                let _ = request.reply.send(serde_json::json!({"stopped": true}));
             }
-        };
-        let started = starting && result.is_ok();
-        let value = result.unwrap_or_else(|error| serde_json::json!({"error":error}));
-        if request.reply.send(value).is_err() && started {
-            self.stop_remote_direct();
         }
     }
 
@@ -98,7 +71,9 @@ impl Session {
             Event::Connected(_, _, responses) if responses.is_closed() => {}
             Event::Connected(id, device, responses) => match self.remote_open(&device) {
                 Ok(c) => {
-                    self.direct.peers.insert(id, Peer::new(id, c, responses));
+                    self.direct
+                        .peers
+                        .insert(id, Peer::new(id, device, c, responses));
                     self.direct.catalog_at = Some(Instant::now());
                 }
                 Err(_) => responses.close(),

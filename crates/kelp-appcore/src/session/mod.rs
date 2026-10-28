@@ -68,6 +68,12 @@ use crate::view_text::ViewText;
 pub enum MainMsg {
     RemoteDirect(crate::remote_direct::Message),
     RemoteShare(crate::remote_direct::ShareRequest),
+    /// 网络环境变了（`kelp_app_set_network`），还没去抖。
+    RemoteNetwork(crate::remote_net::NetworkEnv),
+    /// 后台读完了配对身份：读的编号和结果。
+    RemoteIdentity(u64, crate::remote_share::IdentityResult),
+    /// 后台写完了配对身份：写的序号，写没写成。
+    RemoteSaved(u64, bool),
     /// 拖动缩略图的后台任务画完了（[`crate::thumbnail::Thumbnailer::start`]），画不出来时为 None。
     Thumbnail {
         job: u64,
@@ -885,6 +891,8 @@ enum OpaqueHold {
 
 pub struct Session {
     direct: crate::remote_direct::Direct,
+    /// 共享给 iPhone：要哪个网络、阶段、配对身份、面板（`remote_share`）。
+    share: crate::remote_share::Share,
     remote: crate::remote::Host,
     /// 后台线程和原生回调回到主线程的队列，`main_tx` 是它的投递端。
     main_queue: MainQueue<MainMsg>,
@@ -1188,6 +1196,7 @@ impl Session {
         let paste_store = paste::PasteStore::in_dir(test_root.path(), std::process::id());
         Self {
             direct: Default::default(),
+            share: Default::default(),
             remote: Default::default(),
             main_tx: main_queue.sender(),
             main_queue,
@@ -2167,6 +2176,7 @@ mod remote;
 mod remote_chrome;
 mod remote_direct;
 mod remote_instance;
+mod remote_share;
 mod render;
 mod restore;
 mod sidebar;

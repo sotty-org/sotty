@@ -17,6 +17,8 @@ use kelp_appcore::dialog::{Answer, SheetSpec};
 use kelp_appcore::host::{AppEffect, CursorShape, Effect, EffectQueue, NativeTab, WindowEffect};
 use kelp_appcore::main_queue::{MainSender, Waker};
 use kelp_appcore::paths::Paths;
+use kelp_appcore::remote_net::NetworkEnv;
+use kelp_appcore::remote_store::StoreKind;
 use kelp_appcore::session::{DropKind, MainMsg, Session};
 use kelp_appcore::settings::{self, SettingsWindow};
 use kelp_appcore::spec::CommandId;
@@ -49,6 +51,8 @@ pub struct Args {
     /// `"paths": {"resources_dir", "cli_path"}`（§3.9）：bundle 的 Resources 目录和命令行工具。
     pub resources_dir: Option<PathBuf>,
     pub cli_path: Option<PathBuf>,
+    /// `"remote_store"`（ABI 30）：配对身份存在哪里。省略、null、不认识的值是内存。
+    pub remote_store: StoreKind,
 }
 
 impl Args {
@@ -96,6 +100,9 @@ impl Args {
             state_dir: path(obj, "state_dir"),
             resources_dir: paths.and_then(|p| path(p, "resources_dir")),
             cli_path: paths.and_then(|p| path(p, "cli_path")),
+            remote_store: StoreKind::from_name(
+                obj.get("remote_store").and_then(serde_json::Value::as_str),
+            ),
         }
     }
 }
@@ -191,6 +198,7 @@ impl App {
             None if cfg!(test) => session.set_state_path(None),
             None => {}
         }
+        session.set_remote_store(args.remote_store);
         App {
             main_tx: session.main_tx(),
             session: RefCell::new(session),
@@ -248,22 +256,27 @@ impl App {
         self.settings.borrow_mut().take();
     }
 
-    /// `kelp_remote_open`。appcore 那边还没接上：没有状态。
+    /// `kelp_remote_open`：面板显示了，返回整窗状态。
     pub fn remote_open(&self) -> Option<String> {
-        None
+        self.call(None, |s| Some(s.remote_panel_open()))
     }
 
-    /// `kelp_remote_event`。appcore 那边还没接上：没有状态。
-    pub fn remote_event(&self, _json: &str) -> Option<String> {
-        debug!("kelp_remote_event: sharing to an iPhone is not wired up yet; ignored");
-        None
+    /// `kelp_remote_event`：返回新的整窗状态；没开面板、认不出的事件是 None。事件的原文不进
+    /// 日志。
+    pub fn remote_event(&self, json: &str) -> Option<String> {
+        self.call(None, |s| s.remote_panel_event(json))
     }
 
-    /// `kelp_remote_close`。
-    pub fn remote_close(&self) {}
+    /// `kelp_remote_close`：面板关了。
+    pub fn remote_close(&self) {
+        self.call((), Session::remote_panel_close);
+    }
 
-    /// `kelp_app_set_network`。appcore 那边还没接上：丢掉。
-    pub fn set_network(&self, _json: Option<&str>) {}
+    /// `kelp_app_set_network`。只发消息，任何回调里都可以调。
+    pub fn set_network(&self, json: Option<&str>) {
+        self.main_tx
+            .send(MainMsg::RemoteNetwork(NetworkEnv::parse(json)));
+    }
 
     /// 借 Session 调 `f`。借不到说明是在同步回调（剪贴板）里调回了 `kelp_*`：debug 构建 panic，
     /// release 构建记日志，返回 `fallback`。
@@ -838,6 +851,8 @@ fn app_effect(e: &AppEffect) -> (u32, EffectData) {
         AppEffect::Quit => (abi::EFFECT_QUIT, none()),
         AppEffect::QuitRelaunch => (abi::EFFECT_QUIT_RELAUNCH, none()),
         AppEffect::HandoffAbandoned => (abi::EFFECT_HANDOFF_ABANDONED, none()),
+        AppEffect::OpenRemotePanel => (abi::EFFECT_OPEN_REMOTE_PANEL, none()),
+        AppEffect::RemoteState(view) => (abi::EFFECT_REMOTE_STATE, string(Some(view.as_bytes()))),
         AppEffect::NewWindow(seed) => {
             let mut d = none();
             d.id = *seed;
@@ -1486,6 +1501,77 @@ mod tests {
                 r#"{"config_dir": "c", "state_dir": "./s", "paths": {"resources_dir": "r"}}"#
             )),
             Args::default()
+        );
+    }
+
+    #[test]
+    fn args_pick_the_pairing_store() {
+        let store = |json: &str| Args::parse(Some(json)).remote_store;
+        assert_eq!(
+            store(r#"{"remote_store": "keychain"}"#),
+            StoreKind::Keychain
+        );
+        assert_eq!(store(r#"{"remote_store": "file"}"#), StoreKind::File);
+        for other in [
+            r#"{}"#,
+            r#"{"remote_store": null}"#,
+            r#"{"remote_store": "Keychain"}"#,
+            r#"{"remote_store": 1}"#,
+        ] {
+            assert_eq!(store(other), StoreKind::Memory, "{other}");
+        }
+        assert_eq!(Args::default().remote_store, StoreKind::Memory);
+    }
+
+    /// 面板：open 给整窗状态；open 之前、认不出的事件没有状态；关了以后事件也不认。用的是内存
+    /// 存储（test_app 不给 remote_store），不碰钥匙串，也不选网络（不监听）。
+    #[test]
+    fn the_remote_panel_reports_its_state_through_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        assert_eq!(app.remote_event(r#"{"action":"refresh"}"#), None);
+        let view: serde_json::Value =
+            serde_json::from_str(&app.remote_open().expect("state")).unwrap();
+        assert_eq!(view["phase"], "off");
+        assert_eq!(view["network"], serde_json::Value::Null);
+        assert_eq!(view["can_stop"], false);
+        assert_eq!(view["can_reset"], false);
+        assert_eq!(view["pairing"], serde_json::Value::Null);
+        assert_eq!(view["message"], "Choose how your iPhone reaches this Mac.");
+        assert!(view["available"]["lan"].is_boolean());
+        assert!(view["devices"].as_array().unwrap().is_empty());
+        let again = app.remote_event(r#"{"action":"refresh"}"#).expect("state");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&again).unwrap()["phase"],
+            "off"
+        );
+        assert_eq!(app.remote_event("not json"), None);
+        assert_eq!(
+            app.remote_event(r#"{"action":"select","network":"wifi"}"#),
+            None
+        );
+        app.remote_close();
+        assert_eq!(app.remote_event(r#"{"action":"refresh"}"#), None);
+        // 只发消息，不借 Session。
+        app.with_session((), |_| {
+            app.set_network(Some(r#"{"primary_interface":"en0"}"#))
+        });
+        dir.close().unwrap();
+    }
+
+    #[test]
+    fn remote_effects_carry_their_tags_and_state() {
+        let (tag, _) = app_effect(&AppEffect::OpenRemotePanel);
+        assert_eq!(tag, abi::EFFECT_OPEN_REMOTE_PANEL);
+        let state = AppEffect::RemoteState(r#"{"phase":"off"}"#.into());
+        let (tag, d) = app_effect(&state);
+        assert_eq!(tag, abi::EFFECT_REMOTE_STATE);
+        // SAFETY: REMOTE_STATE 填的是 string，借自 state。
+        let s = unsafe { d.string };
+        // SAFETY: 同上，还活着。
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(s.ptr, s.len) },
+            br#"{"phase":"off"}"#
         );
     }
 

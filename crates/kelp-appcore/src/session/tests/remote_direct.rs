@@ -591,7 +591,13 @@ fn catalog_pushes_changes_and_fonts_download_through_the_session() {
     let pair = app
         .start_remote_direct("127.0.0.1:0".parse().unwrap(), "127.0.0.1")
         .unwrap();
-    app.direct.fonts.wait();
+    // 没有手机连上时不算字体的哈希。
+    for _ in 0..20 {
+        app.process_main_queue();
+        app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.direct.fonts.started(), "fonts hash before any phone");
     let (step_tx, step_rx) = mpsc::channel::<&'static str>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let expected = sha(&bytes);
@@ -601,12 +607,16 @@ fn catalog_pushes_changes_and_fonts_download_through_the_session() {
         let Response::Catalog {
             terminals,
             tabs,
-            fonts,
+            mut fonts,
             ..
         } = response(&mut c, 1)
         else {
             panic!("catalog")
         };
+        // 哈希在第一台手机连上后才开始，算完经推送的清单送到。
+        while fonts.is_empty() {
+            fonts = pushed_catalog(&mut c).fonts;
+        }
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].focused, Some(pane.get()));
         assert_eq!(terminals[0].rect, [0.0, 0.0, 1.0, 1.0]);

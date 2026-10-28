@@ -100,6 +100,8 @@ pub(crate) struct Catalog {
 }
 pub(crate) struct Peer {
     pub id: u64,
+    /// 手机给的设备名（hello 的 device）。面板上显示，不进日志。
+    pub device: String,
     pub connection: Connection,
     pub responses: Responses,
     pub views: HashMap<u64, (View, u64, Subscription)>,
@@ -109,9 +111,10 @@ pub(crate) struct Peer {
     pub catalog: Catalog,
 }
 impl Peer {
-    pub fn new(id: u64, connection: Connection, responses: Responses) -> Self {
+    pub fn new(id: u64, device: String, connection: Connection, responses: Responses) -> Self {
         Self {
             id,
+            device,
             connection,
             responses,
             views: HashMap::new(),

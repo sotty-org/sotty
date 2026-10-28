@@ -70,6 +70,8 @@ pub enum Action {
     Quit,
     /// 退出再打开 Kelp（应用菜单的 Restart Kelp，和角落的重启按钮一样）。
     Restart,
+    /// 打开 Share to iPhone 面板（应用菜单，docs/design/remote-qr-pairing.md）。
+    ShareToIPhone,
     /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→：给焦点 pane 发 shell 认得的按键（[`TextEdit::bytes`]），不进菜单。
     TextEdit(TextEdit),
 }
@@ -1008,6 +1010,16 @@ pub static COMMANDS: &[Command] = &[
             &[],
         ),
     )),
+    // 应用菜单里 Settings 那一组后面，自成一组。放在表的最后：命令号是表的下标，加在中间会让
+    // 后面的号都变。没有快捷键。
+    after_separator(cmd(
+        A::ShareToIPhone,
+        "share_to_iphone",
+        "Share to iPhone…",
+        Some(M::App),
+        &[],
+        &[],
+    )),
 ];
 
 fn command(action: Action) -> Option<&'static Command> {
@@ -1070,6 +1082,7 @@ pub fn is_app(action: Action) -> bool {
             | Action::ReloadConfiguration
             | Action::Quit
             | Action::Restart
+            | Action::ShareToIPhone
             | Action::IncreaseFontSize
             | Action::DecreaseFontSize
             | Action::ResetFontSize
@@ -1248,16 +1261,21 @@ pub fn menu_bar() -> MenuBarSpec {
         .iter()
         .position(|c| c.action == A::Restart)
         .expect("command table has Restart");
-    let app_items = COMMANDS
+    let mut app_items = Vec::new();
+    for (id, c) in COMMANDS
         .iter()
         .enumerate()
         .filter(|(_, c)| c.menu == Some(M::App))
-        .map(|(id, c)| MenuItemSpec::Command {
+    {
+        if c.separator_before && !app_items.is_empty() {
+            app_items.push(MenuItemSpec::Separator);
+        }
+        app_items.push(MenuItemSpec::Command {
             id: id as CommandId,
             title: c.title.to_owned(),
             shortcut: c.mac.first().and_then(key_equivalent),
-        })
-        .collect();
+        });
+    }
     MenuBarSpec {
         app_name: "Kelp".to_owned(),
         app_items,
@@ -1634,24 +1652,27 @@ mod tests {
                 }
             }
         }
-        // 应用菜单：Settings…（Cmd+,）在前，Reload Configuration（Cmd+Shift+,）在后。
+        // 应用菜单：Settings…（Cmd+,）在前，Reload Configuration（Cmd+Shift+,）在后；分隔线以后
+        // 是 Share to iPhone…，没有快捷键。
         let app_items: Vec<_> = spec
             .app_items
             .iter()
             .map(|item| match item {
-                MenuItemSpec::Command {
-                    id,
-                    shortcut: Some(key),
-                    ..
-                } => (action(*id), key.key.as_str(), key.shift),
+                MenuItemSpec::Command { id, shortcut, .. } => Some((
+                    action(*id),
+                    shortcut.as_ref().map(|k| (k.key.as_str(), k.shift)),
+                )),
+                MenuItemSpec::Separator => None,
                 other => panic!("unexpected app menu item: {other:?}"),
             })
             .collect();
         assert_eq!(
             app_items,
             [
-                (Some(Action::OpenSettings), ",", false),
-                (Some(Action::ReloadConfiguration), "<", true),
+                Some((Some(Action::OpenSettings), Some((",", false)))),
+                Some((Some(Action::ReloadConfiguration), Some(("<", true)))),
+                None,
+                Some((Some(Action::ShareToIPhone), None)),
             ]
         );
         for (i, title, letter) in [(0, "New Window", "n"), (1, "New Tab", "t")] {

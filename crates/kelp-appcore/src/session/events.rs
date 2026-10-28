@@ -117,6 +117,9 @@ impl Session {
         match event {
             MainMsg::RemoteDirect(message) => self.direct_message(message),
             MainMsg::RemoteShare(request) => self.direct_share(request),
+            MainMsg::RemoteNetwork(env) => self.share_network(env),
+            MainMsg::RemoteIdentity(generation, result) => self.share_loaded(generation, result),
+            MainMsg::RemoteSaved(seq, ok) => self.share_saved(seq, ok),
             MainMsg::Wakeup(id) => {
                 // agent 在输出：顺便确认一下前台跑的是谁（限频）。
                 self.maybe_probe(id);
@@ -551,6 +554,7 @@ impl Session {
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.remote_tick(now);
         self.direct_tick(now);
+        self.share_tick(now);
         #[cfg(feature = "frame-stats")]
         {
             self.stats.tick();

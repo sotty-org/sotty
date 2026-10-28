@@ -10,6 +10,8 @@ mod remote_chrome;
 mod remote_direct;
 #[cfg(unix)]
 mod remote_instance;
+#[cfg(unix)]
+mod remote_share;
 
 const GRID: GridSize = GridSize {
     cols: 80,
