@@ -70,9 +70,18 @@ final class SettingsWindowController {
                 guard let self, self.isOpen, let window = self.window else { return done(false) }
                 let state = self.windowState(window)
                 guard state.visible, !state.hasSheet else { return done(false) }
-                let hasConfirm = alert.confirm != nil
-                self.presentAlert(alert.makeAlert(), window) { response in
-                    done(hasConfirm && response == .alertFirstButtonReturn)
+                let panel = alert.makeAlert()
+                let monitor = alert.cancelIsDefault
+                    ? NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                        // 本地监视器在主线程上调。
+                        let consumed = MainActor.assumeIsolated {
+                            alert.escapeCancels(event, window: event.window, in: panel) == nil
+                        }
+                        return consumed ? nil : event
+                    } : nil
+                self.presentAlert(panel, window) { response in
+                    if let monitor { NSEvent.removeMonitor(monitor) }
+                    done(alert.confirmed(response))
                 }
             }
             let window = makeSettingsWindow(model: model)

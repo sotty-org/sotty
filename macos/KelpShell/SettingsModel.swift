@@ -72,6 +72,7 @@ final class SettingsModel: ObservableObject {
             state = next
         }
         receiveShortcutResult(next.shortcuts?.result)
+        dropShortcutDraftIfNotEditable()
     }
 
     /// 改一项。`value` 是 Bool、Double、String、[String] 或 [String: String]。

@@ -16,9 +16,10 @@ struct SettingsView: View {
     var body: some View {
         NavigationSplitView {
             SettingsSidebar(model: model)
-                // 和系统设置一样，工具栏上没有收起侧栏的按钮。要写在列宽前面：写在后面时列宽到不了
-                // 分栏，侧栏退回默认的 140 最小宽度，初始只有约 144pt（【实测】隐藏窗口里的
-                // NSSplitViewItem），底部的 Open Settings File… 被截断。
+                // 工具栏上不放收起侧栏的按钮：侧栏是在页之间走的唯一入口（还有搜索和 Open Settings
+                // File…），收起后只剩后退、前进。要写在列宽前面：写在后面时列宽到不了分栏，侧栏退回
+                // 默认的 140 最小宽度，初始只有约 144pt（【实测】隐藏窗口里的 NSSplitViewItem），底部的
+                // Open Settings File… 被截断。
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 260)
         } detail: {

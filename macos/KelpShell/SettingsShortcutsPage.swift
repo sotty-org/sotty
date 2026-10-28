@@ -109,7 +109,8 @@ struct ShortcutRow: View {
     let shown = bindings.isEmpty
       ? state.label("unassigned") : bindings.map(\.display).joined(separator: ", ")
     VStack(alignment: .leading, spacing: 4) {
-      if let draft, draft.isCapturing {
+      // 不能编辑时不显示录制框（模型同时会丢掉候选）。
+      if let draft, draft.isCapturing, state.editable {
         HStack(spacing: 8) {
           Text(command.title).lineLimit(1)
           Spacer(minLength: 12)
@@ -283,7 +284,8 @@ final class ShortcutRecorderView: NSView {
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    // 外圈是强调色的环（和系统的焦点环同色），里面是输入框的底色，提示字用次要颜色。
+    // 外圈是 keyboardFocusIndicatorColor 的环，表示这一行正在录制；里面是文本框的底色，提示字用
+    // 次要颜色。
     let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 6, yRadius: 6)
     NSColor.keyboardFocusIndicatorColor.setStroke()
     ring.lineWidth = 3

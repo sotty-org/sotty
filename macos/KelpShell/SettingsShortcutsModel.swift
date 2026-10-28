@@ -96,20 +96,48 @@ struct SettingsAlert: Equatable {
   var confirm: String?
   var cancel: String
   var destructive = false
+  /// 回车按 Cancel，不按确认。冲突提示框用：回车不应该一键移走别的命令的组合。
+  var cancelIsDefault = false
 
-  /// 第一个按钮是默认按钮（回车），取消按钮接 Esc。
+  /// 默认按钮放在第一个（最右边）。`cancelIsDefault` 时 Cancel 在前、接回车，Esc 由
+  /// [`escapeCancels`] 接；否则确认在前、接回车，Cancel 接 Esc。
   @MainActor
   func makeAlert() -> NSAlert {
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = message
+    if cancelIsDefault {
+      alert.addButton(withTitle: cancel).keyEquivalent = "\r"
+    }
     if let confirm {
       let button = alert.addButton(withTitle: confirm)
       button.hasDestructiveAction = destructive
+      if cancelIsDefault { button.keyEquivalent = "" }
     }
-    let cancel = alert.addButton(withTitle: cancel)
-    cancel.keyEquivalent = "\u{1b}"
+    if !cancelIsDefault {
+      alert.addButton(withTitle: cancel).keyEquivalent = "\u{1b}"
+    }
     return alert
+  }
+
+  /// 用户点的是不是确认按钮。
+  func confirmed(_ response: NSApplication.ModalResponse) -> Bool {
+    confirm != nil
+      && response == (cancelIsDefault ? .alertSecondButtonReturn : .alertFirstButtonReturn)
+  }
+
+  /// 一个按钮只能有一个快捷键：Cancel 接了回车，Esc 在这里也交给它（提示框显示期间装成本地
+  /// 键盘监视器，只看发给这个提示框的事件；`window` 是事件所在的窗口，即 `event.window`）。
+  /// 返回 nil 表示吃掉了这个键。
+  @MainActor
+  func escapeCancels(_ event: NSEvent, window: NSWindow?, in alert: NSAlert) -> NSEvent? {
+    guard cancelIsDefault, event.type == .keyDown, event.keyCode == 53,
+      window === alert.window,
+      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+      let cancel = alert.buttons.first
+    else { return event }
+    cancel.performClick(nil)
+    return nil
   }
 }
 
@@ -201,7 +229,12 @@ extension SettingsModel {
   }
 
   func saveShortcut(replace: Bool = false) {
-    guard let draft = shortcutDraft, state.shortcuts?.editable == true else { return }
+    guard let draft = shortcutDraft else { return }
+    // 中途变成不能编辑（配置文件被改坏）：丢掉候选，行回到有效组合；原因在页上的 problem 里。
+    guard state.shortcuts?.editable == true else {
+      cancelShortcut()
+      return
+    }
     let id = UUID().uuidString
     shortcutRequest = id
     shortcutRecording = false
@@ -266,7 +299,7 @@ extension SettingsModel {
       let alert = SettingsAlert(
         title: labels?.label("conflict_title") ?? "", message: result.message,
         confirm: result.canReplace ? labels?.label("replace") : nil,
-        cancel: labels?.label("cancel") ?? "", destructive: true)
+        cancel: labels?.label("cancel") ?? "", destructive: true, cancelIsDefault: true)
       presentAlert(alert) { [weak self] replace in
         self?.resolveConflict(conflict, replace: replace)
       }
@@ -277,6 +310,14 @@ extension SettingsModel {
       cancelShortcut()
       shortcutNotice = ShortcutNotice(command: command, message: result.message)
     }
+  }
+
+  /// Rust 给了新状态以后：不能编辑了就不留候选（录制框、等冲突决定的候选都丢掉，不写盘）。
+  func dropShortcutDraftIfNotEditable() {
+    guard state.shortcuts?.editable != true, shortcutDraft != nil else { return }
+    let notice = shortcutNotice
+    cancelShortcut()
+    shortcutNotice = notice
   }
 
   func cancelShortcut() {

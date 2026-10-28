@@ -175,7 +175,7 @@ final class SettingsShortcutsTests: XCTestCase {
       alerts,
       [SettingsAlert(
         title: "This shortcut is already in use.", message: "conflict", confirm: "Replace",
-        cancel: "Cancel", destructive: true)])
+        cancel: "Cancel", destructive: true, cancelIsDefault: true)])
     XCTAssertNotNil(model.shortcutConflict)
     XCTAssertEqual(model.shortcutDraft?.bindings.map(\.value), ["cmd+d", "cmd+n"])
     XCTAssertEqual(events.count, 2, "nothing is written before the answer")
@@ -235,6 +235,85 @@ final class SettingsShortcutsTests: XCTestCase {
     XCTAssertEqual(alert.buttons[1].keyEquivalent, "\u{1b}")
     let only = SettingsAlert(title: "T", message: "M", confirm: nil, cancel: "Cancel").makeAlert()
     XCTAssertEqual(only.buttons.map(\.title), ["Cancel"])
+  }
+
+  /// 冲突提示框：Cancel 是默认按钮（回车），Esc 也交给 Cancel；Replace 是破坏性样式、没有快捷键。
+  func testConflictAlertDefaultsToCancel() throws {
+    let spec = SettingsAlert(
+      title: "T", message: "M", confirm: "Replace", cancel: "Cancel", destructive: true,
+      cancelIsDefault: true)
+    let alert = spec.makeAlert()
+    XCTAssertEqual(alert.buttons.map(\.title), ["Cancel", "Replace"])
+    XCTAssertEqual(alert.buttons[0].keyEquivalent, "\r")
+    XCTAssertEqual(alert.buttons[1].keyEquivalent, "")
+    XCTAssertTrue(alert.buttons[1].hasDestructiveAction)
+    XCTAssertTrue(spec.confirmed(.alertSecondButtonReturn))
+    XCTAssertFalse(spec.confirmed(.alertFirstButtonReturn))
+    alert.layout()
+    @MainActor final class Probe: NSObject {
+      var hits: [String] = []
+      @objc func hit(_ sender: NSButton) { hits.append(sender.title) }
+    }
+    let probe = Probe()
+    for button in alert.buttons {
+      button.target = probe
+      button.action = #selector(Probe.hit(_:))
+    }
+    // 回车由默认按钮的快捷键处理。
+    XCTAssertTrue(alert.window.performKeyEquivalent(with: key(code: 36, characters: "\r")))
+    XCTAssertEqual(probe.hits, ["Cancel"])
+    // 不显示的提示框没有窗口号，事件找不到窗口：窗口直接交给 escapeCancels。
+    let escape = key(code: 53, characters: "\u{1b}")
+    XCTAssertNil(spec.escapeCancels(escape, window: alert.window, in: alert), "Escape is consumed")
+    XCTAssertEqual(probe.hits, ["Cancel", "Cancel"])
+    // 别的键、别的窗口的 Esc、带修饰键的 Esc、确认在前的提示框都不管。
+    XCTAssertNotNil(spec.escapeCancels(key(code: 2), window: alert.window, in: alert))
+    XCTAssertNotNil(spec.escapeCancels(escape, window: nil, in: alert))
+    XCTAssertNotNil(spec.escapeCancels(
+      key(code: 53, flags: .shift, characters: "\u{1b}"), window: alert.window, in: alert))
+    var plain = spec
+    plain.cancelIsDefault = false
+    XCTAssertNotNil(plain.escapeCancels(escape, window: alert.window, in: alert))
+    XCTAssertEqual(probe.hits, ["Cancel", "Cancel"])
+    XCTAssertFalse(alert.window.isVisible)
+  }
+
+  /// 录制中途、等冲突决定时 Rust 给的新状态不能编辑了（配置被改坏）：候选丢掉，不发 set。
+  func testLosingEditabilityDropsTheDraftWithoutSaving() throws {
+    func update(editable: Bool, result: ShortcutResult? = nil) throws {
+      var state = WindowState()
+      state.shortcuts = ShortcutsState(
+        revision: 8, editable: editable, problem: editable ? nil : "broken",
+        commands: [command], result: result, labels: labels)
+      let encoder = JSONEncoder()
+      encoder.keyEncodingStrategy = .convertToSnakeCase
+      model.update(json: String(decoding: try encoder.encode(state), as: UTF8.self))
+    }
+    // 录到的组合回来时已经不能编辑。
+    model.changeShortcut(command)
+    model.recordShortcut(key(code: 2, flags: .command))
+    try update(editable: false, result: result("recorded", binding: cmdD))
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertEqual(events.compactMap { $0["action"] as? String }, ["shortcuts_record"])
+
+    // 录制框开着时变成不能编辑。
+    try update(editable: true)
+    model.changeShortcut(command)
+    try update(editable: false)
+    XCTAssertNil(model.shortcutDraft)
+
+    // 冲突提示框开着时变成不能编辑：之后点 Replace 也不发。
+    try update(editable: true)
+    model.changeShortcut(command)
+    record(cmdD)
+    model.receiveShortcutResult(result("conflict", replace: true))
+    try update(editable: false)
+    XCTAssertNil(model.shortcutDraft)
+    XCTAssertNil(model.shortcutConflict)
+    try XCTUnwrap(answers.last)(true)
+    XCTAssertEqual(
+      events.compactMap { $0["action"] as? String },
+      ["shortcuts_record", "shortcuts_record", "shortcuts_set"])
   }
 
   // MARK: 右键菜单
@@ -619,12 +698,13 @@ final class SettingsShortcutsTests: XCTestCase {
     try png.write(to: url)
   }
 
-  private func key(code: UInt16, flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false)
-    -> NSEvent
-  {
+  private func key(
+    code: UInt16, flags: NSEvent.ModifierFlags = [], repeatKey: Bool = false,
+    characters: String = "w"
+  ) -> NSEvent {
     NSEvent.keyEvent(
       with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
-      windowNumber: 0, context: nil, characters: "w", charactersIgnoringModifiers: "w",
-      isARepeat: repeatKey, keyCode: code)!
+      windowNumber: 0, context: nil, characters: characters,
+      charactersIgnoringModifiers: characters, isARepeat: repeatKey, keyCode: code)!
   }
 }

@@ -125,7 +125,8 @@ final class SettingsTests: XCTestCase {
         let window = try XCTUnwrap(settings.window)
         window.contentViewController = nil
         var alerts: [(title: String, text: String, buttons: [String])] = []
-        var answer = NSApplication.ModalResponse.alertSecondButtonReturn
+        // 冲突提示框的按钮是 Cancel、Replace：第一个是 Cancel。
+        var answer = NSApplication.ModalResponse.alertFirstButtonReturn
         settings.presentAlert = { alert, presentedOn, done in
             XCTAssertTrue(presentedOn === window)
             alerts.append((alert.messageText, alert.informativeText, alert.buttons.map(\.title)))
@@ -156,12 +157,12 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(alerts.count, 1)
         XCTAssertEqual(alerts.last?.title, "This shortcut is already in use.")
         XCTAssertTrue(alerts.last?.text.contains("Split Right") == true, "\(alerts)")
-        XCTAssertEqual(alerts.last?.buttons, ["Replace", "Cancel"])
+        XCTAssertEqual(alerts.last?.buttons, ["Cancel", "Replace"])
         XCTAssertNil(model.shortcutDraft)
         XCTAssertEqual(written(), before)
 
         // Replace：写进配置，新的组合生效。
-        answer = .alertFirstButtonReturn
+        answer = .alertSecondButtonReturn
         XCTAssertTrue(model.changeShortcut(try newTab()))
         model.recordShortcut(cmdD)
         XCTAssertEqual(alerts.count, 2)
