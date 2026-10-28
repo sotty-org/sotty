@@ -12,6 +12,7 @@ settings:
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to the Mac terminal you paired with Kelp.
+    INFOPLIST_KEY_NSCameraUsageDescription: Kelp uses the camera to scan the pairing code shown on your Mac.
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     TARGETED_DEVICE_FAMILY: "1,2"
 targets:

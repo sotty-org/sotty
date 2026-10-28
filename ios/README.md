@@ -6,9 +6,9 @@
 
 - `Sources/KelpClientCore`：平台无关的模型和 codec（`Wire`、`TabModel` 的 tab 分组与 pane 布局、`KeyInput` 的单次修饰键和硬件键映射），以及 Apple 平台共用的 Network.framework TLS、Keychain（`PairingStore`，每台 Mac 一条）、`FontStore`（字体下载与缓存）和 CoreText 绘制（`TerminalDrawing`、`ThirdParty/Powerline`）。
 - `TerminalBackend`（`DirectBackend.swift`）是 UI 唯一依赖的后端协议，`DirectBackend` 是目前唯一的实现：连接、catalog、单 pane watch、每个 pane 的最近快照、整实例控制、输入、字体分块请求。
-- `App`：`AppModel`（已配对的 Mac、当前连接、导航、手机本地的 pane 选择、字体设置）；`RootView` 底部 Tabs / Macs / Settings；`TabsView`、`HostBar`、`ControlPill`、`PaneMap`；`TabTerminalView`（聚焦 pane、pane chip、`PaneSheet`、图标下载提示）；`TerminalCanvas`、`TerminalKeyboard`（输入法与硬件键）、`KeyBar`；`MacsView`、`PairingView`；`SettingsView` 里的 `FontsSettings`。
+- `App`：`AppModel`（已配对的 Mac、当前连接、导航、手机本地的 pane 选择、字体设置）；`RootView` 底部 Tabs / Macs / Settings；`TabsView`、`HostBar`、`ControlPill`、`PaneMap`；`TabTerminalView`（聚焦 pane、pane chip、`PaneSheet`、图标下载提示）；`TerminalCanvas`、`TerminalKeyboard`（输入法与硬件键）、`KeyBar`；`MacsView`、`PairingView`、`PairingScanner`（扫码）；`SettingsView` 里的 `FontsSettings`。
 - `Sources/KelpProbe`：无窗口的 macOS 互通探针，使用与 iOS 相同的 codec/TLS/字体下载实现。
-- `Tests`：帧与 catalog 解码、tab 分组、Keychain 迁移、字体下载、按键、离屏绘制。
+- `Tests`：帧与 catalog 解码、tab 分组、Keychain 迁移、配对码识别与重复导入、字体下载、按键、离屏绘制。
 - `project.yml`：XcodeGen 工程来源，`scripts/generate-project.sh` 重建工程；加删 App 文件后重新生成并提交 pbxproj。
 
 不依赖第三方 Swift 包。
@@ -32,7 +32,8 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 
 ## 使用
 
-- **Macs**：粘贴 Mac 导出的配对 JSON 添加；每台 Mac 一条 Keychain 记录（按证书指纹），同一时间只连一台。同一地址和端口重新配对会替换旧证书并保留名字。旧版的单条记录首次启动时迁移。
+- **Macs**：扫 Mac 上 Kelp 显示的二维码（Macs 页右上角 + › Scan QR Code，或配对页的 Scan QR Code），或粘贴 Mac 导出的配对 JSON 添加；二维码内容就是同一份 JSON，两种方式走同一条校验和保存路径。每台 Mac 一条 Keychain 记录（按证书指纹），同一时间只连一台。再次配对时，证书指纹相同（Mac 换了 token 或地址）或地址和端口相同（Mac 上 Reset Pairing 换了证书）的那台会被更新，保留名字和添加时间，不新增一条；主机名比较不分大小写，配对页的名字栏留空不覆盖原名字。旧版的单条记录首次启动时迁移。
+- **扫码**：设备支持时用 VisionKit 的 `DataScannerViewController`，否则（`isSupported` 或 `isAvailable` 为 false）用 AVFoundation 的 `AVCaptureMetadataOutput`，只识别 QR。相机权限只在第一次扫码时由系统询问一次；被拒后扫码页显示说明和 Open Settings，不再弹框；受限（屏幕使用时间）或没有相机时只显示说明，提示改用粘贴。扫到的不是 Kelp 配对码时底部提示 "This QR code isn't a Kelp pairing code." 并继续扫，同一个码留在画面里不重复处理；旧版 Mac 的配对码提示更新 Mac 上的 Kelp。成功后震动、关闭扫码页并连接。扫到的内容不进日志也不显示。
 - **Tabs**：顶部主机条显示名字、往返延迟和 View Only / Controlling；Take Control 接管整个 Mac 实例。tab 按 Mac 的窗口和侧栏分组，每行有按 Mac 分屏比例画的缩略图（绿框是手机聚焦的 pane）、标题、目录、pane 数和状态。旧 Host 不发 `tabs` 时按 `terminal.tab` 分组，缩略图按等宽列。
 - **tab 内**：一次只 watch 一个 pane，全屏显示；默认取 Mac 上该 tab 的焦点 pane，之后记住手机自己的选择（不改 Mac 的焦点）。点 chip、点小地图里的格子、在终端上左右滑切换；点小地图或下拉头部打开 pane 面板。切回看过的 pane 先显示上次的快照。进入 tab 时固定当时显示的 pane，Mac 上焦点再变也不会换掉手机正在输入的 pane。断线后 tab 页保留，显示 Not Connected 和 Reconnect；重连后 tab 已关闭才退回列表。tab 和 pane 编号只在发出它们的 Mac 上有意义：Reconnect 连回 tab 页所属的 Mac，保留打开的 tab 和 pane 选择；那台 Mac 已删除、改连别的 Mac 时回到列表并清空 pane 选择。从 Macs 列表连接总是回到 tab 列表，同一台 Mac 的 pane 选择保留。路径只在推断出 Mac 的 home（所有目录里只出现一个 `/Users/<名字>`，`/Users/Shared` 不分大小写都不算）时缩写成 `~`，协议本身不传 home。控制时光标为实心块，只读为空心框。
 - **键盘工具条**：esc、ctrl、alt、tab、方向键、`~`、`|`、`/`、粘贴、收起键盘。ctrl/alt 只作用于下一个键。粘贴键是系统 `PasteButton`（不触发每次的"允许粘贴"提示），只能改颜色和形状，外观尽量贴近其他键。硬件键盘：方向键、Esc、Tab、Home/End/PageUp/PageDown/Delete 带 Shift/Alt/Ctrl 走 key command（按住会重复）；Ctrl/Alt 加字符键走 `pressesBegan`；Cmd 组合、普通输入和输入法组字留给系统。Settings › Hardware Keyboard 的 "Use Option as Alt" 默认开（Option 当 Alt 发送）；关掉后 Option 加字符键交给文本系统（死键、德语法语布局的 `@ [ ]`），Ctrl+Option 和 Option+方向键仍带 Alt 发送。默认值待定。
@@ -45,27 +46,31 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 **Macs**
 1. 添加两台 Mac（或同一台 Mac 两次不同端口），列表都在；连接第二台时第一台断开。改名、删除生效，重启 App 后仍在。
 2. 从旧版本升级安装：旧的那台 Mac 仍在列表里。
+3. 扫码导入：Mac 上打开显示二维码的共享面板，Macs 页 + › Scan QR Code 扫码，手机震动、扫码页关闭并连上；配对页里的 Scan QR Code 同样可用，名字栏填了名字时用这个名字。粘贴 JSON 仍可用。有不支持 Live Text 扫描的旧 iPad 时，在它上面再扫一次（走 AVFoundation），横竖屏预览方向都正确。
+4. 相机权限：第一次扫码时出现系统权限提示，选不允许后扫码页显示 Camera Access Is Off 和 Open Settings，点按钮进入 Kelp 的设置页；之后再打开扫码页不再弹提示。在设置里允许后回到 Kelp（系统可能已结束 App，需要重新打开），扫码页能扫码。
+5. 扫非 Kelp 二维码（网址、Wi-Fi 码）：底部显示 "This QR code isn't a Kelp pairing code."，不崩溃、不关闭，移到 Mac 的二维码后正常配对。
+6. 已配对并改过名字的 Mac，在 Mac 上 Reset Pairing 后重新扫码：列表里仍是一条，名字不变，能连接；只换 token 不换证书时同样只更新那一条。
 
 **Tabs 列表**
-3. 分组与 Mac 侧栏一致；多窗口时每组标题带 Window 编号。缩略图比例与 Mac 分屏一致，绿框跟随手机上次聚焦的 pane。
-4. agent 状态（Needs Input / Running / Done / Error）与 Mac tab 条一致；主机条显示延迟和 View Only。
-5. Take Control 后主机条显示 Controlling；从 Controlling 菜单 Release Control。Mac 上 Take Back Control 后变回 View Only。
+7. 分组与 Mac 侧栏一致；多窗口时每组标题带 Window 编号。缩略图比例与 Mac 分屏一致，绿框跟随手机上次聚焦的 pane。
+8. agent 状态（Needs Input / Running / Done / Error）与 Mac tab 条一致；主机条显示延迟和 View Only。
+9. Take Control 后主机条显示 Controlling；从 Controlling 菜单 Release Control。Mac 上 Take Back Control 后变回 View Only。
 
 **tab 内**
-6. 头部和状态栏是终端背景色，没有黑色条；标题下显示目录和 "Pane i of n"。
-7. chip、小地图、左右滑切换 pane，不出现空白帧；下拉头部或点小地图打开面板，面板显示标题和目录。
-8. 控制时光标为实心块且字符反色；只读为空心框。powerline 状态行没有问号方块和细缝。
-9. 键盘工具条：键帽一致；ctrl 后按 c 发 Ctrl-C，再按 c 是普通字符；alt+b 在 shell 里按词后退；方向键盘、`~|/`、粘贴（含多行、bracketed paste）、收起键盘。中文输入法组字正常。
-10. 硬件键盘：Ctrl-C、Ctrl-R、Alt-B/F、Shift-Tab、Shift/Alt+方向键、按住方向键重复；Cmd-V 粘贴。
-11. 旋转与键盘显隐后尺寸正确；切后台断开，回前台 tab 页显示 Not Connected，点 Reconnect 回到同一个 tab 和 pane。
-12. 点 tab 列表里的缩略图能进入 tab；点 tab 内头部小地图能打开 pane 面板。
-13. 关掉 "Use Option as Alt" 后，德语布局 Option-L 输入 @、死键能组合重音；Ctrl+Option+字母和 Option+方向键仍发到终端。
-14. Mac 上切换该 tab 的焦点 pane，手机正在输入（含中文组字）的 pane 不变。
+10. 头部和状态栏是终端背景色，没有黑色条；标题下显示目录和 "Pane i of n"。
+11. chip、小地图、左右滑切换 pane，不出现空白帧；下拉头部或点小地图打开面板，面板显示标题和目录。
+12. 控制时光标为实心块且字符反色；只读为空心框。powerline 状态行没有问号方块和细缝。
+13. 键盘工具条：键帽一致；ctrl 后按 c 发 Ctrl-C，再按 c 是普通字符；alt+b 在 shell 里按词后退；方向键盘、`~|/`、粘贴（含多行、bracketed paste）、收起键盘。中文输入法组字正常。
+14. 硬件键盘：Ctrl-C、Ctrl-R、Alt-B/F、Shift-Tab、Shift/Alt+方向键、按住方向键重复；Cmd-V 粘贴。
+15. 旋转与键盘显隐后尺寸正确；切后台断开，回前台 tab 页显示 Not Connected，点 Reconnect 回到同一个 tab 和 pane。
+16. 点 tab 列表里的缩略图能进入 tab；点 tab 内头部小地图能打开 pane 面板。
+17. 关掉 "Use Option as Alt" 后，德语布局 Option-L 输入 @、死键能组合重音；Ctrl+Option+字母和 Option+方向键仍发到终端。
+18. Mac 上切换该 tab 的焦点 pane，手机正在输入（含中文组字）的 pane 不变。
 
 **字体**
-15. Off 状态下打开有 Nerd 图标的 pane，底部出现一次 "Download Icons from Your Mac"（约 21 MB）；Not Now 后不再出现。
-16. Icons Only：下载进度、取消、删除缓存；下载中断网后 Resume 从断点继续；完成后图标正确、格子尺寸不变。
-17. Match Mac Font：终端字体变为 Mac 字体，Mac 上收到新的尺寸；粗体、斜体可辨认，不下载其他样式。
+19. Off 状态下打开有 Nerd 图标的 pane，底部出现一次 "Download Icons from Your Mac"（约 21 MB）；Not Now 后不再出现。
+20. Icons Only：下载进度、取消、删除缓存；下载中断网后 Resume 从断点继续；完成后图标正确、格子尺寸不变。
+21. Match Mac Font：终端字体变为 Mac 字体，Mac 上收到新的尺寸；粗体、斜体可辨认，不下载其他样式。
 
 ## 实例控制版本升级
 

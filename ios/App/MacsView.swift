@@ -14,9 +14,11 @@ struct MacsView: View {
                     ContentUnavailableView {
                         Label("No Macs", systemImage: "desktopcomputer")
                     } description: {
-                        Text("Start sharing in Kelp on your Mac, then paste its pairing information here.")
+                        Text("Start sharing in Kelp on your Mac, then scan the QR code it shows or paste its pairing information.")
                     } actions: {
-                        Button("Pair a Mac") { model.showPairing = true }.buttonStyle(.borderedProminent)
+                        Button { model.showScanner = true } label: { Label("Scan QR Code", systemImage: "qrcode.viewfinder") }
+                            .buttonStyle(.borderedProminent)
+                        Button("Paste Pairing Information") { model.showPairing = true }
                     }
                     .listRowBackground(Color.clear)
                 } else {
@@ -31,7 +33,10 @@ struct MacsView: View {
             .navigationTitle("Macs")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { model.showPairing = true } label: { Image(systemName: "plus") }
+                    Menu {
+                        Button { model.showScanner = true } label: { Label("Scan QR Code", systemImage: "qrcode.viewfinder") }
+                        Button { model.showPairing = true } label: { Label("Paste Pairing Information", systemImage: "doc.on.clipboard") }
+                    } label: { Image(systemName: "plus") }
                         .accessibilityLabel("Pair a Mac")
                 }
             }

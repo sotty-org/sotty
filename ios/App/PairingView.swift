@@ -7,9 +7,16 @@ struct PairingView: View {
     @State private var text = ""
     @State private var name = ""
     @State private var error: String?
+    @State private var scanning = false
+    @State private var pairedByScan = false
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button { scanning = true } label: { Label("Scan QR Code", systemImage: "qrcode.viewfinder") }
+                } footer: {
+                    Text("Scan the QR code Kelp shows on your Mac, or paste the pairing information below.")
+                }
                 Section {
                     TextEditor(text: $text).font(.system(.footnote, design: .monospaced)).frame(minHeight: 140)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
@@ -21,6 +28,9 @@ struct PairingView: View {
                     TextField("Name", text: $name, prompt: Text("Optional"))
                 } header: { Text("Name") }
                 if let error { Section { Text(error).foregroundStyle(Theme.red) } }
+            }
+            .fullScreenCover(isPresented: $scanning, onDismiss: { if pairedByScan { dismiss() } }) {
+                PairingScanner(model: model, name: name) { pairedByScan = true }
             }
             .navigationTitle("Pair a Mac")
             .navigationBarTitleDisplayMode(.inline)

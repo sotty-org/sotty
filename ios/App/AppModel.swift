@@ -23,6 +23,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
         set { screens.path = newValue }
     }
     var showPairing = false
+    var showScanner = false
     /// Hardware Option sends Alt (Meta). Off leaves Option to the text system for dead keys and
     /// layouts that type symbols with Option; Ctrl+Option and Option with named keys still send Alt.
     var optionAsAlt: Bool {
@@ -61,8 +62,13 @@ enum RootTab: Hashable { case tabs, macs, settings }
 
     /// Validates and saves pasted pairing information, then connects to that Mac.
     func pair(text: String, name: String) throws {
-        let pairing = try Pairing(data: Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
-        let record = try store.save(pairing, name: name.isEmpty ? nil : name)
+        try pair(Pairing(text: text), name: name)
+    }
+
+    /// Saves a pairing, pasted or scanned, and connects to that Mac. A Mac paired before is updated
+    /// in place and keeps its name unless a new one is given.
+    func pair(_ pairing: Pairing, name: String) throws {
+        let record = try store.save(pairing, name: name)
         loadHosts()
         connect(record)
     }
