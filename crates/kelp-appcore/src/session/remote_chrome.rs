@@ -60,6 +60,16 @@ impl Session {
         }
     }
 
+    /// 被控制的窗口里按了键：按键不进终端，控制条闪一下。只要一帧，之后每帧按剩下的强度画，
+    /// 闪完就不再要帧（`paint_frame`）。
+    pub(super) fn flash_control(&mut self, win: WindowId) {
+        let now = self.now();
+        if let Some(ws) = self.windows.get_mut(win) {
+            ws.control_flash = Some(now);
+        }
+        self.redraw_layer(win, Layer::Grid);
+    }
+
     /// `win` 里有没有被控制的地方：整个 Kelp，或者活动 tab 里的某个 pane。
     pub(super) fn window_controlled(&self, win: WindowId) -> bool {
         self.remote.instance.is_some()
@@ -191,6 +201,8 @@ pub(super) struct RemoteScene {
     pub(super) frames: Vec<(Rect, Rect, String)>,
     /// 外圈描边围着的网格区。
     pub(super) ring: Option<Rect>,
+    /// 闪烁的强度，量化到 0–255，闪完是 0。
+    pub(super) flash: u8,
     pub(super) colors: UiColors,
 }
 
@@ -203,6 +215,7 @@ impl RemoteScene {
         w: &View,
         instance: Option<Notice>,
         draw_rect: impl Fn(&Pane, Rect) -> Rect,
+        flash: f32,
         colors: &UiColors,
     ) -> RemoteScene {
         let mut bars = Vec::new();
@@ -249,6 +262,11 @@ impl RemoteScene {
             bars,
             frames,
             ring: controlled.then_some(w.chrome.grid),
+            flash: if flash > 0.0 {
+                ((flash * 255.0).round() as u8).max(1)
+            } else {
+                0
+            },
             colors: colors.clone(),
         }
     }
@@ -259,7 +277,14 @@ impl RemoteScene {
             crate::remote_chrome::append_phone_frame(ui, *area, *grid, label, &self.colors);
         }
         for (bar, notice, hot) in &self.bars {
-            crate::remote_chrome::append_bar(ui, *bar, notice, *hot, &self.colors);
+            crate::remote_chrome::append_bar(
+                ui,
+                *bar,
+                notice,
+                *hot,
+                f32::from(self.flash) / 255.0,
+                &self.colors,
+            );
         }
         if let Some(area) = self.ring {
             crate::remote_chrome::append_ring(ui, area, &self.colors);

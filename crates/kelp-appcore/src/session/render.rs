@@ -157,6 +157,7 @@ impl Session {
     /// 按 `w.chrome` 画一帧。
     pub(super) fn paint_frame(&mut self, win: WindowId) {
         let instance_notice = self.instance_notice();
+        let clock = self.now();
         #[cfg(feature = "frame-stats")]
         let started = Instant::now();
         debug_assert!(
@@ -334,6 +335,13 @@ impl Session {
             (true, false)
         };
         let mut outcomes = Vec::with_capacity(2);
+        // 控制条闪烁还剩多少；闪完的这一帧清掉，之后不再为它要帧。
+        let flash = ws
+            .control_flash
+            .map_or(0.0, |start| crate::remote_chrome::flash_level(start, clock));
+        if flash <= 0.0 {
+            ws.control_flash = None;
+        }
         if draw_grid {
             // 不在本地控制的 pane 照常画终端：按 pane 控制时画在 pane 顶部的控制条下面；整个
             // Kelp 被控制时控制条在网格区顶部，布局已经让开了。手机改过尺寸的网格靠左上，比 pane 小。
@@ -350,6 +358,7 @@ impl Session {
                 w,
                 instance_notice.clone(),
                 draw_rect,
+                flash,
                 &colors,
             );
             let mut frame = w.renderer.begin_frame();
@@ -508,6 +517,9 @@ impl Session {
             && w.retry.failed(Instant::now())
         {
             w.frame_wanted.set(true);
+        }
+        if ws.control_flash.is_some() {
+            w.request_layers(Layers::of(Layer::Grid));
         }
     }
 

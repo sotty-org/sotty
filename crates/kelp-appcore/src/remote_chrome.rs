@@ -2,6 +2,8 @@
 //! 终端照常画，手机改过尺寸的终端用虚线框标出手机看到的范围，框外的部分调暗；整个网格区外圈
 //! 一道描边。控制条占自己的一条高度，不盖住终端的第一行。
 
+use std::time::Duration;
+
 use crate::remote::Owner;
 use kelp_render::theme::UiColors;
 use kelp_render::ui::{
@@ -18,6 +20,14 @@ const BUTTON_H: f32 = 26.0;
 const BUTTON_RADIUS: f32 = 7.0;
 const PAD_X: f32 = 12.0;
 const ICON: f32 = 16.0;
+/// 按键被挡下时控制条闪一下的时长。
+pub const FLASH: Duration = Duration::from_millis(450);
+
+/// 闪烁在 `now` 还剩的强度：开始时 1，[`FLASH`] 以后是 0，中间先快后慢地退。
+pub fn flash_level(start: std::time::Instant, now: std::time::Instant) -> f32 {
+    let t = now.saturating_duration_since(start).as_secs_f32() / FLASH.as_secs_f32();
+    if t >= 1.0 { 0.0 } else { (1.0 - t) * (1.0 - t) }
+}
 
 /// 控制条上的两行字。标题是 title-style 的短语，说明是 sentence-style 的完整句子。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,11 +144,19 @@ fn on_accent(accent: Rgba) -> Rgba {
     }
 }
 
-/// 控制条的淡强调色底的不透明度。
+/// 控制条的淡强调色底的不透明度；`flash`（1 到 0）叠上去的最多加这么多。
 const TINT: u8 = 30;
+const FLASH_TINT: f32 = 70.0;
 
-/// 画一条控制条。文字由宿主清理过，不接收协议原文。
-pub fn append_bar(ui: &mut UiList, bar: Rect, notice: &Notice, hot: bool, colors: &UiColors) {
+/// 画一条控制条。`flash` 是闪烁还剩的强度（0 是不闪）。文字由宿主清理过，不接收协议原文。
+pub fn append_bar(
+    ui: &mut UiList,
+    bar: Rect,
+    notice: &Notice,
+    hot: bool,
+    flash: f32,
+    colors: &UiColors,
+) {
     if bar.w <= 0.0 || bar.h <= 0.0 {
         return;
     }
@@ -150,10 +168,11 @@ pub fn append_bar(ui: &mut UiList, bar: Rect, notice: &Notice, hot: bool, colors
             ..Default::default()
         },
     );
+    let tint = f32::from(TINT) + FLASH_TINT * flash.clamp(0.0, 1.0);
     ui.rect(
         bar,
         RectStyle {
-            fill: Some(alpha(colors.accent, TINT)),
+            fill: Some(alpha(colors.accent, tint.round() as u8)),
             ..Default::default()
         },
     );

@@ -748,6 +748,103 @@ fn an_idle_controlled_window_stays_asleep() {
     });
 }
 
+/// 被控制时按键：不进终端，控制条闪一下；闪完不再要帧。
+#[test]
+#[cfg(target_os = "macos")]
+fn a_blocked_key_flashes_the_bar_once() {
+    scenario("instance-flash", false, move |h, _, panes| {
+        let id = panes[0];
+        control_instance(h, id, Some(PHONE));
+        let t0 = Instant::now() + Duration::from_secs(10);
+        h.app.clock = Some(t0);
+        settle(h);
+        let key = |c: char| KeyInput {
+            physical: crate::input::PhysicalKeyId(9),
+            event: kelp_core::KeyEvent {
+                logical: kelp_core::Key::Char(c),
+                unmodified: kelp_core::Key::Char(c),
+                base_layout: None,
+                location: kelp_core::KeyLocation::Standard,
+                state: KeyState::Press,
+                mods: kelp_core::Modifiers::empty(),
+                text: Some(c.to_string()),
+            },
+            mods: kelp_core::Modifiers::empty(),
+            modifier_only: false,
+        };
+        // 按键和输入法提交的字各自都会闪。
+        h.app.handle_key(WIN, key('Z'));
+        assert_eq!(ws(&h.app).control_flash, Some(t0), "a key flashes the bar");
+        ws_mut(&mut h.app).control_flash = None;
+        h.app.ime_commit(WIN, "Q");
+        assert_eq!(
+            ws(&h.app).control_flash,
+            Some(t0),
+            "committed text flashes the bar"
+        );
+        let mut v = Vec::new();
+        h.app.take_frames_wanted(&mut v);
+        assert_eq!(v, [WIN], "the flash starts");
+        let mut flashed = Vec::new();
+        for ms in [0, 100, 200, 300, 400] {
+            h.app.clock = Some(t0 + Duration::from_millis(ms));
+            h.app.render(WIN);
+            flashed.push(
+                h.app
+                    .windows
+                    .view(WIN)
+                    .unwrap()
+                    .remote_drawn
+                    .as_ref()
+                    .unwrap()
+                    .flash,
+            );
+            let mut v = Vec::new();
+            h.app.take_frames_wanted(&mut v);
+            assert_eq!(v, [WIN], "the flash is still running at {ms} ms");
+        }
+        assert!(flashed.windows(2).all(|p| p[0] > p[1]), "{flashed:?}");
+        h.app.clock = Some(t0 + crate::remote_chrome::FLASH);
+        h.app.render(WIN);
+        assert_eq!(
+            h.app
+                .windows
+                .view(WIN)
+                .unwrap()
+                .remote_drawn
+                .as_ref()
+                .unwrap()
+                .flash,
+            0
+        );
+        assert_eq!(ws(&h.app).control_flash, None);
+        let mut v = Vec::new();
+        h.app.take_frames_wanted(&mut v);
+        assert!(v.is_empty(), "the flash ended but frames keep coming");
+        // tick 的时间用真的钟：测试的钟在租约到期以后，到期会收回控制、要一帧。
+        h.app.tick(Instant::now());
+        let mut v = Vec::new();
+        h.app.take_frames_wanted(&mut v);
+        assert!(v.is_empty(), "a tick after the flash asked for a frame");
+        // 按键没有进终端：内核里没有回显出来的字。
+        std::thread::sleep(Duration::from_millis(100));
+        let mut out = kelp_core::RenderSnapshot::default();
+        h.app.panes.get(id).unwrap().core().lock().read_view(
+            kelp_core::ViewRequest {
+                start: kelp_core::ViewStart::Live,
+                rows: PHONE.rows,
+            },
+            &mut out,
+        );
+        let text: String = out
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter().map(|c| c.ch))
+            .collect();
+        assert!(!text.contains('Z') && !text.contains('Q'), "{text:?}");
+    });
+}
+
 /// VoiceOver：收回按钮是新的矩形，说明读控制条上的标题和说明；网格那一块不含控制条。
 #[test]
 #[cfg(target_os = "macos")]

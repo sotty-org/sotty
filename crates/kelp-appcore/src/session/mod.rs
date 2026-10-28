@@ -526,6 +526,8 @@ struct WindowState {
     remote_press: Option<PaneId>,
     /// 指针停在哪个收回按钮上（按钮的高亮）。变了才重画。
     remote_hot: Option<PaneId>,
+    /// 被控制时按了键：控制条从这一刻开始闪一下（[`crate::remote_chrome::FLASH`]），闪完清掉。
+    control_flash: Option<Instant>,
     /// tab 上的双击（重命名）。
     tab_presses: DoublePress<TabId>,
     /// 在 tab 上按下了鼠标：可能是单击，也可能开始拖动排序（`tabdrag`）。记下 TabId，松开时
@@ -611,6 +613,7 @@ impl WindowState {
             pressed_close: None,
             remote_press: None,
             remote_hot: None,
+            control_flash: None,
             tab_presses: DoublePress::default(),
             tab_drag: None,
             handle_press: None,
