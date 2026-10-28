@@ -744,3 +744,19 @@ fn a_taken_back_lease_or_a_removed_folder_is_refused() {
     );
     assert_eq!(h.tabs(WIN).len(), 2, "the first tab is still open");
 }
+
+
+/// 项目根就是主目录（在 ~ 里、上面没有 .git 的 tab）时不单列：主目录只以最后的 Home 出现一次。
+#[test]
+fn home_is_listed_once() {
+    use crate::session::remote_direct::direct_folders;
+    let home = Path::new("/Users/someone");
+    let roots: Vec<Arc<Path>> = vec![Arc::from(home), Arc::from(Path::new("/p/kelp"))];
+    let (folders, dirs) = direct_folders(&roots, Some(home));
+    assert_eq!(
+        folders.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+        ["folder:/p/kelp", "home"]
+    );
+    assert_eq!(folders[0].title, "kelp");
+    assert_eq!(dirs, [Arc::from(Path::new("/p/kelp")), Arc::from(home)]);
+}

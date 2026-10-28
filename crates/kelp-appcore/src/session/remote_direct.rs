@@ -546,7 +546,8 @@ pub(super) const MAX_FOLDERS: usize = 32;
 
 /// catalog 的 `folders` 和对应的目录：项目根按 `roots` 的顺序，最多 [`MAX_FOLDERS`] - 1 个，
 /// key 与按文件夹分组时 `tabs[].group.key` 相同，标题按侧栏的规则（重名的往上加目录，这里在
-/// 所有窗口的项目根之间区分）；最后是 Home。没有 `HOME` 时不列 Home。
+/// 所有窗口的项目根之间区分）；最后是 Home。没有 `HOME` 时不列 Home。项目根就是主目录（在 ~
+/// 里、上面没有 .git 的 tab）时不单列，只留最后的 Home。
 pub(super) fn direct_folders(
     roots: &[Arc<std::path::Path>],
     home: Option<&std::path::Path>,
@@ -554,6 +555,7 @@ pub(super) fn direct_folders(
     let mut keys = HashSet::new();
     let roots: Vec<Arc<std::path::Path>> = roots
         .iter()
+        .filter(|root| Some(&***root) != home)
         // 非 UTF-8 的路径替换以后可能撞 key；撞了只留第一个，key 才能对回唯一的目录。
         .filter(|root| keys.insert(group_key(&GroupKey::Folder((*root).clone()))))
         .take(MAX_FOLDERS - 1)

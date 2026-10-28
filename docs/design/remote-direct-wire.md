@@ -124,7 +124,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 
 ### catalog 新增 `folders`
 
-可以在里面新建 tab 的文件夹，按 Mac 侧栏文件夹分组的顺序，最后一项总是 Home；最多 32 项。不管侧栏当前按什么分组都照样给（从现有 tab 的项目根推出，规则与侧栏按文件夹分组相同）。每项：
+可以在里面新建 tab 的文件夹，按 Mac 侧栏文件夹分组的顺序，最后一项总是 Home；最多 32 项。不管侧栏当前按什么分组都照样给（从现有 tab 的项目根推出，规则与侧栏按文件夹分组相同）。项目根就是主目录时（在 ~ 里、上面没有 .git 的 tab）不单列，只有最后的 Home：这些 tab 按文件夹分组时的 `group.key` 是 `folder:<主目录>`，`folders` 里没有同 key 的项。每项：
 
 - `key`：不透明字符串。文件夹分组的 key 与 `tabs[].group.key` 相同；Home 是 `"home"`
 - `title`：显示用名字，与侧栏分组标题相同；Home 是 `"Home"`
