@@ -14,10 +14,12 @@ struct PairingScanner: View {
     var onPaired: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var access = CameraAccess.current
     @State private var message: String?
-    /// The last code that was turned down, so a code held in view is not handled on every frame.
-    @State private var rejected: String?
+    @State private var gate = ScanGate()
+    /// A pairing that would replace a stored Mac, while the user decides.
+    @State private var pending: PendingPairing?
     @State private var paired = false
 
     var body: some View {
@@ -32,6 +34,11 @@ struct PairingScanner: View {
             // The system asks once; after a refusal only Settings can change it.
             if access == .undetermined { access = await CameraAccess.request() }
         }
+        .onChange(of: scenePhase) { _, phase in
+            // Coming back from Settings: pick up a permission changed there.
+            if phase == .active, access != .undetermined { access = CameraAccess.current }
+        }
+        .replaceConfirmation($pending, answer: answer)
     }
 
     @ViewBuilder private var content: some View {
@@ -70,20 +77,65 @@ struct PairingScanner: View {
 
     /// The payload is never logged or shown: it holds the control token.
     private func handle(_ code: String) {
-        guard !paired, code != rejected else { return }
+        guard !paired, pending == nil, gate.admits(code) else { return }
         let pairing: Pairing
         do { pairing = try Pairing(text: code) }
         catch ClientError.incompatibleVersion {
-            rejected = code; message = ClientError.incompatibleVersion.localizedDescription; return
+            gate.decline(code); message = ClientError.incompatibleVersion.localizedDescription; return
         } catch {
-            rejected = code; message = "This QR code isn't a Kelp pairing code."; return
+            gate.decline(code); message = "This QR code isn't a Kelp pairing code."; return
         }
-        do { try model.pair(pairing, name: name) }
-        catch { rejected = code; message = "The pairing information could not be saved. Try again."; return }
+        do {
+            switch try model.pair(pairing, name: name) {
+            case .connected: finish()
+            case .confirmReplace(let existing): pending = PendingPairing(pairing: pairing, name: name, existing: existing, code: code)
+            }
+        } catch { saveFailed(code) }
+    }
+
+    private func answer(_ choice: PendingPairing, _ replace: Bool?) {
+        pending = nil
+        guard let replace else { gate.decline(choice.code); message = nil; return }
+        do { try model.finishPairing(choice.pairing, name: choice.name, replacing: replace ? choice.existing : nil); finish() }
+        catch { saveFailed(choice.code) }
+    }
+
+    private func saveFailed(_ code: String) {
+        gate.retryLater(code)
+        message = "The pairing information could not be saved. Try again."
+    }
+
+    private func finish() {
         paired = true
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         onPaired()
         dismiss()
+    }
+}
+
+/// A scanned or pasted pairing for a stored Mac's address that has another certificate.
+struct PendingPairing: Identifiable {
+    let id = UUID()
+    let pairing: Pairing
+    let name: String
+    let existing: HostRecord
+    /// The scanned payload, so the scanner can skip it after Cancel. Empty for pasted text.
+    var code = ""
+}
+
+extension View {
+    /// Asks whether a new pairing replaces the stored Mac at its address. `answer` gets true for
+    /// Replace, false for Add as New and nil for Cancel.
+    func replaceConfirmation(_ pending: Binding<PendingPairing?>, answer: @escaping (PendingPairing, Bool?) -> Void) -> some View {
+        alert("Replace \u{201C}\(pending.wrappedValue?.existing.name ?? "")\u{201D}?",
+              isPresented: Binding(get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } }),
+              presenting: pending.wrappedValue) { choice in
+            Button("Replace", role: .destructive) { answer(choice, true) }
+            Button("Add as New") { answer(choice, false) }
+            Button("Cancel", role: .cancel) { answer(choice, nil) }
+        } message: { choice in
+            Text("The pairing code for the Mac at \(choice.existing.pairing.host) has changed. Replacing removes the old pairing and keeps its name.")
+        }
     }
 }
 
@@ -120,19 +172,17 @@ private struct CodeScanner: View {
 
 private struct DataScannerView: UIViewControllerRepresentable {
     let onCode: (String) -> Void
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced,
-                                                recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: false,
-                                                isHighlightingEnabled: true)
-        scanner.delegate = context.coordinator
-        return scanner
+    func makeUIViewController(context: Context) -> DataScannerHost {
+        let host = DataScannerHost()
+        host.scanner.delegate = context.coordinator
+        return host
     }
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {
+    func updateUIViewController(_ host: DataScannerHost, context: Context) {
         context.coordinator.onCode = onCode
-        if !scanner.isScanning { try? scanner.startScanning() }
+        host.startIfNeeded()
     }
-    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
-        scanner.stopScanning()
+    static func dismantleUIViewController(_ host: DataScannerHost, coordinator: Coordinator) {
+        host.scanner.stopScanning()
     }
     func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode) }
 
@@ -142,6 +192,34 @@ private struct DataScannerView: UIViewControllerRepresentable {
         func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
             for case .barcode(let code) in addedItems { if let text = code.payloadStringValue { onCode(text) } }
         }
+    }
+}
+
+/// Holds the data scanner as a child. Starting can fail before the scanner is in a window, as on
+/// the first SwiftUI update, so it starts only once the view has a window and again on appearing.
+final class DataScannerHost: UIViewController {
+    let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])], qualityLevel: .balanced,
+                                            recognizesMultipleItems: false, isHighFrameRateTrackingEnabled: false,
+                                            isHighlightingEnabled: true)
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        addChild(scanner)
+        scanner.view.frame = view.bounds
+        scanner.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(scanner.view)
+        scanner.didMove(toParent: self)
+    }
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        startIfNeeded()
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        scanner.stopScanning()
+    }
+    func startIfNeeded() {
+        guard viewIfLoaded?.window != nil, !scanner.isScanning else { return }
+        try? scanner.startScanning()
     }
 }
 

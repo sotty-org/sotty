@@ -60,15 +60,23 @@ enum RootTab: Hashable { case tabs, macs, settings }
         catch { storeError = "Saved Macs could not be loaded from the Keychain." }
     }
 
-    /// Validates and saves pasted pairing information, then connects to that Mac.
-    func pair(text: String, name: String) throws {
-        try pair(Pairing(text: text), name: name)
+    enum PairOutcome { case connected, confirmReplace(HostRecord) }
+
+    /// Saves a pairing, pasted or scanned, and connects to that Mac. A Mac with the same certificate
+    /// is updated in place and keeps its name unless a new one is given. A different certificate at a
+    /// stored Mac's address is returned for confirmation; nothing is saved then.
+    func pair(_ pairing: Pairing, name: String) throws -> PairOutcome {
+        switch try store.decide(pairing, name: name) {
+        case .save:
+            try finishPairing(pairing, name: name, replacing: nil)
+            return .connected
+        case .confirmReplace(let existing): return .confirmReplace(existing)
+        }
     }
 
-    /// Saves a pairing, pasted or scanned, and connects to that Mac. A Mac paired before is updated
-    /// in place and keeps its name unless a new one is given.
-    func pair(_ pairing: Pairing, name: String) throws {
-        let record = try store.save(pairing, name: name)
+    /// Saves after the user answered: `replacing` the stored Mac, or nil to add the pairing as another Mac.
+    func finishPairing(_ pairing: Pairing, name: String, replacing: HostRecord?) throws {
+        let record = try store.save(pairing, name: name, replacing: replacing)
         loadHosts()
         connect(record)
     }

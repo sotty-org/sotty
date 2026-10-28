@@ -18,10 +18,13 @@ public struct HostRecord: Codable, Equatable, Identifiable, CustomReflectable {
     }
 }
 
-/// The record to write for a pairing, and the stored records it supersedes.
-public struct PairingUpdate: Equatable {
-    public let record: HostRecord
-    public let replaced: [String]
+/// What saving a pairing would do to the stored Macs.
+public enum PairingDecision: Equatable {
+    /// Write this record. It is new, or updates the Mac with the same certificate fingerprint.
+    case save(HostRecord)
+    /// A stored Mac at the same address and port has another certificate: the Mac reset its pairing,
+    /// or another Mac now answers there. Ask before replacing it.
+    case confirmReplace(existing: HostRecord)
 }
 
 /// Secret storage keyed by account. The system implementation is the Keychain; tests use memory.
@@ -96,30 +99,44 @@ public struct PairingStore {
         return records.sorted { ($0.addedAt, $0.id) < ($1.addedAt, $1.id) }
     }
 
-    /// Saves a Mac, updating the record it already has instead of adding another.
-    @discardableResult public func save(_ pairing: Pairing, name: String? = nil) throws -> HostRecord {
+    /// What saving `pairing` would do; nothing is written.
+    public func decide(_ pairing: Pairing, name: String? = nil) throws -> PairingDecision {
         try pairing.validate()
-        let update = Self.update(for: pairing, name: name, existing: try load())
-        try items.write(pairing.fingerprint, JSONEncoder().encode(update.record))
-        for old in update.replaced { items.delete(old) }
-        return update.record
+        return Self.decide(for: pairing, name: name, existing: try load())
     }
 
-    /// A pairing belongs to a stored Mac with the same certificate fingerprint (a new token, or the
-    /// Mac moved to another address) or the same address and port (the Mac reset its pairing and made
-    /// a new certificate). The new record keeps that Mac's name and date unless a name is given.
+    /// Saves a Mac. Without `replacing` it updates the record with the same fingerprint or adds one,
+    /// and never removes another record. With `replacing` (after the user confirmed) the new record
+    /// takes that record's name and date and the old one is removed.
+    @discardableResult public func save(_ pairing: Pairing, name: String? = nil, replacing: HostRecord? = nil) throws -> HostRecord {
+        try pairing.validate()
+        let previous = try replacing ?? load().first { $0.id == pairing.fingerprint }
+        let record = Self.record(for: pairing, name: name, previous: previous)
+        try items.write(pairing.fingerprint, JSONEncoder().encode(record))
+        if let replacing, replacing.id != pairing.fingerprint { items.delete(replacing.id) }
+        return record
+    }
+
+    /// The same certificate fingerprint is the same Mac (a new token, or it moved to another address):
+    /// it is updated in place and keeps its name and date. A different fingerprint at a stored Mac's
+    /// address and port needs the user's answer first, since replacing removes the old pairing.
     /// The fallback `addresses` are not compared: they are DHCP addresses that repeat across
-    /// networks, so a match on them could delete another Mac's pairing, while a missed match only
-    /// leaves an extra row the user can remove.
-    public static func update(for pairing: Pairing, name: String?, existing: [HostRecord], now: Date = Date()) -> PairingUpdate {
-        let same = existing.first { $0.id == pairing.fingerprint }
-        let atAddress = existing.filter {
-            $0.id != pairing.fingerprint && $0.pairing.host.lowercased() == pairing.host.lowercased() && $0.pairing.port == pairing.port
+    /// networks, so a match on them would offer to replace another Mac's pairing.
+    public static func decide(for pairing: Pairing, name: String?, existing: [HostRecord], now: Date = Date()) -> PairingDecision {
+        if let same = existing.first(where: { $0.id == pairing.fingerprint }) {
+            return .save(record(for: pairing, name: name, previous: same))
         }
+        if let atAddress = existing.first(where: { $0.pairing.host.lowercased() == pairing.host.lowercased() && $0.pairing.port == pairing.port }) {
+            return .confirmReplace(existing: atAddress)
+        }
+        return .save(record(for: pairing, name: name, previous: nil, now: now))
+    }
+
+    /// A record for `pairing` that keeps `previous`'s name and date unless a non-blank name is given.
+    /// A new record is named after its host.
+    public static func record(for pairing: Pairing, name: String?, previous: HostRecord?, now: Date = Date()) -> HostRecord {
         let given = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let previous = same ?? atAddress.first
-        let record = HostRecord(pairing: pairing, name: given?.isEmpty == false ? given : previous?.name, addedAt: previous?.addedAt ?? now)
-        return PairingUpdate(record: record, replaced: atAddress.map(\.id))
+        return HostRecord(pairing: pairing, name: given?.isEmpty == false ? given : previous?.name, addedAt: previous?.addedAt ?? now)
     }
 
     public func rename(_ fingerprint: String, to name: String) throws {

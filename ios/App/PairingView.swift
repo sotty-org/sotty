@@ -9,6 +9,7 @@ struct PairingView: View {
     @State private var error: String?
     @State private var scanning = false
     @State private var pairedByScan = false
+    @State private var pending: PendingPairing?
     var body: some View {
         NavigationStack {
             Form {
@@ -32,18 +33,31 @@ struct PairingView: View {
             .fullScreenCover(isPresented: $scanning, onDismiss: { if pairedByScan { dismiss() } }) {
                 PairingScanner(model: model, name: name) { pairedByScan = true }
             }
+            .replaceConfirmation($pending) { choice, replace in
+                guard let replace else { return }
+                save { try model.finishPairing(choice.pairing, name: choice.name, replacing: replace ? choice.existing : nil); text = ""; dismiss() }
+            }
             .navigationTitle("Pair a Mac")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save and Connect") {
-                        do { try model.pair(text: text, name: name); text = ""; dismiss() }
-                        catch let failure as ClientError { error = failure.localizedDescription }
-                        catch { self.error = "The pairing information could not be saved. Check it and try again." }
+                        save {
+                            let pairing = try Pairing(text: text)
+                            switch try model.pair(pairing, name: name) {
+                            case .connected: text = ""; dismiss()
+                            case .confirmReplace(let existing): pending = PendingPairing(pairing: pairing, name: name, existing: existing)
+                            }
+                        }
                     }.disabled(text.isEmpty)
                 }
             }
         }
+    }
+    private func save(_ work: () throws -> Void) {
+        do { try work() }
+        catch let failure as ClientError { error = failure.localizedDescription }
+        catch { self.error = "The pairing information could not be saved. Check it and try again." }
     }
 }

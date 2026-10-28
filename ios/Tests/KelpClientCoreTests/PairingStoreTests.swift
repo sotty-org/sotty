@@ -28,15 +28,23 @@ final class PairingStoreTests: XCTestCase {
         XCTAssertNil(items.items["current-host"], "an unreadable legacy item is dropped")
     }
 
-    func testPairingAgainAtTheSameAddressReplacesTheOldCertificate() throws {
+    func testANewCertificateAtTheSameAddressIsReplacedOnlyWhenConfirmed() throws {
+        let fp = { (c: Character) in String(repeating: c, count: 64) }
         let store = PairingStore(items: MemorySecretItems())
-        try store.save(pairing(fingerprint: "a"), name: "Studio")
+        let studio = try store.save(pairing(fingerprint: "a"), name: "Studio")
+        XCTAssertEqual(try store.decide(pairing(fingerprint: "c")), .confirmReplace(existing: studio))
+        XCTAssertEqual(try store.load().map(\.id), [fp("a")], "deciding writes nothing")
+
+        let replaced = PairingStore(items: MemorySecretItems())
+        let old = try replaced.save(pairing(fingerprint: "a"), name: "Studio")
+        try replaced.save(pairing(fingerprint: "c"), replacing: old)
+        XCTAssertEqual(try replaced.load().map(\.id), [fp("c")])
+        XCTAssertEqual(try replaced.load()[0].name, "Studio")
+        XCTAssertEqual(try replaced.load()[0].addedAt, old.addedAt)
+
         try store.save(pairing(fingerprint: "c"))
-        let records = try store.load()
-        XCTAssertEqual(records.map(\.id), [String(repeating: "c", count: 64)])
-        XCTAssertEqual(records[0].name, "Studio")
-        try store.save(pairing(port: 9238, fingerprint: "d"))
-        XCTAssertEqual(try store.load().count, 2, "a different port is a different Mac")
+        XCTAssertEqual(try store.load().map(\.name), ["Studio", "10.0.0.2"], "Add as New keeps the old pairing and names the new one after its host")
+        XCTAssertEqual(try store.decide(pairing(port: 9238, fingerprint: "d")).saved?.name, "10.0.0.2", "a different port is a different Mac")
     }
 
     func testScannedOrPastedTextIsRecognizedAsPairing() throws {
@@ -65,33 +73,40 @@ final class PairingStoreTests: XCTestCase {
         XCTAssertEqual(records[0].addedAt, first.addedAt)
     }
 
-    func testUpdateMatchesFingerprintOrAddressAndKeepsTheName() throws {
+    func testDecisionMatchesFingerprintFirstThenAddress() throws {
         let addedA = Date(timeIntervalSince1970: 100), addedB = Date(timeIntervalSince1970: 200), now = Date(timeIntervalSince1970: 300)
-        let existing = [HostRecord(pairing: try pairing(host: "Studio.Local", fingerprint: "a"), name: "Studio", addedAt: addedA),
-                        HostRecord(pairing: try pairing(host: "10.0.0.9", fingerprint: "c"), name: "Laptop", addedAt: addedB)]
-        let fp = { (c: Character) in String(repeating: c, count: 64) }
+        let studio = HostRecord(pairing: try pairing(host: "Studio.Local", fingerprint: "a"), name: "Studio", addedAt: addedA)
+        let laptop = HostRecord(pairing: try pairing(host: "10.0.0.9", fingerprint: "c"), name: "Laptop", addedAt: addedB)
+        let existing = [studio, laptop]
 
-        let reset = PairingStore.update(for: try pairing(host: "studio.local", fingerprint: "d"), name: nil, existing: existing, now: now)
-        XCTAssertEqual(reset.record.name, "Studio", "a reset Mac at the same address keeps its name; host names ignore case")
-        XCTAssertEqual(reset.record.addedAt, addedA)
-        XCTAssertEqual(reset.replaced, [fp("a")])
+        XCTAssertEqual(PairingStore.decide(for: try pairing(host: "studio.local", fingerprint: "d"), name: nil, existing: existing, now: now),
+                       .confirmReplace(existing: studio), "a new certificate at a stored address asks first; host names ignore case")
 
-        let moved = PairingStore.update(for: try pairing(host: "10.0.0.9", fingerprint: "a"), name: nil, existing: existing, now: now)
-        XCTAssertEqual(moved.record.name, "Studio", "the fingerprint match wins over the record at the new address")
-        XCTAssertEqual(moved.record.addedAt, addedA)
-        XCTAssertEqual(moved.replaced, [fp("c")], "the stale record at that address goes too")
+        let moved = PairingStore.decide(for: try pairing(host: "10.0.0.9", fingerprint: "a"), name: nil, existing: existing, now: now).saved
+        XCTAssertEqual(moved?.name, "Studio", "the same certificate updates its Mac without asking, even at another Mac's address")
+        XCTAssertEqual(moved?.addedAt, addedA)
+        XCTAssertEqual(moved?.pairing.host, "10.0.0.9")
 
-        let blank = PairingStore.update(for: try pairing(host: "10.0.0.9", fingerprint: "c"), name: "   ", existing: existing, now: now)
-        XCTAssertEqual(blank.record.name, "Laptop", "a blank name field does not erase the name")
-        XCTAssertEqual(blank.replaced, [])
+        let blank = PairingStore.decide(for: try pairing(host: "10.0.0.9", fingerprint: "c"), name: "   ", existing: existing, now: now).saved
+        XCTAssertEqual(blank?.name, "Laptop", "a blank name field does not erase the name")
+        XCTAssertEqual(PairingStore.decide(for: try pairing(host: "10.0.0.9", fingerprint: "c"), name: " Work ", existing: existing, now: now).saved?.name, "Work")
 
-        let named = PairingStore.update(for: try pairing(host: "10.0.0.9", fingerprint: "c"), name: " Work ", existing: existing, now: now)
-        XCTAssertEqual(named.record.name, "Work")
+        let other = PairingStore.decide(for: try pairing(host: "studio.local", port: 9238, fingerprint: "e"), name: nil, existing: existing, now: now).saved
+        XCTAssertEqual(other?.name, "studio.local", "another port is another Mac")
+        XCTAssertEqual(other?.addedAt, now)
 
-        let other = PairingStore.update(for: try pairing(host: "studio.local", port: 9238, fingerprint: "e"), name: nil, existing: existing, now: now)
-        XCTAssertEqual(other.record.name, "studio.local", "another port is another Mac")
-        XCTAssertEqual(other.record.addedAt, now)
-        XCTAssertEqual(other.replaced, [])
+        let replacement = PairingStore.record(for: try pairing(host: "studio.local", fingerprint: "d"), name: nil, previous: studio, now: now)
+        XCTAssertEqual(replacement.name, "Studio")
+        XCTAssertEqual(replacement.addedAt, addedA)
+        XCTAssertEqual(PairingStore.record(for: try pairing(host: "studio.local", fingerprint: "d"), name: "Mini", previous: studio, now: now).name, "Mini")
+    }
+
+    func testSavingWithoutConfirmationNeverRemovesAnotherMac() throws {
+        let store = PairingStore(items: MemorySecretItems())
+        try store.save(pairing(host: "10.0.0.2", fingerprint: "a"), name: "Studio")
+        try store.save(pairing(host: "10.0.0.9", fingerprint: "c"), name: "Laptop")
+        try store.save(pairing(host: "10.0.0.9", fingerprint: "a"))
+        XCTAssertEqual(try store.load().map(\.name), ["Studio", "Laptop"], "the moved Mac is updated and the other row stays")
     }
 
     func testSharedFallbackAddressesDoNotMakeTwoMacsOne() throws {
@@ -100,9 +115,8 @@ final class PairingStoreTests: XCTestCase {
         }
         let store = PairingStore(items: MemorySecretItems())
         try store.save(Pairing(text: json("home.local", "a", "[\"192.168.1.5\"]")), name: "Home")
-        try store.save(Pairing(text: json("office.local", "c", "[\"192.168.1.5\"]")), name: "Office")
-        try store.save(Pairing(text: json("192.168.1.5", "d", "[]")))
-        XCTAssertEqual(try store.load().map(\.name), ["Home", "Office", "192.168.1.5"])
+        XCTAssertNotNil(try store.decide(Pairing(text: json("office.local", "c", "[\"192.168.1.5\"]"))).saved, "a shared fallback address is not the same Mac")
+        XCTAssertNotNil(try store.decide(Pairing(text: json("192.168.1.5", "d", "[]"))).saved, "nor is a host equal to another Mac's fallback")
     }
 
     func testDamagedOrMismatchedItemsAreSkipped() throws {
@@ -131,4 +145,9 @@ final class PairingStoreTests: XCTestCase {
         }
         XCTAssertTrue(recordDump.contains("Studio"))
     }
+}
+
+extension PairingDecision {
+    /// The record a `.save` decision writes; nil when the user has to confirm first.
+    var saved: HostRecord? { if case .save(let record) = self { return record } else { return nil } }
 }
