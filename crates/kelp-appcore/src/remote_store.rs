@@ -258,10 +258,11 @@ pub fn load_or_create(store: &dyn IdentityStore) -> Result<Loaded, LoadError> {
     Ok(Loaded { stored, saved })
 }
 
-/// 测试用的假存储：按设定返回，记下写了什么。
+/// 测试用的假存储：按设定返回，记下读了几次、写了什么。
 #[cfg(test)]
 pub(crate) struct Scripted {
     pub load: Mutex<Result<Option<Vec<u8>>, StoreError>>,
+    pub loads: std::sync::atomic::AtomicUsize,
     pub save: Mutex<Result<(), StoreError>>,
     pub saves: Mutex<Vec<Vec<u8>>>,
 }
@@ -270,6 +271,7 @@ impl Scripted {
     pub fn new(load: Result<Option<Vec<u8>>, StoreError>) -> std::sync::Arc<Scripted> {
         std::sync::Arc::new(Scripted {
             load: Mutex::new(load),
+            loads: std::sync::atomic::AtomicUsize::new(0),
             save: Mutex::new(Ok(())),
             saves: Mutex::default(),
         })
@@ -278,6 +280,8 @@ impl Scripted {
 #[cfg(test)]
 impl IdentityStore for Scripted {
     fn load(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        self.loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.load.lock().unwrap().clone()
     }
     fn save(&self, bytes: &[u8]) -> Result<(), StoreError> {

@@ -642,15 +642,23 @@ fn a_store_that_cannot_be_read_is_an_error_until_chosen_again() {
     assert_eq!(view["message"], "Kelp couldn't read the pairing.");
     assert_eq!(view["can_reset"], true);
     assert!(app.direct.server.is_none());
-    // 网络变了不重读（不反复弹授权框）。
+    let loads = || store.loads.load(Ordering::Relaxed);
+    assert_eq!(loads(), 1);
+    // 网络变了、面板回到前面、重新打开、tick 都不重读（不反复弹授权框）。
     network_changed(&mut app, lan());
+    event(&mut app, r#"{"action":"refresh"}"#);
+    app.remote_panel_close();
+    open(&mut app);
+    app.share_tick(Instant::now());
     assert_eq!(app.share.phase, Phase::Error);
+    assert_eq!(loads(), 1, "denied once, not asked again");
     assert!(store.saves.lock().unwrap().is_empty());
 
     // 允许了以后再选一次就好。
     let made = Stored::generate().unwrap();
     *store.load.lock().unwrap() = Ok(Some(made.encode()));
     let view = select(&mut app, "lan");
+    assert_eq!(loads(), 2, "choosing again reads again");
     assert_eq!(view["phase"], "listening", "{view}");
     assert_eq!(pairing(&view).fingerprint, made.identity.fingerprint());
     app.stop_remote_direct();
