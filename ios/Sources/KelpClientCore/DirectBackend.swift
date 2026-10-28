@@ -133,7 +133,7 @@ extension TerminalBackend {
     @ObservationIgnored private var snapshotOrder: [UInt64] = []
     public static let snapshotLimit = 8
     private enum Action {
-        case hello, catalog, watch(UInt64, UInt64), acquire(UInt64), operation(UInt64), font, tab(UInt64), other
+        case hello, catalog, watch(UInt64, UInt64), unwatch, acquire(UInt64), operation(UInt64), font, tab(UInt64), other
     }
     @ObservationIgnored private var pending: [UInt64: (Action, Date)] = [:]
     @ObservationIgnored private let clock: () -> Date
@@ -154,6 +154,7 @@ extension TerminalBackend {
     @ObservationIgnored private var marks = NewTabMarks()
     @ObservationIgnored private var listVisible = false
     public static let busyRetryDelay: TimeInterval = 1
+    public static let stateTooLargeMessage = "This pane is too large to show on this phone."
     @ObservationIgnored private var fontInFlight: (id: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
     @ObservationIgnored private var fontWaiting: (font: String, offset: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
 
@@ -221,8 +222,13 @@ extension TerminalBackend {
         send(make("acquire"), action: .acquire(controlGeneration))
     }
     public func release() {
-        // Giving up control also gives up an operation that was going to use it.
-        if tabRequest != .idle { tabGeneration += 1; tabRequest = .idle }
+        // Giving up control also gives up an operation that was going to use it. A close may
+        // have unwatched the pane on screen already; it is watched again.
+        if tabRequest != .idle {
+            let operation = tabRequest.operation
+            tabGeneration += 1; tabRequest = .idle
+            if case .close = operation { watchSelectionAgain() }
+        }
         controlGeneration += 1
         if control == .acquiring { control = .viewOnly }
         guard let lease else { return }
@@ -318,6 +324,9 @@ extension TerminalBackend {
         case .open(let folder, let window):
             request = make("new_tab"); request.folder = folder; request.window = WindowChoice(window)
         case .close(let tab):
+            // Stop watching a pane of the tab first, so the host has no view of it to report as
+            // missing once it closes. A refused close watches it again.
+            if let selectedTerminal, terminals.first(where: { $0.terminal == selectedTerminal })?.tab == tab { closeView() }
             request = make("close_tab"); request.tab = tab
         }
         request.lease = lease
@@ -333,8 +342,17 @@ extension TerminalBackend {
         }
     }
     private func finishTabRequest(error message: String? = nil) {
+        let operation = tabRequest.operation
         tabRequest = .idle
-        if let message { error = message }
+        if let message {
+            error = message
+            if case .close = operation { watchSelectionAgain() }
+        }
+    }
+    /// The pane on screen lost its view to a close that did not happen.
+    private func watchSelectionAgain() {
+        guard isConnected, let selectedTerminal, view == nil, !watchPending(for: selectedTerminal) else { return }
+        select(selectedTerminal)
     }
     private func emit(_ kind: TabOperationEvent.Kind) {
         eventSerial += 1
@@ -380,6 +398,24 @@ extension TerminalBackend {
             else { finishTabRequest(error: TabOperationMessage.closeFailed) }
         }
     }
+    /// Errors without an id are about a view, not a request.
+    private func idlessFailure(_ code: String) {
+        switch code {
+        case "MissingTerminal":
+            // A watched pane closed and the host dropped its view. It names neither, but when no
+            // unwatch is on its way the one view the host has for this connection is the one on
+            // screen. Otherwise it may be the view being unwatched; the catalog then tells.
+            if view != nil, !pending.values.contains(where: { if case .unwatch = $0.0 { return true } else { return false } }) {
+                if let selectedTerminal { snapshots.removeValue(forKey: selectedTerminal); snapshotOrder.removeAll { $0 == selectedTerminal } }
+                view = nil; viewRevision = nil; selectionGeneration += 1; selectedTerminal = nil; state = nil
+            }
+            refresh()
+        case "StateTooLarge":
+            // The host stopped sending this view; the connection is fine.
+            error = Self.stateTooLargeMessage
+        default: fail(.protocolError)
+        }
+    }
     private func isAwaited(_ terminal: UInt64) -> Bool { awaiting.values.contains { $0.terminal == terminal } }
     private func syncOpening() {
         let keys = Set(awaiting.keys)
@@ -400,7 +436,7 @@ extension TerminalBackend {
         pending.values.contains { if case .watch(terminal, selectionGeneration) = $0.0 { return true } else { return false } }
     }
     private func closeView() {
-        if let view { var request = make("unwatch"); request.view = view; send(request, action: .other) }
+        if let view { var request = make("unwatch"); request.view = view; send(request, action: .unwatch) }
         view = nil; viewRevision = nil
     }
     private func remember(_ snapshot: TerminalState, for terminal: UInt64) {
@@ -485,7 +521,7 @@ extension TerminalBackend {
         case .watching(let id, let newView):
             guard case .watch(let terminal, let generation)? = pending.removeValue(forKey: id)?.0 else { return }
             guard terminal == selectedTerminal, generation == selectionGeneration else {
-                var request = make("unwatch"); request.view = newView; send(request, action: .other); return
+                var request = make("unwatch"); request.view = newView; send(request, action: .unwatch); return
             }
             view = newView; viewRevision = nil
             if let lease, isControlling { sendResize(terminal: terminal, lease: lease) }
@@ -517,9 +553,11 @@ extension TerminalBackend {
                 case .operation(let failedLease) where failedLease == lease:
                     release(); error = "Control expired or the host rejected the operation."
                 case .font: finishFontRequest(id, .failure(.host(code)))
+                // A view the host dropped already, for example when its pane closed first.
+                case .unwatch: break
                 default: error = "The host rejected the request."
                 }
-            } else { fail(.protocolError) }
+            } else if id == nil { idlessFailure(code) } else { fail(.protocolError) }
         case .tabOpened(let id, let tab, let terminal):
             guard case .tab(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
             tabOpened(tab, terminal: terminal, generation: generation)

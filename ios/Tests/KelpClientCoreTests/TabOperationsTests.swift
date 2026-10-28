@@ -205,6 +205,126 @@ final class TabOperationTests: XCTestCase {
         XCTAssertEqual(backend.tabRequest, .idle)
     }
 
+    @MainActor private func watch(_ backend: DirectBackend, _ wire: Wire, _ terminal: UInt64, view: UInt64) {
+        backend.select(terminal)
+        backend.handle(.watching(id: wire.last("watch")!.id, view: view))
+    }
+
+    /// Closing the tab on screen: its pane is unwatched before the close is sent, and an id-less
+    /// MissingTerminal for it (the host may still send one) does not end the connection.
+    @MainActor func testClosingTheWatchedTabStopsWatchingFirstAndKeepsTheConnection() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        watch(backend, wire, 7, view: 3)
+        backend.closeTab(1)
+        let close = wire.last("close_tab")!
+        let unwatch = wire.last("unwatch")
+        XCTAssertEqual(unwatch?.view, 3, "the pane on screen is unwatched before its tab closes")
+        XCTAssertLessThan(unwatch?.id ?? .max, close.id)
+        if let unwatch { backend.handle(.ack(id: unwatch.id, status: "ok", written: 0)) }
+        backend.handle(.tabClosed(id: close.id, tab: 1))
+        backend.handle(.failure(id: nil, code: "MissingTerminal", message: "The terminal has closed."))
+        XCTAssertTrue(backend.isConnected)
+        XCTAssertNil(backend.failure)
+        XCTAssertNil(backend.error)
+        XCTAssertEqual(backend.tabEvent?.kind, .closed(tab: 1))
+        backend.select(nil)
+        XCTAssertEqual(wire.count("unwatch"), 1, "nothing left to unwatch")
+    }
+
+    /// A pane closed on the Mac while watched: the host reports it without an id. Only that
+    /// pane is dropped; the connection stays.
+    @MainActor func testAnIdlessMissingTerminalDropsOnlyTheWatchedPane() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        watch(backend, wire, 7, view: 3)
+        let catalogs = wire.count("catalog"), unwatches = wire.count("unwatch")
+        backend.handle(.failure(id: nil, code: "MissingTerminal", message: "The terminal has closed."))
+        XCTAssertTrue(backend.isConnected)
+        XCTAssertNil(backend.failure)
+        XCTAssertNil(backend.selectedTerminal)
+        XCTAssertNil(backend.state)
+        XCTAssertEqual(wire.count("unwatch"), unwatches, "the host has dropped the view already")
+        XCTAssertEqual(wire.count("catalog"), catalogs + 1, "the catalog is asked for at once")
+        XCTAssertTrue(backend.isControlling)
+        backend.input(.text("x"))
+        XCTAssertEqual(wire.count("input"), 0)
+        backend.select(8)
+        XCTAssertEqual(wire.last("watch")?.terminal, 8, "another pane can be watched")
+    }
+
+    /// While an unwatch is still on its way, an id-less MissingTerminal may be for that view;
+    /// the pane on screen is kept, and the late unwatch's MissingView is not shown.
+    @MainActor func testAMissingTerminalWhileUnwatchingKeepsThePaneOnScreen() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        watch(backend, wire, 7, view: 3)
+        watch(backend, wire, 8, view: 4)
+        let unwatch = wire.last("unwatch")!
+        XCTAssertEqual(unwatch.view, 3)
+        backend.handle(.failure(id: nil, code: "MissingTerminal", message: "The terminal has closed."))
+        backend.handle(.failure(id: unwatch.id, code: "MissingView", message: "x"))
+        XCTAssertTrue(backend.isConnected)
+        XCTAssertEqual(backend.selectedTerminal, 8)
+        XCTAssertNil(backend.error)
+        backend.handle(.state(TerminalState(view: 4, revision: 1, cols: 80, rows: 24, foreground: 0, background: 0,
+                                            cursor: TerminalCursor(row: 0, col: 0, visible: true), lines: [])))
+        XCTAssertNotNil(backend.state, "the view on screen still delivers")
+    }
+
+    /// A close the Mac refuses leaves the tab open; the pane on screen is watched again.
+    @MainActor func testARefusedCloseWatchesThePaneAgain() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        watch(backend, wire, 7, view: 3)
+        let watches = wire.count("watch")
+        backend.closeTab(1)
+        XCTAssertEqual(wire.count("unwatch"), 1)
+        backend.handle(.failure(id: wire.last("close_tab")!.id, code: "unknown_tab", message: "x"))
+        XCTAssertEqual(wire.count("watch"), watches + 1)
+        XCTAssertEqual(wire.last("watch")?.terminal, 7)
+        XCTAssertEqual(backend.selectedTerminal, 7)
+    }
+
+    /// Releasing control gives up the close; the pane on screen is watched again.
+    @MainActor func testReleasingDuringACloseWatchesThePaneAgain() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        watch(backend, wire, 7, view: 3)
+        let watches = wire.count("watch")
+        backend.closeTab(1)
+        backend.release()
+        XCTAssertEqual(wire.count("watch"), watches + 1)
+        XCTAssertEqual(wire.last("watch")?.terminal, 7)
+    }
+
+    /// Closing another tab leaves the watch alone.
+    @MainActor func testClosingAnotherTabKeepsTheWatch() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        watch(backend, wire, 7, view: 3)
+        backend.closeTab(2)
+        XCTAssertEqual(wire.count("unwatch"), 0)
+        XCTAssertEqual(wire.last("close_tab")?.tab, 2)
+    }
+
+    /// Other id-less errors are handled by code; only unknown ones end the connection.
+    @MainActor func testIdlessErrorsByCode() {
+        let (backend, wire, _) = connected()
+        watch(backend, wire, 7, view: 3)
+        backend.handle(.failure(id: nil, code: "StateTooLarge", message: "x"))
+        XCTAssertTrue(backend.isConnected)
+        XCTAssertEqual(backend.error, DirectBackend.stateTooLargeMessage)
+        backend.handle(.failure(id: nil, code: "SomethingNew", message: "x"))
+        XCTAssertFalse(backend.isConnected)
+        XCTAssertEqual(backend.failure, .protocolError)
+    }
+
     /// The Mac's Take Back Control is the user's choice; an operation in flight does not take control back.
     @MainActor func testControlTakenBackDuringTheRequestIsNotRetaken() {
         let (backend, wire, _) = connected()
