@@ -512,10 +512,48 @@ fn no_device_is_controlling_kelp() {
             let w = h.app.windows.view(WIN).unwrap();
             let scene = w.remote_drawn.as_ref().unwrap();
             assert_eq!(scene.bars[0].1.title, "No device is controlling Kelp");
+            // 框还在（终端仍是手机的尺寸），但谁也没在控制，不写设备名。
+            assert_eq!(scene.frames[0].2, "45×14");
             assert!(w.control_bar);
             assert!(!h.app.panes.get(id).unwrap().commit_text("x"));
         });
     }
+}
+
+/// 第一台设备的租约过期、第二台接管：框上的设备名跟着换成第二台，终端仍是第一台改的尺寸。
+#[test]
+#[cfg(target_os = "macos")]
+fn the_frame_names_the_device_in_control() {
+    scenario("instance-second-device", false, move |h, _, panes| {
+        let id = panes[0];
+        control_instance(h, id, Some(PHONE));
+        let deadline = h.app.remote.instance.as_ref().unwrap().deadline;
+        let label = |h: &mut Offscreen| {
+            settle(h);
+            let w = h.app.windows.view(WIN).unwrap();
+            let scene = w.remote_drawn.as_ref().unwrap();
+            (scene.bars[0].1.title.clone(), scene.frames[0].2.clone())
+        };
+        h.app.remote_tick(deadline);
+        assert!(h.app.remote.instance_unowned);
+        assert_eq!(
+            label(h),
+            (
+                "No device is controlling Kelp".to_owned(),
+                "45×14".to_owned()
+            )
+        );
+        let ipad = h.app.remote_open("Henry's iPad").unwrap();
+        h.app.remote_acquire_instance(ipad, deadline).unwrap();
+        assert_eq!(
+            label(h),
+            (
+                "Henry's iPad is controlling Kelp".to_owned(),
+                "Henry's iPad · 45×14".to_owned()
+            )
+        );
+        assert_eq!(h.app.panes.get(id).unwrap().size(), PHONE);
+    });
 }
 
 /// 收回以后控制条、框和描边都没了，pane 回到整个网格区，终端回到桌面的尺寸。

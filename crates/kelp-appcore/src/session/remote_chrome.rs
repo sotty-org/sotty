@@ -251,11 +251,12 @@ impl RemoteScene {
                     f32::from(size.cols) * f32::from(m.cell_w) / scale,
                     f32::from(size.rows) * f32::from(m.cell_h) / scale,
                 );
-                frames.push((
-                    area,
-                    grid,
-                    format!("{device} · {}×{}", size.cols, size.rows),
-                ));
+                let size = format!("{}×{}", size.cols, size.rows);
+                let label = match device {
+                    Some(device) => format!("{device} · {size}"),
+                    None => size,
+                };
+                frames.push((area, grid, label));
             }
         }
         RemoteScene {

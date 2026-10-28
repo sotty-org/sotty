@@ -233,6 +233,10 @@ fn prepare(pane: &mut Pane, control: &RemoteControl) {
     pane.control.authority.set_limit(64 * 1024);
     pane.control.authority.set_deadline(Some(control.deadline));
     pane.control.local = false;
+    // 换了一台设备接管：手机看到的范围（框）上写的是现在控制它的设备。
+    if pane.control.sized_by.is_some() {
+        pane.control.sized_by = Some(control.device.clone());
+    }
     let mut inherited =
         RemoteControl::new(control.connection, control.device.clone(), Instant::now());
     inherited.lease = control.lease;

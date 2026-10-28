@@ -137,8 +137,9 @@ pub(crate) struct Control {
     pub local: bool,
     pub remote: Option<RemoteControl>,
     pub local_size: GridSize,
-    /// 手机改过这个终端的尺寸：改的那台设备的名字。本地收回以前一直留着（断开、无人控制时终端
-    /// 仍是手机的尺寸）；没改过的终端跟着桌面的布局变尺寸（[`crate::pane::Pane::resize`]）。
+    /// 手机改过这个终端的尺寸：现在控制它的设备的名字（改尺寸的那台，换一台设备接管时换成新的）。
+    /// 本地收回以前一直留着（断开、无人控制时终端仍是手机的尺寸）；没改过的终端跟着桌面的布局变
+    /// 尺寸（[`crate::pane::Pane::resize`]）。
     pub sized_by: Option<String>,
 }
 

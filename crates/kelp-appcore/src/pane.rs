@@ -649,13 +649,14 @@ impl Pane {
         crate::remote_chrome::Notice::for_terminal(&self.control.owner())
     }
 
-    /// 手机改过尺寸、不在本地控制时：改尺寸的设备名和终端现在的尺寸，桌面上把手机看到的范围
-    /// 框出来。
-    pub fn phone_frame(&self) -> Option<(&str, GridSize)> {
+    /// 手机改过尺寸、不在本地控制时：控制它的设备名和终端现在的尺寸，桌面上把手机看到的范围
+    /// 框出来。谁也没在控制（租约放掉、过期）时没有设备名。
+    pub fn phone_frame(&self) -> Option<(Option<&str>, GridSize)> {
         if self.control.local {
             return None;
         }
         let device = self.control.sized_by.as_deref()?;
+        let device = self.control.remote.is_some().then_some(device);
         Some((device, self.size()))
     }
 
