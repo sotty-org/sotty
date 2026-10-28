@@ -791,19 +791,79 @@ fn a_pane_the_phone_opens_is_registered_for_revocation() {
     );
 }
 
-/// 项目根就是主目录（在 ~ 里、上面没有 .git 的 tab）时不单列：主目录只以最后的 Home 出现一次。
+/// 主目录只以最后的 Home 出现一次。项目根就是主目录（在 ~ 里、上面没有 .git 的 tab）时不单列，
+/// 最后那项的 key 用这个分组的 key，tabs[].group.key 对得上；没有这个分组时 key 是 "home"。
 #[test]
 fn home_is_listed_once() {
     use crate::session::remote_direct::direct_folders;
     let home = Path::new("/Users/someone");
-    let roots: Vec<Arc<Path>> = vec![Arc::from(home), Arc::from(Path::new("/p/kelp"))];
-    let (folders, dirs) = direct_folders(&roots, Some(home));
-    assert_eq!(
-        folders.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
-        ["folder:/p/kelp", "home"]
+    let kelp: Arc<Path> = Arc::from(Path::new("/p/kelp"));
+    for (roots, home_key) in [
+        (vec![Arc::from(home), kelp.clone()], "folder:/Users/someone"),
+        (vec![kelp.clone()], "home"),
+    ] {
+        let (folders, dirs) = direct_folders(&roots, Some(home));
+        assert_eq!(
+            listed(&folders),
+            [
+                ("folder:/p/kelp".into(), "kelp".into(), "/p/kelp".into()),
+                (home_key.into(), "Home".into(), "/Users/someone".into()),
+            ],
+            "{home_key}"
+        );
+        assert_eq!(dirs, [kelp.clone(), Arc::from(home)]);
+    }
+}
+
+/// 主目录成了文件夹分组（key 是 `folder:<主目录>`）以后，new_tab 用这个 key 和 "home" 都开在
+/// 主目录里。主目录或者上面有 .git 的机器上主目录不会成为分组，跳过。
+#[test]
+fn both_home_keys_open_in_home() {
+    let (mut h, first) = host("exec cat");
+    put_in(&mut h.app, first, &home());
+    let home_key = key(&home());
+    if !wait_folders(&mut h, &home_key) {
+        eprintln!("skipped: the home directory is inside a repository");
+        return;
+    }
+    phone(
+        &mut h,
+        move |c, step| {
+            assert_eq!(catalog(c, 1).folders.last().unwrap().key, home_key);
+            let lease = acquire(c, 2);
+            for (id, folder) in [(3, home_key.as_str()), (4, "home")] {
+                assert_eq!(
+                    code(tab_request(c, &new_tab(id, lease, folder, Some(WIN.0)))),
+                    "tab_opened",
+                    "{folder}"
+                );
+            }
+            step("opened");
+        },
+        |h, _| {
+            let tabs = h.tabs(WIN);
+            assert_eq!(tabs.len(), 3);
+            for tab in &tabs[1..] {
+                let pane = h.app.panes.focused(*tab).unwrap();
+                assert_eq!(pane.launch_cwd.as_deref(), Some(home().as_path()));
+            }
+        },
     );
-    assert_eq!(folders[0].title, "kelp");
-    assert_eq!(dirs, [Arc::from(Path::new("/p/kelp")), Arc::from(home)]);
+}
+
+/// 等 WIN 按文件夹分组时出现 `home_key` 这一组。主目录里有 .git 或者上面有的话，项目根不是主
+/// 目录，返回 false。
+fn wait_folders(h: &mut Offscreen, home_key: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.app.process_main_queue();
+        let groups = h.app.folder_groups(WIN);
+        if let Some(group) = groups.iter().find(|g| matches!(g.key, GroupKey::Folder(_))) {
+            return matches!(&group.key, GroupKey::Folder(r) if key(r) == home_key);
+        }
+        assert!(Instant::now() < deadline, "the folder group did not arrive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// 等新窗口的时候 Mac 收回了控制：窗口出来时不再在手机要的文件夹里开 tab，照普通的 New Window

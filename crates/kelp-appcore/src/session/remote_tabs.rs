@@ -1,6 +1,7 @@
 //! 手机新建、关闭 tab（`remote-direct-wire.md`"v2 扩展：新建和关闭 tab"）。在途和速率的额度
 //! 在网络线程执行（kelp-remote 的 `TabGate`），这里只校验、执行和回复；回复带着在途名额，写出去
 //! 以后才让出。错误回复不带目录、标题和设备名。
+use super::remote_direct::HOME_KEY;
 use super::*;
 use crate::remote::{self, Error};
 use crate::remote_direct::Peer;
@@ -47,13 +48,16 @@ impl Session {
         if !self.direct_controls(peer, lease, now) {
             return reply(peer, tab_error(id, "not_controlling"), slot);
         }
-        // 只按发给这个连接的 catalog 找目录：客户端给不出路径。
-        let Some(dir) = peer
-            .catalog
+        // 只按发给这个连接的 catalog 找目录：客户端给不出路径。主目录用分组的 key 和 "home"
+        // 都行。
+        let catalog = &peer.catalog;
+        let home = || (folder == HOME_KEY && catalog.home).then(|| catalog.folders.len() - 1);
+        let Some(dir) = catalog
             .folders
             .iter()
             .position(|f| f.key == folder)
-            .and_then(|i| peer.catalog.folder_dirs.get(i))
+            .or_else(home)
+            .and_then(|i| catalog.folder_dirs.get(i))
             .filter(|dir| dir.is_dir())
             .map(|dir| dir.to_path_buf())
         else {

@@ -578,6 +578,7 @@ fn pushed_catalog(c: &mut PinnedClient) -> crate::remote_direct::Catalog {
                 fonts,
                 folders,
                 folder_dirs: Vec::new(),
+                home: false,
             };
         }
     }

@@ -105,6 +105,8 @@ pub(crate) struct Catalog {
     /// 和 `folders` 一一对应的目录。`new_tab` 只按这里找目录：客户端给的是 key，给不出路径；
     /// `folders[].path` 是给人看的（非 UTF-8 的路径经过替换）。
     pub folder_dirs: Vec<std::sync::Arc<std::path::Path>>,
+    /// `folders` 的最后一项是主目录（它的 key 也可能是 `folder:<主目录>`）。
+    pub home: bool,
 }
 pub(crate) struct Peer {
     pub id: u64,
