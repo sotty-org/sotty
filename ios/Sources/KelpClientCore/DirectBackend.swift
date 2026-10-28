@@ -154,6 +154,11 @@ extension TerminalBackend {
     @ObservationIgnored private var marks = NewTabMarks()
     @ObservationIgnored private var listVisible = false
     public static let busyRetryDelay: TimeInterval = 1
+    /// How long a request may go unanswered before the connection is given up.
+    public static let requestTimeout: TimeInterval = 10
+    /// `new_tab` and `close_tab` get longer: with no terminal window open the Mac opens one first
+    /// and answers up to 10 seconds later.
+    public static let tabRequestTimeout: TimeInterval = 15
     public static let stateTooLargeMessage = "This pane is too large to show on this phone."
     @ObservationIgnored private var fontInFlight: (id: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
     @ObservationIgnored private var fontWaiting: (font: String, offset: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
@@ -456,7 +461,7 @@ extension TerminalBackend {
     private func send(_ request: ClientRequest, action: Action) {
         guard transport != nil else { return }
         guard pending.count < 256 else { fail(.queueFull); return }
-        pending[request.id] = (action, Date()); transport?.send(request)
+        pending[request.id] = (action, clock()); transport?.send(request)
     }
     /// Ends the connection and reports why. Nothing connects again on its own, a certificate
     /// mismatch included: the Mac counts every refused handshake against this device's address and
@@ -464,11 +469,18 @@ extension TerminalBackend {
     /// code. Only the user's Connect, Reconnect or a new pairing starts another connection.
     private func fail(_ reason: ClientError) { disconnect(); error = reason.localizedDescription; failure = reason }
     private func sample(_ sent: Date) {
-        let rtt = Date().timeIntervalSince(sent)
+        let rtt = clock().timeIntervalSince(sent)
         latency = latency.map { $0 * 0.7 + rtt * 0.3 } ?? rtt
     }
-    private func tick() {
-        if pending.values.contains(where: { Date().timeIntervalSince($0.1) > 10 }) { fail(.timeout); return }
+    /// Runs every 3 seconds while connected; internal for tests.
+    func tick() {
+        let now = clock()
+        let overdue = pending.values.contains { action, sent in
+            let limit: TimeInterval
+            if case .tab = action { limit = Self.tabRequestTimeout } else { limit = Self.requestTimeout }
+            return now.timeIntervalSince(sent) > limit
+        }
+        if overdue { fail(.timeout); return }
         if let lease, isControlling {
             var request = make("renew"); request.lease = lease
             send(request, action: .operation(lease))

@@ -60,6 +60,16 @@ final class TabOperationWireTests: XCTestCase {
         XCTAssertEqual(cappedCatalog.folders?.count, HostFolder.limit)
     }
 
+    /// An empty `folders` is a host that can close tabs but has nowhere to open one; it is not an
+    /// older host.
+    func testEmptyFoldersAreNotAnOlderHost() throws {
+        for list in ["[]", #"[{"title":"no key"}]"#] {
+            let json = #"{"type":"catalog","id":0,"terminals":[],"control":{"owner":"local","device":null,"connected":true,"mine":false},"folders":\#(list)}"#
+            guard case .catalog(_, let decoded) = try ServerMessage.decode(Data(json.utf8)) else { return XCTFail() }
+            XCTAssertEqual(decoded.folders, [], list)
+        }
+    }
+
     func testTabOpenedAndClosedDecode() throws {
         guard case .tabOpened(let id, let tab, let terminal) = try ServerMessage.decode(Data(#"{"type":"tab_opened","id":4,"tab":5,"terminal":50}"#.utf8)) else { return XCTFail() }
         XCTAssertEqual([id, tab, terminal], [4, 5, 50])
@@ -517,6 +527,67 @@ final class TabOperationTests: XCTestCase {
         time.advance(5)
         XCTAssertEqual(wire.count("new_tab"), 1)
         XCTAssertEqual(backend.tabRequest, .idle)
+    }
+
+    /// With no terminal window the Mac opens one first and answers up to 10 seconds later.
+    @MainActor func testATabRequestWaitsLongerThanOtherRequestsBeforeTimingOut() {
+        let (backend, wire, time) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        backend.openTab(folder: "home", window: nil)
+        XCTAssertEqual(wire.count("new_tab"), 1)
+        time.advance(12)
+        backend.tick()
+        XCTAssertTrue(backend.isConnected, "a new window may take 10 seconds")
+        if let renew = wire.last("renew") { backend.handle(.ack(id: renew.id, status: "ok", written: 0)) }
+        time.advance(DirectBackend.tabRequestTimeout - 12 + 0.5)
+        backend.tick()
+        XCTAssertFalse(backend.isConnected)
+        XCTAssertEqual(backend.failure, .timeout)
+    }
+
+    @MainActor func testOtherRequestsStillTimeOutAfterTenSeconds() {
+        let (backend, _, time) = connected()
+        defer { backend.disconnect() }
+        backend.refresh()
+        time.advance(DirectBackend.requestTimeout - 0.5)
+        backend.tick()
+        XCTAssertTrue(backend.isConnected)
+        time.advance(1)
+        backend.tick()
+        XCTAssertEqual(backend.failure, .timeout)
+    }
+
+    /// A tab_opened that arrives after the user gave up control belongs to an abandoned operation:
+    /// the phone does not jump to the new tab.
+    @MainActor func testALateTabOpenedAfterReleaseIsNotFollowed() {
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        takeControl(backend, wire)
+        backend.openTab(folder: "home", window: nil)
+        let request = wire.last("new_tab")!
+        backend.release()
+        let watches = wire.count("watch"), catalogs = wire.count("catalog")
+        backend.handle(.tabOpened(id: request.id, tab: 5, terminal: 50))
+        XCTAssertNil(backend.tabEvent)
+        XCTAssertNil(backend.selectedTerminal)
+        XCTAssertEqual(wire.count("watch"), watches)
+        XCTAssertEqual(backend.openingTabs, [])
+        XCTAssertEqual(backend.newTabs, [])
+        XCTAssertEqual(wire.count("catalog"), catalogs + 1, "the catalog shows the tab the Mac opened")
+    }
+
+    @MainActor func testEmptyFoldersStillAllowClosing() throws {
+        let json = #"{"type":"catalog","id":0,"terminals":[{"terminal":7,"tab":1,"title":"zsh","cwd":"/Users/h","cols":80,"rows":24,"owner":"local","device":null,"connected":true,"exited":false}],"control":{"owner":"local","device":null,"connected":true,"mine":false},"folders":[]}"#
+        let (backend, wire, _) = connected()
+        defer { backend.disconnect() }
+        backend.handle(try ServerMessage.decode(Data(json.utf8)))
+        XCTAssertTrue(backend.canManageTabs)
+        XCTAssertFalse(backend.canOpenTabs)
+        backend.closeTab(1)
+        XCTAssertEqual(wire.requests.last?.type, "acquire")
+        backend.handle(.control(id: wire.last("acquire")!.id, lease: 9))
+        XCTAssertEqual(wire.last("close_tab")?.tab, 1)
     }
 
     @MainActor func testTheNewTabStaysHighlightedUntilSeenInTheList() {
