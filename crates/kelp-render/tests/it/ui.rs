@@ -894,6 +894,64 @@ fn restart_is_a_clockwise_arrow_open_at_the_top_right_at_1x_and_2x() {
     }
 }
 
+/// 角落里的共享图标（手机轮廓）在 1x 和 2x 下都和参考图一致，和重启按钮放在一起比大小
+#[test]
+fn phone_icon_matches_the_golden_images_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, _) = icons_drawn(scale, &[Icon::Restart, Icon::Phone]);
+        let name = format!("phone_icon_{scale}x.png");
+        save_sized(&name, w, &img);
+        golden(&name, w, img.len() / 4 / w, &img);
+    }
+}
+
+/// 手机：竖着的轮廓，比宽高得多，左右对称；中间那一行只有左右两条边，中间是空的；靠下有一道
+/// 短横线，它和底边之间（2x 下）留着空
+#[test]
+fn phone_is_a_tall_outline_with_a_bar_near_the_bottom_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        let (w, _, img, rects) = icons_drawn(scale, &[Icon::Phone]);
+        let ink = icon_ink(w, &img, rects[0]);
+        let n = rects[0][2];
+        let k = n / 12;
+        let cols: Vec<usize> = (0..n).filter(|&x| ink.iter().any(|r| r[x])).collect();
+        let rows: Vec<usize> = (0..n).filter(|&y| ink[y].iter().any(|&i| i)).collect();
+        let (Some(&left), Some(&right)) = (cols.first(), cols.last()) else {
+            panic!("{scale}x 没画出来");
+        };
+        let (top, bottom) = (rows[0], *rows.last().unwrap());
+        let (width, height) = (right + 1 - left, bottom + 1 - top);
+        assert!(height * 10 >= width * 14, "{scale}x 高 {height} 宽 {width}");
+        assert!(
+            left.abs_diff(n - 1 - right) <= 1,
+            "{scale}x 左边从第 {left} 列起，右边到第 {right} 列"
+        );
+        // 中间一行：两段墨迹，各在一边
+        let row = &ink[6 * k];
+        let runs = (0..n)
+            .filter(|&x| row[x] && (x == 0 || !row[x - 1]))
+            .count();
+        assert_eq!(runs, 2, "{scale}x 中间一行不是左右两条边");
+        for (x, y) in (5 * k..7 * k).flat_map(|x| (3 * k..7 * k).map(move |y| (x, y))) {
+            assert!(!ink[y][x], "{scale}x 中间 ({x}, {y}) 有墨迹，像实心的");
+        }
+        // 横线：正中那一列，第 8.5 格附近有墨迹，往下到底边之间断开
+        let mid = 6 * k;
+        let bar = (8 * k..9 * k).find(|&y| ink[y][mid]);
+        let Some(bar) = bar else {
+            panic!("{scale}x 没有横线");
+        };
+        let bar_w = (0..n).filter(|&x| ink[bar][x]).count();
+        assert!(bar_w < width, "{scale}x 横线和两边连着了");
+        if scale >= 2.0 {
+            assert!(
+                (bar..bottom).any(|y| !ink[y][mid]),
+                "{scale}x 横线和底边连在一起"
+            );
+        }
+    }
+}
+
 /// 朝右的箭头就是朝下的转 -90°：右箭头的 (x, y) 等于下箭头的 (n - 1 - y, x)
 #[test]
 fn chevron_right_is_the_chevron_turned_a_quarter_at_1x_and_2x() {

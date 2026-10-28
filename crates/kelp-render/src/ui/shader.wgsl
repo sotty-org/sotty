@@ -55,6 +55,7 @@ const SHADOW: u32 = 16u;
 const FOLDER: u32 = 17u;
 const SPEAKER: u32 = 18u;
 const RESTART: u32 = 19u;
+const PHONE: u32 = 20u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -195,6 +196,11 @@ fn sd_speaker_body(u: vec2<f32>) -> f32 {
     return select(d, -d, in_box || in_cone);
 }
 
+// 手机，坐标是 12×12 的格子、y 向下：竖着的圆角矩形的轮廓
+fn sd_phone(u: vec2<f32>) -> f32 {
+    return abs(sd_round_box(u - vec2<f32>(6.0, 6.0), vec2<f32>(2.6, 4.7), 1.4));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = in.pos.xy;
@@ -275,6 +281,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let tip = vec2<f32>(7.3, 1.7);
         d = min(d, min(sd_segment(u, tip, tip + vec2<f32>(-1.6, -1.5)), sd_segment(u, tip, tip + vec2<f32>(-1.6, 1.5))));
         return premul(in.color, cov(d * g - sw * 0.5));
+    }
+    if (kind == PHONE) {
+        // 轮廓和别的图标一样粗；靠下的短横线（home 指示条）细一些，和底边之间才留得出空
+        let g = m / 6.0;
+        let u = q / g + vec2<f32>(6.0);
+        let body = cov(sd_phone(u) * g - sw * 0.5);
+        let bar = cov(sd_segment(u, vec2<f32>(5.3, 8.7), vec2<f32>(6.7, 8.7)) * g - sw * 0.3);
+        return premul(in.color, max(body, bar));
     }
     if (kind == SPEAKER) {
         // 实心的喇叭描半个线宽的边，和声波线一样粗；声波是喇叭口外面 ±46° 的一段圆弧

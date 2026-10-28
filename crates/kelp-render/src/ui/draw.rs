@@ -41,6 +41,7 @@ const SHADOW: u16 = 16;
 const FOLDER: u16 = 17;
 const SPEAKER: u16 = 18;
 const RESTART: u16 = 19;
+const PHONE: u16 = 20;
 
 /// spinner 每秒一圈，按 8 fps 跳帧（与 kelp-app.md §6.4 一致）
 pub(crate) const SPINNER_FPS: u32 = 8;
@@ -206,6 +207,7 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Folder => FOLDER,
                     Icon::Speaker => SPEAKER,
                     Icon::Restart => RESTART,
+                    Icon::Phone => PHONE,
                 };
                 out.push(UiInstance {
                     rect: snap(*rect, s),
