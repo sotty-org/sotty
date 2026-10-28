@@ -42,8 +42,8 @@ struct NetworkEnvironment: Equatable {
     }
 }
 
-/// 监听网络环境的变化，在主线程上调 changed。用完要 stop（SCDynamicStore 的回调拿的是不带引用计数的
-/// 指针）。
+/// 监听网络环境的变化，在主线程上调 changed。SCDynamicStore 的回调拿的是不带引用计数的指针：用完调
+/// stop，忘了调的话 deinit 也停，回调不会碰到已经释放的对象。
 @MainActor
 final class NetworkWatcher {
     private(set) var store: SCDynamicStore?
@@ -97,11 +97,22 @@ final class NetworkWatcher {
     }
 
     func stop() {
-        monitor?.cancel()
+        Self.release(store: store, monitor: monitor)
         monitor = nil
+        store = nil
+    }
+
+    // 持有者都是主线程上的对象，最后一个引用在主线程上放掉，deinit 也在主线程：SCDynamicStore 的回调
+    // 排在主队列上，这时不会正在跑。
+    deinit {
+        Self.release(store: store, monitor: monitor)
+    }
+
+    /// 停掉回调：store 不再往主队列上派，monitor 取消。
+    private nonisolated static func release(store: SCDynamicStore?, monitor: NWPathMonitor?) {
+        monitor?.cancel()
         if let store {
             SCDynamicStoreSetDispatchQueue(store, nil)
         }
-        store = nil
     }
 }

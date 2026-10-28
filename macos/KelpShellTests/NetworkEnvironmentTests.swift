@@ -86,4 +86,20 @@ final class NetworkEnvironmentTests: XCTestCase {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
         XCTAssertEqual(changes, stopped)
     }
+
+    /// 忘了 stop 就放掉：对象照常释放（回调不持有它），之后主队列上不会有回调碰到它。
+    func testAWatcherReleasedWithoutStopGoesAway() {
+        var changes = 0
+        weak var gone: NetworkWatcher?
+        do {
+            let watcher = NetworkWatcher { changes += 1 }
+            XCTAssertTrue(watcher.start())
+            waitUntil("the first path update", changes, timeout: 5) { $0 >= 1 }
+            gone = watcher
+        }
+        XCTAssertNil(gone)
+        let released = changes
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        XCTAssertEqual(changes, released)
+    }
 }
