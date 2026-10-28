@@ -33,6 +33,11 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
         do { self = try JSONDecoder().decode(Self.self, from: data) } catch { throw ClientError.invalidPairing }
         try validate()
     }
+    /// Pairing information as text: pasted, or the payload of the QR code Kelp shows on the Mac.
+    /// Both carry the same JSON.
+    public init(text: String) throws {
+        try self.init(data: Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+    }
     public func validate() throws {
         let hex = CharacterSet(charactersIn: "0123456789abcdef")
         guard version == 2 else { throw ClientError.incompatibleVersion }

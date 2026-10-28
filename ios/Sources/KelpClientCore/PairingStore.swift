@@ -18,6 +18,12 @@ public struct HostRecord: Codable, Equatable, Identifiable, CustomReflectable {
     }
 }
 
+/// The record to write for a pairing, and the stored records it supersedes.
+public struct PairingUpdate: Equatable {
+    public let record: HostRecord
+    public let replaced: [String]
+}
+
 /// Secret storage keyed by account. The system implementation is the Keychain; tests use memory.
 public protocol SecretItems {
     func read(_ account: String) throws -> Data?
@@ -90,17 +96,27 @@ public struct PairingStore {
         return records.sorted { ($0.addedAt, $0.id) < ($1.addedAt, $1.id) }
     }
 
-    /// Saves a Mac. Pairing again after the Mac restarts sharing produces a new certificate at the
-    /// same address; that replaces the old record and keeps its name.
+    /// Saves a Mac, updating the record it already has instead of adding another.
     @discardableResult public func save(_ pairing: Pairing, name: String? = nil) throws -> HostRecord {
         try pairing.validate()
-        let existing = try load()
-        let replaced = existing.filter { $0.id != pairing.fingerprint && $0.pairing.host == pairing.host && $0.pairing.port == pairing.port }
+        let update = Self.update(for: pairing, name: name, existing: try load())
+        try items.write(pairing.fingerprint, JSONEncoder().encode(update.record))
+        for old in update.replaced { items.delete(old) }
+        return update.record
+    }
+
+    /// A pairing belongs to a stored Mac with the same certificate fingerprint (a new token, or the
+    /// Mac moved to another address) or the same address and port (the Mac reset its pairing and made
+    /// a new certificate). The new record keeps that Mac's name and date unless a name is given.
+    public static func update(for pairing: Pairing, name: String?, existing: [HostRecord], now: Date = Date()) -> PairingUpdate {
         let same = existing.first { $0.id == pairing.fingerprint }
-        let record = HostRecord(pairing: pairing, name: name ?? same?.name ?? replaced.first?.name, addedAt: same?.addedAt ?? replaced.first?.addedAt ?? Date())
-        try items.write(pairing.fingerprint, JSONEncoder().encode(record))
-        for old in replaced { items.delete(old.id) }
-        return record
+        let atAddress = existing.filter {
+            $0.id != pairing.fingerprint && $0.pairing.host.lowercased() == pairing.host.lowercased() && $0.pairing.port == pairing.port
+        }
+        let given = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previous = same ?? atAddress.first
+        let record = HostRecord(pairing: pairing, name: given?.isEmpty == false ? given : previous?.name, addedAt: previous?.addedAt ?? now)
+        return PairingUpdate(record: record, replaced: atAddress.map(\.id))
     }
 
     public func rename(_ fingerprint: String, to name: String) throws {
