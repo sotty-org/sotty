@@ -946,3 +946,58 @@ fn tls_and_hello_share_one_five_second_deadline() {
         }
     });
 }
+
+/// 空闲开销（`docs/design/remote-qr-pairing.md` §6.1）：不共享和监听无连接各量一段，交替跑 3 轮。
+/// 线程数用 `ps -M`，RSS 用 `ps -o rss`，CPU 时间和空闲唤醒用 `top`（不要 sudo）。不在默认测试
+/// 里跑：3 轮约 3.5 分钟。
+/// `cargo test -p kelp-remote --lib idle_listening_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement, about 4 minutes"]
+fn idle_listening_cost() {
+    const WINDOW: u64 = 30;
+    let pid = std::process::id().to_string();
+    let ps = |args: &[&str]| {
+        let out = std::process::Command::new("ps")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let threads = || ps(&["-M", "-p", &pid]).lines().count() - 1;
+    let rss_kib = || {
+        ps(&["-o", "rss=", "-p", &pid])
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // top 隔 WINDOW 秒取两个样本，第二个的 CPU 是这段时间的百分比。
+    let top = || {
+        let out = std::process::Command::new("top")
+            .args(["-l", "2", "-s", &WINDOW.to_string(), "-pid", &pid])
+            .args(["-stats", "pid,cpu,idlew,th"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        // 两个样本都给：IDLEW 是不是累计的，看两行的差。
+        text.lines()
+            .filter(|l| l.trim_start().starts_with(&pid))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let identity = Identity::generate().unwrap();
+    let (tx, _rx) = sync_mpsc::channel();
+    let sink: Arc<dyn Sink> = Arc::new(Echo { events: tx });
+    for round in 1..=3 {
+        std::thread::sleep(Duration::from_secs(5));
+        let (t, r) = (threads(), rss_kib());
+        let line = top();
+        println!("round {round} off:    threads {t}, rss {r} KiB, top [{line}]");
+        let server = listening(&identity, sink.clone());
+        std::thread::sleep(Duration::from_secs(5));
+        let (t, r) = (threads(), rss_kib());
+        let line = top();
+        println!("round {round} listen: threads {t}, rss {r} KiB, top [{line}]");
+        drop(server);
+    }
+}
