@@ -34,9 +34,9 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 
 - **Macs**：粘贴 Mac 导出的配对 JSON 添加；每台 Mac 一条 Keychain 记录（按证书指纹），同一时间只连一台。同一地址和端口重新配对会替换旧证书并保留名字。旧版的单条记录首次启动时迁移。
 - **Tabs**：顶部主机条显示名字、往返延迟和 View Only / Controlling；Take Control 接管整个 Mac 实例。tab 按 Mac 的窗口和侧栏分组，每行有按 Mac 分屏比例画的缩略图（绿框是手机聚焦的 pane）、标题、目录、pane 数和状态。旧 Host 不发 `tabs` 时按 `terminal.tab` 分组，缩略图按等宽列。
-- **tab 内**：一次只 watch 一个 pane，全屏显示；默认取 Mac 上该 tab 的焦点 pane，之后记住手机自己的选择（不改 Mac 的焦点）。点 chip、点小地图里的格子、在终端上左右滑切换；点小地图或下拉头部打开 pane 面板。切回看过的 pane 先显示上次的快照。控制时光标为实心块，只读为空心框。
-- **键盘工具条**：esc、ctrl、alt、tab、方向键、`~`、`|`、`/`、粘贴、收起键盘。ctrl/alt 只作用于下一个键。粘贴键是系统 `PasteButton`（不触发每次的"允许粘贴"提示），只能改颜色和形状，外观尽量贴近其他键。硬件键盘：方向键、Esc、Tab、Home/End/PageUp/PageDown/Delete 带 Shift/Alt/Ctrl 走 key command（按住会重复）；Ctrl/Alt 加字符键走 `pressesBegan`；Cmd 组合、普通输入和输入法组字留给系统。Option 一律当 Alt 发送，依赖 Option 输入特殊字符的键盘布局会受影响。
-- **Settings › Fonts from Your Mac**：Off / Icons Only（Mac 的 symbols 字体挂到 Menlo 的 cascade list）/ Match Mac Font（Mac 的主样式作终端字体，字号不变，格子尺寸变化后重新上报尺寸）。只下载所选模式需要的一个文件；粗体、斜体用描边和斜切合成。字体按 SHA-256 存在 Application Support/Fonts（不进备份），每次只有一个块请求，整体校验 SHA-256，不过就删除。断线保留 `.part`，下次从已有长度续传；取消会删除 `.part`。首次在画面里遇到画不出的图标、Mac 又提供 symbols 字体时，底部提示一次 "Download Icons from Your Mac"。
+- **tab 内**：一次只 watch 一个 pane，全屏显示；默认取 Mac 上该 tab 的焦点 pane，之后记住手机自己的选择（不改 Mac 的焦点）。点 chip、点小地图里的格子、在终端上左右滑切换；点小地图或下拉头部打开 pane 面板。切回看过的 pane 先显示上次的快照。进入 tab 时固定当时显示的 pane，Mac 上焦点再变也不会换掉手机正在输入的 pane。断线后 tab 页保留，显示 Not Connected 和 Reconnect；重连后 tab 已关闭才退回列表。路径只在推断出 Mac 的 home（所有目录里只出现一个 `/Users/<名字>`）时缩写成 `~`，协议本身不传 home。控制时光标为实心块，只读为空心框。
+- **键盘工具条**：esc、ctrl、alt、tab、方向键、`~`、`|`、`/`、粘贴、收起键盘。ctrl/alt 只作用于下一个键。粘贴键是系统 `PasteButton`（不触发每次的"允许粘贴"提示），只能改颜色和形状，外观尽量贴近其他键。硬件键盘：方向键、Esc、Tab、Home/End/PageUp/PageDown/Delete 带 Shift/Alt/Ctrl 走 key command（按住会重复）；Ctrl/Alt 加字符键走 `pressesBegan`；Cmd 组合、普通输入和输入法组字留给系统。Settings › Hardware Keyboard 的 "Use Option as Alt" 默认开（Option 当 Alt 发送）；关掉后 Option 加字符键交给文本系统（死键、德语法语布局的 `@ [ ]`），Ctrl+Option 和 Option+方向键仍带 Alt 发送。默认值待定。
+- **Settings › Fonts from Your Mac**：Off / Icons Only（Mac 的 symbols 字体挂到 Menlo 的 cascade list）/ Match Mac Font（Mac 的主样式作终端字体，字号固定为手机的 13pt，不跟 Mac 的字号；格子尺寸变化后重新上报尺寸）。只下载所选模式需要的一个文件；粗体、斜体用描边和斜切合成。字体按 SHA-256 存在 Application Support/Fonts（不进备份），每次只有一个块请求，整体校验 SHA-256（在后台线程算），不过就删除。断线保留 `.part`，下次从已有长度续传；取消会删除 `.part`；启动时删除超过 7 天、或对应字体已缓存的 `.part`。首次在画面里遇到画不出的图标、Mac 又提供 symbols 字体时，底部提示一次 "Download Icons from Your Mac"。
 
 ## 手动真机验收
 
@@ -57,12 +57,15 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 8. 控制时光标为实心块且字符反色；只读为空心框。powerline 状态行没有问号方块和细缝。
 9. 键盘工具条：键帽一致；ctrl 后按 c 发 Ctrl-C，再按 c 是普通字符；alt+b 在 shell 里按词后退；方向键盘、`~|/`、粘贴（含多行、bracketed paste）、收起键盘。中文输入法组字正常。
 10. 硬件键盘：Ctrl-C、Ctrl-R、Alt-B/F、Shift-Tab、Shift/Alt+方向键、按住方向键重复；Cmd-V 粘贴。
-11. 旋转与键盘显隐后尺寸正确；切后台断开，回前台需显式连接。
+11. 旋转与键盘显隐后尺寸正确；切后台断开，回前台 tab 页显示 Not Connected，点 Reconnect 回到同一个 tab 和 pane。
+12. 点 tab 列表里的缩略图能进入 tab；点 tab 内头部小地图能打开 pane 面板。
+13. 关掉 "Use Option as Alt" 后，德语布局 Option-L 输入 @、死键能组合重音；Ctrl+Option+字母和 Option+方向键仍发到终端。
+14. Mac 上切换该 tab 的焦点 pane，手机正在输入（含中文组字）的 pane 不变。
 
 **字体**
-12. Off 状态下打开有 Nerd 图标的 pane，底部出现一次 "Download Icons from Your Mac"（约 21 MB）；Not Now 后不再出现。
-13. Icons Only：下载进度、取消、删除缓存；下载中断网后 Resume 从断点继续；完成后图标正确、格子尺寸不变。
-14. Match Mac Font：终端字体变为 Mac 字体，Mac 上收到新的尺寸；粗体、斜体可辨认，不下载其他样式。
+15. Off 状态下打开有 Nerd 图标的 pane，底部出现一次 "Download Icons from Your Mac"（约 21 MB）；Not Now 后不再出现。
+16. Icons Only：下载进度、取消、删除缓存；下载中断网后 Resume 从断点继续；完成后图标正确、格子尺寸不变。
+17. Match Mac Font：终端字体变为 Mac 字体，Mac 上收到新的尺寸；粗体、斜体可辨认，不下载其他样式。
 
 ## 实例控制版本升级
 
