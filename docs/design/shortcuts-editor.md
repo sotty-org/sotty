@@ -29,9 +29,9 @@ revision 是本次设置窗口的乐观并发标记，与 Session 内部 revisio
 {"action":"shortcuts_restore_all","request_id":"r3","revision":1}
 ```
 
-解绑是 set 的空数组；移除一条是 set 的剩余数组；恢复默认必须删除配置覆盖。Restore All 在 UI 确认后发出。Save 前不写盘。
+解绑是 set 的空数组；移除一条是 set 的剩余数组；恢复默认必须删除配置覆盖。Restore All 在 UI 确认后发出。开始录制不写盘；录到合法组合后由 Swift 直接发 set（2026-10-28 起不再有 Save 这一步，见文末"原生化修订"）。
 
-result 固定有 request_id、status、message、can_replace；status 为 saved、conflict、invalid、stale、save_failed。conflict 的 message 列出所有被移走组合的命令，并说明最后一个组合被移除的情况。can_replace=true 才显示 Replace；再次发送同一候选与 revision、replace_conflicts=true（新request_id），Rust 只接受曾预览过的相同提案。文件或快照变化时拒绝旧确认，不自动重试。saved 后清理编辑候选；其他结果保留候选。
+result 固定有 request_id、status、message、can_replace；status 为 saved、conflict、invalid、stale、save_failed。conflict 的 message 列出所有被移走组合的命令，并说明最后一个组合被移除的情况。can_replace=true 才显示 Replace；再次发送同一候选与 revision、replace_conflicts=true（新request_id），Rust 只接受曾预览过的相同提案。文件或快照变化时拒绝旧确认，不自动重试。saved 后清理编辑候选；conflict 保留候选直到用户在提示框里选完；invalid、stale、save_failed 丢掉候选、在行下方显示 message，用户再点这一行时按 Rust 当前的 revision 重新开始。
 
 录制通过同一通道交 Rust 归一化，事件：
 
@@ -43,15 +43,19 @@ key 字段与现有 KeyFields / kelp_key_s 相同（action 取 KELP_ACTION_PRESS
 
 ## labels（由 Rust 提供，Swift 不拼产品文案）
 
-shortcuts.labels 提供字符串：intro、search、all、customized、unassigned、add、remove、restore、restore_all、change_title、record_prompt、save、cancel、replace、restore_all_title、restore_all_message、scope_note、terminal_note、open_file、no_results、more、unbind。缺省只为旧fixture解码使用，不作为真实产品文案。
+shortcuts.labels 提供字符串（2026-10-28 起）：show、all、customized、unassigned、change、add、remove_one、unbind、restore、restore_all、record_prompt、record_hint、cancel、replace、conflict_title、restore_all_title、restore_all_confirm、restore_all_message、scope_note、terminal_note、open_file、no_results。`remove_one` 是模板（"Remove {shortcut}"），Swift 把 `{shortcut}` 换成那条组合的 display。labels 是字典，缺的键在 Swift 里是空串，旧 fixture 照样解得开；空串不作为真实产品文案。去掉了不再用的 intro、search、save、more、change_title、remove。
+
+大小写（AGENTS.md）：菜单项、按钮、筛选的选项、"Show" 是 title-style；record_prompt、record_hint、scope_note、terminal_note、restore_all_message、no_results 是句子；conflict_title 是提示框标题，整句，带句号；restore_all_title 是短语，title-style，不带标点。`settings.rs` 的 `labels_are_title_style` 测试按这个分类检查。
 
 scope_note 说明：所有组合在焦点终端生效；其他窗口仅使用菜单主组合。terminal_note 说明：自定义组合会优先于终端程序处理，只能检测Kelp已知冲突。此阶段不声称检测系统保留组合。
 
 ## 搜索与交互
 
-Shortcuts 独立页按 group 分组，支持名称/稳定ID/组合搜索、All / Customized / Unassigned 筛选；行用稳定ID定位。按钮显示组合，更多菜单始终可见，支持新增、移除和恢复。侧栏全局搜索收录快捷键并跳转稳定ID；跳入时清空页内旧筛选，避免隐藏目标。Open Settings File 固定侧栏底部。
+（2026-10-28 起，旧的键帽、"···" 菜单和 Save/Cancel 的描述见"行内编辑修订"一节，留作记录。）
 
-录制候选与有效绑定分开；Save 才提交。Esc、失焦、窗口关闭取消录制，不保存。冲突与保存错误保留候选；恢复操作遇到冲突同样先确认。原生控件支持键盘导航与无障碍标签；测试不显示真实窗口、不注入系统键鼠。
+Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），每个 group 一节，节标题是组名；第一节是 All / Customized / Unassigned 的筛选（menu 样式的 Picker）。页内没有搜索框：侧栏全局搜索按命令名、稳定 ID、组名和组合（display 和 value，例如 "⌘C"、"cmd+c"）命中，跳转稳定 ID；跳入时把筛选换回 All，避免藏住目标。Open Settings File 固定侧栏底部。
+
+每行左边是命令名，右边用次要颜色的文字列出组合（"⌘=, ⌘+, ⇧⌘="），没有组合时显示 unassigned。点整行，或者行有键盘焦点时按 Space / Return，就在右边换成录制框：有组合时换掉主组合，没有时新增。录到合法组合直接发 shortcuts_set。录到和原来一样的组合不发；换主组合时录到的是本来就有的另一条，那一条挪到主位置，不出现两条一样的。Esc、失焦（Tab 走开、点别处）、切页、关窗取消录制，不写盘。conflict 弹挂在设置窗口上的提示框；其他错误显示在行下方。增删和恢复在行的右键菜单里，同一份也挂在 VoiceOver 的操作里。测试不显示真实窗口、不注入系统键鼠。
 
 ## 持久化接口（内部）
 
@@ -115,3 +119,42 @@ Shortcuts 独立页按 group 分组，支持名称/稳定ID/组合搜索、All /
 保留的复测入口为 `bash /tmp/kelp-settings-switch/trusted/run.sh`：一次获取全锁，分别固定 baseline/final 源树，每次换树 touch 全源并预构建；再等低负载稳定 60 秒，启动三个独立测试进程。测量通过实际目标页 NSView 布局回调确认完成，使用真实 Runtime 的完整设置数据，只反映隐藏窗口主线程布局，不等同于屏幕呈现延迟。后续结论只能使用可信重测的新日志。
 
 2026-10-27 用户另提出跨平台 UI 选型问题。本轮没有改变平台分层或迁移 Settings 渲染技术；共享 UI 底座仍是后续需要单独决策与验证的工作。
+
+## 原生化修订（2026-10-28，dev/settings-native）
+
+用户定：Settings 整体走 macOS 系统设置的样子，Shortcuts 页改成系统设置式的列表。本轮只改 Swift 的呈现和交互、加 Rust 的 labels；保存事务、冲突判定和 C ABI 没改。窗口骨架的改动见 `settings-window.md` §4.2。
+
+### 交互
+
+- **录完即存**（有意改的交互）：以前录到组合先放进候选，按 Save 才发 set；现在录到合法组合就发 set。为什么：系统设置的快捷键录制框也是录完即生效，两步提交多一次点击；真正有后果的情况（抢走别的命令的组合）仍由冲突提示框拦一次。
+- **冲突用提示框**：conflict 时在设置窗口上挂 NSAlert（sheet）。标题是 conflict_title，正文是 Rust 给的 message，按钮 Replace（只有 can_replace=true 时有，默认按钮，标成破坏性操作）和 Cancel（接 Esc）。Replace 用同一份候选和 revision、replace_conflicts=true、新的 request_id 再发；Cancel 丢掉候选，不写盘。窗口没显示、或者上面已经挂着别的 sheet 时不弹，当作 Cancel。
+- **其他错误放在行下方**：invalid（录到的键不能用）、stale、save_failed 用红色 caption 显示在那一行下面，Restore All 的错误显示在那个按钮上面。不用提示框的理由：这几种不需要用户做选择；录制时按错键会连续出 invalid，每次弹框打断太重，红字留在原处、录制框还在，可以直接再按。stale、save_failed 不自动重试，用户再点这一行就是重新开始。
+- **筛选放在表单第一节**，不放工具栏。理由：每页在自己的 NSHostingView 里（页缓存，`SettingsPageContainer`），页里写的 `.toolbar` 到不了窗口的工具栏；要放工具栏就得由根视图按当前页切换工具栏项，还得处理缓存页。表单里的 menu Picker 和系统设置里各页的下拉是同一类控件。
+- **右键菜单**：Change Shortcut（有组合时）、Add Shortcut、每条组合一项 "Remove ⌘T"、Remove All Shortcuts（两条及以上时；只有一条时就是 "Remove ⌘T"）、Restore Default（customized 时）。不能编辑时没有菜单。
+- **键盘和 VoiceOver**：行是一个 plain 样式的按钮，打开"键盘导航"后 Tab 能走到，Space 按下，Return 由 `onKeyPress` 接住；VoiceOver 读命令名（label）和当前组合（value），提示是 record_hint，右键菜单的各项在 VoiceOver 的操作（VO-⌘-空格）里。没有给不开 VoiceOver 的键盘用户单独做弹出菜单的键。录制框的 VoiceOver 名字是命令名，值是 record_prompt。
+- **录制框**：自绘的 NSView，一直画强调色的环（系统焦点环的颜色 `keyboardFocusIndicatorColor`），里面是文本框底色和次要颜色的 record_prompt。失去 first responder 时异步通知模型，模型只取消这个录制框所属的那次录制（按候选 id 比较），免得点另一行时把新开始的录制取消掉。⌘ 组合在 `performKeyEquivalent` 里拦下；不在窗口里（页面被切走）的录制框不拦。"焦点许可只消费一次"保留。
+- **Restore All Defaults…** 在最后一节的 footer 右下角，确认用提示框（restore_all_title、restore_all_message、Restore All Defaults 标成破坏性操作、Cancel）。
+- **editable=false**：第一节显示 problem（红字），行和 Restore All 灰掉，没有右键菜单；侧栏底部的 Open Settings File 照旧可用。
+
+### 行是不是按需建的
+
+【实测，2026-10-28，debug 构建，没拿共享锁，机器负载约 6，只跑了 1 次进程、每种 4 轮，**待验证**】隐藏窗口 590×580 里放 56 条命令：分组的 `Form` 第一次排版就建了全部 56 行（每行的 onAppear 都触发了）；同样的行放进 `List { Section }` 只建了 20 行。首次排版用时 Form 227 / 65 / 54 / 52 ms，List 80 / 40 / 39 / 38 ms（第一轮含 SwiftUI 冷启动）。所以"grouped Form 底下是列表、本身按需建行"在 macOS 上**不成立**。页缓存还在，只有第一次进 Shortcuts 页付这份代价。是否改用 List（按需建行，但外观不是系统设置那种分组卡片）待定，见汇报。测量用的临时测试没有提交。
+
+### 验证
+
+- Swift：SettingsUITests、SettingsShortcutsTests、SettingsTests、SettingsPageCacheTests、SettingsSwitchTests（无环境变量时跳过）、InlineFieldTests、MenuBarTests。新流程的测试：录制后直接发 set 并带开始编辑时的 revision、新增和重复组合、冲突提示框的按钮和 Replace 重发、Cancel 和窗口没显示时不写、invalid 留住录制框、stale/save_failed 不重试、右键菜单各项背后的方法、Restore All 的确认、Esc 和失焦取消（只取消自己那次）、切页后缓存页不复活候选、不在窗口里的录制框不拦 ⌘ 组合、前进后退的历史。`SettingsTests.testRecordedShortcutSavesAndConflictAsksThroughTheAlert` 经真的 Rust 走一遍：⌘D 和 Split Right 冲突，窗口没显示时当作取消、Cancel 不写、Replace 写进 config.toml，录制中关窗口不写。
+- 右键菜单、提示框本身是 SwiftUI / AppKit 画的，进程内点不到，只测了背后的方法和提示框的按钮。
+- 截图：`SettingsShortcutsTests.testWindowStatesLayOutInAHiddenWindow` 设了 `TEST_RUNNER_KELP_SETTINGS_PREVIEW_DIR` 时把整窗浅色、深色各导出一套。侧栏的行在透到窗口后面的材质上，不显示的窗口里画不出来（深色时搜索框也画成一块白），所以图标另外排一列导出；侧栏真实的样子要手动看。
+
+### 手动验收（真窗口，交给用户）
+
+1. 工具栏：标题是当前页名，Window 菜单里的窗口名跟着变；点侧栏 General → Appearance → Shortcuts，后退两次回到 General，前进回到 Appearance；第一页时后退是灰的，新点一页后前进变灰；侧栏搜索点结果也算一次访问。工具栏上没有收起侧栏的按钮。
+2. 侧栏图标：彩色圆角方块里的白色符号，浅色、深色各看一次，选中行时图标不变色。
+3. 内容里不再有大标题（General、Appearance、Controls、Shortcuts、Import 五页）。
+4. Shortcuts 录制：点 New Tab 一行，右边出现带强调色环的录制框；按 ⌘D 以外的未占用组合（比如 ⌃⌥⌘T）立即生效，菜单里的 New Tab 跟着变；录制时按 ⌘W、⌘Q、⌘, 不关窗、不退出、不开设置，录进去的是这个组合。
+5. 冲突：给 New Tab 录 ⌘D，弹出挂在设置窗口上的提示框，正文写明 Split Right 会失去 ⌘D；Cancel 后 config.toml 不变；再录一次点 Replace，New Tab 变成 ⌘D、Split Right 没有它。
+6. 取消：录制时按 Esc、按 Tab、点别的行、切到别的页、⌘W 关窗，都不写盘，回来看组合没变。
+7. 右键菜单：有两个组合的行（Increase Font Size）菜单里有 Change Shortcut、Add Shortcut、每条一项 "Remove ⌘="、Remove All Shortcuts；改过的行有 Restore Default；Restore All Defaults… 弹确认框。
+8. VoiceOver：行读出命令名和组合（例如 "Increase Font Size, ⌘=, ⌘+, ⇧⌘="），VO-⌘-空格能看到和右键菜单一样的操作；录制框读出命令名和提示。打开"键盘导航"后 Tab 能走到行，Space、Return 开始录制。
+9. 中文输入法：切到拼音，在录制框里按普通字母键看会不会出候选窗、会不会录进组字中的键；按 ⌘ 组合是否正常录制。【推断】录制框不是文本输入客户端，输入法不应介入，但没验证。
+10. 配置有语法错误时：第一节有红字，行和 Restore All 灰掉、没有右键菜单，侧栏 Open Settings File 可用。
