@@ -280,7 +280,8 @@ Rust 侧：`kelp_effect_s` 的 union 不加成员（两个新效果都用 `strin
 
 ## 11. IPC 和 CLI
 
-- `remote.share` 的格式不变（Start{bind, host}、Stop）。行为变：Start 用同一份持久身份（没有就生成），network 记成 custom，不参与自动恢复；回复等身份读完、监听成功以后才发。CLI 的 3 秒超时可能撞上钥匙串授权框：现有逻辑在回复发不出去时停掉共享【代码 direct_share】，安全上没问题，CLI 报 "Kelp did not respond…"，用户点完授权再跑一次即可。
+- `remote.share` 的格式不变（Start{bind, host}、Stop）。行为变：Start 用同一份持久身份（没有就生成），network 记成 custom，不参与自动恢复；回复等身份读完、监听成功以后才发。CLI 的 3 秒超时可能撞上钥匙串授权框：回复发不出去时停掉共享【代码 share_apply；测试 `a_command_line_share_stops_when_its_reply_cannot_be_sent`】，安全上没问题，CLI 报 "Kelp did not respond…"，用户点完授权再跑一次即可。
+- CLI 导出的配对文件一直有效到 Reset Pairing（持久身份）。wire 文档"本地试用"提醒导入手机以后删掉它，`kelp remote start` 写完文件也打一行：`The pairing stays valid until you reset it in Kelp, so delete this file after importing it on your iPhone.`
 - 面板在共享时 CLI start 照旧报 "remote sharing is already running"；CLI stop 和面板 Stop 一样。
 - wire 文档"本地试用"里"下次启动生成新的证书和token，需要重新导入"的说法实现时改掉。
 - 不加 `kelp remote reset`：Reset 在面板里。需要的话以后再加 RemoteShare::Reset。

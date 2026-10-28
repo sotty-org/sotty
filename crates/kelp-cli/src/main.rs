@@ -252,6 +252,10 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `kelp remote start` 写完配对文件以后的提醒。
+const PAIRING_FILE_REMINDER: &str = "The pairing stays valid until you reset it in Kelp, \
+so delete this file after importing it on your iPhone.";
+
 fn remote_share(rest: &[&str]) -> Result<(), String> {
     let (socket, auth) = pane()?;
     let (command, output) = match rest {
@@ -319,6 +323,8 @@ fn remote_share(rest: &[&str]) -> Result<(), String> {
             "sharing enabled; pairing saved to {}",
             output.unwrap().display()
         );
+        // 配对一直有效到 Reset Pairing：文件留着就是一份长期凭据。
+        println!("{PAIRING_FILE_REMINDER}");
     } else {
         println!("sharing stopped");
     }

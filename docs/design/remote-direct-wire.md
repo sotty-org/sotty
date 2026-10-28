@@ -57,7 +57,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 
 `--host`填写手机可访问的Mac地址。自建Tailscale可填Mac的Tailscale IP或MagicDNS名，并把`--bind`限制到对应本机地址。这里直接使用系统网络，不内嵌VPN，不创建云服务。
 
-配对文件包含访问凭据。通过用户选择的文件传递方式交给手机，在Kelp iOS的配对页面粘贴其JSON内容；不要放进代码仓库或公开链接。停止共享执行`kelp remote stop`。命令行和面板用同一份持久身份：再次开始共享证书和token不变，手机不用重新导入；要换新的，在面板里点Reset Pairing。命令行开的共享不记，下次启动不自动恢复；面板正在共享时`kelp remote start`报错。也可以直接用面板（菜单Kelp > Share to iPhone…）扫码配对，见`remote-qr-pairing.md`。iOS开发、签名和运行见独立`kelp-ios`仓库README。
+配对文件包含访问凭据。通过用户选择的文件传递方式交给手机，在Kelp iOS的配对页面粘贴其JSON内容；不要放进代码仓库或公开链接。**导入手机以后删掉这个文件**：配对一直有效到在面板里点Reset Pairing，文件留着就是一份长期凭据（`kelp remote start`写完文件也会打一行这样的提醒）。停止共享执行`kelp remote stop`。命令行和面板用同一份持久身份：再次开始共享证书和token不变，手机不用重新导入；要换新的，在面板里点Reset Pairing。命令行开的共享不记，下次启动不自动恢复；面板正在共享时`kelp remote start`报错。也可以直接用面板（菜单Kelp > Share to iPhone…）扫码配对，见`remote-qr-pairing.md`。iOS开发、签名和运行见独立`kelp-ios`仓库README。
 
 ## 真机验收（自动验证不能代替）
 
