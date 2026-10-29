@@ -20,7 +20,7 @@ final class SettingsTextEditor: NSObject, NSTextViewDelegate {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
-        textView.font = .systemFont(ofSize:13)
+        textView.font = .systemFont(ofSize:12)
         textView.delegate = self
     }
     func begin(id: String, text: String, selectAll: Bool) {
@@ -41,26 +41,14 @@ final class SettingsTextEditor: NSObject, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) { if !updating { changed() } }
     func textViewDidChangeSelection(_ notification: Notification) { if !updating { changed() } }
 
-    private func index(at x: CGFloat) -> Int {
+    func select(index: Int, extend: Bool) {
         let text = textView.string as NSString
-        let font = textView.font ?? .systemFont(ofSize:13)
-        var index = 0, previous: CGFloat = 0
-        while index < text.length {
-            let next = NSMaxRange(text.rangeOfComposedCharacterSequence(at:index))
-            let width = (text.substring(to:next) as NSString).size(withAttributes:[.font:font]).width
-            if x - 8 < (previous + width) / 2 { return index }
-            previous = width; index = next
-        }
-        return text.length
+        let index = max(0,min(index,text.length))
+        let boundary = index < text.length ? text.rangeOfComposedCharacterSequence(at:index).location : index
+        if !extend { anchor = boundary }
+        textView.setSelectedRange(NSRange(location:min(anchor,boundary),length:abs(anchor-boundary)))
     }
-    func placeCaret(at x: CGFloat) {
-        anchor = index(at:x)
-        textView.setSelectedRange(NSRange(location:anchor,length:0))
-    }
-    func selectTo(_ x: CGFloat) {
-        let end = index(at:x)
-        textView.setSelectedRange(NSRange(location:min(anchor,end),length:abs(anchor-end)))
-    }
+
 }
 
 extension DrawnSettingsView: NSTextInputClient {

@@ -11,6 +11,7 @@
 新增输入：
 
 - `{type:"edit_changed",id,text,selection:[location,length],marked:[location,length]}`：UTF-16 索引，实时搜索或表单草稿；无 marked 时 `[0,0]`。
+- `{type:"edit_pointer",id,x,extend}`：x 是编辑框内局部 pt；Rust 按实际文字度量和水平滚动量计算 UTF-16 索引，返回 `host:"text_index",id,index,extend`，Swift 归整到组合字符边界并更新系统选区。
 - `{type:"edit_commit",id,text}`：完成编辑；number 解析与范围校验在 Rust；失焦与 Return 均提交。
 - `{type:"edit_cancel",id}`：放弃草稿。
 - `{type:"navigate",page}`：程序化导航/回归测试；用户导航由 Rust 点击生成。

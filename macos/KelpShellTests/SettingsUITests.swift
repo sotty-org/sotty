@@ -1,13 +1,6 @@
-// 设置窗口的界面（SettingsModel、SettingsState、SettingsPages、SettingsImportPage）：Swift 解码出来的
-// 状态和 Rust 给的一致、每页都排得出来、控件背后的方法发出的事件、搜索和跳到结果、按规则灰掉的行、
-// 解不开的 JSON。原来由 kelp-settings-ui 的 tests/macos_settings.rs 覆盖（它编的是同一份
-// Settings*.swift），那个 crate 随 winit 前端删掉，搬到这里。
-//
-// 状态用 kelp-appcore 生成的 fixture（crates/kelp-appcore/tests/fixtures/*.json，`settings::fixture`
-// 和 `settings::import::fixture` 两个测试和仓库里的逐字比较，改了字段用 KELP_UPDATE_FIXTURES=1 重新
-// 生成），从源码树里读。不链接 Rust：和 Rust 的
-// 接线由 SettingsTests 覆盖。窗口只建不显示。SwiftUI 的控件是自己画的，窗口不显示时辅助功能树也是
-// 空的，进程内按不到，所以直接调控件背后的方法；控件本身留给手动验证。
+// 设置数据契约、配置动作和正式自绘窗口的隐藏布局测试。
+// fixture 由 kelp-appcore 生成；导航/布局验证走 Rust 自绘接口，旧模型辅助方法仍独立验证。
+// 测试只建隐藏窗口，绝不显示窗口或注入系统输入。
 
 import AppKit
 import SwiftUI
@@ -191,31 +184,31 @@ final class SettingsUITests: XCTestCase {
 
     // MARK: 排版
 
-    /// 每一页都排一次，最后回到 General。SwiftUI 在下一轮 run loop 才按新的 page 重画，所以先转一下
-    /// 再排。排出来的内容不小于窗口的最小尺寸。
+    /// 正式窗口由 Rust 导航；在隐藏窗口中检查实际根视图与每页 AX 标题。
     func layOutEveryPage(file: StaticString = #filePath, line: UInt = #line) {
+        guard let view = window.contentView as? DrawnSettingsView else {
+            return XCTFail("missing drawn settings root",file:file,line:line)
+        }
+        view.updateFromModel()
         for page in ["general", "appearance", "controls", "shortcuts", "import", "general"] {
-            model.page = page
-            _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
-            let view = window.contentView!
+            view.input(["type":"navigate", "page":page])
             view.layoutSubtreeIfNeeded()
-            let size = view.fittingSize
-            XCTAssertEqual(model.page, page, file: file, line: line)
-            XCTAssertTrue(size.width >= 700 && size.height >= 480, "\(page): \(size)", file: file, line: line)
+            let size = view.bounds.size
+            XCTAssertTrue(size.width >= 700 && size.height >= 480, "\(page): \(size)", file:file,line:line)
+            let nodes = view.accessibilityChildren() as? [SettingsAccessibilityElement] ?? []
+            let expected = model.state.pages.first { $0.id == page }?.title ?? "Settings"
+            XCTAssertEqual(nodes.first { $0.id == "page-title" }?.accessibilityLabel(),expected,file:file,line:line)
+            XCTAssertEqual(view.renderedFrames,0,file:file,line:line)
         }
     }
 
-    /// 打开时：状态和 Rust 给的一样，在 General 页；全是默认值时背景不透明，模糊灰掉；每页排得出来；
-    /// 窗口最小 700 宽（frame(minWidth:)）。最小尺寸 fittingSize 量不出来（内容本来就比它大），按最小的
-    /// 建议尺寸问 hosting controller。【实测】最小高度是 512，比 minHeight 的 480 大，是内容撑的，
-    /// 只断言不小于 480。
     func testFirstOpen() throws {
-        let hosting = try XCTUnwrap(window.contentViewController as? NSHostingController<SettingsView>)
-        let smallest = hosting.sizeThatFits(in: CGSize(width: 1, height: 1))
-        XCTAssertEqual(smallest.width, 700)
-        XCTAssertGreaterThanOrEqual(smallest.height, 480)
+        let view = try XCTUnwrap(window.contentView as? DrawnSettingsView)
+        XCTAssertEqual(window.minSize,NSSize(width:700,height:480))
+        XCTAssertNil(window.toolbar)
+        let nodes = try XCTUnwrap(view.accessibilityChildren() as? [SettingsAccessibilityElement])
+        XCTAssertEqual(nodes.first { $0.id == "nav/general" }?.accessibilityValue() as? Bool,true)
         assertSwiftSees(before)
-        XCTAssertEqual(model.page, "general")
         XCTAssertTrue(disabled.contains("appearance/Window/Blur Background"), "\(disabled)")
         layOutEveryPage()
     }
@@ -275,23 +268,15 @@ final class SettingsUITests: XCTestCase {
 
     // MARK: 侧栏
 
-    /// 第一次打开：窗口是建议的 780×580，侧栏是列宽的建议值（不小于 170），不是分栏默认的约 144pt；
-    /// 搜索框的占位符来自 Rust。
+    /// 第一次打开使用独立窗口建议尺寸，侧栏沿用终端 220 pt 设计原语。
     func testSidebarStartsAtItsIdealWidth() throws {
-        let content = try XCTUnwrap(window.contentView)
-        for _ in 0..<10 {
-            _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
-            content.layoutSubtreeIfNeeded()
-        }
-        XCTAssertEqual(content.frame.size, NSSize(width: 780, height: 580))
-        func splitViews(_ view: NSView) -> [NSSplitView] {
-            if let split = view as? NSSplitView { return [split] }
-            return view.subviews.flatMap(splitViews)
-        }
-        let split = try XCTUnwrap(splitViews(try XCTUnwrap(content.superview)).first)
-        let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
-        XCTAssertGreaterThanOrEqual(sidebar.frame.width, 170, "\(split.arrangedSubviews.map(\.frame))")
-        XCTAssertEqual(model.state.labels.search, "Search")
+        let content = try XCTUnwrap(window.contentView as? DrawnSettingsView)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(content.bounds.size,NSSize(width:960,height:640))
+        let nodes = try XCTUnwrap(content.accessibilityChildren() as? [SettingsAccessibilityElement])
+        let nav = try XCTUnwrap(nodes.first { $0.id == "nav/general" })
+        XCTAssertEqual(nav.rect.width + 12,220)
+        XCTAssertEqual(nodes.first { $0.id == "search" }?.accessibilityLabel(),"Search Settings")
         // 只在 Group Tabs 子菜单里看得懂的标题，在列表和搜索结果里写全了。
         model.query = "group tabs"
         XCTAssertEqual(

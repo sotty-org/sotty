@@ -237,6 +237,9 @@ final class DrawnSettingsView: NSView {
             editor.begin(id: id, text: text, selectAll: action["select_all"] as? Bool ?? true)
             if let rect = action["rect"] as? [Double], rect.count == 4 { editor.rect = NSRect(x:rect[0],y:rect[1],width:rect[2],height:rect[3]) }
             editingChanged()
+        case "text_index":
+            guard action["id"] as? String == editor.id, let index = action["index"] as? Int else { return }
+            editor.select(index:index,extend:action["extend"] as? Bool ?? false)
         case "focus_previous": window?.selectPreviousKeyView(self)
         case "focus_next": window?.selectNextKeyView(self)
         case "drag_window":
@@ -276,7 +279,7 @@ final class DrawnSettingsView: NSView {
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if let id = editor.id, editor.rect.contains(point) {
-            editor.placeCaret(at: point.x - editor.rect.minX)
+            input(["type":"edit_pointer", "id":id, "x":point.x - editor.rect.minX,"extend":false])
             input(["type":"focus_item", "id":id]); return
         }
         finishEditing(commit: true)
@@ -287,8 +290,9 @@ final class DrawnSettingsView: NSView {
     override func mouseUp(with event: NSEvent) { pointer("up", event) }
     override func mouseMoved(with event: NSEvent) { pointer("move", event) }
     override func mouseDragged(with event: NSEvent) {
-        if editor.id != nil {
-            editor.selectTo(convert(event.locationInWindow, from:nil).x - editor.rect.minX)
+        if let id = editor.id {
+            input(["type":"edit_pointer", "id":id,
+                   "x":convert(event.locationInWindow, from:nil).x - editor.rect.minX,"extend":true])
         } else { pointer("move", event) }
     }
     override func mouseExited(with event: NSEvent) { input(["type": "move", "x": -1, "y": -1]) }
@@ -447,7 +451,7 @@ final class SettingsAccessibilityElement: NSAccessibilityElement {
         switch row["role"] as? String {
         case "switch": role = .checkBox
         case "popup": role = .popUpButton
-        case "option": role = .radioButton
+        case "option", "tab": role = .radioButton
         case "text": role = .staticText
         case "textbox": role = .textField
         default: role = .button
