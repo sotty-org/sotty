@@ -89,6 +89,8 @@ struct WindowState: Codable, Equatable {
     var pages: [Page] = []
     var `import` = ImportState()
     var labels = Labels()
+    /// 当前终端主题推导出的窗口配色；Rust 自绘用，Swift 只负责原样保留。
+    var chrome: JSONValue?
 
     /// 解不开时（两边的形状对不上，是 bug）窗口是空的，原因写进系统日志。
     static func decode(_ json: String) -> WindowState {

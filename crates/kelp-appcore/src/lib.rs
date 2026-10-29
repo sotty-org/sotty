@@ -56,6 +56,8 @@ pub mod sanitize;
 pub mod scrollbar;
 pub mod session;
 pub mod settings;
+#[cfg(target_os = "macos")]
+pub mod settings_ui;
 pub mod setup;
 pub mod shell_integration;
 pub mod shortcuts;

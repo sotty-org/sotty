@@ -11,6 +11,10 @@ mod host;
 mod ime;
 pub mod keys;
 mod menu;
+#[cfg(target_os = "macos")]
+mod settings_page;
+#[cfg(target_os = "macos")]
+pub use settings_page::*;
 pub mod strings;
 
 use std::ffi::{CStr, c_char, c_void};
@@ -1912,6 +1916,12 @@ mod tests {
             kelp_config_open: fn(*mut App) -> KelpString;
             kelp_config_event: fn(*mut App, *const c_char) -> KelpString;
             kelp_config_close: fn(*mut App) -> ();
+            kelp_settings_page_new: fn(*mut c_void) -> *mut crate::DrawnSettingsPage;
+            kelp_settings_page_free: fn(*mut crate::DrawnSettingsPage) -> ();
+            kelp_settings_page_update: fn(*mut crate::DrawnSettingsPage, *const c_char) -> ();
+            kelp_settings_page_frame: fn(*mut crate::DrawnSettingsPage, f64, f64, f64, bool, bool) -> u8;
+            kelp_settings_page_input: fn(*mut crate::DrawnSettingsPage, *const c_char) -> KelpString;
+            kelp_settings_page_accessibility: fn(*mut crate::DrawnSettingsPage) -> KelpString;
             kelp_remote_open: fn(*mut App) -> KelpString;
             kelp_remote_event: fn(*mut App, *const c_char) -> KelpString;
             kelp_remote_close: fn(*mut App) -> ();

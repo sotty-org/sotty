@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 30;
+pub const ABI_VERSION: u32 = 31;
 
 /// `kelp_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -557,6 +557,7 @@ pub(crate) mod tests {
         *const KelpKey => "const kelp_key_s *",
         *mut crate::App => "kelp_app_t",
         *mut crate::Window => "kelp_window_t",
+        *mut crate::DrawnSettingsPage => "kelp_settings_page_t",
     }
 
     /// `R (*)(A, B)`；没有参数时是 `(void)`。

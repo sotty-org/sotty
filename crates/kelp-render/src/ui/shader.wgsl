@@ -56,6 +56,13 @@ const FOLDER: u32 = 17u;
 const SPEAKER: u32 = 18u;
 const RESTART: u32 = 19u;
 const PHONE: u32 = 20u;
+const GEAR: u32 = 21u;
+const PALETTE: u32 = 22u;
+const MOUSE: u32 = 23u;
+const KEYBOARD: u32 = 24u;
+const IMPORT_ICON: u32 = 25u;
+const SEARCH: u32 = 26u;
+const CHEVRON_UP: u32 = 27u;
 const TAU: f32 = 6.2831853;
 // spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
 const SPOKES: f32 = 8.0;
@@ -298,6 +305,69 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let a = radians(46.0);
         let wave = sd_arc(u, mouth, 3.3, vec2<f32>(cos(a), -sin(a)), vec2<f32>(cos(a), sin(a)));
         return premul(in.color, cov(min(sd_speaker_body(u), wave) * g - sw * 0.5));
+    }
+    if (kind == GEAR) {
+        // 圆环加八根短齿
+        var d = abs(length(q) - m * 0.5) - sw * 0.5;
+        for (var i = 0; i < 8; i++) {
+            let a = f32(i) * TAU / 8.0 + 0.2;
+            let dir = vec2<f32>(cos(a), sin(a));
+            d = min(d, sd_segment(q, dir * m * 0.56, dir * m * 0.86) - sw * 0.5);
+        }
+        return premul(in.color, cov(d));
+    }
+    if (kind == PALETTE) {
+        // 圆环里三个色点
+        var d = abs(length(q) - m * 0.64) - sw * 0.5;
+        for (var i = 0; i < 3; i++) {
+            let a = f32(i) * TAU / 3.0 - TAU * 0.25;
+            let dot = vec2<f32>(cos(a), sin(a)) * m * 0.28;
+            d = min(d, length(q - dot) - sw * 0.55);
+        }
+        return premul(in.color, cov(d));
+    }
+    if (kind == MOUSE) {
+        let body = abs(sd_round_box(q, vec2<f32>(m * 0.55, m * 0.8), m * 0.52)) - sw * 0.5;
+        let split = sd_segment(q, vec2<f32>(0.0, -m * 0.72), vec2<f32>(0.0, -m * 0.08)) - sw * 0.5;
+        return premul(in.color, cov(min(body, split)));
+    }
+    if (kind == KEYBOARD) {
+        let body = abs(sd_round_box(q, vec2<f32>(m * 0.84, m * 0.56), m * 0.22)) - sw * 0.5;
+        var keys = 1e6;
+        for (var row = 0; row < 2; row++) {
+            for (var col = 0; col < 4; col++) {
+                let key = vec2<f32>(-m * 0.51 + f32(col) * m * 0.34, -m * 0.22 + f32(row) * m * 0.36);
+                keys = min(keys, length(q - key) - sw * 0.42);
+            }
+        }
+        let space = sd_segment(q, vec2<f32>(-m * 0.3, m * 0.33), vec2<f32>(m * 0.3, m * 0.33)) - sw * 0.42;
+        return premul(in.color, cov(min(body, min(keys, space))));
+    }
+    if (kind == IMPORT_ICON) {
+        // 托盘（左、右、底三段）加一支向下的箭头
+        var d = min(
+            sd_segment(q, vec2<f32>(m * 0.78, 0.0), vec2<f32>(m * 0.78, m * 0.82)),
+            sd_segment(q, vec2<f32>(-m * 0.78, m * 0.82), vec2<f32>(m * 0.78, m * 0.82)),
+        );
+        d = min(d, sd_segment(q, vec2<f32>(-m * 0.78, 0.0), vec2<f32>(-m * 0.78, m * 0.82)));
+        d = min(d, sd_segment(q, vec2<f32>(0.0, -m * 0.9), vec2<f32>(0.0, m * 0.3)));
+        d = min(d, min(
+            sd_segment(q, vec2<f32>(-m * 0.34, -m * 0.02), vec2<f32>(0.0, m * 0.3)),
+            sd_segment(q, vec2<f32>(m * 0.34, -m * 0.02), vec2<f32>(0.0, m * 0.3)),
+        ));
+        return premul(in.color, cov(d - sw * 0.5));
+    }
+    if (kind == SEARCH) {
+        let ring = length(q - vec2<f32>(-m * 0.16, -m * 0.16)) - m * 0.52;
+        let handle = sd_segment(q, vec2<f32>(m * 0.26, m * 0.26), vec2<f32>(m * 0.82, m * 0.82));
+        return premul(in.color, cov(min(abs(ring), handle) - sw * 0.5));
+    }
+    if (kind == CHEVRON_UP) {
+        let k = m * 0.7;
+        let a = vec2<f32>(-k, k * 0.4);
+        let b = vec2<f32>(0.0, -k * 0.4);
+        let c = vec2<f32>(k, k * 0.4);
+        return premul(in.color, cov(min(sd_segment(q, a, b), sd_segment(q, b, c)) - sw * 0.5));
     }
     let k = m * 0.7;
     var d: f32 = 1e6;

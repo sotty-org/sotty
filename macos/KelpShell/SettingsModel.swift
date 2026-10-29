@@ -1,12 +1,5 @@
-// 设置窗口（docs/design/settings-window.md、docs/research/settings-pages.md）的模型和窗口。和 Rust
-// 通信（kelp_config_*）的是入口 SettingsWindowController.swift；这个文件和 SettingsState、
-// SettingsPages、SettingsImportPage 只管界面，不 import CKelp，单元测试（SettingsUITests）不用链接
-// Rust。
-//
-// 这里只负责画：显示什么由 Rust 决定（kelp-appcore 的 settings 模块），整窗的状态编成 JSON 交过来
-// （update(json:)）；改设置、按按钮之类的操作编成 JSON 事件交给入口给的 send，Rust 处理完再给新的
-// 状态。给用户看的文案都在 Rust 一侧写好，这里不拼字符串。只有侧栏选了哪一页、搜索框里的字是
-// Swift 自己的状态。
+// 设置窗口的配置与平台动作适配。Rust 提供整窗状态并执行校验/持久化；
+// 正式窗口导航、搜索与布局归 settings_ui。这里保留原生页面的模型辅助方法及快捷键录制会话。
 
 import AppKit
 import SwiftUI
@@ -27,6 +20,8 @@ func rowID(_ page: Page, _ section: PageSection, _ item: Item) -> String {
 
 final class SettingsModel: ObservableObject {
     @Published var state = WindowState()
+    /// 原样交给 Rust 自绘内容区，避免两端重编码设置模型。
+    private(set) var sourceJSON = "{}"
     /// 侧栏选中的页。换页（点侧栏、点搜索结果）记进访问历史，工具栏的后退、前进按它走。
     @Published var page: String? = "general" {
         didSet { visited() }
@@ -72,6 +67,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func update(json: String) {
+        sourceJSON = json
         let next = WindowState.decode(json)
         if next != state {
             state = next
@@ -196,22 +192,25 @@ final class SettingsModel: ObservableObject {
 /// 自己加，SettingsModel 不是 Sendable，不能被通知的闭包捕获。
 @MainActor
 func makeSettingsWindow(model: SettingsModel) -> NSWindow {
-    let holder = WeakWindow()
-    let controller = NSHostingController(rootView: SettingsView(model: model, window: { holder.window }))
-    // 页名（navigationTitle）和后退、前进按钮（toolbar）交给窗口的标题和工具栏。
-    controller.sceneBridgingOptions = [.title, .toolbars]
-    let window = NSWindow(contentViewController: controller)
-    holder.window = window
-    // SwiftUI 换成当前页的名字；这是还没排版时的标题。
+    let view = DrawnSettingsView(frame: NSRect(x:0, y:0, width:960, height:640))
+    let window = DrawnSettingsWindow(contentRect:view.frame,
+        styleMask:[.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+        backing:.buffered, defer:false)
+    window.contentView = view
     window.title = "Settings"
-    // 统一的工具栏：侧栏一直通到窗口顶上，红绿灯落在侧栏里，页名和后退、前进按钮在内容上面的工具栏里。
-    window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
-    window.toolbarStyle = .unified
-    window.titleVisibility = .visible
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
     window.isReleasedWhenClosed = false
-    // 按内容建出来的窗口是最小尺寸（700×512）；第一次打开用建议的尺寸，以后由 autosave 记住的为准。
-    window.setContentSize(NSSize(width: 780, height: 580))
+    window.minSize = NSSize(width:700, height:480)
     window.center()
+    view.connect(model:model)
+    view.onFailure = { [weak model] in
+        model?.presentAlert(SettingsAlert(title:"Kelp couldn't draw Settings.",
+            message:"Close and reopen Settings to retry, or edit the configuration file.",
+            confirm:"Open Settings File", cancel:"Cancel")) { confirmed in
+                if confirmed { model?.openSettingsFile() }
+            }
+    }
     return window
 }
 
@@ -225,10 +224,5 @@ func showSettingsWindow(_ window: NSWindow) {
         window.setFrameAutosaveName("Settings")
     }
     window.makeKeyAndOrderFront(nil)
-}
-
-/// SettingsView 要找自己的窗口（"Choose File…" 的面板挂在上面），窗口又持有 SettingsView：
-/// 弱引用断开这个环。
-private final class WeakWindow {
-    weak var window: NSWindow?
+    (window.contentView as? DrawnSettingsView)?.windowBecameVisible()
 }

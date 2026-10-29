@@ -491,9 +491,11 @@ enum MenuKeys {
         let key = NSApp.currentEvent.flatMap { $0.type == .keyDown ? $0 : nil }
         guard
             let window = event?.window ?? key?.window ?? keyWindow(),
-            let responder = window.firstResponder, responder is NSText
+            let responder = window.firstResponder
         else { return nil }
-        return responder
+        if responder is NSText { return responder }
+        if let drawn = responder as? DrawnSettingsView, drawn.editor.id != nil { return drawn }
+        return nil
     }
 
     /// key window（Runtime 判断 key window 是不是终端窗口也用它）。测试里窗口不能成为 key

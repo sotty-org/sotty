@@ -179,6 +179,9 @@ impl SettingsWindow {
             ],
             "import": self.import.view(),
             "shortcuts": self.shortcuts_view(snapshot, revision),
+            // 自绘窗口沿用终端窗口的语义配色。跟随系统时按宿主的明暗选一边；固定主题时两边
+            // 都给同一套，`appearance` 决定窗口自己的明暗，不受系统影响。
+            "chrome": self.chrome(&config),
             // Settings 窗口自己弹的提示框（Swift 外壳在 Settings 窗口上弹打不开编辑器的提示）；
             // back、forward 是工具栏上前进后退按钮的无障碍名字，search 是侧栏搜索框的占位符。
             "labels": {
@@ -214,6 +217,50 @@ impl SettingsWindow {
                 }
             }),
             Err(err) => Err(format!("{shown} can't be read: {err}.")),
+        }
+    }
+
+    /// 自绘窗口的配色。`mode` 是 `system` 时窗口按宿主明暗在 `light`、`dark` 里选一整套；
+    /// 是 `fixed` 时按 `appearance` 选，宿主明暗不参与。和终端一样经过 `[colors]` 覆盖项。
+    fn chrome(&self, config: &Config) -> Value {
+        let dir = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|d| d.join("themes"));
+        let builtins = kelp_render::theme::builtin_themes();
+        let resolve = |appearance| {
+            themes::resolve(
+                &config.theme,
+                appearance,
+                &config.colors,
+                dir.as_deref(),
+                builtins,
+            )
+            .theme
+        };
+        match &config.theme {
+            ThemeSpec::System { .. } => {
+                let light = resolve(Appearance::Light);
+                let dark = resolve(Appearance::Dark);
+                json!({
+                    "mode": "system",
+                    "light": palette(&light),
+                    "dark": palette(&dark),
+                })
+            }
+            ThemeSpec::Fixed(_) => {
+                let theme = resolve(Appearance::Dark);
+                json!({
+                    "mode": "fixed",
+                    "appearance": match theme.appearance {
+                        Appearance::Light => "light",
+                        Appearance::Dark => "dark",
+                    },
+                    "light": palette(&theme),
+                    "dark": palette(&theme),
+                })
+            }
         }
     }
 
@@ -659,6 +706,26 @@ fn list_themes(user_dir: Option<&Path>) -> Vec<ThemeEntry> {
     }
     list.sort_by_key(|t| t.name.to_lowercase());
     list
+}
+
+fn palette(theme: &Theme) -> Value {
+    let hex = |c: kelp_render::ui::Rgba| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+    let ui = &theme.ui;
+    json!({
+        "background": hex(ui.tab_bar_bg),
+        "panel": hex(ui.tab_active_bg),
+        "hover": hex(ui.tab_hover_bg),
+        "separator": hex(ui.separator),
+        "text": hex(ui.text),
+        "text_dim": hex(ui.text_dim),
+        "accent": hex(ui.accent),
+        "error": hex(ui.status_error),
+        "overlay": hex(ui.overlay_bg),
+        "overlay_border": hex(ui.overlay_border),
+        "overlay_text": hex(ui.overlay_text),
+        "terminal_bg": format!("#{:02x}{:02x}{:02x}", theme.terminal.bg.r, theme.terminal.bg.g, theme.terminal.bg.b),
+        "terminal_fg": format!("#{:02x}{:02x}{:02x}", theme.terminal.fg.r, theme.terminal.fg.g, theme.terminal.fg.b),
+    })
 }
 
 fn theme_view(entry: &ThemeEntry) -> Value {
