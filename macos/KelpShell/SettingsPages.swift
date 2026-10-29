@@ -53,9 +53,7 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var detail: some View {
-        if model.page == "general" {
-            DrawnSettingsPage(model: model)
-        } else if model.page == "import" {
+        if model.page == "import" {
             ImportPageView(model: model, window: window)
         } else if model.page == "shortcuts" {
             ShortcutsPage(model: model)

@@ -41,6 +41,7 @@
 		57FFF65B7E44C82BE31EE634 /* SettingsShortcutsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED10E8AB4BF5647A461B6EFA /* SettingsShortcutsModel.swift */; };
 		59231C5E36A5C410A8BB6BEF /* SettingsShortcutsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00CD67D5B449E9DB68EB0877 /* SettingsShortcutsPage.swift */; };
 		1E920064A2390F8AE53AA510 /* SettingsState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A9445E7F8422DF448D6492 /* SettingsState.swift */; };
+		BF3A0A0BA78EA665490AC86D /* SettingsTextInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BC02C6AB2244382D3CBCEC1 /* SettingsTextInput.swift */; };
 		CAF808E949F9139189344BAA /* SettingsWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */; };
 		65F070E222201DDCAEFFAAC8 /* TabAccessibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12B5417FEA58185A2E4C9115 /* TabAccessibility.swift */; };
 		564B5A9900C85BA3F12A6412 /* TabDrag.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16A43A21F19F46558D2EA892 /* TabDrag.swift */; };
@@ -168,6 +169,7 @@
 		ED10E8AB4BF5647A461B6EFA /* SettingsShortcutsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsShortcutsModel.swift; sourceTree = "<group>"; };
 		00CD67D5B449E9DB68EB0877 /* SettingsShortcutsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsShortcutsPage.swift; sourceTree = "<group>"; };
 		59A9445E7F8422DF448D6492 /* SettingsState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsState.swift; sourceTree = "<group>"; };
+		3BC02C6AB2244382D3CBCEC1 /* SettingsTextInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsTextInput.swift; sourceTree = "<group>"; };
 		9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowController.swift; sourceTree = "<group>"; };
 		12B5417FEA58185A2E4C9115 /* TabAccessibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabAccessibility.swift; sourceTree = "<group>"; };
 		16A43A21F19F46558D2EA892 /* TabDrag.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabDrag.swift; sourceTree = "<group>"; };
@@ -317,6 +319,7 @@
 				ED10E8AB4BF5647A461B6EFA /* SettingsShortcutsModel.swift */,
 				00CD67D5B449E9DB68EB0877 /* SettingsShortcutsPage.swift */,
 				59A9445E7F8422DF448D6492 /* SettingsState.swift */,
+				3BC02C6AB2244382D3CBCEC1 /* SettingsTextInput.swift */,
 				9846C8D5D2280D020096DBC6 /* SettingsWindowController.swift */,
 				12B5417FEA58185A2E4C9115 /* TabAccessibility.swift */,
 				16A43A21F19F46558D2EA892 /* TabDrag.swift */,
@@ -602,6 +605,7 @@
 				57FFF65B7E44C82BE31EE634 /* SettingsShortcutsModel.swift in Sources */,
 				59231C5E36A5C410A8BB6BEF /* SettingsShortcutsPage.swift in Sources */,
 				1E920064A2390F8AE53AA510 /* SettingsState.swift in Sources */,
+				BF3A0A0BA78EA665490AC86D /* SettingsTextInput.swift in Sources */,
 				CAF808E949F9139189344BAA /* SettingsWindowController.swift in Sources */,
 				65F070E222201DDCAEFFAAC8 /* TabAccessibility.swift in Sources */,
 				564B5A9900C85BA3F12A6412 /* TabDrag.swift in Sources */,

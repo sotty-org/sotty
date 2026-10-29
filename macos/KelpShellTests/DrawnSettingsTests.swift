@@ -11,6 +11,114 @@ final class DrawnSettingsTests: XCTestCase {
     ]}]}],"import":{"labels":{},"sources":[],"can_import":false},"labels":{}}
     """
 
+    func testShowAndReopenRequestFramesWithoutLayerInvalidation() throws {
+        let view = DrawnSettingsView(frame:NSRect(x:0,y:0,width:780,height:580))
+        let window = NSWindow(contentRect:view.frame, styleMask:[.titled], backing:.buffered, defer:false)
+        var draws = 0
+        // 假渲染器先安装，再允许隐藏窗口模拟可见；绝不调用真实 drawable。
+        view.renderFrame = { _, _, _, _, _, draw in
+            guard draw else { return 0 }
+            draws += 1
+            return draws == 1 ? 1 : 0
+        }
+        view.isOnScreen = { _ in true }
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.update(json:json)
+        view.windowBecameVisible()
+        let link = try XCTUnwrap(view.frameLink)
+        XCTAssertTrue(link.isRunning)
+        link.step(targetTimestamp:0)
+        XCTAssertEqual(draws,1)
+        XCTAssertTrue(link.isRunning, "pending glyphs need another frame")
+        link.step(targetTimestamp:0)
+        XCTAssertEqual(draws,2)
+        XCTAssertFalse(link.isRunning, "idle settings must stop drawing")
+        view.windowBecameVisible()
+        link.step(targetTimestamp:0)
+        XCTAssertEqual(draws,3, "reopening must explicitly draw even without an AppKit layer update")
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func testRepeatedDrawFailureStopsAndCanRetryOnReopen() throws {
+        let view = DrawnSettingsView(frame:NSRect(x:0,y:0,width:780,height:580))
+        let window = NSWindow(contentRect:view.frame, styleMask:[.titled], backing:.buffered, defer:false)
+        var pending = true
+        var draws = 0
+        view.renderFrame = { _, _, _, _, _, draw in
+            guard draw else { return 0 }
+            draws += 1
+            return pending ? 1 : 0
+        }
+        view.isOnScreen = { _ in true }
+        window.contentView = view
+        defer { window.contentView = nil }
+        let failure = expectation(description:"render failure reported without showing UI")
+        view.onFailure = { failure.fulfill() }
+        view.windowBecameVisible()
+        let link = try XCTUnwrap(view.frameLink)
+        for _ in 0..<120 { link.step(targetTimestamp:0) }
+        XCTAssertEqual(draws,120)
+        XCTAssertFalse(link.isRunning)
+        wait(for:[failure],timeout:1)
+        pending = false
+        view.windowBecameVisible()
+        link.step(targetTimestamp:0)
+        XCTAssertEqual(draws,121)
+        XCTAssertFalse(link.isRunning)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func testSettingsWindowDirectlyOwnsTheDrawnContent() throws {
+        let model = SettingsModel(json:json, send:{ _ in })
+        let window = makeSettingsWindow(model:model)
+        defer { window.contentView = nil }
+        XCTAssertTrue(window.contentView is DrawnSettingsView)
+        XCTAssertNil(window.toolbar)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func testOffscreenTextEditorPreservesCompositionAndUnicodeSelection() {
+        let editor = SettingsTextEditor()
+        editor.begin(id:"search",text:"a😀b",selectAll:false)
+        XCTAssertEqual(editor.textView.selectedRange(),NSRange(location:4,length:0))
+        editor.textView.setSelectedRange(NSRange(location:1,length:2))
+        editor.textView.insertText("中",replacementRange:NSRange(location:NSNotFound,length:0))
+        XCTAssertEqual(editor.textView.string,"a中b")
+        editor.textView.setSelectedRange(NSRange(location:3,length:0))
+        editor.textView.setMarkedText("文",selectedRange:NSRange(location:1,length:0),replacementRange:NSRange(location:NSNotFound,length:0))
+        XCTAssertTrue(editor.textView.hasMarkedText())
+        XCTAssertEqual(editor.textView.markedRange(),NSRange(location:3,length:1))
+        editor.textView.insertText("字",replacementRange:NSRange(location:NSNotFound,length:0))
+        XCTAssertEqual(editor.textView.string,"a中b字")
+        editor.end()
+        XCTAssertNil(editor.id)
+        XCTAssertFalse(editor.textView.hasMarkedText())
+        XCTAssertNil(editor.textView.window)
+    }
+
+    func testGeneralContentFillsTheSettingsWindow() throws {
+        let model = SettingsModel(json: json, send: { _ in })
+        let window = makeSettingsWindow(model: model)
+        defer { window.contentView = nil }
+        let root = try XCTUnwrap(window.contentView)
+        func find(_ view: NSView) -> DrawnSettingsView? {
+            if let drawn = view as? DrawnSettingsView { return drawn }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        let deadline = CACurrentMediaTime() + 2
+        repeat {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.001, false)
+            root.layoutSubtreeIfNeeded()
+        } while (find(root)?.bounds.width ?? 0) < 300 && CACurrentMediaTime() < deadline
+        let drawn = try XCTUnwrap(find(root))
+        XCTAssertGreaterThan(drawn.bounds.width, 300, "settings content has no usable width")
+        XCTAssertGreaterThan(drawn.bounds.height, 300, "settings content has no usable height")
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(drawn.renderedFrames, 0)
+        print("settings content bounds: \(drawn.bounds), root: \(root.bounds)")
+    }
+
     func testHiddenViewUpdatesAndAccessibilityActionsWithoutRendering() throws {
         let view = DrawnSettingsView(frame: NSRect(x: 0, y: 0, width: 560, height: 400))
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
@@ -41,13 +149,19 @@ final class DrawnSettingsTests: XCTestCase {
     }
 
     func testAccessibilityCanRevealOffscreenControls() throws {
-        let view = DrawnSettingsView(frame: NSRect(x: 0, y: 0, width: 340, height: 60))
+        let view = DrawnSettingsView(frame: NSRect(x: 0, y: 0, width: 780, height: 480))
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = view
         defer { window.contentView = nil }
-        view.update(json: json)
+        let items: [[String:Any]] = (0..<20).map { index in
+            ["kind":"toggle", "key":"test.\(index)", "title":"Setting \(index)", "value":true]
+        }
+        let state: [String:Any] = ["pages":[["id":"general", "title":"General",
+            "sections":[["title":"Long Form", "items":items]]]]]
+        let data = try JSONSerialization.data(withJSONObject:state)
+        view.update(json:try XCTUnwrap(String(data:data,encoding:.utf8)))
         let nodes = try XCTUnwrap(view.accessibilityChildren() as? [SettingsAccessibilityElement])
-        let file = try XCTUnwrap(nodes.first { $0.id == "open_settings_file" })
+        let file = try XCTUnwrap(nodes.first { $0.id == "test.19" })
         XCTAssertGreaterThan(file.rect.maxY, view.bounds.height)
         file.setAccessibilityFocused(true)
         XCTAssertLessThanOrEqual(file.rect.maxY, view.bounds.height)

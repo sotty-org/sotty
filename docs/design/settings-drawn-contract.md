@@ -6,7 +6,7 @@
 
 ## 输入与返回
 
-原有 pointer/key/scroll/focus/activate 保留；布局坐标为整个内容 view 左上角。内容包括 40 pt 顶部拖动带，系统红绿灯预留左上角 90×40 pt；默认侧栏 220 pt，窄窗口最少 160 pt。
+原有 pointer/key/scroll/focus/activate 保留；FFI 拦截 `{type:"retry_renderer"}` 重建失败的绘制目标以支持关窗重开重试；布局坐标为整个内容 view 左上角。内容包括 40 pt 顶部拖动带，系统红绿灯预留左上角 90×40 pt；默认侧栏 220 pt，窄窗口最少 160 pt。
 
 新增输入：
 

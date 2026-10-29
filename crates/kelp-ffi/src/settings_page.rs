@@ -1,12 +1,13 @@
-//! General 自绘页的宿主适配；不持有 App，不在交互借用期间回调 Swift。
+//! Settings 自绘窗口的宿主适配；不持有 App，不在交互借用期间回调 Swift。
 use crate::{KelpString, c_text, entry, strings};
 use kelp_appcore::{settings_ui::SettingsPage, window::SurfaceTargetUnsafe};
-use kelp_render::{FrameOutcome, GpuContext, RenderConfig, Renderer, ui::UiList};
+use kelp_render::{FontConfig, FrameOutcome, GpuContext, RenderConfig, Renderer, ui::UiList};
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 pub struct DrawnSettingsPage {
     model: SettingsPage,
+    font: FontConfig,
     layer: *mut c_void,
     renderer: Option<Renderer>,
     list: Option<UiList>,
@@ -21,6 +22,7 @@ pub extern "C" fn kelp_settings_page_new(layer: *mut c_void) -> *mut DrawnSettin
     entry("kelp_settings_page_new", std::ptr::null_mut(), || {
         Box::into_raw(Box::new(DrawnSettingsPage {
             model: SettingsPage::default(),
+            font: FontConfig::default(),
             layer,
             renderer: None,
             list: None,
@@ -57,7 +59,10 @@ pub unsafe extern "C" fn kelp_settings_page_update(
             c_text(json, "kelp_settings_page_update")
         }) {
             match serde_json::from_str(text) {
-                Ok(state) => page.model.update(state),
+                Ok(state) => {
+                    page.font = preview_font(&state);
+                    page.model.update(state);
+                }
                 Err(_) => log::warn!("settings page: invalid state JSON"),
             }
         }
@@ -108,7 +113,10 @@ pub unsafe extern "C" fn kelp_settings_page_frame(
                         SurfaceTargetUnsafe::CoreAnimationLayer(page.layer),
                         size,
                         scale,
-                        RenderConfig::default(),
+                        RenderConfig {
+                            font: page.font.clone(),
+                            ..Default::default()
+                        },
                         Arc::new(|| {}),
                     )
                 }
@@ -128,6 +136,12 @@ pub unsafe extern "C" fn kelp_settings_page_frame(
             }
         }
         let renderer = page.renderer.as_mut().expect("created renderer");
+        if renderer.font_config() != &page.font {
+            if let Err(err) = renderer.set_font(page.font.clone()) {
+                log::warn!("settings preview: font update failed: {err}");
+            }
+            page.painted = None;
+        }
         if page.scale != scale {
             if let Err(err) = renderer.set_scale_factor(scale) {
                 log::error!("settings page: scale failed: {err}");
@@ -150,7 +164,9 @@ pub unsafe extern "C" fn kelp_settings_page_frame(
         match frame.present() {
             FrameOutcome::NeedsRedraw(_) => 1,
             FrameOutcome::Skipped(kelp_render::SkipReason::DeviceLost) => 2,
-            _ => 0,
+            // 临时 acquire 失败并不代表已画出；宿主有界重试，恢复可见后可重新创建。
+            FrameOutcome::Skipped(_) => 1,
+            FrameOutcome::Presented(_) => 0,
         }
     })
 }
@@ -170,9 +186,19 @@ pub unsafe extern "C" fn kelp_settings_page_input(
             return KelpString::NULL;
         };
         let before = page.model.revision();
-        let event = serde_json::from_str(text)
+        let event = serde_json::from_str::<serde_json::Value>(text)
             .ok()
-            .and_then(|event| page.model.input(&event));
+            .and_then(|event| {
+                if event["type"] == "retry_renderer" {
+                    page.renderer = None;
+                    page.list = None;
+                    page.painted = None;
+                    page.failed = false;
+                    None
+                } else {
+                    page.model.input(&event)
+                }
+            });
         strings::give(
             serde_json::json!({"redraw":before != page.model.revision(),"event":event})
                 .to_string()
@@ -193,4 +219,48 @@ pub unsafe extern "C" fn kelp_settings_page_accessibility(
             .map(|page| strings::give(page.model.accessibility().to_string().into_bytes()))
             .unwrap_or(KelpString::NULL)
     })
+}
+
+/// 预览使用同一份有效设置；不让 JSON 的其他元数据影响绘制配置。
+fn preview_font(state: &serde_json::Value) -> FontConfig {
+    let mut font = FontConfig::default();
+    for page in state["pages"].as_array().into_iter().flatten() {
+        for section in page["sections"].as_array().into_iter().flatten() {
+            for item in section["items"].as_array().into_iter().flatten() {
+                match item["key"].as_str().unwrap_or("") {
+                    "font.family" => {
+                        if let Some(value) = item["value"].as_str() {
+                            font.family = value.to_owned();
+                        }
+                    }
+                    "font.size" => {
+                        if let Some(value) = item["value"]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 4.0 && *v <= 200.0)
+                        {
+                            font.size_pt = value as f32;
+                        }
+                    }
+                    "font.cell_height" => {
+                        if let Some(value) = item["value"]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.8 && *v <= 2.0)
+                        {
+                            font.cell_height = value as f32;
+                        }
+                    }
+                    "font.fallback" => {
+                        if let Some(values) = item["value"].as_array() {
+                            font.fallback = values
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    font
 }

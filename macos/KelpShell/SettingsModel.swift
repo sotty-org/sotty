@@ -199,22 +199,25 @@ final class SettingsModel: ObservableObject {
 /// 自己加，SettingsModel 不是 Sendable，不能被通知的闭包捕获。
 @MainActor
 func makeSettingsWindow(model: SettingsModel) -> NSWindow {
-    let holder = WeakWindow()
-    let controller = NSHostingController(rootView: SettingsView(model: model, window: { holder.window }))
-    // 页名（navigationTitle）和后退、前进按钮（toolbar）交给窗口的标题和工具栏。
-    controller.sceneBridgingOptions = [.title, .toolbars]
-    let window = NSWindow(contentViewController: controller)
-    holder.window = window
-    // SwiftUI 换成当前页的名字；这是还没排版时的标题。
+    let view = DrawnSettingsView(frame: NSRect(x:0, y:0, width:960, height:640))
+    let window = DrawnSettingsWindow(contentRect:view.frame,
+        styleMask:[.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+        backing:.buffered, defer:false)
+    window.contentView = view
     window.title = "Settings"
-    // 统一的工具栏：侧栏一直通到窗口顶上，红绿灯落在侧栏里，页名和后退、前进按钮在内容上面的工具栏里。
-    window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
-    window.toolbarStyle = .unified
-    window.titleVisibility = .visible
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
     window.isReleasedWhenClosed = false
-    // 按内容建出来的窗口是最小尺寸（700×512）；第一次打开用建议的尺寸，以后由 autosave 记住的为准。
-    window.setContentSize(NSSize(width: 780, height: 580))
+    window.minSize = NSSize(width:700, height:480)
     window.center()
+    view.connect(model:model)
+    view.onFailure = { [weak model] in
+        model?.presentAlert(SettingsAlert(title:"Kelp couldn't draw Settings.",
+            message:"Close and reopen Settings to retry, or edit the configuration file.",
+            confirm:"Open Settings File", cancel:"Cancel")) { confirmed in
+                if confirmed { model?.openSettingsFile() }
+            }
+    }
     return window
 }
 
@@ -228,10 +231,6 @@ func showSettingsWindow(_ window: NSWindow) {
         window.setFrameAutosaveName("Settings")
     }
     window.makeKeyAndOrderFront(nil)
+    (window.contentView as? DrawnSettingsView)?.windowBecameVisible()
 }
 
-/// SettingsView 要找自己的窗口（"Choose File…" 的面板挂在上面），窗口又持有 SettingsView：
-/// 弱引用断开这个环。
-private final class WeakWindow {
-    weak var window: NSWindow?
-}
