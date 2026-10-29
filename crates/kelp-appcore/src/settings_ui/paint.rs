@@ -149,8 +149,7 @@ impl SettingsPage {
                     continue;
                 }
                 if region == Region::Popup && c.role == "option" {
-                    let p = self.popup_rect();
-                    list.push_clip(Rect::new(p.x, p.y + 80.0, p.w, (p.h - 86.0).max(1.0)));
+                    list.push_clip(self.popup_list_rect());
                 }
                 self.paint_control(list, c, ui);
                 if region == Region::Popup && c.role == "option" {
@@ -237,7 +236,12 @@ impl SettingsPage {
         if focused {
             stroke(list, r, ui.accent, 2.0);
         }
-        let inner = Rect::new(r.x + 10.0, r.y + (r.h - 16.0) / 2.0, r.w - 20.0, 18.0);
+        let inner = Rect::new(
+            r.x + EDIT_PAD,
+            r.y + (r.h - 16.0) / 2.0,
+            r.w - 2.0 * EDIT_PAD,
+            18.0,
+        );
         if c.role == "textbox" {
             list.push_clip(Rect::new(
                 r.x + 7.0,
@@ -249,17 +253,8 @@ impl SettingsPage {
             let value = draft
                 .map(|d| d.text.as_str())
                 .unwrap_or_else(|| text(&c.value));
-            let style = TextStyle {
-                font: UiFont::System,
-                size_pt: 12.0,
-                weight: Weight::Regular,
-                color,
-            };
-            let measured = |s: &str| list.measure(s, &style, TextLayout::default()).width;
-            let caret = draft
-                .map(|d| measured(utf16_prefix(value, d.selection[0] + d.selection[1])))
-                .unwrap_or(0.0);
-            let offset = (caret - inner.w + 2.0).max(0.0);
+            let measured = |s: &str| self.edit_width(s);
+            let EditGeometry { caret, offset } = self.edit_geometry(r.w, draft);
             let x = inner.x - offset;
             if let Some(d) = draft {
                 let start = measured(utf16_prefix(value, d.selection[0]));
@@ -274,20 +269,8 @@ impl SettingsPage {
                     );
                 }
                 if d.marked[1] > 0 {
-                    let a = list
-                        .measure(
-                            utf16_prefix(value, d.marked[0]),
-                            &style,
-                            TextLayout::default(),
-                        )
-                        .width;
-                    let b = list
-                        .measure(
-                            utf16_prefix(value, d.marked[0] + d.marked[1]),
-                            &style,
-                            TextLayout::default(),
-                        )
-                        .width;
+                    let a = measured(utf16_prefix(value, d.marked[0]));
+                    let b = measured(utf16_prefix(value, d.marked[0] + d.marked[1]));
                     list.hairline(Rect::new(x + a, r.y + r.h - 5.0, b - a, 0.0), ui.accent);
                 }
             }
@@ -295,7 +278,7 @@ impl SettingsPage {
                 list,
                 if value.is_empty() { &c.label } else { value },
                 Rect::new(x, inner.y, inner.w + offset, inner.h),
-                12.0,
+                EDIT_SIZE,
                 if value.is_empty() { ui.text_dim } else { color },
                 false,
             );

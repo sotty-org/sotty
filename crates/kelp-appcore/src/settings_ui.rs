@@ -12,6 +12,12 @@ use std::sync::Arc;
 const TITLE: f32 = 40.0;
 const BODY_TOP: f32 = 100.0;
 const ROW: f32 = crate::tabbar::ROW_HEIGHT;
+const EDIT_SIZE: f32 = 12.0;
+const EDIT_PAD: f32 = 10.0;
+struct EditGeometry {
+    caret: f32,
+    offset: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Region {
@@ -223,19 +229,86 @@ impl SettingsPage {
             (self.height - TITLE - 32.0).max(70.0),
         )
     }
-    fn visible(&self, c: &Control) -> bool {
-        let clip = match c.region {
-            Region::Chrome => Rect::new(0.0, 0.0, self.width, self.height),
+    fn popup_list_rect(&self) -> Rect {
+        let r = self.popup_rect();
+        Rect::new(r.x, r.y + 80.0, r.w, (r.h - 90.0).max(1.0))
+    }
+    fn region_clip(&self, region: Region) -> Rect {
+        match region {
             Region::Content => self.viewport(),
-            Region::Popup => {
-                let r = self.popup_rect();
-                Rect::new(r.x, r.y + 80.0, r.w, (r.h - 90.0).max(1.0))
-            }
-        };
-        if c.region == Region::Popup && (c.id == "picker_filter" || c.id == "picker_close") {
-            return true;
+            Region::Popup => self.popup_rect(),
+            Region::Chrome => Rect::new(0.0, 0.0, self.width, self.height),
         }
+    }
+    fn control_clip(&self, c: &Control) -> Rect {
+        if c.region == Region::Popup && c.role == "option" {
+            self.popup_list_rect()
+        } else {
+            self.region_clip(c.region)
+        }
+    }
+    fn visible(&self, c: &Control) -> bool {
+        let clip = self.control_clip(c);
         c.rect.y + c.rect.h > clip.y && c.rect.y < clip.y + clip.h
+    }
+    fn edit_width(&self, s: &str) -> f32 {
+        let system = self
+            .text_system
+            .clone()
+            .unwrap_or_else(|| UiTextSystem::new("Menlo", &[]));
+        system
+            .layout(
+                s,
+                UiFont::System,
+                Weight::Regular,
+                EDIT_SIZE * self.scale,
+                None,
+                false,
+                false,
+            )
+            .width
+            / self.scale
+    }
+    fn edit_geometry(&self, width: f32, draft: Option<&Draft>) -> EditGeometry {
+        let caret = draft
+            .map(|d| {
+                self.edit_width(paint::utf16_prefix(
+                    &d.text,
+                    d.selection[0] + d.selection[1],
+                ))
+            })
+            .unwrap_or(0.0);
+        EditGeometry {
+            caret,
+            offset: (caret - (width - 2.0 * EDIT_PAD) + 2.0).max(0.0),
+        }
+    }
+    fn edit_pointer(&self, event: &Value) -> Option<Value> {
+        let id = text(&event["id"]);
+        let draft = self.draft.as_ref().filter(|d| d.id == id)?;
+        let c = self
+            .controls
+            .iter()
+            .find(|c| c.id == id && c.enabled && c.role == "textbox")?;
+        let x = event["x"].as_f64()? as f32;
+        if !x.is_finite() {
+            return None;
+        }
+        let geometry = self.edit_geometry(c.rect.w, Some(draft));
+        let target = x - EDIT_PAD + geometry.offset;
+        let mut index = 0;
+        let mut distance = target.abs();
+        let mut utf16 = 0;
+        for (byte, ch) in draft.text.char_indices() {
+            utf16 += ch.len_utf16();
+            let width = self.edit_width(&draft.text[..byte + ch.len_utf8()]);
+            let next = (width - target).abs();
+            if next < distance {
+                distance = next;
+                index = utf16;
+            }
+        }
+        Some(json!({"host":"text_index","id":id,"index":index,"extend":event["extend"]==true}))
     }
     pub fn layout(&mut self, width: f32, height: f32) {
         let (width, height) = (width.max(1.0), height.max(1.0));
@@ -403,14 +476,7 @@ impl SettingsPage {
                 c.enabled
                     && self.visible(c)
                     && contains(c.rect, x, y)
-                    && match c.region {
-                        Region::Content => contains(self.viewport(), x, y),
-                        Region::Popup if c.role == "option" => {
-                            let r = self.popup_rect();
-                            contains(Rect::new(r.x, r.y + 80.0, r.w, (r.h - 90.0).max(1.0)), x, y)
-                        }
-                        _ => true,
-                    }
+                    && contains(self.control_clip(c), x, y)
                     && (self.picker.is_none() || c.region == Region::Popup)
             })
             .map(|c| c.id.clone())
@@ -725,6 +791,7 @@ impl SettingsPage {
                 self.relayout();
                 None
             }
+            "edit_pointer" => self.edit_pointer(event),
             "edit_commit" => self.commit(text(&event["id"]), text(&event["text"])),
             "edit_cancel" => {
                 if self
@@ -769,10 +836,10 @@ impl SettingsPage {
         }
     }
     pub fn accessibility(&self) -> Value {
-        let mut nodes:Vec<_>=self.labels.iter().filter(|l|self.picker.is_none()||l.region==Region::Popup).map(|l|json!({"id":l.id,"role":"text","label":l.text,"enabled":true,"rect":[l.rect.x,l.rect.y,l.rect.w,l.rect.h],"focused":false})).collect();
+        let mut nodes:Vec<_>=self.labels.iter().filter(|l|self.picker.is_none()||l.region==Region::Popup).map(|l|json!({"id":l.id,"role":"text","label":l.text,"enabled":true,"rect":[l.rect.x,l.rect.y,l.rect.w,l.rect.h],"focused":false,"clip":({let r=self.region_clip(l.region);json!([r.x,r.y,r.w,r.h])})})).collect();
         nodes.extend(self.controls.iter().filter(|c|self.picker.is_none()||c.region==Region::Popup).map(|c|{
             let draft=self.draft.as_ref().filter(|d|d.id==c.id);
-            json!({"id":c.id,"role":c.role,"label":c.label,"value":draft.map(|d|json!(d.text)).unwrap_or_else(||c.value.clone()),"enabled":c.enabled,"rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],"focused":self.focused&&Some(&c.id)==self.focus.as_ref(),"selected":c.selected,"expanded":self.picker.as_ref().is_some_and(|p|p.id==c.id),"selection":draft.map(|d|d.selection),"marked":draft.map(|d|d.marked),"clip":match c.region {Region::Content=>{let r=self.viewport();json!([r.x,r.y,r.w,r.h])},_=>json!([0.0,0.0,self.width,self.height])}})
+            json!({"id":c.id,"role":c.role,"label":c.label,"value":draft.map(|d|json!(d.text)).unwrap_or_else(||c.value.clone()),"enabled":c.enabled,"rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],"focused":self.focused&&Some(&c.id)==self.focus.as_ref(),"selected":c.selected,"expanded":self.picker.as_ref().is_some_and(|p|p.id==c.id),"selection":draft.map(|d|d.selection),"marked":draft.map(|d|d.marked),"clip":({let r=self.control_clip(c);json!([r.x,r.y,r.w,r.h])})})
         }));
         json!(nodes)
     }

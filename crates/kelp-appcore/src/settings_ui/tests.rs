@@ -274,3 +274,57 @@ fn closing_picker_restores_trigger_for_keyboard_reopening() {
         );
     }
 }
+#[test]
+fn popup_accessibility_matches_the_painted_list_viewport() {
+    let mut p = page();
+    activate(&mut p, "nav/appearance");
+    activate(&mut p, "theme/dark");
+    p.input(&json!({"type":"scroll","delta":45}));
+    let popup = p.popup_rect();
+    let list = p.popup_list_rect();
+    for node in p.accessibility().as_array().unwrap() {
+        let r = if node["role"] == "option" {
+            list
+        } else {
+            popup
+        };
+        assert_eq!(node["clip"], json!([r.x, r.y, r.w, r.h]));
+    }
+}
+#[test]
+fn pointer_indices_follow_text_scroll_and_utf16_boundaries() {
+    let mut p = page();
+    activate(&mut p, "search");
+    let value = "Long search text with 😀 and a suffix that scrolls horizontally";
+    let length = value.encode_utf16().count();
+    p.input(&json!({"type":"edit_changed","id":"search","text":value,"selection":[length,0],"marked":[0,0]}));
+    let width = p.controls.iter().find(|c| c.id == "search").unwrap().rect.w;
+    let geometry = p.edit_geometry(width, p.draft.as_ref());
+    assert!(geometry.offset > 0.0);
+    // 用绘制中的实际前缀宽度定位最后一个字符前的插入点；若忽略水平滚动会命中开头。
+    let prefix = &value[..value.len() - 1];
+    let expected = prefix.encode_utf16().count();
+    let x = EDIT_PAD + p.edit_width(prefix) - geometry.offset;
+    let event = p
+        .input(&json!({"type":"edit_pointer","id":"search","x":x,"extend":true}))
+        .unwrap();
+    assert_eq!(
+        event,
+        json!({"host":"text_index","id":"search","index":expected,"extend":true})
+    );
+    assert_eq!(p.draft.as_ref().unwrap().selection, [length, 0]);
+    let end = p
+        .input(&json!({"type":"edit_pointer","id":"search","x":width,"extend":false}))
+        .unwrap();
+    assert_eq!(end["index"], length);
+    assert!(
+        p.input(&json!({"type":"edit_pointer","id":"font.size","x":10}))
+            .is_none()
+    );
+    p.input(&json!({"type":"edit_changed","id":"search","text":"a😀b","selection":[0,0],"marked":[0,0]}));
+    let x = EDIT_PAD + p.edit_width("a😀");
+    let emoji = p
+        .input(&json!({"type":"edit_pointer","id":"search","x":x}))
+        .unwrap();
+    assert_eq!(emoji["index"], 3);
+}
