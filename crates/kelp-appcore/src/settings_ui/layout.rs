@@ -911,7 +911,7 @@ impl SettingsPage {
         self.label(
             "picker-title",
             &picker.title,
-            Rect::new(r.x + 14.0, r.y + 10.0, r.w - 70.0, 20.0),
+            Rect::new(r.x + 14.0, r.y + 10.0, r.w - 90.0, 20.0),
             13.0,
             false,
             true,
@@ -922,7 +922,7 @@ impl SettingsPage {
             "Close",
             Value::Null,
             "button",
-            Rect::new(r.x + r.w - 58.0, r.y + 7.0, 48.0, 25.0),
+            Rect::new(r.x + r.w - 74.0, r.y + 7.0, 64.0, 25.0),
             true,
             false,
             Action::ClosePicker,

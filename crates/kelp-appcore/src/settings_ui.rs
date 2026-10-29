@@ -65,7 +65,7 @@ struct Label {
     error: bool,
     region: Region,
 }
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Draft {
     id: String,
     text: String,
@@ -180,8 +180,7 @@ impl SettingsPage {
             self.state["pages"] != state["pages"] || self.state["problem"] != state["problem"];
         self.state = Arc::new(state);
         if changed_config {
-            self.picker = None;
-            self.filter.clear();
+            self.close_picker();
         }
         self.invalidate();
         self.layout(self.width, self.height);
@@ -438,10 +437,7 @@ impl SettingsPage {
                     );
                 }
                 if c.region == Region::Popup {
-                    self.picker = None;
-                    self.draft = None;
-                    self.filter.clear();
-                    self.relayout();
+                    self.close_picker();
                 }
                 Some(event)
             }
@@ -487,12 +483,17 @@ impl SettingsPage {
                 None
             }
             Action::ClosePicker => {
-                self.picker = None;
-                self.draft = None;
-                self.filter.clear();
-                self.relayout();
+                self.close_picker();
                 None
             }
+        }
+    }
+    fn close_picker(&mut self) {
+        if let Some(picker) = self.picker.take() {
+            self.focus = Some(picker.id);
+            self.draft = None;
+            self.filter.clear();
+            self.relayout();
         }
     }
     fn advance(&mut self, back: bool, options: bool) -> Option<Value> {
@@ -530,12 +531,12 @@ impl SettingsPage {
         None
     }
     fn commit(&mut self, id: &str, value: &str) -> Option<Value> {
+        if self.draft.as_ref().is_none_or(|d| d.id != id) {
+            return None;
+        }
         if id == "search" || id == "picker_filter" {
             self.draft = None;
             self.relayout();
-            return None;
-        }
-        if self.draft.as_ref().is_none_or(|d| d.id != id) {
             return None;
         }
         self.draft = None;
@@ -614,9 +615,7 @@ impl SettingsPage {
                     return Some(host("drag_window"));
                 }
                 if self.picker.is_some() && !contains(self.popup_rect(), x, y) {
-                    self.picker = None;
-                    self.draft = None;
-                    self.relayout();
+                    self.close_picker();
                     return None;
                 }
                 self.pressed = self.hit(x, y);
@@ -660,8 +659,7 @@ impl SettingsPage {
                 self.focused = event["active"] == true;
                 if !self.focused {
                     self.pressed = None;
-                    self.picker = None;
-                    self.relayout();
+                    self.close_picker();
                 } else if event["keyboard"] == true {
                     self.focus = None;
                     self.advance(event["backward"] == true, false);
@@ -759,9 +757,7 @@ impl SettingsPage {
                 }
                 "escape" => {
                     if self.picker.is_some() {
-                        self.picker = None;
-                        self.draft = None;
-                        self.relayout();
+                        self.close_picker();
                         None
                     } else {
                         Some(host("shortcut_cancel"))

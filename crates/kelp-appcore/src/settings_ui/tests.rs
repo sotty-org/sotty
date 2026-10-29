@@ -209,3 +209,68 @@ fn import_hides_empty_report_sections() {
     assert!(!p.labels.iter().any(|l| l.text == "Approximate"));
     assert!(p.labels.iter().any(|l| l.text == "font.size: 15"));
 }
+#[test]
+fn stale_search_and_picker_commits_preserve_new_editor() {
+    let mut p = page();
+    activate(&mut p, "search");
+    activate(&mut p, "nav/appearance");
+    activate(&mut p, "font.size");
+    let draft = p.draft.clone();
+    let revision = p.revision();
+    p.input(&json!({"type":"edit_commit","id":"search","text":"old search"}));
+    assert_eq!(p.draft, draft);
+    assert_eq!(p.revision(), revision);
+    activate(&mut p, "theme/dark");
+    activate(&mut p, "picker_filter");
+    p.input(&json!({"type":"key","key":"escape"}));
+    activate(&mut p, "font.size");
+    let draft = p.draft.clone();
+    p.input(&json!({"type":"edit_commit","id":"picker_filter","text":"old filter"}));
+    assert_eq!(p.draft, draft);
+    assert_eq!(
+        p.input(&json!({"type":"edit_commit","id":"font.size","text":"17"})),
+        Some(config("font.size", json!(17.0)))
+    );
+}
+#[test]
+fn closing_picker_restores_trigger_for_keyboard_reopening() {
+    for method in ["escape", "close", "select", "outside", "blur", "update"] {
+        let mut p = page();
+        activate(&mut p, "nav/appearance");
+        activate(&mut p, "theme/dark");
+        activate(&mut p, "picker_filter");
+        match method {
+            "escape" => {
+                p.input(&json!({"type":"key","key":"escape"}));
+            }
+            "close" => {
+                activate(&mut p, "picker_close");
+            }
+            "select" => {
+                p.input(&json!({"type":"key","key":"down"}));
+                p.input(&json!({"type":"key","key":"enter"}));
+            }
+            "outside" => {
+                p.input(&json!({"type":"down","x":20,"y":300}));
+            }
+            "blur" => {
+                p.input(&json!({"type":"focus","active":false}));
+            }
+            "update" => {
+                let mut state = (*p.state).clone();
+                state["pages"][0]["title"] = json!("General Updated");
+                p.update(state);
+            }
+            _ => unreachable!(),
+        }
+        assert!(p.picker.is_none(), "{method}");
+        assert_eq!(p.focus.as_deref(), Some("theme/dark"), "{method}");
+        assert!(p.draft.is_none());
+        p.input(&json!({"type":"key","key":"enter"}));
+        assert_eq!(
+            p.picker.as_ref().map(|p| p.id.as_str()),
+            Some("theme/dark"),
+            "{method}"
+        );
+    }
+}

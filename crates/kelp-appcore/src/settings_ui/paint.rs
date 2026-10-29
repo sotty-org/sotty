@@ -89,7 +89,16 @@ impl SettingsPage {
                     continue;
                 }
                 let r = self.popup_rect();
-                box_fill(list, r, ui.overlay_bg, 6.0);
+                // 设置弹层不带系统模糊，底色必须不透明，避免底层表单文字穿透。
+                box_fill(
+                    list,
+                    r,
+                    Rgba {
+                        a: 255,
+                        ..ui.overlay_bg
+                    },
+                    6.0,
+                );
                 stroke(list, r, ui.overlay_border, 1.0);
             }
             let clip = match region {
