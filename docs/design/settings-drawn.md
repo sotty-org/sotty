@@ -38,6 +38,29 @@ General、Appearance、Controls、Shortcuts、Import 全部使用同一套布局
 4. 检查导入预览与文件选择；确认前核对目标文件，避免用真实配置做破坏性试验。
 5. 深浅色、缩小窗口、滚动、跨屏缩放和 VoiceOver 遍历/聚焦/激活。
 
+## 全窗口阶段验证（2026-10-29）
+
+代码提交 `23a1b6fd`，最终复查树 `84e0eebfd488da97724e5725b390a41e92e7c86a`。以下各轮分别记录，不将部分补查写成全套重跑。
+
+- 初轮整合树 `643a04c2fc7b4b809a31141863d3569f24c7d6b6`：Rust quick 全套 2674 passed、0 failed，fmt、locked、clippy、release ffi/CLI、许可与 snapshot_bench 均通过。
+- 同树 Swift 全套：415 passed、5 failed、8 skipped。5 项失败来自旧原生承载结构和旧尺寸的断言；已改为检查正式自绘根视图、导航标题、侧栏尺寸与隐藏窗口布局，未忽略失败。
+- 最终树 Rust 补查：fmt，appcore/ffi 全目标、全 feature clippy 通过；settings_ui 17 passed、离屏 1 passed，0 failed。
+- 最终树 Swift 补查：DrawnSettingsTests、SettingsUITests、MenuBarTests 共 37 passed、0 failed、0 skipped。
+- 针对性测试还验证了重开重绘、连续失败后的重试、中文组字/UTF-16、真实撤销重做、AX 跨输入框提交、长文本水平偏移命中和弹层焦点恢复。
+- 已检查五页及弹层、预览的明暗离屏截图；修复弹层透字、Close 截断。16 张预览存于 `target/settings-preview/full-window/`。
+- 未显示真实窗口、未注入系统输入、未安装 App。白屏真窗口结果和性能收益仍待验证。
+
+日志：`/tmp/kelp-settings-full-rust.log`、`/tmp/kelp-settings-full-swift.log`、`/tmp/kelp-settings-final-rust.log`、`/tmp/kelp-settings-final-swift.log`。Swift 初轮与最终 xcresult 摘要分别保存在 `/tmp/kelp-settings-full-swift-summary.json`、`/tmp/kelp-settings-final-swift-summary.json`。
+
+最终 debug App 已复制到 `target/settings-preview/Kelp.app`，`codesign --verify --deep --strict` 通过。构建和签名日志为 `/tmp/kelp-settings-final-build.log`、`/tmp/kelp-settings-final-signature.log`。
+
+手动构建并启动：
+
+```sh
+cd /Users/henrylo/Documents/myproject/hjdm-labs/kelp-worktrees/settings-drawn
+./scripts/macos-dev.sh debug --run
+```
+
 ## 历史验证：General 内容区阶段（2026-10-29）
 
 代码对应的复查树：`84ba45b2620753289e61de7ae790f3868442acd7`。之后仅补本文档并整理本分支提交。
