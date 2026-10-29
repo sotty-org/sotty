@@ -9,6 +9,8 @@ final class SettingsTextEditor: NSObject, NSTextViewDelegate {
     var changed: () -> Void = {}
     private var updating = false
     private var anchor = 0
+    private let history = UndoManager()
+    func undoManager(for view: NSTextView) -> UndoManager? { history }
 
     override init() {
         super.init()

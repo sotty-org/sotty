@@ -207,6 +207,12 @@ final class DrawnSettingsView: NSView {
     }
 
     func input(_ event: [String: Any]) {
+        // AX 激活/程序导航也必须先结束旧编辑；不能等 Rust 已换 draft 后再提交。
+        if let current = editor.id, let type = event["type"] as? String,
+           ["activate", "focus_item", "navigate"].contains(type),
+           event["id"] as? String != current {
+            finishEditing(commit:true)
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: event),
               let text = String(data: data, encoding: .utf8) else { return }
         let result = text.withCString { kelp_settings_page_input(page, $0) }
