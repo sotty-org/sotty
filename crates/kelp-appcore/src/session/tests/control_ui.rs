@@ -567,6 +567,61 @@ fn every_mask_follows_the_phone() {
     });
 }
 
+/// 两个窗口，各一个 tab；整个 Kelp 交给手机，手机打开 WIN 里的终端。窗口要的帧已经取走。
+#[cfg(target_os = "macos")]
+fn two_windows_watched() -> (Offscreen, FakeTab, FakeTab, crate::remote::Connection) {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    h.attach(WIN2, 0);
+    let here = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let there = open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    let phone = h.app.remote_open(DEVICE).unwrap();
+    h.app
+        .remote_acquire_instance(phone, Instant::now())
+        .unwrap();
+    h.app.remote_watch(phone, here.pane).unwrap();
+    for win in [WIN, WIN2] {
+        h.app.render(win);
+    }
+    frames(&mut h.app);
+    (h, here, there, phone)
+}
+
+/// Mac 上给手机在看的终端所在的 tab 改名：每个窗口遮罩上的 "Working in" 都换成新名字，不只是
+/// 那个 tab 所在的窗口。别的 tab 改名只重画它自己的窗口。
+#[test]
+#[cfg(target_os = "macos")]
+fn renaming_the_watched_tab_redraws_every_mask() {
+    let (mut h, here, there, _) = two_windows_watched();
+    h.app.rename_tab(here.tab, Some("deploy"));
+    let working = h.app.instance_mask().unwrap().working;
+    assert_eq!(working.as_deref(), Some("deploy"));
+    assert_eq!(frames(&mut h.app), [WIN, WIN2]);
+    h.app.rename_tab(there.tab, Some("notes"));
+    assert_eq!(frames(&mut h.app), [WIN2]);
+}
+
+/// 手机同时开着两个 view（关旧的那个还在路上），较新的那个终端关了：tick 丢掉它的 view 以后，
+/// 遮罩换成较早那个终端，每个窗口都重画。
+#[test]
+#[cfg(target_os = "macos")]
+fn closing_the_newer_view_falls_back_to_the_older_one() {
+    let (mut h, here, there, phone) = two_windows_watched();
+    h.app.rename_tab(here.tab, Some("older"));
+    h.app.remote_watch(phone, there.pane).unwrap();
+    // WIN2 关掉这个 tab 以后还留一个，窗口不关。
+    open_fake_tab_in(&mut h.app, WIN2, "exec sleep 30", None);
+    h.app.close_tab(there.tab);
+    assert_eq!(h.app.instance_mask().unwrap().working, None);
+    for win in [WIN, WIN2] {
+        h.app.render(win);
+    }
+    frames(&mut h.app);
+    h.app.tick(Instant::now());
+    let working = h.app.instance_mask().unwrap().working;
+    assert_eq!(working.as_deref(), Some("older"));
+    assert!(frames(&mut h.app).contains(&WIN), "WIN shows the older one");
+}
+
 /// 谁也没在控制时遮罩上的 Take Back Control 一样能按：命中测试按整个 Kelp 算，按下松开就
 /// 收回。指针离开窗口时按钮的高亮跟着清掉。
 #[test]

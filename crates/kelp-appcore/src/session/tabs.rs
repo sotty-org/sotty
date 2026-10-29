@@ -526,6 +526,13 @@ impl Session {
             self.update_title(win);
             self.redraw(win);
         }
+        // 手机在看这个 tab 里的终端：每个窗口的遮罩上写着它的标题。
+        if self
+            .phone_pane()
+            .is_some_and(|pane| self.panes.tab_of(pane) == Some(id))
+        {
+            self.instance_mask_changed();
+        }
     }
 
     /// Close Other Tabs / Close Tabs to the Right（below）：要关的 tab 里有任务在跑时合成
