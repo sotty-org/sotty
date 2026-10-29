@@ -101,6 +101,10 @@ impl Session {
 
     /// 按 `win` 现在的布局给 `tab` 的 pane 定网格，最多 resize `limit` 个。网格已经对的 pane 不碰
     /// 锁。返回 resize 了几个、是不是都对上了。
+    ///
+    /// 比的是 pane 记下的桌面尺寸（`Control::local_size`），不是终端现在的尺寸：本地控制时两者
+    /// 相同；被控制时终端的尺寸不跟布局，比它的话永远对不上（后台 tab 每次 tick 都要再补），布局
+    /// 改了又改回原来的尺寸时还会跳过，收回时用上中间那次的尺寸。
     fn fit_tab(&mut self, win: WindowId, tab: TabId, limit: usize) -> (usize, bool) {
         let (Some(w), Some(tree)) = (self.windows.view(win), self.panes.tree(tab)) else {
             return (0, true);
@@ -117,7 +121,7 @@ impl Session {
             let Some(pane) = self.panes.get_mut(id) else {
                 continue;
             };
-            if pane.size() == size.clamped() {
+            if pane.control.local_size == size.clamped() {
                 continue;
             }
             if resized == limit {

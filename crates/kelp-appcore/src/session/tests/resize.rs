@@ -191,3 +191,114 @@ fn a_pending_grid_redraws_even_when_no_pane_changes() {
     assert_eq!(h.app.panes.get(pane).unwrap().size(), size);
     assert_eq!(super::events::take_frames(&h.app), [WIN]);
 }
+
+/// 按 `WIN` 现在的布局，`pane` 该有的网格。
+fn laid_out(app: &Session, pane: PaneId) -> GridSize {
+    let w = app.windows.view(WIN).unwrap();
+    let tab = app.panes.tab_of(pane).unwrap();
+    let mut layout = crate::pane_tree::Layout::default();
+    app.panes
+        .tree(tab)
+        .unwrap()
+        .layout(&layout_params(w), &mut layout);
+    w.renderer
+        .grid_size_for(layout.rect_of(pane).unwrap())
+        .clamped()
+}
+
+/// 把整个 Kelp 交给手机控制。
+fn control_instance(app: &mut Session) {
+    let phone = app.remote_open("Phone").unwrap();
+    app.remote_acquire_instance(phone, Instant::now()).unwrap();
+}
+
+/// 整个 Kelp 被控制期间桌面的布局改了又改回来（窗口缩小再放回、进出全屏、字号变大再变回）：
+/// 被控的终端一直不动；收回时换成桌面这时的尺寸，不是中间那一次的。
+#[test]
+fn taking_back_uses_the_layout_at_that_moment() {
+    type Step = fn(&mut Offscreen);
+    let paths: [(&str, Step, Step); 3] = [
+        (
+            "window",
+            |h| h.app.resized(WIN, (500, 300)),
+            |h| h.app.resized(WIN, (800, 500)),
+        ),
+        (
+            "full screen",
+            |h| {
+                h.app.set_titlebar(
+                    WIN,
+                    TitlebarMetrics {
+                        height: 0.0,
+                        buttons: None,
+                        fullscreen: true,
+                    },
+                );
+                h.app.resized(WIN, (1600, 1000));
+            },
+            |h| {
+                h.app.set_titlebar(WIN, TitlebarMetrics::default());
+                h.app.resized(WIN, (800, 500));
+            },
+        ),
+        (
+            "font size",
+            |h| {
+                h.app.set_font_size(h.app.font_size + 6.0);
+                h.app.apply_font_size();
+                h.app.render(WIN);
+            },
+            |h| {
+                h.app.set_font_size(h.app.font_size - 6.0);
+                h.app.apply_font_size();
+                h.app.render(WIN);
+            },
+        ),
+    ];
+    for (what, away, back) in paths {
+        let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+        let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+        // 直接开出来的 fake pane 的网格不一定和布局一样：先对齐一次。
+        h.app.panes_relaid(WIN);
+        h.app.render(WIN);
+        let before = size_of(&h.app, a.pane);
+        assert_eq!(before, laid_out(&h.app, a.pane), "{what}: laid out");
+        control_instance(&mut h.app);
+        away(&mut h);
+        assert_ne!(laid_out(&h.app, a.pane), before, "{what}: the layout moved");
+        assert_eq!(size_of(&h.app, a.pane), before, "{what}: masked");
+        back(&mut h);
+        assert_eq!(laid_out(&h.app, a.pane), before, "{what}: back");
+        h.app.take_back_control(WIN);
+        assert_eq!(size_of(&h.app, a.pane), before, "{what}: taken back");
+    }
+}
+
+/// 整个 Kelp 被控制时改窗口大小：后台分屏 tab 里被控的 pane 记下桌面的尺寸就算补完，tick 不再
+/// 每隔 `CATCH_UP_STEP` 醒来补它们。收回时换成补的时候记下的尺寸。
+#[test]
+fn controlled_background_panes_finish_catching_up() {
+    let mut h = offscreen(session(&clipboard(), Arc::new(NoWake)));
+    let a = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    let a2 = split_fake(&mut h.app, a.tab, "exec sleep 30");
+    open_fake_tab(&mut h.app, "exec sleep 30", None);
+    drain(&mut h.app, |_| {});
+    control_instance(&mut h.app);
+    let before = [size_of(&h.app, a.pane), size_of(&h.app, a2.pane)];
+    h.app.resized(WIN, (400, 250));
+    let due = ws(&h.app).catch_up_at.unwrap();
+    for step in 0..4 {
+        h.app.tick(due + CATCH_UP_STEP * step);
+    }
+    assert!(ws(&h.app).stale_tabs.is_empty());
+    assert_eq!(ws(&h.app).catch_up_at, None, "nothing left to schedule");
+    assert_eq!(
+        [size_of(&h.app, a.pane), size_of(&h.app, a2.pane)],
+        before,
+        "masked"
+    );
+    h.app.take_back_control(WIN);
+    for pane in [a.pane, a2.pane] {
+        assert_eq!(size_of(&h.app, pane), laid_out(&h.app, pane));
+    }
+}
