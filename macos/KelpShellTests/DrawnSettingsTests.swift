@@ -5,10 +5,17 @@ import XCTest
 @MainActor
 final class DrawnSettingsTests: XCTestCase {
     private let json = """
-    {"pages":[{"id":"general","title":"General","sections":[{"title":"Shell","items":[
-      {"kind":"toggle","key":"shell.integration","title":"Shell Integration","value":true},
-      {"kind":"file","title":"Settings File","button":"Open Settings File"}
-    ]}]}],"import":{"labels":{},"sources":[],"can_import":false},"labels":{}}
+    {"pages":[{"id":"general","title":"General","sections":[
+      {"title":"Tabs","items":[
+        {"kind":"choice","key":"window.tab_position","title":"Tab Position","value":"top","options":[
+          {"value":"top","title":"Top"},{"value":"left","title":"Left"},{"value":"right","title":"Right"}
+        ]}
+      ]},
+      {"title":"Shell","items":[
+        {"kind":"toggle","key":"shell.integration","title":"Shell Integration","value":true},
+        {"kind":"file","title":"Settings File","button":"Open Settings File"}
+      ]}
+    ]}],"import":{"labels":{},"sources":[],"can_import":false},"labels":{}}
     """
 
     func testShowAndReopenRequestFramesWithoutLayerInvalidation() throws {
@@ -208,6 +215,12 @@ final class DrawnSettingsTests: XCTestCase {
         view.input(["type":"focus_item", "id":"shell.integration"])
         view.input(["type":"key", "key":"down"])
         XCTAssertEqual(actions.count, 1, "Down must not toggle a setting")
+        let left = try XCTUnwrap(nodes.first { $0.id == "window.tab_position/left" })
+        XCTAssertEqual(left.accessibilityRole(), .radioButton)
+        XCTAssertEqual(left.accessibilityValue() as? Bool, false)
+        XCTAssertTrue(left.accessibilityPerformPress())
+        XCTAssertEqual(actions.last?["key"] as? String, "window.tab_position")
+        XCTAssertEqual(actions.last?["value"] as? String, "left")
         window.contentView = nil
         XCTAssertFalse(toggle.accessibilityPerformPress(), "detached cached pages must ignore stale AX actions")
         XCTAssertFalse(window.isVisible)

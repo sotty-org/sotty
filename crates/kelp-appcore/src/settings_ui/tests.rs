@@ -234,7 +234,7 @@ fn stale_search_and_picker_commits_preserve_new_editor() {
 }
 #[test]
 fn closing_picker_restores_trigger_for_keyboard_reopening() {
-    for method in ["escape", "close", "select", "outside", "blur", "update"] {
+    for method in ["escape", "anchor", "select", "outside", "blur", "update"] {
         let mut p = page();
         activate(&mut p, "nav/appearance");
         activate(&mut p, "theme/dark");
@@ -243,8 +243,14 @@ fn closing_picker_restores_trigger_for_keyboard_reopening() {
             "escape" => {
                 p.input(&json!({"type":"key","key":"escape"}));
             }
-            "close" => {
-                activate(&mut p, "picker_close");
+            "anchor" => {
+                let r = p
+                    .controls
+                    .iter()
+                    .find(|c| c.id == "theme/dark")
+                    .unwrap()
+                    .rect;
+                p.input(&json!({"type":"down","x":r.x + 4.0,"y":r.y + 4.0}));
             }
             "select" => {
                 p.input(&json!({"type":"key","key":"down"}));
@@ -299,12 +305,12 @@ fn pointer_indices_follow_text_scroll_and_utf16_boundaries() {
     let length = value.encode_utf16().count();
     p.input(&json!({"type":"edit_changed","id":"search","text":value,"selection":[length,0],"marked":[0,0]}));
     let width = p.controls.iter().find(|c| c.id == "search").unwrap().rect.w;
-    let geometry = p.edit_geometry(width, p.draft.as_ref());
+    let geometry = p.edit_geometry(width - 22.0, p.draft.as_ref());
     assert!(geometry.offset > 0.0);
     // 用绘制中的实际前缀宽度定位最后一个字符前的插入点；若忽略水平滚动会命中开头。
     let prefix = &value[..value.len() - 1];
     let expected = prefix.encode_utf16().count();
-    let x = EDIT_PAD + p.edit_width(prefix) - geometry.offset;
+    let x = EDIT_PAD + 22.0 + p.edit_width(prefix) - geometry.offset;
     let event = p
         .input(&json!({"type":"edit_pointer","id":"search","x":x,"extend":true}))
         .unwrap();
@@ -322,9 +328,289 @@ fn pointer_indices_follow_text_scroll_and_utf16_boundaries() {
             .is_none()
     );
     p.input(&json!({"type":"edit_changed","id":"search","text":"a😀b","selection":[0,0],"marked":[0,0]}));
-    let x = EDIT_PAD + p.edit_width("a😀");
+    let x = EDIT_PAD + 22.0 + p.edit_width("a😀");
     let emoji = p
         .input(&json!({"type":"edit_pointer","id":"search","x":x}))
         .unwrap();
     assert_eq!(emoji["index"], 3);
+}
+
+#[test]
+fn dropdown_anchors_under_the_trigger_and_stays_in_the_window() {
+    let mut p = page();
+    activate(&mut p, "nav/appearance");
+    let trigger = p
+        .controls
+        .iter()
+        .find(|c| c.id == "theme/dark")
+        .unwrap()
+        .rect;
+    activate(&mut p, "theme/dark");
+    let menu = p.popup_rect();
+    assert!((menu.x + menu.w - (trigger.x + trigger.w)).abs() < 1.0);
+    assert!((menu.y - (trigger.y + trigger.h + 6.0)).abs() < 1.0);
+    assert!(menu.y + menu.h <= 640.0);
+    assert!(p.controls.iter().any(|c| c.id == "picker_filter"));
+}
+
+#[test]
+fn short_dropdown_skips_the_filter_and_flips_up_when_needed() {
+    let mut p = page();
+    activate(&mut p, "nav/appearance");
+    activate(&mut p, "cursor.style");
+    assert!(!p.controls.iter().any(|c| c.id == "picker_filter"));
+    p.input(&json!({"type":"key","key":"escape"}));
+    p.layout(960.0, 320.0);
+    let trigger = p
+        .controls
+        .iter()
+        .find(|c| c.id == "theme/dark")
+        .unwrap()
+        .rect;
+    activate(&mut p, "theme/dark");
+    let menu = p.popup_rect();
+    assert!(p.picker.is_some());
+    assert!(menu.y + menu.h <= trigger.y + 1.0);
+}
+
+#[test]
+fn keyboard_picker_moves_scroll_and_tab_position_cards_emit_config() {
+    let mut p = page();
+    activate(&mut p, "nav/appearance");
+    activate(&mut p, "theme/dark");
+    for _ in 0..5 {
+        p.input(&json!({"type":"key","key":"down"}));
+    }
+    assert_eq!(p.focus.as_deref(), Some("picker/option/12"));
+    assert!(p.picker_scroll > 0.0);
+    p.input(&json!({"type":"key","key":"escape"}));
+    activate(&mut p, "nav/general");
+    let card = p
+        .controls
+        .iter()
+        .find(|c| c.id == "window.tab_position/left")
+        .unwrap()
+        .clone();
+    assert_eq!(card.role, "layout");
+    assert_eq!(
+        activate(&mut p, &card.id),
+        Some(config("window.tab_position", json!("left")))
+    );
+    assert_eq!(p.controls.iter().filter(|c| c.role == "layout").count(), 3);
+}
+
+#[test]
+fn fixed_dark_theme_paints_dark_even_when_the_host_is_light() {
+    let mut p = page();
+    let mut state = (*p.state).clone();
+    state["chrome"] = json!({
+        "mode": "fixed",
+        "appearance": "dark",
+        "light": state["chrome"]["dark"],
+        "dark": state["chrome"]["dark"],
+    });
+    p.update(state);
+    assert!(p.chrome.palette(false).text.r > 128);
+    assert_eq!(
+        p.chrome.palette(false).background,
+        p.chrome.palette(true).background
+    );
+}
+
+#[test]
+fn configured_theme_drives_the_settings_chrome_colors() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, "theme = \"Dracula\"\n").unwrap();
+    let settings = SettingsWindow::new(
+        Env {
+            home: Some(temp.path().into()),
+            xdg_config_home: Some(temp.path().into()),
+        },
+        Some(path),
+    );
+    let view = settings.view();
+    assert_eq!(view["chrome"]["mode"], "fixed");
+    let mut p = SettingsPage::default();
+    p.update(view);
+    assert_eq!(p.chrome.fixed, Some(true));
+    let palette = p.chrome.palette(false);
+    assert_eq!(palette, p.chrome.palette(true));
+    assert_ne!(palette.background, Chrome::default().dark.background);
+    assert_ne!(palette.background, Chrome::default().light.background);
+}
+
+#[test]
+fn chrome_palette_follows_color_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "theme = \"Kelp Dark\"\n\n[colors.ui]\nchrome_background = \"#112233\"\n",
+    )
+    .unwrap();
+    let settings = SettingsWindow::new(
+        Env {
+            home: Some(temp.path().into()),
+            xdg_config_home: Some(temp.path().into()),
+        },
+        Some(path),
+    );
+    let view = settings.view();
+    assert_eq!(view["chrome"]["light"]["background"], "#112233");
+    assert_eq!(view["chrome"]["dark"]["background"], "#112233");
+}
+
+#[test]
+fn shortcut_rows_keep_keys_and_actions_on_the_command_line() {
+    let mut p = page();
+    activate(&mut p, "nav/shortcuts");
+    let titles: Vec<_> = p
+        .labels
+        .iter()
+        .filter(|l| l.id.starts_with("label/command/"))
+        .cloned()
+        .collect();
+    assert!(titles.len() > 3);
+    assert!(titles[1].rect.y - titles[0].rect.y <= 40.0);
+    for label in &titles {
+        let id = label.id.strip_prefix("label/command/").unwrap();
+        let controls: Vec<_> = p
+            .controls
+            .iter()
+            .filter(|c| c.id.starts_with(&format!("shortcut/{id}/")))
+            .collect();
+        assert!(!controls.is_empty(), "{id}");
+        for c in controls {
+            assert!(
+                c.rect.y < label.rect.y + label.rect.h && c.rect.y + c.rect.h > label.rect.y,
+                "{} is not on the command line",
+                c.id
+            );
+        }
+    }
+}
+
+#[test]
+fn customized_shortcut_shows_restore_after_the_key_chip() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, "[shortcuts]\nnew_tab=['cmd+ctrl+y']\n").unwrap();
+    let settings = SettingsWindow::new(
+        Env {
+            home: Some(temp.path().into()),
+            xdg_config_home: Some(temp.path().into()),
+        },
+        Some(path),
+    );
+    let view = settings.view();
+    let mut p = SettingsPage::default();
+    p.update(view);
+    activate(&mut p, "nav/shortcuts");
+    let rect = |id: &str| {
+        p.controls
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .rect
+    };
+    let change = rect("shortcut/new_tab/change/0");
+    let remove = rect("shortcut/new_tab/remove/0");
+    let add = rect("shortcut/new_tab/add");
+    let restore = rect("shortcut/new_tab/restore");
+    for r in [change, remove, add, restore] {
+        assert!(r.y < change.y + change.h && r.y + r.h > change.y);
+    }
+    assert!(change.x < remove.x && remove.x < add.x && add.x < restore.x);
+}
+
+#[test]
+fn recording_replaces_the_key_chip_in_place() {
+    let mut p = page();
+    let mut state = (*p.state).clone();
+    state["_ui"] = json!({
+        "recording_command": "new_window",
+        "recording_index": 0,
+        "capturing": true,
+    });
+    p.update(state);
+    activate(&mut p, "nav/shortcuts");
+    let recording = p
+        .controls
+        .iter()
+        .find(|c| c.id == "shortcut/new_window/recording")
+        .unwrap();
+    let title = p
+        .labels
+        .iter()
+        .find(|l| l.id == "label/command/new_window")
+        .unwrap();
+    assert!(
+        recording.rect.y < title.rect.y + title.rect.h
+            && recording.rect.y + recording.rect.h > title.rect.y
+    );
+    let cancel = p
+        .controls
+        .iter()
+        .find(|c| c.id == "shortcut/cancel")
+        .unwrap();
+    assert_eq!(cancel.rect.y, recording.rect.y);
+    assert_eq!(cancel.rect.h, recording.rect.h);
+    assert!(!p.labels.iter().any(|l| l.id == "recording/new_window"));
+    assert!(!p.controls.iter().any(|c| {
+        c.id.starts_with("shortcut/new_window/remove/") || c.id == "shortcut/new_window/add"
+    }));
+    let next = p
+        .labels
+        .iter()
+        .find(|l| l.id == "label/command/new_tab")
+        .unwrap();
+    assert_eq!(next.rect.y - title.rect.y, 38.0);
+}
+
+#[test]
+fn focus_ring_follows_keyboard_navigation_not_mouse_clicks() {
+    let mut p = page();
+    p.input(&json!({"type":"down","x":10,"y":120}));
+    assert!(!p.keyboard);
+    p.input(&json!({"type":"key","key":"tab"}));
+    assert!(p.keyboard);
+    p.input(&json!({"type":"down","x":10,"y":120}));
+    assert!(!p.keyboard);
+}
+
+#[test]
+fn override_equal_to_default_hides_restore_and_customized_filter() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, "[shortcuts]\nopen_settings = ['cmd+,']\n").unwrap();
+    let settings = SettingsWindow::new(
+        Env {
+            home: Some(temp.path().into()),
+            xdg_config_home: Some(temp.path().into()),
+        },
+        Some(path),
+    );
+    let view = settings.view();
+    let row = view["shortcuts"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "open_settings")
+        .unwrap();
+    assert_eq!(row["customized"], false);
+    let mut p = SettingsPage::default();
+    p.update(view);
+    activate(&mut p, "nav/shortcuts");
+    assert!(
+        !p.controls
+            .iter()
+            .any(|c| c.id == "shortcut/open_settings/restore")
+    );
+    activate(&mut p, "filter/customized");
+    assert!(
+        !p.labels
+            .iter()
+            .any(|l| l.id == "label/command/open_settings")
+    );
 }

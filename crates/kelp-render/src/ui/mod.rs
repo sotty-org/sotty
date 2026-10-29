@@ -173,6 +173,20 @@ pub enum Icon {
     Restart,
     /// 手机的轮廓：竖着的圆角矩形，靠下一道短横线，不填色：共享给 iPhone
     Phone,
+    /// 齿轮：圆环加八根短齿
+    Gear,
+    /// 调色板：圆环里三个色点
+    Palette,
+    /// 鼠标轮廓：圆角胶囊加中间一道短竖线
+    Mouse,
+    /// 键盘：圆角矩形轮廓加键位点
+    Keyboard,
+    /// 向下的箭头落进托盘：导入
+    Import,
+    /// 放大镜
+    Search,
+    /// 向上的箭头：和 `Chevron` 成对用在弹出按钮上
+    ChevronUp,
 }
 
 #[derive(Clone, Debug, PartialEq)]

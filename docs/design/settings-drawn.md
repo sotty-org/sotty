@@ -13,9 +13,19 @@
 
 ## 视觉与交互
 
-General、Appearance、Controls、Shortcuts、Import 全部使用同一套布局。侧栏默认 220 pt、导航行 30 pt、圆角 6 pt，沿用终端的语义配色和 UI 文字绘制。页内展示终端预览；不增加常驻右侧预览栏。
+General、Appearance、Controls、Shortcuts、Import 全部使用同一套布局。侧栏默认 220 pt、导航行 30 pt、圆角 6 pt，沿用终端的语义配色和 UI 文字绘制。
 
-支持搜索、数字输入与增减、字体/主题过滤弹层、回退字体、快捷键录制与恢复、导入预览。Tab/Shift-Tab 导航，Space/Return 激活，方向键选择，Escape 取消。配置未返回保存成功前不伪装成已保存。
+窗口配色跟随当前终端主题：`SettingsWindow::view` 输出 `chrome`，固定主题按主题自己的明暗，跟随系统时按宿主明暗选一边，`[colors.ui]` 的覆盖项也算进去；侧栏、内容、控件、菜单和页内预览都用同一套 `UiColors`，不再固定用 Kelp Light/Dark 的内置色。
+
+侧栏五个分类各有自绘图标（齿轮、调色板、鼠标、键盘、导入托盘），搜索框左侧是放大镜。`window.tab_position` 用三张窗口示意图（Top / Left / Right）代替下拉，选中项用强调色描边。
+
+下拉控件（主题、光标样式、字体）改成锚定在控件下方的菜单：右侧对齐、放不下时翻到上方、长列表带过滤框并可在菜单内滚动。菜单用主题的 `overlay` 底色、圆角和阴影，点外部或按 Escape 关闭。
+
+Shortcuts 每条命令一行：左边名称，右边按键胶囊（点按进入录制）、移除 `×`、新增 `+` 和 `Restore Default`；没有绑定时显示 `Add Shortcut`。`Restore Default` 和 `Customized` 筛选按“实际绑定与内置默认是否不同”判断，配置文件里写了和默认相同的显式项不算自定义。录制时被改的胶囊原地变成 `Press keys…`，Cancel 在同一行，不再另起提示行；出错信息仍单列在行下。分组标题和行分隔线保留。
+
+焦点环只在键盘导航（Tab、方向键、VoiceOver 定位）时出现；鼠标点击按键胶囊、`×`、`+` 和 `Restore Default` 不再留下蓝色描边。
+
+支持搜索、数字输入与增减、字体/主题过滤、回退字体、快捷键录制与恢复、导入预览。Tab/Shift-Tab 导航，Space/Return 激活，方向键在菜单内选择，Escape 取消。配置未返回保存成功前不伪装成已保存。
 
 ## 显示与验证边界
 
@@ -32,11 +42,12 @@ General、Appearance、Controls、Shortcuts、Import 全部使用同一套布局
 
 ## 手动验收（集中执行）
 
-1. 首次打开、关闭后重开 Settings，切换五个分类；确认无白屏，窗口按钮和拖动正常。
-2. 搜索并修改数字、字体和主题；输入中文、粘贴、选区、撤销、取消，再检查重开后的保存结果。
-3. 录制快捷键（包括 Cmd+W）、制造冲突并取消；确认只在录制时拦截按键。
-4. 检查导入预览与文件选择；确认前核对目标文件，避免用真实配置做破坏性试验。
-5. 深浅色、缩小窗口、滚动、跨屏缩放和 VoiceOver 遍历/聚焦/激活。
+1. 首次打开、关闭后重开 Settings，切换五个分类；确认无白屏，窗口按钮和拖动正常，配色与终端当前主题一致（固定主题时不受系统明暗影响）。
+2. 逐个打开主题、光标样式、字体下拉；确认菜单贴着控件、能在窗口内滚动、点外部或 Escape 关闭；改 Tab Position 的示意图后终端布局随之变化。
+3. 搜索并修改数字、字体和主题；输入中文、粘贴、选区、撤销、取消，再检查重开后的保存结果。
+4. 抽查 Shortcuts 列表：每条命令只占一行，按键胶囊、`×`、`+`、`Restore Default` 不互相挤压；录制时胶囊原地变成 `Press keys…`、Cancel 同行；鼠标点按键不出现焦点环，Tab 导航时才出现；录制（包括 Cmd+W）、制造冲突并取消；确认只在录制时拦截按键。
+5. 检查导入预览与文件选择；确认前核对目标文件，避免用真实配置做破坏性试验。
+6. 深浅色、缩小窗口、滚动、跨屏缩放和 VoiceOver 遍历/聚焦/激活（Tab Position 三张图读作单选项）。
 
 ## 全窗口阶段验证（2026-10-29）
 
@@ -60,6 +71,19 @@ General、Appearance、Controls、Shortcuts、Import 全部使用同一套布局
 cd /Users/henrylo/Documents/myproject/hjdm-labs/kelp-worktrees/settings-drawn
 ./scripts/macos-dev.sh debug --run
 ```
+
+## 配色、下拉与图标（2026-10-29）
+
+本轮在 `dev/kelp-settings-drawn` 工作树上改，未提交。
+
+- 窗口配色改由 `SettingsWindow::view` 的 `chrome` 提供：固定主题按主题自己的明暗，跟随系统时按宿主明暗；侧栏、内容、控件、菜单和页内预览共用这一套 `UiColors`。
+- 下拉从整屏面板改成锚定菜单：右侧对齐、放不下翻到上方、长列表带过滤框并在菜单内滚动，点外部或 Escape 关闭。`window.tab_position` 改成 Top / Left / Right 三张示意图。
+- 新增自绘图标：齿轮、调色板、鼠标、键盘、导入托盘、放大镜、上箭头。
+- Rust：appcore lib 1433 passed、0 failed、12 ignored；settings_ui 28 passed；离屏 `settings_drawn` 2 passed，其中固定主题在宿主明暗两种取值下渲染结果逐字节相同；kelp-render 162 + 166 + 1 passed；kelp-ffi 64 passed；`cargo fmt`、clippy 全目标 `-D warnings` 通过。
+- Swift 全套：425 passed、0 failed、3 skipped。日志 `/tmp/kelp-swift-all.log`。
+- 合并前全量复查：workspace 2714 passed、0 failed、27 ignored；Swift 425 passed、0 failed、3 skipped；`cargo fmt --check`、workspace clippy 全目标 `-D warnings` 通过。日志 `/tmp/kelp-merge-workspace-test.log`、`/tmp/kelp-swift-merge.log`。
+- 已目视检查 18 张离屏截图（General 明暗、Appearance 下拉明暗、Shortcuts 明暗及录制态、Import 亮色），存于 `/tmp/kelp-settings-new/`，未入库。
+- 没有显示真实窗口、没有注入系统事件、没有安装 App；真窗口显示与性能仍未验证。
 
 ## 历史验证：General 内容区阶段（2026-10-29）
 

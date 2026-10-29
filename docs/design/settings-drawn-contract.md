@@ -2,7 +2,16 @@
 
 用户已确定独立窗口、左侧分类、窗口内全部自绘，并复用终端设计原语。HTML 定稿见 `design/kelp-settings-prototype` 的 `docs/design/settings-prototype/`。
 
-本轮沿用 `kelp_settings_page_*` 句柄和 ABI 签名。`update` 的整窗配置 JSON 可附加 `_ui`：`recording_command`（string/null）、`capturing`（bool）、`shortcut_notice`（{command,message}/null）、`fonts`（string[]，宿主列出的字体）、`unavailable_classes`（string[]）。Rust 持有分类、搜索、展开、滚动和表单草稿；快捷键录制会话沿用现有 Swift 模型，校验、冲突和持久化仍由 Rust 处理。
+本轮沿用 `kelp_settings_page_*` 句柄和 ABI 签名。`update` 的整窗配置 JSON 带 Rust 生成的 `chrome`（窗口配色），可附加 `_ui`：`recording_command`（string/null）、`recording_index`（number/null，正在替换的绑定下标，null 表示新增）、`capturing`（bool）、`shortcut_notice`（{command,message}/null）、`fonts`（string[]，宿主列出的字体）、`unavailable_classes`（string[]）。Rust 持有分类、搜索、展开、滚动和表单草稿；快捷键录制会话沿用现有 Swift 模型，校验、冲突和持久化仍由 Rust 处理。
+
+## 窗口配色
+
+`chrome` 由 `SettingsWindow::view` 按当前终端主题生成，Swift 原样转发，不自己拼颜色：
+
+- `mode`：`system` 时窗口按宿主明暗在 `light`、`dark` 里选一整套；`fixed` 时按 `appearance` 选，宿主明暗不参与。
+- `light`、`dark`：`background`、`panel`、`hover`、`separator`、`text`、`text_dim`、`accent`、`error`、`overlay`、`overlay_border`、`overlay_text`、`terminal_bg`、`terminal_fg`，都是 `#rrggbb`。
+
+缺字段或解析失败时 Rust 退回自带的 Kelp Light/Dark，不阻塞窗口。配色只影响这一页的绘制，写入配置仍走原有事务。
 
 ## 输入与返回
 
@@ -27,9 +36,15 @@
 
 Swift 处理宿主事件后可同步更新模型，必须在 FFI input 返回后执行。所有配置写入沿用 `SettingsModel.send`，不能在布局或绘制时写入。
 
+## 下拉与缩略图
+
+`popup` 控件点开后在控件下方锚定一个菜单（右侧对齐、不超出内容区）；下方放不下就翻到上方，列表超出高度时在菜单里滚动，主题这类长列表顶部带 `picker_filter` 过滤框。菜单用不透明的 `overlay` 底色、圆角和阴影；点菜单外或按 Escape 关闭，不再有整屏面板和 `picker_close` 控件。
+
+`window.tab_position` 不再是下拉，而是三张 `role:"layout"` 的窗口缩略图（top/left/right），id 为 `window.tab_position/{value}`，activate 返回原来的配置 action。
+
 ## 无障碍与编辑
 
-全部节点保留，屏外节点可请求 focus_item 滚动到可见区域。role 增加 `textbox`，value 为文本，rect 为编辑框；开始编辑由 activate 返回 host edit。Swift 只存输入法/文本系统所需的临时编辑状态，文本、选择和 marked 状态同步回 Rust 绘制。返回数据中缺少当前编辑节点时取消编辑，避免已离开页面的编辑提交到另一控件。
+全部节点保留，屏外节点可请求 focus_item 滚动到可见区域。role 增加 `textbox`（value 为文本，rect 为编辑框）、`layout`（缩略图，Swift 映射成 radioButton）；开始编辑由 activate 返回 host edit。Swift 只存输入法/文本系统所需的临时编辑状态，文本、选择和 marked 状态同步回 Rust 绘制。返回数据中缺少当前编辑节点时取消编辑，避免已离开页面的编辑提交到另一控件。
 
 ## 显示
 

@@ -5,7 +5,8 @@ mod paint;
 mod tests;
 
 use kelp_render::font::ui_text::UiTextSystem;
-use kelp_render::ui::{Rect, UiFont, Weight};
+use kelp_render::theme::Theme;
+use kelp_render::ui::{Rect, Rgba, UiFont, Weight};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -14,9 +15,127 @@ const BODY_TOP: f32 = 100.0;
 const ROW: f32 = crate::tabbar::ROW_HEIGHT;
 const EDIT_SIZE: f32 = 12.0;
 const EDIT_PAD: f32 = 10.0;
+/// 下拉菜单的内边距、行高、最大高度，以及列表超过多少项时给过滤框。
+const MENU_PAD: f32 = 5.0;
+const MENU_ROW: f32 = 28.0;
+const MENU_MAX: f32 = 340.0;
+const MENU_FILTER: f32 = 34.0;
+const MENU_FILTER_MIN: usize = 9;
 struct EditGeometry {
     caret: f32,
     offset: f32,
+}
+
+/// 整窗的语义配色，来自终端当前主题（`settings.rs` 的 `chrome` 字段）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Palette {
+    background: Rgba,
+    panel: Rgba,
+    hover: Rgba,
+    separator: Rgba,
+    text: Rgba,
+    text_dim: Rgba,
+    accent: Rgba,
+    error: Rgba,
+    overlay: Rgba,
+    overlay_border: Rgba,
+    overlay_text: Rgba,
+    terminal_bg: Rgba,
+    terminal_fg: Rgba,
+}
+
+impl Palette {
+    fn of(theme: &Theme) -> Self {
+        let ui = &theme.ui;
+        let rgb = |c: kelp_core::Rgb| Rgba::rgb(c.r, c.g, c.b);
+        Self {
+            background: ui.tab_bar_bg,
+            panel: ui.tab_active_bg,
+            hover: ui.tab_hover_bg,
+            separator: ui.separator,
+            text: ui.text,
+            text_dim: ui.text_dim,
+            accent: ui.accent,
+            error: ui.status_error,
+            overlay: ui.overlay_bg,
+            overlay_border: ui.overlay_border,
+            overlay_text: ui.overlay_text,
+            terminal_bg: rgb(theme.terminal.bg),
+            terminal_fg: rgb(theme.terminal.fg),
+        }
+    }
+
+    fn parse(v: &Value) -> Option<Self> {
+        let hex = |key: &str| {
+            let s = v[key].as_str()?.strip_prefix('#')?;
+            if s.len() != 6 || !s.is_ascii() {
+                return None;
+            }
+            Some(Rgba::rgb(
+                u8::from_str_radix(&s[..2], 16).ok()?,
+                u8::from_str_radix(&s[2..4], 16).ok()?,
+                u8::from_str_radix(&s[4..], 16).ok()?,
+            ))
+        };
+        Some(Self {
+            background: hex("background")?,
+            panel: hex("panel")?,
+            hover: hex("hover")?,
+            separator: hex("separator")?,
+            text: hex("text")?,
+            text_dim: hex("text_dim")?,
+            accent: hex("accent")?,
+            error: hex("error")?,
+            overlay: hex("overlay")?,
+            overlay_border: hex("overlay_border")?,
+            overlay_text: hex("overlay_text")?,
+            terminal_bg: hex("terminal_bg")?,
+            terminal_fg: hex("terminal_fg")?,
+        })
+    }
+}
+
+/// `fixed` 是固定主题自己的明暗（`None` 跟随宿主）；两套配色在 `system` 模式下按宿主明暗选。
+#[derive(Clone, Copy, Debug)]
+struct Chrome {
+    fixed: Option<bool>,
+    light: Palette,
+    dark: Palette,
+}
+
+impl Default for Chrome {
+    fn default() -> Self {
+        Self {
+            fixed: None,
+            light: Palette::of(&Theme::light()),
+            dark: Palette::of(&Theme::dark()),
+        }
+    }
+}
+
+impl Chrome {
+    fn parse(v: &Value) -> Option<Self> {
+        let mode = v["mode"].as_str()?;
+        let fixed = match mode {
+            "system" => None,
+            "fixed" => Some(v["appearance"].as_str()? == "dark"),
+            _ => return None,
+        };
+        Some(Self {
+            fixed,
+            light: Palette::parse(&v["light"])?,
+            dark: Palette::parse(&v["dark"])?,
+        })
+    }
+
+    fn palette(&self, host_dark: bool) -> Palette {
+        match self.fixed {
+            Some(true) => self.dark,
+            Some(false) => self.light,
+            None if host_dark => self.dark,
+            None => self.light,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +154,6 @@ struct Choice {
 #[derive(Clone, Debug)]
 struct Picker {
     id: String,
-    title: String,
     current: Value,
     choices: Vec<Choice>,
 }
@@ -46,7 +164,6 @@ enum Action {
     Pick(Picker),
     Edit(String, String),
     Filter(String),
-    ClosePicker,
 }
 #[derive(Clone, Debug)]
 struct Control {
@@ -93,13 +210,17 @@ pub struct SettingsPage {
     content_height: f32,
     picker_scroll: f32,
     picker: Option<Picker>,
+    picker_rect: Option<Rect>,
+    picker_list: Rect,
     text_system: Option<Arc<UiTextSystem>>,
     draft: Option<Draft>,
     focus: Option<String>,
     hover: Option<String>,
     pressed: Option<String>,
     focused: bool,
+    keyboard: bool,
     dark: bool,
+    chrome: Chrome,
     notice: Option<String>,
     highlight: Option<String>,
     controls: Vec<Control>,
@@ -125,13 +246,17 @@ impl Default for SettingsPage {
             content_height: 0.0,
             picker_scroll: 0.0,
             picker: None,
+            picker_rect: None,
+            picker_list: Rect::new(0.0, 0.0, 1.0, 1.0),
             text_system: None,
             draft: None,
             focus: None,
             hover: None,
             pressed: None,
             focused: false,
+            keyboard: false,
             dark: true,
+            chrome: Chrome::default(),
             notice: None,
             highlight: None,
             controls: Vec::new(),
@@ -184,6 +309,7 @@ impl SettingsPage {
         // 保存后、文件重载后不能继续应用旧下拉列表中的复合配置值。
         let changed_config =
             self.state["pages"] != state["pages"] || self.state["problem"] != state["problem"];
+        self.chrome = Chrome::parse(&state["chrome"]).unwrap_or_default();
         self.state = Arc::new(state);
         if changed_config {
             self.close_picker();
@@ -221,17 +347,13 @@ impl SettingsPage {
         )
     }
     fn popup_rect(&self) -> Rect {
-        let v = self.viewport();
-        Rect::new(
-            v.x + 16.0,
-            TITLE + 16.0,
-            (v.w - 32.0).max(90.0),
-            (self.height - TITLE - 32.0).max(70.0),
-        )
+        self.picker_rect.unwrap_or_else(|| {
+            let v = self.viewport();
+            Rect::new(v.x + 16.0, TITLE + 16.0, (v.w - 32.0).max(90.0), 70.0)
+        })
     }
     fn popup_list_rect(&self) -> Rect {
-        let r = self.popup_rect();
-        Rect::new(r.x, r.y + 80.0, r.w, (r.h - 90.0).max(1.0))
+        self.picker_list
     }
     fn region_clip(&self, region: Region) -> Rect {
         match region {
@@ -294,8 +416,9 @@ impl SettingsPage {
         if !x.is_finite() {
             return None;
         }
-        let geometry = self.edit_geometry(c.rect.w, Some(draft));
-        let target = x - EDIT_PAD + geometry.offset;
+        let lead = if id == "search" { 22.0 } else { 0.0 };
+        let geometry = self.edit_geometry(c.rect.w - lead, Some(draft));
+        let target = x - EDIT_PAD - lead + geometry.offset;
         let mut index = 0;
         let mut distance = target.abs();
         let mut utf16 = 0;
@@ -512,6 +635,11 @@ impl SettingsPage {
                 Some(host("shortcut_cancel"))
             }
             Action::Pick(picker) => {
+                self.focus = picker
+                    .choices
+                    .iter()
+                    .position(|c| c.value == picker.current)
+                    .map(|i| format!("picker/option/{i}"));
                 self.picker = Some(picker);
                 self.filter.clear();
                 self.picker_scroll = 0.0;
@@ -548,10 +676,6 @@ impl SettingsPage {
                 self.relayout();
                 None
             }
-            Action::ClosePicker => {
-                self.close_picker();
-                None
-            }
         }
     }
     fn close_picker(&mut self) {
@@ -559,10 +683,45 @@ impl SettingsPage {
             self.focus = Some(picker.id);
             self.draft = None;
             self.filter.clear();
+            self.picker_rect = None;
+            self.picker_list = Rect::new(0.0, 0.0, 1.0, 1.0);
             self.relayout();
         }
     }
+    /// 键盘在菜单里移动时把选中的那一行滚进可见范围。
+    fn reveal_picker_focus(&mut self) {
+        let Some(index) = self
+            .focus
+            .as_deref()
+            .and_then(|id| id.strip_prefix("picker/option/"))
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return;
+        };
+        let Some(picker) = self.picker.clone() else {
+            return;
+        };
+        let query = self.filter.to_lowercase();
+        let position = picker
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.label.to_lowercase().contains(&query))
+            .position(|(i, _)| i == index);
+        let Some(position) = position else {
+            return;
+        };
+        let visible = (self.picker_list.h / MENU_ROW).floor().max(1.0);
+        let position = position as f32;
+        if position < self.picker_scroll {
+            self.picker_scroll = position;
+        } else if position >= self.picker_scroll + visible {
+            self.picker_scroll = position - visible + 1.0;
+        }
+        self.relayout();
+    }
     fn advance(&mut self, back: bool, options: bool) -> Option<Value> {
+        self.keyboard = true;
         let ids: Vec<_> = self
             .controls
             .iter()
@@ -593,7 +752,11 @@ impl SettingsPage {
         };
         self.focus = Some(ids[i].clone());
         self.changed();
-        self.reveal_focus();
+        if options {
+            self.reveal_picker_focus();
+        } else {
+            self.reveal_focus();
+        }
         None
     }
     fn commit(&mut self, id: &str, value: &str) -> Option<Value> {
@@ -677,6 +840,7 @@ impl SettingsPage {
                 None
             }
             "down" => {
+                self.keyboard = false;
                 if y < TITLE && x >= 90.0 {
                     return Some(host("drag_window"));
                 }
@@ -704,6 +868,7 @@ impl SettingsPage {
                 if self.controls.iter().any(|c| c.id == id && c.enabled) {
                     self.focus = Some(id.into());
                     self.focused = true;
+                    self.keyboard = true;
                     self.changed();
                     self.reveal_focus();
                 }
@@ -723,6 +888,7 @@ impl SettingsPage {
             }
             "focus" => {
                 self.focused = event["active"] == true;
+                self.keyboard = event["keyboard"] == true;
                 if !self.focused {
                     self.pressed = None;
                     self.close_picker();
@@ -839,7 +1005,7 @@ impl SettingsPage {
         let mut nodes:Vec<_>=self.labels.iter().filter(|l|self.picker.is_none()||l.region==Region::Popup).map(|l|json!({"id":l.id,"role":"text","label":l.text,"enabled":true,"rect":[l.rect.x,l.rect.y,l.rect.w,l.rect.h],"focused":false,"clip":({let r=self.region_clip(l.region);json!([r.x,r.y,r.w,r.h])})})).collect();
         nodes.extend(self.controls.iter().filter(|c|self.picker.is_none()||c.region==Region::Popup).map(|c|{
             let draft=self.draft.as_ref().filter(|d|d.id==c.id);
-            json!({"id":c.id,"role":c.role,"label":c.label,"value":draft.map(|d|json!(d.text)).unwrap_or_else(||c.value.clone()),"enabled":c.enabled,"rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],"focused":self.focused&&Some(&c.id)==self.focus.as_ref(),"selected":c.selected,"expanded":self.picker.as_ref().is_some_and(|p|p.id==c.id),"selection":draft.map(|d|d.selection),"marked":draft.map(|d|d.marked),"clip":({let r=self.control_clip(c);json!([r.x,r.y,r.w,r.h])})})
+            json!({"id":c.id,"role":c.role,"label":c.label,"value":if c.role=="layout"{json!(c.selected)}else{draft.map(|d|json!(d.text)).unwrap_or_else(||c.value.clone())},"enabled":c.enabled,"rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],"focused":self.focused&&Some(&c.id)==self.focus.as_ref(),"selected":c.selected,"expanded":self.picker.as_ref().is_some_and(|p|p.id==c.id),"selection":draft.map(|d|d.selection),"marked":draft.map(|d|d.marked),"clip":({let r=self.control_clip(c);json!([r.x,r.y,r.w,r.h])})})
         }));
         json!(nodes)
     }

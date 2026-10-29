@@ -1,5 +1,38 @@
 [
   {
+    "chrome": {
+      "dark": {
+        "accent": "#4466ff",
+        "background": "#1c1c20",
+        "error": "#eb645a",
+        "hover": "#28282e",
+        "overlay": "#1c1c20",
+        "overlay_border": "#464650",
+        "overlay_text": "#dcdce4",
+        "panel": "#34343c",
+        "separator": "#3a3a42",
+        "terminal_bg": "#000000",
+        "terminal_fg": "#e5e5e5",
+        "text": "#ececf2",
+        "text_dim": "#9696a0"
+      },
+      "light": {
+        "accent": "#0969da",
+        "background": "#ececf0",
+        "error": "#c4362b",
+        "hover": "#e2e2e8",
+        "overlay": "#f6f6f8",
+        "overlay_border": "#d0d0d8",
+        "overlay_text": "#1f1f24",
+        "panel": "#ffffff",
+        "separator": "#d0d0d8",
+        "terminal_bg": "#ffffff",
+        "terminal_fg": "#1f2328",
+        "text": "#1f1f24",
+        "text_dim": "#6e6e78"
+      },
+      "mode": "system"
+    },
     "import": {
       "can_import": false,
       "labels": {
@@ -1041,6 +1074,40 @@
     }
   },
   {
+    "chrome": {
+      "appearance": "dark",
+      "dark": {
+        "accent": "#81a1c1",
+        "background": "#353b47",
+        "error": "#c36a72",
+        "hover": "#3f4551",
+        "overlay": "#353b47",
+        "overlay_border": "#4d535f",
+        "overlay_text": "#d8dee9",
+        "panel": "#494f5a",
+        "separator": "#4d535f",
+        "terminal_bg": "#2e3440",
+        "terminal_fg": "#d8dee9",
+        "text": "#d8dee9",
+        "text_dim": "#949aa5"
+      },
+      "light": {
+        "accent": "#81a1c1",
+        "background": "#353b47",
+        "error": "#c36a72",
+        "hover": "#3f4551",
+        "overlay": "#353b47",
+        "overlay_border": "#4d535f",
+        "overlay_text": "#d8dee9",
+        "panel": "#494f5a",
+        "separator": "#4d535f",
+        "terminal_bg": "#2e3440",
+        "terminal_fg": "#d8dee9",
+        "text": "#d8dee9",
+        "text_dim": "#949aa5"
+      },
+      "mode": "fixed"
+    },
     "import": {
       "can_import": false,
       "labels": {
@@ -2107,6 +2174,39 @@
     }
   },
   {
+    "chrome": {
+      "dark": {
+        "accent": "#4466ff",
+        "background": "#1c1c20",
+        "error": "#eb645a",
+        "hover": "#28282e",
+        "overlay": "#1c1c20",
+        "overlay_border": "#464650",
+        "overlay_text": "#dcdce4",
+        "panel": "#34343c",
+        "separator": "#3a3a42",
+        "terminal_bg": "#000000",
+        "terminal_fg": "#e5e5e5",
+        "text": "#ececf2",
+        "text_dim": "#9696a0"
+      },
+      "light": {
+        "accent": "#0969da",
+        "background": "#ececf0",
+        "error": "#c4362b",
+        "hover": "#e2e2e8",
+        "overlay": "#f6f6f8",
+        "overlay_border": "#d0d0d8",
+        "overlay_text": "#1f1f24",
+        "panel": "#ffffff",
+        "separator": "#d0d0d8",
+        "terminal_bg": "#ffffff",
+        "terminal_fg": "#1f2328",
+        "text": "#1f1f24",
+        "text_dim": "#6e6e78"
+      },
+      "mode": "system"
+    },
     "import": {
       "can_import": false,
       "labels": {
@@ -3148,6 +3248,39 @@
     }
   },
   {
+    "chrome": {
+      "dark": {
+        "accent": "#4466ff",
+        "background": "#1c1c20",
+        "error": "#eb645a",
+        "hover": "#28282e",
+        "overlay": "#1c1c20",
+        "overlay_border": "#464650",
+        "overlay_text": "#dcdce4",
+        "panel": "#34343c",
+        "separator": "#3a3a42",
+        "terminal_bg": "#000000",
+        "terminal_fg": "#e5e5e5",
+        "text": "#ececf2",
+        "text_dim": "#9696a0"
+      },
+      "light": {
+        "accent": "#0969da",
+        "background": "#ececf0",
+        "error": "#c4362b",
+        "hover": "#e2e2e8",
+        "overlay": "#f6f6f8",
+        "overlay_border": "#d0d0d8",
+        "overlay_text": "#1f1f24",
+        "panel": "#ffffff",
+        "separator": "#d0d0d8",
+        "terminal_bg": "#ffffff",
+        "terminal_fg": "#1f2328",
+        "text": "#1f1f24",
+        "text_dim": "#6e6e78"
+      },
+      "mode": "system"
+    },
     "import": {
       "can_import": false,
       "labels": {

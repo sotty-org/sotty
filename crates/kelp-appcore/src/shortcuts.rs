@@ -212,8 +212,13 @@ impl Snapshot {
             .map(|i| self.bindings[i].as_slice())
     }
 
+    /// 实际绑定和内置默认不同才算自定义。文件里写了和默认一样的显式项时不算，
+    /// 否则 UI 会给出一个点了没有变化的 Restore Default。
     pub fn customized(&self, command: &str) -> bool {
-        self.overrides.get(command).is_some()
+        COMMANDS
+            .iter()
+            .position(|c| c.id == command)
+            .is_some_and(|i| self.bindings[i] != defaults(&COMMANDS[i]))
     }
 
     pub fn lookup(&self, key: Key, mods: Modifiers) -> Option<Action> {

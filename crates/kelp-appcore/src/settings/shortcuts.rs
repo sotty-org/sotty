@@ -486,9 +486,9 @@ mod tests {
         );
     }
     #[test]
-    fn an_explicit_default_override_is_customized_and_can_be_restored() {
+    fn an_explicit_default_override_is_not_customized_but_can_be_restored() {
         let (_dir, mut window, snapshot) = setup("[shortcuts]\nnew_tab = ['cmd+t']\n");
-        assert!(snapshot.customized("new_tab"));
+        assert!(!snapshot.customized("new_tab"));
         let mut request = event(&window, &snapshot, "new_tab", json!([]));
         request["action"] = json!("shortcuts_restore");
         window.handle_shortcut_event(&request, &snapshot, 1);

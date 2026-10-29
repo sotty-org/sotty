@@ -69,6 +69,7 @@ fn settings_changes_persist_and_all_pages_render_in_both_appearances() {
         ("appearance", "-picker"),
         ("appearance", "-preview"),
         ("import", "-preview"),
+        ("shortcuts", "-recording"),
     ] {
         for (name, dark) in [("light", false), ("dark", true)] {
             page.input(&json!({"type":"navigate","page":category}));
@@ -77,6 +78,15 @@ fn settings_changes_persist_and_all_pages_render_in_both_appearances() {
             }
             if scenario == "-preview" {
                 page.input(&json!({"type":"scroll","delta":100000}));
+            }
+            if scenario == "-recording" {
+                let mut state = settings.view();
+                state["_ui"] = json!({
+                    "recording_command": "new_window",
+                    "recording_index": 0,
+                    "capturing": true,
+                });
+                page.update(state);
             }
             page.paint(&mut list, dark);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -114,4 +124,60 @@ fn settings_changes_persist_and_all_pages_render_in_both_appearances() {
             }
         }
     }
+}
+
+#[test]
+fn fixed_theme_paints_the_same_with_either_host_appearance() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    std::fs::write(&path, "theme = \"Dracula\"\n").unwrap();
+    let settings = SettingsWindow::new(
+        Env {
+            home: Some(temp.path().into()),
+            xdg_config_home: Some(temp.path().into()),
+        },
+        Some(path),
+    );
+    let view = settings.view();
+    assert_eq!(view["chrome"]["mode"], "fixed");
+    let mut page = SettingsPage::default();
+    page.update(view.clone());
+    page.set_scale(2.0);
+    let ctx = GpuContext::new().unwrap();
+    let mut renderer = Renderer::new_offscreen(
+        ctx,
+        (1920, 1280),
+        2.0,
+        RenderConfig::default(),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut list = UiList::new(renderer.text_measurer());
+    let mut paint = |dark: bool| {
+        page.paint(&mut list, dark);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut frame = renderer.begin_frame();
+            frame.ui(&mut list);
+            match frame.present() {
+                FrameOutcome::Presented(_) => break,
+                FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                other => panic!("settings frame failed: {other:?}"),
+            }
+        }
+        renderer.read_offscreen().unwrap().2
+    };
+    let light = paint(false);
+    let dark = paint(true);
+    assert_eq!(light, dark);
+    let expected = view["chrome"]["light"]["background"].as_str().unwrap();
+    let expected = &expected[1..];
+    let rgb = [
+        u8::from_str_radix(&expected[..2], 16).unwrap(),
+        u8::from_str_radix(&expected[2..4], 16).unwrap(),
+        u8::from_str_radix(&expected[4..], 16).unwrap(),
+    ];
+    assert_eq!(&light[..3], &rgb);
 }

@@ -186,7 +186,6 @@ impl SettingsPage {
             false,
             Action::Pick(Picker {
                 id: id.into(),
-                title: label.into(),
                 current,
                 choices: options,
             }),
@@ -371,7 +370,11 @@ impl SettingsPage {
                         event: config(key, o["value"].clone()),
                     })
                     .collect();
-                self.choice(key, title, r, item["value"].clone(), choices, enabled);
+                if key == "window.tab_position" {
+                    self.tabs_choice(item, choices, enabled, y);
+                } else {
+                    self.choice(key, title, r, item["value"].clone(), choices, enabled);
+                }
             }
             "font" => {
                 let mut fonts: Vec<_> = self.state["_ui"]["fonts"]
@@ -497,6 +500,30 @@ impl SettingsPage {
             self.para(&format!("problem/{key}"), problem, y, false, true);
         }
     }
+    /// 三个 Tab 位置画成小窗口示意图，比下拉少一次点击，也能直接看出左、上、右的差别。
+    fn tabs_choice(&mut self, item: &Value, choices: Vec<Choice>, enabled: bool, y: &mut f32) {
+        let x = self.sidebar() + 24.0;
+        let w = (self.width - x - 24.0).max(70.0);
+        let (gap, height) = (12.0, 96.0);
+        let count = choices.len().max(1) as f32;
+        let card = ((w - gap * (count - 1.0)) / count).clamp(64.0, 190.0);
+        for (n, choice) in choices.into_iter().enumerate() {
+            let id = format!("window.tab_position/{}", text(&choice.value));
+            self.control(
+                id,
+                &choice.label.clone(),
+                choice.value.clone(),
+                "layout",
+                Rect::new(x + n as f32 * (card + gap), *y - self.scroll, card, height),
+                enabled,
+                choice.value == item["value"],
+                Action::Event(choice.event),
+                Region::Content,
+            );
+        }
+        *y += height + 14.0;
+    }
+
     fn theme(&mut self, item: &Value, y: &mut f32) {
         let labels = &item["labels"];
         let follows = item["value"].is_object();
@@ -688,6 +715,7 @@ impl SettingsPage {
         }
         *y += 44.0;
         let recording = state["_ui"]["recording_command"].as_str();
+        let capturing = state["_ui"]["capturing"] == true;
         let mut group = String::new();
         for command in shortcuts["commands"].as_array().into_iter().flatten() {
             if self.shortcut_filter == "customized" && command["customized"] != true
@@ -701,89 +729,231 @@ impl SettingsPage {
             let g = text(&command["group"]);
             if group != g {
                 if !group.is_empty() {
-                    *y += 18.0;
+                    *y += 10.0;
                 }
                 self.heading(g, y);
                 group = g.into();
             }
             let id = text(&command["id"]);
             let title = text(&command["title"]);
-            let row_id = format!("command/{id}");
-            let (r, _) = self.row(&row_id, title, None, y);
-            self.button(
-                format!("shortcut/{id}/add"),
-                "Add Shortcut",
-                r,
-                enabled,
-                json!({"host":"shortcut_edit","command":id}),
-            );
-            for (i, binding) in command["bindings"]
+            let bindings = command["bindings"]
                 .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                let (r, _) = self.row(
-                    &format!("shortcut/{id}/{i}"),
-                    text(&binding["display"]),
-                    None,
-                    y,
-                );
-                let bw = (r.w - 5.0) / 2.0;
-                self.button(
-                    format!("shortcut/{id}/change/{i}"),
-                    "Change",
-                    Rect::new(r.x, r.y, bw, r.h),
-                    enabled,
-                    json!({"host":"shortcut_edit","command":id,"index":i}),
-                );
-                self.button(
-                    format!("shortcut/{id}/remove/{i}"),
-                    "Remove",
-                    Rect::new(r.x + bw + 5.0, r.y, bw, r.h),
-                    enabled,
-                    json!({"host":"shortcut_remove","command":id,"index":i}),
-                );
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let top = *y;
+            self.separators.push(top - self.scroll);
+            let recording_row = recording == Some(id) && capturing;
+            let (row_height, chip_height) = (38.0, 24.0);
+            let chip_top = top + (row_height - chip_height) / 2.0 - self.scroll;
+            let restore = named(labels, "restore", "Restore Default");
+            let add = named(labels, "add", "Add Shortcut");
+            let cancel = "Cancel";
+            let record = "Press keys…";
+            let cancel_w = if recording_row {
+                (self.measure(cancel, 12.0) + 20.0).max(64.0)
+            } else {
+                0.0
+            };
+            let record_w = if recording_row {
+                (self.measure(record, 12.0) + 20.0).max(96.0)
+            } else {
+                0.0
+            };
+            let restore_w = if !recording_row && command["customized"] == true {
+                (self.measure(&restore, 11.0) + 14.0).max(52.0)
+            } else {
+                0.0
+            };
+            let add_w = if recording_row {
+                0.0
+            } else if bindings.is_empty() {
+                (self.measure(&add, 12.0) + 18.0).max(86.0)
+            } else {
+                22.0
+            };
+            let recording_index = if recording_row {
+                state["_ui"]["recording_index"].as_u64().map(|i| i as usize)
+            } else {
+                None
+            };
+            let mut chips: Vec<(usize, String, f32)> = Vec::new();
+            let mut right = if recording_row {
+                cancel_w
+                    + 8.0
+                    + if recording_index.is_none() {
+                        record_w + 4.0
+                    } else {
+                        0.0
+                    }
+            } else {
+                add_w
+                    + 6.0
+                    + if restore_w > 0.0 {
+                        restore_w + 8.0
+                    } else {
+                        0.0
+                    }
+            };
+            for (i, binding) in bindings.iter().enumerate() {
+                let display = text(&binding["display"]).to_owned();
+                let mut width = (self.measure(&display, 12.0) + 20.0).max(48.0);
+                if Some(i) == recording_index {
+                    width = width.max(record_w);
+                }
+                right += width + if recording_row { 4.0 } else { 22.0 };
+                chips.push((i, display, width));
             }
-            if command["customized"] == true {
-                let r = Rect::new(x, *y - self.scroll, 148.0, 28.0);
-                self.button(
-                    format!("shortcut/{id}/restore"),
-                    "Restore Default",
-                    r,
-                    enabled,
-                    json!({"host":"shortcut_restore","command":id}),
-                );
-                *y += 36.0;
-            }
-            if recording == Some(id) && state["_ui"]["capturing"] == true {
-                self.para(
-                    &format!("recording/{id}"),
-                    &named(
-                        labels,
-                        "record_prompt",
-                        "Press a key combination. Press Escape to cancel.",
-                    ),
-                    y,
-                    false,
-                    false,
-                );
+            let title_w = (w - right - 12.0).max(80.0);
+            let mut rx = x + w;
+            if recording_row {
+                rx -= cancel_w;
                 self.button(
                     "shortcut/cancel",
-                    "Cancel",
-                    Rect::new(x, *y - self.scroll, 100.0, 28.0),
+                    cancel,
+                    Rect::new(rx, chip_top, cancel_w, chip_height),
                     true,
                     host("shortcut_cancel"),
                 );
-                *y += 36.0;
+                rx -= 8.0;
+                if recording_index.is_none() {
+                    rx -= record_w;
+                    self.control(
+                        format!("shortcut/{id}/recording"),
+                        &format!("Recording shortcut for {title}"),
+                        json!(record),
+                        "recording",
+                        Rect::new(rx, chip_top, record_w, chip_height),
+                        false,
+                        false,
+                        Action::Event(Value::Null),
+                        Region::Content,
+                    );
+                    rx -= 4.0;
+                }
+                for (i, display, width) in chips.iter().rev() {
+                    let i = *i;
+                    rx -= *width;
+                    if Some(i) == recording_index {
+                        self.control(
+                            format!("shortcut/{id}/recording"),
+                            &format!("Recording shortcut for {title}"),
+                            json!(record),
+                            "recording",
+                            Rect::new(rx, chip_top, *width, chip_height),
+                            false,
+                            false,
+                            Action::Event(Value::Null),
+                            Region::Content,
+                        );
+                    } else {
+                        self.control(
+                            format!("shortcut/{id}/change/{i}"),
+                            &format!("Change shortcut {display}"),
+                            json!(display),
+                            "keycap",
+                            Rect::new(rx, chip_top, *width, chip_height),
+                            false,
+                            false,
+                            Action::Event(Value::Null),
+                            Region::Content,
+                        );
+                    }
+                    rx -= 4.0;
+                }
+            } else {
+                if restore_w > 0.0 {
+                    rx -= restore_w;
+                    self.control(
+                        format!("shortcut/{id}/restore"),
+                        &restore,
+                        Value::Null,
+                        "textlink",
+                        Rect::new(rx, chip_top, restore_w, chip_height),
+                        enabled,
+                        false,
+                        Action::Event(json!({"host":"shortcut_restore","command":id})),
+                        Region::Content,
+                    );
+                    rx -= 8.0;
+                }
+                if bindings.is_empty() {
+                    rx -= add_w;
+                    self.control(
+                        format!("shortcut/{id}/add"),
+                        &add,
+                        Value::Null,
+                        "keycap",
+                        Rect::new(rx, chip_top, add_w, chip_height),
+                        enabled,
+                        false,
+                        Action::Event(json!({"host":"shortcut_edit","command":id})),
+                        Region::Content,
+                    );
+                } else {
+                    rx -= 22.0;
+                    self.control(
+                        format!("shortcut/{id}/add"),
+                        &add,
+                        Value::Null,
+                        "icon",
+                        Rect::new(rx, chip_top, 22.0, chip_height),
+                        enabled,
+                        false,
+                        Action::Event(json!({"host":"shortcut_edit","command":id})),
+                        Region::Content,
+                    );
+                    rx -= 6.0;
+                }
+                for (i, display, width) in chips.iter().rev() {
+                    let i = *i;
+                    rx -= 18.0;
+                    self.control(
+                        format!("shortcut/{id}/remove/{i}"),
+                        &format!("Remove shortcut {display}"),
+                        Value::Null,
+                        "icon",
+                        Rect::new(rx, chip_top + 3.0, 18.0, chip_height - 6.0),
+                        enabled,
+                        false,
+                        Action::Event(json!({"host":"shortcut_remove","command":id,"index":i})),
+                        Region::Content,
+                    );
+                    rx -= 4.0;
+                    rx -= *width;
+                    self.control(
+                        format!("shortcut/{id}/change/{i}"),
+                        &format!("Change shortcut {display}"),
+                        json!(display),
+                        "keycap",
+                        Rect::new(rx, chip_top, *width, chip_height),
+                        enabled,
+                        false,
+                        Action::Event(json!({"host":"shortcut_edit","command":id,"index":i})),
+                        Region::Content,
+                    );
+                }
             }
+            self.content_label(
+                &format!("label/command/{id}"),
+                title,
+                x,
+                top + 11.0,
+                title_w,
+                13.0,
+                false,
+                false,
+            );
+            let row = Rect::new(x, top - self.scroll, w, row_height);
+            self.targets.push((format!("command/{id}"), row));
+            self.targets.push((title.into(), row));
+            *y = top + row_height;
             if state["_ui"]["shortcut_notice"]["command"] == id
                 && let Some(message) = state["_ui"]["shortcut_notice"]["message"].as_str()
             {
                 self.para(&format!("shortcut-error/{id}"), message, y, false, true);
             }
         }
-        *y += 16.0;
+        *y += 12.0;
         self.button(
             "shortcut/restore_all",
             &named(labels, "restore_all", "Restore All Defaults…"),
@@ -905,40 +1075,17 @@ impl SettingsPage {
     }
     fn build_picker(&mut self) {
         let Some(picker) = self.picker.clone() else {
+            self.picker_rect = None;
+            self.picker_list = Rect::new(0.0, 0.0, 1.0, 1.0);
             return;
         };
-        let r = self.popup_rect();
-        self.label(
-            "picker-title",
-            &picker.title,
-            Rect::new(r.x + 14.0, r.y + 10.0, r.w - 90.0, 20.0),
-            13.0,
-            false,
-            true,
-            Region::Popup,
-        );
-        self.control(
-            "picker_close",
-            "Close",
-            Value::Null,
-            "button",
-            Rect::new(r.x + r.w - 74.0, r.y + 7.0, 64.0, 25.0),
-            true,
-            false,
-            Action::ClosePicker,
-            Region::Popup,
-        );
-        self.control(
-            "picker_filter",
-            "Filter Options",
-            json!(self.filter),
-            "textbox",
-            Rect::new(r.x + 12.0, r.y + 39.0, r.w - 24.0, 28.0),
-            true,
-            false,
-            Action::Edit("picker_filter".into(), self.filter.clone()),
-            Region::Popup,
-        );
+        let vp = self.viewport();
+        let anchor = self
+            .controls
+            .iter()
+            .find(|c| c.id == picker.id)
+            .map(|c| c.rect)
+            .unwrap_or(Rect::new(vp.x + 24.0, BODY_TOP + 24.0, 180.0, 28.0));
         let query = self.filter.to_lowercase();
         let choices: Vec<_> = picker
             .choices
@@ -946,10 +1093,54 @@ impl SettingsPage {
             .enumerate()
             .filter(|(_, c)| c.label.to_lowercase().contains(&query))
             .collect();
-        let visible = ((r.h - 90.0) / ROW).max(1.0);
+        let filter = picker.choices.len() > MENU_FILTER_MIN;
+        let filter_h = if filter { MENU_FILTER } else { 0.0 };
+        // 高度按完整列表算：过滤时菜单不跟着收缩，输入框和宿主文本编辑区不会跳动。
+        let rows = picker.choices.len().max(1) as f32;
+        let content = MENU_PAD * 2.0 + filter_h + rows * MENU_ROW;
+        let below = vp.y + vp.h - 8.0 - (anchor.y + anchor.h + 6.0);
+        let above = anchor.y - 6.0 - (vp.y + 8.0);
+        let available = below.max(above).max(MENU_ROW + MENU_PAD * 2.0);
+        let h = content.min(MENU_MAX).min(available);
+        let w = anchor.w.max(200.0).min((vp.w - 16.0).max(140.0));
+        let x =
+            (anchor.x + anchor.w - w).clamp(vp.x + 8.0, (vp.x + vp.w - 8.0 - w).max(vp.x + 8.0));
+        let y = if content <= below || below >= above {
+            anchor.y + anchor.h + 6.0
+        } else {
+            anchor.y - 6.0 - h
+        };
+        let rect = Rect::new(x, y, w, h);
+        self.picker_rect = Some(rect);
+        let list = Rect::new(
+            x + MENU_PAD,
+            y + MENU_PAD + filter_h,
+            (w - 2.0 * MENU_PAD).max(1.0),
+            (h - 2.0 * MENU_PAD - filter_h).max(MENU_ROW),
+        );
+        self.picker_list = list;
+        let visible = (list.h / MENU_ROW).floor().max(1.0);
         self.picker_scroll = self
             .picker_scroll
             .clamp(0.0, (choices.len() as f32 - visible).max(0.0));
+        if filter {
+            self.control(
+                "picker_filter",
+                "Filter Options",
+                json!(self.filter),
+                "textbox",
+                Rect::new(
+                    x + MENU_PAD,
+                    y + MENU_PAD,
+                    (w - 2.0 * MENU_PAD).max(1.0),
+                    28.0,
+                ),
+                true,
+                false,
+                Action::Edit("picker_filter".into(), self.filter.clone()),
+                Region::Popup,
+            );
+        }
         for (n, (i, choice)) in choices.iter().enumerate() {
             self.control(
                 format!("picker/option/{i}"),
@@ -957,10 +1148,10 @@ impl SettingsPage {
                 json!(choice.value == picker.current),
                 "option",
                 Rect::new(
-                    r.x + 12.0,
-                    r.y + 80.0 + (n as f32 - self.picker_scroll) * ROW,
-                    r.w - 24.0,
-                    ROW - 2.0,
+                    list.x,
+                    list.y + (n as f32 - self.picker_scroll) * MENU_ROW,
+                    list.w,
+                    MENU_ROW - 2.0,
                 ),
                 true,
                 choice.value == picker.current,
@@ -972,7 +1163,7 @@ impl SettingsPage {
             self.label(
                 "picker-empty",
                 "No matching options.",
-                Rect::new(r.x + 16.0, r.y + 86.0, r.w - 32.0, 20.0),
+                Rect::new(list.x + 8.0, list.y + 6.0, (list.w - 16.0).max(1.0), 20.0),
                 12.0,
                 true,
                 false,

@@ -42,6 +42,13 @@ const FOLDER: u16 = 17;
 const SPEAKER: u16 = 18;
 const RESTART: u16 = 19;
 const PHONE: u16 = 20;
+const GEAR: u16 = 21;
+const PALETTE: u16 = 22;
+const MOUSE: u16 = 23;
+const KEYBOARD: u16 = 24;
+const IMPORT: u16 = 25;
+const SEARCH: u16 = 26;
+const CHEVRON_UP: u16 = 27;
 
 /// spinner 每秒一圈，按 8 fps 跳帧（与 kelp-app.md §6.4 一致）
 pub(crate) const SPINNER_FPS: u32 = 8;
@@ -208,6 +215,13 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Speaker => SPEAKER,
                     Icon::Restart => RESTART,
                     Icon::Phone => PHONE,
+                    Icon::Gear => GEAR,
+                    Icon::Palette => PALETTE,
+                    Icon::Mouse => MOUSE,
+                    Icon::Keyboard => KEYBOARD,
+                    Icon::Import => IMPORT,
+                    Icon::Search => SEARCH,
+                    Icon::ChevronUp => CHEVRON_UP,
                 };
                 out.push(UiInstance {
                     rect: snap(*rect, s),

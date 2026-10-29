@@ -92,6 +92,7 @@ final class DrawnSettingsView: NSView {
             "unavailable_classes": classes.filter { NSClassFromString($0) == nil },
             "capturing": model.shortcutDraft?.isCapturing == true,
             "recording_command": model.shortcutDraft?.command as Any? ?? NSNull(),
+            "recording_index": model.shortcutDraft?.replacing as Any? ?? NSNull(),
         ]
         if let notice = model.shortcutNotice {
             temporary["shortcut_notice"] = ["command": notice.command as Any? ?? NSNull(), "message": notice.message]
@@ -451,7 +452,7 @@ final class SettingsAccessibilityElement: NSAccessibilityElement {
         switch row["role"] as? String {
         case "switch": role = .checkBox
         case "popup": role = .popUpButton
-        case "option", "tab": role = .radioButton
+        case "option", "tab", "layout": role = .radioButton
         case "text": role = .staticText
         case "textbox": role = .textField
         default: role = .button
