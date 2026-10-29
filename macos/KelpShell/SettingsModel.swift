@@ -1,12 +1,5 @@
-// 设置窗口（docs/design/settings-window.md、docs/research/settings-pages.md）的模型和窗口。和 Rust
-// 通信（kelp_config_*）的是入口 SettingsWindowController.swift；这个文件和 SettingsState、
-// SettingsPages、SettingsImportPage 只管界面，不 import CKelp，单元测试（SettingsUITests）不用链接
-// Rust。
-//
-// 这里只负责画：显示什么由 Rust 决定（kelp-appcore 的 settings 模块），整窗的状态编成 JSON 交过来
-// （update(json:)）；改设置、按按钮之类的操作编成 JSON 事件交给入口给的 send，Rust 处理完再给新的
-// 状态。给用户看的文案都在 Rust 一侧写好，这里不拼字符串。只有侧栏选了哪一页、搜索框里的字是
-// Swift 自己的状态。
+// 设置窗口的配置与平台动作适配。Rust 提供整窗状态并执行校验/持久化；
+// 正式窗口导航、搜索与布局归 settings_ui。这里保留原生页面的模型辅助方法及快捷键录制会话。
 
 import AppKit
 import SwiftUI

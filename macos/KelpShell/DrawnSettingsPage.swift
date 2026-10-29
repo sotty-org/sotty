@@ -82,10 +82,10 @@ final class DrawnSettingsView: NSView {
     }
 
     func updateFromModel() {
-        guard let model,
-              let data = model.sourceJSON.data(using: .utf8),
-              var state = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else { return }
+        guard let model else { return }
+        // 解不开新状态时清掉旧表单，避免继续操作已失效的配置快照。
+        let data = Data(model.sourceJSON.utf8)
+        var state = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any] ?? [:]
         let classes = model.state.pages.flatMap(\.sections).flatMap(\.items).compactMap(\.requiresClass)
         var temporary: [String: Any] = [
             "fonts": Fonts.all,
