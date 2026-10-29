@@ -28,7 +28,7 @@ input对象kind取值：`text`/`paste`带text；`key`带key字符串和mods整�
 
 state均为独立完整快照，避免丢旧待发状态后破坏delta依赖。待发送状态每view最多一份，覆盖旧目标；正在传的帧必须完成。可靠响应队列有界，溢出关闭连接；读写独立，不能因大state写阻塞读取按键。超长frame、认证失败、握手/写入超时关闭连接。连接/订阅/输入都有上限。认证之前的连接另有上限和退避（见实现边界）。
 
-watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重放未确认输入。iOS进入后台即断连，回前台显式重连/接管。正常租约10秒，控制时每3秒renew。watch/unwatch只订阅内容，切pane不释放实例lease；输入/resize必须已watch该pane，切换后先resize再输入。任何Mac窗口的Take Back Control都收回整个实例，所有现有及之后新建的pane均受该控制域约束。未显示pane不改成手机尺寸，仍跟着桌面布局（控制条占掉网格区顶部一条）。手机的tab布局本地持有，不同步桌面布局。
+watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重放未确认输入。iOS进入后台即断连，回前台显式重连/接管。正常租约10秒，控制时每3秒renew。watch/unwatch只订阅内容，切pane不释放实例lease；输入/resize必须已watch该pane，切换后先resize再输入。任何Mac窗口的Take Back Control都收回整个实例，所有现有及之后新建的pane均受该控制域约束。未显示pane不改成手机尺寸，被控制期间也不跟桌面布局，保持原尺寸（终端区被遮罩盖住）；收回时恢复最新桌面尺寸。手机的tab布局本地持有，不同步桌面布局。
 
 ## 实现边界
 

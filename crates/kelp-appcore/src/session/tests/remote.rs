@@ -351,8 +351,10 @@ fn remote_overlay_requires_explicit_button_release_and_only_covers_owned_pane() 
             .tree(tab)
             .unwrap()
             .layout(&layout_params(w), &mut layout);
-        let button =
-            crate::remote_chrome::button(crate::remote_chrome::bar(layout.rect_of(id).unwrap()));
+        let mask = crate::remote_chrome::Mask::compact(
+            h.app.panes.get(id).unwrap().control_notice().unwrap(),
+        );
+        let button = crate::remote_chrome::button(layout.rect_of(id).unwrap(), &mask);
         let scale = w.scale;
         let at = (
             f64::from(button.x + button.w / 2.0) * scale,

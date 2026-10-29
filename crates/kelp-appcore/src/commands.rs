@@ -72,7 +72,7 @@ pub enum Action {
     Restart,
     /// 打开 Share to iPhone 面板（应用菜单，docs/design/remote-qr-pairing.md）。
     ShareToIPhone,
-    /// 从控制着的设备手里收回控制（和控制条上的按钮一样）：整个 Kelp 被控制时收回全部，否则
+    /// 从控制着的设备手里收回控制（和遮罩上的按钮一样）：整个 Kelp 被控制时收回全部，否则
     /// 收回活动 tab 里被控制的 pane。
     TakeBackControl,
     /// ⌘← ⌘→ ⌘⌫ ⌥← ⌥→：给焦点 pane 发 shell 认得的按键（[`TextEdit::bytes`]），不进菜单。

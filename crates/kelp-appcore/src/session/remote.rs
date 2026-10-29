@@ -63,6 +63,7 @@ impl Session {
         }
         let view = remote::View(remote::id());
         self.remote.views.insert(view, (connection, terminal));
+        self.watched_changed(connection);
         Ok(view)
     }
 
@@ -89,6 +90,7 @@ impl Session {
     ) -> Result<(), Error> {
         let id = self.remote_view(connection, view)?;
         self.remote.views.remove(&view);
+        self.watched_changed(connection);
         if self.remote.instance.is_none()
             && !self
                 .remote
@@ -363,9 +365,14 @@ impl Session {
             self.remote.controlled.remove(&id);
             self.control_changed(id);
         }
+        let watched = self.phone_pane();
         self.remote
             .views
             .retain(|_, (_, p)| self.panes.get(*p).is_some());
+        // 手机在看的终端关了、丢掉了它的 view：遮罩换成这条连接还开着的那个（或者去掉那一行）。
+        if self.phone_pane() != watched {
+            self.instance_mask_changed();
+        }
     }
 
     pub(super) fn remote_deadline(&self) -> Option<Instant> {

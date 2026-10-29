@@ -627,12 +627,12 @@ impl Pane {
     /// 先在锁内让内核 reflow，再通知子进程，这样子进程收到 SIGWINCH 重画时内核已经是新尺寸。
     /// 尺寸先夹到内核支持的范围（`GridSize::clamped`），同一个值交给内核和 PTY。
     ///
-    /// 不在本地控制时，手机改过尺寸的终端保持手机的尺寸；手机没改过的（实例控制下手机没打开的
-    /// 终端）照常跟着桌面的布局：控制条占掉网格区顶部一条以后，它们仍然整个画得下。
+    /// 不在本地控制时只记下桌面的尺寸：终端保持现在的尺寸（手机改过的是手机的，没改过的是被控制
+    /// 前的），被遮罩盖着，桌面看不到；本地收回时换成最新的桌面尺寸（`restore_local_control`）。
     pub fn resize(&mut self, size: GridSize) {
         let size = size.clamped();
         self.control.local_size = size;
-        if !self.control.local && self.control.sized_by.is_some() {
+        if !self.control.local {
             return;
         }
         if size == self.size {
@@ -644,20 +644,9 @@ impl Pane {
         self.send(PtyMsg::Resize(pty_size(size)));
     }
 
-    /// 非本地控制时这个 pane 顶部控制条上的说明。设备名在连接入口已清理。
+    /// 非本地控制时盖住这个 pane 的遮罩上的说明。设备名在连接入口已清理。
     pub fn control_notice(&self) -> Option<crate::remote_chrome::Notice> {
         crate::remote_chrome::Notice::for_terminal(&self.control.owner())
-    }
-
-    /// 手机改过尺寸、不在本地控制时：控制它的设备名和终端现在的尺寸，桌面上把手机看到的范围
-    /// 框出来。谁也没在控制（租约放掉、过期）时没有设备名。
-    pub fn phone_frame(&self) -> Option<(Option<&str>, GridSize)> {
-        if self.control.local {
-            return None;
-        }
-        let device = self.control.sized_by.as_deref()?;
-        let device = self.control.remote.is_some().then_some(device);
-        Some((device, self.size()))
     }
 
     pub(crate) fn remote_resize(
@@ -668,10 +657,6 @@ impl Pane {
             .sender
             .guarded_resize(size, &self.control.authority.permit())
             .map_err(remote_input_error)?;
-        // 排进队列以后桌面的布局不再改它（`resize`）：同一个 channel 里桌面早先的 resize 排在前面。
-        if let Some(r) = &self.control.remote {
-            self.control.sized_by = Some(r.device.clone());
-        }
         Ok(receipt)
     }
 
@@ -735,12 +720,18 @@ impl Pane {
     pub(crate) fn restore_local_control(&mut self) {
         self.cancel_control_input();
         self.control.remote = None;
-        self.control.sized_by = None;
         self.control.authority.set_limit(usize::MAX);
         self.control.local = true;
-        // 即使手机最后请求的尺寸恰好等于桌面，也必须更新：该远程 resize 可能刚被撤销。
         self.size = self.control.local_size;
-        self.core.lock().resize(self.size);
+        // 手机的 resize 在 PTY 线程里一起改内核和 PTY，不经过 `self.size`，所以按内核已经生效的
+        // 尺寸比；上面撤销以后（拿着权限锁）不会再有手机的 resize 生效。尺寸一样就不 resize：
+        // 同尺寸的 resize 也会结束程序的同步输出（DEC 2026）。不报尺寸的内核照常 resize。
+        let mut core = self.core.lock();
+        if core.grid_size() == Some(self.size) {
+            return;
+        }
+        core.resize(self.size);
+        drop(core);
         self.wakeup.notify_remote();
         self.send(PtyMsg::Resize(pty_size(self.size)));
     }

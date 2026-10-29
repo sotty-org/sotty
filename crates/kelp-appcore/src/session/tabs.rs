@@ -101,6 +101,10 @@ impl Session {
 
     /// 按 `win` 现在的布局给 `tab` 的 pane 定网格，最多 resize `limit` 个。网格已经对的 pane 不碰
     /// 锁。返回 resize 了几个、是不是都对上了。
+    ///
+    /// 比的是 pane 记下的桌面尺寸（`Control::local_size`），不是终端现在的尺寸：本地控制时两者
+    /// 相同；被控制时终端的尺寸不跟布局，比它的话永远对不上（后台 tab 每次 tick 都要再补），布局
+    /// 改了又改回原来的尺寸时还会跳过，收回时用上中间那次的尺寸。
     fn fit_tab(&mut self, win: WindowId, tab: TabId, limit: usize) -> (usize, bool) {
         let (Some(w), Some(tree)) = (self.windows.view(win), self.panes.tree(tab)) else {
             return (0, true);
@@ -117,7 +121,7 @@ impl Session {
             let Some(pane) = self.panes.get_mut(id) else {
                 continue;
             };
-            if pane.size() == size.clamped() {
+            if pane.control.local_size == size.clamped() {
                 continue;
             }
             if resized == limit {
@@ -481,9 +485,14 @@ impl Session {
             self.end_split_drag(win);
         }
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
+        let watched = self.phone_pane() == Some(id);
         let (outcome, pane) = self.panes.close(id);
         if let Some(pane) = pane {
             self.tokens.remove(&pane.pane_id);
+        }
+        // 手机在看的终端关了：每个窗口遮罩上的 "Working in" 那一行跟着去掉。
+        if watched {
+            self.instance_mask_changed();
         }
         self.forget_unused_roots();
         info!("closed {id:?} in {tab:?}: {outcome:?}");
@@ -516,6 +525,13 @@ impl Session {
         if let Some(win) = self.windows.of_tab(id) {
             self.update_title(win);
             self.redraw(win);
+        }
+        // 手机在看这个 tab 里的终端：每个窗口的遮罩上写着它的标题。
+        if self
+            .phone_pane()
+            .is_some_and(|pane| self.panes.tab_of(pane) == Some(id))
+        {
+            self.instance_mask_changed();
         }
     }
 
@@ -581,9 +597,16 @@ impl Session {
         }
         let left = ws.tabs.len();
         self.tab_uids.remove(&id);
+        let watched = self
+            .phone_pane()
+            .is_some_and(|pane| self.panes.tab_of(pane) == Some(id));
         // drop 会让 PTY 线程挂断子进程并退出，主线程不等它。
         for pane in self.panes.remove_tab(id) {
             self.tokens.remove(&pane.pane_id);
+        }
+        // 手机在看的终端关了：每个窗口遮罩上的 "Working in" 那一行跟着去掉。
+        if watched {
+            self.instance_mask_changed();
         }
         self.forget_tab_groups(id);
         info!("closed {id:?}, {left} tabs");

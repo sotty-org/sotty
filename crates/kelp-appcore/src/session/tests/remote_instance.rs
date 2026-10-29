@@ -97,11 +97,12 @@ fn instance_lease_covers_existing_and_new_panes_without_resizing_them() {
     ));
 }
 
-/// 手机改过尺寸的终端不跟桌面布局；收回控制后这个记录要清掉，下次被控制但手机没改尺寸时，
-/// 终端照常跟着桌面布局（控制条会占掉网格区顶部一条）。
+/// 被控制期间桌面的布局不改任何终端的尺寸：手机改过的保持手机的尺寸，手机没打开的保持原来的
+/// 尺寸（遮罩盖着，桌面看不到）。收回时都换成最新的桌面尺寸；下次被控制时同样不跟布局。
 #[test]
-fn a_phone_size_is_forgotten_after_taking_back_control() {
+fn the_desktop_layout_never_resizes_a_controlled_terminal() {
     let (mut app, first) = super::remote::host();
+    let second = super::remote::add_terminal(&mut app);
     let now = Instant::now();
     let phone = app.remote_open("Phone").unwrap();
     let lease = app.remote_acquire_instance(phone, now).unwrap();
@@ -120,18 +121,74 @@ fn a_phone_size_is_forgotten_after_taking_back_control() {
         rows: GRID.rows - 3,
         ..GRID
     };
-    app.panes.get_mut(first).unwrap().resize(desktop);
+    for id in [first, second] {
+        app.panes.get_mut(id).unwrap().resize(desktop);
+    }
     assert_eq!(app.panes.get(first).unwrap().size(), mobile);
+    assert_eq!(app.panes.get(second).unwrap().size(), GRID, "never watched");
 
     app.take_local_control(first).unwrap();
-    assert_eq!(app.panes.get(first).unwrap().size(), desktop);
+    for id in [first, second] {
+        assert_eq!(app.panes.get(id).unwrap().size(), desktop);
+    }
     let lease = app.remote_acquire_instance(phone, Instant::now()).unwrap();
-    assert!(!app.panes.get(first).unwrap().control.local);
     app.panes.get_mut(first).unwrap().resize(GRID);
-    assert_eq!(app.panes.get(first).unwrap().size(), GRID);
-    assert_eq!(app.panes.get(first).unwrap().control.sized_by, None);
+    assert_eq!(app.panes.get(first).unwrap().size(), desktop);
     app.remote_release_instance(phone, lease, Instant::now())
         .unwrap();
+    // 谁也没在控制（租约放掉了）时也一样。
+    app.panes.get_mut(first).unwrap().resize(GRID);
+    assert_eq!(app.panes.get(first).unwrap().size(), desktop);
+    app.take_local_instance_control();
+    assert_eq!(app.panes.get(first).unwrap().size(), GRID);
+}
+
+/// 收回时终端已经是桌面的尺寸（手机没改过，或者改了又改回来）：不 resize 内核，程序的同步输出
+/// （DEC 2026）不被收回控制打断。尺寸不一样时照常 resize。
+#[test]
+fn taking_back_at_the_desktop_size_keeps_a_synchronized_update() {
+    let (mut app, untouched) = super::remote::host();
+    let restored = super::remote::add_terminal(&mut app);
+    let resized = super::remote::add_terminal(&mut app);
+    let now = Instant::now();
+    let phone = app.remote_open("Phone").unwrap();
+    let lease = app.remote_acquire_instance(phone, now).unwrap();
+    for id in [restored, resized] {
+        app.remote_watch(phone, id).unwrap();
+    }
+    let mobile = GridSize {
+        cols: 40,
+        rows: 12,
+        ..GRID
+    };
+    let mut seq = 0;
+    let mut resize = |app: &mut Session, id: PaneId, size: GridSize| {
+        seq += 1;
+        written(
+            app.remote_operate_instance(phone, id, lease, seq, Operation::Resize(size), now)
+                .unwrap(),
+        );
+    };
+    resize(&mut app, restored, mobile);
+    resize(&mut app, restored, GRID);
+    resize(&mut app, resized, mobile);
+    let sync_held = |app: &Session, id: PaneId| {
+        let mut snap = kelp_core::RenderSnapshot::default();
+        app.panes.get(id).unwrap().core().lock().snapshot(&mut snap);
+        snap.sync_held
+    };
+    for id in [untouched, restored, resized] {
+        let core = app.panes.get(id).unwrap().core();
+        core.lock().advance(b"\x1b[?2026h", Instant::now());
+        assert!(sync_held(&app, id));
+    }
+    app.take_local_control(untouched).unwrap();
+    for id in [untouched, restored, resized] {
+        assert_eq!(app.panes.get(id).unwrap().size(), GRID);
+    }
+    assert!(sync_held(&app, untouched), "never resized by the phone");
+    assert!(sync_held(&app, restored), "resized back by the phone");
+    assert!(!sync_held(&app, resized), "a real resize ends the update");
 }
 
 #[test]

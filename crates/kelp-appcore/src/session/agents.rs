@@ -57,6 +57,10 @@ impl Session {
         if let Some(tab) = self.panes.tab_of(id) {
             self.title_changed(tab);
         }
+        // 手机在看的终端：每个窗口的遮罩上写着它的标题。
+        if self.phone_pane() == Some(id) {
+            self.instance_mask_changed();
+        }
     }
 
     /// 显示的标题变了：活动 tab 的话窗口标题跟着变；tab 栏显示每个 tab 的标题，后台 tab 也要重画。

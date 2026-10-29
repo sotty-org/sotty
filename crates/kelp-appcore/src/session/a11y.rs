@@ -366,23 +366,23 @@ impl Session {
         let layout = ws.tab_layout(w);
         let vertical = w.chrome.placement != TabPlacement::Top;
         let mut items = Vec::new();
-        // 控制条上的收回按钮：VoiceOver 读按钮的标题，说明读控制条上的两行字。
-        let take_back = |rect: Rect| crate::remote_chrome::button(crate::remote_chrome::bar(rect));
-        if let Some(notice) = self.instance_notice() {
+        // 遮罩上的收回按钮：VoiceOver 读按钮的标题，说明读遮罩上的每一行字。
+        if let Some(mask) = self.instance_mask() {
             items.push(A11yItem::TakeControl {
                 id: self.active_pane_id(win).unwrap_or(PaneId::from_raw(0)),
-                rect: take_back(w.chrome.grid),
-                help: notice.spoken(),
+                rect: crate::remote_chrome::button(w.chrome.grid, &mask),
+                help: mask.spoken(),
             });
         } else if let Some(tree) = ws.tabs.active().and_then(|tab| self.panes.tree(tab)) {
             let mut panes = crate::pane_tree::Layout::default();
             tree.layout(&layout_params(w), &mut panes);
             for (id, rect) in panes.panes {
                 if let Some(notice) = self.panes.get(id).and_then(Pane::control_notice) {
+                    let mask = crate::remote_chrome::Mask::compact(notice);
                     items.push(A11yItem::TakeControl {
                         id,
-                        rect: take_back(rect),
-                        help: notice.spoken(),
+                        rect: crate::remote_chrome::button(rect, &mask),
+                        help: mask.spoken(),
                     });
                 }
             }
@@ -408,7 +408,7 @@ impl Session {
             return Some(A11yChrome {
                 vertical,
                 bar: None,
-                grid: w.pane_area(),
+                grid: w.chrome.grid,
                 items,
             });
         }
@@ -475,7 +475,7 @@ impl Session {
         Some(A11yChrome {
             vertical,
             bar: Some(layout.bar),
-            grid: w.pane_area(),
+            grid: w.chrome.grid,
             items,
         })
     }
