@@ -27,6 +27,8 @@ func rowID(_ page: Page, _ section: PageSection, _ item: Item) -> String {
 
 final class SettingsModel: ObservableObject {
     @Published var state = WindowState()
+    /// 原样交给 Rust 自绘内容区，避免两端重编码设置模型。
+    private(set) var sourceJSON = "{}"
     /// 侧栏选中的页。换页（点侧栏、点搜索结果）记进访问历史，工具栏的后退、前进按它走。
     @Published var page: String? = "general" {
         didSet { visited() }
@@ -72,6 +74,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func update(json: String) {
+        sourceJSON = json
         let next = WindowState.decode(json)
         if next != state {
             state = next

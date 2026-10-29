@@ -97,7 +97,7 @@
 extern "C" {
 #endif
 
-#define KELP_ABI_VERSION 30
+#define KELP_ABI_VERSION 31
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -1606,6 +1606,27 @@ kelp_string_s kelp_config_event(kelp_app_t app, const char *json);
 /* 设置窗口关了：丢掉状态。之后的 kelp_config_event 返回 {NULL, 0}，再打开先调
  * kelp_config_open。 */
 void kelp_config_close(kelp_app_t app);
+
+/* General 自绘页（ABI 31）。独立于配置事务，所有调用限主线程。
+ * new 不创建 GPU；layer 是 CAMetalLayer*，NULL 用于无窗口交互测试。
+ * layer 必须活到 free 返回；句柄不能复制释放，NULL 句柄的操作为空操作。
+ * update 接受 config 返回的整窗 JSON。input 接受指针、键盘或 AX 语义事件，返回
+ * {redraw:bool,event:配置操作或 {host:focus_next|focus_previous} 或 null}；宿主必须先结束 input 再执行该动作，
+ * 避免同步配置刷新重入借用。字符串均用 kelp_string_free 释放。
+ * frame 更新逻辑尺寸、scale、深浅色；draw=false 只布局，不创建 surface，不取 drawable。
+ * 返回 0 表示完成，1 表示字形尚未就绪、需要稍后重画，2 表示 GPU 失败、宿主回退原生页。
+ * accessibility 返回全部控件的 id/role/label/value/enabled/rect，坐标原点左上角。
+ * input: {type: down|up|move, x, y}；{type: key, key: tab|backtab|enter|space|escape|up|down}；
+ * {type: scroll, delta}；{type: focus, active, keyboard, backward}；{type: activate, id}；{type: reveal, label}；{type: focus_item, id}。
+ */
+typedef struct kelp_settings_page_s *kelp_settings_page_t;
+kelp_settings_page_t kelp_settings_page_new(void *layer);
+void kelp_settings_page_free(kelp_settings_page_t page);
+void kelp_settings_page_update(kelp_settings_page_t page, const char *json);
+uint8_t kelp_settings_page_frame(kelp_settings_page_t page, double width, double height,
+                              double scale, bool dark, bool draw);
+kelp_string_s kelp_settings_page_input(kelp_settings_page_t page, const char *json);
+kelp_string_s kelp_settings_page_accessibility(kelp_settings_page_t page);
 
 /* ---- 共享给 iPhone（ABI 30，docs/design/remote-qr-pairing.md） -------------------------- */
 
