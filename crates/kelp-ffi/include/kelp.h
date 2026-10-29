@@ -1607,7 +1607,7 @@ kelp_string_s kelp_config_event(kelp_app_t app, const char *json);
  * kelp_config_open。 */
 void kelp_config_close(kelp_app_t app);
 
-/* General 自绘页（ABI 31）。独立于配置事务，所有调用限主线程。
+/* Settings 自绘窗口（ABI 31，JSON 扩展见 docs/design/settings-drawn-contract.md）。独立于配置事务，所有调用限主线程。
  * new 不创建 GPU；layer 是 CAMetalLayer*，NULL 用于无窗口交互测试。
  * layer 必须活到 free 返回；句柄不能复制释放，NULL 句柄的操作为空操作。
  * update 接受 config 返回的整窗 JSON。input 接受指针、键盘或 AX 语义事件，返回
