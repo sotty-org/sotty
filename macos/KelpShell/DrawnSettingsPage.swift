@@ -337,7 +337,7 @@ final class DrawnSettingsView: NSView {
         guard editor.id != nil, let text = NSPasteboard.general.string(forType:.string) else { return }
         insertText(text, replacementRange:NSRange(location:NSNotFound,length:0))
     }
-    @objc func selectAll(_ sender: Any?) { if editor.id != nil { editor.textView.selectAll(sender); editingChanged() } }
+    override func selectAll(_ sender: Any?) { if editor.id != nil { editor.textView.selectAll(sender); editingChanged() } }
     @objc func undo(_ sender: Any?) { if editor.id != nil { editor.textView.undoManager?.undo(); editingChanged() } }
     @objc func redo(_ sender: Any?) { if editor.id != nil { editor.textView.undoManager?.redo(); editingChanged() } }
 
@@ -426,6 +426,7 @@ final class SettingsAccessibilityElement: NSAccessibilityElement {
     let id: String
     weak var view: DrawnSettingsView?
     var rect = NSRect.zero
+    private var clip: NSRect?
     private var focused = false
     init(id: String, view: DrawnSettingsView) {
         self.id = id
@@ -455,6 +456,9 @@ final class SettingsAccessibilityElement: NSAccessibilityElement {
         if let r = row["rect"] as? [Double], r.count == 4 {
             rect = NSRect(x: r[0], y: r[1], width: r[2], height: r[3])
         }
+        if let r = row["clip"] as? [Double], r.count == 4 {
+            clip = NSRect(x:r[0],y:r[1],width:r[2],height:r[3])
+        } else { clip = nil }
         if oldValue != value as? NSObject { NSAccessibility.post(element: self, notification: .valueChanged) }
         if !wasFocused && isAccessibilityFocused() { NSAccessibility.post(element: self, notification: .focusedUIElementChanged) }
     }
@@ -471,7 +475,7 @@ final class SettingsAccessibilityElement: NSAccessibilityElement {
     override func accessibilityFrame() -> NSRect {
         MainActor.assumeIsolated {
             guard let view else { return .zero }
-            let visible = rect.intersection(view.bounds)
+            let visible = rect.intersection(view.bounds).intersection(clip ?? view.bounds)
             return visible.isNull ? .zero : view.screenRect(visible)
         }
     }

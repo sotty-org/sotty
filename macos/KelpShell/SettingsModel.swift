@@ -233,4 +233,3 @@ func showSettingsWindow(_ window: NSWindow) {
     window.makeKeyAndOrderFront(nil)
     (window.contentView as? DrawnSettingsView)?.windowBecameVisible()
 }
-

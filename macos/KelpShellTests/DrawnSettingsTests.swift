@@ -69,6 +69,54 @@ final class DrawnSettingsTests: XCTestCase {
         XCTAssertFalse(window.isVisible)
     }
 
+    func testDrawnEditorUsesMenuRoutingAndPreservesDraftWhenCompositionEnds() throws {
+        let view = DrawnSettingsView(frame:NSRect(x:0,y:0,width:780,height:580))
+        let window = NSWindow(contentRect:view.frame,styleMask:[.titled],backing:.buffered,defer:false)
+        window.contentView = view
+        let oldKeyWindow = MenuKeys.keyWindow
+        MenuKeys.keyWindow = { window }
+        defer { MenuKeys.keyWindow = oldKeyWindow; window.contentView = nil }
+        view.update(json:json)
+        window.makeFirstResponder(view)
+        view.input(["type":"activate","id":"search"])
+        XCTAssertTrue(MenuKeys.editingResponder() === view)
+        view.insertText("hello",replacementRange:NSRange(location:NSNotFound,length:0))
+        XCTAssertTrue(MenuKeys.editingResponder()!.tryToPerform(#selector(NSText.selectAll(_:)),with:nil))
+        XCTAssertEqual(view.selectedRange(),NSRange(location:0,length:5))
+        view.setMarkedText("中",selectedRange:NSRange(location:1,length:0),replacementRange:NSRange(location:NSNotFound,length:0))
+        view.doCommand(by:#selector(NSResponder.cancelOperation(_:)))
+        XCTAssertEqual(view.editor.id,"search")
+        XCTAssertFalse(view.hasMarkedText())
+        view.finishEditing(commit:false)
+        XCTAssertNil(MenuKeys.editingResponder())
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(view.renderedFrames,0)
+    }
+
+    func testAccessibilityTextWriteCommitsThroughConfigurationAction() throws {
+        let view = DrawnSettingsView(frame:NSRect(x:0,y:0,width:780,height:580))
+        let window = NSWindow(contentRect:view.frame,styleMask:[.titled],backing:.buffered,defer:false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        let state = """
+        {"pages":[{"id":"general","title":"General","sections":[{"title":"Font","items":[
+        {"kind":"number","key":"font.size","title":"Size","value":13,"min":4,"max":72,"step":1}
+        ]}]}]}
+        """
+        var actions: [[String:Any]] = []
+        view.sendConfiguration = { actions.append($0) }
+        view.update(json:state)
+        let nodes = try XCTUnwrap(view.accessibilityChildren() as? [SettingsAccessibilityElement])
+        let field = try XCTUnwrap(nodes.first { $0.id == "font.size" })
+        field.setAccessibilityValue("17")
+        XCTAssertEqual(actions.count,1)
+        XCTAssertEqual(actions.first?["key"] as? String,"font.size")
+        XCTAssertEqual(actions.first?["value"] as? Double,17)
+        XCTAssertNil(view.editor.id)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(view.renderedFrames,0)
+    }
+
     func testSettingsWindowDirectlyOwnsTheDrawnContent() throws {
         let model = SettingsModel(json:json, send:{ _ in })
         let window = makeSettingsWindow(model:model)
