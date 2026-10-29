@@ -1,4 +1,4 @@
-//! 第一阶段 General 内容区：真实设置模型、配置事件与离屏渲染，不创建窗口。
+//! 独立设置窗口：真实配置事件与五页离屏渲染，不创建窗口。
 #![cfg(target_os = "macos")]
 use kelp_appcore::{settings::SettingsWindow, settings_ui::SettingsPage};
 use kelp_import::Env;
@@ -10,9 +10,15 @@ use std::{
 };
 
 #[test]
-fn general_changes_persist_and_render_in_both_appearances() {
+fn settings_changes_persist_and_all_pages_render_in_both_appearances() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.toml");
+    std::fs::create_dir_all(temp.path().join("ghostty")).unwrap();
+    std::fs::write(
+        temp.path().join("ghostty/config"),
+        "font-size = 15\nbackground-opacity = 0.9\n",
+    )
+    .unwrap();
     let mut settings = SettingsWindow::new(
         Env {
             home: Some(temp.path().into()),
@@ -22,7 +28,7 @@ fn general_changes_persist_and_render_in_both_appearances() {
     );
     let mut page = SettingsPage::default();
     page.update(settings.view());
-    page.layout(560.0, 520.0);
+    page.layout(960.0, 640.0);
     let action = page
         .input(&json!({"type":"activate","id":"shell.integration"}))
         .unwrap();
@@ -46,51 +52,66 @@ fn general_changes_persist_and_render_in_both_appearances() {
     let ctx = GpuContext::new().unwrap();
     let mut renderer = Renderer::new_offscreen(
         ctx,
-        (1120, 1040),
+        (1920, 1280),
         2.0,
         RenderConfig::default(),
         Arc::new(|| {}),
     )
     .unwrap();
     let mut list = UiList::new(renderer.text_measurer());
-    for (name, dark, expanded) in [("light", false, false), ("dark-expanded", true, true)] {
-        if expanded {
-            page.input(&json!({"type":"activate","id":"window.tab_position"}));
-            page.input(&json!({"type":"focus","active":true}));
-        }
-        page.paint(&mut list, dark);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let mut frame = renderer.begin_frame();
-            frame.ui(&mut list);
-            match frame.present() {
-                FrameOutcome::Presented(_) => break,
-                FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                other => panic!("settings frame failed: {other:?}"),
+    page.set_scale(2.0);
+    for (category, scenario) in [
+        ("general", ""),
+        ("appearance", ""),
+        ("controls", ""),
+        ("shortcuts", ""),
+        ("import", ""),
+        ("appearance", "-picker"),
+        ("appearance", "-preview"),
+        ("import", "-preview"),
+    ] {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            page.input(&json!({"type":"navigate","page":category}));
+            if scenario == "-picker" {
+                page.input(&json!({"type":"activate","id":"theme/dark"}));
             }
-        }
-        let (width, height, rgba) = renderer.read_offscreen().unwrap();
-        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
-        assert!(
-            rgba.as_chunks::<4>().0.iter().any(|p| p[..3] != rgba[..3]),
-            "page must contain visible content"
-        );
-        if let Ok(dir) = std::env::var("KELP_SETTINGS_PREVIEW") {
-            std::fs::create_dir_all(&dir).unwrap();
-            let file = std::fs::File::create(
-                std::path::Path::new(&dir).join(format!("general-{name}.png")),
-            )
-            .unwrap();
-            let mut encoder = png::Encoder::new(file, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(&rgba)
+            if scenario == "-preview" {
+                page.input(&json!({"type":"scroll","delta":100000}));
+            }
+            page.paint(&mut list, dark);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut frame = renderer.begin_frame();
+                frame.ui(&mut list);
+                match frame.present() {
+                    FrameOutcome::Presented(_) => break,
+                    FrameOutcome::NeedsRedraw(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    other => panic!("settings frame failed: {other:?}"),
+                }
+            }
+            let (width, height, rgba) = renderer.read_offscreen().unwrap();
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|p| p[..3] != rgba[..3]),
+                "page must contain visible content"
+            );
+            if let Ok(dir) = std::env::var("KELP_SETTINGS_PREVIEW") {
+                std::fs::create_dir_all(&dir).unwrap();
+                let file = std::fs::File::create(
+                    std::path::Path::new(&dir).join(format!("{category}{scenario}-{name}.png")),
+                )
                 .unwrap();
+                let mut encoder = png::Encoder::new(file, width, height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&rgba)
+                    .unwrap();
+            }
         }
     }
 }

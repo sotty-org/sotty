@@ -1,19 +1,47 @@
-//! 设置内容区的布局和交互。配置写入由调用方处理，页面只返回操作。
+//! 独立设置窗口的布局、导航和表单交互。平台输入与配置事务在调用返回以后执行。
+mod layout;
+mod paint;
+#[cfg(test)]
+mod tests;
+
 use kelp_render::font::ui_text::UiTextSystem;
-use kelp_render::ui::{
-    Border, Rect, RectStyle, Rgba, TextLayout, TextStyle, UiFont, UiList, Weight,
-};
+use kelp_render::ui::{Rect, UiFont, Weight};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
-enum Action {
-    Toggle(String, bool),
-    Choose(String),
-    Set(String, Value),
-    OpenFile,
+const TITLE: f32 = 40.0;
+const BODY_TOP: f32 = 100.0;
+const ROW: f32 = crate::tabbar::ROW_HEIGHT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Region {
+    Chrome,
+    Content,
+    Popup,
 }
 
+#[derive(Clone, Debug)]
+struct Choice {
+    label: String,
+    value: Value,
+    event: Value,
+}
+#[derive(Clone, Debug)]
+struct Picker {
+    id: String,
+    title: String,
+    current: Value,
+    choices: Vec<Choice>,
+}
+#[derive(Clone, Debug)]
+enum Action {
+    Event(Value),
+    Navigate(String, Option<String>),
+    Pick(Picker),
+    Edit(String, String),
+    Filter(String),
+    ClosePicker,
+}
 #[derive(Clone, Debug)]
 struct Control {
     id: String,
@@ -24,56 +52,138 @@ struct Control {
     enabled: bool,
     selected: bool,
     action: Action,
+    region: Region,
 }
-
 #[derive(Clone)]
 struct Label {
+    id: String,
     text: String,
     rect: Rect,
-    secondary: bool,
+    size: f32,
     heading: bool,
+    dim: bool,
+    error: bool,
+    region: Region,
+}
+#[derive(Clone, Default, PartialEq)]
+struct Draft {
+    id: String,
+    text: String,
+    selection: [usize; 2],
+    marked: [usize; 2],
 }
 
-#[derive(Default)]
 pub struct SettingsPage {
-    state: Value,
+    state: Arc<Value>,
+    page: String,
+    query: String,
+    filter: String,
     revision: u64,
-    text_system: Option<Arc<UiTextSystem>>,
-    scale: f32,
-    highlight: Option<String>,
-    targets: Vec<(String, Rect)>,
-    layout_key: Option<(f32, f32, f32, Option<String>)>,
+    dirty: bool,
     width: f32,
     height: f32,
+    scale: f32,
     scroll: f32,
     content_height: f32,
-    controls: Vec<Control>,
-    labels: Vec<Label>,
-    cards: Vec<Rect>,
-    expanded: Option<String>,
+    picker_scroll: f32,
+    picker: Option<Picker>,
+    text_system: Option<Arc<UiTextSystem>>,
+    draft: Option<Draft>,
     focus: Option<String>,
     hover: Option<String>,
     pressed: Option<String>,
     focused: bool,
+    dark: bool,
+    notice: Option<String>,
+    highlight: Option<String>,
+    controls: Vec<Control>,
+    labels: Vec<Label>,
+    separators: Vec<f32>,
+    targets: Vec<(String, Rect)>,
+    preview: Option<Rect>,
+    shortcut_filter: String,
 }
-
+impl Default for SettingsPage {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Value::Null),
+            page: "general".into(),
+            query: String::new(),
+            filter: String::new(),
+            revision: 0,
+            dirty: true,
+            width: 900.0,
+            height: 640.0,
+            scale: 1.0,
+            scroll: 0.0,
+            content_height: 0.0,
+            picker_scroll: 0.0,
+            picker: None,
+            text_system: None,
+            draft: None,
+            focus: None,
+            hover: None,
+            pressed: None,
+            focused: false,
+            dark: true,
+            notice: None,
+            highlight: None,
+            controls: Vec::new(),
+            labels: Vec::new(),
+            separators: Vec::new(),
+            targets: Vec::new(),
+            preview: None,
+            shortcut_filter: "all".into(),
+        }
+    }
+}
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
 fn contains(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
+fn config(key: &str, value: Value) -> Value {
+    json!({"action":"set","key":key,"value":value})
+}
+fn host(name: &str) -> Value {
+    json!({"host":name})
+}
+fn number(v: f64) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
 
 impl SettingsPage {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+    fn invalidate(&mut self) {
+        self.dirty = true;
+        self.changed();
+    }
+    pub fn set_scale(&mut self, scale: f32) {
+        if self.scale != scale {
+            self.scale = scale;
+            self.invalidate();
+        }
+    }
     pub fn update(&mut self, state: Value) {
-        let general = state["pages"]
-            .as_array()
-            .and_then(|pages| pages.iter().find(|p| p["id"] == "general"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let state = json!({"pages":[general],"problem":state["problem"],"notice":state["notice"]});
-        if self.state == state {
+        if *self.state == state {
             return;
         }
-        self.state = state;
-        self.layout_key = None;
+        // 保存后、文件重载后不能继续应用旧下拉列表中的复合配置值。
+        let changed_config =
+            self.state["pages"] != state["pages"] || self.state["problem"] != state["problem"];
+        self.state = Arc::new(state);
+        if changed_config {
+            self.picker = None;
+            self.filter.clear();
+        }
+        self.invalidate();
         self.layout(self.width, self.height);
         if self
             .focus
@@ -82,61 +192,101 @@ impl SettingsPage {
         {
             self.focus = None;
         }
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|d| !self.controls.iter().any(|c| c.id == d.id && c.enabled))
+        {
+            self.draft = None;
+        }
     }
-
+    fn sidebar(&self) -> f32 {
+        if self.width < 760.0 {
+            160.0
+        } else {
+            crate::chrome::DEFAULT_SIDEBAR
+        }
+    }
+    fn viewport(&self) -> Rect {
+        Rect::new(
+            self.sidebar(),
+            BODY_TOP,
+            (self.width - self.sidebar()).max(1.0),
+            (self.height - BODY_TOP).max(1.0),
+        )
+    }
+    fn popup_rect(&self) -> Rect {
+        let v = self.viewport();
+        Rect::new(
+            v.x + 16.0,
+            TITLE + 16.0,
+            (v.w - 32.0).max(90.0),
+            (self.height - TITLE - 32.0).max(70.0),
+        )
+    }
+    fn visible(&self, c: &Control) -> bool {
+        let clip = match c.region {
+            Region::Chrome => Rect::new(0.0, 0.0, self.width, self.height),
+            Region::Content => self.viewport(),
+            Region::Popup => {
+                let r = self.popup_rect();
+                Rect::new(r.x, r.y + 80.0, r.w, (r.h - 90.0).max(1.0))
+            }
+        };
+        if c.region == Region::Popup && (c.id == "picker_filter" || c.id == "picker_close") {
+            return true;
+        }
+        c.rect.y + c.rect.h > clip.y && c.rect.y < clip.y + clip.h
+    }
     pub fn layout(&mut self, width: f32, height: f32) {
-        self.width = width.max(1.0);
-        self.height = height.max(1.0);
-        let key = (self.width, self.height, self.scroll, self.expanded.clone());
-        if self.layout_key.as_ref() == Some(&key) {
+        let (width, height) = (width.max(1.0), height.max(1.0));
+        if self.width != width || self.height != height {
+            self.width = width;
+            self.height = height;
+            self.invalidate();
+        }
+        if !self.dirty {
             return;
         }
-        self.revision = self.revision.wrapping_add(1);
         self.build_layout();
-        let scroll = self
-            .scroll
-            .clamp(0.0, (self.content_height - self.height).max(0.0));
+        let limit = (self.content_height - self.viewport().h).max(0.0);
+        let scroll = self.scroll.clamp(0.0, limit);
         if scroll != self.scroll {
             self.scroll = scroll;
             self.build_layout();
         }
-        self.layout_key = Some((self.width, self.height, self.scroll, self.expanded.clone()));
+        self.dirty = false;
     }
-
-    pub fn set_scale(&mut self, scale: f32) {
-        if self.scale != scale {
-            self.scale = scale;
-            self.layout_key = None;
-        }
+    fn relayout(&mut self) {
+        self.invalidate();
+        self.layout(self.width, self.height);
     }
-
-    fn lines(&mut self, text: &str, width: f32) -> Vec<String> {
-        let system = self
+    fn measure(&mut self, s: &str, size: f32) -> f32 {
+        let sys = self
             .text_system
             .get_or_insert_with(|| UiTextSystem::new("Menlo", &[]));
-        let scale = self.scale.max(1.0);
-        let mut out = Vec::new();
-        for paragraph in text.split('\n') {
+        sys.layout(
+            s,
+            UiFont::System,
+            Weight::Regular,
+            size * self.scale,
+            None,
+            false,
+            false,
+        )
+        .width
+            / self.scale
+    }
+    fn lines(&mut self, s: &str, width: f32, size: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for paragraph in s.split('\n') {
             let mut rest = paragraph;
             while !rest.is_empty() {
                 let mut ends: Vec<_> = rest.char_indices().map(|(i, _)| i).skip(1).collect();
                 ends.push(rest.len());
-                let fits = |n: usize| {
-                    system
-                        .layout(
-                            &rest[..n],
-                            UiFont::System,
-                            Weight::Regular,
-                            13.0 * scale,
-                            None,
-                            false,
-                            false,
-                        )
-                        .width
-                        / scale
-                        <= width
-                };
-                let count = ends.partition_point(|&n| fits(n)).max(1);
+                let count = ends
+                    .partition_point(|&i| self.measure(&rest[..i], size) <= width)
+                    .max(1);
                 let mut end = ends[count - 1];
                 if end < rest.len()
                     && let Some((i, ch)) = rest[..end]
@@ -146,711 +296,488 @@ impl SettingsPage {
                 {
                     end = i + ch.len_utf8();
                 }
-                out.push(rest[..end].trim_end().to_owned());
+                lines.push(rest[..end].trim_end().to_owned());
                 rest = &rest[end..];
             }
         }
-        out
+        lines
     }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    fn label(&mut self, text: &str, x: f32, y: f32, width: f32, secondary: bool, heading: bool) {
-        if !text.is_empty() {
-            self.labels.push(Label {
-                text: text.into(),
-                rect: Rect::new(x, y - self.scroll, width, 20.0),
-                secondary,
-                heading,
-            });
-        }
-    }
-
-    fn build_layout(&mut self) {
-        self.controls.clear();
-        self.labels.clear();
-        self.cards.clear();
-        self.targets.clear();
-        let state = self.state.clone();
-        let mut y = 24.0;
-        let margin = 24.0;
-        let width = (self.width - margin * 2.0).max(120.0);
-        for message in [state["problem"].as_str(), state["notice"].as_str()]
-            .into_iter()
-            .flatten()
-        {
-            for line in self.lines(message, width) {
-                self.label(&line, margin, y, width, false, false);
-                y += 22.0;
-            }
-            y += 12.0;
-        }
-        let editable = state["problem"].is_null();
-        let page = state["pages"]
-            .as_array()
-            .and_then(|pages| pages.iter().find(|p| p["id"] == "general"));
-        for section in page
-            .and_then(|p| p["sections"].as_array())
-            .into_iter()
-            .flatten()
-        {
-            self.label(
-                section["title"].as_str().unwrap_or(""),
-                margin + 2.0,
-                y,
-                width,
-                false,
-                true,
-            );
-            y += 30.0;
-            let top = y;
-            for item in section["items"].as_array().into_iter().flatten() {
-                let item_top = y;
-                let title = item["title"].as_str().unwrap_or("");
-                let key = item["key"].as_str().unwrap_or("");
-                let kind = item["kind"].as_str().unwrap_or("");
-                let enabled = editable && item["disabled"] != true;
-                let control_w = if kind == "toggle" {
-                    42.0
-                } else {
-                    166.0_f32.min(width * 0.48)
-                };
-                let control_x = margin + width - 14.0 - control_w;
-                let title_w = (control_x - margin - 26.0).max(30.0);
-                if kind != "file" {
-                    self.label(
-                        title,
-                        margin + 14.0,
-                        y + 13.0,
-                        if kind == "text" {
-                            width - 28.0
-                        } else {
-                            title_w
-                        },
-                        false,
-                        false,
-                    );
-                }
-                match kind {
-                    "toggle" => self.controls.push(Control {
-                        id: key.into(),
-                        label: title.into(),
-                        value: item["value"].clone(),
-                        role: "switch",
-                        rect: Rect::new(control_x, y + 11.0 - self.scroll, control_w, 24.0),
-                        enabled,
-                        selected: item["value"] == true,
-                        action: Action::Toggle(key.into(), item["value"] != true),
-                    }),
-                    "choice" => {
-                        let value = item["options"]
-                            .as_array()
-                            .and_then(|opts| opts.iter().find(|v| v["value"] == item["value"]))
-                            .and_then(|v| v["title"].as_str())
-                            .unwrap_or("");
-                        self.controls.push(Control {
-                            id: key.into(),
-                            label: title.into(),
-                            value: json!(value),
-                            role: "popup",
-                            rect: Rect::new(control_x, y + 9.0 - self.scroll, control_w, 28.0),
-                            enabled,
-                            selected: false,
-                            action: Action::Choose(key.into()),
-                        });
-                    }
-                    "file" => {
-                        let button = item["button"].as_str().unwrap_or("Open Settings File");
-                        self.controls.push(Control {
-                            id: "open_settings_file".into(),
-                            label: button.into(),
-                            value: Value::Null,
-                            role: "button",
-                            rect: Rect::new(
-                                margin + 14.0,
-                                y + 10.0 - self.scroll,
-                                178.0_f32.min(width - 28.0),
-                                28.0,
-                            ),
-                            enabled: true,
-                            selected: false,
-                            action: Action::OpenFile,
-                        });
-                    }
-                    _ => {}
-                }
-                y += 46.0;
-                for note in [
-                    item["note"].as_str(),
-                    item["problem"].as_str(),
-                    if kind == "file" {
-                        item["value"].as_str()
-                    } else {
-                        None
-                    },
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    for line in self.lines(note, width - 28.0) {
-                        self.label(&line, margin + 14.0, y, width - 28.0, true, false);
-                        y += 20.0;
-                    }
-                    y += 8.0;
-                }
-                if kind == "choice" && self.expanded.as_deref() == Some(key) && enabled {
-                    for (i, option) in item["options"].as_array().into_iter().flatten().enumerate()
-                    {
-                        self.controls.push(Control {
-                            id: format!("{key}/{i}"),
-                            label: option["title"].as_str().unwrap_or("").into(),
-                            value: option["value"].clone(),
-                            role: "option",
-                            rect: Rect::new(margin + 14.0, y - self.scroll, width - 28.0, 30.0),
-                            enabled: true,
-                            selected: item["value"] == option["value"],
-                            action: Action::Set(key.into(), option["value"].clone()),
-                        });
-                        y += 34.0;
-                    }
-                    y += 8.0;
-                }
-                self.targets.push((
-                    title.to_owned(),
-                    Rect::new(margin, item_top - self.scroll, width, y - item_top),
-                ));
-            }
-            self.cards
-                .push(Rect::new(margin, top - self.scroll, width, y - top));
-            y += 24.0;
-        }
-        self.content_height = y;
-    }
-
-    fn hit(&self, x: f32, y: f32) -> Option<String> {
-        if !contains(Rect::new(0.0, 0.0, self.width, self.height), x, y) {
-            return None;
-        }
-        self.controls
+    fn item(&self, key: &str) -> Option<&Value> {
+        self.state["pages"]
+            .as_array()?
             .iter()
-            .find(|c| c.enabled && contains(c.rect, x, y))
-            .map(|c| c.id.clone())
+            .flat_map(|p| p["sections"].as_array().into_iter().flatten())
+            .flat_map(|s| s["items"].as_array().into_iter().flatten())
+            .find(|i| text(&i["key"]) == key)
     }
-
+    fn editable(&self, item: &Value) -> bool {
+        self.state["problem"].is_null()
+            && item["disabled"] != true
+            && !self.state["_ui"]["unavailable_classes"]
+                .as_array()
+                .is_some_and(|a| a.contains(&item["requires_class"]))
+    }
+    fn navigate(&mut self, page: &str, target: Option<String>) {
+        if !self.state["pages"]
+            .as_array()
+            .is_some_and(|pages| pages.iter().any(|p| text(&p["id"]) == page))
+        {
+            return;
+        }
+        self.page = page.into();
+        self.shortcut_filter = "all".into();
+        self.query.clear();
+        self.picker = None;
+        self.draft = None;
+        self.scroll = 0.0;
+        self.focus = None;
+        self.notice = None;
+        self.highlight = target;
+        self.relayout();
+        if let Some((_, r)) = self
+            .targets
+            .iter()
+            .find(|(id, _)| Some(id) == self.highlight.as_ref())
+        {
+            self.scroll_to((r.y - BODY_TOP - 12.0).max(0.0));
+        }
+    }
+    // 滚动只平移已排版几何；文字换行和选项布局留到状态、尺寸变化时重建。
+    fn scroll_to(&mut self, next: f32) {
+        let next = next.clamp(0.0, (self.content_height - self.viewport().h).max(0.0));
+        let dy = self.scroll - next;
+        if dy == 0.0 {
+            return;
+        }
+        self.scroll = next;
+        for c in &mut self.controls {
+            if c.region == Region::Content {
+                c.rect.y += dy;
+            }
+        }
+        for l in &mut self.labels {
+            if l.region == Region::Content {
+                l.rect.y += dy;
+            }
+        }
+        for y in &mut self.separators {
+            *y += dy;
+        }
+        for (_, r) in &mut self.targets {
+            r.y += dy;
+        }
+        if let Some(r) = &mut self.preview {
+            r.y += dy;
+        }
+        self.changed();
+    }
     fn reveal_focus(&mut self) {
         if let Some(c) = self
             .controls
             .iter()
             .find(|c| Some(&c.id) == self.focus.as_ref())
+            .cloned()
         {
-            if c.rect.y < 8.0 {
-                self.scroll += c.rect.y - 8.0;
-            } else if c.rect.y + c.rect.h > self.height - 8.0 {
-                self.scroll += c.rect.y + c.rect.h - self.height + 8.0;
+            let v = self.viewport();
+            if c.region == Region::Content {
+                if c.rect.y < v.y + 6.0 {
+                    self.scroll_to(self.scroll + c.rect.y - v.y - 6.0);
+                } else if c.rect.y + c.rect.h > v.y + v.h - 6.0 {
+                    self.scroll_to(self.scroll + c.rect.y + c.rect.h - v.y - v.h + 6.0);
+                }
+            } else if c.region == Region::Popup && c.role == "option" {
+                let r = self.popup_rect();
+                if c.rect.y < r.y + 80.0 {
+                    self.picker_scroll += (c.rect.y - r.y - 80.0) / ROW;
+                } else if c.rect.y + c.rect.h > r.y + r.h - 10.0 {
+                    self.picker_scroll += (c.rect.y + c.rect.h - r.y - r.h + 10.0) / ROW;
+                }
+                self.relayout();
             }
         }
-        self.layout(self.width, self.height);
     }
-
-    fn advance(&mut self, backwards: bool, options_only: bool) {
-        let ids: Vec<_> = self
-            .controls
+    fn hit(&self, x: f32, y: f32) -> Option<String> {
+        self.controls
             .iter()
-            .filter(|c| c.enabled && (!options_only || c.role == "option"))
+            .rev()
+            .find(|c| {
+                c.enabled
+                    && self.visible(c)
+                    && contains(c.rect, x, y)
+                    && match c.region {
+                        Region::Content => contains(self.viewport(), x, y),
+                        Region::Popup if c.role == "option" => {
+                            let r = self.popup_rect();
+                            contains(Rect::new(r.x, r.y + 80.0, r.w, (r.h - 90.0).max(1.0)), x, y)
+                        }
+                        _ => true,
+                    }
+                    && (self.picker.is_none() || c.region == Region::Popup)
+            })
             .map(|c| c.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let current = ids.iter().position(|id| Some(id) == self.focus.as_ref());
-        let i = match current {
-            Some(i) if backwards => (i + ids.len() - 1) % ids.len(),
-            Some(i) => (i + 1) % ids.len(),
-            None if backwards => ids.len() - 1,
-            None => 0,
-        };
-        self.focus = Some(ids[i].clone());
-        self.reveal_focus();
     }
-
     fn activate(&mut self, id: &str) -> Option<Value> {
         let c = self
             .controls
             .iter()
-            .find(|c| c.id == id && c.enabled)?
-            .clone();
+            .find(|c| {
+                c.id == id && c.enabled && (self.picker.is_none() || c.region == Region::Popup)
+            })
+            .cloned()?;
         self.focus = Some(id.into());
+        self.changed();
         match c.action {
-            Action::Choose(key) => {
-                if self.expanded.as_ref() == Some(&key) {
-                    self.expanded = None;
-                } else {
-                    self.expanded = Some(key);
-                    self.layout(self.width, self.height);
-                    self.focus = self
-                        .controls
-                        .iter()
-                        .find(|c| c.role == "option" && c.selected)
-                        .map(|c| c.id.clone());
+            Action::Event(mut event) => {
+                if id == "theme/follow"
+                    && c.value == true
+                    && let Some(item) = self.item("theme")
+                {
+                    event = config(
+                        "theme",
+                        item["value"][if self.dark { "dark" } else { "light" }].clone(),
+                    );
                 }
-                self.layout(self.width, self.height);
-                self.reveal_focus();
+                if c.region == Region::Popup {
+                    self.picker = None;
+                    self.draft = None;
+                    self.filter.clear();
+                    self.relayout();
+                }
+                Some(event)
+            }
+            Action::Navigate(page, target) => {
+                self.navigate(&page, target);
+                Some(host("shortcut_cancel"))
+            }
+            Action::Pick(picker) => {
+                self.picker = Some(picker);
+                self.filter.clear();
+                self.picker_scroll = 0.0;
+                self.draft = None;
+                self.relayout();
                 None
             }
-            Action::Toggle(key, value) => Some(json!({"action":"set", "key":key, "value":value})),
-            Action::Set(key, value) => {
-                self.expanded = None;
-                self.focus = Some(key.clone());
-                self.layout(self.width, self.height);
-                Some(json!({"action":"set", "key":key, "value":value}))
+            Action::Edit(id, value) => {
+                let text = self
+                    .draft
+                    .as_ref()
+                    .filter(|d| d.id == id)
+                    .map(|d| d.text.clone())
+                    .unwrap_or(value);
+                let select_all = id != "search" && id != "picker_filter";
+                self.draft = Some(Draft {
+                    id: id.clone(),
+                    text: text.clone(),
+                    selection: if select_all {
+                        [0, text.encode_utf16().count()]
+                    } else {
+                        [text.encode_utf16().count(), 0]
+                    },
+                    marked: [0, 0],
+                });
+                self.relayout();
+                Some(
+                    json!({"host":"edit","id":id,"text":text,"rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],"select_all":select_all}),
+                )
             }
-            Action::OpenFile => Some(json!({"action":"open_settings_file"})),
+            Action::Filter(value) => {
+                self.shortcut_filter = value;
+                self.scroll = 0.0;
+                self.relayout();
+                None
+            }
+            Action::ClosePicker => {
+                self.picker = None;
+                self.draft = None;
+                self.filter.clear();
+                self.relayout();
+                None
+            }
         }
     }
-
-    pub fn input(&mut self, event: &Value) -> Option<Value> {
-        let before = (
-            self.scroll,
-            self.expanded.clone(),
-            self.focus.clone(),
-            self.hover.clone(),
-            self.pressed.clone(),
-            self.focused,
-            self.highlight.clone(),
-        );
-        let result = self.handle_input(event);
-        let after = (
-            self.scroll,
-            self.expanded.clone(),
-            self.focus.clone(),
-            self.hover.clone(),
-            self.pressed.clone(),
-            self.focused,
-            self.highlight.clone(),
-        );
-        if before != after {
-            self.revision = self.revision.wrapping_add(1);
+    fn advance(&mut self, back: bool, options: bool) -> Option<Value> {
+        let ids: Vec<_> = self
+            .controls
+            .iter()
+            .filter(|c| {
+                c.enabled
+                    && (!options || c.role == "option")
+                    && (self.picker.is_none() || c.region == Region::Popup)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        let index = ids.iter().position(|id| Some(id) == self.focus.as_ref());
+        if ids.is_empty() {
+            return None;
         }
+        if !options
+            && self.picker.is_none()
+            && index.is_some_and(|i| if back { i == 0 } else { i + 1 == ids.len() })
+        {
+            self.focus = None;
+            self.changed();
+            return Some(host(if back { "focus_previous" } else { "focus_next" }));
+        }
+        let i = match index {
+            Some(i) if back => (i + ids.len() - 1) % ids.len(),
+            Some(i) => (i + 1) % ids.len(),
+            None if back => ids.len() - 1,
+            None => 0,
+        };
+        self.focus = Some(ids[i].clone());
+        self.changed();
+        self.reveal_focus();
+        None
+    }
+    fn commit(&mut self, id: &str, value: &str) -> Option<Value> {
+        if id == "search" || id == "picker_filter" {
+            self.draft = None;
+            self.relayout();
+            return None;
+        }
+        if self.draft.as_ref().is_none_or(|d| d.id != id) {
+            return None;
+        }
+        self.draft = None;
+        self.notice = None;
+        let key = if id == "font.fallback/add" {
+            "font.fallback"
+        } else {
+            id
+        };
+        let item = self.item(key)?.clone();
+        if !self.editable(&item) {
+            self.relayout();
+            return None;
+        }
+        let result = match text(&item["kind"]) {
+            "number" => {
+                let min = item["min"].as_f64().unwrap_or(f64::MIN);
+                let max = item["max"].as_f64().unwrap_or(f64::MAX);
+                match value.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= min && v <= max => Some(config(key, json!(v))),
+                    _ => {
+                        self.notice = Some(format!(
+                            "Enter a number between {} and {}.",
+                            number(min),
+                            number(max)
+                        ));
+                        None
+                    }
+                }
+            }
+            "font" => {
+                let value = value.trim();
+                if value.is_empty() {
+                    self.notice = Some("Enter a font family name.".into());
+                    None
+                } else {
+                    Some(config(key, json!(value)))
+                }
+            }
+            "font_list" => {
+                let mut list = item["value"].as_array().cloned().unwrap_or_default();
+                let value = value.trim();
+                if value.is_empty() {
+                    None
+                } else {
+                    let v = json!(value);
+                    if !list.contains(&v) {
+                        list.push(v);
+                    }
+                    Some(config(key, json!(list)))
+                }
+            }
+            _ => None,
+        };
+        self.relayout();
         result
     }
-
-    fn handle_input(&mut self, event: &Value) -> Option<Value> {
+    pub fn input(&mut self, event: &Value) -> Option<Value> {
         let x = event["x"].as_f64().unwrap_or(-1.0) as f32;
         let y = event["y"].as_f64().unwrap_or(-1.0) as f32;
-        match event["type"].as_str()? {
-            "move" => self.hover = self.hit(x, y),
+        match text(&event["type"]) {
+            "navigate" => {
+                self.navigate(text(&event["page"]), None);
+                None
+            }
+            "move" => {
+                let next = self.hit(x, y);
+                if next != self.hover {
+                    self.hover = next;
+                    self.changed();
+                }
+                None
+            }
             "down" => {
+                if y < TITLE && x >= 90.0 {
+                    return Some(host("drag_window"));
+                }
+                if self.picker.is_some() && !contains(self.popup_rect(), x, y) {
+                    self.picker = None;
+                    self.draft = None;
+                    self.relayout();
+                    return None;
+                }
                 self.pressed = self.hit(x, y);
                 self.focus = self.pressed.clone();
+                self.changed();
+                None
             }
             "up" => {
                 let pressed = self.pressed.take();
+                self.changed();
                 if let Some(id) = pressed.filter(|id| Some(id) == self.hit(x, y).as_ref()) {
-                    return self.activate(&id);
+                    self.activate(&id)
+                } else {
+                    None
                 }
             }
-            "activate" => return self.activate(event["id"].as_str()?),
+            "activate" => self.activate(text(&event["id"])),
             "focus_item" => {
-                let id = event["id"].as_str()?;
-                self.focus = self
-                    .controls
-                    .iter()
-                    .find(|c| c.id == id && c.enabled)
-                    .map(|c| c.id.clone());
-                self.focused = true;
-                self.reveal_focus();
-            }
-            "reveal" => {
-                self.highlight = event["label"].as_str().map(str::to_owned);
-                if let Some((_, rect)) = self
-                    .targets
-                    .iter()
-                    .find(|(label, _)| Some(label) == self.highlight.as_ref())
-                {
-                    self.scroll += rect.y - 12.0;
-                    self.layout(self.width, self.height);
+                let id = text(&event["id"]);
+                if self.controls.iter().any(|c| c.id == id && c.enabled) {
+                    self.focus = Some(id.into());
+                    self.focused = true;
+                    self.changed();
+                    self.reveal_focus();
                 }
+                None
             }
-
             "scroll" => {
                 let delta = event["delta"].as_f64().unwrap_or(0.0) as f32;
                 if delta.is_finite() {
-                    self.scroll += delta;
-                    self.layout(self.width, self.height);
+                    if self.picker.is_some() {
+                        self.picker_scroll += delta / ROW;
+                        self.relayout();
+                    } else {
+                        self.scroll_to(self.scroll + delta);
+                    }
                 }
+                None
             }
             "focus" => {
                 self.focused = event["active"] == true;
-                if self.focused && event["keyboard"] == true {
+                if !self.focused {
+                    self.pressed = None;
+                    self.picker = None;
+                    self.relayout();
+                } else if event["keyboard"] == true {
                     self.focus = None;
                     self.advance(event["backward"] == true, false);
                 }
-                if !self.focused {
-                    self.pressed = None;
-                    self.expanded = None;
-                    self.layout(self.width, self.height);
-                }
+                self.changed();
+                None
             }
-            "key" => match event["key"].as_str()? {
-                "tab" | "backtab" => {
-                    let backwards = event["key"] == "backtab";
-                    let mut available = self.controls.iter().filter(|c| c.enabled);
-                    let edge = if backwards {
-                        available.next()
-                    } else {
-                        available.next_back()
-                    };
-                    if self.focus.is_some()
-                        && edge.is_some_and(|c| Some(&c.id) == self.focus.as_ref())
-                    {
-                        self.focus = None;
-                        return Some(
-                            json!({"host":if backwards { "focus_previous" } else { "focus_next" }}),
-                        );
-                    }
-                    self.advance(backwards, false);
+            "reveal" => {
+                let label = text(&event["label"]);
+                let state = self.state.clone();
+                let target = state["pages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|page| {
+                        page["sections"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|s| s["items"].as_array().into_iter().flatten())
+                            .find(|i| text(&i["title"]) == label || text(&i["key"]) == label)
+                            .map(|i| {
+                                (
+                                    text(&page["id"]).to_owned(),
+                                    i["key"].as_str().unwrap_or(label).to_owned(),
+                                )
+                            })
+                    });
+                if let Some((page, key)) = target {
+                    self.navigate(&page, Some(key));
                 }
-                "up" | "down" if self.expanded.is_some() => {
-                    self.advance(event["key"] == "up", true)
+                None
+            }
+            "edit_changed" => {
+                let id = text(&event["id"]);
+                if self.draft.as_ref().is_none_or(|d| d.id != id) {
+                    return None;
                 }
+                let value = text(&event["text"]);
+                let pair = |name: &str| {
+                    let len = value.encode_utf16().count();
+                    let start = (event[name][0].as_u64().unwrap_or(0) as usize).min(len);
+                    let length = (event[name][1].as_u64().unwrap_or(0) as usize).min(len - start);
+                    [start, length]
+                };
+                let next = Draft {
+                    id: id.into(),
+                    text: value.into(),
+                    selection: pair("selection"),
+                    marked: pair("marked"),
+                };
+                if self.draft.as_ref() == Some(&next) {
+                    return None;
+                }
+                self.draft = Some(next);
+                if id == "search" {
+                    self.query = value.into();
+                    self.scroll = 0.0;
+                } else if id == "picker_filter" {
+                    self.filter = value.into();
+                    self.picker_scroll = 0.0;
+                }
+                self.relayout();
+                None
+            }
+            "edit_commit" => self.commit(text(&event["id"]), text(&event["text"])),
+            "edit_cancel" => {
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.id == text(&event["id"]))
+                {
+                    self.draft = None;
+                    self.relayout();
+                }
+                None
+            }
+            "key" => match text(&event["key"]) {
+                "tab" | "backtab" => self.advance(event["key"] == "backtab", false),
+                "up" | "down" if self.picker.is_some() => self.advance(event["key"] == "up", true),
                 "down" => {
-                    if let Some(id) = self.focus.clone().filter(|id| {
+                    let id = self.focus.clone().filter(|id| {
                         self.controls
                             .iter()
                             .any(|c| c.id == *id && c.role == "popup")
-                    }) {
-                        return self.activate(&id);
-                    }
+                    });
+                    id.and_then(|id| self.activate(&id))
                 }
                 "enter" | "space" => {
                     if let Some(id) = self.focus.clone() {
-                        return self.activate(&id);
+                        self.activate(&id)
+                    } else {
+                        self.advance(false, false)
                     }
-                    self.advance(false, false);
                 }
                 "escape" => {
-                    if let Some(key) = self.expanded.take() {
-                        self.focus = Some(key);
-                        self.layout(self.width, self.height);
+                    if self.picker.is_some() {
+                        self.picker = None;
+                        self.draft = None;
+                        self.relayout();
+                        None
+                    } else {
+                        Some(host("shortcut_cancel"))
                     }
                 }
-                _ => {}
+                _ => None,
             },
-            _ => {}
+            _ => None,
         }
-        None
     }
-
     pub fn accessibility(&self) -> Value {
-        let mut nodes: Vec<Value> = self.labels.iter().enumerate().map(|(i,l)| json!({
-            "id":format!("label/{i}"), "role":"text", "label":l.text, "value":null, "enabled":true,
-            "rect":[l.rect.x,l.rect.y,l.rect.w,l.rect.h], "focused":false,
-        })).collect();
-        nodes.extend(self.controls.iter().map(|c| json!({
-            "id":c.id, "role":c.role, "label":c.label, "value":if c.role == "option" { json!(c.selected) } else { c.value.clone() },
-            "enabled":c.enabled, "rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],
-            "focused":self.focused && Some(&c.id) == self.focus.as_ref(),
-            "expanded":self.expanded.as_ref() == Some(&c.id),
-        })));
+        let mut nodes:Vec<_>=self.labels.iter().filter(|l|self.picker.is_none()||l.region==Region::Popup).map(|l|json!({"id":l.id,"role":"text","label":l.text,"enabled":true,"rect":[l.rect.x,l.rect.y,l.rect.w,l.rect.h],"focused":false})).collect();
+        nodes.extend(self.controls.iter().filter(|c|self.picker.is_none()||c.region==Region::Popup).map(|c|{
+            let draft=self.draft.as_ref().filter(|d|d.id==c.id);
+            json!({"id":c.id,"role":c.role,"label":c.label,"value":draft.map(|d|json!(d.text)).unwrap_or_else(||c.value.clone()),"enabled":c.enabled,"rect":[c.rect.x,c.rect.y,c.rect.w,c.rect.h],"focused":self.focused&&Some(&c.id)==self.focus.as_ref(),"selected":c.selected,"expanded":self.picker.as_ref().is_some_and(|p|p.id==c.id),"selection":draft.map(|d|d.selection),"marked":draft.map(|d|d.marked),"clip":match c.region {Region::Content=>{let r=self.viewport();json!([r.x,r.y,r.w,r.h])},_=>json!([0.0,0.0,self.width,self.height])}})
+        }));
         json!(nodes)
-    }
-
-    pub fn paint(&self, ui: &mut UiList, dark: bool) {
-        let bg = if dark {
-            Rgba::rgb(29, 31, 35)
-        } else {
-            Rgba::rgb(245, 245, 247)
-        };
-        let card = if dark {
-            Rgba::rgb(39, 41, 46)
-        } else {
-            Rgba::rgb(255, 255, 255)
-        };
-        let text = if dark {
-            Rgba::rgb(237, 238, 242)
-        } else {
-            Rgba::rgb(35, 37, 42)
-        };
-        let muted = if dark {
-            Rgba::rgb(166, 170, 181)
-        } else {
-            Rgba::rgb(98, 102, 112)
-        };
-        let border = if dark {
-            Rgba::rgb(66, 70, 80)
-        } else {
-            Rgba::rgb(215, 218, 224)
-        };
-        let accent = Rgba::rgb(35, 113, 224);
-        let highlight = if dark {
-            Rgba::rgb(53, 58, 68)
-        } else {
-            Rgba::rgb(232, 237, 246)
-        };
-        ui.clear();
-        ui.rect(
-            Rect::new(0.0, 0.0, self.width, self.height),
-            RectStyle {
-                fill: Some(bg),
-                ..Default::default()
-            },
-        );
-        ui.push_clip(Rect::new(0.0, 0.0, self.width, self.height));
-        for rect in &self.cards {
-            ui.rect(
-                *rect,
-                RectStyle {
-                    fill: Some(card),
-                    border: Some(Border {
-                        width: 1.0,
-                        color: border,
-                    }),
-                    radius: 9.0,
-                },
-            );
-        }
-        if let Some((_, rect)) = self
-            .targets
-            .iter()
-            .find(|(label, _)| Some(label) == self.highlight.as_ref())
-        {
-            ui.rect(
-                *rect,
-                RectStyle {
-                    fill: Some(highlight),
-                    border: Some(Border {
-                        width: 2.0,
-                        color: accent,
-                    }),
-                    radius: 8.0,
-                },
-            );
-        }
-        let draw_text = |ui: &mut UiList, s: &str, r: Rect, color, heading| {
-            ui.text(
-                [r.x, r.y + 14.0],
-                s,
-                &TextStyle {
-                    font: UiFont::System,
-                    size_pt: 13.0,
-                    weight: if heading {
-                        Weight::Medium
-                    } else {
-                        Weight::Regular
-                    },
-                    color,
-                },
-                TextLayout {
-                    max_width: Some(r.w.max(0.0)),
-                    ..Default::default()
-                },
-            );
-        };
-        for l in &self.labels {
-            draw_text(
-                ui,
-                &l.text,
-                l.rect,
-                if l.secondary { muted } else { text },
-                l.heading,
-            );
-        }
-        for c in &self.controls {
-            let focused = self.focused && Some(&c.id) == self.focus.as_ref();
-            if focused {
-                ui.rect(
-                    Rect::new(
-                        c.rect.x - 3.0,
-                        c.rect.y - 3.0,
-                        c.rect.w + 6.0,
-                        c.rect.h + 6.0,
-                    ),
-                    RectStyle {
-                        border: Some(Border {
-                            width: 2.0,
-                            color: accent,
-                        }),
-                        radius: 7.0,
-                        ..Default::default()
-                    },
-                );
-            }
-            let hot = Some(&c.id) == self.hover.as_ref() || Some(&c.id) == self.pressed.as_ref();
-            if c.role == "switch" {
-                ui.rect(
-                    c.rect,
-                    RectStyle {
-                        fill: Some(if !c.enabled {
-                            border
-                        } else if c.selected {
-                            accent
-                        } else {
-                            muted
-                        }),
-                        radius: 12.0,
-                        ..Default::default()
-                    },
-                );
-                ui.rect(
-                    Rect::new(
-                        c.rect.x + if c.selected { 20.0 } else { 2.0 },
-                        c.rect.y + 2.0,
-                        20.0,
-                        20.0,
-                    ),
-                    RectStyle {
-                        fill: Some(Rgba::rgb(255, 255, 255)),
-                        radius: 10.0,
-                        ..Default::default()
-                    },
-                );
-            } else {
-                ui.rect(
-                    c.rect,
-                    RectStyle {
-                        fill: Some(if hot || c.selected { highlight } else { card }),
-                        border: Some(Border {
-                            width: 1.0,
-                            color: border,
-                        }),
-                        radius: 5.0,
-                    },
-                );
-                let label = if c.role == "popup" {
-                    format!("{}  ▾", c.value.as_str().unwrap_or(""))
-                } else if c.role == "option" && c.selected {
-                    format!("✓  {}", c.label)
-                } else {
-                    c.label.clone()
-                };
-                draw_text(
-                    ui,
-                    &label,
-                    Rect::new(c.rect.x + 9.0, c.rect.y + 6.0, c.rect.w - 18.0, 20.0),
-                    if c.enabled { text } else { muted },
-                    false,
-                );
-            }
-        }
-        if self.content_height > self.height {
-            let h = (self.height * self.height / self.content_height).max(24.0);
-            let y = self.scroll / (self.content_height - self.height) * (self.height - h);
-            ui.rect(
-                Rect::new(self.width - 7.0, y, 4.0, h),
-                RectStyle {
-                    fill: Some(muted),
-                    radius: 2.0,
-                    ..Default::default()
-                },
-            );
-        }
-        ui.pop_clip();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn page() -> SettingsPage {
-        let mut page = SettingsPage::default();
-        page.update(json!({"pages":[{"id":"general","sections":[{"title":"Tabs","items":[
-            {"kind":"choice","key":"window.tab_position","title":"Tab Position","value":"top","options":[{"title":"Top","value":"top"},{"title":"Left","value":"left"}]},
-            {"kind":"toggle","key":"shell.integration","title":"Shell Integration","value":true},
-            {"kind":"file","button":"Open Settings File"}
-        ]}]}]}));
-        page.layout(560.0, 400.0);
-        page
-    }
-    #[test]
-    fn stationary_hover_and_unchanged_layout_preserve_revision() {
-        let mut p = page();
-        let r = p.controls[1].rect;
-        let event = json!({"type":"move","x":r.x+2.0,"y":r.y+2.0});
-        p.input(&event);
-        let revision = p.revision();
-        p.input(&event);
-        p.layout(560.0, 400.0);
-        p.update(p.state.clone());
-        assert_eq!(p.revision(), revision);
-    }
-    #[test]
-    fn arrows_do_not_activate_actions_and_tab_can_leave_page() {
-        let mut p = page();
-        p.input(&json!({"type":"focus_item","id":"shell.integration"}));
-        assert_eq!(p.input(&json!({"type":"key","key":"down"})), None);
-        p.input(&json!({"type":"focus_item","id":"open_settings_file"}));
-        assert_eq!(p.input(&json!({"type":"key","key":"down"})), None);
-        assert_eq!(
-            p.input(&json!({"type":"key","key":"tab"})),
-            Some(json!({"host":"focus_next"}))
-        );
-    }
-    #[test]
-    fn search_highlight_is_independent_of_keyboard_focus() {
-        let mut p = page();
-        p.input(&json!({"type":"reveal","label":"Shell Integration"}));
-        assert_eq!(p.highlight.as_deref(), Some("Shell Integration"));
-        assert_eq!(p.focus, None);
-        assert!(
-            p.targets
-                .iter()
-                .any(|(label, _)| label == "Shell Integration")
-        );
-        p.input(&json!({"type":"reveal","label":null}));
-        assert_eq!(p.highlight, None);
-    }
-    #[test]
-    fn keyboard_selection_returns_config_event_without_optimistic_write() {
-        let mut p = page();
-        for key in ["tab", "space", "down"] {
-            assert_eq!(p.input(&json!({"type":"key","key":key})), None);
-        }
-        assert_eq!(
-            p.input(&json!({"type":"key","key":"enter"})),
-            Some(json!({"action":"set","key":"window.tab_position","value":"left"}))
-        );
-        assert_eq!(p.controls[0].value, "Top");
-        assert!(p.expanded.is_none());
-    }
-    #[test]
-    fn disabled_configuration_still_allows_opening_file() {
-        let mut p = page();
-        let mut state = p.state.clone();
-        state["problem"] = json!("Fix the configuration first.");
-        p.update(state);
-        assert_eq!(
-            p.input(&json!({"type":"activate","id":"shell.integration"})),
-            None
-        );
-        assert_eq!(
-            p.input(&json!({"type":"activate","id":"open_settings_file"})),
-            Some(json!({"action":"open_settings_file"}))
-        );
-    }
-    #[test]
-    fn pointer_release_must_match_press_and_escape_does_not_write() {
-        let mut p = page();
-        let r = p.controls[1].rect;
-        p.input(&json!({"type":"down","x":r.x+2.0,"y":r.y+2.0}));
-        assert_eq!(p.input(&json!({"type":"up","x":0,"y":0})), None);
-        p.input(&json!({"type":"activate","id":"window.tab_position"}));
-        assert_eq!(p.input(&json!({"type":"key","key":"escape"})), None);
-        assert!(p.expanded.is_none());
-    }
-    #[test]
-    fn keyboard_reveals_focus_and_resize_clamps_scroll() {
-        let mut p = page();
-        p.layout(340.0, 90.0);
-        p.input(&json!({"type":"key","key":"backtab"}));
-        let c = p
-            .controls
-            .iter()
-            .find(|c| Some(&c.id) == p.focus.as_ref())
-            .unwrap();
-        assert!(c.rect.y >= 0.0 && c.rect.y + c.rect.h <= 90.0);
-        p.layout(560.0, 900.0);
-        assert_eq!(p.scroll, 0.0);
     }
 }
