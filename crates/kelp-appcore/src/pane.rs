@@ -722,9 +722,16 @@ impl Pane {
         self.control.remote = None;
         self.control.authority.set_limit(usize::MAX);
         self.control.local = true;
-        // 即使手机最后请求的尺寸恰好等于桌面，也必须更新：该远程 resize 可能刚被撤销。
         self.size = self.control.local_size;
-        self.core.lock().resize(self.size);
+        // 手机的 resize 在 PTY 线程里一起改内核和 PTY，不经过 `self.size`，所以按内核已经生效的
+        // 尺寸比；上面撤销以后（拿着权限锁）不会再有手机的 resize 生效。尺寸一样就不 resize：
+        // 同尺寸的 resize 也会结束程序的同步输出（DEC 2026）。不报尺寸的内核照常 resize。
+        let mut core = self.core.lock();
+        if core.grid_size() == Some(self.size) {
+            return;
+        }
+        core.resize(self.size);
+        drop(core);
         self.wakeup.notify_remote();
         self.send(PtyMsg::Resize(pty_size(self.size)));
     }

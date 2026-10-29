@@ -143,6 +143,54 @@ fn the_desktop_layout_never_resizes_a_controlled_terminal() {
     assert_eq!(app.panes.get(first).unwrap().size(), GRID);
 }
 
+/// 收回时终端已经是桌面的尺寸（手机没改过，或者改了又改回来）：不 resize 内核，程序的同步输出
+/// （DEC 2026）不被收回控制打断。尺寸不一样时照常 resize。
+#[test]
+fn taking_back_at_the_desktop_size_keeps_a_synchronized_update() {
+    let (mut app, untouched) = super::remote::host();
+    let restored = super::remote::add_terminal(&mut app);
+    let resized = super::remote::add_terminal(&mut app);
+    let now = Instant::now();
+    let phone = app.remote_open("Phone").unwrap();
+    let lease = app.remote_acquire_instance(phone, now).unwrap();
+    for id in [restored, resized] {
+        app.remote_watch(phone, id).unwrap();
+    }
+    let mobile = GridSize {
+        cols: 40,
+        rows: 12,
+        ..GRID
+    };
+    let mut seq = 0;
+    let mut resize = |app: &mut Session, id: PaneId, size: GridSize| {
+        seq += 1;
+        written(
+            app.remote_operate_instance(phone, id, lease, seq, Operation::Resize(size), now)
+                .unwrap(),
+        );
+    };
+    resize(&mut app, restored, mobile);
+    resize(&mut app, restored, GRID);
+    resize(&mut app, resized, mobile);
+    let sync_held = |app: &Session, id: PaneId| {
+        let mut snap = kelp_core::RenderSnapshot::default();
+        app.panes.get(id).unwrap().core().lock().snapshot(&mut snap);
+        snap.sync_held
+    };
+    for id in [untouched, restored, resized] {
+        let core = app.panes.get(id).unwrap().core();
+        core.lock().advance(b"\x1b[?2026h", Instant::now());
+        assert!(sync_held(&app, id));
+    }
+    app.take_local_control(untouched).unwrap();
+    for id in [untouched, restored, resized] {
+        assert_eq!(app.panes.get(id).unwrap().size(), GRID);
+    }
+    assert!(sync_held(&app, untouched), "never resized by the phone");
+    assert!(sync_held(&app, restored), "resized back by the phone");
+    assert!(!sync_held(&app, resized), "a real resize ends the update");
+}
+
 #[test]
 fn instance_disconnect_expiry_and_release_never_implicitly_grant_local_input() {
     let (mut app, first) = super::remote::host();
