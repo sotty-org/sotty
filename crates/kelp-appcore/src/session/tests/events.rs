@@ -160,6 +160,9 @@ fn agent_wakeups_draw_only_when_the_tab_changes() {
             pid: 10,
             version: None,
             bypass: false,
+            resume_args: None,
+            codex_session: None,
+            cwd: None,
         };
         let session = ClaudeSession {
             session_id: None,

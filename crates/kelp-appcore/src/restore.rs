@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kelp_agents::resume::{self, Agent, Resume};
 use serde_json::{Map, Value, json};
 
 use crate::groups::{GroupBy, GroupKey};
@@ -64,6 +65,8 @@ pub struct SavedPane {
     pub cwd: Option<PathBuf>,
     /// 用户自己改的标题，最多 [`crate::tabbar::MAX_TITLE_CHARS`] 个字符。
     pub title: Option<String>,
+    /// 退出时前台跑着的交互 agent 会话，恢复时敲一行命令接回来。
+    pub agent: Option<Resume>,
 }
 
 impl std::fmt::Debug for SavedWindow {
@@ -107,11 +110,17 @@ impl std::fmt::Debug for SavedTab {
 /// 只给路径和标题的字节数。
 impl std::fmt::Debug for SavedPane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { uid, cwd, title } = self;
+        let Self {
+            uid,
+            cwd,
+            title,
+            agent,
+        } = self;
         f.debug_struct("SavedPane")
             .field("uid", uid)
             .field("cwd_bytes", &cwd.as_ref().map(|p| p.as_os_str().len()))
             .field("title_bytes", &title.as_ref().map(String::len))
+            .field("agent", agent)
             .finish()
     }
 }
@@ -167,6 +176,18 @@ fn encode_tab(tab: &SavedTab) -> Value {
                 }
                 if let Some(title) = &pane.title {
                     p.insert("title".into(), title.as_str().into());
+                }
+                // 存之前也查一遍：读回来不认的不白占整个窗口的字节上限。
+                if let Some(agent) = pane.agent.as_ref().filter(|a| a.valid()) {
+                    p.insert(
+                        "agent".into(),
+                        json!({
+                            "app": agent.agent.name(),
+                            "session": agent.session,
+                            "args": agent.args,
+                            "cwd": agent.cwd.to_str(),
+                        }),
+                    );
                 }
                 json!({ "pane": p })
             }
@@ -364,11 +385,36 @@ fn decode_pane(raw: &Map<String, Value>, dropped: &mut usize) -> SavedPane {
         }
         title.map(str::to_owned)
     });
+    let agent = raw.get("agent").and_then(|v| {
+        let agent = decode_agent(v);
+        if agent.is_none() {
+            *dropped += 1;
+        }
+        agent
+    });
     SavedPane {
         uid: uid_field(raw, dropped),
         cwd,
         title,
+        agent,
     }
+}
+
+/// pane 的 `agent`。这一行要敲进 shell，所以只认两个 CLI，其余按 [`Resume::valid`] 查。
+fn decode_agent(raw: &Value) -> Option<Resume> {
+    let raw = raw.as_object()?;
+    let args = raw.get("args")?.as_array()?;
+    let resume = Resume {
+        agent: Agent::from_name(raw.get("app")?.as_str()?)?,
+        session: raw.get("session")?.as_str()?.to_owned(),
+        args: args
+            .iter()
+            .take(resume::MAX_ARGS + 1)
+            .map(|a| a.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+        cwd: raw.get("cwd")?.as_str()?.into(),
+    };
+    resume.valid().then_some(resume)
 }
 
 /// `uid` 字段：合法的 UUID 才要，写了但不合法的算丢了一项。
@@ -422,6 +468,7 @@ mod tests {
             uid: Some(uid.to_owned()),
             cwd: Some(PathBuf::from(cwd)),
             title: title.map(str::to_owned),
+            agent: None,
         })
     }
 
@@ -453,6 +500,7 @@ mod tests {
                             uid: None,
                             cwd: None,
                             title: None,
+                            agent: None,
                         }),
                     ],
                     focus: 1,
@@ -479,8 +527,53 @@ mod tests {
     /// 编码再读回来，内容一样：结构、比例、目录、标题、对外编号、焦点、放大、活动 tab、收起的组。
     #[test]
     fn a_window_round_trips() {
-        let window = sample();
+        let mut window = sample();
+        if let Flat::Leaf(pane) = &mut window.tabs[0].layout[0] {
+            pane.agent = Some(Resume {
+                agent: Agent::Claude,
+                session: A.to_owned(),
+                args: vec!["--model".into(), "opus".into()],
+                cwd: "/w/kelp/.worktrees/x".into(),
+            });
+        }
         assert_eq!(decode(encode(&window).as_bytes()), Ok(window));
+    }
+
+    /// agent 只认两个 CLI、合法的会话 id、敲得进 shell 的参数；不认的算丢了一项，pane 照样恢复。
+    #[test]
+    fn unusable_agents_are_dropped() {
+        let ok = json!({ "app": "codex", "session": A, "args": ["--yolo"], "cwd": "/w" });
+        let bad = [
+            json!({ "app": "x", "session": A, "args": [], "cwd": "/w" }),
+            json!({ "app": "claude", "session": "../x", "args": [], "cwd": "/w" }),
+            json!({ "app": "claude", "session": A, "args": ["a\nrm -rf ~"], "cwd": "/w" }),
+            json!({ "app": "claude", "session": A, "args": vec!["-v"; resume::MAX_ARGS + 1], "cwd": "/w" }),
+            json!({ "app": "claude", "session": A, "args": [], "cwd": "relative" }),
+            json!({ "app": "claude", "session": A, "args": [] }),
+            json!({ "app": "claude", "session": A, "cwd": "/w" }),
+        ];
+        let tab = |agent: &Value| json!({ "kelp_session": 1, "tabs": [{ "layout": [{ "pane": { "agent": agent } }] }] });
+        let w = decode_json(tab(&ok)).unwrap();
+        assert_eq!(
+            leaves(&w.tabs[0].layout)
+                .next()
+                .unwrap()
+                .agent
+                .as_ref()
+                .map(|a| a.agent),
+            Some(Agent::Codex)
+        );
+        for agent in &bad {
+            let w = decode_json(tab(agent)).unwrap();
+            assert_eq!(
+                (
+                    leaves(&w.tabs[0].layout).next().unwrap().agent.as_ref(),
+                    w.dropped
+                ),
+                (None, 1),
+                "{agent}"
+            );
+        }
     }
 
     /// 读到的焦点按 uid 找；找不到时是第一个 pane。焦点 pane 没有 uid 时不写 focus。
@@ -693,6 +786,7 @@ mod tests {
                             uid: Some(uuid(*i)),
                             cwd: None,
                             title: None,
+                            agent: None,
                         }),
                     })
                     .collect(),
@@ -766,7 +860,8 @@ mod tests {
             &SavedPane {
                 uid: None,
                 cwd: None,
-                title: None
+                title: None,
+                agent: None,
             }
         );
         assert_eq!(
@@ -774,7 +869,8 @@ mod tests {
             &SavedPane {
                 uid: Some(A.to_owned()),
                 cwd: Some("/tmp".into()),
-                title: Some(fine)
+                title: Some(fine),
+                agent: None,
             }
         );
         assert_eq!(
@@ -782,12 +878,13 @@ mod tests {
             &SavedPane {
                 uid: None,
                 cwd: None,
-                title: None
+                title: None,
+                agent: None,
             }
         );
         assert_eq!(w.collapsed, [(GroupBy::Status, GroupKey::Working)]);
-        // tab 的 uid、root 2；pane 0 的 uid、cwd、title 3；pane 2 的 3；收起的组 5。
-        assert_eq!(w.dropped, 13);
+        // tab 的 uid、root 2；pane 0 的 uid、cwd、title 3；pane 1 的 agent 1；pane 2 的 3；收起的组 5。
+        assert_eq!(w.dropped, 14);
     }
 
     /// 超过 1024 项收起的组：多出来的丢掉。
@@ -886,6 +983,7 @@ mod tests {
                     uid: Some("p".into()),
                     cwd: Some("/w".into()),
                     title: Some("t".into()),
+                    agent: None,
                 })],
                 focus: 0,
                 zoomed: true,
@@ -898,7 +996,7 @@ mod tests {
             format!("{window:?}"),
             concat!(
                 r#"SavedWindow { active: 0, tabs: [SavedTab { uid: Some("u"), layout: [Leaf(SavedPane { "#,
-                r#"uid: Some("p"), cwd_bytes: Some(2), title_bytes: Some(1) })], focus: 0, zoomed: true, "#,
+                r#"uid: Some("p"), cwd_bytes: Some(2), title_bytes: Some(1), agent: None })], focus: 0, zoomed: true, "#,
                 r#"root_bytes: Some(2) }], collapsed: 0, dropped: 2 }"#,
             )
         );

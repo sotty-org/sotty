@@ -1415,6 +1415,9 @@ fn the_first_frame_of_a_slide_keeps_the_status() {
         pid: 10,
         version: None,
         bypass: false,
+        resume_args: None,
+        codex_session: None,
+        cwd: None,
     };
     h.app
         .panes

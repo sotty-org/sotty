@@ -94,7 +94,7 @@
 1. 选 A：交给 macOS 的窗口状态恢复，Kelp 不建文件。
 2. 默认跟系统，配置 `[window] restore = "system" | "never" | "always"`：system 照系统设置决定正常退出后恢复不恢复，崩溃、强制退出后都恢复；never 从不恢复；always 正常退出后也恢复。
 3. 程序设的标题不存，用户自己改的标题存。
-4. agent 续接（`claude --resume` 这类）不做，以后另开。存的格式里每个 pane 留一个可选的 `agent` 字段（app 加 session id），先不写入，免得以后为它升格式版本。
+4. agent 续接（`claude --resume` 这类）不做，以后另开。存的格式里每个 pane 留一个可选的 `agent` 字段（app 加 session id），先不写入，免得以后为它升格式版本。**2026-11-11 用户改了**：做，"原来怎么启动就怎么恢复"，见 §7 的 agent 续接。
 5. 顺序：先做分组和查找，S2 往后放。开工时先把 kelp.h 的改动（新效果、恢复入口、恢复数据什么时候交给 Swift）发 orchestrator 核，再和 Swift 分头写。
 
 ## 7. 实现（Rust）
@@ -110,8 +110,13 @@
   - 读的时候只认焦点 pane 存下的目录本身或者它的上级（`Path::starts_with`，按整段目录名比），别的丢掉，手改过、坏掉的数据不会把 tab 放进不相干的组。恢复时不查它在不在磁盘上；焦点 pane 的工作目录已经没了、换成了 home 时，也不用存下的项目根（不算进丢掉的项数）。
   - 恢复的 tab 先用它分组（`Roots::seed`），第一帧就在这个组里；后台找到这个目录现在的项目根以后照常替换（不是仓库了就进目录本身的组，报了别的主机的目录就回 Other）。摘要里也算项目根，换了会再发一次 RESTORABLE_CHANGED。
   - 符号链接、大小写不同的路径不做规范化，以后另做。
+- agent 续接（2026-11-11）：
+  - 存什么：pane 的 `agent` 字段 `{"app":"claude"|"codex","session":<会话 id>,"args":[…]}`，只在退出时前台跑着交互式的 Claude 或 Codex 时写。`args` 是它原来的启动参数过一遍以后留下的（`kelp_agents::resume::launch_args`）：带值的选项连值留下，提示词和开新会话、接别的会话的参数去掉（`--continue`、`--resume`、`--worktree`、`-n`、`codex resume` 的会话 id 这类），`-p`、`codex exec` 这类不是交互会话的不存。不认识的选项当作不带值的开关留下。
+  - 会话 id 按 agent 自己现在报的来，中途 `/clear`、`/resume` 换了也跟得上：Claude 读 `~/.claude/sessions/<pid>.json`；Codex 没有这种登记，读它开着的 `…/sessions/…/rollout-*.jsonl` 第一行的 `session_id`（不取文件名里的 id：它给会话开的子线程也开着自己的 rollout 文件）。Codex 启动约 3 秒后才打开这个文件，所以探测到能接回的 agent、还不知道会话时，每秒补探测一次，最多 30 次。
+  - 恢复：在 pane 原来的目录起 shell，第一次收到提示符（OSC 133;A）时替用户敲 `claude --resume <id> <args>`（Codex 是 `codex resume <id> <args>`）。程序用名字不用路径：Claude 装在带版本号的目录里，更新以后旧的可能删了。没开 shell integration（收不到 133;A）时不敲。读的时候只认两个 CLI、合法的会话 id、最多 64 个参数，参数不能带控制字符和反斜杠（反斜杠在 fish 的单引号里另有意思），不认的这一项算丢掉，pane 照样恢复。
+  - 摘要里也算 agent 会话：启动、换会话、退出都会再发一次 RESTORABLE_CHANGED。
 - `window.restore` 只认启动时读到的值。
-- 测试：`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、所有窗口共用的 pane 总数上限、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
+- 测试：`kelp_agents::resume::tests`（两个 CLI 的参数过滤、引号），`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、所有窗口共用的 pane 总数上限、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
 
 ## 8. 实现（Swift）
 

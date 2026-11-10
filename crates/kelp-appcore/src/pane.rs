@@ -257,6 +257,12 @@ pub struct Pane {
     pub title_generation: u64,
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
     pub agent: kelp_agents::PaneAgent,
+    /// 恢复时要接回的 agent 会话，等 shell 第一次显示提示符时敲进去（[`Pane::type_resume_line`]）：
+    /// 敲早了会和启动文件的输出搅在一起。敲了以后、探测到 agent 的会话以前也照样存进恢复数据
+    /// （[`Pane::saved_agent`]），这期间再退出不会丢。
+    pub restored_agent: Option<kelp_agents::resume::Resume>,
+    /// `restored_agent` 已经敲进去了。
+    resume_typed: bool,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
     done_seen: Option<std::time::Instant>,
     /// 用户没在看的时候响过铃，还没看到（term-notify.md §11）。不进 [`Pane::tab_status`]：只在
@@ -368,6 +374,8 @@ impl Pane {
             fallback_pending: false,
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
+            restored_agent: None,
+            resume_typed: false,
             done_seen: None,
             bell: false,
             agent_ended: None,
@@ -596,6 +604,30 @@ impl Pane {
         }
         drop(core);
         self.note_activity(activity);
+    }
+
+    /// shell 显示了提示符：第一次时把 [`Pane::restored_agent`] 当作用户敲的一行发出去；手机正控制着
+    /// 时发不出去，留到下一次提示符。敲过以后又回到提示符，说明 agent 已经结束或者没起来，不再
+    /// 留着它。
+    pub fn type_resume_line(&mut self) {
+        let Some(agent) = &self.restored_agent else {
+            return;
+        };
+        if self.resume_typed {
+            self.restored_agent = None;
+            return;
+        }
+        let line = agent.command(&self.working_dir().unwrap_or_default());
+        self.resume_typed = self.encode(|_, out| {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\r');
+            true
+        });
+    }
+
+    /// 存进恢复数据的 agent 会话：探测到的；还没探测到时是恢复了、正在接回的那个。
+    pub fn saved_agent(&self) -> Option<&kelp_agents::resume::Resume> {
+        self.agent.resume().or(self.restored_agent.as_ref())
     }
 
     pub fn paste(&self, text: &str) {

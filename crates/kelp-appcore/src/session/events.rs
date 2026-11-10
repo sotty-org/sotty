@@ -78,6 +78,7 @@ impl Session {
                         pane.agent_prompt_start(Instant::now());
                         pane.last_probe = None;
                         retitled = pane.program_ended();
+                        pane.type_resume_line();
                     }
                     self.pane_agent_changed(id);
                     if retitled {
@@ -208,6 +209,7 @@ impl Session {
                     let now = Instant::now();
                     let before = pane.agent_view(now);
                     pane.agent.on_detected(detected, session, now);
+                    pane.probe_pending |= pane.agent.awaits_session();
                     if pane.agent_view(now) != before {
                         self.pane_agent_changed(id);
                     }

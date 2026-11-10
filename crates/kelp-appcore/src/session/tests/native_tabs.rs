@@ -98,6 +98,9 @@ fn a_split_tab_takes_bypass_from_the_pane_it_shows() {
         pid: 10,
         version: None,
         bypass: true,
+        resume_args: None,
+        codex_session: None,
+        cwd: None,
     };
     h.app
         .panes

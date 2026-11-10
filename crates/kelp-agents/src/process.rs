@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::AgentKind;
+use crate::resume::{self, Agent};
 
 /// 前台进程组里的一个进程。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +29,12 @@ pub struct DetectedAgent {
     pub version: Option<String>,
     /// 带着绕过权限确认的参数启动（tab 上要能看出来，参考 Otty）。
     pub bypass: bool,
+    /// 恢复会话时要带上的启动参数（[`resume::launch_args`]）；不是交互会话时是 None。
+    pub resume_args: Option<Vec<String>>,
+    /// Codex 正在写的会话 id，从它开着的 rollout 文件认出来（[`foreground_agent`] 填）。
+    pub codex_session: Option<String>,
+    /// agent 进程自己的工作目录（[`foreground_agent`] 填）。
+    pub cwd: Option<PathBuf>,
 }
 
 /// 认出 agent。Claude：路径在 `…/claude/versions/<ver>` 下，或者文件名就是 `claude`。
@@ -61,11 +68,21 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
     }) || flags
         .windows(2)
         .any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions");
+    // 程序后面的参数。node 包装是 `node …/@openai/codex/bin/codex.js <参数>`。
+    let skip = match name {
+        "node" => argv.iter().position(|a| a.contains("@openai/codex"))? + 1,
+        _ => 1,
+    };
+    let resume_args = Agent::from_kind(&kind)
+        .and_then(|agent| resume::launch_args(agent, argv.get(skip..).unwrap_or_default()));
     Some(DetectedAgent {
         kind,
         pid: 0,
         version: claude_version,
         bypass,
+        resume_args,
+        codex_session: None,
+        cwd: None,
     })
 }
 
@@ -74,12 +91,124 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
 pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     let mut procs = process_group(pgid);
     procs.sort_by_key(|p| p.pid);
-    procs.iter().find_map(|p| {
+    let mut agent = procs.iter().find_map(|p| {
         classify(&p.exe, &p.argv).map(|mut agent| {
             agent.pid = p.pid;
             agent
         })
-    })
+    })?;
+    agent.cwd = cwd(agent.pid);
+    if agent.kind == AgentKind::Codex {
+        // node 包装起的原生 codex 是它的子进程，同在前台进程组里，rollout 文件是子进程开的。
+        agent.codex_session = procs
+            .iter()
+            .flat_map(|p| open_rollouts(p.pid))
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, session)| session);
+    }
+    Some(agent)
+}
+
+/// 进程开着的 Codex rollout 文件（`…/sessions/YYYY/MM/DD/rollout-*.jsonl`），各自的修改时间和
+/// 所属的会话（[`session_of_rollout`]）。开着好几个时（`/new` 以后旧的还没关）调用方取最近
+/// 写过的：fd 的大小说明不了先后，内核给的是最小的空闲号。
+#[cfg(target_os = "macos")]
+fn open_rollouts(pid: u32) -> Vec<(std::time::SystemTime, String)> {
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return Vec::new();
+    };
+    let mut fds = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; 1024];
+    let bytes = (fds.len() * std::mem::size_of::<libc::proc_fdinfo>()) as libc::c_int;
+    // SAFETY: 缓冲区有 bytes 字节，返回值是写进去的字节数。
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    fds.truncate(got.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>());
+    fds.iter()
+        .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
+        .filter_map(|fd| session_of_rollout(&fd_path(pid, fd.proc_fd)?))
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_rollouts(_pid: u32) -> Vec<(std::time::SystemTime, String)> {
+    Vec::new()
+}
+
+/// `<sys/proc_info.h>` 的 `struct vnode_fdinfowithpath`（libc 没有）。
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    pfi: [u8; 24],
+    pvip: libc::vnode_info_path,
+}
+
+#[cfg(target_os = "macos")]
+fn fd_path(pid: libc::c_int, fd: i32) -> Option<PathBuf> {
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+    // SAFETY: info 有 size 字节，返回值是写进去的字节数。
+    let got = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEPATHINFO,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (got == size).then(|| vip_path(&info.pvip)).flatten()
+}
+
+#[cfg(target_os = "macos")]
+/// `vip_path` 是以 NUL 结尾的 MAXPATHLEN 字节（libc 把它拆成了 32×32）；空的是 None。
+fn vip_path(info: &libc::vnode_info_path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = info.vip_path.as_flattened();
+    // SAFETY: c_char 和 u8 大小、对齐一样，长度不变。
+    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
+    let len = bytes.iter().position(|&b| b == 0).filter(|&n| n > 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..len])))
+}
+
+/// rollout 文件的修改时间，和它第一行 `session_meta` 里的 `session_id`：能 `codex resume` 的那个
+/// 会话。不取文件名里的 id：Codex 给会话开的子线程（审查之类）也有自己的 rollout 文件，文件名是
+/// 子线程的 id，`session_id` 才是它所属的会话。不是 `sessions` 目录下的 rollout 文件时是 None。
+fn session_of_rollout(path: &Path) -> Option<(std::time::SystemTime, String)> {
+    use std::io::{BufRead, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    // 第一行带着系统提示，实测 20–23 KB。
+    const MAX_LINE: u64 = 256 * 1024;
+    let name = path.file_name()?.to_str()?;
+    if !path.iter().any(|c| c == "sessions")
+        || !name.starts_with("rollout-")
+        || !name.ends_with(".jsonl")
+    {
+        return None;
+    }
+    // O_NONBLOCK：路径万一是 FIFO，open 不会卡住探测线程；不是普通文件的不读。
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok().filter(|m| m.is_file())?;
+    let mut line = Vec::new();
+    std::io::BufReader::new(file.take(MAX_LINE))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let first: serde_json::Value = serde_json::from_slice(&line).ok()?;
+    let id = first.pointer("/payload/session_id")?.as_str()?;
+    let modified = meta.modified().ok()?;
+    (first["type"] == "session_meta" && resume::is_session_id(id))
+        .then(|| (modified, id.to_owned()))
 }
 
 /// 进程组里的所有进程（拿不到路径的跳过，比如别的用户的进程）。
@@ -175,19 +304,7 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
             size,
         )
     };
-    if got != size {
-        return None;
-    }
-    // vip_path 是以 NUL 结尾的 MAXPATHLEN 字节（libc 把它拆成了 32×32）。
-    let raw = info.pvi_cdir.vip_path.as_flattened();
-    // SAFETY: c_char 和 u8 大小、对齐一样，长度不变。
-    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
-    let len = bytes.iter().position(|&b| b == 0)?;
-    if len == 0 {
-        return None;
-    }
-    use std::os::unix::ffi::OsStrExt;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..len])))
+    (got == size).then(|| vip_path(&info.pvi_cdir)).flatten()
 }
 
 #[cfg(not(target_os = "macos"))]
