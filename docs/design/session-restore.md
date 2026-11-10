@@ -111,9 +111,11 @@
   - 恢复的 tab 先用它分组（`Roots::seed`），第一帧就在这个组里；后台找到这个目录现在的项目根以后照常替换（不是仓库了就进目录本身的组，报了别的主机的目录就回 Other）。摘要里也算项目根，换了会再发一次 RESTORABLE_CHANGED。
   - 符号链接、大小写不同的路径不做规范化，以后另做。
 - agent 续接（2026-11-11）：
-  - 存什么：pane 的 `agent` 字段 `{"app":"claude"|"codex","session":<会话 id>,"args":[…]}`，只在退出时前台跑着交互式的 Claude 或 Codex 时写。`args` 是它原来的启动参数过一遍以后留下的（`kelp_agents::resume::launch_args`）：带值的选项连值留下，提示词和开新会话、接别的会话的参数去掉（`--continue`、`--resume`、`--worktree`、`-n`、`codex resume` 的会话 id 这类），`-p`、`codex exec` 这类不是交互会话的不存。不认识的选项当作不带值的开关留下。
+  - 存什么：pane 的 `agent` 字段 `{"app":"claude"|"codex","session":<会话 id>,"args":[…],"cwd":<agent 进程自己的工作目录>}`，只在退出时前台跑着交互式的 Claude 或 Codex 时写。`args` 是它原来的启动参数过一遍以后留下的（`kelp_agents::resume::launch_args`）：带值的选项连值留下，提示词和开新会话、接别的会话的参数去掉（`--continue`、`--resume`、`--worktree`、`-n`、`codex resume` 的会话 id 这类），`-p`、`codex exec` 这类不是交互会话的不存。不认识的选项当作不带值的开关留下。
   - 会话 id 按 agent 自己现在报的来，中途 `/clear`、`/resume` 换了也跟得上：Claude 读 `~/.claude/sessions/<pid>.json`；Codex 没有这种登记，读它开着的 `…/sessions/…/rollout-*.jsonl` 第一行的 `session_id`（不取文件名里的 id：它给会话开的子线程也开着自己的 rollout 文件）。Codex 启动约 3 秒后才打开这个文件，所以探测到能接回的 agent、还不知道会话时，每秒补探测一次，最多 30 次。
-  - 恢复：在 pane 原来的目录起 shell，第一次收到提示符（OSC 133;A）时替用户敲 `claude --resume <id> <args>`（Codex 是 `codex resume <id> <args>`）。程序用名字不用路径：Claude 装在带版本号的目录里，更新以后旧的可能删了。没开 shell integration（收不到 133;A）时不敲。读的时候只认两个 CLI、合法的会话 id、最多 64 个参数，参数不能带控制字符和反斜杠（反斜杠在 fish 的单引号里另有意思），不认的这一项算丢掉，pane 照样恢复。
+  - 恢复：在 pane 原来的目录起 shell，第一次收到提示符（OSC 133;A）时替用户敲 `claude --resume <id> <args>`（Codex 是 `codex resume <id> <args>`）；agent 原来的目录和 shell 的不同（`claude -w` 进了 worktree）时前面加 `cd <目录> &&`，那个目录没了就不敲。程序用名字不用路径：Claude 装在带版本号的目录里，更新以后旧的可能删了。没开 shell integration（收不到 133;A）时不敲；手机正控制着时留到下一次提示符。敲了以后、探测到这个 agent 以前，记录照样存着，这期间再退出不丢；敲过以后又回到提示符就扔掉。
+  - 校验（`Resume::valid`，存之前、读回来以后都查）：两个 CLI、合法的会话 id、绝对路径、最多 64 个参数共 4096 字节，参数和目录不能带控制字符和反斜杠（反斜杠在 fish 的单引号里另有意思）。读回来不认的这一项算丢掉，pane 照样恢复。
+  - 崩溃、强制退出后能不能接回，取决于 AppKit 在那之前有没有把最新的状态写盘（RESTORABLE_CHANGED 以后由它挑时间）；实测后台启动、从没激活过的 Kelp 有一次没写。正常退出时 Swift 当场取一份，不受影响。
   - 摘要里也算 agent 会话：启动、换会话、退出都会再发一次 RESTORABLE_CHANGED。
 - `window.restore` 只认启动时读到的值。
 - 测试：`kelp_agents::resume::tests`（两个 CLI 的参数过滤、引号），`restore::tests`（格式，每一类坏数据，256 个 pane），`session::tests::restore`（存了再恢复、`$KELP_PANE_ID`、编号和目录的替换、整份不用时开默认 tab、所有窗口共用的 pane 总数上限、什么时候发 RESTORABLE_CHANGED、嵌套到上限的分屏）。
