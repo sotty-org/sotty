@@ -90,6 +90,8 @@ impl Session {
                 TermEvent::CommandStart => {
                     if let Some(pane) = self.panes.get_mut(id) {
                         pane.last_probe = None;
+                        // 还没敲进去就跑了别的命令（手机控制着时用户自己接回了）：不再替它接。
+                        pane.restored_agent = None;
                     }
                     self.maybe_probe(id);
                     self.title_activity(id);
@@ -203,12 +205,11 @@ impl Session {
             MainMsg::AgentReport(report) => self.handle_agent_report(report),
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
             MainMsg::AgentEvent(event) => self.handle_agent_event(event),
-            MainMsg::AgentProbe((id, detected, session)) => {
-                // 结果回来时 shell 已经回到前台：agent 在探测以后结束了，结果过时，不认（不然
-                // 退出了的会话又被记上，恢复时接回来）。
-                let stale =
-                    detected.is_some() && !self.panes.get(id).is_some_and(|p| p.is_running());
-                if let Some(pane) = self.panes.get_mut(id).filter(|_| !stale) {
+            MainMsg::AgentProbe((id, pgid, detected, session)) => {
+                // 探测的进程组已经不在前台：agent 在探测以后结束了，或者换了前台程序，结果过时，
+                // 不认（不然退出了的会话又被记上，恢复时接回来）。
+                let current = |p: &&mut Pane| p.foreground_pgid() == Some(pgid);
+                if let Some(pane) = self.panes.get_mut(id).filter(current) {
                     // 有输出就探测（每秒最多一次），结果多半和上次一样：画出来的没变就不重画。
                     let now = Instant::now();
                     let before = pane.agent_view(now);

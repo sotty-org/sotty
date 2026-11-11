@@ -150,9 +150,15 @@ fn agent_wakeups_draw_only_when_the_tab_changes() {
     h.app.timer_fired();
     assert!(!wanted(&h.app), "a timer alone");
 
-    // 探测：不是 agent，和之前一样。
+    // 探测：不是 agent，和之前一样。结果只认探测时还在前台的进程组。
+    let pgid = h
+        .app
+        .panes
+        .get(tab.pane)
+        .and_then(Pane::foreground_pgid)
+        .expect("sleep is in the foreground");
     h.app
-        .main_message(MainMsg::AgentProbe((tab.pane, None, None)));
+        .main_message(MainMsg::AgentProbe((tab.pane, pgid, None, None)));
     assert!(!wanted(&h.app), "nothing detected, nothing changed");
     let probe = |state| {
         let detected = DetectedAgent {
@@ -170,7 +176,7 @@ fn agent_wakeups_draw_only_when_the_tab_changes() {
             cwd: None,
             state: Some(state),
         };
-        MainMsg::AgentProbe((tab.pane, Some(detected), Some(session)))
+        MainMsg::AgentProbe((tab.pane, pgid, Some(detected), Some(session)))
     };
     h.app.main_message(probe(AgentState::Working));
     assert!(wanted(&h.app), "found a working agent");
