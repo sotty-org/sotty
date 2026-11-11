@@ -114,6 +114,7 @@ impl Session {
             uid: pane.map(|p| p.pane_id.clone()),
             cwd: pane.and_then(Pane::working_dir),
             title: pane.and_then(Pane::custom_title).map(str::to_owned),
+            agent: pane.and_then(Pane::saved_agent).cloned(),
         }
     }
 
@@ -249,6 +250,9 @@ impl Session {
             let uid = saved
                 .uid
                 .filter(|uid| self.pane_by_uuid(uid).is_none() && used.insert(uid.clone()));
+            // 只接回拿回了原来 uid 的 pane 的 agent：uid 没了或者已经有人用了，可能是这份数据恢复过
+            // 一次，agent 已经接回去了，一个会话不接两次。
+            let fresh = uid.is_some();
             let cwd = saved.cwd.filter(|dir| dir.is_dir());
             if i == tab.focus && cwd.is_none() {
                 root = None;
@@ -259,6 +263,8 @@ impl Session {
                     if saved.title.is_some() {
                         pane.set_custom_title(saved.title.as_deref());
                     }
+                    // agent 原来的目录没了就不接：换个目录接回来，它会在别处接着干活。
+                    pane.restored_agent = saved.agent.filter(|agent| fresh && agent.cwd.is_dir());
                     panes.push((id, pane));
                 }
                 None => {
@@ -312,8 +318,8 @@ impl Session {
     }
 
     /// 要恢复的内容的摘要：tab 的顺序和活动 tab、分屏的结构和比例、焦点、放大、用户改的标题、
-    /// pane 报的工作目录（OSC 7，记在 pane 上的那份，不锁内核）、按文件夹分组时 tab 的项目根、
-    /// 收起的组。
+    /// pane 报的工作目录（OSC 7，记在 pane 上的那份，不锁内核）、前台的 agent 会话、按文件夹
+    /// 分组时 tab 的项目根、收起的组。
     fn restorable_digest(&self, ws: &WindowState) -> u64 {
         let mut h = DefaultHasher::new();
         ws.tabs.active_index().hash(&mut h);
@@ -335,6 +341,7 @@ impl Session {
                         if let Some(pane) = self.panes.get(id) {
                             pane.custom_title().hash(&mut h);
                             pane.reported_cwd.hash(&mut h);
+                            pane.saved_agent().hash(&mut h);
                         }
                     }
                 }

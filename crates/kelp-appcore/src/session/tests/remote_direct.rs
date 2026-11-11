@@ -716,6 +716,9 @@ fn catalog_tab_bypass_follows_the_shown_status() {
         pid: 10,
         version: None,
         bypass: true,
+        resume_args: None,
+        codex_session: None,
+        cwd: None,
     };
     h.app
         .panes

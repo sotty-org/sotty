@@ -14,7 +14,8 @@ use crate::pane_tree::PaneId;
 /// 同一个 pane 两次探测之间至少隔这么久（有输出就探测，但不超过每秒一次）。
 pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
 
-pub type ProbeResult = (PaneId, Option<DetectedAgent>, Option<ClaudeSession>);
+/// pane、探测的前台进程组、探测到的 agent 和它的 Claude 会话文件。
+pub type ProbeResult = (PaneId, i32, Option<DetectedAgent>, Option<ClaudeSession>);
 
 pub struct Prober {
     tx: Sender<(PaneId, i32)>,
@@ -36,7 +37,7 @@ impl Prober {
                         }
                         _ => None,
                     };
-                    on_result((pane, detected, session));
+                    on_result((pane, pgid, detected, session));
                 }
             });
         match spawned {
@@ -87,10 +88,12 @@ mod tests {
             .unwrap();
         let pane = PaneIds::default().alloc();
         prober.request(pane, child.id() as i32);
-        let (got_pane, detected, session) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (got_pane, got_pgid, detected, session) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
         child.kill().unwrap();
         let _ = child.wait();
         assert_eq!(got_pane, pane);
+        assert_eq!(got_pgid, child.id() as i32);
         assert!(detected.is_none());
         assert!(session.is_none());
     }

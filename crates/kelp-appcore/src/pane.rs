@@ -257,6 +257,14 @@ pub struct Pane {
     pub title_generation: u64,
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
     pub agent: kelp_agents::PaneAgent,
+    /// 恢复时要接回的 agent 会话，等 shell 第一次显示提示符时敲进去（[`Pane::type_resume_line`]）：
+    /// 敲早了会和启动文件的输出搅在一起。敲进去以前照样存进恢复数据（[`Pane::saved_agent`]），
+    /// 敲进去以后看探测：探测到它的会话以前（Claude 约 1 秒，Codex 约 3 秒）退出的话这一个不接。
+    /// 之后还替它记着的话，它起不来、被取消时就分不清，每次恢复都会再敲一遍。敲进去以前
+    /// pane 里跑了别的命令（手机控制着时用户自己接回了）就扔掉。
+    pub restored_agent: Option<kelp_agents::resume::Resume>,
+    /// 往 pty 发过输入，本机的或者手机的（[`Pane::type_resume_line`] 据此判断用户是不是先敲了字）。
+    input_sent: Cell<bool>,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
     done_seen: Option<std::time::Instant>,
     /// 用户没在看的时候响过铃，还没看到（term-notify.md §11）。不进 [`Pane::tab_status`]：只在
@@ -368,6 +376,8 @@ impl Pane {
             fallback_pending: false,
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
+            restored_agent: None,
+            input_sent: Cell::new(false),
             done_seen: None,
             bell: false,
             agent_ended: None,
@@ -598,6 +608,33 @@ impl Pane {
         self.note_activity(activity);
     }
 
+    /// shell 显示了提示符：把 [`Pane::restored_agent`] 当作用户敲的一行发出去，只发一次；手机正
+    /// 控制着时发不出去，留到下一次提示符。用户已经在这个 pane 里敲过字的不接：分不清是还在
+    /// 输入行里的半行（会拼进这一行），还是已经回车、正要跑的命令（`vim f⏎`，接着敲的会落进 vim）。
+    pub fn type_resume_line(&mut self) {
+        let Some(agent) = &self.restored_agent else {
+            return;
+        };
+        if self.input_sent.get() {
+            self.restored_agent = None;
+            return;
+        }
+        let line = agent.command(&self.working_dir().unwrap_or_default());
+        let typed = self.encode(|_, out| {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\r');
+            true
+        });
+        if typed {
+            self.restored_agent = None;
+        }
+    }
+
+    /// 存进恢复数据的 agent 会话：探测到的；还没敲进去时是恢复了、等着接回的那个。
+    pub fn saved_agent(&self) -> Option<&kelp_agents::resume::Resume> {
+        self.agent.resume().or(self.restored_agent.as_ref())
+    }
+
     pub fn paste(&self, text: &str) {
         self.encode(|core, out| {
             core.encode_paste(text, out);
@@ -691,9 +728,13 @@ impl Pane {
         if bytes.len() > MAX_INPUT_BYTES {
             return Err(Error::Limit);
         }
-        self.sender
+        let sent = !bytes.is_empty();
+        let receipt = self
+            .sender
             .guarded_input(bytes, &self.control.authority.permit())
-            .map_err(remote_input_error)
+            .map_err(remote_input_error)?;
+        self.input_sent.set(self.input_sent.get() || sent);
+        Ok(receipt)
     }
 
     pub(crate) fn remote_cancel_handle(&self) -> Box<dyn Fn() + Send + Sync> {
@@ -1286,10 +1327,14 @@ impl Pane {
         let mut out = Vec::new();
         let wrote = f(&**self.core.lock(), &mut out);
         if wrote && !out.is_empty() {
-            return self
+            let sent = self
                 .sender
                 .guarded_input(out, &self.control.authority.local_permit())
                 .is_ok();
+            if sent {
+                self.input_sent.set(true);
+            }
+            return sent;
         }
         wrote
     }

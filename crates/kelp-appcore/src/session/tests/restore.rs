@@ -200,6 +200,7 @@ fn taken_ids_and_missing_dirs_are_replaced() {
             uid: Some(uid.to_owned()),
             cwd: Some(cwd.into()),
             title: None,
+            agent: None,
         })
     };
     let saved = SavedWindow {
@@ -277,6 +278,7 @@ fn tab_of(n: usize) -> SavedTab {
             uid: None,
             cwd: None,
             title: None,
+            agent: None,
         })
     }));
     SavedTab {
@@ -580,12 +582,14 @@ fn the_deepest_chain_of_splits_round_trips() {
             uid: Some(uid(i)),
             cwd: Some("/".into()),
             title: None,
+            agent: None,
         }));
     }
     layout.push(Flat::Leaf(SavedPane {
         uid: Some(uid(depth)),
         cwd: Some("/".into()),
         title: None,
+        agent: None,
     }));
     let saved = SavedWindow {
         tabs: vec![SavedTab {

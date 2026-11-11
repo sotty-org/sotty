@@ -18,11 +18,14 @@ use std::time::{Duration, Instant};
 use crate::hooks::HookOutcome;
 use crate::osc::OscOutcome;
 use crate::process::DetectedAgent;
+use crate::resume::{Agent, Resume};
 use crate::sessions_file::ClaudeSession;
 use crate::{AgentKind, AgentState, Signal, Source};
 
 /// OSC 在 hook 之后这么久之内到达时，算同一次状态变化，先以可信度高的 hook 为准。
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(1);
+/// 等 agent 的会话最多补探测这么多次（每次隔一个探测间隔，约 1 秒）。
+pub const MAX_SESSION_PROBES: u8 = 30;
 
 /// tab 上要显示的东西。
 #[derive(Clone, PartialEq, Eq)]
@@ -69,6 +72,10 @@ pub struct PaneAgent {
     session_id: Option<String>,
     name: Option<String>,
     bypass: bool,
+    /// 恢复会话时怎么把它接回来（[`PaneAgent::resume`]）。
+    resume: Option<Resume>,
+    /// 连着几次探测到能接回的 agent，却还不知道它的会话（[`PaneAgent::awaits_session`]）。
+    unresolved: u8,
     /// 按 [`Source`] 的值下标，每路最近的一条。
     signals: [Option<Signal>; 3],
 }
@@ -82,6 +89,8 @@ impl std::fmt::Debug for PaneAgent {
             session_id,
             name,
             bypass,
+            resume,
+            unresolved,
             signals,
         } = self;
         f.debug_struct("PaneAgent")
@@ -90,6 +99,8 @@ impl std::fmt::Debug for PaneAgent {
             .field("session_id", session_id)
             .field("name_bytes", &name.as_ref().map(String::len))
             .field("bypass", bypass)
+            .field("resume", resume)
+            .field("unresolved", unresolved)
             .field("signals", signals)
             .finish()
     }
@@ -171,8 +182,32 @@ impl PaneAgent {
             self.signals = Default::default();
         }
         self.pid = Some(detected.pid);
-        self.agent = Some(detected.kind);
         self.bypass = detected.bypass;
+        // 接回哪个会话按 agent 自己现在报的来：Claude 的会话文件、Codex 开着的 rollout 文件，
+        // 中途 /clear、/resume 换了会话也跟得上。都没有时用 hook 报的。
+        let current = session
+            .as_ref()
+            .and_then(|s| s.session_id.clone())
+            .or(detected.codex_session)
+            .or_else(|| self.session_id.clone());
+        let resumable = Agent::from_kind(&detected.kind)
+            .zip(detected.resume_args)
+            .zip(detected.cwd);
+        self.unresolved = if resumable.is_some() && current.is_none() {
+            self.unresolved.saturating_add(1)
+        } else {
+            0
+        };
+        self.resume = resumable
+            .zip(current)
+            .map(|(((agent, args), cwd), session)| Resume {
+                agent,
+                session,
+                args,
+                cwd,
+            })
+            .filter(Resume::valid);
+        self.agent = Some(detected.kind);
         if let Some(session) = session {
             if self.session_id.is_none() {
                 self.session_id = session.session_id;
@@ -196,6 +231,18 @@ impl PaneAgent {
     /// 还没有任何状态信号时也成立，agent 退出时清掉。
     pub fn bypass(&self) -> bool {
         self.bypass
+    }
+
+    /// 前台的交互 agent 会话，恢复时据此接回来；agent 退出时清掉。
+    pub fn resume(&self) -> Option<&Resume> {
+        self.resume.as_ref()
+    }
+
+    /// 探测到了能接回的 agent，还不知道它的会话：Codex 启动约 3 秒后才打开会话文件，Claude 的
+    /// 会话文件也可能晚到，之后没有输出就不会再探测。这时调用方隔一个间隔再探测，最多
+    /// [`MAX_SESSION_PROBES`] 次，不一直轮询。
+    pub fn awaits_session(&self) -> bool {
+        (1..=MAX_SESSION_PROBES).contains(&self.unresolved)
     }
 
     /// `now` 时该显示什么；没有 agent 或没有状态时是 `None`。
@@ -274,6 +321,8 @@ impl PaneAgent {
     fn agent_exited(&mut self) {
         self.pid = None;
         self.bypass = false;
+        self.resume = None;
+        self.unresolved = 0;
         self.session_id = None;
         for signal in self.signals.iter_mut().flatten() {
             if matches!(
@@ -569,6 +618,9 @@ mod tests {
             pid: 10,
             version: None,
             bypass: true,
+            resume_args: None,
+            codex_session: None,
+            cwd: None,
         };
         let busy = ClaudeSession {
             session_id: Some("s".into()),
@@ -605,6 +657,9 @@ mod tests {
             pid: 20,
             version: None,
             bypass: false,
+            resume_args: None,
+            codex_session: None,
+            cwd: None,
         };
         let mut a = PaneAgent::default();
         a.on_detected(Some(detected.clone()), None, t0);
@@ -627,6 +682,9 @@ mod tests {
             pid: 10,
             version: None,
             bypass: false,
+            resume_args: None,
+            codex_session: None,
+            cwd: None,
         };
         let second = DetectedAgent {
             pid: 30,
@@ -662,6 +720,9 @@ mod tests {
             pid: 10,
             version: None,
             bypass: false,
+            resume_args: None,
+            codex_session: None,
+            cwd: None,
         };
         let session = ClaudeSession {
             session_id: Some("s-1".into()),

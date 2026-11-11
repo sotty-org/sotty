@@ -332,6 +332,7 @@ fn saved_pane_in(cwd: &std::path::Path) -> crate::pane_tree::Flat<crate::restore
         uid: None,
         cwd: Some(cwd.to_path_buf()),
         title: None,
+        agent: None,
     })
 }
 
