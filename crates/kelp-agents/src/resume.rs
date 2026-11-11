@@ -22,7 +22,7 @@ pub struct Resume {
     pub session: String,
     /// 原来的启动参数里要留下的部分，顺序不变（[`launch_args`]）。
     pub args: Vec<String>,
-    /// agent 进程自己的工作目录，绝对路径（`claude -w` 进了 worktree 时和 shell 的不同）。
+    /// 启动 agent 的目录，绝对路径。
     pub cwd: PathBuf,
 }
 
@@ -500,7 +500,7 @@ mod tests {
             claude.command(Path::new("/w")),
             r"claude --resume 0a1b2c3d-0000-4000-8000-00000000000a --append-system-prompt 'it'\''s fine' --model=opus"
         );
-        // agent 在别的目录（worktree）里：先 cd 过去。
+        // 恢复出来的 shell 不在启动 agent 的目录：先 cd 过去。
         let codex = resume(Agent::Codex, &[], "/w/my tree");
         assert_eq!(
             codex.command(Path::new("/w")),

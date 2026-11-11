@@ -33,7 +33,7 @@ pub struct DetectedAgent {
     pub resume_args: Option<Vec<String>>,
     /// Codex 正在写的会话 id，从它开着的 rollout 文件认出来（[`foreground_agent`] 填）。
     pub codex_session: Option<String>,
-    /// agent 进程自己的工作目录（[`foreground_agent`] 填）。
+    /// 启动 agent 的目录（[`foreground_agent`] 填）。
     pub cwd: Option<PathBuf>,
 }
 
@@ -97,7 +97,9 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
             agent
         })
     })?;
-    agent.cwd = cwd(agent.pid);
+    // 启动它的目录：父进程（shell）的目录，agent 在前台跑着时 shell 不会 cd。不取 agent 自己的：
+    // 它会自己换目录（`claude -w` 进 worktree），参数里的相对路径要按启动的目录解释。
+    agent.cwd = parent_pid(agent.pid).and_then(cwd);
     if agent.kind == AgentKind::Codex {
         // node 包装起的原生 codex 是它的子进程，同在前台进程组里，rollout 文件是子进程开的。
         agent.codex_session = procs
