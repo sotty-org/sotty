@@ -101,22 +101,18 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     // 也对，父进程的目录就不一定）；自己换了的（`claude -w` 进 worktree）会话也在那里。
     agent.cwd = cwd(agent.pid);
     if agent.kind == AgentKind::Codex {
-        // rollout 文件是原生 codex 开的：从 agent 往下找到第一层原生 codex（node 包装、npx 起的
-        // 都在下面几层），不再往下：它跑的命令里可能还有一个 codex，开着另一个会话。
-        let native = |pid: u32| {
-            procs
-                .iter()
-                .any(|p| p.pid == pid && p.exe.file_name() == Some("codex".as_ref()))
-        };
+        // rollout 文件是原生 codex 开的，node 包装、npx 起的它在下面几层：从 agent 往下一层层找，
+        // 用第一层开着 rollout 文件的。不再往下：它跑的命令里可能还有一个 codex，开着另一个会话。
         let in_group = |pid: &u32| procs.iter().any(|p| p.pid == *pid);
+        let mut level = vec![agent.pid];
         let mut rollouts = Vec::new();
-        let mut next = vec![agent.pid];
-        while let Some(pid) = next.pop() {
-            if native(pid) {
-                rollouts.extend(open_rollouts(pid));
-            } else {
-                next.extend(children(pid).into_iter().filter(in_group));
-            }
+        while rollouts.is_empty() && !level.is_empty() {
+            rollouts = level.iter().flat_map(|&pid| open_rollouts(pid)).collect();
+            level = level
+                .into_iter()
+                .flat_map(children)
+                .filter(in_group)
+                .collect();
         }
         agent.codex_session = rollouts
             .into_iter()
