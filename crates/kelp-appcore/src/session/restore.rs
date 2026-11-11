@@ -247,12 +247,12 @@ impl Session {
         // 焦点 pane 换成了 home 时，存下的项目根（它原来目录的上级）用不上。
         let mut root = tab.root;
         for (i, ((id, size), saved)) in ids.into_iter().zip(sizes).zip(saved).enumerate() {
-            let had_uid = saved.uid.is_some();
             let uid = saved
                 .uid
                 .filter(|uid| self.pane_by_uuid(uid).is_none() && used.insert(uid.clone()));
-            // uid 已经有人用了：这个 pane 恢复过一次，它的 agent 也已经接回去了。
-            let fresh = !had_uid || uid.is_some();
+            // 只接回拿回了原来 uid 的 pane 的 agent：uid 没了或者已经有人用了，可能是这份数据恢复过
+            // 一次，agent 已经接回去了，一个会话不接两次。
+            let fresh = uid.is_some();
             let cwd = saved.cwd.filter(|dir| dir.is_dir());
             if i == tab.focus && cwd.is_none() {
                 root = None;

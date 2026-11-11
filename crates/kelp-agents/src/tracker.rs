@@ -200,10 +200,10 @@ impl PaneAgent {
         };
         self.resume = resumable
             .zip(current)
-            .map(|(((agent, launch), cwd), session)| Resume {
+            .map(|(((agent, args), cwd), session)| Resume {
                 agent,
                 session,
-                args: launch.args,
+                args,
                 cwd,
             })
             .filter(Resume::valid);
@@ -231,6 +231,11 @@ impl PaneAgent {
     /// 还没有任何状态信号时也成立，agent 退出时清掉。
     pub fn bypass(&self) -> bool {
         self.bypass
+    }
+
+    /// 前台的是哪个 agent；agent 退出时清掉。
+    pub fn kind(&self) -> Option<&AgentKind> {
+        self.agent.as_ref()
     }
 
     /// 前台的交互 agent 会话，恢复时据此接回来；agent 退出时清掉。

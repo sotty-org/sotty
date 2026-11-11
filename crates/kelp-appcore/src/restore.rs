@@ -138,18 +138,37 @@ pub enum Reject {
 
 /// 编码。`window.tabs` 是空的也照样编，由调用方决定存不存。
 pub fn encode(window: &SavedWindow) -> String {
-    let full = encode_all(window);
-    if full.len() <= MAX_BYTES {
-        return full;
+    let mut encoded = encode_all(window);
+    if encoded.len() <= MAX_BYTES {
+        return encoded;
     }
-    // 超了读回来整个窗口都不认：不带 agent（参数最占地方），布局、目录、标题照样恢复。
-    let mut bare = window.clone();
-    for item in bare.tabs.iter_mut().flat_map(|tab| &mut tab.layout) {
-        if let Flat::Leaf(pane) = item {
+    // 超了读回来整个窗口都不认：从参数最长的 agent 起一个个不带，直到放得下，布局、目录、标题
+    // 照样恢复。
+    let mut window = window.clone();
+    let mut agents: Vec<(usize, usize, usize)> = (window.tabs.iter().enumerate())
+        .flat_map(|(t, tab)| {
+            tab.layout
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, item)| match item {
+                    Flat::Leaf(SavedPane { agent: Some(a), .. }) => {
+                        Some((a.args.iter().map(String::len).sum(), t, i))
+                    }
+                    _ => None,
+                })
+        })
+        .collect();
+    agents.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, t, i) in agents {
+        if let Flat::Leaf(pane) = &mut window.tabs[t].layout[i] {
             pane.agent = None;
         }
+        encoded = encode_all(&window);
+        if encoded.len() <= MAX_BYTES {
+            break;
+        }
     }
-    encode_all(&bare)
+    encoded
 }
 
 fn encode_all(window: &SavedWindow) -> String {
@@ -560,23 +579,34 @@ mod tests {
         let mut window = sample();
         let tab = window.tabs[0].clone();
         window.tabs = vec![tab; 80];
-        for item in window.tabs.iter_mut().flat_map(|tab| &mut tab.layout) {
+        for (n, item) in window
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| &mut tab.layout)
+            .enumerate()
+        {
             if let Flat::Leaf(pane) = item {
+                // 第一个参数短，其余的长。
+                let long = if n == 0 { 1 } else { 4000 };
                 pane.agent = Some(Resume {
                     agent: Agent::Claude,
                     session: A.to_owned(),
-                    args: vec!["--append-system-prompt".into(), "x".repeat(4000)],
+                    args: vec!["--append-system-prompt".into(), "x".repeat(long)],
                     cwd: "/w".into(),
                 });
             }
         }
-        let back = decode(encode(&window).as_bytes()).unwrap();
+        let encoded = encode(&window);
+        assert!(encoded.len() <= MAX_BYTES);
+        let back = decode(encoded.as_bytes()).unwrap();
         assert_eq!(back.tabs.len(), 80);
-        assert!(
-            back.tabs
-                .iter()
-                .all(|tab| leaves(&tab.layout).all(|p| p.agent.is_none()))
-        );
+        let kept: Vec<_> = (back.tabs.iter())
+            .map(|tab| leaves(&tab.layout).next().unwrap().agent.is_some())
+            .collect();
+        // 先去掉长的：短的那个留着，长的也只去掉放不下的那些。
+        assert!(kept[0]);
+        assert!(kept.iter().filter(|&&k| k).count() > 1);
+        assert!(kept.iter().any(|&k| !k));
     }
 
     /// agent 只认两个 CLI、合法的会话 id、敲得进 shell 的参数；不认的算丢了一项，pane 照样恢复。

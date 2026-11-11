@@ -90,7 +90,6 @@ impl Session {
                 TermEvent::CommandStart => {
                     if let Some(pane) = self.panes.get_mut(id) {
                         pane.last_probe = None;
-                        pane.resume_line_started();
                     }
                     self.maybe_probe(id);
                     self.title_activity(id);
@@ -210,6 +209,7 @@ impl Session {
                     let now = Instant::now();
                     let before = pane.agent_view(now);
                     pane.agent.on_detected(detected, session, now);
+                    pane.note_resumed_agent();
                     pane.probe_pending |= pane.agent.awaits_session();
                     if pane.agent_view(now) != before {
                         self.pane_agent_changed(id);

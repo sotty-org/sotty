@@ -23,7 +23,7 @@ pub struct Resume {
     pub session: String,
     /// 原来的启动参数里要留下的部分，顺序不变（[`launch_args`]）。
     pub args: Vec<String>,
-    /// 启动 agent 的目录，绝对路径。
+    /// 从哪个目录接回：agent 进程的目录（[`crate::process::DetectedAgent::cwd`]），绝对路径。
     pub cwd: PathBuf,
 }
 
@@ -144,8 +144,6 @@ enum Arity {
 enum Action {
     Keep,
     Drop,
-    /// 去掉；agent 自己换到了别的目录（worktree），会话在那里，从它所在的目录接回。
-    Moves,
     /// 不是交互会话，整个不接。
     Refuse,
 }
@@ -173,7 +171,7 @@ const CLAUDE: &[(&[&str], Arity, Action)] = &[
         Optional,
         Drop,
     ),
-    (&["-w", "--worktree"], Optional, Moves),
+    (&["-w", "--worktree"], Optional, Drop),
     (
         &[
             "--allow-dangerously-skip-permissions",
@@ -260,7 +258,7 @@ const CODEX: &[(&[&str], Arity, Action)] = &[
         Flag,
         Drop,
     ),
-    (&["--worktree"], Flag, Moves),
+    (&["--worktree"], Flag, Drop),
     (
         &[
             "--approve-for-me",
@@ -304,18 +302,9 @@ const CODEX: &[(&[&str], Arity, Action)] = &[
     ),
 ];
 
-/// 启动参数过一遍以后的结果（[`launch_args`]）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Launch {
-    /// 恢复时要留下的参数。
-    pub args: Vec<String>,
-    /// agent 自己换到了别的目录（`--worktree`）：从它所在的目录接回，不是启动它的目录。
-    pub moves: bool,
-}
-
-/// 启动参数（不含程序本身）过一遍；不是交互会话、或者分不清时是 None。敲不敲得进 shell
-/// 由 [`Resume::valid`] 查。
-pub fn launch_args(agent: Agent, args: &[String]) -> Option<Launch> {
+/// 启动参数（不含程序本身）里恢复时要留下的部分；不是交互会话、或者分不清时是 None。敲不敲得
+/// 进 shell 由 [`Resume::valid`] 查。
+pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
     let (table, subcommands) = match agent {
         Agent::Claude => (CLAUDE, CLAUDE_SUBCOMMANDS),
         Agent::Codex => (CODEX, CODEX_SUBCOMMANDS),
@@ -332,7 +321,7 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Launch> {
             .first()
             .is_some_and(|next| !next.starts_with('-'))
     };
-    let mut launch = Launch::default();
+    let mut kept = Vec::new();
     let mut positional = 0;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -379,13 +368,11 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Launch> {
                 }
             }
         }
-        match action {
-            Keep => launch.args.extend(taken),
-            Moves => launch.moves = true,
-            Drop | Refuse => {}
+        if action == Keep {
+            kept.extend(taken);
         }
     }
-    Some(launch)
+    Some(kept)
 }
 
 /// Claude 的子命令（`claude --help` 的 Commands）。`attach`、`agents` 是交互的，但接的是另外在
@@ -457,21 +444,11 @@ mod tests {
     fn check(agent: Agent, cases: &[(&str, Option<&str>)]) {
         for &(line, want) in cases {
             assert_eq!(
-                launch_args(agent, &words(line)).map(|l| l.args),
+                launch_args(agent, &words(line)),
                 want.map(words),
                 "{line:?}"
             );
         }
-    }
-
-    /// 进了 worktree 的从 agent 所在的目录接回。
-    #[test]
-    fn worktrees_move_the_session() {
-        let moves = |agent, line| launch_args(agent, &words(line)).map(|l| l.moves);
-        assert_eq!(moves(Agent::Claude, "-w feature --verbose"), Some(true));
-        assert_eq!(moves(Agent::Claude, "-wfeature"), Some(true));
-        assert_eq!(moves(Agent::Claude, "--verbose"), Some(false));
-        assert_eq!(moves(Agent::Codex, "--worktree -m gpt"), Some(true));
     }
 
     #[test]

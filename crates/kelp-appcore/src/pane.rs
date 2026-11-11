@@ -196,10 +196,10 @@ impl std::fmt::Debug for HoveredLink {
 enum Resuming {
     /// 等 shell 第一次显示提示符。
     Waiting,
-    /// 敲进去了，shell 还没跑它。
+    /// 敲进去了，还没探测到它。
     Typed,
-    /// shell 跑起来了。
-    Running,
+    /// 探测到它在跑了。
+    Seen,
 }
 
 pub struct Pane {
@@ -617,8 +617,8 @@ impl Pane {
     }
 
     /// shell 显示了提示符：第一次时把 [`Pane::restored_agent`] 当作用户敲的一行发出去；手机正控制着
-    /// 时发不出去，留到下一次提示符。那一行跑起来以后又回到提示符，说明 agent 已经结束或者没起来，
-    /// 不再留着它；还没跑起来时的提示符是重画（改窗口大小、reset-prompt），不算。
+    /// 时发不出去，留到下一次提示符。探测到那个 agent 以后又回到提示符，说明它结束了，不再留着；
+    /// 探测到以前的提示符可能是重画（改窗口大小、reset-prompt）或者用户先敲的命令跑完了，不算。
     pub fn type_resume_line(&mut self) {
         let Some(agent) = &self.restored_agent else {
             return;
@@ -635,14 +635,21 @@ impl Pane {
                 }
             }
             Resuming::Typed => {}
-            Resuming::Running => self.restored_agent = None,
+            Resuming::Seen => self.restored_agent = None,
         }
     }
 
-    /// shell 开始跑一条命令（OSC 133;C）：敲进去的那一行跑起来了。
-    pub fn resume_line_started(&mut self) {
-        if self.resuming == Resuming::Typed {
-            self.resuming = Resuming::Running;
+    /// 探测完一次：敲进去的那个 agent 跑起来了没有。不看 133;C：有的 shell 不发，用户先敲的
+    /// 命令也会发。
+    pub fn note_resumed_agent(&mut self) {
+        let started = self.restored_agent.as_ref().is_some_and(|restored| {
+            self.agent
+                .kind()
+                .and_then(kelp_agents::resume::Agent::from_kind)
+                == Some(restored.agent)
+        });
+        if self.resuming == Resuming::Typed && started {
+            self.resuming = Resuming::Seen;
         }
     }
 
