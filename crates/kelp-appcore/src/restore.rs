@@ -138,6 +138,21 @@ pub enum Reject {
 
 /// 编码。`window.tabs` 是空的也照样编，由调用方决定存不存。
 pub fn encode(window: &SavedWindow) -> String {
+    let full = encode_all(window);
+    if full.len() <= MAX_BYTES {
+        return full;
+    }
+    // 超了读回来整个窗口都不认：不带 agent（参数最占地方），布局、目录、标题照样恢复。
+    let mut bare = window.clone();
+    for item in bare.tabs.iter_mut().flat_map(|tab| &mut tab.layout) {
+        if let Flat::Leaf(pane) = item {
+            pane.agent = None;
+        }
+    }
+    encode_all(&bare)
+}
+
+fn encode_all(window: &SavedWindow) -> String {
     let tabs: Vec<Value> = window.tabs.iter().map(encode_tab).collect();
     let collapsed: Vec<Value> = window
         .collapsed
@@ -537,6 +552,31 @@ mod tests {
             });
         }
         assert_eq!(decode(encode(&window).as_bytes()), Ok(window));
+    }
+
+    /// agent 的长参数把窗口撑过上限时，存的是不带 agent 的窗口，不是读回来整个不认的。
+    #[test]
+    fn oversized_agents_are_left_out() {
+        let mut window = sample();
+        let tab = window.tabs[0].clone();
+        window.tabs = vec![tab; 80];
+        for item in window.tabs.iter_mut().flat_map(|tab| &mut tab.layout) {
+            if let Flat::Leaf(pane) = item {
+                pane.agent = Some(Resume {
+                    agent: Agent::Claude,
+                    session: A.to_owned(),
+                    args: vec!["--append-system-prompt".into(), "x".repeat(4000)],
+                    cwd: "/w".into(),
+                });
+            }
+        }
+        let back = decode(encode(&window).as_bytes()).unwrap();
+        assert_eq!(back.tabs.len(), 80);
+        assert!(
+            back.tabs
+                .iter()
+                .all(|tab| leaves(&tab.layout).all(|p| p.agent.is_none()))
+        );
     }
 
     /// agent 只认两个 CLI、合法的会话 id、敲得进 shell 的参数；不认的算丢了一项，pane 照样恢复。

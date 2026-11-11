@@ -3,7 +3,8 @@
 //!
 //! 启动参数按两个 CLI 的解析规则（Claude 是 commander，Codex 是 clap）过一遍：带值的选项连值
 //! 一起留下；开新会话、接别的会话、一次性的参数去掉（提示词、`--continue`、`--worktree` 这类）；
-//! 不是交互会话的（`-p`、子命令）不接。不认识的选项当作不带值的开关留下。
+//! 不是交互会话的（`-p`、子命令）不接。不认识的选项当作不带值的开关留下；它后面跟着位置参数时
+//! 分不清那是它的值还是提示词，不接。
 
 use std::path::{Path, PathBuf};
 
@@ -116,7 +117,9 @@ pub fn typable(arg: &str) -> bool {
 }
 
 fn quote(arg: &str) -> String {
+    // zsh 把开头的 `=` 展开成命令路径（EQUALS）。
     let plain = !arg.is_empty()
+        && !arg.starts_with('=')
         && arg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&b));
@@ -141,6 +144,8 @@ enum Arity {
 enum Action {
     Keep,
     Drop,
+    /// 去掉；agent 自己换到了别的目录（worktree），会话在那里，从它所在的目录接回。
+    Moves,
     /// 不是交互会话，整个不接。
     Refuse,
 }
@@ -164,16 +169,35 @@ const CLAUDE: &[(&[&str], Arity, Action)] = &[
         Drop,
     ),
     (
-        &[
-            "-r",
-            "--resume",
-            "-w",
-            "--worktree",
-            "--from-pr",
-            "--teleport",
-        ],
+        &["-r", "--resume", "--from-pr", "--teleport"],
         Optional,
         Drop,
+    ),
+    (&["-w", "--worktree"], Optional, Moves),
+    (
+        &[
+            "--allow-dangerously-skip-permissions",
+            "--ax-screen-reader",
+            "--bare",
+            "--brief",
+            "--chrome",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--exclude-dynamic-system-prompt-sections",
+            "--forward-subagent-text",
+            "--ide",
+            "--include-hook-events",
+            "--include-partial-messages",
+            "--no-chrome",
+            "--no-session-persistence",
+            "--replay-user-messages",
+            "--restricted",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--verbose",
+        ],
+        Flag,
+        Keep,
     ),
     // 会话名跟着会话走（中途 /rename 过的不能改回去）。
     (&["--session-id", "-n", "--name"], Value, Drop),
@@ -232,9 +256,26 @@ const CLAUDE: &[(&[&str], Arity, Action)] = &[
 const CODEX: &[(&[&str], Arity, Action)] = &[
     (&["-h", "--help", "-V", "--version"], Flag, Refuse),
     (
-        &["--worktree", "--last", "--all", "--include-non-interactive"],
+        &["--last", "--all", "--include-non-interactive"],
         Flag,
         Drop,
+    ),
+    (&["--worktree"], Flag, Moves),
+    (
+        &[
+            "--approve-for-me",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-hook-trust",
+            "--full-auto",
+            "--no-alt-screen",
+            "--no-daemon",
+            "--oss",
+            "--search",
+            "--strict-config",
+            "--yolo",
+        ],
+        Flag,
+        Keep,
     ),
     (&["-i", "--image"], Many, Drop),
     (
@@ -263,9 +304,18 @@ const CODEX: &[(&[&str], Arity, Action)] = &[
     ),
 ];
 
-/// 启动参数（不含程序本身）里恢复时要留下的部分；不是交互会话时是 None。敲不敲得进 shell
+/// 启动参数过一遍以后的结果（[`launch_args`]）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// 恢复时要留下的参数。
+    pub args: Vec<String>,
+    /// agent 自己换到了别的目录（`--worktree`）：从它所在的目录接回，不是启动它的目录。
+    pub moves: bool,
+}
+
+/// 启动参数（不含程序本身）过一遍；不是交互会话、或者分不清时是 None。敲不敲得进 shell
 /// 由 [`Resume::valid`] 查。
-pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
+pub fn launch_args(agent: Agent, args: &[String]) -> Option<Launch> {
     let (table, subcommands) = match agent {
         Agent::Claude => (CLAUDE, CLAUDE_SUBCOMMANDS),
         Agent::Codex => (CODEX, CODEX_SUBCOMMANDS),
@@ -276,7 +326,13 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
             .find(|(names, ..)| names.contains(&name))
             .map(|&(_, arity, action)| (arity, action))
     };
-    let mut kept = Vec::new();
+    // 下一个参数不以 `-` 开头：可以是前一个选项的值。
+    let peek = |rest: &std::slice::Iter<String>| {
+        rest.as_slice()
+            .first()
+            .is_some_and(|next| !next.starts_with('-'))
+    };
+    let mut launch = Launch::default();
     let mut positional = 0;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -303,18 +359,14 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
             (None, Some((name, value))) if name.starts_with("--") => (name, Some(value)),
             _ => (arg.as_str(), None),
         };
-        let (arity, action) = find(name).unwrap_or((Flag, Keep));
+        // 不认识的选项后面跟着位置参数：分不清是它的值还是提示词。
+        let (arity, action) =
+            find(name).or_else(|| (inline.is_some() || !peek(&rest)).then_some((Flag, Keep)))?;
         if action == Refuse {
             return None;
         }
         let mut taken = vec![arg.clone()];
         if inline.is_none() {
-            let peek = |rest: &std::slice::Iter<String>| {
-                rest.as_slice()
-                    .first()
-                    .filter(|next| !next.starts_with('-'))
-                    .is_some()
-            };
             match arity {
                 Flag => {}
                 Value => taken.extend(rest.next().cloned()),
@@ -327,11 +379,13 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
                 }
             }
         }
-        if action == Keep {
-            kept.extend(taken);
+        match action {
+            Keep => launch.args.extend(taken),
+            Moves => launch.moves = true,
+            Drop | Refuse => {}
         }
     }
-    Some(kept)
+    Some(launch)
 }
 
 /// Claude 的子命令（`claude --help` 的 Commands）。`attach`、`agents` 是交互的，但接的是另外在
@@ -403,11 +457,21 @@ mod tests {
     fn check(agent: Agent, cases: &[(&str, Option<&str>)]) {
         for &(line, want) in cases {
             assert_eq!(
-                launch_args(agent, &words(line)),
+                launch_args(agent, &words(line)).map(|l| l.args),
                 want.map(words),
                 "{line:?}"
             );
         }
+    }
+
+    /// 进了 worktree 的从 agent 所在的目录接回。
+    #[test]
+    fn worktrees_move_the_session() {
+        let moves = |agent, line| launch_args(agent, &words(line)).map(|l| l.moves);
+        assert_eq!(moves(Agent::Claude, "-w feature --verbose"), Some(true));
+        assert_eq!(moves(Agent::Claude, "-wfeature"), Some(true));
+        assert_eq!(moves(Agent::Claude, "--verbose"), Some(false));
+        assert_eq!(moves(Agent::Codex, "--worktree -m gpt"), Some(true));
     }
 
     #[test]
@@ -446,6 +510,10 @@ mod tests {
                 // 短选项贴着值。
                 ("-rOLD --verbose", Some("--verbose")),
                 ("-wfeature", Some("")),
+                // 不认识的选项：后面是选项或者没有了，当开关留下；后面是位置参数，分不清，不接。
+                ("--new-flag --verbose", Some("--new-flag --verbose")),
+                ("--new-option=v", Some("--new-option=v")),
+                ("--new-option v", None),
                 ("-p hello", None),
                 ("--model opus --print", None),
                 ("--cloud", None),
@@ -493,12 +561,12 @@ mod tests {
     fn commands_quote_what_the_shell_would_split() {
         let claude = resume(
             Agent::Claude,
-            &["--append-system-prompt", "it's fine", "--model=opus"],
+            &["--append-system-prompt", "it's fine", "--model=opus", "=x"],
             "/w",
         );
         assert_eq!(
             claude.command(Path::new("/w")),
-            r"claude --resume 0a1b2c3d-0000-4000-8000-00000000000a --append-system-prompt 'it'\''s fine' --model=opus"
+            r"claude --resume 0a1b2c3d-0000-4000-8000-00000000000a --append-system-prompt 'it'\''s fine' --model=opus '=x'"
         );
         // 恢复出来的 shell 不在启动 agent 的目录：先 cd 过去。
         let codex = resume(Agent::Codex, &[], "/w/my tree");

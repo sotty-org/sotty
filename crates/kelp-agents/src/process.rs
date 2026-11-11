@@ -30,7 +30,7 @@ pub struct DetectedAgent {
     /// 带着绕过权限确认的参数启动（tab 上要能看出来，参考 Otty）。
     pub bypass: bool,
     /// 恢复会话时要带上的启动参数（[`resume::launch_args`]）；不是交互会话时是 None。
-    pub resume_args: Option<Vec<String>>,
+    pub resume_args: Option<resume::Launch>,
     /// Codex 正在写的会话 id，从它开着的 rollout 文件认出来（[`foreground_agent`] 填）。
     pub codex_session: Option<String>,
     /// 启动 agent 的目录（[`foreground_agent`] 填）。
@@ -86,6 +86,11 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
     })
 }
 
+/// 交互 shell 的可执行文件名。
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish",
+];
+
 /// 前台进程组里第一个认得出的 agent。组里的进程按 pid 从小到大看，父进程（真正的 agent）
 /// 一般 pid 更小；它再起的 `claude -p` 之类的子进程排在后面。
 pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
@@ -97,9 +102,21 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
             agent
         })
     })?;
-    // 启动它的目录：父进程（shell）的目录，agent 在前台跑着时 shell 不会 cd。不取 agent 自己的：
-    // 它会自己换目录（`claude -w` 进 worktree），参数里的相对路径要按启动的目录解释。
-    agent.cwd = parent_pid(agent.pid).and_then(cwd);
+    // 接回的目录是启动它的目录：原样重放启动命令，参数里的相对路径才对。启动它的 shell 在 agent
+    // 前台跑着时不会 cd，取父进程的。进了 worktree 的会话在 worktree 里，父进程不是 shell 的
+    // （`exec claude`）没处取，这两种取 agent 自己的。
+    let shell = parent_pid(agent.pid).filter(|&pid| {
+        process(pid).is_some_and(|p| {
+            p.exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| SHELLS.contains(&n))
+        })
+    });
+    agent.cwd = match (&agent.resume_args, shell) {
+        (Some(launch), Some(shell)) if !launch.moves => cwd(shell),
+        _ => cwd(agent.pid),
+    };
     if agent.kind == AgentKind::Codex {
         // node 包装起的原生 codex 是它的子进程，同在前台进程组里，rollout 文件是子进程开的。
         agent.codex_session = procs
@@ -207,7 +224,14 @@ fn session_of_rollout(path: &Path) -> Option<(std::time::SystemTime, String)> {
         .read_until(b'\n', &mut line)
         .ok()?;
     let first: serde_json::Value = serde_json::from_slice(&line).ok()?;
-    let id = first.pointer("/payload/session_id")?.as_str()?;
+    let payload = &first["payload"];
+    // 没有 session_id 的旧版本没有子线程，id 就是会话的。
+    let id = payload["session_id"].as_str().or_else(|| {
+        payload["parent_thread_id"]
+            .is_null()
+            .then(|| payload["id"].as_str())
+            .flatten()
+    })?;
     let modified = meta.modified().ok()?;
     (first["type"] == "session_meta" && resume::is_session_id(id))
         .then(|| (modified, id.to_owned()))

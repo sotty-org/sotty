@@ -200,10 +200,10 @@ impl PaneAgent {
         };
         self.resume = resumable
             .zip(current)
-            .map(|(((agent, args), cwd), session)| Resume {
+            .map(|(((agent, launch), cwd), session)| Resume {
                 agent,
                 session,
-                args,
+                args: launch.args,
                 cwd,
             })
             .filter(Resume::valid);

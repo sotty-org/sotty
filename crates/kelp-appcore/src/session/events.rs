@@ -90,6 +90,7 @@ impl Session {
                 TermEvent::CommandStart => {
                     if let Some(pane) = self.panes.get_mut(id) {
                         pane.last_probe = None;
+                        pane.resume_line_started();
                     }
                     self.maybe_probe(id);
                     self.title_activity(id);
