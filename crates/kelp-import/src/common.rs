@@ -43,6 +43,17 @@ pub fn cell_height(settings: &mut Settings, report: &mut Report, src: String, va
     }
 }
 
+/// `font-thicken = true` → `thicken = true`。
+pub fn thicken(settings: &mut Settings, report: &mut Report, src: String, value: &str) {
+    match value {
+        "true" | "false" => {
+            settings.font.push(("thicken", value.to_owned()));
+            report.mapped(src, "font.thicken");
+        }
+        _ => report.skipped(src, "should be true or false"),
+    }
+}
+
 /// `font-family` 的列表：第一个是主字体，后面的是回退字体。带字重的全名（`Maple Mono NF CN Medium`）
 /// 也原样写进去：CoreText 按全名找到的就是那个字重（docs/design/kelp-render.md）。
 pub fn fonts(settings: &mut Settings, report: &mut Report, families: &[&str]) {

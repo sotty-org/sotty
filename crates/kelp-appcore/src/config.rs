@@ -58,6 +58,8 @@ pub struct Font {
     pub fallback: Vec<String>,
     /// 行高，乘在字体自然行高上的倍数。
     pub cell_height: f32,
+    /// 笔画加粗（macOS 的 font smoothing，同 Ghostty 的 `font-thicken`）。
+    pub thicken: bool,
 }
 
 /// 用哪个主题。名字或者绝对路径，怎么找见 kelp-shell.md §8.2。
@@ -158,6 +160,7 @@ impl Default for Config {
                 size: 13.0,
                 fallback: Vec::new(),
                 cell_height: 1.0,
+                thicken: false,
             },
             theme: ThemeSpec::System {
                 light: DEFAULT_LIGHT_THEME.to_owned(),
@@ -197,7 +200,7 @@ impl Default for Config {
 /// `theme` 是顶层的值，写成表时下面只能有 light、dark。`[colors]` 只查到第二层，再往下
 /// 由 kelp-render 检查。
 const KNOWN: &[(&str, &[&str])] = &[
-    ("font", &["family", "size", "fallback", "cell_height"]),
+    ("font", &["family", "size", "fallback", "cell_height", "thicken"]),
     ("theme", &["light", "dark"]),
     ("colors", &["terminal", "ui"]),
     ("text", &["minimum_contrast", "bold_is_bright"]),
@@ -578,6 +581,9 @@ fn parse_full(
             );
         }
     }
+    if let Some(thicken) = font.boolean("thicken", p) {
+        config.font.thicken = thicken;
+    }
 
     if let Some(theme) = theme_spec(table.get("theme"), p) {
         config.theme = theme;
@@ -801,6 +807,7 @@ fn restore(config: &mut Config, previous: &Config, section: &str, key: &str) {
         ("font", "size") => c.font.size = p.font.size,
         ("font", "fallback") => c.font.fallback = p.font.fallback.clone(),
         ("font", "cell_height") => c.font.cell_height = p.font.cell_height,
+        ("font", "thicken") => c.font.thicken = p.font.thicken,
         ("theme", "") => c.theme = p.theme.clone(),
         // 表写法的一边：之前也是表写法时保留那一边，否则用默认值（已经是了）。
         ("theme", side) => {
@@ -1096,6 +1103,11 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
         "Line height, as a multiple of the font's own line height.",
     ),
     (
+        "font",
+        "thicken",
+        "Draw text with slightly thicker strokes, like Ghostty's font-thicken.",
+    ),
+    (
         "text",
         "minimum_contrast",
         "Minimum contrast between text and background, from 1 (off) to 21.",
@@ -1213,6 +1225,7 @@ fn default_text(c: &Config, section: &str, key: &str) -> String {
             format!("[{}]", names.join(", "))
         }
         ("font", "cell_height") => c.font.cell_height.to_string(),
+        ("font", "thicken") => c.font.thicken.to_string(),
         ("text", "minimum_contrast") => c.text.minimum_contrast.to_string(),
         ("text", "bold_is_bright") => c.text.bold_is_bright.to_string(),
         ("cursor", "blink") => c.cursor.blink.to_string(),

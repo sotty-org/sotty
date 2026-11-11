@@ -20,7 +20,7 @@ pub fn render_config(config: &Config) -> RenderConfig {
             fallback: config.font.fallback.clone(),
             cell_height: config.font.cell_height,
             language: None,
-            thicken: false,
+            thicken: config.font.thicken,
         },
         minimum_contrast: config.text.minimum_contrast,
         bold_is_bright: config.text.bold_is_bright,

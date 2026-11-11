@@ -261,6 +261,8 @@ pub struct Changes {
     /// 字体族、回退列表：要重建字体。
     pub font_face: bool,
     pub cell_height: bool,
+    /// 笔画加粗：要重新光栅化字形。
+    pub thicken: bool,
     pub theme: bool,
     pub text: bool,
     /// `[cursor]`（光标闪烁和形状）。
@@ -274,6 +276,7 @@ impl Changes {
             font_size: old.font.size != new.font.size,
             font_face: old.font.family != new.font.family || old.font.fallback != new.font.fallback,
             cell_height: old.font.cell_height != new.font.cell_height,
+            thicken: old.font.thicken != new.font.thicken,
             theme: old.theme != new.theme || old.colors != new.colors,
             text: old.text != new.text,
             cursor: old.cursor != new.cursor,
@@ -569,6 +572,15 @@ mod tests {
             Changes::between(&old, &new),
             Changes {
                 cell_height: true,
+                ..Changes::default()
+            }
+        );
+        let mut new = old.clone();
+        new.font.thicken = true;
+        assert_eq!(
+            Changes::between(&old, &new),
+            Changes {
+                thicken: true,
                 ..Changes::default()
             }
         );

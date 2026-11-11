@@ -54,7 +54,6 @@ const KNOWN_SKIPPED: &[(&str, &str)] = &[
     ("keybind", "key bindings are not imported"),
     ("background-opacity", "Kelp's window is opaque"),
     ("background-blur", "Kelp's window is opaque"),
-    ("font-thicken", "Kelp has no font thickening setting"),
     (
         "font-family-bold",
         "Kelp picks bold and italic faces from the font family",
@@ -311,6 +310,7 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
             "adjust-cell-height" => {
                 common::cell_height(&mut settings, &mut report, src, &l.value);
             }
+            "font-thicken" => common::thicken(&mut settings, &mut report, src, &l.value),
             "palette" => match palette_entry(&l.value) {
                 Some((i, c)) => {
                     common::palette(&mut settings, &mut report, src, i, ghostty_color(c));

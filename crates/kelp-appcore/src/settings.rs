@@ -564,7 +564,7 @@ enum Kind {
     Theme,
 }
 
-/// 设置窗口能改的键。没列的（`window.sidebar_width`、`[colors]`）界面上没有控件。
+/// 设置窗口能改的键。没列的（`font.thicken`、`window.sidebar_width`、`[colors]`）界面上没有控件。
 const KEYS: &[(&str, Kind)] = &[
     ("theme", Kind::Theme),
     ("font.family", Kind::Name),

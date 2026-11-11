@@ -81,6 +81,7 @@ fn the_fixture_converts_as_documented() {
         "fallback = [\"Symbols Nerd Font\"]",
         "size = 13.5",
         "cell_height = 1.12",
+        "thicken = true",
         "[colors.terminal]",
         "foreground = \"#d0d0d0\"",
         "palette = { 1 = \"#e05561\", 17 = \"#123456\" }",

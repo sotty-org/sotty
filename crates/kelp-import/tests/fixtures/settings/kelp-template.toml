@@ -19,6 +19,9 @@
 # Line height, as a multiple of the font's own line height.
 # cell_height = 1
 
+# Draw text with slightly thicker strokes, like Ghostty's font-thicken.
+# thicken = false
+
 # [text]
 
 # Minimum contrast between text and background, from 1 (off) to 21.
