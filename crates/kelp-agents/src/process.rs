@@ -99,15 +99,20 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     })?;
     // 进程的目录继承自启动它的地方，agent 自己不换目录时就是启动的目录（子 shell、脚本里起的
     // 也对，父进程的目录就不一定）；自己换了的（`claude -w` 进 worktree）会话也在那里。
-    agent.cwd = cwd(agent.pid);
+    let mut worker = agent.pid;
     if agent.kind == AgentKind::Codex {
-        // node 包装起的原生 codex 是它的子进程，同在前台进程组里，rollout 文件是子进程开的。
-        agent.codex_session = procs
+        // node 包装起的原生 codex 是它的子进程，同在前台进程组里，rollout 文件是子进程开的；
+        // 干活的是它，目录也取它的。
+        if let Some((_, pid, session)) = procs
             .iter()
-            .flat_map(|p| open_rollouts(p.pid))
-            .max_by_key(|(modified, _)| *modified)
-            .map(|(_, session)| session);
+            .flat_map(|p| open_rollouts(p.pid).into_iter().map(|(m, s)| (m, p.pid, s)))
+            .max_by_key(|(modified, ..)| *modified)
+        {
+            agent.codex_session = Some(session);
+            worker = pid;
+        }
     }
+    agent.cwd = cwd(worker);
     Some(agent)
 }
 

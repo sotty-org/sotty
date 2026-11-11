@@ -138,12 +138,12 @@ pub enum Reject {
 
 /// 编码。`window.tabs` 是空的也照样编，由调用方决定存不存。
 pub fn encode(window: &SavedWindow) -> String {
-    let mut encoded = encode_all(window);
+    let encoded = encode_all(window);
     if encoded.len() <= MAX_BYTES {
         return encoded;
     }
-    // 超了读回来整个窗口都不认：从参数最长的 agent 起一个个不带，直到放得下，布局、目录、标题
-    // 照样恢复。
+    // 超了读回来整个窗口都不认：从最占地方的 agent 起不带，直到放得下，布局、目录、标题照样
+    // 恢复。每个 agent 占的字节先算好（不算逗号，宁可多去一个），只再编一次。
     let mut window = window.clone();
     let mut agents: Vec<(usize, usize, usize)> = (window.tabs.iter().enumerate())
         .flat_map(|(t, tab)| {
@@ -151,24 +151,34 @@ pub fn encode(window: &SavedWindow) -> String {
                 .iter()
                 .enumerate()
                 .filter_map(move |(i, item)| match item {
-                    Flat::Leaf(SavedPane { agent: Some(a), .. }) => {
-                        Some((a.args.iter().map(String::len).sum(), t, i))
+                    Flat::Leaf(SavedPane { agent: Some(a), .. }) if a.valid() => {
+                        Some((r#""agent":"#.len() + agent_json(a).to_string().len(), t, i))
                     }
                     _ => None,
                 })
         })
         .collect();
     agents.sort_unstable_by(|a, b| b.cmp(a));
-    for (_, t, i) in agents {
+    let mut over = encoded.len() - MAX_BYTES;
+    for (size, t, i) in agents {
+        if over == 0 {
+            break;
+        }
         if let Flat::Leaf(pane) = &mut window.tabs[t].layout[i] {
             pane.agent = None;
         }
-        encoded = encode_all(&window);
-        if encoded.len() <= MAX_BYTES {
-            break;
-        }
+        over = over.saturating_sub(size);
     }
-    encoded
+    encode_all(&window)
+}
+
+fn agent_json(agent: &Resume) -> Value {
+    json!({
+        "app": agent.agent.name(),
+        "session": agent.session,
+        "args": agent.args,
+        "cwd": agent.cwd.to_str(),
+    })
 }
 
 fn encode_all(window: &SavedWindow) -> String {
@@ -213,15 +223,7 @@ fn encode_tab(tab: &SavedTab) -> Value {
                 }
                 // 存之前也查一遍：读回来不认的不白占整个窗口的字节上限。
                 if let Some(agent) = pane.agent.as_ref().filter(|a| a.valid()) {
-                    p.insert(
-                        "agent".into(),
-                        json!({
-                            "app": agent.agent.name(),
-                            "session": agent.session,
-                            "args": agent.args,
-                            "cwd": agent.cwd.to_str(),
-                        }),
-                    );
+                    p.insert("agent".into(), agent_json(agent));
                 }
                 json!({ "pane": p })
             }

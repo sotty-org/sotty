@@ -191,17 +191,6 @@ impl std::fmt::Debug for HoveredLink {
     }
 }
 
-/// [`Pane::restored_agent`] 接到哪一步了。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Resuming {
-    /// 等 shell 第一次显示提示符。
-    Waiting,
-    /// 敲进去了，还没探测到它。
-    Typed,
-    /// 探测到它在跑了。
-    Seen,
-}
-
 pub struct Pane {
     pub pane_id: String,
     token: String,
@@ -269,10 +258,10 @@ pub struct Pane {
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
     pub agent: kelp_agents::PaneAgent,
     /// 恢复时要接回的 agent 会话，等 shell 第一次显示提示符时敲进去（[`Pane::type_resume_line`]）：
-    /// 敲早了会和启动文件的输出搅在一起。敲了以后、探测到 agent 的会话以前也照样存进恢复数据
-    /// （[`Pane::saved_agent`]），这期间再退出不会丢。
+    /// 敲早了会和启动文件的输出搅在一起。敲进去以前照样存进恢复数据（[`Pane::saved_agent`]），
+    /// 敲进去以后看探测：探测到它的会话以前（Claude 约 1 秒，Codex 约 3 秒）退出的话这一个不接。
+    /// 之后还替它记着的话，它起不来、被取消时就分不清，每次恢复都会再敲一遍。
     pub restored_agent: Option<kelp_agents::resume::Resume>,
-    resuming: Resuming,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
     done_seen: Option<std::time::Instant>,
     /// 用户没在看的时候响过铃，还没看到（term-notify.md §11）。不进 [`Pane::tab_status`]：只在
@@ -385,7 +374,6 @@ impl Pane {
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
             restored_agent: None,
-            resuming: Resuming::Waiting,
             done_seen: None,
             bell: false,
             agent_ended: None,
@@ -616,44 +604,26 @@ impl Pane {
         self.note_activity(activity);
     }
 
-    /// shell 显示了提示符：第一次时把 [`Pane::restored_agent`] 当作用户敲的一行发出去；手机正控制着
-    /// 时发不出去，留到下一次提示符。探测到那个 agent 以后又回到提示符，说明它结束了，不再留着；
-    /// 探测到以前的提示符可能是重画（改窗口大小、reset-prompt）或者用户先敲的命令跑完了，不算。
+    /// shell 显示了提示符：把 [`Pane::restored_agent`] 当作用户敲的一行发出去，只发一次；手机正
+    /// 控制着时发不出去，留到下一次提示符。先发 Ctrl-U：shell 起来以前用户先敲的字还在输入行里，
+    /// 不清掉会拼进这一行。
     pub fn type_resume_line(&mut self) {
         let Some(agent) = &self.restored_agent else {
             return;
         };
-        match self.resuming {
-            Resuming::Waiting => {
-                let line = agent.command(&self.working_dir().unwrap_or_default());
-                if self.encode(|_, out| {
-                    out.extend_from_slice(line.as_bytes());
-                    out.push(b'\r');
-                    true
-                }) {
-                    self.resuming = Resuming::Typed;
-                }
-            }
-            Resuming::Typed => {}
-            Resuming::Seen => self.restored_agent = None,
-        }
-    }
-
-    /// 探测完一次：敲进去的那个 agent 跑起来了没有。不看 133;C：有的 shell 不发，用户先敲的
-    /// 命令也会发。
-    pub fn note_resumed_agent(&mut self) {
-        let started = self.restored_agent.as_ref().is_some_and(|restored| {
-            self.agent
-                .kind()
-                .and_then(kelp_agents::resume::Agent::from_kind)
-                == Some(restored.agent)
+        let line = agent.command(&self.working_dir().unwrap_or_default());
+        let typed = self.encode(|_, out| {
+            out.push(0x15);
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\r');
+            true
         });
-        if self.resuming == Resuming::Typed && started {
-            self.resuming = Resuming::Seen;
+        if typed {
+            self.restored_agent = None;
         }
     }
 
-    /// 存进恢复数据的 agent 会话：探测到的；还没探测到时是恢复了、正在接回的那个。
+    /// 存进恢复数据的 agent 会话：探测到的；还没敲进去时是恢复了、等着接回的那个。
     pub fn saved_agent(&self) -> Option<&kelp_agents::resume::Resume> {
         self.agent.resume().or(self.restored_agent.as_ref())
     }

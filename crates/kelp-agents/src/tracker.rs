@@ -233,11 +233,6 @@ impl PaneAgent {
         self.bypass
     }
 
-    /// 前台的是哪个 agent；agent 退出时清掉。
-    pub fn kind(&self) -> Option<&AgentKind> {
-        self.agent.as_ref()
-    }
-
     /// 前台的交互 agent 会话，恢复时据此接回来；agent 退出时清掉。
     pub fn resume(&self) -> Option<&Resume> {
         self.resume.as_ref()

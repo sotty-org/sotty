@@ -204,12 +204,15 @@ impl Session {
             // 原始 hook 事件的解析和状态融合是 kelp-agents 的事，接进来之前只记日志。
             MainMsg::AgentEvent(event) => self.handle_agent_event(event),
             MainMsg::AgentProbe((id, detected, session)) => {
-                if let Some(pane) = self.panes.get_mut(id) {
+                // 结果回来时 shell 已经回到前台：agent 在探测以后结束了，结果过时，不认（不然
+                // 退出了的会话又被记上，恢复时接回来）。
+                let stale =
+                    detected.is_some() && !self.panes.get(id).is_some_and(|p| p.is_running());
+                if let Some(pane) = self.panes.get_mut(id).filter(|_| !stale) {
                     // 有输出就探测（每秒最多一次），结果多半和上次一样：画出来的没变就不重画。
                     let now = Instant::now();
                     let before = pane.agent_view(now);
                     pane.agent.on_detected(detected, session, now);
-                    pane.note_resumed_agent();
                     pane.probe_pending |= pane.agent.awaits_session();
                     if pane.agent_view(now) != before {
                         self.pane_agent_changed(id);
