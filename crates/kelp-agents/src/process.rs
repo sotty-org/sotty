@@ -101,25 +101,48 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     // 也对，父进程的目录就不一定）；自己换了的（`claude -w` 进 worktree）会话也在那里。
     agent.cwd = cwd(agent.pid);
     if agent.kind == AgentKind::Codex {
-        // rollout 文件是原生 codex 开的，node 包装、npx 起的它在下面几层：从 agent 往下一层层找，
-        // 用第一层开着 rollout 文件的。不再往下：它跑的命令里可能还有一个 codex，开着另一个会话。
-        let in_group = |pid: &u32| procs.iter().any(|p| p.pid == *pid);
-        let mut level = vec![agent.pid];
-        let mut rollouts = Vec::new();
-        while rollouts.is_empty() && !level.is_empty() {
-            rollouts = level.iter().flat_map(|&pid| open_rollouts(pid)).collect();
-            level = level
+        let native = |pid: u32| {
+            procs.iter().any(|p| {
+                p.pid == pid
+                    && p.exe
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "codex" || n.starts_with("codex-"))
+            })
+        };
+        let group_children = |pid: u32| -> Vec<u32> {
+            children(pid)
                 .into_iter()
-                .flat_map(children)
-                .filter(in_group)
-                .collect();
-        }
-        agent.codex_session = rollouts
+                .filter(|c| procs.iter().any(|p| p.pid == *c))
+                .collect()
+        };
+        agent.codex_session = native_codex(agent.pid, group_children, native)
             .into_iter()
+            .flat_map(open_rollouts)
             .max_by_key(|(modified, _)| *modified)
             .map(|(_, session)| session);
     }
     Some(agent)
+}
+
+/// 开着会话 rollout 文件的原生 codex：从 agent 往下，每一支停在第一个原生 codex（直接起的就是
+/// agent 自己，node 包装、npx 起的在下面几层）。不往它下面找：它跑的命令里可能还有一个 codex，
+/// 开着另一个会话；它这会儿没开着 rollout 文件时宁可认不出（用 hook 报的会话），也不拿别人的。
+fn native_codex(
+    agent: u32,
+    children: impl Fn(u32) -> Vec<u32>,
+    native: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut next = vec![agent];
+    while let Some(pid) = next.pop() {
+        if native(pid) {
+            found.push(pid);
+        } else {
+            next.extend(children(pid));
+        }
+    }
+    found
 }
 
 /// 进程开着的 Codex rollout 文件（`…/sessions/YYYY/MM/DD/rollout-*.jsonl`），各自的修改时间和
@@ -423,6 +446,25 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 会话只从第一个原生 codex 读，不往它下面找：它跑的命令里的 codex 开着别的会话。
+    #[test]
+    fn codex_session_comes_from_the_first_native_codex_only() {
+        // npx(1) → sh(2) → node(3) → codex(4) → 工具命令 codex exec(5)；node(3) 下还有 tee(6)。
+        let tree = |pid| match pid {
+            1 => vec![2],
+            2 => vec![3],
+            3 => vec![4, 6],
+            4 => vec![5],
+            _ => vec![],
+        };
+        let native = |pid| pid == 4 || pid == 5;
+        assert_eq!(native_codex(1, tree, native), vec![4]);
+        // 直接起的：就是它自己。
+        assert_eq!(native_codex(4, tree, native), vec![4]);
+        // 下面没有原生 codex：认不出，不拿别的进程的。
+        assert_eq!(native_codex(6, tree, native), Vec::<u32>::new());
     }
 
     #[test]
