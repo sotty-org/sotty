@@ -263,7 +263,7 @@ pub struct Pane {
     /// 之后还替它记着的话，它起不来、被取消时就分不清，每次恢复都会再敲一遍。敲进去以前
     /// pane 里跑了别的命令（手机控制着时用户自己接回了）就扔掉。
     pub restored_agent: Option<kelp_agents::resume::Resume>,
-    /// 往 pty 发过本机的输入（[`Pane::type_resume_line`] 据此判断用户是不是先敲了字）。
+    /// 往 pty 发过输入，本机的或者手机的（[`Pane::type_resume_line`] 据此判断用户是不是先敲了字）。
     input_sent: Cell<bool>,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
     done_seen: Option<std::time::Instant>,
@@ -728,9 +728,13 @@ impl Pane {
         if bytes.len() > MAX_INPUT_BYTES {
             return Err(Error::Limit);
         }
-        self.sender
+        let sent = !bytes.is_empty();
+        let receipt = self
+            .sender
             .guarded_input(bytes, &self.control.authority.permit())
-            .map_err(remote_input_error)
+            .map_err(remote_input_error)?;
+        self.input_sent.set(self.input_sent.get() || sent);
+        Ok(receipt)
     }
 
     pub(crate) fn remote_cancel_handle(&self) -> Box<dyn Fn() + Send + Sync> {

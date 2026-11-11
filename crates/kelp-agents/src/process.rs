@@ -101,10 +101,18 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     // 也对，父进程的目录就不一定）；自己换了的（`claude -w` 进 worktree）会话也在那里。
     agent.cwd = cwd(agent.pid);
     if agent.kind == AgentKind::Codex {
-        // node 包装起的原生 codex 是它的子进程，同在前台进程组里，rollout 文件是子进程开的。
-        agent.codex_session = procs
+        // 只看 agent 自己；node 包装时 rollout 文件是它起的原生 codex 开的，再看它的子进程。不看
+        // 组里别的进程：agent 跑的命令里可能还有一个 codex，开着另一个会话。
+        let wrapped = procs
             .iter()
-            .flat_map(|p| open_rollouts(p.pid))
+            .any(|p| p.pid == agent.pid && p.exe.file_name() == Some("node".as_ref()));
+        let own = match wrapped {
+            true => children(agent.pid),
+            false => Vec::new(),
+        };
+        agent.codex_session = std::iter::once(agent.pid)
+            .chain(own)
+            .flat_map(open_rollouts)
             .max_by_key(|(modified, _)| *modified)
             .map(|(_, session)| session);
     }
