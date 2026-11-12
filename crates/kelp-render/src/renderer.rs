@@ -1892,7 +1892,7 @@ impl Frame<'_> {
             let step = (self.now.saturating_duration_since(r.epoch).as_secs_f64()
                 * SPINNER_FPS as f64)
                 .floor() as u64;
-            // 每秒一圈，8 fps 跳帧
+            // 每秒一圈
             let phase = (step % SPINNER_FPS as u64) as f32 / SPINNER_FPS as f32;
             cache.scratch.clear();
             let mut used = Vec::new();

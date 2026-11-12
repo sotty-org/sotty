@@ -157,7 +157,7 @@ pub enum Icon {
     Warning,
     /// 勾：已经看过的 done
     Check,
-    /// 3/4 圆弧，相位由渲染器按时钟推进（8 fps），应当放在 `UiList::animated()` 里
+    /// 一圈淡色的环上一段亮弧顺时针转，相位由渲染器按时钟推进，应当放在 `UiList::animated()` 里
     Spinner,
     /// 右上、左下两个朝外的斜箭头：放大 pane
     Expand,
