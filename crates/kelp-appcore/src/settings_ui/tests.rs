@@ -374,6 +374,23 @@ fn short_dropdown_skips_the_filter_and_flips_up_when_needed() {
 }
 
 #[test]
+fn picker_builds_only_visible_rows_and_keys_still_reach_every_option() {
+    let mut p = page();
+    activate(&mut p, "nav/appearance");
+    activate(&mut p, "theme/dark");
+    let total = p.picker.as_ref().unwrap().choices.len();
+    let rows = p.controls.iter().filter(|c| c.role == "option").count();
+    assert!(rows < total, "{rows} rows for {total} options");
+    let start = p.focus.clone();
+    assert!(start.is_some());
+    for _ in 0..total {
+        p.input(&json!({"type":"key","key":"down"}));
+        assert!(p.controls.iter().any(|c| Some(&c.id) == p.focus.as_ref()));
+    }
+    assert_eq!(p.focus, start);
+}
+
+#[test]
 fn keyboard_picker_moves_scroll_and_tab_position_cards_emit_config() {
     let mut p = page();
     activate(&mut p, "nav/appearance");
