@@ -16,6 +16,18 @@ not come back.
 - 2026-11-12. Codex tab titled `AI | Respond to greeting | main | Context 5% used`: chose to show
   only the session name. Done in his Codex config (`tui.terminal_title = ["activity",
   "thread-title"]`), not by parsing the title in Kelp.
+- 2026-11-12. Status dot filling the whole 12 pt icon cell: "这个右边的点也太丑了", then "颜色也不
+  太好". Shown five mock-ups (current; 6 pt white for Done with amber for Blocked, recommended;
+  6 pt in the current colors; 7 pt system blue; 7 pt hollow ring): "2 吧", an explicit pick of the
+  6 pt dot in the theme's own colors. Mock-ups in `~/AI/Artifacts/1112-Kelp状态点/`.
+- 2026-11-12. Tab count on each group header in the sidebar: "这个数字就没必要了吧". Removed from
+  sidebar headers; the top tab bar's collapsed group labels still show it.
+- 2026-11-12. Status icons 12 pt from the sidebar divider: "loading 之类的符号有点太靠近侧边栏的线了".
+  Shown the current spacing, the icon moved in 4 pt (recommended) and both sides moved in: "1".
+- 2026-11-12. Working spinner: "agent 运行中换成这样吧" with a screenshot of a faint full ring
+  under a brighter quarter arc. This replaces the eight spokes chosen on 10-26, which were picked
+  because a 3/4 arc stepping at 8 fps looked choppy, so the ring turns continuously: "可以改成跟
+  屏幕刷新率走".
 
 ## App icon
 

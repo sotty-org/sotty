@@ -50,8 +50,9 @@ const IMPORT: u16 = 25;
 const SEARCH: u16 = 26;
 const CHEVRON_UP: u16 = 27;
 
-/// spinner 每秒一圈，按 8 fps 跳帧（与 kelp-app.md §6.4 一致）
-pub(crate) const SPINNER_FPS: u32 = 8;
+/// spinner 每秒一圈，按这个频率请求重画（kelp-app.md §6.4）：一段弧跳着转显得卡，所以要连续。
+/// 实际帧率不超过屏幕的刷新率，display link 每个 vsync 最多出一帧。
+pub(crate) const SPINNER_FPS: u32 = 120;
 
 const NO_CLIP: [f32; 4] = [-1e9, -1e9, 1e9, 1e9];
 

@@ -1251,6 +1251,11 @@ impl Session {
         version: &'static str,
     ) -> Self {
         let main_queue = MainQueue::new(waker);
+        let state_path = if cfg!(test) {
+            None
+        } else {
+            state_file::default_path()
+        };
         let restore_mode = loaded.config.window.restore;
         let shortcuts = crate::shortcuts::Snapshot::compile(
             loaded.config.shortcuts.clone(),
@@ -1276,12 +1281,9 @@ impl Session {
             font_size: loaded.config.font.size,
             reduce_motion: false,
             reduce_transparency: false,
-            state_path: if cfg!(test) {
-                None
-            } else {
-                state_file::default_path()
-            },
-            group_by: GroupBy::None,
+            // 外壳不另给目录时就用这个默认位置，分组方式也要在这里读，不能只靠 set_state_path。
+            group_by: state_file::saved_group_by(state_path.as_deref()),
+            state_path,
             overrides: Overrides::default(),
             roots: project_root::Roots::default(),
             root_finder: None,

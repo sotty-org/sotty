@@ -251,9 +251,9 @@ fn tab_bar_golden() {
         ink(&img, below, Rgba::rgb(0, 0, 0)) > 20,
         "网格没有画在 tab 栏下面"
     );
-    // 有 spinner，就要定时唤醒；间隔是 1/8 秒
+    // 有 spinner，就要定时唤醒；间隔是 1/120 秒
     let wake = r.next_wakeup().expect("有动画时 next_wakeup 不能是 None");
-    assert!(wake > now && wake <= now + Duration::from_millis(126));
+    assert!(wake > now && wake <= now + Duration::from_millis(9));
 
     // 去掉 spinner，空闲时不再唤醒
     ui.animated().clear();
@@ -277,17 +277,15 @@ fn spinner_advances_with_clock_only_in_animated_list() {
         r.read_offscreen().unwrap().2
     };
     let a = shot(&mut r, &mut ui, t0);
-    let b = shot(&mut r, &mut ui, t0 + Duration::from_millis(10));
-    let c = shot(&mut r, &mut ui, t0 + Duration::from_millis(400));
-    assert_eq!(a, b, "8 fps：同一个 1/8 秒内画面不变");
+    let c = shot(&mut r, &mut ui, t0 + Duration::from_millis(250));
     assert_ne!(a, c, "时间推进后 spinner 要转");
     assert!(ink(&a, rect, Rgba::rgb(0, 0, 0)) > 100);
 }
 
-/// spinner 是 8 根分开的辐条，从 12 点方向起顺时针数，最亮的一根是 head，往回依次变暗；时钟走
-/// 1/8 秒，head 正好往前挪一根。12 pt 是 tab 上的实际大小，40 pt 放大了看渐暗。
+/// spinner 是一圈淡色的环加一段亮弧：环上每个角度都有墨，亮的只有约 100° 的一段；时钟走
+/// 1/4 秒，弧顺时针转 90°。12 pt 是 tab 上的实际大小，40 pt 放大了看。
 #[test]
-fn spinner_is_eight_spokes_and_the_brightest_steps_one_spoke() {
+fn spinner_is_a_ring_with_an_arc_turning_clockwise() {
     let mut r = renderer();
     let t0 = Instant::now();
     for size in [12.0, 40.0] {
@@ -301,62 +299,49 @@ fn spinner_is_eight_spokes_and_the_brightest_steps_one_spoke() {
             },
         );
         ui.animated().icon(rect, Icon::Spinner, TEXT);
-        let mut heads = Vec::new();
-        for k in 0..3u32 {
-            let mut f = r.begin_frame_at(t0 + Duration::from_millis(125) * k);
+        let mut arcs = Vec::new();
+        for k in 0..2u32 {
+            let mut f = r.begin_frame_at(t0 + Duration::from_millis(250) * k);
             f.ui(&mut ui);
             assert!(matches!(f.present(), FrameOutcome::Presented(_)));
             let (_, _, img) = r.read_offscreen().unwrap();
             save(&format!("spinner_{size}pt_{k}.png"), &img);
-            let spokes = spokes(&img, rect);
-            assert_eq!(
-                spokes.len(),
-                8,
-                "{size} pt: 要有 8 根分开的辐条，量到 {spokes:?}"
+            let ring = ring(&img, rect);
+            let max = *ring.iter().max().unwrap();
+            assert!(
+                ring.iter().all(|&v| v > 20 && v * 2 < max),
+                "{size} pt: 环要一整圈，比弧淡: {ring:?}"
             );
-            // 加权中心落在辐条的轴上，两侧对称、都有抗锯齿。shader 里按角度取最近那根时用 floor
-            // 而不是 round，每根只画出顺时针那一半，中心偏 1°（40 pt）到 4°（12 pt）。
-            for (i, &(at, _)) in spokes.iter().enumerate() {
-                assert!(
-                    (at - i as f32 * 45.0).abs() < 0.5,
-                    "{size} pt: 第 {i} 根不对称或者不在 {}°: {spokes:?}",
-                    i * 45
-                );
-            }
-            let head = (0..8).max_by_key(|&i| spokes[i].1).unwrap();
-            if size > 20.0 {
-                // 从 head 往回数，一根比一根暗
-                for back in 1..8 {
-                    let (newer, older) = ((head + 8 - back + 1) % 8, (head + 8 - back) % 8);
-                    assert!(
-                        spokes[older].1 < spokes[newer].1,
-                        "{size} pt: 第 {older} 根不比第 {newer} 根暗: {spokes:?}"
-                    );
-                }
-            }
-            heads.push(head);
-        }
-        for w in heads.windows(2) {
-            assert_eq!(
-                w[1],
-                (w[0] + 1) % 8,
-                "{size} pt: head 每 1/8 秒挪一根: {heads:?}"
+            let lit: Vec<usize> = (0..360).filter(|&d| ring[d] * 10 >= max * 8).collect();
+            assert!(
+                (70..=130).contains(&lit.len()),
+                "{size} pt: 亮弧 {}°",
+                lit.len()
             );
+            // 亮的那段的中心角度（圆周平均，跨过 0° 也对）
+            let (x, y) = lit.iter().fold((0.0_f32, 0.0_f32), |(x, y), &d| {
+                let a = (d as f32).to_radians();
+                (x + a.sin(), y + a.cos())
+            });
+            arcs.push(x.atan2(y).to_degrees());
         }
+        let turned = (arcs[1] - arcs[0]).rem_euclid(360.0);
+        assert!(
+            (turned - 90.0).abs() < 10.0,
+            "{size} pt: 1/4 秒转了 {turned}°"
+        );
     }
 }
 
-/// 沿 `rect` 内切圆半径 0.72 倍的圆一圈采样，和背景 [`BAR_BG`] 差得多的连成一段算一根辐条。
-/// 返回每根的（按墨的深浅加权的中心角度，从 12 点方向顺时针，度；最亮处和背景差多少），按角度
-/// 排好。
-fn spokes(img: &[u8], rect: Rect) -> Vec<(f32, u32)> {
+/// 沿 spinner 那圈环的中线（`rect` 内切圆往里半个线宽）采样，返回每一度和背景 [`BAR_BG`] 差多少，
+/// 从 12 点方向顺时针。
+fn ring(img: &[u8], rect: Rect) -> Vec<u32> {
     let s = SCALE as f32;
     let (cx, cy) = ((rect.x + rect.w / 2.0) * s, (rect.y + rect.h / 2.0) * s);
-    let radius = rect.w / 2.0 * s * 0.72;
-    const STEPS: usize = 720;
-    let samples: Vec<u32> = (0..STEPS)
-        .map(|k| {
-            let a = k as f32 / STEPS as f32 * std::f32::consts::TAU;
+    let radius = (rect.w / 2.0 - 0.75) * s;
+    (0..360)
+        .map(|d| {
+            let a = (d as f32).to_radians();
             let (x, y) = (cx + radius * a.sin(), cy - radius * a.cos());
             let i = (y as usize * (W * s) as usize + x as usize) * 4;
             [BAR_BG.r, BAR_BG.g, BAR_BG.b]
@@ -365,43 +350,7 @@ fn spokes(img: &[u8], rect: Rect) -> Vec<(f32, u32)> {
                 .map(|(a, b)| u32::from(a.abs_diff(*b)))
                 .sum()
         })
-        .collect();
-    let inked = |k: usize| samples[k % STEPS] > 30;
-    // 从一个空白处开始转一圈，避免把跨过 0° 的那根切成两段
-    let Some(start) = (0..STEPS).find(|&k| !inked(k)) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut k = start;
-    while k < start + STEPS {
-        if !inked(k) {
-            k += 1;
-            continue;
-        }
-        let first = k;
-        while k < start + STEPS && inked(k) {
-            k += 1;
-        }
-        // 按墨的深浅加权的中心：辐条两侧对称时落在辐条的轴上
-        let weight: u32 = (first..k).map(|k| samples[k % STEPS]).sum();
-        let mid = (first..k)
-            .map(|k| k as f32 * samples[k % STEPS] as f32)
-            .sum::<f32>()
-            / weight as f32
-            / STEPS as f32
-            * 360.0;
-        let peak = (first..k).map(|k| samples[k % STEPS]).max().unwrap();
-        out.push((mid % 360.0, peak));
-    }
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // 12 点方向那根中心可能落在 359° 附近：排到最前面
-    if let Some(&(last, peak)) = out.last()
-        && last > 337.5
-    {
-        out.pop();
-        out.insert(0, (last - 360.0, peak));
-    }
-    out
+        .collect()
 }
 
 #[test]
@@ -475,7 +424,7 @@ fn next_wakeup_survives_expiry_and_stops_when_occluded() {
     f.ui(&mut ui);
     f.present();
     assert!(r.next_wakeup().is_some());
-    // 出帧之后过了 1/8 秒以上：deadline 已经过去，仍然要返回
+    // 出帧之后过了不止一个间隔：deadline 已经过去，仍然要返回
     std::thread::sleep(Duration::from_millis(150));
     let wake = r
         .next_wakeup()

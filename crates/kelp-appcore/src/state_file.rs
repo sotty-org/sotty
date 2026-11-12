@@ -148,6 +148,12 @@ fn path_from(
     Some(base.join("kelp/state.toml"))
 }
 
+/// `path` 里存的分组方式；没有文件、没写过或者 `path` 是 None 时不分组。
+pub fn saved_group_by(path: Option<&Path>) -> GroupBy {
+    path.and_then(|path| load(path).group_by)
+        .unwrap_or_default()
+}
+
 /// 读 `path`。不存在、不是普通文件、太大、读不了，都当作空的。目录或文件别人能改时也当作空的，
 /// 记一次 warn（[`check_dir`]）。
 pub fn load(path: &Path) -> State {

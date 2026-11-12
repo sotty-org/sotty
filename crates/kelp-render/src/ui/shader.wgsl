@@ -64,8 +64,9 @@ const IMPORT_ICON: u32 = 25u;
 const SEARCH: u32 = 26u;
 const CHEVRON_UP: u32 = 27u;
 const TAU: f32 = 6.2831853;
-// spinner 的辐条数，和 `SPINNER_FPS` 一样：每秒一圈，每一步挪一根。
-const SPOKES: f32 = 8.0;
+// spinner 上亮弧的长度（弧度，约 100°）和底下那圈环的不透明度。
+const SPINNER_ARC: f32 = 1.75;
+const SPINNER_TRACK: f32 = 0.3;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, inst: InstanceIn) -> VsOut {
@@ -248,16 +249,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return premul(in.color, cov(length(q) - m));
     }
     if (kind == SPINNER) {
-        // 8 根辐条，从 12 点方向起顺时针编号（y 向下）。相位每走 1/8，最亮的那根往前挪一格，
-        // 往回数第 k 根的不透明度乘 1 - 0.8 k / 8。只算按角度离像素最近的那一根：辐条一样长、
-        // 都朝着圆心，相邻两根在角平分线上距离相等，覆盖率是连续的。
-        let step = TAU / SPOKES;
-        let i = round((atan2(q.y, q.x) + TAU * 0.25) / step);
-        let dir = vec2<f32>(sin(i * step), -cos(i * step));
-        let d = sd_segment(q, dir * m * 0.42, dir * (m - sw * 0.5)) - sw * 0.5;
-        let head = round(in.params.z * SPOKES);
-        let age = (head - i) - SPOKES * floor((head - i) / SPOKES);
-        return premul(in.color, cov(d) * (1.0 - 0.8 * age / SPOKES));
+        // 贴着格子的一圈环，上面一段亮弧，两端圆头。角度从 12 点方向起顺时针（y 向下），弧头在
+        // 相位对应的角度，弧往回（逆时针）伸 SPINNER_ARC。
+        let r = m - sw * 0.5;
+        let ring = abs(length(q) - r) - sw * 0.5;
+        let head = in.params.z * TAU;
+        let back = fract((head - atan2(q.x, -q.y)) / TAU) * TAU;
+        var arc = ring;
+        if (back > SPINNER_ARC) {
+            let tail = head - SPINNER_ARC;
+            let ends = vec2<f32>(
+                length(q - vec2<f32>(sin(head), -cos(head)) * r),
+                length(q - vec2<f32>(sin(tail), -cos(tail)) * r),
+            );
+            arc = min(ends.x, ends.y) - sw * 0.5;
+        }
+        return premul(in.color, max(cov(arc), cov(ring) * SPINNER_TRACK));
     }
     if (kind == WARNING) {
         // 实心三角（尖朝上，y 向下），叹号挖空
