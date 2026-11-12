@@ -28,6 +28,9 @@ not come back.
   under a brighter quarter arc. This replaces the eight spokes chosen on 10-26, which were picked
   because a 3/4 arc stepping at 8 fps looked choppy, so the ring turns continuously: "可以改成跟
   屏幕刷新率走".
+- 2026-11-12. Check mark on an agent tab after its Done was seen: "那个勾，有什么意义吗". Recommended
+  removing it (no action left for him, same as an idle shell): "去掉吧". The status still drives
+  the tooltip and VoiceOver.
 
 ## App icon
 

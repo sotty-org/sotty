@@ -121,8 +121,9 @@ pub enum TabStatus {
     Blocked(Option<BlockedReason>),
     /// 完成了但用户还没看：醒目的圆点。
     Done,
-    /// 完成了，用户看过了：淡色的勾，到下一轮开始、状态被清掉（Idle、OSC 的 Cleared）或者
-    /// agent 结束为止（`Pane::tab_status`）。
+    /// 完成了，用户看过了：tab 上不画（没有要用户做的事，和空闲的 shell 一样），tooltip 和
+    /// VoiceOver 照样说 Done。到下一轮开始、状态被清掉（Idle、OSC 的 Cleared）或者 agent 结束为止
+    /// （`Pane::tab_status`）。
     DoneSeen,
     Error,
     /// 后台的 pane 响过铃，用户还没看到：喇叭（term-notify.md §11）。不是 pane 的状态，只在画
@@ -1791,7 +1792,7 @@ fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors
         TabStatus::Working => ui.animated().icon(icon, Icon::Spinner, colors.text_dim),
         TabStatus::Blocked(_) => ui.icon(dot, Icon::Dot, colors.status_blocked),
         TabStatus::Done => ui.icon(dot, Icon::Dot, colors.status_done),
-        TabStatus::DoneSeen => ui.icon(icon, Icon::Check, colors.text_dim),
+        TabStatus::DoneSeen => {}
         TabStatus::Error => ui.icon(icon, Icon::Warning, colors.status_error),
         // 比转圈、淡勾醒目，又没有 Blocked 急：不带颜色、但不淡（term-notify.md §11.6）。
         TabStatus::Bell => ui.icon(icon, Icon::Speaker, colors.text),
@@ -3499,9 +3500,9 @@ mod tests {
             0,
             "the idle active tab's slot is empty"
         );
-        // 没看过的 Done 是醒目的圆点，看过的是淡色的勾，不是同一种颜色。
+        // 没看过的 Done 是圆点，看过的什么都不画。
         assert_eq!(center(l.tabs[4].status_icon()), colors.status_done);
-        assert!(inked(l.tabs[5].status_icon()) > 10, "seen check not drawn");
+        assert_eq!(inked(l.tabs[5].status_icon()), 0, "a seen Done is drawn");
         let tinted = |r: Rect, c: Rgba| {
             (0..(r.h as u32 * 2))
                 .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
