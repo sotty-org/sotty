@@ -74,17 +74,6 @@ impl SettingsPage {
             ui.background,
             0.0,
         );
-        box_fill(
-            list,
-            Rect::new(
-                self.sidebar(),
-                TITLE,
-                self.width - self.sidebar(),
-                self.height - TITLE,
-            ),
-            ui.panel,
-            0.0,
-        );
         list.hairline(
             Rect::new(self.sidebar(), TITLE, 0.0, self.height - TITLE),
             ui.separator,
@@ -370,12 +359,12 @@ impl SettingsPage {
             box_fill(
                 list,
                 r,
-                if hovered || open {
-                    ui.hover
-                } else if c.selected {
+                // 整窗一个底色：输入框和按钮比它亮一档，悬停或展开时再亮一档；
+                // 其余控件悬停亮一档，选中亮两档。
+                if field == (hovered || open) {
                     ui.panel
                 } else {
-                    ui.background
+                    ui.hover
                 },
                 6.0,
             );
@@ -513,7 +502,7 @@ impl SettingsPage {
         box_fill(
             list,
             r,
-            if c.selected { ui.panel } else { ui.background },
+            if c.selected { ui.panel } else { ui.hover },
             8.0,
         );
         let outlined = c.selected || (focused && self.keyboard);
