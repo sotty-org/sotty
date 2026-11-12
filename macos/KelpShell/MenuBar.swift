@@ -51,8 +51,8 @@ enum MenuEntry: Decodable, Equatable {
 
         var selector: Selector {
             switch self {
-            case .undo: Selector(("undo:"))
-            case .redo: Selector(("redo:"))
+            case .undo: #selector(DrawnSettingsView.undo(_:))
+            case .redo: #selector(DrawnSettingsView.redo(_:))
             }
         }
     }
