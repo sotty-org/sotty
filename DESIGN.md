@@ -1,0 +1,62 @@
+# Kelp design record
+
+Max's verdicts on what Kelp looks like, newest last. Each entry: what was shown, what he chose or
+rejected, his words, the date. Read before proposing anything visual, so a rejected element does
+not come back.
+
+## Sidebar
+
+- 2026-11-12. Sidebar a shade lighter than the terminal (the theme's derived `chrome_background`)
+  next to the same color as the terminal: "我还是觉得两边一样颜色好看". Applied in his own config
+  (`[colors.ui] chrome_background`); whether it becomes the default for every theme is open.
+- 2026-11-12. Tab titled `max@MacBook-Pro:~/AI` (oh-my-zsh's default title): "前面的名称没必要，
+  可以学一下 otty 的侧边栏". Kelp now drops the local `user@host:` prefix. Otty's sidebar, which he
+  pointed to: tabs grouped under project folders, short session names, the program (`zsh`) or a
+  status mark at the right end of each row.
+- 2026-11-12. Codex tab titled `AI | Respond to greeting | main | Context 5% used`: chose to show
+  only the session name. Done in his Codex config (`tui.terminal_title = ["activity",
+  "thread-title"]`), not by parsing the title in Kelp.
+
+## App icon
+
+- 2026-10-21. The pixel-K icon on white was picked (commit bb421dfc).
+- 2026-11-12. Same icon: "kelp 的图标好丑啊".
+- 2026-11-12. Round 1, four generated directions (one kelp frond on black, kelp-forest bars with an
+  amber status dot, glass kelp blades, a K drawn from kelp on paper): set aside, not judged one by
+  one. "放弃 k 这个元素吧，kelp 名字我可能也要改，做好看的终端logo 就好了": no K, no kelp, the icon
+  must not depend on the name.
+- 2026-11-12. Round 2, four terminal directions (a glowing green block cursor on black, a black
+  chevron on lime, a frosted glass screen with a cursor, ink output lines on paper): "都不好看",
+  all rejected. Next step: he picks the icons he finds beautiful from a reference board of real
+  terminal and developer-tool icons, and the next round starts from those.
+- 2026-11-12. Reference board of 18 real icons (Ghostty, iTerm2, Warp, Tabby, Termius, Terminal,
+  Otty, Zed, Cursor, Raycast, Linear, Arc, OrbStack, Tailscale, Obsidian, Notion, Figma,
+  1Password): "你参考的这些都还不错", no single pick. What they share and rounds 1–2 lacked: real
+  material and lighting, mostly a dark ground, one terminal idea made into an object. Round 3 takes
+  that.
+- 2026-11-12. Round 3, five rendered objects on near-black (glass cursor, engraved sphere, gem
+  chevron, metal screen, white slabs): "你从视觉上，你和大家都不一样", confirmed as "不协调，太突兀"
+  next to his other icons (too dark, too heavy, a rendered look). Round 4 follows Apple's own
+  system icons instead: soft gradient ground, a white or light shape, gentle depth, no glow.
+- 2026-11-12. Round 4, four Apple-system-style icons (white cursor on green, white `>_` on teal,
+  dark screen with a green cursor on light gray, white cursor and underscore on graphite): they
+  sat well among his icons, but "还是感觉不够好". Four rounds, 17 generated icons, none accepted:
+  more generated directions are not converging. Asked to choose a different method, he said
+  "你加油，多做一些，好好思考".
+- 2026-11-12. Round 5, eight variants, three shown (a friendly face made of cursors on lavender,
+  a glossy `>│` on violet, a Lovelace-gradient cursor on dark): "还是感觉不行". Method changed to
+  wide concept sheets (27 small concepts) to find any anchor he responds to before polishing.
+- 2026-11-12. The 27 concepts (seashells, paper boat, lantern, robot, hermit crab, dot grids,
+  nested panes, spirals, glass, sunrise and aurora windows, ceramic, clay, neon, metal, night sky):
+  "不好", none singled out. Six rounds, 44 Codex-generated images, all rejected. Every one shared
+  the image model's look (glossy clay-like renders, generic gradients), which is the one constant
+  across rounds; next, look at icons drawn by human designers instead of generating more.
+- 2026-11-12. Board of 36 designer-made terminal icons from macosicons.com (sources in
+  `~/Pictures/Kelp App Icon/16-sources.tsv`): picked 27 (a lone dusty-pink `›` on dark slate),
+  28 (a heavy black `>_` on white) and 29 (white `>_` in a dark disc on white): "27 28 29 试试".
+  His first positive pick: flat, typographic, one glyph, no rendered material. Round 7 draws
+  eight variants of these in code (`Round 7 Source/glyph.swift`), using Lovelace's pink as the
+  one accent.
+- 2026-11-12. Of the eight, picked the white `>_` in a dark slate disc (#262934) on a light tile,
+  no pink: "试试". Now the app icon on branch `max/app-icon`, drawn by
+  `cargo run -p kelp-render --example make_icon -- assets/icon`.

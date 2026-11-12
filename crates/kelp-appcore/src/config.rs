@@ -200,7 +200,10 @@ impl Default for Config {
 /// `theme` 是顶层的值，写成表时下面只能有 light、dark。`[colors]` 只查到第二层，再往下
 /// 由 kelp-render 检查。
 const KNOWN: &[(&str, &[&str])] = &[
-    ("font", &["family", "size", "fallback", "cell_height", "thicken"]),
+    (
+        "font",
+        &["family", "size", "fallback", "cell_height", "thicken"],
+    ),
     ("theme", &["light", "dark"]),
     ("colors", &["terminal", "ui"]),
     ("text", &["minimum_contrast", "bold_is_bright"]),

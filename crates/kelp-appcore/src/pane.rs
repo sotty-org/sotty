@@ -992,7 +992,8 @@ impl Pane {
     /// 后备标题（限频，可能要等下一次补算）。返回显示的标题变了没有：shell 每次出提示符都
     /// 可能发一遍同样的标题。
     pub fn set_title(&mut self, raw: &str) -> bool {
-        self.auto_title = crate::tabbar::display_title(raw);
+        let title = crate::tabbar::display_title(raw);
+        self.auto_title = without_local_login(&title, local_user(), local_hostname()).to_owned();
         let fallback = self.title_activity(std::time::Instant::now());
         self.refresh_title() || fallback
     }
@@ -1438,6 +1439,25 @@ fn osc7_is_local(host: Option<&str>, local: Option<&str>) -> bool {
         Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => true,
         Some(h) => local.is_some_and(|l| bare(h) == bare(l)),
     }
+}
+
+/// oh-my-zsh 默认的标题是 `用户@主机:目录`（`%n@%m:%~`）。本机、当前用户时这个前缀每个 tab
+/// 都一样，只留目录；ssh 里别的主机、`sudo -s` 的 root 照旧显示。
+fn without_local_login<'a>(title: &'a str, user: Option<&str>, host: Option<&str>) -> &'a str {
+    let Some((login, rest)) = title.split_once(':') else {
+        return title;
+    };
+    match login.split_once('@') {
+        Some((u, h)) if !rest.is_empty() && user == Some(u) && osc7_is_local(Some(h), host) => rest,
+        _ => title,
+    }
+}
+
+/// 当前用户名（`$USER`），只查一次。
+fn local_user() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+        .as_deref()
 }
 
 /// 本机主机名（`gethostname`），只查一次。
@@ -4199,6 +4219,27 @@ mod tests {
         );
         // login 还没生出 shell，或者已经退出。
         assert_eq!(shell_pid(100, true, |_| Vec::new()), None);
+    }
+
+    #[test]
+    fn local_login_prefix_is_dropped_from_titles() {
+        let (me, mac) = (Some("max"), Some("MacBook-Pro.local"));
+        for (title, shown) in [
+            ("max@MacBook-Pro:~/AI", "~/AI"),
+            ("max@macbook-pro.local:~", "~"),
+            ("root@MacBook-Pro:~", "root@MacBook-Pro:~"),
+            ("max@build-server:~/src", "max@build-server:~/src"),
+            ("max@MacBook-Pro:", "max@MacBook-Pro:"),
+            ("vim notes.md", "vim notes.md"),
+            ("AI | Fix the build | main", "AI | Fix the build | main"),
+        ] {
+            assert_eq!(without_local_login(title, me, mac), shown, "{title}");
+        }
+        assert_eq!(
+            without_local_login("max@MacBook-Pro:~", None, mac),
+            "max@MacBook-Pro:~",
+            "unknown user"
+        );
     }
 
     #[test]
