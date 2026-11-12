@@ -20,6 +20,7 @@ fn kelp_import(args: &[&str], home: &Path) -> (u8, String, String) {
     let env = Env {
         home: Some(home.as_os_str().to_owned()),
         xdg_config_home: None,
+        ghostty_resources: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(args, &env, &mut out, &mut err);

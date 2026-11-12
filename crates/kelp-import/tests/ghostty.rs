@@ -25,6 +25,7 @@ fn home_env(home: &Path) -> Env {
     Env {
         home: Some(home.as_os_str().to_owned()),
         xdg_config_home: None,
+        ghostty_resources: None,
     }
 }
 
@@ -176,6 +177,7 @@ fn xdg_config_home_is_honoured() {
     let env = Env {
         home: Some(home.path().as_os_str().to_owned()),
         xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
+        ghostty_resources: None,
     };
     let (code, out, err) = kelp_import(&["ghostty", "--write"], &env);
     assert_eq!(code, 0, "{err}");
@@ -220,35 +222,123 @@ fn one_file_and_a_theme_by_absolute_path() {
     );
 }
 
-#[test]
-fn bundled_ghostty_themes_are_not_read() {
-    let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("config");
-    fs::write(
-        &config,
-        "theme = light:Catppuccin Latte,dark:Some Bundled Theme\n",
+/// Ghostty.app 的资源目录，自带主题库里放一个主题。
+fn resources_with(dir: &Path, name: &str) -> PathBuf {
+    let themes = dir.join("resources/themes");
+    fs::create_dir_all(&themes).unwrap();
+    fs::copy(
+        fixture_home().join(".config/ghostty/themes/Harbor Night"),
+        themes.join(name),
     )
     .unwrap();
-    let (code, out, err) = kelp_import(
-        &["ghostty", config.to_str().unwrap()],
-        &home_env(tmp.path()),
-    );
+    dir.join("resources")
+}
+
+#[test]
+fn bundled_ghostty_themes_are_converted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    fs::write(&config, "theme = light:Catppuccin Latte,dark:Lovelace\n").unwrap();
+    let args = ["ghostty", config.to_str().unwrap()];
+    let env = Env {
+        ghostty_resources: Some(resources_with(tmp.path(), "Lovelace")),
+        ..home_env(tmp.path())
+    };
+    let (code, out, err) = kelp_import(&args, &env);
     assert_eq!(code, 0, "{err}");
-    // Kelp 有同名自带主题的引用它，算近似；没有的不导入。
-    assert!(out.contains("theme = \"Catppuccin Latte\""), "{out}");
+    // Ghostty.app 里有的转成主题文件；没有的、Kelp 有同名自带主题的引用它，算近似。
+    assert!(
+        out.contains("theme = { light = \"Catppuccin Latte\", dark = \"lovelace\" }"),
+        "{out}"
+    );
+    assert!(
+        err.contains("theme (dark) = Lovelace → theme (lovelace)"),
+        "{err}"
+    );
     assert!(
         err.contains(
             "theme (light) = Catppuccin Latte → theme (Catppuccin Latte) (uses Kelp's bundled theme"
         ),
         "{err}"
     );
+    // 没装 Ghostty：哪里都没有的不导入。
+    let (code, _, err) = kelp_import(&args, &home_env(tmp.path()));
+    assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("theme (dark) = Some Bundled Theme (no theme file"),
+        err.contains("theme (dark) = Lovelace (no theme with"),
         "{err}"
     );
     let (code, _, err) = kelp_import(&["ghostty"], &home_env(tempfile::tempdir().unwrap().path()));
     assert_eq!(code, 1);
     assert!(err.contains("no Ghostty config found"), "{err}");
+}
+
+/// 单独给一个主题文件：导入成主题，不写成 `[colors.terminal]`（那样侧栏还是原来主题的颜色）。
+#[test]
+fn a_theme_file_on_its_own_becomes_a_theme() {
+    let home = tempfile::tempdir().unwrap();
+    let theme = fixture_home().join(".config/ghostty/themes/Nord");
+    let (code, out, err) = kelp_import(
+        &["ghostty", theme.to_str().unwrap()],
+        &home_env(home.path()),
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("# Imported from Ghostty (Nord)"), "{out}");
+    assert!(out.contains("[terminal]"), "{out}");
+    assert!(!out.contains("[colors.terminal]"), "{out}");
+    assert!(
+        err.contains("Use it with: theme = \"nord-ghostty\""),
+        "{err}"
+    );
+    // 除了颜色还有别的设置：照样当配置读。
+    let other = fixture_home().join(".config/ghostty/themes/Harbor Night");
+    let (code, out, _) = kelp_import(
+        &["ghostty", other.to_str().unwrap()],
+        &home_env(home.path()),
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("[colors.terminal]"), "{out}");
+}
+
+#[test]
+fn every_theme_ghostty_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_tree(&fixture_home(), tmp.path());
+    // 自带的 Nord 和用户的同名：用用户的，和 Ghostty 一样。
+    let resources = resources_with(tmp.path(), "Nord");
+    resources_with(tmp.path(), "Lovelace");
+    let env = Env {
+        ghostty_resources: Some(resources),
+        ..home_env(tmp.path())
+    };
+    let (code, out, err) = kelp_import(&["ghostty", "--themes"], &env);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("3 of 3 themes → themes/"), "{err}");
+    assert!(err.contains("Themes to write: 3 in"), "{err}");
+
+    let (code, out, err) = kelp_import(&["ghostty", "--themes", "--write"], &env);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("Wrote 3 themes in"), "{out}");
+    let kelp = tmp.path().join(".config/kelp/themes");
+    assert_eq!(
+        files_under(&kelp),
+        [
+            kelp.join("harbor-night.toml"),
+            kelp.join("lovelace.toml"),
+            kelp.join("nord-ghostty.toml"),
+        ]
+    );
+    let nord = fs::read_to_string(kelp.join("nord-ghostty.toml")).unwrap();
+    assert!(
+        nord.contains("background = \"#2c313c\""),
+        "the user's Nord: {nord}"
+    );
+    let (_, out, _) = kelp_import(&["ghostty", "--themes", "--write"], &env);
+    assert!(
+        out.contains("(3 already there with the same content)"),
+        "{out}"
+    );
 }
 
 /// config-file 指向 FIFO：报告里说明，不读、不卡住。

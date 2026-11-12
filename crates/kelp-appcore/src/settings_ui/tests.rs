@@ -7,6 +7,7 @@ fn page() -> SettingsPage {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(temp.path().join("config.toml")),
     );
@@ -426,6 +427,7 @@ fn configured_theme_drives_the_settings_chrome_colors() {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(path),
     );
@@ -453,6 +455,7 @@ fn chrome_palette_follows_color_overrides() {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(path),
     );
@@ -500,6 +503,7 @@ fn customized_shortcut_shows_restore_after_the_key_chip() {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(path),
     );
@@ -588,6 +592,7 @@ fn override_equal_to_default_hides_restore_and_customized_filter() {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(path),
     );

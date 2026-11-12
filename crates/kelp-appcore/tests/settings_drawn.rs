@@ -23,6 +23,7 @@ fn settings_changes_persist_and_all_pages_render_in_both_appearances() {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(path.clone()),
     );
@@ -135,6 +136,7 @@ fn fixed_theme_paints_the_same_with_either_host_appearance() {
         Env {
             home: Some(temp.path().into()),
             xdg_config_home: Some(temp.path().into()),
+            ghostty_resources: None,
         },
         Some(path),
     );

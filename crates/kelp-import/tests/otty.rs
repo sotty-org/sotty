@@ -32,6 +32,7 @@ fn kelp_import(args: &[&str], home: &Path) -> (u8, String, String) {
     let env = Env {
         home: Some(home.as_os_str().to_owned()),
         xdg_config_home: None,
+        ghostty_resources: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(args, &env, &mut out, &mut err);
@@ -235,6 +236,7 @@ fn xdg_config_home_is_honoured() {
     let env = Env {
         home: Some(home.path().as_os_str().to_owned()),
         xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
+        ghostty_resources: None,
     };
     let theme = fixtures().join("themes/harbor-night.ottytheme");
     let (mut out, mut err) = (Vec::new(), Vec::new());

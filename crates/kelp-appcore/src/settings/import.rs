@@ -387,6 +387,7 @@ mod tests {
             Env {
                 home: Some(self.dir.path().into()),
                 xdg_config_home: None,
+                ghostty_resources: None,
             }
         }
 
@@ -644,6 +645,7 @@ mod tests {
         let env = Env {
             home: Some(dir.path().into()),
             xdg_config_home: None,
+            ghostty_resources: None,
         };
         let view = ImportPage::new(env.clone(), None).view();
         assert_eq!(view["preview"], Value::Null);
@@ -699,6 +701,7 @@ mod fixture {
         let env = Env {
             home: Some(empty.path().into()),
             xdg_config_home: None,
+            ghostty_resources: None,
         };
         let mut page = ImportPage::new(env, None);
         let nothing = page.view();

@@ -538,6 +538,7 @@ mod tests {
         let env = Env {
             home: Some(tmp.path().into()),
             xdg_config_home: None,
+            ghostty_resources: None,
         };
         let kelp = tmp.path().join(".config/kelp");
         (tmp, env, kelp)
@@ -584,6 +585,7 @@ mod tests {
         let env = Env {
             home: Some(tmp.path().into()),
             xdg_config_home: None,
+            ghostty_resources: None,
         };
         let found: Vec<_> = detect(&env).iter().map(|s| (s.kind, s.found())).collect();
         assert_eq!(

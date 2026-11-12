@@ -6,8 +6,10 @@
 //! - `config-file` 引用的文件在默认文件全部读完以后才读，按出现的顺序，嵌套的引用排在队尾，
 //!   每个文件只读一次（[`follow_includes`]）；
 //! - 主题先生效，主配置再覆盖上去，所以主配置里的颜色写进 `[colors.terminal]`；
-//! - 只转用户自己的主题（`$XDG_CONFIG_HOME/ghostty/themes/` 里的，或者绝对路径）。Ghostty 自带的
-//!   主题库不读：引用到的名字 Kelp 有同名自带主题时引用它，算近似，没有就不导入。
+//! - 主题按名字先找 `$XDG_CONFIG_HOME/ghostty/themes/`，再找 Ghostty.app 自带的主题库
+//!   （iTerm2-Color-Schemes），也可以是绝对路径；找到的转成 Kelp 主题文件，从用户本机的 Ghostty
+//!   读，Kelp 不打包这些主题（`docs/research/theming.md` §10.4）。都没有时引用 Kelp 同名的自带
+//!   主题，算近似。
 //!
 //! 读文件由调用方做：[`follow_includes`] 通过回调读引用的文件，[`convert`] 通过回调找主题。
 
@@ -16,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::color::{self, Color};
 use crate::common::{self, ThemeColors};
-use crate::report::{self, Report, source};
+use crate::report::{self, Kind, Report, source};
 use crate::{Import, Settings, ThemeChoice, ThemeFile, ThemeRef, builtin_theme, lenient, toml_out};
 
 /// 一个读好的文件。`label` 打印在报告里（调用方给，比如 `~/.config/ghostty/config`）。
@@ -503,9 +505,55 @@ fn resolve_theme(
     }
     report.skipped(
         src,
-        "no theme file with this name in Ghostty's themes folder and no Kelp theme with this name; Ghostty's bundled themes are not imported",
+        "no theme with this name in Ghostty's themes folder or in Ghostty.app, and no Kelp theme with this name",
     );
     None
+}
+
+/// 只有颜色、而且前景、背景、调色板都有的文件是主题文件：单独给出时导入成主题，不当配置。
+pub fn is_theme(text: &str) -> bool {
+    let lines = lenient::parse(text).lines;
+    let has = |key: &str| lines.iter().any(|l| l.key == key);
+    has("palette")
+        && has("background")
+        && has("foreground")
+        && lines
+            .iter()
+            .all(|l| l.key == "palette" || TERMINAL_KEYS.iter().any(|(k, _)| *k == l.key))
+}
+
+/// Ghostty 主题文件 → Kelp 主题，不写配置。一个文件时报告每一项；整个主题库（`--themes`）有
+/// 几百个，只报转不成的和一行总数。
+pub fn convert_themes(files: &[GhosttyFile]) -> Import {
+    let mut report = Report::default();
+    let mut themes = Vec::new();
+    for f in files {
+        let mut r = Report::default();
+        themes.extend(theme_file(f, &mut r));
+        if files.len() == 1 {
+            report.extend(r);
+        } else {
+            report
+                .entries
+                .extend(r.entries.into_iter().filter(|e| e.kind == Kind::Skipped));
+        }
+    }
+    if files.len() > 1 {
+        report.mapped(
+            format!("{} of {} themes", themes.len(), files.len()),
+            "themes/",
+        );
+        report.approximate(
+            "light or dark".to_owned(),
+            "theme meta.appearance",
+            "Ghostty themes do not say; guessed from each background",
+        );
+    }
+    Import {
+        settings: None,
+        themes,
+        report,
+    }
 }
 
 /// Ghostty 主题文件（就是一份 Ghostty 配置）→ Kelp 主题。只读颜色；缺前景、背景或 0–15 号色时

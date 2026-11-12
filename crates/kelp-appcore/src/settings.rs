@@ -817,6 +817,7 @@ mod tests {
             let env = Env {
                 home: Some(self.dir.path().into()),
                 xdg_config_home: None,
+                ghostty_resources: None,
             };
             SettingsWindow::new(env, Some(self.config()))
         }
@@ -1193,6 +1194,7 @@ mod tests {
         let env = Env {
             home: Some(dir.path().into()),
             xdg_config_home: None,
+            ghostty_resources: None,
         };
         let mut window = SettingsWindow::new(env, None);
         assert_eq!(
@@ -1616,6 +1618,7 @@ mod fixture {
         Env {
             home: Some(home.into()),
             xdg_config_home: None,
+            ghostty_resources: None,
         }
     }
 
