@@ -650,12 +650,12 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   | blocked(auth) | 实心圆点，用强调色 | "Waiting for sign-in" |
   | blocked（没有原因，比如 Codex） | 实心圆点，用强调色 | "Waiting for you" |
   | done 且未读 | 实心圆点，用中性色 | "Done" |
-  | done 已读 | 淡色的勾（`Icon::Check`，text_dim），到下一轮开始、状态被清掉（Idle、OSC 7501 的 Cleared）或者 agent 结束为止；⌘K 清屏不影响（kelp-agents.md §5） | "Done" |
+  | done 已读 | 不画（用户 2026-11-12 定："那个勾有什么意义吗"，原来是淡色的勾），状态留到下一轮开始、状态被清掉（Idle、OSC 7501 的 Cleared）或者 agent 结束为止；⌘K 清屏不影响（kelp-agents.md §5） | "Done" |
   | error | 叹号三角 | "Error"，下一行是 agent 给的原因（见下面的 tooltip） |
   | idle | 不显示 | — |
   | 带进度（没做） | tab 底部一条进度线 | — |
 
-- **未读规则**：状态变成 done 时，如果这个 tab 不是活动 tab，或者窗口没有焦点，就标为未读。用户切到这个 tab 并且窗口有焦点时，清除未读，圆点换成淡色的勾。
+- **未读规则**：状态变成 done 时，如果这个 tab 不是活动 tab，或者窗口没有焦点，就标为未读。用户切到这个 tab 并且窗口有焦点时，清除未读，圆点消失。
 - 【推断】**系统通知**（macOS 通知中心）只在 blocked 或 done，并且 tab 不可见或窗口失焦时发送；同一个 pane 的同一轮，在 2 秒内合并成一条（调研 §6.8）。v1 可以先只做 tab 角标和 Dock 图标角标，不做系统通知，因为系统通知需要申请权限、做签名，和打包流程绑在一起。
 - **标题**：如果 OSC 0/2 标题以 Braille spinner（U+2800–U+28FF）、`✳` 或者 `◐`/`◑` 开头，显示时去掉这个字形，因为 tab 上已经有状态标记了。【推断】Claude Code 2.1.304 起工作时标题前缀是 ◐/◑（每 960 ms 换一次），空闲时是 ✳；依据是调查员静态读 2.1.308 打包的 JS，没有运行验证。
 - **手动验证**（dev/kelp-tab-status，2026-10-26 按 dev/kelp-tab-status-slot 改过；画出来的样子和原生 tooltip 只能人眼看，用户平时用的时候看）：
@@ -663,7 +663,7 @@ v1 先实现 `SelfDrawnHost`：它最简单，三个平台都能用，也最能�
   1a. 指针停在标题上，等 tooltip 出来："Working"。再移进右边那一格：tooltip 换成 "Close Tab"；移回标题：又是 "Working"。记下换的时候 tooltip 是直接换字，还是先消失、要再等一下才出来，有没有闪，结果交给 orchestrator。点右边那一格是关 tab；`claude` 还在跑（tab 里有进程）时先弹确认 "Close tab?"，点 Cancel 后 tab 还在。
   1b. 开三四个 tab，拖着一个 tab 排序，拖的时候经过别的 tab：它们的那一格照旧显示状态，不出 ×，也没有 tooltip。松手时指针停在某个 tab 上：那个 tab 的那一格换成 ×。
   1c. 两个窗口，各开两三个 tab，其中一个 tab 跑 `claude` 让它干活。把一个 tab 拖出窗口：拖的时候本窗口别的 tab 滑过去，它们的那一格照旧显示状态，不出 ×。再从另一个窗口拖一个 tab 进来、经过 tab 条（先别松手）：tab 条让出空位时，别的 tab 的那一格也照旧显示状态，不出 ×、没有 tooltip。
-  2. 让它干活时切到别的 tab，等它做完：那个 tab 上是醒目的圆点，Dock 角标加 1。切回去（窗口有焦点）：圆点换成淡色的勾，角标减 1；浅色、深色主题下勾都看得清。再发一条消息：勾换成 spinner。等它做完、看过（勾）以后退出 `claude`：回到 shell 提示符时勾消失。再开一次，让它做完时切走，然后退出：回来时还是醒目的圆点，看过以后什么都不显示。按 ⌘K 清屏不影响图标。
+  2. 让它干活时切到别的 tab，等它做完：那个 tab 上是醒目的圆点，Dock 角标加 1。切回去（窗口有焦点）：圆点消失，角标减 1。再发一条消息：出现 spinner。等它做完、看过以后退出 `claude`：tab 上一直什么都不显示。再开一次，让它做完时切走，然后退出：回来时还是醒目的圆点，看过以后什么都不显示。按 ⌘K 清屏不影响图标。
   3. 用 `claude --dangerously-skip-permissions` 启动并让它干活：指针停在标题上，tooltip 有两行，第二行是 "Permissions bypassed"。它空闲（Idle）时 tab 上没有图标，悬停在标题上也没有 tooltip。
   4. 让它请求权限：tab 上是蓝点；指针移到这个 tab 上，蓝点换成 ×（已知，用户接受），标题上的 tooltip 是 "Waiting for permission"。
   5. 两个 tab，一个跑 `claude` 有状态，一个是普通 shell，标题都改得很长：两个 tab 的省略号排到同一个位置，都停在右边那一格左边。

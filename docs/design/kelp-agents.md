@@ -98,10 +98,10 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 ## 5. 显示（在 kelp-app）
 
-- **tab 图标**（用户 2026-10-22 定，图标、tooltip 和布局的全表见 kelp-app.md §6.4）：图标和关闭按钮共用 tab 右边的一格，平时显示状态，指针在 tab 上时换成 ×（用户 2026-10-26 改），标题从左边内边距直接开始。Working → spinner；Blocked（不管原因）→ 圆点；没看过的 Done → 圆点（另一种颜色）；看过的 Done → 淡色的勾（`Icon::Check`，text_dim）；Error → 三角叹号；Idle 不显示，那一格空着。
+- **tab 图标**（用户 2026-10-22 定，图标、tooltip 和布局的全表见 kelp-app.md §6.4）：图标和关闭按钮共用 tab 右边的一格，平时显示状态，指针在 tab 上时换成 ×（用户 2026-10-26 改），标题从左边内边距直接开始。Working → spinner；Blocked（不管原因）→ 圆点；没看过的 Done → 圆点（另一种颜色）；看过的 Done → 不显示（用户 2026-11-12 定，原来是淡色的勾）；Error → 三角叹号；Idle 不显示，那一格空着。
 - **bypass**：前台的 agent 带着绕过权限确认的参数启动时，不再单独画图标（原来的挂锁去掉了，用户觉得用处不大），只在有状态时写进状态的 tooltip（悬停在 tab 上、右边那一格以外的地方），另起一行 "Permissions bypassed"。Idle 时没有图标，bypass 也看不出来。只看进程探测到的 argv，不读任何配置文件；agent 退出后不再说。tooltip 每轮事件之后按指针位置和当前布局重算，tab 关闭、切换后不残留。
 - **说明（msg）**：agent 给的说明（OSC 7501 的 msg，不用 title；hook 的 detail）清理过以后，写在状态 tooltip 的第二行，Working 时不写（kelp-10 10-26 定，见 kelp-app.md §6.4）。TABS_CHANGED 另给一个 `detail` 字段，不进 `tooltip`，VoiceOver 的 label 和播报不带它（kelp-ac 定）。【观察，kelp-10 读 Claude 2.1.308 程序里的文字】一轮失败时 Claude 报 `state=error`，msg 是失败的原因；没登录这类认证失败报 `blocked`、`kind=auth`，msg 也带原因。
-- **done 的已读**：按这次 done 开始的时间记录"看过了"。tab 在用户眼前（活动 tab 且窗口有焦点）时自动标记；看过以后圆点换成淡色的勾，直到下一轮开始（Working）、状态被清掉或者 agent 结束才消失；下一轮的 done 时间不同，会重新用圆点提醒。"状态被清掉"指 agent 报 Idle，或者 OSC 7501 不带 id 的 clear（`StatusChange::Cleared`，RIS 和子进程退出也发）；⌘K 清屏只清屏幕，不碰状态，勾照样留着。agent 结束（shell 重新显示提示符、子进程退出）时，已经看过的勾去掉，因为不会再有下一轮把它换掉，普通 shell 的 tab 上一直挂着勾会让人误会（kelp-f6 2026-10-22 定）；没看过的 Done 照规则 4 保留，提醒不会丢，之后看过了就什么都不显示（`Pane::agent_ended`）。不用"看过就清状态"，因为状态本身还要给会话面板、`session list` 用。
+- **done 的已读**：按这次 done 开始的时间记录"看过了"。tab 在用户眼前（活动 tab 且窗口有焦点）时自动标记；看过以后圆点消失（2026-11-12 起不再换成淡色的勾，状态照旧记着，tooltip 和 VoiceOver 还说 Done），状态留到下一轮开始（Working）、状态被清掉或者 agent 结束才消失；下一轮的 done 时间不同，会重新用圆点提醒。"状态被清掉"指 agent 报 Idle，或者 OSC 7501 不带 id 的 clear（`StatusChange::Cleared`，RIS 和子进程退出也发）；⌘K 清屏只清屏幕，不碰状态，勾照样留着。agent 结束（shell 重新显示提示符、子进程退出）时，已经看过的勾去掉，因为不会再有下一轮把它换掉，普通 shell 的 tab 上一直挂着勾会让人误会（kelp-f6 2026-10-22 定）；没看过的 Done 照规则 4 保留，提醒不会丢，之后看过了就什么都不显示（`Pane::agent_ended`）。不用"看过就清状态"，因为状态本身还要给会话面板、`session list` 用。
 - detail（比如 Claude 的 "approve Bash: python3 x.py"）、name、session_id 都来自终端里的程序或它写的文件，显示前必须清理：去掉控制字符和 bidi 等看不见的字符、把换行压成空格、截断（`sanitize::detail_for_display`）。app 里读状态一律经过 `Pane::agent_status(now)`，它返回清理过的副本。tooltip 以后再接。
 
 ## 6. 没做的
