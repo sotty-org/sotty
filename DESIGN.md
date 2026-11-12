@@ -34,6 +34,8 @@ not come back.
 - 2026-11-12. Sidebar text at 12 pt titles and 11 pt group headers: "感觉字体有点小". Shown 12/11,
   13/12 (recommended, the macOS sidebar default) and 14/12: "13 pt 吧". The top tab bar uses the
   same sizes.
+- 2026-11-12. With 13 pt titles he asked whether the dot should grow 1–2 pt. Recommended 7 pt, about
+  the x-height of 13 pt text (8 pt starts to look like the big dot he disliked): "好".
 
 ## App icon
 
