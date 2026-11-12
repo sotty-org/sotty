@@ -60,3 +60,11 @@ not come back.
 - 2026-11-12. Of the eight, picked the white `>_` in a dark slate disc (#262934) on a light tile,
   no pink: "试试". Now the app icon on branch `max/app-icon`, drawn by
   `cargo run -p kelp-render --example make_icon -- assets/icon`.
+
+## Settings window
+
+- 2026-11-12. Content pane in the active-tab color, a shade lighter than the Settings sidebar:
+  "这里怎么颜色也不一样了", asked twice. Shown before/after renders (his config, dark Lovelace) with
+  the whole window in the sidebar color, fields and buttons one step lighter, selected or hovered
+  two: "cool". Not yet judged: the open picker menu, which is now the page's color with only a
+  border and shadow, and light themes.
