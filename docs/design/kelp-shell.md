@@ -514,7 +514,7 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 打不开时要看得到：`d=$(mktemp -d); mkdir -p $d/kelp; ln -s $d/gone.toml $d/kelp/config.toml; XDG_CONFIG_HOME=$d cargo run -p kelp-app`，按 ⌘,：弹出 "Kelp couldn't open the settings file."，说明里写着是指向不存在文件的符号链接，`$d` 里没有多出 `gone.toml`。把链接换成目录（`rm $d/kelp/config.toml; mkdir $d/kelp/config.toml`）再按 ⌘,：提示 "it is not a regular file"。
 17. 双击间隔：系统设置 → 鼠标（或触控板）里把"连按速度"调到最慢，重启 Kelp，在一个单词上慢慢点两下，应该选中整个单词；调回默认后，同样慢的两下只是单击。
 18. 打包好的 app（§11）：跑 `scripts/package-macos.sh`，在 Finder 里双击 `target/release/bundle/Kelp.app`。
-   - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是白底上绿色的像素 K；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
+   - 从 Finder 双击能启动；Dock 上显示的名字是 Kelp，图标是浅色方块上一个深色圆、圆里白色的 `>_`；"About Kelp" 里是 Kelp、版本 0.1.0 和同一个图标；
    - 可执行文件剥过符号表、改过源码路径（§11）：能启动，开几个 tab、⌘, 打开设置窗口都正常；`target/release/bundle` 里 Kelp.app 旁边有 `Kelp.dSYM` 和 `kelp-cli.dSYM`；
    - `ls Kelp.app/Contents/MacOS` 里有 `Kelp` 和 `kelp-cli` 两个文件，`Kelp.app/Contents/MacOS/kelp-cli --help` 打印用法；活动监视器里进程名是 Kelp；
    - 在 Kelp 里跑 `locale`，`LC_CTYPE` 是 UTF-8；`echo $TERM_PROGRAM` 是 Kelp；
@@ -1188,7 +1188,7 @@ pub enum Place {
 - 内容：
   - `Contents/MacOS/Kelp`（`CFBundleExecutable`）和 `Contents/MacOS/kelp-cli`，打包时从 cargo 的 `kelp-app`、`kelp` 改名，cargo 的 bin 名不动。命名用 Otty 的 `-cli` 做法（用户选的）。v1 不做 hook 安装器，也不做 "Install command line tool"（往 `/usr/local/bin` 放链接）：app 启动时建 `$TMPDIR/kelp-<pid>/bin/kelp` 指向 `kelp-cli`，把目录放进 pane 的 `KELP_BIN_DIR`，退出时删掉（kelp-aa）；zsh 集成在第一个提示符时把它加到 PATH 最前面（shell-integration.md §4）。`Kelp` 和 `kelp-cli` 在大小写不敏感的文件系统上也不撞；
   - `Contents/Info.plist`：脚本里生成，版本号取 kelp-app 的 Cargo 版本，`plutil -lint` 检查；
-  - `Contents/Resources/Kelp.icns`：白色圆角方块上一个绿色的像素 K（用户选的白底版本），不用 sparkles。打包时直接拷 `assets/icon/Kelp.icns`。`assets/icon/` 里提交了各尺寸的 PNG 和 icns，由 `scripts/make-icon.py`（只用 Python 标准库，每个尺寸单独画，icns 用 `iconutil` 合成）生成，改了脚本要重新生成并一起提交；
+  - `Contents/Resources/Kelp.icns`：浅色连续圆角方块上一个深色圆，圆里一个白色的 `>_`（2026-11-12 用户选定，替换原来的像素 K）。打包时直接拷 `assets/icon/Kelp.icns`。`assets/icon/` 里提交了各尺寸的 PNG 和 icns，由 `cargo run -p kelp-render --example make_icon -- assets/icon` 生成（tiny-skia 每个尺寸单独画，icns 用 `iconutil` 合成），改了它要重新生成并一起提交；
   - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。
 - 符号表：
   - 打包时先用 `dsymutil` 给 `Kelp` 和 `kelp-cli` 各生成一个 dSYM，再 `strip` 掉两个可执行文件的符号表，然后才签名（strip 会让链接器的签名失效）。dSYM 放在输出目录里 Kelp.app 的旁边（`Kelp.dSYM`、`kelp-cli.dSYM`），不进 .app。每次打包都换成新的，和这次的 Kelp.app 配套。
