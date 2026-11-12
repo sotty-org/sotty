@@ -75,6 +75,9 @@ const HEADER_GAP: f32 = 4.0;
 /// 分组的侧栏里 tab 的标题往里缩的长度：组标题里折叠箭头那一格加间距，标题对齐箭头后面的第一样
 /// 东西（文件夹图标、手或组名）。
 const GROUP_INDENT: f32 = ICON + HEADER_GAP;
+/// 侧栏里右边那一格比 tab 栏多往里缩的长度：行的底色左右只缩 [`SIDE_INSET`]，不多缩的话状态
+/// 图标贴着底色的边和侧栏的分隔线。
+const SIDEBAR_END: f32 = 4.0;
 /// 组标签（tab 在上方）的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
 const COUNT_INSET: f32 = 2.0;
 /// tab 在上方时的组标签（[`label_width`]）：宽度按内容算，夹在这两个值之间，组名放不下时截断。
@@ -345,7 +348,13 @@ impl TabRects {
 
     /// 同一个 tab 换到 `tab` 这个矩形（滑动的中途），标题的缩进不变。
     pub(crate) fn resized(&self, tab: Rect) -> TabRects {
-        indented(tab, self.title.x - self.tab.x - PAD_X)
+        indented(
+            tab,
+            Inset {
+                title: self.title.x - self.tab.x - PAD_X,
+                end: self.tab.x + self.tab.w - PAD_X - SLOT - self.slot.x,
+            },
+        )
     }
 }
 
@@ -378,8 +387,8 @@ pub struct Layout {
     pub border: Rect,
     /// 分组时各组的标题（侧栏）或标签（tab 在上方），按组的顺序；不分组时是空的。
     pub headers: Vec<Rect>,
-    /// tab 的标题往里缩的长度：侧栏分组时是 [`GROUP_INDENT`]，否则是 0。
-    pub indent: f32,
+    /// tab 的内容比 tab 栏多往里缩的长度（[`Inset`]）：tab 在上方时是 0。
+    pub inset: Inset,
     /// 角落（`Chrome::corner`）：tab 在上方时 tab 栏右端那一段，侧栏展开时底部的 footer；没有时
     /// 宽度为 0。
     pub corner: Rect,
@@ -918,7 +927,7 @@ fn row_layout(
         grip: Rect::default(),
         border: Rect::new(bar.x, bar.y + bar.h - 1.0, bar.w, 1.0),
         headers,
-        indent: 0.0,
+        inset: Inset::default(),
         corner: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
         restart: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
         share: Rect::new(bar.x + bar.w, bar.y, 0.0, height),
@@ -949,14 +958,17 @@ pub fn layout_rows(
     let total: f32 = rows.iter().map(|r| r.height()).sum();
     let offset = scroll.clamp(0.0, (total - area.h).max(0.0));
     let grouped = rows.iter().any(|r| matches!(r, Row::Header(_)));
-    let indent = if grouped { GROUP_INDENT } else { 0.0 };
+    let inset = Inset {
+        title: if grouped { GROUP_INDENT } else { 0.0 },
+        end: SIDEBAR_END,
+    };
     let mut tabs = vec![tab_rects(Rect::new(bar.x, area.y, 0.0, 0.0)); count];
     let mut headers = Vec::new();
     let mut y = area.y - offset;
     for &r in rows {
         let rect = Rect::new(bar.x, y, bar.w, r.height());
         match r {
-            Row::Tab(i) if i < count => tabs[i] = indented(rect, indent),
+            Row::Tab(i) if i < count => tabs[i] = indented(rect, inset),
             Row::Tab(_) => {}
             Row::Header(g) => {
                 if headers.len() <= g {
@@ -996,7 +1008,7 @@ pub fn layout_rows(
         grip: Rect::default(),
         border: Rect::new(bar.x + bar.w - 1.0, bar.y, 1.0, bar.h),
         headers,
-        indent,
+        inset,
         corner: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
         restart: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
         share: Rect::new(bar.x, bar.y + bar.h, 0.0, 0.0),
@@ -1011,14 +1023,34 @@ fn rows_top(h: f32, header: f32) -> f32 {
 
 /// 一个 tab 里各部分的位置：标题从左边内边距开始，一直到右边那一格左边。横排和竖排一样。
 pub(crate) fn tab_rects(tab: Rect) -> TabRects {
-    indented(tab, 0.0)
+    indented(tab, Inset::default())
 }
 
-/// 同 [`tab_rects`]，标题再往里缩 `indent`（分组的侧栏）。右边那一格不动，标题变窄。
-pub(crate) fn indented(tab: Rect, indent: f32) -> TabRects {
+/// 侧栏的一行比 tab 栏的 tab 多往里缩的长度。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Inset {
+    /// 标题：分组时让出折叠箭头那一格（[`GROUP_INDENT`]）。
+    pub title: f32,
+    /// 右边那一格（[`SIDEBAR_END`]）。
+    pub end: f32,
+}
+
+impl Inset {
+    /// 拖动、滑动时在侧栏的样子和拖出去的图之间按比例过渡。
+    pub(crate) fn scaled(self, k: f32) -> Self {
+        Self {
+            title: self.title * k,
+            end: self.end * k,
+        }
+    }
+}
+
+/// 同 [`tab_rects`]，标题和右边那一格再往里缩 `inset`，标题变窄。
+pub(crate) fn indented(tab: Rect, inset: Inset) -> TabRects {
     let mid = tab.y + tab.h / 2.0;
-    let slot = Rect::new(tab.x + tab.w - PAD_X - SLOT, mid - SLOT / 2.0, SLOT, SLOT);
-    let title_x = tab.x + PAD_X + indent;
+    let slot_x = tab.x + tab.w - PAD_X - inset.end - SLOT;
+    let slot = Rect::new(slot_x, mid - SLOT / 2.0, SLOT, SLOT);
+    let title_x = tab.x + PAD_X + inset.title;
     let title = Rect::new(title_x, tab.y, (slot.x - GAP - title_x).max(0.0), tab.h);
     TabRects { tab, title, slot }
 }
@@ -1467,7 +1499,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
             ui,
             layout,
             item,
-            &indented(*rect, layout.indent),
+            &indented(*rect, layout.inset),
             look,
             colors,
         );
@@ -1816,7 +1848,13 @@ fn draw_header(
         );
     }
     // 和 tab 用同一套格子：箭头对齐 tab 标题的开头，状态对齐 tab 的状态图标。
-    let rects = tab_rects(r);
+    let rects = indented(
+        r,
+        Inset {
+            title: 0.0,
+            ..layout.inset
+        },
+    );
     let icon_at = |x: f32| Rect::new(x, r.y + (r.h - ICON) / 2.0, ICON, ICON);
     let mut x = rects.title.x;
     let chevron = if header.collapsed {
@@ -2609,7 +2647,7 @@ mod tests {
         let g = l.group;
         assert_eq!(hit(&l, g.x + 1.0, g.y + 1.0), Some(Hit::GroupMenu));
         // 组里的 tab 标题缩进到箭头后面（+26），右边那一格不动。
-        assert_eq!(l.indent, 16.0);
+        assert_eq!(l.inset.title, 16.0);
         assert_eq!(l.tabs[2].title.x, 26.0);
         let flush = tab_rects(l.tabs[2].tab);
         assert_eq!(l.tabs[2].slot, flush.slot);
@@ -2680,7 +2718,7 @@ mod tests {
         assert_eq!((l.tabs[3].tab.w, l.tabs[3].tab.h), (0.0, 0.0), "hidden");
         assert_eq!(l.plus.x, 958.0, "the plus follows the last tab");
         assert!(!l.vertical);
-        assert_eq!(l.indent, 0.0, "titles are not indented");
+        assert_eq!(l.inset.title, 0.0, "titles are not indented");
         assert_eq!(l.tabs[2].title.x, 150.0);
         assert_eq!(hit(&l, 100.0, 10.0), Some(Hit::Header(0)));
         assert_eq!(hit(&l, 700.0, 10.0), Some(Hit::Header(1)));
@@ -4225,7 +4263,15 @@ mod tests {
                 .max();
             x.map(|x| (x + 1) as f32 / scale)
         };
-        let row = |g: usize| tab_rects(l.headers[g]);
+        let row = |g: usize| {
+            indented(
+                l.headers[g],
+                Inset {
+                    title: 0.0,
+                    ..l.inset
+                },
+            )
+        };
         let icon_at = |g: usize, x: f32| {
             let r = l.headers[g];
             Rect::new(x, r.y + (r.h - ICON) / 2.0, ICON, ICON)

@@ -310,7 +310,7 @@ impl TabDrag {
                 lerp(moved.w, image.w, t),
                 lerp(moved.h, image.h, t),
             ),
-            layout.indent * (1.0 - t),
+            layout.inset.scaled(1.0 - t),
         )
     }
 }
@@ -743,8 +743,8 @@ mod tests {
         let l = tabbar::layout_rows(Rect::new(0.0, 0.0, 220.0, 640.0), H, 0.0, &rows, 2, 0.0);
         let indent = |r: &TabRects| r.title.x - r.tab.x;
         let flush = indent(&tabbar::tab_rects(l.tabs[0].tab));
-        assert!(l.indent > 0.0);
-        assert_eq!(indent(&l.tabs[0]), flush + l.indent);
+        assert!(l.inset.title > 0.0);
+        assert_eq!(indent(&l.tabs[0]), flush + l.inset.title);
         let now = Instant::now();
         let y = l.tabs[0].tab.y + l.tabs[0].tab.h / 2.0;
         let mut d = TabDrag::press(&l, 0, 100.0, y);
@@ -753,14 +753,17 @@ mod tests {
         assert_eq!(d.progress(&l, VIEW), 0.0);
         assert_eq!(
             indent(&d.drawn(&l, VIEW, now)),
-            flush + l.indent,
+            flush + l.inset.title,
             "in the sidebar"
         );
         d.moved(220.5, y + 40.0);
         let t = d.progress(&l, VIEW);
         assert!(t > 0.0 && t < 0.05, "{t}");
         let out = indent(&d.drawn(&l, VIEW, now));
-        assert!((out - (flush + l.indent)).abs() < 1.0, "jumped to {out}");
+        assert!(
+            (out - (flush + l.inset.title)).abs() < 1.0,
+            "jumped to {out}"
+        );
         d.moved(220.0 + TEAR + 10.0, y + 40.0);
         assert_eq!(d.progress(&l, VIEW), 1.0);
         assert_eq!(indent(&d.drawn(&l, VIEW, now)), flush, "the drag image");

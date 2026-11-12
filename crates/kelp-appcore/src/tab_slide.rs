@@ -155,7 +155,7 @@ impl TabSlide {
                     if let Some((i, t)) = self.morph
                         && let Some(rects) = out.tabs.get_mut(i)
                     {
-                        *rects = crate::tabbar::indented(rects.tab, out.indent * (1.0 - t));
+                        *rects = crate::tabbar::indented(rects.tab, out.inset.scaled(1.0 - t));
                     }
                 }
                 // 横排的露出区到加号为止：加号还在往回滑时，最后一个 tab 不能先被裁掉。
@@ -541,7 +541,7 @@ mod tests {
         let t0 = Instant::now();
         let rows = [Row::Header(0), Row::Tab(0), Row::Tab(1)];
         let base = tabbar::layout_rows(Rect::new(0.0, 0.0, 220.0, 640.0), 32.0, 0.0, &rows, 2, 0.0);
-        assert!(base.indent > 0.0);
+        assert!(base.inset.title > 0.0);
         let indent = |r: &tabbar::TabRects| r.title.x - r.tab.x;
         let flush = indent(&tabbar::tab_rects(base.tabs[0].tab));
         let reorder = Arrangement {
@@ -550,8 +550,10 @@ mod tests {
         };
         // 拖着时画的：变形到一半，缩进也退了一半（[`crate::tabdrag::TabDrag::drawn`]）。
         let mut dragged = base.clone();
-        dragged.tabs[0] =
-            tabbar::indented(Rect::new(240.0, 100.0, 200.0, 120.0), base.indent * 0.5);
+        dragged.tabs[0] = tabbar::indented(
+            Rect::new(240.0, 100.0, 200.0, 120.0),
+            base.inset.scaled(0.5),
+        );
         let mut s = TabSlide::default();
         ungrouped(&mut s, reorder, &id, &dragged, Some((0, 0.5)), true, t0);
         let done = Arrangement::default();
@@ -559,7 +561,7 @@ mod tests {
         assert_eq!(start.tabs[0], dragged.tabs[0], "starts as it was drawn");
         let half = ungrouped(&mut s, done, &id, &base, None, true, t0 + DURATION / 2);
         let (_, t) = s.morph().unwrap();
-        let want = flush + base.indent * (1.0 - t);
+        let want = flush + base.inset.title * (1.0 - t);
         assert!((indent(&half.tabs[0]) - want).abs() < 1e-3, "{want}");
         let end = ungrouped(&mut s, done, &id, &base, None, true, t0 + DURATION);
         assert_eq!(end.tabs[0], base.tabs[0], "back in the group");
