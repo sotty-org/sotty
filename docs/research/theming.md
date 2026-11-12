@@ -425,6 +425,7 @@ bold_is_bright = false
 
   共约 20 个，每一个都在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记来源和 LICENSE。
 - **整套 iTerm2-Color-Schemes 不打包**（要审批）。用户想要更多主题时，自己下载 Ghostty 格式或 `.itermcolors`，再用 §9.5 的导入器或直接引用。
+- 2026-11-12 用户决定：装了 Ghostty 的用户，`kelp import ghostty --themes` 从本机的 Ghostty.app 读它自带的这套主题，转进用户自己的 `~/.config/kelp/themes/`；Ghostty 配置里引用的自带主题也这样转。Kelp 仍然不打包、不分发（kelp-shell §9.3）。
 
 ### 10.5 标题栏
 

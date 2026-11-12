@@ -855,11 +855,13 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 ```
 kelp import otty [PATH] [--write]
 kelp import ghostty [PATH] [--write]
+kelp import ghostty --themes [DIR] [--write]
 kelp import itermcolors PATH [--write]
 ```
 - 格式必须写明，不做探测：Otty 和 Ghostty 的主配置写法相同，看内容分不清；Otty 的主配置也叫 `config.toml`，看扩展名也分不清。
 - 省略 PATH 时，Otty 读 `~/.config/otty/config.toml`（theming §9.4 观察到的位置；Otty 是否认 `XDG_CONFIG_HOME` 没查到，不猜）。PATH 是 `.ottytheme` 文件时只导入这一个主题。
-- 省略 PATH 时，Ghostty 读它自己会读的默认文件（见下面"Ghostty 的映射"），一个都没有时退出码 1。PATH 是一个配置文件时只读它和它引用的文件。Ghostty 的主题文件没有扩展名，和配置文件分不清，暂不支持单独导入一个主题。
+- 省略 PATH 时，Ghostty 读它自己会读的默认文件（见下面"Ghostty 的映射"），一个都没有时退出码 1。PATH 是一个配置文件时只读它和它引用的文件。Ghostty 的主题文件没有扩展名，按内容认：只有颜色、而且 `background`、`foreground`、`palette` 都有的文件当主题，只导入成主题文件（2026-11-12：原来当配置读，颜色写进 `[colors.terminal]` 覆盖在原主题上，侧栏还是原主题的颜色，和终端对不上）。
+- `--themes`：把 Ghostty 能用的全部主题（用户的 `themes/` 和 Ghostty.app 自带的，同名时用户的优先）各转成一个 Kelp 主题文件，不写配置，之后在设置里或 `theme = …` 里直接选；给了 DIR 时转 DIR 里的。主题有几百个，预览和写入只打印总数、改过名的和转不成的。
 - 退出码：0 成功（有没导入的项也算成功）；1 读不到、解析失败或写文件失败；2 用法错误。
 
 **Otty 的映射**
@@ -880,16 +882,16 @@ kelp import itermcolors PATH [--write]
 - `foreground`、`background`、`cursor`、`cursor-text`、`selection-background`、`selection-foreground`、`palette-N` → `[colors.terminal]`（对浅色、深色主题都生效，报告里写明）。
 - 其他键（`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
 
-**Ghostty 的映射**（kelp-f1 2026-10-20：只导入用户自己的配置和主题文件，Ghostty 自带的主题库不打包、不抄、不读；两个默认路径都支持）
+**Ghostty 的映射**（kelp-f1 2026-10-20：只导入用户自己的配置和主题文件，Ghostty 自带的主题库不打包、不抄；两个默认路径都支持。2026-11-12 用户决定：自带主题库从用户本机装的 Ghostty.app 里读、转进用户自己的 `themes/`，Kelp 仍然不打包，见 theming §10.4）
 - 【事实】读法照 Ghostty 源码（MIT，`experiments/.tools/ghostty`，2026-10-18 的 765ea37）的行为，只参照行为，没有拷贝代码：
   - 默认文件按这个顺序读，后读的覆盖先读的：`$XDG_CONFIG_HOME/ghostty/config`、`…/config.ghostty`，再是 `~/Library/Application Support/com.mitchellh.ghostty/` 下的 `config`、`config.ghostty`（`Config.zig` 的 `loadDefaultFiles`）。官网文档写的是 `config.ghostty` 在前，和源码相反，以源码为准。`XDG_CONFIG_HOME` 非空就用（`os/xdg.zig`，不要求是绝对路径），否则 `~/.config`；
   - `config-file`：默认文件全部读完以后才读引用的文件，按出现的顺序，嵌套的引用排在队尾（`loadRecursiveFiles`）。同一个路径只按 config-file 读一次，再遇到就跳过；默认文件不算在内，config-file 指回默认文件时会再读一遍。相对路径相对于写这一行的文件，取 realpath 后再比较，文件不存在时按字面处理 `.` 和 `..`；`~/` 展开成家目录、绝对路径原样用，这两种不取 realpath（`path.zig` 的 `expand`）。`?` 开头表示文件可以不存在，空值清空还没读的引用。导入最多读 32 个文件；
-  - 主题：`theme = 名字` 或 `light:A,dark:B`（两个都要写）。名字只在 `$XDG_CONFIG_HOME/ghostty/themes/` 里找（`theme.zig`），也可以是绝对路径或 `~/` 开头；名字里有 `/` 而又不是绝对路径时 Ghostty 报错，这里也不导入。主题文件就是一份 Ghostty 配置，先生效，主配置再覆盖上去；
+  - 主题：`theme = 名字` 或 `light:A,dark:B`（两个都要写）。名字先在 `$XDG_CONFIG_HOME/ghostty/themes/` 里找，再找资源目录的 `themes/`（`theme.zig`）；资源目录是 `GHOSTTY_RESOURCES_DIR`（在 Ghostty 里运行时有），否则 `/Applications` 或 `~/Applications` 下的 `Ghostty.app/Contents/Resources/ghostty`。也可以是绝对路径或 `~/` 开头；名字里有 `/` 而又不是绝对路径时 Ghostty 报错，这里也不导入。主题文件就是一份 Ghostty 配置，先生效，主配置再覆盖上去；
   - 颜色：`#rrggbb`、`rrggbb`、`#rgb`、`rgb`（`terminal/color.zig` 的 `RGB.parse`）。
 - 主题按这个顺序找：
-  1. 用户的主题文件：转成 Kelp 主题文件，文件名就是主题名。和 Kelp 自带主题重名时加 `Ghostty`（比如 `nord-ghostty.toml`），理由和 Otty 一样；
-  2. Kelp 有同名自带主题：直接引用，算"近似"（Ghostty 自带的同名主题颜色不一定一样）；
-  3. 都没有：不导入，报告里写明 Ghostty 自带的主题不导入。
+  1. 用户的主题文件，再是 Ghostty.app 自带的：转成 Kelp 主题文件，文件名就是主题名。和 Kelp 自带主题重名时加 `Ghostty`（比如 `nord-ghostty.toml`），理由和 Otty 一样。Ghostty 自带的同名主题也转（颜色照 Ghostty 显示的，用户要的是和 Ghostty 一样）；
+  2. 没装 Ghostty 时，Kelp 有同名自带主题：直接引用，算"近似"（Ghostty 自带的同名主题颜色不一定一样）；
+  3. 都没有：不导入。
 - Ghostty 主题文件 → Kelp 主题：`background`、`foreground`、`palette = 0–15` 是必填项，缺了就转不成；`cursor-color`、`cursor-text`、`selection-background`、`selection-foreground` 照搬；16 号以后的调色板、颜色以外的键（字体之类）不导入，列进报告。Ghostty 主题不写明暗，按背景亮度猜，算"近似"。
 - 主配置：
   - `font-family`（可重复，空值清空）：第一个 → `family`，其余 → `fallback`，和 Otty 一样原样写；

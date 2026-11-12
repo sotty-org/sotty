@@ -20,7 +20,10 @@ Usage:
       Convert Otty's settings (default ~/.config/otty/config.toml) or one .ottytheme file.
   kelp import ghostty [<path>] [--write]
       Convert Ghostty's settings (default: the config files Ghostty reads) and the themes
-      they use from ~/.config/ghostty/themes.
+      they use, from ~/.config/ghostty/themes or Ghostty.app, or one Ghostty theme file.
+  kelp import ghostty --themes [<folder>] [--write]
+      Convert every theme Ghostty has (its own and ~/.config/ghostty/themes), or every
+      theme in <folder>, so you can pick them in Kelp.
   kelp import itermcolors <path> [--write]
       Convert an iTerm2 color preset (.itermcolors) to a Kelp theme.
   Without --write, prints the result and writes nothing.
@@ -73,10 +76,12 @@ fn run_inner(
         [format, rest @ ..] => (*format, rest),
     };
     let mut write_files = false;
+    let mut all_themes = false;
     let mut path: Option<PathBuf> = None;
     for &arg in rest {
         match arg {
             "--write" => write_files = true,
+            "--themes" if format == "ghostty" => all_themes = true,
             _ if arg.starts_with('-') => {
                 return Err(Failure::Usage(format!("unknown option {}", clean(arg, 40))));
             }
@@ -87,6 +92,9 @@ fn run_inner(
     let mut read_from: Vec<String> = Vec::new();
     let import = match format {
         "otty" => load::otty(path, env).map_err(Failure::Io)?,
+        "ghostty" if all_themes => {
+            load::ghostty_themes(path, env, &mut read_from).map_err(Failure::Io)?
+        }
         "ghostty" => load::ghostty(path, env, &mut read_from).map_err(Failure::Io)?,
         "itermcolors" => {
             let path = path
@@ -118,6 +126,9 @@ fn run_inner(
         Ok(0)
     }
 }
+
+/// 主题多于这么多个（`--themes`）时，不一个一个列出来。
+const LISTED: usize = 2;
 
 /// 只导入主题时，怎么在配置里用：一个主题写名字，两个（浅色、深色）写成跟随系统。
 fn use_with(stems: &[String]) -> Option<String> {
@@ -153,6 +164,23 @@ fn preview(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write
                 let _ = writeln!(err, "Config to write: {}", shown(&config));
             }
         }
+        None if import.themes.len() > LISTED => {
+            for (t, stem) in import.themes.iter().zip(&stems) {
+                if stem != &t.stem {
+                    let _ = writeln!(
+                        err,
+                        "{}.toml already exists with other content, so the theme would be saved as {stem}.toml",
+                        t.stem
+                    );
+                }
+            }
+            let _ = writeln!(
+                err,
+                "Themes to write: {} in {}",
+                stems.len(),
+                shown(&dir.join("themes"))
+            );
+        }
         None => {
             // 只导入主题：stdout 是主题文件本身。
             for (t, stem) in import.themes.iter().zip(&stems) {
@@ -174,7 +202,23 @@ fn preview(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write
 fn write_out(import: &Import, dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let w = write::write(import, dir);
     let _ = writeln!(err);
-    for placed in w.themes.iter().chain(&w.config) {
+    let listed: &[Placed] = if w.themes.len() > LISTED {
+        let wrote = w
+            .themes
+            .iter()
+            .filter(|p| matches!(p, Placed::Wrote(_)))
+            .count();
+        let _ = writeln!(
+            out,
+            "Wrote {wrote} themes in {} ({} already there with the same content)",
+            shown(&dir.join("themes")),
+            w.themes.len() - wrote
+        );
+        &[]
+    } else {
+        &w.themes
+    };
+    for placed in listed.iter().chain(&w.config) {
         let line = match placed {
             Placed::Wrote(p) => format!("Wrote {}", shown(p)),
             Placed::Reused(p) => format!("Already there with the same content: {}", shown(p)),

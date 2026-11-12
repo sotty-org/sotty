@@ -21,13 +21,28 @@ pub(crate) const GHOSTTY_APP_SUPPORT: &str = "Library/Application Support/com.mi
 pub struct Env {
     pub home: Option<OsString>,
     pub xdg_config_home: Option<OsString>,
+    /// Ghostty 的资源目录，自带主题在它的 `themes/` 里。没装 Ghostty 时为 None。
+    pub ghostty_resources: Option<PathBuf>,
 }
 
 impl Env {
     pub fn current() -> Env {
+        let home = std::env::var_os("HOME");
+        // 在 Ghostty 里运行时它设了 GHOSTTY_RESOURCES_DIR；否则找装好的 Ghostty.app。
+        let ghostty_resources = std::env::var_os("GHOSTTY_RESOURCES_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(
+                [Some(Path::new("/")), home.as_deref().map(Path::new)]
+                    .into_iter()
+                    .flatten()
+                    .map(|root| root.join("Applications/Ghostty.app/Contents/Resources/ghostty")),
+            )
+            .find(|dir| dir.join("themes").is_dir());
         Env {
-            home: std::env::var_os("HOME"),
+            home,
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            ghostty_resources,
         }
     }
 }
@@ -106,8 +121,17 @@ pub(crate) fn ghostty_defaults(env: &Env) -> Vec<PathBuf> {
     candidates
 }
 
-/// `kelp import ghostty [PATH]`。没给 PATH 时读 Ghostty 自己会读的默认文件，一个都没有时报错。
-/// 读过的文件记进 `read_from`。
+/// Ghostty 找主题的目录，按它找的顺序：用户的 `themes/`，再是 Ghostty.app 自带的。
+fn ghostty_theme_dirs(env: &Env) -> Vec<PathBuf> {
+    ghostty_dir(env)
+        .into_iter()
+        .chain(env.ghostty_resources.clone())
+        .map(|d| d.join("themes"))
+        .collect()
+}
+
+/// `kelp import ghostty [PATH]`。没给 PATH 时读 Ghostty 自己会读的默认文件，一个都没有时报错；
+/// PATH 是主题文件时只导入这个主题。读过的文件记进 `read_from`。
 pub(crate) fn ghostty(
     path: Option<PathBuf>,
     env: &Env,
@@ -115,15 +139,20 @@ pub(crate) fn ghostty(
 ) -> Result<Import, String> {
     let home = env.home.as_ref().map(PathBuf::from);
     let home = home.as_deref();
-    let dir = ghostty_dir(env);
     let roots = match path {
         Some(p) => {
             let text = read(&p)?;
-            vec![GhosttyFile {
+            let file = GhosttyFile {
                 label: label(&p, home),
                 path: p,
                 text,
-            }]
+            };
+            if ghostty::is_theme(&file.text) {
+                read_from.push(clean_middle(&file.label, 200));
+                let label = file_name(&file.path);
+                return Ok(ghostty::convert_themes(&[GhosttyFile { label, ..file }]));
+            }
+            vec![file]
         }
         None => {
             let candidates = ghostty_defaults(env);
@@ -151,28 +180,85 @@ pub(crate) fn ghostty(
         });
     read_from.extend(files.iter().map(|f| clean_middle(&f.label, 200)));
 
-    let themes_dir = dir.map(|d| d.join("themes"));
+    let theme_dirs = ghostty_theme_dirs(env);
     let mut find_theme = |name: &str| {
-        let path = match (name.strip_prefix("~/"), home) {
-            (Some(tail), Some(home)) => home.join(tail),
-            _ if Path::new(name).is_absolute() => PathBuf::from(name),
-            _ => match &themes_dir {
-                Some(d) => d.join(name),
-                None => return Lookup::NotFound,
-            },
+        let paths = match (name.strip_prefix("~/"), home) {
+            (Some(tail), Some(home)) => vec![home.join(tail)],
+            _ if Path::new(name).is_absolute() => vec![PathBuf::from(name)],
+            _ => theme_dirs.iter().map(|d| d.join(name)).collect(),
         };
-        match lookup(&path, home) {
-            Lookup::Found(mut f) => {
-                f.label = file_name(&f.path);
-                Lookup::Found(f)
+        for path in paths {
+            match lookup(&path, home) {
+                Lookup::Found(mut f) => {
+                    f.label = file_name(&f.path);
+                    return Lookup::Found(f);
+                }
+                Lookup::NotFound => {}
+                failed => return failed,
             }
-            other => other,
         }
+        Lookup::NotFound
     };
     let mut import = ghostty::convert(&files, &mut find_theme);
     let mut report = include_report;
     report.extend(import.report);
     import.report = report;
+    Ok(import)
+}
+
+/// `kelp import ghostty --themes [DIR]`：DIR 里的每个主题，没给时是 Ghostty 能用的全部主题
+/// （用户的和自带的，同名时用户的优先，和 Ghostty 一样）。
+pub(crate) fn ghostty_themes(
+    path: Option<PathBuf>,
+    env: &Env,
+    read_from: &mut Vec<String>,
+) -> Result<Import, String> {
+    let home = env.home.as_ref().map(PathBuf::from);
+    let home = home.as_deref();
+    let dirs = match path {
+        Some(p) => vec![p],
+        None => ghostty_theme_dirs(env),
+    };
+    let mut files: Vec<GhosttyFile> = Vec::new();
+    let mut unreadable = Vec::new();
+    for dir in &dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| !file_name(p).starts_with('.') && p.is_file())
+            .collect();
+        paths.sort();
+        let before = files.len();
+        for p in paths {
+            let name = file_name(&p);
+            if files.iter().any(|f| f.label == name) {
+                continue;
+            }
+            match read(&p) {
+                Ok(text) => files.push(GhosttyFile {
+                    path: p,
+                    label: name,
+                    text,
+                }),
+                Err(why) => unreadable.push((name, why)),
+            }
+        }
+        read_from.push(format!(
+            "{} ({} themes)",
+            clean_middle(&label(dir, home), 200),
+            files.len() - before
+        ));
+    }
+    if files.is_empty() && unreadable.is_empty() {
+        let looked: Vec<String> = dirs.iter().map(|d| label(d, home)).collect();
+        return Err(format!("no Ghostty themes found in {}", looked.join(", ")));
+    }
+    let mut import = ghostty::convert_themes(&files);
+    for (name, why) in unreadable {
+        import.report.skipped(name, &why);
+    }
     Ok(import)
 }
 

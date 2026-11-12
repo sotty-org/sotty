@@ -264,6 +264,7 @@ mod tests {
         let env = kelp_import::cli::Env {
             home: Some(xdg.path().join("home").into_os_string()),
             xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
+            ghostty_resources: None,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = kelp_import::cli::run(&["ghostty", "--write"], &env, &mut out, &mut err);
@@ -301,6 +302,7 @@ mod tests {
         let env = kelp_import::cli::Env {
             home: None,
             xdg_config_home: Some(xdg.path().as_os_str().to_owned()),
+            ghostty_resources: None,
         };
         for file in ["Harbor Dusk", "Tidepool", "Sample Dawn"] {
             let path = fixtures.join(format!("{file}.itermcolors"));

@@ -370,6 +370,7 @@ mod tests {
             Env {
                 home: Some(dir.path().into()),
                 xdg_config_home: None,
+                ghostty_resources: None,
             },
             Some(path),
         );
