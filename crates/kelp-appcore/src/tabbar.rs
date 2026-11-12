@@ -58,8 +58,8 @@ const DOT: f32 = 6.0;
 /// tab 右边那一格（状态图标和 × 共用，[`TabRects::slot`]），也是 × 悬停时方框的大小。
 const SLOT: f32 = 16.0;
 const GAP: f32 = 6.0;
-/// tab 标题的字号（系统 UI 字体）。就地改名的输入框用同样的字号。
-pub const TITLE_PT: f32 = 12.0;
+/// tab 标题的字号（系统 UI 字体），和 macOS 侧栏默认的一样。就地改名的输入框用同样的字号。
+pub const TITLE_PT: f32 = 13.0;
 /// 竖排时一行的高度。
 pub const ROW_HEIGHT: f32 = 30.0;
 /// 侧栏分组时组标题那一行的高度（`docs/design/sidebar-groups.md`）。
@@ -69,7 +69,7 @@ pub const SECTION_HEIGHT: f32 = BUTTON_H + 4.0;
 /// 节标题的文字。
 pub const SECTION_TITLE: &str = "Tabs";
 /// 组标题的字号，比 tab 标题小一号。
-const HEADER_PT: f32 = 11.0;
+const HEADER_PT: f32 = 12.0;
 /// 组标题里折叠箭头、手、标题之间的距离。
 const HEADER_GAP: f32 = 4.0;
 /// 分组的侧栏里 tab 的标题往里缩的长度：组标题里折叠箭头那一格加间距，标题对齐箭头后面的第一样

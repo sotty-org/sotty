@@ -31,6 +31,9 @@ not come back.
 - 2026-11-12. Check mark on an agent tab after its Done was seen: "那个勾，有什么意义吗". Recommended
   removing it (no action left for him, same as an idle shell): "去掉吧". The status still drives
   the tooltip and VoiceOver.
+- 2026-11-12. Sidebar text at 12 pt titles and 11 pt group headers: "感觉字体有点小". Shown 12/11,
+  13/12 (recommended, the macOS sidebar default) and 14/12: "13 pt 吧". The top tab bar uses the
+  same sizes.
 
 ## App icon
 
