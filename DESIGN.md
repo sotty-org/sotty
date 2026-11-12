@@ -29,3 +29,34 @@ not come back.
   chevron on lime, a frosted glass screen with a cursor, ink output lines on paper): "都不好看",
   all rejected. Next step: he picks the icons he finds beautiful from a reference board of real
   terminal and developer-tool icons, and the next round starts from those.
+- 2026-11-12. Reference board of 18 real icons (Ghostty, iTerm2, Warp, Tabby, Termius, Terminal,
+  Otty, Zed, Cursor, Raycast, Linear, Arc, OrbStack, Tailscale, Obsidian, Notion, Figma,
+  1Password): "你参考的这些都还不错", no single pick. What they share and rounds 1–2 lacked: real
+  material and lighting, mostly a dark ground, one terminal idea made into an object. Round 3 takes
+  that.
+- 2026-11-12. Round 3, five rendered objects on near-black (glass cursor, engraved sphere, gem
+  chevron, metal screen, white slabs): "你从视觉上，你和大家都不一样", confirmed as "不协调，太突兀"
+  next to his other icons (too dark, too heavy, a rendered look). Round 4 follows Apple's own
+  system icons instead: soft gradient ground, a white or light shape, gentle depth, no glow.
+- 2026-11-12. Round 4, four Apple-system-style icons (white cursor on green, white `>_` on teal,
+  dark screen with a green cursor on light gray, white cursor and underscore on graphite): they
+  sat well among his icons, but "还是感觉不够好". Four rounds, 17 generated icons, none accepted:
+  more generated directions are not converging. Asked to choose a different method, he said
+  "你加油，多做一些，好好思考".
+- 2026-11-12. Round 5, eight variants, three shown (a friendly face made of cursors on lavender,
+  a glossy `>│` on violet, a Lovelace-gradient cursor on dark): "还是感觉不行". Method changed to
+  wide concept sheets (27 small concepts) to find any anchor he responds to before polishing.
+- 2026-11-12. The 27 concepts (seashells, paper boat, lantern, robot, hermit crab, dot grids,
+  nested panes, spirals, glass, sunrise and aurora windows, ceramic, clay, neon, metal, night sky):
+  "不好", none singled out. Six rounds, 44 Codex-generated images, all rejected. Every one shared
+  the image model's look (glossy clay-like renders, generic gradients), which is the one constant
+  across rounds; next, look at icons drawn by human designers instead of generating more.
+- 2026-11-12. Board of 36 designer-made terminal icons from macosicons.com (sources in
+  `~/Pictures/Kelp App Icon/16-sources.tsv`): picked 27 (a lone dusty-pink `›` on dark slate),
+  28 (a heavy black `>_` on white) and 29 (white `>_` in a dark disc on white): "27 28 29 试试".
+  His first positive pick: flat, typographic, one glyph, no rendered material. Round 7 draws
+  eight variants of these in code (`Round 7 Source/glyph.swift`), using Lovelace's pink as the
+  one accent.
+- 2026-11-12. Of the eight, picked the white `>_` in a dark slate disc (#262934) on a light tile,
+  no pink: "试试". Now the app icon on branch `max/app-icon`, drawn by
+  `cargo run -p kelp-render --example make_icon -- assets/icon`.
