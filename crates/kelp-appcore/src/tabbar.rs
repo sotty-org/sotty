@@ -53,6 +53,8 @@ const TAB_INSET_Y: f32 = 4.0;
 const PAD_X: f32 = 10.0;
 /// 状态图标的大小，画在右边那一格的中间。
 const ICON: f32 = 12.0;
+/// 状态圆点的直径，画在图标格子中间：实心的一块填满整格会比线条画的转圈、勾重得多。
+const DOT: f32 = 6.0;
 /// tab 右边那一格（状态图标和 × 共用，[`TabRects::slot`]），也是 × 悬停时方框的大小。
 const SLOT: f32 = 16.0;
 const GAP: f32 = 6.0;
@@ -73,7 +75,7 @@ const HEADER_GAP: f32 = 4.0;
 /// 分组的侧栏里 tab 的标题往里缩的长度：组标题里折叠箭头那一格加间距，标题对齐箭头后面的第一样
 /// 东西（文件夹图标、手或组名）。
 const GROUP_INDENT: f32 = ICON + HEADER_GAP;
-/// 组标题的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
+/// 组标签（tab 在上方）的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
 const COUNT_INSET: f32 = 2.0;
 /// tab 在上方时的组标签（[`label_width`]）：宽度按内容算，夹在这两个值之间，组名放不下时截断。
 const LABEL_MAX: f32 = 160.0;
@@ -1752,10 +1754,11 @@ fn draw_tab(
 
 /// 状态图标：tab 右边那一格，收起的组标题也用。
 fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors) {
+    let dot = centered(icon, DOT, DOT);
     match status {
         TabStatus::Working => ui.animated().icon(icon, Icon::Spinner, colors.text_dim),
-        TabStatus::Blocked(_) => ui.icon(icon, Icon::Dot, colors.status_blocked),
-        TabStatus::Done => ui.icon(icon, Icon::Dot, colors.status_done),
+        TabStatus::Blocked(_) => ui.icon(dot, Icon::Dot, colors.status_blocked),
+        TabStatus::Done => ui.icon(dot, Icon::Dot, colors.status_done),
         TabStatus::DoneSeen => ui.icon(icon, Icon::Check, colors.text_dim),
         TabStatus::Error => ui.icon(icon, Icon::Warning, colors.status_error),
         // 比转圈、淡勾醒目，又没有 Blocked 急：不带颜色、但不淡（term-notify.md §11.6）。
@@ -1791,7 +1794,7 @@ fn draw_section(ui: &mut UiList, layout: &Layout, colors: &UiColors) {
 }
 
 /// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
-/// 文件夹组接着画一个文件夹，Needs Attention 接着画一只举起的手，然后是标题；个数靠右。收起时右边那一格画组里最急的状态，
+/// 文件夹组接着画一个文件夹，Needs Attention 接着画一只举起的手，然后是标题。收起时右边那一格画组里最急的状态，
 /// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在收起的组上时也有。
 fn draw_header(
     ui: &mut UiList,
@@ -1837,15 +1840,7 @@ fn draw_header(
 
     let style = |weight| header_style(weight, colors.text_dim);
     let baseline = text_baseline(r, HEADER_PT);
-    let count = header.count.to_string();
-    let count_style = style(Weight::Regular);
-    let whole = TextLayout {
-        max_width: None,
-        overflow: Overflow::Clip,
-    };
-    let count_x = rects.slot.x - COUNT_INSET - ui.measure(&count, &count_style, whole).width;
-    ui.text([count_x, baseline], &count, &count_style, whole);
-    let title = Rect::new(x, r.y, (count_x - GAP - x).max(0.0), r.h);
+    let title = Rect::new(x, r.y, (rects.slot.x - GAP - x).max(0.0), r.h);
     ui.push_clip(title);
     ui.text(
         [title.x, baseline],
@@ -1860,7 +1855,7 @@ fn draw_header(
     ui.pop_clip();
 }
 
-/// 组标题和组标签的字：和侧栏组标题同一种，组名半粗，个数常规。
+/// 组标题和组标签的字：组名半粗，组标签上的个数常规。
 fn header_style(weight: Weight, color: Rgba) -> TextStyle {
     TextStyle {
         font: UiFont::System,
@@ -4097,7 +4092,7 @@ mod tests {
     }
 
     /// 离屏画分组的侧栏，看组标题：折叠箭头分展开和收起，Needs Attention 多一只手、标题往后挪，
-    /// 个数靠右对齐，收起的组画最急的状态，悬停有底色，长标题截在个数前面。
+    /// 不画个数，收起的组画最急的状态，悬停有底色，长标题截在右边那一格前面。
     #[test]
     fn group_headers_render_offscreen() {
         crate::test_util::with_deadline(
@@ -4304,18 +4299,13 @@ mod tests {
         );
         assert!(inked(l.group) > 10, "no group button");
 
-        // 个数靠右：一位数和两位数的右边对齐，墨迹离右边那一格 1.5–4 pt（不贴着状态图标）。
-        let count_end = |g: usize| {
+        // 不画个数：短组名后面到右边那一格之间空着，一位数、两位数都一样。
+        for g in [0, 1, 3] {
             let s = row(g).slot;
-            let under = if g == 2 { colors.tab_hover_bg } else { bg };
-            right_ink(Rect::new(s.x - 30.0, s.y, 30.0, s.h), under).unwrap()
-        };
-        for g in 0..4 {
-            let end = count_end(g);
-            let room = row(g).slot.x - end;
-            assert!(
-                (1.5..=4.0).contains(&room),
-                "group {g}: count ends at {end}"
+            assert_eq!(
+                inked(Rect::new(s.x - 30.0, s.y, 30.0, s.h)),
+                0,
+                "group {g}: a count is drawn"
             );
         }
 
@@ -4344,32 +4334,15 @@ mod tests {
         let (x, y) = below_text(3);
         assert_eq!(at(x, y), bg);
 
-        // 长标题截在个数前面，中间留着 GAP 那条缝。
+        // 长标题截在右边那一格前面，中间留着 GAP 那条缝。
         let s = row(2).slot;
-        let count_w = renderer
-            .text_measurer()
-            .measure(
-                "3",
-                &TextStyle {
-                    font: UiFont::System,
-                    size_pt: HEADER_PT,
-                    weight: Weight::Regular,
-                    color: colors.text_dim,
-                },
-                TextLayout {
-                    max_width: None,
-                    overflow: Overflow::Clip,
-                },
-            )
-            .width;
-        let count_x = s.x - COUNT_INSET - count_w;
-        let gap = Rect::new(count_x - GAP, s.y, GAP, s.h);
         let hover_bg = colors.tab_hover_bg;
+        let gap = Rect::new(s.x - GAP, s.y, GAP, s.h);
         let ink_on_hover = pixels(gap).iter().filter(|(_, c)| *c != hover_bg).count();
-        assert_eq!(ink_on_hover, 0, "the title runs into the count");
-        let end = Rect::new(count_x - GAP - 12.0, s.y, 12.0, s.h);
+        assert_eq!(ink_on_hover, 0, "the title runs into the slot");
+        let end = Rect::new(s.x - GAP - 12.0, s.y, 12.0, s.h);
         let title_ink = pixels(end).iter().filter(|(_, c)| *c != hover_bg).count();
-        assert!(title_ink > 10, "the title stops short of the count");
+        assert!(title_ink > 10, "the title stops short of the slot");
     }
 
     /// 落脚点的虚线框用 text_dim：每个自带主题在聚焦和失焦的 chrome 底色上都要看得清。
