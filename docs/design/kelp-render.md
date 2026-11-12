@@ -182,7 +182,7 @@ pub struct CellMetrics {
   - ASCII 和单码点：`CTFontGetGlyphsForCharacters` + `CTFontDrawGlyphs`。
   - 多码点 cluster：建 `CTLine` 再用 `CTLineDraw`，由 CoreText 负责 shaping。
 - 位图尺寸：`CTFontGetBoundingRectsForGlyphs`（或 `CTLineGetImageBounds`）四周各加 1 px 余量，避免抗锯齿边缘被截掉。
-- font smoothing（stem darkening）：在 alpha-only 上下文里**生效**（实验 B）。做成配置项 `font_thicken`，默认关，与原型观感可比；打开后笔画明显变粗，接近 Terminal.app 开启"平滑字体"时的效果。
+- font smoothing（stem darkening）：在 alpha-only 上下文里**生效**（实验 B）。做成配置项 `[font] thicken`，默认关，与原型观感可比；打开后笔画明显变粗，接近 Terminal.app 开启"平滑字体"时的效果。
 - 线程：CTFont 在 worker 之间**共享同一个对象**，用一个 `unsafe impl Send + Sync` 的 newtype 包起来，依据见实验 C。`CTLine` 是 layout 对象，只在单个线程内创建和使用。CGContext 每个线程各一个，重复使用。
 
 ### 3.6 小实验结论（2026-10-20，M5，macOS 27，release 构建）

@@ -491,7 +491,7 @@ pub unsafe fn inline_text_field(ns_view, rect: Rect, font: InlineFieldFont, init
    - 把 `sleep` 停掉，再从 Dock 退出：不问，直接退出。
    - 可选：开着 `sleep 600` 注销或关机，Kelp 先问。点 Cancel，系统提示 Kelp 中断了注销；点 Quit，注销接着进行。
 12. `kelp import otty`（§9.3）：自动测试只用自己编的 fixture，用户真实的 Otty 配置要手动试一次。
-   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（全名原样保留，例如 `Maple Mono NF CN Medium`）、字号、`cell_height = 1.15`、颜色都在；`font-thicken`、`sidebar-width`、`open-with-app` 等列在 Not Imported 里；最后一行说没有写任何文件。
+   - `cargo run -q -p kelp-cli -- import otty`：读 `~/.config/otty/config.toml`，什么也不写。看 stdout 的配置片段和 stderr 的报告：主题、字体（全名原样保留，例如 `Maple Mono NF CN Medium`）、字号、`cell_height = 1.15`、`thicken`、颜色都在；`sidebar-width`、`open-with-app` 等列在 Not Imported 里；最后一行说没有写任何文件。
    - 写到临时目录试一次，不碰真实的 `~/.config/kelp`：`XDG_CONFIG_HOME=$(mktemp -d) cargo run -q -p kelp-cli -- import otty --write`，看写出的 `kelp/config.toml` 和 `kelp/themes/*.toml`。再跑一次，应该都是 "Already there"。
    - 想用的话，再把 `XDG_CONFIG_HOME` 指到那个临时目录启动 Kelp，看主题、字体、行高是否符合预期：字体应该是 Medium 字重，不是 Menlo，也没有字体问题提示。
 13. `kelp import ghostty`（§9.3）：装了 Ghostty 的话手动试一次，自动测试只用 fixture。
@@ -780,6 +780,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
+| `[font] thicken` | 布尔，笔画加粗（CoreText 的 font smoothing，同 Ghostty 的 `font-thicken`）；设置窗口里没有开关 | false | 换成默认值 |
 
 - **光标形状谁说了算**（kelp-f6 2026-10-22 定，以后可以改）：程序发了 `\e[1 q` 或 `\e[2 q`（方块）以后，这个 pane 就以程序为准，`[cursor] style` 改了也不跟着变，直到程序发 `\e[0 q`、DECSTR 或 RIS。这和 xterm 一致：1 和 2 是程序明确要的方块，不当成复位。【事实】xterm-256color 的 terminfo 里 `Se=\E[2 q`，按 Se 复位光标的程序退出时会把 pane 留在"程序设过方块"的状态；本机没有 nvim、tmux，它们退出时发什么【待验证】。用户在 vimrc 或 zsh 里用 `\e[2 q` 恢复方块也会这样，建议改成 `\e[0 q`。用 Kelp 自己的 terminfo（Se 写成 `\E[0 q`）要解决 ssh 到远程时没有这份 terminfo 的问题，记进 backlog。
 - `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 kelp-31 实现，单位已告知他。
@@ -817,7 +818,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   |---|---|
   | `font` 的 family、fallback | `renderer.set_font(FontConfig)`（已接上），成功后重建 `tab_ui`、`status_ui` 两个 UiList（按建的时候的字体度量排版，不重建的话下一帧还会按旧字体的尺寸画一次），用 `grid_size_for(chrome.grid)` 重算网格。失败时渲染器保持原样，报 "font: …; keeping the previous font"，并把配置里这两项改回渲染器在用的，下次重载会再试。新字体装不上时照启动时的规则报问题 |
   | `font.size` | 和 Cmd+=/- 一样走 `set_font_size`，每轮事件最多生效一次 |
-  | `cell_height` | 和字体族一起走 `renderer.set_font`（只改行高时也是），重算网格；换不上时改回渲染器在用的值 |
+  | `cell_height`、`thicken` | 和字体族一起走 `renderer.set_font`（只改这两项时也是），重算网格；换不上时改回渲染器在用的值 |
   | 主题（选择、覆盖项、主题文件的内容） | **每次重载都重新选**，和当前的 `Theme` 不同时调 `apply_theme`（§8.4），相同时什么也不做 |
   | `minimum_contrast`、`bold_is_bright` | `renderer.set_minimum_contrast`、`set_bold_is_bright`，重画一帧 |
   | `[cursor] blink`、`style` | `Changes::cursor` 为真（整个 `[cursor]` 节比较）。`blink`：`Blink::set_enabled`。`style`：对每个 tab 的每个 pane 调 `set_default_cursor_shape`，程序用 DECSCUSR 设过形状的由内核保留；新 pane 在内核建好、子进程起来之前就设（`Session::new_core`） |
@@ -875,9 +876,9 @@ kelp import itermcolors PATH [--write]
   - `text_dim`：`[tab]` 的 foreground；`border`：`[divider]` 的 color；
   - 颜色写法：`#rgb`、`#rrggbb`、`#rrggbbaa`、`rgb()`、`rgba()` 都认（`[ui]` 接受带 alpha 的颜色）；`none`、`transparent` 当作没写。
 - `font-family`：第一个原样写进 `family`，包括带字重的全名，后面的进 `fallback`。【观察】本机配置写的是 `Maple Mono NF CN Medium`。【实测】CoreText 按这样的全名找到的就是那个字重，Bold 也一样（f4a23cee，记录在 kelp-render.md），所以不再拆字重。
-- `font-size` → `[font] size`；`adjust-cell-height = "15%"` → `cell_height = 1.15`，px 写法和超出 0.8–2.0 的不导入。
+- `font-size` → `[font] size`；`adjust-cell-height = "15%"` → `cell_height = 1.15`，px 写法和超出 0.8–2.0 的不导入。`font-thicken` → `thicken`（Ghostty 同样）。
 - `foreground`、`background`、`cursor`、`cursor-text`、`selection-background`、`selection-foreground`、`palette-N` → `[colors.terminal]`（对浅色、深色主题都生效，报告里写明）。
-- 其他键（`font-thicken`、`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
+- 其他键（`sidebar-width`：Otty 的侧栏是会话列表，和竖排 tab 的宽度不是一回事；`details-panel-width`、`open-with-app`、快捷键……）都不导入，列进报告。
 
 **Ghostty 的映射**（kelp-f1 2026-10-20：只导入用户自己的配置和主题文件，Ghostty 自带的主题库不打包、不抄、不读；两个默认路径都支持）
 - 【事实】读法照 Ghostty 源码（MIT，`experiments/.tools/ghostty`，2026-10-18 的 765ea37）的行为，只参照行为，没有拷贝代码：

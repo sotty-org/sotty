@@ -30,7 +30,6 @@ const TERMINAL_KEYS: &[(&str, &str)] = &[
 
 /// 认识但不导入的键，各给一句原因。
 const KNOWN_SKIPPED: &[(&str, &str)] = &[
-    ("font-thicken", "Kelp has no font thickening setting"),
     (
         "sidebar-width",
         "Otty's sidebar lists sessions; Kelp's sidebar width only applies to tabs on the side",
@@ -130,6 +129,7 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
             "adjust-cell-height" => {
                 common::cell_height(&mut settings, &mut report, src, &l.value);
             }
+            "font-thicken" => common::thicken(&mut settings, &mut report, src, &l.value),
             "palette" => {
                 // Ghostty 的写法：palette = N=#rrggbb
                 let parsed = l

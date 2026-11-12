@@ -336,7 +336,7 @@ impl Session {
         if changes.font_size {
             self.set_font_size(self.config.font.size);
         }
-        if changes.font_face || changes.cell_height {
+        if changes.font_face || changes.cell_height || changes.thicken {
             font = self.apply_font_face(changes.font_face);
         }
         if changes.text {
@@ -400,6 +400,7 @@ impl Session {
                 family: self.config.font.family.clone(),
                 fallback: self.config.font.fallback.clone(),
                 cell_height: self.config.font.cell_height,
+                thicken: self.config.font.thicken,
                 size_pt: self.font_size,
                 ..w.renderer.font_config().clone()
             };
@@ -408,6 +409,7 @@ impl Session {
                 self.config.font.family = current.family.clone();
                 self.config.font.fallback = current.fallback.clone();
                 self.config.font.cell_height = current.cell_height;
+                self.config.font.thicken = current.thicken;
                 return FontOutcome {
                     problems: vec![format!("font: {err:#}; keeping the previous font")],
                     missing: Vec::new(),
