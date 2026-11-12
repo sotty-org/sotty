@@ -1086,13 +1086,7 @@ impl SettingsPage {
             .find(|c| c.id == picker.id)
             .map(|c| c.rect)
             .unwrap_or(Rect::new(vp.x + 24.0, BODY_TOP + 24.0, 180.0, 28.0));
-        let query = self.filter.to_lowercase();
-        let choices: Vec<_> = picker
-            .choices
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.label.to_lowercase().contains(&query))
-            .collect();
+        let choices: Vec<_> = picker.matches(&self.filter).collect();
         let filter = picker.choices.len() > MENU_FILTER_MIN;
         let filter_h = if filter { MENU_FILTER } else { 0.0 };
         // 高度按完整列表算：过滤时菜单不跟着收缩，输入框和宿主文本编辑区不会跳动。
@@ -1141,7 +1135,10 @@ impl SettingsPage {
                 Region::Popup,
             );
         }
-        for (n, (i, choice)) in choices.iter().enumerate() {
+        // 只给看得见的行建控件：主题能有几百个，滚动一下不该把它们全部重建、再全部报给无障碍。
+        let first = self.picker_scroll.floor() as usize;
+        let shown = (list.h / MENU_ROW).ceil() as usize + 1;
+        for (n, (i, choice)) in choices.iter().enumerate().skip(first).take(shown) {
             self.control(
                 format!("picker/option/{i}"),
                 &choice.label,

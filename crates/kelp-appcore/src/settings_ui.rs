@@ -157,6 +157,16 @@ struct Picker {
     current: Value,
     choices: Vec<Choice>,
 }
+impl Picker {
+    /// 过滤后还列出的选项，带着各自在 `choices` 里的下标。
+    fn matches(&self, filter: &str) -> impl Iterator<Item = (usize, &Choice)> {
+        let query = filter.to_lowercase();
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(move |(_, c)| c.label.to_lowercase().contains(&query))
+    }
+}
 #[derive(Clone, Debug)]
 enum Action {
     Event(Value),
@@ -645,6 +655,8 @@ impl SettingsPage {
                 self.picker_scroll = 0.0;
                 self.draft = None;
                 self.relayout();
+                // 当前值排在后面时先滚到它：不可见的行没有控件，Enter 会落空。
+                self.reveal_picker_focus();
                 None
             }
             Action::Edit(id, value) => {
@@ -701,13 +713,7 @@ impl SettingsPage {
         let Some(picker) = self.picker.clone() else {
             return;
         };
-        let query = self.filter.to_lowercase();
-        let position = picker
-            .choices
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.label.to_lowercase().contains(&query))
-            .position(|(i, _)| i == index);
+        let position = picker.matches(&self.filter).position(|(i, _)| i == index);
         let Some(position) = position else {
             return;
         };
@@ -722,16 +728,19 @@ impl SettingsPage {
     }
     fn advance(&mut self, back: bool, options: bool) -> Option<Value> {
         self.keyboard = true;
-        let ids: Vec<_> = self
-            .controls
-            .iter()
-            .filter(|c| {
-                c.enabled
-                    && (!options || c.role == "option")
-                    && (self.picker.is_none() || c.region == Region::Popup)
-            })
-            .map(|c| c.id.clone())
-            .collect();
+        // 菜单只给可见的行建控件，上下键要走遍全部选项，所以从选项本身数。
+        let ids: Vec<_> = match &self.picker {
+            Some(picker) if options => picker
+                .matches(&self.filter)
+                .map(|(i, _)| format!("picker/option/{i}"))
+                .collect(),
+            _ => self
+                .controls
+                .iter()
+                .filter(|c| c.enabled && (self.picker.is_none() || c.region == Region::Popup))
+                .map(|c| c.id.clone())
+                .collect(),
+        };
         let index = ids.iter().position(|id| Some(id) == self.focus.as_ref());
         if ids.is_empty() {
             return None;
