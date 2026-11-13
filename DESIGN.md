@@ -54,6 +54,10 @@ not come back.
 - 2026-11-13. Default sidebar width 228 pt (was 220): "默认宽度也改成 228". Users who never set
   `sidebar_width` get their dragged width reset to 228 once, since the saved width only applies
   while the config width is unchanged. The settings window keeps its own 220 pt sidebar.
+- 2026-11-13. The foreground process name in the empty status slot (Otty shows "zsh" there) was
+  listed as a question; Max: "为什么你不能定". It is part of matching the sidebar, so it was built:
+  10 pt monospace in the faint color, right-aligned to the status column, sidebar only. Pane now
+  queries its foreground process on activity even when a program sets the title.
 
 ## App icon
 

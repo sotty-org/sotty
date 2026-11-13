@@ -169,6 +169,7 @@ impl Session {
                     status: shown.status,
                     exited: shown.exited,
                     bypass: shown.bypass,
+                    program: String::new(),
                 }
                 .tooltip(shown.detail.as_deref())
             })

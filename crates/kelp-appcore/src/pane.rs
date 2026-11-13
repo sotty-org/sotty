@@ -248,12 +248,15 @@ pub struct Pane {
     /// 上面两个都没有时的后备：前台程序的名字，或者 shell 所在目录的最后一段（已清理，可能
     /// 是空的）。要查进程，所以限频算（[`TITLE_INTERVAL`]），不是每次显示都算。
     fallback_title: String,
-    /// 上次算后备标题的时间。
+    /// 前台进程的名字（已清理，可能是空的）：在跑的程序，空闲时是 shell 自己。侧栏里右边那一格
+    /// 空着的 tab 在那里显示它。和后备标题一起限频算。
+    pub program: String,
+    /// 上次查前台进程（算后备标题、进程名）的时间。
     last_fallback: Option<std::time::Instant>,
-    /// 还欠一次后备标题：限频挡掉了，或者一阵活动之后要再确认一次。到点补上
+    /// 还欠一次查询：限频挡掉了，或者一阵活动之后要再确认一次。到点补上
     /// （[`Pane::agent_wake`]）。
     fallback_pending: bool,
-    /// `title` 每改一次加 1，tab 栏据此判断要不要重建。
+    /// `title` 或 `program` 每改一次加 1，tab 栏据此判断要不要重建。
     pub title_generation: u64,
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
     pub agent: kelp_agents::PaneAgent,
@@ -369,6 +372,7 @@ impl Pane {
             status_title: String::new(),
             custom_title: None,
             fallback_title: String::new(),
+            program: String::new(),
             last_fallback: None,
             fallback_pending: false,
             title_generation: 0,
@@ -887,7 +891,7 @@ impl Pane {
         let probe = (self.probe_pending && self.exited.is_none())
             .then(|| self.last_probe.map(|t| t + crate::probe::MIN_INTERVAL))
             .flatten();
-        let title = (self.fallback_pending && self.needs_fallback())
+        let title = (self.fallback_pending && self.exited.is_none())
             .then(|| self.last_fallback.map_or(now, |t| t + TITLE_INTERVAL));
         [self.agent.next_change(now), probe, title]
             .into_iter()
@@ -1023,14 +1027,15 @@ impl Pane {
         self.refresh_title();
     }
 
-    /// 有输出，或者前台可能换了（命令开始、结束）：需要的话重算后备标题。返回显示的标题有没有
-    /// 变（变了 `title_generation` 已经加 1，调用方更新窗口标题）。
+    /// 有输出，或者前台可能换了（命令开始、结束）：重新查前台进程，更新进程名和后备
+    /// 标题。返回 tab 上显示的（标题或进程名）有没有变（变了 `title_generation` 已经加 1，调用方
+    /// 更新窗口标题和 tab 栏）。
     ///
-    /// 只有自定义标题和程序标题都没有时才算。每 [`TITLE_INTERVAL`] 最多算一次，挡掉的记下来到点
+    /// 子进程退出以后前台不会再变，不再查。每 [`TITLE_INTERVAL`] 最多查一次，挡掉的记下来到点
     /// 补；算过以后也再欠一次，一个间隔后确认：输出常常比前台切换早（shell 先回显换行，再
     /// fork、exec），只算前沿会停在旧的结果上。一阵活动最多带来两次查询，空闲时不查。
     pub fn title_activity(&mut self, now: std::time::Instant) -> bool {
-        if !self.needs_fallback() {
+        if self.exited.is_some() {
             self.fallback_pending = false;
             return false;
         }
@@ -1038,48 +1043,48 @@ impl Pane {
         if !title_due(self.last_fallback, now) {
             return false;
         }
-        self.recompute_fallback(now)
+        self.query_foreground(now)
     }
 
-    /// 补算欠着的后备标题（[`Pane::agent_wake`] 报的时刻到了）。返回值同 [`Pane::title_activity`]。
+    /// 补查欠着的一次（[`Pane::agent_wake`] 报的时刻到了）。返回值同 [`Pane::title_activity`]。
     pub fn title_timer(&mut self, now: std::time::Instant) -> bool {
         if !self.fallback_pending || !title_due(self.last_fallback, now) {
             return false;
         }
         self.fallback_pending = false;
-        self.needs_fallback() && self.recompute_fallback(now)
+        self.exited.is_none() && self.query_foreground(now)
     }
 
-    /// 要不要后备标题：自定义标题、7501 标题和程序标题都没有。子进程退出以后前台不会再变，不再算。
-    fn needs_fallback(&self) -> bool {
-        self.custom_title.is_none()
-            && self.status_title.is_empty()
-            && self.auto_title.is_empty()
-            && self.exited.is_none()
-    }
-
-    fn recompute_fallback(&mut self, now: std::time::Instant) -> bool {
+    fn query_foreground(&mut self, now: std::time::Instant) -> bool {
         self.last_fallback = Some(now);
-        self.fallback_title = self.fallback_label();
-        self.refresh_title()
+        let pgid = self.foreground_pgid();
+        // 进程名、目录名都可能带控制字符或者 bidi 字符，和程序设的标题一样清理。
+        let program = pgid
+            .and_then(|g| u32::try_from(g).ok())
+            .and_then(program_name)
+            .map(|p| crate::tabbar::display_title(&p))
+            .unwrap_or_default();
+        // 有标题时也算：程序把标题清空时马上有后备标题可换，不先闪一下 Shell。
+        self.fallback_title = self.fallback_label(pgid, &program);
+        let program_changed = program != self.program;
+        self.program = program;
+        let retitled = self.refresh_title();
+        if program_changed && !retitled {
+            self.title_generation += 1;
+        }
+        program_changed || retitled
     }
 
-    /// 后备标题：前台不是 shell 时用前台程序的名字（第 4 级），是 shell 时用工作目录的最后
-    /// 一段（第 5 级，家目录是 `~`）。目录按 [`Pane::working_dir`] 的顺序取，前台已经知道是
-    /// shell，从本机的 OSC 7 开始，ssh 里远端报的 OSC 7 不用。都没有时是空的。
-    fn fallback_label(&self) -> String {
-        let pgid = self.foreground_pgid();
-        let label = if self.busy(pgid) {
-            pgid.and_then(|g| u32::try_from(g).ok())
-                .and_then(program_name)
-        } else {
-            let home = home();
-            working_dir_of(|| Foreground::Shell, || self.cwd(), || self.shell_cwd())
-                .map(|dir| dir_label(&dir, home.as_deref()))
-        };
-        // 进程名、目录名都可能带控制字符或者 bidi 字符，和程序设的标题一样清理。
-        label
-            .map(|l| crate::tabbar::display_title(&l))
+    /// 后备标题：前台（`pgid`）不是 shell 时用前台程序的名字 `program`（第 4 级），是 shell 时用
+    /// 工作目录的最后一段（第 5 级，家目录是 `~`）。目录按 [`Pane::working_dir`] 的顺序取，前台已经
+    /// 知道是 shell，从本机的 OSC 7 开始，ssh 里远端报的 OSC 7 不用。都没有时是空的。
+    fn fallback_label(&self, pgid: Option<i32>, program: &str) -> String {
+        if self.busy(pgid) {
+            return program.to_owned();
+        }
+        let home = home();
+        working_dir_of(|| Foreground::Shell, || self.cwd(), || self.shell_cwd())
+            .map(|dir| crate::tabbar::display_title(&dir_label(&dir, home.as_deref())))
             .unwrap_or_default()
     }
 
@@ -3411,13 +3416,19 @@ mod tests {
 
     /// 反复报"有活动"，每次把时间往前拨一个间隔（不用真等限频），直到标题变成 `want`。
     fn settle_title(pane: &mut Pane, want: &str) {
+        settle(pane, |p| p.title == want);
+    }
+
+    /// 同 [`settle_title`]，直到 `done`。
+    fn settle(pane: &mut Pane, done: impl Fn(&Pane) -> bool) {
         let mut now = std::time::Instant::now();
         let deadline = now + Duration::from_secs(10);
-        while pane.title != want {
+        while !done(pane) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "title stayed {:?}, wanted {want:?}",
-                pane.title
+                "title {:?}, program {:?}",
+                pane.title,
+                pane.program
             );
             now += TITLE_INTERVAL;
             pane.title_activity(now);
@@ -3425,29 +3436,28 @@ mod tests {
         }
     }
 
-    /// 第 2 级：7501 的标题，和程序标题一样，有了它就不去查进程；清掉后照常查。
+    /// 第 2 级：7501 的标题，和程序标题一样，有了它就显示它；清掉后换成后备标题。
     #[test]
     fn title_level_2_is_the_status_title() {
         let mut run = spawn("sleep 2");
         assert!(run.pane.set_status_title(Some("Fix the build")));
         assert_eq!(run.pane.title, "Fix the build");
-        let later = std::time::Instant::now() + TITLE_INTERVAL;
-        assert!(!run.pane.title_activity(later));
-        assert_eq!(run.pane.last_fallback, None, "queried processes needlessly");
+        run.pane
+            .title_activity(std::time::Instant::now() + TITLE_INTERVAL);
+        assert_eq!(run.pane.title, "Fix the build");
         run.pane.set_status_title(None);
         assert_ne!(run.pane.title, "Fix the build");
         assert_ne!(run.pane.title, DEFAULT_TITLE);
     }
 
-    /// 第 3 级：程序设的标题，有了它就不去查进程。
+    /// 第 3 级：程序设的标题，有了它就显示它。前台进程名照样查（侧栏显示它），不改标题。
     #[test]
     fn title_level_3_is_the_program_title() {
-        let mut run = spawn("sleep 2");
+        let mut run = spawn("set -m; sleep 30; true");
         run.pane.set_title("vim main.rs");
         assert_eq!(run.pane.title, "vim main.rs");
-        let later = std::time::Instant::now() + TITLE_INTERVAL;
-        assert!(!run.pane.title_activity(later));
-        assert_eq!(run.pane.last_fallback, None, "queried processes needlessly");
+        settle(&mut run.pane, |p| p.program == "sleep");
+        assert_eq!(run.pane.title, "vim main.rs");
         // 程序把标题清空：换成后备标题（这里是 shell 的目录）。
         run.pane.set_title("");
         assert_ne!(run.pane.title, "vim main.rs");
