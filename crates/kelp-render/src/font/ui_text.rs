@@ -15,8 +15,8 @@ use objc2_core_graphics::{
 };
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontOrientation, CTFontUIFontType, CTLine, CTLineTruncationType,
-    CTRun, kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontTraitsAttribute,
-    kCTFontWeightTrait,
+    CTRun, kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontOpticalSizeAttribute,
+    kCTFontTraitsAttribute, kCTFontWeightTrait,
 };
 
 use super::coretext::{DEFAULT_FAMILY, Face, FaceInner, MAX_FALLBACK, PixelBox, load_font};
@@ -85,7 +85,7 @@ struct State {
     mono_family: String,
     /// 和网格同一份回退列表，作为 cascade list 放在系统 cascade 前面
     fallback: Vec<String>,
-    base: HashMap<(UiFont, Weight, u32), Face>,
+    base: HashMap<(UiFont, Weight, u32, u32), Face>,
     faces: Faces,
 }
 
@@ -137,14 +137,17 @@ impl UiTextSystem {
         unsafe { font.copy_with_attributes(0.0, ptr::null(), Some(&desc)) }
     }
 
+    /// `size` 是排版用的字号（像素），`pt` 是它在屏幕上的字号：系统字体按 `pt` 选光学尺寸和字距。
+    /// 不指定的话 2x 屏上 11 pt 的字按 22 pt 排，字距是大字号的，每个字都偏窄。
     fn base_font(
         &self,
         st: &mut State,
         font: UiFont,
         weight: Weight,
         size: f32,
+        pt: f32,
     ) -> CFRetained<CTFont> {
-        let key = (font, weight, size.to_bits());
+        let key = (font, weight, size.to_bits(), pt.to_bits());
         if let Some(f) = st.base.get(&key) {
             return f.0.font.clone();
         }
@@ -152,6 +155,13 @@ impl UiTextSystem {
             UiFont::System => unsafe {
                 CTFont::new_ui_font_for_language(CTFontUIFontType::System, size as CGFloat, None)
             }
+            .map(|f| {
+                let opsz = CFNumber::new_cgfloat(pt as CGFloat);
+                let key: &CFString = unsafe { kCTFontOpticalSizeAttribute };
+                let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[opsz.as_ref()]);
+                let desc = unsafe { CTFontDescriptor::with_attributes(attrs.as_ref()) };
+                unsafe { f.copy_with_attributes(0.0, ptr::null(), Some(&desc)) }
+            })
             .unwrap_or_else(|| unsafe {
                 CTFont::with_name(
                     &CFString::from_str("Helvetica"),
@@ -179,8 +189,8 @@ impl UiTextSystem {
         font
     }
 
-    /// 排一行文字。`max_width` 超出时按 `ellipsis` 截断加 "…"，否则只标记 truncated、由调用方裁剪。
-    /// `with_glyphs = false` 时只测量。
+    /// 排一行文字，字号 `size` 像素、屏幕上是 `pt`（[`Self::base_font`]）。`max_width` 超出时按
+    /// `ellipsis` 截断加 "…"，否则只标记 truncated、由调用方裁剪。`with_glyphs = false` 时只测量。
     #[allow(clippy::too_many_arguments)]
     pub fn layout(
         &self,
@@ -188,12 +198,13 @@ impl UiTextSystem {
         font: UiFont,
         weight: Weight,
         size: f32,
+        pt: f32,
         max_width: Option<f32>,
         ellipsis: bool,
         with_glyphs: bool,
     ) -> LineLayout {
         let mut st = self.state.lock().unwrap();
-        let base = self.base_font(&mut st, font, weight, size);
+        let base = self.base_font(&mut st, font, weight, size, pt);
         let make_line = |s: &str| {
             let s = CFString::from_str(s);
             let key: &CFString = unsafe { kCTFontAttributeName };
@@ -367,6 +378,7 @@ mod tests {
             UiFont::System,
             Weight::Regular,
             24.0,
+            24.0,
             None,
             true,
             true,
@@ -398,6 +410,7 @@ mod tests {
             UiFont::System,
             Weight::Regular,
             12.0,
+            12.0,
             None,
             true,
             false,
@@ -409,6 +422,7 @@ mod tests {
             UiFont::System,
             Weight::Regular,
             12.0,
+            12.0,
             Some(40.0),
             true,
             true,
@@ -418,6 +432,7 @@ mod tests {
             "zsh — ~/项目/kelp",
             UiFont::System,
             Weight::Regular,
+            12.0,
             12.0,
             Some(40.0),
             false,
@@ -433,6 +448,7 @@ mod tests {
             "a中✳⠋",
             UiFont::System,
             Weight::Regular,
+            24.0,
             24.0,
             None,
             true,
@@ -453,7 +469,7 @@ mod tests {
     fn weight_changes_glyphs() {
         let t = sys();
         let ink = |w| {
-            let l = t.layout("M", UiFont::System, w, 24.0, None, true, true);
+            let l = t.layout("M", UiFont::System, w, 24.0, 24.0, None, true, true);
             let g = l.glyphs[0];
             t.rasterize(g.face, g.glyph, 0.0)
                 .pixels

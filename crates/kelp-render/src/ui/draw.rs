@@ -299,6 +299,7 @@ pub(crate) fn build<B: FontBackend>(
                     style.font,
                     style.weight,
                     size,
+                    style.size_pt,
                     max,
                     layout.overflow == Overflow::Ellipsis,
                     true,

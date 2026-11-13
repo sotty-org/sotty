@@ -252,6 +252,7 @@ impl TextMeasurer {
             style.font,
             style.weight,
             style.size_pt * s,
+            style.size_pt,
             layout.max_width.map(|w| w * s),
             layout.overflow == Overflow::Ellipsis,
             false,

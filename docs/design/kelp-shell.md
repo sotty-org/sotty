@@ -705,12 +705,12 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 |---|---|---|
 | `chrome_background` | `tab_bar_bg` | 深色主题：背景往前景方向混 4%；浅色主题：往黑色方向混 4% |
 | `chrome_background_inactive` | **新增** `chrome_inactive_bg` | chrome 和终端背景各一半；和活动 tab 的对比度不到 1.1 时再拉开（kelp-render.md） |
-| `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 12% |
+| `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 8% |
 | `tab_hover_background` | `tab_hover_bg` | chrome 往 text 方向混 6% |
 | 不开放配置 | `close_hover_bg` | tab_active 往 text 方向混 10% |
 | `text` | `text` | 前景色 |
 | `text_dim` | `text_dim` | 前景和背景混 40% |
-| `border` | `separator` | chrome 往 text 方向混 15% |
+| `border` | `separator` | chrome 往 text 方向混 18% |
 | `accent` | **新增** `accent` | palette[4] |
 | `status_blocked` / `status_done` / `status_error` | 同名 | palette[3] / [4] / [1] |
 | `overlay_background` / `overlay_border` / `overlay_text` | `overlay_bg` / `overlay_border` / `overlay_text` | chrome（alpha 240）/ border / text |

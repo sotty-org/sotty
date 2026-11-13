@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 const TITLE: f32 = 40.0;
 const BODY_TOP: f32 = 100.0;
-const ROW: f32 = crate::tabbar::ROW_HEIGHT;
+const ROW: f32 = 30.0;
 const EDIT_SIZE: f32 = 12.0;
 const EDIT_PAD: f32 = 10.0;
 /// 下拉菜单的内边距、行高、最大高度，以及列表超过多少项时给过滤框。
@@ -394,6 +394,7 @@ impl SettingsPage {
                 UiFont::System,
                 Weight::Regular,
                 EDIT_SIZE * self.scale,
+                EDIT_SIZE,
                 None,
                 false,
                 false,
@@ -475,6 +476,7 @@ impl SettingsPage {
             UiFont::System,
             Weight::Regular,
             size * self.scale,
+            size,
             None,
             false,
             false,
