@@ -53,7 +53,6 @@ const CHEVRON_RIGHT: u32 = 14u;
 const IMAGE: u32 = 15u;
 const SHADOW: u32 = 16u;
 const FOLDER: u32 = 17u;
-const SPEAKER: u32 = 18u;
 const RESTART: u32 = 19u;
 const PHONE: u32 = 20u;
 const GEAR: u32 = 21u;
@@ -66,7 +65,7 @@ const CHEVRON_UP: u32 = 27u;
 const TAU: f32 = 6.2831853;
 // spinner 上亮弧的长度（弧度，约 100°）和底下那圈环的不透明度。
 const SPINNER_ARC: f32 = 1.75;
-const SPINNER_TRACK: f32 = 0.3;
+const SPINNER_TRACK: f32 = 0.24;
 // 文件夹里面那层填色的不透明度
 const FOLDER_FILL: f32 = 0.16;
 
@@ -125,6 +124,13 @@ fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32
     let n1 = normalize(vec2<f32>(p2.y - p1.y, p1.x - p2.x));
     let n2 = normalize(vec2<f32>(p0.y - p2.y, p2.x - p0.x));
     return max(max(dot(p - p0, n0), dot(p - p1, n1)), dot(p - p2, n2));
+}
+
+// 凸三角形的精确有向距离（顶点顺序同 [`sd_triangle`]）：到三条边的最近距离，里面取负。
+// 往外扩成圆角时用它，角外面的距离才是到顶点的真实距离
+fn sd_triangle_exact(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
+    let d = min(min(sd_segment(p, p0, p1), sd_segment(p, p1, p2)), sd_segment(p, p2, p0));
+    return select(d, -d, sd_triangle(p, p0, p1, p2) < 0.0);
 }
 
 fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -202,23 +208,6 @@ fn folder_inside(u: vec2<f32>) -> f32 {
     return select(0.0, 1.0, front || back);
 }
 
-// 喇叭的实心部分，坐标是 12×12 的格子、y 向下：左边一个方块，右边接一个往右张开的梯形。
-// 外面是到轮廓的距离，里面取负
-fn sd_speaker_body(u: vec2<f32>) -> f32 {
-    let p0 = vec2<f32>(1.2, 4.7);
-    let p1 = vec2<f32>(3.0, 4.7);
-    let p2 = vec2<f32>(5.4, 2.4);
-    let p3 = vec2<f32>(5.4, 9.6);
-    let p4 = vec2<f32>(3.0, 7.3);
-    let p5 = vec2<f32>(1.2, 7.3);
-    var d = min(sd_segment(u, p0, p1), sd_segment(u, p1, p2));
-    d = min(d, min(sd_segment(u, p2, p3), sd_segment(u, p3, p4)));
-    d = min(d, min(sd_segment(u, p4, p5), sd_segment(u, p5, p0)));
-    let in_box = u.x >= p0.x && u.x <= p1.x && u.y >= p0.y && u.y <= p5.y;
-    let in_cone = sd_triangle(u, p1, p2, p3) <= 0.0 || sd_triangle(u, p1, p3, p4) <= 0.0;
-    return select(d, -d, in_box || in_cone);
-}
-
 // 手机，坐标是 12×12 的格子、y 向下：竖着的圆角矩形的轮廓
 fn sd_phone(u: vec2<f32>) -> f32 {
     return abs(sd_round_box(u - vec2<f32>(6.0, 6.0), vec2<f32>(2.6, 4.7), 1.4));
@@ -264,30 +253,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return premul(in.color, cov(length(q) - m));
     }
     if (kind == SPINNER) {
-        // 贴着格子的一圈环，上面一段亮弧，两端圆头。角度从 12 点方向起顺时针（y 向下），弧头在
-        // 相位对应的角度，弧往回（逆时针）伸 SPINNER_ARC。
-        // 线比别的图标细一点（0.8 倍）：只有一圈线，粗了显得重
-        let sw = sw * 0.8;
+        // 贴着格子的一圈环，上面一段亮弧，两端平头。角度从 12 点方向起顺时针（y 向下），弧头在
+        // 相位对应的角度，弧往回（逆时针）伸 SPINNER_ARC。线比别的图标粗一点（1.1 倍）：只有一圈线，
+        // 细了显得虚
+        let sw = sw * 1.1;
         let r = m - sw * 0.5;
         let ring = abs(length(q) - r) - sw * 0.5;
-        let head = in.params.z * TAU;
-        let back = fract((head - atan2(q.x, -q.y)) / TAU) * TAU;
-        var arc = ring;
-        if (back > SPINNER_ARC) {
-            let tail = head - SPINNER_ARC;
-            let ends = vec2<f32>(
-                length(q - vec2<f32>(sin(head), -cos(head)) * r),
-                length(q - vec2<f32>(sin(tail), -cos(tail)) * r),
-            );
-            arc = min(ends.x, ends.y) - sw * 0.5;
-        }
-        return premul(in.color, max(cov(arc), cov(ring) * SPINNER_TRACK));
+        let back = fract((in.params.z * TAU - atan2(q.x, -q.y)) / TAU) * TAU;
+        // 沿着环到弧两端的距离，弧外为正：平头的端面也有抗锯齿
+        let along = select(-min(back, SPINNER_ARC - back), min(back - SPINNER_ARC, TAU - back), back > SPINNER_ARC) * r;
+        return premul(in.color, max(cov(max(ring, along)), cov(ring) * SPINNER_TRACK));
     }
     if (kind == WARNING) {
-        // 实心三角（尖朝上，y 向下），叹号挖空
-        let tri = cov(sd_triangle(q, vec2<f32>(0.0, -m), vec2<f32>(m, m * 0.85), vec2<f32>(-m, m * 0.85)));
-        let bar = cov(sd_segment(q, vec2<f32>(0.0, -m * 0.35), vec2<f32>(0.0, m * 0.2)) - sw * 0.6);
-        let dot = cov(length(q - vec2<f32>(0.0, m * 0.52)) - sw * 0.7);
+        // 实心三角（尖朝上，y 向下），三个角圆 1.25 个单位；叹号挖空，一道细竖和下面隔开的一个点。
+        // 坐标按 12×12 的格子：圆角是把里面的三角往外扩 1.25
+        let g = m / 6.0;
+        let tri = cov(sd_triangle_exact(q, vec2<f32>(0.0, -3.9 * g), vec2<f32>(4.0 * g, 3.85 * g), vec2<f32>(-4.0 * g, 3.85 * g)) - 1.25 * g);
+        let bar = cov(sd_segment(q, vec2<f32>(0.0, -1.7 * g), vec2<f32>(0.0, 0.7 * g)) - 0.38 * g);
+        let dot = cov(length(q - vec2<f32>(0.0, 2.75 * g)) - 0.62 * g);
         return premul(in.color, tri * (1.0 - max(bar, dot)));
     }
     if (kind == HAND) {
@@ -326,15 +309,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let body = cov(sd_phone(u) * g - sw * 0.5);
         let bar = cov(sd_segment(u, vec2<f32>(5.3, 8.7), vec2<f32>(6.7, 8.7)) * g - sw * 0.3);
         return premul(in.color, max(body, bar));
-    }
-    if (kind == SPEAKER) {
-        // 实心的喇叭描半个线宽的边，和声波线一样粗；声波是喇叭口外面 ±46° 的一段圆弧
-        let g = m / 6.0;
-        let u = q / g + vec2<f32>(6.0);
-        let mouth = vec2<f32>(5.4, 6.0);
-        let a = radians(46.0);
-        let wave = sd_arc(u, mouth, 3.3, vec2<f32>(cos(a), -sin(a)), vec2<f32>(cos(a), sin(a)));
-        return premul(in.color, cov(min(sd_speaker_body(u), wave) * g - sw * 0.5));
     }
     if (kind == GEAR) {
         // 圆环加八根短齿

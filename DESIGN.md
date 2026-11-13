@@ -44,6 +44,13 @@ not come back.
   text, 7 pt dot, status icon spacing) Otty's wins: "没问题". Exception: the section title keeps
   "Tabs" in title case, not Otty's "TABS". Otty's status marks are matched too, from its own
   screenshots: "截图没有不代表真的没有".
+- 2026-11-13. Status icons after the first pass: the hand and the dot were approved; the warning
+  triangle, the spinner and the bell speaker were marked ugly. The triangle and spinner were redrawn
+  to the measured shapes (rounded triangle with a thin mark; thicker ring, brighter arc, flat ends).
+  For the bell, Otty has no such state ("为什么不直接用 otty 那个 icon"; its check means a
+  successful finish, its dot the same unseen-finish as ours), and the decision was to drop the bell
+  mark altogether: "那没有这个状态我们就不需要 icon 了". This reverses the 10-26 "可以加响铃提醒，
+  用个喇叭图标".
 
 ## App icon
 

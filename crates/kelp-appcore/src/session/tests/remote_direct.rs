@@ -399,7 +399,7 @@ fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
         right.pane,
         AgentState::Blocked(Some(BlockedReason::Permission)),
     );
-    // a 在后台，响铃只标在 tab 上。
+    // a 在后台，响铃不改它的状态。
     h.app
         .main_message(MainMsg::CoreEvents(a.pane, vec![TermEvent::Bell]));
     let connection = h.app.remote_open("Phone").unwrap();
@@ -421,7 +421,7 @@ fn catalog_lists_tabs_in_window_order_with_layout_groups_and_status() {
     let [ta, tb, tc] = &catalog.tabs[..] else {
         panic!("three tabs")
     };
-    assert_eq!(ta.status, Some(Status::Bell));
+    assert_eq!(ta.status, None);
     assert_eq!(tb.status, Some(Status::Blocked));
     assert_eq!(tc.status, None);
     assert_eq!(tb.focused, Some(lower.pane.get()));

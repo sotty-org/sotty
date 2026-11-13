@@ -931,22 +931,6 @@ impl Session {
             }
         }
     }
-
-    /// 用户正看着这个 pane：和 [`Session::mark_active_seen`] 算看过的是同一批（有焦点的窗口的
-    /// 活动 tab 里画出来的 pane）。
-    pub(super) fn watching(&self, pane: PaneId) -> bool {
-        #[cfg(test)]
-        self.watch_checks.set(self.watch_checks.get() + 1);
-        let Some(tab) = self.panes.tab_of(pane) else {
-            return false;
-        };
-        let Some(win) = self.windows.of_tab(tab) else {
-            return false;
-        };
-        self.windows.view(win).is_some_and(|w| w.focused)
-            && self.active_tab(win) == Some(tab)
-            && self.panes.tree(tab).is_some_and(|tree| shown(tree, pane))
-    }
 }
 
 /// 新 tab 放在哪（[`Session::open_tab_placed`]）。

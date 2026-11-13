@@ -218,6 +218,7 @@ pub enum Status {
     Done,
     DoneSeen,
     Error,
+    /// 响过铃。2026-11-13 起 Mac 不再发（tab 上不标响铃），留着是为了还能解码旧版 Mac 发来的。
     Bell,
 }
 

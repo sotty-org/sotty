@@ -267,9 +267,6 @@ pub struct Pane {
     input_sent: Cell<bool>,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
     done_seen: Option<std::time::Instant>,
-    /// 用户没在看的时候响过铃，还没看到（term-notify.md §11）。不进 [`Pane::tab_status`]：只在
-    /// 画 tab、发 TABS_CHANGED 时合进去，分组和角标不受它影响。
-    bell: bool,
     /// agent 最近一次结束（shell 重新显示提示符，或者子进程退出）的时间。在这之前开始、
     /// 已经看过的 done 不再显示勾：agent 走了，不会有下一轮把它换掉。
     agent_ended: Option<std::time::Instant>,
@@ -379,7 +376,6 @@ impl Pane {
             restored_agent: None,
             input_sent: Cell::new(false),
             done_seen: None,
-            bell: false,
             agent_ended: None,
             progress: None,
             last_probe: None,
@@ -968,24 +964,13 @@ impl Pane {
         self.agent_ended = Some(now);
     }
 
-    /// 用户看到了这个 pane：当前这次 done 算已读，响铃标记清掉。
+    /// 用户看到了这个 pane：当前这次 done 算已读。
     pub fn mark_seen(&mut self, now: std::time::Instant) {
         if let Some(status) = self.agent.status(now)
             && status.state == kelp_agents::AgentState::Done
         {
             self.done_seen = Some(status.since);
         }
-        self.bell = false;
-    }
-
-    /// 用户没在看的时候响了铃：标上，直到用户看到这个 pane（[`Pane::mark_seen`]）。
-    pub fn ring(&mut self) {
-        self.bell = true;
-    }
-
-    /// 响过铃、用户还没看到。
-    pub fn rang(&self) -> bool {
-        self.bell
     }
 
     /// 程序用 OSC 0/2 设的标题。有自定义标题时只记下来，不改显示。程序把标题清空时换成

@@ -637,7 +637,6 @@ fn wire_status(status: TabStatus) -> wire::Status {
         TabStatus::Done => wire::Status::Done,
         TabStatus::DoneSeen => wire::Status::DoneSeen,
         TabStatus::Error => wire::Status::Error,
-        TabStatus::Bell => wire::Status::Bell,
     }
 }
 
