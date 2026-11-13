@@ -60,6 +60,9 @@ not come back.
   queries its foreground process on activity even when a program sets the title.
   Then: "但我感觉没必要显示 zsh". The idle shell shows nothing; only a program other than the
   shell (vim, claude, sleep) is named.
+  Then removed altogether: "我是说都不显示进程名，没意义，大家电脑都只会有一个 shell 吧". The slot
+  shows status icons only, and the pane is back to querying processes only for the fallback
+  title.
 - 2026-11-13. Header buttons: Otty has four (+, a dropdown, a bell, the sidebar toggle last); Kelp
   has no counterpart for the middle two. Max: "感觉我们现在干净一点就挺好的，就是 + 和 那个
   "显示/隐藏侧栏" 可以左右互换一下". Now "+" then the toggle, in every state (open, sliding,

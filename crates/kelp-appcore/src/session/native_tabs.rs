@@ -211,7 +211,6 @@ impl Session {
                     status,
                     exited: p.exited.is_some(),
                     bypass: status.is_some() && p.bypass() && p.exited.is_none(),
-                    program: p.program.clone(),
                 }
             }
         };
@@ -222,17 +221,16 @@ impl Session {
 
     /// tab 栏上的一个 tab 显示什么。
     fn tab_item(&self, id: TabId, now: Instant) -> TabItem {
-        let focused = self.panes.focused(id);
+        let title = self.panes.focused(id).map_or_else(
+            || crate::pane::DEFAULT_TITLE.to_owned(),
+            |p| p.title.clone(),
+        );
         let shown = self.tab_shown(id, now);
         TabItem {
-            title: focused.map_or_else(
-                || crate::pane::DEFAULT_TITLE.to_owned(),
-                |p| p.title.clone(),
-            ),
+            title,
             status: shown.status,
             exited: shown.exited,
             bypass: shown.bypass,
-            program: focused.map(|p| p.program.clone()).unwrap_or_default(),
         }
     }
 

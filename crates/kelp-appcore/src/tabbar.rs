@@ -57,8 +57,6 @@ const ICON: f32 = 12.0;
 const DOT: f32 = 8.0;
 /// 转圈比别的状态图标大一点：只有一圈细线，同样大时显得轻。
 const SPINNER: f32 = 13.0;
-/// 侧栏里右边那一格空着时画的前台进程名（[`TabItem::program`]）：等宽字，比标题小。
-const PROGRAM_PT: f32 = 10.0;
 /// tab 右边那一格（状态图标和 × 共用，[`TabRects::slot`]），也是 × 悬停时方框的大小。
 const SLOT: f32 = 16.0;
 const GAP: f32 = 6.0;
@@ -216,9 +214,6 @@ pub struct TabItem {
     pub exited: bool,
     /// 前台的 agent 带着绕过权限确认的参数启动。不单独画，写在状态的 tooltip 里。
     pub bypass: bool,
-    /// 前台在跑的 shell 以外的程序（`Pane::program`），shell 空闲时是空的：侧栏里右边那一格空着时
-    /// 画在那里。
-    pub program: String,
 }
 
 impl TabItem {
@@ -1816,10 +1811,8 @@ fn draw_tab(
             SLOT - 8.0,
         );
         ui.icon(inner, Icon::Close, colors.text_dim);
-    } else if let Some(status) = item.status.filter(|&s| s != TabStatus::DoneSeen) {
+    } else if let Some(status) = item.status {
         draw_status(ui, rects.status_icon(), status, colors);
-    } else if layout.vertical && !item.exited {
-        draw_program(ui, rects, &item.program, colors);
     }
     ui.pop_clip();
     // 分隔线压在 t 的右边界上，在 t 自己的 clip 外面画：两边的底色各缩进 2 pt，边界是两块底色
@@ -1830,39 +1823,6 @@ fn draw_tab(
             colors.separator,
         );
     }
-}
-
-/// 前台进程名：右端对齐状态图标那一列，小写字母的中线在行的正中；太长时截断，最多伸到标题的
-/// 末尾后面 GAP 处。
-fn draw_program(ui: &mut UiList, rects: &TabRects, program: &str, colors: &UiColors) {
-    if program.is_empty() {
-        return;
-    }
-    let style = TextStyle {
-        font: UiFont::Mono,
-        size_pt: PROGRAM_PT,
-        weight: Weight::Regular,
-        color: faint(colors),
-    };
-    // 字形右边有一点留白，往里收半点，墨迹的右端和状态图标的右端差不多齐。
-    let icon = rects.status_icon();
-    let right = icon.x + icon.w - 0.5;
-    let room = right - (rects.title.x + rects.title.w + GAP);
-    let text = TextLayout {
-        max_width: Some(room),
-        overflow: Overflow::Ellipsis,
-    };
-    let width = ui.measure(program, &style, text).width.min(room);
-    if width <= 0.0 {
-        return;
-    }
-    let mid = rects.tab.y + rects.tab.h / 2.0;
-    ui.text(
-        [right - width, mid + PROGRAM_PT * 0.37],
-        program,
-        &style,
-        text,
-    );
 }
 
 /// 状态图标：tab 右边那一格，收起的组标题也用。
@@ -2391,7 +2351,6 @@ mod tests {
             status,
             exited,
             bypass: true,
-            program: String::new(),
         };
         assert_eq!(item(None, false).tooltip(Some("why")), None);
         assert_eq!(
@@ -3056,7 +3015,6 @@ mod tests {
                     status: None,
                     exited: false,
                     bypass: false,
-                    program: String::new(),
                 })
                 .collect(),
             active: 2,
@@ -3282,7 +3240,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let model = |hovered, collapsing_sidebar| TabBarModel {
             share: None,
@@ -3414,7 +3371,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let model = TabBarModel {
             share: None,
@@ -3522,7 +3478,6 @@ mod tests {
             status,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let model = TabBarModel {
             share: None,
@@ -3530,12 +3485,10 @@ mod tests {
                 // 标题短。活动 tab 没有状态、指针也不在上面：右边那一格空着，不画 ×。
                 TabItem {
                     bypass: true,
-                    program: String::new(),
                     ..item("~", None)
                 },
                 TabItem {
                     bypass: true,
-                    program: String::new(),
                     ..item("claude", Some(TabStatus::Blocked(None)))
                 },
                 item("build", Some(TabStatus::Error)),
@@ -3699,7 +3652,6 @@ mod tests {
                         status: None,
                         exited: false,
                         bypass: false,
-                        program: String::new(),
                     })
                     .collect(),
                 active,
@@ -3830,7 +3782,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let c = crate::chrome::layout(&crate::chrome::ChromeInput {
             width: w,
@@ -4011,7 +3962,6 @@ mod tests {
                     status: None,
                     exited: false,
                     bypass: false,
-                    program: String::new(),
                 })
                 .collect(),
             active: 1,
@@ -4214,7 +4164,6 @@ mod tests {
                     status: None,
                     exited: false,
                     bypass: false,
-                    program: String::new(),
                 })
                 .collect(),
             active: 0,
@@ -4493,7 +4442,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let l = layout(4, w, 0);
         let mut model = TabBarModel {
@@ -4650,7 +4598,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let l = layout(4, w, 1);
         // 抓住第 1 个 tab 的中间往右拖，中点越过第 3 格的起点。
@@ -4789,7 +4736,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let l = layout(3, w, 1);
         // 第 1 个 tab 变到一半大，下半截在 tab 栏下面。
@@ -4990,7 +4936,6 @@ mod tests {
             status: Some(TabStatus::Blocked(None)),
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let l = layout(2, w, 0);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -5104,7 +5049,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let l = layout(2, w, 0);
         let colors = kelp_render::theme::Theme::dark().ui;
@@ -5206,14 +5150,12 @@ mod tests {
                     status: None,
                     exited: false,
                     bypass: false,
-                    program: String::new(),
                 },
                 TabItem {
                     title: "claude".into(),
                     status: Some(TabStatus::Working),
                     exited: false,
                     bypass: false,
-                    program: String::new(),
                 },
             ],
             active: 0,
@@ -5637,7 +5579,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let model = TabBarModel {
             share: None,
@@ -6186,7 +6127,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let model = |hovered| TabBarModel {
             share: None,
@@ -6312,7 +6252,6 @@ mod tests {
             status: None,
             exited: false,
             bypass: false,
-            program: String::new(),
         };
         let model = |hovered, share| TabBarModel {
             share: Some(share),
