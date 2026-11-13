@@ -633,8 +633,8 @@ struct HeaderButtons {
     plus: Rect,
 }
 
-/// 在 x 范围 `span` 里排开关和加号（`toggle` 为 false 时没有开关），垂直居中在 `y`、`h` 那一
-/// 条里，开关在前。放不下时先藏加号（还有 ⌘T），再连开关一起藏（还有 ⌃⌘S 和菜单）。
+/// 在 x 范围 `span` 里排加号和开关（`toggle` 为 false 时没有开关），垂直居中在 `y`、`h` 那一
+/// 条里，从左往右是加号、开关。放不下时先藏加号（还有 ⌘T），再连开关一起藏（还有 ⌃⌘S 和菜单）。
 fn header_buttons(span: (f32, f32), y: f32, h: f32, anchor: Anchor, toggle: bool) -> HeaderButtons {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
@@ -667,7 +667,10 @@ fn header_buttons(span: (f32, f32), y: f32, h: f32, anchor: Anchor, toggle: bool
         plus: Rect::new(x, by, 0.0, bh),
     };
     let mut k = 0.0;
-    for &kind in shown {
+    for kind in [Kind::Plus, Kind::Toggle]
+        .into_iter()
+        .filter(|k| shown.contains(k))
+    {
         let r = Rect::new(x + k * (BUTTON_W + BUTTON_GAP), by, BUTTON_W, bh);
         match kind {
             Kind::Toggle => out.toggle = r,
@@ -5408,8 +5411,8 @@ mod tests {
             let what = format!("{placement:?} collapsed={collapsed}");
             let c = side_chrome(placement, 1000.0, collapsed);
             let l = layout_for(&c, 3, 0.0);
-            assert_eq!(l.toggle, button(x), "{what}");
-            assert_eq!(l.plus, button(x + step), "{what}");
+            assert_eq!(l.plus, button(x), "{what}");
+            assert_eq!(l.toggle, button(x + step), "{what}");
             assert_eq!(l.collapsed, collapsed, "{what}");
             assert_eq!(l.right, placement == TabPlacement::Right, "{what}");
             // 分组按钮在头部下面节标题那一行的右端，和头部右端的按钮对齐。折叠时没有。
@@ -5448,9 +5451,9 @@ mod tests {
                 assert_eq!(hit(&l, gx, gy), Some(Hit::Grip), "{what}");
                 // 分隔条往侧栏里伸 8 pt，和靠它那个按钮的边上 3 pt 重叠：那里点的是按钮
                 let button = if placement == TabPlacement::Left {
-                    (l.plus, Hit::Plus)
-                } else {
                     (l.toggle, Hit::SidebarToggle)
+                } else {
+                    (l.plus, Hit::Plus)
                 };
                 let shared = overlap(g, button.0);
                 assert_eq!(shared, 3.0 * BUTTON_H, "{what}");
@@ -5486,8 +5489,12 @@ mod tests {
             let l = layout_for(&c, 2, 0.0);
             let what = format!("left, sidebar {}", c.tab_strip.w);
             assert!(l.toggle.w > 0.0 && l.plus.w > 0.0, "{what}");
-            assert_eq!(l.plus.x + l.plus.w, c.tab_strip.w - BUTTON_INSET, "{what}");
-            assert_eq!(l.plus.x - l.toggle.x, BUTTON_W + BUTTON_GAP, "{what}");
+            assert_eq!(
+                l.toggle.x + l.toggle.w,
+                c.tab_strip.w - BUTTON_INSET,
+                "{what}"
+            );
+            assert_eq!(l.toggle.x - l.plus.x, BUTTON_W + BUTTON_GAP, "{what}");
             assert_eq!(l.group.w, BUTTON_W, "{what}");
             assert_eq!(
                 l.group.x + l.group.w,
@@ -5538,9 +5545,9 @@ mod tests {
             let c = side_chrome(TabPlacement::Left, window, false);
             let l = layout_for(&c, 2, 0.0);
             assert_eq!(shown(&l), want, "left, sidebar {}", c.tab_strip.w);
-            let last = if l.plus.w > 0.0 { l.plus } else { l.toggle };
-            if last.w > 0.0 {
-                assert_eq!(last.x + last.w, c.tab_strip.w - BUTTON_INSET);
+            // 开关在右端，只剩它时也在那里。
+            if l.toggle.w > 0.0 {
+                assert_eq!(l.toggle.x + l.toggle.w, c.tab_strip.w - BUTTON_INSET);
             }
         }
         // 折叠：左侧布局在红绿灯右边排，右侧布局排在最右端、不越过红绿灯

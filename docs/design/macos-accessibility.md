@@ -262,7 +262,7 @@ A2b 分两步。第一步不改 ABI，可以先做；第二步要新 ABI，kelp.
 - 窗口的 contentView（`TerminalContainer`，Backdrop.swift）的子元素：tab 条或侧栏的容器、终端区（`TerminalView`，textArea）。查找栏是 `TerminalView` 的 subview，照旧。AX 的代码放进新文件 ChromeAccessibility.swift，`TerminalContainer` 只加覆盖 AX 方法的 extension。
 - `TerminalView` 的 AX frame 改成终端区的矩形，不再是整个 view。`TerminalContainer` 的 hit test 先看 chrome 上的元素。
 - 容器：tab group，label "Tabs"，按方向设 `accessibilityOrientation`（tab 在上方时水平，侧栏时垂直）。侧栏的 "Tabs" 那一行（`Layout.section`）不单做元素，就是容器的 label：再做一个会读两遍。
-- 容器的子元素按画的顺序：侧栏时是开关、加号（头部），分组按钮（节标题那一行），然后是组标题和 tab；上方时是组标签和 tab，最后是加号。
+- 容器的子元素按画的顺序：侧栏时是加号、开关（头部，按 x 排），分组按钮（节标题那一行），然后是组标题和 tab；上方时是组标签和 tab，最后是加号。
 - tab：radio button，label 照 A1（`TabItem.accessibilityLabel`），value 是选没选中，help 是 detail。press 切过去（`kelp_tab_select`），自定义动作 "Close Tab"。每个 tab id 对应同一个元素对象，tab 换组、挪位置时 VoiceOver 的光标跟着走；顺序变了发 `.layoutChanged`。
 - 组标题（侧栏）和组标签（上方）：一种元素，label 是 "Needs Attention, 3 tabs, Waiting for you"（组名, 个数, 状态；一个时 "1 tab"；没有状态时不加第三段），组名永远完整，不跟着画面截断。展开、收起用 `accessibilityExpanded`，不写进 label。press 收起或展开。状态那一段用 `TabStatus::tooltip` 的第一行，文字由 Rust 拼好给 Swift，文案只有一份。
 - 收起的组里的 tab 不在子元素里，当前 tab 除外（sidebar-groups.md §7）。
