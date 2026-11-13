@@ -36,6 +36,14 @@ not come back.
   same sizes.
 - 2026-11-12. With 13 pt titles he asked whether the dot should grow 1–2 pt. Recommended 7 pt, about
   the x-height of 13 pt text (8 pt starts to look like the big dot he disliked): "好".
+- 2026-11-13. Sidebar next to Otty's: "感觉 kelp 的侧边栏没有 otty 那么和谐", then "能不能做到和 otty
+  一模一样". Diagnosis shown: group headers semibold in the same gray as the tabs (heavier than the
+  content), titles indented 16 pt inside a highlight that starts at the edge, tight mixed row
+  heights, hover fill close to the selected fill. Decided: match Otty's sidebar as measured from
+  its screenshots, and where a measured value differs from the 11-12 verdicts above (13/12 pt
+  text, 7 pt dot, status icon spacing) Otty's wins: "没问题". Exception: the section title keeps
+  "Tabs" in title case, not Otty's "TABS". Otty's status marks are matched too, from its own
+  screenshots: "截图没有不代表真的没有".
 
 ## App icon
 
