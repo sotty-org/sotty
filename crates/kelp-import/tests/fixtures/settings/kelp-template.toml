@@ -44,7 +44,7 @@
 # tab_position = "top"
 
 # Width of the tab sidebar in points, when tabs are on the left or right.
-# sidebar_width = 220
+# sidebar_width = 228
 
 # How much of an unfocused split pane shows through its dimming, from 0.15 to 1 (no dimming).
 # unfocused_split_opacity = 0.7

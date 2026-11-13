@@ -39,7 +39,6 @@ const CHEVRON_RIGHT: u16 = 14;
 const IMAGE: u16 = 15;
 const SHADOW: u16 = 16;
 const FOLDER: u16 = 17;
-const SPEAKER: u16 = 18;
 const RESTART: u16 = 19;
 const PHONE: u16 = 20;
 const GEAR: u16 = 21;
@@ -213,7 +212,6 @@ pub(crate) fn build<B: FontBackend>(
                     Icon::Hand => HAND,
                     Icon::ChevronRight => CHEVRON_RIGHT,
                     Icon::Folder => FOLDER,
-                    Icon::Speaker => SPEAKER,
                     Icon::Restart => RESTART,
                     Icon::Phone => PHONE,
                     Icon::Gear => GEAR,
@@ -299,6 +297,7 @@ pub(crate) fn build<B: FontBackend>(
                     style.font,
                     style.weight,
                     size,
+                    style.size_pt,
                     max,
                     layout.overflow == Overflow::Ellipsis,
                     true,

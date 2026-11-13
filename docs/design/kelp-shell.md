@@ -174,7 +174,7 @@
 
 - 第一版左侧布局也在网格上方留了一条标题条，显示当前 pane 的标题，好让三种布局的网格顶边一致。2026-10-21 用户看了实际效果，觉得左侧的标题条没有必要（只显示一个 "~"），改成现在这样：红绿灯在侧栏头部，网格从窗口顶边开始（Arc 这类产品的做法），多出一行左右。代价是网格顶边随 tab 位置变化，在左侧和其他位置之间切换时行数会跳。原来留的 `title_strip: bool` 开关一起删掉。
 - 右侧布局还留着标题条：红绿灯在窗口左上角，不留就压在网格上。用户也觉得右侧不需要标题，比较了几种避开红绿灯的做法（`docs/research/right-sidebar-titlebar.md`），2026-10-21 用户选了 A2：这一条照旧留着、照旧是拖动区，行数不变，但不显示标题，`tabbar::build` 不给它画底色和分隔线，露出来的是帧的清屏色，也就是终端的默认背景色（和网格四周的留白同一种颜色，换主题、OSC 11 改背景、反显时一起变）。看上去就是终端的上边距，红绿灯浮在终端背景上。
-- 侧栏默认宽 220 pt，限制在 160–400 pt 之间；可以拖分隔条改宽度、折叠（§4.2）。
+- 侧栏默认宽 228 pt（2026-11-13 起，原来是 220），限制在 160–400 pt 之间；可以拖分隔条改宽度、折叠（§4.2）。
 - 窗口窄的时候先缩侧栏（kelp-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下几个字和右边那一格（状态图标和关闭按钮共用）），再窄才挤网格。
   - 窗口有最小尺寸（`chrome::min_size`）：宽是网格的最小宽度，竖排时再加 96 pt；高是顶部横条加 4 行（`MIN_GRID_ROWS`）和留白，左侧布局的网格顶到窗口顶边，不加顶部横条。字号和 tab 位置变了，最小尺寸跟着重算，在 `relayout_if_changed` 里只在变了时才调 `set_min_inner_size`。所以"再窄才挤网格"只是兜底，正常拖不到那一步：网格不会只剩一两列，右侧布局时红绿灯也不会压到侧栏上（红绿灯在网格上方的标题条里）。【推断】当前窗口比新的最小尺寸还小时（比如调大了字号），由 winit 和 AppKit 决定是否把窗口撑大，没有实测。
 - `chrome.rs` 的接口（纯函数，单元测试覆盖三种布局、全屏、窗口很窄的情况）：
@@ -251,7 +251,7 @@
 用户 2026-10-21 确认了原型（`docs/research/sidebar-collapse.html`，原话"侧栏折叠我觉得可以"）。分两批做：第 1 批是 appcore 里的模型、布局、命中、绘制和状态文件，不碰 app.rs（kelp-99 正在把 App 拆进 session.rs）；第 2 批等 7.3、7.4 合进 main 以后接线。
 
 - **四种状态**（左右 × 展开、折叠），上方布局不受影响：
-  - 展开：开关和 "+" 并排在侧栏头部靠终端那一端（开关在前），按钮 28×24 pt，离侧栏边 6 pt。
+  - 展开："+" 和开关并排在侧栏头部靠终端那一端（从左往右是 "+"、开关，2026-11-13 起；原来开关在前），按钮 28×24 pt，离侧栏边 6 pt。
   - 折叠：侧栏宽度为 0，网格上方留出 A2 那一条（不画底色、标题和分隔线，和终端同色，兼做拖动区），开关和 "+" 挪到这一条里：左侧布局紧跟红绿灯，右侧布局在最右端（离窗口右边 8 pt）。
   - 开关图标是圆角方框加一道竖条，竖条在侧栏那一边，右侧布局镜像（和 SF Symbols 的 sidebar.left、sidebar.right 一样）。kelp-render 没有这个图标，用描边矩形和细矩形拼，没改 kelp-render。悬停时按钮有圆角底色（`tab_hover_bg`），图标从 `text_dim` 变成 `text`。tooltip 是 "Hide Sidebar (⌃⌘S)" 或 "Show Sidebar (⌃⌘S)"。
 - **行数变化**：左侧布局展开时网格从窗口顶边开始，折叠后上面多了那一条，网格矮一条的高度（约 2 行）；右侧布局展开时本来就有这一条，折叠只是变宽。
@@ -705,12 +705,12 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 |---|---|---|
 | `chrome_background` | `tab_bar_bg` | 深色主题：背景往前景方向混 4%；浅色主题：往黑色方向混 4% |
 | `chrome_background_inactive` | **新增** `chrome_inactive_bg` | chrome 和终端背景各一半；和活动 tab 的对比度不到 1.1 时再拉开（kelp-render.md） |
-| `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 12% |
+| `tab_active_background` | `tab_active_bg` | chrome 往 text 方向混 8% |
 | `tab_hover_background` | `tab_hover_bg` | chrome 往 text 方向混 6% |
 | 不开放配置 | `close_hover_bg` | tab_active 往 text 方向混 10% |
 | `text` | `text` | 前景色 |
 | `text_dim` | `text_dim` | 前景和背景混 40% |
-| `border` | `separator` | chrome 往 text 方向混 15% |
+| `border` | `separator` | chrome 往 text 方向混 18% |
 | `accent` | **新增** `accent` | palette[4] |
 | `status_blocked` / `status_done` / `status_error` | 同名 | palette[3] / [4] / [1] |
 | `overlay_background` / `overlay_border` / `overlay_text` | `overlay_bg` / `overlay_border` / `overlay_text` | chrome（alpha 240）/ border / text |
@@ -778,7 +778,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[selection] copy_on_select` | 布尔，松开鼠标时把选区复制进系统剪贴板（和 ⌘C 一样）；拖的途中不复制；拖到一半窗口失焦时手势结束（`focus_changed`），这次不复制，选区留在屏幕上 | false | 换成默认值 |
 | `[keyboard] macos_text_editing` | 布尔，macOS 的 ⌘← ⌘→ ⌘⌫ ⌥← ⌥→ 发 ^A ^E ^U ESC-b ESC-f（§10.7）；false 时按键盘协议编码 | true | 换成默认值（重载时保留旧值） |
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
-| `[window] sidebar_width` | 数字，160–400（pt） | 220 | 超出范围时夹到范围内，并报问题 |
+| `[window] sidebar_width` | 数字，160–400（pt） | 228 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
 | `[font] thicken` | 布尔，笔画加粗（CoreText 的 font smoothing，同 Ghostty 的 `font-thicken`）；设置窗口里没有开关 | false | 换成默认值 |
 

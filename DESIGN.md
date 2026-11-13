@@ -36,6 +36,37 @@ not come back.
   same sizes.
 - 2026-11-12. With 13 pt titles he asked whether the dot should grow 1–2 pt. Recommended 7 pt, about
   the x-height of 13 pt text (8 pt starts to look like the big dot he disliked): "好".
+- 2026-11-13. Sidebar next to Otty's: "感觉 kelp 的侧边栏没有 otty 那么和谐", then "能不能做到和 otty
+  一模一样". Diagnosis shown: group headers semibold in the same gray as the tabs (heavier than the
+  content), titles indented 16 pt inside a highlight that starts at the edge, tight mixed row
+  heights, hover fill close to the selected fill. Decided: match Otty's sidebar as measured from
+  its screenshots, and where a measured value differs from the 11-12 verdicts above (13/12 pt
+  text, 7 pt dot, status icon spacing) Otty's wins: "没问题". Exception: the section title keeps
+  "Tabs" in title case, not Otty's "TABS". Otty's status marks are matched too, from its own
+  screenshots: "截图没有不代表真的没有".
+- 2026-11-13. Status icons after the first pass: the hand and the dot were approved; the warning
+  triangle, the spinner and the bell speaker were marked ugly. The triangle and spinner were redrawn
+  to the measured shapes (rounded triangle with a thin mark; thicker ring, brighter arc, flat ends).
+  For the bell, Otty has no such state ("为什么不直接用 otty 那个 icon"; its check means a
+  successful finish, its dot the same unseen-finish as ours), and the decision was to drop the bell
+  mark altogether: "那没有这个状态我们就不需要 icon 了". This reverses the 10-26 "可以加响铃提醒，
+  用个喇叭图标".
+- 2026-11-13. Default sidebar width 228 pt (was 220): "默认宽度也改成 228". Users who never set
+  `sidebar_width` get their dragged width reset to 228 once, since the saved width only applies
+  while the config width is unchanged. The settings window keeps its own 220 pt sidebar.
+- 2026-11-13. The foreground process name in the empty status slot (Otty shows "zsh" there) was
+  listed as a question; Max: "为什么你不能定". It is part of matching the sidebar, so it was built:
+  10 pt monospace in the faint color, right-aligned to the status column, sidebar only. Pane now
+  queries its foreground process on activity even when a program sets the title.
+  Then: "但我感觉没必要显示 zsh". The idle shell shows nothing; only a program other than the
+  shell (vim, claude, sleep) is named.
+  Then removed altogether: "我是说都不显示进程名，没意义，大家电脑都只会有一个 shell 吧". The slot
+  shows status icons only, and the pane is back to querying processes only for the fallback
+  title.
+- 2026-11-13. Header buttons: Otty has four (+, a dropdown, a bell, the sidebar toggle last); Kelp
+  has no counterpart for the middle two. Max: "感觉我们现在干净一点就挺好的，就是 + 和 那个
+  "显示/隐藏侧栏" 可以左右互换一下". Now "+" then the toggle, in every state (open, sliding,
+  parked), so the buttons never cross while the sidebar slides; the plus still hides first.
 
 ## App icon
 

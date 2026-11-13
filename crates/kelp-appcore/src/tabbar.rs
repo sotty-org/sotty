@@ -53,32 +53,50 @@ const TAB_INSET_Y: f32 = 4.0;
 const PAD_X: f32 = 10.0;
 /// 状态图标的大小，画在右边那一格的中间。
 const ICON: f32 = 12.0;
-/// 状态圆点的直径，画在图标格子中间：和 [`TITLE_PT`] 标题的 x 高度差不多。填满整格的实心一块
-/// 比线条画的转圈重得多。
-const DOT: f32 = 7.0;
+/// 状态圆点的直径，画在图标格子中间。填满整格的实心一块比线条画的转圈重得多。
+const DOT: f32 = 8.0;
+/// 转圈比别的状态图标大一点：只有一圈细线，同样大时显得轻。
+const SPINNER: f32 = 13.0;
 /// tab 右边那一格（状态图标和 × 共用，[`TabRects::slot`]），也是 × 悬停时方框的大小。
 const SLOT: f32 = 16.0;
 const GAP: f32 = 6.0;
-/// tab 标题的字号（系统 UI 字体），和 macOS 侧栏默认的一样。就地改名的输入框用同样的字号。
-pub const TITLE_PT: f32 = 13.0;
-/// 竖排时一行的高度。
-pub const ROW_HEIGHT: f32 = 30.0;
+/// tab 标题的字号（系统 UI 字体）。就地改名的输入框用同样的字号。
+pub const TITLE_PT: f32 = 12.0;
+/// 竖排时一行的高度：底色高 36 pt，行与行之间空 2 pt（[`ROW_INSET_Y`]）。
+pub const ROW_HEIGHT: f32 = 38.0;
+/// 竖排时 tab 底色离行的上下边的距离。
+const ROW_INSET_Y: f32 = 1.0;
 /// 侧栏分组时组标题那一行的高度（`docs/design/sidebar-groups.md`）。
-pub const HEADER_HEIGHT: f32 = 24.0;
-/// 侧栏头部下面那一行节标题（[`Layout::section`]）的高度：放得下一个按钮，上下各留 2 pt。
-pub const SECTION_HEIGHT: f32 = BUTTON_H + 4.0;
-/// 节标题的文字。
+pub const HEADER_HEIGHT: f32 = 26.0;
+/// 组标题的内容（箭头、图标、组名）垂直居中在离行顶这么远的地方，比行的正中低 1 pt：上一组的
+/// 最后一行和组标题之间比组标题和它下面的 tab 之间宽一点，组和组才分得开。
+const HEADER_MID: f32 = 14.0;
+/// 侧栏头部下面那一行节标题（[`Layout::section`]）的高度：放得下一个按钮。
+pub const SECTION_HEIGHT: f32 = BUTTON_H + 3.0;
+/// 节标题的文字和字号。
 pub const SECTION_TITLE: &str = "Tabs";
+const SECTION_PT: f32 = 12.0;
+/// 节标题那一行的内容（标题、分组按钮）垂直居中在离行顶这么远的地方：比行的正中低，靠近下面的
+/// tab 列表。
+const SECTION_MID: f32 = 16.5;
 /// 组标题的字号，比 tab 标题小一号。
-const HEADER_PT: f32 = 12.0;
-/// 组标题里折叠箭头、手、标题之间的距离。
+const HEADER_PT: f32 = 11.0;
+/// tab 在上方时组标签里文件夹、手、标题之间的距离。
 const HEADER_GAP: f32 = 4.0;
-/// 分组的侧栏里 tab 的标题往里缩的长度：组标题里折叠箭头那一格加间距，标题对齐箭头后面的第一样
-/// 东西（文件夹图标、手或组名）。
-const GROUP_INDENT: f32 = ICON + HEADER_GAP;
-/// 侧栏里右边那一格比 tab 栏多往里缩的长度：行的底色左右只缩 [`SIDE_INSET`]，不多缩的话状态
-/// 图标贴着底色的边和侧栏的分隔线。
-const SIDEBAR_END: f32 = 4.0;
+/// 侧栏组标题里各样东西的中心或起点离行左边的距离：折叠箭头、文件夹（或手）、组名。
+const HEADER_CHEVRON_X: f32 = 14.75;
+const HEADER_ICON_X: f32 = 32.5;
+const HEADER_TEXT_X: f32 = 46.0;
+/// 侧栏组标题的折叠箭头画多大（格子边长）：比别的图标小，只是个提示。
+const CHEVRON: f32 = 10.75;
+/// 侧栏里 tab 的标题比 tab 栏多往里缩的长度：标题离底色左边 10 pt，和底色左右各缩的
+/// [`SIDE_INSET`] 加起来。分组不分组一样，组标题的箭头和文件夹比 tab 标题更靠左。
+const SIDEBAR_TITLE: f32 = SIDE_INSET;
+/// 侧栏里右边那一格比 tab 栏多往里缩的长度：状态图标的中心离底色右边约 15 pt。
+const SIDEBAR_END: f32 = 5.25;
+/// 侧栏里标题的右边比右边那一格多让出的长度：标题最远到底色右边往里 54 pt，长标题早一点截断，
+/// 和状态图标之间留出一段空白。
+const SIDEBAR_TRAIL: f32 = 24.5;
 /// 组标签（tab 在上方）的个数离右边那一格的距离。量出来的是排版宽度，数字的墨迹可能比它宽一点，多留一些。
 const COUNT_INSET: f32 = 2.0;
 /// tab 在上方时的组标签（[`label_width`]）：宽度按内容算，夹在这两个值之间，组名放不下时截断。
@@ -87,9 +105,10 @@ const LABEL_MIN: f32 = 40.0;
 /// tab 在上方时组标签前面空出的距离，第一组前面不空。
 const GROUP_GAP: f32 = 8.0;
 /// 竖排时 tab 背景离侧栏两边的距离。
-const SIDE_INSET: f32 = 6.0;
-/// tab 底色和落脚点虚线框的圆角。
+const SIDE_INSET: f32 = 8.0;
+/// tab 底色和落脚点虚线框的圆角：tab 在上方时（[`TAB_RADIUS`]），侧栏里（[`ROW_RADIUS`]）。
 const TAB_RADIUS: f32 = 6.0;
+const ROW_RADIUS: f32 = 8.0;
 
 /// 变形到底时的圆角，和拖动图像（缩略图）的圆角一样。
 const MORPH_IMAGE_RADIUS: f32 = 8.0;
@@ -127,25 +146,19 @@ pub enum TabStatus {
     /// （`Pane::tab_status`）。
     DoneSeen,
     Error,
-    /// 后台的 pane 响过铃，用户还没看到：喇叭（term-notify.md §11）。不是 pane 的状态，只在画
-    /// tab、发 TABS_CHANGED 时合进去（`Pane::tab_status` 不会给它）。
-    Bell,
 }
 
 impl TabStatus {
     /// 分屏后 tab 上只显示一个状态，取 tab 里所有 pane 里最要紧的：等用户处理的 Blocked，
-    /// 然后是没看过的 Done、Error、响铃、Working，最后是看过的 Done。Done 排在 Error 前面：Error
+    /// 然后是没看过的 Done、Error、Working，最后是看过的 Done。Done 排在 Error 前面：Error
     /// 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它（kelp-f6 定）。
-    /// 响铃排在 Working 前面：转圈是常态，响铃是新发生的事；前三个本身就在说"来看看"
-    /// （kelp-10 定）。
     pub fn summary(statuses: impl IntoIterator<Item = Option<TabStatus>>) -> Option<TabStatus> {
         statuses.into_iter().flatten().max_by_key(|s| match s {
             TabStatus::DoneSeen => 0,
             TabStatus::Working => 1,
-            TabStatus::Bell => 2,
-            TabStatus::Error => 3,
-            TabStatus::Done => 4,
-            TabStatus::Blocked(_) => 5,
+            TabStatus::Error => 2,
+            TabStatus::Done => 3,
+            TabStatus::Blocked(_) => 4,
         })
     }
 
@@ -170,7 +183,6 @@ impl TabStatus {
             TabStatus::Blocked(None) => text!("Waiting for you"),
             TabStatus::Done | TabStatus::DoneSeen => text!("Done"),
             TabStatus::Error => text!("Error"),
-            TabStatus::Bell => text!("Bell rang"),
         }
     }
 
@@ -355,6 +367,7 @@ impl TabRects {
             Inset {
                 title: self.title.x - self.tab.x - PAD_X,
                 end: self.tab.x + self.tab.w - PAD_X - SLOT - self.slot.x,
+                trail: self.slot.x - GAP - self.title.x - self.title.w,
             },
         )
     }
@@ -615,8 +628,8 @@ struct HeaderButtons {
     plus: Rect,
 }
 
-/// 在 x 范围 `span` 里排开关和加号（`toggle` 为 false 时没有开关），垂直居中在 `y`、`h` 那一
-/// 条里，开关在前。放不下时先藏加号（还有 ⌘T），再连开关一起藏（还有 ⌃⌘S 和菜单）。
+/// 在 x 范围 `span` 里排加号和开关（`toggle` 为 false 时没有开关），垂直居中在 `y`、`h` 那一
+/// 条里，从左往右是加号、开关。放不下时先藏加号（还有 ⌘T），再连开关一起藏（还有 ⌃⌘S 和菜单）。
 fn header_buttons(span: (f32, f32), y: f32, h: f32, anchor: Anchor, toggle: bool) -> HeaderButtons {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
@@ -649,7 +662,10 @@ fn header_buttons(span: (f32, f32), y: f32, h: f32, anchor: Anchor, toggle: bool
         plus: Rect::new(x, by, 0.0, bh),
     };
     let mut k = 0.0;
-    for &kind in shown {
+    for kind in [Kind::Plus, Kind::Toggle]
+        .into_iter()
+        .filter(|k| shown.contains(k))
+    {
         let r = Rect::new(x + k * (BUTTON_W + BUTTON_GAP), by, BUTTON_W, bh);
         match kind {
             Kind::Toggle => out.toggle = r,
@@ -959,10 +975,10 @@ pub fn layout_rows(
     let area = Rect::new(bar.x, bar.y + top, bar.w, bar.h - top);
     let total: f32 = rows.iter().map(|r| r.height()).sum();
     let offset = scroll.clamp(0.0, (total - area.h).max(0.0));
-    let grouped = rows.iter().any(|r| matches!(r, Row::Header(_)));
     let inset = Inset {
-        title: if grouped { GROUP_INDENT } else { 0.0 },
+        title: SIDEBAR_TITLE,
         end: SIDEBAR_END,
+        trail: SIDEBAR_TRAIL,
     };
     let mut tabs = vec![tab_rects(Rect::new(bar.x, area.y, 0.0, 0.0)); count];
     let mut headers = Vec::new();
@@ -984,11 +1000,12 @@ pub fn layout_rows(
     // 加号在头部右端；放不下（侧栏窄到红绿灯右边没地方）时宽度为 0，不画、点不到。
     let span = (bar.x + reserve.clamp(0.0, bar.w), bar.x + bar.w);
     let b = header_buttons(span, bar.y, header, Anchor::End(BUTTON_INSET), false);
-    // 分组按钮在节标题那一行的右端，和头部的加号对齐。侧栏最窄时也放得下。
+    // 分组按钮在节标题那一行的右端，和头部的加号对齐，贴着行底（这一行的内容比正中低，
+    // SECTION_MID）。侧栏最窄时也放得下。
     let bh = BUTTON_H.min(section.h);
     let group = Rect::new(
         section.x + section.w - BUTTON_INSET - BUTTON_W,
-        section.y + (section.h - bh) / 2.0,
+        section.y + section.h - bh,
         if section.w >= BUTTON_W + 2.0 * BUTTON_INSET {
             BUTTON_W
         } else {
@@ -1031,10 +1048,12 @@ pub(crate) fn tab_rects(tab: Rect) -> TabRects {
 /// 侧栏的一行比 tab 栏的 tab 多往里缩的长度。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Inset {
-    /// 标题：分组时让出折叠箭头那一格（[`GROUP_INDENT`]）。
+    /// 标题（[`SIDEBAR_TITLE`]）。
     pub title: f32,
     /// 右边那一格（[`SIDEBAR_END`]）。
     pub end: f32,
+    /// 标题的右边比右边那一格多让出的长度（[`SIDEBAR_TRAIL`]）。
+    pub trail: f32,
 }
 
 impl Inset {
@@ -1043,6 +1062,7 @@ impl Inset {
         Self {
             title: self.title * k,
             end: self.end * k,
+            trail: self.trail * k,
         }
     }
 }
@@ -1053,7 +1073,12 @@ pub(crate) fn indented(tab: Rect, inset: Inset) -> TabRects {
     let slot_x = tab.x + tab.w - PAD_X - inset.end - SLOT;
     let slot = Rect::new(slot_x, mid - SLOT / 2.0, SLOT, SLOT);
     let title_x = tab.x + PAD_X + inset.title;
-    let title = Rect::new(title_x, tab.y, (slot.x - GAP - title_x).max(0.0), tab.h);
+    let title = Rect::new(
+        title_x,
+        tab.y,
+        (slot.x - GAP - inset.trail - title_x).max(0.0),
+        tab.h,
+    );
     TabRects { tab, title, slot }
 }
 
@@ -1232,12 +1257,10 @@ fn build_chrome(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &
             // 按下就弹菜单，菜单开着时指针还在按钮上，悬停的底色一直亮着。
             let hovered = model.hovered == Some(Hit::GroupMenu);
             header_button(ui, layout.group, hovered, colors);
-            let color = if hovered {
-                colors.text
-            } else {
-                colors.text_dim
-            };
-            group_icon(ui, layout.group, color);
+            let color = if hovered { colors.text } else { faint(colors) };
+            // 按钮贴着行底，图标和节标题的文字对齐，不在按钮正中。
+            let cy = layout.section.y + SECTION_MID;
+            group_icon(ui, layout.group.x + layout.group.w / 2.0, cy, color);
         }
         if layout.plus.w > 0.0 {
             let hovered = model.hovered == Some(Hit::Plus);
@@ -1301,14 +1324,18 @@ fn header_button(ui: &mut UiList, r: Rect, hovered: bool, colors: &UiColors) {
     }
 }
 
-/// 分组按钮的图标：分层的列表，两组，每组一条顶格的"标题"线、一条缩进的"tab"线，就是侧栏
-/// 分组后的样子。四根圆头细条拼成，和开关的图标一样不用 kelp-render 的图标。
-fn group_icon(ui: &mut UiList, button: Rect, color: Rgba) {
-    let b = centered(button, ICON, ICON);
-    let line = |x: f32, y: f32| Rect::new(b.x + x, b.y + y, ICON - 0.5 - x, GROUP_ICON_STROKE);
-    for (x, y) in [(0.5, 1.0), (3.0, 4.0), (0.5, 7.0), (3.0, 10.0)] {
+/// 分组按钮的图标，中心在 (`cx`, `cy`)：三根居中、一根比一根短的圆头细条（筛选的样子），和开关的图标一样不用
+/// kelp-render 的图标。
+fn group_icon(ui: &mut UiList, cx: f32, cy: f32, color: Rgba) {
+    for (w, dy) in [(8.5, -3.5), (6.5, 0.0), (5.0, 3.5)] {
+        let line = Rect::new(
+            cx - w / 2.0,
+            cy + dy - GROUP_ICON_STROKE / 2.0,
+            w,
+            GROUP_ICON_STROKE,
+        );
         ui.rect(
-            line(x, y),
+            line,
             RectStyle {
                 fill: Some(color),
                 border: None,
@@ -1436,7 +1463,18 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
     } else {
         colors.separator
     };
-    ui.hairline(layout.border, border);
+    // 侧栏的分隔线 1 pt 宽，和分屏的分隔线一样；tab 在上方时栏底是一条细线。
+    if layout.vertical {
+        ui.rect(
+            layout.border,
+            RectStyle {
+                fill: Some(border),
+                ..Default::default()
+            },
+        );
+    } else {
+        ui.hairline(layout.border, border);
+    }
     draw_section(ui, layout, colors);
 
     ui.push_clip(layout.area);
@@ -1445,7 +1483,7 @@ fn build_bar(ui: &mut UiList, model: &TabBarModel, layout: &Layout, colors: &UiC
         dashed_outline(
             ui,
             tab_background(layout, slot),
-            TAB_RADIUS,
+            tab_radius(layout),
             colors.text_dim,
         );
     }
@@ -1584,6 +1622,7 @@ fn morph_style(
     let r = rects.tab;
     let inset = tab_background(layout, r);
     let lerp = |a: f32, b: f32| a + (b - a) * t;
+    let radius = tab_radius(layout);
     let bg = Rect::new(
         lerp(inset.x, r.x),
         lerp(inset.y, r.y),
@@ -1601,7 +1640,7 @@ fn morph_style(
         MorphStyle {
             bg,
             fill: mix(colors.tab_active_bg, backdrop, t),
-            radius: lerp(TAB_RADIUS, MORPH_IMAGE_RADIUS),
+            radius: lerp(radius, MORPH_IMAGE_RADIUS),
             shadow,
             image: t,
             title: (1.0 - 2.0 * t).clamp(0.0, 1.0),
@@ -1610,7 +1649,7 @@ fn morph_style(
         MorphStyle {
             bg,
             fill: colors.tab_active_bg,
-            radius: TAB_RADIUS,
+            radius,
             shadow,
             image: 0.0,
             title: 1.0,
@@ -1716,7 +1755,7 @@ fn draw_tab(
             RectStyle {
                 fill: Some(fill),
                 border: None,
-                radius: TAB_RADIUS,
+                radius: tab_radius(layout),
             },
         );
     }
@@ -1789,15 +1828,21 @@ fn draw_tab(
 /// 状态图标：tab 右边那一格，收起的组标题也用。
 fn draw_status(ui: &mut UiList, icon: Rect, status: TabStatus, colors: &UiColors) {
     let dot = centered(icon, DOT, DOT);
+    let spinner = centered(icon, SPINNER, SPINNER);
     match status {
-        TabStatus::Working => ui.animated().icon(icon, Icon::Spinner, colors.text_dim),
-        TabStatus::Blocked(_) => ui.icon(dot, Icon::Dot, colors.status_blocked),
+        TabStatus::Working => ui
+            .animated()
+            .icon(spinner, Icon::Spinner, spinner_color(colors)),
+        TabStatus::Blocked(_) => ui.icon(icon, Icon::Hand, colors.status_blocked),
         TabStatus::Done => ui.icon(dot, Icon::Dot, colors.status_done),
         TabStatus::DoneSeen => {}
         TabStatus::Error => ui.icon(icon, Icon::Warning, colors.status_error),
-        // 比转圈、淡勾醒目，又没有 Blocked 急：不带颜色、但不淡（term-notify.md §11.6）。
-        TabStatus::Bell => ui.icon(icon, Icon::Speaker, colors.text),
     }
+}
+
+/// 转圈的亮弧：比 `text_dim` 亮一档（文字色占七成五），在一圈淡环上看得清在转。
+fn spinner_color(colors: &UiColors) -> Rgba {
+    mix(colors.text, colors.tab_bar_bg, 0.25)
 }
 
 /// 侧栏节标题那一行的文字（分组按钮由 [`build_chrome`] 画）：和组标题同一种字，左边对齐组
@@ -1815,10 +1860,14 @@ fn draw_section(ui: &mut UiList, layout: &Layout, colors: &UiColors) {
     };
     let title = Rect::new(x, r.y, (end - x).max(0.0), r.h);
     ui.push_clip(title);
+    let style = TextStyle {
+        size_pt: SECTION_PT,
+        ..header_style(Weight::Semibold, colors.text_dim)
+    };
     ui.text(
-        [title.x, text_baseline(r, HEADER_PT)],
+        [title.x, r.y + SECTION_MID + SECTION_PT * 0.36],
         SECTION_TITLE,
-        &header_style(Weight::Semibold, colors.text_dim),
+        &style,
         TextLayout {
             max_width: Some(title.w),
             overflow: Overflow::Ellipsis,
@@ -1828,8 +1877,10 @@ fn draw_section(ui: &mut UiList, layout: &Layout, colors: &UiColors) {
 }
 
 /// 画一个组标题（`docs/design/sidebar-groups.md` §7）：左边是折叠箭头（展开朝下、收起朝右），
-/// 文件夹组接着画一个文件夹，Needs Attention 接着画一只举起的手，然后是标题。收起时右边那一格画组里最急的状态，
-/// 和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在收起的组上时也有。
+/// 文件夹组接着画一个文件夹，Needs Attention 画一只举起的手，然后是标题。箭头和图标比标题淡一档
+/// （[`faint`]），标题和没选中的 tab 一样，都是常规字重：组标题只是分隔，不和 tab 抢。收起时右边
+/// 那一格画组里最急的状态，和 tab 的状态图标在同一列。悬停时有底色，告诉用户能点；拖着 tab 落在
+/// 收起的组上时也有。
 fn draw_header(
     ui: &mut UiList,
     layout: &Layout,
@@ -1845,47 +1896,51 @@ fn draw_header(
             RectStyle {
                 fill: Some(colors.tab_hover_bg),
                 border: None,
-                radius: TAB_RADIUS,
+                radius: ROW_RADIUS,
             },
         );
     }
-    // 和 tab 用同一套格子：箭头对齐 tab 标题的开头，状态对齐 tab 的状态图标。
-    let rects = indented(
-        r,
-        Inset {
-            title: 0.0,
-            ..layout.inset
-        },
-    );
-    let icon_at = |x: f32| Rect::new(x, r.y + (r.h - ICON) / 2.0, ICON, ICON);
-    let mut x = rects.title.x;
+    let mid = r.y + HEADER_MID;
+    let icon_at =
+        |cx: f32, size: f32| Rect::new(r.x + cx - size / 2.0, mid - size / 2.0, size, size);
     let chevron = if header.collapsed {
         Icon::ChevronRight
     } else {
         Icon::Chevron
     };
-    ui.icon(icon_at(x), chevron, colors.text_dim);
-    x += ICON + HEADER_GAP;
-    if header.folder {
-        ui.icon(icon_at(x), Icon::Folder, colors.text_dim);
-        x += ICON + HEADER_GAP;
-    }
-    if header.attention {
-        ui.icon(icon_at(x), Icon::Hand, colors.text_dim);
-        x += ICON + HEADER_GAP;
-    }
+    let faint = faint(colors);
+    ui.icon(icon_at(HEADER_CHEVRON_X, CHEVRON), chevron, faint);
+    let icon = if header.attention {
+        Some(Icon::Hand)
+    } else {
+        header.folder.then_some(Icon::Folder)
+    };
+    let x = match icon {
+        Some(icon) => {
+            ui.icon(icon_at(HEADER_ICON_X, ICON), icon, faint);
+            r.x + HEADER_TEXT_X
+        }
+        None => r.x + HEADER_ICON_X - ICON / 2.0,
+    };
+    // 状态和 tab 的状态图标同一列（[`indented`]）。
+    let rects = indented(r, layout.inset);
     if let Some(status) = header.status {
-        draw_status(ui, rects.status_icon(), status, colors);
+        let slot = rects.slot;
+        draw_status(
+            ui,
+            Rect::new(slot.x + (SLOT - ICON) / 2.0, mid - ICON / 2.0, ICON, ICON),
+            status,
+            colors,
+        );
     }
 
-    let style = |weight| header_style(weight, colors.text_dim);
-    let baseline = text_baseline(r, HEADER_PT);
     let title = Rect::new(x, r.y, (rects.slot.x - GAP - x).max(0.0), r.h);
     ui.push_clip(title);
+    // 小写字母的中线比图标中心低一点。
     ui.text(
-        [title.x, baseline],
+        [title.x, mid + HEADER_PT * 0.41],
         &header.title,
-        &style(Weight::Semibold),
+        &header_style(Weight::Regular, colors.text_dim),
         TextLayout {
             max_width: Some(title.w),
             overflow: Overflow::Ellipsis,
@@ -1895,7 +1950,12 @@ fn draw_header(
     ui.pop_clip();
 }
 
-/// 组标题和组标签的字：组名半粗，组标签上的个数常规。
+/// 比 `text_dim` 再淡一档的颜色：文字色占四成。组标题的箭头和图标用它。
+fn faint(colors: &UiColors) -> Rgba {
+    mix(colors.text, colors.tab_bar_bg, 0.6)
+}
+
+/// 组标题和组标签的字。
 fn header_style(weight: Weight, color: Rgba) -> TextStyle {
     TextStyle {
         font: UiFont::System,
@@ -2065,9 +2125,9 @@ fn tab_background(layout: &Layout, t: Rect) -> Rect {
     if layout.vertical {
         Rect::new(
             t.x + SIDE_INSET,
-            t.y + 2.0,
+            t.y + ROW_INSET_Y,
             t.w - 2.0 * SIDE_INSET,
-            t.h - 4.0,
+            t.h - 2.0 * ROW_INSET_Y,
         )
     } else {
         Rect::new(
@@ -2076,6 +2136,15 @@ fn tab_background(layout: &Layout, t: Rect) -> Rect {
             t.w - 4.0,
             t.h - 2.0 * TAB_INSET_Y,
         )
+    }
+}
+
+/// tab 底色（[`tab_background`]）的圆角。
+fn tab_radius(layout: &Layout) -> f32 {
+    if layout.vertical {
+        ROW_RADIUS
+    } else {
+        TAB_RADIUS
     }
 }
 
@@ -2613,14 +2682,14 @@ mod tests {
             titlebar_height: H,
             fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
-            sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+            sidebar_width: 220.0,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
             corner_items: CornerItems::NONE,
         })
     }
 
-    /// 分组时按行排：组标题 24 pt、tab 一行照旧，组内按给的顺序；不在行里的 tab（收起的组里
+    /// 分组时按行排：组标题 26 pt、tab 一行照旧，组内按给的顺序；不在行里的 tab（收起的组里
     /// 藏起来的）是零大小的矩形，点不到。点组标题是 Header。
     #[test]
     fn grouped_rows_stack_headers_and_tabs() {
@@ -2631,38 +2700,37 @@ mod tests {
         let row = |y: f32, h: f32| Rect::new(0.0, TOP + y, 220.0, h);
         assert_eq!(
             l.headers,
-            [row(0.0, HEADER_HEIGHT), row(84.0, HEADER_HEIGHT)]
+            [row(0.0, HEADER_HEIGHT), row(102.0, HEADER_HEIGHT)]
         );
-        assert_eq!(l.tabs[2].tab, row(24.0, ROW_HEIGHT));
-        assert_eq!(l.tabs[0].tab, row(54.0, ROW_HEIGHT));
-        assert_eq!(l.tabs[1].tab, row(108.0, ROW_HEIGHT));
+        assert_eq!(l.tabs[2].tab, row(26.0, ROW_HEIGHT));
+        assert_eq!(l.tabs[0].tab, row(64.0, ROW_HEIGHT));
+        assert_eq!(l.tabs[1].tab, row(128.0, ROW_HEIGHT));
         assert_eq!((l.tabs[3].tab.w, l.tabs[3].tab.h), (0.0, 0.0), "hidden");
         assert_eq!(hit(&l, 100.0, TOP + 12.0), Some(Hit::Header(0)));
-        assert_eq!(hit(&l, 100.0, TOP + 90.0), Some(Hit::Header(1)));
+        assert_eq!(hit(&l, 100.0, TOP + 110.0), Some(Hit::Header(1)));
         assert_eq!(hit(&l, 100.0, TOP + 40.0), Some(Hit::Tab(2)));
-        assert_eq!(hit(&l, 100.0, TOP + 120.0), Some(Hit::Tab(1)));
-        assert_eq!(hit(&l, 100.0, TOP + 150.0), None, "below the last row");
-        // 节标题那一行在头部和第一行之间，高 28 pt（24 pt 的按钮上下各留 2 pt），分组按钮以外的
-        // 地方什么也不是。
-        assert_eq!(l.section, Rect::new(0.0, H, 220.0, 28.0));
+        assert_eq!(hit(&l, 100.0, TOP + 140.0), Some(Hit::Tab(1)));
+        assert_eq!(hit(&l, 100.0, TOP + 170.0), None, "below the last row");
+        // 节标题那一行在头部和第一行之间，高 27 pt（放得下 24 pt 的按钮），分组按钮以外的地方
+        // 什么也不是。
+        assert_eq!(l.section, Rect::new(0.0, H, 220.0, 27.0));
         assert_eq!(hit(&l, 100.0, H + 5.0), None, "the section row");
         let g = l.group;
         assert_eq!(hit(&l, g.x + 1.0, g.y + 1.0), Some(Hit::GroupMenu));
-        // 组里的 tab 标题缩进到箭头后面（+26），右边那一格不动。
-        assert_eq!(l.inset.title, 16.0);
-        assert_eq!(l.tabs[2].title.x, 26.0);
-        let flush = tab_rects(l.tabs[2].tab);
-        assert_eq!(l.tabs[2].slot, flush.slot);
-        assert_eq!(
-            l.tabs[2].title.x + l.tabs[2].title.w,
-            flush.title.x + flush.title.w,
-            "the title ends where it did"
-        );
-        // 不分组时每个 tab 一行，和原来的竖排一样，不缩进。
+        // 分组不分组，tab 标题都离侧栏左边 18 pt（底色左边往里 10 pt），比组标题的箭头靠右。
+        assert_eq!(l.inset.title, SIDE_INSET);
+        assert_eq!(l.tabs[2].title.x, 18.0);
         let plain = layout_rows(bar, H, 0.0, &[Tab(0), Tab(1)], 2, 0.0);
         assert_eq!(plain, layout_vertical(bar, H, 0.0, 2, 0.0));
         assert!(plain.headers.is_empty());
-        assert_eq!(plain.tabs[0].title.x, 10.0);
+        assert_eq!(
+            plain.tabs[0].title,
+            Rect {
+                y: plain.tabs[0].title.y,
+                ..l.tabs[2].title
+            }
+        );
+        assert_eq!(plain.tabs[0].slot.x, l.tabs[2].slot.x);
     }
 
     /// 分组时露出活动 tab、滚轮的范围都按行算：组标题也占高度，排在后面的组里的 tab 要多滚。
@@ -2898,19 +2966,17 @@ mod tests {
         assert_eq!(width(&header("a")), LABEL_MIN);
     }
 
-    /// 一个 tab 上只画一个状态，按 Blocked、没看过的 Done、Error、响铃、Working、看过的 Done 取第一个
-    /// （term-notify.md §11.3）。响铃的说明是 "Bell rang"。
+    /// 一个 tab 上只画一个状态，按 Blocked、没看过的 Done、Error、Working、看过的 Done 取第一个。
     #[test]
-    fn the_bell_ranks_below_the_urgent_states_and_above_working() {
+    fn the_summary_keeps_the_most_urgent_status() {
         use TabStatus::*;
-        let order = [Blocked(None), Done, Error, Bell, Working, DoneSeen];
+        let order = [Blocked(None), Done, Error, Working, DoneSeen];
         for (i, &high) in order.iter().enumerate() {
             for &low in &order[i + 1..] {
                 assert_eq!(TabStatus::summary([Some(low), Some(high)]), Some(high));
                 assert_eq!(TabStatus::summary([Some(high), Some(low)]), Some(high));
             }
         }
-        assert_eq!(Bell.tooltip(false), "Bell rang");
     }
 
     /// 横排时 tab 之间的竖线画在画面上挨着的两个 tab 之间：分组时按位置找，中间隔着组标签的不算。
@@ -3200,7 +3266,7 @@ mod tests {
                 titlebar_height: H,
                 fullscreen: false,
                 buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
-                sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+                sidebar_width: 220.0,
                 sidebar_collapsed: collapsed,
                 min_grid_width: 0.0,
                 corner_items: CornerItems::NONE,
@@ -3476,9 +3542,7 @@ mod tests {
         );
         // 加号右边的空白是栏的底色。
         assert_eq!(at(w - 4.0, 2.0), colors.tab_bar_bg);
-        // blocked 的圆点和 error 的三角在图标格子中心附近。
         let center = |r: Rect| at(r.x + r.w / 2.0, r.y + r.h / 2.0);
-        assert_eq!(center(l.tabs[1].status_icon()), colors.status_blocked);
         // 三角是空心的，中心可能正好是底色，所以数图标格子里有多少像素不是底色。
         let inked_on = |r: Rect, bg: Rgba| {
             let (x0, y0) = (r.x as u32, r.y as u32);
@@ -3509,6 +3573,11 @@ mod tests {
                 .flat_map(|dy| (0..(r.w as u32 * 2)).map(move |dx| (dx, dy)))
                 .any(|(dx, dy)| at(r.x + dx as f32 / scale, r.y + dy as f32 / scale) == c)
         };
+        // blocked 是一只手（线条，中心可能是底色），画在图标格子里。
+        assert!(
+            tinted(l.tabs[1].status_icon(), colors.status_blocked),
+            "the blocked hand is not drawn"
+        );
         // 标题截到那一格左边 GAP 处：那一格和标题之间那一条里没有字，标题一直画到那条缝。
         let t = l.tabs[6];
         let between = Rect::new(t.slot.x - GAP, t.slot.y, GAP, t.slot.h);
@@ -3543,96 +3612,6 @@ mod tests {
             !tinted(l.tabs[5].status_icon(), colors.status_done),
             "seen check uses the done color"
         );
-    }
-
-    /// 响过铃的 tab 上画喇叭（term-notify.md §11.6），上方的 tab 条和侧栏都画在右边那一格：用不淡的
-    /// 文字色（实心的部分正好是这个颜色），不用转圈、淡勾的淡色。
-    #[test]
-    fn a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar() {
-        crate::test_util::with_deadline(
-            "a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar_body",
-            crate::test_util::GPU_DEADLINE,
-            a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar_body,
-        );
-    }
-
-    fn a_rung_tab_draws_a_speaker_on_top_and_in_the_sidebar_body() {
-        use std::sync::Arc;
-
-        use kelp_render::{FrameOutcome, GpuContext, Renderer};
-
-        let scale = 2.0;
-        let (w, h) = (640.0_f32, 400.0_f32);
-        let mut renderer = Renderer::new_offscreen(
-            GpuContext::new().unwrap(),
-            ((w * scale) as u32, (h * scale) as u32),
-            f64::from(scale),
-            crate::setup::render_config(&crate::config::Config::default()),
-            Arc::new(|| {}),
-        )
-        .unwrap();
-        let colors = kelp_render::theme::Theme::dark().ui;
-        let item = |title: &str, status| TabItem {
-            title: title.into(),
-            status,
-            exited: false,
-            bypass: false,
-        };
-        let model = TabBarModel {
-            share: None,
-            tabs: vec![item("~", None), item("make", Some(TabStatus::Bell))],
-            active: 0,
-            hovered: None,
-            dragging: None,
-            morph: None,
-            drop_slot: None,
-            faded: None,
-            hidden: None,
-            floating: None,
-            resizing_sidebar: false,
-            renaming: None,
-            collapsing_sidebar: false,
-            sliding: false,
-            groups: Vec::new(),
-        };
-        let top = layout(2, w, 0);
-        let side = vertical(Rect::new(0.0, 0.0, 220.0, h), 0.0, 2, 0);
-        for (what, l) in [("top", top), ("sidebar", side)] {
-            let mut ui = UiList::new(renderer.text_measurer());
-            build(&mut ui, &model, &l, &colors);
-            let mut outcome = FrameOutcome::Skipped(kelp_render::SkipReason::Timeout);
-            for _ in 0..200 {
-                let mut frame = renderer.begin_frame();
-                frame.ui(&mut ui);
-                outcome = frame.present();
-                if !matches!(outcome, FrameOutcome::NeedsRedraw(_)) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            assert!(matches!(outcome, FrameOutcome::Presented(_)), "{outcome:?}");
-            let (pw, _, px) = renderer.read_offscreen().unwrap();
-            let r = l.tabs[1].status_icon();
-            let (w, h) = ((r.w * scale) as u32, (r.h * scale) as u32);
-            let count = |c: Rgba, columns: std::ops::Range<u32>| {
-                let (x0, y0) = ((r.x * scale) as u32, (r.y * scale) as u32);
-                (0..h)
-                    .flat_map(|dy| columns.clone().map(move |dx| (dx, dy)))
-                    .filter(|&(dx, dy)| {
-                        let i = (((y0 + dy) * pw + x0 + dx) * 4) as usize;
-                        Rgba::rgb(px[i], px[i + 1], px[i + 2]) == c
-                    })
-                    .count()
-            };
-            let (left, right) = (count(colors.text, 0..w / 2), count(colors.text, w / 2..w));
-            assert!(left + right > 40, "{what}: no speaker in the text color");
-            // 左半边是实心的喇叭，右半边只有一道声波：左右对称的图标（圆点）过不了。
-            assert!(
-                left > 2 * right,
-                "{what}: {left} vs {right} is not a speaker"
-            );
-            assert_eq!(count(colors.text_dim, 0..w), 0, "{what}: drawn dim");
-        }
     }
 
     /// tab 多到要平移、平移到最右：滚到红绿灯那一块下面的 tab 的分隔线被整排 tab 的 clip
@@ -3888,11 +3867,11 @@ mod tests {
             x.map(|x| (x + 1) as f32 / scale)
         };
 
-        // tab 标题：缩进那一段空着；截断的省略号画到标题区的末尾附近，不进右边那一格。
+        // tab 标题：标题前面那一段空着；截断的省略号画到标题区的末尾附近，不进右边那一格。
         let t = l.tabs[0];
-        assert_eq!(t.title.x, 26.0);
+        assert_eq!(t.title.x, 18.0);
         assert_eq!(
-            inked(Rect::new(t.tab.x, t.tab.y, 26.0, t.tab.h)),
+            inked(Rect::new(t.tab.x, t.tab.y, 18.0, t.tab.h)),
             0,
             "the indent is drawn on"
         );
@@ -3906,22 +3885,11 @@ mod tests {
         .unwrap();
         assert!(ink <= end && ink > end - 12.0, "{ink} vs {end}");
 
-        // 组名：截断在个数前面，中间隔着 GAP。
+        // 组名（没有文件夹）：从图标那一格开始，截断在右边那一格前面，中间隔着 GAP。
         let r = l.headers[0];
-        let rects = tab_rects(r);
-        let count_style = TextStyle {
-            font: UiFont::System,
-            size_pt: HEADER_PT,
-            weight: Weight::Regular,
-            color: colors.text_dim,
-        };
-        let whole = TextLayout {
-            max_width: None,
-            overflow: Overflow::Clip,
-        };
-        let count_x = rects.slot.x - COUNT_INSET - ui.measure("12", &count_style, whole).width;
-        let name_x = rects.title.x + ICON + HEADER_GAP;
-        let name_end = count_x - GAP;
+        let rects = indented(r, l.inset);
+        let name_x = r.x + HEADER_ICON_X - ICON / 2.0;
+        let name_end = rects.slot.x - GAP;
         let ink = right_ink(Rect::new(name_x, r.y, name_end - name_x, r.h)).unwrap();
         assert!(
             ink > name_end - 12.0,
@@ -3930,11 +3898,11 @@ mod tests {
         assert_eq!(
             inked(Rect::new(name_end, r.y, GAP - 0.5, r.h)),
             0,
-            "the name runs into the count"
+            "the name runs into the slot"
         );
 
         // 跟着指针的 tab：活动 tab 的底色上，缩进那一段（标题平时开始的地方）没有字。
-        let band = Rect::new(floating.x + 12.0, floating.y + 8.0, 12.0, floating.h - 16.0);
+        let band = Rect::new(floating.x + 10.0, floating.y + 8.0, 6.0, floating.h - 16.0);
         let band = pixels(band);
         assert!(
             band.iter().all(|(_, c)| *c == band[0].1),
@@ -4265,21 +4233,20 @@ mod tests {
                 .max();
             x.map(|x| (x + 1) as f32 / scale)
         };
-        let row = |g: usize| {
-            indented(
-                l.headers[g],
-                Inset {
-                    title: 0.0,
-                    ..l.inset
-                },
+        let row = |g: usize| indented(l.headers[g], l.inset);
+        let icon_at = |g: usize, cx: f32, size: f32| {
+            let r = l.headers[g];
+            Rect::new(
+                r.x + cx - size / 2.0,
+                r.y + HEADER_MID - size / 2.0,
+                size,
+                size,
             )
         };
-        let icon_at = |g: usize, x: f32| {
-            let r = l.headers[g];
-            Rect::new(x, r.y + (r.h - ICON) / 2.0, ICON, ICON)
-        };
-        let chevron = |g: usize| icon_at(g, row(g).title.x);
-        let hand = |g: usize| icon_at(g, row(g).title.x + ICON + HEADER_GAP);
+        let chevron = |g: usize| icon_at(g, HEADER_CHEVRON_X, CHEVRON);
+        let hand = |g: usize| icon_at(g, HEADER_ICON_X, ICON);
+        // 有图标时组名从 HEADER_TEXT_X 开始，没有时从图标那一格开始。
+        let icon_shift = HEADER_TEXT_X - (HEADER_ICON_X - ICON / 2.0);
 
         // 箭头：都画了，展开和收起的不一样。
         for g in 0..4 {
@@ -4300,7 +4267,7 @@ mod tests {
         assert!(inked(chevron(5)) > 10, "a half-faded header is not drawn");
         assert_ne!(pixels(chevron(5)), pixels(chevron(3)), "not faded");
 
-        // 手：画在箭头后面，同一个标题往后挪一个图标加间距。
+        // 手：画在箭头后面，同一个标题往后挪（icon_shift）。
         assert!(inked(hand(0)) > 10, "no hand");
         assert_ne!(
             pixels(hand(0)),
@@ -4313,10 +4280,10 @@ mod tests {
         };
         let shift = title_end(0) - title_end(3);
         assert!(
-            (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
+            (shift - icon_shift).abs() <= 1.0,
             "the title moved {shift} pt"
         );
-        // 文件夹：画在手的位置，样子不同；组名一样往后挪，从 +42 开始。
+        // 文件夹：画在手的位置，样子不同；组名一样往后挪。
         assert!(inked(hand(6)) > 10, "no folder");
         assert_ne!(
             pixels(hand(6)),
@@ -4325,7 +4292,7 @@ mod tests {
         );
         let shift = title_end(6) - title_end(3);
         assert!(
-            (shift - (ICON + HEADER_GAP)).abs() <= 1.0,
+            (shift - icon_shift).abs() <= 1.0,
             "the folder's title moved {shift} pt"
         );
 
@@ -4358,13 +4325,11 @@ mod tests {
         }
 
         // 收起的组在右边那一格画最急的状态；展开的不画。
-        let s = row(1).status_icon();
-        assert_eq!(
-            at(
-                ((s.x + s.w / 2.0) * scale) as u32,
-                ((s.y + s.h / 2.0) * scale) as u32
-            ),
-            colors.status_blocked
+        assert!(
+            pixels(row(1).slot)
+                .iter()
+                .any(|(_, c)| *c == colors.status_blocked),
+            "a collapsed group shows no status"
         );
         assert_eq!(inked(row(0).slot), 0, "expanded groups show no status");
         assert_eq!(inked(row(3).slot), 0);
@@ -5021,7 +4986,14 @@ mod tests {
             [0, 1].map(|i| {
                 let s = l.tabs[i].slot;
                 let center = at(s.x + s.w / 2.0, s.y + s.h / 2.0);
-                if center == colors.status_blocked {
+                // blocked 的手是线条，看格子里有没有它的颜色。
+                let hand = (0..(s.h * scale) as u32).any(|dy| {
+                    (0..(s.w * scale) as u32).any(|dx| {
+                        at(s.x + dx as f32 / scale, s.y + dy as f32 / scale)
+                            == colors.status_blocked
+                    })
+                });
+                if hand {
                     "status"
                 } else if backgrounds.contains(&center) {
                     "empty"
@@ -5291,7 +5263,7 @@ mod tests {
             titlebar_height: H,
             fullscreen: false,
             buttons: Some(Rect::new(9.0, 9.0, 60.0, 14.0)),
-            sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+            sidebar_width: 220.0,
             sidebar_collapsed: collapsed,
             min_grid_width: 300.0,
             corner_items: CornerItems::NONE,
@@ -5381,8 +5353,8 @@ mod tests {
             let what = format!("{placement:?} collapsed={collapsed}");
             let c = side_chrome(placement, 1000.0, collapsed);
             let l = layout_for(&c, 3, 0.0);
-            assert_eq!(l.toggle, button(x), "{what}");
-            assert_eq!(l.plus, button(x + step), "{what}");
+            assert_eq!(l.plus, button(x), "{what}");
+            assert_eq!(l.toggle, button(x + step), "{what}");
             assert_eq!(l.collapsed, collapsed, "{what}");
             assert_eq!(l.right, placement == TabPlacement::Right, "{what}");
             // 分组按钮在头部下面节标题那一行的右端，和头部右端的按钮对齐。折叠时没有。
@@ -5390,7 +5362,7 @@ mod tests {
                 false => {
                     let b = l.bar;
                     let gx = b.x + b.w - BUTTON_INSET - BUTTON_W;
-                    let gy = H + (SECTION_HEIGHT - BUTTON_H) / 2.0;
+                    let gy = H + SECTION_HEIGHT - BUTTON_H;
                     assert_eq!(l.section, Rect::new(b.x, H, b.w, SECTION_HEIGHT), "{what}");
                     assert_eq!(l.group, Rect::new(gx, gy, BUTTON_W, BUTTON_H), "{what}");
                     let (cx, cy) = center(l.group);
@@ -5421,9 +5393,9 @@ mod tests {
                 assert_eq!(hit(&l, gx, gy), Some(Hit::Grip), "{what}");
                 // 分隔条往侧栏里伸 8 pt，和靠它那个按钮的边上 3 pt 重叠：那里点的是按钮
                 let button = if placement == TabPlacement::Left {
-                    (l.plus, Hit::Plus)
-                } else {
                     (l.toggle, Hit::SidebarToggle)
+                } else {
+                    (l.plus, Hit::Plus)
                 };
                 let shared = overlap(g, button.0);
                 assert_eq!(shared, 3.0 * BUTTON_H, "{what}");
@@ -5459,8 +5431,12 @@ mod tests {
             let l = layout_for(&c, 2, 0.0);
             let what = format!("left, sidebar {}", c.tab_strip.w);
             assert!(l.toggle.w > 0.0 && l.plus.w > 0.0, "{what}");
-            assert_eq!(l.plus.x + l.plus.w, c.tab_strip.w - BUTTON_INSET, "{what}");
-            assert_eq!(l.plus.x - l.toggle.x, BUTTON_W + BUTTON_GAP, "{what}");
+            assert_eq!(
+                l.toggle.x + l.toggle.w,
+                c.tab_strip.w - BUTTON_INSET,
+                "{what}"
+            );
+            assert_eq!(l.toggle.x - l.plus.x, BUTTON_W + BUTTON_GAP, "{what}");
             assert_eq!(l.group.w, BUTTON_W, "{what}");
             assert_eq!(
                 l.group.x + l.group.w,
@@ -5511,9 +5487,9 @@ mod tests {
             let c = side_chrome(TabPlacement::Left, window, false);
             let l = layout_for(&c, 2, 0.0);
             assert_eq!(shown(&l), want, "left, sidebar {}", c.tab_strip.w);
-            let last = if l.plus.w > 0.0 { l.plus } else { l.toggle };
-            if last.w > 0.0 {
-                assert_eq!(last.x + last.w, c.tab_strip.w - BUTTON_INSET);
+            // 开关在右端，只剩它时也在那里。
+            if l.toggle.w > 0.0 {
+                assert_eq!(l.toggle.x + l.toggle.w, c.tab_strip.w - BUTTON_INSET);
             }
         }
         // 折叠：左侧布局在红绿灯右边排，右侧布局排在最右端、不越过红绿灯
@@ -5656,7 +5632,7 @@ mod tests {
                 titlebar_height: H,
                 fullscreen: false,
                 buttons: Some(LIGHTS),
-                sidebar_width: crate::chrome::DEFAULT_SIDEBAR,
+                sidebar_width: 220.0,
                 sidebar_collapsed: collapsed,
                 min_grid_width: 0.0,
                 corner_items: CornerItems::NONE,

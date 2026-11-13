@@ -394,7 +394,7 @@ fn derive_ui(
     });
     // 活动 tab 的标题画在 tab_active 上，text 对它也要够。tab_active 推导时往 text 混，
     // 所以先用 text 的原值推导 tab_active，再让 text 对它也达标
-    let mut tab_active = get("tab_active_background").unwrap_or(mix(chrome, text0, 0.12));
+    let mut tab_active = get("tab_active_background").unwrap_or(mix(chrome, text0, 0.08));
     // 失焦时介于 chrome 和终端背景之间：直接用背景的话，浅色主题失焦时 tab 栏和活动 tab 一样白
     let mut inactive = get("chrome_background_inactive").unwrap_or(mix(chrome, bg, 0.5));
     // 失焦时活动 tab 要认得出来：和失焦底色的对比度至少 1.1。优先调失焦底色（往远离活动 tab 的方向），
@@ -488,7 +488,7 @@ fn derive_ui(
     let status_blocked = pick("status_blocked", rgba(t.ansi[3]), &on_chrome, 3.0);
     let status_done = pick("status_done", rgba(t.ansi[4]), &on_chrome, 3.0);
     let status_error = pick("status_error", rgba(t.ansi[1]), &on_chrome, 3.0);
-    let border = get("border").unwrap_or(mix(chrome, text, 0.15));
+    let border = get("border").unwrap_or(mix(chrome, text, 0.18));
     UiColors {
         tab_bar_bg: chrome,
         chrome_inactive_bg: inactive,

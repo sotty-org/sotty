@@ -766,9 +766,9 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
     | text_dim | foreground 往 background 混 40%（§10.2） |
     | accent、status_blocked / done / error | palette[4]、[3] / [4] / [1]（§10.2） |
     | chrome_background_inactive | chrome 和 background 各一半（直接等于背景时，浅色主题失焦的 tab 栏和活动 tab 一样白） |
-    | tab_active_background | chrome 往 text 混 12% |
+    | tab_active_background | chrome 往 text 混 8% |
     | tab_hover_background | chrome 往 text 混 6% |
-    | border | chrome 往 text 混 15% |
+    | border | chrome 往 text 混 18% |
     | close_hover_background（不对用户开放） | tab_active 往 text 混 10% |
     | overlay_background | chrome，alpha 240 |
     | overlay_border、overlay_text | = border、= text |

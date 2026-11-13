@@ -1030,9 +1030,6 @@ pub struct Session {
     /// 测试用：下一张缩略图的线程收到这个才开始画（[`crate::thumbnail::Job::hold`]）。
     #[cfg(test)]
     thumb_hold: Option<mpsc::Receiver<()>>,
-    /// 测试用：[`Session::watching`] 被调了几次。
-    #[cfg(test)]
-    watch_checks: Cell<usize>,
     /// 磁盘上装了别的构建（[`Session::set_update_available`]）：角落里显示重启按钮。
     update: Option<UpdateInfo>,
     /// 测试用：[`Session::restart_requested`] 被调了几次。
@@ -1331,8 +1328,6 @@ impl Session {
             find_worker: Default::default(),
             #[cfg(test)]
             thumb_hold: None,
-            #[cfg(test)]
-            watch_checks: Cell::new(0),
             update: None,
             #[cfg(test)]
             restart_requests: 0,
@@ -1836,10 +1831,8 @@ struct TabBarKey {
 /// tab 上除了标题以外显示的东西（[`Session::tab_shown`]）。
 #[derive(Clone, PartialEq)]
 struct TabShown {
-    /// tab 上画的状态：pane 的状态合上响铃（[`TabStatus::summary`]）。
+    /// tab 上画的状态：各 pane 里最急的（[`TabStatus::summary`]）。
     status: Option<TabStatus>,
-    /// 只看 pane 的状态，不算响铃：组标签上最急的状态用它（term-notify.md §11.3）。
-    pane_status: Option<TabStatus>,
     exited: bool,
     bypass: bool,
     /// agent 给的说明（7501 的 msg 等），已经清理过；状态不显示说明时是 None
@@ -1852,14 +1845,12 @@ impl std::fmt::Debug for TabShown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             status,
-            pane_status,
             exited,
             bypass,
             detail,
         } = self;
         f.debug_struct("TabShown")
             .field("status", status)
-            .field("pane_status", pane_status)
             .field("exited", exited)
             .field("bypass", bypass)
             .field("detail_bytes", &detail.as_ref().map(String::len))
