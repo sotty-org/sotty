@@ -342,11 +342,7 @@ impl SettingsPage {
         }
     }
     fn sidebar(&self) -> f32 {
-        if self.width < 760.0 {
-            160.0
-        } else {
-            crate::chrome::DEFAULT_SIDEBAR
-        }
+        if self.width < 760.0 { 160.0 } else { 220.0 }
     }
     fn viewport(&self) -> Rect {
         Rect::new(

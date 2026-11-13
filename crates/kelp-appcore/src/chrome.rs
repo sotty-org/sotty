@@ -27,7 +27,7 @@ use crate::tabbar::{BUTTON_GAP, BUTTON_INSET_STRIP, BUTTON_W, SECTION_HEIGHT};
 pub const FALLBACK_STRIP: f32 = 32.0;
 /// 红绿灯右边到第一个 tab（或侧栏头部的内容）之间的间距。
 pub const BUTTONS_GAP: f32 = 8.0;
-pub const DEFAULT_SIDEBAR: f32 = 220.0;
+pub const DEFAULT_SIDEBAR: f32 = 228.0;
 pub const MIN_SIDEBAR: f32 = 160.0;
 pub const MAX_SIDEBAR: f32 = 400.0;
 /// 窗口太窄、网格不到 `min_grid_width` 时，侧栏最多缩到这么宽（还放得下状态图标、几个字和
@@ -586,7 +586,8 @@ mod tests {
             titlebar_height: 32.0,
             fullscreen: false,
             buttons: mac_buttons(),
-            sidebar_width: DEFAULT_SIDEBAR,
+            // 测试里的坐标按 220 宽的侧栏算，不跟着默认宽度变。
+            sidebar_width: 220.0,
             sidebar_collapsed: false,
             min_grid_width: 0.0,
             corner_items: CornerItems::NONE,
@@ -827,7 +828,7 @@ mod tests {
         };
         for placement in [TabPlacement::Left, TabPlacement::Right] {
             // 放得下：配置的宽度
-            assert_eq!(narrow(1000.0, placement).tab_strip.w, DEFAULT_SIDEBAR);
+            assert_eq!(narrow(1000.0, placement).tab_strip.w, 220.0);
             // 网格只剩 300：侧栏让出来
             let c = narrow(450.0, placement);
             assert_eq!(c.tab_strip.w, 150.0, "{placement:?}");
@@ -847,7 +848,7 @@ mod tests {
             min_grid_width: f32::NAN,
             ..input(TabPlacement::Left)
         });
-        assert_eq!(c.tab_strip.w, DEFAULT_SIDEBAR);
+        assert_eq!(c.tab_strip.w, 220.0);
     }
 
     /// 最小尺寸下网格正好是最小宽度，右侧布局时红绿灯落在标题条里、不压到侧栏上。
@@ -1211,7 +1212,7 @@ mod tests {
     /// 最小值，拖回来就不是了；松手收起后宽度是按下时的值，展开时回到它。右侧布局镜像。
     #[test]
     fn dragging_the_grip() {
-        let state = SidebarState::new(DEFAULT_SIDEBAR, false);
+        let state = SidebarState::new(220.0, false);
         let i = input(TabPlacement::Left);
         let c = layout_sidebar(&i, false);
         let limit = sidebar_limit(&i);
@@ -1243,7 +1244,7 @@ mod tests {
         assert_eq!(d.overshoot(1000.0, 150.0), None, "dragged back");
         assert_eq!(d.overshoot(1000.0, f32::NAN), None);
         let shut = d.collapsed();
-        assert_eq!(shut, SidebarState::new(DEFAULT_SIDEBAR, true));
+        assert_eq!(shut, SidebarState::new(220.0, true));
         assert_eq!(
             shut.toggled(),
             state,

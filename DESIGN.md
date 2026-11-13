@@ -51,6 +51,9 @@ not come back.
   successful finish, its dot the same unseen-finish as ours), and the decision was to drop the bell
   mark altogether: "那没有这个状态我们就不需要 icon 了". This reverses the 10-26 "可以加响铃提醒，
   用个喇叭图标".
+- 2026-11-13. Default sidebar width 228 pt (was 220): "默认宽度也改成 228". Users who never set
+  `sidebar_width` get their dragged width reset to 228 once, since the saved width only applies
+  while the config width is unchanged. The settings window keeps its own 220 pt sidebar.
 
 ## App icon
 
