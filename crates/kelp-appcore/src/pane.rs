@@ -248,8 +248,8 @@ pub struct Pane {
     /// 上面两个都没有时的后备：前台程序的名字，或者 shell 所在目录的最后一段（已清理，可能
     /// 是空的）。要查进程，所以限频算（[`TITLE_INTERVAL`]），不是每次显示都算。
     fallback_title: String,
-    /// 前台进程的名字（已清理，可能是空的）：在跑的程序，空闲时是 shell 自己。侧栏里右边那一格
-    /// 空着的 tab 在那里显示它。和后备标题一起限频算。
+    /// 前台在跑的 shell 以外的程序的名字（已清理）；shell 空闲时是空的。侧栏里右边那一格空着的
+    /// tab 在那里显示它。和后备标题一起限频算。
     pub program: String,
     /// 上次查前台进程（算后备标题、进程名）的时间。
     last_fallback: Option<std::time::Instant>,
@@ -1058,14 +1058,21 @@ impl Pane {
     fn query_foreground(&mut self, now: std::time::Instant) -> bool {
         self.last_fallback = Some(now);
         let pgid = self.foreground_pgid();
+        let busy = self.busy(pgid);
         // 进程名、目录名都可能带控制字符或者 bidi 字符，和程序设的标题一样清理。
         let program = pgid
+            .filter(|_| busy)
             .and_then(|g| u32::try_from(g).ok())
             .and_then(program_name)
             .map(|p| crate::tabbar::display_title(&p))
             .unwrap_or_default();
-        // 有标题时也算：程序把标题清空时马上有后备标题可换，不先闪一下 Shell。
-        self.fallback_title = self.fallback_label(pgid, &program);
+        // 后备标题：前台是别的程序时用它的名字（第 4 级），是 shell 时用目录（第 5 级）。有标题时
+        // 也算：程序把标题清空时马上有后备标题可换，不先闪一下 Shell。
+        self.fallback_title = if busy {
+            program.clone()
+        } else {
+            self.dir_title()
+        };
         let program_changed = program != self.program;
         self.program = program;
         let retitled = self.refresh_title();
@@ -1075,13 +1082,10 @@ impl Pane {
         program_changed || retitled
     }
 
-    /// 后备标题：前台（`pgid`）不是 shell 时用前台程序的名字 `program`（第 4 级），是 shell 时用
-    /// 工作目录的最后一段（第 5 级，家目录是 `~`）。目录按 [`Pane::working_dir`] 的顺序取，前台已经
-    /// 知道是 shell，从本机的 OSC 7 开始，ssh 里远端报的 OSC 7 不用。都没有时是空的。
-    fn fallback_label(&self, pgid: Option<i32>, program: &str) -> String {
-        if self.busy(pgid) {
-            return program.to_owned();
-        }
+    /// shell 在前台时的后备标题（第 5 级）：工作目录的最后一段，家目录是 `~`。目录按
+    /// [`Pane::working_dir`] 的顺序取，前台已经知道是 shell，从本机的 OSC 7 开始，ssh 里远端报的
+    /// OSC 7 不用。都没有时是空的。
+    fn dir_title(&self) -> String {
         let home = home();
         working_dir_of(|| Foreground::Shell, || self.cwd(), || self.shell_cwd())
             .map(|dir| crate::tabbar::display_title(&dir_label(&dir, home.as_deref())))
@@ -1101,7 +1105,7 @@ impl Pane {
     /// 5. 前台是 shell 时，工作目录的最后一段，家目录显示 `~`；
     /// 6. [`DEFAULT_TITLE`]。
     ///
-    /// 4、5 都是 `fallback_title`，按前台是谁二选一（[`Pane::fallback_label`]）。
+    /// 4、5 都是 `fallback_title`，按前台是谁二选一（[`Pane::query_foreground`]）。
     fn shown_title(&self) -> &str {
         [
             self.custom_title.as_deref().unwrap_or_default(),
@@ -3501,6 +3505,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let mut run = spawn_in("read x", Some(dir));
         settle_title(&mut run.pane, "srclle");
+        assert_eq!(run.pane.program, "", "an idle shell has no program name");
 
         let raw = Path::new("/Users/u");
         let home = Home::resolve(raw.to_owned());

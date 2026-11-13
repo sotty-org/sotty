@@ -216,7 +216,8 @@ pub struct TabItem {
     pub exited: bool,
     /// 前台的 agent 带着绕过权限确认的参数启动。不单独画，写在状态的 tooltip 里。
     pub bypass: bool,
-    /// 前台进程的名字（`Pane::program`），可能是空的：侧栏里右边那一格空着时画在那里。
+    /// 前台在跑的 shell 以外的程序（`Pane::program`），shell 空闲时是空的：侧栏里右边那一格空着时
+    /// 画在那里。
     pub program: String,
 }
 

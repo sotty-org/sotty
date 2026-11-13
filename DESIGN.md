@@ -58,6 +58,8 @@ not come back.
   listed as a question; Max: "为什么你不能定". It is part of matching the sidebar, so it was built:
   10 pt monospace in the faint color, right-aligned to the status column, sidebar only. Pane now
   queries its foreground process on activity even when a program sets the title.
+  Then: "但我感觉没必要显示 zsh". The idle shell shows nothing; only a program other than the
+  shell (vim, claude, sleep) is named.
 
 ## App icon
 
