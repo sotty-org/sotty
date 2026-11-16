@@ -188,6 +188,9 @@ __kelp_preexec() {
 }
 add-zsh-hook precmd __kelp_precmd
 add-zsh-hook preexec __kelp_preexec
+# Kelp: also report the directory on cd, which precmd misses in `cd dir && cmd` (the sidebar
+# groups tabs by it, and agent resume types exactly that line).
+add-zsh-hook chpwd __kelp_update_cwd
 add-zsh-hook precmd __kelp_add_bin_dir
 precmd_functions=(__kelp_add_bin_dir "${precmd_functions[@]:#__kelp_add_bin_dir}")
 
