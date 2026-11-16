@@ -119,3 +119,11 @@ not come back.
   the whole window in the sidebar color, fields and buttons one step lighter, selected or hovered
   two: "cool". Not yet judged: the open picker menu, which is now the page's color with only a
   border and shadow, and light themes.
+
+## Restart-to-update reminder
+
+- 2026-11-16. The corner restart button (clockwise arrow in a small square at the bottom of the
+  sidebar, tooltip "A new build of Kelp is installed. Restart to use it.") seen in the release app
+  after a new build was installed: "也太不起眼了，学一下 dia 的 更新提醒". Rejected as too quiet;
+  Dia's update reminder is the reference. Dia ships an `UpdateBanner` component (found in its
+  binary); its look is not yet captured.
