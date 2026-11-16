@@ -153,7 +153,7 @@ pub enum Answer {
     Cancel,
 }
 
-/// 确认框的样子。取消由 Esc 触发，回车不确认。
+/// 确认框的样子。取消由 Esc 触发，确认由回车触发。
 #[derive(Clone, PartialEq, Eq)]
 pub struct DialogSpec {
     pub title: String,

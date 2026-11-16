@@ -168,7 +168,8 @@ final class DialogPresenter: NSObject {
 
     /// 样式 warning（和 winit 前端一样）。确认框：取消先加，排在最右边；AppKit 只按标题
     /// "Cancel" 自动给 Esc，Return 也不会绑到第一个按钮上（kelp-platform 实测过），所以两个
-    /// 按钮的快捷键都显式写：取消是 Esc，确认不绑键（回车不确认）。提示只有一个 "OK"。
+    /// 按钮的快捷键都显式写：取消是 Esc，确认是回车（默认按钮，⌘W 之后直接回车就关）。提示只有
+    /// 一个 "OK"。
     static func alert(for spec: DialogSpec) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -179,7 +180,7 @@ final class DialogPresenter: NSObject {
             alert.addButton(withTitle: "OK")
         case .confirm:
             alert.addButton(withTitle: spec.cancel ?? "Cancel").keyEquivalent = "\u{1b}"
-            alert.addButton(withTitle: spec.confirm ?? "OK").keyEquivalent = ""
+            alert.addButton(withTitle: spec.confirm ?? "OK").keyEquivalent = "\r"
         }
         return alert
     }

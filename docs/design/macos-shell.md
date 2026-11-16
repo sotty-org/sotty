@@ -1367,7 +1367,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
     - 跑 `claude` 之类的 agent，tab 上的状态图标会变（IPC、进程探测）；
     - 有任务在跑时从 Dock 退出，先弹确认（terminate 请求）。
   - 第 6 步（确认全部改成 sheet）：`cargo run -p kelp-app`，开两个 tab，第 1 个跑 `sleep 600`：
-    - ⌘W、点 tab 上的 ×、tab 右键 Close、Close Other Tabs、⌘Q、点窗口的红色关闭按钮：确认都挂在窗口上（sheet），不再是屏幕中间的独立对话框。Esc 取消，回车不确认，点 Close/Quit 才执行；
+    - ⌘W、点 tab 上的 ×、tab 右键 Close、Close Other Tabs、⌘Q、点窗口的红色关闭按钮：确认都挂在窗口上（sheet），不再是屏幕中间的独立对话框。Esc 取消，回车或点 Close/Quit 执行；
     - 第 1 个 tab 的 ⌘W sheet 开着时按 ⌘Q：关 tab 的 sheet 收起，换成 "Quit Kelp?"；点 Cancel 后两个 tab 都在；
     - ⌘W sheet 开着时，在第 1 个 tab 里让 `sleep` 自己结束（另开终端 `pkill -f "sleep 600"`）：tab 关掉时 sheet 跟着收起；
     - 有任务在跑时切到别的 app，从 Dock 退出：Kelp 先来到前台，再弹 "Quit Kelp?"。【未验证】切回去之前先按过 ⌘Q、sheet 已经开着的情况：Dock 退出不再弹第二个，Kelp 来到前台，点 Quit 退出、点 Cancel 照常运行（系统的退出也被拒）；
@@ -1506,7 +1506,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
   - 就地改 tab 名字时拖一段文字到输入框上：文字进输入框，不进终端。
 - 退出和关窗（第二组）：
   - 空闲时 ⌘Q：直接退出，不问。
-  - 跑 `while :; do date; sleep 1; done`，按 ⌘Q：窗口上挂出确认 sheet（不是屏幕中间的对话框）；sheet 开着时 `date` 的输出照常刷新（modalPanel mode 下 tick 在跑）；Esc 取消、回车不确认；点 Cancel 后照常运行，再 ⌘Q 点 Quit 后退出。
+  - 跑 `while :; do date; sleep 1; done`，按 ⌘Q：窗口上挂出确认 sheet（不是屏幕中间的对话框）；sheet 开着时 `date` 的输出照常刷新（modalPanel mode 下 tick 在跑）；Esc 取消；点 Cancel 后照常运行，再 ⌘Q 按回车（或点 Quit）后退出。
   - 同样有任务在跑时点红色关闭按钮：先问；Cancel 后窗口还在。
   - 有任务在跑时切到别的 app，从 Dock 右键 Quit：Kelp 来到前台再问；Quit 退出，Cancel 照常运行。
   - 最后一个 tab 里 `exit`：app 退出。

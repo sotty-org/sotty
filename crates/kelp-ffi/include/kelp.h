@@ -498,7 +498,7 @@ typedef struct {
  *   提示   {"kind": "notice", "title": "…", "body": "…"}
  * 做成 NSAlert 的 sheet，样式 warning（和现在的 winit 前端一样）：
  *   确认框先加取消按钮（最右边），它的 keyEquivalent 设成 Esc；再加确认按钮，keyEquivalent
- *   设成空串（回车不确认）。按了确认是 KELP_ANSWER_CONFIRM，其余都是取消。
+ *   设成回车（默认按钮）。按了确认是 KELP_ANSWER_CONFIRM，其余都是取消。
  *   提示只有一个 "OK" 按钮。
  * 正文可能有链接全文、粘贴内容的摘要，Swift 不要写进日志。
  */
