@@ -52,7 +52,7 @@ final class DialogTests: XCTestCase {
         XCTAssertEqual(alert.informativeText, "A task is running.")
         // 第一个按钮排在最右边。
         XCTAssertEqual(alert.buttons.map(\.title), ["Cancel", "Quit"])
-        XCTAssertEqual(alert.buttons.map(\.keyEquivalent), ["\u{1b}", ""], "Return confirms nothing")
+        XCTAssertEqual(alert.buttons.map(\.keyEquivalent), ["\u{1b}", "\r"], "Esc cancels, Return confirms")
     }
 
     func testNoticeHasOnlyOK() throws {
