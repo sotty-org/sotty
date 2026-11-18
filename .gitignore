@@ -5,3 +5,4 @@ experiments/vt-bench/data/
 .DS_Store
 .claude/worktrees/
 macos/**/xcuserdata/
+/build/

@@ -2,7 +2,8 @@
 # 打包 Sotty.app：Swift 外壳（macos/Sotty.xcodeproj）的 Release 构建，链接 release 的 libsotty_ffi.a，
 # 带 `sotty` 命令行、shell integration 脚本（这两样由工程的 Run Script 放进去）和第三方许可全文；
 # 可执行文件都去掉符号表，dSYM 放在 Sotty.app 旁边。
-# 默认 ad-hoc 签名；环境变量 SOTTY_SIGN_IDENTITY 给了证书时用它签（本机自用，不公证，docs/design/macos-shell.md §4.4）。只打本机架构。
+# 默认 ad-hoc 签名；环境变量 SOTTY_SIGN_IDENTITY 给了证书时用它签（docs/design/macos-shell.md §4.4）：Apple Development
+# 证书是本机自用，Developer ID Application 证书是对外分发，开 hardened runtime 以便公证。只打本机架构。
 # 用法：scripts/package-macos.sh [输出目录]（-h 打印用法），默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
 set -eu
@@ -193,21 +194,29 @@ scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.ht
 # 签名。sotty-cli 和 framework 去了符号表、Resources 里加了许可，所以重签：由里到外，先签 sotty-cli
 # （标识用固定的 bundle id 式名字）和 framework，再签整个包（不加 --deep）。工程不开 hardened
 # runtime、没有 entitlements，重签和 Xcode 签的等价（【实测】两边 flags 都是 0x2(adhoc)，没有 runtime；
-# Xcode 签的 app 带一个空的 entitlements 字典，重签后没有，效果一样）。不公证。
+# Xcode 签的 app 带一个空的 entitlements 字典，重签后没有，效果一样）。公证不在这里做，由发布流水线
+# （apple-developer 的 `asc notarize sotty`）调这个脚本打包后再做。
 # 默认 ad-hoc（"-"）：系统给的权限（TCC）按 cdhash 认，每次重编都丢。SOTTY_SIGN_IDENTITY 给了钥匙串里
 # 的代码签名证书（名字或 SHA-1）时用它签，权限按 bundle id 加证书认，重编不丢；签完核对 designated
 # requirement 不是 cdhash，打印证书的 SHA-1；不连时间戳服务器（--timestamp=none）。
+# Developer ID Application 证书是对外分发用的，公证要求每个可执行件都开 hardened runtime、带时间戳。
+# hardened runtime 下，终端里跑的程序要麦克风、摄像头、Apple Events 等权限时算在 Sotty 头上，
+# Sotty.entitlements 声明了这些，否则系统直接拒绝、不弹框。
 identity=${SOTTY_SIGN_IDENTITY:--}
-sign() {
-    if [ "$identity" = - ]; then
-        codesign --force --sign - "$@"
-    else
-        codesign --force --sign "$identity" --timestamp=none "$@"
-    fi
-}
+entitlements=
+case $identity in
+    -) signing= ;;
+    "Developer ID Application"*)
+        signing="--options runtime --timestamp"
+        entitlements=macos/App/Sotty.entitlements
+        ;;
+    *) signing=--timestamp=none ;;
+esac
+# shellcheck disable=SC2086 # $signing 是要拆开的几个参数
+sign() { codesign --force --sign "$identity" $signing "$@"; }
 sign --identifier com.hjdmlabs.sotty.cli "$cli"
 sign "$app/Contents/Frameworks/SottyShell.framework"
-sign "$app"
+sign ${entitlements:+--entitlements "$entitlements"} "$app"
 codesign --verify --deep --strict "$app"
 [ "$identity" = - ] ||
     scripts/check-signature.sh "$app" "$app/Contents/Frameworks/SottyShell.framework" "$cli"
