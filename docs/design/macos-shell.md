@@ -1035,7 +1035,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | ad-hoc `codesign --sign -`，先签 kelp-cli 再签整个包，然后 `--verify --strict` | Xcode 设 `CODE_SIGN_IDENTITY=-`，kelp-cli 由 Run Script 用 `EXPANDED_CODE_SIGN_IDENTITY` 签；【实测】Release 包 `codesign --verify --strict --deep` 通过 |
 | 用 mktemp、ditto、mv 原子替换 | 不变 |
 
-以后上 Developer ID 和公证时，用 `xcodebuild archive` 加 `-exportArchive` 再加 `notarytool`。这是方案 (c) 选 Xcode 的一个理由。
+对外发布走 Developer ID 和公证（2026-11-18 起）：apple-developer 仓库的 `asc notarize kelp` 用 `KELP_SIGN_IDENTITY="Developer ID Application"` 调 `scripts/package-macos.sh build`，再重签外层、公证 .app、打 DMG、公证 DMG、按下载文件的方式审计，产物在 `build/`。用 Developer ID 证书签时，脚本给每个可执行件开 hardened runtime、带时间戳，app 带上 `macos/App/Kelp.entitlements`：hardened runtime 下，终端里的程序要麦克风、摄像头、Apple Events、通讯录、日历、位置、照片时算在 Kelp 头上，没声明就被系统直接拒绝。签名里会带账号的开发者名字和 Team ID。
 
 #### 本机自用的证书签名（KELP_SIGN_IDENTITY）
 
