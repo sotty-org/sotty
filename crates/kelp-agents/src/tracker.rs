@@ -295,10 +295,17 @@ impl PaneAgent {
         detail: Option<String>,
         now: Instant,
     ) {
-        self.signals[source as usize] = Some(Signal {
+        // 同一路 done 之后又是 done，说的是同一轮的结束（Claude 只剩后台 shell 时报的 done，
+        // shell 跑完再报一次）：保留原来的时刻，看过的 done 不会变回未读。
+        let slot = &mut self.signals[source as usize];
+        let at = match slot {
+            Some(old) if old.state == Some(AgentState::Done) && state == old.state => old.at,
+            _ => now,
+        };
+        *slot = Some(Signal {
             source,
             state,
-            at: now,
+            at,
             detail,
         });
     }
@@ -507,6 +514,21 @@ mod tests {
             );
             assert_eq!(a.next_change(end), None, "{event}");
         }
+    }
+
+    /// 同一轮的 done 报两次（只剩后台 shell 时一次，shell 跑完一次）：since 不变，已读的不会
+    /// 变回未读。中间隔了 working 才是新的一轮。
+    #[test]
+    fn a_repeated_done_keeps_its_since() {
+        let t0 = Instant::now();
+        let mut a = PaneAgent::default();
+        a.on_osc(osc(Some(AgentState::Done)), t0);
+        a.on_osc(osc(Some(AgentState::Done)), t0 + Duration::from_secs(35));
+        assert_eq!(a.status(t0).unwrap().since, t0);
+        let t1 = t0 + Duration::from_secs(40);
+        a.on_osc(osc(Some(AgentState::Working)), t1);
+        a.on_osc(osc(Some(AgentState::Done)), t1 + Duration::from_secs(4));
+        assert_eq!(a.status(t1).unwrap().since, t1 + Duration::from_secs(4));
     }
 
     /// 一轮结束时两路都会报：hook 的 Done 不被随后的 OSC idle/done 盖掉（done 的 since 不变，
