@@ -51,6 +51,7 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 - Codex 的 blocked 不带 kind，原因记成 None，tab 上按"需要处理"显示【事实，录制】。
 - 不带 id 的 `state=clear`、RIS、子进程退出，内核（kelp-vt M2）发 `Cleared`，表示这一路不再有状态【事实，录制：两个 CLI 退出时都发 clear】。带 id 的 clear 删掉那条记录和它的整棵子树，每条一个 `Removed`；根记录的 id 是空串，删子记录不影响 tab 上的状态。
 - msg 作为 detail；title 是会话名，不顶上去（kelp-10 10-26 定）。Claude 在 working 状态下也可能带 msg【事实，录制】。
+- Claude 一轮结束、只剩后台 shell 在跑时，根记录不报 done，一直报 working，msg 是 "1 shell still running" / "N shells still running"，shell 跑完才报 done【事实，录制 2.1.328，2026-11-19】。Kelp 把 Claude 的 working 加上这整句 msg 当成 done：这一轮已经结束、用户可以输入（用户 2026-11-19 定：后台任务没回来不算一个状态）。只认整句，措辞变了就照旧显示 working。后台 **agent** 没回来时 Claude 还在这一轮里（"Waiting for 1 background agent to finish"，可以 Esc），不带这句 msg，照旧是 working。同一路 done 之后又是 done 算同一轮，since 不变，看过的不会变回未读。
 
 ### 3.3 进程和会话文件（`process.rs`、`sessions_file.rs`）
 

@@ -47,16 +47,38 @@ impl std::fmt::Debug for OscOutcome {
 /// 只看根记录（`id` 为空）；子记录（subagent、子任务）留给以后的任务树显示。
 pub fn interpret(change: &StatusChange) -> Option<OscOutcome> {
     match change {
-        StatusChange::Set(status) if status.id.is_empty() => Some(OscOutcome {
-            state: Some(state(status.state, status.kind)),
-            agent: status.app.as_deref().map(AgentKind::from_app),
-            // title 是会话名，不是说明：只报 title 的程序，tab 上不出第二行（kelp-10 10-26 定）。
-            detail: status.msg.clone(),
-            title: status.title.clone(),
-        }),
+        StatusChange::Set(status) if status.id.is_empty() => {
+            let agent = status.app.as_deref().map(AgentKind::from_app);
+            let turn_ended = status.state == WireState::Working
+                && agent == Some(AgentKind::Claude)
+                && status.msg.as_deref().is_some_and(only_shells_running);
+            Some(OscOutcome {
+                state: Some(if turn_ended {
+                    AgentState::Done
+                } else {
+                    state(status.state, status.kind)
+                }),
+                agent,
+                // title 是会话名，不是说明：只报 title 的程序，tab 上不出第二行（kelp-10 10-26 定）。
+                detail: status.msg.clone(),
+                title: status.title.clone(),
+            })
+        }
         StatusChange::Removed { id } if id.is_empty() => Some(cleared()),
         StatusChange::Cleared => Some(cleared()),
         _ => None,
+    }
+}
+
+/// Claude Code 一轮结束、只剩后台 shell 在跑时，根记录仍报 working，msg 是
+/// "1 shell still running" 或 "N shells still running"【事实，录制 2.1.328】。这一轮已经结束、
+/// 用户可以输入，按 done 显示。只认这整句：工作中 msg 也会是别的话（"Sleeping 40 seconds"）；
+/// 措辞变了就认不出，照旧显示 working。
+fn only_shells_running(msg: &str) -> bool {
+    match msg.split_once(' ') {
+        Some(("1", rest)) => rest == "shell still running",
+        Some((n, rest)) => n.parse::<u32>().is_ok() && rest == "shells still running",
+        None => false,
     }
 }
 
@@ -146,6 +168,48 @@ mod tests {
             with(Some("Fix the parser"), Some("Tests pass")).as_deref(),
             Some("Tests pass")
         );
+    }
+
+    /// Claude 一轮结束、只剩后台 shell：working 加这整句 msg 算 done，说明照旧带出来。
+    #[test]
+    fn claude_with_only_shells_running_is_done() {
+        let reported = |app: &str, msg: &str| {
+            interpret(&status("", WireState::Working, None, app, Some(msg)))
+                .unwrap()
+                .state
+        };
+        for msg in ["1 shell still running", "4 shells still running"] {
+            assert_eq!(
+                reported("claude-code", msg),
+                Some(AgentState::Done),
+                "{msg}"
+            );
+        }
+        for msg in [
+            "Sleeping 40 seconds",
+            "shells still running",
+            "4 shells still running now",
+            "1 shells still running",
+        ] {
+            assert_eq!(
+                reported("claude-code", msg),
+                Some(AgentState::Working),
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            reported("codex", "1 shell still running"),
+            Some(AgentState::Working)
+        );
+        let got = interpret(&status(
+            "",
+            WireState::Working,
+            None,
+            "claude-code",
+            Some("1 shell still running"),
+        ))
+        .unwrap();
+        assert_eq!(got.detail.as_deref(), Some("1 shell still running"));
     }
 
     #[test]
