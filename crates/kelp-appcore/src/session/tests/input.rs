@@ -1068,3 +1068,54 @@ fn text_editing_keys_skip_the_kitty_protocol() {
         want.escape_ascii().to_string()
     );
 }
+
+/// 交给程序的输入清掉选区：打字、组字、上屏，开着鼠标上报时的点击和滚轮。单按修饰键和上报出去
+/// 的指针移动不清。假内核的 Clear 不改它的选区文字，每一步都还“有选区”，数的是清了几次。
+#[test]
+#[cfg(target_os = "macos")]
+fn input_handed_to_the_program_clears_the_selection() {
+    use crate::fake_core::Call;
+    let clip = clipboard();
+    let mut h = offscreen_at(session(&clip, Arc::new(NoWake)), (800, 500), 1.0);
+    let fake = open_fake_tab(&mut h.app, "exec sleep 30", None);
+    *fake.selection.lock().unwrap() = Some("picked".into());
+    let clears = |fake: &FakeTab| {
+        std::mem::take(&mut *fake.calls.lock().unwrap())
+            .iter()
+            .filter(|c| matches!(c, Call::Select(kelp_core::SelectOp::Clear)))
+            .count()
+    };
+
+    let mut typed = plain_key('a');
+    typed.event.text = Some("a".into());
+    h.app.handle_key(WIN, typed);
+    assert_eq!(clears(&fake), 1, "typing");
+    // kitty 键盘协议下单按 Shift 也发给程序（假内核有 text 就算发了），但不算打字。
+    let mut shift = plain_key('a');
+    shift.event.logical = kelp_core::Key::Named(kelp_core::NamedKey::Shift);
+    shift.event.text = Some(String::new());
+    shift.modifier_only = true;
+    h.app.handle_key(WIN, shift);
+    assert_eq!(clears(&fake), 0, "a lone modifier");
+
+    let preedit = |text: &str| Preedit {
+        text: text.into(),
+        cursor: None,
+        clusters: Vec::new(),
+    };
+    h.app.preedit(WIN, Some(preedit("n")));
+    assert_eq!(clears(&fake), 1, "composing");
+    h.app.ime_commit(WIN, "你");
+    assert_eq!(clears(&fake), 2, "ending the composition, then the commit");
+
+    let grid = h.app.windows.view(WIN).unwrap().chrome.grid;
+    let at = (grid.x + 20.0, grid.y + grid.h / 2.0);
+    fake.modes.lock().unwrap().mouse = kelp_core::MouseTracking::Motion;
+    h.app.pointer_moved(WIN, (f64::from(at.0), f64::from(at.1)));
+    assert_eq!(clears(&fake), 0, "a reported move");
+    clicks_at(&mut h.app, at, Some(1));
+    assert_eq!(clears(&fake), 2, "a reported press and release");
+    h.app
+        .scroll_wheel(WIN, crate::mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 });
+    assert_eq!(clears(&fake), 1, "a reported wheel");
+}

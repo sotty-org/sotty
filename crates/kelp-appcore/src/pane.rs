@@ -487,7 +487,8 @@ impl Pane {
 
     /// 滚轮或触控板滚了 `lines` 行（正数往回看历史）：按模式发给程序、转成方向键，或者滚视口
     /// （见 [`crate::mouse::wheel_target`]）。`point`、`pixel` 是指针所在的格子和相对网格的物理像素，
-    /// 发给程序时用。返回视口有没有动，动了要重画；视口已经到顶或到底时不动（惯性滚动的尾巴）。
+    /// 发给程序时用。返回要不要重画：视口动了，或者交给程序时清掉了选区；视口已经到顶或到底时
+    /// 不动（惯性滚动的尾巴）。
     pub fn wheel(
         &self,
         lines: i32,
@@ -514,7 +515,7 @@ impl Pane {
                     mods,
                 };
                 self.encode(|core, out| core.encode_mouse(&event, out));
-                false
+                self.clear_selection()
             }
             WheelTarget::Arrows => {
                 let key = mouse::arrow_key(capped);
@@ -525,7 +526,7 @@ impl Pane {
                     }
                     wrote
                 });
-                false
+                self.clear_selection()
             }
             WheelTarget::Viewport => {
                 if !mouse::viewport_can_move(self.snapshot.borrow().viewport, lines) {
@@ -563,6 +564,10 @@ impl Pane {
                         mods,
                     };
                     self.encode(|core, out| core.encode_mouse(&event, out));
+                    // 移动不算：开着 1003 时指针划过就会上报。
+                    if !matches!(kind, kelp_core::MouseEventKind::Move { .. }) {
+                        redraw |= self.clear_selection();
+                    }
                 }
             }
         }
@@ -602,6 +607,17 @@ impl Pane {
         }
         drop(core);
         self.note_activity(activity);
+    }
+
+    /// 用户的输入交给了程序（打字、组字、开着鼠标上报时的点击和滚轮）：清掉选区。程序可能接着改写
+    /// 选中的内容，而开着鼠标上报时单击归程序，选区就再也清不掉了。返回清没清（清了要重画）。
+    pub fn clear_selection(&self) -> bool {
+        let mut core = self.core.lock();
+        let had = core.has_selection();
+        if had {
+            core.select(kelp_core::SelectOp::Clear);
+        }
+        had
     }
 
     /// shell 显示了提示符：把 [`Pane::restored_agent`] 当作用户敲的一行发出去，只发一次；手机正

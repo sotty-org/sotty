@@ -351,6 +351,10 @@ impl Session {
         }
         let wrote = pane.key(&input.event);
         if wrote {
+            // 单按修饰键不算打字：kitty 键盘协议下它们也会发给程序，按着 Shift 准备扩选区时不能清。
+            if !input.modifier_only {
+                pane.clear_selection();
+            }
             // 内核不为主线程的调用发 Damage，滚回底部后要自己请求重画。
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             if let Some(w) = self.windows.get_mut(win) {
@@ -375,7 +379,9 @@ impl Session {
         }
         if let Some(pane) = self.active_pane(win) {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
-            pane.commit_text(text);
+            if pane.commit_text(text) {
+                pane.clear_selection();
+            }
             if let Some(w) = self.windows.get_mut(win) {
                 w.blink.activity(Instant::now());
             }
@@ -396,6 +402,10 @@ impl Session {
         {
             if let Some(p) = &mut preedit {
                 pane.core().lock().measure_text(&p.text, &mut p.clusters);
+            }
+            // 组字和打字一样清选区：开始组字、组字内容变了、组字结束都算。
+            if preedit.is_some() || pane.composing {
+                pane.clear_selection();
             }
             pane.composing = preedit.is_some();
             pane.view.set_preedit(preedit);
