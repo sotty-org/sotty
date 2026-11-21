@@ -615,6 +615,7 @@ mod tests {
     #[test]
     fn unusable_agents_are_dropped() {
         let ok = json!({ "app": "codex", "session": A, "args": ["--yolo"], "cwd": "/w" });
+        let ok_agy = json!({ "app": "agy", "session": A, "args": ["--model", "gemini"], "cwd": "/w" });
         let bad = [
             json!({ "app": "x", "session": A, "args": [], "cwd": "/w" }),
             json!({ "app": "claude", "session": "../x", "args": [], "cwd": "/w" }),
@@ -625,16 +626,18 @@ mod tests {
             json!({ "app": "claude", "session": A, "cwd": "/w" }),
         ];
         let tab = |agent: &Value| json!({ "kelp_session": 1, "tabs": [{ "layout": [{ "pane": { "agent": agent } }] }] });
-        let w = decode_json(tab(&ok)).unwrap();
-        assert_eq!(
-            leaves(&w.tabs[0].layout)
-                .next()
-                .unwrap()
-                .agent
-                .as_ref()
-                .map(|a| a.agent),
-            Some(Agent::Codex)
-        );
+        for (raw, want) in [(&ok, Agent::Codex), (&ok_agy, Agent::Agy)] {
+            let w = decode_json(tab(raw)).unwrap();
+            assert_eq!(
+                leaves(&w.tabs[0].layout)
+                    .next()
+                    .unwrap()
+                    .agent
+                    .as_ref()
+                    .map(|a| a.agent),
+                Some(want)
+            );
+        }
         for agent in &bad {
             let w = decode_json(tab(agent)).unwrap();
             assert_eq!(

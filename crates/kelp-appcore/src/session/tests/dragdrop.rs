@@ -1416,7 +1416,7 @@ fn the_first_frame_of_a_slide_keeps_the_status() {
         version: None,
         bypass: false,
         resume_args: None,
-        codex_session: None,
+        session: None,
         cwd: None,
     };
     h.app

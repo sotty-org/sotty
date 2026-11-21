@@ -183,12 +183,12 @@ impl PaneAgent {
         }
         self.pid = Some(detected.pid);
         self.bypass = detected.bypass;
-        // 接回哪个会话按 agent 自己现在报的来：Claude 的会话文件、Codex 开着的 rollout 文件，
-        // 中途 /clear、/resume 换了会话也跟得上。都没有时用 hook 报的。
+        // 接回哪个会话按 agent 自己现在报的来：Claude 的会话文件、Codex 的 rollout 文件、
+        // agy 的 presence 锁文件，中途 /clear、/resume 换了会话也跟得上。都没有时用 hook 报的。
         let current = session
             .as_ref()
             .and_then(|s| s.session_id.clone())
-            .or(detected.codex_session)
+            .or(detected.session)
             .or_else(|| self.session_id.clone());
         let resumable = Agent::from_kind(&detected.kind)
             .zip(detected.resume_args)
@@ -641,7 +641,7 @@ mod tests {
             version: None,
             bypass: true,
             resume_args: None,
-            codex_session: None,
+            session: None,
             cwd: None,
         };
         let busy = ClaudeSession {
@@ -680,7 +680,7 @@ mod tests {
             version: None,
             bypass: false,
             resume_args: None,
-            codex_session: None,
+            session: None,
             cwd: None,
         };
         let mut a = PaneAgent::default();
@@ -705,7 +705,7 @@ mod tests {
             version: None,
             bypass: false,
             resume_args: None,
-            codex_session: None,
+            session: None,
             cwd: None,
         };
         let second = DetectedAgent {
@@ -743,7 +743,7 @@ mod tests {
             version: None,
             bypass: false,
             resume_args: None,
-            codex_session: None,
+            session: None,
             cwd: None,
         };
         let session = ClaudeSession {
@@ -802,5 +802,40 @@ mod tests {
         ] {
             assert!(shown.contains(want), "{want} missing: {shown}");
         }
+    }
+
+    #[test]
+    fn agy_session_builds_and_updates_resume() {
+        let t0 = Instant::now();
+        let mut a = PaneAgent::default();
+        let mut detected = DetectedAgent {
+            kind: AgentKind::Agy,
+            pid: 50,
+            version: None,
+            bypass: false,
+            resume_args: Some(vec!["--model".into(), "gemini".into()]),
+            session: None,
+            cwd: Some("/w".into()),
+        };
+        // 刚启动还没开出锁文件：先记着等下一次补探测。
+        a.on_detected(Some(detected.clone()), None, t0);
+        assert!(a.resume().is_none());
+        assert!(a.awaits_session());
+        // 探测到锁文件后有了 resume，中途换了会话也跟着更新。
+        let first = "a88e3c0e-b143-463b-b0fc-7ef0d74ca30c";
+        detected.session = Some(first.into());
+        a.on_detected(Some(detected.clone()), None, t0);
+        assert!(!a.awaits_session());
+        assert_eq!(
+            a.resume().unwrap().command(std::path::Path::new("/w")),
+            format!("agy --conversation {first} --model gemini")
+        );
+        let second = "5e91fac4-76a8-41af-8745-3676547685d8";
+        detected.session = Some(second.into());
+        a.on_detected(Some(detected), None, t0);
+        assert_eq!(
+            a.resume().unwrap().command(std::path::Path::new("/w")),
+            format!("agy --conversation {second} --model gemini")
+        );
     }
 }

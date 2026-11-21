@@ -48,6 +48,7 @@ pub fn process_name(procs: &[ProcInfo], pgid: i32) -> Option<String> {
         return Some(match agent.kind {
             kelp_agents::AgentKind::Claude => "claude".to_owned(),
             kelp_agents::AgentKind::Codex => "codex".to_owned(),
+            kelp_agents::AgentKind::Agy => "agy".to_owned(),
             kelp_agents::AgentKind::Other(name) => name,
         });
     }
@@ -189,6 +190,12 @@ mod tests {
             ],
         );
         assert_eq!(process_name(&[codex], 235).as_deref(), Some("codex"));
+        let agy = proc(
+            236,
+            "/opt/homebrew/Caskroom/antigravity-cli/1.5.12/antigravity",
+            &["antigravity"],
+        );
+        assert_eq!(process_name(&[agy], 236).as_deref(), Some("agy"));
         let server = [
             proc(
                 231,
