@@ -109,7 +109,7 @@ impl TabGate {
             return None;
         }
         self.in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_TAB_OPS).then_some(n + 1)
             })
             .ok()?;
@@ -588,7 +588,7 @@ fn admit(
     }
     static NEXT_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let Ok(peer) =
-        NEXT_PEER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        NEXT_PEER.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
     else {
         return;
     };
@@ -950,7 +950,7 @@ fn serve_font(
 ) -> Result<(), SendError> {
     let (id, font, offset) = request;
     if in_flight
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_FONT_REQUESTS).then_some(n + 1)
         })
         .is_err()

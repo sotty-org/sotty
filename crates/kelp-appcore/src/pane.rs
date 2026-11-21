@@ -55,7 +55,7 @@ impl WakeupGate {
         let prev = self
             .0
             .desktop
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
                 Some(if s == GATE_CLEAR {
                     GATE_SENT
                 } else {
