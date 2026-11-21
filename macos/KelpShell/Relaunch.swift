@@ -236,7 +236,8 @@ enum Relaunch {
 extension Runtime {
     /// 旧进程这边（applicationWillTerminate，shutdown 之前）：每个终端窗口的恢复数据和几何，从前到后。
     /// Rust 没给数据的窗口（restore 是 never、tab 都关了、还没开过 tab）跳过。
-    func relaunchState(ordered front: [NSWindow] = NSApp.orderedWindows) -> RelaunchState {
+    func relaunchState(ordered front: [NSWindow]? = nil) -> RelaunchState {
+        let front = front ?? NSApp.orderedWindows
         let ordered = front.compactMap { window in windows.first { $0.window === window } }
         let rest = windows.filter { controller in !ordered.contains { $0 === controller } }
         let items = (ordered + rest).compactMap { controller -> RelaunchState.Window? in
