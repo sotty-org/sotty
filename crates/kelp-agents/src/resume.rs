@@ -1,10 +1,10 @@
 //! 恢复会话时把 agent 接回来：原来怎么启动，恢复时就怎么启动，只把"开哪个会话"换成
-//! `--resume <id>`（Codex 是 `codex resume <id>`）。
+//! `--resume <id>`（Codex 是 `codex resume <id>`，agy 是 `agy --conversation <id>`）。
 //!
-//! 启动参数按两个 CLI 的解析规则（Claude 是 commander，Codex 是 clap）过一遍：带值的选项连值
-//! 一起留下；开新会话、接别的会话、一次性的参数去掉（提示词、`--continue`、`--worktree` 这类）；
-//! 不是交互会话的（`-p`、子命令）不接。不认识的选项当作不带值的开关留下；它后面跟着位置参数时
-//! 分不清那是它的值还是提示词，不接。
+//! 启动参数按各 CLI 的解析规则（Claude 是 commander，Codex 是 clap，agy 是 Go flag）过一遍：
+//! 带值的选项连值一起留下；开新会话、接别的会话、一次性的参数去掉（提示词、`--continue`、
+//! `--worktree` 这类）；不是交互会话的（`-p`、子命令）不接。不认识的选项当作不带值的开关留下；
+//! 它后面跟着位置参数时分不清那是它的值还是提示词，不接。
 
 use std::path::{Path, PathBuf};
 
@@ -43,6 +43,7 @@ impl std::fmt::Debug for Resume {
 pub enum Agent {
     Claude,
     Codex,
+    Agy,
 }
 
 impl Agent {
@@ -50,6 +51,7 @@ impl Agent {
         match kind {
             AgentKind::Claude => Some(Agent::Claude),
             AgentKind::Codex => Some(Agent::Codex),
+            AgentKind::Agy => Some(Agent::Agy),
             AgentKind::Other(_) => None,
         }
     }
@@ -58,11 +60,12 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Agy => "agy",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Agent> {
-        [Agent::Claude, Agent::Codex]
+        [Agent::Claude, Agent::Codex, Agent::Agy]
             .into_iter()
             .find(|a| a.name() == name)
     }
@@ -81,7 +84,7 @@ impl Resume {
     }
 
     /// 在工作目录是 `shell_cwd` 的 shell 里敲的那一行；agent 原来的目录和它不同时先 cd 过去。
-    /// 程序用名字，不用探测到的路径：Claude 装在带版本号的目录里，自动更新以后旧版本可能已经
+    /// 程序用名字，不用探测到的路径：Claude 和 agy 装在带版本号的目录里，更新以后旧版本可能已经
     /// 删了。
     pub fn command(&self, shell_cwd: &Path) -> String {
         let mut line = String::new();
@@ -91,6 +94,7 @@ impl Resume {
         line.push_str(match self.agent {
             Agent::Claude => "claude --resume",
             Agent::Codex => "codex resume",
+            Agent::Agy => "agy --conversation",
         });
         for arg in std::iter::once(&self.session).chain(&self.args) {
             line.push(' ');
@@ -100,7 +104,7 @@ impl Resume {
     }
 }
 
-/// 会话 id 的写法：小写的 8-4-4-4-12 十六进制（两个 CLI 都是这样）。只认这种，敲进 shell 时
+/// 会话 id 的写法：小写的 8-4-4-4-12 十六进制（三个 CLI 都是这样）。只认这种，敲进 shell 时
 /// 不用引号。
 pub fn is_session_id(s: &str) -> bool {
     let b = s.as_bytes();
@@ -302,17 +306,67 @@ const CODEX: &[(&[&str], Arity, Action)] = &[
     ),
 ];
 
+const AGY: &[(&[&str], Arity, Action)] = &[
+    (&["-h", "--help", "--version"], Flag, Refuse),
+    (&["-p", "--print", "--prompt"], Value, Refuse),
+    (&["-c", "--continue", "--new-project"], Flag, Drop),
+    (&["--conversation", "-i", "--prompt-interactive"], Value, Drop),
+    (
+        &[
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--remote-agent",
+            "--remote-control",
+            "--sandbox",
+        ],
+        Flag,
+        Keep,
+    ),
+    (
+        &[
+            "--add-dir",
+            "--agent",
+            "--effort",
+            "--input-format",
+            "--json-schema",
+            "--log-file",
+            "--mode",
+            "--model",
+            "--output-format",
+            "--print-timeout",
+            "--project",
+            "--settings",
+        ],
+        Value,
+        Keep,
+    ),
+];
+
 /// 启动参数（不含程序本身）里恢复时要留下的部分；不是交互会话、或者分不清时是 None。敲不敲得
 /// 进 shell 由 [`Resume::valid`] 查。
 pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
     let (table, subcommands) = match agent {
         Agent::Claude => (CLAUDE, CLAUDE_SUBCOMMANDS),
         Agent::Codex => (CODEX, CODEX_SUBCOMMANDS),
+        Agent::Agy => (AGY, AGY_SUBCOMMANDS),
     };
+    // agy 用 Go flag：单横杠和双横杠等价（`-model`、`--model`、`-c`、`--c`）。
+    fn bare(s: &str) -> Option<&str> {
+        s.strip_prefix("--").or_else(|| s.strip_prefix('-'))
+    }
     let find = |name: &str| {
         table
             .iter()
-            .find(|(names, ..)| names.contains(&name))
+            .find(|(names, ..)| {
+                if agent == Agent::Agy {
+                    let Some(want) = bare(name) else {
+                        return false;
+                    };
+                    names.iter().any(|n| bare(n) == Some(want))
+                } else {
+                    names.contains(&name)
+                }
+            })
             .map(|&(_, arity, action)| (arity, action))
     };
     // 下一个参数不以 `-` 开头：可以是前一个选项的值。
@@ -337,15 +391,19 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
             positional += 1;
             continue;
         }
-        // `--name=value`，以及短选项直接贴着值（`-rID`、`-mgpt`）。
+        // `--name=value`，以及短选项直接贴着值（`-rID`、`-mgpt`）；Go flag 不把短选项和值粘在一起，
+        // 但认 `-name=value`。
         let short = arg.get(..2).zip(arg.get(2..)).filter(|(name, value)| {
-            !arg.starts_with("--")
+            agent != Agent::Agy
+                && !arg.starts_with("--")
                 && !value.is_empty()
                 && find(name).is_some_and(|(arity, _)| arity != Flag)
         });
         let (name, inline) = match (short, arg.split_once('=')) {
             (Some((name, value)), _) => (name, Some(value)),
-            (None, Some((name, value))) if name.starts_with("--") => (name, Some(value)),
+            (None, Some((name, value))) if name.starts_with("--") || agent == Agent::Agy => {
+                (name, Some(value))
+            }
             _ => (arg.as_str(), None),
         };
         // 不认识的选项后面跟着位置参数：分不清是它的值还是提示词。
@@ -431,6 +489,23 @@ const CODEX_SUBCOMMANDS: &[&str] = &[
     "exec-server",
     "features",
     "help",
+];
+
+/// agy 的子命令（`agy --help` 的 Available subcommands），都不是交互会话。
+const AGY_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "help",
+    "install",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
 ];
 
 #[cfg(test)]
@@ -525,6 +600,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agy_resumes_only_interactive_sessions() {
+        check(
+            Agent::Agy,
+            &[
+                ("", Some("")),
+                (
+                    "--dangerously-skip-permissions --model gemini --effort high",
+                    Some("--dangerously-skip-permissions --model gemini --effort high"),
+                ),
+                // Go flag：单横杠、双横杠、= 赋值都认。
+                (
+                    "-dangerously-skip-permissions -model=gemini -sandbox=false",
+                    Some("-dangerously-skip-permissions -model=gemini -sandbox=false"),
+                ),
+                (
+                    "--conversation old --mode auto --add-dir a --add-dir b",
+                    Some("--mode auto --add-dir a --add-dir b"),
+                ),
+                ("-conversation=old -c --new-project --sandbox", Some("--sandbox")),
+                ("-i fix --model gemini", Some("--model gemini")),
+                ("--prompt-interactive=fix --effort max", Some("--effort max")),
+                // `--agent` 带值、`--remote-control` 是开关，区别于同名子命令。
+                ("--agent reviewer --remote-control", Some("--agent reviewer --remote-control")),
+                ("agent", None),
+                ("remote-control status", None),
+                ("mcp list", None),
+                ("--model gemini update", None),
+                ("-p hello", None),
+                ("--print=hello", None),
+                ("-prompt hello", None),
+                ("-version", None),
+                ("--version", None),
+                ("-h", None),
+                // 不认识的选项后面跟位置参数不接；带 `=` 或后面没位置参数当开关留下。
+                ("--future-flag --sandbox", Some("--future-flag --sandbox")),
+                ("-future-opt=v", Some("-future-opt=v")),
+                ("--future-opt v", None),
+                // Go flag 不把短选项和值贴在一起。
+                ("-ihello --sandbox", Some("-ihello --sandbox")),
+            ],
+        );
+    }
+
     fn resume(agent: Agent, args: &[&str], cwd: &str) -> Resume {
         Resume {
             agent,
@@ -550,6 +669,11 @@ mod tests {
         assert_eq!(
             codex.command(Path::new("/w")),
             "cd '/w/my tree' && codex resume 0a1b2c3d-0000-4000-8000-00000000000a"
+        );
+        let agy = resume(Agent::Agy, &["--model", "gemini"], "/w");
+        assert_eq!(
+            agy.command(Path::new("/w")),
+            "agy --conversation 0a1b2c3d-0000-4000-8000-00000000000a --model gemini"
         );
     }
 

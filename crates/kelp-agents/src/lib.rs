@@ -25,17 +25,20 @@ use std::time::Instant;
 pub enum AgentKind {
     Claude,
     Codex,
+    Agy,
     /// 别的 CLI 通过 OSC 7501 报了 `app=…`。
     Other(String),
 }
 
 impl AgentKind {
-    /// OSC 7501 的 `app` 字段：Claude Code 报 `claude-code`（不是 `claude`），Codex 报 `codex`。
-    /// hook 上报的 `--agent` 参数是 `claude` / `codex`，也认。
+    /// OSC 7501 的 `app` 字段：Claude Code 报 `claude-code`（不是 `claude`），Codex 报 `codex`，
+    /// Antigravity CLI 报 `antigravity` / `antigravity-cli` / `agy`。
+    /// hook 上报的 `--agent` 参数是 `claude` / `codex` / `agy`，也认。
     pub fn from_app(app: &str) -> AgentKind {
         match app {
             "claude-code" | "claude" => AgentKind::Claude,
             "codex" => AgentKind::Codex,
+            "antigravity" | "antigravity-cli" | "agy" => AgentKind::Agy,
             other => AgentKind::Other(other.to_owned()),
         }
     }

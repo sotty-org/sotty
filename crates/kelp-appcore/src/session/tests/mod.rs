@@ -509,7 +509,7 @@ fn the_status_tooltip_mentions_bypass_and_the_slot_says_close_tab() {
         version: None,
         bypass: true,
         resume_args: None,
-        codex_session: None,
+        session: None,
         cwd: None,
     };
     h.app

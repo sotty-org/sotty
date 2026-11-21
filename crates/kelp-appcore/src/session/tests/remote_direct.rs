@@ -717,7 +717,7 @@ fn catalog_tab_bypass_follows_the_shown_status() {
         version: None,
         bypass: true,
         resume_args: None,
-        codex_session: None,
+        session: None,
         cwd: None,
     };
     h.app

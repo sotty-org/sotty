@@ -31,8 +31,9 @@ pub struct DetectedAgent {
     pub bypass: bool,
     /// 恢复会话时要带上的启动参数（[`resume::launch_args`]）；不是交互会话时是 None。
     pub resume_args: Option<Vec<String>>,
-    /// Codex 正在写的会话 id，从它开着的 rollout 文件认出来（[`foreground_agent`] 填）。
-    pub codex_session: Option<String>,
+    /// 从进程开着的会话文件认出来的会话 id（Codex 的 rollout 文件、agy 的 presence 锁文件；
+    /// [`foreground_agent`] 填）。
+    pub session: Option<String>,
     /// agent 进程的目录（[`foreground_agent`] 填）。
     pub cwd: Option<PathBuf>,
 }
@@ -40,6 +41,7 @@ pub struct DetectedAgent {
 /// 认出 agent。Claude：路径在 `…/claude/versions/<ver>` 下，或者文件名就是 `claude`。
 /// Codex：原生二进制文件名是 `codex`；也认 node 包装（可执行文件是 node，argv 里有
 /// `@openai/codex`）。只看 argv 会把 `less …/@openai/codex/README.md` 也认成 Codex。
+/// agy：可执行文件名是 `antigravity`（Homebrew Caskroom 包装 exec 出来的二进制）或 `agy`。
 pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
     let name = exe.file_name()?.to_str()?;
     let components: Vec<&str> = exe.iter().filter_map(|c| c.to_str()).collect();
@@ -53,6 +55,8 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
         || (name == "node" && argv.iter().any(|a| a.contains("@openai/codex")))
     {
         AgentKind::Codex
+    } else if name == "antigravity" || name == "agy" {
+        AgentKind::Agy
     } else {
         return None;
     };
@@ -65,6 +69,13 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
                 | "--dangerously-bypass-approvals-and-sandbox"
                 | "--yolo"
         ) || a == "--permission-mode=bypassPermissions"
+            || (kind == AgentKind::Agy
+                && matches!(
+                    a.as_str(),
+                    "-dangerously-skip-permissions"
+                        | "--dangerously-skip-permissions=true"
+                        | "-dangerously-skip-permissions=true"
+                ))
     }) || flags
         .windows(2)
         .any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions");
@@ -81,7 +92,7 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
         version: claude_version,
         bypass,
         resume_args,
-        codex_session: None,
+        session: None,
         cwd: None,
     })
 }
@@ -100,27 +111,33 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     // 进程的目录继承自启动它的地方，agent 自己不换目录时就是启动的目录（子 shell、脚本里起的
     // 也对，父进程的目录就不一定）；自己换了的（`claude -w` 进 worktree）会话也在那里。
     agent.cwd = cwd(agent.pid);
-    if agent.kind == AgentKind::Codex {
-        let native = |pid: u32| {
-            procs.iter().any(|p| {
-                p.pid == pid
-                    && p.exe
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n == "codex" || n.starts_with("codex-"))
-            })
-        };
-        let group_children = |pid: u32| -> Vec<u32> {
-            children(pid)
+    match agent.kind {
+        AgentKind::Codex => {
+            let native = |pid: u32| {
+                procs.iter().any(|p| {
+                    p.pid == pid
+                        && p.exe
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n == "codex" || n.starts_with("codex-"))
+                })
+            };
+            let group_children = |pid: u32| -> Vec<u32> {
+                children(pid)
+                    .into_iter()
+                    .filter(|c| procs.iter().any(|p| p.pid == *c))
+                    .collect()
+            };
+            agent.session = native_codex(agent.pid, group_children, native)
                 .into_iter()
-                .filter(|c| procs.iter().any(|p| p.pid == *c))
-                .collect()
-        };
-        agent.codex_session = native_codex(agent.pid, group_children, native)
-            .into_iter()
-            .flat_map(open_rollouts)
-            .max_by_key(|(modified, _)| *modified)
-            .map(|(_, session)| session);
+                .flat_map(open_rollouts)
+                .max_by_key(|(modified, _)| *modified)
+                .map(|(_, session)| session);
+        }
+        AgentKind::Agy => {
+            agent.session = open_agy_presence(agent.pid);
+        }
+        AgentKind::Claude | AgentKind::Other(_) => {}
     }
     Some(agent)
 }
@@ -145,11 +162,9 @@ fn native_codex(
     found
 }
 
-/// 进程开着的 Codex rollout 文件（`…/sessions/YYYY/MM/DD/rollout-*.jsonl`），各自的修改时间和
-/// 所属的会话（[`session_of_rollout`]）。开着好几个时（`/new` 以后旧的还没关）调用方取最近
-/// 写过的：fd 的大小说明不了先后，内核给的是最小的空闲号。
+/// 进程开着的所有 vnode 文件路径。
 #[cfg(target_os = "macos")]
-fn open_rollouts(pid: u32) -> Vec<(std::time::SystemTime, String)> {
+fn open_vnodes(pid: u32) -> Vec<PathBuf> {
     let Ok(pid) = libc::c_int::try_from(pid) else {
         return Vec::new();
     };
@@ -168,13 +183,63 @@ fn open_rollouts(pid: u32) -> Vec<(std::time::SystemTime, String)> {
     fds.truncate(got.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>());
     fds.iter()
         .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
-        .filter_map(|fd| session_of_rollout(&fd_path(pid, fd.proc_fd)?))
+        .filter_map(|fd| fd_path(pid, fd.proc_fd))
+        .collect()
+}
+
+/// 进程开着的 Codex rollout 文件（`…/sessions/YYYY/MM/DD/rollout-*.jsonl`），各自的修改时间和
+/// 所属的会话（[`session_of_rollout`]）。开着好几个时（`/new` 以后旧的还没关）调用方取最近
+/// 写过的：fd 的大小说明不了先后，内核给的是最小的空闲号。
+#[cfg(target_os = "macos")]
+fn open_rollouts(pid: u32) -> Vec<(std::time::SystemTime, String)> {
+    open_vnodes(pid)
+        .iter()
+        .filter_map(|path| session_of_rollout(path))
         .collect()
 }
 
 #[cfg(not(target_os = "macos"))]
 fn open_rollouts(_pid: u32) -> Vec<(std::time::SystemTime, String)> {
     Vec::new()
+}
+
+/// 进程开着的 agy presence 锁文件（`…/presence/<uuid>.lock`）对应的会话 id。
+/// 只有一个时不碰磁盘；开着好几个时用 `lstat` 取最近改过的。
+#[cfg(target_os = "macos")]
+fn open_agy_presence(pid: u32) -> Option<String> {
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+    for path in open_vnodes(pid) {
+        if let Some(id) = session_of_agy_presence(&path)
+            && !found.iter().any(|(_, existing)| existing == &id)
+        {
+            found.push((path, id));
+        }
+    }
+    if found.len() <= 1 {
+        return found.pop().map(|(_, id)| id);
+    }
+    found
+        .into_iter()
+        .filter_map(|(path, id)| {
+            let modified = std::fs::symlink_metadata(&path).ok()?.modified().ok()?;
+            Some((modified, id))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, id)| id)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_agy_presence(_pid: u32) -> Option<String> {
+    None
+}
+
+/// `…/presence/<uuid>.lock` 路径里的会话 id。只看路径，不打开文件。
+fn session_of_agy_presence(path: &Path) -> Option<String> {
+    if path.parent()?.file_name()?.to_str()? != "presence" {
+        return None;
+    }
+    let id = path.file_name()?.to_str()?.strip_suffix(".lock")?;
+    resume::is_session_id(id).then(|| id.to_owned())
 }
 
 /// `<sys/proc_info.h>` 的 `struct vnode_fdinfowithpath`（libc 没有）。
@@ -540,6 +605,70 @@ mod tests {
             .unwrap()
             .bypass
         );
+
+        let agy = classify(
+            Path::new("/opt/homebrew/Caskroom/antigravity-cli/1.5.12/antigravity"),
+            &args(&["antigravity", "--dangerously-skip-permissions"]),
+        )
+        .unwrap();
+        assert_eq!(agy.kind, AgentKind::Agy);
+        assert!(agy.bypass);
+        assert!(
+            classify(
+                Path::new("/usr/local/bin/agy"),
+                &args(&["agy", "-dangerously-skip-permissions"])
+            )
+            .unwrap()
+            .bypass
+        );
+        assert!(
+            classify(
+                Path::new("/usr/local/bin/agy"),
+                &args(&["agy", "--dangerously-skip-permissions=true"])
+            )
+            .unwrap()
+            .bypass
+        );
+        assert!(
+            !classify(
+                Path::new("/usr/local/bin/agy"),
+                &args(&["agy", "--dangerously-skip-permissions=false"])
+            )
+            .unwrap()
+            .bypass
+        );
+        // 桌面端二进制首字母大写，不认成 CLI。
+        assert!(
+            classify(
+                Path::new("/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+                &args(&["Antigravity"])
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn extracts_session_from_agy_presence_lock() {
+        let id = "a88e3c0e-b143-463b-b0fc-7ef0d74ca30c";
+        assert_eq!(
+            session_of_agy_presence(Path::new(&format!(
+                "/Users/u/.gemini/antigravity-cli/presence/{id}.lock"
+            )))
+            .as_deref(),
+            Some(id)
+        );
+        for other in [
+            format!("/Users/u/.gemini/antigravity-cli/conversations/{id}.db"),
+            format!("/Users/u/.gemini/antigravity-cli/conversations/{id}.lock"),
+            "/Users/u/.gemini/antigravity-cli/presence/not-a-uuid.lock".into(),
+            format!("/Users/u/.gemini/antigravity-cli/presence/{id}"),
+            format!(
+                "/Users/u/.gemini/antigravity-cli/presence/{}.lock",
+                id.to_ascii_uppercase()
+            ),
+        ] {
+            assert_eq!(session_of_agy_presence(Path::new(&other)), None, "{other}");
+        }
     }
 
     #[test]
@@ -669,5 +798,37 @@ mod tests {
         assert_eq!(found.pid, pgid as u32);
         assert_eq!(found.version.as_deref(), Some("9.9.9"));
         assert!(found.bypass);
+    }
+
+    /// 真实进程：冒充 `antigravity` 并开着 `presence/<uuid>.lock`，探测出 Agy 和会话 id。
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn detects_agy_session_from_its_open_presence_lock() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("antigravity");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let presence = tmp.path().join("presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let id = "a88e3c0e-b143-463b-b0fc-7ef0d74ca30c";
+        let lock = std::fs::File::create(presence.join(format!("{id}.lock"))).unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args(["5", "--model", "gemini"])
+            .stdin(Stdio::from(lock))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let found = foreground_agent(pgid);
+        child.kill().unwrap();
+        let _ = child.wait();
+        let found = found.expect("agy detected");
+        assert_eq!(found.kind, AgentKind::Agy);
+        assert_eq!(found.session.as_deref(), Some(id));
+        assert_eq!(
+            found.resume_args.as_deref(),
+            Some(&["--model".to_owned(), "gemini".to_owned()][..])
+        );
     }
 }
