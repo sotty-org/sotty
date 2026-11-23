@@ -67,6 +67,10 @@ not come back.
   has no counterpart for the middle two. Max: "感觉我们现在干净一点就挺好的，就是 + 和 那个
   "显示/隐藏侧栏" 可以左右互换一下". Now "+" then the toggle, in every state (open, sliding,
   parked), so the buttons never cross while the sidebar slides; the plus still hides first.
+- 2026-11-23. Shell tabs titled with the full path oh-my-zsh reports (`~/Projects/About-Intelligence/
+  nex-studio` under the `nex-studio` group): "那显示完整的目录感觉也不太对". A local shell's
+  `user@host:dir` title now shows only the last directory (`~` for home), the same as the title
+  Kelp falls back to when no program sets one; the group header already carries the path.
 
 ## App icon
 
