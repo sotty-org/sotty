@@ -426,11 +426,13 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
                 }
             }
         }
-        if action == Keep {
-            kept.extend(taken);
+        // 一模一样的重复只留一份：alias 带的参数在每次接回的命令里又展开一遍，不去重的话每恢复
+        // 一次多一份，最后超过 MAX_ARGS 就接不回了。
+        if action == Keep && !kept.contains(&taken) {
+            kept.push(taken);
         }
     }
-    Some(kept)
+    Some(kept.concat())
 }
 
 /// Claude 的子命令（`claude --help` 的 Commands）。`attach`、`agents` 是交互的，但接的是另外在
@@ -554,6 +556,12 @@ mod tests {
                 // 多值的选项吞掉后面的位置参数，Claude 自己也是这么解析的。
                 ("--add-dir a b --verbose c", Some("--add-dir a b --verbose")),
                 ("--verbose -- --model x", Some("--verbose")),
+                // alias 带的参数在接回的命令里又展开一遍：一模一样的只留一份，不一样的值都留。
+                (
+                    "--model opus --effort high --resume old --model opus --effort high",
+                    Some("--model opus --effort high"),
+                ),
+                ("--model opus --model sonnet", Some("--model opus --model sonnet")),
                 // 带值的选项不管下一个是不是 `-` 开头都拿走（复查发现漏了这几个）。
                 (
                     "--append-system-prompt-file rules.md --dangerously-skip-permissions",

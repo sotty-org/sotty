@@ -191,6 +191,17 @@ impl std::fmt::Debug for HoveredLink {
     }
 }
 
+/// [`Pane::restored_agent`] 走到了哪一步。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeStage {
+    /// 还没敲进去。
+    Waiting,
+    /// 敲进去了，shell 还没开始跑。
+    Typed,
+    /// 在跑：下一次提示符就是它结束了。
+    Running,
+}
+
 pub struct Pane {
     pub pane_id: String,
     token: String,
@@ -258,11 +269,11 @@ pub struct Pane {
     /// 这个 pane 里的 agent：hook、OSC 7501、进程探测三路信号的融合结果。
     pub agent: kelp_agents::PaneAgent,
     /// 恢复时要接回的 agent 会话，等 shell 第一次显示提示符时敲进去（[`Pane::type_resume_line`]）：
-    /// 敲早了会和启动文件的输出搅在一起。敲进去以前照样存进恢复数据（[`Pane::saved_agent`]），
-    /// 敲进去以后看探测：探测到它的会话以前（Claude 约 1 秒，Codex 约 3 秒）退出的话这一个不接。
-    /// 之后还替它记着的话，它起不来、被取消时就分不清，每次恢复都会再敲一遍。敲进去以前
-    /// pane 里跑了别的命令（手机控制着时用户自己接回了）就扔掉。
+    /// 敲早了会和启动文件的输出搅在一起。一直存进恢复数据（[`Pane::saved_agent`]），直到敲进去的
+    /// 那条命令结束（[`ResumeStage`]）：十几个 agent 一起起来时，探测要十几秒才认全，这期间
+    /// 退出也要接得回。敲进去以前 pane 里跑了别的命令（手机控制着时用户自己接回了）就扔掉。
     pub restored_agent: Option<kelp_agents::resume::Resume>,
+    resume_stage: ResumeStage,
     /// 往 pty 发过输入，本机的或者手机的（[`Pane::type_resume_line`] 据此判断用户是不是先敲了字）。
     input_sent: Cell<bool>,
     /// 用户看过的那次 done（按它开始的时间认）。同一次 done 看过之后不再算未读。
@@ -374,6 +385,7 @@ impl Pane {
             title_generation: 0,
             agent: kelp_agents::PaneAgent::default(),
             restored_agent: None,
+            resume_stage: ResumeStage::Waiting,
             input_sent: Cell::new(false),
             done_seen: None,
             agent_ended: None,
@@ -623,10 +635,20 @@ impl Pane {
     /// shell 显示了提示符：把 [`Pane::restored_agent`] 当作用户敲的一行发出去，只发一次；手机正
     /// 控制着时发不出去，留到下一次提示符。用户已经在这个 pane 里敲过字的不接：分不清是还在
     /// 输入行里的半行（会拼进这一行），还是已经回车、正要跑的命令（`vim f⏎`，接着敲的会落进 vim）。
+    /// 敲进去的命令跑过以后再回到提示符：它结束了（退出、起不来、被取消），不再替它记。
     pub fn type_resume_line(&mut self) {
         let Some(agent) = &self.restored_agent else {
             return;
         };
+        match self.resume_stage {
+            ResumeStage::Waiting => {}
+            // 提示符标记在 PS1 里，改窗口大小、reset-prompt 重画时也会来：命令还没开始跑。
+            ResumeStage::Typed => return,
+            ResumeStage::Running => {
+                self.restored_agent = None;
+                return;
+            }
+        }
         if self.input_sent.get() {
             self.restored_agent = None;
             return;
@@ -638,11 +660,21 @@ impl Pane {
             true
         });
         if typed {
+            self.resume_stage = ResumeStage::Typed;
+        }
+    }
+
+    /// shell 开始跑一条命令：敲进去的那条开始跑了；还没敲进去就跑了别的（手机控制着时用户自己
+    /// 接回了），不再替它接。
+    pub fn resume_command_started(&mut self) {
+        if self.resume_stage == ResumeStage::Typed {
+            self.resume_stage = ResumeStage::Running;
+        } else {
             self.restored_agent = None;
         }
     }
 
-    /// 存进恢复数据的 agent 会话：探测到的；还没敲进去时是恢复了、等着接回的那个。
+    /// 存进恢复数据的 agent 会话：探测到的；还没探测到时是恢复了、等着接回或者正在接回的那个。
     pub fn saved_agent(&self) -> Option<&kelp_agents::resume::Resume> {
         self.agent.resume().or(self.restored_agent.as_ref())
     }

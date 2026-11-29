@@ -2885,3 +2885,40 @@ fn progress_changes_ask_for_a_frame() {
         assert!(!wanted(&h.app), "{state:?} under an agent");
     }
 }
+
+/// 恢复的 agent 敲进去以后一直存着，直到那条命令跑完回到提示符：一起接回十几个 agent 时探测要
+/// 十几秒才认全，这期间退出不能把没认出来的丢掉（2026-11-28 一次 ⌘Q 丢了 14 个）。提示符重画
+/// （PS1 里的标记）不算命令结束。
+#[test]
+#[cfg(unix)]
+fn a_typed_resume_is_kept_until_its_command_ends() {
+    use kelp_agents::resume::{Agent, Resume};
+    let clip = clipboard();
+    let mut app = session(&clip, Arc::new(NoWake));
+    let tab = open_fake_tab(&mut app, "exec sleep 30", None);
+    let resume = Resume {
+        agent: Agent::Claude,
+        session: "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b".into(),
+        args: vec!["--model".into(), "opus".into()],
+        cwd: std::env::temp_dir(),
+    };
+    app.panes.get_mut(tab.pane).unwrap().restored_agent = Some(resume.clone());
+    let feed = |app: &mut Session, event: TermEvent| app.handle_core_events(tab.pane, vec![event]);
+    let saved = |app: &Session| app.panes.get(tab.pane).unwrap().saved_agent().cloned();
+
+    for (event, want, why) in [
+        (TermEvent::PromptStart, true, "typed, not detected yet"),
+        (TermEvent::PromptStart, true, "a prompt redraw before it runs"),
+        (TermEvent::CommandStart, true, "running, not detected yet"),
+        (TermEvent::PromptStart, false, "the command ended"),
+    ] {
+        feed(&mut app, event);
+        assert_eq!(saved(&app), want.then(|| resume.clone()), "{why}");
+    }
+
+    // 还没敲进去就跑了别的命令：不再替它接。
+    let other = open_fake_tab(&mut app, "exec sleep 30", None);
+    app.panes.get_mut(other.pane).unwrap().restored_agent = Some(resume);
+    app.handle_core_events(other.pane, vec![TermEvent::CommandStart]);
+    assert_eq!(app.panes.get(other.pane).unwrap().saved_agent(), None);
+}

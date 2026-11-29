@@ -77,8 +77,7 @@ impl Session {
                 TermEvent::CommandStart => {
                     if let Some(pane) = self.panes.get_mut(id) {
                         pane.last_probe = None;
-                        // 还没敲进去就跑了别的命令（手机控制着时用户自己接回了）：不再替它接。
-                        pane.restored_agent = None;
+                        pane.resume_command_started();
                     }
                     self.maybe_probe(id);
                     self.title_activity(id);
