@@ -137,7 +137,10 @@ fn quote(arg: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arity {
     Flag,
+    /// 带一个值；给了几次时后一个生效。
     Value,
+    /// 带一个值，可以给多次，每次的都算。
+    Each,
     /// `[value]`：下一个不以 `-` 开头的参数是它的值。
     Optional,
     /// `<values...>`：后面不以 `-` 开头的参数都是它的值。
@@ -242,8 +245,6 @@ const CLAUDE: &[(&[&str], Arity, Action)] = &[
             "--output-format",
             "--permission-mode",
             "--permission-prompts",
-            "--plugin-dir",
-            "--plugin-url",
             "--remote-control-session-name-prefix",
             "--setting-sources",
             "--settings",
@@ -253,6 +254,7 @@ const CLAUDE: &[(&[&str], Arity, Action)] = &[
         Value,
         Keep,
     ),
+    (&["--plugin-dir", "--plugin-url"], Each, Keep),
 ];
 
 const CODEX: &[(&[&str], Arity, Action)] = &[
@@ -281,11 +283,12 @@ const CODEX: &[(&[&str], Arity, Action)] = &[
     ),
     (&["-i", "--image"], Many, Drop),
     (
+        &["-c", "--config", "--enable", "--disable", "--add-dir"],
+        Each,
+        Keep,
+    ),
+    (
         &[
-            "-c",
-            "--config",
-            "--enable",
-            "--disable",
             "--remote",
             "--remote-auth-token-env",
             "-m",
@@ -297,7 +300,6 @@ const CODEX: &[(&[&str], Arity, Action)] = &[
             "--sandbox",
             "-C",
             "--cd",
-            "--add-dir",
             "-a",
             "--ask-for-approval",
         ],
@@ -324,7 +326,6 @@ const AGY: &[(&[&str], Arity, Action)] = &[
     ),
     (
         &[
-            "--add-dir",
             "--agent",
             "--effort",
             "--input-format",
@@ -340,6 +341,7 @@ const AGY: &[(&[&str], Arity, Action)] = &[
         Value,
         Keep,
     ),
+    (&["--add-dir"], Each, Keep),
 ];
 
 /// 启动参数（不含程序本身）里恢复时要留下的部分；不是交互会话、或者分不清时是 None。敲不敲得
@@ -375,7 +377,8 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
             .first()
             .is_some_and(|next| !next.starts_with('-'))
     };
-    let mut kept = Vec::new();
+    // 每个留下的选项：名字，和它连值的原样。
+    let mut kept: Vec<(&str, Vec<String>)> = Vec::new();
     let mut positional = 0;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -416,7 +419,7 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
         if inline.is_none() {
             match arity {
                 Flag => {}
-                Value => taken.extend(rest.next().cloned()),
+                Value | Each => taken.extend(rest.next().cloned()),
                 Optional if peek(&rest) => taken.extend(rest.next().cloned()),
                 Optional => {}
                 Many => {
@@ -426,13 +429,22 @@ pub fn launch_args(agent: Agent, args: &[String]) -> Option<Vec<String>> {
                 }
             }
         }
-        // 一模一样的重复只留一份：alias 带的参数在每次接回的命令里又展开一遍，不去重的话每恢复
-        // 一次多一份，最后超过 MAX_ARGS 就接不回了。
-        if action == Keep && !kept.contains(&taken) {
-            kept.push(taken);
+        if action != Keep {
+            continue;
+        }
+        // shell 的 alias 带的参数在每次接回的命令里又展开一遍，排在存下来的前面。只带一个值的
+        // 选项只留最后一个，CLI 也是按它生效的：不然改了 alias 以后新旧两个值都存着，敲出来的
+        // 一行里两个都有。别的选项一模一样的只留一份，不然每恢复一次多一份，最后超过 MAX_ARGS。
+        // 同一个选项按写出来的名字认（agy 不分单双横杠）；长短两种写法混着用的认不出，都留。
+        if arity == Value {
+            let agy = agent == Agent::Agy;
+            kept.retain(|&(k, _)| if agy { bare(k) != bare(name) } else { k != name });
+        }
+        if !kept.iter().any(|(_, k)| *k == taken) {
+            kept.push((name, taken));
         }
     }
-    Some(kept.concat())
+    Some(kept.into_iter().flat_map(|(_, taken)| taken).collect())
 }
 
 /// Claude 的子命令（`claude --help` 的 Commands）。`attach`、`agents` 是交互的，但接的是另外在
@@ -556,12 +568,22 @@ mod tests {
                 // 多值的选项吞掉后面的位置参数，Claude 自己也是这么解析的。
                 ("--add-dir a b --verbose c", Some("--add-dir a b --verbose")),
                 ("--verbose -- --model x", Some("--verbose")),
-                // alias 带的参数在接回的命令里又展开一遍：一模一样的只留一份，不一样的值都留。
+                // alias 带的参数在接回的命令里又展开一遍：一模一样的只留一份。
                 (
                     "--model opus --effort high --resume old --model opus --effort high",
                     Some("--model opus --effort high"),
                 ),
-                ("--model opus --model sonnet", Some("--model opus --model sonnet")),
+                // 只带一个值的选项留最后一个：alias 改过以后，存下来的旧值排在新值后面。
+                (
+                    "--model fable --effort medium --resume old --model opus --effort medium",
+                    Some("--model opus --effort medium"),
+                ),
+                ("--model opus --verbose --model=sonnet", Some("--verbose --model=sonnet")),
+                // 能给多次的每次都留。
+                (
+                    "--plugin-dir a --plugin-dir b --plugin-dir a",
+                    Some("--plugin-dir a --plugin-dir b"),
+                ),
                 // 带值的选项不管下一个是不是 `-` 开头都拿走（复查发现漏了这几个）。
                 (
                     "--append-system-prompt-file rules.md --dangerously-skip-permissions",
@@ -590,6 +612,7 @@ mod tests {
             &[
                 ("--yolo", Some("--yolo")),
                 ("-m gpt -c k=v fix the bug", Some("-m gpt -c k=v")),
+                ("-m gpt -c a=1 -m o3 -c b=2", Some("-c a=1 -m o3 -c b=2")),
                 (
                     "resume 0190 --dangerously-bypass-approvals-and-sandbox",
                     Some("--dangerously-bypass-approvals-and-sandbox"),
@@ -628,6 +651,7 @@ mod tests {
                     Some("--mode auto --add-dir a --add-dir b"),
                 ),
                 ("-conversation=old -c --new-project --sandbox", Some("--sandbox")),
+                ("--model gemini -model=flash", Some("-model=flash")),
                 ("-i fix --model gemini", Some("--model gemini")),
                 ("--prompt-interactive=fix --effort max", Some("--effort max")),
                 // `--agent` 带值、`--remote-control` 是开关，区别于同名子命令。
