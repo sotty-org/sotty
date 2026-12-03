@@ -12,6 +12,7 @@ mod keys;
 mod links;
 mod measure;
 mod memory;
+mod mirror;
 mod mouse;
 mod notify;
 mod ops;
@@ -31,9 +32,9 @@ use std::time::{Duration, Instant};
 
 use sotty_core::{
     ClearOutcome, ClipboardKind, CompressStep, CursorShape, FindOutcome, GridSize, HitInfo,
-    Identity, KeyEvent, Modes, MouseEvent, MouseTracking, Palette, ProgramStatus, RenderSnapshot,
-    SearchMatch, SearchQuery, SearchSpace, SelectOp, SelectionKind, TermConfig, TermEvent,
-    TerminalCore, TextCluster, ViewPoint, ViewportScroll,
+    Identity, KeyEvent, MirrorFrame, Modes, MouseEvent, MouseTracking, Palette, ProgramStatus,
+    RenderSnapshot, SearchMatch, SearchQuery, SearchSpace, SelectOp, SelectionKind, TermConfig,
+    TermEvent, TerminalCore, TextCluster, ViewPoint, ViewportScroll,
 };
 
 use crate::modes::{Mode, ModeSet};
@@ -502,6 +503,9 @@ pub struct Terminal {
     id: u64,
     /// 上次写快照时的序号（和 `RenderSnapshot::source` 对照）。
     seq: u64,
+    /// 累计 `advance` 过的字节数，远程副本流的序号。
+    fed: u64,
+    mirror: Option<mirror::Mirror>,
     parser: Parser,
     st: State,
 }
@@ -518,6 +522,8 @@ impl Terminal {
         Terminal {
             id: sotty_core::new_terminal_id(),
             seq: 0,
+            fed: 0,
+            mirror: None,
             parser,
             st: State {
                 cols,
@@ -834,6 +840,10 @@ impl TerminalCore for Terminal {
         if bytes.is_empty() {
             return;
         }
+        if let Some(m) = &mut self.mirror {
+            m.output(self.fed, bytes);
+        }
+        self.fed += bytes.len() as u64;
         let was_held = self.st.sync_active();
         self.st.feed_start = self.st.events.len();
         self.parser.advance(&mut self.st, bytes);
@@ -875,6 +885,9 @@ impl TerminalCore for Terminal {
     }
 
     fn resize(&mut self, size: GridSize) {
+        if let Some(m) = &mut self.mirror {
+            m.resize(self.fed, size.cols, size.rows);
+        }
         let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         self.st.graphics.set_cell_px(self.st.cell_px);
@@ -1219,6 +1232,29 @@ impl TerminalCore for Terminal {
 
     fn compression_activity(&self) -> u64 {
         Terminal::compression_activity(self)
+    }
+
+    fn mirror_start(
+        &mut self,
+        snapshot: &mut Vec<u8>,
+        history_rows: usize,
+        limit: usize,
+    ) -> Option<u64> {
+        self.export_recent(snapshot, history_rows).ok()?;
+        self.mirror = Some(mirror::Mirror::new(limit));
+        Some(self.fed)
+    }
+
+    fn mirror_take(&mut self, out: &mut Vec<MirrorFrame>) -> bool {
+        let open = self.mirror.as_mut().is_some_and(|m| m.take(out));
+        if !open {
+            self.mirror = None;
+        }
+        open
+    }
+
+    fn mirror_stop(&mut self) {
+        self.mirror = None;
     }
 
     fn compress_step(&mut self) -> CompressStep {

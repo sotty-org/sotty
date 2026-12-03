@@ -134,6 +134,15 @@ pub enum ClearOutcome {
     ClearedAtPrompt,
 }
 
+/// 远程副本流里的一帧（[`TerminalCore::mirror_start`]）。`seq` 是这一帧之前内核累计吃进的输出字节数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirrorFrame {
+    /// `advance` 吃进的字节。相连的几次合成一帧。
+    Output { seq: u64, bytes: Vec<u8> },
+    /// `resize` 的格子数。像素尺寸各端用自己的。
+    Resize { seq: u64, cols: u16, rows: u16 },
+}
+
 /// [`TerminalCore::compress_step`] 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressStep {
@@ -388,6 +397,24 @@ pub trait TerminalCore: Send {
     fn compress_step(&mut self) -> CompressStep {
         CompressStep::Unsupported
     }
+
+    /// 开始记远程副本的流（`docs/design/remote-replica.md` §3.1）：把只带最近 `history_rows` 行历史的
+    /// 状态导出到 `snapshot`，之后每次 `advance`、`resize` 按顺序记一帧，宿主用 `mirror_take` 取走。
+    /// 已经开着就重新开始。返回快照对应的序号；不支持的内核返回 None。
+    fn mirror_start(
+        &mut self,
+        _snapshot: &mut Vec<u8>,
+        _history_rows: usize,
+        _limit: usize,
+    ) -> Option<u64> {
+        None
+    }
+    /// 取走记下的帧。返回 false 表示流没开着，或者没取走的输出超过了 `mirror_start` 的 `limit`、
+    /// 已经停了：宿主要重新 `mirror_start`，发新快照。
+    fn mirror_take(&mut self, _out: &mut Vec<MirrorFrame>) -> bool {
+        false
+    }
+    fn mirror_stop(&mut self) {}
 }
 
 #[cfg(test)]

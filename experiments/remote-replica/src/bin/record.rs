@@ -42,7 +42,12 @@ fn unescape(s: &str) -> Vec<u8> {
 }
 
 fn winsize(fd: i32, cols: u16, rows: u16) {
-    let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: cols * 16, ws_ypixel: rows * 34 };
+    let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: cols * 16,
+        ws_ypixel: rows * 34,
+    };
     // SAFETY: fd 是 PTY，ws 是有效的输入。
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
 }
@@ -72,7 +77,18 @@ fn main() -> io::Result<()> {
 
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: 输出参数有效。
-    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
     winsize(master, cols, rows);
     // SAFETY: openpty 刚给的 fd。
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
@@ -120,14 +136,28 @@ fn main() -> io::Result<()> {
             match &steps[next].1 {
                 Step::Size(c, r) => {
                     winsize(fd, *c, *r);
-                    vt.resize(GridSize { cols: *c, rows: *r, cell_width_px: 16, cell_height_px: 34 });
-                    rec.write_event(&Event::Resize { t: us(now), cols: *c, rows: *r }).unwrap();
-        rec.flush().unwrap();
+                    vt.resize(GridSize {
+                        cols: *c,
+                        rows: *r,
+                        cell_width_px: 16,
+                        cell_height_px: 34,
+                    });
+                    rec.write_event(&Event::Resize {
+                        t: us(now),
+                        cols: *c,
+                        rows: *r,
+                    })
+                    .unwrap();
+                    rec.flush().unwrap();
                 }
                 Step::Keys(k) => {
                     pty.write_all(k)?;
-                    rec.write_event(&Event::Input { t: us(now), data: k.clone() }).unwrap();
-        rec.flush().unwrap();
+                    rec.write_event(&Event::Input {
+                        t: us(now),
+                        data: k.clone(),
+                    })
+                    .unwrap();
+                    rec.flush().unwrap();
                 }
                 Step::Stop => {
                     // 挂断以后有的程序还不退出（Claude Code 会等），直接结束它。
@@ -140,7 +170,11 @@ fn main() -> io::Result<()> {
             }
             next += 1;
         }
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: pfd 有效。
         if unsafe { libc::poll(&mut pfd, 1, 10) } <= 0 {
             continue;
@@ -151,7 +185,11 @@ fn main() -> io::Result<()> {
         };
         let now = Instant::now();
         vt.advance(&buf[..n], now);
-        rec.write_event(&Event::Output { t: us(now), data: buf[..n].to_vec() }).unwrap();
+        rec.write_event(&Event::Output {
+            t: us(now),
+            data: buf[..n].to_vec(),
+        })
+        .unwrap();
         rec.flush().unwrap();
         vt.take_replies(&mut replies);
         if !replies.is_empty() {

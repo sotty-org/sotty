@@ -54,8 +54,17 @@ pub unsafe extern "C" fn demo_new(
     eprintln!("[demo] grid {}x{}", grid.cols, grid.rows);
     let mut term = sotty_vt::Terminal::new(crate::config(grid.cols, grid.rows));
     // SAFETY: 调用方保证 bytes 有效。
-    term.advance(unsafe { std::slice::from_raw_parts(bytes, len) }, Instant::now());
-    Box::into_raw(Box::new(Demo { renderer, term, snap: RenderSnapshot::default(), pane: PaneView::default(), dirty }))
+    term.advance(
+        unsafe { std::slice::from_raw_parts(bytes, len) },
+        Instant::now(),
+    );
+    Box::into_raw(Box::new(Demo {
+        renderer,
+        term,
+        snap: RenderSnapshot::default(),
+        pane: PaneView::default(),
+        dirty,
+    }))
 }
 
 /// 需要时画一帧。
