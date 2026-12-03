@@ -33,7 +33,6 @@ pub use snapshot::{
 };
 pub use terminal::{
     ClearOutcome, ClipboardPolicy, CompressStep, GridSize, HitInfo, Hyperlink, Identity, MAX_COLS,
-    MAX_ROWS, MirrorFrame, Modes, MouseTracking, REPLICA_VERSION, SelectOp, SelectionKind,
-    SemanticZone, TermConfig, TerminalCore, TextCluster, ViewRead, ViewRequest, ViewStart,
-    ViewportScroll, new_terminal_id,
+    MAX_ROWS, MirrorFrame, Modes, MouseTracking, SelectOp, SelectionKind, SemanticZone, TermConfig,
+    TerminalCore, TextCluster, ViewRead, ViewRequest, ViewStart, ViewportScroll, new_terminal_id,
 };

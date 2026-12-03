@@ -94,3 +94,70 @@ impl Log {
         Some(pos)
     }
 }
+
+impl super::Terminal {
+    /// 副本该和 Mac 一样的那部分状态的校验值：活动区每一格的字、颜色、属性，光标，输入用的模式。视口、
+    /// 选区、历史有多少行各端不同，不算进去。同步更新期间（画面不该看）返回 None。Mac 在流里带上它，
+    /// 副本在同一个位置算自己的，对不上就重取快照（`docs/design/remote-replica.md` §3.4）。
+    pub fn replica_digest(&self) -> Option<u64> {
+        use sotty_core::{
+            ColorKind, RenderSnapshot, TerminalCore, ViewRead, ViewRequest, ViewStart,
+        };
+        let mut snap = RenderSnapshot::default();
+        let request = ViewRequest {
+            start: ViewStart::Live,
+            rows: self.st.rows,
+        };
+        if self.read_view(request, &mut snap) != ViewRead::Ready {
+            return None;
+        }
+        let mut h = Fnv::default();
+        let color = |c: sotty_core::Color| match c.kind() {
+            ColorKind::Default => 0,
+            ColorKind::Indexed(i) => 1 << 24 | u32::from(i),
+            ColorKind::Rgb(c) => {
+                2 << 24 | u32::from(c.r) << 16 | u32::from(c.g) << 8 | u32::from(c.b)
+            }
+        };
+        h.u32(u32::from(snap.cols) << 16 | u32::from(snap.rows_count));
+        for row in &snap.rows {
+            h.u32(u32::from(row.flags.bits()));
+            for cell in &row.cells {
+                h.u32(cell.ch as u32);
+                h.u32(color(cell.fg));
+                h.u32(color(cell.bg));
+                h.u32(u32::from(cell.flags.bits()));
+                if let Some(extra) = row.extra(cell) {
+                    h.u32(color(extra.underline_color));
+                    h.bytes(row.grapheme(cell).unwrap_or_default().as_bytes());
+                }
+            }
+        }
+        let (x, y, wrap) = self.cursor_state();
+        h.u32(u32::from(x) << 16 | u32::from(y));
+        h.u32(u32::from(wrap) | u32::from(self.cursor_visible()) << 1);
+        h.bytes(format!("{:?}", self.modes()).as_bytes());
+        Some(h.0)
+    }
+}
+
+/// FNV-1a：两端各自编译，结果要一样，不能用会随工具链变的哈希。
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+}

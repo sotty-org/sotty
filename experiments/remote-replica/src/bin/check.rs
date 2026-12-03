@@ -12,6 +12,10 @@
 //! `SABOTAGE=1` 让副本丢掉切点之后第一帧输出的前 100 个字节，用来确认比对能发现不一致；
 //! `CLEAR=i` 喂完第 i 条事件以后两边都清屏（Mac 上的 ⌘K，不经过流）；
 //! `SNAPSHOT=路径` 把主副本最后的导出写进这个文件。
+//!
+//! 每次追上流尾都照协议比一次校验值（`mirror_digest` 对 `replica_digest`），对不上就重取快照：
+//! digests 是比了几次，bad 是对不上几次。干净的回放 bad 应该是 0；SABOTAGE 时 bad 大于 0、最后照样相同，
+//! 说明校验发现了漏掉的字节并且恢复了。
 
 use std::time::{Duration, Instant};
 
@@ -110,7 +114,7 @@ fn main() {
         primary.history(),
         want.len()
     );
-    println!("cut  seq       history  snapshot   export   import   resyncs bytes seen");
+    println!("cut  seq       history  snapshot   export   import   resyncs digests bad  bytes seen");
 
     let var = |k: &str, d: usize| std::env::var(k).map_or(d, |s| s.parse().unwrap());
     let (limit, lag, window) = (var("LIMIT", 1 << 20), var("LAG", 1), var("WINDOW", 512 << 10));
@@ -133,6 +137,7 @@ fn main() {
         // 每 LAG 条事件读一次，每次最多 WINDOW 字节、读到追上为止，像网络那头那样按顺序重放；落后到
         // 日志外面就照协议重取快照。
         let (mut frames, mut resyncs, mut sabotaged) = (Vec::new(), 0, !sabotage);
+        let (mut digests, mut bad) = (0, 0);
         for (n, e) in events[at..].iter().enumerate() {
             feed(&mut host, e, base);
             cleared(&mut host, at + n);
@@ -148,6 +153,17 @@ fn main() {
                     break;
                 };
                 if frames.is_empty() {
+                    // 追上了：照协议比校验值。
+                    if let Some((_, want)) = host.mirror_digest().filter(|&(at, _)| at == seq) {
+                        digests += 1;
+                        if replica.replica_digest().is_some_and(|d| d != want) {
+                            bad += 1;
+                            snap.clear();
+                            seq = host.mirror_snapshot(&mut snap, recent, limit).unwrap();
+                            replica = Terminal::import_state(&mut &snap[..], config()).unwrap();
+                            resyncs += 1;
+                        }
+                    }
                     break;
                 }
                 for f in frames.drain(..) {
@@ -176,7 +192,7 @@ fn main() {
             failed += 1
         }
         println!(
-            "{at:<4} {seq:<9} {history:<8} {size:<10} {exported:<8.2?} {imported:<8.2?} {resyncs:<7} {:<5} {}",
+            "{at:<4} {seq:<9} {history:<8} {size:<10} {exported:<8.2?} {imported:<8.2?} {resyncs:<7} {digests:<7} {bad:<4} {:<5} {}",
             if bytes { "yes" } else { "NO" },
             if seen { "yes" } else { "NO" }
         );

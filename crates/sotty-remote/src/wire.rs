@@ -72,13 +72,13 @@ pub enum Request {
         lease: u64,
         tab: u64,
     },
-    /// 订阅一个终端的副本流（`docs/design/remote-replica.md` §3）。`replica` 是客户端内核的副本版本，
-    /// 必须等于 catalog 的 `replica`；`from` 是断线前读到的位置，接得上就只补后面的，否则先发快照。
+    /// 订阅一个终端的副本流（`docs/design/remote-replica.md` §3）。`replica` 是客户端内核的副本版本（源码的哈希），
+    /// 必须和这个终端的内核相同，否则回 `Unsupported`；`from` 是断线前读到的位置，接得上就只补后面的，否则先发快照。
     /// 回 `watching`，之后是这个 view 的 `mirror`。
     Mirror {
         id: u64,
         terminal: u64,
-        replica: u32,
+        replica: String,
         #[serde(default)]
         from: Option<u64>,
     },
@@ -159,9 +159,6 @@ pub enum Response {
         /// 旧 Host 不发；缺省为空，客户端据此不显示新建入口。
         #[serde(default)]
         folders: Vec<Folder>,
-        /// Host 内核的副本版本（`sotty_core::REPLICA_VERSION`）。旧 Host 不发，缺省 0：不支持 `mirror`。
-        #[serde(default)]
-        replica: u32,
     },
     Watching {
         id: u64,
@@ -231,6 +228,12 @@ pub enum MirrorFrame {
         rows: u16,
         cell_width: u16,
         cell_height: u16,
+    },
+    /// 流到 `seq` 为止时 Host 状态的校验值（`Terminal::replica_digest`，16 位十六进制）。副本到了同一个
+    /// 位置算自己的，对不上就是哪里漏了：丢掉副本，不带 `from` 重新订阅。
+    Digest {
+        seq: u64,
+        value: String,
     },
 }
 

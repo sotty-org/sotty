@@ -8,8 +8,8 @@ typedef struct View SottyView;
 
 // 副本：Mac 发来的快照、输出、改尺寸按位置接上。返回 false 表示接不上（位置不对、还没有快照、
 // 快照读不进来），外壳要重新订阅拿新快照。
-// 解析的版本：Mac 的 catalog 里 `replica` 一样才订阅副本流。
-uint32_t sotty_replica_version(void);
+// 副本的版本（终端内核源码的哈希）：订阅时带上，Mac 的内核不是同一份源码就拒绝。
+const char *sotty_replica_version(void);
 SottyReplica *sotty_replica_new(void);
 void sotty_replica_free(SottyReplica *r);
 bool sotty_replica_snapshot(SottyReplica *r, const uint8_t *data, uintptr_t len, uint64_t seq,
@@ -17,6 +17,8 @@ bool sotty_replica_snapshot(SottyReplica *r, const uint8_t *data, uintptr_t len,
 bool sotty_replica_output(SottyReplica *r, const uint8_t *data, uintptr_t len, uint64_t seq);
 bool sotty_replica_resize(SottyReplica *r, uint16_t cols, uint16_t rows, uint16_t cell_width,
                           uint16_t cell_height, uint64_t seq);
+// Mac 在位置 seq 的校验值。对不上时副本丢掉自己，返回 false：外壳不带位置重新订阅。
+bool sotty_replica_check(SottyReplica *r, uint64_t seq, uint64_t digest);
 // 下一帧应该从哪个位置开始，也是回给 Mac 的确认位置。
 uint64_t sotty_replica_seq(const SottyReplica *r);
 bool sotty_replica_ready(const SottyReplica *r);

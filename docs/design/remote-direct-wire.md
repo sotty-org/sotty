@@ -158,12 +158,12 @@ sotty remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/sotty-
 
 只加可选字段和两个新请求，`version` 仍是 2。做法和理由见 `remote-replica.md`。
 
-- `catalog` 新增 `replica`：Host 内核的副本版本（`sotty_core::REPLICA_VERSION`）。旧 Host 不发，缺省 0，表示不支持；客户端只在它等于自己的版本时发 `mirror`。
-- `mirror`：`{"type":"mirror","id":N,"terminal":P,"replica":V,"from":S|null}`，不需要控制权。`replica` 不等于 Host 的版本时回 `error`（`Unsupported`）。和 `watch` 共用每连接 8 个 view 的上限，回 `watching`，用 `unwatch` 关。
+- `mirror`：`{"type":"mirror","id":N,"terminal":P,"replica":V,"from":S|null}`，不需要控制权。`replica` 是客户端终端内核源码的哈希（`sotty_vt::REPLICA_VERSION`，`sotty-vt` 的 `build.rs` 算），和这个终端的内核不同时回 `error`（`Unsupported`）：手机和 Mac 是同一份源码才订阅得上，不兼容旧版本。和 `watch` 共用每连接 8 个 view 的上限，回 `watching`，用 `unwatch` 关。
 - 之后 Host 按顺序发 `{"type":"mirror","view":V,"frames":[…]}`。帧的 `kind`：
   - `snapshot`（`seq`、`data`、`cell_width`、`cell_height`）：内核导出，base64，整个换掉副本；格子的像素不在导出里，副本按这两个字段建（图片占几格按它算）；
   - `output`（`seq`、`data`）：PTY 输出，base64；
   - `resize`（`seq`、`cols`、`rows`、`cell_width`、`cell_height`）：改尺寸，Mac 只改字号时格子数不变、像素变。
+  - `digest`（`seq`、`value`）：流到 `seq` 为止时 Host 状态的校验值（活动区每一格、光标、输入用的模式，16 位十六进制）。Host 追上流尾、流又往前走了时带一个，最多每 250 ms 一个。客户端到了同一个位置算自己的，对不上就丢掉副本，不带 `from` 重新订阅。
 
   `seq` 是帧开始的位置，输出按字节计，一次改尺寸计 1；每帧接着前一帧。`from` 在 Host 的日志里（默认留最近 1 MiB 输出）时第一条就是后面的帧，不发快照，否则先发快照。快照最多 2 MiB 原始字节：先带 5,000 行历史，超了降到 1,000、200、0 行；连一屏都超了回 `error`（`StateTooLarge`）并停发。
 - `mirror_ack`：`{"type":"mirror_ack","id":N,"view":V,"seq":S}`，副本用到了哪里，不回复。每个 view 最多发出 512 KiB 还没确认的输出（`MIRROR_WINDOW`）和 4 条还没确认的 `mirror`（`MIRROR_IN_FLIGHT`），客户端每收到一条就确认。落后到 Host 的日志外面时 Host 自己重发快照。

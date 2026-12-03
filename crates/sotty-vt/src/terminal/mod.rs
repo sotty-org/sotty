@@ -511,10 +511,16 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// 宿主不经 `advance`、`resize` 改了状态（⌘K、换调色板……）：副本重放不出来，放掉日志。每个副本
-    /// 下一次读不到（`mirror_read` 返回 None），重新取快照。
-    fn break_mirror(&mut self) {
-        self.mirror = None;
+    /// Mac 这边直接改状态的唯一入口（⌘K、换调色板、子进程退出、同步更新超时……）：不来自程序输出、
+    /// 也不是改尺寸，副本重放不出来（用的是 Mac 的设置和时钟）。`change` 改了状态就返回 Some，流在这里
+    /// 断开，每个副本下一次读不到（`mirror_read` 返回 None），重取快照。程序输出和改尺寸由 `advance`、
+    /// `resize` 记进流；别的改法都走这里，漏了的由副本的校验值（[`Terminal::mirror_digest`]）发现。
+    fn host<R>(&mut self, change: impl FnOnce(&mut State) -> Option<R>) -> Option<R> {
+        let changed = change(&mut self.st);
+        if changed.is_some() {
+            self.mirror = None;
+        }
+        changed
     }
 
     pub fn new(config: TermConfig) -> Terminal {
@@ -871,24 +877,27 @@ impl TerminalCore for Terminal {
 
     fn tick(&mut self, now: Instant) -> Option<Instant> {
         self.st.now = now;
-        let since = self.st.sync_since?;
-        let deadline = since + self.st.sync_timeout;
-        if now >= deadline {
-            self.st.sync_since = None;
-            self.st.modes.set(Mode::SyncOutput, false);
-            self.st.events.push(TermEvent::Damage);
-            None
-        } else {
-            Some(deadline)
+        let deadline = self.st.sync_since? + self.st.sync_timeout;
+        if now < deadline {
+            return Some(deadline);
         }
+        self.host(|st| {
+            st.sync_since = None;
+            st.modes.set(Mode::SyncOutput, false);
+            st.events.push(TermEvent::Damage);
+            Some(())
+        });
+        None
     }
 
     fn on_child_exit(&mut self) {
-        self.break_mirror();
-        for change in self.st.status.end_of_program() {
-            self.st.events.push(TermEvent::ProgramStatus(change));
-        }
-        self.st.reset_keyboard_modes();
+        self.host(|st| {
+            for change in st.status.end_of_program() {
+                st.events.push(TermEvent::ProgramStatus(change));
+            }
+            st.reset_keyboard_modes();
+            Some(())
+        });
     }
 
     fn resize(&mut self, size: GridSize) {
@@ -1164,46 +1173,54 @@ impl TerminalCore for Terminal {
     }
 
     fn set_image_policy(&mut self, policy: sotty_core::ImagePolicy) {
-        self.break_mirror();
-        self.st.graphics.set_policy(policy);
-        self.st.events.push(TermEvent::Damage);
+        self.host(|st| {
+            st.graphics.set_policy(policy);
+            st.events.push(TermEvent::Damage);
+            Some(())
+        });
     }
 
     fn clear_to_start(&mut self) -> ClearOutcome {
-        let outcome = self.st.clear_to_start();
-        if outcome != ClearOutcome::Ignored {
-            self.break_mirror();
-            self.st.events.push(TermEvent::Damage);
-        }
-        outcome
+        self.host(|st| {
+            let outcome = st.clear_to_start();
+            (outcome != ClearOutcome::Ignored).then(|| {
+                st.events.push(TermEvent::Damage);
+                outcome
+            })
+        })
+        .unwrap_or(ClearOutcome::Ignored)
     }
 
     fn set_palette(&mut self, palette: &Palette) {
-        self.break_mirror();
-        // 程序用 OSC 设过的颜色一起清掉。mode 2031：生效的颜色或明暗变了就通知，明暗没变也通知，
-        // 程序收到后会重新查询颜色；一模一样的调色板不通知。
-        let changed = self.st.palette != *palette;
-        self.st.default_palette = palette.clone();
-        self.st.palette = palette.clone();
-        if changed && self.st.modes.get(Mode::ColorSchemeReport) {
-            let report = self.st.color_scheme_report();
-            self.st.reply(report);
-        }
-        self.st.full_damage = true;
-        self.st.events.push(TermEvent::Damage);
+        self.host(|st| {
+            // 程序用 OSC 设过的颜色一起清掉。mode 2031：生效的颜色或明暗变了就通知，明暗没变也通知，
+            // 程序收到后会重新查询颜色；一模一样的调色板不通知。
+            let changed = st.palette != *palette;
+            st.default_palette = palette.clone();
+            st.palette = palette.clone();
+            if changed && st.modes.get(Mode::ColorSchemeReport) {
+                let report = st.color_scheme_report();
+                st.reply(report);
+            }
+            st.full_damage = true;
+            st.events.push(TermEvent::Damage);
+            Some(())
+        });
     }
 
     fn set_default_cursor_shape(&mut self, shape: CursorShape) {
-        if shape == self.st.default_cursor_shape {
-            return;
-        }
-        self.break_mirror();
-        self.st.default_cursor_shape = shape;
-        // 和 `set_palette` 一样再推一个 Damage，让宿主重画。
-        if self.st.cursor_shape.is_none() {
-            self.st.events.push(TermEvent::CursorShapeChanged);
-            self.st.events.push(TermEvent::Damage);
-        }
+        self.host(|st| {
+            if shape == st.default_cursor_shape {
+                return None;
+            }
+            st.default_cursor_shape = shape;
+            // 和 `set_palette` 一样再推一个 Damage，让宿主重画。
+            if st.cursor_shape.is_none() {
+                st.events.push(TermEvent::CursorShapeChanged);
+                st.events.push(TermEvent::Damage);
+            }
+            Some(())
+        });
     }
 
     fn modes(&self) -> Modes {
@@ -1264,6 +1281,15 @@ impl TerminalCore for Terminal {
 
     fn mirror_stop(&mut self) {
         self.mirror = None;
+    }
+
+    fn replica_version(&self) -> Option<&'static str> {
+        Some(crate::REPLICA_VERSION)
+    }
+
+    fn mirror_digest(&self) -> Option<(u64, u64)> {
+        self.mirror.as_ref()?;
+        Some((self.pos, self.replica_digest()?))
     }
 
     fn compress_step(&mut self) -> CompressStep {

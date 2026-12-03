@@ -83,6 +83,19 @@ impl Replica {
         true
     }
 
+    /// Mac 在位置 `seq` 的校验值。副本也在这个位置时算自己的比对；对不上说明哪里漏了（重放不出 Mac 的
+    /// 状态），丢掉副本，返回 false：外壳不带位置重新订阅，Mac 发新快照。同步更新期间副本不该看，不比。
+    pub fn check(&mut self, seq: u64, digest: u64) -> bool {
+        let Some(t) = self.term.as_ref().filter(|_| seq == self.seq) else {
+            return self.term.is_some();
+        };
+        if t.replica_digest().is_some_and(|d| d != digest) {
+            self.term = None;
+            return false;
+        }
+        true
+    }
+
     /// 拖动该交给程序（Mac 按它的模式发滚轮或方向键），而不是滚副本的历史：程序开了鼠标上报，
     /// 或者在备用屏幕上（那里没有历史可滚）。规则和 Mac 的 `mouse::wheel_target` 一致。
     pub fn wants_wheel(&self) -> bool {
@@ -110,8 +123,8 @@ impl Replica {
     /// 写渲染快照；还没有快照时 false。
     pub(crate) fn render_snapshot(&mut self, snap: &mut RenderSnapshot) -> bool {
         match self.term.as_mut() {
+            // 不调 `tick`：同步更新的超时按 Mac 的时钟算，到点时 Mac 发新快照。
             Some(t) => {
-                t.tick(Instant::now());
                 t.snapshot(snap);
                 true
             }
@@ -121,10 +134,13 @@ impl Replica {
 }
 
 /// 新建一个空的副本；收到第一份快照之前什么也不画。
-/// 这个副本解析的版本（`sotty_core::REPLICA_VERSION`）：Mac 的 catalog 报的一样才订阅副本流。
+/// 这个副本的版本（`sotty_vt::REPLICA_VERSION`，源码的哈希），以 NUL 结尾：订阅时带上，Mac 的内核不是
+/// 同一份源码就拒绝。
 #[unsafe(no_mangle)]
-pub extern "C" fn sotty_replica_version() -> u32 {
-    sotty_core::REPLICA_VERSION
+pub extern "C" fn sotty_replica_version() -> *const std::ffi::c_char {
+    static VERSION: std::sync::LazyLock<std::ffi::CString> =
+        std::sync::LazyLock::new(|| std::ffi::CString::new(sotty_vt::REPLICA_VERSION).unwrap());
+    VERSION.as_ptr()
 }
 
 #[unsafe(no_mangle)]
@@ -185,6 +201,15 @@ pub unsafe extern "C" fn sotty_replica_resize(
         cell_height_px: cell_height,
     };
     unsafe { (*r).resize(size, seq) }
+}
+
+/// 见 [`Replica::check`]。
+///
+/// # Safety
+/// `r` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sotty_replica_check(r: *mut Replica, seq: u64, digest: u64) -> bool {
+    unsafe { (*r).check(seq, digest) }
 }
 
 /// 下一帧应该从哪个位置开始，也是要回给 Mac 的确认位置。

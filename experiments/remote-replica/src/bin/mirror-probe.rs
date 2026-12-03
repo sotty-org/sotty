@@ -26,6 +26,9 @@ struct Replica {
     seq: u64,
     snapshots: usize,
     frames: usize,
+    /// Host 带来的校验值，比了几次、对不上几次。
+    digests: usize,
+    bad: usize,
 }
 
 impl Replica {
@@ -46,6 +49,14 @@ impl Replica {
                     let bytes = b64(&data);
                     self.seq += bytes.len() as u64;
                     self.term.as_mut().expect("快照之前来了输出").advance(&bytes, Instant::now());
+                }
+                MirrorFrame::Digest { seq, value } => {
+                    assert_eq!(seq, self.seq, "校验值没接上");
+                    let want = u64::from_str_radix(&value, 16).expect("校验值不是十六进制");
+                    if let Some(mine) = self.term.as_ref().and_then(Terminal::replica_digest) {
+                        self.digests += 1;
+                        self.bad += usize::from(mine != want);
+                    }
                 }
                 MirrorFrame::Resize { seq, cols, rows, cell_width, cell_height } => {
                     assert_eq!(seq, self.seq, "改尺寸没接上");
@@ -148,19 +159,18 @@ fn main() {
 
     let mut c = PinnedClient::connect(&pairing, "mirror-probe").unwrap();
     c.send(&Request::Catalog { id: 1 }).unwrap();
-    let (terminal, replica_version, cols, rows) = expect(&mut c, 1, |r| match r {
-        Response::Catalog { terminals, replica, .. } => {
+    let (terminal, cols, rows) = expect(&mut c, 1, |r| match r {
+        Response::Catalog { terminals, .. } => {
             let t = terminals.first().expect("Host 没有终端");
-            Some((t.terminal, replica, t.cols, t.rows))
+            Some((t.terminal, t.cols, t.rows))
         }
         _ => None,
     });
-    println!("terminal {terminal} {cols}x{rows}, host replica version {replica_version}");
-    assert_eq!(replica_version, sotty_core::REPLICA_VERSION, "Host 不支持副本或版本不同");
+    println!("terminal {terminal} {cols}x{rows}, replica version {}", sotty_vt::REPLICA_VERSION);
 
     c.send(&Request::Watch { id: 2, terminal, rows }).unwrap();
     expect(&mut c, 2, |r| matches!(r, Response::Watching { .. }).then_some(()));
-    c.send(&Request::Mirror { id: 3, terminal, replica: sotty_core::REPLICA_VERSION, from: None }).unwrap();
+    c.send(&Request::Mirror { id: 3, terminal, replica: sotty_vt::REPLICA_VERSION.into(), from: None }).unwrap();
     let mirror_view = expect(&mut c, 3, |r| match r {
         Response::Watching { id: 3, view } => Some(view),
         _ => None,
@@ -173,7 +183,7 @@ fn main() {
     c.send(&Request::Input { id: 5, terminal, lease, seq: 1, input: Input::Text { text: command } })
         .unwrap();
 
-    let mut replica = Replica { term: None, seq: 0, snapshots: 0, frames: 0 };
+    let mut replica = Replica { term: None, seq: 0, snapshots: 0, frames: 0, digests: 0, bad: 0 };
     let mut latest = None;
     let t0 = Instant::now();
     pump(&mut c, &mut replica, mirror_view, &mut latest, Duration::from_millis(1500), t0 + Duration::from_secs(60))
@@ -183,13 +193,15 @@ fn main() {
     let host = state_screen(latest.as_ref().expect("没收到 v2 状态"));
     let differ = mine.iter().zip(&host).filter(|(a, b)| a != b).count();
     println!(
-        "first connection: {} snapshot(s), {} frames, seq {}, history {} rows, screen {} rows, {} differ",
+        "first connection: {} snapshot(s), {} frames, seq {}, history {} rows, screen {} rows, {} differ, digests {} bad {}",
         replica.snapshots,
         replica.frames,
         replica.seq,
         replica.term.as_ref().unwrap().history(),
         mine.len(),
-        differ
+        differ,
+        replica.digests,
+        replica.bad
     );
     for (i, (a, b)) in mine.iter().zip(&host).enumerate().filter(|(_, (a, b))| a != b).take(5) {
         println!("  row {i}\n    replica {a:?}\n    host    {b:?}");
@@ -199,7 +211,7 @@ fn main() {
     drop(c);
     let before = replica.snapshots;
     let mut c = PinnedClient::connect(&pairing, "mirror-probe").unwrap();
-    c.send(&Request::Mirror { id: 1, terminal, replica: sotty_core::REPLICA_VERSION, from: Some(replica.seq) })
+    c.send(&Request::Mirror { id: 1, terminal, replica: sotty_vt::REPLICA_VERSION.into(), from: Some(replica.seq) })
         .unwrap();
     let mirror_view = expect(&mut c, 1, |r| match r {
         Response::Watching { id: 1, view } => Some(view),

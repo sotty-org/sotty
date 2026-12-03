@@ -28,3 +28,7 @@ pub use graphics::{KittyImageInfo, KittyPlacementInfo};
 #[doc(hidden)]
 pub use terminal::MemoryStats;
 pub use terminal::{Terminal, ViewRead, ViewRequest, ViewStart};
+
+/// 远程副本的版本：这个 crate、sotty-core 的源码和 Cargo.lock 的哈希（`build.rs`）。手机上的副本只订阅版本
+/// 相同的 Mac：两边是同一份源码，重放才得到同样的状态。
+pub const REPLICA_VERSION: &str = env!("SOTTY_REPLICA_VERSION");

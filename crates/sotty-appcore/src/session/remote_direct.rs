@@ -179,14 +179,15 @@ impl Session {
                 from,
                 ..
             } => {
-                if *replica != sotty_core::REPLICA_VERSION {
-                    return Err(Error::Unsupported);
-                }
                 if peer.views.len() >= 8 {
                     return Err(Error::Limit);
                 }
                 let terminal = PaneId::from_raw(*terminal);
-                self.panes.get(terminal).ok_or(Error::MissingTerminal)?;
+                let pane = self.panes.get(terminal).ok_or(Error::MissingTerminal)?;
+                // 副本和这个终端的内核是同一份源码才重放得出同样的状态。
+                if pane.core().lock().replica_version() != Some(replica.as_str()) {
+                    return Err(Error::Unsupported);
+                }
                 let view = self.remote_watch(peer.connection, terminal)?;
                 let pane = self.panes.get(terminal).ok_or(Error::MissingTerminal)?;
                 // 可靠的 watching 先入队，同一条队列里的 mirror 都排在它后面。
@@ -682,7 +683,6 @@ fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> R
         tabs: catalog.tabs.clone(),
         fonts: catalog.fonts.clone(),
         folders: catalog.folders.clone(),
-        replica: sotty_core::REPLICA_VERSION,
     }
 }
 

@@ -174,6 +174,8 @@ impl Subscription {
                 let mut sent = VecDeque::new();
                 let mut raw = Vec::new();
                 let mut after = Instant::now();
+                // 上一次带校验值的位置和时间：追上流尾、流又往前走了，最多每 [`DIGEST_EVERY`] 带一次。
+                let (mut digested, mut digest_at) = (None, Instant::now());
                 while wake.next(after) {
                     let acked = seen
                         .load(Ordering::Acquire)
@@ -187,19 +189,33 @@ impl Subscription {
                     if sent.len() >= wire::MIRROR_IN_FLIGHT || pos.is_some() && window == 0 {
                         continue; // 等确认来唤醒
                     }
-                    let next = {
+                    let (next, digest) = {
                         let mut core = core.lock();
-                        match pos.and_then(|p| core.mirror_read(p, &mut raw, window)) {
+                        let next = match pos.and_then(|p| core.mirror_read(p, &mut raw, window)) {
                             Some(end) => Next::Frames(end),
                             None => snapshot(&mut **core),
-                        }
+                        };
+                        let due = digest_at.elapsed() >= DIGEST_EVERY;
+                        let digest = core
+                            .mirror_digest()
+                            .filter(|&(at, _)| due && Some(at) != digested && next.reaches(at));
+                        (next, digest)
                     };
-                    let (end, frames) = match next {
-                        Next::Frames(end) if raw.is_empty() => {
+                    let digest = digest.map(|(seq, value)| {
+                        (digested, digest_at) = (Some(seq), Instant::now());
+                        wire::MirrorFrame::Digest {
+                            seq,
+                            value: format!("{value:016x}"),
+                        }
+                    });
+                    let (end, mut frames) = match next {
+                        Next::Frames(end) if raw.is_empty() && digest.is_none() => {
                             pos = Some(end);
                             continue;
                         }
-                        Next::Frames(end) => (end, raw.drain(..).map(wire_frame).collect()),
+                        Next::Frames(end) => {
+                            (end, raw.drain(..).map(wire_frame).collect::<Vec<_>>())
+                        }
                         Next::Snapshot(seq, data, (cell_width, cell_height)) => {
                             base = seq;
                             sent.clear();
@@ -221,6 +237,7 @@ impl Subscription {
                             break;
                         }
                     };
+                    frames.extend(digest);
                     pos = Some(end);
                     sent.push_back(end);
                     if responses
@@ -280,6 +297,9 @@ const SNAPSHOT_MAX: usize = 2 << 20;
 /// 内核日志留多少输出：手机断开这么多以内重连，只补缺的。
 const MIRROR_LOG: usize = 1 << 20;
 
+/// 流往前走了以后，最多这么久带一次校验值。
+const DIGEST_EVERY: Duration = Duration::from_millis(250);
+
 /// 副本 view 下一次发什么。
 enum Next {
     /// 日志里读到了这个位置（可能没有新帧）。
@@ -288,6 +308,16 @@ enum Next {
     Snapshot(u64, Vec<u8>, (u16, u16)),
     /// 连只带一屏的快照都超过 [`SNAPSHOT_MAX`]，或者内核不支持副本。
     TooLarge,
+}
+
+impl Next {
+    /// 这一批发完以后副本到了位置 `at`。
+    fn reaches(&self, at: u64) -> bool {
+        match *self {
+            Next::Frames(end) | Next::Snapshot(end, ..) => end == at,
+            Next::TooLarge => false,
+        }
+    }
 }
 
 /// 带尽量多的历史、又不超过 [`SNAPSHOT_MAX`] 的快照。
