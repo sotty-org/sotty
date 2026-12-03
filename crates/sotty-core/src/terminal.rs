@@ -134,6 +134,10 @@ pub enum ClearOutcome {
     ClearedAtPrompt,
 }
 
+/// 远程副本的版本：副本必须和 Host 一致，解析结果才相同。sotty-vt 改了解析行为或交接格式、
+/// [`MirrorFrame`] 的含义变了，就加一。
+pub const REPLICA_VERSION: u32 = 1;
+
 /// 远程副本流里的一帧（[`TerminalCore::mirror_snapshot`]）。流里的位置：输出按字节计，一次改尺寸计 1，
 /// `at` 是这一帧开始的位置。快照和改尺寸因此不会落在同一个位置上，副本分得清哪次改尺寸已经在快照里。
 #[derive(Clone, Debug, PartialEq, Eq)]

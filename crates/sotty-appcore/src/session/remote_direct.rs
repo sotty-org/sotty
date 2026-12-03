@@ -1,7 +1,7 @@
 use super::*;
 use crate::remote::{self, Error, Operation};
 use crate::remote_direct::{Catalog, Event, Message, Peer, ShareRequest};
-use crate::remote_publish::Subscription;
+use crate::remote_publish::{MirrorUse, Subscription};
 use sotty_remote::wire::{self, AckStatus, Request, Response};
 use sotty_term::input::{InputReceipt, InputStatus};
 
@@ -170,17 +170,44 @@ impl Session {
                     view.0,
                     *rows,
                     peer.responses.clone(),
-                )
-                .map_err(|_| Error::Closed);
-                match subscription {
-                    Ok(subscription) => {
-                        peer.views
-                            .insert(view.0, (view, terminal.get(), subscription));
-                    }
-                    Err(e) => {
-                        let _ = self.remote_unwatch(peer.connection, view);
-                        return Err(e);
-                    }
+                );
+                self.direct_subscribed(peer, view, terminal, subscription)?;
+            }
+            Request::Mirror {
+                terminal,
+                replica,
+                from,
+                ..
+            } => {
+                if *replica != sotty_core::REPLICA_VERSION {
+                    return Err(Error::Unsupported);
+                }
+                if peer.views.len() >= 8 {
+                    return Err(Error::Limit);
+                }
+                let terminal = PaneId::from_raw(*terminal);
+                self.panes.get(terminal).ok_or(Error::MissingTerminal)?;
+                let view = self.remote_watch(peer.connection, terminal)?;
+                let pane = self.panes.get(terminal).ok_or(Error::MissingTerminal)?;
+                // 可靠的 watching 先入队，同一条队列里的 mirror 都排在它后面。
+                peer.responses
+                    .send(Response::Watching { id, view: view.0 })
+                    .map_err(|_| Error::Closed)?;
+                let uses = MirrorUse::get(&mut self.direct.mirrors, terminal.get(), pane.core());
+                let subscription = Subscription::mirror(
+                    pane.core().clone(),
+                    pane.wakeup.remote_signal(),
+                    view.0,
+                    *from,
+                    uses,
+                    peer.responses.clone(),
+                );
+                self.direct_subscribed(peer, view, terminal, subscription)?;
+            }
+            // view 可能刚关掉，确认晚到了：不回错。
+            Request::MirrorAck { view, seq, .. } => {
+                if let Some((_, _, subscription)) = peer.views.get(view) {
+                    subscription.ack(*seq);
                 }
             }
             Request::Unwatch { view, .. } => {
@@ -279,6 +306,27 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// watching 已经入队以后，记下 view 的订阅；订阅起不来就撤掉这个 view。
+    fn direct_subscribed(
+        &mut self,
+        peer: &mut Peer,
+        view: remote::View,
+        terminal: PaneId,
+        subscription: std::io::Result<Subscription>,
+    ) -> Result<(), Error> {
+        match subscription {
+            Ok(subscription) => {
+                peer.views
+                    .insert(view.0, (view, terminal.get(), subscription));
+                Ok(())
+            }
+            Err(_) => {
+                let _ = self.remote_unwatch(peer.connection, view);
+                Err(Error::Closed)
+            }
+        }
     }
 
     /// 每个窗口现在的侧栏分组，按侧栏的规则现算（[`Session::sidebar_groups`]）。不用上一帧画出来
@@ -627,6 +675,7 @@ fn catalog_response(id: u64, catalog: &Catalog, control: wire::HostControl) -> R
         tabs: catalog.tabs.clone(),
         fonts: catalog.fonts.clone(),
         folders: catalog.folders.clone(),
+        replica: sotty_core::REPLICA_VERSION,
     }
 }
 
