@@ -9,16 +9,15 @@
 - `App`：`AppModel`（已配对的 Mac、当前连接、导航、手机本地的 pane 选择、字体设置）；`RootView` 底部 Tabs / Macs / Settings；`TabsView`、`HostBar`、`ControlPill`、`PaneMap`；`TabTerminalView`（聚焦 pane、pane chip、`PaneSheet`、图标下载提示）；`TerminalCanvas`、`TerminalKeyboard`（输入法与硬件键）、`KeyBar`；`MacsView`、`PairingView`、`PairingScanner`（扫码）；`SettingsView` 里的 `FontsSettings`。
 - `Sources/SottyProbe`：无窗口的 macOS 互通探针，使用与 iOS 相同的 codec/TLS/字体下载实现。
 - `Tests`：帧与 catalog 解码、tab 分组、Keychain 迁移、配对码识别与重复导入、地址回退的顺序和超时（假连接、手动时钟、随机事件顺序，不连网络）、本机回环 TLS（127.0.0.1 上的测试证书：对的证书发 hello，错的证书握手被拒、一个字节都不发、之后不自动重试；测试证书和 Mac 生成的证书一样，有效期 1975–4096）、字体下载、按键、离屏绘制。
-- `project.yml`：XcodeGen 工程来源，`scripts/generate-project.sh` 重建工程；加删 App 文件后重新生成并提交 pbxproj。
+- `Sotty.xcodeproj`：工程的唯一来源。`App` 是同步文件夹，里面加、删、改名文件不用改工程；版本号、Info.plist 键等设置直接在 Xcode 里改或改 pbxproj。
 
 不依赖第三方 Swift 包。
 
 ## 构建和检查
 
-需要 Xcode、Swift 和 XcodeGen。工程已生成，可直接打开 `Sotty.xcodeproj`。
+需要 Xcode 16 以上（同步文件夹）和 Swift。
 
 ```sh
-./scripts/generate-project.sh
 swift test
 xcodebuild -project Sotty.xcodeproj -scheme Sotty -sdk iphonesimulator \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
@@ -28,7 +27,7 @@ xcodebuild -project Sotty.xcodeproj -scheme Sotty -sdk iphonesimulator \
 
 ### 签名 Team
 
-Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），写一行 `DEVELOPMENT_TEAM = <你的 Team ID>`。`Config/Signing.xcconfig` 用 `#include?` 读它，工程通过 `configFiles` 引用 `Signing.xcconfig`；不要在 Xcode 的 Signing 页改 Team，否则会写进 pbxproj。以前在 pbxproj 里设过 Team 的检出，合并后把 Team 移到 `Local.xcconfig`。
+Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），写一行 `DEVELOPMENT_TEAM = <你的 Team ID>`。`Config/Signing.xcconfig` 用 `#include?` 读它，工程的 target 以 `Signing.xcconfig` 为基础配置；不要在 Xcode 的 Signing 页改 Team，否则会写进 pbxproj。以前在 pbxproj 里设过 Team 的检出，合并后把 Team 移到 `Local.xcconfig`。
 
 ## 使用
 
