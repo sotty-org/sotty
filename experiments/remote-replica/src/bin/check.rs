@@ -3,11 +3,12 @@
 //! check REC [CUTS]
 //!
 //! 主副本按录制喂完全部输出和尺寸变化。在 CUTS 个位置（两次 PTY 读之间）各切一刀：Mac 那份在切点
-//! `mirror_start`，副本从它的快照导入，之后只吃 `mirror_take` 取出的帧。最后比两份都还留着的那部分：
+//! `mirror_snapshot`，副本从这份快照导入，之后只吃 `mirror_read` 读出的帧。最后比两份都还留着的那部分：
 //! 从底部往上翻，看到的每一行必须相同（seen）；导出的字节（bytes）只作参考，截掉历史以后再 resize，
 //! 页的切法会不同。顺带量快照的大小和导出、导入的耗时。
 //!
-//! 环境变量：`RECENT=N` 快照只带最近 N 行历史；`LIMIT=字节` 是流的上限，超了就重发快照（resyncs）；
+//! 环境变量：`RECENT=N` 快照只带最近 N 行历史；`LIMIT=字节` 是日志留多少输出（默认 1 MiB）；
+//! `LAG=N` 每 N 条事件才读一次，`WINDOW=字节` 每次最多读多少，落后到日志外面就重取快照（resyncs）；
 //! `SABOTAGE=1` 让副本丢掉切点之后第一帧输出的前 100 个字节，用来确认比对能发现不一致；
 //! `SNAPSHOT=路径` 把主副本最后的导出写进这个文件。
 
@@ -102,7 +103,8 @@ fn main() {
     );
     println!("cut  seq       history  snapshot   export   import   resyncs bytes seen");
 
-    let limit: usize = std::env::var("LIMIT").map_or(64 << 20, |s| s.parse().unwrap());
+    let var = |k: &str, d: usize| std::env::var(k).map_or(d, |s| s.parse().unwrap());
+    let (limit, lag, window) = (var("LIMIT", 1 << 20), var("LAG", 1), var("WINDOW", 512 << 10));
     let (mut same, mut failed) = (0, 0);
     for i in 1..=cuts {
         let at = events.len() * i / (cuts + 1);
@@ -112,49 +114,51 @@ fn main() {
         }
         let t0 = Instant::now();
         let mut snap = Vec::new();
-        let mut seq = host.mirror_start(&mut snap, recent, limit).unwrap();
+        let mut seq = host.mirror_snapshot(&mut snap, recent, limit).unwrap();
         let exported = t0.elapsed();
         let t1 = Instant::now();
         let mut replica = Terminal::import_state(&mut &snap[..], config()).unwrap();
         let imported = t1.elapsed();
         let (size, history) = (snap.len(), replica.history());
-        // 每条事件之后取一次帧，像网络那头那样按顺序重放；流断了就照协议重发快照。
+        // 每 LAG 条事件读一次，每次最多 WINDOW 字节、读到追上为止，像网络那头那样按顺序重放；落后到
+        // 日志外面就照协议重取快照。
         let (mut frames, mut resyncs, mut sabotaged) = (Vec::new(), 0, !sabotage);
-        for e in &events[at..] {
+        for (n, e) in events[at..].iter().enumerate() {
             feed(&mut host, e, base);
-            if !host.mirror_take(&mut frames) {
-                frames.clear();
-                snap.clear();
-                seq = host.mirror_start(&mut snap, recent, limit).unwrap();
-                replica = Terminal::import_state(&mut &snap[..], config()).unwrap();
-                resyncs += 1;
+            if (n + 1) % lag != 0 && n + 1 != events.len() - at {
                 continue;
             }
-            for f in frames.drain(..) {
-                match f {
-                    MirrorFrame::Output { seq: at, mut bytes } => {
-                        assert_eq!(at, seq, "输出没接上");
-                        seq += bytes.len() as u64;
-                        if !sabotaged {
-                            bytes.drain(..bytes.len().min(100));
-                            sabotaged = true;
+            loop {
+                let Some(next) = host.mirror_read(seq, &mut frames, window) else {
+                    snap.clear();
+                    seq = host.mirror_snapshot(&mut snap, recent, limit).unwrap();
+                    replica = Terminal::import_state(&mut &snap[..], config()).unwrap();
+                    resyncs += 1;
+                    break;
+                };
+                if frames.is_empty() {
+                    break;
+                }
+                for f in frames.drain(..) {
+                    assert_eq!(f.at(), seq, "没接上");
+                    seq = f.end();
+                    match f {
+                        MirrorFrame::Output { mut bytes, .. } => {
+                            if !sabotaged {
+                                bytes.drain(..bytes.len().min(100));
+                                sabotaged = true;
+                            }
+                            replica.advance(&bytes, base);
                         }
-                        replica.advance(&bytes, base);
-                    }
-                    MirrorFrame::Resize {
-                        seq: at,
-                        cols,
-                        rows,
-                    } => {
-                        assert_eq!(at, seq, "尺寸变化不在接缝上");
-                        replica.resize(GridSize {
+                        MirrorFrame::Resize { cols, rows, .. } => replica.resize(GridSize {
                             cols,
                             rows,
                             cell_width_px: 16,
                             cell_height_px: 34,
-                        });
+                        }),
                     }
                 }
+                assert_eq!(next, seq);
             }
         }
         let kept = replica.history();

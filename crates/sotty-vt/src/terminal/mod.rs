@@ -503,9 +503,9 @@ pub struct Terminal {
     id: u64,
     /// 上次写快照时的序号（和 `RenderSnapshot::source` 对照）。
     seq: u64,
-    /// 累计 `advance` 过的字节数，远程副本流的序号。
-    fed: u64,
-    mirror: Option<mirror::Mirror>,
+    /// 远程副本流的末尾位置（[`MirrorFrame`]）：一直在数，开始记流时快照才有位置。
+    pos: u64,
+    mirror: Option<mirror::Log>,
     parser: Parser,
     st: State,
 }
@@ -522,7 +522,7 @@ impl Terminal {
         Terminal {
             id: sotty_core::new_terminal_id(),
             seq: 0,
-            fed: 0,
+            pos: 0,
             mirror: None,
             parser,
             st: State {
@@ -841,9 +841,9 @@ impl TerminalCore for Terminal {
             return;
         }
         if let Some(m) = &mut self.mirror {
-            m.output(self.fed, bytes);
+            m.output(self.pos, bytes);
         }
-        self.fed += bytes.len() as u64;
+        self.pos += bytes.len() as u64;
         let was_held = self.st.sync_active();
         self.st.feed_start = self.st.events.len();
         self.parser.advance(&mut self.st, bytes);
@@ -886,8 +886,9 @@ impl TerminalCore for Terminal {
 
     fn resize(&mut self, size: GridSize) {
         if let Some(m) = &mut self.mirror {
-            m.resize(self.fed, size.cols, size.rows);
+            m.resize(self.pos, size.cols, size.rows);
         }
+        self.pos += 1;
         let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         self.st.graphics.set_cell_px(self.st.cell_px);
@@ -1234,23 +1235,20 @@ impl TerminalCore for Terminal {
         Terminal::compression_activity(self)
     }
 
-    fn mirror_start(
+    fn mirror_snapshot(
         &mut self,
         snapshot: &mut Vec<u8>,
         history_rows: usize,
-        limit: usize,
+        keep: usize,
     ) -> Option<u64> {
         self.export_recent(snapshot, history_rows).ok()?;
-        self.mirror = Some(mirror::Mirror::new(limit));
-        Some(self.fed)
+        self.mirror
+            .get_or_insert_with(|| mirror::Log::new(self.pos, keep));
+        Some(self.pos)
     }
 
-    fn mirror_take(&mut self, out: &mut Vec<MirrorFrame>) -> bool {
-        let open = self.mirror.as_mut().is_some_and(|m| m.take(out));
-        if !open {
-            self.mirror = None;
-        }
-        open
+    fn mirror_read(&self, from: u64, out: &mut Vec<MirrorFrame>, max_bytes: usize) -> Option<u64> {
+        self.mirror.as_ref()?.read(from, self.pos, out, max_bytes)
     }
 
     fn mirror_stop(&mut self) {

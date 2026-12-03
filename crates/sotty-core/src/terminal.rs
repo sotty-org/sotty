@@ -134,13 +134,30 @@ pub enum ClearOutcome {
     ClearedAtPrompt,
 }
 
-/// 远程副本流里的一帧（[`TerminalCore::mirror_start`]）。`seq` 是这一帧之前内核累计吃进的输出字节数。
+/// 远程副本流里的一帧（[`TerminalCore::mirror_snapshot`]）。流里的位置：输出按字节计，一次改尺寸计 1，
+/// `at` 是这一帧开始的位置。快照和改尺寸因此不会落在同一个位置上，副本分得清哪次改尺寸已经在快照里。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirrorFrame {
     /// `advance` 吃进的字节。相连的几次合成一帧。
-    Output { seq: u64, bytes: Vec<u8> },
+    Output { at: u64, bytes: Vec<u8> },
     /// `resize` 的格子数。像素尺寸各端用自己的。
-    Resize { seq: u64, cols: u16, rows: u16 },
+    Resize { at: u64, cols: u16, rows: u16 },
+}
+
+impl MirrorFrame {
+    pub fn at(&self) -> u64 {
+        match self {
+            MirrorFrame::Output { at, .. } | MirrorFrame::Resize { at, .. } => *at,
+        }
+    }
+
+    /// 这一帧之后的位置。
+    pub fn end(&self) -> u64 {
+        match self {
+            MirrorFrame::Output { at, bytes } => at + bytes.len() as u64,
+            MirrorFrame::Resize { at, .. } => at + 1,
+        }
+    }
 }
 
 /// [`TerminalCore::compress_step`] 的结果。
@@ -398,22 +415,28 @@ pub trait TerminalCore: Send {
         CompressStep::Unsupported
     }
 
-    /// 开始记远程副本的流（`docs/design/remote-replica.md` §3.1）：把只带最近 `history_rows` 行历史的
-    /// 状态导出到 `snapshot`，之后每次 `advance`、`resize` 按顺序记一帧，宿主用 `mirror_take` 取走。
-    /// 已经开着就重新开始。返回快照对应的序号；不支持的内核返回 None。
-    fn mirror_start(
+    /// 远程副本的快照（`docs/design/remote-replica.md` §3）：把只带最近 `history_rows` 行历史的状态导出到
+    /// `snapshot`，返回它在流里的位置。第一次调用时开始记流：之后的 `advance`、`resize` 按顺序记进一段
+    /// 最多 `keep` 字节输出的日志，每个副本用 `mirror_read` 从自己的位置读。不支持的内核返回 None。
+    fn mirror_snapshot(
         &mut self,
         _snapshot: &mut Vec<u8>,
         _history_rows: usize,
-        _limit: usize,
+        _keep: usize,
     ) -> Option<u64> {
         None
     }
-    /// 取走记下的帧。返回 false 表示流没开着，或者没取走的输出超过了 `mirror_start` 的 `limit`、
-    /// 已经停了：宿主要重新 `mirror_start`，发新快照。
-    fn mirror_take(&mut self, _out: &mut Vec<MirrorFrame>) -> bool {
-        false
+    /// 从位置 `from` 往后的帧，输出最多 `max_bytes` 字节，追加到 `out`，返回读到的位置。`from` 已经
+    /// 被挤出日志（副本落后太多）或者流没开着时返回 None：这个副本要重新取快照。
+    fn mirror_read(
+        &self,
+        _from: u64,
+        _out: &mut Vec<MirrorFrame>,
+        _max_bytes: usize,
+    ) -> Option<u64> {
+        None
     }
+    /// 不再有副本时停止记流，放掉日志。
     fn mirror_stop(&mut self) {}
 }
 
