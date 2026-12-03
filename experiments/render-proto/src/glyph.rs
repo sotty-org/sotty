@@ -92,8 +92,8 @@ pub struct GlyphCache {
 }
 
 /// 自定义回退：汉字优先 Hiragino Sans GB（CFF 轮廓，swash 可渲染），替代渲染不了的 PingFang
-struct KelpFallback;
-impl Fallback for KelpFallback {
+struct SottyFallback;
+impl Fallback for SottyFallback {
     fn common_fallback(&self) -> &[&'static str] {
         &[".SF NS", "Menlo", "Apple Color Emoji", "Hiragino Sans GB", "Apple Symbols", "Geneva", "Arial Unicode MS"]
     }
@@ -116,7 +116,7 @@ fn make_font_system() -> FontSystem {
     if std::env::var_os("PROTO_DEFAULT_FALLBACK").is_some() {
         return FontSystem::new_with_locale_and_db_and_fallback(locale, db, PlatformFallback);
     }
-    FontSystem::new_with_locale_and_db_and_fallback(locale, db, KelpFallback)
+    FontSystem::new_with_locale_and_db_and_fallback(locale, db, SottyFallback)
 }
 
 fn attrs_for(family: &str, style: u8) -> Attrs<'_> {

@@ -1129,217 +1129,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kelp-agents"
-version = "0.1.0"
-dependencies = [
- "kelp-core",
- "kelp-rec",
- "kelp-vt",
- "libc",
- "log",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "kelp-alloc"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "kelp-appcore"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "getrandom 0.3.4",
- "kelp-agents",
- "kelp-core",
- "kelp-import",
- "kelp-ipc",
- "kelp-remote",
- "kelp-render",
- "kelp-term",
- "kelp-vt",
- "libc",
- "log",
- "notify",
- "objc2 0.6.5",
- "objc2-quartz-core 0.3.2",
- "png",
- "security-framework",
- "serde_json",
- "tempfile",
- "toml",
- "unicode-normalization",
- "wgpu",
-]
-
-[[package]]
-name = "kelp-cli"
-version = "0.1.0"
-dependencies = [
- "kelp-import",
- "kelp-ipc",
- "libc",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "kelp-core"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.13.2",
-]
-
-[[package]]
-name = "kelp-ffi"
-version = "0.1.0"
-dependencies = [
- "env_logger",
- "kelp-alloc",
- "kelp-appcore",
- "kelp-core",
- "kelp-render",
- "kelp-term",
- "kelp-vt",
- "libc",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-quartz-core 0.3.2",
- "raw-window-handle",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "kelp-import"
-version = "0.1.0"
-dependencies = [
- "libc",
- "tempfile",
- "toml",
- "toml_edit",
-]
-
-[[package]]
-name = "kelp-ipc"
-version = "0.1.0"
-dependencies = [
- "libc",
- "log",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "kelp-rec"
-version = "0.1.0"
-dependencies = [
- "base64",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kelp-remote"
-version = "0.1.0"
-dependencies = [
- "base64",
- "log",
- "rcgen",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "kelp-render"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "etagere",
- "kelp-core",
- "kelp-term",
- "kelp-vt",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-text",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "png",
- "pollster",
- "tiny-skia",
- "toml",
- "unicode-script",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "kelp-term"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "kelp-core",
- "libc",
- "log",
- "miow",
- "parking_lot",
- "piper",
- "polling",
- "rustix-openpty",
- "signal-hook",
- "unicode-width",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "kelp-vt"
-version = "0.1.0"
-dependencies = [
- "kelp-alloc",
- "kelp-core",
- "libc",
- "memchr",
- "miniz_oxide 0.8.9",
- "simdutf8",
- "vte",
-]
-
-[[package]]
-name = "kelp-vt-difftest"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "bindgen",
- "kelp-alloc",
- "kelp-core",
- "kelp-rec",
- "kelp-vt",
- "libc",
- "miniz_oxide 0.8.9",
- "toml",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2708,6 +2497,217 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sotty-agents"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "serde_json",
+ "sotty-core",
+ "sotty-rec",
+ "sotty-vt",
+ "tempfile",
+]
+
+[[package]]
+name = "sotty-alloc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "sotty-appcore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "getrandom 0.3.4",
+ "libc",
+ "log",
+ "notify",
+ "objc2 0.6.5",
+ "objc2-quartz-core 0.3.2",
+ "png",
+ "security-framework",
+ "serde_json",
+ "sotty-agents",
+ "sotty-core",
+ "sotty-import",
+ "sotty-ipc",
+ "sotty-remote",
+ "sotty-render",
+ "sotty-term",
+ "sotty-vt",
+ "tempfile",
+ "toml",
+ "unicode-normalization",
+ "wgpu",
+]
+
+[[package]]
+name = "sotty-cli"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sotty-import",
+ "sotty-ipc",
+ "tempfile",
+]
+
+[[package]]
+name = "sotty-core"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "sotty-ffi"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
+ "serde_json",
+ "sotty-alloc",
+ "sotty-appcore",
+ "sotty-core",
+ "sotty-render",
+ "sotty-term",
+ "sotty-vt",
+ "tempfile",
+]
+
+[[package]]
+name = "sotty-import"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "toml",
+ "toml_edit",
+]
+
+[[package]]
+name = "sotty-ipc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "sotty-rec"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sotty-remote"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "log",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "sotty-render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "etagere",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "png",
+ "pollster",
+ "sotty-core",
+ "sotty-term",
+ "sotty-vt",
+ "tiny-skia",
+ "toml",
+ "unicode-script",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "sotty-term"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "libc",
+ "log",
+ "miow",
+ "parking_lot",
+ "piper",
+ "polling",
+ "rustix-openpty",
+ "signal-hook",
+ "sotty-core",
+ "unicode-width",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "sotty-vt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memchr",
+ "miniz_oxide 0.8.9",
+ "simdutf8",
+ "sotty-alloc",
+ "sotty-core",
+ "vte",
+]
+
+[[package]]
+name = "sotty-vt-difftest"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "bindgen",
+ "libc",
+ "miniz_oxide 0.8.9",
+ "sotty-alloc",
+ "sotty-core",
+ "sotty-rec",
+ "sotty-vt",
+ "toml",
 ]
 
 [[package]]

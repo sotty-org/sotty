@@ -45,8 +45,8 @@ def layer(frames_):
             return "wgpu-core"
         if "4wgpu" in n or "wgpu..util" in n or "util10belt" in n or "StagingBelt" in n:
             return "wgpu(前端)"
-        if "kelp_render" in n or "kelp_core" in n:
-            return "kelp-render"
+        if "sotty_render" in n or "sotty_core" in n:
+            return "sotty-render"
         if "render_bench" in n:
             return "bench 本身"
     return "其他"

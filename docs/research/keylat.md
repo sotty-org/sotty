@@ -1,14 +1,14 @@
 # 按键延迟实测（keylat）
 
-> **winit 前端已退休**（2026-10-23）：kelp-app、kelp-platform、kelp-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 kelp-app、`cargo run -p kelp-app` 的地方是历史记录，`keylat` feature 跟着 kelp-app 一起删了，下面的数字和步骤只作历史记录。
+> **winit 前端已退休**（2026-10-23）：sotty-app、sotty-platform、sotty-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 sotty-app、`cargo run -p sotty-app` 的地方是历史记录，`keylat` feature 跟着 sotty-app 一起删了，下面的数字和步骤只作历史记录。
 
-量的是一次按键在主线程上要多久：从 view 收到 `keyDown:` 开始，到 Kelp 把这个键处理完。不包括 PTY 线程把字节写出去、子进程回显、出帧和上屏，这几段**未测**。
+量的是一次按键在主线程上要多久：从 view 收到 `keyDown:` 开始，到 Sotty 把这个键处理完。不包括 PTY 线程把字节写出去、子进程回显、出帧和上屏，这几段**未测**。
 
-外壳选型时的 A/B 实验（`experiments/app-shell-keylat`，winit 和自己的 NSView 比）见 `app-shell-architecture.md` §1.1。这里记的是 Kelp 本身（`crates/kelp-app` 的 `keylat` feature）的结果。
+外壳选型时的 A/B 实验（`experiments/app-shell-keylat`，winit 和自己的 NSView 比）见 `app-shell-architecture.md` §1.1。这里记的是 Sotty 本身（`crates/sotty-app` 的 `keylat` feature）的结果。
 
 ## 1. 方法
 
-【事实】做法见 `crates/kelp-app/src/keylat.rs` 的模块文档：
+【事实】做法见 `crates/sotty-app/src/keylat.rs` 的模块文档：
 
 - 窗口不显示，激活策略 Prohibited，不抢焦点；
 - 合成的 NSEvent 直接调本进程里 winit view 的 `keyDown:`，不进系统事件队列；
@@ -20,7 +20,7 @@
 
 | 行 | 计时到哪里 |
 |---|---|
-| `keyDown → PTY send` | d2127225 之前：Kelp 的按键处理里 `Pane::key` 返回，也就是编码完、交给 PTY 线程之后 |
+| `keyDown → PTY send` | d2127225 之前：Sotty 的按键处理里 `Pane::key` 返回，也就是编码完、交给 PTY 线程之后 |
 | `keyDown → Session::key return` | d2127225 起：前端调完 `Session::key`。比上一行多了交给 PTY 之后的滚回底部、闪烁复位、请求重画；没进 pane 的键（被快捷键用掉的）也记 |
 | `whole keyDown` | 整个 `keyDown:` 调用返回，包括 winit 在处理函数前后做的事 |
 
@@ -29,9 +29,9 @@
 命令（release 构建：workspace 的 `[profile.release]` 是 `lto = "thin"`、`codegen-units = 1`）：
 
 ```sh
-cargo build -p kelp-app --release --features keylat
+cargo build -p sotty-app --release --features keylat
 SHELL=/bin/cat XDG_CONFIG_HOME=$(mktemp -d) ROUNDS=10 N=2000 RUST_LOG=warn \
-  ./target/release/kelp-app
+  ./target/release/sotty-app
 ```
 
 ## 2. 机器
@@ -85,16 +85,16 @@ SHELL=/bin/cat XDG_CONFIG_HOME=$(mktemp -d) ROUNDS=10 N=2000 RUST_LOG=warn \
 - 【实测】p50 在 4.5–5.1 µs 之间，第 7.2 步前后没有看得出的差别：72 是 4.46–4.71，base 和 693 是 4.50–5.08。
 - 【实测】p99 在 8–25 µs 之间跳，同一个二进制两次能差一倍多，比两个版本之间的差别大，所以 p99 不能用来比较版本。
 - 【推断】按 120 Hz 一帧 8.3 ms 算，主线程上的这几微秒不到一帧的 0.1%。按键到上屏的延迟主要由出帧决定（`app-shell-architecture.md` §1.2），这一段不是瓶颈。
-- 【推断】主线程这几微秒里，大头是 winit 的 keyDown 处理（`app-shell-architecture.md` §1.1 量过：开着输入法时 winit 这一段 p50 约 3.6–3.9 µs），Kelp 自己的处理占得少。没有拆开量。
+- 【推断】主线程这几微秒里，大头是 winit 的 keyDown 处理（`app-shell-architecture.md` §1.1 量过：开着输入法时 winit 这一段 p50 约 3.6–3.9 µs），Sotty 自己的处理占得少。没有拆开量。
 
 ## 4. 未测
 
 - **现在的计时点**（`keyDown → Session::key return`）：开发人员 3 的会话记录里一次都没量过，别的会话有没有量过不知道。现在 main 的数字没有。2026-10-22 想补测时，全局构建锁被别人的 release 构建占着，负载 27–56，没有测。
-- **热路径分配改动之后**（dev/kelp-hot-path-allocs：padding 常量、HeldKeys 不存文字等）的按键延迟：只数了分配次数（见那个分支的提交说明），时间没量。
+- **热路径分配改动之后**（dev/sotty-hot-path-allocs：padding 常量、HeldKeys 不存文字等）的按键延迟：只数了分配次数（见那个分支的提交说明），时间没量。
 - **PTY 线程那一段**：交给 PTY 线程之后，写入、kqueue 的 reregister（每键两次，见热路径调查）、poll 多转的那一轮。keylat 量不到这一段。
 - **回显和上屏**：子进程读到、回显、内核解析、出帧、present，到屏幕上看得见。
 - **带修饰键的键、功能键、kitty 键盘协议、输入法组字**：keylat 只发 a、s、d、f。
-- **Swift 外壳**：第 1 阶段接 kelp-ffi 以后再量，用同样的计时点才能和 winit 前端比。
+- **Swift 外壳**：第 1 阶段接 sotty-ffi 以后再量，用同样的计时点才能和 winit 前端比。
 
 ## 5. 重测时注意
 

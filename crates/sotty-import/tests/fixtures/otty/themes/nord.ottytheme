@@ -1,0 +1,19 @@
+# For Sotty's import tests: a user theme that shares its name with a bundled Sotty theme.
+# The colors are the Nord palette (https://github.com/nordtheme/nord, MIT; the license text
+# is in crates/sotty-render/themes/LICENSE-nord).
+[meta]
+name = "Nord"
+
+[terminal]
+foreground = "#d8dee9"
+background = "#2e3440"
+palette = [
+    "#3b4252", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#88c0d0", "#e5e9f0",
+    "#4c566a", "#bf616a", "#a3be8c", "#ebcb8b", "#81a1c1", "#b48ead", "#8fbcbb", "#eceff4",
+]
+
+[titlebar]
+background = "none"
+
+[sidebar]
+background = "#3b4252"

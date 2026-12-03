@@ -6,7 +6,7 @@
 
 ## 1. 已实现的核心
 
-`kelp-appcore::shortcuts` 提供：
+`sotty-appcore::shortcuts` 提供：
 
 - `Stroke::parse`：组合键语法与输入保护；组合使用逻辑键，忽略 Caps Lock / Num Lock，不忽略多按的其他修饰键。
 - `Overrides::parse`：读取 TOML 的 shortcuts 值；省略命令表示继承默认，空列表表示明确解绑。未知命令、类型错误、兼容文字编辑命令不可覆盖，都返回错误。
@@ -15,7 +15,7 @@
 - `Snapshot::edit`：Set、Restore、RestoreAll 返回新快照，旧快照不变。Replace 移除其他命令上实际冲突的组合，保留它们的其他组合。最后一条被移除时保存空列表，避免重新继承默认。
 - `Overrides::to_table`：返回需要持久化的覆盖值；Restore 删除覆盖，不能用“显式写入当前默认值”代替。
 
-不新增依赖，不改 kelp.h、不改现有跨 crate 调用。核心自身不操作文件、菜单或窗口，也不建立全局可变单例。
+不新增依赖，不改 sotty.h、不改现有跨 crate 调用。核心自身不操作文件、菜单或窗口，也不建立全局可变单例。
 
 ## 2. 配置契约
 
@@ -41,7 +41,7 @@ split_right = []
 
 原生菜单固定组合 cmd+h、cmd+alt+h、cmd+m、cmd+z、cmd+shift+z 参与冲突校验；用户的 Replace 不能把它们删除。macOS Text Editing 开启时，五个兼容文字编辑组合也参与校验，不能静默关闭整组；关闭后才可复用相应组合。
 
-这里只检测 Kelp 内部已知占用，不声称能列出系统设置、输入法、第三方应用注册的全局快捷键。Swift 接入时仍需处理原生文本编辑的 responder 优先级，保证设置页和文本框中的 Copy / Paste / Select All 不被终端改键影响。
+这里只检测 Sotty 内部已知占用，不声称能列出系统设置、输入法、第三方应用注册的全局快捷键。Swift 接入时仍需处理原生文本编辑的 responder 优先级，保证设置页和文本框中的 Copy / Paste / Select All 不被终端改键影响。
 
 阶段一暂不接受 Restart 覆盖；阶段二已升级 MenuBarSpec.restart 与 FFI JSON 投影，开放该命令。
 
@@ -51,7 +51,7 @@ split_right = []
 
 ### 4.1 先对齐跨层契约
 
-在修改 kelp.h 或 JSON 调用之前，由 orchestrator 对齐以下完整流程。已有 `kelp_app_menu_spec(app)` 可改为读取 Session 快照，函数签名无需变化；菜单刷新通知如何交给 Swift 要和现有 effect 协议一起确定。
+在修改 sotty.h 或 JSON 调用之前，由 orchestrator 对齐以下完整流程。已有 `sotty_app_menu_spec(app)` 可改为读取 Session 快照，函数签名无需变化；菜单刷新通知如何交给 Swift 要和现有 effect 协议一起确定。
 
 1. Session 持有 macOS 有效快照与递增 revision；没有终端窗口时仍可读取应用命令。
 2. 配置解析器整体解析 `[shortcuts]`，并将兼容编辑开关与快捷键一起校验。冷启动无效时使用默认快照并报错；热重载无效时保留上一份有效快照及与其对应的兼容编辑状态，其他不相关设置仍可生效。
@@ -65,7 +65,7 @@ split_right = []
 需要逐项替换的静态读取点：
 
 - `session/input.rs` 的 commands::dispatch；
-- `kelp-ffi/src/lib.rs` 的 kelp_app_menu_spec；
+- `sotty-ffi/src/lib.rs` 的 sotty_app_menu_spec；
 - `context_menu.rs` 的 mac_shortcut；
 - `settings.rs::controls` 的菜单投影；
 - Swift MenuBar / 终端视图中的主组合、备用组合、原生输入框路由。
@@ -119,7 +119,7 @@ split_right = []
 
 2026-10-27，在 dev/shortcuts-core 独立工作树、workspace 根目录运行：
 
-- `cargo test --locked -p kelp-appcore shortcuts:: --lib`：15 passed，0 failed，1207 filtered out；仅本模块定向测试，不是全套通过。
+- `cargo test --locked -p sotty-appcore shortcuts:: --lib`：15 passed，0 failed，1207 filtered out；仅本模块定向测试，不是全套通过。
 - `cargo fmt --all --check` 与 `git diff --cached --check`：通过。
 - 独立静态复查后修正了 Shift 符号、功能键私用字符、菜单 ID 误用、Restart 菜单契约和默认菜单投影测试；复核未发现新的阶段内阻断项。
 

@@ -1,6 +1,6 @@
-# Kelp design record
+# Sotty design record
 
-Max's verdicts on what Kelp looks like, newest last. Each entry: what was shown, what he chose or
+Max's verdicts on what Sotty looks like, newest last. Each entry: what was shown, what he chose or
 rejected, his words, the date. Read before proposing anything visual, so a rejected element does
 not come back.
 
@@ -10,16 +10,16 @@ not come back.
   next to the same color as the terminal: "我还是觉得两边一样颜色好看". Applied in his own config
   (`[colors.ui] chrome_background`); whether it becomes the default for every theme is open.
 - 2026-11-12. Tab titled `max@MacBook-Pro:~/AI` (oh-my-zsh's default title): "前面的名称没必要，
-  可以学一下 otty 的侧边栏". Kelp now drops the local `user@host:` prefix. Otty's sidebar, which he
+  可以学一下 otty 的侧边栏". Sotty now drops the local `user@host:` prefix. Otty's sidebar, which he
   pointed to: tabs grouped under project folders, short session names, the program (`zsh`) or a
   status mark at the right end of each row.
 - 2026-11-12. Codex tab titled `AI | Respond to greeting | main | Context 5% used`: chose to show
   only the session name. Done in his Codex config (`tui.terminal_title = ["activity",
-  "thread-title"]`), not by parsing the title in Kelp.
+  "thread-title"]`), not by parsing the title in Sotty.
 - 2026-11-12. Status dot filling the whole 12 pt icon cell: "这个右边的点也太丑了", then "颜色也不
   太好". Shown five mock-ups (current; 6 pt white for Done with amber for Blocked, recommended;
   6 pt in the current colors; 7 pt system blue; 7 pt hollow ring): "2 吧", an explicit pick of the
-  6 pt dot in the theme's own colors. Mock-ups in `~/AI/Artifacts/1112-Kelp状态点/`.
+  6 pt dot in the theme's own colors. Mock-ups in `~/AI/Artifacts/1112-Sotty状态点/`.
 - 2026-11-12. Tab count on each group header in the sidebar: "这个数字就没必要了吧". Removed from
   sidebar headers; the top tab bar's collapsed group labels still show it.
 - 2026-11-12. Status icons 12 pt from the sidebar divider: "loading 之类的符号有点太靠近侧边栏的线了".
@@ -36,7 +36,7 @@ not come back.
   same sizes.
 - 2026-11-12. With 13 pt titles he asked whether the dot should grow 1–2 pt. Recommended 7 pt, about
   the x-height of 13 pt text (8 pt starts to look like the big dot he disliked): "好".
-- 2026-11-13. Sidebar next to Otty's: "感觉 kelp 的侧边栏没有 otty 那么和谐", then "能不能做到和 otty
+- 2026-11-13. Sidebar next to Otty's: "感觉 sotty 的侧边栏没有 otty 那么和谐", then "能不能做到和 otty
   一模一样". Diagnosis shown: group headers semibold in the same gray as the tabs (heavier than the
   content), titles indented 16 pt inside a highlight that starts at the edge, tight mixed row
   heights, hover fill close to the selected fill. Decided: match Otty's sidebar as measured from
@@ -63,22 +63,22 @@ not come back.
   Then removed altogether: "我是说都不显示进程名，没意义，大家电脑都只会有一个 shell 吧". The slot
   shows status icons only, and the pane is back to querying processes only for the fallback
   title.
-- 2026-11-13. Header buttons: Otty has four (+, a dropdown, a bell, the sidebar toggle last); Kelp
+- 2026-11-13. Header buttons: Otty has four (+, a dropdown, a bell, the sidebar toggle last); Sotty
   has no counterpart for the middle two. Max: "感觉我们现在干净一点就挺好的，就是 + 和 那个
   "显示/隐藏侧栏" 可以左右互换一下". Now "+" then the toggle, in every state (open, sliding,
   parked), so the buttons never cross while the sidebar slides; the plus still hides first.
 - 2026-11-23. Shell tabs titled with the full path oh-my-zsh reports (`~/Projects/About-Intelligence/
   nex-studio` under the `nex-studio` group): "那显示完整的目录感觉也不太对". A local shell's
   `user@host:dir` title now shows only the last directory (`~` for home), the same as the title
-  Kelp falls back to when no program sets one; the group header already carries the path.
+  Sotty falls back to when no program sets one; the group header already carries the path.
 
 ## App icon
 
 - 2026-10-21. The pixel-K icon on white was picked (commit bb421dfc).
-- 2026-11-12. Same icon: "kelp 的图标好丑啊".
-- 2026-11-12. Round 1, four generated directions (one kelp frond on black, kelp-forest bars with an
-  amber status dot, glass kelp blades, a K drawn from kelp on paper): set aside, not judged one by
-  one. "放弃 k 这个元素吧，kelp 名字我可能也要改，做好看的终端logo 就好了": no K, no kelp, the icon
+- 2026-11-12. Same icon: "sotty 的图标好丑啊".
+- 2026-11-12. Round 1, four generated directions (one sotty frond on black, sotty-forest bars with an
+  amber status dot, glass sotty blades, a K drawn from sotty on paper): set aside, not judged one by
+  one. "放弃 k 这个元素吧，sotty 名字我可能也要改，做好看的终端logo 就好了": no K, no sotty, the icon
   must not depend on the name.
 - 2026-11-12. Round 2, four terminal directions (a glowing green block cursor on black, a black
   chevron on lime, a frosted glass screen with a cursor, ink output lines on paper): "都不好看",
@@ -107,14 +107,14 @@ not come back.
   the image model's look (glossy clay-like renders, generic gradients), which is the one constant
   across rounds; next, look at icons drawn by human designers instead of generating more.
 - 2026-11-12. Board of 36 designer-made terminal icons from macosicons.com (sources in
-  `~/Pictures/Kelp App Icon/16-sources.tsv`): picked 27 (a lone dusty-pink `›` on dark slate),
+  `~/Pictures/Sotty App Icon/16-sources.tsv`): picked 27 (a lone dusty-pink `›` on dark slate),
   28 (a heavy black `>_` on white) and 29 (white `>_` in a dark disc on white): "27 28 29 试试".
   His first positive pick: flat, typographic, one glyph, no rendered material. Round 7 draws
   eight variants of these in code (`Round 7 Source/glyph.swift`), using Lovelace's pink as the
   one accent.
 - 2026-11-12. Of the eight, picked the white `>_` in a dark slate disc (#262934) on a light tile,
   no pink: "试试". Now the app icon on branch `max/app-icon`, drawn by
-  `cargo run -p kelp-render --example make_icon -- assets/icon`.
+  `cargo run -p sotty-render --example make_icon -- assets/icon`.
 
 ## Settings window
 
@@ -127,7 +127,7 @@ not come back.
 ## Restart-to-update reminder
 
 - 2026-11-16. The corner restart button (clockwise arrow in a small square at the bottom of the
-  sidebar, tooltip "A new build of Kelp is installed. Restart to use it.") seen in the release app
+  sidebar, tooltip "A new build of Sotty is installed. Restart to use it.") seen in the release app
   after a new build was installed: "也太不起眼了，学一下 dia 的 更新提醒". Rejected as too quiet;
   Dia's update reminder is the reference. Dia ships an `UpdateBanner` component (found in its
   binary); its look is not yet captured.

@@ -1,8 +1,8 @@
 # 直连实验协议 v2
 
-这是首条可验证链路，不是最终公开协议。TLS 1.3/TCP，关闭 Nagle；每帧为 4 字节网络序长度加 UTF-8 JSON，最大 4 MiB。客户端凭外带配对内容固定证书 SHA256，TLS 成功之后才发送随机256位token；证书不匹配不得发送token。配对身份（证书、私钥、token）持久保存（Release在钥匙串，Debug在状态目录的文件，见`remote-qr-pairing.md`§5），停了再开、重启Kelp都不变，只有Reset Pairing换新；关闭共享断开全部连接。用户显式开始共享（面板或`kelp remote start`）才监听，不默认开放端口；从面板开过以后，每次启动按上次的网络继续监听，直到Stop。
+这是首条可验证链路，不是最终公开协议。TLS 1.3/TCP，关闭 Nagle；每帧为 4 字节网络序长度加 UTF-8 JSON，最大 4 MiB。客户端凭外带配对内容固定证书 SHA256，TLS 成功之后才发送随机256位token；证书不匹配不得发送token。配对身份（证书、私钥、token）持久保存（Release在钥匙串，Debug在状态目录的文件，见`remote-qr-pairing.md`§5），停了再开、重启Sotty都不变，只有Reset Pairing换新；关闭共享断开全部连接。用户显式开始共享（面板或`sotty remote start`）才监听，不默认开放端口；从面板开过以后，每次启动按上次的网络继续监听，直到Stop。
 
-配对JSON：`{"version":2,"host":"kelp-mac.local","port":9237,"fingerprint":"lowercase hex sha256 of DER certificate","token":"64 lowercase hex chars","addresses":["192.168.1.2"]}`。host允许IP、`.local`名或MagicDNS名。`addresses`可选（空时省略，version不变，旧客户端忽略）：连不上host（比如`.local`解析不了）时按顺序试的IP，主网卡的在前，最多4个；端口都是`port`。TLS服务名固定kelp.local，证书包含该SAN。token和私钥不进Debug/日志，配对文件0600；iOS凭据只存Keychain。
+配对JSON：`{"version":2,"host":"sotty-mac.local","port":9237,"fingerprint":"lowercase hex sha256 of DER certificate","token":"64 lowercase hex chars","addresses":["192.168.1.2"]}`。host允许IP、`.local`名或MagicDNS名。`addresses`可选（空时省略，version不变，旧客户端忽略）：连不上host（比如`.local`解析不了）时按顺序试的IP，主网卡的在前，最多4个；端口都是`port`。TLS服务名固定sotty.local，证书包含该SAN。token和私钥不进Debug/日志，配对文件0600；iOS凭据只存Keychain。
 
 请求：每条带唯一整数id和type。除hello外均须已认证。输入和resize共享每个实例lease从1开始的全局seq（跨pane连续），客户端连续发送，不等待逐键ACK。
 
@@ -10,7 +10,7 @@
 - `catalog`
 - `watch`: terminal（数字pane ID）, rows（视图高度）
 - `unwatch`: view
-- `acquire`: 只带id，接管整个Kelp实例；不调整任何pane尺寸
+- `acquire`: 只带id，接管整个Sotty实例；不调整任何pane尺寸
 - `renew` / `release`: lease
 - `input`: terminal, lease, seq, input（见下）
 - `resize`: terminal, lease, seq, cols, rows, cell_width, cell_height
@@ -48,19 +48,19 @@ watch句柄随连接失效，重连先catalog/watch，不能恢复旧lease或重
 - 分组`key`：按状态为`needs_attention`/`working`/`other`，按文件夹为`folder:<项目根路径>`。
 - `folders`：重名的项目根在所有窗口的文件夹之间区分标题（侧栏只在本窗口里区分），手机看到的是一份清单。`new_tab`的`folder`按发给这个连接的最后一份catalog查，Host只用自己登记的目录。
 - `new_tab`/`close_tab`的额度在网络线程执行，超出的直接回`busy`，不进主线程；一次请求在它的回复整帧写出去以后才算完成。没有终端窗口时走New Window的路径，回复等窗口开好、tab开出来；窗口10秒内没开出来、前端不能开窗口、shell起不来时回通用错误（`code`为`Unsupported`，与其他请求失败时相同），名额随之让出。
-- `close_tab`关掉最后一个窗口的最后一个tab时，按Mac的规则Kelp退出，共享随之停止；`tab_closed`在退出之前入队，但不保证写出去。
+- `close_tab`关掉最后一个窗口的最后一个tab时，按Mac的规则Sotty退出，共享随之停止；`tab_closed`在退出之前入队，但不保证写出去。
 
 ## 本地试用
 
-使用本分支构建Mac端及CLI，在该Kelp的终端中执行：
+使用本分支构建Mac端及CLI，在该Sotty的终端中执行：
 
 ```sh
-kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pairing.json"
+sotty remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/sotty-pairing.json"
 ```
 
 `--host`填写手机可访问的Mac地址。自建Tailscale可填Mac的Tailscale IP或MagicDNS名，并把`--bind`限制到对应本机地址。这里直接使用系统网络，不内嵌VPN，不创建云服务。
 
-配对文件包含访问凭据。通过用户选择的文件传递方式交给手机，在Kelp iOS的配对页面粘贴其JSON内容；不要放进代码仓库或公开链接。**导入手机以后删掉这个文件**：配对一直有效到在面板里点Reset Pairing，文件留着就是一份长期凭据（`kelp remote start`写完文件也会打一行这样的提醒）。停止共享执行`kelp remote stop`。命令行和面板用同一份持久身份：再次开始共享证书和token不变，手机不用重新导入；要换新的，在面板里点Reset Pairing。命令行开的共享不记，下次启动不自动恢复；面板正在共享时`kelp remote start`报错。也可以直接用面板（菜单Kelp > Share to iPhone…）扫码配对，见`remote-qr-pairing.md`。iOS开发、签名和运行见独立`kelp-ios`仓库README。
+配对文件包含访问凭据。通过用户选择的文件传递方式交给手机，在Sotty iOS的配对页面粘贴其JSON内容；不要放进代码仓库或公开链接。**导入手机以后删掉这个文件**：配对一直有效到在面板里点Reset Pairing，文件留着就是一份长期凭据（`sotty remote start`写完文件也会打一行这样的提醒）。停止共享执行`sotty remote stop`。命令行和面板用同一份持久身份：再次开始共享证书和token不变，手机不用重新导入；要换新的，在面板里点Reset Pairing。命令行开的共享不记，下次启动不自动恢复；面板正在共享时`sotty remote start`报错。也可以直接用面板（菜单Sotty > Share to iPhone…）扫码配对，见`remote-qr-pairing.md`。iOS开发、签名和运行见独立`sotty-ios`仓库README。
 
 ## 真机验收（自动验证不能代替）
 
@@ -85,7 +85,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 - `index`：在该窗口 tab 列表里的位置，从 0 起
 - `active`：是否是该窗口当前的 tab
 - `title`：tab 标题（与 Mac tab 条显示的相同，已去掉 agent 状态字形）
-- `group`：Mac 侧栏当前分组，`{"key":"<不透明字符串>","title":"kelp"}`；该窗口没有开分组时为 null。key 只用于把同组的 tab 放在一起，不解析
+- `group`：Mac 侧栏当前分组，`{"key":"<不透明字符串>","title":"sotty"}`；该窗口没有开分组时为 null。key 只用于把同组的 tab 放在一起，不解析
 - `focused`：该 tab 里有焦点的 pane ID（可 null）
 - `status`：tab 汇总状态，取值 `working` / `blocked` / `done` / `done_seen` / `error` / `bell`，无状态为 null；规则与 Mac tab 条一致
 - `bypass`：前台 agent 是否以绕过权限确认的方式启动
@@ -138,7 +138,7 @@ kelp remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/kelp-pa
 - `folder` 必须是当前 catalog 里列出的 key（主目录的两种 key 都算，见上），否则 `error`，code `unknown_folder`；catalog 里没有主目录（Host 没有 `HOME`）时 `"home"` 也是 `unknown_folder`。Host 只按自己的清单映射到路径，客户端给不出路径。目录已不存在时也是 `unknown_folder`。
 - `window` 为 null 时用最近成为 key window 的终端窗口（`window_index` 为 0）；给了但不存在时 `error`，code `unknown_window`；没有任何终端窗口时新开一个窗口。
 - 没有终端窗口时，等新窗口开好才回复；那时本连接已经不控制实例（Mac 收回了控制、租约过期）的话不开这个 tab，回 `error`，code `not_controlling`，窗口照 Mac 上的 New Window 开。
-- 新 tab 加在窗口 tab 列表末尾并成为该窗口的当前 tab，shell 按用户配置启动，工作目录是该文件夹。不把 Kelp 切到前台、不改变 key window。新 pane 和其他 pane 一样归当前控制者所有。
+- 新 tab 加在窗口 tab 列表末尾并成为该窗口的当前 tab，shell 按用户配置启动，工作目录是该文件夹。不把 Sotty 切到前台、不改变 key window。新 pane 和其他 pane 一样归当前控制者所有。
 - 成功响应 `{"type":"tab_opened","id":N,"tab":T,"terminal":P}`；新 tab 随下一次 catalog 推送出现，客户端可以先 `watch` P。
 
 ### 新请求 `close_tab`

@@ -1,4 +1,4 @@
-//! 被测的内核：kelp-vt，以及验收标准里作基线的 alacritty_terminal（Apache-2.0，普通依赖）。
+//! 被测的内核：sotty-vt，以及验收标准里作基线的 alacritty_terminal（Apache-2.0，普通依赖）。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -8,7 +8,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Processor, Rgb as AlacRgb};
-use kelp_core::{
+use sotty_core::{
     Appearance, GridSize, Identity, Palette, Rgb, TermConfig, TermEvent, TerminalCore,
 };
 
@@ -33,20 +33,20 @@ pub trait Engine {
 
 pub fn new(name: &str, cols: u16, rows: u16) -> Option<Box<dyn Engine>> {
     match name {
-        "kelp" => Some(Box::new(Kelp::new(cols, rows))),
+        "sotty" => Some(Box::new(Sotty::new(cols, rows))),
         "alacritty" => Some(Box::new(Alacritty::new(cols, rows))),
         _ => None,
     }
 }
 
-struct Kelp {
-    term: kelp_vt::Terminal,
+struct Sotty {
+    term: sotty_vt::Terminal,
     events: Vec<TermEvent>,
 }
 
-impl Kelp {
+impl Sotty {
     fn new(cols: u16, rows: u16) -> Self {
-        let mut term = kelp_vt::Terminal::new(TermConfig {
+        let mut term = sotty_vt::Terminal::new(TermConfig {
             size: GridSize {
                 cols,
                 rows,
@@ -56,7 +56,7 @@ impl Kelp {
             scrollback_bytes: 1 << 20,
             palette: palette(),
             identity: Identity {
-                name: "Kelp".into(),
+                name: "Sotty".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             clipboard: Default::default(),
@@ -73,7 +73,7 @@ impl Kelp {
     }
 }
 
-impl Engine for Kelp {
+impl Engine for Sotty {
     fn feed(&mut self, bytes: &[u8], replies: &mut Vec<u8>) {
         self.term.advance(bytes, Instant::now());
         self.term.take_replies(replies);
@@ -101,7 +101,7 @@ impl Dimensions for Size {
 }
 
 /// 把 alacritty 交给宿主的应答收起来。宿主该答的（颜色、窗口尺寸）照 Alacritty app 的做法答：
-/// 颜色用和 kelp 一样的 [`palette`]。剪贴板读取两边都不答。
+/// 颜色用和 sotty 一样的 [`palette`]。剪贴板读取两边都不答。
 struct Listener {
     replies: Rc<RefCell<Vec<u8>>>,
     window: WindowSize,

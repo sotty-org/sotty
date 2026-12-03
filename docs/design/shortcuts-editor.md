@@ -4,7 +4,7 @@
 
 ## 状态与事件
 
-继续使用 kelp_config_open / kelp_config_event，不新增 C ABI 函数。Settings 根状态新增 `shortcuts`，旧客户端可忽略；页列表改为 General、Appearance、Keyboard & Mouse（id=controls）、Shortcuts（id=shortcuts）、Import。Keyboard & Mouse 只保留鼠标选择与 macOS Text Editing 开关。
+继续使用 sotty_config_open / sotty_config_event，不新增 C ABI 函数。Settings 根状态新增 `shortcuts`，旧客户端可忽略；页列表改为 General、Appearance、Keyboard & Mouse（id=controls）、Shortcuts（id=shortcuts）、Import。Keyboard & Mouse 只保留鼠标选择与 macOS Text Editing 开关。
 
 ```json
 {
@@ -39,7 +39,7 @@ result 固定有 request_id、status、message、can_replace；status 为 saved�
 {"action":"shortcuts_record","request_id":"r4","key":{"action":1,"mods":8,"keycode":17,"text":"t","unshifted_codepoint":116}}
 ```
 
-key 字段与现有 KeyFields / kelp_key_s 相同（action 取 KELP_ACTION_PRESS）；FFI 转换逻辑键后调用核心解析。result.status 为 recorded 或 invalid；recorded 另外有 binding={value,display}。不持久化、不改变当前有效绑定。录制仅在控件为 firstResponder 时进行；裸 Esc 取消，裸 Tab/Shift+Tab 导航，单独修饰键与重复事件不完成录制。Command 组合在控件 performKeyEquivalent 中拦下，不触发菜单或终端。
+key 字段与现有 KeyFields / sotty_key_s 相同（action 取 SOTTY_ACTION_PRESS）；FFI 转换逻辑键后调用核心解析。result.status 为 recorded 或 invalid；recorded 另外有 binding={value,display}。不持久化、不改变当前有效绑定。录制仅在控件为 firstResponder 时进行；裸 Esc 取消，裸 Tab/Shift+Tab 导航，单独修饰键与重复事件不完成录制。Command 组合在控件 performKeyEquivalent 中拦下，不触发菜单或终端。
 
 ## labels（由 Rust 提供，Swift 不拼产品文案）
 
@@ -47,7 +47,7 @@ shortcuts.labels 提供字符串（2026-10-28 起）：show、all、customized�
 
 大小写（AGENTS.md）：菜单项、按钮、筛选的选项、"Show" 是 title-style；record_prompt、record_hint、scope_note、terminal_note、restore_all_message、no_results 是句子；conflict_title 是提示框标题，整句，带句号；restore_all_title 是短语，title-style，不带标点。`settings.rs` 的 `labels_are_title_style` 测试按这个分类检查。
 
-scope_note 说明：所有组合在焦点终端生效；其他窗口仅使用菜单主组合。terminal_note 说明：自定义组合会优先于终端程序处理，只能检测Kelp已知冲突。此阶段不声称检测系统保留组合。
+scope_note 说明：所有组合在焦点终端生效；其他窗口仅使用菜单主组合。terminal_note 说明：自定义组合会优先于终端程序处理，只能检测Sotty已知冲突。此阶段不声称检测系统保留组合。
 
 ## 搜索与交互
 
@@ -61,8 +61,8 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 
 先定义后分工：
 
-- `kelp_import::edit::replace_section(base: &[u8], section: &str, snippet: &str) -> Result<String, EditError>`：snippet 仅包含目标顶层表；删除目标表里未出现的键，合并其余值。保留其他节与注释/换行；删键关联注释转为独立注释，不能静默丢失。支持普通顶层表；点号、内联及嵌套目标表明确拒绝，并提示打开配置文件修改，避免损坏配置。
-- `config_write::replace_section_checked(path, expected: Option<&kelp_import::edit::Config>, section, snippet, check, before_write) -> Result<(), SaveError>`：expected 为预览时读到的真实路径和原文；重读有变返回 Changed。合并、整份校验、备份、再次比较、一次原子文件替换。无文件时也检查是否被并发创建；保持符号链接。保存失败不发布快照。
+- `sotty_import::edit::replace_section(base: &[u8], section: &str, snippet: &str) -> Result<String, EditError>`：snippet 仅包含目标顶层表；删除目标表里未出现的键，合并其余值。保留其他节与注释/换行；删键关联注释转为独立注释，不能静默丢失。支持普通顶层表；点号、内联及嵌套目标表明确拒绝，并提示打开配置文件修改，避免损坏配置。
+- `config_write::replace_section_checked(path, expected: Option<&sotty_import::edit::Config>, section, snippet, check, before_write) -> Result<(), SaveError>`：expected 为预览时读到的真实路径和原文；重读有变返回 Changed。合并、整份校验、备份、再次比较、一次原子文件替换。无文件时也检查是否被并发创建；保持符号链接。保存失败不发布快照。
 
 ## 验收边界
 
@@ -87,11 +87,11 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 
 已完成的检查：
 
-- Rust workspace 检查采用 quick（相对冻结基线未改 core/vt/rec/Cargo，仅跳过 kelp-vt-difftest）：2,442 passed、0 failed、21 ignored。依赖锁、格式、全特性 clippy、release ffi-cli、许可证与 snapshot_bench 均通过，最终 `VERDICT ok`。
+- Rust workspace 检查采用 quick（相对冻结基线未改 core/vt/rec/Cargo，仅跳过 sotty-vt-difftest）：2,442 passed、0 failed、21 ignored。依赖锁、格式、全特性 clippy、release ffi-cli、许可证与 snapshot_bench 均通过，最终 `VERDICT ok`。
 - macOS 首次全套受检树 `f71203102d67457715ad39adf4149399d4040a63`：344 passed、1 failed、2 skipped。唯一失败是 fixture 的录制结果始终为空，现已补齐；两个跳过用例为运行时性能测量。
 - 修复后在最终受检树定向重跑 SettingsUITests、SettingsShortcutsTests、SettingsTests：31 passed、0 failed、0 skipped。未把首次全套与定向数字相加作为新的全套计数。构建有既有 Relaunch.swift actor 隔离及 Xcode 诊断警告，没有编译错误。
 
-原始日志与逐用例结果保存在 `/tmp/kelp-shortcuts-editor-review/logs/`；独立复查说明为 `/tmp/kelp-shortcuts-editor-review/review.md`。自动测试只使用隐藏窗口、进程内事件和离屏检查，没有注入系统键鼠或打开真实窗口。上面的真窗口手动验收仍待完成。
+原始日志与逐用例结果保存在 `/tmp/sotty-shortcuts-editor-review/logs/`；独立复查说明为 `/tmp/sotty-shortcuts-editor-review/review.md`。自动测试只使用隐藏窗口、进程内事件和离屏检查，没有注入系统键鼠或打开真实窗口。上面的真窗口手动验收仍待完成。
 
 ## 行内编辑修订（2026-10-27，用户真窗口反馈）
 
@@ -112,11 +112,11 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 - 行内编辑初版受检树 `47fd51a888994cfa2607b811524e5fa4f91cd81a`：Swift 全套 348 passed、0 failed、2 skipped。
 - 含惰性列表、缓存和焦点保护的产品树 `f578f90eb76d43bd23483dc45f0055fae0137074`：SettingsUITests、SettingsShortcutsTests、SettingsTests、SettingsPageCacheTests 共 40 passed、0 failed、0 skipped。本轮未改 Rust，未重复运行前阶段已通过的 Rust 全套。
 - 补充真实缓存跨页与离屏预览测试后，受检树 `00f8a6b5512638adf09382a4cb0487b556b7b018`：2 passed、0 failed、0 skipped。截图在实际窗口背景上合成透明内容，普通、录制与冲突状态已目视检查；这是测试捕获修正，没有改变产品配色。
-- 日志分别在 `/tmp/kelp-shortcuts-inline-review/`、`/tmp/kelp-shortcuts-inline-final/` 与 `/tmp/kelp-shortcuts-inline-capture/`。稳定的测试 app 位于 `/tmp/kelp-shortcuts-inline-preview/Kelp.app`，构建身份由该目录内 `build-tree.txt` 记录；没有自动启动或替换用户正在运行的 app。
+- 日志分别在 `/tmp/sotty-shortcuts-inline-review/`、`/tmp/sotty-shortcuts-inline-final/` 与 `/tmp/sotty-shortcuts-inline-capture/`。稳定的测试 app 位于 `/tmp/sotty-shortcuts-inline-preview/Sotty.app`，构建身份由该目录内 `build-tree.txt` 记录；没有自动启动或替换用户正在运行的 app。
 
 性能结论：**待验证，不能宣布卡顿已解决。** 最初测量脚本遗漏了拿共享锁后刷新全源 mtime，无法排除混入其他分支旧产物；旧 baseline、inline 与 cache 探测数字已全部作废，包括此前口头报告的耗时。修正后的重测因共享锁持续被其他任务占用，达到排队上限后只停止了自身任务，未得到可信三轮结果。
 
-保留的复测入口为 `bash /tmp/kelp-settings-switch/trusted/run.sh`：一次获取全锁，分别固定 baseline/final 源树，每次换树 touch 全源并预构建；再等低负载稳定 60 秒，启动三个独立测试进程。测量通过实际目标页 NSView 布局回调确认完成，使用真实 Runtime 的完整设置数据，只反映隐藏窗口主线程布局，不等同于屏幕呈现延迟。后续结论只能使用可信重测的新日志。
+保留的复测入口为 `bash /tmp/sotty-settings-switch/trusted/run.sh`：一次获取全锁，分别固定 baseline/final 源树，每次换树 touch 全源并预构建；再等低负载稳定 60 秒，启动三个独立测试进程。测量通过实际目标页 NSView 布局回调确认完成，使用真实 Runtime 的完整设置数据，只反映隐藏窗口主线程布局，不等同于屏幕呈现延迟。后续结论只能使用可信重测的新日志。
 
 2026-10-27 用户另提出跨平台 UI 选型问题。本轮没有改变平台分层或迁移 Settings 渲染技术；共享 UI 底座仍是后续需要单独决策与验证的工作。
 
@@ -152,7 +152,7 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 | toggle_full_screen | Enter Full Screen / Exit Full Screen | Enter or Exit Full Screen | Application → View | 同上 |
 | increase_font_size、decrease_font_size、reset_font_size | 不变 | 不变 | Application → View | 和菜单栏的 View 菜单对应 |
 
-已有的 Quit Kelp、Restart Kelp 保持。Application 组里剩 Settings…、Reload Configuration、Quit Kelp、Restart Kelp。新加了 View 组，组按名字排序：Application、Editing、Navigation、Panes、View、Windows & Tabs。
+已有的 Quit Sotty、Restart Sotty 保持。Application 组里剩 Settings…、Reload Configuration、Quit Sotty、Restart Sotty。新加了 View 组，组按名字排序：Application、Editing、Navigation、Panes、View、Windows & Tabs。
 
 看过但没改的：Find 子菜单里的 Find…、Find Next、Find Previous、Use Selection for Find 离开子菜单也看得懂；"Close"（⌘W：先关 pane，最后一个 pane 时关 tab，别的窗口里关窗口）和 "Clear to Start"（清掉提示符以上的内容）在菜单里同样简短，不是子菜单造成的问题；要不要在列表里改写待定（见汇报），没自己定名字。
 
@@ -164,7 +164,7 @@ Shortcuts 页是分组的表单（`Form { Section }.formStyle(.grouped)`），�
 
 - Swift：SettingsUITests、SettingsShortcutsTests、SettingsTests、SettingsPageCacheTests、SettingsSwitchTests（无环境变量时跳过）、InlineFieldTests、MenuBarTests。新流程的测试：录制后直接发 set 并带开始编辑时的 revision、新增和重复组合、冲突提示框的按钮和 Replace 重发、Cancel 和窗口没显示时不写、invalid 留住录制框、stale/save_failed 不重试、右键菜单各项背后的方法、Restore All 的确认、Esc（直接给录制框，也经真设置窗口的 sendEvent）、cancelOperation、取消按钮、点框外（经 app 事件队列派发，先过本地监视器；别的窗口里的点击不算）、点别的行切过去（不显示的窗口里 SwiftUI 的按钮不响应合成的点击【实测】，测试里按下由监视器取消，按钮这一步直接调它的 action）、窗口失去 key、失焦取消（只取消自己那次）、等录制结果时取消、冲突提示框让窗口失去 key 时候选还在且 Replace 照常重发、监视器不吞事件（在窗口的 sendEvent 上数；不显示的窗口不把鼠标按下交给视图）、取消录制的那次点击不让同一行重新开始、点击取消时红字留到下次录制、取消按钮在无障碍树里可达且名字是 cancel、拿不到焦点时不留在录制状态、每条结束路径都拆掉监视器和观察者、切页后缓存页不复活候选、不在窗口里的录制框不拦 ⌘ 组合、前进后退的历史。`SettingsTests.testRecordedShortcutSavesAndConflictAsksThroughTheAlert` 经真的 Rust 走一遍：⌘D 和 Split Right 冲突，窗口没显示时当作取消、Cancel 不写、Replace 写进 config.toml，录制中关窗口不写。
 - 右键菜单、提示框本身是 SwiftUI / AppKit 画的，进程内点不到，只测了背后的方法和提示框的按钮。
-- 截图：`SettingsShortcutsTests.testWindowStatesLayOutInAHiddenWindow` 设了 `TEST_RUNNER_KELP_SETTINGS_PREVIEW_DIR` 时把整窗浅色、深色各导出一套。侧栏的行在透到窗口后面的材质上，不显示的窗口里画不出来（深色时搜索框也画成一块白），所以图标另外排一列导出；侧栏真实的样子要手动看。
+- 截图：`SettingsShortcutsTests.testWindowStatesLayOutInAHiddenWindow` 设了 `TEST_RUNNER_SOTTY_SETTINGS_PREVIEW_DIR` 时把整窗浅色、深色各导出一套。侧栏的行在透到窗口后面的材质上，不显示的窗口里画不出来（深色时搜索框也画成一块白），所以图标另外排一列导出；侧栏真实的样子要手动看。
 
 ### 手动验收（真窗口，交给用户）
 

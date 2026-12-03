@@ -143,11 +143,11 @@ kbd { font: inherit; }
   <pre class="log" id="log"></pre>
 </main>
 <script>
-const THEMES = [["Catppuccin Frappé","dark","#303446","#c6d0f5",["#e78284","#a6d189","#e5c890","#8caaee","#f4b8e4","#81c8be"]],["Catppuccin Latte","light","#eff1f5","#4c4f69",["#d20f39","#40a02b","#df8e1d","#1e66f5","#ea76cb","#179299"]],["Catppuccin Macchiato","dark","#24273a","#cad3f5",["#ed8796","#a6da95","#eed49f","#8aadf4","#f5bde6","#8bd5ca"]],["Catppuccin Mocha","dark","#1e1e2e","#cdd6f4",["#f38ba8","#a6e3a1","#f9e2af","#89b4fa","#f5c2e7","#94e2d5"]],["Dracula","dark","#282a36","#f8f8f2",["#ff5555","#50fa7b","#f1fa8c","#bd93f9","#ff79c6","#8be9fd"]],["Everforest Dark","dark","#2d353b","#d3c6aa",["#e67e80","#a7c080","#dbbc7f","#7fbbb3","#d699b6","#83c092"]],["Everforest Light","light","#fdf6e3","#5c6a72",["#f85552","#8da101","#dfa000","#3a94c5","#df69ba","#35a77c"]],["Gruvbox Dark","dark","#282828","#ebdbb2",["#cc241d","#98971a","#d79921","#458588","#b16286","#689d6a"]],["Gruvbox Light","light","#fbf1c7","#3c3836",["#cc241d","#98971a","#d79921","#458588","#b16286","#689d6a"]],["Kanagawa Wave","dark","#1f1f28","#dcd7ba",["#c34043","#76946a","#c0a36e","#7e9cd8","#957fb8","#6a9589"]],["Kelp Dark","dark","#000000","#e5e5e5",["#cd0000","#00cd00","#cdcd00","#4466ff","#cd00cd","#00cdcd"]],["Kelp Light","light","#ffffff","#1f2328",["#b31d28","#1a7f37","#8a6a00","#0969da","#8250df","#1b7c83"]],["Nord","dark","#2e3440","#d8dee9",["#bf616a","#a3be8c","#ebcb8b","#81a1c1","#b48ead","#88c0d0"]],["One Dark","dark","#282c34","#abb2bf",["#e06c75","#98c379","#e5c07b","#61afef","#c678dd","#56b6c2"]],["Rosé Pine Dawn","light","#faf4ed","#575279",["#b4637a","#286983","#ea9d34","#56949f","#907aa9","#d7827e"]],["Rosé Pine Moon","dark","#232136","#e0def4",["#eb6f92","#3e8fb0","#f6c177","#9ccfd8","#c4a7e7","#ea9a97"]],["Rosé Pine","dark","#191724","#e0def4",["#eb6f92","#31748f","#f6c177","#9ccfd8","#c4a7e7","#ebbcba"]],["Solarized Dark","dark","#002b36","#839496",["#dc322f","#859900","#b58900","#268bd2","#d33682","#2aa198"]],["Solarized Light","light","#fdf6e3","#657b83",["#dc322f","#859900","#b58900","#268bd2","#d33682","#2aa198"]]];
+const THEMES = [["Catppuccin Frappé","dark","#303446","#c6d0f5",["#e78284","#a6d189","#e5c890","#8caaee","#f4b8e4","#81c8be"]],["Catppuccin Latte","light","#eff1f5","#4c4f69",["#d20f39","#40a02b","#df8e1d","#1e66f5","#ea76cb","#179299"]],["Catppuccin Macchiato","dark","#24273a","#cad3f5",["#ed8796","#a6da95","#eed49f","#8aadf4","#f5bde6","#8bd5ca"]],["Catppuccin Mocha","dark","#1e1e2e","#cdd6f4",["#f38ba8","#a6e3a1","#f9e2af","#89b4fa","#f5c2e7","#94e2d5"]],["Dracula","dark","#282a36","#f8f8f2",["#ff5555","#50fa7b","#f1fa8c","#bd93f9","#ff79c6","#8be9fd"]],["Everforest Dark","dark","#2d353b","#d3c6aa",["#e67e80","#a7c080","#dbbc7f","#7fbbb3","#d699b6","#83c092"]],["Everforest Light","light","#fdf6e3","#5c6a72",["#f85552","#8da101","#dfa000","#3a94c5","#df69ba","#35a77c"]],["Gruvbox Dark","dark","#282828","#ebdbb2",["#cc241d","#98971a","#d79921","#458588","#b16286","#689d6a"]],["Gruvbox Light","light","#fbf1c7","#3c3836",["#cc241d","#98971a","#d79921","#458588","#b16286","#689d6a"]],["Kanagawa Wave","dark","#1f1f28","#dcd7ba",["#c34043","#76946a","#c0a36e","#7e9cd8","#957fb8","#6a9589"]],["Sotty Dark","dark","#000000","#e5e5e5",["#cd0000","#00cd00","#cdcd00","#4466ff","#cd00cd","#00cdcd"]],["Sotty Light","light","#ffffff","#1f2328",["#b31d28","#1a7f37","#8a6a00","#0969da","#8250df","#1b7c83"]],["Nord","dark","#2e3440","#d8dee9",["#bf616a","#a3be8c","#ebcb8b","#81a1c1","#b48ead","#88c0d0"]],["One Dark","dark","#282c34","#abb2bf",["#e06c75","#98c379","#e5c07b","#61afef","#c678dd","#56b6c2"]],["Rosé Pine Dawn","light","#faf4ed","#575279",["#b4637a","#286983","#ea9d34","#56949f","#907aa9","#d7827e"]],["Rosé Pine Moon","dark","#232136","#e0def4",["#eb6f92","#3e8fb0","#f6c177","#9ccfd8","#c4a7e7","#ea9a97"]],["Rosé Pine","dark","#191724","#e0def4",["#eb6f92","#31748f","#f6c177","#9ccfd8","#c4a7e7","#ebbcba"]],["Solarized Dark","dark","#002b36","#839496",["#dc322f","#859900","#b58900","#268bd2","#d33682","#2aa198"]],["Solarized Light","light","#fdf6e3","#657b83",["#dc322f","#859900","#b58900","#268bd2","#d33682","#2aa198"]]];
 const FONTS = ["Menlo", "Monaco", "SF Mono", "JetBrains Mono", "Fira Code", "Iosevka", "Maple Mono NF CN", "Source Code Pro"];
 // 命令表（commands.rs 的 COMMANDS），按菜单分组。第三项是还没进命令表的：sidebar = 侧栏第 2 批，splits = 分屏第 3 阶段
 const KEYS = [
-  ["Kelp", [["Settings…", "⌘,"], ["Reload Configuration", "⇧⌘,"], ["Quit", "⌘Q"]]],
+  ["Sotty", [["Settings…", "⌘,"], ["Reload Configuration", "⇧⌘,"], ["Quit", "⌘Q"]]],
   ["Shell", [["New Tab", "⌘T"], ["Close Tab", "⌘W"], ["Split Right", "⌘D", "splits"], ["Split Down", "⇧⌘D", "splits"],
     ["Split Left", "", "splits"], ["Split Up", "", "splits"]]],
   ["Edit", [["Copy", "⌘C"], ["Paste", "⌘V"], ["Select All", "⌘A"], ["Clear to Start", "⌘K"]]],
@@ -171,7 +171,7 @@ const SEARCH_ICON = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" 
 const st = {
   page: "general", query: "", flash: null,
   tab_position: "left", integration: true,
-  follow: true, theme: "Kelp Dark", light: "Kelp Light", dark: "Kelp Dark",
+  follow: true, theme: "Sotty Dark", light: "Sotty Light", dark: "Sotty Dark",
   family: "Menlo", size: 13, cell_height: 1.0, fallback: ["Apple Color Emoji"],
   contrast: 1.1, bold_bright: false, blink: true, split_dim: 30, split_fill: "black", split_custom: "#1b2a4a",
   source: 1, error: false, anno: true, glass: true,
@@ -207,9 +207,9 @@ const ROWS = [
     note: "不是设置项，只是说明，没有控件：宽度和折叠存状态文件，不进 config.toml。拖动和 ⌃⌘S 要等侧栏第 2 批接线",
     control: () => "" },
   { id: "integration", page: "general", section: "Shell", label: "Shell Integration",
-    desc: "Lets zsh report its directory, prompts and commands to Kelp. Applies to new tabs.", words: "zsh osc prompt directory cwd",
+    desc: "Lets zsh report its directory, prompts and commands to Sotty. Applies to new tabs.", words: "zsh osc prompt directory cwd",
     control: () => sw(st.integration, "integration", "shell.integration") },
-  { id: "settings_file", page: "general", section: "Settings File", label: "~/.config/kelp/config.toml",
+  { id: "settings_file", page: "general", section: "Settings File", label: "~/.config/sotty/config.toml",
     desc: "Changes made here are saved to this file. Its comments and layout are kept.", words: "config toml file edit open",
     control: () => `<button class="btn" data-act="open_settings_file">Open Settings File</button>` },
 
@@ -275,12 +275,12 @@ function sections(page) {
 
 function fontPreview() {
     const t = themeOf(st.follow ? st.dark : st.theme);
-    const sample = `~/src/kelp $ cargo test\n   Compiling kelp-appcore v0.1.0\n    Finished \`test\` profile in 4.21s\ntest result: ok. 372 passed; 0 failed`;
+    const sample = `~/src/sotty $ cargo test\n   Compiling sotty-appcore v0.1.0\n    Finished \`test\` profile in 4.21s\ntest result: ok. 372 passed; 0 failed`;
     return `<div class="preview" style="background:${t[2]};color:${t[3]};font-family:'${st.family}',ui-monospace,Menlo,monospace;font-size:${st.size}px;line-height:${1.25 * st.cell_height}">${esc(sample)}</div>
     ${st.anno ? `<p class="caption">${anno("字体列表由 Swift 用 NSFontManager 取等宽字体，不经 Rust；预览用当前主题的颜色")}</p>` : ""}`;
   }
 const EXTRA = {
-  appearance: () => `<p class="caption">Themes in ~/.config/kelp/themes are listed too.${anno("主题列表由 Rust 给（自带主题 + 用户目录），带色块")}</p>`,
+  appearance: () => `<p class="caption">Themes in ~/.config/sotty/themes are listed too.${anno("主题列表由 Rust 给（自带主题 + 用户目录），带色块")}</p>`,
   controls: () => `<p class="caption">Shortcuts can't be changed yet.${anno("只读：列表由 Rust 按命令表生成。找快捷键用侧栏的搜索框，页里不再单放搜索框")}</p>`,
 };
 function importPage() {
@@ -292,7 +292,7 @@ function importPage() {
   <div class="stitle">Will Be Imported</div>
   <div class="group"><div class="row"><ul class="list"><li>font.family: "Menlo" → "JetBrains Mono"</li><li>font.size: 13 → 14</li><li>theme: new theme file "Ghostty Tidepool"</li></ul></div></div>
   <div class="stitle">Not Imported</div>
-  <div class="group"><div class="row"><ul class="list"><li>window-padding-x = 8: Kelp has no setting for this</li></ul></div></div>
+  <div class="group"><div class="row"><ul class="list"><li>window-padding-x = 8: Sotty has no setting for this</li></ul></div></div>
   <p class="caption">Read From: ~/.config/ghostty/config · Files to Write: config.toml (backed up first), themes/ghostty-tidepool.toml (new)</p>
   <p class="caption">&nbsp;</p><p class="caption">&nbsp;</p>
   <div class="foot"><button class="btn" data-act="open_settings_file">Open Settings File</button><button class="btn primary" data-act="import">Import</button></div>

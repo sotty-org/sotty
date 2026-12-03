@@ -59,7 +59,7 @@ pub fn openpty() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// 在新 PTY 上起 `argv`：setsid、把从端设成控制终端、0/1/2 接从端，3 以上的 fd 不留给它。
-/// 和 Kelp 开 tab 时一样。返回 master 和子进程。
+/// 和 Sotty 开 tab 时一样。返回 master 和子进程。
 pub fn spawn_on_pty(argv: &[String]) -> io::Result<(OwnedFd, Child)> {
     let (master, slave) = openpty()?;
     let slave_fd = slave.as_raw_fd();

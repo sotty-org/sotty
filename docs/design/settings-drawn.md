@@ -1,13 +1,13 @@
 # Settings 全窗口自绘
 
-分支：`dev/kelp-settings-drawn`。采用独立窗口和左侧分类，窗口内的标题、导航、搜索、表单、选择弹层、快捷键列表和预览均由 Rust 绘制。系统窗口按钮、拖动、输入法、文件选择与提示框由平台层承接。
+分支：`dev/sotty-settings-drawn`。采用独立窗口和左侧分类，窗口内的标题、导航、搜索、表单、选择弹层、快捷键列表和预览均由 Rust 绘制。系统窗口按钮、拖动、输入法、文件选择与提示框由平台层承接。
 
 ## 职责与接口
 
-- `kelp-appcore::settings` 继续负责配置校验、保存和运行时应用。
-- `kelp-appcore::settings_ui` 持有页面、布局、命中、搜索、编辑草稿、键盘导航和无障碍语义；输入返回动作，不在交互期间回调宿主。
-- `kelp-render` 绘制 UiList，设置业务不进入渲染器。
-- `kelp-ffi::settings_page` 持有独立窗口模型与渲染器；C ABI 保持不变，JSON 输入扩展见 `settings-drawn-contract.md`。
+- `sotty-appcore::settings` 继续负责配置校验、保存和运行时应用。
+- `sotty-appcore::settings_ui` 持有页面、布局、命中、搜索、编辑草稿、键盘导航和无障碍语义；输入返回动作，不在交互期间回调宿主。
+- `sotty-render` 绘制 UiList，设置业务不进入渲染器。
+- `sotty-ffi::settings_page` 持有独立窗口模型与渲染器；C ABI 保持不变，JSON 输入扩展见 `settings-drawn-contract.md`。
 - Swift 直接挂载 DrawnSettingsView，以 FrameLink 按需绘制；隐藏窗口只布局。不可见 NSTextView 提供文本编辑与组字状态，像素仍由 Rust 绘制。
 - 录制快捷键暂时沿用 SettingsModel 的会话、冲突与确认流程；配置动作仍进入原有 Rust 配置事务。
 
@@ -15,7 +15,7 @@
 
 General、Appearance、Controls、Shortcuts、Import 全部使用同一套布局。侧栏默认 220 pt、导航行 30 pt、圆角 6 pt，沿用终端的语义配色和 UI 文字绘制。
 
-窗口配色跟随当前终端主题：`SettingsWindow::view` 输出 `chrome`，固定主题按主题自己的明暗，跟随系统时按宿主明暗选一边，`[colors.ui]` 的覆盖项也算进去；侧栏、内容、控件、菜单和页内预览都用同一套 `UiColors`，不再固定用 Kelp Light/Dark 的内置色。
+窗口配色跟随当前终端主题：`SettingsWindow::view` 输出 `chrome`，固定主题按主题自己的明暗，跟随系统时按宿主明暗选一边，`[colors.ui]` 的覆盖项也算进去；侧栏、内容、控件、菜单和页内预览都用同一套 `UiColors`，不再固定用 Sotty Light/Dark 的内置色。
 
 侧栏五个分类各有自绘图标（齿轮、调色板、鼠标、键盘、导入托盘），搜索框左侧是放大镜。`window.tab_position` 用三张窗口示意图（Top / Left / Right）代替下拉，选中项用强调色描边。
 
@@ -61,28 +61,28 @@ Shortcuts 每条命令一行：左边名称，右边按键胶囊（点按进入�
 - 已检查五页及弹层、预览的明暗离屏截图；修复弹层透字、Close 截断。16 张预览存于 `target/settings-preview/full-window/`。
 - 未显示真实窗口、未注入系统输入、未安装 App。白屏真窗口结果和性能收益仍待验证。
 
-日志：`/tmp/kelp-settings-full-rust.log`、`/tmp/kelp-settings-full-swift.log`、`/tmp/kelp-settings-final-rust.log`、`/tmp/kelp-settings-final-swift.log`。Swift 初轮与最终 xcresult 摘要分别保存在 `/tmp/kelp-settings-full-swift-summary.json`、`/tmp/kelp-settings-final-swift-summary.json`。
+日志：`/tmp/sotty-settings-full-rust.log`、`/tmp/sotty-settings-full-swift.log`、`/tmp/sotty-settings-final-rust.log`、`/tmp/sotty-settings-final-swift.log`。Swift 初轮与最终 xcresult 摘要分别保存在 `/tmp/sotty-settings-full-swift-summary.json`、`/tmp/sotty-settings-final-swift-summary.json`。
 
-最终 debug App 已复制到 `target/settings-preview/Kelp.app`，`codesign --verify --deep --strict` 通过。构建和签名日志为 `/tmp/kelp-settings-final-build.log`、`/tmp/kelp-settings-final-signature.log`。
+最终 debug App 已复制到 `target/settings-preview/Sotty.app`，`codesign --verify --deep --strict` 通过。构建和签名日志为 `/tmp/sotty-settings-final-build.log`、`/tmp/sotty-settings-final-signature.log`。
 
 手动构建并启动：
 
 ```sh
-cd /Users/henrylo/Documents/myproject/hjdm-labs/kelp-worktrees/settings-drawn
+cd /Users/henrylo/Documents/myproject/hjdm-labs/sotty-worktrees/settings-drawn
 ./scripts/macos-dev.sh debug --run
 ```
 
 ## 配色、下拉与图标（2026-10-29）
 
-本轮在 `dev/kelp-settings-drawn` 工作树上改，未提交。
+本轮在 `dev/sotty-settings-drawn` 工作树上改，未提交。
 
 - 窗口配色改由 `SettingsWindow::view` 的 `chrome` 提供：固定主题按主题自己的明暗，跟随系统时按宿主明暗；侧栏、内容、控件、菜单和页内预览共用这一套 `UiColors`。
 - 下拉从整屏面板改成锚定菜单：右侧对齐、放不下翻到上方、长列表带过滤框并在菜单内滚动，点外部或 Escape 关闭。`window.tab_position` 改成 Top / Left / Right 三张示意图。
 - 新增自绘图标：齿轮、调色板、鼠标、键盘、导入托盘、放大镜、上箭头。
-- Rust：appcore lib 1433 passed、0 failed、12 ignored；settings_ui 28 passed；离屏 `settings_drawn` 2 passed，其中固定主题在宿主明暗两种取值下渲染结果逐字节相同；kelp-render 162 + 166 + 1 passed；kelp-ffi 64 passed；`cargo fmt`、clippy 全目标 `-D warnings` 通过。
-- Swift 全套：425 passed、0 failed、3 skipped。日志 `/tmp/kelp-swift-all.log`。
-- 合并前全量复查：workspace 2714 passed、0 failed、27 ignored；Swift 425 passed、0 failed、3 skipped；`cargo fmt --check`、workspace clippy 全目标 `-D warnings` 通过。日志 `/tmp/kelp-merge-workspace-test.log`、`/tmp/kelp-swift-merge.log`。
-- 已目视检查 18 张离屏截图（General 明暗、Appearance 下拉明暗、Shortcuts 明暗及录制态、Import 亮色），存于 `/tmp/kelp-settings-new/`，未入库。
+- Rust：appcore lib 1433 passed、0 failed、12 ignored；settings_ui 28 passed；离屏 `settings_drawn` 2 passed，其中固定主题在宿主明暗两种取值下渲染结果逐字节相同；sotty-render 162 + 166 + 1 passed；sotty-ffi 64 passed；`cargo fmt`、clippy 全目标 `-D warnings` 通过。
+- Swift 全套：425 passed、0 failed、3 skipped。日志 `/tmp/sotty-swift-all.log`。
+- 合并前全量复查：workspace 2714 passed、0 failed、27 ignored；Swift 425 passed、0 failed、3 skipped；`cargo fmt --check`、workspace clippy 全目标 `-D warnings` 通过。日志 `/tmp/sotty-merge-workspace-test.log`、`/tmp/sotty-swift-merge.log`。
+- 已目视检查 18 张离屏截图（General 明暗、Appearance 下拉明暗、Shortcuts 明暗及录制态、Import 亮色），存于 `/tmp/sotty-settings-new/`，未入库。
 - 没有显示真实窗口、没有注入系统事件、没有安装 App；真窗口显示与性能仍未验证。
 
 ## 历史验证：General 内容区阶段（2026-10-29）
@@ -95,4 +95,4 @@ cd /Users/henrylo/Documents/myproject/hjdm-labs/kelp-worktrees/settings-drawn
 - 已目视检查浅色默认态、深色展开态的离屏 PNG，未见文字裁切或控件重叠。这不等同于真窗口验收。
 - 未运行 App、未安装、未注入系统事件；没有测量性能收益。
 
-本分支的 `target/settings-preview/` 保留了签名核验通过的 `Kelp.app` 和两张 PNG。复查日志：`/tmp/kelp-settings-review-rust.log`、`/tmp/kelp-settings-review-supplement-2.log`、`/tmp/kelp-settings-review-swift-3.log`。
+本分支的 `target/settings-preview/` 保留了签名核验通过的 `Sotty.app` 和两张 PNG。复查日志：`/tmp/sotty-settings-review-rust.log`、`/tmp/sotty-settings-review-supplement-2.log`、`/tmp/sotty-settings-review-swift-3.log`。

@@ -1,8 +1,8 @@
-# Kelp × Agent CLI 集成调研：Claude Code 与 Codex CLI 能给终端什么信号
+# Sotty × Agent CLI 集成调研：Claude Code 与 Codex CLI 能给终端什么信号
 
 > 调研日期：2026-10-19
 > 本机版本：Claude Code `2.1.303`，Codex CLI `0.162.0`（`codex --version` / `claude --version`）
-> 目的：确定 Kelp 终端内核需要支持哪些 OSC 序列、shell integration 和本地控制接口，以支持以下能力：识别 tab 里跑的是哪个 agent、看 agent 当前状态、发通知、列出会话、恢复会话、给会话命名、跨重启保持。
+> 目的：确定 Sotty 终端内核需要支持哪些 OSC 序列、shell integration 和本地控制接口，以支持以下能力：识别 tab 里跑的是哪个 agent、看 agent 当前状态、发通知、列出会话、恢复会话、给会话命名、跨重启保持。
 >
 > 标注约定：
 > - **【事实】** 已用官方文档、官方源码或本机只读观察核实，后面附来源编号（见文末「来源」）。
@@ -13,9 +13,9 @@
 
 ## 0. 结论速览（TL;DR）
 
-1. **OSC 7501（Program Status Protocol）是首选的状态通道。** 这是 Mitchell Hashimoto 于 2026-10 提出的协议，状态取值为 `idle/working/blocked/done/error`，`blocked` 还带 `kind=permission|question|auth`。Claude Code 从 v2.1.295 起原生发送【事实 S3,S4】。Codex 的 main 分支源码只要 stdout 是 TTY 就无条件发送，附带 `app=codex`【事实 S20】。本机 0.162.0 二进制里找不到该字符串，说明还没进入已安装的版本【观察】。两个 CLI 都是自己发，不需要装 hook，SSH 下也能用。**Kelp 内核必须实现 OSC 7501，并能应答它的特性查询 `OSC 7501;?`**：Claude Code 会先探测终端是否支持再发送【事实 S3】。
-2. **Hooks 是信息最全的通道，但需要安装，Codex 还需要用户手动信任。** Hooks 能拿到 `session_id`、`transcript_path`、`cwd`、权限请求、Stop、错误类型等。Hook 进程**没有 controlling terminal**，无法往 `/dev/tty` 写转义序列【事实 S1】，所以 **Kelp 必须提供本地 Unix socket 和一个 CLI，供 hook 回调**。cmux、Herdr、Otty 都是这么做的。
-3. **两个 CLI 都按终端名单决定发什么。** 它们读 `TERM_PROGRAM` 等环境变量，桌面通知（OSC 9/99/777）和进度条（OSC 9;4）只对名单里的终端发：Claude 是 iTerm2/Ghostty/Kitty，Codex 是 Ghostty/iTerm2/Kitty/Warp/WezTerm。其他终端只收到 BEL，或者什么都收不到【事实 S5,S6,S21】。Kelp 是新终端，默认不在名单里，所以**不能依赖 OSC 9/777 通知**，要靠 OSC 7501 加 hooks。
+1. **OSC 7501（Program Status Protocol）是首选的状态通道。** 这是 Mitchell Hashimoto 于 2026-10 提出的协议，状态取值为 `idle/working/blocked/done/error`，`blocked` 还带 `kind=permission|question|auth`。Claude Code 从 v2.1.295 起原生发送【事实 S3,S4】。Codex 的 main 分支源码只要 stdout 是 TTY 就无条件发送，附带 `app=codex`【事实 S20】。本机 0.162.0 二进制里找不到该字符串，说明还没进入已安装的版本【观察】。两个 CLI 都是自己发，不需要装 hook，SSH 下也能用。**Sotty 内核必须实现 OSC 7501，并能应答它的特性查询 `OSC 7501;?`**：Claude Code 会先探测终端是否支持再发送【事实 S3】。
+2. **Hooks 是信息最全的通道，但需要安装，Codex 还需要用户手动信任。** Hooks 能拿到 `session_id`、`transcript_path`、`cwd`、权限请求、Stop、错误类型等。Hook 进程**没有 controlling terminal**，无法往 `/dev/tty` 写转义序列【事实 S1】，所以 **Sotty 必须提供本地 Unix socket 和一个 CLI，供 hook 回调**。cmux、Herdr、Otty 都是这么做的。
+3. **两个 CLI 都按终端名单决定发什么。** 它们读 `TERM_PROGRAM` 等环境变量，桌面通知（OSC 9/99/777）和进度条（OSC 9;4）只对名单里的终端发：Claude 是 iTerm2/Ghostty/Kitty，Codex 是 Ghostty/iTerm2/Kitty/Warp/WezTerm。其他终端只收到 BEL，或者什么都收不到【事实 S5,S6,S21】。Sotty 是新终端，默认不在名单里，所以**不能依赖 OSC 9/777 通知**，要靠 OSC 7501 加 hooks。
 4. **会话身份要靠多路信号拼起来。** 推荐的主键链路是：pty 前台进程组 → agent 进程 pid → session id。session id 有几个来源：
    - Claude：hook 的 `session_id`；未文档化的 `~/.claude/sessions/<pid>.json`【观察】；官方稳定接口 `claude agents --json`【事实 S9】。
    - Codex：hook 的 `session_id`；rollout 文件名里的 UUID；`session_index.jsonl` 里的 `thread_name`【事实 S22】。
@@ -29,19 +29,19 @@
 
 ## 1. 信号矩阵（Claude Code vs Codex）
 
-| 信号 | Claude Code | Codex CLI | Kelp 需要做什么 |
+| 信号 | Claude Code | Codex CLI | Sotty 需要做什么 |
 |---|---|---|---|
 | OSC 0/1/2 标题 | 会发，内容是会话标题或名称，可用 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` 关闭【S5,S6】。工作中带 spinner 字形，空闲时带 `✳` 标记（第三方观察【S31】） | 发 OSC 0，以 BEL 结尾；默认内容为 `["spinner","project"]`，可配置【S21,S23】 | 解析并展示；只用作启发式信号，不当状态源 |
 | OSC 7501 程序状态 | v2.1.295+ 原生支持；先探测终端支持；tmux 内改为探测 tmux【S3,S4】 | 源码中 stdout 是 TTY 就发 `state=…:app=codex[:kind=…]`，结束时发 `state=clear`【S20】 | **必须实现**，包括应答 `OSC 7501;?` |
 | OSC 21337（iTerm2 Session Status） | iTerm2 文档称其 Claude Code 集成用了它【S27】，具体实现方式未核实 | 仅在直连 iTerm2（无 multiplexer、无 screen）时发，带 detail【S20】 | 可选：解析为状态的补充信息（detail 文本） |
 | OSC 9;4 进度 | 只对 ConEmu、Ghostty ≥1.2.0、iTerm2 ≥3.6.6 发；可用 `terminalProgressBarEnabled` 关闭【S6】 | 未在源码中检到【S20 检索】 | 实现（需要先被 Claude 识别，见 §6.3） |
-| 桌面通知 OSC 9 / 99 / 777 | `preferredNotifChannel=auto` 时只在 iTerm2/Ghostty/Kitty 发；Terminal.app 在特定条件下发 BEL；其他终端什么都不发【S6】 | `tui.notification_method=auto` 时对 Ghostty/iTerm2/Kitty/Warp/WezTerm 发 OSC 9，其他终端发 BEL；tmux 内用 DCS passthrough 包装【S21】 | 实现 9/99/777 和 BEL；不能指望它们自动发给 Kelp |
+| 桌面通知 OSC 9 / 99 / 777 | `preferredNotifChannel=auto` 时只在 iTerm2/Ghostty/Kitty 发；Terminal.app 在特定条件下发 BEL；其他终端什么都不发【S6】 | `tui.notification_method=auto` 时对 Ghostty/iTerm2/Kitty/Warp/WezTerm 发 OSC 9，其他终端发 BEL；tmux 内用 DCS passthrough 包装【S21】 | 实现 9/99/777 和 BEL；不能指望它们自动发给 Sotty |
 | BEL | `preferredNotifChannel=terminal_bell` 时发【S6】 | 不在名单里的终端默认就发 BEL【S21】 | BEL 作为 attention 信号（tab 角标） |
 | Hooks | 33 种事件，支持 command/http/mcp_tool/prompt/agent 类型【S1】 | 12 种事件，支持 command/mcp_tool；需要 `/hooks` 信任【S18】 | 提供 socket 和 CLI 供回调 |
 | 外部 notify 程序 | 无（用 Notification hook 代替） | `notify = [argv…]`，JSON 作为最后一个 argv 参数传入，只有 `agent-turn-complete` 一种类型【S19】 | 可作为 Codex 不装 hook 时的兜底 |
-| statusline | 命令从 stdin 读 JSON，含 `session_id`、`session_name`、`transcript_path`、cost、context 等【S8】 | `tui.status_line` 只能选内置条目【S21】 | 可选：Kelp 提供 statusline 脚本，顺带上报元数据 |
+| statusline | 命令从 stdin 读 JSON，含 `session_id`、`session_name`、`transcript_path`、cost、context 等【S8】 | `tui.status_line` 只能选内置条目【S21】 | 可选：Sotty 提供 statusline 脚本，顺带上报元数据 |
 | 会话列表 API | `claude agents --json`（官方稳定接口）【S9】 | app-server JSON-RPC 的 `thread/list`【S24】；`codex agents` 可浏览共享 daemon 上的会话 | 会话面板的数据源 |
-| IDE 协议 | `~/.claude/ide/<port>.lock` 加 ws MCP，鉴权头为 `X-Claude-Code-Ide-Authorization`【S10,S11】 | ACP（Zed 生态）/ app-server【S24,S30】 | 远期：Kelp 可扮演"IDE" |
+| IDE 协议 | `~/.claude/ide/<port>.lock` 加 ws MCP，鉴权头为 `X-Claude-Code-Ide-Authorization`【S10,S11】 | ACP（Zed 生态）/ app-server【S24,S30】 | 远期：Sotty 可扮演"IDE" |
 | 键盘 | 支持 kitty keyboard protocol 查询；Shift+Enter 依赖它【S5,S12】 | 推 kitty 增强标志；tmux 下用 modifyOtherKeys【S20】 | 必须实现 kitty keyboard protocol |
 | 同步输出 DEC 2026 | 启动时探测；`CLAUDE_CODE_FORCE_SYNC_OUTPUT=1` 可强制开启【S12,S13】 | 使用 crossterm SynchronizedUpdate【S20 检索】 | 必须实现，并应答 DECRQM |
 
@@ -53,7 +53,7 @@
 
 **事件（共 33 个）**，与终端集成相关的有：
 
-| 事件 | 触发时机 | 对 Kelp 的意义 |
+| 事件 | 触发时机 | 对 Sotty 的意义 |
 |---|---|---|
 | `SessionStart` | 会话开始或恢复；`source` 取值：`startup`/`resume`/`clear`/`compact`/`fork` | 建立 pane → session_id 映射；可返回 `sessionTitle`（等同 `/rename`） |
 | `UserPromptSubmit` | 用户提交 prompt | 进入 working |
@@ -76,15 +76,15 @@
 **Hook 进程的环境变量**【事实 S1,S13】：
 - `CLAUDE_CODE_SESSION_ID`：与 hook JSON 的 `session_id` 一致，`/clear` 后会更新。用 `--continue` 恢复时，这个值可能还是启动时的初始 ID。
 - `CLAUDECODE=1`、`CLAUDE_CODE_CHILD_SESSION=1`、`CLAUDE_PROJECT_DIR`、`CLAUDE_ENV_FILE`（仅 SessionStart/Setup/CwdChanged/FileChanged 有）、`CLAUDE_EFFORT`、`CLAUDE_CODE_BRIDGE_SESSION_ID`。
-- 【推断】hook 进程会继承 Claude 进程的环境，因此 Kelp 注入到 shell 的 `KELP_*` 变量能传到 hook。Otty 的 hook 依赖 `$PPID`（即 Claude 的 pid）定位 pane，cmux 也用环境变量，这两个做法都与此推断一致。
+- 【推断】hook 进程会继承 Claude 进程的环境，因此 Sotty 注入到 shell 的 `SOTTY_*` 变量能传到 hook。Otty 的 hook 依赖 `$PPID`（即 Claude 的 pid）定位 pane，cmux 也用环境变量，这两个做法都与此推断一致。
 
-**Hook 类型**：`command`（可设 `async: true` 不阻塞）、`http`（POST JSON）、`mcp_tool`、`prompt`、`agent`。默认超时 600s，UserPromptSubmit 为 30s。**Kelp 的 hook 应该用 `async: true`，或者在脚本里立刻后台化**，以免拖慢 Claude。
+**Hook 类型**：`command`（可设 `async: true` 不阻塞）、`http`（POST JSON）、`mcp_tool`、`prompt`、`agent`。默认超时 600s，UserPromptSubmit 为 30s。**Sotty 的 hook 应该用 `async: true`，或者在脚本里立刻后台化**，以免拖慢 Claude。
 
 **关键限制：hook 没有 controlling terminal**【事实 S1，原文："Hooks run without a controlling terminal, so writing escape sequences directly to `/dev/tty` fails."】
 - 替代办法：hook 在 JSON 输出里返回 `terminalSequence`，由 Claude 代为写到终端。
 - `terminalSequence` 白名单只有：OSC `0`/`1`/`2`、OSC `9`（含 `9;4`）、OSC `99`、OSC `777`、裸 BEL。CSI、OSC 8、OSC 52、OSC 1337 都会被拒。
 - 只在交互式会话、并且 Claude 界面在屏幕上时才写出；`-p` 模式和 SDK 下不生效。
-- 【推断】这意味着 hook **无法通过 pty 发 OSC 7501 或 Kelp 自定义 OSC**，只能走 socket。
+- 【推断】这意味着 hook **无法通过 pty 发 OSC 7501 或 Sotty 自定义 OSC**，只能走 socket。
 
 **配置来源**【事实 S1,S7】：user/project/local/managed 四级 settings 文件、`--settings <file|json>` 参数、插件（plugin 的 hooks）、skill/agent frontmatter。`--settings '{"disableAllHooks": true}'` 可以禁用全部 hook。**`--resume` 不会恢复 `--settings`**，需要重新传【S7】。
 
@@ -113,7 +113,7 @@
 
 - `-c, --continue`：继续当前目录最近的会话。
 - `-r, --resume [id|name|transcript-path]`：不带参数时打开 picker。名字解析范围是当前仓库及其 worktree；UUID 可跨项目解析。
-- `--session-id <uuid>`：**由调用方指定新会话的 UUID**。对 Kelp 很关键：Kelp 启动 agent 时可以预先生成 UUID，从而在第一时间知道 session_id，不用等 hook。
+- `--session-id <uuid>`：**由调用方指定新会话的 UUID**。对 Sotty 很关键：Sotty 启动 agent 时可以预先生成 UUID，从而在第一时间知道 session_id，不用等 hook。
 - `--fork-session`：配合 resume 使用，生成新的 ID。
 - `-n, --name <name>`：显示名，用于 prompt 框、`/resume` picker 和终端标题，可作为 resume 句柄。
 - `--bg/--background`、`claude agents [--json --all --cwd]`、`claude attach|logs|stop|rm|respawn <id|name>`：后台会话由 supervisor 托管。
@@ -139,10 +139,10 @@
 
 **本机观察（只看字段名）**【观察】：
 - `~/.claude/projects/<slug>/<uuid>.jsonl` 每行是一个 JSON 对象，顶层 `type` 取值包括：`user`、`assistant`、`system`（subtype 有 `turn_duration`、`stop_hook_summary`、`compact_boundary`、`local_command`、`informational`、`away_summary`）、`attachment`、`queue-operation`、`file-history-snapshot`、`file-history-delta`、`cost-state`、`permission-mode`、`mode`、`last-prompt`。**与命名有关的有 `custom-title`（字段 `customTitle`）、`ai-title`（`aiTitle`）、`agent-name`（`agentName`）**。消息行的公共字段有 `sessionId`、`uuid`、`parentUuid`、`timestamp`、`cwd`、`gitBranch`、`version`、`entrypoint`、`isSidechain`、`slug`、`permissionMode`。`assistant` 行带 `message.model`、`message.stop_reason`、`message.usage`。
-  - 【推断】Kelp 的会话列表要显示标题时，倒序扫描找最后一条 `custom-title` 或 `ai-title` 即可，但应优先用 `claude agents --json` 或 statusline 的 `session_name`。
+  - 【推断】Sotty 的会话列表要显示标题时，倒序扫描找最后一条 `custom-title` 或 `ai-title` 即可，但应优先用 `claude agents --json` 或 statusline 的 `session_name`。
 - `~/.claude/sessions/<pid>.json` 的字段：`pid`、`sessionId`、`cwd`、`startedAt`、`procStart`、`version`、`kind`（本机全是 `interactive`）、`entrypoint`（`cli`）、`name`、`nameSource`（`derived`/`user`）、`nameSince`、`status`（本机见到 `idle`/`busy`）、`statusUpdatedAt`、`updatedAt`、`messagingSocketPath`（位于 `/tmp/cc-socks/`）、`peerProtocol`、`peerFeatures`、`pidDomain`。
-  - 同目录有 `<pid>.<hash>.key` 文件，内含 `peerToken`，**属于凭据，Kelp 不得读取**。
-  - 【推断】这是最便宜的"pid → sessionId/name/busy 状态"映射：Kelp 拿到 pane 前台进程 pid 后直接读 `~/.claude/sessions/<pid>.json`，不装 hook 也能识别会话和名字。但它未文档化，只能作为 fallback，并且要做版本容错。
+  - 同目录有 `<pid>.<hash>.key` 文件，内含 `peerToken`，**属于凭据，Sotty 不得读取**。
+  - 【推断】这是最便宜的"pid → sessionId/name/busy 状态"映射：Sotty 拿到 pane 前台进程 pid 后直接读 `~/.claude/sessions/<pid>.json`，不装 hook 也能识别会话和名字。但它未文档化，只能作为 fallback，并且要做版本容错。
 - `~/.claude/session-env/<uuid>/`：官方描述为 "Per-session environment metadata"，本机多数为空目录。
 - `claude agents --json` 实测返回字段：`cwd`、`id`、`kind`、`name`、`pid`、`sessionId`、`startedAt`、`state`、`status`，与文档一致【S9】。
   - 文档定义：`state` 取值 `working`/`blocked`/`done`/`failed`/`stopped`（后台会话）；`status` 取值 `busy`/`waiting`/`idle`（进程存活时）；`waitingFor` 取值 `permission prompt`/`input needed`/`sandbox request`/`worker request`/`dialog open`。
@@ -155,7 +155,7 @@
 - 字段有：`session_id`、`session_name`、`prompt_id`、`transcript_path`、`cwd`、`model{id,display_name}`、`workspace{current_dir,project_dir,added_dirs,git_worktree,repo}`、`version`、`cost{…}`、`context_window{…used_percentage…}`、`prompt_cache`、`effort`、`thinking`、`rate_limits`、`fast_mode`、`output_style`。
 - 更新是事件驱动的，带 300ms 防抖；新一次触发会取消正在执行的脚本；`refreshInterval` 最小 1s。
 - 输出支持 ANSI 和 OSC 8。
-- 【推断】Kelp 可以提供 `kelp statusline` 包装器：一边输出用户原来的 statusline，一边把 `session_name`、context 百分比、cost 推送到 Kelp socket。这是 hook 之外获取"上下文占用"和"会话名"的低成本途径。但 statusline 只能有一个，需要支持链式调用用户已有的脚本。本机用户就已经配置了自己的 statusline 脚本【观察】。
+- 【推断】Sotty 可以提供 `sotty statusline` 包装器：一边输出用户原来的 statusline，一边把 `session_name`、context 百分比、cost 推送到 Sotty socket。这是 hook 之外获取"上下文占用"和"会话名"的低成本途径。但 statusline 只能有一个，需要支持链式调用用户已有的脚本。本机用户就已经配置了自己的 statusline 脚本【观察】。
 
 ### 2.6 IDE 集成协议【事实 S10,S11】
 
@@ -163,15 +163,15 @@
 - CLI 通过它在 IDE 中打开 diff、读取当前选区或活动文件、调用 `mcp__ide__getDiagnostics`。
 - 在 IDE 内置终端里跑 `claude` 会自动连接；外部终端用 `/ide` 或 `--ide` 连接。
 - 本次调研没有拿到锁文件的字段 schema。社区资料显示有 `pid`、`workspaceFolders`、`ideName`、`transport`、`authToken`，但**未核实**。
-- 【推断】Kelp 远期可以"冒充 IDE"：写锁文件、实现 ws MCP，从而获得"在 Kelp 内打开 diff"和"把 Kelp 选区发给 Claude"的能力。这属于私有协议，变更风险高，**不应进入内核 MVP**。
+- 【推断】Sotty 远期可以"冒充 IDE"：写锁文件、实现 ws MCP，从而获得"在 Sotty 内打开 diff"和"把 Sotty 选区发给 Claude"的能力。这属于私有协议，变更风险高，**不应进入内核 MVP**。
 
 ### 2.7 已知问题和对终端的隐性要求（摘自 changelog）【事实 S12】
 
-- 曾凭终端名错误假设 GNOME Terminal/Konsole 支持同步输出。教训：**Kelp 必须正确应答能力探测（DECRQM 2026、kitty keyboard query），不要让 CLI 去猜**。
-- 在 Kitty 等把 OSC 9 当通知的终端，退出时出现过 "4;0;" 的 stray 通知。说明 OSC 9 和 OSC 9;4 的解析冲突真实存在：**Kelp 解析 OSC 9 时必须先识别 `9;4;` 前缀**（ConEmu 风格），其余才当通知（iTerm2 风格）。
+- 曾凭终端名错误假设 GNOME Terminal/Konsole 支持同步输出。教训：**Sotty 必须正确应答能力探测（DECRQM 2026、kitty keyboard query），不要让 CLI 去猜**。
+- 在 Kitty 等把 OSC 9 当通知的终端，退出时出现过 "4;0;" 的 stray 通知。说明 OSC 9 和 OSC 9;4 的解析冲突真实存在：**Sotty 解析 OSC 9 时必须先识别 `9;4;` 前缀**（ConEmu 风格），其余才当通知（iTerm2 风格）。
 - OSC 9;4 曾在两次工具调用之间闪烁消失（已修复）。终端侧最好也做去抖。
-- kitty keyboard 退出后没有恢复，导致 Ctrl+C 失效（已修复）。**Kelp 在子进程退出或收到 OSC 133;D 时应重置键盘模式栈**（Codex 源码中也有同样的防御【S20】）。
-- 粘贴时混入 focus 事件或鼠标报告会导致解析错误。Kelp 不要在 bracketed paste 内注入 focus 事件。
+- kitty keyboard 退出后没有恢复，导致 Ctrl+C 失效（已修复）。**Sotty 在子进程退出或收到 OSC 133;D 时应重置键盘模式栈**（Codex 源码中也有同样的防御【S20】）。
+- 粘贴时混入 focus 事件或鼠标报告会导致解析错误。Sotty 不要在 bracketed paste 内注入 focus 事件。
 
 ---
 
@@ -192,7 +192,7 @@
   - `turn_context.payload` 带 `cwd`、`model`、`approval_policy`、`sandbox_policy`、`effort` 等。
 - `session_index.jsonl` 每行字段为 `id`、`thread_name`、`updated_at`。
 - 其他文件：`~/.codex/ipc/ipc.sock`、`~/.codex/app-server-control/app-server-control.sock`、`~/.codex/app-server-daemon/`（daemon.pid、日志等）、`logs_2.sqlite`、`state`/`goals`/`memories`/`queue` 等 `*_1.sqlite`、`hooks.json`、`config.toml`。
-- `auth.json` 是凭据，Kelp 不得读取。
+- `auth.json` 是凭据，Sotty 不得读取。
 - 【推断】Codex 没有找到类似 Claude `sessions/<pid>.json` 的"pid → thread"注册表。不装 hook 时，可以用 `lsof -p <codex_pid>` 找它打开的 rollout 文件来反查 thread id（待验证）。源码检索还显示，Codex 会给 shell 工具子进程设置 `CODEX_THREAD_ID` 环境变量（`core/src/exec_env.rs` 命中）【检索命中，细节未读】。
 
 ### 3.2 恢复与会话管理【事实 本机 `codex --help`】
@@ -213,14 +213,14 @@
   - 通知类型（`chatwidget/notifications.rs`）：`agent-turn-complete`、`approval-requested`（覆盖 exec 审批、edit 审批、MCP elicitation）、`plan-mode-prompt`、`async-question`。
 - **外部 `notify` 程序**（legacy，源码标注 TODO remove）：`notify = ["prog", "arg"…]`。JSON 作为**最后一个 argv 参数**传入；stdin/stdout/stderr 都是 null；fire-and-forget。
   - 只有一种类型：`{"type":"agent-turn-complete","thread-id","turn-id","cwd","client"?,"input-messages":[…],"last-assistant-message"}`（kebab-case）。
-  - 本机 `notify` 已被 Codex Computer Use 占用【观察】。**`notify` 只有一个槽位**，Kelp 若使用必须做链式转发。
+  - 本机 `notify` 已被 Codex Computer Use 占用【观察】。**`notify` 只有一个槽位**，Sotty 若使用必须做链式转发。
 
 ### 3.4 Hooks【事实 S18】
 
 - 事件：`SessionStart`（source 取值：startup/resume/clear/compact/fork）、`SubagentStart`、`UserPromptSubmit`、`PreToolUse`、`PermissionRequest`、`PostToolUse`、`PreCompact`、`PostCompact`、`SubagentStop`、`Stop`、**`Interrupt`**（用户中断，Claude 没有对应事件）、`SessionEnd`（reason 目前总是 `other`）。
 - 公共字段：`session_id`、`transcript_path`、`cwd`、`hook_event_name`、`model`；轮次相关事件还带 `turn_id`；多数事件带 `permission_mode`。
 - 配置位置：`~/.codex/hooks.json` 或 `config.toml` 的 `[hooks]`，以及项目 `.codex/`、插件、managed `requirements.toml`。`features.hooks` 现在默认开启（`codex features list` 显示 `hooks stable true`）。
-- **信任机制**：非 managed 的 hook 必须由用户在 TUI 内通过 `/hooks` 审核并信任，信任绑定到 hook 的 hash，**hook 内容一改就需要重新信任**。这对 Kelp 的安装流程影响很大：hook 命令应保持稳定不变，把可变逻辑放在被调用的 `kelp` 二进制里。
+- **信任机制**：非 managed 的 hook 必须由用户在 TUI 内通过 `/hooks` 审核并信任，信任绑定到 hook 的 hash，**hook 内容一改就需要重新信任**。这对 Sotty 的安装流程影响很大：hook 命令应保持稳定不变，把可变逻辑放在被调用的 `sotty` 二进制里。
 - hook 类型：`command`、`mcp_tool`；`async: true` 可用，每个会话最多 8 个并发；`SessionEnd`/`Interrupt` 默认超时 1s，最长 3s。
 - 本机 `~/.codex/hooks.json` 结构为 `{hooks: {PermissionRequest|SessionStart|Stop|UserPromptSubmit: [{_otty: bool, hooks:[{type, command}]}]}}`，这是 Otty 写入的，带有自定义标记字段 `_otty`【观察】。
 
@@ -235,7 +235,7 @@
 - **键盘**（`tui/keyboard_modes.rs`）：kitty 增强标志 `DISAMBIGUATE_ESCAPE_CODES | REPORT_ALTERNATE_KEYS`，非 iTerm2/Ghostty 时再加 `REPORT_EVENT_TYPES`；tmux 下根据 `extended-keys-format` 决定是否用 modifyOtherKeys；退出时强制重置键盘报告；有禁用用的环境变量。
 - **终端识别**（`terminal-detection/src/lib.rs`）：优先 `TERM_PROGRAM`（加 `TERM_PROGRAM_VERSION`），其次 `WEZTERM_VERSION`、`ITERM_SESSION_ID`、`GNOME_TERMINAL_SCREEN`、`TERM` 等。已知终端枚举：AppleTerminal、Ghostty、Iterm2、WarpTerminal、VsCode、WezTerm、Kitty、Alacritty、Konsole、GnomeTerminal、Vte、WindowsTerminal、Dumb、Unknown。
 - 其他：使用 SynchronizedUpdate、bracketed paste、focus change（`tui.rs` 检索命中）；`tui.alternate_screen` 取值 `auto|always|never`，auto 在 Zellij 下不进 alt screen；`tui.raw_output_mode`。
-- 【观察】本机 0.162.0 的二进制里检索不到 `7501;state` 字符串，推断 OSC 7501 还在 main 或更新版本中。**Kelp 不能假设所有用户的 Codex 都发 OSC 7501**，hook 仍是必要的兜底。
+- 【观察】本机 0.162.0 的二进制里检索不到 `7501;state` 字符串，推断 OSC 7501 还在 main 或更新版本中。**Sotty 不能假设所有用户的 Codex 都发 OSC 7501**，hook 仍是必要的兜底。
 
 ### 3.6 app-server（深度集成的远期选项）【事实 S24, 本机 help】
 
@@ -245,7 +245,7 @@
 - 服务端发给客户端的审批请求：`item/permissions/requestApproval`、`mcpServer/elicitation/request`。
 - 有共享的本地 daemon（`codex agents`、`codex remote-control`、`~/.codex/app-server-control/*.sock`）。
 - 文档**没有确认**第三方客户端能否旁观 TUI 正在跑的会话。
-- 【推断】Kelp 远期可以做"Codex 原生面板"：直接当 app-server 客户端，自己渲染。或者用 `codex --remote unix://…` 让 TUI 和 Kelp 共用同一个 daemon，从而订阅事件。这条路比 hook 信息更全（有审批请求和 item 流），但属于 experimental 协议。
+- 【推断】Sotty 远期可以做"Codex 原生面板"：直接当 app-server 客户端，自己渲染。或者用 `codex --remote unix://…` 让 TUI 和 Sotty 共用同一个 daemon，从而订阅事件。这条路比 hook 信息更全（有审批请求和 item 流），但属于 experimental 协议。
 
 ---
 
@@ -266,7 +266,7 @@
 **从这些工具得到的经验**：
 1. **屏幕解析很脆弱**：Herdr 3 个月内为 Claude 改了 10 次规则【S4】；Claude Squad 依赖一句 UI 文案。只能作为最后的兜底。
 2. **只靠 hooks 不完整**：Herdr 指出 Claude hooks 会漏掉"权限被批准"、Esc 中断等转换【S29】。Claude 没有 Interrupt 事件，Codex 有。OSC 7501 规范要求程序在中断时报告 `idle`，正好补上这个缺口。
-3. **Otty 记录的坑都很有用**，Kelp 应该直接吸收：
+3. **Otty 记录的坑都很有用**，Sotty 应该直接吸收：
    - Stop 事件触发时 `background_tasks` 里可能还有运行中的 subagent，这时不能判为 done，否则每个 subagent 都会触发一次假的"完成"通知。
    - 子 agent 调用 `claude -p` 时，它的 hook 会在同一个 pane 的进程树里触发，需要用 agent-pid 区分，避免短命的 session_id 覆盖真正的那个。
    - Grok 等其他 CLI 会读取 `~/.claude/settings.json` 并执行其中的 hook，需要识别并排除（Otty 用 `GROK_HOOK_NAME` 判断）。
@@ -282,11 +282,11 @@
 - `~/.claude/settings.json` 的顶层键：`env`、`model`、`hooks`、`statusLine`、`enabledPlugins`、`extraKnownMarketplaces`、`modelSettings`、`pluginConfigs`、`theme`、`autoCompactEnabled`、`remoteControlAtStartup`、`inputNeededNotifEnabled`、`agentPushNotifEnabled` 等。
   - `hooks` 的结构是 `{<Event>: [{matcher?, hooks: [{type:"command", command}]}]}`。本机为 PermissionRequest、PreToolUse、PostToolUse、SessionStart、Stop、StopFailure、UserPromptSubmit 配置了 hook，**全部是 Otty 写入的**（每个事件有 claude 和 grok 两条）。
 - `~/.codex/`：`sessions/YYYY/MM/DD/rollout-*.jsonl`、`archived_sessions/`、`session_index.jsonl`、`config.toml`（含 `notify`、`[features] hooks=true`、`[tui] status_line=[…]`、`[hooks.state]`、`[projects.*]`、`[mcp_servers.*]` 等）、`hooks.json`、多个 `*.sqlite`、`ipc/ipc.sock`、`app-server-control/`、`app-server-daemon/`、`auth.json`（凭据，未读）。
-- 用户给 `claude` 和 `codex` 都配置了 shell alias，带权限绕过参数。【推断】**Kelp 不能假设命令行是裸的 `claude`**。识别 agent 应该看进程的 exe 路径，Claude 是 `~/.local/share/claude/versions/<ver>`，Codex 是 node wrapper 加 vendor 下的原生 `codex` 二进制。不能只看用户输入的命令字符串。
+- 用户给 `claude` 和 `codex` 都配置了 shell alias，带权限绕过参数。【推断】**Sotty 不能假设命令行是裸的 `claude`**。识别 agent 应该看进程的 exe 路径，Claude 是 `~/.local/share/claude/versions/<ver>`，Codex 是 node wrapper 加 vendor 下的原生 `codex` 二进制。不能只看用户输入的命令字符串。
 
 ---
 
-## 6. 对 Kelp 终端内核的设计要求清单
+## 6. 对 Sotty 终端内核的设计要求清单
 
 ### 6.1 VT 解析：必须支持的 OSC 和 DCS
 
@@ -299,7 +299,7 @@
 | OSC 777;notify;title;body | 通知 | P0 | S1,S25 |
 | OSC 99（kitty 通知） | 至少实现基础字段 `i`、`d`、`p`、`e`，以及分片 | P1 | S1,S25 |
 | BEL | 作为 attention 信号：tab 角标或可选声音，需要节流 | P0 | S6,S21 |
-| OSC 21337 | 解析 `status`/`indicator`/`detail` 作为状态补充；Codex 只在 iTerm2 下发，但 Kelp 若将来被识别为 iTerm2 兼容终端就会收到 | P2 | S20,S27 |
+| OSC 21337 | 解析 `status`/`indicator`/`detail` 作为状态补充；Codex 只在 iTerm2 下发，但 Sotty 若将来被识别为 iTerm2 兼容终端就会收到 | P2 | S20,S27 |
 | OSC 133 A/B/C/D（FinalTerm） | **必须**：命令边界、退出码，同时是 OSC 7501 生命周期的触发器 | P0 | S2 |
 | OSC 7（cwd） | 必须：pane cwd、会话恢复、匹配 hook 的 cwd | P0 | — |
 | OSC 8 超链接 | 必须 | P0 | S8,S12 |
@@ -312,7 +312,7 @@
 - **DEC 2026 同步输出**：BSU/ESU（`CSI ? 2026 h/l`），并通过 DECRQM `CSI ? 2026 $ p` 正确应答，返回 `CSI ? 2026 ; 1|2 $ y`。【S12,S13】
 - **kitty keyboard protocol**：`CSI ? u` 查询、`CSI > flags u` push、`CSI < u` pop、`CSI = flags ; mode u`。至少支持 flags 1（disambiguate）、2（event types）、4（alternate keys）。push/pop 栈要随主屏和 alt screen 切换分别维护；**进程退出或 OSC 133;D 时兜底重置**。另外支持 xterm modifyOtherKeys（`CSI > 4 ; 2 m`），以兼容 tmux 路径。【S5,S12,S20】
 - **bracketed paste**（2004）、**focus reporting**（1004）、**SGR mouse**（1006，以及 1000/1002/1003）、**alt screen**（1049）、DECSCUSR 光标形状。
-- **DA1/DA2/XTVERSION**（`CSI > q`）：应答时报告 Kelp 的名字和版本。【推断】未来 CLI 可能改用 XTVERSION 识别终端（对 SSH 场景更友好）。
+- **DA1/DA2/XTVERSION**（`CSI > q`）：应答时报告 Sotty 的名字和版本。【推断】未来 CLI 可能改用 XTVERSION 识别终端（对 SSH 场景更友好）。
 - **kitty graphics protocol**（含 Unicode placeholder）：P2，Claude 的 mods 图片会用到【S13】。
 - Unicode 宽度：Braille spinner（U+2800 段）、`✳`、emoji 的宽度计算要与 CLI 一致，否则 TUI 画面会错位。
 
@@ -320,18 +320,18 @@
 
 - 【事实】两个 CLI 的通知、进度条、OSC 21337、键盘标志等都按 `TERM_PROGRAM` 白名单开关【S6,S20,S21】。
 - 【推断，需要决策】有三个选项：
-  1. 设 `TERM_PROGRAM=Kelp`（诚实），只依赖 OSC 7501 和 hooks。缺点是拿不到 Claude 的 OSC 9;4 和 OSC 777 通知。
+  1. 设 `TERM_PROGRAM=Sotty`（诚实），只依赖 OSC 7501 和 hooks。缺点是拿不到 Claude 的 OSC 9;4 和 OSC 777 通知。
   2. 伪装成 `ghostty`。能拿到全部信号，但会继承 Ghostty 的特定 workaround（比如 Codex 对 Ghostty 不开 REPORT_EVENT_TYPES），而且有伦理和兼容风险。
-  3. **推荐**：默认选项 1，同时设置 `TERM=xterm-256color`（或自带 terminfo 的 `xterm-kelp`）和 `COLORTERM=truecolor`。另外提供"兼容身份"实验开关（按 profile 生效）。中期向 Anthropic 和 OpenAI 提交，把 Kelp 加入白名单。
-- 由于 Claude 对 OSC 7501 先探测后发送，只要 Kelp 正确应答 `OSC 7501;?`，**即使身份是未知终端也能拿到状态**。这是选项 1 可行的关键依据。
+  3. **推荐**：默认选项 1，同时设置 `TERM=xterm-256color`（或自带 terminfo 的 `xterm-sotty`）和 `COLORTERM=truecolor`。另外提供"兼容身份"实验开关（按 profile 生效）。中期向 Anthropic 和 OpenAI 提交，把 Sotty 加入白名单。
+- 由于 Claude 对 OSC 7501 先探测后发送，只要 Sotty 正确应答 `OSC 7501;?`，**即使身份是未知终端也能拿到状态**。这是选项 1 可行的关键依据。
 
-### 6.4 Shell integration（Kelp 自带，zsh/bash/fish）
+### 6.4 Shell integration（Sotty 自带，zsh/bash/fish）
 
 - 发 OSC 133 A/B/C/D（D 带退出码）和 OSC 7。
-- **在 preexec 阶段上报完整命令行**。可用 kitty 风格的 `OSC 133;C;cmdline_url=…`，或 Kelp 私有序列，内容 base64 编码。这样 Kelp 能知道用户是不是运行了 `claude --resume X` 或 `codex resume Y`。注意 alias 展开的问题：zsh 的 preexec 第 3 个参数是展开后的命令。
-- 向每个 pane 注入环境变量：`KELP_PANE_ID`（稳定 UUID，跨重启保持）、`KELP_SOCKET`（socket 路径）、`KELP_TOKEN`（每个 pane 的随机 token，用于鉴权和防伪造）、`TERM_PROGRAM=Kelp`、`TERM_PROGRAM_VERSION`。
-  - 【推断】hook 继承 agent 进程的环境，因此在 hook 里就能直接拿到 `KELP_PANE_ID`。这比 Otty 沿 pid 祖先链匹配更直接，但 pid 匹配仍要保留作兜底，比如 agent 由 tmux 或 nohup 启动、或者环境被清理时。
-- 可选：`kelp` 函数或 alias 包装器 `kelp run claude …`。由 Kelp 启动时可以加 `--session-id <预生成 UUID>` 和 `-n <name>`，从源头确定身份【S15】。
+- **在 preexec 阶段上报完整命令行**。可用 kitty 风格的 `OSC 133;C;cmdline_url=…`，或 Sotty 私有序列，内容 base64 编码。这样 Sotty 能知道用户是不是运行了 `claude --resume X` 或 `codex resume Y`。注意 alias 展开的问题：zsh 的 preexec 第 3 个参数是展开后的命令。
+- 向每个 pane 注入环境变量：`SOTTY_PANE_ID`（稳定 UUID，跨重启保持）、`SOTTY_SOCKET`（socket 路径）、`SOTTY_TOKEN`（每个 pane 的随机 token，用于鉴权和防伪造）、`TERM_PROGRAM=Sotty`、`TERM_PROGRAM_VERSION`。
+  - 【推断】hook 继承 agent 进程的环境，因此在 hook 里就能直接拿到 `SOTTY_PANE_ID`。这比 Otty 沿 pid 祖先链匹配更直接，但 pid 匹配仍要保留作兜底，比如 agent 由 tmux 或 nohup 启动、或者环境被清理时。
+- 可选：`sotty` 函数或 alias 包装器 `sotty run claude …`。由 Sotty 启动时可以加 `--session-id <预生成 UUID>` 和 `-n <name>`，从源头确定身份【S15】。
 
 ### 6.5 进程识别（内核层，不需要任何安装）
 
@@ -344,28 +344,28 @@
 - 可周期性调用 `claude agents --json` 来交叉校验和获取 `waitingFor`。这是官方稳定接口，但每次要启动一个进程，开销较大。建议只在会话面板打开时，或每 5–10s 调用一次。
 - 读取 argv 中的 `--dangerously-skip-permissions`、`--permission-mode` 等，标记风险模式（参考 Otty）。
 
-### 6.6 本地控制接口（Unix socket 加 `kelp` CLI）
+### 6.6 本地控制接口（Unix socket 加 `sotty` CLI）
 
 **Socket**
-- macOS 路径：`~/Library/Application Support/Kelp/kelp.sock`；Linux：`$XDG_RUNTIME_DIR/kelp/kelp.sock`。
+- macOS 路径：`~/Library/Application Support/Sotty/sotty.sock`；Linux：`$XDG_RUNTIME_DIR/sotty/sotty.sock`。
 - 权限 0600，所在目录 0700。另外校验每个 pane 的 token（参考 Claude IDE 锁文件的 0600 + token 模式【S10】）。
 - 协议：NDJSON 上的 JSON-RPC 2.0，带版本号字段。
 
-**`kelp` CLI**：一个小而快的原生二进制，启动时间应小于 5ms。hook 每个事件都会调用它，必须非阻塞、失败时静默。
+**`sotty` CLI**：一个小而快的原生二进制，启动时间应小于 5ms。hook 每个事件都会调用它，必须非阻塞、失败时静默。
 
 ```
-kelp agent event --agent claude|codex --event <hook_event_name> [--stdin-json]   # 直接把 hook 的 stdin JSON 转发给 Kelp，由 Kelp 解析（hook 脚本保持极薄，便于 Codex 的 hash 信任）
-kelp agent report --state idle|working|blocked|done|error [--kind permission|question|auth] [--session-id …] [--agent-pid …] [--msg …]
-kelp notify --title … --body … [--pane …]
-kelp pane set-title|set-badge|set-progress …
-kelp session list --json          # 列出 Kelp 视角下所有 pane 的 agent 会话（供脚本和其他工具使用）
-kelp session rename <pane|session> <name>
-kelp statusline -- <用户原有 statusline 命令>    # 包装器：转发 stdin JSON 给 Kelp 后执行原命令
-kelp codex-notify -- <原 notify argv>            # Codex notify 的链式转发器
+sotty agent event --agent claude|codex --event <hook_event_name> [--stdin-json]   # 直接把 hook 的 stdin JSON 转发给 Sotty，由 Sotty 解析（hook 脚本保持极薄，便于 Codex 的 hash 信任）
+sotty agent report --state idle|working|blocked|done|error [--kind permission|question|auth] [--session-id …] [--agent-pid …] [--msg …]
+sotty notify --title … --body … [--pane …]
+sotty pane set-title|set-badge|set-progress …
+sotty session list --json          # 列出 Sotty 视角下所有 pane 的 agent 会话（供脚本和其他工具使用）
+sotty session rename <pane|session> <name>
+sotty statusline -- <用户原有 statusline 命令>    # 包装器：转发 stdin JSON 给 Sotty 后执行原命令
+sotty codex-notify -- <原 notify argv>            # Codex notify 的链式转发器
 ```
 
-- 关键设计：**hook 脚本只做转发，把原始 JSON 交给 Kelp 解析**。好处有三点：Codex 的 hash 信任不会因 Kelp 升级而失效；字段变化只需改 Kelp 本体；一个入口覆盖所有事件。
-- 反向通道（Kelp 到 agent）：目前没有官方 API。【推断】可行手段有三种：
+- 关键设计：**hook 脚本只做转发，把原始 JSON 交给 Sotty 解析**。好处有三点：Codex 的 hash 信任不会因 Sotty 升级而失效；字段变化只需改 Sotty 本体；一个入口覆盖所有事件。
+- 反向通道（Sotty 到 agent）：目前没有官方 API。【推断】可行手段有三种：
   - 向 pty 写入按键，比如 `/rename x\r`。脆弱，需要用户确认。
   - Claude 的 `claude --resume <id> "prompt"` 只对后台会话发送 prompt【S7】。
   - Codex 的 `codex queue` 或 app-server `turn/start`。
@@ -376,23 +376,23 @@ kelp codex-notify -- <原 notify argv>            # Codex notify 的链式转发
 - **Claude Code**，三种方式：
   - 首选：打包成 **Claude Code 插件**（plugin 自带 hooks，可用 `CLAUDE_PLUGIN_ROOT`，Warp 也是用插件做 Claude 通知的【S26】），可以一键安装和卸载。
   - 次选：合并到 `~/.claude/settings.json`，每条带可识别的标记，便于幂等更新和卸载。本机 Otty 的做法是在 command 中带 app 路径；它在 Codex 的 hooks.json 里用了自定义字段 `_otty`，Claude 的 settings.json 中是否能加自定义字段需要验证。
-  - 第三种：Kelp 启动时用 `--settings <kelp-hooks.json>` 临时注入。不改用户文件，但 resume 时也必须再传一次【S7】。
+  - 第三种：Sotty 启动时用 `--settings <sotty-hooks.json>` 临时注入。不改用户文件，但 resume 时也必须再传一次【S7】。
 - 订阅的事件：SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、PostToolUseFailure、PermissionRequest、Notification、Stop、StopFailure、SubagentStart、SubagentStop、PreCompact、PostCompact、CwdChanged、SessionEnd，全部设为 `async: true`。
-- **Codex**：写入 `~/.codex/hooks.json`。事件包括 SessionStart、UserPromptSubmit、PreToolUse、PermissionRequest、PostToolUse、Stop、Interrupt、SubagentStart、SubagentStop、SessionEnd。确保 `[features] hooks = true`。**引导用户在 Codex 里运行 `/hooks` 完成信任**。兜底方案是在 `notify` 上链式挂 `kelp codex-notify`。
+- **Codex**：写入 `~/.codex/hooks.json`。事件包括 SessionStart、UserPromptSubmit、PreToolUse、PermissionRequest、PostToolUse、Stop、Interrupt、SubagentStart、SubagentStop、SessionEnd。确保 `[features] hooks = true`。**引导用户在 Codex 里运行 `/hooks` 完成信任**。兜底方案是在 `notify` 上链式挂 `sotty codex-notify`。
 - 安装器必须展示 diff，并支持一键卸载，不能破坏用户已有的 hook（本机同时存在 Otty 的 hook）。
 
 ### 6.8 状态机与多源融合
 
 每个 pane 有一个 `AgentState`，信号源按可信度从高到低排列：
 
-1. hook 事件（Kelp socket，带 session_id 和 agent pid）
+1. hook 事件（Sotty socket，带 session_id 和 agent pid）
 2. OSC 7501（带 app，Claude 还可能带 msg 和 id 子树）
 3. `claude agents --json`，以及 `~/.claude/sessions/<pid>.json` 的 status 字段
 4. OSC 9;4 进度、OSC 21337
 5. OSC 0/2 标题中的 spinner 或 `✳`（启发式）
 6. 屏幕或输出活跃度（最后兜底，默认关闭）
 
-| 事件 / 信号 | → Kelp 状态 |
+| 事件 / 信号 | → Sotty 状态 |
 |---|---|
 | SessionStart / OSC 7501 idle | `idle`（就绪） |
 | UserPromptSubmit / PreToolUse / OSC 7501 working / 9;4 st=1或3 | `working`（思考或工具执行中，可附 tool_name） |
@@ -406,7 +406,7 @@ kelp codex-notify -- <原 notify argv>            # Codex notify 的链式转发
 | SessionEnd / agent 进程退出 / OSC 133;A | 解除绑定；按规范丢弃 working 和 blocked，保留 done 和 error |
 
 - 冲突处理：同一个 pane 内以"最近且可信度最高"的信号为准。hook 有 session_id 时，用它校验 OSC 来源，排除嵌套的 `claude -p`（用 agent-pid 判断）。
-- 通知去重：同一次"完成"可能同时收到 Stop hook、OSC 7501 done、OSC 9/777 和 BEL。按 `(pane, turn)` 在约 2s 窗口内合并。**只在 pane 不可见或窗口失焦时提醒**，这与两个 CLI 的 `unfocused` 语义一致，前提是 Kelp 正确上报 focus 事件。
+- 通知去重：同一次"完成"可能同时收到 Stop hook、OSC 7501 done、OSC 9/777 和 BEL。按 `(pane, turn)` 在约 2s 窗口内合并。**只在 pane 不可见或窗口失焦时提醒**，这与两个 CLI 的 `unfocused` 语义一致，前提是 Sotty 正确上报 focus 事件。
 
 ### 6.9 会话元数据模型草案
 
@@ -414,8 +414,8 @@ kelp codex-notify -- <原 notify argv>            # Codex notify 的链式转发
 /// 一个 pane 当前（或最近）绑定的 agent 会话
 struct AgentSession {
     // 身份
-    kelp_session_id: Uuid,          // Kelp 内部稳定 ID
-    pane_id: Uuid,                  // KELP_PANE_ID，跨重启保持
+    sotty_session_id: Uuid,          // Sotty 内部稳定 ID
+    pane_id: Uuid,                  // SOTTY_PANE_ID，跨重启保持
     agent: AgentKind,               // Claude | Codex | Other(app 字符串，来自 OSC 7501 的 app)
     agent_version: Option<String>,  // 来自 exe 路径、hook 或 statusline
     native_session_id: Option<String>, // Claude: session UUID；Codex: thread UUID
@@ -427,8 +427,8 @@ struct AgentSession {
     git_branch: Option<String>,
 
     // 命名
-    name: Option<String>,           // 用户在 Kelp 中设定的名字（若同步成功，与 agent 的 custom title 一致）
-    name_source: NameSource,        // KelpUser | AgentUser(/rename,-n) | AgentGenerated(ai-title) | Derived(my-app-3f)
+    name: Option<String>,           // 用户在 Sotty 中设定的名字（若同步成功，与 agent 的 custom title 一致）
+    name_source: NameSource,        // SottyUser | AgentUser(/rename,-n) | AgentGenerated(ai-title) | Derived(my-app-3f)
     agent_display_name: Option<String>,
 
     // 状态
@@ -450,28 +450,28 @@ struct AgentSession {
 }
 ```
 
-- **持久化**：Kelp 自己的会话库存放在 `~/Library/Application Support/Kelp/sessions.sqlite`，保存 pane 布局与 `AgentSession` 的绑定。**不复制转录内容**，只存指针（`native_session_id`、`transcript_path`）。
+- **持久化**：Sotty 自己的会话库存放在 `~/Library/Application Support/Sotty/sessions.sqlite`，保存 pane 布局与 `AgentSession` 的绑定。**不复制转录内容**，只存指针（`native_session_id`、`transcript_path`）。
 - **跨重启恢复**：
   1. 恢复窗口和 tab 布局，cwd 用 OSC 7 记录的值。
   2. 对上次绑定了 agent 会话的 pane，显示"恢复 <name>"按钮，或自动执行 `claude --resume <uuid>` / `codex resume <uuid>`。
   3. resume 时，要把原来启动时用到的 `--settings`、`--add-dir` 等参数一并带上。官方说明这些参数不会自动恢复【S7】。
 - **命名同步**：
-  - Kelp 启动 agent 时：Claude 传 `-n`；Codex 可以在首个 SessionStart 后提示用户执行 `/rename`，或者在用户确认后由 Kelp 代为输入。
+  - Sotty 启动 agent 时：Claude 传 `-n`；Codex 可以在首个 SessionStart 后提示用户执行 `/rename`，或者在用户确认后由 Sotty 代为输入。
   - 用户在 agent 内改名时：Claude 的变化可以从 statusline 的 `session_name`、`sessions/<pid>.json` 的 `name`、jsonl 中的 `custom-title` 获知；Codex 的从 `session_index.jsonl` 获知（可 watch 文件尾部）。
-  - Claude 的 SessionStart hook 可以返回 `sessionTitle`，从而**把 Kelp 中预设的名字写进 Claude**【S1】。这是目前唯一官方支持的"外部给 Claude 会话命名"途径，但只在 startup、resume、fork 时生效。
+  - Claude 的 SessionStart hook 可以返回 `sessionTitle`，从而**把 Sotty 中预设的名字写进 Claude**【S1】。这是目前唯一官方支持的"外部给 Claude 会话命名"途径，但只在 startup、resume、fork 时生效。
 
 ### 6.10 tmux、SSH 和远程
 
 - 【事实】在 tmux 内，Claude 判断 OSC 7501 支持时检测的是 tmux 本身，`allow-passthrough` 对此无效【S3】；OSC 9 和 9;4 则需要 passthrough【S5】。
-- 【推断】Kelp 若想在 tmux 内也拿到状态，要么等 tmux 支持 OSC 7501，要么依赖 hooks（socket 只在本机可达）。
-- SSH 场景下 socket 无法到达。OSC 7501 是唯一能跨 SSH 传递状态的通道，这正是它的设计目标【S4】。远程 hook 的问题可以留到后期，例如通过 OSC 7501 子记录，或提供一个经 pty 回传的 Kelp 私有 OSC。注意 Claude 的 `terminalSequence` 白名单不允许 hook 发自定义 OSC【S1】。
+- 【推断】Sotty 若想在 tmux 内也拿到状态，要么等 tmux 支持 OSC 7501，要么依赖 hooks（socket 只在本机可达）。
+- SSH 场景下 socket 无法到达。OSC 7501 是唯一能跨 SSH 传递状态的通道，这正是它的设计目标【S4】。远程 hook 的问题可以留到后期，例如通过 OSC 7501 子记录，或提供一个经 pty 回传的 Sotty 私有 OSC。注意 Claude 的 `terminalSequence` 白名单不允许 hook 发自定义 OSC【S1】。
 
 ### 6.11 架构影响小结（给内核设计的直接输入）
 
-1. `kelp-term`（VT 解析层）：在 OSC 分发表里加入 7501、9（含 9;4）、99、777、21337、133、7、8、52、10/11，以及 BEL 事件。能力查询的应答（DECRQM、kitty keyboard、DA、XTVERSION、OSC 7501;?、颜色查询）要放在独立模块，并有单元测试。kitty keyboard 栈要和屏幕状态绑定。
+1. `sotty-term`（VT 解析层）：在 OSC 分发表里加入 7501、9（含 9;4）、99、777、21337、133、7、8、52、10/11，以及 BEL 事件。能力查询的应答（DECRQM、kitty keyboard、DA、XTVERSION、OSC 7501;?、颜色查询）要放在独立模块，并有单元测试。kitty keyboard 栈要和屏幕状态绑定。
 2. **新增"程序状态存储"子系统**：每个 terminal 一份 OSC 7501 记录树。它与 hook 事件、进程识别结果合并成每个 pane 的 `AgentState`，通过事件总线发给 UI（tab 角标、侧栏、通知中心）。
-3. **新增 `kelp-ipc` crate**：Unix socket 服务端加 `kelp` CLI，后者与 GUI 分离，要求极快启动。
-4. **新增 `kelp-agents` crate**：负责进程树探测、Claude/Codex 适配器（解析 hook JSON、读取 sessions、调用 `claude agents --json`、监听 `session_index.jsonl`）、hook 安装器和会话库。
+3. **新增 `sotty-ipc` crate**：Unix socket 服务端加 `sotty` CLI，后者与 GUI 分离，要求极快启动。
+4. **新增 `sotty-agents` crate**：负责进程树探测、Claude/Codex 适配器（解析 hook JSON、读取 sessions、调用 `claude agents --json`、监听 `session_index.jsonl`）、hook 安装器和会话库。
 5. **PTY 层**：要能快速拿到前台进程组；向 pane 注入环境变量；shell integration 脚本随 app 分发。
 
 ---
@@ -485,10 +485,10 @@ struct AgentSession {
 | 1 | Claude 实际发出的 OSC 7501 字段（是否带 `app=claude`、`msg`、`id` 子记录、`kind`） | 只有 changelog 和文档描述【S3】，没看到实际报文 | 写一个最小 pty 录制器：应答 `OSC 7501;?`，运行 `claude` 并记录输出 |
 | 2 | Claude 的探测序列具体是什么（OSC 7501;? 加 DA1？） | 文档说 "checks for support"【S3】 | 同上 |
 | 3 | Codex 哪个正式版本开始带 OSC 7501 | main 源码有，本机 0.162.0 无【S20, 观察】 | 跟踪 release notes |
-| 4 | hook 进程是否继承 `KELP_*` 环境变量 | Otty 和 cmux 的实践间接支持 | 用原型 hook 打印 env |
+| 4 | hook 进程是否继承 `SOTTY_*` 环境变量 | Otty 和 cmux 的实践间接支持 | 用原型 hook 打印 env |
 | 5 | `~/.claude/sessions/<pid>.json` 中 `status` 的完整取值，以及更新时机 | 本机只见到 idle 和 busy【观察】 | 运行时 watch 该文件 |
 | 6 | Claude IDE 锁文件的 schema | 文档只给出路径和鉴权头【S10,S11】 | 安装 VS Code 扩展后观察 |
-| 7 | `terminalSequence` 中 OSC 777 和 OSC 9 能否携带任意 payload（用于 hook 经 pty 回传给 Kelp） | 文档只列出白名单前缀【S1】 | 原型测试 |
+| 7 | `terminalSequence` 中 OSC 777 和 OSC 9 能否携带任意 payload（用于 hook 经 pty 回传给 Sotty） | 文档只列出白名单前缀【S1】 | 原型测试 |
 | 8 | 不在白名单中的终端是否完全收不到 Claude 的 OSC 9;4 | 文档列了 3 个终端【S6】 | 原型测试；考虑提交 issue 争取加入名单 |
 | 9 | Codex app-server 能否旁观 TUI 正在跑的会话 | 文档未确认【S24】 | 试验 `codex --remote unix://` |
 | 10 | Conductor 和 Warp 的具体检测机制 | 未公开或未核实 | 低优先级 |

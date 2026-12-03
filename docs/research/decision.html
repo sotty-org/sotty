@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kelp 技术选型</title>
+<title>Sotty 技术选型</title>
 <style>
 :root {
   --bg: #f7f6f3; --surface: #ffffff; --ink: #1d1d22; --muted: #6b6a72; --line: #e3e1dc;
@@ -66,7 +66,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
 </head>
 <body>
 <main>
-  <h1>Kelp 技术选型</h1>
+  <h1>Sotty 技术选型</h1>
   <p class="lede">两份调研加两组实测（Apple M5 · macOS 27）之后的结论。所有数字都来自本机实际运行；第三方现状来自 2026-10-19 查到的一手资料。</p>
 
   <div class="verdict">
@@ -75,14 +75,14 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
       <li><b>Rust 宿主 + 自研 wgpu 渲染器。</b>原型证明性能余量很大：5K 整屏最坏情况一帧 1.8 ms，只用掉 120Hz 帧预算的约 20%。</li>
       <li><b>终端内核默认用 libghostty-vt</b>，放在一层 <code>TerminalCore</code> 抽象后面，钉死 Ghostty 的 commit。<b>alacritty_terminal 不做成完整的第二套后端，只用作测试参照</b>：同一份输入喂给两个内核，比对屏幕是否一致。</li>
       <li><b>macOS 上字体用 CoreText</b>（选字体、回退、光栅化），其他平台用 cosmic-text。这是原型里唯一真正卡住的地方。</li>
-      <li><b>Agent 集成从内核层开始设计</b>：实现 OSC 7501（agent 状态协议）、本地 socket 加 <code>kelp</code> 命令行工具、按进程树识别会话。</li>
+      <li><b>Agent 集成从内核层开始设计</b>：实现 OSC 7501（agent 状态协议）、本地 socket 加 <code>sotty</code> 命令行工具、按进程树识别会话。</li>
     </ol>
   </div>
 
   <h2>为什么内核选 libghostty-vt</h2>
   <p>吞吐决定不了选型：两个内核都远超真实 PTY 的产出速度。真正拉开差距的是下面三点，而这三点都和 "AI 终端" 的定位直接相关：</p>
   <div class="table-wrap"><table>
-    <tr><th></th><th>libghostty-vt</th><th>alacritty_terminal</th><th>对 Kelp 意味着什么</th></tr>
+    <tr><th></th><th>libghostty-vt</th><th>alacritty_terminal</th><th>对 Sotty 意味着什么</th></tr>
     <tr><td>内存（1 万行 × 200 列）</td><td class="best">约 20 MiB</td><td>约 51 MiB</td><td>多个 agent、多个 tab、长会话，内存差距会成倍放大</td></tr>
     <tr><td>OSC 7501</td><td class="best">已实现</td><td class="lose">没有</td><td>Claude Code 2.1.295 起原生发送 agent 状态，Codex 也在跟进</td></tr>
     <tr><td>Kitty 键盘协议</td><td class="best">含编码器</td><td>只跟踪模式，编码要自己写</td><td>agent 里 Shift+Enter 换行依赖它</td></tr>
@@ -91,7 +91,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <tr><td>API 稳定性</td><td class="lose">没打版本，官方明说会改</td><td class="best">成熟</td><td>要钉 commit，FFI 集中放在一个 crate</td></tr>
     <tr><td>构建</td><td class="lose">需要 Zig 0.16；本机代理下要预下载依赖</td><td class="best">纯 Rust</td><td>预编译静态库并缓存，开发时不必每次重编</td></tr>
   </table></div>
-  <p class="note">两份子报告在这里有分歧：调研报告推荐直接用 libghostty-vt；实测报告从风险角度建议先用 alacritty。我站调研这边，因为 libghostty-vt 的风险都能工程化处理（钉版本、预编译、抽象隔离），而 alacritty 缺的东西都要 Kelp 自己补，正好落在 agent 集成这条核心路径上。</p>
+  <p class="note">两份子报告在这里有分歧：调研报告推荐直接用 libghostty-vt；实测报告从风险角度建议先用 alacritty。我站调研这边，因为 libghostty-vt 的风险都能工程化处理（钉版本、预编译、抽象隔离），而 alacritty 缺的东西都要 Sotty 自己补，正好落在 agent 集成这条核心路径上。</p>
 
   <h3>吞吐实测（MB/s，200×50，15 次取中位数）</h3>
   <div class="table-wrap"><table>
@@ -123,10 +123,10 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
 
   <h2>Agent 集成对内核的要求</h2>
   <div class="cards">
-    <div class="card"><h4>OSC 7501 状态协议</h4><p>状态分为空闲、工作中、等待确认、完成、出错。Claude Code 会先探测终端支不支持，Kelp 必须正确回答 <code>OSC 7501;?</code>，否则它不会发。</p></div>
-    <div class="card"><h4>本地 socket + <code>kelp</code> CLI</h4><p>Hook 进程没法直接写到终端，只能通过它回传。CLI 要独立于 GUI，启动要快。Codex 的 hook 需要用户信任，所以脚本要尽量薄。</p></div>
+    <div class="card"><h4>OSC 7501 状态协议</h4><p>状态分为空闲、工作中、等待确认、完成、出错。Claude Code 会先探测终端支不支持，Sotty 必须正确回答 <code>OSC 7501;?</code>，否则它不会发。</p></div>
+    <div class="card"><h4>本地 socket + <code>sotty</code> CLI</h4><p>Hook 进程没法直接写到终端，只能通过它回传。CLI 要独立于 GUI，启动要快。Codex 的 hook 需要用户信任，所以脚本要尽量薄。</p></div>
     <div class="card"><h4>进程树识别</h4><p>PTY 前台进程 → agent 进程号 → 会话 id。不需要安装任何东西就能工作，是兜底手段。</p></div>
-    <div class="card"><h4>不能指望的信号</h4><p>两个 CLI 的通知和进度条只发给白名单里的终端，Kelp 不在名单里。</p></div>
+    <div class="card"><h4>不能指望的信号</h4><p>两个 CLI 的通知和进度条只发给白名单里的终端，Sotty 不在名单里。</p></div>
   </div>
   <p>此外渲染层必须支持同步输出（DEC 2026）、Kitty 键盘协议、bracketed paste、焦点上报（1004）、OSC 8 / 52 / 10 / 11，并正确回答这些能力的查询。完整清单见 agent 接入报告第 6 节。</p>
 
@@ -148,10 +148,10 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
 
   <h2>下一步（你确认后开始）</h2>
   <ol>
-    <li><code>kelp-term</code>：定义 <code>TerminalCore</code>，接入 libghostty-vt（钉 commit、预编译缓存、FFI 集中在一个 crate），alacritty 做差分测试参照。</li>
+    <li><code>sotty-term</code>：定义 <code>TerminalCore</code>，接入 libghostty-vt（钉 commit、预编译缓存、FFI 集中在一个 crate），alacritty 做差分测试参照。</li>
     <li>做一个 PTY 录制器：正确回答 <code>OSC 7501;?</code>，录下真实的 Claude Code 会话。这一步同时解决"真实报文"和"回放基准"两个未知。</li>
-    <li><code>kelp-render</code>：移植原型的渲染管线，macOS 上换成 CoreText，冷字形改成异步。</li>
-    <li><code>kelp-app</code>：窗口、键盘编码、输入法预编辑、resize、scrollback、复制粘贴。</li>
+    <li><code>sotty-render</code>：移植原型的渲染管线，macOS 上换成 CoreText，冷字形改成异步。</li>
+    <li><code>sotty-app</code>：窗口、键盘编码、输入法预编辑、resize、scrollback、复制粘贴。</li>
   </ol>
 
   <h2>原始材料</h2>
@@ -162,7 +162,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <li><a href="render-proto.md">render-proto.md</a>：渲染原型实测（脚本 <code>experiments/render-proto/run.sh</code>）</li>
   </ul>
 
-  <footer>Kelp · docs/research/decision.html · 2026-10-19</footer>
+  <footer>Sotty · docs/research/decision.html · 2026-10-19</footer>
 </main>
 </body>
 </html>

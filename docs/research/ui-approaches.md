@@ -1,4 +1,4 @@
-# Kelp 窗口外壳与 chrome 方案调研：原生 UI 还是自绘
+# Sotty 窗口外壳与 chrome 方案调研：原生 UI 还是自绘
 
 > 查证日期：**2026-10-20**。资料来自仓库源码（浅克隆到 scratchpad，或使用本机 `experiments/.tools/ghostty`，版本 `765ea37`）、官方文档和博客、GitHub/GitLab issue。issue 后面的 r 表示 reaction 总数，c 表示评论数。
 >
@@ -8,7 +8,7 @@
 >
 > 要回答的问题：窗口外壳和 chrome（tab、菜单栏、设置页、右键菜单、弹窗、通知）是**统一自绘**，还是**每个平台写原生 UI**。
 >
-> Kelp 的约束：Rust 实现，自研 wgpu 渲染，当前用 winit 0.30。先做 macOS，再做 Windows 和 Linux。要深度集成 Claude Code 和 Codex：tab 上显示 agent 状态，以后还会有侧栏和会话面板。
+> Sotty 的约束：Rust 实现，自研 wgpu 渲染，当前用 winit 0.30。先做 macOS，再做 Windows 和 Linux。要深度集成 Claude Code 和 Codex：tab 上显示 agent 状态，以后还会有侧栏和会话面板。
 
 ---
 
@@ -33,7 +33,7 @@
 5. **winit 只能当起点。**
    - 【事实】winit 自带的 macOS 菜单只有一个应用菜单（6 项），视图实现了 `NSTextInputClient`，但没有无障碍、没有 Services 发送选区、没有查词。
    - 【事实】Rust 写的终端里，Warp 和 Rio 都 fork 了 winit，Zed 和 WezTerm 自己写了平台层。
-6. **Otty 是和 Kelp 最接近的参照。**
+6. **Otty 是和 Sotty 最接近的参照。**
    - 【事实】Otty 由 Typora 的发行方 appmakes 开发，是闭源免费的 macOS 终端，Windows 版在 beta。终端内核是 Rust 的 alacritty_terminal，界面用 Swift/AppKit/SwiftUI，自写 Metal 渲染。
    - 【事实】它的 chrome 是自绘的，按文档原话叫 "custom-drawn controls"，并给这些控件补了无障碍标签。菜单和通知用原生 API。
    - 【事实】作者说试过用 wgpu 画网格，后来改成了 Metal。
@@ -41,7 +41,7 @@
    - 原生：窗口、traffic lights、菜单栏、右键菜单、确认框和文件框、系统通知、IME、无障碍桥接、Secure Input。
    - 自绘：tab 栏、侧栏、会话面板、命令面板、终端内浮层。
 
-   用一份命令表同时驱动菜单栏、右键菜单、命令面板和快捷键。v1 不做 GUI 设置页。平台差异收拢到 `kelp-platform` 这一层，winit 不够用时再 fork（详见 §5）。
+   用一份命令表同时驱动菜单栏、右键菜单、命令面板和快捷键。v1 不做 GUI 设置页。平台差异收拢到 `sotty-platform` 这一层，winit 不够用时再 fork（详见 §5）。
 
 ---
 
@@ -144,7 +144,7 @@
 - 【事实】本机 bundle 里的 Info.plist 注册了 NSServices 服务"Open in Otty"，还带 AppleScript sdef；`Resources/` 下有一个 1.5 MB 的 `settings-ui.html`，标题是 "Otty Settings"。
 - 【推断】结合 Credits 里的 Solid.js、Kobalte、Tailwind，设置页应该是 WebView 里的单页应用。
 
-【推断】Otty 证明了一条路可行：Rust 终端核心 + 自写 GPU 网格 + 自绘 chrome（补无障碍标签）+ 原生系统集成点 + 用 Web 做设置页。它和 Kelp 的区别在于外壳是 Swift，所以 Windows 版的外壳要另写一套。
+【推断】Otty 证明了一条路可行：Rust 终端核心 + 自写 GPU 网格 + 自绘 chrome（补无障碍标签）+ 原生系统集成点 + 用 Web 做设置页。它和 Sotty 的区别在于外壳是 Swift，所以 Windows 版的外壳要另写一套。
 
 ### 2.3 Warp：全自绘，只在系统集成点借原生
 
@@ -277,7 +277,7 @@
    - 【事实】Warp 和 Rio fork 了 winit，Zed 和 WezTerm 自写平台层。
    - 【事实】winit 0.30.13 在 macOS 上有 tabbing、默认菜单、`NSTextInputClient`，但视图里没有无障碍、`validRequestor`、`quickLook`。见 [`view.rs`](https://github.com/rust-windowing/winit/blob/v0.30.13/src/platform_impl/macos/view.rs)、[`menu.rs`](https://github.com/rust-windowing/winit/blob/v0.30.13/src/platform_impl/macos/menu.rs)。
 7. **Linux 的窗口装饰是自绘派的长期痛点。**【事实】GNOME Wayland 不提供服务端装饰，Zed、Kitty、WezTerm、Alacritty、Rio 都有相关 issue，例如 Zed #14165（r=125）、Kitty #3284（r=61）。
-8. **渲染性能和选哪种 chrome 方案关系不大。**【推断】Ghostty 和 iTerm2 用原生外壳加 Metal 网格，Warp 和 Zed 全自绘，都能做到很快。Windows Terminal 的问题出在 XAML 的启动开销，不在渲染帧率。对 Kelp 来说，自绘 chrome 有两个附带好处：chrome 和终端在同一帧里画，动画和终端状态能严格同步；不会多出一层合成。
+8. **渲染性能和选哪种 chrome 方案关系不大。**【推断】Ghostty 和 iTerm2 用原生外壳加 Metal 网格，Warp 和 Zed 全自绘，都能做到很快。Windows Terminal 的问题出在 XAML 的启动开销，不在渲染帧率。对 Sotty 来说，自绘 chrome 有两个附带好处：chrome 和终端在同一帧里画，动画和终端状态能严格同步；不会多出一层合成。
 
 ---
 
@@ -290,10 +290,10 @@
 | 跨平台成本 | 每个平台一套外壳（Swift / GTK / WinUI）。Ghostty 至今没有 Windows 版，WT 被 XAML 拖累 | 约 98% 共享（Warp） | 约 90–95% 共享。【推断】平台层只包菜单、对话框、通知、无障碍桥接和窗口装饰 |
 | 无障碍 | 原生控件自带 | 要自己做，业界普遍做得差 | chrome 用 AccessKit，终端用 textArea。需要投入，但规模可控 |
 | 系统大版本带来的风险 | 高。原生 tab 依赖私有视图，Tahoe 上回归多 | 中。traffic lights 和标题栏区域要适配 | 中，跟 B 一样 |
-| 和 Kelp 现有栈的契合度 | 低。要引入 Swift/Xcode 或 GTK，Rust 主体反而变成库 | 高 | 高。winit + objc2 + wgpu 就能做 |
+| 和 Sotty 现有栈的契合度 | 低。要引入 Swift/Xcode 或 GTK，Rust 主体反而变成库 | 高 | 高。winit + objc2 + wgpu 就能做 |
 | 代表 | Ghostty、iTerm2（只有 tab 是自绘）、WT | Warp、Zed、WezTerm、Rio、Superset | Otty、cmux、Supacode、Muxy 2 |
 
-【推断】A 适合"只做 macOS，或者把 macOS 当作唯一一等平台"的产品。Kelp 明确要跨平台，而且 agent UI 是核心卖点，选 A 等于把最常改的部分写三遍。
+【推断】A 适合"只做 macOS，或者把 macOS 当作唯一一等平台"的产品。Sotty 明确要跨平台，而且 agent UI 是核心卖点，选 A 等于把最常改的部分写三遍。
 
 【推断】B 和 C 的区别只在**右键菜单、确认框、设置页、无障碍**这几处要不要原生化。C 在这几处多花一点平台代码，换来 macOS 用户最在意的原生感。
 
@@ -301,7 +301,7 @@
 
 ---
 
-## 5. 给 Kelp 的推荐
+## 5. 给 Sotty 的推荐
 
 ### 5.1 结论
 
@@ -313,7 +313,7 @@
 |---|---|---|
 | 窗口 | winit 建 NSWindow，透明标题栏加 full-size content view，**保留原生 traffic lights**，禁用自动窗口 tabbing | Warp、Zed、WezTerm 都这样做 |
 | tab 栏 | **wgpu 自绘**，画在标题栏区域。同时支持横排和竖排侧栏两种布局，显示 agent 状态徽标（处理中、等待输入、完成、错误）、未读点和进度 | 原生 tab 塞不下这些信息；AI 终端普遍这样做；Otty 默认就是竖排侧栏 |
-| 侧栏、会话面板、命令面板、终端内浮层（搜索、粘贴确认等） | 自绘，复用 kelp-render 的矩形、字形、图片图元 | Warp 博客说 UI 只需要这三种图元 |
+| 侧栏、会话面板、命令面板、终端内浮层（搜索、粘贴确认等） | 自绘，复用 sotty-render 的矩形、字形、图片图元 | Warp 博客说 UI 只需要这三种图元 |
 | 菜单栏 | **原生 NSMenu**，用 muda 或 objc2-app-kit 实现，内容由命令表生成 | 所有项目都这样做；WezTerm 的命令表模式 |
 | 右键菜单（终端区和 tab） | **原生 NSMenu** | iTerm2、Ghostty、Muxy 这样做；Warp 和 Zed 因自绘收到抱怨 |
 | 确认框、文件选择 | NSAlert（sheet 方式弹出），NSOpenPanel（可以用 rfd） | Zed、Warp 在 macOS 上这样做 |
@@ -325,15 +325,15 @@
 
 ### 5.3 代码结构
 
-- **`kelp-ui`（平台无关）**
+- **`sotty-ui`（平台无关）**
   - chrome 的状态模型：tab 和 pane 树、每个 pane 的 agent 状态、侧栏的条目。
   - 命令表：id、标题、快捷键、菜单路径、出现在哪些右键菜单里、可用条件。
-  - 布局和自绘，通过 kelp-render 输出。
+  - 布局和自绘，通过 sotty-render 输出。
   - **agent 状态只在这里建模一次**，tab 徽标、侧栏、Dock 徽标、通知都从这里派生。
-- **`kelp-platform`（窄 trait）**：`MenuBar`、`ContextMenu`、`Dialog`、`Notifier`、`A11yBridge`、`SecureInput`、`WindowChrome`。
+- **`sotty-platform`（窄 trait）**：`MenuBar`、`ContextMenu`、`Dialog`、`Notifier`、`A11yBridge`、`SecureInput`、`WindowChrome`。
   - `WindowChrome` 负责报告 traffic lights 或系统按钮占用的区域，并处理 Windows 上的 hit-test。
   - macOS 实现用 objc2，Windows 用 Win32 和 WinRT，Linux 用 D-Bus 加 muda-gtk 或自绘。
-- 【推断】winit 视图上缺的 AppKit 方法（`validRequestor`、`quickLook`、无障碍），可以用 objc2 在运行时给 `WinitView` 加方法，或者自己的子类来补。补不动时再按 Warp、Rio 的先例 fork winit，进入 `kelp-platform`。fork 是退路，不是起点。
+- 【推断】winit 视图上缺的 AppKit 方法（`validRequestor`、`quickLook`、无障碍），可以用 objc2 在运行时给 `WinitView` 加方法，或者自己的子类来补。补不动时再按 Warp、Rio 的先例 fork winit，进入 `sotty-platform`。fork 是退路，不是起点。
 
 ### 5.4 之后的演进
 
@@ -361,7 +361,7 @@
 ### 5.5 什么情况下需要重新评估
 
 - 决定**只做 macOS**：可以考虑 Swift 外壳加 Rust 核心（Otty、cmux 的形态）。这时就要用 Swift 重写外壳，Rust 主体变成一个库。
-- winit 的补丁越积越多，平台层超过约 1 万行：评估 fork winit，或者改用 GPUI。GPUI 的平台层是现成的，Muxy 2 和 con 都在用，但它会取代 kelp-render 和 winit，和"自研 wgpu"这个决定冲突。
+- winit 的补丁越积越多，平台层超过约 1 万行：评估 fork winit，或者改用 GPUI。GPUI 的平台层是现成的，Muxy 2 和 con 都在用，但它会取代 sotty-render 和 winit，和"自研 wgpu"这个决定冲突。
 - 无障碍成为硬性需求（比如企业客户）：提前把 AccessKit 的完整树排进计划。
 
 ---

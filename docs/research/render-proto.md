@@ -1,6 +1,6 @@
-# Kelp 渲染原型：Rust + wgpu 自研 GPU 终端网格渲染实测
+# Sotty 渲染原型：Rust + wgpu 自研 GPU 终端网格渲染实测
 
-> 日期：2026-10-19 · 代码：`experiments/render-proto/`（独立 cargo 项目，未改动 `kelp/crates`）
+> 日期：2026-10-19 · 代码：`experiments/render-proto/`（独立 cargo 项目，未改动 `sotty/crates`）
 > 运行：`experiments/render-proto/run.sh`（`./run.sh show` 只截图，`./run.sh bench` 只压测，`REPS`/`SECS` 环境变量控制重复次数和时长）
 > 原始数据：`experiments/render-proto/results/bench.jsonl`、`results/mem.tsv`、`results/*.log`；汇总表由 `summarize.py` 生成（`results/summary.md`）
 
@@ -11,7 +11,7 @@
 - **只有一行变化（打字）时，行级 damage tracking 把构建降到 6–7 µs、上传降到 13–26 KB/帧**（对比全量重建 0.07–0.32 ms、0.64–3 MB/帧）。因为全量重建本身就很便宜，damage 带来的主要收益是省掉内存带宽和功耗，不是帧率。
 - **真正贵的是冷字形**：首次遇到新汉字时每个字形约 **15–17 µs**（shaping 约 1–3 µs + swash 光栅化约 10 µs + 逐个 `write_texture` 约 4–5 µs）。一屏 5000 个新汉字一帧要 86 ms，15000 个要 221 ms。要做异步光栅化或分帧摊销，同时批量上传图集。
 - **字体回退是最大的坑**（见"遇到的坑"）：macOS 27 的 PingFang 用的是 `hvgl` 新轮廓格式，swash 渲染不出来；cosmic-text 的脚本回退又要求字重完全一致，结果汉字在 Hiragino Sans（日文字形）和宋体之间混排。原型改用自定义回退（汉字固定用 Hiragino Sans GB W3/W6）才得到正确结果。**正式版应在 macOS 上用 CoreText 做字体发现和回退。**
-- **结论**：渲染管线部分（实例化 + 图集 + 单 draw call + 固定槽位行级 damage）可以作为 `kelp-render` 的起点；字体子系统（发现、回退、光栅化）建议换掉或补强，不要直接依赖 cosmic-text 的默认回退。
+- **结论**：渲染管线部分（实例化 + 图集 + 单 draw call + 固定槽位行级 damage）可以作为 `sotty-render` 的起点；字体子系统（发现、回退、光栅化）建议换掉或补强，不要直接依赖 cosmic-text 的默认回退。
 
 ## 环境
 
@@ -200,11 +200,11 @@ Apple Color Emoji 是 sbix 位图，swash 按 BestFit 取档后比 cell 小一�
 - **中文字体只能用 Hiragino Sans GB**，系统默认的 PingFang 用不了，与用户在其他 macOS 应用里看到的中文字形不一致。
 - **中文斜体是倾斜合成的**；粗体依赖 W6 字重，没有的字体就没有粗体（没做合成加粗）。
 - **emoji** 只支持单码点；放大重光栅化会额外占用彩色图集。
-- **框线和块元素**直接用字体字形，Menlo 下效果不错，但换字体或行高大于字体高度时会断线。Alacritty / Ghostty 都是程序化绘制 box drawing、powerline 等字符，Kelp 也应该这样做。
+- **框线和块元素**直接用字体字形，Menlo 下效果不错，但换字体或行高大于字体高度时会断线。Alacritty / Ghostty 都是程序化绘制 box drawing、powerline 等字符，Sotty 也应该这样做。
 - 图集满了就整体清空，会导致一帧全量重光栅化（实测约 86 ms 以上的卡顿）。
 - 宽字符跨到最后一列、行尾截断、组合字符（如 e + ◌́）都没处理。
 
-## 能否直接作为 Kelp 正式渲染层的基础
+## 能否直接作为 Sotty 正式渲染层的基础
 
 **渲染管线可以直接用，字体部分要重做。**
 
@@ -212,7 +212,7 @@ Apple Color Emoji 是 sbix 位图，swash 按 BestFit 取档后比 cell 小一�
 
 - 实例化 quad、双图集、单 pipeline、单 draw call 的结构，以及**固定槽位 + 行级 damage** 的实例缓冲布局（CPU 构建在最坏情况下也 < 1 ms，打字场景 < 0.02 ms）。
 - 主字体基线 + 宽字符居中 + emoji 缩放的定位规则。
-- `alacritty_terminal::Term → Grid` 的适配方式（转换 0.008 ms / 100x34），可以直接迁到 `kelp-term` 与 `kelp-render` 之间。
+- `alacritty_terminal::Term → Grid` 的适配方式（转换 0.008 ms / 100x34），可以直接迁到 `sotty-term` 与 `sotty-render` 之间。
 
 需要换掉或补强的：
 

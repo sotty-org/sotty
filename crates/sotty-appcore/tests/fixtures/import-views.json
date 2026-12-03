@@ -1,0 +1,319 @@
+[
+  {
+    "can_import": true,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
+    "preview": {
+      "files": [
+        "~/.config/sotty/config.toml (backed up first)"
+      ],
+      "notice": null,
+      "read_from": [
+        "~/.config/ghostty/config"
+      ],
+      "sections": [
+        {
+          "rows": [
+            {
+              "label": "font.size",
+              "note": null,
+              "value": "13 → 15"
+            },
+            {
+              "label": "cursor.blink",
+              "note": null,
+              "value": "false"
+            }
+          ],
+          "style": "imported",
+          "title": "Will Be Imported"
+        },
+        {
+          "rows": [],
+          "style": "approximate",
+          "title": "Approximate"
+        },
+        {
+          "rows": [
+            {
+              "label": "background-opacity = 0.9",
+              "note": "Sotty's window is opaque",
+              "value": null
+            }
+          ],
+          "style": "skipped",
+          "title": "Not Imported"
+        }
+      ],
+      "summary": null
+    },
+    "sources": [
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Otty",
+        "selected": false
+      },
+      {
+        "choose": false,
+        "detail": "~/.config/ghostty/config",
+        "enabled": true,
+        "name": "Ghostty",
+        "selected": true
+      },
+      {
+        "choose": true,
+        "detail": "Choose a .itermcolors file",
+        "enabled": false,
+        "name": "iTerm2 Color Preset",
+        "selected": false
+      }
+    ],
+    "status": null
+  },
+  {
+    "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
+    "preview": {
+      "files": [
+        "~/.config/sotty/config.toml (already has these values)"
+      ],
+      "notice": null,
+      "read_from": [
+        "~/.config/ghostty/config"
+      ],
+      "sections": [
+        {
+          "rows": [],
+          "style": "imported",
+          "title": "Will Be Imported"
+        },
+        {
+          "rows": [],
+          "style": "approximate",
+          "title": "Approximate"
+        },
+        {
+          "rows": [
+            {
+              "label": "background-opacity = 0.9",
+              "note": "Sotty's window is opaque",
+              "value": null
+            }
+          ],
+          "style": "skipped",
+          "title": "Not Imported"
+        }
+      ],
+      "summary": "Nothing new to import: Sotty already has these settings."
+    },
+    "sources": [
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Otty",
+        "selected": false
+      },
+      {
+        "choose": false,
+        "detail": "~/.config/ghostty/config",
+        "enabled": true,
+        "name": "Ghostty",
+        "selected": true
+      },
+      {
+        "choose": true,
+        "detail": "Choose a .itermcolors file",
+        "enabled": false,
+        "name": "iTerm2 Color Preset",
+        "selected": false
+      }
+    ],
+    "status": {
+      "error": false,
+      "reveal": "/HOME/.config/sotty/config.backup-20270115-080000.toml",
+      "text": "Imported. Backup saved as config.backup-20270115-080000.toml."
+    }
+  },
+  {
+    "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
+    "preview": {
+      "files": [],
+      "notice": "~/.config/sotty/config.toml can't be changed: config.toml has a syntax error (TOML parse error at line 1, column 6); fix it before importing",
+      "read_from": [
+        "~/.config/ghostty/config"
+      ],
+      "sections": [
+        {
+          "rows": [
+            {
+              "label": "font.size",
+              "note": null,
+              "value": "from font-size = 15"
+            },
+            {
+              "label": "cursor.blink",
+              "note": null,
+              "value": "from cursor-style-blink = false"
+            }
+          ],
+          "style": "imported",
+          "title": "Will Be Imported"
+        },
+        {
+          "rows": [],
+          "style": "approximate",
+          "title": "Approximate"
+        },
+        {
+          "rows": [
+            {
+              "label": "background-opacity = 0.9",
+              "note": "Sotty's window is opaque",
+              "value": null
+            }
+          ],
+          "style": "skipped",
+          "title": "Not Imported"
+        }
+      ],
+      "summary": null
+    },
+    "sources": [
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Otty",
+        "selected": false
+      },
+      {
+        "choose": false,
+        "detail": "~/.config/ghostty/config",
+        "enabled": true,
+        "name": "Ghostty",
+        "selected": true
+      },
+      {
+        "choose": true,
+        "detail": "Choose a .itermcolors file",
+        "enabled": false,
+        "name": "iTerm2 Color Preset",
+        "selected": false
+      }
+    ],
+    "status": null
+  },
+  {
+    "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
+    "preview": null,
+    "sources": [
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Otty",
+        "selected": false
+      },
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Ghostty",
+        "selected": false
+      },
+      {
+        "choose": true,
+        "detail": "Choose a .itermcolors file",
+        "enabled": false,
+        "name": "iTerm2 Color Preset",
+        "selected": false
+      }
+    ],
+    "status": null
+  },
+  {
+    "can_import": false,
+    "labels": {
+      "choose_file": "Choose File…",
+      "files": "Files to Write",
+      "import": "Import",
+      "intro": "Pick a source to see what would change. Nothing is written until you click Import.",
+      "no_source": "No source selected.",
+      "open_settings_file": "Open Settings File",
+      "read_from": "Read From",
+      "reveal": "Show in Finder",
+      "title": "Import from Another Terminal"
+    },
+    "preview": {
+      "error": "Neither XDG_CONFIG_HOME nor HOME is set."
+    },
+    "sources": [
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Otty",
+        "selected": false
+      },
+      {
+        "choose": false,
+        "detail": "Not Found",
+        "enabled": false,
+        "name": "Ghostty",
+        "selected": false
+      },
+      {
+        "choose": true,
+        "detail": "/FIXTURES/Tidepool.itermcolors",
+        "enabled": true,
+        "name": "iTerm2 Color Preset",
+        "selected": true
+      }
+    ],
+    "status": null
+  }
+]

@@ -1,8 +1,8 @@
 # 真实会话录制：Claude Code 与 Codex 实际发出的序列
 
-> 2026-10-20 · 用 `kelp-rec`（应答 `OSC 7501;?`）在 Ghostty 1.3.1 里录制，子进程环境是 `TERM=xterm-256color`、`TERM_PROGRAM=Kelp`
-> 录制文件只放在本地（`~/claude-2.kelprec`、`~/codex-1.kelprec`、`~/codex-2.kelprec`），里面有用户会话内容，不进 git
-> 下面全部是【事实，录制实测】，用 `kelp-rec info` 得出。回答了 `agent-cli-integration.md` §7 的第 1、2、3 项
+> 2026-10-20 · 用 `sotty-rec`（应答 `OSC 7501;?`）在 Ghostty 1.3.1 里录制，子进程环境是 `TERM=xterm-256color`、`TERM_PROGRAM=Sotty`
+> 录制文件只放在本地（`~/claude-2.sottyrec`、`~/codex-1.sottyrec`、`~/codex-2.sottyrec`），里面有用户会话内容，不进 git
+> 下面全部是【事实，录制实测】，用 `sotty-rec info` 得出。回答了 `agent-cli-integration.md` §7 的第 1、2、3 项
 
 ## Claude Code 2.1.304
 
@@ -54,18 +54,18 @@
 **模式**：
 - kitty 键盘：`CSI > 7 u`（flags 1|2|4），出栈用 `CSI < 1 u`、`CSI < u`；
 - 1003、1006、1004、2004、1049，DEC 2026；
-- OSC 0 标题里带盲文 spinner，例如 `⠹ kelp-rec-sandbox`。
+- OSC 0 标题里带盲文 spinner，例如 `⠹ sotty-rec-sandbox`。
 
 ## 对实现的影响
 
-1. **内核**（kelp-vt）：
+1. **内核**（sotty-vt）：
    - 解析 7501 时要接受 `state=clear`，它的含义是删掉这条记录，规范 rev 0.4 的状态列表里没有它；
    - `kind` 是可选的；`msg` 在任何状态下都可能出现；
    - BEL 和 `ESC \` 两种终止符都要支持，应答 `7501;?` 时用和查询相同的终止符；
    - 要应答 `CSI 16 t` 和 DECRQM 1016、2026；
    - 不支持 kitty graphics 时，对那条 APC 查询**保持沉默**，Claude 会以 DA1 为准；
    - 2031 先记录模式，主题切换时要发通知（P1）。
-2. **agent 层**（kelp-agents）：
+2. **agent 层**（sotty-agents）：
    - 按 `app` 识别：`claude-code` 和 `codex`；
    - Codex 的 blocked 没有 kind，tab 上按"需要处理"显示，不显示具体原因；
    - Claude 的 msg 可以直接作为 tab 的提示文字，比如"approve Bash: …"，显示前要按安全要求过滤控制字符和 bidi 字符。

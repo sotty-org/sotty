@@ -1,0 +1,18 @@
+[package]
+name = "sotty-agents"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sotty-core = { path = "../sotty-core" }
+libc = "0.2"
+log = "0.4.34"
+serde_json = "1.0.154"
+
+[dev-dependencies]
+# 端到端回放（tests/vt_replay.rs）：sotty-vt 解析，sotty-rec 读本地录制文件。
+sotty-rec = { path = "../sotty-rec" }
+sotty-vt = { path = "../sotty-vt" }
+tempfile = "3.23.0"

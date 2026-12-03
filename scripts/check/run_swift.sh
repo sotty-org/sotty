@@ -7,12 +7,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=${1:?usage: run_swift.sh <dir> <log>}
 log=${2:?usage: run_swift.sh <dir> <log>}
 case $log in /*) ;; *) log=$PWD/$log ;; esac
-KELP_LOCK_ANY=1 . "$here/take_lock.sh"
-free=$(df -g "$_kelp_root" | awk 'NR == 2 { print $4 }')
+SOTTY_LOCK_ANY=1 . "$here/take_lock.sh"
+free=$(df -g "$_sotty_root" | awk 'NR == 2 { print $4 }')
 [ "${free:-0}" -ge 10 ] || { echo "only ${free:-?}G free; prune the review targets first" >&2; exit 2; }
 find "$dir" -type f -not -path "*/target/*" -exec touch {} +
-H=$(mktemp -d "${TMPDIR:-/tmp}/kelp-swifthome.XXXX")
+H=$(mktemp -d "${TMPDIR:-/tmp}/sotty-swifthome.XXXX")
 cd "$dir" && env RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" HOME="$H" XDG_CONFIG_HOME="$H/.config" XDG_STATE_HOME="$H/.state" \
-  CARGO_TARGET_DIR="$KELP_TARGET" CARGO_BUILD_JOBS=4 sh scripts/macos-test.sh > "$log" 2>&1
+  CARGO_TARGET_DIR="$SOTTY_TARGET" CARGO_BUILD_JOBS=4 sh scripts/macos-test.sh > "$log" 2>&1
 rc=$?; echo "exit $rc" >> "$log"
 rm -rf "$H"; exit $rc

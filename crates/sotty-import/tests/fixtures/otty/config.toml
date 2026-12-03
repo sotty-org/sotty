@@ -1,0 +1,21 @@
+# Fixture for Sotty's import tests. Made up for the tests; not anyone's real config.
+# Like Otty's own file it is not valid TOML: open-with-app appears twice.
+theme = "Harbor Night"
+theme-dark = "Nord"
+auto-theme-dark-mode = true
+font-family = "Example Mono NF Medium"
+font-family = "Symbols Nerd Font"
+font-size = 13.5
+adjust-cell-height = "12%"
+foreground = "#d0d0d0"
+background = "#101418"
+palette-1 = "#e05561"
+palette-17 = "#123456"
+cursor = "rgba(1,2,3,0.5)"
+font-thicken = true
+sidebar-width = 250
+open-with-app = "Code"
+open-with-app = "Zed"
+keybind = super+t=new_tab
+mystery-option = 3
+this line has no equals sign

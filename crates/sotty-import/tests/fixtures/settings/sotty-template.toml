@@ -1,0 +1,84 @@
+# Sotty settings. Each setting below is commented out and shows its default value.
+# To change one, remove the leading "# " from it and from its [section] line.
+# Sotty applies changes when you save.
+
+# A theme name or path, or { light, dark } to follow the system appearance.
+# theme = { light = "Sotty Light", dark = "Sotty Dark" }
+
+# [font]
+
+# Font family name.
+# family = "Menlo"
+
+# Font size in points.
+# size = 13
+
+# Fonts to try, in order, for characters the main font lacks.
+# fallback = []
+
+# Line height, as a multiple of the font's own line height.
+# cell_height = 1
+
+# Draw text with slightly thicker strokes, like Ghostty's font-thicken.
+# thicken = false
+
+# [text]
+
+# Minimum contrast between text and background, from 1 (off) to 21.
+# minimum_contrast = 1.1
+
+# Show bold text in colors 0–7 with the bright colors 8–15.
+# bold_is_bright = false
+
+# [cursor]
+
+# Blink the cursor.
+# blink = true
+
+# Cursor shape: block, bar or underline. Programs can still change it until they send \e[0 q.
+# style = "block"
+
+# [window]
+
+# Where tabs go: top, left or right.
+# tab_position = "top"
+
+# Width of the tab sidebar in points, when tabs are on the left or right.
+# sidebar_width = 228
+
+# How much of an unfocused split pane shows through its dimming, from 0.15 to 1 (no dimming).
+# unfocused_split_opacity = 0.7
+
+# Color that unfocused split panes are dimmed toward: "#rrggbb", or "background" for the theme's background.
+# unfocused_split_fill = "#000000"
+
+# Opacity of the terminal background, from 0 to 1 (opaque). Text and colored cells stay opaque.
+# background_opacity = 1
+
+# Blur the desktop behind the terminal when background_opacity is below 1.
+# background_blur = false
+
+# Reopen your windows, tabs and splits when Sotty starts: "system" follows the macOS setting "Close windows when quitting an application", "never", or "always". Takes effect the next time Sotty starts.
+# restore = "system"
+
+# [shell]
+
+# Let your shell report its directory, prompts and commands to Sotty. Applies to new tabs.
+# integration = true
+
+# [selection]
+
+# Selecting text with the mouse copies it to the clipboard.
+# copy_on_select = false
+
+# [keyboard]
+
+# On macOS, Command-Left Arrow, Command-Right Arrow, Command-Delete, Option-Left Arrow, and Option-Right Arrow move the cursor and delete text in the shell's command line, as in other Mac apps. Set to false to send them to programs as key codes.
+# macos_text_editing = true
+
+# Override command shortcuts; [] unbinds a command. Remove an entry to restore its default.
+# [shortcuts]
+# new_tab = ["cmd+t", "ctrl+shift+t"]
+
+# [colors.terminal] and [colors.ui] override single colors of the theme,
+# with the same keys as a theme file.

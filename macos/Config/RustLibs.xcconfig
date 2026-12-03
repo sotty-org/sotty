@@ -1,5 +1,5 @@
-// libkelp_ffi.a 依赖的系统库。staticlib 不带它们，链接时要补上。
-// 由 scripts/macos-dev.sh 按 `cargo rustc -p kelp-ffi --lib -- --print native-static-libs` 的结果
+// libsotty_ffi.a 依赖的系统库。staticlib 不带它们，链接时要补上。
+// 由 scripts/macos-dev.sh 按 `cargo rustc -p sotty-ffi --lib -- --print native-static-libs` 的结果
 // 写入和比对，不要手改；不一致时脚本报错，用 `scripts/macos-dev.sh --update-libs` 更新。
 
-KELP_RUST_NATIVE_LIBS = -framework Security -framework CoreFoundation -framework CoreServices -lSystem -framework QuartzCore -framework CoreVideo -framework CoreText -framework CoreGraphics -framework Metal -framework Foundation -framework CoreFoundation -liconv -lSystem -lobjc -framework Foundation -lSystem -lc -lm
+SOTTY_RUST_NATIVE_LIBS = -framework Security -framework CoreFoundation -framework CoreServices -lSystem -framework QuartzCore -framework CoreVideo -framework CoreText -framework CoreGraphics -framework Metal -framework Foundation -framework CoreFoundation -liconv -lSystem -lobjc -framework Foundation -lSystem -lc -lm

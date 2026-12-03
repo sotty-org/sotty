@@ -45,7 +45,7 @@
    - 开了输入法时调 `interpretKeyEvents`；
    - `create_key_event` 对字符键调 TIS + `UCKeyTranslate`；
    - 不在 winit 回调里时**同步**分发 `KeyboardInput`；在回调里重入时用 `CFRunLoopPerformBlock` 推迟。
-2. kelp-app `handle_key`（`app.rs:1471`）→ `commands::dispatch` → `keymap::from_winit` → `pane.key()`（写 PTY）→ 滚到底 → `redraw()`。
+2. sotty-app `handle_key`（`app.rs:1471`）→ `commands::dispatch` → `keymap::from_winit` → `pane.key()`（写 PTY）→ 滚到底 → `redraw()`。
 
 handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的差别只在 keyDown 到 handler 这一段。
 
@@ -59,7 +59,7 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 
 | 变体 | 说明 | p50 | p99 |
 |---|---|---|---|
-| A ime=on | winit 现状（Kelp 开了输入法） | 3.6–3.9 | 17.8–18.7 |
+| A ime=on | winit 现状（Sotty 开了输入法） | 3.6–3.9 | 17.8–18.7 |
 | A ime=off | winit 不调 interpretKeyEvents | 0.54 | 1.25–1.38 |
 | B2 | 自己的 NSView，实现 NSTextInputClient，keyDown → interpretKeyEvents → insertText | 1.5–3.0 | 8.7–9.5 |
 | B1 | interpretKeyEvents，但不实现 NSTextInputClient | 0.6–1.0 | 4.0–4.5 |
@@ -79,7 +79,7 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
   - 在 `about_to_wait` 里请求的重画要等下一轮迭代（winit #2640），但因为已经 wakeup，只差一轮迭代。
 - PTY 输出经 `EventLoopProxy` 发 `UserEvent::Wakeup` 到主线程，再走 `redraw()`。
 - `render()`（`app.rs:1575`）在主线程上编码并 present。
-  - 用 `PresentMode::Fifo`，`desired_maximum_frame_latency = 2`（`renderer.rs:230`，kelp-render.md §7.3）；
+  - 用 `PresentMode::Fifo`，`desired_maximum_frame_latency = 2`（`renderer.rs:230`，sotty-render.md §7.3）；
   - 按需渲染，空闲时一帧都不画。
 - winit **没有 vsync 源**：CVDisplayLink 只用来查刷新率（winit #2412）。
 
@@ -116,7 +116,7 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 - 功耗【推断】：按需启停（Ghostty 的做法）时，空闲功耗和现在一样，都是 0 帧。持续输出时每个 vsync 最多画一帧，比现在每个 Wakeup 画一帧还省。
 - ProMotion【待验证】：不用 display link、只靠 Fifo present 时，120 Hz 屏上实际跑多少帧率不清楚。display link 可以通过 `preferredFrameRateRange` 明确请求。
 
-**归属**：帧调度归 kelp-render（我），app 侧的 Wakeup 改成"标脏 + 启动 display link"，要和 kelp-99 对齐。不涉及外壳选型。
+**归属**：帧调度归 sotty-render（我），app 侧的 Wakeup 改成"标脏 + 启动 display link"，要和 sotty-99 对齐。不涉及外壳选型。
 
 ### 1.3 Resize、启动、内存
 
@@ -126,9 +126,9 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
   - 收到 `Resized` 时，renderer resize 并重新排版，然后在事件里**同步**画一帧；
   - 改尺寸后 300 ms 内打开 `presentsWithTransaction`（`gpu/layer.rs`，`RESIZE_SYNC`），`contentsGravity = topLeft`。
   - winit 的 `Resized` 来自 `frameDidChange`，是同步的；它的 observer 注册在 common modes，所以拖动窗口期间也能重画。
-- 【事实】Ghostty 的做法相同，都是"主线程同步画一帧 + topLeft"（`src/renderer/Metal.zig` 的 `needsDisplayOnBoundsChange` + `display`）。它多做了一步：丢弃尺寸和 layer 不符的异步帧。原因是它在渲染线程上画，Kelp 在主线程上画，没有这个问题。
+- 【事实】Ghostty 的做法相同，都是"主线程同步画一帧 + topLeft"（`src/renderer/Metal.zig` 的 `needsDisplayOnBoundsChange` + `display`）。它多做了一步：丢弃尺寸和 layer 不符的异步帧。原因是它在渲染线程上画，Sotty 在主线程上画，没有这个问题。
 - 【推断】B 在 resize 上没有额外手段。`app.rs` 里那条 TODO（tab 多、scrollback 大时拖动卡）是重排版的成本，和外壳无关。
-- 【待验证】winit 的 resize 相关 issue（#4517、#3644、#1737）对 Kelp 有没有影响，要用户手动拖窗口观察（§4 第 6 项）。
+- 【待验证】winit 的 resize 相关 issue（#4517、#3644、#1737）对 Sotty 有没有影响，要用户手动拖窗口观察（§4 第 6 项）。
 
 **启动**：
 
@@ -167,18 +167,18 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 
 **实测**（`experiments/app-shell-keylat`，`CHECK_INSERT=1`；结果在 `results/2026-10-21-insert-text-*.txt`）：
 
-- 【实测】在 keyDown 之外调 winit view 的 `insertText:"。"`（之前没有组字），**一个事件都没有**。字符检视器、听写都是这样提交文字的，所以它们插入的字在 Kelp 里会丢。
+- 【实测】在 keyDown 之外调 winit view 的 `insertText:"。"`（之前没有组字），**一个事件都没有**。字符检视器、听写都是这样提交文字的，所以它们插入的字在 Sotty 里会丢。
 - 【推断，读 winit `keyDown` 得出】在 keyDown 之内，同样没有组字的 insertText 也被丢掉，然后 winit 照常发 `KeyboardInput`，带的是按键本身的字符。所以中文输入法标点模式下按 "." 会得到 "." 而不是 "。"。
   - 【待验证】合成事件走不到真的输入法，要用户手动验证。
 - 【实测】先 `setMarkedText "zhong"`、再在 keyDown 之外 `insertText "中"`，能收到 `Commit("中")`。但之后**下一个普通键被吞掉**，只收到 `Preedit("")`，没有 `KeyboardInput`。
   - 原因【事实】：winit 把状态留在 Committed，也不清 marked text，要等下一次 keyDown 才复位。
   - 【推断】真实场景是**用鼠标点选候选词**：组字中点候选词，提交发生在 keyDown 之外。
   - 【待验证】要用户手动验证。
-- 【事实】Kelp 现在对这些都没有绕过的办法（grep 过 kelp-app 和 kelp-platform）。
+- 【事实】Sotty 现在对这些都没有绕过的办法（grep 过 sotty-app 和 sotty-platform）。
 
 **A 下的修法**【实测，部分】：
 
-在 kelp-platform 已有的运行时子类（`view.rs` 的 `KelpWinitView`）上覆盖两个方法：
+在 sotty-platform 已有的运行时子类（`view.rs` 的 `SottyWinitView`）上覆盖两个方法：
 
 1. **`keyDown:`**：记下"正在 keyDown 里"和这个事件的字符，然后调 super。
 2. **`insertText:replacementRange:`**：
@@ -195,8 +195,8 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 
   这一点要注意：第一版修法只判断"有没有 marked text"，结果 ABC 布局下每个字符键都被改成了 `Commit`，因为普通键也走无组字的 insertText。所以"文字和按键字符相同"这个条件必须有。
 - 【待验证】keyDown 之内、输入法改写了字符的情况（"." → "。"），要用户切到拼音手动验证。
-- 【推断】这个改动要 kelp-e2（kelp-platform）和 kelp-99（kelp-app 的 handle_ime）一起做。
-  - 有一个问题要先查：现在 `extend_view` 还没接进 kelp-app，所以子类还没生效。
+- 【推断】这个改动要 sotty-e2（sotty-platform）和 sotty-99（sotty-app 的 handle_ime）一起做。
+  - 有一个问题要先查：现在 `extend_view` 还没接进 sotty-app，所以子类还没生效。
   - 工作量约 1–2 天，包括进程内回归测试（照 `CHECK_INSERT` 的做法）和变异检查。
 - 升级到修过这些问题的 winit 是另一条路，但 0.31 的 API 改动大，【待验证】。
 
@@ -226,20 +226,20 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 - **要重写**：A 下已有的实现在 B 下要重写；
 - **会失去**：B 下没有了。
 
-| 功能 | Kelp 现状（A） | A 下怎么做 | B 下怎么做 | 评级 |
+| 功能 | Sotty 现状（A） | A 下怎么做 | B 下怎么做 | 评级 |
 |---|---|---|---|---|
 | 多窗口 | 【事实】只建一个窗口（`app.rs:2734`） | winit 支持多窗口，app 层自己管 | NSWindowController，一窗一个 | 不变 |
 | 原生 tab | 【事实】关了自动 tabbing（`app.rs:2733`），tab 栏自己画 | winit 有 tabbing identifier API；原生 tab 是一个 tab 一个 NSWindow，和现在的 tab 模型冲突 | NSWindow tabbing（Ghostty 要用 ObjC 异常保护 `addTabbedWindow`） | 不变（这是产品决定，不是外壳决定） |
 | 窗口恢复 | 没有 | 自己存会话文件，启动时重建。NSWindowRestoration 要求在 AppKit 回调里同步造窗口，但 winit 只能在 `ActiveEventLoop` 上建窗口，【推断】接不上 | `NSWindowRestoration` + Codable 状态（Ghostty） | 变好 |
 | 全屏 | 【事实】`Fullscreen::Borderless`，winit 走原生 `toggleFullScreen:` | 原生全屏；非原生全屏用 winit 的 simple fullscreen，或者自己改 presentationOptions。winit 的全屏 issue 不少 | `FullscreenStyle`，原生和非原生多种变体（Ghostty） | 不变（B 边角更可控） |
-| 分屏（pane） | Kelp 自己排版、自己画 | 不涉及外壳 | Ghostty 用 SwiftUI 的 SplitTree，每个 pane 一个 NSView | 不变 |
+| 分屏（pane） | Sotty 自己排版、自己画 | 不涉及外壳 | Ghostty 用 SwiftUI 的 SplitTree，每个 pane 一个 NSView | 不变 |
 | macOS Split View（窗口平铺） | 原生全屏自带 | 同左 | 同左 | 不变 |
 | Services | 【事实】`view.rs` 的子类已实现发送选区，但还没接进 app | 子类加方法；提供方用 `NSApp.servicesProvider` | 同样的 AppKit API | 不变 |
 | 无障碍 | 【事实】`view.rs` 有最低限度的 role、value、selected text | 子类加方法 | 同样的 NSAccessibility 方法（Ghostty 的屏幕内容缓存 500 ms） | 不变 |
-| 拖放 | winit 只给文件路径（`DroppedFile`），Kelp 没处理 | 子类加 `registerForDraggedTypes` 和 NSDraggingDestination 方法，就能接收文字 | 同样的 API | 不变 |
+| 拖放 | winit 只给文件路径（`DroppedFile`），Sotty 没处理 | 子类加 `registerForDraggedTypes` 和 NSDraggingDestination 方法，就能接收文字 | 同样的 API | 不变 |
 | Secure Keyboard Entry | 没有 | `EnableSecureEventInput` 是 C 函数，Rust 直接调；失活和激活时成对开关 | 同样的 C 函数 | 不变 |
 | Quick Look / 查词 | 没有 | `showDefinitionForAttributedString:atPoint:` 可以在 winit 的 view 上调；`quickLookWithEvent:` 和 force touch 在子类里加 | 同样的 API | 不变 |
-| ⌘, 设置 | 没有 | kelp-f6 已定：Swift 写设置窗口，用 kelp-platform 的 Rust 函数打开，经 Rust 回调读写配置 | 同上 | 不变 |
+| ⌘, 设置 | 没有 | sotty-f6 已定：Swift 写设置窗口，用 sotty-platform 的 Rust 函数打开，经 Rust 回调读写配置 | 同上 | 不变 |
 | 菜单 | 【事实】`menu.rs`，Rust 构建 NSMenu | 保持；或者按 `swift-rewrite.md` 把内部实现换成 Swift | xib 或 Swift | 不变（换到 B 时 `menu.rs` 要重写） |
 | Dock | 【事实】角标、跳动（`dock.rs`） | Dock 菜单和 reopen 用 `class_addMethod` 加到 winit 的 delegate（和 `terminate.rs` 一样） | AppDelegate 方法 | 不变 |
 | 退出确认 | 【事实】`terminate.rs` 往 winit 的 delegate 加 `applicationShouldTerminate:` | 已完成 | AppDelegate 方法；关机或注销时直接退出（Ghostty 读 Apple Event 的 `why?`） | 要重写（量小） |
@@ -264,9 +264,9 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 **A+ 分两级**：
 
 1. **第 1 级（现在）**：
-   - 修 §1.4 的 insertText（子类覆盖两个方法），顺带把 `extend_view` 接进 kelp-app，这样 Services 和无障碍也生效；
+   - 修 §1.4 的 insertText（子类覆盖两个方法），顺带把 `extend_view` 接进 sotty-app，这样 Services 和无障碍也生效；
    - 补上 `view.rs` 的进程内测试。
-2. **第 2 级（需要时再做）**：在 winit 的窗口里放 Kelp 自己的 NSView，作为 first responder，自己实现 NSTextInputClient 和键盘翻译，winit 只负责 run loop 和窗口。
+2. **第 2 级（需要时再做）**：在 winit 的窗口里放 Sotty 自己的 NSView，作为 first responder，自己实现 NSTextInputClient 和键盘翻译，winit 只负责 run loop 和窗口。
    - 触发条件：第 1 级修不住输入法问题（比如 #3814 标点顺序、韩文），或者 winit 升级把子类补丁弄坏。
    - 这样做相当于 B 的 view 层，但用 Rust 写，也不碰 AppDelegate。
 
@@ -280,7 +280,7 @@ handle_key 之后的部分是 Rust 代码，在 B 里也一样，所以 A/B 的�
 | Services、无障碍、拖放、Quick Look | 能 | 子类加方法 |
 | Dock 菜单、reopen、openURLs、退出确认 | 能 | 往 winit 的 delegate `class_addMethod` |
 | 通知、Secure Input | 能 | C 或 ObjC API |
-| Settings 等 AppKit/SwiftUI 窗口 | 能 | Swift 静态库加 C ABI（`swift-rewrite.md` 的方案，等 kelp-e2 的 FFI 数据） |
+| Settings 等 AppKit/SwiftUI 窗口 | 能 | Swift 静态库加 C ABI（`swift-rewrite.md` 的方案，等 sotty-e2 的 FFI 数据） |
 | App Intents | 部分 | 要链接 Swift 模块，元数据提取【待验证】 |
 | 原生窗口恢复 | 难 | 改用自存会话 |
 
@@ -302,11 +302,11 @@ B 达到现在功能水平所需的工作：
 - 把 `menu`、`dialog`、`terminate`、`window`、`view` 改到 Swift；
 - 构建和签名流程。
 
-参照：Ghostty 的 `macos/Sources` 有 33.8k 行，但功能比 Kelp 现在多得多。
+参照：Ghostty 的 `macos/Sources` 有 33.8k 行，但功能比 Sotty 现在多得多。
 
 ## 4. 安静窗口要测的（计划）
 
-前提：kelp-f6 宣布安静窗口，其他会话都停下，接交流电和用电池各测一遍。
+前提：sotty-f6 宣布安静窗口，其他会话都停下，接交流电和用电池各测一遍。
 
 1. **按键分发复测**：
    - 命令：`cargo run --release --offline` 于 `experiments/app-shell-keylat`，`ROUNDS=10`；
@@ -316,7 +316,7 @@ B 达到现在功能水平所需的工作：
    - 对比 Fifo 直接 present 和 display link 节拍；
    - 场景是"持续输出 + 每 50 ms 一个按键"，测 handler → present 返回的 p50/p99，以及主线程在 `get_current_texture` 里阻塞的时间。
 3. **端到端**：
-   - 在 kelp-app 里打点：handle_key 时刻，以及 drawable 的 `presentedTime`（经 `addPresentedHandler`；wgpu 暴露不暴露这个，【待验证】）。
+   - 在 sotty-app 里打点：handle_key 时刻，以及 drawable 的 `presentedTime`（经 `addPresentedHandler`；wgpu 暴露不暴露这个，【待验证】）。
    - 不用合成的系统按键，由用户手动打字采样。
 4. **启动**：
    - 写一个最小 winit 外壳和一个最小 Swift AppDelegate 外壳，都用隐藏窗口；

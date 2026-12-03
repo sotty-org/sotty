@@ -220,7 +220,7 @@ def probe_checks(probe):
         has_region = b"\x1b[1;10r" in out
         check(has_region == (scene == "scroll"), f"{scene}: scroll region only in scroll")
         if scene == "scroll":
-            check(out.count(b"kelp latency probe scroll") > 50, f"{scene}: scroll output between toggles")
+            check(out.count(b"sotty latency probe scroll") > 50, f"{scene}: scroll output between toggles")
 
 
 synthetic()

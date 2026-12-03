@@ -22,7 +22,7 @@
 
 ## 测试怎么跑、怎么写
 
-- 用 `scripts/macos-test.sh` 跑，不要直接跑 xcodebuild test。它会起 `scripts/xctest-watchdog.sh`：xctest 超过 `KELP_XCTEST_LIMIT` 秒（默认 600）就 sample 主线程，然后停掉。
+- 用 `scripts/macos-test.sh` 跑，不要直接跑 xcodebuild test。它会起 `scripts/xctest-watchdog.sh`：xctest 超过 `SOTTY_XCTEST_LIMIT` 秒（默认 600）就 sample 主线程，然后停掉。
 - 等待循环每一圈都要检查截止时间，超时就 XCTFail，并说清楚在等什么、最后看到的值是什么。不能超时了还当作通过。
 - 故意等满一段时间、确认"什么都没发生"的写法可以用，但之后必须有断言。
 

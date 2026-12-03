@@ -1,8 +1,8 @@
 #!/bin/sh
-# 打包 Kelp.app：Swift 外壳（macos/Kelp.xcodeproj）的 Release 构建，链接 release 的 libkelp_ffi.a，
-# 带 `kelp` 命令行、shell integration 脚本（这两样由工程的 Run Script 放进去）和第三方许可全文；
-# 可执行文件都去掉符号表，dSYM 放在 Kelp.app 旁边。
-# 默认 ad-hoc 签名；环境变量 KELP_SIGN_IDENTITY 给了证书时用它签（本机自用，不公证，docs/design/macos-shell.md §4.4）。只打本机架构。
+# 打包 Sotty.app：Swift 外壳（macos/Sotty.xcodeproj）的 Release 构建，链接 release 的 libsotty_ffi.a，
+# 带 `sotty` 命令行、shell integration 脚本（这两样由工程的 Run Script 放进去）和第三方许可全文；
+# 可执行文件都去掉符号表，dSYM 放在 Sotty.app 旁边。
+# 默认 ad-hoc 签名；环境变量 SOTTY_SIGN_IDENTITY 给了证书时用它签（本机自用，不公证，docs/design/macos-shell.md §4.4）。只打本机架构。
 # 用法：scripts/package-macos.sh [输出目录]（-h 打印用法），默认 <target 目录>/release/bundle。相对路径按调用时的
 # 当前目录算。
 set -eu
@@ -25,7 +25,7 @@ target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 [ -n "$target" ] || { echo "cargo metadata did not report a target directory" >&2; exit 1; }
 out=${out:-$target/release/bundle}
-app="$out/Kelp.app"
+app="$out/Sotty.app"
 
 # 最低支持的系统（用户定的）：取 Xcode 工程的值（macos/Config/Shared.xcconfig，Info.plist 的
 # LSMinimumSystemVersion 也是它），Rust 一侧编译时用同一个值。只在打包时设，不放进
@@ -88,15 +88,15 @@ scripts/gen-xcodeproj.py --check
 
 # cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新编。只清掉
 # 这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
-# KELP_PACKAGED：kelp-appcore 不把开发时找 shell integration 脚本的 crate 目录编进去（paths.rs）。
-# kelp-ffi 和 kelp-cli 分两次构建，和 scripts/macos-dev.sh 一样，免得 feature 统一把 kelp-ffi 的
-# 依赖带进 kelp-cli。libkelp_ffi.a 要链的系统库（RustLibs.xcconfig）由 macos-dev.sh 核对，这里
+# SOTTY_PACKAGED：sotty-appcore 不把开发时找 shell integration 脚本的 crate 目录编进去（paths.rs）。
+# sotty-ffi 和 sotty-cli 分两次构建，和 scripts/macos-dev.sh 一样，免得 feature 统一把 sotty-ffi 的
+# 依赖带进 sotty-cli。libsotty_ffi.a 要链的系统库（RustLibs.xcconfig）由 macos-dev.sh 核对，这里
 # 不再比：少了的话下面链接时就会失败。
-cargo clean --release -p kelp-ffi -p kelp-cli
-packaged() { MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags KELP_PACKAGED=1 "$@"; }
-packaged cargo build --release -p kelp-ffi --lib
-packaged cargo build --release -p kelp-cli
-version=$(cargo pkgid -p kelp-ffi | sed 's/.*[#@]//')
+cargo clean --release -p sotty-ffi -p sotty-cli
+packaged() { MACOSX_DEPLOYMENT_TARGET=$min_macos CARGO_ENCODED_RUSTFLAGS=$flags SOTTY_PACKAGED=1 "$@"; }
+packaged cargo build --release -p sotty-ffi --lib
+packaged cargo build --release -p sotty-cli
+version=$(cargo pkgid -p sotty-ffi | sed 's/.*[#@]//')
 
 # xcodebuild 每次从头编（只留模块缓存），产物不和 macos-dev.sh 的 target/xcode 混。
 # DEPLOYMENT_POSTPROCESSING：Xcode 先生成 dSYM，再去掉 app 主程序的符号表，然后签名；framework
@@ -104,50 +104,50 @@ version=$(cargo pkgid -p kelp-ffi | sed 's/.*[#@]//')
 xbuild="$target/xcode-package"
 rm -rf "$xbuild/Products" "$xbuild/Intermediates"
 xcodebuild -quiet \
-    -project macos/Kelp.xcodeproj -scheme Kelp -configuration Release \
+    -project macos/Sotty.xcodeproj -scheme Sotty -configuration Release \
     -derivedDataPath "$xbuild/DerivedData" \
     -destination platform=macOS \
     SYMROOT="$xbuild/Products" \
     OBJROOT="$xbuild/Intermediates" \
-    KELP_RUST_LIB_DIR="$target/release" \
+    SOTTY_RUST_LIB_DIR="$target/release" \
     MARKETING_VERSION="$version" \
     DEPLOYMENT_POSTPROCESSING=YES \
     build
 built="$xbuild/Products/Release"
 
-# 先在 mktemp -d 建的临时目录里组装、签名、校验，全部成功才换掉旧的 Kelp.app：中途失败时旧的
+# 先在 mktemp -d 建的临时目录里组装、签名、校验，全部成功才换掉旧的 Sotty.app：中途失败时旧的
 # 还在，也不留半个包。这个目录在用户的临时目录（/var/folders/…/T）下；本机的 mktemp -d 不看
 # TMPDIR。脚本被 SIGKILL 时 trap 不运行，组装到一半的包留在那里，不在输出目录里。
 tmp=$(mktemp -d)
 stage=
 trap 'rm -rf "$tmp" ${stage:+"$stage"}' EXIT
 final=$app
-app="$tmp/Kelp.app"
-ditto "$built/Kelp.app" "$app"
-ditto "$built/Kelp.app.dSYM" "$tmp/Kelp.app.dSYM"
-ditto "$built/KelpShell.framework.dSYM" "$tmp/KelpShell.framework.dSYM"
-shell="$app/Contents/Frameworks/KelpShell.framework/Versions/A/KelpShell"
+app="$tmp/Sotty.app"
+ditto "$built/Sotty.app" "$app"
+ditto "$built/Sotty.app.dSYM" "$tmp/Sotty.app.dSYM"
+ditto "$built/SottyShell.framework.dSYM" "$tmp/SottyShell.framework.dSYM"
+shell="$app/Contents/Frameworks/SottyShell.framework/Versions/A/SottyShell"
 [ -f "$shell" ] || { echo "missing $shell" >&2; exit 1; }
 
-# 命令行工具：Run Script 拷进来的是 cargo 编的原样。主程序叫 Kelp，命令行工具叫 kelp-cli（Otty
-# 的做法，用户选的）。app 启动时在 $KELP_BIN_DIR 里建一个指向 kelp-cli 的 `kelp` 软链接，zsh 集成
-# 把这个目录加进 PATH，用户自己配的 agent hook 调 `kelp`。
+# 命令行工具：Run Script 拷进来的是 cargo 编的原样。主程序叫 Sotty，命令行工具叫 sotty-cli（Otty
+# 的做法，用户选的）。app 启动时在 $SOTTY_BIN_DIR 里建一个指向 sotty-cli 的 `sotty` 软链接，zsh 集成
+# 把这个目录加进 PATH，用户自己配的 agent hook 调 `sotty`。
 # 去掉符号表，包小约 1.9 MB。先用 dsymutil 把符号存成 dSYM，放在输出目录里、不进 .app，崩溃时
-# 用它还原函数名（docs/design/kelp-shell.md §11）。release 没开调试信息，dSYM 里只有符号表、没有
+# 用它还原函数名（docs/design/sotty-shell.md §11）。release 没开调试信息，dSYM 里只有符号表、没有
 # 行号，dsymutil 会警告 "no debug symbols"，这是预期的，只在失败时才打印它的输出。strip 会让
 # 签名失效，后面重签。
-cli="$app/Contents/MacOS/kelp-cli"
-dsymutil "$cli" -o "$tmp/kelp-cli.dSYM" 2>"$tmp/dsymutil.log" ||
+cli="$app/Contents/MacOS/sotty-cli"
+dsymutil "$cli" -o "$tmp/sotty-cli.dSYM" 2>"$tmp/dsymutil.log" ||
     { cat "$tmp/dsymutil.log" >&2; exit 1; }
 strip "$cli"
-# KelpShell.framework：Xcode 不去它的符号表（【推断】它设了 SKIP_INSTALL，不做安装后处理），
+# SottyShell.framework：Xcode 不去它的符号表（【推断】它设了 SKIP_INSTALL，不做安装后处理），
 # 这里只去局部符号（-x），导出的符号 app 要用。dSYM 是 Xcode 在这之前生成的，UUID 不变。
 strip -x "$shell"
 
 # dSYM 要和包里的可执行文件对得上（UUID 一样），否则还原不了崩溃的函数名。
 uuid() { dwarfdump --uuid "$1" | awk '{ print $2 }' | sort; }
-for pair in "Contents/MacOS/Kelp|Kelp.app.dSYM" "Contents/MacOS/kelp-cli|kelp-cli.dSYM" \
-    "Contents/Frameworks/KelpShell.framework/Versions/A/KelpShell|KelpShell.framework.dSYM"; do
+for pair in "Contents/MacOS/Sotty|Sotty.app.dSYM" "Contents/MacOS/sotty-cli|sotty-cli.dSYM" \
+    "Contents/Frameworks/SottyShell.framework/Versions/A/SottyShell|SottyShell.framework.dSYM"; do
     bin=${pair%%|*}
     dsym=${pair#*|}
     [ "$(uuid "$app/$bin")" = "$(uuid "$tmp/$dsym")" ] ||
@@ -183,21 +183,21 @@ plutil -lint -s "$plist"
 # shell integration 脚本，app 在 Contents/Resources/shell-integration/<shell> 里找
 # （docs/design/shell-integration.md §6）。少了哪个文件，app 只写一条 warn、那种 shell 的新 tab 不注入，
 # 所以在这里检查，缺了就打包失败。
-for file in zsh/.zshenv zsh/.zprofile zsh/.zshrc zsh/.zlogin bash/kelp.bash fish/kelp.fish; do
+for file in zsh/.zshenv zsh/.zprofile zsh/.zshrc zsh/.zlogin bash/sotty.bash fish/sotty.fish; do
     [ -f "$app/Contents/Resources/shell-integration/$file" ] ||
         { echo "missing shell integration script: $file" >&2; exit 1; }
 done
 
 scripts/third-party-licenses.sh "$app/Contents/Resources/THIRD_PARTY_LICENSES.html"
 
-# 签名。kelp-cli 和 framework 去了符号表、Resources 里加了许可，所以重签：由里到外，先签 kelp-cli
+# 签名。sotty-cli 和 framework 去了符号表、Resources 里加了许可，所以重签：由里到外，先签 sotty-cli
 # （标识用固定的 bundle id 式名字）和 framework，再签整个包（不加 --deep）。工程不开 hardened
 # runtime、没有 entitlements，重签和 Xcode 签的等价（【实测】两边 flags 都是 0x2(adhoc)，没有 runtime；
 # Xcode 签的 app 带一个空的 entitlements 字典，重签后没有，效果一样）。不公证。
-# 默认 ad-hoc（"-"）：系统给的权限（TCC）按 cdhash 认，每次重编都丢。KELP_SIGN_IDENTITY 给了钥匙串里
+# 默认 ad-hoc（"-"）：系统给的权限（TCC）按 cdhash 认，每次重编都丢。SOTTY_SIGN_IDENTITY 给了钥匙串里
 # 的代码签名证书（名字或 SHA-1）时用它签，权限按 bundle id 加证书认，重编不丢；签完核对 designated
 # requirement 不是 cdhash，打印证书的 SHA-1；不连时间戳服务器（--timestamp=none）。
-identity=${KELP_SIGN_IDENTITY:--}
+identity=${SOTTY_SIGN_IDENTITY:--}
 sign() {
     if [ "$identity" = - ]; then
         codesign --force --sign - "$@"
@@ -205,25 +205,25 @@ sign() {
         codesign --force --sign "$identity" --timestamp=none "$@"
     fi
 }
-sign --identifier com.hjdmlabs.kelp.cli "$cli"
-sign "$app/Contents/Frameworks/KelpShell.framework"
+sign --identifier com.hjdmlabs.sotty.cli "$cli"
+sign "$app/Contents/Frameworks/SottyShell.framework"
 sign "$app"
 codesign --verify --deep --strict "$app"
 [ "$identity" = - ] ||
-    scripts/check-signature.sh "$app" "$app/Contents/Frameworks/KelpShell.framework" "$cli"
+    scripts/check-signature.sh "$app" "$app/Contents/Frameworks/SottyShell.framework" "$cli"
 
 # 换上新包：先拷到输出目录里的隐藏目录（临时目录和输出目录可能不在同一个卷上），再改名。只有在
-# 这次拷贝的几秒内被 SIGKILL，才会在输出目录里留下 .Kelp.app.XXXXXX，可以直接删掉。
-# Kelp.dSYM 是 winit 前端时的旧名字，一起删掉。
-dsyms="Kelp.app.dSYM KelpShell.framework.dSYM kelp-cli.dSYM"
+# 这次拷贝的几秒内被 SIGKILL，才会在输出目录里留下 .Sotty.app.XXXXXX，可以直接删掉。
+# Sotty.dSYM 是 winit 前端时的旧名字，一起删掉。
+dsyms="Sotty.app.dSYM SottyShell.framework.dSYM sotty-cli.dSYM"
 mkdir -p "$out"
-stage=$(mktemp -d "$out/.Kelp.app.XXXXXX")
-ditto "$app" "$stage/Kelp.app"
+stage=$(mktemp -d "$out/.Sotty.app.XXXXXX")
+ditto "$app" "$stage/Sotty.app"
 for dsym in $dsyms; do ditto "$tmp/$dsym" "$stage/$dsym"; done
-codesign --verify --deep --strict "$stage/Kelp.app"
-rm -rf "$final" "$out/Kelp.dSYM"
+codesign --verify --deep --strict "$stage/Sotty.app"
+rm -rf "$final" "$out/Sotty.dSYM"
 for dsym in $dsyms; do rm -rf "${out:?}/$dsym"; done
-mv "$stage/Kelp.app" "$final"
+mv "$stage/Sotty.app" "$final"
 for dsym in $dsyms; do mv "$stage/$dsym" "$out/"; done
 app=$final
 # Finder 和 Dock 按修改时间刷新图标缓存。

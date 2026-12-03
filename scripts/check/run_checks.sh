@@ -2,9 +2,9 @@
 # 在导出的合并树上跑全量检查（fmt、clippy -D warnings、全部测试、cargo deny），结论写在日志最后一行 VERDICT。
 # 先拿共享锁再 touch，退出时释放。第一步查锁文件和 manifest 一致（--locked：不加时导出目录里 cargo 会悄悄补锁文件）。
 # 用法：scripts/check/run_checks.sh <目录> <日志> [quick]
-# quick：合并没碰 kelp-core、kelp-vt、kelp-rec、Cargo.*、experiments/vt-bench/data 时用，跳过 kelp-vt-difftest（约 34 s）。
+# quick：合并没碰 sotty-core、sotty-vt、sotty-rec、Cargo.*、experiments/vt-bench/data 时用，跳过 sotty-vt-difftest（约 34 s）。
 # 要有 ghostty-vt 的产物：GHOSTTY_VT_DIR，没设就用主仓库的 experiments/.tools/ghostty-vt-out。
-# quick 也要：clippy --all-features 照样编 kelp-vt-difftest，只是测试跳过它。
+# quick 也要：clippy --all-features 照样编 sotty-vt-difftest，只是测试跳过它。
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${1:?usage: run_checks.sh <dir> <log> [quick]}
 log=${2:?usage: run_checks.sh <dir> <log> [quick]}
@@ -16,13 +16,13 @@ if [ -z "${GHOSTTY_VT_DIR:-}" ]; then
 fi
 [ -d "${GHOSTTY_VT_DIR:-}" ] || { echo "GHOSTTY_VT_DIR (${GHOSTTY_VT_DIR:-unset}) is not a directory; set it" >&2; exit 2; }
 export GHOSTTY_VT_DIR
-KELP_LOCK_ANY=1 . "$here/take_lock.sh"
+SOTTY_LOCK_ANY=1 . "$here/take_lock.sh"
 # 剩余空间不到 10G 不跑：每个导出目录都会在 target 里堆一套新的产物（README.md 的清理）。
-free=$(df -g "$_kelp_root" | awk 'NR == 2 { print $4 }')
+free=$(df -g "$_sotty_root" | awk 'NR == 2 { print $4 }')
 [ "${free:-0}" -ge 10 ] || { echo "only ${free:-?}G free; prune the review targets first" >&2; exit 2; }
-export CARGO_TARGET_DIR=$KELP_TARGET CARGO_INCREMENTAL=0
+export CARGO_TARGET_DIR=$SOTTY_TARGET CARGO_INCREMENTAL=0
 cd "$dir" || exit 1
-EX=""; [ "$mode" = quick ] && EX="--exclude kelp-vt-difftest"
+EX=""; [ "$mode" = quick ] && EX="--exclude sotty-vt-difftest"
 # SKIP_TOUCH=1：同一个目录里换内容（git checkout 只改变了的文件的 mtime），只重编改过的 crate。
 # 否则全部 touch：git archive 导出的 mtime 是提交时间，target 里更新的旧产物会被 cargo 当成新的。
 [ "${SKIP_TOUCH:-}" = 1 ] || find . -type f -not -path "./target/*" -exec touch {} +
@@ -33,13 +33,13 @@ SECONDS=0
   cargo clippy --workspace --all-targets --all-features -- -D warnings > "$log.clippy" 2>&1; echo "clippy rc $?"; grep -E "^(warning|error)" "$log.clippy" | sort | uniq -c | head; echo "clippy done (${SECONDS}s)"
   perl -e 'alarm shift; exec @ARGV' 3000 cargo test --workspace $EX --all-features --no-fail-fast > "$log.test" 2>&1; echo "test rc $?"; grep -E "^test result|FAILED|panicked|^error" "$log.test" | awk '/test result/{p+=$4; f+=$6; next} {print} END {print "passed",p,"failed",f}'; echo "(${SECONDS}s)"
 
-  # 只有 release 会走 thin LTO 的链接（263ea603 起 debug 能链、release 不能链）。kelp-ffi 是静态库，
-  # 链接在 Xcode 里，这里编出来的是 kelp-cli 的链接和 libkelp_ffi.a 本身。
-  cargo build -p kelp-ffi -p kelp-cli --release >/dev/null 2>&1; echo "release ffi-cli $? (${SECONDS}s)"
+  # 只有 release 会走 thin LTO 的链接（263ea603 起 debug 能链、release 不能链）。sotty-ffi 是静态库，
+  # 链接在 Xcode 里，这里编出来的是 sotty-cli 的链接和 libsotty_ffi.a 本身。
+  cargo build -p sotty-ffi -p sotty-cli --release >/dev/null 2>&1; echo "release ffi-cli $? (${SECONDS}s)"
 
   cargo deny check licenses 2>&1 | tail -1
   # examples 里的断言（snapshot_bench 守着脏行数，b416dada 的回退就是它抓到的），release 约 1 s。
-  cargo run -q -p kelp-vt --release --example snapshot_bench >/dev/null 2>&1; echo "snapshot_bench $? (${SECONDS}s)"
+  cargo run -q -p sotty-vt --release --example snapshot_bench >/dev/null 2>&1; echo "snapshot_bench $? (${SECONDS}s)"
 } > "$log" 2>&1
 # 每步 cargo 的退出码单独记（rc 行）：被别人 kill 掉的 cargo 没有 error 行，只看 grep 会当成通过。
 # 结论：任何一步非 0、有失败的 target（frame_bench 这种 harness=false 的没有 test result 行，只能靠 panicked 和 ^error）、

@@ -25,28 +25,28 @@ out=${out:-$target/THIRD_PARTY_LICENSES.html}
 
 # 每行：组件名|用在哪里|许可全文路径。新增 vendor 或移植代码时必须在这里登记（见 AGENTS.md「许可」）。
 vendored='
-alacritty_terminal 0.26.0 (tty, sync, event_loop)|kelp-term|crates/kelp-term/src/pty/LICENSE-APACHE
-vte 0.15.0 (parser), used under MIT|kelp-vt|crates/kelp-vt/src/parser/LICENSE-MIT
-Unicode Character Database 18.0 (generated tables)|kelp-vt|crates/kelp-vt/LICENSE-UNICODE
-Ghostty sprite drawing (commit 765ea37)|kelp-render|crates/kelp-render/LICENSE-ghostty
-Ghostty glyph constraints (commit 765ea37, Glyph.zig and renderer/cell.zig constraintWidth)|kelp-render|crates/kelp-render/LICENSE-ghostty
-Primer Primitives 7.17.1 (Kelp Light theme colors)|kelp-render|crates/kelp-render/themes/LICENSE-primer
-Catppuccin for Ghostty (commit b0b03cc, Catppuccin themes)|kelp-render|crates/kelp-render/themes/LICENSE-catppuccin
-Dracula for Ghostty (commit b0e6459, Dracula theme)|kelp-render|crates/kelp-render/themes/LICENSE-dracula
-Everforest (commit 85a86eb, Everforest themes)|kelp-render|crates/kelp-render/themes/LICENSE-everforest
-gruvbox-community/gruvbox (commit 180ad85, Gruvbox themes)|kelp-render|crates/kelp-render/themes/LICENSE-gruvbox
-kanagawa.nvim (commit bb85e4b, Kanagawa Wave theme)|kelp-render|crates/kelp-render/themes/LICENSE-kanagawa
-Nord Alacritty (commit 9949642, Nord theme)|kelp-render|crates/kelp-render/themes/LICENSE-nord
-onedark.vim (commit 47bec7a, One Dark theme)|kelp-render|crates/kelp-render/themes/LICENSE-one-dark
-Rosé Pine for Ghostty (commit d8b4ec0, Rosé Pine themes)|kelp-render|crates/kelp-render/themes/LICENSE-rose-pine
-Solarized (commit 62f656a, Solarized themes)|kelp-render|crates/kelp-render/themes/LICENSE-solarized
-Ghostty kitty placeholder diacritics table (commit 765ea37)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
-Ghostty character width rule (commit 765ea37, src/build/uucode_config.zig WidthComponent)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
-Ghostty rectangle checksum (commit 765ea37, src/terminal/xt_checksum.zig)|kelp-vt|crates/kelp-vt/LICENSE-GHOSTTY
-uucode 0.2.0 (commit 9d55524, character width rule)|kelp-vt|crates/kelp-vt/LICENSE-uucode
-uucode 0.2.0 (commit 9d55524, grapheme break test cases)|kelp-vt|crates/kelp-vt/LICENSE-uucode
-VS Code shell integration scripts (commit 74481a3, zsh)|kelp-appcore|crates/kelp-appcore/shell-integration/zsh/LICENSE-vscode.txt
-VS Code shell integration scripts (commit 74481a3, bash)|kelp-appcore|crates/kelp-appcore/shell-integration/bash/LICENSE-vscode.txt
+alacritty_terminal 0.26.0 (tty, sync, event_loop)|sotty-term|crates/sotty-term/src/pty/LICENSE-APACHE
+vte 0.15.0 (parser), used under MIT|sotty-vt|crates/sotty-vt/src/parser/LICENSE-MIT
+Unicode Character Database 18.0 (generated tables)|sotty-vt|crates/sotty-vt/LICENSE-UNICODE
+Ghostty sprite drawing (commit 765ea37)|sotty-render|crates/sotty-render/LICENSE-ghostty
+Ghostty glyph constraints (commit 765ea37, Glyph.zig and renderer/cell.zig constraintWidth)|sotty-render|crates/sotty-render/LICENSE-ghostty
+Primer Primitives 7.17.1 (Sotty Light theme colors)|sotty-render|crates/sotty-render/themes/LICENSE-primer
+Catppuccin for Ghostty (commit b0b03cc, Catppuccin themes)|sotty-render|crates/sotty-render/themes/LICENSE-catppuccin
+Dracula for Ghostty (commit b0e6459, Dracula theme)|sotty-render|crates/sotty-render/themes/LICENSE-dracula
+Everforest (commit 85a86eb, Everforest themes)|sotty-render|crates/sotty-render/themes/LICENSE-everforest
+gruvbox-community/gruvbox (commit 180ad85, Gruvbox themes)|sotty-render|crates/sotty-render/themes/LICENSE-gruvbox
+kanagawa.nvim (commit bb85e4b, Kanagawa Wave theme)|sotty-render|crates/sotty-render/themes/LICENSE-kanagawa
+Nord Alacritty (commit 9949642, Nord theme)|sotty-render|crates/sotty-render/themes/LICENSE-nord
+onedark.vim (commit 47bec7a, One Dark theme)|sotty-render|crates/sotty-render/themes/LICENSE-one-dark
+Rosé Pine for Ghostty (commit d8b4ec0, Rosé Pine themes)|sotty-render|crates/sotty-render/themes/LICENSE-rose-pine
+Solarized (commit 62f656a, Solarized themes)|sotty-render|crates/sotty-render/themes/LICENSE-solarized
+Ghostty kitty placeholder diacritics table (commit 765ea37)|sotty-vt|crates/sotty-vt/LICENSE-GHOSTTY
+Ghostty character width rule (commit 765ea37, src/build/uucode_config.zig WidthComponent)|sotty-vt|crates/sotty-vt/LICENSE-GHOSTTY
+Ghostty rectangle checksum (commit 765ea37, src/terminal/xt_checksum.zig)|sotty-vt|crates/sotty-vt/LICENSE-GHOSTTY
+uucode 0.2.0 (commit 9d55524, character width rule)|sotty-vt|crates/sotty-vt/LICENSE-uucode
+uucode 0.2.0 (commit 9d55524, grapheme break test cases)|sotty-vt|crates/sotty-vt/LICENSE-uucode
+VS Code shell integration scripts (commit 74481a3, zsh)|sotty-appcore|crates/sotty-appcore/shell-integration/zsh/LICENSE-vscode.txt
+VS Code shell integration scripts (commit 74481a3, bash)|sotty-appcore|crates/sotty-appcore/shell-integration/bash/LICENSE-vscode.txt
 '
 
 tmp=$(mktemp)

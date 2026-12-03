@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# 独立项目，不并入 kelp 根 workspace
+# 独立项目，不并入 sotty 根 workspace
 [workspace]
 
 [dependencies]

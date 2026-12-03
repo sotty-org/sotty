@@ -1,6 +1,6 @@
 # 主窗口用 Liquid Glass 的评估
 
-> 2026-10-21，kelp-b1，基于 main 2790d09e。只读调研，没有写产品代码，也没有做测量。用户原话："现在apple 喜欢liquid glass，尽量用上呗"。设置窗口由 kelp-ac 另做，本文只管主窗口。
+> 2026-10-21，sotty-b1，基于 main 2790d09e。只读调研，没有写产品代码，也没有做测量。用户原话："现在apple 喜欢liquid glass，尽量用上呗"。设置窗口由 sotty-ac 另做，本文只管主窗口。
 
 ## 结论
 
@@ -12,7 +12,7 @@
 - **玻璃控件不盖在 Metal 层上**。侧栏、tab 栏放在终端旁边，不叠在终端上面。
   - 【推断】叠上去的话，终端每出一帧，系统都要重新取样、模糊玻璃下面那块；放在旁边，玻璃下面是静止的窗口背景。
   - 两种做法的代价差多少，放进下一个安静窗口量（§5）。
-- **kelp-render 不模拟玻璃**。第 4 阶段之前 tab 栏仍由 Rust 自绘，保持现在的纯色。用 wgpu 仿一个玻璃效果，第 4 阶段换成原生时就全部作废了。
+- **sotty-render 不模拟玻璃**。第 4 阶段之前 tab 栏仍由 Rust 自绘，保持现在的纯色。用 wgpu 仿一个玻璃效果，第 4 阶段换成原生时就全部作废了。
 - **现在就能做、和玻璃有关的事**（§4.2）：
   - 第 1 阶段：Swift 窗口的背景色设成主题背景色；
   - 第 3 阶段：菜单和 sheet 照原计划用系统控件；
@@ -29,7 +29,7 @@
   - `NSGlassEffectView` 可以设 `style`（regular 或 clear）、`cornerRadius`、`tintColor`。`effectIsInteractive` 是 macOS 27 起才有。
   - 头文件说，只保证 `contentView` 放在玻璃里面，别的子视图的层级不保证。
 - 【事实】打包时 `MACOSX_DEPLOYMENT_TARGET=14.0`（`docs/design/macos-shell.md` §4），所以 macOS 14、15 要有退路（§6）。本机是 macOS 27.0.1。
-- 【事实】tab 栏和侧栏现在是 wgpu 自绘（`crates/kelp-appcore/src/tabbar.rs`、`chrome.rs`）。标题栏是透明的，内容铺满。窗口是不透明的：kelp-render 的 surface `alpha_mode` 是 Opaque（`kelp-render.md` §7），导入 Ghostty 配置时 `background-opacity` 报告为 "Kelp's window is opaque"（`kelp-import/src/ghostty.rs:55`）。
+- 【事实】tab 栏和侧栏现在是 wgpu 自绘（`crates/sotty-appcore/src/tabbar.rs`、`chrome.rs`）。标题栏是透明的，内容铺满。窗口是不透明的：sotty-render 的 surface `alpha_mode` 是 Opaque（`sotty-render.md` §7），导入 Ghostty 配置时 `background-opacity` 报告为 "Sotty's window is opaque"（`sotty-import/src/ghostty.rs:55`）。
 - 【事实】方案 B 的安排（`macos-shell.md` §1.4、§5）：
   - 第 1 阶段 Swift 拥有窗口；
   - 第 3 阶段做原生菜单、右键菜单、sheet、tooltip；
@@ -87,11 +87,11 @@
 
 ### 4.2 现在能先做的
 
-1. **第 1 阶段**（kelp-e2）：Swift 窗口的 `backgroundColor` 设成主题的 `terminal.bg`，切换主题、自动切换明暗时跟着更新。以后侧栏和 tab 栏的玻璃取样的就是这个颜色，和终端连成一片。成本很小。
-2. **第 3 阶段**（kelp-e2）：右键菜单、sheet、tooltip 照原计划用系统控件，在 macOS 26+ 上自动是玻璃。**不要**为了统一外观，在 Rust 里自绘这些。
+1. **第 1 阶段**（sotty-e2）：Swift 窗口的 `backgroundColor` 设成主题的 `terminal.bg`，切换主题、自动切换明暗时跟着更新。以后侧栏和 tab 栏的玻璃取样的就是这个颜色，和终端连成一片。成本很小。
+2. **第 3 阶段**（sotty-e2）：右键菜单、sheet、tooltip 照原计划用系统控件，在 macOS 26+ 上自动是玻璃。**不要**为了统一外观，在 Rust 里自绘这些。
 3. **第 4 阶段的设计稿**按玻璃来画：tab 条不画自己的底色，激活的 tab 用系统的选中样式；侧栏用系统 sidebar 的列表样式。可以先用本地 HTML 原型给用户看。
-4. **测量原型**（kelp-b1）：在 `experiments/` 里写一个小的 Swift app（不进 workspace，不碰产品代码），只在安静窗口里由用户运行，见 §5。
-5. **不做**：在 kelp-render 里模拟玻璃；在第 4 阶段之前给自绘 tab 栏加模糊效果。
+4. **测量原型**（sotty-b1）：在 `experiments/` 里写一个小的 Swift app（不进 workspace，不碰产品代码），只在安静窗口里由用户运行，见 §5。
+5. **不做**：在 sotty-render 里模拟玻璃；在第 4 阶段之前给自绘 tab 栏加模糊效果。
 
 ## 5. 测法（放进下一个安静窗口，现在不测）
 
@@ -132,13 +132,13 @@
   - blending mode 用 `.withinWindow`：只混同一窗口里它下面的东西，现在下面是窗口背景色。
 - 【推断】用系统组件（toolbar、sidebar）时，同一份代码在 14、15 上自动是旧外观，在 26+ 上自动是玻璃，很多地方不需要自己写 `#available` 分支。只有直接用 `NSGlassEffectView` 的地方才需要。
 - 最简单的退路是保持现在的纯色（主题的 chrome 颜色）。这也是第 4 阶段之前的样子。
-- 无障碍：HIG 说，用户打开"减少透明度"或"增加对比度"时，玻璃的外观会跟着变。【待验证】`NSVisualEffectView` 是否也自动跟随；kelp-render 自己的透明背景（§7）肯定要自己读 `accessibilityDisplayShouldReduceTransparency`（`NSAccessibility.h`），打开时退回不透明。
+- 无障碍：HIG 说，用户打开"减少透明度"或"增加对比度"时，玻璃的外观会跟着变。【待验证】`NSVisualEffectView` 是否也自动跟随；sotty-render 自己的透明背景（§7）肯定要自己读 `accessibilityDisplayShouldReduceTransparency`（`NSAccessibility.h`），打开时退回不透明。
 
 ## 7. 透明背景（`background-opacity`）和玻璃的关系
 
 - 两件事是分开的：
   - 玻璃 tab 栏和侧栏，不需要终端透明。
-  - 透明背景是让桌面透过终端显示出来，要改 kelp-render：
+  - 透明背景是让桌面透过终端显示出来，要改 sotty-render：
     - surface 的 `alpha_mode` 从 Opaque 改成 premultiplied；
     - 默认背景的格子带 alpha 输出；
     - CAMetalLayer 和窗口都要设成不透明 = NO。
@@ -149,16 +149,16 @@
   - 程序用显式背景色画的格子（Neovim、tmux）不透明，Ghostty 为此另有 `background-opacity-cells`。
 - 建议：
   - 现在不做透明背景，等用户明确要了再做。
-  - 要做的话，作为一个独立任务归 kelp-render（kelp-b1），配合 §5 的 D 和 E 两组数字，以及"减少透明度"时退回不透明。
+  - 要做的话，作为一个独立任务归 sotty-render（sotty-b1），配合 §5 的 D 和 E 两组数字，以及"减少透明度"时退回不透明。
   - 设置项名字沿用 Ghostty 的 `background-opacity`，导入时就能直接对上。
 
 ## 8. 已定和待定
 
-orchestrator（kelp-f6）2026-10-21 定，用户可以推翻：
+orchestrator（sotty-f6）2026-10-21 定，用户可以推翻：
 
-1. **玻璃不染主题色**，跟 HIG（Toolbars："Reduce the use of toolbar backgrounds and tinted controls"）。tab 栏和侧栏的主题键在 macOS 26+ 的原生 chrome 上不起作用，只管 14/15 的退路和第 4a 阶段之前的自绘 tab 栏，已经作为已知差异写进 `docs/design/kelp-render.md` §7.5。
+1. **玻璃不染主题色**，跟 HIG（Toolbars："Reduce the use of toolbar backgrounds and tinted controls"）。tab 栏和侧栏的主题键在 macOS 26+ 的原生 chrome 上不起作用，只管 14/15 的退路和第 4a 阶段之前的自绘 tab 栏，已经作为已知差异写进 `docs/design/sotty-render.md` §7.5。
 2. **第 4 阶段拆成 4a 和 4b**：4a 是 tab 栏、侧栏、标题栏原生化，也就是玻璃，先做；4b 是多窗口。见 `docs/design/macos-shell.md` §5。
-3. **测量原型**：等分屏的 equalize 修完后由 kelp-b1 写，放在 `experiments/`，用户在下一个安静窗口里运行（会弹窗口，自动测试里不跑）。
+3. **测量原型**：等分屏的 equalize 修完后由 sotty-b1 写，放在 `experiments/`，用户在下一个安静窗口里运行（会弹窗口，自动测试里不跑）。
 
 还没定的：
 

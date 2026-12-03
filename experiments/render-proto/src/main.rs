@@ -1,4 +1,4 @@
-//! Kelp 终端网格 GPU 渲染原型。
+//! Sotty 终端网格 GPU 渲染原型。
 //!
 //!   render-proto show  [--font-size 14] [--cols 100 --rows 34] [--out screenshot.png] [--secs 3]
 //!   render-proto bench --cols 200 --rows 50 --mode full|mixed|line|cjk [--secs 5] [--font-size 12]

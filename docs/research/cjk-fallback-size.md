@@ -1,20 +1,20 @@
 # 中文回退字体的大小
 
-2026-10-21，kelp-e2。对照的版本：main @2aa60e07。只量现状、列选项，不改代码。用户的决定见文末。
+2026-10-21，sotty-e2。对照的版本：main @2aa60e07。只量现状、列选项，不改代码。用户的决定见文末。
 
-**结论**【推断】：默认配置（Menlo 13pt）下，苹方的汉字和 Menlo 用同一个字号。汉字字形的高度是 Menlo 大写字母的 1.27 倍，横向只占两格的 81%。和专门为中英混排设计的 Maple Mono NF CN 比，它的汉字也是大写字母的 1.26 倍。所以看起来"偏大"，主要是汉字本来就比拉丁大写字母高，不是 Kelp 把字号算错了。要缩小的话，最直接的是加一个配置项，让用户自己调回退字体的缩放比例；按 cap height 自动归一会让汉字明显变小、字距变稀。
+**结论**【推断】：默认配置（Menlo 13pt）下，苹方的汉字和 Menlo 用同一个字号。汉字字形的高度是 Menlo 大写字母的 1.27 倍，横向只占两格的 81%。和专门为中英混排设计的 Maple Mono NF CN 比，它的汉字也是大写字母的 1.26 倍。所以看起来"偏大"，主要是汉字本来就比拉丁大写字母高，不是 Sotty 把字号算错了。要缩小的话，最直接的是加一个配置项，让用户自己调回退字体的缩放比例；按 cap height 自动归一会让汉字明显变小、字距变稀。
 
 ## 现状
 
 - 【事实】回退字体用的是主字体的字号：
   - 主字体和配置里的回退字体都用 `font_px = size_pt × scale_factor` 加载（`font/coretext.rs:206-233`）；
   - 系统回退用 `CTFontCreateForStringWithLanguage`（`coretext.rs:442`），它返回的字体和传进去的主字体同一个字号；
-  - 没有任何按度量缩放的步骤。`docs/design/kelp-render.md` §3.3 写的"按 cap height / 汉字 ic 宽度做归一"是 P1，还没做。
+  - 没有任何按度量缩放的步骤。`docs/design/sotty-render.md` §3.3 写的"按 cap height / 汉字 ic 宽度做归一"是 P1，还没做。
 - 【事实】排版规则：所有字体共用主字体的基线（`font/metrics.rs:7`）。回退字形的 advance 和 span 宽度差超过 0.5 px 时，在 span 里水平居中（`coretext.rs:544-550`）。汉字的 span 是两格。
 
 ## 测量
 
-【实测】用 CoreText 离屏量（不开窗口）。主字体用本机能按名字找到的等宽字体：Menlo、Monaco、Maple Mono NF CN；SF Mono、JetBrains Mono 等本机没有装。格子尺寸按 Kelp 的公式算（`metrics.rs:32-34`）：格宽 = `M` 的 advance 取整，格高 = ascent + descent + leading 向上取整。回退字体用 `CTFontCreateForStringWithLanguage(主字体, "水", "zh-Hans")` 取，和 Kelp 的做法一样。
+【实测】用 CoreText 离屏量（不开窗口）。主字体用本机能按名字找到的等宽字体：Menlo、Monaco、Maple Mono NF CN；SF Mono、JetBrains Mono 等本机没有装。格子尺寸按 Sotty 的公式算（`metrics.rs:32-34`）：格宽 = `M` 的 advance 取整，格高 = ascent + descent + leading 向上取整。回退字体用 `CTFontCreateForStringWithLanguage(主字体, "水", "zh-Hans")` 取，和 Sotty 的做法一样。
 
 26 px（13pt，Retina 2×，默认配置）：
 
@@ -44,8 +44,8 @@ k 是回退字体字号相对主字体字号的倍数。
   - 回退字体按 `ic_width` 缩放：让回退字体里"水"的宽度，和主字体的"汉字宽度"折算成 em 后相等。
   - 主字体没有"水"时，主字体的汉字宽度估成 `min(ASCII 高度, 2 × 格宽)`。ASCII 高度是全部可打印 ASCII 字形的包围盒高度，格宽是 ASCII 里最大的 advance。
   - 某个度量缺失时依次退到 ex height、cap height、行高。思路和 CSS 的 `font-size-adjust` 一样。
-  - 【推断】所以 Ghostty 配 Menlo 时，苹方会比现在的 Kelp **大** 5%，不是更小。
-- 对比图：`render.swift` 按 Kelp 的规则（共用基线、两格里居中）离屏画了上面四种 k，再加 Maple Mono NF CN 作参照。图和测量程序都在 kelp-e2 的 scratchpad 里，没有进仓库，要的话可以整理进来。【推断】从图上看，k=1.00 和 Maple 参照行最接近；k=0.85 时汉字明显比英文小，字距也稀。
+  - 【推断】所以 Ghostty 配 Menlo 时，苹方会比现在的 Sotty **大** 5%，不是更小。
+- 对比图：`render.swift` 按 Sotty 的规则（共用基线、两格里居中）离屏画了上面四种 k，再加 Maple Mono NF CN 作参照。图和测量程序都在 sotty-e2 的 scratchpad 里，没有进仓库，要的话可以整理进来。【推断】从图上看，k=1.00 和 Maple 参照行最接近；k=0.85 时汉字明显比英文小，字距也稀。
 
 ## 选项
 
@@ -69,5 +69,5 @@ k 是回退字体字号相对主字体字号的倍数。
 
 2026-10-21 用户选 A：回退字体和主字体同字号，不改。
 
-- "偏大"从来不是有人实际看到的问题。来源是 `docs/design/kelp-render.md` §3.3 里的一条预防性备注，在积压里转述时走了样。上面的测量也说明现在的比例没问题：Menlo 配苹方是 1.27，Maple Mono NF CN 是 1.26。
+- "偏大"从来不是有人实际看到的问题。来源是 `docs/design/sotty-render.md` §3.3 里的一条预防性备注，在积压里转述时走了样。上面的测量也说明现在的比例没问题：Menlo 配苹方是 1.27，Maple Mono NF CN 是 1.26。
 - 以后有人反馈汉字偏大或偏小，再做 B：`[font] fallback_scale`，默认 1.0。

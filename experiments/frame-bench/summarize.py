@@ -1,4 +1,4 @@
-"""汇总 frame_stats 的记录（kelp-appcore src/frame_stats.rs）。
+"""汇总 frame_stats 的记录（sotty-appcore src/frame_stats.rs）。
 
     python3 -I summarize.py a.jsonl b.jsonl ...
 

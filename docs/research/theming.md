@@ -1,4 +1,4 @@
-# Kelp 主题、外观与配置调研
+# Sotty 主题、外观与配置调研
 
 > 查证日期：**2026-10-20**。
 >
@@ -19,7 +19,7 @@
 > - 【观察】本机实测或统计得到的结果；
 > - 【推断】没有直接证据的判断。
 >
-> **关系**：`docs/design/kelp-shell.md`（分支 `dev/kelp-shell`）第 1–7 节已经定了标题栏方案 A 和 tab 布局，第 8、9 节等本文。本文不重复那边的实测，只补主题、外观、配置和导入。
+> **关系**：`docs/design/sotty-shell.md`（分支 `dev/sotty-shell`）第 1–7 节已经定了标题栏方案 A 和 tab 布局，第 8、9 节等本文。本文不重复那边的实测，只补主题、外观、配置和导入。
 
 ---
 
@@ -28,19 +28,19 @@
 1. **主题的范围分两派。**
    - 只管终端调色板：Ghostty 自带的主题、Alacritty、iTerm2 的 `.itermcolors`、Windows Terminal 的 `schemes`。
    - 调色板加 UI token：WezTerm 的 `colors.tab_bar`、kitty、Zed、Warp（只有 `accent` 和 `details`）、Windows Terminal 的 `themes`、Otty 的 `.ottytheme`。
-   - 【推断】Kelp 应该是"调色板必填，UI token 可省，省掉的从调色板推导"。这样几百个只有调色板的现成主题都能直接用。
-2. **浅色/深色配对的写法已经收敛。** 都是"一个名字"或"一对名字"：Ghostty 的 `light:X,dark:Y`，Windows Terminal 和 Zed 的 `{light, dark}`，Warp 的 `selected_system_themes`。【推断】Kelp 用 TOML 的 `theme = "X"` 或 `theme = { light = "X", dark = "Y" }`。
+   - 【推断】Sotty 应该是"调色板必填，UI token 可省，省掉的从调色板推导"。这样几百个只有调色板的现成主题都能直接用。
+2. **浅色/深色配对的写法已经收敛。** 都是"一个名字"或"一对名字"：Ghostty 的 `light:X,dark:Y`，Windows Terminal 和 Zed 的 `{light, dark}`，Warp 的 `selected_system_themes`。【推断】Sotty 用 TOML 的 `theme = "X"` 或 `theme = { light = "X", dark = "Y" }`。
 3. **2031 / DSR 996 的语义有分歧。**
    - 【事实】Ghostty 报告的是系统外观；Windows Terminal 维护者认为应该报告当前配色的明暗，并以此为由拒了实现 PR。
-   - 【推断】Kelp 报告**当前生效主题的明暗**：主题固定时不受系统影响，跟随系统时两者一致。
+   - 【推断】Sotty 报告**当前生效主题的明暗**：主题固定时不受系统影响，跟随系统时两者一致。
 4. **整套 iTerm2-Color-Schemes 和 Symbols Nerd Font 打包前都要审批。**
    - 【事实】前者的 LICENSE 写明单个主题的权利归各作者。后者混合了 MIT、Apache-2.0、OFL-1.1、CC BY 4.0 和 Unlicense。
    - 【观察】starship 的 nerd-font 预设有 128 个图标，其中 51 个（40%）来自非 MIT/Apache 的图标集，所以只裁剪出 MIT 部分不够用。
 5. **tofu 的根因已经确认。**
    - 【观察】CoreText 的系统回退对 BMP 私用区（U+E000–F8FF）一律返回 LastResort，即使本机装了 Maple Mono NF CN 也一样。
-   - `dev/kelp-render` 的 `9fe19ac` 已经加了 `[font] fallback`。用户当前在配置里写 `fallback = ["Maple Mono NF CN"]` 就能解决。
-6. **标题栏没有新问题。** 方案 A（透明 + 铺满 + 隐藏标题）已经审过。本文补一个坑：【事实】winit 在窗口设过显式 appearance 后就不再发 `ThemeChanged`。kelp-shell §2.6 已经按这一点设计。
-7. **配置导入：做一次性的 `kelp import`，不在运行时读别家的配置。** v1 支持 Otty、Ghostty 和 `.itermcolors` 三种来源。键名保持 Kelp 现有的 TOML 分节和 snake_case，不学 Ghostty 的扁平 kebab 键（§9.5）。
+   - `dev/sotty-render` 的 `9fe19ac` 已经加了 `[font] fallback`。用户当前在配置里写 `fallback = ["Maple Mono NF CN"]` 就能解决。
+6. **标题栏没有新问题。** 方案 A（透明 + 铺满 + 隐藏标题）已经审过。本文补一个坑：【事实】winit 在窗口设过显式 appearance 后就不再发 `ThemeChanged`。sotty-shell §2.6 已经按这一点设计。
+7. **配置导入：做一次性的 `sotty import`，不在运行时读别家的配置。** v1 支持 Otty、Ghostty 和 `.itermcolors` 三种来源。键名保持 Sotty 现有的 TOML 分节和 snake_case，不学 Ghostty 的扁平 kebab 键（§9.5）。
 
 ---
 
@@ -60,15 +60,15 @@
 | Terminal.app | `.terminal` profile | 只有终端颜色 | 选 profile | 【事实】自定义 profile 不会跟随系统外观（https://support.apple.com/guide/terminal/change-profiles-text-preferences-trmltxt/mac；"Basic 跟随"这一点只来自搜索摘要） | — | — |
 
 【事实】Ghostty 的文档提醒，主题文件能设任何配置项，所以不要用来源不可信的主题（`Config.zig:575-579`）。
-【推断】Kelp 的主题文件只能包含颜色，不能包含行为配置。这样主题可以放心从网上下载，也方便将来做主题分享。
+【推断】Sotty 的主题文件只能包含颜色，不能包含行为配置。这样主题可以放心从网上下载，也方便将来做主题分享。
 
 ---
 
 ## 2. 自带主题库和许可
 
-Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
+Sotty 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 
-| 来源 | 许可 | 规模 | Kelp 能否打包 |
+| 来源 | 许可 | 规模 | Sotty 能否打包 |
 |---|---|---|---|
 | iTerm2-Color-Schemes | 【事实】MIT，但正文后面附了一句 "The copyright/license for each individual theme belongs to the author of that theme"；CREDITS.md 只有署名，没有逐个写许可（https://github.com/mbadolato/iTerm2-Color-Schemes/blob/master/LICENSE） | 818 个 scheme | **要审批**。【事实】Ghostty（镜像了上游的 `ghostty-themes.tgz`，见 `build.zig.zon:121`）和 WezTerm（`scheme_data.rs` 里约 1001 个，只在 metadata 里写作者和来源）都整套打包了。【推断】这只说明业界这么做，不等于许可上没问题 |
 | tinted-theming（base16/base24） | MIT（https://github.com/tinted-theming/schemes/blob/spec-0.11/LICENSE） | 361 + 210 | 可以，单个 yaml 只有 `author` 字段 |
@@ -99,11 +99,11 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 
 **规范**：【事实】`CSI ? 2031 h/l` 开关推送，`CSI ? 996 n` 查询，回复 `CSI ? 997 ; 1 n` 表示深色、`; 2 n` 表示浅色。规范要求"调色板更新时"才推送，用户手动换配色也算（https://contour-terminal.org/vt-extensions/color-palette-update-notifications/）。规范没有定义怎么判定明暗。
 
-**Kelp 现状**：
-- 【事实】kelp-vt 已经记录 mode 2031，DECRQM 能正确应答（`crates/kelp-vt/src/modes.rs:70`；`terminal/tests.rs:69`），但 997 推送和 OSC 10/11 还没做（`terminal/dispatch.rs:167` 的注释写着 M2）。
+**Sotty 现状**：
+- 【事实】sotty-vt 已经记录 mode 2031，DECRQM 能正确应答（`crates/sotty-vt/src/modes.rs:70`；`terminal/tests.rs:69`），但 997 推送和 OSC 10/11 还没做（`terminal/dispatch.rs:167` 的注释写着 M2）。
 - 【事实】录制显示 Claude Code 会开 2031，Codex 启动时会查 `OSC 10;?`、`OSC 11;?`（`docs/research/recordings-2026-10-20.md`）。
 
-**winit 的坑**：【事实】窗口设过显式 `appearance` 之后，winit 收到 `effectiveAppearance` 变化会直接 return，不发 `ThemeChanged`（`winit-0.30.13/src/platform_impl/macos/window_delegate.rs:462-466`）。kelp-shell §2.6 的对策是：跟随系统时 `set_theme(None)`，主题固定时 `set_theme(Some(..))`。
+**winit 的坑**：【事实】窗口设过显式 `appearance` 之后，winit 收到 `effectiveAppearance` 变化会直接 return，不发 `ThemeChanged`（`winit-0.30.13/src/platform_impl/macos/window_delegate.rs:462-466`）。sotty-shell §2.6 的对策是：跟随系统时 `set_theme(None)`，主题固定时 `set_theme(Some(..))`。
 
 ---
 
@@ -124,7 +124,7 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 - 只调整"主题里的命名色"（Warp、Windows Terminal 的 indexed 模式），不动程序用真彩色指定的颜色，避免改掉用户刻意选的颜色。
 - 调亮度、不直接换黑白（WezTerm 的做法），比 Ghostty 的硬切更不突兀。
 
-【事实】Kelp 已经用测试守住主题本身的对比度：浅色主题前景对背景 ≥ 7，ANSI 色 ≥ 3；深色主题的 4 号蓝 ≥ 4.5（`crates/kelp-render/src/theme.rs` 的测试）。
+【事实】Sotty 已经用测试守住主题本身的对比度：浅色主题前景对背景 ≥ 7，ANSI 色 ≥ 3；深色主题的 4 号蓝 ≥ 4.5（`crates/sotty-render/src/theme.rs` 的测试）。
 
 ---
 
@@ -132,14 +132,14 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 
 | 项目 | 做法 | AppKit 机制 |
 |---|---|---|
-| **Ghostty** | `macos-titlebar-style = native / transparent（默认） / tabs / hidden`（`Config.zig:3420-3457`）。transparent 让标题栏跟终端背景同色，并会实时跟随 OSC 11 | 【事实】`titlebarAppearsTransparent = true`；按背景亮度设 `NSAppearance(.aqua/.darkAqua)`；给私有视图 `NSTitlebarContainerView`、`NSTitlebarView` 的 layer 上色；macOS 26 以后还要隐藏 `NSVisualEffectView` 和 glass 视图（`macos/Sources/Features/Terminal/Window Styles/TransparentTitlebarTerminalWindow.swift:61-131`）。【推断】要碰私有视图，是因为它用了原生 NSWindow tab。Kelp 没用原生 tab，所以不需要这些 |
+| **Ghostty** | `macos-titlebar-style = native / transparent（默认） / tabs / hidden`（`Config.zig:3420-3457`）。transparent 让标题栏跟终端背景同色，并会实时跟随 OSC 11 | 【事实】`titlebarAppearsTransparent = true`；按背景亮度设 `NSAppearance(.aqua/.darkAqua)`；给私有视图 `NSTitlebarContainerView`、`NSTitlebarView` 的 layer 上色；macOS 26 以后还要隐藏 `NSVisualEffectView` 和 glass 视图（`macos/Sources/Features/Terminal/Window Styles/TransparentTitlebarTerminalWindow.swift:61-131`）。【推断】要碰私有视图，是因为它用了原生 NSWindow tab。Sotty 没用原生 tab，所以不需要这些 |
 | **WezTerm** | `window_decorations = "INTEGRATED_BUTTONS|RESIZE"`，fancy tab bar 画进标题栏 | 【事实】`NSFullSizeContentViewWindowMask`、`setTitlebarAppearsTransparent_`、`setTitleVisibility_(Hidden)`、隐藏 `NSTitlebarContainerView`。**窗口上不调 `setAppearance`**；红绿灯不挪，只在左边留 70px（源码注释写着 `FIXME: determine exact width`）（`window/src/os/macos/window.rs:1449-1511`；`fancy_tab_bar.rs:376-449`） |
 | **Alacritty** | `decorations = "Transparent" / "Buttonless"` | winit 的 `with_titlebar_transparent`、`with_fullsize_content_view`、`with_title_hidden`；Buttonless 再加 `with_titlebar_buttons_hidden`（`alacritty/src/display/window.rs:346-357`） |
 | **kitty** | `macos_titlebar_color = system / background / 颜色`；`hide_window_decorations titlebar-only` | 只读了文档，没有机制细节 |
 | **iTerm2** | Minimal、Compact 主题下 tab 放进标题栏；tab 在底部或左侧时，鼠标移到左上角才显示红绿灯（https://iterm2.com/documentation-preferences-appearance.html） | 只读了文档 |
 | **Warp** | tab 栏就在标题栏位置；`workspace_decoration_visibility = on_hover` 时，窗口模式下不显示红绿灯（https://docs.warp.dev/terminal/appearance/tabs-behavior/） | 只读了文档 |
 
-**Kelp**：方案 A 已经审过（kelp-shell §0、§2.3）：
+**Sotty**：方案 A 已经审过（sotty-shell §0、§2.3）：
 - winit 的三个参数：透明标题栏、内容铺满、隐藏标题；
 - tab 栏高度等于系统标题栏高度，本机实测 32 pt；
 - 用 `set_theme` 设置 NSWindow 的 appearance；
@@ -164,7 +164,7 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 | Ghostty | 原生 tab，只在上方 | — | #2548（竖排 tab）创建后 1 分钟被关掉 |
 | Zed | 终端面板可以停靠在下、左、右，面板内只有横排 tab | `terminal.dock` | — |
 
-【推断】Warp 的竖排 tab 和 Kelp 的目标最接近：agent 状态徽标、两行信息、悬停显示完整内容。kitty 的"最多 N 行，超出部分在最后一行加省略号"是长标题最简单的处理办法。
+【推断】Warp 的竖排 tab 和 Sotty 的目标最接近：agent 状态徽标、两行信息、悬停显示完整内容。kitty 的"最多 N 行，超出部分在最后一行加省略号"是长标题最简单的处理办法。
 
 ---
 
@@ -182,8 +182,8 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 | U+4E2D（中） | — | PingFangSC-Regular |
 
 - 结论：BMP 私用区里的码位，系统回退不会选用户装的字体；补充私用区里的码位会。主字体换成 Maple Mono NF CN 后，上面所有码位它自己都有。
-- 【事实】`dev/kelp-render` 的 `9fe19ac` 修了这个问题：查找顺序改成主字体 → `[font] fallback` 列表 → 系统回退，并且私用区码位不再交给系统回退。提交说明里还提到，U+E0A0 曾经被 STIX Two Math 抢走，画出来是错的符号。
-- 【事实】Powerline 的 U+E0B0–E0BF 由 kelp-render 程序化绘制，不依赖字体（`crates/kelp-render/src/sprite/powerline.rs`）。
+- 【事实】`dev/sotty-render` 的 `9fe19ac` 修了这个问题：查找顺序改成主字体 → `[font] fallback` 列表 → 系统回退，并且私用区码位不再交给系统回退。提交说明里还提到，U+E0A0 曾经被 STIX Two Math 抢走，画出来是错的符号。
+- 【事实】Powerline 的 U+E0B0–E0BF 由 sotty-render 程序化绘制，不依赖字体（`crates/sotty-render/src/sprite/powerline.rs`）。
 
 **其他终端怎么做**：
 - 【事实】Ghostty 把 `SymbolsNerdFont-Regular.ttf`（v3.4.0）用 `@embedFile` 编进程序，放在内置 JetBrains Mono 之后、Apple Emoji 之前，作为回退（`src/font/embedded.zig:12`；`src/font/SharedGridSet.zig:320-333`；`build.zig.zon:112`）。
@@ -225,10 +225,10 @@ Kelp 的白名单是 MIT、Apache-2.0、BSD、ISC、Zlib（`deny.toml`）。
 | Warp | `~/.warp/settings.toml` | TOML | 保存即生效 | 顶部出现警告横幅，出错的项回退到默认值，横幅上有 "Open settings file" 按钮（https://docs.warp.dev/terminal/settings） |
 | Windows Terminal | `%LOCALAPPDATA%\Packages\…\LocalState\settings.json` | JSON | 自动 | 弹窗提示，回退到默认值 |
 | Zed | `~/.config/zed/settings.json` | JSON（允许注释） | 实时 | 通知（只有搜索摘要佐证） |
-| **Kelp 现状** | 【事实】`~/.config/kelp/config.toml`（`crates/kelp-app/src/config.rs`，main 分支 `e57b516`） | TOML，现在只有 `[font] family/size/fallback` | 还没做 | 不崩溃，用默认值启动；不认识的键只提示，不算错；单项值越界时只把那一项换成默认值 |
+| **Sotty 现状** | 【事实】`~/.config/sotty/config.toml`（`crates/sotty-app/src/config.rs`，main 分支 `e57b516`） | TOML，现在只有 `[font] family/size/fallback` | 还没做 | 不崩溃，用默认值启动；不认识的键只提示，不算错；单项值越界时只把那一项换成默认值 |
 
 【推断】有两种报错做法值得照搬：
-- 出错的项回退到默认值，其他项照常生效（Warp、Kelp 现在的做法）；
+- 出错的项回退到默认值，其他项照常生效（Warp、Sotty 现在的做法）；
 - 重载失败时保留旧配置（WezTerm、Alacritty）。
 
 iTerm2 那种"一个错就整体不生效"不可取。
@@ -257,19 +257,19 @@ iTerm2 那种"一个错就整体不生效"不可取。
   - **29 个文件用 `P3`**，**27 个用 `Calibrated`**；
   - **147 个文件没有这个键**。
 - 【推断】
-  - P3 的颜色要转换到 sRGB，超出色域的部分会被裁剪；或者 Kelp 以后支持 P3 输出（Ghostty 有 `window-colorspace = display-p3`，`Config.zig:2202-2212`）。
+  - P3 的颜色要转换到 sRGB，超出色域的部分会被裁剪；或者 Sotty 以后支持 P3 输出（Ghostty 有 `window-colorspace = display-p3`，`Config.zig:2202-2212`）。
   - Calibrated 和缺键的情况应当按 generic/calibrated RGB 处理，在 macOS 上用 `NSColor.usingColorSpace(.sRGB)` 转换。这一点**待验证**：iTerm2 对缺键文件的解释没有查到文档。
 - 其他格式都用 8 bit hex，没有精度问题。【事实】Ghostty 还接受 X11 颜色名（`Config.zig:604`），导入时需要一张名称表。
-- 字体名：Otty 写的 `Maple Mono NF CN Medium` 是"族名 + 字重"。【实测】CoreText 按这个全名找到的就是 Medium 字重（f4a23cee，见 `docs/design/kelp-render.md`），导入时原样写进 `family`，不拆字重。
+- 字体名：Otty 写的 `Maple Mono NF CN Medium` 是"族名 + 字重"。【实测】CoreText 按这个全名找到的就是 Medium 字重（f4a23cee，见 `docs/design/sotty-render.md`），导入时原样写进 `family`，不拆字重。
 
 ### 9.2 映射不干净的部分
 
 | 类别 | 差异 | 值不值得做 best-effort 映射 |
 |---|---|---|
-| 快捷键 | 语法完全不同：Ghostty 是 `keybind = super+t=new_tab`，带 `global:`、`unconsumed:` 前缀和 `a>b` 序列（`Config.zig:1776-1941`）；kitty 是 `map cmd+t new_tab`；Alacritty 是 `[[keyboard.bindings]]`；WezTerm 是 Lua 表；Windows Terminal 是 `actions` 数组。动作名也各家自定 | 【推断】v1 **不导入**，只在报告里列出来。值得映射的只有十来个通用动作（新 tab、关 tab、切 tab、复制粘贴、字号），等 Kelp 的命令表稳定后再说 |
-| UI chrome token | 只有 Otty、WezTerm（`tab_bar`、`window_frame`）、kitty（`*_tab_*`）、Windows Terminal（`themes`）有，粒度各不相同；Ghostty 的 `window-titlebar-*` 只在 GTK 上生效 | 【推断】**只对 Otty 做**。它是用户正在用的来源，`[tab-bar]`、`[tab.active]`、`[tab.hover]`、`[sidebar]`、`[titlebar]` 的 background/foreground 能对上 Kelp 的 ui token；`radius`、`shadow`、`material`、`padding` 这类不映射。其他来源的 UI 一律从调色板推导 |
-| 行为选项 | scrollback、光标样式、option-as-alt、复制即选、shell integration、`open-with-app`、`sidebar-width` 等，各家语义不同 | 【推断】只映射 Kelp 已有、语义相同的几项（以后会有 `tab_position`、侧栏宽度），其余进报告 |
-| 主题引用 | 导入时主题名不一定在 Kelp 里有，比如用户的 `theme = "Catppuccin Mocha"` | 【推断】Kelp 自带同名主题就引用；没有就把颜色展开写进导入结果 |
+| 快捷键 | 语法完全不同：Ghostty 是 `keybind = super+t=new_tab`，带 `global:`、`unconsumed:` 前缀和 `a>b` 序列（`Config.zig:1776-1941`）；kitty 是 `map cmd+t new_tab`；Alacritty 是 `[[keyboard.bindings]]`；WezTerm 是 Lua 表；Windows Terminal 是 `actions` 数组。动作名也各家自定 | 【推断】v1 **不导入**，只在报告里列出来。值得映射的只有十来个通用动作（新 tab、关 tab、切 tab、复制粘贴、字号），等 Sotty 的命令表稳定后再说 |
+| UI chrome token | 只有 Otty、WezTerm（`tab_bar`、`window_frame`）、kitty（`*_tab_*`）、Windows Terminal（`themes`）有，粒度各不相同；Ghostty 的 `window-titlebar-*` 只在 GTK 上生效 | 【推断】**只对 Otty 做**。它是用户正在用的来源，`[tab-bar]`、`[tab.active]`、`[tab.hover]`、`[sidebar]`、`[titlebar]` 的 background/foreground 能对上 Sotty 的 ui token；`radius`、`shadow`、`material`、`padding` 这类不映射。其他来源的 UI 一律从调色板推导 |
+| 行为选项 | scrollback、光标样式、option-as-alt、复制即选、shell integration、`open-with-app`、`sidebar-width` 等，各家语义不同 | 【推断】只映射 Sotty 已有、语义相同的几项（以后会有 `tab_position`、侧栏宽度），其余进报告 |
+| 主题引用 | 导入时主题名不一定在 Sotty 里有，比如用户的 `theme = "Catppuccin Mocha"` | 【推断】Sotty 自带同名主题就引用；没有就把颜色展开写进导入结果 |
 
 ### 9.3 iTerm2-Color-Schemes 是事实上的交换中心
 
@@ -277,8 +277,8 @@ iTerm2 那种"一个错就整体不生效"不可取。
 - 【事实】生成的格式有：iTerm2、Terminal.app、Ghostty、**Otty**、kitty、Alacritty、WezTerm、Windows Terminal、Konsole、foot、Rio、Xresources、VS Code、vim、termux 等 40 多个目录。`otty/` 和 `schemes/` 一样，都是 818 个文件（GitHub tree API，`86a776d`）。
 - 【事实】许可见 §2：外层是 MIT，单个主题的权利归各作者。
 - 【推断】
-  - 对 Kelp 来说，读懂 Ghostty 格式和 `.itermcolors` 两种，就能吃下这个仓库的全部内容。
-  - 以后可以给上游提一个 Kelp 模板，让 Kelp 格式也被批量生成。这比自己打包整套更好，因为许可问题留在上游，用户自己下载。
+  - 对 Sotty 来说，读懂 Ghostty 格式和 `.itermcolors` 两种，就能吃下这个仓库的全部内容。
+  - 以后可以给上游提一个 Sotty 模板，让 Sotty 格式也被批量生成。这比自己打包整套更好，因为许可问题留在上游，用户自己下载。
 
 ### 9.4 Ghostty 配置语法里，写解析器要注意的地方
 
@@ -305,14 +305,14 @@ iTerm2 那种"一个错就整体不生效"不可取。
 ### 9.5 建议【推断/建议】
 
 1. **一次性转换，不在运行时读别家配置。**
-   - 做 `kelp import ghostty|otty|itermcolors [路径]`：读取源文件，写出 `~/.config/kelp/config.toml` 的片段，以及 `~/.config/kelp/themes/*.toml`。最后打印一份报告，分"已映射""近似映射（比如单位换算）""未映射"三栏列出每个键。
+   - 做 `sotty import ghostty|otty|itermcolors [路径]`：读取源文件，写出 `~/.config/sotty/config.toml` 的片段，以及 `~/.config/sotty/themes/*.toml`。最后打印一份报告，分"已映射""近似映射（比如单位换算）""未映射"三栏列出每个键。
    - 已有配置时不覆盖，先输出到 stdout 或 `.imported.toml`，让用户自己合并。
    - 理由：
      - 运行时读别家配置会有两份真相；
      - 别家的格式会变，比如 Ghostty 1.3 改了文件名，Otty 的格式没有公开规范；
-     - 用户改了 Ghostty 配置，却在 Kelp 里看到效果，这会让人困惑。
-2. **键名保持 Kelp 现在的 TOML 分节和 snake_case**（`[font] family`、`[window] tab_position`），不学 Ghostty 的扁平 kebab 键。
-   - 【事实】kelp-aa 已经发布了 `[font]` 分节，kelp-shell §5 也定了 snake_case。
+     - 用户改了 Ghostty 配置，却在 Sotty 里看到效果，这会让人困惑。
+2. **键名保持 Sotty 现在的 TOML 分节和 snake_case**（`[font] family`、`[window] tab_position`），不学 Ghostty 的扁平 kebab 键。
+   - 【事实】sotty-aa 已经发布了 `[font]` 分节，sotty-shell §5 也定了 snake_case。
    - 【观察】Otty 学了 Ghostty 的键名，代价是文件不是合法 TOML，主配置和主题文件里调色板的写法也不一样（`palette-N` 和数组）。
    - 【推断】迁移的便利交给导入器来解决，比在键名上迁就更彻底。
 3. **v1 的导入器**：
@@ -320,34 +320,34 @@ iTerm2 那种"一个错就整体不生效"不可取。
    - **Ghostty**：生态最大，而且是 iTerm2-Color-Schemes 的 Ghostty 输出格式。导入同样这几项，以及 `theme = light:,dark:`。
    - **`.itermcolors`**：只导入主题，覆盖所有老主题。
    - Alacritty、kitty、WezTerm 放到以后。WezTerm 的 Lua 没法静态解析，只能导入它的 TOML scheme 文件。
-   - 另一种更轻的做法：Kelp 的 `theme` 直接接受 Ghostty 格式的主题文件路径，只读颜色类的键。好处是用户从网上下载的 Ghostty 主题可以直接用。**交给用户决定**（§10.10）。
+   - 另一种更轻的做法：Sotty 的 `theme` 直接接受 Ghostty 格式的主题文件路径，只读颜色类的键。好处是用户从网上下载的 Ghostty 主题可以直接用。**交给用户决定**（§10.10）。
 
 ---
 
-## 10. Kelp 的建议方案【推断/建议】
+## 10. Sotty 的建议方案【推断/建议】
 
 本节全部是建议，供用户和 orchestrator 决定。
 
 ### 10.1 配置文件
 
-- 主配置沿用已经发布的 `~/.config/kelp/config.toml`，格式 TOML。`$XDG_CONFIG_HOME` 是绝对路径时优先用它（a63d413 已实现）。不用 `~/Library/Application Support`：dotfiles 用户习惯 `~/.config`，Alacritty、kitty、WezTerm、Zed 都在这里，Ghostty 也兼容。
-- 用户主题放 `~/.config/kelp/themes/<名字>.toml`；自带主题打进 app bundle 的 Resources。同名时用户主题优先。
-- 键名用 snake_case 和分节（kelp-shell §5）。
+- 主配置沿用已经发布的 `~/.config/sotty/config.toml`，格式 TOML。`$XDG_CONFIG_HOME` 是绝对路径时优先用它（a63d413 已实现）。不用 `~/Library/Application Support`：dotfiles 用户习惯 `~/.config`，Alacritty、kitty、WezTerm、Zed 都在这里，Ghostty 也兼容。
+- 用户主题放 `~/.config/sotty/themes/<名字>.toml`；自带主题打进 app bundle 的 Resources。同名时用户主题优先。
+- 键名用 snake_case 和分节（sotty-shell §5）。
 - **热重载**：
   - 监视主配置文件、`themes/` 目录和当前生效的主题文件，加 100 ms 去抖。
   - 重读后和旧的 `Config` 比较，只重建变化的部分（`config.rs` 的模块注释已经预留了这个做法）。
   - 再加一个菜单命令 "Reload Configuration"（⌘⇧,，和 Ghostty 一致）。
-  - 【待验证】文件监视用 FSEvents（kelp-platform）还是 `notify` crate，要先用 `cargo deny` 查 notify 的许可。
+  - 【待验证】文件监视用 FSEvents（sotty-platform）还是 `notify` crate，要先用 `cargo deny` 查 notify 的许可。
 - **报错**：
   - 解析失败时保留旧配置（启动时就用默认值）；
   - 在窗口顶部用自绘浮层提示 "Config has 2 problems"，附 "Open config file" 按钮；
   - 文案用英文，大小写按 AGENTS.md，不加感叹号；
-  - 另外提供 `kelp validate-config`（kelp-cli）。
+  - 另外提供 `sotty validate-config`（sotty-cli）。
 
 ### 10.2 主题文件 schema
 
 ```toml
-# ~/.config/kelp/themes/catppuccin-mocha.toml   —— 只允许颜色，不允许行为配置
+# ~/.config/sotty/themes/catppuccin-mocha.toml   —— 只允许颜色，不允许行为配置
 [meta]
 name = "Catppuccin Mocha"
 appearance = "dark"            # light | dark；省略时按 background 的亮度计算
@@ -380,7 +380,7 @@ overlay_border = "#45475a"
 overlay_text = "#cdd6f4"
 ```
 
-- `[ui]` 和现在的 `UiColors` 一一对应：`tab_bar_bg` → `chrome_background`，`separator` → `border`，其余同名。新增 `chrome_background_inactive` 和 `accent`。token 怎么增减要先和 kelp-31 对齐（kelp-shell §2.6）。
+- `[ui]` 和现在的 `UiColors` 一一对应：`tab_bar_bg` → `chrome_background`，`separator` → `border`，其余同名。新增 `chrome_background_inactive` 和 `accent`。token 怎么增减要先和 sotty-31 对齐（sotty-shell §2.6）。
 - **推导规则**：
   - `chrome_background` = background 往 text 方向混 4%（深色主题）或往黑色方向混 4%（浅色主题）；
   - `text_dim` = foreground 和 background 混 40%；
@@ -391,7 +391,7 @@ overlay_text = "#cdd6f4"
 ### 10.3 选主题、浅色/深色和覆盖
 
 ```toml
-theme = { light = "Kelp Light", dark = "Kelp Dark" }   # 跟随系统；或 theme = "Catppuccin Mocha" 固定
+theme = { light = "Sotty Light", dark = "Sotty Dark" }   # 跟随系统；或 theme = "Catppuccin Mocha" 固定
 
 [colors.terminal]          # 局部覆盖，键和主题文件相同，全部可省
 palette = { 4 = "#5c8aff" }   # 覆盖时用"下标 → 颜色"的表，只改一个色
@@ -403,14 +403,14 @@ minimum_contrast = 1.1     # WCAG 比值，1 为关闭
 bold_is_bright = false
 ```
 
-- `theme` 写成字符串表示固定主题：`set_theme(Some(主题的 appearance))`，红绿灯、菜单这些原生控件跟着主题走。写成表表示跟随系统：`set_theme(None)`，在 `ThemeChanged` 时切换（kelp-shell §2.6）。
+- `theme` 写成字符串表示固定主题：`set_theme(Some(主题的 appearance))`，红绿灯、菜单这些原生控件跟着主题走。写成表表示跟随系统：`set_theme(None)`，在 `ThemeChanged` 时切换（sotty-shell §2.6）。
 - `theme` 的值可以是名字，也可以是绝对路径。
 - `minimum_contrast` 只作用于主题里的命名色（16 色和默认前景、背景），不动程序指定的真彩色，不动 emoji、图片和程序化字形。实现上调亮度，不直接换成纯黑白。默认 1.1，只防止"完全看不见"。
 - 粗体默认不提亮，和 Ghostty、Alacritty、kitty 一致。
 
 ### 10.4 自带主题
 
-- **v1 自带**：Kelp Dark、Kelp Light（自有），加上一份精选，配色值都从各项目官方仓库取，全部是 MIT 或 Apache-2.0，**不需要审批**：
+- **v1 自带**：Sotty Dark、Sotty Light（自有），加上一份精选，配色值都从各项目官方仓库取，全部是 MIT 或 Apache-2.0，**不需要审批**：
   - Catppuccin（Latte、Frappé、Macchiato、Mocha）
   - Dracula
   - Nord
@@ -425,14 +425,14 @@ bold_is_bright = false
 
   共约 20 个，每一个都在 `scripts/third-party-licenses.sh` 的 `vendored` 列表里登记来源和 LICENSE。
 - **整套 iTerm2-Color-Schemes 不打包**（要审批）。用户想要更多主题时，自己下载 Ghostty 格式或 `.itermcolors`，再用 §9.5 的导入器或直接引用。
-- 2026-11-12 用户决定：装了 Ghostty 的用户，`kelp import ghostty --themes` 从本机的 Ghostty.app 读它自带的这套主题，转进用户自己的 `~/.config/kelp/themes/`；Ghostty 配置里引用的自带主题也这样转。Kelp 仍然不打包、不分发（kelp-shell §9.3）。
+- 2026-11-12 用户决定：装了 Ghostty 的用户，`sotty import ghostty --themes` 从本机的 Ghostty.app 读它自带的这套主题，转进用户自己的 `~/.config/sotty/themes/`；Ghostty 配置里引用的自带主题也这样转。Sotty 仍然不打包、不分发（sotty-shell §9.3）。
 
 ### 10.5 标题栏
 
-沿用 kelp-shell 已审过的方案 A，主题这边只补三点：
+沿用 sotty-shell 已审过的方案 A，主题这边只补三点：
 - 标题栏区域画 `ui.chrome_background`，失焦时画 `chrome_background_inactive`；
 - `NSWindow.appearance` 由主题的 `appearance` 决定；
-- 窗口背景色用 `chrome_background`，和 kelp-shell §2.6 写的 `terminal.bg` 不同，见 §5 第 2 点，待用户看效果后定。
+- 窗口背景色用 `chrome_background`，和 sotty-shell §2.6 写的 `terminal.bg` 不同，见 §5 第 2 点，待用户看效果后定。
 
 ### 10.6 tab 位置
 
@@ -470,25 +470,25 @@ title_lines = 2           # 竖排时标题最多几行，超出部分在最后�
   - 颜色变了（同一主题改了覆盖项）。
 
   即使明暗没变也推送，因为 Claude Code 这类程序收到通知后会重新查 OSC 11。
-- **OSC 10/11/12/4 查询**：按 kelp-vt M2 的计划，从当前调色板应答，格式 `rgb:rrrr/gggg/bbbb`，终止符和查询的一样。
+- **OSC 10/11/12/4 查询**：按 sotty-vt M2 的计划，从当前调色板应答，格式 `rgb:rrrr/gggg/bbbb`，终止符和查询的一样。
 - **切换主题时的处理**：清掉程序用 OSC 4/10/11 设过的动态颜色（kitty 也这样做），再推送 997，让程序自己重新设置。
-- 内核接口保持不变：`set_palette` 时由 app 告诉内核新的 appearance，内核负责推送。具体接口要和 kelp-vt 对齐。
+- 内核接口保持不变：`set_palette` 时由 app 告诉内核新的 appearance，内核负责推送。具体接口要和 sotty-vt 对齐。
 
 ### 10.9 实现顺序（建议）
 
-1. 主题文件解析和推导：`kelp-render::theme` 加 `from_toml`，配合推导规则和对比度测试。
+1. 主题文件解析和推导：`sotty-render::theme` 加 `from_toml`，配合推导规则和对比度测试。
 2. `config.toml` 增加 `theme`、`[colors]`、`[text]`、`[window]`，以及热重载。
 3. 外观切换的链路：`set_theme`、`ThemeChanged`、`set_palette`、997 推送。
 4. 自带主题（约 20 个）和许可登记。
-5. `kelp import otty|ghostty|itermcolors`。
+5. `sotty import otty|ghostty|itermcolors`。
 
 ### 10.10 需要用户决定的问题
 
 > **2026-10-20 用户决定：全部按建议。**
 > 1. Nerd Font：自动探测本机已安装的 Nerd Font，不打包；找不到时提示一次。
-> 2. 默认主题：跟随系统，`{ light = "Kelp Light", dark = "Kelp Dark" }`。
+> 2. 默认主题：跟随系统，`{ light = "Sotty Light", dark = "Sotty Dark" }`。
 > 3. 只自带约 20 个 MIT/Apache 主题，不打包整套 iTerm2-Color-Schemes。
-> 4. Ghostty 主题文件必须先导入，Kelp 只认自己的格式。
+> 4. Ghostty 主题文件必须先导入，Sotty 只认自己的格式。
 > 5. v1 做 Otty、Ghostty、`.itermcolors` 三个导入器，先做 Otty。
 > 6. `minimum_contrast` 默认 1.1。
 > 7. 窗口背景色用终端背景色。
@@ -498,7 +498,7 @@ title_lines = 2           # 竖排时标题最多几行，超出部分在最后�
 
 
 1. **开箱时的 Nerd Font 方案**：(a) 自动探测已安装字体，不打包；还是 (b) 打包 Symbols Nerd Font（需要审批 OFL-1.1、CC BY 4.0、Unlicense）？
-2. **默认主题**：默认值是 `{ light = "Kelp Light", dark = "Kelp Dark" }` 跟随系统，还是固定深色？用户的电脑是浅色模式。
+2. **默认主题**：默认值是 `{ light = "Sotty Light", dark = "Sotty Dark" }` 跟随系统，还是固定深色？用户的电脑是浅色模式。
 3. **自带主题的范围**：§10.4 那约 20 个够不够？要不要申请整套 iTerm2-Color-Schemes？
 4. **Ghostty 主题文件**：是"直接引用"（`theme = "/path/to/ghostty-theme"`），还是"只能先导入"？
 5. **v1 的导入器**：是 Otty、Ghostty、`.itermcolors` 三个，还是只做 Otty？
@@ -574,13 +574,13 @@ title_lines = 2           # 竖排时标题最多几行，超出部分在最后�
   - Kanagawa：https://github.com/rebelot/kanagawa.nvim/blob/master/LICENSE
   - Everforest：https://github.com/sainnhe/everforest/blob/master/LICENSE
   - base16/base24：https://github.com/tinted-theming/schemes/blob/spec-0.11/LICENSE
-- Kelp：
-  - `crates/kelp-app/src/config.rs`
-  - `crates/kelp-render/src/theme.rs`
-  - `crates/kelp-vt/src/modes.rs`
+- Sotty：
+  - `crates/sotty-app/src/config.rs`
+  - `crates/sotty-render/src/theme.rs`
+  - `crates/sotty-vt/src/modes.rs`
   - `docs/research/recordings-2026-10-20.md`
-  - `docs/design/kelp-shell.md`（分支 `dev/kelp-shell`）
-  - 提交 `9fe19ac`（分支 `dev/kelp-render`）
+  - `docs/design/sotty-shell.md`（分支 `dev/sotty-shell`）
+  - 提交 `9fe19ac`（分支 `dev/sotty-render`）
 - 本机文件：
   - `~/.config/otty/config.toml`
   - `~/.config/otty/themes/*.ottytheme`

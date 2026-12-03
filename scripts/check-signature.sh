@@ -1,5 +1,5 @@
 #!/bin/sh
-# 核对用证书签的包（KELP_SIGN_IDENTITY，docs/design/macos-shell.md §4.4）：每个签过名的路径，designated
+# 核对用证书签的包（SOTTY_SIGN_IDENTITY，docs/design/macos-shell.md §4.4）：每个签过名的路径，designated
 # requirement 都不能是 cdhash 形式。cdhash 每次重编都变，系统给的权限（TCC）按它认的话，重编就丢。
 # 再打印第一个路径的签名证书的 SHA-1，每次打包比一下，确认用的是同一张证书。
 # 用法：scripts/check-signature.sh <app> [签过名的路径…]

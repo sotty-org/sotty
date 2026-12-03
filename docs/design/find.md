@@ -1,6 +1,6 @@
 # 滚动缓冲搜索：appcore 和查找栏（S1）
 
-状态：appcore 部分已实现（`crates/kelp-appcore/src/find.rs`、`session/find.rs`），接口是 kelp.h 的 `kelp_window_find_*` 和 `KELP_EFFECT_FIND_*`（ABI 23）。内核部分见 `kelp-vt-search.md`，高亮的画法见 `kelp-render.md`。Swift 查找栏见 §4。
+状态：appcore 部分已实现（`crates/sotty-appcore/src/find.rs`、`session/find.rs`），接口是 sotty.h 的 `sotty_window_find_*` 和 `SOTTY_EFFECT_FIND_*`（ABI 23）。内核部分见 `sotty-vt-search.md`，高亮的画法见 `sotty-render.md`。Swift 查找栏见 §4。
 
 ## 1. 行为
 
@@ -20,7 +20,7 @@
 
 ## 3. 实测
 
-【实测】`cargo test --release -p kelp-appcore --lib -- find::tests::measure_scan --ignored --nocapture`，代码 8ac136a4，80×24，scrollback 设成 64 MiB（留得住 100,001 行），持锁 `KELP_LOCK_ALL`，跑 3 轮，每轮每种查询串扫 5 遍。四种查询串：
+【实测】`cargo test --release -p sotty-appcore --lib -- find::tests::measure_scan --ignored --nocapture`，代码 8ac136a4，80×24，scrollback 设成 64 MiB（留得住 100,001 行），持锁 `SOTTY_LOCK_ALL`，跑 3 轮，每轮每种查询串扫 5 遍。四种查询串：
 
 | 查询串 | 匹配 | 扫完一遍（中位数，3 轮） | 最大 | 每遍 `find` 调用 | 每次持锁最大 | 有人抢锁时等锁最长 |
 |---|---|---|---|---|---|---|
@@ -36,15 +36,15 @@
 
 ## 4. Swift 查找栏
 
-状态：已实现（`macos/KelpShell/FindBar.swift`，接线在 `TerminalWindowController`、`TerminalView`）。
+状态：已实现（`macos/SottyShell/FindBar.swift`，接线在 `TerminalWindowController`、`TerminalView`）。
 
 - 原生控件，叠在终端 view 上，不改网格大小。从左到右：输入框（占位文字 "Find"）、计数、Match Case、Previous Match、Next Match、Close。高 32 pt，离区域上边、右边 8 pt，宽 360 pt；区域窄时缩到 240 pt 为止，再窄就右边对齐、往左伸出，但不超出 view。
 - 效果：
   - `FIND_SHOW`：没有查找栏就建一个，先放在整个 view 的右上角；换文字和 Match Case 开关；带 focus 时输入框成为第一响应者并全选。
-  - `FIND_FRAME`：放到区域的右上角，再用 `kelp_window_find_bar_rect` 报实际占的矩形。
-  - `FIND_STATUS`：按 kelp.h 的表出计数文字，数字按英文千分位（"1,000 of 1,000+"）；计数那一格按最宽的文字留宽，数字变了查找栏不抖。带 `STEPPED` 时用 VoiceOver 播报一次计数。
+  - `FIND_FRAME`：放到区域的右上角，再用 `sotty_window_find_bar_rect` 报实际占的矩形。
+  - `FIND_STATUS`：按 sotty.h 的表出计数文字，数字按英文千分位（"1,000 of 1,000+"）；计数那一格按最宽的文字留宽，数字变了查找栏不抖。带 `STEPPED` 时用 VoiceOver 播报一次计数。
   - `FIND_HIDE`：焦点在输入框里时还给终端 view，再移走；焦点已经在终端上（点了终端以后按 Esc）时不动焦点。Esc 和 Close 按钮只告诉 Rust，收起只听这个效果。
-- 输入：每次编辑交一次 `kelp_window_find_query`。有没确认的字（输入法组字中）时不交，确认以后交。程序设文字（`FIND_SHOW`）时不交：有没确认的字时先丢掉，因为这时设 `stringValue` 会发一次文字变了的通知，带着刚丢掉的字（【实测】`testShowingDropsMarkedText`）。Return 下一个，Shift-Return 上一个，Esc 关。输入框里的 ⌘A、⌘C、⌘V、⌘X 由 `MenuKeys` 交给输入框；⌘G、⇧⌘G、⌘E 照常走菜单命令。
+- 输入：每次编辑交一次 `sotty_window_find_query`。有没确认的字（输入法组字中）时不交，确认以后交。程序设文字（`FIND_SHOW`）时不交：有没确认的字时先丢掉，因为这时设 `stringValue` 会发一次文字变了的通知，带着刚丢掉的字（【实测】`testShowingDropsMarkedText`）。Return 下一个，Shift-Return 上一个，Esc 关。输入框里的 ⌘A、⌘C、⌘V、⌘X 由 `MenuKeys` 交给输入框；⌘G、⇧⌘G、⌘E 照常走菜单命令。
 - 按钮不接焦点（`refusesFirstResponder`）：点 Match Case、Previous Match、Next Match 以后焦点还在输入框，Esc、Return 照样归查找栏，接着打字也不用点回去。代价是开着键盘导航时 Tab 走不到这几个按钮；它们的事 Return、Shift-Return、Esc 都能做，只有 Match Case 没有按键。
 - 鼠标：点在查找栏的空白处不落到终端上；指针在查找栏上是箭头。终端 view 的 `mouseMoved` 看到指针在叠在上面的子视图上时报一次离开，Rust 不改光标、不显示链接悬停。
 - 查询串可能是用户的输入，不写日志。

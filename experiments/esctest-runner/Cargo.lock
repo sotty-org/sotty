@@ -107,8 +107,8 @@ name = "esctest-runner"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
- "kelp-core",
- "kelp-vt",
+ "sotty-core",
+ "sotty-vt",
  "libc",
 ]
 
@@ -140,17 +140,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "kelp-core"
+name = "sotty-core"
 version = "0.1.0"
 dependencies = [
  "bitflags",
 ]
 
 [[package]]
-name = "kelp-vt"
+name = "sotty-vt"
 version = "0.1.0"
 dependencies = [
- "kelp-core",
+ "sotty-core",
  "memchr",
  "miniz_oxide",
  "simdutf8",

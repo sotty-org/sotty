@@ -1,10 +1,10 @@
-# Kelp 交接文档（选型阶段 → orchestrator）
+# Sotty 交接文档（选型阶段 → orchestrator）
 
 写于 2026-10-20，作者是选型阶段的协调会话 hjdm-labs-ae。之后由 orchestrator 负责组织。
 
 ## 1. 项目与用户
 
-- **Kelp**：AI native 终端，位于 `/Users/henrylo/Documents/myproject/hjdm-labs/kelp`。名字由用户选定。
+- **Sotty**：AI native 终端，位于 `/Users/henrylo/Documents/myproject/hjdm-labs/sotty`。名字由用户选定。
 - 用户的目标：
   - **渲染性能最好，并且有跨平台潜力**（先做 macOS，之后上 Windows/Linux）。
   - 长期要**深度适配 Claude Code CLI 和 Codex CLI 的使用和会话管理**。用户说过"这个可以后面做，先搭一版可扩展的终端"。
@@ -19,9 +19,9 @@
 
 - `git init` 已做，在 `main` 分支上，**还没有任何 commit**，所有文件都处于未跟踪状态。用户**还没批准**初始提交。
 - workspace：根目录 `Cargo.toml`（edition 2024，`exclude = ["experiments"]`）。三个 crate 都还只是模板代码：
-  - `crates/kelp-term`：依赖 alacritty_terminal 0.26、portable-pty 0.9、anyhow、log。注意：alacritty_terminal 自带跨平台的 `tty` 模块（Windows 上走 ConPTY）和 `EventLoop`，portable-pty 可能用不上，需要再定。
-  - `crates/kelp-render`：依赖 wgpu 30.0.1、cosmic-text 0.19（已移除，见 172fdf8）、bytemuck、etagere 0.3、pollster。
-  - `crates/kelp-app`：依赖 winit 0.30.13、env_logger、arboard、pollster。
+  - `crates/sotty-term`：依赖 alacritty_terminal 0.26、portable-pty 0.9、anyhow、log。注意：alacritty_terminal 自带跨平台的 `tty` 模块（Windows 上走 ConPTY）和 `EventLoop`，portable-pty 可能用不上，需要再定。
+  - `crates/sotty-render`：依赖 wgpu 30.0.1、cosmic-text 0.19（已移除，见 172fdf8）、bytemuck、etagere 0.3、pollster。
+  - `crates/sotty-app`：依赖 winit 0.30.13、env_logger、arboard、pollster。
 - `.gitignore` 排除了 `target/`、`experiments/.tools/`（887 MB，里面有 Zig 0.16、Ghostty 源码和编译产物）、`experiments/*/target/`、`experiments/vt-bench/data/`（384 MB）。
 - `experiments/.tools/ghostty` 的 git 历史已补拉到 2026-04-01（当前 commit `765ea37`），可以用来分析提交历史。
 
@@ -66,9 +66,9 @@
   - alacritty_terminal 约 1.2 万行，135 个测试。
   - Ghostty 终端约 8 万行非测试代码，约 3300 个测试。
 - **Agent 集成**：
-  - **OSC 7501**（agent 状态协议）是首选通道，但协议本身还在变：10-06 加入，10-10 已经到 0.4 版。Claude Code 2.1.295+ 原生发送，但会先探测终端，**Kelp 必须应答 `OSC 7501;?`**。
-  - hook 进程拿不到 tty，所以需要 **unix socket + `kelp` CLI**。
-  - 两个 CLI 的通知和进度条只发给白名单里的终端，Kelp 收不到。
+  - **OSC 7501**（agent 状态协议）是首选通道，但协议本身还在变：10-06 加入，10-10 已经到 0.4 版。Claude Code 2.1.295+ 原生发送，但会先探测终端，**Sotty 必须应答 `OSC 7501;?`**。
+  - hook 进程拿不到 tty，所以需要 **unix socket + `sotty` CLI**。
+  - 两个 CLI 的通知和进度条只发给白名单里的终端，Sotty 收不到。
   - 会话识别链：PTY 前台进程 → pid → session id。
 - **许可**：
   - 可以拷代码：Ghostty（MIT）、alacritty / vte（Apache-2.0 / MIT）、Rio（MIT）。
@@ -87,9 +87,9 @@
 | 角色 | 会话 | 负责 |
 |---|---|---|
 | 协调 / 接口 / 测试 | （原定是我，现交给 orchestrator 决定） | `TerminalCore` 和渲染快照的接口；差分测试框架（libghostty-vt、alacritty 和自研内核三方比对屏幕）；PTY 录制器（应答 `OSC 7501;?`，录真实 Claude Code 会话用于回放）；review 和合并 |
-| 开发人员 1 | kelp-52 | 自研内核 `kelp-vt`：复用 vte 解析器，参照 Ghostty 的分页存储，实现 modes、reflow、宽字符和 grapheme、OSC 7501/133/8/52、kitty 键盘编码、能力查询应答 |
-| 开发人员 2 | kelp-31 | `kelp-render`：移植原型管线，macOS 上用 CoreText，异步光栅化，光标、选区、下划线，程序化绘制框线字符 |
-| 开发人员 3 | kelp-aa | `kelp-app`：窗口、PTY、键鼠、输入法预编辑、resize、scrollback、复制粘贴、tab |
+| 开发人员 1 | sotty-52 | 自研内核 `sotty-vt`：复用 vte 解析器，参照 Ghostty 的分页存储，实现 modes、reflow、宽字符和 grapheme、OSC 7501/133/8/52、kitty 键盘编码、能力查询应答 |
+| 开发人员 2 | sotty-31 | `sotty-render`：移植原型管线，macOS 上用 CoreText，异步光栅化，光标、选区、下划线，程序化绘制框线字符 |
+| 开发人员 3 | sotty-aa | `sotty-app`：窗口、PTY、键鼠、输入法预编辑、resize、scrollback、复制粘贴、tab |
 
 建议的顺序：
 
@@ -102,6 +102,6 @@
 ## 7. 三位开发人员的现状（2026-10-20 回报）
 
 - 三人都只收到用户的一句"你是开发人员 N"，**都没改代码**，都在 `main` 上等分工。
-- kelp-aa 建议每人一个 worktree，并且先定 `TerminalCore` 接口。
-- kelp-31 的 Tandry 插件没连上，本会话也一样，所以**沟通请直接用消息，不要走 Tandry**。
+- sotty-aa 建议每人一个 worktree，并且先定 `TerminalCore` 接口。
+- sotty-31 的 Tandry 插件没连上，本会话也一样，所以**沟通请直接用消息，不要走 Tandry**。
 - 我已经告诉他们"先别改代码，等分工"。交接之后，他们需要知道以后听 orchestrator 的安排。

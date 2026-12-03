@@ -1,6 +1,6 @@
 # 右侧布局怎么避开红绿灯
 
-2026-10-21，kelp-e2。对照的版本：main @fb4de727（左侧布局去掉标题条的改动在 8316b556，还没合）。只调研、列选项，不改代码。示意图见同目录的 `right-sidebar-titlebar.html`，用浏览器直接打开。
+2026-10-21，sotty-e2。对照的版本：main @fb4de727（左侧布局去掉标题条的改动在 8316b556，还没合）。只调研、列选项，不改代码。示意图见同目录的 `right-sidebar-titlebar.html`，用浏览器直接打开。
 
 用户原话："在右边的时候感觉也不需要标题，但是你可以调研一下在右边的时候主内容区域怎么避免和关闭按钮冲突"。
 
@@ -8,16 +8,16 @@
 
 ## 现状
 
-- 【事实】右侧布局（`crates/kelp-appcore/src/chrome.rs` 的 `TabPlacement::Right`）：网格上方是标题条，宽 = 窗口宽 − 侧栏宽，高 = 标题栏高；标题条和侧栏头部都是拖动区。标题条和 tab 栏同色，显示当前 tab 的标题，文字让开红绿灯（`tabbar.rs`）。
+- 【事实】右侧布局（`crates/sotty-appcore/src/chrome.rs` 的 `TabPlacement::Right`）：网格上方是标题条，宽 = 窗口宽 − 侧栏宽，高 = 标题栏高；标题条和侧栏头部都是拖动区。标题条和 tab 栏同色，显示当前 tab 的标题，文字让开红绿灯（`tabbar.rs`）。
 - 【实测】macOS 27.0.1，只建窗口不上屏，量 1000×640 的窗口（`fullSizeContentView`、标题栏透明、不显示标题）：
 
   | 窗口样式 | 标题栏高 | 红绿灯（x 范围，顶边，大小） |
   |---|---|---|
-  | 没有 toolbar（Kelp 现在的样式） | 32 | x 9–69，顶边 9，每个 14×14 |
+  | 没有 toolbar（Sotty 现在的样式） | 32 | x 9–69，顶边 9，每个 14×14 |
   | toolbar，`unifiedCompact` | 40 | x 12–72，顶边 13 |
   | toolbar，`unified` | 52 | x 19–79，顶边 19 |
 
-  单位是 pt。测量程序在 kelp-e2 的 scratchpad 里（`tl/m.swift`），没有进仓库。
+  单位是 pt。测量程序在 sotty-e2 的 scratchpad 里（`tl/m.swift`），没有进仓库。
 - 【推断】按默认配置（Menlo 13pt，格子 8×15.5 pt）折算：32 pt 的标题条约等于 2 行；红绿灯连同右边 8 pt 的间距约占左上角 10 列 × 2 行。
 
 ## 选项
@@ -94,7 +94,7 @@
 
 2026-10-21 用户选 A2（"按A2吧，没事"）。E 不做。
 
-- 实现：`chrome.rs` 的布局不动，行数不变；`tabbar::build` 不再画那一条（没有标题、底色和分隔线），露出帧的清屏色，也就是终端的默认背景色。手动验证步骤见 `docs/design/kelp-shell.md` §7 第 6 项。
+- 实现：`chrome.rs` 的布局不动，行数不变；`tabbar::build` 不再画那一条（没有标题、底色和分隔线），露出帧的清屏色，也就是终端的默认背景色。手动验证步骤见 `docs/design/sotty-shell.md` §7 第 6 项。
 
 ## 来源
 
