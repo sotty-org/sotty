@@ -5,10 +5,14 @@
 //!
 //! - 画布 1024，方块是 n=5 的超椭圆（中心 512，半径 412，即 824 宽），描一圈 4 宽的浅灰边；
 //! - 投影：方块形状下移 12、模糊 σ=16（三次盒式模糊近似高斯）、黑色、不透明度 0.22；
-//! - 方块里的图案按"方块就是 1024 见方的画面"设计（`ART` 里的坐标），再缩进 824 的方块。
+//! - 方块里的图案按"方块就是 1024 见方的画面"设计（`art` 里的坐标），再缩进 824 的方块；
+//! - iOS 图标就是这个画面本身：1024 见方、铺满、不透明，圆角由系统裁，所以两个平台上
+//!   深色圆和 `>_` 占方块的比例相同。
 //!
-//! 输出 sotty-icon-<尺寸>.png（16 到 1024）和 Sotty.icns（用 macOS 的 iconutil 合成），提交在
-//! assets/icon/ 里，打包直接用 Sotty.icns。改了这里要重新生成并一起提交：
+//! 输出 sotty-icon-<尺寸>.png（16 到 1024）、Sotty.icns（用 macOS 的 iconutil 合成）和
+//! sotty-icon-ios.png，提交在 assets/icon/ 里，打包直接用 Sotty.icns；sotty-ios 仓库的
+//! App/Assets.xcassets/AppIcon.appiconset/AppIcon.png 是 sotty-icon-ios.png 的拷贝。
+//! 改了这里要重新生成并一起提交，再更新 sotty-ios 里那份：
 //!
 //!     cargo run -p sotty-render --example make_icon -- assets/icon
 
@@ -16,7 +20,7 @@ use std::{fs, path::Path, process::Command};
 
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
-    Point, PremultipliedColorU8, SpreadMode, Stroke, Transform,
+    Point, PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
 };
 
 const SIZES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
@@ -108,7 +112,24 @@ fn box_pass(src: &[f32], dst: &mut [f32], size: usize, r: isize, horizontal: boo
     }
 }
 
-fn render(size: u32) -> Pixmap {
+fn ground(top: f32, bottom: f32) -> Paint<'static> {
+    let mut fill = paint(Color::WHITE);
+    fill.shader = LinearGradient::new(
+        Point::from_xy(0.0, top),
+        Point::from_xy(0.0, bottom),
+        vec![
+            GradientStop::new(0.0, color(TILE_TOP)),
+            GradientStop::new(1.0, color(TILE_BOTTOM)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap();
+    fill
+}
+
+/// macOS 图标：画布里留透明边，方块和投影由图标自己画。
+fn render_mac(size: u32) -> Pixmap {
     let scale = size as f32 / 1024.0;
     let canvas = Transform::from_scale(scale, scale);
     let tile = squircle();
@@ -129,18 +150,7 @@ fn render(size: u32) -> Pixmap {
         *px = PremultipliedColorU8::from_rgba(0, 0, 0, a).unwrap();
     }
 
-    let mut fill = paint(Color::WHITE);
-    fill.shader = LinearGradient::new(
-        Point::from_xy(0.0, CENTER - RADIUS),
-        Point::from_xy(0.0, CENTER + RADIUS),
-        vec![
-            GradientStop::new(0.0, color(TILE_TOP)),
-            GradientStop::new(1.0, color(TILE_BOTTOM)),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    )
-    .unwrap();
+    let fill = ground(CENTER - RADIUS, CENTER + RADIUS);
     pixmap.fill_path(&tile, &fill, FillRule::Winding, canvas, None);
     let edge = Stroke {
         width: EDGE_WIDTH,
@@ -150,9 +160,26 @@ fn render(size: u32) -> Pixmap {
 
     // 图案：把 1024 见方的画面缩进方块。
     let k = 2.0 * RADIUS / 1024.0;
-    let art = canvas
-        .pre_translate(CENTER - RADIUS, CENTER - RADIUS)
-        .pre_scale(k, k);
+    draw_art(
+        &mut pixmap,
+        canvas
+            .pre_translate(CENTER - RADIUS, CENTER - RADIUS)
+            .pre_scale(k, k),
+    );
+    pixmap
+}
+
+/// iOS 图标：方块的画面铺满整张图，圆角由系统裁，不画投影和描边。
+fn render_ios() -> Pixmap {
+    let mut pixmap = Pixmap::new(1024, 1024).unwrap();
+    let full = Rect::from_xywh(0.0, 0.0, 1024.0, 1024.0).unwrap();
+    pixmap.fill_rect(full, &ground(0.0, 1024.0), Transform::identity(), None);
+    draw_art(&mut pixmap, Transform::identity());
+    pixmap
+}
+
+/// 画深色圆和 `>_`；`art` 把 1024 见方的画面放到目标位置。
+fn draw_art(pixmap: &mut Pixmap, art: Transform) {
     let disc = PathBuilder::from_circle(512.0, 512.0, art::DISC_RADIUS).unwrap();
     pixmap.fill_path(&disc, &paint(color(DISC)), FillRule::Winding, art, None);
 
@@ -191,16 +218,19 @@ fn render(size: u32) -> Pixmap {
         art,
         None,
     );
-    pixmap
 }
 
 fn write_png(path: &Path, pixmap: &Pixmap) {
+    // 不透明的图（iOS 图标）写成 RGB：App Store 拒收带 alpha 通道的 app 图标。
+    let opaque = pixmap.pixels().iter().all(|p| p.alpha() == 255);
     let data: Vec<u8> = pixmap
         .pixels()
         .iter()
         .flat_map(|p| {
             let c = p.demultiply();
             [c.red(), c.green(), c.blue(), c.alpha()]
+                .into_iter()
+                .take(if opaque { 3 } else { 4 })
         })
         .collect();
     let mut encoder = png::Encoder::new(
@@ -208,7 +238,11 @@ fn write_png(path: &Path, pixmap: &Pixmap) {
         pixmap.width(),
         pixmap.height(),
     );
-    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_color(if opaque {
+        png::ColorType::Rgb
+    } else {
+        png::ColorType::Rgba
+    });
     encoder.set_depth(png::BitDepth::Eight);
     encoder
         .write_header()
@@ -228,7 +262,7 @@ fn main() {
     fs::create_dir_all(&iconset).unwrap();
     for size in SIZES {
         let path = out.join(format!("sotty-icon-{size}.png"));
-        write_png(&path, &render(size));
+        write_png(&path, &render_mac(size));
         for (points, suffix) in [(size, ""), (size / 2, "@2x")] {
             if [16, 32, 128, 256, 512].contains(&points) {
                 fs::copy(
@@ -247,4 +281,5 @@ fn main() {
         .unwrap();
     fs::remove_dir_all(&iconset).unwrap();
     assert!(status.success(), "iconutil failed");
+    write_png(&out.join("sotty-icon-ios.png"), &render_ios());
 }
