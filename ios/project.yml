@@ -11,6 +11,8 @@ settings:
     SWIFT_VERSION: "5.0"
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
     INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to the Mac terminal you paired with Sotty.
     INFOPLIST_KEY_NSCameraUsageDescription: Sotty uses the camera to scan the pairing code shown on your Mac.
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
