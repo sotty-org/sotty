@@ -257,14 +257,11 @@ public struct HostCatalog: Equatable {
     public var tabs: [TabInfo]?
     public var fonts: [HostFont]
     public var folders: [HostFolder]?
-    /// The terminal parser version the host streams replicas for; 0 when it only sends rendered states.
-    public var replica: Int
     /// The Mac's home folder: the last of `folders`.
     public var homeFolder: HostFolder? { folders?.last }
     public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [HostFont] = [],
-                folders: [HostFolder]? = nil, replica: Int = 0) {
+                folders: [HostFolder]? = nil) {
         self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts; self.folders = folders
-        self.replica = replica
     }
     public static let empty = HostCatalog()
 }
@@ -364,8 +361,10 @@ public enum MirrorFrame: Equatable {
     case snapshot(seq: UInt64, data: Data, cellWidth: Int, cellHeight: Int)
     case output(seq: UInt64, data: Data)
     case resize(seq: UInt64, cols: Int, rows: Int, cellWidth: Int, cellHeight: Int)
+    /// The host's state when the stream reaches `seq`; a replica there that disagrees starts over.
+    case digest(seq: UInt64, value: UInt64)
     fileprivate struct Wire: Decodable {
-        var kind: String; var seq: UInt64; var data: String?
+        var kind: String; var seq: UInt64; var data: String?; var value: String?
         var cols: Int?; var rows: Int?; var cell_width: Int?; var cell_height: Int?
     }
     fileprivate init(_ w: Wire) throws {
@@ -376,6 +375,9 @@ public enum MirrorFrame: Equatable {
         case ("resize", _):
             guard let cols = w.cols, let rows = w.rows, (1...4096).contains(cols), (1...4096).contains(rows) else { throw ClientError.protocolError }
             self = .resize(seq: w.seq, cols: cols, rows: rows, cellWidth: cells.0, cellHeight: cells.1)
+        case ("digest", _):
+            guard let value = w.value.flatMap({ UInt64($0, radix: 16) }) else { throw ClientError.protocolError }
+            self = .digest(seq: w.seq, value: value)
         default: throw ClientError.protocolError
         }
     }
@@ -402,7 +404,7 @@ public struct ClientRequest: Encodable {
     public var window: WindowChoice? = nil
     public var tab: UInt64? = nil
     /// `mirror`: the parser version the replica speaks, and where it can continue from.
-    public var replica: Int? = nil
+    public var replica: String? = nil
     public var from: UInt64? = nil
     public init(id: UInt64, type: String) { self.id = id; self.type = type }
     public mutating func setGeometry(_ size: Geometry) {
@@ -443,7 +445,7 @@ public enum ServerMessage {
             var status: String?; var written: Int?; var code: String?; var message: String?
             var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<HostFont>]?; var folders: [Lossy<HostFolder>]?; var tab: UInt64?
             var font: String?; var offset: UInt64?; var total: UInt64?; var data: String?
-            var replica: Int?; var frames: [MirrorFrame.Wire]?
+            var frames: [MirrorFrame.Wire]?
         }
         let decoder = JSONDecoder()
         let e = try decoder.decode(Envelope.self, from: data)
@@ -460,8 +462,7 @@ public enum ServerMessage {
                 var keys = Set<String>()
                 return Array(list.compactMap(\.value).filter { $0.isValid && keys.insert($0.key).inserted }.prefix(HostFolder.limit))
             }
-            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts, folders: folders,
-                                                         replica: e.replica ?? 0))
+            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts, folders: folders))
         case "mirror":
             guard let view = e.view, let frames = e.frames else { throw ClientError.protocolError }
             return .mirror(view: view, frames: try frames.map(MirrorFrame.init))

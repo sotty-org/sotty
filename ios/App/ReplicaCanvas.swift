@@ -6,7 +6,7 @@ import SottyClientCore
 /// A replica of one Mac terminal in the phone's Rust core (sotty's crates/sotty-mobile): the same
 /// parser as the Mac, fed the host's stream in order.
 @MainActor final class RustReplica: TerminalReplica {
-    static let version = Int(sotty_replica_version())
+    static let version = String(cString: sotty_replica_version())
     let raw = sotty_replica_new()!
     deinit { sotty_replica_free(raw) }
     var position: UInt64? { sotty_replica_ready(raw) ? sotty_replica_seq(raw) : nil }
@@ -19,6 +19,8 @@ import SottyClientCore
             return bytes(data) { sotty_replica_snapshot(raw, $0, $1, seq, UInt16(clamping: width), UInt16(clamping: height)) }
         case .output(let seq, let data):
             return bytes(data) { sotty_replica_output(raw, $0, $1, seq) }
+        case .digest(let seq, let value):
+            return sotty_replica_check(raw, seq, value)
         case .resize(let seq, let cols, let rows, let width, let height):
             return sotty_replica_resize(raw, UInt16(clamping: cols), UInt16(clamping: rows), UInt16(clamping: width),
                                         UInt16(clamping: height), seq)

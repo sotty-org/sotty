@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 public protocol WireTransport: AnyObject {
     func start()
@@ -130,9 +131,9 @@ extension TerminalBackend {
     private var replicas: [UInt64: TerminalReplica] = [:]
     @ObservationIgnored private var replicaOrder: [UInt64] = []
     public var replica: TerminalReplica? { selectedTerminal.flatMap { replicas[$0] } }
-    /// Set by the app when it links a replica core: the parser version it speaks and how to make one.
-    /// Hosts that stream that version get `mirror`; others, and an app without one, get `watch`.
-    @ObservationIgnored public var replicaVersion = 0
+    /// Set by the app when it links a replica core: its version (a hash of the terminal kernel's
+    /// sources, which the Mac's must equal) and how to make one. Without one, panes are watched as states.
+    @ObservationIgnored public var replicaVersion = ""
     @ObservationIgnored public var makeReplica: (@MainActor () -> TerminalReplica)?
     @ObservationIgnored private var transport: WireTransport?
     @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
@@ -180,6 +181,7 @@ extension TerminalBackend {
     /// and answers up to 10 seconds later.
     public static let tabRequestTimeout: TimeInterval = 15
     public static let stateTooLargeMessage = "This pane is too large to show on this phone."
+    public static let replicaVersionMessage = "Sotty on your Mac and on this iPhone are different builds. Update both to the same version."
     @ObservationIgnored private var fontInFlight: (id: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
     @ObservationIgnored private var fontWaiting: (font: String, offset: UInt64, completion: (Result<FontChunk, FontFetchError>) -> Void)?
 
@@ -238,7 +240,7 @@ extension TerminalBackend {
         // Show the last snapshot of this pane until the new watch delivers, instead of a blank canvas.
         state = snapshots[terminal]
         var request: ClientRequest
-        if replicaVersion > 0, catalog.replica == replicaVersion, let makeReplica {
+        if let makeReplica {
             let replica = replicas[terminal] ?? makeReplica()
             replicas[terminal] = replica
             replicaOrder.removeAll { $0 == terminal }; replicaOrder.append(terminal)
@@ -494,6 +496,9 @@ extension TerminalBackend {
     private func mirrored(view: UInt64, frames: [MirrorFrame]) {
         guard view == self.view, let terminal = selectedTerminal, let replica else { return }
         guard frames.allSatisfy(replica.apply) else {
+            // A digest mismatch drops the replica (no position: the host sends a snapshot); a gap keeps
+            // it and continues from where it is. Either way the host gets told by the new request.
+            Self.log.notice("Replica of terminal \(terminal) restarts \(replica.position.map { "from \($0)" } ?? "from a snapshot")")
             closeView(); select(terminal); return
         }
         guard let position = replica.position else { return }
@@ -501,6 +506,7 @@ extension TerminalBackend {
         var ack = make("mirror_ack"); ack.view = view; ack.seq = position
         transport?.send(ack)
     }
+    private static let log = Logger(subsystem: "app.sotty.ios", category: "replica")
     /// Test hook: the cached snapshot for a terminal.
     func snapshot(for terminal: UInt64) -> TerminalState? { snapshots[terminal] }
     private func make(_ type: String) -> ClientRequest { nextID += 1; return ClientRequest(id: nextID, type: type) }
@@ -623,6 +629,8 @@ extension TerminalBackend {
                         selectionGeneration += 1; selectedTerminal = nil; state = nil
                     }
                     refresh()
+                case .watch(let terminal, let generation) where code == "Unsupported":
+                    if terminal == selectedTerminal, generation == selectionGeneration { error = Self.replicaVersionMessage }
                 case .operation(let failedLease) where failedLease == lease:
                     release(); error = "Control expired or the host rejected the operation."
                 case .font: finishFontRequest(id, .failure(.host(code)))
