@@ -180,13 +180,24 @@ struct TabTerminalView: View {
         }
     }
 
+    /// The Mac's own terminal, replicated, when the host streams it; otherwise the states it renders.
+    @ViewBuilder private func surface(_ focused: UInt64) -> some View {
+        let tapped = { if backend.isControlling { keyboardVisible = true } }
+        let swiped = { (step: Int) in
+            if let tab, let next = TabLayout.adjacentPane(in: tab, from: focused, step: step) { focus(next) }
+        }
+        if backend.selectedTerminal == focused, let replica = backend.replica as? RustReplica {
+            ReplicaCanvas(replica: replica, geometryChanged: backend.resize, tapped: tapped, swiped: swiped,
+                          wheel: backend.isControlling ? { backend.input(.wheel(lines: $0, col: $1, row: $2)) } : nil)
+        } else {
+            TerminalCanvas(state: state, painter: model.painter, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
+                           tapped: tapped, swiped: swiped)
+        }
+    }
+
     private func canvas(_ focused: UInt64) -> some View {
         Group {
-            TerminalCanvas(state: state, painter: model.painter, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
-                           tapped: { if backend.isControlling { keyboardVisible = true } },
-                           swiped: { step in
-                               if let tab, let next = TabLayout.adjacentPane(in: tab, from: focused, step: step) { focus(next) }
-                           })
+            surface(focused)
             .contextMenu {
                 if backend.isControlling {
                     PasteButton(payloadType: String.self) { values in

@@ -29,6 +29,15 @@ public enum FontFetchError: Error, Equatable {
     func fetchFontChunk(font: String, offset: UInt64, completion: @escaping (Result<FontChunk, FontFetchError>) -> Void)
 }
 
+/// A terminal kept in step with one on the Mac by a replica stream. The app supplies it (the parser
+/// and renderer are the phone's Rust core); the backend only feeds it frames in order.
+@MainActor public protocol TerminalReplica: AnyObject {
+    /// Applies one frame; false when the frame does not continue this replica.
+    func apply(_ frame: MirrorFrame) -> Bool
+    /// Where the next frame starts; nil before the first snapshot.
+    var position: UInt64? { get }
+}
+
 /// Everything the UI needs from a host connection. Views depend on this protocol only;
 /// `DirectBackend` is the one implementation today.
 @MainActor public protocol TerminalBackend: AnyObject, Observable, FontChunkSource {
@@ -45,6 +54,8 @@ public enum FontFetchError: Error, Equatable {
     var selectedTerminal: UInt64? { get }
     /// The selected terminal's newest state, or its last snapshot while a new watch starts.
     var state: TerminalState? { get }
+    /// The selected terminal's replica when the host streams one; then `state` is not updated.
+    var replica: TerminalReplica? { get }
     /// Smoothed request round trip, when measured.
     var latency: TimeInterval? { get }
     var error: String? { get }
@@ -114,6 +125,15 @@ extension TerminalBackend {
     public private(set) var newTabs: Set<UInt64> = []
     public private(set) var openingTabs: Set<UInt64> = []
 
+    /// Replicas of the panes watched on this connection, the selected one included, at most
+    /// `snapshotLimit`; a pane watched again continues from where its replica is.
+    private var replicas: [UInt64: TerminalReplica] = [:]
+    @ObservationIgnored private var replicaOrder: [UInt64] = []
+    public var replica: TerminalReplica? { selectedTerminal.flatMap { replicas[$0] } }
+    /// Set by the app when it links a replica core: the parser version it speaks and how to make one.
+    /// Hosts that stream that version get `mirror`; others, and an app without one, get `watch`.
+    @ObservationIgnored public var replicaVersion = 0
+    @ObservationIgnored public var makeReplica: (@MainActor () -> TerminalReplica)?
     @ObservationIgnored private var transport: WireTransport?
     @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
     @ObservationIgnored private var connectionGeneration: UInt64 = 0
@@ -198,7 +218,7 @@ extension TerminalBackend {
         if control != .viewOnly { control = .viewOnly }
         catalog = .empty; sections = []; catalogLoaded = false; homeDirectory = nil; state = nil; selectedTerminal = nil; view = nil; viewRevision = nil
         lease = nil; sequence = 0; latency = nil
-        snapshots.removeAll(); snapshotOrder.removeAll()
+        snapshots.removeAll(); snapshotOrder.removeAll(); replicas.removeAll(); replicaOrder.removeAll()
         failFontRequests()
         tabGeneration += 1; limiter = TabRequestLimiter(); awaiting.removeAll(); marks = NewTabMarks()
         if tabRequest != .idle { tabRequest = .idle }
@@ -217,8 +237,17 @@ extension TerminalBackend {
         selectedTerminal = terminal
         // Show the last snapshot of this pane until the new watch delivers, instead of a blank canvas.
         state = snapshots[terminal]
-        var request = make("watch")
-        request.terminal = terminal; request.rows = 256
+        var request: ClientRequest
+        if replicaVersion > 0, catalog.replica == replicaVersion, let makeReplica {
+            let replica = replicas[terminal] ?? makeReplica()
+            replicas[terminal] = replica
+            replicaOrder.removeAll { $0 == terminal }; replicaOrder.append(terminal)
+            while replicaOrder.count > Self.snapshotLimit { replicas.removeValue(forKey: replicaOrder.removeFirst()) }
+            request = make("mirror"); request.replica = replicaVersion; request.from = replica.position
+        } else {
+            request = make("watch"); request.rows = 256
+        }
+        request.terminal = terminal
         send(request, action: .watch(terminal, selectionGeneration))
     }
     public func acquire() {
@@ -417,7 +446,7 @@ extension TerminalBackend {
             // unwatch is on its way the one view the host has for this connection is the one on
             // screen. Otherwise it may be the view being unwatched; the catalog then tells.
             if view != nil, !pending.values.contains(where: { if case .unwatch = $0.0 { return true } else { return false } }) {
-                if let selectedTerminal { snapshots.removeValue(forKey: selectedTerminal); snapshotOrder.removeAll { $0 == selectedTerminal } }
+                if let selectedTerminal { forget(selectedTerminal) }
                 view = nil; viewRevision = nil; selectionGeneration += 1; selectedTerminal = nil; state = nil
             }
             refresh()
@@ -454,6 +483,23 @@ extension TerminalBackend {
         snapshots[terminal] = snapshot
         snapshotOrder.removeAll { $0 == terminal }; snapshotOrder.append(terminal)
         while snapshotOrder.count > Self.snapshotLimit { snapshots.removeValue(forKey: snapshotOrder.removeFirst()) }
+    }
+    private func forget(_ terminal: UInt64) {
+        snapshots.removeValue(forKey: terminal); snapshotOrder.removeAll { $0 == terminal }
+        replicas.removeValue(forKey: terminal); replicaOrder.removeAll { $0 == terminal }
+    }
+    /// Feeds a replica stream to the selected pane's replica and acknowledges what it took. A frame
+    /// that does not continue the replica means something was lost: the pane is watched again, from
+    /// where the replica is, and the host sends a snapshot if it cannot continue from there.
+    private func mirrored(view: UInt64, frames: [MirrorFrame]) {
+        guard view == self.view, let terminal = selectedTerminal, let replica else { return }
+        guard frames.allSatisfy(replica.apply) else {
+            closeView(); select(terminal); return
+        }
+        guard let position = replica.position else { return }
+        // Not a request: the host does not answer it, so it is not tracked for the timeout.
+        var ack = make("mirror_ack"); ack.view = view; ack.seq = position
+        transport?.send(ack)
     }
     /// Test hook: the cached snapshot for a terminal.
     func snapshot(for terminal: UInt64) -> TerminalState? { snapshots[terminal] }
@@ -533,8 +579,7 @@ extension TerminalBackend {
             syncOpening()
             updateMarks()
             let live = Set(newCatalog.terminals.filter { !$0.exited }.map(\.terminal))
-            for terminal in snapshotOrder where !live.contains(terminal) { snapshots.removeValue(forKey: terminal) }
-            snapshotOrder.removeAll { !live.contains($0) }
+            for terminal in Set(snapshotOrder + replicaOrder) where !live.contains(terminal) { forget(terminal) }
             if let selectedTerminal, !live.contains(selectedTerminal), !isAwaited(selectedTerminal) {
                 closeView(); self.selectedTerminal = nil; state = nil
             }
@@ -574,7 +619,7 @@ extension TerminalBackend {
                     // The pane closed before the watch arrived, for example a tab the Mac closed
                     // after the phone gave up closing it. Nothing to show; the catalog catches up.
                     if terminal == selectedTerminal, generation == selectionGeneration {
-                        snapshots.removeValue(forKey: terminal); snapshotOrder.removeAll { $0 == terminal }
+                        forget(terminal)
                         selectionGeneration += 1; selectedTerminal = nil; state = nil
                     }
                     refresh()
@@ -592,6 +637,7 @@ extension TerminalBackend {
         case .tabClosed(let id, let tab):
             guard case .tab(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
             tabClosed(tab, generation: generation)
+        case .mirror(let view, let frames): mirrored(view: view, frames: frames)
         case .fontChunk(let id, let chunk):
             guard case .font? = pending.removeValue(forKey: id)?.0 else { return }
             finishFontRequest(id, .success(chunk))

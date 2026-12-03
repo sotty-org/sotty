@@ -257,11 +257,14 @@ public struct HostCatalog: Equatable {
     public var tabs: [TabInfo]?
     public var fonts: [HostFont]
     public var folders: [HostFolder]?
+    /// The terminal parser version the host streams replicas for; 0 when it only sends rendered states.
+    public var replica: Int
     /// The Mac's home folder: the last of `folders`.
     public var homeFolder: HostFolder? { folders?.last }
     public init(terminals: [TerminalInfo] = [], control: HostControl = .local, tabs: [TabInfo]? = nil, fonts: [HostFont] = [],
-                folders: [HostFolder]? = nil) {
+                folders: [HostFolder]? = nil, replica: Int = 0) {
         self.terminals = terminals; self.control = control; self.tabs = tabs; self.fonts = fonts; self.folders = folders
+        self.replica = replica
     }
     public static let empty = HostCatalog()
 }
@@ -330,13 +333,16 @@ public struct TerminalState: Codable, Equatable {
 }
 
 public enum TerminalInput {
-    case text(String), paste(String), key(String, mods: Int), focus(Bool)
+    /// `wheel`: `lines` positive scrolls back, at the cell under the finger. The host turns it into
+    /// what the program asked for (mouse wheel or arrow keys).
+    case text(String), paste(String), key(String, mods: Int), focus(Bool), wheel(lines: Int, col: Int, row: Int)
     public var wirePayload: InputPayload {
         switch self {
         case .text(let s): return InputPayload(kind: "text", text: s)
         case .paste(let s): return InputPayload(kind: "paste", text: s)
         case .key(let k, let mods): return InputPayload(kind: "key", key: k, mods: mods)
         case .focus(let f): return InputPayload(kind: "focus", focused: f)
+        case .wheel(let lines, let col, let row): return InputPayload(kind: "wheel", lines: lines, col: col, row: row)
         }
     }
 }
@@ -346,6 +352,33 @@ public struct InputPayload: Encodable {
     var key: String? = nil
     var mods: Int? = nil
     var focused: Bool? = nil
+    var lines: Int? = nil
+    var col: Int? = nil
+    var row: Int? = nil
+}
+
+/// One step of a replica stream. `seq` is the stream position the frame starts at; a frame that
+/// does not start where the replica is means the stream must be subscribed again.
+public enum MirrorFrame: Equatable {
+    /// The host's terminal exported; replaces the replica. Cell pixels are the host's.
+    case snapshot(seq: UInt64, data: Data, cellWidth: Int, cellHeight: Int)
+    case output(seq: UInt64, data: Data)
+    case resize(seq: UInt64, cols: Int, rows: Int, cellWidth: Int, cellHeight: Int)
+    fileprivate struct Wire: Decodable {
+        var kind: String; var seq: UInt64; var data: String?
+        var cols: Int?; var rows: Int?; var cell_width: Int?; var cell_height: Int?
+    }
+    fileprivate init(_ w: Wire) throws {
+        let cells = (w.cell_width ?? 0, w.cell_height ?? 0)
+        switch (w.kind, w.data.flatMap { Data(base64Encoded: $0) }) {
+        case ("snapshot", let data?): self = .snapshot(seq: w.seq, data: data, cellWidth: cells.0, cellHeight: cells.1)
+        case ("output", let data?): self = .output(seq: w.seq, data: data)
+        case ("resize", _):
+            guard let cols = w.cols, let rows = w.rows, (1...4096).contains(cols), (1...4096).contains(rows) else { throw ClientError.protocolError }
+            self = .resize(seq: w.seq, cols: cols, rows: rows, cellWidth: cells.0, cellHeight: cells.1)
+        default: throw ClientError.protocolError
+        }
+    }
 }
 public struct ClientRequest: Encodable {
     public let id: UInt64
@@ -368,6 +401,9 @@ public struct ClientRequest: Encodable {
     /// Set only on `new_tab`, where `.any` is sent as an explicit null.
     public var window: WindowChoice? = nil
     public var tab: UInt64? = nil
+    /// `mirror`: the parser version the replica speaks, and where it can continue from.
+    public var replica: Int? = nil
+    public var from: UInt64? = nil
     public init(id: UInt64, type: String) { self.id = id; self.type = type }
     public mutating func setGeometry(_ size: Geometry) {
         cols = size.cols; rows = size.rows; cell_width = size.cellWidth; cell_height = size.cellHeight
@@ -399,6 +435,7 @@ public enum ServerMessage {
     case fontChunk(id: UInt64, chunk: FontChunk)
     case tabOpened(id: UInt64, tab: UInt64, terminal: UInt64)
     case tabClosed(id: UInt64, tab: UInt64)
+    case mirror(view: UInt64, frames: [MirrorFrame])
     public static func decode(_ data: Data) throws -> Self {
         struct Envelope: Decodable {
             var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?
@@ -406,6 +443,7 @@ public enum ServerMessage {
             var status: String?; var written: Int?; var code: String?; var message: String?
             var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<HostFont>]?; var folders: [Lossy<HostFolder>]?; var tab: UInt64?
             var font: String?; var offset: UInt64?; var total: UInt64?; var data: String?
+            var replica: Int?; var frames: [MirrorFrame.Wire]?
         }
         let decoder = JSONDecoder()
         let e = try decoder.decode(Envelope.self, from: data)
@@ -422,7 +460,11 @@ public enum ServerMessage {
                 var keys = Set<String>()
                 return Array(list.compactMap(\.value).filter { $0.isValid && keys.insert($0.key).inserted }.prefix(HostFolder.limit))
             }
-            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts, folders: folders))
+            return .catalog(id: id, catalog: HostCatalog(terminals: terminals, control: control, tabs: tabs, fonts: fonts, folders: folders,
+                                                         replica: e.replica ?? 0))
+        case "mirror":
+            guard let view = e.view, let frames = e.frames else { throw ClientError.protocolError }
+            return .mirror(view: view, frames: try frames.map(MirrorFrame.init))
         case "tab_opened":
             guard let id = e.id, let tab = e.tab, let terminal = e.terminal else { throw ClientError.protocolError }
             return .tabOpened(id: id, tab: tab, terminal: terminal)

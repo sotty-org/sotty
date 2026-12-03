@@ -67,6 +67,7 @@ extension TerminalInput: Equatable {
         case let (.text(x), .text(y)), let (.paste(x), .paste(y)): return x == y
         case let (.key(k1, m1), .key(k2, m2)): return k1 == k2 && m1 == m2
         case let (.focus(x), .focus(y)): return x == y
+        case let (.wheel(l1, c1, r1), .wheel(l2, c2, r2)): return l1 == l2 && c1 == c2 && r1 == r2
         default: return false
         }
     }

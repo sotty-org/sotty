@@ -17,6 +17,8 @@
 
 需要 Xcode 16 以上（同步文件夹）和 Swift。
 
+App 链接 sotty 的 `crates/sotty-mobile`（手机上的终端副本和 Mac 同一套解析、渲染）：构建 App 之前先跑 `scripts/build-mobile.sh`，它在 `Frameworks/SottyMobile.xcframework`（不进 git）编出真机和模拟器两份。默认用旁边的 `../sotty` 检出，`SOTTY_DIR` 可以换。模拟器只有 arm64。
+
 ```sh
 swift test
 xcodebuild -project Sotty.xcodeproj -scheme Sotty -sdk iphonesimulator \

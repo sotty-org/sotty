@@ -2,7 +2,12 @@ import SwiftUI
 import SottyClientCore
 
 @main struct SottyApp: App {
-    @State private var model = AppModel(backend: DirectBackend())
+    @State private var model = AppModel(backend: {
+        let backend = DirectBackend()
+        backend.replicaVersion = RustReplica.version
+        backend.makeReplica = { RustReplica() }
+        return backend
+    }())
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup {
