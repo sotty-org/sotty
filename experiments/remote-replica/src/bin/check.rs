@@ -4,6 +4,9 @@
 //!
 //! 主副本按录制喂完全部输出和尺寸变化。在 CUTS 个位置（两次 PTY 读之间，Mac 发快照的地方）各切一刀：
 //! 从切点的导出建副本，再喂剩下的；最后两份的导出必须逐字节相同。顺带量快照的大小和导出、导入的耗时。
+//!
+//! 环境变量：`SABOTAGE=1` 让副本漏掉切点之后的第一次改尺寸，用来确认比对能发现不一致；
+//! `SNAPSHOT=路径` 把主副本最后的导出写进这个文件。
 
 use std::time::{Duration, Instant};
 
@@ -53,6 +56,10 @@ fn main() {
         feed(&mut primary, e, base);
     }
     let want = export(&primary);
+    if let Ok(path) = std::env::var("SNAPSHOT") {
+        std::fs::write(path, &want).unwrap();
+    }
+    let sabotage = std::env::var_os("SABOTAGE").is_some();
     println!(
         "recording: {} events, {} output bytes, {} resizes; final history {} rows, export {} bytes",
         events.len(),
@@ -82,8 +89,13 @@ fn main() {
         let mut replica = Terminal::import_state(&mut &snap[..], config()).unwrap();
         let imported = t1.elapsed();
         let history = replica.history();
+        let mut skipped = !sabotage;
         for e in &events[at..] {
             feed(&mut host, e, base);
+            if !skipped && matches!(e, Event::Resize { .. }) {
+                skipped = true;
+                continue;
+            }
             feed(&mut replica, e, base);
         }
         let ok = export(&replica) == want && export(&host) == want;
