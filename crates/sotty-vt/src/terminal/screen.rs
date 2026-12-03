@@ -211,7 +211,8 @@ impl Screen {
 impl Screen {
     /// SCREEN 段：光标、字符集、保存的光标、kitty 键盘栈、保护模式、视口 pin、页链表的头。页另外一页
     /// 一段（[`PageList::export_page`]）。
-    pub(crate) fn export(&self, out: &mut Out) {
+    /// 写 SCREEN 段，页链表从第 `from` 页起（[`PageList::export_from`]）。
+    pub(crate) fn export(&self, from: usize, out: &mut Out) {
         export_cursor(out, &self.cursor);
         export_charsets(out, &self.charsets);
         out.b(self.saved.is_some());
@@ -229,7 +230,7 @@ impl Screen {
         });
         out.u(self.viewport_pin.row);
         out.u(self.viewport_pin.col.into());
-        self.pages.export_head(out);
+        self.pages.export_head(from, out);
     }
 
     /// 读 SCREEN 段。页链表要接着一页一页读（[`ListImport`]），读完用 [`Screen::with_pages`] 装上。
