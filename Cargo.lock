@@ -2610,6 +2610,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sotty-mobile"
+version = "0.1.0"
+dependencies = [
+ "sotty-core",
+ "sotty-render",
+ "sotty-vt",
+ "wgpu",
+]
+
+[[package]]
 name = "sotty-rec"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,4 @@
+module SottyMobile {
+    header "sotty_mobile.h"
+    export *
+}

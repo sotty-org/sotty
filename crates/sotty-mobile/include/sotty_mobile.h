@@ -1,0 +1,36 @@
+// Sotty 的 iPhone 端核心（crates/sotty-mobile）。全部在主线程上调用。
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct Replica SottyReplica;
+typedef struct View SottyView;
+
+// 副本：Mac 发来的快照、输出、改尺寸按位置接上。返回 false 表示接不上（位置不对、还没有快照、
+// 快照读不进来），外壳要重新订阅拿新快照。
+SottyReplica *sotty_replica_new(void);
+void sotty_replica_free(SottyReplica *r);
+bool sotty_replica_snapshot(SottyReplica *r, const uint8_t *data, uintptr_t len, uint64_t seq);
+bool sotty_replica_output(SottyReplica *r, const uint8_t *data, uintptr_t len, uint64_t seq);
+bool sotty_replica_resize(SottyReplica *r, uint16_t cols, uint16_t rows, uint64_t seq);
+// 下一帧应该从哪个位置开始，也是回给 Mac 的确认位置。
+uint64_t sotty_replica_seq(const SottyReplica *r);
+bool sotty_replica_ready(const SottyReplica *r);
+// 拖动该交给程序（发 wheel 给 Mac），而不是滚副本的历史。
+bool sotty_replica_wants_wheel(const SottyReplica *r);
+// 本地滚历史，正数往回看。
+void sotty_replica_scroll(SottyReplica *r, int32_t lines);
+void sotty_replica_scroll_to_bottom(SottyReplica *r);
+
+// 渲染器，画在 layer（CAMetalLayer）上；尺寸是物理像素。没有 GPU 时返回 NULL。
+SottyView *sotty_view_new(void *layer, uint32_t width, uint32_t height, double scale,
+                          const char *family, float size_pt);
+void sotty_view_free(SottyView *v);
+void sotty_view_resize(SottyView *v, uint32_t width, uint32_t height, double scale);
+void sotty_view_grid(const SottyView *v, uint16_t *cols, uint16_t *rows);
+void sotty_view_cell_at(const SottyView *v, double x, double y, uint16_t *col, uint16_t *row);
+double sotty_view_line_height(const SottyView *v);
+// 副本或画布变了就画一帧；画了返回 true。
+bool sotty_view_draw(SottyView *v, SottyReplica *r);
+// 上一帧的视口（离底部多少行、历史多少行）和背景色 0xRRGGBB。
+void sotty_view_status(const SottyView *v, uint32_t *offset, uint32_t *history, uint32_t *background);
