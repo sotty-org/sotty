@@ -144,8 +144,8 @@ pub const REPLICA_VERSION: u32 = 1;
 pub enum MirrorFrame {
     /// `advance` 吃进的字节。相连的几次合成一帧。
     Output { at: u64, bytes: Vec<u8> },
-    /// `resize` 的格子数。像素尺寸各端用自己的。
-    Resize { at: u64, cols: u16, rows: u16 },
+    /// `resize` 的尺寸，连同格子的像素：图片占几格、放图以后光标走几行按它算，副本要和宿主一样。
+    Resize { at: u64, size: GridSize },
 }
 
 impl MirrorFrame {

@@ -213,10 +213,13 @@ pub enum Response {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MirrorFrame {
-    /// Host 内核的导出（只带最近一段历史），副本整个换成它；`seq` 是它在流里的位置。
+    /// Host 内核的导出（只带最近一段历史），副本整个换成它；`seq` 是它在流里的位置。格子的像素
+    /// 尺寸不在导出里，副本按这里的建（图片占几格按它算）。
     Snapshot {
         seq: u64,
         data: String,
+        cell_width: u16,
+        cell_height: u16,
     },
     Output {
         seq: u64,
@@ -226,6 +229,8 @@ pub enum MirrorFrame {
         seq: u64,
         cols: u16,
         rows: u16,
+        cell_width: u16,
+        cell_height: u16,
     },
 }
 

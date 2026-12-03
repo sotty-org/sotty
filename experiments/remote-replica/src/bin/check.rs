@@ -10,6 +10,7 @@
 //! 环境变量：`RECENT=N` 快照只带最近 N 行历史；`LIMIT=字节` 是日志留多少输出（默认 1 MiB）；
 //! `LAG=N` 每 N 条事件才读一次，`WINDOW=字节` 每次最多读多少，落后到日志外面就重取快照（resyncs）；
 //! `SABOTAGE=1` 让副本丢掉切点之后第一帧输出的前 100 个字节，用来确认比对能发现不一致；
+//! `CLEAR=i` 喂完第 i 条事件以后两边都清屏（Mac 上的 ⌘K，不经过流）；
 //! `SNAPSHOT=路径` 把主副本最后的导出写进这个文件。
 
 use std::time::{Duration, Instant};
@@ -81,8 +82,16 @@ fn main() {
     let config = || remote_replica::config(cols, rows);
 
     let mut primary = Terminal::new(config());
-    for e in &events {
+    // CLEAR=i：喂完第 i 条事件以后，两份都像在 Mac 上按了 ⌘K 一样清屏（不经过流）。
+    let clear: Option<usize> = std::env::var("CLEAR").ok().map(|s| s.parse().unwrap());
+    let cleared = |t: &mut Terminal, i: usize| {
+        if clear == Some(i) {
+            t.clear_to_start();
+        }
+    };
+    for (i, e) in events.iter().enumerate() {
         feed(&mut primary, e, base);
+        cleared(&mut primary, i);
     }
     let want = export(&primary, usize::MAX);
     let recent: usize = std::env::var("RECENT").map_or(usize::MAX, |s| s.parse().unwrap());
@@ -109,8 +118,9 @@ fn main() {
     for i in 1..=cuts {
         let at = events.len() * i / (cuts + 1);
         let mut host = Terminal::new(config());
-        for e in &events[..at] {
+        for (i, e) in events[..at].iter().enumerate() {
             feed(&mut host, e, base);
+            cleared(&mut host, i);
         }
         let t0 = Instant::now();
         let mut snap = Vec::new();
@@ -125,6 +135,7 @@ fn main() {
         let (mut frames, mut resyncs, mut sabotaged) = (Vec::new(), 0, !sabotage);
         for (n, e) in events[at..].iter().enumerate() {
             feed(&mut host, e, base);
+            cleared(&mut host, at + n);
             if (n + 1) % lag != 0 && n + 1 != events.len() - at {
                 continue;
             }
@@ -150,12 +161,7 @@ fn main() {
                             }
                             replica.advance(&bytes, base);
                         }
-                        MirrorFrame::Resize { cols, rows, .. } => replica.resize(GridSize {
-                            cols,
-                            rows,
-                            cell_width_px: 16,
-                            cell_height_px: 34,
-                        }),
+                        MirrorFrame::Resize { size, .. } => replica.resize(size),
                     }
                 }
                 assert_eq!(next, seq);

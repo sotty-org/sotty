@@ -161,11 +161,13 @@ sotty remote start --bind 0.0.0.0:9237 --host 192.168.1.2 --output "$HOME/sotty-
 - `catalog` 新增 `replica`：Host 内核的副本版本（`sotty_core::REPLICA_VERSION`）。旧 Host 不发，缺省 0，表示不支持；客户端只在它等于自己的版本时发 `mirror`。
 - `mirror`：`{"type":"mirror","id":N,"terminal":P,"replica":V,"from":S|null}`，不需要控制权。`replica` 不等于 Host 的版本时回 `error`（`Unsupported`）。和 `watch` 共用每连接 8 个 view 的上限，回 `watching`，用 `unwatch` 关。
 - 之后 Host 按顺序发 `{"type":"mirror","view":V,"frames":[…]}`。帧的 `kind`：
-  - `snapshot`（`seq`、`data`）：内核导出，base64，整个换掉副本；
+  - `snapshot`（`seq`、`data`、`cell_width`、`cell_height`）：内核导出，base64，整个换掉副本；格子的像素不在导出里，副本按这两个字段建（图片占几格按它算）；
   - `output`（`seq`、`data`）：PTY 输出，base64；
-  - `resize`（`seq`、`cols`、`rows`）：改尺寸。
+  - `resize`（`seq`、`cols`、`rows`、`cell_width`、`cell_height`）：改尺寸，Mac 只改字号时格子数不变、像素变。
 
   `seq` 是帧开始的位置，输出按字节计，一次改尺寸计 1；每帧接着前一帧。`from` 在 Host 的日志里（默认留最近 1 MiB 输出）时第一条就是后面的帧，不发快照，否则先发快照。快照最多 2 MiB 原始字节：先带 5,000 行历史，超了降到 1,000、200、0 行；连一屏都超了回 `error`（`StateTooLarge`）并停发。
 - `mirror_ack`：`{"type":"mirror_ack","id":N,"view":V,"seq":S}`，副本用到了哪里，不回复。每个 view 最多发出 512 KiB 还没确认的输出（`MIRROR_WINDOW`）和 4 条还没确认的 `mirror`（`MIRROR_IN_FLIGHT`），客户端每收到一条就确认。落后到 Host 的日志外面时 Host 自己重发快照。
+- `from` 只在 Host 没重启过时有意义（位置从 0 重新数）：客户端记下读到位置时的 `host_epoch`，重连的 `welcome` 里 epoch 一样才带 `from`。Host 只按 [上一份快照的位置, 已发出的位置] 之间的确认算窗口。
+- Host 不经输出改了终端（Mac 上 ⌘K、换主题、子进程退出、换光标样式、图片策略）时日志作废，每个副本收到一份新快照。
 - 一个终端没有副本 view 了，Host 放掉它的日志。
 - `input` 新增 kind `wheel`（`lines`、`col`、`row`）：手机上竖着拖了 `lines` 行（正数往回看），手指在第 `row` 行第 `col` 列。Host 按终端当前的模式处理，规则和 Mac 上的滚轮相同（`mouse::wheel_target`）：程序开了鼠标上报就编码成滚轮事件，备用屏幕开了 1007 就转成方向键，一次最多一屏；该滚视口的时候什么也不发，手机滚自己的副本。和别的输入一样要控制权。旧 Host 不认识这个 kind，会断开连接，客户端只在 catalog 有 `replica` 时发。

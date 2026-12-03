@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use sotty_core::MirrorFrame;
+use sotty_core::{GridSize, MirrorFrame};
 
 /// 一帧输出最多合并到这么大，读的时候从中间切开的拷贝不会太大。
 const MERGE: usize = 64 << 10;
@@ -49,9 +49,8 @@ impl Log {
         }
     }
 
-    pub(crate) fn resize(&mut self, at: u64, cols: u16, rows: u16) {
-        self.frames
-            .push_back(MirrorFrame::Resize { at, cols, rows });
+    pub(crate) fn resize(&mut self, at: u64, size: GridSize) {
+        self.frames.push_back(MirrorFrame::Resize { at, size });
     }
 
     /// 从位置 `from` 往后的帧，输出最多 `max_bytes` 字节（至少一个字节，不然读不动），追加到 `out`。

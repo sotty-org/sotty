@@ -511,6 +511,12 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    /// 宿主不经 `advance`、`resize` 改了状态（⌘K、换调色板……）：副本重放不出来，放掉日志。每个副本
+    /// 下一次读不到（`mirror_read` 返回 None），重新取快照。
+    fn break_mirror(&mut self) {
+        self.mirror = None;
+    }
+
     pub fn new(config: TermConfig) -> Terminal {
         let GridSize { cols, rows, .. } = config.size;
         let (cols, rows) = clamp_size(cols, rows);
@@ -878,6 +884,7 @@ impl TerminalCore for Terminal {
     }
 
     fn on_child_exit(&mut self) {
+        self.break_mirror();
         for change in self.st.status.end_of_program() {
             self.st.events.push(TermEvent::ProgramStatus(change));
         }
@@ -886,7 +893,7 @@ impl TerminalCore for Terminal {
 
     fn resize(&mut self, size: GridSize) {
         if let Some(m) = &mut self.mirror {
-            m.resize(self.pos, size.cols, size.rows);
+            m.resize(self.pos, size);
         }
         self.pos += 1;
         let (cols, rows) = clamp_size(size.cols, size.rows);
@@ -1157,6 +1164,7 @@ impl TerminalCore for Terminal {
     }
 
     fn set_image_policy(&mut self, policy: sotty_core::ImagePolicy) {
+        self.break_mirror();
         self.st.graphics.set_policy(policy);
         self.st.events.push(TermEvent::Damage);
     }
@@ -1164,12 +1172,14 @@ impl TerminalCore for Terminal {
     fn clear_to_start(&mut self) -> ClearOutcome {
         let outcome = self.st.clear_to_start();
         if outcome != ClearOutcome::Ignored {
+            self.break_mirror();
             self.st.events.push(TermEvent::Damage);
         }
         outcome
     }
 
     fn set_palette(&mut self, palette: &Palette) {
+        self.break_mirror();
         // 程序用 OSC 设过的颜色一起清掉。mode 2031：生效的颜色或明暗变了就通知，明暗没变也通知，
         // 程序收到后会重新查询颜色；一模一样的调色板不通知。
         let changed = self.st.palette != *palette;
@@ -1187,6 +1197,7 @@ impl TerminalCore for Terminal {
         if shape == self.st.default_cursor_shape {
             return;
         }
+        self.break_mirror();
         self.st.default_cursor_shape = shape;
         // 和 `set_palette` 一样再推一个 Damage，让宿主重画。
         if self.st.cursor_shape.is_none() {

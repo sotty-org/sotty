@@ -304,7 +304,7 @@ impl ListImport {
 
 impl PageList {
     /// 导出时从第几页开始，至少留 `history_rows` 行历史。整页地丢最老的；留下的第一行是软换行接下来的
-    /// 续行时多留一页，副本里不出现半截的逻辑行（resize 时它会重排得和主副本不同）。没有 scrollback
+    /// 续行时多留一页（最多几页），副本里不出现半截的逻辑行（resize 时它会重排得和主副本不同）。没有 scrollback
     /// 时不丢：那时最后一页里藏着的行另有算法（[`PageList::hidden`]）。
     pub(crate) fn export_from(&self, history_rows: usize) -> usize {
         if !self.keeps_history() {
@@ -316,12 +316,16 @@ impl PageList {
             from -= 1;
             kept = kept.saturating_sub(self.pages[from].rows().len());
         }
-        while from > 0
-            && self.pages[from]
+        // 最多多留 `MAX_BACKOFF` 页：一条巨大的单行（几 MB 的单行 JSON）不能把整个历史都带上。
+        const MAX_BACKOFF: usize = 4;
+        for _ in 0..MAX_BACKOFF {
+            let continues = self.pages[from]
                 .rows()
                 .first()
-                .is_some_and(|r| r.flags.contains(super::RowFlags::WRAP_CONT))
-        {
+                .is_some_and(|r| r.flags.contains(super::RowFlags::WRAP_CONT));
+            if from == 0 || !continues {
+                break;
+            }
             from -= 1;
         }
         from

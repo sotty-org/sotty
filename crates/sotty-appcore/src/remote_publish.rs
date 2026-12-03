@@ -159,7 +159,7 @@ impl Subscription {
         responses: Responses,
     ) -> std::io::Result<Self> {
         let wake = signal.clone();
-        let acked = Arc::new(AtomicU64::new(from.unwrap_or(0)));
+        let acked = Arc::new(AtomicU64::new(0));
         let seen = acked.clone();
         std::thread::Builder::new()
             .name("sotty-remote-mirror".into())
@@ -167,12 +167,17 @@ impl Subscription {
                 // 日志的占用跟着这个线程：线程最后一轮做完才放，不会放掉以后又被它的快照开起来。
                 let _uses = uses;
                 let mut pos = from;
+                // 上一份快照的位置。手机的确认只在 [base, pos] 里算数：快照以前的、别的流的
+                // （Mac 重启以后带着旧位置重连）都不能把窗口算到别处去。
+                let mut base = from.unwrap_or(0);
                 // 发出去还没确认的每条 `mirror` 的末尾位置。
                 let mut sent = VecDeque::new();
                 let mut raw = Vec::new();
                 let mut after = Instant::now();
                 while wake.next(after) {
-                    let acked = seen.load(Ordering::Acquire);
+                    let acked = seen
+                        .load(Ordering::Acquire)
+                        .clamp(base, pos.unwrap_or(base).max(base));
                     while sent.front().is_some_and(|&end| end <= acked) {
                         sent.pop_front();
                     }
@@ -195,13 +200,17 @@ impl Subscription {
                             continue;
                         }
                         Next::Frames(end) => (end, raw.drain(..).map(wire_frame).collect()),
-                        Next::Snapshot(seq, data) => (
-                            seq,
-                            vec![wire::MirrorFrame::Snapshot {
+                        Next::Snapshot(seq, data, (cell_width, cell_height)) => {
+                            base = seq;
+                            sent.clear();
+                            let frame = wire::MirrorFrame::Snapshot {
                                 seq,
                                 data: b64(&data),
-                            }],
-                        ),
+                                cell_width,
+                                cell_height,
+                            };
+                            (seq, vec![frame])
+                        }
                         Next::TooLarge => {
                             let _ = responses.send(wire::Response::Error {
                                 id: None,
@@ -233,7 +242,8 @@ impl Subscription {
     /// 手机确认到 `seq`；放开等着窗口的发送。
     pub fn ack(&self, seq: u64) {
         if let Some(acked) = &self.acked {
-            acked.fetch_max(seq, Ordering::AcqRel);
+            // 同一条连接上的确认按顺序到，最后一个就是最新的。
+            acked.store(seq, Ordering::Release);
             self.signal.notify();
         }
     }
@@ -274,8 +284,8 @@ const MIRROR_LOG: usize = 1 << 20;
 enum Next {
     /// 日志里读到了这个位置（可能没有新帧）。
     Frames(u64),
-    /// 接不上，重发快照：(位置, 导出)。
-    Snapshot(u64, Vec<u8>),
+    /// 接不上，重发快照：(位置, 导出, 格子的像素)。
+    Snapshot(u64, Vec<u8>, (u16, u16)),
     /// 连只带一屏的快照都超过 [`SNAPSHOT_MAX`]，或者内核不支持副本。
     TooLarge,
 }
@@ -285,7 +295,12 @@ fn snapshot(core: &mut dyn sotty_core::TerminalCore) -> Next {
     for rows in [5000, 1000, 200, 0] {
         let mut data = Vec::new();
         match core.mirror_snapshot(&mut data, rows, MIRROR_LOG) {
-            Some(seq) if data.len() <= SNAPSHOT_MAX => return Next::Snapshot(seq, data),
+            Some(seq) if data.len() <= SNAPSHOT_MAX => {
+                let cell = core
+                    .grid_size()
+                    .map_or((0, 0), |g| (g.cell_width_px, g.cell_height_px));
+                return Next::Snapshot(seq, data, cell);
+            }
             Some(_) => {}
             None => break,
         }
@@ -304,10 +319,12 @@ fn wire_frame(f: sotty_core::MirrorFrame) -> wire::MirrorFrame {
             seq: at,
             data: b64(&bytes),
         },
-        sotty_core::MirrorFrame::Resize { at, cols, rows } => wire::MirrorFrame::Resize {
+        sotty_core::MirrorFrame::Resize { at, size } => wire::MirrorFrame::Resize {
             seq: at,
-            cols,
-            rows,
+            cols: size.cols,
+            rows: size.rows,
+            cell_width: size.cell_width_px,
+            cell_height: size.cell_height_px,
         },
     }
 }

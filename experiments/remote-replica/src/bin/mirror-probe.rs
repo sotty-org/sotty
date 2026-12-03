@@ -33,8 +33,10 @@ impl Replica {
         for f in frames {
             self.frames += 1;
             match f {
-                MirrorFrame::Snapshot { seq, data } => {
-                    let t = Terminal::import_state(&mut &b64(&data)[..], remote_replica::config(80, 24));
+                MirrorFrame::Snapshot { seq, data, cell_width, cell_height } => {
+                    let mut config = remote_replica::config(80, 24);
+                    (config.size.cell_width_px, config.size.cell_height_px) = (cell_width, cell_height);
+                    let t = Terminal::import_state(&mut &b64(&data)[..], config);
                     self.term = Some(t.expect("快照导入失败"));
                     self.seq = seq;
                     self.snapshots += 1;
@@ -45,14 +47,14 @@ impl Replica {
                     self.seq += bytes.len() as u64;
                     self.term.as_mut().expect("快照之前来了输出").advance(&bytes, Instant::now());
                 }
-                MirrorFrame::Resize { seq, cols, rows } => {
+                MirrorFrame::Resize { seq, cols, rows, cell_width, cell_height } => {
                     assert_eq!(seq, self.seq, "改尺寸没接上");
                     self.seq += 1;
                     self.term.as_mut().expect("快照之前来了改尺寸").resize(GridSize {
                         cols,
                         rows,
-                        cell_width_px: 16,
-                        cell_height_px: 34,
+                        cell_width_px: cell_width,
+                        cell_height_px: cell_height,
                     });
                 }
             }

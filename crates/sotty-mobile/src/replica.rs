@@ -17,14 +17,15 @@ pub struct Replica {
     replies: Vec<u8>,
 }
 
-/// 配置只决定导入以后用不到的东西（尺寸取快照里的）；scrollback 上限要够大，不比 Mac 先丢历史。
-fn config() -> TermConfig {
+/// 格子数取快照里的；格子的像素用 Mac 的（图片占几格按它算）。scrollback 上限要够大，不比 Mac
+/// 先丢历史。
+fn config(cell: (u16, u16)) -> TermConfig {
     TermConfig {
         size: GridSize {
             cols: 80,
             rows: 24,
-            cell_width_px: 16,
-            cell_height_px: 34,
+            cell_width_px: cell.0,
+            cell_height_px: cell.1,
         },
         scrollback_bytes: 50 << 20,
         palette: sotty_core::Palette::xterm(),
@@ -47,8 +48,8 @@ impl Replica {
         }
     }
 
-    pub fn snapshot(&mut self, data: &[u8], seq: u64) -> bool {
-        match Terminal::import_state(&mut &data[..], config()) {
+    pub fn snapshot(&mut self, data: &[u8], seq: u64, cell: (u16, u16)) -> bool {
+        match Terminal::import_state(&mut &data[..], config(cell)) {
             Ok(t) => {
                 self.term = Some(t);
                 self.seq = seq;
@@ -72,16 +73,11 @@ impl Replica {
         true
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16, seq: u64) -> bool {
+    pub fn resize(&mut self, size: GridSize, seq: u64) -> bool {
         let Some(t) = self.term.as_mut().filter(|_| seq == self.seq) else {
             return false;
         };
-        t.resize(GridSize {
-            cols,
-            rows,
-            cell_width_px: 16,
-            cell_height_px: 34,
-        });
+        t.resize(size);
         self.seq += 1;
         self.dirty = true;
         true
@@ -147,8 +143,10 @@ pub unsafe extern "C" fn sotty_replica_snapshot(
     data: *const u8,
     len: usize,
     seq: u64,
+    cell_width: u16,
+    cell_height: u16,
 ) -> bool {
-    unsafe { (*r).snapshot(bytes(data, len), seq) }
+    unsafe { (*r).snapshot(bytes(data, len), seq, (cell_width, cell_height)) }
 }
 
 /// # Safety
@@ -170,9 +168,17 @@ pub unsafe extern "C" fn sotty_replica_resize(
     r: *mut Replica,
     cols: u16,
     rows: u16,
+    cell_width: u16,
+    cell_height: u16,
     seq: u64,
 ) -> bool {
-    unsafe { (*r).resize(cols, rows, seq) }
+    let size = GridSize {
+        cols,
+        rows,
+        cell_width_px: cell_width,
+        cell_height_px: cell_height,
+    };
+    unsafe { (*r).resize(size, seq) }
 }
 
 /// 下一帧应该从哪个位置开始，也是要回给 Mac 的确认位置。
