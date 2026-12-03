@@ -397,7 +397,7 @@ fn instance_control_masks_the_terminal_area() {
                 *mask,
                 Mask::full(
                     Notice {
-                        title: format!("{DEVICE} is controlling Kelp"),
+                        title: format!("{DEVICE} is controlling Sotty"),
                         detail: "Typing on this Mac is paused.",
                     },
                     Some("Claude Code".into())
@@ -455,7 +455,7 @@ fn no_device_is_controlling_kelp() {
             save(&format!("instance-unowned-{}", theme_name(light)), &img);
             assert_masked(h, &img, grid_area(h), "unowned");
             let (_, mask, _) = scene(h).masks[0].clone();
-            assert_eq!(mask.notice.title, "No device is controlling Kelp");
+            assert_eq!(mask.notice.title, "No device is controlling Sotty");
             assert_eq!(mask.working, None);
             assert!(!h.app.panes.get(id).unwrap().commit_text("x"));
         });
@@ -1003,7 +1003,7 @@ fn voiceover_reads_the_mask() {
         assert_eq!(
             item.help(),
             Some(
-                "Henry's iPhone is controlling Kelp. Typing on this Mac is paused. \
+                "Henry's iPhone is controlling Sotty. Typing on this Mac is paused. \
                  Working in Claude Code."
             )
         );

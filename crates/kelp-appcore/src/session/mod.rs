@@ -232,7 +232,7 @@ impl ImageJob {
             }))
             .unwrap_or_else(|_| {
                 Some(ImageOutcome::Failed(std::io::Error::other(
-                    "Kelp couldn't read the image from the clipboard.",
+                    "Sotty couldn't read the image from the clipboard.",
                 )))
             })?;
         Some(ImageRead { id, outcome })
@@ -1625,10 +1625,10 @@ struct FontOutcome {
 /// 前缀匹配时最多列几个族名。
 const MAX_HINTED_FAMILIES: usize = 3;
 
-const STARTUP_CLOSING: &str = "Kelp started with defaults where a setting could not be used.";
-const KEPT_PREVIOUS: &str = "Kelp kept the previous settings.";
+const STARTUP_CLOSING: &str = "Sotty started with defaults where a setting could not be used.";
+const KEPT_PREVIOUS: &str = "Sotty kept the previous settings.";
 
-const SETTINGS_NOT_APPLIED: &str = "Kelp couldn't apply some settings.";
+const SETTINGS_NOT_APPLIED: &str = "Sotty couldn't apply some settings.";
 
 const MAX_SHOWN_PROBLEMS: usize = 8;
 const NERD_FONT_MISSING: &str =

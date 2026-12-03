@@ -240,7 +240,7 @@ final class InlineFieldTests: XCTestCase {
     }
 
     func menu(_ items: String, commands: Commands) throws -> KelpMainMenu {
-        let json = #"{"app_name": "Kelp", "native_edit_commands": {"copy": 5, "paste": 7, "select_all": 6}, "app_items": [], "quit": {"id": 99}, "menus": [{"title": "Edit", "role": "normal", "items": \#(items)}]}"#
+        let json = #"{"app_name": "Sotty", "native_edit_commands": {"copy": 5, "paste": 7, "select_all": 6}, "app_items": [], "quit": {"id": 99}, "menus": [{"title": "Edit", "role": "normal", "items": \#(items)}]}"#
         return MenuBar.make(try XCTUnwrap(MenuBarSpec(json: Data(json.utf8))), commands: commands)
     }
 

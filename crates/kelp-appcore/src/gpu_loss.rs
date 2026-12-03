@@ -13,7 +13,7 @@
 
 /// 提示的标题和正文。wgpu 给的原因只写日志，不给用户看。
 pub const TITLE: &str = "The GPU stopped responding.";
-pub const BODY: &str = "Restart Kelp to continue.";
+pub const BODY: &str = "Restart Sotty to continue.";
 
 /// [`GpuLoss::gate`] 的结果。
 #[derive(Debug, PartialEq, Eq)]

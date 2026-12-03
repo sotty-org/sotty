@@ -157,7 +157,7 @@ impl ThemeFile {
     pub fn text(&self, origin: Origin) -> String {
         let by = match origin {
             Origin::Command => "by `kelp import`",
-            Origin::Settings => "in Kelp settings",
+            Origin::Settings => "in Sotty settings",
         };
         format!("# Imported from {} {by}.\n\n{}", self.source, self.body)
     }
@@ -195,7 +195,7 @@ impl Import {
                 "# Imported from {} by `kelp import`. Check the report printed with it for settings\n# that were changed or left out.\n",
                 s.source
             ),
-            Origin::Settings => format!("# Imported from {} in Kelp settings.\n", s.source),
+            Origin::Settings => format!("# Imported from {} in Sotty settings.\n", s.source),
         };
         match &s.theme {
             Some(ThemeChoice::Fixed(r)) => {

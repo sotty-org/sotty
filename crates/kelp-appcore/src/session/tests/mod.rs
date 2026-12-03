@@ -1458,7 +1458,7 @@ fn notices_within(app: &mut Session, max: Duration) -> Vec<(WindowId, u64, Strin
 #[cfg(target_os = "macos")]
 fn startup_problems_are_shown_once() {
     let mut config = Config::default();
-    config.font.family = "Kelp No Such Font".into();
+    config.font.family = "Sotty No Such Font".into();
     let app = Session::new(
         Arc::new(NoWake),
         Box::new(FakeHost(Rc::default())),

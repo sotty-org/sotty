@@ -37,7 +37,7 @@ pub enum Pending {
     /// 关一个窗口（红灯、Close Window）：窗口里有任务在跑的 tab 时问。
     CloseWindow(WindowId),
     /// `reply_terminate`：要答复系统发起的退出（Dock 的 Quit、注销、关机）。`relaunch`：退出以后
-    /// 再打开 Kelp（角落的重启按钮、Restart Kelp）。
+    /// 再打开 Kelp（角落的重启按钮、Restart Sotty）。
     Quit {
         reply_terminate: bool,
         relaunch: bool,
@@ -299,7 +299,7 @@ impl Sheets {
 
     /// 请求一个提示。同一种还在排队时换成新的内容。
     ///
-    /// Kelp 的 notice 标题约定用完整的句子，sentence-style，带句号（"Kelp couldn't paste the
+    /// Kelp 的 notice 标题约定用完整的句子，sentence-style，带句号（"Sotty couldn't paste the
     /// image."）。这比 AGENTS.md 严：AGENTS.md 也允许短语标题用 title-style、不加标点，但 notice
     /// 不用这种写法，下面的 debug_assert 会拦住。确认框（[`Sheets::confirm`]）不受
     /// 这条约束。
@@ -419,7 +419,7 @@ mod tests {
     fn notice(kind: NoticeKind, body: &str) -> NoticeSpec {
         NoticeSpec {
             kind,
-            title: "Kelp noted something.".to_owned(),
+            title: "Sotty noted something.".to_owned(),
             body: body.to_owned(),
         }
     }
@@ -789,7 +789,7 @@ mod tests {
         let shown = format!("{effect:?}");
         assert!(!shown.contains("secret"), "{shown}");
         assert!(shown.contains("body: <21 bytes>"), "{shown}");
-        assert!(shown.contains("Kelp noted something."), "{shown}");
+        assert!(shown.contains("Sotty noted something."), "{shown}");
         assert!(shown.contains("Config"), "{shown}");
     }
 

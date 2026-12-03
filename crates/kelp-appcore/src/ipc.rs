@@ -74,7 +74,7 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
     server.spawn(move |incoming| match incoming.request {
         Request::RemoteShare { auth, command } => Some(Ok(if tokens.authorized(&auth) {
             sink.remote_share(command)
-                .unwrap_or_else(|| serde_json::json!({"error":"Kelp did not respond."}))
+                .unwrap_or_else(|| serde_json::json!({"error":"Sotty did not respond."}))
         } else {
             serde_json::json!({"error":"Authentication required."})
         })),
@@ -110,7 +110,7 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
                         }
                         list
                     })
-                    .ok_or_else(|| "Kelp did not answer in time".to_owned())
+                    .ok_or_else(|| "Sotty did not answer in time".to_owned())
                     .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string())),
             )
         }

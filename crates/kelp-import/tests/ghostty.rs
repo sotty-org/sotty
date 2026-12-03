@@ -110,10 +110,10 @@ fn default_files_are_read_in_ghostty_order() {
 
     for needle in [
         "foreground = black (color names are not imported",
-        "cursor-color = cell-foreground (Kelp cannot take",
-        "background-opacity = 0.9 (Kelp's window is opaque)",
+        "cursor-color = cell-foreground (Sotty cannot take",
+        "background-opacity = 0.9 (Sotty's window is opaque)",
         "keybind = cmd+t=new_tab",
-        "mystery-option = 1 (no Kelp equivalent)",
+        "mystery-option = 1 (no Sotty equivalent)",
         "~/.config/ghostty/config: line 15: this line has no equals",
         "Harbor Night: palette 16–255 (1 entry)",
         "Harbor Night: font-family (only colors are read from theme files)",
@@ -257,7 +257,7 @@ fn bundled_ghostty_themes_are_converted() {
     );
     assert!(
         err.contains(
-            "theme (light) = Catppuccin Latte → theme (Catppuccin Latte) (uses Kelp's bundled theme"
+            "theme (light) = Catppuccin Latte → theme (Catppuccin Latte) (uses Sotty's bundled theme"
         ),
         "{err}"
     );

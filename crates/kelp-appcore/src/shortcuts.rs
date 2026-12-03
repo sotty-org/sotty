@@ -158,7 +158,7 @@ impl Snapshot {
             .collect();
         let mut owners: BTreeMap<String, (Stroke, String)> = BTreeMap::new();
         for (text, owner) in [
-            ("cmd+h", "Hide Kelp"),
+            ("cmd+h", "Hide Sotty"),
             ("cmd+alt+h", "Hide Others"),
             ("cmd+m", "Minimize"),
             ("cmd+z", "Undo"),

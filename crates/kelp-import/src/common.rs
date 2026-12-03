@@ -19,7 +19,7 @@ pub fn font_size(settings: &mut Settings, report: &mut Report, src: String, valu
         Ok(v) if v.is_finite() => report.skipped(
             src,
             &format!(
-                "outside Kelp's {}–{} range",
+                "outside Sotty's {}–{} range",
                 FONT_SIZE.start(),
                 FONT_SIZE.end()
             ),
@@ -37,9 +37,9 @@ pub fn cell_height(settings: &mut Settings, report: &mut Report, src: String, va
                 .push(("cell_height", toml_out::number(1.0 + p / 100.0)));
             report.approximate(src, "font.cell_height", "converted to a multiple");
         }
-        Some(Ok(_)) => report.skipped(src, "outside Kelp's 0.8–2.0 range"),
+        Some(Ok(_)) => report.skipped(src, "outside Sotty's 0.8–2.0 range"),
         Some(Err(_)) => report.skipped(src, "not a percentage"),
-        None => report.skipped(src, "Kelp only takes a multiple, not pixels"),
+        None => report.skipped(src, "Sotty only takes a multiple, not pixels"),
     }
 }
 

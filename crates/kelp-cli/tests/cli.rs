@@ -230,7 +230,7 @@ fn session_list_reports_errors_to_people() {
         b"",
     );
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("could not reach Kelp"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not reach Sotty"));
 }
 
 #[test]

@@ -108,7 +108,7 @@ struct RemotePanelView: View {
     private func below(_ content: RemotePanelContent) -> some View {
         if case .code = content.center {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Scan with Kelp on your iPhone.")
+                Text("Scan with Sotty on your iPhone.")
                 if let warning = content.warning {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {

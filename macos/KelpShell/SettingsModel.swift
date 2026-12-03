@@ -205,7 +205,7 @@ func makeSettingsWindow(model: SettingsModel) -> NSWindow {
     window.center()
     view.connect(model:model)
     view.onFailure = { [weak model] in
-        model?.presentAlert(SettingsAlert(title:"Kelp couldn't draw Settings.",
+        model?.presentAlert(SettingsAlert(title:"Sotty couldn't draw Settings.",
             message:"Close and reopen Settings to retry, or edit the configuration file.",
             confirm:"Open Settings File", cancel:"Cancel")) { confirmed in
                 if confirmed { model?.openSettingsFile() }

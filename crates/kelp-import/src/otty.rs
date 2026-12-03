@@ -32,10 +32,10 @@ const TERMINAL_KEYS: &[(&str, &str)] = &[
 const KNOWN_SKIPPED: &[(&str, &str)] = &[
     (
         "sidebar-width",
-        "Otty's sidebar lists sessions; Kelp's sidebar width only applies to tabs on the side",
+        "Otty's sidebar lists sessions; Sotty's sidebar width only applies to tabs on the side",
     ),
-    ("details-panel-width", "Kelp has no details panel"),
-    ("open-with-app", "Kelp has no open-with setting"),
+    ("details-panel-width", "Sotty has no details panel"),
+    ("open-with-app", "Sotty has no open-with setting"),
     ("keybind", "key bindings are not imported"),
 ];
 
@@ -147,7 +147,7 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
                 Ok(i) => {
                     common::palette(&mut settings, &mut report, src, i, opaque_color(&l.value));
                 }
-                Err(_) => report.skipped(src, "Kelp's palette has entries 0–255"),
+                Err(_) => report.skipped(src, "Sotty's palette has entries 0–255"),
             },
             _ => {
                 if let Some(&(_, target)) = TERMINAL_KEYS.iter().find(|(k, _)| *k == key) {
@@ -156,7 +156,7 @@ pub fn convert(config: &str, source_label: &str, themes: &[OttyTheme]) -> Import
                 } else if let Some((_, why)) = KNOWN_SKIPPED.iter().find(|(k, _)| *k == key) {
                     report.skipped(src, why);
                 } else {
-                    report.skipped(src, "no Kelp equivalent");
+                    report.skipped(src, "no Sotty equivalent");
                 }
             }
         }
@@ -232,11 +232,11 @@ fn resolve_theme(
         report.approximate(
             src,
             &format!("theme ({builtin})"),
-            "uses Kelp's bundled theme of the same name; its colors may differ a little from Otty's",
+            "uses Sotty's bundled theme of the same name; its colors may differ a little from Otty's",
         );
         return Some(ThemeRef::Builtin(builtin));
     }
-    report.skipped(src, "no Otty theme file or Kelp theme with this name");
+    report.skipped(src, "no Otty theme file or Sotty theme with this name");
     None
 }
 
@@ -439,15 +439,15 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
                     report.approximate(
                         src,
                         &to,
-                        "translucent; blended over the terminal background because Kelp's window is opaque",
+                        "translucent; blended over the terminal background because Sotty's window is opaque",
                     );
                 }
                 Some(Ok(None)) => {
-                    report.skipped(src, "none or transparent; Kelp derives this color");
+                    report.skipped(src, "none or transparent; Sotty derives this color");
                     continue;
                 }
                 _ => {
-                    report.skipped(src, "not a color Kelp can use");
+                    report.skipped(src, "not a color Sotty can use");
                     continue;
                 }
             }
@@ -476,7 +476,7 @@ fn theme_file(theme: &OttyTheme, report: &mut Report) -> Option<ThemeFile> {
                 report::clean(&sec, 40),
                 report::clean(&keys.join(", "), 80)
             ),
-            "no Kelp equivalent",
+            "no Sotty equivalent",
         );
     }
 

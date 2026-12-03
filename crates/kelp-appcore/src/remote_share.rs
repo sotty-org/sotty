@@ -141,7 +141,7 @@ impl Notice {
 
     pub fn bind_failed() -> Notice {
         Notice::new(
-            "Kelp couldn't start sharing.",
+            "Sotty couldn't start sharing.",
             Some("Choose the network again to retry."),
         )
     }
@@ -149,9 +149,9 @@ impl Notice {
     pub fn read_failed(keychain: bool) -> Notice {
         Notice::new(
             if keychain {
-                "Kelp couldn't read the pairing from the keychain."
+                "Sotty couldn't read the pairing from the keychain."
             } else {
-                "Kelp couldn't read the pairing."
+                "Sotty couldn't read the pairing."
             },
             Some("Choose the network again to retry, or reset the pairing."),
         )
@@ -160,11 +160,11 @@ impl Notice {
     pub fn save_failed(keychain: bool) -> Notice {
         Notice::new(
             if keychain {
-                "Kelp couldn't save the pairing to the keychain."
+                "Sotty couldn't save the pairing to the keychain."
             } else {
-                "Kelp couldn't save the pairing."
+                "Sotty couldn't save the pairing."
             },
-            Some("The pairing works until Kelp quits."),
+            Some("The pairing works until Sotty quits."),
         )
     }
 

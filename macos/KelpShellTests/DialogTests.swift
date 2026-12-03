@@ -9,7 +9,7 @@ import XCTest
 @MainActor
 final class DialogTests: XCTestCase {
     static let confirm = Data(
-        #"{"kind":"confirm","title":"Quit Kelp?","body":"A task is running.","confirm":"Quit","cancel":"Cancel"}"#
+        #"{"kind":"confirm","title":"Quit Sotty?","body":"A task is running.","confirm":"Quit","cancel":"Cancel"}"#
             .utf8)
     static let notice = Data(#"{"kind":"notice","title":"Config error","body":"Line 3."}"#.utf8)
 
@@ -48,7 +48,7 @@ final class DialogTests: XCTestCase {
     func testConfirmButtons() throws {
         let alert = DialogPresenter.alert(for: try XCTUnwrap(DialogSpec(json: Self.confirm)))
         XCTAssertEqual(alert.alertStyle, .warning)
-        XCTAssertEqual(alert.messageText, "Quit Kelp?")
+        XCTAssertEqual(alert.messageText, "Quit Sotty?")
         XCTAssertEqual(alert.informativeText, "A task is running.")
         // 第一个按钮排在最右边。
         XCTAssertEqual(alert.buttons.map(\.title), ["Cancel", "Quit"])

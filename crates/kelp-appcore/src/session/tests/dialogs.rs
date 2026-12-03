@@ -93,6 +93,6 @@ fn quitting_counts_busy_tabs_not_panes() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(
         (asked[0].1.as_str(), asked[0].2.as_str()),
-        ("Quit Kelp?", "1 tab has a running process.")
+        ("Quit Sotty?", "1 tab has a running process.")
     );
 }

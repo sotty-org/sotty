@@ -22,9 +22,9 @@ impl UpdateInfo {
     pub fn tooltip(&self) -> String {
         match self.kind {
             UpdateKind::NewVersion => {
-                format!("Kelp {} is installed. Restart to use it.", self.version)
+                format!("Sotty {} is installed. Restart to use it.", self.version)
             }
-            UpdateKind::NewBuild => "A new build of Kelp is installed. Restart to use it.".into(),
+            UpdateKind::NewBuild => "A new build of Sotty is installed. Restart to use it.".into(),
         }
     }
 }
@@ -41,11 +41,11 @@ mod tests {
         };
         assert_eq!(
             info(UpdateKind::NewVersion).tooltip(),
-            "Kelp 1.2 is installed. Restart to use it."
+            "Sotty 1.2 is installed. Restart to use it."
         );
         assert_eq!(
             info(UpdateKind::NewBuild).tooltip(),
-            "A new build of Kelp is installed. Restart to use it."
+            "A new build of Sotty is installed. Restart to use it."
         );
     }
 }

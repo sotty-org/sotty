@@ -266,7 +266,7 @@ final class SettingsTests: XCTestCase {
         let spec = try XCTUnwrap(controller.dialogs.lastShown)
         XCTAssertEqual(controller.dialogs.shownCount, 1)
         XCTAssertEqual(spec.kind, .notice)
-        XCTAssertEqual(spec.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(spec.title, "Sotty couldn't open the settings file.")
         XCTAssertEqual(spec.body, "\(configFile.path): No application.")
     }
 
@@ -316,7 +316,7 @@ final class SettingsTests: XCTestCase {
         for _ in 0..<5 { runtime.tick() }
         XCTAssertEqual(alerts.count, 1)
         let alert = try XCTUnwrap(alerts.first)
-        XCTAssertEqual(alert.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(alert.title, "Sotty couldn't open the settings file.")
         XCTAssertEqual(alert.text, reason)
         XCTAssertEqual(alert.buttons, ["OK"])
         XCTAssertTrue(alert.window === settings.window)
@@ -328,7 +328,7 @@ final class SettingsTests: XCTestCase {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         model.update(json: String(decoding: try encoder.encode(state), as: UTF8.self))
-        XCTAssertEqual(model.state.labels.openFailed, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(model.state.labels.openFailed, "Sotty couldn't open the settings file.")
         XCTAssertEqual(model.state.labels.ok, "")
         model.openSettingsFile()
         waitUntil(
@@ -377,7 +377,7 @@ final class SettingsTests: XCTestCase {
         for _ in 0..<5 { runtime.tick() }
         XCTAssertEqual(alerts.count, 1)
         let alert = try XCTUnwrap(alerts.first)
-        XCTAssertEqual(alert.title, "Kelp couldn't open the settings file.")
+        XCTAssertEqual(alert.title, "Sotty couldn't open the settings file.")
         XCTAssertEqual(alert.text, reason)
         XCTAssertTrue(alert.window === settings.window)
         XCTAssertEqual(controller.dialogs.shownCount, startup)

@@ -254,7 +254,7 @@ fn relative_paths_open_from_the_pane_directory() {
     assert!(launched().is_empty());
     assert_eq!(
         status_text(&mut h).as_deref(),
-        Some("Kelp couldn't find gone.png.")
+        Some("Sotty couldn't find gone.png.")
     );
     let until = ws(&h.app)
         .view
@@ -273,7 +273,7 @@ fn relative_paths_open_from_the_pane_directory() {
     h.app.tick(until - Duration::from_millis(1));
     assert_eq!(
         status_text(&mut h).as_deref(),
-        Some("Kelp couldn't find gone.png.")
+        Some("Sotty couldn't find gone.png.")
     );
     h.app.tick(until);
     assert_eq!(status_text(&mut h).as_deref(), gone.to_str());

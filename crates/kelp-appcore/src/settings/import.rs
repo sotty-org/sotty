@@ -336,7 +336,7 @@ impl ImportPage {
                 if preview.report.entries.iter().all(|e| e.kind == Kind::Skipped) {
                     "Nothing in this source can be imported."
                 } else {
-                    "Nothing new to import: Kelp already has these settings."
+                    "Nothing new to import: Sotty already has these settings."
                 }
             }),
         })
@@ -456,7 +456,7 @@ mod tests {
             rows(&view, 2),
             [(
                 "background-opacity = 0.9".to_owned(),
-                "|Kelp's window is opaque".to_owned()
+                "|Sotty's window is opaque".to_owned()
             )]
         );
         assert_eq!(
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(rows(&view, 0), []);
         assert_eq!(
             view["preview"]["summary"],
-            "Nothing new to import: Kelp already has these settings."
+            "Nothing new to import: Sotty already has these settings."
         );
         // 再点 Import 也不会再写。
         let before = home.config();

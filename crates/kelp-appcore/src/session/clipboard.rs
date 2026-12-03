@@ -205,8 +205,8 @@ impl Session {
         if waiting {
             self.notice(
                 NoticeKind::PasteFailed,
-                "Kelp couldn't paste an earlier image.",
-                "Kelp stopped reading it before it finished. Copy the image again to paste it.",
+                "Sotty couldn't paste an earlier image.",
+                "Sotty stopped reading it before it finished. Copy the image again to paste it.",
             );
         }
     }
@@ -257,7 +257,7 @@ impl Session {
                 warn!("could not save the pasted image: {err}");
                 self.notice(
                     NoticeKind::PasteFailed,
-                    "Kelp couldn't paste the image.",
+                    "Sotty couldn't paste the image.",
                     &err.to_string(),
                 );
             }

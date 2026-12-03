@@ -1159,12 +1159,12 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     (
         "window",
         "restore",
-        "Reopen your windows, tabs and splits when Kelp starts: \"system\" follows the macOS setting \"Close windows when quitting an application\", \"never\", or \"always\". Takes effect the next time Kelp starts.",
+        "Reopen your windows, tabs and splits when Sotty starts: \"system\" follows the macOS setting \"Close windows when quitting an application\", \"never\", or \"always\". Takes effect the next time Sotty starts.",
     ),
     (
         "shell",
         "integration",
-        "Let your shell report its directory, prompts and commands to Kelp. Applies to new tabs.",
+        "Let your shell report its directory, prompts and commands to Sotty. Applies to new tabs.",
     ),
     (
         "selection",
@@ -1188,9 +1188,9 @@ fn render_template(commented: bool) -> String {
     let defaults = Config::default();
     let prefix = if commented { "# " } else { "" };
     let mut out = String::from(
-        "# Kelp settings. Each setting below is commented out and shows its default value.\n\
+        "# Sotty settings. Each setting below is commented out and shows its default value.\n\
          # To change one, remove the leading \"# \" from it and from its [section] line.\n\
-         # Kelp applies changes when you save.\n",
+         # Sotty applies changes when you save.\n",
     );
     let mut section = "";
     for &(sec, key, doc) in TEMPLATE {

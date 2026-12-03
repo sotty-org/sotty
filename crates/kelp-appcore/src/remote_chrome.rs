@@ -58,7 +58,7 @@ impl Notice {
                 device,
                 connected: true,
             } => Notice {
-                title: format!("{device} is controlling Kelp"),
+                title: format!("{device} is controlling Sotty"),
                 detail: "Typing on this Mac is paused.",
             },
             Owner::Remote {
@@ -69,7 +69,7 @@ impl Notice {
                 detail: "Typing on this Mac stays paused until you take back control.",
             },
             Owner::Unowned => Notice {
-                title: "No device is controlling Kelp".into(),
+                title: "No device is controlling Sotty".into(),
                 detail: "Typing on this Mac stays paused until you take back control.",
             },
         })
@@ -483,7 +483,7 @@ mod tests {
             connected,
         };
         let n = Notice::for_instance(&remote(true)).unwrap();
-        assert_eq!(n.title, "Henry's iPhone is controlling Kelp");
+        assert_eq!(n.title, "Henry's iPhone is controlling Sotty");
         assert_eq!(n.detail, "Typing on this Mac is paused.");
         assert_eq!(
             Notice::for_instance(&remote(false)).unwrap().title,
@@ -491,7 +491,7 @@ mod tests {
         );
         assert_eq!(
             Notice::for_instance(&Owner::Unowned).unwrap().title,
-            "No device is controlling Kelp"
+            "No device is controlling Sotty"
         );
         assert_eq!(Notice::for_instance(&Owner::Local), None);
         assert_eq!(Notice::for_terminal(&Owner::Local), None);

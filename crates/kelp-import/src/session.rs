@@ -648,7 +648,7 @@ mod tests {
         // 开头的注释说的是设置窗口，不是 `kelp import`。
         assert!(
             text.starts_with(
-                "# Imported from Ghostty (~/.config/ghostty/config) in Kelp settings.\n"
+                "# Imported from Ghostty (~/.config/ghostty/config) in Sotty settings.\n"
             ),
             "{text}"
         );
@@ -1230,7 +1230,7 @@ padding = 4 # tight
         let applied = apply(&p, &kelp, noon()).unwrap();
         let text = fs::read_to_string(applied.themes[0].path()).unwrap();
         assert!(
-            text.starts_with("# Imported from Ghostty (") && text.contains(") in Kelp settings.\n"),
+            text.starts_with("# Imported from Ghostty (") && text.contains(") in Sotty settings.\n"),
             "{text}"
         );
     }

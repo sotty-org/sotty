@@ -107,7 +107,7 @@ struct MenuBarSpec: Decodable {
     var appName: String
     var appItems: [MenuEntry]
     var quit: Quit
-    /// "Restart Kelp"（ABI 28，普通重启）。Rust 一直给；没有这个键时不加这一项。
+    /// "Restart Sotty"（ABI 28，普通重启）。Rust 一直给；没有这个键时不加这一项。
     var restart: Quit?
     var menus: [Menu]
     /// 原生文字编辑命令的稳定映射，与用户设置的快捷键无关。

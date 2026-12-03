@@ -48,7 +48,7 @@ impl Session {
         };
         let title = self
             .active_pane(win)
-            .map_or("Kelp", |pane| pane.title.as_str())
+            .map_or("Sotty", |pane| pane.title.as_str())
             .to_owned();
         self.effects
             .push_window(w.id, WindowEffect::SetTitle(title));

@@ -1733,12 +1733,12 @@ fn a_busy_agent_title_inside_synchronized_output_reaches_the_tab() {
     let script = concat!(
         r"printf '\033]0;\342\234\263 Claude Code\007'; sleep 0.2; ",
         r"printf '\033[?2026h\033[2K\r> fix the tab title\033[?2026l'; sleep 0.2; ",
-        r"printf '\033[?2026h\033]0;\342\227\220 Kelp tab title\007\r\nworking\033[?2026l'; sleep 0.2; ",
-        r"printf '\033]0;\342\227\221 Kelp tab title\007'; sleep 0.2; ",
-        r"printf 'done\r\n\033]0;\342\234\263 Kelp tab title\007'; exec sleep 30",
+        r"printf '\033[?2026h\033]0;\342\227\220 Sotty tab title\007\r\nworking\033[?2026l'; sleep 0.2; ",
+        r"printf '\033]0;\342\227\221 Sotty tab title\007'; sleep 0.2; ",
+        r"printf 'done\r\n\033]0;\342\234\263 Sotty tab title\007'; exec sleep 30",
     );
     let tab = open_vt_tab(&mut h.app, script);
-    let want = "Kelp tab title";
+    let want = "Sotty tab title";
     let label = |app: &Session| {
         let model = app.tab_bar_model(ws(app));
         let i = ws(app).tabs.iter().position(|id| id == tab).unwrap();
@@ -1753,7 +1753,7 @@ fn a_busy_agent_title_inside_synchronized_output_reaches_the_tab() {
     let mut windows = Vec::new();
     // 内核收到最后的 ✳ 以后再处理一轮，它带来的事件才都处理过。
     loop {
-        let last = raw(&h.app).as_deref() == Some("\u{2733} Kelp tab title");
+        let last = raw(&h.app).as_deref() == Some("\u{2733} Sotty tab title");
         h.app.process_main_queue();
         drain(&mut h.app, |effect| {
             if let Effect::Window(WIN, WindowEffect::SetTitle(t)) = effect {
@@ -2197,7 +2197,7 @@ fn closing_a_window_moves_the_quit_prompt_elsewhere() {
         "{seen:?}"
     );
     assert_eq!(asked.len(), 1, "{seen:?}");
-    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN2, "Quit Kelp?"));
+    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN2, "Quit Sotty?"));
     h.app.main_message(MainMsg::DialogResult {
         id: asked[0].1,
         answer: Answer::Confirm,

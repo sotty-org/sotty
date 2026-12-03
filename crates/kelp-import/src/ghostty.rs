@@ -54,22 +54,22 @@ const TERMINAL_KEYS: &[(&str, &str)] = &[
 /// 认识但不导入的键，各给一句原因。
 const KNOWN_SKIPPED: &[(&str, &str)] = &[
     ("keybind", "key bindings are not imported"),
-    ("background-opacity", "Kelp's window is opaque"),
-    ("background-blur", "Kelp's window is opaque"),
+    ("background-opacity", "Sotty's window is opaque"),
+    ("background-blur", "Sotty's window is opaque"),
     (
         "font-family-bold",
-        "Kelp picks bold and italic faces from the font family",
+        "Sotty picks bold and italic faces from the font family",
     ),
     (
         "font-family-italic",
-        "Kelp picks bold and italic faces from the font family",
+        "Sotty picks bold and italic faces from the font family",
     ),
     (
         "font-family-bold-italic",
-        "Kelp picks bold and italic faces from the font family",
+        "Sotty picks bold and italic faces from the font family",
     ),
-    ("window-padding-x", "Kelp has no window padding setting"),
-    ("window-padding-y", "Kelp has no window padding setting"),
+    ("window-padding-x", "Sotty has no window padding setting"),
+    ("window-padding-y", "Sotty has no window padding setting"),
 ];
 
 /// 读 `config-file` 引用的文件。`roots` 是已经读好的默认文件（或者用户指定的那一个），按读的
@@ -330,7 +330,7 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
                     report.approximate(
                         src,
                         "text.minimum_contrast",
-                        "Kelp only adjusts palette colors, not 24-bit colors",
+                        "Sotty only adjusts palette colors, not 24-bit colors",
                     );
                 }
                 _ => report.skipped(src, "should be a number from 1 to 21"),
@@ -353,14 +353,14 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
                 set_other(&mut settings, "text", "bold_is_bright", "true".to_owned());
                 report.mapped(src, "text.bold_is_bright");
             }
-            "bold-color" => report.skipped(src, "Kelp has no bold color setting"),
+            "bold-color" => report.skipped(src, "Sotty has no bold color setting"),
             // 取值见 Ghostty 1.3.1 的 man 页：block、bar、underline、block_hollow。
             "cursor-style" => match l.value.as_str() {
                 v @ ("block" | "bar" | "underline") => {
                     set_other(&mut settings, "cursor", "style", format!("\"{v}\""));
                     report.mapped(src, "cursor.style");
                 }
-                "block_hollow" => report.skipped(src, "Kelp has no hollow cursor style"),
+                "block_hollow" => report.skipped(src, "Sotty has no hollow cursor style"),
                 _ => report.skipped(src, "should be block, bar, underline or block_hollow"),
             },
             // 【事实】1.3.1 的 man 页：取值 false/true/clipboard，true "prefer to copy to the
@@ -391,9 +391,9 @@ pub fn convert(files: &[GhosttyFile], find_theme: &mut dyn FnMut(&str) -> Lookup
                 } else if let Some((_, why)) = KNOWN_SKIPPED.iter().find(|(k, _)| *k == key) {
                     report.skipped(src, why);
                 } else if key.starts_with("font-style") {
-                    report.skipped(src, "Kelp has no font style setting");
+                    report.skipped(src, "Sotty has no font style setting");
                 } else {
-                    report.skipped(src, "no Kelp equivalent");
+                    report.skipped(src, "no Sotty equivalent");
                 }
             }
         }
@@ -443,7 +443,7 @@ fn palette_entry(value: &str) -> Option<(u8, &str)> {
 fn ghostty_color(value: &str) -> Result<Color, &'static str> {
     let v = value.trim();
     if v == "cell-foreground" || v == "cell-background" {
-        return Err("Kelp cannot take this color from the cell");
+        return Err("Sotty cannot take this color from the cell");
     }
     let hex = v.strip_prefix('#').unwrap_or(v);
     if matches!(hex.len(), 3 | 6)
@@ -455,7 +455,7 @@ fn ghostty_color(value: &str) -> Result<Color, &'static str> {
     if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ') {
         return Err("color names are not imported; write it as a hex code");
     }
-    Err("not a color Kelp can import")
+    Err("not a color Sotty can import")
 }
 
 /// 按名字找主题：先找用户的主题文件（转成 Kelp 主题），再找同名的 Kelp 自带主题。
@@ -499,13 +499,13 @@ fn resolve_theme(
         report.approximate(
             src,
             &format!("theme ({builtin})"),
-            "uses Kelp's bundled theme of the same name; its colors may differ a little from Ghostty's",
+            "uses Sotty's bundled theme of the same name; its colors may differ a little from Ghostty's",
         );
         return Some(ThemeRef::Builtin(builtin));
     }
     report.skipped(
         src,
-        "no theme with this name in Ghostty's themes folder or in Ghostty.app, and no Kelp theme with this name",
+        "no theme with this name in Ghostty's themes folder or in Ghostty.app, and no Sotty theme with this name",
     );
     None
 }
@@ -617,7 +617,7 @@ fn theme_file(file: &GhosttyFile, report: &mut Report) -> Option<ThemeFile> {
     if beyond > 0 {
         report.skipped(
             format!("{label}: palette 16–255 ({})", entries(beyond)),
-            "Kelp themes only have colors 0–15",
+            "Sotty themes only have colors 0–15",
         );
     }
     if bad_palette > 0 {

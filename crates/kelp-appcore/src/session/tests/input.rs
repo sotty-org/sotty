@@ -216,7 +216,7 @@ fn an_image_that_cannot_be_saved_is_reported() {
     finish_image_pastes(&mut h.app);
     let shown = notices(&mut h.app);
     assert_eq!(shown.len(), 1, "{shown:?}");
-    assert_eq!(shown[0].0, "Kelp couldn't paste the image.");
+    assert_eq!(shown[0].0, "Sotty couldn't paste the image.");
     assert!(!shown[0].1.is_empty());
     assert_eq!(fake.pasted(), Vec::<String>::new());
 }
@@ -239,8 +239,8 @@ fn a_read_that_panics_is_reported_and_the_next_paste_still_works() {
     assert_eq!(
         notices(&mut h.app),
         [(
-            "Kelp couldn't paste the image.".to_owned(),
-            "Kelp couldn't read the image from the clipboard.".to_owned()
+            "Sotty couldn't paste the image.".to_owned(),
+            "Sotty couldn't read the image from the clipboard.".to_owned()
         )]
     );
     assert_eq!(fake.pasted(), Vec::<String>::new());
@@ -289,8 +289,8 @@ fn a_lost_image_reader_is_replaced_and_its_pastes_reported() {
     assert_eq!(
         notices(&mut h.app),
         [(
-            "Kelp couldn't paste an earlier image.".to_owned(),
-            "Kelp stopped reading it before it finished. Copy the image again to paste it."
+            "Sotty couldn't paste an earlier image.".to_owned(),
+            "Sotty stopped reading it before it finished. Copy the image again to paste it."
                 .to_owned()
         )]
     );

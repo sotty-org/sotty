@@ -310,8 +310,8 @@ fn replacement_message(before: &Snapshot, after: &Snapshot, target: &str) -> Str
 /// 菜单栏照旧用 [`Command::title`]。
 fn list_title(command: &Command) -> &'static str {
     match command.action {
-        Action::Quit => "Quit Kelp",
-        Action::Restart => "Restart Kelp",
+        Action::Quit => "Quit Sotty",
+        Action::Restart => "Restart Sotty",
         Action::GroupTabs(GroupBy::None) => "Don't Group Tabs",
         Action::GroupTabs(GroupBy::Status) => "Group Tabs by Status",
         Action::GroupTabs(GroupBy::Folder) => "Group Tabs by Project",
@@ -350,7 +350,7 @@ fn labels() -> Value {
         "restore_all_title": "Restore All Shortcut Defaults", "restore_all_confirm": "Restore All Defaults",
         "restore_all_message": "This removes all custom shortcut assignments. Other settings are kept.",
         "scope_note": "All shortcuts work in the focused terminal. Other windows use only the primary shortcut shown in the menu.",
-        "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Kelp conflicts can be detected.",
+        "terminal_note": "Custom shortcuts take priority over terminal programs. Only known Sotty conflicts can be detected.",
         "open_file": "Open Settings File…", "no_results": "No shortcuts found."
     })
 }
@@ -570,7 +570,7 @@ mod tests {
             ("toggle_sidebar", "Show or Hide Sidebar", "View"),
             ("toggle_full_screen", "Enter or Exit Full Screen", "View"),
             ("increase_font_size", "Increase Font Size", "View"),
-            ("quit", "Quit Kelp", "Application"),
+            ("quit", "Quit Sotty", "Application"),
         ] {
             assert_eq!(row(id)["title"], title, "{id}");
             assert_eq!(row(id)["group"], group, "{id}");

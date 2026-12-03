@@ -71,7 +71,7 @@ fn srgb_preset_preview_and_write() {
     let _: toml::Table = out.parse().unwrap();
     for needle in [
         "Harbor Dusk.itermcolors: Background Color → theme [terminal] (translucent;",
-        "Harbor Dusk.itermcolors: Bold Color, Cursor Guide Color, Link Color (no Kelp equivalent)",
+        "Harbor Dusk.itermcolors: Bold Color, Cursor Guide Color, Link Color (no Sotty equivalent)",
         "Use it with: theme = \"harbor-dusk\"",
     ] {
         assert!(err.contains(needle), "missing {needle:?} in\n{err}");
@@ -153,7 +153,7 @@ fn separate_light_and_dark_colors_become_two_themes() {
     assert!(dark.contains("background = \"#141a21\""), "{dark}");
     // Tab Color 的三种写法合成一项报告。
     assert!(
-        err.contains("Sample Dawn.itermcolors: Tab Color (no Kelp equivalent)"),
+        err.contains("Sample Dawn.itermcolors: Tab Color (no Sotty equivalent)"),
         "{err}"
     );
 }

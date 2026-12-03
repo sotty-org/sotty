@@ -62,7 +62,7 @@ struct AgentNotice: Equatable {
 
     /// 发出去的样子：标题是 tab 标题（空的用 "Kelp"），正文是固定的说明。
     var notice: SystemNotice {
-        SystemNotice(tab: tab, title: title.isEmpty ? "Kelp" : title, body: body)
+        SystemNotice(tab: tab, title: title.isEmpty ? "Sotty" : title, body: body)
     }
 
     /// 放进通知的 userInfo，点通知时取回来。
@@ -145,7 +145,7 @@ final class AgentNotifications: NSObject, UNUserNotificationCenterDelegate {
 
     private func deliver(_ notice: SystemNotice) {
         let content = UNMutableNotificationContent()
-        content.title = notice.title.isEmpty ? "Kelp" : notice.title
+        content.title = notice.title.isEmpty ? "Sotty" : notice.title
         content.subtitle = notice.subtitle
         content.body = notice.body
         content.sound = notice.silent ? nil : .default

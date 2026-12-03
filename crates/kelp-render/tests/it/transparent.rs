@@ -88,7 +88,7 @@ fn snapshot(bg: Rgb) -> RenderSnapshot {
         ..Palette::xterm()
     };
     let mut col = 0;
-    for ch in "Kelp 中文 ok 🙂".chars() {
+    for ch in "Sotty 中文 ok 🙂".chars() {
         let wide = !ch.is_ascii();
         s.rows[0].cells[col] = Cell {
             ch,

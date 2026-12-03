@@ -110,7 +110,7 @@ final class TerminalWindowController: NSObject, NSWindowDelegate, TerminalInput 
         container = TerminalContainer(terminal: view, frame: view.frame)
         super.init()
         self.runtime = runtime
-        window.title = "Kelp"
+        window.title = "Sotty"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.tabbingMode = .disallowed

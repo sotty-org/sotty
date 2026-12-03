@@ -31,7 +31,7 @@ final class MenuBarTests: XCTestCase {
 
     static let json = #"""
         {
-          "app_name": "Kelp",
+          "app_name": "Sotty",
           "app_items": [
             {"kind": "command", "id": 7, "title": "Settings…", "shortcut": {"key": ",", "shift": false, "option": false, "control": false}},
             {"kind": "command", "id": 6, "title": "Reload Configuration", "shortcut": {"key": "<", "shift": true, "option": false, "control": false}}
@@ -165,7 +165,7 @@ final class MenuBarTests: XCTestCase {
 
     func testSpec() throws {
         let spec = try XCTUnwrap(MenuBarSpec(json: Data(Self.json.utf8)))
-        XCTAssertEqual(spec.appName, "Kelp")
+        XCTAssertEqual(spec.appName, "Sotty")
         XCTAssertEqual(spec.quit.id, Self.quit)
         XCTAssertEqual(spec.menus.map(\.role), [.normal, .normal, .normal, .window])
         XCTAssertEqual(
@@ -190,8 +190,8 @@ final class MenuBarTests: XCTestCase {
                 shortcut: MenuShortcut(key: "Z", shift: true, option: false, control: false)))
         XCTAssertEqual(spec.menus[1].items[2], .separator)
         for bad in [
-            "", "{}", #"{"app_name": "Kelp", "app_items": [], "quit": {"id": 1}, "menus": [{"title": "T", "role": "odd", "items": []}]}"#,
-            #"{"app_name": "Kelp", "app_items": [{"kind": "submenu"}], "quit": {"id": 1}, "menus": []}"#,
+            "", "{}", #"{"app_name": "Sotty", "app_items": [], "quit": {"id": 1}, "menus": [{"title": "T", "role": "odd", "items": []}]}"#,
+            #"{"app_name": "Sotty", "app_items": [{"kind": "submenu"}], "quit": {"id": 1}, "menus": []}"#,
         ] {
             XCTAssertNil(MenuBarSpec(json: Data(bad.utf8)), bad)
         }
@@ -199,12 +199,12 @@ final class MenuBarTests: XCTestCase {
 
     func testTheShellBuildsTheSystemItems() throws {
         let top = menu.items.compactMap(\.submenu)
-        XCTAssertEqual(top.map(\.title), ["Kelp", "Shell", "Edit", "View", "Window"])
+        XCTAssertEqual(top.map(\.title), ["Sotty", "Shell", "Edit", "View", "Window"])
         XCTAssertEqual(
             top[0].items.map(\.title),
             [
-                "About Kelp", "", "Settings…", "Reload Configuration", "", "Services", "", "Hide Kelp",
-                "Hide Others", "Show All", "", "Quit Kelp",
+                "About Sotty", "", "Settings…", "Reload Configuration", "", "Services", "", "Hide Sotty",
+                "Hide Others", "Show All", "", "Quit Sotty",
             ])
         // NSApp.servicesMenu 只认第一次设的（实测：再设 getter 还是第一个），每个用例都建一次菜单，
         // 这里不比较。app 里菜单只建一次。
@@ -239,8 +239,8 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(
             app.items.map(\.title),
             [
-                "About Kelp", "", "Settings…", "Reload Configuration", "", "Share to iPhone…", "",
-                "Services", "", "Hide Kelp", "Hide Others", "Show All", "", "Quit Kelp",
+                "About Sotty", "", "Settings…", "Reload Configuration", "", "Share to iPhone…", "",
+                "Services", "", "Hide Sotty", "Hide Others", "Show All", "", "Quit Sotty",
             ])
         XCTAssertEqual(app.items.map(\.isSeparatorItem).filter { $0 }.count, 5)
         let share = try XCTUnwrap(app.item(withTag: 40))
@@ -298,7 +298,7 @@ final class MenuBarTests: XCTestCase {
         assertEveryKeyEquivalentIsBack()
     }
 
-    /// restart 键（ABI 28）：有它时在 Quit 上面加 "Restart Kelp"，中间没有分隔线，没有快捷键，选中照常
+    /// restart 键（ABI 28）：有它时在 Quit 上面加 "Restart Sotty"，中间没有分隔线，没有快捷键，选中照常
     /// 交给 Rust；没有它（存根）时不加。
     func testTheRestartItemSitsAboveQuit() throws {
         let top = { (menu: NSMenu) in try XCTUnwrap(menu.items.first?.submenu) }
@@ -310,7 +310,7 @@ final class MenuBarTests: XCTestCase {
         XCTAssertEqual(spec.restart?.id, 50)
         menu = MenuBar.make(spec, commands: commands)
         let app = try top(menu)
-        XCTAssertEqual(Array(app.items.map(\.title).suffix(4)), ["Show All", "", "Restart Kelp", "Quit Kelp"])
+        XCTAssertEqual(Array(app.items.map(\.title).suffix(4)), ["Show All", "", "Restart Sotty", "Quit Sotty"])
         let restart = try XCTUnwrap(app.item(withTag: 50))
         XCTAssertEqual(restart.keyEquivalent, "")
         app.update()
@@ -324,7 +324,7 @@ final class MenuBarTests: XCTestCase {
     func testSubmenuItemsMatchStrictly() throws {
         let json = #"""
             {
-              "app_name": "Kelp", "app_items": [],
+              "app_name": "Sotty", "app_items": [],
               "quit": {"id": 1, "shortcut": {"key": "q", "shift": false, "option": false, "control": false}},
               "menus": [
                 {"title": "View", "role": "normal", "items": [
@@ -465,7 +465,7 @@ final class MenuBarTests: XCTestCase {
         let spec = MenuBarSpec(json: Data(Self.json.utf8))!
         let top = menu.items.compactMap(\.submenu)
         let quit = MenuEntry.command(
-            id: spec.quit.id, title: "Quit Kelp", shortcut: spec.quit.shortcut, enabled: true, checked: false)
+            id: spec.quit.id, title: "Quit Sotty", shortcut: spec.quit.shortcut, enabled: true, checked: false)
         var groups = [(top[0], spec.appItems + [quit])] + zip(top.dropFirst(), spec.menus.map(\.items))
         var i = 0
         while i < groups.count {
@@ -495,7 +495,7 @@ final class MenuBarTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(top[0].item(withTitle: "Hide Kelp")?.keyEquivalent, "h", file: file, line: line)
+        XCTAssertEqual(top[0].item(withTitle: "Hide Sotty")?.keyEquivalent, "h", file: file, line: line)
         XCTAssertEqual(top[4].item(withTitle: "Minimize")?.keyEquivalent, "m", file: file, line: line)
     }
 }

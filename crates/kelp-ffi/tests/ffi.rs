@@ -404,7 +404,7 @@ esac
         let marker = std::env::var_os("KELP_FFI_TEST_FELL_THROUGH").unwrap();
         assert!(
             !Path::new(&marker).exists(),
-            "the tab's zsh lost Kelp's ZDOTDIR and read the fallback rc"
+            "the tab's zsh lost Sotty's ZDOTDIR and read the fallback rc"
         );
     }
 
@@ -1334,7 +1334,7 @@ esac
             let (id, json) = dialogs.into_iter().next().unwrap();
             assert_eq!(json["kind"], "notice", "{json}");
             assert_eq!(
-                json["title"], "Kelp couldn't open the settings file.",
+                json["title"], "Sotty couldn't open the settings file.",
                 "{json}"
             );
             assert_eq!(json["body"], body, "{json}");
@@ -1753,7 +1753,7 @@ esac
     fn quit_dialog() -> serde_json::Value {
         serde_json::json!({
             "kind": "confirm",
-            "title": "Quit Kelp?",
+            "title": "Quit Sotty?",
             "body": "1 tab has a running process.",
             "confirm": "Quit",
             "cancel": "Cancel",
@@ -1865,7 +1865,7 @@ esac
             shown = id;
         };
         assert!(
-            titles.contains(&"Kelp couldn't apply some settings.".into()),
+            titles.contains(&"Sotty couldn't apply some settings.".into()),
             "{titles:?}"
         );
         assert_eq!(json, quit_dialog());
@@ -1891,7 +1891,7 @@ esac
         let (close, json) = wait_dialog(app);
         assert_ne!(close, quit);
         assert_eq!(json["kind"], "confirm", "{json}");
-        assert_ne!(json["title"], "Quit Kelp?", "{json}");
+        assert_ne!(json["title"], "Quit Sotty?", "{json}");
 
         // 取消关 tab：什么也不发生。之后 Swift 的完成回调晚到的那次（过期的 id）也没有副作用。
         unsafe {
@@ -2169,7 +2169,7 @@ esac
         drop(layer);
     }
 
-    /// 菜单的 Restart Kelp（菜单 JSON 的 restart 键，没有快捷键）：和 Quit 一样有任务在跑先问，
+    /// 菜单的 Restart Sotty（菜单 JSON 的 restart 键，没有快捷键）：和 Quit 一样有任务在跑先问，
     /// 取消什么也不发；确认以后发 QUIT_RELAUNCH，不发 QUIT。之后 applicationShouldTerminate: 不再问。
     fn restart_from_the_menu_asks_then_relaunches(env: &Env) {
         env.set_mode("busy");
@@ -2181,7 +2181,7 @@ esac
         let restart = spec["restart"]["id"].as_u64().unwrap() as u32;
         assert_ne!(restart, spec["quit"]["id"].as_u64().unwrap() as u32);
         let mut restart_dialog = quit_dialog();
-        restart_dialog["title"] = "Restart Kelp?".into();
+        restart_dialog["title"] = "Restart Sotty?".into();
         restart_dialog["confirm"] = "Restart".into();
 
         take_seen();
@@ -2369,12 +2369,12 @@ esac
         assert!(restart().is_none(), "only a message until the next tick");
         unsafe { kelp_app_tick(app, null_mut()) };
         let item = restart().expect("the restart button");
-        assert_eq!(item["label"], "Restart Kelp", "{item}");
+        assert_eq!(item["label"], "Restart Sotty", "{item}");
         assert_eq!(
-            item["help"], "Kelp 1.2 is installed. Restart to use it.",
+            item["help"], "Sotty 1.2 is installed. Restart to use it.",
             "{item}"
         );
-        let new_build = "A new build of Kelp is installed. Restart to use it.";
+        let new_build = "A new build of Sotty is installed. Restart to use it.";
         for (version, change) in [(None, INSTALLED_NEW_BUILD), (None, INSTALLED_NEW_VERSION)] {
             installed(version, change);
             unsafe { kelp_app_tick(app, null_mut()) };
@@ -2448,7 +2448,7 @@ esac
         let spec: serde_json::Value =
             serde_json::from_str(&take_string(unsafe { kelp_app_menu_spec(app) }).unwrap())
                 .unwrap();
-        assert_eq!(spec["app_name"], "Kelp", "{spec}");
+        assert_eq!(spec["app_name"], "Sotty", "{spec}");
         assert!(spec["quit"]["id"].is_u64(), "{spec}");
         let bar = commands(&spec);
         let select_all = id_of(&bar, "Select All");

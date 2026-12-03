@@ -230,7 +230,7 @@ impl A11yItem {
             } => Some("Show Sidebar"),
             A11yItem::SidebarToggle { .. } => Some("Hide Sidebar"),
             A11yItem::GroupMenu { .. } => Some(tabbar::GROUP_TABS_TOOLTIP),
-            A11yItem::Restart { .. } => Some("Restart Kelp"),
+            A11yItem::Restart { .. } => Some("Restart Sotty"),
             A11yItem::Share { .. } => Some("Share to iPhone"),
             A11yItem::TakeControl { .. } => Some("Take Back Control"),
         }

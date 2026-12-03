@@ -335,7 +335,7 @@ typedef enum {
     KELP_EFFECT_BEGIN_TAB_DRAG = 32,
     /* app：Open Settings File 在交给编辑器之前就失败了（没有配置路径、写不了模板）。data.string
      * 是给用户看的原因，UTF-8，可能带路径，只在这次回调期间有效，不要写进日志。必须处理：
-     * Settings 窗口显示着、上面没挂 sheet 时弹在它上面（"Kelp couldn't open the settings
+     * Settings 窗口显示着、上面没挂 sheet 时弹在它上面（"Sotty couldn't open the settings
      * file."，文案是 view 的 labels），不然调 kelp_app_settings_failed(app, reason) 交回 Rust，
      * 弹在终端窗口上。效果回调里可以调它。 */
     KELP_EFFECT_SETTINGS_FAILED = 33,
@@ -417,8 +417,8 @@ typedef enum {
      * close 在 AppKit 看来是用户关的），然后在下一轮 run loop 调 kelp_app_handoff_exit。没有数据。
      * 存根：不发。 */
     KELP_EFFECT_HANDOFF_DONE = 43,
-    /* app：退出，然后再起一次 Kelp。RESTART 命令（菜单的 Restart Kelp、角落的重启按钮）发它，规则
-     * 和 ⌘Q 一样：有任务在跑的 tab 时先 SHOW_DIALOG（"Restart Kelp?"，按钮 "Restart"），确认了才发；
+    /* app：退出，然后再起一次 Kelp。RESTART 命令（菜单的 Restart Sotty、角落的重启按钮）发它，规则
+     * 和 ⌘Q 一样：有任务在跑的 tab 时先 SHOW_DIALOG（"Restart Sotty?"，按钮 "Restart"），确认了才发；
      * 没有就直接发。和 QUIT 一样已经问过了，处理也一样（在下一轮 run loop 调 NSApp.terminate，
      * 之后的 kelp_app_should_terminate 返回 NOW），只是 Swift 在 applicationWillTerminate 的最后用
      * NSWorkspace 起 Bundle.main.bundleURL（createsNewApplicationInstance = true，不带交接的参数）。
@@ -1220,7 +1220,7 @@ void kelp_string_free(kelp_string_s s);
  *   "native_edit_commands": {"copy": <id>, "paste": <id>, "select_all": <id>},
  *       原生文本框的编辑命令身份，不得按用户修改后的快捷键猜测操作。
  *   "app_items": [<item>…],              应用菜单里 About 下面那组，空就不加这组和分隔线
- *   "quit": {"id": 40, "shortcut": <shortcut> 或 null},   标题由 Swift 拼成 "Quit Kelp"
+ *   "quit": {"id": 40, "shortcut": <shortcut> 或 null},   标题由 Swift 拼成 "Quit Sotty"
  *   "restart": {"id": <命令号>, "shortcut": <shortcut> 或 null},        （ABI 28）见下
  *   "menus": [{"title": "Shell", "role": "normal" 或 "window", "items": [<item>…]}, …]
  * }
@@ -1238,13 +1238,13 @@ void kelp_string_free(kelp_string_s s);
  *   字母已经是大写、带 Shift 的符号已经是 Shift 之后的字符（"{"），原样设成 keyEquivalent，
  *   不要转小写；方向键、翻页键是 AppKit 的功能键码位（U+F700 等）。
  * 标题按 AGENTS.md 的 HIG title-style 写，Swift 原样用。
- * restart：Swift 在应用菜单里 Quit 的上面加一项，标题拼成 "Restart Kelp"，和 Quit 之间不加分隔线。
+ * restart：Swift 在应用菜单里 Quit 的上面加一项，标题拼成 "Restart Sotty"，和 Quit 之间不加分隔线。
  *   没有这个键时不加这一项（Rust 现在一直给）。能不能用照常问 kelp_app_validate_command，选中照常走
  *   kelp_app_command / kelp_window_command。角落按钮走同一条命令。确认和退出见 QUIT_RELAUNCH。
  *
  * JSON 里没有系统自己的项，Swift 用 AppKit 的标准 action 自己加，标题同样是 title-style：
- *   应用菜单的 About Kelp（orderFrontStandardAboutPanel:）、Services（NSApp.servicesMenu）、
- *   Hide Kelp（hide:，⌘H）、Hide Others（hideOtherApplications:，⌥⌘H）、Show All
+ *   应用菜单的 About Sotty（orderFrontStandardAboutPanel:）、Services（NSApp.servicesMenu）、
+ *   Hide Sotty（hide:，⌘H）、Hide Others（hideOtherApplications:，⌥⌘H）、Show All
  *   （unhideAllApplications:）；role 为 window 的菜单前面的 Minimize（performMiniaturize:，⌘M）、
  *   Zoom（performZoom:），后面的 Bring All to Front（arrangeInFront:），以及 AppKit 维护的窗口
  *   列表（设成 NSApp.windowsMenu）。以后 JSON 里出现了这些项，也照普通的 command 项处理。
@@ -1271,7 +1271,7 @@ typedef enum {
  * About 是 key、没有窗口、Dock 菜单）。终端窗口接住的命令走 kelp_window_command。
  * id 是 JSON 里的 id；repeat 是按住快捷键产生的自动重复（NSApp.currentEvent 是 keyDown 且
  * isARepeat）。
- * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、Restart Kelp、字号的三项、
+ * 命令分 app 的（New Window、Settings…、Reload Configuration、Quit、Restart Sotty、字号的三项、
  * Group Tabs 的三项）和窗口的（其余）。这里 app 的命令照常执行；窗口的命令一律按"在别处"处理：Close 返回
  * CLOSE_KEY_WINDOW（⌘W 关在前面的那个窗口），其余不执行。没有窗口时 New Tab 开一个新窗口
  * （NEW_WINDOW）。key_window_elsewhere 不再使用（ABI 11 起），传什么都一样。
@@ -1307,7 +1307,7 @@ bool kelp_window_validate_command(kelp_window_t win, uint32_t id, kelp_string_s 
  * 可以。作用在弹菜单时点的 tab 或网格上；那个 tab 已经关了、窗口已经不在了时 Rust 丢掉。 */
 void kelp_app_context_command(kelp_app_t app, uint32_t id);
 
-/* OPEN_TEXT_EDITOR 没打开，或者 SETTINGS_FAILED 弹不到 Settings 窗口上：弹 "Kelp couldn't
+/* OPEN_TEXT_EDITOR 没打开，或者 SETTINGS_FAILED 弹不到 Settings 窗口上：弹 "Sotty couldn't
  * open the settings file."，正文是 reason。弹在 key 的终端窗口上（Settings 窗口这类不算）；
  * 没有时弹在第一个没在关的终端窗口上，一个都没有时等下一个窗口出来再弹。Settings 窗口显示着时
  * 外壳自己在它上面弹，不调这个。只在主线程调；只往队列里发消息，任何回调里都可以调，下一次
@@ -1442,7 +1442,7 @@ bool kelp_window_a11y_index_at(kelp_window_t win, uint64_t pane, uint64_t stamp,
  *      {"kind": 1, "id": 3, "rect": […], "visible": true, "expanded": false,
  *       "label": "Needs Attention, 3 tabs, Waiting for you"},
  *      {"kind": 0, "id": 5, "rect": […], "visible": true}, …,
- *      {"kind": 5, "rect": […], "label": "Restart Kelp",
+ *      {"kind": 5, "rect": […], "label": "Restart Sotty",
  *       "help": "Kelp 1.2 is installed. Restart to use it."}]}
  * - orientation：tab 在上方时 "horizontal"，在侧栏里时 "vertical"（侧栏收起时也是）。给容器的
  *   accessibilityOrientation 用。不认识的值当 "horizontal"。
@@ -1490,7 +1490,7 @@ bool kelp_window_a11y_chrome(kelp_window_t win, kelp_string_s *out);
 typedef enum {
     /* tab：切过去（同 kelp_tab_select）。group：收起或展开（同点它）。new_tab：新 tab（同菜单的
      * New Tab）。sidebar_toggle：收起或展开侧栏（同菜单）。group_menu：在按钮下面弹分组菜单
-     * （POPUP_MENU，同点它）。restart：同点它（RESTART 命令，同菜单的 Restart Kelp）。 */
+     * （POPUP_MENU，同点它）。restart：同点它（RESTART 命令，同菜单的 Restart Sotty）。 */
     KELP_A11Y_PRESS = 0,
     /* 只有 tab：关掉，和点 × 一样：里面有任务在跑时先确认（SHOW_DIALOG）。 */
     KELP_A11Y_CLOSE = 1,
@@ -1646,7 +1646,7 @@ kelp_string_s kelp_settings_page_accessibility(kelp_settings_page_t page);
  *   "message": null | "Tailscale isn't connected.",
  *   "detail": null | "Connect to Tailscale on this Mac. …",
  *       sentence-style，原样显示。listening 以外的 phase 显示在二维码的位置；listening 时一般是 null，
- *       不是 null 时是提醒（例如 "Kelp couldn't save the pairing to the keychain."），显示在二维码
+ *       不是 null 时是提醒（例如 "Sotty couldn't save the pairing to the keychain."），显示在二维码
  *       下面。
  *   "host": null | "HenrydeMacBook-Pro.local",           Address 那一行
  *   "address": null | "192.168.1.20",                    Address 下面那行小字（主网卡或 Tailscale 的
@@ -1771,7 +1771,7 @@ typedef enum {
  *   显示不显示。
  * - version 是新包的 CFBundleShortVersionString（\0 结尾的 UTF-8，只在调用期间有效），只用来显示：
  *   NEW_VERSION 时 tooltip 写 "Kelp 1.2 is installed. Restart to use it."；NEW_BUILD 时写
- *   "A new build of Kelp is installed. Restart to use it."，不用 version。SAME 时传 NULL（传了也不看）。
+ *   "A new build of Sotty is installed. Restart to use it."，不用 version。SAME 时传 NULL（传了也不看）。
  *   NEW_VERSION 时 version 是 NULL、不是 UTF-8，或者清理以后是空的，当 NEW_BUILD。清理：去掉看不见
  *   的字符，超过 32 个字符时截断、末尾加 …。
  * Rust 下一次 tick 记进"有新版本"的状态，变了就重新排 chrome。只往队列里发消息，任何回调里都可以调。

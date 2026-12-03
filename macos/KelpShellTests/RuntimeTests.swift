@@ -1029,7 +1029,7 @@ final class RuntimeTests: XCTestCase {
 
         runtime.setInstalledVersion(app, InstalledBuild(change: .newVersion, version: "9.8.7"))
         waitUntil("the restart button", restart(), tick: tick) { $0 != nil }
-        XCTAssertEqual(restart()?.label, "Restart Kelp")
+        XCTAssertEqual(restart()?.label, "Restart Sotty")
         XCTAssertTrue(restart()?.help?.contains("9.8.7") == true, "\(String(describing: restart()?.help))")
 
         runtime.setInstalledVersion(app, .same)
@@ -1060,7 +1060,7 @@ final class RuntimeTests: XCTestCase {
         notify(tab: 9, kind: 200, title: "")
 
         XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8", "agent-9"])
-        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "codex", "Kelp"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "codex", "Sotty"])
         XCTAssertEqual(
             added.map(\.content.body),
             ["The agent is waiting for you.", "The agent finished.", "The agent is waiting for you."])
@@ -1106,7 +1106,7 @@ final class RuntimeTests: XCTestCase {
         notify(tab: 8, title: "", subtitle: "", body: "Done.", silent: true)
 
         XCTAssertEqual(added.map(\.identifier), ["agent-7", "agent-8"])
-        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "Kelp"])
+        XCTAssertEqual(added.map(\.content.title), ["claude ~/src", "Sotty"])
         XCTAssertEqual(added.map(\.content.subtitle), ["Build", ""])
         XCTAssertEqual(added.map(\.content.body), ["Tests passed.", "Done."])
         XCTAssertEqual(added.map { $0.content.sound == nil }, [false, true])
@@ -1173,7 +1173,7 @@ final class RuntimeTests: XCTestCase {
         }
         calls = []
         runtime.openNotice(tab: first)
-        XCTAssertEqual(calls, ["activate"], "a closed tab only brings Kelp forward")
+        XCTAssertEqual(calls, ["activate"], "a closed tab only brings Sotty forward")
 
         // 关另一个窗口里唯一的 tab：窗口跟着关。
         key = other.window

@@ -151,7 +151,7 @@ impl Session {
     pub(super) fn move_tabs_failed(&mut self, detail: &str) {
         self.notice(
             NoticeKind::TabPositionFailed,
-            "Kelp couldn't move the tabs.",
+            "Sotty couldn't move the tabs.",
             detail,
         );
     }

@@ -761,7 +761,7 @@ fn a_store_that_cannot_be_read_is_an_error_until_chosen_again() {
     open(&mut app);
     let view = select(&mut app, "lan");
     assert_eq!(view["phase"], "error");
-    assert_eq!(view["message"], "Kelp couldn't read the pairing.");
+    assert_eq!(view["message"], "Sotty couldn't read the pairing.");
     assert_eq!(view["can_reset"], true);
     assert!(app.direct.server.is_none());
     let loads = || store.loads.load(Ordering::Relaxed);
@@ -794,8 +794,8 @@ fn a_failed_save_still_listens_and_says_so() {
     open(&mut app);
     let view = select(&mut app, "lan");
     assert_eq!(view["phase"], "listening");
-    assert_eq!(view["message"], "Kelp couldn't save the pairing.");
-    assert_eq!(view["detail"], "The pairing works until Kelp quits.");
+    assert_eq!(view["message"], "Sotty couldn't save the pairing.");
+    assert_eq!(view["detail"], "The pairing works until Sotty quits.");
     assert!(!view["pairing"].is_null());
     app.stop_remote_direct();
 }

@@ -1,4 +1,4 @@
-// 普通重启（角落的按钮、菜单的 Restart Kelp，kelp.h 的 QUIT_RELAUNCH）：旧进程退出前把每个窗口的恢复数据
+// 普通重启（角落的按钮、菜单的 Restart Sotty，kelp.h 的 QUIT_RELAUNCH）：旧进程退出前把每个窗口的恢复数据
 // （kelp_window_restorable_state）和几何写进这个用户的临时目录里的一个文件，起新包时把路径放在参数里；
 // 新进程读完马上删，自己建回窗口。不走 AppKit 的窗口恢复：系统设置里"退出应用时关闭窗口"勾着时（默认）
 // 正常退出以后 AppKit 不恢复；新进程起的时候旧进程还没退完，AppKit 的恢复数据也可能还没写完。
@@ -185,8 +185,8 @@ enum Relaunch {
     static func reportFailure(_ outcome: Outcome) {
         guard outcome == .failed, NSClassFromString("XCTestCase") == nil else { return }
         let alert = NSAlert()
-        alert.messageText = "Kelp couldn't open again."
-        alert.informativeText = "Open Kelp from the folder you installed it in."
+        alert.messageText = "Sotty couldn't open again."
+        alert.informativeText = "Open Sotty from the folder you installed it in."
         alert.addButton(withTitle: "OK")
         alert.runModal()
     }

@@ -136,16 +136,16 @@ fn the_restart_tooltip_names_the_version_when_it_changed() {
     h.app.set_update_available(update(UpdateKind::NewVersion));
     assert_eq!(
         tip(&mut h.app).as_deref(),
-        Some("Kelp 1.2 is installed. Restart to use it.")
+        Some("Sotty 1.2 is installed. Restart to use it.")
     );
     h.app.set_update_available(update(UpdateKind::NewBuild));
     assert_eq!(
         tip(&mut h.app).as_deref(),
-        Some("A new build of Kelp is installed. Restart to use it.")
+        Some("A new build of Sotty is installed. Restart to use it.")
     );
 }
 
-/// 无障碍：重启按钮排在最后（横排在加号后面，侧栏在 tab 后面），label "Restart Kelp"，help 和
+/// 无障碍：重启按钮排在最后（横排在加号后面，侧栏在 tab 后面），label "Restart Sotty"，help 和
 /// tooltip 一样，JSON 里带 help；Press 走 `restart_requested`，别的动作不接。侧栏折叠时没有它。
 #[test]
 #[cfg(target_os = "macos")]
@@ -162,13 +162,13 @@ fn voiceover_finds_the_restart_button_last() {
             c.items
         );
         assert_eq!(last.rect(), restart_button(&h.app));
-        assert_eq!(last.label(), Some("Restart Kelp"));
-        let help = "Kelp 1.2 is installed. Restart to use it.";
+        assert_eq!(last.label(), Some("Restart Sotty"));
+        let help = "Sotty 1.2 is installed. Restart to use it.";
         assert_eq!(last.help(), Some(help));
         let v: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
         let item = v["items"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(item["kind"], u64::from(A11yItem::RESTART));
-        assert_eq!(item["label"], "Restart Kelp");
+        assert_eq!(item["label"], "Restart Sotty");
         assert_eq!(item["help"], help);
         assert!(item.get("id").is_none() && item.get("visible").is_none());
         assert!(
@@ -288,7 +288,7 @@ fn busy_tab(app: &mut Session, win: WindowId) -> TabId {
 }
 
 /// 重启和 ⌘Q 一样问：没有任务在跑时点了按钮当场 QuitRelaunch；有任务在跑时先问
-/// "Restart Kelp?"，取消什么也不发，确认以后 QuitRelaunch，不发 Quit。菜单的命令走同一条路。
+/// "Restart Sotty?"，取消什么也不发，确认以后 QuitRelaunch，不发 Quit。菜单的命令走同一条路。
 #[test]
 #[cfg(target_os = "macos")]
 fn restarting_asks_like_quitting_then_relaunches() {
@@ -308,7 +308,7 @@ fn restarting_asks_like_quitting_then_relaunches() {
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(
         (asked[0].1.as_str(), asked[0].2.as_str()),
-        ("Restart Kelp?", "1 tab has a running process.")
+        ("Restart Sotty?", "1 tab has a running process.")
     );
     h.app.main_message(MainMsg::DialogResult {
         id: asked[0].0,
@@ -320,7 +320,7 @@ fn restarting_asks_like_quitting_then_relaunches() {
         .main_message(MainMsg::Command(None, command_id(Action::Restart), false));
     let (asked, _) = asked_and_app_effects(&mut h.app);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!(asked[0].2, "Restart Kelp?");
+    assert_eq!(asked[0].2, "Restart Sotty?");
     h.app.main_message(MainMsg::DialogResult {
         id: asked[0].1,
         answer: Answer::Confirm,
@@ -357,14 +357,14 @@ fn quit_and_restart_prompts_replace_each_other() {
 
     h.app.perform(WIN, Action::Quit);
     let (asked, seen) = asked_and_app_effects(&mut h.app);
-    assert_eq!((titles(&asked), seen), (vec!["Quit Kelp?".into()], vec![]));
+    assert_eq!((titles(&asked), seen), (vec!["Quit Sotty?".into()], vec![]));
 
     h.app.perform(WIN, Action::Restart);
     ended(&mut h.app, asked[0].1);
     let (asked, seen) = asked_and_app_effects(&mut h.app);
     assert_eq!(
         (titles(&asked), seen),
-        (vec!["Restart Kelp?".into()], vec![])
+        (vec!["Restart Sotty?".into()], vec![])
     );
 
     h.app.perform(WIN, Action::Restart);
@@ -373,7 +373,7 @@ fn quit_and_restart_prompts_replace_each_other() {
     h.app.main_message(MainMsg::TerminateRequested);
     ended(&mut h.app, asked[0].1);
     let (asked, seen) = asked_and_app_effects(&mut h.app);
-    assert_eq!(titles(&asked), ["Quit Kelp?"]);
+    assert_eq!(titles(&asked), ["Quit Sotty?"]);
     assert!(!seen.iter().any(|e| e.contains("Quit")), "{seen:?}");
     h.app.main_message(MainMsg::DialogResult {
         id: asked[0].1,
@@ -399,7 +399,7 @@ fn restarting_while_the_system_asks_to_quit_answers_the_system_first() {
     h.app.main_message(MainMsg::TerminateRequested);
     let (asked, seen) = asked_and_app_effects(&mut h.app);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!(asked[0].2, "Quit Kelp?");
+    assert_eq!(asked[0].2, "Quit Sotty?");
     // 系统发起时 app 可能在后台，先带到前面。
     assert_eq!(seen, ["Activate"]);
 
@@ -410,7 +410,7 @@ fn restarting_while_the_system_asks_to_quit_answers_the_system_first() {
     });
     let (asked, seen) = asked_and_app_effects(&mut h.app);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!(asked[0].2, "Restart Kelp?");
+    assert_eq!(asked[0].2, "Restart Sotty?");
     assert_eq!(seen, ["ReplyTerminate(false)"]);
 
     h.app.main_message(MainMsg::DialogResult {
@@ -438,12 +438,12 @@ fn closing_a_window_keeps_or_drops_the_restart_prompt() {
     h.app.perform(WIN, Action::Restart);
     let (asked, _) = asked_and_app_effects(&mut h.app);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN, "Restart Kelp?"));
+    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN, "Restart Sotty?"));
 
     h.app.close_tab(idle.tab);
     let (asked, seen) = asked_and_app_effects(&mut h.app);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN2, "Restart Kelp?"));
+    assert_eq!((asked[0].0, asked[0].2.as_str()), (WIN2, "Restart Sotty?"));
     assert_eq!(seen, [] as [String; 0]);
 
     h.app.close_tab(busy);

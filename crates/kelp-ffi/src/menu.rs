@@ -142,7 +142,7 @@ mod tests {
             Some(commands::Action::Restart)
         );
         assert!(bar["restart"]["shortcut"].is_null());
-        assert_eq!(bar["app_name"], "Kelp");
+        assert_eq!(bar["app_name"], "Sotty");
     }
 
     /// 只有带 ⌘ 的快捷键进菜单：Shift+PageUp 的项没有快捷键，字母原样（带 Shift 的已经是大写）。

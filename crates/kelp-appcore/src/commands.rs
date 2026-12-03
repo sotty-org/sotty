@@ -68,7 +68,7 @@ pub enum Action {
     /// 侧栏按什么分组（View 菜单的 Group Tabs 子菜单），全 app 一个。
     GroupTabs(GroupBy),
     Quit,
-    /// 退出再打开 Kelp（应用菜单的 Restart Kelp，和角落的重启按钮一样）。
+    /// 退出再打开 Kelp（应用菜单的 Restart Sotty，和角落的重启按钮一样）。
     Restart,
     /// 打开 Share to iPhone 面板（应用菜单，docs/design/remote-qr-pairing.md）。
     ShareToIPhone,
@@ -960,7 +960,7 @@ pub static COMMANDS: &[Command] = &[
         ),
     ),
     cmd(A::Quit, "quit", "Quit", None, &[ch("q", CMD)], &[]),
-    // 应用菜单里 Quit 上面那一项，由外壳按 MenuBarSpec::restart 加，标题拼成 "Restart Kelp"。
+    // 应用菜单里 Quit 上面那一项，由外壳按 MenuBarSpec::restart 加，标题拼成 "Restart Sotty"。
     cmd(A::Restart, "restart", "Restart", None, &[], &[]),
     // macOS 的文字编辑键（[`TextEdit`]）。不进菜单：菜单项的 key equivalent 在设置窗口这类别的
     // 窗口里也会截走这些键。只绑单个修饰键，⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）
@@ -1299,7 +1299,7 @@ pub fn menu_bar() -> MenuBarSpec {
         });
     }
     MenuBarSpec {
-        app_name: "Kelp".to_owned(),
+        app_name: "Sotty".to_owned(),
         app_items,
         quit: (
             quit_id as CommandId,
@@ -1661,7 +1661,7 @@ mod tests {
         let titles: Vec<_> = spec.menus.iter().map(|m| m.title.as_str()).collect();
         assert_eq!(titles, ["Shell", "Edit", "View", "Window"]);
         let app_menu = MenuSpec {
-            title: "Kelp".into(),
+            title: "Sotty".into(),
             role: MenuRole::Normal,
             items: spec.app_items.clone(),
         };

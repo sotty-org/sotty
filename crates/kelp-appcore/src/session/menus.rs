@@ -417,7 +417,7 @@ impl Session {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 let name = display_uri(&name.to_string_lossy(), 80);
-                self.show_status_notice(win, format!("Kelp couldn't find {name}."));
+                self.show_status_notice(win, format!("Sotty couldn't find {name}."));
             }
             Err(err) => warn!("can't open a detected path: {err}"),
         }

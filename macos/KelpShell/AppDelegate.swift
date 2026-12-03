@@ -52,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 点通知启动或激活时 delegate 要已经在了：在启动完成前设。
         runtime.notifications.install()
         guard let spec = runtime.menuSpec() else {
-            launchFailure = "The core library gave a menu bar Kelp can't read."
+            launchFailure = "The core library gave a menu bar Sotty can't read."
             return
         }
         NSApp.mainMenu = MenuBar.make(spec, commands: runtime)
@@ -71,7 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             runtime.pushSystemState()
             guard let controller = runtime.openWindow(contentSize: Runtime.defaultContentSize)
             else {
-                fail("Kelp couldn't create its window. See the log for details.")
+                fail("Sotty couldn't create its window. See the log for details.")
             }
             observeSystem(runtime)
             controller.window.center()
@@ -205,7 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func fail(_ detail: String) -> Never {
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "Kelp couldn't start."
+        alert.messageText = "Sotty couldn't start."
         alert.informativeText = detail
         alert.addButton(withTitle: "Quit")
         alert.runModal()

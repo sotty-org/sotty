@@ -23,12 +23,12 @@ const STDIN_DEADLINE: Duration = Duration::from_millis(200);
 
 const USAGE: &str = "\
 Usage:
-  kelp agent event --agent <name> --event <hook event>   Forward a hook's stdin JSON to Kelp
+  kelp agent event --agent <name> --event <hook event>   Forward a hook's stdin JSON to Sotty
   kelp agent report --state <state> [--kind <kind>] [--session-id <id>] [--msg <text>]
-  kelp session list [--json]                              List Kelp's panes
-  kelp import otty [<path>] [--write]                     Convert Otty's settings to Kelp's
-  kelp import ghostty [<path>] [--write]                  Convert Ghostty's settings to Kelp's
-  kelp import itermcolors <path> [--write]                Convert an iTerm2 color preset to a Kelp theme
+  kelp session list [--json]                              List Sotty's panes
+  kelp import otty [<path>] [--write]                     Convert Otty's settings to Sotty's
+  kelp import ghostty [<path>] [--write]                  Convert Ghostty's settings to Sotty's
+  kelp import itermcolors <path> [--write]                Convert an iTerm2 color preset to a Sotty theme
   kelp remote start --bind <ip:port> --host <phone-reachable-host> --output <pairing.json>
   kelp remote stop
   kelp --version
@@ -88,7 +88,7 @@ fn flag<'a>(rest: &[&'a str], name: &str) -> Option<&'a str> {
 /// pane 的身份和 socket 都来自 Kelp 注入的环境变量；不在 Kelp 里运行时就没有。
 fn pane() -> Result<(PathBuf, Auth), String> {
     let var = |name: &str| {
-        std::env::var(name).map_err(|_| format!("{name} is not set (not running inside Kelp?)"))
+        std::env::var(name).map_err(|_| format!("{name} is not set (not running inside Sotty?)"))
     };
     Ok((
         PathBuf::from(var("KELP_SOCKET")?),
@@ -238,7 +238,7 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
         &params,
         Duration::from_secs(2),
     )
-    .map_err(|e| format!("could not reach Kelp at {}: {e}", socket.display()))?;
+    .map_err(|e| format!("could not reach Sotty at {}: {e}", socket.display()))?;
     let mut out = io::stdout().lock();
     if rest.contains(&"--json") {
         serde_json::to_writer_pretty(&mut out, &list).map_err(|e| e.to_string())?;
@@ -253,7 +253,7 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
 }
 
 /// `kelp remote start` 写完配对文件以后的提醒。
-const PAIRING_FILE_REMINDER: &str = "The pairing stays valid until you reset it in Kelp, \
+const PAIRING_FILE_REMINDER: &str = "The pairing stays valid until you reset it in Sotty, \
 so delete this file after importing it on your iPhone.";
 
 fn remote_share(rest: &[&str]) -> Result<(), String> {
@@ -298,7 +298,7 @@ fn remote_share(rest: &[&str]) -> Result<(), String> {
         if let Some(path) = &output {
             let _ = std::fs::remove_file(path);
         }
-        "Kelp did not respond; run kelp remote stop before retrying.".to_owned()
+        "Sotty did not respond; run kelp remote stop before retrying.".to_owned()
     })?;
     if let Some(error) = result.get("error").and_then(Value::as_str) {
         if let Some(path) = &output {

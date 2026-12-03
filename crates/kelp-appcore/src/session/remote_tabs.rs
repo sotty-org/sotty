@@ -220,7 +220,7 @@ fn reply(peer: &Peer, response: Response, slot: Option<TabSlot>) {
 /// 协议定了 code 的错误。message 是固定的英文，不带路径和名字。
 fn tab_error(id: u64, code: &'static str) -> Response {
     let message = match code {
-        "not_controlling" => "Take control of Kelp before opening or closing tabs.",
+        "not_controlling" => "Take control of Sotty before opening or closing tabs.",
         "unknown_folder" => "The folder is not available. Request the catalog again.",
         "unknown_window" => "The window is not open.",
         "unknown_tab" => "The tab is not open.",

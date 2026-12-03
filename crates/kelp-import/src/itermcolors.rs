@@ -154,7 +154,7 @@ pub fn convert(file_name: &str, text: &str) -> Import {
     if !unused.is_empty() {
         report.skipped(
             format!("{label}: {}", report::clean(&unused.join(", "), 160)),
-            "no Kelp equivalent",
+            "no Sotty equivalent",
         );
     }
     if has_both && !differ {
@@ -284,14 +284,14 @@ fn theme(
         report.approximate(
             format!("{shown}: {}", report::clean(&clipped.join(", "), 100)),
             "theme [terminal]",
-            "outside sRGB; clipped to the nearest color Kelp can show",
+            "outside sRGB; clipped to the nearest color Sotty can show",
         );
     }
     if !translucent.is_empty() {
         report.approximate(
             format!("{shown}: {}", report::clean(&translucent.join(", "), 100)),
             "theme [terminal]",
-            "translucent; Kelp's colors are opaque, so the transparency is dropped",
+            "translucent; Sotty's colors are opaque, so the transparency is dropped",
         );
     }
     let appearance = common::guess_appearance(bg);

@@ -319,14 +319,14 @@ final class ChromeAccessibilityTests: XCTestCase {
 
     // MARK: 重启按钮
 
-    nonisolated static let installed = "Kelp 1.2 is installed. Restart to use it."
-    nonisolated static let newBuild = "A new build of Kelp is installed. Restart to use it."
+    nonisolated static let installed = "Sotty 1.2 is installed. Restart to use it."
+    nonisolated static let newBuild = "A new build of Sotty is installed. Restart to use it."
 
     /// tab 在上方、1000 pt 宽的窗口：两个 tab、加号、最后是重启按钮；还有一项以后才有的种类 99。
     nonisolated static func withRestart(help: String? = installed) -> String {
         let restart =
             help.map {
-                #", {"kind": 5, "rect": [964.0, 4.0, 28.0, 24.0], "label": "Restart Kelp", "help": "\#($0)"}"#
+                #", {"kind": 5, "rect": [964.0, 4.0, 28.0, 24.0], "label": "Restart Sotty", "help": "\#($0)"}"#
             } ?? ""
         return """
             {"orientation": "horizontal", "bar": [0, 0, 1000, 32], "grid": [0, 32, 1000, 568],
@@ -344,11 +344,11 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(
             c.items.last,
             A11yChrome.Item(
-                kind: 5, rect: CGRect(x: 964, y: 4, width: 28, height: 24), label: "Restart Kelp",
+                kind: 5, rect: CGRect(x: 964, y: 4, width: 28, height: 24), label: "Restart Sotty",
                 help: Self.installed))
         let sidebar = try chrome(
             #"{"orientation": "vertical", "bar": [0, 0, 220, 640], "grid": [220, 0, 780, 640], "items": ["#
-                + #"{"kind": 5, "rect": [186.0, 614.0, 28.0, 24.0], "label": "Restart Kelp", "help": "\#(Self.newBuild)"}]}"#)
+                + #"{"kind": 5, "rect": [186.0, 614.0, 28.0, 24.0], "label": "Restart Sotty", "help": "\#(Self.newBuild)"}]}"#)
         XCTAssertEqual(sidebar.items.first?.rect, CGRect(x: 186, y: 614, width: 28, height: 24))
         XCTAssertEqual(sidebar.items.first?.help, Self.newBuild)
         XCTAssertEqual(sidebar.items.first?.id, 0)
@@ -364,7 +364,7 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(elements.map(\.key.kind), [0, 0, 2, 5], "kind 99 is skipped")
         let restart = try XCTUnwrap(elements.last)
         XCTAssertEqual(restart.accessibilityRole(), .button)
-        XCTAssertEqual(restart.accessibilityLabel(), "Restart Kelp")
+        XCTAssertEqual(restart.accessibilityLabel(), "Restart Sotty")
         XCTAssertEqual(restart.accessibilityHelp(), Self.installed)
         XCTAssertEqual(restart.accessibilityActionNames(), [.press])
         XCTAssertFalse(restart.isAccessibilitySelectorAllowed(#selector(ChromeElement.accessibilityPerformShowMenu)))

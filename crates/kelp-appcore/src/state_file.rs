@@ -24,7 +24,7 @@ use crate::groups::GroupBy;
 
 /// 文件第一行。
 pub const HEADER: &str =
-    "# Written by Kelp. Not a config file; delete it to fall back to config.toml.\n";
+    "# Written by Sotty. Not a config file; delete it to fall back to config.toml.\n";
 
 /// 比这大的就不读了：正常的文件不到 100 字节。
 const MAX_BYTES: u64 = 64 * 1024;

@@ -198,13 +198,13 @@ mod tests {
     #[test]
     fn sections_in_order_and_input_is_cleaned() {
         let mut r = Report::default();
-        r.skipped(source("font-thicken", "true"), "no Kelp equivalent");
+        r.skipped(source("font-thicken", "true"), "no Sotty equivalent");
         r.mapped(source("font-size", "14"), "font.size");
         r.approximate(source("x", "a\u{1b}[31mb"), "y", "close enough");
         let text = r.to_string();
         assert_eq!(
             text,
-            "Mapped\n  font-size = 14 → font.size\n\nApproximate\n  x = a\\u{1b}[31mb → y (close enough)\n\nNot Imported\n  font-thicken = true (no Kelp equivalent)\n"
+            "Mapped\n  font-size = 14 → font.size\n\nApproximate\n  x = a\\u{1b}[31mb → y (close enough)\n\nNot Imported\n  font-thicken = true (no Sotty equivalent)\n"
         );
         assert_eq!(clean("abcdef", 3), "abc…");
     }

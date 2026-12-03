@@ -23,9 +23,9 @@ Usage:
       they use, from ~/.config/ghostty/themes or Ghostty.app, or one Ghostty theme file.
   kelp import ghostty --themes [<folder>] [--write]
       Convert every theme Ghostty has (its own and ~/.config/ghostty/themes), or every
-      theme in <folder>, so you can pick them in Kelp.
+      theme in <folder>, so you can pick them in Sotty.
   kelp import itermcolors <path> [--write]
-      Convert an iTerm2 color preset (.itermcolors) to a Kelp theme.
+      Convert an iTerm2 color preset (.itermcolors) to a Sotty theme.
   Without --write, prints the result and writes nothing.
 ";
 
@@ -109,7 +109,7 @@ fn run_inner(
         }
     };
     let dir = config_dir(env.xdg_config_home.as_deref(), env.home.as_deref()).ok_or_else(|| {
-        Failure::Io("cannot find the Kelp config directory; HOME is not set".into())
+        Failure::Io("cannot find the Sotty config directory; HOME is not set".into())
     })?;
 
     for label in &read_from {

@@ -121,12 +121,12 @@ pub fn close_window_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
 
 /// 退出（Cmd+Q、系统发起的退出）的确认；没有在跑的 tab 时不用问。
 pub fn quit_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
-    Some(("Quit Kelp?", running_tabs(busy_tabs)?))
+    Some(("Quit Sotty?", running_tabs(busy_tabs)?))
 }
 
 /// 重启要不要问、怎么问：和退出一样，有任务在跑的 tab 时才问。重启以后窗口和 tab 恢复，进程不恢复。
 pub fn restart_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
-    Some(("Restart Kelp?", running_tabs(busy_tabs)?))
+    Some(("Restart Sotty?", running_tabs(busy_tabs)?))
 }
 
 #[cfg(test)]
@@ -248,11 +248,11 @@ mod tests {
         assert_eq!(quit_prompt(0), None);
         assert_eq!(
             quit_prompt(1),
-            Some(("Quit Kelp?", "1 tab has a running process.".to_owned()))
+            Some(("Quit Sotty?", "1 tab has a running process.".to_owned()))
         );
         assert_eq!(
             quit_prompt(3),
-            Some(("Quit Kelp?", "3 tabs have running processes.".to_owned()))
+            Some(("Quit Sotty?", "3 tabs have running processes.".to_owned()))
         );
         assert_eq!(close_window_prompt(0), None);
         assert_eq!(

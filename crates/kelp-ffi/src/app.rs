@@ -2115,7 +2115,7 @@ mod tests {
         let confirm = WindowEffect::ShowSheet {
             id: 7,
             sheet: SheetSpec::Dialog(DialogSpec {
-                title: "Quit Kelp?".into(),
+                title: "Quit Sotty?".into(),
                 body: "1 tab has a running process.".into(),
                 confirm_label: "Quit".into(),
                 cancel_label: "Cancel".into(),
@@ -2127,7 +2127,7 @@ mod tests {
                 7,
                 serde_json::json!({
                     "kind": "confirm",
-                    "title": "Quit Kelp?",
+                    "title": "Quit Sotty?",
                     "body": "1 tab has a running process.",
                     "confirm": "Quit",
                     "cancel": "Cancel",
@@ -2138,7 +2138,7 @@ mod tests {
             id: 8,
             sheet: SheetSpec::Notice(NoticeSpec {
                 kind: NoticeKind::Config,
-                title: "Kelp couldn't apply some settings.".into(),
+                title: "Sotty couldn't apply some settings.".into(),
                 body: "unknown key".into(),
             }),
         };
@@ -2148,7 +2148,7 @@ mod tests {
                 8,
                 serde_json::json!({
                     "kind": "notice",
-                    "title": "Kelp couldn't apply some settings.",
+                    "title": "Sotty couldn't apply some settings.",
                     "body": "unknown key",
                 })
             )

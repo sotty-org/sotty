@@ -245,7 +245,7 @@ mod macos {
     fn assert_not_fell_through(root: &Path) {
         assert!(
             !root.join("fell-through").exists(),
-            "the tab's zsh lost Kelp's ZDOTDIR and read the fallback rc"
+            "the tab's zsh lost Sotty's ZDOTDIR and read the fallback rc"
         );
     }
 

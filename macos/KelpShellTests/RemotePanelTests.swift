@@ -115,15 +115,15 @@ final class RemotePanelModelTests: XCTestCase {
     func testAMessageWhileListeningIsAWarningUnderTheCode() {
         let c = content([
             "network": "lan", "phase": "listening", "pairing": Self.pairing,
-            "message": "Kelp couldn't save the pairing to the keychain.",
-            "detail": "The pairing works until Kelp quits.",
+            "message": "Sotty couldn't save the pairing to the keychain.",
+            "detail": "The pairing works until Sotty quits.",
         ])
         XCTAssertEqual(c.center, .code(Self.pairing))
         XCTAssertEqual(
             c.warning,
             .init(
-                message: "Kelp couldn't save the pairing to the keychain.",
-                detail: "The pairing works until Kelp quits."))
+                message: "Sotty couldn't save the pairing to the keychain.",
+                detail: "The pairing works until Sotty quits."))
     }
 
     /// `kelp remote start` 开的：两段都不选，"Started from the command line." 在二维码下面。
@@ -281,7 +281,7 @@ final class RemotePanelModelTests: XCTestCase {
         for fields: [String: Any] in [
             ["message": "Choose how your iPhone reaches this Mac."],
             ["network": "lan", "phase": "listening", "pairing": Self.pairing, "host": "a.local", "port": 9237],
-            ["network": "lan", "phase": "listening", "pairing": Self.pairing, "message": "Kelp couldn't save the pairing."],
+            ["network": "lan", "phase": "listening", "pairing": Self.pairing, "message": "Sotty couldn't save the pairing."],
             ["network": "tailscale", "phase": "waiting", "message": "Tailscale isn't connected.", "detail": "Connect."],
         ] {
             model.update(json: remoteStateJSON(fields))

@@ -25,7 +25,7 @@ impl Session {
 
     /// 退出（⌘Q、关窗口；`reply_terminate` 时是 Dock 的 Quit、注销、关机）：有 tab 里还有
     /// 任务在跑就先问。系统发起的要答复系统；那时 app 可能在后台，[`Sheets`] 会先把它带到前面。
-    /// `relaunch`：重启（角落的按钮、Restart Kelp），问法和退出一样，确认以后退出再打开。
+    /// `relaunch`：重启（角落的按钮、Restart Sotty），问法和退出一样，确认以后退出再打开。
     pub(super) fn quit_asking(&mut self, reply_terminate: bool, relaunch: bool) {
         // 挂在 key window 上；没有时（系统发起的退出、app 在后台）挂在第一个窗口上。正在关的
         // 窗口不挂（close_window 把它上面的退出确认挪过来时就是这样）。

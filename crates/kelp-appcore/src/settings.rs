@@ -28,7 +28,7 @@ pub use import::ImportPage;
 
 /// 打不开配置文件时提示框的标题。终端窗口上的 notice（`Session::settings_failed`）和 Settings
 /// 窗口上的 sheet（view 的 `labels.open_failed`）用同一句。
-pub const OPEN_FAILED_TITLE: &str = "Kelp couldn't open the settings file.";
+pub const OPEN_FAILED_TITLE: &str = "Sotty couldn't open the settings file.";
 
 /// 界面上的操作之后要做什么。
 #[derive(Debug, PartialEq, Eq)]
@@ -111,7 +111,7 @@ impl SettingsWindow {
             return Err("Neither XDG_CONFIG_HOME nor HOME is set.".to_owned());
         };
         let snippet = snippet(key, value, &self.themes)
-            .ok_or_else(|| format!("Kelp can't set {key} to {value}."))?;
+            .ok_or_else(|| format!("Sotty can't set {key} to {value}."))?;
         let backed_up = &mut self.backed_up;
         let result = config_write::set_checked(
             &path,
@@ -1046,7 +1046,7 @@ mod tests {
             assert_eq!(home.text(), before, "{key} = {value}");
             let notice = window.view()["notice"].as_str().unwrap().to_owned();
             assert!(
-                notice.starts_with(&format!("Kelp can't set {key} to ")),
+                notice.starts_with(&format!("Sotty can't set {key} to ")),
                 "{notice}"
             );
         }

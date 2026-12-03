@@ -489,7 +489,7 @@ fn notice_titles_are_sentences() {
     let titles: Vec<String> = notices(&mut h.app).into_iter().map(|(t, _)| t).collect();
     assert_eq!(
         titles,
-        ["Kelp couldn't move the tabs."],
+        ["Sotty couldn't move the tabs."],
         "the rest wait in line"
     );
 }
