@@ -3,7 +3,7 @@ import XCTest
 import Network
 import Security
 import CryptoKit
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 /// Real TLS over loopback: a listener on 127.0.0.1 presents a test certificate, and the client
 /// connects through the same transport the app uses. No traffic leaves the machine.
@@ -115,17 +115,17 @@ final class NetworkAttemptTrustTests: XCTestCase {
     }
 }
 
-/// Two throwaway self-signed identities for kelp.local, made for these tests only and imported into
+/// Two throwaway self-signed identities for sotty.local, made for these tests only and imported into
 /// memory, never into a keychain. They have the shape of the certificate the Mac generates: a P-256
-/// key, only the kelp.local name as an extension, valid from 1975-01-01 to 4096-01-01. Pairings last
+/// key, only the sotty.local name as an extension, valid from 1975-01-01 to 4096-01-01. Pairings last
 /// for years on that shape, and it passes the client's TLS check only because of its early start
 /// date: a certificate starting today is refused if it spans more than 825 days or lacks the server
 /// extended key usage. If a later OS applies those rules to older certificates too, these tests fail
 /// first. To make new ones, for each of right and wrong:
 ///   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout k.pem -out c.pem \
-///     -subj "/CN=kelp.local" -not_before 19750101000000Z -not_after 40960101000000Z \
-///     -config <(printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:kelp.local\n')
-///   openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:kelp-test
+///     -subj "/CN=sotty.local" -not_before 19750101000000Z -not_after 40960101000000Z \
+///     -config <(printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:sotty.local\n')
+///   openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:sotty-test
 /// and paste `base64 -i c.p12` below.
 struct TestIdentity {
     let identity: SecIdentity
@@ -143,7 +143,7 @@ struct TestIdentity {
     private static func load(_ base64: String) throws -> TestIdentity {
         guard #available(macOS 15, *) else { throw XCTSkip("in-memory PKCS#12 import needs macOS 15") }
         var items: CFArray?
-        let options = [kSecImportExportPassphrase: "kelp-test", kSecImportToMemoryOnly: kCFBooleanTrue!] as CFDictionary
+        let options = [kSecImportExportPassphrase: "sotty-test", kSecImportToMemoryOnly: kCFBooleanTrue!] as CFDictionary
         guard SecPKCS12Import(Data(base64Encoded: base64)! as CFData, options, &items) == errSecSuccess,
               let first = (items as? [[String: Any]])?.first, let value = first[kSecImportItemIdentity as String] else { throw ClientError.invalidPairing }
         let identity = value as! SecIdentity
@@ -153,38 +153,38 @@ struct TestIdentity {
     }
     private static let rightP12 =
         "MIID9AIBAzCCA6IGCSqGSIb3DQEHAaCCA5MEggOPMIIDizCCAjoGCSqGSIb3DQEHBqCCAiswggInAgEAMIICIAYJKoZIhvcNAQcBMF8GCSqGSIb3" +
-        "DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBD1l0JkuKdy4z+MaZjfPB/8AgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ8foGSn+nc3AmKSNY" +
-        "AzpeY4CCAbBBp0xhwjLEpG6iWBV/ySrDEcv6+V4uVsE7WlmvqF0cQgv+NdUhXkVBU4lLzTTHy3f+G7uCxKWs5u5+rWvF9IEFF/0IQaCem7CMFpLr" +
-        "l3pcqhEmD2ptX0StW/V3paNuhmXujcfvjFJY2G45y9mpQ8joaCamlfaiDUSC6AgEQR+JSs9gdIDNmEBxT0ckG7BDj4YAEuWu6xHoxjc36n4H/50v" +
-        "ztIp1kwNp0yxjGg7c+8o3VWjZ+gXa+4Ym2bX3WVqVfmByidDjIz2f5xXBJozY+AQAHuB1dYqmY5fBIQemfRSOHUHJPS17nX25tNCGMszbeLjo+uO" +
-        "ltwfpChgM0qSGm6PHflHCU6Var0Jp2ZaJbrQBliJIWgcORPSaLKH0ScOxEwseK3g+rFscsGU4H7aZO7CT/kEChjFS19roLHdRTyPnBVMcRyCc54K" +
-        "7s+49hakyfhAofRoMl7gqu+5xu4N8ZHYPydkMiBQmw6kd5rgFk3SEuPswTJ/9mnpCyM25tzAl4NsLvzDyjIzzdRMvSq1uOwL7bJeqfJwNYn5LRju" +
-        "lmWzu3xnbd9TcNPb3JcpNNRw8PIwggFJBgkqhkiG9w0BBwGgggE6BIIBNjCCATIwggEuBgsqhkiG9w0BDAoBAqCB9zCB9DBfBgkqhkiG9w0BBQ0w" +
-        "UjAxBgkqhkiG9w0BBQwwJAQQ4DC15PjR3wNI1blQiuZNCgICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEGdQLb/6uxJUPti6ctj7G84E" +
-        "gZAn4EzBtTUoU7abYXufpsZvK8UzLRjWdxOcbIiyNm77+trS1j/g32M6JVKUL3/ooyFL2T+SA3inAt5dGxRhpctihlS4zVKpmKD4qMUXrTJIpjAQ" +
-        "QrYQVmzXU1DY0NR50+duFYrJtXxBs6+AyHyAPfBu1ZmFMAbmUdKu51FO3qGlkTFQzrfZw5lVCG+lm+5R8UIxJTAjBgkqhkiG9w0BCRUxFgQUdWnN" +
-        "C17zmoBjTdA7qgFoMo3gOpQwSTAxMA0GCWCGSAFlAwQCAQUABCBIb/6pFOXQFbWiZYONMfVBVVm95OgtkGmArMdZv7vCswQQfQlnIj8SGBXlb7xC" +
-        "4PfUEgICCAA="
+        "DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDEl/jmNO5MkSAMhOsL2NG4AgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQNOhu9DDLEu2Ro8LO" +
+        "FrE5KoCCAbDIb0gfqMbE3OSmpKREoWoxR3C71a6lNhJYqp5tDHaeLqMCWuWD4I/JNZfao9XXgFX5ZHxJxLNdR8prln5qBwK9TecKrDfHXOP0VVrs" +
+        "iHEQZ7eov2mkWr1yP8UxICPE7UXeKYGZx4uJg+Me54cFluOAnmq6V21x8MhHJLSQ1G2vy0Z03r2YQs1XhqQUb7LmnpoB6Dzs5bWfqLls8SnyFYEB" +
+        "FCd2LmTQNrsbW8/RrcZbSJpggtac3kfr+CYjfh+0HEa/zpn4YnOGbuk1k/CBrJNmuoC0fTjOi6BEURFX0yZ3z04ALmyHmQZvRSDUBLtuNYTIBqjn" +
+        "q04kFNoyk+lofzxMNXRe6HCFLwcLbW93N722thz4GMi2ByH/qCMh3zn/ubYj7c3QPQZ5EEixadLXUKQymaVYbpiEpsUI1n2vd64lXIvUEovd5A2F" +
+        "Wg7kWJ/Sry6gcesOrjnZLgxu0Y487WhjasrL24GmcVOaV1JJAwVIYd1Fgqsi3d4ocyjNFhWBGv5moyQURKVpF3cX2qnDfi3qYmMX4YrjYDQrtxuw" +
+        "h6uKM4mZaHgiQNfAe6N4I0NGnqcwggFJBgkqhkiG9w0BBwGgggE6BIIBNjCCATIwggEuBgsqhkiG9w0BDAoBAqCB9zCB9DBfBgkqhkiG9w0BBQ0w" +
+        "UjAxBgkqhkiG9w0BBQwwJAQQnEHlUUBJF4zWYB3LxI4K0wICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEENQKMqJUO/nOXJG2CHLjNeAE" +
+        "gZDQDM6lk9xGTUlZdCEP+EicUpnV5tRhclPPIhr/XB4Gu3azNDDX3ZDB7RA8Xzs5YhOnuQt3yeIehO7zUW/G0sUwTfp7V23/wEXLlWFn6lwMw8zg" +
+        "b2Ez7j5SCWKHXYKBQNUV1yE2i03XyYMBwzz723VwjXzHEIDHOvzTWJV+4518IGnzCaprX1PPlmjM/rN1nesxJTAjBgkqhkiG9w0BCRUxFgQU//0p" +
+        "hlX3SzTR5twYBs2OQUF3rpswSTAxMA0GCWCGSAFlAwQCAQUABCDSabVHmpMY29HD2DUc/DLJy556DWPLpM20VhnDHMkGuQQQMupu1uyi6diwGcRU" +
+        "XNnvzgICCAA="
     private static let wrongP12 =
         "MIID9AIBAzCCA6IGCSqGSIb3DQEHAaCCA5MEggOPMIIDizCCAjoGCSqGSIb3DQEHBqCCAiswggInAgEAMIICIAYJKoZIhvcNAQcBMF8GCSqGSIb3" +
-        "DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBD9kONRQZS3d+EHXgZrZsgOAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ/aAX7tq7r0iZhKyR" +
-        "dOsc8YCCAbBB8z034hZIcVsJ2ZWkU3FNsHsZfP9+aNI6F0RJZ/dGHG67QifGa/LIzZ6gwO+aAeD8614Rc+6eAAqwcKEGv4R2YUq4LNpxtcDRGnUt" +
-        "ejKD0013wDMyhybDemZhF0Bth443+fk0+0Z7A3pfIsXtraNCJvHxZxP2RjL4ndKjHZzp3FeHvlkrQqkCf4mJ7Fd7phuIKISbYh4nTMiZA6XPPG6f" +
-        "hV7q8dsCVsIuLMMyviECkArLyskz2g3yrb+Tn1RUp6JamA1XG/HrI7AQnnwjd1fE7SSgU3JxceBD3MzniTBSX7o0FrpdsOgwVYk6f17lwL5yiKwD" +
-        "A9/p7NG6ZMM2EHqAZFSI+4ajnffi5tPXcs3Ay1c68kpxvpdpMnJVpVkXsESGDH0cJcEzgmWSa40VkPngcT4AfC1uT7e2mbyUQKNyYaDxZ8KW2VqH" +
-        "QTnRK6I/keQxcu62cXpBr9zTcbuKOeB8MKfozCBLBhg5tyKXsk/9NNnA2wGQz5vSxAXKsIeAhmF2R4PukhKsnf0d07UvIEHaKy5Dd/J07X8+J1IC" +
-        "Jsl8xsYAMxlwwGNyDgFZiy3VdiwwggFJBgkqhkiG9w0BBwGgggE6BIIBNjCCATIwggEuBgsqhkiG9w0BDAoBAqCB9zCB9DBfBgkqhkiG9w0BBQ0w" +
-        "UjAxBgkqhkiG9w0BBQwwJAQQ0xiInQT5t9Jj8ZKwJOZySAICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPtOcScYwCQ5vBfmRPnLm4EE" +
-        "gZC5LI399xgTKFOsiNkRBMEByo9anSI5zGxxwW2w++2YmdR+LMvwg5Rv585eZg2Aeq+IHVJ8EBRLMkfkGcKS7GY8blf0kyHPF6RtMbr5JomQVxm/" +
-        "z026RGlAFZOU66D/9yvNu5awhkGtpRHL07pOa7g3vDsvIuxn+V0ynu4XgfsH8JjDDA2iGuDYThcsdGKYizkxJTAjBgkqhkiG9w0BCRUxFgQUhXYn" +
-        "vEk7JRJB0OegNWP5IIqgdckwSTAxMA0GCWCGSAFlAwQCAQUABCBCHeRZKqUQbvQVAND/YFzyuMA80G1ryYjCK2nUpVXuEgQQhYFLSGvz/ubyuYi7" +
-        "/t6NKwICCAA="
+        "DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBCXGhdTjSvS+cRrHTCa8Y0QAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ8++RQM7fUtF/CGA1" +
+        "/mrCd4CCAbAvoNNVMmteQCtwazltCSfrptTgEq5i0iluDTN8eKh/sNukYILyHIJ5G5mlV7+nHyhuYzp+D2dkUAvyNDrUnK94n6kkNFDvp+INgiJX" +
+        "HQlYA5t+LOM7klC4RSFhpdasARvLP8WrlzmMlaWUhULnr3/YPJMcvs79S2lKn8k2szHYdXXAXEUyUic4dXXtt/fKeQrhDDPAKBDWhGOXK07+/c6u" +
+        "TXnBr7ex9RPs4v9rUkZA/jAhT7ybgXhmwvzN+gsuygPzWENrwFSh5ypRSIXG7YQuk44SaZLxt5bDZB8ljdLYFAX1u3Pwt6JNd0gfOdZ6XciY9WGd" +
+        "p3wIu54fDt8uVPtSir5rQjUwtnQ5Z8hLAM6tTPXaBKZIw9YqgQQUk6MjREriUsFefou4Vp1wELckfKK6yYYR/YR6a9RV4l3MKx4yUhdCh/5IK7D7" +
+        "LkFFLSgYtAO1FwK6xuSFa9YE5N4jisFguzrA+w9koeOfKLM6qPSRXYiMWFsiqdmLbCiDl7RIiOM0LgQlaRdiWVKpDqHz5agnKqXLJ2quufRaATKx" +
+        "pXZ1BdYToPKnNg1eDcVq68873qEwggFJBgkqhkiG9w0BBwGgggE6BIIBNjCCATIwggEuBgsqhkiG9w0BDAoBAqCB9zCB9DBfBgkqhkiG9w0BBQ0w" +
+        "UjAxBgkqhkiG9w0BBQwwJAQQn+et3ez9DaORGQrryu7t/QICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEED5ZVflCp47w4hJ2sxwE3agE" +
+        "gZDb2SJ8/bjNNfJHsoJtWLrc0pN23dDt3q1MSyeQQA6L2ZVs/TNqhlpLL7WgedxQc/0h73PP8cZETe7Hv/yxgXu1VO/6VW3Qsaq9JALRR31aHFXZ" +
+        "gexE/+KyepAzFFccN++mcoB25fPPii1a3cXEGsmitx0XkBPUihEKKh/4FPAYBedrm1LL3ZbvhqG0ngLEnwUxJTAjBgkqhkiG9w0BCRUxFgQU8mom" +
+        "Ya2XDIJGmbHALuKFsfnCk5wwSTAxMA0GCWCGSAFlAwQCAQUABCA5DmQ7oiMFz2Mc0Vk2nXM5xHMWAV5qQV7jUsYxxw0BMAQQYpEuXcqT0LJ2huFu" +
+        "BgOtXgICCAA="
 }
 
 /// A TLS 1.3 listener on 127.0.0.1 that records what the client did.
 final class TLSServer: @unchecked Sendable {
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "kelp.test.tls-server")
+    private let queue = DispatchQueue(label: "sotty.test.tls-server")
     private let lock = NSLock()
     private var _connections = 0, _bytes = 0, _ready = false, _types: [String] = [], buffer = Data()
     private var accepted: [NWConnection] = []
@@ -251,7 +251,7 @@ final class TLSServer: @unchecked Sendable {
 /// Accepts TCP connections on 127.0.0.1 and never answers, like a host whose TLS never completes.
 final class StallServer: @unchecked Sendable {
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "kelp.test.stall-server")
+    private let queue = DispatchQueue(label: "sotty.test.stall-server")
     private let lock = NSLock()
     private var accepted: [NWConnection] = []
     private var _ended = 0

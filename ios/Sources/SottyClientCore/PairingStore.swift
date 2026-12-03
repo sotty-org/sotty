@@ -37,7 +37,7 @@ public protocol SecretItems {
 
 public struct KeychainItems: SecretItems {
     public let service: String
-    public init(service: String = "app.kelp.ios.direct-pairing") { self.service = service }
+    public init(service: String = "app.sotty.ios.direct-pairing") { self.service = service }
     private func base(_ account: String? = nil) -> [String: Any] {
         var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
         if let account { query[kSecAttrAccount as String] = account }

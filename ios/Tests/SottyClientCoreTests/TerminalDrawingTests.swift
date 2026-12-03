@@ -3,7 +3,7 @@ import CoreGraphics
 import CoreText
 import ImageIO
 import UniformTypeIdentifiers
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 final class TerminalDrawingTests: XCTestCase {
     func testMetricsKeepFractionalAdvanceAndExcludePaddingFromPTYSize() {
@@ -47,7 +47,7 @@ final class TerminalDrawingTests: XCTestCase {
             })
         }
         row("中文首行 👩‍💻 f́", flags: 2)
-        row("Kelp terminal", flags: 1)
+        row("Sotty terminal", flags: 1)
         row("English • 中文混排与宽字符")
         row("你在哪个目录？", foreground: 0xffffff)
         row("当前目录 /Users/henrylo")
@@ -82,7 +82,7 @@ final class TerminalDrawingTests: XCTestCase {
             XCTAssertEqual(Array(UnsafeBufferPointer(start: bytes + offset, count: 3)), [214, 218, 226])
         }
         let image = try XCTUnwrap(context.makeImage())
-        if let path = ProcessInfo.processInfo.environment["KELP_RENDER_FIXTURE"] {
+        if let path = ProcessInfo.processInfo.environment["SOTTY_RENDER_FIXTURE"] {
             let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil))
             CGImageDestinationAddImage(destination, image, nil); XCTAssertTrue(CGImageDestinationFinalize(destination))
         }

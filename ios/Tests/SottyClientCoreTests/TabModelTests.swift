@@ -1,5 +1,5 @@
 import XCTest
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 private let sha = String(repeating: "c", count: 64)
 
@@ -14,11 +14,11 @@ final class CatalogDecodingTests: XCTestCase {
         let json = #"""
         {"type":"catalog","id":3,"control":{"owner":"local","device":null,"connected":true,"mine":false},
          "terminals":[
-          {"terminal":7,"tab":1,"title":"claude","cwd":"/Users/h/kelp","cols":80,"rows":24,"owner":"local","device":null,"connected":true,"exited":false,"rect":[0,0,0.6,1],"status":"blocked"},
+          {"terminal":7,"tab":1,"title":"claude","cwd":"/Users/h/sotty","cols":80,"rows":24,"owner":"local","device":null,"connected":true,"exited":false,"rect":[0,0,0.6,1],"status":"blocked"},
           {"terminal":8,"tab":1,"title":"zsh","cwd":null,"cols":40,"rows":24,"owner":"local","device":null,"connected":true,"exited":false,"rect":[0.6,0,0.4,1],"status":"something_new"},
           {"terminal":9,"tab":2,"title":"zsh","cwd":null,"cols":80,"rows":24,"owner":"local","device":null,"connected":true,"exited":false,"rect":[0,0,1.5,1]}],
          "tabs":[
-          {"tab":1,"window":11,"window_index":0,"index":0,"active":true,"title":"Claude Code","group":{"key":"k1","title":"kelp"},"focused":7,"status":"blocked","bypass":true},
+          {"tab":1,"window":11,"window_index":0,"index":0,"active":true,"title":"Claude Code","group":{"key":"k1","title":"sotty"},"focused":7,"status":"blocked","bypass":true},
           {"tab":2,"window":11,"window_index":0,"index":1,"active":false,"title":"cargo","group":null,"focused":null,"status":null,"bypass":false},
           {"tab":"broken"}],
          "fonts":[
@@ -33,7 +33,7 @@ final class CatalogDecodingTests: XCTestCase {
         XCTAssertNil(catalog.terminals[1].status, "unknown status values are ignored")
         XCTAssertNil(catalog.terminals[2].rect, "a rectangle outside the unit square is dropped")
         XCTAssertEqual(catalog.tabs?.count, 2, "a malformed tab entry is dropped, not the catalog")
-        XCTAssertEqual(catalog.tabs?[0].group, TabGroupInfo(key: "k1", title: "kelp"))
+        XCTAssertEqual(catalog.tabs?[0].group, TabGroupInfo(key: "k1", title: "sotty"))
         XCTAssertEqual(catalog.tabs?[0].focused, 7)
         XCTAssertTrue(catalog.tabs?[0].bypass ?? false)
         XCTAssertEqual(catalog.fonts.map(\.family), ["Maple Mono NF CN"], "invalid hashes and oversized files are not offered")
@@ -97,13 +97,13 @@ final class TabLayoutTests: XCTestCase {
             pane(1, tab: 10), pane(2, tab: 11), pane(3, tab: 12), pane(4, tab: 13), pane(5, tab: 99),
         ], tabs: [
             TabInfo(tab: 13, window: 2, windowIndex: 1, index: 0, title: "back window"),
-            TabInfo(tab: 12, window: 1, windowIndex: 0, index: 2, title: "ios", group: TabGroupInfo(key: "b", title: "kelp-ios")),
-            TabInfo(tab: 10, window: 1, windowIndex: 0, index: 0, title: "claude", group: TabGroupInfo(key: "a", title: "kelp")),
-            TabInfo(tab: 11, window: 1, windowIndex: 0, index: 1, title: "cargo", group: TabGroupInfo(key: "a", title: "kelp")),
+            TabInfo(tab: 12, window: 1, windowIndex: 0, index: 2, title: "ios", group: TabGroupInfo(key: "b", title: "sotty-ios")),
+            TabInfo(tab: 10, window: 1, windowIndex: 0, index: 0, title: "claude", group: TabGroupInfo(key: "a", title: "sotty")),
+            TabInfo(tab: 11, window: 1, windowIndex: 0, index: 1, title: "cargo", group: TabGroupInfo(key: "a", title: "sotty")),
             TabInfo(tab: 14, window: 1, windowIndex: 0, index: 3, title: "no panes"),
         ])
         let sections = TabLayout.sections(for: catalog)
-        XCTAssertEqual(sections.map(\.title), ["kelp · Window 1", "kelp-ios · Window 1", "Window 2", "Other Tabs"])
+        XCTAssertEqual(sections.map(\.title), ["sotty · Window 1", "sotty-ios · Window 1", "Window 2", "Other Tabs"])
         XCTAssertEqual(sections.map { $0.tabs.map(\.tab) }, [[10, 11], [12], [13], [99]])
     }
 
@@ -141,7 +141,7 @@ final class TabLayoutTests: XCTestCase {
 
     func testDisplayPathShortensOnlyTheHomeDirectory() {
         let home = "/Users/henrylo"
-        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo/Documents/kelp", home: home), "~/Documents/kelp")
+        XCTAssertEqual(TabLayout.displayPath("/Users/henrylo/Documents/sotty", home: home), "~/Documents/sotty")
         XCTAssertEqual(TabLayout.displayPath("/Users/henrylo", home: home), "~")
         XCTAssertEqual(TabLayout.displayPath("/Users/Shared/x", home: home), "/Users/Shared/x")
         XCTAssertEqual(TabLayout.displayPath("/Users/henrylo2/x", home: home), "/Users/henrylo2/x", "a longer name is not the home")
@@ -151,14 +151,14 @@ final class TabLayoutTests: XCTestCase {
     }
 
     func testHomeIsInferredOnlyWhenOneUserDirectoryAppears() {
-        XCTAssertEqual(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/h/kelp"), pane(2, tab: 1, cwd: "/Users/Shared/x"), pane(3, tab: 1, cwd: "/tmp")]), "/Users/h")
+        XCTAssertEqual(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/h/sotty"), pane(2, tab: 1, cwd: "/Users/Shared/x"), pane(3, tab: 1, cwd: "/tmp")]), "/Users/h")
         XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/a/x"), pane(2, tab: 1, cwd: "/Users/b")]), "two users: do not guess")
         XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/Shared/x")]))
     }
 
     func testSharedIsNeverAHomeWhateverItsCase() {
         // The default APFS volume ignores case, so `cd /users/shared` lands in the same folder.
-        XCTAssertEqual(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/h/kelp"), pane(2, tab: 1, cwd: "/Users/shared/x")]), "/Users/h")
+        XCTAssertEqual(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/h/sotty"), pane(2, tab: 1, cwd: "/Users/shared/x")]), "/Users/h")
         XCTAssertNil(TabLayout.inferredHome([pane(1, tab: 1, cwd: "/Users/SHARED")]))
     }
 

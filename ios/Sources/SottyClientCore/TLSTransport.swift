@@ -7,7 +7,7 @@ import CryptoKit
 public final class TLSTransport: @unchecked Sendable {
     public enum Event { case ready, message(ServerMessage), closed(ClientError) }
     private let pairing: Pairing
-    private let queue = DispatchQueue(label: "kelp.direct.tls")
+    private let queue = DispatchQueue(label: "sotty.direct.tls")
     private let callback: (Event) -> Void
     private var connection: NWConnection?
     private var decoder = FrameDecoder()
@@ -129,7 +129,7 @@ final class NetworkAttempt: DialAttempt {
         self.fingerprint = fingerprint; self.queue = queue; self.events = events
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv13)
-        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, "kelp.local")
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, "sotty.local")
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, complete in
             guard let self, !self.cancelled else { complete(false); return }
             complete(self.check(sec_trust_copy_ref(trust).takeRetainedValue()))
@@ -181,7 +181,7 @@ final class NetworkAttempt: DialAttempt {
         let der = SecCertificateCopyData(leaf) as Data
         guard SHA256.hash(data: der).map({ String(format: "%02x", $0) }).joined() == fingerprint else { return false }
         // The externally pinned leaf is the sole anchor. Still check TLS policy, name and certificate validity.
-        return SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, "kelp.local" as CFString)) == errSecSuccess
+        return SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, "sotty.local" as CFString)) == errSecSuccess
             && SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess
             && SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess
             && SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess

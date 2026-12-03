@@ -1,16 +1,16 @@
 import XCTest
 import CoreGraphics
-@testable import KelpClientCore
+@testable import SottyClientCore
 
-/// Frame time of a full 100 x 40 screen at 3x, offscreen. Skipped unless KELP_RENDER_BENCH=1, so
+/// Frame time of a full 100 x 40 screen at 3x, offscreen. Skipped unless SOTTY_RENDER_BENCH=1, so
 /// `swift test` stays fast:
 ///
-///     KELP_RENDER_BENCH=1 swift test --filter RenderBenchmarkTests
+///     SOTTY_RENDER_BENCH=1 swift test --filter RenderBenchmarkTests
 ///
 /// Prints one line per content: the median of five runs of ten frames, in milliseconds per frame.
 final class RenderBenchmarkTests: XCTestCase {
     func testFrameTime() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["KELP_RENDER_BENCH"] == "1", "set KELP_RENDER_BENCH=1 to run")
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["SOTTY_RENDER_BENCH"] == "1", "set SOTTY_RENDER_BENCH=1 to run")
         let painter = TerminalPainter(), m = painter.metrics
         let cols = 100, rows = 40
         let w = Int(2 * m.inset + CGFloat(cols) * m.cellWidth) + 1, h = Int(2 * m.inset + CGFloat(rows) * m.cellHeight) + 1

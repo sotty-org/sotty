@@ -2,10 +2,10 @@
 //
 // Ported from Ghostty `src/font/sprite/draw/block.zig` and `Fraction` in `common.zig`
 // (https://github.com/ghostty-org/ghostty, commit 765ea37ad64f7e3a48f6ac27a70ad7fb6f31b9bb),
-// by way of Kelp's Rust translation in `kelp/crates/kelp-render/src/sprite/block.rs`.
+// by way of Sotty's Rust translation in `sotty/crates/sotty-render/src/sprite/block.rs`.
 // Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT License; the full text is in
 // `LICENSE-ghostty` in this directory.
-// Translated to Swift; differences from upstream are marked `Kelp:`.
+// Translated to Swift; differences from upstream are marked `Sotty:`.
 
 enum BlockElements {
     private enum Align { case upper, lower, left, right }
@@ -13,7 +13,7 @@ enum BlockElements {
     private static let light: UInt8 = 0x40, medium: UInt8 = 0x80, dark: UInt8 = 0xc0, on: UInt8 = 0xff
 
     static func draw(_ cp: UInt32, _ c: SpriteCanvas) {
-        // Kelp: the 1/8 steps are ranges instead of one case per code point; the values are upstream's.
+        // Sotty: the 1/8 steps are ranges instead of one case per code point; the values are upstream's.
         switch cp {
         case 0x2580: block(c, .upper, 1, 0.5)
         case 0x2581...0x2587: block(c, .lower, 1, Double(cp - 0x2580) / 8)

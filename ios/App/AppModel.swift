@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreText
-import KelpClientCore
+import SottyClientCore
 
 enum RootTab: Hashable { case tabs, macs, settings }
 

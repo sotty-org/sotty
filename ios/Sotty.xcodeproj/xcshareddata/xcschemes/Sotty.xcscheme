@@ -16,9 +16,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "30B3BC159B532B223C50F547"
-               BuildableName = "Kelp.app"
-               BlueprintName = "Kelp"
-               ReferencedContainer = "container:Kelp.xcodeproj">
+               BuildableName = "Sotty.app"
+               BlueprintName = "Sotty"
+               ReferencedContainer = "container:Sotty.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -33,9 +33,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "30B3BC159B532B223C50F547"
-            BuildableName = "Kelp.app"
-            BlueprintName = "Kelp"
-            ReferencedContainer = "container:Kelp.xcodeproj">
+            BuildableName = "Sotty.app"
+            BlueprintName = "Sotty"
+            ReferencedContainer = "container:Sotty.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
       <Testables>
@@ -56,9 +56,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "30B3BC159B532B223C50F547"
-            BuildableName = "Kelp.app"
-            BlueprintName = "Kelp"
-            ReferencedContainer = "container:Kelp.xcodeproj">
+            BuildableName = "Sotty.app"
+            BlueprintName = "Sotty"
+            ReferencedContainer = "container:Sotty.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -73,9 +73,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "30B3BC159B532B223C50F547"
-            BuildableName = "Kelp.app"
-            BlueprintName = "Kelp"
-            ReferencedContainer = "container:Kelp.xcodeproj">
+            BuildableName = "Sotty.app"
+            BlueprintName = "Sotty"
+            ReferencedContainer = "container:Sotty.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

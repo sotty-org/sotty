@@ -1,6 +1,6 @@
 import XCTest
 import CryptoKit
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 /// Serves a file in chunks; responses are delivered when the test says so.
 @MainActor private final class FakeSource: FontChunkSource {
@@ -43,7 +43,7 @@ private func info(_ data: Data, font: String? = nil, roles: [String] = ["symbols
     private var directory: URL!
     private let file = Data((0..<2500).map { UInt8(truncatingIfNeeded: $0 &* 7) })
     override func setUp() async throws {
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("kelp-font-tests-\(UUID().uuidString)")
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("sotty-font-tests-\(UUID().uuidString)")
     }
     override func tearDown() async throws { try? FileManager.default.removeItem(at: directory) }
     private var partExists: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent("\(sha(file)).part").path) }

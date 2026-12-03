@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// Control is instance-wide: one pill on the host bar and the terminal header, never per tab.
 struct ControlPill: View {

@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 struct MacsView: View {
     let model: AppModel

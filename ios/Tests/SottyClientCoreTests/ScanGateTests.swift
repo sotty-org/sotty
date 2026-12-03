@@ -1,5 +1,5 @@
 import XCTest
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 final class ScanGateTests: XCTestCase {
     func testScanGateSkipsDeclinedCodesAndRetriesFailedSaves() {

@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// The Mac's tabs, grouped by window and sidebar group. Opening a tab shows one pane at a time.
 struct TabsView: View {
@@ -88,7 +88,7 @@ struct TabsView: View {
             }
         }
     }
-    private func header(_ title: String, section: KelpClientCore.TabSection) -> some View {
+    private func header(_ title: String, section: SottyClientCore.TabSection) -> some View {
         HStack(spacing: 8) {
             Text(title.uppercased()).font(.system(size: 11, weight: .medium)).kerning(0.4)
                 .foregroundStyle(Theme.text3)

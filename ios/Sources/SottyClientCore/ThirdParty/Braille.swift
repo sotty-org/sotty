@@ -2,7 +2,7 @@
 //
 // Ported from Ghostty `src/font/sprite/draw/braille.zig`
 // (https://github.com/ghostty-org/ghostty, commit 765ea37ad64f7e3a48f6ac27a70ad7fb6f31b9bb),
-// by way of Kelp's Rust translation in `kelp/crates/kelp-render/src/sprite/braille.rs`.
+// by way of Sotty's Rust translation in `sotty/crates/sotty-render/src/sprite/braille.rs`.
 // Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT License; the full text is in
 // `LICENSE-ghostty` in this directory.
 // Translated to Swift.

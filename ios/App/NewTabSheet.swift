@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// Opens a tab on the Mac in one of the folders it lists, in a chosen window when it has several.
 struct NewTabSheet: View {

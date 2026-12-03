@@ -3,7 +3,7 @@ import CoreGraphics
 import CoreText
 import ImageIO
 import UniformTypeIdentifiers
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 /// Offscreen bitmap at 3x with a top-left origin, as on the phone.
 private struct Bitmap {
@@ -482,7 +482,7 @@ final class GlyphDrawingTests: XCTestCase {
         }
     }
 
-    /// Writes a sample of the mascot, the reply marker and box drawing when KELP_GLYPH_SAMPLE is set.
+    /// Writes a sample of the mascot, the reply marker and box drawing when SOTTY_GLYPH_SAMPLE is set.
     func testGlyphSample() throws {
         let background: UInt32 = 0x1e1f24, text: UInt32 = 0xe6e6e6
         func line(_ s: String, _ color: UInt32) -> [Glyph] {
@@ -506,6 +506,6 @@ final class GlyphDrawingTests: XCTestCase {
                               cursor: TerminalCursor(row: 0, col: 0, visible: false), lines: lines)
         try s.validate()
         let bitmap = render(s)
-        if let path = ProcessInfo.processInfo.environment["KELP_GLYPH_SAMPLE"] { try bitmap.write(to: path) }
+        if let path = ProcessInfo.processInfo.environment["SOTTY_GLYPH_SAMPLE"] { try bitmap.write(to: path) }
     }
 }

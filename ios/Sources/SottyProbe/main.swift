@@ -1,5 +1,5 @@
 import Foundation
-import KelpClientCore
+import SottyClientCore
 
 final class Probe {
     private var transport: TLSTransport?
@@ -64,7 +64,7 @@ final class Probe {
     /// Downloads the first symbols font chunk by chunk and verifies its SHA-256, like the app does.
     private func startFont(_ catalog: HostCatalog) {
         guard let font = catalog.fonts.first(where: { $0.roles.contains(.symbols) }) else { finish(false, reason: "no_symbols_font"); return }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("kelp-probe-font-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sotty-probe-font-\(UUID().uuidString)")
         fontDirectory = directory
         do { fontSession = try FontDownloadSession(info: font, directory: directory, resume: false) } catch { finish(false, reason: "font_io"); return }
         fontReport = ["bytes": font.bytes, "format": font.format]
@@ -171,7 +171,7 @@ final class Probe {
 do {
     let arguments = CommandLine.arguments
     guard arguments.count == 2 || (arguments.count == 3 && arguments[2] == "--font") || (arguments.count == 4 && ["--input", "--samples"].contains(arguments[2])) else {
-        fputs("usage: kelp-probe pairing.json [--input marker | --samples 1...1000 | --font]\n", stderr); exit(2)
+        fputs("usage: sotty-probe pairing.json [--input marker | --samples 1...1000 | --font]\n", stderr); exit(2)
     }
     let marker = arguments.count == 4 && arguments[2] == "--input" ? arguments[3] : nil
     var sampleCount: Int?

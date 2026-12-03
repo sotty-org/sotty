@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// One tab: the phone watches and shows only its focused pane, full screen.
 struct TabTerminalView: View {

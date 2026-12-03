@@ -2,10 +2,10 @@
 //
 // Ported from Ghostty `src/font/sprite/draw/box.zig` and `common.zig`
 // (https://github.com/ghostty-org/ghostty, commit 765ea37ad64f7e3a48f6ac27a70ad7fb6f31b9bb),
-// by way of Kelp's Rust translation in `kelp/crates/kelp-render/src/sprite/box_drawing.rs`.
+// by way of Sotty's Rust translation in `sotty/crates/sotty-render/src/sprite/box_drawing.rs`.
 // Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT License; the full text is in
 // `LICENSE-ghostty` in this directory.
-// Translated to Swift and CoreGraphics; differences from upstream are marked `Kelp:`.
+// Translated to Swift and CoreGraphics; differences from upstream are marked `Sotty:`.
 
 import CoreGraphics
 
@@ -22,7 +22,7 @@ enum BoxDrawing {
         let N = Style.none, L = Style.light, H = Style.heavy, D = Style.double
         func lines(_ up: Style, _ right: Style, _ down: Style, _ left: Style) -> Lines { Lines(up: up, right: right, down: down, left: left) }
         let light = thickness, heavy = 2 * thickness
-        // Kelp: upstream has one switch case per code point; the line characters are a table of
+        // Sotty: upstream has one switch case per code point; the line characters are a table of
         // (up, right, down, left) with upstream's values.
         let l: Lines
         switch cp {
@@ -262,7 +262,7 @@ enum BoxDrawing {
         }
     }
 
-    // Kelp: the canvas ends at the cell edge, so the parts of a diagonal that upstream draws past the
+    // Sotty: the canvas ends at the cell edge, so the parts of a diagonal that upstream draws past the
     // corners are clipped. Diagonals in neighbouring cells still meet at the shared corner.
     private static func diagonalUpperRightToLowerLeft(_ c: SpriteCanvas, _ thickness: Int) {
         let (w, h) = (CGFloat(c.width), CGFloat(c.height))
@@ -304,7 +304,7 @@ enum BoxDrawing {
             p.addLine(to: CGPoint(x: w, y: cy))
         }
         c.stroke(p, width: t, cap: .butt)
-        // Kelp: the antialiased stroke is not fully opaque at the cell edge and has a faint fringe
+        // Sotty: the antialiased stroke is not fully opaque at the cell edge and has a faint fringe
         // around it, so it would not meet ─ and │ cleanly. Make the two edge lines the arc touches
         // exactly like the straight lines: full inside the line width, empty outside.
         let (cw, ch) = (c.width, c.height)

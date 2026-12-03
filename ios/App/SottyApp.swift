@@ -1,7 +1,7 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
-@main struct KelpApp: App {
+@main struct SottyApp: App {
     @State private var model = AppModel(backend: DirectBackend())
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {

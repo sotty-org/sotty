@@ -1,6 +1,6 @@
 import XCTest
 import Network
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 /// Runs scheduled work when the test moves time forward; nothing waits on a real clock.
 private final class ManualClock {

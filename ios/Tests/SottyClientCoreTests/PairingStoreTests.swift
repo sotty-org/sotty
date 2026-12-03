@@ -1,5 +1,5 @@
 import XCTest
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 private func pairing(host: String = "10.0.0.2", port: UInt16 = 9237, fingerprint: Character = "a") throws -> Pairing {
     try Pairing(data: Data("{\"version\":2,\"host\":\"\(host)\",\"port\":\(port),\"fingerprint\":\"\(String(repeating: fingerprint, count: 64))\",\"token\":\"\(String(repeating: "b", count: 64))\"}".utf8))

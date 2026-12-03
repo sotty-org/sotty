@@ -1,10 +1,10 @@
-name: Kelp
+name: Sotty
 options:
-  bundleIdPrefix: app.kelp
+  bundleIdPrefix: app.sotty
   deploymentTarget:
     iOS: "17.0"
 packages:
-  KelpClient:
+  SottyClient:
     path: .
 settings:
   base:
@@ -18,7 +18,7 @@ settings:
     INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
     TARGETED_DEVICE_FAMILY: "1,2"
 targets:
-  Kelp:
+  Sotty:
     type: application
     platform: iOS
     sources: [App]
@@ -26,16 +26,15 @@ targets:
       Debug: Config/Signing.xcconfig
       Release: Config/Signing.xcconfig
     dependencies:
-      - package: KelpClient
-        product: KelpClientCore
+      - package: SottyClient
+        product: SottyClientCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.sotty.ios
-        PRODUCT_NAME: Sotty
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
 schemes:
-  Kelp:
+  Sotty:
     build:
       targets:
-        Kelp: all
+        Sotty: all

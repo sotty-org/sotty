@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 enum Theme {
     static let accent = Color(rgb: 0x4cc38a)

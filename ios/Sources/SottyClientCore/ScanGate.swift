@@ -16,7 +16,7 @@ public struct ScanGate {
         return true
     }
 
-    /// Not a Kelp pairing code, or the user chose not to use it. The most recent such code is
+    /// Not a Sotty pairing code, or the user chose not to use it. The most recent such code is
     /// skipped for as long as the scanner is open.
     public mutating func decline(_ code: String) {
         declined = code

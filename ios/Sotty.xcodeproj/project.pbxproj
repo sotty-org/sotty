@@ -22,12 +22,12 @@
 		AE200D70CC968E8AFFCBC439 /* TerminalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA9B8733F79F73161C02F1F4 /* TerminalKeyboard.swift */; };
 		B4ADFCCEDA3257A95477E670 /* TerminalCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE18323C182DFF9BF365486C /* TerminalCanvas.swift */; };
 		F519237B249870E6DD719156 /* TabTerminalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFE476DA8EB5A298A6E09679 /* TabTerminalView.swift */; };
-		FB9445A2E4879D269BEB18A8 /* KelpClientCore in Frameworks */ = {isa = PBXBuildFile; productRef = 65334202B7B829D2236A5255 /* KelpClientCore */; };
-		FE8B059E7502E44BFC259224 /* KelpApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */; };
+		FB9445A2E4879D269BEB18A8 /* SottyClientCore in Frameworks */ = {isa = PBXBuildFile; productRef = 65334202B7B829D2236A5255 /* SottyClientCore */; };
+		FE8B059E7502E44BFC259224 /* SottyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 221E1DEB63D229DAEA88C5E6 /* SottyApp.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KelpApp.swift; sourceTree = "<group>"; };
+		221E1DEB63D229DAEA88C5E6 /* SottyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SottyApp.swift; sourceTree = "<group>"; };
 		27B0664C97D8274E1AD15794 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		5077A55E70A11C0D50771CA7 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		34C2F8BEC78654929ACAA519 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -40,7 +40,7 @@
 		A269B805DBFA6723477BFDE8 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		A6208429C7673334171709AD /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		A9E548BD2D5CFE9F8A0FCD21 /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
-		BAA68437AF2EE2D16502ED13 /* Kelp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Kelp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BAA68437AF2EE2D16502ED13 /* Sotty.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Sotty.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CA9B8733F79F73161C02F1F4 /* TerminalKeyboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalKeyboard.swift; sourceTree = "<group>"; };
 		DC7D904FFAFDB61EB818A1C7 /* KeyBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyBar.swift; sourceTree = "<group>"; };
 		DFE476DA8EB5A298A6E09679 /* TabTerminalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabTerminalView.swift; sourceTree = "<group>"; };
@@ -53,7 +53,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				FB9445A2E4879D269BEB18A8 /* KelpClientCore in Frameworks */,
+				FB9445A2E4879D269BEB18A8 /* SottyClientCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -81,7 +81,7 @@
 		829C18A238BB36EA8630FD39 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				BAA68437AF2EE2D16502ED13 /* Kelp.app */,
+				BAA68437AF2EE2D16502ED13 /* Sotty.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -100,7 +100,7 @@
 				34C2F8BEC78654929ACAA519 /* AppModel.swift */,
 				5077A55E70A11C0D50771CA7 /* Assets.xcassets */,
 				6D57B56E9B13815EFC46793C /* ControlPill.swift */,
-				221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */,
+				221E1DEB63D229DAEA88C5E6 /* SottyApp.swift */,
 				DC7D904FFAFDB61EB818A1C7 /* KeyBar.swift */,
 				929B5CE9893C1B406502A101 /* MacsView.swift */,
 				587BAB437675499FF4C507CF /* NewTabSheet.swift */,
@@ -120,9 +120,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		30B3BC159B532B223C50F547 /* Kelp */ = {
+		30B3BC159B532B223C50F547 /* Sotty */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 036D217C2DEFB3E5EC48E422 /* Build configuration list for PBXNativeTarget "Kelp" */;
+			buildConfigurationList = 036D217C2DEFB3E5EC48E422 /* Build configuration list for PBXNativeTarget "Sotty" */;
 			buildPhases = (
 				C0EE96A413CB19F21647645D /* Sources */,
 				C9BFCCE646F97308D4A36CB9 /* Frameworks */,
@@ -132,12 +132,12 @@
 			);
 			dependencies = (
 			);
-			name = Kelp;
+			name = Sotty;
 			packageProductDependencies = (
-				65334202B7B829D2236A5255 /* KelpClientCore */,
+				65334202B7B829D2236A5255 /* SottyClientCore */,
 			);
-			productName = Kelp;
-			productReference = BAA68437AF2EE2D16502ED13 /* Kelp.app */;
+			productName = Sotty;
+			productReference = BAA68437AF2EE2D16502ED13 /* Sotty.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -155,7 +155,7 @@
 					};
 				};
 			};
-			buildConfigurationList = A9F93CAF63318B5704D7B8F2 /* Build configuration list for PBXProject "Kelp" */;
+			buildConfigurationList = A9F93CAF63318B5704D7B8F2 /* Build configuration list for PBXProject "Sotty" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -172,7 +172,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				30B3BC159B532B223C50F547 /* Kelp */,
+				30B3BC159B532B223C50F547 /* Sotty */,
 			);
 		};
 /* End PBXProject section */
@@ -195,7 +195,7 @@
 			files = (
 				A8B3049BF59896105E8284F4 /* AppModel.swift in Sources */,
 				0504ADC04F00E0ED8115A9B9 /* ControlPill.swift in Sources */,
-				FE8B059E7502E44BFC259224 /* KelpApp.swift in Sources */,
+				FE8B059E7502E44BFC259224 /* SottyApp.swift in Sources */,
 				681A0F987ADDA7169AF9256C /* KeyBar.swift in Sources */,
 				8C96D598F2208072043CED3A /* MacsView.swift in Sources */,
 				1EF548F669949E75E1659EAC /* NewTabSheet.swift in Sources */,
@@ -362,7 +362,6 @@
 				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.sotty.ios;
-				PRODUCT_NAME = Sotty;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -381,7 +380,6 @@
 				);
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.sotty.ios;
-				PRODUCT_NAME = Sotty;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -390,7 +388,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		036D217C2DEFB3E5EC48E422 /* Build configuration list for PBXNativeTarget "Kelp" */ = {
+		036D217C2DEFB3E5EC48E422 /* Build configuration list for PBXNativeTarget "Sotty" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				DA50753DEEFA35E2886CD665 /* Debug */,
@@ -399,7 +397,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		A9F93CAF63318B5704D7B8F2 /* Build configuration list for PBXProject "Kelp" */ = {
+		A9F93CAF63318B5704D7B8F2 /* Build configuration list for PBXProject "Sotty" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				29FA13EC307D7941A2672738 /* Debug */,
@@ -418,9 +416,9 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		65334202B7B829D2236A5255 /* KelpClientCore */ = {
+		65334202B7B829D2236A5255 /* SottyClientCore */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = KelpClientCore;
+			productName = SottyClientCore;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

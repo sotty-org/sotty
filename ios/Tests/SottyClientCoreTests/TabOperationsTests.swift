@@ -1,5 +1,5 @@
 import XCTest
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 /// A transport that records requests; the test answers them by calling `handle` on the backend.
 private final class Wire: WireTransport {
@@ -27,23 +27,23 @@ private final class Wire: WireTransport {
 }
 
 private let remoteMine = HostControl(owner: "remote", device: "Phone", connected: true, mine: true)
-private let folders = [HostFolder(key: "folder:/Users/h/kelp", title: "kelp", path: "/Users/h/kelp"),
+private let folders = [HostFolder(key: "folder:/Users/h/sotty", title: "sotty", path: "/Users/h/sotty"),
                        HostFolder(key: "home", title: "Home", path: "/Users/h")]
 private let shells = [
-    TerminalInfo(terminal: 7, tab: 1, title: "zsh", cwd: "/Users/h/kelp", cols: 80, rows: 24, owner: "local", device: nil, connected: true, exited: false),
+    TerminalInfo(terminal: 7, tab: 1, title: "zsh", cwd: "/Users/h/sotty", cols: 80, rows: 24, owner: "local", device: nil, connected: true, exited: false),
     TerminalInfo(terminal: 8, tab: 2, title: "vim", cwd: "/Users/h", cols: 80, rows: 24, owner: "local", device: nil, connected: true, exited: false)
 ]
 private let tabInfos = [
-    TabInfo(tab: 1, window: 100, windowIndex: 0, index: 0, active: true, title: "zsh", group: TabGroupInfo(key: "folder:/Users/h/kelp", title: "kelp")),
+    TabInfo(tab: 1, window: 100, windowIndex: 0, index: 0, active: true, title: "zsh", group: TabGroupInfo(key: "folder:/Users/h/sotty", title: "sotty")),
     TabInfo(tab: 2, window: 200, windowIndex: 1, index: 0, active: true, title: "vim", group: TabGroupInfo(key: "other", title: "Other"))
 ]
 private func catalog(control: HostControl = .local, folders: [HostFolder]? = folders, extra: [TerminalInfo] = [], extraTabs: [TabInfo] = []) -> HostCatalog {
     HostCatalog(terminals: shells + extra, control: control, tabs: tabInfos + extraTabs, folders: folders)
 }
-private let newShell = TerminalInfo(terminal: 50, tab: 5, title: "zsh", cwd: "/Users/h/kelp", cols: 80, rows: 24, owner: "remote", device: "Phone",
+private let newShell = TerminalInfo(terminal: 50, tab: 5, title: "zsh", cwd: "/Users/h/sotty", cols: 80, rows: 24, owner: "remote", device: "Phone",
                                     connected: true, exited: false)
 private let newTabInfo = TabInfo(tab: 5, window: 100, windowIndex: 0, index: 1, active: true, title: "zsh",
-                                 group: TabGroupInfo(key: "folder:/Users/h/kelp", title: "kelp"))
+                                 group: TabGroupInfo(key: "folder:/Users/h/sotty", title: "sotty"))
 
 final class TabOperationWireTests: XCTestCase {
     func testFoldersDecodeAndAnOlderHostHasNone() throws {
@@ -132,7 +132,7 @@ final class TabOperationTests: XCTestCase {
         let (backend, wire, _) = connected()
         defer { backend.disconnect() }
         takeControl(backend, wire)
-        backend.openTab(folder: "folder:/Users/h/kelp", window: 100)
+        backend.openTab(folder: "folder:/Users/h/sotty", window: 100)
         let request = wire.last("new_tab")!
         XCTAssertEqual(wire.count("acquire"), 1)
         XCTAssertEqual(request.window, .window(100))
@@ -471,7 +471,7 @@ final class TabOperationTests: XCTestCase {
             let sent = wire.requests.last!
             XCTAssertTrue(["new_tab", "close_tab"].contains(sent.type), code)
             let catalogs = wire.count("catalog")
-            backend.handle(.failure(id: sent.id, code: code, message: "secret /Users/h/kelp token"))
+            backend.handle(.failure(id: sent.id, code: code, message: "secret /Users/h/sotty token"))
             XCTAssertEqual(backend.error, message, code)
             XCTAssertFalse(backend.error!.contains("/Users"), "host text never reaches the message")
             XCTAssertEqual(backend.tabRequest, .idle, code)
@@ -553,7 +553,7 @@ final class TabOperationTests: XCTestCase {
         takeControl(backend, wire)
         backend.openTab(folder: "home", window: nil)
         time.advance(2)
-        backend.openTab(folder: "folder:/Users/h/kelp", window: nil)
+        backend.openTab(folder: "folder:/Users/h/sotty", window: nil)
         backend.closeTab(1)
         XCTAssertEqual(wire.count("new_tab") + wire.count("close_tab"), 1, "one request in flight at a time")
         XCTAssertEqual(backend.tabRequest, .sending(.open(folder: "home", window: nil)))
@@ -717,11 +717,11 @@ final class TabActionsTests: XCTestCase {
         XCTAssertTrue(actions.showsNewTab); XCTAssertTrue(actions.showsClose)
         XCTAssertEqual(actions.openTitle, "Take Control and Open")
         let sections = backend.sections
-        XCTAssertEqual(sections.map { actions.folder(for: $0)?.key }, ["folder:/Users/h/kelp", nil], "only folder groups get a +")
+        XCTAssertEqual(sections.map { actions.folder(for: $0)?.key }, ["folder:/Users/h/sotty", nil], "only folder groups get a +")
         XCTAssertEqual(actions.windowChoices.map(\.label), ["Window 1", "Window 2"])
         XCTAssertEqual(actions.windowChoices.map(\.window), [100, 200])
-        XCTAssertEqual(actions.defaultFolder(lastTab: nil)?.key, "folder:/Users/h/kelp", "the Mac's current tab in the front window")
-        XCTAssertEqual(actions.defaultFolder(lastTab: 2)?.key, "folder:/Users/h/kelp", "a group that is not a folder falls back")
+        XCTAssertEqual(actions.defaultFolder(lastTab: nil)?.key, "folder:/Users/h/sotty", "the Mac's current tab in the front window")
+        XCTAssertEqual(actions.defaultFolder(lastTab: 2)?.key, "folder:/Users/h/sotty", "a group that is not a folder falls back")
         XCTAssertEqual(actions.homePath, "/Users/h")
         backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: [shells[0]], control: .local, tabs: [tabInfos[0]], folders: [folders[1]])))
         XCTAssertEqual(actions.windowChoices.count, 0, "one window: no choice")
@@ -771,7 +771,7 @@ final class TabActionsTests: XCTestCase {
         func push(_ list: [HostFolder]) {
             backend.handle(.catalog(id: 0, catalog: HostCatalog(terminals: shells, control: .local, tabs: tabInfos, folders: list)))
         }
-        XCTAssertEqual(actions.defaultFolder(lastTab: nil)?.key, "folder:/Users/h/kelp", "the default is another folder")
+        XCTAssertEqual(actions.defaultFolder(lastTab: nil)?.key, "folder:/Users/h/sotty", "the default is another folder")
         let home = FolderChoice(folders[1])
         XCTAssertEqual(actions.selectedFolder(home, lastTab: nil)?.key, "home")
         push([folders[0], homeAsGroup])
@@ -779,10 +779,10 @@ final class TabActionsTests: XCTestCase {
         let homeGroup = FolderChoice(homeAsGroup)
         push(folders)
         XCTAssertEqual(actions.selectedFolder(homeGroup, lastTab: nil)?.key, "home", "and back")
-        XCTAssertEqual(actions.selectedFolder(FolderChoice(folders[0]), lastTab: nil)?.key, "folder:/Users/h/kelp")
+        XCTAssertEqual(actions.selectedFolder(FolderChoice(folders[0]), lastTab: nil)?.key, "folder:/Users/h/sotty")
         let gone = FolderChoice(HostFolder(key: "folder:/gone", title: "gone", path: "/gone"))
-        XCTAssertEqual(actions.selectedFolder(gone, lastTab: nil)?.key, "folder:/Users/h/kelp", "a folder no longer listed falls back")
-        XCTAssertEqual(actions.selectedFolder(nil, lastTab: nil)?.key, "folder:/Users/h/kelp")
+        XCTAssertEqual(actions.selectedFolder(gone, lastTab: nil)?.key, "folder:/Users/h/sotty", "a folder no longer listed falls back")
+        XCTAssertEqual(actions.selectedFolder(nil, lastTab: nil)?.key, "folder:/Users/h/sotty")
     }
 
     @MainActor func testHomePathIsTheLastFolderWhateverItsKey() {
@@ -807,7 +807,7 @@ final class TabActionsTests: XCTestCase {
         backend.acquire(); backend.handle(.control(id: wire.last("acquire")!.id, lease: 9))
         XCTAssertEqual(actions.openTitle, "Open")
         actions.open(folders[0], window: 200)
-        XCTAssertEqual(wire.last("new_tab")?.folder, "folder:/Users/h/kelp")
+        XCTAssertEqual(wire.last("new_tab")?.folder, "folder:/Users/h/sotty")
         XCTAssertEqual(wire.last("new_tab")?.window, .window(200))
     }
 }

@@ -1,5 +1,5 @@
 import XCTest
-@testable import KelpClientCore
+@testable import SottyClientCore
 
 final class CoreTests: XCTestCase {
     func testFramingHandlesFragmentationCoalescingAndRejectsOversize() throws {
@@ -237,7 +237,7 @@ extension BackendTests {
         backend.fetchFontChunk(font: font, offset: 10) { results.append("second:\(($0.map(\.offset)))") }
         XCTAssertEqual(wire.requests.filter { $0.type == "font" }.count, 1, "the second request waits for the first response")
         backend.handle(.failure(id: first.id, code: "font_changed", message: "x"))
-        XCTAssertEqual(results, ["first:failure(KelpClientCore.FontFetchError.host(\"font_changed\"))"])
+        XCTAssertEqual(results, ["first:failure(SottyClientCore.FontFetchError.host(\"font_changed\"))"])
         XCTAssertNil(backend.error, "font errors go to the downloader, not the connection banner")
         let second = wire.requests.last!
         XCTAssertEqual(second.offset, 10)
@@ -245,7 +245,7 @@ extension BackendTests {
         XCTAssertEqual(results.last, "second:success(10)")
         backend.fetchFontChunk(font: font, offset: 0) { results.append("third:\(($0.map(\.offset)))") }
         backend.disconnect()
-        XCTAssertEqual(results.last, "third:failure(KelpClientCore.FontFetchError.disconnected)")
+        XCTAssertEqual(results.last, "third:failure(SottyClientCore.FontFetchError.disconnected)")
     }
 }
 

@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// Draws a tab's split layout from the host's normalized rectangles and marks the phone's pane.
 struct PaneMap: View {

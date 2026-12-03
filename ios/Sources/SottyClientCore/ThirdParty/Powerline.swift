@@ -2,10 +2,10 @@
 //
 // Ported from Ghostty `src/font/sprite/draw/powerline.zig`
 // (https://github.com/ghostty-org/ghostty, commit 765ea37ad64f7e3a48f6ac27a70ad7fb6f31b9bb),
-// by way of Kelp's Rust translation in `kelp/crates/kelp-render/src/sprite/powerline.rs`.
+// by way of Sotty's Rust translation in `sotty/crates/sotty-render/src/sprite/powerline.rs`.
 // Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT License; the full text is in
 // `LICENSE-ghostty` in this directory.
-// Translated to Swift and CoreGraphics; differences from upstream are marked `Kelp:`.
+// Translated to Swift and CoreGraphics; differences from upstream are marked `Sotty:`.
 // Upstream also implements U+E0D2 and U+E0D4; they are not ported.
 
 import CoreGraphics
@@ -16,7 +16,7 @@ enum Powerline {
     /// Cubic Bézier coefficient approximating a quarter circle.
     private static let arc: CGFloat = (2.0.squareRoot() - 1) * 4 / 3
 
-    /// Kelp: draws vector paths into a CoreGraphics context with a top-left origin, filled and
+    /// Sotty: draws vector paths into a CoreGraphics context with a top-left origin, filled and
     /// stroked with the context's current colors, instead of rasterizing into an 8-bit canvas.
     /// `box` is the glyph's cells; `cell` is one cell, used by the diagonals as upstream does.
     static func draw(_ cp: UInt32, in cellBox: CGRect, cell: CGSize, lineWidth: CGFloat, context: CGContext) {
@@ -43,7 +43,7 @@ enum Powerline {
         }
     }
 
-    /// Kelp: cells have fractional widths here. Backgrounds are filled without antialiasing, so
+    /// Sotty: cells have fractional widths here. Backgrounds are filled without antialiasing, so
     /// they end on whole device pixels; moving the box edges to the same pixels keeps the flat
     /// side of a separator flush with the neighboring background instead of leaving a hairline.
     private static func snapped(_ box: CGRect, _ c: CGContext) -> CGRect {
@@ -55,7 +55,7 @@ enum Powerline {
         return CGRect(origin: rounded.origin, size: size).applying(toDevice.inverted())
     }
 
-    /// Kelp: mirrors the coordinate system around the cell's vertical center line before drawing,
+    /// Sotty: mirrors the coordinate system around the cell's vertical center line before drawing,
     /// where upstream reverses each row of the finished canvas.
     private static func flipHorizontal(_ c: CGContext, _ w: CGFloat) {
         c.translateBy(x: w, y: 0); c.scaleBy(x: -1, y: 1)
@@ -92,7 +92,7 @@ enum Powerline {
         c.addPath(halfCirclePath(w, h, inset: 0, close: true)); c.fillPath()
     }
 
-    /// Kelp: upstream strokes only the inside of the path. Insetting the path by half the line
+    /// Sotty: upstream strokes only the inside of the path. Insetting the path by half the line
     /// width and stroking it centered gives the same result.
     private static func halfCircleOutline(_ c: CGContext, _ w: CGFloat, _ h: CGFloat, _ thickness: CGFloat) {
         c.addPath(halfCirclePath(w, h, inset: thickness / 2, close: false))

@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import VisionKit
-import KelpClientCore
+import SottyClientCore
 
 /// Scans the pairing QR code Sotty shows on the Mac. The code carries the same JSON as pasted
 /// pairing information and is saved and connected the same way.
@@ -245,7 +245,7 @@ final class MetadataScannerController: UIViewController, AVCaptureMetadataOutput
     var onCode: (String) -> Void = { _ in }
     private let session = AVCaptureSession()
     /// startRunning and stopRunning block, so they run off the main thread.
-    private let sessionQueue = DispatchQueue(label: "app.kelp.ios.qr-scanner")
+    private let sessionQueue = DispatchQueue(label: "app.sotty.ios.qr-scanner")
     private var preview: AVCaptureVideoPreviewLayer?
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var rotationObservation: NSKeyValueObservation?
