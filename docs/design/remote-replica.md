@@ -41,7 +41,7 @@ iPhone：Swift 外壳 ⇄ 终端核心（sotty-vt 副本 + sotty-render + 单个
   - 其余情况在本地翻历史。
 
   这些判断就是 `sotty-appcore/src/mouse.rs` 的 `wheel_target`【读源码】。按键、粘贴、鼠标按副本当前的模式编码（`sotty-vt` 的 `encode_key`、`encode_paste`、`encode_mouse`），编成字节以后发给 Mac。选中和搜索用 `sotty-vt` 自己的 `select`、`find`，链接用 `url_detect`。
-- **手机不链接整个 `sotty-appcore`。** 它约 7.2 万行，绑着 PTY（`sotty-term`）、桌面的 tab 和侧栏、设置界面。只把"单个终端的交互"（`wheel_target`、`url_detect` 这类纯逻辑）挪到一个 Mac 和手机共用的 crate，再给 Swift 一层 C ABI。这是跨 crate 的接口改动，开工前和 orchestrator 对齐【待定：crate 的名字和边界】。
+- **手机不链接整个 `sotty-appcore`。** 它约 7.2 万行，绑着 PTY（`sotty-term`）、桌面的 tab 和侧栏、设置界面。只把"单个终端的交互"（`wheel_target`、`url_detect` 这类纯逻辑）挪到一个 Mac 和手机共用的 crate，再给 Swift 一层 C ABI。这是跨 crate 的接口改动，用户定了做（2026-12-03）；crate 的名字和边界在做第 2 阶段时定。
 - **手机的 tab 列表、pane 选择、键盘、工具条还是 Swift 原生的**，不复用 Mac 的桌面 UI。
 
 ## 3. 协议 v3
@@ -84,7 +84,7 @@ Mac 在 PTY 读线程里、喂主副本的地方分出这一路。这样快照�
 ## 5. 连接（③，和协议分开做）
 
 - **锁屏回来续上**：由 3.3 的续传解决。
-- **agent 等人时提醒**：Mac 已经知道每个 agent 的状态（OSC 7501、hook）。要推到锁着屏的手机，得走 Apple 的推送服务，就需要一个服务端【待定：用户决定】。
+- **agent 等人时提醒**：Mac 已经知道每个 agent 的状态（OSC 7501、hook）。要推到锁着屏的手机，得走 Apple 的推送服务，就需要一个服务端。用户定了先不做（2026-12-03："先不租吧"）。
 - **出门连回家**：Ponte 或别的网络路径，以及配对信息里写的是局域网 IP 的问题。这件事和协议无关，另外做。
 
 ## 6. 阶段
@@ -110,7 +110,7 @@ Mac 在 PTY 读线程里、喂主副本的地方分出这一路。这样快照�
    - 锁屏再回来，自动续上；
    - 在 vim 里滚动和打字；
    - 走蜂窝网络，量第一屏多久出来、每次滚动多快。
-4. **连接**（第 5 节）：按用户的决定。
+4. **连接**（第 5 节）：出门连回家另外做；推送先不做。
 
 ## 7. 验证结果（2026-12-03）
 
