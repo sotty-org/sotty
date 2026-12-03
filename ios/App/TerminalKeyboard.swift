@@ -1,6 +1,6 @@
 import SwiftUI
 import UIKit
-import KelpClientCore
+import SottyClientCore
 
 @MainActor final class TerminalInputSession {
     weak var receiver: TerminalTextView?

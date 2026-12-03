@@ -1,4 +1,4 @@
-// Signing for the Kelp iOS target. The team is personal and is not committed:
+// Signing for the Sotty iOS target. The team is personal and is not committed:
 // create Config/Local.xcconfig (ignored by git) with one line such as
 //   DEVELOPMENT_TEAM = ABCDE12345
 DEVELOPMENT_TEAM =

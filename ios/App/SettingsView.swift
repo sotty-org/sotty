@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 struct SettingsView: View {
     let model: AppModel

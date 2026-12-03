@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// The Mac's tabs, grouped by window and sidebar group. Opening a tab shows one pane at a time.
 struct TabsView: View {
@@ -46,7 +46,7 @@ struct TabsView: View {
             ContentUnavailableView {
                 Label("No Mac Paired", systemImage: "desktopcomputer")
             } description: {
-                Text("Pair with a Mac running Kelp to see its tabs here.")
+                Text("Pair with a Mac running Sotty to see its tabs here.")
             } actions: {
                 Button("Pair a Mac") { model.showPairing = true }.buttonStyle(.borderedProminent)
             }
@@ -61,7 +61,7 @@ struct TabsView: View {
             ContentUnavailableView {
                 Label("No Terminals", systemImage: "terminal")
             } description: {
-                Text("Open a terminal in Kelp on your Mac.")
+                Text("Open a terminal in Sotty on your Mac.")
             } actions: {
                 Button("Refresh") { backend.refresh() }
             }
@@ -88,7 +88,7 @@ struct TabsView: View {
             }
         }
     }
-    private func header(_ title: String, section: KelpClientCore.TabSection) -> some View {
+    private func header(_ title: String, section: SottyClientCore.TabSection) -> some View {
         HStack(spacing: 8) {
             Text(title.uppercased()).font(.system(size: 11, weight: .medium)).kerning(0.4)
                 .foregroundStyle(Theme.text3)

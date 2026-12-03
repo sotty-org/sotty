@@ -1,6 +1,6 @@
 import SwiftUI
 import UIKit
-import KelpClientCore
+import SottyClientCore
 
 struct TerminalCanvas: UIViewRepresentable {
     let state: TerminalState?

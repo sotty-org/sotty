@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 /// Keys above the software keyboard, all with the same key cap. Ctrl and Alt are one-shot.
 struct KeyBar: View {

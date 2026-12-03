@@ -1,5 +1,5 @@
 import SwiftUI
-import KelpClientCore
+import SottyClientCore
 
 struct PairingView: View {
     let model: AppModel
@@ -16,14 +16,14 @@ struct PairingView: View {
                 Section {
                     Button { scanning = true } label: { Label("Scan QR Code", systemImage: "qrcode.viewfinder") }
                 } footer: {
-                    Text("Scan the QR code Kelp shows on your Mac, or paste the pairing information below.")
+                    Text("Scan the QR code Sotty shows on your Mac, or paste the pairing information below.")
                 }
                 Section {
                     TextEditor(text: $text).font(.system(.footnote, design: .monospaced)).frame(minHeight: 140)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
                         .accessibilityLabel("Pairing Information")
                 } header: { Text("Pairing Information") } footer: {
-                    Text("Paste the pairing information exported by Kelp on your Mac. It is stored only in this device's Keychain.")
+                    Text("Paste the pairing information exported by Sotty on your Mac. It is stored only in this device's Keychain.")
                 }
                 Section {
                     TextField("Name", text: $name, prompt: Text("Optional"))

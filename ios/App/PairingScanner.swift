@@ -2,9 +2,9 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import VisionKit
-import KelpClientCore
+import SottyClientCore
 
-/// Scans the pairing QR code Kelp shows on the Mac. The code carries the same JSON as pasted
+/// Scans the pairing QR code Sotty shows on the Mac. The code carries the same JSON as pasted
 /// pairing information and is saved and connected the same way.
 struct PairingScanner: View {
     let model: AppModel
@@ -48,7 +48,7 @@ struct PairingScanner: View {
         case .granted:
             ZStack(alignment: .bottom) {
                 CodeScanner(onCode: handle).ignoresSafeArea()
-                Text(message ?? "Point the camera at the QR code Kelp shows on your Mac.")
+                Text(message ?? "Point the camera at the QR code Sotty shows on your Mac.")
                     .font(.callout).multilineTextAlignment(.center)
                     .foregroundStyle(message == nil ? Theme.text : Theme.amber)
                     .padding(.horizontal, 16).padding(.vertical, 12)
@@ -60,7 +60,7 @@ struct PairingScanner: View {
             ContentUnavailableView {
                 Label("Camera Access Is Off", systemImage: "camera")
             } description: {
-                Text("Allow camera access for Kelp in Settings to scan the pairing code. You can also paste the pairing information instead.")
+                Text("Allow camera access for Sotty in Settings to scan the pairing code. You can also paste the pairing information instead.")
             } actions: {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -83,7 +83,7 @@ struct PairingScanner: View {
         catch ClientError.incompatibleVersion {
             gate.decline(code); message = ClientError.incompatibleVersion.localizedDescription; return
         } catch {
-            gate.decline(code); message = "This QR code isn't a Kelp pairing code."; return
+            gate.decline(code); message = "This QR code isn't a Sotty pairing code."; return
         }
         do {
             switch try model.pair(pairing, name: name) {
@@ -245,7 +245,7 @@ final class MetadataScannerController: UIViewController, AVCaptureMetadataOutput
     var onCode: (String) -> Void = { _ in }
     private let session = AVCaptureSession()
     /// startRunning and stopRunning block, so they run off the main thread.
-    private let sessionQueue = DispatchQueue(label: "app.kelp.ios.qr-scanner")
+    private let sessionQueue = DispatchQueue(label: "app.sotty.ios.qr-scanner")
     private var preview: AVCaptureVideoPreviewLayer?
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var rotationObservation: NSKeyValueObservation?
