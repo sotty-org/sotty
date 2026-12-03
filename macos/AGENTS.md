@@ -28,8 +28,9 @@
 
 ## 工程文件
 
-- 加、删、改名 Swift 文件以后，跑 `python3 -I scripts/gen-xcodeproj.py`，把生成的 pbxproj 一起提交。pbxproj 不要手改。
-- 合并冲突时，先解完其他文件的冲突，再跑一次这个脚本。
+- `App`、`SottyShell`、`SottyShellTests` 是 Xcode 的同步文件夹，各属一个 target：文件夹里的 Swift 文件自动编进去，加、删、改名都不用改工程。
+- 不该编进 target 的文件（`App/Info.plist`、`App/Sotty.entitlements`、`SottyShell/CSotty/` 下的头文件和 modulemap）登记在工程的例外列表里；往这几个文件夹放这类文件时，一起加进例外列表。
+- build settings 放在 `Config/*.xcconfig`，pbxproj 很少需要改；要改时直接在 Xcode 里改或手改。
 
 ## 状态归属
 
