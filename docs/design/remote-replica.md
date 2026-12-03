@@ -79,6 +79,11 @@ Mac：程序 ──▶ PTY ──▶ sotty-vt（主副本）──▶ Mac 窗口
 2. 带几千行 Claude Code 历史的快照有多大，导出、导入各要多久。
 3. 一段真实的 Claude Code 输出（中途改一次尺寸），在不同位置切一刀：主副本一直喂到底；副本从切点的快照导入，再喂剩下的字节。两份最后的导出逐字节相同。
 
+### 验证结果（2026-12-03）
+
+1. **成立。** `size-probe` 编成 `aarch64-apple-ios` 的 release 可执行文件，带 `sotty-vt` 的 726,544 字节，只有 std 的基线 283,096 字节：增加约 443 KB，压缩后约 208 KB。只编过、链接过，还没在 iPhone 上跑过。
+2. 和 3. **暂停。** 录真实输出时发现，用户的 Claude Code 设了 `"tui": "fullscreen"`（`~/.claude/settings.json`），启动就进备用屏幕（`CSI ? 1049 h`），并打开鼠标上报（1000/1002/1003/1006）。对话历史由 Claude Code 自己管，终端里没有滚动历史，所以副本在本地滚不到它。在 PTY 里发 10 次 SGR 滚轮向上（`CSI < 64 ; 40 ; 20 M`），Claude Code 在 10 ms 内重画成对话的开头，底部出现 "Jump to bottom"。这几次重画一共约 2 KB【实测，`experiments/remote-replica` 的 `record`】。第 1 节说的"前面的回复全在 scrollback 里"，对这个设置不成立。
+
 ## 6. 阶段
 
 1. 第 5 节的验证。

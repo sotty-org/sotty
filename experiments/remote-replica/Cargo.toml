@@ -1,0 +1,28 @@
+[package]
+name = "remote-replica"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 独立的工程，不在 sotty 根 workspace 里。验证 docs/design/remote-replica.md 第 5 节。
+[workspace]
+
+[features]
+default = ["vt"]
+# 关掉它编出的 size-probe 是只有 std 的基线，两者相减就是 sotty-vt 给 App 增加的大小。
+vt = ["dep:sotty-vt", "dep:sotty-core"]
+
+[dependencies]
+sotty-vt = { path = "../../crates/sotty-vt", optional = true }
+sotty-core = { path = "../../crates/sotty-core", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sotty-rec = { path = "../../crates/sotty-rec" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
