@@ -46,7 +46,7 @@ struct TabsView: View {
             ContentUnavailableView {
                 Label("No Mac Paired", systemImage: "desktopcomputer")
             } description: {
-                Text("Pair with a Mac running Kelp to see its tabs here.")
+                Text("Pair with a Mac running Sotty to see its tabs here.")
             } actions: {
                 Button("Pair a Mac") { model.showPairing = true }.buttonStyle(.borderedProminent)
             }
@@ -61,7 +61,7 @@ struct TabsView: View {
             ContentUnavailableView {
                 Label("No Terminals", systemImage: "terminal")
             } description: {
-                Text("Open a terminal in Kelp on your Mac.")
+                Text("Open a terminal in Sotty on your Mac.")
             } actions: {
                 Button("Refresh") { backend.refresh() }
             }

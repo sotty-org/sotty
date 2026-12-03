@@ -14,7 +14,7 @@ struct MacsView: View {
                     ContentUnavailableView {
                         Label("No Macs", systemImage: "desktopcomputer")
                     } description: {
-                        Text("Start sharing in Kelp on your Mac, then scan the QR code it shows or paste its pairing information.")
+                        Text("Start sharing in Sotty on your Mac, then scan the QR code it shows or paste its pairing information.")
                     } actions: {
                         Button { model.showScanner = true } label: { Label("Scan QR Code", systemImage: "qrcode.viewfinder") }
                             .buttonStyle(.borderedProminent)
@@ -25,7 +25,7 @@ struct MacsView: View {
                     Section {
                         ForEach(model.hosts) { host in row(host) }
                     } footer: {
-                        Text("Kelp connects to one Mac at a time. Connecting to another Mac ends the current connection.")
+                        Text("Sotty connects to one Mac at a time. Connecting to another Mac ends the current connection.")
                     }
                 }
                 if let error = model.storeError { Section { Text(error).foregroundStyle(Theme.red) } }

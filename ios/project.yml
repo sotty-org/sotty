@@ -11,9 +11,11 @@ settings:
     SWIFT_VERSION: "5.0"
     GENERATE_INFOPLIST_FILE: YES
     INFOPLIST_KEY_UILaunchScreen_Generation: YES
-    INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to the Mac terminal you paired with Kelp.
-    INFOPLIST_KEY_NSCameraUsageDescription: Kelp uses the camera to scan the pairing code shown on your Mac.
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to the Mac terminal you paired with Sotty.
+    INFOPLIST_KEY_NSCameraUsageDescription: Sotty uses the camera to scan the pairing code shown on your Mac.
     INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+    INFOPLIST_KEY_CFBundleDisplayName: Sotty
+    INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
     TARGETED_DEVICE_FAMILY: "1,2"
 targets:
   Kelp:
@@ -28,7 +30,8 @@ targets:
         product: KelpClientCore
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.kelp.ios
+        PRODUCT_BUNDLE_IDENTIFIER: app.sotty.ios
+        PRODUCT_NAME: Sotty
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
 schemes:

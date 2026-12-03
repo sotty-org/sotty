@@ -84,7 +84,7 @@ public struct NewTabMarks: Equatable {
 
 /// User-facing text for tab operation failures. Fixed English; never includes host text, paths or tokens.
 public enum TabOperationMessage {
-    public static let controlFailed = "Kelp couldn't get control of your Mac. Take control and try again."
+    public static let controlFailed = "Sotty couldn't get control of your Mac. Take control and try again."
     public static let unknownFolder = "That folder is no longer available on your Mac."
     public static let unknownWindow = "That window is no longer open on your Mac."
     public static let unknownTab = "That tab is no longer open on your Mac."

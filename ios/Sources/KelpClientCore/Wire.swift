@@ -4,7 +4,7 @@ public enum ClientError: Error, LocalizedError, Equatable {
     case incompatibleVersion, invalidPairing, invalidFrame, invalidState, disconnected, queueFull, timeout, tlsRejected, protocolError
     public var errorDescription: String? {
         switch self {
-        case .incompatibleVersion: return "Update Kelp on your Mac and export new pairing information to use instance control."
+        case .incompatibleVersion: return "Update Sotty on your Mac and export new pairing information to use instance control."
         case .invalidPairing: return "The pairing information is invalid."
         case .invalidFrame: return "The host sent an invalid frame."
         case .invalidState: return "The host sent an invalid terminal state."
@@ -38,7 +38,7 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
         do { self = try JSONDecoder().decode(Self.self, from: data) } catch { throw ClientError.invalidPairing }
         try validate()
     }
-    /// Pairing information as text: pasted, or the payload of the QR code Kelp shows on the Mac.
+    /// Pairing information as text: pasted, or the payload of the QR code Sotty shows on the Mac.
     /// Both carry the same JSON.
     public init(text: String) throws {
         try self.init(data: Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8))

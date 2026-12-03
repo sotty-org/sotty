@@ -17,6 +17,7 @@
 		7290F554B21CFBD07578030A /* PairingScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EE3B1ACF62648CC1C1FC57D /* PairingScanner.swift */; };
 		8C96D598F2208072043CED3A /* MacsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 929B5CE9893C1B406502A101 /* MacsView.swift */; };
 		9D639B0440394465EBF9F78D /* PaneMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C796A07989C5C65452D3F6 /* PaneMap.swift */; };
+		5077A55E70A11C0D50771CB8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5077A55E70A11C0D50771CA7 /* Assets.xcassets */; };
 		A8B3049BF59896105E8284F4 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34C2F8BEC78654929ACAA519 /* AppModel.swift */; };
 		AE200D70CC968E8AFFCBC439 /* TerminalKeyboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA9B8733F79F73161C02F1F4 /* TerminalKeyboard.swift */; };
 		B4ADFCCEDA3257A95477E670 /* TerminalCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE18323C182DFF9BF365486C /* TerminalCanvas.swift */; };
@@ -28,6 +29,7 @@
 /* Begin PBXFileReference section */
 		221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KelpApp.swift; sourceTree = "<group>"; };
 		27B0664C97D8274E1AD15794 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		5077A55E70A11C0D50771CA7 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		34C2F8BEC78654929ACAA519 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		4DE476BA6E3832701D92B023 /* TabsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabsView.swift; sourceTree = "<group>"; };
 		587BAB437675499FF4C507CF /* NewTabSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewTabSheet.swift; sourceTree = "<group>"; };
@@ -96,6 +98,7 @@
 			isa = PBXGroup;
 			children = (
 				34C2F8BEC78654929ACAA519 /* AppModel.swift */,
+				5077A55E70A11C0D50771CA7 /* Assets.xcassets */,
 				6D57B56E9B13815EFC46793C /* ControlPill.swift */,
 				221E1DEB63D229DAEA88C5E6 /* KelpApp.swift */,
 				DC7D904FFAFDB61EB818A1C7 /* KeyBar.swift */,
@@ -123,6 +126,7 @@
 			buildPhases = (
 				C0EE96A413CB19F21647645D /* Sources */,
 				C9BFCCE646F97308D4A36CB9 /* Frameworks */,
+				5077A55E70A11C0D50771CC9 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -172,6 +176,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		5077A55E70A11C0D50771CC9 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5077A55E70A11C0D50771CB8 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		C0EE96A413CB19F21647645D /* Sources */ = {
@@ -245,8 +260,10 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Kelp uses the camera to scan the pairing code shown on your Mac.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to the Mac terminal you paired with Kelp.";
+				INFOPLIST_KEY_CFBundleDisplayName = Sotty;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Sotty uses the camera to scan the pairing code shown on your Mac.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to the Mac terminal you paired with Sotty.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -313,8 +330,10 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSCameraUsageDescription = "Kelp uses the camera to scan the pairing code shown on your Mac.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to the Mac terminal you paired with Kelp.";
+				INFOPLIST_KEY_CFBundleDisplayName = Sotty;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Sotty uses the camera to scan the pairing code shown on your Mac.";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to the Mac terminal you paired with Sotty.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -342,7 +361,8 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.kelp.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = app.sotty.ios;
+				PRODUCT_NAME = Sotty;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -360,7 +380,8 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.kelp.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = app.sotty.ios;
+				PRODUCT_NAME = Sotty;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
