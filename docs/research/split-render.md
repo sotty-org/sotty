@@ -1,12 +1,12 @@
 # 分屏渲染
 
-2026-10-21，kelp-b1。对照的版本：main @1accbfb0。需求：⌘D 左右分屏，⌘⇧D 上下分屏。现在一个 tab 只有一个 pane。
+2026-10-21，sotty-b1。对照的版本：main @1accbfb0。需求：⌘D 左右分屏，⌘⇧D 上下分屏。现在一个 tab 只有一个 pane。
 
 ## 结论
 
-- 【事实】kelp-render 现在就能在一帧里画多个 pane。每个 pane 各有一份实例缓冲、行槽表、脏行和 scissor；图集、字形缓存和 pipeline 是整个窗口共用的。分屏不需要改渲染的架构。
+- 【事实】sotty-render 现在就能在一帧里画多个 pane。每个 pane 各有一份实例缓冲、行槽表、脏行和 scissor；图集、字形缓存和 pipeline 是整个窗口共用的。分屏不需要改渲染的架构。
 - 【实测】5K 下 4 个 pane 同时整屏刷新，build+upload 的 p50 是 0.34–0.35 ms，和 1 个 pane 一样；GPU 等待也一样。原因是窗口大小不变时，格子的总数基本不变。帧 p99 和 pane 的个数无关。数据见下面的"测量"。
-- kelp-render 只需要三处小改动，【推断】约 1 天：
+- sotty-render 只需要三处小改动，【推断】约 1 天：
   - 每个 pane 单独的焦点；
   - pane 矩形的底色；
   - `Frame` 的统计改成合计。
@@ -100,7 +100,7 @@
 - 焦点框：可选，`RectStyle.border`。只有分屏时才画。
 - 另一种做法：在 shader 里按 pane 乘一个变暗系数，用 pane 的 bind group 传进去，可以省掉半透明层的混合。只有实测发现混合的代价明显时才值得做。
 
-**pane 的底色：kelp-render 来画**
+**pane 的底色：sotty-render 来画**
 
 - 每个 pane 先用自己的默认背景色填满 `rect`，再画网格。这样 padding 和边缘的颜色就跟 pane 走，解决上面的第 2 点。
 - 这要在 `Frame::pane` 里多画一个矩形，app 不用管。
@@ -156,9 +156,9 @@
 
 | 部分 | 内容 | 估计 |
 |---|---|---|
-| kelp-render | `PaneView::set_focused`；`Frame::pane` 先填 pane 底色；统计合计；golden 加一张 2x2 分屏图（焦点、空心光标、不同背景色）；bench 的 `--panes`（本文已经带上） | 1 天 |
-| kelp-appcore | `PaneTree` 纯数据结构和测试（分、关、焦点移动、比例、布局、最小尺寸）；chrome 的分隔线、变暗和焦点框生成 `UiList`；滚动条状态按 pane 存 | 3 天 |
-| kelp-app | `panes` 改成按 `PaneId` 存，tab 持有 `PaneTree`；画帧的循环；键盘、鼠标、IME 和焦点的路由；拖分隔线；关闭最后一个 pane 时关 tab；⌘D、⌘⇧D 的快捷键 | 3–4 天 |
+| sotty-render | `PaneView::set_focused`；`Frame::pane` 先填 pane 底色；统计合计；golden 加一张 2x2 分屏图（焦点、空心光标、不同背景色）；bench 的 `--panes`（本文已经带上） | 1 天 |
+| sotty-appcore | `PaneTree` 纯数据结构和测试（分、关、焦点移动、比例、布局、最小尺寸）；chrome 的分隔线、变暗和焦点框生成 `UiList`；滚动条状态按 pane 存 | 3 天 |
+| sotty-app | `panes` 改成按 `PaneId` 存，tab 持有 `PaneTree`；画帧的循环；键盘、鼠标、IME 和焦点的路由；拖分隔线；关闭最后一个 pane 时关 tab；⌘D、⌘⇧D 的快捷键 | 3–4 天 |
 | Swift 外壳 | 一个 view 的方案不用改 | 0 |
 
 **appcore 接口草案**（只是提案，由 orchestrator 定）

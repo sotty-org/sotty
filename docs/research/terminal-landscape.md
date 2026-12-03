@@ -1,4 +1,4 @@
-# Kelp 终端内核技术选型调研
+# Sotty 终端内核技术选型调研
 
 > 查证日期：**2026-10-19**。下文所有版本号、日期和许可证都来自当天查到的一手资料：GitHub 仓库与源码（通过 `gh api`）、crates.io API、官方 release notes 和维护者博客。每条结论后附来源链接。
 >
@@ -19,7 +19,7 @@
 4. **Rio 在 2026 年 7–9 月把自己拆成了 `rio-vt`、`librio`、`sugarloaf`、`libsugarloaf`**，是唯一一套"纯 Rust、内核和渲染器都可嵌入"的栈（MIT）。【事实】sugarloaf 在 macOS 默认走原生 Metal，Linux 走原生 Vulkan，Windows/WASM 走 wgpu。代价是 API 变化非常快，项目基本靠一个人维护。
 5. **WezTerm 实质上停了正式发版**。【事实】最后一个正式 release 是 2024-02-03，仓库仍有提交。不建议当基础。
 6. **Warp 在 2026-04-28 开源了客户端**。【事实】客户端是 AGPL-3.0，UI 框架 warpui 是 MIT。它的 block 模型和 `cli_agent` 模块（检测 Claude Code、Codex 等）很值得借鉴，但 AGPL 代码不能直接拷进闭源产品。
-7. **目前没有可信、独立、同机同版本的横向性能测试**。各家数据要么是作者自测，要么已经过时（见 §8）。Kelp 必须自建基准。
+7. **目前没有可信、独立、同机同版本的横向性能测试**。各家数据要么是作者自测，要么已经过时（见 §8）。Sotty 必须自建基准。
 8. **推荐**：**路线 A = Rust 宿主（winit + 自研 wgpu 渲染器，即现有脚手架）+ libghostty-vt 内核，并保留 alacritty_terminal 作为可替换后备**。**路线 B（备选）= Rust 宿主 + rio-vt + sugarloaf**。详见 §10。
 
 ---
@@ -55,7 +55,7 @@
 - **两层脏标记**：全局层（clean / partial / full）和逐行层。
 - 内建对 DEC 2026 同步输出（"Render Holds"）的处理。
 
-**对 Kelp 的意义**【推断】：Formatter、Snapshot、Search 正好对应 agent 会话管理的需求，包括导出会话文本或 HTML、会话持久化与恢复、全文检索。用 alacritty_terminal 的话，这些都得自己写。
+**对 Sotty 的意义**【推断】：Formatter、Snapshot、Search 正好对应 agent 会话管理的需求，包括导出会话文本或 HTML、会话持久化与恢复、全文检索。用 alacritty_terminal 的话，这些都得自己写。
 
 ### 1.3 VT 解析和渲染能否分开嵌入
 - **【事实】** libghostty-vt **只做**解析、状态和输入编码，**不含**绘制和窗口代码，渲染器由宿主提供（见 [Ghostling README](https://github.com/ghostty-org/ghostling)）。
@@ -84,7 +84,7 @@
 - **【事实】** Rust 绑定 [libghostty-rs](https://github.com/Uzaaft/libghostty-rs)（作者是 Ghostty 社区成员 Uzaaft）在 crates.io 上叫 `libghostty-vt`，最新 **0.2.2（2026-09-28）**，许可 MIT OR Apache-2.0，提供 `Terminal`、`RenderState`、`KeyEncoder`、`MouseEncoder` 等安全封装。**构建时 PATH 里要有 Zig 0.16.x**，默认按 `build.rs` 里钉住的 commit 拉取 Ghostty 源码。
 - **【事实】** Mitchell 在 2026-07-29 宣布成立公司 **Superlogical**，首个产品是终端复用器，"plans to build on libghostty… same MIT-licensed components"。Ghostty 继续作为非营利项目运作。
   - 来源：[Superlogical](https://mitchellh.com/writing/superlogical)
-  - 【推断】有商业公司依赖 libghostty，是它会持续投入的正面信号。但这家公司也可能成为 Kelp 的直接竞品。
+  - 【推断】有商业公司依赖 libghostty，是它会持续投入的正面信号。但这家公司也可能成为 Sotty 的直接竞品。
 
 ### 1.7 与 AI agent 直接相关：OSC 7501
 - **【事实】** 2026-10-06，Mitchell 发布了 **OSC 7501 Program Status Protocol**。程序通过 pty 上报 `idle / working / done / blocked(kind=permission|question|auth) / error / clear` 状态，支持分层任务 ID、进度和 base64 消息。**libghostty 已实现**。Claude Code、Codex、Terraform、Homebrew 都有 PoC，"每个不超过十几行"。
@@ -101,7 +101,7 @@
   - 来源：[Ghostty Is Leaving GitHub](https://mitchellh.com/writing/ghostty-leaving-github)
   - 【推断】依赖路径和 CI 拉取地址将来可能要改，影响可控。
 - **【事实】** 构建链路要引入 Zig 工具链，版本被钉住。
-- **【推断】** Kelp 是 Rust 项目，要跨 FFI 边界。不过 Render State 的设计本来就是"一次加锁更新，之后只读快照"，FFI 开销集中在每帧一次 update 加行/格迭代上，可以接受。
+- **【推断】** Sotty 是 Rust 项目，要跨 FFI 边界。不过 Render State 的设计本来就是"一次加锁更新，之后只读快照"，FFI 开销集中在每帧一次 update 加行/格迭代上，可以接受。
 
 ---
 
@@ -117,7 +117,7 @@
   - Claude Code 文档说 Alacritty 0.16 及以后的 Shift+Enter 无需配置即可用。
 - **跨平台**【事实】：crate 内置 Unix pty 和 Windows ConPTY（0.26.0 新增 Windows `escape_args`）。
 - **性能**：见 §8。Kitty 官方基准里 alacritty 0.13.1 平均 54 MB/s，约为 kitty 0.33 的 40%，不过那是旧版本、kitty 自测。
-- **可嵌入性**【事实】：纯 Rust，API 已用多年，Zed 和 Warp 都在生产中使用（Zed 用 fork `zed-industries/alacritty` 并钉住 rev）。Kelp 现在的 `kelp-term` 已经依赖 `alacritty_terminal = "0.26.0"`。
+- **可嵌入性**【事实】：纯 Rust，API 已用多年，Zed 和 Warp 都在生产中使用（Zed 用 fork `zed-industries/alacritty` 并钉住 rev）。Sotty 现在的 `sotty-term` 已经依赖 `alacritty_terminal = "0.26.0"`。
 - **风险**【推断】：图形协议基本不会进上游，要自己在 fork 里加。格子模型不保存字素簇以外的富信息。和 libghostty-vt 相比，少了 Formatter、Snapshot 和输入编码，这些都要自己补。
 
 ---
@@ -151,7 +151,7 @@
   - 来源：[front_end 文档](https://wezterm.org/config/lua/config/front_end.html)
 - **可复用 crate**【事实】：
   - `termwiz` 0.23.3（2025-03-20，MIT）。
-  - `portable-pty` 0.9.0（2025-02-11，MIT），Kelp 已经在用。
+  - `portable-pty` 0.9.0（2025-02-11，MIT），Sotty 已经在用。
   - 核心终端模型 `wezterm-term` **没有发布到 crates.io**，只能用 git 依赖。
 - **性能**【存疑】：在 kitty 自测和 vizenc 的 Wayland 测试里，WezTerm 吞吐和延迟都排在后面，但两份数据都是旧版本。
 - **结论**【推断】：可以继续用 `portable-pty`，也可以参考它的 mux 和 SSH 设计，**不建议拿它当渲染或内核基础**。
@@ -196,13 +196,13 @@
   - **每个 block 一个独立 grid**（2021 博客）。
 - **AI/agent 参考**【事实】：`app/src/terminal/cli_agent.rs` 的注释写着 "detecting and working with CLI-based AI agents like Claude Code, Gemini CLI, Codex, Amp, Droid, OpenCode…"，还有 `cli_agent_sessions/`（含 `plugin_manager`）和 `conversation_restoration.rs`。
 - **性能**【事实，2021 年数据】：4K 下持续 >144 fps，一周平均重绘 1.9 ms。
-- **对 Kelp**【推断】：block 和 agent 检测的**设计思路**非常值得研究，但 AGPL 代码不能拷进闭源产品，只能阅读后重新实现（clean-room）。用私有 DCS 承载 JSON 的做法，可以和标准 OSC 133（FinalTerm 语义提示）并存。Kelp 可以优先用 OSC 133 + OSC 7501 这类开放协议，降低对 shell 注入脚本的依赖。
+- **对 Sotty**【推断】：block 和 agent 检测的**设计思路**非常值得研究，但 AGPL 代码不能拷进闭源产品，只能阅读后重新实现（clean-room）。用私有 DCS 承载 JSON 的做法，可以和标准 OSC 133（FinalTerm 语义提示）并存。Sotty 可以优先用 OSC 133 + OSC 7501 这类开放协议，降低对 shell 注入脚本的依赖。
 
 ---
 
 ## 7. 其他
 
-| 项目 | 渲染架构（已查证） | 平台 | 许可 / 状态（2026-10-19） | 对 Kelp 的价值 |
+| 项目 | 渲染架构（已查证） | 平台 | 许可 / 状态（2026-10-19） | 对 Sotty 的价值 |
 |---|---|---|---|---|
 | **Kitty** | OpenGL core 上下文，经 GLFW 创建。字形缓存在显存；IO 线程和渲染分离；SIMD 解析；"每次更新只向 GPU 发送少量字节"。可调 `input_delay`/`repaint_delay`/`sync_to_monitor` | Linux、macOS（无原生 Windows【推断：官方文档只列这两个平台】） | **GPL-3.0**；v0.49.2（2026-10-01） | Kitty 图形和键盘协议的事实标准；代码因 GPL 不可复用 |
 | **foot** | **CPU 渲染**（pixman），按窗口开渲染线程，damage 跟踪；server/daemon 模式 | **只支持 Wayland** | MIT；1.28.0（2026-09-02，Codeberg） | 证明"CPU + 精细 damage"在延迟上能赢 GPU 方案；跨平台价值为零 |
@@ -234,10 +234,10 @@
 | 各类"2026 最佳终端"评测站（dev.to、devtoolreviews 等） | 方法不明 | 数字互相矛盾 | **不采用** |
 
 **解读**【推断】：
-1. **吞吐方面**，Ghostty（libghostty-vt）在 2026 年下半年大概率是第一梯队，甚至是第一。这一点和 Kelp 的选择最相关，因为 VT 解析吞吐由内核决定，和渲染器无关。
-2. **输入延迟**主要由渲染调度决定：vsync 策略、输入到下一帧的路径、合成器。这部分由**宿主渲染器**负责。Ghostty App 在这项上不突出，但 Kelp 只用它的 VT 内核，延迟由 Kelp 自己的渲染循环决定。
+1. **吞吐方面**，Ghostty（libghostty-vt）在 2026 年下半年大概率是第一梯队，甚至是第一。这一点和 Sotty 的选择最相关，因为 VT 解析吞吐由内核决定，和渲染器无关。
+2. **输入延迟**主要由渲染调度决定：vsync 策略、输入到下一帧的路径、合成器。这部分由**宿主渲染器**负责。Ghostty App 在这项上不突出，但 Sotty 只用它的 VT 内核，延迟由 Sotty 自己的渲染循环决定。
 3. **AI agent 场景的主要负载**是 Claude Code、Codex 这类 TUI 在同步输出模式下做全屏或大块重绘，外加长 scrollback。这里要关注：同步输出处理、脏行粒度、每帧持锁时间、大 scrollback 的内存（Ghostty 有空闲时的 scrollback 压缩 API）。
-4. **Kelp 必须自建基准**：vtebench、`kitten __benchmark__`、asciinema 回放（**录一批真实的 Claude Code/Codex 会话**）、Typometer 或 is-it-snappy 测输入延迟、DOOM-fire 测 fps。在同一台机器上对比 Ghostty、Alacritty、Kitty 和 Kelp。
+4. **Sotty 必须自建基准**：vtebench、`kitten __benchmark__`、asciinema 回放（**录一批真实的 Claude Code/Codex 会话**）、Typometer 或 is-it-snappy 测输入延迟、DOOM-fire 测 fps。在同一台机器上对比 Ghostty、Alacritty、Kitty 和 Sotty。
 
 ---
 
@@ -263,15 +263,15 @@
 ### 路线 A（推荐）：Rust 宿主 + 自研 GPU 渲染器 + **libghostty-vt** 内核，alacritty_terminal 作为可替换后备
 
 **做法**【推断】：
-1. 保留现有脚手架：`kelp-app`（winit）、`kelp-render`（wgpu 30 + cosmic-text 0.19 + etagere 图集）、`kelp-term`（portable-pty 0.9）。
-2. 在 `kelp-term` 里先定义 `TerminalCore` trait，包含 `write_bytes`、`resize`、`snapshot_render_state() -> 脏行 + cells`、`encode_key/mouse`、`on_osc` 等方法。先实现 libghostty-vt 后端（通过 `libghostty-vt` crate 0.2.x 或自维护的 `-sys`，钉住 Ghostty commit），alacritty_terminal 0.26 作为后备实现。
+1. 保留现有脚手架：`sotty-app`（winit）、`sotty-render`（wgpu 30 + cosmic-text 0.19 + etagere 图集）、`sotty-term`（portable-pty 0.9）。
+2. 在 `sotty-term` 里先定义 `TerminalCore` trait，包含 `write_bytes`、`resize`、`snapshot_render_state() -> 脏行 + cells`、`encode_key/mouse`、`on_osc` 等方法。先实现 libghostty-vt 后端（通过 `libghostty-vt` crate 0.2.x 或自维护的 `-sys`，钉住 Ghostty commit），alacritty_terminal 0.26 作为后备实现。
 3. 渲染器按"格子网格专用管线"来写：背景实例化 quad、字形实例化 quad 配 R8 加 RGBA 双图集、按脏行更新实例缓冲、DisplayLink/vsync 驱动、输入后立即触发一帧。架构上参考 Ghostty `generic.zig` 和 Windows Terminal `BackendD3D`。
 4. 渲染后端先用 wgpu，并在接口上预留"原生 Metal 后端"的位置。
 
 **理由**：
 - 【事实】libghostty-vt 在可嵌入 VT 内核里功能最全：Kitty 键盘和图形、OSC 7501、快照、格式化、搜索、两阶段 render state 加脏行跟踪。四个平台加 WASM 都支持，MIT 许可，有维护者团队、非营利基金会和商业公司（Superlogical）共同投入，生态里已经有几十个 agent 终端在用。
 - 【事实】Rust 社区已经验证过把它和 Rust GPU UI 结合的路子：Paneflow 用它替换了 Alacritty 并上了 Windows，moai-studio 是 GPUI + libghostty-vt。
-- 【推断】性能上限由两部分决定：内核吞吐（libghostty-vt 第一梯队）和自研渲染器（延迟和帧调度完全在 Kelp 手里）。这比"拿一个完整终端改"更有希望拿到"渲染性能最好"。
+- 【推断】性能上限由两部分决定：内核吞吐（libghostty-vt 第一梯队）和自研渲染器（延迟和帧调度完全在 Sotty 手里）。这比"拿一个完整终端改"更有希望拿到"渲染性能最好"。
 - 【推断】Formatter 和 Snapshot 正好对应"Claude Code/Codex 会话管理"：会话转文本或 HTML 给 LLM 看、会话持久化和恢复、跨会话搜索。OSC 7501 加 Claude Code ≥ v2.1.295 能直接拿到 agent 状态，不用靠屏幕刮取。
 
 **主要风险与缓解**：

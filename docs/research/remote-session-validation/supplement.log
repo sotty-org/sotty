@@ -1,18 +1,18 @@
 { 7.77 8.43 8.45 }
 fmt rc 0
-    Checking kelp-core v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-core)
-    Checking kelp-alloc v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-alloc)
-    Checking kelp-rec v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-rec)
-   Compiling kelp-vt-difftest v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-vt-difftest)
-    Checking kelp-ipc v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-ipc)
-    Checking kelp-import v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-import)
-    Checking kelp-vt v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-vt)
-    Checking kelp-term v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-term)
-    Checking kelp-agents v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-agents)
-    Checking kelp-cli v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-cli)
-    Checking kelp-render v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-render)
-    Checking kelp-appcore v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-appcore)
-    Checking kelp-ffi v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/final-tree/crates/kelp-ffi)
+    Checking sotty-core v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-core)
+    Checking sotty-alloc v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-alloc)
+    Checking sotty-rec v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-rec)
+   Compiling sotty-vt-difftest v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-vt-difftest)
+    Checking sotty-ipc v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-ipc)
+    Checking sotty-import v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-import)
+    Checking sotty-vt v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-vt)
+    Checking sotty-term v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-term)
+    Checking sotty-agents v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-agents)
+    Checking sotty-cli v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-cli)
+    Checking sotty-render v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-render)
+    Checking sotty-appcore v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-appcore)
+    Checking sotty-ffi v0.1.0 (/private/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/final-tree/crates/sotty-ffi)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.24s
 clippy rc 0
 SUPPLEMENT PASS

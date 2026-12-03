@@ -1,16 +1,16 @@
 #!/bin/bash
-# 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：跑 kelp-appcore frame_bench 的时间表（约 51 秒：
+# 1b 的一次性帧测量（docs/design/macos-shell.md §1.2）：跑 sotty-appcore frame_bench 的时间表（约 51 秒：
 # 空闲 25 秒、提示符上打 60 个键、cat 大文件 12 秒期间每 100 ms 一个键），frame_stats 记下数据，最后
 # summarize.py 汇总。Swift 的 display link 和第 1 阶段的"下一轮 run loop"，各配
-# desired_maximum_frame_latency 1 和 2（KELP_BENCH_FRAME_LATENCY，只有 frame-stats 构建读），四种配置
+# desired_maximum_frame_latency 1 和 2（SOTTY_BENCH_FRAME_LATENCY，只有 frame-stats 构建读），四种配置
 # 各跑三遍，三轮里顺序轮换，抵消机器状态随时间的漂移：同一配置的 cat 段遍与遍之间差得很多（README.md）。
 # 每遍开始时把电源和屏幕刷新率记进 runs.txt：没接电源或者开了 Low Power Mode 的那一遍不进判据。每遍
 # Swift 跑完核对两个开关真的生效了（display link 的帧带 slack，run loop 的不带；日志里有这一遍的 frame
 # latency），对不上就停，不再开下一个窗口。
 #
 #   experiments/frame-bench/run.sh build   只构建 release（不开窗口）
-#   experiments/frame-bench/run.sh check   无窗口自检（kelp-ffi tests/frame_bench.rs）。跑起来约 10 秒，
-#                                          第一次还要先编译带 frame-stats 的 kelp-ffi 测试（debug）
+#   experiments/frame-bench/run.sh check   无窗口自检（sotty-ffi tests/frame_bench.rs）。跑起来约 10 秒，
+#                                          第一次还要先编译带 frame-stats 的 sotty-ffi 测试（debug）
 #   experiments/frame-bench/run.sh run     先自检，过了才开窗口量。窗口会出现在屏幕上，要事先得到用户授权
 #   experiments/frame-bench/run.sh links   同 run，但比的是 cat 的内容（docs/design/url-detect.md §4）：
 #                                          项目源码（几乎没有网址和路径）和满屏网址、图片路径的文字，
@@ -20,32 +20,32 @@
 # 在 Session 里合成，不经过系统事件队列。shell 用临时的 HOME、ZDOTDIR（.zshrc 里 unset HISTFILE），
 # 配置、状态、TMPDIR 也都在临时目录。FRAME_BENCH_OUT 是放结果的空目录。
 #
-# 窗口不在前台、进程又不是 LaunchServices 起的，线程的调度优先级和用户前台用的 Kelp 不一样（前台 app
+# 窗口不在前台、进程又不是 LaunchServices 起的，线程的调度优先级和用户前台用的 Sotty 不一样（前台 app
 # 的 user-interactive 是 47，终端起的进程被压在 31，后台还可能被节流到 4）。每遍在空闲段和 cat 段各记
 # 一次 `ps -M` 的 PRI 到 runs.txt（只读），报告据此写明测的是哪种情形。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=experiments/frame-bench
-# 和 scripts/check/take_lock.sh 同一套锁（不设 KELP_REVIEW_ROOT 时的默认位置）。
-lock=$HOME/Library/Caches/kelp-review/review-target.lock
+# 和 scripts/check/take_lock.sh 同一套锁（不设 SOTTY_REVIEW_ROOT 时的默认位置）。
+lock=$HOME/Library/Caches/sotty-review/review-target.lock
 target=$(cargo metadata --format-version 1 --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-swift=$target/xcode/Release/Kelp.app/Contents/MacOS/Kelp
-# 主仓库的 target 里的 xcode/Release/Kelp.app 是用户日常用的那个：build 会覆盖它，run 会拿它来量。
+swift=$target/xcode/Release/Sotty.app/Contents/MacOS/Sotty
+# 主仓库的 target 里的 xcode/Release/Sotty.app 是用户日常用的那个：build 会覆盖它，run 会拿它来量。
 # 只能在 worktree 里、用自己的 target 跑。
 main_target=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target
 if [ -d "$target" ] && [ -d "$main_target" ] && [ "$(cd "$target" && pwd -P)" = "$(cd "$main_target" && pwd -P)" ]; then
-    echo "$target is the main repository's target, where the everyday Kelp.app lives; run this from a worktree with its own target" >&2
+    echo "$target is the main repository's target, where the everyday Sotty.app lives; run this from a worktree with its own target" >&2
     exit 2
 fi
 
-# 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 101 秒（kelp-appcore frame_bench.rs，
+# 每个前端最多跑多久（秒）。时间表在 shell 一直不响应时最长约 101 秒（sotty-appcore frame_bench.rs，
 # 单元测试读这一行，确认留够了余量）。
 limit=120
 
 # 临时目录（run 才建）。提前退出时和锁一起清掉。
 tmp=
-# 共享锁（两个槽）：测量两个都拿，和 scripts/check/take_lock.sh 的 KELP_LOCK_ALL 同一种写法：先占 1 号
+# 共享锁（两个槽）：测量两个都拿，和 scripts/check/take_lock.sh 的 SOTTY_LOCK_ALL 同一种写法：先占 1 号
 # 并标 all（新来的人不再进 2 号），再等 2 号空出来。目录里写持有者的 pid：只 mkdir、不写 pid 的话，
 # 别人分不清这是谁的锁，2026-10-23 一遍测量跑到一半，锁被别的会话当成自己留下的删了。查残留、建
 # 目录、写 pid 在 "<锁>.acq" 的 flock 里做；只清 pid 已经不在的锁；放锁时只删 pid 是自己的。
@@ -74,10 +74,10 @@ take_lock() {
     until take_one "$lock2"; do sleep 5; done
 }
 
-# 直接用二进制路径启动的 Kelp.app 可能往真实的 ~/Library 写自己 bundle 域的东西：跑完列出新出现的
-# Kelp 相关条目（只列文件名）。
-library_kelp() {
-    ls ~/Library/Preferences ~/Library/"Saved Application State" 2>/dev/null | grep -i kelp || true
+# 直接用二进制路径启动的 Sotty.app 可能往真实的 ~/Library 写自己 bundle 域的东西：跑完列出新出现的
+# Sotty 相关条目（只列文件名）。
+library_sotty() {
+    ls ~/Library/Preferences ~/Library/"Saved Application State" 2>/dev/null | grep -i sotty || true
 }
 
 # 这一遍的机器状态：电源、Low Power Mode、各个屏幕的分辨率和刷新率（有的屏幕不报刷新率）。
@@ -89,7 +89,7 @@ machine_state() {
 }
 
 # pid 的子孙进程（不含它自己），每行一个。按进程树找，不按环境变量：这台机器上 ps 的 -e 等于 -A，
-# -E 也看不到别的进程的环境（实测），以前按 KELP_FRAME_BENCH 找残留的检查从来没匹配上过。
+# -E 也看不到别的进程的环境（实测），以前按 SOTTY_FRAME_BENCH 找残留的检查从来没匹配上过。
 descendants() {
     ps -A -o pid=,ppid= | awk -v root="$1" '
         { kids[$2] = kids[$2] " " $1 }
@@ -110,7 +110,7 @@ cat_running() {
     [ -n "$kids" ] && [ -n "$(ps -o comm= -p "$kids" | grep -E '(^|/)cat$' || true)" ]
 }
 
-# Kelp 各线程的调度优先级（ps -M 的 PRI 列），记进 runs.txt。参数：pid、段名、起动后的秒数。
+# Sotty 各线程的调度优先级（ps -M 的 PRI 列），记进 runs.txt。参数：pid、段名、起动后的秒数。
 pri_sample() {
     local running=no
     if cat_running "$1"; then running=yes; fi
@@ -118,7 +118,7 @@ pri_sample() {
     ps -M -p "$1" | sed 's/^/        /' >>"$out/runs.txt" || true
 }
 
-# 这一遍的帧有没有 display link 的目标时刻（slack）：kelp_window_frame 只在 display link 给了时刻时记。
+# 这一遍的帧有没有 display link 的目标时刻（slack）：sotty_window_frame 只在 display link 给了时刻时记。
 # 参数：jsonl、want（link 要有，runloop 不能有）。2026-10-23 那次启动参数没关掉 display link，
 # runloop 的两遍其实也在跟 vsync，结果作废。
 expect_slack() {
@@ -134,9 +134,9 @@ sys.exit(0 if ok else 1)
 }
 
 # 无窗口自检：经 C ABI 跑几秒的短时间表，检查按键到了 shell、cat 真有输出。只覆盖 Swift 外壳走的
-# kelp-ffi 这条路。调用前先 take_lock：编译也算在锁里。
+# sotty-ffi 这条路。调用前先 take_lock：编译也算在锁里。
 check() {
-    cargo test -p kelp-ffi --features frame-stats --test frame_bench
+    cargo test -p sotty-ffi --features frame-stats --test frame_bench
 }
 
 case ${1-} in
@@ -146,7 +146,7 @@ check)
     ;;
 build)
     take_lock
-    KELP_FFI_FEATURES=frame-stats scripts/macos-dev.sh release
+    SOTTY_FFI_FEATURES=frame-stats scripts/macos-dev.sh release
     ls -l "$swift"
     ;;
 run | links)
@@ -157,7 +157,7 @@ run | links)
     [ -x "$swift" ] || { echo "run '$0 build' first" >&2; exit 2; }
     take_lock
     check || { echo "the windowless check failed, not opening any window" >&2; exit 1; }
-    library_kelp >"$out/library-before.txt"
+    library_sotty >"$out/library-before.txt"
     tmp=$(mktemp -d)
     mkdir -p "$tmp"/{home,zdot,config,tmp}
     printf 'unset HISTFILE\nPS1="%%# "\n' >"$tmp/zdot/.zshrc"
@@ -203,7 +203,7 @@ sys.stdout.write("\n".join(out) + "\n")
         env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin USER="$USER" LOGNAME="$LOGNAME" LANG=en_US.UTF-8 \
             HOME="$tmp/home" ZDOTDIR="$tmp/zdot" SHELL=/bin/zsh TMPDIR="$tmp/tmp/" \
             XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state-$name" \
-            KELP_FRAME_BENCH="$file" KELP_BENCH_FRAME_LATENCY="${latency-}" RUST_LOG=info \
+            SOTTY_FRAME_BENCH="$file" SOTTY_BENCH_FRAME_LATENCY="${latency-}" RUST_LOG=info \
             "$@" >"$out/$name.log" 2>&1 &
         # 时间按 $SECONDS（墙钟）算：循环里每次不止 0.1 秒
         local pid=$! start=$SECONDS t i idle_done= cat_seen= cat_done= seen= scanned=-1
@@ -238,7 +238,7 @@ sys.stdout.write("\n".join(out) + "\n")
             kill -9 "$pid" 2>/dev/null || true
         fi
         wait "$pid" || echo "$name: exit status $?" | tee -a "$out/runs.txt"
-        cp "$tmp/state-$name"/kelp/frame-stats/*.jsonl "$out/$name.jsonl"
+        cp "$tmp/state-$name"/sotty/frame-stats/*.jsonl "$out/$name.jsonl"
         local want
         case $name in
         swift-link-*) want=link ;;
@@ -270,9 +270,9 @@ sys.stdout.write("\n".join(out) + "\n")
     swift_one() {
         latency=$2
         if [ "$1" = runloop ]; then
-            run_one "swift-runloop-fl$2-$3" "$swift" -KelpDisplayLink NO
+            run_one "swift-runloop-fl$2-$3" "$swift" -SottyDisplayLink NO
         else
-            run_one "swift-link-fl$2-$3" "$swift" -KelpDisplayLink YES
+            run_one "swift-link-fl$2-$3" "$swift" -SottyDisplayLink YES
         fi
     }
     # 一遍 links：cat 哪一份（plain、urls）、第几轮。不传画法和 frame latency，用 app 的默认值。
@@ -294,8 +294,8 @@ sys.stdout.write("\n".join(out) + "\n")
     fi
     rm -rf "$tmp"
     tmp=
-    library_kelp >"$out/library-after.txt"
-    echo "new Kelp entries under ~/Library:"
+    library_sotty >"$out/library-after.txt"
+    echo "new Sotty entries under ~/Library:"
     comm -13 "$out/library-before.txt" "$out/library-after.txt"
     python3 -I "$here/summarize.py" "$out"/*.jsonl | tee "$out/summary.md"
     ;;

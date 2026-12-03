@@ -1,6 +1,6 @@
 # 直连与首版移动客户端验证记录
 
-日期：2026-10-27。Mac代码在`dev/kelp-remote-direct`；独立客户端在`kelp-ios`的`dev/direct-client`。本阶段交付可试用的直连链路，云服务尚未创建。
+日期：2026-10-27。Mac代码在`dev/sotty-remote-direct`；独立客户端在`sotty-ios`的`dev/direct-client`。本阶段交付可试用的直连链路，云服务尚未创建。
 
 ## 已实现
 
@@ -20,7 +20,7 @@ iOS提供SwiftUI导航、UIKit网格绘制和输入法桥接；TLS与协议位�
 - 顺序屏障：超过8个可靠响应及writer看到空队列的情况，state均不能越过watching；迟到watching不复活已关闭view。
 - Swift与真实TLS/PTY互通：目录/首帧、接管/文本回显/释放成功；错误pin/token拒绝。没有启动模拟器或用户窗口。
 
-最初的无障碍测试夹具重复附加同一窗口导致`AlreadyAttached`失败；改为先创建离屏视图、再添加真实pane后重跑通过。这是测试夹具失败，未隐藏原记录（`/tmp/kelp-direct-targeted.log`与`/tmp/kelp-direct-targeted2.log`）。
+最初的无障碍测试夹具重复附加同一窗口导致`AlreadyAttached`失败；改为先创建离屏视图、再添加真实pane后重跑通过。这是测试夹具失败，未隐藏原记录（`/tmp/sotty-direct-targeted.log`与`/tmp/sotty-direct-targeted2.log`）。
 
 ## 完整复查基线
 
@@ -28,11 +28,11 @@ iOS提供SwiftUI导航、UIKit网格绘制和输入法桥接；TLS与协议位�
 固定main：`7e5e5a8079f422b854e4393bae57a0d719bbf2ed`。
 无冲突合并树：`5ccc4a04f8797a209b82a827bd780ed2c8fb7dcf`。
 
-完整Rust检查：2,556 passed / 0 failed。依赖锁、fmt、workspace全部features的Clippy（-D warnings）、release ffi/CLI构建、许可证和snapshot_bench均通过，脚本`VERDICT ok`。日志：`/tmp/kelp-direct-review-0e1875c-rust.log`及其`.test`、`.clippy`。
+完整Rust检查：2,556 passed / 0 failed。依赖锁、fmt、workspace全部features的Clippy（-D warnings）、release ffi/CLI构建、许可证和snapshot_bench均通过，脚本`VERDICT ok`。日志：`/tmp/sotty-direct-review-0e1875c-rust.log`及其`.test`、`.clippy`。
 
-首次macOS Swift全套：329 passed / 1 failed / 2 skipped，exit65。`testTheSidebarBecomesATabGroup`发现无障碍容器把滚出视野的tab也纳入范围，改变了原侧栏边界。修复为只合并可见元素，保留原测试并新增远程接管按钮覆盖范围断言。原日志保留：`/tmp/kelp-direct-review-0e1875c-swift.log`。
+首次macOS Swift全套：329 passed / 1 failed / 2 skipped，exit65。`testTheSidebarBecomesATabGroup`发现无障碍容器把滚出视野的tab也纳入范围，改变了原侧栏边界。修复为只合并可见元素，保留原测试并新增远程接管按钮覆盖范围断言。原日志保留：`/tmp/sotty-direct-review-0e1875c-swift.log`。
 
-补充提交：`b973af2cb42889d8bf7ec386f5dc79bee99d17dd`，只改Swift实现与测试两行。main仍为上述固定版本，补充合并树：`8c1f594ef6fd0c91df681762db9b3a84c848f207`。保护脚本重跑全部Swift：330 passed / 0 failed / 2 skipped，exit0；日志`/tmp/kelp-direct-review-b973af2-swift.log`。Rust代码未变，没有无意义地重跑Rust全套。
+补充提交：`b973af2cb42889d8bf7ec386f5dc79bee99d17dd`，只改Swift实现与测试两行。main仍为上述固定版本，补充合并树：`8c1f594ef6fd0c91df681762db9b3a84c848f207`。保护脚本重跑全部Swift：330 passed / 0 failed / 2 skipped，exit0；日志`/tmp/sotty-direct-review-b973af2-swift.log`。Rust代码未变，没有无意义地重跑Rust全套。
 
 iOS客户端：`0c3c938`的7项Core测试和generic iOS Simulator SDK构建通过；后续`a6e935f`仅扩展测量probe与README，probe Debug构建及参数边界验证通过。没有启动设备UI。
 
@@ -48,12 +48,12 @@ iOS客户端：`0c3c938`的7项Core测试和generic iOS Simulator SDK构建通�
 | 2 | 100 | 9.574 | 11.131 | 11.514 |
 | 3 | 100 | 9.403 | 11.457 | 11.758 |
 
-三轮均收到release确认，Host测试正常退出。原始结果：`/tmp/kelp-direct-latency-3rounds.log`；各轮Host日志：`/tmp/kelp-direct-latency-host-{1,2,3}.log`。复现入口是appcore的ignored `direct_interop_host`测试（环境变量`KELP_DIRECT_PAIRING`和`KELP_DIRECT_DONE`），配合`kelp-probe pairing.json --samples 100`。
+三轮均收到release确认，Host测试正常退出。原始结果：`/tmp/sotty-direct-latency-3rounds.log`；各轮Host日志：`/tmp/sotty-direct-latency-host-{1,2,3}.log`。复现入口是appcore的ignored `direct_interop_host`测试（环境变量`SOTTY_DIRECT_PAIRING`和`SOTTY_DIRECT_DONE`），配合`sotty-probe pairing.json --samples 100`。
 
 这些数字证明此条件下端到端数据链路可测，不是release目标、手机屏幕延迟或弱网结论。8 ms发布间隔与1 ms测试泵都在测量路径内；没有基线对照，不能据此声称性能提升。
 
 ## 适用范围
 
-当前是完整状态帧的实验v1，不含远程历史滚动、图片、鼠标和跨网络自动发现。尚未声称第三方协议兼容；Backend边界保留后续适配位置。配对和真机验收步骤见`remote-direct-wire.md`及`kelp-ios/README.md`。
+当前是完整状态帧的实验v1，不含远程历史滚动、图片、鼠标和跨网络自动发现。尚未声称第三方协议兼容；Backend边界保留后续适配位置。配对和真机验收步骤见`remote-direct-wire.md`及`sotty-ios/README.md`。
 
 自动测试和回环测量不代表真机屏幕延迟，也不证明各种终端应用的IME/粘贴体验已验收。尚需真机测试中文组字、旋转与键盘尺寸、原生菜单/硬件键盘粘贴、前后台、LAN/Tailscale和弱网。未测量大量并发视图时对桌面性能的影响，不能据此声称没有性能成本。

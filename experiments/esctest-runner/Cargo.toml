@@ -9,7 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
-kelp-vt = { path = "../../crates/kelp-vt" }
-kelp-core = { path = "../../crates/kelp-core" }
+sotty-vt = { path = "../../crates/sotty-vt" }
+sotty-core = { path = "../../crates/sotty-core" }
 libc = "0.2"
 alacritty_terminal = { version = "0.26.0", default-features = false }

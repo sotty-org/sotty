@@ -1,0 +1,19 @@
+# A made-up user theme that shares its name with one of Sotty's bundled themes.
+background = 2c313c
+foreground = d6dce6
+palette = 0=#2b303b
+palette = 1=#c4646b
+palette = 2=#9cbd84
+palette = 3=#e6c47f
+palette = 4=#7a9cc2
+palette = 5=#ae8aad
+palette = 6=#83bccb
+palette = 7=#dde3ec
+palette = 8=#4a5263
+palette = 9=#c4646b
+palette = 10=#9cbd84
+palette = 11=#e6c47f
+palette = 12=#7a9cc2
+palette = 13=#ae8aad
+palette = 14=#8ccfcb
+palette = 15=#eef1f6

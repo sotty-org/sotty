@@ -3,9 +3,9 @@
 //! Usage:
 //!   vt-bench <engine> <workload-file> [--iters N] [--chunk BYTES] [--dump PATH]
 //!
-//! engines: noop | alacritty | vt100 | kelp | ghostty (needs `--features ghostty`)
+//! engines: noop | alacritty | vt100 | sotty | ghostty (needs `--features ghostty`)
 //!
-//! env VT_BENCH_KELP_SB_BYTES = N (default 20000000): kelp-vt scrollback byte limit.
+//! env VT_BENCH_SOTTY_SB_BYTES = N (default 20000000): sotty-vt scrollback byte limit.
 //!
 //! env VT_BENCH_GHOSTTY_SB = lines (default) | lines+bytes | default | bytes:N
 //!   selects libghostty-vt scrollback limits (see Ghostty::new).
@@ -313,35 +313,35 @@ mod ghostty {
     }
 }
 
-// ---------------------------------------------------------------- kelp
-mod kelp {
+// ---------------------------------------------------------------- sotty
+mod sotty {
     use std::time::{Duration, Instant};
 
-    use kelp_core::{CellFlags, GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore};
+    use sotty_core::{CellFlags, GridSize, Identity, Palette, RenderSnapshot, TermConfig, TermEvent, TerminalCore};
 
-    pub struct Kelp {
-        term: kelp_vt::Terminal,
+    pub struct Sotty {
+        term: sotty_vt::Terminal,
         now: Instant,
         replies: Vec<u8>,
         events: Vec<TermEvent>,
     }
 
-    impl Kelp {
+    impl Sotty {
         pub fn new() -> Self {
-            let bytes = std::env::var("VT_BENCH_KELP_SB_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000_000);
+            let bytes = std::env::var("VT_BENCH_SOTTY_SB_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000_000);
             let config = TermConfig {
                 size: GridSize { cols: super::COLS as u16, rows: super::ROWS as u16, cell_width_px: 8, cell_height_px: 16 },
                 scrollback_bytes: bytes,
                 palette: Palette::xterm(),
-                identity: Identity { name: "Kelp".into(), version: "0.1.0".into() },
+                identity: Identity { name: "Sotty".into(), version: "0.1.0".into() },
                 clipboard: Default::default(),
                 sync_timeout: Duration::from_secs(1),
             };
-            Kelp { term: kelp_vt::Terminal::new(config), now: Instant::now(), replies: Vec::new(), events: Vec::new() }
+            Sotty { term: sotty_vt::Terminal::new(config), now: Instant::now(), replies: Vec::new(), events: Vec::new() }
         }
     }
 
-    impl super::Engine for Kelp {
+    impl super::Engine for Sotty {
         fn feed(&mut self, bytes: &[u8]) {
             // Like a host's PTY thread: advance, then take replies/events and discard them.
             self.term.advance(bytes, self.now);
@@ -382,7 +382,7 @@ fn make(engine: &str) -> Box<dyn Engine> {
         "noop" => Box::new(Noop(0)),
         "alacritty" => Box::new(alac::Alac::new()),
         "vt100" => Box::new(Vt100(vt100::Parser::new(ROWS as u16, COLS as u16, SCROLLBACK))),
-        "kelp" => Box::new(kelp::Kelp::new()),
+        "sotty" => Box::new(sotty::Sotty::new()),
         #[cfg(feature = "ghostty")]
         "ghostty" => Box::new(ghostty::Ghostty::new()),
         other => panic!("unknown engine {other} (ghostty requires --features ghostty)"),

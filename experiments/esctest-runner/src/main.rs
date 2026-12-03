@@ -1,4 +1,4 @@
-//! esctest2 的运行器：在 PTY 里起 esctest，把它的输出喂给被测的内核（kelp-vt 或 alacritty_terminal），
+//! esctest2 的运行器：在 PTY 里起 esctest，把它的输出喂给被测的内核（sotty-vt 或 alacritty_terminal），
 //! 内核的应答（DECRQCRA、CPR、DECRQM……）写回 PTY。跑完从 esctest 的日志里读出每个测试的结果。
 //!
 //! 默认每个测试单独起一个 esctest、配一个新的内核：一个测试中途失败时，没读走的应答会留在 PTY 里，
@@ -26,7 +26,7 @@ const ROWS: u16 = 25;
 const USAGE: &str = "usage: esctest-runner [--engine NAME] [--esctest DIR] [--out DIR] [--deadline SECS] [--test-timeout SECS] [--one-process] [-- ESCTEST-ARGS...]
        esctest-runner --compare DIR DIR
 
-  --engine NAME        kelp (default) or alacritty
+  --engine NAME        sotty (default) or alacritty
   --esctest DIR        esctest2 checkout (default: experiments/.tools/esctest2)
   --out DIR            where esctest.log and summary.tsv go (default: experiments/esctest-runner/results/ENGINE)
   --deadline SECS      stop after this many seconds in total and write what has run (default: 3600)
@@ -55,7 +55,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut args = Args {
-        engine: "kelp".into(),
+        engine: "sotty".into(),
         esctest: here.join("../.tools/esctest2"),
         out: None,
         deadline: Duration::from_secs(3600),
@@ -154,11 +154,11 @@ fn run(args: &Args) -> io::Result<()> {
     if !given("--expected-terminal") {
         esc_args.push("--expected-terminal=xterm".into());
     }
-    // kelp-vt 当场应答，esctest 默认等 1 s，不认识的查询会把整轮拖得很长。
+    // sotty-vt 当场应答，esctest 默认等 1 s，不认识的查询会把整轮拖得很长。
     if !given("--timeout") {
         esc_args.push("--timeout=0.2".into());
     }
-    // 和 engine.rs 里 kelp 的校验和算法配套。
+    // 和 engine.rs 里 sotty 的校验和算法配套。
     if !given("--xterm-checksum") {
         esc_args.push("--xterm-checksum=334".into());
     }

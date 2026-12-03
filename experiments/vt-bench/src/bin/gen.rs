@@ -61,7 +61,7 @@ fn ascii_line(r: &mut Rng, out: &mut String, max_len: usize) {
 /// a. Plain ASCII, like `cat` of a log file. Lines 20..260 cols (some wrap at 200).
 fn gen_ascii(r: &mut Rng, target: usize) -> Vec<u8> {
     let levels = ["INFO", "DEBUG", "WARN", "ERROR", "TRACE"];
-    let mods = ["http::server", "db::pool", "auth", "scheduler", "kelp::pty", "cache::lru"];
+    let mods = ["http::server", "db::pool", "auth", "scheduler", "sotty::pty", "cache::lru"];
     let mut s = String::with_capacity(target + 4096);
     let mut ts: u64 = 1_760_000_000_000;
     while s.len() < target {

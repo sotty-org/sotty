@@ -4,12 +4,12 @@ orchestrator 和复查员在导出的合并树上跑这些脚本。几个会话�
 
 ## 共享编译锁
 
-- 锁和两个 review target 放在 `${KELP_REVIEW_ROOT:-$HOME/Library/Caches/kelp-review}` 下，不存在会自动建。放在 Caches 是因为 Time Machine 默认不备份它，两个 target 加起来有几十 G：
+- 锁和两个 review target 放在 `${SOTTY_REVIEW_ROOT:-$HOME/Library/Caches/sotty-review}` 下，不存在会自动建。放在 Caches 是因为 Time Machine 默认不备份它，两个 target 加起来有几十 G：
   - 1 号槽：`review-target.lock`，用 `review-target`；
   - 2 号槽：`review-target-2.lock`，用 `review-target-2`。
 - 自己写的脚本用 source 拿锁，退出时自动释放：
-  - `KELP_LOCK_ANY=1 . scripts/check/take_lock.sh`：只看对错的检查用这种，拿任意一个空槽。拿到以后 `CARGO_TARGET_DIR` 必须设成 `$KELP_TARGET`。
-  - `KELP_LOCK_ALL=1 . scripts/check/take_lock.sh`：计时测量用这种，两个槽都拿，并且要等 1 分钟 loadavg 低于 8 再开始。
+  - `SOTTY_LOCK_ANY=1 . scripts/check/take_lock.sh`：只看对错的检查用这种，拿任意一个空槽。拿到以后 `CARGO_TARGET_DIR` 必须设成 `$SOTTY_TARGET`。
+  - `SOTTY_LOCK_ALL=1 . scripts/check/take_lock.sh`：计时测量用这种，两个槽都拿，并且要等 1 分钟 loadavg 低于 8 再开始。
   - 什么都不设：只拿 1 号槽，是老写法。
 - 锁目录里没有 pid 文件的，可能是别人用裸 `mkdir` 拿的锁（`experiments/frame-bench/run.sh`）。不要删，报告给 orchestrator。
 - 只看对错的检查，1 分钟 loadavg（`sysctl -n vm.loadavg` 的第一个数）低于 16 就可以开跑。
@@ -18,7 +18,7 @@ orchestrator 和复查员在导出的合并树上跑这些脚本。几个会话�
 ## 跑检查
 
 - 全量：`scripts/check/run_checks.sh <导出目录> <日志>`。依次跑 fmt、`--locked`、workspace `--all-features` 的 clippy `-D warnings`、全部测试、`cargo deny check licenses` 和 snapshot_bench。
-- quick：在最后加一个参数 `quick`，测试会跳过 kelp-vt-difftest（约 34 s）。合并没有碰 kelp-core、kelp-vt、kelp-rec、`Cargo.*`、`experiments/vt-bench/data` 时才能用。
+- quick：在最后加一个参数 `quick`，测试会跳过 sotty-vt-difftest（约 34 s）。合并没有碰 sotty-core、sotty-vt、sotty-rec、`Cargo.*`、`experiments/vt-bench/data` 时才能用。
 - 两种都要 ghostty-vt 的产物，quick 也要（`--all-features` 的 clippy 照样编 difftest）：
   - 先看 `GHOSTTY_VT_DIR`；
   - 没设就从脚本所在的仓库推出主仓库的 `experiments/.tools/ghostty-vt-out`；
@@ -48,5 +48,5 @@ orchestrator 和复查员在导出的合并树上跑这些脚本。几个会话�
 
 - 剩余空间不到 10G 时两个脚本都会退出，不跑，先清理。
 - 每个导出目录的路径都不一样，target 里的旧产物会一直堆着（2026-10-22 堆到过 29G）。
-- 清理：`scripts/check/prune_review_target.sh`，会在锁里删掉一个槽的 debug、xcode 和 release 的中间产物。两个槽都要清，就加 `KELP_LOCK_ALL=1`。
+- 清理：`scripts/check/prune_review_target.sh`，会在锁里删掉一个槽的 debug、xcode 和 release 的中间产物。两个槽都要清，就加 `SOTTY_LOCK_ALL=1`。
 - 全量检查前先看一眼 `df -h /`。

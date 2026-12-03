@@ -4,15 +4,15 @@ present(编码+提交)         70     27.3 µs/帧
     wgpu-core        21      8.2 µs/帧
     wgpu-hal          3      1.2 µs/帧
     wgpu(前端)          2      0.8 µs/帧
-    kelp-render       1      0.4 µs/帧
+    sotty-render       1      0.4 µs/帧
 pane(建实例+上传)           23      9.0 µs/帧
-    kelp-render      21      8.2 µs/帧
+    sotty-render      21      8.2 µs/帧
     wgpu-core         1      0.4 µs/帧
     wgpu(前端)          1      0.4 µs/帧
 其余(造内容等)               22      8.6 µs/帧
     Metal/驱动          8      3.1 µs/帧
     bench 本身          7      2.7 µs/帧
-    kelp-render       5      1.9 µs/帧
+    sotty-render       5      1.9 µs/帧
     wgpu-core         2      0.8 µs/帧
 poll(等 GPU)            15      5.8 µs/帧
     wgpu-hal         10      3.9 µs/帧
@@ -21,4 +21,4 @@ poll(等 GPU)            15      5.8 µs/帧
     wgpu(前端)          1      0.4 µs/帧
 begin_frame             3      1.2 µs/帧
     wgpu-core         2      0.8 µs/帧
-    kelp-render       1      0.4 µs/帧
+    sotty-render       1      0.4 µs/帧

@@ -4,15 +4,15 @@
 
 ## 0. 背景和结论
 
-- 【实测，kelp-10】Claude Code 只在 `TERM_PROGRAM` 名单里的终端输出 OSC 8，名单里没有 Kelp，所以它输出的网址在 Kelp 里是普通文字。
-- 【事实】Kelp 现在只认 OSC 8 链接：命中测试是 kelp-vt 的 `Terminal::hit`（`snapshot.rs`），悬停是 appcore 的 `link_under`（`session/pointer.rs`）。普通文字里的网址不染色，也点不开。
+- 【实测，sotty-10】Claude Code 只在 `TERM_PROGRAM` 名单里的终端输出 OSC 8，名单里没有 Sotty，所以它输出的网址在 Sotty 里是普通文字。
+- 【事实】Sotty 现在只认 OSC 8 链接：命中测试是 sotty-vt 的 `Terminal::hit`（`snapshot.rs`），悬停是 appcore 的 `link_under`（`session/pointer.rs`）。普通文字里的网址不染色，也点不开。
 - 用户定的效果：认出来的网址一直显示成链接色，悬停时加下划线，⌘点击打开。打开走现有的 `Session::open_link`，要先问的链接照样先问。程序自己设了前景色的格子不改色，只是能点。
 - 用户还要认图片和 HTML 文件的路径，⌘点击用系统默认的 app 打开（§1.4）。
 
 推荐做法（理由见各节）：
 
-1. appcore 读渲染快照来认网址。每帧只扫快照 damage 里的行，按行缓存结果。kelp-vt 的持锁路径不加任何东西。
-2. kelp-render 的 `PaneView` 加一层"认出来的链接"：appcore 给出每行的列区间。渲染端建行的时候，默认前景色的格子改成链接色，悬停的那个链接画下划线。快照不动。
+1. appcore 读渲染快照来认网址。每帧只扫快照 damage 里的行，按行缓存结果。sotty-vt 的持锁路径不加任何东西。
+2. sotty-render 的 `PaneView` 加一层"认出来的链接"：appcore 给出每行的列区间。渲染端建行的时候，默认前景色的格子改成链接色，悬停的那个链接画下划线。快照不动。
 3. 悬停、点击、右键菜单：先问 OSC 8，没有再查缓存。打开和复制用的完整网址，在那一刻问内核，拿到整条逻辑行重新认一遍，这样折到视口外面的部分也算进去。
 4. 不改 ABI，Swift 不用动。
 
@@ -51,7 +51,7 @@
   - 第 0 行可能接着视口上面的历史，最后一行可能接到视口下面（回看历史时）。快照里只有视口，看不见这部分。
   - 染色：只按视口里的部分认。上面接过来的那截没有 scheme，所以不染色，滚动到能看见开头时才染。
   - 视口最后一行接着下面（回看历史时）：取快照的同一次持锁里，问内核要视口下面接着的几行（§6 的 `rows_below_viewport`），和视口里的几行一起认。染色、打开、复制、状态栏都用拼完整的结果，所以被视口切开的路径（看得见的那截还没有扩展名）照样染色，也不会打开半截网址。
-  - 定了（§8 Q3）。方案原来写的是 `line_at`（内核拼好整条逻辑行的文字），2026-10-27 和 kelp-d9、kelp-10 改成只拷行，理由见 §6。
+  - 定了（§8 Q3）。方案原来写的是 `line_at`（内核拼好整条逻辑行的文字），2026-10-27 和 sotty-d9、sotty-10 改成只拷行，理由见 §6。
   - 边界：开头在视口上面的链接，露进视口的那截不染色、不能点，路径也一样（硬换行接过来的那截没有 `/` 开头）。所以只往下补，不往上拿。
 
 ### 1.4 文件路径
@@ -79,20 +79,20 @@
 
 TCC（权限）：
 
-- 识别和染色只看文字和扩展名，不 stat、不打开、不列目录。所以 Kelp 不会因为屏上有一个 `~/Documents/…` 的路径，就弹"想访问文稿"的权限框。
+- 识别和染色只看文字和扩展名，不 stat、不打开、不列目录。所以 Sotty 不会因为屏上有一个 `~/Documents/…` 的路径，就弹"想访问文稿"的权限框。
 - ⌘点击时，`~/` 换成 `$HOME`，`\ ` 换回空格，先 `lstat` 一次（§8 P4）：
   - 是符号链接：用 `canonicalize` 顺着链接找到最终的文件，是普通文件才弹确认框，问过再开；
   - 不是符号链接：普通文件直接执行 `open <路径>`（`std::process::Command`，和 `launch_link` 一样）；
   - 目录（哪怕叫 `x.png`）、链接最终指向的不是普通文件、文件不存在：只记日志，什么也不开。
   - 交给 `open` 之前再查一次扩展名（`detected_open` 和 `launch_path` 各查一次）。识别结果和屏上的字对不上时（§2.2），也不会把 `.app` 这类文字当路径交给 `open`。
 - 识别、悬停、右键都不碰文件系统，只有用户点了打开才 `lstat`。
-- 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的文件时，谁会被要求授权：Kelp、`open`，还是打开它的 app，还是都不用？放进手动核对（§7）。
+- 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的文件时，谁会被要求授权：Sotty、`open`，还是打开它的 app，还是都不用？放进手动核对（§7）。
 - 【推断】LaunchServices 会顺着符号链接按目标的类型选 app，所以一个叫 `a.png`、实际指向 `.command` 的链接，可能会被交给终端去执行。所以打开前 `lstat`，是符号链接先问（§8 P4）。确认框的正文是路径、它最终指向的文件（链接套链接时写最后一个，不写中间那个），和"The app that opens it is chosen by the file it points to, not by its name."。
 
 折行：
 
 - 软换行（`WRAPPED`）和网址一样，按 §1.3 拼成逻辑行，视口下面的部分在点开时用 `rows_below_viewport` 补上（§1.3）。
-- 硬换行（§8 P6，第 1 阶段做）：【推断，kelp-10 读用户截图】Claude Code 的列表项 `- PNG: /private/tmp/claude-501/…/e18…` 折到下一行时，开头空两格再接 `sk.png`。这是程序按自己的框宽插的换行和缩进，内核不标 `WRAPPED`。规则：
+- 硬换行（§8 P6，第 1 阶段做）：【推断，sotty-10 读用户截图】Claude Code 的列表项 `- PNG: /private/tmp/claude-501/…/e18…` 折到下一行时，开头空两格再接 `sk.png`。这是程序按自己的框宽插的换行和缩进，内核不标 `WRAPPED`。规则：
   - 第 r 行（没有 `WRAPPED`）上的路径一直写到这一行最后一个非空的格子。不一定是终端的最后一列，因为程序的框可能比 pane 窄；
   - 第 r + 1 行开头是一个或几个空格，后面紧跟着不是停止字符的字；
   - 这条路径到第 r 行末还没以清单里的扩展名结尾；
@@ -109,13 +109,13 @@ TCC（权限）：
 
 不放在别的地方的原因：
 
-- 【事实】放在 kelp-vt 写快照的时候做，扫描会落在持锁时间里。PTY 线程和主线程都会多等。
-- 放在 kelp-render 里做，命中测试和打开链接要的网址又得从渲染端拿回 appcore，接口反而多。
+- 【事实】放在 sotty-vt 写快照的时候做，扫描会落在持锁时间里。PTY 线程和主线程都会多等。
+- 放在 sotty-render 里做，命中测试和打开链接要的网址又得从渲染端拿回 appcore，接口反而多。
 
 ### 2.2 什么时候算
 
 - 缓存每行一份 `Vec<UrlSpan>`，长度等于视口行数。
-- 每次画之前，按快照的 damage 更新缓存，规矩和渲染端吸收 damage 一样（kelp-core `snapshot.rs` 的约定 3）：
+- 每次画之前，按快照的 damage 更新缓存，规矩和渲染端吸收 damage 一样（sotty-core `snapshot.rs` 的约定 3）：
   - `damage.full`，或者行数变了：整份重算；
   - `damage.scroll_up = n`：缓存跟着转 n 行，再改每段记的行号；
   - `damage.rows` 里的行：把它所在的整条逻辑行重算；
@@ -134,7 +134,7 @@ TCC（权限）：
 
 ### 2.4 派生状态
 
-缓存是从快照算出来的。升级交接（kelp-d9 的 H3）、恢复会话时都不导出，导入以后第一次画时从快照整份重算。
+缓存是从快照算出来的。升级交接（sotty-d9 的 H3）、恢复会话时都不导出，导入以后第一次画时从快照整份重算。
 
 ## 3. 怎么画
 
@@ -143,12 +143,12 @@ TCC（权限）：
 | | A：渲染端另加一层（推荐） | B：appcore 改快照的前景色 |
 |---|---|---|
 | 怎么做 | `PaneView::set_url_spans(&[UrlSpan])`、`set_hovered_url(Option<u32>)`。建行时，默认前景色的格子落在 span 里就用 `TerminalColors::link`；悬停的那个 id 画单下划线 | appcore 在快照里，把认出来的、默认前景色的格子改成链接色 |
-| 改哪 | kelp-render 的 grid（新的一层，加上建行时的判断）、主题加一种颜色 | kelp-core 的 `Color` 要加一种"链接色"，否则下次重算时分不清原来是不是默认色 |
+| 改哪 | sotty-render 的 grid（新的一层，加上建行时的判断）、主题加一种颜色 | sotty-core 的 `Color` 要加一种"链接色"，否则下次重算时分不清原来是不是默认色 |
 | 程序的前景色 | 原样留着，建行时才判断 | 被覆盖，只能靠特殊颜色值还原 |
 | 换主题 | 自动跟着变 | 要整份重写 |
 | 悬停下划线 | 跟着 span 的 id，和 OSC 8 的 `hovered` 一样，只重建新旧两段所在的行 | 要另造假的 `HyperlinkId`，和内核的 id 混在一个空间里 |
 
-定了 A。具体做法（2026-10-27 和 kelp-b1 对过）：
+定了 A。具体做法（2026-10-27 和 sotty-b1 对过）：
 
 - 按行存，跟着滚动转：
   - 渲染端按行存 span，放进和 `dirty`、`pending`、`blink_rows` 同一个行环，`PaneView::scroll` 里一起 `rotate_left`。
@@ -164,16 +164,16 @@ TCC（权限）：
   - 选区、实心块光标照常盖在上面。
 - 链接色放在主题的 `TerminalColors` 里（主题文件的 `[terminal]` 一节，键 `link_foreground`），作为 `CellColors` 或 `BuildCtx` 的一个字段进网格。理由：
   - 不放进 `UiColors`：那是 chrome 用的；
-  - 不放进 `kelp_core::Palette`：它要过内核，改它就是改接口 crate，OSC 4、10、11 也不该改到链接色。
+  - 不放进 `sotty_core::Palette`：它要过内核，改它就是改接口 crate，OSC 4、10、11 也不该改到链接色。
 - 下划线的颜色：用格子的前景色，也就是改过以后的链接色。程序设了下划线的格子，留着程序的样式。
-- 色值（2026-10-27 和 kelp-b1 定，对比度按 WCAG 2 算【实测】）：
+- 色值（2026-10-27 和 sotty-b1 定，对比度按 WCAG 2 算【实测】）：
 
   | 主题 | `link_foreground` | 对背景 | 对正文 |
   |---|---|---|---|
-  | Kelp Dark | `#7f95ff`（12 号） | 7.65 | 2.18 |
-  | Kelp Light | `#0969da`（4 号） | 5.19 | 3.04 |
+  | Sotty Dark | `#7f95ff`（12 号） | 7.65 | 2.18 |
+  | Sotty Light | `#0969da`（4 号） | 5.19 | 3.04 |
 
-  - 都取主题调色板里的蓝，符合 Q6"跟着主题的蓝色"。Kelp Dark 不用 4 号 `#4466ff`：对背景 4.59，只比 4.5 高一点。
+  - 都取主题调色板里的蓝，符合 Q6"跟着主题的蓝色"。Sotty Dark 不用 4 号 `#4466ff`：对背景 4.59，只比 4.5 高一点。
   - 别的内置主题，4 号色对背景够 4.5 的不写 `link_foreground`，回退到 `palette[4]`。不按对比度在 4 号、12 号里挑：solarized 的 12 号就是正文色，gruvbox-dark 的 12 号几乎是灰的，挑出来的不是蓝。
   - `min_contrast` 默认 1.1，上面这些颜色都不会被它调。
   - 回退到 `palette[4]` 以后，对背景不到 4.5 的有七个。程序输出的蓝字在这些主题里也是这个对比度。已定（10-27 用户，§8 Q7）：这七个都写 `link_foreground`，用下面的值。取法：主题里有对比度够的蓝就用它，没有就只调 4 号色的亮度（色相、饱和度不变），调到刚过 4.5。测试 `builtin_link_colors_are_readable` 检查每个内置主题的链接色对背景都不低于 4.5。
@@ -191,23 +191,23 @@ TCC（权限）：
     - 不用的同主题颜色：solarized 的 12 号是正文色，gruvbox-dark 的 12 号几乎是灰的，solarized-dark 的 6 号是青色。
     - 代价：链接对正文的对比度在六个主题里变低了。everforest-light 1.65→1.15，rose-pine-dawn 2.12→1.19，gruvbox-light 2.74→1.76，gruvbox-dark 3.08→2.37，solarized-light 1.21→1.10，catppuccin-latte 1.63→1.56。
   - 风险：链接对正文低于 1.3 的有八个主题，亮度和正文差不多，只能靠色相分辨：solarized-dark 1.05、solarized-light 1.10、one-dark 1.11、everforest-light 1.15、rose-pine-dawn 1.19，everforest-dark、rose-pine、rose-pine-moon 都是 1.29。
-    - 只用颜色区分链接时，常用的要求是对正文 3:1。19 个内置主题里只有 kelp-light（3.04）和 gruvbox-dark 的 4 号色（3.08）够，按主题划界线加下划线会很随意。
-    - 下划线照 §0 只在悬停时加，不常显（10-27 kelp-10 确认，不再问）。
+    - 只用颜色区分链接时，常用的要求是对正文 3:1。19 个内置主题里只有 sotty-light（3.04）和 gruvbox-dark 的 4 号色（3.08）够，按主题划界线加下划线会很随意。
+    - 下划线照 §0 只在悬停时加，不常显（10-27 sotty-10 确认，不再问）。
 
 ## 4. 性能
 
 ### 4.1 怎么量
 
-- 【实测】原型在 scratchpad 的 `urlproto`（/private/tmp/claude-501/-Users-henrylo-Documents-myproject-hjdm-labs-kelp/748c8733-1b7d-4ea0-8aae-e1ce4d0ef76d/scratchpad/urlproto），没进仓库，要留的话可以挪到 `experiments/`：
+- 【实测】原型在 scratchpad 的 `urlproto`（/private/tmp/claude-501/-Users-henrylo-Documents-myproject-hjdm-labs-sotty/748c8733-1b7d-4ea0-8aae-e1ce4d0ef76d/scratchpad/urlproto），没进仓库，要留的话可以挪到 `experiments/`：
   - 识别器、按行缓存都和 §1、§2 说的一样；
-  - 读真的 kelp-vt 快照，200×50，release，thin LTO，codegen-units 1。
+  - 读真的 sotty-vt 快照，200×50，release，thin LTO，codegen-units 1。
 - 量的几种情况：
   - 静态整屏：满屏网址（每行 5 个，250 个）；满屏英文、没有网址；满屏中文、没有网址；每条逻辑行 1.5 行长的折行网址（24 个）。分别量整屏重算（`full`）和只重算中间一行。
   - vt-bench 的 6 种负载，各喂前 16 MiB：
-    - 每 64 KiB 取一次快照，再更新缓存（64 KiB 是 PTY 线程每次持锁的上限，kelp-vt.md）；
+    - 每 64 KiB 取一次快照，再更新缓存（64 KiB 是 PTY 线程每次持锁的上限，sotty-vt.md）；
     - d_tui 每帧都包着 DEC 2026，所以改成每个 ESU 取一次。
   - 另加一种 g_urls：滚动的访问日志，每行 1–3 个网址，也喂 16 MiB。
-- 每种情况量 3 轮，轮与轮之间隔 2 分钟以上。每轮拿 `KELP_LOCK_ALL`，等到 1 分钟负载低于 4 才开跑。
+- 每种情况量 3 轮，轮与轮之间隔 2 分钟以上。每轮拿 `SOTTY_LOCK_ALL`，等到 1 分钟负载低于 4 才开跑。
 
 ### 4.2 结果
 
@@ -238,7 +238,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - 第 3 轮 d_tui 有一次 1.05 ms，只出现一次。【推断】是被别的进程抢了核。
 - 【推断】换算成每秒：
   - 持续输出时每帧约 15–22 µs，60 Hz 约 0.9–1.3 ms/s，120 Hz 约 1.8–2.6 ms/s，和取快照差不多。
-  - 最坏是满屏网址、每帧都整份重算（回看历史时就是这样），约 50 µs，120 Hz 约 6 ms/s。这时候渲染端也在整屏重建：【实测，kelp-render.md】400×120 整屏构建加上传约 0.35 ms。200×50 的格子数约是它的五分之一，所以【推断】200×50 约 70 µs，识别比它少。
+  - 最坏是满屏网址、每帧都整份重算（回看历史时就是这样），约 50 µs，120 Hz 约 6 ms/s。这时候渲染端也在整屏重建：【实测，sotty-render.md】400×120 整屏构建加上传约 0.35 ms。200×50 的格子数约是它的五分之一，所以【推断】200×50 约 70 µs，识别比它少。
   - 打字、spinner 这类只改一两行的帧，每帧约 1 µs。
 - 没量的：
   - 多个 pane 同时刷：每个 pane 各算各的，开销按画出来的 pane 数线性加，后台 tab 不画不算；
@@ -250,14 +250,14 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 ### 4.3 渲染端的代价
 
 - 【推断】建行时每格多一次区间判断。span 按列排好，一行顺着走一遍就行。比起每格查字形缓存，这点开销可以忽略。
-- 悬停换链接只重建新旧两段所在的行，和 OSC 8 一样。【实测，kelp-render.md 安静窗口复测】200×50 单行变化，构建加上传 2.9 µs。
-- 第 1 阶段做完以后，用 kelp-render 的 `bench/run.sh` 量三种："满屏网址整屏重建"、"满屏普通文字"、"满屏网址时持续滚动"。最后一种用来验证 span 跟着行环转以后，滚动时不会整屏重建。两边比较，超过 5% 再看。
+- 悬停换链接只重建新旧两段所在的行，和 OSC 8 一样。【实测，sotty-render.md 安静窗口复测】200×50 单行变化，构建加上传 2.9 µs。
+- 第 1 阶段做完以后，用 sotty-render 的 `bench/run.sh` 量三种："满屏网址整屏重建"、"满屏普通文字"、"满屏网址时持续滚动"。最后一种用来验证 span 跟着行环转以后，滚动时不会整屏重建。两边比较，超过 5% 再看。
 
 ### 4.4 第 1 阶段做完以后重量
 
-【实测，2026-10-27，提交 0c43d33d，release。3 轮，每轮先拿 `KELP_LOCK_ALL`，拿到以后等 1 分钟负载低于 4 才开跑。开跑时的 1 分钟负载是 2.76、2.63、3.10；第 3 轮跑完时升到 5.70，这一轮的几个大 p99 标【待验证】】
+【实测，2026-10-27，提交 0c43d33d，release。3 轮，每轮先拿 `SOTTY_LOCK_ALL`，拿到以后等 1 分钟负载低于 4 才开跑。开跑时的 1 分钟负载是 2.76、2.63、3.10；第 3 轮跑完时升到 5.70，这一轮的几个大 p99 标【待验证】】
 
-工具：`crates/kelp-vt/examples/rows_below_bench.rs`、`crates/kelp-appcore/examples/link_bench.rs`、`crates/kelp-render/examples/render-bench.rs`（`--content urls`、`--links`）。三轮依次是 r1、r2、r3。
+工具：`crates/sotty-vt/examples/rows_below_bench.rs`、`crates/sotty-appcore/examples/link_bench.rs`、`crates/sotty-render/examples/render-bench.rs`（`--content urls`、`--links`）。三轮依次是 r1、r2、r3。
 
 持锁多出来的时间（`rows_below_viewport`，200×50，视口下面是压着的页；200 列时要拷 11 行）：
 
@@ -305,7 +305,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 | 满屏网址，持续滚动 | 6.1、5.8、5.9 µs | 6.4、6.5、13.8 µs【r3 待验证】 | 都是 15.9 KB |
 
 - 整屏重建多 1.4–3.2%。满屏英文、链接为空时看不出差别。
-- 持续滚动时，每帧上传有没有链接一样（15.9 KB，只重建露出来的一行），span 跟着行环转，没有整屏重建。r1、r2 多 0.3–0.7 µs（5–12%）。【推断】是每帧把整份 span 拷进来、逐行比较的开销：app 里只有链接变了才给新的一份，滚动时每帧都变。按 §4.3 定的"超过 5% 再看"看过，不省（10-27 kelp-b1）：绝对值不到 1 µs/帧，按 120 帧/秒算，不到一个核的 0.01%。下面两种情况再看：
+- 持续滚动时，每帧上传有没有链接一样（15.9 KB，只重建露出来的一行），span 跟着行环转，没有整屏重建。r1、r2 多 0.3–0.7 µs（5–12%）。【推断】是每帧把整份 span 拷进来、逐行比较的开销：app 里只有链接变了才给新的一份，滚动时每帧都变。按 §4.3 定的"超过 5% 再看"看过，不省（10-27 sotty-b1）：绝对值不到 1 µs/帧，按 120 帧/秒算，不到一个核的 0.01%。下面两种情况再看：
   - span 个数多很多：大网格、满屏链接；
   - 滚动路径的帧时间要压到个位数 µs。
 
@@ -335,32 +335,32 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 
 | 块 | 文件 | 归谁 | 内容 |
 |---|---|---|---|
-| 识别器和缓存 | appcore 新文件 `url_detect.rs` | kelp-ac 写，kelp-d9 看 | `scan(&str) -> spans`、`UrlCache::update(&RenderSnapshot)`、`span_at(ViewPoint)`；纯函数，不碰别的 |
-| 接到 Pane 上 | `pane.rs`（`draw_with_find`、缓存字段）、`session/pointer.rs`（`link_under` 后面接上认出来的）、`session/render.rs`（状态栏）、`session/menus.rs`（右键的 Open Link、Copy Link） | kelp-d9 定，kelp-ac 写 | 悬停的链接从 `Hyperlink` 改成"OSC 8 或认出来的"两种。pointer.rs 正在被 kelp-9c 的 H6（`Hit::Corner`）改，要先和 9c 对一下 |
-| 渲染层 | kelp-render `grid/mod.rs`、主题 `theme/` | kelp-b1 定，kelp-ac 写 | `UrlSpan { row, start_col, end_col, id }`、`PaneView::set_url_spans(generation, &spans)`、`set_hovered_url`，`TerminalColors::link`，主题 `[terminal]` 的 `link_foreground`（§3） |
-| 整条逻辑行 | kelp-core `TerminalCore` 加一个方法，kelp-vt 实现 | kelp-ac 写，kelp-d9 看（kelp-vt 现在归 d9，2026-10-27） | `rows_below_viewport(&self, max, out: &mut Vec<Row>)`，默认实现什么都不给。见下面 |
-| 打开路径 | `session/menus.rs`（`open_link` 旁边加 `open_hovered`、`open_path`），`dialog.rs` 的 `Pending::OpenPath`，`context_menu.rs` 的 Open File、Copy Path | kelp-d9 定，kelp-ac 写 | `~/` 展开，`\ ` 还原；`lstat`：只开普通文件；是符号链接就先问，框里写最终指向的文件（§8 P4）；交给 `open` 前再查一次扩展名。`Pending::OpenPath` 存 `lstat` 之前的路径，连点两次是同一个问题；Debug 只给字节数 |
+| 识别器和缓存 | appcore 新文件 `url_detect.rs` | sotty-ac 写，sotty-d9 看 | `scan(&str) -> spans`、`UrlCache::update(&RenderSnapshot)`、`span_at(ViewPoint)`；纯函数，不碰别的 |
+| 接到 Pane 上 | `pane.rs`（`draw_with_find`、缓存字段）、`session/pointer.rs`（`link_under` 后面接上认出来的）、`session/render.rs`（状态栏）、`session/menus.rs`（右键的 Open Link、Copy Link） | sotty-d9 定，sotty-ac 写 | 悬停的链接从 `Hyperlink` 改成"OSC 8 或认出来的"两种。pointer.rs 正在被 sotty-9c 的 H6（`Hit::Corner`）改，要先和 9c 对一下 |
+| 渲染层 | sotty-render `grid/mod.rs`、主题 `theme/` | sotty-b1 定，sotty-ac 写 | `UrlSpan { row, start_col, end_col, id }`、`PaneView::set_url_spans(generation, &spans)`、`set_hovered_url`，`TerminalColors::link`，主题 `[terminal]` 的 `link_foreground`（§3） |
+| 整条逻辑行 | sotty-core `TerminalCore` 加一个方法，sotty-vt 实现 | sotty-ac 写，sotty-d9 看（sotty-vt 现在归 d9，2026-10-27） | `rows_below_viewport(&self, max, out: &mut Vec<Row>)`，默认实现什么都不给。见下面 |
+| 打开路径 | `session/menus.rs`（`open_link` 旁边加 `open_hovered`、`open_path`），`dialog.rs` 的 `Pending::OpenPath`，`context_menu.rs` 的 Open File、Copy Path | sotty-d9 定，sotty-ac 写 | `~/` 展开，`\ ` 还原；`lstat`：只开普通文件；是符号链接就先问，框里写最终指向的文件（§8 P4）；交给 `open` 前再查一次扩展名。`Pending::OpenPath` 存 `lstat` 之前的路径，连点两次是同一个问题；Debug 只给字节数 |
 
-- `rows_below_viewport`（2026-10-27 和 kelp-d9、kelp-10 定，替换原来的 `line_at`）：
+- `rows_below_viewport`（2026-10-27 和 sotty-d9、sotty-10 定，替换原来的 `line_at`）：
   - 把 `out` 换成视口下面接着的最多 `max` 行，格式和快照的行一样（`WRAPPED`、grapheme、OSC 8 的 extra），复用 `out` 里已有 `Row` 的容量。视口在底部时 `out` 是空的。持锁调，不改状态。
-  - 每行拷一整行，开销和 `max × cols` 成正比。`max` 由调用方定，kelp-vt 不另设上限。appcore 取 2 KiB / cols + 1（网址长度上限暂定 2 KiB）。
+  - 每行拷一整行，开销和 `max × cols` 成正比。`max` 由调用方定，sotty-vt 不另设上限。appcore 取 2 KiB / cols + 1（网址长度上限暂定 2 KiB）。
   - 为什么只拷行、不拼文字：软换行、硬换行（P6 要看下一行开头是不是空格）的规则都留在 appcore，用和视口里同一套代码拼；`line_at` 拿不到硬换行接着的那一行。
-  - kelp-vt 的实现：`scan_rows` 加上现有的 `write_row`，和 `snapshot_from` 一样，压着的页解进临时页读。
-  - 什么时候调（2026-10-27 kelp-10 指出：链接一直染色，只在悬停时补的话，被视口切开的路径平时不染色）：取快照的同一次持锁里，紧接着 `snapshot` 调，并且同时满足：视口不在底部；这次快照的 damage 碰到了最后一行（或者 `full`）；最后一行接着下面（`WRAPPED`，或者可能是硬换行，`hard_join` 的前半）。
+  - sotty-vt 的实现：`scan_rows` 加上现有的 `write_row`，和 `snapshot_from` 一样，压着的页解进临时页读。
+  - 什么时候调（2026-10-27 sotty-10 指出：链接一直染色，只在悬停时补的话，被视口切开的路径平时不染色）：取快照的同一次持锁里，紧接着 `snapshot` 调，并且同时满足：视口不在底部；这次快照的 damage 碰到了最后一行（或者 `full`）；最后一行接着下面（`WRAPPED`，或者可能是硬换行，`hard_join` 的前半）。
     - 在实时的底部，视口下面没有行，不调。
-    - 回看历史时，新的输出不改视口里的行，没有 damage，也不调。每次滚动视口（kelp-vt 报 `full`）最多调一次。交审时写明每帧调几次。
+    - 回看历史时，新的输出不改视口里的行，没有 damage，也不调。每次滚动视口（sotty-vt 报 `full`）最多调一次。交审时写明每帧调几次。
     - 拿到的行交给 `LinkCache::update` 一起认。视口下面那几行上的段只留在缓存里给打开、复制用，不交给渲染端。
-  - 和快照在同一次持锁里，拿到的行一定接得上快照，不会因为中间来了输出、碰上修剪而错开（kelp-d9 提的风险）。测试照样写：滚到历史里，最后一行是折开的网址和路径，喂输出、触发修剪以后再取快照，认出来的和整份重算的一致。
-  - 交审时补（kelp-10）：
+  - 和快照在同一次持锁里，拿到的行一定接得上快照，不会因为中间来了输出、碰上修剪而错开（sotty-d9 提的风险）。测试照样写：滚到历史里，最后一行是折开的网址和路径，喂输出、触发修剪以后再取快照，认出来的和整份重算的一致。
+  - 交审时补（sotty-10）：
     - `max` 写成常量，写明依据（网址长度上限、P6 硬换行最多接几行）。
-    - 视口下面的行可能在压过的页里，这时主线程持锁解压。附上翻到压过的历史里、每次滚动多出来的持锁时间（p50、p99、max）。和 kelp-b1 对：这样解开的页会不会常驻，会不会再压回去。【读源码，kelp-d9】`scan_rows` 解进临时页读，不改页的状态，【待验证】。
-    - 接进 `refresh_snapshot`（kelp-d9 同意，pane.rs 持锁调 `core.snapshot` 的地方）：
+    - 视口下面的行可能在压过的页里，这时主线程持锁解压。附上翻到压过的历史里、每次滚动多出来的持锁时间（p50、p99、max）。和 sotty-b1 对：这样解开的页会不会常驻，会不会再压回去。【读源码，sotty-d9】`scan_rows` 解进临时页读，不改页的状态，【待验证】。
+    - 接进 `refresh_snapshot`（sotty-d9 同意，pane.rs 持锁调 `core.snapshot` 的地方）：
       - 持锁时只做便宜的判断（最后一行的 `WRAPPED`、最后一格空不空），识别放到解锁以后；
       - 补来的行和快照编号（`snapshot_stamp`）绑在一起。这次没调时清空，只有视口位置没变、damage 没碰最后一行时才沿用上次的，不然视口回到底部以后旧的行还会被拿去拼。视图扩展要用的话随 `shared_snapshot` 一起共用，写进字段说明；
       - 视口在底部、alt 屏都不调。
-      - 布局（kelp-d9 定）：`refresh_snapshot` 里 `core.snapshot`、取 `modes` 之后，`core.compression_activity()`（kelp-b1）之前加一行 `self.below.refresh(&*core, &snap)`。`below` 是 Pane 的字段，三个条件在 `refresh` 里判断，不满足就清空。kelp-b1 的改动先合，这边 rebase 时插进去，两边都不改 `refresh_snapshot` 的签名和返回值。
-      - kelp-vt 的实现不能让 `compression_activity` 变（用临时页读，不改页的状态），要有断言测试：调用前后相等。不然每帧发一条 Activity，空闲压缩永远等不到空闲。
-    - 量持锁时间的两种情况（kelp-d9）：200×50、视口下面是压着的页；按住滚动连续翻。
+      - 布局（sotty-d9 定）：`refresh_snapshot` 里 `core.snapshot`、取 `modes` 之后，`core.compression_activity()`（sotty-b1）之前加一行 `self.below.refresh(&*core, &snap)`。`below` 是 Pane 的字段，三个条件在 `refresh` 里判断，不满足就清空。sotty-b1 的改动先合，这边 rebase 时插进去，两边都不改 `refresh_snapshot` 的签名和返回值。
+      - sotty-vt 的实现不能让 `compression_activity` 变（用临时页读，不改页的状态），要有断言测试：调用前后相等。不然每帧发一条 Activity，空闲压缩永远等不到空闲。
+    - 量持锁时间的两种情况（sotty-d9）：200×50、视口下面是压着的页；按住滚动连续翻。
 - 接线（第 1 阶段做完的样子）：
   - `Pane::refresh_snapshot` 持锁时拷视口下面的行（`BelowViewport::refresh`），顺便记下 OSC 7 的主机是不是本机（不是就不认路径）；
   - `Pane::draw_with_find` 在 `frame.pane` 之前调 `LinkCache::update`：快照的 damage 由渲染端在 `frame.pane` 里吸收、清掉，每画一次只能吸收一次。变了就把 generation 加一，交给 `set_url_spans`；
@@ -386,7 +386,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
   - 宽字符、grapheme 正好落在行尾。
 - OSC 8 的格子是停止字符：OSC 8 链接旁边紧挨着的网址文字，不会把 OSC 8 的那几格也认进去。
 
-缓存（单元测试，喂真 kelp-vt 快照）：
+缓存（单元测试，喂真 sotty-vt 快照）：
 
 - 增量和整份算的结果一样：同一串输出，一种每次按 damage 更新，一种每次都整份重算，两份缓存必须相同。用 vt-bench 的数据和 g_urls 都跑一遍。
 - 滚动后行号对；resize、reflow 以后整份重算；回看历史时每帧整份算。
@@ -440,7 +440,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - 把它滚到一半出视口，⌘点击打开的仍然是完整地址；
 - Claude Code 输出的图片路径（例如 `/private/tmp/claude-501/…/dusk.png`）变成链接色，⌘点击用默认的看图 app 打开；折成两行的也行。顺便看清楚 Claude Code 这里是软换行还是硬换行（§1.4 折行、§8 P6）；
 - 一个 `.html` 路径，⌘点击用默认浏览器打开；
-- 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的图片时，有没有弹权限框，弹的是谁（Kelp、`open`，还是看图的 app）；
+- 【待验证】打开 `~/Documents`、`~/Desktop`、`~/Downloads` 下的图片时，有没有弹权限框，弹的是谁（Sotty、`open`，还是看图的 app）；
 - 屏上只是显示 `~/Documents/…` 的路径、不点它时，不弹任何权限框；
 - ssh 到另一台机器（装了 shell integration）以后，输出里的路径不变色。
 - 在认出来的路径上右键，最前面是 "Open File"、"Copy Path"；在网址上是 "Open Link"、"Copy Link"。Copy Path 粘出来是屏上的原文；
@@ -454,15 +454,15 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 
 - Q1：认 http、https、file://；另外认图片和 HTML 文件的路径（§1.4）。
 - Q2：网址里的中文算进去，碰到中文标点就停。
-- Q3：视口边上的网址拼出完整的。kelp-vt 现在归 kelp-d9，新方法由 kelp-ac 写，d9 看。方法从 `line_at` 改成了 `rows_below_viewport`（§6）。
+- Q3：视口边上的网址拼出完整的。sotty-vt 现在归 sotty-d9，新方法由 sotty-ac 写，d9 看。方法从 `line_at` 改成了 `rows_below_viewport`（§6）。
 - Q4：先不放开关。
 - Q5：第 1 阶段 VoiceOver 不把它们当链接报；标成 `.link` 另开一支，以后再做。
-- Q6：链接色跟着主题的蓝色，浅色、深色各取一个对比度够的。具体色值和 kelp-b1 定，交审时附上对比度的数字。
+- Q6：链接色跟着主题的蓝色，浅色、深色各取一个对比度够的。具体色值和 sotty-b1 定，交审时附上对比度的数字。
 
-路径这一节（2026-10-27 kelp-10 定）：
+路径这一节（2026-10-27 sotty-10 定）：
 
 - P1：第 1 阶段认 `png` `jpg` `jpeg` `gif` `webp` `heic` `heif` `svg` `bmp` `tif` `tiff` `avif` `ico` `pdf` `html` `htm`。
-  - 2026-10-27 加（用户选了这一项，kelp-10 转）。规则：只加默认 app 打开以后只显示、播放的类型。
+  - 2026-10-27 加（用户选了这一项，sotty-10 转）。规则：只加默认 app 打开以后只显示、播放的类型。
     - 视频 `mp4` `mov` `m4v`、音频 `mp3` `m4a` `wav`：播放器只播放。
     - 文本 `md` `txt`：用户定的，默认 app 可能是编辑器，选的时候已经知道。
     - `log` `csv` `json`：工具和 agent 的输出里常见，默认 app 是文本编辑器、表格或浏览器，只显示。【推断】`csv` 用 Excel 打开时，单元格里的公式会算，有人拿这一点做"CSV 注入"；macOS 上的 Excel 没有 DDE，最多是一个要再点一下的链接，风险可以接受。
@@ -477,15 +477,15 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 - P2：相对路径第 1 阶段不认。
 - P3：路径里有空格、又没加引号的，第 1 阶段不认。
 - P4：第 1 阶段 ⌘点击时 `lstat`，是符号链接就先问再开。这时是用户自己点了打开，弹权限框可以接受。按扩展名找默认 app、用 `open -b` 打开的做法，以后和 H3 的 ABI 一起再排。
-- P5：`file://` 指向清单里的扩展名时，和路径一样用默认 app 打开；别的 `file://` 照旧在 Finder 里显示。第 1 阶段只对认出来的 `file://` 这样做，OSC 8 给的不变。这样同一个地址，认出来的用 app 打开，OSC 8 给的在 Finder 里显示，用户看得出不一样。这一点是产品行为（kelp-d9 提），10-27 kelp-10 按建议定了。
+- P5：`file://` 指向清单里的扩展名时，和路径一样用默认 app 打开；别的 `file://` 照旧在 Finder 里显示。第 1 阶段只对认出来的 `file://` 这样做，OSC 8 给的不变。这样同一个地址，认出来的用 app 打开，OSC 8 给的在 Finder 里显示，用户看得出不一样。这一点是产品行为（sotty-d9 提），10-27 sotty-10 按建议定了。
 - P6：硬换行接路径，第 1 阶段做，规则见 §1.4。
 
 交审以后定的（2026-10-27）：
 
 - Q7 已定（10-27 用户）：§3 列的七个主题，链接色对背景不到 4.5，选 b，各写一个 `link_foreground`，用 §3 表里的值。另一个选项 a 是照用主题作者的蓝。
-- Q8 已定（用户，§0）：一直显示链接色，悬停时才加下划线。对正文对比度低的主题也不另加（10-27 kelp-10）。
-- 符号链接确认框（10-27 kelp-10 定）：标题 "Open this symbolic link?"，正文是路径、"Points to: " 加最终指向的文件，再加 "The app that opens it is chosen by the file it points to, not by its name."。
-- Copy Path 复制屏上的原文，`~/`、`\ ` 不展开（10-27 kelp-10 定）：多半是粘回 shell，原文能直接用。
+- Q8 已定（用户，§0）：一直显示链接色，悬停时才加下划线。对正文对比度低的主题也不另加（10-27 sotty-10）。
+- 符号链接确认框（10-27 sotty-10 定）：标题 "Open this symbolic link?"，正文是路径、"Points to: " 加最终指向的文件，再加 "The app that opens it is chosen by the file it points to, not by its name."。
+- Copy Path 复制屏上的原文，`~/`、`\ ` 不展开（10-27 sotty-10 定）：多半是粘回 shell，原文能直接用。
 
 下面是当时列的选项，留作记录。
 
@@ -515,7 +515,7 @@ vt-bench 负载：每次取快照以后更新缓存的耗时，3 轮的 p50 / p9
 
 ## 9. 第 2 阶段：相对路径（2026-10-27）
 
-用户选了相对路径（kelp-10 转）。9.1–9.6 是方案；用户的回答在 9.7，2a 已经写好的部分在 9.8，2b 的方案在 9.9。
+用户选了相对路径（sotty-10 转）。9.1–9.6 是方案；用户的回答在 9.7，2a 已经写好的部分在 9.8，2b 的方案在 9.9。
 
 ### 9.1 效果
 
@@ -523,19 +523,19 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
 
 ### 9.2 每条命令的目录怎么记
 
-- 【事实】Kelp 只给 zsh 注入集成（`shell_integration.rs`），bash、fish 没有。
+- 【事实】Sotty 只给 zsh 注入集成（`shell_integration.rs`），bash、fish 没有。
 - 【事实】zsh 集成的顺序（`shell-integration/zsh/.zshrc`）：
-  - precmd 先发 `133;D`，再发 OSC 7（`__kelp_update_cwd`）；
+  - precmd 先发 `133;D`，再发 OSC 7（`__sotty_update_cwd`）；
   - 提示符里带着 `133;A`、`133;B`；
   - preexec 发 `133;C`。
   - 所以收到 `133;C` 时，内核手里最新的 OSC 7，就是这条命令开始时的目录。
 - 【事实】现在内核只记最新的目录（`TerminalCore::cwd`）。提示符所在的行有 `RowFlags::PROMPT` 标记，会随快照带到视口的行上。
 - 做法：
-  - kelp-vt 收到 `133;C` 时，把当时的 OSC 7 记到这条命令上。
-  - kelp-core 的 `TerminalCore` 加 `command_cwd(view_row) -> Option<Arc<str>>`，返回从这一行往上最近的那条命令开始时的目录。
-  - 存法交给 kelp-d9 定。可以在提示符行上挂一个编号，指进每页的字符串表，和超链接一样；也可以另建一张表，跟着修剪、重排一起更新。
+  - sotty-vt 收到 `133;C` 时，把当时的 OSC 7 记到这条命令上。
+  - sotty-core 的 `TerminalCore` 加 `command_cwd(view_row) -> Option<Arc<str>>`，返回从这一行往上最近的那条命令开始时的目录。
+  - 存法交给 sotty-d9 定。可以在提示符行上挂一个编号，指进每页的字符串表，和超链接一样；也可以另建一张表，跟着修剪、重排一起更新。
   - 测试要覆盖压缩、reflow、修剪和 ⌘K。
-  - kelp-core 是接口 crate，改之前要先和 kelp-10 对齐。
+  - sotty-core 是接口 crate，改之前要先和 sotty-10 对齐。
 - 没有集成时（bash、fish、注入没成功），退一档用 pane 现在的目录：
   - 前台是别的程序时，用那个程序的 cwd（`Pane::foreground_cwd`，新 tab 已经在用它）；
   - 前台是 shell 时，用 OSC 7 报的目录，没有就用 shell 进程的目录。
@@ -569,32 +569,32 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
   - 认的话，正文里会有大量的蓝字。
   - 【事实】`.md` 也是摩尔多瓦的国家顶级域名，`example.md` 会被认成文件名。
 - 误认：第 1 阶段特意不认 `a/b.png`（中间的 `/` 不算开头），第 2 阶段要放开这条，于是 `and/or.txt`、`10/27.log` 这类会被认出来，点了才发现不是文件。
-- 找不到文件时（现在只记日志）：建议状态栏显示一句 "Kelp couldn't find shot.png."，两秒后消失，见 Q3。状态栏归 kelp-b1 画。
+- 找不到文件时（现在只记日志）：建议状态栏显示一句 "Sotty couldn't find shot.png."，两秒后消失，见 Q3。状态栏归 sotty-b1 画。
 - 权限框：识别时照旧不碰文件系统，只在点击时查文件存不存在，和现在的 `lstat` 一样。符号链接先问、只开普通文件、交给 `open` 前再查一次扩展名，这些规则都照旧。
 
 ### 9.6 工作量【推断】
 
 | | 内容 | 谁 | 估计 |
 |---|---|---|---|
-| 1 | kelp-vt、kelp-core：记下每条命令的目录，加 `command_cwd` | kelp-d9 写，接口先对齐 | 中到大：存储要跟着修剪、压缩、reflow、⌘K 走 |
-| 2 | appcore 识别：相对路径的开头规则、`:行:列` 后缀，测试和变异 | kelp-ac | 小到中 |
-| 3 | appcore 打开：命令目录、程序目录、pane 目录依次找，查文件存不存在，照旧走现在的打开规则 | kelp-ac | 小 |
-| 4 | 状态栏：悬停时显示拼出来的绝对路径，找不到时显示一句提示 | kelp-b1 画，kelp-ac 接 | 小 |
+| 1 | sotty-vt、sotty-core：记下每条命令的目录，加 `command_cwd` | sotty-d9 写，接口先对齐 | 中到大：存储要跟着修剪、压缩、reflow、⌘K 走 |
+| 2 | appcore 识别：相对路径的开头规则、`:行:列` 后缀，测试和变异 | sotty-ac | 小到中 |
+| 3 | appcore 打开：命令目录、程序目录、pane 目录依次找，查文件存不存在，照旧走现在的打开规则 | sotty-ac | 小 |
+| 4 | 状态栏：悬停时显示拼出来的绝对路径，找不到时显示一句提示 | sotty-b1 画，sotty-ac 接 | 小 |
 | 5 | 手动核对：有集成的 zsh 里 cd 前后各点一次，没集成的 bash，Claude Code 输出的相对路径，带行号的 | 用户 | 一批，5–6 步 |
 | 6 | 2b，另算：编辑器设置、源代码扩展名、跳到那一行 | Swift 设置界面、appcore | 中 |
 
 顺序：1 和 2 可以并行（2 先用"pane 现在的目录"接上），3 等 1，4 跟在 3 后面。
 
-### 9.7 用户的回答（10-27，kelp-10 转）
+### 9.7 用户的回答（10-27，sotty-10 转）
 
 - Q1：没有集成时也认，按 pane 现在的目录找，悬停时左下角显示拼出来的绝对路径。用户另外排了 bash、fish 的集成自动注入，以后没有集成的是少数。
 - Q2：光名字（`README.md`）不认。
-- Q3：找不到时左下角提示，两秒后消失："Kelp couldn't find shot.png."
+- Q3：找不到时左下角提示，两秒后消失："Sotty couldn't find shot.png."
 - Q4：要做源代码。第一次 ⌘点击源代码路径时弹框，让用户从本机装了的编辑器里选一个，能跳到行的排前面；勾 "Always use this app" 就记住。以后在设置里改，右键菜单也有 "Open With…"。见 9.9。
 
-### 9.8 2a：已经写好的（`dev/kelp-url-relative`）
+### 9.8 2a：已经写好的（`dev/sotty-url-relative`）
 
-每条命令的目录（9.2 的 `command_cwd`）归 kelp-d9，还没做。2a 先全部按"pane 现在的目录"找。
+每条命令的目录（9.2 的 `command_cwd`）归 sotty-d9，还没做。2a 先全部按"pane 现在的目录"找。
 
 - **认**（`url_detect::scan_paths`）：
   - 在 `/`、`~/` 以外，字母数字、`_`、`.` 也能开头，开头前面的字符照 §1.4。
@@ -618,7 +618,7 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
   - 状态栏显示的、⌘点击和 Open File 打开的，是同一个文件。
   - 悬停停在同一个链接上时目录不重算：这时程序报了新目录，点下去打开的还是悬停开始那一刻的目录，和状态栏上的一致；指针移开再回来才按新目录（测试 `relative_paths_open_from_the_pane_directory`）。
 - **状态栏**：相对路径显示接出来的绝对路径（`HoveredLink::status_text`）；别的照旧显示原文。
-- **找不到**：`lstat` 报 NotFound 时，状态栏显示 "Kelp couldn't find <文件名>."，显示 2 秒（`STATUS_NOTICE_SHOWN`），期间盖过悬停的文字。
+- **找不到**：`lstat` 报 NotFound 时，状态栏显示 "Sotty couldn't find <文件名>."，显示 2 秒（`STATUS_NOTICE_SHOWN`），期间盖过悬停的文字。
   - 绝对路径找不到时也提示。
   - 别的错误（没权限之类）照旧只记日志。
   - 到点由 `window_timers` 清掉并重画，`timers()` 里有这个时刻。
@@ -637,7 +637,7 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
     - 中文一样；
     - 折行的 36–40 → 50–53 µs。这一屏是软换行的长网址，多出来的时间花在已经认出来的网址里面：每个字母数字都当路径开头试一遍，再被"在网址里"排除掉。
   - 悬停重查 p50 209–250 ns，没变。
-  - 跟进（`dev/kelp-url-relative-2`）：找路径时碰到网址里的位置，直接跳到网址末尾。网址按开头排好、不重叠，用一个只往前走的下标找当前的网址。d5016490 对 109ffe96，3 轮，开跑时负载 2.65、2.24、3.16：
+  - 跟进（`dev/sotty-url-relative-2`）：找路径时碰到网址里的位置，直接跳到网址末尾。网址按开头排好、不重叠，用一个只往前走的下标找当前的网址。d5016490 对 109ffe96，3 轮，开跑时负载 2.65、2.24、3.16：
     - 折行的整份重算 50–52 → 34–35 µs，g_urls p50 38.3–38.9 → 30.4–31.0 µs，都低于加相对路径以前（36–40 µs、32.9–33.6 µs，不是同一次测的）。
     - 满屏网址的整份重算波动大：base 90–148 µs，head 69–112 µs，第 2 轮 head 反而高，分不出差别。
     - 别的各项 p50 相差都在 1.5 µs 以内；纯文本还是多那 6–7 µs，不再省。
@@ -687,9 +687,9 @@ agent 和工具输出里的 `./out.png`、`../notes.md`、`docs/shot.png` 能点
 - Cursor、Windsurf：先当"只打开文件"（`open -b`）。等确认它们支持 `-g` 再加跳行。
 - 不能跳行的 app（TextEdit、表里没有的）：照样能选，只打开文件，弹框里排在后面。
 - 路径和行号放进网址前要编码。这一步写在 appcore 里，测试覆盖空格、`#`、`?`、`%`、非 ASCII。
-- **弹框**归 Swift，要和 kelp-e2 对一下。
-  - 列出编辑器、记住选择、设置项、右键 "Open With…"，都要在 kelp.h 里加接口：编辑器列表、用户的选择、打开请求。
-  - 先定 kelp.h，再分头写。
+- **弹框**归 Swift，要和 sotty-e2 对一下。
+  - 列出编辑器、记住选择、设置项、右键 "Open With…"，都要在 sotty.h 里加接口：编辑器列表、用户的选择、打开请求。
+  - 先定 sotty.h，再分头写。
   - 文案草稿：标题 "Open Source Files With"，勾选框 "Always use this app"。
 - **源代码扩展名**另列一张清单（`rs`、`py`、`js`、`ts`、`go`、`swift`、`c`、`h`、`cpp`、`m`、`java`、`kt`、`rb`、`sh`、`toml`、`yaml` 之类）。
   - 这张清单上的只交给编辑器，绝不交给默认 app：`.py`、`.sh` 的默认 app 可能会直接运行。

@@ -1,6 +1,0 @@
-// Rust 的 C ABI（crates/kelp-ffi/include/kelp.h）。kelp.h 所在目录由 xcconfig 的
-// HEADER_SEARCH_PATHS（KELP_FFI_INCLUDE_DIR）给出，这里不写相对路径。
-module CKelp {
-    header "CKelp.h"
-    export *
-}

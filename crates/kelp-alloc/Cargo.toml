@@ -1,9 +1,0 @@
-[package]
-name = "kelp-alloc"
-publish = false
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-libc = "0.2"

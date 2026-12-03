@@ -1,8 +1,8 @@
 # Settings 全窗口自绘：本轮接口
 
-用户已确定独立窗口、左侧分类、窗口内全部自绘，并复用终端设计原语。HTML 定稿见 `design/kelp-settings-prototype` 的 `docs/design/settings-prototype/`。
+用户已确定独立窗口、左侧分类、窗口内全部自绘，并复用终端设计原语。HTML 定稿见 `design/sotty-settings-prototype` 的 `docs/design/settings-prototype/`。
 
-本轮沿用 `kelp_settings_page_*` 句柄和 ABI 签名。`update` 的整窗配置 JSON 带 Rust 生成的 `chrome`（窗口配色），可附加 `_ui`：`recording_command`（string/null）、`recording_index`（number/null，正在替换的绑定下标，null 表示新增）、`capturing`（bool）、`shortcut_notice`（{command,message}/null）、`fonts`（string[]，宿主列出的字体）、`unavailable_classes`（string[]）。Rust 持有分类、搜索、展开、滚动和表单草稿；快捷键录制会话沿用现有 Swift 模型，校验、冲突和持久化仍由 Rust 处理。
+本轮沿用 `sotty_settings_page_*` 句柄和 ABI 签名。`update` 的整窗配置 JSON 带 Rust 生成的 `chrome`（窗口配色），可附加 `_ui`：`recording_command`（string/null）、`recording_index`（number/null，正在替换的绑定下标，null 表示新增）、`capturing`（bool）、`shortcut_notice`（{command,message}/null）、`fonts`（string[]，宿主列出的字体）、`unavailable_classes`（string[]）。Rust 持有分类、搜索、展开、滚动和表单草稿；快捷键录制会话沿用现有 Swift 模型，校验、冲突和持久化仍由 Rust 处理。
 
 ## 窗口配色
 
@@ -11,7 +11,7 @@
 - `mode`：`system` 时窗口按宿主明暗在 `light`、`dark` 里选一整套；`fixed` 时按 `appearance` 选，宿主明暗不参与。
 - `light`、`dark`：`background`、`panel`、`hover`、`separator`、`text`、`text_dim`、`accent`、`error`、`overlay`、`overlay_border`、`overlay_text`、`terminal_bg`、`terminal_fg`，都是 `#rrggbb`。
 
-缺字段或解析失败时 Rust 退回自带的 Kelp Light/Dark，不阻塞窗口。配色只影响这一页的绘制，写入配置仍走原有事务。
+缺字段或解析失败时 Rust 退回自带的 Sotty Light/Dark，不阻塞窗口。配色只影响这一页的绘制，写入配置仍走原有事务。
 
 ## 输入与返回
 

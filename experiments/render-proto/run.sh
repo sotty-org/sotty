@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kelp render-proto 运行脚本：构建 -> 可视模式截图 -> 一组压测（每次几秒自动退出）。
+# Sotty render-proto 运行脚本：构建 -> 可视模式截图 -> 一组压测（每次几秒自动退出）。
 # 用法:
 #   ./run.sh            全部（截图 + 压测）
 #   ./run.sh show       只跑可视模式并截图

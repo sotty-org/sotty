@@ -1,0 +1,42 @@
+# Sotty 自带的浅色主题。ANSI 色在白底上要可读（对比度 ≥ 3，7、15 号除外，有测试）。
+#
+# [terminal] 的颜色取自 Primer Primitives v7.17.1（https://github.com/primer/primitives）的
+# dist/json/colors/light.json：fg.default、canvas.default、ansi.*、attention.fg。16 个 ANSI 色里
+# 12 个取自 ansi.*，11 号取自 attention.fg，其余 3 个（0、1、3 号）是 Sotty 的。
+# Copyright (c) 2018 GitHub Inc.，MIT 许可，全文见同目录的 LICENSE-primer。
+#
+# Sotty: 和 Primer 不同的地方：
+#   - 0 号用 #000000（Primer ansi.black 是 #24292f）；
+#   - 1 号用 #b31d28（不在 Primer 里），Primer 的 ansi.red #cf222e 放在 9 号（ansi.redBright #a40e26 没用）；
+#   - 2、10 号互换：2 号用 ansi.greenBright #1a7f37，10 号用 ansi.green #116329；
+#   - 3 号用 #8a6a00（不在 Primer 里），11 号用 attention.fg #9a6700（ansi.yellow、yellowBright 没用）；
+#   - cursor 用 fg.default；selection_background 和 [ui] 是 Sotty 自己的。
+[meta]
+name = "Sotty Light"
+appearance = "light"
+
+[terminal]
+foreground = "#1f2328"
+background = "#ffffff"
+palette = ["#000000", "#b31d28", "#1a7f37", "#8a6a00", "#0969da", "#8250df", "#1b7c83", "#6e7781",
+           "#57606a", "#cf222e", "#116329", "#9a6700", "#218bff", "#a475f9", "#3192aa", "#8c959f"]
+cursor = "#1f2328"
+cursor_text = "#ffffff"
+selection_background = "#b4d5fe"
+# 认出来的网址和路径：4 号色，对背景 5.19:1
+link_foreground = "#0969da"
+
+[ui]
+chrome_background = "#ececf0"
+tab_active_background = "#ffffff"
+tab_hover_background = "#e2e2e8"
+close_hover_background = "#d2d2da"
+border = "#d0d0d8"
+text = "#1f1f24"
+text_dim = "#6e6e78"
+status_blocked = "#bf7800"
+status_done = "#2563c8"
+status_error = "#c4362b"
+overlay_background = "#f6f6f8f0"
+overlay_border = "#d0d0d8"
+overlay_text = "#1f1f24"

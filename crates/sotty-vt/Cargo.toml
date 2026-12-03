@@ -1,0 +1,27 @@
+[package]
+name = "sotty-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# 页的格子数组用 `PageBuf`：释放、缩小时当场不算 footprint。
+sotty-alloc = { path = "../sotty-alloc" }
+sotty-core = { path = "../sotty-core" }
+memchr = "2.8.3"
+# kitty graphics 的 o=z（zlib）解压，带输出上限。
+miniz_oxide = "0.8.9"
+# ground 状态整段文本的 UTF-8 校验（解析器补丁 P-6）。
+simdutf8 = "0.1.5"
+
+[features]
+# `Terminal::check_invariants`：检查页的槽位和旁表、样式表、scrollback 的账、超链接 id、光标和边距。
+# 只给差分测试用，开了也只多一个没人调用的函数。
+invariants = []
+
+[dev-dependencies]
+# tests/resize_faults.rs 用 getrusage 数缺页。
+libc = "0.2"
+# 只给 examples/parser_bench.rs 做对照：上游 vte 和 fork 的吞吐对比。
+vte = "0.15.0"

@@ -1,0 +1,38 @@
+# Made up for Sotty's import tests. The colors were picked for these tests and are not taken
+# from any published theme.
+[meta]
+name = "Harbor Night"
+mode = "dark"
+author = "Sotty tests"
+
+[terminal]
+foreground = "#c8d0d8"
+background = "#0f1720"
+palette = [
+    "#1b2430", "#d8616b", "#8fbf73", "#dcb86a",
+    "#5aa2e0", "#bb80d6", "#4fb0bb", "#b8bec8",
+    "#56606c", "#ff7a85", "#b5e890", "#f7d27e",
+    "#7cc4ff", "#de95f0", "#6fd3df", "#ffffff",
+]
+cursor = "#ffcc00"
+selection-background = "#334455"
+font-blending = "linear"
+
+[tab-bar]
+background = "rgba(255,255,255,0.10)"
+height = 36
+
+[tab]
+foreground = "#8090a0"
+radius = 6
+
+[tab.active]
+background = "#1c2733"
+foreground = "#ffffff"
+shadow = "none"
+
+[tab.hover]
+background = "rgba(255,255,255,0.06)"
+
+[token]
+accent = "#ffcc00"

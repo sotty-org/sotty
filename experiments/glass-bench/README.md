@@ -13,14 +13,14 @@
 | C | `NSGlassEffectView` regular，盖在铺满窗口的 Metal 层上 | 不透明 |
 | D | 纯色 | 不透明度 0.9，下面是 `NSVisualEffectView`（behind-window，`.underWindowBackground`） |
 | E | 纯色 | 不透明度 0.9，下面是 `NSGlassEffectView`，tint 是背景色 × 0.9（近似 Ghostty 的 `macos-glass-regular`） |
-| T | 纯色 | 不透明度 0.9，下面什么也没有，直接透出桌面（Kelp 的 `window.background_opacity`，不模糊）；和 A 比就是透明背景本身的代价 |
+| T | 纯色 | 不透明度 0.9，下面什么也没有，直接透出桌面（Sotty 的 `window.background_opacity`，不模糊）；和 A 比就是透明背景本身的代价 |
 
-- T 和 D、E 一样，窗口背景用的是 `.clear`；Kelp 用的是 alpha 0.001 的白色（kelp-platform `set_window_background`）。下次测量前改成和 Kelp 一样（2026-10-21 第一轮按 `.clear` 测）。
+- T 和 D、E 一样，窗口背景用的是 `.clear`；Sotty 用的是 alpha 0.001 的白色（sotty-platform `set_window_background`）。下次测量前改成和 Sotty 一样（2026-10-21 第一轮按 `.clear` 测）。
 
 - 窗口 1600 × 1000 点，侧栏 260 点。
 - 状态有三种：
   - `idle`：只画第一帧；
-  - `spinner`：8 fps，只有左上角 4 格在变，但和 Kelp 一样整屏 present；
+  - `spinner`：8 fps，只有左上角 4 格在变，但和 Sotty 一样整屏 present；
   - `full`：每个 vsync 整屏重画。
 - Metal 层画的是像终端文字的格子（9 × 18 px 一格），帧号变了"字"就变。
 

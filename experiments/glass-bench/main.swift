@@ -17,7 +17,7 @@ import QuartzCore
 
 let sidebarWidth: CGFloat = 260
 let windowSize = NSSize(width: 1600, height: 1000)
-/// 终端背景（Kelp Dark 是纯黑；窗口背景色和它一样，见 liquid-glass.md §8）
+/// 终端背景（Sotty Dark 是纯黑；窗口背景色和它一样，见 liquid-glass.md §8）
 let background = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
 let sidebarColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.09, alpha: 1)
 let translucentOpacity: Float = 0.9
@@ -50,7 +50,7 @@ struct Options {
 }
 
 /// 全屏一个三角形，片元着色器画出像终端文字的格子：每格 9×18 px，按 (格子, 帧号) 哈希决定有没有"字"。
-/// full 时每帧所有格子都变；spinner 时只有左上角 4×1 格在变，其余不变（和 Kelp 一样仍整屏 present）
+/// full 时每帧所有格子都变；spinner 时只有左上角 4×1 格在变，其余不变（和 Sotty 一样仍整屏 present）
 let shaderSource = """
 #include <metal_stdlib>
 using namespace metal;
@@ -222,7 +222,7 @@ func build(_ opts: Options, in content: NSView) -> MetalView {
         add(metal, full)
         add(glassView(), side)
     case "T":
-        // 透明背景、不模糊（Kelp 的 window.background_opacity）：和 A 只差窗口和 Metal 层不 opaque
+        // 透明背景、不模糊（Sotty 的 window.background_opacity）：和 A 只差窗口和 Metal 层不 opaque
         add(solid(sidebarColor), side)
         add(metal, rest)
     case "D":

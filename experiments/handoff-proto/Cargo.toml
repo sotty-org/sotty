@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# 独立的工程，不在 kelp 根 workspace 里。
+# 独立的工程，不在 sotty 根 workspace 里。
 [workspace]
 
 [dependencies]

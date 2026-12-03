@@ -1,0 +1,6 @@
+// Rust 的 C ABI（crates/sotty-ffi/include/sotty.h）。sotty.h 所在目录由 xcconfig 的
+// HEADER_SEARCH_PATHS（SOTTY_FFI_INCLUDE_DIR）给出，这里不写相对路径。
+module CSotty {
+    header "CSotty.h"
+    export *
+}

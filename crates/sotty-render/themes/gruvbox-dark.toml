@@ -1,0 +1,22 @@
+# Gruvbox Dark。取自 https://github.com/gruvbox-community/gruvbox（提交 180ad85971343df68be3422a5630fa84e45a9ab2）的 colors/gruvbox.vim。
+# Copyright (c) 2018 Pavel Pertsev，MIT 许可，全文见同目录的 LICENSE-gruvbox。
+#
+# Sotty: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Sotty 的主题格式；[ui] 由 Sotty
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+# Sotty: 原作者的仓库 morhetz/gruvbox 没有 LICENSE 文件，只在 README 里写了 "License: MIT/X11"；
+#      这里用的是 gruvbox-community 的 LICENSE.md。
+# Sotty: 颜色按文件里 g:terminal_color_0–15 的映射展开（dark 背景、默认的 medium 对比度）；
+#      前景、背景取 Normal，选区取 Visual 的背景。光标在上游是反色，不写，用 Sotty 的推导。
+
+[meta]
+name = "Gruvbox Dark"
+appearance = "dark"
+
+[terminal]
+foreground = "#ebdbb2"
+background = "#282828"
+selection_background = "#665c54"
+palette = ["#282828", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a", "#a89984",
+           "#928374", "#fb4934", "#b8bb26", "#fabd2f", "#83a598", "#d3869b", "#8ec07c", "#ebdbb2"]
+# Sotty: 认出来的网址和路径的颜色，上游没有。4 号色调亮，对背景 4.53:1（4 号色不到 4.5:1）。
+link_foreground = "#509a9d"

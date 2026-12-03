@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """按引用给 tests.rs 的顶层项定主题，生成 tests.txt。在仓库根目录跑：
 
-    scripts/split-session/gen_tests_table.py crates/kelp-appcore/src/session/tests.rs > scripts/split-session/tests.txt
+    scripts/split-session/gen_tests_table.py crates/sotty-appcore/src/session/tests.rs > scripts/split-session/tests.txt
 
 测试（#[test]）：数它引用了哪个生产模块的函数（prod.txt 里的名字），取最多的；没有引用或并列时，前后最近的已定测试主题相同就跟它们，否则留在 mod.rs。
 辅助项（非测试）：只被一个主题的测试用到时跟着那个主题，否则留在 mod.rs。"""

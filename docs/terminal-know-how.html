@@ -86,7 +86,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
 <body>
 <main>
   <h1>终端开发速查</h1>
-  <p class="lede">做 Kelp 之前值得知道的领域常识，以及怎么把需求说得让我一次做对。只讲长期不变的基础知识；各方案的现状以 <code>docs/research/</code> 里的调研结果为准。</p>
+  <p class="lede">做 Sotty 之前值得知道的领域常识，以及怎么把需求说得让我一次做对。只讲长期不变的基础知识；各方案的现状以 <code>docs/research/</code> 里的调研结果为准。</p>
 
   <nav>
     <a href="#layers">1 终端分几层</a>
@@ -127,7 +127,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
 
   <h3>值得记住的具体序列</h3>
   <div class="table-wrap"><table>
-    <tr><th>名字</th><th>序列</th><th>跟 Kelp 的关系</th></tr>
+    <tr><th>名字</th><th>序列</th><th>跟 Sotty 的关系</th></tr>
     <tr><td>Alt screen</td><td><code>CSI ?1049 h/l</code></td><td>vim、Claude Code 这类全屏 TUI 会切到另一块没有 scrollback 的屏幕</td></tr>
     <tr><td>Bracketed paste</td><td><code>CSI ?2004 h</code></td><td>粘贴内容带上首尾标记，程序就不会把多行粘贴当成多次回车</td></tr>
     <tr><td>同步输出</td><td><code>CSI ?2026 h/l</code></td><td>程序先说"开始一帧"，终端攒完一整帧再画。<b>TUI 闪烁问题主要靠它解决</b></td></tr>
@@ -184,7 +184,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <tr><td>输入法</td><td>NSTextInputClient</td><td>TSF / IMM32</td><td>Wayland text-input、X11 XIM，坑最多</td></tr>
     <tr><td>窗口</td><td>AppKit</td><td>Win32</td><td>Wayland 和 X11 两套</td></tr>
   </table></div>
-  <p>有两种做法：<b>统一自绘 UI</b>（一套代码，tab、设置页都自己画，比如 Alacritty、Rio、Zed），或者<b>共享内核，每个平台各写原生 UI</b>（比如 Ghostty：macOS 用 Swift，Linux 用 GTK）。前者省人力，后者在每个平台上更像原生应用。这是 Kelp 要做的最大取舍之一。</p>
+  <p>有两种做法：<b>统一自绘 UI</b>（一套代码，tab、设置页都自己画，比如 Alacritty、Rio、Zed），或者<b>共享内核，每个平台各写原生 UI</b>（比如 Ghostty：macOS 用 Swift，Linux 用 GTK）。前者省人力，后者在每个平台上更像原生应用。这是 Sotty 要做的最大取舍之一。</p>
 
   <h2 id="agent"><span class="n">07</span>跑 agent 的终端有什么特殊</h2>
   <ul>
@@ -240,7 +240,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <li>TERM 默认值和 SSH 策略<small>小决定，但影响每天的使用</small></li>
   </ol>
 
-  <footer>Kelp · docs/terminal-know-how.html · 2026-10-19</footer>
+  <footer>Sotty · docs/terminal-know-how.html · 2026-10-19</footer>
 </main>
 </body>
 </html>

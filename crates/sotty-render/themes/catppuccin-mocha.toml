@@ -1,0 +1,19 @@
+# Catppuccin Mocha。取自 https://github.com/catppuccin/ghostty（提交 b0b03ccee7ae8f16b13bd4fdfe267616defdb2b7）的 themes/catppuccin-mocha.conf。
+# Copyright (c) 2021 Catppuccin，MIT 许可，全文见同目录的 LICENSE-catppuccin。
+#
+# Sotty: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Sotty 的主题格式；[ui] 由 Sotty
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+
+[meta]
+name = "Catppuccin Mocha"
+appearance = "dark"
+
+[terminal]
+foreground = "#cdd6f4"
+background = "#1e1e2e"
+cursor = "#f5e0dc"
+cursor_text = "#11111b"
+selection_background = "#353749"
+selection_foreground = "#cdd6f4"
+palette = ["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8",
+           "#585b70", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#bac2de"]

@@ -1,0 +1,20 @@
+[package]
+name = "sotty-cli"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 依赖保持最少：hook 每个事件都会启动一次 sotty，冷启动时间要在 5 ms 以内（设计草案 §6.2）。
+[dependencies]
+sotty-import = { path = "../sotty-import" }
+sotty-ipc = { path = "../sotty-ipc" }
+libc = "0.2"
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.23.0"
+
+[[bin]]
+name = "sotty"
+path = "src/main.rs"

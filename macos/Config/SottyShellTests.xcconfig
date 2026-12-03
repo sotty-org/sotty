@@ -1,0 +1,9 @@
+// 单元测试 bundle。硬性规则：不设 TEST_HOST 和 BUNDLE_LOADER，测试跑在 xctest 进程里，不启动
+// Sotty.app、不开窗口、不抢焦点（docs/design/macos-shell.md §4.2，AGENTS.md）。
+
+PRODUCT_NAME = SottyShellTests
+PRODUCT_BUNDLE_IDENTIFIER = com.hjdmlabs.sotty.shell-tests
+GENERATE_INFOPLIST_FILE = YES
+TEST_HOST =
+BUNDLE_LOADER =
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @loader_path/../Frameworks

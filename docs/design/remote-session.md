@@ -32,9 +32,9 @@ receipt 区分排队中（附已写字节数）、全部写入、取消、部分
 
 ## 桌面展示
 
-被控制时终端区盖一块不透明的遮罩，下面的终端不画。整个 Kelp 被控制（实例租约）时每个窗口的整个网格区都盖上；按 pane 控制时只盖那个 pane。底色是终端背景混 5% 强调色，不透明。侧栏和 tab 条照常。
+被控制时终端区盖一块不透明的遮罩，下面的终端不画。整个 Sotty 被控制（实例租约）时每个窗口的整个网格区都盖上；按 pane 控制时只盖那个 pane。底色是终端背景混 5% 强调色，不透明。侧栏和 tab 条照常。
 
-整个 Kelp 的遮罩居中放：手机图标、标题（"<设备> is controlling Kelp"；断线时 "<设备> disconnected"，谁也没在控制时 "No device is controlling Kelp"）、一句说明、"Working in <标题>" 和强调色的 Take Back Control 按钮。"Working in" 写控制实例的手机正在看的终端（这条连接最近打开的 view；手机一次只看一个终端，换终端时先关旧 view），手机没在看任何终端时（包括断线、无人控制）不写这一行；标题太长时末尾省略，文字最宽 520 pt。手机换终端、它在看的终端改标题（包括 Mac 上给它的 tab 改名）或关掉时，每个窗口的遮罩都重画。按 pane 控制的遮罩是紧凑版：标题和按钮，放不下时只放按钮。按钮 160×32 pt，区域很小时跟着缩小，始终在区域里；仅同一按钮上按下再松开才收回。
+整个 Sotty 的遮罩居中放：手机图标、标题（"<设备> is controlling Sotty"；断线时 "<设备> disconnected"，谁也没在控制时 "No device is controlling Sotty"）、一句说明、"Working in <标题>" 和强调色的 Take Back Control 按钮。"Working in" 写控制实例的手机正在看的终端（这条连接最近打开的 view；手机一次只看一个终端，换终端时先关旧 view），手机没在看任何终端时（包括断线、无人控制）不写这一行；标题太长时末尾省略，文字最宽 520 pt。手机换终端、它在看的终端改标题（包括 Mac 上给它的 tab 改名）或关掉时，每个窗口的遮罩都重画。按 pane 控制的遮罩是紧凑版：标题和按钮，放不下时只放按钮。按钮 160×32 pt，区域很小时跟着缩小，始终在区域里；仅同一按钮上按下再松开才收回。
 
 遮着的终端不画：它的输出不要帧（唤醒闸马上放开，和后台 tab 一样），光标不定时闪，遮罩没变时不重建，闲着的被控制窗口不要帧。收回时立刻整个重画。被控制期间桌面的布局不改终端尺寸：手机改过的保持手机的尺寸，手机没打开的保持被控制前的尺寸；桌面这期间的布局照样记下来（后台 tab 照常算补完），收回时换成最新的桌面尺寸。终端已经是这个尺寸时不 resize：同尺寸的 resize 也会结束程序的同步输出（DEC 2026）。
 
@@ -47,8 +47,8 @@ receipt 区分排队中（附已写字节数）、全部写入、取消、部分
 在本 worktree 根目录拿共享锁后运行：
 
 ```sh
-KELP_LOCK_ANY=1 . scripts/check/take_lock.sh
-CARGO_TARGET_DIR="$KELP_TARGET" cargo test -p kelp-appcore --all-features --lib remote
+SOTTY_LOCK_ANY=1 . scripts/check/take_lock.sh
+CARGO_TARGET_DIR="$SOTTY_TARGET" cargo test -p sotty-appcore --all-features --lib remote
 ```
 
 测试是进程内模拟手机和离屏渲染，不会开真实窗口。完整检查由独立复查员在导出合并树上运行，结果单独记录，不把定向检查当作全量通过。

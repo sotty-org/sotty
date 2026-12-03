@@ -1,14 +1,14 @@
 # 独立终端视图读取
 
-本轮仅增加 `kelp_vt::Terminal::read_view`，不接网络、不修改 PTY 行列数，也不接入产品 UI。实现分支 `dev/kelp-read-view`，起点 `9093759d`。
+本轮仅增加 `sotty_vt::Terminal::read_view`，不接网络、不修改 PTY 行列数，也不接入产品 UI。实现分支 `dev/sotty-read-view`，起点 `9093759d`。
 
 ## 边界
 
-终端会话和解析后的存储仍然只有一份。桌面继续使用原有的 `TerminalCore::snapshot`，独立读取者持有自己的输出缓冲和滚动位置。新增接口放在 kelp-vt，不扩大跨 crate 的 TerminalCore trait；宿主接入和输入控制权仲裁另做一轮。
+终端会话和解析后的存储仍然只有一份。桌面继续使用原有的 `TerminalCore::snapshot`，独立读取者持有自己的输出缓冲和滚动位置。新增接口放在 sotty-vt，不扩大跨 crate 的 TerminalCore trait；宿主接入和输入控制权仲裁另做一轮。
 
 ```rust
-use kelp_core::RenderSnapshot;
-use kelp_vt::{ViewRead, ViewRequest, ViewStart};
+use sotty_core::RenderSnapshot;
+use sotty_vt::{ViewRead, ViewRequest, ViewStart};
 
 let request = ViewRequest { start: ViewStart::Live, rows: 24 };
 let mut output = RenderSnapshot::default(); // 实际使用时跨次复用
@@ -39,6 +39,6 @@ match terminal.read_view(request, &mut output) {
 
 回归测试位于 `terminal/read_view/tests.rs`，覆盖双读者不干扰桌面增量、历史与活动视图、选区隔离、短视图范围、图片和 placeholder 坐标、同步提交/超时/resize、主副屏、宽字符 reflow，以及压缩历史裁剪。
 
-`examples/read_view_bench.rs` 测读取函数的同步耗时、暖缓冲的 System 堆分配和接入读取者后的桌面增量快照耗时（计数不含 kelp-alloc 的直接 mmap，也不是 RSS 或峰值内存）；`examples/snapshot_bench.rs` 用于基线提交与实现提交对照。测量函数内没有真实宿主锁，所以同步耗时只代表锁内工作的成本，不包含抢锁等待、调度、网络或 UI 帧耗时。计时运行必须按 `scripts/check/README.md` 获取两个共享检查槽，loadavg < 8，至少跑三轮。正确性检查只需一个检查槽和 loadavg < 16。
+`examples/read_view_bench.rs` 测读取函数的同步耗时、暖缓冲的 System 堆分配和接入读取者后的桌面增量快照耗时（计数不含 sotty-alloc 的直接 mmap，也不是 RSS 或峰值内存）；`examples/snapshot_bench.rs` 用于基线提交与实现提交对照。测量函数内没有真实宿主锁，所以同步耗时只代表锁内工作的成本，不包含抢锁等待、调度、网络或 UI 帧耗时。计时运行必须按 `scripts/check/README.md` 获取两个共享检查槽，loadavg < 8，至少跑三轮。正确性检查只需一个检查槽和 loadavg < 16。
 
 测试结果和完整测量记录见[验证报告](../research/read-view-validation.md)。未测数据不作为性能结论。

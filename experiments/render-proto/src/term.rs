@@ -62,7 +62,7 @@ fn resolve(c: Color, colors: &alacritty_terminal::term::color::Colors, is_fg: bo
 pub fn showcase_ansi(cols: usize) -> String {
     let mut s = String::new();
     let nl = "\r\n";
-    s += "\x1b[1;38;2;136;192;208m Kelp render-proto\x1b[0m · Rust + wgpu 30 + cosmic-text 0.19 · 单 draw call 实例化渲染";
+    s += "\x1b[1;38;2;136;192;208m Sotty render-proto\x1b[0m · Rust + wgpu 30 + cosmic-text 0.19 · 单 draw call 实例化渲染";
     s += nl;
     s += nl;
     s += " ASCII : The quick brown fox jumps over the lazy dog 0123456789";
@@ -144,7 +144,7 @@ pub fn showcase_ansi(cols: usize) -> String {
     s += nl;
     s += "\x1b[38;5;244m $ \x1b[0m\x1b[32mgit\x1b[0m diff --stat";
     s += nl;
-    s += "   crates/kelp-render/src/lib.rs | 42 \x1b[32m++++++++++\x1b[31m-----\x1b[0m";
+    s += "   crates/sotty-render/src/lib.rs | 42 \x1b[32m++++++++++\x1b[31m-----\x1b[0m";
     s += nl;
     s += "\x1b[38;5;244m $ \x1b[0m\x1b[32mls\x1b[0m -la";
     s += nl;

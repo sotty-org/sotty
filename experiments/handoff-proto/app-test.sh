@@ -5,7 +5,7 @@
 #   ./app-test.sh <放测试包的目录> [轮数]
 #   ./app-test.sh <放测试包的目录> tcc   权限归属，要人在场：会弹权限框，步骤见
 #                                        docs/research/handoff-proto.md「第 2 条」
-# 测试包 bundle id 是 com.hjdmlabs.kelp.handoff-test；结束时（包括中途失败）注销并删掉。
+# 测试包 bundle id 是 com.hjdmlabs.sotty.handoff-test；结束时（包括中途失败）注销并删掉。
 # 本轮起的进程由驱动按 pid 结束。测试包和它读写的一切（cwd、结果）都放在给的目录下：这个目录
 # 不能在 ~/Documents、~/Desktop、~/Downloads 里，否则测试包一碰就弹权限框。
 set -euo pipefail
@@ -44,7 +44,7 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>com.hjdmlabs.kelp.handoff-test</string>
+    <key>CFBundleIdentifier</key><string>com.hjdmlabs.sotty.handoff-test</string>
     <key>CFBundleName</key><string>HandoffTest</string>
     <key>CFBundleExecutable</key><string>handoff-proto</string>
     <key>CFBundlePackageType</key><string>APPL</string>
@@ -69,8 +69,8 @@ if [ "$tcc" = 1 ]; then
     cat "$out"/runs/tcc-probe/r0/probe.log
     # 只清这个测试包的记录，要在包删掉之前（EXIT 时的 cleanup 才删包）。tccutil 可能认不出放在
     # /private/tmp 下的包，失败了不重试，说清楚留给人处理。
-    if ! tccutil reset SystemPolicyDocumentsFolder com.hjdmlabs.kelp.handoff-test; then
-        echo "$0: tccutil could not reset the record for com.hjdmlabs.kelp.handoff-test;" \
+    if ! tccutil reset SystemPolicyDocumentsFolder com.hjdmlabs.sotty.handoff-test; then
+        echo "$0: tccutil could not reset the record for com.hjdmlabs.sotty.handoff-test;" \
             "it stays in Privacy & Security > Files and Folders until someone resets it" >&2
         echo "results in $out"
         exit 1

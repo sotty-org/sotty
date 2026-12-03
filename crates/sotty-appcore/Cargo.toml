@@ -1,0 +1,57 @@
+[package]
+name = "sotty-appcore"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+# 共享给 iPhone 的配对身份存进文件或钥匙串时编码证书和私钥（remote_store）。
+base64 = "0.22.1"
+# pane 给每个 pane 生成 id（UUID v4）和 IPC 的 SOTTY_TOKEN。
+getrandom = "0.3.4"
+sotty-agents = { path = "../sotty-agents" }
+sotty-remote = { path = "../sotty-remote" }
+sotty-core = { path = "../sotty-core" }
+sotty-import = { path = "../sotty-import", features = ["session"] }
+sotty-ipc = { path = "../sotty-ipc" }
+sotty-render = { path = "../sotty-render" }
+sotty-term = { path = "../sotty-term" }
+libc = "0.2"
+log = "0.4.34"
+# 配置热重载的文件监视（CC0-1.0，macOS 上走 FSEvents）。
+notify = "8.2.0"
+serde_json = "1.0.154"
+unicode-normalization = "0.1.25"
+# 只读不写：不要 display（toml_writer）。
+# Session::attach_window 收前端的 SurfaceTargetUnsafe（window 模块重新导出）；gpu_loss 的测试
+# 要让设备丢失（device.destroy + poll）。版本和 sotty-render 一致。
+wgpu = "30.0.1"
+toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
+
+# 共享给 iPhone 的配对身份存在登录钥匙串里（remote_store 的 KeychainStore，MIT OR Apache-2.0）。
+# 只用 passwords 模块，不要 TLS 的那些 feature。
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7.0", default-features = false }
+
+[dev-dependencies]
+sotty-remote = { path = "../sotty-remote", features = ["client"] }
+# pane 的端到端测试用真的内核。
+sotty-vt = { path = "../sotty-vt" }
+tempfile = "3.23.0"
+# tests/split_chrome.rs 的对比图（SOTTY_SPLIT_PREVIEW），版本和 sotty-render 一致。
+png = "0.18.1"
+
+# Session 的测试把不挂在窗口上的 CAMetalLayer 交给 attach_window（不开窗口）。版本和 sotty-render
+# 一致，不引入新的 crate。
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6.5"
+objc2-quartz-core = "0.3.2"
+
+[features]
+# 帧的统计和一次性测量（src/frame_stats.rs、src/frame_bench.rs，macos-shell.md §1.2），默认关。
+# 关着时相关代码都不编译。
+frame-stats = []
+# pane 的端到端测试另外在 alacritty 内核上跑一遍作对照，只给测试用。
+alacritty = ["sotty-term/alacritty"]

@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
         while (now_ns() < until) {
             if (scroll) {
                 char text[256];
-                int n = snprintf(text, sizeof text, "\033[%d;1H\nkelp latency probe scroll %lu ", region,
+                int n = snprintf(text, sizeof text, "\033[%d;1H\nsotty latency probe scroll %lu ", region,
                                  line++);
                 for (int fill = cols - 40; fill > 0 && n < (int)sizeof text - 1; fill--) text[n++] = 'x';
                 put(text, (size_t)n);

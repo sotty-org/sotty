@@ -1,6 +1,6 @@
 # 分屏
 
-2026-10-21，kelp-b1 执笔。下面的决定由 orchestrator（kelp-f6）在 2026-10-21 做出，用户可以推翻。渲染端的调研和测量见 `docs/research/split-render.md`。
+2026-10-21，sotty-b1 执笔。下面的决定由 orchestrator（sotty-f6）在 2026-10-21 做出，用户可以推翻。渲染端的调研和测量见 `docs/research/split-render.md`。
 
 ## 1. 决定
 
@@ -17,7 +17,7 @@
   - 设置项 `window.unfocused_split_opacity`，默认 0.7，范围 0.15–1.0，1 表示不变暗。
   - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认 `"#000000"`。取值是 `"#rrggbb"` 或 `"background"`；`"background"` 跟当前主题的背景色（`theme.terminal.bg`），自动明暗切换时也跟着变。深色、浅色主题都一样，叠加强度是 1 − opacity。
   - 所有失焦 pane 用同一种颜色：程序用 OSC 11 改过背景的 pane，也往主题背景压，不跟它自己的背景走。理由：多个 pane 时清屏已经用主题背景，这里跟着统一；程序改过背景的 pane 往主题背景压，照样看得出变暗；每个 pane 一种颜色要改接口，换来的差别很少有人注意到。
-  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Kelp 默认黑色，浅色主题上也是变暗。【事实】Ghostty 没设这一项时取配置里的 `background`，不跟 pane 用 OSC 11 改过的背景走，和 Kelp 的 `"background"` 一样（`src/config/Config.zig` 的 `unfocused-split-fill`，macOS 的 `Ghostty.Config.swift` 的 `unfocusedSplitFill`，commit 765ea37）。
+  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Sotty 默认黑色，浅色主题上也是变暗。【事实】Ghostty 没设这一项时取配置里的 `background`，不跟 pane 用 OSC 11 改过的背景走，和 Sotty 的 `"background"` 一样（`src/config/Config.zig` 的 `unfocused-split-fill`，macOS 的 `Ghostty.Config.swift` 的 `unfocusedSplitFill`，commit 765ea37）。
   - 只有一个 pane 时不变暗。
 - **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
 - **新 pane 的工作目录**：和新 tab 一样，走 `new_tab_cwd`（`app.rs:3817`），从活动 pane 推断，推断不出就用家目录。
@@ -40,7 +40,7 @@
   - 焦点不跟随鼠标移动；
   - 滚轮给指针下的 pane，不一定是焦点 pane（macOS 的滚动视图也是这样）；指针在分隔线上或者没有位置时给焦点 pane；
   - 悬停链接按指针下的 pane 查，状态条摆在链接所在的 pane 里；Cmd+点击先切焦点，再点一下才打开；
-  - 没按键时的移动上报（1003）只报给指针下的焦点 pane。和 Ghostty 不同：Ghostty 报给指针下的 surface，不管有没有焦点（`Surface.zig` 的 `cursorPosCallback` 不看焦点）。Kelp 只有一份鼠标手势状态，焦点以外的 pane 不收移动（kelp-99 提出，kelp-f6 2026-10-21 确认）；
+  - 没按键时的移动上报（1003）只报给指针下的焦点 pane。和 Ghostty 不同：Ghostty 报给指针下的 surface，不管有没有焦点（`Surface.zig` 的 `cursorPosCallback` 不看焦点）。Sotty 只有一份鼠标手势状态，焦点以外的 pane 不收移动（sotty-99 提出，sotty-f6 2026-10-21 确认）；
   - 按下以后的手势（拖选、给程序上报的拖动、自动滚动、滚动条）都属于焦点 pane，拖到它外面时坐标贴在它的边上，所以选区不跨 pane。
 - **拖分隔线**：拖动期间的 resize 要合并，和侧栏拖宽度用同一套（`grid_changed` / `apply_pending_grid`，`app.rs:570-579`）。
 - **最小 pane**：
@@ -53,7 +53,7 @@
   - 标题用焦点 pane 的；
   - 状态图标汇总所有 pane，有一个 pane 需要注意就显示。
 
-**以下三条由 kelp-b1 提出，orchestrator 已同意**
+**以下三条由 sotty-b1 提出，orchestrator 已同意**
 
 - **双击分隔线**：只等分这条分隔线所在的那个 split，以及它下面同方向的子树。⌘⌃= 等分整棵树。
 - **关闭后焦点给谁**：给兄弟子树里离被关 pane 最近的叶子。被关的是 a 时，给兄弟子树的第一个叶子；被关的是 b 时，给最后一个叶子。
@@ -76,13 +76,13 @@
 | 放大 / 还原 | ⌘⇧↩ | Window |
 | 关闭 pane（最后一个时关 tab） | ⌘W | Shell |
 
-- orchestrator 已经核对过，这些键在 Kelp 里都没有被占用。
+- orchestrator 已经核对过，这些键在 Sotty 里都没有被占用。
 - 菜单标题（title-style）【已做，3.4】：Split Right / Down / Left / Up；Close（⌘W）；Select Previous Pane / Select Next Pane；Select Pane on the Left / on the Right / Above / Below；Move Divider Left / Right / Up / Down；Equalize Panes；Zoom Pane。
 - ⌘W 的菜单项叫 "Close"，和 iTerm2、Ghostty 一样：它关的是 pane，只剩一个 pane 时才关 tab。"Close Tab" 留在 Shell 菜单里，不配快捷键，不管有几个 pane 都关整个 tab。设置窗口在前面时，⌘W 关设置窗口（`commands::elsewhere` 的 `CloseKeyWindow` 跟着 ⌘W 挪到了 Close 上）。
-- 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，kelp-platform `tests/macos_menu.rs` 的做法，没提交】：
-  - ⌘⇧D 要写成大写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⌘⇧D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（AppKit 不检查事件少了 Shift，kelp-e2 实测）；
+- 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，sotty-platform `tests/macos_menu.rs` 的做法，没提交】：
+  - ⌘⇧D 要写成大写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⌘⇧D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（AppKit 不检查事件少了 Shift，sotty-e2 实测）；
   - ⌘⌥方向键、⌘⌃方向键、⌘⌃= 不会和 ⌘↑、⌘= 互相抢：Option、Control 是严格比的；
-  - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。【已做】kelp-platform 的 `KelpMainMenu` 严格比较 Shift（kelp-shell.md §10.3），Zoom Pane 的菜单项显示 ⌘⇧↩。
+  - AppKit 不检查事件少了 Shift：带 Shift 的 "{" 项，不带 Shift 的 "{" 事件也触发。所以 ⌘⇧↩ 装到菜单上的话，⌘↩ 也会放大。【已做】sotty-platform 的 `SottyMainMenu` 严格比较 Shift（sotty-shell.md §10.3），Zoom Pane 的菜单项显示 ⌘⇧↩。
 - 【待定】别的平台：命令表（`commands.rs`）在别的平台用 Ctrl+Shift，分屏的键要到做 Windows/Linux 时再定。
 - 方向键调整大小的规则：
   - 找焦点 pane 在这个方向上最近的、方向对得上的分隔线（← → 找 LeftRight，↑ ↓ 找 TopBottom）；
@@ -96,14 +96,14 @@
 - 渲染器已经能在一帧里画多个 pane（`Frame::pane(view, snap, rect)`），图集共用。
 - 【实测】5K 下 4 个 pane 同时整屏刷新，代价和 1 个 pane 相同。
 
-要改的三处（kelp-render）：
+要改的三处（sotty-render）：
 
 1. **`PaneView::set_focused(bool)`**：
    - 实际是否有焦点 = 窗口有焦点（`Renderer::set_focused`）且 pane 有焦点；
    - 没有焦点的 pane 画空心框，不闪。
 2. **背景和清屏色不同的 pane，先用自己的默认背景色填满 `rect`**：
    - padding 和"宽度除不尽格宽"的边缘因此跟着 pane 走；
-   - 清屏色：一个 pane 时用它的背景，多个 pane 时用主题的 `terminal.bg`（见 `kelp-render.md`）。所以只有程序用 OSC 11 改过背景的 pane 要填，背景是主题背景的 pane 不填，单 pane 的常见情况也不为此分配。
+   - 清屏色：一个 pane 时用它的背景，多个 pane 时用主题的 `terminal.bg`（见 `sotty-render.md`）。所以只有程序用 OSC 11 改过背景的 pane 要填，背景是主题背景的 pane 不填，单 pane 的常见情况也不为此分配。
 3. **`Frame` 的统计改成所有 pane 的合计**：现在只剩最后一个 pane 的。
 
 画在 UI 层、由 appcore 生成 `UiList` 的（新文件，不动 `chrome.rs`）：
@@ -114,7 +114,7 @@
 
 ## 4. appcore 接口
 
-新文件 `crates/kelp-appcore/src/pane_tree.rs`。它是纯数据结构，不持有 PTY、内核和 `PaneView`，可以单独测试。
+新文件 `crates/sotty-appcore/src/pane_tree.rs`。它是纯数据结构，不持有 PTY、内核和 `PaneView`，可以单独测试。
 
 ```rust
 pub struct PaneId(u64);
@@ -220,7 +220,7 @@ pub struct Divider {
 }
 ```
 
-- 实现在 `crates/kelp-appcore/src/pane_tree.rs` 和 `split_chrome.rs`。
+- 实现在 `crates/sotty-appcore/src/pane_tree.rs` 和 `split_chrome.rs`。
 - **chrome 的 `UiList` 生成**（`split_chrome::build`）：
   - 输入：`Layout`、焦点 pane、`unfocused_split_fill`、`unfocused_split_opacity`、主题的 UI 颜色；
   - `unfocused_split_fill` 是一个 `Rgb`，所有失焦 pane 共用。设置是 `"background"` 时由 app 每帧用 `theme.terminal.bg` 解析成颜色再传进来，主题切换后自然跟上；
@@ -240,14 +240,14 @@ pub struct Divider {
   - `TabList` 不用改；
   - pane 树挂在 tab 上：`HashMap<TabId, PaneTree>` 加 `HashMap<PaneId, Pane>`；
   - `PaneId` 全局唯一，以后把 pane 拖到别的 tab 时不用换号。
-  - 【已做，3.1】这两张表在 `crates/kelp-appcore/src/panes.rs` 的 `Panes` 里，Session 只经它取 pane。作用在 tab 上的操作（键盘、粘贴、标题、tab 栏）落在 tab 的焦点 pane 上；PTY 线程的消息（`Wakeup`、`CoreEvents`、`ChildExit`）、进程探测的结果和按着的键（`HeldKeys`）按 `PaneId` 走，tab 层面的事再经 `Panes::tab_of` 找回 tab。确认框（关 tab、粘贴、改名）和 Dock 提醒还按 tab，按 pane 确认关闭在 3.4 做。
+  - 【已做，3.1】这两张表在 `crates/sotty-appcore/src/panes.rs` 的 `Panes` 里，Session 只经它取 pane。作用在 tab 上的操作（键盘、粘贴、标题、tab 栏）落在 tab 的焦点 pane 上；PTY 线程的消息（`Wakeup`、`CoreEvents`、`ChildExit`）、进程探测的结果和按着的键（`HeldKeys`）按 `PaneId` 走，tab 层面的事再经 `Panes::tab_of` 找回 tab。确认框（关 tab、粘贴、改名）和 Dock 提醒还按 tab，按 pane 确认关闭在 3.4 做。
   - 【已做，3.2–3.4】按 tab 和按 pane 分别是：
     - 布局：每帧按活动 tab 的树算（`layout_params`：整个网格区域、1 pt 分隔线、最小 10 列 × 3 行加留白，按物理像素取整，和 `grid_size_for` 一致）。网格区域的矩形变了、或者树改了布局（`GridState::invalidate`），下一帧给所有 tab 的每个 pane 按自己的矩形 resize；放大的 tab 只 resize 放大的那个 pane。
     - 关 tab 的确认看 tab 里所有的 pane，有一个在跑就问；退出的确认数的是有 pane 在跑的 tab 个数，文案说的是 tab。
     - ⌘W 关 pane：tab 里还有别的 pane 时，pane 在跑就问 "Close pane?"（`Pending::ClosePane`）；只剩一个 pane 时走关 tab 的确认。pane 关掉时撤掉针对它的确认（`Sheets::pane_closed`）。
     - 粘贴的确认记住发起时的 pane（`Pending::Paste` 带 `pane`），确认期间焦点换到别的 pane 也粘到原来那个；切走 tab 照旧作废。
     - 改名作用于 tab：tab 里每个 pane 都设上这个名字，分屏出来的新 pane 也跟着设，所以焦点换到哪个 pane 都显示它。
-    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > 没看过的 Done > Error > Working > 看过的 Done，`TabStatus::summary`，kelp-f6 定：Error 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它）；所有 pane 都退出了才算退出；bypass 只看显示出来的那个状态所属的 pane：那个 pane 在绕过权限确认，状态图标的 tooltip 才加一行 bypass，免得 "Waiting for permission" 后面跟着别的 pane 的 "Permissions bypassed"（kelp-f6 2026-10-22 定；没有状态图标时看不出来）。
+    - tab 栏：标题用焦点 pane 的；状态图标取所有 pane 里最要紧的（Blocked > 没看过的 Done > Error > Working > 看过的 Done，`TabStatus::summary`，sotty-f6 定：Error 看过了也不会消失，没看过的 Done 才是新消息，否则一个旧的 Error 会一直盖住它）；所有 pane 都退出了才算退出；bypass 只看显示出来的那个状态所属的 pane：那个 pane 在绕过权限确认，状态图标的 tooltip 才加一行 bypass，免得 "Waiting for permission" 后面跟着别的 pane 的 "Permissions bypassed"（sotty-f6 2026-10-22 定；没有状态图标时看不出来）。
     - Dock：角标按 tab 数、按 pane 判断：tab 里有一个用户看不到的 pane 是 Blocked 或没看过的 Done 就算这个 tab，不看汇总出来的那一个状态（`attention::badge_count`）。"跳一下"按 pane 记（`Attention<PaneId>`），同一个 tab 里另一个 pane 新变成 Blocked 也算新的一次。
     - "用户看得到"在角标、跳一下和已读里是同一个定义（`session::shown`）：窗口有焦点、活动 tab 里画出来的 pane，放大时只有放大的那个，藏起来的算没在看。布局变了（还原放大、关 pane）也会把新露出来的 pane 的 Done 算已读，不只是切焦点的时候。
     - 子进程退出的 pane 里按普通键只关这个 pane（`closes_exited_pane`），兄弟 pane 照常跑；最后一个 pane 时连 tab 一起关。
@@ -275,9 +275,9 @@ pub struct Divider {
 
 | 阶段 | 内容 | 谁 | 前提 |
 |---|---|---|---|
-| 1 | 渲染端三处改动；golden 加一张 2x2 分屏图（焦点、空心光标、两种背景色、变暗） | kelp-b1 | 无 |
-| 2 | `pane_tree.rs` 和测试；分屏 chrome 的 `UiList` 生成和测试 | kelp-b1 | 无 |
-| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity` 和 `window.unfocused_split_fill` 的解析，按 pane 确认关闭，tab 标题和状态汇总 | kelp-99 | Session 拆分的第 7 步和粘贴的接线做完 |
+| 1 | 渲染端三处改动；golden 加一张 2x2 分屏图（焦点、空心光标、两种背景色、变暗） | sotty-b1 | 无 |
+| 2 | `pane_tree.rs` 和测试；分屏 chrome 的 `UiList` 生成和测试 | sotty-b1 | 无 |
+| 3 | app：pane 改成按 `PaneId` 存，画帧的循环，键盘、鼠标、IME 和焦点的路由，拖分隔线，命令表加分屏的命令，设置项 `window.unfocused_split_opacity` 和 `window.unfocused_split_fill` 的解析，按 pane 确认关闭，tab 标题和状态汇总 | sotty-99 | Session 拆分的第 7 步和粘贴的接线做完 |
 | 4 | Swift 外壳：一个 view、一个 surface 画所有 pane，不用改 | — | — |
 
 - 【推断】工作量：阶段 1 约 1 天，阶段 2 约 3 天，阶段 3 约 3–4 天。
@@ -291,7 +291,7 @@ pub struct Divider {
   - `pane_tree` 的单元测试：分、关、焦点、放大、等分、最小尺寸、取整；
   - chrome 生成的测试；
   - 渲染的 golden 2x2 分屏图。
-- **用户手动**（窗口相关，不能自动做）。先 `cargo run -p kelp-app --release`；每一步写了预期，和预期不同就记下步骤号：
+- **用户手动**（窗口相关，不能自动做）。先 `cargo run -p sotty-app --release`；每一步写了预期，和预期不同就记下步骤号：
   1. **分屏**：⌘D 往右分，⇧⌘D 往下分。Shell 菜单里 Split Left、Split Up 各点一次。新 pane 拿到焦点，工作目录和原来那个一样（`pwd`）。
   2. **放不下**：把窗口缩到很小，再按 ⌘D，什么都不发生，也不响铃。
   3. **变暗**：失焦的 pane 变暗，光标是空心框，焦点 pane 的光标在闪。浅色主题下也是变暗。

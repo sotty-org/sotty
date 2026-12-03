@@ -4,8 +4,8 @@
     scripts/split-session/check_split.py prod  <拆分前的提交>
     scripts/split-session/check_split.py tests <测试拆分前的提交>
 
-prod 拿 <提交>:crates/kelp-appcore/src/session.rs 和表 prod.txt，核对 crates/kelp-appcore/src/session/；
-tests 拿 <提交>:crates/kelp-appcore/src/session/tests.rs 和表 tests.txt，核对 .../session/tests/。
+prod 拿 <提交>:crates/sotty-appcore/src/session.rs 和表 prod.txt，核对 crates/sotty-appcore/src/session/；
+tests 拿 <提交>:crates/sotty-appcore/src/session/tests.rs 和表 tests.txt，核对 .../session/tests/。
 
 两层：
 1. 用 split.py 和表重新生成，rustfmt（格式化到不再变化）以后必须和工作区里的文件逐字节相同；
@@ -28,7 +28,7 @@ sys.path.insert(0, HERE)
 sys.dont_write_bytecode = True  # 不在 scripts/ 里留 __pycache__
 import split  # noqa: E402
 
-SESSION = "crates/kelp-appcore/src/session"
+SESSION = "crates/sotty-appcore/src/session"
 DRAWN = split.DRAWN
 PUB = split.PUB
 
@@ -120,7 +120,7 @@ def check_lines(orig, gen, tests_moved):
 def main():
     mode, base = sys.argv[1], sys.argv[2]
     if mode == "prod":
-        src, target, run = "crates/kelp-appcore/src/session.rs", SESSION, split.run_prod
+        src, target, run = "crates/sotty-appcore/src/session.rs", SESSION, split.run_prod
     else:
         src, target, run = SESSION + "/tests.rs", SESSION + "/tests", split.run_tests
     table = os.path.join(HERE, mode + ".txt")

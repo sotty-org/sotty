@@ -11,15 +11,15 @@
 - 初次脚本 **VERDICT FAIL**：仅 `items_after_test_module`，新增 helper 放在 pane 测试模块之后。
 - `47e4e50d` 只移动该 helper，无行为变化。最终合并树 `f19c8a4771b976b988dfc2421a8a0289c635d27d` 补跑 fmt 与完整 clippy，均通过；未重复整套测试。原始 FAIL 保留，不改写为原脚本全绿。
 
-证据：[结构化检查结果](remote-session-validation/result.json)、[原始脚本摘要](remote-session-validation/checks.log)、[最终补检](remote-session-validation/supplement.log)。完整原始日志与复查报告归档的 SHA256 为 `541ee4a4d36258de60eb3d7c8948194b7c29170cd49ee06c2f4b5270b81494ef`；本地归档在 `/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-remote-session-review-_fz0vkei/evidence.tar.gz`。
+证据：[结构化检查结果](remote-session-validation/result.json)、[原始脚本摘要](remote-session-validation/checks.log)、[最终补检](remote-session-validation/supplement.log)。完整原始日志与复查报告归档的 SHA256 为 `541ee4a4d36258de60eb3d7c8948194b7c29170cd49ee06c2f4b5270b81494ef`；本地归档在 `/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-remote-session-review-_fz0vkei/evidence.tar.gz`。
 
-本地模拟手机使用真实 Session、kelp-vt、PTY，覆盖现有 shell 接管、本地输入阻断、桌面尺寸恢复、连续操作和去重、失效连接/租约、最后视图释放、不影响桌面 damage、同步事务、焦点与按键隔离、续租竞态。离屏测试覆盖分 pane 提示和明确点击收回，以及旧 IME/按键/异步粘贴清理。PTY 层另用确定性写入模拟覆盖部分写入、取消、预算、顺序、到期和本地升级交接，并以真实子进程查询验证 resize 后输入。
+本地模拟手机使用真实 Session、sotty-vt、PTY，覆盖现有 shell 接管、本地输入阻断、桌面尺寸恢复、连续操作和去重、失效连接/租约、最后视图释放、不影响桌面 damage、同步事务、焦点与按键隔离、续租竞态。离屏测试覆盖分 pane 提示和明确点击收回，以及旧 IME/按键/异步粘贴清理。PTY 层另用确定性写入模拟覆盖部分写入、取消、预算、顺序、到期和本地升级交接，并以真实子进程查询验证 resize 后输入。
 
 静态复查发现并修复了本地输入容量/升级交接回归、替换权限对象导致可绕过额度、满队列撤销后缺少唤醒、每轮扫描整个输入队列、以及过期续租伪报成功。复查结束没有未解决阻断项。
 
 ## 本地输入开销：三轮
 
-使用同一个 [测量程序](../../crates/kelp-appcore/examples/control_input_bench.rs)，比较基线 `2ef8610b` 与 `17d2aea2`。后续 `47e4e50d` 只移动函数位置，未改变实现。release 构建切换源码时刷新时间戳，再复制为不同二进制；SHA256、环境和逐轮结果见 [原始测量](remote-session-validation/measurements.json)。
+使用同一个 [测量程序](../../crates/sotty-appcore/examples/control_input_bench.rs)，比较基线 `2ef8610b` 与 `17d2aea2`。后续 `47e4e50d` 只移动函数位置，未改变实现。release 构建切换源码时刷新时间戳，再复制为不同二进制；SHA256、环境和逐轮结果见 [原始测量](remote-session-validation/measurements.json)。
 
 环境：Apple M5、macOS 27.0.1、rustc 1.98.1。测量持有两个共享槽，每次前后 loadavg1 均为 7.772，低于仓库要求的 8。每个进程预热 1000 次，再连续提交 10000 次单字符本地 IME 文本；子进程 raw 模式读取输入并丢弃输出。三轮交替先后顺序。
 

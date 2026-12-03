@@ -314,7 +314,7 @@ fn old(o: &Opts) -> io::Result<()> {
             }
         }
         if o.flag("login") {
-            // 和 Kelp 开 tab 一样经 login：login 是 PTY 上的会话首进程，写端是它的孙子。
+            // 和 Sotty 开 tab 一样经 login：login 是 PTY 上的会话首进程，写端是它的孙子。
             let user = std::env::var("USER").map_err(io::Error::other)?;
             let quoted: Vec<String> = w.iter().map(|a| format!("'{a}'")).collect();
             w = vec![

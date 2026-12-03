@@ -1,32 +1,32 @@
-# Kelp 要不要带自己的 terminfo
+# Sotty 要不要带自己的 terminfo
 
-kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
+sotty-99，2026-10-22。sotty-f6 提的问题。只做了调查，没改代码。
 
 ## 结论
 
-【推荐】默认的 TERM 继续用 `xterm-256color`，现在不带自己的 terminfo。以后真有程序因为读不到 Kelp 支持的能力而少了功能，再做一个 `xterm-kelp` 条目，作为可选项（加一个 `term` 配置），不当默认值。
+【推荐】默认的 TERM 继续用 `xterm-256color`，现在不带自己的 terminfo。以后真有程序因为读不到 Sotty 支持的能力而少了功能，再做一个 `xterm-sotty` 条目，作为可选项（加一个 `term` 配置），不当默认值。
 
 理由：
 
 - 换成自己的 TERM，ssh 到没有这个条目的机器就会出错。要补救，就得包一层 ssh（装 terminfo，或者把 TERM 降回去）、处理 sudo 清环境变量，还要维护这些包装。Ghostty 和 kitty 都在做这件事（§4），工作量不小。
 - `xterm-256color` 缺的那些能力，主流程序大多不只靠 terminfo 判断：`COLORTERM`、发查询序列（DA、XTVERSION、`CSI ? u`、DECRQM），或者干脆按 xterm 的写法直接发（§3）。【推断】改用自己的条目，大部分人看不出差别。
-- kelp-vt 已经实现了 XTGETTCAP（§2.3，2026-10-22 补）：程序可以在运行时跨 ssh 问到 Kelp 支持的扩展能力（`Tc`/`RGB`、`Smulx`、`Setulc`、`Sync` 等），不需要远端装条目。
+- sotty-vt 已经实现了 XTGETTCAP（§2.3，2026-10-22 补）：程序可以在运行时跨 ssh 问到 Sotty 支持的扩展能力（`Tc`/`RGB`、`Smulx`、`Setulc`、`Sync` 等），不需要远端装条目。
 
 ## 1. 现在报的是什么
 
 【事实】
-- `crates/kelp-appcore/src/pane.rs` 的 `child_env` 设了四个变量：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=Kelp`、`TERM_PROGRAM_VERSION`。pane.rs 的测试断言了 `TERM` 的值。
-- kelp-term 的 pty 去掉了上游 alacritty_terminal 里设 `TERM=alacritty` 的 `setup_env`。
+- `crates/sotty-appcore/src/pane.rs` 的 `child_env` 设了四个变量：`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=Sotty`、`TERM_PROGRAM_VERSION`。pane.rs 的测试断言了 `TERM` 的值。
+- sotty-term 的 pty 去掉了上游 alacritty_terminal 里设 `TERM=alacritty` 的 `setup_env`。
 - 本机 macOS 27.0.1 自带的 ncurses 是 6.0.20150808。`infocmp` 读的是 `/usr/share/terminfo/78/xterm-256color`。
 - 本机 `/etc/ssh/ssh_config.d/100-macos.conf` 只有 `SendEnv LANG LC_*`。所以 ssh 默认不转发 `COLORTERM`、`TERM_PROGRAM`，只有 `TERM` 会跟过去（ssh 协议本身就会传 TERM）。
 
-## 2. xterm-256color 里没有、但 kelp-vt 支持的能力
+## 2. xterm-256color 里没有、但 sotty-vt 支持的能力
 
 ### 2.1 对照表
 
-能力名用 ncurses 和 tmux 的扩展名。"macOS 的 xterm-256color" 一列来自 `infocmp -x xterm-256color` 的输出【实测】。"kelp-vt" 一列来自读代码（`crates/kelp-vt/src/terminal/dispatch.rs`、`modes.rs`、`osc.rs`）【事实】。"xterm-ghostty" 一列来自 Ghostty 的 `src/terminfo/ghostty.zig`（MIT，提交 765ea37a）【事实】。
+能力名用 ncurses 和 tmux 的扩展名。"macOS 的 xterm-256color" 一列来自 `infocmp -x xterm-256color` 的输出【实测】。"sotty-vt" 一列来自读代码（`crates/sotty-vt/src/terminal/dispatch.rs`、`modes.rs`、`osc.rs`）【事实】。"xterm-ghostty" 一列来自 Ghostty 的 `src/terminfo/ghostty.zig`（MIT，提交 765ea37a）【事实】。
 
-| 能力 | 用途 | macOS 的 xterm-256color | kelp-vt | xterm-ghostty |
+| 能力 | 用途 | macOS 的 xterm-256color | sotty-vt | xterm-ghostty |
 |---|---|---|---|---|
 | `Tc` / `RGB`、`setrgbf`/`setrgbb` | 24 位色 | 无 | 支持（`38;2;r;g;b` 和冒号写法都认） | 有 `Tc` 和冒号写法的 `setrgbf/b` |
 | `Smulx` | 下划线样式 `4:n`（双线、波浪、点、虚线） | 无 | 支持 `4:0`–`4:5` | 有 |
@@ -51,44 +51,44 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 
 ### 2.2 一处不一致：退格键
 
-【事实】macOS 的 xterm-256color 里是 `kbs=^H`，可 kelp-vt 按退格发的是 0x7f（`keys.rs`，不带 Ctrl 时）。Ghostty 的条目写的是 `kbs=^?`，和它实际发的一致。
+【事实】macOS 的 xterm-256color 里是 `kbs=^H`，可 sotty-vt 按退格发的是 0x7f（`keys.rs`，不带 Ctrl 时）。Ghostty 的条目写的是 `kbs=^?`，和它实际发的一致。
 
 【推断】这个不一致所有在 macOS 上用 xterm-256color 的终端都有，平时看不出来：shell 和大多数程序按 termios 的 `erase`（`stty` 默认是 `^?`）处理退格，不读 `kbs`。只有按 terminfo 解析按键的程序可能把 0x7f 认错。【未验证】没找到具体出问题的程序。Linux 发行版的 xterm-256color 是不是 `^?`，这次没查。
 
 ### 2.3 XTGETTCAP
 
-2026-10-22 补（kelp-7e，原来这一节写的是"kelp-vt 没有 DCS"）。
+2026-10-22 补（sotty-7e，原来这一节写的是"sotty-vt 没有 DCS"）。
 
-【事实】kelp-vt 实现了 XTGETTCAP（`DCS + q 名字 ST`）和 DECRQSS（`DCS $ q`）。能力表在 `crates/kelp-vt/src/terminal/tcap.rs`，值是手写的，没有拷贝 terminfo 数据库。
+【事实】sotty-vt 实现了 XTGETTCAP（`DCS + q 名字 ST`）和 DECRQSS（`DCS $ q`）。能力表在 `crates/sotty-vt/src/terminal/tcap.rs`，值是手写的，没有拷贝 terminfo 数据库。
 - 每个认识的名字单独回一条 `DCS 1 + r 名字 = 值 ST`，名字和值都是十六进制；布尔能力不带 `= 值`。不认识的名字不回，和 libghostty 一样。
 - 回答的名字：
   - xterm-256color 里也有的，值和它一样：`TN`（`xterm-256color`，和 TERM 一致）、`Co` / `colors`（256）、`Ms`、`indn`、`hpa`。
-  - xterm-256color 里没有的，按 kelp-vt 的实际行为写：`RGB`、`Tc`（布尔）、`setrgbf` / `setrgbb`（`38:2::r:g:b` 写法）、`Smulx`、`Setulc`、`Sync`、`Enmg` / `Dsmg` / `Clmg` / `Cmg`。
+  - xterm-256color 里没有的，按 sotty-vt 的实际行为写：`RGB`、`Tc`（布尔）、`setrgbf` / `setrgbb`（`38:2::r:g:b` 写法）、`Smulx`、`Setulc`、`Sync`、`Enmg` / `Dsmg` / `Clmg` / `Cmg`。
 - 故意不回答的：
-  - `Ss` / `Se`：xterm-256color 里 `Se` 是 `CSI 2 SP q`，而 kelp-vt 的 `CSI 0 SP q` 是回到默认形状，两边对不上。
-  - `kbs`：见 §2.2。terminfo 写的是 `^H`，kelp-vt 实际发 `^?`，回哪个都会和另一边矛盾。
+  - `Ss` / `Se`：xterm-256color 里 `Se` 是 `CSI 2 SP q`，而 sotty-vt 的 `CSI 0 SP q` 是回到默认形状，两边对不上。
+  - `kbs`：见 §2.2。terminfo 写的是 `^H`，sotty-vt 实际发 `^?`，回哪个都会和另一边矛盾。
 
 【未复核】哪些程序会发 XTGETTCAP、查什么。这一段是子 agent 读各项目源码得出的，我没有逐个核对：
 - Neovim 只在 `COLORTERM` 为空时，一次查 `Tc;RGB;setrgbf;setrgbb`；DA1 里没有 52 时查 `Ms`。没收到回答会等 1 s 超时。
 - notcurses 查 `TN;RGB;hpa`，fish 查 `indn`。
-- Vim 只在 DA2 的版本号 ≥141 时才发。kelp-vt 回的是 10，所以 Vim 不会发，它要查的按键名（`kbs` 等）也就不会被问到。
+- Vim 只在 DA2 的版本号 ≥141 时才发。sotty-vt 回的是 10，所以 Vim 不会发，它要查的按键名（`kbs` 等）也就不会被问到。
 - 没找到查 `Smulx`、`Setulc`、`Sync` 的程序。回答这几个是为了跨 ssh 时有用（§5）。
 - tmux、Kakoune、Helix、crossterm 不发 XTGETTCAP。
 
 ## 3. 程序不读 terminfo 也能知道的东西
 
-【事实】Kelp 现在已经提供的检测途径：
+【事实】Sotty 现在已经提供的检测途径：
 - `COLORTERM=truecolor`：判断 24 位色的事实标准，本机 ssh 默认不转发（§1）。
 - DA1/DA2、XTVERSION：回复见 §2.1。
 - kitty 键盘协议用 `CSI ? u` 查询。
 - DECRQM（`CSI ? n $ p`）查询任意模式，2026 同步输出就是这样查的。
-- `TERM_PROGRAM=Kelp`。
+- `TERM_PROGRAM=Sotty`。
 
 【推断】有些现代程序直接查询或者硬编码 xterm 的写法，不靠 terminfo。比如：括号粘贴、焦点事件、SGR 鼠标，很多 TUI 库无条件按 xterm 发；同步输出用 DECRQM 查。所以 §2.1 里那些"无"，大部分不会让功能真的丢掉。真正靠 terminfo 的主要是下划线样式和颜色（`Smulx`、`Setulc`），以及 tmux 的 `Tc`/`RGB`。【未验证】哪些程序只认 terminfo，这次没有逐个测。
 
 ## 4. ssh 到没有这个条目的机器
 
-【实测】本机用一个不存在的 TERM：`TERM=xterm-kelp tput clear` 报 `unknown terminal "xterm-kelp"`，退出码 3；`clear` 报 `'xterm-kelp': unknown terminal type.`。远端缺条目时，情况相同。
+【实测】本机用一个不存在的 TERM：`TERM=xterm-sotty tput clear` 报 `unknown terminal "xterm-sotty"`，退出码 3；`clear` 报 `'xterm-sotty': unknown terminal type.`。远端缺条目时，情况相同。
 
 各家的做法：
 
@@ -113,24 +113,24 @@ kelp-99，2026-10-22。kelp-f6 提的问题。只做了调查，没改代码。
 
 【推断】WezTerm 的做法和本文推荐的一样：默认保证兼容，自定义条目作为可选项。Ghostty 和 kitty 默认用自己的 TERM，所以都要在 ssh 和 sudo 上补很多东西。
 
-## 5. 以后要做 xterm-kelp 时
+## 5. 以后要做 xterm-sotty 时
 
 【待做】只有决定做的时候才需要。
 
 - 条目的写法可以参考 Ghostty 的 `ghostty.zig`。它是 MIT 许可，移植要按 AGENTS.md 的许可规则处理，并登记进 `scripts/third-party-licenses.sh`。
-- 只写 kelp-vt 真正支持的能力：
+- 只写 sotty-vt 真正支持的能力：
   - `kbs=^?`；
-  - `Se` 按 kelp-vt 的语义写：`CSI 0 SP q` 回到用户配置的形状。
-- 名字照 Ghostty 的做法用 `xterm-kelp` 作主名、`kelp` 作别名。【未验证】tcell 要求主名等于 TERM 的问题现在还在不在。
+  - `Se` 按 sotty-vt 的语义写：`CSI 0 SP q` 回到用户配置的形状。
+- 名字照 Ghostty 的做法用 `xterm-sotty` 作主名、`sotty` 作别名。【未验证】tcell 要求主名等于 TERM 的问题现在还在不在。
 - 编译好的条目放进 app 包的 Resources，用 `TERMINFO` 指过去。这样不写用户的 `~/.terminfo`。
 - 要先有的东西：
   - 一个 `term` 配置项（默认 `xterm-256color`）；
   - 写 ssh 的说明：手动 `infocmp -x | ssh tic -x -`，或者 `SetEnv TERM=xterm-256color`；
-  - 自动包装 ssh（像 Ghostty 的 `+ssh`）以后另议，涉及 shell integration 和 kelp-cli。
-- XTGETTCAP 已经实现（§2.3）。程序跨 ssh 也能问到 Kelp 的能力，不受远端 terminfo 的影响。【推断】长远看，这比带条目更能解决 ssh 的问题。要做 `xterm-kelp` 时，`TN` 的值和能力表要跟着改。
+  - 自动包装 ssh（像 Ghostty 的 `+ssh`）以后另议，涉及 shell integration 和 sotty-cli。
+- XTGETTCAP 已经实现（§2.3）。程序跨 ssh 也能问到 Sotty 的能力，不受远端 terminfo 的影响。【推断】长远看，这比带条目更能解决 ssh 的问题。要做 `xterm-sotty` 时，`TN` 的值和能力表要跟着改。
 
 ## 6. 没做的
 
 - 没有在 Linux 远端实测 ssh 的表现（本机没有可用的远端）。
-- 没有逐个测 Neovim、tmux、helix 在 xterm-256color 下用 Kelp 时缺哪些功能。
+- 没有逐个测 Neovim、tmux、helix 在 xterm-256color 下用 Sotty 时缺哪些功能。
 - 没有查 Terminal.app 和 iTerm2 的默认 TERM。

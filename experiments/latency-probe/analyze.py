@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """把 probe 的切换（T0）和 capture 的帧（T1，WindowServer 显示的时刻）配对，算输出延迟。
 
-    analyze.py probe.tsv capture.tsv [--label kelp-idle]
+    analyze.py probe.tsv capture.tsv [--label sotty-idle]
 
 - 亮暗的阈值由开头的校准切换定：每次校准切换到下一次之间最后一帧的亮度，按状态分两组，取两组
   中位数的中点。两组差不到 30 时报错（多半是 capture 抓的地方不在格子上）。

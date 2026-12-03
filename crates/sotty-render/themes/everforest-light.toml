@@ -1,0 +1,20 @@
+# Everforest Light。取自 https://github.com/sainnhe/everforest（提交 85a86eb62409e3ec88713bff3d1b9d7374e112e4）的 autoload/everforest.vim（调色板）和 colors/everforest.vim（终端色映射）。
+# Copyright (c) 2019 sainnhe，MIT 许可，全文见同目录的 LICENSE-everforest。
+#
+# Sotty: 只取终端颜色（前景、背景、光标、选区、16 色），转成 Sotty 的主题格式；[ui] 由 Sotty
+# 从终端颜色推导。主题名沿用上游项目的名字，只用来描述配色的来源。
+# Sotty: 颜色按 colors/everforest.vim 里 g:terminal_color_0–15 的映射展开（light 背景、默认的 medium）；
+#      上游 8–15 号和 0–7 号相同。前景、背景取 Normal，选区取 Visual 的背景。光标不写，用 Sotty 的推导。
+
+[meta]
+name = "Everforest Light"
+appearance = "light"
+
+[terminal]
+foreground = "#5c6a72"
+background = "#fdf6e3"
+selection_background = "#eaedc8"
+palette = ["#5c6a72", "#f85552", "#8da101", "#dfa000", "#3a94c5", "#df69ba", "#35a77c", "#e6e2cc",
+           "#5c6a72", "#f85552", "#8da101", "#dfa000", "#3a94c5", "#df69ba", "#35a77c", "#e6e2cc"]
+# Sotty: 认出来的网址和路径的颜色，上游没有。4 号色调暗，对背景 4.51:1（4 号色不到 4.5:1）。
+link_foreground = "#2f78a0"

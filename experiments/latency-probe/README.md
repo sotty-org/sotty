@@ -1,6 +1,6 @@
 # latency-probe：输出那一半的延迟（G11 A）
 
-量"PTY 里写出一个字"到"WindowServer 把它显示出来"要多久，Kelp 和 Ghostty 用同一个方法。按键进 Kelp 的那一半（G11 B）在 Swift 测试里量：`RuntimeTests.testKeyLatencyFromSendEventToTheTerminal`，量法见 `macos/KelpShellTests/KeyLatency.swift`。
+量"PTY 里写出一个字"到"WindowServer 把它显示出来"要多久，Sotty 和 Ghostty 用同一个方法。按键进 Sotty 的那一半（G11 B）在 Swift 测试里量：`RuntimeTests.testKeyLatencyFromSendEventToTheTerminal`，量法见 `macos/SottyShellTests/KeyLatency.swift`。
 
 - `probe`：在被测终端里跑。先清屏，再隔 50–150 ms（随机）把屏幕正中 7×9 格在 █ 和空格之间切换一次。每次切换前一刻记下 `mach_absolute_time`（T0）。`--scene scroll` 时，上面四分之一是滚动区域（DECSTBM），切换的间隙里每 5 ms 往里输出一行。
 - `LatencyCapture.app`：用 ScreenCaptureKit 只抓被测终端的一个窗口，而且只抓窗口正中 4×4 点（`sourceRect`）。网格不在窗口正中时，用 `--dx`、`--dy` 把这一块挪到格子上（点，正数向右、向下）。每来一帧新画面，记下 `SCStreamFrameInfoDisplayTime`（SDK 的 SCStream.h："when the frame was displayed by the window server"，单位是 mach_absolute_time 的 tick）和中心像素的亮度。
@@ -12,7 +12,7 @@
   - `max`、`min` 只算看到的，不含 missed。
 - `selfcheck.py out/probe`：不开窗口的自检。analyze 用造出来的数据；probe 在一个 PTY 里跑两种场景。
 
-【待验证】DisplayTime 是 WindowServer 合成这一帧的时刻，还是真正扫描输出的时刻，头文件没写。所以这里量出的是"到 WindowServer 显示"为止，不含显示器本身的延迟。Kelp 和 Ghostty 用的是同一个口径。
+【待验证】DisplayTime 是 WindowServer 合成这一帧的时刻，还是真正扫描输出的时刻，头文件没写。所以这里量出的是"到 WindowServer 显示"为止，不含显示器本身的延迟。Sotty 和 Ghostty 用的是同一个口径。
 
 ## 隐私
 
@@ -28,12 +28,12 @@ experiments/latency-probe/build.sh <输出目录>   # 默认 experiments/latency
 python3 -I experiments/latency-probe/selfcheck.py <输出目录>/probe
 ```
 
-`LatencyCapture.app` 有自己的 bundle id（`dev.kelp.latency-capture`），ad-hoc 签名。每次重新构建都会重新签名，系统可能要求重新授权。
+`LatencyCapture.app` 有自己的 bundle id（`dev.sotty.latency-capture`），ad-hoc 签名。每次重新构建都会重新签名，系统可能要求重新授权。
 
 ## 录屏权限
 
 - 第一次运行 `LatencyCapture.app` 时，系统会请它要"录屏与系统录音"的权限。只给它，不给终端。
-- 测完撤销授权：到"系统设置 › 隐私与安全性 › 录屏与系统录音"里，把 LatencyCapture 删掉（选中后点"−"）；或者运行 `tccutil reset ScreenCapture dev.kelp.latency-capture`。
+- 测完撤销授权：到"系统设置 › 隐私与安全性 › 录屏与系统录音"里，把 LatencyCapture 删掉（选中后点"−"）；或者运行 `tccutil reset ScreenCapture dev.sotty.latency-capture`。
 - 【待验证】要用 `open` 启动，权限才算在 LatencyCapture.app 自己头上：由 LaunchServices 启动的 app 是它自己的"负责进程"（responsible process）；直接从终端执行里面的二进制，TCC 会把权限算到终端头上。第一次测量时看授权弹窗上写的是谁，把结果写回这里。
 
 ## 一次测量（窗口要显示，由 orchestrator 和用户一起安排）
@@ -41,7 +41,7 @@ python3 -I experiments/latency-probe/selfcheck.py <输出目录>/probe
 两个终端的设置对齐成一样：字体 Menlo 13、背景不透明、网格一样大。其余都用默认设置。
 
 1. 准备测试目录 `T`（例如 `/tmp/latency-$(date +%s)`），在里面放好配置：
-   - `T/kelp-config/kelp/config.toml`：
+   - `T/sotty-config/sotty/config.toml`：
      ```toml
      [font]
      family = "Menlo"
@@ -57,13 +57,13 @@ python3 -I experiments/latency-probe/selfcheck.py <输出目录>/probe
      font-size = 13
      background-opacity = 1
      window-save-state = never
-     window-width = <Kelp 的列数>
-     window-height = <Kelp 的行数>
+     window-width = <Sotty 的列数>
+     window-height = <Sotty 的行数>
      ```
-     列数和行数从 Kelp 那次 probe 日志的第一行（`rows=… cols=…`）抄过来。
-2. Kelp：要测的是被测版本构建出来的 app（`scripts/macos-dev.sh release` 的产物），不是平时在用的那个。
+     列数和行数从 Sotty 那次 probe 日志的第一行（`rows=… cols=…`）抄过来。
+2. Sotty：要测的是被测版本构建出来的 app（`scripts/macos-dev.sh release` 的产物），不是平时在用的那个。
    ```sh
-   open -n --env XDG_CONFIG_HOME=$T/kelp-config --env XDG_STATE_HOME=$T/kelp-state <Kelp.app>
+   open -n --env XDG_CONFIG_HOME=$T/sotty-config --env XDG_STATE_HOME=$T/sotty-state <Sotty.app>
    ```
 3. Ghostty：不读用户的配置，只读 `T/ghostty.conf`。
    - 先记下 `~/Library/Saved Application State/com.mitchellh.ghostty.savedState` 的修改时间和大小（只看这两样，不读内容）。
@@ -79,9 +79,9 @@ python3 -I experiments/latency-probe/selfcheck.py <输出目录>/probe
    open -n <输出目录>/LatencyCapture.app --args --pid <终端的 PID> --out $T/<名字>-capture.tsv --seconds 120
    ```
    - 抓的位置不在格子上时，analyze 的校准会报 "too close"（亮暗两组的亮度差不到 30）。这时加 `--dx`、`--dy` 重测。
-   - 格子是 7 行 × 9 列，Menlo 13 大约 70 × 110 点，所以横向偏出约 35 点、纵向偏出约 55 点以内都还在格子上。顶部的 tab 栏和标题栏只让网格往下挪半个栏高，在这个范围里，Kelp 和 Ghostty 都不用设 `--dy`。【待验证】这几个数是按字号估的，第一次测量时看 analyze 校准出来的亮暗是否分得开。
-   终端的 PID：`pgrep -n Kelp` 或 `pgrep -n ghostty`，只用来读，不拿它去结束别的进程。
+   - 格子是 7 行 × 9 列，Menlo 13 大约 70 × 110 点，所以横向偏出约 35 点、纵向偏出约 55 点以内都还在格子上。顶部的 tab 栏和标题栏只让网格往下挪半个栏高，在这个范围里，Sotty 和 Ghostty 都不用设 `--dy`。【待验证】这几个数是按字号估的，第一次测量时看 analyze 校准出来的亮暗是否分得开。
+   终端的 PID：`pgrep -n Sotty` 或 `pgrep -n ghostty`，只用来读，不拿它去结束别的进程。
 6. 每种情况各测一次：窗口是 key window 的，和不是 key window 的（点一下别的窗口）。
 7. 分析：`python3 -I analyze.py $T/<名字>-probe.tsv $T/<名字>-capture.tsv --label <名字>`。退出码 3（`valid` 为 false）的那一组作废，要重测，不要拿它的分位数。同一个终端换个时间重测还是判无效，这本身就是一个结果（这个终端常常有切换没画出来，或者慢到超过切换间隔），要记下来报告，不能只当工具不稳定一直重测。
 
-测量时两个锁槽都要拿（`KELP_LOCK_ALL`），外部负载低于 8 核才开始。每组都要有对照，并且看第二个时间段，不要只看第一个。
+测量时两个锁槽都要拿（`SOTTY_LOCK_ALL`），外部负载低于 8 核才开始。每组都要有对照，并且看第二个时间段，不要只看第一个。

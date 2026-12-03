@@ -126,9 +126,9 @@ d_tui 只积累了 1765 行历史，所以三者差距小。
 
 1. **纯文本、宽字符、TUI 重绘：libghostty-vt 明显领先。** ASCII 达到约 1 GB/s（字节限制配置下约 1.4 GB/s），这和 Ghostty 为可打印字符走 SIMD 快路径（simdutf 做 UTF-8 解码）、cell 只有 8–10 字节、按页（page）管理内存的设计吻合。CJK/emoji 负载每个字符都要查宽度、处理 grapheme，所以差距缩小到 1.8–2 倍。
 2. **SGR 密集：alacritty 略快，三者都在 180–250 MB/s 的区间。** b（大量不同 truecolor）和 f（只有 16 色）上 ghostty 都是 180–190 MB/s，说明瓶颈在 **CSI/SGR 解析和应用本身**，而不在"样式去重表"的存储（f 的样式种类极少，速度也没变快）。这两个负载大约每 13–15 字节就有一个 ESC，相当于 ghostty 每秒处理约 1300–1400 万个 SGR，alacritty 约 1600–1800 万个。
-3. **滚动：吞吐取决于 libghostty-vt 的 scrollback 限制方式。** 在 spec 配置（按行数限制）下，ghostty 只有 96 MB/s，是所有组合里除 vt100 外最慢的。换成按字节限制，并且保留的行数更多（约 11.2k 行），反而达到 240 MB/s；这时 ASCII 也从 1018 升到 1399 MB/s。可见**按行数修剪页面的路径代价较高**，这是 API 使用上的一个坑：Kelp 如果接 libghostty，应该用字节上限来控制 scrollback（Ghostty 应用本身在这个 commit 上的默认值是 `scrollback-limit-bytes = 50 MB`，`scrollback-limit-lines` 不限）。另外，libghostty-vt 的**默认**字节上限只有 10 KB，几乎等于没有 scrollback，嵌入方必须自己设置。
+3. **滚动：吞吐取决于 libghostty-vt 的 scrollback 限制方式。** 在 spec 配置（按行数限制）下，ghostty 只有 96 MB/s，是所有组合里除 vt100 外最慢的。换成按字节限制，并且保留的行数更多（约 11.2k 行），反而达到 240 MB/s；这时 ASCII 也从 1018 升到 1399 MB/s。可见**按行数修剪页面的路径代价较高**，这是 API 使用上的一个坑：Sotty 如果接 libghostty，应该用字节上限来控制 scrollback（Ghostty 应用本身在这个 commit 上的默认值是 `scrollback-limit-bytes = 50 MB`，`scrollback-limit-lines` 不限）。另外，libghostty-vt 的**默认**字节上限只有 10 KB，几乎等于没有 scrollback，嵌入方必须自己设置。
 4. **vt100 不适合用在生产环境。** 它在一般负载上和 alacritty 差不多，但每次整屏滚动的代价很高，滚动负载只有 28 MB/s（是 alacritty 的 1/6，是 ghostty 字节配置的 1/8.5），内存也最大。
-5. **绝对量级。** 即使最慢的组合（ghostty spec 配置的滚动负载 96 MB/s，vt100 除外），也远高于 Claude Code、Codex 一类 Ink 界面实际产生的字节率，以及一般日志刷屏的速率。所以在"刷屏卡顿"问题上，**VT 解析很可能不是 Kelp 的第一瓶颈**；更可能出问题的是渲染帧调度、PTY 读线程和渲染线程之间的锁竞争、每帧的 damage 计算等。这些本次都没有测。VT 内核吞吐的差异，主要影响 `cat` 超大文件时"多快能追平"，以及占用多少 CPU（也就是功耗）。
+5. **绝对量级。** 即使最慢的组合（ghostty spec 配置的滚动负载 96 MB/s，vt100 除外），也远高于 Claude Code、Codex 一类 Ink 界面实际产生的字节率，以及一般日志刷屏的速率。所以在"刷屏卡顿"问题上，**VT 解析很可能不是 Sotty 的第一瓶颈**；更可能出问题的是渲染帧调度、PTY 读线程和渲染线程之间的锁竞争、每帧的 damage 计算等。这些本次都没有测。VT 内核吞吐的差异，主要影响 `cat` 超大文件时"多快能追平"，以及占用多少 CPU（也就是功耗）。
 6. **内存才是更有区分度的指标。** AI 终端常常有长会话、多 tab、大 scrollback。按实测的每行成本推算，100k 行 × 200 列：alacritty 约 530 MB，libghostty-vt 约 200 MB（libghostty 还提供了 scrollback 压缩接口 `ghostty_terminal_compress`，本次没测）。
 
 ## 5. API 易用性记录
@@ -152,7 +152,7 @@ d_tui 只积累了 1765 行历史，所以三者差距小。
   ```
 
   解决办法：用 curl 下载失败的 URL，再用 `zig fetch <本地文件>` 预填 Zig 的包缓存，一共需要 8 个依赖（translate-c、uucode、arocc、ghostty-themes、highway、pixels、wuffs、zlib）。这个流程已经写进 `build-ghostty.sh`，可以重复运行。之后 `zig build -Demit-lib-vt` 一次成功，同时产出 `.a`（约 11 MB）和 `.dylib`。从开始到拿到库，总共约 10 分钟，远低于 1 小时的预算。
-- Zig 版本要求非常严格：主版本和次版本都必须是 0.16。所以 Kelp 的 CI 必须固定一个 Zig 版本的 tarball。
+- Zig 版本要求非常严格：主版本和次版本都必须是 0.16。所以 Sotty 的 CI 必须固定一个 Zig 版本的 tarball。
 - **macOS 链接坑**：`libghostty-vt.a` 和 `.dylib` 放在同一个目录时，即使 rustc 指定 `static=ghostty-vt`，ld64 仍然会优先链接 `.dylib`，运行时报 `Library not loaded: @rpath/libghostty-vt.dylib`。需要把 `.a` 单独拷到一个目录里（见 `build.rs`）。另外静态库依赖 libc++（simdutf、highway），要额外链接 `-lc++`，但 pkg-config 的 `Libs.private` 里没有写这一项。
 - API 风格：不透明句柄，加上 `ghostty_terminal_set/get(handle, enum, void*)`。每个选项的值类型（`size_t*`、`uint16_t*`、回调指针……）以及"传 NULL 表示什么"都只写在注释里，**没有类型安全**。在 Rust 里要手写 `#[repr(C)]` 结构体（例如 formatter options 是带 `size` 字段的嵌套结构体），稍不注意就会出错。正式接入时应该用 bindgen 生成绑定，再包一层 safe wrapper。
 - 默认值反直觉：scrollback 默认只有 10 KB 字节上限。另外，按行数限制有明显的性能代价（见 4.3）。
@@ -183,8 +183,8 @@ d_tui 只积累了 1765 行历史，所以三者差距小。
 
 1. **吞吐不能决定选型。** 两个候选在所有负载上都远高于实际需要。alacritty 的 SGR 和滚动更均衡（最低约 167 MB/s）；libghostty-vt 的峰值高得多，但必须正确配置 scrollback（用字节上限），配好之后滚动也是最快的（约 240 MB/s）。
 2. **内存效率是 libghostty-vt 的实质优势。** 同样的 scrollback 只占 alacritty 约 40% 的内存，还有压缩接口。这对"AI 终端：长会话、多 agent、多 tab、大 scrollback"很有价值。
-3. **集成成本和风险在 alacritty_terminal 这边更低。** 它是纯 Rust、在 crates.io 上有版本、不需要额外工具链；libghostty-vt 需要在构建链里固定 Zig 0.16、处理代理环境下的依赖下载、维护 unsafe FFI 绑定，C ABI 还没有版本承诺。好在功能面（formatter、render state、键鼠编码、kitty graphics）可以帮 Kelp 省掉不少自研工作。
-4. **建议**：在 Kelp 里先定义一层窄的"VT core"抽象（喂字节 / 读网格快照 / damage / 模式查询）。原型阶段用 alacritty_terminal 起步（风险最低），同时让 libghostty-vt 也能通过这层抽象跑起来，作为平行后端。等 libghostty 发布带版本的 API，或者 Kelp 明确把"大 scrollback 和低内存"作为卖点时，再决定是否切换默认后端。决定之前，建议先补测两项：**真实会话录制的回放**，以及**端到端的渲染与输入延迟**。
+3. **集成成本和风险在 alacritty_terminal 这边更低。** 它是纯 Rust、在 crates.io 上有版本、不需要额外工具链；libghostty-vt 需要在构建链里固定 Zig 0.16、处理代理环境下的依赖下载、维护 unsafe FFI 绑定，C ABI 还没有版本承诺。好在功能面（formatter、render state、键鼠编码、kitty graphics）可以帮 Sotty 省掉不少自研工作。
+4. **建议**：在 Sotty 里先定义一层窄的"VT core"抽象（喂字节 / 读网格快照 / damage / 模式查询）。原型阶段用 alacritty_terminal 起步（风险最低），同时让 libghostty-vt 也能通过这层抽象跑起来，作为平行后端。等 libghostty 发布带版本的 API，或者 Sotty 明确把"大 scrollback 和低内存"作为卖点时，再决定是否切换默认后端。决定之前，建议先补测两项：**真实会话录制的回放**，以及**端到端的渲染与输入延迟**。
 
 ## 附：文件清单
 

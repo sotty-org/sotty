@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Standalone project: not part of the kelp root workspace.
+# Standalone project: not part of the sotty root workspace.
 [workspace]
 
 [features]
@@ -15,9 +15,9 @@ ghostty = []
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }
 vt100 = "0.16"
-# Kelp's own core (path deps into the main workspace; no Zig needed).
-kelp-vt = { path = "../../crates/kelp-vt" }
-kelp-core = { path = "../../crates/kelp-core" }
+# Sotty's own core (path deps into the main workspace; no Zig needed).
+sotty-vt = { path = "../../crates/sotty-vt" }
+sotty-core = { path = "../../crates/sotty-core" }
 
 [profile.release]
 lto = "fat"

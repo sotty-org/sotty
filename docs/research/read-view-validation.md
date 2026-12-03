@@ -1,6 +1,6 @@
 # 独立只读视图：实现与验证
 
-2026-10-27。实现提交 `d58757756c801cfe2a973d5247db77e55ea7a98b`，基线 `9093759d06be97e3ac3d50df83a1059fcc453c9d`。后续提交只整理本文、接口说明和验证记录。分支 `dev/kelp-read-view`，未合并 main。
+2026-10-27。实现提交 `d58757756c801cfe2a973d5247db77e55ea7a98b`，基线 `9093759d06be97e3ac3d50df83a1059fcc453c9d`。后续提交只整理本文、接口说明和验证记录。分支 `dev/sotty-read-view`，未合并 main。
 
 ## 结论
 
@@ -18,7 +18,7 @@
 
 - [检查结果及日志哈希](read-view-validation/checks.json)
 - [检查摘要原始日志](read-view-validation/checks.log)
-- 完整 Clippy/test 日志保留在本机临时目录 `/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-read-view-review-8vxjgqmq/`；其 SHA256 记录在 checks.json。临时目录不是长期归档。
+- 完整 Clippy/test 日志保留在本机临时目录 `/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-read-view-review-8vxjgqmq/`；其 SHA256 记录在 checks.json。临时目录不是长期归档。
 
 新增测试覆盖：桌面增量与滚动不受额外读者影响；历史文字与元数据；选区隔离；短视图范围夹取；不可见光标；图片负坐标与 placeholder；同步提交、超时和 resize；主副屏及宽字符 reflow；真实压缩页、历史裁剪及读取不改变内核内存账目/压缩活动计数。
 
@@ -30,7 +30,7 @@ Apple M5、macOS 27.0.1、rustc 1.98.1、release。编译使用一个共享槽�
 
 - [原始九次运行结果](read-view-validation/measurements.json)
 - [版本、环境和产物哈希](read-view-validation/environment.json)
-- 现有 `snapshot_bench` 每组 300 次，比较基线与实现。新 `read_view_bench` 的独立读取组预热 50 次、计时 1000 次，之后另外运行 100 次计 System 堆分配；桌面对照组同样预热 50 次、计时 1000 次，但不计分配；分配计数不混入计时采样。分配量不含 kelp-alloc 的直接 mmap，不代表 RSS、峰值或内存泄漏。
+- 现有 `snapshot_bench` 每组 300 次，比较基线与实现。新 `read_view_bench` 的独立读取组预热 50 次、计时 1000 次，之后另外运行 100 次计 System 堆分配；桌面对照组同样预热 50 次、计时 1000 次，但不计分配；分配计数不混入计时采样。分配量不含 sotty-alloc 的直接 mmap，不代表 RSS、峰值或内存泄漏。
 - 首次构建遇到共享 target 错把旧基线库当作新库的问题，未产生计时数据；之后分别刷新两棵源码树的时间戳重建，并复制各自二进制再计时，避免切换版本时的缓存污染。
 
 ### 原有桌面路径：没有额外读取者
@@ -69,10 +69,10 @@ Apple M5、macOS 27.0.1、rustc 1.98.1、release。编译使用一个共享槽�
 
 ## 复现与边界
 
-在 workspace 根目录运行 `cargo test -p kelp-vt --all-features read_view`。完整检查按仓库脚本在导出的虚拟合并树运行，不需要真实窗口。
+在 workspace 根目录运行 `cargo test -p sotty-vt --all-features read_view`。完整检查按仓库脚本在导出的虚拟合并树运行，不需要真实窗口。
 
-计时分别编译基线与实现的 `cargo build --release -p kelp-vt --example snapshot_bench`，实现另外编译 `--example read_view_bench`。切换共用 target 的源码树之前刷新所用源码的时间戳；每次构建后将二进制复制到独立位置。按 `scripts/check/README.md` 获取两个计时槽、等待 loadavg1 < 8，三轮交替运行两个 snapshot_bench；每轮再运行 read_view_bench，第二轮加参数 `reverse`。本轮执行脚本和构建日志保留在临时目录 `/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/kelp-read-view-measure-37cy663y/`。
+计时分别编译基线与实现的 `cargo build --release -p sotty-vt --example snapshot_bench`，实现另外编译 `--example read_view_bench`。切换共用 target 的源码树之前刷新所用源码的时间戳；每次构建后将二进制复制到独立位置。按 `scripts/check/README.md` 获取两个计时槽、等待 loadavg1 < 8，三轮交替运行两个 snapshot_bench；每轮再运行 read_view_bench，第二轮加参数 `reverse`。本轮执行脚本和构建日志保留在临时目录 `/var/folders/78/wlnl2kj14cv802hs_xbvthqm0000gn/T/sotty-read-view-measure-37cy663y/`。
 
 没有测：真实锁竞争、连续 PTY 输出下的调度、手机渲染/网络/加密延迟、大量图片摆放、极限历史规模、RSS/能耗。一次读取内部一致，但稳定行号不提供跨 reflow/RIS/切屏的永久锚点；后续宿主仍需处理 generation 和重定位。范围上限也不是固定耗时上限，压缩页解码与历史页定位成本可能大于可见行本身。
 
-收尾时 main 已推进至 `44a3802e`，新增改动位于 kelp-appcore，与本轮修改文件无重叠；`git merge-tree --write-tree main d5875775` 成功、无冲突。没有将新 main 并入本分支，完整检查对应上面列出的固定合并树。
+收尾时 main 已推进至 `44a3802e`，新增改动位于 sotty-appcore，与本轮修改文件无重叠；`git merge-tree --write-tree main d5875775` 成功、无冲突。没有将新 main 并入本分支，完整检查对应上面列出的固定合并树。
