@@ -121,6 +121,12 @@ impl Replica {
 }
 
 /// 新建一个空的副本；收到第一份快照之前什么也不画。
+/// 这个副本解析的版本（`sotty_core::REPLICA_VERSION`）：Mac 的 catalog 报的一样才订阅副本流。
+#[unsafe(no_mangle)]
+pub extern "C" fn sotty_replica_version() -> u32 {
+    sotty_core::REPLICA_VERSION
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sotty_replica_new() -> *mut Replica {
     Box::into_raw(Box::new(Replica::new()))

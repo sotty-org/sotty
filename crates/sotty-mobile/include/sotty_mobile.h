@@ -8,6 +8,8 @@ typedef struct View SottyView;
 
 // 副本：Mac 发来的快照、输出、改尺寸按位置接上。返回 false 表示接不上（位置不对、还没有快照、
 // 快照读不进来），外壳要重新订阅拿新快照。
+// 解析的版本：Mac 的 catalog 里 `replica` 一样才订阅副本流。
+uint32_t sotty_replica_version(void);
 SottyReplica *sotty_replica_new(void);
 void sotty_replica_free(SottyReplica *r);
 bool sotty_replica_snapshot(SottyReplica *r, const uint8_t *data, uintptr_t len, uint64_t seq,
@@ -29,9 +31,14 @@ SottyView *sotty_view_new(void *layer, uint32_t width, uint32_t height, double s
                           const char *family, float size_pt);
 void sotty_view_free(SottyView *v);
 void sotty_view_resize(SottyView *v, uint32_t width, uint32_t height, double scale);
-void sotty_view_grid(const SottyView *v, uint16_t *cols, uint16_t *rows);
+// 手机自己的字号下放得下的格子数和格子的像素（手机打字时 Mac 上的终端改成这个尺寸）。终端比这个大时
+// 画的时候缩小字号放下整个网格。
+void sotty_view_grid(const SottyView *v, uint16_t *cols, uint16_t *rows, uint16_t *cell_width,
+                     uint16_t *cell_height);
 void sotty_view_cell_at(const SottyView *v, double x, double y, uint16_t *col, uint16_t *row);
 double sotty_view_line_height(const SottyView *v);
+// 下一次 draw 一定画（换了一个副本来画）。
+void sotty_view_invalidate(SottyView *v);
 // 副本或画布变了就画一帧；画了返回 true。
 bool sotty_view_draw(SottyView *v, SottyReplica *r);
 // 上一帧的视口（离底部多少行、历史多少行）和背景色 0xRRGGBB。

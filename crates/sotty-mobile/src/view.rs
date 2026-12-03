@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sotty_core::RenderSnapshot;
+use sotty_core::{GridSize, RenderSnapshot};
 use sotty_render::{FontConfig, FrameOutcome, GpuContext, PaneView, RenderConfig, Renderer};
 
 use crate::Replica;
@@ -15,6 +15,33 @@ pub struct View {
     pane: PaneView,
     /// 渲染器自己要求重画（字形加载完、光标闪烁）。
     wake: Arc<AtomicBool>,
+    /// 手机自己的字号和这个字号下画布放得下的格子：手机打字时 Mac 上的终端改成这个尺寸。
+    base_pt: f32,
+    base: GridSize,
+    /// 现在的字号是按哪个尺寸的终端缩的；终端比画布大（Mac 的尺寸）时缩小字号放下整个网格。
+    fitted: (u16, u16),
+}
+
+impl View {
+    fn fit(&mut self, cols: u16, rows: u16) {
+        if self.fitted == (cols, rows) {
+            return;
+        }
+        self.fitted = (cols, rows);
+        let ratio = (f32::from(self.base.cols) / f32::from(cols.max(1)))
+            .min(f32::from(self.base.rows) / f32::from(rows.max(1)))
+            .min(1.0);
+        // 留白不随字号缩，按比例算出来的字号偶尔差一格，放不下就再小一点。
+        let mut pt = self.base_pt * ratio;
+        for _ in 0..8 {
+            match self.renderer.set_font_size(pt.max(1.0)) {
+                Ok(g) if g.cols >= cols && g.rows >= rows => break,
+                Ok(_) if pt > 1.0 => pt *= 0.97,
+                _ => break,
+            }
+        }
+        self.wake.store(true, Ordering::Relaxed);
+    }
 }
 
 /// 在 `layer`（CAMetalLayer）上建渲染器，`width`、`height` 是物理像素。字体找不到时用 Menlo。
@@ -60,10 +87,13 @@ pub unsafe extern "C" fn sotty_view_new(
     };
     match renderer {
         Ok(renderer) => Box::into_raw(Box::new(View {
+            base: renderer.grid_size(),
             renderer,
             snap: RenderSnapshot::default(),
             pane: PaneView::default(),
             wake,
+            base_pt: size_pt,
+            fitted: (0, 0),
         })),
         Err(_) => std::ptr::null_mut(),
     }
@@ -85,21 +115,40 @@ pub unsafe extern "C" fn sotty_view_free(v: *mut View) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sotty_view_resize(v: *mut View, width: u32, height: u32, scale: f64) {
     let v = unsafe { &mut *v };
+    let _ = v.renderer.set_font_size(v.base_pt);
     let _ = v.renderer.set_scale_factor(scale);
-    v.renderer.resize((width.max(1), height.max(1)));
+    v.base = v.renderer.resize((width.max(1), height.max(1)));
+    v.fitted = (0, 0);
     v.wake.store(true, Ordering::Relaxed);
 }
 
-/// 这块画布放得下的格子数：手机打字时按它改 Mac 上终端的尺寸。
+/// 下一次 [`sotty_view_draw`] 一定画：换了一个副本来画。
 ///
 /// # Safety
-/// `v`、`cols`、`rows` 有效。
+/// `v` 有效。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sotty_view_grid(v: *const View, cols: *mut u16, rows: *mut u16) {
-    let g = unsafe { &*v }.renderer.grid_size();
+pub unsafe extern "C" fn sotty_view_invalidate(v: *mut View) {
+    unsafe { &*v }.wake.store(true, Ordering::Relaxed);
+}
+
+/// 手机自己的字号下这块画布放得下的格子数和格子的像素：手机打字时按它改 Mac 上终端的尺寸。
+///
+/// # Safety
+/// 指针都有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sotty_view_grid(
+    v: *const View,
+    cols: *mut u16,
+    rows: *mut u16,
+    cell_width: *mut u16,
+    cell_height: *mut u16,
+) {
+    let g = unsafe { &*v }.base;
     unsafe {
         *cols = g.cols;
         *rows = g.rows;
+        *cell_width = g.cell_width_px;
+        *cell_height = g.cell_height_px;
     }
 }
 
@@ -147,6 +196,7 @@ pub unsafe extern "C" fn sotty_view_draw(v: *mut View, r: *mut Replica) -> bool 
         return false;
     }
     r.dirty = false;
+    v.fit(v.snap.cols, v.snap.rows_count);
     if let FrameOutcome::NeedsRedraw(_) = v.renderer.render(&mut v.pane, &mut v.snap) {
         v.wake.store(true, Ordering::Relaxed);
     }

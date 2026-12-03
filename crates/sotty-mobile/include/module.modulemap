@@ -1,4 +1,11 @@
 module SottyMobile {
     header "sotty_mobile.h"
+    link "sotty_mobile"
+    link framework "Metal"
+    link framework "QuartzCore"
+    link framework "CoreText"
+    link framework "CoreGraphics"
+    link framework "IOSurface"
+    link "objc"
     export *
 }
