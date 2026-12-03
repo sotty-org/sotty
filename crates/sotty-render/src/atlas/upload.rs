@@ -281,7 +281,7 @@ mod tests {
 
     /// 设备已经无效（destroy 之后），staging buffer 映射失败：不 panic，这批丢掉、返回 false，
     /// 下一次 flush 不再带着它们
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn flush_drops_the_batch_when_the_buffer_cannot_be_mapped() {
         use crate::gpu::{GpuContext, GpuErrorPolicy};

@@ -84,6 +84,14 @@ Mac：程序 ──▶ PTY ──▶ sotty-vt（主副本）──▶ Mac 窗口
 1. **成立。** `size-probe` 编成 `aarch64-apple-ios` 的 release 可执行文件，带 `sotty-vt` 的 726,544 字节，只有 std 的基线 283,096 字节：增加约 443 KB，压缩后约 208 KB。只编过、链接过，还没在 iPhone 上跑过。
 2. 和 3. **暂停。** 录真实输出时发现，用户的 Claude Code 设了 `"tui": "fullscreen"`（`~/.claude/settings.json`），启动就进备用屏幕（`CSI ? 1049 h`），并打开鼠标上报（1000/1002/1003/1006）。对话历史由 Claude Code 自己管，终端里没有滚动历史，所以副本在本地滚不到它。在 PTY 里发 10 次 SGR 滚轮向上（`CSI < 64 ; 40 ; 20 M`），Claude Code 在 10 ms 内重画成对话的开头，底部出现 "Jump to bottom"。这几次重画一共约 2 KB【实测，`experiments/remote-replica` 的 `record`】。第 1 节说的"前面的回复全在 scrollback 里"，对这个设置不成立。
 
+**模拟器（同日，用户："开个模拟器就知道了吧"）。** `sotty-render` 把 `target_os = "macos"` 放宽成 `target_vendor = "apple"`（9 个文件，只改条件）以后，直接编得过 `aarch64-apple-ios-sim`。模拟器的 GPU 只有 15 个阶段间变量，wgpu 默认要 16，所以 `GpuContext` 改成按显卡实际能力要这一项。`experiments/remote-replica/ios` 是一个只有一个 Swift 文件的演示 App：Mac 用的同一个 `sotty-vt` 加 `sotty-render`，画在 UIView 的 CAMetalLayer 上，iPhone 18 Pro 模拟器（iOS 27.0）。实测结果：
+
+- 300 条带中文、emoji、框线、粗体、斜体、颜色的 shell 历史画对了；手指往下拖，本地滚回到第 278 条。
+- 按手机网格（50×49）录的 Claude Code 全屏界面画对了。这一整屏的原始输出只有 3,448 字节。
+- 演示里顶部有一块空白：是演示程序按安全区算尺寸算错了，和渲染器无关。
+
+截图在用户本机 `~/AI/Artifacts/2026-12-03 Sotty iOS Replica/`。还没做：第 2、3 件（快照大小，副本逐字节一致）；真 iPhone 上跑。
+
 ## 6. 阶段
 
 1. 第 5 节的验证。

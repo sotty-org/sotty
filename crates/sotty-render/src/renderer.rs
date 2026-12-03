@@ -24,7 +24,7 @@ use crate::theme::Theme;
 use crate::ui::draw::{self as ui_draw, SPINNER_FPS, UiBuffer, UiCache, UiInstance};
 use crate::ui::{Rect, TextLayout, TextMeasurer, TextMetrics, TextStyle, UiImage, UiList};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub type PlatformFonts = crate::font::coretext::CoreTextFonts;
 
 /// 一帧画在哪一层（[`Renderer::begin_frame_on`]）
@@ -93,7 +93,7 @@ fn configure_surface(
     config: &wgpu::SurfaceConfiguration,
 ) {
     ctx.configure(surface, config);
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     crate::gpu::layer::with_layer(surface, crate::gpu::layer::after_configure);
 }
 
@@ -169,7 +169,7 @@ impl Default for RenderConfig {
 fn transparent_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
     use wgpu::CompositeAlphaMode as M;
     let mut prefer = vec![M::PreMultiplied];
-    if cfg!(target_os = "macos") {
+    if cfg!(target_vendor = "apple") {
         prefer.push(M::PostMultiplied);
     }
     prefer
@@ -268,11 +268,11 @@ struct ChromeCanvas {
     backoff: Backoff,
     present_sync: bool,
     /// 窗口 surface 时挂在网格层上的 sublayer，drop 时摘掉
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     layer: Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 impl Drop for ChromeCanvas {
     fn drop(&mut self) {
         if let Some(layer) = &self.layer {
@@ -756,13 +756,13 @@ impl Renderer {
     pub fn add_chrome_layer(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.chrome.is_none(), "chrome 层已经加过了");
         let device = &self.ctx.device;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let mut layer = None;
         let target = match &self.target {
             Target::Offscreen { .. } => Target::Offscreen {
                 texture: Self::offscreen_texture(device, self.format, (1, 1)),
             },
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Target::Surface { surface, config } => {
                 let mut sub = None;
                 crate::gpu::layer::with_layer(surface, |l| {
@@ -776,7 +776,7 @@ impl Renderer {
                 layer = Some(sub);
                 made?
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             Target::Surface { .. } => anyhow::bail!("只有 macOS 有 chrome 层"),
         };
         let globals = globals_buffer(device);
@@ -794,14 +794,14 @@ impl Renderer {
             anim_deadline: None,
             backoff: Backoff::default(),
             present_sync: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             layer,
         });
         Ok(())
     }
 
     /// chrome 层的 wgpu surface：格式和网格层一样，总是非 Opaque（透明的地方露出网格层）
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn chrome_surface(
         &self,
         layer: &objc2_quartz_core::CAMetalLayer,
@@ -945,7 +945,7 @@ impl Renderer {
                 }
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         if let Some(layer) = &c.layer {
             let (win_w, win_h) = (self.size.0 as i32, self.size.1 as i32);
             let inside = px[0] < win_w && px[0] + px[2] > 0 && px[1] < win_h && px[1] + px[3] > 0;
@@ -1345,7 +1345,7 @@ impl Renderer {
                     config.height = size.1.max(1);
                     configure_surface(surface, &self.ctx, config);
                     self.configures += 1;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_vendor = "apple")]
                     {
                         crate::gpu::layer::with_layer(surface, |l| {
                             crate::gpu::layer::set_resizing(l, true)
@@ -1489,7 +1489,7 @@ impl Renderer {
         }
         // 两层一起开关：同步期里同一次主线程调用画的两层在同一个事务里上屏
         let sync = self.resize_sync_until.is_some() || self.transaction_present;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             let chrome = self
                 .chrome
@@ -1509,7 +1509,7 @@ impl Renderer {
                 *on = sync;
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             self.present_sync = sync;
         }
@@ -2387,7 +2387,7 @@ mod tests {
         use wgpu::CompositeAlphaMode as M;
         let metal = [M::Opaque, M::PostMultiplied];
         assert_eq!(alpha_mode_for(1.0, false, &metal), M::Opaque);
-        let want = if cfg!(target_os = "macos") {
+        let want = if cfg!(target_vendor = "apple") {
             M::PostMultiplied
         } else {
             M::Opaque
@@ -2480,7 +2480,7 @@ mod tests {
 
     /// 设备丢了以后跳过的帧要清掉 spinner 的 deadline 和退避时间：只有正常 present 才更新它们，
     /// 不清就一直停在过去（`next_wakeup` 另外也直接返回 None，这里单独看字段）
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn skipped_frames_after_device_loss_clear_the_deadlines() {
         use crate::gpu::GpuErrorPolicy;
@@ -2524,7 +2524,7 @@ mod tests {
     }
 
     /// 有 chrome 层时，跳过的帧只清自己那一层的 deadline 和退避时间，另一层的留着。两种先后都试
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn skipped_frames_after_device_loss_clear_only_their_layer() {
         use crate::gpu::GpuErrorPolicy;
@@ -2596,7 +2596,7 @@ mod tests {
     }
 
     /// 背景是主题背景的 pane 不记底色矩形（单 pane 的常见情况不为底色分配），程序改过背景的才记
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn only_panes_off_the_theme_background_record_a_fill() {
         let mut r = Renderer::new_offscreen(
@@ -2630,7 +2630,7 @@ mod tests {
     /// - 再 20 帧正常 present，中间夹着丢掉的帧。
     ///
     /// 块数既不随帧数增长（忘了回收），稳态时池里也一直有空闲块（每帧换一个新 belt 的话是 0）
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn staging_chunks_are_reused_across_frames() {
         let ctx = GpuContext::new().unwrap();

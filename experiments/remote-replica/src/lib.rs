@@ -20,3 +20,6 @@ pub fn config(cols: u16, rows: u16) -> sotty_core::TermConfig {
         sync_timeout: Duration::from_millis(150),
     }
 }
+
+#[cfg(feature = "ios")]
+pub mod ios;

@@ -11,10 +11,17 @@ publish = false
 default = ["vt"]
 # 关掉它编出的 size-probe 是只有 std 的基线，两者相减就是 sotty-vt 给 App 增加的大小。
 vt = ["dep:sotty-vt", "dep:sotty-core"]
+# iOS 上的演示：同一个渲染器画到 CAMetalLayer 上（src/ios.rs），编成静态库给 Swift 链接。
+ios = ["vt", "dep:sotty-render", "dep:wgpu"]
 
 [dependencies]
 sotty-vt = { path = "../../crates/sotty-vt", optional = true }
 sotty-core = { path = "../../crates/sotty-core", optional = true }
+sotty-render = { path = "../../crates/sotty-render", optional = true }
+wgpu = { version = "30.0.1", optional = true }
+
+[lib]
+crate-type = ["rlib", "staticlib"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sotty-rec = { path = "../../crates/sotty-rec" }

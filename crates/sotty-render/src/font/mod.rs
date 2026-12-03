@@ -6,14 +6,14 @@
 pub(crate) mod constraint;
 mod metrics;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod coretext;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub mod ui_text;
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use coretext::installed_families as installed_font_families;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use coretext::{TerminalFontFile, terminal_font_files};
 pub use metrics::CellMetrics;
 

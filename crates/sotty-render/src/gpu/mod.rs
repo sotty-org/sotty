@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) mod layer;
 
 use anyhow::Context;
@@ -177,8 +177,14 @@ impl GpuContext {
         .context("没有可用的 GPU adapter")?;
         let info = adapter.get_info();
         log::info!("GPU: {} ({:?})", info.name, info.backend);
+        // iOS 模拟器的 GPU 只有 15 个阶段间变量，比 wgpu 默认要求的 16 少一个，按默认要设备会失败
+        let mut limits = wgpu::Limits::default();
+        limits.max_inter_stage_shader_variables = limits
+            .max_inter_stage_shader_variables
+            .min(adapter.limits().max_inter_stage_shader_variables);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sotty"),
+            required_limits: limits,
             // render-bench 的 GPU 计时要时间戳查询，设备不支持就不开（gpu_timing.rs）
             #[cfg(feature = "gpu-timing")]
             required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
