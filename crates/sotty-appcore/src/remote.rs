@@ -66,6 +66,8 @@ pub enum Operation<'a> {
     Paste(&'a str),
     Resize(GridSize),
     Focus(bool),
+    /// 滚轮：行数（正数往回看）和所在的格子。
+    Wheel(i32, sotty_core::ViewPoint),
 }
 
 #[derive(Default)]

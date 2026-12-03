@@ -289,6 +289,13 @@ impl Session {
                     wire::Input::Text { text } => Operation::Text(text),
                     wire::Input::Paste { text } => Operation::Paste(text),
                     wire::Input::Focus { focused } => Operation::Focus(*focused),
+                    wire::Input::Wheel { lines, col, row } => Operation::Wheel(
+                        *lines,
+                        sotty_core::ViewPoint {
+                            row: *row,
+                            col: *col,
+                        },
+                    ),
                     wire::Input::Key { key: name, mods } => {
                         key = named_key(name, *mods).inspect_err(|_| peer.responses.close())?;
                         Operation::Tap(&key)

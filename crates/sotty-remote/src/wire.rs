@@ -117,10 +117,26 @@ impl Request {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
-    Text { text: String },
-    Paste { text: String },
-    Key { key: String, mods: u8 },
-    Focus { focused: bool },
+    Text {
+        text: String,
+    },
+    Paste {
+        text: String,
+    },
+    Key {
+        key: String,
+        mods: u8,
+    },
+    Focus {
+        focused: bool,
+    },
+    /// 手机上竖着拖了 `lines` 行（正数往回看），手指在 (`col`, `row`)。Host 按终端当前的模式发给程序
+    /// （鼠标上报）或转成方向键，和 Mac 上的滚轮一样；该滚视口的时候什么也不发（手机滚自己的副本）。
+    Wheel {
+        lines: i32,
+        col: u16,
+        row: u16,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

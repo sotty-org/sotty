@@ -766,6 +766,34 @@ impl Pane {
                 Operation::Focus(focused) => {
                     core.encode_focus(focused, &mut bytes);
                 }
+                // 和 [`Pane::wheel`] 同一套规则，只是该滚视口时不滚 Mac 的：手机滚它自己的副本。
+                Operation::Wheel(lines, point) => {
+                    use crate::mouse::{self, WheelTarget};
+                    let size = core.grid_size().unwrap_or(self.size);
+                    let capped =
+                        lines.clamp(-i32::from(size.rows.max(1)), i32::from(size.rows.max(1)));
+                    match mouse::wheel_target(&core.modes(), false) {
+                        WheelTarget::Program => {
+                            let event = sotty_core::MouseEvent {
+                                kind: sotty_core::MouseEventKind::Wheel { x: 0, y: capped },
+                                point,
+                                pixel: (
+                                    u32::from(point.col) * u32::from(size.cell_width_px),
+                                    u32::from(point.row) * u32::from(size.cell_height_px),
+                                ),
+                                mods: sotty_core::Modifiers::empty(),
+                            };
+                            core.encode_mouse(&event, &mut bytes);
+                        }
+                        WheelTarget::Arrows => {
+                            let key = mouse::arrow_key(capped);
+                            for _ in 0..capped.unsigned_abs() {
+                                core.encode_key(&key, &mut bytes);
+                            }
+                        }
+                        WheelTarget::Viewport => {}
+                    }
+                }
                 Operation::Resize(_) => return Err(Error::InvalidInput),
             }
         }
