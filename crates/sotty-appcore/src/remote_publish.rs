@@ -87,8 +87,8 @@ impl Signal {
 
 pub(crate) struct Subscription {
     signal: Arc<Signal>,
-    /// 副本流的 view（[`Subscription::mirror`]）：手机确认到的位置，和让内核留着日志的那一份占用。
-    mirror: Option<(Arc<AtomicU64>, Arc<MirrorUse>)>,
+    /// 副本流的 view（[`Subscription::mirror`]）：手机确认到的位置。
+    acked: Option<Arc<AtomicU64>>,
 }
 impl Subscription {
     pub fn start(
@@ -143,7 +143,7 @@ impl Subscription {
         signal.notify();
         Ok(Self {
             signal,
-            mirror: None,
+            acked: None,
         })
     }
 
@@ -164,6 +164,8 @@ impl Subscription {
         std::thread::Builder::new()
             .name("sotty-remote-mirror".into())
             .spawn(move || {
+                // 日志的占用跟着这个线程：线程最后一轮做完才放，不会放掉以后又被它的快照开起来。
+                let _uses = uses;
                 let mut pos = from;
                 // 发出去还没确认的每条 `mirror` 的末尾位置。
                 let mut sent = VecDeque::new();
@@ -224,22 +226,22 @@ impl Subscription {
         signal.notify();
         Ok(Self {
             signal,
-            mirror: Some((acked, uses)),
+            acked: Some(acked),
         })
     }
 
-
     /// 手机确认到 `seq`；放开等着窗口的发送。
     pub fn ack(&self, seq: u64) {
-        if let Some((acked, _)) = &self.mirror {
+        if let Some(acked) = &self.acked {
             acked.fetch_max(seq, Ordering::AcqRel);
             self.signal.notify();
         }
     }
 }
 
-/// 一个终端的副本日志的占用：内核从第一份副本快照起留着日志，最后一个副本 view 关掉时
-/// （这个占用 drop 时）放掉。在主线程上建和放，不和新的订阅抢。
+/// 一个终端的副本日志的占用：内核从第一份副本快照起留着日志，最后一个副本 view 的线程退出时
+/// （这个占用 drop 时）放掉。新订阅和最后一个线程退出交错时，新订阅的日志可能被放掉一次：它下一次
+/// 读不到就重发快照，日志重新开起来。
 pub(crate) struct MirrorUse(SharedCore);
 impl MirrorUse {
     /// 这个终端现有的占用，没有就新建。`table` 按终端 id 记，顺手清掉已经放掉的。
