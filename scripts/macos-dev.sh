@@ -75,10 +75,6 @@ refuse_if_running() {
 [ "$action" != install ] || refuse_if_running
 cd "$(dirname "$0")/.."
 
-# 0. pbxproj 由 scripts/gen-xcodeproj.py 生成。加了 Swift 文件没重新生成的话，xcodebuild 不报错，只是
-#    不编那个文件，所以先比对。
-scripts/gen-xcodeproj.py --check
-
 # 最低系统和 Xcode 工程（macos/Config/Shared.xcconfig）一样。cargo 一侧也设，Rust 目标文件和 Swift 的
 # 版本一致；由脚本 export，不用 .cargo/config.toml 的 [env]（shell 里设的值会盖掉它，§4.3）。
 export MACOSX_DEPLOYMENT_TARGET=14.0

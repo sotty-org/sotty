@@ -84,9 +84,6 @@ for index in "$cargo_home"/registry/src/*/; do
 done
 remap "$cargo_home/git/checkouts/" /cargo/git/checkouts/
 
-# pbxproj 由 scripts/gen-xcodeproj.py 生成，漏了重新生成的话 xcodebuild 不报错，只是少编文件。
-scripts/gen-xcodeproj.py --check
-
 # cargo 不把 MACOSX_DEPLOYMENT_TARGET 算进是否重编的判断，上次按别的值编过时不会重新编。只清掉
 # 这两个 crate，依赖不用重编（rustflags 变了 cargo 自己会重编）。
 # SOTTY_PACKAGED：sotty-appcore 不把开发时找 shell integration 脚本的 crate 目录编进去（paths.rs）。

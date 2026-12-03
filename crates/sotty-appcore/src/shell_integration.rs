@@ -479,8 +479,7 @@ mod tests {
 
     /// Xcode 工程拷的、许可脚本登记的都是这个 crate 下的目录：目录再挪时，不用打包就能发现脚本漏改。
     ///
-    /// 按原样匹配脚本里的文本：工程 Run Script 里的 `$SRCROOT/../<目录>`（由
-    /// scripts/gen-xcodeproj.py 生成），third-party-licenses.sh 里以 `|<目录>/<shell>/LICENSE-vscode.txt`
+    /// 按原样匹配脚本里的文本：工程 Run Script 里的 `$SRCROOT/../<目录>`，third-party-licenses.sh 里以 `|<目录>/<shell>/LICENSE-vscode.txt`
     /// 结尾的行（zsh 和 bash 是移植的）。脚本换了写法（比如换成变量），这个测试要一起改。
     #[test]
     fn the_scripts_point_at_this_crate() {
