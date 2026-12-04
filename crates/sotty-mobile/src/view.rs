@@ -4,8 +4,10 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sotty_core::{GridSize, RenderSnapshot};
-use sotty_render::{FontConfig, FrameOutcome, GpuContext, PaneView, RenderConfig, Renderer};
+use sotty_core::{Cell, GridSize, RenderSnapshot, Row};
+use sotty_render::{
+    FontConfig, FrameOutcome, GlyphConfig, GpuContext, PaneView, RenderConfig, Renderer,
+};
 
 use crate::Replica;
 
@@ -20,6 +22,8 @@ pub struct View {
     base: GridSize,
     /// 现在的字号是按哪个尺寸的终端缩的；终端比画布大（Mac 的尺寸）时缩小字号放下整个网格。
     fitted: (u16, u16),
+    /// 上一帧画的行：[`sotty_view_moved`] 拿它和这一帧比。
+    drawn: Vec<Row>,
 }
 
 impl View {
@@ -69,6 +73,12 @@ pub unsafe extern "C" fn sotty_view_new(
             size_pt,
             ..Default::default()
         },
+        // 每帧当场光栅化的预算比 Mac 的 1 ms 大：手机慢，滚到一行没见过的汉字时 1 ms 只画得了几个，
+        // 剩下的先画成灰块，下一帧才变成字（2026-12-04 模拟器录屏里看得到）。晚一帧比闪一下好。
+        glyphs: GlyphConfig {
+            sync_budget: std::time::Duration::from_millis(8),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let Ok(gpu) = GpuContext::new() else {
@@ -94,6 +104,7 @@ pub unsafe extern "C" fn sotty_view_new(
             wake,
             base_pt: size_pt,
             fitted: (0, 0),
+            drawn: Vec::new(),
         })),
         Err(_) => std::ptr::null_mut(),
     }
@@ -120,6 +131,16 @@ pub unsafe extern "C" fn sotty_view_resize(v: *mut View, width: u32, height: u32
     v.base = v.renderer.resize((width.max(1), height.max(1)));
     v.fitted = (0, 0);
     v.wake.store(true, Ordering::Relaxed);
+}
+
+/// 画面跟着 Core Animation 的事务一起上屏：外壳在同一轮里挪了这一层（拖动时不满一行的那段位移），
+/// 新画的行和挪动要同一帧出现，不然先跳一行再挪回来。
+///
+/// # Safety
+/// `v` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sotty_view_set_present_with_transaction(v: *mut View, on: bool) {
+    unsafe { &mut *v }.renderer.set_present_with_transaction(on);
 }
 
 /// 下一次 [`sotty_view_draw`] 一定画：换了一个副本来画。
@@ -192,7 +213,11 @@ pub unsafe extern "C" fn sotty_view_line_height(v: *const View) -> f64 {
 pub unsafe extern "C" fn sotty_view_draw(v: *mut View, r: *mut Replica) -> bool {
     let (v, r) = unsafe { (&mut *v, &mut *r) };
     let woken = v.wake.swap(false, Ordering::Relaxed);
-    if !(woken || r.dirty) || !r.render_snapshot(&mut v.snap) {
+    if !(woken || r.dirty) {
+        return false;
+    }
+    v.drawn.clone_from(&v.snap.rows);
+    if !r.render_snapshot(&mut v.snap) {
         return false;
     }
     r.dirty = false;
@@ -201,6 +226,37 @@ pub unsafe extern "C" fn sotty_view_draw(v: *mut View, r: *mut Replica) -> bool 
         v.wake.store(true, Ordering::Relaxed);
     }
     true
+}
+
+/// 上一次画的那帧比再前一帧，内容往下挪了几行（往回看的方向为正），看不出挪动时是 0。
+/// 全屏程序（Claude Code）收到滚轮后自己重画，外壳拖动时先把画面挪着，按这个数挪回来。
+/// 上下固定的栏不动、中间新出的行对不上，所以只数能对上的行；空行在哪都对得上，不算。
+///
+/// # Safety
+/// `v` 有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sotty_view_moved(v: *const View) -> i32 {
+    let v = unsafe { &*v };
+    let (before, after) = (&v.drawn, &v.snap.rows);
+    if before.len() != after.len() {
+        return 0;
+    }
+    let n = after.len() as i32;
+    let same = |k: i32| {
+        (0.max(k)..n.min(n + k))
+            .filter(|&i| {
+                let row = &after[i as usize];
+                !row.cells.iter().all(|c| *c == Cell::BLANK) && *row == before[(i - k) as usize]
+            })
+            .count()
+    };
+    let still = same(0);
+    (1..n / 2)
+        .flat_map(|k| [k, -k])
+        .map(|k| (same(k), k))
+        .filter(|&(m, _)| m >= 3 && m > still)
+        .max_by_key(|&(m, k)| (m, -k.abs()))
+        .map_or(0, |(_, k)| k)
 }
 
 /// 上一帧的视口：离底部多少行（0 是跟着输出）、历史一共多少行，和背景色（0xRRGGBB）。

@@ -1091,7 +1091,7 @@ impl Renderer {
     }
 
     /// 宿主要求 present 走 Core Animation 事务，和同一轮里改的 view frame 一起上屏：给宿主在 Metal
-    /// 层旁边摆跟着画面动的 view 时用。以前的调用方是玻璃侧栏，删掉以后 app 里没有调用方了。和改
+    /// 层旁边摆跟着画面动的 view、或者挪动 Metal 层本身时用（手机拖动时不满一行的位移）。和改
     /// 尺寸、chrome 层挪位置时的同步 present 共用 `presentsWithTransaction`，都不要了才切回异步。
     /// 下一帧生效
     pub fn set_present_with_transaction(&mut self, on: bool) {

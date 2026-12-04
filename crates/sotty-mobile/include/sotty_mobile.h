@@ -39,9 +39,13 @@ void sotty_view_grid(const SottyView *v, uint16_t *cols, uint16_t *rows, uint16_
                      uint16_t *cell_height);
 void sotty_view_cell_at(const SottyView *v, double x, double y, uint16_t *col, uint16_t *row);
 double sotty_view_line_height(const SottyView *v);
+// 画面跟着 Core Animation 事务上屏，和同一轮里挪 layer 一起出现。
+void sotty_view_set_present_with_transaction(SottyView *v, bool on);
 // 下一次 draw 一定画（换了一个副本来画）。
 void sotty_view_invalidate(SottyView *v);
 // 副本或画布变了就画一帧；画了返回 true。
 bool sotty_view_draw(SottyView *v, SottyReplica *r);
 // 上一帧的视口（离底部多少行、历史多少行）和背景色 0xRRGGBB。
 void sotty_view_status(const SottyView *v, uint32_t *offset, uint32_t *history, uint32_t *background);
+// 上一次画的那帧比再前一帧内容往下挪了几行（往回看为正），看不出时 0。
+int32_t sotty_view_moved(const SottyView *v);
