@@ -7,8 +7,9 @@ import Foundation
 import Security
 
 final class Updater {
-    /// 公开的 release，只放发布出去的 DMG。
-    static let feed = URL(string: "https://api.github.com/repos/sotty-org/sotty/releases/latest")!
+    /// 公开的 release，只放发布出去的 DMG。这个地址跳到最新那个的 .../releases/tag/v<版本号>。不用 REST API：
+    /// 不登录时每个出口 IP 每小时只有 60 次，走代理时常被同一出口的别人用完（2026-12-04 实测 403）。
+    static let feed = URL(string: "https://github.com/sotty-org/sotty/releases/latest")!
     static let interval: TimeInterval = 6 * 3600
 
     let bundle: URL
@@ -80,15 +81,6 @@ final class Updater {
         self.timer = timer
     }
 
-    private struct Release: Decodable {
-        struct Asset: Decodable {
-            var name: String
-            var browser_download_url: URL
-        }
-        var tag_name: String
-        var assets: [Asset]
-    }
-
     private struct Failure: Error, CustomStringConvertible {
         var description: String
     }
@@ -96,21 +88,29 @@ final class Updater {
     func check() async throws {
         // 上次退出时换下来的旧包：那个进程早就退完了。在主线程上删，不和退出时的 install 交错。
         await MainActor.run { try? FileManager.default.removeItem(at: previous) }
-        let (data, _) = try await URLSession.shared.data(from: feed)
-        let release = try JSONDecoder().decode(Release.self, from: data)
-        let latest = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
+        var request = URLRequest(url: feed)
+        request.httpMethod = "HEAD"
+        let (_, response) = try await URLSession.shared.data(for: request)
+        try Self.succeeded(response)
+        // 落在 .../releases/tag/v<版本号>；还没有 release 时落在 .../releases，不查。
+        guard let landed = response.url, landed.deletingLastPathComponent().lastPathComponent == "tag" else {
+            return
+        }
+        let tag = landed.lastPathComponent
+        let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
         let current = await MainActor.run { staged?.version }
         guard Self.newer(latest, than: version), current != latest else { return }
-        guard let asset = release.assets.first(where: { $0.name == "Sotty-\(latest).dmg" }) else {
-            throw Failure(description: "release \(latest) has no Sotty-\(latest).dmg")
-        }
+        let dmg = landed.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("download").appendingPathComponent(tag)
+            .appendingPathComponent("Sotty-\(latest).dmg")
         // 下面会清空目录，下载好的旧版本不能再拿去换，按钮也先撤掉。
         await MainActor.run {
             if staged != nil { ready(nil) }
             staged = nil
         }
-        let (download, _) = try await URLSession.shared.download(from: asset.browser_download_url)
+        let (download, got) = try await URLSession.shared.download(from: dmg)
         defer { try? FileManager.default.removeItem(at: download) }
+        try Self.succeeded(got)
         let app = try stage(dmg: download, version: latest)
         await MainActor.run {
             staged = (latest, app)
@@ -196,6 +196,13 @@ final class Updater {
     }
 
     private var previous: URL { dir.appendingPathComponent("previous.app") }
+
+    /// HTTP 不是 200 时（限流、没有这个文件）抛出：URLSession 照样把错误页当成功的回应给回来。
+    private static func succeeded(_ response: URLResponse) throws {
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw Failure(description: "\(http.url?.absoluteString ?? "") answered \(http.statusCode)")
+        }
+    }
 
     /// 版本号按数字逐段比：1.10 比 1.9 新。
     static func newer(_ a: String, than b: String) -> Bool {
