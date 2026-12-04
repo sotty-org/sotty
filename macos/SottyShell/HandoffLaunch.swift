@@ -91,6 +91,8 @@ final class HandoffLauncher {
     typealias Open = (URL, NSWorkspace.OpenConfiguration, @escaping @Sendable (NSRunningApplication?, (any Error)?) -> Void)
         -> Void
 
+    nonisolated static let argument = "--sotty-handoff"
+
     let bundle: URL
     let bundleID: String
     /// 启动时取的（Signer.running()）。
@@ -139,7 +141,7 @@ final class HandoffLauncher {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
-        configuration.arguments = ["--sotty-handoff", socket, nonce, String(pid)]
+        configuration.arguments = [Self.argument, socket, nonce, String(pid)]
         return configuration
     }
 }

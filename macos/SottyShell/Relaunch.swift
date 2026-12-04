@@ -135,12 +135,13 @@ enum Relaunch {
         return state
     }
 
-    /// 起新实例，激活它。file 为 nil 时不带参数（没有窗口要恢复）。
+    /// 起新实例，激活它。file 为 nil 时（没有窗口要恢复）只带参数名：新进程凭它知道旧进程正在退出，
+    /// 不当自己是多起的那个（SottyMain.anotherInstanceRunning）。
     static func configuration(file: URL?) -> NSWorkspace.OpenConfiguration {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = true
-        configuration.arguments = file.map { [argument, $0.path] } ?? []
+        configuration.arguments = [argument] + (file.map { [$0.path] } ?? [])
         return configuration
     }
 
