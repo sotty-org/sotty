@@ -14,6 +14,8 @@ enum InstalledChange: UInt8, Equatable {
     case newBuild = 1
     /// 构建不同，版本号也不同。
     case newVersion = 2
+    /// 磁盘上的没换，新版本下载好了，退出时换上（Updater.swift）。
+    case downloaded = 3
 }
 
 /// 一次比较的结果：change 和新包的版本号（same 时没有）。
@@ -70,15 +72,20 @@ enum BuildIdentity {
         return plist
     }
 
+    /// 包的主可执行文件的 CDHash；包不完整、没签名时 nil。
+    static func cdHash(of bundle: URL) -> Data? {
+        guard let name = infoPlist(of: bundle)?["CFBundleExecutable"] as? String, !name.isEmpty,
+            !name.contains("/")
+        else { return nil }
+        return onDisk(bundle.appendingPathComponent("Contents/MacOS").appendingPathComponent(name))
+    }
+
     /// bundle 上的包和自己（CDHash 是 own、版本号是 ownVersion）比。读不了的一律当作 same。
     static func compare(bundle: URL, own: Data, ownVersion: String?) -> InstalledBuild {
-        guard let plist = infoPlist(of: bundle), let name = plist["CFBundleExecutable"] as? String,
-            !name.isEmpty, !name.contains("/"),
-            let hash = onDisk(bundle.appendingPathComponent("Contents/MacOS").appendingPathComponent(name))
-        else { return .same }
+        guard let hash = cdHash(of: bundle) else { return .same }
         if hash == own { return .same }
         // 新包没写版本号时说不出"装的是哪个版本"，按只是构建不同报。
-        let version = plist["CFBundleShortVersionString"] as? String
+        let version = infoPlist(of: bundle)?["CFBundleShortVersionString"] as? String
         let change: InstalledChange = version == nil || version == ownVersion ? .newBuild : .newVersion
         return InstalledBuild(change: change, version: version)
     }

@@ -15,6 +15,8 @@ pub enum UpdateKind {
     NewBuild,
     /// 版本号也不同。
     NewVersion,
+    /// 磁盘上的包没换，新版本下载好了：退出时换上。
+    Downloaded,
 }
 
 impl UpdateInfo {
@@ -25,6 +27,9 @@ impl UpdateInfo {
                 format!("Sotty {} is installed. Restart to use it.", self.version)
             }
             UpdateKind::NewBuild => "A new build of Sotty is installed. Restart to use it.".into(),
+            UpdateKind::Downloaded => {
+                format!("Sotty {} is ready. Restart to update.", self.version)
+            }
         }
     }
 }
@@ -46,6 +51,10 @@ mod tests {
         assert_eq!(
             info(UpdateKind::NewBuild).tooltip(),
             "A new build of Sotty is installed. Restart to use it."
+        );
+        assert_eq!(
+            info(UpdateKind::Downloaded).tooltip(),
+            "Sotty 1.2 is ready. Restart to update."
         );
     }
 }

@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 31;
+pub const ABI_VERSION: u32 = 32;
 
 /// `sotty_string_s`：字节串，不以 \0 结尾。谁分配看用在哪里（头文件里写着）。
 #[repr(C)]
@@ -303,6 +303,7 @@ pub const HANDOFF_LAUNCH_FAILED: u8 = 2;
 pub const INSTALLED_SAME: u8 = 0;
 pub const INSTALLED_NEW_BUILD: u8 = 1;
 pub const INSTALLED_NEW_VERSION: u8 = 2;
+pub const INSTALLED_DOWNLOADED: u8 = 3;
 
 pub const FIND_SEARCHING: u32 = 1;
 pub const FIND_CAPPED: u32 = 2;
@@ -922,6 +923,7 @@ pub(crate) mod tests {
             b("SOTTY_INSTALLED_SAME", INSTALLED_SAME),
             b("SOTTY_INSTALLED_NEW_BUILD", INSTALLED_NEW_BUILD),
             b("SOTTY_INSTALLED_NEW_VERSION", INSTALLED_NEW_VERSION),
+            b("SOTTY_INSTALLED_DOWNLOADED", INSTALLED_DOWNLOADED),
             c("SOTTY_FIND_SEARCHING", FIND_SEARCHING),
             c("SOTTY_FIND_CAPPED", FIND_CAPPED),
             c("SOTTY_FIND_TOO_LONG", FIND_TOO_LONG),

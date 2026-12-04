@@ -173,6 +173,18 @@
 - **归属**（sotty-9c 同意）：chrome.rs、tabbar.rs、sotty-render 的图标归 sotty-9c，【推断，9c】连测试约 300–500 行；`RESTART` 命令和"装了新版本"的状态归 sotty-d9（appcore 的 session）；Swift 的菜单项、监视包、无障碍的新种类归 sotty-e2。
 - **自动验证**：都是纯函数和进程内的测试。chrome 的布局对每种位置、滑动中途、全屏（含 `shift_down`）、挤到最窄、窄窗口都断言角落的矩形，折叠时宽度为 0，tab 区不和它重叠，拖动区不含它，最小尺寸放得下 footer；拖 tab 在 footer 上松手的落点；命中和 tooltip 对角落的每个控件各测一次；A2b 的查询里角落的元素排在最后；Swift 的监视用临时目录（`/private/tmp` 下）里挪包、换 `Info.plist` 来测，不碰 /Applications。
 
+#### 2.5.6 检查更新（2026-12-04 用户定）
+
+用户定：以后 Mac 上的 Sotty 都是发 release、在 Sotty 里点角落的按钮更新；release 放在 `sotty-org`（公开，源码仓库还是私有）；不做测试版通道；先做检查更新，再用它发版。
+
+- **来源**：`https://api.github.com/repos/sotty-org/sotty/releases/latest`。tag 是 `v<版本号>`，资产里有 `Sotty-<版本号>.dmg`（`asc notarize sotty` 打的、公证过的那个）。版本号按数字逐段比，比自己新才下载。
+- **谁检查**：只有 Developer ID 签名、装在 `/Applications` 或 `~/Applications` 下的发布版（`Updater.forRunningApp`）。开发时的构建满足不了发布版的签名要求，不查。启动后 1 分钟查一次，之后每 6 小时一次。
+- **核对**（D6）：DMG 只读挂载（`-nobrowse`，Finder 里看不见），取出 `Sotty.app`。新包必须满足正在跑的自己的签名要求（同一个 bundle id、同一个团队的 Developer ID），严格校验里面每一层代码，并且公证过；`Info.plist` 的版本号要和 release 的一样。都过了才放进 `~/Library/Caches/com.hjdmlabs.sotty/Updates/<版本号>/`，报给 Rust：`SOTTY_INSTALLED_DOWNLOADED`（ABI 32），tooltip "Sotty 0.2.0 is ready. Restart to update."。磁盘上的包换了（§2.5.1 那一行）和下载好了同时有时报磁盘上的。
+- **什么时候换**：`/Applications` 里的包在退出时才换（`applicationWillTerminate`，Rust 释放以后）：点角落的按钮重启时，换完再打开的就是新包；平时 ⌘Q 也换，下次打开是新的。正在跑的进程不会读到换了的包（§2.4 说的懒加载资源的问题）。旧包挪进缓存目录（`previous.app`），下次检查时清掉；挪不进去或者新包放不上时挪回去，照旧打开。磁盘上的已经一样新（中间手动装过）就不换。
+- **验证**【实测，2026-12-04】：用真代码（`Updater.swift`、`InstalledBuild.swift`）编的小程序，本地 feed 指向 v0.1.0 的正式 DMG、假装自己是 0.0.9，换的是临时目录里的假包：下载、挂载、核对、换上都成了，换上的包 `codesign --verify --deep --strict` 通过，旧包在 `previous.app`，没留挂载。Apple Development 签名的包（-67050）、改了一个文件的正式包（-67054）都被拒，版本号一样时不下载，三次磁盘上的包都没动。
+- **复查以后补的**：包或者它所在的目录不能写时不检查（按钮出来了却装不上）；换包前磁盘上的必须还是自己（按 CDHash，中间手动装了别的构建、读不出 CDHash 的没签名构建都不动），下载好的包再核对一次；下载更新的版本时先撤掉按钮；挂载前先卸掉上次没卸的。【实测】磁盘上是 Apple Development 构建或者没签名的构建时不换，缓存里的包被改了一个文件以后换之前被拒（-67054）。退出时这次复核约 0.1 s（`codesign --verify --deep --strict` 加签名要求，3 次）。
+- **还没验证**：真 app 里的定时检查、角落按钮的显示和文案、退出时换包再打开。要等第一个带检查更新的版本装上以后，再发一个新版本来走一遍。
+
 ## 3. 流程
 
 ### 3.1 总览

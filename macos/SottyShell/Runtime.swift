@@ -298,13 +298,32 @@ final class Runtime {
         let watcher = InstalledBuildWatcher(bundle: bundle, own: own, ownVersion: ownVersion, settle: settle) {
             [weak self] build in
             MainActor.assumeIsolated {
-                guard let self, let app = self.app else { return }
-                self.setInstalledVersion(app, build)
+                self?.installed = build
+                self?.reportUpdate()
             }
         }
         guard watcher.start() else { return false }
         installedWatcher = watcher
         return true
+    }
+
+    /// 磁盘上的包换了没有（监视器报的），和下载好的新版本（Updater）。两个都有时报磁盘上的：点了马上能用。
+    private var installed = InstalledBuild.same
+    private var downloaded: String?
+    private var reported = InstalledBuild.same
+
+    /// Updater 下载好了这个版本；nil 是之前报的不能用了。
+    func updateDownloaded(_ version: String?) {
+        downloaded = version
+        reportUpdate()
+    }
+
+    private func reportUpdate() {
+        let now = installed.change != .same
+            ? installed : downloaded.map { InstalledBuild(change: .downloaded, version: $0) } ?? .same
+        guard now != reported, let app else { return }
+        reported = now
+        setInstalledVersion(app, now)
     }
 
     // MARK: 网络环境

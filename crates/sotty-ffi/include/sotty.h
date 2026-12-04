@@ -84,6 +84,8 @@
  * SOTTY_A11Y_ITEM_SHARE（7），sotty_remote_open、sotty_remote_event、sotty_remote_close、
  * sotty_app_set_network，argv_json 的 remote_store 键，应用菜单多一项 "Share to iPhone…"（菜单 JSON
  * 的格式不变，app_items 里可以有 separator）。只追加。
+ *
+ * ABI 32 加了检查更新（交接设计 §2.5.6）：SOTTY_INSTALLED_DOWNLOADED（3）。只追加。
  */
 
 #ifndef SOTTY_H
@@ -97,7 +99,7 @@
 extern "C" {
 #endif
 
-#define SOTTY_ABI_VERSION 31
+#define SOTTY_ABI_VERSION 32
 
 /* ---- 句柄 ---------------------------------------------------------------------------- */
 
@@ -1762,6 +1764,7 @@ typedef enum {
     SOTTY_INSTALLED_SAME = 0,        /* 磁盘上的包和自己是同一个构建（或者包不在、读不了） */
     SOTTY_INSTALLED_NEW_BUILD = 1,   /* 构建不同，版本号一样（开发期间每次 --install 都是这样） */
     SOTTY_INSTALLED_NEW_VERSION = 2, /* 构建不同，版本号也不同 */
+    SOTTY_INSTALLED_DOWNLOADED = 3,  /* 磁盘上的没换，新版本下载好了，退出时换上（ABI 32，设计 §2.5.6） */
 } sotty_installed_e;
 
 /*
@@ -1771,8 +1774,9 @@ typedef enum {
  *   显示不显示。
  * - version 是新包的 CFBundleShortVersionString（\0 结尾的 UTF-8，只在调用期间有效），只用来显示：
  *   NEW_VERSION 时 tooltip 写 "Sotty 1.2 is installed. Restart to use it."；NEW_BUILD 时写
- *   "A new build of Sotty is installed. Restart to use it."，不用 version。SAME 时传 NULL（传了也不看）。
- *   NEW_VERSION 时 version 是 NULL、不是 UTF-8，或者清理以后是空的，当 NEW_BUILD。清理：去掉看不见
+ *   "A new build of Sotty is installed. Restart to use it."，不用 version；DOWNLOADED 时写
+ *   "Sotty 1.2 is ready. Restart to update."。SAME 时传 NULL（传了也不看）。
+ *   NEW_VERSION、DOWNLOADED 时 version 是 NULL、不是 UTF-8，或者清理以后是空的，当 NEW_BUILD。清理：去掉看不见
  *   的字符，超过 32 个字符时截断、末尾加 …。
  * Rust 下一次 tick 记进"有新版本"的状态，变了就重新排 chrome。只往队列里发消息，任何回调里都可以调。
  * Swift：
