@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let ownBuild = BuildIdentity.running()
     /// 普通重启起来的：旧进程写下的窗口（Relaunch.swift）。这次不接 AppKit 的窗口恢复。
     private var relaunched: RelaunchState?
+    /// 检查更新（Updater.swift）：发布版装在 Applications 里时才有。
+    private var updater: Updater?
 
     /// 设了 SOTTY_FRAME_BENCH：Rust（frame-stats feature）按时间表合成按键测帧，然后退出。窗口要
     /// 显示（被遮挡就不画），但不激活、不 makeKey，不抢用户正在用的应用的焦点。
@@ -101,6 +103,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { return }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         runtime.watchInstalledBuild(bundle: bundle, own: ownBuild, ownVersion: version)
+        guard let version else { return }
+        updater = Updater.forRunningApp(bundle: bundle, version: version) { [weak runtime] in
+            runtime?.updateDownloaded($0)
+        }
+        updater?.start()
     }
 
     /// AppKit 建回上次的终端窗口（TerminalWindowRestoration）。【文档】在 willFinishLaunching 之后、
@@ -144,6 +151,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let relaunch = runtime?.relaunchRequested == true ? runtime?.relaunchState() : nil
         retiredWindows = runtime?.shutdown(keepingWindows: true) ?? []
         runtime = nil
+        // 下载好的新版本在退出时换上：重启的话下面打开的就是新包。
+        updater?.install()
         if let relaunch {
             // 等新包起来的这段（最多 5 s）旧窗口先看不见。不 orderOut：那会改 AppKit 存的窗口状态。
             for controller in retiredWindows { controller.window.alphaValue = 0 }

@@ -846,6 +846,7 @@ fn installed_update(version: Option<&str>, change: u8) -> Option<UpdateInfo> {
         abi::INSTALLED_SAME => return None,
         abi::INSTALLED_NEW_BUILD => UpdateKind::NewBuild,
         abi::INSTALLED_NEW_VERSION => UpdateKind::NewVersion,
+        abi::INSTALLED_DOWNLOADED => UpdateKind::Downloaded,
         other => {
             warn!("sotty_app_set_installed_version: unknown change {other}; taken as same");
             return None;
@@ -855,6 +856,7 @@ fn installed_update(version: Option<&str>, change: u8) -> Option<UpdateInfo> {
     let version = version
         .map(|v| sanitize::clean(v, MAX_VERSION_CHARS))
         .unwrap_or_default();
+    // 说不出版本号时按"装了新构建"说；下载好的总有版本号（Swift 从 release 读的）。
     let kind = if version.is_empty() {
         UpdateKind::NewBuild
     } else {

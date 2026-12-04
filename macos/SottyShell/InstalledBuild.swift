@@ -14,6 +14,8 @@ enum InstalledChange: UInt8, Equatable {
     case newBuild = 1
     /// 构建不同，版本号也不同。
     case newVersion = 2
+    /// 磁盘上的没换，新版本下载好了，退出时换上（Updater.swift）。
+    case downloaded = 3
 }
 
 /// 一次比较的结果：change 和新包的版本号（same 时没有）。
