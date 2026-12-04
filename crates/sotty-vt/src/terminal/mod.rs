@@ -513,12 +513,14 @@ pub struct Terminal {
 impl Terminal {
     /// Mac 这边直接改状态的唯一入口（⌘K、换调色板、子进程退出、同步更新超时……）：不来自程序输出、
     /// 也不是改尺寸，副本重放不出来（用的是 Mac 的设置和时钟）。`change` 改了状态就返回 Some，流在这里
-    /// 断开，每个副本下一次读不到（`mirror_read` 返回 None），重取快照。程序输出和改尺寸由 `advance`、
+    /// 断开，位置也前进一格：之后哪个读者先重取快照、在新位置建了日志，停在旧位置的读者照样读不到
+    /// （`mirror_read` 返回 None），各自重取快照。程序输出和改尺寸由 `advance`、
     /// `resize` 记进流；别的改法都走这里，漏了的由副本的校验值（[`Terminal::mirror_digest`]）发现。
     fn host<R>(&mut self, change: impl FnOnce(&mut State) -> Option<R>) -> Option<R> {
         let changed = change(&mut self.st);
         if changed.is_some() {
             self.mirror = None;
+            self.pos += 1;
         }
         changed
     }

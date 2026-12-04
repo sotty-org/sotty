@@ -195,10 +195,11 @@ impl Subscription {
                             Some(end) => Next::Frames(end),
                             None => snapshot(&mut **core),
                         };
-                        let due = digest_at.elapsed() >= DIGEST_EVERY;
-                        let digest = core
-                            .mirror_digest()
-                            .filter(|&(at, _)| due && Some(at) != digested && next.reaches(at));
+                        // 整屏哈希不便宜：到点了才算。
+                        let digest = (digest_at.elapsed() >= DIGEST_EVERY)
+                            .then(|| core.mirror_digest())
+                            .flatten()
+                            .filter(|&(at, _)| Some(at) != digested && next.reaches(at));
                         (next, digest)
                     };
                     let digest = digest.map(|(seq, value)| {

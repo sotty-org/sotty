@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use sotty_core::{
-    GridSize, MouseTracking, RenderSnapshot, TermConfig, TerminalCore, ViewportScroll,
+    GridSize, MouseTracking, RenderSnapshot, TermConfig, TermEvent, TerminalCore, ViewportScroll,
 };
 use sotty_vt::Terminal;
 
@@ -13,8 +13,10 @@ pub struct Replica {
     seq: u64,
     /// 副本变了，要重画。
     pub(crate) dirty: bool,
-    /// 应答写到这里再丢掉，免得每次分配。
+    /// 应答和事件（标题、响铃、剪贴板……）取到这里再丢掉：副本不回应程序，也不通知用户，但内核里攒着
+    /// 不取会一直涨。
     replies: Vec<u8>,
+    events: Vec<TermEvent>,
 }
 
 /// 格子数取快照里的；格子的像素用 Mac 的（图片占几格按它算）。scrollback 上限要够大，不比 Mac
@@ -45,12 +47,15 @@ impl Replica {
             seq: 0,
             dirty: false,
             replies: Vec::new(),
+            events: Vec::new(),
         }
     }
 
     pub fn snapshot(&mut self, data: &[u8], seq: u64, cell: (u16, u16)) -> bool {
         match Terminal::import_state(&mut &data[..], config(cell)) {
-            Ok(t) => {
+            // 快照带着 Mac 那边滚到的位置；副本从最新的输出看起。
+            Ok(mut t) => {
+                t.scroll_viewport(ViewportScroll::Bottom);
                 self.term = Some(t);
                 self.seq = seq;
                 self.dirty = true;
@@ -67,7 +72,9 @@ impl Replica {
         };
         t.advance(data, Instant::now());
         t.take_replies(&mut self.replies);
+        t.drain_events(&mut self.events);
         self.replies.clear();
+        self.events.clear();
         self.seq += data.len() as u64;
         self.dirty = true;
         true
@@ -78,6 +85,8 @@ impl Replica {
             return false;
         };
         t.resize(size);
+        t.drain_events(&mut self.events);
+        self.events.clear();
         self.seq += 1;
         self.dirty = true;
         true

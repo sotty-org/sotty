@@ -135,7 +135,7 @@ pub enum ClearOutcome {
 }
 
 /// 远程副本流里的一帧（[`TerminalCore::mirror_snapshot`]）。流里的位置：输出按字节计，一次改尺寸计 1，
-/// `at` 是这一帧开始的位置。快照和改尺寸因此不会落在同一个位置上，副本分得清哪次改尺寸已经在快照里。
+/// Mac 直接改了状态（不进流，断开它）也计 1，`at` 是这一帧开始的位置。快照和改尺寸因此不会落在同一个位置上，副本分得清哪次改尺寸已经在快照里。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirrorFrame {
     /// `advance` 吃进的字节。相连的几次合成一帧。

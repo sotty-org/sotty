@@ -4,12 +4,23 @@
 
 use std::path::{Path, PathBuf};
 
+fn unreadable<T>(path: &Path, e: std::io::Error) -> T {
+    panic!("cannot read {}: {e}", path.display())
+}
+
+/// 目录里的 .rs 文件：只有它们编进解析。Finder 的 .DS_Store、编辑器的临时文件不算，不然两边哈希对不上。
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| unreadable(dir, e)) {
+        let path = entry.unwrap_or_else(|e| unreadable(dir, e)).path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        {
+            continue;
+        }
         if path.is_dir() {
             files(&path, out);
-        } else {
+        } else if path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
     }
@@ -18,8 +29,14 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn main() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = here.join("../..").canonicalize().unwrap();
-    let roots =
-        ["crates/sotty-vt/src", "crates/sotty-core/src", "Cargo.lock"].map(|r| workspace.join(r));
+    let roots = [
+        "crates/sotty-vt/src",
+        "crates/sotty-vt/Cargo.toml",
+        "crates/sotty-core/src",
+        "crates/sotty-core/Cargo.toml",
+        "Cargo.lock",
+    ]
+    .map(|r| workspace.join(r));
     let mut paths = Vec::new();
     for root in &roots {
         println!("cargo:rerun-if-changed={}", root.display());
@@ -45,7 +62,8 @@ fn main() {
     named.sort();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for (name, path) in named {
-        for b in name.bytes().chain([0]).chain(std::fs::read(path).unwrap()) {
+        let data = std::fs::read(path).unwrap_or_else(|e| unreadable(path, e));
+        for b in name.bytes().chain([0]).chain(data) {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
     }

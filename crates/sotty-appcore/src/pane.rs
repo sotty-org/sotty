@@ -772,6 +772,11 @@ impl Pane {
                     let size = core.grid_size().unwrap_or(self.size);
                     let capped =
                         lines.clamp(-i32::from(size.rows.max(1)), i32::from(size.rows.max(1)));
+                    // 坐标是手机说的：夹进格子里再报给程序。
+                    let point = sotty_core::ViewPoint {
+                        col: point.col.min(size.cols.saturating_sub(1)),
+                        row: point.row.min(size.rows.saturating_sub(1)),
+                    };
                     match mouse::wheel_target(&core.modes(), false) {
                         WheelTarget::Program => {
                             let event = sotty_core::MouseEvent {

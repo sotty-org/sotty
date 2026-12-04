@@ -3,6 +3,7 @@ name = "sotty-mobile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Sotty 的 iPhone 端核心：副本终端、渲染器和拖动的判断，C 接口给 Swift 外壳用"
 
 [lib]
