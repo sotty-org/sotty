@@ -94,6 +94,8 @@ pub(crate) struct Direct {
     pub peers: HashMap<u64, Peer>,
     pub catalog_at: Option<Instant>,
     pub fonts: crate::remote_fonts::Fonts,
+    /// 每个终端的副本日志占用（[`crate::remote_publish::MirrorUse`]），按终端 id。
+    pub mirrors: HashMap<u64, std::sync::Weak<crate::remote_publish::MirrorUse>>,
 }
 /// 一次 catalog 的内容（control 另算）；推送时整体比较，变了才发。
 #[derive(Clone, Default, PartialEq)]

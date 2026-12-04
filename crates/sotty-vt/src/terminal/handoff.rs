@@ -23,6 +23,17 @@ impl Terminal {
     /// 导出终端状态，写进 `w`。前提：这个 pane 的 PTY 已经停读，读到的字节都 advance 完了。只读，
     /// 不改终端：交接失败的话照常接着用。丢掉的东西（收到一半的序列……）在返回的报告里。
     pub fn export_state<W: Write>(&self, w: &mut W) -> io::Result<ExportReport> {
+        self.export_recent(w, usize::MAX)
+    }
+
+    /// 同 [`Terminal::export_state`]，但主屏的 scrollback 只带最近的至少 `history_rows` 行（整页地丢，
+    /// 见 `PageList::export_from`）。丢掉的行在导入的终端里按修剪掉算。给远程副本发快照用：几千行历史
+    /// 就够看，几万行的全部历史太大。
+    pub fn export_recent<W: Write>(
+        &self,
+        w: &mut W,
+        history_rows: usize,
+    ) -> io::Result<ExportReport> {
         let st = &self.st;
         let mut s = Sink::new(w)?;
         st.export_term(&mut s.out);
@@ -34,9 +45,10 @@ impl Terminal {
         st.status.export(&mut s.out);
         s.section(tag::STATUS)?;
         for screen in [&st.primary, &st.alt] {
-            screen.export(&mut s.out);
+            let from = screen.pages.export_from(history_rows);
+            screen.export(from, &mut s.out);
             s.section(tag::SCREEN)?;
-            for i in 0..screen.pages.page_count() {
+            for i in from..screen.pages.page_count() {
                 screen.pages.export_page(i, &mut s.out);
                 s.section(tag::PAGE)?;
             }

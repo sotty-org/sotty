@@ -1449,7 +1449,7 @@ mod tests {
     }
 
     /// 设备丢了、暂存块映射不出来：这次上传整个丢掉、计一次错误，下次整块重传（行槽表也是）
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn upload_retries_everything_when_staging_cannot_be_mapped() {
         use crate::gpu::{GpuContext, GpuErrorPolicy};

@@ -3,15 +3,15 @@
 //!
 //! 坐标一律是逻辑像素，渲染器负责乘 scale 并对齐到物理像素。
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) mod draw;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 use crate::font::ui_text::UiTextSystem;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub use crate::font::ui_text::{UiFont, Weight};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -229,7 +229,7 @@ pub(crate) enum Cmd {
 /// 画出来的不一样（审查 #3 实测 "Claude Code" 截断后差 6 个逻辑像素，会压到关闭按钮）。
 #[derive(Clone)]
 pub struct TextMeasurer {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub(crate) system: Arc<UiTextSystem>,
     /// 当前 scale factor（f32 的位），由 Renderer 在 scale 变化时更新，所有测量器共享
     pub(crate) scale: Arc<AtomicU32>,
@@ -242,7 +242,7 @@ impl TextMeasurer {
         f32::from_bits(self.scale.load(Ordering::Relaxed))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn measure(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
         let s = self.scale();
         let l = self.system.layout(
@@ -308,7 +308,7 @@ impl UiCmds {
     }
 
     /// `origin` 是基线左端。返回实际画出的尺寸，app 据此放后面的元素、算点击区域。
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn text(
         &mut self,
         origin: [f32; 2],
@@ -352,7 +352,7 @@ impl UiCmds {
     }
 
     /// 只量不画：和 [`UiCmds::text`] 同一套排版，返回它会返回的尺寸。靠右对齐之类要先知道宽度时用
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn measure(&self, text: &str, style: &TextStyle, layout: TextLayout) -> TextMetrics {
         self.measurer.measure(text, style, layout)
     }
@@ -405,7 +405,7 @@ impl Animated<'_> {
         self.wrap(Cmd::Icon { rect, icon, color });
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     pub fn text(
         &mut self,
         origin: [f32; 2],

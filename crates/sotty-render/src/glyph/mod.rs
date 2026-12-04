@@ -666,5 +666,5 @@ impl<B: FontBackend> Glyphs<B> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 mod tests;

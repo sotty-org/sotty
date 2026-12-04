@@ -303,12 +303,42 @@ impl ListImport {
 }
 
 impl PageList {
-    /// 导出的头一段：列数、行数、修剪掉的行数、页数。之后每页一段，见 [`PageList::export_page`]。
-    pub(crate) fn export_head(&self, out: &mut Out) {
+    /// 导出时从第几页开始，至少留 `history_rows` 行历史。整页地丢最老的；留下的第一行是软换行接下来的
+    /// 续行时多留一页（最多几页），副本里不出现半截的逻辑行（resize 时它会重排得和主副本不同）。没有 scrollback
+    /// 时不丢：那时最后一页里藏着的行另有算法（[`PageList::hidden`]）。
+    pub(crate) fn export_from(&self, history_rows: usize) -> usize {
+        if !self.keeps_history() {
+            return 0;
+        }
+        let mut kept = history_rows.saturating_add(self.rows.into());
+        let mut from = self.pages.len();
+        while from > 0 && kept > 0 {
+            from -= 1;
+            kept = kept.saturating_sub(self.pages[from].rows().len());
+        }
+        // 最多多留 `MAX_BACKOFF` 页：一条巨大的单行（几 MB 的单行 JSON）不能把整个历史都带上。
+        const MAX_BACKOFF: usize = 4;
+        for _ in 0..MAX_BACKOFF {
+            let continues = self.pages[from]
+                .rows()
+                .first()
+                .is_some_and(|r| r.flags.contains(super::RowFlags::WRAP_CONT));
+            if from == 0 || !continues {
+                break;
+            }
+            from -= 1;
+        }
+        from
+    }
+
+    /// 导出的头一段：列数、行数、修剪掉的行数、页数，从第 `from` 页（[`PageList::export_from`]）起。
+    /// 之前的页按修剪掉算，行的稳定编号不变。之后每页一段，见 [`PageList::export_page`]。
+    pub(crate) fn export_head(&self, from: usize, out: &mut Out) {
+        let skipped: usize = self.pages.iter().take(from).map(|s| s.rows().len()).sum();
         out.u(self.cols.into());
         out.u(self.rows.into());
-        out.u(self.pruned);
-        out.u(self.pages.len() as u64);
+        out.u(self.pruned + skipped as u64);
+        out.u((self.pages.len() - from) as u64);
     }
 
     pub(crate) fn page_count(&self) -> usize {

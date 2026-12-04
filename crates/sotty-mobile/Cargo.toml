@@ -1,0 +1,18 @@
+[package]
+name = "sotty-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Sotty 的 iPhone 端核心：副本终端、渲染器和拖动的判断，C 接口给 Swift 外壳用"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+sotty-core = { path = "../sotty-core" }
+sotty-vt = { path = "../sotty-vt" }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+sotty-render = { path = "../sotty-render" }
+wgpu = "30.0.1"

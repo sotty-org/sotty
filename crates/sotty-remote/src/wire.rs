@@ -72,6 +72,22 @@ pub enum Request {
         lease: u64,
         tab: u64,
     },
+    /// 订阅一个终端的副本流（`docs/design/remote-replica.md` §3）。`replica` 是客户端内核的副本版本（源码的哈希），
+    /// 必须和这个终端的内核相同，否则回 `Unsupported`；`from` 是断线前读到的位置，接得上就只补后面的，否则先发快照。
+    /// 回 `watching`，之后是这个 view 的 `mirror`。
+    Mirror {
+        id: u64,
+        terminal: u64,
+        replica: String,
+        #[serde(default)]
+        from: Option<u64>,
+    },
+    /// 副本已经用到了 `seq`。Host 每个 view 只发出有限的未确认数据（`MIRROR_WINDOW`）。不回复。
+    MirrorAck {
+        id: u64,
+        view: u64,
+        seq: u64,
+    },
 }
 impl Request {
     pub fn id(&self) -> u64 {
@@ -87,7 +103,9 @@ impl Request {
             | Self::Resize { id, .. }
             | Self::Font { id, .. }
             | Self::NewTab { id, .. }
-            | Self::CloseTab { id, .. } => *id,
+            | Self::CloseTab { id, .. }
+            | Self::Mirror { id, .. }
+            | Self::MirrorAck { id, .. } => *id,
         }
     }
     /// 新建、关闭 tab：每个连接共用一份在途和速率额度。
@@ -99,10 +117,26 @@ impl Request {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
-    Text { text: String },
-    Paste { text: String },
-    Key { key: String, mods: u8 },
-    Focus { focused: bool },
+    Text {
+        text: String,
+    },
+    Paste {
+        text: String,
+    },
+    Key {
+        key: String,
+        mods: u8,
+    },
+    Focus {
+        focused: bool,
+    },
+    /// 手机上竖着拖了 `lines` 行（正数往回看），手指在 (`col`, `row`)。Host 按终端当前的模式发给程序
+    /// （鼠标上报）或转成方向键，和 Mac 上的滚轮一样；该滚视口的时候什么也不发（手机滚自己的副本）。
+    Wheel {
+        lines: i32,
+        col: u16,
+        row: u16,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -165,7 +199,47 @@ pub enum Response {
         id: u64,
         tab: u64,
     },
+    /// 一个 view 的副本流，按顺序：快照之后接着它的位置，后面每帧接着前一帧。
+    Mirror {
+        view: u64,
+        frames: Vec<MirrorFrame>,
+    },
 }
+
+/// 副本流的一帧。`seq` 是这一帧开始的位置：输出按字节计，一次改尺寸计 1。`data` 是 base64。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MirrorFrame {
+    /// Host 内核的导出（只带最近一段历史），副本整个换成它；`seq` 是它在流里的位置。格子的像素
+    /// 尺寸不在导出里，副本按这里的建（图片占几格按它算）。
+    Snapshot {
+        seq: u64,
+        data: String,
+        cell_width: u16,
+        cell_height: u16,
+    },
+    Output {
+        seq: u64,
+        data: String,
+    },
+    Resize {
+        seq: u64,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+    },
+    /// 流到 `seq` 为止时 Host 状态的校验值（`Terminal::replica_digest`，16 位十六进制）。副本到了同一个
+    /// 位置算自己的，对不上就是哪里漏了：丢掉副本，不带 `from` 重新订阅。
+    Digest {
+        seq: u64,
+        value: String,
+    },
+}
+
+/// 每个 view 最多发出这么多还没确认的输出（快照另算），和最多这么多条还没确认的 `mirror`。
+pub const MIRROR_WINDOW: usize = 512 << 10;
+pub const MIRROR_IN_FLIGHT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

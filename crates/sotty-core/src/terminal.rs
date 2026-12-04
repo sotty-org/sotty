@@ -134,6 +134,32 @@ pub enum ClearOutcome {
     ClearedAtPrompt,
 }
 
+/// 远程副本流里的一帧（[`TerminalCore::mirror_snapshot`]）。流里的位置：输出按字节计，一次改尺寸计 1，
+/// Mac 直接改了状态（不进流，断开它）也计 1，`at` 是这一帧开始的位置。快照和改尺寸因此不会落在同一个位置上，副本分得清哪次改尺寸已经在快照里。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirrorFrame {
+    /// `advance` 吃进的字节。相连的几次合成一帧。
+    Output { at: u64, bytes: Vec<u8> },
+    /// `resize` 的尺寸，连同格子的像素：图片占几格、放图以后光标走几行按它算，副本要和宿主一样。
+    Resize { at: u64, size: GridSize },
+}
+
+impl MirrorFrame {
+    pub fn at(&self) -> u64 {
+        match self {
+            MirrorFrame::Output { at, .. } | MirrorFrame::Resize { at, .. } => *at,
+        }
+    }
+
+    /// 这一帧之后的位置。
+    pub fn end(&self) -> u64 {
+        match self {
+            MirrorFrame::Output { at, bytes } => at + bytes.len() as u64,
+            MirrorFrame::Resize { at, .. } => at + 1,
+        }
+    }
+}
+
 /// [`TerminalCore::compress_step`] 的结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressStep {
@@ -387,6 +413,39 @@ pub trait TerminalCore: Send {
     /// 宿主放锁以后接着调。
     fn compress_step(&mut self) -> CompressStep {
         CompressStep::Unsupported
+    }
+
+    /// 远程副本的快照（`docs/design/remote-replica.md` §3）：把只带最近 `history_rows` 行历史的状态导出到
+    /// `snapshot`，返回它在流里的位置。第一次调用时开始记流：之后的 `advance`、`resize` 按顺序记进一段
+    /// 最多 `keep` 字节输出的日志，每个副本用 `mirror_read` 从自己的位置读。不支持的内核返回 None。
+    fn mirror_snapshot(
+        &mut self,
+        _snapshot: &mut Vec<u8>,
+        _history_rows: usize,
+        _keep: usize,
+    ) -> Option<u64> {
+        None
+    }
+    /// 从位置 `from` 往后的帧，输出最多 `max_bytes` 字节，追加到 `out`，返回读到的位置。`from` 已经
+    /// 被挤出日志（副本落后太多）或者流没开着时返回 None：这个副本要重新取快照。
+    fn mirror_read(
+        &self,
+        _from: u64,
+        _out: &mut Vec<MirrorFrame>,
+        _max_bytes: usize,
+    ) -> Option<u64> {
+        None
+    }
+    /// 不再有副本时停止记流，放掉日志。
+    fn mirror_stop(&mut self) {}
+    /// 副本的版本：内核源码的哈希。副本报的一样才给它流；不支持副本的内核返回 None。
+    fn replica_version(&self) -> Option<&'static str> {
+        None
+    }
+    /// 流的末尾位置和这时副本该有的状态的校验值，副本在同一个位置比对；流没开着、或者正在同步更新
+    /// （画面不该看）时返回 None。
+    fn mirror_digest(&self) -> Option<(u64, u64)> {
+        None
     }
 }
 

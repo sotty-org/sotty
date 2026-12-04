@@ -375,3 +375,36 @@ fn oversized_screen_is_refused() {
     );
     assert!(largest < 1 << 20, "分配了 {largest} 字节");
 }
+
+/// 视口顶行和整屏：先滚到最上面看一眼，再回到底部看一眼。
+fn top_and_screen(t: &mut Terminal) -> (sotty_core::Row, Vec<sotty_core::Row>) {
+    use sotty_core::{RenderSnapshot, ViewportScroll};
+    let mut snap = RenderSnapshot::default();
+    t.scroll_viewport(ViewportScroll::Top);
+    t.snapshot(&mut snap);
+    let top = snap.rows[0].clone();
+    let mut snap = RenderSnapshot::default();
+    t.scroll_viewport(ViewportScroll::Bottom);
+    t.snapshot(&mut snap);
+    (top, snap.rows)
+}
+
+#[test]
+fn recent_export_keeps_whole_lines_and_the_screen() {
+    // 每条逻辑行 '#' 开头、软换行成三行，整页丢弃时多半会切在一条的中间。
+    let mut t = Terminal::new(config(80, 24));
+    for i in 0..3000 {
+        t.advance(
+            format!("#{i} {}\r\n", "x".repeat(200)).as_bytes(),
+            Instant::now(),
+        );
+    }
+    let mut out = Vec::new();
+    t.export_recent(&mut out, 500).unwrap();
+    let mut recent = import(&out).unwrap();
+    assert!(recent.history() >= 500 && recent.history() < t.history());
+    assert!(out.len() < export(&t).len() / 4);
+    let (top, screen) = top_and_screen(&mut recent);
+    assert_eq!(top.cells[0].ch, '#', "顶行是半截的逻辑行");
+    assert_eq!(screen, top_and_screen(&mut t).1);
+}

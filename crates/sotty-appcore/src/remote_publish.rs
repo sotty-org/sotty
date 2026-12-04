@@ -2,7 +2,8 @@
 use crate::pane::SharedCore;
 use sotty_core::{CellFlags, ColorKind, RenderSnapshot, Rgb, ViewRead, ViewRequest, ViewStart};
 use sotty_remote::{Responses, wire};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,8 @@ impl Signal {
 
 pub(crate) struct Subscription {
     signal: Arc<Signal>,
+    /// 副本流的 view（[`Subscription::mirror`]）：手机确认到的位置。
+    acked: Option<Arc<AtomicU64>>,
 }
 impl Subscription {
     pub fn start(
@@ -138,7 +141,222 @@ impl Subscription {
                 }
             })?;
         signal.notify();
-        Ok(Self { signal })
+        Ok(Self {
+            signal,
+            acked: None,
+        })
+    }
+
+    /// 副本流的 view（`docs/design/remote-replica.md` §3）：先发快照（`from` 还在内核日志里就不发），之后
+    /// 按顺序发帧。每个 view 最多 [`wire::MIRROR_WINDOW`] 字节、[`wire::MIRROR_IN_FLIGHT`] 条没确认；落后到
+    /// 日志外面就重发快照。`uses` 是这个终端的日志占用（[`MirrorUse::get`]）。
+    pub fn mirror(
+        core: SharedCore,
+        signal: Arc<Signal>,
+        view: u64,
+        from: Option<u64>,
+        uses: Arc<MirrorUse>,
+        responses: Responses,
+    ) -> std::io::Result<Self> {
+        let wake = signal.clone();
+        let acked = Arc::new(AtomicU64::new(0));
+        let seen = acked.clone();
+        std::thread::Builder::new()
+            .name("sotty-remote-mirror".into())
+            .spawn(move || {
+                // 日志的占用跟着这个线程：线程最后一轮做完才放，不会放掉以后又被它的快照开起来。
+                let _uses = uses;
+                let mut pos = from;
+                // 上一份快照的位置。手机的确认只在 [base, pos] 里算数：快照以前的、别的流的
+                // （Mac 重启以后带着旧位置重连）都不能把窗口算到别处去。
+                let mut base = from.unwrap_or(0);
+                // 发出去还没确认的每条 `mirror` 的末尾位置。
+                let mut sent = VecDeque::new();
+                let mut raw = Vec::new();
+                let mut after = Instant::now();
+                // 上一次带校验值的位置和时间：追上流尾、流又往前走了，最多每 [`DIGEST_EVERY`] 带一次。
+                let (mut digested, mut digest_at) = (None, Instant::now());
+                while wake.next(after) {
+                    let acked = seen
+                        .load(Ordering::Acquire)
+                        .clamp(base, pos.unwrap_or(base).max(base));
+                    while sent.front().is_some_and(|&end| end <= acked) {
+                        sent.pop_front();
+                    }
+                    let window = pos.map_or(0, |p: u64| {
+                        wire::MIRROR_WINDOW.saturating_sub(p.saturating_sub(acked) as usize)
+                    });
+                    if sent.len() >= wire::MIRROR_IN_FLIGHT || pos.is_some() && window == 0 {
+                        continue; // 等确认来唤醒
+                    }
+                    let (next, digest) = {
+                        let mut core = core.lock();
+                        let next = match pos.and_then(|p| core.mirror_read(p, &mut raw, window)) {
+                            Some(end) => Next::Frames(end),
+                            None => snapshot(&mut **core),
+                        };
+                        // 整屏哈希不便宜：到点了才算。
+                        let digest = (digest_at.elapsed() >= DIGEST_EVERY)
+                            .then(|| core.mirror_digest())
+                            .flatten()
+                            .filter(|&(at, _)| Some(at) != digested && next.reaches(at));
+                        (next, digest)
+                    };
+                    let digest = digest.map(|(seq, value)| {
+                        (digested, digest_at) = (Some(seq), Instant::now());
+                        wire::MirrorFrame::Digest {
+                            seq,
+                            value: format!("{value:016x}"),
+                        }
+                    });
+                    let (end, mut frames) = match next {
+                        Next::Frames(end) if raw.is_empty() && digest.is_none() => {
+                            pos = Some(end);
+                            continue;
+                        }
+                        Next::Frames(end) => {
+                            (end, raw.drain(..).map(wire_frame).collect::<Vec<_>>())
+                        }
+                        Next::Snapshot(seq, data, (cell_width, cell_height)) => {
+                            base = seq;
+                            sent.clear();
+                            let frame = wire::MirrorFrame::Snapshot {
+                                seq,
+                                data: b64(&data),
+                                cell_width,
+                                cell_height,
+                            };
+                            (seq, vec![frame])
+                        }
+                        Next::TooLarge => {
+                            let _ = responses.send(wire::Response::Error {
+                                id: None,
+                                code: "StateTooLarge".into(),
+                                message: "This terminal view exceeds the direct connection limit."
+                                    .into(),
+                            });
+                            break;
+                        }
+                    };
+                    frames.extend(digest);
+                    pos = Some(end);
+                    sent.push_back(end);
+                    if responses
+                        .send(wire::Response::Mirror { view, frames })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    after = Instant::now() + Duration::from_millis(8);
+                }
+            })?;
+        signal.notify();
+        Ok(Self {
+            signal,
+            acked: Some(acked),
+        })
+    }
+
+    /// 手机确认到 `seq`；放开等着窗口的发送。
+    pub fn ack(&self, seq: u64) {
+        if let Some(acked) = &self.acked {
+            // 同一条连接上的确认按顺序到，最后一个就是最新的。
+            acked.store(seq, Ordering::Release);
+            self.signal.notify();
+        }
+    }
+}
+
+/// 一个终端的副本日志的占用：内核从第一份副本快照起留着日志，最后一个副本 view 的线程退出时
+/// （这个占用 drop 时）放掉。新订阅和最后一个线程退出交错时，新订阅的日志可能被放掉一次：它下一次
+/// 读不到就重发快照，日志重新开起来。
+pub(crate) struct MirrorUse(SharedCore);
+impl MirrorUse {
+    /// 这个终端现有的占用，没有就新建。`table` 按终端 id 记，顺手清掉已经放掉的。
+    pub fn get(
+        table: &mut std::collections::HashMap<u64, Weak<MirrorUse>>,
+        terminal: u64,
+        core: &SharedCore,
+    ) -> Arc<MirrorUse> {
+        table.retain(|_, w| w.strong_count() > 0);
+        if let Some(uses) = table.get(&terminal).and_then(Weak::upgrade) {
+            return uses;
+        }
+        let uses = Arc::new(MirrorUse(core.clone()));
+        table.insert(terminal, Arc::downgrade(&uses));
+        uses
+    }
+}
+impl Drop for MirrorUse {
+    fn drop(&mut self) {
+        self.0.lock().mirror_stop();
+    }
+}
+
+/// 快照最多这么大（导出的原始字节）；base64 以后还在一帧的上限以内。
+const SNAPSHOT_MAX: usize = 2 << 20;
+/// 内核日志留多少输出：手机断开这么多以内重连，只补缺的。
+const MIRROR_LOG: usize = 1 << 20;
+
+/// 流往前走了以后，最多这么久带一次校验值。
+const DIGEST_EVERY: Duration = Duration::from_millis(250);
+
+/// 副本 view 下一次发什么。
+enum Next {
+    /// 日志里读到了这个位置（可能没有新帧）。
+    Frames(u64),
+    /// 接不上，重发快照：(位置, 导出, 格子的像素)。
+    Snapshot(u64, Vec<u8>, (u16, u16)),
+    /// 连只带一屏的快照都超过 [`SNAPSHOT_MAX`]，或者内核不支持副本。
+    TooLarge,
+}
+
+impl Next {
+    /// 这一批发完以后副本到了位置 `at`。
+    fn reaches(&self, at: u64) -> bool {
+        match *self {
+            Next::Frames(end) | Next::Snapshot(end, ..) => end == at,
+            Next::TooLarge => false,
+        }
+    }
+}
+
+/// 带尽量多的历史、又不超过 [`SNAPSHOT_MAX`] 的快照。
+fn snapshot(core: &mut dyn sotty_core::TerminalCore) -> Next {
+    for rows in [5000, 1000, 200, 0] {
+        let mut data = Vec::new();
+        match core.mirror_snapshot(&mut data, rows, MIRROR_LOG) {
+            Some(seq) if data.len() <= SNAPSHOT_MAX => {
+                let cell = core
+                    .grid_size()
+                    .map_or((0, 0), |g| (g.cell_width_px, g.cell_height_px));
+                return Next::Snapshot(seq, data, cell);
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    Next::TooLarge
+}
+
+fn b64(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+fn wire_frame(f: sotty_core::MirrorFrame) -> wire::MirrorFrame {
+    match f {
+        sotty_core::MirrorFrame::Output { at, bytes } => wire::MirrorFrame::Output {
+            seq: at,
+            data: b64(&bytes),
+        },
+        sotty_core::MirrorFrame::Resize { at, size } => wire::MirrorFrame::Resize {
+            seq: at,
+            cols: size.cols,
+            rows: size.rows,
+            cell_width: size.cell_width_px,
+            cell_height: size.cell_height_px,
+        },
     }
 }
 impl Drop for Subscription {
