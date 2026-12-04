@@ -26,14 +26,19 @@ struct TabTerminalView: View {
             if let tab, tab.panes.count > 1 { header(tab) }
             terminal
             if backend.isControlling {
-                if !composition.isEmpty {
-                    Text(composition).font(.body).lineLimit(2).padding(.horizontal, 12).padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.surface).accessibilityLabel("Composing: \(composition)")
-                }
+                // The text being composed covers the key bar instead of taking a row of its own: a row
+                // that comes and goes with every word resized the terminal twice per word, and the Mac
+                // redrew the program at each size.
                 KeyBar(modifiers: $modifiers, send: send, paste: { backend.input(.paste($0)) },
                        keyboardVisible: keyboardVisible,
                        toggleKeyboard: { session.cancelComposition(); keyboardVisible.toggle() })
+                .overlay {
+                    if !composition.isEmpty {
+                        Text(composition).font(.body).lineLimit(1).truncationMode(.head).padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                            .background(Theme.surface).accessibilityLabel("Composing: \(composition)")
+                    }
+                }
             }
         }
         .background(background.ignoresSafeArea())
