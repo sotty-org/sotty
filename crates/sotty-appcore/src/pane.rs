@@ -1249,7 +1249,23 @@ impl Pane {
                 .map(|p| p.to_string_lossy().into_owned()),
             pid: self.child_pid(),
             exited: self.exited.is_some(),
+            agent: self.session_agent(std::time::Instant::now()),
         }
+    }
+
+    /// `session.list` 里的 agent：认出的是谁、tab 图标依据的状态和它的来源。不看 `reveal`：
+    /// 这些就是 tab 上画出来的东西，只有别的 CLI 报的 app 名来自程序，清理过。
+    fn session_agent(&self, now: std::time::Instant) -> Option<sotty_ipc::SessionAgent> {
+        let kind = self
+            .agent
+            .agent()
+            .and_then(|k| crate::sanitize::detail_for_display(k.name()));
+        let state = self.agent.status(now).map(|s| s.state.name().to_owned());
+        (kind.is_some() || state.is_some()).then(|| sotty_ipc::SessionAgent {
+            kind,
+            state,
+            source: self.agent.source(now).map(|s| s.name().to_owned()),
+        })
     }
 
     /// 光标该不该闪：程序要求闪烁并且光标可见。输入法组字（preedit）期间常亮，不跟着

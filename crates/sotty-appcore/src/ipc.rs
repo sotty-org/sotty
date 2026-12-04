@@ -197,6 +197,7 @@ mod tests {
                 cwd: Some("/Users/u/src".into()),
                 pid: 42,
                 exited: false,
+                agent: None,
             }])
         }
     }

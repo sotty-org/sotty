@@ -333,7 +333,8 @@ fn remote_share(rest: &[&str]) -> Result<(), String> {
 }
 
 /// `sotty session list` 的一行：`* 1  <pane id>  pid 123  ~/src  title`。工作目录在主目录下
-/// 时缩写成 `~`，没有（Sotty 外面运行、拿不到）时是 `-`。
+/// 时缩写成 `~`，没有（Sotty 外面运行、拿不到）时是 `-`。前台有 agent 时，目录后面加一段
+/// `agy working (osc)`：谁、tab 图标依据的状态、状态的来源；收不到状态时是 `agy no status`。
 fn session_row(pane: &Value, home: Option<&Path>) -> String {
     let marker = if pane["active"] == true { "*" } else { " " };
     let exited = if pane["exited"] == true {
@@ -344,8 +345,21 @@ fn session_row(pane: &Value, home: Option<&Path>) -> String {
     let cwd = pane["cwd"]
         .as_str()
         .map_or_else(|| "-".to_owned(), |cwd| tilde(Path::new(cwd), home));
+    let agent = &pane["agent"];
+    let agent = if agent.is_object() {
+        let field = |key: &str| agent[key].as_str().map(printable);
+        let state = match (field("state"), field("source")) {
+            (Some(state), Some(source)) => format!("{state} ({source})"),
+            (Some(state), None) => state,
+            (None, _) => "no status".to_owned(),
+        };
+        let kind = field("kind").unwrap_or_else(|| "agent".to_owned());
+        format!("{kind} {state}  ")
+    } else {
+        String::new()
+    };
     format!(
-        "{marker} {}  {}  pid {}  {}  {}{exited}",
+        "{marker} {}  {}  pid {}  {}  {agent}{}{exited}",
         pane["tab_index"].as_u64().map_or(0, |i| i + 1),
         printable(pane["pane_id"].as_str().unwrap_or("?")),
         pane["pid"],
@@ -477,6 +491,18 @@ mod tests {
         assert_eq!(
             super::session_row(&pane("/tmp/\u{200d}\u{2065}\u{2070}".into()), home),
             "* 1  p1  pid 42  /tmp/\u{200d}\u{2065}\u{2070}  vim"
+        );
+        // 前台的 agent：状态和来源；认出了 agent 却没收到状态时要看得出来。
+        let mut working = pane("/tmp".into());
+        working["agent"] = serde_json::json!({"kind": "agy", "state": "working", "source": "osc"});
+        assert_eq!(
+            super::session_row(&working, home),
+            "* 1  p1  pid 42  /tmp  agy working (osc)  vim"
+        );
+        working["agent"] = serde_json::json!({"kind": "agy"});
+        assert_eq!(
+            super::session_row(&working, home),
+            "* 1  p1  pid 42  /tmp  agy no status  vim"
         );
     }
 

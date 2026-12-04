@@ -45,12 +45,7 @@ pub fn process_name(procs: &[ProcInfo], pgid: i32) -> Option<String> {
         .find(|p| i64::from(p.pid) == i64::from(pgid))
         .or_else(|| procs.first())?;
     if let Some(agent) = sotty_agents::process::classify(&leader.exe, &leader.argv) {
-        return Some(match agent.kind {
-            sotty_agents::AgentKind::Claude => "claude".to_owned(),
-            sotty_agents::AgentKind::Codex => "codex".to_owned(),
-            sotty_agents::AgentKind::Agy => "agy".to_owned(),
-            sotty_agents::AgentKind::Other(name) => name,
-        });
+        return Some(agent.kind.name().to_owned());
     }
     let base = |s: &str| {
         Path::new(s)

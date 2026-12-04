@@ -259,6 +259,16 @@ impl PaneAgent {
         })
     }
 
+    /// 认出来的 agent（进程探测、hook 或 OSC 7501 的 `app`），还没有任何状态时也有。
+    pub fn agent(&self) -> Option<&AgentKind> {
+        self.agent.as_ref()
+    }
+
+    /// `now` 时 [`status`](Self::status) 取自哪一路。
+    pub fn source(&self, now: Instant) -> Option<Source> {
+        self.chosen(now).map(|s| s.source)
+    }
+
     /// 不来新信号、只是时间往前走，[`status`](Self::status) 的结果也会变的那个时刻：
     /// 紧跟在 hook 后面的 OSC 在窗口结束时生效。调用方到时重画。
     pub fn next_change(&self, now: Instant) -> Option<Instant> {

@@ -167,6 +167,24 @@ pub struct SessionInfo {
     pub cwd: Option<String>,
     pub pid: u32,
     pub exited: bool,
+    /// 前台的 agent 和 tab 图标依据的状态；没有 agent 也没有状态时没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<SessionAgent>,
+}
+
+/// `session.list` 里一个 pane 的 agent。认出了 agent 却没有 `state`，说明 Sotty 没收到它的
+/// 任何状态（tab 上那一格空着，和 idle 一样）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAgent {
+    /// `claude`、`codex`、`agy`，别的 CLI 是它在 OSC 7501 里报的 app 名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `idle` / `working` / `blocked` / `done` / `error`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// 状态取自哪一路：`hook` / `osc` / `process`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 // 对端发来的名字截到 [`MAX_QUOTED`] 字节；payload、说明、标题、目录可能带命令行、路径：只给
@@ -229,6 +247,7 @@ impl std::fmt::Debug for SessionInfo {
             cwd,
             pid,
             exited,
+            agent,
         } = self;
         f.debug_struct("SessionInfo")
             .field("pane_id", pane_id)
@@ -238,6 +257,7 @@ impl std::fmt::Debug for SessionInfo {
             .field("cwd_bytes", &cwd.as_ref().map(String::len))
             .field("pid", pid)
             .field("exited", exited)
+            .field("agent", agent)
             .finish()
     }
 }
@@ -566,12 +586,13 @@ mod tests {
             cwd: Some("/secret".into()),
             pid: 42,
             exited: false,
+            agent: None,
         };
         assert_eq!(
             format!("{info:?}"),
             concat!(
                 r#"SessionInfo { pane_id: "pane", tab_index: 2, active: true, title_bytes: 15, "#,
-                r#"cwd_bytes: Some(7), pid: 42, exited: false }"#,
+                r#"cwd_bytes: Some(7), pid: 42, exited: false, agent: None }"#,
             )
         );
     }

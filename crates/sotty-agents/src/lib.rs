@@ -42,6 +42,16 @@ impl AgentKind {
             other => AgentKind::Other(other.to_owned()),
         }
     }
+
+    /// 给人和脚本看的名字；别的 CLI 是它报的 app 名，没清理过。
+    pub fn name(&self) -> &str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Agy => "agy",
+            AgentKind::Other(app) => app,
+        }
+    }
 }
 
 /// 等待用户处理的原因。Codex 的 blocked 不带原因，是 `None`。
@@ -78,6 +88,19 @@ impl std::fmt::Debug for AgentState {
     }
 }
 
+impl AgentState {
+    /// OSC 7501 里的状态名。
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Blocked(_) => "blocked",
+            Self::Done => "done",
+            Self::Error(_) => "error",
+        }
+    }
+}
+
 /// 信号来源，按可信度从高到低排列。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
@@ -87,6 +110,16 @@ pub enum Source {
     Osc = 1,
     /// hook 上报和 `sotty agent report`。
     Hook = 2,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Process => "process",
+            Self::Osc => "osc",
+            Self::Hook => "hook",
+        }
+    }
 }
 
 /// 一路信号说的一件事。
