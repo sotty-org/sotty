@@ -149,7 +149,10 @@ pub unsafe extern "C" fn sotty_view_set_present_with_transaction(v: *mut View, o
 /// `v` 有效。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sotty_view_invalidate(v: *mut View) {
-    unsafe { &*v }.wake.store(true, Ordering::Relaxed);
+    let v = unsafe { &mut *v };
+    v.wake.store(true, Ordering::Relaxed);
+    // 别的副本的行，和下一帧比不出挪动
+    v.drawn.clear();
 }
 
 /// 手机自己的字号下这块画布放得下的格子数和格子的像素：手机打字时按它改 Mac 上终端的尺寸。
@@ -230,7 +233,8 @@ pub unsafe extern "C" fn sotty_view_draw(v: *mut View, r: *mut Replica) -> bool 
 
 /// 上一次画的那帧比再前一帧，内容往下挪了几行（往回看的方向为正），看不出挪动时是 0。
 /// 全屏程序（Claude Code）收到滚轮后自己重画，外壳拖动时先把画面挪着，按这个数挪回来。
-/// 上下固定的栏不动、中间新出的行对不上，所以只数能对上的行；空行在哪都对得上，不算。
+/// 只看这一帧变了的非空行（上下固定的栏没变，空行在哪都对得上），过半数能在上一帧挪 k 行的位置找到就是 k。
+/// 左右分屏只滚一边时整行对不上，看不出来，外壳靠超时兜底。
 ///
 /// # Safety
 /// `v` 有效。
@@ -242,19 +246,22 @@ pub unsafe extern "C" fn sotty_view_moved(v: *const View) -> i32 {
         return 0;
     }
     let n = after.len() as i32;
+    let changed: Vec<i32> = (0..n)
+        .filter(|&i| {
+            let row = &after[i as usize];
+            *row != before[i as usize] && !row.cells.iter().all(|c| *c == Cell::BLANK)
+        })
+        .collect();
     let same = |k: i32| {
-        (0.max(k)..n.min(n + k))
-            .filter(|&i| {
-                let row = &after[i as usize];
-                !row.cells.iter().all(|c| *c == Cell::BLANK) && *row == before[(i - k) as usize]
-            })
+        changed
+            .iter()
+            .filter(|&&i| (0..n).contains(&(i - k)) && after[i as usize] == before[(i - k) as usize])
             .count()
     };
-    let still = same(0);
     (1..n / 2)
         .flat_map(|k| [k, -k])
         .map(|k| (same(k), k))
-        .filter(|&(m, _)| m >= 3 && m > still)
+        .filter(|&(m, _)| m >= 2 && m * 2 > changed.len())
         .max_by_key(|&(m, k)| (m, -k.abs()))
         .map_or(0, |(_, k)| k)
 }
