@@ -260,12 +260,13 @@ final class RelaunchTests: XCTestCase {
         XCTAssertTrue(exists(URL(fileURLWithPath: path)))
     }
 
-    /// 没有窗口要恢复（restore 是 never 之类）：不写文件，照常起，不带参数。
+    /// 没有窗口要恢复（restore 是 never 之类）：不写文件，照常起，只带参数名（新进程不当自己是多起的）。
     func testNothingToRestoreStartsWithoutAFile() throws {
         let seen = Opened()
         XCTAssertEqual(
             Relaunch.relaunch(RelaunchState(windows: []), bundle: bundle, dir: dir, open: opener(seen)), .launched)
-        XCTAssertEqual(seen.arguments, [])
+        XCTAssertEqual(seen.arguments, [Relaunch.argument])
+        XCTAssertNil(Relaunch.path(in: seen.arguments))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [])
     }
 }

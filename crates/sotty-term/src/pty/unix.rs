@@ -331,6 +331,11 @@ fn zsh_quote(s: &str) -> std::borrow::Cow<'_, str> {
     format!("'{}'", s.replace('\'', "'\\''")).into()
 }
 
+/// 运行中的 agent 会话给自己子进程设的变量（Claude Code 的 `CLAUDECODE`、`CLAUDE_CODE_*` 这些）。
+fn agent_session_marker(key: &str) -> bool {
+    matches!(key, "CLAUDECODE" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "AI_AGENT") || key.starts_with("CLAUDE_CODE_")
+}
+
 // Sotty: 子进程要检查的 fd 号的上界（不含）。
 //
 // app 里有 fd 不带 CLOEXEC：Metal 的 shader 缓存文件就是这样打开的，会以读写方式漏进每个
@@ -406,6 +411,14 @@ pub fn from_fd(config: &Options, master: OwnedFd, slave: OwnedFd) -> Result<Pty>
     // Sotty: 不注入 ALACRITTY_WINDOW_ID / WINDOWID。
     builder.env("USER", user.user);
     builder.env("HOME", user.home);
+    // Sotty: 从 agent 的 shell 里打开的 Sotty（`open -a Sotty`）环境里带着那个会话的标记，tab 里再起的
+    // Claude Code 会当自己是它的子会话，不存对话（2026-12-03、12-04 各丢过一次）。shell 的配置文件
+    // 和 config.env 里设的照样生效。
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(agent_session_marker) {
+            builder.env_remove(key);
+        }
+    }
     for (key, value) in &config.env {
         builder.env(key, value);
     }

@@ -7,6 +7,10 @@ import AppKit
 /// Sotty.app 的 main.swift 只调这一个函数。
 public enum SottyMain {
     public static func run() -> Never {
+        if anotherInstanceRunning() {
+            FileHandle.standardError.write(Data("Sotty is already running. Its command line tool is sotty-cli.\n".utf8))
+            exit(1)
+        }
         MainActor.assumeIsolated {
             registerDefaults()
             let app = NSApplication.shared
@@ -20,6 +24,26 @@ public enum SottyMain {
             }
         }
         exit(0)
+    }
+
+    /// 同一个 bundle id 的 Sotty 已经在跑。两个进程共用 AppKit 存的窗口状态，后起的那个让先起的之后存的
+    /// 都落不了盘（2026-12-04：在 shell 里跑 Contents/MacOS/sotty，文件名不分大小写，起的是第二个 Sotty；
+    /// 之后开的 14 个 tab 升级时没恢复）。Finder、Dock 打开时 LaunchServices 只激活在跑的那个，到不了
+    /// 这里。交接和重启时新旧进程本来就并存，带着它们的参数，不算；刚 ⌘Q 又马上打开时等旧的退完，最多 2 秒。
+    static func anotherInstanceRunning() -> Bool {
+        let arguments = CommandLine.arguments
+        guard !arguments.contains(Relaunch.argument), !arguments.contains(HandoffLauncher.argument),
+            let id = Bundle.main.bundleIdentifier
+        else { return false }
+        let me = getpid()
+        let deadline = Date().addingTimeInterval(2)
+        while NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: {
+            $0.processIdentifier != me && !$0.isTerminated
+        }) {
+            guard Date() < deadline else { return true }
+            usleep(100_000)
+        }
+        return false
     }
 
     /// 长按字母时不弹重音字符的选择框，照常连发（终端里要的是连发）。register 只在这个进程的
