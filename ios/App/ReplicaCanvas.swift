@@ -45,28 +45,42 @@ struct ReplicaCanvas: UIViewRepresentable {
 
 /// Draws a replica with the Mac's renderer on a Metal layer, once per display refresh when it changed.
 /// A vertical drag scrolls the replica's own history, or goes to the program when it asked for the
-/// wheel (full-screen apps) and the phone can type. A flick keeps scrolling and slows down the way a
-/// scroll view does; a touch stops it. (A pan has no momentum of its own; the Mac gets it from the
-/// trackpad's events.)
+/// wheel (full-screen apps) and the phone can type. Between whole lines the text follows the finger:
+/// the Metal layer is moved by the part of the drag not yet worth a line, and by lines sent to the
+/// program until its screen shows them. A flick keeps scrolling and slows down the way a scroll view
+/// does; a touch stops it; at rest the text glides onto a whole line.
 final class ReplicaView: UIView, UIGestureRecognizerDelegate {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
-    var replica: RustReplica? { didSet { carried = 0; momentum = nil; if let renderer { sotty_view_invalidate(renderer) } } }
+    var replica: RustReplica? {
+        didSet { carried = 0; unseen = 0; momentum = nil; if let renderer { sotty_view_invalidate(renderer) } }
+    }
     var geometryChanged: ((Geometry) -> Void)?
     var tapped: (() -> Void)?
     var swiped: ((Int) -> Void)?
     var wheel: ((Int, Int, Int) -> Void)?
+    private let canvas = CAMetalLayer()
     private var renderer: OpaquePointer?
     private var link: CADisplayLink?
     private var lastGeometry: Geometry?
+    private var dragging = false
+    /// The drag not yet worth a whole line, in points; dragging down is positive and shows older lines.
     private var carried: CGFloat = 0
+    /// Lines sent to the program as wheel input that its screen has not shown yet, and when the last went.
+    private var unseen = 0
+    private var sentAt: CFTimeInterval = 0
+    /// Where the finger last scrolled: wheel input names the cell under it.
+    private var lastPoint = CGPoint.zero
     /// After a flick: points per second, where the finger left, and when it last moved.
     private var momentum: (velocity: CGFloat, point: CGPoint, at: CFTimeInterval)?
     /// The share of its velocity a flick keeps per millisecond, as in a scroll view.
     private static let deceleration = UIScrollView.DecelerationRate.normal.rawValue
+    /// Below this many points per second a flick has stopped.
+    private static let restingSpeed: CGFloat = 20
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isOpaque = true; backgroundColor = UIColor(red: 0.067, green: 0.071, blue: 0.086, alpha: 1)
+        isOpaque = true; clipsToBounds = true
+        backgroundColor = UIColor(red: 0.067, green: 0.071, blue: 0.086, alpha: 1)
+        layer.addSublayer(canvas)
         isAccessibilityElement = true; accessibilityLabel = "Terminal Output"; accessibilityTraits = .staticText
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(didTap)))
         for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
@@ -82,6 +96,9 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     deinit { if let renderer { sotty_view_free(renderer) } }
 
     private var scale: CGFloat { window?.screen.scale ?? traitCollection.displayScale }
+    private var lineHeight: CGFloat { renderer.map { max(1, sotty_view_line_height($0) / scale) } ?? 16 }
+    /// Drags go to the program rather than the replica's history.
+    private var remote: Bool { wheel != nil && replica.map { sotty_replica_wants_wheel($0.raw) } == true }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -96,12 +113,16 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0 else { return }
-        layer.contentsScale = scale
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        canvas.bounds = bounds; canvas.position = CGPoint(x: bounds.midX, y: bounds.midY); canvas.contentsScale = scale
+        CATransaction.commit()
         let (width, height) = (UInt32(bounds.width * scale), UInt32(bounds.height * scale))
         if let renderer {
             sotty_view_resize(renderer, width, height, scale)
         } else {
-            renderer = "Menlo".withCString { sotty_view_new(Unmanaged.passUnretained(layer).toOpaque(), width, height, scale, $0, 13) }
+            renderer = "Menlo".withCString { sotty_view_new(Unmanaged.passUnretained(canvas).toOpaque(), width, height, scale, $0, 13) }
+            // Frames reach the screen with the layer's move in the same transaction, never a frame apart.
+            if let renderer { sotty_view_set_present_with_transaction(renderer, true) }
         }
         guard let renderer else { return }
         var (cols, rows, cellWidth, cellHeight): (UInt16, UInt16, UInt16, UInt16) = (0, 0, 0, 0)
@@ -111,14 +132,27 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func tick() {
-        if let flick = momentum { coast(flick) }
+        if let flick = momentum { coast(flick) } else if !dragging { settle() }
         guard let renderer, let replica else { return }
-        guard sotty_view_draw(renderer, replica.raw) else { return }
+        let drew = sotty_view_draw(renderer, replica.raw)
         var (offset, history, background): (UInt32, UInt32, UInt32) = (0, 0, 0)
         sotty_view_status(renderer, &offset, &history, &background)
-        let color = UIColor(red: CGFloat(background >> 16 & 0xff) / 255, green: CGFloat(background >> 8 & 0xff) / 255,
-                            blue: CGFloat(background & 0xff) / 255, alpha: 1)
-        if backgroundColor != color { backgroundColor = color }
+        if drew {
+            let color = UIColor(red: CGFloat(background >> 16 & 0xff) / 255, green: CGFloat(background >> 8 & 0xff) / 255,
+                                blue: CGFloat(background & 0xff) / 255, alpha: 1)
+            if backgroundColor != color { backgroundColor = color }
+            let moved = Int(sotty_view_moved(renderer))
+            if unseen != 0, moved.signum() == unseen.signum() { unseen = abs(moved) >= abs(unseen) ? 0 : unseen - moved }
+        }
+        // The program did not move (the top of its history): the text goes back.
+        if unseen != 0, CACurrentMediaTime() - sentAt > 0.25 { unseen = 0 }
+        // The replica's history ends both ways; there is nothing to show past either end.
+        if !remote, (offset == 0 && carried < 0) || (offset >= history && carried > 0) { carried = 0 }
+        let shift = carried + CGFloat(max(-2, min(2, unseen))) * lineHeight
+        guard canvas.transform.m42 != shift else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        canvas.transform = CATransform3DMakeTranslation(0, shift, 0)
+        CATransaction.commit()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -137,17 +171,14 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func didPan(_ gesture: UIPanGestureRecognizer) {
-        if gesture.state == .began { carried = 0 }
-        let point = gesture.location(in: self)
-        scroll(by: gesture.translation(in: self).y, at: point)
+        lastPoint = gesture.location(in: self)
+        dragging = gesture.state == .began || gesture.state == .changed
+        scroll(by: gesture.translation(in: self).y, at: lastPoint)
         gesture.setTranslation(.zero, in: self)
         guard gesture.state == .ended else { return }
         let velocity = gesture.velocity(in: self).y
-        if abs(velocity) > Self.restingSpeed { momentum = (velocity, point, CACurrentMediaTime()) }
+        if abs(velocity) > Self.restingSpeed { momentum = (velocity, lastPoint, CACurrentMediaTime()) }
     }
-
-    /// Below this many points per second a flick has stopped.
-    private static let restingSpeed: CGFloat = 20
 
     /// One display frame of a flick: the distance covered since the last frame at the decaying speed.
     private func coast(_ flick: (velocity: CGFloat, point: CGPoint, at: CFTimeInterval)) {
@@ -158,11 +189,19 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
         scroll(by: (flick.velocity + velocity) / 2 * ms / 1000, at: flick.point)
     }
 
-    /// Moves by whole lines once the drag adds up to one; dragging down shows older lines.
+    /// One display frame at rest: the part of a line left over glides to the nearer whole line.
+    private func settle() {
+        guard carried != 0 else { return }
+        let target = (carried / lineHeight).rounded() * lineHeight
+        let rest = target - carried
+        if abs(rest) < 0.5 { carried = target; scroll(by: 0, at: lastPoint) } else { scroll(by: rest * 0.3, at: lastPoint) }
+    }
+
+    /// Adds a drag; each whole line in it scrolls the replica or goes to the program.
     private func scroll(by points: CGFloat, at point: CGPoint) {
         guard let renderer, let replica else { return }
         carried += points
-        let line = max(1, sotty_view_line_height(renderer) / scale)
+        let line = lineHeight
         let lines = Int(carried / line)
         guard lines != 0 else { return }
         carried -= CGFloat(lines) * line
@@ -170,6 +209,7 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
             var (col, row): (UInt16, UInt16) = (0, 0)
             sotty_view_cell_at(renderer, point.x * scale, point.y * scale, &col, &row)
             wheel(lines, Int(col), Int(row))
+            unseen += lines; sentAt = CACurrentMediaTime()
         } else {
             sotty_replica_scroll(replica.raw, Int32(clamping: lines))
         }
