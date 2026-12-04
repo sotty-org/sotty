@@ -170,9 +170,8 @@ final class Updater {
     /// 换不上时把旧包挪回去，返回 false。
     @discardableResult
     func install() -> Bool {
-        guard let staged, BuildIdentity.compare(bundle: bundle, own: own, ownVersion: version) == .same else {
-            return false
-        }
+        // 读不出 CDHash（没签名的手动构建、包不完整）也不换：说不清那是不是自己。
+        guard let staged, BuildIdentity.cdHash(of: bundle) == own else { return false }
         do { try verify(staged.app, version: staged.version) } catch {
             NSLog("Sotty: the downloaded update no longer checks out: \(error)")
             return false
