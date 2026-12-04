@@ -177,12 +177,13 @@
 
 用户定：以后 Mac 上的 Sotty 都是发 release、在 Sotty 里点角落的按钮更新；release 放在 `sotty-org`（公开，源码仓库还是私有）；不做测试版通道；先做检查更新，再用它发版。
 
-- **来源**：`https://api.github.com/repos/sotty-org/sotty/releases/latest`。tag 是 `v<版本号>`，资产里有 `Sotty-<版本号>.dmg`（`asc notarize sotty` 打的、公证过的那个）。版本号按数字逐段比，比自己新才下载。
+- **来源**：`https://github.com/sotty-org/sotty/releases/latest`（HEAD），它跳到 `.../releases/tag/v<版本号>`，从跳转后的地址读版本号，DMG 在 `.../releases/download/v<版本号>/Sotty-<版本号>.dmg`（`asc notarize sotty` 打的、公证过的那个）。不用 REST API（`api.github.com`）：不登录时每个出口 IP 每小时 60 次，2026-12-04 发 0.2.0 时这台 Mac 走代理的出口（`5.34.216.58`）已经用完、回 403；网页地址同一时刻照常跳转。HTTP 不是 200 时报错，不把错误页当成功。版本号按数字逐段比，比自己新才下载。
 - **谁检查**：只有 Developer ID 签名、装在 `/Applications` 或 `~/Applications` 下的发布版（`Updater.forRunningApp`）。开发时的构建满足不了发布版的签名要求，不查。启动后 1 分钟查一次，之后每 6 小时一次。
 - **核对**（D6）：DMG 只读挂载（`-nobrowse`，Finder 里看不见），取出 `Sotty.app`。新包必须满足正在跑的自己的签名要求（同一个 bundle id、同一个团队的 Developer ID），严格校验里面每一层代码，并且公证过；`Info.plist` 的版本号要和 release 的一样。都过了才放进 `~/Library/Caches/com.hjdmlabs.sotty/Updates/<版本号>/`，报给 Rust：`SOTTY_INSTALLED_DOWNLOADED`（ABI 32），tooltip "Sotty 0.2.0 is ready. Restart to update."。磁盘上的包换了（§2.5.1 那一行）和下载好了同时有时报磁盘上的。
 - **什么时候换**：`/Applications` 里的包在退出时才换（`applicationWillTerminate`，Rust 释放以后）：点角落的按钮重启时，换完再打开的就是新包；平时 ⌘Q 也换，下次打开是新的。正在跑的进程不会读到换了的包（§2.4 说的懒加载资源的问题）。旧包挪进缓存目录（`previous.app`），下次检查时清掉；挪不进去或者新包放不上时挪回去，照旧打开。磁盘上的已经一样新（中间手动装过）就不换。
 - **验证**【实测，2026-12-04】：用真代码（`Updater.swift`、`InstalledBuild.swift`）编的小程序，本地 feed 指向 v0.1.0 的正式 DMG、假装自己是 0.0.9，换的是临时目录里的假包：下载、挂载、核对、换上都成了，换上的包 `codesign --verify --deep --strict` 通过，旧包在 `previous.app`，没留挂载。Apple Development 签名的包（-67050）、改了一个文件的正式包（-67054）都被拒，版本号一样时不下载，三次磁盘上的包都没动。
 - **复查以后补的**：包或者它所在的目录不能写时不检查（按钮出来了却装不上）；换包前磁盘上的必须还是自己（按 CDHash，中间手动装了别的构建、读不出 CDHash 的没签名构建都不动），下载好的包再核对一次；下载更新的版本时先撤掉按钮；挂载前先卸掉上次没卸的。【实测】磁盘上是 Apple Development 构建或者没签名的构建时不换，缓存里的包被改了一个文件以后换之前被拒（-67054）。退出时这次复核约 0.1 s（`codesign --verify --deep --strict` 加签名要求，3 次）。
+- **对真的 release**【实测，2026-12-04】：同一个小程序对公开的 v0.2.0、假装自己是 0.1.0：13 s 下载、核对、换上，换上的包是 Developer ID 签名的 0.2.0、严格校验通过；仓库不存在时报 404；自己已经是 0.2.0 时不下载。
 - **还没验证**：真 app 里的定时检查、角落按钮的显示和文案、退出时换包再打开。要等第一个带检查更新的版本装上以后，再发一个新版本来走一遍。
 
 ## 3. 流程
