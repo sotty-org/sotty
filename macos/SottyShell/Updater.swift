@@ -86,6 +86,8 @@ final class Updater {
     }
 
     func check() async throws {
+        // 上次退出时换下来的旧包：那个进程早就退完了。
+        try? FileManager.default.removeItem(at: previous)
         let (data, _) = try await URLSession.shared.data(from: feed)
         let release = try JSONDecoder().decode(Release.self, from: data)
         let latest = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
@@ -94,6 +96,8 @@ final class Updater {
         guard let asset = release.assets.first(where: { $0.name == "Sotty-\(latest).dmg" }) else {
             throw Failure(description: "release \(latest) has no Sotty-\(latest).dmg")
         }
+        // 下面会清空目录，下载好的旧版本不能再拿去换。
+        await MainActor.run { staged = nil }
         let (download, _) = try await URLSession.shared.download(from: asset.browser_download_url)
         defer { try? FileManager.default.removeItem(at: download) }
         let app = try stage(dmg: download, version: latest)
@@ -103,8 +107,7 @@ final class Updater {
         }
     }
 
-    /// 取出 DMG 里的包，核对签名、公证和版本号，放到 <dir>/<version>/Sotty.app。上次留下的都清掉，
-    /// 包括上次换下来的旧包（那时旧进程还在退）。
+    /// 取出 DMG 里的包，核对签名、公证和版本号，放到 <dir>/<version>/Sotty.app。上次留下的都清掉。
     private func stage(dmg: URL, version: String) throws -> URL {
         let files = FileManager.default
         try? files.removeItem(at: dir)
@@ -157,7 +160,6 @@ final class Updater {
             Self.newer(staged.version, than: onDisk)
         else { return false }
         let files = FileManager.default
-        let previous = dir.appendingPathComponent("previous.app")
         do {
             try? files.removeItem(at: previous)
             try files.moveItem(at: bundle, to: previous)
@@ -175,6 +177,8 @@ final class Updater {
         self.staged = nil
         return true
     }
+
+    private var previous: URL { dir.appendingPathComponent("previous.app") }
 
     /// 版本号按数字逐段比：1.10 比 1.9 新。
     static func newer(_ a: String, than b: String) -> Bool {
