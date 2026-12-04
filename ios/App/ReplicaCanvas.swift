@@ -51,7 +51,7 @@ struct ReplicaCanvas: UIViewRepresentable {
 /// does; a touch stops it; at rest the text glides onto a whole line.
 final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     var replica: RustReplica? {
-        didSet { carried = 0; unseen = 0; momentum = nil; if let renderer { sotty_view_invalidate(renderer) } }
+        didSet { carried = 0; unseen = 0; stalled = false; momentum = nil; if let renderer { sotty_view_invalidate(renderer) } }
     }
     var geometryChanged: ((Geometry) -> Void)?
     var tapped: (() -> Void)?
@@ -64,9 +64,15 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     private var dragging = false
     /// The drag not yet worth a whole line, in points; dragging down is positive and shows older lines.
     private var carried: CGFloat = 0
-    /// Lines sent to the program as wheel input that its screen has not shown yet, and when the last went.
+    /// Lines sent to the program as wheel input that its screen has not shown yet (at most two shown
+    /// ahead), and when it last caught up or fell behind.
     private var unseen = 0
     private var sentAt: CFTimeInterval = 0
+    /// The program stopped following the wheel (the top of its history, or it ignores it): no running
+    /// ahead until its screen moves again.
+    private var stalled = false
+    /// Longer than a slow link's round trip, short enough that a stuck lead does not linger.
+    private static let patience: CFTimeInterval = 0.5
     /// Where the finger last scrolled: wheel input names the cell under it.
     private var lastPoint = CGPoint.zero
     /// After a flick: points per second, where the finger left, and when it last moved.
@@ -141,14 +147,18 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
             let color = UIColor(red: CGFloat(background >> 16 & 0xff) / 255, green: CGFloat(background >> 8 & 0xff) / 255,
                                 blue: CGFloat(background & 0xff) / 255, alpha: 1)
             if backgroundColor != color { backgroundColor = color }
-            let moved = Int(sotty_view_moved(renderer))
-            if unseen != 0, moved.signum() == unseen.signum() { unseen = abs(moved) >= abs(unseen) ? 0 : unseen - moved }
+            let moved = unseen != 0 || stalled ? Int(sotty_view_moved(renderer)) : 0
+            if moved != 0 { stalled = false }
+            if moved != 0, moved.signum() == unseen.signum() {
+                unseen = abs(moved) >= abs(unseen) ? 0 : unseen - moved
+                sentAt = CACurrentMediaTime()
+            }
         }
-        // The program did not move (the top of its history): the text goes back.
-        if unseen != 0, CACurrentMediaTime() - sentAt > 0.25 { unseen = 0 }
+        // The program did not follow: the text goes back.
+        if unseen != 0, CACurrentMediaTime() - sentAt > Self.patience { unseen = 0; stalled = true }
         // The replica's history ends both ways; there is nothing to show past either end.
         if !remote, (offset == 0 && carried < 0) || (offset >= history && carried > 0) { carried = 0 }
-        let shift = carried + CGFloat(max(-2, min(2, unseen))) * lineHeight
+        let shift = carried + CGFloat(unseen) * lineHeight
         guard canvas.transform.m42 != shift else { return }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         canvas.transform = CATransform3DMakeTranslation(0, shift, 0)
@@ -207,9 +217,12 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
         carried -= CGFloat(lines) * line
         if let wheel, sotty_replica_wants_wheel(replica.raw) {
             var (col, row): (UInt16, UInt16) = (0, 0)
-            sotty_view_cell_at(renderer, point.x * scale, point.y * scale, &col, &row)
+            // The cell under the finger in the moved canvas.
+            sotty_view_cell_at(renderer, point.x * scale, (point.y - canvas.transform.m42) * scale, &col, &row)
             wheel(lines, Int(col), Int(row))
-            unseen += lines; sentAt = CACurrentMediaTime()
+            guard !stalled else { return }
+            if unseen.signum() != lines.signum() { unseen = 0; sentAt = CACurrentMediaTime() }
+            unseen = max(-2, min(2, unseen + lines))
         } else {
             sotty_replica_scroll(replica.raw, Int32(clamping: lines))
         }
