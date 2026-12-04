@@ -182,6 +182,7 @@
 - **核对**（D6）：DMG 只读挂载（`-nobrowse`，Finder 里看不见），取出 `Sotty.app`。新包必须满足正在跑的自己的签名要求（同一个 bundle id、同一个团队的 Developer ID），严格校验里面每一层代码，并且公证过；`Info.plist` 的版本号要和 release 的一样。都过了才放进 `~/Library/Caches/com.hjdmlabs.sotty/Updates/<版本号>/`，报给 Rust：`SOTTY_INSTALLED_DOWNLOADED`（ABI 32），tooltip "Sotty 0.2.0 is ready. Restart to update."。磁盘上的包换了（§2.5.1 那一行）和下载好了同时有时报磁盘上的。
 - **什么时候换**：`/Applications` 里的包在退出时才换（`applicationWillTerminate`，Rust 释放以后）：点角落的按钮重启时，换完再打开的就是新包；平时 ⌘Q 也换，下次打开是新的。正在跑的进程不会读到换了的包（§2.4 说的懒加载资源的问题）。旧包挪进缓存目录（`previous.app`），下次检查时清掉；挪不进去或者新包放不上时挪回去，照旧打开。磁盘上的已经一样新（中间手动装过）就不换。
 - **验证**【实测，2026-12-04】：用真代码（`Updater.swift`、`InstalledBuild.swift`）编的小程序，本地 feed 指向 v0.1.0 的正式 DMG、假装自己是 0.0.9，换的是临时目录里的假包：下载、挂载、核对、换上都成了，换上的包 `codesign --verify --deep --strict` 通过，旧包在 `previous.app`，没留挂载。Apple Development 签名的包（-67050）、改了一个文件的正式包（-67054）都被拒，版本号一样时不下载，三次磁盘上的包都没动。
+- **复查以后补的**：包或者它所在的目录不能写时不检查（按钮出来了却装不上）；换包前磁盘上的必须还是自己（按 CDHash，中间手动装了别的构建就不动它），下载好的包再核对一次；下载更新的版本时先撤掉按钮；挂载前先卸掉上次没卸的。【实测】磁盘上是 Apple Development 构建时不换，缓存里的包被改了一个文件以后换之前被拒（-67054）。
 - **还没验证**：真 app 里的定时检查、角落按钮的显示和文案、退出时换包再打开。要等第一个带检查更新的版本装上以后，再发一个新版本来走一遍。
 
 ## 3. 流程

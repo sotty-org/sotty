@@ -312,8 +312,8 @@ final class Runtime {
     private var downloaded: String?
     private var reported = InstalledBuild.same
 
-    /// Updater 下载好了这个版本。
-    func updateDownloaded(_ version: String) {
+    /// Updater 下载好了这个版本；nil 是之前报的不能用了。
+    func updateDownloaded(_ version: String?) {
         downloaded = version
         reportUpdate()
     }

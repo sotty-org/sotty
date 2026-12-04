@@ -104,7 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         runtime.watchInstalledBuild(bundle: bundle, own: ownBuild, ownVersion: version)
         guard let version else { return }
-        updater = Updater.forRunningApp(bundle: bundle, version: version) { [weak runtime] in
+        updater = Updater.forRunningApp(bundle: bundle, version: version, own: ownBuild) { [weak runtime] in
             runtime?.updateDownloaded($0)
         }
         updater?.start()
