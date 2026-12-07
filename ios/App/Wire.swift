@@ -2,6 +2,8 @@ import Foundation
 
 /// The protocol version this app speaks (`sotty_remote::wire::VERSION`).
 let wireVersion = 3
+/// Most bytes (UTF-8) one message to the agent may have (`wire::SAY_MAX`).
+let sayLimit = 16 * 1024
 
 /// A Mac terminal pane, as the catalog lists it.
 struct Terminal: Decodable, Identifiable, Equatable {

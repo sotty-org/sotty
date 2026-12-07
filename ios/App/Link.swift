@@ -33,13 +33,16 @@ final class Link {
 
     func close() { finish(.closed) }
 
-    func send(_ json: Data) {
-        guard let connection, !finished else { return }
+    /// False before the connection is up or after it ended.
+    @discardableResult
+    func send(_ json: Data) -> Bool {
+        guard let connection, !finished else { return false }
         var frame = withUnsafeBytes(of: UInt32(json.count).bigEndian) { Data($0) }
         frame.append(json)
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             if error != nil { DispatchQueue.main.async { self?.finish(.closed) } }
         })
+        return true
     }
 
     /// Tries each address for up to 3 s, the last one for up to 10 s (a slow relayed path). A certificate
@@ -54,7 +57,7 @@ final class Link {
         dialing = attempt
         var settled = false
         let next = { [weak self] (rejectedHere: Bool) in
-            guard !settled else { return }
+            guard !settled, self?.finished == false else { return }
             settled = true
             attempt.stateUpdateHandler = nil
             attempt.cancel()
@@ -62,7 +65,7 @@ final class Link {
             self?.dial(Array(addresses.dropFirst()), rejected: rejected || rejectedHere)
         }
         attempt.stateUpdateHandler = { [weak self] state in
-            guard let self, !settled else { return }
+            guard let self, !settled, !finished else { return }
             switch state {
             case .ready where verdict == true:
                 settled = true
@@ -87,6 +90,9 @@ final class Link {
         let options = tls.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
         sec_protocol_options_set_tls_server_name(options, "sotty.local")
+        // Every connection checks the certificate again: a resumed session could skip the check.
+        sec_protocol_options_set_tls_resumption_enabled(options, false)
+        sec_protocol_options_set_tls_tickets_enabled(options, false)
         let fingerprint = pairing.fingerprint
         sec_protocol_options_set_verify_block(options, { _, trust, complete in
             let ok = Self.trusts(sec_trust_copy_ref(trust).takeRetainedValue(), fingerprint: fingerprint)
@@ -150,6 +156,7 @@ final class Link {
         finished = true
         dialing?.stateUpdateHandler = nil
         dialing?.cancel()
+        dialing = nil
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil

@@ -19,7 +19,7 @@ struct AgentsView: View {
         }
         .navigationTitle(model.current?.name ?? "Sotty")
         .navigationDestination(for: UInt64.self) { ChatView(terminalID: $0) }
-        .refreshable { model.connect() }
+        .refreshable { model.reconnect() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -72,7 +72,7 @@ struct ConnectionRow: View {
         case .offline, .failed:
             VStack(alignment: .leading, spacing: 8) {
                 Text(message).foregroundStyle(.secondary)
-                Button("Try Again") { model.connect() }
+                Button("Try Again") { model.reconnect() }
             }
         }
     }

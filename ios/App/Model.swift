@@ -27,6 +27,11 @@ final class Model {
     var current: Mac? { macs.first { $0.id == currentID } ?? macs.first }
 
     @ObservationIgnored private var link: Link?
+    /// Which Mac `link` goes to.
+    @ObservationIgnored private var linkMac: String?
+    /// Bumped for every connection, and when one is dropped on purpose: callbacks from an older
+    /// connection are ignored.
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var nextID: UInt64 = 1
     @ObservationIgnored private var replies: [UInt64: (Incoming) -> Void] = [:]
     @ObservationIgnored private var retry: Task<Void, Never>?
@@ -39,48 +44,74 @@ final class Model {
 
     // MARK: Connection
 
-    func connect() {
+    /// Connects now, starting the retry count over (pull to refresh, Try Again).
+    func reconnect() {
+        attempts = 0
+        connect()
+    }
+
+    private func connect() {
         retry?.cancel()
-        guard let mac = current, link == nil else { return }
-        phase = .connecting
+        guard active, let mac = current, link == nil else { return }
+        if attempts <= 3 { phase = .connecting }
+        generation += 1
+        let generation = generation
         let link = Link(pairing: mac.pairing, onReady: { [weak self] in
-            self?.greeted = true
-            self?.send(.hello(token: mac.pairing.token, device: UIDevice.current.name))
+            guard let self, self.generation == generation else { return }
+            greeted = true
+            send(.hello(token: mac.pairing.token, device: UIDevice.current.name))
         }, onFrame: { [weak self] frame in
-            guard let message = try? JSONDecoder().decode(Incoming.self, from: frame) else { return }
-            self?.receive(message)
+            guard let self, self.generation == generation,
+                  let message = try? JSONDecoder().decode(Incoming.self, from: frame) else { return }
+            receive(message)
         }, onClose: { [weak self] reason in
-            self?.closed(reason)
+            guard let self, self.generation == generation else { return }
+            closed(reason)
         })
         self.link = link
+        linkMac = mac.id
         link.start()
     }
 
-    func disconnect() {
+    /// Drops the connection on purpose: no retry.
+    private func disconnect() {
         retry?.cancel()
+        generation += 1
         link?.close()
+        dropped()
+        phase = .offline
     }
 
     /// The app came to the front or went away. In the background iOS suspends the app soon anyway.
     func setActive(_ active: Bool) {
         self.active = active
-        if active { attempts = 0; connect() } else { disconnect() }
+        if active { reconnect() } else { disconnect() }
+    }
+
+    /// Clears what belonged to the connection that just ended; requests still waiting get an error.
+    private func dropped() {
+        link = nil
+        linkMac = nil
+        greeted = false
+        keepAlive?.invalidate()
+        keepAlive = nil
+        for key in chats.keys { chats[key]?.view = nil; chats[key]?.asking = false }
+        let waiting = replies
+        replies = [:]
+        for reply in waiting.values { reply(.error(id: nil, code: "Closed")) }
     }
 
     private func closed(_ reason: LinkError) {
-        link = nil
-        keepAlive?.invalidate()
-        replies.removeAll()
-        for key in chats.keys { chats[key]?.view = nil; chats[key]?.asking = false }
         // TLS went through but the Mac hung up before its welcome: it refused the token or speaks
         // another protocol version. Retrying cannot help, and the Mac counts every refusal.
-        let reason = reason == .closed && phase == .connecting && greeted ? LinkError.outdated : reason
-        greeted = false
+        let reason = reason == .closed && phase != .online && greeted ? LinkError.outdated : reason
+        dropped()
         guard active, ![.rejected, .outdated, .invalidPairing].contains(reason) else {
-            phase = reason == .closed ? .offline : .failed(reason)
+            phase = .failed(reason)
             return
         }
         attempts += 1
+        // Keep trying in the background; after a few failures say so instead of spinning.
         phase = attempts > 3 ? .failed(reason) : .connecting
         let delay = min(15, 0.5 * pow(2, Double(min(attempts, 6)))) * Double.random(in: 0.5...1)
         retry = Task { [weak self] in
@@ -97,16 +128,16 @@ final class Model {
             phase = .online
             attempts = 0
             send(.catalog)
+            keepAlive?.invalidate()
             keepAlive = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.send(.catalog) }
             }
-            // Chats the user had open come back after a reconnect.
-            for terminal in chats.keys { subscribe(terminal) }
+            resubscribe()
         case let .catalog(terminals, tabs):
             self.terminals = terminals
             self.tabs = tabs
             // Claude Code writes its log only after the first message: ask again as the pane changes.
-            for (terminal, chat) in chats where chat.view == nil && !chat.asking { subscribe(terminal) }
+            resubscribe()
         case let .chat(view, reset, entries):
             guard let terminal = chats.first(where: { $0.value.view == view })?.key else { return }
             if reset { chats[terminal]?.entries = [] }
@@ -118,13 +149,15 @@ final class Model {
         }
     }
 
+    /// Sends once the Mac has welcomed this connection (the hello goes before). False when it can't.
     @discardableResult
     private func send(_ message: Outgoing, reply: ((Incoming) -> Void)? = nil) -> Bool {
         guard let link else { return false }
+        if case .hello = message {} else if phase != .online { return false }
         let id = nextID
         nextID += 1
+        guard link.send(message.json(id: id)) else { return false }
         if let reply { replies[id] = reply }
-        link.send(message.json(id: id))
         return true
     }
 
@@ -139,13 +172,20 @@ final class Model {
         if let view = chats.removeValue(forKey: terminal.id)?.view { send(.unwatch(view: view)) }
     }
 
+    private func resubscribe() {
+        for (terminal, chat) in chats where chat.view == nil && !chat.asking { subscribe(terminal) }
+    }
+
     private func subscribe(_ terminal: UInt64) {
         guard send(.chat(terminal: terminal), reply: { [weak self] reply in
-            self?.chats[terminal]?.asking = false
-            switch reply {
-            case let .watching(_, view): self?.chats[terminal]?.view = view
-            default: self?.chats[terminal]?.loaded = true
+            guard let self else { return }
+            switch (reply, chats[terminal] != nil) {
+            case let (.watching(_, view), true): chats[terminal]?.view = view
+            // Closed while the request was on its way.
+            case let (.watching(_, view), false): send(.unwatch(view: view))
+            default: chats[terminal]?.loaded = true
             }
+            chats[terminal]?.asking = false
         }) else { return }
         chats[terminal]?.asking = true
     }
@@ -182,26 +222,26 @@ final class Model {
                       addedAt: previous?.addedAt ?? Date())
         MacStore.save(mac)
         macs = MacStore.load()
-        choose(mac)
+        currentID = mac.id
+        restart()
     }
 
     func choose(_ mac: Mac) {
-        guard mac.id != current?.id || link == nil else { return }
+        guard mac.id != linkMac else { return }
         currentID = mac.id
-        terminals = []; tabs = []; chats = [:]
-        disconnect()
-        attempts = 0
-        Task { @MainActor in self.connect() }
+        restart()
     }
 
     func remove(_ mac: Mac) {
         MacStore.remove(mac)
         macs = MacStore.load()
-        if mac.id == currentID || current == nil {
-            disconnect()
-            terminals = []; tabs = []; chats = [:]
-            currentID = macs.first?.id
-            if current != nil { connect() }
-        }
+        if current?.id != linkMac { restart() }
+    }
+
+    /// Starts over with the current Mac: new pairing details, another Mac, or none left.
+    private func restart() {
+        disconnect()
+        terminals = []; tabs = []; chats = [:]
+        reconnect()
     }
 }

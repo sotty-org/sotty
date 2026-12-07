@@ -109,6 +109,8 @@ private struct Conversation: View {
             }
             if failed {
                 Text("The message didn't reach the Mac.").font(.footnote).foregroundStyle(.red)
+            } else if draft.utf8.count > sayLimit {
+                Text("This message is too long to send.").font(.footnote).foregroundStyle(.red)
             }
         }
         .padding(.horizontal)
@@ -117,7 +119,8 @@ private struct Conversation: View {
     }
 
     private var canSend: Bool {
-        !sending && model.phase == .online && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !sending && model.phase == .online && !text.isEmpty && text.utf8.count <= sayLimit
     }
 
     private func send() {
