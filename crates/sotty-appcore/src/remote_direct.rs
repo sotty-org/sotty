@@ -121,7 +121,14 @@ pub(crate) struct Peer {
     pub pending: Vec<(u64, InputReceipt)>,
     pub catalog_control: Option<wire::HostControl>,
     pub catalog: Catalog,
+    /// 聊天 view：终端、在读的会话记录、读它的线程。id 和 `views` 的分开编号（[`CHAT_VIEW`] 起）。
+    pub chats: HashMap<u64, (u64, std::path::PathBuf, Subscription)>,
+    pub next_chat: u64,
+    /// `say` 粘贴完还没按的回车：什么时候按、按给哪个终端。
+    pub says: Vec<(Instant, u64)>,
 }
+/// 聊天 view 的 id 从这里往上编，不和 Host 的 view 撞。
+pub(crate) const CHAT_VIEW: u64 = 1 << 62;
 impl Peer {
     pub fn new(id: u64, device: String, connection: Connection, responses: Responses) -> Self {
         Self {
@@ -134,6 +141,9 @@ impl Peer {
             pending: Vec::new(),
             catalog_control: None,
             catalog: Catalog::default(),
+            chats: HashMap::new(),
+            next_chat: CHAT_VIEW,
+            says: Vec::new(),
         }
     }
 }

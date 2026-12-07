@@ -679,11 +679,12 @@ impl Pane {
         self.agent.resume().or(self.restored_agent.as_ref())
     }
 
-    pub fn paste(&self, text: &str) {
+    /// 粘贴；返回写没写进 PTY。
+    pub fn paste(&self, text: &str) -> bool {
         self.encode(|core, out| {
             core.encode_paste(text, out);
             true
-        });
+        })
     }
 
     /// ⌘K：交给内核清屏（`TerminalCore::clear_to_start`）。光标在提示符上时内核清掉了整个

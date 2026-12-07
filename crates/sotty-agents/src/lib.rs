@@ -14,6 +14,7 @@ pub mod osc;
 pub mod process;
 pub mod resume;
 pub mod sessions_file;
+pub mod transcript;
 mod tracker;
 
 pub use tracker::{PaneAgent, Status};

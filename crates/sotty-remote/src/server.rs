@@ -1017,6 +1017,12 @@ fn valid_request(request: &Request) -> bool {
             wire::Input::Key { key, mods } => key.len() <= 32 && *mods < 16,
             wire::Input::Focus { .. } | wire::Input::Wheel { .. } => true,
         },
+        Request::Type { input, .. } => match input {
+            wire::Input::Text { text } | wire::Input::Paste { text } => text.len() <= 16 * 1024,
+            wire::Input::Key { key, mods } => key.len() <= 32 && *mods < 16,
+            wire::Input::Focus { .. } | wire::Input::Wheel { .. } => false,
+        },
+        Request::Say { text, .. } => !text.trim().is_empty() && text.len() <= 64 * 1024,
         _ => true,
     }
 }

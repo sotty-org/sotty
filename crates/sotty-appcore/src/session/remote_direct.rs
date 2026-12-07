@@ -211,6 +211,10 @@ impl Session {
                     subscription.ack(*seq);
                 }
             }
+            Request::Unwatch { view, .. } if peer.chats.remove(view).is_some() => {
+                peer.responses.remove_view(*view);
+                send_ok(peer, id)?;
+            }
             Request::Unwatch { view, .. } => {
                 let (handle, _, subscription) =
                     peer.views.remove(view).ok_or(Error::MissingView)?;
@@ -272,6 +276,85 @@ impl Session {
                     now,
                 )?;
                 send_receipt(peer, id, receipt)?;
+            }
+            Request::Type {
+                terminal, input, ..
+            } => {
+                let pane = self
+                    .panes
+                    .get(PaneId::from_raw(*terminal))
+                    .ok_or(Error::MissingTerminal)?;
+                let typed = match input {
+                    wire::Input::Text { text } => pane.commit_text(text),
+                    wire::Input::Paste { text } => pane.paste(text),
+                    wire::Input::Key { key, mods } => {
+                        let mut key = named_key(key, *mods)?;
+                        let pressed = pane.key(&key);
+                        key.state = sotty_core::KeyState::Release;
+                        pane.key(&key) || pressed
+                    }
+                    wire::Input::Focus { .. } | wire::Input::Wheel { .. } => {
+                        return Err(Error::InvalidInput);
+                    }
+                };
+                if !typed {
+                    return Err(Error::Busy);
+                }
+                send_ok(peer, id)?;
+            }
+            // 粘贴和回车分两次写：同一次写进去时 agent 可能把回车当成粘贴的一部分，消息留在输入框里没发。
+            Request::Say { terminal, text, .. } => {
+                let pane = self
+                    .panes
+                    .get(PaneId::from_raw(*terminal))
+                    .ok_or(Error::MissingTerminal)?;
+                if !pane.paste(text) {
+                    return Err(Error::Busy);
+                }
+                peer.says.push((now + say_settle(text), *terminal));
+                send_ok(peer, id)?;
+            }
+            Request::Screen { terminal, .. } => {
+                let pane = self
+                    .panes
+                    .get(PaneId::from_raw(*terminal))
+                    .ok_or(Error::MissingTerminal)?;
+                let mut snap = sotty_core::RenderSnapshot::default();
+                {
+                    let core = pane.core().lock();
+                    let rows = core.grid_size().map_or(24, |s| s.rows);
+                    let _ = core.read_view(
+                        sotty_core::ViewRequest {
+                            start: sotty_core::ViewStart::Live,
+                            rows,
+                        },
+                        &mut snap,
+                    )
+                    .ok_or(Error::Unsupported)?;
+                }
+                peer.responses
+                    .send(Response::Screen {
+                        id,
+                        text: crate::view_text::visible_text(&snap),
+                    })
+                    .map_err(|_| Error::Closed)?;
+            }
+            Request::Chat { terminal, .. } => {
+                if peer.chats.len() >= 4 {
+                    return Err(Error::Limit);
+                }
+                let (kind, path) = self
+                    .chat_source(PaneId::from_raw(*terminal), now)
+                    .ok_or(Error::MissingChat)?;
+                let view = peer.next_chat;
+                peer.next_chat += 1;
+                peer.responses
+                    .send(Response::Watching { id, view })
+                    .map_err(|_| Error::Closed)?;
+                let subscription =
+                    Subscription::chat(path.clone(), kind, view, peer.responses.clone())
+                        .map_err(|_| Error::Unsupported)?;
+                peer.chats.insert(view, (*terminal, path, subscription));
             }
             Request::Input {
                 terminal,
@@ -413,6 +496,11 @@ impl Session {
                     exited: t.exited,
                     rect: order.get(&t.terminal).map_or([0.0, 0.0, 1.0, 1.0], |o| o.1),
                     status,
+                    agent: self
+                        .panes
+                        .get(t.terminal)
+                        .and_then(|p| p.agent_status(now)?.agent)
+                        .map(|kind| agent_name(&kind)),
                 }
             })
             .collect();
@@ -525,6 +613,44 @@ impl Session {
         };
         let mut peers = std::mem::take(&mut self.direct.peers);
         for peer in peers.values_mut() {
+            peer.says.retain(|&(at, terminal)| {
+                if at > now {
+                    return true;
+                }
+                if let Some(pane) = self.panes.get(PaneId::from_raw(terminal)) {
+                    let mut enter = named_key("enter", 0).expect("enter is a key name");
+                    pane.key(&enter);
+                    enter.state = sotty_core::KeyState::Release;
+                    pane.key(&enter);
+                }
+                false
+            });
+            // 终端关了，或者 agent 换了会话（/clear、resume）：退订或者改读新的记录。
+            if publish_catalog {
+                for (view, (terminal, path, subscription)) in peer.chats.iter_mut() {
+                    match self.chat_source(PaneId::from_raw(*terminal), now) {
+                        Some((kind, now_path)) if now_path != *path => {
+                            if let Ok(next) =
+                                Subscription::chat(now_path.clone(), kind, *view, peer.responses.clone())
+                            {
+                                *subscription = next;
+                                *path = now_path;
+                            }
+                        }
+                        Some(_) => {}
+                        None if self.panes.get(PaneId::from_raw(*terminal)).is_none() => {
+                            let _ = peer.responses.send(Response::Error {
+                                id: None,
+                                code: "MissingTerminal".into(),
+                                message: "The terminal has closed.".into(),
+                            });
+                        }
+                        None => {}
+                    }
+                }
+                peer.chats
+                    .retain(|_, (terminal, _, _)| self.panes.get(PaneId::from_raw(*terminal)).is_some());
+            }
             peer.pending.retain(|(id, receipt)| {
                 let status = receipt.status();
                 if matches!(status, InputStatus::Accepted { .. }) {
@@ -594,7 +720,29 @@ impl Session {
             .values()
             .any(|p| !p.pending.is_empty())
             .then(|| Instant::now() + Duration::from_millis(8));
-        self.direct.catalog_at.into_iter().chain(receipts).min()
+        let says = self
+            .direct
+            .peers
+            .values()
+            .flat_map(|p| p.says.iter().map(|&(at, _)| at));
+        self.direct
+            .catalog_at
+            .into_iter()
+            .chain(receipts)
+            .chain(says)
+            .min()
+    }
+
+    /// 这个终端里 agent 的会话记录：能读聊天的 agent（Claude Code、Codex），会话 id 已知，文件在。
+    fn chat_source(
+        &self,
+        terminal: PaneId,
+        now: Instant,
+    ) -> Option<(sotty_agents::AgentKind, PathBuf)> {
+        let status = self.panes.get(terminal)?.agent_status(now)?;
+        let kind = status.agent?;
+        let path = sotty_agents::transcript::locate(&kind, status.session_id.as_deref()?, &self.home_dir()?)?;
+        Some((kind, path))
     }
 }
 
@@ -836,4 +984,19 @@ fn named_key(name: &str, mods: u8) -> Result<sotty_core::KeyEvent, Error> {
         mods: modifiers,
         text: None,
     })
+}
+
+fn agent_name(kind: &sotty_agents::AgentKind) -> String {
+    use sotty_agents::AgentKind;
+    match kind {
+        AgentKind::Claude => "claude".into(),
+        AgentKind::Codex => "codex".into(),
+        AgentKind::Agy => "agy".into(),
+        AgentKind::Other(app) => app.clone(),
+    }
+}
+
+/// 粘贴以后等多久再按回车：agent 收下粘贴要时间，长消息按大约每毫秒 1 KB 多等一点。
+fn say_settle(text: &str) -> Duration {
+    Duration::from_millis(500 + text.len() as u64 / 1024)
 }

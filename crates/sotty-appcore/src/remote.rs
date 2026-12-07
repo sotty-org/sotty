@@ -26,6 +26,8 @@ pub enum Error {
     MissingConnection,
     MissingView,
     MissingTerminal,
+    /// 终端里没有能读会话记录的 agent。
+    MissingChat,
     Unsupported,
     Busy,
     StaleLease,

@@ -1,7 +1,7 @@
 //! v2 JSON 值类型；帧边界和大小限制由传输层执行。输入不实现 Debug。
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +88,29 @@ pub enum Request {
         view: u64,
         seq: u64,
     },
+    /// 像在 Mac 键盘上打字一样写进终端，不需要控制权。只收 `text`、`paste`、`key`。回 `ack`。
+    Type {
+        id: u64,
+        terminal: u64,
+        input: Input,
+    },
+    /// 给终端里的 agent 发一条消息：作为粘贴写进去，等它收下后再按回车。回 `ack`。
+    Say {
+        id: u64,
+        terminal: u64,
+        text: String,
+    },
+    /// 终端现在屏幕上的文字。回 `screen`。
+    Screen {
+        id: u64,
+        terminal: u64,
+    },
+    /// 订阅终端里 agent 的对话（它自己的会话记录）。回 `watching`，之后是这个 view 的 `chat`；
+    /// 用 `unwatch` 退订。没有能读的会话记录时回 `MissingChat`。
+    Chat {
+        id: u64,
+        terminal: u64,
+    },
 }
 impl Request {
     pub fn id(&self) -> u64 {
@@ -105,7 +128,11 @@ impl Request {
             | Self::NewTab { id, .. }
             | Self::CloseTab { id, .. }
             | Self::Mirror { id, .. }
-            | Self::MirrorAck { id, .. } => *id,
+            | Self::MirrorAck { id, .. }
+            | Self::Type { id, .. }
+            | Self::Say { id, .. }
+            | Self::Screen { id, .. }
+            | Self::Chat { id, .. } => *id,
         }
     }
     /// 新建、关闭 tab：每个连接共用一份在途和速率额度。
@@ -204,6 +231,26 @@ pub enum Response {
         view: u64,
         frames: Vec<MirrorFrame>,
     },
+    Screen {
+        id: u64,
+        text: String,
+    },
+    /// 一个聊天 view 的新条目。`reset` 时手机先清空再放：第一批，或者 agent 换了会话。
+    Chat {
+        view: u64,
+        reset: bool,
+        entries: Vec<ChatEntry>,
+    },
+}
+
+/// 聊天里的一条，见 `sotty_agents::transcript::Entry`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatEntry {
+    User { text: String },
+    Agent { text: String },
+    Tool { name: String, detail: String },
+    Done,
 }
 
 /// 副本流的一帧。`seq` 是这一帧开始的位置：输出按字节计，一次改尺寸计 1。`data` 是 base64。
@@ -278,6 +325,9 @@ pub struct Terminal {
     /// pane 自己的状态，不含 `bell`。
     #[serde(default)]
     pub status: Option<Status>,
+    /// 前台的 agent：`claude`、`codex`、`agy` 或别的 CLI 报的名字。`claude`、`codex` 可以订阅 `chat`。
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 fn whole() -> [f64; 4] {
     [0.0, 0.0, 1.0, 1.0]
