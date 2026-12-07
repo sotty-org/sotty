@@ -164,7 +164,7 @@ impl Subscription {
         view: u64,
         responses: Responses,
     ) -> std::io::Result<Self> {
-        use sotty_agents::transcript::Tail;
+        use sotty_agents::transcript::{TAIL_BYTES, Tail};
         let signal = Arc::new(Signal::default());
         let stop = signal.clone();
         std::thread::Builder::new()
@@ -174,7 +174,7 @@ impl Subscription {
                 loop {
                     let (entries, reset) = match tail.as_mut().map(Tail::read) {
                         Some(Ok(entries)) => (entries, false),
-                        _ => match Tail::open(&path, kind.clone(), CHAT_FIRST) {
+                        _ => match Tail::open(&path, kind.clone(), CHAT_FIRST, TAIL_BYTES) {
                             Ok((opened, entries)) => {
                                 tail = Some(opened);
                                 (entries, true)
@@ -537,12 +537,9 @@ fn send_chat(
     mut reset: bool,
     entries: Vec<sotty_agents::transcript::Entry>,
 ) -> Result<(), sotty_remote::SendError> {
-    use sotty_agents::transcript::Entry;
-    let size = |e: &Entry| match e {
-        Entry::User(t) | Entry::Agent(t) => t.len(),
-        Entry::Tool { name, detail } => name.len() + detail.len(),
-        Entry::Done => 0,
-    } + 32;
+    let entries: Vec<wire::ChatEntry> = entries.into_iter().map(wire_entry).collect();
+    // 按 JSON 的长度算：工具的输入、diff 可能比文字大得多。
+    let size = |e: &wire::ChatEntry| serde_json::to_string(e).map_or(0, |j| j.len()) + 8;
     let mut total = 0;
     let keep = entries
         .iter()
@@ -575,11 +572,64 @@ fn send_chat(
             return Ok(());
         };
         bytes += size;
-        batch.push(match entry {
-            Entry::User(text) => wire::ChatEntry::User { text },
-            Entry::Agent(text) => wire::ChatEntry::Agent { text },
-            Entry::Tool { name, detail } => wire::ChatEntry::Tool { name, detail },
-            Entry::Done => wire::ChatEntry::Done,
-        });
+        batch.push(entry);
+    }
+}
+
+fn wire_entry(entry: sotty_agents::transcript::Entry) -> wire::ChatEntry {
+    use sotty_agents::transcript::{Entry, FileDiff, Input};
+    let diff = |files: Vec<FileDiff>| -> Vec<wire::FileDiff> {
+        files
+            .into_iter()
+            .map(|f| wire::FileDiff {
+                path: f.path,
+                lines: f.lines,
+            })
+            .collect()
+    };
+    match entry {
+        Entry::User { text, at } => wire::ChatEntry::User { text, at },
+        Entry::Agent(text) => wire::ChatEntry::Agent { text },
+        Entry::Tool(tool) => wire::ChatEntry::Tool {
+            id: tool.id,
+            name: tool.name,
+            detail: tool.detail,
+            input: tool.input.map(|input| match input {
+                Input::Command(command) => wire::ToolInput::Command { command },
+                Input::Diff(files) => wire::ToolInput::Diff { files: diff(files) },
+                Input::Todos(items) => wire::ToolInput::Todos {
+                    items: items
+                        .into_iter()
+                        .map(|t| wire::Todo {
+                            text: t.text,
+                            status: t.status,
+                        })
+                        .collect(),
+                },
+                Input::Plan(text) => wire::ToolInput::Plan { text },
+                Input::Questions(items) => wire::ToolInput::Questions {
+                    items: items
+                        .into_iter()
+                        .map(|q| wire::Question {
+                            header: q.header,
+                            question: q.question,
+                            options: q
+                                .options
+                                .into_iter()
+                                .map(|(label, hint)| wire::Choice { label, hint })
+                                .collect(),
+                            multi: q.multi,
+                        })
+                        .collect(),
+                },
+            }),
+        },
+        Entry::Result(result) => wire::ChatEntry::Result {
+            id: result.id,
+            output: result.output,
+            error: result.error,
+            diff: diff(result.diff),
+        },
+        Entry::Done => wire::ChatEntry::Done,
     }
 }

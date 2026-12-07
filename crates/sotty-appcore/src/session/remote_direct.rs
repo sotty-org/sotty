@@ -1,6 +1,6 @@
 use super::*;
 use crate::remote::{self, Error, Operation};
-use crate::remote_direct::{Catalog, Chat, Event, Message, Peer, ShareRequest};
+use crate::remote_direct::{Catalog, Chat, Event, Message, Peer, Preview, ShareRequest};
 use crate::remote_publish::{MirrorUse, Subscription};
 use sotty_remote::wire::{self, AckStatus, Request, Response};
 use sotty_term::input::{InputReceipt, InputStatus};
@@ -331,30 +331,45 @@ impl Session {
                     .push((now + say_settle(text), *terminal, peer.id, id));
             }
             Request::Screen { terminal, .. } => {
-                let pane = self
-                    .panes
-                    .get(PaneId::from_raw(*terminal))
-                    .ok_or(Error::MissingTerminal)?;
-                let mut snap = sotty_core::RenderSnapshot::default();
-                {
-                    let core = pane.core().lock();
-                    let rows = core.grid_size().map_or(24, |s| s.rows);
-                    let _ = core
-                        .read_view(
-                            sotty_core::ViewRequest {
-                                start: sotty_core::ViewStart::Live,
-                                rows,
-                            },
-                            &mut snap,
-                        )
-                        .ok_or(Error::Unsupported)?;
-                }
+                let text = self
+                    .screen_text(PaneId::from_raw(*terminal))
+                    .ok_or(Error::Unsupported)?;
                 peer.responses
-                    .send(Response::Screen {
-                        id,
-                        text: crate::view_text::visible_text(&snap),
-                    })
+                    .send(Response::Screen { id, text })
                     .map_err(|_| Error::Closed)?;
+            }
+            // 认的是 Mac 现在画面上的菜单：手机按的那个已经不在了（在 Mac 上选过、换了一个），一个键也不按。
+            Request::Answer {
+                terminal,
+                prompt,
+                option,
+                ..
+            } => {
+                let pane_id = PaneId::from_raw(*terminal);
+                let menu = self
+                    .screen_prompt(pane_id, now)
+                    .filter(|menu| menu.key() == *prompt && (*option as usize) < menu.options.len())
+                    .ok_or(Error::PromptChanged)?;
+                let pane = self.panes.get(pane_id).ok_or(Error::MissingTerminal)?;
+                if !pane.control.local {
+                    return Err(Error::Busy);
+                }
+                for press in menu.presses(*option as usize) {
+                    match press {
+                        sotty_agents::prompt::Press::Text(text) => {
+                            pane.commit_text(&text);
+                        }
+                        sotty_agents::prompt::Press::Key(name) => {
+                            let mut key = named_key(name, 0)?;
+                            pane.key(&key);
+                            key.state = sotty_core::KeyState::Release;
+                            pane.key(&key);
+                        }
+                    }
+                }
+                // 画面很快会变：下一次发 catalog 时重新看菜单。
+                self.direct.catalog_at = Some(now);
+                send_ok(peer, id)?;
             }
             Request::Chat { terminal, .. } => {
                 if peer.chats.len() >= 4 {
@@ -371,6 +386,7 @@ impl Session {
                     terminal: *terminal,
                     session: String::new(),
                     reader: None,
+                    prompt: None,
                 };
                 self.follow_chat(&mut chat, view, &peer.responses, now);
                 // 会话或者记录还没有：先告诉手机现在是空的，不让它一直等第一批。
@@ -383,6 +399,7 @@ impl Session {
                         })
                         .map_err(|_| Error::Closed)?;
                 }
+                self.send_prompt(&mut chat, view, &peer.responses, now);
                 peer.chats.insert(view, chat);
             }
             Request::Input {
@@ -507,11 +524,7 @@ impl Session {
                         (wire::Owner::Remote, Some(device), connected)
                     }
                 };
-                let status = self
-                    .panes
-                    .get(t.terminal)
-                    .and_then(|p| p.tab_status(now))
-                    .map(wire_status);
+                let status = self.phone_status(t.terminal, now);
                 wire::Terminal {
                     terminal: t.terminal.get(),
                     tab: t.tab.get(),
@@ -530,6 +543,11 @@ impl Session {
                             .map(|r| r.agent.name().to_owned())
                             .or_else(|| p.agent_status(now)?.agent.map(|k| agent_name(&k)))
                     }),
+                    preview: self
+                        .direct
+                        .previews
+                        .get(&t.terminal.get())
+                        .and_then(|p| p.shown.clone()),
                 }
             })
             .collect();
@@ -642,6 +660,8 @@ impl Session {
         }
         if self.direct.peers.is_empty() {
             self.direct.catalog_at = None;
+            // 没人看就不跟着读；重连时从记录末尾重新打开，不在主线程上补读这段时间写的全部内容。
+            self.direct.previews.clear();
             return;
         }
         let publish_catalog = self.direct.catalog_at.is_none_or(|t| t <= now);
@@ -657,6 +677,7 @@ impl Session {
         };
         if publish_catalog {
             self.match_codex_said(now);
+            self.refresh_previews(now);
         }
         let mut peers = std::mem::take(&mut self.direct.peers);
         for peer in peers.values_mut() {
@@ -665,6 +686,7 @@ impl Session {
                 peer.chats.retain(|view, chat| {
                     if self.panes.get(PaneId::from_raw(chat.terminal)).is_some() {
                         self.follow_chat(chat, *view, &peer.responses, now);
+                        self.send_prompt(chat, *view, &peer.responses, now);
                         return true;
                     }
                     peer.responses.remove_view(*view);
@@ -845,6 +867,176 @@ impl Session {
         {
             chat.reader = Subscription::chat(path, kind, view, responses.clone()).ok();
         }
+    }
+    /// 终端现在屏幕上的文字。
+    fn screen_text(&self, terminal: PaneId) -> Option<String> {
+        let pane = self.panes.get(terminal)?;
+        let mut snap = sotty_core::RenderSnapshot::default();
+        {
+            let core = pane.core().lock();
+            let rows = core.grid_size().map_or(24, |s| s.rows);
+            let _ = core.read_view(
+                sotty_core::ViewRequest {
+                    start: sotty_core::ViewStart::Live,
+                    rows,
+                },
+                &mut snap,
+            )?;
+        }
+        Some(crate::view_text::visible_text(&snap))
+    }
+
+    /// agent 在等人选的时候（tab 上是 blocked）画面上的菜单。
+    fn screen_prompt(&self, terminal: PaneId, now: Instant) -> Option<sotty_agents::prompt::Prompt> {
+        let blocked = matches!(
+            self.panes.get(terminal)?.tab_status(now),
+            Some(TabStatus::Blocked(_))
+        );
+        blocked
+            .then(|| sotty_agents::prompt::parse(&self.screen_text(terminal)?))
+            .flatten()
+    }
+
+    /// 手机上的状态。Claude 一轮结束 60 秒后的 idle_prompt 也记成 Blocked(Question)，画面上却没有
+    /// 菜单：手机上只有真有菜单的才算等人回答，这种按做完了报。
+    fn phone_status(&self, terminal: PaneId, now: Instant) -> Option<wire::Status> {
+        let pane = self.panes.get(terminal)?;
+        let status = pane.tab_status(now)?;
+        let idle = status == TabStatus::Blocked(Some(sotty_agents::BlockedReason::Question))
+            && pane
+                .agent_status(now)
+                .is_some_and(|s| s.agent == Some(sotty_agents::AgentKind::Claude))
+            && self.screen_prompt(terminal, now).is_none();
+        Some(if idle {
+            wire::Status::Done
+        } else {
+            wire_status(status)
+        })
+    }
+
+    /// 菜单变了（出现、换了、没了）就告诉这个聊天 view。
+    fn send_prompt(
+        &self,
+        chat: &mut Chat,
+        view: u64,
+        responses: &sotty_remote::Responses,
+        now: Instant,
+    ) {
+        let prompt = self
+            .screen_prompt(PaneId::from_raw(chat.terminal), now)
+            .map(|menu| wire::Prompt {
+                key: menu.key(),
+                title: menu.title,
+                question: menu.question,
+                body: menu.body,
+                options: menu
+                    .options
+                    .into_iter()
+                    .map(|c| wire::Choice {
+                        label: c.label,
+                        hint: c.hint,
+                    })
+                    .collect(),
+            });
+        if prompt != chat.prompt {
+            chat.prompt = prompt.clone();
+            let _ = responses.send(Response::Prompt { view, prompt });
+        }
+    }
+
+    /// 列表上每个 agent 终端最后一条消息：跟着它的会话记录往下读，每次只读新写的。记录第一次
+    /// 打开时只读尾部一小段，一次最多打开几个，不让主线程卡一下。
+    fn refresh_previews(&mut self, now: Instant) {
+        use sotty_agents::transcript::{Entry, Tail};
+        const OPEN_PER_TICK: usize = 4;
+        // Claude Code 的记录里夹着很大的请求原文，太少就读不到最后一条消息。
+        const FIRST_BYTES: u64 = 1 << 20;
+        const RETRY: Duration = Duration::from_secs(10);
+        let Some(home) = self.home_dir() else {
+            return;
+        };
+        let sessions: HashMap<u64, (sotty_agents::AgentKind, String)> = self
+            .panes
+            .iter()
+            .filter_map(|(id, _)| Some((id.get(), self.chat_session(id, now)?)))
+            .collect();
+        let previews = &mut self.direct.previews;
+        previews.retain(|t, p| sessions.get(t).is_some_and(|(_, s)| *s == p.session));
+        let mut opened = 0;
+        for (terminal, (kind, session)) in sessions {
+            let preview = previews.entry(terminal).or_insert_with(|| Preview {
+                session,
+                tail: None,
+                checked: None,
+                shown: None,
+            });
+            let entries = match &mut preview.tail {
+                Some((_, tail)) => tail.read().ok(),
+                None if opened < OPEN_PER_TICK
+                    && preview.checked.is_none_or(|t| now >= t + RETRY) =>
+                {
+                    opened += 1;
+                    preview.checked = Some(now);
+                    sotty_agents::transcript::locate(&kind, &preview.session, &home)
+                        .and_then(|path| {
+                            let (tail, entries) =
+                                Tail::open(&path, kind, 64, FIRST_BYTES).ok()?;
+                            preview.tail = Some((path, tail));
+                            Some(entries)
+                        })
+                }
+                None => continue,
+            };
+            let Some(entries) = entries else {
+                // 记录被重写了：下次从头找。
+                preview.tail = None;
+                continue;
+            };
+            // 最后一条消息；读到的这段里没有消息（一直在调工具）时，第一次打开用最后一次工具调用。
+            let message = entries.iter().rev().find_map(|e| match e {
+                Entry::User { text, .. } => Some((text.clone(), false)),
+                Entry::Agent(text) => Some((text.clone(), true)),
+                _ => None,
+            });
+            let last = message.or_else(|| {
+                preview.shown.is_none().then(|| {
+                    entries.iter().rev().find_map(|e| match e {
+                        Entry::Tool(tool) => Some((format!("{} {}", tool.name, tool.detail), true)),
+                        _ => None,
+                    })
+                })?
+            });
+            let at = preview
+                .tail
+                .as_ref()
+                .and_then(|(path, _)| std::fs::metadata(path).ok()?.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            if let Some((text, from_agent)) = last {
+                preview.shown = Some(wire::Preview {
+                    text: preview_line(&text),
+                    from_agent,
+                    at,
+                });
+            } else if let Some(shown) = &mut preview.shown {
+                shown.at = at;
+            }
+        }
+    }
+}
+
+/// 列表上一行：第一行有字的，去掉 Markdown 的标题、引用、列表记号和行内的代码、粗体记号。
+fn preview_line(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['#', '>', '-', '*', ' ']))
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .replace("**", "")
+        .replace('`', "");
+    match line.char_indices().nth(160) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
     }
 }
 

@@ -104,6 +104,17 @@ pub(crate) struct Direct {
     /// 按手机发的消息对上的 Codex 会话，按终端。新版 Codex 的记录由共享的后台进程打开，
     /// 从进程上认不出哪个终端是哪个会话。
     pub codex_sessions: HashMap<u64, String>,
+    /// 列表上每个 agent 终端最后一条消息，按终端；只在有手机连着时跟着会话记录读。
+    pub previews: HashMap<u64, Preview>,
+}
+/// 跟着一个终端的会话记录读到哪了，和要显示的最后一条。
+pub(crate) struct Preview {
+    pub session: String,
+    /// 记录还没写出来时为 None，过一会儿再找。
+    pub tail: Option<(std::path::PathBuf, sotty_agents::transcript::Tail)>,
+    /// 上次找记录的时间。
+    pub checked: Option<Instant>,
+    pub shown: Option<wire::Preview>,
 }
 /// 一次 catalog 的内容（control 另算）；推送时整体比较，变了才发。
 #[derive(Clone, Default, PartialEq)]
@@ -139,6 +150,8 @@ pub(crate) struct Chat {
     pub terminal: u64,
     pub session: String,
     pub reader: Option<Subscription>,
+    /// 最后发给手机的菜单（`prompt`），变了才再发。
+    pub prompt: Option<wire::Prompt>,
 }
 /// 聊天 view 的 id 从这里往上编，不和 Host 的 view 撞。
 pub(crate) const CHAT_VIEW: u64 = 1 << 62;

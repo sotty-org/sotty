@@ -12,6 +12,7 @@
 pub mod hooks;
 pub mod osc;
 pub mod process;
+pub mod prompt;
 pub mod resume;
 pub mod sessions_file;
 pub mod transcript;
