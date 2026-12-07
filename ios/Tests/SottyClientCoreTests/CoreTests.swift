@@ -141,6 +141,22 @@ final class BackendTests: XCTestCase {
         XCTAssertEqual(inputs.compactMap(\.input?.text).joined(), "the quick brown fox jumps over the lazy dog")
         XCTAssertEqual(inputs.map(\.seq), Array(1...UInt64(inputs.count)).map { $0 + 1 }, "after the resize")
     }
+    @MainActor func testTypingWithoutControlTakesItFirst() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+        backend.input(.text("l")); backend.input(.text("s"))
+        XCTAssertEqual(wire.requests.filter { $0.type == "acquire" }.count, 1, "one request for both keys")
+        XCTAssertFalse(wire.requests.contains { $0.type == "input" }, "nothing is typed before the Mac grants control")
+        backend.handle(.control(id: wire.requests.last { $0.type == "acquire" }!.id, lease: 9))
+        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.compactMap(\.input?.text), ["ls"])
+        XCTAssertEqual(wire.requests.last { $0.type == "input" }?.lease, 9)
+        backend.release()
+        backend.input(.text("x"))
+        backend.handle(.failure(id: wire.requests.last { $0.type == "acquire" }!.id, code: "busy", message: ""))
+        XCTAssertEqual(backend.control, .viewOnly)
+        XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 1, "a refused request drops what waited")
+    }
     @MainActor func testOnlyNetworkFailuresReportARetryableLoss() throws {
         XCTAssertTrue([ClientError.disconnected, .timeout, .queueFull].allSatisfy(\.isTransient))
         XCTAssertFalse([ClientError.tlsRejected, .invalidPairing, .incompatibleVersion, .protocolError].contains(where: \.isTransient))

@@ -307,15 +307,18 @@ extension TerminalBackend {
             tabGeneration += 1; tabRequest = .idle
             if case .close = operation { watchSelectionAgain() }
         }
-        controlGeneration += 1
+        controlGeneration += 1; queuedInput.removeAll()
         if control == .acquiring { control = .viewOnly }
         guard let lease else { return }
         var request = make("release"); request.lease = lease
         self.lease = nil; sequence = 0; control = .viewOnly
         send(request, action: .other)
     }
+    /// Typing or scrolling is asking for control: without it the phone takes it first, and the input
+    /// waits until the Mac grants it (dropped if the Mac refuses).
     public func input(_ input: TerminalInput) {
-        guard isConnected, isControlling, view != nil, let terminal = selectedTerminal, lease != nil else { return }
+        guard isConnected, view != nil, let terminal = selectedTerminal else { return }
+        if control == .viewOnly { acquire() }
         switch input {
         case .text(let text), .paste(let text):
             guard text.utf8.count <= 16 * 1024 else { error = "Paste is limited to 16 KiB in this version."; return }
@@ -334,6 +337,7 @@ extension TerminalBackend {
     /// Sends waiting input while fewer than `inputWindow` are in flight. Input for a pane no longer
     /// on screen, or after control was lost, is dropped as `input(_:)` would have dropped it.
     private func sendQueuedInput() {
+        if control == .acquiring { return }
         guard isConnected, isControlling, view != nil, let lease, let terminal = selectedTerminal else { queuedInput.removeAll(); return }
         var inFlight = pending.values.filter { if case .input = $0.0 { return true } else { return false } }.count
         while inFlight < Self.inputWindow, !queuedInput.isEmpty {
@@ -685,6 +689,7 @@ extension TerminalBackend {
             lease = newLease; sequence = 0; control = .controlling; error = nil
             if view != nil, let terminal = selectedTerminal { sendResize(terminal: terminal, lease: newLease) }
             if case .acquiring(let operation) = tabRequest { dispatch(operation) }
+            sendQueuedInput()
         case .ack(let id, let status, _):
             guard let (action, sent) = pending[id] else { return }
             if status == "accepted" { return }
@@ -703,7 +708,7 @@ extension TerminalBackend {
                 switch action {
                 case .hello: fail(.protocolError)
                 case .acquire(let generation) where generation == controlGeneration:
-                    control = .viewOnly; error = "Control is unavailable. Refresh and try again."
+                    control = .viewOnly; queuedInput.removeAll(); error = "Control is unavailable. Refresh and try again."
                     if case .acquiring = tabRequest { finishTabRequest(error: TabOperationMessage.controlFailed) }
                 case .tab(let generation): tabFailed(code, generation: generation)
                 case .watch(let terminal, let generation) where code == "MissingTerminal":

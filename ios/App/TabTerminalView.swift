@@ -25,7 +25,7 @@ struct TabTerminalView: View {
         VStack(spacing: 0) {
             if let tab, tab.panes.count > 1 { header(tab) }
             terminal
-            if backend.isControlling {
+            if backend.isConnected {
                 // The text being composed covers the key bar instead of taking a row of its own: a row
                 // that comes and goes with every word resized the terminal twice per word, and the Mac
                 // redrew the program at each size.
@@ -83,9 +83,10 @@ struct TabTerminalView: View {
             session.cancelComposition(); composition = ""; modifiers.clear()
             if let pane { backend.select(pane) }
         }
-        .onChange(of: backend.isControlling) { _, controlling in
-            modifiers.clear(); keyboardVisible = controlling
-            if !controlling { composition = "" }
+        // Typing takes control by itself, so losing it keeps the keyboard; losing the connection does not.
+        .onChange(of: backend.isControlling) { _, _ in modifiers.clear() }
+        .onChange(of: backend.isConnected) { _, connected in
+            if !connected { keyboardVisible = false; composition = "" }
         }
         // Closed means the Mac closed the tab; a lost connection keeps the screen with a reconnect button.
         .onChange(of: screen) { _, screen in
@@ -198,13 +199,13 @@ struct TabTerminalView: View {
 
     /// The Mac's own terminal, replicated, when the host streams it; otherwise the states it renders.
     @ViewBuilder private func surface(_ focused: UInt64) -> some View {
-        let tapped = { if backend.isControlling { keyboardVisible = true } }
+        let tapped = { if backend.isConnected { keyboardVisible = true } }
         let swiped = { (step: Int) in
             if let tab, let next = TabLayout.adjacentPane(in: tab, from: focused, step: step) { focus(next) }
         }
         if backend.selectedTerminal == focused, let replica = backend.replica as? RustReplica {
             ReplicaCanvas(replica: replica, geometryChanged: backend.resize, tapped: tapped, swiped: swiped,
-                          wheel: backend.isControlling ? { backend.input(.wheel(lines: $0, col: $1, row: $2)) } : nil)
+                          wheel: backend.isConnected ? { backend.input(.wheel(lines: $0, col: $1, row: $2)) } : nil)
         } else {
             TerminalCanvas(state: state, painter: model.painter, cursor: backend.isControlling ? .block : .outline, geometryChanged: backend.resize,
                            tapped: tapped, swiped: swiped)
@@ -215,7 +216,7 @@ struct TabTerminalView: View {
         Group {
             surface(focused)
             .contextMenu {
-                if backend.isControlling {
+                if backend.isConnected {
                     PasteButton(payloadType: String.self) { values in
                         let text = values.joined(separator: "\n")
                         Task { @MainActor in backend.input(.paste(text)) }
@@ -223,7 +224,7 @@ struct TabTerminalView: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if backend.isControlling {
+                if backend.isConnected {
                     TerminalKeyboard(session: session, terminal: focused, focused: keyboardVisible,
                                      focusChanged: { keyboardVisible = $0 },
                                      compositionChanged: { composition = $0 },

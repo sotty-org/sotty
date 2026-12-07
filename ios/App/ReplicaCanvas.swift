@@ -79,6 +79,8 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
     private var momentum: (velocity: CGFloat, point: CGPoint, at: CFTimeInterval)?
     /// The share of its velocity a flick keeps per millisecond, as in a scroll view.
     private static let deceleration = UIScrollView.DecelerationRate.normal.rawValue
+    private static let movingRate = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+    private static let restingRate = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     /// Below this many points per second a flick has stopped.
     private static let restingSpeed: CGFloat = 20
 
@@ -139,6 +141,10 @@ final class ReplicaView: UIView, UIGestureRecognizerDelegate {
 
     @objc private func tick() {
         if let flick = momentum { coast(flick) } else if !dragging { settle() }
+        // ProMotion rate while the text moves under the finger or coasts; the usual rate at rest.
+        let moving = dragging || momentum != nil || carried != 0 || unseen != 0
+        let rate = moving ? Self.movingRate : Self.restingRate
+        if link?.preferredFrameRateRange != rate { link?.preferredFrameRateRange = rate }
         guard let renderer, let replica else { return }
         let drew = sotty_view_draw(renderer, replica.raw)
         var (offset, history, background): (UInt32, UInt32, UInt32) = (0, 0, 0)
