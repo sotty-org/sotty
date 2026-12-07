@@ -43,6 +43,9 @@ public enum FontFetchError: Error, Equatable {
 /// `DirectBackend` is the one implementation today.
 @MainActor public protocol TerminalBackend: AnyObject, Observable, FontChunkSource {
     var capabilities: BackendCapabilities { get }
+    /// Called with the stored pairing updated to the addresses the Mac reports when it accepts a
+    /// connection, when they changed (the Mac moved networks since pairing).
+    var onPairingMoved: ((Pairing) -> Void)? { get set }
     var phase: ConnectionPhase { get }
     var control: ControlPhase { get }
     var hostControl: HostControl { get }
@@ -135,6 +138,7 @@ extension TerminalBackend {
     /// sources, which the Mac's must equal) and how to make one. Without one, panes are watched as states.
     @ObservationIgnored public var replicaVersion = ""
     @ObservationIgnored public var makeReplica: (@MainActor () -> TerminalReplica)?
+    @ObservationIgnored public var onPairingMoved: ((Pairing) -> Void)?
     @ObservationIgnored private var transport: WireTransport?
     @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
     @ObservationIgnored private var connectionGeneration: UInt64 = 0
@@ -550,8 +554,9 @@ extension TerminalBackend {
     }
     func handle(_ message: ServerMessage) {
         switch message {
-        case .welcome(let id, let version, _):
+        case .welcome(let id, let version, _, let reach):
             guard version == 2, case .hello? = pending.removeValue(forKey: id)?.0 else { fail(.protocolError); return }
+            if let reach, let moved = credentials?.moved(to: reach) { onPairingMoved?(moved) }
             credentials = nil; phase = .connected
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.tick() }

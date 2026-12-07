@@ -56,6 +56,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
         loadHosts()
         if hosts.isEmpty { rootTab = .macs }
         applyFonts()
+        backend.onPairingMoved = { [weak self] pairing in self?.pairingMoved(pairing) }
     }
 
     var currentHost: HostRecord? { hosts.first { $0.id == currentHostID } }
@@ -89,6 +90,14 @@ enum RootTab: Hashable { case tabs, macs, settings }
         let record = try store.save(pairing, name: name, replacing: replacing)
         loadHosts()
         connect(record)
+    }
+
+    /// The Mac reported other addresses than the stored pairing has: keep them, so the next
+    /// connection from anywhere (cellular through a home LAN relay, say) tries the right ones.
+    /// A failed save keeps the old record; this connection is already up.
+    private func pairingMoved(_ pairing: Pairing) {
+        guard (try? store.save(pairing)) != nil else { return }
+        loadHosts()
     }
 
     func connect(_ host: HostRecord) {

@@ -33,6 +33,10 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
         Mirror(self, children: ["version": version, "host": host, "port": port, "addresses": addresses as Any, "fingerprint": fingerprint,
                                 "token": "<redacted>"], displayStyle: .struct)
     }
+    init(version: Int, host: String, port: UInt16, fingerprint: String, token: String, addresses: [String]?) {
+        self.version = version; self.host = host; self.port = port
+        self.fingerprint = fingerprint; self.token = token; self.addresses = addresses
+    }
     public init(data: Data) throws {
         guard data.count <= 4096 else { throw ClientError.invalidPairing }
         do { self = try JSONDecoder().decode(Self.self, from: data) } catch { throw ClientError.invalidPairing }
@@ -52,6 +56,16 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
     private static func isAddress(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 253
             && !name.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) })
+    }
+
+    /// This pairing at the addresses the Mac reported on connecting (`reach`: host, then the
+    /// others), or nil when they are the same or not a valid pairing.
+    public func moved(to reach: [String]) -> Pairing? {
+        guard let host = reach.first else { return nil }
+        let addresses = reach.count > 1 ? Array(reach.dropFirst()) : nil
+        guard host != self.host || addresses != self.addresses else { return nil }
+        let moved = Pairing(version: version, host: host, port: port, fingerprint: fingerprint, token: token, addresses: addresses)
+        return (try? moved.validate()) != nil ? moved : nil
     }
 
     /// At most this many of `addresses` are tried after `host`, so at most five addresses per
@@ -427,7 +441,8 @@ public enum WindowChoice: Encodable, Equatable {
 }
 
 public enum ServerMessage {
-    case welcome(id: UInt64, version: Int, epoch: String)
+    /// `reach` is the Mac's current pairing address list (host first), sent by newer Macs.
+    case welcome(id: UInt64, version: Int, epoch: String, reach: [String]? = nil)
     case catalog(id: UInt64, catalog: HostCatalog)
     case watching(id: UInt64, view: UInt64)
     case control(id: UInt64, lease: UInt64)
@@ -440,7 +455,7 @@ public enum ServerMessage {
     case mirror(view: UInt64, frames: [MirrorFrame])
     public static func decode(_ data: Data) throws -> Self {
         struct Envelope: Decodable {
-            var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?
+            var type: String; var id: UInt64?; var version: Int?; var host_epoch: String?; var host: String?; var addresses: [String]?
             var control: HostControl?; var terminals: [TerminalInfo]?; var view: UInt64?; var terminal: UInt64?; var lease: UInt64?
             var status: String?; var written: Int?; var code: String?; var message: String?
             var tabs: [Lossy<TabInfo>]?; var fonts: [Lossy<HostFont>]?; var folders: [Lossy<HostFolder>]?; var tab: UInt64?
@@ -450,7 +465,8 @@ public enum ServerMessage {
         let decoder = JSONDecoder()
         let e = try decoder.decode(Envelope.self, from: data)
         switch e.type {
-        case "welcome": guard let id = e.id, let version = e.version, let epoch = e.host_epoch, epoch.utf8.count <= 128 else { throw ClientError.protocolError }; return .welcome(id: id, version: version, epoch: epoch)
+        case "welcome": guard let id = e.id, let version = e.version, let epoch = e.host_epoch, epoch.utf8.count <= 128 else { throw ClientError.protocolError }
+            return .welcome(id: id, version: version, epoch: epoch, reach: e.host.map { [$0] + (e.addresses ?? []) })
         case "catalog":
             guard let id = e.id, let terminals = e.terminals, let control = e.control, ["local", "remote", "unowned"].contains(control.owner),
                   terminals.count <= 4096, (e.tabs?.count ?? 0) <= 4096, (e.fonts?.count ?? 0) <= 64,

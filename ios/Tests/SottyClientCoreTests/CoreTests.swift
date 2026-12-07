@@ -74,6 +74,24 @@ final class BackendTests: XCTestCase {
         backend.handle(.catalog(id: wire.requests.last!.id, catalog: HostCatalog(terminals: terminals, control: .local)))
         return (backend, wire)
     }
+    /// A Mac that moved networks since pairing reports its addresses in welcome; the stored pairing
+    /// is updated so the next connection, from anywhere, tries them. Unchanged addresses are not resaved.
+    @MainActor func testWelcomeReportsMovedPairing() throws {
+        let wire = RecordingTransport(); let backend = DirectBackend { _, _ in wire }
+        var moved: [Pairing] = []
+        backend.onPairingMoved = { moved.append($0) }
+        let pairing = try fixturePairing()
+        backend.connect(pairing); backend.receive(.ready)
+        backend.handle(.welcome(id: wire.requests.last!.id, version: 2, epoch: "test", reach: ["mac.local", "10.0.0.12"]))
+        XCTAssertEqual(moved.map(\.host), ["mac.local"])
+        XCTAssertEqual(moved.first?.addresses, ["10.0.0.12"])
+        XCTAssertEqual(moved.first?.token, pairing.token)
+        XCTAssertNil(pairing.moved(to: [pairing.host]))
+        XCTAssertEqual(try ServerMessage.welcomeReach(#"{"type":"welcome","id":1,"version":2,"host_epoch":"e","host":"mac.local","addresses":["10.0.0.12"]}"#),
+                       ["mac.local", "10.0.0.12"])
+        XCTAssertNil(try ServerMessage.welcomeReach(#"{"type":"welcome","id":1,"version":2,"host_epoch":"e"}"#), "older Macs send no addresses")
+        backend.disconnect()
+    }
     @MainActor func testGlobalControlSurvivesPaneSwitchAndSequenceIsShared() throws {
         let (backend, wire) = try connected()
         defer { backend.disconnect() }
@@ -277,5 +295,12 @@ final class InboxTests: XCTestCase {
         }
         for id in 1...100 { inbox.receive(.message(.ack(id: UInt64(id), status: "ok", written: 0))) }
         await fulfillment(of: [delivered], timeout: 2)
+    }
+}
+
+private extension ServerMessage {
+    static func welcomeReach(_ json: String) throws -> [String]? {
+        guard case .welcome(_, _, _, let reach) = try decode(Data(json.utf8)) else { throw ClientError.protocolError }
+        return reach
     }
 }
