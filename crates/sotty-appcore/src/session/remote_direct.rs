@@ -286,7 +286,11 @@ impl Session {
                     .ok_or(Error::MissingTerminal)?;
                 let typed = match input {
                     wire::Input::Text { text } => pane.commit_text(text),
-                    wire::Input::Paste { text } => pane.paste(text),
+                    // 只有 Mac 自己在控制时才写得进去（和 `Pane` 里的判断一样）。
+                    wire::Input::Paste { text } => {
+                        pane.paste(text);
+                        pane.control.local
+                    }
                     wire::Input::Key { key, mods } => {
                         let mut key = named_key(key, *mods)?;
                         let pressed = pane.key(&key);
@@ -308,9 +312,10 @@ impl Session {
                     .panes
                     .get(PaneId::from_raw(*terminal))
                     .ok_or(Error::MissingTerminal)?;
-                if !pane.paste(text) {
+                if !pane.control.local {
                     return Err(Error::Busy);
                 }
+                pane.paste(text);
                 // 回车按下去才回 ok：手机等到这时再发下一条，两条不会粘在一个输入框里。
                 self.direct.says.push((now + say_settle(text), *terminal, peer.id, id));
             }
