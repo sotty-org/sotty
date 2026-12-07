@@ -363,15 +363,11 @@ public enum TerminalInput {
     }
 }
 extension TerminalInput {
-    /// This input followed by `next` as one, when they can be sent as one: text after text (up to
-    /// the 16 KiB a request carries), or wheel steps in the same direction at the same cell.
+    /// Text followed by text as one input, up to the 16 KiB a request carries. Wheel steps are not
+    /// merged: the Mac scrolls at most a screen per request.
     func merged(with next: TerminalInput) -> TerminalInput? {
-        switch (self, next) {
-        case (.text(let a), .text(let b)) where a.utf8.count + b.utf8.count <= 16 * 1024: return .text(a + b)
-        case (.wheel(let a, let col, let row), .wheel(let b, let col2, let row2)) where col == col2 && row == row2 && (a > 0) == (b > 0):
-            return .wheel(lines: a + b, col: col, row: row)
-        default: return nil
-        }
+        guard case .text(let a) = self, case .text(let b) = next, a.utf8.count + b.utf8.count <= 16 * 1024 else { return nil }
+        return .text(a + b)
     }
     var byteCount: Int {
         switch self {

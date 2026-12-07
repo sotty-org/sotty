@@ -50,6 +50,9 @@ enum RootTab: Hashable { case tabs, macs, settings }
     /// Failed tries in a row to reach the current Mac; reset when a connection comes up.
     private(set) var reconnectAttempts = 0
     @ObservationIgnored private var retry: Task<Void, Never>?
+    /// Forgets the failed tries once a connection has stayed up a while, so one that drops right
+    /// after connecting still backs off.
+    @ObservationIgnored private var settle: Task<Void, Never>?
     @ObservationIgnored private var active = true
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var lastPath: String?
@@ -115,6 +118,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
     }
 
     func connect(_ host: HostRecord) {
+        retry?.cancel(); reconnectAttempts = 0
         screens.connect(to: host.id)
         start(host)
         rootTab = .tabs
@@ -130,7 +134,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
     /// Leaves any open tab on screen; it shows Not Connected with a way to reconnect. Nothing
     /// connects again on its own after this.
     func disconnect() {
-        retry?.cancel(); reconnectAttempts = 0
+        retry?.cancel(); settle?.cancel(); reconnectAttempts = 0
         backend.disconnect()
         currentHostID = nil
     }
@@ -156,8 +160,14 @@ enum RootTab: Hashable { case tabs, macs, settings }
     private func connection(_ event: ConnectionEvent) {
         switch event {
         case .connected:
-            retry?.cancel(); reconnectAttempts = 0
+            retry?.cancel()
+            settle = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled, let self, self.backend.isConnected else { return }
+                self.reconnectAttempts = 0
+            }
         case .lost(let reason):
+            settle?.cancel()
             guard reason.isTransient, currentHostID != nil else { retry?.cancel(); reconnectAttempts = 0; return }
             backend.clearError()
             scheduleReconnect()
@@ -176,6 +186,9 @@ enum RootTab: Hashable { case tabs, macs, settings }
         }
     }
 
+    /// A Mac to connect to again on its own: one was in use and did not refuse this device.
+    private var mayRetry: Bool { currentHostID != nil && backend.failure?.isTransient != false }
+
     /// Connects again now, unless a connection is up or on its way.
     func reconnectNow() {
         retry?.cancel()
@@ -191,11 +204,12 @@ enum RootTab: Hashable { case tabs, macs, settings }
         case .background:
             active = false
             retry?.cancel()
-            if backend.isControlling { backend.release() }
+            // Also while asking for control: a lease granted later is handed back.
+            if backend.control != .viewOnly { backend.release() }
         case .active where !active:
             active = true
             reconnectAttempts = 0
-            if backend.isConnected { backend.checkAlive(within: 2) } else if currentHostID != nil { reconnectNow() }
+            if backend.isConnected { backend.checkAlive(within: 2) } else if mayRetry { reconnectNow() }
         default: break
         }
     }
@@ -206,7 +220,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
         defer { lastPath = key }
         guard let lastPath, lastPath != key, satisfied, active else { return }
         if backend.isConnected { backend.checkAlive(within: 3) }
-        else if currentHostID != nil { reconnectAttempts = 0; reconnectNow() }
+        else if mayRetry { reconnectAttempts = 0; reconnectNow() }
     }
 
     func remove(_ host: HostRecord) {

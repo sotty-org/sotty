@@ -157,6 +157,9 @@ extension TerminalBackend {
     @ObservationIgnored public var onConnection: ((ConnectionEvent) -> Void)?
     /// When anything last arrived on this connection.
     @ObservationIgnored private var lastReceived = Date.distantPast
+    /// When the timer last ran, by the real clock (`clock` is for request ages and tests).
+    @ObservationIgnored private var lastTick = Date()
+    static let tickInterval: TimeInterval = 3
     /// Input not yet sent, oldest first. At most `inputWindow` inputs are in flight; the rest wait
     /// here, consecutive text merged, so a burst of typing costs a few round trips instead of one
     /// request (and one reply in the inbox) per key.
@@ -244,6 +247,10 @@ extension TerminalBackend {
         let transport = factory(pairing) { event in inbox.receive(event) }
         self.transport = transport
         transport.start()
+        lastTick = Date()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.tick() }
+        }
     }
     public func disconnect() {
         connectionGeneration += 1; selectionGeneration += 1; controlGeneration += 1
@@ -589,15 +596,22 @@ extension TerminalBackend {
         let rtt = clock().timeIntervalSince(sent)
         latency = latency.map { $0 * 0.7 + rtt * 0.3 } ?? rtt
     }
-    /// Runs every 3 seconds while connected; internal for tests.
+    /// Runs every 3 seconds from connect until disconnect; internal for tests.
     func tick() {
         let now = clock()
+        // The app was suspended in the background: the time it slept is not the Mac's delay. Whether
+        // the connection survived is `checkAlive`'s question when the app returns.
+        if Date().timeIntervalSince(lastTick) > 2 * Self.tickInterval {
+            for id in pending.keys { pending[id]?.1 = now }
+        }
+        lastTick = Date()
         let overdue = pending.values.contains { action, sent in
             let limit: TimeInterval
             if case .tab = action { limit = Self.tabRequestTimeout } else { limit = Self.requestTimeout }
             return now.timeIntervalSince(sent) > limit
         }
         if overdue { fail(.timeout); return }
+        guard isConnected else { return }
         if let lease, isControlling {
             var request = make("renew"); request.lease = lease
             send(request, action: .operation(lease))
@@ -622,9 +636,6 @@ extension TerminalBackend {
                 onPairingMoved?(moved)
             }
             credentials = nil; phase = .connected; lastReceived = clock()
-            timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.tick() }
-            }
             refresh()
             onConnection?(.connected)
         case .catalog(let id, let newCatalog):

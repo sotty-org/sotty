@@ -169,7 +169,7 @@ struct TabTerminalView: View {
             } description: {
                 Text(ReconnectCopy.stalled)
             } actions: {
-                Button("Try Now") { model.reconnect() }.buttonStyle(.borderedProminent)
+                Button("Try Now") { model.reconnectNow() }.buttonStyle(.borderedProminent)
             }
             .frame(maxHeight: .infinity)
         case _ where model.isReconnecting:
