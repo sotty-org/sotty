@@ -7,13 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		FB9445A2E4879D269BEB18A8 /* SottyClientCore in Frameworks */ = {isa = PBXBuildFile; productRef = 65334202B7B829D2236A5255 /* SottyClientCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A269B805DBFA6723477BFDE8 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		BAA68437AF2EE2D16502ED13 /* Sotty.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Sotty.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		F808BEF9D79619978AA4D44D /* tab-ops */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "tab-ops"; path = .; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -29,27 +27,17 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				FB9445A2E4879D269BEB18A8 /* SottyClientCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		13DE72FBCE63ECD1AEF2527E /* Packages */ = {
-			isa = PBXGroup;
-			children = (
-				F808BEF9D79619978AA4D44D /* tab-ops */,
-			);
-			name = Packages;
-			sourceTree = "<group>";
-		};
 		6917E4D87609F1948DB370EB = {
 			isa = PBXGroup;
 			children = (
 				CC4026AC5A9CD32A92ED09B7 /* App */,
 				B45804E645CC323635F6E3A6 /* Config */,
-				13DE72FBCE63ECD1AEF2527E /* Packages */,
 				829C18A238BB36EA8630FD39 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -89,9 +77,6 @@
 				CC4026AC5A9CD32A92ED09B7 /* App */,
 			);
 			name = Sotty;
-			packageProductDependencies = (
-				65334202B7B829D2236A5255 /* SottyClientCore */,
-			);
 			productName = Sotty;
 			productReference = BAA68437AF2EE2D16502ED13 /* Sotty.app */;
 			productType = "com.apple.product-type.application";
@@ -120,9 +105,6 @@
 			);
 			mainGroup = 6917E4D87609F1948DB370EB;
 			minimizedProjectReferenceProxies = 1;
-			packageReferences = (
-				8FD695FD3632CCC969B5656F /* XCLocalSwiftPackageReference "." */,
-			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 829C18A238BB36EA8630FD39 /* Products */;
 			projectDirPath = "";
@@ -299,12 +281,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 15;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				PRODUCT_BUNDLE_IDENTIFIER = app.sotty.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -317,12 +300,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 15;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				PRODUCT_BUNDLE_IDENTIFIER = app.sotty.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -352,19 +336,6 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCLocalSwiftPackageReference section */
-		8FD695FD3632CCC969B5656F /* XCLocalSwiftPackageReference "." */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = .;
-		};
-/* End XCLocalSwiftPackageReference section */
-
-/* Begin XCSwiftPackageProductDependency section */
-		65334202B7B829D2236A5255 /* SottyClientCore */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = SottyClientCore;
-		};
-/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 5FAB40445080EEE21811923A /* Project object */;
 }
