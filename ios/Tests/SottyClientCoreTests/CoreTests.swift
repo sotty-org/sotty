@@ -127,6 +127,30 @@ final class BackendTests: XCTestCase {
         backend.input(.text("released"))
         XCTAssertEqual(wire.requests.filter { $0.type == "input" }.count, 3)
     }
+    @MainActor func testTypingBurstWaitsForAcksAndMergesInsteadOfClosing() throws {
+        let (backend, wire) = try connected()
+        defer { backend.disconnect() }
+        backend.select(7); backend.handle(.watching(id: wire.requests.last!.id, view: 70))
+        backend.acquire(); backend.handle(.control(id: wire.requests.last!.id, lease: 9))
+        for character in "the quick brown fox jumps over the lazy dog" { backend.input(.text(String(character))) }
+        var inputs: [ClientRequest] { wire.requests.filter { $0.type == "input" } }
+        XCTAssertEqual(inputs.count, DirectBackend.inputWindow, "the rest waits for acks")
+        XCTAssertTrue(backend.isConnected)
+        for sent in inputs { backend.handle(.ack(id: sent.id, status: "ok", written: 1)) }
+        XCTAssertEqual(inputs.count, DirectBackend.inputWindow + 1, "what waited goes as one request")
+        XCTAssertEqual(inputs.compactMap(\.input?.text).joined(), "the quick brown fox jumps over the lazy dog")
+        XCTAssertEqual(inputs.map(\.seq), Array(1...UInt64(inputs.count)).map { $0 + 1 }, "after the resize")
+    }
+    @MainActor func testOnlyNetworkFailuresReportARetryableLoss() throws {
+        XCTAssertTrue([ClientError.disconnected, .timeout, .queueFull].allSatisfy(\.isTransient))
+        XCTAssertFalse([ClientError.tlsRejected, .invalidPairing, .incompatibleVersion, .protocolError].contains(where: \.isTransient))
+        let (backend, _) = try connected()
+        var events: [ConnectionEvent] = []
+        backend.onConnection = { events.append($0) }
+        backend.receive(.closed(.disconnected))
+        backend.disconnect()
+        XCTAssertEqual(events, [.lost(.disconnected)], "disconnect() itself reports nothing")
+    }
     @MainActor func testLateAcquisitionStillAppliesAfterChangingPane() throws {
         let (backend, wire) = try connected()
         defer { backend.disconnect() }

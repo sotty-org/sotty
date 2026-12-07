@@ -60,6 +60,8 @@ struct HostBar: View {
             case .connected: ControlPill(backend: backend)
             case .connecting:
                 Button("Cancel") { model.disconnect() }.buttonStyle(PillStyle(fill: Theme.surface2, ink: Theme.text2))
+            case .disconnected where model.isReconnecting:
+                Button("Stop") { model.disconnect() }.buttonStyle(PillStyle(fill: Theme.surface2, ink: Theme.text2))
             case .disconnected:
                 if let host { Button("Connect") { model.connect(host) }.buttonStyle(PillStyle(fill: Theme.accent, ink: Theme.accentInk)) }
             }
@@ -72,13 +74,13 @@ struct HostBar: View {
         switch backend.phase {
         case .connected: return Theme.accent
         case .connecting: return Theme.amber
-        case .disconnected: return Theme.text3
+        case .disconnected: return model.isReconnecting ? Theme.amber : Theme.text3
         }
     }
     private var detail: String {
         switch backend.phase {
-        case .disconnected: return "Not Connected"
-        case .connecting: return "Connecting Securely"
+        case .disconnected: return model.isReconnecting ? "Reconnecting" : "Not Connected"
+        case .connecting: return model.isReconnecting ? "Reconnecting" : "Connecting Securely"
         case .connected:
             var parts: [String] = []
             if let latency = backend.latency { parts.append("\(max(1, Int((latency * 1000).rounded()))) ms") }

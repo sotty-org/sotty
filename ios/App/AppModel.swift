@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreText
+import Network
 import SottyClientCore
 
 enum RootTab: Hashable { case tabs, macs, settings }
@@ -46,6 +47,12 @@ enum RootTab: Hashable { case tabs, macs, settings }
         didSet { defaults.set(fontMode.rawValue, forKey: "fontMode"); fontsChanged() }
     }
     var showIconPrompt = false
+    /// Failed tries in a row to reach the current Mac; reset when a connection comes up.
+    private(set) var reconnectAttempts = 0
+    @ObservationIgnored private var retry: Task<Void, Never>?
+    @ObservationIgnored private var active = true
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private var lastPath: String?
 
     init(backend: any TerminalBackend, store: PairingStore = PairingStore(), defaults: UserDefaults = .standard) {
         self.backend = backend; self.store = store; self.defaults = defaults
@@ -57,6 +64,13 @@ enum RootTab: Hashable { case tabs, macs, settings }
         if hosts.isEmpty { rootTab = .macs }
         applyFonts()
         backend.onPairingMoved = { [weak self] pairing in self?.pairingMoved(pairing) }
+        backend.onConnection = { [weak self] event in self?.connection(event) }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let key = "\(path.status) \(path.availableInterfaces.map { "\($0.type)" })"
+            Task { @MainActor in self?.networkChanged(key, satisfied: path.status == .satisfied) }
+        }
+        pathMonitor.start(queue: .main)
+        if let host = preferredHost { connect(host) }
     }
 
     var currentHost: HostRecord? { hosts.first { $0.id == currentHostID } }
@@ -103,6 +117,7 @@ enum RootTab: Hashable { case tabs, macs, settings }
     func connect(_ host: HostRecord) {
         screens.connect(to: host.id)
         start(host)
+        rootTab = .tabs
     }
 
     private func start(_ host: HostRecord) {
@@ -110,11 +125,12 @@ enum RootTab: Hashable { case tabs, macs, settings }
         currentHostID = host.id
         defaults.set(host.id, forKey: "lastHost")
         backend.connect(host.pairing, device: UIDevice.current.name)
-        rootTab = .tabs
     }
 
-    /// Leaves any open tab on screen; it shows Not Connected with a way to reconnect.
+    /// Leaves any open tab on screen; it shows Not Connected with a way to reconnect. Nothing
+    /// connects again on its own after this.
     func disconnect() {
+        retry?.cancel(); reconnectAttempts = 0
         backend.disconnect()
         currentHostID = nil
     }
@@ -125,6 +141,72 @@ enum RootTab: Hashable { case tabs, macs, settings }
         guard let host = hosts.first(where: { $0.id == screens.host }) ?? currentHost ?? preferredHost else { return }
         screens.reconnect(to: host.id)
         start(host)
+    }
+
+    // MARK: Staying connected
+
+    /// After this many failed tries in a row the screen says the Mac cannot be reached; the tries go on.
+    static let quietAttempts = 2
+    var isReconnecting: Bool { currentHostID != nil && !backend.isConnected && reconnectAttempts > 0 }
+    var reconnectStalled: Bool { isReconnecting && reconnectAttempts > Self.quietAttempts }
+
+    /// A connection that ends on its own (the network, the Mac's sharing, a stalled socket) is
+    /// tried again while the app is in front, waiting longer after each failure up to 15 s. A
+    /// refused pairing is not: it needs the user.
+    private func connection(_ event: ConnectionEvent) {
+        switch event {
+        case .connected:
+            retry?.cancel(); reconnectAttempts = 0
+        case .lost(let reason):
+            guard reason.isTransient, currentHostID != nil else { retry?.cancel(); reconnectAttempts = 0; return }
+            backend.clearError()
+            scheduleReconnect()
+        }
+    }
+
+    private func scheduleReconnect() {
+        retry?.cancel()
+        guard active, currentHostID != nil else { return }
+        reconnectAttempts += 1
+        let delay = min(15, 0.5 * pow(2, Double(min(reconnectAttempts - 1, 5)))) * Double.random(in: 0.5...1)
+        retry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.reconnectNow()
+        }
+    }
+
+    /// Connects again now, unless a connection is up or on its way.
+    func reconnectNow() {
+        retry?.cancel()
+        guard !backend.isConnected, !backend.isConnecting else { return }
+        reconnect()
+    }
+
+    /// In the background the phone gives control back to the Mac but keeps the connection: the Mac
+    /// closes it after 30 s without requests, so a quick switch to another app comes back to a live
+    /// connection, and a longer one finds it gone and connects again at once.
+    func sceneChanged(to phase: ScenePhase) {
+        switch phase {
+        case .background:
+            active = false
+            retry?.cancel()
+            if backend.isControlling { backend.release() }
+        case .active where !active:
+            active = true
+            reconnectAttempts = 0
+            if backend.isConnected { backend.checkAlive(within: 2) } else if currentHostID != nil { reconnectNow() }
+        default: break
+        }
+    }
+
+    /// A new network (Wi-Fi to cellular, a VPN coming up) can leave an open connection on a dead
+    /// path, and gives a failed Mac a new chance.
+    private func networkChanged(_ key: String, satisfied: Bool) {
+        defer { lastPath = key }
+        guard let lastPath, lastPath != key, satisfied, active else { return }
+        if backend.isConnected { backend.checkAlive(within: 3) }
+        else if currentHostID != nil { reconnectAttempts = 0; reconnectNow() }
     }
 
     func remove(_ host: HostRecord) {

@@ -163,13 +163,24 @@ struct TabTerminalView: View {
                 Button("Reconnect") { model.reconnect() }
             }
             .frame(maxHeight: .infinity)
+        case _ where model.reconnectStalled:
+            ContentUnavailableView {
+                Label("Not Connected", systemImage: "bolt.horizontal")
+            } description: {
+                Text(ReconnectCopy.stalled)
+            } actions: {
+                Button("Try Now") { model.reconnect() }.buttonStyle(.borderedProminent)
+            }
+            .frame(maxHeight: .infinity)
+        case _ where model.isReconnecting:
+            ProgressView("Reconnecting").frame(maxHeight: .infinity).frame(maxWidth: .infinity)
         case .disconnected:
             ContentUnavailableView {
                 Label("Not Connected", systemImage: "bolt.horizontal")
             } description: {
                 Text("The connection to your Mac ended. Reconnect to continue in this tab.")
             } actions: {
-                Button("Reconnect") { model.reconnect() }.buttonStyle(.borderedProminent)
+                Button("Reconnect") { model.reconnectNow() }.buttonStyle(.borderedProminent)
             }
             .frame(maxHeight: .infinity)
         case .connecting, .loading:

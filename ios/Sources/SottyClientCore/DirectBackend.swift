@@ -46,6 +46,9 @@ public enum FontFetchError: Error, Equatable {
     /// Called with the stored pairing updated to the addresses the Mac reports when it accepts a
     /// connection, when they changed (the Mac moved networks since pairing).
     var onPairingMoved: ((Pairing) -> Void)? { get set }
+    /// Called when a connection comes up and when one ends on its own (not by `disconnect()`), so
+    /// the app can connect again.
+    var onConnection: ((ConnectionEvent) -> Void)? { get set }
     var phase: ConnectionPhase { get }
     var control: ControlPhase { get }
     var hostControl: HostControl { get }
@@ -76,6 +79,10 @@ public enum FontFetchError: Error, Equatable {
     func input(_ input: TerminalInput)
     func resize(_ geometry: Geometry)
     func clearError()
+    /// Asks the Mac for something and gives the connection up if nothing at all arrives within
+    /// `within` seconds: after the app returns to the front or the network changes, a connection
+    /// can look open while its socket is long gone.
+    func checkAlive(within: TimeInterval)
 
     /// The tab operation in progress; one at a time.
     var tabRequest: TabRequestPhase { get }
@@ -93,6 +100,14 @@ public enum FontFetchError: Error, Equatable {
     func closeTab(_ tab: UInt64)
     /// Whether the tab list is on screen, which is when new-tab highlights count as seen.
     func tabListVisible(_ visible: Bool)
+}
+
+public enum ConnectionEvent: Equatable { case connected, lost(ClientError) }
+
+extension ClientError {
+    /// Worth connecting again on its own: the network or the Mac went away. A refused certificate
+    /// or token is not: the Mac makes the device wait longer after each refused handshake.
+    public var isTransient: Bool { [.disconnected, .timeout, .queueFull].contains(self) }
 }
 
 extension TerminalBackend {
@@ -139,6 +154,15 @@ extension TerminalBackend {
     @ObservationIgnored public var replicaVersion = ""
     @ObservationIgnored public var makeReplica: (@MainActor () -> TerminalReplica)?
     @ObservationIgnored public var onPairingMoved: ((Pairing) -> Void)?
+    @ObservationIgnored public var onConnection: ((ConnectionEvent) -> Void)?
+    /// When anything last arrived on this connection.
+    @ObservationIgnored private var lastReceived = Date.distantPast
+    /// Input not yet sent, oldest first. At most `inputWindow` inputs are in flight; the rest wait
+    /// here, consecutive text merged, so a burst of typing costs a few round trips instead of one
+    /// request (and one reply in the inbox) per key.
+    @ObservationIgnored private var queuedInput: [(terminal: UInt64, input: TerminalInput)] = []
+    public static let inputWindow = 4
+    public static let queuedInputLimit = 64 * 1024
     @ObservationIgnored private var transport: WireTransport?
     @ObservationIgnored private let factory: (Pairing, @escaping (TLSTransport.Event) -> Void) -> WireTransport
     @ObservationIgnored private var connectionGeneration: UInt64 = 0
@@ -158,7 +182,14 @@ extension TerminalBackend {
     @ObservationIgnored private var snapshotOrder: [UInt64] = []
     public static let snapshotLimit = 8
     private enum Action {
-        case hello, catalog, watch(UInt64, UInt64), unwatch, acquire(UInt64), operation(UInt64), font, tab(UInt64), other
+        case hello, catalog, watch(UInt64, UInt64), unwatch, acquire(UInt64), operation(UInt64), input(UInt64), font, tab(UInt64), other
+        /// The control lease an operation or input was sent with.
+        var lease: UInt64? {
+            switch self {
+            case .operation(let lease), .input(let lease): return lease
+            default: return nil
+            }
+        }
     }
     @ObservationIgnored private var pending: [UInt64: (Action, Date)] = [:]
     @ObservationIgnored private let clock: () -> Date
@@ -218,7 +249,7 @@ extension TerminalBackend {
         connectionGeneration += 1; selectionGeneration += 1; controlGeneration += 1
         transport?.close(); transport = nil
         timer?.invalidate(); timer = nil
-        pending.removeAll(); credentials = nil; hostControl = .local
+        pending.removeAll(); queuedInput.removeAll(); credentials = nil; hostControl = .local
         if phase != .disconnected { phase = .disconnected }
         if failure != nil { failure = nil }
         if control != .viewOnly { control = .viewOnly }
@@ -277,15 +308,44 @@ extension TerminalBackend {
         send(request, action: .other)
     }
     public func input(_ input: TerminalInput) {
-        guard isConnected, isControlling, view != nil, let terminal = selectedTerminal, let lease else { return }
+        guard isConnected, isControlling, view != nil, let terminal = selectedTerminal, lease != nil else { return }
         switch input {
         case .text(let text), .paste(let text):
             guard text.utf8.count <= 16 * 1024 else { error = "Paste is limited to 16 KiB in this version."; return }
         default: break
         }
-        var request = make("input"); request.terminal = terminal; request.lease = lease
-        sequence += 1; request.seq = sequence; request.input = input.wirePayload
-        send(request, action: .operation(lease))
+        if let last = queuedInput.last, last.terminal == terminal, let merged = last.input.merged(with: input) {
+            queuedInput[queuedInput.count - 1].input = merged
+        } else {
+            queuedInput.append((terminal, input))
+        }
+        guard queuedInput.reduce(0, { $0 + $1.input.byteCount }) <= Self.queuedInputLimit else {
+            queuedInput.removeAll(); error = "Typing got too far ahead of the connection; the rest was not sent."; return
+        }
+        sendQueuedInput()
+    }
+    /// Sends waiting input while fewer than `inputWindow` are in flight. Input for a pane no longer
+    /// on screen, or after control was lost, is dropped as `input(_:)` would have dropped it.
+    private func sendQueuedInput() {
+        guard isConnected, isControlling, view != nil, let lease, let terminal = selectedTerminal else { queuedInput.removeAll(); return }
+        var inFlight = pending.values.filter { if case .input = $0.0 { return true } else { return false } }.count
+        while inFlight < Self.inputWindow, !queuedInput.isEmpty {
+            let next = queuedInput.removeFirst()
+            guard next.terminal == terminal else { continue }
+            var request = make("input"); request.terminal = terminal; request.lease = lease
+            sequence += 1; request.seq = sequence; request.input = next.input.wirePayload
+            send(request, action: .input(lease))
+            inFlight += 1
+        }
+    }
+    public func checkAlive(within: TimeInterval) {
+        guard isConnected else { return }
+        let asked = clock(), connection = connectionGeneration
+        refresh()
+        schedule(within) { [weak self] in
+            guard let self, self.connectionGeneration == connection, self.lastReceived < asked else { return }
+            self.fail(.timeout)
+        }
     }
     public func resize(_ geometry: Geometry) {
         guard geometry != self.geometry else { return }
@@ -519,11 +579,12 @@ extension TerminalBackend {
         guard pending.count < 256 else { fail(.queueFull); return }
         pending[request.id] = (action, clock()); transport?.send(request)
     }
-    /// Ends the connection and reports why. Nothing connects again on its own, a certificate
-    /// mismatch included: the Mac counts every refused handshake against this device's address and
-    /// makes it wait longer each time, which would also hold back the connection from a new pairing
-    /// code. Only the user's Connect, Reconnect or a new pairing starts another connection.
-    private func fail(_ reason: ClientError) { disconnect(); error = reason.localizedDescription; failure = reason }
+    /// Ends the connection and reports why to `onConnection`, which decides whether to connect
+    /// again (only for `isTransient` reasons).
+    private func fail(_ reason: ClientError) {
+        disconnect(); error = reason.localizedDescription; failure = reason
+        onConnection?(.lost(reason))
+    }
     private func sample(_ sent: Date) {
         let rtt = clock().timeIntervalSince(sent)
         latency = latency.map { $0 * 0.7 + rtt * 0.3 } ?? rtt
@@ -549,7 +610,7 @@ extension TerminalBackend {
             var hello = make("hello"); hello.version = 2; hello.token = pairing.token; hello.device = device
             send(hello, action: .hello)
         case .closed(let error): fail(error)
-        case .message(let message): handle(message)
+        case .message(let message): lastReceived = clock(); handle(message)
         }
     }
     func handle(_ message: ServerMessage) {
@@ -560,11 +621,12 @@ extension TerminalBackend {
                let moved = pairing.moved(to: reach, keeping: TLSTransport.reachedAddresses.address(for: pairing.fingerprint)) {
                 onPairingMoved?(moved)
             }
-            credentials = nil; phase = .connected
+            credentials = nil; phase = .connected; lastReceived = clock()
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.tick() }
             }
             refresh()
+            onConnection?(.connected)
         case .catalog(let id, let newCatalog):
             if id != 0 {
                 guard let entry = pending.removeValue(forKey: id), case .catalog = entry.0 else { return }
@@ -616,10 +678,14 @@ extension TerminalBackend {
             guard let (action, sent) = pending[id] else { return }
             if status == "accepted" { return }
             pending.removeValue(forKey: id)
-            if case .operation = action, status == "ok" { sample(sent) }
-            if ["canceled", "partial", "failed"].contains(status), case .operation(let operationLease) = action, lease == operationLease {
+            switch action {
+            case .operation, .input: if status == "ok" { sample(sent) }
+            default: break
+            }
+            if ["canceled", "partial", "failed"].contains(status), let operationLease = action.lease, lease == operationLease {
                 release(); error = "Input was not fully written. Take control again to continue."
             }
+            sendQueuedInput()
         case .failure(let id, let code, _):
             // Host error text is not trusted UI copy and could contain terminal data.
             if let id, let action = pending.removeValue(forKey: id)?.0 {
@@ -639,7 +705,7 @@ extension TerminalBackend {
                     refresh()
                 case .watch(let terminal, let generation) where code == "Unsupported":
                     if terminal == selectedTerminal, generation == selectionGeneration { error = Self.replicaVersionMessage }
-                case .operation(let failedLease) where failedLease == lease:
+                case .operation(let failedLease) where failedLease == lease, .input(let failedLease) where failedLease == lease:
                     release(); error = "Control expired or the host rejected the operation."
                 case .font: finishFontRequest(id, .failure(.host(code)))
                 // A view the host dropped already, for example when its pane closed first.
@@ -647,6 +713,7 @@ extension TerminalBackend {
                 default: error = "The host rejected the request."
                 }
             } else if id == nil { idlessFailure(code) } else { fail(.protocolError) }
+            sendQueuedInput()
         case .tabOpened(let id, let tab, let terminal):
             guard case .tab(let generation)? = pending.removeValue(forKey: id)?.0 else { return }
             tabOpened(tab, terminal: terminal, generation: generation)

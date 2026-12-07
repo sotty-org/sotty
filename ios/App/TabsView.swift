@@ -51,6 +51,11 @@ struct TabsView: View {
                 Button("Pair a Mac") { model.showPairing = true }.buttonStyle(.borderedProminent)
             }
             .padding(.top, 40).tabListRow()
+        } else if model.reconnectStalled {
+            ContentUnavailableView("Not Connected", systemImage: "bolt.horizontal", description: Text(ReconnectCopy.stalled))
+                .padding(.top, 40).tabListRow()
+        } else if model.isReconnecting {
+            ProgressView("Reconnecting").frame(maxWidth: .infinity).padding(.top, 40).tabListRow()
         } else if backend.isConnecting {
             ProgressView("Connecting Securely").frame(maxWidth: .infinity).padding(.top, 40).tabListRow()
         } else if !backend.isConnected {
@@ -159,6 +164,10 @@ struct TabRow: View {
         let parts = [cwd, count].compactMap { $0 }
         return parts.isEmpty ? "Terminal" : parts.joined(separator: " · ")
     }
+}
+
+enum ReconnectCopy {
+    static let stalled = "Your Mac can't be reached right now. Sotty keeps trying."
 }
 
 /// Connection and control errors, shown above the tab bar or the key bar.

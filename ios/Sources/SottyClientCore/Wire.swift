@@ -362,6 +362,24 @@ public enum TerminalInput {
         }
     }
 }
+extension TerminalInput {
+    /// This input followed by `next` as one, when they can be sent as one: text after text (up to
+    /// the 16 KiB a request carries), or wheel steps in the same direction at the same cell.
+    func merged(with next: TerminalInput) -> TerminalInput? {
+        switch (self, next) {
+        case (.text(let a), .text(let b)) where a.utf8.count + b.utf8.count <= 16 * 1024: return .text(a + b)
+        case (.wheel(let a, let col, let row), .wheel(let b, let col2, let row2)) where col == col2 && row == row2 && (a > 0) == (b > 0):
+            return .wheel(lines: a + b, col: col, row: row)
+        default: return nil
+        }
+    }
+    var byteCount: Int {
+        switch self {
+        case .text(let s), .paste(let s): return s.utf8.count
+        default: return 16
+        }
+    }
+}
 public struct InputPayload: Encodable {
     var kind: String
     var text: String? = nil

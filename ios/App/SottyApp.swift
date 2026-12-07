@@ -11,10 +11,7 @@ import SottyClientCore
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup {
-            RootView(model: model).onChange(of: scenePhase) { _, phase in
-                // Never keep a control lease or connection in the background; reconnecting is explicit.
-                if phase == .background { model.disconnect() }
-            }
+            RootView(model: model).onChange(of: scenePhase) { _, phase in model.sceneChanged(to: phase) }
         }
     }
 }
