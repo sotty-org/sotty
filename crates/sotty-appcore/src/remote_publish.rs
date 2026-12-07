@@ -55,7 +55,11 @@ impl Signal {
     /// 等到停下（返回 true）或者过了 `wait`。
     fn stopped_within(&self, wait: Duration) -> bool {
         let s = self.state.lock().unwrap();
-        self.ready.wait_timeout_while(s, wait, |s| !s.1).unwrap().0 .1
+        self.ready
+            .wait_timeout_while(s, wait, |s| !s.1)
+            .unwrap()
+            .0
+            .1
     }
     fn notify(&self) {
         let mut s = self.state.lock().unwrap();

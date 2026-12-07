@@ -51,31 +51,72 @@ pub fn locate(kind: &AgentKind, session: &str, home: &Path) -> Option<PathBuf> {
                 .find(|p| p.is_file())
         }
         AgentKind::Codex => {
-            let root = std::env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".codex"))
-                .join("sessions");
             let suffix = format!("-{session}.jsonl");
-            // 新的日期目录在前：活着的会话几乎都在最近几天里。
-            for year in newest_first(&root) {
-                for month in newest_first(&year) {
-                    for day in newest_first(&month) {
-                        // 读不了的目录跳过，接着找更早的。
-                        let found = std::fs::read_dir(&day).into_iter().flatten().flatten().find(|f| {
-                            f.file_name().to_str().is_some_and(|n| {
-                                n.starts_with("rollout-") && n.ends_with(&suffix)
-                            })
-                        });
-                        if let Some(f) = found {
-                            return Some(f.path());
-                        }
-                    }
-                }
-            }
-            None
+            codex_days(home).find_map(|day| {
+                rollouts(&day).find(|f| {
+                    f.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(&suffix))
+                })
+            })
         }
         _ => None,
     }
+}
+
+/// 在 `since` 之后写过、最后几条用户消息里有 `text` 的 Codex 会话。手机发给一个终端的消息出现在
+/// 哪个记录里，那个终端的 Codex 就是哪个会话：新版 Codex 的记录由共享的后台进程打开，从进程上
+/// 对不上。不止一个会话有这条消息时不认，宁可认不出也不接错。
+pub fn codex_session_with(text: &str, since: std::time::SystemTime, home: &Path) -> Option<String> {
+    let text = text.trim();
+    let mut found = codex_days(home)
+        .take(2) // 今天，和跨过零点时的昨天
+        .flat_map(|day| rollouts(&day).collect::<Vec<_>>())
+        .filter(|path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m >= since)
+        })
+        .filter(|path| {
+            Tail::open(path, AgentKind::Codex, 20).is_ok_and(|(_, entries)| {
+                entries
+                    .iter()
+                    .any(|e| matches!(e, Entry::User(t) if t.trim() == text))
+            })
+        })
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?;
+            let session = name.get(name.len().checked_sub(36)?..)?;
+            crate::resume::is_session_id(session).then(|| session.to_owned())
+        });
+    let session = found.next()?;
+    found.next().is_none().then_some(session)
+}
+
+/// Codex 记录的日期目录（`sessions/YYYY/MM/DD`），新的在前：活着的会话几乎都在最近几天里。
+fn codex_days(home: &Path) -> impl Iterator<Item = PathBuf> {
+    let root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("sessions");
+    newest_first(&root)
+        .into_iter()
+        .flat_map(|year| newest_first(&year))
+        .flat_map(|month| newest_first(&month))
+}
+
+/// 一个日期目录里的 rollout 文件；读不了的目录当成空的。
+fn rollouts(day: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(day)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
+        })
 }
 
 fn newest_first(dir: &Path) -> Vec<PathBuf> {
@@ -167,7 +208,9 @@ fn claude(record: &Value, out: &mut Vec<Entry>) {
     let flag = |key| record.get(key).and_then(Value::as_bool) == Some(true);
     let human = |v: &Value| v["origin"]["kind"].as_str().is_none_or(|k| k == "human");
     // 子 agent 的旁支、CLI 自己插的消息（提醒、压缩摘要、任务通知）不是对话。
-    if ["isSidechain", "isMeta", "isSynthetic", "isCompactSummary"].into_iter().any(flag)
+    if ["isSidechain", "isMeta", "isSynthetic", "isCompactSummary"]
+        .into_iter()
+        .any(flag)
         || !record["parent_tool_use_id"].is_null()
         || !human(record)
         || record["message"]["model"] == "<synthetic>"
@@ -177,7 +220,8 @@ fn claude(record: &Value, out: &mut Vec<Entry>) {
     // agent 忙的时候敲的消息先排队，只记成 queued_command 附件。
     let queued = &record["attachment"];
     let content = if record["type"] == "attachment" {
-        if queued["type"] != "queued_command" || queued["commandMode"] != "prompt" || !human(queued) {
+        if queued["type"] != "queued_command" || queued["commandMode"] != "prompt" || !human(queued)
+        {
             return;
         }
         &queued["prompt"]
@@ -193,7 +237,9 @@ fn claude(record: &Value, out: &mut Vec<Entry>) {
                     let mut parts = Vec::new();
                     for block in blocks {
                         match block["type"].as_str() {
-                            Some("text") => parts.extend(block["text"].as_str().and_then(claude_typed)),
+                            Some("text") => {
+                                parts.extend(block["text"].as_str().and_then(claude_typed))
+                            }
                             Some("image") => parts.push("[Image]".to_owned()),
                             _ => {}
                         }
@@ -234,8 +280,14 @@ fn claude_typed(text: &str) -> Option<String> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("<command-name>") {
         let name = rest.split("</command-name>").next().unwrap_or("").trim();
-        let args = between(text, "<command-args>", "</command-args>").unwrap_or("").trim();
-        return Some(if args.is_empty() { name.to_owned() } else { format!("{name} {args}") });
+        let args = between(text, "<command-args>", "</command-args>")
+            .unwrap_or("")
+            .trim();
+        return Some(if args.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} {args}")
+        });
     }
     if let Some(command) = between(text, "<bash-input>", "</bash-input>") {
         return Some(format!("! {command}"));
@@ -305,12 +357,22 @@ fn codex(record: &Value, out: &mut Vec<Entry>) {
                         Value::String(s) => s,
                         _ => "",
                     };
-                    out.push(Entry::Tool { name: "Shell".into(), detail: line_of(command) });
+                    out.push(Entry::Tool {
+                        name: "Shell".into(),
+                        detail: line_of(command),
+                    });
                 }
                 Some("FileChange") => {
-                    let files: Vec<&str> =
-                        item["changes"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
-                    out.push(Entry::Tool { name: "Edit".into(), detail: line_of(&files.join(", ")) });
+                    let files: Vec<&str> = item["changes"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    out.push(Entry::Tool {
+                        name: "Edit".into(),
+                        detail: line_of(&files.join(", ")),
+                    });
                 }
                 Some("Extension") if item["kind"] == "web_search" => out.push(Entry::Tool {
                     name: "Search".into(),
@@ -372,7 +434,10 @@ mod tests {
             got,
             [
                 Entry::User("fix the bug".into()),
-                Entry::Tool { name: "Bash".into(), detail: "ls".into() },
+                Entry::Tool {
+                    name: "Bash".into(),
+                    detail: "ls".into()
+                },
                 Entry::Agent("Done.".into()),
                 Entry::User("/model opus".into()),
                 Entry::Done,
@@ -386,10 +451,18 @@ mod tests {
         let got = project(
             AgentKind::Codex,
             &[
-                item(serde_json::json!({"type": "UserMessage", "content": [{"type": "text", "text": "<environment_context>"}]})),
-                item(serde_json::json!({"type": "UserMessage", "content": [{"type": "text", "text": "hi"}]})),
-                item(serde_json::json!({"type": "CommandExecution", "command": ["/bin/zsh", "-lc", "cat a"]})),
-                item(serde_json::json!({"type": "AgentMessage", "content": [{"type": "text", "text": "ok"}]})),
+                item(
+                    serde_json::json!({"type": "UserMessage", "content": [{"type": "text", "text": "<environment_context>"}]}),
+                ),
+                item(
+                    serde_json::json!({"type": "UserMessage", "content": [{"type": "text", "text": "hi"}]}),
+                ),
+                item(
+                    serde_json::json!({"type": "CommandExecution", "command": ["/bin/zsh", "-lc", "cat a"]}),
+                ),
+                item(
+                    serde_json::json!({"type": "AgentMessage", "content": [{"type": "text", "text": "ok"}]}),
+                ),
                 serde_json::json!({"type": "event_msg", "payload": {"type": "task_complete"}}),
             ],
         );
@@ -397,7 +470,10 @@ mod tests {
             got,
             [
                 Entry::User("hi".into()),
-                Entry::Tool { name: "Shell".into(), detail: "cat a".into() },
+                Entry::Tool {
+                    name: "Shell".into(),
+                    detail: "cat a".into()
+                },
                 Entry::Agent("ok".into()),
                 Entry::Done,
             ]
@@ -409,11 +485,19 @@ mod tests {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");
-        let line = |t: &str| format!("{}\n", serde_json::json!({"type": "user", "message": {"content": t}}));
+        let line = |t: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "message": {"content": t}})
+            )
+        };
         std::fs::write(&path, line("a") + &line("b")).unwrap();
         let (mut tail, first) = Tail::open(&path, AgentKind::Claude, 1).unwrap();
         assert_eq!(first, [Entry::User("b".into())]);
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         let c = line("c");
         f.write_all(&c.as_bytes()[..5]).unwrap();
         assert!(tail.read().unwrap().is_empty());

@@ -4,7 +4,11 @@ use sotty_agents::transcript::{Entry, Tail};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let kind = if args[1] == "codex" { AgentKind::Codex } else { AgentKind::Claude };
+    let kind = if args[1] == "codex" {
+        AgentKind::Codex
+    } else {
+        AgentKind::Claude
+    };
     let last = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(40);
     let (_, entries) = Tail::open(args[2].as_ref(), kind, last).expect("open");
     for entry in entries {
@@ -14,6 +18,12 @@ fn main() {
             Entry::Tool { name, detail } => format!("TOOL  {name}: {detail}"),
             Entry::Done => "DONE".into(),
         };
-        println!("{}", line.chars().take(110).collect::<String>().replace('\n', " ⏎ "));
+        println!(
+            "{}",
+            line.chars()
+                .take(110)
+                .collect::<String>()
+                .replace('\n', " ⏎ ")
+        );
     }
 }

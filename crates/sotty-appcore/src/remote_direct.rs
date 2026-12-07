@@ -99,6 +99,11 @@ pub(crate) struct Direct {
     /// `say` 粘贴完还没按的回车：什么时候按、按给哪个终端、按完回谁（连接, 请求 id）。放在这里而不是
     /// 连接上：手机这时断了，回车也照样按，消息不会留在输入框里。
     pub says: Vec<(Instant, u64, u64, u64)>,
+    /// 手机发给 Codex 终端、还没在 Codex 的记录里找到的消息：终端、内容、发出的时间。
+    pub codex_said: Vec<(u64, String, std::time::SystemTime)>,
+    /// 按手机发的消息对上的 Codex 会话，按终端。新版 Codex 的记录由共享的后台进程打开，
+    /// 从进程上认不出哪个终端是哪个会话。
+    pub codex_sessions: HashMap<u64, String>,
 }
 /// 一次 catalog 的内容（control 另算）；推送时整体比较，变了才发。
 #[derive(Clone, Default, PartialEq)]
