@@ -136,7 +136,28 @@ final class NetworkAttempt: DialAttempt {
         }, queue)
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: NWParameters(tls: tls, tcp: tcp))
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        if let proxy = Self.systemProxy(host: host, port: port) {
+            let context = NWParameters.PrivacyContext(description: "sotty.proxy")
+            context.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: proxy)]
+            parameters.setPrivacyContext(context)
+        }
+        connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
+    }
+
+    /// The HTTPS proxy the system would pick for this address, as Safari does. A raw NWConnection
+    /// does not go through it on its own, so a Mac reachable only through a proxy app (Surge
+    /// forwarding a home LAN address over Ponte while the phone is on cellular) was dialled
+    /// directly and timed out. The system's own exceptions decide, so `.local` names stay direct.
+    static func systemProxy(host: String, port: NWEndpoint.Port) -> NWEndpoint? {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
+              let url = URL(string: "https://\(host):\(port.rawValue)") else { return nil }
+        let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[CFString: Any]]
+        guard let first = proxies?.first, first[kCFProxyTypeKey] as? String == kCFProxyTypeHTTPS as String,
+              let name = first[kCFProxyHostNameKey] as? String,
+              let number = first[kCFProxyPortNumberKey] as? Int, let proxyPort = NWEndpoint.Port(rawValue: UInt16(clamping: number))
+        else { return nil }
+        return .hostPort(host: NWEndpoint.Host(name), port: proxyPort)
     }
 
     func start() {
