@@ -9,7 +9,14 @@ struct SettingsView: View {
                 FontsSettings(model: model)
                 KeyboardSettings(model: model)
                 Section("About") {
-                    LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+                    LabeledContent("Version", value: DiagnosticReport.version)
+                }
+                Section {
+                    ShareLink(item: DiagnosticReport(hosts: model.hosts), preview: SharePreview("Sotty Diagnostics")) {
+                        Label("Send Diagnostics", systemImage: "square.and.arrow.up")
+                    }
+                } footer: {
+                    Text("Shares the connection log of this session as text. It lists your Macs' addresses, not their pairing codes.")
                 }
             }
             .navigationTitle("Settings")
@@ -121,5 +128,29 @@ struct KeyboardSettings: View {
         } header: { Text("Hardware Keyboard") } footer: {
             Text("When this is off, Option types characters as it does in other apps, such as accented letters or @ on some layouts. Control-Option and Option with arrow keys still reach the terminal as Alt.")
         }
+    }
+}
+
+/// The text "Send Diagnostics" shares: app and system versions, each paired Mac's addresses
+/// (never the token or fingerprint), and the connection log. Built when the share happens, so
+/// it holds the log as it is then.
+struct DiagnosticReport: Transferable {
+    let hosts: [HostRecord]
+
+    static var version: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        return "\(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))"
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: \.text)
+    }
+
+    var text: String {
+        let macs = hosts.map { host in
+            "- \(host.name): \(host.pairing.host):\(host.pairing.port), addresses \((host.pairing.addresses ?? []).joined(separator: ", "))"
+        }
+        return (["Sotty \(Self.version), iOS \(UIDevice.current.systemVersion), \(Date())", "Macs:"] + macs
+            + ["Log:", DiagnosticLog.shared.text]).joined(separator: "\n")
     }
 }
