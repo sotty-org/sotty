@@ -618,7 +618,7 @@ impl Session {
                     return true;
                 }
                 if let Some(pane) = self.panes.get(PaneId::from_raw(terminal)) {
-                    let mut enter = named_key("enter", 0).expect("enter is a key name");
+                    let mut enter = named_key("Enter", 0).expect("Enter is a key name");
                     pane.key(&enter);
                     enter.state = sotty_core::KeyState::Release;
                     pane.key(&enter);
