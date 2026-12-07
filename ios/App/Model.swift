@@ -10,6 +10,8 @@ struct Chat {
     var asking = false
     /// The first batch has arrived, or the Mac said there is no log yet.
     var loaded = false
+    /// The menu on the pane's screen the agent waits on.
+    var prompt: Prompt?
 }
 
 @MainActor @Observable
@@ -25,6 +27,19 @@ final class Model {
         didSet { UserDefaults.standard.set(currentID, forKey: "currentMac") }
     }
     var current: Mac? { macs.first { $0.id == currentID } ?? macs.first }
+    /// When each pane's session had last been written as its chat was last on screen; kept per Mac
+    /// across launches, so reopening the app doesn't mark every finished agent unread.
+    private(set) var seen: [UInt64: Date] = [:] {
+        didSet { UserDefaults.standard.set(seen.reduce(into: [String: Date]()) { $0[String($1.key)] = $1.value }, forKey: seenKey) }
+    }
+    private var seenKey: String { "seen." + (current?.id ?? "") }
+
+    init() { seen = loadSeen() }
+
+    private func loadSeen() -> [UInt64: Date] {
+        let stored = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: Date] ?? [:]
+        return stored.reduce(into: [:]) { if let id = UInt64($1.key) { $0[id] = $1.value } }
+    }
 
     @ObservationIgnored private var link: Link?
     /// Which Mac `link` goes to.
@@ -95,7 +110,7 @@ final class Model {
         greeted = false
         keepAlive?.invalidate()
         keepAlive = nil
-        for key in chats.keys { chats[key]?.view = nil; chats[key]?.asking = false }
+        for key in chats.keys { chats[key]?.view = nil; chats[key]?.asking = false; chats[key]?.prompt = nil }
         let waiting = replies
         replies = [:]
         for reply in waiting.values { reply(.error(id: nil, code: "Closed")) }
@@ -143,6 +158,9 @@ final class Model {
             if reset { chats[terminal]?.entries = [] }
             chats[terminal]?.entries += entries
             chats[terminal]?.loaded = true
+        case let .prompt(view, prompt):
+            guard let terminal = chats.first(where: { $0.value.view == view })?.key else { return }
+            chats[terminal]?.prompt = prompt
         case let .watching(id, _), let .ack(id), let .error(id?, _), let .screen(id, _):
             replies.removeValue(forKey: id)?(message)
         case .error(nil, _), .other: break
@@ -170,6 +188,18 @@ final class Model {
 
     func close(_ terminal: Terminal) {
         if let view = chats.removeValue(forKey: terminal.id)?.view { send(.unwatch(view: view)) }
+        markSeen(terminal.id)
+    }
+
+    /// The pane's chat is on screen: what it has said so far counts as read.
+    func markSeen(_ terminal: UInt64) {
+        if let at = terminals.first(where: { $0.id == terminal })?.preview?.at { seen[terminal] = at }
+    }
+
+    /// The agent finished or said something since its chat was last open on this phone.
+    func isUnread(_ terminal: Terminal) -> Bool {
+        guard let at = terminal.preview?.at, terminal.status == .done else { return false }
+        return seen[terminal.id].map { at > $0 } ?? true
     }
 
     private func resubscribe() {
@@ -194,6 +224,16 @@ final class Model {
     func say(_ text: String, to terminal: Terminal) async -> Bool {
         await withCheckedContinuation { done in
             let sent = send(.say(terminal: terminal.id, text: text)) { reply in
+                if case .ack = reply { done.resume(returning: true) } else { done.resume(returning: false) }
+            }
+            if !sent { done.resume(returning: false) }
+        }
+    }
+
+    /// Picks `option` in the menu the phone shows. False when the Mac no longer has that menu on screen.
+    func answer(_ option: Int, of prompt: Prompt, in terminal: Terminal) async -> Bool {
+        await withCheckedContinuation { done in
+            let sent = send(.answer(terminal: terminal.id, prompt: prompt.key, option: option)) { reply in
                 if case .ack = reply { done.resume(returning: true) } else { done.resume(returning: false) }
             }
             if !sent { done.resume(returning: false) }
@@ -241,7 +281,7 @@ final class Model {
     /// Starts over with the current Mac: new pairing details, another Mac, or none left.
     private func restart() {
         disconnect()
-        terminals = []; tabs = []; chats = [:]
+        terminals = []; tabs = []; chats = [:]; seen = loadSeen()
         reconnect()
     }
 }
