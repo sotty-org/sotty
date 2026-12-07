@@ -10,7 +10,7 @@ public enum ClientError: Error, LocalizedError, Equatable {
         case .invalidState: return "The host sent an invalid terminal state."
         case .disconnected: return "The connection closed. Reconnect to continue."
         case .queueFull: return "The connection could not keep up. Reconnect to continue."
-        case .timeout: return "The connection timed out."
+        case .timeout: return "The connection timed out.\n" + DialTrace.shared.text
         case .tlsRejected: return "This Mac's pairing code has changed. Scan the new code to reconnect."
         case .protocolError: return "The host sent an unexpected response."
         }

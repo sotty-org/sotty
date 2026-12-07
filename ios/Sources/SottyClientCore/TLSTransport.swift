@@ -44,6 +44,7 @@ public final class TLSTransport: @unchecked Sendable {
         do { try pairing.validate() } catch { finish(.invalidPairing); return }
         guard let port = NWEndpoint.Port(rawValue: pairing.port) else { finish(.invalidPairing); return }
         let pairing = pairing, queue = queue, reached = reached
+        DialTrace.shared.reset("order: " + pairing.dialOrder(preferring: reached.address(for: pairing.fingerprint)).joined(separator: ", "))
         let dialer = AddressDialer<NetworkAttempt>(
             addresses: pairing.dialOrder(preferring: reached.address(for: pairing.fingerprint)), timing: timing,
             schedule: { delay, work in queue.asyncAfter(deadline: .now() + delay, execute: work) },
@@ -143,6 +144,17 @@ final class NetworkAttempt: DialAttempt {
             parameters.setPrivacyContext(context)
         }
         connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
+        DialTrace.shared.add("\(host): \(Self.systemProxy(host: host, port: port).map { "proxy \($0)" } ?? "direct (\(Self.proxyDescription(host: host, port: port)))")")
+    }
+
+    /// Diagnostics: the system's proxy answer for this address, in short.
+    static func proxyDescription(host: String, port: NWEndpoint.Port) -> String {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() else { return "no settings" }
+        guard let url = URL(string: "https://\(host):\(port.rawValue)") else { return "bad url" }
+        let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[CFString: Any]] ?? []
+        let dict = settings as NSDictionary
+        let https = "\(dict["HTTPSEnable"] ?? "-")/\(dict["HTTPSProxy"] ?? "-"):\(dict["HTTPSPort"] ?? "-")"
+        return "https=\(https) list=" + proxies.map { "\($0[kCFProxyTypeKey] ?? "?")" }.joined(separator: ",")
     }
 
     /// The HTTPS proxy the system would pick for this address, as Safari does. A raw NWConnection
@@ -161,8 +173,10 @@ final class NetworkAttempt: DialAttempt {
     }
 
     func start() {
+        let host = "\(connection.endpoint)"
         connection.stateUpdateHandler = { [weak self] state in
             guard let self, !self.cancelled else { return }
+            DialTrace.shared.add("  \(host) \(state)")
             if let event = Self.event(for: state, verified: self.verified, rejected: self.rejected) { self.events(event) }
         }
         connection.start(queue: queue)
@@ -208,4 +222,15 @@ final class NetworkAttempt: DialAttempt {
             && SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess
             && SecTrustEvaluateWithError(trust, nil)
     }
+}
+
+/// Temporary diagnostics (build 10): what each address did during the last dial, shown with a
+/// timeout so a failure on cellular can be read off the phone.
+public final class DialTrace: @unchecked Sendable {
+    public static let shared = DialTrace()
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func reset(_ first: String) { lock.lock(); lines = [first]; lock.unlock() }
+    func add(_ line: String) { lock.lock(); if lines.count < 40 { lines.append(line) }; lock.unlock() }
+    public var text: String { lock.lock(); defer { lock.unlock() }; return lines.joined(separator: "\n") }
 }
