@@ -556,7 +556,10 @@ extension TerminalBackend {
         switch message {
         case .welcome(let id, let version, _, let reach):
             guard version == 2, case .hello? = pending.removeValue(forKey: id)?.0 else { fail(.protocolError); return }
-            if let reach, let moved = credentials?.moved(to: reach) { onPairingMoved?(moved) }
+            if let reach, let pairing = credentials,
+               let moved = pairing.moved(to: reach, keeping: TLSTransport.reachedAddresses.address(for: pairing.fingerprint)) {
+                onPairingMoved?(moved)
+            }
             credentials = nil; phase = .connected
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.tick() }

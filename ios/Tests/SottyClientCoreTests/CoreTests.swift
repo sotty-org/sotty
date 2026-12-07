@@ -87,6 +87,9 @@ final class BackendTests: XCTestCase {
         XCTAssertEqual(moved.first?.addresses, ["10.0.0.12"])
         XCTAssertEqual(moved.first?.token, pairing.token)
         XCTAssertNil(pairing.moved(to: [pairing.host]))
+        XCTAssertEqual(pairing.moved(to: ["mac.local", "192.168.1.5"], keeping: "10.0.0.12")?.addresses, ["10.0.0.12", "192.168.1.5"],
+                       "the address this phone reached the Mac at survives a report that does not list it")
+        XCTAssertNil(pairing.moved(to: [pairing.host], keeping: pairing.host))
         XCTAssertEqual(try ServerMessage.welcomeReach(#"{"type":"welcome","id":1,"version":2,"host_epoch":"e","host":"mac.local","addresses":["10.0.0.12"]}"#),
                        ["mac.local", "10.0.0.12"])
         XCTAssertNil(try ServerMessage.welcomeReach(#"{"type":"welcome","id":1,"version":2,"host_epoch":"e"}"#), "older Macs send no addresses")

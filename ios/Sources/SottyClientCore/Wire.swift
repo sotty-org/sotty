@@ -59,10 +59,15 @@ public struct Pairing: Codable, Equatable, CustomStringConvertible, CustomReflec
     }
 
     /// This pairing at the addresses the Mac reported on connecting (`reach`: host, then the
-    /// others), or nil when they are the same or not a valid pairing.
-    public func moved(to reach: [String]) -> Pairing? {
+    /// others), or nil when they are the same or not a valid pairing. The address this phone
+    /// actually reached the Mac at (`reached`) is kept first among the others when the Mac did not
+    /// list it: the Mac cannot see a relay or forwarded address, and dropping it would strand a
+    /// working pairing.
+    public func moved(to reach: [String], keeping reached: String? = nil) -> Pairing? {
         guard let host = reach.first else { return nil }
-        let addresses = reach.count > 1 ? Array(reach.dropFirst()) : nil
+        let kept = reached.flatMap { r in reach.contains { $0.lowercased() == r.lowercased() } ? nil : r }
+        let others = Array(((kept.map { [$0] } ?? []) + reach.dropFirst()).prefix(16))
+        let addresses = others.isEmpty ? nil : others
         guard host != self.host || addresses != self.addresses else { return nil }
         let moved = Pairing(version: version, host: host, port: port, fingerprint: fingerprint, token: token, addresses: addresses)
         return (try? moved.validate()) != nil ? moved : nil
