@@ -44,7 +44,7 @@ Team 不进仓库。新建 `Config/Local.xcconfig`（已在 `.gitignore`），�
 ## 已知限制
 
 - 只有 Claude Code 和 Codex 有聊天视图；其他终端（含 agy）打开后是画面加按键。
-- Codex 0.17x 起，会话记录由共享的 `codex app-server` 守护进程打开，Mac 认不出终端里的 Codex 是哪个会话，聊天显示 No Messages Yet（2026-12-07 实测 0.172.0）。
+- Codex 0.17x 起，会话记录由共享的 `codex app-server` 守护进程打开，Mac 从进程上认不出终端里的 Codex 是哪个会话：手机发出第一条消息后，Mac 在记录里找到这条消息才对上，之前显示 No Messages Yet。只在 Mac 键盘上聊过的 Codex 会话，手机上看不到历史。
 - Claude Code 在第一条消息之后才写会话记录：新开的会话先显示 No Messages Yet，Mac 的终端列表每次更新时手机重新请求。
 - 权限确认、信任文件夹这类提示不在会话记录里，靠 Waiting for You → 画面 → 按键处理。
 - 旧版（终端镜像版）存在 Keychain 里的配对读不出，升级后要重新配对一次。
