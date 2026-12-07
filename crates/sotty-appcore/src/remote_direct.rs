@@ -96,6 +96,14 @@ pub(crate) struct Direct {
     pub fonts: crate::remote_fonts::Fonts,
     /// 每个终端的副本日志占用（[`crate::remote_publish::MirrorUse`]），按终端 id。
     pub mirrors: HashMap<u64, std::sync::Weak<crate::remote_publish::MirrorUse>>,
+    /// `say` 粘贴完还没按的回车：什么时候按、按给哪个终端、按完回谁（连接, 请求 id）。放在这里而不是
+    /// 连接上：手机这时断了，回车也照样按，消息不会留在输入框里。
+    pub says: Vec<(Instant, u64, u64, u64)>,
+    /// 手机发给 Codex 终端、还没在 Codex 的记录里找到的消息：终端、内容、发出的时间。
+    pub codex_said: Vec<(u64, String, std::time::SystemTime)>,
+    /// 按手机发的消息对上的 Codex 会话，按终端。新版 Codex 的记录由共享的后台进程打开，
+    /// 从进程上认不出哪个终端是哪个会话。
+    pub codex_sessions: HashMap<u64, String>,
 }
 /// 一次 catalog 的内容（control 另算）；推送时整体比较，变了才发。
 #[derive(Clone, Default, PartialEq)]
@@ -121,7 +129,19 @@ pub(crate) struct Peer {
     pub pending: Vec<(u64, InputReceipt)>,
     pub catalog_control: Option<wire::HostControl>,
     pub catalog: Catalog,
+    /// 聊天 view，id 和 `views` 的分开编号（[`CHAT_VIEW`] 起）。
+    pub chats: HashMap<u64, Chat>,
+    pub next_chat: u64,
 }
+/// 一个聊天 view 在读哪个终端的哪个会话。会话记录还没写出来时（Claude Code 第一条消息之后才写）
+/// 没有读的线程。
+pub(crate) struct Chat {
+    pub terminal: u64,
+    pub session: String,
+    pub reader: Option<Subscription>,
+}
+/// 聊天 view 的 id 从这里往上编，不和 Host 的 view 撞。
+pub(crate) const CHAT_VIEW: u64 = 1 << 62;
 impl Peer {
     pub fn new(id: u64, device: String, connection: Connection, responses: Responses) -> Self {
         Self {
@@ -134,6 +154,8 @@ impl Peer {
             pending: Vec::new(),
             catalog_control: None,
             catalog: Catalog::default(),
+            chats: HashMap::new(),
+            next_chat: CHAT_VIEW,
         }
     }
 }

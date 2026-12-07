@@ -52,6 +52,15 @@ pub(crate) struct Signal {
     ready: Condvar,
 }
 impl Signal {
+    /// 等到停下（返回 true）或者过了 `wait`。
+    fn stopped_within(&self, wait: Duration) -> bool {
+        let s = self.state.lock().unwrap();
+        self.ready
+            .wait_timeout_while(s, wait, |s| !s.1)
+            .unwrap()
+            .0
+            .1
+    }
     fn notify(&self) {
         let mut s = self.state.lock().unwrap();
         s.0 = true;
@@ -141,6 +150,50 @@ impl Subscription {
                 }
             })?;
         signal.notify();
+        Ok(Self {
+            signal,
+            acked: None,
+        })
+    }
+
+    /// 聊天 view：读 agent 的会话记录，先发最后 [`CHAT_FIRST`] 条，之后每 [`CHAT_POLL`] 发新追加的。
+    /// 文件被重写时重新开始（`reset`）。读文件在这个线程上，不占主线程。
+    pub fn chat(
+        path: std::path::PathBuf,
+        kind: sotty_agents::AgentKind,
+        view: u64,
+        responses: Responses,
+    ) -> std::io::Result<Self> {
+        use sotty_agents::transcript::Tail;
+        let signal = Arc::new(Signal::default());
+        let stop = signal.clone();
+        std::thread::Builder::new()
+            .name("sotty-remote-chat".into())
+            .spawn(move || {
+                let mut tail = None;
+                loop {
+                    let (entries, reset) = match tail.as_mut().map(Tail::read) {
+                        Some(Ok(entries)) => (entries, false),
+                        _ => match Tail::open(&path, kind.clone(), CHAT_FIRST) {
+                            Ok((opened, entries)) => {
+                                tail = Some(opened);
+                                (entries, true)
+                            }
+                            Err(_) => (Vec::new(), false),
+                        },
+                    };
+                    // 读的时候 view 可能已经换给了新会话的线程：停了就不再发。
+                    if stop.stopped_within(Duration::ZERO)
+                        || (reset || !entries.is_empty())
+                            && send_chat(&responses, view, reset, entries).is_err()
+                    {
+                        break;
+                    }
+                    if stop.stopped_within(CHAT_POLL) {
+                        break;
+                    }
+                }
+            })?;
         Ok(Self {
             signal,
             acked: None,
@@ -466,5 +519,67 @@ mod tests {
         assert!(signal.state.lock().unwrap().0);
         signal.stop();
         assert!(!signal.next(Instant::now()));
+    }
+}
+
+/// 聊天 view 第一批的条数，和之后看新行的间隔。
+const CHAT_FIRST: usize = 300;
+const CHAT_POLL: Duration = Duration::from_millis(250);
+/// 一条 `chat` 最多带这么多字节的条目，远小于一帧的上限。
+const CHAT_BATCH: usize = 512 << 10;
+/// 一次最多发这么多：发送队列有上限，满了连接就断。多出来的只留最新的，手机从头显示。
+const CHAT_SEND_MAX: usize = 2 << 20;
+
+/// 按 [`CHAT_BATCH`] 分批发；`reset` 只跟第一批。
+fn send_chat(
+    responses: &Responses,
+    view: u64,
+    mut reset: bool,
+    entries: Vec<sotty_agents::transcript::Entry>,
+) -> Result<(), sotty_remote::SendError> {
+    use sotty_agents::transcript::Entry;
+    let size = |e: &Entry| match e {
+        Entry::User(t) | Entry::Agent(t) => t.len(),
+        Entry::Tool { name, detail } => name.len() + detail.len(),
+        Entry::Done => 0,
+    } + 32;
+    let mut total = 0;
+    let keep = entries
+        .iter()
+        .rev()
+        .take_while(|e| {
+            total += size(e);
+            total <= CHAT_SEND_MAX
+        })
+        .count();
+    let dropped = entries.len() - keep;
+    reset |= dropped > 0;
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let mut entries = entries.into_iter().skip(dropped);
+    loop {
+        let next = entries.next();
+        let size = next.as_ref().map_or(0, size);
+        if next.is_none() || (!batch.is_empty() && bytes + size > CHAT_BATCH) {
+            if !batch.is_empty() || reset {
+                responses.send(wire::Response::Chat {
+                    view,
+                    reset,
+                    entries: std::mem::take(&mut batch),
+                })?;
+                reset = false;
+            }
+            bytes = 0;
+        }
+        let Some(entry) = next else {
+            return Ok(());
+        };
+        bytes += size;
+        batch.push(match entry {
+            Entry::User(text) => wire::ChatEntry::User { text },
+            Entry::Agent(text) => wire::ChatEntry::Agent { text },
+            Entry::Tool { name, detail } => wire::ChatEntry::Tool { name, detail },
+            Entry::Done => wire::ChatEntry::Done,
+        });
     }
 }
