@@ -60,7 +60,8 @@ pub fn locate(kind: &AgentKind, session: &str, home: &Path) -> Option<PathBuf> {
             for year in newest_first(&root) {
                 for month in newest_first(&year) {
                     for day in newest_first(&month) {
-                        let found = std::fs::read_dir(&day).ok()?.flatten().find(|f| {
+                        // 读不了的目录跳过，接着找更早的。
+                        let found = std::fs::read_dir(&day).into_iter().flatten().flatten().find(|f| {
                             f.file_name().to_str().is_some_and(|n| {
                                 n.starts_with("rollout-") && n.ends_with(&suffix)
                             })

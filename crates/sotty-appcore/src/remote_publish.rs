@@ -178,8 +178,10 @@ impl Subscription {
                             Err(_) => (Vec::new(), false),
                         },
                     };
-                    if (reset || !entries.is_empty())
-                        && send_chat(&responses, view, reset, entries).is_err()
+                    // 读的时候 view 可能已经换给了新会话的线程：停了就不再发。
+                    if stop.stopped_within(Duration::ZERO)
+                        || (reset || !entries.is_empty())
+                            && send_chat(&responses, view, reset, entries).is_err()
                     {
                         break;
                     }
@@ -521,6 +523,8 @@ const CHAT_FIRST: usize = 300;
 const CHAT_POLL: Duration = Duration::from_millis(250);
 /// 一条 `chat` 最多带这么多字节的条目，远小于一帧的上限。
 const CHAT_BATCH: usize = 512 << 10;
+/// 一次最多发这么多：发送队列有上限，满了连接就断。多出来的只留最新的，手机从头显示。
+const CHAT_SEND_MAX: usize = 2 << 20;
 
 /// 按 [`CHAT_BATCH`] 分批发；`reset` 只跟第一批。
 fn send_chat(
@@ -530,16 +534,28 @@ fn send_chat(
     entries: Vec<sotty_agents::transcript::Entry>,
 ) -> Result<(), sotty_remote::SendError> {
     use sotty_agents::transcript::Entry;
+    let size = |e: &Entry| match e {
+        Entry::User(t) | Entry::Agent(t) => t.len(),
+        Entry::Tool { name, detail } => name.len() + detail.len(),
+        Entry::Done => 0,
+    } + 32;
+    let mut total = 0;
+    let keep = entries
+        .iter()
+        .rev()
+        .take_while(|e| {
+            total += size(e);
+            total <= CHAT_SEND_MAX
+        })
+        .count();
+    let dropped = entries.len() - keep;
+    reset |= dropped > 0;
     let mut batch = Vec::new();
     let mut bytes = 0;
-    let mut entries = entries.into_iter();
+    let mut entries = entries.into_iter().skip(dropped);
     loop {
         let next = entries.next();
-        let size = next.as_ref().map_or(0, |e| match e {
-            Entry::User(t) | Entry::Agent(t) => t.len(),
-            Entry::Tool { name, detail } => name.len() + detail.len(),
-            Entry::Done => 0,
-        } + 32);
+        let size = next.as_ref().map_or(0, size);
         if next.is_none() || (!batch.is_empty() && bytes + size > CHAT_BATCH) {
             if !batch.is_empty() || reset {
                 responses.send(wire::Response::Chat {

@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 3;
+/// `say` 一条消息最多这么多字节（UTF-8）。
+pub const SAY_MAX: usize = 16 * 1024;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
