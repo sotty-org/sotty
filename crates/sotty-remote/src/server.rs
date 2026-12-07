@@ -343,6 +343,7 @@ pub struct ServerHandle {
     /// 网络线程关掉所有监听以后发一声（[`ServerHandle::stop`] 等它）。
     closed: Option<std::sync::mpsc::Receiver<()>>,
     fonts: Arc<Shelf>,
+    reach: Arc<Mutex<Reach>>,
 }
 impl std::fmt::Debug for ServerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -420,6 +421,11 @@ impl ServerHandle {
             let _ = closed.recv_timeout(CLOSE_WAIT);
         }
     }
+    /// 换成现在的配对地址（[`ServerHandle::pairing`] 的 `host` 加上宿主填的 `addresses`），
+    /// 之后连上的手机在 welcome 里收到它，更新存着的配对。
+    pub fn set_reach(&self, host: String, addresses: Vec<String>) {
+        *self.reach.lock().unwrap_or_else(|e| e.into_inner()) = Reach { host, addresses };
+    }
     /// 允许下载的字体清单。`font` 请求在网络线程按它直接回复，不经宿主主线程。
     pub fn fonts(&self) -> &Arc<Shelf> {
         &self.fonts
@@ -447,6 +453,13 @@ fn close_all(listeners: Vec<Bound>) {
     }
 }
 
+/// 现在的配对地址，宿主在开始/换网络时更新，welcome 带给手机。
+#[derive(Clone, Default)]
+struct Reach {
+    host: String,
+    addresses: Vec<String>,
+}
+
 /// 网络线程上各个连接共用的东西。
 struct Shared {
     acceptor: TlsAcceptor,
@@ -454,6 +467,7 @@ struct Shared {
     epoch: String,
     sink: Arc<dyn Sink>,
     fonts: Arc<Shelf>,
+    reach: Arc<Mutex<Reach>>,
     /// 认证过的连接的名额（[`MAX_CONNECTIONS`]）。
     slots: Arc<Semaphore>,
     /// 还没认证的连接和失败的退避（[`Gate`]）。
@@ -461,13 +475,19 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(identity: &Identity, sink: Arc<dyn Sink>, fonts: Arc<Shelf>) -> io::Result<Shared> {
+    fn new(
+        identity: &Identity,
+        sink: Arc<dyn Sink>,
+        fonts: Arc<Shelf>,
+        reach: Arc<Mutex<Reach>>,
+    ) -> io::Result<Shared> {
         Ok(Shared {
             acceptor: TlsAcceptor::from(Arc::new(identity.server_config()?)),
             token: identity.token().to_owned(),
             epoch: crate::identity::random_hex(16)?,
             sink,
             fonts,
+            reach,
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             gate: Arc::default(),
         })
@@ -479,7 +499,8 @@ impl Server {
     /// 开始。调用方决定可达地址，并显式展示/保存配对材料。
     pub fn start(identity: &Identity, sink: Arc<dyn Sink>) -> io::Result<ServerHandle> {
         let fonts = Arc::new(Shelf::default());
-        let shared = Arc::new(Shared::new(identity, sink, fonts.clone())?);
+        let reach = Arc::<Mutex<Reach>>::default();
+        let shared = Arc::new(Shared::new(identity, sink, fonts.clone(), reach.clone())?);
         let (stop, stopped) = watch::channel(false);
         let (commands, received) = mpsc::unbounded_channel();
         let (closed_tx, closed) = std::sync::mpsc::channel();
@@ -501,6 +522,7 @@ impl Server {
             stop,
             closed: Some(closed),
             fonts,
+            reach,
         })
     }
 }
@@ -687,11 +709,18 @@ where
         sink: sink.clone(),
         responses: responses.clone(),
     };
+    let reach = shared
+        .reach
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if responses
         .send(Response::Welcome {
             id,
             version: wire::VERSION,
             host_epoch: shared.epoch.clone(),
+            host: reach.host,
+            addresses: reach.addresses,
         })
         .is_err()
     {

@@ -18,7 +18,7 @@
 input对象kind取值：`text`/`paste`带text；`key`带key字符串和mods整数（shift=1,alt=2,control=4,super=8），key支持Enter,Tab,Backspace,Escape,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,Home,End,PageUp,PageDown,Delete；也可为单个Unicode字符（用于Ctrl+C等）；按键是一次tap，由Host按终端模式编码press/release，不暴露物理键up协议；`focus`带focused布尔。
 
 响应和事件：
-- welcome: id, version=2, host_epoch（随机字符串）
+- welcome: id, version=2, host_epoch（随机字符串）；可选 host、addresses：Mac 现在的配对地址（同此刻的二维码），手机用它更新存着的配对，Mac 换网络后不用重新扫码
 - catalog: id, control对象（owner/device/connected/mine，mine按接收连接计算），terminals数组，每项terminal,tab,title,cwd（可null）,cols,rows,owner字符串（local/remote/unowned）,device（可null）,connected布尔,exited布尔
 - watching: id, view
 - control: id,lease

@@ -1028,7 +1028,7 @@ const PHONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 30));
 fn shared_for(identity: &Identity) -> (Arc<Shared>, sync_mpsc::Receiver<&'static str>) {
     let (tx, rx) = sync_mpsc::channel();
     let sink = Arc::new(Echo { events: tx });
-    let shared = Shared::new(identity, sink, Arc::default()).unwrap();
+    let shared = Shared::new(identity, sink, Arc::default(), Arc::default()).unwrap();
     (Arc::new(shared), rx)
 }
 
@@ -1089,6 +1089,38 @@ fn timeouts_do_not_back_off_but_rejections_do() {
             assert_eq!(gate.failures.contains_key(&PHONE), counted, "{phone:?}");
             assert_eq!(gate.total, 0, "{phone:?}: the unauthenticated slot is free");
             assert!(gate.pending.is_empty(), "{phone:?}");
+        }
+    });
+}
+
+/// welcome 带着现在的配对地址，手机据此更新存着的旧地址（Mac 换了网络）。
+#[test]
+fn welcome_carries_the_current_pairing_addresses() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let identity = Identity::generate().unwrap();
+        let (shared, _events) = shared_for(&identity);
+        *shared.reach.lock().unwrap() = Reach {
+            host: "mac.local".into(),
+            addresses: vec!["10.0.0.12".into()],
+        };
+        let ticket = Ticket::admit(&shared.gate, PHONE, std::time::Instant::now()).unwrap();
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        let _server = tokio::spawn(connection(server_end, shared.clone(), 1, ticket));
+        let mut tls = tls_to(identity.fingerprint(), client_end).await.unwrap();
+        send_hello(&mut tls, identity.token(), wire::VERSION).await;
+        let welcome = read_frame(&mut tls, wire::MAX_FRAME).await.unwrap();
+        match serde_json::from_slice(&welcome).unwrap() {
+            Response::Welcome {
+                host, addresses, ..
+            } => {
+                assert_eq!(host, "mac.local");
+                assert_eq!(addresses, ["10.0.0.12"]);
+            }
+            _ => panic!("expected welcome"),
         }
     });
 }

@@ -511,6 +511,13 @@ impl Session {
     fn share_set(&mut self, phase: Phase, problem: Option<Notice>, listening: Option<Listening>) {
         self.share.phase = phase;
         self.share.problem = problem;
+        if let Some(server) = &self.direct.server {
+            let (host, addresses) = listening
+                .as_ref()
+                .map(|l| (l.host.clone(), l.addresses.clone()))
+                .unwrap_or_default();
+            server.set_reach(host, addresses);
+        }
         self.share.listening = listening;
     }
 

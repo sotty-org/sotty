@@ -146,6 +146,12 @@ pub enum Response {
         id: u64,
         version: u32,
         host_epoch: String,
+        /// 这台 Mac 现在的配对地址（和此刻出的二维码一样）：手机据此更新存着的配对，Mac 换了
+        /// 网络以后不用重新扫码。旧 Host 不发；空时省略。
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addresses: Vec<String>,
     },
     Catalog {
         id: u64,
