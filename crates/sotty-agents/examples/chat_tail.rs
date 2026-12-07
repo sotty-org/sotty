@@ -10,18 +10,20 @@ fn main() {
         AgentKind::Claude
     };
     let last = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(40);
-    let (_, entries) = Tail::open(args[2].as_ref(), kind, last).expect("open");
+    let (_, entries) =
+        Tail::open(args[2].as_ref(), kind, last, sotty_agents::transcript::TAIL_BYTES).expect("open");
     for entry in entries {
         let line = match entry {
-            Entry::User(t) => format!("USER  {t}"),
+            Entry::User { text, .. } => format!("USER  {text}"),
             Entry::Agent(t) => format!("AGENT {t}"),
-            Entry::Tool { name, detail } => format!("TOOL  {name}: {detail}"),
+            Entry::Tool(t) => format!("TOOL  {} {}: {} {:?}", t.id, t.name, t.detail, t.input),
+            Entry::Result(r) => format!("RESULT {} error={} {:?} diff={:?}", r.id, r.error, r.output, r.diff),
             Entry::Done => "DONE".into(),
         };
         println!(
             "{}",
             line.chars()
-                .take(110)
+                .take(220)
                 .collect::<String>()
                 .replace('\n', " ⏎ ")
         );

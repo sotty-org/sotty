@@ -107,11 +107,19 @@ pub enum Request {
         id: u64,
         terminal: u64,
     },
-    /// 订阅终端里 agent 的对话（它自己的会话记录）。回 `watching`，之后是这个 view 的 `chat`；
-    /// 用 `unwatch` 退订。没有能读的会话记录时回 `MissingChat`。
+    /// 订阅终端里 agent 的对话（它自己的会话记录）。回 `watching`，之后是这个 view 的 `chat`，
+    /// agent 等人选的时候还有 `prompt`；用 `unwatch` 退订。没有能读的会话记录时回 `MissingChat`。
     Chat {
         id: u64,
         terminal: u64,
+    },
+    /// 在终端画面上的菜单里选第 `option` 项（从 0 数）。`prompt` 是手机看到的那个菜单的 `key`：
+    /// 菜单已经换了或者没了就不按，回 `PromptChanged`。回 `ack`。
+    Answer {
+        id: u64,
+        terminal: u64,
+        prompt: String,
+        option: u32,
     },
 }
 impl Request {
@@ -134,7 +142,8 @@ impl Request {
             | Self::Type { id, .. }
             | Self::Say { id, .. }
             | Self::Screen { id, .. }
-            | Self::Chat { id, .. } => *id,
+            | Self::Chat { id, .. }
+            | Self::Answer { id, .. } => *id,
         }
     }
     /// 新建、关闭 tab：每个连接共用一份在途和速率额度。
@@ -243,16 +252,95 @@ pub enum Response {
         reset: bool,
         entries: Vec<ChatEntry>,
     },
+    /// 一个聊天 view 的终端画面上现在等人选的菜单；选完、没了是 null。变了才发。
+    Prompt {
+        view: u64,
+        prompt: Option<Prompt>,
+    },
 }
 
 /// 聊天里的一条，见 `sotty_agents::transcript::Entry`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChatEntry {
-    User { text: String },
-    Agent { text: String },
-    Tool { name: String, detail: String },
+    User {
+        text: String,
+        /// Unix 毫秒。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
+    Agent {
+        text: String,
+    },
+    Tool {
+        #[serde(default)]
+        id: String,
+        name: String,
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<ToolInput>,
+    },
+    /// 前面 `id` 那次调用的结果。
+    Result {
+        id: String,
+        output: String,
+        error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diff: Vec<FileDiff>,
+    },
     Done,
+}
+
+/// 工具调用里手机要展开显示的部分。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolInput {
+    Command { command: String },
+    Diff { files: Vec<FileDiff> },
+    Todos { items: Vec<Todo> },
+    Plan { text: String },
+    Questions { items: Vec<Question> },
+}
+
+/// 一个文件的改动，统一 diff 的行（`@@` 段落头，其余以 ` `、`+`、`-` 开头）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    pub text: String,
+    /// `pending`、`in_progress`、`completed`。
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<Choice>,
+    pub multi: bool,
+}
+
+/// 菜单或者提问里的一个选项和它的说明。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+/// 终端画面上 agent 等人选的菜单，见 `sotty_agents::prompt::Prompt`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prompt {
+    /// 回答时原样带回（`answer` 的 `prompt`）。
+    pub key: String,
+    pub title: Option<String>,
+    pub question: Option<String>,
+    pub body: Vec<String>,
+    pub options: Vec<Choice>,
 }
 
 /// 副本流的一帧。`seq` 是这一帧开始的位置：输出按字节计，一次改尺寸计 1。`data` 是 base64。
@@ -330,6 +418,17 @@ pub struct Terminal {
     /// 前台的 agent：`claude`、`codex`、`agy` 或别的 CLI 报的名字。`claude`、`codex` 可以订阅 `chat`。
     #[serde(default)]
     pub agent: Option<String>,
+    /// agent 会话里最后一条消息的开头（列表上显示）；`from_agent` 为 false 时是人发的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    pub text: String,
+    pub from_agent: bool,
+    /// 会话记录最后写入的时间，Unix 秒。
+    pub at: u64,
 }
 fn whole() -> [f64; 4] {
     [0.0, 0.0, 1.0, 1.0]

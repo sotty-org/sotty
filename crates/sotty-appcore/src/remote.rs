@@ -28,6 +28,8 @@ pub enum Error {
     MissingTerminal,
     /// 终端里没有能读会话记录的 agent。
     MissingChat,
+    /// 手机要选的菜单已经不在画面上了（在 Mac 上选过了，或者换了一个）。
+    PromptChanged,
     Unsupported,
     Busy,
     StaleLease,
