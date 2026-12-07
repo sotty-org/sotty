@@ -224,12 +224,12 @@ struct CodeBox: View {
         ScrollView(.horizontal, showsIndicators: false) {
             Text(text)
                 .font(.caption.monospaced())
-                .foregroundStyle(failed ? Color.red : .primary)
+                .foregroundStyle(failed ? Palette.removedText : .primary)
                 .fixedSize()
                 .padding(10)
                 .textSelection(.enabled)
         }
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -278,11 +278,11 @@ struct DiffView: View {
             HStack(spacing: 6) {
                 Image(systemName: "doc.text").foregroundStyle(.secondary)
                 Text(file.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                if file.added > 0 { Text("+\(file.added)").foregroundStyle(.green) }
-                if file.removed > 0 { Text("−\(file.removed)").foregroundStyle(.red) }
+                if file.added > 0 { Text("+\(file.added)").foregroundStyle(Palette.addedText) }
+                if file.removed > 0 { Text("−\(file.removed)").foregroundStyle(Palette.removedText) }
                 Spacer(minLength: 4)
                 switch state {
-                case .proposed: Text("Proposed").foregroundStyle(.orange)
+                case .proposed: Text("Proposed").foregroundStyle(Palette.attention)
                 case .declined: Text("Not Applied").foregroundStyle(.secondary)
                 case .applied: EmptyView()
                 }
@@ -313,7 +313,7 @@ struct DiffView: View {
                 .padding(.vertical, 8)
             }
         }
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
         .opacity(state == .declined ? 0.6 : 1)
     }
 
@@ -338,8 +338,8 @@ private struct DiffLine: View {
     }
 
     private var tint: Color {
-        if line.hasPrefix("+") { return .green.opacity(0.15) }
-        if line.hasPrefix("-") { return .red.opacity(0.15) }
+        if line.hasPrefix("+") { return Palette.addedFill }
+        if line.hasPrefix("-") { return Palette.removedFill }
         return .clear
     }
 }
@@ -357,7 +357,7 @@ struct TodoCard: View {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: symbol(item.status))
-                        .foregroundStyle(item.status == "in_progress" ? Color.accentColor : .secondary)
+                        .foregroundStyle(item.status == "in_progress" ? Color.primary : .secondary)
                     Text(item.text)
                         .strikethrough(item.status == "completed")
                         .foregroundStyle(item.status == "completed" ? .secondary : .primary)
@@ -370,7 +370,7 @@ struct TodoCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func symbol(_ status: String) -> String {
@@ -405,7 +405,7 @@ struct PlanCard: View {
                 if let result = call.result {
                     Text(result.error ? "Not Approved" : "Approved")
                         .font(.footnote)
-                        .foregroundStyle(result.error ? Color.secondary : .green)
+                        .foregroundStyle(.secondary)
                 }
             }
             .foregroundStyle(.secondary)
@@ -421,7 +421,7 @@ struct PlanCard: View {
             }
         }
         .padding(12)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -441,7 +441,7 @@ struct QuestionItem: View {
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                            .background(Palette.fill, in: Capsule())
                             .padding(.leading, 26)
                     } else if call.result?.error == true {
                         Text("Not answered").font(.footnote).foregroundStyle(.secondary).padding(.leading, 26)

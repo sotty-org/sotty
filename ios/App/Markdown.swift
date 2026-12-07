@@ -176,7 +176,7 @@ private struct BlockView: View {
                     .fixedSize()
                     .padding(12)
             }
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
         case let .table(header, rows):
             TableView(header: header, rows: rows)
         case let .quote(text):
@@ -199,7 +199,7 @@ private struct BlockView: View {
             Text(number).monospacedDigit().foregroundStyle(.secondary)
         case let .task(done):
             Image(systemName: done ? "checkmark.square.fill" : "square")
-                .foregroundStyle(done ? Color.accentColor : .secondary)
+                .foregroundStyle(done ? Color.primary : .secondary)
                 .accessibilityLabel(done ? "Done" : "Not done")
         }
     }

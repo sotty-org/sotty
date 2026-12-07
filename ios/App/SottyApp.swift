@@ -11,6 +11,7 @@ struct SottyApp: App {
                 if model.macs.isEmpty { PairView() } else { AgentsView() }
             }
             .environment(model)
+            .tint(Palette.tint)
             .onChange(of: scene, initial: true) { _, phase in
                 switch phase {
                 case .active: model.setActive(true)
@@ -46,10 +47,10 @@ struct StatusDot: View {
 
     private var color: Color {
         switch status {
-        case .working: .blue
-        case .blocked: .orange
-        case .done: .green
-        case .error: .red
+        // 和 Mac 侧边栏一致：只有等你是彩色，其余是主题的中性色。
+        case .blocked: Palette.attention
+        case .working: .primary
+        case .error: Palette.removedText
         default: Color(.tertiaryLabel)
         }
     }

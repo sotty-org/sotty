@@ -26,6 +26,7 @@ struct AgentsView: View {
                 Section("Terminals") { ForEach(others) { row($0) } }
             }
         }
+        .listStyle(.plain)
         .navigationTitle(model.current?.name ?? "Sotty")
         .navigationDestination(for: UInt64.self) { ChatView(terminalID: $0) }
         .refreshable { model.reconnect() }
@@ -103,7 +104,7 @@ private struct AgentRow: View {
         if let at = terminal.preview?.at {
             Text(RelativeTime.short(at))
                 .font(.footnote)
-                .foregroundStyle(unread ? Color.accentColor : .secondary)
+                .foregroundStyle(unread ? Color.primary : .secondary)
                 .monospacedDigit()
         }
     }

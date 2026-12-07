@@ -15,6 +15,21 @@ struct PromptCard: View {
     @State private var failed = false
 
     var body: some View {
+        // 比屏幕还高时（大字号、选项多）整张卡片滚动，不把选项的说明截成省略号。
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }
+        }
+        .background {
+            UnevenRoundedRectangle(topLeadingRadius: 22, topTrailingRadius: 22)
+                .fill(Palette.card)
+                .shadow(color: .black.opacity(0.08), radius: 16, y: -2)
+                .ignoresSafeArea(edges: .bottom)
+        }
+        .onChange(of: prompt.key) { pending = nil; failed = false }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 12) {
             // 大字号下一行放不下时 Not Now 换到标题下面，不把标题挤断。
             ViewThatFits(in: .horizontal) {
@@ -25,7 +40,7 @@ struct PromptCard: View {
                 ScrollView { MarkdownView(text: plan).padding(12) }
                     .frame(maxHeight: 240)
                     .fixedSize(horizontal: false, vertical: true)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
             } else if !prompt.body.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 1) {
@@ -35,7 +50,7 @@ struct PromptCard: View {
                 }
                 .frame(maxHeight: 200)
                 .fixedSize(horizontal: false, vertical: true)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
             }
             if let question = prompt.question {
                 Text(question).font(.subheadline.weight(.semibold))
@@ -50,16 +65,16 @@ struct PromptCard: View {
                 if failed {
                     Text("The Mac's screen changed before your choice arrived.")
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Palette.removedText)
                 }
                 Spacer()
                 Button("Show Screen", systemImage: "terminal", action: showScreen)
                     .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)
-        .background(.bar)
-        .onChange(of: prompt.key) { pending = nil; failed = false }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var heading: some View {
@@ -100,7 +115,7 @@ private struct OptionButton: View {
     let action: () -> Void
 
     var body: some View {
-        let button = Button(action: action) {
+        Button(action: action) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     // 去掉只对 Mac 键盘有用的快捷键提示，如 "(shift+tab)"。
@@ -110,25 +125,34 @@ private struct OptionButton: View {
                     if !option.hint.isEmpty, option.hint.firstMatch(of: /^(shift|ctrl|esc|tab)\b/) == nil {
                         Text(option.hint)
                             .font(.caption)
-                            .foregroundStyle(prominent ? Color.white.opacity(0.85) : .secondary)
+                            .opacity(0.7)
                     }
                 }
                 .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
-                if pending { ProgressView() }
+                if pending { ProgressView().tint(foreground) }
             }
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            // One prominent choice per card: the first, which is where the Mac's cursor starts.
+            .background(prominent ? Palette.primaryFill : Palette.fill,
+                        in: RoundedRectangle(cornerRadius: 14))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
         }
-        // One prominent choice per card: the first, which is where the Mac's cursor starts.
-        if prominent { button.buttonStyle(.borderedProminent) } else { button.buttonStyle(.bordered) }
+        .buttonStyle(.plain)
+    }
+
+    private var foreground: Color {
+        prominent ? Palette.primaryText : .primary
     }
 }
 
 private struct TintedIcon: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 6) {
-            configuration.icon.foregroundStyle(.orange)
+            configuration.icon.foregroundStyle(Palette.attention)
             configuration.title
         }
     }
@@ -150,6 +174,6 @@ private struct BodyLine: View {
 
     private var tint: Color {
         guard let mark = line.firstMatch(of: /^\s*\d+\s([+-])/)?.1 else { return .clear }
-        return mark == "+" ? .green.opacity(0.15) : .red.opacity(0.15)
+        return mark == "+" ? Palette.addedFill : Palette.removedFill
     }
 }

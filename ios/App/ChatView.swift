@@ -97,11 +97,16 @@ private struct Conversation: View {
                 Button {
                     if chat?.prompt != nil { setAside = nil } else { showScreen = true }
                 } label: {
-                    Label("Waiting for You", systemImage: "hand.raised.fill")
-                        .frame(maxWidth: .infinity)
+                    Label {
+                        Text("Waiting for You")
+                    } icon: {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(Palette.attention)
+                    }
+                    .fontWeight(.medium)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(Palette.fill, in: RoundedRectangle(cornerRadius: 14))
                 }
-                .buttonStyle(.bordered)
-                .tint(.orange)
+                .buttonStyle(.plain)
             } else if working {
                 WorkingLine(entries: entries) { model.press("Escape", in: terminal) }
             }
@@ -111,13 +116,13 @@ private struct Conversation: View {
                     .focused($composing)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                    .background(Palette.fill, in: RoundedRectangle(cornerRadius: 20))
                 Button(action: send) {
                     Image(systemName: sending ? "ellipsis" : "arrow.up")
                         .fontWeight(.semibold)
                         .frame(width: 34, height: 34)
-                        .foregroundStyle(.white)
-                        .background(canSend ? Color.accentColor : Color(.tertiaryLabel), in: Circle())
+                        .foregroundStyle(canSend ? Palette.primaryText : Color(.systemBackground))
+                        .background(canSend ? Palette.primaryFill : Color(.tertiaryLabel), in: Circle())
                 }
                 .disabled(!canSend)
                 .accessibilityLabel("Send")
@@ -130,7 +135,7 @@ private struct Conversation: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(Color(.systemBackground))
     }
 
     /// The plan the agent asks to approve: the conversation ends on a plan still without an answer.
@@ -216,8 +221,7 @@ private struct ItemView: View {
             Text(text)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .foregroundStyle(.white)
-                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 18))
+                .background(Palette.fill, in: RoundedRectangle(cornerRadius: 18))
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.leading, 48)
                 .textSelection(.enabled)
