@@ -17,3 +17,7 @@ colors) is the starting point here.
   dark only, user messages as `❯` lines, pink primary). "按你建议来": an explicit pick of A
   Ink. Now the app's only palette (`App/Palette.swift`). The menu card's choices became flat
   rounded fills (black first choice, gray others) instead of iOS bordered buttons.
+- 2026-12-07. The solid black first choice on the menu card: "视觉冲击太强了，不太优雅". Rejected.
+  Shown three quieter ways to mark the first choice (`06-first-choice-options.png`): A a 1.5 pt
+  ring on the gray fill, B the first filled light gray and the rest outlined (recommended), C all
+  outlined with a return-key glyph on the first. "按你建议来吧": an explicit pick of B.

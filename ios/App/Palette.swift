@@ -6,9 +6,11 @@ enum Palette {
     static let tint = Color(.label)
     /// An agent waiting on you: the card's icon, the list's status dot.
     static let attention = Color.dynamic(0xB45309, 0xF5A524)
-    /// Your messages and answers, the composer, the menu's other choices.
+    /// Your messages and answers, the composer.
     static let fill = Color.dynamic(0xF0F0F0, 0x2C2C2E)
-    /// The menu's first choice and the send button.
+    /// The menu's first choice.
+    static let strongFill = Color.dynamic(0xE8E8E8, 0x3A3A3C)
+    /// The send button.
     static let primaryFill = Color(.label)
     static let primaryText = Color(.systemBackground)
     static let card = Color.dynamic(0xFFFFFF, 0x1C1C1E)

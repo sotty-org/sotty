@@ -120,7 +120,7 @@ private struct OptionButton: View {
                 VStack(alignment: .leading, spacing: 2) {
                     // 去掉只对 Mac 键盘有用的快捷键提示，如 "(shift+tab)"。
                     Text(option.label.replacing(/\s*\((shift|ctrl|esc|tab)[^)]*\)$/, with: ""))
-                        .fontWeight(.medium)
+                        .fontWeight(prominent ? .semibold : .medium)
                     // 说明是 Mac 键盘操作（"shift+tab to …"）的不显示。
                     if !option.hint.isEmpty, option.hint.firstMatch(of: /^(shift|ctrl|esc|tab)\b/) == nil {
                         Text(option.hint)
@@ -130,22 +130,20 @@ private struct OptionButton: View {
                 }
                 .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
-                if pending { ProgressView().tint(foreground) }
+                if pending { ProgressView() }
             }
-            .foregroundStyle(foreground)
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             // One prominent choice per card: the first, which is where the Mac's cursor starts.
-            .background(prominent ? Palette.primaryFill : Palette.fill,
-                        in: RoundedRectangle(cornerRadius: 14))
+            // It is filled; the others are only outlined.
+            .background(prominent ? Palette.strongFill : .clear, in: RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                if !prominent { RoundedRectangle(cornerRadius: 14).strokeBorder(Color(.separator), lineWidth: 0.5) }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
-    }
-
-    private var foreground: Color {
-        prominent ? Palette.primaryText : .primary
     }
 }
 
