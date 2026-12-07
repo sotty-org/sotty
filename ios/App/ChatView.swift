@@ -183,9 +183,7 @@ private struct ItemView: View {
                 .padding(.leading, 48)
                 .textSelection(.enabled)
         case let .agent(_, text):
-            Text(markdown(text))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+            MarkdownView(text: text)
         case let .tools(_, calls):
             VStack(alignment: .leading, spacing: 6) {
                 Button { withAnimation(.snappy) { expanded.toggle() } } label: {
@@ -214,9 +212,5 @@ private struct ItemView: View {
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
-    }
-
-    private func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
     }
 }
