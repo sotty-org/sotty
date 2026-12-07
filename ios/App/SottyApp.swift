@@ -1,39 +1,66 @@
 import SwiftUI
-import SottyClientCore
 
-@main struct SottyApp: App {
-    @State private var model = AppModel(backend: {
-        let backend = DirectBackend()
-        backend.replicaVersion = RustReplica.version
-        backend.makeReplica = { RustReplica() }
-        return backend
-    }())
-    @Environment(\.scenePhase) private var scenePhase
+@main
+struct SottyApp: App {
+    @State private var model = Model()
+    @Environment(\.scenePhase) private var scene
+
     var body: some Scene {
         WindowGroup {
-            RootView(model: model).onChange(of: scenePhase) { _, phase in model.sceneChanged(to: phase) }
+            NavigationStack {
+                if model.macs.isEmpty { PairView() } else { AgentsView() }
+            }
+            .environment(model)
+            .onChange(of: scene, initial: true) { _, phase in
+                switch phase {
+                case .active: model.setActive(true)
+                case .background: model.setActive(false)
+                default: break
+                }
+            }
         }
     }
 }
 
-struct RootView: View {
-    @Bindable var model: AppModel
-    var body: some View {
-        TabView(selection: $model.rootTab) {
-            TabsView(model: model)
-                .tabItem { Label("Tabs", systemImage: "terminal") }.tag(RootTab.tabs)
-            MacsView(model: model)
-                .tabItem { Label("Macs", systemImage: "desktopcomputer") }.tag(RootTab.macs)
-            SettingsView(model: model)
-                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(RootTab.settings)
+extension Terminal {
+    var agentName: String? {
+        switch agent {
+        case "claude": "Claude Code"
+        case "codex": "Codex"
+        case "agy": "Antigravity"
+        default: agent
         }
-        .tint(Theme.accent)
-        .preferredColorScheme(.dark)
-        .sheet(isPresented: $model.showPairing) { PairingView(model: model) }
-        .fullScreenCover(isPresented: $model.showScanner) { PairingScanner(model: model) }
-        .onChange(of: model.backend.catalog.fonts) { model.fontsChanged() }
-        .onChange(of: model.fonts.cached) { model.fontsChanged() }
-        .onChange(of: model.backend.tabEvent) { _, event in model.handle(event) }
-        .onChange(of: model.tabListVisible, initial: true) { _, visible in model.backend.tabListVisible(visible) }
+    }
+}
+
+/// The agent's state as a colored dot, the same states the Mac's tab bar shows.
+struct StatusDot: View {
+    let status: Status?
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 8, height: 8)
+            .accessibilityLabel(label)
+    }
+
+    private var color: Color {
+        switch status {
+        case .working: .blue
+        case .blocked: .orange
+        case .done: .green
+        case .error: .red
+        default: Color(.tertiaryLabel)
+        }
+    }
+
+    private var label: String {
+        switch status {
+        case .working: "Working"
+        case .blocked: "Waiting for you"
+        case .done: "Done"
+        case .error: "Error"
+        default: "Idle"
+        }
     }
 }
