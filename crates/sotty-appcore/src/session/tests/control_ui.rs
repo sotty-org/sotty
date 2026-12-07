@@ -896,6 +896,25 @@ fn an_idle_controlled_window_stays_asleep() {
     });
 }
 
+/// 手机放掉了控制以后谁也没在控制：在 Mac 上打字直接收回，字进终端，不闪也不用点按钮。
+#[test]
+#[cfg(target_os = "macos")]
+fn typing_takes_back_control_nobody_holds() {
+    scenario("instance-unowned-type", false, move |h, _, panes| {
+        let id = panes[0];
+        let phone = control_instance(h, id, Some(PHONE));
+        h.app
+            .remote_release_instance(phone.connection, phone.lease, Instant::now())
+            .unwrap();
+        settle(h);
+        assert!(h.app.remote.instance_unowned);
+        h.app.ime_commit(WIN, "Q");
+        assert!(!h.app.remote.instance_unowned, "typing took control back");
+        assert!(h.app.panes.get(id).unwrap().control.local);
+        assert_eq!(ws(&h.app).control_flash, None, "nothing to flash");
+    });
+}
+
 /// 被控制时按键：不进终端，遮罩上的按钮闪一下；闪完不再要帧。
 #[test]
 #[cfg(target_os = "macos")]

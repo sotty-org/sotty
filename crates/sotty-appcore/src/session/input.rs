@@ -327,6 +327,9 @@ impl Session {
         let Some(pane_id) = self.panes.focused_id(id) else {
             return;
         };
+        if input.event.state == KeyState::Press {
+            self.take_back_if_abandoned(win);
+        }
         let Some(pane) = self.panes.get(pane_id) else {
             return;
         };
@@ -373,6 +376,7 @@ impl Session {
 
     /// 把文字原样发给活动 pane（不按键盘协议编码），和打字一样滚回底部、光标重新开始闪。
     fn type_text(&mut self, win: WindowId, text: &str) {
+        self.take_back_if_abandoned(win);
         if self.active_pane(win).is_some_and(|p| !p.control.local) {
             self.flash_control(win);
             return;
@@ -393,6 +397,9 @@ impl Session {
     /// 换掉活动 pane 的预编辑；None 是清掉。预编辑每变一次在内核锁里量一次簇（`measure_text`），
     /// 渲染端照着排，和上屏以后的网格一致。组字途中模式（2027）或宽度表变了不重算，等下一次变化。
     pub(super) fn ime_preedit(&mut self, win: WindowId, mut preedit: Option<Preedit>) {
+        if preedit.is_some() {
+            self.take_back_if_abandoned(win);
+        }
         if preedit.is_some() && self.active_pane(win).is_some_and(|p| !p.control.local) {
             return;
         }

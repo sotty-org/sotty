@@ -98,6 +98,24 @@ impl Session {
         self.redraw_layer(win, Layer::Grid);
     }
 
+    /// 活动 pane 被控制着、但另一头已经没人（设备放掉了租约，或者断线了）：在 Mac 上打字就直接
+    /// 收回，字照常进终端，不用先点 Take Back Control。手机还连着在控制时照旧挡住。
+    pub(super) fn take_back_if_abandoned(&mut self, win: WindowId) {
+        let abandoned = self.active_pane(win).is_some_and(|p| {
+            !p.control.local
+                && !matches!(
+                    p.control.owner(),
+                    crate::remote::Owner::Remote {
+                        connected: true,
+                        ..
+                    }
+                )
+        });
+        if abandoned {
+            self.take_back_control(win);
+        }
+    }
+
     /// `win` 里有没有被控制的地方：整个 Sotty，或者活动 tab 里的某个 pane。
     pub(super) fn window_controlled(&self, win: WindowId) -> bool {
         self.remote.instance.is_some()
