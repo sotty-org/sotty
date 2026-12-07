@@ -2085,7 +2085,7 @@ fn quitting_asks_on_the_key_window() {
 
     h.app.perform(WIN, Action::Quit);
     let asked = confirms_in(&mut h.app, WIN2);
-    let expected = crate::closing::quit_prompt(2).unwrap();
+    let expected = crate::closing::quit_prompt(2, &[]).unwrap();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(
         (asked[0].1.as_str(), &asked[0].2),

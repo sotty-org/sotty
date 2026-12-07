@@ -635,6 +635,16 @@ impl Session {
             .count()
     }
 
+    /// agent 在跑、重启或再打开时接不回会话的 tab 的标题（[`Pane::agent_unresumable`]）。
+    pub(super) fn unresumable_tabs(&self) -> Vec<String> {
+        self.windows
+            .iter()
+            .flat_map(|w| w.tabs.iter())
+            .filter(|&id| self.panes.of_tab(id).any(Pane::agent_unresumable))
+            .map(|id| self.tab_title(id))
+            .collect()
+    }
+
     /// `win` 里有任务在跑的 tab 有几个（关这个窗口前要不要问），同 [`Session::busy_tab_count`]。
     pub fn busy_tab_count_in(&self, win: WindowId) -> usize {
         self.windows.get(win).map_or(0, |w| {

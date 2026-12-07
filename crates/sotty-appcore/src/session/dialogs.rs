@@ -39,10 +39,13 @@ impl Session {
             relaunch,
         };
         let busy = self.busy_tab_count();
+        let unresumable = self.unresumable_tabs();
         let prompt = if relaunch {
-            crate::closing::restart_prompt(busy).map(|(title, body)| (title, body, "Restart"))
+            crate::closing::restart_prompt(busy, &unresumable)
+                .map(|(title, body)| (title, body, "Restart"))
         } else {
-            crate::closing::quit_prompt(busy).map(|(title, body)| (title, body, "Quit"))
+            crate::closing::quit_prompt(busy, &unresumable)
+                .map(|(title, body)| (title, body, "Quit"))
         };
         match prompt {
             Some((title, body, confirm)) => {

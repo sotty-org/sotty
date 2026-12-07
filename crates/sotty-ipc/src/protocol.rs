@@ -185,6 +185,12 @@ pub struct SessionAgent {
     /// 状态取自哪一路：`hook` / `osc` / `process`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// 重启、退出再打开以后接回的会话 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    /// agent 在跑，却不知道它的会话：重启以后这个 tab 只回到 shell。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresumable: bool,
 }
 
 // 对端发来的名字截到 [`MAX_QUOTED`] 字节；payload、说明、标题、目录可能带命令行、路径：只给

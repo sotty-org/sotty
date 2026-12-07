@@ -233,6 +233,11 @@ impl PaneAgent {
         self.bypass
     }
 
+    /// 探测到的 agent 进程还在前台。
+    pub fn running(&self) -> bool {
+        self.pid.is_some()
+    }
+
     /// 前台的交互 agent 会话，恢复时据此接回来；agent 退出时清掉。
     pub fn resume(&self) -> Option<&Resume> {
         self.resume.as_ref()

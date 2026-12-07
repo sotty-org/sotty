@@ -1253,8 +1253,21 @@ impl Pane {
         }
     }
 
-    /// `session.list` 里的 agent：认出的是谁、tab 图标依据的状态和它的来源。不看 `reveal`：
-    /// 这些就是 tab 上画出来的东西，只有别的 CLI 报的 app 名来自程序，清理过。
+    /// 前台跑着 Claude Code、Codex 或 agy，却不知道它在哪个会话：重启、退出再打开以后这个 tab
+    /// 只回到 shell。退出和重启前的确认里列出这些 tab。
+    pub fn agent_unresumable(&self) -> bool {
+        use sotty_agents::AgentKind;
+        self.agent.running()
+            && matches!(
+                self.agent.agent(),
+                Some(AgentKind::Claude | AgentKind::Codex | AgentKind::Agy)
+            )
+            && self.saved_agent().is_none()
+    }
+
+    /// `session.list` 里的 agent：认出的是谁、tab 图标依据的状态和它的来源，以及重启以后
+    /// 接回哪个会话。不看 `reveal`：这些就是 tab 上画出来的东西，只有别的 CLI 报的 app 名来自
+    /// 程序，清理过。
     fn session_agent(&self, now: std::time::Instant) -> Option<sotty_ipc::SessionAgent> {
         let kind = self
             .agent
@@ -1265,6 +1278,8 @@ impl Pane {
             kind,
             state,
             source: self.agent.source(now).map(|s| s.name().to_owned()),
+            resume: self.saved_agent().map(|r| r.session.clone()),
+            unresumable: self.agent_unresumable(),
         })
     }
 

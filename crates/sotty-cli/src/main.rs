@@ -335,6 +335,7 @@ fn remote_share(rest: &[&str]) -> Result<(), String> {
 /// `sotty session list` 的一行：`* 1  <pane id>  pid 123  ~/src  title`。工作目录在主目录下
 /// 时缩写成 `~`，没有（Sotty 外面运行、拿不到）时是 `-`。前台有 agent 时，目录后面加一段
 /// `agy working (osc)`：谁、tab 图标依据的状态、状态的来源；收不到状态时是 `agy no status`。
+/// 后面跟着重启以后接回的会话（`, resumes <id>`），agent 在跑却接不回时是 `, won't resume`。
 fn session_row(pane: &Value, home: Option<&Path>) -> String {
     let marker = if pane["active"] == true { "*" } else { " " };
     let exited = if pane["exited"] == true {
@@ -354,7 +355,12 @@ fn session_row(pane: &Value, home: Option<&Path>) -> String {
             (None, _) => "no status".to_owned(),
         };
         let kind = field("kind").unwrap_or_else(|| "agent".to_owned());
-        format!("{kind} {state}  ")
+        let resume = match field("resume") {
+            Some(id) => format!(", resumes {id}"),
+            None if agent["unresumable"] == true => ", won't resume".to_owned(),
+            None => String::new(),
+        };
+        format!("{kind} {state}{resume}  ")
     } else {
         String::new()
     };

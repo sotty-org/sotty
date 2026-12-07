@@ -114,14 +114,45 @@ pub fn close_window_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
     Some(("Close window?", running_tabs(busy_tabs)?))
 }
 
-/// 退出（Cmd+Q、系统发起的退出）的确认；没有在跑的 tab 时不用问。
-pub fn quit_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
-    Some(("Quit Sotty?", running_tabs(busy_tabs)?))
+/// 退出（Cmd+Q、系统发起的退出）的确认；没有在跑的 tab 时不用问。`unresumable`：agent 在跑、
+/// 再打开时接不回会话的 tab 的标题（[`crate::pane::Pane::agent_unresumable`]）。
+pub fn quit_prompt(busy_tabs: usize, unresumable: &[String]) -> Option<(&'static str, String)> {
+    Some((
+        "Quit Sotty?",
+        with_unresumable(running_tabs(busy_tabs)?, unresumable),
+    ))
 }
 
-/// 重启要不要问、怎么问：和退出一样，有任务在跑的 tab 时才问。重启以后窗口和 tab 恢复，进程不恢复。
-pub fn restart_prompt(busy_tabs: usize) -> Option<(&'static str, String)> {
-    Some(("Restart Sotty?", running_tabs(busy_tabs)?))
+/// 重启要不要问、怎么问：和退出一样，有任务在跑的 tab 时才问。重启以后窗口和 tab 恢复，agent
+/// 按记下的会话接回；接不回的在 `unresumable` 里点名。
+pub fn restart_prompt(busy_tabs: usize, unresumable: &[String]) -> Option<(&'static str, String)> {
+    Some((
+        "Restart Sotty?",
+        with_unresumable(running_tabs(busy_tabs)?, unresumable),
+    ))
+}
+
+/// 在说明后面点名接不回会话的 tab，最多列五个。
+fn with_unresumable(body: String, tabs: &[String]) -> String {
+    const UNRESUMABLE_NAMED: usize = 5;
+    if tabs.is_empty() {
+        return body;
+    }
+    let mut names = tabs
+        .iter()
+        .take(UNRESUMABLE_NAMED)
+        .map(|t| format!("“{t}”"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if tabs.len() > UNRESUMABLE_NAMED {
+        names += &format!(" and {} more", tabs.len() - UNRESUMABLE_NAMED);
+    }
+    let what = if tabs.len() == 1 {
+        "This tab's agent session"
+    } else {
+        "The agent sessions in these tabs"
+    };
+    format!("{body}\n\n{what} can't be resumed and will be lost: {names}.")
 }
 
 #[cfg(test)]
@@ -129,6 +160,23 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn prompts_name_tabs_whose_agent_session_is_lost() {
+        let (_, body) = restart_prompt(2, &[]).unwrap();
+        assert_eq!(body, "2 tabs have running processes.");
+        let (_, body) = quit_prompt(2, &["Repo".to_owned()]).unwrap();
+        assert!(
+            body.ends_with("This tab's agent session can't be resumed and will be lost: “Repo”.")
+        );
+        let tabs: Vec<String> = (1..=7).map(|i| format!("t{i}")).collect();
+        let (_, body) = restart_prompt(7, &tabs).unwrap();
+        assert!(body.ends_with("“t1”, “t2”, “t3”, “t4”, “t5” and 2 more."));
+        assert!(
+            restart_prompt(0, &tabs).is_none(),
+            "nothing running, nothing to ask"
+        );
+    }
 
     fn proc(pid: u32, exe: &str, argv: &[&str]) -> ProcInfo {
         ProcInfo {
