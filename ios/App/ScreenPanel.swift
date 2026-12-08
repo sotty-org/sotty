@@ -7,41 +7,57 @@ struct ScreenPanel: View {
     @State private var text: String?
     @State private var draft = ""
 
-    private static let keys: [(label: String, key: String)] = [
-        ("esc", "Escape"), ("tab", "Tab"), ("1", "1"), ("2", "2"), ("3", "3"),
-        ("↑", "ArrowUp"), ("↓", "ArrowDown"), ("←", "ArrowLeft"), ("→", "ArrowRight"), ("return", "Enter"),
+    /// Two rows that fit a phone's width, so no key hides off screen.
+    private static let keys: [[(label: String, key: String)]] = [
+        [("esc", "Escape"), ("tab", "Tab"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")],
+        [("←", "ArrowLeft"), ("↑", "ArrowUp"), ("↓", "ArrowDown"), ("→", "ArrowRight"), ("return", "Enter")],
     ]
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView([.horizontal, .vertical]) {
-                Text(text ?? "")
-                    .font(.system(size: 11, design: .monospaced))
-                    .fixedSize()
-                    .padding(12)
-                    .textSelection(.enabled)
-            }
-            .defaultScrollAnchor(.bottomLeading)
-            .overlay { if text == nil { ProgressView() } }
-            VStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Self.keys, id: \.key) { key in
-                            Button(key.label) { model.press(key.key, in: terminal); refreshSoon() }
-                                .font(.callout.monospaced())
-                                .buttonStyle(.bordered)
+            ScrollView {
+                // 终端比手机宽：长行在手机宽度处折行，不横着滚；整行的分隔线画成一条线，不折成几行。
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        if line.count >= 3, line.allSatisfy({ "─━═╌▔▁".contains($0) }) {
+                            Divider().padding(.vertical, 8)
+                        } else {
+                            Text(line.isEmpty ? " " : String(line))
                         }
                     }
                 }
-                HStack(spacing: 8) {
+                .font(.system(size: 12, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .textSelection(.enabled)
+            }
+            .defaultScrollAnchor(.bottom)
+            .overlay { if text == nil { ProgressView() } }
+            VStack(spacing: 8) {
+                ForEach(Self.keys.indices, id: \.self) { row in
+                    HStack(spacing: 6) {
+                        ForEach(Self.keys[row], id: \.key) { key in
+                            Button { model.press(key.key, in: terminal); refreshSoon() } label: {
+                                Text(key.label)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .frame(maxWidth: key.key == "Enter" ? nil : .infinity, minHeight: 32)
+                                    .padding(.horizontal, key.key == "Enter" ? 6 : 0)
+                            }
+                            .font(.callout.monospaced())
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                HStack(alignment: .bottom, spacing: 8) {
                     TextField("Type", text: $draft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20))
+                        .background(Palette.fill, in: RoundedRectangle(cornerRadius: 20))
                         .onSubmit(sendDraft)
-                    Button("Send", action: sendDraft).disabled(draft.isEmpty)
+                    SendButton(enabled: !draft.isEmpty, action: sendDraft)
                 }
             }
             .padding()
@@ -53,6 +69,13 @@ struct ScreenPanel: View {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
+    }
+
+    /// The screen's lines without the empty rows above its first text.
+    private var lines: [Substring] {
+        (text ?? "").split(separator: "\n", omittingEmptySubsequences: false)
+            .drop { $0.allSatisfy(\.isWhitespace) }
+            .map { $0 }
     }
 
     /// Typed text goes in as typed, then Enter.

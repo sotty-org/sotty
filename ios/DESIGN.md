@@ -21,3 +21,19 @@ colors) is the starting point here.
   Shown three quieter ways to mark the first choice (`06-first-choice-options.png`): A a 1.5 pt
   ring on the gray fill, B the first filled light gray and the rest outlined (recommended), C all
   outlined with a return-key glyph on the first. "按你建议来吧": an explicit pick of B.
+
+## Question form and Screen panel
+
+- 2026-12-08. Answering a multi-question Claude Code question form from the phone meant opening
+  Screen: clipped lines, keys off-screen, typing an answer through the raw terminal. "感觉这个体验
+  还是不够好". Shown a mockup (`~/AI/Artifacts/2026-12-08 Sotty Phone Question Card/`): the card
+  shows the question's header and "N of M", the full question, each option with its description,
+  a "Write Your Own Answer…" row that opens a text field, earlier answers as chips, and the form's
+  own review page as a card (Submit answers / Cancel); Screen wraps lines, keeps two fixed key rows
+  and fills the screen with a Done button. "不错；改吧": approved.
+  - The mockup's "‹ Change" (go back to an earlier question) was dropped. Claude Code writes the
+    question to its session log only after the form is submitted, so the card reads the form from
+    the screen alone, and once you step back the screen no longer says which question is current;
+    stepping back also turns an earlier written answer into a note. Change answers from Screen.
+  - Answer chips show only answers given from the phone; an answer typed on the Mac shows on the
+    review card but not as a chip on later pages.
