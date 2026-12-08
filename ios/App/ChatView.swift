@@ -34,6 +34,9 @@ private struct Conversation: View {
     @State private var failed = false
     /// The menu the user put aside with Not Now, until the Mac shows another.
     @State private var setAside: String?
+    /// Answers given on this phone to the question form on screen, by question index; forgotten once
+    /// no menu is shown.
+    @State private var answers: (form: [String], byIndex: [Int: String]) = ([], [:])
     @FocusState private var composing: Bool
 
     var body: some View {
@@ -67,11 +70,13 @@ private struct Conversation: View {
             .onChange(of: entries.count) { scroll.scrollTo(Self.bottom, anchor: .bottom) }
             .onChange(of: composing) { if composing { scroll.scrollTo(Self.bottom, anchor: .bottom) } }
             .onChange(of: card?.key) { scroll.scrollTo(Self.bottom, anchor: .bottom) }
+            .onChange(of: chat?.prompt == nil) { _, gone in if gone { answers = ([], [:]) } }
         }
         .safeAreaInset(edge: .bottom) {
             if let prompt = card {
-                PromptCard(prompt: prompt, terminal: terminal, plan: pendingPlan(all),
-                           showScreen: { showScreen = true }, notNow: { setAside = prompt.key })
+                PromptCard(prompt: prompt, terminal: terminal, plan: pendingPlan(all), ask: askStep(prompt),
+                           showScreen: { showScreen = true }, notNow: { setAside = prompt.key },
+                           answered: answered(prompt))
             } else {
                 bottomBar(chat: chat, entries: entries)
             }
@@ -83,8 +88,14 @@ private struct Conversation: View {
             }
         }
         .sheet(isPresented: $showScreen) {
-            NavigationStack { ScreenPanel(terminal: terminal).navigationTitle("Screen").navigationBarTitleDisplayMode(.inline) }
-                .presentationDetents([.medium, .large])
+            NavigationStack {
+                ScreenPanel(terminal: terminal)
+                    .navigationTitle("Screen")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { showScreen = false } }
+                    }
+            }
         }
     }
 
@@ -117,15 +128,7 @@ private struct Conversation: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(Palette.fill, in: RoundedRectangle(cornerRadius: 20))
-                Button(action: send) {
-                    Image(systemName: sending ? "ellipsis" : "arrow.up")
-                        .fontWeight(.semibold)
-                        .frame(width: 34, height: 34)
-                        .foregroundStyle(canSend ? Palette.primaryText : Color(.systemBackground))
-                        .background(canSend ? Palette.primaryFill : Color(.tertiaryLabel), in: Circle())
-                }
-                .disabled(!canSend)
-                .accessibilityLabel("Send")
+                SendButton(enabled: canSend, busy: sending, action: send)
             }
             if failed {
                 Text("The message didn't reach the Mac.").font(.footnote).foregroundStyle(.red)
@@ -145,6 +148,21 @@ private struct Conversation: View {
         return text
     }
 
+    /// The page of a question form the menu shows, with the answers given here to the same form.
+    private func askStep(_ prompt: Prompt) -> AskStep? {
+        guard var step = AskStep(prompt) else { return nil }
+        if answers.form == step.headers { step.answers = answers.byIndex }
+        return step
+    }
+
+    private func answered(_ prompt: Prompt) -> (Int, String) -> Void {
+        let form = AskStep(prompt)?.headers ?? []
+        return { index, answer in
+            if answers.form != form { answers = (form, [:]) }
+            answers.byIndex[index] = answer
+        }
+    }
+
     private var canSend: Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         return !sending && model.phase == .online && !text.isEmpty && text.utf8.count <= sayLimit
@@ -159,6 +177,25 @@ private struct Conversation: View {
             sending = false
             if ok { draft = "" } else { failed = true }
         }
+    }
+}
+
+/// The round send button of every text field that goes to the Mac.
+struct SendButton: View {
+    let enabled: Bool
+    var busy = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: busy ? "ellipsis" : "arrow.up")
+                .fontWeight(.semibold)
+                .frame(width: 34, height: 34)
+                .foregroundStyle(enabled ? Palette.primaryText : Color(.systemBackground))
+                .background(enabled ? Palette.primaryFill : Color(.tertiaryLabel), in: Circle())
+        }
+        .disabled(!enabled)
+        .accessibilityLabel("Send")
     }
 }
 
