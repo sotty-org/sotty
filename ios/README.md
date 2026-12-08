@@ -35,7 +35,7 @@
 xcodebuild -project Sotty.xcodeproj -scheme Sotty -destination 'generic/platform=iOS Simulator' build
 ```
 
-模拟器里要能用 Keychain，构建得签名（默认的 ad-hoc 即可，不要加 `CODE_SIGNING_ALLOWED=NO`）。Mac 端需要带协议 v3 的 Sotty（`hjdm-labs/sotty` 的 `max/chat` 起）；v2 的 Mac 会在 hello 时拒绝，手机提示更新 Mac。
+模拟器里要能用 Keychain，构建得签名（默认的 ad-hoc 即可，不要加 `CODE_SIGNING_ALLOWED=NO`）。Mac 端需要带协议 v3 的 Sotty（本仓库合并 `max/chat` 之后的 `macos/`）；v2 的 Mac 会在 hello 时拒绝，手机提示更新 Mac。
 
 ### 签名 Team
 
