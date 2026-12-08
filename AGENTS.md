@@ -2,6 +2,7 @@
 
 Sotty 是 AI native 终端，内核是自研的 sotty-vt，渲染用自研 wgpu。先做 macOS，之后上 Windows/Linux。选型依据见 `docs/research/decision.html`，交接背景见 `docs/handoff.md`。
 
+- 手机端在 `ios/`（见 `ios/README.md`）。手机和 Mac 一起发版，协议版本对不上时双方拒绝连接，所以改协议要在同一个提交里改两边。
 - macOS 上是 Swift 外壳加 Rust 核心（`docs/design/macos-shell.md`）：Swift（`macos/`，AppKit）是平台层：管窗口、输入和输入法、菜单、提示框、通知、display link，把 Rust 要的系统动作（拖窗口、tooltip、右键菜单、改名输入框、系统拖放、无障碍）执行出来；Rust 管终端、PTY、tab 和 pane 的状态、配置和渲染，窗口里画的东西（包括 tab 条和侧栏）都归 Rust 自绘，经 sotty-ffi 的 C ABI 连起来。
 
 ## 协作
