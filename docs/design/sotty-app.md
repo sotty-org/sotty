@@ -16,7 +16,7 @@
 
 1. **线程**：主线程跑 winit 事件循环，负责输入、tab 模型和渲染（v1 渲染放主线程）。每个 tab 一个 PTY I/O 线程，读到字节后在锁内喂给内核。内核放在 `Arc<FairMutex<…>>` 里，主线程每帧在锁内拷一份渲染快照就放锁。另有两个后台线程：IPC（socket 服务端）和 agent 探测。跨线程唤醒统一走 `EventLoopProxy`，用一个原子标志合并重复唤醒。
 2. **帧调度**：按需渲染。有 damage 才 `request_redraw()`，Fifo present，窗口被遮挡或 tab 不可见时不画。DEC 2026 同步输出由内核缓冲，app 只看"现在能不能取快照"。
-3. **PTY**：**v1 用 `alacritty_terminal::tty`，去掉 `portable-pty`**。理由：非阻塞 fd 配合 `polling`，一个线程同时管读、写和子进程退出；macOS 上用 `/usr/bin/login` 起登录 shell，和 Terminal.app 一致。代价是它会注入 `ALACRITTY_WINDOW_ID` 等变量，而且 ConPTY 没开 win32-input-mode。等需要改这些时，把这个约 600 行的模块（Apache-2.0）拷进 `sotty-pty` 自己维护。
+3. **PTY**：**v1 用 `alacritty_terminal::tty`，去掉 `portable-pty`**。理由：非阻塞 fd 配合 `polling`，一个线程同时管读、写和子进程退出；macOS 上用 `/usr/bin/login` 起登录 shell，shell 成为登录会话。代价是它会注入 `ALACRITTY_WINDOW_ID` 等变量，而且 ConPTY 没开 win32-input-mode。等需要改这些时，把这个约 600 行的模块（Apache-2.0）拷进 `sotty-pty` 自己维护。
 4. **输入**：app 只做两件事：处理 app 快捷键；把 winit 的键盘、IME、鼠标事件翻译成内核无关的输入结构交给内核编码。legacy 和 kitty 两种键盘协议、鼠标上报、bracketed paste 都由内核编码。IME 预编辑由 app 持有，叠加到渲染快照上；候选窗位置用 `set_ime_cursor_area`，传光标格子的物理像素矩形。
 5. **选区和 scrollback 视口放在内核**，因为锚点要跟着内容滚动和 reflow 走。app 负责把鼠标手势翻译成选区操作，以及剪贴板（arboard）和 OSC 52 的授权策略。
 6. **tab 栏**：app 只产出 `TabBarModel`，接收 `TabAction`。两种实现都能接：自绘方案是"一个窗口、一个 surface、多个 tab"；macOS 原生方案是"每个 tab 一个 NSWindow"。所以 tab 和窗口的对应关系由 `TabHost` 决定，不在数据结构里写死。
@@ -50,12 +50,12 @@
 - **A. 锁**：内核放在 `Arc<FairMutex<Box<dyn TerminalCore>>>` 里。PTY 线程解析时加锁；主线程取快照、编码按键、查询选区文本、做鼠标命中测试时短暂加锁。
 - **B. actor**：内核只归 PTY 线程所有，主线程通过消息请求，PTY 线程用三缓冲发布快照。
 
-【决策】**选 A**。原因：主线程有很多需要同步拿到结果的读取，比如复制选区文本、IME 候选窗要的光标位置、hover 时的 OSC 8 链接命中、"按键编码要看当前模式"。走消息往返会把这些都变成异步，复杂度高。alacritty 用的就是方案 A。【事实】`$REG/alacritty_terminal-0.26.0/src/event_loop.rs`：`terminal: Arc<FairMutex<Term<U>>>`。
+【决策】**选 A**。原因：主线程有很多需要同步拿到结果的读取，比如复制选区文本、IME 候选窗要的光标位置、hover 时的 OSC 8 链接命中、"按键编码要看当前模式"。走消息往返会把这些都变成异步，复杂度高。
 
-锁持有时间的约束（照抄 alacritty 的做法）：
+锁持有时间的约束：
 
-- PTY 线程每次加锁最多解析 64 KiB（alacritty 用 `MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。主线程拿着锁时攒下的积压（最多 1 MiB）也按 64 KiB 分几次，用 `unlock_fair` 放锁；alacritty 是一次解析完（sotty-render.md §9.2）。
-- 公平性：PTY 线程开始读之前先占一个 lease，主线程加锁时走公平路径。只有积压超过 1 MiB（`READ_BUFFER_SIZE = 0x10_0000`）时，PTY 线程才走不公平加锁，以免被主线程饿死。【事实】同上文件 L24–L27、L142–L160。
+- PTY 线程每次加锁最多解析 64 KiB（`MAX_LOCKED_READ = u16::MAX`），然后放锁，让主线程有机会插进来。主线程拿着锁时攒下的积压（最多 1 MiB）也按 64 KiB 分几次，用 `unlock_fair` 放锁，不一次解析完（sotty-render.md §9.2）。
+- 公平性：PTY 线程开始读之前先占一个 lease，主线程加锁时走公平路径。只有积压超过 1 MiB（`READ_BUFFER_SIZE = 0x10_0000`）时，PTY 线程才走不公平加锁，以免被主线程饿死（sotty-term `io.rs`）。
 - 主线程在锁内只做"拷贝脏行到可复用 buffer"，不在锁内做 shaping 或光栅化。
 
 【推断】libghostty-vt 和 sotty-vt 都不保证线程安全，方案 A 正好用一把锁把它们串行化，所以对 FFI 内核同样适用。
@@ -76,7 +76,7 @@ main:   user_event(Wakeup(tab)) → tab.wakeup_pending = false
 - 【事实】macOS 上 `RedrawRequested` 跟 display cycle 对齐（render-proto.md §窗口模式），所以 `request_redraw` 天然把帧率合并到刷新率。按需渲染不需要自己做节流。
 - **不可见不画**：非活动 tab 照常解析，但不取快照。窗口收到 `WindowEvent::Occluded(true)` 后停止 `request_redraw`；收到 `Occluded(false)` 时补画一帧。
 - **定时器**：光标闪烁、tab 栏 spinner、同步输出超时，都用 `ControlFlow::WaitUntil(最近的 deadline)`，不用 `Poll`。
-- **DEC 2026 同步输出**：缓冲和超时由内核负责。【事实】alacritty 把超时放在 parser 里，PTY 线程的 poll 超时取 `sync_timeout()`，到期后强制 `stop_sync` 并唤醒（`event_loop.rs` L229–L244）。所以内核接口需要提供 `sync_deadline() -> Option<Instant>`，供 PTY 线程设 poll 超时。快照接口在同步期间返回上一帧内容，或者返回"没有变化"。
+- **DEC 2026 同步输出**：缓冲和超时由内核负责。PTY 线程的 poll 超时取同步输出的截止时间，到期后强制结束同步并唤醒。所以内核接口需要提供 `sync_deadline() -> Option<Instant>`，供 PTY 线程设 poll 超时。快照接口在同步期间返回上一帧内容，或者返回"没有变化"。
 
 ### 1.4 PTY 线程的消息
 
@@ -96,7 +96,7 @@ enum PtyMsg {
   - 按键、粘贴这些输入不算在里面，也不会被丢。
   - 丢弃的代价：丢掉的应答程序收不到，DA1、CPR、XTGETTCAP 这类查询要等程序自己超时。被丢的还包括 997 主题通知和 kitty 图形的应答。
   - 只有子进程长时间不读输入时才会走到这一步。【推断】正常程序的应答只有几 KiB。
-- 主线程发的 `Input` 要先唤醒 poller。alacritty 的 `EventLoopSender` 就是 `channel.send` 加 `poller.notify()`。【事实】`event_loop.rs` L384–L400。
+- 主线程发的 `Input` 要先唤醒 poller：`channel.send` 之后接 `poller.notify()`（sotty-term `io.rs` 的 `PtySender::send`）。
 
 ### 1.5 内核发给 app 的事件
 
@@ -115,7 +115,7 @@ enum PtyMsg {
 | I/O 模型 | master fd 设为 `O_NONBLOCK`，实现 `EventedReadWrite`，注册进 `polling::Poller`。一个线程同时管读、写和子进程事件【事实 `tty/unix.rs` L296、L323–L380】 | `try_clone_reader()` 返回阻塞的 `Read`，写端另外 `take_writer()`【事实 `lib.rs` L97–L102】。至少要一个读线程，另加写和 wait 的处理 |
 | 子进程退出 | 自带 SIGCHLD 信号管道，作为 poll 事件源，`next_child_event()` 不会漏【事实 L278–L296、L384–L403】 | `Child::wait()` 阻塞，或者轮询 `try_wait()` |
 | 前台进程组 | 没封装，但 `pty.file()` 能拿到 master fd，自己调 `tcgetpgrp` | 有 `MasterPty::process_group_leader()`【事实 L107、`unix.rs` L374】 |
-| macOS 登录 shell | 默认用 `/usr/bin/login -flp $USER /bin/zsh -fc "exec -a -zsh $SHELL"`，shell 成为登录会话，和 Terminal.app 行为一致【事实 L164–L192】 | 直接 spawn 命令 |
+| macOS 登录 shell | 默认用 `/usr/bin/login -flp $USER /bin/zsh -fc "exec -a -zsh $SHELL"`，shell 成为登录会话【事实 L164–L192】 | 直接 spawn 命令 |
 | IUTF8 | macOS 和 Linux 上会设置【事实 L207–L212】 | 没看到 |
 | fd 泄漏防护 | 依赖 Rust 默认的 CLOEXEC | `close_random_fds()` 会关掉多余的 fd【事实 `unix.rs` L152、L276】 |
 | 环境变量 | `Options.env` 可以加，但**固定注入** `ALACRITTY_WINDOW_ID` 和 `WINDOWID`【事实 L223–L229】；`tty::setup_env()` 会把 `TERM` 设为 `alacritty`（如果找得到这个 terminfo），不调用就不会设 | `CommandBuilder` 完全可控 |
@@ -149,7 +149,7 @@ impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -
 | `SOTTY_BIN_DIR` | `$TMPDIR/sotty-<app pid>/bin` 的绝对路径，里面只有软链接 `sotty`，指向命令行工具 | zsh 集成在第一次 precmd 时把它加到 PATH 前面；app 不改 PATH（path_helper 和用户的 rc 会重设）。找不到命令行工具时不设。见 §6.2 |
 | `SOTTY_TOKEN` | 每个 pane 随机 128 bit，hex 编码 | 防止伪造上报 |
 
-【推断】`LANG` 和 `LC_*`：从 Finder 或 Dock 启动的 app 通常拿不到这些变量，而 shell 里的中文显示依赖 UTF-8 locale。如果 `LANG` 没设，就补一个 `en_US.UTF-8`（Terminal.app 和 Ghostty 都这么做，需要核实）。
+【推断】`LANG` 和 `LC_*`：从 Finder 或 Dock 启动的 app 通常拿不到这些变量，而 shell 里的中文显示依赖 UTF-8 locale。如果 `LANG` 没设，就补一个 `en_US.UTF-8`。
 
 **继承的 fd**：子进程只继承 0、1、2。
 - 【事实】2026-10-21 在测试进程里模拟 app 的状态：IPC 起来、离屏 GPU 画一帧（字体随之加载）、配置监视开着。之后让 shell 用 `lsof -p $$` 列自己的 fd，修之前多了 fd 6–9：
@@ -173,16 +173,16 @@ impl PtyHandle { fn foreground_pgid(&self) -> Option<i32>; fn child_pid(&self) -
 
 以下全部是【推断】，v1 不做 Windows，只保证接口不挡路：
 
-- **键盘编码会被 ConPTY 改写**：输入先经过 conhost 翻译成 `INPUT_RECORD`，再交给控制台程序。kitty 键盘协议这类 conhost 不认识的序列可能被吞掉，或者被改写。需要实测旁加载的新版 `conpty.dll` 加 `PSEUDOCONSOLE_WIN32_INPUT_MODE`，以及 portable-pty 里定义的 `PSEUDOCONSOLE_PASSTHROUGH_MODE (0x8)` 的效果。alacritty 传的 flags 是 0，所以这是可能需要自己维护 tty 模块的首要原因。
+- **键盘编码会被 ConPTY 改写**：输入先经过 conhost 翻译成 `INPUT_RECORD`，再交给控制台程序。kitty 键盘协议这类 conhost 不认识的序列可能被吞掉，或者被改写。需要实测旁加载的新版 `conpty.dll` 加 `PSEUDOCONSOLE_WIN32_INPUT_MODE`，以及 portable-pty 里定义的 `PSEUDOCONSOLE_PASSTHROUGH_MODE (0x8)` 的效果。`alacritty_terminal::tty` 传的 flags 是 0，所以这是可能需要自己维护 tty 模块的首要原因。
 - **ConPTY 会自己重画屏幕**：resize 之后 conhost 会按它维护的缓冲区重新输出整屏内容，可能和内核自己的 reflow 冲突，导致内容重复或错位。`RESIZE_QUIRK` 就是为此加的。
 - **没有前台进程组**：没有 `tcgetpgrp`，只能用 `CreateToolhelp32Snapshot` 遍历子进程树，按启发式规则找 agent 进程。`PtyHandle::foreground_pgid` 在 Windows 上要换成 `agent_candidates()` 之类的接口。
-- **子进程退出**：用 `WaitForSingleObject` 的 watcher 线程（alacritty 有 `ChildExitWatcher`），接口上和 SIGCHLD 等价。
+- **子进程退出**：用 `WaitForSingleObject` 的 watcher 线程（`alacritty_terminal::tty` 里有 `ChildExitWatcher`），接口上和 SIGCHLD 等价。
 - **IPC**：Windows 上用 named pipe（`\\.\pipe\sotty-<user>-<pid>`），或者 AF_UNIX（Win10 1803 以后支持）。IPC 层要抽象成 `Listener`/`Stream`，不要直接用 `std::os::unix`。
 - **分发**：要把 `conpty.dll` 和 `OpenConsole.exe` 跟应用一起打包（Windows Terminal 项目提供），行为才不受系统版本影响。
 
 ### 2.4 shell integration
 
-agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上报命令行，由 app 随包分发 zsh、bash、fish 脚本，通过环境变量自动注入：zsh 用 `ZDOTDIR` 包装，bash 用 `--rcfile`，fish 用 `XDG_DATA_DIRS`。Ghostty 也是这个做法。v1 先做 zsh（macOS 默认 shell）。
+agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上报命令行，由 app 随包分发 zsh、bash、fish 脚本，通过环境变量自动注入：zsh 用 `ZDOTDIR` 包装，bash 用 `--rcfile`，fish 用 `XDG_DATA_DIRS`。v1 先做 zsh（macOS 默认 shell）。
 
 ---
 
@@ -223,7 +223,7 @@ agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上�
 
    **所有编码逻辑**都在内核里：legacy、kitty flags 1/2/4/8/16、modifyOtherKeys、DECCKM 应用光标键、DECKPAM 小键盘。app 不判断模式。Release 事件也要交给内核，只有在 kitty flag 2 打开时才会产生输出。
 
-3. 结果非空就发 `PtyMsg::Input`，同时"回到底部"并清除选区（照 alacritty 的默认行为）。
+3. 结果非空就发 `PtyMsg::Input`，同时"回到底部"并清除选区。
 
 - **Option 键**：【决策】v1 默认左 Option 当 Alt（`OptionAsAlt::OnlyLeft`），右 Option 保留 macOS 的特殊字符输入。【事实】winit 用 `WindowExtMacOS::set_option_as_alt` 设置（`$REG/winit-0.30.13/src/platform/macos.rs` L155–L164）。
 - 【事实】winit 在 macOS 上有个行为：IME 处于预编辑状态时，被 IME 消费的按键**不会**再发 `KeyboardInput`；只有 `doCommandBySelector` 判定不归 IME 管的按键才会转发（`$REG/winit-0.30.13/src/platform_impl/macos/view.rs` L442–L498 中的 `had_ime_input` 和 `forward_key_to_app`）。所以 app 不需要自己判断"这个键是否被 IME 吃掉了"，也不能在收到 `Ime::Commit` 时再按 `KeyEvent.text` 发一遍。
@@ -236,8 +236,8 @@ agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上�
 
 - 创建窗口时调用 `set_ime_allowed(true)`，一直开着。【事实】macOS 上只有打开 IME 才能输入 dead key 组合字符（`window.rs` L1274–L1275）。
 - 预编辑状态**归 app**，每个 tab 一份：`preedit: Option<Preedit { text, cursor: Option<(usize, usize)> }>`。**不进内核**，因为它不是终端内容，不该被应用程序看见，也不该进 scrollback。
-- 渲染：构建快照时，从光标格子开始覆盖预编辑文本。宽度按 Unicode 宽度算（汉字占 2 格），加下划线，预编辑里的光标按字节索引换算成格子位置。如果超出右边界，整体左移，保证预编辑光标可见（Ghostty 也是这么做的，需要核实）。预编辑期间隐藏终端光标。这需要 `RenderSnapshot` 支持一个 overlay 字段，要和开发人员 2 对齐（见 §8）。
-- `Commit(text)`：清除预编辑，把 `text` 交给 `core.encode_text(&text)` 再写进 PTY。【推断】kitty flag 8（report all keys as escape codes）打开时，IME 提交的文本仍按 UTF-8 文本发送，Ghostty 是这么处理的，需要和开发人员 1 确认。
+- 渲染：构建快照时，从光标格子开始覆盖预编辑文本。宽度按 Unicode 宽度算（汉字占 2 格），加下划线，预编辑里的光标按字节索引换算成格子位置。如果超出右边界，整体左移，保证预编辑光标可见。预编辑期间隐藏终端光标。这需要 `RenderSnapshot` 支持一个 overlay 字段，要和开发人员 2 对齐（见 §8）。
+- `Commit(text)`：清除预编辑，把 `text` 交给 `core.encode_text(&text)` 再写进 PTY。【推断】kitty flag 8（report all keys as escape codes）打开时，IME 提交的文本仍按 UTF-8 文本发送，需要和开发人员 1 确认。
 - `Disabled`：清除预编辑，重画。
 
 **候选窗位置**：
@@ -259,7 +259,7 @@ agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上�
 ### 3.3 鼠标
 
 - **像素换算成格子**：`col = (x - origin_x) / cell_w`，`row = (y - origin_y) / cell_h`，夹在网格范围内。还要保留格子内的像素偏移，SGR-Pixels（1016）要用，选区判断左右半格也要用。
-- **上报 vs 选区**：内核报告当前鼠标模式（1000/1002/1003，编码方式 SGR 1006 或 1016）。开了上报时，按键、移动、滚轮都交给 `core.encode_mouse(MouseInput)`。**按住 Shift 时绕过上报**，改做本地选区（各家终端的惯例）。
+- **上报 vs 选区**：内核报告当前鼠标模式（1000/1002/1003，编码方式 SGR 1006 或 1016）。开了上报时，按键、移动、滚轮都交给 `core.encode_mouse(MouseInput)`。**按住 Shift 时绕过上报**，改做本地选区，这样程序开着鼠标上报时用户仍然能选中文字。
 - **滚轮**：
   1. 开了鼠标上报：编码成滚轮按键（64/65）。
   2. 在 alt screen、没开上报、开了 alternate scroll（1007）：转成 ↑/↓ 方向键。
@@ -269,7 +269,7 @@ agent-cli-integration.md §6.4 要求的 OSC 133 A/B/C/D、OSC 7、preexec 上�
 
 ### 3.4 选区
 
-【决策】**选区状态放在内核**：锚点要跟着内容走（新输出把内容推进 scrollback、resize 时 reflow），只有存储层知道行的身份。Ghostty 用 `Pin`，alacritty 的 `Selection` 也在 `Term` 里。
+【决策】**选区状态放在内核**：锚点要跟着内容走（新输出把内容推进 scrollback、resize 时 reflow），只有存储层知道行的身份。
 
 app 负责的手势：
 
@@ -440,8 +440,8 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 ### 4.4 scrollback 视口
 
 - 视口偏移（`display_offset`）放在内核，原因同选区。app 调用 `core.scroll_viewport(Scroll::Lines(n) | PageUp | PageDown | Top | Bottom)`。
-- 回到底部的时机：用户按键（交给内核编码的那类）、粘贴、IME 提交。滚动到上面时**有新输出不跳回底部**（alacritty 的默认行为）。
-- scrollback 上限由内核配置。【事实】libghostty 只有按字节限制才快（handoff.md §4）。sotty-vt 也按字节计，app 默认每个 pane 50 MiB，按没压的大小算（`setup::term_config`，依据见 sotty-vt-compress.md §9）。
+- 回到底部的时机：用户按键（交给内核编码的那类）、粘贴、IME 提交。滚动到上面时**有新输出不跳回底部**。
+- scrollback 上限由内核配置。【事实】libghostty 只有按字节限制才快。sotty-vt 也按字节计，app 默认每个 pane 50 MiB，按没压的大小算（`setup::term_config`，依据见 sotty-vt-compress.md §9）。
 - 滚动条：浮层式，和 macOS 默认的一样（`crates/sotty-appcore/src/scrollbar.rs`）。
   - 平时隐藏；视口偏移变化（滚轮、触控板、翻页、拖动）后在 pane 右边缘显示一条细滑块，停下 1 秒后直接消失，不做淡出动画，所以空闲时只多一次定时唤醒。
   - 指针移到右边缘 14 pt 以内时显示并变粗（6 pt → 10 pt），可以拖动滑块；点滑块以外的轨道翻一页，对应 macOS"点按滚动条时：跳到下一页"这个系统默认选项。
@@ -462,7 +462,7 @@ cols = max(content.w / cell_w, 2)，rows = max(content.h / cell_h, 1)
 - app 目前没有调用 `TerminalCore::set_image_policy`，sotty-vt 用的是 `sotty_core::ImagePolicy::default()`：
   - 开启图片；
   - 不读本地文件（`allow_file` 关着，`t=f` 和 `t=t` 临时文件都挡住），也不读共享内存（`t=s`）；
-  - 每个终端的图片数据总共最多 320 MiB。数值取自 kitty，但 kitty 文档写的是"320MB per buffer"（按 buffer 算），口径不完全一样；
+  - 每个终端的图片数据总共最多 320 MiB；
   - 单张图片的宽、高最多 8192 像素。
 - alacritty 后端不支持图片（`set_image_policy` 是默认的空实现），只作对照用。
 - 以后加配置项时，在创建 pane 时和配置重载时调用 `set_image_policy` 接上。
@@ -528,10 +528,10 @@ struct Pane {
   - 【实测】release 构建，2000 次取中位数：前台是 shell 时一次 5.5 µs，前台是程序时一次 11.9 µs。其中 `tcgetpgrp` 3.5 µs，读路径和 argv 7.3 µs，shell 的 cwd 0.7 µs。
   - 显示结果真的变了，`title_generation` 才加 1，窗口标题（活动 tab）和 tab 栏跟着变。
   - 行为变化（orchestrator 已接受）：以前没有标题时窗口标题显示 "Sotty"，现在是第 4～6 级的结果（程序名、目录名或 `Shell`）；session list 里的名字也跟着变。
-- 关闭 tab：发 `PtyMsg::Shutdown` → PTY 线程退出 → drop 掉 `Pty` → 从 slotmap 移除。【事实】alacritty 的 `Pty::drop` 会给子进程发 `SIGHUP`，然后**阻塞调用** `child.wait()`（`tty/unix.rs` L309–L320）。所以 **drop 必须发生在 PTY 线程里，不能在主线程**，否则一个忽略 SIGHUP 的子进程会卡住 UI。主线程不 join PTY 线程，让它自己退出。如果前台进程不是 shell（说明有程序在跑），弹确认框。v1 先只在 Claude Code 或 Codex 运行时确认。
+- 关闭 tab：发 `PtyMsg::Shutdown` → PTY 线程退出 → drop 掉 `Pty` → 从 slotmap 移除。【事实】alacritty_terminal 的 `Pty::drop` 会给子进程发 `SIGHUP`，然后**阻塞调用** `child.wait()`（`tty/unix.rs` L309–L320）。所以 **drop 必须发生在 PTY 线程里，不能在主线程**，否则一个忽略 SIGHUP 的子进程会卡住 UI。主线程不 join PTY 线程，让它自己退出。如果前台进程不是 shell（说明有程序在跑），弹确认框。v1 先只在 Claude Code 或 Codex 运行时确认。
 - 挂断（2026-10-21，§9 #5）：
-  - `Pty::drop` 的顺序是：发 SIGHUP，**关掉 master**，等子进程退出。上游 alacritty 是等完才关 master。关掉以后内核挂断终端：前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
-  - 不发 SIGKILL。子进程忽略 SIGHUP、又不读写 tty 时（比如 `sh -c "trap '' HUP; sleep 600"`），PTY 线程会一直等到它自己退出。线程等待之前先放掉内核（连同 scrollback）和 listener，所以每个这样的 tab 只留下一个阻塞的线程。挂断 1 s 后子进程还没退出，记一条 warn（带 pid），之后也不发 SIGKILL（用户确认过；测试 `a_child_that_outlives_the_hangup_does_not_hold_the_core` 在 1.5 s 时检查子进程还活着）。Ghostty（MIT，`src/termio/Exec.zig` 的 `killPid`）也是一直等，不强杀。
+  - `Pty::drop` 的顺序是：发 SIGHUP，**关掉 master**，等子进程退出。上游 alacritty_terminal 是等完才关 master。关掉以后内核挂断终端：前台进程组收到 SIGHUP，读 tty 的进程拿到 EOF。
+  - 不发 SIGKILL。子进程忽略 SIGHUP、又不读写 tty 时（比如 `sh -c "trap '' HUP; sleep 600"`），PTY 线程会一直等到它自己退出。线程等待之前先放掉内核（连同 scrollback）和 listener，所以每个这样的 tab 只留下一个阻塞的线程。挂断 1 s 后子进程还没退出，记一条 warn（带 pid），之后也不发 SIGKILL（用户确认过；测试 `a_child_that_outlives_the_hangup_does_not_hold_the_core` 在 1.5 s 时检查子进程还活着）。
   - app 退出时不等这些线程：没有任何地方 join PTY 线程，`main` 返回后进程直接结束。测试是 `pane.rs` 的 `quitting_does_not_wait_for_a_child_that_ignores_the_hangup`。
   - `Pane` 持有的 `ForegroundProbe` 是 master 的一份 dup，只要它还开着，挂断就会推迟。所以 probe 不能比 `Pane` 活得久。`Pane` 在主线程上 drop 时 probe 也一起关掉。
 

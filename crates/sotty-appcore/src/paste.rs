@@ -139,8 +139,8 @@ pub fn choose_and_read<T>(
     None
 }
 
-/// 前面加反斜杠的字符：Ghostty 的那一组（`macos/Sources/Ghostty/Ghostty.Shell.swift`，只参考
-/// 了设计），再加 `~` 和 `^`，它们在 zsh 开了 `EXTENDED_GLOB` 时是通配符。Claude Code 把
+/// 前面加反斜杠的字符：shell 里有特殊含义的空白、引号、括号和元字符，再加 `~` 和 `^`，它们在
+/// zsh 开了 `EXTENDED_GLOB` 时是通配符。Claude Code 把
 /// 任何 `\x` 都还原成 `x`，多转义几个不影响它认路径。
 const ESCAPED: &[char] = &[
     '\\', ' ', '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', '!', '#', '$', '&', ';',

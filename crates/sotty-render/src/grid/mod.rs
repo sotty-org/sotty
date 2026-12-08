@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(pair(rev.cell(&Cell::BLANK, None)), (p.bg, p.fg));
     }
 
-    /// Nerd Font 图标占几格（Ghostty `constraintWidth` 的规则）
+    /// Nerd Font 图标占几格（[`constraint_width`] 的规则）
     #[test]
     fn icon_constraint_width_follows_neighbours() {
         const I: char = '\u{f015}';

@@ -44,8 +44,8 @@ impl BreakState {
 
     fn push_after(&mut self, prev: Gcb, next: Props, brk: bool) {
         let gcb = next.gcb();
-        // 断开时 `next` 开始一个新 cluster，前一个 cluster 的 emoji、GB9c 上下文不再适用（和 uucode
-        // 一样）。原先只有 RI 看 `brk`：肤色修饰符在不接的地方断开以后，后面的 ZWJ、Consonant
+        // 断开时 `next` 开始一个新 cluster，前一个 cluster 的 emoji、GB9c 上下文不再适用。
+        // 原先只有 RI 看 `brk`：肤色修饰符在不接的地方断开以后，后面的 ZWJ、Consonant
         // 还会接着前面的状态。GB9c 的 Linker 自己就是 `next`（U+1CF5 这类 GCB 为 Other 的 Linker），
         // 不受影响。
         let (emoji, linked) = if brk {
@@ -75,18 +75,18 @@ impl BreakState {
 fn decide(state: &BreakState, prev_props: Props, next: Props) -> bool {
     use Gcb::*;
     let (prev, next_gcb) = (prev_props.gcb(), next.gcb());
-    // GB3–GB5（CR、LF、Control 前后断开）不用：Control、CR、LF 按 Other 处理，和 libghostty 用的
-    // uucode grapheme_break_no_control 一样（components.zig:2685）。C0、C1 不进打印路径；预编辑的
+    // GB3–GB5（CR、LF、Control 前后断开）不用：Control、CR、LF 按 Other 处理。
+    // C0、C1 不进打印路径；预编辑的
     // `measure`（terminal/measure.rs）也先用 `is_control` 把 Cc 挑出去，不调 `is_break`。剩下的
     // Control 是 U+00AD、U+200B、U+2028 这类格式字符：xterm 不分 cluster，零宽字符照样接在前一格
-    // 上（charproc.c 的 addXtermCombining），libghostty 也接。按 GB4/GB5 断开的话，mode 2027 下
+    // 上（charproc.c 的 addXtermCombining）。按 GB4/GB5 断开的话，mode 2027 下
     // 组合字符接不上、被丢掉。
     match (prev, next_gcb) {
         (L, L | V | LV | LVT) => false, // GB6
         (LV | V, V | T) => false,       // GB7
         (LVT | T, T) => false,          // GB8
         // 肤色修饰符的 GCB 是 Extend，但只有紧跟在 Emoji_Modifier_Base 后面才算修饰（UTS #51
-        // ED-13），单独出现时按色块显示。和 uucode、libghostty 的 tailoring 一致：其他位置一律断开，
+        // ED-13），单独出现时按色块显示。按这条裁剪（tailoring）：其他位置一律断开，
         // 只有 GB9b 的 Prepend 例外。
         (Prepend, _) if next.emoji_modifier() => false, // GB9b
         (_, Extend) if next.emoji_modifier() => !prev_props.emoji_modifier_base(),

@@ -84,9 +84,8 @@ not come back.
   chevron on lime, a frosted glass screen with a cursor, ink output lines on paper): "都不好看",
   all rejected. Next step: he picks the icons he finds beautiful from a reference board of real
   terminal and developer-tool icons, and the next round starts from those.
-- 2026-11-12. Reference board of 18 real icons (Ghostty, iTerm2, Warp, Tabby, Termius, Terminal,
-  Otty, Zed, Cursor, Raycast, Linear, Arc, OrbStack, Tailscale, Obsidian, Notion, Figma,
-  1Password): "你参考的这些都还不错", no single pick. What they share and rounds 1–2 lacked: real
+- 2026-11-12. Reference board of 18 real terminal, editor and developer-tool app icons:
+  "你参考的这些都还不错", no single pick. What they share and rounds 1–2 lacked: real
   material and lighting, mostly a dark ground, one terminal idea made into an object. Round 3 takes
   that.
 - 2026-11-12. Round 3, five rendered objects on near-black (glass cursor, engraved sphere, gem

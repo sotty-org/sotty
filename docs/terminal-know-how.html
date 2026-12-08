@@ -133,7 +133,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <tr><td>同步输出</td><td><code>CSI ?2026 h/l</code></td><td>程序先说"开始一帧"，终端攒完一整帧再画。<b>TUI 闪烁问题主要靠它解决</b></td></tr>
     <tr><td>鼠标上报</td><td><code>?1000 / ?1002 / ?1006</code></td><td>点击、拖动和坐标编码；1006 是现代的 SGR 编码</td></tr>
     <tr><td>Kitty 键盘协议</td><td><code>CSI &gt; flags u</code></td><td>能分清 Shift+Enter 和 Enter、Ctrl+I 和 Tab。agent 的多行输入要靠它</td></tr>
-    <tr><td>语义提示符</td><td><code>OSC 133 ; A/B/C/D</code></td><td>标出提示符、命令、输出和退出码。<b>Warp 式的命令块就建立在它上面</b></td></tr>
+    <tr><td>语义提示符</td><td><code>OSC 133 ; A/B/C/D</code></td><td>标出提示符、命令、输出和退出码。<b>命令块（一条命令和它的输出算一块）就建立在它上面</b></td></tr>
     <tr><td>当前目录</td><td><code>OSC 7</code></td><td>新 tab 继承目录，会话按项目归类</td></tr>
     <tr><td>超链接</td><td><code>OSC 8</code></td><td>文字可以点击，文件路径可以跳转</td></tr>
     <tr><td>剪贴板</td><td><code>OSC 52</code></td><td>程序（包括在 SSH 远端的程序）往本机剪贴板写内容，要考虑安全</td></tr>
@@ -159,7 +159,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <div class="card"><h4>帧节奏</h4><p>不要每读一次 PTY 就画一帧，而是按显示器刷新率合并。present mode 决定开不开 vsync。</p></div>
   </div>
   <ul>
-    <li><b>抗锯齿：</b>macOS 早就不用次像素抗锯齿了，只做灰度抗锯齿。字看起来细还是粗，主要取决于 gamma / 线性空间混合。"字太细、不像 iTerm" 通常是这里的问题。</li>
+    <li><b>抗锯齿：</b>macOS 早就不用次像素抗锯齿了，只做灰度抗锯齿。字看起来细还是粗，主要取决于 gamma / 线性空间混合。"字太细" 通常是这里的问题。</li>
     <li><b>连字（ligature）：</b>需要把多个格子一起整形，和"一格一字形"的简单模型冲突，一般作为可选功能。</li>
     <li><b>线条字符和 Powerline 字符：</b>专业终端会自己画 <code>─│┌</code> 这类框线和块元素，不依赖字体，保证格子之间无缝。</li>
   </ul>
@@ -170,7 +170,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <tr><td>吞吐</td><td>每秒能处理多少 MB 输出（<code>cat</code> 大文件、大量编译日志）</td><td>vtebench、自己写回放压测</td></tr>
     <tr><td>输入延迟</td><td>按下键到字出现在屏幕上的时间，<b>决定"跟不跟手"</b></td><td>Typometer、高速摄像，只靠软件很难测准</td></tr>
     <tr><td>帧时间 / 卡顿</td><td>TUI 全屏重绘时稳不稳，p99 比平均值重要</td><td>帧时间统计，或者 Instruments / Metal HUD</td></tr>
-    <tr><td>内存</td><td>scrollback 是大头。alacritty 一个 cell 约 24 字节，1 万行 × 200 列 ≈ 48 MB，每开一个 tab 都要算一份</td><td><code>/usr/bin/time -l</code></td></tr>
+    <tr><td>内存</td><td>scrollback 是大头。一个 cell 按 24 字节算，1 万行 × 200 列 ≈ 48 MB，每开一个 tab 都要算一份</td><td><code>/usr/bin/time -l</code></td></tr>
     <tr><td>启动 / 新开 tab</td><td>冷启动和新开 tab 的耗时</td><td>计时</td></tr>
   </table></div>
   <div class="trap"><b>常见误区：</b>吞吐高不等于延迟低。为了吞吐把 PTY 读取攒成大批处理，反而会让打字变慢。终端的瓶颈也很少在 GPU 上，更多在 CPU 侧的解析、实例数据构建，以及 PTY 线程和渲染线程之间的锁竞争。</div>
@@ -184,7 +184,7 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <tr><td>输入法</td><td>NSTextInputClient</td><td>TSF / IMM32</td><td>Wayland text-input、X11 XIM，坑最多</td></tr>
     <tr><td>窗口</td><td>AppKit</td><td>Win32</td><td>Wayland 和 X11 两套</td></tr>
   </table></div>
-  <p>有两种做法：<b>统一自绘 UI</b>（一套代码，tab、设置页都自己画，比如 Alacritty、Rio、Zed），或者<b>共享内核，每个平台各写原生 UI</b>（比如 Ghostty：macOS 用 Swift，Linux 用 GTK）。前者省人力，后者在每个平台上更像原生应用。这是 Sotty 要做的最大取舍之一。</p>
+  <p>有两种做法：<b>统一自绘 UI</b>（一套代码，tab、设置页都自己画），或者<b>共享内核，每个平台各写原生 UI</b>（比如 macOS 用 Swift，Linux 用 GTK）。前者省人力，后者在每个平台上更像原生应用。这是 Sotty 要做的最大取舍之一。</p>
 
   <h2 id="agent"><span class="n">07</span>跑 agent 的终端有什么特殊</h2>
   <ul>
@@ -209,10 +209,10 @@ footer { margin-top: 48px; color: var(--muted); font-size: 12.5px; }
     <div class="good">拼音预编辑画在光标处，候选框跟着光标走；vim 里中英混排光标不错位；emoji 占两格</div>
   </div>
 
-  <h3>给参照物和反例</h3>
+  <h3>说清楚要什么、不要什么</h3>
   <div class="pair">
-    <div class="bad">做个像 Warp 的块</div>
-    <div class="good">基于 OSC 133 做命令块，块可以折叠、复制输出；不要 Warp 那种自己接管输入框，保留原生 shell 提示符</div>
+    <div class="bad">做个命令块</div>
+    <div class="good">基于 OSC 133 做命令块，块可以折叠、复制输出；不自己接管输入框，保留原生 shell 提示符</div>
   </div>
 
   <h3>报 bug 时给复现步骤和所在的层</h3>

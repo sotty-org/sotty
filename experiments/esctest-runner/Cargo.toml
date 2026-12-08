@@ -2,7 +2,7 @@
 name = "esctest-runner"
 version = "0.1.0"
 edition = "2024"
-license = "UNLICENSED"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # 独立项目，不在根 workspace 里（根 workspace 排除了 experiments/）。

@@ -82,8 +82,7 @@ pub enum Action {
 /// macOS 上移动光标、删除的习惯键，在终端里换成 shell（readline、zle）默认就认的控制字符。
 /// 按 xterm 编码的话 ⌘← 是 `CSI 1;9D`，zsh 不认，会把 ";9D" 当成字打出来。
 ///
-/// 键和字节取自 Ghostty 765ea37a `src/config/Config.zig` 的 macOS 默认绑定（"natural text
-/// editing"）。和 Ghostty 一样，开着 kitty 键盘协议时也发这些，不按协议编码。
+/// 开着 kitty 键盘协议时也发这些，不按协议编码；关掉 `macos_text_editing` 以后才按协议编码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEdit {
     /// ⌘←：^A。
@@ -1893,7 +1892,7 @@ mod tests {
         );
     }
 
-    /// macOS 的文字编辑键：5 个单修饰键的组合各发自己的字节（Ghostty 的默认值），其他平台没有。
+    /// macOS 的文字编辑键：5 个单修饰键的组合各发自己的字节，其他平台没有。
     /// 多一个修饰键的照旧是原来的命令，或者交给内核。
     #[test]
     fn text_editing_keys_on_mac() {

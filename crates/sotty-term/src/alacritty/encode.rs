@@ -248,7 +248,7 @@ pub(super) fn focus(mode: TermMode, focused: bool, out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// 与 alacritty 应用层的做法一致：bracketed paste 时去掉 ESC，防止文本里伪造结束标记；
+/// bracketed paste 时去掉 ESC，防止文本里伪造结束标记；
 /// 否则把换行统一成回车。
 pub(super) fn paste(mode: TermMode, text: &str, out: &mut Vec<u8>) {
     if mode.contains(TermMode::BRACKETED_PASTE) {

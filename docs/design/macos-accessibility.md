@@ -7,12 +7,10 @@
 
 | 资料 | 许可 | 读了什么 |
 |---|---|---|
-| Ghostty `765ea37a`，`macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift`（`experiments/.tools/ghostty`） | MIT | 终端 view 的 AX 实现：角色、可见文本缓存、选区通知的去抖 |
-| Ghostty 同一版本里 `accessibilityLabel` 的其他用法（split、divider、进度条） | MIT | 只看用法，没有移植代码 |
 | macOS SDK 头文件（Xcode 自带）：`NSAccessibilityProtocols.h`、`NSAccessibilityConstants.h`、`NSAccessibility.h`、Accessibility.framework 的 `AXCustomContent.h` | Apple SDK | 协议要求、通知、优先级、可用版本 |
 | Sotty 自己的：sotty.h 的文本查询、`sotty-appcore/src/view_text.rs`、sotty-app.md §3.6（winit 补丁实验）、sotty-e2 的 504aeaf0（TabStrip） | 本项目 | 现状 |
 
-没读的：iTerm2 的用户文档、Terminal.app 的行为（没有开 VoiceOver 实际听）、Apple 的网页文档和示例代码。下面凡是"Terminal.app 怎么做"的说法都没有，需要的地方标【待验证】。iTerm2 的代码按 AGENTS.md 不读。
+没读的：Apple 的网页文档和示例代码。
 
 ## 1. 终端区
 
@@ -26,7 +24,7 @@
 
 | 选项 | 做法 | 好处 | 代价 |
 |---|---|---|---|
-| A. `textArea`（推荐） | TerminalView 本身是元素，value 是可见文本，加插入点、按行和按范围的查询 | VoiceOver 按字、词、行读，回显光标移动；Ghostty 和 Sotty 的 winit 补丁实验都是它；TerminalView 本来就实现 NSTextInputClient，"可编辑的文本区"名副其实 | 要回答 range、line、frame 这一组查询，需要 §2 的新查询 |
+| A. `textArea`（推荐） | TerminalView 本身是元素，value 是可见文本，加插入点、按行和按范围的查询 | VoiceOver 按字、词、行读，回显光标移动；Sotty 的 winit 补丁实验用的就是它；TerminalView 本来就实现 NSTextInputClient，"可编辑的文本区"名副其实 | 要回答 range、line、frame 这一组查询，需要 §2 的新查询 |
 | B. `staticText`（NavigableStaticText） | 只读文本 | 协议要求少一些 | VoiceOver 不把它当可输入的区域；【推断】打字时的回显和插入点体验差 |
 | C. group，每行一个 staticText 子元素 | 每行一个 `NSAccessibilityElement` | 逐行导航天然 | 元素随滚动全换，cat 一下几百次 layoutChanged；行内导航仍要另做 |
 
@@ -35,13 +33,13 @@
 ### 1.3 可见文字和光标
 
 - `accessibilityValue`：可见文本（`visible_text`，行间 `\n`，行尾空白去掉）。
-- 缓存：Ghostty 缓存 500 ms。Sotty 改成按帧失效：画完一帧才作废，下次被问时再取。【推断】这样不用定时器，空闲时零开销，内容也不会比屏幕新或旧。
+- 缓存：按帧失效：画完一帧才作废，下次被问时再取。【推断】这样不用定时器，空闲时零开销，内容也不会比屏幕新或旧。
   - 线程：【事实】两条出帧的路都在主线程上。display link 加在 main run loop 上（`FrameLink.swift`：`link.add(to: .main, forMode: .common)`），回调里经 TWC 的帧闭包调 `sotty_window_frame`。`sotty_app_tick` 由 `TickDriver` 挂在 `CFRunLoopGetMain()` 上。AX 的查询 AppKit 也在主线程上问。所以作废标记不用加锁。
   - 放在哪：放在 TWC 的 `drawFrame` 闭包里（注释写着"两条路都经过它"），`sotty_window_frame` 返回以后作废。【事实】改尺寸时 Rust 在 `sotty_window_resize` 里就画好了这一帧，不经过 `drawFrame`（TWC `resize(size:scale:)` 的注释），所以 `resize` 返回以后也要作废。A1 里再查一遍有没有别的出帧点。另一个办法是让 Rust 在 `a11y_view` 里带上快照的写入次数（`source.1`），Swift 比较它，不在 Swift 里找出帧点。A1 先用前一种，漏了再换。
 - 插入点：`accessibilitySelectedTextRange` 没有选区时是 `(光标下标, 0)`，`accessibilityInsertionPointLineNumber` 是光标所在行。下标是 UTF-16（NSRange 的单位），由 Rust 算（§2）。
 - 行和范围：`accessibilityLine(for:)`、`accessibilityRange(forLine:)`、`accessibilityString(for:)`、`accessibilityFrame(for:)`、`accessibilityRange(for: point)`。frame 要知道宽字符和组合字符占几格，交给 Rust，不在 Swift 里按字符数估。
-- 只暴露视口，不暴露回滚。【事实】Ghostty 的 value 取的是 `GHOSTTY_POINT_SCREEN`（含回滚）。【推断】Sotty 回滚默认 50 MiB（没压的大小），每次被问都拼整份太贵；用户滚动视口就能读回滚。
-- 光标移动时发 `.selectedTextChanged`，去抖 100 ms（Ghostty 对选区变化这么做）。只在 VoiceOver 开着时发（`NSWorkspace.shared.isVoiceOverEnabled`，macOS 10.13 起，可以 KVO）。
+- 只暴露视口，不暴露回滚。【推断】Sotty 回滚默认 50 MiB（没压的大小），每次被问都拼整份太贵；用户滚动视口就能读回滚。
+- 光标移动时发 `.selectedTextChanged`，去抖 100 ms，连着移动时只发一次。只在 VoiceOver 开着时发（`NSWorkspace.shared.isVoiceOverEnabled`，macOS 10.13 起，可以 KVO）。
 
 ### 1.4 新输出的播报
 
@@ -75,7 +73,7 @@ VoiceOver 不会自己读 value 的变化。新输出要用 `NSAccessibility.pos
 
 - `accessibilitySelectedText`：`selection_text`（拿锁，大选区几毫秒），只在 VoiceOver 问的时候取，不缓存进每帧。
 - `accessibilitySelectedTextRange`：选区在可见文本里的范围，由 Rust 从快照算（§2）。选区一部分在视口外时截到视口里。
-- 选区变化发 `.selectedTextChanged`，和 Ghostty 一样去抖 100 ms，拖选时只读一次。
+- 选区变化发 `.selectedTextChanged`，去抖 100 ms，拖选时只读一次。
 - 第一版不支持 VoiceOver 设置选区（`setAccessibilitySelectedTextRange`）。
 
 ### 1.6 分屏

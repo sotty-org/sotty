@@ -66,7 +66,7 @@
 | | (A) 透明 + 铺满，tab 栏 32 pt（**推荐默认**） | (B) 再挂空 toolbar（`unifiedCompact`，40 pt） | (C) 手动挪按钮 |
 |---|---|---|---|
 | 按钮位置 | 系统默认（y 中心 16），正好在 32 pt 条的中线上 | 系统居中到 40 pt 条的中线 | 自己改 frame |
-| resize、全屏、key window 变化 | 不用管 | 不用管 | 【事实】AppKit 会重新布局，把按钮放回原位，要监听通知后再挪一次（sotty-aa 笔记；Tauri 插件就是这么做的） |
+| resize、全屏、key window 变化 | 不用管 | 不用管 | 【事实】AppKit 会重新布局，把按钮放回原位，要监听通知后再挪一次（sotty-aa 笔记） |
 | tab 栏高度 | 32 pt（现在是 34，要减 2） | 40 pt | 随意 |
 | 风险 | 32 pt 偏矮：tab 胶囊上下各留 4 pt 后只剩 24 pt | 【推断】macOS 26 起 toolbar 可能有 glass 背景或分隔线，空 toolbar 会不会画出东西要人眼看；全屏时 toolbar 会进顶部的 reveal 区 | 代码最多，跟随系统版本修 bug 的负担最大 |
 
@@ -98,14 +98,14 @@
   
   对应的 API 拆成 `titlebar_mouse_down` 和 `titlebar_mouse_dragged`，按下和拖动的状态由 app 记在 `chrome` 的拖动状态里。代价是拖动的头 3 pt 窗口不跟手。哪个方案生效，以 §7 手动验证第 3 项的结果为准，结果写回本节。
 - **双击动作的系统设置**：
-  - 【事实】键是全局域的 `AppleActionOnDoubleClick`。El Capitan 起取值有 `Maximize`（缩放）、`Minimize`、`None`。Chromium（BSD）的做法是：`Minimize`、`Maximize` 各自映射，其他值一律当作不动作（[appkit_utils.mm](https://chromium.googlesource.com/chromium/src/+/7a66b24/ui/base/cocoa/appkit_utils.mm)）。
-  - 【事实】macOS 15 起系统设置里多了 **Fill**（选项有填充、缩放、最小化、无操作）。Zed 的提交说明里写着 Apple 没有公开 Fill 的 API（[commit](https://git.secluded.site/zed/commit/0ee900e8fbdb9643552e0504cb6c3e9daa2df5bf)）。Zed 是 GPL，只看了提交说明，没看代码。
+  - 【事实】键是全局域的 `AppleActionOnDoubleClick`。El Capitan 起取值有 `Maximize`（缩放）、`Minimize`、`None`。
+  - 【事实】macOS 15 起系统设置里多了 **Fill**（选项有填充、缩放、最小化、无操作）。Apple 没有公开 Fill 的 API。
   - 【实测】本机没有设置这个键（`defaults read -g AppleActionOnDoubleClick` 报 not found），旧键 `AppleMiniaturizeOnDoubleClick` 是 0。orchestrator 也读了一遍，结果相同。
   - **Fill 待查**：它存成什么字符串，以及键不存在时系统默认是 Zoom 还是 Fill，都还不知道。第一版不追。
   - 处理规则（orchestrator 2026-10-20 定）：
     - `Minimize` → `miniaturize:`；
     - `None`、`Do Nothing` → 不动作；旧键 `AppleMiniaturizeOnDoubleClick` 为真、新键不存在 → `miniaturize:`；
-    - **键不存在，或值认不出来 → `zoom:`**（和 winit 的 `set_maximized` 一样）。和 Chromium 有一处不同：Chromium 把认不出来的值当作不动作。这里按 zoom 处理，因为 Fill 很可能就是"认不出来的值"，zoom 比不动作更接近 Fill 的效果。
+    - **键不存在，或值认不出来 → `zoom:`**（和 winit 的 `set_maximized` 一样）。认不出来的值也可以当作不动作；这里按 zoom 处理，因为 Fill 很可能就是"认不出来的值"，zoom 比不动作更接近 Fill 的效果。
     - 查到 Fill 的取值后再加一条。【推断】那时可以调用系统插进 Window 菜单的 "Fill" 菜单项的 action，不依赖私有 selector。
   - `DoubleClickAction` 先只有 `Zoom`、`Minimize`、`None` 三个值。
   - 解析写成纯函数 `parse_double_click_action(Option<&str>, legacy_minimize: bool)`，可以做单元测试。
@@ -114,7 +114,7 @@
 ### 2.5 全屏
 
 - 【事实】winit 的原生全屏走 `toggleFullScreen:`，进出全屏时会发 `Resized`。
-- 【推断】原生全屏时红绿灯和标题栏都隐藏，鼠标移到屏幕顶部时，系统从上面滑出菜单栏和标题栏，盖在内容上。Warp #5800 就是全屏时菜单栏盖住了 tab。
+- 【推断】原生全屏时红绿灯和标题栏都隐藏，鼠标移到屏幕顶部时，系统从上面滑出菜单栏和标题栏，盖在内容上，可能盖住 tab。
 - 【推断】用户在系统设置里开了"全屏时始终显示菜单栏"时，标题栏可能一直压在内容上，不是只在鼠标移上去时才滑出来。
 - 处理方式：
   - `titlebar_metrics` 全屏时也照常读 `contentLayoutRect`，不直接返回 0：标题栏没压在内容上时，读出来就是 0；一直压着时，tab 栏照样让出这一段高度；
@@ -172,7 +172,7 @@
 | 左 | 只有侧栏的头部（宽 = 侧栏宽），放红绿灯和 "+"；网格上方没有标题条 | 左侧，从头部往下排 tab | 侧栏头部左端 | 从窗口顶边开始，侧栏右侧 |
 | 右 | 标题条，从窗口左边到侧栏，不显示标题、和终端同色 | 右侧，顶部是放 "+" 的头部 | 标题条左端 | 标题条以下、侧栏左侧 |
 
-- 第一版左侧布局也在网格上方留了一条标题条，显示当前 pane 的标题，好让三种布局的网格顶边一致。2026-10-21 用户看了实际效果，觉得左侧的标题条没有必要（只显示一个 "~"），改成现在这样：红绿灯在侧栏头部，网格从窗口顶边开始（Arc 这类产品的做法），多出一行左右。代价是网格顶边随 tab 位置变化，在左侧和其他位置之间切换时行数会跳。原来留的 `title_strip: bool` 开关一起删掉。
+- 第一版左侧布局也在网格上方留了一条标题条，显示当前 pane 的标题，好让三种布局的网格顶边一致。2026-10-21 用户看了实际效果，觉得左侧的标题条没有必要（只显示一个 "~"），改成现在这样：红绿灯在侧栏头部，网格从窗口顶边开始，多出一行左右。代价是网格顶边随 tab 位置变化，在左侧和其他位置之间切换时行数会跳。原来留的 `title_strip: bool` 开关一起删掉。
 - 右侧布局还留着标题条：红绿灯在窗口左上角，不留就压在网格上。用户也觉得右侧不需要标题，比较了几种避开红绿灯的做法（`docs/research/right-sidebar-titlebar.md`），2026-10-21 用户选了 A2：这一条照旧留着、照旧是拖动区，行数不变，但不显示标题，`tabbar::build` 不给它画底色和分隔线，露出来的是帧的清屏色，也就是终端的默认背景色（和网格四周的留白同一种颜色，换主题、OSC 11 改背景、反显时一起变）。看上去就是终端的上边距，红绿灯浮在终端背景上。
 - 侧栏默认宽 228 pt（2026-11-13 起，原来是 220），限制在 160–400 pt 之间；可以拖分隔条改宽度、折叠（§4.2）。
 - 窗口窄的时候先缩侧栏（sotty-f1 2026-10-20）：网格至少留 20 列加两边留白（`ChromeInput::min_grid_width`，app 按当前格子宽度算，换字体后跟着变）。侧栏加网格放不下时，侧栏从配置的宽度往下缩，最多缩到 96 pt（`SQUEEZED_SIDEBAR`，还放得下几个字和右边那一格（状态图标和关闭按钮共用）），再窄才挤网格。
@@ -270,7 +270,7 @@
   - 拖到一半配置热重载把 tab 换到上方：和失焦一样按取消处理（`Session::sidebar_went_away`）。
   - 拖到一半失焦（手势被取消）：按没收起处理，停在最小宽度。状态文件里的宽度一直是真实的宽度，待收起时画出来的位置不写进去。
   - 拖动时网格列数跟着变。发给程序的 resize 合并发送：每次移动只重排、记下新网格（`GridState`），画下一帧之前统一 resize 一次（`apply_pending_grid`），和拖窗口大小一样。【限制】reflow（`docs/design/sotty-vt-reflow.md`）还没做，改列数时超出的部分直接截断。
-- **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，在 View 菜单里紧跟全屏那一项。菜单标题随状态变：展开时是 "Hide Sidebar"，收起时是 "Show Sidebar"（像 Finder；全屏那一项同样是 "Enter Full Screen" / "Exit Full Screen"，§10.2）。和开关按钮一样只翻转折叠、宽度不动。tab 在上方时菜单项变灰（`When::TabsOnSide`），⌃⌘S 照样被吃掉，不交给终端（sotty-f6 2026-10-21 定：和其他命令一致，变灰的菜单项本来也会吃掉 key equivalent，§10.3）。
+- **⌃⌘S 和 View 菜单**：命令 `toggle_sidebar`，在 View 菜单里紧跟全屏那一项。菜单标题随状态变：展开时是 "Hide Sidebar"，收起时是 "Show Sidebar"（全屏那一项同样是 "Enter Full Screen" / "Exit Full Screen"，§10.2）。和开关按钮一样只翻转折叠、宽度不动。tab 在上方时菜单项变灰（`When::TabsOnSide`），⌃⌘S 照样被吃掉，不交给终端（sotty-f6 2026-10-21 定：和其他命令一致，变灰的菜单项本来也会吃掉 key equivalent，§10.3）。
 - **接线**（第 2 批，`session.rs`）：
   - 折叠状态并进 `ChromeInput::sidebar_collapsed`，只剩一个 `chrome::layout`；开关和分隔条并进 `tabbar::Hit`（`SidebarToggle`、`Grip`），分隔条拖动中的高亮并进 `TabBarModel::resizing_sidebar`，开关的 tooltip 并进 `tooltip_at`。
   - 光标：指针在分隔条上、或者正在拖时是左右箭头（`CursorShape::ColResize`，sotty-f6 让一起加上 `RowResize` 给以后分屏的横线用），离开后回到链接的手形或默认箭头。
@@ -780,10 +780,10 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 | `[window] tab_position` | `"top"` / `"left"` / `"right"` | `"top"` | 换成默认值 |
 | `[window] sidebar_width` | 数字，160–400（pt） | 228 | 超出范围时夹到范围内，并报问题 |
 | `[font] cell_height` | 浮点倍数，0.8–2.0，乘在字体的自然行高上 | 1.0 | 换成默认值 |
-| `[font] thicken` | 布尔，笔画加粗（CoreText 的 font smoothing，同 Ghostty 的 `font-thicken`）；设置窗口里没有开关 | false | 换成默认值 |
+| `[font] thicken` | 布尔，笔画加粗（CoreText 的 font smoothing）；设置窗口里没有开关 | false | 换成默认值 |
 
 - **光标形状谁说了算**（sotty-f6 2026-10-22 定，以后可以改）：程序发了 `\e[1 q` 或 `\e[2 q`（方块）以后，这个 pane 就以程序为准，`[cursor] style` 改了也不跟着变，直到程序发 `\e[0 q`、DECSTR 或 RIS。这和 xterm 一致：1 和 2 是程序明确要的方块，不当成复位。【事实】xterm-256color 的 terminfo 里 `Se=\E[2 q`，按 Se 复位光标的程序退出时会把 pane 留在"程序设过方块"的状态；本机没有 nvim、tmux，它们退出时发什么【待验证】。用户在 vimrc 或 zsh 里用 `\e[2 q` 恢复方块也会这样，建议改成 `\e[0 q`。用 Sotty 自己的 terminfo（Se 写成 `\E[0 q`）要解决 ssh 到远程时没有这份 terminfo 的问题，记进 backlog。
-- `cell_height` 用倍数，和 WezTerm 的 `line_height` 一样。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 sotty-31 实现，单位已告知他。
+- `cell_height` 用倍数。导入 Otty 的 `adjust-cell-height = "15%"` 时换成 1.15；Ghostty 的整数（px）写法没法无损换算，列进"未映射"。度量由 sotty-31 实现，单位已告知他。
 - 字符串值都照 `MAX_NAME_CHARS` 限长（a63d413）。
 - 玻璃侧栏 2026-10-25 删了：`[window] sidebar_glass` 按未知键处理（problems 里有一条 `unknown key`，config.rs 的 `the_removed_sidebar_glass_is_an_unknown_key` 钉着），设置窗口不另外提示。没有发布过，所以不迁移。
 - **类型错误只影响所在的那一节**。现在 `RawConfig` 整体反序列化，任何一处类型错都会让整份配置回到默认值。键多了以后，`tab_position = 1` 这样的错就会把字体也重置掉。所以改成按节反序列化：哪一节类型错，就只有那一节用默认值，其他节照常生效，并报一条问题。这一处改动在 sotty-aa 的 `config.rs` 上，动手前先告诉他。
@@ -793,7 +793,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
 
 - **文件监视用 `notify` 8.2**，不在 sotty-platform 里自己封装 FSEvents：
   - 【事实】notify 8.2.0 的许可是 CC0-1.0，在 `deny.toml` 的白名单里。它在 macOS 上默认的后端依赖 fsevent-sys 4.1.0（MIT），notify-types 2.1.0（Cargo.lock 里的版本）是 MIT OR Apache-2.0。完整的依赖树在接入时用 `cargo deny check licenses` 查。
-  - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码。WezTerm 也用它（theming §8）。
+  - 理由：以后上 Windows、Linux 时，notify 已经有 ReadDirectoryChangesW 和 inotify 的后端，我们不用自己写三套 unsafe 代码（theming §8）。
   - **建 watcher 时主线程要等一下**（2026-10-24 查 Swift 测试里的 QoS 警告时发现）：
     - 【实测】Xcode 的 Thread Performance Checker 报 "Thread running at User-interactive quality-of-service class waiting on a lower QoS thread running at Default quality-of-service class"。回溯是 `Session::start` → `Session::watch_config` → `reload::watch` → notify 的 `FsEventWatcher::watch` → `run` → mpsc `recv`。测试输出里只有一行的 "[Internal] Thread running at User-interactive…" 是同一条；它落在哪个测试里，取决于 test host 启动 Runtime 时正在跑哪个测试，跟那个测试本身无关。
     - 【读源码】notify 8.2.0 的 `src/fsevent.rs`：每次 `watch` 都先停掉旧的 FSEvents 线程（join），再新起一个 "notify-rs fsevents loop" 线程（Default QoS），然后阻塞在 `rl_rx.recv()`，一直等到那个线程做完 `FSEventStreamScheduleWithRunLoop` 和 `FSEventStreamStart`。`reload::watch` 每个目录调一次 `watch`。
@@ -828,7 +828,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
   - 比较的是"主题解析的结果"而不是配置里的名字，这样只改了主题文件内容时也能生效。
 - **字号和 Cmd+=/-/0 的关系**：Cmd+=/- 改的是运行时的字号，不写回配置文件。重载时，配置里的 `font.size` 没变就保留用户临时调过的字号；变了就以新配置为准。Reset Font Size（Cmd+0）回到配置里的值。按住 Cmd+= 自动重复时，命令只记下要的字号，每轮事件结束时（`about_to_wait`）才交给渲染器，所以一轮里的几次合成一次重建字体、reflow 和 SIGWINCH。
 - **出错时**：
-  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（WezTerm、Alacritty 的做法，theming §8）。启动时没有旧配置，才用默认值。`config::reload` 返回 `Reloaded::{Loaded, Empty, Unusable}`；
+  - 重载时文件有语法错、或者读不出来：**整份保留旧配置**，不退回默认值（theming §8）。启动时没有旧配置，才用默认值。`config::reload` 返回 `Reloaded::{Loaded, Empty, Unusable}`；
   - 文件是 0 字节：当作不可用，保留旧配置。有些编辑器保存时先截断再写，重载正好读在中间就是空文件。自动重载时不提示，等写完的那个事件再读；手动重载时提示 "the file is empty"。真想回到默认值就删掉文件；
   - 单项有问题：照常应用其余部分，报问题。写了但不能用的项，启动时换成默认值，**重载时保留正在用的值**，问题的结尾分别是 "using the default" 和 "keeping the previous value"。没写的项一律用默认值，删掉一个键就是要默认值；
   - 提示的正文分两段：先是问题（整份没用上时后面跟一句 "Sotty kept the previous settings."），再是读进来了但还不能马上生效的项（比如 "apply after Sotty restarts"），两段之间空一行，结语不跟在后者后面；
@@ -836,7 +836,7 @@ theme = "/Users/me/themes/mine.toml"                    # 绝对路径
     - 只比配置和主题的问题，并且去掉结尾"这一项怎么处理"的说明。同一个问题启动时以 "using the default" 结尾，重载时以 "keeping the previous value" 结尾，按整句比的话，启动后第一次保存会把它再弹一次（复查员用探针测试证实过）；
     - 字体缺失的问题不参与比较。它只在字体设置变了时才出现，出现了就提示；
     - 系统切换明暗时只换掉主题那部分问题（`theme_problems`、`reload::replace_theme_problems`），配置本身的问题保留，下次重载照样能对上。顶部的浮层和 "Open config file" 按钮（theming §10.1）以后再做。
-- **菜单**：在应用菜单里加 "Reload Configuration"（⌘⇧,，和 Ghostty 一样）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
+- **菜单**：在应用菜单里加 "Reload Configuration"（⌘⇧,）。【实测】（进程内合成 NSEvent）key equivalent 要写成 Shift 之后的字符 `<` 加 Cmd+Shift；写 `,` 加 Shift 匹配不上，和 Cmd+Shift+[ 要写 `{` 是同一回事。真实键盘上的表现放进手动验证。它是命令表的一条：`id = "reload_configuration"`，`When::Always`，自动重复时不执行。手动重载不等去抖，马上执行，并且问题列表和上次一样时也要提示一次，让用户知道重载已经做了。
 - 只看关心的文件：目录里别的文件（Sotty 自己写的会话记录、编辑器的交换文件）变了不触发。【限制】启动时配置目录还不存在、之后才建的，盯不到，要用菜单重载一次或者重启。
 - 配置文件里的所有项改了都马上生效，没有"重启后生效"或"not used yet"的提示了。
 - 【待验证】Sotty 自己会不会触发重载：Sotty 从不写配置文件，只有 `sotty import --write` 会写，那时触发一次重载正好。
@@ -994,7 +994,7 @@ sotty-f1 定的顺序，命令表扩展插在 2 之前：
 - **执行**：`App::perform(action)` 一个 match 处理全部命令，菜单和键盘两条路径都汇到这里。
 - **Clear to Start**：`App::clear_to_start` 对活动 pane 调 `Pane::clear_to_start`，后者调 sotty-core 的 `clear_to_start`。
   - 返回 ClearedAtPrompt 时往 PTY 写一个 FF（0x0C），让 shell 重画提示符；Cleared 不写；不是 Ignored 就请求重画。
-  - alt 屏上内核返回 Ignored。Ghostty 这时把按键交还给程序，**Sotty 在 macOS 上不交还**：Cmd 快捷键走菜单的 key equivalent，按键已经被菜单吃掉，不经过 `handle_key`，和 ⌘C、⌘V 一样不发给程序。所以 macOS 上 alt 屏按 ⌘K 什么也不做。
+  - alt 屏上内核返回 Ignored。**Sotty 在 macOS 上不把按键交还给程序**：Cmd 快捷键走菜单的 key equivalent，按键已经被菜单吃掉，不经过 `handle_key`，和 ⌘C、⌘V 一样不发给程序。所以 macOS 上 alt 屏按 ⌘K 什么也不做。
   - 其他平台的 Ctrl+Shift+K 走 `handle_key`，返回 Ignored 时按普通按键交给内核编码（`clear_consumes_key`）。
   - 从菜单点击触发、返回 Ignored 时，一律什么也不做。
 - **还没有的**：命令面板、Find。
@@ -1015,7 +1015,7 @@ pub struct Command {
     pub other: &'static [Chord],
     /// 什么时候可用。决定菜单项是否变灰、命令面板里是否列出、快捷键是否消费按键（§10.3）
     pub when: When,
-    /// 不可用时按键怎么处理：true 表示放给终端，就像没绑定过（Ghostty 的 `performable`），
+    /// 不可用时按键怎么处理：true 表示放给终端，就像没绑定过，
     /// 这样的命令不能装 key equivalent（§10.3 实测）；false 表示吃掉按键。第一版全是 false
     pub pass_through_when_unavailable: bool,
     pub repeat: bool,                        // 取代 runs_on 里的 match
@@ -1067,18 +1067,18 @@ pub enum Place {
 | 不带 Cmd 的快捷键（Shift+PageUp） | 不装 key equivalent，在第 3 步由 `handle_key` 匹配 | 装了会吃掉不带修饰的 PageUp（现有测试） |
 | **正在组字**，按带 Cmd 的快捷键 | 【推断】菜单仍然先拿到，命令照常执行。会改变当前 pane 的命令（切 tab、关 tab、Paste）先调现有的 `cancel_composition`，丢掉组字再执行 | 第 1 步排在输入法之前。Paste 时组字残留在光标处、粘贴的内容插到它前面，这种情况要避免 |
 | **正在组字**，按不带 Cmd 的快捷键 | 交给输入法（第 2 步），不执行命令 | 输入法常用 PageUp/PageDown 给候选翻页，应该让它拿到 |
-| **程序开了 kitty 键盘协议** | 命令表优先，命中的键不交给程序；没命中的才按 kitty 协议编码 | 用户必须随时能关 tab、切 tab。【推断】Ghostty 和 kitty 也是终端快捷键优先，没有专门查证 |
-| 命令**不可用**（第一版的全部命令） | 菜单项变灰，按键被菜单吃掉，什么也不做 | 【实测】见下文。和 Terminal.app、iTerm2 的习惯一致：Cmd+C 永远是复制，不交给程序 |
-| 命令不可用，并且 `pass_through_when_unavailable = true`（以后才有） | 这条命令**不装 key equivalent**，按键走第 2、3 步，由 `handle_key` 判断：可用就执行，不可用就交给内核 | Ghostty 的 `performable`（`Config.zig` 的 keybind 文档，MIT） |
+| **程序开了 kitty 键盘协议** | 命令表优先，命中的键不交给程序；没命中的才按 kitty 协议编码 | 用户必须随时能关 tab、切 tab |
+| 命令**不可用**（第一版的全部命令） | 菜单项变灰，按键被菜单吃掉，什么也不做 | 【实测】见下文。Cmd+C 永远是复制，不交给程序 |
+| 命令不可用，并且 `pass_through_when_unavailable = true`（以后才有） | 这条命令**不装 key equivalent**，按键走第 2、3 步，由 `handle_key` 判断：可用就执行，不可用就交给内核 | 装了 key equivalent，按键就会被菜单吃掉（见下文【实测】） |
 | 自动重复 | 按 `repeat` 字段，菜单和键盘两条路径都用它 | 现有 `runs_on` 的规则 |
 
 - 【实测】（2026-10-20，macOS 27.0.1，进程内实验：合成 NSEvent 直接交给自己的 NSMenu，不碰系统事件，不开窗口）**变灰的菜单项照样吃掉 key equivalent**。无论是 `validateMenuItem:` 返回 NO（autoenablesItems 打开），还是手动 `setEnabled(false)`，`performKeyEquivalent:` 都返回 YES，action 不执行，按键也不会再到 keyDown。所以"菜单项变灰后放行给终端"这条路走不通。
-- 这和 Ghostty 的做法吻合：它让 `performable` 的快捷键**不出现在菜单上**，原因写的是 "menu shortcuts force the action to be performed regardless of the state of the terminal"，并在自己视图的 `performKeyEquivalent:` 里先判断能不能执行（`SurfaceView_AppKit.swift`）。
+- 所以不可用时要放给终端的快捷键**不能出现在菜单上**：菜单快捷键不管终端处于什么状态都会执行动作。能不能执行，要在视图的 `performKeyEquivalent:` 里先判断。
 - 结论：
   - **第一版**：所有带 Cmd 的命令都装 key equivalent，不可用时变灰、吃掉按键。菜单上的快捷键标注完整。`pass_through_when_unavailable` 字段先留着，默认 false。
-  - **以后**某条命令要"不可用时放给终端"（比如程序用 kitty 协议绑定了 Cmd+C）：这条命令不装 key equivalent，由 `handle_key` 在第 3 步判断。代价是菜单上看不到它的快捷键标注。到时候再决定要不要像 Ghostty 那样在 `SottyWinitView` 里加 `performKeyEquivalent:`。
+  - **以后**某条命令要"不可用时放给终端"（比如程序用 kitty 协议绑定了 Cmd+C）：这条命令不装 key equivalent，由 `handle_key` 在第 3 步判断。代价是菜单上看不到它的快捷键标注。到时候再决定要不要在 `SottyWinitView` 里加 `performKeyEquivalent:`，先判断能不能执行。
   - 【推断】走第 3 步的 Cmd 组合键，`interpretKeyEvents` 可能把它映射成 `doCommandBySelector:`（比如 Cmd+. → `cancel:`），winit 这时仍然会转发 `KeyboardInput`（`forward_key_to_app`）。真要做时先实测。
-- 键盘布局：【推断】非美式布局下，`Cmd+Shift+[` 这类依赖符号键的组合可能对不上，Warp #341 就是这类问题。现有表已经把 `{`、`}` 列成别名，接入配置时再整体看一遍。
+- 键盘布局：【推断】非美式布局下，`Cmd+Shift+[` 这类依赖符号键的组合可能对不上。现有表已经把 `{`、`}` 列成别名，接入配置时再整体看一遍。
 
 ### 10.4 用户改快捷键（只定位置）
 
@@ -1104,7 +1104,7 @@ pub enum Place {
 
 - **tab 菜单**：在 tab 或它的 × 上右键（或 Ctrl+点击）弹出，不切换到被点的 tab。
   - New Tab、Duplicate Tab：都在被点的 tab 右边开新 tab，工作目录从被点的 tab 取（不是活动 tab），规则见下面"新 tab 的目录"。【事实】两项现在做的事完全一样；以后 Duplicate 要不要多带点东西（比如自定义标题），待定；
-  - Rename Tab：在 tab 标题上就地改名（见下面"就地改名"），预填现在显示的标题。不带省略号：省略号表示接下来会弹出窗口、让用户补充信息，就地编辑不弹任何东西，和 Finder 的 Rename 一样（sotty-f6 2026-10-22 定）。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
+  - Rename Tab：在 tab 标题上就地改名（见下面"就地改名"），预填现在显示的标题。不带省略号：省略号表示接下来会弹出窗口、让用户补充信息，就地编辑不弹任何东西（sotty-f6 2026-10-22 定）。留空确认就恢复程序设的标题；起了名字以后，程序再用 OSC 0/2 改标题也不覆盖。原样确认程序设的标题不算起名字。双击 tab 也是重命名；
   - 分隔线；
   - Close Tab；
   - Close Other Tabs：只有一个 tab 时变灰；
@@ -1127,7 +1127,7 @@ pub enum Place {
 - **和 run loop 的关系**：弹菜单会转一个嵌套的 run loop，所以 `sotty_platform::pop_up_menu` 把弹出推到这一轮事件处理之后（`performSelector:withObject:afterDelay:0`），菜单项选中时只发一个 `UserEvent::ContextCommand` 给自己，不在菜单回调里改状态，也不持有内核锁（§6 的规则）。弹菜单之前结束正在进行的鼠标手势（选区拖动、tab 拖动、按住 ×），因为菜单接管了鼠标，它们收不到松开。
 - **就地改名**（sotty-f6 定，2026-10-21，替换原来的 Rename sheet）：
   - 做法：Session 发 `WindowEffect::BeginInlineEdit`（编号、标题的矩形、字号和粗细、预填文字），sotty-app 用 `sotty_platform::inline_text_field` 在 winit 的 view 上叠一个原生 NSTextField，输入法、选区、复制粘贴都是系统的。改名期间 tab 栏不画这个 tab 的标题（`TabBarModel::renaming`），其余照常画。
-  - 结束和 Finder 一样：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
+  - 结束：Return、Tab 提交，Esc 取消，点了别处（输入框失去焦点）提交。AppKit 不会结束编辑的情况由 Session 发 `EndInlineEdit { keep: true }` 提交：执行任何命令、在窗口里按下鼠标、窗口失焦、切 tab、标题的矩形变了（resize、侧栏、tab 增减）。tab 被关掉时发 `keep: false`，输入框移走、不回报。
   - 结果经主线程队列回来（`MainMsg::InlineEditEnded`），按编号认领；认领不到的（已经丢掉的那次）不算。正在改一个时开始另一个，先提交前一个；Session 用列表记，前一个的结果晚到也认得。
   - 标题只露出一部分（侧栏或横排滚走了一截）时，先把 tab 滚到完整露出来再开始，和切换 tab 时露出活动 tab 是同一个算法（`tabbar::reveal`，sotty-f6 2026-10-22 定）。侧栏收起、或者矮得放不下一行时不开始。侧栏还在滑（§4.3）、或者拖分隔条到了待收起时也不开始：tab 这时画在半路，输入框只能按最终的位置摆，下一帧又会因为标题挪了位置被提交（合并侧栏动画时发现，`renaming_waits_for_the_sidebar_to_stop_sliding`）。主菜单里没有 Rename Tab 命令，只有双击和右键菜单，这两处 tab 都至少露出一部分，所以不用"先展开侧栏"。
   - 【限制】右键改名一个只露出一部分的后台 tab 时要先滚动：输入框立刻出现在滚动后的位置，tab 栏要等下一帧才画成滚动后的样子，所以输入框可能比标题早一帧到位（ac9 复查时读代码推断，未实测）。要对齐得等新布局画完那一帧再发 `BeginInlineEdit`，那样就多一种"登记了还没发出去"的状态，提交、关 tab、GPU 丢失、窗口被遮挡几条路都要各自处理，否则记录挂着、标题一直不画。只差一帧，先不做。双击总在看得见的标题上，不经过这里。
@@ -1152,15 +1152,15 @@ pub enum Place {
   | `move_word_backward` | ⌥← | `ESC b` |
   | `move_word_forward` | ⌥→ | `ESC f` |
 
-  键和字节取自 Ghostty 765ea37a `src/config/Config.zig` 的 macOS 默认绑定（"natural text editing"）。动作是 `Action::TextEdit(TextEdit)`，字节固定，用户不能自定义。
-- 不经过内核的键盘编码，直接写进 PTY。所以程序开着 kitty 键盘协议时也发这些，和 Ghostty 一样。
+  这组绑定（"natural text editing"）让 macOS 文本框里移动光标、删除的快捷键在 shell 里也能用。动作是 `Action::TextEdit(TextEdit)`，字节固定，用户不能自定义。
+- 不经过内核的键盘编码，直接写进 PTY。所以程序开着 kitty 键盘协议时也发这些。
 - 只绑单个修饰键。⌘⌥←（Select Pane on the Left）、⌘⌃←（挪分隔线）不受影响。⇧⌘←、⌥⌫ 这些没绑的照旧交给内核编码。
 - `[keyboard] macos_text_editing = false` 整组关掉。关掉以后这 5 个键不算快捷键，按 xterm 编码，开着 kitty 协议时按协议编码。通用的改键（§10.4）以后单独做。
 - 输入法在组字时，按下不交给 Session（sotty-ffi 的 `keys::reaches_session`），这些键留给输入法，不发字节。
   - 例外：输入法用这个键先提交了预编辑（韩文输入法按方向键就是这样），Swift 的 `replaysAfterCommit`（TextInput.swift）会把 →、↑、↓ 和带修饰键的 ← 重放一次。重放时已经不在组字，所以组字中按 ⌥← ⌥→ ⌘← ⌘→ 是先提交、再发 ESC b、ESC f、^A、^E。这样合理，不改（2026-10-26 sotty-10 定）。⌘⌫ 不在重放的范围里，提交以后不发 ^U。
 - 子进程已经退出的 pane 不发，也不关 pane，和别的带修饰键的按键一样。
 - 【事实】Swift 的 `doCommand(by:)` 是空的，`interpretKeyEvents` 不会截走 ⌘⌫（`deleteToBeginningOfLine:`）这类键，它们照常交给 `sotty_window_key`。这 5 个键都没有菜单项，菜单不会先拿走。
-- 已知行为，和 Ghostty 一样：
+- 已知行为：
   - vim、tmux 这类全屏程序里也发这些字节。⌘← 在 vim 的普通模式里是 ^A，会把光标处的数字加一；tmux 的前缀设成 ^A 时，⌘← 会触发前缀。
   - ⌘⌫ 发的 ^U 在 zsh 里删整行（emacs 键位的 `kill-whole-line`），在 bash 里只删光标左边（`unix-line-discard`）。【事实】本机 zsh 5.9 的 `bindkey "^U"`、bash 3.2.57 的 `bind -p` 是这样。
   - 想要原来的编码，就把开关关掉。
@@ -1176,7 +1176,7 @@ pub enum Place {
      - ⌘⌫ 删掉光标前面的整段；
      - 命令行里不出现 ";9D" 这类字。
   2. 运行 `vim -u NONE -N`，进插入模式输入几个词：
-     - ⌥← ⌥→ 移动、⌘← ⌘→ 不插入乱字符。【推断】vim 插入模式把 ^A 当"插入上次输入的文字"、^E 当"插入下一行同列的字符"、^U 删掉本行已输入的部分、ESC b 是退出插入再往回跳一个词，这些是 vim 自己的行为，和 Ghostty 一致；
+     - ⌥← ⌥→ 移动、⌘← ⌘→ 不插入乱字符。【推断】vim 插入模式把 ^A 当"插入上次输入的文字"、^E 当"插入下一行同列的字符"、^U 删掉本行已输入的部分、ESC b 是退出插入再往回跳一个词，这些是 vim 自己的行为；
      - 只确认不出现 ";9D" 之类的字，结果记下来交给 orchestrator。
   3. 用拼音输入法打字，候选窗开着时按 ⌥←：候选窗照常处理，命令行里不多出字符。
   4. 分屏后按 ⌘⌥←：焦点切到左边的 pane，命令行里不多出字符。
@@ -1188,7 +1188,7 @@ pub enum Place {
 `scripts/package-macos.sh [输出目录]` 生成 `target/release/bundle/Sotty.app`。只打本机架构，只做 ad-hoc 签名，不公证。
 
 - 内容：
-  - `Contents/MacOS/Sotty`（`CFBundleExecutable`）和 `Contents/MacOS/sotty-cli`，打包时从 cargo 的 `sotty-app`、`sotty` 改名，cargo 的 bin 名不动。命名用 Otty 的 `-cli` 做法（用户选的）。v1 不做 hook 安装器，也不做 "Install command line tool"（往 `/usr/local/bin` 放链接）：app 启动时建 `$TMPDIR/sotty-<pid>/bin/sotty` 指向 `sotty-cli`，把目录放进 pane 的 `SOTTY_BIN_DIR`，退出时删掉（sotty-aa）；zsh 集成在第一个提示符时把它加到 PATH 最前面（shell-integration.md §4）。`Sotty` 和 `sotty-cli` 在大小写不敏感的文件系统上也不撞；
+  - `Contents/MacOS/Sotty`（`CFBundleExecutable`）和 `Contents/MacOS/sotty-cli`，打包时从 cargo 的 `sotty-app`、`sotty` 改名，cargo 的 bin 名不动。命令行程序带 `-cli` 后缀（用户选的）。v1 不做 hook 安装器，也不做 "Install command line tool"（往 `/usr/local/bin` 放链接）：app 启动时建 `$TMPDIR/sotty-<pid>/bin/sotty` 指向 `sotty-cli`，把目录放进 pane 的 `SOTTY_BIN_DIR`，退出时删掉（sotty-aa）；zsh 集成在第一个提示符时把它加到 PATH 最前面（shell-integration.md §4）。`Sotty` 和 `sotty-cli` 在大小写不敏感的文件系统上也不撞；
   - `Contents/Info.plist`：脚本里生成，版本号取 sotty-app 的 Cargo 版本，`plutil -lint` 检查；
   - `Contents/Resources/Sotty.icns`：浅色连续圆角方块上一个深色圆，圆里一个白色的 `>_`（2026-11-12 用户选定，替换原来的像素 K）。打包时直接拷 `assets/icon/Sotty.icns`。`assets/icon/` 里提交了各尺寸的 PNG 和 icns，由 `cargo run -p sotty-render --example make_icon -- assets/icon` 生成（tiny-skia 每个尺寸单独画，icns 用 `iconutil` 合成），改了它要重新生成并一起提交；
   - `Contents/Resources/THIRD_PARTY_LICENSES.html`：`scripts/third-party-licenses.sh` 生成，包括 cargo-about 收集的依赖和登记过的 vendor、移植代码。
@@ -1242,7 +1242,7 @@ pub enum Place {
 - **zkbd 的键盘定义找不到**：`/etc/zshrc` 在注入期间到 Sotty 的目录里找 zkbd 文件。用 zkbd 的用户可以关掉集成（`[shell] integration = false`）。
 - **oh-my-zsh 或 `DISABLE_AUTO_TITLE=true`**：标题由 oh-my-zsh 或用户自己设，Sotty 不设；目录和提示符标记照常。
 - **powerlevel10k**：Sotty 打开 p10k 自己的提示符标记（`docs/design/shell-integration.md` §5），有这几点限制：
-  - 显式写了 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=false` 也会被打开，和 p10k 在 kitty、Warp、VS Code 里一样。要关掉用 `[shell] integration = false`；
+  - 显式写了 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=false` 也会被打开。要关掉用 `[shell] integration = false`；
   - 开了 `setopt allexport` 时，打开 p10k 标记的开关（`__p9k_force_term_shell_integration`）会被导出（加 `+x` 也没用），tab 里嵌套的 zsh、tmux 里的 p10k 会继承它，也发标记；
   - 用户在 `.zshrc` 里自己设了这个开关，又 unset 了 `SOTTY_SHELL_INTEGRATION` 时，Sotty 会把用户设的值一起 unset 掉；
   - 依赖 p10k 的两个内部变量名（`__p9k_force_term_shell_integration`、`_POWERLEVEL9K_TERM_SHELL_INTEGRATION`，按 p10k d05a1b00 / 1.20.18）。p10k 改名以后，要么退回到只有第一个提示符有标记，要么 Sotty 和 p10k 两边都发。

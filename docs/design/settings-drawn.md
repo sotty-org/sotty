@@ -68,7 +68,7 @@ Shortcuts 每条命令一行：左边名称，右边按键胶囊（点按进入�
 手动构建并启动：
 
 ```sh
-cd /Users/henrylo/Documents/myproject/hjdm-labs/sotty-worktrees/settings-drawn
+cd <settings-drawn 分支的工作树>
 ./scripts/macos-dev.sh debug --run
 ```
 

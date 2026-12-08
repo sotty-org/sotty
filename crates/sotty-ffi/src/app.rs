@@ -775,7 +775,7 @@ pub struct WindowEntryView {
 }
 
 impl WindowEntryView {
-    /// 把点换成像素交给 Session。`drop_small`：比上次动不到 1 像素时不交（§3.4，照 Ghostty）。
+    /// 把点换成像素交给 Session。`drop_small`：比上次动不到 1 像素时不交（§3.4）。
     pub fn move_pointer(&mut self, s: &mut Session, pt: (f64, f64), drop_small: bool) {
         let px = (pt.0 * self.scale, pt.1 * self.scale);
         if let Some(last) = self.pointer

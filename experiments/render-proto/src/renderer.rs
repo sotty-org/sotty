@@ -195,7 +195,7 @@ impl Renderer {
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
     }
 
-    /// 把脏行转换为实例数据并上传。damage=false 时强制全屏重建（Alacritty 式每帧全量）。
+    /// 把脏行转换为实例数据并上传。damage=false 时强制全屏重建（每帧全量）。
     pub fn prepare(&mut self, grid: &mut Grid, glyphs: &mut GlyphCache, queue: &wgpu::Queue, damage: bool) -> BuildTimes {
         let t0 = Instant::now();
         if !damage {

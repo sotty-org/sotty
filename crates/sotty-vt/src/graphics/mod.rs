@@ -1,7 +1,7 @@
 //! kitty graphics protocol：图片仓库、摆放和应答（设计见 docs/design/sotty-core.md「内嵌图片」）。
 //!
-//! 照着 kitty 的协议规范实现（kitty 本身是 GPL，没有参考它的代码）；行为细节和 libghostty
-//! 对过，见 sotty-vt-difftest 的 `tests/graphics.rs`。
+//! 照 kitty graphics 协议的规范实现，没有对照任何 GPL 实现的代码；行为细节由
+//! sotty-vt-difftest 的 `tests/graphics.rs` 比对。
 //!
 //! 持锁时不做重活：PNG 只读文件头取宽高，数据原样交给渲染端去解码。
 
@@ -33,10 +33,10 @@ use store::{Hit, Images, Placements, Stored};
 /// 同时进行中的分块传输最多几个，再多就丢掉最老的。
 const MAX_PENDING: usize = 4;
 /// 图片最多几张、摆放最多几个，超出时淘汰最久没用到的图片、最早的摆放。字节上限之外再限个数：
-/// 1×1 的图只有 4 字节，只按字节算可以存上千万张（libghostty 没有这两个上限，见差异清单 image-count-caps）。
+/// 1×1 的图只有 4 字节，只按字节算可以存上千万张（差分测试的对照没有这两个上限，见差异清单 image-count-caps）。
 const MAX_IMAGES: usize = 4096;
 const MAX_PLACEMENTS: usize = 8192;
-/// 由终端分配的图片 id 从这里开始往上数（和 libghostty 一致），避开程序常用的小编号。
+/// 由终端分配的图片 id 从这里开始往上数，避开程序常用的小编号。
 const FIRST_IMPLICIT_ID: u32 = 2_147_483_647;
 
 fn next_image_id() -> ImageId {
@@ -75,7 +75,7 @@ pub struct KittyImageInfo {
     pub height: u32,
 }
 
-/// 差分测试用：一次摆放，字段对应 libghostty 的 placement iterator 和 render info。
+/// 差分测试用：一次摆放，字段和差分测试的对照逐项比较。
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KittyPlacementInfo {
@@ -105,7 +105,7 @@ impl Placement {
     }
 }
 
-/// X/Y 偏移最多到格子尺寸减 1（kitty 和 libghostty 都这样夹）。
+/// X/Y 偏移最多到格子尺寸减 1。
 pub(crate) fn clamp_offset(offset: (u16, u16), cell_px: (u16, u16)) -> (u16, u16) {
     (
         offset.0.min(cell_px.0.saturating_sub(1)),
@@ -113,7 +113,7 @@ pub(crate) fn clamp_offset(offset: (u16, u16), cell_px: (u16, u16)) -> (u16, u16
     )
 }
 
-/// kitty 的规则（和 libghostty 逐项对过）：
+/// kitty graphics 协议的规则：
 /// - 都没给：`src` 的原始尺寸；
 /// - 给了 c 和 r：画在 c×r 格里，图从偏移处开始，所以宽高是 c×格宽 − X、r×格高 − Y，覆盖的格数就是 c、r；
 /// - 只给一个：这一边同上，另一边按 `src` 的宽高比推出（四舍五入）。
@@ -332,7 +332,7 @@ impl Graphics {
                 reply: reply(&cmd, cmd.image_id, "EINVAL: unsupported action"),
                 ..Default::default()
             },
-            // 不认识的 action 和 libghostty 一样当作格式错误，不应答。
+            // 不认识的 action 当作格式错误，不应答。
             _ => Outcome::default(),
         }
     }
@@ -633,7 +633,7 @@ impl Graphics {
         }
         let (width, height) = match expected {
             Some(n) => {
-                // ENODATA 只用于动画帧（还不支持）；整张图长度不对一律 EINVAL，和 libghostty 一样。
+                // ENODATA 只用于动画帧（还不支持）；整张图长度不对一律 EINVAL。
                 if bytes.len() != n {
                     return Err("EINVAL: invalid data");
                 }
@@ -656,7 +656,7 @@ impl Graphics {
         })
     }
 
-    /// 只给了 I（image number）时分配的 id：最小的空闲 id，和 kitty、libghostty 一样。
+    /// 只给了 I（image number）时分配的 id：最小的空闲 id。
     fn lowest_free_id(&self) -> u32 {
         self.images.lowest_free_id()
     }
@@ -844,7 +844,7 @@ impl Graphics {
             self.touch();
         }
         // 大写：删掉因此不再有摆放的图片；按 id / 号码 / 范围删时，本来就没有摆放的也删。d=A 不删
-        // 从没摆放过的图（和 libghostty 的 deleteVisiblePlacements 一样）。
+        // 从没摆放过的图。
         let mut doomed = self.sync_unplaced();
         if !free {
             return;
@@ -863,7 +863,7 @@ impl Graphics {
         }
     }
 
-    /// ED 2：删掉和屏幕（从 `top` 起）相交的直接摆放，再删掉没有摆放的图片（和 libghostty 一样）。
+    /// ED 2：删掉和屏幕（从 `top` 起）相交的直接摆放，再删掉没有摆放的图片。
     pub(crate) fn clear_screen(&mut self, alt: bool, top: u64, cell_px: (u16, u16)) {
         self.placements.set_cell_px(cell_px);
         if self.placements.remove_ending_after(alt, top) > 0 {
@@ -875,7 +875,7 @@ impl Graphics {
         }
     }
 
-    /// ⌘K：和 `a=d,d=A` 一样（libghostty 的 `clearScreen` 也是这样），删掉这个屏幕上全部直接
+    /// ⌘K：和 `a=d,d=A` 一样，删掉这个屏幕上全部直接
     /// 摆放，再删掉因此不再有摆放的图片。从没摆放过的图片、虚拟摆放（Unicode placeholder）不动。
     pub(crate) fn delete_all(&mut self, alt: bool) {
         if self.placements.remove_direct(alt) > 0 {

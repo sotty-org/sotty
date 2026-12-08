@@ -54,8 +54,7 @@ pub(crate) struct State {
     alt: Screen,
     alt_active: bool,
     modes: ModeSet,
-    /// XTSAVE（`CSI ? Pm s`）存下的 DEC 模式。初值是各模式的默认值，RIS 清回去，DECSTR 不动
-    /// （libghostty 的 ModeState.saved）。
+    /// XTSAVE（`CSI ? Pm s`）存下的 DEC 模式。初值是各模式的默认值，RIS 清回去，DECSTR 不动。
     saved_modes: ModeSet,
     /// 滚动区，两端都包含。
     top: u16,
@@ -95,18 +94,18 @@ pub(crate) struct State {
     now: Instant,
     prompt_redraw: PromptRedraw,
     /// 主屏的视口停在哪。alt screen 没有 scrollback，视口总在底部；在 alt screen 上滚动、切屏都不动它，
-    /// 回到主屏时视口还在原处（libghostty 每个屏各有自己的视口，switchScreen 不动它）。
+    /// 回到主屏时视口还在原处。
     viewport: Viewport,
     scrollback_bytes: usize,
     /// REP 重复的字符，字符集转换之前的。
     preceding: Option<char>,
     /// 主屏收到 ED 3 之后还没写过字。这时的 ED 2 不走提示符启发式（差异清单 ed2-after-ed3）。
     scrollback_erased: bool,
-    /// 差分测试用：照 libghostty，ED 3 之后的 ED 2 照样走提示符启发式。
+    /// 差分测试用：ED 3 之后的 ED 2 也照样走提示符启发式，和差分测试的对照一致。
     ed2_after_ed3_pushes: bool,
-    /// 差分测试用：ED 2 因为紧跟着 ED 3 而改变了结果（不推或者照 libghostty 推）的次数。
+    /// 差分测试用：ED 2 因为紧跟着 ED 3 而改变了结果（不推或者照差分测试的对照推）的次数。
     ed2_after_ed3_hits: u32,
-    /// 差分测试用：按光标补行时照 libghostty 从活动区顶行数续行。
+    /// 差分测试用：按光标补行时照差分测试的对照从活动区顶行数续行。
     reflow_from_active_top: bool,
     links: links::Links,
     status: status::StatusStore,
@@ -150,8 +149,8 @@ pub(crate) struct State {
     layout: u64,
 }
 
-/// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（libghostty 的 `shell_redraws_prompt`，
-/// 缺省是会）。会的话 resize 时清掉提示符和输入行，见 `State::clear_prompt_for_redraw`。
+/// OSC 133;A 的 `redraw=`：resize 之后 shell 会不会重画提示符（缺省是
+/// 会）。会的话 resize 时清掉提示符和输入行，见 `State::clear_prompt_for_redraw`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptRedraw {
     /// 整个提示符都重画（`redraw=1`，缺省）。
@@ -162,7 +161,7 @@ enum PromptRedraw {
     Off,
 }
 
-/// 视口的三种状态，照 libghostty 的 `PageList.viewport`（PL:690）。视口位置由状态算出来，不单独存：
+/// 视口的三种状态。视口位置由状态算出来，不单独存：
 /// `Pin` 时视口顶行是主屏的视口 pin，新输出、修剪都不用改它。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Viewport {
@@ -246,7 +245,7 @@ impl State {
 
     /// resize 之后，主屏的光标在提示符或输入区里（不在命令输出里）、shell 会重画时，清掉提示符：
     /// `All` 从提示符的开头清到最后一行，`Last` 只清光标那一行。只清格子，行的标记（提示符、软换行）
-    /// 不动，也不删行，shell 重画时要用这些位置（libghostty 的 `clearPromptForRedraw`，Screen.zig:2287）。
+    /// 不动，也不删行，shell 重画时要用这些位置。
     /// 往上找不到提示符的开头就不清；提示符下面压着命令输出时也不清，见 `prompt_rows_hold_output`。
     fn clear_prompt_for_redraw(&mut self) {
         let Some(rows) = self.prompt_rows() else {
@@ -282,7 +281,7 @@ impl State {
     }
 
     /// 要清的行里压着命令输出。标记只丢了一半时会这样，往上找到的提示符开头不是这次的，从那里清会把
-    /// 输出清掉。这时不清：libghostty 照清，这里有意不同（差异清单 prompt-redraw-keeps-output），丢输出比
+    /// 输出清掉。这时不清（差分测试的对照照清，差异清单 prompt-redraw-keeps-output）：丢输出比
     /// 提示符没重画干净严重。算压着输出的有：
     /// - 开头那一行下面的行里有输出文字：133;D 之后只发了 B、没发 A，或者提示符那一行被 DL 删掉了，中间
     ///   夹着上一条命令的输出；
@@ -291,9 +290,9 @@ impl State {
     /// - 开头那一行里，输入文字之后有输出文字：133;C 没换行，命令的输出接在同一行上，之后只发了 B。
     ///
     /// 开头那一行的其余位置不查：133;A 可能写在一行原有的输出上，提示符后面残留着输出文字，还没输入时
-    /// 这些照清。用户输入了以后，残留的文字在输入后面，按第三条不清（libghostty 清）；这样不丢东西，只是
+    /// 这些照清。用户输入了以后，残留的文字在输入后面，按第三条不清（差分测试的对照清）；这样不丢东西，只是
     /// 提示符没重画干净。提示符之后没输入就开始输出（133;C 不换行）、之后只发 B 的，格子上和残留的文字
-    /// 分不出来，照清，和 libghostty 一样。
+    /// 分不出来，照清。
     ///
     /// 压着的页解进临时页读，不改页的状态。
     fn prompt_rows_hold_output(&self, rows: Range<usize>) -> bool {
@@ -323,13 +322,13 @@ impl State {
         hold
     }
 
-    /// 滚动视口，规则照 libghostty 的 `PageList.scroll`（PL:3296-3505）：只有进入或停在 `Pin` 时才挪
+    /// 滚动视口：只有进入或停在 `Pin` 时才挪
     /// 视口 pin；滚到顶、回到底部只改状态，pin 留在原处。
     fn scroll_viewport(&mut self, scroll: ViewportScroll) {
         if self.alt_active {
             return;
         }
-        // 没有 scrollback 时视口总在底部（PL:3300）。
+        // 没有 scrollback 时视口总在底部。
         if !self.primary.pages.keeps_history() {
             self.viewport = Viewport::Active;
             return;
@@ -359,7 +358,7 @@ impl State {
                 } else {
                     1
                 };
-                // 提示符在活动区里就回到底部，否则 pin 到提示符那一行；找不到就不动（PL:3554-3561）。
+                // 提示符在活动区里就回到底部，否则 pin 到提示符那一行；找不到就不动。
                 match self.prompt_row(dir) {
                     Some(row) if row as i64 >= history => self.viewport = Viewport::Active,
                     Some(row) => {
@@ -395,7 +394,7 @@ impl State {
                 }
             }
             // 从顶上或底部出发：从视口顶行的第 0 列挪，到头就停在头上。进了活动区算底部，停在第一行算
-            // 顶上，其余 pin 住（PL:3470-3503）。
+            // 顶上，其余 pin 住。
             Viewport::Top | Viewport::Active => {
                 let from = if self.viewport == Viewport::Top {
                     0
@@ -606,7 +605,7 @@ impl Terminal {
     }
 
     /// 粘贴的内容会不会被当成命令执行（含换行、回车，或者 bracketed paste 的结束标记）。
-    /// 不安全时 app 应该先请用户确认。和终端当前模式无关，偏保守（libghostty 的规则）。
+    /// 不安全时 app 应该先请用户确认。和终端当前模式无关，偏保守。
     pub fn paste_is_safe(text: &str) -> bool {
         !text.contains(['\n', '\r']) && !text.contains("\x1b[201~")
     }
@@ -636,7 +635,7 @@ impl Terminal {
     /// - 超链接表里可以有没人用的 id：回收是摊还的，表长到存活数的 2 倍才回收。
     /// - DECSC 存的光标可以在屏外：resize 不收缩它，`restore_cursor` 恢复时按当前尺寸夹。
     /// - WRAP_CONT 不一定和上一行的 WRAPPED 成对：清屏、IL、DL 只清本行的标记（`RowFlags::WRAP_CONT`
-    ///   的文档，libghostty 相同）。
+    ///   的文档）。
     /// - PLACEHOLDER 行标志是"写过"，不是"现在有"，可以多置。
     /// - `pending_wrap` 为 true 时不要求光标在右边距或最后一列：没核实过 resize 之后是不是总成立。
     #[cfg(any(test, feature = "invariants"))]
@@ -668,7 +667,7 @@ impl Terminal {
         )
     }
 
-    /// 活动区第 `y` 行是不是从上一行软换行接下来的续行（libghostty 的 `wrap_continuation`）。差分测试用。
+    /// 活动区第 `y` 行是不是从上一行软换行接下来的续行。差分测试用。
     #[doc(hidden)]
     pub fn row_wrap_continuation(&self, y: u16) -> bool {
         let s = self.st.screen();
@@ -685,7 +684,7 @@ impl Terminal {
             .is_some_and(|rows| self.st.prompt_rows_hold_output(rows))
     }
 
-    /// 照 libghostty 清掉提示符，不管下面压没压着输出。随机差分在 [`Terminal::prompt_redraw_keeps_output`]
+    /// 照差分测试的对照清掉提示符，不管下面压没压着输出。随机差分在 [`Terminal::prompt_redraw_keeps_output`]
     /// 之后调用，两边就一样了，可以接着比其余的部分。
     #[doc(hidden)]
     pub fn clear_prompt_ignoring_output(&mut self) {
@@ -695,8 +694,8 @@ impl Terminal {
         }
     }
 
-    /// 程序还没用 OSC 133;A 的 `redraw=` 声明过时，resize 要不要清掉提示符交给 shell 重画。缺省是要，
-    /// 和 Ghostty 一样；libghostty-vt 的 C API 缺省不要（c/terminal.zig:1044），差分测试用它对齐。
+    /// 程序还没用 OSC 133;A 的 `redraw=` 声明过时，resize 要不要清掉提示符交给 shell 重画。缺省是要；
+    /// 差分测试的对照缺省不要，差分测试用它对齐。
     /// RIS 之后两边都回到"要"。
     #[doc(hidden)]
     pub fn set_prompt_redraw(&mut self, on: bool) {
@@ -725,7 +724,7 @@ impl Terminal {
         self.st.checksum = self.st.checksum_default;
     }
 
-    /// ED 3 之后紧跟着的 ED 2 照 libghostty 走提示符启发式（差异清单 ed2-after-ed3）。随机差分打开它，
+    /// ED 3 之后紧跟着的 ED 2 照差分测试的对照走提示符启发式（差异清单 ed2-after-ed3）。随机差分打开它，
     /// 其余部分照常比；[`Terminal::ed2_after_ed3_hits`] 记这条规则起作用的次数。
     #[doc(hidden)]
     pub fn set_ed2_after_ed3_pushes(&mut self, on: bool) {
@@ -738,8 +737,8 @@ impl Terminal {
         self.st.ed2_after_ed3_hits
     }
 
-    /// 上一次 resize 时主屏按光标补行比 libghostty 多补了几行（差异清单 reflow-keeps-history-out）。
-    /// 多补的行把活动区往下挪：libghostty 活动区最上面这么多行，在 sotty 里留在 scrollback 末尾，
+    /// 上一次 resize 时主屏按光标补行比差分测试的对照多补了几行（差异清单 reflow-keeps-history-out）。
+    /// 多补的行把活动区往下挪：对照的活动区最上面这么多行，在 sotty 里留在 scrollback 末尾，
     /// 活动区底部多出同样多的空行。差分测试用。打开
     /// [`Terminal::set_reflow_counts_from_active_top`] 时不多补，这里是不打开时会多补的行数。
     #[doc(hidden)]
@@ -747,7 +746,7 @@ impl Terminal {
         self.st.primary.pages.kept_out
     }
 
-    /// 按光标补行时照 libghostty 从活动区顶行数续行（差异清单 reflow-keeps-history-out）。随机差分
+    /// 按光标补行时照差分测试的对照从活动区顶行数续行（差异清单 reflow-keeps-history-out）。随机差分
     /// 打开它，多补行之后也能接着比；[`Terminal::reflow_kept_out`] 照样记 sotty 的数法会多补几行。
     #[doc(hidden)]
     pub fn set_reflow_counts_from_active_top(&mut self, on: bool) {
@@ -778,7 +777,7 @@ impl Terminal {
         self.st.compress_all = on;
     }
 
-    /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，和 libghostty 滚动条的 offset 一样。
+    /// 视口顶行在整个屏幕（scrollback 加活动区）里的行号，即滚动条的 offset。
     #[doc(hidden)]
     pub fn viewport_top(&self) -> usize {
         self.history() - self.st.viewport_offset()
@@ -910,9 +909,9 @@ impl TerminalCore for Terminal {
         let (cols, rows) = clamp_size(size.cols, size.rows);
         self.st.cell_px = (size.cell_width_px, size.cell_height_px);
         self.st.graphics.set_cell_px(self.st.cell_px);
-        // resize 结束同步更新（libghostty 的 ghostty_terminal_resize 也这样做）：程序收到
+        // resize 结束同步更新：程序收到
         // SIGWINCH 后会整屏重画，旧的同步块没有意义了，而渲染端需要新尺寸的内容。格子数没变、只改了
-        // 像素尺寸时也结束（Terminal.zig:4116，在尺寸没变提前返回之前）。
+        // 像素尺寸时也结束。
         self.st.sync_since = None;
         self.st.modes.set(Mode::SyncOutput, false);
         if (cols, rows) == (self.st.cols, self.st.rows) {
@@ -920,7 +919,7 @@ impl TerminalCore for Terminal {
         }
         let st = &mut self.st;
         st.layout += 1;
-        // 只有主屏、并且 DECAWM 开着才 reflow（libghostty 相同）。
+        // 只有主屏、并且 DECAWM 开着才 reflow。
         let reflow = st.modes.get(Mode::Autowrap);
         for (alt, screen) in [(false, &mut st.primary), (true, &mut st.alt)] {
             // 跟着内容走的位置用行的稳定编号记，交给 PageList 换算：光标、保存的光标、图片锚点。
@@ -938,13 +937,13 @@ impl TerminalCore for Terminal {
             let anchors = st.graphics.anchors(alt);
             let first_anchor = tracked.len();
             tracked.extend(anchors.iter().map(|&(row, col)| Tracked { row, col }));
-            // 主屏的视口 pin 也是跟踪点：reflow 时它所在的行至少写一格，变矮时它所在的空行不去掉
-            // （PL:3222-3230）。从没滚动过时它在第一行第 0 列。
+            // 主屏的视口 pin 也是跟踪点：reflow 时它所在的行至少写一格，变矮时它所在的空行不去掉。
+            // 从没滚动过时它在第一行第 0 列。
             let pin_at = tracked.len();
             if !alt {
                 tracked.push(screen.viewport_pin());
             }
-            // 选区两端也跟着内容走（libghostty 的选区就是两个跟踪点）。已修剪的端点先夹到最早一行的行首，
+            // 选区两端也跟着内容走。已修剪的端点先夹到最早一行的行首，
             // 和画选区时一样。
             let sel_at = tracked.len();
             let sel = st.selection.filter(|s| s.alt == alt);
@@ -969,13 +968,13 @@ impl TerminalCore for Terminal {
                     .resize(cols, rows, reflow && !alt, &mut cursor, &mut tracked, pin);
             let top = active_top(&screen.pages);
             if !alt {
-                // 不 reflow 时跟踪点的列不变，夹到最后一列（PL:2837-2839）。
+                // 不 reflow 时跟踪点的列不变，夹到最后一列。
                 let pin = tracked[pin_at];
                 screen.viewport_pin = Tracked {
                     row: pin.row,
                     col: pin.col.min(cols - 1),
                 };
-                // pin 落进了活动区（resize 中途或结束时）：回到底部（PL:1329-1334）。
+                // pin 落进了活动区（resize 中途或结束时）：回到底部。
                 if st.viewport == Viewport::Pin && (pin_active || pin.row >= top) {
                     st.viewport = Viewport::Active;
                 }
@@ -996,7 +995,6 @@ impl TerminalCore for Terminal {
             }
             // 落到活动区以外（推进了 scrollback）的放到 (0,0)。之后如果有 pending wrap、而光标已经不在
             // 最后一列，取消 pending wrap 并右移一格；正好在最后一列（比如正好填满新的一行）时保留。
-            // 这几条都跟 libghostty 的 `Screen.resize`。
             let place = |c: &mut Cursor, t: Tracked| {
                 if t.row < top || t.row >= top + rows as u64 {
                     c.x = 0;
@@ -1014,7 +1012,7 @@ impl TerminalCore for Terminal {
             if let Some(saved) = &mut screen.saved {
                 let t = tracked[0];
                 // 保存的光标推进了 scrollback 时连 pending wrap 一起清掉。没有 scrollback 的屏上，
-                // libghostty 删掉历史时把被删行上的点挪到第 0 行开头，这时 pending wrap 照常处理。
+                // 删掉历史时把被删行上的点挪到第 0 行开头，这时 pending wrap 照常处理。
                 if screen.pages.keeps_history() && (t.row < top || t.row >= top + rows as u64) {
                     saved.cursor.pending_wrap = false;
                 }
@@ -1039,8 +1037,7 @@ impl TerminalCore for Terminal {
         st.set_lr(0, cols - 1);
         st.clear_prompt_for_redraw();
         st.relocate_line_ends();
-        // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（libghostty 的
-        // Terminal.resize 相同，§7 决定 3）。
+        // 列数变了，tab stop 重置成每 8 列一个，程序设过的都丢掉；只改行数时不动（§7 决定 3）。
         if st.tabs.len() != cols as usize {
             st.tabs = default_tabs(cols);
         }
@@ -1107,7 +1104,7 @@ impl TerminalCore for Terminal {
     }
 
     fn encode_paste(&self, text: &str, out: &mut Vec<u8>) {
-        // 和 libghostty 一致：能用来注入或触发信号的控制字节换成空格（ESC 换掉之后，文本里的
+        // 能用来注入或触发信号的控制字节换成空格（ESC 换掉之后，文本里的
         // ESC[201~ 也就无法提前结束 bracketed paste）；不在 bracketed paste 里时换行改成回车。
         const STRIP: &[u8] = &[
             0x00, 0x03, 0x04, 0x05, 0x08, 0x0f, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17, 0x1a, 0x1b,

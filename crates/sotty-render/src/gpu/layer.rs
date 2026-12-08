@@ -3,7 +3,7 @@
 //! layer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`：窗口变大、
 //! 新尺寸的帧还没画出来时，旧帧被拉伸到新的 bounds 上；present 又是异步的，新帧和窗口尺寸变化
 //! 不在同一个 Core Animation 事务里，内容会一帧大一帧小地跳（用户在真实窗口里确认过"有些许拉伸、
-//! 忽大忽小的抖动"）。Ghostty 的 IOSurfaceLayer 也是把 gravity 设成 topLeft，并在尺寸变化时同步画一帧。
+//! 忽大忽小的抖动"）。所以把 gravity 设成 topLeft，并在尺寸变化时同步画一帧。
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;

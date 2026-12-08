@@ -1555,7 +1555,7 @@ preexec_functions+=(_p9k_preexec)"#;
         assert!(String::from_utf8_lossy(&out).contains("inits-7"));
     }
 
-    /// 用户显式写了 false：强制开关照样打开框架的标记，和 p10k 在 kitty、Warp、VS Code 里一样
+    /// 用户显式写了 false：强制开关照样打开框架的标记，p10k 自己设这个开关时也盖过用户的 false
     /// （已知限制，sotty-shell.md §12.1）。
     #[test]
     fn an_explicit_false_is_overridden_like_kitty_does() {

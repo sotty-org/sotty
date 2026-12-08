@@ -221,8 +221,8 @@ impl State {
     // ---------------------------------------------------------------- OSC 133
 
     fn osc_semantic(&mut self, params: &[&[u8]]) {
-        // 命令正好一个字母，后面只能跟 `;` 和选项，L 不带选项；否则整条忽略（libghostty
-        // osc/parsers/semantic_prompt.zig）。宽松解析会把 "133;Ax" 这类当成提示符标记，弄乱命令边界。
+        // 命令正好一个字母，后面只能跟 `;` 和选项，L 不带选项；否则整条忽略。
+        // 宽松解析会把 "133;Ax" 这类当成提示符标记，弄乱命令边界。
         let Some(&&[kind]) = params.get(1) else {
             return;
         };
@@ -230,7 +230,7 @@ impl State {
             return;
         }
         match kind {
-            // 133;N 是"可能先结束上一条命令的 A"；sotty 不跟踪嵌套的命令，和 libghostty 一样当成 A。
+            // 133;N 是"可能先结束上一条命令的 A"；sotty 不跟踪嵌套的命令，当成 A。
             b'A' | b'N' => {
                 self.semantic_fresh_line();
                 self.semantic_prompt_start(params);
@@ -257,8 +257,8 @@ impl State {
             // PromptStart：它不表示上一个程序结束了。
             b'P' => self.semantic_prompt_start(params),
             b'B' => self.screen_mut().cursor.set_semantic(Semantic::Input),
-            // 输入区，到行尾就结束：不发 133;C 的 shell 用它，回车换行后光标回到输出区（libghostty 的
-            // end_prompt_start_input_terminate_eol）。不认的话，命令运行时 ⌘K 会当成在提示符上，宿主往
+            // 输入区，到行尾就结束：不发 133;C 的 shell 用它，回车换行后光标回到输出区。
+            // 不认的话，命令运行时 ⌘K 会当成在提示符上，宿主往
             // 正在跑的命令里写 ^L。
             b'I' => {
                 let cursor = &mut self.screen_mut().cursor;
@@ -269,7 +269,7 @@ impl State {
                 let screen = self.screen_mut();
                 screen.cursor.set_semantic(Semantic::Output);
                 // 133;C 落在第 0 列：这一行是命令输出的开头，不再算提示符。fish 没有 PS2，换行后才
-                // 发 133;C，那一行先被 index 标成了续行（libghostty 的同一个启发式）。不清的话光标停在
+                // 发 133;C，那一行先被 index 标成了续行（见 `index` 的启发式）。不清的话光标停在
                 // 这一行时 ⌘K 会当成在提示符上，宿主往正在跑的命令里写 ^L。
                 let y = screen.cursor.y;
                 let flags = screen.pages.tail().rows[screen.row_index(y)].flags;
@@ -286,14 +286,14 @@ impl State {
                 self.events.push(TermEvent::CommandFinished { exit_code });
                 self.reset_keyboard_modes();
             }
-            // 不认识的字母，libghostty 整条判为 invalid：不算用过 OSC 133，快照不报语义区。
+            // 不认识的字母整条判为无效：不算用过 OSC 133，快照不报语义区。
             _ => return,
         }
         self.semantic_seen = true;
     }
 
     /// 133;L，A 和 N 也先做一次：光标不在第 0 列就回车换行，提示符从新的一行开始（规范原文 "First
-    /// do a fresh-line"，libghostty 的 semanticPromptFreshLine）。pending wrap 时光标在最后一列，也
+    /// do a fresh-line"）。pending wrap 时光标在最后一列，也
     /// 换行，而且是硬换行，上一行不标软换行。
     fn semantic_fresh_line(&mut self) {
         if self.screen().cursor.x != 0 {
@@ -302,8 +302,8 @@ impl State {
         }
     }
 
-    /// 光标进入提示符，光标行按 `k=` 标成提示符（i、r 和缺省）或续行（c、s），和 libghostty 的
-    /// cursorSetSemanticContent 一样。续行不算提示符的开头，跳转提示符时不停在那里。
+    /// 光标进入提示符，光标行按 `k=` 标成提示符（i、r 和缺省）或续行（c、s）。
+    /// 续行不算提示符的开头，跳转提示符时不停在那里。
     fn semantic_prompt_start(&mut self, params: &[&[u8]]) {
         let kind = params
             .get(2..)
@@ -552,10 +552,10 @@ impl State {
 const MAX_PALETTE_QUERIES: usize = 256;
 
 /// OSC 4/104 里 xterm 的特殊颜色（粗体、下划线、闪烁、反显、斜体）占 256–260。sotty 不支持这些颜色，
-/// 但和 libghostty 一样把它们当成合法序号：跳过这一项，接着处理后面的。
+/// 但把它们当成合法序号：跳过这一项，接着处理后面的。
 const MAX_SPECIAL: u16 = 260;
 
-/// 颜色命令的字段：按 `;` 切开，空字段跳过（和 libghostty 一样）。
+/// 颜色命令的字段：按 `;` 切开，空字段跳过。
 fn color_fields(body: &[u8]) -> impl Iterator<Item = &[u8]> {
     body.split(|&b| b == b';').filter(|f| !f.is_empty())
 }
@@ -582,8 +582,8 @@ fn color_spec(c: Rgb) -> String {
 }
 
 /// 解析 `rgb:R/G/B`、`#RGB`、`#RRGGBB`、`#RRRGGGBBB`、`#RRRRGGGGBBBB` 和不带 `#` 的 `RGB`、`RRGGBB`，
-/// 首尾的空格和 tab 忽略。每个分量 1–4 位十六进制，按位数等比放大到 8 位（`#fff` 是白色），这一点和
-/// libghostty 一样，和 X11 取高位的做法不同。X11 颜色名和 `rgbi:` 不支持。
+/// 首尾的空格和 tab 忽略。每个分量 1–4 位十六进制，按位数等比放大到 8 位（`#fff` 是白色），这一点
+/// 和 X11 取高位的做法不同。X11 颜色名和 `rgbi:` 不支持。
 pub(crate) fn parse_color(spec: &[u8]) -> Option<Rgb> {
     let blank = |b: &u8| matches!(b, b' ' | b'\t');
     let start = spec.iter().position(|b| !blank(b)).unwrap_or(spec.len());

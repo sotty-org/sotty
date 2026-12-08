@@ -32,11 +32,11 @@ impl RowFlags {
     pub(crate) const LINK: RowFlags = RowFlags(1 << 4);
     /// 本行写过 kitty 的 Unicode placeholder（U+10EEEE），快照时才需要扫这一行。
     pub(crate) const PLACEHOLDER: RowFlags = RowFlags(1 << 5);
-    /// 提示符的续行：光标在提示符或输入区里换行、折行到的行（libghostty 的 `prompt_continuation`）。
+    /// 提示符的续行：光标在提示符或输入区里换行、折行到的行。
     /// 判断光标在不在提示符上、跳转提示符时用，快照不看它。
     pub(crate) const PROMPT_CONT: RowFlags = RowFlags(1 << 6);
-    /// 续行：从上一行软换行接下来的行（libghostty 的 `wrap_continuation`）。一般和上一行的 WRAPPED
-    /// 成对出现，但清屏、IL/DL 这类操作只清本行的标记，上一行的 WRAPPED 还留着（libghostty 相同）。
+    /// 续行：从上一行软换行接下来的行。一般和上一行的 WRAPPED
+    /// 成对出现，但清屏、IL/DL 这类操作只清本行的标记，上一行的 WRAPPED 还留着。
     /// reflow 按它判断空行要不要单独占一行。
     pub(crate) const WRAP_CONT: RowFlags = RowFlags(1 << 7);
     /// 提示符所在的行或它的续行。
@@ -552,8 +552,7 @@ impl Page {
     }
 
     /// 左右边距之间的行搬移用：第 `src` 行 `[from, to)` 的格子搬到第 `dst` 行的同样几列，旁表数据跟着
-    /// 搬。同一页，样式 id 不用换算。第 `dst` 行这几格原来的内容丢掉，第 `src` 行这几格搬完是空白
-    /// （libghostty 的 `Page.moveCells`）。
+    /// 搬。同一页，样式 id 不用换算。第 `dst` 行这几格原来的内容丢掉，第 `src` 行这几格搬完是空白。
     pub(crate) fn move_cells(&mut self, src: usize, dst: usize, from: usize, to: usize) {
         debug_assert!(src != dst && from < to && to <= self.cols as usize);
         let (s, d) = (self.rows[src], self.rows[dst]);
@@ -906,7 +905,7 @@ impl RowMut<'_> {
         }
     }
 
-    /// 同 [`RowMut::fill`]，但跳过受保护的格子（libghostty 的 `clearUnprotectedCells`）。很少走到，不内联：
+    /// 同 [`RowMut::fill`]，但跳过受保护的格子。很少走到，不内联：
     /// 内联进 EL、ED 会把不看保护的快路径撑大（ED 微基准多 2.5% 指令）。
     #[cold]
     #[inline(never)]

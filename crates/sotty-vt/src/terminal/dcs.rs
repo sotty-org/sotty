@@ -1,5 +1,4 @@
-//! DCS：XTGETTCAP（`DCS + q`）和 DECRQSS（`DCS $ q`）。别的 DCS 整条丢掉，和 libghostty 一样
-//! （`dcs.zig`、`stream_terminal.zig` 的 `dcsCommand`）。
+//! DCS：XTGETTCAP（`DCS + q`）和 DECRQSS（`DCS $ q`）。别的 DCS 整条丢掉。
 
 use std::fmt::Write;
 
@@ -19,7 +18,7 @@ pub(super) enum Dcs {
     RequestSetting { buf: [u8; 2], len: usize },
 }
 
-/// XTGETTCAP 的请求最多收这么多字节，超过整条作废（libghostty 的 `max_bytes`）。
+/// XTGETTCAP 的请求最多收这么多字节，超过整条作废。
 const GETTCAP_MAX: usize = 1 << 20;
 
 impl Dcs {
@@ -41,7 +40,7 @@ impl Dcs {
             Dcs::Ignore => {}
             Dcs::GetTcap(data) if data.len() >= GETTCAP_MAX => *self = Dcs::Ignore,
             Dcs::GetTcap(data) => data.push(byte),
-            // 超过两个字节的设置一个都不认识，整条丢掉，不应答（libghostty 同样）。
+            // 超过两个字节的设置一个都不认识，整条丢掉，不应答。
             Dcs::RequestSetting { len: 2, .. } => *self = Dcs::Ignore,
             Dcs::RequestSetting { buf, len } => {
                 buf[*len] = byte;
@@ -52,8 +51,8 @@ impl Dcs {
 }
 
 impl State {
-    /// `ST` 结束，或者被 CAN、SUB、ESC 打断：都应答收到的查询。被打断也应答是有意和 libghostty 一致
-    /// （它在 unhook 时一样处理）；xterm 怎么做【未核对】。
+    /// `ST` 结束，或者被 CAN、SUB、ESC 打断：都应答收到的查询。被打断也应答是有意的，和差分测试的
+    /// 对照保持一致；xterm 怎么做【未核对】。
     pub(super) fn finish_dcs(&mut self, dcs: Dcs) {
         match dcs {
             Dcs::Ignore => {}
@@ -98,9 +97,8 @@ impl State {
         }
     }
 
-    /// 当前 SGR 的 DECRPSS 写法，和 libghostty 的 `printAttributes` 逐字相同：以 0 开头，属性按固定
-    /// 顺序，下划线样式写成 `4:n`，16 色以内写成 3x/9x/4x/10x，其余写成冒号形式。下划线颜色不报
-    /// （libghostty 也不报）。
+    /// 当前 SGR 的 DECRPSS 写法（差分测试逐字比对）：以 0 开头，属性按固定
+    /// 顺序，下划线样式写成 `4:n`，16 色以内写成 3x/9x/4x/10x，其余写成冒号形式。下划线颜色不报。
     fn sgr_report(&self) -> String {
         let pen = &self.screen().cursor.pen;
         let f = pen.flags;

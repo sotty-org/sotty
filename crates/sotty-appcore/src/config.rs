@@ -58,7 +58,7 @@ pub struct Font {
     pub fallback: Vec<String>,
     /// 行高，乘在字体自然行高上的倍数。
     pub cell_height: f32,
-    /// 笔画加粗（macOS 的 font smoothing，同 Ghostty 的 `font-thicken`）。
+    /// 笔画加粗（macOS 的 font smoothing）。
     pub thicken: bool,
 }
 
@@ -97,8 +97,8 @@ pub struct ShellConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionConfig {
-    /// 用鼠标选完（松开）时，把选区复制进系统剪贴板，和 ⌘C 一样。默认关：Terminal.app 不这么
-    /// 做，悄悄换掉剪贴板会让人意外。
+    /// 用鼠标选完（松开）时，把选区复制进系统剪贴板，和 ⌘C 一样。默认关：悄悄换掉剪贴板
+    /// 会让人意外。
     pub copy_on_select: bool,
 }
 
@@ -1108,7 +1108,7 @@ const TEMPLATE: &[(&str, &str, &str)] = &[
     (
         "font",
         "thicken",
-        "Draw text with slightly thicker strokes, like Ghostty's font-thicken.",
+        "Draw text with slightly thicker strokes.",
     ),
     (
         "text",

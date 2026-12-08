@@ -53,7 +53,7 @@ impl State {
     }
 
     /// 打印时这一行写到哪一列为止（不含）：光标在右边距或它左边时是右边距，在右边距右边时是屏幕
-    /// 右边（libghostty print 的 `right_limit`）。没有左右边距时就是列数。
+    /// 右边。没有左右边距时就是列数。
     #[inline]
     fn right_limit(&self) -> usize {
         self.limit_at(self.screen().cursor.x as usize)
@@ -282,9 +282,8 @@ impl State {
             return;
         }
         self.scrollback_erased = false;
-        // REP 重复的是收到的字符，按那时的字符集重新转换（xterm 的 lastchar、libghostty 的
-        // previous_char 都是转换之前的）。挂着 SS2/SS3 时 REP 会用掉这次切换，这一点只和 libghostty
-        // 一致：xterm 的 REP 直接用 GL，不碰单次切换（charproc.c CASE_REP）。
+        // REP 重复的是收到的字符，按那时的字符集重新转换（xterm 的 lastchar 也是转换之前的）。
+        // 挂着 SS2/SS3 时 REP 会用掉这次切换；xterm 的 REP 直接用 GL，不碰单次切换（charproc.c CASE_REP）。
         let raw = c;
         let c = self.screen_mut().charsets.take().map(c);
         let clusters = self.modes.get(Mode::GraphemeCluster);
@@ -297,7 +296,7 @@ impl State {
         }
         let width = char_width(c);
         if width == 0 {
-            // mode 2027 下，接不上前一个 cluster 的零宽码点直接丢掉（libghostty 相同）。
+            // mode 2027 下，接不上前一个 cluster 的零宽码点直接丢掉。
             if !clusters {
                 self.attach_zero_width(c);
             }
@@ -358,8 +357,8 @@ impl State {
         }
     }
 
-    /// mode 2027：`c` 和光标前面那一格属于同一个 grapheme cluster 时接上去，按 libghostty 的规则
-    /// 改宽度（Terminal.print 的 grapheme 分支、graphemeWidthEffect）：
+    /// mode 2027：`c` 和光标前面那一格属于同一个 grapheme cluster 时接上去，按下面的规则
+    /// 改宽度：
     /// - VS16 让 cluster 变成 2 格，VS15 变成 1 格，只在前一个码点有 emoji 变体序列时有效，否则丢掉；
     /// - 接上去的码点不是"在 cluster 里不占宽度"的那一类，cluster 变成 2 格；
     /// - 最后一列放不下变宽的 cluster 时，留下 spacer head，整个 cluster 折到下一行。
@@ -376,7 +375,7 @@ impl State {
         tail: &mut Option<ClusterTail>,
     ) -> bool {
         let cols = self.cols_usize();
-        // libghostty 在这里按光标算一次，cluster 折到下一行以后也用它。
+        // 右边界在这里按光标算一次，cluster 折到下一行以后也用它。
         let limit = self.right_limit();
         let autowrap = self.modes.get(Mode::Autowrap);
         let screen = self.screen_mut();
@@ -479,8 +478,7 @@ impl State {
                 let blank = Cell::bg(screen.cursor.pen.bg);
                 let (tmpl, link) = (screen.template(), screen.cursor.link);
                 let mut r = screen.row_mut(y);
-                // 右半格落在第 1 列时，和写字一样要看会不会拆掉折下来的宽字符（libghostty 这里也走
-                // writeCell）。
+                // 右半格落在第 1 列时，和写字一样要看会不会拆掉折下来的宽字符。
                 let unwrapped = px == 0 && y > 0 && breaks_wrapped_wide(&r, 0, 2);
                 r.cells[px].set_wide(Wide::Wide);
                 clear_wide_at(&mut r, px + 1, blank);
@@ -534,7 +532,7 @@ impl State {
     }
 
     /// 活动区第 `y` 行（`y > 0`）的上一行行尾是 spacer head 时改成窄格（见 `breaks_wrapped_wide`）。
-    /// 只改宽窄标记，内容和样式不动（libghostty 相同）。
+    /// 只改宽窄标记，内容和样式不动。
     fn clear_spacer_head_above(&mut self, y: u16) {
         let cols = self.cols_usize();
         if let Some(prev) = self.screen_mut().row_above_mut(y)
@@ -579,7 +577,7 @@ impl State {
     }
 
     /// 自动折行：光标到下一行的左边距。写到屏幕最右一列才把本行标成软换行；在右边距上折行的不算，
-    /// 那一行后面还有边距外的内容（libghostty 的 printWrap）。
+    /// 那一行后面还有边距外的内容。
     fn wrap(&mut self) {
         let cursor = self.screen().cursor;
         let mark = cursor.x == self.cols - 1;
@@ -590,8 +588,8 @@ impl State {
                 .flags
                 .insert(RowFlags::WRAPPED);
         }
-        // 软折行不是行尾：133;I 的输入区折到下一行还是输入（libghostty 的 printWrap 同样在 index
-        // 前后保存、恢复语义区）。
+        // 软折行不是行尾：133;I 的输入区折到下一行还是输入，所以在 index
+        // 前后保存、恢复语义区。
         self.index();
         let left = self.left;
         let screen = self.screen_mut();
@@ -606,7 +604,7 @@ impl State {
     }
 
     /// 宽字符在最后一列放不下、要折到下一行时，这一格写成 spacer head。和普通格子一样带当前样式、
-    /// 语义区和超链接（libghostty 用 `writeCell(0, .spacer_head)` 写），所以背景色延续到行尾。
+    /// 语义区和超链接，所以背景色延续到行尾。
     /// 在右边距上放不下时写成同样的空格，不是 spacer head：那一行没有软换行。
     fn put_spacer_head(&mut self, y: u16, x: usize) {
         let wide = if x == self.cols_usize() - 1 {
@@ -623,7 +621,7 @@ impl State {
         }
     }
 
-    /// 这一行不再接到下一行（libghostty 的 `cursorResetWrap`）：去掉软换行，下一行不再算续行，行尾留着的
+    /// 这一行不再接到下一行：去掉软换行，下一行不再算续行，行尾留着的
     /// spacer head 清掉。
     fn reset_wrap(&mut self, y: u16) {
         let (cols, rows, blank) = (self.cols_usize(), self.rows, self.blank());
@@ -662,10 +660,9 @@ impl State {
     }
 
     /// CUB、BS：左移。光标在左边距或它右边时停在左边距，在左边距左边时停在第 0 列（xterm 的
-    /// `CursorBack`；libghostty 不看左边距，差异清单 cub-left-margin）。
+    /// `CursorBack`；差分测试的对照不看左边距，差异清单 cub-left-margin）。
     ///
-    /// DECAWM 开着、又开了反向折行时，到了左边距接着退到上一行的右边距（和 libghostty 的
-    /// `cursorLeft` 一样）：
+    /// DECAWM 开着、又开了反向折行时，到了左边距接着退到上一行的右边距：
     /// - ?45：只退进软换行接过来的上一行，到滚动区顶行为止。光标本来就在顶行或更上面、又在左边距时，
     ///   直接去滚动区左上角；
     /// - ?1045（优先）：不管上一行是不是软换行；退过滚动区顶行时绕到底行的右边距，到第 0 行为止。
@@ -778,8 +775,7 @@ impl State {
         c.pending_wrap = false;
     }
 
-    /// 定位到的列：DECOM 打开时相对左边距、不超过右边距，否则不超过屏幕右边（libghostty 的
-    /// setCursorPos）。
+    /// 定位到的列：DECOM 打开时相对左边距、不超过右边距，否则不超过屏幕右边。
     fn origin_col(&self, x: u16) -> u16 {
         if self.modes.get(Mode::Origin) {
             x.saturating_add(self.left).min(self.right)
@@ -789,7 +785,7 @@ impl State {
     }
 
     /// VPA、VPR：列不动。DECOM 打开时传给 `goto` 的是相对左边距的列号（xterm 的 CursorSet 加
-    /// CursorCol）；libghostty 传的是绝对列号，有左边距时光标会右移（差异清单 origin-relative-moves）。
+    /// CursorCol）；差分测试的对照传的是绝对列号，有左边距时光标会右移（差异清单 origin-relative-moves）。
     pub(crate) fn goto_row(&mut self, y: u16) {
         self.goto(self.col_for_report(), y);
     }
@@ -814,7 +810,7 @@ impl State {
         }
     }
 
-    /// CR：回到左边距。光标在左边距左边、又没开 DECOM 时回到第 0 列（libghostty 的 carriageReturn）。
+    /// CR：回到左边距。光标在左边距左边、又没开 DECOM 时回到第 0 列。
     pub(crate) fn carriage_return(&mut self) {
         let left = self.left;
         // 没有左边距时（常见情况）不用看光标和 DECOM。
@@ -828,7 +824,7 @@ impl State {
         c.pending_wrap = false;
     }
 
-    /// BS：左移一格。处于 pending wrap 时也左移（光标此时在最后一列，和 libghostty、xterm 一致）。
+    /// BS：左移一格。处于 pending wrap 时也左移（光标此时在最后一列，和 xterm 一致）。
     pub(crate) fn backspace(&mut self) {
         self.cursor_left(1);
     }
@@ -854,7 +850,7 @@ impl State {
             self.screen_mut().cursor.y += 1;
         }
         // 在提示符或输入区里换行、折行：新的光标行算提示符的续行。不少 shell 的续行不发 133;P;k=s，
-        // libghostty 的 index 也这样补（用错了由 133;C 纠正，见 `osc_semantic`）。133;I 开始的输入区
+        // 所以这样补（用错了由 133;C 纠正，见 `osc_semantic`）。133;I 开始的输入区
         // 到这里就结束了，回到输出，新行不标。
         let screen = self.screen_mut();
         if screen.cursor.semantic != Semantic::Output {
@@ -871,7 +867,7 @@ impl State {
     }
 
     /// RI：上移一行，到滚动区顶部时往下滚。光标在左右边距外面时在顶部停住，不滚动。往下滚的时候光标
-    /// 没动，pending wrap 留着（libghostty 的 scrollDown 保存、恢复它），否则清掉。
+    /// 没动，pending wrap 留着，否则清掉。
     pub(crate) fn reverse_index(&mut self) {
         let (x, y) = (self.screen().cursor.x, self.screen().cursor.y);
         let top = self.top;
@@ -885,8 +881,7 @@ impl State {
         }
     }
 
-    /// HT：到下一个 tab stop，最远到右边距；已经在右边距或它右边时不动（libghostty 的
-    /// horizontalTab）。
+    /// HT：到下一个 tab stop，最远到右边距；已经在右边距或它右边时不动。
     pub(crate) fn tab(&mut self, n: u16) {
         let right = self.right as usize;
         for _ in 0..n.max(1) {
@@ -899,8 +894,7 @@ impl State {
         }
     }
 
-    /// CBT：到上一个 tab stop，最远到第 0 列，DECOM 打开时到左边距（libghostty 的
-    /// horizontalTabBack）。
+    /// CBT：到上一个 tab stop，最远到第 0 列，DECOM 打开时到左边距。
     pub(crate) fn back_tab(&mut self, n: u16) {
         let lim = if self.modes.get(Mode::Origin) {
             self.left as usize
@@ -926,8 +920,7 @@ impl State {
     ///
     /// 滚动区从第 0 行开始时，移出去的行进 scrollback：整屏的话整个活动区上移；不到最后一行的话
     /// （底部有固定状态栏的程序），滚动区下面的行原地不动，空行补在滚动区底部。没有 scrollback 时
-    /// （alt screen，或上限是 0）只有整屏走这条路，其他情况原地转动滚动区。这些都跟 libghostty 的
-    /// index / scrollUp（cursorScrollAbove）。
+    /// （alt screen，或上限是 0）只有整屏走这条路，其他情况原地转动滚动区。
     ///
     /// 有左右边距时只搬边距之间的格子，不进 scrollback（见 `shift_cols`）。
     pub(crate) fn scroll_up(&mut self, n: u16, keep_wrap: bool) {
@@ -985,10 +978,9 @@ impl State {
     }
 
     /// 有左右边距时的 `rotate_rows`：`[top, bottom]` 这几行只有 `[left, right]` 这几列的格子上移 `n`
-    /// 行（n < 0 为下移），空出来的格子用 `blank` 补。行本身不动，软换行、提示符这些行的标记都留着
-    /// （libghostty insertLines / deleteLines 的 left_right 分支）。
+    /// 行（n < 0 为下移），空出来的格子用 `blank` 补。行本身不动，软换行、提示符这些行的标记都留着。
     ///
-    /// 搬之前每一行先照 libghostty 的 rowWillBeShifted 处理边界：被左边距或右边距切成两半的宽字符，
+    /// 搬之前每一行先处理边界：被左边距或右边距切成两半的宽字符，
     /// 两半都改成空的窄格（样式留着）；右边距在最后一列、或者左边距在第 0、1 列时，行尾的 spacer head
     /// 改成窄格（它对应的宽字符会被搬走或者清掉）。
     ///
@@ -1034,16 +1026,15 @@ impl State {
 
     /// `[top, bottom]` 里的行上移 `n` 行（n < 0 为下移），空出来的行清空。只换行元数据。
     ///
-    /// 挪过的行默认不再是软换行或续行，行尾的 spacer head 改成窄格（libghostty 的 insertLines /
-    /// deleteLines 在整行宽的滚动区里这样做，见它的 rowWillBeShifted；SU、SD、RI、IL、DL 都走它们）；
-    /// `keep_wrap` 时都保留，是 LF 到滚动区底部的情况（libghostty 的 cursorScrollRegionUp 只重置补出来
-    /// 的空行）。滚动区上面那一行的 WRAPPED 都不动。
+    /// 挪过的行默认不再是软换行或续行，行尾的 spacer head 改成窄格（整行宽的
+    /// 滚动区里 SU、SD、RI、IL、DL 都这样）；`keep_wrap` 时都保留，是 LF 到滚动区底部的情况（只重置
+    /// 补出来的空行）。滚动区上面那一行的 WRAPPED 都不动。
     fn rotate_rows(&mut self, top: u16, bottom: u16, n: i32, blank: Cell, keep_wrap: bool) {
         let (stable_top, stable_bottom) = (self.active_stable(top), self.active_stable(bottom));
         self.rotate_selection(stable_top, stable_bottom, n);
-        // LF 到滚动区底部时，libghostty 把区内的跟踪点跟着内容上移，顶行上的挪到滚动区上面那一行，
-        // 在页的第一行上的只把列归零（cursorScrollRegionUp，Screen.zig:1397-1403），sotty 不知道它的页怎么分，
-        // 只在整个屏幕的第一行上这样做（sotty-vt.md §9 第 11 项）；IL、DL、SU、SD 只换行、
+        // LF 到滚动区底部时，区内的跟踪点跟着内容上移，顶行上的挪到滚动区上面那一行，在整个屏幕的
+        // 第一行上的只把列归零（差分测试的对照是在它每页的第一行上归零，sotty 的页和它分得不一样，
+        // 见 sotty-vt.md §9 第 11 项）；IL、DL、SU、SD 只换行、
         // 不动跟踪点。视口 pin 是跟踪点，回到底部后也留在原处，之后 reflow 时它所在的行至少写一格。
         if keep_wrap && n > 0 && !self.alt_active {
             let first = self.primary.pages.first_stable();
@@ -1206,7 +1197,7 @@ impl State {
             }
             Erase::All => {
                 // 主屏上最后一个有文字的行是 OSC 133 提示符（或它的续行）时，先把屏幕内容推进 scrollback
-                // 再清屏：在提示符下按 ^L 不丢输出（libghostty 的做法，见差异清单 ed2-scrollback）。
+                // 再清屏：在提示符下按 ^L 不丢输出（见差异清单 ed2-scrollback）。
                 // ED 3 之后还没写过字（`clear` 发的 ESC[3J ESC[H ESC[2J）就不推：程序刚清掉
                 // scrollback，再推进去违背本意（差异清单 ed2-after-ed3）。
                 let push = if !self.alt_active && self.ends_at_prompt() {
@@ -1267,7 +1258,7 @@ impl State {
         self.graphics.clear_screen(alt, top, cell_px);
     }
 
-    /// 光标在不在提示符上，照 libghostty 的 `cursorIsAtPrompt`：alt screen 上总是否；光标行有提示符
+    /// 光标在不在提示符上：alt screen 上总是否；光标行有提示符
     /// 标记（133;A 的行或续行），或者光标的语义区是提示符或输入，就算在。
     pub(crate) fn cursor_at_prompt(&self) -> bool {
         if self.alt_active {
@@ -1279,7 +1270,7 @@ impl State {
         c.semantic != Semantic::Output || row.flags.intersects(RowFlags::PROMPT_ROWS)
     }
 
-    /// ⌘K（宿主调用，不是控制序列），照 libghostty 的 `Termio.clearScreen`。alt screen 上不动；
+    /// ⌘K（宿主调用，不是控制序列）。alt screen 上不动；
     /// 否则清掉选区和 scrollback，再看光标：在提示符或输入区就整屏清空，由宿主让 shell 重画
     /// 提示符；不在就删掉光标行以上的行，光标行成为第 0 行，并删掉全部 kitty 图片。
     pub(crate) fn clear_to_start(&mut self) -> ClearOutcome {
@@ -1291,14 +1282,14 @@ impl State {
         let c = self.screen().cursor;
         if self.cursor_at_prompt() {
             // 不走 ED 2 的提示符启发式，那会把屏幕推进刚清空的 scrollback（差异清单
-            // clear-to-start-at-prompt）。保护照 ED 2 的规则（libghostty 这里调 eraseDisplay）。
+            // clear-to-start-at-prompt）。保护照 ED 2 的规则。
             let blank = self.blank();
             let protect = self.screen().erase_skips_protected(false);
             self.clear_active(blank, protect);
             return ClearOutcome::ClearedAtPrompt;
         }
         // 先删图再删行：光标行以上的行里锚着的摆放要连同图片一起删掉。反过来的话，删行时那些摆放
-        // 先被当成 scrollback 里的摆放删掉，图片留下来成了没摆放的图（libghostty 删行时把这些摆放
+        // 先被当成 scrollback 里的摆放删掉，图片留下来成了没摆放的图（另一种做法是删行时把这些摆放
         // 挪到第 0 行，随后的 d=A 照样删得到）。
         let alt = self.alt_active;
         self.graphics.delete_all(alt);
@@ -1322,8 +1313,8 @@ impl State {
         pages.first_stable() + (pages.history() + y as usize) as u64
     }
 
-    /// 从活动区底部往上，先碰到带提示符标记的行，还是先碰到有文字的行（libghostty eraseDisplay 的
-    /// 判断：没有文字的行跳过，带标记的空行也算提示符）。
+    /// 从活动区底部往上，先碰到带提示符标记的行，还是先碰到有文字的行（没有文字的
+    /// 行跳过，带标记的空行也算提示符）。
     fn ends_at_prompt(&self) -> bool {
         let screen = self.screen();
         let tail = screen.pages.tail();
@@ -1351,7 +1342,7 @@ impl State {
 
     fn clear_screen_row(&mut self, y: u16, cols: usize, blank: Cell, protect: bool) {
         if protect {
-            // 只清没受保护的格子，行的属性（软换行、续行、提示符标记）都留着（libghostty 的 clearRows）。
+            // 只清没受保护的格子，行的属性（软换行、续行、提示符标记）都留着。
             self.screen_mut()
                 .row_mut(y)
                 .fill_unprotected(0, cols, blank);
@@ -1381,7 +1372,7 @@ impl State {
         let mut to = (x + n.max(1) as usize).min(cols);
         if r.cells[from].wide() == Wide::SpacerTail {
             if protect {
-                // 起点切开的宽字符整个清掉，受保护也一样（libghostty 先 splitCellBoundary，不看保护）。
+                // 起点切开的宽字符整个清掉，受保护也一样。
                 r.fill(from - 1, from + 1, blank);
             } else {
                 from -= 1;
@@ -1391,13 +1382,13 @@ impl State {
             to += 1;
         }
         r.erase(from, to, blank, protect);
-        // 擦掉的格子不再接到下一行（libghostty 的 eraseChars 也调 cursorResetWrap）。
+        // 擦掉的格子不再接到下一行。
         self.reset_wrap(y);
     }
 
     /// DCH、ECH 从第 `x` 列（0 或 1）动第 `y` 行，而行首是从上一行折下来的宽字符（本行是续行）时，
-    /// 上一行行尾的 spacer head 用 `blank` 清掉（libghostty 的 splitCellBoundary）。第 0 行的上一行在
-    /// scrollback 里，libghostty 的 `page_pin.up(1)` 也会走到那里。
+    /// 上一行行尾的 spacer head 用 `blank` 清掉。第 0 行的上一行在
+    /// scrollback 里，也照样清。
     fn split_wrapped_wide(&mut self, x: usize, y: u16, blank: Cell) {
         let cols = self.cols_usize();
         let screen = self.screen_mut();
@@ -1414,7 +1405,7 @@ impl State {
     }
 
     /// ICH：在光标处插入 `n` 个空格，右边到右边距的内容右移（移出右边距的丢掉）。光标在左右边距外面
-    /// 时不动（libghostty 的 insertBlanks）。
+    /// 时不动。
     pub(crate) fn insert_chars(&mut self, n: u16) {
         let (cols, left, right) = (self.cols_usize(), self.left, self.right);
         let end = right as usize + 1;
@@ -1427,7 +1418,7 @@ impl State {
         }
         let x = x as usize;
         let mut r = screen.row_mut(y);
-        // 光标在宽字符的右半格上才拆开它；在首格上时整个字符往右挪（libghostty 的 insertBlanks）。
+        // 光标在宽字符的右半格上才拆开它；在首格上时整个字符往右挪。
         split_wide_at(&mut r, x, blank);
         // 右边距上的宽字符，右半格在边距外面，挪动或者清掉都会落单，先整个清掉。
         if end < cols && r.cells[end - 1].wide() == Wide::Wide {
@@ -1438,12 +1429,12 @@ impl State {
         repair_wide(&mut r, end - 1, end, blank);
     }
 
-    /// DCH。删除区间的两条边界和行尾照 libghostty 的 `splitCellBoundary` 处理：只拆开会被切成
+    /// DCH。删除区间的两条边界和行尾这样处理：只拆开会被切成
     /// 两半的宽字符（边界落在它的后半格上）。原先边界上的宽字符首格也会被清掉，`a中\r\e[P` 删掉
     /// `a` 之后 `中` 跟着没了（复查发现，readline、zsh 在中文前面删字符都会碰到）。
     ///
     /// 有左右边距时只动光标到右边距这一段。光标在边距外面时什么都不做，pending wrap 也留着
-    /// （libghostty 的 deleteChars 在清它之前就返回了；ICH 不一样，先清）。
+    /// （在清它之前就返回；ICH 不一样，先清）。
     pub(crate) fn delete_chars(&mut self, n: u16) {
         let (cols, left, right) = (self.cols_usize(), self.left, self.right);
         let end = right as usize + 1;
@@ -1467,7 +1458,7 @@ impl State {
             r.set(cols - 1, blank);
         }
         r.shift_left(x, end, n, blank);
-        // 这一行不再接到下一行（libghostty 的 deleteChars 也总是去掉软换行）。
+        // 这一行不再接到下一行（总是去掉软换行）。
         self.reset_wrap(y);
     }
 
@@ -1492,7 +1483,7 @@ impl State {
     }
 
     /// DECALN：整屏填 E，光标回原点，滚动区和左右边距复位，关掉 DECOM。SGR 属性清掉、前景和背景色留着
-    /// （xterm 的 resetRendition 和 libghostty 的 decaln 一样）。E 用这个样式，照 libghostty；xterm 填的 E
+    /// （和 xterm 的 resetRendition 一样）。E 用这个样式；xterm 填的 E
     /// 是默认色、不带属性（`ScrnFillRectangle` 的 keepColors 是 False）。
     pub(crate) fn screen_alignment(&mut self) {
         let (cols, rows) = (self.cols_usize(), self.rows);
@@ -1576,8 +1567,8 @@ fn write_char(
     }
 }
 
-/// 左右边距把宽字符切成两半时，第 `x` 格（其中一半）改成空的窄格，样式留着（libghostty
-/// rowWillBeShifted 只清码点和宽窄标记）。超链接也去掉：空格子上的链接点不到（libghostty 留着，差异
+/// 左右边距把宽字符切成两半时，第 `x` 格（其中一半）改成空的窄格，样式留着（只清
+/// 码点和宽窄标记）。超链接也去掉：空格子上的链接点不到（差分测试的对照留着，差异
 /// 清单 `margin-split-wide-drops-link`）。
 fn empty_half(r: &mut RowMut<'_>, x: usize) {
     let mut cell = r.cells[x].with_char('\0', Wide::Narrow);
@@ -1593,8 +1584,7 @@ fn split_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     }
 }
 
-/// 要往 `x` 写东西之前：如果它是宽字符的一半，把另一半清成 `blank`（带当前背景色；libghostty 的
-/// writeCell 用 `blankCell` 清）。`x` 本身马上会被覆盖。
+/// 要往 `x` 写东西之前：如果它是宽字符的一半，把另一半清成 `blank`（带当前背景色）。`x` 本身马上会被覆盖。
 #[inline]
 fn clear_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     if x >= r.cells.len() {
@@ -1615,7 +1605,7 @@ fn clear_wide_at(r: &mut RowMut<'_>, x: usize, blank: Cell) {
     }
 }
 
-/// `[from, to)` 里落单的宽字符半格换成 `blank`（插入删除之后用；libghostty 用光标的背景色清格子）。
+/// `[from, to)` 里落单的宽字符半格换成 `blank`（插入删除之后用）。
 fn repair_wide(r: &mut RowMut<'_>, from: usize, to: usize, blank: Cell) {
     let cols = r.cells.len();
     for x in from..to.min(cols) {
@@ -1660,9 +1650,9 @@ struct ClusterTail {
 }
 
 /// 在第 0、1 列写一个 `width` 格的字符，会不会拆掉从上一行折下来的宽字符（这时上一行行尾的
-/// spacer head 要改成窄格）。照 libghostty `printCell` 的条件：窄字盖住宽字符首格，任何字盖住
+/// spacer head 要改成窄格）。条件是：窄字盖住宽字符首格，任何字盖住
 /// 尾格，或者宽字符的右半格落在第 1 列的宽字符首格上；换成另一个同样宽的字符时结构不变，不算。
-/// libghostty 不看上一行是不是软换行，也只看活动区里的上一行，调用方只在 `y > 0` 时调用。
+/// 不看上一行是不是软换行，也只看活动区里的上一行，调用方只在 `y > 0` 时调用。
 fn breaks_wrapped_wide(r: &RowMut<'_>, x: usize, width: usize) -> bool {
     let cols = r.cells.len();
     match r.cells[x].wide() {
@@ -1672,7 +1662,7 @@ fn breaks_wrapped_wide(r: &RowMut<'_>, x: usize, width: usize) -> bool {
     }
 }
 
-/// 一个字符占几格。Latin-1 一律 1 格（和 libghostty 一致）。
+/// 一个字符占几格。Latin-1 一律 1 格。
 #[inline]
 pub(super) fn char_width(c: char) -> usize {
     if (c as u32) <= 0xff {

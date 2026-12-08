@@ -23,7 +23,7 @@ pub(crate) struct Cursor {
 }
 
 impl Cursor {
-    /// 换语义区（libghostty 的 `cursorSetSemanticContent`）。133;I 的"到行尾结束"只对它自己开始的
+    /// 换语义区。133;I 的"到行尾结束"只对它自己开始的
     /// 输入区有效，换别的语义区就清掉。
     pub(crate) fn set_semantic(&mut self, semantic: Semantic) {
         self.semantic = semantic;
@@ -38,7 +38,7 @@ pub(crate) struct KittyKeyboard {
     stack: Vec<u8>,
 }
 
-/// 栈深上限，超过时丢掉最老的一项（kitty 的做法）。
+/// 栈深上限，超过时丢掉最老的一项。
 const KITTY_STACK_MAX: usize = 16;
 
 impl KittyKeyboard {
@@ -73,7 +73,7 @@ impl KittyKeyboard {
     }
 }
 
-/// 最近一次打开字符保护用的是哪种（libghostty 的 `ProtectedMode`）。关掉保护（DECSCA 0、EPA）不改它，
+/// 最近一次打开字符保护用的是哪种。关掉保护（DECSCA 0、EPA）不改它，
 /// 只有 DECSTR、RIS 改回 `Off`：ED、EL、ECH 是否跳过受保护的格子看的是它。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Protection {
@@ -104,7 +104,7 @@ pub(crate) struct Screen {
     pub(crate) scrolled: i32,
     pub(crate) kitty: KittyKeyboard,
     pub(crate) protection: Protection,
-    /// 视口 pin（libghostty 的 `viewport_pin`）：视口停在中间时是视口顶行；滚到顶或回到底部时留在
+    /// 视口 pin：视口停在中间时是视口顶行；滚到顶或回到底部时留在
     /// 原处。resize 时当作跟踪点，reflow 时它所在的行至少写一格。所在的行被修剪掉时按第一行第 0 列算
     /// （[`Screen::viewport_pin`]）。alt screen 没有 scrollback，它的一直是第一行。
     pub(crate) viewport_pin: Tracked,
@@ -125,7 +125,7 @@ impl Screen {
         }
     }
 
-    /// 视口 pin，所在的行被修剪掉时挪到第一行第 0 列（libghostty 把被删的行上的 pin 挪到剩下的第一行
+    /// 视口 pin，所在的行被修剪掉时挪到第一行第 0 列（剩下的第一行
     /// 开头）。
     pub(crate) fn viewport_pin(&self) -> Tracked {
         let first = self.pages.first_stable();
@@ -175,7 +175,7 @@ impl Screen {
     }
 
     /// ED、EL 要不要跳过受保护的格子：DECSED、DECSEL（`selective`）总是跳过；ED、EL 只在最近一次打开
-    /// 保护用的是 SPA 时跳过（libghostty 的 eraseLine、eraseDisplay）。
+    /// 保护用的是 SPA 时跳过。
     #[inline]
     pub(crate) fn erase_skips_protected(&self, selective: bool) -> bool {
         selective || self.protection == Protection::Iso

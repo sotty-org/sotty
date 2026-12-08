@@ -3,7 +3,7 @@
 > 2026-10-21 起草，基于 main 9a450ce4。用户已选方案 B（见 `docs/research/app-shell-architecture.md`）。
 > 本文只是设计，没有改代码。§3 的接口是提案，由 orchestrator 定。
 > 标注：【事实】来自读代码或文档；【实测】是本机跑出来的数；【推断】是判断，没验证；【待验证】写明了怎么验证。
-> 文件位置：不带目录的 `app.rs:123` 指 `crates/sotty-app/src/`；Ghostty 的路径对应 commit 765ea37。
+> 文件位置：不带目录的 `app.rs:123` 指 `crates/sotty-app/src/`。
 
 ## 0. 摘要
 
@@ -21,7 +21,7 @@
   - 提示框全部改成异步，不再用 `runModal`。
   - 头文件手写，配上布局断言测试，不用 cbindgen。
 - **构建**（§4）。
-  - 照 Ghostty 的做法：先 `cargo build` 出 staticlib 和 sotty-cli，再用 `xcodebuild` 编 Swift 工程并链接。
+  - 先 `cargo build` 出 staticlib 和 sotty-cli，再用 `xcodebuild` 编 Swift 工程并链接。
   - workspace 根目录的 `cargo build`、`cargo test`、`cargo clippy` 不碰 Swift，照常能跑。
 - **迁移分 7 个阶段**（§5）。每个阶段结束时 main 都能日常使用；默认入口在第 6 阶段才切到 Swift。
   - 【推断】合计约 12–16 人周（§5）。多人并行时，日历时间约 6–8 周。
@@ -99,7 +99,7 @@
 
 - 精确的 present 时刻控制和上屏反馈（presentedTime），可以用来量端到端延迟。
 - CAMetalDisplayLink：按 deadline 取 drawable、在截止前才画。
-- IOSurface：可以和其他进程或 layer 共享画面（Ghostty 用 IOSurface 作为 `layer.contents`，是为了在渲染线程上画；Sotty 在主线程画，用不上）。
+- IOSurface：可以和其他进程或 layer 共享画面（拿 IOSurface 作为 `layer.contents` 的好处是能在渲染线程上画；Sotty 在主线程画，用不上）。
 - Metal 4（macOS 26+）的命令分配器和残留集：Sotty 每帧只有几个 draw，收益小。
 - MTLIOCommandQueue：面向大资源流式加载，终端用不上。
 
@@ -156,11 +156,11 @@
 #### 1.2.1 默认开不开：真窗口测量（2026-10-23）
 
 结论：**待定**。sotty-f6 先定过"默认 run loop + `desired_maximum_frame_latency` 2"，后来撤回（2026-10-23）：当时只看了打字延迟一项。还缺下面几项，齐了以后几个方案放在一起比，交给用户定：
-- ghostty 默认跟 vsync 的理由（kernel panic、DisplayLink 外接屏）和它对我们适不适用，见本节末尾"ghostty 的 window-vsync"；
-- ghostty 式的"只在有变化时才跑 display link"，加上"空闲时回显马上画"的混合方案；
+- 默认跟 vsync 的常见理由（kernel panic、DisplayLink 外接屏）对我们适不适用，见本节末尾"默认跟 vsync 的理由"；
+- "只在有变化时才跑 display link"，加上"空闲时回显马上画"的混合方案；
 - 空闲 CPU（显示器亮着和睡着分开比，加一个对照组）；
 - 内存：每遍的 phys_footprint，frame latency 1 和 2 差的那块 drawable；
-- GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（ghostty #14068 的教训：每次唤醒画一帧比跟 vsync 费 GPU）；
+- GPU：每种方案每秒 present（或 command buffer 提交）几次、GPU 时间多少，场景包括持续输出、突发输出，以及没焦点的窗口持续输出（没焦点的窗口每次唤醒画一帧，一阵输出就是一串 Metal 提交，比跟 vsync 费 GPU）；
 - 和 Ghostty 并排比：同一台机器、同一份时间表，Ghostty 作对照组（docs/design/direction.md §4）。winit 版已经退休（2026-10-23 用户定），下面表里 winit 那一遍只是历史记录；
 - link 模式 cat 段每秒 6 千到 2.9 万次 tick，修掉以后再量一次（下面的推断）；
 - 这次只覆盖了一种情形：只在 120 Hz 的外接屏上、只在接电源时量过；窗口不是 key、不在前台（cat 段最忙的线程 PRI 31，前台 app 是 47）。60 Hz 内建屏、电池、前台窗口都没量。
@@ -201,13 +201,13 @@ cat 期间打字，按键到上屏 p50 / p90（ms），以及 cat 段的 CPU 和
 - 四种 Swift 配置之间的差别，没有大过同一配置遍与遍之间的差别。Swift 都比 winit 那一遍慢，但 winit 只有 1 遍，【待验证】。winit 退休以后不再补，下次改成 3 遍 Ghostty 和 3 遍 runloop fl 2。
 - link 的 tick 每秒 6 千到 2.9 万次【推断，读代码】：`ProxyListener::wakeup` 的 gate 在主线程处理 `Wakeup` 时就重置了。runloop 那条路主线程每帧阻塞在取 drawable 上，一帧里的唤醒合成一次；link 那条路两次 vsync 之间主线程是空的，PTY 线程每持一次锁就能再唤醒一次，多烧 10–20 个百分点的 CPU。已改（dev/sotty-wakeup-gate）：窗口要画的 pane，gate 拿到这一帧开画才放（sotty-app.md"合并唤醒"）。改后的 tick 和 CPU 还没在真窗口里量。
 
-ghostty 的 window-vsync（sotty-b1 2026-10-23 查）：
-- 【事实】`Config.zig` 的说明："out-of-sync rendering on macOS can cause kernel panics (macOS 14.4+) and performance issues for external displays over some hardware such as DisplayLink"。出处是 PR #1763（2024-05-14，"config: default window-vsync to true"），正文写 "Fixes #1409, Fixes macOS 14.4,14.5 kernel panics"。
-- 【事实】#1409 是 DisplayLink 扩展坞（USB 虚拟显示）上的外接屏输入卡顿 100–200 ms。有用户 2024-05-08 回报打开 `window-vsync` 以后不卡了。2025-03 另一位用户在 macOS 15.3.2 上说，vsync 开、关都卡几十到上百毫秒，iTerm 和系统自带的 Terminal 也一样，他归因于 DisplayLink 本身（它靠录屏把像素经 USB 送出去）。kernel panic 那一半没有找到 issue、discussion 或者 panic 日志，只有 PR 正文这一句。【未核实】
-- 【事实】当时（PR #1763 合并时的 `renderer/Metal.zig:484`）`window-vsync` 关掉的意思是 `CAMetalLayer.displaySyncEnabled = false`：present 不等显示器刷新（会撕裂），渲染线程每次唤醒就画。打开时由 CVDisplayLink 触发画帧。
+默认跟 vsync 的理由（sotty-b1 2026-10-23 查）：
+- 【事实】常见的说法是："out-of-sync rendering on macOS can cause kernel panics (macOS 14.4+) and performance issues for external displays over some hardware such as DisplayLink"，也就是 macOS 14.4、14.5 上的 kernel panic 和 DisplayLink 外接屏的问题。
+- 【事实】DisplayLink 那一半是 DisplayLink 扩展坞（USB 虚拟显示）上的外接屏输入卡顿 100–200 ms，打开 vsync 以后有用户回报不卡了。2025-03 另一位用户在 macOS 15.3.2 上说，vsync 开、关都卡几十到上百毫秒，别的终端也一样，他归因于 DisplayLink 本身（它靠录屏把像素经 USB 送出去）。kernel panic 那一半没有找到 issue、discussion 或者 panic 日志，只有这一句说法。【未核实】
+- 【事实】那里说的"不跟 vsync"，意思是 `CAMetalLayer.displaySyncEnabled = false`：present 不等显示器刷新（会撕裂），渲染线程每次唤醒就画；跟 vsync 时由 CVDisplayLink 触发画帧。
 - 【事实】我们没有关 display sync：sotty-render 用 `PresentMode::Fifo`（`renderer.rs:368`），wgpu-hal 30.0.1 对 Fifo 设 `displaySyncEnabled = true`（`metal/surface.rs:261`），`nextDrawable` 按刷新放行。runloop 那条路只是不等 display link 回调就开画，present 照样跟 vsync。
 - 【推断】所以那条警告说的"不同步渲染"（关掉 display sync、立即 present）和我们的 runloop + Fifo 不是一回事。DisplayLink 扩展坞上的表现和 kernel panic 都没有在我们这边验证过，手头也没有这种扩展坞。
-- 【事实】ghostty 现在（本地 765ea37a）已经不用 CAMetalLayer present 了，改成画进 IOSurface、再设 `CALayer.contents`（`renderer/metal/IOSurfaceLayer.zig`）。`window-vsync` 只决定有没有 CVDisplayLink。2026-08 起 display link 只在"可见、并且有 cell 变化或动画"时跑，空闲时停掉（#14035，`generic.zig` 的 `syncDisplayLink`）。#14068 又让没焦点的窗口有变化时也跟 vsync：原来没焦点的窗口每次 PTY 唤醒都画一帧，一阵输出就是一串 Metal 提交，比跟 vsync 的更费 GPU。
+- 【事实】另一种做法：不用 CAMetalLayer present，画进 IOSurface、再设 `CALayer.contents`，vsync 开关只决定有没有 CVDisplayLink；display link 只在"可见、并且有 cell 变化或动画"时跑，空闲时停掉；没焦点的窗口有变化时也跟 vsync，因为没焦点的窗口每次 PTY 唤醒都画一帧的话，一阵输出就是一串 Metal 提交，比跟 vsync 的更费 GPU。
 
 第一次测量（同一天，204b4897，各 2 遍）作废：`-SottyDisplayLink NO` 是字符串，当时的代码用 `as? Bool` 读不出来，落到默认的开，标成 runloop 的两遍其实也在跟 vsync。那次得出的"display link 在 cat 期间 p90 好 17–25 ms"不成立，4 遍其实是同一配置，差别全是遍与遍之间的波动（README.md）。
 
@@ -401,7 +401,7 @@ sotty-app（bin，winit 前端，保留原名）    sotty-ffi（staticlib + rlib
   - 代价【推断，没测】：不经过恢复点的插入在取消后第一次会被丢：字符检视器；听写快捷键改成按两下 Control 或 Command 时的听写。漏调 `key_began` 的后果是输入法的输入一直被丢，直到拿到焦点或鼠标按下。都写在头文件 `IME_CANCEL` 的注释里。sotty-e2 在手动清单里加两步：第三方输入法组字到一半按 ⌘} 切 tab；切 tab 后直接用字符检视器。
   - Swift 侧（`TextInput.swift`、`TerminalView.swift`、`KeyTranslation.isFunctionKeyPress`）：`keyDownWithInputMethod` 在取到按键字段之后、`interpretKeyEvents` 之前调 `sotty_window_key_began`；`flagsChanged` 只在 fn 按下时调。
     - 【实测】`testEachKeyBeginsBeforeTheInputMethodSeesIt`：keyDown 里的顺序是 began、预编辑、按键；只有提交的标点也先 began；fn 按下记一次；松开 fn、按下和松开 ⌘、按下 ⌃、按着 fn 时按 ⌘ 都不记；keyDown 以外的提交不记。变异 bar57 共 6 处，各自都让这个测试失败：keyDown 不调、调在 `interpretKeyEvents` 之后、flagsChanged 不调、任何 flagsChanged 都调、松开 fn 也调、按着 fn 时别的修饰键也调。【限制】窗口控制器里转给 `sotty_window_key_began` 的那行没有测试覆盖，原因同第三组。
-  - 头文件里 Ghostty kitty 编码的引用补上 `key_encode.zig:225-232`（文字里有控制字符或开着 report_all 时走的分支，同样原样写出）。
+  - 头文件里 kitty 编码的说明补上一个分支：文字里有控制字符或开着 report_all 时，同样原样写出。
   - Swift 侧（`macos/SottyShell/Dialog.swift`、`Runtime.swift`）：
     - 挂不上就当场回报（确认框按取消）：窗口不在屏幕上也没有最小化、挂着别人的 sheet、JSON 不对。回报传 app 句柄，不传窗口：窗口释放以后收起的 sheet 照样回报，Rust 发现 id 对应的窗口已经没了就丢掉；app 释放以后不再回报。
     - 挂着的是自己刚收起的 sheet（DISMISS 之后、或者用户刚点了按钮，收起动画还没完）时，新来的先记下，等完成回调或 `didEndSheet` 通知时再挂（ac9 复查：否则挂着粘贴确认时按 ⌘Q，退出确认会被当场答成不退）。
@@ -412,19 +412,19 @@ sotty-app（bin，winit 前端，保留原名）    sotty-ffi（staticlib + rlib
   - 只做 `sotty_window_ime_preedit(win, text, sel_location, sel_length)` 和 `sotty_window_ime_commit(win, text)`。`key_is_binding` 放到菜单那组。
   - 不加草案里的 `sotty_window_ime_rect` 查询：Swift 记下最近一次 `SET_IME_RECT`，在 firstRect 里用。这个矩形有预编辑时是插入点所在的格子，没有时是光标格子，每帧画完后才算。所以 setMarkedText 之后马上来的 firstRect 拿到的是上一帧的位置：第一次输入时是光标格子，也就是预编辑开始的地方。
   - selectedRange 原样传 UTF-16 的值，由 Rust 换成字节偏移：越界的截到末尾，NSNotFound 时插入点在末尾，落在代理对中间的往前取整。replacementRange 不传，因为终端里没有可以替换的已提交文本。
-  - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】Ghostty 也是这样：`insertText` 把提交的文字当作按键发出（SurfaceView_AppKit.swift:2120-2123，Ghostty 765ea37a），编码器在 legacy 和 kitty 模式下都直接写 UTF-8（key_encode.zig:549、197-200）。sotty-vt 的 `encode_text` 也是原样写，所以没有差异要登记。
+  - commit 的文字原样写给 pane：换行就是回车，不加 bracketed paste。【事实】sotty-vt 的 `encode_text` 在 legacy 和 kitty 模式下都原样写 UTF-8，和对照实现没有差异要登记。
   - IME_CANCEL：Rust 已经清掉了预编辑。约定 Swift 在 discardMarkedText 期间忽略输入法同步回调的 setMarkedText 和 insertText。这比 winit 前端的 `ime_suppressed` 窄（winit 一直挡到 Ime::Disabled），第三方输入法在 discard 之后异步调 insertText 就挡不住，所以 ABI 4 在 Rust 侧另加了一层（见下面 afb 复查第二轮那一条）。
-  - Swift 侧（`macos/SottyShell/TextInput.swift`，流程的结构参照 Ghostty 765ea37a 的 SurfaceView_AppKit.swift，只借鉴做法）：
+  - Swift 侧（`macos/SottyShell/TextInput.swift`）：
     - keyDown 先交给 `interpretKeyEvents`，期间输入法的 `insertText` 先攒起来，返回后按输入法做了什么决定交什么：
-      - 按键前在组字、这次又攒到文字（拼音的空格、日文的回车提交）：攒到的文字逐个 `sotty_window_ime_commit`，键本身不交。提交以后还在组字（韩文在音节交界处先提交 한、再开始组 ㄱ）时，再报一次预编辑：Rust 的 commit 会先清掉预编辑（ac9 复查）。【事实】清掉再重设都在这次 keyDown 里，`ime_commit` 和 `ime_preedit` 只设 `frame_wanted`（session.rs 的 `redraw`），下一帧才画，不会闪。只有 ↓ → ↑ 和带修饰键的 ← 再交一次按键，韩文输入法按方向键时先提交再移动；不带修饰键的 ← 不交，Ghostty 记录 AppKit 已经处理了。
+      - 按键前在组字、这次又攒到文字（拼音的空格、日文的回车提交）：攒到的文字逐个 `sotty_window_ime_commit`，键本身不交。提交以后还在组字（韩文在音节交界处先提交 한、再开始组 ㄱ）时，再报一次预编辑：Rust 的 commit 会先清掉预编辑（ac9 复查）。【事实】清掉再重设都在这次 keyDown 里，`ime_commit` 和 `ime_preedit` 只设 `frame_wanted`（session.rs 的 `redraw`），下一帧才画，不会闪。只有 ↓ → ↑ 和带修饰键的 ← 再交一次按键，韩文输入法按方向键时先提交再移动；不带修饰键的 ← 不交，AppKit 已经处理了。
       - 没在组字、攒到文字：作为这个键的 `text` 交给 `sotty_window_key`，比如拼音下的全角逗号、dead key 的结果。攒到的是控制字符（⌃C）时，`text` 照按键的规则给。
       - 组字中、或者这次按键刚结束组字（退格删掉最后一个预编辑字符）：`composing` 设成 true。组字中按下的控制字符（⌃H 这类）属于输入法，不交。
     - keyDown 以外的 `insertText`（字符检视器、听写、鼠标点候选词）都当作提交，控制字符丢掉。提交先清掉预编辑。keyDown 里的 `insertText("")` 当作没插入。
-    - 只按着左 Option 时它当 Alt，交给输入法的事件去掉 Option；修饰键不变时一定交原来的事件，Ghostty 记录说换成新建的事件韩文输入会坏。
+    - 只按着左 Option 时它当 Alt，交给输入法的事件去掉 Option；修饰键不变时一定交原来的事件，换成新建的事件韩文输入会坏。
     - `firstRect` 用最近一次 `SET_IME_RECT`：y 翻转、换成屏幕坐标；range 长度为 0（听写的指示器）时宽度给 0。
     - 按着 ⌘ 时 AppKit 不把 keyUp 交给 view：窗口控制器装一个本地 keyUp 监视器，本窗口的 view 是第一响应者时交给它并吞掉事件。
     - 长按字母照常连发，不弹重音字符的选择框：`ApplePressAndHoldEnabled` 用 `UserDefaults.register` 设成 false，只在进程内存里，用户自己设了的照用户的。
-    - 【实测】输入上下文不活动时，`discardMarkedText` 不同步回调 `setMarkedText` 和 `insertText`，0.3 秒内也没有回调（进程内的探针）。【限制】真实输入法在活动时会不会回调，进程内测不到，放进 §5.2 的手动步骤。【事实】Ghostty 765ea37a 从不调 `discardMarkedText`。
+    - 【实测】输入上下文不活动时，`discardMarkedText` 不同步回调 `setMarkedText` 和 `insertText`，0.3 秒内也没有回调（进程内的探针）。【限制】真实输入法在活动时会不会回调，进程内测不到，放进 §5.2 的手动步骤。
     - 【实测】`TextInputTests` 把 `macos_ime` 的场景改写成 Swift，另加拼音组字和提交、退格结束组字、组字中的控制字符、标点、⌃C、方向键重放、取消组字、`firstRect`、长按的默认值。真的输入法进程内走不到（它只和活动 app 的 key window 打交道），所以 keyDown 里的输入法换成模拟的闭包，按真实输入法的方式回调。变异 bar55 共 15 处，各自都有测试失败：两处 `imeSuppressed` 的判断、↓→↑ 重放、带修饰键的 ← 重放、组字中的控制字符（按下的和输入法攒下的）、keyDown 外的控制字符、`composing` 不设、"刚结束组字"不算组字、取消后不清本地预编辑、`firstRect` 不翻转、宽度不归零、左 Option 不去掉、keyUp 监视器不看 ⌘、长按的默认值。【限制】窗口控制器里把这些转给 C 函数的几行（`imePreedit`、`imeCommit`、`sotty_key_s` 的 `composing`、`IME_CANCEL` 的分派）没有测试覆盖：不调 `sotty_app_start` 就没有 pane，Rust 那边看不到结果。
 - 【已做】第四组：菜单、右键菜单、就地改名、文本查询（ABI 版本 5，排在 review2 的 4 之后；sotty-f6 同意，2026-10-22）。
   - `sotty_app_menu_spec(app)` 返回菜单栏的 JSON，Rust 分配，用完调新增的 `sotty_string_free`。只放带 ⌘ 的快捷键，Rust 先滤掉不带 ⌘ 的（Shift+PageUp 由 `sotty_window_key` 匹配）。
@@ -436,7 +436,7 @@ sotty-app（bin，winit 前端，保留原名）    sotty-ffi（staticlib + rlib
   - 不加 `key_is_binding`：
     - 【事实】macOS 命令表里带 ⌘ 的快捷键都在菜单上（Quit 经 `quit` 字段）；不带 ⌘ 的只有 Shift+PageUp、Shift+PageDown，到 keyDown 由 `Session::key` 匹配（`commands.rs`）。
     - 【事实】变灰的菜单项照样吃掉它的 key equivalent（sotty-platform `menu.rs` 的模块注释，回归测试在 `tests/macos_menu.rs`）。菜单没匹配上的 ⌘ 键落到 keyDown，由 `Session::key` 判断是交给终端还是吞掉。
-    - 【推断】Ghostty 要 `key_is_binding`，是因为它的快捷键可以绑到任意组合（包括不在菜单上的 ⌃ 组合），要抢在输入法和 AppKit 的 doCommand 前面。Sotty 的快捷键现在不能配置，没有这个需求，等可以配置时再加。
+    - 【推断】`key_is_binding` 的用处是快捷键可以绑到任意组合（包括不在菜单上的 ⌃ 组合）时，要抢在输入法和 AppKit 的 doCommand 前面。Sotty 的快捷键现在不能配置，没有这个需求，等可以配置时再加。
   - Swift 建菜单照 sotty-platform 的 `macos/menu.rs`：
     - 应用菜单：About（`orderFrontStandardAboutPanel:`）、分隔线、`app_items` 加分隔线（空就不加）、Services（`NSApp.servicesMenu`）、分隔线、Hide（⌘H）、Hide Others（⌥⌘H）、Show All、分隔线、Quit。
     - `role` 为 window 的菜单：前面加 Minimize（⌘M）、Zoom、分隔线，后面加分隔线、Bring All to Front，设成 `NSApp.windowsMenu`。
@@ -487,7 +487,7 @@ sotty-app（bin，winit 前端，保留原名）    sotty-ffi（staticlib + rlib
 - 【已做】拖放（ABI 版本 6；sotty-f6、sotty-e2 同意，2026-10-22）：
   - `sotty_window_drop_files(win, x, y, paths, count)` 和 `sotty_window_drop_text(win, x, y, text)`。有文件 URL 只交文件，没有时交第一项文字，由 Swift 判断。
   - 文件：和 winit 前端一样粘贴转义后的路径（`paste::escape_paths`）。文字：和粘贴一样，bracketed paste、有风险先确认。
-  - 粘进落点下面的 pane（`Session::files_dropped_at`、`text_dropped_at`），落在分隔线、tab 栏、网格外时是焦点 pane；不改焦点，和 Terminal、iTerm 一样（sotty-f6 定）。当场粘贴，不像 winit 前端那样攒到 tick：winit 拿不到松开的位置，照旧粘进焦点 pane。
+  - 粘进落点下面的 pane（`Session::files_dropped_at`、`text_dropped_at`），落在分隔线、tab 栏、网格外时是焦点 pane；不改焦点（sotty-f6 定）。当场粘贴，不像 winit 前端那样攒到 tick：winit 拿不到松开的位置，照旧粘进焦点 pane。
   - 上限（sotty-f6 定）：整批收或者整批不收。超过 1024 个文件，或者有一个路径是 NULL、空串、长度达到 PATH_MAX、不是绝对路径时一个都不粘，只记一条 debug（只记个数）。原来定的是跳过坏的、粘剩下的，ac9 复查时指出少粘一个参数、后面接 `rm`、`mv` 时看不出来，改了。
   - 两个函数返回 bool：粘了（有风险、挂上了确认也算）返回 true；被拒、确认开着、pane 已退出返回 false。Swift 的 `performDragOperation` 照它返回。
   - `$'…'` 的转义只保证 POSIX 类 shell（bash、zsh、ksh）。
@@ -508,7 +508,7 @@ sotty-app（bin，winit 前端，保留原名）    sotty-ffi（staticlib + rlib
       - 变异 bar59 共 11 处，跟进时的 bar61 共 6 处（count 改成 0、少交最后一个路径、不看 sheet、不注册 `.URL`、`accepts` 不认 `.URL`、`read` 不读 URL），各自都有测试失败。
     - 【限制】真的拖动（系统的拖动会话、指针上的 + 号、拖到后台窗口）进程内做不了，放进 §5.2。
 
-参照 Ghostty 的 `include/ghostty.h` 和 `src/apprt/embedded.zig`（MIT，只借鉴设计，不拷代码）。Ghostty 的头文件是手写的，1287 行、92 个函数、70 种 action。下面是 Sotty 版本的骨架，函数名都带 `sotty_` 前缀。
+下面是 C ABI 的骨架，函数名都带 `sotty_` 前缀。
 
 ### 3.1 句柄和生命周期
 
@@ -525,7 +525,7 @@ void          *sotty_window_userdata(sotty_window_t);
 ```
 
 - **粒度是窗口，不是 pane**【推断】：
-  - Ghostty 一个 surface 对应一个 NSView，tab 和 split 交给 Swift 管。Sotty 的 tab 和 pane 模型在 Rust 里，并且自绘网格。
+  - 另一种分法是一个 pane 对应一个 NSView，tab 和 split 交给 Swift 管。Sotty 的 tab 和 pane 模型在 Rust 里，并且自绘网格，用不上这种分法。
   - 所以一个窗口只对应一个 view 和一个 surface，pane 不暴露给 Swift。
   - 例外：IME 的 `firstRect` 和无障碍要按活动 pane 换算，由 Rust 回答。
 - **`sotty_window_config_s`**：
@@ -536,7 +536,7 @@ void          *sotty_window_userdata(sotty_window_t);
 - **释放顺序**：
   - Swift 的 window controller 在 `windowWillClose` 里同步调 `sotty_window_free`；
   - 进程退出时，先释放全部 window，再调 `sotty_app_free`。
-  - 不照搬 Ghostty 的 `Task.detached` 延后释放：那样 userdata 会悬空一段时间。
+  - 不用 `Task.detached` 延后释放：那样 userdata 会悬空一段时间。
 - **关窗**：
   - Rust 判定要关（最后一个 tab 退出）时，发 `CLOSE_WINDOW` 效果；
   - Swift 收到后关窗，再调 `sotty_window_free`。
@@ -547,7 +547,7 @@ void          *sotty_window_userdata(sotty_window_t);
 - **回调的线程**：
   - `host.wakeup(app_ud)` 可以从**任意线程**调，其余回调都在主线程、在某个 `sotty_*` 调用的末尾触发。
   - 后台线程（PTY、IPC、notify、prober、字体提示）只往 appcore 的 MainQueue 推消息，然后调 `wakeup`。
-  - Rust 用一个原子标志合并 wakeup：上一次还没被 tick 消费时不再调。这一点不照搬 Ghostty，它每次都投一个 `main.async`。
+  - Rust 用一个原子标志合并 wakeup：上一次还没被 tick 消费时不再调，不必每次都投一个 `main.async`。
 - **Swift 收到 wakeup 之后**：用 `CFRunLoopSource` 加 `CFRunLoopWakeUp`（或 `DispatchQueue.main.async`），在主线程调 `sotty_app_tick(app, &delay_s)`。
   - tick 依次处理 MainQueue、计时器（闪烁、agent、去抖、自动滚动）、待生效的网格变化；
   - 返回下次要醒来的时间，Swift 用一个 `CFRunLoopTimer` 定时。
@@ -635,12 +635,12 @@ sotty_string_s sotty_window_text_in_range(sotty_window_t, uint64_t loc, uint64_t
 ```
 
 - **按键**：
-  - 照 Ghostty 传原生 keycode，由 Rust 用一张表映射到中立的物理键。macOS 的 keyCode 约 110 个，用 HIToolbox `Events.h` 里的常量手写，不拷 Chromium 的表。
+  - 传原生 keycode，由 Rust 用一张表映射到中立的物理键。macOS 的 keyCode 约 110 个，用 HIToolbox `Events.h` 里的常量手写，不拷 Chromium 的表。
   - appcore 的中立类型（sotty-99 定，放 appcore，不进 sotty-core）：`KeyInput{event: sotty_core::KeyEvent, physical: PhysicalKeyId(u32), repeat}`、`ImeInput`、`PointerInput`、`ScrollInput{Lines|Pixels, phase, momentum}`。
   - `HeldKeys` 改为以 `PhysicalKeyId` 为键。
   - 左 Option 当 Alt、右 Option 出字符的规则，由 Swift 算出 `consumed_mods`，Rust 再按配置判断。
-- **输入法**：commit 单独一个函数，不像 Ghostty 那样当作 keycode=0 的按键。Sotty 现在本来就把 `Ime::Commit` 和按键分开处理（`app.rs:1626-1665`）。
-- **Swift 的 keyDown 流程**：照 Ghostty `SurfaceView_AppKit.swift:1101-1270` 的结构，并照它注释里的坑处理：
+- **输入法**：commit 单独一个函数，不当作 keycode=0 的按键。Sotty 现在本来就把 `Ime::Commit` 和按键分开处理（`app.rs:1626-1665`）。
+- **Swift 的 keyDown 流程**：要处理这几个坑：
   - mods 不变时复用原 NSEvent（否则韩文输入会坏）；
   - 用 `performKeyEquivalent` 配合 `key_is_binding` 区分菜单快捷键和终端输入；
   - 菜单的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，照 sotty-platform `tests/macos_menu.rs` 的做法，2026-10-21 sotty-99】：
@@ -650,7 +650,7 @@ sotty_string_s sotty_window_text_in_range(sotty_window_t, uint64_t loc, uint64_t
   - Cmd 组合键的 keyUp 用本地监视器补；
   - 关掉 `ApplePressAndHoldEnabled`；
   - 组字期间吞掉 C0 控制字符。
-- **坐标**：鼠标坐标用点，原点在左上，由 Rust 乘 scale；丢掉不到 1 像素的移动。这两点照 Ghostty。
+- **坐标**：鼠标坐标用点，原点在左上，由 Rust 乘 scale；丢掉不到 1 像素的移动。
 - **滚动**：
   - `phase` 和 `momentum_phase` 直接取自 NSEvent；
   - `precise` 对应 `hasPreciseScrollingDeltas`；
@@ -698,7 +698,7 @@ bool sotty_window_frame(sotty_window_t, double target_ts);
     - view 设 `layerContentsRedrawPolicy = .never`（内容全由 Metal 画）、`layerContentsPlacement = .topLeft`（和 contentsGravity 一致）；
     - 【待验证，手动】拖边缘不拉伸、不抖、不落后，并进 §5.2 的验收。
   - 【事实】`Renderer` 已经有接受 `SurfaceTargetUnsafe` 的构造函数 `Renderer::new_unsafe`（sotty-render 04183a20），`crates/sotty-render/tests/it/surface_layer.rs` 覆盖了传 CAMetalLayer 这条路；传 NSView 那条路由 `tests/surface_view.rs` 覆盖（54d93a0b，复查中）。
-- **不照搬 Ghostty 的渲染线程模型**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Sotty 在主线程渲染，用不上。
+- **不设渲染线程**：每个 surface 一个渲染线程、IOSurface 跨线程交换、`draw_mutex`，这些都是为渲染离开主线程服务的。Sotty 在主线程渲染，用不上。
 
 ### 3.6 Rust 到 Swift：host 回调和效果
 
@@ -728,7 +728,7 @@ typedef struct {
 } sotty_host_s;
 ```
 
-- 效果用 `sotty_effect_s{tag, union}`，和 Ghostty 的 `action_cb` 一样；查询各自一个函数指针，带返回值。
+- 效果用 `sotty_effect_s{tag, union}`，经一个回调派发；查询各自一个函数指针，带返回值。
 - 枚举值只追加、不重排，用测试比对 Rust 和 C 两边的定义。
 - 效果里的指针只在这次回调里有效。
 - 剪贴板读（粘贴图片，`docs/research/paste-image.md`）：
@@ -838,7 +838,7 @@ Swift 调进 Rust 的其他入口：
 - **Rust 分配、返回给 Swift 的字符串**：用 `sotty_string_s{ptr,len}`，Swift 用完调 `sotty_string_free`。
 - **效果里的数据**：只在回调期间有效；Swift 要留着就先拷成 `String` 或 `Data`。
 - **冷路径的结构化数据用 JSON**：菜单 spec、提示框、tab 快照、Settings 都属于这类，spike 已经是这种做法。热路径（按键、鼠标、帧）用 C 结构体。
-- **错误**：构造函数失败返回 NULL，并经日志说明原因；其他函数失败返回 false 或打日志。不设计错误码，和 Ghostty 一样。
+- **错误**：构造函数失败返回 NULL，并经日志说明原因；其他函数失败返回 false 或打日志。不设计错误码。
 - **panic**：每个 `extern "C"` 函数都用 `catch_unwind` 包住。release 构建打日志后返回失败值（NULL、false、空字符串）；debug 构建保留 abort，让问题当场暴露。
 - **日志**：sotty-ffi 自己初始化 logger（现在由 sotty-app 的 `main.rs` 用 env_logger 初始化），在 `sotty_app_new` 里做一次。
 
@@ -855,13 +855,13 @@ Swift 调进 Rust 的其他入口：
 
 推荐手写的理由：
 
-- 第 1 阶段大约 30 个函数，全部做完约 50–60 个；Ghostty 92 个函数也是手写的。
+- 第 1 阶段大约 30 个函数，全部做完约 50–60 个，手写维护得过来。
 - spike 也是手写，不增加依赖，不用审许可。
 
 防止头文件和 Rust 签名不同步的办法：
 
 - Rust 测试里给每个 `#[repr(C)]` 结构体加 `size_of`、`align_of`、`offset_of` 断言，数值写在头文件的注释里；
-- 枚举值用测试和头文件里的常量比对（Ghostty 用 translate-c 做同样的事）；
+- 枚举值用测试和头文件里的常量比对；
 - Swift 侧的单元测试用 `MemoryLayout` 再断言一次；
 - `sotty_abi_version` 在启动时校验。
 
@@ -924,9 +924,9 @@ Swift 调进 Rust 的其他入口：
 | 方案 | 事实依据 | 结论 |
 |---|---|---|
 | (a) cargo 的 build.rs 调 swiftc，Rust 二进制是主程序 | spike（41dbd28b）已经跑通 | 不适合 B：入口和 AppDelegate 仍归 Rust/winit；没有资源编译、App Intents 元数据提取和 Swift 增量编译 |
-| (b) Xcode 工程做顶层，Build Phase 调 cargo | Ghostty 的工程**不**在 Build Phase 里调 zig（`project.pbxproj` 唯一的脚本阶段是 swiftlint） | 不推荐在 Build Phase 里调 cargo：Xcode 的环境里找 PATH 和 rustup 容易出问题，也会把 cargo 的输出混进 Xcode 日志 |
+| (b) Xcode 工程做顶层，Build Phase 调 cargo | — | 不推荐在 Build Phase 里调 cargo：Xcode 的环境里找 PATH 和 rustup 容易出问题，也会把 cargo 的输出混进 Xcode 日志 |
 | (b') SwiftPM（`swift build`） | 【实测】能链接 Rust staticlib，`swift test` 能跑 XCTest 和 swift-testing；**出不了 .app**，**不跑** App Intents 元数据提取 | 只适合跑 Swift 单元测试，不适合做出 app |
-| (c) **脚本串起来：先 cargo，再 xcodebuild**（Ghostty 的做法：先 `zig build` 出库，再 `xcodebuild`） | `macos/AGENTS.md:4-11`，`build.nu` | **推荐** |
+| (c) **脚本串起来：先 cargo，再 xcodebuild** | cargo 和 xcodebuild 各在自己的环境里跑，输出也分开 | **推荐** |
 
 推荐流程：
 
@@ -1089,7 +1089,7 @@ scripts/macos-dev.sh [debug|release] [--run | --test] [--update-libs]
 | **0 把核心从 winit 拆出来** | 按下面的 7 步顺序做 | 行为不变，只有 confirm 从模态框变成 sheet 是预期变化（用户手动走一遍 §5.1 的清单）；全部测试通过；依赖检查：`sotty-appcore` 的依赖图里没有 winit 和 objc2-app-kit（写成测试）；clippy 干净 | sotty-99（app），sotty-e2 配合 sotty-platform 调用点 | 2–3 周 |
 | **1 Swift 外壳最小可用** | `sotty-ffi`（句柄、tick、wakeup、frame、resize、scale、focus、occlusion、ASCII 按键、鼠标、滚动、效果派发）；`include/sotty.h`；`macos/` 工程（AppDelegate、一个窗口、TerminalView 用默认的 layer-backed NSView，传 NSView 给 wgpu，§3.5）；`scripts/macos-dev.sh`；选择入口靠脚本，cargo 默认仍是 winit | 一个窗口一个 tab 能打字、滚动、选区复制、改尺寸、切换 Retina 和外接屏、退出；`sotty_abi_version` 校验；Swift 单元测试在进程内合成 NSEvent 走通按键和 resize；§6 第 1 项剩下的手动部分并进这里：用户运行 Swift 版，窗口正常显示、改尺寸不拉伸不抖、在 Retina 和外接屏之间拖动后字不糊 | sotty-e2（Swift 和工程），sotty-99（sotty-ffi），sotty-b1（Renderer 接 `SurfaceTargetUnsafe` 已完成；resize 时同步画帧：`Session::resize_view`，§3.5） | 2 周 |
 | 1b display link（可以和 2、3 并行） | `NSView.displayLink` 驱动 `sotty_window_frame`；按需启停；view 改成 CAMetalLayer backing layer | 安静窗口测量：持续输出时打字的 handler 到 present 的时间、帧节拍、空闲时 0 帧；用户手动看 ProMotion | 我 | 1 周 |
-| **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 Ghostty 记下的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下）；预编辑的宽度改由内核给出（见下） | 进程内测试：sotty-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；sotty-vt 的随机测试断言 `measure_text` 和喂进 Terminal 读光标列的结果一致，2027 开、关各一套；下面不一致清单里的每一项，预编辑的宽度和插入点都和上屏后相同；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单）；【待验证】macOS 输入法组字时会不会给出带肤色的 emoji 或单个 RI（例如日文输入法的 emoji 候选） | sotty-e2，sotty-99、sotty-7e、sotty-b1 配合 | 1–1.5 周 |
+| **2 输入法** | 完整的 NSTextInputClient（preedit、commit、`firstRect`、`selectedRange`、`attributedSubstring`）；keyDown 流程和 §3.4 列的坑；`performKeyEquivalent` 配合 `key_is_binding`；左右 Option；dead key；带上 ime-fix 的经验（见下）；预编辑的宽度改由内核给出（见下） | 进程内测试：sotty-platform `macos_ime` 的 7 个场景改写成 Swift 进程内测试，另加控制字符；sotty-vt 的随机测试断言 `measure_text` 和喂进 Terminal 读光标列的结果一致，2027 开、关各一套；下面不一致清单里的每一项，预编辑的宽度和插入点都和上屏后相同；用户手动：拼音（含标点和鼠标点候选词）、日文、韩文、字符检视器、听写、dead key（`app-shell-architecture.md` §1.4 的清单）；【待验证】macOS 输入法组字时会不会给出带肤色的 emoji 或单个 RI（例如日文输入法的 emoji 候选） | sotty-e2，sotty-99、sotty-7e、sotty-b1 配合 | 1–1.5 周 |
 | **3 菜单、提示框、Dock、退出** | 按 `sotty_app_menu_spec` 建 NSMenu，加 validate；右键菜单；sheet 形式的确认、提示、改名；Dock 角标和跳动；`applicationShouldTerminate`；tooltip、光标形状；Services 和最低限度的无障碍；剪贴板改用 NSPasteboard；拖放 | §5.1 清单里第 3 阶段的各项全部可用；进程内测试覆盖菜单快捷键匹配（照 `tests/macos_menu.rs`） | sotty-e2 | 1.5–2 周 |
 | **4a tab 栏、侧栏、标题栏原生化（玻璃）** | 原生 tab 栏和侧栏（§1.4），`TABS_CHANGED` 和 tab 操作的 ABI（选中、新建、关闭、改名、拖动排序、右键菜单）；tab 位置和 `sidebar_width` 随配置推给 Swift；原生标题栏（删掉标题栏几何推送和拖动补丁）；全屏；macOS 26+ 用系统组件得到 Liquid Glass，14/15 退回 `NSVisualEffectView` 或纯色（`docs/research/liquid-glass.md`）；Session 在 Swift 前端不再生成 tab 栏的 UiList | tab 状态图标（图标、位置、tooltip 和已读的勾照 sotty-app.md §6.4）、拖动排序、改名、溢出、左右侧栏都和现在一致；VoiceOver 能读 tab；改尺寸时原生 tab 栏和 Metal 内容对齐（§6 第 9 项）；安静窗口测量玻璃侧栏放在 Metal 层旁边相对纯色的代价（liquid-glass.md §5 的 B 对 A） | sotty-e2（Swift），sotty-99（`TABS_CHANGED` 和 tab 的 ABI） | 2–2.5 周 |
 | **4b 多窗口** | Rust 侧支持多个窗口（现在只有一个窗口，`app.rs:2804`；Session API 已经按 `WindowId`，§3.1）；`NEW_WINDOW` 效果；每个窗口一套 4a 的 tab 栏和侧栏 | 新建、关闭多个窗口；每个窗口的 tab、焦点、菜单状态各自正确；退出时按窗口确认 | sotty-99（多窗口模型），sotty-e2（Swift） | 1–1.5 周 |
@@ -1233,7 +1233,7 @@ bool sotty_window_validate_command(sotty_window_t win, uint32_t id, sotty_string
 - `Pending` 不用加窗口：它存在挂着它的那个窗口的 `Sheets` 里，回报带的 sheet id 是进程级唯一的，按 id 找得到窗口。`CloseTab(TabId)` 在 TabId 全局唯一以后也不会认错。
 - 释放：一个窗口 `sotty_window_free`（`detach_window`）时，关掉这个窗口的 tab 和 pane（挂断子进程），挂着的确认按取消回答。现在的注释写的是"tab 和 pane 不动：第 1 阶段只有一个窗口"，要改。
 - 关掉最后一个窗口：4b 保持现在的行为，退出（sotty-f6 定）。也就不用处理"没有窗口时的 Dock 点击"（`applicationShouldHandleReopen`）。
-  - 【待定，以后】要不要改成关完不退出，或者做成配置项。【推断，没核实】Terminal.app、iTerm2、Ghostty 在 macOS 上默认都是关完不退出。
+  - 【待定，以后】要不要改成关完不退出，或者做成配置项。【推断，没核实】macOS 上的终端默认多是关完不退出。
 
 **6. winit 前端要不要跟着支持多窗口**
 
@@ -1355,7 +1355,7 @@ bool sotty_window_validate_command(sotty_window_t win, uint32_t id, sotty_string
 - 搬模块的顺序：pane 用到 `mouse`，所以 pane 和 view_text 等第 4 步（mouse 换成中立类型）之后再搬；shell_integration 等资源路径和打包脚本对好后单独搬。都已搬完：shell_integration 的脚本目录是 `crates/sotty-appcore/shell-integration`；pane 和 view_text 在第 4 步之后搬，`impl sotty_platform::ViewContent` 留在 sotty-app（`view_content::Content` 套一层，孤儿规则不允许直接给 appcore 的类型实现 sotty-platform 的 trait）。
 - 要用户手动验证的（开窗口，自动测试不做）：
   - **每次合进 main 之后**：真实启动一次 `cargo run -p sotty-app --release`，窗口出来、能打字。自动测试不建真实窗口，建 surface、显示窗口这一段只有这样才走得到（d2127225 一启动就退出，测试全过）。
-  - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p sotty-app` 开一个 tab，跑 `print -r -- ${SOTTY_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和 Terminal.app 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
+  - shell_integration 搬家：登录 shell 是 zsh，`cargo run -p sotty-app` 开一个 tab，跑 `print -r -- ${SOTTY_SHELL_INTEGRATION-unset} ${ZDOTDIR-unset}`：前一个不是 `unset`，后一个和不经 Sotty 启动的 zsh 里一样；`cd /tmp` 后按 ⌘T，新 tab 的 `pwd` 是 `/tmp`。
   - 再用 `scripts/package-macos.sh` 打的包重复上一步（要验的是去掉符号表之后的包，脚本现在就会 strip），然后走一遍 `docs/design/sotty-shell.md` §7 第 20 条。
   - 第 5 步（回主线程改走 `MainQueue`）：`cargo run -p sotty-app`，依次走一遍下面各项，每项对应一类改走队列的消息：
     - 打字、看输出（PTY 唤醒、内核事件），`exit` 后按一个键关掉 tab（子进程退出）；
@@ -1395,7 +1395,7 @@ bool sotty_window_validate_command(sotty_window_t win, uint32_t id, sotty_string
 
 - 现状【事实】，预编辑和网格的宽度规则有三处不同：
   - 切簇：sotty-render 的 `clusters()` 自己切，不是 UAX #29，也不看 Emoji_Modifier；
-  - 宽度表：预编辑用 unicode-width 0.2.2（Unicode 17），网格用 sotty-vt 自己的表（Unicode 18，跟 libghostty）；
+  - 宽度表：预编辑用 unicode-width 0.2.2（Unicode 17），网格用 sotty-vt 自己的表（Unicode 18，和 difftest 的对照 libghostty 一致）；
   - 模式：预编辑不知道 2027 的状态。
 - 实测的不一致（网格的真值是喂进 sotty-vt Terminal 后读光标列）：
   - 肤色：👍🏽 预编辑 4 格，网格 2 格；

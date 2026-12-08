@@ -20,7 +20,7 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 | 来源 | 怎么拿到 | 能说明什么 | 缺点 |
 |---|---|---|---|
-| hook 上报 | agent 的 hook 调用 `sotty agent event`，经 sotty-ipc 送到 app | 信息最全：每个事件、session id、权限请求、错误原因 | 要用户装 hook，Codex 还要 `/hooks` 信任【事实，调研 §3.4】；会漏掉一些转换，比如 Claude 被 Esc 中断没有对应的 hook【事实，调研 §4 引 Herdr】 |
+| hook 上报 | agent 的 hook 调用 `sotty agent event`，经 sotty-ipc 送到 app | 信息最全：每个事件、session id、权限请求、错误原因 | 要用户装 hook，Codex 还要 `/hooks` 信任【事实，调研 §3.4】；会漏掉一些转换，比如 Claude 被 Esc 中断没有对应的 hook【事实，调研 §4】 |
 | OSC 7501 | 内核解析，作为 `TermEvent::ProgramStatus` 送到 app | 两个 CLI 自己发，不用装任何东西，SSH 里也能用【事实，调研 §0】 | 只有状态和简短 msg；Codex 0.162.0 还不发，录制用的 0.163.0 已经发【观察，调研 §0、录制】；目前要等 sotty-vt M2 |
 | 进程表和 Claude 会话文件 | 后台线程按 PTY 的前台进程组列进程；读 `~/.claude/sessions/<pid>.json` | 有没有 agent、是哪一个、pid、版本、是否 bypass；会话文件还有 session id、名字、busy/idle | 状态只有粗略的 busy/idle；会话文件是未文档化的内部格式【事实，调研 §2.4】 |
 
@@ -37,7 +37,7 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 | PermissionRequest | Blocked(Permission) | |
 | Notification | 按 `notification_type`：permission_prompt → Blocked(Permission)；idle_prompt、elicitation_*、agent_needs_input → Blocked(Question)；auth 开头（auth_success 除外）→ Blocked(Auth)；agent_completed → Done；其他不改 | 取值来自调研 §2.1 |
 | Elicitation | Blocked(Question) | MCP 在等用户输入 |
-| Stop | Done；**但 `background_tasks` 里还有没结束的 subagent 时保持 Working** | Otty 踩过的坑：否则每个 subagent 都会触发一次假的"完成"【事实，调研 §4】。只算 subagent：后台的 Bash 任务（dev server）可以一直跑，算上它这一轮永远到不了 Done。字段格式没有文档：类型看 `type`/`kind`/`task_type` 里有没有 "agent"，认不出类型的不算；subagent 没标明 completed/done/failed/stopped/cancelled（包括没有 status）算还在跑【推断，待录制核实】。即使这里判错，随后的 OSC done 过了窗口也会生效（规则 1） |
+| Stop | Done；**但 `background_tasks` 里还有没结束的 subagent 时保持 Working** | 否则每个 subagent 都会触发一次假的"完成"【事实，调研 §4】。只算 subagent：后台的 Bash 任务（dev server）可以一直跑，算上它这一轮永远到不了 Done。字段格式没有文档：类型看 `type`/`kind`/`task_type` 里有没有 "agent"，认不出类型的不算；subagent 没标明 completed/done/failed/stopped/cancelled（包括没有 status）算还在跑【推断，待录制核实】。即使这里判错，随后的 OSC done 过了窗口也会生效（规则 1） |
 | StopFailure | Error(`error` 字段) | 带原因，比如 rate_limit |
 | SessionEnd | 清掉状态 | |
 | Codex Interrupt | Idle | 用户中断后回到空闲；Claude 没有这个事件【事实，调研 §3.4】 |
@@ -82,7 +82,7 @@ tab 上的图标和以后的通知、会话面板都从这里派生，所以 age
 
 ### 规则 3：pid 或 session id 对不上的 hook 当作嵌套调用，忽略
 
-- 理由：agent 在 pane 里调用 `claude -p` 这类子会话时，子会话的 hook 也会在同一个 pane 的环境里触发（继承了 `SOTTY_PANE_ID`），它很快就 Stop 了，会把真正那个会话误报成"完成"【事实，调研 §4 Otty 的经验、§6.8】。
+- 理由：agent 在 pane 里调用 `claude -p` 这类子会话时，子会话的 hook 也会在同一个 pane 的环境里触发（继承了 `SOTTY_PANE_ID`），它很快就 Stop 了，会把真正那个会话误报成"完成"【事实，调研 §4、§6.8】。
 - 判断：已经绑定了 pid（来自进程探测或第一条 hook），而这条 hook 的 `agent_pid` 不同；或者已经绑定了 session id，而这条 hook 的不同，并且不是 SessionStart。
 - `agent_pid` 由 `sotty` 从父进程往上跳过 shell（sh、bash、zsh、dash、ksh、fish，最多 4 层）得到。hook 命令不是简单命令（`sotty agent event … || true`）时，父进程是 agent 每次新起的 sh；只取父进程的话，这类 hook 全会被当成嵌套调用丢掉（审查发现）。
 - SessionStart 例外：`/clear`、resume 会让同一个 agent 换 session id，这时要换绑，而不是忽略。

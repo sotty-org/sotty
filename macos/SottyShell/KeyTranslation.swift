@@ -117,7 +117,7 @@ enum KeyTranslation {
 
     /// 交给 interpretKeyEvents 的事件。只按着左 Option 时它当 Alt，去掉 Option，输入法和按键
     /// 绑定看到的是不带 Option 的键（否则打出 å 这类字符）。修饰键不变时一定复用原来的事件：
-    /// 换成新建的事件，韩文输入会坏（Ghostty SurfaceView_AppKit.swift 的注释，765ea37a）。
+    /// 换成新建的事件，韩文输入会坏。
     static func translationEvent(for event: NSEvent) -> NSEvent {
         let flags = event.modifierFlags
         guard flags.contains(.option), flags.rawValue & rightOption == 0 else { return event }
@@ -139,7 +139,7 @@ enum KeyTranslation {
     }
 
     /// 单个 C0 控制字符。组字期间输入法攒下的、或者按键自己的（⌃H 这类），属于输入法，不交给
-    /// 终端（Ghostty 也这样做）。
+    /// 终端。
     static func isControl(_ text: String?) -> Bool {
         guard let text, text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first
         else { return false }

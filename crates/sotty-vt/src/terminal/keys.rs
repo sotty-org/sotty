@@ -1,7 +1,7 @@
 //! 按键编码：kitty 键盘协议和传统 xterm 编码。
 //!
-//! 规则依据 kitty 的协议文档和 xterm 的 ctlseqs；行为以 libghostty 的编码器为准，
-//! 由 sotty-vt-difftest 的按键矩阵逐项比对（`tests/keys.rs`）。
+//! 规则依据 kitty 的协议文档和 xterm 的 ctlseqs；行为由 sotty-vt-difftest 的按键矩阵
+//! 逐项比对（`tests/keys.rs`）。
 
 use std::io::Write as _;
 
@@ -292,7 +292,7 @@ fn encode_kitty(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     };
     let mod_value = kitty_mods(mods | (ev.mods & (Modifiers::CAPS_LOCK | Modifiers::NUM_LOCK))) + 1;
     // 沿用传统写法、以字母结尾的功能键（方向键、Home、End、F1、F2、F4）：打开事件报告时
-    // 连按下也写上事件类型（和 libghostty 一致）。
+    // 连按下也写上事件类型。
     let letter_final = final_byte != b'u' && final_byte != b'~';
     let report_event = events && (event_type != 1 || letter_final);
 
@@ -303,7 +303,7 @@ fn encode_kitty(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
         && code >= 0x20
         && code != 0x7f
     {
-        // 和 libghostty 的行为一致：base layout key 等于键码时省略。有文本时，Shift 按着、
+        // base layout key 等于键码时省略。有文本时，Shift 按着、
         // 首字符又不等于键码就报 shifted key；文本只有一个字符、并且不等于 base 时才报 base。
         // 没有文本（例如松开）时只看 base。
         let b = ev.base_layout.map(|b| b as u32).filter(|&b| b != code);
@@ -402,7 +402,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     if let Key::Named(k) = ev.logical {
         use NamedKey::*;
         // 回车、Tab、Esc 带修饰键：用 modifyOtherKeys 的写法 CSI 27;m;code ~，应用才分得清
-        // Shift+Enter 之类（libghostty 不开 modifyOtherKeys 也这样发）。只按 Alt 时照旧加 ESC 前缀
+        // Shift+Enter 之类（不开 modifyOtherKeys 也这样发）。只按 Alt 时照旧加 ESC 前缀
         // （modifyOtherKeys 2 下除外），Shift+Tab 照旧是 CSI Z。
         let mok2 = modes.modify_other_keys == 2;
         if ev.location != KeyLocation::Numpad
@@ -421,7 +421,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
             return true;
         }
         // 小键盘的回车：应用模式下发 SS3 M（带修饰键时是 SS3 m M，xterm 的老写法）；
-        // 否则就是回车，不看 Alt（和 libghostty 一致）。
+        // 否则就是回车，不看 Alt。
         if ev.location == KeyLocation::Numpad && k == Enter {
             if modes.keypad_app {
                 ss3(out, mods, b'M');
@@ -513,7 +513,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
         _ => None,
     };
 
-    // 小键盘（非应用模式）：只发字符，不看 Ctrl / Alt（和 libghostty 一致）。
+    // 小键盘（非应用模式）：只发字符，不看 Ctrl / Alt。
     if ev.location == KeyLocation::Numpad
         && let Some(c) = base
     {
@@ -522,7 +522,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
     }
 
     // modifyOtherKeys 2：带 Ctrl / Alt 的字符键，以及 Shift 加字母，用 CSI 27;m;code ~
-    // （code 是产生的字符）。Shift 加标点照常发字符（和 libghostty 一致）。
+    // （code 是产生的字符）。Shift 加标点照常发字符。
     let shifted_letter = mods == Modifiers::SHIFT && base.is_some_and(|c| c.is_ascii_alphabetic());
     if modes.modify_other_keys == 2
         && (mods.intersects(Modifiers::CTRL | Modifiers::ALT) || shifted_letter)
@@ -534,7 +534,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
 
     if ctrl && let Some(c) = base {
         // 非拉丁布局（俄语等）的字母键：只按着 Ctrl（Alt 另加 ESC 前缀）时，按物理键在 US 布局下
-        // 的字母算控制字节，Ctrl+С 才是 ^C（和 libghostty 一致）。
+        // 的字母算控制字节，Ctrl+С 才是 ^C。
         let c = match ev.base_layout {
             Some(us)
                 if !c.is_ascii()
@@ -545,7 +545,7 @@ fn encode_legacy(ev: &KeyEvent, modes: &KeyModes, out: &mut Vec<u8>) -> bool {
             }
             _ => c,
         };
-        // Ctrl+Shift+? 是 DEL（libghostty 和 xterm 都这样）。
+        // Ctrl+Shift+? 是 DEL（xterm 也这样）。
         let produced = ev.logical_char().unwrap_or(c);
         if produced == '?' {
             if alt {

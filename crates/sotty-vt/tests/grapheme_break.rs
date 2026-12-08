@@ -29,10 +29,9 @@ fn unicode_grapheme_break_test() {
                 hex => chars.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()),
             }
         }
-        // 含 Control、CR、LF 的用例跳过（18.0.0 版 853 条里有 223 条）：sotty-vt 和 libghostty 一样
-        // 把它们当 Other（uucode 的 grapheme_break_no_control），不用 GB3–GB5。C0、C1 不进打印路径，
-        // 剩下的是 U+00AD 这类格式字符，组合字符要接在上面（见 grapheme.rs 的 decide）。libghostty
-        // 自己的测试同样跳过（src/unicode/grapheme.zig 第 216 行）。
+        // 含 Control、CR、LF 的用例跳过（18.0.0 版 853 条里有 223 条）：sotty-vt
+        // 把它们当 Other，不用 GB3–GB5。C0、C1 不进打印路径，
+        // 剩下的是 U+00AD 这类格式字符，组合字符要接在上面（见 grapheme.rs 的 decide）。
         if chars
             .iter()
             .any(|&c| matches!(props(c).gcb(), Gcb::Control | Gcb::CR | Gcb::LF))
@@ -43,10 +42,10 @@ fn unicode_grapheme_break_test() {
         // 去掉首尾（序列开头和结尾总是断开）。
         //
         // 肤色修饰符（Emoji_Modifier）不跟在 Emoji_Modifier_Base 后面时，官方用例按 GB9 合并（它的
-        // GCB 是 Extend），sotty-vt 断开，这里改成按断开算。原因：libghostty 用的 uucode 0.2.0 照
+        // GCB 是 Extend），sotty-vt 断开，这里改成按断开算。原因：sotty-vt 照
         // UTS #51 ED-13（emoji_modifier_sequence := emoji_modifier_base emoji_modifier）做了裁剪，
-        // 只在 Emoji_Modifier_Base 之后合并（src/grapheme.zig 第 446 行起的注释）；单独的修饰符
-        // 自成一簇、占 2 格。sotty-vt 的屏幕要和 libghostty 一致，所以跟它。Prepend 之后照 GB9b 合并，
+        // 只在 Emoji_Modifier_Base 之后合并；单独的修饰符
+        // 自成一簇、占 2 格。Prepend 之后照 GB9b 合并，
         // 不改。
         let mut expected = breaks[1..breaks.len() - 1].to_vec();
         for (i, w) in chars.windows(2).enumerate() {

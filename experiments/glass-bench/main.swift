@@ -7,7 +7,7 @@
 //   B 玻璃侧栏放在 Metal 层旁边
 //   C 玻璃侧栏盖在铺满窗口的 Metal 层上
 //   D 透明 Metal（不透明度 0.9），下面是 NSVisualEffectView（behind-window）
-//   E 透明 Metal（不透明度 0.9），下面是 NSGlassEffectView（Ghostty 的 macos-glass-regular 做法）
+//   E 透明 Metal（不透明度 0.9），下面是 NSGlassEffectView（regular，tint 是背景色 × 0.9）
 //   idle 只画第一帧；spinner 8 fps；full 每个 vsync 整屏重画
 // 结果：每帧 present 的间隔、本进程 CPU 时间，写成一行 JSON。WindowServer 的 CPU 由 run.sh 量。
 
