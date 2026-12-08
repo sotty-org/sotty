@@ -37,3 +37,5 @@ colors) is the starting point here.
     stepping back also turns an earlier written answer into a note. Change answers from Screen.
   - Answer chips show only answers given from the phone; an answer typed on the Mac shows on the
     review card but not as a chip on later pages.
+  - Where Screen opens: at the bottom of the terminal (the menu and cursor in view, older output
+    above) or at the top. Shown the bottom-anchored sheet: "底部咯", 2026-12-08. Keep the bottom.
