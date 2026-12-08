@@ -4,7 +4,7 @@
 用法：
     python3 tools/gen_unicode.py <ucd 目录> > src/unicode/tables.rs
 
-<ucd 目录> 的布局和 unicode.org 的 UCD.zip 相同。本机现成的一份在 Ghostty 依赖的
+<ucd 目录> 的布局和 unicode.org 的 UCD.zip 相同。本机现成的一份在
 uucode 包里：experiments/.tools/ghostty/zig-pkg/uucode-*/ucd（UCD 18.0）。
 
 每个码点打包成 u16：
@@ -16,8 +16,8 @@ uucode 包里：experiments/.tools/ghostty/zig-pkg/uucode-*/ucd（UCD 18.0）。
     bit  10     在 grapheme cluster 里不占宽度（uucode 的 wcwidth_zero_in_grapheme）：mode 2027 下接到
                 cluster 上时不把它变宽（规则见 zero_in_grapheme）
     bit  11     Emoji_Modifier_Base
-    bit  12     Emoji_Modifier（肤色修饰符）。断字时只有紧跟在 Emoji_Modifier_Base 后面才接上，
-                和 uucode、libghostty 一样（UAX #29 允许的 tailoring，依据是 UTS #51 ED-13）
+    bit  12     Emoji_Modifier（肤色修饰符）。断字时只有紧跟在 Emoji_Modifier_Base 后面才接上
+                （UAX #29 允许的 tailoring，依据是 UTS #51 ED-13）
 查表是两级：STAGE1[cp >> SHIFT] 给出块号，STAGE2[块号 << SHIFT | 低位] 是属性。
 
 宽度规则（cell_width、zero_in_grapheme）移植自两处，都是 MIT：
@@ -110,7 +110,7 @@ def main(ucd):
     fill(has_vs, parse(p("emoji", "emoji-variation-sequences.txt")), lambda f: True)
 
     def cell_width(cp):
-        """单个码点占几格（不考虑 grapheme 合并，合并后的宽度由运行时决定）。和 libghostty 逐码点一致。
+        """单个码点占几格（不考虑 grapheme 合并，合并后的宽度由运行时决定）。
 
         Sotty: uucode 的两项和 Ghostty 的合成写成一个函数，直接给出 Ghostty 的宽度：
           - uucode 先算 standalone 宽度，Ghostty 再对 zero_in_grapheme（Mn、Me、V、T、Prepend、

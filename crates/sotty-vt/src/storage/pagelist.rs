@@ -143,10 +143,10 @@ pub(crate) struct PageList {
     next_serial: u64,
     /// `Page::copy_rows_from` 的样式 id 查数组，换页时重用。
     remap: Vec<u16>,
-    /// 上一次 resize 里，按光标补行时 sotty 的数法比 libghostty 的多补的行数（差异清单
+    /// 上一次 resize 里，按光标补行时 sotty 的数法比差分测试的对照多补的行数（差异清单
     /// reflow-keeps-history-out），差分测试用。
     pub(crate) kept_out: usize,
-    /// 差分测试用：按光标补行时照 libghostty 从活动区顶行数续行。resize 之前由 `Terminal` 设好。
+    /// 差分测试用：按光标补行时照差分测试的对照从活动区顶行数续行。resize 之前由 `Terminal` 设好。
     pub(crate) count_from_active_top: bool,
     /// 页结构的变化计数，见 [`PageList::activity`]。
     activity: u64,
@@ -919,12 +919,12 @@ impl PageList {
     ///
     /// 行数变化时：变少先去掉底部没有文字、也没有跟踪点的行（到光标为止），再把顶上的行推进
     /// scrollback；变多时，光标在最后一行就先从 scrollback 拉回行，不够（或光标不在最后一行）就在底部
-    /// 补空行。顺序跟 libghostty：reflow 时变宽先改列再改行，变窄先改行再改列。
+    /// 补空行。顺序：reflow 时变宽先改列再改行，变窄先改行再改列。
     ///
     /// `cursor` 和 `others` 里的位置换算到新布局（见 [`Tracked`]）。返回改行数时光标行号的偏移
     /// （reflow 时只含改行数那部分，调用方应该用 `cursor`），以及视口 pin（`others[pin]`）在 resize
-    /// 中途有没有落进活动区。libghostty 除了 resize 结束时，还在 reflow 写完之后、改行数拉回 scrollback
-    /// 之后各查一次，落进去就切回底部（PL:1523-1532、2943-2949）；只查最后的位置，变宽同时变矮、变窄
+    /// 中途有没有落进活动区。除了 resize 结束时，还在 reflow 写完之后、改行数拉回 scrollback
+    /// 之后各查一次，落进去就切回底部；只查最后的位置的话，变宽同时变矮、变窄
     /// 同时变高时会漏掉。
     pub(crate) fn resize(
         &mut self,
@@ -959,18 +959,17 @@ impl PageList {
             }
             return (self.rebuild(cols, rows, cursor_row, keep), false);
         }
-        // 判断要不要从 scrollback 拉回行用 resize 前的光标行号，补行也按它算（libghostty 相同：它把
-        // resize 前的光标坐标一路传下去）。
+        // 判断要不要从 scrollback 拉回行用 resize 前的光标行号，补行也按它算（resize 前的
+        // 光标坐标一路传下去）。
         if cols > self.cols {
             let remaining = (self.rows as usize).saturating_sub(cursor_row as usize + 1);
             let pin_active = self.reflow_cols(cols, cursor, others, remaining, pin);
             let keep = self.keep_row(cursor, others);
             (self.resize_rows(rows, cursor_row, keep), pin_active)
         } else {
-            // 没有 scrollback 时 libghostty 滚动就删行，只有 resize 里改行数推出顶部的行留到 reflow
-            // 之后才删（Screen.zig resize 的 eraseHistory）：这些行要和活动区一起 reflow，接回从它们
-            // 折下来的续行。sotty 先删掉以前滚动留下的 `hidden` 行，改行数和 reflow 期间临时当作有
-            // scrollback，写完再恢复上限、修剪。
+            // 没有 scrollback 时，resize 里改行数推出顶部的行要留到 reflow 之后才删：这些行要和
+            // 活动区一起 reflow，接回从它们折下来的续行。所以先删掉以前滚动留下的 `hidden` 行，
+            // 改行数和 reflow 期间临时当作有 scrollback，写完再恢复上限、修剪。
             let none = !self.keeps_history();
             if none {
                 self.prune();
@@ -979,7 +978,7 @@ impl PageList {
             }
             let keep = self.keep_row(cursor, others);
             let shift = self.resize_rows(rows, cursor_row, keep);
-            // 拉回了 scrollback 才查（libghostty 只在这条路上查）。
+            // 拉回了 scrollback 才查。
             let pulled = shift > 0 && pin.is_some_and(|i| self.active_y(&others[i]).is_some());
             let remaining = (rows as usize).saturating_sub(cursor_row as usize + 1);
             let pin_active = self.reflow_cols(cols, cursor, others, remaining, pin);
@@ -1144,17 +1143,17 @@ impl PageList {
             && cursor_row as usize == old_rows - 1
             && self.max_history_bytes > 0
         {
-            // 光标在最后一行时才从 scrollback 拉回行，否则在底部补空行（和 libghostty 一致，
-            // 见差异清单 grow-rows-pull-history）。没有 scrollback 的屏幕（alt screen）不拉：
+            // 光标在最后一行时才从 scrollback 拉回行，否则在底部补空行（见差异清单
+            // grow-rows-pull-history）。没有 scrollback 的屏幕（alt screen）不拉：
             // 页里还留着缩小时推出顶部、按页修剪还没丢掉的行，拉回来内容就整体下移了，
-            // libghostty 是在底部补空行（用户拖窗口时发现）。
+            // 所以在底部补空行（用户拖窗口时发现）。
             let pull = (rows as usize - old_rows).min(all.len() - old_rows);
             active_len += pull;
             shift += pull as i32;
         } else if (rows as usize) < old_rows {
             let excess = old_rows - rows as usize;
-            // 最下面的跟踪点下方、没有文字的行（只有背景色的也算）直接丢掉，和 libghostty 一致。按截断
-            // 到新列数之后的内容算：libghostty 不 reflow 时先改列再改行，截掉的部分和被截成两半、清掉的
+            // 最下面的跟踪点下方、没有文字的行（只有背景色的也算）直接丢掉。按截断
+            // 到新列数之后的内容算：不 reflow 时先改列再改行，截掉的部分和被截成两半、清掉的
             // 宽字符都不算文字。
             let first_active = all.len() - old_rows;
             let mut dropped = 0;
@@ -1306,8 +1305,8 @@ impl PageList {
 /// 截断后行尾如果只剩宽字符的前半格，把它清掉。
 /// 不 reflow 改列数之后修行尾：变窄时落在新的最后一列的宽字符清掉；变宽时原来最后一列的
 /// spacer head 改成窄格（只改宽窄标记），软换行和续行标记也去掉：行尾多出来的空格不是内容，留着
-/// 标记，之后 reflow 会把它们当成内容折进去。libghostty 在页容量不够、逐行 cloneRowFrom 时也是
-/// 这样（page.zig clonePartialRowFrom），容量够时保留标记（差异清单
+/// 标记，之后 reflow 会把它们当成内容折进去。差分测试的对照只在页容量不够、逐行拷贝时
+/// 这样，容量够时保留标记（差异清单
 /// `resize-noreflow-grow-clears-wrap`）。
 fn fix_edge(page: &mut Page, i: usize, old_cols: u16, cols: u16) {
     let mut r = page.row_mut(i);

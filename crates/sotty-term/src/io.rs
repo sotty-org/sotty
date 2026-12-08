@@ -73,9 +73,8 @@ const MAX_LOCKED_READ: usize = u16::MAX as usize;
 /// 加起来不到几 KiB；就算查满 256 色的 OSC 4 也只有约 8 KiB【推断，按每条应答约 30 字节算】。
 /// 1 MiB 比这多两个数量级。
 ///
-/// Ghostty 的做法不同【事实，读 Ghostty 源码 termio/mailbox.zig、termio/Exec.zig】：应答经过一个
-/// 64 条的队列交给写线程，队列满了解析线程等着，写线程那边排着的写请求没有上限；libghostty-vt
-/// 只把应答交给嵌入方的回调。sotty 的 PTY 线程既解析又写，不能等，所以丢。
+/// 别的做法：应答经过一个 64 条的队列交给单独的写线程，队列满了解析线程等着，写线程那边排着的
+/// 写请求没有上限；或者内核只把应答交给嵌入方的回调。sotty 的 PTY 线程既解析又写，不能等，所以丢。
 pub const MAX_PENDING_REPLIES: usize = 1 << 20;
 
 /// Sotty: 积压是 0 时一批应答最多这么多字节，再大的整批丢掉（见 [`MAX_PENDING_REPLIES`]）。

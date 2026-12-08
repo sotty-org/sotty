@@ -87,7 +87,7 @@ fn cell_at_maps_pixels_to_cells() {
     );
 }
 
-/// 点没有焦点的 pane：只把焦点切过去，这一下不交给程序、不开始选区（和 Ghostty 一样），
+/// 点没有焦点的 pane：只把焦点切过去，这一下不交给程序、不开始选区，
 /// 松开也吞掉。再点一下才照常处理。
 #[test]
 #[cfg(target_os = "macos")]

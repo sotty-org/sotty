@@ -1,6 +1,5 @@
 // 输入法：keyDown 经 interpretKeyEvents 交给系统输入法，NSTextInputClient 把预编辑和提交交给 Rust
 // （sotty.h 的 sotty_window_ime_preedit、sotty_window_ime_commit；docs/design/macos-shell.md §3.4）。
-// 流程的结构参照 Ghostty 的 SurfaceView_AppKit.swift（MIT，765ea37a，只借鉴做法，不拷代码）。
 
 import AppKit
 
@@ -59,7 +58,7 @@ extension TerminalView: NSTextInputClient {
     }
 
     /// 提交了预编辑以后还要交给终端的键：↓ → ↑，以及带修饰键的 ←。不带修饰键的 ← 不重放：
-    /// 韩文输入法提交以后 AppKit 已经把插入点留在原处（Ghostty 的记录）。
+    /// 韩文输入法提交以后 AppKit 已经把插入点留在原处。
     static func replaysAfterCommit(_ event: NSEvent) -> Bool {
         switch event.keyCode {
         case 0x7D, 0x7C, 0x7E: return true

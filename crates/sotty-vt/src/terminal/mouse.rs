@@ -1,5 +1,5 @@
 //! 鼠标上报编码（xterm 的 X10 / normal / button / any 跟踪，X10、UTF-8、SGR、URXVT、SGR-Pixels 格式）。
-//! 行为以 libghostty 的鼠标编码器为准，由 sotty-vt-difftest 的 `tests/mouse.rs` 比对。
+//! 行为由 sotty-vt-difftest 的 `tests/mouse.rs` 比对。
 
 use std::io::Write as _;
 
@@ -80,7 +80,7 @@ pub(crate) fn encode(
         let (x, y) = (ev.point.col as u32 + 1, ev.point.row as u32 + 1);
         match format {
             Format::Sgr | Format::SgrPixels => {
-                // SGR-Pixels 的像素坐标从 0 开始（和 libghostty 一致），格子坐标从 1 开始。
+                // SGR-Pixels 的像素坐标从 0 开始，格子坐标从 1 开始。
                 let (x, y) = if format == Format::SgrPixels {
                     (ev.pixel.0, ev.pixel.1)
                 } else {

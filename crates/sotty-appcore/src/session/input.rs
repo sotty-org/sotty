@@ -162,7 +162,7 @@ impl Session {
                 }
             }
             // 菜单点击和 macOS 的 ⌘K 都走这里。alt screen 上内核返回 Ignored，什么也不做：
-            // Ghostty 这时把按键交还给程序，Sotty 在 macOS 上不交还，因为 Cmd 快捷键是菜单的
+            // 在 macOS 上按键不交还给程序，因为 Cmd 快捷键是菜单的
             // key equivalent，按键已经被菜单吃掉，不经过 handle_key。其他平台的 Ctrl+Shift+K
             // 走 handle_key，在那里交还。
             Action::ClearToStart => {

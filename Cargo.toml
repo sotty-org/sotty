@@ -6,7 +6,7 @@ exclude = ["experiments"]
 [workspace.package]
 version = "0.2.2"
 edition = "2024"
-license = "UNLICENSED"
+license = "MIT OR Apache-2.0"
 
 [profile.release]
 lto = "thin"

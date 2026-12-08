@@ -688,8 +688,8 @@ impl Parser {
                 match err.error_len() {
                     Some(len) => {
                         // Sotty: a lone 8-bit C1 byte is invalid UTF-8 like any other and
-                        // prints U+FFFD instead of being executed as a C1 control, as
-                        // libghostty does (P-4). Upstream executed bytes <= 0x9F.
+                        // prints U+FFFD instead of being executed as a C1 control (P-4).
+                        // Upstream executed bytes <= 0x9F.
                         performer.print('�');
 
                         // Restart processing after the invalid bytes.

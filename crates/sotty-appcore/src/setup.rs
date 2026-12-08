@@ -58,7 +58,6 @@ pub fn term_config(
             version: version.to_owned(),
         },
         clipboard,
-        // 和 alacritty 一样用 150 ms。
         sync_timeout: Duration::from_millis(150),
     }
 }

@@ -19,7 +19,7 @@
 # Line height, as a multiple of the font's own line height.
 # cell_height = 1
 
-# Draw text with slightly thicker strokes, like Ghostty's font-thicken.
+# Draw text with slightly thicker strokes.
 # thicken = false
 
 # [text]

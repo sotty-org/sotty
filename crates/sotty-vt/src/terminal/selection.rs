@@ -1,5 +1,5 @@
 //! 选区。端点用行的稳定编号记，滚动、scrollback 增长时选区跟着内容走；
-//! 端点所在的行被修剪掉之后，端点夹到最早一行的行首，选区保留（和 libghostty 一样）。
+//! 端点所在的行被修剪掉之后，端点夹到最早一行的行首，选区保留。
 
 use std::ops::ControlFlow;
 
@@ -22,7 +22,7 @@ pub(crate) struct Selection {
     /// 但不画也不复制。
     pub(super) armed: bool,
     /// 选词、选行时扩展好的两端 (start, end)：`Start` / `Update` 时算一次，之后和 anchor、head 一样跟着
-    /// 内容走，和 libghostty 一样在选的时候定下两端。每一帧的快照不用再扩展一遍（很长的折行上要扫上千行）。
+    /// 内容走，在选的时候定下两端。每一帧的快照不用再扩展一遍（很长的折行上要扫上千行）。
     /// 选行的两端在 resize 以后按 anchor、head 重算（`relocate_line_ends`）。按字、按块选，或者还没生效时
     /// 是 None。
     pub(super) ends: Option<(Point, Point)>,
@@ -50,8 +50,8 @@ fn mark(pages: &PageList, i: usize) -> Option<Mark> {
     })
 }
 
-/// 从第 `from` 行（含）往上找到的第一个提示符的开头，libghostty `PromptIterator.nextLeftUp` 的第一个
-/// 结果：碰到提示符行就是它；碰到续行，往上找到提示符的开头，或者没有标记的行下面那一行。
+/// 从第 `from` 行（含）往上找到的第一个提示符的开头：
+/// 碰到提示符行就是它；碰到续行，往上找到提示符的开头，或者没有标记的行下面那一行。
 pub(super) fn prompt_start(pages: &PageList, from: usize) -> Option<usize> {
     for i in (0..=from).rev() {
         match mark(pages, i)? {
@@ -110,7 +110,7 @@ enum Class {
 }
 
 /// 选词时 `x` 那一格算哪个字：宽字符的右半格算左半格的字；行尾的 SpacerHead 算下一行（`next`）开头
-/// 那个宽字符，和 libghostty 的 `selectWordCodepoint` 一样。
+/// 那个宽字符。
 fn word_char(page: &Page, row: &Row, x: usize, next: Option<(&Page, &Row)>) -> Option<char> {
     let cells = page.cells(row);
     match cells[x].wide() {
@@ -137,7 +137,7 @@ fn class(c: Option<char>) -> Class {
 
 impl State {
     /// 上一个（`dir = -1`）或下一个（`dir = 1`）OSC 133 提示符的第一行，行号是整个屏幕里的行号；找不到
-    /// 时返回 None。规则照 libghostty 的 `scrollPrompt` 和 `PromptIterator`（PL:3510-3560、6239-6386）：
+    /// 时返回 None。规则：
     /// 续行（`PROMPT_CONT`）也算提示符，往上碰到续行时往上找到提示符的开头，或者没有标记的行下面那一行；
     /// 往下时如果视口顶行在提示符上，先跳过它的续行。
     pub(crate) fn prompt_row(&self, dir: i32) -> Option<usize> {
@@ -148,7 +148,7 @@ impl State {
             return prompt_start(pages, top.checked_sub(1)?);
         }
         let mut start = top + 1;
-        // 跳到最后一行就停：最后一行是续行时它就是找到的提示符（libghostty 的 `down(1) orelse break`）。
+        // 跳到最后一行就停：最后一行是续行时它就是找到的提示符。
         if mark(top)? != Mark::None {
             while mark(start) == Some(Mark::Cont) && mark(start + 1).is_some() {
                 start += 1;
@@ -241,7 +241,7 @@ impl State {
                     return;
                 }
                 // 没生效的起点所在的行被修剪掉、或被 ED 3 清掉了：跟不住，丢掉。稳定编号只增不减，
-                // 所以生效以前起点在最早一行之前，就是这一行没了。已生效的选区照 libghostty 夹到
+                // 所以生效以前起点在最早一行之前，就是这一行没了。已生效的选区夹到
                 // 最早一行（`selection_bounds`）。
                 let pages = if sel.alt {
                     &self.alt.pages
@@ -311,7 +311,7 @@ impl State {
             return None;
         }
         let first = self.screen().pages.first_stable();
-        // 端点所在的行被修剪掉：夹到最早一行的行首，选区保留。libghostty 把被淘汰页上的 pin 挪到
+        // 端点所在的行被修剪掉：夹到最早一行的行首，选区保留，相当于把被淘汰页上的端点挪到
         // 新的第一页的左上角；原先这里整个选区作废，全选之后 scrollback 一满选区就没了（复查发现）。
         let clamp = |p: Point| if p.0 < first { (first, 0) } else { p };
         let (anchor, head) = (clamp(sel.anchor), clamp(sel.head));
@@ -328,7 +328,7 @@ impl State {
             }
             SelectionKind::Word | SelectionKind::Line => {
                 let (s, e) = sel.ends.or_else(|| self.ends(sel.kind, start, end))?;
-                // 两端被修剪掉时夹到最早一行的行首，和 libghostty 一样：整个选区都被修剪掉时只剩左上角一格。
+                // 两端被修剪掉时夹到最早一行的行首：整个选区都被修剪掉时只剩左上角一格。
                 (start, end) = (clamp(s), clamp(e));
             }
         }
@@ -470,8 +470,8 @@ impl State {
         (self.word_edge(start, -1), self.word_edge(end, 1))
     }
 
-    /// 从 `p` 往前（-1）或往后（1）扩到同一类字符的边上。一行软换行到下一行时接着扩，和 libghostty 的
-    /// `selectWord` 一样；最多跨 `WORD_MAX_CELLS` 格那么多行。
+    /// 从 `p` 往前（-1）或往后（1）扩到同一类字符的边上。一行软换行到下一行时接着扩，
+    /// 最多跨 `WORD_MAX_CELLS` 格那么多行。
     ///
     /// 要读的行由 `unpack_word_rows` 先解开。
     fn word_edge(&self, p: Point, dir: i32) -> Point {

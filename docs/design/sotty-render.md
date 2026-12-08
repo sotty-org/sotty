@@ -3,7 +3,7 @@
 > **winit 前端已退休**（2026-10-23）：sotty-app、sotty-platform、sotty-settings-ui 已经删掉，macOS 上只有 Swift 外壳（`docs/design/macos-shell.md`）。下文提到 sotty-app、`cargo run -p sotty-app` 的地方是历史记录，手动验证改用 `scripts/macos-dev.sh` 构建的 Sotty.app。
 
 > 作者：sotty-31（开发人员 2）· 2026-10-20 · 状态：草案，待 orchestrator 审
-> 依据：`docs/research/render-proto.md`（以下简称"原型报告"）、`experiments/render-proto/src/`、`docs/research/agent-cli-integration.md` §6、Ghostty 源码（`experiments/.tools/ghostty`，MIT）
+> 依据：`docs/research/render-proto.md`（以下简称"原型报告"）、`experiments/render-proto/src/`、`docs/research/agent-cli-integration.md` §6
 > 标注约定：【实测】= 原型实测数据；【事实】= 有一手来源（源码、官方文档）；【推断】= 设计判断，没验证；【待验证】= 动手前要先做小实验确认
 
 ## 0. 范围与前提
@@ -27,9 +27,9 @@ crates/sotty-render/src/
 │   ├── mod.rs          FontBackend trait、Style、RasterOutput
 │   ├── metrics.rs      CellMetrics（cell 尺寸、基线、下划线和删除线位置）
 │   ├── coretext.rs     macOS 后端：字体发现、回退、光栅化。目前唯一的后端，见 §3.5
-│   ├── constraint.rs   Nerd Font 图标缩放、对齐到 1 格或 2 格（移植自 Ghostty）
+│   ├── constraint.rs   Nerd Font 图标缩放、对齐到 1 格或 2 格（移植代码，来源和许可见文件头）
 │   └── ui_text.rs      UI 文字（比例字体，CTLine 排版，§7.4）
-├── sprite/             程序化字形（§5.4、§5.7），框线、块元素、盲文、powerline、下划线移植自 Ghostty
+├── sprite/             程序化字形（§5.4、§5.7），框线、块元素、盲文、powerline、下划线是移植代码（来源和许可见文件头）
 │   ├── mod.rs          码点 → 是否走 sprite
 │   ├── canvas.rs       带余量的 coverage 画布，曲线和斜线用 tiny-skia 抗锯齿
 │   ├── box_drawing.rs  U+2500–257F
@@ -131,11 +131,11 @@ pub struct CellMetrics {
 - `font.family` 写的不是族名时（探针 `font::coretext::tests::probe_font_names`，`cargo test -p sotty-render --lib probe_font_names -- --ignored --nocapture`）。【实测】2026-10-20，macOS 27.0，本机装了 Maple Mono NF CN 全部字重：
   - `CTFontCreateWithName` 认族名、全名、PostScript 名，不分大小写：`Menlo`、`menlo`、`Menlo Regular`、`Menlo-Regular`、`Maple Mono NF CN`、`MapleMono-NF-CN-Regular` 都找到对应的字体。
   - 带字重的全名、PostScript 名找到的就是那个字重：`Maple Mono NF CN Medium`、`MapleMono-NF-CN-Medium` → Medium；`Maple Mono NF CN Bold`、`Menlo-Bold` → Bold。
-  - 找不到时 CoreText **静默返回 Helvetica**：带字号（iTerm2 的写法 `Maple Mono NF CN Medium 13`）、族名的前缀（`Maple Mono`）、本地化的族名（`苹方-简`）、只装在 Terminal.app 里的 `SF Mono`、不存在的名字都是这样。`load_font` 比对返回字体的族名、PostScript 名、全名、显示名，都对不上就当成没找到：主字体改用 Menlo，名字进 `missing_fonts`，由 app 提示（sotty-22 做的字体问题提示），不会静默换成 Helvetica。
+  - 找不到时 CoreText **静默返回 Helvetica**：带字号（`Maple Mono NF CN Medium 13`）、族名的前缀（`Maple Mono`）、本地化的族名（`苹方-简`）、只装在 Terminal.app 里的 `SF Mono`、不存在的名字都是这样。`load_font` 比对返回字体的族名、PostScript 名、全名、显示名，都对不上就当成没找到：主字体改用 Menlo，名字进 `missing_fonts`，由 app 提示（sotty-22 做的字体问题提示），不会静默换成 Helvetica。
   - 描述符匹配：`kCTFontFamilyNameAttribute` 只认族名（Menlo 4 个、Maple 16 个），全名和 PostScript 名都是 0 个；但 Maple 的 Medium 这类非常规/粗体/斜体的字重自带一个旧式族名，所以 `Maple Mono NF CN Medium` 按族名能匹配到 2 个（Medium、MediumItalic）。`kCTFontNameAttribute` 族名、全名、PostScript 名都认（族名时返回整个族）。渲染器只用 `CTFontCreateWithName` 加上面的比对。
   - 四种样式按主字体取（下一条）：主字体是 Medium 时，常规 Medium、粗体 Bold、斜体 MediumItalic、粗斜 BoldItalic，正好是"把 Medium 当常规字重、更粗的当粗体"；主字体本身就是 Bold 时，向族里要粗体拿回来的还是 Bold，粗体字和普通字看不出区别，所以这种情况合成加粗（下一条）。
 - 粗体、斜体：`CTFontCreateCopyWithSymbolicTraits`。返回空时合成：
-  - 粗体：`kCGTextFillStroke`，描边宽度 `max(字号像素 / 24, 1)` 像素（`raster_mask`）。13pt@2x 约 1.08 px，24pt@2x 2 px。【事实，读源码】Ghostty 765ea37 `font/face/coretext.zig` 的 `syntheticBold` 用 `max(字号点数 / 14, 1)`；【推断】它的绘制坐标是像素，13pt@2x 约 0.93 → 1 px，24pt@2x 约 1.71 px，和我们差不多。系数沿用原来的 1/24，没有为这次改动重新调。
+  - 粗体：`kCGTextFillStroke`，描边宽度 `max(字号像素 / 24, 1)` 像素（`raster_mask`）。13pt@2x 约 1.08 px，24pt@2x 2 px。另一种取法是 `max(字号点数 / 14, 1)`，按像素坐标画时 13pt@2x 约 0.93 → 1 px，24pt@2x 约 1.71 px【推断】，和这里差不多。系数沿用原来的 1/24，没有为这次改动重新调。
   - 主字体本身已经带粗体位（font.family 写成 "… Bold"、"… SemiBold" 等）时，粗体、粗斜体在主字体（粗斜体是它的斜体字重）上合成加粗，常规、斜体不合成（`Face::styled`）。判断用 `CTFontGetSymbolicTraits` 的粗体位，不用 weight ≥ Bold：【实测】Maple Mono NF CN 的 SemiBold（weight 0.3）、PingFangSC-Semibold 也带粗体位，向族里要粗体拿回的还是它自己，按 weight 判断会漏掉；Medium（0.2）不带粗体位，要粗体能拿到真 Bold。这条规则也用在回退字体上（回退字体同样经过 `Face::styled`）：【复查员实测】主字体是 HelveticaNeue-Medium 时，泰文、阿拉伯文和 → 的回退字体本身就是 Bold，这些字的粗体会在 Bold 上再合成，在预期内。测试：`bold_primary_still_gets_a_heavier_bold`（Menlo-Bold 的粗体墨迹比常规多，PingFangSC-Semibold 的粗体合成）、`regular_and_medium_primaries_use_the_real_bold`（Menlo、HelveticaNeue-Medium 四种样式取真字重、不合成）。
   - 斜体：文本矩阵加约 12° 的错切。
 - 度量：`CTFontGetAscent` / `GetDescent` / `GetLeading` 和 `CTFontGetUnderlinePosition` / `GetUnderlineThickness`；cell 宽用 `M` 的 advance 取整，口径与原型一致。
@@ -150,7 +150,7 @@ pub struct CellMetrics {
   - 网格：选字顺序是主字体 → 回退列表（按顺序，用 `CTFontGetGlyphsForCharacters` 判断，【实测】每个字体每次约 0.2 µs，release）→ 系统 cascade。下面的按段缓存只放 cascade 的结果，否则会盖过列表顺序。
   - UI 文字（CTLine）：把列表的 descriptor 放在系统默认 cascade（`CTFontCopyDefaultCascadeListForLanguages`）前面，设为基础字体的 `kCTFontCascadeListAttribute`。
   - 【实测】系统 cascade 不会去找用户装的字体：Menlo 缺 Nerd Font 图标时，即使装了 Maple Mono NF CN，U+F07C 也落到 LastResort（带问号的方块），U+E0A0 落到 STIX Two Math（画出错字）。所以私用区码点（U+E000–F8FF、U+F0000 以上）在网格里只在主字体和回退列表里找，找不到就画 LastResort 的缺字方框，不交给 cascade。UI 文字的 CTLine 对私用区本来就给 LastResort（实测），不用另做处理。
-  - 字体名可以写族名、PostScript 名或全名。写带字重的全名（例如 "Maple Mono NF CN Medium"，从 Otty 迁移过来的配置就是这样）时用那个字重，【实测】CoreText 按全名建字体时返回的就是那个字重。
+  - 字体名可以写族名、PostScript 名或全名。写带字重的全名（例如 "Maple Mono NF CN Medium"，导入的配置里就是这样）时用那个字重，【实测】CoreText 按全名建字体时返回的就是那个字重。
   - 主字体或列表里的字体装不上时：主字体改用 Menlo，列表里的跳过；都记 warn，名字由 `Renderer::missing_fonts()` 交给 app 显示。CoreText 找不到字体时会静默换成 Helvetica，所以要核对返回字体的族名、PostScript 名、全名和显示名。
   - 列表最多用前 16 项，超出记 warn。
   - 粗体、斜体：先取字体族里的字重变体；变体没有这个字（例如 Heiti SC 的粗体比常规少一些字）时，在常规字体上合成，不能画 .notdef。主字体、回退列表、cascade 三条路都这样。【实测】修之前，不配回退列表时 U+2000–9FFF 里有 696 个（字, 样式）组合选到的字体没有这个字。
@@ -166,8 +166,8 @@ pub struct CellMetrics {
       2. 用 Font Book 装一个没装过的 Nerd Font（例如 Symbols Nerd Font Mono），装好后 ⌘N 新开一个窗口，再跑一次：显示文件夹图标。之前开着的那个窗口照旧是方框，这是预期行为；
       3. 在 Font Book 里删掉它，再拿同一个字体文件换一种装法：在 Finder 里直接拷进 `~/Library/Fonts`。拷完马上 ⌘N 新开一个窗口跑一次，等 15 秒再开一个窗口跑一次。记下两次各显示了什么；15 秒后那次应该显示图标；
       4. 验证完删掉这个字体。
-  - Nerd Font 图标宽度约束（`font/constraint.rs`，移植 Ghostty `Glyph.zig` 的 `RenderOptions.Constraint`，MIT）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格空着（空格、U+2002、空格子）、而且前一格不是图标时按 2 格请求字形，否则 1 格（规则移植 Ghostty `renderer/cell.zig` 的 `constraintWidth`；前一格是 powerline、框线这类图形元素不算图标）。前一格的规则让连着的几个图标宽度一致：复查员实测没有这条时 "II " 第一个图标占 0..14、第二个占 14..34；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
-    - 只移植了算法，没有移植 Ghostty 按码点生成的约束表：那张表是构建时从 Nerd Fonts 的 font-patcher 脚本（要下载后 eval）和 Symbols Nerd Font（OFL）量出来的。所有图标统一用一条约束，和 font-patcher 对大多数图标集的设置一致；个别本该拉伸贴边的图标（例如 powerline extra 的火焰）会按普通图标处理。
+  - Nerd Font 图标宽度约束（`font/constraint.rs`，移植代码，来源和许可见文件头）：非 Mono 版的图标比一格宽【实测：Maple Mono NF CN 抽 10 个图标全部超出，格宽 16 px 时最宽 31 px】。私用区码点（不含程序化的 powerline）的单格字符，后一格空着（空格、U+2002、空格子）、而且前一格不是图标时按 2 格请求字形，否则 1 格（前一格是 powerline、框线这类图形元素不算图标）。前一格的规则让连着的几个图标宽度一致：复查员实测没有这条时 "II " 第一个图标占 0..14、第二个占 14..34；光栅化时按统一的图标约束（放不下就缩小、不满一格就放大到一格，水平按第一格居中、竖直居中）缩放、对齐。
+    - 没有按码点区分的约束表：那种表要在构建时从 Nerd Fonts 的 font-patcher 脚本（要下载后 eval）和 Symbols Nerd Font（OFL）量出来。所有图标统一用一条约束，和 font-patcher 对大多数图标集的设置一致；个别本该拉伸贴边的图标（例如 powerline extra 的火焰）会按普通图标处理。
 - 缓存两级：
   1. `(cluster 首码点的 script, style) → FaceId`：粗粒度命中，避免每个汉字都调一次 CoreText。
   2. `(GlyphKey) → Resolved`：精确结果。首码点命中 1 级缓存后，要用 `CTFontGetGlyphsForCharacters` 确认这个字体真有这个字，没有再走完整回退。
@@ -182,7 +182,7 @@ pub struct CellMetrics {
   - ASCII 和单码点：`CTFontGetGlyphsForCharacters` + `CTFontDrawGlyphs`。
   - 多码点 cluster：建 `CTLine` 再用 `CTLineDraw`，由 CoreText 负责 shaping。
 - 位图尺寸：`CTFontGetBoundingRectsForGlyphs`（或 `CTLineGetImageBounds`）四周各加 1 px 余量，避免抗锯齿边缘被截掉。
-- font smoothing（stem darkening）：在 alpha-only 上下文里**生效**（实验 B）。做成配置项 `[font] thicken`，默认关，与原型观感可比；打开后笔画明显变粗，接近 Terminal.app 开启"平滑字体"时的效果。
+- font smoothing（stem darkening）：在 alpha-only 上下文里**生效**（实验 B）。做成配置项 `[font] thicken`，默认关，与原型观感可比；打开后笔画明显变粗，接近 macOS 字体平滑（stem darkening）的效果。
 - 线程：CTFont 在 worker 之间**共享同一个对象**，用一个 `unsafe impl Send + Sync` 的 newtype 包起来，依据见实验 C。`CTLine` 是 layout 对象，只在单个线程内创建和使用。CGContext 每个线程各一个，重复使用。
 
 ### 3.6 小实验结论（2026-10-20，M5，macOS 27，release 构建）
@@ -289,9 +289,7 @@ enum Slot {
 - 每个 pane 的矩形先扣掉四周的留白（`DEFAULT_PADDING` 6 pt），能放下几行几列由 `grid_size_for` 定。放下整行整列以后剩下的空白（不到一格）上下、左右平分，奇数的那 1 px 给底边和右边。
   - 以前网格贴左上角，余量全在底边和右边。底边空白最多是 6 pt 加上将近一行，一眼看得出不对称。
 - 第一个格子的左上角只在一处算：`Renderer::grid_origin_for(rect, pane)`。`Frame::pane` 画网格、光标、选区、图片、IME 候选窗的位置都从这里来；session 把指针换算成格子（选区、上报鼠标、自动滚动的上下边、URL 悬停）用的 `PaneGeom` 也调它，不另算。滚动条按 pane 的矩形算，不受影响。
-- 默认就这样，没有设置项。别的终端里 ghostty 的 `window-padding-balance`、alacritty 的 `window.dynamic_padding` 是同一个做法，它们默认都是关的：
-  - ghostty：【事实，读源码 `experiments/.tools/ghostty` 765ea37a，`src/config/Config.zig:2048`】`window-padding-balance` 的默认值是 `.false`。
-  - alacritty：【事实，读 crates.io 上 alacritty 0.17.0 的源码 `src/config/window.rs`】`dynamic_padding` 是 `bool`，`Default` 里取 `Default::default()`，也就是 false。
+- 默认就这样，没有设置项。
 - 1.5 倍、矩形的边落在半个像素上时，`grid_origin_for` 和画出来的第一个格子也对得上（`tests/it/splits.rs` 的 `the_grid_origin_matches_the_drawing_at_one_and_a_half`）。这时左右的余量可能差 −1 到 +2 px，是取整造成的【推断，a5b 复查时的估算，没量过】，不处理。
 - 分屏时每个 pane 在自己的矩形里各自居中，分隔线两边的留白可能差几个像素。
 - 代价：拖动改窗口大小时，窗口每变 2 px 内容挪 1 px，多放下一行或一列时再往回跳半格。以前只有底边和右边在变。现在拖动期间网格停在开始拖时的位置、松手再居中，见下面“拖动改尺寸期间停住网格”。
@@ -335,7 +333,7 @@ enum Slot {
     - sotty-ffi `live_resize_holds_the_grid_until_the_drag_ends`：开始时不要帧，结束时要一帧，状态没变时什么也不发，NULL 窗口不崩。
     - Swift：`TerminalViewTests.testLiveResizeStartAndEndReachRust`、`RuntimeTests.testTheEndOfALiveResizeAsksForAFrame`、`RuntimeTests.testTheWindowsEndOfALiveResizeReachesRust`（窗口的 `windowDidEndLiveResize` 保底）。
     - 【实测】7 个变异都被抓到：渲染器总是居中、松手不要帧、到点不续定、改尺寸不定时、定时不进 `timers()`、平台层读错属性、Swift controller 不调 C 函数。后来加的两处也各有一个变异被抓到：拖动开始时不定唤醒、Swift 的 `windowDidEndLiveResize` 不调 C 函数。sotty-app 里推 `inLiveResize` 那两处没有自动测试（要真的 winit 窗口），交给手动验收。
-- 没用 `contentResizeIncrements`（Terminal.app 那样按格子改窗口大小）：全屏、窗口平铺时窗口大小由系统定，分屏时只能对齐一个 pane，拖侧栏宽度也会让横向对不齐。【推断】它只能补充居中，代替不了。
+- 没用 `contentResizeIncrements`（按格子改窗口大小）：全屏、窗口平铺时窗口大小由系统定，分屏时只能对齐一个 pane，拖侧栏宽度也会让横向对不齐。【推断】它只能补充居中，代替不了。
 - 【实测】测试 `splits::the_grid_is_centered_where_grid_origin_for_says`：余量左右 7 px、上下 5 px 时，实心块光标正好从 `grid_origin_for` 报的位置开始画（左 3 px、上 2 px）。session 的 `split_hit_tests_at_scale_two_beside_a_sidebar` 断言 `PaneGeom` 的原点和渲染器给的一样，而且这个尺寸下确实有余量。4 个变异都被抓到：画的时候仍贴左上角、余量不平分、奇数的 1 px 给顶边、session 自己按左上角算。
 - 手动验收见 §8.2 C。
 
@@ -358,7 +356,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 | 段 | 内容 | 说明 |
 |---|---|---|
 | bg | 每格背景 | 默认背景色写空槽 |
-| under | 下划线（五种样式）、超链接下划线 | 画在字形下面，字形的下伸部分会压在线上（与 macOS、Ghostty 观感一致） |
+| under | 下划线（五种样式）、超链接下划线 | 画在字形下面，字形的下伸部分会压在线上（与 macOS 原生文字的观感一致） |
 | fg | 字形、程序化字形、占位块 | |
 | over | 删除线、非 block 形状的光标 | |
 
@@ -391,7 +389,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 - 范围：
   - 第一版：U+2500–257F 框线、U+2580–259F 块元素、U+2800–28FF 盲文、U+E0B0–E0BF powerline。
   - P2：U+1FB00–1FBFF 旧式计算机符号、几何图形里的部分字符。
-- 这些码点在 resolve 之前截走，不查字体。CPU 画进 mask 位图，进 mask 图集，和普通字形完全同路径（单 draw call、同一个缓存）。Ghostty 也是这样做的【事实】：`src/font/sprite/draw/{box,block,braille,powerline}.zig`，MIT 许可，可以照着移植成 Rust。
+- 这些码点在 resolve 之前截走，不查字体。CPU 画进 mask 位图，进 mask 图集，和普通字形完全同路径（单 draw call、同一个缓存）。绘制代码是移植的（来源和许可见文件头）。
 - 尺寸：位图正好是 `cell_w × cell_h`（宽字符 2 格），没有偏移。线条位置按 `floor` 对齐到像素中心线，保证上下左右相邻 cell 能接上。在行高 1.0 / 1.2 / 1.5 时都要连续（§8 有截图测试）。
 - 粗细：细线 = `box_thickness`（取下划线粗细，至少 1 px），粗线 = 2 倍，双线间隙 = 细线粗细。
 - 圆角（╭╮╯╰）和斜线（╱╲╳）需要抗锯齿：用 `tiny-skia` 画（`sprite/canvas.rs`），powerline 的曲线和 curly 下划线也一样。
@@ -400,7 +398,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
 ### 5.5 光标
 
 - 形状来自快照：block / underline / bar，以及是否闪烁。窗口失焦时画空心 block（渲染端根据焦点决定）。
-- block 光标：在颜色解析阶段把那一格的背景改成光标色、前景改成光标文字色（Alacritty 的做法），所在行标脏。闪烁时每次切换只重建光标所在的 1 行。
+- block 光标：在颜色解析阶段把那一格的背景改成光标色、前景改成光标文字色，所在行标脏。闪烁时每次切换只重建光标所在的 1 行。
 - underline / bar / 空心 block：画在网格之后的浮层槽位里（纯色矩形）。宽字符上的光标是 2 格宽。
 - 闪烁【用户已定：跟随程序（DECSCUSR 1/3/5、mode 12），窗口失焦或 10 秒没有输入时停在常亮，配置里可以关】：计时、停闪的规则归 sotty-app，渲染端只提供相位 `PaneView::set_cursor_blink_on(bool)`（和 sotty-aa 对好的接口）。
   - false 时不画终端光标（实心块、竖线、下划线）；失焦时的空心框（失焦本来不闪）和输入法预编辑的插入点不受影响。
@@ -410,7 +408,7 @@ pub struct CellInstance {      // 20 B（原型 32 B）
   - 建行时记下每一行有没有看得见的闪烁文字（`blink_rows`，跟着滚动轮转）。相位变了只重建这些行，没有就什么都不重建。带闪烁属性的空格不算闪烁文字，带下划线、删除线或组合字符的算；只带超链接或下划线颜色的不算【orchestrator 已定，用户可推翻】。
   - `has_blinking_text()` 反映上一次 `update` 画出来的内容。app 据此决定要不要为文字闪烁安排唤醒：没有闪烁文字就没有定时器，有的话把它的翻转时刻并进同一个醒来时间，不另开定时器。计时规则归 sotty-app。
   - 规则【orchestrator 已定，用户可推翻】：
-    - 相位按固定时钟走，不随键盘输入、PTY 输出归零（光标的 `activity()` 会归零）。否则程序一直输出时闪烁字一直亮，等于不闪。xterm 的文字闪烁也和输入无关（orchestrator 的说法，未核实）。
+    - 相位按固定时钟走，不随键盘输入、PTY 输出归零（光标的 `activity()` 会归零）。否则程序一直输出时闪烁字一直亮，等于不闪。
     - 和 `[cursor] blink` 无关：那是光标的偏好，SGR 5 是内容的属性。
     - 窗口失焦、被遮挡、GPU 丢失时停在"亮"，不唤醒（省电）。光标的 10 秒空闲停闪不用在文字上：屏上有闪烁字、窗口聚焦又可见时一直闪。
     - 【推断】光标相位归零以后，两者的翻转时刻会错开，光标和文字都在闪的时候，每个周期最多醒两次。
@@ -603,15 +601,15 @@ pub enum FrameOutcome {
     4. 再拖回内置屏，同样看一遍；跨在两块屏中间时内容按其中一块屏的 scale 画，这是 macOS 的行为；
     5. 有输入法预编辑、有选区时各拖一次。
 - surface 格式选非 sRGB 的 `Bgra8Unorm`，`alpha_mode` 默认选 Opaque；`window.background_opacity` 小于 1 时换成非 Opaque（§7.6）。
-- 颜色空间【用户可以推翻：以后要做 P3 配置项时再考虑 Ghostty 的做法】：每次 `surface.configure` 之后把 CAMetalLayer 的 `colorspace` 设成 `kCGColorSpaceSRGB`（`gpu/layer.rs` 的 `after_configure`，和 contentsGravity 放在一起；渲染器里所有 configure 都走 `configure_surface`）。主题色、真彩色和图片纹理都是按 sRGB 写的，图片纹理画在同一个 layer 上，一起被修正。
+- 颜色空间【用户可以推翻：以后要做 P3 配置项时再考虑把渲染目标标成 Display P3、在 shader 里把 sRGB 转成 P3】：每次 `surface.configure` 之后把 CAMetalLayer 的 `colorspace` 设成 `kCGColorSpaceSRGB`（`gpu/layer.rs` 的 `after_configure`，和 contentsGravity 放在一起；渲染器里所有 configure 都走 `configure_surface`）。主题色、真彩色和图片纹理都是按 sRGB 写的，图片纹理画在同一个 layer 上，一起被修正。
   - 为什么要每次重设：SurfaceConfiguration 的 `color_space` 默认是 `Auto`，wgpu-types 30.0.1 的文档说对非 fp16 格式解析成 `Srgb`；wgpu-hal 30.0.1 `metal/surface.rs` 在 `Srgb` 时调用 `setColorspace(None)`，每次 configure（包括 resize）都会。
   - 两处原文说法不一致，这里不下结论：
     - wgpu-hal 的注释："Reset to the layer's default, which treats contents as sRGB"；
     - macOS 27.0 SDK 的 CAMetalLayer.h："The colorspace of the rendered frames. If nil, no colormatching occurs. If non-nil, the rendered content will be colormatched to the colorspace of the context containing this layer (typically the display's colorspace)."
   - 按头文件理解，nil 时 sRGB 数值会原样当成显示器色彩空间的值，在 P3 的内置屏上饱和色偏艳；【推断，没有在屏幕上实测】按"sRGB 数值被当成 Display P3"算，#cd0000 的 ΔE76 约 22.6，#00cd00 约 32.3，#4466ff 约 4.6，灰阶 0。
-  - 别的终端【事实，读源码】：Ghostty 765ea37 把渲染目标（IOSurface）标成 Display P3、shader 里把 sRGB 转成 P3（`window-colorspace` 默认 srgb）；Alacritty 0.17.0 把 NSWindow 的 colorSpace 设成 sRGB（OpenGL）。Terminal.app 闭源，没查。
+  - 其他可行的做法：把渲染目标（IOSurface）标成 Display P3、在 shader 里把 sRGB 转成 P3；或者把 NSWindow 的 colorSpace 设成 sRGB。
   - 测试：不开窗口，直接建一个 CAMetalLayer，检查 configure 之后是 sRGB、模拟 wgpu 再次 configure 把它改回 nil 之后重设仍然是 sRGB。屏幕上的效果要人工看：
-    1. 内置屏上，Sotty、Terminal.app、Ghostty 并排运行 `printf '\e[41m  \e[42m  \e[44m  \e[0m\n'` 和真彩色 `printf '\e[48;2;205;0;0m    \e[0m\n'`；
+    1. 内置屏上，Sotty 和别的终端并排运行 `printf '\e[41m  \e[42m  \e[44m  \e[0m\n'` 和真彩色 `printf '\e[48;2;205;0;0m    \e[0m\n'`；
     2. 用系统的"数码测色计"取同一块颜色，选"以 sRGB 显示"，修改前、修改后各记一次读数；
     3. 预期修改后 #cd0000 那一块读数接近 205, 0, 0；
     4. 外接屏上再看一遍。
@@ -619,11 +617,11 @@ pub enum FrameOutcome {
 - 拖动改尺寸的拉伸和抖动（用户在真实窗口里确认过"有些许拉伸、忽大忽小的抖动"）。原因【事实，读 wgpu-hal 30.0.1、raw-window-metal 1.1.0 源码】：
   - surface 背后的 CAMetalLayer 是 raw-window-metal 建的子 layer，`contentsGravity` 是默认的 `kCAGravityResize`。app 在 `Resized` 里立刻调 `renderer.resize`，但要等到 about_to_wait 或 RedrawRequested 才画帧，这段时间里旧尺寸的帧被拉伸到新的 bounds 上（拉伸）。
   - wgpu 默认在命令缓冲里异步 present，新帧和窗口尺寸变化不在同一个 Core Animation 事务里，内容跟窗口一前一后地跳（抖动）。
-  - Ghostty（765ea37）的做法：自己的 IOSurfaceLayer 把 `contentsGravity` 设成 topLeft（注释原话：新帧画出来之前不拉伸），`needsDisplayOnBoundsChange` 打开、尺寸变化时在 display 回调里同步画一帧，尺寸对不上的帧丢掉。
+  - 一种解决办法：自己的 layer 把 `contentsGravity` 设成 topLeft（新帧画出来之前不拉伸），`needsDisplayOnBoundsChange` 打开、尺寸变化时在 display 回调里同步画一帧，尺寸对不上的帧丢掉。
 - 修法（`gpu/layer.rs`）：
   - 建 surface 后把 layer 的 `contentsGravity` 设成 `kCAGravityTopLeft`：新帧出来之前旧帧贴左上角显示，不拉伸；窗口变大时右边、下边可能短暂露出一条窗口底色。
   - `Renderer::resize` 之后 300 ms 内打开 `presentsWithTransaction`：wgpu 每次取 drawable 都会读这个标志，打开时等命令缓冲被调度后在当前线程同步 present，新帧和窗口尺寸变化落在同一个事务里。停止改尺寸 300 ms 后的下一帧切回异步，平时不在主线程上等。
-  - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（Ghostty 的 display 回调就是这样）。【事实】`Session::resized` 现在就在 `Resized` 事件里当场画一帧（`render`），不等 about_to_wait；窗口被遮挡时只让内核 reflow，不画。
+  - 同步 present 只有在 app 收到 `Resized` 时当场画一帧才完全生效（上面那种在 display 回调里同步画帧的做法就是这样）。【事实】`Session::resized` 现在就在 `Resized` 事件里当场画一帧（`render`），不等 about_to_wait；窗口被遮挡时只让内核 reflow，不画。
   - 自动测试只能检查 layer 的设置（不开窗口，直接建一个 CAMetalLayer）；效果要用户在真实窗口里拖动确认，步骤见 §8.2 C。
 - ScaleFactorChanged：重算度量（字号像素 = pt × scale）→ 清空图集和缓存 → 同步预热 ASCII（见 §4）→ 返回新的 (cols, rows)。
 - GPU 错误和设备丢失（`gpu/mod.rs`）：
@@ -790,15 +788,15 @@ anim.icon(rect, Icon::Spinner, color);             // 相位由渲染器按时�
   - 程序用 SGR 设了背景色的格子、文字、光标、选区、图片都不透明，TUI 才看得清。
   - tab 栏、侧栏这些 chrome 保持原来的材质。
   - 已知的边界情况：程序显式设的背景色如果正好等于默认背景，也会透明。原因是格子背景和默认背景相同时不画实例。
-  - 以后有需要再加类似 Ghostty `background-opacity-cells` 的开关。
+  - 以后有需要再加一个开关，让程序设了背景色的格子也跟着透明。
 - **等于 1 时和以前完全一样**：surface 用 Opaque，窗口 opaque、背景色是终端背景色，合成器不用为窗口做混合。
 - **小于 1 时**：
   - surface 改用非 Opaque 的 alpha mode，从 wgpu 报告的能力里选（`transparent_alpha_mode`）。【事实】wgpu-hal 30 的 Metal 后端只报告 Opaque 和 PostMultiplied。选 PostMultiplied 时，它做的只是设 `CAMetalLayer.opaque = false`。
-  - 窗口设成非 opaque，背景色换成 alpha 0.001 的白色（sotty-platform `set_window_background`）。Ghostty 也是这么做的。不用 `clear` 的原因：【推断】完全透明的像素上点击会穿透到下面的窗口。
+  - 窗口设成非 opaque，背景色换成 alpha 0.001 的白色（sotty-platform `set_window_background`）。不用 `clear` 的原因：【推断】完全透明的像素上点击会穿透到下面的窗口。
   - 在 1 和小于 1 之间切换时，渲染器重新 configure surface（`Renderer::set_background_opacity`），session 再发一次 `WindowEffect::SetBackground { rgb, opacity }` 切换窗口。
   - 渲染器退回 Opaque 时（平台不支持透明），`background_alpha()` 返回 1，窗口也保持 opaque。
 - **暂时退回不透明**（orchestrator 定）：两种情况下按 1 画，surface 和窗口都切回 Opaque。
-  - 窗口在原生全屏里。全屏 Space 里窗口后面没有桌面，透明只会让画面变暗，还要多一份合成开销。Ghostty 也这样做。
+  - 窗口在原生全屏里。全屏 Space 里窗口后面没有桌面，透明只会让画面变暗，还要多一份合成开销。
   - 系统开了"减少透明度"（辅助功能 → 显示）。
   - 实现：规则在 appcore 的 `Session::sync_opacity`，winit 和 Swift 外壳共用（macos-shell.md §3.6 第 4a 阶段）。sotty-app 每轮 `about_to_wait` 推两样东西，没变时什么也不做：
     - 窗口在不在全屏：`set_titlebar` 的 `fullscreen`，读 styleMask 的 FullScreen 位；
@@ -1332,7 +1330,7 @@ MTL_HUD_ENABLED=1 cargo run -p sotty-app --release
 | 连字 | 和"一格一字形"冲突 | 第一版不做；以后做行级 run shaping 加 run 级缓存 |
 | 内嵌块 | AI native 内容 | kitty graphics 已经单独成层（§5.9），每帧按快照重算；内嵌块以后照这个做，要不要和网格共享 damage 到时再定 |
 | 输入延迟 | 按键到上屏 | 对比基准已经装好：Ghostty 在 `/Applications/Ghostty.app`（brew），Alacritty 在 `~/.cargo/bin/alacritty`（源码编译，brew 包被禁用）。第一版做完后用同一方法测三者 |
-| 渲染线程 | 第一版在主线程渲染 | 实测主线程被阻塞再考虑独立渲染线程（Ghostty 是独立线程） |
+| 渲染线程 | 第一版在主线程渲染 | 实测主线程被阻塞再考虑独立渲染线程 |
 | 内核锁争用 | 主线程渲染时，PTY 线程解析大段输出会一直持有内核锁，`RedrawRequested` 里的 `snapshot_into` 会被卡住 | 内核按块解析，每块最多 64 KB（sotty-term io.rs 的 `MAX_LOCKED_READ`），块与块之间放一次锁。渲染端的测量见下 |
 | 深色背景上的深灰 emoji | 【实测】Apple Color Emoji 里 ⬛️ ◼️ ♠️ 🖤 ™️ 这类是灰色或彩色（不是纯黑），按彩色字形原样画，深色主题下对比度低。只有纯黑的字形（目前实测只有单独的区域指示符 🇨）才改成用文字颜色的蒙版（`font/coretext.rs` 的 `raster_color`） | 先不处理，和 macOS 其他应用的显示一致 |
 
@@ -1423,11 +1421,11 @@ JSON 里有：
 
 ### 9.2 主线程卡顿以后的积压（`render-bench lock --stall-ms`）
 
-9.1 的 64 KB 一块只管"边读边解析"。主线程拿着锁的时候（改窗口大小时重排、长一点的主线程操作），PTY 线程读不进内核，读到的字节攒在缓冲里，最多 1 MiB（`READ_BUFFER_SIZE`）。上游（alacritty）拿到锁以后把积压一次解析完，所以一次持锁最多约 1.06 MiB，主线程卡顿结束后的那一帧要等这一次持锁。
+9.1 的 64 KB 一块只管"边读边解析"。主线程拿着锁的时候（改窗口大小时重排、长一点的主线程操作），PTY 线程读不进内核，读到的字节攒在缓冲里，最多 1 MiB（`READ_BUFFER_SIZE`）。原来的做法是拿到锁以后把积压一次解析完，所以一次持锁最多约 1.06 MiB，主线程卡顿结束后的那一帧要等这一次持锁。
 
 现在积压也按 64 KB（`MAX_LOCKED_READ`）分几次持锁解析，每次之间用 `unlock_fair` 放锁，排队的主线程直接拿到（sotty-term io.rs 的 `pty_read`，测试 `tests/lock_split.rs`）。
 
-【实测】2026-10-23，release 加 `lock-stats`，`--mb 256`，两个锁槽都拿着（测量期间别人不编译），外部负载峰值 > 6 核的那次作废。三种切法当时用一个实验开关切换，比完删了：off（上游）、bytes（现在的做法）、time:1000（持锁满 1 ms 放一次，每 16 KiB 看一次表）。共 7 轮 47 次：作废 7 次，另有 7 次和测量者自己没拿锁的编译重叠，记作待定，不算；有效 33 次。表里是中位数（最小–最大）。
+【实测】2026-10-23，release 加 `lock-stats`，`--mb 256`，两个锁槽都拿着（测量期间别人不编译），外部负载峰值 > 6 核的那次作废。三种切法当时用一个实验开关切换，比完删了：off（原来的做法）、bytes（现在的做法）、time:1000（持锁满 1 ms 放一次，每 16 KiB 看一次表）。共 7 轮 47 次：作废 7 次，另有 7 次和测量者自己没拿锁的编译重叠，记作待定，不算；有效 33 次。表里是中位数（最小–最大）。
 
 `--stall-ms 30 --stall-every 12 --type-hz 20`（主线程每 12 帧多拿着锁 30 ms；每秒往 PTY 写 20 个 BEL，子进程原样写回）：
 

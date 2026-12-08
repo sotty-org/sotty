@@ -63,7 +63,7 @@ fn cursor_position_report() {
 }
 
 /// DECOM 下 HPA、HPR、VPA、VPR 的行列号相对边距，移列不动行、移行不动列（xterm 的 CursorSet 加
-/// CursorRow、CursorCol；libghostty 不一样，差异清单 origin-relative-moves）。CPR 也相对边距。
+/// CursorRow、CursorCol；差分测试的对照不一样，差异清单 origin-relative-moves）。CPR 也相对边距。
 #[test]
 fn origin_relative_moves_follow_xterm() {
     let mut t = term();
@@ -122,7 +122,7 @@ fn decrqm() {
     assert_eq!(replies(&mut t, "\x1b[9$p"), "\x1b[9;0$y");
 }
 
-/// 1007 默认开，和 libghostty 一样；DECSTR 不复位，RIS 复位。1036 不认识（宿主决定 Option 键发不发
+/// 1007 默认开；DECSTR 不复位，RIS 复位。1036 不认识（宿主决定 Option 键发不发
 /// ESC，内核不看它）。
 #[test]
 fn alternate_scroll_defaults_on() {
@@ -206,7 +206,7 @@ fn xtgettcap() {
         ),
         ""
     );
-    // 被 CAN 打断也照样答（和 libghostty 一样，unhook 就应答）。
+    // 被 CAN 打断也照样答（unhook 就应答）。
     assert_eq!(
         replies(&mut t, &format!("\x1bP+q{}\x18", hex("TN"))),
         ok("TN", "xterm-256color")
@@ -462,7 +462,7 @@ fn decrqss() {
     );
 }
 
-/// DEC 2027 默认开；DECSTR 不复位它（libghostty 也一样，DECSTR 只复位 softReset 里列出的那些），
+/// DEC 2027 默认开；DECSTR 不复位它（DECSTR 只复位 `soft_reset` 里列出的那些），
 /// RIS 回到默认的开。
 #[test]
 fn decrqm_grapheme_cluster() {
@@ -709,7 +709,7 @@ fn bell_after_draining_several_feeds() {
     assert_eq!(events_of(&mut t, b"\x07\x07"), [TermEvent::Bell]);
 }
 
-/// resize 结束同步更新，格子数没变、只改像素尺寸时也结束（和 libghostty 一样）。
+/// resize 结束同步更新，格子数没变、只改像素尺寸时也结束。
 #[test]
 fn resize_ends_sync_output_even_without_grid_change() {
     let mut t = term();
@@ -851,7 +851,7 @@ fn row0_texts(t: &mut Terminal) -> Vec<String> {
 }
 
 /// DECAWM 关、写满最后一列以后的组合字符挂到最后一格（divergences.toml 的
-/// zero-width-at-edge-nowrap：libghostty 在 2027 关时挂到倒数第二格）。
+/// zero-width-at-edge-nowrap：差分测试的对照在 2027 关时挂到倒数第二格）。
 #[test]
 fn zero_width_at_edge_without_autowrap_joins_the_last_cell() {
     let mut t = term();
@@ -864,8 +864,8 @@ fn zero_width_at_edge_without_autowrap_joins_the_last_cell() {
     assert_eq!(texts[18..], ["i", "z\u{301}"]);
 }
 
-/// VS16 挂到 Emoji_Modifier_Base（👍）上（divergences.toml 的 vs-after-modifier-base：libghostty
-/// 在 2027 关时丢掉它）。
+/// VS16 挂到 Emoji_Modifier_Base（👍）上（divergences.toml 的 vs-after-modifier-base：差分测试的
+/// 对照在 2027 关时丢掉它）。
 #[test]
 fn vs16_joins_an_emoji_modifier_base() {
     let mut t = term();
@@ -1080,7 +1080,7 @@ fn hyperlinks() {
     assert!(t.hit_test(ViewPoint { row: 0, col: 2 }).hyperlink.is_none());
 }
 
-/// DECRC 不恢复超链接，保持当前的（和 libghostty 一致：它的 SavedCursor 里没有链接）。
+/// DECRC 不恢复超链接，保持当前的（保存的光标里没有链接）。
 #[test]
 fn restoring_the_cursor_keeps_the_current_hyperlink() {
     use sotty_core::{TerminalCore, ViewPoint};
@@ -1190,7 +1190,7 @@ fn color_queries() {
         snap.palette.indexed[1],
         sotty_core::Rgb::new(0x12, 0x34, 0x56)
     );
-    // RIS 恢复全部颜色，包括 OSC 10/11/12 改过的（libghostty 不恢复后者，见 ris-dynamic-colors）。
+    // RIS 恢复全部颜色，包括 OSC 10/11/12 改过的（差分测试的对照不恢复后者，见 ris-dynamic-colors）。
     assert_eq!(
         replies(
             &mut t,
@@ -1355,7 +1355,7 @@ fn shift_enter_for_claude_and_codex() {
         String::from_utf8(out).unwrap()
     };
     let mut t = term();
-    // 传统模式：回车是 CR，Shift+Enter 用 CSI 27;2;13~ 区分（libghostty 的做法）。
+    // 传统模式：回车是 CR，Shift+Enter 用 CSI 27;2;13~ 区分。
     assert_eq!(enc(&t, Modifiers::empty()), "\r");
     assert_eq!(enc(&t, Modifiers::SHIFT), "\x1b[27;2;13~");
     // Claude Code 推 kitty flags 5，Codex 推 7：Shift+Enter 都是 CSI 13;2u。
@@ -1604,7 +1604,7 @@ fn selection_follows_content_and_expires() {
     t.snapshot(&mut snap);
     assert!(snap.selection.is_none(), "选区已经滚出视口");
     t.advance(b"\x1b[3J", Instant::now());
-    // 所在的行被清掉：和 libghostty 一样，两头都夹到最早一行（现在是活动区第一行）的行首，剩一格。
+    // 所在的行被清掉：两头都夹到最早一行（现在是活动区第一行）的行首，剩一格。
     assert_eq!(t.selection_text().as_deref(), Some("s"));
     t.select(SelectOp::Start {
         point: ViewPoint { row: 4, col: 0 },
@@ -1627,7 +1627,7 @@ fn word_selection_follows_scroll_region() {
         Some(url)
     );
     // 滚动区是第 1–4 行，在第 1 行插一行、两行：URL 下移。只看两端：IL 之后这几行的软换行标记都没了
-    // （libghostty 也是，difftest 看过），复制出来的文字中间会多一个换行，和这里无关。
+    // （差分测试的对照也是），复制出来的文字中间会多一个换行，和这里无关。
     let span = |t: &mut Terminal| {
         let mut snap = RenderSnapshot::default();
         t.snapshot(&mut snap);
@@ -2507,7 +2507,7 @@ fn transmission_errors_and_quiet() {
 fn image_numbers_get_lowest_free_ids() {
     let mut t = term();
     replies(&mut t, &apc("a=t,f=32,s=1,v=1,i=2,q=2", &[0; 4]));
-    // 只给 I 时取最小的空闲 id（和 kitty、libghostty 一样）；只给 i 也没有时才用隐式 id。
+    // 只给 I 时取最小的空闲 id；只给 i 也没有时才用隐式 id。
     let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
     assert_eq!(r, "\x1b_Gi=1,I=13;OK\x1b\\");
     let r = replies(&mut t, &apc("a=t,f=32,s=1,v=1,I=13", &[0; 4]));
@@ -2599,7 +2599,7 @@ fn delete_variants() {
     replies(&mut t, "\x1b_Ga=d\x1b\\");
     assert_eq!(count(&mut t), 0);
     assert_eq!(t.st.graphics.image_count(), 2, "小写只删摆放");
-    // d=A 只删因为这次删了摆放而不再有摆放的图片：两张图已经没有摆放了，不动（和 libghostty 一样）。
+    // d=A 只删因为这次删了摆放而不再有摆放的图片：两张图已经没有摆放了，不动。
     replies(&mut t, "\x1b_Ga=d,d=A\x1b\\");
     assert_eq!(t.st.graphics.image_count(), 2);
     place(&mut t, "\x1b[1;1H", "i=1");
@@ -3638,7 +3638,7 @@ fn cwd_host_follows_accepted_osc7() {
     assert_eq!((t.cwd(), t.cwd_host()), (Some("/home/b"), None), "空主机名");
 }
 
-/// 选区的起点被 scrollback 修剪掉以后，选区还在：起点夹到最早一行的行首（libghostty 的做法）。
+/// 选区的起点被 scrollback 修剪掉以后，选区还在：起点夹到最早一行的行首。
 /// 两头都被修剪掉时剩下左上角一格。
 #[test]
 fn selection_survives_pruning_of_its_start() {
@@ -3709,7 +3709,7 @@ fn selection_survives_pruning_of_its_start() {
 }
 
 /// 选词、选行的两端选的时候就定下，整个选区都被 scrollback 修剪掉以后两端都夹到最早一行的行首，只剩
-/// 那一格，和 libghostty 一样（不再按最早一行重新扩展）。
+/// 那一格（不再按最早一行重新扩展）。
 #[test]
 fn selection_pruned_away_keeps_one_cell() {
     use sotty_core::{SelectOp, SelectionKind, ViewPoint, ViewportScroll};
@@ -3916,7 +3916,7 @@ fn clear_to_start_at_a_prompt_clears_the_screen() {
     assert_eq!(screen_lines(&mut t), ["out", "", "", "", ""]);
 }
 
-/// 判断"在不在提示符上"的行标记，规则照 libghostty：在提示符或输入区里换行、折行到的行算续行；
+/// 判断"在不在提示符上"的行标记，规则：在提示符或输入区里换行、折行到的行算续行；
 /// 133;C 落在第 0 列时，这一行不再算提示符。
 #[test]
 fn prompt_rows_follow_libghostty() {
@@ -4015,7 +4015,7 @@ fn input_ending_at_eol_returns_to_output() {
     }
 }
 
-/// DECRC 不恢复 OSC 133 的语义区（libghostty 的 SavedCursor 里没有它）。
+/// DECRC 不恢复 OSC 133 的语义区（保存的光标里没有它）。
 #[test]
 fn restore_cursor_keeps_the_semantic_area() {
     let mut t = term();
@@ -4387,7 +4387,7 @@ mod wrap_and_wide_fixes {
     }
 }
 
-/// 不 reflow 的 resize 把视口 pin 的列夹到最后一列（libghostty 相同，PL:2837-2839）。之后的 reflow
+/// 不 reflow 的 resize 把视口 pin 的列夹到最后一列。之后的 reflow
 /// 本来也会按源行宽度夹（reflow.rs 的 `Writer::row`），所以差分测试看不出来，这里直接查。
 #[test]
 fn viewport_pin_column_clamped_without_reflow() {
@@ -4976,7 +4976,7 @@ fn measure_text_zero_width_and_controls() {
 }
 
 /// CUB、BS 不开反向折行时停在左边距（xterm 的 CursorBack）；光标本来在左边距左边时可以走到第 1 列。
-/// libghostty 不看左边距（差异清单 cub-left-margin）。
+/// 差分测试的对照不看左边距（差异清单 cub-left-margin）。
 #[test]
 fn cub_and_bs_stop_at_the_left_margin() {
     let mut t = term();
@@ -5085,8 +5085,8 @@ fn keypad_application_is_one_state() {
     assert!(!t.key_modes().keypad_app, "RIS");
 }
 
-/// DECSTR 复位 ?12；?1048 记下开关，DECRQM 照它报。都和 libghostty 一样（sotty-vt-difftest 的
-/// decrqm.rs 也比，但那要开 ghostty feature）。
+/// DECSTR 复位 ?12；?1048 记下开关，DECRQM 照它报。sotty-vt-difftest 的
+/// decrqm.rs 也拿 libghostty 对照，但那要开 ghostty feature。
 #[test]
 fn decstr_resets_12_and_1048_reports_its_state() {
     let mut t = term();
@@ -5167,8 +5167,8 @@ fn character_protection() {
     let mut t = term();
     replies(&mut t, "a\x1b[1\"qb\x1b[0\"qc\x1bVd\x1bWe");
     assert_eq!(t.row_protected(0)[..5], [false, true, false, true, false]);
-    // DECSED 清光标下面的行时只清没受保护的格子，行的属性留着：第 1 行还是软换行，第 2 行还是续行
-    // （libghostty 的 clearRows）。光标所在的第 0 行走 EL，软换行照常去掉。
+    // DECSED 清光标下面的行时只清没受保护的格子，行的属性留着：第 1 行还是软换行，第 2 行还是续行。
+    // 光标所在的第 0 行走 EL，软换行照常去掉。
     let mut t = term();
     replies(
         &mut t,
@@ -5187,7 +5187,7 @@ fn character_protection() {
     );
 }
 
-/// XTSAVE、XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`），照 libghostty（sotty-vt-difftest 的 decrqm.rs 对照）。
+/// XTSAVE、XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`），sotty-vt-difftest 的 decrqm.rs 拿 libghostty 对照。
 #[test]
 fn xtsave_xtrestore() {
     for (input, reply, why) in [

@@ -7,7 +7,7 @@
 
 - Sotty 启动 zsh 时把 `ZDOTDIR` 指到自带的一个目录，那里的 `.zshenv`、`.zprofile`、`.zshrc`、`.zlogin` 先照常加载用户自己的同名文件，再装上 Sotty 的 hook，最后把 `ZDOTDIR` 还原。用户不用改任何配置。
 - v1 只做三件事：OSC 7（当前目录）、OSC 133 A/B/C/D（提示符和命令的边界、退出码）、标题（OSC 2）。不包装 sudo、ssh。
-- 包装层逐文件移植 VS Code 的 zsh 脚本（MIT）；Ghostty 的 zsh 集成是 GPLv3，不用（§2）。
+- 包装层逐文件移植 VS Code 的 zsh 脚本（MIT）；GPL 的集成脚本不用（§2）。
 - 配置 `[shell] integration = true`，默认开。只影响新开的 tab。
 - 用户能看到的变化见 §8，要先给用户确认。
 - 2026-10-27 加了 bash 和 fish（§10）。接口从 `env()` 换成 `injection()`，除了环境变量，还能给默认 shell 加参数、选 argv[0]。
@@ -17,20 +17,20 @@
 - 【事实】macOS 自带的 zsh 只在 `TERM_PROGRAM=Apple_Terminal` 时发 OSC 7（`/etc/zshrc` 第 74 行按 `/etc/zshrc_$TERM_PROGRAM` 加载）。Sotty 里默认的 zsh 什么都不发。
 - 【事实】sotty-vt 已经解析 OSC 133 A/B/C/D/I 和 OSC 7（`terminal/osc.rs`；I 是 sotty-vt 新加的，2f4236d8，在 dev/sotty-vt-prompt-followups 上，还没合进 main；L/N/P 在做），app 已经在用：`PromptStart` 结束前台 agent 的状态，`CommandStart` 马上探测一次进程（`app.rs` 的 `CoreEvents` 处理）；sotty-vt 在提示符行上按 ^L 时把屏幕推进 scrollback（`ops.rs` 的 `erase_display`）；跳到上一个、下一个提示符（`ViewportScroll::PrevPrompt` / `NextPrompt`）。这些现在都因为没人发 OSC 133 而用不上。
 - 新 tab 的目录现在靠第二级（shell 进程的 cwd，`proc_pidinfo`），拿到的是物理路径（`/private/tmp`，不是用户 `cd` 进去的 `/tmp` 或符号链接）。有 OSC 7 以后用 shell 的 `$PWD`。
-- Clear（⌘K）在提示符上时要整屏清掉再让 shell 重画（sotty-f1 已定，照 Ghostty），前提是内核知道光标在提示符上，也就是要有 OSC 133。
+- Clear（⌘K）在提示符上时要整屏清掉再让 shell 重画（sotty-f1 已定），前提是内核知道光标在提示符上，也就是要有 OSC 133。
 - 【推断】用户报的"放大后提示符停在中间"：sotty-vt 现在改尺寸时不看提示符标记（`git grep PROMPT` 只有 osc、screen、selection、snapshot 用到）。有了 OSC 133，内核才有条件在 reflow 时特殊处理提示符行，但这要 sotty-52 另外做，shell integration 本身不解决它。
 
 ## 2. 来源和许可
 
-- 【事实】sotty-f1 最初建议移植 Ghostty 的 `src/shell-integration/zsh`。Ghostty 仓库整体是 MIT，但这个目录下的 `.zshenv` 和 `ghostty-integration` 两个文件，文件头都写明 "Based on (started as) a copy of Kitty's zsh integration. Kitty is distributed under GPLv3, so this file is also distributed under GPLv3"（ghostty main b58ef1d）。按 AGENTS.md，GPL 的代码只能借鉴设计，不能移植，所以不用。
-- **如实说明**：2026-10-20 我（sotty-22）在发现这一点之前，把 Ghostty 的 `.zshenv`（61 行）完整打印出来读过一遍。它做的是：还原用户的 `ZDOTDIR`，source 用户的 `.zshenv`，交互式时加载集成脚本。`ghostty-integration` 只看了开头的许可声明。下载的文件随即删掉，之后没有再打开 Ghostty 或 kitty 的 zsh 文件。
-- 为什么不影响：包装层逐文件移植 VS Code 的脚本（下一条），每一段都能和 VS Code 的原文对照，不依赖读过的 Ghostty 文件。用 `ZDOTDIR` 包一层这个做法本身来自 zsh 手册的启动文件顺序，VS Code、Ghostty 都这样做，不是哪一家的代码。sotty-f1 同意由我继续写；复查时，复查员会拿实现和 VS Code 原文逐段对照。
+- 【事实】最初考虑过的另一份 zsh 集成脚本，文件头写明是 GPLv3。按 AGENTS.md，GPL 的代码只能借鉴设计，不能移植，所以不用。
+- **如实说明**：2026-10-20 我（sotty-22）在发现这一点之前，把那份 GPLv3 的 `.zshenv`（61 行）完整打印出来读过一遍。它做的是：还原用户的 `ZDOTDIR`，source 用户的 `.zshenv`，交互式时加载集成脚本。同目录的另一个 GPLv3 文件只看了开头的许可声明。下载的文件随即删掉，之后没有再打开。
+- 为什么不影响：包装层逐文件移植 VS Code 的脚本（下一条），每一段都能和 VS Code 的原文对照，不依赖读过的 GPLv3 文件。用 `ZDOTDIR` 包一层这个做法本身来自 zsh 手册的启动文件顺序，不是哪一家的代码。sotty-f1 同意由我继续写；复查时，复查员会拿实现和 VS Code 原文逐段对照。
 - **包装层的来源**：VS Code `src/vs/workbench/contrib/terminal/common/scripts/` 下的 `shellIntegration-env.zsh`、`shellIntegration-profile.zsh`、`shellIntegration-rc.zsh`、`shellIntegration-login.zsh`（microsoft/vscode main 74481a3，MIT，Copyright (c) Microsoft Corporation）。同目录的 `cgmanifest.json` 登记的第三方组件只有 posh-git（PowerShell 用，MIT），zsh 脚本里没有。
   - 按 AGENTS.md：文件头写上游路径和 commit、保留版权声明，许可全文放在同一目录，改动处标 `Sotty:`，登记进 `scripts/third-party-licenses.sh` 的 vendored 列表。
   - 许可全文：`LICENSE-vscode.txt` 是 VS Code 仓库根目录 `LICENSE.txt`（同一 commit）的原样拷贝。VS Code 脚本文件头写的 "See License.txt in the project root"，在 Sotty 的副本里改成指向 `LICENSE-vscode.txt`。
   - 去掉的部分（标 `Sotty:` 说明）：VS Code 自己的 OSC 633 属性、环境变量上报和 nonce、Python 自动激活、`VSCODE_ENV_*` 环境变量集合、`VSCODE_PATH_PREFIX`、agent 用的 history 和 bang 修正。
 - **hook 部分**（OSC 133、OSC 7、标题）：sotty-f1 定了也移植 VS Code `shellIntegration-rc.zsh` 里的 precmd、preexec 加 PS1 前后缀的骨架（MIT），633 换成 133。OSC 7 和标题是 Sotty 新增，标 `Sotty:`。规范是 FinalTerm 的 semantic prompts 和 Per Bothner 的 semantic-prompts 提案（OSC 133），以及 OSC 7 的 `file://host/path`。
-- Ghostty 的 `src/termio/shell_integration.zig` 是 MIT（没有 GPL 文件头），只参考它判断 shell 的方式（看 argv[0] 的 basename）和设环境变量的方式（原来的 `ZDOTDIR` 存到另一个变量里），不移植代码。
+- 判断 shell 看 argv[0] 的 basename；用户原来的 `ZDOTDIR` 存到另一个变量里（§3）。这两处是 Sotty 自己写的。
 
 ## 3. 注入方式
 
@@ -69,11 +69,11 @@
    - 用户有 `.zshrc`：第 5 步已经把 `ZDOTDIR` 还原成用户的，zsh **直接读用户的 `.zlogin`**，Sotty 的 `.zlogin` 不会被读到。【实测】日志顺序是 zshenv、zprofile、zshrc、zlogin，各一次。
    - 用户没有 `.zshrc`：`ZDOTDIR` 还是 Sotty 的目录，zsh 读 Sotty 的 `.zlogin`，它先收尾，再 source 用户的 `.zlogin`。
 
-非登录的交互式 shell（`SpawnOptions.shell` 显式指定、不带 `-l` 时）：没有第 2、3、6 步，收尾在 `.zshrc` 末尾（VS Code 也是这样处理的）。
+非登录的交互式 shell（`SpawnOptions.shell` 显式指定、不带 `-l` 时）：没有第 2、3、6 步，收尾在 `.zshrc` 末尾。
 
 **还原 ZDOTDIR 的规则**：原来没设、用户的 `.zshenv` 也没设，结束时 unset；原来在 Sotty 的环境里（包括值正好是 `$HOME`），结束时设回原值并导出；用户的 `.zshenv` 设的，按它设的值和导出与否还原。【实测】三种情况在 PTY 里跑过，`${(t)ZDOTDIR}` 分别是空、`scalar-export`、`scalar`。
 
-每个文件都防重复 source（VS Code 的 `*_INITIALIZED` 变量，Sotty 不导出它们，收尾时 unset）。用户在 Sotty 里再开一个 `zsh` 时，`ZDOTDIR` 已经还原，新的 shell 不经过 Sotty 的目录。
+每个文件都防重复 source（`*_INITIALIZED` 变量，Sotty 不导出它们，收尾时 unset）。用户在 Sotty 里再开一个 `zsh` 时，`ZDOTDIR` 已经还原，新的 shell 不经过 Sotty 的目录。
 
 **路径里的空格**：所有展开 `$ZDOTDIR`、`$SOTTY_USER_ZDOTDIR` 的地方都加了引号（VS Code 原文里 `. $USER_ZDOTDIR/.zshrc` 这类没加，改了的地方标 `Sotty:`）。zsh 默认不对未加引号的展开分词，但用户的 `.zshenv` 可能 `setopt SH_WORD_SPLIT`。【实测】集成目录放在带空格的路径下、用户 `.zshenv` 开了 `SH_WORD_SPLIT`，四个文件照样都读到。
 
@@ -90,7 +90,7 @@
   4. 标题：OSC 2 设成 `%~`（家目录缩写成 `~`）的展开结果，去掉控制字符；
   5. 给 `PS1` 加前缀 `%{\e]133;A\a%}` 和后缀 `%{\e]133;B\a%}`。框架每次 precmd 都会重建 `PS1`，所以每次都检查，已经有了就不重复加；`%{…%}` 告诉 zle 这些字节不占宽度。A 放在 `PS1` 里而不是 precmd 里直接打印：zle 重画提示符（改尺寸、`reset-prompt`）时 A 会跟着再发一次，新画出来的提示符行也会被标记。
 - **preexec**（回车执行命令之前）：
-  1. 把 `PS1` 恢复成加标记之前的样子（VS Code 的做法：命令执行期间如果有程序读 `PS1`，不会看到标记）；
+  1. 把 `PS1` 恢复成加标记之前的样子（这样命令执行期间如果有程序读 `PS1`，不会看到标记）；
   2. 发 `OSC 133;C`，置"执行过命令"的标记；
   3. 标题设成命令行的第一行，去掉控制字符，最长 100 个字符。
 - `PS2`（续行提示符）v1 不加标记。
@@ -126,7 +126,7 @@
 - **starship**：默认不发 OSC 133，按普通 `PS1` 处理。
   - 【事实，starship/starship@ae8fecf3 `src/init/starship.zsh`】zsh 的初始化脚本只设一次 `PROMPT`、`RPROMPT`（命令替换，每次显示时调 `starship prompt`），precmd 和 preexec 里只记退出码、耗时、后台任务数，不改 PROMPT，不发 133，也不发 OSC 7 和标题。所以 Sotty 在第一个提示符包上的 A、B 一直留着。
   - 【事实，同一 commit 的 `src/print.rs`】输出提示符的代码里没有 OSC 序列。【推断】GitHub 代码搜索 `133`、`osc` 在这个仓库里没有相关结果，starship 整个都不发 133；代码搜索只覆盖默认分支，不能算穷举。
-- **用户自己在 `.zshrc` 里 `exec zsh`、或者在 Sotty 里手动 `exec zsh`**：新的 zsh 读的是用户的 `ZDOTDIR`，没有集成，这个 tab 之后就没有 OSC 133 和 OSC 7（【推断】VS Code 的注入方式相同，应该也有这个限制）。注入用的变量没有导出，新的 zsh 也拿不到（§3）。
+- **用户自己在 `.zshrc` 里 `exec zsh`、或者在 Sotty 里手动 `exec zsh`**：新的 zsh 读的是用户的 `ZDOTDIR`，没有集成，这个 tab 之后就没有 OSC 133 和 OSC 7。注入用的变量没有导出，新的 zsh 也拿不到（§3）。
 - **用户的 `.zshenv` 里 `setopt NO_RCS`**：zsh 读完 `.zshenv` 就停。Sotty 的 `.zshenv` 在 source 完用户的文件后检查 `[[ -o rcs ]]`，关了就当场还原 `ZDOTDIR`、unset 注入用的变量，没有 hook。【实测】日志里只有 `.zshenv`，最后 `ZDOTDIR` 是 unset 的，没有 `SOTTY_*` 变量。
 - **`zsh -f`**：zsh 根本不读 `$ZDOTDIR/.zshenv`，Sotty 的脚本一行都不执行，注入用的变量会原样留在环境里。Sotty 自己不会这样启动 shell（启动链里的 `zsh -fc "exec -a -zsh …"` 只是 exec 到真正的登录 shell）；用户在 Sotty 的 tab 里手动敲 `zsh -f` 时，环境已经干净了（§3）。
 - **非交互的 zsh**（Sotty 以后如果用 zsh 跑一条命令）：Sotty 的 `.zshenv` 发现不是交互式就当场还原，不留任何变量。【实测】`zsh -c` 带上注入的环境变量，最后 `ZDOTDIR` unset，`env` 里没有 `SOTTY_` 和 `ZDOTDIR`。
@@ -134,7 +134,7 @@
 
 上面的结论来自只读源码（下载单个文件到临时目录，没有安装、没有运行），只有实际运行才看得出来的留给手动验证。用装了对应框架的 zsh 在 Sotty 里开一个 tab：
 
-1. **p10k，默认配置**：`echo $__p9k_force_term_shell_integration` 是 1，`echo $_POWERLEVEL9K_TERM_SHELL_INTEGRATION` 是 1，`typeset -m 'POWERLEVEL9K_TERM*'` 什么也不打印（Sotty 不设 `POWERLEVEL9K_*`）。连按几次回车，再跑几条命令，在提示符下按 ^L 后往上翻：之前的输出都在，说明每个提示符都被认成提示符（"跳到上一个提示符"有了以后也试一次）。只按回车时界面上看不出多了一条命令。启动时没有 instant prompt 的警告，提示符出现的速度和在 Terminal.app 里差不多。`p10k reload`、`source ~/.p10k.zsh` 之后再看一次。在 `.p10k.zsh` 末尾写 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=false` 新开 tab：`_POWERLEVEL9K_TERM_SHELL_INTEGRATION` 仍是 1，^L 照常推进 scrollback（显式 false 被强制开关盖过，已知限制）。
+1. **p10k，默认配置**：`echo $__p9k_force_term_shell_integration` 是 1，`echo $_POWERLEVEL9K_TERM_SHELL_INTEGRATION` 是 1，`typeset -m 'POWERLEVEL9K_TERM*'` 什么也不打印（Sotty 不设 `POWERLEVEL9K_*`）。连按几次回车，再跑几条命令，在提示符下按 ^L 后往上翻：之前的输出都在，说明每个提示符都被认成提示符（"跳到上一个提示符"有了以后也试一次）。只按回车时界面上看不出多了一条命令。启动时没有 instant prompt 的警告，提示符出现的速度和关掉集成时差不多。`p10k reload`、`source ~/.p10k.zsh` 之后再看一次。在 `.p10k.zsh` 末尾写 `POWERLEVEL9K_TERM_SHELL_INTEGRATION=false` 新开 tab：`_POWERLEVEL9K_TERM_SHELL_INTEGRATION` 仍是 1，^L 照常推进 scrollback（显式 false 被强制开关盖过，已知限制）。
    - 新装 p10k 的情况：先把 `~/.p10k.zsh` 改名备份，新开 tab，应该弹出 p10k 的配置向导；走完以后提示符照常带标记。最后把备份改回来。
 2. **p10k，`POWERLEVEL9K_TERM_SHELL_INTEGRATION=true` 加 `POWERLEVEL9K_TRANSIENT_PROMPT=always`**：跑几条命令，看回车后重画的短提示符前后，^L、往上翻、跳提示符是否正常，提示符有没有错位、重复。
 3. **oh-my-zsh**：tab 标题是 oh-my-zsh 设的（默认是 `%n@%m:%~` 那一类）；`cd` 到一个通过符号链接进入的目录后按 ⌘T，新 tab 在链接路径下。
@@ -156,7 +156,7 @@
     1. 可执行文件在 `*.app/Contents/MacOS/` 里时，用 `../Resources/shell-integration/zsh`。`scripts/package-macos.sh` 负责把目录拷进 `Contents/Resources/`；
     2. 否则用编译时的 `env!("CARGO_MANIFEST_DIR")/shell-integration/zsh`（`cargo run`，包括 `--release`，以及测试）；打包构建（`package-macos.sh` 设 `SOTTY_PACKAGED=1`）没有这条回退，二进制里不带本机路径；
   - 都找不到就不注入，写一条 warn 日志，不弹提示。
-  - 【备选】把脚本用 `include_str!` 编进二进制，启动时写到 `~/Library/Caches/Sotty/shell-integration/<内容哈希>/`。好处是开发版二进制挪了位置也能用，坏处是每台机器多一份缓存文件。我倾向上面的做法，和 Ghostty 的 resources 目录一样。
+  - 【备选】把脚本用 `include_str!` 编进二进制，启动时写到 `~/Library/Caches/Sotty/shell-integration/<内容哈希>/`。好处是开发版二进制挪了位置也能用，坏处是每台机器多一份缓存文件。我倾向上面的做法：脚本和 app 一起放在包里，不多一份缓存。
 - **和 spawn 的接口**（sotty-aa 的 `pane.rs`、`open_tab_in`）：
   - 新模块 `shell_integration.rs`（我写），一个纯函数：`fn env(enabled: bool, shell: &Path, dir: Option<&Path>, inherited_zdotdir: Option<&OsStr>) -> Vec<(String, String)>`，返回要加的环境变量，不注入时为空。没设 `ZDOTDIR` 时换成 `$HOME` 这一步放在 `.zshenv` 里做，所以不用传 HOME。空的 `ZDOTDIR` 当作没设；路径不是 UTF-8 时不注入。
   - `open_tab_in` 把它的结果并进 `SpawnOptions.env`（已有的字段，会覆盖 `child_env` 的默认值），和 `SOTTY_SOCKET` 放在一起。这一处由 sotty-aa 改，或者他同意后我改。
@@ -200,7 +200,7 @@
 4. **⌘K（Clear，待做）**：在提示符下整屏清掉，由 shell 重画提示符；没有集成时只清掉提示符以上的内容。
 5. **agent 状态**：Claude Code、Codex 退出回到提示符时，tab 上的状态马上结束（`PromptStart`）；开始跑一条命令时马上探测是不是 agent（`CommandStart` 清掉节流）。【事实】现在只在有输出时探测，每个 pane 每秒最多一次（`maybe_probe`），所以会慢一点，但不会错。
 6. **跳到上一个、下一个提示符**：内核已经支持，app 还没有命令。集成以后才有意义，命令本身另外排期。
-7. **用户看不到的部分**：启动后 `ZDOTDIR` 和不开集成时一样（没设的仍然没设，导出与否也一样）；历史文件位置不变；`env` 里不会多出 Sotty 的变量（`SOTTY_PANE_ID`、`SOTTY_SOCKET` 这些现在就有，不算新增）。shell 里多一个不导出的 `SOTTY_SHELL_INTEGRATION=1`，用户 unset 它就能关掉 hook（VS Code 也有同样的变量）。
+7. **用户看不到的部分**：启动后 `ZDOTDIR` 和不开集成时一样（没设的仍然没设，导出与否也一样）；历史文件位置不变；`env` 里不会多出 Sotty 的变量（`SOTTY_PANE_ID`、`SOTTY_SOCKET` 这些现在就有，不算新增）。shell 里多一个不导出的 `SOTTY_SHELL_INTEGRATION=1`，用户 unset 它就能关掉 hook。
 8. **启动时间**：多 source 四个小文件。【实测】本机（macOS 27.0，zsh 5.9，load average 8–12），空的临时 HOME，`env -i` 下跑 `/bin/zsh -l -i -c exit`，预热 3 次后各跑 30 次，两轮的中位数：关闭时 10.6、10.8 ms，开启时 11.6、11.4 ms，多约 1 ms。用户自己的 rc 越重，这 1 ms 占的比例越小。
 9. **关掉**：`[shell] integration = false`。
 

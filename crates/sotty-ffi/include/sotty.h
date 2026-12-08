@@ -1040,10 +1040,9 @@ void sotty_window_ime_preedit(sotty_window_t win, const char *text, uint64_t sel
  * 输入法提交文字：组字结束时的 insertText:，以及不在 keyDown 里的 insertText:（表情符号与
  * 符号面板、听写）。keyDown 里不组字时的 insertText 走 sotty_window_key 的 text，不调这里。
  * Rust 先清掉预编辑，把视口滚到底，再把文字的字节原样写给活动 pane：不当作按键，不走快捷键，
- * 也不按粘贴处理（不加 bracketed paste）。所以文字里的换行就是回车，shell 会执行这一行；
- * Ghostty 也是原样发（765ea37a 的 src/input/key_encode.zig：legacy 和 kitty 都直接写
- * UTF-8，197-200、549；文字里有控制字符或者开着 report_all 时 kitty 走的是 225-232，没有对应
- * 键的纯文字事件同样原样写出）。
+ * 也不按粘贴处理（不加 bracketed paste）。所以文字里的换行就是回车，shell 会执行这一行。
+ * legacy 编码和 kitty 键盘协议下都直接写 UTF-8：文字里有控制字符、或者开着 report_all 时，
+ * 没有对应键的纯文字事件同样原样写出。
  * NULL、空串、不是 UTF-8 时什么也不做。
  *
  * 这两个函数和别的输入一样：可以在效果回调里调（效果排在队尾，不嵌套派发），不能在同步回调

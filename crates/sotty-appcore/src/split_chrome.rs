@@ -3,7 +3,7 @@
 //!
 //! - 变暗：没有焦点的 pane 上盖一层 `window.unfocused_split_fill` 色（默认黑色）的半透明矩形，
 //!   alpha = 1 − `window.unfocused_split_opacity`。深色、浅色主题都一样，pane 真的变暗（用户定的）。
-//!   Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上只会变淡，这是和它的差异。
+//!   填充色要是默认用背景色，浅色主题上只会变淡。
 //! - 焦点框：默认不画；只有 opacity = 1（不变暗）时，在焦点 pane 四周画 1 pt 的强调色边框，
 //!   否则就没有别的提示了。
 //! - 只有一个 pane（或者放大）时什么都不画。

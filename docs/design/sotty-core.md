@@ -62,4 +62,4 @@
 - **快照**：`RenderSnapshot::images` 是视口里所有摆放，按 (layer, z) 排序，每次有变化就整份重写，同时设置 `damage.images`。每个摆放直接带着 `Arc<ImageData>`，不另外维护"新图片"清单，所以不会因为漏掉一帧而丢图。
 - **渲染端**：在 worker 里解码 PNG，按 `ImageId` 缓存纹理，按 layer 和 z 跟网格叠在一起画。纹理还没就绪时先不画，等就绪后再重画。
 - **安全**：默认不允许 `t=f`、`t=t`、`t=s`，因为程序输出能借此让终端去读本地文件或共享内存。总内存上限 320 MiB，单边上限 8192 px（和常见 GPU 的纹理上限一致，渲染端还要按设备实际上限缩小）。
-- **验证**：libghostty 实现了 kitty graphics，可以作为差分参照；另外用 `chafa -f kitty` 和真实的 Claude 会话录制来检查。kitty 本身是 GPL，只能照着规范实现，不能对照它的代码翻译。
+- **验证**：libghostty 实现了 kitty graphics，可以作为差分参照；另外用 `chafa -f kitty` 和真实的 Claude 会话录制来检查。只照着协议规范实现，不对照任何 GPL 实现的代码翻译。

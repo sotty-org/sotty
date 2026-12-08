@@ -35,7 +35,6 @@ UI 文案用英文，大小写按 AGENTS.md（标题类 title-style，句子 sen
 | 能不能离屏测试 | 能。【事实】sotty-platform 已经有建不显示的 NSWindow、在进程内合成 NSEvent 的测试（`tests/macos_titlebar.rs`、`tests/macos_menu.rs`），可以查控件的状态、调它的 action | 桥和数据可以用 Rust 单测；页面里的 JS 逻辑没有现成的测试设施（仓库里没有 JS 工具链）；要测页面，就得在 run loop 里起一个不显示的 WKWebView，异步等加载完 | 渲染能离屏（sotty-render 已有离屏测试），交互逻辑是纯 Rust，好测。缺的输入法和辅助功能本来就测不了 |
 | 新增依赖和许可 | 不新增 crate。objc2-app-kit 0.3.2 已在用（`Zlib OR Apache-2.0 OR MIT`），可能要打开更多 feature | 要加 objc2-web-kit。【推断】它和 objc2-app-kit 同属 objc2 项目，许可应该也是 `Zlib OR Apache-2.0 OR MIT`，在 deny.toml 的白名单里。这次没下载核对，加之前要跑 `cargo deny check licenses` | 不新增 |
 | 以后上 Windows、Linux | 每个平台各写一套（Win32/WinUI、GTK） | HTML 可以复用。Windows 用 WebView2，Linux 用 WebKitGTK，桥接每个平台写一份 | 一份代码三个平台都能用，但输入法和辅助功能在每个平台都要自己补 |
-| 参考 | 系统设置、Terminal.app、Ghostty 的设置都是原生的 | 【实测】Otty.app 的 `Contents/Resources/` 里有 `settings-ui.html`，它的可执行文件链接了 WebKit 和 SwiftUI。【推断】它的设置页是 web view 里的 HTML（只看了文件名和链接的库，没看代码） | — |
 
 **最初的推荐：原生 AppKit（objc2）。**（已被 §2.1 取代）
 

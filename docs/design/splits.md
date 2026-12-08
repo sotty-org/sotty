@@ -7,7 +7,7 @@
 **命名**
 
 - 树里子节点的排列方向：`Axis { LeftRight, TopBottom }`。不用 Row/Column，这两个词容易和 vertical/horizontal 混淆。
-- 用户动作按新 pane 出现的方向命名，和 Ghostty、Warp 一致：
+- 用户动作按新 pane 出现的方向命名，用户看名字就知道新 pane 出现在哪边：
   - split right、split down 有快捷键；
   - split left、split up 只放在菜单里。
 
@@ -17,7 +17,7 @@
   - 设置项 `window.unfocused_split_opacity`，默认 0.7，范围 0.15–1.0，1 表示不变暗。
   - 设置项 `window.unfocused_split_fill`：变暗层的颜色，可选，默认 `"#000000"`。取值是 `"#rrggbb"` 或 `"background"`；`"background"` 跟当前主题的背景色（`theme.terminal.bg`），自动明暗切换时也跟着变。深色、浅色主题都一样，叠加强度是 1 − opacity。
   - 所有失焦 pane 用同一种颜色：程序用 OSC 11 改过背景的 pane，也往主题背景压，不跟它自己的背景走。理由：多个 pane 时清屏已经用主题背景，这里跟着统一；程序改过背景的 pane 往主题背景压，照样看得出变暗；每个 pane 一种颜色要改接口，换来的差别很少有人注意到。
-  - 和 Ghostty 的差异：Ghostty 的 `unfocused-split-fill` 默认是背景色，浅色主题上没有焦点的 pane 只会变淡；Sotty 默认黑色，浅色主题上也是变暗。【事实】Ghostty 没设这一项时取配置里的 `background`，不跟 pane 用 OSC 11 改过的背景走，和 Sotty 的 `"background"` 一样（`src/config/Config.zig` 的 `unfocused-split-fill`，macOS 的 `Ghostty.Config.swift` 的 `unfocusedSplitFill`，commit 765ea37）。
+  - 默认用黑色而不是背景色：默认背景色的话，浅色主题上没有焦点的 pane 只会变淡；黑色在浅色主题上也是变暗。`"background"` 取的是配置的主题背景，不跟 pane 用 OSC 11 改过的背景走。
   - 只有一个 pane 时不变暗。
 - **缩放字号**：v1 不支持单个 pane 缩放字号，⌘+ / ⌘- 照旧作用于整个窗口。原因是字形缓存是整个渲染器一份。
 - **新 pane 的工作目录**：和新 tab 一样，走 `new_tab_cwd`（`app.rs:3817`），从活动 pane 推断，推断不出就用家目录。
@@ -36,11 +36,11 @@
   - ⌘W 先关当前 pane，最后一个 pane 关掉时关 tab；
   - 有运行中进程时的确认按 pane 来，走 dialog 的 sheet 队列。
 - **鼠标**：
-  - 点击切换焦点。左键点没有焦点的 pane 只切焦点，这一下按下和对应的松开都不交给程序、不开始选区；右键、中键先切焦点，再照常处理（右键菜单作用于新的焦点 pane）。【事实】左键这样做和 Ghostty 一致（`SurfaceView_AppKit.swift` 的 `localEventLeftMouseDown`，窗口已经是 key 时把这一下吃掉，并吞掉对应的 mouseUp，commit 765ea37）；
+  - 点击切换焦点。左键点没有焦点的 pane 只切焦点，这一下按下和对应的松开都不交给程序、不开始选区；右键、中键先切焦点，再照常处理（右键菜单作用于新的焦点 pane）。窗口已经是 key 时左键的这一下被吃掉，对应的 mouseUp 也一起吞掉，这样用户点一下只是切焦点，不会误给程序发点击或开始选区；
   - 焦点不跟随鼠标移动；
   - 滚轮给指针下的 pane，不一定是焦点 pane（macOS 的滚动视图也是这样）；指针在分隔线上或者没有位置时给焦点 pane；
   - 悬停链接按指针下的 pane 查，状态条摆在链接所在的 pane 里；Cmd+点击先切焦点，再点一下才打开；
-  - 没按键时的移动上报（1003）只报给指针下的焦点 pane。和 Ghostty 不同：Ghostty 报给指针下的 surface，不管有没有焦点（`Surface.zig` 的 `cursorPosCallback` 不看焦点）。Sotty 只有一份鼠标手势状态，焦点以外的 pane 不收移动（sotty-99 提出，sotty-f6 2026-10-21 确认）；
+  - 没按键时的移动上报（1003）只报给指针下的焦点 pane，指针下的 pane 没有焦点时不报。Sotty 只有一份鼠标手势状态，焦点以外的 pane 不收移动（sotty-99 提出，sotty-f6 2026-10-21 确认）；
   - 按下以后的手势（拖选、给程序上报的拖动、自动滚动、滚动条）都属于焦点 pane，拖到它外面时坐标贴在它的边上，所以选区不跨 pane。
 - **拖分隔线**：拖动期间的 resize 要合并，和侧栏拖宽度用同一套（`grid_changed` / `apply_pending_grid`，`app.rs:570-579`）。
 - **最小 pane**：
@@ -58,7 +58,7 @@
 - **双击分隔线**：只等分这条分隔线所在的那个 split，以及它下面同方向的子树。⌘⌃= 等分整棵树。
 - **关闭后焦点给谁**：给兄弟子树里离被关 pane 最近的叶子。被关的是 a 时，给兄弟子树的第一个叶子；被关的是 b 时，给最后一个叶子。
 - **焦点框**：默认不画。
-  - 有失焦变暗、有焦点的 pane 是实心光标、没焦点的是空心框，这已经够了，Ghostty 也不画焦点框。
+  - 有失焦变暗、有焦点的 pane 是实心光标、没焦点的是空心框，这已经够了。
   - `unfocused_split_opacity = 1` 时没有别的提示，这时在焦点 pane 四周画 1 pt 的强调色边框。
 
 ## 2. 快捷键
@@ -78,7 +78,7 @@
 
 - orchestrator 已经核对过，这些键在 Sotty 里都没有被占用。
 - 菜单标题（title-style）【已做，3.4】：Split Right / Down / Left / Up；Close（⌘W）；Select Previous Pane / Select Next Pane；Select Pane on the Left / on the Right / Above / Below；Move Divider Left / Right / Up / Down；Equalize Panes；Zoom Pane。
-- ⌘W 的菜单项叫 "Close"，和 iTerm2、Ghostty 一样：它关的是 pane，只剩一个 pane 时才关 tab。"Close Tab" 留在 Shell 菜单里，不配快捷键，不管有几个 pane 都关整个 tab。设置窗口在前面时，⌘W 关设置窗口（`commands::elsewhere` 的 `CloseKeyWindow` 跟着 ⌘W 挪到了 Close 上）。
+- ⌘W 的菜单项叫 "Close"：它关的是 pane，只剩一个 pane 时才关 tab。"Close Tab" 留在 Shell 菜单里，不配快捷键，不管有几个 pane 都关整个 tab。设置窗口在前面时，⌘W 关设置窗口（`commands::elsewhere` 的 `CloseKeyWindow` 跟着 ⌘W 挪到了 Close 上）。
 - 菜单上的 key equivalent【实测，进程内合成 NSEvent 走 `NSMenu::performKeyEquivalent`，sotty-platform `tests/macos_menu.rs` 的做法，没提交】：
   - ⌘⇧D 要写成大写 "D" 加 Shift。写成 "d" 加 Shift 的话，按 ⌘⇧D 匹配不上（和 "<"、"{" 一样），按 ⌘D 反而会触发它（AppKit 不检查事件少了 Shift，sotty-e2 实测）；
   - ⌘⌥方向键、⌘⌃方向键、⌘⌃= 不会和 ⌘↑、⌘= 互相抢：Option、Control 是严格比的；

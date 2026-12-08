@@ -1,6 +1,6 @@
 //! 程序化字形的画布：一张 8 bit coverage 位图，四周各留 1/4 格的余量，坐标原点是 cell 左上角
 //! （可以画到负坐标或超出 cell，比如斜线要跨格衔接）。整数矩形直接写像素，曲线和斜线用 tiny-skia
-//! 抗锯齿。接口仿照 Ghostty 的 `src/font/sprite/canvas.zig`，方便对照移植；实现是 Sotty 自己写的。
+//! 抗锯齿。接口和移植来的 sprite 绘制代码（block、box_drawing 等）所用的上游画布一致，方便对照移植；实现是 Sotty 自己写的。
 
 use tiny_skia::{FillRule, LineCap, Mask, Path, PathBuilder, Stroke, Transform};
 

@@ -1,7 +1,6 @@
 //! OSC 7501（Program Status Protocol）的记录树。
 //!
-//! 字段规则、长度上限和取值字母表按规范（https://www.superlogical.com/rex/docs/build/program-status），
-//! 和 Ghostty `src/terminal/osc/parsers/program_status.zig`（@765ea37）逐条对过；
+//! 字段规则、长度上限和取值字母表按规范（https://www.superlogical.com/rex/docs/build/program-status）；
 //! 两个 CLI 的实测行为见 docs/research/recordings-2026-10-20.md。要点：
 //! - 单个字段宽松：没有 `=` 的、键不认识的、值里有字母表以外字节的，跳过这一项，不影响整条；
 //!   所以 `state=idle:` 这种末尾多一个冒号的也收；

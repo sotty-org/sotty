@@ -36,7 +36,7 @@
 - 默认跟系统设置走：
   - 系统设置里勾了"退出应用时关闭窗口"（默认勾上），正常退出后不恢复；
   - 崩溃、强制退出，或者重启机器时勾了"重新登录时重新打开窗口"，就恢复。
-  - 【事实】Ghostty 的 `window-save-state = default` 就是这个行为，另外有 `never` 和 `always`（ghostty.org/docs/config/reference）。
+  - 另外可以让用户选 `never`（从不恢复）和 `always`（正常退出后也恢复），见 §4。
 - 写的时机：Rust 在结构变了时发一个效果，Swift 调 `invalidateRestorableState()`，由系统挑时间写。
   - 不加定时器，空闲时不会唤醒（`direction.md` §1）。
   - 【未验证】系统会合并多次 invalidate，具体多久写一次要实测。
@@ -66,7 +66,7 @@
 **C. 不做落盘的恢复**
 
 - 只在有更新机制以后做 §2 那种经内存的交接。
-- 这样 `direction.md` 里 S2 要补的那一项（Otty 的"一关闭全没了"）就补不上。
+- 这样 `direction.md` 里 S2 要补的那一项（"一关闭全没了"）就补不上。
 
 ## 4. 建议
 

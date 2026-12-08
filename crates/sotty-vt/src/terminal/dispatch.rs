@@ -12,7 +12,7 @@ use crate::parser::{Params, Perform};
 /// DA1 的应答：VT220、ANSI 颜色、剪贴板。
 const DA1: &[u8] = b"\x1b[?62;22;52c";
 
-/// DECRQM 报 4（永久重置）的模式，(序号, 是不是 DEC 模式)，和 libghostty 一样：ECMA-48 里 sotty 永远
+/// DECRQM 报 4（永久重置）的模式，(序号, 是不是 DEC 模式)：ECMA-48 里 sotty 永远
 /// 不会实现的 GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM，和 DECECM（`?117`，
 /// sotty 擦除时一直用当前背景色）。
 const PERMANENTLY_RESET: [(u16, bool); 13] = [
@@ -80,8 +80,8 @@ impl Perform for State {
             0x0d => self.carriage_return(),
             0x0e => self.screen_mut().charsets.gl = 1,
             0x0f => self.screen_mut().charsets.gl = 0,
-            // C1 控制字符（不管是 UTF-8 编码的 U+0080..U+009F 还是裸字节）一律忽略，和 libghostty
-            // 一致（差异清单 c1-controls）：UTF-8 环境里它们几乎只会来自乱码或注入。
+            // C1 控制字符（不管是 UTF-8 编码的 U+0080..U+009F 还是裸字节）一律忽略
+            // （差异清单 c1-controls）：UTF-8 环境里它们几乎只会来自乱码或注入。
             _ => {}
         }
     }
@@ -91,7 +91,7 @@ impl Perform for State {
             ([], b'7') => self.save_cursor(),
             ([], b'8') => self.restore_cursor(),
             ([], b'D') => self.index(),
-            // 先 index 再回车（libghostty 的 next_line）：光标在左右边距外面时 index 不滚动，回车以后就在
+            // 先 index 再回车：光标在左右边距外面时 index 不滚动，回车以后就在
             // 边距里了。
             ([], b'E') => {
                 self.index();
@@ -102,10 +102,9 @@ impl Perform for State {
             ([], b'N') => self.screen_mut().charsets.single_shift = Some(2),
             ([], b'O') => self.screen_mut().charsets.single_shift = Some(3),
             ([], b'c') => self.full_reset(),
-            // DECID：DA1 的旧写法，xterm 和 libghostty 都按 DA1 答。
+            // DECID：DA1 的旧写法，按 DA1 答（xterm 也这样）。
             ([], b'Z') => self.reply(DA1),
-            // DECKPAM、DECKPNM：和 DECNKM（?66）是同一个状态（xterm 的 MODE_DECKPAM，libghostty 的
-            // keypad_keys）。
+            // DECKPAM、DECKPNM：和 DECNKM（?66）是同一个状态（xterm 的 MODE_DECKPAM）。
             // SPA、EPA：ISO 的字符保护（受保护的格子 ED、EL、ECH 也跳过）。
             ([], b'V') => self.set_protection(Protection::Iso),
             ([], b'W') => self.set_protection(Protection::Off),
@@ -130,8 +129,8 @@ impl Perform for State {
             ([], 'A') => self.cursor_up(p1()),
             ([], 'B') => self.cursor_down(p1()),
             ([], 'C') => self.cursor_right(p1()),
-            // HPR、VPR 是相对的 HPA、VPA，不受滚动区和左右边距限制（xterm 的 CursorSet，libghostty 的
-            // setCursorPos）；CUF、CUD 受限制。
+            // HPR、VPR 是相对的 HPA、VPA，不受滚动区和左右边距限制（xterm 的 CursorSet）；CUF、CUD
+            // 受限制。
             ([], 'a') => self.goto_col(self.col_for_report().saturating_add(p1())),
             ([], 'e') => self.goto_row(self.row_for_report().saturating_add(p1())),
             ([], 'D') => self.cursor_left(p1()),
@@ -189,7 +188,7 @@ impl Perform for State {
             ([b'$'], 'p') => self.report_mode(param0(params, 0), false),
             ([b'?', b'$'], 'p') => self.report_mode(param0(params, 0), true),
             ([b' '], 'q') => self.set_cursor_style(param0(params, 0)),
-            // DECSCA：1 打开 DEC 的字符保护，0、2 关掉；别的值、多个参数都不认（libghostty 同样）。
+            // DECSCA：1 打开 DEC 的字符保护，0、2 关掉；别的值、多个参数都不认。
             ([b'"'], 'q') if params.len() <= 1 => match param0(params, 0) {
                 0 | 2 => self.set_protection(Protection::Off),
                 1 => self.set_protection(Protection::Dec),
@@ -220,8 +219,8 @@ impl Perform for State {
                 }
             }
             ([b'>'], 'n') if param0(params, 0) == 4 => self.modify_other_keys = 0,
-            // 开着 DECLRMM 时是 DECSLRM，关着时没有参数的是保存光标、有参数的忽略（libghostty 的
-            // stream.zig 按参数个数分）。解析器分不出 `CSI s` 和 `CSI 0 s`，两个都算没有参数（差异清单
+            // 开着 DECLRMM 时是 DECSLRM，关着时没有参数的是保存光标、有参数的忽略（按参数
+            // 个数分）。解析器分不出 `CSI s` 和 `CSI 0 s`，两个都算没有参数（差异清单
             // csi-0-s）。
             ([], 's') => match (params.len(), param0(params, 0)) {
                 (0 | 1, 0) if !self.modes.get(Mode::LeftRightMargins) => self.save_cursor(),
@@ -370,7 +369,7 @@ impl State {
             self.reply(&r);
         }
         if let Some(x) = out.cursor_col {
-            // 程序给的行数可能大得离谱：先走到滚动区底边，之后最多再滚一屏（和 libghostty 一样）。
+            // 程序给的行数可能大得离谱：先走到滚动区底边，之后最多再滚一屏。
             let y = self.screen().cursor.y;
             let before_scroll = if y >= self.top && y <= self.bottom {
                 (self.bottom - y) as usize
@@ -409,7 +408,7 @@ impl State {
         self.goto(0, 0);
     }
 
-    /// DECSLRM，参数从 1 开始，0 表示缺省（libghostty 的 setLeftAndRightMargin）。DECLRMM 关着时
+    /// DECSLRM，参数从 1 开始，0 表示缺省。DECLRMM 关着时
     /// 忽略。
     fn set_lr_margins(&mut self, left: u16, right: u16) {
         if !self.modes.get(Mode::LeftRightMargins) {
@@ -446,8 +445,8 @@ impl State {
         let (cols, rows) = (self.cols, self.rows);
         let screen = self.screen_mut();
         let saved = screen.saved.unwrap_or_default();
-        // OSC 133 的语义区和 OSC 8 的超链接都不随 DECRC 恢复，保持当前的值（libghostty 的
-        // SavedCursor 里没有这两项）。语义区跟着 shell 的协议走，不是光标属性：恢复的话，输出里存、
+        // OSC 133 的语义区和 OSC 8 的超链接都不随 DECRC 恢复，保持当前的值（保存的光标里
+        // 没有这两项）。语义区跟着 shell 的协议走，不是光标属性：恢复的话，输出里存、
         // 提示符里取会让 ⌘K 以为不在提示符上。超链接也一样，由 OSC 8 的开和关决定。
         let current = screen.cursor;
         screen.cursor = saved.cursor;
@@ -461,8 +460,7 @@ impl State {
         self.modes.set(Mode::Origin, saved.origin);
     }
 
-    /// DECSCA、SPA、EPA。关掉保护时 `protection` 不变：ED、EL、ECH 看的是最近一次打开时用的哪种
-    /// （libghostty 的 setProtectedMode）。
+    /// DECSCA、SPA、EPA。关掉保护时 `protection` 不变：ED、EL、ECH 看的是最近一次打开时用的哪种。
     fn set_protection(&mut self, p: Protection) {
         let screen = self.screen_mut();
         screen.cursor.protected = p != Protection::Off;
@@ -472,7 +470,7 @@ impl State {
     }
 
     fn set_cursor_style(&mut self, n: u16) {
-        // 0 回到启动时的样子：默认形状（用户配置），不闪，和 RIS、DECSTR 一样。libghostty 回到配置的
+        // 0 回到启动时的样子：默认形状（用户配置），不闪，和 RIS、DECSTR 一样。差分测试的对照回到配置的
         // 默认闪烁（默认不闪）；sotty-vt 没有这个输入（差异清单 cursor-blink-default）。
         let (shape, blink) = match n {
             0 => (None, false),
@@ -493,7 +491,7 @@ impl State {
     /// 第二个参数 0 是窗口标题和 icon 标题，2 只是窗口标题；入栈存哪些看入栈的参数，出栈恢复哪些
     /// 看出栈自己的参数（`23;2` 只恢复窗口标题），没存的不动。1（只有 icon 标题）和第三个参数
     /// （指定栈的位置）不支持，忽略：Vim 用 `22;1`、`23;1` 存取 icon 标题，所以 Vim 退出时 icon
-    /// 标题不恢复（sotty-appcore 不显示 icon 标题，用户看不出来）。libghostty 和 WezTerm 都没实现
+    /// 标题不恢复（sotty-appcore 不显示 icon 标题，用户看不出来）。差分测试的对照没有实现标题栈
     /// （差异清单 title-stack）。
     ///
     /// 栈最多 [`TITLE_STACK_MAX`] 层，满了丢最老的；空的时候出栈什么都不做。存的是"设没设过"
@@ -623,7 +621,7 @@ impl State {
     }
 
     /// XTRESTORE：把存下的值当成一次 DECSET 或 DECRST 执行，副作用照常发生（切屏、1048 存取光标、
-    /// DECOM 回原点），值没变也一样（libghostty 的 restore_mode 调 setMode）。没存过的模式恢复成默认值。
+    /// DECOM 回原点），值没变也一样。没存过的模式恢复成默认值。
     fn restore_dec_modes(&mut self, params: &Params) {
         for p in params.iter() {
             if let Some(m) = p.first().and_then(|&n| Mode::dec(n)) {
@@ -639,7 +637,7 @@ impl State {
                 return;
             }
             Mode::SaveCursor => {
-                // 开关状态也记下来，DECRQM ?1048 照它报（和 libghostty 一样）。
+                // 开关状态也记下来，DECRQM ?1048 照它报。
                 self.modes.set(mode, on);
                 if on {
                     self.save_cursor()
@@ -690,7 +688,7 @@ impl State {
     /// 47 / 1047 / 1049。
     fn switch_screen(&mut self, mode: Mode, on: bool) {
         if on == self.alt_active {
-            // 已经在目标屏：1049 照样保存光标、清屏，关的时候照样恢复光标（libghostty 和 xterm 相同）。
+            // 已经在目标屏：1049 照样保存光标、清屏，关的时候照样恢复光标（xterm 相同）。
             if mode == Mode::AltScreenSave {
                 if on {
                     self.save_cursor();
@@ -701,8 +699,7 @@ impl State {
             }
             return;
         }
-        // 每个屏各有一个选区，切过去时清掉那个屏的；离开的屏的选区留着，照样跟着 resize，等切回去再清
-        // （libghostty 的 switchScreen，Terminal.zig:4870）。
+        // 每个屏各有一个选区，切过去时清掉那个屏的；离开的屏的选区留着，照样跟着 resize，等切回去再清。
         if self.selection.is_some_and(|s| s.alt == on) {
             self.selection = None;
         }
@@ -714,7 +711,7 @@ impl State {
             }
             self.alt_active = true;
             // 1049 先清屏再拷光标：清屏用的是 alt screen 上次留下的样式，pending wrap 也跟着主屏的
-            // 光标过来（libghostty 的顺序）。
+            // 光标过来。
             if mode == Mode::AltScreenSave {
                 self.erase_display(Erase::All, false);
             }
@@ -760,7 +757,7 @@ impl State {
         screen.cursor.pen = Default::default();
         screen.pen_changed();
         // 保护也关掉，并且忘掉最近一次用的是哪种：之后的 ED、EL、ECH 不再跳过 SPA 保护的格子
-        // （xterm、libghostty 同样）。
+        // （xterm 同样）。
         screen.cursor.protected = false;
         screen.protection = Protection::Off;
         screen.charsets = Default::default();
@@ -768,7 +765,7 @@ impl State {
         self.cursor_shape = None;
         self.cursor_blink = false;
         self.checksum = self.checksum_default;
-        // xterm 的软重置也恢复 256 色调色板（libghostty 同样），OSC 10/11/12 的颜色不动。
+        // xterm 的软重置也恢复 256 色调色板，OSC 10/11/12 的颜色不动。
         if self.palette.indexed != self.default_palette.indexed {
             self.palette.indexed = self.default_palette.indexed;
             self.full_damage = true;

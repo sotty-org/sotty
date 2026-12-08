@@ -1,6 +1,6 @@
  %CPU   PID COMM
  41.6   411 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
  22.8 69726 /Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/Versions/0.6.0.16
- 13.3 92930 /Users/henrylo/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/st
+ 13.3 92930 ~/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/st
  12.3 69632 /Applications/ego lite.app/Contents/MacOS/ego lite
   9.7   692 /System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent

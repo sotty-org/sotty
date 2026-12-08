@@ -2,7 +2,7 @@
 
 > 作者：开发人员 1（sotty-52）· 日期：2026-10-20 · 状态：**草案，待 orchestrator（sotty-f1）审阅**
 >
-> 依据：`docs/handoff.md`、`docs/research/vt-bench.md`、`docs/research/terminal-landscape.md`、`docs/research/agent-cli-integration.md` §6–7，以及本机源码：vte 0.15.0（`~/.cargo/registry`）、Ghostty @ `765ea37`（`experiments/.tools/ghostty`）。
+> 依据：`docs/research/vt-bench.md`、`docs/research/terminal-landscape.md`、`docs/research/agent-cli-integration.md` §6–7，以及本机源码：vte 0.15.0（`~/.cargo/registry`）、差分参照 libghostty-vt @ `765ea37`（`experiments/.tools/ghostty`）。
 >
 > 标注约定沿用调研文档：**【事实】**指已在源码或实测数据中核实；**【推断】**指设计判断，没有直接证据；**【待验证】**指需要原型或测试来确认。
 >
@@ -15,7 +15,7 @@
 ## 0. 结论速览
 
 1. **解析层：fork vte 0.15，不自己写。** 把 vte vendor 进 `sotty-vt/src/parser/`，只打三个小补丁：批量 print、APC 分发、OSC 长度上限。理由见 §2。
-2. **存储：参照 Ghostty 的分页模型，用 safe Rust 重写。** 每个 cell 8 字节，样式、grapheme、超链接都按页去重存放；page 走池化复用；scrollback **按字节上限**整页修剪。目标是 1 万行 × 200 列时净内存 ≤ 25 MiB（参照值：libghostty 约 20 MiB，alacritty 约 51 MiB）。
+2. **存储：分页模型，用 safe Rust 写。** 每个 cell 8 字节，样式、grapheme、超链接都按页去重存放；page 走池化复用；scrollback **按字节上限**整页修剪。目标是 1 万行 × 200 列时净内存 ≤ 25 MiB（参照值：libghostty 约 20 MiB，alacritty 约 51 MiB）。
 3. **并发：内核本身是单线程、无锁的普通 `struct`。** 锁由宿主（sotty-term）来加。渲染侧持锁时只做一件事：把脏行拷进 `RenderSnapshot`。"整屏上滚 N 行"作为 damage 里的独立字段上报。
 4. **事件和回写不在持锁时回调。** 内核把它们攒进队列，宿主解锁后再取走处理。
 5. **验收**：与 libghostty-vt 做差分回放，有意的差异进差异清单；吞吐五项都不低于 alacritty；内存 ≤ 25 MiB；fuzz 不 panic；esctest 通过率不低于 alacritty（§6、§8）。
@@ -39,7 +39,7 @@ sotty-vt-difftest（测试 crate，不进产品）
 - **sotty-vt 是纯内核**：输入字节，维护状态，输出快照、事件和回写字节。它**不碰** PTY、线程、时钟源、剪贴板和字体。时间由调用方传入（`Instant`），这样测试可以确定性回放。
 - **sotty-term** 负责 PTY 读写线程、锁和事件分发。是否保留 alacritty 后端供 sotty-render、sotty-app 在内核就绪前联调，由 orchestrator 决定。按用户的拍板，alacritty 最终不进产品构建。
 - **sotty-vt-difftest** 是独立的测试 crate。它复用 `experiments/vt-bench` 里已有的 FFI、`build.rs`（静态库要单独放一个目录，还要额外链接 `-lc++`）和 `build-ghostty.sh`。不打开 `ghostty` feature 时，日常 `cargo test` 不需要 Zig，这一点符合 AGENTS.md。
-- 安全约束：除 `parser/`（vte 原有的少量 `unsafe`）外，crate 一律 `#![deny(unsafe_code)]`。【推断】自研内核用 safe Rust，能从结构上避免 Ghostty 10-13 修的那类 scrollback 修剪 use-after-free；剩下的是逻辑错误（例如 pin 指向已经修剪掉的页），要靠完整性检查和 fuzz 来抓（§6.4）。
+- 安全约束：除 `parser/`（vte 原有的少量 `unsafe`）外，crate 一律 `#![deny(unsafe_code)]`。【推断】自研内核用 safe Rust，能从结构上避免 scrollback 修剪以后还在用已释放的页（use-after-free）这类问题；剩下的是逻辑错误（例如 pin 指向已经修剪掉的页），要靠完整性检查和 fuzz 来抓（§6.4）。
 
 ---
 
@@ -59,8 +59,8 @@ sotty-vt-difftest（测试 crate，不进产品）
 
 **fork vte，不自己写解析器。** 理由：
 
-1. 【事实】解析器是最稳定的部分：Ghostty 的 Parser、csi、sgr、dcs 半年里每个只有 2–3 个提交。重写一个 Paul Williams 状态机拿不到差异化收益。真正的工作量在 dispatch 和状态上。
-2. 【事实】vte 经过 alacritty、Warp、Zed（后两者经由 alacritty）多年生产验证，自带测试。C1、CAN/SUB、跨块的半个 UTF-8、ESC 打断 OSC 这些边界情况都已经处理过。
+1. 【推断】解析器是最稳定的部分：Paul Williams 状态机早已定型，重写一个拿不到差异化收益。真正的工作量在 dispatch 和状态上。
+2. 【事实】vte 经过多个终端多年生产验证，自带测试。C1、CAN/SUB、跨块的半个 UTF-8、ESC 打断 OSC 这些边界情况都已经处理过。
 3. 【推断】要打的补丁很小，fork 维护成本低。上游 vte 发版很少，可以每季度 diff 一次上游。
 
 补丁清单（每个都是独立 commit，便于以后向上游提 PR）：
@@ -70,12 +70,12 @@ sotty-vt-difftest（测试 crate，不进产品）
 | P-1 批量打印 | `Perform::print_str(&str)`，默认实现逐 char 调 `print`。Ground 快路径把一整段不含控制字符的文本交给 sotty-vt | 让内核可以对 ASCII 段做"整段写入当前行"的快路径（§3.4） |
 | P-2 APC | 新增 `apc_start/apc_put/apc_end` 回调，替代直接丢弃 | 为 kitty graphics（P2）预留；P2 之前收到的 APC 直接丢弃 |
 | P-3 OSC 上限 | std 下 `osc_raw` 也加上可配置上限（`Parser::set_osc_limit`，默认 1 MiB；内核按 `ClipboardPolicy::max_bytes` 换算 OSC 52 需要的长度后设置，不再给 OSC 52 单独开口子），超限后丢弃整条 OSC。实现时顺带修了上游丢掉第 16 个 `;` 之后内容的问题 | 防止内存 DoS；与 OSC 7501 规范"长度超限整条丢弃"的语义一致 |
-| P-7 DCS 高字节 | DCS 正文里的 0x80–0xFF 全部交给 `put`，0x9C 也不再当 ST；DCS 只在 ESC、CAN、SUB 处结束，和 APC 一样。上游把 0x9C 当 ST、把其余高字节丢掉 | 正文里的 UTF-8 不被截断（"Ü" 是 0xC3 0x9C），和 libghostty 的 `parse_table.zig` 一致。代价：用 8 位 ST 结束的 DCS 不再结束，后面的正文一直被吞到下一个 ESC，libghostty 也这样（`parse_table.zig` 259 行） |
+| P-7 DCS 高字节 | DCS 正文里的 0x80–0xFF 全部交给 `put`，0x9C 也不再当 ST；DCS 只在 ESC、CAN、SUB 处结束，和 APC 一样。上游把 0x9C 当 ST、把其余高字节丢掉 | 正文里的 UTF-8 不被截断（"Ü" 是 0xC3 0x9C）。代价：用 8 位 ST 结束的 DCS 不再结束，后面的正文一直被吞到下一个 ESC |
 | P-8 状态导出 | `Parser::export`、`Parser::import`（`parser/handoff.rs`），`Params::raw`、`from_raw` | 升级交接时 PTY 里已经读走的字节没法重喂，解析到一半的序列要原样交给新进程（`docs/design/upgrade-handoff.md`）。解析逻辑不变 |
 
 P-4 到 P-6 见 `crates/sotty-vt/src/parser/README.md`。
 
-OSC 8 的 URI 里可能含 `;`：dispatch 时把第 3 个及之后的参数用 `;` 拼回去（alacritty 也是这么做的）。OSC 7501 的字段用 `:` 分隔，不受 16 参数上限影响。
+OSC 8 的 URI 里可能含 `;`：dispatch 时把第 3 个及之后的参数用 `;` 拼回去。OSC 7501 的字段用 `:` 分隔，不受 16 参数上限影响。
 
 **不选"自己写"的情况**：如果 M0 的微基准显示 vte 本身就占了 ASCII 预算的大头，使得"ASCII ≥ alacritty"做不到，再考虑在 fork 里换成 SIMD 版 ground 扫描。仍然是在 fork 上改，不是重写。【推断】这种可能性很低：alacritty 用的就是 vte，而 ≥ alacritty 是底线目标。
 
@@ -83,13 +83,13 @@ OSC 8 的 URI 里可能含 `;`：dispatch 时把第 3 个及之后的参数用 `
 
 ## 3. 存储
 
-### 3.1 参照：Ghostty 的做法（【事实】，摘自 `src/terminal/page.zig`、`PageList.zig`）
+### 3.1 可选做法：单块内存的页
 
-- `Cell` 是 `packed struct(u64)`，8 字节：2 位内容标签（单码点 / grapheme 首码点 / 仅背景调色板色 / 仅背景 RGB）、21 位码点、`style_id: u16`、`wide`（narrow / wide / spacer_tail / spacer_head）、`protected`、`hyperlink`、`semantic_content`（OSC 133）。
-- `Row` 也是 `packed struct(u64)`：cell 偏移、`wrap`/`wrap_continuation`，以及 `grapheme`/`styled`/`hyperlink` 三个"可以误报、不会漏报"的提示位。注释写明 `styled` 让清除类操作快了约 4 倍。另外还有 `semantic_prompt`、`dirty`。
-- 一个 Page 是**一整块内存**，页内全部用偏移引用：样式集合（引用计数加去重）、grapheme 分配器、超链接集合、字符串区。标准容量是 215×215 个 cell、128 种样式、8 KiB grapheme 空间；超出时换一个更大容量的页。
-- PageList 是页的链表加内存池（预热 4 页）。scrollback 可以按字节（`max_size`）或按行（`max_lines`）限制。vt-bench 实测按行限制的那条路径很慢（滚动负载 96 MB/s，按字节限制时 240 MB/s）。
-- 冷页可以做 LZ4 压缩（`compress/`）。
+- `Cell` 打包成一个 u64，8 字节：2 位内容标签（单码点 / grapheme 首码点 / 仅背景调色板色 / 仅背景 RGB）、21 位码点、16 位样式 id、宽度（narrow / wide / spacer_tail / spacer_head）、protected、hyperlink、语义区（OSC 133）。
+- `Row` 也打包成一个 u64：cell 偏移、wrap / 续行，以及 grapheme / styled / hyperlink 三个"可以误报、不会漏报"的提示位。`styled` 能让清除类操作快约 4 倍。另外还有提示符标记和 dirty 位。
+- 一个 Page 是**一整块内存**，页内全部用偏移引用：样式集合（引用计数加去重）、grapheme 分配器、超链接集合、字符串区。容量固定（例如 215×215 个 cell、128 种样式、8 KiB grapheme 空间），超出时换一个更大容量的页。
+- PageList 是页的链表加内存池（预热几页）。scrollback 可以按字节或按行限制。vt-bench 实测 libghostty 按行限制的那条路径很慢（滚动负载 96 MB/s，按字节限制时 240 MB/s）。
+- 冷页可以做 LZ4 压缩。
 
 ### 3.2 sotty-vt 的存储模型
 
@@ -125,11 +125,11 @@ struct PageList {
 }
 ```
 
-- **和 Ghostty 的取舍**：一个 Page 由几个 `Box<[T]>` 组成，不是单块内存加偏移。这样可以全程 safe，代价是不能整页 memcpy 或零拷贝序列化。因为 page 是池化复用的，稳态下不会分配内存。【推断】需要做 LZ4 压缩或快照时，再写显式的序列化，属于 P2。
+- **和单块页（§3.1）的取舍**：一个 Page 由几个 `Box<[T]>` 组成，不是单块内存加偏移。这样可以全程 safe，代价是不能整页 memcpy 或零拷贝序列化。因为 page 是池化复用的，稳态下不会分配内存。【推断】需要做 LZ4 压缩或快照时，再写显式的序列化，属于 P2。
 - **页大小**【事实，按现在的实现】：按格子数确定，每页约 6 万格（`PAGE_CELLS = 60_000`，cell 数据约 469 KiB），不超过 u16 样式 id 的范围。活动区必须放得进一页，所以每页的行数是 `max(60000 / cols, rows × 2 + 8)`（`page_cap`）。200 列时每页 300 行；400×120 时按行数下限取 248 行。修剪粒度就是一页。
 - **内存估算**【推断】：200 列下每行 1600 B 的 cell 加 8 B 的 Row，1 万行约 15.4 MiB；再加样式、grapheme、元数据和当前未满的页，预计 17–20 MiB，低于 25 MiB 的目标。M1 做完必须用 vt-bench 的同一套方法实测。
-- **scrollback 只按字节限制**，默认 50 MiB（Ghostty 应用的默认值也是这个）。行数上限只作为可选的 UI 换算，**内部不实现按行修剪**，避免 libghostty 那条慢路径。
-- **位置**【事实，按现在的实现】：没有 Ghostty 那样的 pin 表，也没有 `PinId`。行用稳定编号：丢掉过的行数加上从最老一行起的下标，最老一行的编号是 `PageList::first_stable()`。写入和修剪都不改已有的编号。
+- **scrollback 只按字节限制**，默认 50 MiB。行数上限只作为可选的 UI 换算，**内部不实现按行修剪**，避免按行修剪那条慢路径（§3.1）。
+- **位置**【事实，按现在的实现】：没有 pin 表，也没有 `PinId`。行用稳定编号：丢掉过的行数加上从最老一行起的下标，最老一行的编号是 `PageList::first_stable()`。写入和修剪都不改已有的编号。
   - 视口 pin 存在 `Screen::viewport_pin`；选区两端存在 `State.selection`（anchor、head），按屏区分；kitty 图片的锚点按（行编号, 列）记在图片表里。
   - OSC 133 的提示符标记是行标志（`RowFlags::PROMPT`、`PROMPT_CONT`）加格子上的语义区，跟着行和格子走，不是跟踪的位置。
   - 修剪时不通知任何人：编号小于 `first_stable()` 就是已经修剪掉的。视口 pin 和选区用的时候夹到最老一行的行首；锚点在那之前的图片摆放不再画。不会悬空。
@@ -147,8 +147,8 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 - 对策【推断】：
   1. SGR 只修改光标上的"当前 Style"，**延迟到第一次 print 时**才去当前页登记样式、拿到 id。连续多个 SGR 之间不登记，相同样式也不重复登记。
   2. 每页配一个 4 路直接映射的小缓存（`Style → id`）。
-  3. 只有背景色、没有文字的擦除，直接用 `BgPalette`/`BgRgb` 内容标签，不占样式表（这是 Ghostty 的做法）。
-- 页内样式超过容量时，把该页换成更大容量的页（Ghostty 的做法）。【待验证】一屏样式超过约 64 种时，Ghostty 会"thrash"（terminal-landscape §1.4）。我们要单独测 b_sgr 这种高样式密度的负载。
+  3. 只有背景色、没有文字的擦除，直接用 `BgPalette`/`BgRgb` 内容标签，不占样式表。
+- 页内样式超过容量时，把该页换成更大容量的页。【待验证】一屏样式超过约 64 种时，这种做法可能反复换页（thrash，terminal-landscape §1.4）。我们要单独测 b_sgr 这种高样式密度的负载。
 
 ### 3.4 写入快路径
 
@@ -162,12 +162,12 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 ### 3.6 Reflow 和 resize
 
-改列数的 reflow 方案单独写在 [`sotty-vt-reflow.md`](sotty-vt-reflow.md)：libghostty 的规则（带源码位置）、数据结构改动、光标和选区的重新定位、差分用例清单、性能目标和待定事项。下面只留结论。
+改列数的 reflow 方案单独写在 [`sotty-vt-reflow.md`](sotty-vt-reflow.md)：规则、数据结构改动、光标和选区的重新定位、差分用例清单、性能目标和待定事项。下面只留结论。
 
-- 只对主屏、并且 DECAWM 开着时 reflow；alt screen 和 DECAWM 关时只截断（【事实】libghostty 相同，T:4142、4157）。
+- 只对主屏、并且 DECAWM 开着时 reflow；alt screen 和 DECAWM 关时只截断。
 - 行数变化的规则已经实现，和 libghostty 一致（divergences.toml 的 `shrink-rows-text-below-cursor`、`grow-rows-pull-history`）。
-- 改列数的 reflow 已经实现（方案文档第 1–6 步）：整个 PageList 按逻辑行重排，光标、保存的光标、图片锚点、视口 pin、选区两端作为跟踪点一起换算。规则照 libghostty，差分测试比较屏幕、光标、每行的提示符和续行标记、scrollback 的每一格、视口顶行和选区两端。
-- resize 顺带改的状态，和 libghostty 一样：
+- 改列数的 reflow 已经实现（方案文档第 1–6 步）：整个 PageList 按逻辑行重排，光标、保存的光标、图片锚点、视口 pin、选区两端作为跟踪点一起换算。差分测试和 libghostty 比较屏幕、光标、每行的提示符和续行标记、scrollback 的每一格、视口顶行和选区两端。
+- resize 顺带改的状态：
   - 结束同步输出；
   - 列数变了时 tab stop 重置成每 8 列一个；
   - 滚动区重置为全屏；
@@ -181,29 +181,29 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
   - `reflow-prune-bytes-immediately`：reflow 之后马上按字节上限修剪；
   - `resize-noreflow-grow-clears-wrap`：不 reflow 的屏变宽时去掉软换行标记；
   - `no-scrollback-ed2-prompt-rows`：没有 scrollback 时 ED 2 推出去的行不留到下一次 resize；
-  - `prompt-redraw-default-on`：缺省清提示符，和 Ghostty app 一样，C API 缺省不清。
+  - `prompt-redraw-default-on`：缺省清提示符，libghostty 的 C API 缺省不清。
 - 性能：5K、10 MiB scrollback 写满时单个 tab 一次 resize 的实测数字和 2 ms 目标的对比，见方案文档 §6.2.1。
 - 已知差异和没覆盖到的，见 §9 第 11 项。
 - §6.3 的现状：
   - 【事实】专项语料里列的情形，由 `RESIZE_CASES` 里的 R 用例（R-26 没写）和 `reflow.rs` 的随机差分覆盖；
   - 性质测试不写，不为它加 proptest 依赖（orchestrator 定）：随机差分逐格对照 libghostty，性质 1、3、4 想查的东西都比到了，只是检查方式不一样。完整性检查也没有写；
-  - Ghostty 10-04 和 10-13 两个回归用例照行为写成了 difftest 的固定用例，没有照抄代码：
-    - 10-04 是 Ghostty e6db5b63（10-04 提交）。不 reflow 时变窄，切开的宽字符的首格要清掉，之后 ICH、EL 1、IL 不能越界。用例是 `RESIZE_CASES` 的 `ghostty_10_04_cut_wide_head`、`_print`；
-    - 10-13 是 Ghostty 65ff54c6。1 行的屏，光标所在的页被修剪以后，新写的字仍然是粗体、带同一个超链接。用例是 `tests/sotty.rs` 的 `ghostty_10_13_pruned_cursor_page_keeps_pen`。Ghostty 自己的测试用行数上限 0，sotty 只有字节上限，所以这里用字节上限 0 和 64 KiB 两档。
-- 尺寸夹在 2×1 到 2048×1024 之间（`clamp_size`）。最少 2 列是有意的：宽字符要占两格，1 列放不下。【事实】libghostty 允许 1 列，在 1 列里写宽字符时只写一个空的窄格并折行，宽字符本身丢掉（2026-10-21 用 difftest 试过 `a中b`）。实际的窗口不会窄到 1 列，所以不跟。
+  - 两个回归用例按行为写成了 difftest 的固定用例：
+    - 不 reflow 时变窄，切开的宽字符的首格要清掉，之后 ICH、EL 1、IL 不能越界。用例是 `RESIZE_CASES` 的 `ghostty_10_04_cut_wide_head`、`_print`；
+    - 1 行的屏，光标所在的页被修剪以后，新写的字仍然是粗体、带同一个超链接。用例是 `tests/sotty.rs` 的 `ghostty_10_13_pruned_cursor_page_keeps_pen`。sotty 只有字节上限，所以用字节上限 0 和 64 KiB 两档。
+- 尺寸夹在 2×1 到 2048×1024 之间（`clamp_size`）。最少 2 列是有意的：宽字符要占两格，1 列放不下。【事实】libghostty 允许 1 列，在 1 列里写宽字符时只写一个空的窄格并折行，宽字符本身丢掉（2026-10-21 用 difftest 试过 `a中b`）。实际的窗口不会窄到 1 列，所以 sotty 不支持 1 列。
 
 ### 3.7 宽字符和 grapheme
 
-- 宽度表在构建期从 UCD 生成，覆盖 EastAsianWidth、Emoji_Presentation、Extended_Pictographic 和 grapheme break 属性。**不在运行时调用 `unicode-segmentation` 的通用游标**，原因是它对逐字符的增量合并来说太重了（【推断】，M0 用微基准确认）。Ghostty 的做法相同，用 uucode 生成表。
-- **mode 2027（grapheme cluster）**：已实现，默认开（orchestrator 定）。下面是 M3 的调查结论（2026-10-21；libghostty 源码 @765ea37a，uucode @9d555245）和实现。
+- 宽度表在构建期从 UCD 生成，覆盖 EastAsianWidth、Emoji_Presentation、Extended_Pictographic 和 grapheme break 属性。**不在运行时调用 `unicode-segmentation` 的通用游标**，原因是它对逐字符的增量合并来说太重了（【推断】，M0 用微基准确认）。
+- **mode 2027（grapheme cluster）**：已实现，默认开（orchestrator 定）。下面是 M3 的调查结论（2026-10-21；uucode @9d555245）和实现。
 
-**libghostty 的行为**【事实，读源码并用 difftest 实测】
+**2027 的规则**【事实，用 difftest 实测】
 
-- 默认值：libghostty-vt 默认关（`modes.zig` 里的 `grapheme_cluster` 没有设默认值）。Ghostty 这个 app 的配置 `grapheme-width-method` 默认是 `unicode`，启动时把 2027 打开（`Config.zig`、`Termio.zig`）。所以 Ghostty 用户默认看到的是 clustering。程序发 `?2027l` 之后退回逐码点的算法。
-- 关闭时：逐码点查宽度表；零宽码点挂到前一格（pending wrap 时挂到当前格）；VS15/VS16 只挂在 Extended_Pictographic 后面，不改宽度。sotty-vt 在 2027 关时走这条路径，有两处有意不同，见下面的实现。
-- 打开时（`Terminal.zig` 的 `print`）：
+- 默认值：libghostty-vt 默认关。程序发 `?2027l` 之后退回逐码点的算法。
+- 关闭时：逐码点查宽度表；零宽码点挂到前一格（pending wrap 时挂到当前格）；VS15/VS16 只挂在 Extended_Pictographic 后面，不改宽度。sotty-vt 在 2027 关时走这条路径，有两处和 libghostty 有意不同，见下面的实现。
+- 打开时：
   - 只有码点 > 0xFF、而且光标不在第 0 列时才做 clustering。用 UAX #29 判断能否并进前一个簇：前一格是宽字符尾格时取再左一格；pending wrap 时取当前格；前一格已有多个码点时，先把这些码点重放进断字状态机。
-  - 并进去时宽度怎么变（`graphemeWidthEffect`）：VS16 让簇变宽、VS15 让簇变窄，前提是基字在 emoji-variation-sequences 里，否则 VS 直接丢掉；簇里只要有一个不算"簇内零宽"的码点，整簇就变宽 2。"簇内零宽"是 uucode 的 `wcwidth_zero_in_grapheme`，包括宽度 0、肤色修饰符、Mn、Me、谚文 V/T、Prepend。
+  - 并进去时宽度怎么变：VS16 让簇变宽、VS15 让簇变窄，前提是基字在 emoji-variation-sequences 里，否则 VS 直接丢掉；簇里只要有一个不算"簇内零宽"的码点，整簇就变宽 2。"簇内零宽"是 uucode 的 `wcwidth_zero_in_grapheme`，包括宽度 0、肤色修饰符、Mn、Me、谚文 V/T、Prepend。
   - 字符在最后一列变宽时，本行留一个 spacer head，整个簇折到下一行。
   - 并不进前一个簇的零宽码点（ZWSP、U+2028 等）直接丢掉。
 
@@ -231,10 +231,10 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 **决定**（1、3、4、5 已实现；2 定为不做）
 
-1. 默认打开 2027（orchestrator 定），和 Ghostty app 的默认一致。理由：两个 CLI 对 emoji 簇（VS16、ZWJ、肤色、国旗、keycap）都按 2 格算，只有打开才对得上；模型回复里 ⚠️ ✔️ 这类字符很常见；CLI 自己界面上用的单码点字符不受影响。代价（Ghostty 文档写明的同一个取舍）：zsh 的 zle、readline 按 wcwidth 逐码点算宽度，用户在提示符里输入带 VS16 或 ZWJ 的 emoji 时，光标会错位。
-2. 是否让宿主可配置（类似 Ghostty 的 `grapheme-width-method`）：orchestrator 2026-10-22 定为不加，`TermConfig` 里没有这个字段，程序要关可以发 `?2027l`。
-3. DECRQM 按实际状态报 1 或 2（以前报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS 回到默认值（开）。DECSTR 不复位 2027，和 libghostty 一样（`Terminal.zig` 的 `softReset` 只复位 `reset_modes` 里列出的模式，没有 2027）；单元测试 `decrqm_grapheme_cluster` 守着。
-4. 单码点宽度已经改成跟 libghostty（orchestrator 定，`gen_unicode.py` 移植 uucode 和 Ghostty 的宽度公式）。改之前 difftest 逐码点比出 50 个不一致：RI（sotty 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（sotty 自己占一格，libghostty 挂到前一格）、U+115F（2 对 0，它是 default ignorable）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（sotty 挂到前一格，libghostty 占 1 格）。现在由 `tests/widths.rs` 逐码点守着。取舍：
+1. 默认打开 2027（orchestrator 定）。理由：两个 CLI 对 emoji 簇（VS16、ZWJ、肤色、国旗、keycap）都按 2 格算，只有打开才对得上；模型回复里 ⚠️ ✔️ 这类字符很常见；CLI 自己界面上用的单码点字符不受影响。代价：zsh 的 zle、readline 按 wcwidth 逐码点算宽度，用户在提示符里输入带 VS16 或 ZWJ 的 emoji 时，光标会错位。
+2. 是否让宿主可配置宽度算法：orchestrator 2026-10-22 定为不加，`TermConfig` 里没有这个字段，程序要关可以发 `?2027l`。
+3. DECRQM 按实际状态报 1 或 2（以前报 0，表示不认识）；`?2027l` 回到逐码点的算法；RIS 回到默认值（开）。DECSTR 不复位 2027（DECSTR 只复位 §3.8 列出的模式）；单元测试 `decrqm_grapheme_cluster` 守着。
+4. 单码点宽度已经改成和 libghostty 一致（orchestrator 定，`gen_unicode.py` 按 uucode 的宽度公式生成）。改之前 difftest 逐码点比出 50 个不一致：RI（sotty 1，libghostty 2）、U+2E3A/2E3B（1 对 2）、U+2028/2029（sotty 自己占一格，libghostty 挂到前一格）、U+115F（2 对 0，它是 default ignorable）、不是 Prepend 也不是 default ignorable 的 Cf，例如 U+FFF9（sotty 挂到前一格，libghostty 占 1 格）。现在由 `tests/widths.rs` 逐码点守着。取舍：
    - RI、U+2E3A/2E3B、U+115F、U+2028/2029 这 31 个码点跟 libghostty，不跟 unicode-width。【事实】Codex 编进的 0.2.1 和 sotty-render 用的 0.2.2 在这 31 个码点上宽度相同（本机逐码点比过：RI、U+2E3A/2E3B、U+2028/2029 都是 1，U+115F 是 2）。string-width 只测过 RI 和 U+2E3A，也和 unicode-width 相同（见上表）。单个 RI、长破折号、填充符和行分隔符在 CLI 输出里都很少见，跟主参照更简单。
    - 2027 关闭时国旗是两个宽字符，占 4 列，和 libghostty 一样；2027 打开时两个 RI 合成一个簇，占 2 列。所以宽度表和 2027 一起合入，中间不出现默认 4 列的国旗。
    - 【事实】已知差异：sotty-render 的预编辑（IME）宽度用 unicode-width 0.2.2，和网格的宽度不一致。本机逐码点比（U+00A0 起）共 1144 个码点不同（换成 0.2.1 是 1341 个，它的 Unicode 版本更老），其中上面 31 个是这次改宽度表新增的，其余在改之前就有。【推断】其余的主要来自 UCD 版本不同和未分配码点的默认宽度，没有逐一分类。2027 合入后由 orchestrator 安排 sotty-render 评估要不要改用 sotty-vt 的宽度。
@@ -242,8 +242,8 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 **实现**（2026-10-21）
 
-- 照 libghostty 的 `print` 写（`ops.rs` 的 `extend_cluster`）：码点 > 0xFF、光标不在第 0 列时，判断能不能并进前一个簇；能并进时按 `graphemeWidthEffect` 改宽度，最后一列放不下时留 spacer head，整个簇折到下一行。并不进前一个簇的零宽码点丢掉。断字用已有的 `unicode::is_break`。
-- `gen_unicode.py` 加了三位：簇内零宽（uucode 的 `wcwidth_zero_in_grapheme`）、Emoji_Modifier_Base、Emoji_Modifier。表的大小不变（56576 字节）。VS 的基字用已有的 `has_vs` 位（来自 emoji-variation-sequences.txt，和 libghostty 的 `emoji_vs_base` 同源）。
+- `ops.rs` 的 `extend_cluster`：码点 > 0xFF、光标不在第 0 列时，判断能不能并进前一个簇；能并进时按上面"打开时"的规则改宽度，最后一列放不下时留 spacer head，整个簇折到下一行。并不进前一个簇的零宽码点丢掉。断字用已有的 `unicode::is_break`。
+- `gen_unicode.py` 加了三位：簇内零宽（uucode 的 `wcwidth_zero_in_grapheme`）、Emoji_Modifier_Base、Emoji_Modifier。表的大小不变（56576 字节）。VS 的基字用已有的 `has_vs` 位（来自 emoji-variation-sequences.txt）。
 - 断字跟 uucode 的裁剪：肤色修饰符只在 Emoji_Modifier_Base 之后合并（UTS #51 ED-13），Prepend 之后照 GB9b 合并。`tests/grapheme_break.rs` 把官方用例里对应的几条改成按断开算，理由写在测试里。
 - 和 libghostty 有意不同的两处，都只在 2027 关时出现，登记在 `divergences.toml`：`zero-width-at-edge-nowrap`（DECAWM 关、写满最后一列后的组合字符，sotty 挂到最后一格）和 `vs-after-modifier-base`（👍 后面的 VS15/VS16，sotty 挂上去）。两处 sotty 的行为都和 libghostty 自己在 2027 开时的一样。
 - 测试：`tests/clusters.rs` 从一组容易出错的码点和控制序列里随机拼序列，2027 开、关各 3000 个，和 libghostty 比；2027 关时不生成上面两种已知差异。`tests/widths.rs` 逐码点比宽度，开、关各跑一遍。
@@ -264,7 +264,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 ### 3.8 Modes
 
-用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSTR 复位的模式和 libghostty 的 `softReset` 一致：DECTCEM、IRM、DECOM、DECAWM、反向折行 ?45/?1045、DECCKM、DECNKM、DECLRMM，外加 ?12（xterm、libghostty 在 DECSTR 之后都报重置）；KAM sotty 不支持。DECKPAM、DECKPNM（`ESC =`、`ESC >`）和 DECNKM（?66）是同一个状态，和 xterm、libghostty 一样。`sotty-vt-difftest/tests/decrqm.rs` 对每个模式比设置、重置、DECSTR、RIS 之后的 DECRQM 应答。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值（和 libghostty 一致）。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
+用一个 `ModeSet`（位图）同时保存当前值和默认值（DECSTR、RIS 时恢复），覆盖 ANSI 和 DEC 两套模式；DECRQM 直接查这个位图。DECSTR 复位的模式：DECTCEM、IRM、DECOM、DECAWM、反向折行 ?45/?1045、DECCKM、DECNKM、DECLRMM，外加 ?12（xterm 在 DECSTR 之后也报重置）；KAM sotty 不支持。DECKPAM、DECKPNM（`ESC =`、`ESC >`）和 DECNKM（?66）是同一个状态，和 xterm 一样。`sotty-vt-difftest/tests/decrqm.rs` 对每个模式比设置、重置、DECSTR、RIS 之后的 DECRQM 应答。DECSC/DECRC 和 1049 保存的光标状态包括：位置、样式、字符集、DECOM、DECAWM、pending wrap；OSC 133 的语义区和 OSC 8 的超链接不保存，DECRC 后保持当前的值。kitty 键盘的 flags 栈**主屏和 alt screen 各一份**。
 
 ---
 
@@ -282,16 +282,16 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 | C0 | BEL、BS、HT、LF/VT/FF、CR、SO/SI（G0/G1，DEC 特殊图形字符集） |
 | ESC | DECSC/DECRC、IND、NEL、RI、HTS、RIS、DECKPAM/DECKPNM、字符集指定、DECALN |
 | CSI 光标 | CUU/CUD/CUF/CUB/CNL/CPL/CHA/CUP/HVP/VPA/VPR/HPA/HPR、CHT/CBT、TBC |
-| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；字符保护和选择性擦除：DECSCA（`CSI Ps " q`）、SPA/EPA（`ESC V`、`ESC W`）、DECSED/DECSEL（`CSI ? J`、`CSI ? K`），照 libghostty：DECSED、DECSEL 总是跳过受保护的格子，ED、EL、ECH 只在最近一次打开保护用的是 SPA 时跳过；DECSTR 关掉保护并忘掉用的是哪种，RIS 清掉；DECSC 保存保护开关；alt screen 有自己的"最近一次"。跳过受保护格子时行的属性（软换行等）留着（libghostty 的 clearRows）。和 libghostty 逐格比受保护标记（`sotty-vt-difftest` 的 common 用例、reflow 和 margins 的随机用例）。**矩形区操作 DECFRA、DECERA、DECCRA、DECSERA 不做**：参照实现 libghostty 也没有（esctest 里这几组有 24 个失败），不是漏做；P2：DECCOLM |
+| CSI 编辑 | ED/EL、ICH/DCH/ECH/IL/DL、SU/SD、REP、DECSTBM；DECSLRM 加 DECLRMM（69，见附：DECSLRM 结果）；字符保护和选择性擦除：DECSCA（`CSI Ps " q`）、SPA/EPA（`ESC V`、`ESC W`）、DECSED/DECSEL（`CSI ? J`、`CSI ? K`）：DECSED、DECSEL 总是跳过受保护的格子，ED、EL、ECH 只在最近一次打开保护用的是 SPA 时跳过；DECSTR 关掉保护并忘掉用的是哪种，RIS 清掉；DECSC 保存保护开关；alt screen 有自己的"最近一次"。跳过受保护格子时行的属性（软换行等）留着。和 libghostty 逐格比受保护标记（`sotty-vt-difftest` 的 common 用例、reflow 和 margins 的随机用例）。**矩形区操作 DECFRA、DECERA、DECCRA、DECSERA 有意不做**（esctest 里这几组有 24 个失败），不是漏做；P2：DECCOLM |
 | SGR | 0–9、21–29、30–37/90–97、40–47/100–107、38/48（`;` 和 `:` 两种写法）、4:0–5（下划线样式）、58/59（下划线颜色）、53/55 |
 | 状态 | DECSTR、DECSCUSR（光标形状）、DSR 5/6、DECXCPR |
-| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM、45/1045 反向折行（照 libghostty 的 cursorLeft；DECAWM 开着才起作用，DECSTR 复位）；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll，默认开，和 libghostty 一样）；1036、1039 没实现，DECRQM 报 0。XTSAVE/XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`）照 libghostty：每个 DEC 模式存一份，再存就覆盖；不认识的模式和 ANSI 模式（没有对应写法）忽略；恢复时当成一次 DECSET/DECRST 执行，副作用照常发生，值没变也一样（1049 照样存光标、清屏，恢复 1048 的关就是恢复光标，恢复 DECOM 回原点）；没存过的恢复成默认值，RIS 清掉存的值，DECSTR 不清。47、1047、1049 存的是在不在 alt screen（和 DECRQM 一样，照 xterm：三个号共用 DP_X_ALTBUF 一个槽，charproc.c savemodes）；恢复时的副作用仍照 libghostty 走 set_dec_mode（xterm 调 ToAlternate/FromAlternate(xw, False)，不存光标、不清屏）。恢复 ?2026 时 libghostty 值没变就不动（stream_terminal.zig 的 restore_mode 和 setMode），sotty 每次都重设 sync_since，同步输出的超时从头算；sotty 重复收到 ?2026h 时本来也是这样，DECRQM 看不出来。和 libghostty 的两处不同见 divergences.toml 的 xtrestore-unsaved-default、decrqm-alt-screen-numbers |
+| 模式 | IRM（4）、LNM（20）、DECCKM（1）、DECOM（6）、DECAWM（7）、DECTCEM（25）、1047/1048/1049 alt screen、66 DECNKM、45/1045 反向折行（DECAWM 开着才起作用，DECSTR 复位）；P1：DECSCNM（5）、12（光标闪烁）、1007（alt scroll，默认开）；1036、1039 没实现，DECRQM 报 0。XTSAVE/XTRESTORE（`CSI ? Pm s`、`CSI ? Pm r`）：每个 DEC 模式存一份，再存就覆盖；不认识的模式和 ANSI 模式（没有对应写法）忽略；恢复时当成一次 DECSET/DECRST 执行，副作用照常发生，值没变也一样（1049 照样存光标、清屏，恢复 1048 的关就是恢复光标，恢复 DECOM 回原点）；没存过的恢复成默认值，RIS 清掉存的值，DECSTR 不清。47、1047、1049 存的是在不在 alt screen（和 DECRQM 一样，照 xterm：三个号共用 DP_X_ALTBUF 一个槽，charproc.c savemodes）；恢复时的副作用仍按一次 DECSET/DECRST 走 set_dec_mode（xterm 在这里调 ToAlternate/FromAlternate(xw, False)，不存光标、不清屏）。恢复 ?2026 时 libghostty 值没变就不动，sotty 每次都重设 sync_since，同步输出的超时从头算；sotty 重复收到 ?2026h 时本来也是这样，DECRQM 看不出来。和 libghostty 的两处不同见 divergences.toml 的 xtrestore-unsaved-default、decrqm-alt-screen-numbers |
 
 ### 4.2 交互协议
 
 | 协议 | 优先级 | 要点 |
 |---|---|---|
-| DEC 2026 同步输出 | P0 | 用模式加 render-hold 实现，**不缓冲字节**（Ghostty 的做法；alacritty 的 `Processor` 是缓冲字节）。持有期间快照报告 `held`，不更新内容。超时后强制放行：【事实】Ghostty 是 1000 ms（`termio/Thread.zig` 的 `sync_reset_ms`），alacritty 是 150 ms。超时由宿主配置（`TermConfig.sync_timeout`）。【事实】Sotty app 用 150 ms，和 alacritty 一样（`sotty-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 |
+| DEC 2026 同步输出 | P0 | 用模式加 render-hold 实现，**不缓冲字节**（另一种做法是在解析层缓冲字节，例如 vte 的 `Processor`）。持有期间快照报告 `held`，不更新内容。超时后强制放行，超时由宿主配置（`TermConfig.sync_timeout`）。【事实】Sotty app 用 150 ms（`sotty-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 |
 | bracketed paste（2004） | P0 | `encode_paste` 负责包裹，同时**删掉粘贴文本里的 `ESC[201~`**，防止注入。是否是"不安全粘贴"（含换行）只给出判断，由 app 决定要不要弹确认 |
 | focus（1004） | P0 | `encode_focus`。Claude Code 和 Codex 的"失焦才通知"依赖它 |
 | 鼠标 | P0 | 1000/1002/1003 跟踪模式，1006 SGR 编码，9（X10）；P1：1005（UTF-8）、1015（urxvt）；P2：1016（SGR 像素） |
@@ -314,7 +314,7 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
   - 带链接的格子比上次回收时少了八分之一；
   - 被拒的新链接攒够 max(4096, 存活数)。
 - **取舍【决定，orchestrator】：屏幕上的链接优先。** 表满而且链接都还在用时，scrollback 里最老的那一半带链接格子去掉链接（文字保留，只是不能点了），再回收一次。这样持续输出 `ls --hyperlink` 一类内容时，屏幕上的新链接一直能点；代价是翻得很远的旧链接会失效。用户往回翻着看的时候，视口第一行所在的页及之后的页不动，正在看的链接不会失效；视口太靠前、前面带链接的格子不够一半时，这次少去一些，表仍然放不下的新链接按原来的退避处理。每做一次都让 scrollback 里带链接的格子减半，所以仍然是摊还的。
-| 133 A/B/C/D/I/L/N/P | P0 | 在 cell 和 row 上标记 prompt/input/output；D 带退出码时产生 `CommandFinished` 事件；A 触发 OSC 7501 的生命周期规则，D 触发 kitty 键盘栈的兜底重置。照 libghostty：L 只做 fresh-line，N 当成 A，P 开始提示符；A、N、P 的 `k=c`、`k=s` 把行标成续行，不标成提示符。`aid=` 和 `cmdline_url=` 还不认（P1） |
+| 133 A/B/C/D/I/L/N/P | P0 | 在 cell 和 row 上标记 prompt/input/output；D 带退出码时产生 `CommandFinished` 事件；A 触发 OSC 7501 的生命周期规则，D 触发 kitty 键盘栈的兜底重置。L 只做 fresh-line，N 当成 A，P 开始提示符；A、N、P 的 `k=c`、`k=s` 把行标成续行，不标成提示符。`aid=` 和 `cmdline_url=` 还不认（P1） |
 | 52 剪贴板 | 写 P0，读 P1 | 写入产生 `ClipboardStore` 事件，是否授权由 app 决定；读取默认关闭，打开后产生 `ClipboardLoad` 事件，app 调用 `reply_clipboard` 回写 |
 | 10/11/12 查询和设置 | P0 | 查询直接由内核用当前主题应答（实现成本极低）。【推断，待录制验证】CLI 启动时会查背景色来识别主题，不应答可能导致超时或猜错。104/110/111/112 重置 P0 |
 | 4 调色板查询和设置 | P1 | |
@@ -327,17 +327,17 @@ enum Color { Default, Palette(u8), Rgb(u8,u8,u8) }
 
 | 查询 | 优先级 | 应答 |
 |---|---|---|
-| DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。DECID（`ESC Z`）是它的旧写法，答法一样，和 xterm、libghostty 相同。【事实】这和 Ghostty 的 `Primary` 编码格式相同，Ghostty 默认只报 `62;22` |
+| DA1 `CSI c` | P0 | `CSI ? 62 ; 22 ; 52 c`（VT220、ANSI 颜色、剪贴板）。DECID（`ESC Z`）是它的旧写法，答法一样，和 xterm 相同 |
 | DA2 `CSI > c` | P0 | `CSI > 1 ; <版本号> ; 0 c` |
 | XTVERSION `CSI > q` | P0 | `DCS > \| Sotty <版本> ST` |
-| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确。ECMA-48 里永远不实现的 12 个模式（GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM）和 DECECM（`?117`）报 4（永久重置），和 libghostty 一样。和 libghostty 不同的模式见 `sotty-vt-difftest/tests/decrqm.rs` 的 `KNOWN` |
+| DECRQM `CSI ? n $ p` / `CSI n $ p` | P0 | 查 `ModeSet`：1 设置、2 重置、0 不认识；2026 和 2027 必须正确。ECMA-48 里永远不实现的 12 个模式（GATM、SRTM、VEM、HEM、PUM、FEAM、FETM、MATM、TTM、SATM、TSM、EBM）和 DECECM（`?117`）报 4（永久重置）。和 libghostty 不同的模式见 `sotty-vt-difftest/tests/decrqm.rs` 的 `KNOWN` |
 | kitty `CSI ? u` | P0 | `CSI ? <flags> u` |
 | OSC 7501;? | P0 | 见 §4.3 |
 | OSC 10/11/12 | P0 | `rgb:rrrr/gggg/bbbb`，终止符与查询一致 |
 | DSR、DECXCPR | P0 | |
 | XTWINOPS 14/16/18（像素和格子尺寸） | P1 | 需要 app 提供 cell 的像素尺寸（`resize` 会带上） |
 | XTGETTCAP（`DCS + q`）、DECRQSS（`DCS $ q`：`m`、`r`、` q`、`s`） | P1 | 已实现（`terminal/dcs.rs`、`tcap.rs`）。XTGETTCAP 的名单和理由见 `docs/research/terminfo.md` §2.3，不认识的名字不回。DECRQSS 和 libghostty 逐字一致（`sotty-vt-difftest/tests/dcs.rs`，其中随机 SGR 500 例）；不认识的设置回 `DCS 0 $ r ST`，超过两个字节的不回 |
-| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`，移植自 Ghostty 的 `xt_checksum.zig`，MIT）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`sotty-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。受保护的格子（DECSCA、SPA）加 0x04 |
+| DECRQCRA（矩形校验和）、XTCHECKSUM（`CSI Ps # y`） | P1，测试用 | 已实现（`terminal/checksum.rs`）。**esctest 靠它读回屏幕内容**。默认不应答，`Terminal::set_checksum_reports(true)` 打开：程序能一格一格地算校验和，把屏幕上别的程序的输出读回去。关着时 XTCHECKSUM 也忽略；RIS、DECSTR 把算法恢复成 `Terminal::set_checksum_default` 设的值（相当于 xterm 的 `checksumExtension` 资源，默认 0，即 DEC 的算法；esctest 运行器设成 23）。和 libghostty 逐字一致（`sotty-vt-difftest/tests/checksum.rs`：手写用例、common 的屏幕各试 32 种算法、随机屏幕 2000 例）。受保护的格子（DECSCA、SPA）加 0x04 |
 
 所有应答都放在 `reply/` 模块里，每条都有单元测试（agent-cli-integration §6.11 的要求）。
 
@@ -361,7 +361,7 @@ loop {                                      on frame {
 }
 ```
 
-- sotty-vt 的 `Terminal` 是 `Send`，内部**不带锁**。锁由 sotty-term 提供，建议用 `parking_lot::Mutex` 加 `unlock_fair`，避免读线程刷屏时渲染线程饿死。【事实】alacritty 用 FairMutex 解决的也是这个问题。
+- sotty-vt 的 `Terminal` 是 `Send`，内部**不带锁**。锁由 sotty-term 提供，建议用 `parking_lot::Mutex` 加 `unlock_fair`，避免读线程刷屏时渲染线程饿死。
 - **持锁时间约束**：
   - PTY 侧：每次持锁最多处理 64 KiB（vt-bench 的数据表明在最慢的负载上也只要约 0.4 ms）。主线程卡顿后攒下的积压也按这个上限分几次（sotty-render.md §9.2）。
   - 渲染侧：持锁时**只拷贝脏行**，以及光标、选区、颜色这几个小结构，不做字体或实例构建。目标是 1 行脏 ≤ 10 µs，400×120 整屏脏 ≤ 200 µs（每行约 9.6 KB，整屏约 1.15 MB 的 memcpy），在 M1 实测。
@@ -523,7 +523,7 @@ pub enum TermEvent {
   2. 任意 resize 序列之后，都能通过完整性检查；
   3. 光标对应的逻辑位置保持不变；
   4. 选区 pin 仍然有效，或者明确标记为失效。
-- 回归用例：Ghostty 10-04（e6db5b63，缩窄时宽字符被切开）、10-13（65ff54c6，scrollback 修剪掉光标所在的页）。已写成 difftest 的固定用例，见 §3.6。
+- 回归用例：缩窄时宽字符被切开、scrollback 修剪掉光标所在的页。已写成 difftest 的固定用例，见 §3.6。
 - 性质测试：不加 proptest，由随机差分代替（§3.6）。
 
 ### 6.4 Fuzz
@@ -531,7 +531,7 @@ pub enum TermEvent {
 cargo-fuzz（libFuzzer）的目标：
 
 1. **parser**：任意字节输入，不能 panic，内存有上限（补丁 P-3）。
-2. **terminal**：任意字节和随机穿插的 resize、选区、视口操作。每一步之后跑完整性检查，类似 Ghostty 的 "PageList integrity violation" 断言：
+2. **terminal**：任意字节和随机穿插的 resize、选区、视口操作。每一步之后跑完整性检查：
    - 宽字符后面一定跟着 spacer；
    - row 上的提示位不漏报；
    - 样式引用计数和实际使用一致；
@@ -586,17 +586,17 @@ cargo-fuzz（libFuzzer）的目标：
 | # | 问题 | 当前判断 | 何时决定 |
 |---|---|---|---|
 | 1 | 宽度计算要和 Claude Code（Bun.stringWidth）、Codex（unicode-width 0.2）一致，默认开不开 2027 | 已定，见 §3.7：2027 已实现，默认开。单码点宽度跟 libghostty：RI、U+2E3A/2E3B、U+115F、U+2028/2029 跟 libghostty 不跟 unicode-width；2027 关闭时国旗占 4 列，和 libghostty 一致（§3.7 决定 4）。宿主不能配置 2027（§3.7 决定 2）；c_cjk 开 2027 时低于 alacritty，先接受（§3.7 性能）。Bun.stringWidth 的实测【待验证】，不排期 | 已定 |
-| 2 | DEC 2026 超时取 1000 ms（Ghostty）还是 150 ms（alacritty） | 【事实】已实现，宿主通过 `TermConfig.sync_timeout` 配置；Sotty app 用 150 ms（`sotty-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 | 已完成 |
-| 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（Ghostty 在这一项是输的） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
+| 2 | DEC 2026 超时取 1000 ms 还是 150 ms | 【事实】已实现，宿主通过 `TermConfig.sync_timeout` 配置；Sotty app 用 150 ms（`sotty-appcore/src/setup.rs`）。【未核对】没找到用录制会话确认不闪烁的记录 | 已完成 |
+| 3 | safe 的多块 Page 能否达到内存目标；SGR 密集负载能否 ≥ alacritty（vt-bench 里 libghostty 这一项比 alacritty 慢） | 【推断】可以，§3.2、§3.3 有估算和对策 | M1 实测；不达标就先优化样式路径，再考虑单块页 |
 | 4 | vte fork 的维护：上游有改动时要合并 | 每季度 diff 一次；补丁尽量向上游提 PR | 持续 |
 | 5 | 差分参照本身有 bug（libghostty 近期还在修存储边界问题） | 差异清单允许"我们是对的"，但要有规范或 xterm 行为作依据 | 持续 |
 | 6 | `RenderCell` 的 24 B 布局和 grapheme 编码 | 【事实】接口 crate 已定：`sotty-core` 的 `Cell` 是 16 字节（`grid.rs` 里有编译期断言），多码点 grapheme、下划线颜色、超链接放在行内的 `extras` 表里。§5.2 的草案不再更新 | 已完成 |
 | 7 | `KeyEvent` 的字段（物理键、释放事件、IME） | 【事实】接口 crate 已定：`sotty-core/src/input.rs` 的 `KeyEvent` | 已完成 |
 | 8 | 往 experiments/vt-bench 里加 sotty-vt 引擎 | 【事实】已加：`experiments/vt-bench/Cargo.toml` 依赖 sotty-vt 和 sotty-core | 已完成 |
 | 9 | 大屏幕上 scrollback 只用了大约一半的字节预算 | 【已做】方案 (a)：换页时如果拷的行数不超过原来搬的 1.2 倍，就把最后一页留着，历史行拷进一个大小正好的页；resize 留下的稀疏页原地缩。【事实】400×120、10 MiB 下（单元测试，短行）留下的行从 1682 到 3230，要求是至少 2700。【事实】写入：走新路径的尺寸（400×120、250×111）e_scroll、a_ascii、b_sgr 都变快；其余尺寸相对 fa7d9a43 在 −1.1% 到 +4.2% 之间，变慢的几项【推断】是噪声；b598f298 把原路径也改成整段拷，相对 835455ca 在 −0.6% 到 +13.8% 之间。数字和试过没用的做法见 `sotty-vt-reflow.md` §6.5。【事实】200×50 这类宽而矮的屏幕不走新路径（拷的行数是原来的 5 倍），有效率仍然约 84%，彻底解决靠第 12 项 | 已完成 |
-| 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM、左右边距）里不跟着内容调整 | 【事实】libghostty 在有边距的 index、SU/SD 前后调用 `scrollMarginsBegin` 调整摆放（Terminal.zig kittyScrollMarginsBegin）；sotty 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行。左右边距同样如此：【未核对，读 ghostty 代码】libghostty 的 scrollMarginsBegin（graphics_storage.zig:459 起）会看列，整个落在左右边距之内的摆放在 SU、IND、SD 时跟着内容移动；sotty 不动（ops.rs `shift_cols`） | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
-| 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，sotty 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。【已核对】sotty 的 LF 区域滚动挪视口 pin 时有一处和 libghostty 不同：滚动区的顶行正好是 libghostty 某一页的第一行、视口 pin 在这一行上时，libghostty 不挪 pin，只把列改成 0（Scr:1403，`p.y == 0`）；sotty 不知道 libghostty 的页怎么分，只在整个屏幕的第一行上这样做，别处照样往上挪一行。【推断】要 resize 之后视口停在回看位置、程序又在 DECSTBM 区域里滚动，并且碰上页边界才看得出来。【已做，2026-10-22】按词选的选区原先只在本行内扩展，被 reflow 折到两行时比 libghostty 短；现在和 libghostty 一样沿软换行扩展、选的时候定下两端，difftest `tests/words.rs` 比较扩展以后的两端（有意不同的见差异清单 `word-select-*`）。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
-| 12 | 【长期】scrollback 有效率接近 100%（第 9 项没解决的部分） | 两个方向，都改动大：(e) 像 libghostty 那样让活动区可以跨两页，换页时一行都不用搬，但所有"活动区在最后一页"的假设都要改（`row_index`、`active_base`、`tail_mut` 的调用方）；(f) 历史页按每行的实际长度（`Row.len`）紧凑存，普通输出的行比屏幕窄得多，能多装好几倍，但 scrollback 里的行有时会被原地改写（例如清提示符），复杂度高 | 长期，未排期 |
+| 10 | 【已知问题】kitty 图片在局部滚动区（DECSTBM、左右边距）里不跟着内容调整 | 【事实】在有边距的 index、SU/SD 时，摆放应当跟着内容调整（libghostty 会调整）；sotty 的摆放按行的稳定编号记，局部滚动区原地转动时不动，从第 1 行开始、推进 scrollback 时，锚在滚动区下面的图片会显示到上面一行。【事实】复查员在 1ff0ed5d 上实测：滚动区下面状态栏那一行上的 kitty 摆放，LF 一次以后显示到了上面一行。左右边距同样如此：【未核对】整个落在左右边距之内的摆放在 SU、IND、SD 时应当跟着内容移动（libghostty 会看列）；sotty 不动（ops.rs `shift_cols`） | 和 reflow 的 R-26（kitty placeholder 跟着折行）一起排 |
+| 11 | reflow 的已知差异和没覆盖到的（方案文档 §4.4、§4.5、§5） | 【事实】已知差异：libghostty 修剪掉视口 pin 所在的页时，可能把视口改成 `.top`，sotty 保持 `Pin`。【推断】只在很极端的 resize 序列里才看得出来。【已核对】sotty 的 LF 区域滚动挪视口 pin 时有一处和 libghostty 不同：滚动区的顶行正好是 libghostty 某一页的第一行、视口 pin 在这一行上时，libghostty 不挪 pin，只把列改成 0；sotty 不知道 libghostty 的页怎么分，只在整个屏幕的第一行上这样做，别处照样往上挪一行。【推断】要 resize 之后视口停在回看位置、程序又在 DECSTBM 区域里滚动，并且碰上页边界才看得出来。【已做，2026-10-22】按词选的选区原先只在本行内扩展，被 reflow 折到两行时比 libghostty 短；现在沿软换行扩展、选的时候定下两端，difftest `tests/words.rs` 比较扩展以后的两端（有意不同的见差异清单 `word-select-*`）。【事实】R-26（kitty placeholder 跟着折行）没写，差分框架里没有 kitty 图片的比较 | M3 收尾时一起看 |
+| 12 | 【长期】scrollback 有效率接近 100%（第 9 项没解决的部分） | 两个方向，都改动大：(e) 让活动区可以跨两页，换页时一行都不用搬，但所有"活动区在最后一页"的假设都要改（`row_index`、`active_base`、`tail_mut` 的调用方）；(f) 历史页按每行的实际长度（`Row.len`）紧凑存，普通输出的行比屏幕窄得多，能多装好几倍，但 scrollback 里的行有时会被原地改写（例如清提示符），复杂度高 | 长期，未排期 |
 | 13 | 【已知问题】`measure_text` 碰到 C0 控制字符时不清 `tail` | 【已核对，读 `terminal/measure.rs`】控制字符只并进最后一个簇，`tail` 还是控制字符前那个码点的断字上下文。所以 `"a\n\u{301}"` 里的 U+0301 会越过 `\n` 接到 `a` 的簇上（GB9 不断开，宽度按 `Join::Keep` 不变），三个码点算成一个宽 1 的簇。【推断】只影响预编辑里簇的边界，总宽度不变；预编辑里出现换行加组合字符的情况很少 | 和预编辑的下一次改动一起修 |
 
 ---
@@ -608,7 +608,7 @@ cargo-fuzz（libFuzzer）的目标：
 | crate | `crates/sotty-vt`（解析器、Unicode 表）、`crates/sotty-vt-difftest`（差分框架），都是 `publish = false` |
 | vte fork | 导入一个 commit，P-1/P-2/P-3 各一个 commit，按 MIT 使用，改动处标 `Sotty:`。上游 31 个测试加新增 9 个，全部通过 |
 | 解析器微基准 | 见下表。【事实】实测，但机器 load average 8–17（其他会话在编译），误差约 ±15% |
-| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。单个码点的宽度按 uucode 的公式算，和 libghostty（2027 关）逐码点一致，difftest `tests/widths.rs` 比较 U+00A0 以上的全部码点。grapheme 断字器和 libghostty 一样把 Control、CR、LF 当 Other（uucode 的 grapheme_break_no_control，不用 GB3–GB5）：C0、C1 不进打印路径，剩下的是 U+00AD、U+200B 这类格式字符，组合字符要接在上面。官方 GraphemeBreakTest 853 条里跳过含这三类的 223 条，其余 630 条全过。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
+| Unicode | `tools/gen_unicode.py` 从 UCD 18.0 生成 56 KB 两级表（宽度、GCB、ExtPict、InCB、emoji 变体）。单个码点的宽度按 uucode 的公式算，和 libghostty（2027 关）逐码点一致，difftest `tests/widths.rs` 比较 U+00A0 以上的全部码点。grapheme 断字器把 Control、CR、LF 当 Other（uucode 的 grapheme_break_no_control，不用 GB3–GB5）：C0、C1 不进打印路径，剩下的是 U+00AD、U+200B 这类格式字符，组合字符要接在上面。官方 GraphemeBreakTest 853 条里跳过含这三类的 223 条，其余 630 条全过。【事实】UCD 18 的 GB9c 不再要求 Linker 前面有 Consonant |
 | 差分框架 | alacritty 和 libghostty 两个参照，归一化 dump 逐格比较（文本、宽字符、样式、软换行、光标含 pending wrap、alt screen、scrollback 行数）；支持按块回放 `.sottyrec` |
 | 参照互比 | vt-bench 6 个负载：alacritty 和 libghostty **逐格完全一致**（比 vt-bench 原来只比文本更严格）。手写 19 个用例里 17 个一致，两处分歧和一处合成录制里的 reflow 分歧写进了 `divergences.toml` |
 
@@ -675,7 +675,7 @@ c_cjk 的余量最小：sotty 15 个样本里最低的 217 也高于 alacritty �
 **和设计不一样的地方**：
 - 样式表压缩：原设计是表满就压缩。实测在 b_sgr（每个词一种真彩色）下会反复扫整页，所以改成样式数接近本页写过的格子数时才压缩，否则扩容。这一改，b_sgr 从 199 提到 263 MB/s。
 - 非 ASCII 文本也走批量写入：中日韩、emoji 按行连续写，c_cjk 从 189 提到 230 MB/s。
-- 行数变化时按 libghostty 的规则处理：变少时，先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，只有光标在最后一行才从 scrollback 拉回行。两条规则都是用真实 Codex 录制对出来的，见差异清单。
+- 行数变化时的规则：变少时，先去掉光标下方的空行，再把顶上的行推进 scrollback；变多时，只有光标在最后一行才从 scrollback 拉回行。两条规则都是用真实 Codex 录制对出来的，见差异清单。
 
 **还没做的（按计划在后面的里程碑）**：OSC 7501/133/7/8/52/10/11，kitty 键盘协议和完整的按键/鼠标编码，选区，视口回看的增量快照（M2）；reflow 和 mode 2027（M3）；fuzz（M3）。
 
@@ -701,7 +701,7 @@ M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude C
 | 粘贴 | 12 个样例 × 两种模式，外加 `paste_is_safe` | 全部一致 |
 | 屏幕状态 | 手写 28 个用例、resize 15 个用例、vt-bench 6 个负载、3 段真实录制共 3157 个检查点 | 除了 3 个改列数的 resize 用例（M3 做 reflow），全部一致 |
 
-**kitty flag 4 下松开不报 shifted key**：sotty 只在 `KeyEvent.text` 有值时报 shifted key，松开事件宿主不传文字，所以不报。【事实】winit 0.30.13 在 macOS 上松开事件的 text 是 None（`platform_impl/macos/event.rs:154`）；Ghostty app 的 keyUp 也不传文字（`macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift:1272`）；kitty 规范只要求按着 Shift 时报 shifted key，没有提松开事件。【未核对】kitty 本身松开时报不报。按 Ghostty app 的做法定为不报。base layout key 的规则现在和 libghostty 一致：有文本时，文本只有一个字符、并且不等于 base 时才报；没有文本时，base 不等于键码就报（2026-10-22 起，之前只在有修饰键、没有文本时才报）。
+**kitty flag 4 下松开不报 shifted key**：sotty 只在 `KeyEvent.text` 有值时报 shifted key，松开事件宿主不传文字，所以不报。【事实】winit 0.30.13 在 macOS 上松开事件的 text 是 None（`platform_impl/macos/event.rs:154`）；kitty 规范只要求按着 Shift 时报 shifted key，没有提松开事件。所以定为不报。base layout key 的规则现在和 libghostty 一致：有文本时，文本只有一个字符、并且不等于 base 时才报；没有文本时，base 不等于键码就报（2026-10-22 起，之前只在有修饰键、没有文本时才报）。
 
 **非拉丁布局的 Ctrl 组合**（2026-10-22）：传统模式下，字母键产生的字符不是 ASCII、并且只按着 Ctrl（可以加 Alt）时，按物理键在 US 布局下的字母算控制字节，所以俄语布局的 Ctrl+С 发 ^C，字母键上和 libghostty 一致（非字母键的不同见差异清单 legacy-ctrl-layout-nonletter）。之前发的是 `CSI 1089;5u`，shell 不认。【事实，读 winit 0.30.13 源码，未运行】macOS 上 `key_without_modifiers` 用当前键盘布局、不带修饰键查字符（`platform_impl/macos/event.rs:29`、`:47`），按着 Ctrl 时 `logical_key` 取 `charactersIgnoringModifiers`（`:135`–`:142`），所以俄语布局下两者都是 'с'；sotty-app 的 `base_layout` 由物理键换算（`crates/sotty-app/src/keymap.rs` 的 `us_layout_char`），是 'c'。【待验证，手动】系统设置里加上俄语输入法，切到俄语，在 Sotty 的 bash 里运行 `sleep 100`，按 Ctrl+С，应当马上中断，回到提示符。
 
@@ -711,7 +711,7 @@ M2 的退出条件（§7）：录制会话回放和 libghostty 一致；Claude C
 - 两个阻塞问题（grapheme cluster 长度、样式 id 用尽）另开分支修，已经合入 main。修样式 id 时还发现了一个持锁 DoS（页满后每个新样式都扫整页），一并修了。
 - 3–13 号问题全部修完，每条都和 libghostty 比对过。和参照不一致、有意保留的，写进了差异清单：c1-controls、rep-cap。
 - 渲染端模型测试（来自审查方的 probe）收进了 sotty-vt，默认的 `cargo test` 就跑 200 组种子，release 下跑 5000 组也通过。
-- 另修了 sotty-render 审查发现的一个问题：同步更新期间的整份快照也要挡住；resize 时结束同步，和 libghostty 一样。
+- 另修了 sotty-render 审查发现的一个问题：同步更新期间的整份快照也要挡住；resize 时结束同步。
 
 **复测**（负载约 4.3，比之前低）：400×120 整屏重写 p50 111 µs、p99 125 µs；复用快照整屏都脏 p50 94 µs。三次结果一致，比审查方测到的约 200 µs 低一半。
 
@@ -735,8 +735,8 @@ sotty-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两�
 
 **颜色查询和配色方案**（OSC 4/10/11/12/104/110/111/112、DSR 996、mode 2031）【事实】：和 libghostty 逐字节比较应答，用例在 `sotty-vt-difftest/tests/colors.rs`，包括颜色应答和 DA1 的先后顺序。
 - 查询的应答格式是 `rgb:rrrr/gggg/bbbb`，终止符和请求一样（BEL 或 ST）。一条 OSC 4 里有几项查询就回几条。
-- 字段规则跟 libghostty：空字段跳过；序号或颜色解析失败时，这条序列后面的部分都不处理；序号 256–260（xterm 的特殊颜色）跳过；OSC 104 一个有效序号都没有时全部恢复；OSC 110/111/112 带参数时忽略。
-- `#RGB` 一类写法按位数等比放大（`#fff` 是白色），跟 libghostty，不跟 X11 取高位。X11 颜色名和 `rgbi:` 不支持（divergences.toml 的 color-spec-formats）。
+- 字段规则：空字段跳过；序号或颜色解析失败时，这条序列后面的部分都不处理；序号 256–260（xterm 的特殊颜色）跳过；OSC 104 一个有效序号都没有时全部恢复；OSC 110/111/112 带参数时忽略。
+- `#RGB` 一类写法按位数等比放大（`#fff` 是白色），不按 X11 取高位。X11 颜色名和 `rgbi:` 不支持（divergences.toml 的 color-spec-formats）。
 - DECSTR 恢复 256 色调色板，RIS 恢复全部颜色（divergences.toml 的 ris-dynamic-colors）。
 - `CSI ? 996 n` 总是应答，报 `Palette.appearance`，也就是当前生效主题的明暗，不看系统外观和程序用 OSC 11 改的背景（dsr-996-appearance）。
 - `set_palette` 清掉程序用 OSC 设的颜色。开着 2031 时，生效的颜色或明暗有变化就写一条 `CSI ? 997 ; 1|2 n`，明暗没变也写，一模一样的调色板不写（theme-switch-2031）。这条应答在 app 线程上产生，app 要发 `PtyMsg::FlushReplies`。这部分 libghostty 没有可比的行为，只有单元测试 `color_scheme_reports`；DECRQM 2031 和 996 的格式、顺序和 libghostty 比较。
@@ -754,9 +754,9 @@ sotty-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两�
 - 一条 APC 发完的长 payload 也一样：控制数据收全以后，每攒够 64 KiB 就交给图片仓库（`dispatch.rs` 的 `Apc`），不再把整条攒起来。
 - 结果和错误跟原来一次解完相同。`incremental_image_decoding_matches_one_shot` 拿原来的做法当参照，随机生成格式、尺寸、zlib（正常、截断、改坏、超过声明的大小）、带空白和 `=` 的 base64，一条 APC 或随机分块，再随机切开喂，比应答和存下的数据。其中 400 例把总上限调到几 KB 到 150 KB，走到 APC 上限和 EFBIG。
 - 一条 APC 超过 `max_apc_bytes` 时照旧整条静默丢掉。分块传输的中间一块超长时，前面收到的那部分已经解进去了、退不回来，所以整个传输作废（原来是这一块丢掉、传输还在），测试见 `oversized_streamed_apc_is_dropped`。
-- 和 libghostty 对照（2026-10-22，源码 @765ea37a，`sotty-vt-difftest/tests/apc_limit.rs`）：
-  - 【事实】libghostty 也是整条静默丢掉，不回错误，`q=` 不影响。超过上限时，`apc.zig` 的 `feed` 把状态改成 `.ignore`，`end` 返回 null，命令不执行。两边都超的时候，应答和仓库都一致。
-  - 【事实】上限的算法不同。libghostty 每条 APC 的上限是固定的 65 MiB（`Protocol.defaultMaxBytes(.kitty)`），只数 `;` 之后的正文，等于上限的照收。嵌入方能改这个值，但 C API 没有这个选项。sotty 按图片总上限换算，默认约 427 MiB。所以 65 MiB 到 427 MiB 之间的单条 APC，libghostty 丢掉，sotty 照常处理（差异清单 apc-limit-size）。
+- 和 libghostty 对照（2026-10-22，`sotty-vt-difftest/tests/apc_limit.rs`）：
+  - 【事实】libghostty 也是整条静默丢掉，不回错误，`q=` 不影响，命令不执行。两边都超的时候，应答和仓库都一致。
+  - 【事实】上限的算法不同。libghostty 每条 APC 的上限是固定的 65 MiB，只数 `;` 之后的正文，等于上限的照收。嵌入方能改这个值，但 C API 没有这个选项。sotty 按图片总上限换算，默认约 427 MiB。所以 65 MiB 到 427 MiB 之间的单条 APC，libghostty 丢掉，sotty 照常处理（差异清单 apc-limit-size）。
   - 【事实】分块传输中间一块超长时，libghostty 只丢这一块，传输接着收。剩下的数据刚好够的话，它存下一张缺了一块的图、回 OK；不够或多了，回 `EINVAL: invalid data`。sotty 整个传输作废，后面的块当成新的传输，回 `EINVAL: dimensions required`（差异清单 apc-oversized-chunk）。
   - 【推断】这两处都不影响常见程序。kitty 的 icat 和各种图片库都按 4096 字节分块发，碰不到任何一边的上限。
 - 解出来的数据占着内存，总上限按它算（A3 复查）：进行中的传输占的（`Payload::held`，解出来的字节）合起来不超过 `max_total_bytes`，正在收的新传输也算在内，峰值是一倍上限，加上最多一个 64 KiB 的解压缓冲。原先只算 base64 文本，`o=z` 时几 KB 的压缩数据就能让每个没收完的传输各占一份上限（ac7 实测 RSS 从 66 MiB 涨到 386 MiB）。
@@ -780,9 +780,9 @@ sotty-vt 比 libghostty 多约 20%，在 25 MiB 以内。差距主要来自两�
 
 ## 附：DECSLRM 结果（2026-10-22，分支 `dev/sotty-vt-decslrm`）
 
-**功能**【事实】：DECLRMM（?69）和 DECSLRM（`CSI Pl ; Pr s`）照 libghostty 实现。受边距影响的有：打印和自动折行（折到左边距；在右边距上折行的行不标软换行）、CR、IND、RI、NEL、LF、HT、CBT、CUF、CUB 和 BS（照 xterm 停在左边距，libghostty 不停，差异清单 cub-left-margin；后来补的）、CUP、HPA、HPR、VPA、VPR、DECOM、CPR、IL、DL、ICH、DCH、SU、SD、DECRQSS `s`。DECSTR、RIS、DECALN、`?69l` 和 resize 把边距复位成整行。边距不是整行时，滚动只搬边距之间的格子（`Page::move_cells`，grapheme 和超链接跟着格子走），不进 scrollback；快照不整份重建、不报 scroll（`damage.full` 为 false，`scroll_up` 为 0），只把滚动区里的行标脏（单元测试 `margin_scroll_marks_region_rows`）。
+**功能**【事实】：DECLRMM（?69）和 DECSLRM（`CSI Pl ; Pr s`）已实现。受边距影响的有：打印和自动折行（折到左边距；在右边距上折行的行不标软换行）、CR、IND、RI、NEL、LF、HT、CBT、CUF、CUB 和 BS（照 xterm 停在左边距，libghostty 不停，差异清单 cub-left-margin；后来补的）、CUP、HPA、HPR、VPA、VPR、DECOM、CPR、IL、DL、ICH、DCH、SU、SD、DECRQSS `s`。DECSTR、RIS、DECALN、`?69l` 和 resize 把边距复位成整行。边距不是整行时，滚动只搬边距之间的格子（`Page::move_cells`，grapheme 和超链接跟着格子走），不进 scrollback；快照不整份重建、不报 scroll（`damage.full` 为 false，`scroll_up` 为 0），只把滚动区里的行标脏（单元测试 `margin_scroll_marks_region_rows`）。
 
-**宣告**：DECRQM ?69 照开关报 1 或 2（和 libghostty 一样），XTGETTCAP 答 Enmg、Dsmg、Clmg、Cmg。【已核对，读源码】neovim 启动时发 DECRQM ?69，应答是 1 或 2 时，竖直分屏里的滚动改用 DECSTBM 加 DECSLRM（TERM 为 xterm 族时用内置的 smglr）；vim 不查 ?69，竖直滚动区 t_CV 默认不设，不受影响。
+**宣告**：DECRQM ?69 照开关报 1 或 2，XTGETTCAP 答 Enmg、Dsmg、Clmg、Cmg。【已核对，读源码】neovim 启动时发 DECRQM ?69，应答是 1 或 2 时，竖直分屏里的滚动改用 DECSTBM 加 DECSLRM（TERM 为 xterm 族时用内置的 smglr）；vim 不查 ?69，竖直滚动区 t_CV 默认不设，不受影响。
 
 **和 libghostty 比对**【事实，`sotty-vt-difftest/tests/margins.rs`，12×6 的屏幕】：
 - 约 80 个手写用例，每个在 2027 开、关下各跑一遍，sotty 整块喂一遍、按 3 字节分块再喂一遍。比的是屏幕、光标、scrollback、每一格的超链接和应答，全部一致。

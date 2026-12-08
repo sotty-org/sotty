@@ -1,6 +1,6 @@
 //! 改列数时的 reflow：按新列数把所有行重新折行（方案见 `docs/design/sotty-vt-reflow.md` §3）。
 //!
-//! 规则跟 libghostty 的 `PageList.resizeCols` 和 `ReflowCursor` 一致（读源码借鉴规则，代码是自己写的）：
+//! 规则：
 //! - 从最老的一行往后流式写。软换行的行接着写在上一行后面（接回），写满一行就折行；
 //! - 硬换行的行裁掉行尾的空格子；空行先欠着，后面有内容才补写，所以末尾的空行不写；
 //! - 跟踪点（光标、保存的光标、图片锚点）在写到那一格时换算成新位置。光标所在的行要写到光标那一格，
@@ -63,7 +63,7 @@ impl Writer {
         (page, i)
     }
 
-    /// 目标行的提示符标记照源行设（libghostty 的 `copyRowMetadata`：每个源行开头、每次折行都设）。
+    /// 目标行的提示符标记照源行设（每个源行开头、每次折行都设）。
     fn copy_prompt(&mut self, src: RowFlags) {
         let (page, i) = self.last_row();
         let flags = &mut page.rows[i].flags;
@@ -255,7 +255,7 @@ impl PageList {
     /// （见 [`Tracked`]）。`remaining` 是 resize 前光标下方的行数，用来补行。
     ///
     /// `pin` 是 `others` 里视口 pin 的下标。返回它在 reflow 写完、按光标补行之前是不是落在了活动区：
-    /// libghostty 在这时就切回底部（PL:1523-1532），之后补的行把它推回 scrollback 也不再 pin 回去。
+    /// 这时落进去就切回底部，之后补的行把它推回 scrollback 也不再 pin 回去。
     pub(super) fn reflow_cols(
         &mut self,
         cols: u16,
@@ -352,7 +352,7 @@ impl PageList {
         }
         let mut out = w.out;
 
-        // 行数不够屏幕时在底部补空行（libghostty 的 `grow()`）。
+        // 行数不够屏幕时在底部补空行。
         let mut blank = rows.saturating_sub(out.total_rows);
         let pin_active = pin.is_some_and(|i| {
             pts[1 + i].t.row >= out.pruned + (out.total_rows + blank - rows) as u64
@@ -361,10 +361,10 @@ impl PageList {
         // 往下推了），免得把 scrollback 拉下来（`clear` 之后缩列是典型场景）。
         //
         // 续行只数原来那一屏的：末尾的空行还没补，活动区这时往上盖住了 scrollback 末尾的行，它们的续行
-        // 不是光标前面多出来的。libghostty 从活动区顶行数起，于是少补了行、把历史拉进了屏幕（差异清单
+        // 不是光标前面多出来的。差分测试的对照从活动区顶行数起，于是少补了行、把历史拉进了屏幕（差异清单
         // reflow-keeps-history-out）。
         //
-        // 光标不在最后一行时，活动区顶行也不高于原来那一屏的第一行：变宽时上面的内容变短，libghostty
+        // 光标不在最后一行时，活动区顶行也不高于原来那一屏的第一行：变宽时上面的内容变短，差分测试的对照
         // 让光标留在原来的行号，空出来的行从 scrollback 补；sotty 让光标跟着内容上移，在底部补空行。
         // 顶行比它高时光标离它不到一屏，挪过去光标还在活动区里。
         if pts[0].moved {
@@ -511,7 +511,7 @@ impl PageList {
     }
 
     /// 稳定编号从 `top`（活动区顶行）到 `row` 的行（含两端）里有几个续行。`row` 在 `top` 之上时是 0。
-    /// libghostty 用它算光标前面续行数的变化。
+    /// 差分测试的对照按这个范围算光标前面续行数的变化。
     fn continuations(&self, top: u64, row: u64) -> usize {
         if row < top {
             return 0;

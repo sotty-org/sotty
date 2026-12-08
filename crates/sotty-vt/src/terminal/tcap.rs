@@ -1,14 +1,13 @@
 //! XTGETTCAP 的能力表。只答有程序会查的名字和 sotty-vt 真正支持的扩展能力（`docs/research/terminfo.md`
-//! §2.3）。xterm-256color 里有的能力，值和它一致；它没有的按 sotty-vt 的实际行为写。不认识的名字不答，
-//! 和 libghostty 一样。
+//! §2.3）。xterm-256color 里有的能力，值和它一致；它没有的按 sotty-vt 的实际行为写。不认识的名字不答。
 //!
 //! 故意不答的：`Ss`/`Se`（xterm-256color 的 `Se` 是 `CSI 2 SP q`，sotty-vt 的 `CSI 0 SP q` 是回到默认
 //! 形状）；`kbs`（xterm-256color 写 `^H`，sotty-vt 实际发 0x7f）。
 
 use std::fmt::Write;
 
-/// 能力名和值。值为 None 的是布尔能力。带参数的字符串照 terminfo 源码的写法原样回（和 kitty、libghostty
-/// 一样）；这里的字符串都带参数。
+/// 能力名和值。值为 None 的是布尔能力。带参数的字符串照 terminfo 源码的写法原样回；
+/// 这里的字符串都带参数。
 pub(super) const CAPS: &[(&str, Option<&str>)] = &[
     // 和 sotty-appcore 给子进程设的 TERM 一致（pane.rs 的 `child_env`）。
     ("TN", Some("xterm-256color")),
@@ -27,7 +26,7 @@ pub(super) const CAPS: &[(&str, Option<&str>)] = &[
     ("Sync", Some("\\E[?2026%?%p1%{1}%-%tl%eh%;")),
     ("indn", Some("\\E[%p1%dS")),
     ("hpa", Some("\\E[%i%p1%dG")),
-    // 左右边距（DECLRMM、DECSLRM），照 xterm ctlseqs 写，和 Ghostty 的条目一样。neovim 不查这几个，
+    // 左右边距（DECLRMM、DECSLRM），照 xterm ctlseqs 写。neovim 不查这几个，
     // 它看 DECRQM ?69。
     ("Enmg", Some("\\E[?69h")),
     ("Dsmg", Some("\\E[?69l")),
@@ -40,8 +39,8 @@ const _: () = assert!(CAPS.len() <= 32);
 
 /// 十六进制大写的能力名 `key` 的应答（`DCS 1 + r 名字 = 值 ST`，名字和值都是十六进制），不认识的、
 /// 不是合法十六进制的返回 None。`answered` 记着同一条请求里答过哪些（按 `CAPS` 的下标），答过的
-/// 不再答：一条请求的应答最多是整张表各一条（约 1.3 KB），不会被重复的名字放大（libghostty 每个
-/// 都答，差异清单 xtgettcap-duplicate-names）。
+/// 不再答：一条请求的应答最多是整张表各一条（约 1.3 KB），不会被重复的名字放大（差分测试的对照
+/// 每个都答，差异清单 xtgettcap-duplicate-names）。
 pub(super) fn reply(key: &[u8], answered: &mut u32) -> Option<String> {
     let name = unhex(key)?;
     let i = CAPS.iter().position(|(n, _)| n.as_bytes() == name)?;

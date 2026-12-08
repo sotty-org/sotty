@@ -32,7 +32,7 @@ pub(crate) struct ConstraintMetrics {
     pub face_y: f64,
 }
 
-// 按 Ghostty 完整移植了规则集，目前只有 NERD_ICON 和测试用到其中一部分
+// 完整移植了上游的规则集，目前只有 NERD_ICON 和测试用到其中一部分
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Size {

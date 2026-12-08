@@ -6,7 +6,7 @@ use sotty_core::TextCluster;
 use super::ops::char_width;
 use crate::unicode::{self, BreakState, Props};
 
-/// mode 2027：码点接上一个 cluster 以后，cluster 的宽度怎么变（libghostty 的 graphemeWidthEffect）。
+/// mode 2027：码点接上一个 cluster 以后，cluster 的宽度怎么变。
 pub(super) enum Join {
     /// VS15/VS16 跟在没有 emoji 变体序列的码点后面：丢掉，断字上下文也不变。
     Ignore,
