@@ -576,7 +576,7 @@ fn send_chat(
     }
 }
 
-fn wire_entry(entry: sotty_agents::transcript::Entry) -> wire::ChatEntry {
+pub(crate) fn wire_entry(entry: sotty_agents::transcript::Entry) -> wire::ChatEntry {
     use sotty_agents::transcript::{Entry, FileDiff, Input};
     let diff = |files: Vec<FileDiff>| -> Vec<wire::FileDiff> {
         files

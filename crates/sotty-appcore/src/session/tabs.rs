@@ -176,6 +176,13 @@ impl Session {
                 ws.tabs.insert(usize::MAX, id);
                 None
             }
+            TabPlace::Behind(after) => {
+                ws.tabs.open_after(after, id);
+                if let Some(previous) = previous {
+                    ws.tabs.select(previous);
+                }
+                Some(after)
+            }
         };
         let count = ws.tabs.len();
         let cwd = cwd.or_else(|| {
@@ -940,6 +947,8 @@ pub(super) enum TabPlace {
     After(Option<TabId>),
     /// 放在最后（手机的 `new_tab`）。
     End,
+    /// 插在这个 tab 右边，不切过去（`sotty run`）。
+    Behind(TabId),
 }
 
 /// 把新 tab `id` 放进 `tabs`，返回取工作目录的来源 tab。`after` 是 tab 右键菜单里被点的 tab

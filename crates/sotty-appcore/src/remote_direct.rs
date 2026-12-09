@@ -96,17 +96,34 @@ pub(crate) struct Direct {
     pub fonts: crate::remote_fonts::Fonts,
     /// 每个终端的副本日志占用（[`crate::remote_publish::MirrorUse`]），按终端 id。
     pub mirrors: HashMap<u64, std::sync::Weak<crate::remote_publish::MirrorUse>>,
-    /// `say` 粘贴完还没按的回车：什么时候按、按给哪个终端、按完回谁（连接, 请求 id）。放在这里而不是
-    /// 连接上：手机这时断了，回车也照样按，消息不会留在输入框里。
-    pub says: Vec<(Instant, u64, u64, u64)>,
-    /// 手机发给 Codex 终端、还没在 Codex 的记录里找到的消息：终端、内容、发出的时间。
+    /// 手机的 `say` 和 `sotty send` 粘贴完还没按的回车。放在这里而不是连接上：发的一方这时断了，
+    /// 回车也照样按，消息不会留在输入框里。
+    pub says: Vec<Say>,
+    /// 发给 Codex 终端、还没在 Codex 的记录里找到的消息：终端、内容、发出的时间。
     pub codex_said: Vec<(u64, String, std::time::SystemTime)>,
+    /// 下一次去 Codex 的记录里找 `codex_said` 的时间（没有手机连着时也找：`sotty chat` 要用）。
+    pub codex_at: Option<Instant>,
     /// 按手机发的消息对上的 Codex 会话，按终端。新版 Codex 的记录由共享的后台进程打开，
     /// 从进程上认不出哪个终端是哪个会话。
     pub codex_sessions: HashMap<u64, String>,
     /// 列表上每个 agent 终端最后一条消息，按终端；只在有手机连着时跟着会话记录读。
     pub previews: HashMap<u64, Preview>,
 }
+/// 一条粘贴完、等着按回车的消息。
+pub(crate) struct Say {
+    pub at: Instant,
+    pub terminal: u64,
+    pub reply: SayReply,
+}
+
+/// 回车按下以后回谁。
+pub(crate) enum SayReply {
+    /// 手机：连接和请求 id。
+    Phone { peer: u64, id: u64 },
+    /// `sotty send`：IPC 线程在等。
+    Ipc(mpsc::Sender<Result<serde_json::Value, String>>),
+}
+
 /// 跟着一个终端的会话记录读到哪了，和要显示的最后一条。
 pub(crate) struct Preview {
     pub session: String,

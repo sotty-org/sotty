@@ -360,6 +360,9 @@ impl Session {
             if let Some(w) = self.windows.get_mut(win) {
                 w.blink.activity(Instant::now());
             }
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.typed_at = Some(Instant::now());
+            }
             self.redraw(win);
             self.follow_scroll(win);
         }
@@ -381,6 +384,9 @@ impl Session {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             if pane.commit_text(text) {
                 pane.clear_selection();
+            }
+            if let Some(pane) = self.active_pane_id(win).and_then(|id| self.panes.get_mut(id)) {
+                pane.typed_at = Some(Instant::now());
             }
             if let Some(w) = self.windows.get_mut(win) {
                 w.blink.activity(Instant::now());

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use log::debug;
+use serde_json::Value;
 use sotty_ipc::{AgentEvent, AgentReport, Auth, Request, Server, ServerHandle, SessionInfo};
 
 use sotty_agents::{AgentState, BlockedReason};
@@ -48,6 +49,10 @@ pub trait IpcSink: Send + Sync + 'static {
     /// 主线程汇总的会话列表；主线程没及时回复时返回 None。`reveal` 为 false（调用方没带有效
     /// token）时不用算标题和工作目录，算了也会被清掉。
     fn session_list(&self, reveal: bool) -> Option<Vec<SessionInfo>>;
+    /// `caller`（校验过 token 的 pane）对别的 pane 做一件事；结果或者给人看的错误原因。
+    fn pane(&self, _caller: String, _command: sotty_ipc::PaneCommand) -> Result<Value, String> {
+        Err("Not supported.".into())
+    }
 }
 
 /// 在默认运行目录下启动这个实例的 socket。
@@ -78,6 +83,11 @@ fn serve(server: Server, tokens: Tokens, sink: impl IpcSink) -> io::Result<Serve
         } else {
             serde_json::json!({"error":"Authentication required."})
         })),
+        Request::Pane { auth, command } => Some(if tokens.authorized(&auth) {
+            sink.pane(auth.pane_id, command)
+        } else {
+            Err("This command only works inside Sotty.".into())
+        }),
         Request::AgentEvent(event) => {
             if tokens.authorized(&event.auth) {
                 sink.agent_event(event);

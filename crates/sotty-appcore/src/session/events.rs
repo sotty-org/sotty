@@ -66,6 +66,7 @@ impl Session {
                         pane.last_probe = None;
                         retitled = pane.program_ended();
                         pane.type_resume_line();
+                        pane.type_startup_line();
                     }
                     self.pane_agent_changed(id);
                     if retitled {
@@ -235,6 +236,7 @@ impl Session {
             MainMsg::SessionList(reply, reveal) => {
                 let _ = reply.send(self.session_list(reveal));
             }
+            MainMsg::Pane(request) => self.pane_request(request),
             MainMsg::ConfigChanged => self.reload_debounce.poke(Instant::now()),
             MainMsg::SettingsFailed(reason) => self.settings_failed(&reason),
             MainMsg::Thumbnail { job, thumb } => self.thumbnail_arrived(job, thumb),

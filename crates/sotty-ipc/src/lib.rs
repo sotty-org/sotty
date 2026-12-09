@@ -16,10 +16,10 @@ mod server;
 pub use client::{NOTIFY_DEADLINE, notify, request};
 pub use path::{instance_socket, latest_link, runtime_dir};
 pub use protocol::{
-    AgentEvent, AgentReport, Auth, Incoming, MAX_PAYLOAD_BYTES, MAX_QUOTED, METHOD_AGENT_EVENT,
-    METHOD_AGENT_REPORT, METHOD_REMOTE_SHARE, METHOD_SESSION_LIST, PROTOCOL_VERSION, RemoteShare,
-    Request, SessionAgent, SessionInfo, decode, encode_notification, encode_request,
-    encode_response, quoted, trim_payload,
+    AgentEvent, AgentReport, Auth, Incoming, MAX_PAYLOAD_BYTES, MAX_QUOTED, MAX_SEND_BYTES,
+    METHOD_AGENT_EVENT, METHOD_AGENT_REPORT, METHOD_PANE, METHOD_REMOTE_SHARE, METHOD_SESSION_LIST,
+    PROTOCOL_VERSION, PaneCommand, RemoteShare, Request, SessionAgent, SessionInfo, SessionPrompt,
+    decode, encode_notification, encode_request, encode_response, quoted, trim_payload,
 };
 pub use server::{CONNECTION_DEADLINE, MAX_CONNECTIONS, Server, ServerHandle};
 

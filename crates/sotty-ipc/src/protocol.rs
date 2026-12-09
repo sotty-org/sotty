@@ -9,6 +9,11 @@ pub const METHOD_AGENT_EVENT: &str = "agent.event";
 pub const METHOD_AGENT_REPORT: &str = "agent.report";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 pub const METHOD_REMOTE_SHARE: &str = "remote.share";
+/// 一个 pane 里的程序操作另一个 pane（`sotty send`、`sotty screen` 等，[`PaneCommand`]）。
+pub const METHOD_PANE: &str = "pane";
+
+/// `pane` 一次请求的上限：和手机发消息的上限一样，粘贴后等回车的时间远小于连接时限。
+pub const MAX_SEND_BYTES: usize = 16 * 1024;
 
 /// 每条上报都带上，app 用 token 确认消息确实来自这个 pane 里的进程。
 ///
@@ -185,6 +190,107 @@ pub struct SessionAgent {
     /// 状态取自哪一路：`hook` / `osc` / `process`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// 这个状态开始了多久（毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<u64>,
+    /// 这个状态是在最近一次 `sotty send`（或手机发消息）按下回车以后开始的：`sotty wait` 据此
+    /// 不把上一轮的 done 当成这一轮的。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_send: bool,
+    /// 最近一次发消息按下回车是多久以前（毫秒）；没发过时没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_ms: Option<u64>,
+    /// blocked 时画面上的菜单（问题和选项），给调用方转告人。只给带了有效 token 的调用方。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<SessionPrompt>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPrompt {
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+// 菜单文字来自终端里的程序：只给字节数。
+impl std::fmt::Debug for SessionPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionPrompt")
+            .field("question_bytes", &self.question.len())
+            .field("options", &self.options.len())
+            .finish()
+    }
+}
+
+/// `pane` 请求要做的事。`target` 是对方 pane 的编号（`session.list` 的 `pane_id`）；`run` 不需要，
+/// 新 tab 开在调用方旁边。
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PaneCommand {
+    /// 像手机发消息一样：粘贴，等 agent 收下，再按回车。回车按下以后才回复。
+    Send { target: String, text: String },
+    /// 屏幕上现在的文字。
+    Screen { target: String },
+    /// agent 自己的会话记录里最后 `last` 条。
+    Chat { target: String, last: usize },
+    /// 按一下 Escape（打断 agent 这一轮）。
+    Interrupt { target: String },
+    /// 在调用方的 tab 右边开一个新 tab（不切过去），shell 准备好以后敲 `line`。回新 pane 的编号。
+    Run {
+        line: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+}
+
+// 文字、命令行可能带任何东西：只给字节数。
+impl std::fmt::Debug for PaneCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Send { target, text } => f
+                .debug_struct("Send")
+                .field("target", &format_args!("{}", quoted(target)))
+                .field("text_bytes", &text.len())
+                .finish(),
+            Self::Screen { target } | Self::Chat { target, .. } | Self::Interrupt { target } => f
+                .debug_struct(self.name())
+                .field("target", &format_args!("{}", quoted(target)))
+                .finish(),
+            Self::Run { line, cwd } => f
+                .debug_struct("Run")
+                .field("line_bytes", &line.len())
+                .field("cwd_bytes", &cwd.as_ref().map(String::len))
+                .finish(),
+        }
+    }
+}
+
+impl PaneCommand {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Send { .. } => "send",
+            Self::Screen { .. } => "screen",
+            Self::Chat { .. } => "chat",
+            Self::Interrupt { .. } => "interrupt",
+            Self::Run { .. } => "run",
+        }
+    }
+
+    /// 要操作的 pane；`run` 没有。
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Send { target, .. }
+            | Self::Screen { target }
+            | Self::Chat { target, .. }
+            | Self::Interrupt { target } => Some(target),
+            Self::Run { .. } => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PaneParams {
+    auth: Auth,
+    command: PaneCommand,
 }
 
 // 对端发来的名字截到 [`MAX_QUOTED`] 字节；payload、说明、标题、目录可能带命令行、路径：只给
@@ -289,6 +395,11 @@ pub enum Request {
     SessionList {
         auth: Option<Auth>,
     },
+    /// 操作别的 pane（[`PaneCommand`]），必须带有效的 pane token。
+    Pane {
+        auth: Auth,
+        command: PaneCommand,
+    },
 }
 
 /// 收到的一条消息。`id` 为 `None` 时是 notification，不回复。
@@ -330,6 +441,13 @@ pub fn decode(line: &[u8]) -> Result<Incoming, String> {
         METHOD_SESSION_LIST => Request::SessionList {
             auth: serde_json::from_value::<Auth>(env.params.clone()).ok(),
         },
+        METHOD_PANE => {
+            let p: PaneParams = params(env.params)?;
+            Request::Pane {
+                auth: p.auth,
+                command: p.command,
+            }
+        }
         method => {
             if version != Some(u64::from(PROTOCOL_VERSION)) {
                 return Err(format!(

@@ -4,6 +4,8 @@
 //! socket 连不上，都不能影响 agent 本身。设 `SOTTY_DEBUG=1` 时把原因打到 stderr，方便排查。
 //! 面向人的命令（`sotty session list`）照常报错。
 
+mod panes;
+
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,15 @@ const USAGE: &str = "\
 Usage:
   sotty agent event --agent <name> --event <hook event>   Forward a hook's stdin JSON to Sotty
   sotty agent report --state <state> [--kind <kind>] [--session-id <id>] [--msg <text>]
-  sotty session list [--json]                              List Sotty's panes
+  sotty session list [--agents] [--json]                   List Sotty's panes
+  sotty send <pane> <text>|-                               Send a message to the agent in a pane
+  sotty screen <pane>                                      Print the text on a pane's screen
+  sotty chat <pane> [--last N] [--json]                    Print the end of a pane agent's conversation
+  sotty wait <pane> --until done|blocked|idle [--timeout SECONDS]
+                                                           Wait for a pane's agent (exit 2: stopped on
+                                                           another state, 124: timed out)
+  sotty interrupt <pane>                                   Press Escape in a pane's agent
+  sotty run [--cwd DIR] -- <command>...                    Run a command in a new tab next to this one
   sotty import otty [<path>] [--write]                     Convert Otty's settings to Sotty's
   sotty import ghostty [<path>] [--write]                  Convert Ghostty's settings to Sotty's
   sotty import itermcolors <path> [--write]                Convert an iTerm2 color preset to a Sotty theme
@@ -47,6 +57,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [command @ ("send" | "screen" | "chat" | "wait" | "interrupt" | "run"), rest @ ..] => {
+            panes::main(command, rest)
+        }
         ["remote", rest @ ..] => match remote_share(rest) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -241,12 +254,20 @@ fn session_list(rest: &[&str]) -> Result<(), String> {
     .map_err(|e| format!("could not reach Sotty at {}: {e}", socket.display()))?;
     let mut out = io::stdout().lock();
     if rest.contains(&"--json") {
+        let list: Vec<&Value> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| !rest.contains(&"--agents") || p["agent"]["kind"].is_string())
+            .collect();
         serde_json::to_writer_pretty(&mut out, &list).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
         return Ok(());
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    for pane in list.as_array().into_iter().flatten() {
+    let agents_only = rest.contains(&"--agents");
+    let panes = list.as_array().into_iter().flatten();
+    for pane in panes.filter(|p| !agents_only || p["agent"]["kind"].is_string()) {
         writeln!(out, "{}", session_row(pane, home.as_deref())).map_err(|e| e.to_string())?;
     }
     Ok(())

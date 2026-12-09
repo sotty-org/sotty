@@ -147,6 +147,11 @@ impl Session {
         for id in probes {
             self.maybe_probe(id);
         }
+        for pane in self.panes.values_mut() {
+            if pane.startup_line.as_ref().is_some_and(|&(_, at)| at <= now) {
+                pane.type_startup_line();
+            }
+        }
         let retitled: Vec<PaneId> = self
             .panes
             .iter_mut()
@@ -197,6 +202,7 @@ impl Session {
 
     /// `tab_index` 是 tab 在它的窗口里排第几。
     pub(super) fn session_list(&self, reveal: bool) -> Vec<sotty_ipc::SessionInfo> {
+        let now = Instant::now();
         self.windows
             .iter()
             .flat_map(|w| {
@@ -212,7 +218,11 @@ impl Session {
                         .filter_map(move |id| {
                             let pane = self.panes.get(id)?;
                             let active = active == Some(tab) && focused == Some(id);
-                            Some(pane.session_info(tab_index, active, reveal))
+                            let mut info = pane.session_info(tab_index, active, reveal);
+                            if let Some(agent) = &mut info.agent {
+                                self.describe_agent(id, agent, reveal, now);
+                            }
+                            Some(info)
                         })
                 })
             })
