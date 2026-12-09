@@ -1200,21 +1200,21 @@ dependencies = [
 
 [[package]]
 name = "sotty-alloc"
-version = "0.1.0"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "sotty-core"
-version = "0.1.0"
+version = "0.2.3"
 dependencies = [
  "bitflags",
 ]
 
 [[package]]
 name = "sotty-rec"
-version = "0.1.0"
+version = "0.2.3"
 dependencies = [
  "base64",
  "libc",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-remote"
-version = "0.1.0"
+version = "0.2.3"
 dependencies = [
  "base64",
  "log",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-vt"
-version = "0.1.0"
+version = "0.2.3"
 dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
