@@ -420,11 +420,12 @@ impl Session {
 
     /// 粘到 `id` 这个 pane：确认过的粘贴回到发起时的 pane，确认期间焦点换到别的 pane 也一样。
     pub(super) fn send_paste(&mut self, id: PaneId, text: &str) {
-        if let Some(pane) = self.panes.get(id)
+        if let Some(pane) = self.panes.get_mut(id)
             && pane.exited.is_none()
         {
             pane.core().lock().scroll_viewport(ViewportScroll::Bottom);
             pane.paste(text);
+            pane.typed_at = Some(Instant::now());
             let Some(win) = self
                 .panes
                 .tab_of(id)

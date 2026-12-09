@@ -227,6 +227,13 @@ fn serve(stream: UnixStream, handler: &Handler, deadline: Instant) -> io::Result
             Ok(incoming) => incoming,
             Err(err) => {
                 debug!("dropped ipc message: {err}");
+                // request 也回一个错误：新版 `sotty` 调了这个 app 不认识的方法时，能说清是为什么。
+                let id = serde_json::from_slice::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned());
+                if let Some(id) = id {
+                    writer.write_all(&encode_response(&id, Err(err)))?;
+                }
                 continue;
             }
         };

@@ -1,6 +1,8 @@
 use super::*;
 use crate::remote::{self, Error, Operation};
-use crate::remote_direct::{Catalog, Chat, Event, Message, Peer, Preview, ShareRequest};
+use crate::remote_direct::{
+    Catalog, Chat, Event, Message, Peer, Preview, SayReply, ShareRequest,
+};
 use crate::remote_publish::{MirrorUse, Subscription};
 use sotty_remote::wire::{self, AckStatus, Request, Response};
 use sotty_term::input::{InputReceipt, InputStatus};
@@ -306,29 +308,9 @@ impl Session {
                 }
                 send_ok(peer, id)?;
             }
-            // 粘贴和回车分两次写：同一次写进去时 agent 可能把回车当成粘贴的一部分，消息留在输入框里没发。
             Request::Say { terminal, text, .. } => {
-                let pane = self
-                    .panes
-                    .get(PaneId::from_raw(*terminal))
-                    .ok_or(Error::MissingTerminal)?;
-                if !pane.control.local {
-                    return Err(Error::Busy);
-                }
-                pane.paste(text);
-                if self.chat_agent(PaneId::from_raw(*terminal), now)
-                    == Some(sotty_agents::AgentKind::Codex)
-                {
-                    self.direct.codex_said.push((
-                        *terminal,
-                        text.clone(),
-                        std::time::SystemTime::now(),
-                    ));
-                }
-                // 回车按下去才回 ok：手机等到这时再发下一条，两条不会粘在一个输入框里。
-                self.direct
-                    .says
-                    .push((now + say_settle(text), *terminal, peer.id, id));
+                let reply = SayReply::Phone { peer: peer.id, id };
+                self.say(PaneId::from_raw(*terminal), text, reply, now)?;
             }
             Request::Screen { terminal, .. } => {
                 let text = self
@@ -524,7 +506,7 @@ impl Session {
                         (wire::Owner::Remote, Some(device), connected)
                     }
                 };
-                let status = self.phone_status(t.terminal, now);
+                let status = self.shown_status(t.terminal, now).map(wire_status);
                 wire::Terminal {
                     terminal: t.terminal.get(),
                     tab: t.tab.get(),
@@ -643,20 +625,9 @@ impl Session {
     }
 
     pub(super) fn direct_tick(&mut self, now: Instant) {
-        let (due, waiting) = std::mem::take(&mut self.direct.says)
-            .into_iter()
-            .partition(|&(at, ..)| at <= now);
-        self.direct.says = waiting;
-        for (_, terminal, peer, id) in due {
-            if let Some(pane) = self.panes.get(PaneId::from_raw(terminal)) {
-                let mut enter = named_key("Enter", 0).expect("Enter is a key name");
-                pane.key(&enter);
-                enter.state = sotty_core::KeyState::Release;
-                pane.key(&enter);
-            }
-            if let Some(peer) = self.direct.peers.get(&peer) {
-                let _ = send_ok(peer, id);
-            }
+        self.press_said(now);
+        if self.direct.codex_at.is_some_and(|t| t <= now) {
+            self.match_codex_said(now);
         }
         if self.direct.peers.is_empty() {
             self.direct.catalog_at = None;
@@ -767,17 +738,18 @@ impl Session {
             .values()
             .any(|p| !p.pending.is_empty())
             .then(|| Instant::now() + Duration::from_millis(8));
-        let says = self.direct.says.iter().map(|&(at, ..)| at);
+        let says = self.direct.says.iter().map(|say| say.at);
         self.direct
             .catalog_at
             .into_iter()
+            .chain(self.direct.codex_at)
             .chain(receipts)
             .chain(says)
             .min()
     }
 
     /// 这个终端里能读聊天的 agent：Claude Code 或 Codex。
-    fn chat_agent(&self, terminal: PaneId, now: Instant) -> Option<sotty_agents::AgentKind> {
+    pub(super) fn chat_agent(&self, terminal: PaneId, now: Instant) -> Option<sotty_agents::AgentKind> {
         use sotty_agents::{AgentKind, resume::Agent};
         let pane = self.panes.get(terminal)?;
         let kind = match pane.saved_agent().map(|r| r.agent) {
@@ -791,7 +763,7 @@ impl Session {
 
     /// 这个终端里 agent 现在的会话：按 agent 自己报的（会话文件、打开的 rollout），/clear、
     /// resume 之后也是新的那个；新版 Codex 报不出来时用手机发的消息对上的那个。
-    fn chat_session(
+    pub(super) fn chat_session(
         &self,
         terminal: PaneId,
         now: Instant,
@@ -805,7 +777,7 @@ impl Session {
     }
 
     /// 在 Codex 的记录里找手机刚发的消息，找到就记下那个终端的会话；一分钟还没找到就算了。
-    fn match_codex_said(&mut self, now: Instant) {
+    pub(super) fn match_codex_said(&mut self, now: Instant) {
         const WAIT: Duration = Duration::from_secs(60);
         let codex = |s: &Self, terminal: u64| {
             s.chat_agent(PaneId::from_raw(terminal), now) == Some(sotty_agents::AgentKind::Codex)
@@ -820,6 +792,7 @@ impl Session {
         for terminal in gone {
             self.direct.codex_sessions.remove(&terminal);
         }
+        self.direct.codex_at = None;
         if self.direct.codex_said.is_empty() {
             return;
         }
@@ -836,6 +809,9 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+        if !self.direct.codex_said.is_empty() {
+            self.direct.codex_at = Some(now + Duration::from_secs(1));
         }
     }
 
@@ -869,7 +845,7 @@ impl Session {
         }
     }
     /// 终端现在屏幕上的文字。
-    fn screen_text(&self, terminal: PaneId) -> Option<String> {
+    pub(super) fn screen_text(&self, terminal: PaneId) -> Option<String> {
         let pane = self.panes.get(terminal)?;
         let mut snap = sotty_core::RenderSnapshot::default();
         {
@@ -887,7 +863,7 @@ impl Session {
     }
 
     /// agent 在等人选的时候（tab 上是 blocked）画面上的菜单。
-    fn screen_prompt(&self, terminal: PaneId, now: Instant) -> Option<sotty_agents::prompt::Prompt> {
+    pub(super) fn screen_prompt(&self, terminal: PaneId, now: Instant) -> Option<sotty_agents::prompt::Prompt> {
         let blocked = matches!(
             self.panes.get(terminal)?.tab_status(now),
             Some(TabStatus::Blocked(_))
@@ -897,9 +873,9 @@ impl Session {
             .flatten()
     }
 
-    /// 手机上的状态。Claude 一轮结束 60 秒后的 idle_prompt 也记成 Blocked(Question)，画面上却没有
-    /// 菜单：手机上只有真有菜单的才算等人回答，这种按做完了报。
-    fn phone_status(&self, terminal: PaneId, now: Instant) -> Option<wire::Status> {
+    /// 手机和 `sotty session list` 上的状态。Claude 一轮结束 60 秒后的 idle_prompt 也记成
+    /// Blocked(Question)，画面上却没有菜单：只有真有菜单的才算等人回答，这种按做完了报。
+    pub(super) fn shown_status(&self, terminal: PaneId, now: Instant) -> Option<TabStatus> {
         let pane = self.panes.get(terminal)?;
         let status = pane.tab_status(now)?;
         let idle = status == TabStatus::Blocked(Some(sotty_agents::BlockedReason::Question))
@@ -907,11 +883,7 @@ impl Session {
                 .agent_status(now)
                 .is_some_and(|s| s.agent == Some(sotty_agents::AgentKind::Claude))
             && self.screen_prompt(terminal, now).is_none();
-        Some(if idle {
-            wire::Status::Done
-        } else {
-            wire_status(status)
-        })
+        Some(if idle { TabStatus::Done } else { status })
     }
 
     /// 菜单变了（出现、换了、没了）就告诉这个聊天 view。
@@ -1198,7 +1170,7 @@ fn geometry(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> GridSize
 fn check_lease(peer: &Peer, value: u64) -> Result<remote::Lease, Error> {
     peer.lease.filter(|l| l.0 == value).ok_or(Error::StaleLease)
 }
-fn send_ok(peer: &Peer, id: u64) -> Result<(), Error> {
+pub(super) fn send_ok(peer: &Peer, id: u64) -> Result<(), Error> {
     peer.responses
         .send(Response::Ack {
             id,
@@ -1233,7 +1205,7 @@ fn send_receipt(peer: &mut Peer, id: u64, receipt: InputReceipt) -> Result<(), E
     }
     Ok(())
 }
-fn named_key(name: &str, mods: u8) -> Result<sotty_core::KeyEvent, Error> {
+pub(super) fn named_key(name: &str, mods: u8) -> Result<sotty_core::KeyEvent, Error> {
     use sotty_core::{Key, KeyEvent, KeyLocation, KeyState, Modifiers, NamedKey};
     let key = if name.chars().count() == 1 {
         Key::Char(name.chars().next().unwrap())
@@ -1291,6 +1263,6 @@ fn agent_name(kind: &sotty_agents::AgentKind) -> String {
 }
 
 /// 粘贴以后等多久再按回车：agent 收下粘贴要时间，长消息按大约每毫秒 1 KB 多等一点。
-fn say_settle(text: &str) -> Duration {
+pub(super) fn say_settle(text: &str) -> Duration {
     Duration::from_millis(500 + text.len() as u64 / 1024)
 }

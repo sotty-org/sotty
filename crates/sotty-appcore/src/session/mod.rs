@@ -102,6 +102,8 @@ pub enum MainMsg {
     /// `session.list`：主线程把会话列表发回给 IPC 线程。`bool` 是要不要给标题和工作目录
     /// （[`IpcSink::session_list`] 的 `reveal`）。
     SessionList(mpsc::Sender<Vec<sotty_ipc::SessionInfo>>, bool),
+    /// `pane`：一个 pane 里的程序操作别的 pane（`sotty send` 等），调用方的 token 已经校验过。
+    Pane(pane_ops::PaneRequest),
     /// 配置文件或者主题文件变了（notify 的线程发来，还没去抖）。
     ConfigChanged,
     /// Settings… 交给文本编辑器之后，`open` 在后台失败了，内容是给用户看的原因。
@@ -330,6 +332,32 @@ impl IpcSink for ProxySink {
             return None;
         }
         rx.recv_timeout(Duration::from_secs(1)).ok()
+    }
+
+    fn pane(
+        &self,
+        caller: String,
+        command: sotty_ipc::PaneCommand,
+    ) -> Result<serde_json::Value, String> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(MainMsg::Pane(pane_ops::PaneRequest {
+            caller,
+            command,
+            reply,
+        })) {
+            return Err("Sotty is shutting down.".into());
+        }
+        // 连接最多活 2 秒（`sotty_ipc::CONNECTION_DEADLINE`），留出写回复的时间。
+        rx.recv_timeout(Duration::from_millis(1800))
+            .unwrap_or_else(|err| {
+                Err(match err {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        "Sotty did not answer in time; the command may still take effect."
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => "Sotty could not carry out the command.",
+                }
+                .into())
+            })
     }
 }
 
@@ -2260,6 +2288,7 @@ mod input;
 mod lifecycle;
 mod menus;
 mod native_tabs;
+mod pane_ops;
 mod pointer;
 mod remote;
 mod remote_chrome;

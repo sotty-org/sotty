@@ -290,6 +290,14 @@ pub struct Pane {
     pub probe_pending: bool,
     /// 输入法正在这个 pane 上组字（有预编辑）。切走时要取消。
     pub composing: bool,
+    /// 用户最近一次在这个 pane 里打字（按键、输入法上屏）。`sotty send` 不往刚有人在打字的
+    /// pane 里写，免得两边的字拼进同一行。
+    pub typed_at: Option<std::time::Instant>,
+    /// 最近一次 `sotty send` 或手机发消息按下回车的时间（`session.list` 的 `after_send`）。
+    pub said_at: Option<std::time::Instant>,
+    /// `sotty run` 要跑的命令和最晚什么时候敲：shell 第一次显示提示符时敲进去，不报提示符的
+    /// shell 到点照敲（[`Pane::type_startup_line`]）。
+    pub startup_line: Option<(String, std::time::Instant)>,
     /// 上次收到 OSC 7 时的 [`Pane::cwd`]，按文件夹分组用：侧栏排组时不用每个 pane 都锁内核。
     pub reported_cwd: Option<Arc<Path>>,
     /// shell 启动时给的目录（绝对路径）。还没收到 OSC 7 时按文件夹分组用它，新 tab 不会先落进
@@ -393,6 +401,9 @@ impl Pane {
             last_probe: None,
             probe_pending: false,
             composing: false,
+            typed_at: None,
+            said_at: None,
+            startup_line: None,
             reported_cwd: None,
             launch_cwd: None,
             searchable,
@@ -661,6 +672,17 @@ impl Pane {
         });
         if typed {
             self.resume_stage = ResumeStage::Typed;
+        }
+    }
+
+    /// shell 第一次显示提示符（或者等到了期限）：把 `sotty run` 的命令当作用户敲的一行发出去。
+    pub fn type_startup_line(&mut self) {
+        if let Some((line, _)) = self.startup_line.take() {
+            self.encode(|_, out| {
+                out.extend_from_slice(line.as_bytes());
+                out.push(b'\r');
+                true
+            });
         }
     }
 
@@ -970,7 +992,8 @@ impl Pane {
             .flatten();
         let title = (self.fallback_pending && self.needs_fallback())
             .then(|| self.last_fallback.map_or(now, |t| t + TITLE_INTERVAL));
-        [self.agent.next_change(now), probe, title]
+        let startup = self.startup_line.as_ref().map(|&(_, at)| at);
+        [self.agent.next_change(now), probe, title, startup]
             .into_iter()
             .flatten()
             .min()
@@ -1265,6 +1288,10 @@ impl Pane {
             kind,
             state,
             source: self.agent.source(now).map(|s| s.name().to_owned()),
+            since_ms: None,
+            after_send: false,
+            said_ms: None,
+            prompt: None,
         })
     }
 

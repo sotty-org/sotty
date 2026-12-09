@@ -63,6 +63,13 @@ pub fn request(
     stream.shutdown(Shutdown::Write)?;
     let mut line = Vec::new();
     BufReader::new(stream).read_until(b'\n', &mut line)?;
+    // 旧版 app 收到不认识的方法时不回复，直接断开。
+    if line.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Sotty did not answer; it may be too old for this command. Update and restart Sotty.",
+        ));
+    }
     let reply: Value = serde_json::from_slice(&line)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad reply: {e}")))?;
     if let Some(message) = reply.pointer("/error/message") {
