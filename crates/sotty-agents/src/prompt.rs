@@ -315,7 +315,7 @@ fn wraps(prev: &str, next: &str, limit: Option<usize>) -> bool {
         && !is_rule(next)
         && chars(prev) > limit / 2
         && chars(prev) + 1 + chars(word) > limit
-        && !prev.ends_with(['.', '?', '!', ':'])
+        && !prev.ends_with(['.', '?', '!', ':', '。', '？', '！', '：'])
 }
 
 /// 把 `tail`（`prev` 那行折下来的后半句）接到 `head` 上。不加空格的：断在连字符前后的；比一整行还
@@ -325,7 +325,10 @@ fn joined(head: &str, prev: &str, tail: &str, limit: Option<usize>) -> String {
     let width = limit.unwrap_or(usize::MAX).saturating_sub(indent(prev));
     let split = |a: &str, b: &str| chars(a) + chars(b) > width;
     let first = tail.split(' ').next().unwrap_or("");
+    // 中日韩文字之间本来就没有空格，折行处也不加；和英文交界处原文常有空格，按词的规则走。
+    let wide = |c: Option<char>| c.is_some_and(|c| sotty_vt::unicode::width(c) == 2);
     if head.ends_with('-')
+        || (wide(head.chars().last()) && wide(tail.chars().next()))
         || (tail.starts_with('-') && !tail.starts_with("- "))
         || split(head.rsplit(' ').next().unwrap_or(""), first)
     {
@@ -342,8 +345,9 @@ fn gutter(line: &str) -> Option<usize> {
     (digits > 0 && rest[digits..].starts_with(' ')).then(|| line.len() - rest.len() + digits + 1)
 }
 
+/// 在终端里占几列：中日韩文字一个占两列，按终端自己的字宽表算，不然折过的中文问题接不回来。
 fn chars(text: &str) -> usize {
-    text.chars().count()
+    text.chars().map(|c| usize::from(sotty_vt::unicode::width(c))).sum()
 }
 
 /// 开头有几个空格。
@@ -386,6 +390,51 @@ Which color do you prefer for the app icon?
 
 Enter to select · ↑/↓ to navigate · Esc to cancel
 ";
+
+    /// 中文问题折成两行：一个字占两列，按字数算会以为第一行没写满，问题被拆开。
+    #[test]
+    fn a_wrapped_chinese_question_is_one_question() {
+        let screen = "
+────────────────────────────────────────
+ ☐ 仓库
+
+你想把手机端和电脑端的代码放在同一个仓
+库里还是分成两个仓库？
+
+❯ 1. 一个仓库
+  2. 两个仓库
+────────────────────────────────────────
+Enter to select · ↑/↓ to navigate · Esc to cancel
+";
+        let prompt = parse(screen).unwrap();
+        assert_eq!(
+            prompt.question.as_deref(),
+            Some("你想把手机端和电脑端的代码放在同一个仓库里还是分成两个仓库？")
+        );
+        assert!(prompt.body.is_empty(), "{:?}", prompt.body);
+    }
+
+    /// 中英混排：折在两个汉字之间不加空格，折在英文词和汉字之间的空格上要补回来。
+    #[test]
+    fn a_wrapped_mixed_question_keeps_its_spaces() {
+        let screen = "
+────────────────────────────────────────
+ ☐ 仓库
+
+要不要把 iOS 的代码和电脑端代码放在同一
+个仓库里，这样对 Henry 和 William
+来说会不会更方便？
+
+❯ 1. 合并
+  2. 分开
+────────────────────────────────────────
+Enter to select · ↑/↓ to navigate · Esc to cancel
+";
+        assert_eq!(
+            parse(screen).unwrap().question.as_deref(),
+            Some("要不要把 iOS 的代码和电脑端代码放在同一个仓库里，这样对 Henry 和 William 来说会不会更方便？")
+        );
+    }
 
     #[test]
     fn question_menu() {
