@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-agents"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "log",
@@ -2514,14 +2514,14 @@ dependencies = [
 
 [[package]]
 name = "sotty-alloc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "sotty-appcore"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "serde_json",
@@ -2561,14 +2561,14 @@ dependencies = [
 
 [[package]]
 name = "sotty-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bitflags 2.13.2",
 ]
 
 [[package]]
 name = "sotty-ffi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "env_logger",
  "libc",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-import"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "tempfile",
@@ -2600,7 +2600,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-ipc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "log",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-mobile"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "sotty-core",
  "sotty-render",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-rec"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "libc",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-remote"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "log",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-vt"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "memchr",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "sotty-vt-difftest"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "alacritty_terminal",
  "bindgen",
