@@ -183,13 +183,18 @@ impl PaneAgent {
         }
         self.pid = Some(detected.pid);
         self.bypass = detected.bypass;
-        // 接回哪个会话按 agent 自己现在报的来：Claude 的会话文件、Codex 的 rollout 文件、
-        // agy 的 presence 锁文件，中途 /clear、/resume 换了会话也跟得上。都没有时用 hook 报的。
-        let current = session
-            .as_ref()
-            .and_then(|s| s.session_id.clone())
-            .or(detected.session)
-            .or_else(|| self.session_id.clone());
+        // 接回哪个会话按 agent 自己现在报的来：Claude 的会话文件、Codex 的 rollout 文件、agy 的
+        // presence 锁文件，中途 /clear、/resume 换了会话也跟得上；都没有时用 hook 报的。Codex 例外：
+        // 0.172 起探测到的是它启动时建的会话（[`crate::process::CodexLaunches`]），/new 以后还是那个，
+        // hook 报的（SessionStart 时换绑）排在它前面。
+        let hook = self.session_id.clone();
+        let current = session.as_ref().and_then(|s| s.session_id.clone()).or(
+            if detected.kind == AgentKind::Codex {
+                hook.or(detected.session)
+            } else {
+                detected.session.or(hook)
+            },
+        );
         let resumable = Agent::from_kind(&detected.kind)
             .zip(detected.resume_args)
             .zip(detected.cwd);
@@ -812,6 +817,34 @@ mod tests {
         ] {
             assert!(shown.contains(want), "{want} missing: {shown}");
         }
+    }
+
+    /// Codex 0.172 起探测到的是启动时建的会话：/new 以后 hook 报的新会话要排在它前面。
+    #[test]
+    fn codex_hook_session_beats_the_launch_session() {
+        let t0 = Instant::now();
+        let mut a = PaneAgent::default();
+        let launch = "01a25022-ea61-72e2-8388-7ce85403ed23";
+        let renewed = "01a25026-9c7f-70c2-8704-cb0cc0129483";
+        let detected = DetectedAgent {
+            kind: AgentKind::Codex,
+            pid: 60,
+            version: None,
+            bypass: false,
+            resume_args: Some(Vec::new()),
+            session: Some(launch.into()),
+            cwd: Some("/w".into()),
+        };
+        a.on_detected(Some(detected.clone()), None, t0);
+        assert_eq!(a.resume().unwrap().session, launch);
+        let start = crate::hooks::interpret(
+            &AgentKind::Codex,
+            "SessionStart",
+            &json!({ "session_id": renewed }),
+        );
+        a.on_hook(AgentKind::Codex, start, Some(60), t0);
+        a.on_detected(Some(detected), None, t0);
+        assert_eq!(a.resume().unwrap().session, renewed);
     }
 
     #[test]

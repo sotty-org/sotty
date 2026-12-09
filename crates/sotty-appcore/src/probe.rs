@@ -29,8 +29,9 @@ impl Prober {
             .name("sotty-agents".into())
             .spawn(move || {
                 let sessions_dir = sessions_file::default_dir();
+                let mut launches = process::CodexLaunches::default();
                 while let Ok((pane, pgid)) = rx.recv() {
-                    let detected = process::foreground_agent(pgid);
+                    let detected = process::foreground_agent(pgid, &mut launches);
                     let session = match (&detected, &sessions_dir) {
                         (Some(agent), Some(dir)) if agent.kind == AgentKind::Claude => {
                             sessions_file::read(dir, agent.pid)

@@ -99,7 +99,7 @@ pub fn classify(exe: &Path, argv: &[String]) -> Option<DetectedAgent> {
 
 /// 前台进程组里第一个认得出的 agent。组里的进程按 pid 从小到大看，父进程（真正的 agent）
 /// 一般 pid 更小；它再起的 `claude -p` 之类的子进程排在后面。
-pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
+pub fn foreground_agent(pgid: i32, launches: &mut CodexLaunches) -> Option<DetectedAgent> {
     let mut procs = process_group(pgid);
     procs.sort_by_key(|p| p.pid);
     let mut agent = procs.iter().find_map(|p| {
@@ -113,26 +113,21 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
     agent.cwd = cwd(agent.pid);
     match agent.kind {
         AgentKind::Codex => {
-            let native = |pid: u32| {
-                procs.iter().any(|p| {
-                    p.pid == pid
-                        && p.exe
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n == "codex" || n.starts_with("codex-"))
-                })
-            };
+            let native = |pid: u32| procs.iter().any(|p| p.pid == pid && is_native_codex(&p.exe));
             let group_children = |pid: u32| -> Vec<u32> {
                 children(pid)
                     .into_iter()
                     .filter(|c| procs.iter().any(|p| p.pid == *c))
                     .collect()
             };
-            agent.session = native_codex(agent.pid, group_children, native)
-                .into_iter()
-                .flat_map(open_rollouts)
+            let natives = native_codex(agent.pid, group_children, native);
+            agent.session = natives
+                .iter()
+                .flat_map(|&pid| open_rollouts(pid))
                 .max_by_key(|(modified, _)| *modified)
-                .map(|(_, session)| session);
+                .map(|(_, session)| session)
+                // Codex 0.172 起会话由共用的 app-server 写，终端里的 codex 不开 rollout 文件。
+                .or_else(|| launches.session(*natives.first()?));
         }
         AgentKind::Agy => {
             agent.session = open_agy_presence(agent.pid);
@@ -140,6 +135,96 @@ pub fn foreground_agent(pgid: i32) -> Option<DetectedAgent> {
         AgentKind::Claude | AgentKind::Other(_) => {}
     }
     Some(agent)
+}
+
+/// 一个原生 codex 进程：什么时候启动、在哪个目录干活。Codex 0.172 起终端里的 codex 不开会话文件，
+/// 只能按它启动后几秒内在同一目录建的会话对上（[`crate::transcript::codex_session_started`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexLaunch {
+    pub pid: u32,
+    pub started: std::time::SystemTime,
+    /// `-C`/`--cd` 给的目录，没给时是进程的目录：Codex 记在会话里的是前者。
+    pub cwd: PathBuf,
+}
+
+/// 对上过的 codex 进程和会话。对上以后不再扫会话目录、列进程：探测每秒都可能来一次。
+#[derive(Default)]
+pub struct CodexLaunches(std::collections::HashMap<(u32, std::time::SystemTime), String>);
+
+impl CodexLaunches {
+    /// 原生 codex `pid` 启动时建的会话；会话文件还没写出来（第一条消息之前）、对不上时是 None。
+    fn session(&mut self, pid: u32) -> Option<String> {
+        let me = codex_launch(pid)?;
+        let key = (me.pid, me.started);
+        if let Some(session) = self.0.get(&key) {
+            return Some(session.clone());
+        }
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let session = crate::transcript::codex_session_started(&home, &me, &live_codex())?;
+        // 进程会退出，留着的条目没用了：攒多了就从头记。
+        if self.0.len() >= 64 {
+            self.0.clear();
+        }
+        self.0.insert(key, session.clone());
+        Some(session)
+    }
+}
+
+/// 原生 codex 的可执行文件名。
+fn is_native_codex(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "codex" || n.starts_with("codex-"))
+}
+
+fn codex_launch(pid: u32) -> Option<CodexLaunch> {
+    let dir = cwd(pid)?;
+    let argv = argv(libc::pid_t::try_from(pid).ok()?).unwrap_or_default();
+    let flag = argv.iter().enumerate().find_map(|(i, a)| match a.as_str() {
+        "-C" | "--cd" => argv.get(i + 1).map(String::as_str),
+        _ => a.strip_prefix("--cd=").or_else(|| a.strip_prefix("-C").filter(|d| !d.is_empty())),
+    });
+    let cwd = match flag {
+        Some(d) => std::fs::canonicalize(dir.join(d)).unwrap_or_else(|_| dir.join(d)),
+        None => dir,
+    };
+    Some(CodexLaunch {
+        pid,
+        started: started(pid)?,
+        cwd,
+    })
+}
+
+/// 本机所有在跑的原生 codex。
+fn live_codex() -> Vec<CodexLaunch> {
+    all_pids()
+        .into_iter()
+        .filter(|&pid| {
+            libc::pid_t::try_from(pid)
+                .ok()
+                .and_then(exe_path)
+                .is_some_and(|exe| is_native_codex(&exe))
+        })
+        .filter_map(codex_launch)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
+    let mut pids = vec![0 as libc::c_int; 8192];
+    let bytes = (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int;
+    // SAFETY: 缓冲区有 bytes 字节，返回值是写进去的 pid 个数。
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(n.max(0) as usize);
+    pids.into_iter()
+        .filter_map(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn all_pids() -> Vec<u32> {
+    Vec::new()
 }
 
 /// 开着会话 rollout 文件的原生 codex：从 agent 往下，每一支停在第一个原生 codex（直接起的就是
@@ -283,10 +368,6 @@ fn vip_path(info: &libc::vnode_info_path) -> Option<PathBuf> {
 /// 会话。不取文件名里的 id：Codex 给会话开的子线程（审查之类）也有自己的 rollout 文件，文件名是
 /// 子线程的 id，`session_id` 才是它所属的会话。不是 `sessions` 目录下的 rollout 文件时是 None。
 fn session_of_rollout(path: &Path) -> Option<(std::time::SystemTime, String)> {
-    use std::io::{BufRead, Read};
-    use std::os::unix::fs::OpenOptionsExt;
-    // 第一行带着系统提示，实测 20–23 KB。
-    const MAX_LINE: u64 = 256 * 1024;
     let name = path.file_name()?.to_str()?;
     if !path.iter().any(|c| c == "sessions")
         || !name.starts_with("rollout-")
@@ -294,6 +375,18 @@ fn session_of_rollout(path: &Path) -> Option<(std::time::SystemTime, String)> {
     {
         return None;
     }
+    let (modified, first) = rollout_meta(path)?;
+    // 没有 session_id 的旧版本不认：认不出它的子线程，接错线程比接不回更糟。
+    let id = first.pointer("/payload/session_id")?.as_str()?;
+    resume::is_session_id(id).then(|| (modified, id.to_owned()))
+}
+
+/// rollout 文件的修改时间和第一行的 `session_meta`；第一行不是 `session_meta` 时是 None。
+pub(crate) fn rollout_meta(path: &Path) -> Option<(std::time::SystemTime, serde_json::Value)> {
+    use std::io::{BufRead, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    // 第一行带着系统提示，实测 20–23 KB。
+    const MAX_LINE: u64 = 256 * 1024;
     // O_NONBLOCK：路径万一是 FIFO，open 不会卡住探测线程；不是普通文件的不读。
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -306,11 +399,10 @@ fn session_of_rollout(path: &Path) -> Option<(std::time::SystemTime, String)> {
         .read_until(b'\n', &mut line)
         .ok()?;
     let first: serde_json::Value = serde_json::from_slice(&line).ok()?;
-    // 没有 session_id 的旧版本不认：认不出它的子线程，接错线程比接不回更糟。
-    let id = first.pointer("/payload/session_id")?.as_str()?;
-    let modified = meta.modified().ok()?;
-    (first["type"] == "session_meta" && resume::is_session_id(id))
-        .then(|| (modified, id.to_owned()))
+    if first["type"] != "session_meta" {
+        return None;
+    }
+    Some((meta.modified().ok()?, first))
 }
 
 /// 进程组里的所有进程（拿不到路径的跳过，比如别的用户的进程）。
@@ -363,6 +455,25 @@ pub fn process(_pid: u32) -> Option<ProcInfo> {
 /// 进程的父进程 pid（`proc_pidinfo` 的 `pbi_ppid`）。查不到（进程已退出、别的用户的）时是 None。
 #[cfg(target_os = "macos")]
 pub fn parent_pid(pid: u32) -> Option<u32> {
+    bsd_info(pid).map(|info| info.pbi_ppid)
+}
+
+/// 进程启动的时刻（`pbi_start_tvsec`、`pbi_start_tvusec`）。
+#[cfg(target_os = "macos")]
+fn started(pid: u32) -> Option<std::time::SystemTime> {
+    let info = bsd_info(pid)?;
+    let since_epoch = std::time::Duration::from_secs(info.pbi_start_tvsec)
+        + std::time::Duration::from_micros(info.pbi_start_tvusec);
+    Some(std::time::UNIX_EPOCH + since_epoch)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn started(_pid: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: info 是足够大的 proc_bsdinfo，proc_pidinfo 只往里写 size 字节。
@@ -375,7 +486,7 @@ pub fn parent_pid(pid: u32) -> Option<u32> {
             size,
         )
     };
-    (got == size).then_some(info.pbi_ppid)
+    (got == size).then_some(info)
 }
 
 /// `/proc/<pid>/stat`：`pid (comm) state ppid …`，comm 里可能有空格和括号，按最后一个 `)` 切。
@@ -770,7 +881,7 @@ mod tests {
             .expect("child is in its own group");
         assert_eq!(me.exe, Path::new("/bin/sleep"));
         assert_eq!(me.argv, args(&["/bin/sleep", "5"]));
-        assert!(foreground_agent(pgid).is_none(), "sleep is not an agent");
+        assert!(foreground_agent(pgid, &mut CodexLaunches::default()).is_none(), "sleep is not an agent");
     }
 
     /// 装在 `…/claude/versions/<ver>` 下的程序会被认成 Claude，版本号取自路径。
@@ -790,7 +901,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = child.id() as i32;
-        let found = foreground_agent(pgid);
+        let found = foreground_agent(pgid, &mut CodexLaunches::default());
         child.kill().unwrap();
         let _ = child.wait();
         let found = found.expect("claude detected");
@@ -820,7 +931,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = child.id() as i32;
-        let found = foreground_agent(pgid);
+        let found = foreground_agent(pgid, &mut CodexLaunches::default());
         child.kill().unwrap();
         let _ = child.wait();
         let found = found.expect("agy detected");
