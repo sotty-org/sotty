@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -155,6 +156,58 @@ pub fn codex_session_with(text: &str, since: std::time::SystemTime, home: &Path)
         });
     let session = found.next()?;
     found.next().is_none().then_some(session)
+}
+
+/// Codex 进程启动以后多久之内建的会话才算它的。实测终端里的 codex 第一行日志比它的会话早
+/// 1.2–4.8 秒（2026-12-07 的 6 个会话，Codex 0.172–0.174）。
+const CODEX_THREAD_START: Duration = Duration::from_secs(30);
+
+/// `me` 启动时建的终端会话（`originator` 是 `codex-tui`，不是子线程）：`me.cwd` 里、`me` 启动后
+/// [`CODEX_THREAD_START`] 之内建的，并且建的时候同一目录里最后启动的 codex 是 `me`（`live` 是本机在跑的
+/// 所有 codex）。两个 codex 先后在一个目录里启动、后一个先发了消息时，它的会话归它，不归前一个。
+/// 会话 id 是 UUIDv7，前 48 位是建的时刻（毫秒），不用读文件就能先筛掉。刚好一个才算，宁可认不出
+/// 也不接错。会话文件要等第一条消息才写出来，之前是 None。
+pub fn codex_session_started(
+    home: &Path,
+    me: &crate::process::CodexLaunch,
+    live: &[crate::process::CodexLaunch],
+) -> Option<String> {
+    let window = me.started.checked_sub(Duration::from_secs(1))?..=me.started + CODEX_THREAD_START;
+    // 建的时候同一目录里最后启动的 codex。
+    let owner = |created: SystemTime| {
+        live.iter()
+            .filter(|l| l.cwd == me.cwd && l.started <= created)
+            .max_by_key(|l| l.started)
+            .map(|l| l.pid)
+    };
+    // 日期目录是会话建的那天（本地时间）：一个 codex 开着跑几天，会话也还在最近一周里。
+    let mut found = codex_days(home)
+        .take(7)
+        .flat_map(|day| rollouts(&day).collect::<Vec<_>>())
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?;
+            let created = uuid7_time(name.get(name.len().checked_sub(36)?..)?)?;
+            (window.contains(&created) && owner(created) == Some(me.pid)).then_some(path)
+        })
+        .filter_map(|path| {
+            let (_, meta) = crate::process::rollout_meta(&path)?;
+            let meta = &meta["payload"];
+            let id = meta["id"].as_str()?;
+            (meta["originator"] == "codex-tui"
+                && meta["session_id"] == id
+                && meta["cwd"].as_str().map(Path::new) == Some(me.cwd.as_path()))
+            .then(|| id.to_owned())
+        });
+    let session = found.next()?;
+    found.next().is_none().then_some(session)
+}
+
+/// UUIDv7 里的时刻（前 48 位，Unix 毫秒）。
+fn uuid7_time(id: &str) -> Option<SystemTime> {
+    let hex: String = id.chars().filter(|c| *c != '-').take(12).collect();
+    let ms = u64::from_str_radix(&hex, 16).ok()?;
+    (hex.len() == 12 && id.as_bytes().get(14) == Some(&b'7'))
+        .then(|| UNIX_EPOCH + Duration::from_millis(ms))
 }
 
 /// Codex 记录的日期目录（`sessions/YYYY/MM/DD`），新的在前：活着的会话几乎都在最近几天里。

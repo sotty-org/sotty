@@ -140,6 +140,8 @@ impl Sotty {
         let target = self.resolve(target)?;
         let deadline = Instant::now() + timeout;
         let mut failures = 0;
+        // 这次等的时候见过这个 pane 里的 agent：之后它没了就是退出了，不是还没起来。
+        let mut seen = false;
         loop {
             let list = match self.list() {
                 Ok(list) => list,
@@ -156,7 +158,8 @@ impl Sotty {
                 eprintln!("sotty: the pane is gone or its process exited");
                 return Ok(ExitCode::from(EXIT_OTHER_STATE));
             };
-            match wait_verdict(&pane["agent"], until) {
+            seen |= pane["agent"].is_object();
+            match wait_verdict(&pane["agent"], until, seen) {
                 Verdict::Reached => {
                     println!("{until}");
                     return Ok(ExitCode::SUCCESS);
@@ -224,9 +227,13 @@ enum Verdict {
 
 /// `session.list` 里一个 pane 的 `agent` 对 `wait --until` 来说算不算到了。发过消息就只认发完以后
 /// 开始的状态；没发过时 `said_ms` 没有，现在的状态就算。等到的是别的终止状态（等 done 来了 blocked，
-/// agent 退出、被打断回到 idle）就停下，不白等到超时。
-fn wait_verdict(agent: &Value, until: &str) -> Verdict {
+/// agent 退出、被打断回到 idle）就停下，不白等到超时。等 idle 时 agent 还没起来（`seen` 之前）、
+/// 还没报状态算在等：`sotty run` 刚开的 tab 用它等 agent 就绪（Claude Code 和 Codex 一启动就报 idle）。
+fn wait_verdict(agent: &Value, until: &str, seen: bool) -> Verdict {
     let Some(state) = agent["state"].as_str() else {
+        if until == "idle" && (agent.is_object() || !seen) {
+            return Verdict::Waiting;
+        }
         let why = if agent.is_object() { "no status" } else { "no agent" };
         return Verdict::Stopped(why.to_owned());
     };
@@ -285,7 +292,11 @@ mod tests {
     use super::*;
 
     fn verdict(agent: Value, until: &str) -> &'static str {
-        match wait_verdict(&agent, until) {
+        verdict_after(agent, until, true)
+    }
+
+    fn verdict_after(agent: Value, until: &str, seen: bool) -> &'static str {
+        match wait_verdict(&agent, until, seen) {
             Verdict::Reached => "reached",
             Verdict::Stopped(_) => "stopped",
             Verdict::Waiting => "waiting",
@@ -319,6 +330,12 @@ mod tests {
     fn wait_stops_when_the_agent_goes_away() {
         // 被打断、退出：不再有 done 可等。
         assert_eq!(verdict(Value::Null, "done"), "stopped");
+        // 刚 `sotty run` 的 tab：agent 还没起来、还没报状态，等 idle 时接着等。
+        assert_eq!(verdict_after(Value::Null, "idle", false), "waiting");
+        // 等的时候见过 agent，后来没了：退出了，不白等。
+        assert_eq!(verdict_after(Value::Null, "idle", true), "stopped");
+        assert_eq!(verdict(json!({ "kind": "codex" }), "idle"), "waiting");
+        assert_eq!(verdict(json!({ "kind": "codex", "state": "idle" }), "idle"), "reached");
         assert_eq!(verdict(json!({ "kind": "claude" }), "done"), "stopped");
         let idle = json!({ "state": "idle", "said_ms": 5, "after_send": true });
         assert_eq!(verdict(idle, "done"), "stopped");

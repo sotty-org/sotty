@@ -32,7 +32,7 @@ A pane argument is the full pane id or a prefix that matches only one pane.
 
 ```sh
 id=$(sotty run --cwd "$PWD" -- codex)       # or: claude
-sleep 5                                     # let the agent start
+sotty wait "$id" --until idle --timeout 60  # until the agent is up
 sotty send "$id" "Add a regression test for the date parser, then stop."
 sotty wait "$id" --until done --timeout 1800
 sotty chat "$id" --last 5
@@ -51,9 +51,13 @@ To give work to an agent that is already open, find it with
   something: the question and options are printed), `error`, `idle` (it was
   interrupted), quit, or reports no status at all; `124` timed out; `1` any
   other error.
-- `wait` needs the agent to report its state; Claude Code does. For an agent
-  that reports nothing, `wait` exits 2 with `no status`: check on it with
-  `chat` or `screen` instead.
+- `--until idle` also waits while the agent has not started or reported
+  yet, so it is the way to wait for a tab `run` just opened. It still exits
+  2 if the agent it saw quits; an agent that never reports a state makes it
+  wait until `--timeout`.
+- `wait` needs the agent to report its state; Claude Code and Codex do. For
+  an agent that reports nothing, waiting for `done` exits 2 with
+  `no status`: check on it with `chat` or `screen` instead.
 
 ## Rules
 
